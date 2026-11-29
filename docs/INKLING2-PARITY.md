@@ -1317,3 +1317,21 @@ effect is smaller than their noise.
 Next, and it is now purely an optimisation problem with a fixed oracle: win the 2.86x back with fused f32-activation
 kernels for IQ2_XXS / IQ2_XS / IQ3_S (the expert types), each verified against its scalar dequantiser and required to
 keep the default lane at or below 1e-5 before it replaces anything. IQ1_S and Q2_0 are already done that way.
+
+## Speed: the 2.86x is the price of f32 FMA, not of dequant traffic
+
+IQ2_XS now uses dot_row_iq2_xs (fused decode-and-FMA, f32 activation, double accumulator) in the DEFAULT lane,
+reading rows from the bulk slab instead of one pread per row, with its int8 activation gated behind IN2_FAST.
+
+    parity unchanged: 4.250e-06 / 5.617e-06 / 5.231e-06, argmax MATCH x3, gate 12/12
+    speed:           6.55 s / 6.86 s   against 6.6 s before the change -- NO GAIN
+
+That negative result is informative and changes the plan. The exact lane is not slow because of per-row reads or
+double dequantisation (both eliminated, no gain); it is slow because a 256-bit f32 FMA does 8 multiply-adds per
+instruction where _mm256_maddubs_epi16 does 32. The int8 lane's 2.3 s and its 1.17e-2 error are two faces of the same
+4x. There is no fourth fusion that buys the time back -- the levers are wider arithmetic (AVX-512/VNNI, absent on this
+part), the GPU, or an activation format whose measured error is under the 1e-5 line (fp16/bf16 activations with f32
+accumulate are the honest candidates, int8 is not: 1.17e-2 measured).
+
+So: parity is done and gated. What remains is throughput work, and it starts by measuring WHICH STAGE spends the 6.6 s
+before optimising any of it.

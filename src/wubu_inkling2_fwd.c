@@ -1027,7 +1027,10 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
      * gated the branch above, which is why forcing types there measured nothing while IN2_NOFAST changed everything. */
     int ft_exact = 0;
     { const char *e = getenv("IN2_EXACT_TY"); if (e && atoi(e) == (int)ty_mv) ft_exact = 1; }
-    const int fast_ty = (in2_kernels_enabled() && !ft_exact && (ty_mv == 42 || ty_mv == 17)) ? ty_mv : -1;
+    /* ty 17 (IQ2_XS) has a fused FMA kernel that multiplies the f32 activation directly (dot_row_iq2_xs), so it is
+     * EXACT enough for the shipping lane -- it is not one of the int8-approximation kernels and does not need
+     * IN2_FAST. Only the int8 activation (actq, below) is gated. */
+    const int fast_ty = (getenv("IN2_NOFAST") == NULL && !ft_exact && (ty_mv == 42 || ty_mv == 17)) ? ty_mv : -1;
     const int64_t row_bytes = (fast_ty > 0) ? gguf_raw_size(fast_ty, n_in) : -1;
     unsigned char *rawrow = (row_bytes > 0) ? (unsigned char *)malloc((size_t)row_bytes) : NULL;
     /* int8 activation for the IQ2_XS vector path: quantised ONCE here and reused by every row of the expert, which
@@ -1036,7 +1039,8 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
     /* IN2_NO_ACTQ separates the two approximations this kernel makes: the IQ2 weights stay dequantised exactly as
      * before, but the activation is NOT squeezed to int8 per 32-block. That is the one-variable test of whether
      * the parity gap is our own quantisation or a real disagreement with the reference. */
-    if (fast_ty == 17 && (n_in % 32) == 0 && __builtin_cpu_supports("avx2") && getenv("IN2_NO_ACTQ") == NULL) {
+    if (in2_kernels_enabled() && fast_ty == 17 && (n_in % 32) == 0 && __builtin_cpu_supports("avx2") &&
+        getenv("IN2_NO_ACTQ") == NULL) {
         actq = (in2_act_q8 *)malloc(((size_t)n_in / 32) * sizeof(in2_act_q8));
         if (actq) in2_act_quantise(x, n_in / 32, actq);
     }
@@ -1053,16 +1057,16 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
         }
     }
     for (int o = 0; o < n_out; ++o) {
-        if (rawrow) {
-            const int64_t eo   = elem_off + (int64_t)o * n_in;
-            const int64_t boff = (eo == 0) ? 0 : gguf_raw_size(fast_ty, eo);
-            if (boff >= 0) {
-                wubu_in2_tensor_t sh = *t;
-                sh.file_offset = t->file_offset + boff;
-                if (wubu_inkling2_read(ctx, &sh, rawrow, row_bytes) == WUBU_INKLING2_OK) {
-                    if (fast_ty == 42)     dot_row_q2_0(rawrow, x, n_in, &y[o]);
-                    else if (actq)         y[o] = dot_row_iq2_xs_q8(rawrow, actq, n_in / 32);
-                    else                   dot_row_iq2_xs(rawrow, x, n_in, &y[o]);
+        /* Take the row from the bulk slab when it lines up with the row stride: this loop used to issue one pread
+         * per output row, which is why the fused kernel never paid for itself. */
+        const unsigned char *rowp = (rawrow && bulk && bulk_rb == row_bytes) ? (bulk + (size_t)o * (size_t)row_bytes)
+                                                                            : NULL;
+        if (rowp) {
+            {
+                {
+                    if (fast_ty == 42)     dot_row_q2_0(rowp, x, n_in, &y[o]);
+                    else if (actq)         y[o] = dot_row_iq2_xs_q8(rowp, actq, n_in / 32);
+                    else                   dot_row_iq2_xs(rowp, x, n_in, &y[o]);
                     /* The row kernels write y[o] unconditionally, so no status contract can catch a bad value: the
                      * only place to catch one is here. Report the row, the offset and whether the ACTIVATION or the
                      * ROW DATA is to blame -- the two are different bugs and the file has been verified clean. */
@@ -1072,8 +1076,8 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                             if (!isfinite(x[i])) { if (firstx < 0) firstx = i; ++bx; }
                         fprintf(stderr, "Q2CHECK ty=%d o=%d off=%lld n_in=%d y=%g bad_x=%ld first_x=%ld row=[%02x %02x %02x %02x %02x %02x %02x %02x]\n",
                                 fast_ty, o, (long long)(elem_off + (int64_t)o * n_in), n_in, (double)y[o],
-                                bx, firstx, rawrow[0], rawrow[1], rawrow[2], rawrow[3],
-                                rawrow[4], rawrow[5], rawrow[6], rawrow[7]);
+                                bx, firstx, rowp[0], rowp[1], rowp[2], rowp[3],
+                                rowp[4], rowp[5], rowp[6], rowp[7]);
                     }
                     continue;
                 }
