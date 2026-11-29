@@ -729,12 +729,18 @@ long long in2_gpu_call_count(void) { return (long long) in2_gpu_calls; }
 static double g_stage_elems[3];
 static long   g_stage_calls[3];
 static int    g_stage_reg;
+static double g_ty_elems[256];   /* per ggml type: elements multiplied, so the next kernel is chosen by measurement */
+static long   g_ty_calls[256];
 static void in2_stage_report(void)
 {
     const double g = 1e9;
     fprintf(stderr, "STAGE elems(G) attn=%.3f exps=%.3f other=%.3f  calls=%ld/%ld/%ld\n",
             g_stage_elems[0] / g, g_stage_elems[1] / g, g_stage_elems[2] / g,
             g_stage_calls[0], g_stage_calls[1], g_stage_calls[2]);
+    for (int ty = 0; ty < 256; ++ty) {
+        if (g_ty_calls[ty] > 0)
+            fprintf(stderr, "  TYPE %3d  elems=%.3fG  calls=%ld\n", ty, g_ty_elems[ty] / g, g_ty_calls[ty]);
+    }
 }
 static void in2_stage_note(const wubu_in2_tensor_t *t, int64_t n_out, int64_t n_in)
 {
@@ -750,6 +756,11 @@ static void in2_stage_note(const wubu_in2_tensor_t *t, int64_t n_out, int64_t n_
     }
     g_stage_elems[k] += (double)n_out * (double)n_in;
     ++g_stage_calls[k];
+    const int ty = (t && t->info) ? t->info->ggml_type : 255;
+    if (ty >= 0 && ty < 256) {
+        g_ty_elems[ty] += (double)n_out * (double)n_in;
+        ++g_ty_calls[ty];
+    }
 }
 
 /* The int8 kernels are opt-in. MEASURED: the exact lane is 6.6 s against 2.3 s for three tokens, and it is 4.5e-6

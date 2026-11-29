@@ -1363,3 +1363,26 @@ Next: fuse the ATTENTION types. They are 1.291 G elements per token across 85 Q8
 IQ3_XXS + 32 BF16 tensors, and the arithmetic says that is where the scalar dequant bill is. Q8_0 already has a fused
 kernel verified at 2.2e-08 and IQ4_XS at 3.7e-07; the rest need the same treatment, each gated on keeping the default
 lane at or below 1e-5.
+
+## The dequant bill, itemised by type (IN2_ELEMS, 1 token)
+
+    TYPE  8 Q8_0     0.864 G   fused (in2_dot_q8_0_f32, verified 2.2e-08)
+    TYPE 42 Q2_0     0.701 G   fused (dot_row_q2_0)
+    TYPE 16 IQ2_XXS  0.621 G   SCALAR        <- largest unfused
+    TYPE 17 IQ2_XS   0.584 G   fused (dot_row_iq2_xs)
+    TYPE 40 NVFP4    0.319 G   SCALAR
+    TYPE 19 IQ1_S    0.281 G   fused (in2_dot_iq1s_f32, 0.20 ns/element)
+    TYPE 22 IQ3_S    0.271 G   SCALAR
+    TYPE 14 Q6_K     0.248 G   SCALAR
+    TYPE 13 Q5_K     0.088 G   SCALAR
+    TYPE 12 Q4_K     0.066 G   SCALAR
+    TYPE 18 IQ3_XXS  0.021 G   SCALAR
+    TYPE 30 BF16     0.003 G   SCALAR
+
+About 1.6 G of 4.06 G elements per token still go through scalar dequantisation, which at the measured scalar rate is
+roughly half of the 1.68 s per token. The fused four already account for 2.43 G and are cheap.
+
+So the work is now a queue with sizes attached, not a guess: IQ2_XXS (0.621 G), NVFP4 (0.319 G), IQ3_S (0.271 G),
+Q6_K (0.248 G). None of them has a fused dot today -- `grep` for dot_row_iq2_xxs / dot_row_iq3_s / dot_row_nvfp4
+returns nothing -- so each needs a kernel mirroring its scalar dequantiser, verified against that dequantiser on real
+rows, and admitted only if the default lane stays at or below 1e-5.
