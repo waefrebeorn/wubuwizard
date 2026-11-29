@@ -2735,3 +2735,33 @@ That is the complete list; there is no other Win32 dependency in the block (no C
 
 Acceptance unchanged: IN2_GPU_F16=1 must beat the 1170 ms / 3-token median with parity still at 4.793/5.500/5.062e-06,
 and the dispatch is single-thread-only (shared scratch), so it must be measured against the 8-thread MoE split separately.
+
+### The f16 lane's data pipeline does not exist either -- measured before porting the loader
+
+Checked the premise before doing the loader work, because a port with nothing to load measures zero:
+
+    IN2_F16_DIR              read at wubu_inkling2_fwd.c:583 (no default; must be set)
+    .f16 files on the box    find ... -name 'idx*_*.f16'  ->  0
+    exporter for the layout  none: tools/dump_all_weights.c is 37 lines and writes ONE file, not indexed per-tensor
+                             sidecars; check_f16_scales.c only reads scales
+
+So the IN2_GPU_F16 lane needs THREE things, and only one of them is now solved:
+
+  1. a CUDA library exporting wubu_cuda_resident_f16_matvec      DONE -- builds today from src/wubu_cuda_f16.cu
+                                                                (26,720 bytes, exports matvec + gemm)
+  2. a host loader that works on Linux                           scoped exactly: 4 dlopen/dlsym shims + one
+                                                                opendir/readdir rewrite of the sidecar scan
+  3. an exporter that materialises idxNNNN_<tensor>.f16 from GGUF  DOES NOT EXIST
+
+Doing (2) alone would produce a lane that scans an empty directory and declines every call -- a green port with a silent
+zero. That is precisely the "instrument in a branch the engine doesn't take" failure this document has recorded before.
+
+Recommended order, so each step is measurable on its own:
+  a. Write the exporter (GGUF tensor -> f16 sidecar) and verify the files against the engine's own f16 conversion
+     (wubu_f16_bits.h is the single owner of f16 encoding -- no floating point in that conversion).
+  b. Port the loader (shims + opendir scan), delete the three no-op stubs.
+  c. Then measure: IN2_GPU_F16=0 vs 1 against the 1170 ms / 3-token median, parity digits unmoved, and separately against
+     the 8-thread MoE split because the dispatch is single-thread-only.
+
+Until (a) exists, the GPU question for the engine is not answerable by measurement -- which is the reason to build the
+exporter first rather than the loader.
