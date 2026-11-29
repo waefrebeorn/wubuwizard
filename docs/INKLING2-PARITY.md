@@ -737,3 +737,26 @@ uninitialised memory is NaN regardless of how good x is).
 
 Next, and it is two lines: scan `ok` immediately after the down call, and check whether `out` is calloc'd or free'd
 malloc for this token. Those are the last two candidates in this lane.
+
+## The destination is zeroed, so `ok` is the NaN -- and the down kernel is type 42
+
+moeout is calloc'd (wubu_inkling2_fwd.c:2035), so out[] starts at zero and `out += finite` cannot produce NaN. That
+removes the last alternative and forces the conclusion:
+
+    ok[] -- the down projection's output -- already holds NaN when in2_matvec_quant returns.
+
+in2_matvec_quant is honest on every return path, so the NaN is written by the dot itself. The expert `down` tensors
+are type 42 (Q2_0), and the kernel branch for that type is a hand-written AVX2 routine:
+
+    if (fast_ty == 42) dot_row_q2_0(rawrow, x, n_in, &y[o]);
+
+So the suspect is dot_row_q2_0: it writes y[o] unconditionally, so its status contract cannot catch it, and a NaN out
+of a 2-bit unpack is exactly the shape of the IQ2/IQ3 kernel bugs already fixed in this tree.
+
+There is already a harness for this: tools/dot_test.c compares a row kernel against dequantise-then-dot (it is where
+the "12.64x, worst relative error 5.9e-08" measurement came from). Its sweep was on random block sets, not on the
+model's real expert data, which is how a NaN on real blocks survived it.
+
+Next: run dot_test's comparison over the ACTUAL first block of an expert `down` tensor from this model, and check for
+non-finite output. A NaN there ends the hunt with a one-kernel fix; a clean result moves the question back to a
+stride, and the instrument list for that is already written down.
