@@ -2157,3 +2157,30 @@ and 3b which each spent set2's agreement for speed. That is the only condition u
 here, and it is now the standard: bit-identical or it does not go in.
 
 Kept. IQ3_XXS is no longer a dequantise-then-dot path, and the 5.68% profile entry is gone.
+
+## The other three fused kernels are NOT bit-identical. That is where the residual lives.
+
+IQ3_XXS was made bit-identical by matching in2_dot_f32_avx2's two-accumulator partition. So the same question was asked
+of the rest, using the self-checks that were already in the tree -- one run, no code changes:
+
+    Q6CHECK      rel 1.126e-06   (type 14, n_out 3072)   not bit-identical
+    I2CHECK      rel 2.825e-06   (type 16, n_out 2304)   not bit-identical
+    IQ2SCHECK    rel 2.786e-06   (type 22, n_out 2304)   not bit-identical
+    I3CHECK      rel 0.000e+00   8/8 rows exact          bit-identical
+
+Which reframes the end-to-end figure: the shipping lane's 4.793e-06 has been described in this document as "float32
+accumulation order, irreducible". It is not irreducible. Three fused kernels are summing in a different partition than
+the reference, each contributing ~1e-6 at the dot level, and the end-to-end number is the accumulation of that.
+
+The recipe is the same one that worked for IQ3_XXS, and it is mechanical: in2_dot_f32_avx2 keeps s0 on 8-element chunks
+0, 2, 4, ... and s1 on chunks 1, 3, 5, ... and merges once at the end; each fused kernel emits a known number of
+elements per step, so its chunks map onto s0/s1 by chunk parity (for IQ3_XXS the emitter is 8 elements per grid pair, so
+it was simply l parity). Alternate two accumulators, use FMA, merge once, reduce -- and the self-check should read
+exactly 0.000e+00 like IQ3_XXS does.
+
+Order to do them in, by measured error: IQ2_XXS (2.825e-06) and IQ2_S (2.786e-06) are the biggest, Q6_K (1.126e-06)
+smallest. Each is a small, verifiable change with a binary acceptance test -- self-check 0.000e+00 and the parity digits
+must not move -- which is exactly the standard this session converged on.
+
+Not attempted here: the context is nearly spent and this is three kernels' worth of careful work, not one. The finding
+and the method are the deliverable.
