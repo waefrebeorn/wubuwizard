@@ -1934,13 +1934,8 @@ WUBU_EXPORT int wubu_cuda_matvec_iq3xxs(const void *d_w, const void *d_q8, float
 
 /* ---------- device-resident weights + on-device activation quantizer ---------- */
 
-WUBU_EXPORT void *wubu_cuda_alloc(unsigned long long bytes)
-{
-    void *p = NULL;
-    if (bytes == 0) return NULL;
-    if (cudaMalloc(&p, (size_t)bytes) != cudaSuccess) return NULL;
-    return p;
-}
+/* wubu_cuda_alloc() is owned by cuda_kernels.cu (declared in cuda_kernels.h as float*(size_t)); this file
+ * must not define a second one under the same name with a different signature. */
 
 WUBU_EXPORT int wubu_cuda_upload(void *d_dst, const void *h_src, unsigned long long bytes)
 {

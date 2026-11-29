@@ -2491,3 +2491,36 @@ a build variant is not a duplicate module.
 
 Progress on the link, in order: undefined references 41 -> 3 -> 0; duplicate symbols 25 -> now 23 after skipping the
 two stubs (wubu_dims_stub.c test-only, wubu_dims_gpu_stub.c superseded) and removing quantized_matmul_fixed.c.
+
+## Duplicate resolution, pass 1: three done, 14 symbols left, undefined still zero
+
+Working one collision at a time, deciding each from the header (which copy is declared for callers) rather than from
+whichever copy the linker names second:
+
+  * `wubu_diag_record` -- REUSE OF A NAME WITH TWO DIFFERENT SIGNATURES. wubu_diag.h declares
+    `int wubu_diag_record(wubu_diag_t*, wubu_diag_kind, int, float, float)`; wubu_diagnosis.h declared
+    `int wubu_diag_record(wubu_diag_loop_t*, const wubu_diag_record_t*)`. Linked together, one silently shadows the other
+    and every call passes arguments of the wrong type. Renamed the loop variant to `wubu_diag_loop_record` in the header
+    and at its 2 sites. This was a latent correctness bug, not just a link error.
+  * `wubu_iq2xxs_grid_bytes` / `_ksigns_bytes` -- identical one-line accessors in gguf_reader.c and dequant_iq2_xxs.c,
+    each exposing its own file's static table. dequant_iq2_xxs.c never calls them (0 uses); gguf_reader.c owns the
+    tables and is what inkling2_fwd.c and the GPU benches call. Removed the pair from dequant_iq2_xxs.c.
+  * `wubu_cuda_alloc` -- cuda_kernels.cu defines `float *wubu_cuda_alloc(size_t)` and cuda_kernels.h declares exactly
+    that; wubu_cuda_quant.cu defined `void *wubu_cuda_alloc(unsigned long long)`. Removed the copy, kept the owner.
+
+Result: multiple definitions 25 symbols -> 14. Undefined references remain ZERO.
+
+Still to resolve (each a name collision between two live modules, same treatment):
+  g4_gpu_init, g4_gpu_destroy            (gpu_gemma4.cu vs gpu_gemma4_forward.cu)
+  wubu_model_init, wubu_generate         (wubu.o vs wubu_model.o / wubu_generate.o)
+  wubu_model_checkpoint, _rollback       (wubu_model.o vs wubu_model_ckpt.o)
+  wubu_mobius_gyrate                     (wubu_mobius.o vs wubu_mobius_new.o)
+  wubu_bonzi_empathy                     (wubu_bonzi.o vs wubu_bonzi2.o)
+  wubu_mem_dedup                         (wubu_agentic_mem.o vs wubu_hopfield3.o)
+  wubu_topk_route                        (two files)
+  wubu_ngram_cascade_create/_free/_propose/_update  (two files each)
+
+The method that is working, and the reason it must stay one-at-a-time: check the HEADER for the declared signature. The
+file whose signature the header declares owns the symbol; the other either gets renamed (if it is a genuinely different
+operation that borrowed the name) or loses the definition (if it is a plain copy). Guessing which of two same-named
+functions is "the real one" from file names is how the wrong one gets deleted.

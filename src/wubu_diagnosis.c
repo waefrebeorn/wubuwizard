@@ -57,7 +57,7 @@ static int push_fitness_cell(wubu_diag_loop_t *loop, wubu_fitness_cell_t *out,
     return slot;
 }
 
-int wubu_diag_record(wubu_diag_loop_t *loop, const wubu_diag_record_t *rec)
+int wubu_diag_loop_record(wubu_diag_loop_t *loop, const wubu_diag_record_t *rec)
 {
     if (!loop || !rec) return -1;
     loop->batch = rec->batch;
@@ -91,7 +91,7 @@ wubu_diag_verdict_t wubu_diag_cycle(wubu_diag_loop_t *loop,
     if (!loop || !rec) return WUBU_DIAG_REJECT;
     loop->batch = rec->batch;
     loop->epoch = rec->epoch;
-    if (wubu_diag_record(loop, rec) != 0) return WUBU_DIAG_REJECT;
+    if (wubu_diag_loop_record(loop, rec) != 0) return WUBU_DIAG_REJECT;
 
     /* the mutation cycle: diagnose -> mutate -> validate */
     if (!loop->amoeba) return WUBU_DIAG_STASIS;

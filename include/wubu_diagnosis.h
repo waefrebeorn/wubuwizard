@@ -108,7 +108,9 @@ int wubu_diag_loop_init(wubu_diag_loop_t *loop, wubu_hive_t *tissue,
 
 /* L2: record one batch's diagnosis. The hive is the ONLY fitness
  * recorder: this writes a fitness cell + feeds the amoeba. */
-int wubu_diag_record(wubu_diag_loop_t *loop, const wubu_diag_record_t *rec);
+/* Named distinctly from wubu_diag_record() in wubu_diag.h: that one takes (wubu_diag_t*, kind, cell, value, meta).
+ * Sharing the name made the two definitions silently shadow each other at link time. */
+int wubu_diag_loop_record(wubu_diag_loop_t *loop, const wubu_diag_record_t *rec);
 
 /* L3: run one closed-loop iteration (the mutation cycle):
  *   record -> amoeba diagnose -> mutate -> validate (loss tol + prover)
