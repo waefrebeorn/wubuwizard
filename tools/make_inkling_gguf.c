@@ -118,16 +118,39 @@ int main(int argc, char **argv)
         add("attn_k_conv.weight",      il, (uint64_t)conv, (uint64_t)KVD, 0);
         add("attn_v_conv.weight",      il, (uint64_t)conv, (uint64_t)KVD, 0);
         add("ffn_gate_inp.weight",     il, (uint64_t)D, (uint64_t)experts, 0);
+        /* The loader requires these and validate() never checks them; shapes come from how the forward
+         * uses each one, not from a guess: clips are indexed [h*head_dim + d] (fwd.c:1289), post-convs are
+         * the conv_stream weight with l_cache rows and d channels, res-queries are a per-channel mix. */
+        add("attn_norm.weight",        il, (uint64_t)D, 0, 0);
+        add("ffn_norm.weight",         il, (uint64_t)D, 0, 0);
+        add("attn_q_clip.weight",      il, (uint64_t)head_dim, (uint64_t)n_head, 0);
+        add("attn_rel_clip.weight",    il, (uint64_t)head_dim, (uint64_t)n_head, 0);
+        add("attn_post_conv.weight",   il, (uint64_t)conv, (uint64_t)D, 0);
+        add("ffn_post_conv.weight",    il, (uint64_t)conv, (uint64_t)D, 0);
+        add("ffn_res_query.weight",    il, (uint64_t)D, 0, 0);
+        if (il >= 1) add("attn_res_query.weight", il, (uint64_t)D, 0, 0);   /* block 0 has none by design */
+        add("exp_probs_b.bias",        il, (uint64_t)experts, 0, 0);
         add("ffn_down_exps.weight",    il, (uint64_t)d_ff_expert, (uint64_t)D, (uint64_t)experts);
         add("ffn_gate_up_exps.weight", il, (uint64_t)D, (uint64_t)(2 * d_ff_expert), (uint64_t)experts);
         if (il >= core_start && il < core_end) {
-            add("loop_k_gain.weight",   il, (uint64_t)gate_rank, (uint64_t)D, 0);
-            add("loop_k_forget.weight", il, (uint64_t)gate_rank, (uint64_t)D, 0);
-            add("loop_k_down.weight",   il, (uint64_t)(2 * D), (uint64_t)gate_rank, 0);
+            /* Four slots, not one: the loop has a message gate per slot (attn/k/v/mlp), and validate()
+             * only ever checked the k trio. */
+            static const char *slots[4] = { "attn", "k", "v", "mlp" };
+            for (int s = 0; s < 4; ++s) {
+                char fam[48];
+                snprintf(fam, sizeof fam, "loop_%s_gain.weight", slots[s]);
+                add(fam, il, (uint64_t)gate_rank, (uint64_t)D, 0);
+                snprintf(fam, sizeof fam, "loop_%s_forget.weight", slots[s]);
+                add(fam, il, (uint64_t)gate_rank, (uint64_t)D, 0);
+                snprintf(fam, sizeof fam, "loop_%s_down.weight", slots[s]);
+                add(fam, il, (uint64_t)(2 * D), (uint64_t)gate_rank, 0);
+            }
         }
     }
     add("token_embd.weight", -1, (uint64_t)D, (uint64_t)vocab, 0);
     add("output.weight",     -1, (uint64_t)D, (uint64_t)vocab, 0);
+    add("output_norm.weight", -1, (uint64_t)D, 0, 0);
+    add("loop_res_query.weight", -1, (uint64_t)D, 0, 0);
 
     const uint64_t align = 32;
     uint64_t off = 0;

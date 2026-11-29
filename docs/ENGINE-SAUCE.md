@@ -80,8 +80,22 @@ reader (v3, 25 tensors parsed), the Inkling probe, and a real `mmap` + `posix_ma
 loader instead of the Windows-only `CreateFileMapping`/`PrefetchVirtualMemory`.
 Measured kernel here: AVX2 IQ2_XS 6.53 GMAC/s vs 0.34 GMAC/s scalar (19.1x) at 2.31 bpw.
 
-**Not** built here: the CUDA path (all the mma/device work in section 2), and no
-Inkling-2 model file exists on this machine, so no forward pass has run on Linux yet.
+**A forward pass now runs on this box** — on a model we author ourselves
+(`tools/make_inkling_gguf.c`): 115 tensors, 1.3 MB, probe accepts the metadata, the loader
+resolves every required tensor, and generation produces `IDS: 1 7 184 50 117 212` at 133 tok/s
+(tiny model, so that number says nothing about the real one). The engine's own oracle holds on
+it: the KV-cache path and `IN2_NO_KV` full recompute produce **identical ids**. Gated by
+`tests/test_own_model.sh` (7 checks), mutation-proven by dropping `ffn_norm` from the writer:
+4 missing tensors, no ids, 3 failures; restored, 7/7.
+
+Two contract lessons from building that model, both recorded in the writer:
+`block_count` is the LOGICAL layer count (`n_phys = block_count - (loops-1)*core_len`), and
+`validate()` is **not** the load contract -- a file can report "tensor map problems=0" and still
+fail `wubu_inkling2_load()`, which resolves ~30 families per block against validate()'s 15.
+
+**Not** built here: the CUDA path (all the mma/device work in section 2). No real Inkling-2
+model exists on this machine, so every number in section 2 remains the Windows box's, not this
+box's.
 
 ## 6. The loop and the cache: answered in-tree, not by guessing
 
