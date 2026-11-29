@@ -2524,3 +2524,29 @@ The method that is working, and the reason it must stay one-at-a-time: check the
 file whose signature the header declares owns the symbol; the other either gets renamed (if it is a genuinely different
 operation that borrowed the name) or loses the definition (if it is a plain copy). Guessing which of two same-named
 functions is "the real one" from file names is how the wrong one gets deleted.
+
+## wubu.c is a legacy monolith, and its collisions are a two-generations problem
+
+Measured before touching it: wubu.o defines 13 globals, 11 of them unique to it, and only THREE of those are referenced
+by any other object (wubu_buf_alloc, wubu_forward, wubu_last_logits). So the file cannot simply be dropped from the
+build -- deleting it would break three live callers -- but it cannot simply stay either, because it also defines
+wubu_model_init, wubu_model_checkpoint, wubu_model_rollback and wubu_generate, which the newer split modules
+(wubu_model.c, wubu_model_ckpt.c, wubu_generate.c) define too.
+
+And the signatures do not agree, which is worse than a duplicate:
+
+    include/wubu.h:127          int wubu_model_init(wubu_model_t *m, float *embedding, float *final_norm, ...)
+    include/wubu_generate.h:44  int wubu_generate(wubu_model_t *model, const int *prompt, int n_prompt, ...)
+    include/wubu.h:145          size_t wubu_generate(wubu_model_t *m, wubu_buf_t *b, ...)
+    tools/bench_512k_full.c:1483   wubu_model_init(&model, model_path)      <- a THIRD shape
+
+So wubu_model_init exists as (model, float*, float*, ...) in one header and as (model*, const char*) at a call site. At most
+one of those can be correct, and a link that happened to resolve would silently call a function with mismatched arguments.
+
+This is the same class of bug as wubu_diag_record: two generations of the same API sharing a name, where a green build
+hides wrong-typed calls. Resolving it means deciding which generation is current -- which is a design decision about the
+module boundary between wubu.c and the wubu_model_* family, not a mechanical edit. It is deliberately NOT rushed here.
+
+State, verified after the header changes: the ENGINE still builds clean and parity is byte-identical at
+4.793 / 5.500 / 5.062 e-06 with argmax MATCH, so none of this bench work has touched the inference path. Link state for
+the bench: undefined references 0, multiple definitions 14 symbols.
