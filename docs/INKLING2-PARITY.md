@@ -513,3 +513,24 @@ in the non-matvec half of in2_layer_sliding -- the half this session has not ins
 
 Instrument for the next run: NANSCAN the intermediate buffers of layer 0 in order (bias table, alpha, logits,
 attn_out, post-conv) and the first one that goes non-finite is the operation.
+
+## The NaN starts at layer 0's FIRST projection, and MVNAN could not see it
+
+Ordered NANSTEP scans of the non-matvec intermediates:
+
+    NANSTEP rs_all  bad=384  first=0     <- the whole rel-state buffer
+    NANSTEP sink    bad=24   first=0
+    NANSTEP bias    bad=24576 first=0
+
+rs_all is filled by in2_matvec_nt(&L->wrel, xn, ...) and then clipped. It is already entirely NaN at the first
+scan point of layer 0, so the failure is at the FIRST matvec of the layer, not in the attention loop.
+
+That also means MVNAN's clean report for layer 0 was a blind spot, not evidence: MVNAN instruments the exact
+fallback's in2_matvec, and this call never reached it. So wrel goes NaN through a lane that is neither the
+instrumented fallback nor covered by IN2_DQNAN (which only inspects buffers materialised by in2_tensor_to_f32).
+The borrow path and any per-type kernel selected inside in2_matvec_nt_impl are the remaining candidates, and both
+are upstream of the two instruments already in place.
+
+Next instrument, and it closes this: log at the TOP of in2_matvec_nt (before any lane is chosen) the tensor name,
+type, n_in, n_out, plus whether the output contains non-finite values after the call -- that covers every lane
+including borrow, kernel and GPU, which is where the previous two instruments stopped.

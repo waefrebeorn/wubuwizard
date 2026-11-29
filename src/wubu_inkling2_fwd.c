@@ -1811,7 +1811,21 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
         else if (in2_matvec_nt(ctx, &L->sink, xn, n_tok, d, NH, sink) != WUBU_INKLING2_OK) rc = WUBU_INKLING2_ERR_IO;
         for (int t = 0; t < n_tok; ++t) in2_l2_clip(rs_all + (size_t)t * NH * DREL, rcl, NH, DREL, 8.0f);
     } else { rc = WUBU_INKLING2_ERR_IO; if (DBG) fprintf(stderr, "[L%d] rel/sink failed rcl=%p P=%p\n", il, (void*)rcl, (void*)P); }
+
+/* Ordered scan of layer-0's non-matvec intermediates. MVNAN proved the matrix products are finite in and finite
+ * out up to blk.1, so the NaN is produced by one of these buffers; the FIRST tag to report bad elements is the
+ * operation responsible, in execution order. */
+#define IN2_NAST(tag, ptr, n) do {                                                   \
+    if (getenv("IN2_NANSTEP") && (ptr)) {                                            \
+        int64_t _b = 0, _f = -1;                                                     \
+        for (int64_t _i = 0; _i < (int64_t)(n); ++_i)                                \
+            if (!isfinite((ptr)[_i])) { if (_f < 0) _f = _i; ++_b; }                 \
+        if (_b) fprintf(stderr, "NANSTEP %-10s bad=%lld first=%lld\n", (tag),         \
+                        (long long)_b, (long long)_f);                               \
+    } } while (0)
     if (DBG) fprintf(stderr, "[L%d] step4 rc=%d\n", il, rc);
+    IN2_NAST("rs_all", rs_all, (int64_t)n_tok * NH * DREL);
+    IN2_NAST("sink",   sink,   (int64_t)n_tok * NH);
 
     TKPH(3);
     /* 5. attention per head. The bias table is token-dependent, so it is recomputed per token; the
@@ -1826,6 +1840,7 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
             const int kvh_stride = NH / NKV;
             /* bias table from the already-clipped per-token relative vector */
             in2_rel_bias_table(rs_all + (size_t)t * NH * DREL, P, NH, DREL, EXT, bias);
+            IN2_NAST("bias", bias, (int64_t)NH * EXT);
             for (int hh = 0; hh < NH; ++hh) {
                 const int kvh = hh / kvh_stride;
                 /* Positions are addressed globally so the same loop serves a full recompute (pos0 = 0, every key
