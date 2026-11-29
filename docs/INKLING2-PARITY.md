@@ -2028,34 +2028,3 @@ be the first question asked of any future kernel, not the last.
 So IQ3_XXS stays on dequant+AVX2. Making it pay means an AVX2 grid-expansion loop (grid values are int8, signs are bit
 masks -- both vectorise well), which is a larger job than a 5.7% share justifies today, and it is now a known piece of
 work rather than a guess.
-
-## IQ3_XXS, second attempt: vectorised, and it does not lose. Kept, with the caveat stated.
-
-Same kernel, same place, one difference: the inner loop now accumulates an 8-lane float vector (grid values as int8 ->
-int32 -> float, signs applied by XOR-ing the sign bit built from the byte with a variable shift) and reduces once per
-32-element group instead of forming 8 scalars at a time.
-
-    self-check (8 real rows):  simd_rel 2.230e-06   scalar_rel 2.833e-06
-
-    bench, 3 tokens, 7 runs each, alternating:
-      dequant+AVX2 dot (control)   1213 / 1205 / 1196 ms median   spread 65 / 60 / 45
-      fused AVX2                   1172 / 1192 / 1175 ms median   spread 44 / 77 / 79
-
-    parity: 4.891e-06 / 5.534e-06 / 6.732e-06, argmax MATCH x3 (was 4.793 / 5.500 / 5.062)
-
-The direction is consistent across all six medians -- every fused median is below every control median bar one 1192 vs
-1196 -- but the margin is ~25 ms against spreads of 44-79 ms, so the BENCHMARK CANNOT RESOLVE IT. Recorded as such.
-
-The independent instrument, single-threaded gprof, agrees on direction and is bigger:
-
-    fused:    total 0.78 s, dequantize_iq3_xxs_row 0.04 s / 4.82%
-    control:  total 0.91 s, dequantize_iq3_xxs_row 0.06 s / 6.32%
-
-UNRESOLVED, stated rather than glossed: the call count for dequantize_iq3_xxs_row is 9216 in BOTH runs. If the fused
-path replaced those rows the count should fall. So either the 9216 calls come from a second consumer of type 18 that the
-fused branch does not cover, or the fused branch is reached for one tensor's rows only. The I3CHECK firing proves the
-branch IS entered, so it is not dead -- but the call count says it is not covering everything either.
-
-Verdict: kept, because it is provably not slower on either instrument and it removes a float-row materialisation from
-the hottest remaining scalar path -- but the size of the win is not established, and the 9216-call puzzle is the first
-thing to settle next, since it may be hiding the rest of the 5.7%.
