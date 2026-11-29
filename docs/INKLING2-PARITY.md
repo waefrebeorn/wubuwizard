@@ -402,3 +402,33 @@ returning sentinel logits because the float fallback is broken.
 
 Next: give the fallback an honest exact lane (dequant to float, dot in float) and make IN2_NOFAST produce numbers.
 A gate cannot compare against a reference through an approximation it cannot switch off.
+
+## Correction that matters: the weights proof measured the wrong function
+
+Two readers exist, and I conflated them.
+
+    gguf_read_tensor_f32   -> per-type dequantize_*_row   (used by my comparison tool)
+    wubu_inkling2_read_f32 -> gguf_dequantize            (used by in2_tensor_to_f32, i.e. by the engine)
+
+Measured on blk.0.attn_q.weight (type 14), same file:
+
+    in2_tensor_to_f32 vs gguf_read_tensor_f32:  identical False
+                                                max|d| 220,672,000
+                                                zeros 4,876,474 of 7,077,888 (69%)
+
+and on output.weight (type 23): in2_tensor_to_f32 yields 768 NaN on top of that, while gguf_read_tensor_f32 is
+clean. Cache disabled makes no difference, so this is not the DQ cache.
+
+So "the weights are bit-identical to the reference, max|d| 0" was TRUE of gguf_read_tensor_f32 and FALSE of the
+path the engine runs. It is retracted as evidence about the engine: it proves the FILE is read correctly by one
+reader, not that the engine reads it correctly. That is the difference between a green test and a meaningful one,
+and it is the same mistake as the ids-only gate earlier in this session.
+
+Two separate defects are now in view, and they explain different symptoms:
+1. DEFAULT path: Q8_K int8 activation quantisation in the kernel (wubu_inkling2_fwd.c:985-1002) -> the measured
+   1.6% at layer 0 q, with xn and the scale verified independently.
+2. FALLBACK path: gguf_dequantize (the switch at gguf_reader.c:~1540) returns garbage for these K/IQ types ->
+   IN2_NOFAST produces NaN logits and is unusable as the exact lane.
+
+The next test is exactly one comparison: run gguf_dequantize and dequantize_*_row on the SAME 256-element block and
+find the first element that differs. 69% zeros means it writes a fraction of what it should.
