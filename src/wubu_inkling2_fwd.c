@@ -966,6 +966,24 @@ static int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int6
         /* The bytes themselves. A clean x with a NaN y and a successful read means the block DECODES to NaN, and the
          * only fields that can do that are the scale (f16: 0x7c00 inf, 0x7e00 NaN) or a garbage exponent. Print the
          * first eight bytes of the offending row so the next step is inspection rather than inference. */
+        /* Re-decode the offending row through THIS function's own path and inspect the floats. If the copy is
+         * finite, the decoded weights are innocent and the NaN is produced by the dot; if the copy is NaN, the
+         * decode is the producer. Guessing between these two has cost several runs already. */
+        if (b && t && t->info && first >= 0) {
+            float *chk = (float *)malloc((size_t)n_in * sizeof(float));
+            if (chk) {
+                const int rrc = in2_dequant_slice(ctx, t, elem_off + (int64_t)first * n_in, n_in, chk);
+                long cb = 0; int cf = -1;
+                for (int i = 0; i < n_in; ++i) if (!isfinite(chk[i])) { if (cf < 0) cf = i; ++cb; }
+                const int64_t _ro = elem_off + (int64_t)first * n_in;
+                fprintf(stderr, "YNANROW rc=%d bad=%ld first=%d v0=%g v1=%g row_off=%lld byte_off=%lld abs=%lld nbytes=%lld\n",
+                        rrc, cb, cf, (double)chk[0], (double)chk[1], (long long)_ro,
+                        (long long)gguf_raw_size(t->info->ggml_type, _ro),
+                        (long long)(t->file_offset + gguf_raw_size(t->info->ggml_type, _ro)),
+                        (long long)gguf_raw_size(t->info->ggml_type, n_in));
+                free(chk);
+            }
+        }
         if (b && t && t->info && first >= 0) {
             const int64_t ro = elem_off + (int64_t)first * n_in;
             const int64_t bo = gguf_raw_size(t->info->ggml_type, ro);

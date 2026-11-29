@@ -410,7 +410,23 @@ int wubu_inkling2_read(gguf_ctx *ctx, const wubu_in2_tensor_t *t, void *dst, int
         return WUBU_INKLING2_OK;
     }
 #endif
-    /* 64-bit seek: offsets in this file exceed 2 GB and a 32-bit seek silently reads the wrong bytes. */
+    /* 64-bit seek: offsets in this file exceed 2 GB and a 32-bit seek silently reads the wrong bytes.
+     *
+     * pread, NOT fseek+fread. The MoE lanes dequantise experts in an OpenMP team over ONE shared FILE*, and
+     * fseek/fread share a single file position: two threads interleave, each lands on the other's bytes, and a
+     * whole 256-element block decodes from another expert's data. The result is garbage that is frequently NaN,
+     * varies from run to run, and returns OK because every individual fread succeeded. pread carries the offset in
+     * the call, so it cannot be raced, and it leaves the stream position untouched for the sequential paths. */
+    const int fd = fileno(ctx->file);
+    if (fd >= 0) {
+        int64_t got = 0;
+        while (got < nbytes) {
+            const ssize_t r = pread(fd, (char *)dst + got, (size_t)(nbytes - got), (off_t)(t->file_offset + got));
+            if (r <= 0) return WUBU_INKLING2_ERR_IO;
+            got += r;
+        }
+        return WUBU_INKLING2_OK;
+    }
     if (wubu_fseek64(ctx->file, t->file_offset, SEEK_SET) != 0) return WUBU_INKLING2_ERR_IO;
     if (fread(dst, 1, (size_t)nbytes, ctx->file) != (size_t)nbytes) return WUBU_INKLING2_ERR_IO;
     return WUBU_INKLING2_OK;
@@ -429,6 +445,16 @@ static int in2_read_off(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t off, 
         return WUBU_INKLING2_OK;
     }
 #endif
+    const int fd = fileno(ctx->file);
+    if (fd >= 0) {
+        int64_t got = 0;
+        while (got < nbytes) {
+            const ssize_t r = pread(fd, (char *)dst + got, (size_t)(nbytes - got), (off_t)(base + got));
+            if (r <= 0) return WUBU_INKLING2_ERR_IO;
+            got += r;
+        }
+        return WUBU_INKLING2_OK;
+    }
     if (wubu_fseek64(ctx->file, base, SEEK_SET) != 0) return WUBU_INKLING2_ERR_IO;
     if (fread(dst, 1, (size_t)nbytes, ctx->file) != (size_t)nbytes) return WUBU_INKLING2_ERR_IO;
     return WUBU_INKLING2_OK;

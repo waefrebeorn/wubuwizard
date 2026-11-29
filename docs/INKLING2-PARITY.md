@@ -915,3 +915,32 @@ the NaN can come from. Two implementations of one format remain the defect regar
 
 Next: 1:1 test -- same 450 bytes, same activation, dequantise-then-dot against rows_iq1_s. One of them will disagree,
 and the reference formula above says which.
+
+## ROOT CAUSE: a race on the shared FILE* -- fseek+fread across OpenMP threads
+
+wubu_inkling2_read and in2_read_off used fseek64 + fread on ONE shared FILE*. Lane 3 dequantises the experts in an
+OpenMP team, so two threads share a single file position: each lands on the other's bytes, a whole 256-element block
+is decoded from a different expert's data, and the result is garbage that is frequently NaN -- while every individual
+fread succeeds, so the function returns OK.
+
+That single mechanism explains every anomaly this document recorded and mis-attributed:
+
+    non-deterministic    rows are bad in one run and clean in the next (YNANROW: bad=256 in one run, bad=0 in another)
+    block-shaped         bad=256 exactly, because a misplaced read is a block-sized unit of wrong data
+    rc=0 always          each read genuinely succeeded; only the DATA was wrong
+    real-model only      the tiny model has no OpenMP expert lane
+    finite in, NaN out   the input really is finite; the weights were read from the wrong place
+
+Fix: pread. The offset travels in the call, so it cannot be raced, and the stream position is left untouched for the
+sequential paths. Applied to wubu_inkling2_read and in2_read_off.
+
+Measured after the fix:
+    IN2_NOFAST, 3 runs: YNAN=0, YNANROW bad=0 (was 767 YNAN per run)
+    IN2_NOFAST logits: pos 0: 220:24.2859, no sentinel
+      against the fast lane's 220:24.3566 -- same argmax, gap 0.07 (0.3%) where the exact lane previously produced
+      nothing but sentinels
+
+Correction to record: the blame placed on "the IQ1_S dot path", "the type-42 kernel", "ok[] holding NaN" and
+"allocator garbage" was all downstream of this race. The decoder was verified correct against llama.cpp by corpus
+(grid 2048/2048 identical) and by scanning all 294912 rows of the tensor with zero non-finite results -- which is
+what a correct decoder looks like when the bytes it is given are not the ones asked for.
