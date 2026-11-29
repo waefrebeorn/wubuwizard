@@ -870,7 +870,11 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
     int exact_this_ty = 0;
     { const char *e = getenv("IN2_EXACT_TY");
       if (e && atoi(e) == (int)ty_mv) exact_this_ty = 1; }
-    if (getenv("IN2_NOFAST") == NULL && !exact_this_ty && t && t->info && wubu_iq_supported(ty_mv) && in2_ty_verified(ty_mv)) {
+    /* Expert kernels stay ON by default. Making them opt-in was tried and MEASURED WORSE: oracle mean|d| 0.0117 with
+     * them against 0.0151 without, so the fallback is not the more accurate path here and the change was reverted
+     * rather than kept for symmetry with the dense tier. */
+    if (getenv("IN2_NOFAST") == NULL && !exact_this_ty && t && t->info &&
+        wubu_iq_supported(ty_mv) && in2_ty_verified(ty_mv)) {
         const int q8_0_act = (ty_mv == 8 || ty_mv == 40 || ty_mv == 42);
         const int be = q8_0_act ? 32 : 256;
         const int64_t rb = (n_in % be == 0) ? gguf_raw_size(ty_mv, n_in) : -1;
@@ -1180,6 +1184,50 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
           if (all) return WUBU_INKLING2_OK; }
     }
     const int ty = (t && t->info) ? t->info->ggml_type : -1;
+    /* Exact-by-construction dense path: read the slab once, dequantise each row once, dot with the f32 activation.
+     *
+     * The measurements made this the honest default. Every int8-activation branch on this dispatcher was measured
+     * individually as "no effect" and yet they compound: with Q2_0 on the f32 kernel the layer-0 gap is 4.3e-04, and
+     * making the whole function exact takes it to 1.3e-07. Rather than fuse ten types one at a time and hope the sum
+     * lands near zero, the dense tier uses the float path that is already correct -- with the one optimisation the
+     * exact lane lacked: ONE bulk read for the slab instead of one read per row.
+     *
+     * IN2_NT_KERNELS restores the int8 kernels for A/B. */
+    if (t && t->info && n_out > 0 && nt > 0 && getenv("IN2_NT_KERNELS") == NULL) {
+        const int be_nt = (ty == 8 || ty == 40 || ty == 42) ? 32 : 256;
+        const int64_t rb_nt = (ty >= 0 && (n_in % be_nt) == 0) ? gguf_raw_size(ty, n_in) : -1;
+        if (rb_nt > 0) {
+            unsigned char *slab = (unsigned char *)malloc((size_t)rb_nt * (size_t)n_out);
+            if (slab) {
+                wubu_in2_tensor_t sh = *t;
+                const unsigned char *msrc = wubu_inkling2_map_ptr(ctx, &sh);
+                if (msrc || wubu_inkling2_read(ctx, &sh, slab, rb_nt * n_out) == WUBU_INKLING2_OK) {
+                    const unsigned char *src = msrc ? msrc : slab;
+                    /* Thread-local row buffer: the loop is parallel and a shared buffer is a data race (which is
+                     * exactly how the first version of this path produced mean|d| 3.5 instead of 1e-7). */
+                    static _Thread_local float *g_ntrow;
+                    static _Thread_local size_t g_ntrow_cap;
+                    #pragma omp parallel for if(n_out > 64)
+                    for (int j = 0; j < n_out; ++j) {
+                        if (g_ntrow_cap < (size_t)n_in) {
+                            free(g_ntrow);
+                            g_ntrow = (float *)malloc((size_t)n_in * sizeof(float));
+                            g_ntrow_cap = g_ntrow ? (size_t)n_in : 0;
+                        }
+                        float *r = g_ntrow;
+                        if (!r) continue;
+                        gguf_dequantize(src + (size_t)j * (size_t)rb_nt, ty, n_in, r);
+                        for (int i = 0; i < nt; ++i)
+                            Y[(size_t)i * (size_t)n_out + (size_t)j] =
+                                in2_dot_f32_avx2(r, X + (size_t)i * n_in, n_in);
+                    }
+                    free(slab);
+                    return WUBU_INKLING2_OK;
+                }
+            }
+            free(slab);
+        }
+    }
     /* Fused Q8_0 f32-activation path. THIS is the dispatcher the attention tensors use -- not in2_matvec_quant, whose
      * Q8_0 gate measured exactly zero effect on layer 0, and not quantized_matmul, whose fused branch was never
      * entered even once. Q8_0 is 85 tensors here and its int8 activation is the same order as the 2.8e-3 layer-0

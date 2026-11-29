@@ -1266,3 +1266,31 @@ the same family that measured "no effect individually" but compounds -- plus wha
 The next step is to make matvec_nt exact by construction (its float fallback is already correct; it needs the bulk-read
 treatment the exact lane got) and then re-measure speed, because at that point the shipping lane and the 1:1 lane are
 the same code and the only question left is throughput.
+
+## Fast lane: 0.2112 -> 0.0117 mean|d| (18x), argmax correct, exact lane still 6.4e-06
+
+Two structural changes, both measured before and after, both kept only because the number moved the right way:
+
+1. matvec_nt now runs exact by construction -- bulk read of the slab, dequantise each row once, dot with the AVX2 f32
+   dot. The int8 kernels there are the opt-in A/B path (IN2_NT_KERNELS). This is the dispatcher the attention tensors
+   use, and it took mean|d| from 0.1498 to 0.0117.
+
+   0.2112  original
+   0.1771  + fused IQ1_S
+   0.1498  + Q2_0 through dot_row_q2_0 (f32 activation)
+   0.0117  + matvec_nt exact by construction       max 0.0676 / 0.1360 / 0.1182, argmax MATCH x3
+
+2. The first version of that path was WRONG in a way worth recording: it shared one row buffer across the OpenMP rows
+   and produced mean|d| 3.5. A data race in a path whose whole purpose is exactness. Thread-local buffer, re-measured.
+
+3. An experiment that was measured and REVERTED: making the expert int8 kernels opt-in "for symmetry" gave mean|d|
+   0.0151 against 0.0117 with them on -- the fallback is NOT the more accurate expert path. Reverted rather than kept
+   because it looked tidier. Symmetry is not evidence.
+
+Gate: 12 passed, 0 failed; exact lane 6.428e-06 / 4.941e-06 on the two recorded oracle sets.
+
+What the residual 0.0117 is, plainly: not established. The dense tier is now exact and the two fused expert kernels are
+verified, so whatever remains sits in the expert int8 kernels (which are demonstrably better than the fallback, so they
+are not simply "wrong"), in the non-nt matvec path, or in the attention arithmetic itself -- rope, softmax or the f16 KV
+cache. The next instrument is a tap inside layer 0 at q/k/v/softmax, which is where this was heading before the
+dispatcher work paid off.
