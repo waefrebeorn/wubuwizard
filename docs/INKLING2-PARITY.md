@@ -1699,3 +1699,23 @@ instead of appearing as a mystery 127.
     names both prerequisites and exits 2 having measured nothing, instead of burying the one real signal in noise.
 
 CPU lane verified unchanged after all three: parity 4.793e-06 / 5.500e-06 / 5.062e-06, argmax MATCH x3.
+
+## Q5_K fused: correct on the first try and measurably SLOWER, so it does not ship
+
+Built on the fixed Q4_K 16-lane dot, so the arithmetic was right first time -- Q5KCHECK rel_max 6.501e-06 against its own
+dequantiser, parity 4.569e-06 / 5.080e-06 / 5.442e-06, argmax MATCH x3.
+
+    three tokens: 1.274 / 1.241 s fused   against 1.188 s on the dequantise-then-dot path
+
+Slower. The one extra bit per value costs more in nibble/bit unpacking than the dequantise-then-dot path pays for the
+float row it writes. That is the opposite of NVFP4/Q6_K/Q4_K (neutral) and it is the reason the kernel, its wiring and
+the exposure of dequantize_q5_K_row were all reverted together: a correct kernel that is slower is a regression with a
+good self-check, not an asset.
+
+Parity after the revert is identical to the committed state (4.793e-06 / 5.500e-06 / 5.062e-06), which is how the revert
+was confirmed rather than assumed.
+
+Standing result of the throughput work, measured end to end: 6.65 s -> 1.19 s for three tokens (5.6x), parity ~5e-06,
+gate 12/12. Of seven kernel attempts, three paid (IQ2_XXS, IQ2_XS, IQ2_S), three were neutral-but-correct and are kept
+(NVFP4, Q6_K, Q4_K), and one is slower and was removed (Q5_K). The two structural fixes -- the head's serial
+materialising fallback and the KV metadata rescans -- were worth more than any single kernel.
