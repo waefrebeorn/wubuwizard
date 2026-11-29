@@ -2184,3 +2184,29 @@ must not move -- which is exactly the standard this session converged on.
 
 Not attempted here: the context is nearly spent and this is three kernels' worth of careful work, not one. The finding
 and the method are the deliverable.
+
+## IQ2_XXS has a different obstacle: it reduces to a scalar INSIDE every block
+
+Read before editing, which is the lesson of the last three attempts:
+
+    float in2_dot_iq2_xxs_f32(const uint8_t *row, const float *x, int n_in) {
+        double sum = 0.0;
+        for (int b = 0; b < nb; ++b)
+            sum += (double)in2_dot_iq2_xxs_blk(row + b * IQ2_XXS_BLOCK_SIZE, x + b * QK_K);   // scalar per block
+        return (float)sum;
+    }
+
+Each 256-element block reduces to a scalar and is then accumulated in double. in2_dot_f32_avx2 instead keeps two float
+lanes alive across the WHOLE row and merges them once, so by the time IQ2_XXS finishes block 0 the reference has 8 lanes
+of partial sums and the fused path has one double. No amount of chunk reordering inside the block can restore that
+partition, which is why the fix is structural rather than arithmetic: the block kernel must return its two lane
+accumulators (or take them by pointer) so they persist across blocks, and only the final merge reduces to scalar.
+
+That is a signature change, not a tweak -- and it touches a kernel that is currently correct at 2.825e-06 and on the hot
+path. So it is deliberately NOT done here: it needs its own build, its own self-check (which must read 0.000e+00) and its
+own gate at 12/12 with unmoved parity digits, and it is worth doing when it can be given that attention rather than as the
+last act of a long context.
+
+The structural rule this adds to the record: a fused kernel can only be bit-identical to a lane-partitioned reference if
+it keeps the SAME lanes for the SAME element indices across the whole row. Any per-block reduction is a different
+partition by construction, no matter how carefully the inner loop is ordered.
