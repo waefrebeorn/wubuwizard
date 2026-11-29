@@ -1594,3 +1594,26 @@ Session total, measured end to end: 6.65 s -> 1.20 s for three tokens (5.5x) at 
 
 The two profile items accounted for 75% and both delivered their measured share: 34% and 27% respectively. That is what
 happens when the ordering comes from a profile instead of from an element-count table.
+
+## Re-profile after IQ2_XS and IQ2_S: the mass moved and is now spread
+
+Same method (gprof, -pg, one thread, one token). Total sampled work fell from 3.53 s to 0.88 s:
+
+    18.18%  313344 calls  in2_dot_iq2_xxs_f32      (fused; 0.26 ns/element -- near its floor)
+    10.23% 2654208 calls  in2_dot_iq2xs_blk        (fused, one call per 256-element block now)
+     9.09%  276480 calls  dot_row_nvfp4            (fused)
+     7.95%  147456 calls  in2_dot_iq1s_f32         (fused; 0.20 ns/element)
+     7.95%  106880 calls  in2_dot_q6k_f32          (fused)
+     6.82%  129024 calls  in2_dot_iq2s_f32         (fused)
+     6.82%   28801 calls  dequantize_q4_K_row      SCALAR
+     6.82%    9216 calls  dequantize_iq3_xxs_row   SCALAR
+     5.68%  342912 calls  in2_dot_q8_0_f32         (fused)
+     5.68%  201024 calls  in2_dot_iq4_xs_f32       (fused)
+     5.68%   34432 calls  dequantize_q5_K_row      SCALAR
+     2.27%   73617 calls  gguf_dequantize
+     2.27%      48 calls  in2_router               0.42 ms/call
+
+What remains is different in kind from what came before: no single function owns more than a fifth, and the top item is
+already at 0.26 ns/element, which is close to what this arithmetic costs. The one coherent block left is the scalar
+K-quant dequantisers -- Q4_K 6.82%, IQ3_XXS 6.82%, Q5_K 5.68%, together ~19% -- and in2_router at 0.42 ms per call for
+48 calls is worth a look precisely because that cost per call is not explained by 128 experts.
