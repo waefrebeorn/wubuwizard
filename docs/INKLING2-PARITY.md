@@ -1440,3 +1440,22 @@ silent self-check rather than by a wrong number -- the check is worth more than 
 
 Next instrument: thread-local timing around the three forward stages for a single token (attention block, MoE block,
 output head), so the next target is chosen by criticality instead of by element count.
+
+## The head is 23% of a token and its code path is not where the comments say
+
+    IN2_TIMETY stage line: embed+layers 4.22 s, head 0.698 s   (that run inflates the layer part; plain token 3.0 s)
+
+So the LM head is ~0.7 s of a 3.0 s token, on the serial tail where nothing overlaps it. Three attempts to attack it,
+all falsified by their own measurement:
+
+  * IN2_LOCK_HEAD          3.01 s vs 3.02 s -- no effect. Page residency is not the problem.
+  * F32 zero-copy path     wrote a branch that dots type-0 tensors straight out of the mapping instead of letting
+                           in2_tensor_to_f32 copy 1.85 GB per token. 3.03 s vs 3.01 s -- no effect, so the head is
+                           not taking that route. Branch REMOVED rather than left in the tree as unproven code.
+  * IN2_HEADTYPE print     added inside the visible head block; it never printed. The head code being read is not the
+                           head code that runs.
+
+Recording that plainly because it is the useful part: the head's 0.7 s is real and unattributed, and two of the three
+explanations I could read off the source were wrong. Next instrument is not another guess at that block -- it is to
+find the head's actual call site by symbol (the stage timer that produces the 0.698 s must bracket it) and instrument
+THERE, then attack whatever it shows.

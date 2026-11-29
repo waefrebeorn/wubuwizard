@@ -472,6 +472,11 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
                 }
             }
             head_done = 1;
+            if (getenv("IN2_HEADTYPE"))
+                fprintf(stderr, "HEADTYPE %s ty=%d dims=%d d=%d vocab=%d\n",
+                        (ot.info && ot.info->name) ? ot.info->name : "?",
+                        ot.info ? ot.info->ggml_type : -1,
+                        ot.info ? ot.info->n_dims : -1, d, cfg->vocab_size);
             /* in2_wall_now(), not clock(): on Windows clock() sums CPU time across threads, so a threaded
              * head reports ~7x its wall cost (measured 0.281 "s" for a ~40 ms GEMM). This is the same trap
              * that produced the impossible "4.44 s of experts inside a 3.4 s run". */
