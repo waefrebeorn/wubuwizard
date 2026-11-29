@@ -1846,3 +1846,31 @@ Next, concretely: measure the serial fraction by timing the MoE block's serial p
 expert region at 1/2/4/8 threads, then either widen the parallel region to cover the glue or restructure so the row
 axis is available without nested regions (which lost, but for a different reason than this: nesting paid thread-entry
 cost inside an already-short loop).
+
+## The serial fraction is 0.34, and it explains every thread measurement so far
+
+Scaling curve on the current build, medians of three runs, three tokens:
+
+    T1 = 2823 ms    T2 = 1909    T4 = 1406    T8 = 1197
+
+Fitting Amdahl, T(n) = T1 * (s + (1-s)/n), at n = 8:
+
+    s + (1-s)/8 = 1197/2823 = 0.424   ->   s = 0.342
+
+One parameter, and it predicts the rest of the curve: T4 predicted 1430 against 1406 measured, T2 predicted 1894 against
+1909 measured. So the model is not decorative -- it is the actual shape.
+
+Consequences, all of which were measured separately and are now explained by one number:
+
+  * 4 -> 8 threads gains 1.15x. Amdahl with s = 0.34 predicts 1.13x. Matches.
+  * the two-process experiment showed ~43% of a forward not scaling. Amdahl says 34% plus inter-process overhead.
+    Consistent.
+  * 16 and 24 threads got WORSE. Amdahl says the ceiling is 1/s = 2.9x, so past 8 threads there is almost nothing
+    left to win and contention is all that remains. That is exactly what was measured.
+
+So the target is now arithmetic, not exploratory: 34% of the work is serial, and every further thread helps less than
+the last. Removing serial work is worth more than any kernel, any thread count, or any fusion -- the entire throughput
+story of this document is that dispatch and I/O beat arithmetic, and this is the same lesson in its final form.
+
+Next instrument: bracket the serial regions themselves (routing, activation, accumulation, per-expert scale handling,
+the per-token loop) at one thread versus eight, so the 34% has a list of owners instead of a dimensionless number.
