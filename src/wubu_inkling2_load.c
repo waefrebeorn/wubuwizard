@@ -68,7 +68,11 @@ int wubu_inkling2_load(gguf_ctx *ctx, const wubu_inkling2_cfg_t *cfg, wubu_inkli
     resolve_global(ctx, "output.weight",          base, &m->out_w,     1);
     resolve_global(ctx, "output_norm.weight",     base, &m->out_norm,  1);
     resolve_global(ctx, "output_res_query.weight", base, &m->out_res_q, 0);
-    resolve_global(ctx, "loop_res_query.weight",  base, &m->msg_query, 1);
+    /* Optional, because the published file has no global with this name: it carries a per-block
+     * blk.N.loop_msg_query.weight [d, 4] instead. Nothing in the forward path reads m->msg_query (grep:
+     * resolved here and in the census only), so requiring it rejected a valid model over a tensor that
+     * changes no arithmetic. Recorded as absent instead of fatal. */
+    resolve_global(ctx, "loop_res_query.weight",  base, &m->msg_query, 0);
     resolve_global(ctx, "loop_kv_res_query.weight", base, &m->final_res_q, 0);
 
     static const char *slots[4] = { "attn", "k", "v", "mlp" };
@@ -115,16 +119,33 @@ int wubu_inkling2_load(gguf_ctx *ctx, const wubu_inkling2_cfg_t *cfg, wubu_inkli
          * silently dropped the mix across layers 1..5 and 18..23. */
         resolve_layer(ctx, il, "attn_res_query.weight", base, &L->attn_res_q, il >= 1 ? 1 : 0);
 
-        /* Loop layers: the four message gates. */
+        /* Loop layers: the four message gates.
+         *
+         * TWO SPELLINGS AGAIN. This engine's slot names are attn/k/v/mlp; the published Inkling-2-Mini
+         * file names them q/k/v/ffn with a "_ctrl" infix (blk.6.loop_q_ctrl_gain.weight). The mapping is
+         * derived, not assumed: k and v are spelled identically in both, and the two slot sets are the
+         * same size with the same shapes ([gate_rank, d] for gain/forget, [2d, gate_rank] for down,
+         * measured with gguf dims). Only two names are left unmatched on each side, so q->attn and
+         * ffn->mlp follow by elimination rather than by guess. */
+        static const char *slots_pub[4] = { "q", "k", "v", "ffn" };
         if (L->is_loop_layer) {
             for (int s = 0; s < 4; ++s) {
                 char fam[48];
-                snprintf(fam, sizeof fam, "loop_%s_down.weight", slots[s]);
-                resolve_layer(ctx, il, fam, base, &L->loop_down[s], 1);
-                snprintf(fam, sizeof fam, "loop_%s_gain.weight", slots[s]);
-                resolve_layer(ctx, il, fam, base, &L->loop_gain[s], 1);
-                snprintf(fam, sizeof fam, "loop_%s_forget.weight", slots[s]);
-                resolve_layer(ctx, il, fam, base, &L->loop_forget[s], 1);
+                if (!resolve_layer(ctx, il, (snprintf(fam, sizeof fam, "loop_%s_down.weight", slots[s]), fam),
+                                   base, &L->loop_down[s], 1)) {
+                    snprintf(fam, sizeof fam, "loop_%s_ctrl_down.weight", slots_pub[s]);
+                    resolve_layer(ctx, il, fam, base, &L->loop_down[s], 1);
+                }
+                if (!resolve_layer(ctx, il, (snprintf(fam, sizeof fam, "loop_%s_gain.weight", slots[s]), fam),
+                                   base, &L->loop_gain[s], 1)) {
+                    snprintf(fam, sizeof fam, "loop_%s_ctrl_gain.weight", slots_pub[s]);
+                    resolve_layer(ctx, il, fam, base, &L->loop_gain[s], 1);
+                }
+                if (!resolve_layer(ctx, il, (snprintf(fam, sizeof fam, "loop_%s_forget.weight", slots[s]), fam),
+                                   base, &L->loop_forget[s], 1)) {
+                    snprintf(fam, sizeof fam, "loop_%s_ctrl_forget.weight", slots_pub[s]);
+                    resolve_layer(ctx, il, fam, base, &L->loop_forget[s], 1);
+                }
             }
         }
 
