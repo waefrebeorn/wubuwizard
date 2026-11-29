@@ -860,3 +860,33 @@ kernel test could catch because those tests used the types the test author assum
 Next: unit-test our IQ1_S decoder on this exact block (byte offset 25905150) against the reference formula, element by
 element, and find the first element whose magnitude is unbounded. The block is named, the offset is known, and the
 input is 50 bytes -- this is now a 50-byte bug, not a model.
+
+## The IQ1_S decode is wrong in MAGNITUDE -- measured on the model's own bytes
+
+Probe /tmp/iq1s_probe.c: read a row's 450 bytes at the tensor's real base and decode with dequantize_iq1_s_row.
+
+    base=626201792 row_off=498878208 byte_off=97437150 abs=723638942
+    decoded 2304 elems: non-finite=0   out[0]=376.523 out[1]=41.8359 out[3]=-292.852
+
+    base=626201792 row_off=339618816 abs=692533592
+    decoded 2304 elems: non-finite=0   out[0]=58.0508 out[1]=522.457
+
+Two findings:
+
+1. Those rows decode FINITE standalone, yet the engine reports NaN for the same rows. So the engine is not decoding
+   the row the way this probe does -- it goes through a different IQ1_S implementation (wubu_iq_c11.c rows_iq1_s, the
+   dot path), and there are therefore TWO IQ1_S decoders in the tree. One of them is the NaN source, and the previous
+   section's attribution to "the decoder" was too coarse: it is the DOT-path decoder, not the dequant-row one.
+
+2. Independently and more seriously: the decoded magnitudes are absurd. A gate_up weight row whose own f16 scale is
+   ~5.6 with a 1..15 sub-scale factor must land near +-0.02..0.1, and these land at 41, 58, 376, 522. The grid lookup
+   or the delta application is wrong, so even the "clean" rows are wrong by 3-4 orders of magnitude.
+
+Finding 2 is the parity answer this file has been circling: a 1.6e-2 relative gap cannot come from activation
+quantisation while the WEIGHTS themselves are being decoded three orders of magnitude too large -- that would not
+produce a plausible model at all, which means the engine's actual dot path must be scaling differently, and the two
+implementations disagree.
+
+Next, and it is the same job twice: consolidate IQ1_S into ONE owner, then check it element-by-element against the
+reference formula (d, dl = d*(2*q + 1), delta = +-IQ1S_DELTA, grid byte) on these exact bytes. One implementation,
+one test, both defects visible.

@@ -974,8 +974,9 @@ static int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int6
                 wubu_in2_tensor_t sh = *t;
                 sh.file_offset = t->file_offset + bo;
                 (void)wubu_inkling2_read(ctx, &sh, raw, 8);
-                fprintf(stderr, "YNANBYTES ty=%d row_off=%lld byte_off=%lld raw=%02x%02x %02x%02x %02x%02x %02x%02x\n",
-                        t->info->ggml_type, (long long)ro, (long long)bo,
+                fprintf(stderr, "YNANBYTES ty=%d base=%lld row_off=%lld byte_off=%lld abs=%lld raw=%02x%02x %02x%02x %02x%02x %02x%02x\n",
+                        t->info->ggml_type, (long long)t->file_offset, (long long)ro, (long long)bo,
+                        (long long)(t->file_offset + bo),
                         raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7]);
             }
         }
