@@ -781,6 +781,15 @@ static float in2_dot_f32_avx2(const float *a, const float *b, int n);   /* one o
 int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
                      const float *x, int n_out, int n_in, float *y)
 {
+    if (getenv("IN2_TYSEEN") && t && t->info) {
+        static int seen[256];
+        int ty = (int)t->info->ggml_type;
+        if (ty >= 0 && ty < 256 && !seen[ty]) {
+            seen[ty] = 1;
+            fprintf(stderr, "TYSEEN %s ty=%d n_in=%lld n_out=%lld\n", "in2_matvec_quant_impl",
+                    ty, (long long)n_in, (long long)n_out);
+        }
+    }
     in2_ent_calls[1]++;
     if (n_in <= 0 || n_out <= 0) return WUBU_INKLING2_ERR_IO;
     in2_stage_note(t, n_out, n_in);
@@ -1392,6 +1401,15 @@ double in2_ty_macs[256];
 static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                   const float *X, int nt, int n_in, int n_out, float *Y)
 {
+    if (getenv("IN2_TYSEEN") && t && t->info) {
+        static int seen[256];
+        int ty = (int)t->info->ggml_type;
+        if (ty >= 0 && ty < 256 && !seen[ty]) {
+            seen[ty] = 1;
+            fprintf(stderr, "TYSEEN %s ty=%d n_in=%lld n_out=%lld\n", "in2_matvec_nt_impl",
+                    ty, (long long)n_in, (long long)n_out);
+        }
+    }
     if (n_in > 0 && n_out > 0) in2_stage_note(t, (int64_t)nt * n_out, n_in);
     /* f16 dense lane: this is the batched dense path the decode actually uses (wq/wk/wv/wo/wgate/wrel/head...).
      * Do each token's N=1 cuBLAS matvec serially here (single-threaded entry, before this function's own OpenMP),

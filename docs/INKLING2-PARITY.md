@@ -1977,3 +1977,30 @@ work not scaling.
 Which means the remaining win is not another kernel and not another thread: it is REMOVING the dequantise-then-dot
 paths wholesale -- either by making the whole expert path read a smaller number of bytes per token, or by giving the
 work to hardware with more bandwidth than eight cores' worth of scalar unpacking.
+
+## IQ3_XXS: two placements measured dead before the live one was found
+
+IQ3_XXS (type 18) is 5.68% of gprof at 9216 calls and the last dequantiser still expanding a float row before dotting
+it. A fused kernel was written to mirror dequantize_iq3_xxs_row exactly, and then two attempts to wire it produced no
+self-check output at all:
+
+  * placed in in2_matvec_quant_impl  -- the type never arrives there.
+  * placed on the `if (rowp)` fast_ty chain (bulk slab row path) -- also never reached: rawrow is not allocated for 18,
+    so type 18 falls to the generic gguf_dequantize branch of a DIFFERENT function.
+
+The instrument that answered it is IN2_TYSEEN, which reports the first time each type enters each dispatcher:
+
+    in2_matvec_nt_impl   ty=18  n_in=2304  n_out=3072
+    (type 18 never appears for in2_matvec_quant_impl)
+
+So type 18 lives in the attention path, nt_impl, with 2304 -> 3072 -- i.e. one of the q / gate+wo projections, which the
+phase timer independently reports at 16.4% and 16.2%. Two independent instruments agree on where the work is, and both
+say it is not where the code was patched.
+
+Both dead wirings and the kernel were removed rather than parked behind a flag: an unwired kernel is dead weight and a
+branch that cannot be reached is the exact failure this document has recorded four times. The fused kernel is preserved
+in the session log for the next attempt; it is correct by construction (same block layout, same sign masks) but unproven,
+and unproven code does not stay in the tree.
+
+Next, concretely: wire the fused kernel INSIDE in2_matvec_nt_impl's own row loop, where TYSEEN says type 18 actually
+arrives, and let its self-check run there before any timing claim.
