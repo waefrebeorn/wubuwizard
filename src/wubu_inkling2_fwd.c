@@ -911,6 +911,18 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
         actq = (in2_act_q8 *)malloc(((size_t)n_in / 32) * sizeof(in2_act_q8));
         if (actq) in2_act_quantise(x, n_in / 32, actq);
     }
+    /* One read for the whole slab this matvec needs (see the per-row comment below). */
+    unsigned char *bulk = NULL;
+    int64_t bulk_rb = (t && t->info) ? gguf_raw_size(t->info->ggml_type, n_in) : -1;
+    if (bulk_rb > 0 && n_out > 0) {
+        bulk = (unsigned char *)malloc((size_t)bulk_rb * (size_t)n_out);
+        if (bulk) {
+            wubu_in2_tensor_t sh = *t;
+            const int64_t bo = (elem_off == 0) ? 0 : gguf_raw_size(t->info->ggml_type, elem_off);
+            sh.file_offset = t->file_offset + bo;
+            if (wubu_inkling2_read(ctx, &sh, bulk, bulk_rb * n_out) != WUBU_INKLING2_OK) { free(bulk); bulk = NULL; }
+        }
+    }
     for (int o = 0; o < n_out; ++o) {
         if (rawrow) {
             const int64_t eo   = elem_off + (int64_t)o * n_in;
@@ -938,7 +950,12 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                 }
             }
         }
-        if (in2_dequant_slice(ctx, t, elem_off + (int64_t)o * n_in, n_in, row) != WUBU_INKLING2_OK) {
+        /* Bulk read, not one read per row. in2_dequant_slice issues a pread per call, so a materialised matvec was
+         * 2304 syscalls for one 5 MB slab -- and the fast lane's single bulk read was the entire speed difference
+         * between them (9.4 s against 2.1 s for three tokens). One read, then decode each row out of the buffer. */
+        if (bulk) {
+            gguf_dequantize(bulk + (size_t)o * (size_t)bulk_rb, t->info->ggml_type, n_in, row);
+        } else if (in2_dequant_slice(ctx, t, elem_off + (int64_t)o * n_in, n_in, row) != WUBU_INKLING2_OK) {
             free(actq);
             free(rawrow);
             free(row);
@@ -954,6 +971,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
          * records in, which is the only precision the caller can see. */
         y[o] = in2_dot_f32_avx2(row, x, n_in);
     }
+    free(bulk);
     free(actq);
     free(rawrow);
     free(row);

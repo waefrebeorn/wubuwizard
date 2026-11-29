@@ -1065,3 +1065,24 @@ Order of work from here, in the order the measurements justify:
   2. re-measure the exact lane against 2.12 s -- if it lands near the fast lane, the int8 activation kernels become
      unnecessary and the shipping lane IS the 1:1 lane, which is the whole point;
   3. only if it still trails, work on the arithmetic.
+
+## Three suspects measured and eliminated: the exact lane's cost is scalar dequantisation itself
+
+    exact, dequant cache ON                    9.42 s
+    exact, dequant cache OFF (IN2_NO_DQ_CACHE) 9.47 s   -> the whole-tensor clone is not the cost
+    exact, one bulk read instead of 2304 preads 9.61 s  -> syscall count is not the cost
+    exact, AVX2 f32 dot instead of scalar      9.48 s   -> the dot is not the cost
+    fast lane, int8 kernels                     2.12 s
+
+Each hypothesis was measured, not argued. What is left after all four is the only thing they shared: for every matvec
+the exact lane expands packed weights to f32 element by element in scalar code (5.3 M elements per 2304x2304 dense
+matrix, ~6 such per layer visit, 48 visits, 3 loop passes, 3 tokens), while the fast lane's int8 kernels never expand
+anything -- they consume the packed layout directly.
+
+So the gap is throughput of dequantisation, and the way to close it without giving back the 4.2e-6 parity is a FUSED
+kernel: expand a block's packed weights into registers (vectorised, not per element) and FMA them against f32
+activations in the same pass. That keeps activations exact -- no Q8_K -- and removes the materialised f32 matrix, which
+is what makes the exact lane slow. IQ4_XS first: it is the 27 MB dense type and appears six times per layer visit.
+
+The bulk read is kept even though it bought no measurable time: one read instead of 2304 per matvec is correct on its
+own terms, and the numbers above say plainly that it is not the lever.
