@@ -814,7 +814,10 @@ test_iq2_xxs_dot: tools/test_iq2_xxs_dot.c src/gguf_reader.o src/dequant_iq2_xxs
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # Test runners
-test: test_ssm
+test_own_model:
+	@bash tests/test_own_model.sh
+
+test: test_ssm test_own_model
 	./test_ssm
 
 test_nested_ssm_run: test_nested_ssm
