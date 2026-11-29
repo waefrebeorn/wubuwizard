@@ -546,6 +546,9 @@ g4_gpu_ctx_t *g4_gpu_init(int max_tokens, int max_ctx, int n_layers) {
     ctx->max_tokens = max_tokens;
     ctx->max_ctx = max_ctx;
     ctx->n_layers = n_layers;
+    /* Worst-case quantised row size: Q4_K stores 18 bytes per 32 elements plus an 18-byte header.
+     * Carried over from the gpu_gemma4.cu initialiser, which was the only place setting it. */
+    ctx->max_row_bytes = (size_t)(G4_HEADS * G4_FULL_HEAD_DIM) * 18 / 32 + 18;
 
     /* Create CUDA streams */
     for (int i = 0; i < G4_GPU_N_STREAMS; i++) {

@@ -2631,3 +2631,25 @@ Same standing for the other two, with what is already known:
 Handoff state: bench link has undefined=0 and 5 duplicate symbols left (g4_gpu_init, g4_gpu_destroy, wubu_mem_dedup,
 wubu_model_checkpoint, wubu_model_rollback); 561 C + 25 CUDA objects compile. The engine is unaffected and verified:
 parity 4.793 / 5.500 / 5.062 e-06, argmax MATCH.
+
+## g4_gpu_init merged: the 94-line initialiser won, max_row_bytes carried across
+
+Executed the merge the previous entry scoped. The two initialisers were compared line by line first:
+
+    gpu_gemma4.cu          47 lines: cublasCreate, stream[0] only, cudaMallocAsync for scratch/q/k/v/attn/ffn/hidden,
+                                    and the only assignment of ctx->max_row_bytes
+    gpu_gemma4_forward.cu  94 lines: all three streams, the contiguous weight pool (with a retry path), cublasCreate,
+                                    cudaMalloc for the activation buffers, pinned staging buffers
+
+The forward version is the superset in every respect except one. So:
+  * carried the max_row_bytes assignment into gpu_gemma4_forward.cu's initialiser, with the reason in the comment
+    (Q4_K stores 18 bytes per 32 elements plus an 18-byte header) and computed from the same expression the old copy used:
+    (G4_HEADS * G4_FULL_HEAD_DIM) * 18 / 32 + 18
+  * removed g4_gpu_init (47 lines) and g4_gpu_destroy (24 lines) from gpu_gemma4.cu
+Both files compile for sm_120 afterwards.
+
+Duplicate symbols: 5 -> 3. Undefined references: 0.
+
+Remaining three, all requiring body comparison rather than renaming:
+  wubu_model_checkpoint, wubu_model_rollback  -- wubu_model.c vs wubu_model_ckpt.c
+  wubu_mem_dedup                              -- wubu_agentic_mem.c vs wubu_hopfield3.c
