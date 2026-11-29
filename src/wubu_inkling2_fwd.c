@@ -805,7 +805,13 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
             free(slab);
         }
     }
-    if (getenv("IN2_NOFAST") == NULL && t && t->info && wubu_iq_supported(ty_mv) && in2_ty_verified(ty_mv)) {
+    /* IN2_EXACT_TY=<type>: force ONE weight type through the exact path in the otherwise-fast lane, so the error each
+     * type contributes can be measured instead of guessed. Written because a fused kernel for the wrong type cost a
+     * whole build-and-verify cycle and moved the number by nothing. */
+    int exact_this_ty = 0;
+    { const char *e = getenv("IN2_EXACT_TY");
+      if (e && atoi(e) == (int)ty_mv) exact_this_ty = 1; }
+    if (getenv("IN2_NOFAST") == NULL && !exact_this_ty && t && t->info && wubu_iq_supported(ty_mv) && in2_ty_verified(ty_mv)) {
         const int q8_0_act = (ty_mv == 8 || ty_mv == 40 || ty_mv == 42);
         const int be = q8_0_act ? 32 : 256;
         const int64_t rb = (n_in % be == 0) ? gguf_raw_size(ty_mv, n_in) : -1;

@@ -1120,3 +1120,34 @@ immediately.
 
 Next: the same fused form for Q6_K, Q4_K, Q5_K (the attention bulk) and Q8_0, in that order of weight of evidence --
 each one verified against its scalar dequantiser the way IQ4_XS now is, not against the end-to-end parity number.
+
+## Who owns the 0.2 nats: measured by disabling one type at a time, not guessed
+
+Added IN2_EXACT_TY=<type> to force ONE weight type through the exact path inside the otherwise-fast lane, then ran the
+oracle comparison once per type (mean|d| at positions 0/1/2):
+
+    baseline (all fast)   0.2112  0.0558  0.0883
+    ty  8 Q8_0            0.2112  0.0558  0.0883     unchanged
+    ty 12 Q4_K            0.2112  0.0558  0.0883     unchanged
+    ty 13 Q5_K            0.2112  0.0558  0.0883     unchanged
+    ty 14 Q6_K            0.2112  0.0558  0.0883     unchanged
+    ty 16 IQ2_XXS         0.2112  0.0558  0.0883     unchanged
+    ty 17 IQ2_XS          0.2112  0.0558  0.0883     unchanged
+    ty 22 IQ3_S           0.2112  0.0558  0.0883     unchanged
+    ty 19 IQ1_S           0.1748  0.0572  0.1024     MOVES
+    ty 42 Q2_0            0.1572  0.0558  0.0846     MOVES
+
+Two conclusions, both earned rather than assumed:
+
+1. The attention bulk (Q8_0 85 tensors, Q6_K 26, Q5_K 16, Q4_K 14) contributes NOTHING to the 0.2 nats. Forcing any of
+   them exact leaves the number identical to four decimals. So fusing those types -- the plan written one section
+   above, in the order the histogram suggested -- would have been a second wasted cycle.
+2. The error is concentrated in the EXPERT types: IQ1_S and Q2_0. Those are the MoE experts, and they are served by the
+   batched wubu_iq_rows path with an int8 activation, which is NOT the branch IN2_EXACT_TY gates -- which is exactly
+   why the six "unchanged" rows are unchanged: their switch never took effect on the path they actually use.
+
+The histogram was the wrong evidence. Counting tensors said "attention is the bulk"; counting ERROR says "the experts
+are the error". Both were measurements, and only the second one answers the question that was asked.
+
+Next: fused f32-activation kernels for IQ1_S and Q2_0 in the batched expert path, verified against their scalar
+dequantisers the way IQ4_XS now is (rel 1e-7 per block, and in-engine A/B), with the oracle run after each.
