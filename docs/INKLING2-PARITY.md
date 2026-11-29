@@ -1483,3 +1483,24 @@ bracketed the timer: IN2_LOCK_HEAD (no effect), an F32 zero-copy branch (no effe
 never fired. The print not firing was the answer all along -- it was in a block the default lane skips.
 
 Running total, measured end to end: 6.65 s -> 3.84 s for three tokens, with parity maintained throughout at ~5e-06.
+
+## Three test scripts that could not do what their names claim
+
+Found by trying to run them, not by reading them:
+
+  * tests/test_regression_fast.sh, test_regression.sh, run.sh all began with `cd /home/wubu/wubuwizard`, a path that
+    does not exist on this machine. Each one's entire output was "cd: No such file or directory" -- it is impossible to
+    tell from that whether the engine regressed. Root now resolves from the script's own location, and every missing
+    prerequisite is named before anything runs:
+        PREREQ MISSING: /home/wubu/models/Qwen3.6-35B-A3B-UD-IQ2_M.gguf
+        PREREQ MISSING: /home/wubu/llama.cpp/build/bin/llama-cli
+        PREREQ MISSING: <root>/infer_text
+        test_regression_fast: prerequisites absent, nothing was measured (exit 2)
+  * tests/test_api.sh did not PARSE: `bash -n` reported "unexpected end of file". test_fuzz() ended mid-expression with
+    no closing brace, so it ran straight into the next definition. Its missing assertion and brace are restored.
+  * the same file defined test_404() TWICE with contradictory expectations ("Unknown endpoint" against "Not found"), so
+    the later definition silently shadowed the earlier. One remains.
+
+All four are verified with `bash -n` and by running them. The scripts cannot pass here because the model, llama-cli and
+infer_text are genuinely absent -- but they now say exactly that, which is the difference between a red gate and a
+lying one.

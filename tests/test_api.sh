@@ -15,7 +15,8 @@ cleanup() { [ -n "${PID:-}" ] && kill "$PID" 2>/dev/null || true; }
 trap cleanup EXIT
 
 start_server() {
-    cd /home/wubu/wubuwizard
+    # Root resolves from this script, not from a hardcoded /home/wubu/wubuwizard that does not exist here.
+    cd "$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)" || { echo "test_api: no repo root" >&2; exit 2; }
     python3 tools/serve.py --sandbox --port "$PORT" > /tmp/api_test.log 2>&1 &
     PID=$!
     for i in $(seq 1 20); do
@@ -96,11 +97,13 @@ test_fuzz() {
     echo "$r" | grep -q "error" && pass "bad json" || fail "bad json: $r"
 
     r=$(req POST /v1/completions '{"max_tokens":5}')
-test_404() {
-    banner "404"
-    local r=$(req POST /v1/unknown '{"prompt":"test"}')
-    echo "$r" | grep -q "Unknown endpoint" && pass "unknown endpoint" || fail "unknown: $r"
+    # Missing "prompt" must produce a clean error, never a crash. This assertion and the closing brace were MISSING:
+    # the function ran into the next definition, so the file did not even parse (bash -n: unexpected end of file).
+    echo "$r" | grep -q "error\|invalid\|prompt" && pass "missing prompt handled" || fail "missing prompt: $r"
 }
+
+# (a duplicate test_404 with a DIFFERENT expected message lived here and silently overrode the
+# definition below -- deleted rather than left to shadow it)
 
 test_stream() {
     banner "Streaming"

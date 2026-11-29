@@ -1,9 +1,24 @@
 #!/bin/bash
-# Simple sequential regression — 3 prompts, GPU for ours
+# Simple sequential regression — 3 prompts, ours vs llama.cpp.
+#
+# This script hardcoded /home/wubu/wubuwizard, which does not exist on this machine, so its only output was
+# "cd: No such file or directory" -- a gate that fails for a path reason and says nothing about the work is worse
+# than no gate. Root now resolves from the script's own location, and every prerequisite is named before anything runs.
 set -e
-MODEL="/home/wubu/models/Qwen3.6-35B-A3B-UD-IQ2_M.gguf"
-LLAMA="/home/wubu/llama.cpp/build/bin/llama-cli"
-cd /home/wubu/wubuwizard
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+MODEL="${WUBU_REGRESSION_MODEL:-/home/wubu/models/Qwen3.6-35B-A3B-UD-IQ2_M.gguf}"
+LLAMA="${WUBU_LLAMA_CLI:-/home/wubu/llama.cpp/build/bin/llama-cli}"
+OURS="$ROOT/infer_text"
+
+missing=0
+for p in "$MODEL" "$LLAMA" "$OURS"; do
+    if [ ! -e "$p" ]; then echo "PREREQ MISSING: $p" >&2; missing=1; fi
+done
+if [ "$missing" -ne 0 ]; then
+    echo "test_regression_fast: prerequisites absent, nothing was measured (exit 2)" >&2
+    exit 2
+fi
+cd "$ROOT"
 
 echo "=== Quick Regression (3 prompts) ==="
 PASS=0; TOTAL=0

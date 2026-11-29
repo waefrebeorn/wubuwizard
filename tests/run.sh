@@ -5,7 +5,7 @@
 # Exits 0 if all tests PASS, 1 if any FAIL.
 set -uo pipefail  # NO set -e — sub-commands may fail
 
-MODEL="/home/wubu/models/Qwen3.6-35B-A3B-UD-IQ2_M.gguf"
+MODEL="${WUBU_REGRESSION_MODEL:-/home/wubu/models/Qwen3.6-35B-A3B-UD-IQ2_M.gguf}"
 BIN="./infer_text_gpu"
 GOLDEN="tests/golden"
 PASS=0

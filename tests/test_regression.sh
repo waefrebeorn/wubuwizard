@@ -2,8 +2,8 @@
 # Regression test: compare our engine vs llama.cpp on 10 fixed prompts
 set -e
 
-MODEL="/home/wubu/models/Qwen3.6-35B-A3B-UD-IQ2_M.gguf"
-LLAMA="/home/wubu/llama.cpp/build/bin/llama-cli"
+MODEL="${WUBU_REGRESSION_MODEL:-/home/wubu/models/Qwen3.6-35B-A3B-UD-IQ2_M.gguf}"
+LLAMA="${WUBU_LLAMA_CLI:-/home/wubu/llama.cpp/build/bin/llama-cli}"
 OUR="./infer_text"
 
 # Prompts to test
@@ -20,7 +20,14 @@ PROMPTS=(
     "The meaning of life is"
 )
 
-cd /home/wubu/wubuwizard
+ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+OURS="$ROOT/infer_text"
+missing=0
+for p in "$MODEL" "$LLAMA" "$OURS"; do
+    if [ ! -e "$p" ]; then echo "PREREQ MISSING: $p" >&2; missing=1; fi
+done
+if [ "$missing" -ne 0 ]; then echo "$(basename "$0"): prerequisites absent, nothing was measured (exit 2)" >&2; exit 2; fi
+cd "$ROOT"
 
 echo "=== Regression Test Suite ==="
 echo "Model: Qwen3.6-35B-A3B-UD-IQ2_M"
