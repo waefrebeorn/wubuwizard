@@ -944,3 +944,24 @@ Correction to record: the blame placed on "the IQ1_S dot path", "the type-42 ker
 "allocator garbage" was all downstream of this race. The decoder was verified correct against llama.cpp by corpus
 (grid 2048/2048 identical) and by scanning all 294912 rows of the tensor with zero non-finite results -- which is
 what a correct decoder looks like when the bytes it is given are not the ones asked for.
+
+## The exact lane is now the baseline: first 1:1-able logits
+
+After the pread fix, IN2_NOFAST produces real logits. Gate green (10 passed, 0 failed), and the two lanes agree on
+every argmax, which is the precondition for chasing 1:1 rather than tolerances:
+
+    pos 0: 220:24.2859 150058:21.5405 153560:21.0642   (fast: 220:24.3566 150058:21.6835)
+    pos 1: 152652:26.0717 149879:25.8579 151451:24.9840 (fast: 152652:26.1082 149879:25.8654)
+    pos 2: 220:25.6661 149876:25.5083 161847:24.1023    (fast: 220:25.6840 149876:25.5067)
+
+    exact - fast:  -0.0707  -0.1430  /  -0.0365  -0.0075  /  -0.0179  +0.0016
+    argmax agreement: pos0 True, pos1 True, pos2 True
+
+That delta is now a MEASUREMENT of the engine's own approximations rather than a guess: it is the Q8_K activation
+quantisation, isolated by comparison instead of inferred from a magnitude. It is 0.07 nats at position 0 and decays
+with position, exactly as an activation-quantisation error should (the first position has the least context to
+average over).
+
+What this enables and what it does not yet claim: the exact lane can now be diffed against the Maya float64 oracle
+per seam, at zero tolerance, and any remaining disagreement is a real disagreement. No verdict is issued here that
+the exact lane matches the oracle, because that comparison has not been run.
