@@ -96,3 +96,22 @@ divergence (a wrong pointer/stride produces wrong numbers quietly, then a token 
 
 Instruments added: `IN2_NANSCAN=1` prints the first layer and pass where the hidden state goes
 non-finite; the router reports a short selection under `IN2_DEBUG`.
+
+## The NaN has a name: a relative-projection width that only coincides on the real model
+
+`in2_layer_sliding:1776` calls
+
+    in2_matvec_nt(ctx, &L->wrel, xn, n_tok, d, NH * DREL, rs_all)      /* DREL hardcoded 16 */
+
+The authored tiny model stores `blk.0.attn_rel.weight` as `[64, 48]` — 3,072 floats, **12,288 bytes**, which
+is exactly the block size valgrind reported. The call asks for `NH*DREL = 4*16 = 64` rows of `d = 64`, i.e.
+4,096 floats out of a 3,072-float buffer: it over-reads 1,024 floats, and that tail is garbage. All 256
+hidden values go non-finite at once, which is what a whole-buffer wipe looks like.
+
+The real model hides this completely: 3*head_dim = 3*128 = 384 and NH*DREL = 24*16 = 384. The two agree by
+coincidence. The authored model has 3*16 = 48 against 4*16 = 64, so a width that was never derived from the
+tensor is exposed.
+
+The fix is to take the width from the tensor (`dims[1]`) and `DREL = width / NH`, not from a constant that
+happens to match one model. Until that lands, `IN2_NANSCAN=1` and the router's short-selection warning both
+fire on this path, and the ids it emits (1 7 184 50 0 117) are wrong whenever it does.
