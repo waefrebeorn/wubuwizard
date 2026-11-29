@@ -2669,6 +2669,54 @@ void dequantize_iq2_s_row(const uint8_t *data, float *output, int64_t n_elems) {
     }
 }
 
+/* Fused IQ2_S dot -- 25.64% of the forward at 129024 calls, and it was DECOMPRESSING to a float row and then dotting
+ * that row. Same structure as IQ2_XS with two differences that matter: the grid index is 10 bits (qs[l] | qh bits at
+ * 8-2l), and the sign pattern comes from a separate byte per 8 values rather than from the index's high bits.
+ * IN2_NO_IQ2S_FUSED restores the dequantise-then-dot path for A/B. */
+__attribute__((target("avx2,fma")))
+static float in2_dot_iq2s_blk(const uint8_t *block, const float *x)
+{
+    const float d = gguf_f16_to_f32(wubu_f16_from_bytes(block, 0));
+    const uint8_t *qs = block + 2;
+    const uint8_t *qh = block + 66;
+    const uint8_t *scales = block + 74;
+    const uint8_t *signs = qs + 32;
+    const __m256i bitv = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+    const __m256i sgnb = _mm256_set1_epi32((int)0x80000000u);
+    __m256 acc = _mm256_setzero_ps();
+    const float *xp = x;
+    for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+        const float db0 = d * (0.5f + (float)(scales[ib32] & 0x0f)) * 0.25f;
+        const float db1 = d * (0.5f + (float)(scales[ib32] >> 4)) * 0.25f;
+        for (int l = 0; l < 4; ++l) {
+            const uint16_t idx = (uint16_t)(qs[4 * ib32 + l] | ((qh[ib32] << (8 - 2 * l)) & 0x300));
+            const uint64_t g = (uint64_t)iq2s_grid[idx];
+            const __m128i gb = _mm_loadl_epi64((const __m128i *)(const void *)&g);
+            const __m256 gf = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(gb));
+            const __m256i sb = _mm256_set1_epi32((int)signs[4 * ib32 + l]);
+            const __m256i hit = _mm256_cmpeq_epi32(_mm256_and_si256(sb, bitv), bitv);
+            const __m256 sgn = _mm256_castsi256_ps(_mm256_and_si256(hit, sgnb));
+            const __m256 v = _mm256_mul_ps(_mm256_xor_ps(gf, sgn), _mm256_set1_ps((l < 2) ? db0 : db1));
+            acc = _mm256_fmadd_ps(v, _mm256_loadu_ps(xp), acc);
+            xp += 8;
+        }
+    }
+    float lane[8];
+    _mm256_storeu_ps(lane, acc);
+    double t = 0.0;
+    for (int k = 0; k < 8; ++k) t += (double)lane[k];
+    return (float)t;
+}
+
+__attribute__((target("avx2,fma")))
+float in2_dot_iq2s_f32(const uint8_t *row, const float *x, int n_in)
+{
+    const int nb = n_in / QK_K;
+    double sum = 0.0;
+    for (int b = 0; b < nb; ++b) sum += (double)in2_dot_iq2s_blk(row + (size_t)b * IQ2_S_BLOCK_SIZE, x + b * QK_K);
+    return (float)sum;
+}
+
 // ========== IQ3_XXS Dequantization (3.0625 bpw, reference llama.cpp) ==========
 
 // iq3xxs_grid: 256 entries, each uint32 packs 4 int8 values

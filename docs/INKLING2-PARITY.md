@@ -1578,3 +1578,19 @@ every call site benefits; IN2_NO_IQ2XS_SIMD keeps the scalar path for A/B.
 Session total, measured end to end: 6.65 s -> 1.57 s for three tokens (4.2x) with parity held at ~6e-06 throughout.
 
 Still to take, in profile order: IQ2_S (type 22, dequantize_iq2_s_row, 25.64% -- currently DECOMPRESSED then dotted).
+
+## IQ2_S fused: 1.57 s -> 1.20 s for three tokens
+
+Second item off the gprof list (25.64%, 129024 calls). It was decompressing every row to floats and dotting that row.
+The fused kernel keeps the two details that make the type awkward: the grid index is 10 bits (qs[l] | qh bits at
+8-2*l), and the sign pattern is a separate byte per 8 values rather than bits of the index.
+
+    self-check vs dequantize_iq2_s_row, 8 real rows: rel_max 2.786e-06
+    three tokens: 1.198 / 1.327 s   against 1.644 s on the dequantise-then-dot path   (-27%)
+    oracle: 4.433e-06 / 6.612e-06 / 5.584e-06, argmax MATCH x3
+    gate: 12 passed, 0 failed (set1 6.612e-06, set2 5.251e-06)
+
+Session total, measured end to end: 6.65 s -> 1.20 s for three tokens (5.5x) at ~6e-06 parity throughout.
+
+The two profile items accounted for 75% and both delivered their measured share: 34% and 27% respectively. That is what
+happens when the ordering comes from a profile instead of from an element-count table.

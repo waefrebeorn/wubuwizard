@@ -128,6 +128,7 @@ void dequantize_q4_K_row(const uint8_t *data, float *output, int64_t n_elems);
 void dequantize_iq1_s_row(const uint8_t *data, float *output, int64_t n_elems);
 void dequantize_iq2_xxs_row(const uint8_t *data, float *output, int64_t n_elems);
 float in2_dot_q6k_f32(const uint8_t *row, const float *x, int n_in);
+float in2_dot_iq2s_f32(const uint8_t *row, const float *x, int n_in);
 float in2_dot_iq2_xxs_f32(const uint8_t *row, const float *x, int n_in);
 void dequantize_iq2_xs_row(const uint8_t *data, float *output, int64_t n_elems);
 void dequantize_iq2_s_row(const uint8_t *data, float *output, int64_t n_elems);

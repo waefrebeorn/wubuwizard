@@ -880,6 +880,50 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
             }
         }
     }
+    /* IQ2_S (type 22): 25.64% of the forward in gprof, at 129024 calls, and it was DECOMPRESSING to a float row and
+     * dotting that row. Fused now, with a self-check against its own dequantiser on real rows. */
+    if (t && t->info && t->info->ggml_type == 22 && (n_in % 256) == 0 && n_out > 0 &&
+        getenv("IN2_NO_IQ2S_FUSED") == NULL) {
+        const int64_t rb22 = gguf_raw_size(22, n_in);
+        const int64_t bo22 = (elem_off == 0) ? 0 : gguf_raw_size(22, elem_off);
+        if (rb22 > 0 && bo22 >= 0) {
+            unsigned char *slab22 = (unsigned char *)malloc((size_t)rb22 * (size_t)n_out);
+            if (slab22) {
+                wubu_in2_tensor_t sh = *t;
+                sh.file_offset = t->file_offset + bo22;
+                const unsigned char *msrc = wubu_inkling2_map_ptr(ctx, &sh);
+                if (msrc || wubu_inkling2_read(ctx, &sh, slab22, rb22 * n_out) == WUBU_INKLING2_OK) {
+                    const unsigned char *src = msrc ? msrc : slab22;
+                    if (getenv("IN2_IQ2SCHECK")) {
+                        static int done22;
+                        if (!done22) {
+                            done22 = 1;
+                            float *row = (float *)malloc((size_t)n_in * sizeof(float));
+                            float *xx  = (float *)malloc((size_t)n_in * sizeof(float));
+                            if (row && xx) {
+                                for (int i = 0; i < n_in; ++i) xx[i] = sinf((float)i * 0.01f);
+                                double worst = 0.0;
+                                for (int o = 0; o < 8 && o < n_out; ++o) {
+                                    dequantize_iq2_s_row(src + (size_t)o * (size_t)rb22, row, n_in);
+                                    const double ref = in2_dot_f32_avx2(row, xx, n_in);
+                                    const double got = in2_dot_iq2s_f32(src + (size_t)o * (size_t)rb22, xx, n_in);
+                                    const double rel = fabs(got - ref) / (fabs(ref) > 1e-9 ? fabs(ref) : 1.0);
+                                    if (rel > worst) worst = rel;
+                                }
+                                fprintf(stderr, "IQ2SCHECK rows=8 rel_max=%.3e n_out=%d\n", worst, n_out);
+                                free(row); free(xx);
+                            }
+                        }
+                    }
+                    for (int o = 0; o < n_out; ++o)
+                        y[o] = in2_dot_iq2s_f32(src + (size_t)o * (size_t)rb22, x, n_in);
+                    free(slab22);
+                    return WUBU_INKLING2_OK;
+                }
+                free(slab22);
+            }
+        }
+    }
     /* IQ2_XXS: 0.621 G elements per token -- the largest type in the model with no fused kernel, so it was pure
      * scalar dequant. The MoE does NOT reach in2_matvec_quant_nt (it goes quant_mt -> quant -> here), which is why the
      * first wiring of this kernel never ran: IN2_I2CHECK printed nothing at all.
