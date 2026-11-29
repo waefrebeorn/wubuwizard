@@ -11,6 +11,7 @@
 #include <stdio.h>
 #if defined(__AVX2__) || defined(__FMA__)
 #include "wubu_portable_simd.h"
+#include <immintrin.h>
 #endif
 
 /* y[M,N] = x[M,K] @ W^T[K,N]  (nn.Linear convention, W row-major [N,K]).

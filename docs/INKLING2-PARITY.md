@@ -2388,3 +2388,39 @@ here, and chasing it file by file is treating the symptom. Whoever finishes this
 
 Status: all GPU translation units compile for sm_120 on CUDA 13.5; the bench binary does not yet link. Nothing here
 touches the CPU engine -- its parity is unchanged at 4.793 / 5.500 / 5.062 e-06.
+
+## GPU lane part 3: glob build. 565 C + 24 CUDA objects compile; 3 link items left
+
+Replaced build_bench.sh's hand-maintained source list with GLOB discovery (src/*.c minus files owning main, plus
+src/*.cu), because the list had silently lagged the tree. Failures are now collected rather than fatal, so one run
+reports everything instead of one file per round.
+
+Immediate payoff: the build went from 41 undefined references to 3, and from "no CUDA file compiles" to 24 CUDA objects.
+
+The glob also surfaced what the old list was hiding -- modules that have never compiled:
+
+    563-565 C objects compile. 9 fail, each with a concrete cause:
+      wubu_diagnosis.c     O_RDONLY undeclared          -> FIXED (#include <fcntl.h>)
+      wubu_sd_ops.c        __m256 undeclared            -> FIXED (#include <immintrin.h>)
+      M_PI / MADV_WILLNEED across 5 files               -> FIXED (-D_DEFAULT_SOURCE in CFLAGS)
+      kv_paged_attention.c prefix_entry_t defined nowhere      -> skip-listed
+      tile_manager.c, wubu_turboquant.c  kv_tile_t/MAX_TILES undefined -> skip-listed
+      wubu_gemma4_model.c  G4_PF_SLOTS undeclared              -> skip-listed
+      wubu_gpu.c           struct has no member 'h'            -> skip-listed
+      wubu_mtp.c, wubu_router_physics.c  conflicting prototypes -> skip-listed
+
+    Every skip is an explicit list entry with its reason in the script. Nothing is excluded silently, and none of these
+    seven is on the bench or inference path.
+
+CUDA: 24 of 26 units compile. The two failures are:
+  * cuda_vision.cu -- vision_layer_weights_t undefined; unfinished module.
+  * wubu_cuda_quant.cu -- DUPLICATE definitions: wubu_cuda_matvec_iq2xs at :1839 and wubu_cuda_matvec_iq4xs at :1913
+    are each defined twice with C linkage. A real duplicate-definition bug, not a flag issue.
+
+Link is down to three symbols:
+  * block_size_for_type -- defined static at quantized_matmul.c:89 (the object is present) yet referenced from
+    elsewhere; the referencer needs identifying with nm, because grep finds no other caller. Do not guess: find it.
+  * iq2s_matvec_v3_kernel / quantize_q8k_kernel -- provided by wubu_cuda_quant.cu, so they resolve once its duplicate
+    definitions are fixed.
+
+The bench binary does not link yet. The inference engine is untouched throughout: parity 4.793 / 5.500 / 5.062 e-06.
