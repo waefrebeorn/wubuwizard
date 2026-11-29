@@ -1172,3 +1172,33 @@ the expert types either, and the next instrument must be a per-seam comparison r
 first layer where the fast lane and the exact lane diverge beyond 1e-6 and look at THAT layer's arithmetic. Guessing
 which kernel is next has now been wrong twice (IQ4_XS by tensor count, IQ1_S by assumption), so the third attempt
 starts by measuring where the divergence begins.
+
+## Per-seam scan: divergence begins at LAYER 0, and the gates were on a path the dense tensors never take
+
+Dumped both lanes layer by layer (IN2_DUMP_LAYERS) for one token and compared, relative to each layer's own scale:
+
+    L00 rel 2.815e-03     <-- already divergent, at the FIRST block
+    L01 3.045e-03   L02 1.790e-03   L03 1.447e-03   L04 7.501e-04   L05 1.098e-03
+    L06 2.469e-03   ...   L17 1.140e-03   ...   L23 4.335e-02
+
+So this is not accumulated depth: one layer already disagrees by 2.8e-3 relative, before any stacking.
+
+Then the check that mattered more than the scan: run with IN2_EXACT_TY=8 (Q8_0 forced exact) and compare L00 against
+both other runs.
+
+    L00 fast  vs exact   2.927e-02
+    L00 gate8 vs exact   2.927e-02
+    L00 gate8 vs fast    0.000e+00     <-- the switch changed NOTHING
+
+The type switch had no effect whatsoever on layer 0, which means the Q8_0 attention matvecs do not pass through
+in2_matvec_quant at all. They go through quantized_matmul.c, which calls quantize_row_q8_K itself. Every gate written
+this session -- IN2_EXACT_TY, the IQ4_XS fused path, the IQ1_S fused path -- sits on a dispatcher the dense attention
+tensors never enter. Their measured effects were real (the experts do go through in2_matvec_quant), but the attention
+bulk was never reachable from there.
+
+That also explains the earlier contradiction honestly: forcing ty 8/12/13/14 exact left the final logits bit-identical
+because the flag was never read on their path, not because their kernels are exact.
+
+Next: the fused f32-activation route has to be installed in quantized_matmul.c, which is the dispatcher the attention
+tensors actually use. The kernels exist and are verified (IQ4_XS rel 1e-7, IQ1_S rel 1e-7); what is wrong is where
+they were wired, not what they compute.
