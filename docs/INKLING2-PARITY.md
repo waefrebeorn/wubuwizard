@@ -335,3 +335,25 @@ f32 would put at ~1e-7 per product, not 1e-2.
 Tooling note: gguf-python cannot read this file at all (it rejects ggml type 42 present elsewhere in it), so the
 reference side comes from Maya's own loader (ref/load.py, GGUFFile), which tolerates it. Worth knowing before
 anything else here is measured with the wrong library.
+
+### Everything inside q is exonerated except the scale application
+
+Three inputs checked independently, all correct:
+
+    xn  (emb -> rms(token_embd_norm) -> rms(blk.0.attn_norm)): max|d| 3e-5, norms 39.9201 / 39.9199
+    wq  (blk.0.attn_q.weight, Q6_K, 7,077,888 elements):      identical, max|d| 0
+    clip (per-head norms 3.26..9.91 against 22.627):          INACTIVE on both sides
+
+So q = clip(wq . xn) reduces to a plain matvec and a per-head scale, and the clip cannot contribute. Two dump facts
+pin the remaining difference to the scale application:
+
+    engine PRE  (raw wq . xn, before in2_l2_clip does its scale+clip): differs from (W.xn)*qcl by 2.12
+    engine POST (after the clip call):                                  differs from the reference's q by 0.0554
+
+The pre-clip file holds the UNSCALED product -- in2_l2_clip applies the learned scale internally, so "pre" means
+before both. That is why it differs from a hand-computed (W.xn)*qcl by 2.12 and the post one by only 0.055: the
+scale is doing most of the work, and the residual 0.055 (1.6% on values around 9.9) is what is left afterwards.
+
+Next and now unambiguous: print the per-head scale the engine actually applies and compare it with
+attn_q_clip.weight from the file. Two candidates -- a different tensor resolved into L->q_clip, or a wrong stride
+-- both of which leave xn, weights and clip logic innocent.
