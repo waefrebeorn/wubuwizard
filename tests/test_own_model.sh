@@ -69,6 +69,21 @@ else
     pass "control rejected ($(grep -aoE 'probe failed|load failed' "$TMP/ctl.log" | head -1))"
 fi
 
+echo "=== 7. THE LOOP: the core must be visited loops times, and the count must track the metadata ==="
+# This is the property that was misunderstood for weeks: the GGUF says num_loops, so a stored core block
+# runs several times per token. IN2_MOE_NTOK prints one line per MoE layer visit, which makes it countable.
+# Two different loop counts are run on purpose: if the expectation were a constant, one of them would fail.
+loop_visits() {   # $1 = loops, $2 = expected sequence
+    "$TMP/mkink" "$TMP/loop$1.gguf" 4 64 4 "$1" >/dev/null 2>&1 || { echo "gen"; return; }
+    IN2_MODEL="$TMP/loop$1.gguf" IN2_MOE_NTOK=1 timeout 120 "$TMP/inkling_gen" 1 1 2>&1 \
+        | grep -a 'MOENT' | sed 's/.*il=\([0-9]*\).*/\1/' | tr '\n' ' ' | sed 's/ $//'
+}
+V3=$(loop_visits 3)
+V2=$(loop_visits 2)
+[ "$V3" = "0 1 2 1 2 1 2 3" ] && pass "loops=3 visits: $V3" || fail "loops=3 visits: [$V3], expected [0 1 2 1 2 1 2 3]"
+[ "$V2" = "0 1 2 1 2 3" ]     && pass "loops=2 visits: $V2"     || fail "loops=2 visits: [$V2], expected [0 1 2 1 2 3]"
+
+
 rm -rf "$TMP"
 echo "=== test_own_model: $PASS passed, $FAIL failed ==="
 [ "$FAIL" -eq 0 ]
