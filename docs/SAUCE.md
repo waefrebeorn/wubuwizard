@@ -302,13 +302,23 @@ padded vocab.
 | core | 6..17 | **3×** | each pass is gated by the previous pass's messages; `loop_*_{down,gain,forget}` exist only here |
 | postlude | 18..23 | once | MoE still runs (MoE is on layers 0..23, `docs/STATUS.md:69`) |
 
-**"72 layer-passes" is the number to be careful with.** `57ad2461` says "48 MoE passes, 72 layer-passes";
-`docs/STATUS.md:16-19` says the stack costs 72 layer-passes and MoE 48. Counting visits:
-`6 + 12×3 + 6 = 48` visits, and MoE is on all 24 physical layers, so it is also 48 MoE calls — which is
-what `IN2_MOE_NTOK` prints (MEASURED, `57ad2461`). So where "72" comes from is **not resolved** in the
-tree, and it matters: the 6.52 GMAC/token figure is `90.5M × 24 × 3 = 6.52 GMAC`, i.e. 72 visits' worth,
-while 48 visits gives **4.34 GMAC = 8.7 GFLOP**. Every efficiency percentage derived from 6.52 GMAC
-therefore carries a **1.5× uncertainty**. Flagged, not papered over — see §7.3.
+**"72 layer-passes" was the number to be careful with, and it is now settled against itself.**
+`57ad2461` says "48 MoE passes, 72 layer-passes"; `docs/STATUS.md:16-19` repeats 72. Counting visits gives
+`6 + 12×3 + 6 = 48`, and MoE is on all 24 physical layers, so it is also 48 MoE calls — which is what
+`IN2_MOE_NTOK` prints. **Resolved 2026-11-28 by a gate that counts the visits directly** (`78fcd135`,
+`tests/test_own_model.sh` §7): a 4-layer model with core 1..2 and `loops=3` must visit
+`0 1 2 1 2 1 2 3` (8 visits) and with `loops=2` must visit `0 1 2 1 2 3` (6) — two different loop counts on
+purpose, so a hard-coded expectation cannot pass. Scaling that to the real model gives **48 visits**, so:
+
+| quantity | with 48 visits (grounded) | with 72 (as written in the reality-check doc) |
+|---|---|---|
+| MAC per token | **4.34 GMAC = 8.7 GFLOP** | 6.52 GMAC = 13.0 GFLOP |
+| rate at 172 ms | **25.2 GMAC/s** | 37.9 GMAC/s |
+
+The 6.52 GMAC line in `docs/INKLING2-REALITY-CHECK.md:23` is `90.5M × 24 × 3`, i.e. it triples the prelude
+and postlude too. **Treat that figure as 1.5× high and the derived efficiency numbers with it** until it is
+re-derived in the doc itself. This section exists because a gate beat an arithmetic that two documents
+agreed on — which is the entire argument of §9.
 
 ### 5.2 The KV / conv state layout, keyed by *visit*
 
@@ -423,9 +433,9 @@ Two cost models, because the two engines have opposite bottlenecks.
 | layer visits per token | 48 (6 + 12×3 + 6) | `docs/INKLING2-PORT.md:120-132` | MODELLED (matches the 48 `IN2_MOE_NTOK` calls — MEASURED) |
 | dense MAC per layer | 26.8 M | `docs/INKLING2-REALITY-CHECK.md:23` | MODELLED |
 | MoE MAC per layer | 63.7 M (8 experts × [2·2304·1152 + 2304·1152]) | reality-check:23 | MODELLED |
-| MAC per token | 4.34 GMAC (48 visits) **or** 6.52 GMAC (72) | see §5.1 — **unresolved** | MODELLED, ±1.5× |
+| MAC per token | **4.34 GMAC** (48 visits, grounded by the visit-count gate `78fcd135`); the 6.52 GMAC line in the reality-check doc triples the prelude/postlude and is 1.5× high | §5.1 | MODELLED (48 visits is MEASURED by the gate) |
 | measured time | 172 ms | `docs/STATUS.md:24` | MEASURED |
-| derived rate | 25–38 GMAC/s | arithmetic | MODELLED |
+| derived rate | **25.2 GMAC/s** at 172 ms (37.9 if you use the 6.52 GMAC figure) | arithmetic | MODELLED |
 | bytes per token | ~1.2 GB, head 462 MB of it | `7fc73427` | MEASURED |
 | derived bandwidth | ~7 GB/s at 172 ms vs a 40 GB/s single-stream peak | `7fc73427` | MEASURED both ends |
 | bound | **neither** compute nor bandwidth — dependency chain | `7fc73427` | MEASURED (by elimination: 5.7× bandwidth headroom, 2% schedule headroom) |
