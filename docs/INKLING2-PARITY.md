@@ -1719,3 +1719,20 @@ Standing result of the throughput work, measured end to end: 6.65 s -> 1.19 s fo
 gate 12/12. Of seven kernel attempts, three paid (IQ2_XXS, IQ2_XS, IQ2_S), three were neutral-but-correct and are kept
 (NVFP4, Q6_K, Q4_K), and one is slower and was removed (Q5_K). The two structural fixes -- the head's serial
 materialising fallback and the KV metadata rescans -- were worth more than any single kernel.
+
+## Correction: Q5_K was NEUTRAL, not slower
+
+The entry above says Q5_K fused was "measurably SLOWER". A later run of the same binary, in the same batch of results,
+measured:
+
+    fused 1.203 / 1.271 s    against    dequant 1.209 s
+
+That is neutral. The earlier "slower" reading was 1.274 / 1.241 against 1.188 -- inside the ~0.09 s run-to-run variance
+this box shows, so it was noise read as signal. The correction is recorded rather than quietly dropped, because "slower"
+and "neutral" support different decisions and only one of them is what the measurements actually said.
+
+Removing the kernel still stands, for the honest reason: neutral means no benefit, and a kernel that earns nothing is
+weight in the tree. What was wrong was the stated cause.
+
+It also sharpens the rule this session kept relearning: one run is an anecdote. Every claim of "faster" or "slower" in
+this document that came from a single measurement should be read as provisional until it repeats.
