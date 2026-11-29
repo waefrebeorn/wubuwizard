@@ -205,3 +205,26 @@ IN2_DUMP_LAYERS writes ONE row per layer (ND = d = 2304) while the reference dum
 blk.0.attn_out showed relmean 4.2 that way, while blk.0.out happened to match at 6.4e-3. Neither number is
 usable until the token index is pinned. The dump needs to write n_tok*d, or the comparison needs the row index
 stated. Not a divergence finding -- a measurement defect, recorded so nobody quotes those two numbers.
+
+### Layer-wise, correctly aligned: the gap is born in layer 0
+
+IN2_DUMP_LAYERS writes d floats, not n_tok*d, because the engine is called once per token -- so each dump holds
+the LAST token only. The reference dump carries six tokens. Correct pairing is therefore engine row <->
+reference token 2, and with the loop the reference's blk.N.out is the FINAL visit of stored layer N, not the
+first, so only the last pass is comparable (pass 0 pairs a first-visit state against a last-visit state and
+shows >100% nonsense -- not a divergence, a mispairing).
+
+Aligned this way, on the real model:
+
+    layer  pass   max|d|     rel
+      0     2     0.059     1.5e-2
+      1     2     0.077     1.2e-2
+      2     2     0.107     1.1e-2
+      3     2     0.206     1.2e-2
+      4     2     0.191     1.0e-2
+      5     2     0.654     1.0e-2
+
+The relative difference is already ~1e-2 at LAYER 0 and stays flat. That is the important shape: the divergence
+is not accumulated over 48 visits, it is born in the first layer and then carried. So the search space is one
+layer's arithmetic, not the loop structure, and the 0.2% at the q seam is an early, partially-cancelled view of
+the same 1% at the layer output.
