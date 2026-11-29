@@ -1,0 +1,41 @@
+# Inkling-2 parity against the spec engine
+
+The golden line in `tools/oracle_gate.sh` is **not** authoritative. It was produced on another box from an
+unknown file, and on the published `unsloth/Inkling-2-Mini-GGUF` `UD-IQ2_XXS` (8.49 GB) it is contradicted by
+the spec engine.
+
+## The oracle
+
+`mw00/project-maya` v1.1.78 (`1016876`), MIT. `ref/inkling2.py` is a float64 teacher-forced forward pass over
+any `inkling2` GGUF, checked end to end against transformers. Cloned to `/home/wubu/opt/project-maya`.
+Runs on CPU only, in its own systemd scope: the tool cgroup caps a process at ~4.2 GB and the float64 pass
+needs more, so a normal run is OOM-killed with no traceback.
+
+`tools/parity/inkling2_ref_published.py` is that reference with the published file's *names* folded into the
+canonical ones, because the reference hardcodes `"inkling2."` (ref/inkling2.py:89):
+
+- metadata: `inkling2_loop.*` -> `inkling2.*`, with `loop.count/start/end` -> `num_loops/core_start/core_end`
+- `block_count` 24 is the **stored** count; logical 48 is derived (the same trap as the engine's, and the
+  reference dies on it with `IndexError` at `c.sliding[L]`)
+- the sliding-window pattern is stored per stored layer (24); expanded to 48 visits
+- `loop_{q,ffn}_ctrl_*` -> `loop_{attn,mlp}_*` (k and v are spelled the same on both sides, so the mapping is
+  by elimination)
+- `loop_res_query` / `loop_kv_res_query` are absent; assembled from per-block `loop_msg_query` `[d,4]` in the
+  spec's order (q, moe, k, v)
+
+No arithmetic is changed. Every fold is a name or a count, and each is printed to stderr as it happens.
+
+## Measured, this box, 2026-11-27
+
+    tokens fed : 371 151451 149879 220 41876 30911
+    ref top-1  : [220, 149879, 220, 41876, 30911, 11]
+    engine ids : 371 151451 149879 220 41876 30911 149884 ...
+
+Four consecutive generated positions agree. The fifth diverges (oracle `11`, engine `149884`). The golden's
+`149876` does not appear in the oracle at any position.
+
+## Open
+
+The divergence at the fifth generated token is unexplained. IQ2_XXS is 2.31 bpw with mean relative error
+3.6e-3, so a near-tie in the logits can flip it; but that is a hypothesis until the logits at that position are
+compared (`--dump-dir` records every seam). Do not treat "four out of five" as parity.
