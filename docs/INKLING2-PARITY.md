@@ -645,3 +645,26 @@ call did NOT report failure -- the callee returned success while writing NaN. Tw
 
 Either way the failure is silent, and that is the same class as every other defect in this hunt: a success code over
 an unusable buffer.
+
+## in2_matvec_quant is honest; the fault is the lane's batched gate_up stage
+
+Read every return path of in2_matvec_quant_impl (:726-942):
+
+  - n_in/n_out <= 0            -> ERR_IO
+  - f16 lane taken             -> OK (and it wrote y)
+  - row buffer alloc failed    -> ERR_IO
+  - per-row kernel (Q2_0/IQ2)  -> y[o] written, continue
+  - in2_dequant_slice fails    -> ERR_IO (frees and returns)
+  - scalar double-accumulate   -> y[o] = ... for every o
+  - end                        -> OK
+
+There is no path that returns OK without writing y. So candidate (a) is dead: the callee does not lie.
+
+That leaves (b) inside lane 3 itself: the batched gate_up stage. The code already concedes the gap in its own comment
+(:2570) -- "down still goes per expert: its activation differs per expert, so batching it needs an act_stride the
+entry does not have yet". If gate_up is fed an act_stride that does not match what the batched entry walks, each
+expert reads its neighbours' activations, and for the LAST experts that read runs past the buffer: finite in,
+rc=OK, NaN out, in the first layer. Exactly the measured signature.
+
+Next: scan lane 3's gate_up output buffer per expert (before the down stage) and print the first expert with a
+non-finite value. That distinguishes "the batched gate_up is wrong" from "the down stage is" in one run.
