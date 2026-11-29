@@ -558,3 +558,23 @@ possibilities remain, and both are testable without another model run:
      exactly as "finite in, NaN out".
 
 That is where the next instrument goes: dump the pointer/values the clip receives, and its bounds.
+
+## Correction of my own reading: layer 0's clips are clean
+
+NANSTEP only prints when a buffer is bad, and its tags carry no layer index, so the first "rs_all bad=384" line was
+NOT layer 0. CLIPTRACE (which reports both the input and the output count, in execution order) settles it:
+
+    nh=24 dim=128 thr=22.6274  bad_in=0    bad_out=0     <- layer 0 q clip
+    nh=8  dim=128 thr=22.6274  bad_in=0    bad_out=0     <- layer 0 k clip
+    nh=24 dim=16  thr=8        bad_in=0    bad_out=0     <- layer 0 REL clip
+    nh=24 dim=128 thr=22.6274  bad_in=3072 bad_out=3072  <- the NEXT layer, input already NaN
+
+So every clip in layer 0 is clean, the rel clip is innocent, and the first dirty input anywhere is the q clip of the
+FOLLOWING layer. The NaN is therefore produced between layer 0's last clip and the next layer's first projection --
+i.e. in layer 0's attention proper: the bias table, the softmax over alpha, attn_out, or the post-conv.
+
+That is the same conclusion MVNAN pointed at (first bad matvec = blk.1.attn_q), reached this time from the clip side,
+with layer 0's own projections and all three of its clips verified clean.
+
+Lesson recorded because it cost a turn: a scan that prints only failures cannot establish WHERE the first failure is
+unless it carries the position it is reporting on.
