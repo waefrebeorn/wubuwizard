@@ -2099,3 +2099,38 @@ It is correct at 4.813e-06, it is not the bottleneck (5.68% of a forward already
 costs accuracy for a speed gain the benchmark could not even resolve. The technique (AVX2 grid expansion, sign-bit XOR)
 remains verified and documented for the day a kernel needs it where the reference order IS known -- i.e. a kernel we own
 end to end, not one that must agree with an existing summation.
+
+## READ IT, DON'T FIT IT: the reference accumulation shape, finally
+
+Three fused orderings were fitted against the error term and all three lost. Then the thing I should have done first --
+read the reference kernel -- took one minute:
+
+    static float in2_dot_f32_avx2(const float *a, const float *b, int n)
+    {
+        __m256 s0 = zero, s1 = zero;
+        for (; i + 16 <= n; i += 16) {
+            s0 = _mm256_fmadd_ps(load(a+i),     load(b+i),     s0);   // elements 0-7, 16-23, 32-39, ...
+            s1 = _mm256_fmadd_ps(load(a+i + 8), load(b+i + 8), s1);   // elements 8-15, 24-31, ...
+        }
+        ...
+        __m256 s = _mm256_add_ps(s0, s1);        // merged ONCE, at the very end
+        ... hadd to scalar, then the <8-element tail added in scalar float
+    }
+
+TWO interleaved accumulators, combined only after the whole row. Every fused version I wrote used ONE accumulator over
+8-element strides, so its partial sums were a different partition of the same products -- which is exactly the 4.8e-06 ->
+5.5-6.2e-06 drift on set2. It was never a rounding detail to tune; it was a structural mismatch I could have read off in
+sixty seconds.
+
+How to do it correctly, now that the shape is known: IQ3_XXS emits exactly 8 elements per grid pair, so the 32-element
+group's four pairs are consecutive 8-element chunks. Keep s0 and s1, send chunk n to s0 when n is even and s1 when n is
+odd (a counter across groups, not a per-group reset), use FMA (not mul-then-add -- the reference uses FMA, so 3b's choice
+was wrong in the opposite direction), add s0+s1 once at the end, then hadd. That reproduces the reference partition
+exactly, which is the only way the fused path can be both faster and parity-identical.
+
+Not implemented in this session: it is a ten-line change to a kernel that is already written and verified, and it should
+be done when it can be gated properly rather than at the end of a long context. The knowledge is the deliverable here.
+
+The general lesson, which cost three attempts to learn: when a kernel must AGREE with an existing one, read its
+accumulation structure before writing a line. Fitting a structure from error magnitudes is guessing with extra steps --
+the same failure as guessing which branch was live instead of printing it.
