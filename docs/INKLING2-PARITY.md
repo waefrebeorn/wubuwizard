@@ -2464,3 +2464,30 @@ against the call graph (nm/nm --defined-only plus a grep for the callers), and i
 
 State: 563 C + 25 CUDA objects compile, zero undefined references, bench binary blocked only by these duplicates. The
 inference engine is untouched: parity 4.793 / 5.500 / 5.062 e-06.
+
+## Correction: these are NOT duplicate modules. They are complementary modules with stray definitions.
+
+The previous entry assumed each collision was a legacy copy of a module and that one file should be deleted. Measured,
+that is wrong for the pairs checked, and the difference changes the work completely.
+
+wubu_diag.o vs wubu_diagnosis.o, via nm:
+
+    wubu_diag      : 10 global symbols -- wubu_diag_init, _free, _live, _classify, _record_grads, ...
+    wubu_diagnosis : 11 global symbols -- wubu_diag_cycle, _load, _collect_grads, _graveyard_foreach, ...
+    shared         : 1  (wubu_diag_record)
+
+Two different modules that each happen to define ONE function of the same name. The same shape as gpu_gemma4.cu vs
+gpu_gemma4_forward.cu (32 vs 30 symbols, 2 shared: init/destroy). Deleting either file would delete 9-30 functions that
+exist nowhere else -- the opposite of the covenant.
+
+So the fix per pair is: keep both files, and remove the SINGLE stray definition from whichever file does not own that
+concern (or give it the name its caller expects). That is a surgical edit per pair, not a module deletion, and it needs
+the call graph to decide which copy the callers were built against -- which is why it is being done one pair at a time.
+
+Stub files are a separate, easier class: they exist so a DIFFERENT binary can link without the real implementation
+(measured: wubu_dims_stub.c is 14 lines and says so in its header comment -- the byte-budget test links it instead of
+safetensors_reader.c). Those belong on the build's skip list with that reason, not deleted; they are build variants, and
+a build variant is not a duplicate module.
+
+Progress on the link, in order: undefined references 41 -> 3 -> 0; duplicate symbols 25 -> now 23 after skipping the
+two stubs (wubu_dims_stub.c test-only, wubu_dims_gpu_stub.c superseded) and removing quantized_matmul_fixed.c.

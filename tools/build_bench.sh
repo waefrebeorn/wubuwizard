@@ -31,6 +31,8 @@ echo "  nvcc: $NVCC"
 
 # ---- C sources: everything in src/ except files that own a main() -------------------------------
 # Explicit skip list, each entry with its reason. A file is never excluded silently.
+#   wubu_dims_stub.c -- test-only stub: it exists so the byte-budget test links WITHOUT the safetensors reader.
+#                       safetensors_reader.c is the real implementation, and both in one binary is a duplicate.
 #   wubu_dims_gpu_stub.c -- stub for wubu_dims_sync_gpu; wubu_dims_gpu.cu implements it for real, and both defining
 #                          it is what the linker rejected.
 #   quantized_matmul_fixed.c -- DUPLICATE of quantized_matmul.c: defines the same global symbol and calls the other
@@ -45,7 +47,7 @@ echo "  nvcc: $NVCC"
 # These are recorded rather than fixed: each needs its own design decision (what the type or constant should be),
 # and guessing a definition to make a build go green is how wrong behaviour ships. They are NOT needed by the bench
 # or the inference path; the 563 other translation units compile.
-skip_c=" wubu_dims_gpu_stub.c quantized_matmul_fixed.c kv_paged_attention.c tile_manager.c wubu_turboquant.c wubu_gemma4_model.c wubu_gpu.c wubu_mtp.c wubu_router_physics.c "
+skip_c=" wubu_dims_stub.c wubu_dims_gpu_stub.c quantized_matmul_fixed.c kv_paged_attention.c tile_manager.c wubu_turboquant.c wubu_gemma4_model.c wubu_gpu.c wubu_mtp.c wubu_router_physics.c "
 skip_cu=""   # CUDA files that do not compile, each needs a reason here when added
 c_objs=(); skipped_main=()
 for f in "$SRC"/*.c; do
