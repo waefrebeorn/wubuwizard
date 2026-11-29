@@ -20,7 +20,7 @@ NVCC="${NVCC:-$CUDA_HOME/bin/nvcc}"
 CFLAGS="-O3 -march=native -w -std=c11 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -I$INC -I$SRC_DIR/llama"
 NVCC_FLAGS="-O3 -std=c++17 -w -I$INC -I$SRC_DIR/llama -arch=native -DGPU_SUPPORT \
 -DDEF_N_EXPERTS=256 -DDEF_N_ACTIVE_EXPTS=8 -DDEF_D_FF=512 -DDEF_SHARED_D_FF=512 -DDEF_D_MODEL=2048"
-LDFLAGS="-pthread -fopenmp -L$CUDA_HOME/lib64 -L$CUDA_HOME/targets/x86_64-linux/lib \
+LDFLAGS="-pthread -fopenmp -L$CUDA_HOME/lib64 -L$CUDA_HOME/targets/x86_64-linux/lib -Wl,-rpath,$CUDA_HOME/lib64 \
 -lcublas -lcudart -lcuda -lcurand -lstdc++ -lz -ljson-c -lm -ldl"
 
 mkdir -p "$BUILD_DIR"

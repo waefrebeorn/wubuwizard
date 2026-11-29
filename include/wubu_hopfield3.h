@@ -28,7 +28,7 @@ float wubu_mem_spectral_overlap(const float *cue, const float **bank,
                                 int n, int d);
 
 /* IP27: dedup -- skip a write if an identical pattern exists. */
-int wubu_mem_dedup(const float **bank, int n, int d, const float *pat,
+int wubu_mem_bank_dedup(const float **bank, int n, int d, const float *pat,
                    float tol);
 
 /* IP28: softmax read with a temperature (sharpness per query). */

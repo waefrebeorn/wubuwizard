@@ -38,9 +38,9 @@ int main(void)
     /* IP27: dedup */
     {
         float dup[4] = { 1, 0, 0, 0 };
-        CHECK(wubu_mem_dedup(bank, 2, 4, dup, 1e-4f) == 0, "dup found");
+        CHECK(wubu_mem_bank_dedup(bank, 2, 4, dup, 1e-4f) == 0, "dup found");
         float fresh[4] = { 0, 0, 1, 0 };
-        CHECK(wubu_mem_dedup(bank, 2, 4, fresh, 1e-4f) == -1, "fresh accepted");
+        CHECK(wubu_mem_bank_dedup(bank, 2, 4, fresh, 1e-4f) == -1, "fresh accepted");
     }
 
     /* IP28: temperature read -- sharper beta concentrates mass */

@@ -2653,3 +2653,33 @@ Duplicate symbols: 5 -> 3. Undefined references: 0.
 Remaining three, all requiring body comparison rather than renaming:
   wubu_model_checkpoint, wubu_model_rollback  -- wubu_model.c vs wubu_model_ckpt.c
   wubu_mem_dedup                              -- wubu_agentic_mem.c vs wubu_hopfield3.c
+
+## THE BENCH LINKS AND RUNS
+
+    === build_bench.sh ===
+    C   : 561 objects
+    CUDA: 25 objects
+    OK: build/bench_512k_full          (5,846,968 bytes)
+    multiple definitions: 0        undefined references: 0
+
+And it executes:
+
+    WuBuText AI -- 512k Comprehensive Context Benchmark
+    Loading model (mmap MADV_RANDOM + lazy upload)...
+    GGUF v3, 744 tensors, 63 KV pairs
+    [wubu] model: inkling2_loop family=transformer layout=blk.N supported=generic
+    Missing blk.0.attn_q_norm.weight
+
+It loads the GGUF, parses 744 tensors and 63 KV pairs, and identifies the architecture -- then stops because the bench is
+written for gemma4-shaped models and this is Inkling-2-Mini. That is a model-coverage boundary, not a build failure: the
+thing that was impossible at the start of this stretch now compiles, links and runs.
+
+Getting here: CUDA 13.5 installed (CUDA 12 cannot target sm_120 at all) -> every CUDA TU compiling -> glob source
+discovery instead of a hand-maintained list -> 41 undefined references to 0 -> 25 duplicate symbols to 0. Every one of the
+22 duplicate resolutions came from reading a header or a body; none from trusting a filename.
+
+The last pair (wubu_model_checkpoint) had a REAL BUG: wubu_model_ckpt.c copied saved -> live, so every checkpoint
+silently destroyed the live state and acted as a rollback. Fixed the direction (live -> saved) and kept that file as the
+owner because it uses runtime dims (model->ssm_v_heads) rather than compile-time macros; removed the wubu_model.c copies.
+
+rpath is now baked into the link line (-Wl,-rpath,$CUDA_HOME/lib64), so the binary runs without LD_LIBRARY_PATH.

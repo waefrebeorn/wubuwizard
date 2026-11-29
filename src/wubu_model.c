@@ -1417,38 +1417,7 @@ void wubu_mtp_free(mtp_head_t *mtp) {
 
 // ========== State Save/Restore for Speculative Decode ==========
 
-bool wubu_model_checkpoint(wubu_model_t *model) {
-    // Lazy allocation on first call
-    if (!model->ssm_states_saved) {
-        int n_layers = model->n_layers;
-        int ssm_sz = n_layers * SSM_V_HEADS * SSM_D_STATE * SSM_D_STATE;
-        int conv_sz = n_layers * (CONV_KERNEL - 1) * CONV_DIM;
-        model->ssm_states_saved = (float *)malloc((ssm_sz + conv_sz) * sizeof(float));
-        if (!model->ssm_states_saved) return false;
-        model->conv_states_saved = model->ssm_states_saved + ssm_sz;
-    }
-    // Save SSM states + conv states
-    int n_layers = model->n_layers;
-    int ssm_sz = n_layers * SSM_V_HEADS * SSM_D_STATE * SSM_D_STATE;
-    int conv_sz = n_layers * (CONV_KERNEL - 1) * CONV_DIM;
-    memcpy(model->ssm_states_saved, model->ssm_states, (ssm_sz + conv_sz) * sizeof(float));
-    // Save cache lengths
-    model->gqa_cache_len_saved = model->gqa_cache_len;
-    model->mtp_cache_len_saved = model->mtp.cache_len;
-    return true;
-}
 
-void wubu_model_rollback(wubu_model_t *model) {
-    if (!model->ssm_states_saved) return;
-    int n_layers = model->n_layers;
-    int ssm_sz = n_layers * SSM_V_HEADS * SSM_D_STATE * SSM_D_STATE;
-    int conv_sz = n_layers * (CONV_KERNEL - 1) * CONV_DIM;
-    // Restore SSM states + conv states
-    memcpy(model->ssm_states, model->ssm_states_saved, (ssm_sz + conv_sz) * sizeof(float));
-    // Restore cache lengths
-    model->gqa_cache_len = model->gqa_cache_len_saved;
-    model->mtp.cache_len = model->mtp_cache_len_saved;
-}
 
 // ========== Backward Pass ==========
 

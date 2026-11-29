@@ -82,7 +82,7 @@ float wubu_mem_spectral_overlap(const float *cue, const float **bank,
     return best;
 }
 
-int wubu_mem_dedup(const float **bank, int n, int d, const float *pat,
+int wubu_mem_bank_dedup(const float **bank, int n, int d, const float *pat,
                    float tol)
 {
     if (!bank || !pat) return -1;

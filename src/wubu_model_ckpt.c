@@ -21,7 +21,9 @@ bool wubu_model_checkpoint(wubu_model_t *model)
     int n_layers = model->n_layers;
     int ssm_sz = n_layers * model->ssm_v_heads * model->ssm_d_state * model->ssm_d_state;
     int conv_sz = n_layers * (model->conv_kernel - 1) * model->conv_dim;
-    memcpy(model->ssm_states, model->ssm_states_saved, (ssm_sz + conv_sz) * sizeof(float));
+    /* Direction matters: a checkpoint copies LIVE -> SAVED. This previously copied saved -> live, which
+     * destroyed the live state and turned every checkpoint into a silent rollback. */
+    memcpy(model->ssm_states_saved, model->ssm_states, (ssm_sz + conv_sz) * sizeof(float));
     model->gqa_cache_len_saved = model->gqa_cache_len;
     model->mtp_cache_len_saved = model->mtp.cache_len;
     return true;
