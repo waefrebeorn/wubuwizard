@@ -42,6 +42,7 @@ typedef struct {
     char name[64];
     uint32_t n_dims;
     uint64_t dims[3];
+    uint32_t type;     /* ggml type: 0 = F32, 42 = Q2_0 (64 elements, 18 bytes/block) */
     uint64_t offset;   /* relative to the data section, 32-byte aligned */
     uint64_t nelem;
 } tensor_t;
@@ -71,15 +72,48 @@ static float wval(uint64_t i, uint32_t kind)
     return u * s;
 }
 
-static void add(const char *fmt, int il, uint64_t d0, uint64_t d1, uint64_t d2)
+static uint64_t tensor_bytes(const tensor_t *t)
+{
+    if (t->type == 42) return (t->nelem / 64) * 18;   /* one f16 scale + 16 bytes of 2-bit codes */
+    return t->nelem * 4;
+}
+
+static void add_typed(const char *fmt, int il, uint32_t type, uint64_t d0, uint64_t d1, uint64_t d2)
 {
     if (n_tensor >= MAX_TENSORS) { fprintf(stderr, "too many tensors\n"); exit(2); }
     tensor_t *t = &T[n_tensor++];
     if (il >= 0) snprintf(t->name, sizeof(t->name), "blk.%d.%s", il, fmt);
     else         snprintf(t->name, sizeof(t->name), "%s", fmt);
+    t->type = type;
     t->n_dims = d2 ? 3u : (d1 ? 2u : 1u);
     t->dims[0] = d0; t->dims[1] = d1; t->dims[2] = d2;
     t->nelem = d0 * (d1 ? d1 : 1) * (d2 ? d2 : 1);
+}
+
+static void add(const char *fmt, int il, uint64_t d0, uint64_t d1, uint64_t d2)
+{
+    add_typed(fmt, il, 0, d0, d1, d2);
+}
+
+/* f32 -> f16, round to nearest even. Needed because a Q2_0 block stores its scale as ggml_half. */
+static uint16_t f32_to_f16(float f)
+{
+    uint32_t x; memcpy(&x, &f, 4);
+    const uint32_t sign = (x >> 16) & 0x8000u;
+    int32_t exp = (int32_t)((x >> 23) & 0xff) - 127 + 15;
+    uint32_t man = x & 0x7fffffu;
+    if (exp <= 0) {
+        if (exp < -10) return (uint16_t)sign;
+        man |= 0x800000u;
+        const uint32_t shift = (uint32_t)(14 - exp);
+        uint32_t h = man >> shift;
+        if ((man >> (shift - 1)) & 1) h++;          /* round half up on the discarded bit */
+        return (uint16_t)(sign | h);
+    }
+    if (exp >= 31) return (uint16_t)(sign | 0x7c00u);
+    uint32_t h = (uint32_t)exp << 10 | (man >> 13);
+    if ((man >> 12) & 1) h++;                        /* mantissa overflow rolls into the exponent */
+    return (uint16_t)(sign | h);
 }
 
 static uint32_t kind_of(const char *name)
@@ -89,6 +123,25 @@ static uint32_t kind_of(const char *name)
     if (strstr(name, "attn_q") || strstr(name, "attn_k") || strstr(name, "attn_v") ||
         strstr(name, "attn_output") || strstr(name, "attn_gate")) return 0;
     return 3;
+}
+
+/* Q2_0 block: 64 values, one f16 scale, 16 bytes of 2-bit codes; value = (q - 1) * d. */
+static void write_q2_0_block(FILE *f, const float *x, int n)
+{
+    float amax = 0.0f;
+    for (int i = 0; i < n; ++i) { const float a = x[i] < 0 ? -x[i] : x[i]; if (a > amax) amax = a; }
+    const float d = amax > 0 ? amax : 1.0f;
+    const uint16_t dh = f32_to_f16(d);
+    fwrite(&dh, 2, 1, f);
+    unsigned char qs[16] = {0};
+    for (int i = 0; i < n; ++i) {
+        int q = (int)(x[i] / d + 0.5f) + 1;          /* (q-1) = round(x/d) */
+        if (q < 0) q = 0;
+        if (q > 3) q = 3;
+        qs[i / 4] |= (unsigned char)(q << (2 * (i % 4)));
+    }
+    if (n < 16 * 4) memset(qs + (n + 3) / 4, 0, (size_t)(16 - (n + 3) / 4));
+    fwrite(qs, 1, 16, f);
 }
 
 int main(int argc, char **argv)
@@ -130,7 +183,10 @@ int main(int argc, char **argv)
         add("ffn_res_query.weight",    il, (uint64_t)D, 0, 0);
         if (il >= 1) add("attn_res_query.weight", il, (uint64_t)D, 0, 0);   /* block 0 has none by design */
         add("exp_probs_b.bias",        il, (uint64_t)experts, 0, 0);
-        add("ffn_down_exps.weight",    il, (uint64_t)d_ff_expert, (uint64_t)D, (uint64_t)experts);
+        /* The down projection is the tensor the real model stores as Q2_0 (type 42), so it is the honest
+         * place to put a quantised tensor here: it exercises the decoder and the type routing instead of
+         * leaving every kernel on the F32 path. */
+        add_typed("ffn_down_exps.weight", il, 42, (uint64_t)d_ff_expert, (uint64_t)D, (uint64_t)experts);
         add("ffn_gate_up_exps.weight", il, (uint64_t)D, (uint64_t)(2 * d_ff_expert), (uint64_t)experts);
         if (il >= core_start && il < core_end) {
             /* Four slots, not one: the loop has a message gate per slot (attn/k/v/mlp), and validate()
@@ -157,7 +213,7 @@ int main(int argc, char **argv)
     for (int i = 0; i < n_tensor; ++i) {
         off = (off + align - 1) / align * align;
         T[i].offset = off;
-        off += T[i].nelem * 4ull;
+        off += tensor_bytes(&T[i]);
     }
     const uint64_t data_bytes = off;
 
@@ -210,7 +266,7 @@ int main(int argc, char **argv)
         w_str(&g, T[i].name);
         w_u32(&g, T[i].n_dims);
         for (uint32_t d = 0; d < T[i].n_dims; ++d) w_u64(&g, T[i].dims[d]);
-        w_u32(&g, 0);            /* ggml type 0 = F32 */
+        w_u32(&g, T[i].type);
         w_u64(&g, T[i].offset);
     }
 
@@ -224,9 +280,17 @@ int main(int argc, char **argv)
         const long want = data_start + (long)T[i].offset;
         while (ftell(g.f) < want) fputc(0, g.f);
         const uint32_t k = kind_of(T[i].name);
-        for (uint64_t e = 0; e < T[i].nelem; ++e) {
-            const float v = wval(e, k);
-            fwrite(&v, 4, 1, g.f);
+        if (T[i].type == 42) {
+            for (uint64_t b = 0; b + 64 <= T[i].nelem; b += 64) {
+                float buf[64];
+                for (int j = 0; j < 64; ++j) buf[j] = wval(b + (uint64_t)j, k);
+                write_q2_0_block(g.f, buf, 64);
+            }
+        } else {
+            for (uint64_t e = 0; e < T[i].nelem; ++e) {
+                const float v = wval(e, k);
+                fwrite(&v, 4, 1, g.f);
+            }
         }
     }
     while (ftell(g.f) < data_start + (long)data_bytes) fputc(0, g.f);
