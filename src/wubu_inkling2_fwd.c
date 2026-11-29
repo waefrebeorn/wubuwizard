@@ -1380,6 +1380,50 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
             }
         }
     }
+    /* Q6_K (type 14): 0.248 G elements per token over 26 ATTENTION tensors, so it belongs on THIS dispatcher (the
+     * first wiring went into in2_matvec_quant and the check printed nothing -- the attention types never go there).
+     * Vectorises only because is = l/16 is constant across each 16-lane half. */
+    if (ty == 14 && (n_in % 256) == 0 && n_out > 0 && getenv("IN2_NO_Q6KERN") == NULL) {
+        const int64_t rb14 = gguf_raw_size(14, n_in);
+        if (rb14 > 0) {
+            unsigned char *slab14 = (unsigned char *)malloc((size_t)rb14 * (size_t)n_out);
+            if (slab14) {
+                wubu_in2_tensor_t sh = *t;
+                const unsigned char *msrc = wubu_inkling2_map_ptr(ctx, &sh);
+                if (msrc || wubu_inkling2_read(ctx, &sh, slab14, rb14 * n_out) == WUBU_INKLING2_OK) {
+                    const unsigned char *src = msrc ? msrc : slab14;
+                    if (getenv("IN2_Q6CHECK")) {
+                        static int done14;
+                        if (!done14) {
+                            done14 = 1;
+                            float *row = (float *)malloc((size_t)n_in * sizeof(float));
+                            float *xx  = (float *)malloc((size_t)n_in * sizeof(float));
+                            if (row && xx) {
+                                for (int i = 0; i < n_in; ++i) xx[i] = sinf((float)i * 0.01f);
+                                double worst = 0.0;
+                                for (int o = 0; o < 8 && o < n_out; ++o) {
+                                    dequantize_q6_K_row(src + (size_t)o * (size_t)rb14, row, n_in);
+                                    const double ref = in2_dot_f32_avx2(row, xx, n_in);
+                                    const double got = in2_dot_q6k_f32(src + (size_t)o * (size_t)rb14, xx, n_in);
+                                    const double rel = fabs(got - ref) / (fabs(ref) > 1e-9 ? fabs(ref) : 1.0);
+                                    if (rel > worst) worst = rel;
+                                }
+                                fprintf(stderr, "Q6CHECK rows=8 rel_max=%.3e n_out=%d\n", worst, n_out);
+                                free(row); free(xx);
+                            }
+                        }
+                    }
+                    for (int i = 0; i < nt; ++i)
+                        for (int o = 0; o < n_out; ++o)
+                            Y[(size_t)i * (size_t)n_out + (size_t)o] =
+                                in2_dot_q6k_f32(src + (size_t)o * (size_t)rb14, X + (size_t)i * n_in, n_in);
+                    free(slab14);
+                    return WUBU_INKLING2_OK;
+                }
+                free(slab14);
+            }
+        }
+    }
     /* Exact-by-construction dense path: read the slab once, dequantise each row once, dot with the f32 activation.
      *
      * The measurements made this the honest default. Every int8-activation branch on this dispatcher was measured

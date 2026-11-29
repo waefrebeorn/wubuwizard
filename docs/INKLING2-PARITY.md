@@ -1418,3 +1418,25 @@ assuming, exactly as this one did.
 
 Layout trap worth keeping in the code comment: the 8 code bytes of an NVFP4 sub-block carry element j in the LOW nibble
 and element j+8 in the HIGH nibble.
+
+## Three kernels, one win: element count does not predict wall time
+
+    IQ2_XXS  0.621 G   fused: -12%      <- the only win
+    NVFP4    0.319 G   fused:   0%
+    Q6_K     0.248 G   fused:   0%      (5.83/5.92 s fused vs 5.77 s scalar)
+
+All three are verified against their own scalar dequantiser (2.8e-06, 2.1e-06, 1.1e-06 on real rows) and all three hold
+parity (4.141e-06 / 6.528e-06 / 5.744e-06, argmax MATCH x3, gate 12/12). Only one of them is faster.
+
+What that says about the machine, not the code: the expert path was the only place where scalar dequant sat on the
+critical path. Attention types are multiplied in a region that is already overlapped by the eight-expert parallel loop,
+so removing work from them buys nothing measurable -- the fusing is free, the time was never theirs. Writing the last
+three kernels by element count was the wrong ordering; the ordering came from the IN2_ELEMS table, which measures
+elements, not criticality.
+
+Also caught while wiring Q6_K: it is an ATTENTION type, so it goes through in2_matvec_nt_impl, and the first wiring
+went into in2_matvec_quant where the check printed NOTHING. That is now the second time the same mistake was caught by a
+silent self-check rather than by a wrong number -- the check is worth more than the kernel.
+
+Next instrument: thread-local timing around the three forward stages for a single token (attention block, MoE block,
+output head), so the next target is chosen by criticality instead of by element count.

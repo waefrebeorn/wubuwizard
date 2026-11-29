@@ -1008,6 +1008,75 @@ void dequantize_q6_K_row(const uint8_t *data, float *output, int64_t n_elems) {
     }
 }
 
+/* in2_dot_q6k_f32 -- fused Q6_K dot against an f32 activation.
+ *
+ * Same arithmetic and the same index map as dequantize_q6_K_row: for each 128-element chunk, l in 0..31 produces
+ * four values at base+l, +32, +64, +96, with scales sc[is], sc[is+2], sc[is+4], sc[is+6] where is = l/16. Splitting
+ * l into its two 16-element halves makes is constant across a SIMD lane group (is == half), which is why this
+ * vectorises cleanly at all.
+ *
+ * Q6_K is 0.248 G elements per token here (26 tensors) and had no fused kernel.
+ */
+__attribute__((target("avx2,fma")))
+static float in2_q6k_dot16(__m128i q, const float *x, float scale)
+{
+    const __m128i off = _mm_set1_epi8(32);
+    const __m128i qz = _mm_sub_epi8(q, off);
+    const __m256 vs = _mm256_set1_ps(scale);
+    const __m256 a = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(qz)), vs);
+    const __m256 b = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(qz, 8))), vs);
+    const __m256 p = _mm256_add_ps(_mm256_mul_ps(a, _mm256_loadu_ps(x)),
+                                   _mm256_mul_ps(b, _mm256_loadu_ps(x + 8)));
+    float lane[8];
+    _mm256_storeu_ps(lane, p);
+    double t = 0.0;
+    for (int i = 0; i < 8; ++i) t += (double)lane[i];
+    return (float)t;
+}
+
+__attribute__((target("avx2,fma")))
+static float in2_dot_q6k_blk(const uint8_t *block, const float *x)
+{
+    const float d = gguf_f16_to_f32(wubu_f16_from_bytes(block + 208, 0));
+    const __m128i m4 = _mm_set1_epi8(0x0f);
+    const __m128i m3 = _mm_set1_epi8(0x03);
+    double total = 0.0;
+    for (int n = 0; n < QK_K; n += 128) {
+        const int chunk = n / 128;
+        const uint8_t *ql = block + chunk * 64;
+        const uint8_t *qh = block + 128 + chunk * 32;
+        const int8_t  *sc = (const int8_t *)(const void *)(block + 192 + chunk * 8);
+        const float *xp = x + n;
+        for (int h = 0; h < 2; ++h) {
+            const __m128i L1 = _mm_loadu_si128((const __m128i *)(const void *)(ql + h * 16));
+            const __m128i L2 = _mm_loadu_si128((const __m128i *)(const void *)(ql + 32 + h * 16));
+            const __m128i Q  = _mm_loadu_si128((const __m128i *)(const void *)(qh + h * 16));
+            const __m128i q1 = _mm_or_si128(_mm_and_si128(L1, m4), _mm_slli_epi16(_mm_and_si128(Q, m3), 4));
+            const __m128i q2 = _mm_or_si128(_mm_and_si128(L2, m4),
+                                            _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(Q, 2), m3), 4));
+            const __m128i q3 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(L1, 4), m4),
+                                            _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(Q, 4), m3), 4));
+            const __m128i q4 = _mm_or_si128(_mm_and_si128(_mm_srli_epi16(L2, 4), m4),
+                                            _mm_slli_epi16(_mm_and_si128(_mm_srli_epi16(Q, 6), m3), 4));
+            const int is = h;
+            total += (double)in2_q6k_dot16(q1, xp + h * 16 +  0, d * (float)sc[is + 0]);
+            total += (double)in2_q6k_dot16(q2, xp + h * 16 + 32, d * (float)sc[is + 2]);
+            total += (double)in2_q6k_dot16(q3, xp + h * 16 + 64, d * (float)sc[is + 4]);
+            total += (double)in2_q6k_dot16(q4, xp + h * 16 + 96, d * (float)sc[is + 6]);
+        }
+    }
+    return (float)total;
+}
+
+__attribute__((target("avx2,fma")))
+float in2_dot_q6k_f32(const uint8_t *row, const float *x, int n_in)
+{
+    const int nb = n_in / QK_K;
+    double sum = 0.0;
+    for (int b = 0; b < nb; ++b) sum += (double)in2_dot_q6k_blk(row + (size_t)b * Q6_K_BLOCK_SIZE, x + b * QK_K);
+    return (float)sum;
+}
+
 // ========== Tensor Reading ==========
 
 // Forward declaration for Q4_K dequant function
