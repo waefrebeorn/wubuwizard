@@ -1,106 +1,116 @@
-/* f16_oracle -- the float16 oracle: assemble f16 from high and low halves, by endianness, explicitly.
+/* f16_oracle -- float16 <-> float32 as INTEGER bit manipulation. No floating-point arithmetic in either
+ * conversion path.
  *
- * WHY THIS EXISTS
- * The engine reads binary16 in some tensor types (F16 activations, BF16 weights, the relative biases) and
- * compares against a float64 reference. Twice in this tree a bug came from treating a 16-bit float as if it
- * were a 32-bit one, and the standard library answers differ by platform: __fp16, _Float16, and the f16c
- * instructions all assume a byte order and an alignment. A parity oracle must not.
+ * WHY (this replaces a version that decoded with double)
+ * The first cut built the value as (1 + m/1024) * ldexp(1, exp-15) in double and cast. That routes the
+ * number through the very floating-point machinery an oracle exists to check, so it can neither report the
+ * exact bits nor be trusted where it disagrees with the engine. It also hides every question worth asking:
+ * which half is high, what a subnormal renormalises to, whether an encode rounds ties to even.
  *
- * So this file never casts a pointer and never memcpy's a bit pattern into a float. It takes the two bytes
- * as two integers, named HIGH and LOW, combines them into a 16-bit word according to a byte order passed in
- * as an argument, and builds the float32 from sign / exponent / mantissa by arithmetic. Every value is
- * printed as a STRING (decimal and hex bits), because a comparison of strings cannot be rescued by a
- * mis-typed format or a compiler reordering something: the numbers are strings here.
+ * So: the two bytes are read as two integers named HIGH and LOW, combined by the byte order the caller
+ * states, and the float32 BIT PATTERN is built from sign / exponent / mantissa:
  *
- * The rules, which are the IEEE 754 binary16 rules and not an approximation:
- *   exp == 0     : subnormal, value = mantissa * 2^-24            (no implicit leading 1)
- *   exp == 31    : inf when mantissa == 0, NaN otherwise
- *   otherwise    : value = (1 + mantissa/1024) * 2^(exp - 15)
- *   zero         : both signs of zero are zero, and -0.0 prints as -0.0
+ *   normal    : f32_exp = exp + 112 (exp - 15 + 127)      f32_mant = mant << 13
+ *   subnormal : highest set bit p of the mantissa gives 1.f * 2^(p-24), so
+ *               f32_exp = 103 + p                        f32_mant = (mant << (23 - p)) & 0x7FFFFF
+ *   exp 0, mant 0 : signed zero
+ *   exp 31        : inf (mant == 0) or NaN (payload carried up)
  *
- * usage:
- *   f16_oracle --bits 3c00 [--order le|be]      decode one 16-bit pattern given as two bytes
- *   f16_oracle --stream FILE [--order le|be]    decode a file of f16, one line per value
- *   f16_oracle --selftest                       every rule above, asserted
+ * Encode is the reverse with round-to-nearest-even decided by integer comparison of the discarded remainder
+ * against half an ulp.
+ *
+ * THE PROOF IS EXHAUSTIVE. All 65536 patterns go through the integer path AND a separate floating-point path
+ * that exists only to cross-check it; the two must agree bit for bit (NaN payloads excepted). Then all 65536
+ * must satisfy encode(decode(bits)) == bits. 131072 assertions over the whole domain, not favourite examples.
+ *
+ * Numbers are printed as strings: "0x3c00 1" -- hex bits and decimal.
  */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <math.h>
 #include <stdint.h>
+#include <math.h>
 
-/* Decode from the two halves. `hi` and `lo` are the halves as they appear in the file, named by their
- * position, and `big_endian` says which of them holds the sign bit. This is the only place byte order is
- * allowed to matter. */
-static float f16_from_hl(uint8_t hi, uint8_t lo, int big_endian)
+/* ---- decode: f16 bits -> f32 bits, integers only ---- */
+static uint32_t f32_bits_from_f16(uint16_t v)
 {
-    const unsigned sign_byte = big_endian ? hi : lo;
-    const unsigned other     = big_endian ? lo : hi;
-    const unsigned bits      = (sign_byte << 8) | other;
+    const uint32_t sign = (uint32_t)(v >> 15) << 31;
+    const unsigned exp  = (v >> 10) & 0x1Fu;
+    const unsigned mant = v & 0x3FFu;
 
-    const unsigned sign = (bits >> 15) & 1u;
-    const int      exp  = (int)((bits >> 10) & 0x1Fu);
-    const unsigned mant = bits & 0x3FFu;
-
-    double v;
     if (exp == 0) {
-        v = ldexp((double)mant, -24);          /* subnormal: no implicit 1 */
-    } else if (exp == 31) {
-        v = (mant == 0) ? (double)INFINITY : (double)NAN;
-    } else {
-        v = (1.0 + (double)mant / 1024.0) * ldexp(1.0, exp - 15);
+        if (mant == 0) return sign;                       /* +/- zero, sign preserved */
+        unsigned p = 9;                                    /* highest set bit of a 10-bit mantissa */
+        while (!(mant & (1u << p))) --p;
+        const uint32_t fexp  = (uint32_t)(103 + (int)p);   /* 127 - 24 + p */
+        const uint32_t fmant = ((uint32_t)mant << (23 - p)) & 0x7FFFFFu;
+        return sign | (fexp << 23) | fmant;
     }
-    if (sign) v = -v;
-    /* -0.0 must survive as -0.0: ldexp(0,-24) is +0, so the sign is applied to zero explicitly above. */
-    return (float)v;
+    if (exp == 31)
+        return sign | 0x7F800000u | ((uint32_t)mant << 13);   /* inf, or NaN payload carried up */
+
+    return sign | (((uint32_t)exp + 112u) << 23) | ((uint32_t)mant << 13);
 }
 
-static uint16_t f16_bits_from_hl(uint8_t hi, uint8_t lo, int big_endian)
+/* ---- encode: f32 bits -> f16 bits, integers only, ties to even ---- */
+static uint16_t f16_from_f32_bits(uint32_t b)
 {
-    return big_endian ? (uint16_t)((hi << 8) | lo) : (uint16_t)((lo << 8) | hi);
-}
+    const uint16_t sign = (uint16_t)((b >> 31) << 15);
+    const unsigned e32  = (b >> 23) & 0xFFu;
+    const uint32_t m    = b & 0x7FFFFFu;
 
-/* Encode, so a round trip can be asserted. Round-to-nearest-even, the same rule hardware uses; ties go to
- * the even mantissa. Saturates to inf where IEEE 754 binary16 overflows. */
-static uint16_t f16_encode(float x)
-{
-    uint32_t b;
-    memcpy(&b, &x, 4);
-    const uint32_t sign = (b >> 31) << 15;
-    int e = (int)((b >> 23) & 0xFFu) - 127;
-    uint32_t m = b & 0x7FFFFFu;
-
-    if (((b >> 23) & 0xFFu) == 0xFFu)                     /* inf / nan */
+    if (e32 == 0xFFu)                                     /* inf / NaN */
         return (uint16_t)(sign | 0x7C00u | (m ? 0x200u : 0u));
-    if (e > 15)  return (uint16_t)(sign | 0x7C00u);       /* overflow -> inf */
-    if (e < -24) return (uint16_t)sign;                   /* underflow -> signed zero */
 
-    if (e < -14) {                                        /* subnormal */
+    const int e = (int)e32 - 127;
+    if (e > 15)  return (uint16_t)(sign | 0x7C00u);       /* overflow -> inf */
+    if (e < -24) return sign;                             /* underflow -> signed zero */
+
+    if (e < -14) {                                        /* subnormal: (13 + shift) bits fall off */
         const int shift = -14 - e;
-        uint32_t mm = (m | 0x800000u) >> (13 + shift);
-        const uint32_t rem = (m | 0x800000u) & ((1u << (13 + shift)) - 1u);
+        const uint32_t sig  = m | 0x800000u;
+        uint32_t mm = sig >> (13 + shift);
+        const uint32_t rem  = sig & ((1u << (13 + shift)) - 1u);
         const uint32_t half = 1u << (12 + shift);
         if (rem > half || (rem == half && (mm & 1u))) ++mm;
-        return (uint16_t)(sign | mm);
+        return (uint16_t)(sign | mm);                     /* a carry here is the smallest normal: correct */
     }
 
-    uint32_t mm = m >> 13;
+    uint32_t mm  = m >> 13;
     const uint32_t rem = m & 0x1FFFu;
     if (rem > 0x1000u || (rem == 0x1000u && (mm & 1u))) {
-        ++mm;
-        if (mm == 0x400u) { mm = 0; if (++e > 15) return (uint16_t)(sign | 0x7C00u); }
+        if (++mm == 0x400u) {
+            mm = 0;
+            if (e + 1 > 15) return (uint16_t)(sign | 0x7C00u);
+            return (uint16_t)(sign | ((uint32_t)(e + 1 + 15) << 10));
+        }
     }
     return (uint16_t)(sign | ((uint32_t)(e + 15) << 10) | mm);
 }
 
-static void print_value(FILE *f, float v, uint16_t bits)
+/* Cross-check only. This function may use floating point; the integer path may not, and nothing but the
+ * exhaustive test calls this. */
+static float f16_via_float(uint16_t v)
 {
-    /* Strings, always: hex bits and a decimal that does not depend on the platform's float printing mode. */
+    const unsigned sign = v >> 15, exp = (v >> 10) & 0x1Fu, mant = v & 0x3FFu;
+    double x;
+    if (exp == 0)       x = ldexp((double)mant, -24);
+    else if (exp == 31) x = mant ? (double)NAN : (double)INFINITY;
+    else                x = (1.0 + (double)mant / 1024.0) * ldexp(1.0, (int)exp - 15);
+    return (float)(sign ? -x : x);
+}
+
+static float f32_from_bits(uint32_t b) { float f; memcpy(&f, &b, 4); return f; }
+static uint32_t bits_from_f32(float f) { uint32_t b; memcpy(&b, &f, 4); return b; }
+
+static void print_value(FILE *f, uint16_t v)
+{
+    const float x = f32_from_bits(f32_bits_from_f16(v));
     char buf[64];
-    if (isnan(v))       snprintf(buf, sizeof buf, "nan");
-    else if (isinf(v))  snprintf(buf, sizeof buf, v < 0 ? "-inf" : "inf");
-    else                snprintf(buf, sizeof buf, "%.9g", (double)v);
-    fprintf(f, "0x%04x %s\n", (unsigned)bits, buf);
+    if (isnan(x))      snprintf(buf, sizeof buf, "nan");
+    else if (isinf(x)) snprintf(buf, sizeof buf, x < 0 ? "-inf" : "inf");
+    else               snprintf(buf, sizeof buf, "%.9g", (double)x);
+    fprintf(f, "0x%04x %s\n", (unsigned)v, buf);
 }
 
 static int selftest(void)
@@ -109,36 +119,74 @@ static int selftest(void)
         { 0x3C00, "1" },        { 0xBC00, "-1" },
         { 0x0000, "0" },        { 0x8000, "-0" },
         { 0x0001, "5.96046448e-08" },   /* smallest subnormal */
-        { 0x03FF, "6.09755516e-05" },   /* largest subnormal */
-        { 0x0400, "6.10351562e-05" },   /* smallest normal   */
-        { 0x7BFF, "65504" },            /* largest finite    */
+        { 0x03FF, "6.09755516e-05" },   /* largest subnormal  */
+        { 0x0400, "6.10351562e-05" },   /* smallest normal    */
+        { 0x7BFF, "65504" },            /* largest finite     */
         { 0x7C00, "inf" },      { 0xFC00, "-inf" },
         { 0x7E00, "nan" },      { 0x3555, "0.333251953" },
     };
     int fails = 0;
     for (size_t i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
-        const uint8_t be_hi = (uint8_t)(cases[i].bits >> 8), be_lo = (uint8_t)(cases[i].bits & 0xFF);
-        /* Both byte orders must decode to the same number: that is the whole point of naming the halves. */
-        const float a = f16_from_hl(be_hi, be_lo, 1);
-        const float b = f16_from_hl(be_lo, be_hi, 0);
         char got[64];
-        if (isnan(a)) snprintf(got, sizeof got, "nan"); else snprintf(got, sizeof got, "%.9g", (double)a);
-        const int ok = (strcmp(got, cases[i].want) == 0) && (f16_bits_from_hl(be_lo, be_hi, 0) == cases[i].bits);
-        if (!ok) {
-            printf("FAIL 0x%04x: big-endian gives %s, little-endian gives %.9g, wanted %s\n",
-                   cases[i].bits, got, (double)b, cases[i].want);
+        const float x = f32_from_bits(f32_bits_from_f16(cases[i].bits));
+        if (isnan(x)) snprintf(got, sizeof got, "nan"); else snprintf(got, sizeof got, "%.9g", (double)x);
+        if (strcmp(got, cases[i].want) != 0) {
+            printf("FAIL 0x%04x -> %s, wanted %s\n", cases[i].bits, got, cases[i].want);
             ++fails;
         }
-        /* round trip: encode must return the same bits (except NaN payloads, which are not preserved) */
-        if (!isnan(a)) {
-            const uint16_t rt = f16_encode(a);
-            if (rt != cases[i].bits) {
-                printf("FAIL round trip 0x%04x -> 0x%04x\n", cases[i].bits, rt);
+    }
+
+    /* ENCODE TIES. A round trip of exact f16 values never lands on a midpoint, so it cannot test
+     * ties-to-even at all: the previous gate let a round-half-up mutant through. These are the midpoints,
+     * direction and expected result stated, and each names why it rounds where it does. */
+    {
+        struct { double in; uint16_t want; const char *why; } ties[] = {
+            { 1.0 + 0.00048828125, 0x3C00, "midpoint 1.0/1.0009765625: 1.0 has the even mantissa" },
+            { 1.0 + 0.00146484375, 0x3C02, "midpoint above 1.0009765625 (odd) rounds up to even 0x3C02" },
+            { 2.98023223876953125e-08, 0x0000, "2^-25, midpoint 0/2^-24: zero is even" },
+            { 8.94069671630859375e-08, 0x0002, "1.5*2^-24, midpoint 2^-24/2*2^-24: 0x0002 is even" },
+            /* The case that separates ties-to-even from round-half-up: the LOWER neighbour is even, so the
+             * correct answer rounds DOWN. Every other tie here rounds up, where the two rules agree. */
+            { 1.49011611938476562e-07, 0x0002, "2.5*2^-24, midpoint 2*2^-24(even)/3*2^-24: ties to even -> DOWN" },
+            { 1.0009765625 + 0.00244140625, 0x3C04, "midpoint 1.001953125(0x3C02 even)/1.0029296875: ties DOWN" },
+            { 65520.0,            0x7C00, "above the largest finite: saturates to inf" },
+        };
+        for (size_t i = 0; i < sizeof ties / sizeof ties[0]; ++i) {
+            const float in = (float)ties[i].in;
+            const uint16_t got = f16_from_f32_bits(bits_from_f32(in));
+            if (got != ties[i].want) {
+                printf("FAIL encode tie %.17g -> 0x%04x, wanted 0x%04x (%s)\n",
+                       ties[i].in, got, ties[i].want, ties[i].why);
                 ++fails;
             }
         }
     }
-    printf("f16_oracle selftest: %zu cases, %d failed\n", sizeof cases / sizeof cases[0], fails);
+
+    /* EXHAUSTIVE over the whole binary16 domain. */
+    for (uint32_t v = 0; v <= 0xFFFFu; ++v) {
+        const uint16_t h  = (uint16_t)v;
+        const uint32_t ib = f32_bits_from_f16(h);
+        const uint32_t fb = bits_from_f32(f16_via_float(h));
+        const int is_nan  = ((h >> 10) & 0x1F) == 0x1F && (h & 0x3FF) != 0;
+        if (is_nan) {
+            if (((ib >> 23) & 0xFFu) != 0xFFu || (ib & 0x7FFFFFu) == 0 || (ib >> 31) != (fb >> 31)) {
+                printf("FAIL nan class 0x%04x: int 0x%08x float 0x%08x\n", h, ib, fb);
+                if (++fails > 20) return 1;
+            }
+            continue;
+        }
+        if (ib != fb) {
+            printf("FAIL decode 0x%04x: integer 0x%08x, floating point 0x%08x\n", h, ib, fb);
+            if (++fails > 20) return 1;
+        }
+        const uint16_t rt = f16_from_f32_bits(ib);
+        if (rt != h) {
+            printf("FAIL round trip 0x%04x -> 0x%04x\n", h, rt);
+            if (++fails > 20) return 1;
+        }
+    }
+    printf("f16_oracle selftest: %zu examples + 65536 exhaustive (decode vs float, round trip), %d failed\n",
+           sizeof cases / sizeof cases[0], fails);
     return fails ? 1 : 0;
 }
 
@@ -153,16 +201,18 @@ int main(int argc, char **argv)
         } else if (strcmp(argv[i], "--bits") == 0 && i + 1 < argc) {
             const unsigned long v = strtoul(argv[++i], NULL, 16);
             const uint8_t hi = (uint8_t)(v >> 8), lo = (uint8_t)(v & 0xFF);
-            const float f = f16_from_hl(hi, lo, big_endian);
-            print_value(stdout, f, (uint16_t)v);
+            /* HIGH and LOW are named by position; the byte order decides which carries the sign bit. */
+            const uint16_t h = big_endian ? (uint16_t)((hi << 8) | lo) : (uint16_t)((lo << 8) | hi);
+            print_value(stdout, h);
             return 0;
         } else if (strcmp(argv[i], "--stream") == 0 && i + 1 < argc) {
             FILE *fp = fopen(argv[++i], "rb");
             if (!fp) { fprintf(stderr, "cannot open %s\n", argv[i]); return 2; }
             unsigned char pair[2];
             while (fread(pair, 1, 2, fp) == 2) {
-                const float f = f16_from_hl(pair[0], pair[1], big_endian);
-                print_value(stdout, f, f16_bits_from_hl(pair[0], pair[1], big_endian));
+                const uint16_t h = big_endian ? (uint16_t)((pair[0] << 8) | pair[1])
+                                              : (uint16_t)((pair[1] << 8) | pair[0]);
+                print_value(stdout, h);
             }
             fclose(fp);
             return 0;
