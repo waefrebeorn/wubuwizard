@@ -161,3 +161,21 @@ candidates have now been tested rather than reasoned about:
 Next suspects, in order: the rmsnorm epsilon the engine uses versus the reference, and whether the relative
 projection is applied before or after the normalisation at the q seam. Both are cheap to read off the two
 implementations and neither needs a run of the 8.5 GB file.
+
+## The epsilons differ in structure, not just in value
+
+The reference uses TWO epsilons: `self.c.eps` (the model's `attention.layer_norm_rms_epsilon`) for attention
+norms, and a hardcoded `RES_EPS = 1e-6` for the residual/message norms, commented as "transformers'
+Inkling2UnweightedRMSNorm() default, not the config's" (ref/inkling2.py:70). The engine uses `cfg->rms_eps`
+for every norm (wubu_inkling2_fwd.c:1466 and :2776).
+
+So the structure is wrong -- the residual norms should be 1e-6 regardless of the config -- and that is worth
+fixing. It is NOT the 0.2%, and the arithmetic says so: at norm ~44 over d=2304 the mean square is ~0.84, so
+swapping 1e-5 for 1e-6 changes rsqrt(mean+eps) by about 1e-5 relative, i.e. 0.001%. Two orders of magnitude
+short of what the q seam shows. A difference of 0.2% would need eps near 3e-3, which no part of this model
+declares.
+
+So the 0.2% is still unexplained and is now the only open item on the q seam. Candidates left: a scale applied
+to one side of the projection (e.g. the 1/sqrt(C) or a gain that is folded into the weight layout in one
+implementation and applied explicitly in the other -- line 161 of the reference mentions exactly this class of
+layout difference: "folded in - as PR #32187's layout stores them; master's keeps both outside").
