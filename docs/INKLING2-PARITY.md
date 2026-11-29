@@ -2222,3 +2222,34 @@ Independent check of the shipped fusion, one clean gprof run (gmon.out deleted f
 with the unmoved parity digits (4.793 / 5.500 / 5.062 e-06) and the bit-identical self-check (0.000e+00, 8/8 rows), the
 fusion is verified three independent ways: arithmetic (self-check), end-to-end (oracle parity) and cost (profile entry
 removed).
+
+## Bit-identical is NOT sufficient: making IQ2_XXS exact made end-to-end parity WORSE
+
+The documented plan was "make each remaining fused kernel bit-identical, in order of measured error". The first one, IQ2
+XXS, was done exactly that way -- signed change so the two lane accumulators persist across blocks, `db` folded into each
+value before the multiply, chunk parity = l parity -- and it worked perfectly at the kernel level:
+
+    I2CHECK:  rel_max = 0.000e+00   (bit-identical to dequantise + in2_dot_f32_avx2, 8/8 rows)
+
+End-to-end, on the same build:
+
+    set1  5.500e-06 -> 5.742e-06      (+4.4%)
+    set2  4.813e-06 -> 5.439e-06      (+13.0%)     argmax still matched everywhere, gate 12/12
+
+WORSE. A kernel that now reproduces the reference dot bit-for-bit moved the engine further from the oracle. It was
+reverted (git checkout, rebuild, digits verified back to 4.793 / 5.500 / 5.062) on the standing rule that parity digits
+must not move -- and the rule is what saved it from shipping, because the gate was green and the self-check was perfect.
+
+The explanation, and it changes the plan: the engine's residual is a SUM of per-kernel deviations, and those deviations
+partially CANCEL in the full forward. Removing one kernel's deviation does not remove that much error from the total; it
+changes which deviations remain, and here it left a larger sum. End-to-end parity is therefore NOT monotone in per-kernel
+correctness, and per-kernel bit-identity is NOT a proxy for it.
+
+Consequences for the remaining work:
+  * "make IQ2_S and Q6_K bit-identical" is no longer an obviously good plan. Each must be judged by END-TO-END digits,
+    measured, and reverted if it moves them the wrong way -- the same test this one just failed.
+  * The honest target is end-to-end agreement with the oracle, and the only reliable way to move it is to find which
+    kernels' deviations dominate the SUM, not which kernels are individually furthest from their own reference.
+  * A cheap experiment for the next session: toggle each fused kernel back to dequantise-then-dot (IN2_NO_* envs already
+    exist) and record the end-to-end digits for each -- that ranks kernels by their CONTRIBUTION to the residual rather
+    than by their individual error, which is the quantity that actually matters.
