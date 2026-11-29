@@ -2210,3 +2210,15 @@ last act of a long context.
 The structural rule this adds to the record: a fused kernel can only be bit-identical to a lane-partitioned reference if
 it keeps the SAME lanes for the SAME element indices across the whole row. Any per-block reduction is a different
 partition by construction, no matter how carefully the inner loop is ordered.
+
+## Confirmed by profile: the IQ3_XXS dequantiser is gone
+
+Independent check of the shipped fusion, one clean gprof run (gmon.out deleted first, which is the lesson from last time):
+
+    in2_dot_iq3_xxs_avx2     9216 calls   0.00% self
+    dequantize_iq3_xxs_row   ABSENT        (was 9216 calls, 4.82% self)
+
+9216 calls moved from the dequantiser to the fused kernel and the dequantiser is no longer in the profile at all. Together
+with the unmoved parity digits (4.793 / 5.500 / 5.062 e-06) and the bit-identical self-check (0.000e+00, 8/8 rows), the
+fusion is verified three independent ways: arithmetic (self-check), end-to-end (oracle parity) and cost (profile entry
+removed).
