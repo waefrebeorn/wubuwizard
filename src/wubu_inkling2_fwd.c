@@ -723,6 +723,35 @@ static int in2_gpu_resident(int t, const void *w, size_t wb, const void *a, int 
 double in2_gpu_seconds(void) { return in2_gpu_sec; }
 long long in2_gpu_call_count(void) { return (long long) in2_gpu_calls; }
 
+/* Where the time goes, measured as ELEMENTS multiplied per category, not as wall-clock inside a function with a dozen
+ * early returns. The exact lane's cost is dequant + one f32 multiply-add per element, so elements touched is the
+ * share that matters; wall-clock attribution here would be guesswork dressed as measurement. */
+static double g_stage_elems[3];
+static long   g_stage_calls[3];
+static int    g_stage_reg;
+static void in2_stage_report(void)
+{
+    const double g = 1e9;
+    fprintf(stderr, "STAGE elems(G) attn=%.3f exps=%.3f other=%.3f  calls=%ld/%ld/%ld\n",
+            g_stage_elems[0] / g, g_stage_elems[1] / g, g_stage_elems[2] / g,
+            g_stage_calls[0], g_stage_calls[1], g_stage_calls[2]);
+}
+static void in2_stage_note(const wubu_in2_tensor_t *t, int64_t n_out, int64_t n_in)
+{
+    /* NOT IN2_STAGE: that one already exists and forces the MoE onto the staged path, so keying this counter on it
+     * silently measured a different code path than the one under study. */
+    if (!getenv("IN2_ELEMS")) return;
+    if (!g_stage_reg) { g_stage_reg = 1; atexit(in2_stage_report); }
+    int k = 2;
+    if (t && t->info && t->info->name) {
+        const char *nm = t->info->name;
+        if (strstr(nm, "attn")) k = 0;
+        else if (strstr(nm, "exp")) k = 1;
+    }
+    g_stage_elems[k] += (double)n_out * (double)n_in;
+    ++g_stage_calls[k];
+}
+
 /* The int8 kernels are opt-in. MEASURED: the exact lane is 6.6 s against 2.3 s for three tokens, and it is 4.5e-6
  * from the float64 oracle where the kernel lane is 1.17e-2. 1:1 is the requirement, so exactness is the default and
  * speed is the thing to win back -- not the other way round. IN2_FAST=1 restores the kernels for A/B work. */
@@ -738,6 +767,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
 {
     in2_ent_calls[1]++;
     if (n_in <= 0 || n_out <= 0) return WUBU_INKLING2_ERR_IO;
+    in2_stage_note(t, n_out, n_in);
     if (in2_try_f16(t, elem_off, x, n_out, n_in, y)) return WUBU_INKLING2_OK;
     float *row = (float *)malloc((size_t)n_in * sizeof(float));
     if (!row) return WUBU_INKLING2_ERR_IO;
@@ -805,10 +835,29 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                 wubu_in2_tensor_t sh = *t;
                 sh.file_offset = t->file_offset + bo19;
                 const unsigned char *msrc = wubu_inkling2_map_ptr(ctx, &sh);
+                if (getenv("IN2_MAPCHECK")) {
+                    static int seen;
+                    if (!seen) { seen = 1; fprintf(stderr, "MAPCHECK iq1_s mapped=%d n_out=%d rb=%lld\n",
+                                                   msrc != NULL, n_out, (long long)rb19); }
+                }
                 if (msrc || wubu_inkling2_read(ctx, &sh, slab, rb19 * n_out) == WUBU_INKLING2_OK) {
                     const unsigned char *src = msrc ? msrc : slab;
+                    /* Thread-local, so the number is real: the shared in2_tk_* counters are incremented from parallel
+                     * regions without atomics and their sums exceed wall time. Measured in situ: 473-762 ns per row,
+                     * which matches the isolated benchmark (465 ns) -- the IQ1_S dot is NOT the bottleneck. */
+                    static _Thread_local double tl_ns; static _Thread_local long tl_rows;
+                    struct timespec _t0, _t1;
+                    if (getenv("IN2_I1TIME")) clock_gettime(CLOCK_MONOTONIC, &_t0);
                     for (int o = 0; o < n_out; ++o)
                         y[o] = in2_dot_iq1s_f32(src + (size_t)o * (size_t)rb19, x, n_in);
+                    if (getenv("IN2_I1TIME")) {
+                        clock_gettime(CLOCK_MONOTONIC, &_t1);
+                        const double ns = 1e9 * ((double)(_t1.tv_sec - _t0.tv_sec) +
+                                                 1e-9 * (double)(_t1.tv_nsec - _t0.tv_nsec));
+                        tl_ns += ns; tl_rows += n_out;
+                        fprintf(stderr, "I1TIME rows=%d call_ns=%.0f ns_per_row=%.0f tot_rows=%ld tot_ms=%.1f\n",
+                                n_out, ns, ns / (double)n_out, tl_rows, tl_ns / 1e6);
+                    }
                     if (getenv("IN2_I1CHECK")) {
                         float *row = (float *)malloc((size_t)n_in * sizeof(float));
                         if (row) {
@@ -1191,6 +1240,7 @@ double in2_ty_macs[256];
 static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                   const float *X, int nt, int n_in, int n_out, float *Y)
 {
+    if (n_in > 0 && n_out > 0) in2_stage_note(t, (int64_t)nt * n_out, n_in);
     /* f16 dense lane: this is the batched dense path the decode actually uses (wq/wk/wv/wo/wgate/wrel/head...).
      * Do each token's N=1 cuBLAS matvec serially here (single-threaded entry, before this function's own OpenMP),
      * and only if every token succeeds; otherwise fall through to the CPU path untouched. */
@@ -1203,6 +1253,30 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
           if (all) return WUBU_INKLING2_OK; }
     }
     const int ty = (t && t->info) ? t->info->ggml_type : -1;
+    /* Fused Q8_0 f32-activation path. THIS is the dispatcher the attention tensors use -- not in2_matvec_quant, whose
+     * Q8_0 gate measured exactly zero effect on layer 0, and not quantized_matmul, whose fused branch was never
+     * entered even once. Q8_0 is 85 tensors here and its int8 activation is the same order as the 2.8e-3 layer-0
+     * divergence this path is meant to remove. */
+    if (ty == 8 && (n_in % 32) == 0 && n_out > 0 && getenv("IN2_NO_QA8") == NULL) {
+        const int64_t rb8 = gguf_raw_size(8, n_in);
+        if (rb8 > 0) {
+            unsigned char *slab8 = (unsigned char *)malloc((size_t)rb8 * (size_t)n_out);
+            if (slab8) {
+                wubu_in2_tensor_t sh = *t;
+                const unsigned char *msrc = wubu_inkling2_map_ptr(ctx, &sh);
+                if (msrc || wubu_inkling2_read(ctx, &sh, slab8, rb8 * n_out) == WUBU_INKLING2_OK) {
+                    const unsigned char *src = msrc ? msrc : slab8;
+                    for (int i = 0; i < nt; ++i)
+                        for (int j = 0; j < n_out; ++j)
+                            Y[(size_t)i * (size_t)n_out + (size_t)j] =
+                                in2_dot_q8_0_f32(src + (size_t)j * (size_t)rb8, X + (size_t)i * n_in, n_in);
+                    free(slab8);
+                    return WUBU_INKLING2_OK;
+                }
+                free(slab8);
+            }
+        }
+    }
     /* Exact-by-construction dense path: read the slab once, dequantise each row once, dot with the f32 activation.
      *
      * The measurements made this the honest default. Every int8-activation branch on this dispatcher was measured
@@ -1245,30 +1319,6 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                 }
             }
             free(slab);
-        }
-    }
-    /* Fused Q8_0 f32-activation path. THIS is the dispatcher the attention tensors use -- not in2_matvec_quant, whose
-     * Q8_0 gate measured exactly zero effect on layer 0, and not quantized_matmul, whose fused branch was never
-     * entered even once. Q8_0 is 85 tensors here and its int8 activation is the same order as the 2.8e-3 layer-0
-     * divergence this path is meant to remove. */
-    if (ty == 8 && (n_in % 32) == 0 && n_out > 0 && getenv("IN2_NO_QA8") == NULL) {
-        const int64_t rb8 = gguf_raw_size(8, n_in);
-        if (rb8 > 0) {
-            unsigned char *slab8 = (unsigned char *)malloc((size_t)rb8 * (size_t)n_out);
-            if (slab8) {
-                wubu_in2_tensor_t sh = *t;
-                const unsigned char *msrc = wubu_inkling2_map_ptr(ctx, &sh);
-                if (msrc || wubu_inkling2_read(ctx, &sh, slab8, rb8 * n_out) == WUBU_INKLING2_OK) {
-                    const unsigned char *src = msrc ? msrc : slab8;
-                    for (int i = 0; i < nt; ++i)
-                        for (int j = 0; j < n_out; ++j)
-                            Y[(size_t)i * (size_t)n_out + (size_t)j] =
-                                in2_dot_q8_0_f32(src + (size_t)j * (size_t)rb8, X + (size_t)i * n_in, n_in);
-                    free(slab8);
-                    return WUBU_INKLING2_OK;
-                }
-                free(slab8);
-            }
         }
     }
     const int q8_0_act = (ty == 8 || ty == 40 || ty == 42);
@@ -2470,6 +2520,7 @@ int in2_matvec_quant_nt(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_
                         const float *X, int nt, int n_out, int n_in, float *Y)
 {
     if (n_in <= 0 || n_out <= 0 || nt <= 0) return WUBU_INKLING2_ERR_IO;
+    in2_stage_note(t, (int64_t)nt * n_out, n_in);
     /* nt==1 is the decode path: one activation vector, n_out independent rows. That is exactly what the mt entry
      * parallelises, and the sliding layer's gate/wo projections come through here, so a single-token step was running a
      * 2304x3072 matvec on one thread. Gated while it is measured; identity is checked by the oracle gate either way. */
@@ -2784,6 +2835,10 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
     if (rc != WUBU_INKLING2_OK) { free(cb); free(gs); free(ds); free(gu); free(dn); free(g); free(act); free(eo); return rc; }
 
     const double moe_t0 = in2_now();
+    /* Snapshots so the phase counters (route / zero / gate_up / act / down / acc) can be reported per layer. They have
+     * been accumulated for a long time and never printed, which is why "the MoE costs 0.15 s" never had a cause. */
+    const double _tk0_route = in2_tk_route, _tk0_zero = in2_tk_zero, _tk0_gu = in2_tk_gu,
+                 _tk0_act = in2_tk_act, _tk0_dn = in2_tk_dn, _tk0_acc = in2_tk_acc;
     /* Multi-token forwards go expert-major (IN2_MOE_1T=1 restores the per-token path for A/B). The per-token loop
      * below streams each selected expert's slab once per token, so prefill re-reads ~1.5 GB of weights for every
      * position - measured as TY16 calls scaling exactly with token count at a flat 8.7 GOPS, and as prefill gaining
@@ -3005,8 +3060,12 @@ in2_moe_path[5]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=5 il=%d\
     }
     free(cb); free(gs); free(ds); free(gu); free(dn); free(g); free(act); free(eo);
     if (getenv("IN2_TIME"))
-        fprintf(stderr, "  moe L%-2d %.3fs%s\n", il, (in2_now() - moe_t0),
-                getenv("IN2_STAGE") ? " [staged]" : " [fused]");
+        fprintf(stderr, "  moe L%-2d %.3fs%s route=%.0f zero=%.0f gu=%.0f act=%.0f dn=%.0f acc=%.0f ms\n",
+                il, (in2_now() - moe_t0),
+                getenv("IN2_STAGE") ? " [staged]" : " [fused]",
+                1000.0 * (in2_tk_route - _tk0_route), 1000.0 * (in2_tk_zero - _tk0_zero),
+                1000.0 * (in2_tk_gu - _tk0_gu), 1000.0 * (in2_tk_act - _tk0_act),
+                1000.0 * (in2_tk_dn - _tk0_dn), 1000.0 * (in2_tk_acc - _tk0_acc));
     return rc;
 }
 

@@ -1335,3 +1335,31 @@ accumulate are the honest candidates, int8 is not: 1.17e-2 measured).
 
 So: parity is done and gated. What remains is throughput work, and it starts by measuring WHICH STAGE spends the 6.6 s
 before optimising any of it.
+
+## Throughput: where the 1.68 s per token actually is
+
+Measured, not assumed:
+
+    token cost, linear fit over 1/2/3/4 tokens:  load 1.67 s fixed + 1.68 s per token
+    elements multiplied per token (IN2_ELEMS):   attn 1.291 G   exps 2.739 G   total 4.03 G
+    IQ1_S fused dot, isolated:                   0.20 ns/element, 9.9 GFLOP/s, 465 ns per 2304-row
+    IQ1_S fused dot, in situ:                    473-762 ns per row -- same as isolated
+
+4.03 G elements in 1.68 s is ~2.4 G element/s, which is 20x below what the SIMD kernels do. So the forward pass is
+paying SCALAR DEQUANTISATION on most elements, not arithmetic. Confirming that from the other side: disabling the IQ1_S
+kernel, disabling the Q2_0 kernel, forcing the MoE single-threaded, and moving the fused Q8_0 ahead of the exact path
+all left the wall time unchanged to within 1% (3.27-3.31 s for one token). If a change to the hot kernels moves nothing,
+the hot kernels are not where the time is.
+
+Two instruments were wrong before the numbers were right, both caught by their own output:
+
+  * in2_stage_note keyed on IN2_STAGE, which ALREADY existed and forces the MoE onto the staged path -- so the first
+    run measured a different code path than the one being studied. Renamed to IN2_ELEMS. The first honest run printed
+    exps=0.000 because the MoE does not enter either dispatcher I had instrumented; it enters in2_matvec_quant_nt.
+  * the in2_tk_* phase counters are incremented from parallel regions without atomics, so their sums exceeded wall
+    clock (gu=1154 ms inside a 157 ms layer). Their ratios meant nothing; thread-local timers replaced them.
+
+Next: fuse the ATTENTION types. They are 1.291 G elements per token across 85 Q8_0 + 14 Q4_K + 16 Q5_K + 26 Q6_K + 3
+IQ3_XXS + 32 BF16 tensors, and the arithmetic says that is where the scalar dequant bill is. Q8_0 already has a fused
+kernel verified at 2.2e-08 and IQ4_XS at 3.7e-07; the rest need the same treatment, each gated on keeping the default
+lane at or below 1e-5.
