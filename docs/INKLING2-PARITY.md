@@ -890,3 +890,28 @@ implementations disagree.
 Next, and it is the same job twice: consolidate IQ1_S into ONE owner, then check it element-by-element against the
 reference formula (d, dl = d*(2*q + 1), delta = +-IQ1S_DELTA, grid byte) on these exact bytes. One implementation,
 one test, both defects visible.
+
+## Correction: the magnitudes are legitimate, and the decoder matches the reference byte for byte
+
+I claimed in the previous section that a row decoding to 376/628 "cannot be right" and that the decoder was wrong by
+three orders of magnitude. That was wrong, and three checks kill it:
+
+  1. xxd at the tensor base (626201792) shows 14 54 -> f16 0x5414 = 65.25 for the stored block scale, so the decoded
+     magnitudes follow from the file's own scales rather than from a mis-read;
+  2. the model applies PER-EXPERT scales at runtime (gs[e], ds[e] -- the gsc/dsc in lane 3), so the file stores
+     unscaled expert weights and the runtime normalises them. Large raw values are the intended layout;
+  3. the corpus check against llama.cpp:
+        grid table   ours 2048 entries, reference 2048, mismatches 0
+        IQ1S_DELTA   0.125 in both
+        control flow d, dl = d*(2*((qh[ib]>>12)&7)+1), delta = +-IQ1S_DELTA, idx = qs[4*ib+l] | (((qh[ib]>>3l)&7)<<8)
+                     -- identical to dequantize_row_iq1_s
+
+So dequantize_iq1_s_row is CORRECT. Recorded because the previous section asserted the opposite with a number
+attached, and a wrong correction is worse than no correction.
+
+What survives from it and is still true: rows the engine reports as NaN decode finite through this function, so the
+engine does not use it -- the dot path (wubu_iq_c11.c rows_iq1_s) is the only remaining IQ1_S code and the only place
+the NaN can come from. Two implementations of one format remain the defect regardless of which is wrong.
+
+Next: 1:1 test -- same 450 bytes, same activation, dequantise-then-dot against rows_iq1_s. One of them will disagree,
+and the reference formula above says which.
