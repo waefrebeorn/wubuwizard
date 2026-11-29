@@ -1,6 +1,14 @@
 CC = gcc
 CXX = g++
-NVCC = /usr/local/cuda-13.3/bin/nvcc
+# Resolve nvcc instead of pinning one CUDA install: this line said /usr/local/cuda-13.3/bin/nvcc, which does not exist
+# on a host that has CUDA 12 at /usr/bin/nvcc, so `make infer_text_gpu` died with Error 127 (command not found) before
+# compiling a single kernel. The comment below already promises "hosts without nvcc get a full CPU build", which only
+# works if a missing nvcc is detectable rather than a hardcoded path.
+# Prefer the CUDA 13.3 install the GPU lane is written for; otherwise take whatever nvcc is on PATH. MEASURED on this
+# host: CUDA 12.0 at /usr/bin/nvcc rejects src/cuda_kernels.cu (variable length arrays with static storage duration,
+# template argument mismatch), so the GPU lane genuinely requires 13.x -- that is a toolchain requirement, not a bug
+# this file can fix. The CPU lanes are unaffected and remain the default.
+NVCC = $(firstword $(wildcard /usr/local/cuda-13.3/bin/nvcc) $(shell command -v nvcc 2>/dev/null) /usr/local/cuda/bin/nvcc)
 CUDA_HOME = /usr/local/cuda-13.3
 CFLAGS = -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -O3 -march=native -ffast-math -funroll-loops -ftree-vectorize -Wall -Wextra -Wno-unused-parameter -I include -I$(CUDA_HOME)/targets/x86_64-linux/include -fopenmp
 # Policy-only gates that must not use aligned AVX stack stores on MinGW.

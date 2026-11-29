@@ -3,6 +3,7 @@
  */
 #include "wubu_eagle3.h"
 
+#include <stddef.h>   /* size_t: this file used it without including it, so the Makefile lane could not build it */
 #include <math.h>
 
 /* Fixed fusion weights; a trained drafter would learn these. */

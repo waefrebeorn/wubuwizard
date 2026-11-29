@@ -28,6 +28,14 @@ make -j4 infer_text_gpu 2>/dev/null && pass "make infer_text_gpu" || fail "make 
 info "=== 2. EXISTENCE ==="
 [ -f "$BIN" ] && pass "binary exists" || fail "binary missing"
 [ -f "$MODEL" ] && pass "model exists: $(du -h $MODEL | cut -f1)" || fail "model missing"
+# Everything from here on RUNS the engine, so without both it measured nothing. Reporting 18 downstream failures for a
+# missing prerequisite is a red gate that says nothing about the code -- the same problem the other test scripts had.
+if [ ! -x "$BIN" ] || [ ! -f "$MODEL" ]; then
+    [ -x "$BIN" ] || echo "PREREQ MISSING: $BIN (build target infer_text_gpu)" >&2
+    [ -f "$MODEL" ] || echo "PREREQ MISSING: $MODEL (override with WUBU_REGRESSION_MODEL)" >&2
+    echo "tests/run.sh: sections 3-9 need the engine and a model; nothing was measured (exit 2)" >&2
+    exit 2
+fi
 [ -x "$BIN" ] && pass "binary executable" || fail "binary not executable"
 file "$BIN" | grep -q "ELF 64-bit" && pass "ELF 64-bit" || fail "not ELF"
 

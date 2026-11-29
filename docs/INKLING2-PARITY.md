@@ -1678,3 +1678,24 @@ for speed, because there is none: Q4_K is not on the critical path either.
 Three types now fused with no measured gain (NVFP4, Q6_K, Q4_K) against four that paid (IQ2_XXS, IQ2_XS, IQ2_S, plus the
 head and KV index fixes). The predictor that works is the profile, and it has been consistent: the top item is worth
 what it says, everything below ~7% is noise in wall time.
+
+## Build integrity: two files could not be built, and the GPU lane needs a toolchain this host lacks
+
+Found by running tests/run.sh instead of only the gate I had been running:
+
+  * src/wubu_eagle3.c used size_t without including <stddef.h>, so `make infer_text_gpu` stopped at
+    "src/wubu_eagle3.c:26:33: error: 'size_t' undeclared". My build lane (tools/build_gen_linux.sh) does not compile
+    that file, which is exactly why a whole broken translation unit went unnoticed. Fixed with the include.
+  * the Makefile pinned NVCC = /usr/local/cuda-13.3/bin/nvcc, which does not exist on a host with CUDA 12.0 at
+    /usr/bin/nvcc, so the build died at Error 127 (command not found) before compiling any kernel. NVCC now prefers a
+    13.x install and falls back to PATH.
+
+With nvcc resolving, the GPU lane fails HONESTLY and for a real reason: CUDA 12.0 rejects src/cuda_kernels.cu --
+"variable length array cannot have static storage duration" and a template argument mismatch. The GPU sources are
+CUDA 13 code. That is a toolchain requirement, not something this file can paper over, and it is now written down
+instead of appearing as a mystery 127.
+
+  * tests/run.sh reported 2 pass / 18 fail; the 18 were all downstream of a missing model and missing binary. It now
+    names both prerequisites and exits 2 having measured nothing, instead of burying the one real signal in noise.
+
+CPU lane verified unchanged after all three: parity 4.793e-06 / 5.500e-06 / 5.062e-06, argmax MATCH x3.
