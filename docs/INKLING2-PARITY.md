@@ -2683,3 +2683,38 @@ silently destroyed the live state and acted as a rollback. Fixed the direction (
 owner because it uses runtime dims (model->ssm_v_heads) rather than compile-time macros; removed the wubu_model.c copies.
 
 rpath is now baked into the link line (-Wl,-rpath,$CUDA_HOME/lib64), so the binary runs without LD_LIBRARY_PATH.
+
+## GPU acceleration of the ENGINE: the CUDA side already exists; only the loader is Windows-only
+
+The bench's GPU path is enabled by GPU=1 in the environment (bench_512k_full.c:1463). With it the bench reaches
+"GPU: enabled" and proceeds to model dims (d_model=2304, head_dim=128), then stops at the model-coverage boundary
+(Missing blk.0.attn_q_norm.weight) because it is written for gemma4-shaped models.
+
+The more important finding is in the inference engine itself. wubu_inkling2_fwd.c has an f16 dense GPU lane gated by
+IN2_GPU_F16 that keeps weights resident on the card and calls wubu_cuda_resident_f16_matvec. The CUDA implementation
+EXISTS -- src/wubu_cuda_f16.cu:124 exports it -- and it builds as a shared library with the system toolkit:
+
+    /usr/local/cuda/bin/nvcc -O3 -std=c++17 -Iinclude -Illama -arch=native -DGPU_SUPPORT \
+        -shared -Xcompiler -fPIC src/wubu_cuda_f16.cu -o /tmp/libwubu_cuda.so \
+        -L/usr/local/cuda/lib64 -lcudart
+    -> 26,720 bytes, exports wubu_cuda_resident_f16_matvec AND wubu_cuda_resident_f16_gemm
+
+What blocks it is purely the host loader: every call site uses LoadLibraryA / GetProcAddress / HMODULE, the whole
+implementation sits inside `#ifdef _WIN32`, and on every other platform the lane is replaced by three no-op stubs whose
+comment claims "No such DLL exists on this platform". That comment is now false -- the .so builds and exports exactly the
+symbol the loader looks for.
+
+So GPU acceleration of the engine is a loader port, not a kernel port:
+
+  1. Provide a POSIX compat layer at the top of wubu_inkling2_fwd.c: typedef HMODULE to void*, LoadLibraryA -> dlopen(p,
+     RTLD_NOW), GetProcAddress -> dlsym, GetModuleHandleA -> dlopen(NULL, RTLD_NOW). Include <dlfcn.h>.
+  2. Delete the three no-op stubs at lines 1-13 that exist only because the lane was assumed impossible, and widen the
+     `#ifdef _WIN32` at :542 so the real scan/lookup/dispatch code compiles on Linux. Reuse the existing logic; do not
+     write a second copy of it.
+  3. Materialise the f16 tensor files the lane expects (IN2_F16_DIR, names idxNNNN_<tensor>.f16) or teach the scan to read
+     straight from the GGUF the way the quantised path does -- measure with IN2_GPU_TRACE before and after.
+  4. Accept criterion: IN2_GPU_F16=1 changes throughput measurably against the 1170 ms / 3-token baseline AND parity
+     digits do not move. A GPU lane that wins time but moves parity is rejected like every other change this session.
+
+Note the dispatch is documented as not thread-safe (shared activation scratch), so it may only run on the single-threaded
+entry -- which interacts with the 8-thread MoE split; that needs its own measurement, not an assumption.
