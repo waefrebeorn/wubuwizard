@@ -624,3 +624,24 @@ in2_dequant_slice returns ERR_SHAPE when elem_off is not a multiple of 64, and E
 returns <= 0 for the type or count. A caller that ignores that return computes on an uninitialised buffer: finite in,
 NaN out, rc=0. Expert tensors are type 42 (Q2_0, block 64) or the K/IQ families, and the offset arithmetic is the
 prime suspect.
+
+## The NaN comes from MoE lane 3, and the lane checks its callees
+
+MOENAN, now reporting which of the five MoE implementations ran:
+
+    MOENAN il=0 rc=0 bad_out=2304 bad_in=0 of 2304 paths=0/0/7/0/0
+
+The counter is in2_moe_path[3] -- the threaded/batched expert lane at :2596. Seven calls in layer 0, rc=0, every
+output NaN. Lane 5 (the fused one at :2656, whose dequant return IS checked) never ran, which is why the earlier
+reading of that code found nothing wrong with it.
+
+Lane 3 also checks its callees: in2_matvec_quant(...) != WUBU_INKLING2_OK sets bad = 1, then rc = ERR_IO. So the
+call did NOT report failure -- the callee returned success while writing NaN. Two candidates remain inside the lane:
+
+  a) in2_matvec_quant's status contract: it returns OK for a case it cannot actually compute (an unsupported type /
+     block size for the batched form), leaving the destination buffer untouched or uninitialised;
+  b) the batched gate_up path's act_stride: the comment at :2570 states down is still per-expert for exactly this
+     reason, so a stride that does not match what the batched entry expects reads across expert boundaries.
+
+Either way the failure is silent, and that is the same class as every other defect in this hunt: a success code over
+an unusable buffer.
