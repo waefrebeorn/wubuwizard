@@ -179,3 +179,29 @@ So the 0.2% is still unexplained and is now the only open item on the q seam. Ca
 to one side of the projection (e.g. the 1/sqrt(C) or a gain that is folded into the weight layout in one
 implementation and applied explicitly in the other -- line 161 of the reference mentions exactly this class of
 layout difference: "folded in - as PR #32187's layout stores them; master's keeps both outside").
+
+## f16 decode: three copies, one owner, no parity loss
+
+Three implementations of f16 -> f32 existed -- tools/f16_oracle.c, src/gguf_reader.c, and a "local copy so we
+don't depend on gguf_reader internals" in src/dequant_iq2_xxs.c. They all implemented the same integer rules
+(exp+112, mant<<13, subnormal normalised to bit 10, exp 31 carrying the payload), so they agreed; but one of
+them looped up to ten shifts per subnormal where clz does it in one. Identical numbers, slower.
+
+Both readers now call include/wubu_f16_bits.h. Verified the way the user asked -- pure speed, no parity loss:
+
+    real model, in2_logits, 3 tokens, before and after the consolidation:
+      pos 0  220:24.3566  150058:21.6835  150593:21.2458   margin 2.6731
+      pos 1  152652:26.1082  149879:25.8654  357:24.9734    margin 0.2428
+      pos 2  220:25.6840  149876:25.5067  161847:24.0753    margin 0.1772
+    identical to the last printed digit.
+
+The subnormal identity is worth stating because it is what makes the consolidation safe:
+`113 - (10 - p) == 103 + p`, so the clz form and the loop form are the same number, not merely close.
+
+### A caveat on the layer dumps
+
+IN2_DUMP_LAYERS writes ONE row per layer (ND = d = 2304) while the reference dump carries all six tokens
+(6, 2304), so a naive comparison aligns engine row 0 against reference token 0 and reports nonsense:
+blk.0.attn_out showed relmean 4.2 that way, while blk.0.out happened to match at 6.4e-3. Neither number is
+usable until the token index is pinned. The dump needs to write n_tok*d, or the comparison needs the row index
+stated. Not a divergence finding -- a measurement defect, recorded so nobody quotes those two numbers.

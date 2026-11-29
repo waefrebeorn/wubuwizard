@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "gguf_reader.h"
+#include "wubu_f16_bits.h"
 #include "wubu_alloc.h"
 #include "wubu_dequant_fp4.h"
 #include <stdio.h>
@@ -570,31 +571,10 @@ static void read_str(FILE *f, char *buf, int max_len) {
 }
 
 // Float16 → Float32 (exported: wubu_weight.c and dequant paths use it)
-float gguf_f16_to_f32(uint16_t h) {
-    union { uint32_t u; float f; } fp32;
-    uint32_t sign = (h >> 15) & 1;
-    uint32_t exp  = (h >> 10) & 0x1F;
-    uint32_t mant = h & 0x03FF;
-    if (exp == 0) {
-        if (mant == 0) return sign ? -0.0f : 0.0f;
-        /* Subnormal fp16 = mant * 2^-24. Normalize: shift left until bit 10
-         * is set (shift = clz(mant)-21, 1..10), drop the implicit leading 1,
-         * f32 exponent = 113 - shift (103..112, always positive). The old
-         * new_exp = 1-shift went NEGATIVE for mant < 512 and bled the shifted
-         * mantissa into the exponent field -> inf/NaN scales -> NaN weights
-         * on every quiet quantized row (IQ2_S/IQ3_S/... d is often subnormal). */
-        const int shift = __builtin_clz(mant) - 21;
-        const uint32_t m = ((uint32_t)mant << shift) & 0x3FFu;
-        const uint32_t new_exp = 113u - (uint32_t)shift;
-        fp32.u = (sign << 31) | (new_exp << 23) | (m << 13);
-        return fp32.f;
-    }
-    if (exp == 31) {
-        fp32.u = (sign << 31) | (0xFF << 23) | (mant << 13);
-        return fp32.f;
-    }
-    fp32.u = (sign << 31) | ((exp + 112) << 23) | (mant << 13);
-    return fp32.f;
+float gguf_f16_to_f32(uint16_t h)
+{
+    /* One owner: include/wubu_f16_bits.h. This body used to carry its own copy of the same integer rules. */
+    return wubu_f16_to_f32(h);
 }
 
 gguf_ctx* gguf_open(const char *path) {
