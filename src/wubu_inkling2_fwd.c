@@ -1993,7 +1993,15 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
             _f = fopen(_p, "wb"); if (_f) { fwrite(moeout, sizeof(float), (size_t)n_tok * d, _f); fclose(_f); }
             ++_vr;
         }
-    } else { rc = WUBU_INKLING2_ERR_IO; if (DBG) fprintf(stderr, "[L%d] step8 failed fn=%p moein=%p moeout=%p (moe rc=%d)\n", il, (void*)fn, (void*)moein, (void*)moeout, rc); }
+    } else {
+        /* The old line assigned ERR_IO and then printed that same variable as "(moe rc=%d)", so it reported
+         * -6 no matter what had actually failed -- a diagnostic that could only ever name itself. Keep the
+         * original cause and say which buffer was missing. */
+        const int _mrc = rc;
+        if (_mrc == WUBU_INKLING2_OK) rc = WUBU_INKLING2_ERR_IO;
+        if (DBG) fprintf(stderr, "[L%d] step8 failed fn=%p moein=%p moeout=%p real rc=%d\n",
+                         il, (void*)fn, (void*)moein, (void*)moeout, _mrc);
+    }
     if (DBG) fprintf(stderr, "[L%d] step8 rc=%d\n", il, rc);
 
     /* IN2_DUMPX_LAYER selects one layer; without it every layer overwrites the same files and only the
