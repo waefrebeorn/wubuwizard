@@ -344,6 +344,8 @@ int  in2_layer_full(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_in
                     int il, float *h, int n_tok, int pos0, const float *blocks, int n_blocks,
                     const float *msgs);
 void in2_rmsnorm_unweighted(const float *x, int n, float eps, float *out);
+double in2_norm_sec = 0.0;   /* per-layer norms live in the phase report's unattributed 19% until they are timed */
+
 void in2_rmsnorm(const float *x, const float *w, int n, float eps, float *out);
 void in2_matvec(const float *W, const float *x, int n_in, int n_out, float *y);
 void in2_shortconv(const float *x, int n_tok, int channels, const float *w, int k, float *out);
@@ -501,10 +503,13 @@ void in2_rmsnorm_unweighted(const float *x, int n, float eps, float *out)
 /* Weighted RMS norm, the form used by attn_norm / ffn_norm / the full-layer input norms. */
 void in2_rmsnorm(const float *x, const float *w, int n, float eps, float *out)
 {
+    extern double in2_wall_now(void);
+    const double _n0 = getenv("IN2_TIMETY") ? in2_wall_now() : 0.0;
     double ss = 0.0;
     for (int i = 0; i < n; ++i) ss += (double)x[i] * x[i];
     const float scale = 1.0f / sqrtf((float)(ss / n) + eps);
     for (int i = 0; i < n; ++i) out[i] = x[i] * scale * w[i];
+    if (getenv("IN2_TIMETY")) in2_norm_sec += in2_wall_now() - _n0;
 }
 
 /* y[o] = dot(dequant(tensor row o), x), dequantising ONE ROW AT A TIME into a small buffer that stays in

@@ -590,7 +590,10 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
         static const char *pn[8] = {"mix", "q", "k+v+conv", "rel+sink", "attn", "gate+wo", "resconv", "moe"};
         double tot = 0.0;
         for (int i = 0; i < 8; ++i) tot += in2_phase[i];
-        fprintf(stderr, "PHASE layers=%.3f s  sum=%.3f s\n", in2_lay_sec, tot);
+        { extern double in2_norm_sec;
+          fprintf(stderr, "PHASE layers=%.3f s  sum=%.3f s  norms=%.3f s (%.1f%%)  gap=%.3f s\n",
+                  in2_lay_sec, tot, in2_norm_sec,
+                  tot > 0 ? 100.0 * in2_norm_sec / tot : 0.0, in2_lay_sec - tot); }
         for (int i = 0; i < 8; ++i)
             fprintf(stderr, "  %-10s %7.3f s  %5.1f%%\n", pn[i], in2_phase[i],
                     tot > 0 ? 100.0 * in2_phase[i] / tot : 0.0);

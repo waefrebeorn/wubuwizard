@@ -1928,3 +1928,24 @@ construction, and Amdahl's coefficient has to come from somewhere.
 Next: bracket the gap -- norms and the loop/token machinery -- rather than optimising anything already named. The phase
 list says the MoE and the attention projections are 93% of the MEASURED work and already parallel; the 19% that is
 missing is the only place an unattributed 34% serial fraction can hide.
+
+## The gap is not norms either
+
+Timed in2_rmsnorm -- the weighted form every per-layer norm uses -- with a counter that is only active under
+IN2_TIMETY:
+
+    PHASE layers=0.876 s  sum=0.710 s  norms=0.000 s (0.0%)  gap=0.166 s
+
+Zero. 48 layers x several norms of 2304 floats is 0.000 s of this forward, so the 19% unattributed block is not
+normalisation. That is now two suspects eliminated in a row (MoE glue, then norms), and both were plausible.
+
+What is left in the gap by construction, since the phase list names every matvec and every conv: the per-token loop
+itself, the embedding gather, buffer handling, the KV cache writes, and the loop machinery (depth mix, attention
+residual banking, message sources). One of those owns 166 ms per token.
+
+The method is working even though the answers are negative: each instrument is cheap, each one either names an owner or
+removes one, and the search space shrinks monotonically. Two of the biggest items in the engine were found this way
+(the head's serial fallback, the KV metadata rescans) and they were worth far more than the kernels.
+
+Next: bracket the loop machinery -- in2_loop_mix / attention-residual banking -- since it is the only remaining
+candidate with a plausible 166 ms in it.
