@@ -1014,3 +1014,27 @@ and a reproduce command in tests/fixtures/README.md.
 Where this leaves the engine, stated plainly: the exact lane is at the oracle's precision. The fast lane is 0.07 nats
 off and that is the Q8_K activation quantisation, now a measured number rather than a hypothesis, and the next real
 piece of work.
+
+## The fast lane, measured against the same oracle: mean 0.2 nats, max 0.77
+
+    fast (shipping lane)   pos0 max|d|=7.677e-01 mean|d|=1.995e-01   argmax MATCH
+                           pos1 max|d|=4.889e-01 mean|d|=7.798e-02   argmax MATCH
+                           pos2 max|d|=5.726e-01 mean|d|=1.055e-01   argmax MATCH
+    exact lane             pos0 max|d|=4.200e-06                    argmax MATCH
+
+So the fast lane is not "0.07 nats off" -- that was the top-1 logit difference. Across the whole 200058-wide
+distribution it is a mean of 0.2 nats and a worst case of 0.77, and it still picks the oracle's argmax at all three
+positions because those margins are 0.8..2.7 nats.
+
+Checked and excluded: our Q8_K quantiser matches the reference exactly (iscale = -127/maxv to match ggml's bit
+pattern, d = 1/iscale, round-half-away-from-zero, clamp, 16 bsums over groups of 16), and block_q8_K's layout
+matches llama.cpp. So the 0.2 is not one broken quantiser -- it is accumulated int8 activation error across 48 logical
+layer visits, 3 loop passes and 8-of-128 experts per token, where each matvec folds a fresh 4e-3 relative activation
+error into the residual stream.
+
+That makes the fast lane's accuracy a DESIGN question, not a bug hunt: int8 activations cost 0.2 nats mean, exact
+costs 4.8e-6 and speed. The honest options are a wider activation format (f16/BF16 with an int16 dot), a residual
+second pass, or keeping int8 and documenting the bound. No option will be chosen here by guessing.
+
+Nothing about the parity claim changes: the exact lane is the reference implementation and it matches the oracle at the
+precision its own egress allows.
