@@ -1659,6 +1659,14 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
     if (in2_matvec_nt(ctx, &L->wq, xn, n_tok, d, qdim, q) != WUBU_INKLING2_OK) {
         free(an); free(xn); free(qcl); free(q); return WUBU_INKLING2_ERR_IO;
     }
+    /* Before the scale+clip, on request. The reference records its q seam at some point around here and the
+     * post-clip dump cannot say WHICH: the two candidate vectors have similar norms (32.61 vs 32.62), so a
+     * mismatch of 1.6% looks identical to a mispaired seam. Writing both lets the seam be validated instead of
+     * assumed -- if the pre-clip vector is the one that matches, every divergence measured post-clip is suspect. */
+    if (il == (getenv("IN2_DUMP_QLAYER") ? atoi(getenv("IN2_DUMP_QLAYER")) : 1) && getenv("IN2_DUMP_Q_PRE")) {
+        FILE *pf = fopen(getenv("IN2_DUMP_Q_PRE"), "wb");
+        if (pf) { fwrite(q, sizeof(float), (size_t)n_tok * qdim, pf); fclose(pf); }
+    }
     for (int t = 0; t < n_tok; ++t)
         in2_l2_clip(q + (size_t)t * qdim, qcl, NH, HD, 22.6274166f);
     /* The layer used to be hardcoded to 1, which made the q seam unmeasurable at the one layer that matters:
@@ -3017,6 +3025,16 @@ float *in2_tensor_to_f32(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t *n_o
     float *buf = (float *)malloc((size_t)ne * sizeof(float));
     if (!buf) return NULL;
     if (wubu_inkling2_read_f32(ctx, t, buf, ne) != WUBU_INKLING2_OK) { free(buf); return NULL; }
+    /* Name the tensor if the materialised floats contain non-finite values. Under IN2_NOFAST this path is the only
+     * one that runs, and a NaN at layer 0 pass 0 means one of these buffers is already bad when it is handed over:
+     * the caller cannot tell which, and the file itself has been verified clean through both readers. */
+    if (getenv("IN2_DQNAN")) {
+        int64_t bad = 0, first = -1;
+        for (int64_t i = 0; i < ne; ++i) if (!isfinite(buf[i])) { if (first < 0) first = i; ++bad; }
+        if (bad) fprintf(stderr, "DQNAN %-42s type=%d elems=%lld bad=%lld first=%lld\n",
+                         t->info->name ? t->info->name : "?", t->info->ggml_type,
+                         (long long)ne, (long long)bad, (long long)first);
+    }
     in2_dq_produced += (unsigned long long) ne * sizeof(float);
 
     /* Byte budget, not just an entry count: 512 entries of "whatever was touched" is unbounded in practice, and the

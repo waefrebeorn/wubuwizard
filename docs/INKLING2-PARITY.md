@@ -474,3 +474,23 @@ reference is quantised the same way, or the kernel gets an exact lane and the co
 
 Status of the exact lane: IN2_NOFAST is the intended escape and returns NaN logits, cause still unknown and now the
 only blocker for a parity gate that measures semantics rather than quantisation.
+
+## Where the NOFAST NaN is NOT
+
+Chased through four instruments, each ruling something out:
+
+1. tiny model + IN2_NOFAST: works, ids `1 7 184 50 117 212` -- so the float path itself is sound.
+2. head tensor (output.weight, type 23, 463,159,296 elems) through the engine's exact path
+   (gguf_read_raw_tensor + gguf_dequantize): nan=0, zero=0.
+3. IN2_NANSCAN on the real model: layer 0 pass 0 already 2304/2304 non-finite -- so the failure is in the first
+   layer, not accumulated.
+4. New IN2_DQNAN instrument (names any tensor whose materialised floats contain non-finite values):
+   ZERO hits across a full run.
+
+So every buffer handed to the arithmetic is finite, the file is clean through both readers, and the tiny model
+computes correctly through the same path. The NaN is therefore produced BY the arithmetic or the call geometry --
+most likely a dimension mismatch on a quantised family whose fallback path is only exercised on the real model
+(f32-only tiny model cannot reach it).
+
+Next instrument, and it is the one that names the call: log the first in2_matvec whose output contains a non-finite
+value, with tensor name, n_in, n_out and type. That is where the search closes.
