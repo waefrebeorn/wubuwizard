@@ -23,6 +23,14 @@ cd "$ROOT"
 TMP="${TMPDIR:-/tmp}/in2-own-model-$$"
 mkdir -p "$TMP"
 MODEL="$TMP/inkling-tiny.gguf"
+# PINNED THREADS, and that is itself a finding: this engine's greedy output depends on the thread
+# count. Same model, same binary: OMP_NUM_THREADS=1 gives ids ending 117, =8 gives 212, each perfectly
+# repeatable. That is a parallel-reduction order difference, not a race. The cache path and the
+# full-recompute path do not default to the same thread count, so an unpinned oracle compares two
+# different arithmetic orders and reports a mismatch. Until the engine makes its reductions
+# order-invariant, the gate pins the count so it measures the thing it claims to measure.
+export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
+
 PASS=0; FAIL=0
 pass() { echo "  PASS: $*"; PASS=$((PASS+1)); }
 fail() { echo "  FAIL: $*"; FAIL=$((FAIL+1)); }

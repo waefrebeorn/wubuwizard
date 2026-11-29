@@ -13,14 +13,42 @@
 /* The gguf_kv_get_* helpers return 1 on success and 0 when the key is absent
  * (or has the wrong type) - a detail worth stating because it is inverted
  * relative to the file-level gguf_read_* conventions. */
+/* TWO NAMESPACES, ONE MODEL. The engine was written against a locally respelled file ("inkling2." +
+ * "num_loops"/"loop.core_start"/"loop.core_end"). The published Inkling-2-Mini GGUF names its
+ * architecture "inkling2_loop" and calls the same three keys loop.count / loop.start / loop.end. Same
+ * values, same model -- a prefix and a rename, nothing semantic. Reading only the local spelling meant
+ * the published file failed the probe with ERR_ARCH on a box whose only model is the published one.
+ *
+ * So every lookup tries, in order: the local key, the published prefix with the same suffix, then the
+ * published prefix with its own name for the key. One table, no second parser. */
+static const struct { const char *local, *published; } k_alias[] = {
+    { "inkling2.num_loops",     "inkling2_loop.loop.count" },
+    { "inkling2.loop.core_start","inkling2_loop.loop.start" },
+    { "inkling2.loop.core_end",  "inkling2_loop.loop.end" },
+    { "inkling2.loop.gate_rank", "inkling2_loop.loop.gate_rank" },
+};
+#define K_ALIAS_N ((int)(sizeof k_alias / sizeof k_alias[0]))
+
+static int kv_alt(gguf_ctx *ctx, const char *key, char *buf, size_t cap)
+{
+    for (int i = 0; i < K_ALIAS_N; ++i)
+        if (strcmp(key, k_alias[i].local) == 0) { snprintf(buf, cap, "%s", k_alias[i].published); return 1; }
+    if (strncmp(key, "inkling2.", 9) == 0) { snprintf(buf, cap, "inkling2_loop.%s", key + 9); return 1; }
+    return 0;
+}
+
 static int kv_i32(gguf_ctx *ctx, const char *key, int *out)
 {
-    return gguf_kv_get_i32(ctx, key, out) != 0;
+    if (gguf_kv_get_i32(ctx, key, out) != 0) return 1;
+    char alt[96];
+    return kv_alt(ctx, key, alt, sizeof alt) && gguf_kv_get_i32(ctx, alt, out) != 0;
 }
 
 static int kv_f32(gguf_ctx *ctx, const char *key, float *out)
 {
-    return gguf_kv_get_f32(ctx, key, out) != 0;
+    if (gguf_kv_get_f32(ctx, key, out) != 0) return 1;
+    char alt[96];
+    return kv_alt(ctx, key, alt, sizeof alt) && gguf_kv_get_f32(ctx, alt, out) != 0;
 }
 
 int wubu_inkling2_probe(gguf_ctx *ctx, wubu_inkling2_cfg_t *cfg)
@@ -30,7 +58,8 @@ int wubu_inkling2_probe(gguf_ctx *ctx, wubu_inkling2_cfg_t *cfg)
 
     char arch[64] = {0};
     if (gguf_kv_get_str(ctx, "general.architecture", arch, sizeof(arch)) == 0) return WUBU_INKLING2_ERR_ARCH;
-    if (strcmp(arch, "inkling2") != 0) return WUBU_INKLING2_ERR_ARCH;
+    /* Both published spellings of this architecture; the rest of the probe reads either namespace. */
+    if (strcmp(arch, "inkling2") != 0 && strcmp(arch, "inkling2_loop") != 0) return WUBU_INKLING2_ERR_ARCH;
 
     /* Every key below is required: a missing one is a load failure, not a default. */
     if (!kv_i32(ctx, "inkling2.block_count", &cfg->n_layer) ||
@@ -89,11 +118,23 @@ int wubu_inkling2_probe(gguf_ctx *ctx, wubu_inkling2_cfg_t *cfg)
     if (cfg->loop_core_end <= cfg->loop_core_start || cfg->n_loops < 1)
         return WUBU_INKLING2_ERR_SHAPE;
 
-    /* The core layers are stored once and run n_loops times, so the number of
-     * physical blocks is smaller than block_count: 48 logical = 24 stored. */
+    /* The core layers are stored once and run n_loops times, so the number of physical blocks is
+     * smaller than the logical count: 48 logical = 24 stored.
+     *
+     * TWO CONVENTIONS EXIST, and the published file uses the other one. A pure-logical block_count
+     * (48 for this model) gives n_layer_phys = 48 - 2*12 = 24. The published Inkling-2-Mini GGUF
+     * stores block_count = 24 -- the STORED count -- which under the logical reading gives 24 - 24 = 0
+     * and ERR_SHAPE. That is exactly the inverse of the trap my own writer fell into, and both are the
+     * same loop factor seen from opposite ends. So: read it as logical if that is coherent, otherwise
+     * treat it as physical and derive the logical count. */
     const int core_len = cfg->loop_core_end - cfg->loop_core_start;
-    cfg->n_layer_phys = cfg->n_layer - (cfg->n_loops - 1) * core_len;
-    if (cfg->n_layer_phys <= 0 || cfg->n_layer_phys > cfg->n_layer) return WUBU_INKLING2_ERR_SHAPE;
+    int phys = cfg->n_layer - (cfg->n_loops - 1) * core_len;
+    if (phys <= 0) {
+        phys = cfg->n_layer;
+        cfg->n_layer = phys + (cfg->n_loops - 1) * core_len;   /* logical, for the forward */
+    }
+    if (phys <= 0 || cfg->loop_core_end > phys) return WUBU_INKLING2_ERR_SHAPE;
+    cfg->n_layer_phys = phys;
 
     return WUBU_INKLING2_OK;
 }
