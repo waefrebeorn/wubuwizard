@@ -1754,3 +1754,24 @@ draws from the same distribution. It prints a NOTE when the spread exceeds 10% o
 itself instead of relying on whoever reads the numbers next to remember it.
 
 Baseline for future work: 1202 ms median, 401 ms/token, three tokens, 8 threads, on this box.
+
+## Thread count settled by repeated runs, and the knee has a cause
+
+The earlier "eight is the knee" came from single runs at each thread count. Re-measured with five runs per setting:
+
+    OMP_NUM_THREADS=6    1397 ms median   spread  32
+    OMP_NUM_THREADS=8    1179 ms median   spread  41     <- optimum
+    OMP_NUM_THREADS=12   1291 ms median   spread 101
+    OMP_NUM_THREADS=16   1551 ms median   spread 141
+
+The conclusion holds, but now it holds against 40 ms of noise instead of against one sample, and the 8 -> 12 difference
+(112 ms) is several times the spread, so it is real rather than a draw.
+
+The cause is structural, not accidental: the MoE parallelises over the eight SELECTED experts (n_expert_used = 8), so
+eight threads is one thread per expert and every other thread count either idles cores or fights for them. That also
+explains why past 8 the spread itself grows -- contention, not work.
+
+It points at the next real ceiling: the box has 24 cores and this design can only use 8 of them, because the parallel
+axis is exhausted once each expert has a thread. Going wider needs a second axis inside the expert matvec (rows), which
+was tried earlier as nested parallelism and measured worse -- but that was before the kernels were vectorised, and it is
+now worth retrying against this bench rather than against a single run.
