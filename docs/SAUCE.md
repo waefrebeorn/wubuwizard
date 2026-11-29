@@ -80,6 +80,11 @@ Both engines were measured on **BOX-A**. Every "this engine" row below means BOX
 
 ## 3. The numbers, with their conditions
 
+**Companion:** `docs/ENGINE-SAUSE.md` is the second agent's harvest of the same log as a pure commit
+ladder (116 lines, one line per commit). The two documents were written independently and agree on every
+figure they share except one, which the harvest caught first: the 26.7 tok/s tile change was **reverted**
+(`657dcf54`), so my row below now says so. Where they disagree, re-measure; do not pick the friendlier number.
+
 ### 3.1 gemma4 (`G4_*`), CUDA, BOX-A
 
 Model file for every row: `gemma-4-12b-it-UD-IQ2_M.gguf` (667 tensors, 4003 MB, IQ2_M mixture: IQ3_S 95
@@ -106,8 +111,16 @@ Command: `G4_GPU=1 ./gen_text_gemma4.exe <model> "The meaning of life is" 64 64`
 | 31.0 → 55.3 tok/s | prefill 87 tok, batched FFN, after the `dg`→`du` fix; 1407 tokens in 29.81 s | `G4_PREFILL_BATCH=1` + XXS M-row | `d296bb41` | MEASURED |
 | 39.3 vs 51.5 tok/s | prefill 87 tok, warps-per-block 8 vs 4 (WPB 8 worse: narrow qkv starved) | `G4_MMA_WPB=8` vs default 4 | `0a3cdd70` | MEASURED |
 | 18.4 → 23.5 tok/s | prefill 87 tok through tensor cores (mma), first version | `G4_PREFILL_BATCH=1` | `b8741162` | MEASURED |
-| 18.4 → 26.7 tok/s | prefill 87 tok, 32 rows per staged tile + padded tile (+45%) | `G4_PREFILL_BATCH=1` | `62d1acb9` | MEASURED |
+| 18.4 → 26.7 tok/s | prefill 87 tok, 32 rows per staged tile + padded tile (+45%) — **reverted** in `657dcf54`: it traded prefill for something else. Do not re-apply without reading that revert | `G4_PREFILL_BATCH=1` | `62d1acb9` → `657dcf54` | MEASURED, then REVERTED |
 | 16.3 → 21.5 tok/s (TTFT 105 → 80 s) | prefill, **1717** tokens, tensor cores | `G4_PREFILL_BATCH=1` | `b8741162` | MEASURED |
+| 34ddd2a4 | two row-halves per warp (32 rows/tile, no extra warps) | kept | harvested by the second agent (`docs/ENGINE-SAUSE.md`) | MEASURED |
+| 0ce2c106 | fused Q/K/V: one staging + one Q8_K pass per layer | 17.4 → 17.6 tok/s | same | MEASURED |
+| fa7f7c93 | fused Q/K/V extended to the k==v layers | 38 of 48 layers on one staging | same | MEASURED |
+| cf7d25b6 | prefill scaling | +24% at 87 tok, +21% at 1717; **the wall is attention** | same | MEASURED |
+| 297f60d5 | FFN chain fused on device (prefill) | 87 tok +6%; 1717 tok 72.7 → 67.6 s | same | MEASURED |
+| 1bfa07d9 | whole attention block on device (prefill) | 87 tok 27.8 → 31.0; 1717 tok 68.4 → 61.4 s | same | MEASURED |
+| 48e7fae4 | batched device attention | 1717-token prefill 196 s → 111 s (8.8 → 15.5 tok/s) | same | MEASURED |
+| f209498c | M-row IQ3_S prefill kernel | 14.3 → 17.2 tok/s (+24% over the loop) | same | MEASURED |
 | 0.190 ms, 99.4 GB/s | FFN gate/up/down matvec, N=15360 K=3840, one shape, three rotating buffers (no L2 reuse) | `wubu_cuda_bench_shapes` | baseline:53-58 | MEASURED |
 | 94.0 / 90.1 / 67.4 GB/s | o-proj (N=3840 K=3072) / q (3072×3840) / k,v (1024×3840), same harness | `wubu_cuda_bench_shapes` | baseline:56-58 | MEASURED |
 | 76.0 ms/layer → 98 ms/layer | per-layer time at 32 vs 256 tokens of context (attention 7.3 → 29.0 ms is the delta) | `G4_PROF=1` | baseline:41-49 | MEASURED |
