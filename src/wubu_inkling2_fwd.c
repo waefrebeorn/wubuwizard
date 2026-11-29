@@ -723,7 +723,9 @@ static int in2_gpu_resident(int t, const void *w, size_t wb, const void *a, int 
 double in2_gpu_seconds(void) { return in2_gpu_sec; }
 long long in2_gpu_call_count(void) { return (long long) in2_gpu_calls; }
 
-static int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
+static float in2_dot_f32_avx2(const float *a, const float *b, int n);   /* one owner, defined below */
+
+int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
                      const float *x, int n_out, int n_in, float *y)
 {
     in2_ent_calls[1]++;
@@ -942,10 +944,15 @@ static int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int6
             free(row);
             return WUBU_INKLING2_ERR_IO;
         }
-        double a0 = 0.0, a1 = 0.0;
-        for (int i = 0; i + 1 < n_in; i += 2) { a0 += (double)row[i] * x[i]; a1 += (double)row[i + 1] * x[i + 1]; }
-        for (int i = n_in & ~1; i < n_in; ++i) a0 += (double)row[i] * x[i];
-        y[o] = (float)(a0 + a1);
+        /* One dot owner. The row is already f32 (the f16 block scales are decoded with integer bit work in
+         * wubu_f16_bits.h, so dequantising costs no floating-point conversion), which means the dot does NOT need
+         * int8 activation quantisation to be fast: it can multiply the activation as it stands. That removes the
+         * 0.2-nat activation error at its source instead of buying accuracy with a slower lane.
+         *
+         * Accumulated in f32 lanes for speed and reduced into doubles at the end: the product magnitudes here are
+         * ~1e-2, 2304 terms, so the f32 partial sums sit near 1e-6 relative -- below the float32 egress the engine
+         * records in, which is the only precision the caller can see. */
+        y[o] = in2_dot_f32_avx2(row, x, n_in);
     }
     free(actq);
     free(rawrow);

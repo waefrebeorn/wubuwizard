@@ -1038,3 +1038,30 @@ second pass, or keeping int8 and documenting the bound. No option will be chosen
 
 Nothing about the parity claim changes: the exact lane is the reference implementation and it matches the oracle at the
 precision its own egress allows.
+
+## The dot was never the bottleneck -- the dequant cache copies the whole tensor on every hit
+
+Replaced the scalar double accumulation in the row path with the existing AVX2 f32 dot (in2_dot_f32_avx2, one owner --
+my first attempt added a second copy and it was removed, not kept). Measured, three lanes, same tokens, 8 threads:
+
+    fast lane, int8 activation kernels          2.12 s   mean|d| 0.200 nats   max 0.768
+    exact lane, scalar double dot               9.62 s   mean|d| ~1e-6        max 4.8e-6
+    exact lane, AVX2 f32 dot                    9.48 s   mean 6.0e-07..1.3e-06 max 4.2e-6
+
+So the f32 dot keeps the parity (max|d| 4.2e-6, argmax MATCH x3) and buys no time at all: 9.62 -> 9.48 s. The dot is
+not where the 7.4 s gap lives.
+
+Where it lives: in2_tensor_to_f32, on a cache hit, mallocs and memcpys the ENTIRE tensor before returning it --
+
+    DQTRACE copy blk.6.attn_q.weight   27.0 MB
+    DQTRACE copy blk.6.attn_output.weight 27.0 MB    (and ~200 more lines per token)
+
+27 MB per hit across ~200 hits is gigabytes of memcpy per token, for data that is already resident and immutable. That
+is the exact lane's real cost, and it is a borrowing problem, not an arithmetic one: the cached buffer should be
+handed out read-only, not cloned.
+
+Order of work from here, in the order the measurements justify:
+  1. make the dequant cache hand out its buffer instead of cloning it (~200 copies of up to 27 MB removed);
+  2. re-measure the exact lane against 2.12 s -- if it lands near the fast lane, the int8 activation kernels become
+     unnecessary and the shipping lane IS the 1:1 lane, which is the whole point;
+  3. only if it still trails, work on the arithmetic.
