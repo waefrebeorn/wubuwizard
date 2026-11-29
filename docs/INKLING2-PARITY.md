@@ -2718,3 +2718,20 @@ So GPU acceleration of the engine is a loader port, not a kernel port:
 
 Note the dispatch is documented as not thread-safe (shared activation scratch), so it may only run on the single-threaded
 entry -- which interacts with the 8-thread MoE split; that needs its own measurement, not an assumption.
+
+### Exact port scope for the f16 lane (measured, not estimated)
+
+The Windows APIs the real block actually uses, so the port is not underestimated:
+
+  GetProcAddress    x6  -> dlsym
+  LoadLibraryA      x3  -> dlopen  (IN2_CUDA_DLL or libwubu_cuda.so)
+  GetModuleHandleA  x1  -> dlopen(NULL, RTLD_NOW)  (stats dump)
+  FindFirstFileA / WIN32_FIND_DATAA / INVALID_HANDLE_VALUE  x1  -> opendir/readdir
+
+The last one is the real work: the f16 sidecar scan walks a directory of idxNNNN_<tensor>.f16 files with the Win32 find
+API, so on POSIX it needs an opendir/readdir rewrite -- not just a macro. Everything else is a three-line shim.
+
+That is the complete list; there is no other Win32 dependency in the block (no CreateFile/ReadFile/VirtualAlloc).
+
+Acceptance unchanged: IN2_GPU_F16=1 must beat the 1170 ms / 3-token median with parity still at 4.793/5.500/5.062e-06,
+and the dispatch is single-thread-only (shared scratch), so it must be measured against the 8-thread MoE split separately.
