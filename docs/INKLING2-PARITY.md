@@ -601,3 +601,26 @@ layer 0 that slices quantised tensors by element offset.
 Next instrument: scan the MoE's output buffer and in2_dequant_slice's return code per expert in layer 0. An
 elem_off that is not a multiple of the type's block size returns ERR_SHAPE, and a caller that ignores it computes on
 an uninitialised buffer -- finite in, NaN out, first layer, no NaN in any file.
+
+## FOUND IT: the MoE returns success and NaN
+
+    MOENAN il=0 rc=0 bad_in=0    bad_out=2304 of 2304
+    MOENAN il=1 rc=0 bad_in=2304 bad_out=2304 of 2304
+
+Layer 0: the MoE's INPUT is entirely finite, its return code is 0, and its OUTPUT is entirely NaN. That is the
+origin of the whole chain -- the layer-1 projections, clips and attention that were all seen going NaN downstream
+are consequences, and layer 0's attention was clean because it genuinely is clean.
+
+The MoE is also the one block in layer 0's post-attention half that no earlier instrument covered: MVNAN watches the
+fallback's in2_matvec, NTMAN the dispatcher's in2_matvec_nt, DQNAN the materialised tensors -- and the expert path
+reaches none of them because it slices quantised tensors with in2_dequant_slice.
+
+Two things follow, and the second is a defect in its own right:
+  1. the expert path (in2_dequant_slice + the per-expert dot) produces NaN for this model under IN2_NOFAST;
+  2. it reports WUBU_INKLING2_OK while doing so, so no caller can detect it. A function that returns success on NaN
+     is the reason this took so many instruments to find -- every layer above it looked like the first failure.
+
+in2_dequant_slice returns ERR_SHAPE when elem_off is not a multiple of 64, and ERR_UNKNOWN_TYPE when gguf_raw_size
+returns <= 0 for the type or count. A caller that ignores that return computes on an uninitialised buffer: finite in,
+NaN out, rc=0. Expert tensors are type 42 (Q2_0, block 64) or the K/IQ families, and the offset arithmetic is the
+prime suspect.

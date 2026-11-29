@@ -2059,6 +2059,17 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
             free(tmp);
         }
         rc = in2_moe(ctx, m, cfg, il, moein, n_tok, moeout);
+        /* The MoE is the one block in layer 0's post-attention half that no instrument has covered: MVNAN watches the
+         * fallback's in2_matvec, while experts go through in2_dequant_slice. Scan its output here, with the layer. */
+        if (getenv("IN2_MOENAN")) {
+            long bad = 0, badexp = 0;
+            for (int64_t i = 0; i < (int64_t)n_tok * d; ++i) {
+                if (!isfinite(moeout[i])) ++bad;
+                if (!isfinite(moein[i])) ++badexp;
+            }
+            if (bad || badexp) fprintf(stderr, "MOENAN il=%d rc=%d bad_out=%ld bad_in=%ld of %lld\n",
+                                       il, rc, bad, badexp, (long long)n_tok * d);
+        }
         TKPH(7);
         if (il == cfg->loop_core_start && getenv("IN2_DUMP_MSG2")) {
             static int _vr = 0;
