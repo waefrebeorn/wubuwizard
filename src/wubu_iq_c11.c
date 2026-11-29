@@ -65,9 +65,13 @@ IQ_AVX2 static inline float h2f(uint16_t h)
 {
     return _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) h)));
 }
-static inline uint32_t u32(const uint8_t *p) { uint32_t v; memcpy(&v, p, 4); return v; }
-static inline uint16_t u16(const uint8_t *p) { uint16_t v; memcpy(&v, p, 2); return v; }
-static inline uint64_t u64(const uint8_t *p) { uint64_t v; memcpy(&v, p, 8); return v; }
+/* GGML block fields are LITTLE-ENDIAN by specification. memcpy(&v,p,n) reads in HOST order: identical on
+ * x86, silently reversed on a big-endian target, and the grid indices these feed (IQ2/IQ3/Q2_0) are exactly
+ * where a reversed field yields plausible nonsense instead of a crash. Assembled explicitly. */
+static inline uint32_t u32(const uint8_t *p)
+{ return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24); }
+static inline uint16_t u16(const uint8_t *p) { return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8)); }
+static inline uint64_t u64(const uint8_t *p) { return (uint64_t)u32(p) | ((uint64_t)u32(p + 4) << 32); }
 
 /* 32 sign bits -> 32 bytes of -1 (bit set) / +1: ggml's bit_selector pattern,
  * shared by all tokens. */

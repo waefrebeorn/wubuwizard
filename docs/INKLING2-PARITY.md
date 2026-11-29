@@ -668,3 +668,29 @@ rc=OK, NaN out, in the first layer. Exactly the measured signature.
 
 Next: scan lane 3's gate_up output buffer per expert (before the down stage) and print the first expert with a
 non-finite value. That distinguishes "the batched gate_up is wrong" from "the down stage is" in one run.
+
+## Endian sweep, completed (and what it does not fix)
+
+The earlier sweep covered gguf_reader.c and dequant_iq2_xxs.c and stopped. Six more multi-byte reads were still
+taking the host's byte order:
+
+    wubu_dequant_fp4.c:137,173,193,218   memcpy(&d_bits, blk, 2)          -> wubu_f16_from_bytes(blk, 0)
+    wubu_iq_c11.c:68-70                 u16/u32/u64 via memcpy           -> explicit little-endian assembly
+
+Those two files matter more than the count suggests: wubu_iq_c11.c's u16/u32/u64 read the GRID INDICES that the
+IQ2/IQ3/Q2_0 kernels use, which is the expert path, and wubu_dequant_fp4.c carries the f16 block scales. On a
+big-endian target the old forms return plausible nonsense rather than crashing, which is the worst failure mode a
+decoder can have.
+
+Verified after the change: real model, 3 tokens, logits identical to the last printed digit
+(220:24.3566 / 152652:26.1082, 149879:25.8654 / 220:25.6840, 149876:25.5067). Identical is the CORRECT outcome: on
+a little-endian host an explicit little-endian read must produce exactly the same values as memcpy. A difference
+would have meant the rewrite was wrong.
+
+What this does NOT fix, stated plainly so it is not mistaken for progress on parity:
+  - it cannot be the cause of the 1.6% gap or of the MoE NaN on x86, because it changes no numbers there;
+  - the Q8_K activation quantisation (1.6491e-2) is still the measured divergence;
+  - MoE lane 3 still returns rc=0 with an all-NaN output.
+
+It removes one whole class from the search: after this, any remaining endian defect must be in code that assembles
+bytes by hand, and there is none left in the decode path.

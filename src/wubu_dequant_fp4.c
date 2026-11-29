@@ -18,6 +18,7 @@
 
 #include <stdint.h>
 #include <string.h>
+#include "wubu_f16_bits.h"
 
 /* E2M1 magnitudes doubled: exactly ggml's kvalues_fp4. Index by 4-bit code. */
 static const int8_t kvalues_fp4[16] = {
@@ -134,7 +135,7 @@ static void dot_row_q2_0_ref(const unsigned char *data, const float *x, long n_e
     for (long b = 0; b < nb; ++b) {
         const unsigned char *blk = data + b * 18;
         uint16_t d_bits = 0;
-        memcpy(&d_bits, blk, 2);
+        d_bits = wubu_f16_from_bytes((const uint8_t *)(blk), 0);
         const float d = f16_to_f32(d_bits);
         const unsigned char *qs = blk + 2;
         const float *xb = x + b * 64;
@@ -170,7 +171,7 @@ static void dot_row_q2_0_avx2(const unsigned char *data, const float *x, long n_
     for (long b = 0; b < nb; ++b) {
         const unsigned char *blk = data + b * 18;
         uint16_t d_bits = 0;
-        memcpy(&d_bits, blk, 2);
+        d_bits = wubu_f16_from_bytes((const uint8_t *)(blk), 0);
         const float d = f16_to_f32(d_bits);
         const unsigned char *qs = blk + 2;
         const float *xb = x + b * 64;
@@ -190,7 +191,7 @@ static void dot_row_q2_0_avx2(const unsigned char *data, const float *x, long n_
     for (long i = nb * 64; i < n_elems; ++i) {
         const unsigned char *blk = data + (i / 64) * 18;
         uint16_t d_bits = 0;
-        memcpy(&d_bits, blk, 2);
+        d_bits = wubu_f16_from_bytes((const uint8_t *)(blk), 0);
         const unsigned char q = (unsigned char)((blk[2 + ((i % 64) >> 2)] >> (((i % 64) & 3) * 2)) & 0x03u);
         total += f16_to_f32(d_bits) * (float)((int)q - 1) * x[i];
     }
@@ -215,7 +216,7 @@ void dequantize_row_q2_0(const unsigned char *data, float *output, long n_elems)
     for (long b = 0; b < nb; ++b) {
         const unsigned char *blk = data + b * 18;
         uint16_t d_bits = 0;
-        memcpy(&d_bits, blk, 2);
+        d_bits = wubu_f16_from_bytes((const uint8_t *)(blk), 0);
         const float d = f16_to_f32(d_bits);
         const unsigned char *qs = blk + 2;
         for (long j = 0; j < 64; ++j) {
