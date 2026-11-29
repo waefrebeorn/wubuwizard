@@ -17,6 +17,7 @@
 #include <stdlib.h>
 
 #include "wubu_inkling2.h"
+#include "wubu_clock.h"
 
 /* Resolution through the step-1 naming helpers, so both steps agree on what a tensor is called. */
 static int resolve_layer(gguf_ctx *ctx, int il, const char *family, int64_t base, wubu_in2_tensor_t *out,
@@ -279,6 +280,8 @@ int64_t wubu_inkling2_prefetch_all(gguf_ctx *ctx)
 #else
     return 0;
 #endif
+
+
 }
 static int     g_map_state = 0;   /* 0 = untried, 1 = mapped, -1 = unavailable */
 
@@ -310,6 +313,51 @@ static int in2_try_map(gguf_ctx *ctx)
 /* Direct view of a tensor in the file mapping. The kernels take a const row pointer and a stride, so they can read
  * the mapping in place - copying each matrix out first was ~1.7 GB per decode token of pure memcpy on data that is
  * already mapped and never modified. NULL when the mapping is unavailable, in which case callers fall back to read. */
+#if !defined(_WIN32)
+/* Read-only view of the model file. Declared here, before every reader, so prefetch_all and map_ptr
+ * both see one set of bounds. */
+static const unsigned char *g_view = NULL;
+static int64_t g_view_size = 0;
+static int     g_map_state = 0;   /* 0 = untried, 1 = mapped, -1 = unavailable */
+static int in2_try_map(gguf_ctx *ctx);   /* defined below; prefetch_all runs first */
+
+/* POSIX mapping: the same mechanism the Windows path uses, spelled the way this OS spells it.
+ * A read-only MAP_PRIVATE view of the whole model file lets the row kernels read in place -- copying a
+ * matrix out first costs ~1.7 GB of memcpy per decode token on data that is already mapped and never
+ * written. posix_madvise(POSIX_MADV_WILLNEED) is the prefetch: POSIX-standard, no feature macro, and
+ * advisory in exactly the way PrefetchVirtualMemory is (so success is the range size and refusal 0). */
+#include <sys/mman.h>
+#include <unistd.h>
+
+int64_t wubu_inkling2_prefetch_all(gguf_ctx *ctx)
+{
+    if (!g_view && ctx) in2_try_map(ctx);
+    if (!g_view || g_view_size <= 0) return 0;
+    if (posix_madvise((void *)g_view, (size_t)g_view_size, POSIX_MADV_WILLNEED) != 0) return 0;
+    return g_view_size;
+}
+
+static int in2_try_map(gguf_ctx *ctx)
+{
+    if (g_map_state) return g_map_state > 0;
+    g_map_state = -1;
+    if (getenv("IN2_NO_MAP")) return 0;   /* A/B: sequential read instead of faulting mapped pages */
+    if (getenv("IN2_MAPTRACE")) fprintf(stderr, "MAP attempt file=%p\n", ctx ? (void *)ctx->file : NULL);
+    if (!ctx || !ctx->file) return 0;
+    const int fd = fileno(ctx->file);
+    if (fd < 0) return 0;
+    const off_t size = lseek(fd, 0, SEEK_END);
+    if (size <= 0) return 0;
+    void *v = mmap(NULL, (size_t)size, PROT_READ, MAP_PRIVATE, fd, 0);
+    if (v == MAP_FAILED) return 0;
+    g_view = (const unsigned char *)v;
+    g_view_size = (int64_t)size;
+    g_map_state = 1;
+    if (getenv("IN2_MAPTRACE")) fprintf(stderr, "MAP ok size=%lld view=%p\n", (long long)g_view_size, v);
+    return 1;
+}
+#endif
+
 const unsigned char *wubu_inkling2_map_ptr(gguf_ctx *ctx, const wubu_in2_tensor_t *t)
 {
 #ifdef _WIN32
@@ -318,6 +366,13 @@ const unsigned char *wubu_inkling2_map_ptr(gguf_ctx *ctx, const wubu_in2_tensor_
     if (t->file_offset > g_view_size) return NULL;
     return g_view + t->file_offset;
 #else
+    /* POSIX: same check against the mmap'd view. */
+    if (!ctx || !t || !t->info) return NULL;
+    if (!in2_try_map(ctx)) return NULL;
+    if (t->file_offset < 0 || t->file_offset > g_view_size) return NULL;
+    return g_view + t->file_offset;
+#endif
+#if 0
     (void)ctx; (void)t;
     return NULL;
 #endif
@@ -335,7 +390,7 @@ int wubu_inkling2_read(gguf_ctx *ctx, const wubu_in2_tensor_t *t, void *dst, int
     }
 #endif
     /* 64-bit seek: offsets in this file exceed 2 GB and a 32-bit seek silently reads the wrong bytes. */
-    if (_fseeki64(ctx->file, (long long)t->file_offset, SEEK_SET) != 0) return WUBU_INKLING2_ERR_IO;
+    if (wubu_fseek64(ctx->file, t->file_offset, SEEK_SET) != 0) return WUBU_INKLING2_ERR_IO;
     if (fread(dst, 1, (size_t)nbytes, ctx->file) != (size_t)nbytes) return WUBU_INKLING2_ERR_IO;
     return WUBU_INKLING2_OK;
 }
@@ -353,7 +408,7 @@ static int in2_read_off(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t off, 
         return WUBU_INKLING2_OK;
     }
 #endif
-    if (_fseeki64(ctx->file, (long long)base, SEEK_SET) != 0) return WUBU_INKLING2_ERR_IO;
+    if (wubu_fseek64(ctx->file, base, SEEK_SET) != 0) return WUBU_INKLING2_ERR_IO;
     if (fread(dst, 1, (size_t)nbytes, ctx->file) != (size_t)nbytes) return WUBU_INKLING2_ERR_IO;
     return WUBU_INKLING2_OK;
 }

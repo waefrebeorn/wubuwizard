@@ -1876,3 +1876,19 @@ GGML_TABLE_END()
 
 #endif // GGML_COMMON_IMPL
 #endif // GGML_COMMON_IMPL
+
+/* --- types the newer ggml added and this vendored copy predates -------------------------------
+ * Data definitions only: the layouts are the ones the tree already documents in
+ * include/wubu_dequant_fp4.h (Q2_0 = 64 elements, one f16 scale + 2-bit codes; NVFP4 = 64 elements,
+ * 4 ue4m3 sub-block scales + 32 bytes of E2M1). The kernels in src/wubu_iq_c11.c are keyed on these
+ * names, so the names -- not a second implementation -- are what was missing. */
+#define QK2_0 64
+typedef struct { ggml_half d; uint8_t qs[QK2_0 / 4]; } block_q2_0;
+
+#define QK_NVFP4 64
+typedef struct { uint8_t d[4]; uint8_t qs[QK_NVFP4 / 2]; } block_nvfp4;
+
+/* E2M1 magnitudes; same table ggml ships (kvalues_mxfp4 above is its 16-entry sibling). */
+GGML_TABLE_BEGIN(int8_t, kvalues_fp4, 16)
+    0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12,
+GGML_TABLE_END()

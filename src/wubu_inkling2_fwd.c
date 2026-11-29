@@ -1,3 +1,17 @@
+#if !defined(_WIN32)
+/* The f16 matvec fast path is a CUDA DLL export (LoadLibraryA + wubu_cuda_resident_f16_matvec). No such
+ * DLL exists on this platform, so it declines instead of pretending: lookup says "not found" and
+ * dispatch says "did not handle", which sends every row down the portable kernels. */
+static int in2_f16_lookup(const char *name, void **buf, long long *len)
+{ (void)name; (void)buf; (void)len; return -1; }
+static int in2_f16_dispatch(long long ident, const void *w, long long wbytes,
+                            const float *x, int K, float *y, int n_out)
+{ (void)ident; (void)w; (void)wbytes; (void)x; (void)K; (void)y; (void)n_out; return 0; }
+static int in2_f16_dispatch_m(long long ident, const void *w, long long wbytes,
+                              const float *x, int M, int K, float *y, int n_out)
+{ (void)ident; (void)w; (void)wbytes; (void)x; (void)M; (void)K; (void)y; (void)n_out; return 0; }
+#endif
+
 /* wubu_inkling2_fwd.c -- EG-118 step 3: numeric primitives and the embedding path.
  *
  * Deliberately unoptimised: every weight is dequantised to f32 and multiplied with a plain dot product.
@@ -38,6 +52,128 @@ double in2_lay_sec, in2_moe_sec;
 void wubu_iq_rows(int ggml_type, const void *w, size_t row_bytes, int n,
                   const void *const *act, int nt, float *const *out, int r0, int r1);
 
+/* A row this wide is worth tracing; defined here because the census above reads it. */
+#ifndef IN2_BIG_OUT
+#define IN2_BIG_OUT 100000
+#endif
+
+/* MoE path census: read by the runner, so it must exist on every platform. */
+long long in2_moe_path[8];
+
+#if !defined(_WIN32)
+/* The per-shape cost census and the MoE path census are read by the runner on every platform; they sat
+ * inside the Windows block by accident of history, which broke the Linux link. */
+struct in2_shp_rec { int ni, no, ty; double sec, mn, mx; long n; };
+struct in2_shp_rec in2_shp[96]; int in2_shp_n;
+struct in2_cs_rec { char name[28]; int entry, ni, no; double sec; long n; };
+struct in2_cs_rec in2_cs[512]; int in2_cs_n;
+static void in2_shp_add(int ni, int no, int ty, double sec)
+{
+    for (int i = 0; i < in2_shp_n; ++i)
+        if (in2_shp[i].ni == ni && in2_shp[i].no == no && in2_shp[i].ty == ty) {
+            in2_shp[i].sec += sec; in2_shp[i].n++;
+            if (sec < in2_shp[i].mn) in2_shp[i].mn = sec;
+            if (sec > in2_shp[i].mx) in2_shp[i].mx = sec;
+            return;
+        }
+    if (in2_shp_n < 96) { in2_shp[in2_shp_n].ni = ni; in2_shp[in2_shp_n].no = no; in2_shp[in2_shp_n].ty = ty;
+                          in2_shp[in2_shp_n].sec = sec; in2_shp[in2_shp_n].mn = sec; in2_shp[in2_shp_n].mx = sec;
+                          in2_shp[in2_shp_n].n = 1; in2_shp_n++; }
+}
+static void in2_cs_add2(int entry, const wubu_in2_tensor_t *t, int ni, int no, double sec)
+{
+    if (!t || !t->info) return;
+    for (int i = 0; i < in2_cs_n; ++i)
+        if (in2_cs[i].entry == entry && in2_cs[i].ni == ni && in2_cs[i].no == no && strncmp(in2_cs[i].name, t->info->name, 27) == 0) {
+            in2_cs[i].sec += sec; in2_cs[i].n++; return;
+        }
+    if (in2_cs_n < 512) {
+        struct in2_cs_rec *r = &in2_cs[in2_cs_n++];
+        snprintf(r->name, sizeof r->name, "%s", t->info->name);
+        r->entry = entry; r->ni = ni; r->no = no; r->sec = sec; r->n = 1;
+    }
+}
+static int in2_threads(void)
+{
+    static int n = -1;
+    if (n < 0) {
+        const char *e = getenv("IN2_THREADS");
+#ifdef _OPENMP
+        /* Parallel by default: a decode step makes ~270 matvec calls, so the split has to be cheap. Spawning a
+         * fresh Windows thread per call (what this used to do) costs more than the split saves - measured 1.15x
+         * from 1 to 4 threads against ~3.5x for the same kernels under a persistent pool. */
+        n = e ? atoi(e) : omp_get_max_threads();
+#else
+        n = e ? atoi(e) : 1;
+#endif
+        if (n < 1) n = 1;
+        if (n > 8) n = 8;
+    }
+    return n;
+}
+static int in2_try_f16(const wubu_in2_tensor_t *t, int64_t elem_off, const float *x, int n_out, int n_in, float *y)
+{
+    const int big = (n_out >= IN2_BIG_OUT) && getenv("IN2_GPU_TRACE");
+    if (!getenv("IN2_GPU_F16") || elem_off != 0) {
+        if (big) fprintf(stderr, "HEADTRY decline: no-gpu-env-or-offset (env=%d off=%lld n_out=%d)\n",
+                         getenv("IN2_GPU_F16") ? 1 : 0, (long long) elem_off, n_out);
+        return 0;
+    }
+    if (!t || !t->info || !t->info->name[0]) {
+        if (big) fprintf(stderr, "HEADTRY decline: nameless tensor (n_out=%d)\n", n_out);
+        return 0;
+    }
+    if (strstr(t->info->name, "exps")) {
+        if (big) fprintf(stderr, "HEADTRY decline: exps name %s\n", t->info->name);
+        return 0;
+    }
+#ifdef _OPENMP
+    if (omp_in_parallel()) {
+        if (big) fprintf(stderr, "HEADTRY decline: inside parallel region %s\n", t->info->name);
+        return 0;
+    }
+#endif
+    void *fb; long long fby;
+    if (in2_f16_lookup(t->info->name, &fb, &fby) != 0) {
+        if (big) fprintf(stderr, "HEADTRY decline: lookup failed for %s (no f16 file or read error)\n", t->info->name);
+        return 0;
+    }
+    long long need = (long long) n_in * (long long) n_out * 2;
+    if (big) fprintf(stderr, "HEADTRY reach: %s fby=%lld need=%lld n_out=%d\n", t->info->name, fby, need, n_out);
+    if (fby != need) {
+        if (getenv("IN2_GPU_TRACE")) fprintf(stderr, "F16 size mismatch %s need=%lld got=%lld\n", t->info->name, need, fby);
+        return 0;
+    }
+    int rc = in2_f16_dispatch((long long) t->file_offset, fb, fby, x, n_in, y, n_out);
+    { static long long hits = 0;
+      if (rc == 0) { hits++; if (hits == 1) fprintf(stderr, "F16 HIT first: %s K=%d n_out=%d\n", t->info->name, n_in, n_out); }
+      else if (getenv("IN2_GPU_TRACE")) fprintf(stderr, "F16 miss %s rc=%d\n", t->info->name, rc); }
+    if (big) fprintf(stderr, "HEADTRY dispatch %s rc=%d (%s)\n", t->info->name, rc, rc == 0 ? "GPU TOOK IT" : "declined, CPU fallback");
+    return rc == 0;
+}
+static int in2_try_f16_m(const wubu_in2_tensor_t *t, const float *x, int nt, int n_out, int n_in, float *y)
+{
+    if (nt < 2 || !getenv("IN2_GPU_F16")) return 0;
+    if (!t || !t->info || !t->info->name[0]) return 0;
+    if (strstr(t->info->name, "exps")) return 0;
+#ifdef _OPENMP
+    if (omp_in_parallel()) return 0;
+#endif
+    void *fb; long long fby;
+    if (in2_f16_lookup(t->info->name, &fb, &fby) != 0) return 0;
+    long long need = (long long) n_in * (long long) n_out * 2;
+    if (fby != need) {
+        if (getenv("IN2_GPU_TRACE")) fprintf(stderr, "F16M size mismatch %s need=%lld got=%lld\n", t->info->name, need, fby);
+        return 0;
+    }
+    int rc = in2_f16_dispatch_m((long long) t->file_offset, fb, fby, x, nt, n_in, y, n_out);
+    { static long long mhits = 0;
+      if (rc == 0) { mhits++; if (mhits == 1) fprintf(stderr, "F16 GEMM-M first: %s M=%d K=%d n_out=%d\n", t->info->name, nt, n_in, n_out); }
+      else if (getenv("IN2_GPU_TRACE")) fprintf(stderr, "F16 GEMM-M miss %s rc=%d\n", t->info->name, rc); }
+    return rc == 0;
+}
+#endif
+
 #ifdef _WIN32
 #include <windows.h>
 /* Row-parallel kernel dispatch.
@@ -57,38 +193,11 @@ typedef struct {
  * is observed instead of inferred. entry: 0 = in2_matvec_nt, 1 = in2_matvec_quant. */
 struct in2_cs_rec { char name[28]; int entry, ni, no; double sec; long n; };
 struct in2_cs_rec in2_cs[512]; int in2_cs_n;
-long long in2_moe_path[8];
-static void in2_cs_add2(int entry, const wubu_in2_tensor_t *t, int ni, int no, double sec)
-{
-    if (!t || !t->info) return;
-    for (int i = 0; i < in2_cs_n; ++i)
-        if (in2_cs[i].entry == entry && in2_cs[i].ni == ni && in2_cs[i].no == no && strncmp(in2_cs[i].name, t->info->name, 27) == 0) {
-            in2_cs[i].sec += sec; in2_cs[i].n++; return;
-        }
-    if (in2_cs_n < 512) {
-        struct in2_cs_rec *r = &in2_cs[in2_cs_n++];
-        snprintf(r->name, sizeof r->name, "%s", t->info->name);
-        r->entry = entry; r->ni = ni; r->no = no; r->sec = sec; r->n = 1;
-    }
-}
 
 double in2_wj_sec; long in2_wj_rows, in2_wj_n, in2_wj_printed;
 /* Per-shape cost table: the table this project never had. Aggregated in the in2_matvec_nt wrapper. */
 struct in2_shp_rec { int ni, no, ty; double sec, mn, mx; long n; };
 struct in2_shp_rec in2_shp[96]; int in2_shp_n;
-static void in2_shp_add(int ni, int no, int ty, double sec)
-{
-    for (int i = 0; i < in2_shp_n; ++i)
-        if (in2_shp[i].ni == ni && in2_shp[i].no == no && in2_shp[i].ty == ty) {
-            in2_shp[i].sec += sec; in2_shp[i].n++;
-            if (sec < in2_shp[i].mn) in2_shp[i].mn = sec;
-            if (sec > in2_shp[i].mx) in2_shp[i].mx = sec;
-            return;
-        }
-    if (in2_shp_n < 96) { in2_shp[in2_shp_n].ni = ni; in2_shp[in2_shp_n].no = no; in2_shp[in2_shp_n].ty = ty;
-                          in2_shp[in2_shp_n].sec = sec; in2_shp[in2_shp_n].mn = sec; in2_shp[in2_shp_n].mx = sec;
-                          in2_shp[in2_shp_n].n = 1; in2_shp_n++; }
-}
 static DWORD WINAPI in2_rows_worker(LPVOID p)
 {
     in2_rows_job *j = (in2_rows_job *)p;
@@ -107,24 +216,6 @@ static DWORD WINAPI in2_rows_worker(LPVOID p)
     return 0;
 }
 
-static int in2_threads(void)
-{
-    static int n = -1;
-    if (n < 0) {
-        const char *e = getenv("IN2_THREADS");
-#ifdef _OPENMP
-        /* Parallel by default: a decode step makes ~270 matvec calls, so the split has to be cheap. Spawning a
-         * fresh Windows thread per call (what this used to do) costs more than the split saves - measured 1.15x
-         * from 1 to 4 threads against ~3.5x for the same kernels under a persistent pool. */
-        n = e ? atoi(e) : omp_get_max_threads();
-#else
-        n = e ? atoi(e) : 1;
-#endif
-        if (n < 1) n = 1;
-        if (n > 8) n = 8;
-    }
-    return n;
-}
 
 /* returns 1 if the work was done by threads */
 static int in2_rows_parallel(int ty, const void *w, size_t rb, int n,
@@ -552,47 +643,6 @@ static int in2_f16_dispatch(long long ident, const void *w, long long wbytes,
  * existing HIT print is once-only, so silence proved nothing either way. Every gate below now reports WHY a large
  * call was declined. If NO "HEADTRY" line appears at all, the head never reaches this function and the divergence is
  * upstream in in2_matvec_quant or its caller - which is a definitive answer, not an inference. */
-#define IN2_BIG_OUT 100000
-static int in2_try_f16(const wubu_in2_tensor_t *t, int64_t elem_off, const float *x, int n_out, int n_in, float *y)
-{
-    const int big = (n_out >= IN2_BIG_OUT) && getenv("IN2_GPU_TRACE");
-    if (!getenv("IN2_GPU_F16") || elem_off != 0) {
-        if (big) fprintf(stderr, "HEADTRY decline: no-gpu-env-or-offset (env=%d off=%lld n_out=%d)\n",
-                         getenv("IN2_GPU_F16") ? 1 : 0, (long long) elem_off, n_out);
-        return 0;
-    }
-    if (!t || !t->info || !t->info->name[0]) {
-        if (big) fprintf(stderr, "HEADTRY decline: nameless tensor (n_out=%d)\n", n_out);
-        return 0;
-    }
-    if (strstr(t->info->name, "exps")) {
-        if (big) fprintf(stderr, "HEADTRY decline: exps name %s\n", t->info->name);
-        return 0;
-    }
-#ifdef _OPENMP
-    if (omp_in_parallel()) {
-        if (big) fprintf(stderr, "HEADTRY decline: inside parallel region %s\n", t->info->name);
-        return 0;
-    }
-#endif
-    void *fb; long long fby;
-    if (in2_f16_lookup(t->info->name, &fb, &fby) != 0) {
-        if (big) fprintf(stderr, "HEADTRY decline: lookup failed for %s (no f16 file or read error)\n", t->info->name);
-        return 0;
-    }
-    long long need = (long long) n_in * (long long) n_out * 2;
-    if (big) fprintf(stderr, "HEADTRY reach: %s fby=%lld need=%lld n_out=%d\n", t->info->name, fby, need, n_out);
-    if (fby != need) {
-        if (getenv("IN2_GPU_TRACE")) fprintf(stderr, "F16 size mismatch %s need=%lld got=%lld\n", t->info->name, need, fby);
-        return 0;
-    }
-    int rc = in2_f16_dispatch((long long) t->file_offset, fb, fby, x, n_in, y, n_out);
-    { static long long hits = 0;
-      if (rc == 0) { hits++; if (hits == 1) fprintf(stderr, "F16 HIT first: %s K=%d n_out=%d\n", t->info->name, n_in, n_out); }
-      else if (getenv("IN2_GPU_TRACE")) fprintf(stderr, "F16 miss %s rc=%d\n", t->info->name, rc); }
-    if (big) fprintf(stderr, "HEADTRY dispatch %s rc=%d (%s)\n", t->info->name, rc, rc == 0 ? "GPU TOOK IT" : "declined, CPU fallback");
-    return rc == 0;
-}
 /* Batched sibling of in2_f16_dispatch: one cuBLAS GEMM at M tokens instead of M serial GEMVs. */
 static int in2_f16_dispatch_m(long long ident, const void *w, long long wbytes,
                               const float *x, int M, int K, float *y, int n_out)
@@ -608,27 +658,6 @@ static int in2_f16_dispatch_m(long long ident, const void *w, long long wbytes,
 }
 
 /* Batched f16 dense GEMM: the whole prompt in one call. Returns 1 if it computed Y[nt][n_out]. */
-static int in2_try_f16_m(const wubu_in2_tensor_t *t, const float *x, int nt, int n_out, int n_in, float *y)
-{
-    if (nt < 2 || !getenv("IN2_GPU_F16")) return 0;
-    if (!t || !t->info || !t->info->name[0]) return 0;
-    if (strstr(t->info->name, "exps")) return 0;
-#ifdef _OPENMP
-    if (omp_in_parallel()) return 0;
-#endif
-    void *fb; long long fby;
-    if (in2_f16_lookup(t->info->name, &fb, &fby) != 0) return 0;
-    long long need = (long long) n_in * (long long) n_out * 2;
-    if (fby != need) {
-        if (getenv("IN2_GPU_TRACE")) fprintf(stderr, "F16M size mismatch %s need=%lld got=%lld\n", t->info->name, need, fby);
-        return 0;
-    }
-    int rc = in2_f16_dispatch_m((long long) t->file_offset, fb, fby, x, nt, n_in, y, n_out);
-    { static long long mhits = 0;
-      if (rc == 0) { mhits++; if (mhits == 1) fprintf(stderr, "F16 GEMM-M first: %s M=%d K=%d n_out=%d\n", t->info->name, nt, n_in, n_out); }
-      else if (getenv("IN2_GPU_TRACE")) fprintf(stderr, "F16 GEMM-M miss %s rc=%d\n", t->info->name, rc); }
-    return rc == 0;
-}
 
 static void in2_gpu_init(void)
 {

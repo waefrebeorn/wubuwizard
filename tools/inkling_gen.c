@@ -15,6 +15,12 @@
 #include "wubu_inkling2.h"
 #include "wubu_gguf_tokenizer.h"
 #include "wubu_tokenizer.h"
+#include "wubu_clock.h"
+
+#if !defined(_WIN32)
+/* No page-fault counter through this path on POSIX; the engine's own read accounting is the number. */
+static unsigned long in2_faults(void) { return 0; }
+#endif
 
 int in2_forward_seq(gguf_ctx *, const wubu_inkling2_model_t *, const wubu_inkling2_cfg_t *,
                     const int *, int, float *, float *);
@@ -54,6 +60,9 @@ static void emit_piece(const char *s)
 /* Page-fault and real-I/O deltas: the two numbers that say whether a decode step is faulting through an mmap or
  * actually reading from disk. A 7.9 GB model on a 16 GB box cannot keep everything resident, so "compute-bound" and
  * "fault-bound" look identical on a wall clock - this separates them. */
+/* Working set, measured by the platform's own accounting where it exists. */
+static unsigned long long g_ws = 0;
+
 #ifdef _WIN32
 #include <psapi.h>
 
@@ -99,11 +108,9 @@ static unsigned long in2_faults(void)
     if (!s_fn((void *) -1, &m, sizeof m)) return 0;
     return m.PageFaultCount;
 }
-#else
-static unsigned long in2_faults(void) { return 0; }
 #endif
 
-static unsigned long long g_ws = 0;
+
 static void fault_now(unsigned long long *flt, unsigned long long *rd_bytes, unsigned long long *rd_ops)
 {
     PROCESS_MEMORY_COUNTERS pmc;
@@ -125,16 +132,9 @@ static void fault_now(unsigned long long *flt, unsigned long long *rd_bytes, uns
 }
 #endif
 
-static double wall_now(void)
-{
-#if defined(_WIN32)
-    return (double)GetTickCount64() / 1000.0;
-#else
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
-#endif
-}
+/* The clock lives in wubu_clock.h so the runner and the library cannot disagree about what a second
+ * is; this name stays because the call sites read better with it. */
+static double wall_now(void) { return wubu_now_s(); }
 
 int main(int argc, char **argv)
 {
@@ -233,11 +233,9 @@ int main(int argc, char **argv)
         {
             int wbuf = 0;
             for (int w = 0; w < warm; ++w) {
-                LARGE_INTEGER _fa, _fb; QueryPerformanceCounter(&_fa);
+            const double _fa = wubu_now_s();
                 const int rc = in2_forward_at(ctx, &m, &cfg, &tt[w % 2], 1, cur_p, h, logits);
-                QueryPerformanceCounter(&_fb);
-                { static LARGE_INTEGER _fq; if (!_fq.QuadPart) QueryPerformanceFrequency(&_fq);
-                  g_fwd_meas += (double)(_fb.QuadPart - _fa.QuadPart) / (double)_fq.QuadPart; }
+            g_fwd_meas += wubu_now_s() - _fa;
                 if (rc != WUBU_INKLING2_OK) { fprintf(stderr, "probe warm rc=%d\n", rc); return rc; }
                 int am = 0; for (int v = 1; v < cfg.vocab_size; ++v) if (logits[v] > logits[am]) am = v;
                 wbuf = am; (void)wbuf;   /* next fed token: use the argmax just computed, like real generation */
@@ -250,11 +248,9 @@ int main(int argc, char **argv)
             float *la = (float *)calloc((size_t)2 * cfg.vocab_size, sizeof(float));
             if (!la) { fprintf(stderr, "probe oom\n"); return 2; }
             in2_set_logits_all(la);
-            LARGE_INTEGER _da, _db; QueryPerformanceCounter(&_da);
+        const double _da = wubu_now_s();
             const int rc = in2_forward_at(ctx, &m, &cfg, tt, 2, p0, h, logits);
-            QueryPerformanceCounter(&_db);
-            { static LARGE_INTEGER _fq2; if (!_fq2.QuadPart) QueryPerformanceFrequency(&_fq2);
-              g_fwd_meas += (double)(_db.QuadPart - _da.QuadPart) / (double)_fq2.QuadPart; }
+        g_fwd_meas += wubu_now_s() - _da;
             in2_set_logits_all(NULL);
             if (rc != WUBU_INKLING2_OK) { fprintf(stderr, "probe batched rc=%d\n", rc); return rc; }
             memcpy(row0, la, sizeof(float) * cfg.vocab_size);
@@ -319,11 +315,9 @@ int main(int argc, char **argv)
         }
         while (produced < n_gen) {
             /* prime: one ordinary step. Processes position n-1 and yields the token for position n. */
-            LARGE_INTEGER _ga, _gb; QueryPerformanceCounter(&_ga);
+        const double _ga = wubu_now_s();
             int rc = in2_forward_at(ctx, &m, &cfg, &toks[n - 1], 1, n - 1, h, logits);
-            QueryPerformanceCounter(&_gb);
-            { static LARGE_INTEGER _fq3; if (!_fq3.QuadPart) QueryPerformanceFrequency(&_fq3);
-              g_fwd_meas += (double)(_gb.QuadPart - _ga.QuadPart) / (double)_fq3.QuadPart; }
+        g_fwd_meas += wubu_now_s() - _ga;
             { static int _dbg = 0; if (_dbg++ == 0) fprintf(stderr, "BRACKET first=%.4f n_forward=%d\n", g_fwd_meas, n_forward); }
             ++n_forward;
             if (rc != WUBU_INKLING2_OK) { free(la); return rc; }
@@ -524,11 +518,13 @@ int main(int argc, char **argv)
           in2_shp_n = 0; }
         fprintf(stderr, "PAGEFAULT total=%lu (per token: %.0f)\n", in2_faults(),
                 n_gen > 0 ? (double) in2_faults() / (double) n_gen : 0.0);
+#if defined(_WIN32)   /* IO counters come from GetProcessIoCounters; not this path on POSIX */
         { in2_io_t io;
           if (in2_io(&io))
               fprintf(stderr, "READIO ops=%llu bytes=%llu (%.1f MB) | writes=%llu (%.1f MB)\n",
                       io.rd_ops, io.rd_bytes, (double) io.rd_bytes / 1048576.0,
                       io.wr_bytes, (double) io.wr_bytes / 1048576.0); }
+#endif
         { extern long long in2_moe_path[8];
           const char *nm[6] = {0,"nt_batched_slab","gpu_batch","quant_single","quant_mt_fused","dequant_materialise"};
           fprintf(stderr, "MOEPATH");
@@ -562,6 +558,7 @@ int main(int argc, char **argv)
             fprintf(stderr, "PHASE[%d] %-10s %.3f s (%d tokens)\n", i, pn[i], in2_fph[i], n_gen);
         fprintf(stderr, "PHASE kvproj %.3f kvconv %.3f\n", in2_kvproj_sec, in2_kvconv_sec);
     }
+#if defined(_WIN32)   /* CUDA DLL stats via LoadLibraryA/GetProcAddress: Windows ABI */
     if (getenv("IN2_F16_STATS")) {
         typedef int (*st_t)(long long*,long long*,long long*,long long*,int*);
         typedef int (*fr_t)(void);
@@ -576,6 +573,7 @@ int main(int argc, char **argv)
                         ups, reuse, evict, usedmb, slabs, fr?fr():-1); }
         }
     }
+#endif
     if (getenv("IN2_TIMETY")) {
         extern double in2_ty_sec[256]; extern long in2_ty_calls[256]; extern double in2_ty_macs[256];
         double cp[256]; for (int i = 0; i < 256; ++i) cp[i] = in2_ty_sec[i];
