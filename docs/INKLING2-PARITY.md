@@ -717,3 +717,23 @@ every comparison false. So w[k] being NaN is not a new hypothesis but the same o
 
 Next scan, and it is the last one this needs: print w[] and dsc[] at lane 3 entry. Finite w and dsc with finite gk
 and an honest down matvec would leave expert_act as the only possibility.
+
+## Lane 3, reduced to one unscanned buffer
+
+Every value and callee in the per-expert block has now been measured or read:
+
+    gy        finite (GYNAN silent)
+    w[k]      finite (WNAN silent)
+    dsc, gsc  finite (WNAN silent)
+    gk        = gy * gsc, finite
+    expert_act  NaN-free for finite input by inspection: softcap(g,4)*sigmoid(g)*softcap(up,25), all saturating
+    in2_try_f16 DECLINES here (elem_off != 0 for every expert), so the honest dequant path runs
+    in2_matvec_quant  honest on all seven of its return paths (read and verified)
+
+Yet out[] ends up 2304/2304 NaN with rc=0. The only buffer in the block that has never been scanned is `ok` -- the
+down projection's destination -- and the only remaining way to produce all-NaN from finite contributions is that `ok`
+already holds NaN, or that `out[]` is read-modify-written without being zeroed for its token (out += x on
+uninitialised memory is NaN regardless of how good x is).
+
+Next, and it is two lines: scan `ok` immediately after the down call, and check whether `out` is calloc'd or free'd
+malloc for this token. Those are the last two candidates in this lane.
