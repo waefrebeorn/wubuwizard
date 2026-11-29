@@ -53,7 +53,7 @@ int main(int argc, char **argv)
     /* generation: greedy, 12 tokens */
     uint16_t gen[64];
     memcpy(gen, k_prompt, sizeof(k_prompt));
-    size_t made = wubu_generate(&m, &b, gen, 8, 12, 0.0f, 42);
+    size_t made = wubu_legacy_generate(&m, &b, gen, 8, 12, 0.0f, 42);
     CHECK(made == 12, "generated 12 tokens");
     printf("  generated %zu tokens: ", made);
     for (size_t i = 0; i < made; i++) printf("%u ", gen[8 + i]);

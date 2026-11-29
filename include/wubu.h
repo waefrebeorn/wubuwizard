@@ -124,7 +124,7 @@ typedef struct {
 
 /* B1: init the model from raw weight buffers (the safetensors loader
  * fills them; the model takes ownership of the pointers). */
-int wubu_model_init(wubu_model_t *m, float *embedding, float *final_norm,
+int wubu_legacy_model_init(wubu_model_t *m, float *embedding, float *final_norm,
                     wubu_block_t *blocks, float **selectors);
 /* The from-scratch random-init builder: allocates the FULL model at the
  * runtime WUBU_RUNTIME_DIMS geometry with zero pretrained weights (the amoeba
@@ -142,7 +142,7 @@ int wubu_forward(wubu_model_t *m, wubu_buf_t *b,
                   const uint16_t *tokens, size_t n_tokens);
 
 /* B5: greedy + temperature generation. */
-size_t wubu_generate(wubu_model_t *m, wubu_buf_t *b,
+size_t wubu_legacy_generate(wubu_model_t *m, wubu_buf_t *b,
                       uint16_t *tokens, size_t n_prompt, size_t max_new,
                       float temperature, uint32_t seed);
 

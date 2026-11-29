@@ -78,7 +78,7 @@ static void apply_rope(float *qk, int seq, int head_dim, int rope_dim,
 }
 
 /* ---- the model init ---- */
-int wubu_model_init(wubu_model_t *m, float *embedding, float *final_norm,
+int wubu_legacy_model_init(wubu_model_t *m, float *embedding, float *final_norm,
                      wubu_block_t *blocks, float **selectors)
 {
     if (!m || !embedding || !final_norm || !blocks || !selectors) return -1;
@@ -200,7 +200,7 @@ int wubu_model_random_init(wubu_model_t *m)
             blocks[i].k_norm[d] = 1.0f;
         }
     }
-    return wubu_model_init(m, embedding, final_norm, blocks, selectors);
+    return wubu_legacy_model_init(m, embedding, final_norm, blocks, selectors);
 }
 
 int wubu_load(wubu_model_t *m, const char *path)
@@ -303,7 +303,7 @@ int wubu_load(wubu_model_t *m, const char *path)
         free(embedding); free(final_norm);
         return -1;
     }
-    if (wubu_model_init(m, embedding, final_norm, blocks, selectors) != 0) return -1;
+    if (wubu_legacy_model_init(m, embedding, final_norm, blocks, selectors) != 0) return -1;
     /* apply the probed active-layer count (progressive-growth checkpoints
      * save fewer than WUBU_LAYERS trained layers; running the untrained
      * tail corrupts the forward pass — this was the live-loop gibberish
@@ -752,7 +752,7 @@ static uint32_t rng_next(void)
     return rng_state;
 }
 
-size_t wubu_generate(wubu_model_t *m, wubu_buf_t *b,
+size_t wubu_legacy_generate(wubu_model_t *m, wubu_buf_t *b,
                       uint16_t *tokens, size_t n_prompt, size_t max_new,
                       float temperature, uint32_t seed)
 {

@@ -85,7 +85,7 @@ int main(int argc, char **argv)
 
     printf("wubu: generating %d tokens (temp %.1f, seed %u) ...\n",
            max_new, temp, seed);
-    size_t made = wubu_generate(&m, &b, gen, (size_t)n_prompt,
+    size_t made = wubu_legacy_generate(&m, &b, gen, (size_t)n_prompt,
                                 (size_t)max_new, temp, seed);
 
     /* decode the full sequence */

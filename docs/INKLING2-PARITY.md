@@ -2550,3 +2550,33 @@ module boundary between wubu.c and the wubu_model_* family, not a mechanical edi
 State, verified after the header changes: the ENGINE still builds clean and parity is byte-identical at
 4.793 / 5.500 / 5.062 e-06 with argmax MATCH, so none of this bench work has touched the inference path. Link state for
 the bench: undefined references 0, multiple definitions 14 symbols.
+
+## Duplicate resolution, pass 2: the two-generation API split is now explicit
+
+The wubu.h / wubu_model.h conflict was decidable once the signatures were read side by side:
+
+    wubu_model.c   bool wubu_model_init(wubu_model_t *model, const char *gguf_path)   <- what bench calls
+    wubu.c         int  wubu_model_init(wubu_model_t *m, float *embedding, float *final_norm, ...)
+
+So the CURRENT initialiser is wubu_model.c's, and wubu.c held the legacy one. Same for generate:
+
+    wubu_generate.c   int    wubu_generate(wubu_model_t*, const int *prompt, int n_prompt, ...)   <- test_generate_spec
+    wubu.c            size_t wubu_generate(wubu_model_t*, wubu_buf_t*, ...)                       <- wubu_cli, test_wubu_arch
+
+Both were live, so neither could simply be deleted. Renames, not deletions, on the legacy side only:
+
+    wubu.c    wubu_model_init      -> wubu_legacy_model_init      (+ its 2 internal calls)
+    wubu.h    declaration renamed to match
+    wubu_model.h  ADDED the missing `bool wubu_model_init(wubu_model_t*, const char*)` declaration -- the current
+                  owner had no declaration at all, so the bench was calling it through an implicit declaration
+    wubu.c/h/wubu_cli.c/test_wubu_arch.c  wubu_generate -> wubu_legacy_generate
+
+That is the honest shape of this tree: two API generations coexisted under identical names, and the newer one was being
+called without a prototype. A green link would have hidden that, exactly as it would have hidden wubu_diag_record.
+
+Deliberately NOT touched: wubu_model_checkpoint / wubu_model_rollback, duplicated in wubu_model.c and wubu_model_ckpt.c.
+Both copies are real logic (SSM + conv state save/restore with lazy allocation), not boilerplate, so choosing between them
+needs a line-by-line comparison of the two implementations. Removing one on a guess is how rollback silently stops
+restoring half the state.
+
+Verified after every edit: engine builds clean, parity byte-identical 4.793 / 5.500 / 5.062 e-06, argmax MATCH.
