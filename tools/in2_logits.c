@@ -54,6 +54,20 @@ int main(int argc, char **argv)
         memcpy(all + (size_t)i * (size_t)cfg.vocab_size, logits, (size_t)cfg.vocab_size * sizeof(float));
     }
 
+    /* Full-vector dump for zero-tolerance parity work: top-k printing cannot be compared against an oracle, because
+     * a log-softmax needs the whole row. Raw float32, positions contiguous, so the oracle side can do the rest. */
+    if (getenv("IN2_DUMP_LOGITS")) {
+        const char *dp = getenv("IN2_DUMP_LOGITS");
+        FILE *df = fopen(dp, "wb");
+        if (df) {
+            fwrite(all, sizeof(float), (size_t)n * (size_t)cfg.vocab_size, df);
+            fclose(df);
+            fprintf(stderr, "dumped %d x %d logits to %s\n", n, cfg.vocab_size, dp);
+        } else {
+            fprintf(stderr, "could not open %s for logits dump\n", dp);
+        }
+    }
+
     for (int p = 0; p < n; ++p) {
         const float *row = all + (size_t)p * (size_t)cfg.vocab_size;
         int *bi = calloc((size_t)k, sizeof(int));

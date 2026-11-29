@@ -88,6 +88,68 @@ static uint16_t f16_from_f32_bits(uint32_t b)
     return (uint16_t)(sign | ((uint32_t)(e + 15) << 10) | mm);
 }
 
+
+/* ---- f16 -> f64, integers only. This is the widening the float64 reference needs: every binary16 value is
+ * exactly representable in binary64, so the conversion must be exact and must not touch floating point.
+ *   normal    : f64_exp = exp + 1008 (exp - 15 + 1023)   f64_mant = mant << 42
+ *   subnormal : highest set bit p gives 1.f * 2^(p-24)   f64_exp = 999 + p   f64_mant = mant << (52 - p)
+ *   exp 31    : inf (mant 0) or NaN (payload << 42)
+ *   exp 0,mant 0 : signed zero
+ */
+static uint64_t f64_bits_from_f16(uint16_t v)
+{
+    const uint64_t sign = (uint64_t)(v >> 15) << 63;
+    const unsigned exp  = (v >> 10) & 0x1Fu;
+    const unsigned mant = v & 0x3FFu;
+
+    if (exp == 0) {
+        if (mant == 0) return sign;
+        unsigned p = 9;
+        while (!(mant & (1u << p))) --p;
+        const uint64_t fexp  = (uint64_t)(999 + (int)p);
+        const uint64_t fmant = ((uint64_t)mant << (52 - p)) & 0xFFFFFFFFFFFFFULL;
+        return sign | (fexp << 52) | fmant;
+    }
+    if (exp == 31)
+        return sign | 0x7FF0000000000000ULL | ((uint64_t)mant << 42);
+    return sign | (((uint64_t)exp + 1008ULL) << 52) | ((uint64_t)mant << 42);
+}
+
+/* ---- f64 -> f16, integers only, ties to even. Needed so the widening can be proved by round trip. ---- */
+static uint16_t f16_from_f64_bits(uint64_t b)
+{
+    const uint16_t sign = (uint16_t)((b >> 63) << 15);
+    const unsigned e64  = (unsigned)((b >> 52) & 0x7FFu);
+    const uint64_t m    = b & 0xFFFFFFFFFFFFFULL;
+
+    if (e64 == 0x7FFu) return (uint16_t)(sign | 0x7C00u | (m ? 0x200u : 0u));
+    const int e = (int)e64 - 1023;
+    if (e > 15)  return (uint16_t)(sign | 0x7C00u);
+    if (e < -24) return sign;
+
+    if (e < -14) {                                        /* subnormal: k = 28 - e bits fall off (43..52) */
+        const int k = 28 - e;
+        const uint64_t sig  = m | (1ULL << 52);
+        uint64_t mm = sig >> k;
+        const uint64_t rem  = sig & ((1ULL << k) - 1ULL);
+        const uint64_t half = 1ULL << (k - 1);
+        if (rem > half || (rem == half && (mm & 1u))) ++mm;
+        return (uint16_t)(sign | (uint16_t)mm);
+    }
+
+    uint64_t mm  = m >> 42;
+    const uint64_t rem  = m & ((1ULL << 42) - 1ULL);
+    const uint64_t half = 1ULL << 41;
+    if (rem > half || (rem == half && (mm & 1u))) {
+        if (++mm == 0x400u) {
+            mm = 0;
+            if (e + 1 > 15) return (uint16_t)(sign | 0x7C00u);
+            return (uint16_t)(sign | ((uint32_t)(e + 1 + 15) << 10));
+        }
+    }
+    return (uint16_t)(sign | ((uint32_t)(e + 15) << 10) | (uint16_t)mm);
+}
+
 /* Cross-check only. This function may use floating point; the integer path may not, and nothing but the
  * exhaustive test calls this. */
 static float f16_via_float(uint16_t v)
@@ -110,7 +172,8 @@ static void print_value(FILE *f, uint16_t v)
     if (isnan(x))      snprintf(buf, sizeof buf, "nan");
     else if (isinf(x)) snprintf(buf, sizeof buf, x < 0 ? "-inf" : "inf");
     else               snprintf(buf, sizeof buf, "%.9g", (double)x);
-    fprintf(f, "0x%04x %s\n", (unsigned)v, buf);
+    const uint64_t w = f64_bits_from_f16(v);
+    fprintf(f, "0x%04x %s f64 0x%016llx\n", (unsigned)v, buf, (unsigned long long)w);
 }
 
 static int selftest(void)
@@ -185,7 +248,26 @@ static int selftest(void)
             if (++fails > 20) return 1;
         }
     }
-    printf("f16_oracle selftest: %zu examples + 65536 exhaustive (decode vs float, round trip), %d failed\n",
+    /* EXHAUSTIVE WIDENING: integer f16->f64 must equal the exact double conversion, bit for bit, and
+     * f16_from_f64_bits(widen(h)) must give h back for every non-NaN pattern. */
+    {
+        int wfails = 0;
+        for (uint32_t v = 0; v <= 0xFFFFu; ++v) {
+            const uint16_t h = (uint16_t)v;
+            const uint64_t ib = f64_bits_from_f16(h);
+            uint64_t fb; { const double d = (double)f16_via_float(h); memcpy(&fb, &d, 8); }
+            const int is_nan = ((h >> 10) & 0x1F) == 0x1F && (h & 0x3FF) != 0;
+            if (is_nan) {
+                if (((ib >> 52) & 0x7FF) != 0x7FF || (ib & 0xFFFFFFFFFFFFFULL) == 0) ++wfails;
+                continue;
+            }
+            if (ib != fb) ++wfails;
+            else if (f16_from_f64_bits(ib) != h) ++wfails;
+        }
+        if (wfails) { printf("FAIL f16->f64 widening: %d patterns wrong\n", wfails); fails += wfails; }
+    }
+
+    printf("f16_oracle selftest: %zu examples + 65536 exhaustive (f32 decode, f64 widening, round trips), %d failed\n",
            sizeof cases / sizeof cases[0], fails);
     return fails ? 1 : 0;
 }
