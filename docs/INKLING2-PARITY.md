@@ -2073,3 +2073,29 @@ What this changes for the next attempt: there is no hidden remainder to hunt. Th
 and covers the path. To make it worth the summation-order change it needs the accuracy work instead of the speed work --
 i.e. keep the fusion but restore agreement, most likely by accumulating the 8-lane group in double (or by matching the
 dequantise-then-dot order exactly) so the fused path is both faster AND no worse on set2.
+
+## IQ3_XXS: three vector orderings, all worse on set2. The avenue is closed with a reason.
+
+Attempt 2 (group-wise reduce into double) degraded set2 to 6.185e-06. The hypothesis for attempt 3 was that the
+degradation was summation ORDER, fixable by folding db into each grid element before the multiply and using one lane
+accumulator for the whole row. Both variants of that idea were built and gated:
+
+    baseline (dequantise + in2_dot_f32_avx2):   set1 5.500e-06   set2 4.813e-06
+    attempt 2 (group reduce, double):           set1 5.481e-06   set2 6.185e-06
+    attempt 3a (row accumulator, FMA):          dot self-check rel 4.203e-06  -- worse than 2, abandoned before the gate
+    attempt 3b (row accumulator, mul+add):      set1 5.692e-06   set2 5.503e-06
+
+All three are within tolerance and argmax matched every time, so no gate ever failed. But every one of them moves set2
+AWAY from the oracle relative to the plain dequantise-then-dot path, and 3b -- which was built specifically to fix the
+order -- still lands 14% worse on set2 than doing nothing.
+
+That is the signal: the degradation is not a fixable rounding detail I can chase, it is that the reference kernel's lane
+structure is not the one I guessed. Matching it would mean reproducing in2_dot_f32_avx2's exact accumulation shape, and
+I do not know that shape -- I have been guessing at it through the error, which is the same mistake as guessing at which
+branch was live instead of reading it with TYSEEN.
+
+So the avenue is closed with a reason rather than left open with a hypothesis: IQ3_XXS stays on dequantise-then-AVX2-dot.
+It is correct at 4.813e-06, it is not the bottleneck (5.68% of a forward already at 5.5x), and every attempt to fuse it
+costs accuracy for a speed gain the benchmark could not even resolve. The technique (AVX2 grid expansion, sign-bit XOR)
+remains verified and documented for the day a kernel needs it where the reference order IS known -- i.e. a kernel we own
+end to end, not one that must agree with an existing summation.
