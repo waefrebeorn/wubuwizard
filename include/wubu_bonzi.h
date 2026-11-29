@@ -49,7 +49,7 @@ void wubu_bonzi_prosody(const wubu_bonzi_mood_t *m, float *pitch,
 
 /* JE06: empathy engine -- the empathetic response weight for a user
  * mood (sad users get more warmth). */
-float wubu_bonzi_empathy(float user_valence, float warmth);
+float wubu_bonzi_empathy_weight(float user_valence, float warmth);
 
 /* JE07/JE22: turn-timing -- the natural response latency (ticks) from
  * the arousal + the message length. */

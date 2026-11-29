@@ -13,7 +13,7 @@ int main(void) {
 
     /* X01 Top-K: gate [0.1,0.9,0.5,0.3], K=2 -> {1,2}. */
     float g[4] = {0.1f,0.9f,0.5f,0.3f};
-    int sel[4]; int K = wubu_topk_route(g, 4, 2, sel);
+    int sel[4]; int K = wubu_topk_route_sel(g, 4, 2, sel);
     CHECK(K==2 && sel[0]==1 && sel[1]==2, "Top-2 -> {1,2}");
 
     /* X02 Expert-Choice: 3 tokens, 2 experts, C=2 -> each expert picks 2 tokens.

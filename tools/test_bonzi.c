@@ -54,8 +54,8 @@ int main(void)
 
     /* JE06: empathy */
     {
-        float w_sad = wubu_bonzi_empathy(-1.0f, 1.0f);
-        float w_happy = wubu_bonzi_empathy(1.0f, 1.0f);
+        float w_sad = wubu_bonzi_empathy_weight(-1.0f, 1.0f);
+        float w_happy = wubu_bonzi_empathy_weight(1.0f, 1.0f);
         CHECK(w_sad > w_happy, "sadder user gets more warmth");
         NEAR(w_sad, 1.0f, 1e-5f);
         NEAR(w_happy, 0.5f, 1e-5f);

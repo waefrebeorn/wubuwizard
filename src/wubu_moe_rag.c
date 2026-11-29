@@ -32,7 +32,7 @@
 #include <math.h>
 
 /* X01 Top-K router. */
-int wubu_topk_route(const float *gate, int N, int K, int *sel) {
+int wubu_topk_route_sel(const float *gate, int N, int K, int *sel) {
     if (!gate || !sel || N <= 0 || K <= 0) return 0;
     if (K > N) K = N;
     /* partial selection sort by gate desc */

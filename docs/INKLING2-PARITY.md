@@ -2580,3 +2580,30 @@ needs a line-by-line comparison of the two implementations. Removing one on a gu
 restoring half the state.
 
 Verified after every edit: engine builds clean, parity byte-identical 4.793 / 5.500 / 5.062 e-06, argmax MATCH.
+
+## Duplicate resolution, pass 3: 25 -> 5 symbols
+
+Four more collisions, each decided from headers and bodies rather than filenames:
+
+  * wubu_bonzi_empathy -- two LIVE headers with different signatures: wubu_bonzi.h says float(user_valence, warmth),
+    wubu_bonzi2.h says int(mood, intensity, float *response_depth). Each is used by its own test. Renamed the older
+    weight-returning one to wubu_bonzi_empathy_weight (wubu_bonzi.c, wubu_bonzi.h, test_bonzi.c). wubu_bonzi2.c keeps
+    the name, since "empathy returning a status and a depth" is the API the newer module declares.
+  * wubu_mobius_gyrate -- identical signature in both files, so this was a true duplicate. wubu_mobius.c's version is
+    the documented optimisation (precomputes the dot products once and shares them across the mobius_add calls, noted as
+    ~3x faster than the naive 3-add form); wubu_mobius_new.c's computes an extra dxz that it does not use for this
+    function. Kept wubu_mobius.c (also the header's namesake), removed the 73-line copy from _new.
+  * wubu_topk_route -- two live forms: expert_choice.h void(scores, n_tokens, n_experts, k, assign, weights) and
+    moe_rag.h int(gate, N, K, sel). Both used by their own tests; renamed the rag one to wubu_topk_route_sel.
+  * wubu_ngram_cascade_* -- whole module duplicated. Measured the symbol sets: wubu_ngram_cascade.c exports the 4 ngram
+    functions, wubu_spec_cascade.c exports those SAME 4 plus 3 cascade_step functions, so the former is a strict subset.
+    No file includes wubu_ngram_cascade.h and that header does not exist. Deleted src/wubu_ngram_cascade.c outright
+    rather than skip-listing it -- a second copy of a module is the thing the covenant forbids, and a skip list entry
+    would just hide it.
+
+Link state: undefined 0, multiple definitions 25 -> 5.
+
+The five left need real decisions, not renames:
+  g4_gpu_init, g4_gpu_destroy        gpu_gemma4.cu vs gpu_gemma4_forward.cu (both live, complementary files)
+  wubu_model_checkpoint, _rollback   wubu_model.c vs wubu_model_ckpt.c (both real SSM/conv state logic)
+  wubu_mem_dedup                     wubu_agentic_mem.c vs wubu_hopfield3.c

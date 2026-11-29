@@ -5,7 +5,7 @@
 #define WUBU_MOE_RAG_H
 
 /* X01 Top-K router. */
-int wubu_topk_route(const float *gate, int N, int K, int *sel);
+int wubu_topk_route_sel(const float *gate, int N, int K, int *sel);
 /* X02 Expert-Choice. */
 int wubu_expert_choice(const float *score, int ntok, int N, int C, int *out, int *cnt);
 /* X03 shared-expert aggregation. */

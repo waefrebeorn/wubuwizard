@@ -56,7 +56,7 @@ void wubu_bonzi_prosody(const wubu_bonzi_mood_t *m, float *pitch,
     if (energy) *energy = 0.5f + 0.5f * m->arousal;
 }
 
-float wubu_bonzi_empathy(float user_valence, float warmth)
+float wubu_bonzi_empathy_weight(float user_valence, float warmth)
 {
     if (warmth < 0) warmth = 0;
     /* sadder user -> more warmth (inverse of the valence) */
