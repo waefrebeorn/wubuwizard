@@ -1797,3 +1797,25 @@ That is a different ceiling from the one I named, and it changes what the next s
 the remaining wins are in BYTES MOVED (smaller caches, keeping expert slabs resident, or the GPU's higher bandwidth),
 not in more threads, and not in further kernel vectorisation either -- which is consistent with every kernel that
 measured neutral after the first three.
+
+## Bandwidth hypothesis: tested with the wrong instrument, and that is the finding
+
+After "more threads is slower", the natural explanation was memory bandwidth. It was tested with page faults:
+
+    1 token:  0.46 s wall, RSS 1.28 GB, minor faults 35957, MAJOR FAULTS 0
+    3 tokens: 1.19 s wall, RSS 1.63 GB, minor faults 43420, MAJOR FAULTS 0
+
+Zero major faults means every weight page was already in the page cache and mapped by the time it was touched. Bytes read
+through an ESTABLISHED mapping do not produce faults at all -- they are plain memory accesses -- so this instrument
+cannot see the traffic the hypothesis is about. The ~7.5k extra minor faults for two extra tokens are anonymous pages
+(KV buffers, scratch), not weights.
+
+So the measurement is INCONCLUSIVE, not supportive. Recording it that way because the alternative -- quoting a small
+number of faults as evidence that bandwidth is not the limit -- would be using an instrument that cannot observe the
+thing it is being asked about. That is the same trap as IN2_STAGE counting elements in a branch the engine skips, and as
+the head print that never fired.
+
+What would settle it: a hardware counter (perf is unavailable here -- perf_event_paranoid) or a controlled experiment
+that changes ONLY bytes-per-MAC (the same model re-quantised to a smaller type would move bytes without moving MACs).
+Neither is available in this session, so the honest state is: more threads is slower (measured, repeatable) and the
+cause is not yet established.
