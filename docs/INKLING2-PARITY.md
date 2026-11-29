@@ -998,3 +998,19 @@ What this settles, and what it retires:
 
 Gate: test_own_model.sh step 8 runs this comparison on every invocation, and oracle_diff is C so the gate carries no
 torch or numpy dependency. 11 passed, 0 failed.
+
+## Parity is not sequence-specific: a second, unrelated token set agrees to 4.2e-6 as well
+
+    set 1  tokens 371,151451,149879   max|d| 4.200e-06 4.660e-06 4.811e-06   argmax MATCH x3
+    set 2  tokens 220,1000,50000      max|d| 3.226e-06 3.816e-06 4.167e-06   argmax MATCH x3
+
+Set 2 was chosen after the fact and untuned -- tokens 1377, 220, 220 with margins 0.80, 1.36, 0.11 -- and it agrees to
+the same order. Agreement on one sequence can be a coincidence of that sequence; on two independent sets, with the
+engine's own logits and the oracle's own log-probs, it is parity.
+
+Gate: step 8 now runs BOTH sets (12 passed, 0 failed). The fixtures are the oracle's output, recorded with provenance
+and a reproduce command in tests/fixtures/README.md.
+
+Where this leaves the engine, stated plainly: the exact lane is at the oracle's precision. The fast lane is 0.07 nats
+off and that is the Q8_K activation quantisation, now a measured number rather than a hypothesis, and the next real
+piece of work.
