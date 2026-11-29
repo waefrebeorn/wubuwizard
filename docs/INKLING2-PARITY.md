@@ -64,3 +64,35 @@ golden took the loser. A golden built on a near-tie is not a gate.
 Which seam first diverges, and whether disabling activation quantisation closes it. Do not treat "four
 positions agree" as parity, and do not treat "same top two tokens" as parity either: the order is the
 prediction.
+
+## The NaN in the recompute path: where the evidence points
+
+`IN2_NO_KV=1` (full recompute) dumped core on 4 of 6 runs before the router fix; the crash site was
+`in2_router` reading `idx[k]` that the selection loop never wrote, because a NaN made every
+`adj[e] > bestv` compare false (wubu_inkling2_fwd.c:1398). The uninitialized read is fixed; the NaN
+is not, and it silently changes the token stream when it appears (1 7 184 50 0 117 instead of
+1 7 184 50 117 212, 2 of 6 runs).
+
+valgrind 3.22 (`--track-origins=yes`, 1 thread, debug build) on that path:
+
+    106624 errors from 4 contexts, all "Invalid read of size 4"
+    at _mm256_cvtps_pd
+    by in2_matvec_avx2        wubu_inkling2_fwd.c:1199, :1200, :1201
+    by in2_matvec             :1239
+    by in2_matvec_nt_impl     :1105
+    by in2_matvec_nt          :1120
+    by in2_layer_sliding      :1776
+
+    Address 0x.. is  0 bytes after a block of size 12,288 alloc'd
+    Address 0x.. is 16 bytes after a block of size 12,288 alloc'd
+    Address 0x.. is 32 bytes before a block of size 12,288 in arena "client"
+    Address 0x.. is 16 bytes before a block of size 12,288 alloc'd
+
+12,288 bytes = 3,072 floats = qdim (24 heads x 128). The kernel's own bounds are correct
+(`i + 16 <= n_in`, `i + 4 <= n_in`, scalar tail), so a read both BEFORE and AFTER a correctly sized
+block is not a tail overrun: it is a length or pointer mismatch in what the caller passes at
+`in2_layer_sliding:1776`. That is where to look next, and it is the same class of defect as the parity
+divergence (a wrong pointer/stride produces wrong numbers quietly, then a token differs).
+
+Instruments added: `IN2_NANSCAN=1` prints the first layer and pass where the hidden state goes
+non-finite; the router reports a short selection under `IN2_DEBUG`.

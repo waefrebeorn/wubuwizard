@@ -213,6 +213,12 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
             FILE *_lf = fopen(_lp, "wb");                                              \
             if (_lf) { fwrite(h, sizeof(float), (size_t)ND, _lf); fclose(_lf); }        \
         }                                                                               \
+        if (rc == WUBU_INKLING2_OK && getenv("IN2_NANSCAN")) {                          \
+            long _bad = 0;                                                              \
+            for (long _i = 0; _i < (long)ND; ++_i) if (!isfinite(h[_i])) ++_bad;         \
+            if (_bad) fprintf(stderr, "NANSCAN layer %d pass %d: %ld of %ld non-finite\n", \
+                              (IL), in2_dump_pass, _bad, (long)ND);                     \
+        }                                                                               \
         if (rc == WUBU_INKLING2_OK && (IL) >= cfg->loop_core_start && (IL) < cfg->loop_core_end && \
             (((IL) - cfg->loop_core_start + 1) % blk_len) == 0 && n_src_next < 4) {      \
             memcpy(src_next + (size_t)n_src_next * n_tok * d, h,                        \
