@@ -2607,3 +2607,27 @@ The five left need real decisions, not renames:
   g4_gpu_init, g4_gpu_destroy        gpu_gemma4.cu vs gpu_gemma4_forward.cu (both live, complementary files)
   wubu_model_checkpoint, _rollback   wubu_model.c vs wubu_model_ckpt.c (both real SSM/conv state logic)
   wubu_mem_dedup                     wubu_agentic_mem.c vs wubu_hopfield3.c
+
+## The g4_gpu_init pair is a MERGE, not a deletion -- evidence for the next session
+
+Measured both bodies instead of picking one:
+
+    gpu_gemma4.cu         g4_gpu_init: 47 lines   (sets ctx->max_row_bytes; allocates the smaller buffer set)
+    gpu_gemma4_forward.cu g4_gpu_init: 94 lines   (allocates the full set: weight pool, KV cache, scratch, pinned staging)
+
+127 differing lines between them. So neither is expendable: the 94-line version does the allocation work the forward path
+needs, and the 47-line one is the only place that initialises max_row_bytes (the field referenced by the quantised-row
+code). The correct resolution is to keep gpu_gemma4_forward.cu's initialiser, carry the `max_row_bytes` assignment into it,
+and delete g4_gpu_init/g4_gpu_destroy from gpu_gemma4.cu -- verified by running the GPU path, not just by linking.
+
+That is exactly the kind of change that must not be done at the end of a long context: it touches GPU allocation for the
+forward path, and a wrong merge shows up as a crash or a silent VRAM leak at inference time, not at link time.
+
+Same standing for the other two, with what is already known:
+  wubu_model_checkpoint/_rollback  wubu_model.c differs from wubu_model_ckpt.c in that the former does lazy allocation of
+      ssm_states_saved on first call; the ckpt.c version must be compared against that before either is dropped.
+  wubu_mem_dedup                   wubu_agentic_mem.c vs wubu_hopfield3.c -- not yet compared.
+
+Handoff state: bench link has undefined=0 and 5 duplicate symbols left (g4_gpu_init, g4_gpu_destroy, wubu_mem_dedup,
+wubu_model_checkpoint, wubu_model_rollback); 561 C + 25 CUDA objects compile. The engine is unaffected and verified:
+parity 4.793 / 5.500 / 5.062 e-06, argmax MATCH.
