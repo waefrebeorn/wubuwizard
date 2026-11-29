@@ -2004,3 +2004,27 @@ and unproven code does not stay in the tree.
 
 Next, concretely: wire the fused kernel INSIDE in2_matvec_nt_impl's own row loop, where TYSEEN says type 18 actually
 arrives, and let its self-check run there before any timing claim.
+
+## IQ3_XXS fused: correct, and 10% SLOWER. Removed. The rule is that fusion must vectorise.
+
+The kernel was written, wired where TYSEEN said type 18 lives (in2_matvec_nt_impl, 2304 -> 3072), and it verified
+correctly against its own dequantiser: I3CHECK rel_max 2.833e-06 over 8 real rows. Then A/B on one build, five runs each:
+
+    scalar  (IN2_NO_I3KERN=1)   1175 / 1209 / 1255 ms   median 1209, spread 80
+    fused                       1291 / 1329 / 1342 ms   median 1329, spread 51
+
+120 ms slower, on a 5.7% share. That is not noise: the two medians differ by 10% while both spreads are 4-7%.
+
+The cause is not subtle once stated: my fused kernel was SCALAR, and the path it replaced was dequantise-to-float then
+in2_dot_f32_avx2. Fusion removed a 256-float write but also removed the vectorised reduction, and the vectorised
+reduction was worth more than the memory write. Removed, like Q5_K before it -- a correct kernel that is slower is a
+regression and does not earn its place.
+
+THE RULE, worth more than the kernel was: a fused dequant-and-dot kernel only pays if its inner loop is vectorised.
+Every fused kernel that measured a win here (IQ2_XS, IQ2_XXS, Q2_0 f32, Q8_0) has an AVX2 inner loop; the two that
+measured neutral-or-worse (Q5_K, IQ3_XXS) were the scalar ones. That is a clean split across six attempts and it should
+be the first question asked of any future kernel, not the last.
+
+So IQ3_XXS stays on dequant+AVX2. Making it pay means an AVX2 grid-expansion loop (grid values are int8, signs are bit
+masks -- both vectorise well), which is a larger job than a 5.7% share justifies today, and it is now a known piece of
+work rather than a guess.
