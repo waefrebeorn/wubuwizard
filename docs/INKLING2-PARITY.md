@@ -1632,3 +1632,22 @@ It now calls in2_dot_f32_avx2 -- the engine's single owner for f32 dot products 
 Kept because it deletes a duplicate implementation of a concern the tree already owns, not because it is faster. The
 2.27% profile share did not turn into wall time, which is the same lesson as the NVFP4 and Q6_K kernels: a share of
 sampled CPU time is not a share of the critical path.
+
+## Q4_K fused: attempted, self-check said 132% wrong, removed
+
+The self-check earned its keep again. A fused Q4_K dot was written -- 6.82% of the forward, value = d1*q - m1 with
+UNSIGNED nibbles and 6-bit scale/min pairs -- and the first run against its own dequantiser on real rows reported:
+
+    Q4KCHECK rows=8 rel_max=1.320e+00        <- 132% off, not a rounding difference
+
+So it was wrong, not marginal. The kernel and its wiring were removed rather than left behind a flag: a wrong kernel
+that is off by default is still a wrong kernel in the tree, and the next person to switch it on inherits the bug.
+
+Parity after the removal returned to the exact prior numbers (4.295e-06 / 5.516e-06 / 5.422e-06), which is how the
+revert was verified -- identical digits, not just "still under 1e-5".
+
+The mistake is worth naming: Q4_K packs 256 values per 144-byte superblock, but its 12 scale bytes encode 6-bit
+scale/min PAIRS through get_scale_min_k4, and each 64-value chunk draws scales is+0 and is+1 while the qs pointer
+advances by j/2. Getting the pair indexing right is not the same problem as getting the nibbles right, and the
+arbiter is the dequantiser, not the reading. A second attempt should start from in2_q4k_dot16 fed by a single chunk at
+a time and compared chunk-by-chunk, which is how the IQ4_XS shared-cursor bug was finally isolated.
