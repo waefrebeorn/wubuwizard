@@ -1661,7 +1661,10 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
     }
     for (int t = 0; t < n_tok; ++t)
         in2_l2_clip(q + (size_t)t * qdim, qcl, NH, HD, 22.6274166f);
-    if (il == 1 && getenv("IN2_DUMP_Q")) {
+    /* The layer used to be hardcoded to 1, which made the q seam unmeasurable at the one layer that matters:
+     * layer 0 is where the layer-wise comparison says the 1% gap is born. IN2_DUMP_QLAYER picks it; the
+     * default stays 1 so every recorded run keeps meaning what it meant. */
+    if (il == (getenv("IN2_DUMP_QLAYER") ? atoi(getenv("IN2_DUMP_QLAYER")) : 1) && getenv("IN2_DUMP_Q")) {
         FILE *qf = fopen(getenv("IN2_DUMP_Q"), "wb");
         if (qf) {
             fwrite(xn, sizeof(float), (size_t)n_tok * d, qf);        /* attn-normed input */

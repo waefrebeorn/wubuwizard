@@ -228,3 +228,28 @@ The relative difference is already ~1e-2 at LAYER 0 and stays flat. That is the 
 is not accumulated over 48 visits, it is born in the first layer and then carried. So the search space is one
 layer's arithmetic, not the loop structure, and the 0.2% at the q seam is an early, partially-cancelled view of
 the same 1% at the layer output.
+
+### Bisected into layer 0: the gap is in the first query projection
+
+With IN2_DUMP_QLAYER=0 (the dump used to be hardcoded to layer 1, which is exactly the layer that could not
+answer this question):
+
+    layer 0 q: max|d| 0.055356  mean 0.006905  rel 1.62e-2
+               norms 32.6142 (engine) / 32.6167 (reference)   -- 8e-5 relative
+
+The coordinates differ by 1.6% while the NORM matches to 8e-5. A scale error cannot do that; a wrong magnitude
+is a wrong norm. Preserved norm with differing coordinates is the signature of an orthogonal or per-coordinate
+modification, not of a scalar that is off.
+
+Both implementations apply the same shape of transform at this seam -- multiply by the learned attn_q_clip, then
+L2-clip per head (reference line 238: l2clip(q * attn_q_clip, c.qk_clip)) -- so the seam is comparable and the
+difference is arithmetic, not ordering.
+
+The one value that is asymmetric: the engine hardcodes the threshold as 22.6274166f (wubu_inkling2_fwd.c:1663
+for q, :1732 for k) while the reference reads c.qk_clip from the model's metadata. At the measured norms the
+clip is a no-op either way (per-head norms are ~6.6 against a 22.6 threshold), so the threshold is NOT the
+explanation -- but it should be read from the file regardless, and that is a one-line change to check before the
+next hypothesis.
+
+Next: compare the q_clip scale tensor (attn_q_clip.weight) row by row against the reference's copy, since a
+per-head scale that is right on average and wrong per head is precisely what produces this signature.
