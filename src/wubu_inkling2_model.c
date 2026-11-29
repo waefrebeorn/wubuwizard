@@ -547,10 +547,36 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
         }
     }
     if (!head_done) {
-        float *Wo = global_f32(ctx, "output.weight");
-        if (!Wo) { free(blocks); free(fin); free(fq); return WUBU_INKLING2_ERR_IO; }
-        in2_matvec(Wo, fin, d, cfg->vocab_size, logits_out);
-        free(Wo);
+        /* The default lane used to fall through to this: materialise the WHOLE unembed matrix, then one serial
+         * in2_matvec over 201024 rows. Measured 0.698 s of a 3.0 s token -- 23% of the step, on the serial tail,
+         * single-threaded. Read the rows straight out of the mapping and chunk the row space across threads instead:
+         * each row is an independent dot writing its own logit, so this is identity-safe and needs no materialisation.
+         * IN2_HEAD_SERIAL restores the old path for A/B. */
+        gguf_tensor_info *oinfo = NULL;
+        int done2 = 0;
+        if (!getenv("IN2_HEAD_SERIAL") && wubu_inkling2_global_tensor(ctx, "output.weight", &oinfo) == 1 && oinfo) {
+            wubu_in2_tensor_t ot;
+            memset(&ot, 0, sizeof ot);
+            ot.info = oinfo;
+            ot.file_offset = (int64_t)ctx->data_blob_offset + (int64_t)oinfo->data_offset;
+            const int CH = 8192;
+            int bad2 = 0;
+#ifdef _OPENMP
+            #pragma omp parallel for schedule(dynamic) num_threads(omp_get_max_threads())
+#endif
+            for (int r2 = 0; r2 < cfg->vocab_size; r2 += CH) {
+                const int n2 = (r2 + CH <= cfg->vocab_size) ? CH : (cfg->vocab_size - r2);
+                if (in2_matvec_quant(ctx, &ot, (int64_t)r2 * d, fin, n2, d, logits_out + r2) != WUBU_INKLING2_OK)
+                    bad2 = 1;
+            }
+            done2 = !bad2;
+        }
+        if (!done2) {
+            float *Wo = global_f32(ctx, "output.weight");
+            if (!Wo) { free(blocks); free(fin); free(fq); return WUBU_INKLING2_ERR_IO; }
+            in2_matvec(Wo, fin, d, cfg->vocab_size, logits_out);
+            free(Wo);
+        }
     }
     const double _fw2 = in2_wall_now();
     if (!_hp && getenv("IN2_TIMETY"))

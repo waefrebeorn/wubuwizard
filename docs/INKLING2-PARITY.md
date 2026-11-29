@@ -1459,3 +1459,27 @@ Recording that plainly because it is the useful part: the head's 0.7 s is real a
 explanations I could read off the source were wrong. Next instrument is not another guess at that block -- it is to
 find the head's actual call site by symbol (the stage timer that produces the 0.698 s must bracket it) and instrument
 THERE, then attack whatever it shows.
+
+## The head was the win: 3.01 s -> 2.33 s per token, 5.86 s -> 3.84 s for three
+
+The head's 0.698 s was real and the code path was one line below where I had been reading. The default lane skipped the
+kernel block entirely (I had gated it on IN2_FAST earlier this session) and fell through to:
+
+    float *Wo = global_f32(ctx, "output.weight");     // materialise the WHOLE unembed matrix
+    in2_matvec(Wo, fin, d, cfg->vocab_size, logits_out);  // one SERIAL dot over 201024 rows
+
+Serial, single-threaded, on the tail of the step where nothing overlaps it. Replaced with the mapping read directly and
+the row space chunked across threads -- each row is an independent dot writing its own logit, so it is identity-safe:
+
+    1 token:   3.01 s -> 2.32 / 2.34 s        -23%
+    3 tokens:  5.86 s -> 3.84 / 3.85 s        -34%
+    oracle:    4.268e-06 / 7.184e-06 / 5.847e-06   argmax MATCH x3
+    gate:      12 passed, 0 failed (set1 7.184e-06, set2 5.857e-06)
+
+IN2_HEAD_SERIAL restores the old path for A/B.
+
+Three earlier attempts on this same 0.7 s produced nothing because each assumed which code ran instead of reading what
+bracketed the timer: IN2_LOCK_HEAD (no effect), an F32 zero-copy branch (no effect, removed), and a HEADTYPE print that
+never fired. The print not firing was the answer all along -- it was in a block the default lane skips.
+
+Running total, measured end to end: 6.65 s -> 3.84 s for three tokens, with parity maintained throughout at ~5e-06.
