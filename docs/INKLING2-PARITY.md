@@ -1874,3 +1874,25 @@ story of this document is that dispatch and I/O beat arithmetic, and this is the
 
 Next instrument: bracket the serial regions themselves (routing, activation, accumulation, per-expert scale handling,
 the per-token loop) at one thread versus eight, so the 34% has a list of owners instead of a dimensionless number.
+
+## The serial fraction is NOT the MoE glue
+
+At one thread the in2_tk_* counters are exact -- they only race when regions run in parallel -- so a single-thread run
+gives a clean split of the MoE without writing a new instrument:
+
+    1 token, 1 thread, 48 moe layers:
+      gate_up = 392 ms      down = 163 ms      route = 0   zero = 0   act = 0   acc = 0 ms
+
+So the parts I had suspected of being the serial 34% -- routing, activation, accumulation, the zeroing and the
+per-expert scale handling -- cost nothing measurable. They are rounding error. The whole MoE is ~555 ms of a
+single-thread forward that is ~940 ms, i.e. 59%, and the other 41% is not MoE at all.
+
+That relocates the search: the serial 34% has to come from the attention block, the head, the norms, or the per-token
+loop -- and the honest note is that the previous paragraph's list of "candidates" was mostly wrong. Routing was the
+obvious suspect and it is free.
+
+What that changes: making the MoE more parallel cannot recover the 34%, because the MoE is already the parallel part.
+Either the attention block is serial (and it would then be the target), or the per-token loop is structured so that
+tokens cannot overlap. Both are one measurement away, and the instrument for it exists (in2_phase: mix/q/kv/rel+sgn/attn/
+gate+wo/resconv/moe) but its print block has never fired in this session -- that is the next thing to fix, because a
+timer whose output never appears is indistinguishable from no timer at all.
