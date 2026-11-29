@@ -1,5 +1,5 @@
 #!/bin/bash
-# build_gen_linux.sh -- the Linux lane of the Inkling-2 CPU engine runner.
+# build_gen_linux.sh -- the Linux lane of the Inkling-2 CPU engine.
 #
 # Why this exists: tools/build_gen_fast.sh is a Windows-targeted build. It compiles on Linux only by
 # accident, because the tree carries shims for the POSIX headers mingw lacks -- `-I include/win32` puts a
@@ -10,32 +10,41 @@
 # -include wubu_win.h, no include/win32, no wubu_win.c/wubu_spawn_win.c. The platform feature level is
 # declared here, once, rather than in any module -- the same rule the WuBuOS egojar applies to its shelf.
 #
-# usage: bash tools/build_gen_linux.sh [out]        (default out: gen_fast)
+# The source list lives here ONCE. gen_fast and in2_logits are two entry points over the same engine, so
+# the parity tool cannot drift from the runner it is meant to measure.
+#
+# usage: bash tools/build_gen_linux.sh [out]        (default out: gen_fast, builds both)
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
 OUT="${1:-${OUT:-gen_fast}}"
+LOGOUT="${LOGOUT:-in2_logits}"
 EXTRA="${EXTRA:-}"
 
-gcc -O3 -std=c11 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -fopenmp $EXTRA \
-  -I include -I llama \
-  -o "$OUT" \
-  tools/inkling_gen.c \
-  src/wubu_inkling2_meta.c \
-  src/wubu_inkling2_load.c \
-  src/wubu_inkling2_fwd.c \
-  src/wubu_inkling2_fullseq.c \
-  src/wubu_inkling2_model.c \
-  src/wubu_inkling2_kv.c \
-  src/wubu_kv_q8.c \
-  src/wubu_tqvec.c \
-  src/wubu_gguf_tokenizer.c \
-  src/wubu_tokenizer.c \
-  src/wubu_spawn.c \
-  src/gguf_reader.c \
-  src/wubu_dequant_fp4.c \
-  src/wubu_iq_c11.c \
-  src/wubu_act_quant.c \
-  -lm
+SRCS=(
+  src/wubu_inkling2_meta.c
+  src/wubu_inkling2_load.c
+  src/wubu_inkling2_fwd.c
+  src/wubu_inkling2_fullseq.c
+  src/wubu_inkling2_model.c
+  src/wubu_inkling2_kv.c
+  src/wubu_kv_q8.c
+  src/wubu_tqvec.c
+  src/wubu_gguf_tokenizer.c
+  src/wubu_tokenizer.c
+  src/wubu_spawn.c
+  src/gguf_reader.c
+  src/wubu_dequant_fp4.c
+  src/wubu_iq_c11.c
+  src/wubu_act_quant.c
+)
 
+CFLAGS_LANE="-O3 -std=c11 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -fopenmp $EXTRA -I include -I llama"
+
+gcc $CFLAGS_LANE -o "$OUT" tools/inkling_gen.c "${SRCS[@]}" -lm
 echo "built $OUT (linux lane)"
+
+# The parity tool: prints the engine's own top-k logits, so a token divergence can be told apart from a
+# near-tie instead of being argued about.
+gcc $CFLAGS_LANE -o "$LOGOUT" tools/in2_logits.c "${SRCS[@]}" -lm
+echo "built $LOGOUT (linux lane)"

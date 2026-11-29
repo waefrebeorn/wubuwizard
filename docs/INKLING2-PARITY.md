@@ -34,8 +34,20 @@ No arithmetic is changed. Every fold is a name or a count, and each is printed t
 Four consecutive generated positions agree. The fifth diverges (oracle `11`, engine `149884`). The golden's
 `149876` does not appear in the oracle at any position.
 
+## The fifth token, measured (`tools/in2_logits.c`)
+
+Not a near-tie, so not quantisation noise:
+
+    ref   (log-softmax) : token 11 -1.525957, token 149884 -1.685382   gap 0.159
+    engine (raw logits) : token 149884 25.095259, token 11 24.134733   gap 0.960, token 6 between them
+
+Both engines put the same two tokens on top; they disagree on the order and on the gap. The weights are
+identical -- both read the same IQ2 file, the oracle dequantising the same bytes to float64 -- so the
+difference is arithmetic inside the engine, after 48 visits. Activation quantisation is the first suspect
+(wubu_act_quant.c) and the seam dumps (IN2_DUMP_Q, IN2_DUMP_ATTN, ..) exist to localise it.
+
 ## Open
 
-The divergence at the fifth generated token is unexplained. IQ2_XXS is 2.31 bpw with mean relative error
-3.6e-3, so a near-tie in the logits can flip it; but that is a hypothesis until the logits at that position are
-compared (`--dump-dir` records every seam). Do not treat "four out of five" as parity.
+Which seam first diverges, and whether disabling activation quantisation closes it. Do not treat "four
+positions agree" as parity, and do not treat "same top two tokens" as parity either: the order is the
+prediction.
