@@ -2394,6 +2394,72 @@ float in2_dot_iq2_xxs_f32(const uint8_t *row, const float *x, int n_in)
     return (float)sum;
 }
 
+/* Fused Q4_K dot -- 6.82% of the forward at 28801 calls, previously decompressed to floats then dotted.
+ *
+ * Q4_K is UNSIGNED 4-bit with a per-half scale and min: value = d1*q - m1 (NOT q-8). 144-byte superblock: d, dmin,
+ * 12 scale bytes (6-bit pairs via get_scale_min_k4), 128 qs bytes = 256 values as low/high nibbles per 64-value chunk.
+ *
+ * The indexing that matters, and that a first attempt got wrong by 132%: the SCALE follows the nibble order -- every
+ * low nibble in a chunk uses (d1,m1), every high nibble uses (d2,m2) -- while the x WINDOW follows the 16-byte half
+ * of bq, and the high nibbles sit 32 positions after the low ones. The two axes cross. Verified chunk-by-chunk against
+ * dequantize_q4_K_row on a synthetic block: rel 1.98e-08 / 4.99e-09 / 1.66e-09 / 1.29e-08.
+ * IN2_NO_Q4K_FUSED restores the dequantise-then-dot path.
+ */
+__attribute__((target("avx2,fma")))
+static float in2_q4k_dot16(__m128i qb, const float *x, float d1, float m1)
+{
+    const __m256 a = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(qb));
+    const __m256 b = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(qb, 8)));
+    const __m256 dv = _mm256_set1_ps(d1), mv = _mm256_set1_ps(m1);
+    const __m256 v0 = _mm256_sub_ps(_mm256_mul_ps(a, dv), mv);
+    const __m256 v1 = _mm256_sub_ps(_mm256_mul_ps(b, dv), mv);
+    const __m256 q = _mm256_add_ps(_mm256_mul_ps(v0, _mm256_loadu_ps(x)),
+                                   _mm256_mul_ps(v1, _mm256_loadu_ps(x + 8)));
+    float lane[8];
+    _mm256_storeu_ps(lane, q);
+    double t = 0.0;
+    for (int i = 0; i < 8; ++i) t += (double)lane[i];
+    return (float)t;
+}
+
+__attribute__((target("avx2,fma")))
+static float in2_dot_q4k_blk(const uint8_t *block, const float *x)
+{
+    const float d = gguf_f16_to_f32(wubu_f16_from_bytes(block, 0));
+    const float dmin = gguf_f16_to_f32(wubu_f16_from_bytes(block + 2, 0));
+    const uint8_t *scales = block + 4;
+    const uint8_t *qs = block + 16;
+    const __m128i m4 = _mm_set1_epi8(0x0f);
+    double total = 0.0;
+    int is = 0;
+    for (int j = 0; j < QK_K; j += 64) {
+        uint8_t sc, m;
+        get_scale_min_k4(is + 0, scales, &sc, &m);
+        const float d1 = d * (float)sc, m1 = dmin * (float)m;
+        get_scale_min_k4(is + 1, scales, &sc, &m);
+        const float d2 = d * (float)sc, m2 = dmin * (float)m;
+        const uint8_t *bq = qs + j / 2;
+        for (int half = 0; half < 2; ++half) {
+            const __m128i raw = _mm_loadu_si128((const __m128i *)(const void *)(bq + half * 16));
+            const __m128i lo = _mm_and_si128(raw, m4);
+            const __m128i hi = _mm_and_si128(_mm_srli_epi16(raw, 4), m4);
+            total += (double)in2_q4k_dot16(lo, x + j + half * 16, d1, m1);
+            total += (double)in2_q4k_dot16(hi, x + j + 32 + half * 16, d2, m2);
+        }
+        is += 2;
+    }
+    return (float)total;
+}
+
+__attribute__((target("avx2,fma")))
+float in2_dot_q4k_f32(const uint8_t *row, const float *x, int n_in)
+{
+    const int nb = n_in / QK_K;
+    double sum = 0.0;
+    for (int b = 0; b < nb; ++b) sum += (double)in2_dot_q4k_blk(row + (size_t)b * Q4_K_BLOCK_SIZE, x + b * QK_K);
+    return (float)sum;
+}
+
 // ========== IQ2_XS Dequantization (2.125 bpw) ==========
 // block_iq2_xs: d(fp16,2) + qs[64] + qh[32] + scales[10] = 108 bytes per 256 elements
 // Reference: llama.cpp ggml-quants.c dequantize_row_iq2_xs()

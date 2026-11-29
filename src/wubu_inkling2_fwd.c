@@ -1424,6 +1424,49 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
             }
         }
     }
+    /* Q4_K (type 12): 6.82% of the forward, previously decompressed to floats. UNSIGNED nibbles with per-half scale
+     * and min (value = d1*q - m1, not q-8); scale follows nibble order, x window follows byte half. */
+    if (ty == 12 && (n_in % 256) == 0 && n_out > 0 && getenv("IN2_NO_Q4K_FUSED") == NULL) {
+        const int64_t rb12 = gguf_raw_size(12, n_in);
+        if (rb12 > 0) {
+            unsigned char *slab12 = (unsigned char *)malloc((size_t)rb12 * (size_t)n_out);
+            if (slab12) {
+                wubu_in2_tensor_t sh = *t;
+                const unsigned char *msrc = wubu_inkling2_map_ptr(ctx, &sh);
+                if (msrc || wubu_inkling2_read(ctx, &sh, slab12, rb12 * n_out) == WUBU_INKLING2_OK) {
+                    const unsigned char *src = msrc ? msrc : slab12;
+                    if (getenv("IN2_Q4KCHECK")) {
+                        static int done12;
+                        if (!done12) {
+                            done12 = 1;
+                            float *row = (float *)malloc((size_t)n_in * sizeof(float));
+                            float *xx  = (float *)malloc((size_t)n_in * sizeof(float));
+                            if (row && xx) {
+                                for (int i = 0; i < n_in; ++i) xx[i] = sinf((float)i * 0.01f);
+                                double worst = 0.0;
+                                for (int o = 0; o < 8 && o < n_out; ++o) {
+                                    dequantize_q4_K_row(src + (size_t)o * (size_t)rb12, row, n_in);
+                                    const double ref = in2_dot_f32_avx2(row, xx, n_in);
+                                    const double got = in2_dot_q4k_f32(src + (size_t)o * (size_t)rb12, xx, n_in);
+                                    const double rel = fabs(got - ref) / (fabs(ref) > 1e-9 ? fabs(ref) : 1.0);
+                                    if (rel > worst) worst = rel;
+                                }
+                                fprintf(stderr, "Q4KCHECK rows=8 rel_max=%.3e n_out=%d\n", worst, n_out);
+                                free(row); free(xx);
+                            }
+                        }
+                    }
+                    for (int i = 0; i < nt; ++i)
+                        for (int o = 0; o < n_out; ++o)
+                            Y[(size_t)i * (size_t)n_out + (size_t)o] =
+                                in2_dot_q4k_f32(src + (size_t)o * (size_t)rb12, X + (size_t)i * n_in, n_in);
+                    free(slab12);
+                    return WUBU_INKLING2_OK;
+                }
+                free(slab12);
+            }
+        }
+    }
     /* Q6_K (type 14): 0.248 G elements per token over 26 ATTENTION tensors, so it belongs on THIS dispatcher (the
      * first wiring went into in2_matvec_quant and the check printed nothing -- the attention types never go there).
      * Vectorises only because is = l/16 is constant across each 16-lane half. */

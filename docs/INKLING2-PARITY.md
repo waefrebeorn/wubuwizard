@@ -1651,3 +1651,30 @@ scale/min PAIRS through get_scale_min_k4, and each 64-value chunk draws scales i
 advances by j/2. Getting the pair indexing right is not the same problem as getting the nibbles right, and the
 arbiter is the dequantiser, not the reading. A second attempt should start from in2_q4k_dot16 fed by a single chunk at
 a time and compared chunk-by-chunk, which is how the IQ4_XS shared-cursor bug was finally isolated.
+
+## Q4_K fused, second attempt: correct this time, still no speed change
+
+The first attempt was rejected by its own self-check at rel 1.32. Instead of reading harder, the arithmetic was put in a
+tree-free probe that compared one block CHUNK BY CHUNK:
+
+    chunk j=  0  rel=1.385e-02      chunk j= 64  rel=3.563e-03
+    chunk j=128  rel=2.236e-03      chunk j=192  rel=1.225e-02
+
+Four chunks, four errors of the same size: a systematic cross, not one bad region. The cause, once the probe could be
+varied one axis at a time: Q4_K ties the SCALE to the nibble order -- every low nibble in a chunk uses (d1,m1), every
+high nibble (d2,m2) -- while the x WINDOW follows the 16-byte half of bq, with the high nibbles 32 positions after the
+low ones. Attaching the scale to the byte half instead is the natural-looking mistake, and it puts low nibbles on the
+high nibbles' scales.
+
+Fixed, the probe reads 1.98e-08 / 4.99e-09 / 1.66e-09 / 1.29e-08 per chunk, and in the engine:
+
+    Q4KCHECK rows=8 rel_max=1.799e-06        (was 1.320e+00)
+    oracle 4.793e-06 / 5.500e-06 / 5.062e-06, argmax MATCH x3, gate 12/12
+    wall 1.303 / 1.193 s against 1.156 s on the dequantise path -- NO speed change
+
+Kept for the same reason as NVFP4 and Q6_K: correct, parity-holding, and it removes a dequantise-then-dot step. Not kept
+for speed, because there is none: Q4_K is not on the critical path either.
+
+Three types now fused with no measured gain (NVFP4, Q6_K, Q4_K) against four that paid (IQ2_XXS, IQ2_XS, IQ2_S, plus the
+head and KV index fixes). The predictor that works is the profile, and it has been consistent: the top item is worth
+what it says, everything below ~7% is noise in wall time.
