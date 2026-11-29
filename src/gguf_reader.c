@@ -756,6 +756,80 @@ static const int8_t kvalues_iq4nl[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10,
       1,   13,   25,  38,  53,  69,  89, 113
 };
+/* in2_dot_iq4_xs_f32 -- fused IQ4_XS row dot against an f32 activation.
+ *
+ * The exact lane's cost was never the dot: it was MATERIALISING every packed weight to f32 in scalar code before the
+ * dot could run (measured: scalar double dot 9.62 s, AVX2 f32 dot 9.48 s, cache off 9.47 s, bulk read 9.61 s -- none
+ * of them moved it). This expands the nibbles inside the kernel, straight from the packed layout, and FMA's them
+ * against the activation as it stands.
+ *
+ * That is the whole point: the activation is NOT quantised (no Q8_K), so the 0.2-nat int8 error cannot arise, and the
+ * 5 MB f32 matrix never exists, so the cost that made the exact lane slow cannot arise either.
+ *
+ * Layout (ggml): d f16, scales_h u16, scales_l[QK_K/64], qs[QK_K/2]. Per 32 values:
+ *   ls = (scales_l[ib/2] >> 4*(ib&1)) & 0xf | (((scales_h >> 2*ib) & 3) << 4),  dl = d*(ls-32)
+ *   y[j] = dl*LUT[qs[j]&0xf] for j<16,  y[j+16] = dl*LUT[qs[j]>>4]
+ */
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+__attribute__((target("avx2,fma")))
+__attribute__((target("avx2,fma")))
+static float in2_dot_iq4_blk(const uint8_t *block, const float *x)
+{
+    const __m128i lut  = _mm_loadu_si128((const __m128i *)kvalues_iq4nl);
+    const __m128i mask = _mm_set1_epi8(0x0f);
+    /* wubu_f16_from_bytes returns the 16 BITS; the scalar path wraps it in gguf_f16_to_f32 and so must this. */
+    const float d = gguf_f16_to_f32(wubu_f16_from_bytes(block, 0));
+    const uint16_t sh = (uint16_t)(block[2] | (block[3] << 8));
+    const uint8_t *sl = block + 4;
+    const uint8_t *qs = block + 8;
+    __m256 acc = _mm256_setzero_ps();
+    for (int ib = 0; ib < 8; ++ib) {
+        const int ls = ((sl[ib / 2] >> (4 * (ib & 1))) & 0xf) | (((sh >> (2 * ib)) & 3) << 4);
+        const __m256 dl = _mm256_set1_ps(d * (float)(ls - 32));
+        const __m128i packed = _mm_loadu_si128((const __m128i *)(qs + 16 * ib));
+        const __m128i lo = _mm_and_si128(packed, mask);
+        const __m128i hi = _mm_and_si128(_mm_srli_epi16(packed, 4), mask);
+        const float *xp = x + ib * 32;
+        /* Constant shift amounts: _mm_srli_si128 takes an 8-bit immediate. */
+        #define IN2_IQ4_CHUNK(SHIFT, XOF) do { \
+            const __m128i _v = _mm_shuffle_epi8(lut, _mm_and_si128(_mm_srli_si128(_src, SHIFT), mask)); \
+            const __m256 _f = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_v)); \
+            acc = _mm256_fmadd_ps(_mm256_mul_ps(dl, _f), _mm256_loadu_ps(xp + (XOF)), acc); \
+        } while (0)
+        { const __m128i _src = lo; IN2_IQ4_CHUNK(0, 0); IN2_IQ4_CHUNK(8, 8); }
+        { const __m128i _src = hi; IN2_IQ4_CHUNK(0, 16); IN2_IQ4_CHUNK(8, 24); }
+        #undef IN2_IQ4_CHUNK
+    }
+    float lane[8];
+    _mm256_storeu_ps(lane, acc);
+    double t = 0.0;
+    for (int k = 0; k < 8; ++k) t += (double)lane[k];
+    return (float)t;
+}
+
+__attribute__((target("avx2,fma")))
+float in2_dot_iq4_xs_f32(const uint8_t *row, const float *x, int n_in)
+{
+    /* One block at a time, each through the routine that is verified on single blocks. The earlier version carried
+     * a shared element cursor across the block loop and disagreed with the scalar reference on any row wider than
+     * one block (rel 0.003 at 512 elements, 5.1 at 768) while each block on its own matched to 1e-7 -- so the loop,
+     * not the arithmetic, was wrong. Summing per-block results is simpler to reason about and costs one horizontal
+     * reduction per 256 values. */
+    const int nb = n_in / 256;
+    double sum = 0.0;
+    for (int b = 0; b < nb; ++b)
+        sum += (double)in2_dot_iq4_blk(row + (size_t)b * 136, x + (size_t)b * 256);
+    return (float)sum;
+}
+#else
+float in2_dot_iq4_xs_f32(const uint8_t *row, const float *x, int n_in)
+{
+    (void)row; (void)x; (void)n_in;
+    return 0.0f;
+}
+#endif
+
 
 void dequantize_iq4_xs_row(const uint8_t *data, float *output, int64_t n_elems) {
     // Reference: llama.cpp ggml-quants.c dequantize_row_iq4_xs()

@@ -1086,3 +1086,37 @@ is what makes the exact lane slow. IQ4_XS first: it is the 27 MB dense type and 
 
 The bulk read is kept even though it bought no measurable time: one read instead of 2304 per matvec is correct on its
 own terms, and the numbers above say plainly that it is not the lever.
+
+## A fused f32-activation kernel exists and is exact -- but IQ4_XS is only 2 tensors, and the error did not move
+
+Built in2_dot_iq4_xs_f32: expands IQ4_XS nibbles inside the kernel and FMA's them against the activation as it stands,
+so no Q8_K is involved and no f32 matrix is materialised. Verified three ways:
+
+    kernel vs scalar dequant+dot, single block         rel 1.4e-07
+    same, 512 / 768 / 2304 elements                    rel 1.6e-07 / 3.7e-07 / 4.9e-08
+    in-engine A/B on the engine's own bytes (I4CHECK)  d = 0
+
+Two bugs were found by that verification and neither would have been visible from the parity number alone:
+
+    1. wubu_f16_from_bytes returns the 16 BITS; assigning them straight to a float gave d as a denormal instead of
+       the block scale. The scalar path wraps it in gguf_f16_to_f32 and the kernel had not.
+    2. scales_h is PER BLOCK. Reading it once outside the block loop made every block use block 0's high scale bits.
+    3. and a third, in the loop, not the maths: a shared element cursor across blocks disagreed with the reference at
+       every width above one block (rel 0.003 at 512, 5.1 at 768) while each block alone matched to 1e-7. The kernel
+       now sums per-block results from the routine that is verified per block.
+
+Effect on parity: NONE. mean|d| 0.211 against 0.200 before, argmax still matching, 2.12 s either way. Which is the
+honest and useful part: the assumption behind the kernel -- that IQ4_XS's int8 activations were the 0.2 nats -- is
+false.
+
+Why: the model's type histogram, read from the file itself,
+
+    F32 518 | Q8_0 85 | Q6_K 26 | Q4_K 14 | Q5_K 16 | IQ2_XXS 7 | IQ2_XS 6 | IQ3_XXS 3 | IQ1_S 6
+    NVFP4 7 | Q2_0 17 | BF16 32 | IQ4_XS 2
+
+IQ4_XS is output.weight and token_embd.weight -- TWO tensors. The 27 MB attention matrices that dominate the fast lane
+are Q6_K/Q4_K/Q5_K, and 85 more are Q8_0. Fusing the rarest type could not move the number, and the measurement said so
+immediately.
+
+Next: the same fused form for Q6_K, Q4_K, Q5_K (the attention bulk) and Q8_0, in that order of weight of evidence --
+each one verified against its scalar dequantiser the way IQ4_XS now is, not against the end-to-end parity number.
