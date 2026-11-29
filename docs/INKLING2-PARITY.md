@@ -357,3 +357,22 @@ scale is doing most of the work, and the residual 0.055 (1.6% on values around 9
 Next and now unambiguous: print the per-head scale the engine actually applies and compare it with
 attn_q_clip.weight from the file. Two candidates -- a different tensor resolved into L->q_clip, or a wrong stride
 -- both of which leave xn, weights and clip logic innocent.
+
+### Verdict on the first projection: the ENGINE is the outlier, not the reference
+
+Every factor of q was checked against the file and found correct -- xn 3e-5, wq bit-identical, applied scale
+exactly attn_q_clip (max|ratio - qcl| = 0, and the transposed reading is wrong by mean 0.254, so the stride is
+right too). An independent float64 reconstruction of (W.xn)*qcl then settles the question:
+
+    engine vs mine : max|d| 0.055359  cos 0.99987604
+    engine vs ref  : max|d| 0.055356  cos 0.99987608
+    mine   vs ref  : max|d| 0.000014  cos 1.00000012
+
+My computation, built from the same file, matches the REFERENCE to 1.4e-5 and differs from the engine by 0.055.
+So the reference is reproducing the arithmetic and the engine is not, with identical inputs proven three ways.
+
+The defect is therefore in the engine's own Q6_K matvec, and 1.6% is two orders too large for f32 rounding
+(1e-7/product) or for f32-vs-f64 accumulation. That leaves an approximation rather than arithmetic: an activation
+squeezed to fewer bits before the dot product is the only mechanism in this codebase that produces errors of that
+size. IN2_NO_ACTQ covers the fast_ty==17 path only and type 14 is Q6_K, so the next question is whether a second
+activation-quantisation path exists for the IQ/QK families.
