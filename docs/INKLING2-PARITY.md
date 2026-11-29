@@ -807,3 +807,29 @@ the scan was reporting on an array nobody used, and the whole elimination chain 
 right addresses.
 
 That is the correct next step and it is cheap: one run, six addresses, no arithmetic.
+
+## YNAN: the first instrument that covers every branch -- and it changes the picture
+
+Q2CHECK sat on the row-kernel branch. This model's expert tensors resolve to ty=-1 (raw size unknown), so that branch
+is never taken and the check was silent BY ABSENCE, not by measurement -- the third time in this hunt that a clean
+scan turned out to be an un-executed or out-of-scope one.
+
+YNAN scans the callee's whole output at function exit, whichever path produced it:
+
+    YNAN t=blk.0.ffn_gate_up_exps.weight ty=-1 off=525533184 n_out=2304 n_in=2304 bad=2 first=2146 y0=nan
+
+Three things follow, and all of them contradict what the previous instruments implied:
+  1. ty=-1, so the row-kernel branch (Q2CHECK's home) is never used for these tensors;
+  2. bad is 1, 2, 6 out of 2304 -- a handful of ROWS, not a whole-buffer fill;
+  3. the bad indices cluster at the END of the row range (2146..2221 of 2304) at large offsets (525533184).
+
+A handful of rows at the top of the index range, at large element offsets, is the signature of an OFF-BY-N in the row
+addressing -- the last few rows reading past the region the dequantiser is allowed to touch -- rather than of a broken
+kernel. The dequantiser is not being given, or is not honouring, the row's real byte range for high o.
+
+That is where the endian question returns: a reversed or mis-scaled raw size makes the LAST rows of a tensor the ones
+that fall outside, which is why random-block kernel tests (tools/dot_test.c, 5.9e-08) could never see it.
+
+Next, and it is data-only: dequantise those exact rows with the existing dqtool and compare against the dequantiser's
+own output for the same offset. If the file blocks are clean and the decoded rows are NaN, the row range is wrong; if
+the file blocks themselves carry NaN scales, the quantiser that produced the file is indicted instead.

@@ -950,6 +950,16 @@ static int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int6
     free(actq);
     free(rawrow);
     free(row);
+    /* Covers EVERY branch. Q2CHECK sits on the row-kernel branch alone, so if the experts reach
+     * in2_dequant_slice instead, that check is silent by absence rather than by measurement -- the same trap as
+     * GYNAN sitting inside an if (okall) that never ran. This scan runs whichever path produced y. */
+    if (getenv("IN2_YNaN")) {
+        long b = 0; int first = -1;
+        for (int i = 0; i < n_out; ++i) if (!isfinite(y[i])) { if (first < 0) first = i; ++b; }
+        if (b) fprintf(stderr, "YNAN t=%s ty=%d off=%lld n_out=%d n_in=%d bad=%ld first=%d y0=%g\n",
+                       (t && t->info) ? t->info->name : "?", fast_ty, (long long)elem_off, n_out, n_in,
+                       b, first, (double)y[first < 0 ? 0 : first]);
+    }
     return WUBU_INKLING2_OK;
 }
 
@@ -2081,6 +2091,9 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
             }
             /* Which lane produced it: the file counts five MoE implementations in in2_moe_path[1..5], and the fused
              * one at :2656 DOES check its dequant return -- so a NaN with rc=0 means a different lane ran. */
+            /* Addresses too: a scan of a buffer the engine never wrote is indistinguishable from a clean buffer. */
+            if (bad || badexp || getenv("IN2_PTRID"))
+                fprintf(stderr, "MOENANPTR il=%d moein=%p moeout=%p\n", il, (void *)moein, (void *)moeout);
             if (bad || badexp) fprintf(stderr, "MOENAN il=%d rc=%d bad_out=%ld bad_in=%ld of %lld paths=%lld/%lld/%lld/%lld/%lld\n",
                                        il, rc, bad, badexp, (long long)n_tok * d,
                                        in2_moe_path[1], in2_moe_path[2], in2_moe_path[3],
@@ -2358,7 +2371,7 @@ static int in2_moe_batch(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wu
             for (int i = 0; i < nb; ++i)
                 memcpy(Xe + (size_t) i * d, x + (size_t) (t0 + bt[start[e] + i]) * d, sizeof(float) * (size_t) d);
             in2_ms_gath += in2_now() - _mt; _mt = in2_now();
-in2_moe_path[1]++;
+in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\n", il);
             if (in2_matvec_quant_nt(ctx, &L->gate_up, (int64_t) e * 2 * DFF * d, Xe, nb, 2 * DFF, d, Ge)
                 != WUBU_INKLING2_OK) {
                 bad = 1;
@@ -2470,6 +2483,11 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
     float *gs = in2_tensor_to_f32(ctx, &L->gate_up_scale, NULL);
     float *ds = in2_tensor_to_f32(ctx, &L->down_scale, NULL);
     if (!Wr) return WUBU_INKLING2_ERR_IO;
+    /* Pointer identity, not values. Every "finite" claim in this hunt has been about a name; these two prints say
+     * whether the name inside the lane is the same object the caller's instrument scanned. */
+    if (getenv("IN2_PTRID"))
+        fprintf(stderr, "PTRID il=%d x=%p out=%p Wr=%p gs=%p ds=%p\n",
+                il, (const void *)x, (void *)out, (const void *)Wr, (void *)gs, (void *)ds);
 
     /* gu/dn are ONLY used by the opt-in IN2_STAGE branch. Allocating them up front cost two mallocs and two frees
      * of 42 MB per layer visit (2*DFF*d + d*DFF floats) on the default fused path, where they are never touched -
@@ -2543,6 +2561,9 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
                 const void **srcs = (const void **) calloc((size_t) got, sizeof(void *));
                 unsigned char *scr = (unsigned char *) malloc(wb_b * (size_t) got);
                 float *gy = (float *) malloc((size_t) got * (size_t) (2 * DFF) * sizeof(float));
+                if (getenv("IN2_PTRID") && il == 0)
+                    fprintf(stderr, "LANE3 il=%d gy=%p out=%p w=%p ds=%p got=%d\n",
+                            il, (void *)gy, (void *)out, (void *)w, (void *)ds, got);
                 int okall = (srcs && scr && gy) ? 1 : 0;
                 for (int k = 0; okall && k < got; ++k) {
                     size_t wbk = 0;
@@ -2562,7 +2583,7 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
                             ids[k] = L->gate_up.file_offset + ((eo == 0) ? 0 : gguf_raw_size(ty_b, eo));
                         }
                         if (okall) {
-in2_moe_path[2]++;
+in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\n", il);
                             const int r1 = in2_gpu_moe_batch_res(ty_b, ids, srcs, got, wb_b, aq, ab, gy, d, 2 * DFF);
                             if (r1 != 0) okall = (in2_gpu_moe_batch(ty_b, srcs, got, wb_b, aq, ab, gy, d, 2 * DFF) == 0);
                         }
@@ -2635,7 +2656,7 @@ in2_moe_path[2]++;
                 float *ak = act + (size_t)k * DFF;
                 float *ok = eo + (size_t)k * d;
                 double _kt = in2_now();
-in2_moe_path[3]++;
+in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\n", il);
                 if (in2_matvec_quant(ctx, &L->gate_up, (int64_t)e * 2 * DFF * d,
                                      x + (size_t)t * d, 2 * DFF, d, gk) != WUBU_INKLING2_OK) { bad = 1; continue; }
                 in2_tk_gu += in2_now() - _kt; _kt = in2_now();
@@ -2670,7 +2691,7 @@ in2_moe_path[3]++;
              * the measurement beat the reasoning. */
             if (!getenv("IN2_STAGE")) {
                 const double _kt = in2_now();
-in2_moe_path[4]++;
+in2_moe_path[4]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=4 il=%d\n", il);
                 const int ra = in2_matvec_quant_mt(ctx, &L->gate_up, (int64_t)e * 2 * DFF * d,
                                                    x + (size_t)t * d, 2 * DFF, d, g);
                 if (ra != WUBU_INKLING2_OK) {
@@ -2694,7 +2715,7 @@ in2_moe_path[4]++;
                 dn = (float *)malloc((size_t)d * DFF * sizeof(float));
                 if (!gu || !dn) { rc = WUBU_INKLING2_ERR_IO; break; }
             }
-in2_moe_path[5]++;
+in2_moe_path[5]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=5 il=%d\n", il);
             const int r1 = in2_dequant_slice(ctx, &L->gate_up, (int64_t)e * 2 * DFF * d, (int64_t)2 * DFF * d, gu);
             const int r2 = in2_dequant_slice(ctx, &L->down,    (int64_t)e * d * DFF,    (int64_t)d * DFF,    dn);
             if (r1 != WUBU_INKLING2_OK || r2 != WUBU_INKLING2_OK) {
