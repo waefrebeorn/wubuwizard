@@ -1132,6 +1132,17 @@ int in2_matvec_nt(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                 in2_threads(), omp_in_parallel(), omp_get_max_threads(), n_out); } }
     const double _t0 = in2_now();
     const int rc = in2_matvec_nt_impl(ctx, t, X, nt, n_in, n_out, Y);
+    /* At the dispatcher, so EVERY lane is covered: borrow, kernel, GPU and float fallback. MVNAN only saw the
+     * fallback and DQNAN only saw materialised buffers, which is how a NaN in wrel survived both. */
+    if (getenv("IN2_NTMAN") && rc == WUBU_INKLING2_OK && Y) {
+        int64_t bad = 0, first = -1;
+        for (int64_t i = 0; i < (int64_t)nt * n_out; ++i)
+            if (!isfinite(Y[i])) { if (first < 0) first = i; ++bad; }
+        if (bad) fprintf(stderr, "NTMAN %-40s type=%d nt=%d n_in=%d n_out=%d bad=%lld first=%lld\n",
+                         (t && t->info && t->info->name) ? t->info->name : "?",
+                         (t && t->info) ? t->info->ggml_type : -1, nt, n_in, n_out,
+                         (long long)bad, (long long)first);
+    }
     const double _dt = in2_now() - _t0;
     in2_ent_sec[0] += _dt;
     in2_ent_calls[0]++;
@@ -1304,6 +1315,13 @@ void in2_shortconv(const float *x, int n_tok, int channels, const float *w, int 
  */
 void in2_l2_clip(float *x, const float *scale, int n_head, int dim, float threshold)
 {
+    /* Finite in, NaN out is impossible for this arithmetic unless the buffers or the bounds are wrong: record what
+     * the call actually receives (non-finite count BEFORE any work) and what it produces, so a dirty input names
+     * the caller and a dirty output names this walk. */
+    const int _trace = getenv("IN2_CLIPTRACE") != NULL;
+    long _bin = -1;
+    if (_trace) { _bin = 0; for (int i2 = 0; i2 < n_head * dim; ++i2) if (!isfinite(x[i2])) ++_bin; }
+
     for (int h = 0; h < n_head; ++h) {
         float *row = x + (size_t)h * dim;
         if (scale) for (int d = 0; d < dim; ++d) row[d] *= scale[(size_t)h * dim + d];
@@ -1313,6 +1331,13 @@ void in2_l2_clip(float *x, const float *scale, int n_head, int dim, float thresh
         float f = threshold / (norm + 1e-6f);
         if (f > 1.0f) f = 1.0f;
         for (int d = 0; d < dim; ++d) row[d] *= f;
+    }
+    if (_trace) {
+        long _bout = 0;
+        for (int i2 = 0; i2 < n_head * dim; ++i2) if (!isfinite(x[i2])) ++_bout;
+        fprintf(stderr, "CLIPTRACE nh=%d dim=%d thr=%g bad_in=%ld bad_out=%ld x0=%g s0=%g\n",
+                n_head, dim, (double)threshold, _bin, _bout, (double)x[0],
+                scale ? (double)scale[0] : 0.0);
     }
 }
 
@@ -1871,6 +1896,15 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
                     ++n_key;
                 }
                 in2_softmax_sink(logits, n_key, sink[(size_t)t * NH + hh], alpha);
+                /* Layer index in the tag this time: a scan that prints only failures cannot say where the first
+                 * one is, which is exactly how the previous NANSTEP line got misread as layer 0. */
+                if (getenv("IN2_ATTNTRACE")) {
+                    long bl = 0, ba = 0; float lmx = -1e30f;
+                    for (int j = 0; j < n_key; ++j) { if (!isfinite(logits[j])) ++bl; if (logits[j] > lmx) lmx = logits[j]; }
+                    for (int j = 0; j < n_key; ++j) if (!isfinite(alpha[j])) ++ba;
+                    if (bl || ba) fprintf(stderr, "ATTNTRACE il=%d t=%d h=%d n_key=%d bad_logits=%ld bad_alpha=%ld maxlogit=%g\n",
+                                          il, t, hh, n_key, bl, ba, (double)lmx);
+                }
                 float *o = attn_out + (size_t)t * qdim + hh * HD;
                 for (int j = 0; j < n_key; ++j) {
                     const float a = alpha[j];
@@ -1885,6 +1919,11 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
                     in2_attn_accum(o, vb, a, HD);
                 }
             }
+        }
+        if (getenv("IN2_ATTNTRACE")) {
+            long bad = 0;
+            for (int64_t i = 0; i < (int64_t)n_tok * qdim; ++i) if (!isfinite(attn_out[i])) ++bad;
+            if (bad) fprintf(stderr, "ATTNTRACE il=%d attn_out bad=%ld of %lld\n", il, bad, (long long)n_tok * qdim);
         }
     } else { rc = WUBU_INKLING2_ERR_IO; if (DBG) fprintf(stderr, "[L%d] step5 failed attn_out=%p alpha=%p logits=%p\n", il, (void*)attn_out, (void*)alpha, (void*)logits); }
     if (DBG) fprintf(stderr, "[L%d] step5 rc=%d\n", il, rc);

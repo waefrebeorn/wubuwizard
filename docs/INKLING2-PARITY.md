@@ -578,3 +578,26 @@ with layer 0's own projections and all three of its clips verified clean.
 
 Lesson recorded because it cost a turn: a scan that prints only failures cannot establish WHERE the first failure is
 unless it carries the position it is reporting on.
+
+## Layer 0's attention is clean; the NaN is in its post-attention half
+
+ATTNTRACE, now carrying the layer index:
+
+    ATTNTRACE il=1 t=0 h=0 n_key=1 bad_logits=1 bad_alpha=1 maxlogit=-1e+30
+    (975 lines, all il >= 1)
+
+The first bad attention logits are in layer 1, and no il=0 line exists at all. With MVNAN's first bad matvec also
+being blk.1.attn_q, both instruments agree: layer 0's OUTPUT is already NaN, while everything inside layer 0 up to
+attn_out is verified clean -- q/k/v/rel projections, all three clips, the softmax, and attn_out itself.
+
+So the NaN is produced in layer 0's post-attention half, in this order:
+  sigmoid(attn_gate(xn)) * attn_out  ->  attn_output projection  ->  residual  ->  ffn norm  ->  MoE  ->  conv  ->
+  loop control gates  ->  h
+
+MVNAN cannot see the MoE: its expert path goes through in2_dequant_slice, not through the fallback's in2_matvec, so
+the MoE has never been instrumented in this hunt. That is the largest uninstrumented block left, and the only one in
+layer 0 that slices quantised tensors by element offset.
+
+Next instrument: scan the MoE's output buffer and in2_dequant_slice's return code per expert in layer 0. An
+elem_off that is not a multiple of the type's block size returns ERR_SHAPE, and a caller that ignores it computes on
+an uninitialised buffer -- finite in, NaN out, first layer, no NaN in any file.
