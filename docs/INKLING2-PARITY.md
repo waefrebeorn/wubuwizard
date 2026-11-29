@@ -432,3 +432,23 @@ Two separate defects are now in view, and they explain different symptoms:
 
 The next test is exactly one comparison: run gguf_dequantize and dequantize_*_row on the SAME 256-element block and
 find the first element that differs. 69% zeros means it writes a fraction of what it should.
+
+## Un-retraction: the reader is fine; my tool was wrong
+
+The previous entry said the engine's reader returns garbage. That was my measurement tool, not the engine.
+
+The tool built a wubu_in2_tensor_t by hand and left `file_offset = 0`, while the loader computes
+`file_offset = base + ti->data_offset` (wubu_inkling2_load.c:34). So it dequantised bytes from the START OF THE
+FILE and called that a tensor. Rebuilt properly -- raw bytes through gguf_read_raw_tensor, then gguf_dequantize,
+which is exactly what wubu_inkling2_read_f32 does:
+
+    blk.0.attn_q.weight type 14, 7,077,888 elems
+    identical True   max|d| 0.0
+
+So both readers agree, and "the weights are bit-identical to the reference" stands. The rule this makes concrete:
+when a hand-built struct is passed to a function that expects a fully-populated one, a zero field is not a default,
+it is a wrong address -- and the resulting garbage looks exactly like a bug in the callee.
+
+What remains true and unexplained:
+- the 1.6% at layer-0 q, caused by Q8_K int8 activation quantisation in the kernel;
+- IN2_NOFAST's NaN logits, whose cause is NOT this reader.
