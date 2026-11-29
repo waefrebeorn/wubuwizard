@@ -2051,3 +2051,25 @@ the different summation order.
 
 The 9216-call puzzle from the previous entry is also moot for now: the fused path covered some rows but not all of
 type 18, so even the unresolved speed figure was only part of 5.7%.
+
+## CORRECTION: the fusion covered all 9216 rows. My "unchanged call count" was a stale gmon.out.
+
+The two profiles re-read cleanly, in one pass, with gmon.out removed before each run:
+
+    fused:     in2_dot_iq3_xxs_avx2      9216 calls  (1.20% of self time)
+               dequantize_iq3_xxs_row    ABSENT
+    control:   dequantize_iq3_xxs_row    9216 calls  (4.82% of self time)
+
+9216 replaced 9216. The fused branch covered EVERY type-18 row, not a third of them. My earlier claim -- "the call
+count is 9216 in both runs, so the path covers only some rows" -- was wrong, and the cause was procedural: I read a
+gmon.out that had been written by the preceding IN2_NO_I3KERN run, without clearing it. An instrument whose state was not
+reset is not evidence, which this document has now recorded in five different forms.
+
+So the corrected picture of the reverted kernel: it removed the whole 5.68% dequantise entry from the profile (4.82% ->
+1.20% of self time on that work) and it did so for all rows. The revert therefore stands on ONE ground only, and it is
+the right one: set2's agreement went 4.813e-06 -> 6.185e-06. Parity was spent for speed, and parity is the floor.
+
+What this changes for the next attempt: there is no hidden remainder to hunt. The AVX2 grid-expansion kernel is complete
+and covers the path. To make it worth the summation-order change it needs the accuracy work instead of the speed work --
+i.e. keep the fusion but restore agreement, most likely by accumulating the 8-lane group in double (or by matching the
+dequantise-then-dot order exactly) so the fused path is both faster AND no worse on set2.
