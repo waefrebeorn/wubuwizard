@@ -12,9 +12,9 @@ INC="$SRC_DIR/include"
 
 CC="gcc"
 NVCC="${NVCC:-/usr/local/cuda/bin/nvcc}"   # CUDA 13.5 system-wide; override with NVCC= for another toolkit
-CFLAGS="-O3 -march=native -Wall -Wextra -std=c11 -D_POSIX_C_SOURCE=200809L -I$INC"
+CFLAGS="-O3 -march=native -Wall -Wextra -std=c11 -D_POSIX_C_SOURCE=200809L -I$INC -I$SRC_DIR/llama"
 NVCC_FLAGS="-O3 -std=c++17 -I$INC -arch=native --ptxas-options=-v -DGPU_SUPPORT -DDEF_N_EXPERTS=256 -DDEF_N_ACTIVE_EXPTS=8 -DDEF_D_FF=512 -DDEF_SHARED_D_FF=512 -DDEF_D_MODEL=2048"
-LDFLAGS="-pthread -L/usr/local/cuda-13.1/lib64 -L/usr/lib/wsl/lib -lcublas -lcudart -lcuda -lcurand -lstdc++ -fopenmp"
+LDFLAGS="-pthread -L/usr/local/cuda/lib64 -L/usr/lib/wsl/lib -lcublas -lcudart -lcuda -lcurand -lstdc++ -fopenmp"
 LIBM="-lm -ldl"
 
 echo "Building 512k Comprehensive Benchmark..."
@@ -61,6 +61,32 @@ $CC $CFLAGS -c "$SRC/wubu_poincare_ssm_backward.c" -o "$BUILD_DIR/wubu_poincare_
 $CC $CFLAGS -c "$SRC/wubu_nested_ssm.c" -o "$BUILD_DIR/wubu_nested_ssm.o"
 $CC $CFLAGS -c "$SRC/wubu_nested_ssm_backward.c" -o "$BUILD_DIR/wubu_nested_ssm_backward.o"
 $CC $CFLAGS -c "$SRC/wubu_moe.c" -o "$BUILD_DIR/wubu_moe.o"
+
+# --- sources that define symbols the bench references (link failed without them) ---
+$CC $CFLAGS -c "$SRC/wubu_ops.c" -o "$BUILD_DIR/wubu_ops.o"
+$CC $CFLAGS -c "$SRC/wubu_dims.c" -o "$BUILD_DIR/wubu_dims.o"
+$CC $CFLAGS -c "$SRC/wubu_model_arch.c" -o "$BUILD_DIR/wubu_model_arch.o"
+$CC $CFLAGS -c "$SRC/wubu_dense_ffn.c" -o "$BUILD_DIR/wubu_dense_ffn.o"
+$CC $CFLAGS -c "$SRC/wubu_dequant_fp4.c" -o "$BUILD_DIR/wubu_dequant_fp4.o"
+$CC $CFLAGS -c "$SRC/wubu_gguf_tokenizer.c" -o "$BUILD_DIR/wubu_gguf_tokenizer.o"
+$CC $CFLAGS -c "$SRC/wubu_rotate.c" -o "$BUILD_DIR/wubu_rotate.o"
+$CC $CFLAGS -c "$SRC/wubu_spawn.c" -o "$BUILD_DIR/wubu_spawn.o"
+$CC $CFLAGS -c "$SRC/wubu_backend.c" -o "$BUILD_DIR/wubu_backend.o"
+$CC $CFLAGS -c "$SRC/wubu_backend_cuda.c" -o "$BUILD_DIR/wubu_backend_cuda.o"
+$CC $CFLAGS -c "$SRC/wubu_vecdot_iq.c" -o "$BUILD_DIR/wubu_vecdot_iq.o"
+$CC $CFLAGS -c "$SRC/wubu_vecdot_iq2xs.c" -o "$BUILD_DIR/wubu_vecdot_iq2xs.o"
+$CC $CFLAGS -c "$SRC/wubu_vecdot_iq4xs.c" -o "$BUILD_DIR/wubu_vecdot_iq4xs.o"
+$CC $CFLAGS -c "$SRC/wubu_vecdot_q3_k.c" -o "$BUILD_DIR/wubu_vecdot_q3_k.o"
+$CC $CFLAGS -c "$SRC/wubu_vecdot_q4_0.c" -o "$BUILD_DIR/wubu_vecdot_q4_0.o"
+$CC $CFLAGS -c "$SRC/wubu_inkling2_fwd.c" -o "$BUILD_DIR/wubu_inkling2_fwd.o"
+$CC $CFLAGS -c "$SRC/wubu_kernel_backends.c" -o "$BUILD_DIR/wubu_kernel_backends.o"
+$CC $CFLAGS -c "$SRC/wubu_inkling2_kv.c" -o "$BUILD_DIR/wubu_inkling2_kv.o"
+$CC $CFLAGS -c "$SRC/wubu_inkling2_load.c" -o "$BUILD_DIR/wubu_inkling2_load.o"
+$CC $CFLAGS -c "$SRC/wubu_iq_c11.c" -o "$BUILD_DIR/wubu_iq_c11.o"
+$CC $CFLAGS -c "$SRC/wubu_kv_q8.c" -o "$BUILD_DIR/wubu_kv_q8.o"
+$CC $CFLAGS -c "$SRC/wubu_act_quant.c" -o "$BUILD_DIR/wubu_act_quant.o"
+$CC $CFLAGS -c "$SRC/wubu_tqvec.c" -o "$BUILD_DIR/wubu_tqvec.o"
+$NVCC $NVCC_FLAGS -c "$SRC/wubu_dims_gpu.cu" -o "$BUILD_DIR/wubu_dims_gpu.o"
 # $CC $CFLAGS -c "$SRC/wubu_moe_hyperbolic.c" -o "$BUILD_DIR/wubu_moe_hyperbolic.o"
 # $CC $CFLAGS -c "$SRC/wubu_moe_hyperbolic_backward.c" -o "$BUILD_DIR/wubu_moe_hyperbolic_backward.o"
 # $CC $CFLAGS -c "$SRC/wubu_hyperbolic_output_proj.c" -o "$BUILD_DIR/wubu_hyperbolic_output_proj.o"
@@ -73,7 +99,7 @@ $CC $CFLAGS -c "$SRC/rsgd.c" -o "$BUILD_DIR/rsgd.o"
 $CC $CFLAGS -c "$SRC/quantized_matmul.c" -o "$BUILD_DIR/quantized_matmul.o"
 
 # Compile C files (including ones that need CUDA headers - compile with gcc + CUDA inc)
-#$CC $CFLAGS -I/usr/local/cuda-13.1/include -c "$SRC/kv_paged_attention.c" -o "$BUILD_DIR/kv_paged_attention.o"
+#$CC $CFLAGS -I/usr/local/cuda/include -c "$SRC/kv_paged_attention.c" -o "$BUILD_DIR/kv_paged_attention.o"
 
 # Compile CUDA files
 $NVCC $NVCC_FLAGS -c "$SRC/cuda_kernels.cu" -o "$BUILD_DIR/cuda_kernels.o"
@@ -92,12 +118,36 @@ $NVCC $NVCC_FLAGS -c "$SRC/gpu_gemma4_forward.cu" -o "$BUILD_DIR/gpu_gemma4_forw
 $NVCC $NVCC_FLAGS -c "$SRC/gpu_ssm_recurrence.cu" -o "$BUILD_DIR/gpu_ssm_recurrence.o"
 
 # Compile benchmark with gcc + CUDA includes
-$CC $CFLAGS -I/usr/local/cuda-13.1/include -c "$TOOLS_DIR/bench_512k_full.c" -o "$BUILD_DIR/bench_512k_full.o"
+$CC $CFLAGS -I/usr/local/cuda/include -c "$TOOLS_DIR/bench_512k_full.c" -o "$BUILD_DIR/bench_512k_full.o"
 
 # Link
 $CC -o "$BUILD_DIR/bench_512k_full" \
     "$BUILD_DIR/bench_512k_full.o" \
     "$BUILD_DIR/wubu_model.o" \
+    "$BUILD_DIR/wubu_ops.o" \
+    "$BUILD_DIR/wubu_dims.o" \
+    "$BUILD_DIR/wubu_model_arch.o" \
+    "$BUILD_DIR/wubu_dense_ffn.o" \
+    "$BUILD_DIR/wubu_dequant_fp4.o" \
+    "$BUILD_DIR/wubu_gguf_tokenizer.o" \
+    "$BUILD_DIR/wubu_rotate.o" \
+    "$BUILD_DIR/wubu_spawn.o" \
+    "$BUILD_DIR/wubu_backend.o" \
+    "$BUILD_DIR/wubu_backend_cuda.o" \
+    "$BUILD_DIR/wubu_vecdot_iq.o" \
+    "$BUILD_DIR/wubu_vecdot_iq2xs.o" \
+    "$BUILD_DIR/wubu_vecdot_iq4xs.o" \
+    "$BUILD_DIR/wubu_vecdot_q3_k.o" \
+    "$BUILD_DIR/wubu_vecdot_q4_0.o" \
+    "$BUILD_DIR/wubu_inkling2_fwd.o" \
+    "$BUILD_DIR/wubu_kernel_backends.o" \
+    "$BUILD_DIR/wubu_inkling2_kv.o" \
+    "$BUILD_DIR/wubu_inkling2_load.o" \
+    "$BUILD_DIR/wubu_iq_c11.o" \
+    "$BUILD_DIR/wubu_kv_q8.o" \
+    "$BUILD_DIR/wubu_act_quant.o" \
+    "$BUILD_DIR/wubu_tqvec.o" \
+    "$BUILD_DIR/wubu_dims_gpu.o" \
     "$BUILD_DIR/wubu_tokenizer.o" \
     "$BUILD_DIR/gguf_reader.o" \
     "$BUILD_DIR/gaad_nesting_llm.o" \

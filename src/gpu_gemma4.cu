@@ -100,14 +100,14 @@ void g4_gpu_sliding_attn(g4_gpu_ctx_t *ctx,
 {
     (void)d_k; (void)d_v; (void)h_kv_src;
     int kv_size = 0;
-    cudaMemcpyAsync(&kv_size, d_kv_size, sizeof(int), cudaMemcpyDeviceToHost, ctx->stream);
-    cudaStreamSynchronize(ctx->stream);
+    cudaMemcpyAsync(&kv_size, d_kv_size, sizeof(int), cudaMemcpyDeviceToHost, ctx->stream[0]);
+    cudaStreamSynchronize(ctx->stream[0]);
 
     dim3 grid((unsigned int)N_tokens, (unsigned int)n_heads);
     size_t shared_mem = (size_t)(window > 0 ? window : 1024) * sizeof(float);
     int threads = d_head < 128 ? d_head : 128;
 
-    sliding_attn_kernel<<<grid, threads, shared_mem, ctx->stream>>>(
+    sliding_attn_kernel<<<grid, threads, shared_mem, ctx->stream[0]>>>(
         d_q, d_k_cache, d_v_cache, d_out,
         N_tokens, n_heads, n_kv_heads, d_head,
         window, d_positions, kv_size);
@@ -190,7 +190,7 @@ void g4_gpu_full_attn(g4_gpu_ctx_t *ctx,
     dim3 grid((unsigned int)N_tokens, (unsigned int)n_heads);
     size_t shared_mem = (size_t)(current_size > 0 ? current_size : 1024) * sizeof(float);
     int threads = d_head < 128 ? d_head : 128;
-    full_attn_kernel<<<grid, threads, shared_mem, ctx->stream>>>(
+    full_attn_kernel<<<grid, threads, shared_mem, ctx->stream[0]>>>(
         d_q, d_k_cache, d_v_cache, d_out,
         N_tokens, n_heads, n_kv_heads, d_head,
         d_positions, current_size);
@@ -205,7 +205,7 @@ void g4_gpu_rms_norm(g4_gpu_ctx_t *ctx,
     // Extern declaration avoids duplicate definition
     extern __global__ void rms_norm_kernel(const float *, const float *, float *, int, int, float);
     int block = n < 256 ? n : 256;
-    rms_norm_kernel<<<N_tokens, block, 0, ctx->stream>>>(d_x, d_w, d_y, n, N_tokens, G4_RMS_EPS);
+    rms_norm_kernel<<<N_tokens, block, 0, ctx->stream[0]>>>(d_x, d_w, d_y, n, N_tokens, G4_RMS_EPS);
 }
 
 __global__ void gelu_kernel(float *x, int n) {
@@ -220,7 +220,7 @@ __global__ void gelu_kernel(float *x, int n) {
 void g4_gpu_gelu(g4_gpu_ctx_t *ctx, float *d_x, int n_elems) {
     int block = 256;
     int grid = (n_elems + block - 1) / block;
-    gelu_kernel<<<grid, block, 0, ctx->stream>>>(d_x, n_elems);
+    gelu_kernel<<<grid, block, 0, ctx->stream[0]>>>(d_x, n_elems);
 }
 
 __global__ void mul_kernel(const float *a, const float *b, float *c, int n) {
@@ -245,19 +245,19 @@ __global__ void softcap_kernel(float *x, int n, float cap) {
 
 void g4_gpu_mul(g4_gpu_ctx_t *ctx, const float *d_a, const float *d_b, float *d_c, int n_elems) {
     int block = 256, grid = (n_elems + block - 1) / block;
-    mul_kernel<<<grid, block, 0, ctx->stream>>>(d_a, d_b, d_c, n_elems);
+    mul_kernel<<<grid, block, 0, ctx->stream[0]>>>(d_a, d_b, d_c, n_elems);
 }
 void g4_gpu_add(g4_gpu_ctx_t *ctx, const float *d_a, const float *d_b, float *d_c, int n_elems) {
     int block = 256, grid = (n_elems + block - 1) / block;
-    add_kernel<<<grid, block, 0, ctx->stream>>>(d_a, d_b, d_c, n_elems);
+    add_kernel<<<grid, block, 0, ctx->stream[0]>>>(d_a, d_b, d_c, n_elems);
 }
 void g4_gpu_scale(g4_gpu_ctx_t *ctx, float *d_x, float s, int n_elems) {
     int block = 256, grid = (n_elems + block - 1) / block;
-    scale_kernel<<<grid, block, 0, ctx->stream>>>(d_x, s, n_elems);
+    scale_kernel<<<grid, block, 0, ctx->stream[0]>>>(d_x, s, n_elems);
 }
 void g4_gpu_softcap(g4_gpu_ctx_t *ctx, float *d_x, int n_elems, float cap) {
     int block = 256, grid = (n_elems + block - 1) / block;
-    softcap_kernel<<<grid, block, 0, ctx->stream>>>(d_x, n_elems, cap);
+    softcap_kernel<<<grid, block, 0, ctx->stream[0]>>>(d_x, n_elems, cap);
 }
 
 __global__ void rope_kernel(float *__restrict__ q, float *__restrict__ k, int N_tokens,
@@ -293,16 +293,16 @@ void g4_gpu_rope(g4_gpu_ctx_t *ctx,
 {
     float *d_freqs = NULL;
     if (is_full && h_rope_freqs) {
-        cudaMallocAsync(&d_freqs, (size_t)(d_head / 2) * sizeof(float), ctx->stream);
+        cudaMallocAsync(&d_freqs, (size_t)(d_head / 2) * sizeof(float), ctx->stream[0]);
         cudaMemcpyAsync(d_freqs, h_rope_freqs, (size_t)(d_head / 2) * sizeof(float),
-                       cudaMemcpyHostToDevice, ctx->stream);
+                       cudaMemcpyHostToDevice, ctx->stream[0]);
     }
     dim3 grid((unsigned int)N_tokens, (unsigned int)(q_stride / d_head));
     int block = d_head / 2;
     if (block > 128) block = 128;
-    rope_kernel<<<grid, block, 0, ctx->stream>>>(d_q, d_k, N_tokens, d_head, q_stride,
+    rope_kernel<<<grid, block, 0, ctx->stream[0]>>>(d_q, d_k, N_tokens, d_head, q_stride,
                                                   d_positions, n_rot, rope_base, d_freqs, is_full);
-    if (d_freqs) cudaFreeAsync(d_freqs, ctx->stream);
+    if (d_freqs) cudaFreeAsync(d_freqs, ctx->stream[0]);
 }
 
 /* ============= cuBLAS SGEMM ============= */
@@ -322,21 +322,21 @@ void g4_gpu_sgemm(g4_gpu_ctx_t *ctx, int M, int N, int K,
 /* ============= Memory ops ============= */
 
 void g4_gpu_h2d(g4_gpu_ctx_t *ctx, const void *host, void *dev, size_t bytes) {
-    cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, ctx->stream);
+    cudaMemcpyAsync(dev, host, bytes, cudaMemcpyHostToDevice, ctx->stream[0]);
 }
 
 void g4_gpu_d2h(g4_gpu_ctx_t *ctx, const void *dev, void *host, size_t bytes) {
-    cudaMemcpyAsync(host, dev, bytes, cudaMemcpyDeviceToHost, ctx->stream);
+    cudaMemcpyAsync(host, dev, bytes, cudaMemcpyDeviceToHost, ctx->stream[0]);
 }
 
 void g4_gpu_sync(g4_gpu_ctx_t *ctx) {
-    cudaStreamSynchronize(ctx->stream);
+    cudaStreamSynchronize(ctx->stream[0]);
 }
 
 float* g4_gpu_upload_norms(g4_gpu_ctx_t *ctx, const float *h_norms, int n) {
     float *d_norms = NULL;
-    cudaMallocAsync(&d_norms, (size_t)n * sizeof(float), ctx->stream);
-    cudaMemcpyAsync(d_norms, h_norms, (size_t)n * sizeof(float), cudaMemcpyHostToDevice, ctx->stream);
+    cudaMallocAsync(&d_norms, (size_t)n * sizeof(float), ctx->stream[0]);
+    cudaMemcpyAsync(d_norms, h_norms, (size_t)n * sizeof(float), cudaMemcpyHostToDevice, ctx->stream[0]);
     return d_norms;
 }
 
@@ -347,8 +347,8 @@ g4_gpu_ctx_t* g4_gpu_init(int max_tokens, int max_ctx, int n_layers) {
     if (!ctx) return NULL;
     cudaSetDevice(0);
     cublasCreate(&ctx->cublas);
-    cudaStreamCreate(&ctx->stream);
-    cublasSetStream(ctx->cublas, ctx->stream);
+    cudaStreamCreate(&ctx->stream[0]);
+    cublasSetStream(ctx->cublas, ctx->stream[0]);
     ctx->max_tokens = max_tokens;
     ctx->max_ctx = max_ctx;
     ctx->n_layers = n_layers;
@@ -360,31 +360,31 @@ g4_gpu_ctx_t* g4_gpu_init(int max_tokens, int max_ctx, int n_layers) {
     /* Scratch for Q4_K dequant: largest weight is Q proj of full layers [K=3072, N=8192] */
     size_t max_dequant = (size_t)G4_HIDDEN * G4_MAX_Q_DIM; /* 3072 * 8192 */
     size_t scratch_size = max_dequant;
-    cudaMallocAsync(&ctx->d_scratch, scratch_size * sizeof(float), ctx->stream);
-    cudaMallocAsync(&ctx->d_q, (size_t)tok * max_q_dim * sizeof(float), ctx->stream);
-    cudaMallocAsync(&ctx->d_k, (size_t)tok * max_kv_dim * sizeof(float), ctx->stream);
-    cudaMallocAsync(&ctx->d_v, (size_t)tok * max_kv_dim * sizeof(float), ctx->stream);
-    cudaMallocAsync(&ctx->d_attn_out, (size_t)tok * max_q_dim * sizeof(float), ctx->stream);
-    cudaMallocAsync(&ctx->d_ffn_gate, (size_t)tok * G4_FFN * sizeof(float), ctx->stream);
-    cudaMallocAsync(&ctx->d_ffn_up, (size_t)tok * G4_FFN * sizeof(float), ctx->stream);
-    cudaMallocAsync(&ctx->d_hidden, (size_t)tok * G4_HIDDEN * 2 * sizeof(float), ctx->stream);
-    cudaMallocAsync(&ctx->d_normed, (size_t)tok * G4_HIDDEN * sizeof(float), ctx->stream);
-    cudaMallocAsync(&ctx->d_logits, (size_t)tok * G4_VOCAB * sizeof(float), ctx->stream);
-    cudaMallocAsync(&ctx->d_row_buf, (size_t)(G4_HIDDEN > G4_FFN ? G4_HIDDEN : G4_FFN) * sizeof(float), ctx->stream);
+    cudaMallocAsync(&ctx->d_scratch, scratch_size * sizeof(float), ctx->stream[0]);
+    cudaMallocAsync(&ctx->d_q, (size_t)tok * max_q_dim * sizeof(float), ctx->stream[0]);
+    cudaMallocAsync(&ctx->d_k, (size_t)tok * max_kv_dim * sizeof(float), ctx->stream[0]);
+    cudaMallocAsync(&ctx->d_v, (size_t)tok * max_kv_dim * sizeof(float), ctx->stream[0]);
+    cudaMallocAsync(&ctx->d_attn_out, (size_t)tok * max_q_dim * sizeof(float), ctx->stream[0]);
+    cudaMallocAsync(&ctx->d_ffn_gate, (size_t)tok * G4_FFN * sizeof(float), ctx->stream[0]);
+    cudaMallocAsync(&ctx->d_ffn_up, (size_t)tok * G4_FFN * sizeof(float), ctx->stream[0]);
+    cudaMallocAsync(&ctx->d_hidden, (size_t)tok * G4_HIDDEN * 2 * sizeof(float), ctx->stream[0]);
+    cudaMallocAsync(&ctx->d_normed, (size_t)tok * G4_HIDDEN * sizeof(float), ctx->stream[0]);
+    cudaMallocAsync(&ctx->d_logits, (size_t)tok * G4_VOCAB * sizeof(float), ctx->stream[0]);
+    cudaMallocAsync(&ctx->d_row_buf, (size_t)(G4_HIDDEN > G4_FFN ? G4_HIDDEN : G4_FFN) * sizeof(float), ctx->stream[0]);
 
     /* KV cache: [n_layers, max_ctx, max_kv_dim] */
     size_t kv_elems = (size_t)n_layers * max_ctx * max_kv_dim;
-    cudaMallocAsync(&ctx->d_k_cache, kv_elems * sizeof(float), ctx->stream);
-    cudaMallocAsync(&ctx->d_v_cache, kv_elems * sizeof(float), ctx->stream);
-    cudaMallocAsync(&ctx->d_positions, (size_t)tok * sizeof(int), ctx->stream);
-    cudaMallocAsync(&ctx->d_kv_sizes, (size_t)n_layers * sizeof(int), ctx->stream);
-    cudaMemsetAsync(ctx->d_kv_sizes, 0, (size_t)n_layers * sizeof(int), ctx->stream);
-    cudaMemsetAsync(ctx->d_k_cache, 0, kv_elems * sizeof(float), ctx->stream);
-    cudaMemsetAsync(ctx->d_v_cache, 0, kv_elems * sizeof(float), ctx->stream);
+    cudaMallocAsync(&ctx->d_k_cache, kv_elems * sizeof(float), ctx->stream[0]);
+    cudaMallocAsync(&ctx->d_v_cache, kv_elems * sizeof(float), ctx->stream[0]);
+    cudaMallocAsync(&ctx->d_positions, (size_t)tok * sizeof(int), ctx->stream[0]);
+    cudaMallocAsync(&ctx->d_kv_sizes, (size_t)n_layers * sizeof(int), ctx->stream[0]);
+    cudaMemsetAsync(ctx->d_kv_sizes, 0, (size_t)n_layers * sizeof(int), ctx->stream[0]);
+    cudaMemsetAsync(ctx->d_k_cache, 0, kv_elems * sizeof(float), ctx->stream[0]);
+    cudaMemsetAsync(ctx->d_v_cache, 0, kv_elems * sizeof(float), ctx->stream[0]);
 
     ctx->max_row_bytes = (size_t)max_q_dim * 18 / 32 + 18;
     ctx->initialized = true;
-    cudaStreamSynchronize(ctx->stream);
+    cudaStreamSynchronize(ctx->stream[0]);
     printf("[G4_GPU] sm_89+sm_120, buffers: %.0f MB\n", 
            ((double)scratch_size + (double)tok * (max_q_dim * 2 + max_kv_dim * 2 + G4_FFN * 2 + G4_HIDDEN * 4 + G4_VOCAB) + (double)kv_elems * 2) * 4.0 / 1048576.0);
     return ctx;
@@ -393,8 +393,7 @@ g4_gpu_ctx_t* g4_gpu_init(int max_tokens, int max_ctx, int n_layers) {
 void g4_gpu_destroy(g4_gpu_ctx_t *ctx) {
     if (!ctx) return;
     if (ctx->initialized) {
-        cudaStreamSynchronize(ctx->stream);
-        if (ctx->d_qweight_row) cudaFree(ctx->d_qweight_row);
+        cudaStreamSynchronize(ctx->stream[0]);
         cudaFree(ctx->d_scratch);
         cudaFree(ctx->d_q);
         cudaFree(ctx->d_k);
@@ -410,7 +409,7 @@ void g4_gpu_destroy(g4_gpu_ctx_t *ctx) {
         cudaFree(ctx->d_v_cache);
         cudaFree(ctx->d_positions);
         cudaFree(ctx->d_kv_sizes);
-        cudaStreamDestroy(ctx->stream);
+        cudaStreamDestroy(ctx->stream[0]);
         cublasDestroy(ctx->cublas);
     }
     free(ctx);

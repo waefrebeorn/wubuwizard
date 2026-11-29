@@ -54,6 +54,7 @@ typedef struct {
 struct g4_gpu_ctx_t {
     cublasHandle_t cublas;
     cudaStream_t   stream[G4_GPU_N_STREAMS];  /* 0=compute, 1=upload, 2=prefetch */
+    size_t         max_row_bytes;             /* worst-case quantised row size (Q4_K pads to 18/32 + 18) */
     cudaEvent_t    upload_done[G4_GPU_N_BUFFERS];
     cudaEvent_t    prefetch_done[G4_GPU_N_BUFFERS];
 

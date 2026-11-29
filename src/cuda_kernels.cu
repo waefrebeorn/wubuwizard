@@ -1,4 +1,16 @@
 #include "cuda_kernels.h"
+
+/* SSM state dimension as a COMPILE-TIME constant for kernels.
+ *
+ * SSM_D_STATE is WUBU_DIMS.ssm_d_state -- a runtime value. Using it as a template argument
+ * (ssm_warp_scan_kernel<d/WARP_SIZE, d>) and as a __shared__ array size is illegal in device code at
+ * every CUDA version, which is why this file had never compiled. The kernels are specialised on the
+ * real dim (128 for Qwen3.5/3.6 and for this model); the runtime value is checked against it at the
+ * call site so a mismatch fails loudly instead of launching a kernel built for the wrong shape. */
+#ifndef WUBU_GPU_SSM_D_STATE
+#define WUBU_GPU_SSM_D_STATE 128
+#endif
+
 #include "wubu_ssm.h"
 #include "wubu_moe.h"
 #include "flash_attn_q4_0_opt.cuh"
@@ -684,7 +696,7 @@ void wubu_cuda_ssm_parallel_scan(int B, int T,
         return;
     }
 
-    const int d = SSM_D_STATE;
+    const int d = WUBU_GPU_SSM_D_STATE;
     const int warp_per_row = d / WARP_SIZE;
     const int n_blocks = B * SSM_V_HEADS;
 
@@ -694,7 +706,7 @@ void wubu_cuda_ssm_parallel_scan(int B, int T,
     // Shared memory: diff[d] only
     size_t shared_bytes = d * sizeof(float);
 
-    ssm_warp_scan_kernel<d / WARP_SIZE, d><<<n_blocks, block_size, shared_bytes, stream>>>(
+    ssm_warp_scan_kernel<WUBU_GPU_SSM_D_STATE / WARP_SIZE, WUBU_GPU_SSM_D_STATE><<<n_blocks, block_size, shared_bytes, stream>>>(
         d_q_norm, d_k_norm, d_v_conv, d_gate, d_beta,
         d_h_states, d_delta_out,
         B, T, SSM_K_HEADS, SSM_V_HEADS, d, SSM_V_HEADS / SSM_K_HEADS);
@@ -1428,10 +1440,10 @@ __global__ void poincare_recurrence_kernel(
     if (tid >= SSM_D_STATE) return;
     
     // Shared memory for per-row data (512 bytes per row)
-    __shared__ float sh_k[SSM_D_STATE];
-    __shared__ float sh_v[SSM_D_STATE];
-    __shared__ float sh_q[SSM_D_STATE];
-    __shared__ float sh_v_tan[SSM_D_STATE];
+    __shared__ float sh_k[WUBU_GPU_SSM_D_STATE];
+    __shared__ float sh_v[WUBU_GPU_SSM_D_STATE];
+    __shared__ float sh_q[WUBU_GPU_SSM_D_STATE];
+    __shared__ float sh_v_tan[WUBU_GPU_SSM_D_STATE];
     
     // Load K, V, Q from global
     sh_k[tid] = d_k_norm[(s * SSM_K_HEADS + kh) * SSM_D_STATE + tid];
@@ -1441,7 +1453,7 @@ __global__ void poincare_recurrence_kernel(
     
     // Pre-compute log_map(v) — same for all rows
     {
-        __shared__ float vn2[SSM_D_STATE];
+        __shared__ float vn2[WUBU_GPU_SSM_D_STATE];
         vn2[tid] = sh_v[tid] * sh_v[tid];
         __syncthreads();
         for (int s2 = blockDim.x / 2; s2 > 0; s2 >>= 1) {
@@ -1478,7 +1490,7 @@ __global__ void poincare_recurrence_kernel(
         
         // Step 9a: Möbius scalar decay
         float h_val = h_row[tid];
-        __shared__ float rn2[SSM_D_STATE];
+        __shared__ float rn2[WUBU_GPU_SSM_D_STATE];
         rn2[tid] = h_val * h_val;
         __syncthreads();
         for (int s2 = blockDim.x / 2; s2 > 0; s2 >>= 1) {
@@ -1508,7 +1520,7 @@ __global__ void poincare_recurrence_kernel(
             log_h = (float)(atanh((double)ratio) / (double)n_h) * h_val * R;
         }
         
-        __shared__ float hk_s[SSM_D_STATE];
+        __shared__ float hk_s[WUBU_GPU_SSM_D_STATE];
         hk_s[tid] = log_h * sh_k[tid];
         __syncthreads();
         for (int s2 = blockDim.x / 2; s2 > 0; s2 >>= 1) {
@@ -1523,7 +1535,7 @@ __global__ void poincare_recurrence_kernel(
         float upd_tan = sh_k[tid] * diff * bg;
         
         // Step 9e: exp_map(update)
-        __shared__ float un2[SSM_D_STATE];
+        __shared__ float un2[WUBU_GPU_SSM_D_STATE];
         un2[tid] = upd_tan * upd_tan;
         __syncthreads();
         for (int s2 = blockDim.x / 2; s2 > 0; s2 >>= 1) {
@@ -1542,7 +1554,7 @@ __global__ void poincare_recurrence_kernel(
         
         // Step 9f: Möbius add: h_row = h_row ⊕ upd_ball
         float n_h2 = rn2[0]; // already computed above
-        __shared__ float ub2_s[SSM_D_STATE];
+        __shared__ float ub2_s[WUBU_GPU_SSM_D_STATE];
         ub2_s[tid] = upd_ball * upd_ball;
         __syncthreads();
         for (int s2 = blockDim.x / 2; s2 > 0; s2 >>= 1) {
@@ -1552,7 +1564,7 @@ __global__ void poincare_recurrence_kernel(
         float n_ub2 = ub2_s[0];
         __syncthreads();
         
-        __shared__ float dot_s[SSM_D_STATE];
+        __shared__ float dot_s[WUBU_GPU_SSM_D_STATE];
         dot_s[tid] = h_val * upd_ball;
         __syncthreads();
         for (int s2 = blockDim.x / 2; s2 > 0; s2 >>= 1) {

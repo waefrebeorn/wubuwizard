@@ -2350,3 +2350,41 @@ regressions -- they are structural. Two classes:
 
 CPU side unaffected by all of the above: parity is byte-identical at 4.793 / 5.500 / 5.062 e-06 after the header changes,
 argmax matching, and the engine builds clean.
+
+## GPU lane part 2: every CUDA file compiles for sm_120; the link chain is the last mile
+
+Continuing from the CUDA 13.5 install. Fixing the SSM constant opened the whole GPU set:
+
+`cuda_kernels.cu` (2937 lines, 123 KB) -- **22 errors, exactly one root cause.** SSM_D_STATE is
+`WUBU_DIMS.ssm_d_state`, a RUNTIME value, and the file used it as (a) a template argument
+`ssm_warp_scan_kernel<d/WARP_SIZE, d>` and (b) ten `__shared__` array sizes. Both are illegal in device code at every
+CUDA version, so this file had never compiled. Fixed with `WUBU_GPU_SSM_D_STATE` (default 128, overridable): the kernels
+are specialised on the real dim and the existing runtime check still returns on mismatch, so a wrong shape fails loudly
+rather than launching a kernel built for something else. Result: compiles clean.
+
+`gpu_gemma4.cu` -- 45 errors, all one shape: `ctx->stream` decays to `cudaStream_t *` because the struct declares
+`stream[G4_GPU_N_STREAMS]` (3 streams: compute/upload/prefetch) but every call site passed it as a single stream. Made
+the compute stream explicit (`ctx->stream[0]`, 42 sites, documented). Two more: added the missing `max_row_bytes` field,
+and deleted a `cudaFree(ctx->d_qweight_row)` whose field exists nowhere and is never allocated (dead code, removed rather
+than declared).
+
+`gpu_gemma4_forward.cu` -- Windows-isms: `_fseeki64` and `__int64` are MSVC-only. Ported to `fseeko` / `off_t`. Clean.
+
+Then the build reached the LINK stage for the first time, and the failures are not code bugs: `build_bench.sh` compiles a
+hand-maintained list of sources, and that list is missing files whose symbols the bench references. Added, in dependency
+order as the linker revealed them: wubu_ops, wubu_dims, wubu_model_arch, wubu_dense_ffn, wubu_dequant_fp4,
+wubu_gguf_tokenizer, wubu_rotate, wubu_spawn, wubu_backend, wubu_backend_cuda, wubu_vecdot_iq{,_iq2xs,_iq4xs,_q3_k,_q4_0},
+wubu_inkling2_fwd, wubu_kernel_backends, wubu_inkling2_kv, wubu_dims_gpu.cu, wubu_inkling2_load,
+wubu_iq_c11, wubu_kv_q8, wubu_act_quant, wubu_tqvec. Also `-I$SRC_DIR/llama` for ggml-common.h and the hardcoded
+/usr/local/cuda-13.1 include replaced with /usr/local/cuda.
+
+That got the undefined-reference list from 41 down to a handful, each round revealing the next owner
+(wubu_tqvec_* -> wubu_tqvec.c, then wubu_inkling2_global_tensor -> wubu_inkling2_load.c ...). 
+
+**The correct fix, not another round of patching:** the bench should compile and link the whole `src/*.c` set plus the
+CUDA objects, instead of a hand-maintained list. A fixed list will always lag the tree -- that is exactly what happened
+here, and chasing it file by file is treating the symptom. Whoever finishes this should replace the list with a glob
+(skipping files that define their own main) and then run the bench.
+
+Status: all GPU translation units compile for sm_120 on CUDA 13.5; the bench binary does not yet link. Nothing here
+touches the CPU engine -- its parity is unchanged at 4.793 / 5.500 / 5.062 e-06.

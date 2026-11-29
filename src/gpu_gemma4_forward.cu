@@ -478,7 +478,7 @@ static int stream_weights_to_vram(g4_gpu_ctx_t *ctx, int buf_idx,
 
         if (nbytes <= (int)G4_GPU_RAW_BUF_SIZE) {
             /* Fits in single staging buffer */
-            if (_fseeki64(model->gguf_file, (__int64)file_offset, SEEK_SET) != 0) {
+            if (fseeko(model->gguf_file, (off_t)file_offset, SEEK_SET) != 0) {
                 fprintf(stderr, "[G4_GPU] fseek failed offset %lu\n", (unsigned long)file_offset);
                 return 0;
             }
@@ -492,7 +492,7 @@ static int stream_weights_to_vram(g4_gpu_ctx_t *ctx, int buf_idx,
             /* Large tensor (e.g. token_embd 540MB): chunk it */
             uint8_t *chunk = (uint8_t*)malloc((size_t)nbytes);
             if (!chunk) { fprintf(stderr, "[G4_GPU] malloc failed %d\n", nbytes); return 0; }
-            if (_fseeki64(model->gguf_file, (__int64)file_offset, SEEK_SET) != 0) {
+            if (fseeko(model->gguf_file, (off_t)file_offset, SEEK_SET) != 0) {
                 free(chunk); return 0;
             }
             size_t n_read = fread(chunk, 1, (size_t)nbytes, model->gguf_file);
@@ -727,7 +727,7 @@ static int ensure_weights_uploaded(g4_gpu_ctx_t *ctx, g4_model_t *model) {
             ? ((gguf_tensor_info *)model->token_embd.stream_info)->data_offset
             : (uint64_t)(model->token_embd.data - (const uint8_t *)model->data_blob);
         uint64_t file_offset = model->gguf_data_offset + tensor_off;
-        if (_fseeki64(model->gguf_file, (__int64)file_offset, SEEK_SET) != 0) return 0;
+        if (fseeko(model->gguf_file, (off_t)file_offset, SEEK_SET) != 0) return 0;
 
         const size_t CHUNK = 4 * 1024 * 1024;
         uint8_t *h_buf = (uint8_t*)malloc(CHUNK);
@@ -752,7 +752,7 @@ static int ensure_weights_uploaded(g4_gpu_ctx_t *ctx, g4_model_t *model) {
             ? ((gguf_tensor_info *)model->output.stream_info)->data_offset
             : (uint64_t)(model->output.data - (const uint8_t *)model->data_blob);
         uint64_t file_offset = model->gguf_data_offset + tensor_off;
-        if (_fseeki64(model->gguf_file, (__int64)file_offset, SEEK_SET) != 0) return 0;
+        if (fseeko(model->gguf_file, (off_t)file_offset, SEEK_SET) != 0) return 0;
         const size_t CHUNK2 = 4 * 1024 * 1024;
         uint8_t *h_buf2 = (uint8_t*)malloc(CHUNK2);
         size_t remaining = model->output.raw_bytes;
