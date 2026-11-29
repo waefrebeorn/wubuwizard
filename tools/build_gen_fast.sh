@@ -19,7 +19,7 @@ cd "$(dirname "$0")/.."
 # reps each, and token-for-token parity unchanged (34/34 on the three oracle prompts). -march=znver4 on top adds ~1%
 # and costs a portable binary, because the hot kernels are hand-written AVX2 selected by target("avx2,fma,f16c")
 # attributes and never see this flag; pass EXTRA="-march=znver4" to try it locally.
-gcc -O3 -std=c11 -fopenmp $EXTRA \
+gcc -O3 -std=c11 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -fopenmp $EXTRA \
   -I include -I include/win32 -I "$UP/ggml/src" -I "$UP/ggml/include" \
   -DWUBU_BUILD_WIN -include wubu_win.h \
   -o "$OUT" \

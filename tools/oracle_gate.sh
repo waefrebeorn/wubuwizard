@@ -17,16 +17,26 @@ cd "$(dirname "$0")/.." || exit 2
 GOLDEN="IDS: 371 151451 149879 149876 220 36838 182189 149933 220 50843 11 149984 149933 151534 149919"
 WANT_TOKENS=12   # n_gen; the IDS line holds 3 prompt + 12 generated = 15 tokens
 
-if [ "${1:-}" = "--rebuild" ] || [ ! -x ./gen_fast.exe ]; then
-    rm -f gen_fast.exe
-    if ! bash tools/build_gen_fast.sh > /tmp/oracle_build.log 2>&1; then
+# This tree was written on Windows; the Linux box needs its own lane because the win32 include dir
+# shadows glibc's sys/mman.h with a shim that defines none of PROT_READ/MAP_PRIVATE. Same sources,
+# same oracle, different platform declaration.
+BIN=./gen_fast.exe
+BUILDER=tools/build_gen_fast.sh
+if [ "$(uname -s)" = "Linux" ]; then
+    BIN=./gen_fast
+    BUILDER=tools/build_gen_linux.sh
+fi
+
+if [ "${1:-}" = "--rebuild" ] || [ ! -x "$BIN" ]; then
+    rm -f "$BIN"
+    if ! bash "$BUILDER" > /tmp/oracle_build.log 2>&1; then
         echo "GATE FAIL(2): build failed - see /tmp/oracle_build.log"
         grep -E " error" /tmp/oracle_build.log | head -5
         exit 2
     fi
 fi
 
-ids=$(./gen_fast.exe $WANT_TOKENS 371 151451 149879 2>/dev/null | grep '^IDS:')
+ids=$("$BIN" $WANT_TOKENS 371 151451 149879 2>/dev/null | grep '^IDS:')
 rc=$?
 
 # harness checks first: an empty or short line is NOT a pass, it is a broken run.

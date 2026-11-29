@@ -2,7 +2,7 @@ CC = gcc
 CXX = g++
 NVCC = /usr/local/cuda-13.3/bin/nvcc
 CUDA_HOME = /usr/local/cuda-13.3
-CFLAGS = -O3 -march=native -ffast-math -funroll-loops -ftree-vectorize -Wall -Wextra -Wno-unused-parameter -I include -I$(CUDA_HOME)/targets/x86_64-linux/include -fopenmp
+CFLAGS = -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -O3 -march=native -ffast-math -funroll-loops -ftree-vectorize -Wall -Wextra -Wno-unused-parameter -I include -I$(CUDA_HOME)/targets/x86_64-linux/include -fopenmp
 # Policy-only gates that must not use aligned AVX stack stores on MinGW.
 CFLAGS_NOAVX = $(filter-out -mavx2 -mfma -mavx -mf16c,$(CFLAGS))
 LDFLAGS = -lm -fopenmp
