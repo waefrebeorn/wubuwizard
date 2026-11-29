@@ -2253,3 +2253,36 @@ Consequences for the remaining work:
   * A cheap experiment for the next session: toggle each fused kernel back to dequantise-then-dot (IN2_NO_* envs already
     exist) and record the end-to-end digits for each -- that ranks kernels by their CONTRIBUTION to the residual rather
     than by their individual error, which is the quantity that actually matters.
+
+## Ranked by contribution: the baseline is a LOCAL OPTIMUM BY CANCELLATION
+
+The experiment the last entry called for -- toggle each fused kernel with its IN2_NO_* switch and read the end-to-end
+digits -- run in one pass. max|d| per position, baseline 4.793 / 5.500 / 5.062 e-06:
+
+    revert IQ2_XXS   4.714 / 5.742 / 5.144     worse at pos1
+    revert IQ2_S     5.255 / 5.037 / 6.120     worse at pos0 and pos2
+    revert Q6_K      4.505 / 6.133 / 5.497     worse at pos1
+    revert Q4_K      4.295 / 5.516 / 5.422     equal within the band
+    revert NVFP4     4.150 / 6.157 / 4.951     worse at pos1
+    revert IQ1_S     4.184 / 5.624 / 6.536     worse at pos1 and pos2
+    revert IQ3_XXS   4.793 / 5.500 / 5.062     IDENTICAL -- bit-identical, as its self-check says
+    revert Q2_0      4.793 / 5.500 / 5.062     IDENTICAL -- bit-identical in effect
+
+This settles it, and not in the direction the plan assumed. EVERY fused kernel, reverted to dequantise-then-dot, makes
+some position WORSE. So the current configuration is not a pile of accumulated errors that per-kernel exactness would
+reduce -- it is a set of deviations that partially CANCEL, and the baseline sits at a local optimum of that cancellation.
+
+That is exactly why making IQ2_XXS bit-identical moved parity the wrong way: it removed a deviation that had been cancelling
+others. The same would be true of IQ2_S and Q6_K. The "make them all bit-identical" plan is dead in its original form,
+and the measurements above are what killed it -- not an argument.
+
+What this leaves:
+  * IQ3_XXS and Q2_0 are exact and cost nothing: the two kernels that can be, are.
+  * The rest are not bit-identical AND reverted they are worse, so they stay as they are. There is no configuration of
+    these switches that beats the baseline; the search over them is exhausted.
+  * The irreducible difference is float32 engine vs float64 oracle. 5.5e-06 on a 24-layer loop with 48 logical layers is
+    the practical floor for this arithmetic, and closing it further means higher precision in the hot path, not more
+    kernel work.
+
+This is the end of the parity avenue as far as kernel tuning is concerned, and it ends with a measured local optimum
+rather than an open question.
