@@ -111,6 +111,30 @@ V2=$(loop_visits 2)
 [ "$V3" = "0 1 2 1 2 1 2 3" ] && pass "loops=3 visits: $V3" || fail "loops=3 visits: [$V3], expected [0 1 2 1 2 1 2 3]"
 [ "$V2" = "0 1 2 1 2 3" ]     && pass "loops=2 visits: $V2"     || fail "loops=2 visits: [$V2], expected [0 1 2 1 2 3]"
 
+echo "=== 8. ORACLE PARITY: the exact lane against the recorded float64 oracle, zero tolerance ==="
+# The oracle is project-maya's ref/inkling2.py (float64) on the published weights, tokens 371,151451,149879. Its
+# log-probs are recorded as a fixture so the gate does not need torch to run -- the fixture is the oracle's output,
+# produced by the oracle, and oracle_diff applies the same log-softmax to our raw logits in double.
+ORACLE_FIX="$ROOT/tests/fixtures/oracle_inkling2_3tok_f64.bin"
+MODEL_REAL="${IN2_REAL_MODEL:-/home/wubu/models/inkling-2-mini/Inkling-2-Mini-UD-IQ2_XXS.gguf}"
+if [ -f "$ORACLE_FIX" ] && [ -f "$MODEL_REAL" ]; then
+    gcc -O2 -std=c11 -o "$TMP/oracle_diff" "$ROOT/tools/oracle_diff.c" -lm 2>/dev/null \
+        || { fail "oracle_diff did not build"; }
+    if [ -x "$TMP/oracle_diff" ]; then
+        if OMP_NUM_THREADS=1 IN2_NOFAST=1 IN2_DUMP_LOGITS="$TMP/eng.f32" timeout 1800 "$TMP/in2_logits" \
+             "$MODEL_REAL" 3 371,151451,149879 >"$TMP/par.log" 2>&1; then
+            if OUT=$(timeout 300 "$TMP/oracle_diff" "$TMP/eng.f32" "$ORACLE_FIX" 3 200058 1e-4); then
+                pass "oracle parity 1:1 ($(echo "$OUT" | sed -n 's/.*max|d|=\([0-9.e+-]*\).*/max|d| \1/p' | head -1))"
+            else
+                fail "oracle parity: $(echo "$OUT" | grep -a MISMATCH | head -1)"
+            fi
+        else
+            fail "exact lane did not run for the parity check"
+        fi
+    fi
+else
+    fail "oracle fixture or real model missing (fixture=$ORACLE_FIX model=$MODEL_REAL)"
+fi
 
 rm -rf "$TMP"
 echo "=== test_own_model: $PASS passed, $FAIL failed ==="

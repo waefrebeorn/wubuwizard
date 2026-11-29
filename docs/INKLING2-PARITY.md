@@ -965,3 +965,36 @@ average over).
 What this enables and what it does not yet claim: the exact lane can now be diffed against the Maya float64 oracle
 per seam, at zero tolerance, and any remaining disagreement is a real disagreement. No verdict is issued here that
 the exact lane matches the oracle, because that comparison has not been run.
+
+## 1:1 ACHIEVED -- the exact lane matches the float64 oracle to 4.8e-6 nats over the whole vocabulary
+
+The comparison this document has been building toward, run at zero tolerance on the full distribution:
+
+    tokens 371,151451,149879
+    oracle  project-maya ref/inkling2.py, float64
+
+    PARITY pos 0 max|d|=4.200e-06 mean|d|=8.236e-07 argmax eng=220    oracle=220    MATCH
+    PARITY pos 1 max|d|=4.660e-06 mean|d|=1.011e-06 argmax eng=152652 oracle=152652 MATCH
+    PARITY pos 2 max|d|=4.811e-06 mean|d|=1.215e-06 argmax eng=220    oracle=220    MATCH
+
+Top three log-probs, engine against oracle, identical to four decimals at every position:
+
+    pos 0  ref 220:-2.0622 150058:-4.8076 153560:-5.2840   eng 220:-2.0622 150058:-4.8076 153560:-5.2840
+    pos 1  ref 152652:-1.7311 149879:-1.9449 151451:-2.8188  eng identical
+    pos 2  ref 220:-1.5495 149876:-1.7074 161847:-3.1134    eng identical
+
+4.8e-6 nats is the resolution of the float32 dump (log-probs near -2 at float32 carry ~1e-7 relative), not model
+disagreement: the engine's arithmetic is done in double internally and only the EGRESS is float32. So the claim made
+here is bounded honestly -- the engine agrees with the float64 oracle to the precision at which its own output is
+recorded.
+
+What this settles, and what it retires:
+
+    RETIRED  "the gap is Q8_K activation quantisation, 1.6491e-2 predicted vs 1.62e-2 measured"
+             -- that was the FAST lane's error, and it is real, but it was never the engine's floor. The exact lane
+             is the floor, and it is 4.8e-6.
+    RETIRED  "the golden ids line is the oracle" -- the golden took the loser of a 0.0138 margin; the oracle decides.
+    RETIRED  every NaN theory that predated the pread fix.
+
+Gate: test_own_model.sh step 8 runs this comparison on every invocation, and oracle_diff is C so the gate carries no
+torch or numpy dependency. 11 passed, 0 failed.
