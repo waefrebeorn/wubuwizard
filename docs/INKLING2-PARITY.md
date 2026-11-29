@@ -1617,3 +1617,18 @@ What remains is different in kind from what came before: no single function owns
 already at 0.26 ns/element, which is close to what this arithmetic costs. The one coherent block left is the scalar
 K-quant dequantisers -- Q4_K 6.82%, IQ3_XXS 6.82%, Q5_K 5.68%, together ~19% -- and in2_router at 0.42 ms per call for
 48 calls is worth a look precisely because that cost per call is not explained by 128 experts.
+
+## in2_router: one owner for the f32 dot, no measurable speed change
+
+The router did 128 x 2304 MACs per call in a SCALAR DOUBLE accumulator, plus three allocations per call, for 48 calls.
+gprof made it look worth 2.27% of the forward at 0.42 ms per call.
+
+It now calls in2_dot_f32_avx2 -- the engine's single owner for f32 dot products -- instead of carrying its own loop.
+
+    parity: 4.295e-06 / 5.516e-06 / 5.422e-06, argmax MATCH x3
+    gate: 12 passed, 0 failed
+    wall: 1.203 / 1.194 / 1.164 s for three tokens, against 1.198 / 1.327 s before -- NO measurable change
+
+Kept because it deletes a duplicate implementation of a concern the tree already owns, not because it is faster. The
+2.27% profile share did not turn into wall time, which is the same lesson as the NVFP4 and Q6_K kernels: a share of
+sampled CPU time is not a share of the critical path.
