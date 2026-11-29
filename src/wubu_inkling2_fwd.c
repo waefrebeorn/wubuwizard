@@ -902,7 +902,10 @@ static int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int6
     /* int8 activation for the IQ2_XS vector path: quantised ONCE here and reused by every row of the expert, which
      * is the amortisation that makes the kernel pay. Only when the type and the ISA both allow it. */
     in2_act_q8 *actq = NULL;
-    if (fast_ty == 17 && (n_in % 32) == 0 && __builtin_cpu_supports("avx2")) {
+    /* IN2_NO_ACTQ separates the two approximations this kernel makes: the IQ2 weights stay dequantised exactly as
+     * before, but the activation is NOT squeezed to int8 per 32-block. That is the one-variable test of whether
+     * the parity gap is our own quantisation or a real disagreement with the reference. */
+    if (fast_ty == 17 && (n_in % 32) == 0 && __builtin_cpu_supports("avx2") && getenv("IN2_NO_ACTQ") == NULL) {
         actq = (in2_act_q8 *)malloc(((size_t)n_in / 32) * sizeof(in2_act_q8));
         if (actq) in2_act_quantise(x, n_in / 32, actq);
     }

@@ -140,3 +140,24 @@ about a fixed reduction order, so the parity comparison is pinned to one thread.
 rounding a defect, which is the same mistake as the ids-only oracle in reverse.
 
 Gate now: 10 passed, 0 failed.
+
+## Three hypotheses measured, all three killed
+
+After the relative-width fix the real model is bit-identical to before (pos 0-2 logits unchanged to 4 decimals),
+so nothing in the parity table moved. That means the pos-1 divergence has a different cause, and the obvious
+candidates have now been tested rather than reasoned about:
+
+1. **Activation quantisation.** The kernel squeezes activations to int8 per 32-block when `fast_ty == 17`
+   (wubu_inkling2_fwd.c:905). New switch `IN2_NO_ACTQ=1` disables only that, leaving the IQ2 dequant exact.
+   Result: **bit-identical logits**. The branch does not fire on this model, so our own quantisation is not the
+   gap.
+2. **A broken slow path.** `IN2_NOFAST=1` does not produce different numbers, it produces **nothing**: every
+   logit is the -1e30 sentinel and the margin is 0. The unquantised path is non-functional, so the fast path is
+   the only working one -- worth knowing before anyone treats it as a fallback.
+3. **One bad head or one bad route.** The q seam differs by max 0.02-0.08 across ALL 24 heads (norm ~44, so
+   ~0.2% uniformly, head 10 worst at 0.080). Uniform across heads is not routing and not a single head's
+   weights; f32 rounding is 1e-7 relative and IQ2 dequant is exact, so 0.2% is a *different computation*.
+
+Next suspects, in order: the rmsnorm epsilon the engine uses versus the reference, and whether the relative
+projection is applied before or after the normalisation at the q seam. Both are cheap to read off the two
+implementations and neither needs a run of the 8.5 GB file.
