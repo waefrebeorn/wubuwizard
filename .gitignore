@@ -210,3 +210,4 @@ wubu_qwen35_probe
 
 # Build artifacts of the Linux lane (tools/build_gen_linux.sh)
 gen_fast
+f16_oracle_test

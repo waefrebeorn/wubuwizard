@@ -817,7 +817,7 @@ test_iq2_xxs_dot: tools/test_iq2_xxs_dot.c src/gguf_reader.o src/dequant_iq2_xxs
 test_own_model:
 	@bash tests/test_own_model.sh
 
-test: test_ssm test_own_model
+test: test_ssm test_own_model test_f16_oracle
 	./test_ssm
 
 test_nested_ssm_run: test_nested_ssm
@@ -1426,3 +1426,9 @@ gen_text_gemma4_gpu: tools/gen_text_gemma4.c src/wubu_gemma4_model.o src/gguf_re
 
 clean:
 	rm -f test_nested_ssm test_poincare_ssm test_poincare_gqa load_model test_model test_gpu tokenize_corpus test_moe test_moe_hyperbolic train_real bench_e2e verify_iq2s inspect_iq2s inspect_model train_backprop train_gpu test_gpu_poincare test_rsgd test_backward test_cpu_timing infer_moe infer_moe_lazy infer_unified infer_vision infer_poincare infer_vision_gpu test_256k test_kv_cache test_tst test_nested_moe_router_backward tailslayer test_iq2_dequant test_iq2_xxs_dot test_gemma4 test_gemma4_gpu gen_text_gemma4 gen_text_gemma4_gpu src/*.o tools/*.o
+
+# The float16 oracle: high/low halves combined by byte order, every rule of binary16 asserted, and the
+# gate is mutation-proven (a wrong exponent bias and swapped halves both fail it).
+test_f16_oracle:
+	gcc -O2 -std=c11 -Wall -Wextra -o f16_oracle_test tools/f16_oracle.c -lm
+	./f16_oracle_test --selftest
