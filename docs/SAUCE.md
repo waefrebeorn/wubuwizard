@@ -749,6 +749,37 @@ Two things to expect on your box specifically:
 
 ---
 
+## 12a. One structural finding from splitting the CUDA TU (measured 2026-11-28)
+
+`src/wubu_cuda_quant.cu` was the largest monolith left (4326 lines, 60 `WUBU_EXPORT` entry points,
+~40 kernels). Two regions have been moved out and gated:
+
+| region | moved to | lines | gate |
+|---|---|---|---|
+| the five shape/launch/transfer sweeps (dev instruments, no engine caller) | `src/wubu_cuda_bench.cu` | 315 + 327 | 86 tokens, sha256 `51bcfba749…` identical |
+| elementwise + attention device ops (gelu_mul, rms_norm_row, residual_add, rope, attn_decode, kv_append + host wrappers) | `src/wubu_cuda_attn_ops.cu` | 379 + 399 | same sha256, `0d682bef` |
+
+**What this settles, and it contradicts what I had assumed:** a second device translation unit does
+**not** need `-rdc=true`. Relocatable device code would change codegen and therefore break the identity
+gate; with nvcc 13.5 + MSVC a `__global__` kernel defined in one TU launches from another at plain
+`-O2 -arch=sm_89`, and the split is bit-identical. The only failure mode is the prototype: a declared
+`int col_stride` against a defined `int64_t` compiles cleanly and fails at **link**, with a hint that shows
+the two mangled names. Copy prototypes from the definitions character for character
+(`src/wubu_cuda_shared.h` carries that rule on its face).
+
+The dedup that came with it: `QK_K`, the `WUBU_EXPORT` macro and the `c_q8_k` block type were each defined
+in the kernel TU and each needed by the new ones — three copies became one, in `src/wubu_cuda_shared.h`
+(78 lines: one type, one macro, nine prototypes). That is the same rule as §6 in C terms: a definition
+belongs where it is owned, and everything else references it.
+
+What is left in the file is not obviously separable in the same way: the FFN section carries
+`g_q8_scratch`/`g_ffn_stage_on` statics, the resident tier owns a 1536-slot table with its own lock, and
+the quant kernels are macro-generated per NT variant (`DEFINE_ROW_DOT*`) — splitting those would duplicate
+the macros, which is the double coding the split was supposed to remove. Moving them is a change of
+structure, not a file move.
+
+---
+
 ## 13. Index — where each claim lives
 
 | topic | file:line |
