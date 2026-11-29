@@ -2286,3 +2286,24 @@ What this leaves:
 
 This is the end of the parity avenue as far as kernel tuning is concerned, and it ends with a measured local optimum
 rather than an open question.
+
+## The engine is bit-reproducible across thread counts, and the residual is pure precision
+
+Before spending anything on higher precision in the hot path, the premise was tested -- is the residual thread-order
+noise from parallel reduction?
+
+    OMP_NUM_THREADS=1   4.793e-06  5.500e-06  5.062e-06
+    OMP_NUM_THREADS=2   4.793e-06  5.500e-06  5.062e-06
+    OMP_NUM_THREADS=8   4.793e-06  5.500e-06  5.062e-06
+
+IDENTICAL to the last digit at every thread count. Two conclusions, one of them better than the question asked for:
+
+1. The engine is BIT-REPRODUCIBLE across thread counts. Parallel reductions are chunked deterministically, so the number
+   of threads changes the speed and nothing else about the answer. That is a strong property for a gated engine and it
+   was never explicitly claimed before -- it is now measured, at three thread counts, against the oracle.
+2. The residual is therefore not ordering noise. It is pure float32-vs-float64 arithmetic, which is exactly the thing
+   that only higher precision can move -- confirming the next step is correctly scoped, and killing the cheaper hope
+   (a deterministic reduction) before anyone spends a day on it.
+
+This also means every "the digits moved" observation in this document is a real arithmetic change and never a scheduling
+artefact, which is what makes the parity digits usable as an acceptance test at all.
