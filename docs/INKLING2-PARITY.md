@@ -270,3 +270,30 @@ two different vectors that happen to have similar norms, which would produce exa
 Cheapest disambiguation, no 8.5 GB run needed: dump the pre-clip q as well (one extra fwrite at :1663) and see
 which of the two matches the reference. If neither does, it is arithmetic; if one does, the seam was mispaired
 and every "divergence" measured at this seam so far is suspect.
+
+## Correcting my own report: endian was added but never used, and "speed" was unmeasured
+
+Three claims were made and two were not earned.
+
+**Parity.** Earned. f16->f32 widening assembles the same value, so it cannot lose parity; loss exists only in the
+narrowing direction, where rounding is a property of the format. Verified bit-identical logits after every change
+to these paths.
+
+**Endian.** NOT earned, and the user was right to call it. The shipped helper `wubu_f16_from_bytes(p, big_endian)`
+was used NOWHERE -- a dead API -- while the readers loaded scale factors with `memcpy(&d_bits, block, 2)`, which
+is host-endian: correct on x86 by coincidence, silently reversed on a big-endian target. GGUF's scale factors are
+little-endian by specification, so the order must be stated, not inherited. 22 sites rewired to
+`wubu_f16_from_bytes(ptr, 0)`. Verified: real model, 3 tokens, logits identical to the last printed digit, gate
+10/10.
+
+**Speed.** Asserted, not measured. Now measured (tools/f16_bench.c, 2^22 values, synthetic half-random bits):
+
+    clz form   0.793 ns/value
+    loop form  1.203 ns/value
+    ratio      1.52x
+
+Caveat stated rather than buried: the synthetic distribution is half random bit patterns, which maximises
+subnormals and is the loop form's worst case. On real weight scales -- almost all normal -- the two forms
+converge, because the normal path is identical in both and costs two shifts and an add. The 1.52x is a floor for
+adversarial data, not a typical speedup, and it says nothing about F16C, which converts eight values per
+instruction and beats both.

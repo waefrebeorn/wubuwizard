@@ -119,7 +119,7 @@ static const uint8_t kmask_iq2xs[8] = {1, 2, 4, 8, 16, 32, 64, 128};
 void dequantize_iq2_xxs_block(const uint8_t *block, float *output) {
     // d is fp16 at bytes 0-1
     uint16_t d_bits;
-    memcpy(&d_bits, block, 2);
+    d_bits = wubu_f16_from_bytes((const uint8_t *)(block), 0);
     float d = f16_to_f32_local(d_bits);
     // qs is at bytes 2..65 (64 bytes interpreted as 32 uint16_t)
     const uint16_t *qs16 = (const uint16_t *)(block + 2);
@@ -158,7 +158,7 @@ void dequantize_iq2_xxs_block(const uint8_t *block, float *output) {
 float iq2_xxs_dot_block(const uint8_t *block, const float *x) {
     // d is fp16 at bytes 0-1
     uint16_t d_bits;
-    memcpy(&d_bits, block, 2);
+    d_bits = wubu_f16_from_bytes((const uint8_t *)(block), 0);
     float d = f16_to_f32_local(d_bits);
     const uint16_t *qs16 = (const uint16_t *)(block + 2);
 

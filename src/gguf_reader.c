@@ -695,8 +695,8 @@ static void dequantize_q5_K_row(const uint8_t *data, float *output, int64_t n_el
         
         // Extract d and dmin (float16 at bytes 0-3)
         uint16_t d_bits, dmin_bits;
-        memcpy(&d_bits, block, 2);
-        memcpy(&dmin_bits, block + 2, 2);
+        d_bits = wubu_f16_from_bytes((const uint8_t *)(block), 0);
+        dmin_bits = wubu_f16_from_bytes((const uint8_t *)(block + 2), 0);
         float d = gguf_f16_to_f32(d_bits);
         float dmin = gguf_f16_to_f32(dmin_bits);
         
@@ -764,7 +764,7 @@ void dequantize_iq4_xs_row(const uint8_t *data, float *output, int64_t n_elems) 
     for (int64_t b = 0; b < n_blocks; b++) {
         const uint8_t *block = data + b * 136;
         uint16_t d_bits;
-        memcpy(&d_bits, block, 2);
+        d_bits = wubu_f16_from_bytes((const uint8_t *)(block), 0);
         float d = gguf_f16_to_f32(d_bits);
         
         uint16_t scales_h;
@@ -793,7 +793,7 @@ void dequantize_iq4_nl_row(const uint8_t *data, float *output, int64_t n_elems) 
     for (int64_t b = 0; b < n_blocks; b++) {
         const uint8_t *block = data + b * 18;
         uint16_t d_bits;
-        memcpy(&d_bits, block, 2);
+        d_bits = wubu_f16_from_bytes((const uint8_t *)(block), 0);
         float d = gguf_f16_to_f32(d_bits);
         const uint8_t *qs = block + 2;
         for (int j = 0; j < 32 && b * 32 + j < n_elems; j++) {
@@ -829,7 +829,7 @@ void dequantize_q6_K_row(const uint8_t *data, float *output, int64_t n_elems) {
         
         // Extract d (float16 at the end of the block)
         uint16_t d_bits;
-        memcpy(&d_bits, block + 208, 2);  // d is at offset 208 (128+64+16)
+        d_bits = wubu_f16_from_bytes((const uint8_t *)(block + 208), 0);  // d is at offset 208 (128+64+16)
         float d = gguf_f16_to_f32(d_bits);
         
         const uint8_t *ql = block;         // 128 bytes: low 4 bits of quant
@@ -961,7 +961,7 @@ int gguf_read_tensor_f32(gguf_ctx *ctx, gguf_tensor_info *tensor, float *output,
         int64_t q8_blocks = (n_elems + 31) / 32;
         for (int64_t b = 0; b < q8_blocks; b++) {
             uint16_t d_bits;
-            memcpy(&d_bits, src + b * 34, 2);
+            d_bits = wubu_f16_from_bytes((const uint8_t *)(src + b * 34), 0);
             float d = gguf_f16_to_f32(d_bits);
             const int8_t *qs = (const int8_t *)(src + b * 34 + 2);
             for (int j = 0; j < 32 && b * 32 + j < n_elems; j++)
@@ -973,7 +973,7 @@ int gguf_read_tensor_f32(gguf_ctx *ctx, gguf_tensor_info *tensor, float *output,
         int64_t q4_blocks = (n_elems + 31) / 32;
         for (int64_t b = 0; b < q4_blocks; b++) {
             uint16_t d_bits;
-            memcpy(&d_bits, src + b * 18, 2);
+            d_bits = wubu_f16_from_bytes((const uint8_t *)(src + b * 18), 0);
             float d = gguf_f16_to_f32(d_bits);
             const uint8_t *qs = src + b * 18 + 2;
             for (int j = 0; j < 32 && b * 32 + j < n_elems; j++) {
@@ -1019,7 +1019,7 @@ int gguf_read_tensor_f32(gguf_ctx *ctx, gguf_tensor_info *tensor, float *output,
         int64_t q4_blocks = (n_elems + 31) / 32;
         for (int64_t b = 0; b < q4_blocks; b++) {
             uint16_t d_bits;
-            memcpy(&d_bits, src + b * 18, 2);
+            d_bits = wubu_f16_from_bytes((const uint8_t *)(src + b * 18), 0);
             float d = gguf_f16_to_f32(d_bits);
             for (int j = 0; j < 32 && b * 32 + j < n_elems; j++) {
                 uint8_t q = src[b * 18 + 2 + j / 2];
@@ -1525,7 +1525,7 @@ void gguf_dequantize(const uint8_t *data, int ggml_type, int64_t n_elems, float 
             int64_t n_blocks = (n_elems + 31) / 32;
             for (int64_t b = 0; b < n_blocks; b++) {
                 uint16_t d_bits;
-                memcpy(&d_bits, data + b * 34, 2);
+                d_bits = wubu_f16_from_bytes((const uint8_t *)(data + b * 34), 0);
                 float d = gguf_f16_to_f32(d_bits);
                 const int8_t *qs = (const int8_t *)(data + b * 34 + 2);
                 for (int j = 0; j < 32 && b * 32 + j < n_elems; j++)
@@ -1537,7 +1537,7 @@ void gguf_dequantize(const uint8_t *data, int ggml_type, int64_t n_elems, float 
             int64_t n_blocks = (n_elems + 31) / 32;
             for (int64_t b = 0; b < n_blocks; b++) {
                 uint16_t d_bits;
-                memcpy(&d_bits, data + b * 18, 2);
+                d_bits = wubu_f16_from_bytes((const uint8_t *)(data + b * 18), 0);
                 float d = gguf_f16_to_f32(d_bits);
                 const uint8_t *qs = data + b * 18 + 2;
                 for (int j = 0; j < 32 && b * 32 + j < n_elems; j++) {
@@ -1766,8 +1766,8 @@ void dequantize_q4_K_row(const uint8_t *data, float *output, int64_t n_elems) {
     for (int64_t b = 0; b < n_blocks; b++) {
         const uint8_t *block = data + b * Q4_K_BLOCK_SIZE;
         uint16_t d_bits, dmin_bits;
-        memcpy(&d_bits, block, 2);
-        memcpy(&dmin_bits, block + 2, 2);
+        d_bits = wubu_f16_from_bytes((const uint8_t *)(block), 0);
+        dmin_bits = wubu_f16_from_bytes((const uint8_t *)(block + 2), 0);
         float d = gguf_f16_to_f32(d_bits);
         float dmin = gguf_f16_to_f32(dmin_bits);
         
@@ -1914,7 +1914,7 @@ void dequantize_iq2_xxs_row(const uint8_t *data, float *output, int64_t n_elems)
     for (int64_t b = 0; b < n_blocks; b++) {
         const uint8_t *block = data + b * IQ2_XXS_BLOCK_SIZE;
         uint16_t d_bits;
-        memcpy(&d_bits, block, 2);
+        d_bits = wubu_f16_from_bytes((const uint8_t *)(block), 0);
         float d = gguf_f16_to_f32(d_bits);
         const uint16_t *qs16 = (const uint16_t *)(block + 2);
         for (int ib32 = 0; ib32 < QK_K/32; ib32++) {
@@ -1954,7 +1954,7 @@ void dequantize_iq2_xs_row(const uint8_t *data, float *output, int64_t n_elems) 
     for (int64_t b = 0; b < n_blocks; b++) {
         const uint8_t *block = data + b * IQ2_XS_BLOCK_SIZE;
         uint16_t d_bits;
-        memcpy(&d_bits, block, 2);
+        d_bits = wubu_f16_from_bytes((const uint8_t *)(block), 0);
         float d = gguf_f16_to_f32(d_bits);
         const uint16_t *qs = (const uint16_t *)(block + 2);
         const uint8_t *scales = block + 2 + 64;
@@ -1987,7 +1987,7 @@ void dot_row_iq2_xs(const uint8_t *data, const float *x, int64_t n_elems, float 
     for (int64_t b = 0; b < n_blocks; b++) {
         const uint8_t *block = data + b * IQ2_XS_BLOCK_SIZE;
         uint16_t d_bits;
-        memcpy(&d_bits, block, 2);
+        d_bits = wubu_f16_from_bytes((const uint8_t *)(block), 0);
         const float d = gguf_f16_to_f32(d_bits);
         const uint16_t *qs = (const uint16_t *)(block + 2);
         const uint8_t *scales = block + 2 + 64;
@@ -2086,7 +2086,7 @@ float dot_row_iq2_xs_q8(const uint8_t *data, const in2_act_q8 *act, int64_t n_gr
     for (int64_t b = 0; b < n_blocks; ++b) {
         const uint8_t *block = data + b * IQ2_XS_BLOCK_SIZE;
         uint16_t d_bits;
-        memcpy(&d_bits, block, 2);
+        d_bits = wubu_f16_from_bytes((const uint8_t *)(block), 0);
         const float d = gguf_f16_to_f32(d_bits);
         const uint16_t *qs = (const uint16_t *)(block + 2);
         const uint8_t *scales = block + 2 + 64;
@@ -2135,7 +2135,7 @@ void dequantize_iq2_s_row(const uint8_t *data, float *output, int64_t n_elems) {
         const uint8_t *block = data + b * IQ2_S_BLOCK_SIZE;
         
         uint16_t d_bits;
-        memcpy(&d_bits, block, 2);
+        d_bits = wubu_f16_from_bytes((const uint8_t *)(block), 0);
         float d = gguf_f16_to_f32(d_bits);
         
         const uint8_t *qs = block + 2;        // 64 bytes
@@ -2194,7 +2194,7 @@ void dequantize_iq3_xxs_row(const uint8_t *data, float *output, int64_t n_elems)
         const uint8_t *block = data + b * IQ3_XXS_BLOCK_SIZE;
         
         uint16_t d_bits;
-        memcpy(&d_bits, block, 2);
+        d_bits = wubu_f16_from_bytes((const uint8_t *)(block), 0);
         float d = gguf_f16_to_f32(d_bits);
         
         const uint8_t *qs = block + 2;              // 64 bytes grid indices
@@ -2254,7 +2254,7 @@ void dequantize_iq3_s_row(const uint8_t *data, float *output, int64_t n_elems) {
         const uint8_t *block = data + b * IQ3_S_BLOCK_SIZE;
         
         uint16_t d_bits;
-        memcpy(&d_bits, block, 2);
+        d_bits = wubu_f16_from_bytes((const uint8_t *)(block), 0);
         float d = gguf_f16_to_f32(d_bits);
         
         const uint8_t *qs = block + 2;              // 64 bytes
@@ -2323,7 +2323,7 @@ void dequantize_iq1_s_row(const uint8_t *data, float *output, int64_t n_elems) {
     for (int64_t b = 0; b < n_blocks; b++) {
         const uint8_t *block = data + b * IQ1_S_BLOCK_SIZE;
         uint16_t d_bits;
-        memcpy(&d_bits, block, 2);
+        d_bits = wubu_f16_from_bytes((const uint8_t *)(block), 0);
         float d = gguf_f16_to_f32(d_bits);
         
         const uint8_t *qs = block + 2;
