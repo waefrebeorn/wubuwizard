@@ -1530,3 +1530,34 @@ strings. Six lookups in probe, each ~250 ms. Two fixes, both measured:
     which is why it was safe to ship. Gate 12/12.
 
 Session total, measured end to end: 6.65 s -> 2.29 s for three tokens (2.9x) at unchanged parity (~7e-06).
+
+## Real profile (gprof, -pg, 1 thread): two functions are 75% of the forward
+
+Building with LOGOUT=/tmp/in2_pg_log EXTRA="-pg -g" and running one token single-threaded finally gives attribution
+instead of inference:
+
+    49.86%  1.75 s  294912 calls  dot_row_iq2_xs        <- "fused", but scalar inside
+    25.64%  0.90 s  129024 calls  dequantize_iq2_s_row   <- type 22 is IQ2_S, and it is DECOMPRESSED, not fused
+     4.84%  0.17 s  276480 calls  dot_row_nvfp4
+     4.27%  0.15 s  313344 calls  in2_dot_iq2_xxs_f32
+     2.56%  0.09 s  106880 calls  in2_dot_q6k_f32
+     1.99%  0.07 s  342912 calls  in2_dot_q8_0_f32
+     1.71%  0.06 s  608256 calls  dot_row_q2_0_avx2
+     1.71%  0.06 s  201024 calls  in2_dot_iq4_xs_f32
+     1.71%  0.06 s  147456 calls  in2_dot_iq1s_f32
+
+Three corrections to things this session already "knew":
+
+  * Type 22 is IQ2_S, not IQ3_S. The kernel queue was ordered on a wrong type name; the IN2_ELEMS table said "ty 22
+    0.271 G" and I labelled it IQ3_S throughout.
+  * dot_row_iq2_xs is the single largest cost in the engine. It was written as a fused kernel and counted as one, but
+    its body is a scalar loop, so "fused" described where it sits, not how fast it runs.
+  * the kernels that WERE vectorised (IQ1_S 0.20 ns/element, Q2_0, Q8_0, IQ4_XS, Q6_K) are each ~2% of the total. That
+    is why fusing NVFP4 and Q6_K moved nothing: they were never the mass.
+
+Thread scaling, measured separately: 1 -> 10.5 s, 2 -> 5.7, 4 -> 3.5, 8 -> 2.32, 16 -> 2.64, 24 -> 2.49 per three
+tokens. Eight is the knee and past it the box contends, so the remaining work has to come from the two hot functions,
+not from more threads.
+
+Next, in profile order: a real AVX2 IQ2_XS dot (50%), then a fused IQ2_S (26%), each verified against its own scalar
+dequantiser and gated on parity.
