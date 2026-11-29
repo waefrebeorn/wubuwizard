@@ -830,6 +830,35 @@ float in2_dot_iq4_xs_f32(const uint8_t *row, const float *x, int n_in)
 }
 #endif
 
+/* in2_dot_q8_0_f32 -- fused Q8_0 dot against an f32 activation.
+ *
+ * Q8_0 is the most common type in this model (85 tensors) and its activation quantisation is the coarsest thing in the
+ * dense path: an int8 activation carries ~1/127 relative error per element, and the layer-0 fast-vs-exact divergence
+ * measures 2.8e-3 -- the same order. Block is 34 bytes: d f16, qs[32] int8; value = d*qs[j].
+ */
+__attribute__((target("avx2,fma")))
+float in2_dot_q8_0_f32(const uint8_t *row, const float *x, int n_in)
+{
+    const int nb = (n_in + 31) / 32;
+    __m256 acc = _mm256_setzero_ps();
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t *blk = row + (size_t)b * 34;
+        const __m256 d = _mm256_set1_ps(gguf_f16_to_f32(wubu_f16_from_bytes(blk, 0)));
+        const int8_t *q = (const int8_t *)(const void *)(blk + 2);
+        const float *xp = x + (size_t)b * 32;
+        for (int j = 0; j < 32; j += 8) {
+            const __m128i qb = _mm_loadl_epi64((const __m128i *)(const void *)(q + j));
+            const __m256 qf = _mm256_mul_ps(d, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(qb)));
+            acc = _mm256_fmadd_ps(qf, _mm256_loadu_ps(xp + j), acc);
+        }
+    }
+    float lane[8];
+    _mm256_storeu_ps(lane, acc);
+    double t = 0.0;
+    for (int k = 0; k < 8; ++k) t += (double)lane[k];
+    return (float)t;
+}
+
 /* in2_dot_iq1s_blk / in2_dot_iq1s_f32 -- fused IQ1_S dot against an f32 activation.
  *
  * Same motivation as the IQ4_XS kernel and the same verification discipline: decode the 1-bit grid in registers,

@@ -1202,3 +1202,36 @@ because the flag was never read on their path, not because their kernels are exa
 Next: the fused f32-activation route has to be installed in quantized_matmul.c, which is the dispatcher the attention
 tensors actually use. The kernels exist and are verified (IQ4_XS rel 1e-7, IQ1_S rel 1e-7); what is wrong is where
 they were wired, not what they compute.
+
+## The right dispatcher exists, and fusing Q8_0 there cuts layer-0 divergence by 37%
+
+Attention tensors do not pass through in2_matvec_quant (the Q8_0 gate there measured exactly 0.000e+00 on L00) and do
+not pass through quantized_matmul either (a one-shot trace in its fused branch never printed once). They go through
+in2_matvec_nt_impl, which has its own kernel branch and its own q8_0_act choice. That is where the divergence lives.
+
+in2_dot_q8_0_f32 (verified rel 2.2e-08 against gguf_dequantize on the same bytes) wired into that function:
+
+    L00 fast            2.815e-03
+    L00 + fused Q8_0    1.759e-03     <- 37% of the layer-0 divergence removed
+    L01 fast 3.045e-03 -> 1.826e-03
+    L12 fast 4.401e-03 -> 3.049e-03
+
+Then the same one-type-at-a-time method, on the dispatcher that actually runs (IN2_NT_EXACT_TY), against a reference
+regenerated from the current binary (the earlier dumps predated the Q8_0 branch, so the first comparison was against a
+stale lane -- caught and redone):
+
+    L00 with Q8_0 fused                1.759e-03
+    + ty 12 Q4_K exact                 1.759e-03
+    + ty 13 Q5_K exact                 1.759e-03
+    + ty 14 Q6_K exact                 1.750e-03
+    + ty 18 IQ3_XXS exact              1.759e-03
+    + ty 30 BF16 exact                 1.759e-03
+
+So the remaining 1.76e-3 is none of those either, individually. Three types have now been suggested by tensor count,
+assumption and per-type switching, and two dispatchers have been tried and falsified. The next instrument is not another
+type: it is a tap INSIDE layer 0 that separates q/k/v, rope, the attention softmax, the gate and the output projection,
+because the divergence is known to be in that block and everything measurable from outside it has been eliminated.
+
+Progress that survives regardless: two fused kernels verified to 1e-7/2e-8, one of them on the correct dispatcher for
+37% of the layer-0 gap, the exact lane's 4.8e-6 parity intact and gated, and the pread race that produced every NaN
+this document chased fixed at the root.

@@ -1155,6 +1155,30 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
           if (all) return WUBU_INKLING2_OK; }
     }
     const int ty = (t && t->info) ? t->info->ggml_type : -1;
+    /* Fused Q8_0 f32-activation path. THIS is the dispatcher the attention tensors use -- not in2_matvec_quant, whose
+     * Q8_0 gate measured exactly zero effect on layer 0, and not quantized_matmul, whose fused branch was never
+     * entered even once. Q8_0 is 85 tensors here and its int8 activation is the same order as the 2.8e-3 layer-0
+     * divergence this path is meant to remove. */
+    if (ty == 8 && (n_in % 32) == 0 && n_out > 0 && getenv("IN2_NO_QA8") == NULL) {
+        const int64_t rb8 = gguf_raw_size(8, n_in);
+        if (rb8 > 0) {
+            unsigned char *slab8 = (unsigned char *)malloc((size_t)rb8 * (size_t)n_out);
+            if (slab8) {
+                wubu_in2_tensor_t sh = *t;
+                const unsigned char *msrc = wubu_inkling2_map_ptr(ctx, &sh);
+                if (msrc || wubu_inkling2_read(ctx, &sh, slab8, rb8 * n_out) == WUBU_INKLING2_OK) {
+                    const unsigned char *src = msrc ? msrc : slab8;
+                    for (int i = 0; i < nt; ++i)
+                        for (int j = 0; j < n_out; ++j)
+                            Y[(size_t)i * (size_t)n_out + (size_t)j] =
+                                in2_dot_q8_0_f32(src + (size_t)j * (size_t)rb8, X + (size_t)i * n_in, n_in);
+                    free(slab8);
+                    return WUBU_INKLING2_OK;
+                }
+                free(slab8);
+            }
+        }
+    }
     const int q8_0_act = (ty == 8 || ty == 40 || ty == 42);
     const int be = q8_0_act ? 32 : 256;
     const int64_t rb = (ty >= 0 && (n_in % be) == 0) ? gguf_raw_size(ty, n_in) : -1;
@@ -1165,7 +1189,12 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                 ty, n_in, n_out, rb_ok, wubu_iq_supported(ty), in2_ty_verified(ty),
                 (getenv("IN2_NOFAST") == NULL && rb_ok && wubu_iq_supported(ty) && in2_ty_verified(ty))
                     ? "kernel" : "FLOAT-FALLBACK");
-    if (getenv("IN2_NOFAST") == NULL && rb > 0 && t && t->info &&
+    /* IN2_NT_EXACT_TY=<type>: force one type through the float fallback on THIS dispatcher, so each type's share of
+     * the divergence can be measured where the attention tensors actually run. */
+    int nt_exact_this = 0;
+    { const char *e = getenv("IN2_NT_EXACT_TY");
+      if (e && atoi(e) == ty) nt_exact_this = 1; }
+    if (getenv("IN2_NOFAST") == NULL && !nt_exact_this && rb > 0 && t && t->info &&
         wubu_iq_supported(ty) && in2_ty_verified(ty)) {
         const size_t ablk = q8_0_act ? sizeof(in2_q8_0_blk) : sizeof(in2_q8k_blk);
         const int nab = n_in / be;

@@ -247,6 +247,24 @@ void quantized_matmul(const float *x,
         return;
     }
     
+    /* Q8_0 through the fused f32-activation kernel. Q8_0 is 85 tensors in this model and its int8 activation carries
+     * ~1/127 relative error, the same order as the 2.8e-3 layer-0 divergence measured between the fast and exact
+     * lanes. The activation is multiplied as it stands here, so that error cannot arise; the weights are still read in
+     * their packed 34-byte blocks, so no f32 matrix is built either. */
+    if (weight_type == GGML_TYPE_Q8_0) {
+        const uint8_t *w8 = (const uint8_t *)W;
+        const int64_t stride8 = (col_stride_bytes > 0) ? col_stride_bytes : (((int64_t)n_rows + 31) / 32) * 34;
+        if (getenv("IN2_Q80TRACE")) {
+            static int hits;
+            if (hits < 6) { ++hits; fprintf(stderr, "Q80TRACE rows=%lld cols=%lld stride=%lld\n",
+                                            (long long)n_rows, (long long)n_cols, (long long)stride8); }
+        }
+        #pragma omp parallel for if(n_cols > 8)
+        for (int64_t j = 0; j < n_cols; j++)
+            y[j] = in2_dot_q8_0_f32(w8 + (size_t)j * (size_t)stride8, x, (int)n_rows);
+        return;
+    }
+
     // Quantized types: use Q8_K activation quantization + ggml_vec_dot
     int64_t n_q8_blocks = (n_rows + QK_K - 1) / QK_K;
     int64_t q8_size = n_q8_blocks * Q8K_BLOCK_SIZE;

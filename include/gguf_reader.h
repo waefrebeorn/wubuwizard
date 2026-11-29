@@ -109,6 +109,9 @@ float in2_dot_iq4_xs_f32(const uint8_t *row, const float *x, int n_in);
 /* Fused IQ1_S row dot against an f32 activation; see gguf_reader.c. */
 float in2_dot_iq1s_f32(const uint8_t *row, const float *x, int n_in);
 
+/* Fused Q8_0 row dot against an f32 activation; see gguf_reader.c. */
+float in2_dot_q8_0_f32(const uint8_t *row, const float *x, int n_in);
+
 // Find a tensor by name
 gguf_tensor_info* gguf_find_tensor(gguf_ctx *ctx, const char *name);
 
