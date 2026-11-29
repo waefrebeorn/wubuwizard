@@ -1819,3 +1819,30 @@ What would settle it: a hardware counter (perf is unavailable here -- perf_event
 that changes ONLY bytes-per-MAC (the same model re-quantised to a smaller type would move bytes without moving MACs).
 Neither is available in this session, so the honest state is: more threads is slower (measured, repeatable) and the
 cause is not yet established.
+
+## Contention vs bandwidth: settled -- it is IN-PROCESS serialisation
+
+The page-fault attempt could not see weight traffic, so the question was attacked from the other side: two independent
+processes share no locks, queues or buffers, only the machine. If shared bandwidth were the limit, two 4-thread
+processes would take about what one 8-thread process takes. If in-process serialisation were the limit, they would do
+noticeably MORE work in the same time.
+
+    1 process,  8 threads    1204 / 1214 / 1236 ms   -> 3 tokens   = 2.47 tok/s
+    2 processes, 4 threads   1491 / 1524 / 1556 ms   -> 6 tokens   = 3.94 tok/s
+    1 process,  4 threads    1397 / 1391 / 1395 ms   -> 3 tokens   = 2.15 tok/s
+
+Same total thread count, 60% more throughput from two processes. So the machine is NOT the constraint: two 4-thread
+processes scale at 1.83x for 2x work (91% efficiency), while a single process going from 4 to 8 threads gains only
+1.15x (57% efficiency, against an ideal 2x).
+
+That is in-process serialisation, quantified: roughly 43% of a single forward is not scaling with our threads, even
+though the hardware would take it. The eight-expert outer loop plus the serial glue around it (routing, activation,
+accumulation, the per-expert weight-scale handling) is the shape of the problem.
+
+This also re-reads the earlier "eight is the knee": eight was the best AVAILABLE in one process, not the best the
+machine can do. Two processes at four threads beat one process at eight.
+
+Next, concretely: measure the serial fraction by timing the MoE block's serial prologue/epilogue against the parallel
+expert region at 1/2/4/8 threads, then either widen the parallel region to cover the glue or restructure so the row
+axis is available without nested regions (which lost, but for a different reason than this: nesting paid thread-entry
+cost inside an already-short loop).
