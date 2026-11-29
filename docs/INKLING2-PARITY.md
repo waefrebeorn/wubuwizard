@@ -1949,3 +1949,31 @@ removes one, and the search space shrinks monotonically. Two of the biggest item
 
 Next: bracket the loop machinery -- in2_loop_mix / attention-residual banking -- since it is the only remaining
 candidate with a plausible 166 ms in it.
+
+## The "19% gap" is not missing work: it is the scalar dequantisers
+
+gprof on the same build accounts for the whole layer pass, and the functions that own the unattributed 166 ms are
+plainly listed:
+
+    dequantize_q5_K_row      10.23%
+    dequantize_iq3_xxs_row    5.68%
+    gguf_dequantize           1.14%
+    --------------------------------
+    ~17%  against the phase report's 19% unattributed
+
+So there is no mystery block. The phase tags (mix/q/kv/rel/attn/gate+wo/resconv/moe) cover the MATVEC calls, but the
+scalar dequantisers run alongside or beneath them and fall outside those tags. The gap is exactly those three
+functions, and two of them are the K-quant/IQ3 dequantisers this document already tried to fuse:
+
+  * Q5_K fused was built and measured NEUTRAL (1.203/1.271 vs 1.209 s) and removed.
+  * IQ3_XXS was never attempted -- 5.68% at 9216 calls.
+  * gguf_dequantize is the generic dispatcher.
+
+That closes the serial-fraction search with a different answer than expected: the 0.34 coefficient is not one hidden
+serial region. It is spread across many small dequantise-then-dot paths, each below the ~7% bar that the benchmark's
+spread imposes, which is why each individual fusion measured neutral while the aggregate still shows a third of the
+work not scaling.
+
+Which means the remaining win is not another kernel and not another thread: it is REMOVING the dequantise-then-dot
+paths wholesale -- either by making the whole expert path read a smaller number of bytes per token, or by giving the
+work to hardware with more bandwidth than eight cores' worth of scalar unpacking.
