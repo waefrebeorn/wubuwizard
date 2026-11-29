@@ -599,3 +599,33 @@ rather than pending. `IN2_FULL_KERNEL` stays as the instrument for re-testing th
 What this leaves for the full layers' 0.2 s: not the kernel path. It is their per-visit `in2_tensor_to_f32(&L->wq)`
 (3072x2304) and the per-position fp32 dots - addressable by batching the projections across positions (nt = n_tok),
 which the sliding layers already do and which keeps fp32 semantics.
+
+## 7. The kernel measured on its own (added after merging into wubuos)
+
+The section 2 number is the whole engine. To know whether the *kernel* is the problem, it has to be
+measured with no GGUF, no model and no streaming in the way. `tools/bench_dot_iq2.c` does exactly that:
+it times `dot_row_iq2_xs()` (the fused dequant-and-dot the Inkling path calls) against a plain f32 dot
+over the same MAC count, on 1,048,576 elements, 20 reps, this box.
+
+| path | GMAC/s | weight bytes/s | bits/weight |
+|---|---|---|---|
+| fused `dot_row_iq2_xs` | **0.32** | 91.7 MB/s | 2.31 |
+| plain f32 dot, same MACs | **3.33** | 13.3 GB/s | 32 |
+
+Two facts follow, and both are uncomfortable:
+
+1. **The fused kernel is 10.5x SLOWER than dequantising to floats and multiplying.** It reads 14x fewer
+   bytes and still loses by an order of magnitude: the grid lookup, the per-32 scale expansion and the
+   scalar accumulate cost more than the bytes it saves.
+2. At 2.31 bits per weight, DDR5 at 40-60 GB/s would sustain **~140 GMAC/s** for this format. The kernel
+   delivers 0.32. That is **~430x off the bandwidth limit** and ~115x off one core's AVX2 FMA peak, so the
+   format is not the constraint and neither is memory -- the instruction stream is.
+
+Sanity check on the reference path: a 3.33 GMAC/s f32 dot is ~9% of one core's AVX2 FMA peak, which is
+what a compiler-vectorised dot should give. So the f32 path is roughly as good as it can be, and the
+quantised path is the one that is broken.
+
+**Target for a rewritten kernel:** at 2.31 bpw the format is worth ~10x the f32 path at equal MACs, and
+bandwidth allows ~140 GMAC/s. A correct AVX2 IQ2_XS kernel should land in the 10-40 GMAC/s band, i.e.
+30-120x the current kernel and 3-12x the f32 dot. That is the number a rewrite has to beat, measured by
+the same tool, with the scalar path kept as the correctness oracle.
