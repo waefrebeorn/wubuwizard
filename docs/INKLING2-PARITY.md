@@ -253,3 +253,20 @@ next hypothesis.
 
 Next: compare the q_clip scale tensor (attn_q_clip.weight) row by row against the reference's copy, since a
 per-head scale that is right on average and wrong per head is precisely what produces this signature.
+
+### The q_clip scale is not the cause either
+
+Checked rather than assumed: the engine resolves `attn_q_clip.weight` by that name (wubu_inkling2_load.c:96) and
+the published file stores it as `dims=[128,24] type=0` -- head_dim by n_head, f32, head-major, which is exactly
+the `scale[h*dim + d]` indexing in2_l2_clip uses. So the per-head scale hypothesis is dead: the tensor is the
+right one, in the right order, with the right shape.
+
+That leaves the 1.6%-with-matching-norm result unexplained, and the honest next question is not another
+arithmetic guess but a MEASUREMENT question: whether the engine's `q` dump and the reference's `blk.0.q` are the
+same quantity. The dump sits after the per-token clip (wubu_inkling2_fwd.c:1663 then :1667), and if the reference
+records its seam one operation earlier or later -- before the scale, or after the conv -- the comparison is of
+two different vectors that happen to have similar norms, which would produce exactly this signature.
+
+Cheapest disambiguation, no 8.5 GB run needed: dump the pre-clip q as well (one extra fwrite at :1663) and see
+which of the two matches the reference. If neither does, it is arithmetic; if one does, the seam was mispaired
+and every "divergence" measured at this seam so far is suspect.
