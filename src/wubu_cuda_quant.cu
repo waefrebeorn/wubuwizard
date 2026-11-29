@@ -420,7 +420,7 @@ __global__ void iq2s_matvec_v2_kernel(const uint8_t * __restrict__ w, int type,
 
 /* Same for one whole column at once: y must be zeroed by the caller. */
 WUBU_EXPORT int wubu_cuda_matvec_iq2s_v2(const void *d_w, const void *d_q8, float *d_y,
-                                         int K, int n_cols, long long col_stride)
+                                         int K, int n_cols, int64_t col_stride)
 {
     if (!d_w || !d_q8 || !d_y || K <= 0 || n_cols <= 0 || (K % QK_K) != 0) return -1;
     const int nblocks = K / QK_K;
@@ -1240,7 +1240,7 @@ __global__ void iq2s_matvec_mma_kernel(const uint8_t * __restrict__ w,
 }
 
 WUBU_EXPORT int wubu_cuda_matvec_iq2s_mrow(const void *d_w, const float *h_x,
-                                           int K, int n_cols, long long col_stride,
+                                           int K, int n_cols, int64_t col_stride,
                                            int M, float *h_y)
 {
     if (!d_w || !h_x || !h_y || K <= 0 || n_cols <= 0 || M <= 0 || (K % QK_K) != 0) return -1;
@@ -1492,7 +1492,7 @@ __global__ void iq3s_matvec_mma_kernel(const uint8_t * __restrict__ w,
 }
 
 WUBU_EXPORT int wubu_cuda_matvec_iq3s_mrow(const void *d_w, const float *h_x, int K,
-                                           int n_cols, long long col_stride, int M, float *h_y)
+                                           int n_cols, int64_t col_stride, int M, float *h_y)
 {
     if (!d_w || !h_x || !h_y || K <= 0 || n_cols <= 0 || M <= 0 || (K % QK_K) != 0) return -1;
     const int nblocks = K / QK_K;
@@ -1653,11 +1653,11 @@ WUBU_EXPORT int wubu_cuda_attn_causal(const float *h_q, const float *h_k, const 
  * 20 SMs, each still walking K), so split K four ways below this width. The FFN
  * shapes (15360 columns) stay on the warp-per-column v3 kernel. */
 WUBU_EXPORT int wubu_cuda_matvec_iq2s_v3(const void *d_w, const void *d_q8, float *d_y,
-                                         int K, int n_cols, long long col_stride);
+                                         int K, int n_cols, int64_t col_stride);
 
 
 WUBU_EXPORT int wubu_cuda_matvec_iq2s_v3(const void *d_w, const void *d_q8, float *d_y,
-                                         int K, int n_cols, long long col_stride)
+                                         int K, int n_cols, int64_t col_stride)
 {
     if (!d_w || !d_q8 || !d_y || K <= 0 || n_cols <= 0 || (K % QK_K) != 0) return -1;
     const int nblocks = K / QK_K;
@@ -1837,7 +1837,7 @@ __global__ void iq2xs_matvec_kernel(const uint8_t * __restrict__ w,
 }
 
 WUBU_EXPORT int wubu_cuda_matvec_iq2xs(const void *d_w, const void *d_q8, float *d_y,
-                                       int K, int n_cols, long long col_stride)
+                                       int K, int n_cols, int64_t col_stride)
 {
     if (!d_w || !d_q8 || !d_y || K <= 0 || n_cols <= 0 || (K % QK_K) != 0) return -1;
     const int wpb = 8;
@@ -1911,7 +1911,7 @@ __global__ void iq4xs_matvec_kernel(const uint8_t * __restrict__ w,
 }
 
 WUBU_EXPORT int wubu_cuda_matvec_iq4xs(const void *d_w, const void *d_q8, float *d_y,
-                                       int K, int n_cols, long long col_stride)
+                                       int K, int n_cols, int64_t col_stride)
 {
     if (!d_w || !d_q8 || !d_y || K <= 0 || n_cols <= 0 || (K % QK_K) != 0) return -1;
     const int warps_per_block = 8;
@@ -1922,7 +1922,7 @@ WUBU_EXPORT int wubu_cuda_matvec_iq4xs(const void *d_w, const void *d_q8, float 
 }
 
 WUBU_EXPORT int wubu_cuda_matvec_iq3xxs(const void *d_w, const void *d_q8, float *d_y,
-                                        int K, int n_cols, long long col_stride)
+                                        int K, int n_cols, int64_t col_stride)
 {
     if (!d_w || !d_q8 || !d_y || K <= 0 || n_cols <= 0 || (K % QK_K) != 0) return -1;
     const int warps_per_block = 8;
@@ -2063,13 +2063,13 @@ WUBU_EXPORT int wubu_cuda_quantize_q8k_dev(const float *d_x, void *d_q8, int K)
 
 /* Fully device-resident matvec: weights and Q8_K row already on the device. */
 WUBU_EXPORT int wubu_cuda_matvec_dev(const void *d_w, int type, const void *d_q8,
-                                     float *d_y, int K, int n_cols, long long col_stride)
+                                     float *d_y, int K, int n_cols, int64_t col_stride)
 {
     return wubu_cuda_quant_matvec(d_w, type, d_q8, d_y, K, n_cols, (int64_t)col_stride);
 }
 
 WUBU_EXPORT int wubu_cuda_matvec_iq2s_v2_host(const void *h_w, const void *h_xq8, float *h_y,
-                                              int K, int n_cols, long long col_stride)
+                                              int K, int n_cols, int64_t col_stride)
 {
     if (!h_w || !h_xq8 || !h_y || K <= 0 || n_cols <= 0 || (K % QK_K) != 0) return -1;
     void *d_w = NULL, *d_q8 = NULL;
@@ -2120,7 +2120,7 @@ static int ensure_q8_scratch(int k)
  * which does not implement 17 (IQ2_XS) and answers with a zero buffer and rc=0. That is why the
  * five layers with an IQ2_XS attn_k attended on an all-zero K: no error, no fallback, max|k|=0. */
 static int mv_any(const void *d_w, int type, const void *d_q8, float *d_y,
-                  int K, int n_cols, long long col_stride)
+                  int K, int n_cols, int64_t col_stride)
 {
     if (type == 22) return wubu_cuda_matvec_iq2s_v3(d_w, d_q8, d_y, K, n_cols, col_stride);
     if (type == 18) return wubu_cuda_matvec_iq3xxs(d_w, d_q8, d_y, K, n_cols, col_stride);

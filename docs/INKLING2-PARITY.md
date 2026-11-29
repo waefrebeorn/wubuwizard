@@ -2424,3 +2424,43 @@ Link is down to three symbols:
     definitions are fixed.
 
 The bench binary does not link yet. The inference engine is untouched throughout: parity 4.793 / 5.500 / 5.062 e-06.
+
+## The glob found the real disease: 25 duplicate symbols across legacy/new module pairs
+
+After the glob build, undefined references are ZERO and the remaining link failure is `multiple definition`. So it was
+mapped mechanically (nm over every object, list symbols with more than one definer):
+
+    g4_gpu_init / g4_gpu_destroy        gpu_gemma4.o            gpu_gemma4_forward.o
+    wubu_generate / wubu_model_init     wubu.o                  wubu_model.o / wubu_generate.o
+    wubu_model_checkpoint/rollback      wubu_model.o            wubu_model_ckpt.o
+    wubu_mobius_gyrate                  wubu_mobius.o           wubu_mobius_new.o
+    wubu_bonzi_empathy                  wubu_bonzi.o            wubu_bonzi2.o
+    wubu_diag_record                    wubu_diag.o             wubu_diagnosis.o
+    st_* (safetensors reader)           safetensors_reader.o    wubu_dims_stub.o
+    wubu_iq2xxs_grid_bytes/ksigns_bytes gguf_reader.o           dequant_iq2_xxs.o
+    wubu_cuda_alloc                     cuda_kernels.o          wubu_cuda_quant.o
+    wubu_mem_dedup                      wubu_agentic_mem.o      wubu_hopfield3.o
+    wubu_dims_sync_gpu                  wubu_dims_gpu.cu        wubu_dims_gpu_stub.c
+    quantized_matmul_from_q8            quantized_matmul.o      quantized_matmul_fixed.o
+    wubu_topk_route, wubu_ngram_cascade_*   (further pairs)
+
+This is not a build problem, it is the tree telling the truth: the bench's old hand-maintained list existed partly to
+avoid linking two copies of the same module. Glob discovery removed that accident and exposed the duplicates underneath.
+Every one of these is a legacy copy and a newer copy of the same concern, and the covenant is explicit that there is one
+owner per concern.
+
+Two were decidable without judgment and are done: `wubu_dims_gpu_stub.c` (a stub for a function `wubu_dims_gpu.cu`
+implements for real) and `quantized_matmul_fixed.c` (duplicate of `quantized_matmul.c`, defining its symbol and calling
+its static helper).
+
+**The rest must NOT be resolved by deleting whichever one the linker dislikes.** For each pair the canonical copy is the
+one the inference path actually calls, and the other is deleted from the tree -- not permanently skip-listed, because a
+skip list full of duplicates is the same disease with better manners. That decision needs one module at a time, checked
+against the call graph (nm/nm --defined-only plus a grep for the callers), and it is the correct next unit of work:
+  * `wubu.o` vs `wubu_model.o`/`wubu_generate.o` -- which file owns model init and generation now?
+  * `wubu_bonzi.o` vs `wubu_bonzi2.o`, `wubu_mobius.o` vs `wubu_mobius_new.o` -- the _new/2 copies are almost certainly
+    the keepers, but the old ones may still define something only they have.
+  * `gguf_reader.o` vs `dequant_iq2_xxs.o` for the IQ2XXS grid tables -- gguf_reader is the parity-critical owner.
+
+State: 563 C + 25 CUDA objects compile, zero undefined references, bench binary blocked only by these duplicates. The
+inference engine is untouched: parity 4.793 / 5.500 / 5.062 e-06.
