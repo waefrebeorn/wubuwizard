@@ -1765,10 +1765,19 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
     /* 4. relative bias table from the normed input, plus sinks. */
     float *rcl = in2_tensor_to_f32(ctx, &L->rel_clip, NULL);
     float *P = in2_tensor_to_f32(ctx, &L->rel_bias, NULL);
-    const int DREL = 16, EXT = cfg->swa_window;
+    /* The relative-projection width is 3*head_dim (the tensor is stored [d, 3*head_dim]), so DREL is
+     * 3*HD/NH. The old constant 16 produced NH*16, which equals 3*head_dim ONLY on the real model
+     * (24*16 = 384 = 3*128). The authored model stores 48 against 64, so the call read 1024 floats past the
+     * end of a 3072-float buffer: garbage, every hidden value non-finite, then the router crash. Deriving the
+     * width keeps both models exact instead of one lucky. */
+    const int RELW = 3 * HD;
+    const int DREL = (NH > 0 && RELW >= NH) ? RELW / NH : 16;
+    const int EXT = cfg->swa_window;
     /* Relative-position vectors are kept for every token instead of being recomputed inside the query loop:
      * the old code called this same projection once in the pre-pass and AGAIN for each query, n_tok times over,
      * on weights that do not depend on the query. */
+    if (DREL * NH != RELW)
+        fprintf(stderr, "[L%d] relative width %d does not split evenly over %d heads (DREL=%d)\n", il, RELW, NH, DREL);
     float *rs_all = (float *)calloc((size_t)n_tok * NH * DREL, sizeof(float));
     float *bias = (float *)calloc((size_t)NH * EXT, sizeof(float));
     float *sink = (float *)calloc((size_t)n_tok * NH, sizeof(float));
@@ -2846,7 +2855,14 @@ int in2_layer_full(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
     float *rcl = in2_tensor_to_f32(ctx, &L->rel_clip, NULL);
     float *P = in2_tensor_to_f32(ctx, &L->rel_bias, NULL);
     float *Wsk = in2_tensor_to_f32(ctx, &L->sink, NULL);
-    const int DREL = 16, EXT = 1024;
+    /* The relative-projection width is 3*head_dim (the tensor is stored [d, 3*head_dim]), so DREL is
+     * 3*HD/NH. The old constant 16 produced NH*16, which equals 3*head_dim ONLY on the real model
+     * (24*16 = 384 = 3*128). The authored model stores 48 against 64, so the call read 1024 floats past the
+     * end of a 3072-float buffer: garbage, every hidden value non-finite, then the router crash. Deriving the
+     * width keeps both models exact instead of one lucky. */
+    const int RELW = 3 * HD;
+    const int DREL = (NH > 0 && RELW >= NH) ? RELW / NH : 16;
+    const int EXT = 1024;
     float *rs = (float *)calloc((size_t)NH * DREL, sizeof(float));
     float *bias = (float *)calloc((size_t)NH * EXT, sizeof(float));
     float *sink = (float *)calloc((size_t)NH, sizeof(float));

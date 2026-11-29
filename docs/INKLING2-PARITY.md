@@ -115,3 +115,15 @@ tensor is exposed.
 The fix is to take the width from the tensor (`dims[1]`) and `DREL = width / NH`, not from a constant that
 happens to match one model. Until that lands, `IN2_NANSCAN=1` and the router's short-selection warning both
 fire on this path, and the ids it emits (1 7 184 50 0 117) are wrong whenever it does.
+
+### Fixed: the width is derived, and the NaN is gone
+
+`DREL` is now `3*head_dim / NH` at both call sites (batch and single-token), with a stderr audit whenever the
+width does not split evenly. Real model: 3*128/24 = 16, exactly as before, so nothing changes there. Authored
+model: 3*16/4 = 12, so the projection writes and reads 48 floats where it used to read 64.
+
+8 runs of `IN2_NO_KV=1` with `IN2_DEBUG=1 IN2_NANSCAN=1` after the fix: **NaN on 0 of 8** (was 4 of 6), and
+7 of 8 identical ids `1 7 184 50 117 212`.
+
+The eighth is a new, separate fault: `step 0 rc=-6` with no NaN warning and no NANSCAN line. It used to be
+hidden behind the over-read. That is the next thing to find.
