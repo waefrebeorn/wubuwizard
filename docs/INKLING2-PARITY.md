@@ -2765,3 +2765,23 @@ Recommended order, so each step is measurable on its own:
 
 Until (a) exists, the GPU question for the engine is not answerable by measurement -- which is the reason to build the
 exporter first rather than the loader.
+
+## f32 -> f16 encoder: integer bit work only, verified against hardware over 4M patterns
+
+The exporter the f16 GPU lane needs first requires float32 -> float16, and include/wubu_f16_bits.h -- the single owner
+of f16 encoding -- had only the f16 -> f32 direction. Added wubu_f16_bits_from_f32() there rather than in a tool, because
+a second converter in a second file is exactly the duplication this tree keeps punishing.
+
+It is pure integer bit work (no float, no library call): sign/magnitude split, NaN stays NaN with a non-zero payload
+(never collapses to inf), overflow saturates to inf, subnormal outputs are produced with round-to-nearest-even, and a
+mantissa carry is allowed to bump the exponent -- which is the correct direction for values just below a power of two.
+
+Verified against the hardware conversion (_Float16 cast) with tools/test_f16_encode.c:
+
+    checked=4003072   mismatches=0   nan cases compared=7965   differing=0
+
+Coverage: every one of the 256 exponents x 6 mantissa patterns (0, 1, mid, mid+1, max-1, max) x both signs, plus 4 million
+deterministic pseudo-random bit patterns. The NaN comparison requires both sides to BE NaN rather than bit-equal, because
+payload bits legitimately differ; anything that turned NaN into inf or changed a normal value would have been counted.
+
+This is the first piece of the exporter chain and the only one that could be finished and proven without the loader.

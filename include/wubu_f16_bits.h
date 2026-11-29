@@ -60,4 +60,51 @@ static inline uint16_t wubu_f16_from_bytes(const uint8_t *p, int big_endian)
                       : (uint16_t)(((uint16_t)p[1] << 8) | p[0]);
 }
 
+/* binary32 bits -> binary16 bits, integer bit work only (no float, no library call).
+ *
+ * Rounding is round-to-nearest-even, overflow saturates to infinity, and NaN stays NaN with a non-zero payload.
+ * Carries out of the mantissa are allowed to bump the exponent, which is exactly the correct rounding direction
+ * for the values that sit just below a power of two.
+ *
+ * The other direction lives above as wubu_f32_bits_from_f16(); this is the same header so there is one owner of
+ * f16 encoding, and no other file invents its own converter. */
+static inline uint16_t wubu_f16_bits_from_f32(uint32_t f)
+{
+    const uint32_t sign = (f >> 16) & 0x8000u;
+    const uint32_t mag  = f & 0x7fffffffu;
+
+    if (mag >= 0x7f800000u) {                       /* inf or NaN */
+        if (mag == 0x7f800000u) return (uint16_t)(sign | 0x7c00u);
+        uint16_t pay = (uint16_t)((mag >> 13) & 0x03ffu);
+        if (!pay) pay = 1u;                          /* NaN must not become inf */
+        return (uint16_t)(sign | 0x7c00u | pay);
+    }
+
+    const int e = (int)((mag >> 23) & 0xffu);
+    const uint32_t m = mag & 0x7fffffu;
+
+    if (e == 0) return (uint16_t)sign;               /* f32 subnormal: far below f16 range */
+
+    const int he = e - 127 + 15;
+    if (he >= 31) return (uint16_t)(sign | 0x7c00u); /* overflow -> inf */
+
+    if (he <= 0) {                                   /* f16 subnormal or zero */
+        const int sh = 13 + (1 - he);
+        if (sh >= 25) return (uint16_t)sign;
+        const uint32_t mm   = m | 0x800000u;         /* implicit leading 1, 24 bits */
+        const uint32_t q    = mm >> sh;
+        const uint32_t rem  = mm & ((1u << sh) - 1u);
+        const uint32_t half = 1u << (sh - 1);
+        uint32_t r = q;
+        if (rem > half || (rem == half && (r & 1u))) r++;
+        return (uint16_t)(sign | r);
+    }
+
+    const uint32_t q   = m >> 13;
+    const uint32_t rem = m & 0x1fffu;
+    uint16_t out = (uint16_t)(sign | ((uint32_t)he << 10) | q);
+    if (rem > 0x1000u || (rem == 0x1000u && (q & 1u))) out++;
+    return out;
+}
+
 #endif /* WUBU_F16_BITS_H */
