@@ -534,3 +534,27 @@ are upstream of the two instruments already in place.
 Next instrument, and it closes this: log at the TOP of in2_matvec_nt (before any lane is chosen) the tensor name,
 type, n_in, n_out, plus whether the output contains non-finite values after the call -- that covers every lane
 including borrow, kernel and GPU, which is where the previous two instruments stopped.
+
+## The contradiction: finite in, NaN out, across ONE call
+
+NTMAN (dispatcher, every lane) versus NANSTEP (buffer scan), both on the real model with IN2_NOFAST:
+
+    NTMAN  blk.0.attn_rel.weight type=8 nt=1 n_in=2304 n_out=384 -> no NaN reported
+    NANSTEP rs_all bad=384 first=0                                -> entirely NaN
+
+Between those two points in in2_layer_sliding there is exactly one operation:
+
+    for (int t = 0; t < n_tok; ++t) in2_l2_clip(rs_all + t*NH*DREL, rcl, NH, DREL, 8.0f);
+
+And the scale it consumes is clean in the file: blk.0.attn_rel_clip.weight, type 0, 384 elements, nan 0,
+range -1.43 .. 4.53.
+
+Finite data multiplied by a finite scale and clamped to a unit norm cannot produce NaN. So exactly two
+possibilities remain, and both are testable without another model run:
+
+  a) the rcl buffer the ENGINE hands to the clip is not the file's tensor (borrow path, wrong key/offset), or
+  b) in2_l2_clip writes outside its rows -- NH*DREL with DREL derived as 3*head_dim/NH, which is 16 here but
+     was a hardcoded 16 before this session, so an allocation and a walk that disagree by a stride would show up
+     exactly as "finite in, NaN out".
+
+That is where the next instrument goes: dump the pointer/values the clip receives, and its bounds.
