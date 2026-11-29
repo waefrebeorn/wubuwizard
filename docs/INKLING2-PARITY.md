@@ -2134,3 +2134,26 @@ be done when it can be gated properly rather than at the end of a long context. 
 The general lesson, which cost three attempts to learn: when a kernel must AGREE with an existing one, read its
 accumulation structure before writing a line. Fitting a structure from error magnitudes is guessing with extra steps --
 the same failure as guessing which branch was live instead of printing it.
+
+## RESOLVED: read the shape, matched it, bit-identical. IQ3_XXS fused and kept.
+
+Reading in2_dot_f32_avx2 instead of fitting its error gave the partition: two accumulators, s0 on elements 0-7/16-23/...,
+s1 on 8-15/24-31/..., merged once at the end. Each grid pair emits exactly 8 elements, so chunk c = 4*ib32 + l and, since
+4*ib32 is always even, chunk parity is just l parity -- s0 for even l, s1 for odd l, FMA (not mul-then-add).
+
+Result, first try:
+
+    self-check:  rel = 0.000e+00   exact_rows = 8/8      (bit-identical to dequantise + in2_dot_f32_avx2)
+    parity:      4.793e-06 / 5.500e-06 / 5.062e-06       (IDENTICAL to the pre-fusion baseline)
+    gate:        12 passed, 0 failed   set1 5.500e-06  set2 4.813e-06   (baseline digits exactly)
+    bench:       fused 1189 ms median vs control 1201 ms, spreads 39/44 -- not resolvable, direction positive
+
+This is the outcome the three earlier attempts could not reach, and the reason is worth stating plainly: they were not
+close, they were structured wrong. A fused kernel that must AGREE with an existing one has exactly one acceptable
+summation partition, and it is written in the file the whole time.
+
+Because the arithmetic is bit-identical, this costs nothing in accuracy -- there is no trade to weigh, unlike attempts 2
+and 3b which each spent set2's agreement for speed. That is the only condition under which a fused kernel should ship
+here, and it is now the standard: bit-identical or it does not go in.
+
+Kept. IQ3_XXS is no longer a dequantise-then-dot path, and the 5.68% profile entry is gone.

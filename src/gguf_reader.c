@@ -2842,6 +2842,102 @@ void dequantize_iq3_xxs_row(const uint8_t *data, float *output, int64_t n_elems)
     }
 }
 
+/* Fused IQ3_XXS whose summation PARTITION matches in2_dot_f32_avx2 exactly.
+ *
+ * That kernel keeps TWO accumulators -- s0 takes elements 0-7, 16-23, ... and s1 takes 8-15, 24-31, ... -- and merges
+ * them only at the end. Three earlier fused versions used ONE accumulator over 8-element strides, i.e. a different
+ * partition of the same products, and every one of them moved set2 away from the oracle (4.813e-06 -> 5.503/6.185e-06).
+ * This one reproduces the reference partition.
+ *
+ * The mapping is exact, not approximate: each grid pair emits exactly 8 consecutive elements, so chunk c is the pair at
+ * (ib32, l) with c = 4*ib32 + l. Since 4*ib32 is always even, chunk parity == l parity, so l even -> s0, l odd -> s1.
+ * FMA, as the reference uses -- not mul-then-add, which rounds differently in the other direction.
+ */
+__attribute__((target("avx2,fma")))
+static double in2_dot_iq3_xxs_avx2(const uint8_t *data, const float *x, int64_t n_elems) {
+    const int64_t n_blocks = (n_elems + QK_K - 1) / QK_K;
+    const __m256i vshift = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
+    const __m256i vone   = _mm256_set1_epi32(1);
+    __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
+    const float *xp = x;
+
+    for (int64_t b = 0; b < n_blocks; b++) {
+        const uint8_t *block = data + b * IQ3_XXS_BLOCK_SIZE;
+        const float d = gguf_f16_to_f32(wubu_f16_from_bytes(block, 0));
+        const uint8_t *qs = block + 2;
+        const uint8_t *ss = qs + 64;
+
+        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+            uint32_t aux32;
+            memcpy(&aux32, ss + 4 * ib32, 4);
+            const __m256 vdb = _mm256_set1_ps(d * (0.5f + (float)(aux32 >> 28)) * 0.5f);
+            const uint8_t *qsp = qs + 8 * ib32;
+
+            for (int l = 0; l < 4; ++l) {
+                const uint8_t signs = ksigns_iq2xs[(aux32 >> (7 * l)) & 127];
+                const uint8_t *g1 = (const uint8_t *)(iq3xxs_grid + qsp[2 * l + 0]);
+                const uint8_t *g2 = (const uint8_t *)(iq3xxs_grid + qsp[2 * l + 1]);
+                const float *xp8 = xp + (size_t)ib32 * 32 + (size_t)l * 8;
+
+                int32_t w1, w2;
+                memcpy(&w1, g1, 4);
+                memcpy(&w2, g2, 4);
+                const __m256i gi = _mm256_set_m128i(_mm_cvtepi8_epi32(_mm_cvtsi32_si128(w2)),
+                                                    _mm_cvtepi8_epi32(_mm_cvtsi32_si128(w1)));
+                const __m256 gf = _mm256_cvtepi32_ps(gi);
+                const __m256i bits = _mm256_and_si256(_mm256_srlv_epi32(_mm256_set1_epi32((int)signs), vshift), vone);
+                const __m256i mask = _mm256_slli_epi32(bits, 31);
+                const __m256 sv = _mm256_mul_ps(_mm256_xor_ps(gf, _mm256_castsi256_ps(mask)), vdb);
+                if ((l & 1) == 0) s0 = _mm256_fmadd_ps(sv, _mm256_loadu_ps(xp8), s0);
+                else              s1 = _mm256_fmadd_ps(sv, _mm256_loadu_ps(xp8), s1);
+            }
+        }
+        xp += QK_K;
+    }
+
+    const __m256 s = _mm256_add_ps(s0, s1);
+    __m128 lo = _mm256_castps256_ps128(s), hi = _mm256_extractf128_ps(s, 1);
+    lo = _mm_add_ps(lo, hi);
+    lo = _mm_hadd_ps(lo, lo);
+    lo = _mm_hadd_ps(lo, lo);
+    return (double)_mm_cvtss_f32(lo);
+}
+
+double in2_dot_iq3_xxs_f32(const uint8_t *data, const float *x, int64_t n_elems) {
+    if (getenv("IN2_NO_IQ3XS_SIMD") == NULL && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma"))
+        return in2_dot_iq3_xxs_avx2(data, x, n_elems);
+
+    static const uint8_t kmask[8] = {1, 2, 4, 8, 16, 32, 64, 128};
+    const int64_t n_blocks = (n_elems + QK_K - 1) / QK_K;
+    double total = 0.0;
+    const float *xp = x;
+    for (int64_t b = 0; b < n_blocks; b++) {
+        const uint8_t *block = data + b * IQ3_XXS_BLOCK_SIZE;
+        const float d = gguf_f16_to_f32(wubu_f16_from_bytes(block, 0));
+        const uint8_t *qs = block + 2;
+        const uint8_t *ss = qs + 64;
+        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+            uint32_t aux32; memcpy(&aux32, ss + 4 * ib32, 4);
+            const float db = d * (0.5f + (float)(aux32 >> 28)) * 0.5f;
+            const uint8_t *qsp = qs + 8 * ib32;
+            for (int l = 0; l < 4; ++l) {
+                const uint8_t signs = ksigns_iq2xs[(aux32 >> (7 * l)) & 127];
+                const uint8_t *g1 = (const uint8_t *)(iq3xxs_grid + qsp[2 * l + 0]);
+                const uint8_t *g2 = (const uint8_t *)(iq3xxs_grid + qsp[2 * l + 1]);
+                const float *xp8 = xp + (size_t)ib32 * 32 + (size_t)l * 8;
+                for (int j = 0; j < 4; ++j) {
+                    float v1 = (float)(int8_t)g1[j], v2 = (float)(int8_t)g2[j];
+                    if (signs & kmask[j])     v1 = -v1;
+                    if (signs & kmask[j + 4]) v2 = -v2;
+                    total += (double)((db * v1) * xp8[j]) + (double)((db * v2) * xp8[j + 4]);
+                }
+            }
+        }
+        xp += QK_K;
+    }
+    return total;
+}
+
 // ========== IQ3_S Dequantization (3.4375 bpw, reference llama.cpp) ==========
 
 // iq3s_grid: 512 entries, each uint32 packs 4 int8 values
