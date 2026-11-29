@@ -2295,7 +2295,10 @@ static int in2_moe_batch(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wu
 
     int *idx = (int *) malloc((size_t) CH * TOPK * sizeof(int));
     float *wt = (float *) malloc((size_t) CH * TOPK * sizeof(float));
-    float *ok = (float *) malloc((size_t) CH * TOPK * d * sizeof(float));
+    /* Zeroed, not just allocated. Each lane writes the expert slabs it uses and then reads them back through the
+     * `ok = eo + k*d` view, so an unwritten slab is not a latent value but a live input to out += w*ok*dsc: on a
+     * recycled heap that is allocator garbage, and garbage read as float is frequently NaN. */
+    float *ok = (float *) calloc((size_t) CH * TOPK * (size_t) d, sizeof(float));
     int *cnt = (int *) malloc((size_t) NE * sizeof(int));
     int *start = (int *) malloc(((size_t) NE + 1) * sizeof(int));
     int *fill = (int *) malloc((size_t) NE * sizeof(int));

@@ -787,3 +787,23 @@ The test that distinguishes these is a sentinel, not another scan of the inputs:
 value (e.g. 1e30f) before the call and report any index still holding it afterwards. An untouched tail names the
 exact bug; a fully-written buffer sends the question back to the stride arithmetic with the input side already
 excluded.
+
+## calloc did not fix it -- so the finite/finite evidence must be about a different array
+
+The sentinel question was answered by construction: lane 3's ok points into a malloc'd CH*TOPK*d buffer whose slabs are
+written before they are read. Zeroing that buffer changed nothing:
+
+    MOENAN il=0 rc=0 bad_out=2304 bad_in=0 of 2304 paths=0/0/8/0/0   (identical to before)
+
+So the NaN is not allocator garbage -- it is produced by the arithmetic, on operands that my instruments report as
+finite. Finite * finite * finite cannot be NaN, and adding a finite term to zero cannot be NaN. One of the three
+"finite" claims must therefore be about a DIFFERENT object than the code consumes, and the file makes that easy to do:
+in2_moe has `wt` next to the router's `w`, `ok` as both a local name and a pointer into `eo`, and lane 3 reads
+`w[k]`, `ok[i]`, `dsc`, `gsc` through names that are also used elsewhere in the function.
+
+The instrument for that is pointer identity, not values: print the ADDRESS of x, out, w, ds, gs and gy in in2_moe's
+entry and again inside lane 3, and print the address of the buffer MOENAN scans in the caller. If any pair differs,
+the scan was reporting on an array nobody used, and the whole elimination chain above it needs re-reading with the
+right addresses.
+
+That is the correct next step and it is cheap: one run, six addresses, no arithmetic.
