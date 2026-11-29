@@ -2092,6 +2092,59 @@ void dequantize_iq2_xxs_row(const uint8_t *data, float *output, int64_t n_elems)
     }
 }
 
+/* in2_dot_iq2_xxs_f32 -- fused IQ2_XXS dot against an f32 activation.
+ *
+ * Mirrors dequantize_iq2_xxs_row EXACTLY (d f16, qs16[32]; per 32 values db = d*(0.5+(aux32[1]>>28))*0.25,
+ * grid = iq2xxs_grid[aux8[l]], signs = ksigns_iq2xs[(aux32[1]>>7l)&127], value = db*grid[j] with the sign bit
+ * flipping it). The grid bytes are absolute magnitudes, which is why the sign is applied as a float sign flip and
+ * never as (grid-8) -- the comment in the scalar reference records that bug being fixed once already.
+ *
+ * 0.621 G elements per token and the largest type with no fused kernel; scalar dequant was its whole cost.
+ */
+__attribute__((target("avx2,fma")))
+static float in2_dot_iq2_xxs_blk(const uint8_t *block, const float *x)
+{
+    const float d = gguf_f16_to_f32(wubu_f16_from_bytes(block, 0));
+    const uint16_t *qs16 = (const uint16_t *)(const void *)(block + 2);
+    const __m256i bitv = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+    const __m256i sgnb = _mm256_set1_epi32((int)0x80000000u);
+    double total = 0.0;
+    for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+        uint32_t aux32[2];
+        memcpy(aux32, qs16 + 4 * ib32, 2 * sizeof(uint32_t));
+        const uint8_t *aux8 = (const uint8_t *)aux32;
+        const float db = d * (0.5f + (float)(aux32[1] >> 28)) * 0.25f;
+        const float *xp = x + ib32 * 32;
+        __m256 acc = _mm256_setzero_ps();
+        for (int l = 0; l < 4; ++l) {
+            const uint64_t g = iq2xxs_grid[aux8[l]];
+            const __m128i gb = _mm_loadl_epi64((const __m128i *)(const void *)&g);
+            const __m256 gf = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(gb));
+            const uint8_t signs = ksigns_iq2xs[(aux32[1] >> (7 * l)) & 127];
+            const __m256i sb = _mm256_set1_epi32((int)signs);
+            const __m256i hit = _mm256_cmpeq_epi32(_mm256_and_si256(sb, bitv), bitv);
+            const __m256 sgn = _mm256_castsi256_ps(_mm256_and_si256(hit, sgnb));
+            const __m256 v = _mm256_xor_ps(gf, sgn);
+            acc = _mm256_fmadd_ps(v, _mm256_loadu_ps(xp + l * 8), acc);
+        }
+        float lane[8];
+        _mm256_storeu_ps(lane, acc);
+        double t = 0.0;
+        for (int k = 0; k < 8; ++k) t += (double)lane[k];
+        total += (double)db * t;
+    }
+    return (float)total;
+}
+
+__attribute__((target("avx2,fma")))
+float in2_dot_iq2_xxs_f32(const uint8_t *row, const float *x, int n_in)
+{
+    const int nb = n_in / QK_K;
+    double sum = 0.0;
+    for (int b = 0; b < nb; ++b) sum += (double)in2_dot_iq2_xxs_blk(row + (size_t)b * IQ2_XXS_BLOCK_SIZE, x + b * QK_K);
+    return (float)sum;
+}
+
 // ========== IQ2_XS Dequantization (2.125 bpw) ==========
 // block_iq2_xs: d(fp16,2) + qs[64] + qh[32] + scales[10] = 108 bytes per 256 elements
 // Reference: llama.cpp ggml-quants.c dequantize_row_iq2_xs()

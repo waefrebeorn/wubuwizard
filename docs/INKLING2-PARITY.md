@@ -1386,3 +1386,21 @@ So the work is now a queue with sizes attached, not a guess: IQ2_XXS (0.621 G), 
 Q6_K (0.248 G). None of them has a fused dot today -- `grep` for dot_row_iq2_xxs / dot_row_iq3_s / dot_row_nvfp4
 returns nothing -- so each needs a kernel mirroring its scalar dequantiser, verified against that dequantiser on real
 rows, and admitted only if the default lane stays at or below 1e-5.
+
+## IQ2_XXS fused: -12% wall time, parity held
+
+The largest type with no kernel (0.621 G elements per token) now has one, mirroring dequantize_iq2_xxs_row: grid
+magnitudes are absolute, so the sign from ksigns_iq2xs is applied as a FLOAT SIGN FLIP, never as (grid-8) -- the scalar
+reference carries a comment about that exact bug being fixed once already.
+
+    self-check vs the scalar dequantiser on 8 real rows:  rel_max 2.825e-06
+    oracle, 3 tokens:  4.272e-06 / 6.553e-06 / 4.603e-06    argmax MATCH x3
+    gate: 12 passed, 0 failed (set1 6.553e-06, set2 5.119e-06)
+    wall time: 5.86 s / 6.05 s   against 6.65 s with the kernel off (IN2_NO_I2KERN) -- about 12%
+
+AND THE FIRST WIRING WAS DEAD, caught by the check printing nothing at all: this kernel was first placed in
+in2_matvec_quant_nt, where it never ran. The MoE reaches the expert matvec through quant_mt -> in2_matvec_quant, not
+through quant_nt. Identical parity before and after that first wiring was not evidence of equivalence -- it was evidence
+that nothing had changed. Fourth time this session that a silent instrument, not a wrong answer, was the tell.
+
+Queue after this: NVFP4 (0.319 G), IQ3_S (0.271 G), Q6_K (0.248 G), Q5_K (0.088 G), Q4_K (0.066 G).

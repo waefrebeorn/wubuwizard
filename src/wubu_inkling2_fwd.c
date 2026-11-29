@@ -834,6 +834,52 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
             free(slab42);
         }
     }
+    /* IQ2_XXS: 0.621 G elements per token -- the largest type in the model with no fused kernel, so it was pure
+     * scalar dequant. The MoE does NOT reach in2_matvec_quant_nt (it goes quant_mt -> quant -> here), which is why the
+     * first wiring of this kernel never ran: IN2_I2CHECK printed nothing at all.
+     * IN2_I2CHECK compares against dequantize_iq2_xxs_row on real rows of this tensor. */
+    if (t && t->info && t->info->ggml_type == 16 && (n_in % 256) == 0 && n_out > 0 &&
+        getenv("IN2_NO_I2KERN") == NULL) {
+        const int64_t rb16 = gguf_raw_size(16, n_in);
+        const int64_t bo16 = (elem_off == 0) ? 0 : gguf_raw_size(16, elem_off);
+        if (rb16 > 0 && bo16 >= 0) {
+            unsigned char *slab16 = (unsigned char *)malloc((size_t)rb16 * (size_t)n_out);
+            if (slab16) {
+                wubu_in2_tensor_t sh = *t;
+                sh.file_offset = t->file_offset + bo16;
+                const unsigned char *msrc = wubu_inkling2_map_ptr(ctx, &sh);
+                if (msrc || wubu_inkling2_read(ctx, &sh, slab16, rb16 * n_out) == WUBU_INKLING2_OK) {
+                    const unsigned char *src = msrc ? msrc : slab16;
+                    if (getenv("IN2_I2CHECK")) {
+                        static int done16;
+                        if (!done16) {
+                            done16 = 1;
+                            float *row = (float *)malloc((size_t)n_in * sizeof(float));
+                            float *xx  = (float *)malloc((size_t)n_in * sizeof(float));
+                            if (row && xx) {
+                                for (int i = 0; i < n_in; ++i) xx[i] = sinf((float)i * 0.01f);
+                                double worst = 0.0;
+                                for (int o = 0; o < 8 && o < n_out; ++o) {
+                                    dequantize_iq2_xxs_row(src + (size_t)o * (size_t)rb16, row, n_in);
+                                    const double ref = in2_dot_f32_avx2(row, xx, n_in);
+                                    const double got = in2_dot_iq2_xxs_f32(src + (size_t)o * (size_t)rb16, xx, n_in);
+                                    const double rel = fabs(got - ref) / (fabs(ref) > 1e-9 ? fabs(ref) : 1.0);
+                                    if (rel > worst) worst = rel;
+                                }
+                                fprintf(stderr, "I2CHECK rows=8 rel_max=%.3e n_out=%d\n", worst, n_out);
+                                free(row); free(xx);
+                            }
+                        }
+                    }
+                    for (int o = 0; o < n_out; ++o)
+                        y[o] = in2_dot_iq2_xxs_f32(src + (size_t)o * (size_t)rb16, x, n_in);
+                    free(slab16);
+                    return WUBU_INKLING2_OK;
+                }
+                free(slab16);
+            }
+        }
+    }
     /* IQ1_S: the 6 expert tensors that hold most of the file, and one of the two types measured to own the fast
      * lane's error. Fused f32-activation dot, so the activation is never quantised. */
     if (t && t->info && t->info->ggml_type == 19 && (n_in % 256) == 0 && n_out > 0 &&
@@ -2549,6 +2595,52 @@ int in2_matvec_quant_nt(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_
             fprintf(stderr, "NT ty=%d sup=%d ver=%d align=%d n_in=%d n_out=%d nt=%d (%s)\n",
                     ty, wubu_iq_supported(ty), in2_ty_verified(ty), (n_in % be) == 0, n_in, n_out, nt,
                     (t && t->info && t->info->name[0]) ? t->info->name : "?");
+        }
+    }
+    /* IQ2_XXS: 0.621 G elements per token, the largest type with no fused kernel -- pure scalar dequant until now.
+     * The check under IN2_I2CHECK compares this kernel against dequantize_iq2_xxs_row on REAL rows of THIS tensor,
+     * because the only kernel of this family that was ever wrong was wrong in a way its own probe could not see. */
+    if (ty == 16 && (n_in % 256) == 0 && n_out > 0 && getenv("IN2_NO_I2KERN") == NULL) {
+        const int64_t rb2 = gguf_raw_size(16, n_in);
+        if (rb2 > 0) {
+            unsigned char *slab2 = (unsigned char *)malloc((size_t)rb2 * (size_t)n_out);
+            if (slab2) {
+                wubu_in2_tensor_t sh = *t;
+                const int64_t bo2 = (elem_off == 0) ? 0 : gguf_raw_size(16, elem_off);
+                sh.file_offset = t->file_offset + bo2;
+                const unsigned char *msrc = (bo2 >= 0) ? wubu_inkling2_map_ptr(ctx, &sh) : NULL;
+                if (bo2 >= 0 && (msrc || wubu_inkling2_read(ctx, &sh, slab2, rb2 * n_out) == WUBU_INKLING2_OK)) {
+                    const unsigned char *src = msrc ? msrc : slab2;
+                    if (getenv("IN2_I2CHECK")) {
+                        static int done;
+                        if (!done) {
+                            done = 1;
+                            float *row = (float *)malloc((size_t)n_in * sizeof(float));
+                            float *xx = (float *)malloc((size_t)n_in * sizeof(float));
+                            if (row && xx) {
+                                for (int i = 0; i < n_in; ++i) xx[i] = sinf((float)i * 0.01f);
+                                double worst = 0.0;
+                                for (int o = 0; o < 8 && o < n_out; ++o) {
+                                    dequantize_iq2_xxs_row(src + (size_t)o * (size_t)rb2, row, n_in);
+                                    const double ref = in2_dot_f32_avx2(row, xx, n_in);
+                                    const double got = in2_dot_iq2_xxs_f32(src + (size_t)o * (size_t)rb2, xx, n_in);
+                                    const double rel = fabs(got - ref) / (fabs(ref) > 1e-9 ? fabs(ref) : 1.0);
+                                    if (rel > worst) worst = rel;
+                                }
+                                fprintf(stderr, "I2CHECK rows=8 rel_max=%.3e\n", worst);
+                                free(row); free(xx);
+                            }
+                        }
+                    }
+                    for (int i = 0; i < nt; ++i)
+                        for (int o = 0; o < n_out; ++o)
+                            Y[(size_t)i * (size_t)n_out + (size_t)o] =
+                                in2_dot_iq2_xxs_f32(src + (size_t)o * (size_t)rb2, X + (size_t)i * n_in, n_in);
+                    free(slab2);
+                    return WUBU_INKLING2_OK;
+                }
+                free(slab2);
+            }
         }
     }
     int moe_exact = 0;
