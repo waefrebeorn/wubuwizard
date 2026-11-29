@@ -3,15 +3,15 @@
 
 set -e
 
-# Paths
-SRC_DIR="/home/wubu/wubuwizard"
+# Paths -- derived from this script's own location so the tree can move (BRAIN_ROOT overrides)
+SRC_DIR="${BRAIN_ROOT:-$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)}"
 BUILD_DIR="$SRC_DIR/build"
 TOOLS_DIR="$SRC_DIR/tools"
 SRC="$SRC_DIR/src"
 INC="$SRC_DIR/include"
 
 CC="gcc"
-NVCC="/usr/local/cuda-13.1/bin/nvcc"
+NVCC="${NVCC:-/usr/local/cuda/bin/nvcc}"   # CUDA 13.5 system-wide; override with NVCC= for another toolkit
 CFLAGS="-O3 -march=native -Wall -Wextra -std=c11 -D_POSIX_C_SOURCE=200809L -I$INC"
 NVCC_FLAGS="-O3 -std=c++17 -I$INC -arch=native --ptxas-options=-v -DGPU_SUPPORT -DDEF_N_EXPERTS=256 -DDEF_N_ACTIVE_EXPTS=8 -DDEF_D_FF=512 -DDEF_SHARED_D_FF=512 -DDEF_D_MODEL=2048"
 LDFLAGS="-pthread -L/usr/local/cuda-13.1/lib64 -L/usr/lib/wsl/lib -lcublas -lcudart -lcuda -lcurand -lstdc++ -fopenmp"

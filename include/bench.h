@@ -365,10 +365,7 @@ void gpu_gqa_prefill(cublasHandle_t cublas_h, cudaStream_t stream,
 
 #ifdef __cplusplus
 }
+#endif
 #endif /* WUBU_HAVE_CUDA */
 
-#ifdef __cplusplus
-}
-#endif
-
-#endif // WUBU_BENCH_H
+#endif /* WUBU_BENCH_H */

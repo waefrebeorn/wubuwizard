@@ -2307,3 +2307,46 @@ IDENTICAL to the last digit at every thread count. Two conclusions, one of them 
 
 This also means every "the digits moved" observation in this document is a real arithmetic change and never a scheduling
 artefact, which is what makes the parity digits usable as an acceptance test at all.
+
+## GPU lane: CUDA 13.5 installed, sm_120 native, three header bugs fixed
+
+The GPU path was blocked because the only toolkit on the box was CUDA 12.0, which cannot emit sm_120 code at all (the
+RTX 5050 is compute capability 12.0; 12.0 tops out at sm_90), and `build_bench.sh` hardcoded `/usr/local/cuda-13.1/bin/nvcc`
+which did not exist.
+
+Installed CUDA 13.5.37 system-wide from NVIDIA's ubuntu2404 repo (cuda-nvcc-13-5 + cuda-cudart-dev-13-5). nvcc now at
+/usr/local/cuda/bin/nvcc, `nvvm/bin/cicc` present, and `--list-gpu-arch` lists compute_120/121.
+
+Native sm_120 verified with a smoke kernel -- not PTX JIT, actual native code:
+
+    device: NVIDIA GeForce RTX 5050 Laptop GPU  sm_120
+    vadd 1M floats:  bad=0/1048576
+    fma_loop 2M/thread:  387.65 ms  =  10819.9 GFLOP/s FP32
+
+Three genuine bugs surfaced the moment nvcc 13.5 was pointed at the GPU sources, all of them pre-existing and all in
+headers that the CPU build never exercises:
+
+1. `include/bench.h` had CRLF line endings, so `#ifndef WUBU_BENCH_H\r` could not match its `#endif` -- "unterminated
+   #ifndef". Converted 374 line endings to LF.
+2. `include/bench.h` also had a duplicated `extern "C"` close (a stray `}`) at the tail; replaced with the correct
+   three-level close (__cplusplus, WUBU_HAVE_CUDA, include guard).
+3. `include/wubu_moe.h` defined its short aliases (N_EXPERTS, N_ACTIVE_EXPTS, D_FF, SHARED_D_FF) INSIDE the
+   `#ifndef DEF_N_EXPERTS` defaults block. Any build that passes -DDEF_N_EXPERTS (which build_bench.sh does) skips that
+   block and silently loses every alias. Moved the aliases and DEF_D_MODEL outside the guard.
+
+`tools/build_bench.sh` also had `/home/wubu/wubuwizard` as a literal source root -- a path that no longer exists -- so it
+compiled nothing; SRC_DIR is now derived from the script's own location (BRAIN_ROOT overrides) and NVCC is overridable
+with a /usr/local/cuda/bin/nvcc default.
+
+Result: `wubu_cuda_attn_ops.cu`, `wubu_cuda_bench.cu` and `wubu_model_gpu.cu` all compile clean for sm_120.
+
+Still broken, and now precisely characterised: `cuda_kernels.cu` fails with 22 errors, and they are not CUDA-13
+regressions -- they are structural. Two classes:
+  * `ssm_warp_scan_kernel<d / WARP_SIZE, d>` at :697 passes a RUNTIME variable as a template argument; template arguments
+    must be compile-time constants, so this cannot have compiled under any CUDA version. It needs instantiation for the
+    real d (2304 for this model) plus a dispatch.
+  * `__shared__ float sh_k[SSM_D_STATE]` at :1431-1481 where SSM_D_STATE is a runtime value -- a VLA with static storage
+    duration, illegal in device code at any version. These need to become compile-time constants or dynamic shared memory.
+
+CPU side unaffected by all of the above: parity is byte-identical at 4.793 / 5.500 / 5.062 e-06 after the header changes,
+argmax matching, and the engine builds clean.

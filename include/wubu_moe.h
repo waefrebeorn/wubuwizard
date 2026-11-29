@@ -21,8 +21,14 @@ extern "C" {
 #define DEF_N_ACTIVE_EXPTS  8     // top-k experts per token
 #define DEF_D_FF            512   // expert intermediate dimension
 #define DEF_SHARED_D_FF     512   // shared expert intermediate dimension
+#endif
+#ifndef DEF_D_MODEL
+#define DEF_D_MODEL         2048  // hidden dimension
+#endif
 
-/* Short aliases used by the engine sources; the DEF_ names are the canonical ones. */
+/* Short aliases used by the engine sources; the DEF_ names are the canonical ones.
+ * Defined OUTSIDE the defaults guard: a build that passes -DDEF_N_EXPERTS=... (build_bench.sh does)
+ * skips the defaults block, and nesting these inside it silently lost N_ACTIVE_EXPTS et al. */
 #ifndef N_EXPERTS
 #  define N_EXPERTS        DEF_N_EXPERTS
 #endif
@@ -34,8 +40,6 @@ extern "C" {
 #endif
 #ifndef SHARED_D_FF
 #  define SHARED_D_FF      DEF_SHARED_D_FF
-#endif
-#define DEF_D_MODEL         2048  // hidden dimension
 #endif
 
 // MoE weights for one layer
