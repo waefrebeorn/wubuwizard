@@ -760,6 +760,40 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
      * reports what exists in the translation unit, which is not the same thing as what has been proven: a
      * half-finished type returning 1 silently changed the logit from 29.67 to 22.52, and a 7-logit drift with the
      * top token unchanged is exactly the failure a "supported=1" flag cannot catch. */
+    /* IQ1_S: the 6 expert tensors that hold most of the file, and one of the two types measured to own the fast
+     * lane's error. Fused f32-activation dot, so the activation is never quantised. */
+    if (t && t->info && t->info->ggml_type == 19 && (n_in % 256) == 0 && n_out > 0 &&
+        getenv("IN2_NO_I1KERN") == NULL) {
+        const int64_t rb19 = gguf_raw_size(19, n_in);
+        if (rb19 > 0) {
+            const int64_t bo19 = (elem_off == 0) ? 0 : gguf_raw_size(19, elem_off);
+            unsigned char *slab = (unsigned char *)malloc((size_t)rb19 * (size_t)n_out);
+            if (slab && bo19 >= 0) {
+                wubu_in2_tensor_t sh = *t;
+                sh.file_offset = t->file_offset + bo19;
+                const unsigned char *msrc = wubu_inkling2_map_ptr(ctx, &sh);
+                if (msrc || wubu_inkling2_read(ctx, &sh, slab, rb19 * n_out) == WUBU_INKLING2_OK) {
+                    const unsigned char *src = msrc ? msrc : slab;
+                    for (int o = 0; o < n_out; ++o)
+                        y[o] = in2_dot_iq1s_f32(src + (size_t)o * (size_t)rb19, x, n_in);
+                    if (getenv("IN2_I1CHECK")) {
+                        float *row = (float *)malloc((size_t)n_in * sizeof(float));
+                        if (row) {
+                            dequantize_iq1_s_row(src, row, n_in);
+                            const double ref = in2_dot_f32_avx2(row, x, n_in);
+                            fprintf(stderr, "I1CHECK %-32s n_in=%d n_out=%d off=%lld fused=%g ref=%g d=%g\n",
+                                    t->info->name ? t->info->name : "?", n_in, n_out, (long long)elem_off,
+                                    (double)y[0], ref, (double)y[0] - ref);
+                            free(row);
+                        }
+                    }
+                    free(slab);
+                    return WUBU_INKLING2_OK;
+                }
+            }
+            free(slab);
+        }
+    }
     /* IQ4_XS goes through the fused f32-activation kernel instead of the int8 one.
      *
      * Same packed weights, same 136-byte blocks -- but the activation is multiplied as it stands, so the 0.2-nat

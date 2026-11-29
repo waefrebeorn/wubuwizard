@@ -830,6 +830,56 @@ float in2_dot_iq4_xs_f32(const uint8_t *row, const float *x, int n_in)
 }
 #endif
 
+/* in2_dot_iq1s_blk / in2_dot_iq1s_f32 -- fused IQ1_S dot against an f32 activation.
+ *
+ * Same motivation as the IQ4_XS kernel and the same verification discipline: decode the 1-bit grid in registers,
+ * multiply against the activation as it stands (no Q8_K, so no int8 error), and never materialise the weights.
+ * IQ1_S matters far more than IQ4_XS did: it is the 6 expert tensors that hold most of the 8.5 GB file.
+ *
+ * Layout (ggml block_iq1_s, 50 bytes): d f16, qs[32], qh[8] u16. Per 32 values:
+ *   dl = d*(2*((qh>>12)&7)+1), delta = +-IQ1S_DELTA, idx = qs[4*ib+l] | (((qh>>3l)&7)<<8),
+ *   value = dl*(grid[idx][j] + delta)
+ */
+__attribute__((target("avx2,fma")))
+static float in2_dot_iq1s_blk(const uint8_t *blk, const float *x)
+{
+    const float d = gguf_f16_to_f32(wubu_f16_from_bytes(blk, 0));
+    const uint8_t *qs = blk + 2;
+    const uint8_t *qhp = blk + 34;
+    __m256 acc = _mm256_setzero_ps();
+    for (int ib = 0; ib < 8; ++ib) {
+        const uint16_t qh = (uint16_t)(qhp[2 * ib] | (qhp[2 * ib + 1] << 8));
+        const float dl = d * (float)(2 * ((qh >> 12) & 7) + 1);
+        const float delta = (qh & 0x8000) ? -IQ1S_DELTA : IQ1S_DELTA;
+        const __m256 vdl = _mm256_set1_ps(dl);
+        const __m256 vdd = _mm256_set1_ps(dl * delta);
+        const float *xp = x + ib * 32;
+        for (int l = 0; l < 4; ++l) {
+            const int idx = qs[ib * 4 + l] | (((qh >> (3 * l)) & 7) << 8);
+            const __m128i gb = _mm_loadl_epi64((const __m128i *)(const void *)&iq1s_grid[idx]);
+            const __m256 gf = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(gb));
+            const __m256 v = _mm256_fmadd_ps(gf, vdl, vdd);
+            acc = _mm256_fmadd_ps(v, _mm256_loadu_ps(xp + l * 8), acc);
+        }
+    }
+    float lane[8];
+    _mm256_storeu_ps(lane, acc);
+    double t = 0.0;
+    for (int k = 0; k < 8; ++k) t += (double)lane[k];
+    return (float)t;
+}
+
+__attribute__((target("avx2,fma")))
+float in2_dot_iq1s_f32(const uint8_t *row, const float *x, int n_in)
+{
+    const int nb = n_in / 256;
+    double sum = 0.0;
+    for (int b = 0; b < nb; ++b)
+        sum += (double)in2_dot_iq1s_blk(row + (size_t)b * 50, x + (size_t)b * 256);
+    return (float)sum;
+}
+
+
 
 void dequantize_iq4_xs_row(const uint8_t *data, float *output, int64_t n_elems) {
     // Reference: llama.cpp ggml-quants.c dequantize_row_iq4_xs()

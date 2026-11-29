@@ -106,6 +106,9 @@ void gguf_dequantize(const uint8_t *data, int ggml_type, int64_t n_elems, float 
 /* Fused IQ4_XS row dot against an f32 activation (no activation quantisation); see gguf_reader.c. */
 float in2_dot_iq4_xs_f32(const uint8_t *row, const float *x, int n_in);
 
+/* Fused IQ1_S row dot against an f32 activation; see gguf_reader.c. */
+float in2_dot_iq1s_f32(const uint8_t *row, const float *x, int n_in);
+
 // Find a tensor by name
 gguf_tensor_info* gguf_find_tensor(gguf_ctx *ctx, const char *name);
 

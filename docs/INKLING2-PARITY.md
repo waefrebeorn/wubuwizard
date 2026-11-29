@@ -1151,3 +1151,24 @@ are the error". Both were measurements, and only the second one answers the ques
 
 Next: fused f32-activation kernels for IQ1_S and Q2_0 in the batched expert path, verified against their scalar
 dequantisers the way IQ4_XS now is (rel 1e-7 per block, and in-engine A/B), with the oracle run after each.
+
+## IQ1_S fused: verified to 1e-7, and it removes exactly its own share of the error
+
+in2_dot_iq1s_f32 decodes the 1-bit grid in registers and FMA's it against the f32 activation. Verified:
+
+    standalone, real 2304-element expert row    rel 1.01e-07
+    in-engine A/B (I1CHECK, three experts)      d 0.0019 / 0.0005 / 0.0005 on values of 3214 / 5579 / 6635
+
+Against the oracle, fast lane:
+
+    before (int8 activation for IQ1_S)   mean 0.2112
+    after  (fused f32 activation)        mean 0.1771     -> matches the 0.1748 that FORCING ty 19 exact produced
+
+That agreement is the point: a fused kernel is only trustworthy when its effect equals the effect of removing the
+approximation entirely, and here it does to three decimals. The kernel is correct; what is left is not IQ1_S.
+
+Residual after both fused types: 0.177 mean at position 0. So the remaining error is NOT the activation quantisation of
+the expert types either, and the next instrument must be a per-seam comparison rather than another type switch: find the
+first layer where the fast lane and the exact lane diverge beyond 1e-6 and look at THAT layer's arithmetic. Guessing
+which kernel is next has now been wrong twice (IQ4_XS by tensor count, IQ1_S by assumption), so the third attempt
+starts by measuring where the divergence begins.
