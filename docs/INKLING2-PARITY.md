@@ -1896,3 +1896,35 @@ Either the attention block is serial (and it would then be the target), or the p
 tokens cannot overlap. Both are one measurement away, and the instrument for it exists (in2_phase: mix/q/kv/rel+sgn/attn/
 gate+wo/resconv/moe) but its print block has never fired in this session -- that is the next thing to fix, because a
 timer whose output never appears is indistinguishable from no timer at all.
+
+## The phase timer fires now, and 19% of layer time has no owner
+
+The in2_phase report existed but was unreachable: it sat inside the head block gated on IN2_FAST, so in the default lane
+every IN2_TIMETY run printed nothing from it. Moved to where it always runs:
+
+    1 thread, 1 token:   PHASE layers=0.902 s  sum=0.732 s
+      moe          0.441 s   60.2%
+      q            0.120 s   16.4%
+      gate+wo      0.119 s   16.2%
+      k+v+conv     0.038 s    5.1%
+      attn         0.005 s    0.7%
+      rel+sink     0.008 s    1.1%
+      mix/resconv  0.002 s    0.3%
+      head         0.054 s   (outside the layer sum)
+
+Two things follow.
+
+First, the MoE is 60% of layer time and q + gate+wo are 33% between them -- so the attention matvecs are nearly as
+expensive as the experts, which the earlier gprof agreed with (Q8_0 10.9%, Q6_K 9.8%) and the element table did not
+(attention was only 1.29 G of 4.06 G).
+
+Second, and less comfortable: 0.902 - 0.732 = 0.170 s, 19% of layer time, is not attributed to ANY phase. Norms, the
+loop machinery, the token loop, buffer handling -- all of it lives in that gap. That is a bigger single item than
+k+v+conv, attn and rel+sink combined, and nothing in the phase list accounts for it.
+
+That gap is also the most likely home of the serial 0.34: it is work that runs outside every parallel region by
+construction, and Amdahl's coefficient has to come from somewhere.
+
+Next: bracket the gap -- norms and the loop/token machinery -- rather than optimising anything already named. The phase
+list says the MoE and the attention projections are 93% of the MEASURED work and already parallel; the 19% that is
+missing is the only place an unattributed 34% serial fraction can hide.

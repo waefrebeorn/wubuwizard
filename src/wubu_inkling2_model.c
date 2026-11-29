@@ -578,6 +578,23 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
             free(Wo);
         }
     }
+    /* Phase breakdown, OUTSIDE the head block.
+     *
+     * The existing in2_phase report lives inside `if (!head_done)`'s predecessor -- the block gated on IN2_FAST -- so in
+     * the default lane it has been unreachable since that gate was added. Every IN2_TIMETY run this session printed
+     * nothing from it, which is indistinguishable from a timer that does not exist. Printing here means it fires in
+     * whatever lane is running.
+     */
+    if (getenv("IN2_TIMETY")) {
+        extern double in2_phase[8], in2_lay_sec;
+        static const char *pn[8] = {"mix", "q", "k+v+conv", "rel+sink", "attn", "gate+wo", "resconv", "moe"};
+        double tot = 0.0;
+        for (int i = 0; i < 8; ++i) tot += in2_phase[i];
+        fprintf(stderr, "PHASE layers=%.3f s  sum=%.3f s\n", in2_lay_sec, tot);
+        for (int i = 0; i < 8; ++i)
+            fprintf(stderr, "  %-10s %7.3f s  %5.1f%%\n", pn[i], in2_phase[i],
+                    tot > 0 ? 100.0 * in2_phase[i] / tot : 0.0);
+    }
     const double _fw2 = in2_wall_now();
     if (!_hp && getenv("IN2_TIMETY"))
         fprintf(stderr, "FWD wall: embed+layers=%.3f s  head=%.3f s  (ntok=%d)\n", _fw1 - _fw0, _fw2 - _fw1, n_tok);
