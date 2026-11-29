@@ -1561,3 +1561,20 @@ not from more threads.
 
 Next, in profile order: a real AVX2 IQ2_XS dot (50%), then a fused IQ2_S (26%), each verified against its own scalar
 dequantiser and gated on parity.
+
+## IQ2_XS is now actually vectorised: 2.29 s -> 1.57 s for three tokens
+
+gprof said dot_row_iq2_xs was 49.86% of the forward at 294912 calls. It was filed as a fused kernel, and its body was
+a scalar loop with a double accumulator: nine float operations per eight values.
+
+Rewritten as a real AVX2 block kernel -- iq2xs_grid magnitudes, ksigns applied as a float sign flip, the per-half scales
+db0/db1 folded in before the multiply, one horizontal reduction per 32 values instead of per element. Same signature, so
+every call site benefits; IN2_NO_IQ2XS_SIMD keeps the scalar path for A/B.
+
+    three tokens: 1.574 / 1.648 s   against 2.406 s on the scalar path   (-34%)
+    oracle: 5.030e-06 / 6.657e-06 / 5.415e-06, argmax MATCH x3
+    gate: 12 passed, 0 failed (set1 6.657e-06, set2 5.256e-06)
+
+Session total, measured end to end: 6.65 s -> 1.57 s for three tokens (4.2x) with parity held at ~6e-06 throughout.
+
+Still to take, in profile order: IQ2_S (type 22, dequantize_iq2_s_row, 25.64% -- currently DECOMPRESSED then dotted).

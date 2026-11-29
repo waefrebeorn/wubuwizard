@@ -2435,36 +2435,79 @@ void dequantize_iq2_xs_row(const uint8_t *data, float *output, int64_t n_elems) 
  * being stored, so the 256-float block never exists. The gate/up experts are two thirds of the MoE MACs and were
  * still materialising floats one row at a time; this removes the store, the reload and the double-accumulated
  * scalar dot that followed it. Declared for in2_matvec_quant, which routes IQ2_XS rows here. */
-void dot_row_iq2_xs(const uint8_t *data, const float *x, int64_t n_elems, float *out)
+/* AVX2 body for one 256-element IQ2_XS block. See dot_row_iq2_xs for why it exists. */
+__attribute__((target("avx2,fma")))
+static float in2_dot_iq2xs_blk(const uint8_t *block, const float *x)
 {
-    const int64_t n_blocks = (n_elems + QK_K - 1) / QK_K;
-    double acc = 0.0;
-    for (int64_t b = 0; b < n_blocks; b++) {
-        const uint8_t *block = data + b * IQ2_XS_BLOCK_SIZE;
-        uint16_t d_bits;
-        d_bits = wubu_f16_from_bytes((const uint8_t *)(block), 0);
-        const float d = gguf_f16_to_f32(d_bits);
-        const uint16_t *qs = (const uint16_t *)(block + 2);
-        const uint8_t *scales = block + 2 + 64;
-        const float *xb = x + b * QK_K;
-        for (int ib32 = 0; ib32 < QK_K / 32; ib32++) {
-            const float db0 = d * (0.5f + (scales[ib32] & 0xf)) * 0.25f;
-            const float db1 = d * (0.5f + (scales[ib32] >> 4)) * 0.25f;
-            for (int l = 0; l < 4; l++) {
-                const uint16_t q = qs[4 * ib32 + l];
-                const uint8_t *grid = (const uint8_t *)(&iq2xs_grid[q & 511]);
-                const uint8_t signs = ksigns_iq2xs[q >> 9];
-                const float db = (l < 2) ? db0 : db1;
-                const float *xg = xb + ib32 * 32 + l * 8;
-                double s = 0.0;
-                for (int j = 0; j < 8; j++) {
-                    const float wv = db * (float)grid[j] * ((signs & kmask_iq2xs[j]) ? -1.0f : 1.0f);
-                    s += (double)wv * (double)xg[j];
-                }
-                acc += s;
-            }
+    const float d = gguf_f16_to_f32(wubu_f16_from_bytes(block, 0));
+    const uint16_t *qs = (const uint16_t *)(const void *)(block + 2);
+    const uint8_t *scales = block + 2 + 64;
+    const __m256i bitv = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+    const __m256i sgnb = _mm256_set1_epi32((int)0x80000000u);
+    __m256 acc = _mm256_setzero_ps();
+    for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+        const float db0 = d * (0.5f + (scales[ib32] & 0xf)) * 0.25f;
+        const float db1 = d * (0.5f + (scales[ib32] >> 4)) * 0.25f;
+        for (int l = 0; l < 4; ++l) {
+            const uint16_t q = qs[4 * ib32 + l];
+            const uint64_t g = iq2xs_grid[q & 511];
+            const __m128i gb = _mm_loadl_epi64((const __m128i *)(const void *)&g);
+            const __m256 gf = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(gb));
+            const uint8_t signs = ksigns_iq2xs[q >> 9];
+            const __m256i sb = _mm256_set1_epi32((int)signs);
+            const __m256i hit = _mm256_cmpeq_epi32(_mm256_and_si256(sb, bitv), bitv);
+            const __m256 sgn = _mm256_castsi256_ps(_mm256_and_si256(hit, sgnb));
+            const __m256 dbv = _mm256_set1_ps((l < 2) ? db0 : db1);
+            const __m256 v = _mm256_mul_ps(_mm256_xor_ps(gf, sgn), dbv);
+            acc = _mm256_fmadd_ps(v, _mm256_loadu_ps(x + ib32 * 32 + l * 8), acc);
         }
     }
+    float lane[8];
+    _mm256_storeu_ps(lane, acc);
+    double t = 0.0;
+    for (int k = 0; k < 8; ++k) t += (double)lane[k];
+    return (float)t;
+}
+
+void dot_row_iq2_xs(const uint8_t *data, const float *x, int64_t n_elems, float *out)
+{
+    /* This function was the single largest cost in the engine -- 49.86% of a one-token forward, 294912 calls -- while
+     * being filed as a fused kernel. Its body was a scalar loop with a double accumulator, nine floating operations
+     * per eight values. The arithmetic below is the same arithmetic in the same order per 8-value group, vectorised:
+     * grid magnitudes out of iq2xs_grid, the ksigns byte applied as a float SIGN FLIP (never as grid-8), the per-half
+     * scale db[0]/db[1] folded in before the multiply, and one horizontal reduction per 32 values instead of per
+     * element. IN2_NO_IQ2XS_SIMD restores the scalar path for A/B. */
+    const int64_t n_blocks = (n_elems + QK_K - 1) / QK_K;
+    if (!__builtin_cpu_supports("avx2") || getenv("IN2_NO_IQ2XS_SIMD")) {
+        double acc0 = 0.0;
+        for (int64_t b = 0; b < n_blocks; b++) {
+            const uint8_t *block = data + b * IQ2_XS_BLOCK_SIZE;
+            const float d = gguf_f16_to_f32(wubu_f16_from_bytes(block, 0));
+            const uint16_t *qs = (const uint16_t *)(const void *)(block + 2);
+            const uint8_t *scales = block + 2 + 64;
+            const float *xb = x + b * QK_K;
+            for (int ib32 = 0; ib32 < QK_K / 32; ib32++) {
+                const float db0 = d * (0.5f + (scales[ib32] & 0xf)) * 0.25f;
+                const float db1 = d * (0.5f + (scales[ib32] >> 4)) * 0.25f;
+                for (int l = 0; l < 4; l++) {
+                    const uint16_t q = qs[4 * ib32 + l];
+                    const uint8_t *grid = (const uint8_t *)(const void *)(&iq2xs_grid[q & 511]);
+                    const uint8_t signs = ksigns_iq2xs[q >> 9];
+                    const float db = (l < 2) ? db0 : db1;
+                    const float *xg = xb + ib32 * 32 + l * 8;
+                    for (int j = 0; j < 8; j++) {
+                        const float wv = db * (float)grid[j] * ((signs & kmask_iq2xs[j]) ? -1.0f : 1.0f);
+                        acc0 += (double)wv * (double)xg[j];
+                    }
+                }
+            }
+        }
+        *out = (float)acc0;
+        return;
+    }
+    double acc = 0.0;
+    for (int64_t b = 0; b < n_blocks; b++)
+        acc += (double)in2_dot_iq2xs_blk(data + b * IQ2_XS_BLOCK_SIZE, x + b * QK_K);
     *out = (float)acc;
 }
 
