@@ -121,6 +121,43 @@ void dequantize_row_nvfp4(const unsigned char *data, float *output, long n_elems
     }
 }
 
+#include <immintrin.h>
+
+/* Fused NVFP4 dot: the 4-bit codes are mapped through the same kvalues_fp4 table with pshufb, so the 64-element
+ * float block is never built. Layout (36 B per 64 elements): 4 UE4M3 scales, then per 16-element sub-block 8 bytes
+ * whose LOW nibble is element j and HIGH nibble is element j+8 -- the pairing the scalar reference spells out, and the
+ * thing a naive sequential unpack gets wrong.
+ * NVFP4 is 0.319 G elements per token here and had no fused kernel. */
+__attribute__((target("avx2,fma")))
+void dot_row_nvfp4(const unsigned char *data, const float *x, long n_elems, float *out)
+{
+    const long nb = (n_elems + 63) / 64;
+    const __m128i lut = _mm_loadu_si128((const __m128i *)(const void *)kvalues_fp4);
+    const __m128i m4 = _mm_set1_epi8(0x0f);
+    double acc = 0.0;
+    for (long b = 0; b < nb; ++b) {
+        const unsigned char *blk = data + b * 36;
+        for (int s = 0; s < 4; ++s) {
+            const float d = ue4m3_to_f32(blk[s]);
+            const unsigned char *sub = blk + 4 + s * 8;
+            const __m128i codes = _mm_loadl_epi64((const __m128i *)(const void *)sub);
+            const __m128i lo = _mm_and_si128(codes, m4);
+            const __m128i hi = _mm_and_si128(_mm_srli_epi16(codes, 4), m4);
+            const __m256 vlo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(lut, lo)));
+            const __m256 vhi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(lut, hi)));
+            const float *xp = x + b * 64 + s * 16;
+            const __m256 t = _mm256_add_ps(_mm256_mul_ps(vlo, _mm256_loadu_ps(xp)),
+                                           _mm256_mul_ps(vhi, _mm256_loadu_ps(xp + 8)));
+            float lane[8];
+            _mm256_storeu_ps(lane, t);
+            double tt = 0.0;
+            for (int k = 0; k < 8; ++k) tt += (double)lane[k];
+            acc += (double)d * tt;
+        }
+    }
+    *out = (float)acc;
+}
+
 /* Fused Q2_0 dot: never builds the float row.
  *
  * dequantize_row_q2_0 writes 64 floats per block and the caller then reads all 64 back to dot them, so the
@@ -151,7 +188,6 @@ static void dot_row_q2_0_ref(const unsigned char *data, const float *x, long n_e
 }
 
 #if defined(__x86_64__) || defined(_M_X64) || defined(__i386__)
-#include <immintrin.h>
 #define WUBU_X86_DISPATCH 1
 
 /* AVX2 Q2_0 dot, C11 + intrinsics (no C++ anywhere in this tree).

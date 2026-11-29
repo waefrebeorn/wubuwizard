@@ -1404,3 +1404,17 @@ through quant_nt. Identical parity before and after that first wiring was not ev
 that nothing had changed. Fourth time this session that a silent instrument, not a wrong answer, was the tell.
 
 Queue after this: NVFP4 (0.319 G), IQ3_S (0.271 G), Q6_K (0.248 G), Q5_K (0.088 G), Q4_K (0.066 G).
+
+## NVFP4 fused: correct, and measurably NO faster
+
+    self-check vs dequantize_row_nvfp4, 8 real rows:  rel_max 2.083e-06
+    oracle: 4.288e-06 / 5.110e-06 / 4.978e-06   argmax MATCH x3
+    wall:   5.82 s / 5.90 s   vs   5.86 s with IN2_NO_NVKERN     -> no change
+
+Kept because it holds parity and costs nothing, but recorded as a non-win: 0.319 G elements that turn out not to be on
+the critical path. The IQ2_XXS kernel's 12% from 0.621 G is the real datum -- element count alone did not predict the
+gain, so the remaining queue (IQ3_S 0.271 G, Q6_K 0.248 G, Q5_K 0.088 G, Q4_K 0.066 G) needs measuring rather than
+assuming, exactly as this one did.
+
+Layout trap worth keeping in the code comment: the 8 code bytes of an NVFP4 sub-block carry element j in the LOW nibble
+and element j+8 in the HIGH nibble.

@@ -834,6 +834,52 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
             free(slab42);
         }
     }
+    /* NVFP4 (type 40): 0.319 G elements per token, fused in wubu_dequant_fp4.c next to its own dequantiser so both
+     * use the same kvalues_fp4 table. Layout trap: the 8 code bytes of a sub-block carry element j in the LOW nibble
+     * and element j+8 in the HIGH nibble. */
+    if (t && t->info && t->info->ggml_type == 40 && (n_in % 64) == 0 && n_out > 0 &&
+        getenv("IN2_NO_NVKERN") == NULL) {
+        const int64_t rb40 = gguf_raw_size(40, n_in);
+        const int64_t bo40 = (elem_off == 0) ? 0 : gguf_raw_size(40, elem_off);
+        if (rb40 > 0 && bo40 >= 0) {
+            unsigned char *slab40 = (unsigned char *)malloc((size_t)rb40 * (size_t)n_out);
+            if (slab40) {
+                wubu_in2_tensor_t sh = *t;
+                sh.file_offset = t->file_offset + bo40;
+                const unsigned char *msrc = wubu_inkling2_map_ptr(ctx, &sh);
+                if (msrc || wubu_inkling2_read(ctx, &sh, slab40, rb40 * n_out) == WUBU_INKLING2_OK) {
+                    const unsigned char *src = msrc ? msrc : slab40;
+                    if (getenv("IN2_NVCHECK")) {
+                        static int done40;
+                        if (!done40) {
+                            done40 = 1;
+                            float *row = (float *)malloc((size_t)n_in * sizeof(float));
+                            float *xx  = (float *)malloc((size_t)n_in * sizeof(float));
+                            if (row && xx) {
+                                for (int i = 0; i < n_in; ++i) xx[i] = sinf((float)i * 0.01f);
+                                double worst = 0.0;
+                                for (int o = 0; o < 8 && o < n_out; ++o) {
+                                    dequantize_row_nvfp4(src + (size_t)o * (size_t)rb40, row, n_in);
+                                    const double ref = in2_dot_f32_avx2(row, xx, n_in);
+                                    float got = 0.0f;
+                                    dot_row_nvfp4(src + (size_t)o * (size_t)rb40, xx, n_in, &got);
+                                    const double rel = fabs((double)got - ref) / (fabs(ref) > 1e-9 ? fabs(ref) : 1.0);
+                                    if (rel > worst) worst = rel;
+                                }
+                                fprintf(stderr, "NVCHECK rows=8 rel_max=%.3e n_out=%d\n", worst, n_out);
+                                free(row); free(xx);
+                            }
+                        }
+                    }
+                    for (int o = 0; o < n_out; ++o)
+                        dot_row_nvfp4(src + (size_t)o * (size_t)rb40, x, n_in, &y[o]);
+                    free(slab40);
+                    return WUBU_INKLING2_OK;
+                }
+                free(slab40);
+            }
+        }
+    }
     /* IQ2_XXS: 0.621 G elements per token -- the largest type in the model with no fused kernel, so it was pure
      * scalar dequant. The MoE does NOT reach in2_matvec_quant_nt (it goes quant_mt -> quant -> here), which is why the
      * first wiring of this kernel never ran: IN2_I2CHECK printed nothing at all.
