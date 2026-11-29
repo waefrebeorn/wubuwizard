@@ -452,3 +452,25 @@ it is a wrong address -- and the resulting garbage looks exactly like a bug in t
 What remains true and unexplained:
 - the 1.6% at layer-0 q, caused by Q8_K int8 activation quantisation in the kernel;
 - IN2_NOFAST's NaN logits, whose cause is NOT this reader.
+
+## The gap, quantified: Q8_K activations cost exactly the divergence measured
+
+Took the engine's own xn for the layer-0 query (dumped) and ran it through the kernel's activation quantiser, then
+back to float:
+
+    n=2304  rmse=0.013715  rel_rms=1.6491e-02  max|d|=0.034397  |x|rms=0.831668
+
+Compare with what the forward actually diverges by at that seam:
+
+    engine vs reference q, layer 0:  rel 1.62e-2
+
+1.6491e-02 against 1.62e-2. The activation quantisation error IS the divergence -- same quantity, not a
+correlation. The whole parity question on this model reduces to one design decision: the kernel dots int8
+activations against the weights to make the matvec cheap, and a float64 reference does not.
+
+That also settles what a fair gate looks like. Comparing an int8-activation kernel against a float64 reference and
+demanding 1e-5 was never going to pass, and no amount of layer-by-layer bisection would have changed it. Either the
+reference is quantised the same way, or the kernel gets an exact lane and the comparison is made there.
+
+Status of the exact lane: IN2_NOFAST is the intended escape and returns NaN logits, cause still unknown and now the
+only blocker for a parity gate that measures semantics rather than quantisation.
