@@ -29,16 +29,26 @@ int main(int argc, char **argv)
         toks[n++] = atoi(p);
     if (n == 0) { fprintf(stderr, "no tokens\n"); return 2; }
 
+    extern double in2_wall_now(void);
+    const double _lt0 = in2_wall_now();
     gguf_ctx *ctx = gguf_open(argv[1]);
     if (!ctx) { fprintf(stderr, "open failed\n"); return 1; }
     wubu_inkling2_cfg_t cfg;
+    extern double in2_wall_now(void);
+    const double _pr0 = in2_wall_now();
     int rc = wubu_inkling2_probe(ctx, &cfg);
+    const double _pr1 = in2_wall_now();
     if (rc != WUBU_INKLING2_OK) { fprintf(stderr, "probe failed rc=%d\n", rc); return 1; }
+    if (getenv("IN2_LOADTIME")) fprintf(stderr, "PROBE %.3f s\n", _pr1 - _pr0);
 
     wubu_inkling2_model_t *m = calloc(1, sizeof *m);
     if (!m) return 1;
+    const double _lt1 = in2_wall_now();
     rc = wubu_inkling2_load(ctx, &cfg, m);
     if (rc != WUBU_INKLING2_OK) { fprintf(stderr, "load failed rc=%d\n", rc); return 1; }
+    const double _lt2 = in2_wall_now();
+    if (getenv("IN2_LOADTIME"))
+        fprintf(stderr, "LOAD open=%.3f s  load=%.3f s\n", _lt1 - _lt0, _lt2 - _lt1);
 
     float *h = calloc((size_t)cfg.d_model, sizeof(float));
     float *logits = calloc((size_t)cfg.vocab_size, sizeof(float));

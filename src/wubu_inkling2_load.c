@@ -369,6 +369,9 @@ static int in2_try_map(gguf_ctx *ctx)
     if (fd < 0) return 0;
     const off_t size = lseek(fd, 0, SEEK_END);
     if (size <= 0) return 0;
+    /* NOTE: madvise(MADV_WILLNEED) here was measured as noise (2.312/2.341 s against 2.318/2.438 s without) and
+     * MAP_POPULATE was worse (2.507/2.564 s). The data_blob mapping in gguf_reader.c already issues WILLNEED, so this
+     * one added nothing. Removed rather than kept as a plausible-looking optimisation that changes no measurement. */
     void *v = mmap(NULL, (size_t)size, PROT_READ, MAP_PRIVATE, fd, 0);
     if (v == MAP_FAILED) return 0;
     g_view = (const unsigned char *)v;

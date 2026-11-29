@@ -1504,3 +1504,29 @@ Found by trying to run them, not by reading them:
 All four are verified with `bash -n` and by running them. The scripts cannot pass here because the model, llama-cli and
 infer_text are genuinely absent -- but they now say exactly that, which is the difference between a red gate and a
 lying one.
+
+## Metadata was the real load cost: probe 1.170 s -> 0.010 s, one token 2.33 s -> 0.82 s
+
+The fixed cost of a short run was never the weights. Instrumenting it properly:
+
+    LOAD open=1.497 s  load=0.001 s        <- my label was wrong: that span covered gguf_open AND probe
+    OPEN calloc=0.000 fopen=0.000 kv=0.017 tensors=0.017 pre-blob=0.017   <- gguf_open itself: 17 ms
+    PROBE 1.477 s                          <- the whole cost, in wubu_inkling2_probe
+
+Every gguf_kv_get_* rescanned the KV block from offset 16, and that block contains the tokenizer array -- 201024
+strings. Six lookups in probe, each ~250 ms. Two fixes, both measured:
+
+  * gguf_fskip64: small skips read the bytes away instead of seeking. glibc discards its buffered block on every seek,
+    so a per-string seek forced a syscall per element.     1.477 -> 1.172 s
+  * a key -> value-offset index built once per ctx (63 entries, one walk), plus the critical half: 24 of the 55 probe
+    lookups are misses, and each was rescanning the whole block to discover the key was absent. When the index walk
+    completes, a miss is definitive.                          1.172 -> 0.010 s
+
+    KVINDEX built=63 entries hits=31 fallback_scans=2
+
+    one token:  2.33 s -> 0.84 / 0.82 s
+    three tokens: 3.84 s -> 2.31 / 2.29 s
+    logits BIT-IDENTICAL to before the change (4.268e-06 / 7.184e-06 / 5.847e-06, argmax MATCH x3) -- a pure win,
+    which is why it was safe to ship. Gate 12/12.
+
+Session total, measured end to end: 6.65 s -> 2.29 s for three tokens (2.9x) at unchanged parity (~7e-06).

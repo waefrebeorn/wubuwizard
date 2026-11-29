@@ -577,12 +577,34 @@ float gguf_f16_to_f32(uint16_t h)
     return wubu_f16_to_f32(h);
 }
 
+/* Skip n bytes WITHOUT discarding the stdio read buffer.
+ *
+ * This exists because fseek(SEEK_CUR) inside a loop is a performance trap, not just a style choice: glibc drops the
+ * buffered block on every seek, so the next fread re-issues a syscall. gguf_open walks the tokenizer array one string
+ * at a time -- 201024 of them for this model -- and measured 1.530 s there, which was 66% of a one-token run. Reading
+ * the bytes away keeps one sequential pass over the metadata.
+ */
+static void gguf_skip(FILE *f, uint64_t n)
+{
+    unsigned char buf[4096];
+    while (n > 0) {
+        const size_t want = (n > sizeof buf) ? sizeof buf : (size_t)n;
+        if (fread(buf, 1, want, f) != want) return;   /* short read: position is wherever EOF is */
+        n -= (uint64_t)want;
+    }
+}
+
 gguf_ctx* gguf_open(const char *path) {
+    extern double in2_wall_now(void);
+    const double _ge = in2_wall_now();
     gguf_ctx *ctx = calloc(1, sizeof(gguf_ctx));
     if (!ctx) return NULL;
+    if (getenv("IN2_LOADTIME")) fprintf(stderr, "OPEN calloc=%.3f s (sizeof ctx=%zu)\n",
+                                        in2_wall_now() - _ge, sizeof(gguf_ctx));
     
     FILE *f = fopen(path, "rb");
     if (!f) { free(ctx); return NULL; }
+    if (getenv("IN2_LOADTIME")) fprintf(stderr, "OPEN fopen=%.3f s\n", in2_wall_now() - _ge);
     ctx->file = f;
     
     // Magic
@@ -595,6 +617,8 @@ gguf_ctx* gguf_open(const char *path) {
     ctx->n_tensors = read_i64(f);
     ctx->n_kv = read_i64(f);
     ctx->alignment = 32; // default
+    extern double in2_wall_now(void);
+    const double _go0 = in2_wall_now();
     
     fprintf(stderr, "GGUF v%u, %ld tensors, %ld KV pairs\n", 
             ctx->version, ctx->n_tensors, ctx->n_kv);
@@ -602,14 +626,14 @@ gguf_ctx* gguf_open(const char *path) {
     // Skip KV pairs
     for (int64_t i = 0; i < ctx->n_kv; i++) {
         uint64_t key_len = read_u64(f);
-        fseek(f, key_len, SEEK_CUR);
+        gguf_skip(f, key_len);
         
         int32_t typ = read_i32(f);
         
         switch (typ) {
             case 8: { // string
                 uint64_t vlen = read_u64(f);
-                fseek(f, vlen, SEEK_CUR);
+                gguf_skip(f, vlen);
                 break;
             }
             case 4: case 5: case 6: fseek(f, 4, SEEK_CUR); break; // u32/i32/f32
@@ -619,9 +643,10 @@ gguf_ctx* gguf_open(const char *path) {
                 int32_t arr_type = read_i32(f);
                 uint64_t arr_len = read_u64(f);
                 if (arr_type == 8) {
+                    /* 201024 strings for this model: each fseek here dropped the read buffer. */
                     for (uint64_t j = 0; j < arr_len; j++) {
                         uint64_t slen = read_u64(f);
-                        fseek(f, slen, SEEK_CUR);
+                        gguf_skip(f, slen);
                     }
                 } else {
                     int elem_size = 4;
@@ -636,6 +661,7 @@ gguf_ctx* gguf_open(const char *path) {
         }
     }
     
+    if (getenv("IN2_LOADTIME")) fprintf(stderr, "OPEN kv=%.3f s\n", in2_wall_now() - _go0);
     // Record tensor info file offset
     ctx->tensors_offset = ftell(f);
     
@@ -651,11 +677,13 @@ gguf_ctx* gguf_open(const char *path) {
         ctx->tensors[i].data_offset = read_u64(f);
     }
     
+    if (getenv("IN2_LOADTIME")) fprintf(stderr, "OPEN tensors=%.3f s\n", in2_wall_now() - _go0);
     // Data blob start
     long data_start = ftell(f);
     long pad = (ctx->alignment - (data_start % ctx->alignment)) % ctx->alignment;
     ctx->data_blob_offset = data_start + pad;
     
+    if (getenv("IN2_LOADTIME")) fprintf(stderr, "OPEN pre-blob=%.3f s\n", in2_wall_now() - _go0);
     fprintf(stderr, "Tensor info end at offset %ld, aligned to %lu (pad=%ld, alignment=%ld)\n", 
             data_start, ctx->data_blob_offset, pad, ctx->alignment);
     
@@ -1093,8 +1121,23 @@ static int gguf_fseek64(FILE *f, uint64_t off)
 #endif
 }
 
+/* Skip `off` bytes. SMALL skips are consumed with fread instead of a seek, and that is a measured performance rule,
+ * not a style preference: glibc discards its buffered block on every seek, so the next fread re-issues a syscall.
+ * Every gguf_kv_get_* rescans the KV block from offset 16 and walks the tokenizer array -- 201024 short strings -- so
+ * with seeks the scan cost ~250 ms and six lookups in wubu_inkling2_probe cost 1.477 s, which was 63% of a one-token
+ * run. Large jumps stay seeks, because reading a 12 MB array away to skip it would be worse. */
 static int gguf_fskip64(FILE *f, uint64_t off)
 {
+    if (off > 0 && off <= 4096) {
+        unsigned char buf[4096];
+        uint64_t left = off;
+        while (left > 0) {
+            const size_t want = (left > sizeof buf) ? sizeof buf : (size_t)left;
+            if (fread(buf, 1, want, f) != want) return -1;
+            left -= (uint64_t)want;
+        }
+        return 0;
+    }
 #ifdef _WIN32
     return _fseeki64(f, (__int64)off, SEEK_CUR);
 #else
@@ -1404,8 +1447,35 @@ int64_t gguf_tokenizer_token_count(gguf_ctx *ctx) {
 
 /* Numeric KV value by key. Re-walks the KV section (numeric types only:
  * u8/i8/u16/i16/u32/i32/f32/bool/u64/i64/f64). Returns def if absent. */
+/* Defined below with the index itself; declared here because gguf_read_kv_i64 (used by probe) precedes it. */
+static int64_t kv_find(gguf_ctx *ctx, const char *key, int32_t *vtype);
+static long g_kv_hits, g_kv_scans;
+/* Set only when the walk above completed, so a MISS becomes definitive: the key is absent and no rescan can find it.
+ * 24 of the 55 probe lookups are misses, and each was rescanning the whole KV block -- tokenizer array included --
+ * to discover that. */
+static int g_kv_complete;
+
 int64_t gguf_read_kv_i64(gguf_ctx *ctx, const char *want, int64_t def) {
     if (!ctx || !ctx->file) return def;
+    /* Indexed fast path: the rescan below re-reads the whole KV block, tokenizer array included. */
+    { int32_t _vt = -1; const int64_t _voff = kv_find(ctx, want, &_vt);
+      if (_voff >= 0) {
+          gguf_fseek64(ctx->file, (uint64_t)_voff);
+          switch (_vt) {
+              case 0: { uint8_t v;  if (fread(&v, 1, 1, ctx->file) == 1) return (int64_t)v; break; }
+              case 1: { int8_t v;   if (fread(&v, 1, 1, ctx->file) == 1) return (int64_t)v; break; }
+              case 2: { uint16_t v; if (fread(&v, 2, 1, ctx->file) == 1) return (int64_t)v; break; }
+              case 3: { int16_t v;  if (fread(&v, 2, 1, ctx->file) == 1) return (int64_t)v; break; }
+              case 4: { uint32_t v; if (fread(&v, 4, 1, ctx->file) == 1) return (int64_t)v; break; }
+              case 5: { int32_t v;  if (fread(&v, 4, 1, ctx->file) == 1) return (int64_t)v; break; }
+              case 10: { uint64_t v; if (fread(&v, 8, 1, ctx->file) == 1) return (int64_t)v; break; }
+              case 11: { int64_t v;  if (fread(&v, 8, 1, ctx->file) == 1) return v; break; }
+              default: break;   /* strings/arrays/bools keep the original walk */
+          }
+      }
+      if (g_kv_complete && _voff < 0) return def;   /* absent: no rescan can help */
+    }
+    ++g_kv_scans;
     fseek(ctx->file, 16, SEEK_SET);
     int64_t n_kv = 0;
     if (fread(&n_kv, 8, 1, ctx->file) != 1) return def;
@@ -1470,10 +1540,116 @@ int64_t gguf_read_kv_i64(gguf_ctx *ctx, const char *want, int64_t def) {
     return def;
 }
 
+/* Key -> value-offset index, built once per ctx.
+ *
+ * Every gguf_kv_get_* used to rescan the KV block from offset 16, and that block contains the tokenizer array -- 201024
+ * strings. Six lookups in wubu_inkling2_probe therefore cost 1.477 s, 63% of a one-token run, all of it re-reading
+ * metadata that had already been parsed. The index costs one walk (17 ms, measured inside gguf_open) and makes each
+ * lookup a single seek to a known offset.
+ */
+typedef struct { char key[192]; int64_t voff; int32_t vtype; } kv_ent_t;
+static kv_ent_t *g_kv_tab;
+static int g_kv_n, g_kv_cap;
+static gguf_ctx *g_kv_ctx;
+/* index build cost, so a "fast path" that never fires is visible instead of assumed */
+static void kv_report(void)
+{
+    if (getenv("IN2_LOADTIME"))
+        fprintf(stderr, "KVINDEX built=%d entries hits=%ld fallback_scans=%ld\n", g_kv_n, g_kv_hits, g_kv_scans);
+}
+
+static void kv_index_build(gguf_ctx *ctx)
+{
+    if (g_kv_ctx == ctx && g_kv_tab) return;
+    { static int reg; if (!reg) { reg = 1; atexit(kv_report); } }
+    free(g_kv_tab); g_kv_tab = NULL; g_kv_n = 0; g_kv_cap = 0; g_kv_ctx = ctx;
+    if (!ctx || !ctx->file) return;
+    gguf_fseek64(ctx->file, 16);
+    int64_t n_kv = 0;
+    if (fread(&n_kv, 8, 1, ctx->file) != 1) return;
+    for (int64_t ki = 0; ki < n_kv; ++ki) {
+        uint64_t klen = 0;
+        if (fread(&klen, 8, 1, ctx->file) != 1) return;
+        char key[192];
+        const size_t take = (klen < sizeof key) ? (size_t)klen : sizeof key - 1;
+        if (fread(key, 1, take, ctx->file) != take) return;
+        key[take] = 0;
+        if (klen > take && gguf_fskip64(ctx->file, klen - take) != 0) return;
+        int32_t vt = 0;
+        if (fread(&vt, 4, 1, ctx->file) != 1) return;
+        const int64_t voff = (int64_t)ftello(ctx->file);
+        if (g_kv_n == g_kv_cap) {
+            const int cap = g_kv_cap ? g_kv_cap * 2 : 64;
+            kv_ent_t *nt = (kv_ent_t *)realloc(g_kv_tab, (size_t)cap * sizeof *nt);
+            if (!nt) return;
+            g_kv_tab = nt; g_kv_cap = cap;
+        }
+        snprintf(g_kv_tab[g_kv_n].key, sizeof g_kv_tab[g_kv_n].key, "%s", key);
+        g_kv_tab[g_kv_n].voff = voff;
+        g_kv_tab[g_kv_n].vtype = vt;
+        ++g_kv_n;
+        /* skip the value */
+        if (vt == 8) {
+            uint64_t sl = 0;
+            if (fread(&sl, 8, 1, ctx->file) != 1) return;
+            if (gguf_fskip64(ctx->file, sl) != 0) return;
+        } else if (vt == 9) {
+            int32_t at = 0; uint64_t al = 0;
+            if (fread(&at, 4, 1, ctx->file) != 1) return;
+            if (fread(&al, 8, 1, ctx->file) != 1) return;
+            if (at == 8) {
+                for (uint64_t j = 0; j < al; ++j) {
+                    uint64_t sl = 0;
+                    if (fread(&sl, 8, 1, ctx->file) != 1) return;
+                    if (gguf_fskip64(ctx->file, sl) != 0) return;
+                }
+            } else {
+                uint64_t esz = 4;
+                if (at == 0 || at == 1 || at == 7) esz = 1;
+                else if (at == 2 || at == 3) esz = 2;
+                else if (at == 10 || at == 11 || at == 12) esz = 8;
+                if (gguf_fskip64(ctx->file, al * esz) != 0) return;
+            }
+        } else {
+            uint64_t esz = 4;
+            if (vt == 0 || vt == 1 || vt == 7) esz = 1;
+            else if (vt == 2 || vt == 3) esz = 2;
+            else if (vt == 10 || vt == 11 || vt == 12) esz = 8;
+            if (gguf_fskip64(ctx->file, esz) != 0) return;
+        }
+    }
+    g_kv_complete = 1;   /* every key is in the table: a miss is a real absence, not a reason to rescan */
+}
+
+/* Offset of a key's VALUE, or -1. */
+static int64_t kv_find(gguf_ctx *ctx, const char *key, int32_t *vtype)
+{
+    kv_index_build(ctx);
+    for (int i = 0; i < g_kv_n; ++i)
+        if (strcmp(g_kv_tab[i].key, key) == 0) {
+            if (vtype) *vtype = g_kv_tab[i].vtype;
+            ++g_kv_hits;
+            return g_kv_tab[i].voff;
+        }
+    return -1;
+}
+
 int gguf_kv_get_str(gguf_ctx *ctx, const char *key, char *out, size_t out_cap)
 {
     if (!ctx || !ctx->file || !out || out_cap == 0) return 0;
     out[0] = 0;
+    int32_t _vt = -1;
+    const int64_t _voff = kv_find(ctx, key, &_vt);
+    if (_voff >= 0 && _vt == 8) {
+        gguf_fseek64(ctx->file, (uint64_t)_voff);
+        uint64_t sl = 0;
+        if (fread(&sl, 8, 1, ctx->file) != 1) return 0;
+        const size_t take = (sl < out_cap - 1) ? (size_t)sl : out_cap - 1;
+        if (fread(out, 1, take, ctx->file) != take) return 0;
+        out[take] = 0;
+        return 1;
+    }
+    if (g_kv_complete && _voff < 0) return 0;
     gguf_fseek64(ctx->file, 16);
     int64_t n_kv = 0;
     if (fread(&n_kv, 8, 1, ctx->file) != 1) return 0;
@@ -1566,6 +1742,10 @@ int gguf_kv_get_i32(gguf_ctx *ctx, const char *key, int *out) {
 }
 int gguf_kv_get_f32(gguf_ctx *ctx, const char *key, float *out) {
     if (!ctx || !ctx->file || !out) return 0;
+    { int32_t _vt = -1; const int64_t _voff = kv_find(ctx, key, &_vt);
+      if (_voff >= 0 && _vt == 6) { gguf_fseek64(ctx->file, (uint64_t)_voff);
+                                    if (fread(out, 4, 1, ctx->file) == 1) return 1; }
+      if (g_kv_complete && _voff < 0) return 0; }
     gguf_fseek64(ctx->file, 16);
     int64_t n_kv = 0;
     if (fread(&n_kv, 8, 1, ctx->file) != 1) return 0;
