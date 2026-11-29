@@ -1294,3 +1294,26 @@ verified, so whatever remains sits in the expert int8 kernels (which are demonst
 are not simply "wrong"), in the non-nt matvec path, or in the attention arithmetic itself -- rope, softmax or the f16 KV
 cache. The next instrument is a tap inside layer 0 at q/k/v/softmax, which is where this was heading before the
 dispatcher work paid off.
+
+## The shipping default is now the 1:1 lane
+
+The int8 kernels are opt-in (IN2_FAST=1). Default decode runs the exact path, and the gate tests THAT -- no flags.
+
+    default lane, 3 tokens:  max|d| 4.498e-06  5.586e-06  6.428e-06    argmax MATCH x3
+    gate: 12 passed, 0 failed (set1 6.428e-06, set2 4.941e-06)
+
+    cost: 6.6 s against 2.3 s for the kernel lane (2.86x) for 4.5e-6 instead of 1.17e-2
+
+Why this direction: the requirement is 1:1, and the measurement says the kernel lane's residual is a SUM of many small
+int8 deviations that do not cancel. Three separate type-by-type experiments moved it in BOTH directions (ty 16 exact
+made it worse 1.48e-2, ty 22 exact mixed 7.4e-3 / 1.3e-2 / 5.4e-2, the head path no effect at all) -- which is what
+compounding error looks like and precisely why chasing it type by type was the wrong plan. Exactness is the floor;
+speed is the thing to win back.
+
+The per-layer evidence that made this decision: with the dense tier exact, layers 0-4 sit at 1e-7 and divergence begins
+at L05, the first layer with expert kernels. So everything left lives in the expert kernels -- and their measured
+effect is smaller than their noise.
+
+Next, and it is now purely an optimisation problem with a fixed oracle: win the 2.86x back with fused f32-activation
+kernels for IQ2_XXS / IQ2_XS / IQ3_S (the expert types), each verified against its scalar dequantiser and required to
+keep the default lane at or below 1e-5 before it replaces anything. IQ1_S and Q2_0 are already done that way.

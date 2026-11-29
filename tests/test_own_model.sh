@@ -122,7 +122,9 @@ parity_set() {   # $1 = label, $2 = tokens, $3 = fixture, $4 = engine dump
     if [ ! -f "$3" ] || [ ! -f "$MODEL_REAL" ]; then
         fail "parity $1: fixture or model missing"; return
     fi
-    if ! OMP_NUM_THREADS=1 IN2_NOFAST=1 IN2_DUMP_LOGITS="$4" timeout 1800 "$TMP/in2_logits" \
+    # No IN2_NOFAST: this must test the SHIPPING default. A gate that only passes with a special flag is testing a
+    # configuration nobody runs.
+    if ! OMP_NUM_THREADS=1 IN2_DUMP_LOGITS="$4" timeout 1800 "$TMP/in2_logits" \
          "$MODEL_REAL" 3 "$2" >"$TMP/par_$1.log" 2>&1; then
         fail "parity $1: exact lane did not run"; return
     fi

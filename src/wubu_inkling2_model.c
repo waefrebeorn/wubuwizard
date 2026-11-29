@@ -384,7 +384,7 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
      * keeps it a multiple of 64, so every chunk is legal for the kernels. Falls back to the float path unchanged
      * when the kernels are unavailable, so the old numbers stay reproducible with IN2_NOFAST=1. */
     int head_done = 0;
-    if (!getenv("IN2_NOFAST")) {
+    if (getenv("IN2_FAST") && !getenv("IN2_NOFAST") && !getenv("IN2_HEAD_EXACT")) {
         gguf_tensor_info *oinfo = NULL;
         if (wubu_inkling2_global_tensor(ctx, "output.weight", &oinfo) == 1 && oinfo) {
             wubu_in2_tensor_t ot;

@@ -723,6 +723,14 @@ static int in2_gpu_resident(int t, const void *w, size_t wb, const void *a, int 
 double in2_gpu_seconds(void) { return in2_gpu_sec; }
 long long in2_gpu_call_count(void) { return (long long) in2_gpu_calls; }
 
+/* The int8 kernels are opt-in. MEASURED: the exact lane is 6.6 s against 2.3 s for three tokens, and it is 4.5e-6
+ * from the float64 oracle where the kernel lane is 1.17e-2. 1:1 is the requirement, so exactness is the default and
+ * speed is the thing to win back -- not the other way round. IN2_FAST=1 restores the kernels for A/B work. */
+static int in2_kernels_enabled(void)
+{
+    return getenv("IN2_FAST") != NULL && in2_kernels_enabled();
+}
+
 static float in2_dot_f32_avx2(const float *a, const float *b, int n);   /* one owner, defined below */
 
 int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
@@ -873,7 +881,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
     /* Expert kernels stay ON by default. Making them opt-in was tried and MEASURED WORSE: oracle mean|d| 0.0117 with
      * them against 0.0151 without, so the fallback is not the more accurate path here and the change was reverted
      * rather than kept for symmetry with the dense tier. */
-    if (getenv("IN2_NOFAST") == NULL && !exact_this_ty && t && t->info &&
+    if (in2_kernels_enabled() && !exact_this_ty && t && t->info &&
         wubu_iq_supported(ty_mv) && in2_ty_verified(ty_mv)) {
         const int q8_0_act = (ty_mv == 8 || ty_mv == 40 || ty_mv == 42);
         const int be = q8_0_act ? 32 : 256;
@@ -984,7 +992,9 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
     /* Translated maya kernels (bit-identical to ggml's AVX2 dot, verified per type) cover the gate/up formats.
      * One call handles every row of the expert, so the activation is quantised once and the row loops stay inside
      * the kernel. */
-    if (getenv("IN2_NOFAST") == NULL && (n_in % 256) == 0 &&
+    int bq_exact = 0;
+    { const char *e = getenv("IN2_EXACT_TY"); if (e && atoi(e) == (int)ty_mv) bq_exact = 1; }
+    if (in2_kernels_enabled() && !bq_exact && (n_in % 256) == 0 &&
         (ty_mv == 16 || ty_mv == 17 || ty_mv == 22) && wubu_iq_supported(ty_mv)) {
         const int64_t rb = gguf_raw_size(ty_mv, n_in);
         unsigned char *whole = (rb > 0) ? (unsigned char *)malloc((size_t)rb * (size_t)n_out) : NULL;
@@ -1012,7 +1022,12 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
      * the per-group double accumulator serialises 8 dependent adds while the materialised dot interleaves two.
      * So it stays behind IN2_FAST until an AVX2 IQ2_XS kernel exists - a quantised load path is not a speedup
      * just because it skips the buffer. */
-    const int fast_ty = (getenv("IN2_NOFAST") == NULL && (ty_mv == 42 || ty_mv == 17)) ? ty_mv : -1;
+    /* Type 17 (IQ2_XS) still runs its int8-activation row kernel here, and it is the LAST int8 path left on the
+     * expert dispatcher now that 19 and 42 have fused f32 kernels. IN2_EXACT_TY must gate this branch too: it only
+     * gated the branch above, which is why forcing types there measured nothing while IN2_NOFAST changed everything. */
+    int ft_exact = 0;
+    { const char *e = getenv("IN2_EXACT_TY"); if (e && atoi(e) == (int)ty_mv) ft_exact = 1; }
+    const int fast_ty = (in2_kernels_enabled() && !ft_exact && (ty_mv == 42 || ty_mv == 17)) ? ty_mv : -1;
     const int64_t row_bytes = (fast_ty > 0) ? gguf_raw_size(fast_ty, n_in) : -1;
     unsigned char *rawrow = (row_bytes > 0) ? (unsigned char *)malloc((size_t)row_bytes) : NULL;
     /* int8 activation for the IQ2_XS vector path: quantised ONCE here and reused by every row of the expert, which
@@ -1260,7 +1275,7 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
     if (getenv("IN2_TRACE_NT"))
         fprintf(stderr, "NT ty=%d n_in=%d n_out=%d raw=%d supported=%d verified=%d -> %s\n",
                 ty, n_in, n_out, rb_ok, wubu_iq_supported(ty), in2_ty_verified(ty),
-                (getenv("IN2_NOFAST") == NULL && rb_ok && wubu_iq_supported(ty) && in2_ty_verified(ty))
+                (in2_kernels_enabled() && rb_ok && wubu_iq_supported(ty) && in2_ty_verified(ty))
                     ? "kernel" : "FLOAT-FALLBACK");
     /* IN2_NT_EXACT_TY=<type>: force one type through the float fallback on THIS dispatcher, so each type's share of
      * the divergence can be measured where the attention tensors actually run. */
@@ -1268,7 +1283,7 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
     { const char *e = getenv("IN2_NT_EXACT_TY");
       if (e && atoi(e) == ty) nt_exact_this = 1;
       if (getenv("IN2_NT_ALL_EXACT")) nt_exact_this = 1; }
-    if (getenv("IN2_NOFAST") == NULL && !nt_exact_this && rb > 0 && t && t->info &&
+    if (in2_kernels_enabled() && !nt_exact_this && rb > 0 && t && t->info &&
         wubu_iq_supported(ty) && in2_ty_verified(ty)) {
         const size_t ablk = q8_0_act ? sizeof(in2_q8_0_blk) : sizeof(in2_q8k_blk);
         const int nab = n_in / be;
@@ -2470,7 +2485,9 @@ int in2_matvec_quant_nt(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_
                     (t && t->info && t->info->name[0]) ? t->info->name : "?");
         }
     }
-    if (getenv("IN2_NOFAST") == NULL && t && t->info && wubu_iq_supported(ty) && in2_ty_verified(ty) &&
+    int moe_exact = 0;
+    { const char *e = getenv("IN2_EXACT_TY"); if (e && atoi(e) == (int)ty) moe_exact = 1; }
+    if (in2_kernels_enabled() && !moe_exact && t && t->info && wubu_iq_supported(ty) && in2_ty_verified(ty) &&
         (n_in % be) == 0) {
         const int64_t rb = gguf_raw_size(ty, n_in);
         const int64_t boff = (elem_off == 0) ? 0 : gguf_raw_size(ty, elem_off);
