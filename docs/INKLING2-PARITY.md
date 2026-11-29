@@ -376,3 +376,29 @@ The defect is therefore in the engine's own Q6_K matvec, and 1.6% is two orders 
 squeezed to fewer bits before the dot product is the only mechanism in this codebase that produces errors of that
 size. IN2_NO_ACTQ covers the fast_ty==17 path only and type 14 is Q6_K, so the next question is whether a second
 activation-quantisation path exists for the IQ/QK families.
+
+### Cause found: the kernel quantises ACTIVATIONS, for every weight type
+
+wubu_inkling2_fwd.c:985-1002, in2_matvec_nt_impl's kernel branch:
+
+    const int q8_0_act = (ty == 8 || ty == 40 || ty == 42);
+    const size_t ablk = q8_0_act ? sizeof(in2_q8_0_blk) : sizeof(in2_q8k_blk);
+    ...
+    void *act = malloc(ablk * nab * nt);
+
+blk.0.attn_q is type 14 (Q6_K), so q8_0_act is false and the activation block is Q8_K: int8 with per-256 block
+scales. The dot product is therefore computed against an 8-bit copy of xn, not xn.
+
+That closes the case the measurements opened. xn verified to 3e-5, weights bit-identical over 7 million elements,
+scale exactly the file's tensor, and an independent float64 reconstruction matching the REFERENCE to 1.4e-5: every
+input correct and a 1.6% error in the output, which is exactly what an 8-bit activation costs. Not rounding, not
+eps, not routing, not a bad tensor, not the dequantiser -- an approximation in the kernel, applied by default, on
+a path a parity claim was being made against.
+
+Also worth stating: IN2_NO_ACTQ *sounds* like it disables this and does not. It gates only the fast_ty==17
+int8 path inside the kernel; the Q8_K activation blocks two lines above are unconditional. That is a naming trap
+of my own making from this session, and IN2_NOFAST remains the only way to avoid the approximation -- while
+returning sentinel logits because the float fallback is broken.
+
+Next: give the fallback an honest exact lane (dequant to float, dot in float) and make IN2_NOFAST produce numbers.
+A gate cannot compare against a reference through an approximation it cannot switch off.
