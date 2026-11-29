@@ -833,3 +833,30 @@ that fall outside, which is why random-block kernel tests (tools/dot_test.c, 5.9
 Next, and it is data-only: dequantise those exact rows with the existing dqtool and compare against the dequantiser's
 own output for the same offset. If the file blocks are clean and the decoded rows are NaN, the row range is wrong; if
 the file blocks themselves carry NaN scales, the quantiser that produced the file is indicted instead.
+
+## THE TENSOR IS IQ1_S (type 19), NOT Q2_0 -- and the decoder invents the NaN
+
+YNAN with the byte dump settles it:
+
+    YNAN t=blk.0.ffn_gate_up_exps.weight ty=-1 off=127401984 n_out=2304 n_in=2304 bad=1 first=2271
+    YNANBYTES ty=19 row_off=132634368 byte_off=25905150 raw=e8db 8116 5404 81a5
+
+ty=19 is GGML_TYPE_IQ1_S. Every earlier statement that the expert tensors are type 42 (Q2_0) was wrong, and that
+error sent three instruments to guard a branch this model never takes: dot_row_q2_0 and Q2CHECK were both aimed at
+code that does not run for these tensors. That is why they were silent, and their silence was read as cleanliness.
+
+The row bytes are ordinary: the leading f16 scale e8db is 0xdbe8, a finite ~-0.019 value with a normal exponent. So
+the decoder is producing NaN from valid data. bad_x=0 rules out the activation; the read succeeded, so it is not a
+short read; the scale is finite, so it is not a poisoned block.
+
+The defect is therefore inside OUR IQ1_S decode -- the grid lookup, the sign handling, or the per-super-block scale
+product. IQ1_S packs 32 values into 50 bytes as (f16 d, 4x i8 qs, 16-byte qh, qs index), and a grid index that walks
+past its table yields a huge magnitude which, multiplied by a small scale, lands on inf and then NaN in the sum.
+
+Note the shape this gives the whole hunt: a handful of rows per slab, varying position, finite input, finite scale,
+rc=0, and NaN -- exactly what a grid-index overrun inside one decoder looks like, and exactly what no random-block
+kernel test could catch because those tests used the types the test author assumed.
+
+Next: unit-test our IQ1_S decoder on this exact block (byte offset 25905150) against the reference formula, element by
+element, and find the first element whose magnitude is unbounded. The block is named, the offset is known, and the
+input is 50 bytes -- this is now a 50-byte bug, not a model.

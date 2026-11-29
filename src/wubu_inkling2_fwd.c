@@ -956,9 +956,29 @@ static int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int6
     if (getenv("IN2_YNaN")) {
         long b = 0; int first = -1;
         for (int i = 0; i < n_out; ++i) if (!isfinite(y[i])) { if (first < 0) first = i; ++b; }
-        if (b) fprintf(stderr, "YNAN t=%s ty=%d off=%lld n_out=%d n_in=%d bad=%ld first=%d y0=%g\n",
+        /* The row is a dot of a decoded weight row with x. Two operands, so count both: a NaN in x blames the
+         * activation, a clean x with a NaN y blames the decoded row. Nothing else can produce the value. */
+        long bx = 0; int firstx = -1;
+        for (int i = 0; i < n_in; ++i) if (!isfinite(x[i])) { if (firstx < 0) firstx = i; ++bx; }
+        if (b) fprintf(stderr, "YNAN t=%s ty=%d off=%lld n_out=%d n_in=%d bad=%ld first=%d y0=%g bad_x=%ld first_x=%d\n",
                        (t && t->info) ? t->info->name : "?", fast_ty, (long long)elem_off, n_out, n_in,
-                       b, first, (double)y[first < 0 ? 0 : first]);
+                       b, first, (double)y[first < 0 ? 0 : first], bx, firstx);
+        /* The bytes themselves. A clean x with a NaN y and a successful read means the block DECODES to NaN, and the
+         * only fields that can do that are the scale (f16: 0x7c00 inf, 0x7e00 NaN) or a garbage exponent. Print the
+         * first eight bytes of the offending row so the next step is inspection rather than inference. */
+        if (b && t && t->info && first >= 0) {
+            const int64_t ro = elem_off + (int64_t)first * n_in;
+            const int64_t bo = gguf_raw_size(t->info->ggml_type, ro);
+            if (bo >= 0) {
+                unsigned char raw[8] = {0};
+                wubu_in2_tensor_t sh = *t;
+                sh.file_offset = t->file_offset + bo;
+                (void)wubu_inkling2_read(ctx, &sh, raw, 8);
+                fprintf(stderr, "YNANBYTES ty=%d row_off=%lld byte_off=%lld raw=%02x%02x %02x%02x %02x%02x %02x%02x\n",
+                        t->info->ggml_type, (long long)ro, (long long)bo,
+                        raw[0], raw[1], raw[2], raw[3], raw[4], raw[5], raw[6], raw[7]);
+            }
+        }
     }
     return WUBU_INKLING2_OK;
 }
