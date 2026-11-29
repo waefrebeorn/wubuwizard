@@ -1775,3 +1775,25 @@ It points at the next real ceiling: the box has 24 cores and this design can onl
 axis is exhausted once each expert has a thread. Going wider needs a second axis inside the expert matvec (rows), which
 was tried earlier as nested parallelism and measured worse -- but that was before the kernels were vectorised, and it is
 now worth retrying against this bench rather than against a single run.
+
+## The second parallel axis was built, measured WORSE, and removed
+
+The plan from the thread measurement was: eight experts occupy eight threads, so give each expert's row loop a share of
+the remaining cores. `in2_inner_nt` was added, the expert loop split outer/inner, and max active levels set to 2.
+
+    OMP_NUM_THREADS=8   (outer 8, inner 1)   1199 ms median   spread  91
+    OMP_NUM_THREADS=16  (outer 8, inner 2)   spread 16% -- unresolvable at five runs
+    OMP_NUM_THREADS=24  (outer 8, inner 3)   1371 ms median   spread  76
+
+MORE threads is slower, by a margin well past the spread. The axis was removed rather than kept behind a flag, and the
+tree is back to the exact committed state (verified: git status clean, parity 4.793e-06 / 5.500e-06 / 5.062e-06).
+
+What that means, and it is worth stating precisely: the expert path is NOT CPU-parallelism-limited at eight threads.
+Eight threads saturate something else -- almost certainly memory bandwidth, since each selected expert streams its own
+weights and the decode is one token at a time with no reuse to amortise it. Adding threads past 8 divides the same
+bandwidth into more pieces and pays for the contention.
+
+That is a different ceiling from the one I named, and it changes what the next step should be. Parallelism is done:
+the remaining wins are in BYTES MOVED (smaller caches, keeping expert slabs resident, or the GPU's higher bandwidth),
+not in more threads, and not in further kernel vectorisation either -- which is consistent with every kernel that
+measured neutral after the first three.
