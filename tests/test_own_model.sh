@@ -35,21 +35,17 @@ PASS=0; FAIL=0
 pass() { echo "  PASS: $*"; PASS=$((PASS+1)); }
 fail() { echo "  FAIL: $*"; FAIL=$((FAIL+1)); }
 
-SRCS="tools/inkling_gen.c src/wubu_inkling2_meta.c src/wubu_inkling2_load.c src/wubu_inkling2_fwd.c \
-src/wubu_inkling2_fullseq.c src/wubu_inkling2_model.c src/wubu_inkling2_kv.c src/wubu_kv_q8.c \
-src/wubu_tqvec.c src/wubu_gguf_tokenizer.c src/wubu_tokenizer.c src/wubu_spawn.c src/wubu_iq_c11.c \
-src/wubu_act_quant.c src/gguf_reader.c src/wubu_dequant_fp4.c"
-CFLAGS="-O2 -std=gnu11 -fopenmp -D_FILE_OFFSET_BITS=64 -I include -I llama"
-
-echo "=== 1. build the writer and the runner ==="
-gcc -O2 -std=c11 -Wall tools/make_inkling_gguf.c -o "$TMP/mkink" 2>"$TMP/w.log" \
-    && pass "writer builds" || { fail "writer build"; cat "$TMP/w.log"; }
-# shellcheck disable=SC2086
-gcc $CFLAGS -o "$TMP/inkling_gen" $SRCS -lm 2>"$TMP/r.log" \
-    && pass "runner builds" || { fail "runner build"; tail -5 "$TMP/r.log"; }
+echo "=== 1. build the writer and the runner (through the ONE build lane) ==="
+# The lane holds the source list; this test used to hold a second copy of it, which is how the runner built
+# here could differ from the runner built by tools/build_gen_linux.sh. One owner, or the gate measures a
+# different binary than the one that ships.
+gcc -O2 -std=c11 tools/make_inkling_gguf.c -o "$TMP/mk_inkling" 2>/dev/null \
+  && pass "writer builds" || fail "writer builds"
+OUT="$TMP/inkling_gen" LOGOUT="$TMP/in2_logits" bash tools/build_gen_linux.sh >"$TMP/build.log" 2>&1 \
+  && pass "runner builds (lane)" || { fail "runner builds"; tail -5 "$TMP/build.log"; }
 
 echo "=== 2. author the model (no download, no vendor file) ==="
-"$TMP/mkink" "$MODEL" 4 64 4 3 >"$TMP/gen.log" 2>&1 \
+"$TMP/mk_inkling" "$MODEL" 4 64 4 3 >"$TMP/gen.log" 2>&1 \
     && pass "model written: $(du -h "$MODEL" 2>/dev/null | cut -f1)" || { fail "model write"; cat "$TMP/gen.log"; }
 
 echo "=== 3. the engine accepts our model's tensor contract ==="
@@ -61,13 +57,33 @@ CACHED=$(IN2_MODEL="$MODEL" timeout 180 "$TMP/inkling_gen" 4 1 7 2>&1 | grep -a 
 [ -n "$CACHED" ] && pass "ran: $CACHED" || fail "no token ids produced"
 
 echo "=== 5. ORACLE: cache path == full recompute ==="
+# The logits, not only the ids. Two runs can agree on the argmax and still differ underneath: measured on
+# this model the cached path and the full-recompute path print the SAME ids with logits 0.3965 and 0.4223 at
+# the fourth token. An ids-only oracle passes on luck and calls that parity.
+LG_C=$(IN2_MODEL="$MODEL" timeout 180 "$TMP/inkling_gen" 4 1 7 2>&1 | grep -a 'gen\[' | sed 's/.*logit=\([-0-9.]*\).*/\1/')
 FULL=$(IN2_MODEL="$MODEL" IN2_NO_KV=1 timeout 300 "$TMP/inkling_gen" 4 1 7 2>&1 | grep -a '^IDS')
+LG_F=$(IN2_MODEL="$MODEL" IN2_NO_KV=1 timeout 300 "$TMP/inkling_gen" 4 1 7 2>&1 | grep -a 'gen\[' | sed 's/.*logit=\([-0-9.]*\).*/\1/')
 if [ -z "$FULL" ]; then
     fail "full-recompute path produced no ids"
 elif [ "$CACHED" = "$FULL" ]; then
     pass "identical ids: $FULL"
 else
     fail "ids differ: cached [$CACHED] vs recompute [$FULL]"
+fi
+
+# The same oracle, one level down. Tolerance 1e-5: this engine is float32, so anything above that is a
+# different computation, not rounding. Today this is EXPECTED TO FAIL and it is reported, not hidden: the
+# cache path drifts from recompute while the ids still agree, which is the kind of defect that flips a token
+# on a different prompt and then looks like a mystery.
+if [ -n "$LG_C" ] && [ -n "$LG_F" ] && [ "$(echo "$LG_C" | wc -l)" = "$(echo "$LG_F" | wc -l)" ]; then
+    WORST=$(paste <(echo "$LG_C") <(echo "$LG_F") | awk '{d=$1-$2; if(d<0)d=-d; if(d>m)m=d} END{printf "%.6f", m+0}')
+    if awk -v w="$WORST" 'BEGIN{exit !(w>1e-5)}'; then
+        fail "cache logits drift from recompute: max|dlogit| $WORST (ids still agree)"
+    else
+        pass "logits agree: max|dlogit| $WORST"
+    fi
+else
+    fail "logit oracle could not compare (cached $(echo "$LG_C"|wc -l) values, recompute $(echo "$LG_F"|wc -l))"
 fi
 
 echo "=== 6. CONTROL: a non-Inkling file must be rejected ==="
@@ -82,7 +98,7 @@ echo "=== 7. THE LOOP: the core must be visited loops times, and the count must 
 # runs several times per token. IN2_MOE_NTOK prints one line per MoE layer visit, which makes it countable.
 # Two different loop counts are run on purpose: if the expectation were a constant, one of them would fail.
 loop_visits() {   # $1 = loops, $2 = expected sequence
-    "$TMP/mkink" "$TMP/loop$1.gguf" 4 64 4 "$1" >/dev/null 2>&1 || { echo "gen"; return; }
+    "$TMP/mk_inkling" "$TMP/loop$1.gguf" 4 64 4 "$1" >/dev/null 2>&1 || { echo "gen"; return; }
     IN2_MODEL="$TMP/loop$1.gguf" IN2_MOE_NTOK=1 timeout 120 "$TMP/inkling_gen" 1 1 2>&1 \
         | grep -a 'MOENT' | sed 's/.*il=\([0-9]*\).*/\1/' | tr '\n' ' ' | sed 's/ $//'
 }

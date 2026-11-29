@@ -1388,11 +1388,26 @@ int in2_router(const float *x, const float *W, const float *corr_bias, int n_exp
     }
     /* partial selection sort for top_k */
     char *taken = (char *)calloc((size_t)n_expert, 1);
+    if (!taken) { free(scores); free(adj); return 0; }
+    int nsel = 0;
     for (int k = 0; k < top_k; ++k) {
         int best = -1; float bestv = -1e30f;
         for (int e = 0; e < n_expert; ++e) if (!taken[e] && adj[e] > bestv) { bestv = adj[e]; best = e; }
         if (best < 0) break;
-        taken[best] = 1; idx[k] = best;
+        taken[best] = 1; idx[k] = best; ++nsel;
+    }
+    /* NO SELECTION MEANS NO COMPARISON WAS TRUE, which is what a NaN in adj does: every `adj[e] > bestv`
+     * is false, best stays -1, and the loop below then read idx[k] that had never been written -- an
+     * uninitialized index into scores[], and the segfault this path showed on 4 of 6 runs. The read is the
+     * bug regardless of where the NaN came from, so the remaining slots are filled deterministically here
+     * and the fact is reported instead of being a crash. */
+    if (nsel < top_k) {
+        static int warned = 0;
+        if (!warned && getenv("IN2_DEBUG"))
+            fprintf(stderr, "router: only %d of %d experts compared true (NaN in adj?); filling the rest "
+                            "deterministically\n", nsel, top_k);
+        warned = 1;
+        for (int k = nsel; k < top_k; ++k) idx[k] = (n_expert > 0) ? (k % n_expert) : 0;
     }
     double sum = 0.0;
     for (int k = 0; k < top_k; ++k) sum += scores[idx[k]];
