@@ -1235,3 +1235,34 @@ because the divergence is known to be in that block and everything measurable fr
 Progress that survives regardless: two fused kernels verified to 1e-7/2e-8, one of them on the correct dispatcher for
 37% of the layer-0 gap, the exact lane's 4.8e-6 parity intact and gated, and the pread race that produced every NaN
 this document chased fixed at the root.
+
+## Q2_0 owned almost all of it -- and the fix was to stop quantising an activation that never needed it
+
+The decisive measurement, taken on the correct dispatcher:
+
+    L00 with every matvec_nt type forced exact      1.750e-03
+    L00 with that AND ty 42 (Q2_0) exact            1.319e-07
+
+A collapse of four orders of magnitude from one type. So the fast lane's divergence was Q2_0 -- the expert down
+projection -- and specifically the fact that ty 42 was taking the q8_0_act branch, an int8 activation, even though
+dot_row_q2_0 already multiplies an f32 activation directly. The kernel was never the problem; the dispatch choice was.
+
+Wired: ty 42 now uses dot_row_q2_0 with the activation as it stands.
+
+    L00  1.759e-03 -> 4.256e-04
+    L01  1.826e-03 -> 1.934e-04
+    L05  7.789e-03 -> 4.776e-04
+    L12  3.049e-03 -> 1.354e-03
+
+Against the oracle, fast lane mean|d| at positions 0/1/2:
+
+    original                     0.2112  0.0558  0.0883
+    + fused IQ1_S                0.1771  0.0561  0.1024
+    + fused Q8_0 on matvec_nt    0.1760  0.0558  0.0883
+    + Q2_0 on the f32 kernel     0.1498  0.0556  0.1307     argmax MATCH x3
+
+Residual is now small enough to attribute: the remaining int8 activations in matvec_nt (Q4_K/Q5_K/Q6_K and friends) --
+the same family that measured "no effect individually" but compounds -- plus whatever the experts still quantise.
+The next step is to make matvec_nt exact by construction (its float fallback is already correct; it needs the bulk-read
+treatment the exact lane got) and then re-measure speed, because at that point the shipping lane and the 1:1 lane are
+the same code and the only question left is throughput.

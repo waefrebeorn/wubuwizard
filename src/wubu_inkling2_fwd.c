@@ -760,6 +760,31 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
      * reports what exists in the translation unit, which is not the same thing as what has been proven: a
      * half-finished type returning 1 silently changed the logit from 29.67 to 22.52, and a 7-logit drift with the
      * top token unchanged is exactly the failure a "supported=1" flag cannot catch. */
+    /* Q2_0: measured to own ESSENTIALLY ALL of the fast lane's divergence. Forcing ty 42 exact collapses the
+     * layer-0 gap from 1.750e-03 to 1.319e-07 while forcing every matvec_nt type exact moves it by 1e-5 -- so this
+     * one type is the gap. It was taking the q8_0_act branch, i.e. an int8 activation, even though dot_row_q2_0
+     * already multiplies an f32 activation directly. Use the f32 kernel and never quantise the activation. */
+    if (t && t->info && t->info->ggml_type == 42 && (n_in % 64) == 0 && n_out > 0 &&
+        getenv("IN2_NO_Q2KERN") == NULL) {
+        const int64_t rb42 = gguf_raw_size(42, n_in);
+        if (rb42 > 0) {
+            const int64_t bo42 = (elem_off == 0) ? 0 : gguf_raw_size(42, elem_off);
+            unsigned char *slab42 = (unsigned char *)malloc((size_t)rb42 * (size_t)n_out);
+            if (slab42 && bo42 >= 0) {
+                wubu_in2_tensor_t sh = *t;
+                sh.file_offset = t->file_offset + bo42;
+                const unsigned char *msrc = wubu_inkling2_map_ptr(ctx, &sh);
+                if (msrc || wubu_inkling2_read(ctx, &sh, slab42, rb42 * n_out) == WUBU_INKLING2_OK) {
+                    const unsigned char *src = msrc ? msrc : slab42;
+                    for (int o = 0; o < n_out; ++o)
+                        dot_row_q2_0(src + (size_t)o * (size_t)rb42, x, (long)n_in, &y[o]);
+                    free(slab42);
+                    return WUBU_INKLING2_OK;
+                }
+            }
+            free(slab42);
+        }
+    }
     /* IQ1_S: the 6 expert tensors that hold most of the file, and one of the two types measured to own the fast
      * lane's error. Fused f32-activation dot, so the activation is never quantised. */
     if (t && t->info && t->info->ggml_type == 19 && (n_in % 256) == 0 && n_out > 0 &&
@@ -1193,7 +1218,8 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
      * the divergence can be measured where the attention tensors actually run. */
     int nt_exact_this = 0;
     { const char *e = getenv("IN2_NT_EXACT_TY");
-      if (e && atoi(e) == ty) nt_exact_this = 1; }
+      if (e && atoi(e) == ty) nt_exact_this = 1;
+      if (getenv("IN2_NT_ALL_EXACT")) nt_exact_this = 1; }
     if (getenv("IN2_NOFAST") == NULL && !nt_exact_this && rb > 0 && t && t->info &&
         wubu_iq_supported(ty) && in2_ty_verified(ty)) {
         const size_t ablk = q8_0_act ? sizeof(in2_q8_0_blk) : sizeof(in2_q8k_blk);
