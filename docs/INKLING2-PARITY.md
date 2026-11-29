@@ -297,3 +297,24 @@ subnormals and is the loop form's worst case. On real weight scales -- almost al
 converge, because the normal path is identical in both and costs two shifts and an add. The 1.52x is a floor for
 adversarial data, not a typical speedup, and it says nothing about F16C, which converts eight values per
 instruction and beats both.
+
+### Correction: the q signature is per-coordinate noise, not a rotation
+
+I called the layer-0 q difference "orthogonal" because the norm matched while coordinates differed. The seam test
+says that was the wrong reading:
+
+    pre-clip  q: max|d| 2.123  mean 0.246  rel 5.8e-1  cos 0.9531   <- not the reference's seam
+    post-clip q: max|d| 0.0554 mean 0.0069 rel 1.6e-2  cos 0.9998761
+
+So the post-clip seam IS the comparable one (pre-clip differs 20x more, and is not what the reference records).
+And at that seam the vectors are nearly PARALLEL: cos 0.999876, about 0.9 degrees apart.
+
+Independent per-coordinate noise does exactly that -- it leaves the length and the direction almost untouched while
+moving every component, and it inflates the norm by only ~(1 + sigma^2/2), which is the 8e-5 already measured. A
+rotation would have shown a large angle at constant norm. So the signature is small relative error spread evenly
+over the coordinates, and the prime suspect is the dequantisation of the projection weight itself: blk.0.attn_q is
+ggml type 14, and the engine and the reference each dequantise it independently. A 1.6% per-coordinate difference
+is far too large for f32 accumulation (1e-7 per product) and far too uniform for one bad block.
+
+Next test, and it needs no full model run: dequantise ONE tensor (blk.0.attn_q.weight) through both paths and
+compare element by element. If they differ by ~1.6%, the parity gap is our dequantiser, not the forward pass.
