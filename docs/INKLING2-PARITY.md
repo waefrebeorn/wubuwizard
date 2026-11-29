@@ -1736,3 +1736,21 @@ weight in the tree. What was wrong was the stated cause.
 
 It also sharpens the rule this session kept relearning: one run is an anecdote. Every claim of "faster" or "slower" in
 this document that came from a single measurement should be read as provisional until it repeats.
+
+## tests/bench_tok.sh: the measurement discipline, made mechanical
+
+The correction above says a single run is an anecdote. That is now enforced by a tool rather than by intention:
+
+    $ tests/bench_tok.sh 5 3
+    run  1:  1273 ms
+    run  2:  1184 ms
+    run  3:  1193 ms
+    run  4:  1220 ms
+    run  5:  1202 ms
+    tok=3 runs=5  min=1184  median=1202  max=1273  spread=89 ms  (400.67 ms/token)
+
+89 ms of spread on a 1202 ms median. That is the number that makes "1.274 s against 1.188 s" meaningless -- it is two
+draws from the same distribution. It prints a NOTE when the spread exceeds 10% of the median, so the rule announces
+itself instead of relying on whoever reads the numbers next to remember it.
+
+Baseline for future work: 1202 ms median, 401 ms/token, three tokens, 8 threads, on this box.
