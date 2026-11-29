@@ -2028,3 +2028,26 @@ be the first question asked of any future kernel, not the last.
 So IQ3_XXS stays on dequant+AVX2. Making it pay means an AVX2 grid-expansion loop (grid values are int8, signs are bit
 masks -- both vectorise well), which is a larger job than a 5.7% share justifies today, and it is now a known piece of
 work rather than a guess.
+
+## The vectorised IQ3_XXS was reverted: it traded the floor for noise
+
+The gate passed with it in (12/12), but the numbers it passed WITH are the reason it went out:
+
+    before:  set1 5.500e-06   set2 4.813e-06
+    after:   set1 5.481e-06   set2 6.185e-06
+
+Set2's agreement degraded by 28% -- still four orders below the 1e-4 tolerance and argmax still matched, so no gate
+failed. But the exchange was: a speed change the benchmark could not resolve (~25 ms against 44-79 ms spreads) for a
+measurable loss of numerical agreement.
+
+That is the wrong direction, and the rule was already written down here: 1:1 parity is the FLOOR and speed is the thing
+won back, never the thing bought with parity. So it was reverted whole (git revert of the kernel, the wiring, the header
+and the doc), and the shipping lane is back at exactly 4.793 / 5.500 / 5.062 e-06.
+
+Kept in the record instead: the AVX2 grid-expansion technique (int8 -> int32 -> float, signs by sign-bit XOR built from
+a variable shift, one reduction per 32-element group) verified at 2.230e-06 against its own dequantiser. That is the
+piece that was missing the first time, and it is now known to work -- what it lacks is a payoff big enough to be worth
+the different summation order.
+
+The 9216-call puzzle from the previous entry is also moot for now: the fused path covered some rows but not all of
+type 18, so even the unresolved speed figure was only part of 5.7%.
