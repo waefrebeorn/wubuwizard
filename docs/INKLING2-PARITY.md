@@ -127,3 +127,16 @@ model: 3*16/4 = 12, so the projection writes and reads 48 floats where it used t
 
 The eighth is a new, separate fault: `step 0 rc=-6` with no NaN warning and no NANSCAN line. It used to be
 hidden behind the over-read. That is the next thing to find.
+
+### The cache/recompute logit drift was the over-read too
+
+The gate compared cached vs full-recompute logits and failed at 2e-4, then at 1e-4. Both were artifacts of the
+same defect: the no-KV path was computing on 1,024 floats of garbage. After the relative-width fix, measured on
+three pairs: **max|dlogit| = 0.000000, 0 id mismatches**.
+
+One real subtlety remains, and the gate now encodes it: at 8 threads the two paths still differ by 1e-4, because
+they partition the reduction differently. "The incremental path is bit-identical to full recompute" is a claim
+about a fixed reduction order, so the parity comparison is pinned to one thread. Comparing at 8 would call
+rounding a defect, which is the same mistake as the ids-only oracle in reverse.
+
+Gate now: 10 passed, 0 failed.

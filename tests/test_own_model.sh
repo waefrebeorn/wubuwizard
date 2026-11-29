@@ -60,9 +60,13 @@ echo "=== 5. ORACLE: cache path == full recompute ==="
 # The logits, not only the ids. Two runs can agree on the argmax and still differ underneath: measured on
 # this model the cached path and the full-recompute path print the SAME ids with logits 0.3965 and 0.4223 at
 # the fourth token. An ids-only oracle passes on luck and calls that parity.
-LG_C=$(IN2_MODEL="$MODEL" timeout 180 "$TMP/inkling_gen" 4 1 7 2>&1 | grep -a 'gen\[' | sed 's/.*logit=\([-0-9.]*\).*/\1/')
+# Pinned to ONE thread, unlike the id checks above. "the incremental path is bit-identical to full recompute"
+# is a statement about a fixed reduction order: measured at 1 thread the two paths agree to the last printed
+# digit (0.000000, three pairs), and at 8 threads they differ by 1e-4 because the two paths partition the
+# reduction differently. That difference is rounding; a gate that mixes the two would call it a defect.
+LG_C=$(OMP_NUM_THREADS=1 IN2_MODEL="$MODEL" timeout 180 "$TMP/inkling_gen" 4 1 7 2>&1 | grep -a 'gen\[' | sed 's/.*logit=\([-0-9.]*\).*/\1/')
 FULL=$(IN2_MODEL="$MODEL" IN2_NO_KV=1 timeout 300 "$TMP/inkling_gen" 4 1 7 2>&1 | grep -a '^IDS')
-LG_F=$(IN2_MODEL="$MODEL" IN2_NO_KV=1 timeout 300 "$TMP/inkling_gen" 4 1 7 2>&1 | grep -a 'gen\[' | sed 's/.*logit=\([-0-9.]*\).*/\1/')
+LG_F=$(OMP_NUM_THREADS=1 IN2_MODEL="$MODEL" IN2_NO_KV=1 timeout 300 "$TMP/inkling_gen" 4 1 7 2>&1 | grep -a 'gen\[' | sed 's/.*logit=\([-0-9.]*\).*/\1/')
 if [ -z "$FULL" ]; then
     fail "full-recompute path produced no ids"
 elif [ "$CACHED" = "$FULL" ]; then
