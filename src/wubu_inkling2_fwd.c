@@ -1104,8 +1104,19 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
     /* Exact fallback: materialise once, dot per position. */
     float *W = in2_tensor_to_f32(ctx, t, NULL);
     if (!W) return WUBU_INKLING2_ERR_IO;
-    for (int i = 0; i < nt; ++i)
+    for (int i = 0; i < nt; ++i) {
         in2_matvec(W, X + (size_t)i * n_in, n_in, n_out, Y + (size_t)i * n_out);
+        /* The inputs are proven finite (IN2_DQNAN finds nothing) and the tiny model computes correctly, so a NaN
+         * here means the CALL is wrong rather than the data: a dimension mismatch reads past the row buffer and
+         * returns garbage that is finite in, non-finite out. Name the call that does it. */
+        if (getenv("IN2_MVNAN")) {
+            int64_t bad = 0, first = -1;
+            for (int o = 0; o < n_out; ++o) { const float v = Y[(size_t)i * n_out + o]; if (!isfinite(v)) { if (first < 0) first = o; ++bad; } }
+            if (bad) fprintf(stderr, "MVNAN %-40s type=%d n_in=%d n_out=%d tok=%d bad=%lld first=%lld\n",
+                             t->info->name ? t->info->name : "?", t->info->ggml_type, n_in, n_out, i,
+                             (long long)bad, (long long)first);
+        }
+    }
     free(W);
     return WUBU_INKLING2_OK;
 }

@@ -494,3 +494,22 @@ most likely a dimension mismatch on a quantised family whose fallback path is on
 
 Next instrument, and it is the one that names the call: log the first in2_matvec whose output contains a non-finite
 value, with tensor name, n_in, n_out and type. That is where the search closes.
+
+## The NOFAST NaN is born INSIDE layer 0's attention
+
+IN2_MVNAN logs the first matrix product whose output contains a non-finite value:
+
+    MVNAN blk.1.attn_q.weight   type=14 n_in=2304 n_out=3072 tok=0 bad=3072 first=0
+    MVNAN blk.1.attn_k.weight   type=8  n_in=2304 n_out=1024 ...
+    (329 such lines)
+
+The FIRST is blk.1 -- layer 0's own projections (attn_q, attn_k, attn_v, attn_rel, sink, gate) all produced finite
+output. So the NaN is not in any matrix product and not in any tensor (IN2_DQNAN finds nothing); it is produced
+between layer 0's last matvec and layer 1's first, i.e. inside layer 0's attention: the relative-bias table, the
+softmax over alpha, the short conv, the clip/norm, or the post-conv.
+
+That is a bounded list of about six operations rather than a search over the whole model, and every one of them is
+in the non-matvec half of in2_layer_sliding -- the half this session has not instrumented yet.
+
+Instrument for the next run: NANSCAN the intermediate buffers of layer 0 in order (bias table, alpha, logits,
+attn_out, post-conv) and the first one that goes non-finite is the operation.
