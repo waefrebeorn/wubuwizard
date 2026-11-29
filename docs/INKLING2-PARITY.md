@@ -318,3 +318,20 @@ is far too large for f32 accumulation (1e-7 per product) and far too uniform for
 
 Next test, and it needs no full model run: dequantise ONE tensor (blk.0.attn_q.weight) through both paths and
 compare element by element. If they differ by ~1.6%, the parity gap is our dequantiser, not the forward pass.
+
+### Dequantisation exonerated: bit-identical on 7 million elements
+
+Compared the engine's dequantiser against the reference's on the exact tensor under suspicion:
+
+    blk.0.attn_q.weight  Q6_K  7,077,888 elements
+    identical True   max|d| 0   mean|d| 0
+    eng[0:4] 0.00343806 0.01146019 -0.0126062 0.01489824
+    ref[0:4] 0.00343806 0.01146019 -0.0126062 0.01489824
+
+So the weights are the same floats, and a 1.6% difference in q = clip(wq . xn) cannot come from the weights. It
+comes from xn: the attention-normed input, i.e. rmsnorm(embedding row) -- or from the accumulation itself, which
+f32 would put at ~1e-7 per product, not 1e-2.
+
+Tooling note: gguf-python cannot read this file at all (it rejects ggml type 42 present elsewhere in it), so the
+reference side comes from Maya's own loader (ref/load.py, GGUFFile), which tolerates it. Worth knowing before
+anything else here is measured with the wrong library.
