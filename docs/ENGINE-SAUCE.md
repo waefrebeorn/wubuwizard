@@ -83,11 +83,20 @@ Measured kernel here: AVX2 IQ2_XS 6.53 GMAC/s vs 0.34 GMAC/s scalar (19.1x) at 2
 **Not** built here: the CUDA path (all the mma/device work in section 2), and no
 Inkling-2 model file exists on this machine, so no forward pass has run on Linux yet.
 
-## 6. Still to be written down (needs the author, not the log)
+## 6. The loop and the cache: answered in-tree, not by guessing
 
-- The exact GPU config those numbers were taken on, and which of the mma paths were
-  left opt-in.
-- The design intent behind the staged/device pipeline (roles, staging lifetime) that
-  `69b8b2f9` implemented — the log records the mechanism, not the rule.
-- The KV-cache strategy in `docs/INKLING2-KV-CACHE.md` and how it interacts with the
-  loop factor (a looped layer's KV is written once per pass or once per token?).
+`docs/INKLING2-KV-CACHE.md:25` states the rule the loop implies: **the KV cache and the conv
+histories are a _visit's_**, not a layer's. Layer 6 runs three times per token and each visit
+must see its own 3 rows of history — a cache keyed only by layer index silently carries pass 2's
+history into pass 3 and corrupts every looped layer. Second trap in the same doc: the loop
+**restarts from the prelude**, so a resume point must be snapshotted after the pre-loop layers
+and after pass 1 separately; the resume point differs per pass. Keying is
+`[visit][conv_idx]` for histories and `[layer]` for the sliding rings, and the gate for the whole
+cache is the project's existing one: a cached step and a full recompute must produce the same
+token (identical ids, `max|logit diff| < 1e-4`), never "subtly different".
+
+## 7. Still to be written down (needs the author, not the log)
+
+- The exact GPU config those numbers were taken on, and which of the mma paths were left opt-in.
+- The design intent behind the staged/device pipeline (roles, staging lifetime) that `69b8b2f9`
+  implemented — the log records the mechanism, not the rule.
