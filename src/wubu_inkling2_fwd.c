@@ -2067,8 +2067,12 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
                 if (!isfinite(moeout[i])) ++bad;
                 if (!isfinite(moein[i])) ++badexp;
             }
-            if (bad || badexp) fprintf(stderr, "MOENAN il=%d rc=%d bad_out=%ld bad_in=%ld of %lld\n",
-                                       il, rc, bad, badexp, (long long)n_tok * d);
+            /* Which lane produced it: the file counts five MoE implementations in in2_moe_path[1..5], and the fused
+             * one at :2656 DOES check its dequant return -- so a NaN with rc=0 means a different lane ran. */
+            if (bad || badexp) fprintf(stderr, "MOENAN il=%d rc=%d bad_out=%ld bad_in=%ld of %lld paths=%lld/%lld/%lld/%lld/%lld\n",
+                                       il, rc, bad, badexp, (long long)n_tok * d,
+                                       in2_moe_path[1], in2_moe_path[2], in2_moe_path[3],
+                                       in2_moe_path[4], in2_moe_path[5]);
         }
         TKPH(7);
         if (il == cfg->loop_core_start && getenv("IN2_DUMP_MSG2")) {
@@ -2552,6 +2556,18 @@ in2_moe_path[2]++;
                 }
                 if (okall) {
                     int bad = 0;
+                    /* gy is the batched gate_up output and every expert's gk is copied from it, so a NaN there is
+                     * upstream of the per-expert work. Report it per INTERLEAVED k, not per k: a stride that walks
+                     * expert k out of expert k+1's slab shows up as the same index repeated across k. */
+                    if (getenv("IN2_MOENAN")) {
+                        int64_t first_bad = -1; int64_t nbad = 0;
+                        for (int64_t i = 0; i < (int64_t)got * 2 * DFF; ++i)
+                            if (!isfinite(gy[i])) { if (first_bad < 0) first_bad = i; ++nbad; }
+                        if (nbad) fprintf(stderr, "GYNAN il=%d got=%d bad=%lld of %lld first=%lld (expert=%lld off=%lld)\n",
+                                          il, got, (long long)nbad, (long long)((int64_t)got * 2 * DFF),
+                                          (long long)first_bad, (long long)(first_bad / (2 * DFF)),
+                                          (long long)(first_bad % (2 * DFF)));
+                    }
 #ifdef _OPENMP
                     #pragma omp parallel for num_threads(in2_threads()) schedule(dynamic) reduction(|:bad)
 #endif

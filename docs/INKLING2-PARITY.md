@@ -694,3 +694,26 @@ What this does NOT fix, stated plainly so it is not mistaken for progress on par
 
 It removes one whole class from the search: after this, any remaining endian defect must be in code that assembles
 bytes by hand, and there is none left in the decode path.
+
+## gate_up is clean too; the NaN is in the per-expert stage or the router weights
+
+GYNAN scans the batched gate_up output at lane 3 entry:
+
+    MOENAN il=0 rc=0 bad_out=2304 bad_in=0 of 2304 paths=0/0/8/0/0
+    (no GYNAN line at all)
+
+So gy is entirely finite, and path 2 (the GPU batch) never ran -- the CPU batched kernel produced clean gate_up
+values. That exonerates the batched stage, which was the previous suspect, and leaves only what happens after it in
+lane 3:
+
+    gk[i] = gy[...] * gsc          <- finite * gsc
+    in2_expert_act(gk, gk+DFF, DFF, ak)
+    in2_matvec_quant(down, ak, d, DFF, ok)   <- checked, and honest on every path
+    out[t*d+i] += w[k] * ok[i] * dsc
+
+Two scalars enter that arithmetic from outside: w[k] (the router weight) and dsc (the expert scale). The router is
+the component that USED to build a NaN here -- it was the segfault site earlier in this session, where a NaN made
+every comparison false. So w[k] being NaN is not a new hypothesis but the same one returning at the next level.
+
+Next scan, and it is the last one this needs: print w[] and dsc[] at lane 3 entry. Finite w and dsc with finite gk
+and an honest down matvec would leave expert_act as the only possibility.
