@@ -44,29 +44,36 @@ int main(int argc, char **argv)
     float *logits = calloc((size_t)cfg.vocab_size, sizeof(float));
     if (!h || !logits) { fprintf(stderr, "oom\n"); return 1; }
 
-    /* Feed the whole sequence one token at a time; keep the logits from the final position. */
+    /* Feed the whole sequence one token at a time; the logits at each position are what the next token is
+     * predicted from, so report all of them -- a single position says "diverges", the profile says where. */
+    float *all = calloc((size_t)n * (size_t)cfg.vocab_size, sizeof(float));
+    if (!all) { fprintf(stderr, "oom\n"); return 1; }
     for (int i = 0; i < n; ++i) {
         rc = in2_forward_at(ctx, m, &cfg, &toks[i], 1, i, h, logits);
         if (rc != WUBU_INKLING2_OK) { fprintf(stderr, "forward rc=%d at %d\n", rc, i); return 1; }
+        memcpy(all + (size_t)i * (size_t)cfg.vocab_size, logits, (size_t)cfg.vocab_size * sizeof(float));
     }
 
-    /* top-k by insertion into a small array: vocab is 201024, so a full sort is wasteful. */
-    int *bi = calloc((size_t)k, sizeof(int));
-    float *bv = calloc((size_t)k, sizeof(float));
-    if (!bi || !bv) { fprintf(stderr, "oom\n"); return 1; }
-    for (int i = 0; i < k; ++i) { bi[i] = -1; bv[i] = -3.4e38f; }
-    for (int v = 0; v < cfg.vocab_size; ++v) {
-        float x = logits[v];
-        if (x <= bv[k - 1]) continue;
-        int j = k - 1;
-        while (j > 0 && bv[j - 1] < x) { bv[j] = bv[j - 1]; bi[j] = bi[j - 1]; --j; }
-        bv[j] = x; bi[j] = v;
+    for (int p = 0; p < n; ++p) {
+        const float *row = all + (size_t)p * (size_t)cfg.vocab_size;
+        int *bi = calloc((size_t)k, sizeof(int));
+        float *bv = calloc((size_t)k, sizeof(float));
+        if (!bi || !bv) { fprintf(stderr, "oom\n"); return 1; }
+        for (int i = 0; i < k; ++i) { bi[i] = -1; bv[i] = -3.4e38f; }
+        for (int v = 0; v < cfg.vocab_size; ++v) {
+            float x = row[v];
+            if (x <= bv[k - 1]) continue;
+            int j = k - 1;
+            while (j > 0 && bv[j - 1] < x) { bv[j] = bv[j - 1]; bi[j] = bi[j - 1]; --j; }
+            bv[j] = x; bi[j] = v;
+        }
+        printf("pos %d:", p);
+        for (int i = 0; i < k && bi[i] >= 0; ++i)
+            printf(" %d:%.4f", bi[i], (double)bv[i]);
+        if (bi[0] >= 0 && bi[1] >= 0)
+            printf("   margin=%.4f", (double)(bv[0] - bv[1]));
+        printf("\n");
+        free(bi); free(bv);
     }
-    printf("pos %d of %d:\n", n - 1, n);
-    for (int i = 0; i < k && bi[i] >= 0; ++i)
-        printf("  %2d. token %-7d logit %.6f%s\n", i + 1, bi[i], (double)bv[i],
-               i == 1 ? "" : "");
-    if (bi[0] >= 0 && bi[1] >= 0)
-        printf("margin top1-top2 = %.6f\n", (double)(bv[0] - bv[1]));
     return 0;
 }

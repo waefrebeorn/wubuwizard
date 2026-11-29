@@ -46,6 +46,19 @@ identical -- both read the same IQ2 file, the oracle dequantising the same bytes
 difference is arithmetic inside the engine, after 48 visits. Activation quantisation is the first suspect
 (wubu_act_quant.c) and the seam dumps (IN2_DUMP_Q, IN2_DUMP_ATTN, ..) exist to localise it.
 
+## The profile, position by position (teacher-forced, same 6 tokens)
+
+    pos  oracle top-1 (gap)      engine top-1 (gap)     order
+    0    220 (2.63)             220 (2.67)             agree on top-1, rank-2+ differ entirely
+    1    149879 (1.10)          152652 (0.24)          FLIPPED
+    2    220 (0.014)            220 (0.177)            agree, same order
+    5    11 (0.159)             149884 (0.960)         flipped
+
+The engine is more than a logit away from the reference by position 1 on identical weights, which is far
+larger than IQ2 dequant rounding (mean relative error 3.6e-3). The golden line is separately explained:
+at position 2 the reference's top two are 220 (-1.4616) and 149876 (-1.4754), a 0.0138 near-tie, and the
+golden took the loser. A golden built on a near-tie is not a gate.
+
 ## Open
 
 Which seam first diverges, and whether disabling activation quantisation closes it. Do not treat "four
