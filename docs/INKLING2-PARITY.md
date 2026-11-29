@@ -760,3 +760,30 @@ model's real expert data, which is how a NaN on real blocks survived it.
 Next: run dot_test's comparison over the ACTUAL first block of an expert `down` tensor from this model, and check for
 non-finite output. A NaN there ends the hunt with a one-kernel fix; a clean result moves the question back to a
 stride, and the instrument list for that is already written down.
+
+## Falsified by its own instrument: the type-42 kernel is clean on real data
+
+Q2CHECK was placed exactly where a row kernel's value can first be inspected (they write y[o] unconditionally, so
+nothing else can catch a bad one), reporting the row, the offset, and whether the activation or the row bytes are to
+blame:
+
+    count=0
+
+Not one non-finite output. So the previous section's conclusion -- "ok[] holds the NaN, so the dot wrote it" -- is
+WRONG, and it was wrong for the reason this session keeps rediscovering: it was inferred by elimination from
+instruments that do not watch the buffer in question, not measured on it.
+
+What is now established by measurement, in lane 3, at layer 0:
+    gy finite  |  w[] finite  |  dsc, gsc finite  |  expert_act NaN-free by inspection
+    every row-kernel output finite (Q2CHECK, on the model's own blocks)
+    moeout is calloc'd, so the accumulation starts from zero
+
+That combination cannot yield NaN by arithmetic. A NaN therefore has to be WRITTEN from somewhere the scan does not
+cover, and there is exactly one buffer left whose contents are never read before use: `ok`, which in lane 3 is a
+malloc'd per-expert buffer. If the down call writes fewer than d values into it, the tail keeps whatever the allocator
+had, and `out += w*ok*dsc` pulls it into every output element.
+
+The test that distinguishes these is a sentinel, not another scan of the inputs: memset `ok` to a recognisable finite
+value (e.g. 1e30f) before the call and report any index still holding it afterwards. An untouched tail names the
+exact bug; a fully-written buffer sends the question back to the stride arithmetic with the input side already
+excluded.

@@ -920,6 +920,18 @@ static int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int6
                     if (fast_ty == 42)     dot_row_q2_0(rawrow, x, n_in, &y[o]);
                     else if (actq)         y[o] = dot_row_iq2_xs_q8(rawrow, actq, n_in / 32);
                     else                   dot_row_iq2_xs(rawrow, x, n_in, &y[o]);
+                    /* The row kernels write y[o] unconditionally, so no status contract can catch a bad value: the
+                     * only place to catch one is here. Report the row, the offset and whether the ACTIVATION or the
+                     * ROW DATA is to blame -- the two are different bugs and the file has been verified clean. */
+                    if (!isfinite(y[o]) && getenv("IN2_Q2CHECK")) {
+                        long bx = 0; long firstx = -1;
+                        for (int i = 0; i < n_in; ++i)
+                            if (!isfinite(x[i])) { if (firstx < 0) firstx = i; ++bx; }
+                        fprintf(stderr, "Q2CHECK ty=%d o=%d off=%lld n_in=%d y=%g bad_x=%ld first_x=%ld row=[%02x %02x %02x %02x %02x %02x %02x %02x]\n",
+                                fast_ty, o, (long long)(elem_off + (int64_t)o * n_in), n_in, (double)y[o],
+                                bx, firstx, rawrow[0], rawrow[1], rawrow[2], rawrow[3],
+                                rawrow[4], rawrow[5], rawrow[6], rawrow[7]);
+                    }
                     continue;
                 }
             }
@@ -2563,6 +2575,17 @@ in2_moe_path[2]++;
                         int64_t first_bad = -1; int64_t nbad = 0;
                         for (int64_t i = 0; i < (int64_t)got * 2 * DFF; ++i)
                             if (!isfinite(gy[i])) { if (first_bad < 0) first_bad = i; ++nbad; }
+                        /* The two values that enter the per-expert arithmetic from OUTSIDE it. w[] is the router's
+                         * weight (the component that already built a NaN this session), dsc the expert scale. */
+                        long bw = 0, bds = 0, bgs = 0;
+                        for (int kk = 0; kk < got; ++kk) if (!isfinite(w[kk])) ++bw;
+                        for (int kk = 0; kk < got; ++kk) {
+                            const int e2 = idx[kk];
+                            if (ds && !isfinite(ds[e2])) ++bds;
+                            if (gs && !isfinite(gs[e2])) ++bgs;
+                        }
+                        if (bw || bds || bgs) fprintf(stderr, "WNAN il=%d got=%d bad_w=%ld bad_dsc=%ld bad_gsc=%ld\n",
+                                                     il, got, bw, bds, bgs);
                         if (nbad) fprintf(stderr, "GYNAN il=%d got=%d bad=%lld of %lld first=%lld (expert=%lld off=%lld)\n",
                                           il, got, (long long)nbad, (long long)((int64_t)got * 2 * DFF),
                                           (long long)first_bad, (long long)(first_bad / (2 * DFF)),
