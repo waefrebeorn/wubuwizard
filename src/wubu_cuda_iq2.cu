@@ -184,6 +184,8 @@ static void *h_abp;
 static size_t h_abp_cap;
 static void *q_ax;
 static size_t q_ax_cap;
+static float *q_oy;
+static size_t q_oy_cap;
 
 static int stage_in(const float *x, int K)
 {
@@ -542,6 +544,7 @@ extern "C" int wubu_cuda_resident_iq4xs_matvec(long long ident, const void *w, u
  *
  * Mirroring it means the f32 row never exists. One lane takes 2 values of every 64-value block, so a warp covers a block
  * exactly, and the accumulator stays in registers across blocks like the other three kernels. */
+#define Q2_MULTI_MAX 32
 #define Q2_BLOCK_SIZE 18
 #define Q2_VALUES     64
 
@@ -707,3 +710,63 @@ extern "C" int wubu_cuda_resident_q2q8_nt(long long ident, const void *w, unsign
     return 0;
 }
 
+
+/* ---- batched expert submission: one join per layer, not one per expert ----------------------------------------
+ *
+ * Measured cause of the 6% regression with the single-entry hook: the expert loop is already an omp parallel for, and
+ * every call ended in its own cudaStreamSynchronize, so N host threads took turns blocking on one device that sat idle
+ * between launches. The arithmetic was never the problem -- the submission was.
+ *
+ * This entry takes the whole layer's active slabs at once: the activation is uploaded once, one kernel is enqueued per
+ * expert on the same stream, and a single synchronisation at the end covers all of them. The host does its scale/act
+ * work while the GPU is still computing, which is the point: CPU as orchestrator, GPU as the GEMM. */
+extern "C" int wubu_cuda_resident_q2_multi(int n, const long long *ids, const void *const *ws,
+                                           const unsigned long long *wb, const float *const *xs, int K,
+                                           float **ys, int n_out)
+{
+    if (n <= 0 || !ids || !ws || !wb || !xs || !ys || K <= 0 || n_out <= 0) return -2;
+    if (n > Q2_MULTI_MAX) return -11;
+    if ((K % Q2_VALUES) != 0) return -3;
+    const int nb_k = K / Q2_VALUES;
+    const unsigned long long want = (unsigned long long)nb_k * Q2_BLOCK_SIZE * (unsigned long long)n_out;
+    int slots[Q2_MULTI_MAX];
+    for (int i = 0; i < n; ++i) {
+        if (!xs[i]) return -2;
+        if (wb[i] != want) return -4;
+        const size_t rb = (size_t)nb_k * Q2_BLOCK_SIZE;
+        slots[i] = iq2_slot_get((int64_t)ids[i], ws[i], (size_t)wb[i], rb, Q2_BLOCK_SIZE);
+        if (slots[i] < 0) return -5;
+    }
+    /* Every expert of the layer in ONE round trip: activations contiguous on device, results contiguous on device, a
+     * single synchronisation at the end. This is what the per-call version could not do -- there the join was inside
+     * the loop, so the GPU was idle while the host copied and the host was idle while the GPU ran. */
+    const size_t abytes = (size_t)n * (size_t)K * sizeof(float);
+    const size_t obytes = (size_t)n * (size_t)n_out * sizeof(float);
+    if (q_ax_cap < abytes) {
+        if (q_ax) cudaFree(q_ax);
+        if (cudaMalloc(&q_ax, abytes) != cudaSuccess) { q_ax = NULL; q_ax_cap = 0; return -6; }
+        q_ax_cap = abytes;
+    }
+    if (q_oy_cap < obytes) {
+        if (q_oy) cudaFree(q_oy);
+        if (cudaMalloc(&q_oy, obytes) != cudaSuccess) { q_oy = NULL; q_oy_cap = 0; return -7; }
+        q_oy_cap = obytes;
+    }
+    if (stage_out_buf((int)(n * n_out)) != 0) return -10;
+    if (!t_stream && cudaStreamCreateWithFlags(&t_stream, cudaStreamNonBlocking) != cudaSuccess) return -8;
+    if (stage_in_bytes(xs[0], abytes) != 0) return -8;   /* xs[] are n contiguous K-float rows in the caller's buffer */
+    if (cudaMemcpyAsync(q_ax, h_abp, abytes, cudaMemcpyHostToDevice, t_stream) != cudaSuccess) return -8;
+    const int warps = 8;
+    for (int i = 0; i < n; ++i) {
+        q2_gemv_kernel<<<(n_out + warps - 1) / warps, warps * 32, 0, t_stream>>>(
+            (const unsigned char *)g_iq_d[slots[i]], (const float *)q_ax + (size_t)i * (size_t)K,
+            (float *)q_oy + (size_t)i * (size_t)n_out, nb_k, n_out,
+            (int)g_iq_stride[slots[i]], (int)g_iq_bstride[slots[i]]);
+        if (cudaGetLastError() != cudaSuccess) return -9;
+    }
+    if (cudaMemcpyAsync(h_yp, q_oy, obytes, cudaMemcpyDeviceToHost, t_stream) != cudaSuccess) return -10;
+    if (cudaStreamSynchronize(t_stream) != cudaSuccess) return -10;      /* the single join */
+    for (int i = 0; i < n; ++i)
+        memcpy(ys[i], h_yp + (size_t)i * (size_t)n_out, (size_t)n_out * sizeof(float));
+    return 0;
+}

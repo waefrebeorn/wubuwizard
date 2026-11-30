@@ -3806,3 +3806,27 @@ slabs, one upload, one launch, one join -- not one synchronised call per expert.
   methods, image/audio tuning, GGUF export. Training-side material for wubuwizard, not this parity work.
 - **Basalt 0.6.0** inference engine: 438 tok/s on an RTX 5090 (705 tok/s structured output), 144 tok/s on a 26B with a
   5060 Ti. Again an engine-side gain, not a model-side one.
+
+## Plan step 3: batching the down-projection -- NaN, and slower, so it is disabled
+
+The code carried its own note from an earlier window ("down still goes per expert: its activation differs per expert, so
+batching it needs an act_stride the entry does not have yet"). That entry now exists:
+`wubu_cuda_resident_q2_multi(n, ids, ws, wb, xs, K, ys, n_out)` takes per-expert activations, uploads them contiguously,
+enqueues one kernel per expert on one stream, and performs a **single** synchronisation at the end instead of one inside
+the loop. Measured:
+
+    batch on   parity 0.000e+00 mean|d| nan  argmax eng=0  MISMATCH      bench 1031/1038/1045
+    lane only  parity 4.266/6.259/5.416e-06   MATCH                     bench  948/ 951/ 955
+    CPU        parity 4.266/6.259/5.416e-06   MATCH                     bench 1175/1177/1179
+
+So it is wrong AND slower. The hook is disabled in place (`const int q2b = 0;`) with the measurement written next to it,
+and the library entry is kept unused rather than deleted, because the idea is still the right one and only the wiring is
+suspect.
+
+First hypothesis to check, recorded before checking it: the contiguous gather assumes `act` is `got*DFF` floats laid out
+k-major. That is true for the per-expert arena in the okall lane; it is unverified for this lane's buffer, and a stride
+mistake there would read expert k's activation into expert k+1's projection -- which looks exactly like this: finite per
+call, NaN after the weighted sum.
+
+The rule this is the fourth instance of this session: **"it fires" is not "it works", and "it works" is not "it helps".**
+Both have to be measured, and the batch path failed both tests.

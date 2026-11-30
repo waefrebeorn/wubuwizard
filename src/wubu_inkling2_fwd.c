@@ -3715,6 +3715,18 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
         if (!getenv("IN2_STAGE") && got > 1 && in2_threads() > 1) {
             const double _rg0 = in2_now();
             int bad = 0;
+            /* ---- plan step 3: batch the down-projection across the layer's experts ---------------------------
+             * Every expert's activation differs, so batching needs an act_stride -- which the multi entry now
+             * has. One upload, one launch per expert on one stream, ONE join, instead of a synchronised call
+             * inside the parallel loop. Measured cause of the 6% regression: the join sat in the loop, so eight
+             * host threads took turns blocking while the GPU idled between launches. */
+            const int ty_dn = (L->down.info) ? (int)L->down.info->ggml_type : -1;
+            /* MEASURED FAILURE: the batched down projection (one join per layer) produced NaN logits
+             * (argmax 0, mean|d| nan) at 1038 ms against 951 for the per-expert CPU loop, so it is disabled here
+             * and the library entry stays unused until the NaN is understood. Hypothesis to check first: the
+             * contiguous activation gather assumes `act` is got*DFF floats laid out k-major, which is true for the
+             * per-expert arena but unverified for this lane's buffer. Never enable on the strength of "it fires". */
+            const int q2b = 0; (void)ty_dn;
 #ifdef _OPENMP
             #pragma omp parallel for num_threads(in2_threads()) schedule(dynamic) reduction(|:bad)
 #endif
@@ -3732,12 +3744,53 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                 for (int i = 0; i < 2 * DFF; ++i) gk[i] *= gsc;
                 in2_expert_act(gk, gk + DFF, DFF, ak);
                 in2_tk_act += in2_now() - _kt; _kt = in2_now();
-                if (in2_matvec_quant(ctx, &L->down, (int64_t)e * d * DFF, ak, d, DFF, ok) != WUBU_INKLING2_OK) {
+                if (!q2b &&
+                    in2_matvec_quant(ctx, &L->down, (int64_t)e * d * DFF, ak, d, DFF, ok) != WUBU_INKLING2_OK) {
                     bad = 1; continue;
                 }
                 in2_tk_dn += in2_now() - _kt;
             }
             in2_tk_region += in2_now() - _rg0;
+            if (q2b) {
+                const int64_t rb_dn = gguf_raw_size(42, DFF);
+                const unsigned long long wb_dn = (unsigned long long)rb_dn * (unsigned long long)d;
+                long long ids42[32];
+                const void *ws42[32];
+                unsigned long long wbs42[32];
+                const float *xs42[32];
+                float *ys42[32];
+                int ok42 = (rb_dn > 0);
+                for (int k = 0; k < got && ok42; ++k) {
+                    const int e = idx[k];
+                    wubu_in2_tensor_t sh = L->down;
+                    sh.file_offset = L->down.file_offset + gguf_raw_size(42, (int64_t)e * d * DFF);
+                    const unsigned char *sp = wubu_inkling2_map_ptr(ctx, &sh);
+                    if (!sp) { ok42 = 0; break; }   /* unmapped slab: the CPU path is the fallback, never a guess */
+                    ids42[k] = (long long)sh.file_offset;
+                    ws42[k] = sp;
+                    wbs42[k] = wb_dn;
+                    xs42[k] = act + (size_t)k * DFF;
+                    ys42[k] = eo + (size_t)k * d;
+                }
+                if (ok42) {
+                    void *fnm = in2_qsym_any("wubu_cuda_resident_q2_multi");
+                    typedef int (*multi_sig)(int, const long long *, const void *const *, const unsigned long long *,
+                                             const float *const *, int, float **, int);
+                    const double _b0 = (g_ph_on == 1 && omp_get_thread_num() == 0) ? omp_get_wtime() : 0.0;
+                    const int rcb = ((multi_sig)fnm)(got, ids42, ws42, wbs42, xs42, DFF, ys42, d);
+                    if (_b0 > 0.0) { g_ph[3] += omp_get_wtime() - _b0; g_ph_qcalls += got; }
+                    if (rcb != 0) {
+                        ok42 = 0;
+                        if (getenv("IN2_Q2_DBG")) fprintf(stderr, "Q2M rc=%d got=%d\n", rcb, got);
+                    }
+                }
+                if (!ok42)   /* fall back to the per-expert CPU projection, exactly as before */
+                    for (int k = 0; k < got; ++k)
+                        if (in2_matvec_quant(ctx, &L->down, (int64_t)idx[k] * d * DFF,
+                                             act + (size_t)k * DFF, d, DFF, eo + (size_t)k * d) != WUBU_INKLING2_OK) {
+                            bad = 1; break;
+                        }
+            }
             if (bad) { rc = WUBU_INKLING2_ERR_IO; break; }
             const double _ac0 = in2_now();
             for (int k = 0; k < got; ++k) {
