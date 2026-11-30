@@ -35,76 +35,26 @@
 #define QK_K 256
 // block_q8_K: float d (4) + int8_t qs[256] (256) + int16_t bsums[16] (32) = 292
 #define Q8K_BLOCK_SIZE 292
-// block_iq2_xxs: uint16_t d (2) + uint16_t qs[32] (64) = 66
-#define IQ2XXS_BLOCK_SIZE 66
-// block_iq3_xxs: uint16_t d (2) + uint8_t qs[96] (96) = 98
-#define IQ3XXS_BLOCK_SIZE 98
-// block_q4_0: ggml_half d (2) + uint8_t qs[16] = 18 bytes per 32 elements -> 144 per 256
-#define Q4_0_BLOCK_SIZE_256 144
-// block_iq2_s: ggml_half d (2) + uint8_t qs[64] + uint8_t qh[8] + uint8_t scales[8] = 82
-#define IQ2S_BLOCK_SIZE 82
-// block_iq3_s: ggml_half d (2) + uint8_t qs[64] + uint8_t qh[8] + uint8_t signs[32] + uint8_t scales[4] = 110
-#define IQ3S_BLOCK_SIZE 110
-// block_iq4_xs: uint16_t d (2) + uint16_t scales_h (2) + uint8_t scales_l[4] + uint8_t qs[128] = 136
-#define IQ4XS_BLOCK_SIZE 136
-// block_q5_K: ggml_half d (2) + ggml_half dmin (2) + uint8_t scales[12] + uint8_t qh[32] + uint8_t qs[128] = 176
-#define Q5K_BLOCK_SIZE 176
-// block_q4_K: ggml_half d (2) + ggml_half dmin (2) + uint8_t scales[12] + uint8_t qs[128] = 144
-#define Q4K_BLOCK_SIZE 144
-// block_q6_K: ggml_half d (2) + uint8_t ql[128] + uint8_t qh[64] + int8_t scales[16] = 210
-#define Q6K_BLOCK_SIZE 210
-// block_q2_K: scales[16] + qs[64] + ggml_half d (2) + ggml_half dmin (2) = 84
-#define Q2K_BLOCK_SIZE 84
-// block_q3_K: hmask[32] + qs[64] + scales[12] + ggml_half d (2) = 110
-#define Q3K_BLOCK_SIZE 110
 
 // ========================================================================
 // Raw size per type (elements → bytes)
 // ========================================================================
-static int64_t raw_size_for_type(int ggml_type, int64_t n_elems) {
-    int64_t n_blocks = (n_elems + QK_K - 1) / QK_K;
-    switch (ggml_type) {
-        case GGML_TYPE_F32:      return n_elems * 4;
-        case GGML_TYPE_F16:      return n_elems * 2;
-        case GGML_TYPE_IQ2_XXS:  return n_blocks * IQ2XXS_BLOCK_SIZE;
-        case GGML_TYPE_IQ3_XXS:  return n_blocks * IQ3XXS_BLOCK_SIZE;
-        case GGML_TYPE_Q4_0:     return n_blocks * Q4_0_BLOCK_SIZE_256;
-        case GGML_TYPE_IQ2_S:    return n_blocks * IQ2S_BLOCK_SIZE;
-        case GGML_TYPE_IQ3_S:    return n_blocks * IQ3S_BLOCK_SIZE;
-        case GGML_TYPE_IQ4_XS:   return n_blocks * IQ4XS_BLOCK_SIZE;
-        case GGML_TYPE_Q5_K:     return n_blocks * Q5K_BLOCK_SIZE;
-        case GGML_TYPE_Q4_K:     return n_blocks * Q4K_BLOCK_SIZE;
-        case GGML_TYPE_Q6_K:     return n_blocks * Q6K_BLOCK_SIZE;
-        case GGML_TYPE_Q2_K:     return n_blocks * Q2K_BLOCK_SIZE;
-        case GGML_TYPE_Q3_K:     return n_blocks * Q3K_BLOCK_SIZE;
-        case GGML_TYPE_BF16:     return n_elems * 2;
-        default:
-            fprintf(stderr, "quantized_matmul: unsupported type %d\n", ggml_type);
-            return 0;
-    }
-}
+/* raw_size_for_type() lived here: a second copy of the whole type->bytes table, and nothing called it. Deleted
+ * rather than corrected -- the owner is gguf_raw_size(), and a dead duplicate is still a duplicate to keep in
+ * sync. block_size_for_type() below is the one that had callers. */
 
 // ========================================================================
 // Block size per type (elements per block → byte offset per column)
 // ========================================================================
 static int64_t block_size_for_type(int ggml_type) {
-    switch (ggml_type) {
-        case GGML_TYPE_F32:      return 4;     // per element
-        case GGML_TYPE_F16:      return 2;     // per element
-        case GGML_TYPE_IQ2_XXS:  return IQ2XXS_BLOCK_SIZE;
-        case GGML_TYPE_IQ3_XXS:  return IQ3XXS_BLOCK_SIZE;
-        case GGML_TYPE_Q4_0:     return Q4_0_BLOCK_SIZE_256;   // per 256 elements
-        case GGML_TYPE_IQ2_S:    return IQ2S_BLOCK_SIZE;
-        case GGML_TYPE_IQ3_S:    return IQ3S_BLOCK_SIZE;
-        case GGML_TYPE_IQ4_XS:   return IQ4XS_BLOCK_SIZE;
-        case GGML_TYPE_Q5_K:     return Q5K_BLOCK_SIZE;
-        case GGML_TYPE_Q4_K:     return Q4K_BLOCK_SIZE;
-        case GGML_TYPE_Q6_K:     return Q6K_BLOCK_SIZE;
-        case GGML_TYPE_Q2_K:     return Q2K_BLOCK_SIZE;
-        case GGML_TYPE_Q3_K:     return Q3K_BLOCK_SIZE;
-        case GGML_TYPE_BF16:     return 2;   // per element
-        default:                 return 0;
-    }
+    /* Flat types are bytes per ELEMENT, everything else is bytes per 256 elements -- the stride unit this file uses.
+     * gguf_raw_size(type, 256) is exactly that for every block layout, so the per-type literals are gone. The old
+     * Q4_0 entry was named Q4_0_BLOCK_SIZE_256 and held 144: correct by coincidence (18 bytes x 8 blocks), because 144
+     * is also Q4_K's block size, which is how a wrong name survived. */
+    if (ggml_type == GGML_TYPE_F32) return 4;
+    if (ggml_type == GGML_TYPE_F16 || ggml_type == GGML_TYPE_BF16) return 2;
+    const int64_t n = gguf_raw_size(ggml_type, 256);
+    return (n > 0) ? n : 0;
 }
 
 // ========================================================================
