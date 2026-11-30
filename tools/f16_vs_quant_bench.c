@@ -18,6 +18,7 @@
 #include <time.h>
 #include <math.h>
 #include <immintrin.h>
+#include <x86intrin.h>   /* __rdtsc: cycle counts, because a wall clock measures the scheduler too */
 #include "gguf_reader.h"
 #include "wubu_f16_bits.h"
 
@@ -94,16 +95,37 @@ int main(int argc, char **argv)
 
     printf("tensor: %s  type=%d  elements=%lld\n", t->name, t->ggml_type, (long long) ne);
 
+    /* SH4ZAM's benchmarking rule, applied here: report UNCACHED and CACHED separately, because they often disagree,
+     * and report cycles rather than only wall time. The eviction buffer is larger than this host's LLC, so a cold pass
+     * touches memory for every weight while a warm pass finds the whole tensor in cache. */
+    const size_t evict_sz = 96u << 20;
+    char *evict = (char *) malloc(evict_sz);
+    long long cyc_f32_cold = 0, cyc_f16_cold = 0;
+
     clock_t t0 = clock();
     volatile float sink = 0.0f;
-    for (int r = 0; r < reps; ++r) sink += dot_f32(f32, x, ne);
+    for (int r = 0; r < reps; ++r) sink += dot_f32(f32, x, ne);   /* accumulating into a volatile is what makes this measurable */
     const double secs_f32 = (double) (clock() - t0) / CLOCKS_PER_SEC / reps;
 
     t0 = clock();
     float f16_result = 0.0f;
-    for (int r = 0; r < reps; ++r) f16_result = dot_f16(h16, x, ne);
+    for (int r = 0; r < reps; ++r) f16_result = dot_f16(h16, x, ne), sink += f16_result;   /* sink stops hoisting */
     const double secs_f16 = (double) (clock() - t0) / CLOCKS_PER_SEC / reps;
     (void) sink;
+
+    if (evict) {
+        long long c0 = 0, acc_a = 0, acc_b = 0;
+        for (int r = 0; r < reps; ++r) {
+            memset(evict, r & 0xff, evict_sz);          /* evict first: the timed region is the dot alone */
+            c0 = __rdtsc(); sink += dot_f32(f32, x, ne); acc_a += __rdtsc() - c0;
+        }
+        for (int r = 0; r < reps; ++r) {
+            memset(evict, r & 0xff, evict_sz);
+            c0 = __rdtsc(); sink += dot_f16(h16, x, ne); acc_b += __rdtsc() - c0;
+        }
+        cyc_f32_cold = acc_a / reps; cyc_f16_cold = acc_b / reps;
+        (void) sink;
+    }
 
     /* dequantise cost alone: what path A pays before any arithmetic */
     const float exact = dot_f32(f32, x, ne);
@@ -115,6 +137,12 @@ int main(int argc, char **argv)
            secs_f16 * 1e3, secs_f16 * 1e9 / (double) ne);
     printf("speedup (B beats A)           : %.2fx\n", secs_f32 / secs_f16);
     printf("dot agreement                 : adot=%0.6f bdot=%0.6f rel=%.3e\n", exact, f16_result, rel);
+    if (evict) {
+        printf("cold (evicted LLC)  A %lld cyc  B %lld cyc   B/A %.2fx  (%.2f / %.2f cyc/elem)\n",
+               cyc_f32_cold, cyc_f16_cold, (double) cyc_f32_cold / (double) cyc_f16_cold,
+               (double) cyc_f32_cold / (double) ne, (double) cyc_f16_cold / (double) ne);
+        free(evict);
+    }
     printf("note: path A here starts from an ALREADY DEQUANTISED array, so this is the arithmetic floor; the\n"
            "      engine's real path also pays block decode per element on top (see the profile shares).\n");
 

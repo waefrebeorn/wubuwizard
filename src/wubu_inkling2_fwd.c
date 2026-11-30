@@ -5,10 +5,25 @@
 #include <dlfcn.h>
 #include <dirent.h>
 #include <stddef.h>
+#include <stdlib.h>   /* getenv in the shim below: without this the implicit int declaration conflicts with stdlib.h */
 typedef void *HMODULE;
-static inline HMODULE LoadLibraryA(const char *p) { return dlopen((p && p[0]) ? p : "libwubu_cuda.so", RTLD_NOW); }
+/* LoadLibraryA and GetModuleHandleA must name the SAME module. GetModuleHandleA used to return dlopen(NULL),
+ * i.e. the main executable, so the scan-time lookup searched the wrong object and every dispatch pointer stayed
+ * NULL while the library itself was fine -- "export not found" for a symbol that dlsym finds by hand. */
+static HMODULE g_wubu_cuda_mod;
+static inline HMODULE LoadLibraryA(const char *p)
+{
+    if (g_wubu_cuda_mod) return g_wubu_cuda_mod;
+    g_wubu_cuda_mod = dlopen((p && p[0]) ? p : "libwubu_cuda.so", RTLD_NOW);
+    return g_wubu_cuda_mod;
+}
 static inline void *GetProcAddress(HMODULE h, const char *n) { return h ? dlsym(h, n) : NULL; }
-static inline HMODULE GetModuleHandleA(const char *n) { (void) n; return dlopen(NULL, RTLD_NOW); }
+static inline HMODULE GetModuleHandleA(const char *n)
+{
+    if (g_wubu_cuda_mod) return g_wubu_cuda_mod;
+    const char *e = getenv("IN2_CUDA_DLL");
+    return LoadLibraryA(e && e[0] ? e : "libwubu_cuda.so");
+}
 
 /* Forward declarations: the removed stub block doubled as these, and the definitions live further down. */
 static int in2_f16_lookup(const char *name, void **buf, long long *len);
@@ -117,43 +132,73 @@ static int in2_threads(void)
     }
     return n;
 }
+/* Unconditional accounting for the f16 lane. Every decline used to be gated behind IN2_GPU_TRACE && n_out>=IN2_BIG_OUT,
+ * which made a lane that never fired indistinguishable from a lane that fired and declined. These counters print at exit
+ * whether or not any env var is set, so "zero hits" always comes with its reason. */
+#ifdef _WIN32
+#define IN2_PATH_SEP "\\"
+#else
+#define IN2_PATH_SEP "/"
+#endif
+static long long g_f16_stat[8];   /* 0 entry, 1 no-env/offset, 2 nameless, 3 exps, 4 in-parallel, 5 lookup, 6 size, 7 miss */
+static int g_f16_stat_ready = 0;
+static void in2_f16_stat_dump(void)
+{
+    if (!g_f16_stat_ready) return;
+    fprintf(stderr, "F16STAT entry=%lld no_env_or_offset=%lld nameless=%lld exps=%lld in_parallel=%lld "
+                    "lookup_fail=%lld size_mismatch=%lld dispatch_declined=%lld\n",
+            g_f16_stat[0], g_f16_stat[1], g_f16_stat[2], g_f16_stat[3], g_f16_stat[4],
+            g_f16_stat[5], g_f16_stat[6], g_f16_stat[7]);
+}
+
 static int in2_try_f16(const wubu_in2_tensor_t *t, int64_t elem_off, const float *x, int n_out, int n_in, float *y)
 {
     const int big = (n_out >= IN2_BIG_OUT) && getenv("IN2_GPU_TRACE");
+    if (!g_f16_stat_ready) { g_f16_stat_ready = 1; atexit(in2_f16_stat_dump); }
+    g_f16_stat[0]++;
     if (!getenv("IN2_GPU_F16") || elem_off != 0) {
+        g_f16_stat[1]++;
         if (big) fprintf(stderr, "HEADTRY decline: no-gpu-env-or-offset (env=%d off=%lld n_out=%d)\n",
                          getenv("IN2_GPU_F16") ? 1 : 0, (long long) elem_off, n_out);
         return 0;
     }
     if (!t || !t->info || !t->info->name[0]) {
+        g_f16_stat[2]++;
         if (big) fprintf(stderr, "HEADTRY decline: nameless tensor (n_out=%d)\n", n_out);
         return 0;
     }
     if (strstr(t->info->name, "exps")) {
+        g_f16_stat[3]++;
         if (big) fprintf(stderr, "HEADTRY decline: exps name %s\n", t->info->name);
         return 0;
     }
 #ifdef _OPENMP
     if (omp_in_parallel()) {
+        g_f16_stat[4]++;
         if (big) fprintf(stderr, "HEADTRY decline: inside parallel region %s\n", t->info->name);
         return 0;
     }
 #endif
     void *fb; long long fby;
     if (in2_f16_lookup(t->info->name, &fb, &fby) != 0) {
+        g_f16_stat[5]++;
+        /* the scanned-name table is declared further down the file; naming only the tensor is enough here */
+        if (g_f16_stat[5] <= 3) fprintf(stderr, "F16STAT lookup fail #%lld for [%s]\n",
+                                         g_f16_stat[5], t->info->name);
         if (big) fprintf(stderr, "HEADTRY decline: lookup failed for %s (no f16 file or read error)\n", t->info->name);
         return 0;
     }
     long long need = (long long) n_in * (long long) n_out * 2;
     if (big) fprintf(stderr, "HEADTRY reach: %s fby=%lld need=%lld n_out=%d\n", t->info->name, fby, need, n_out);
     if (fby != need) {
+        g_f16_stat[6]++;
         if (getenv("IN2_GPU_TRACE")) fprintf(stderr, "F16 size mismatch %s need=%lld got=%lld\n", t->info->name, need, fby);
         return 0;
     }
     int rc = in2_f16_dispatch((long long) t->file_offset, fb, fby, x, n_in, y, n_out);
     { static long long hits = 0;
       if (rc == 0) { hits++; if (hits == 1) fprintf(stderr, "F16 HIT first: %s K=%d n_out=%d\n", t->info->name, n_in, n_out); }
-      else if (getenv("IN2_GPU_TRACE")) fprintf(stderr, "F16 miss %s rc=%d\n", t->info->name, rc); }
+      else { g_f16_stat[7]++; if (getenv("IN2_GPU_TRACE")) fprintf(stderr, "F16 miss %s rc=%d\n", t->info->name, rc); } }
     if (big) fprintf(stderr, "HEADTRY dispatch %s rc=%d (%s)\n", t->info->name, rc, rc == 0 ? "GPU TOOK IT" : "declined, CPU fallback");
     return rc == 0;
 }
@@ -610,7 +655,7 @@ static void in2_f16_scan(void)
         nl -= 4;
         if (nl >= IN2_F16_NLEN || g_f16_cnt >= IN2_F16_MAX) continue;
         memcpy(g_f16_name[g_f16_cnt], nm0, nl); g_f16_name[g_f16_cnt][nl] = 0;
-        snprintf(g_f16_path[g_f16_cnt], sizeof g_f16_path[0], "%s\\%s", dir, cf);
+        snprintf(g_f16_path[g_f16_cnt], sizeof g_f16_path[0], "%s" IN2_PATH_SEP "%s", dir, cf);
         g_f16_buf[g_f16_cnt] = NULL; g_f16_len[g_f16_cnt] = 0;
         g_f16_cnt++;
 #ifdef _WIN32

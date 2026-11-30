@@ -2984,3 +2984,38 @@ profile at 44-51% of single-thread time (in2_dot_iq2_xxs_f32 17.1%, in2_dot_iq2x
 
 Still not measured: an end-to-end f16 engine run. The arithmetic and the profile shares are measured; the whole
 pipeline is not, and the README says so in those words.
+
+### The f16 lane finally serves calls -- and is rejected on its own numbers
+
+Three defects stood between "reachable" and "working", all found by an unconditional counter rather than a trace:
+
+1. the sidecar path was joined with a backslash ("%s\\\\%s"), so fopen on Linux got dir\\file.f16 and failed every
+   tensor -- the directory walk had been ported to opendir, the path construction had not;
+2. the reader contract is <int64 rows><int64 cols> + payload, and the exporter wrote bare f16, so every file would
+   have been rejected by the size check even with a correct path;
+3. the POSIX shim's GetModuleHandleA returned dlopen(NULL) -- the main executable -- so the scan-time symbol lookup
+   searched the wrong object and every dispatch pointer stayed NULL. And the .so itself would not even dlopen:
+   ldd showed "undefined symbol: cublasGemmEx" because it had been linked expecting a host to supply cublas.
+
+With all three fixed: F16 HIT first: blk.0.attn_q.weight K=2304 n_out=3072, and at 8 threads
+
+    F16STAT entry=3233 no_env_or_offset=2218 exps=20 in_parallel=51 lookup_fail=0 size_mismatch=0 dispatch_declined=0
+
+i.e. 944 served calls (3233 - 2218 - 20 - 51). The lane works. Then it was measured, and it loses:
+
+    parity, lane ON   : max|d| 2.348e-03 / 4.943e-03 / 4.560e-03  argmax MATCH x3   -> MISMATCH at the 1e-4 gate
+    throughput, 8T    : 1191 ms baseline -> 1460 ms lane             -> 22.6% slower
+
+The parity result is the important one and it is not a bug: the engine computes with DEQUANTISED weights, and an f16
+re-encode is a second lossy step on top of them. Per-weight half-ulp is 4.883e-04; accumulated over 2304 terms it
+lands where it landed, ~2-5e-03 on logits. Argmax survives every position, so the model still answers correctly --
+but f16 weights are a DIFFERENT numerical model, not a parity-transparent one, and any gate demanding 1e-4 against
+the f64 oracle must keep them out.
+
+The slowdown has a simpler cause: only 944 of 3233 attempts are served (2218 decline because elem_off != 0, i.e.
+sliced/expert views), so the run pays scan and setup costs for a minority of calls.
+
+Conclusion, stated as the measurement rather than the hope: f16 as a WEIGHT FORMAT is not the win. The 1.27-1.38x
+bandwidth advantage measured in tools/f16_vs_quant_bench is real but only reachable if the arithmetic path consumes
+f16 directly throughout -- and this engine's hot path is dequantise-then-dot, where the decode it would remove is
+exactly what keeps parity.
