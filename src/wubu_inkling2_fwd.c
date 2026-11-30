@@ -963,6 +963,10 @@ static void *in2_qsym(int ty)
         g_q_tried = 1;
         const char *nm = getenv("IN2_CUDA_DLL");
         HMODULE h = LoadLibraryA(nm && nm[0] ? nm : "wubu_cuda.dll");
+        /* A .so that does not load must SAY SO. Measured twice this session: an undefined symbol made dlopen fail and
+         * every "GPU" number afterwards was the CPU path, silently, with the flag set. An instrument that did not load
+         * is not evidence, and it cannot be allowed to look like one. */
+        if (!h && getenv("IN2_GPU_Q")) fprintf(stderr, "WARN GPU_Q: could not load %s -- running CPU path\n", nm ? nm : "wubu_cuda.dll");
         if (h) {
             g_q_fn[0] = (void *)(size_t)GetProcAddress(h, "wubu_cuda_resident_q8_matvec");
             g_q_fn[1] = (void *)(size_t)GetProcAddress(h, "wubu_cuda_resident_q6k_matvec");

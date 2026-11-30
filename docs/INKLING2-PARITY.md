@@ -3677,3 +3677,39 @@ Where the weights actually are, measured from the offset deltas of the 744 tenso
 
 The lane serves 14.4% of the model by weight. The experts are the other 71%, and they are random-access under top-k
 routing rather than dense -- which is the next question, and a different one from "more dense GEMMs".
+
+## DMA timing, measured on its own
+
+`tools/dma_timing.cu` separates the copy from the arithmetic at the sizes the engine actually moves (120 reps, warm):
+
+    H2D pageable  K=2304 (9.0 KB)        1.42 us    6.5 GB/s
+    H2D pinned    K=2304 (9.0 KB)        1.21 us    7.6 GB/s
+    D2H pageable  n_out=1024 (4.0 KB)    5.15 us    0.8 GB/s
+    D2H pinned    n_out=1024 (4.0 KB)    0.94 us    4.3 GB/s    5.5x better than pageable
+    D2H pageable  n_out=3072 (12 KB)     6.37 us    1.9 GB/s
+    D2H pinned    n_out=3072 (12 KB)     1.20 us   10.3 GB/s    5.3x better
+    D2H pinned    n_out=201024 (785 KB) 28.86 us   27.9 GB/s
+    H2D pinned    5.81 MB (one Q6_K)   300.25 us   19.4 GB/s
+
+Three things this settles:
+
+1. Pinned staging is worth 5.3-5.5x on the SMALL results, which is most calls. That is why dispatch went 530 -> 396 us.
+2. A single 5.81 MB weight upload costs 300 us at 19.4 GB/s. The engine's old "345 us per call" was the same order as ONE
+   weight upload -- residency, not arithmetic. Any per-call number near 300 us should be read as a suspected re-upload
+   until disproved by IQSTAT (which reports uploads vs hits).
+3. The head call at 7.4 ms cannot be DMA: its output is 785 KB = 28.9 us and its input 9 KB. Those 7.4 ms are kernel
+   shape, not transfer.
+
+## Two external sources, one theorem: fork independent branches, join before the consumer
+
+wubumm (own repo, commit 8579ad4 "parallel tiles (4.3x measured)"): a single tile runs at 152 GFLOPS = 0.6% of the card's
+fp16 tensor peak, so it is latency-bound and leaves the GPU idle; running 4 tiles at once measured 4.3x for zero extra
+work. hyperflare-inference v0.4.4 (docs/performance-work.md, "Independent branch overlap"): declares simultaneous
+scratch through register_parallel and lets QKV projection, QSA index projection, shared-expert routing and routed
+experts run on auxiliary streams, joined before gating/attention, then captured into a CUDA graph so the host is not
+involved at all.
+
+The same shape applies here and is not yet implemented: this engine dispatches every matvec on one stream and SYNCS
+before returning, so q/k/v of a layer -- three independent GEMMs -- run strictly one after another. The lane already has
+a per-thread stream and pinned staging; what it lacks is a submit that does not sync and a join the caller controls.
+That is the next change, and the A/B for it is bit-identical output plus a lower wall, not a lower per-call time.
