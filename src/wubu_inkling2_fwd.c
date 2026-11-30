@@ -906,7 +906,8 @@ static float in2_dot_f32_avx2(const float *a, const float *b, int n);   /* one o
  * serial. To locate it without a profiler, accumulate wall time per phase with scope-cleanup so nesting cannot
  * double-count (a matvec inside in2_moe is counted once, under moe). IN2_PHASE=1 prints at exit. */
 static double g_ph[6];
-static double g_ph_ty[64];   /* wall per ggml_type on the master thread, so GPU work targets the right type */
+static double g_ph_ty[64];
+static long long g_ph_qcalls;   /* wall per ggml_type on the master thread, so GPU work targets the right type */
 static int g_ph_on = -1;
 static __thread int g_ph_depth;
 
@@ -925,6 +926,7 @@ static void in2_ph_dump(void)
     const double tot = g_ph[0] + g_ph[1] + g_ph[2] + g_ph[4] + g_ph[5];
     fprintf(stderr, "PHASE moe=%.3f nt_impl=%.3f matvec_impl=%.3f matvec_mt=%.3f quant_wrap=%.3f   (sum %.3f s)\n",
             g_ph[1], g_ph[4], g_ph[2], g_ph[0], g_ph[5], tot);
+    fprintf(stderr, "PHASE_GPUQ calls=%lld time=%.3f\n", g_ph_qcalls, g_ph[3]);
     fprintf(stderr, "PHASE_TYPE");
     for (int i = 0; i < 64; ++i) if (g_ph_ty[i] > 0.005) fprintf(stderr, " ty%d=%.3f", i, g_ph_ty[i]);
     fprintf(stderr, "\n");
@@ -1618,9 +1620,11 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                 const unsigned char *msrc = wubu_inkling2_map_ptr(ctx, &sh);
                 if (msrc) {
                     typedef int (*qsig_t)(long long, const void *, unsigned long long, const float *, int, float *, int);
+                    const double _q0 = (g_ph_on == 1 && omp_get_thread_num() == 0) ? omp_get_wtime() : 0.0;
                     const int qrc = ((qsig_t)fn)((long long)t->file_offset, msrc,
                                                  (unsigned long long)rb_q * (unsigned long long)n_out,
                                                  X, n_in, Y, n_out);
+                    if (_q0 > 0.0) { g_ph[3] += omp_get_wtime() - _q0; g_ph_qcalls++; }
                     if (qrc == 0) return WUBU_INKLING2_OK;
                 }
             }

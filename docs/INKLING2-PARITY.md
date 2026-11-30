@@ -3550,3 +3550,22 @@ token is ~5 ms of launch, NOT the 1.5 s gap. The gap is therefore in my kernels 
 (byte-wise loads were forced by unaligned rows; llama.cpp keeps the same layout and vectorises anyway), not in launch
 overhead and not in "the GPU being slow". CUDA Graphs are the documented next lever (NVIDIA measured 10-15% on H100,
 and one P100 project measured -1.4%, so it is a measurement, not a doctrine).
+
+## First measured GPU speedup that keeps parity: 1.20x, with an honest spread
+
+With the Q8_0 and Q6_K resident kernels wired (IN2_GPU_Q), 8 threads, 3 tokens, same binary, measured back to back:
+
+    CPU path     min 1178  median 1202  max 1273  spread  95 ms
+    GPU_Q path   min  959  median 1001  max 2265  spread 1306 ms
+    parity      4.266e-06 / 6.259e-06 / 5.416e-06  argmax MATCH x3
+
+1.20x on the median, and the minimum moved the same way (1178 -> 959), so the direction is real. The spread is not
+acceptable yet: one run took 2265 ms, which is the residency upload for tensors first touched in that process, and it is
+exactly why the earlier 2.31 s reading existed -- the run before it had a broken Q6_K kernel (misaligned uchar4 loads)
+so every Q6_K call failed and fell back to the CPU while still paying the dispatch.
+
+Phase attribution at this point: nt_impl 0.695 (CPU) -> 0.520, and of that 0.391 s is the DISPATCH itself over 738
+calls, i.e. 530 us per call against ~12 us of arithmetic at this GPU's bandwidth. So the next lever is not the kernels
+-- they are sitting at 44x under their own budget -- it is the handoff: one blocking H2D, one kernel, one blocking D2H
+per matvec. Batching per layer (or CUDA Graphs, measured elsewhere at 10-15% on H100 and -1.4% on a P100, so it needs
+measuring here) is what converts the remaining 0.391 s into overlap.
