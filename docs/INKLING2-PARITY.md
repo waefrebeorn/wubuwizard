@@ -4366,3 +4366,28 @@ The 8% that made this path look like the big prize came from the NaN run doing l
 The entry stays env-gated (IN2_GPU_MOE); the lock ships because it is a real correctness fix independent of the batch --
 any two concurrent residents could have corrupted each other, and the dense lane alone only escaped because its tensors
 happen to be reused in the same order every token.
+
+## Why the expert path belongs on the CPU, now that the lock makes the comparison fair
+
+Every earlier rejection of GPU experts (per-call -6%, batch neutral, submit/join neutral) was measured while concurrent
+callers were corrupting each other's residency slots. With `g_lane_mutex` in place the comparison is finally honest, and
+it is unanimous -- 3 tokens, medians:
+
+    dense only                 834 ms
+    dense + batch MoE          906 ms    -8.6%  (spread 31)
+    dense + per-call Q2X      1001 ms   -20.0%  (spread 63)
+
+The reason is structural and worth stating plainly: the expert loop is ALREADY an `omp parallel for` over 8 experts, so
+the CPU has eight cores working on it at once. Moving that work to one GPU means serialising eight matrices behind one
+device (and now one mutex), so the card must beat eight cores to break even -- and a Q2_0 down projection at ~96 us/call
+across 8 threads does not leave enough on the table for the transfer and launch to be free. The dense lane wins because
+there the CPU work is serial per token, so the GPU replaces idle time rather than occupied cores.
+
+That closes the expert thread: the CPU owns it. The GPU lane stays a dense-shape accelerator, which is why it shows 1.34x
+at 3 tokens and 1.87x at 8 (where more independent rows per call amortise the launch). The batch entry remains available
+under `IN2_GPU_MOE` for the day the model is run on a machine where the CPU side is not already saturating 8 cores, and
+it is correct now -- `4.616/4.675/4.550e-06 MATCH` with the dense lane active, which was NaN for this entire session.
+
+Two things this session got wrong and fixed, recorded so they are not repeated: a lock scope that covered one function
+instead of the twelve callers that needed it, and a habit of attributing to the kernel what belonged to the memory
+lifetime. The counter that settled it was neither: it was running each lane ALONE.
