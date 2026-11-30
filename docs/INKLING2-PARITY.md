@@ -3195,3 +3195,35 @@ looks like a null result.** Before interpreting any A/B where A and B match, ass
 f16/f64/f128, zero misrounding at 26 G parameters), the format is 2.00x smaller than f32, and it is 6.2x larger than
 the IQ2_XXS this model ships in. On a memory-bound decode engine that ratio decides the outcome, and it decides
 against f16 by 5x. The library's claim stands scoped exactly there.
+
+## Why the engine is at 29% of the machine, and the exact place the other 71% went
+
+The f16 result raised the right question: if f16 lost on traffic, how much of the native path's bandwidth is actually
+being used? Measured rather than assumed, on this host:
+
+    peak read, 8 threads streaming (2 GiB, best of 3) : 73.6 GB/s
+    engine during decode                             : 21.5 GB/s   (8.47 GB of weights / 394.3 ms per token)
+    -> 29% of achievable bandwidth
+
+So the native engine is NOT bandwidth-bound. It is decode-bound, and the f16 lane failed because it pushed traffic
+into the only regime where that stops being true (6.2x). Two different diagnoses, both measured, and they agree about
+which lever is real: kernel work, not format work.
+
+The single hottest kernel is in2_dot_iq2_xxs_f32 (17.1% of the forward at 28801 calls) -> in2_dot_iq2_xxs_blk, which
+is genuinely AVX2 (vpmovsxbd grid expand, xor sign mask, vfmadd). But look at what it does per 32 weights:
+
+    for each of 4 sub-chunks: 4 x { grid lookup, sign expand, 1 vfmadd }
+    then: _mm256_storeu_ps(lane, acc); for (k=0;k<8;++k) t += (double)lane[k];   <- ALWAYS
+    and:  total += (double)db * t;
+
+That is a full horizontal reduction, a store-to-stack and eight scalar double adds for every 32 values processed. The
+vector pipeline is drained and refilled four times per 8-value FMA group, so roughly a quarter of the inner loop is
+scalar work whose only job is to get out of the vector unit. The standard fix is to keep the accumulator in a vector
+across the whole block -- apply db as a broadcast multiply, reduce ONCE per block (or once per row) instead of per
+32 values.
+
+Why it is not simply applied: it changes the summation order, so the end-to-end parity digits will move off
+4.793 / 5.500 / 5.062 e-06, and this file records that a kernel which was made bit-identical moved parity the wrong
+way (+4.4%, +13.0%). The change must therefore be measured BOTH ways -- speed and the three parity positions -- and
+kept only if it wins on speed without leaving the band. That is the next instrument, and it is a kernel change with a
+known address rather than a search.
