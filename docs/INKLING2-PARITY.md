@@ -2906,3 +2906,42 @@ same error in miniature.
 
 Not guessed at here: the counter is a small edit but it must be built, run and read, and this context cannot do that
 responsibly.
+
+## "Everything goes in the f16 hole": validated at model scale, and the direction stated honestly
+
+The wubu-f16-bits ladder now covers f32/f64/f128 in and out of a 16-bit slot as integer bit work, proven over
+6M assertions (see that repo's README). This is its validation against the engine's own model.
+
+Tool: tools/f16_fidelity.c -- walks every tensor, dequantises to f32, re-encodes to f16, and PROVES the rounding by
+neighbour comparison (decode the chosen pattern and both adjacent patterns; no neighbour may be closer). No tolerance
+constant, and it separates correctly-rounded underflow/overflow from actual mis-rounding.
+
+  26 070 390 272 parameters, 744 tensors, IQ2_XXS / NVFP4 / Q2_0
+  dense    933 403 392 elements  misrounded 0   max_rel_normals 4.880e-04  (half-ulp ceiling 4.883e-04)
+  experts  679 477 632 elements  misrounded 0   (NVFP4 type 40, Q2_0 type 42)
+  underflow 185 729 values (0.0199%) correctly flushed: they are below 2^-25 and f16 cannot hold them
+
+Cost, measured:
+
+  IQ2_XXS source      7.90 GiB   2.43 bits/param   bespoke block decode per type
+  f16 slots, all     48.56 GiB   16   bits/param   one convert + FMA
+  f32                97.12 GiB   32   bits/param   one FMA
+
+So f16 is 2.00x smaller than f32 and 6.15x LARGER than the quantised source. That is the honest direction and it is
+the whole point: f16 is not a compression of a quantised model, it is a simplification of an f32 one.
+
+BLOCKER FOUND AND FIXED ALONG THE WAY. The expert tensors could not be converted at all:
+"Error: unsupported GGML type 42 for blk.0.ffn_down_exps.weight". The cause was a second dispatcher --
+gguf_read_tensor_f32 kept its own type chain that omitted NVFP4 (40) and Q2_0 (42), and listed Q4_0 twice so its
+second copy was unreachable, while gguf_dequantize directly below already handled both types. The chain is now a
+delegation to gguf_dequantize, so type coverage has one owner and cannot drift again. Engine rebuilt after the
+change: parity 4.793 / 5.500 / 5.062 e-06, argmax MATCH x3, byte-identical.
+
+Why this eats the hardware floor: f16 has had hardware FMA on every GPU since 2016 and every x86 CPU since Ivy
+Bridge's F16C (2012), plus Apple silicon and Armv8.2. The quantised formats are newer than the hardware that runs
+them and are decoded in software. Moving a model into f16 slots turns a workload that needs recent bespoke decode
+paths into one that needs a fifteen-year-old instruction.
+
+Speed is headroom, not a benchmark, and is documented as such: conversion runs at 69.3 / 80.7 M elements/s, and the
+engine's own profile put block-decode plus quantised-dot kernels at 44-51% of single-thread time -- the ceiling if
+those become a widen-and-FMA pass. An end-to-end f16 engine run has NOT been measured.

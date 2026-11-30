@@ -1212,105 +1212,12 @@ int gguf_read_tensor_f32(gguf_ctx *ctx, gguf_tensor_info *tensor, float *output,
         src = raw_heap;
     }
     
-    // Dequantize based on type (runs regardless of src origin)
-    if (tensor->ggml_type == GGML_TYPE_Q6_K) {
-        // Q6_K dequantization (6.5625 bpw)
-        int64_t n_blocks = (n_elems + QK_K - 1) / QK_K;
-        dequantize_q6_K_row(src, output, n_elems);
-    }
-    else if (tensor->ggml_type == GGML_TYPE_Q5_K) {
-        dequantize_q5_K_row(src, output, n_elems);
-    }
-    else if (tensor->ggml_type == GGML_TYPE_Q8_0) {
-        // Q8_0 dequantization (8.5 bpw, 32 elements per block)
-        int64_t q8_blocks = (n_elems + 31) / 32;
-        for (int64_t b = 0; b < q8_blocks; b++) {
-            uint16_t d_bits;
-            d_bits = wubu_f16_from_bytes((const uint8_t *)(src + b * 34), 0);
-            float d = gguf_f16_to_f32(d_bits);
-            const int8_t *qs = (const int8_t *)(src + b * 34 + 2);
-            for (int j = 0; j < 32 && b * 32 + j < n_elems; j++)
-                output[b * 32 + j] = d * (float)qs[j];
-        }
-    }
-    else if (tensor->ggml_type == GGML_TYPE_Q4_0) {
-        // Q4_0 dequantization (4.5 bpw, 32 elements per block)
-        int64_t q4_blocks = (n_elems + 31) / 32;
-        for (int64_t b = 0; b < q4_blocks; b++) {
-            uint16_t d_bits;
-            d_bits = wubu_f16_from_bytes((const uint8_t *)(src + b * 18), 0);
-            float d = gguf_f16_to_f32(d_bits);
-            const uint8_t *qs = src + b * 18 + 2;
-            for (int j = 0; j < 32 && b * 32 + j < n_elems; j++) {
-                /* ggml layout: elems 0-15 = LOW nibbles, 16-31 = HIGH */
-                int8_t q = (j < 16) ? (int8_t)(qs[j] & 0x0F) - 8
-                                    : (int8_t)(qs[j - 16] >> 4) - 8;
-                output[b * 32 + j] = d * (float)q;
-            }
-        }
-    }
-    else if (tensor->ggml_type == GGML_TYPE_IQ1_S) {
-        dequantize_iq1_s_row(src, output, n_elems);
-    }
-    else if (tensor->ggml_type == GGML_TYPE_Q4_K) {
-        dequantize_q4_K_row(src, output, n_elems);
-    }
-    else if (tensor->ggml_type == GGML_TYPE_IQ2_XXS) {
-        dequantize_iq2_xxs_row(src, output, n_elems);
-    }
-    else if (tensor->ggml_type == GGML_TYPE_IQ2_XS) {
-        dequantize_iq2_xs_row(src, output, n_elems);
-    }
-    else if (tensor->ggml_type == GGML_TYPE_IQ2_S) {
-        dequantize_iq2_s_row(src, output, n_elems);
-    }
-    else if (tensor->ggml_type == GGML_TYPE_IQ3_S) {
-        dequantize_iq3_s_row(src, output, n_elems);
-    }
-    else if (tensor->ggml_type == GGML_TYPE_IQ3_XXS) {
-        dequantize_iq3_xxs_row(src, output, n_elems);
-    }
-    else if (tensor->ggml_type == GGML_TYPE_IQ1_M) {
-        dequantize_iq1_m_row(src, output, n_elems);
-    }
-    else if (tensor->ggml_type == GGML_TYPE_IQ4_NL) {
-        dequantize_iq4_nl_row(src, output, n_elems);
-    }
-    else if (tensor->ggml_type == GGML_TYPE_IQ4_XS) {
-        dequantize_iq4_xs_row(src, output, n_elems);
-    }
-    else if (tensor->ggml_type == GGML_TYPE_Q4_0) {
-        // Q4_0 dequantization: blocks of 32 elements, fp16 scale + 16 bytes nibbles
-        int64_t q4_blocks = (n_elems + 31) / 32;
-        for (int64_t b = 0; b < q4_blocks; b++) {
-            uint16_t d_bits;
-            d_bits = wubu_f16_from_bytes((const uint8_t *)(src + b * 18), 0);
-            float d = gguf_f16_to_f32(d_bits);
-            for (int j = 0; j < 32 && b * 32 + j < n_elems; j++) {
-                uint8_t q = src[b * 18 + 2 + j / 2];
-                int qval = (j & 1) ? (q >> 4) : (q & 0xF);
-                output[b * 32 + j] = d * (float)(qval - 8);
-            }
-        }
-    }
-    else if (tensor->ggml_type == GGML_TYPE_Q2_K) {
-        dequantize_q2_K_row(src, output, n_elems);
-    }
-    else if (tensor->ggml_type == GGML_TYPE_Q3_K) {
-        dequantize_q3_K_row(src, output, n_elems);
-    }
-    else if (tensor->ggml_type == 30) {  // BF16
-        const uint16_t *b16 = (const uint16_t *)src;
-        for (int64_t i = 0; i < n_elems; i++) {
-            uint32_t bits = (uint32_t)b16[i] << 16;
-            memcpy(&output[i], &bits, sizeof(float));
-        }
-    }
-    else {
-        fprintf(stderr, "Error: unsupported GGML type %d for %s\n", tensor->ggml_type, tensor->name);
-        if (raw_heap) free(raw_heap);
-        return 0;
-    }
+    /* One owner for type coverage. gguf_dequantize() knows every type this build supports, including 40 (NVFP4)
+     * and 42 (Q2_0) that this function's private chain omitted -- which is exactly why converting the expert
+     * tensors to f16 failed with "unsupported GGML type 42". The chain also listed Q4_0 twice, so its second
+     * copy was unreachable code. Delegating deletes the second dispatcher instead of teaching both of them the
+     * newer types, and the type coverage can no longer drift between the two. */
+    gguf_dequantize(src, tensor->ggml_type, n_elems, output);
     
     // Cleanup
     if (raw_heap) free(raw_heap);
