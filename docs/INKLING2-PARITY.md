@@ -4270,3 +4270,47 @@ two fixes written against it before that was checked.
 So: when a probe matches and the engine does not, first prove the ENGINE takes the path under test in the configuration
 you are comparing. A counter on the branch is worth more than a theory. `IN2_REACH` already existed and would have said
 so in one line.
+
+## Session handoff: where the engine stands and the exact next step
+
+State, verified in this session:
+
+    lane types          8 (single-token), 12, 13, 14, 16, 22, 23, 42   (plus nt-aware 8 and 14)
+    1:1 sweep           172 tensors, 0 not 1:1
+    engine parity       4.616/4.675/4.550e-06 against the f64 oracle   (IN2_GPU_Q=1)
+    speed               1.34x at 3 tokens, 1.81x at 8 tokens, vs CPU
+    gates               test_docs 599/0, spellcheck 0 errors, owned-surface PASS, brain build rc=0
+    warm profile        moe 0.888 s vs nt_impl 0.392 s at 8 tokens  -> the MoE is the remaining target
+    thread scaling      peaks at 8 and collapses either side (2137/2107/1634/1775/2126/2015 ms at 4/6/8/10/16/24)
+
+### The open defect, with everything learned about it
+
+The batched expert entry (`wubu_cuda_resident_q2_multi`, driven from `q2b` in the lane-3 expert block) is still not
+usable, and these are the measured facts -- not hypotheses:
+
+    staging bug          stage_in_bytes(xs[0], n*K*4) trusted n contiguous rows. FIXED with stage_rows(); the entry now
+                         matches at 1.688e-07 for eight experts sharing one activation AND for eight distinct slabs with
+                         distinct ids. That fix is in the tree and is not in question.
+    engine, batch on     output has NaN at ROW 0 of expert 0 (174781 then nan) while the activations are finite.
+    first weight bytes   68 69 6b 68 -- ASCII "hikh", i.e. not a Q2_0 block at all, so the slab pointer is landing in
+                         the wrong region. The working per-call path at the same expert reads 1a 5d 19 81 (a plausible
+                         f16 scale of 0.036).
+    map_ptr              INTERMITTENT: the same hook, same env, sometimes has ok42 true (batch runs, NaN) and sometimes
+                         false (silent CPU fallback). The SLABAB probe printed the impl pointer and never the batch one
+                         in its final run.
+    omitting the gate    gating on ty_dn == 42 did not help; 7 expert-down tensors are ty40, but those layers simply fell
+                         back rather than fixing anything.
+
+So the next step is narrow and cheap: make the batch obtain its slab pointers the way the working path does rather than
+by hand. `in2_matvec_quant_impl` computes `sh.file_offset = t->file_offset + gguf_raw_size(42, elem_off)` and then either
+maps OR falls back to `wubu_inkling2_read` into a heap slab. The hook builds the same offset but treats a NULL map as
+"give up on the batch" -- so when the mapping is unavailable for ANY expert the whole batch is skipped, and when it is
+available the pointer is apparently not the one the impl gets. Capture both pointers in one run (IN2_SLABAB) and diff
+them; the probe for that is already written and was reverted with this handoff, so re-add it from this description.
+
+### The method lesson that cost the most
+
+`OMP_NUM_THREADS=1` appeared to prove a race (parity clean) and two fixes were written against that theory before
+`IN2_REACH` showed lane 3 is never entered at one thread: 0 hits versus 384 at eight. **Before comparing two
+configurations, prove the path under test runs in both.** A branch counter costs one line and would have saved the
+theory, the fixes, and a revert.
