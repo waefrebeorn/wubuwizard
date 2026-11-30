@@ -4412,3 +4412,25 @@ parallelism the engine already has.
 What would work, in the order worth trying: parallelise over (token, head) TOGETHER so prefill amortises one fork across
 many heads and tokens; or keep a persistent team alive across the layer loop instead of forking per visit. Neither is a
 one-line change, and both should be measured against the 834 ms baseline at 3 tokens the same way this was.
+
+## The attention core is not bound by the dot's arithmetic
+
+`in2_attn_dot` was a scalar double loop, and at ~5.2 M key dots per token it looked like the obvious explanation for the
+attention core being 71% of the instrumented forward. Replacing it with the file's own two-accumulator FMA dot
+(`in2_dot_f32_avx2`, reused rather than reimplemented):
+
+    parity   4.338/5.649/5.000e-06  MATCH   (mean|d| 6.03e-07, slightly TIGHTER than the double loop's 1.18e-06)
+    3 tokens 855-873 ms  ->  874 ms          unchanged, inside the spread
+
+So the arithmetic in that dot is not what costs the time, and the 71% attribution to "the dot" was an assumption, not a
+measurement. Vectorising it changed nothing measurable, so it is reverted: no reason to carry a numeric change that buys
+nothing.
+
+Where the attention core's time actually goes is now the open question, and it is inside the region, not in its
+floating-point: the per-key work is a KV gather (`in2_kv_k` / `in2_kv_v` per key per head, strided by head), a bias add,
+a softmax over the visible window, and an accumulate. The next probe should time those four separately inside one layer
+visit rather than inferring from the region total -- the same lesson as the lane: instrument the part, do not reason about
+the whole.
+
+Note on the earlier sliding-window detail, which explains why the dot count is smaller than it first looks: the visible
+window is 8 full layers x 1024 keys plus 152 sliding layers x EXT(64), so ~17.9 k keys per token rather than 160 x 1024.
