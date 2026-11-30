@@ -825,7 +825,12 @@ test_iq2_xxs_dot: tools/test_iq2_xxs_dot.c src/gguf_reader.o src/dequant_iq2_xxs
 test_own_model:
 	@bash tests/test_own_model.sh
 
-test: test_ssm test_own_model test_f16_oracle
+# Hardcoding budget: fails if a quant module gains a new block-geometry literal.
+# "Wubu does not hardcode" is auditable only as a number that can go down and cannot go up.
+test_quant_literals:
+	@python3 scripts/quant_literals.py --check
+
+test: test_ssm test_own_model test_f16_oracle test_quant_literals
 	./test_ssm
 
 test_nested_ssm_run: test_nested_ssm
