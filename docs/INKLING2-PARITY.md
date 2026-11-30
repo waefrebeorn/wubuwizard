@@ -3966,3 +3966,41 @@ overhead, and at this tensor size that is about a tenth.
 Next: wire submit/join where the engine has genuinely independent branches (q/k/v of the same layer are the obvious
 three, joined before the attention core computes with them), then measure end to end. The standalone number says the
 ceiling for that change is ~10% of the projections' time, not of the whole token.
+
+### It scales with queue depth
+
+    n=8   96.5 -> 88.8-89.3 us/call   1.06-1.09x
+    n=16  96.4 -> 84.5 us/call        1.14x
+
+More independent submissions per join, more of the launch and DMA tail hidden. That is the shape a layer's worth of
+experts has (11 per layer), and it is why the batched entry was worth pursuing -- the multi entry is the same idea with
+the CPU-side prep hoisted too.
+
+## Q4_K (ty12) on the lane: the first new type that moved the end-to-end number
+
+`ty12` is 14 dense attention tensors -- `blk.18/19.attn_q`, `attn_gate` and neighbours -- and at 0.065 s of 1.100 s it
+was the biggest type the lane did not serve. Kernel added, verified, wired, measured:
+
+    1:1 SWEEP: 156 checked, 0 not 1:1   (was 142 before ty12 was in the table)
+
+    IN2_GPU_Q=1  PHASE_GPUQ calls=780   (759 before: +21 = the Q4_K calls, so the branch fires)
+                 parity 4.247/5.889/4.802e-06   MATCH
+    bench on   878/887/893    spread 15
+    bench off 1172/1180/1189  spread 17        1.33x
+
+That is the fastest configuration measured in this engine: 1.33x against 1.27x before, an ~85 ms/token-stack improvement
+with a spread of 15 ms. Unlike the last three experiments this one sits well outside its own spread, which is the only
+reason it gets to be called a win.
+
+Format notes that cost a round trip: Q4_K is 144 bytes per 256 weights, `d(f16) dmin(f16) scales[12] qs[128]`, with the
+qs half-nibbles as 32 low then 32 high per 64 elements, each half with its own 6-bit scale/min from
+`get_scale_min_k4`, and the values UNSIGNED: `y = d*sc*q - dmin*m`. The dequant is evaluated per element and only then
+multiplied into x, so the sole difference from the CPU path is the warp's summation order.
+
+The 14 initial "failures" were the probe, not the kernel: `cpu_dot()` in `tools/iq2_gpu_ab.c` had no `"q4k"` case and
+silently fell through to `in2_dot_iq2_xxs_f32`, comparing a Q4_K result against an IQ2_XXS reference. `worst=1.000e+00`
+on every tensor of the new type, and 0.000e+00 on nothing, is the signature of a reference mismatch rather than an
+arithmetic one -- check the oracle before the kernel.
+
+Next by the same census: Q5_K (ty13, 16 tensors, 0.049 s) and IQ3_XXS (ty18, 3 tensors, 0.011 s) are the dense types
+still on the CPU path.

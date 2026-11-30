@@ -1020,7 +1020,7 @@ static in2_ph_scope in2_ph_enter(int idx)
 /* Quantised resident GPU GEMV: the GPU reads the model's OWN bytes (Q8_0 / Q6_K) through kernels verified against
  * the CPU owners by tools/iq2_gpu_ab.c (Q8_0 4.799e-07, Q6_K 1.295e-06). Unlike the f16 lane this cannot perturb the
  * arithmetic, because it never widens a weight. */
-static void *g_q_fn[6];
+static void *g_q_fn[7];
 static int   g_q_tried = 0;
 static HMODULE g_q_h;
 static void *in2_qsym(int ty);
@@ -1054,10 +1054,12 @@ static void *in2_qsym(int ty)
              * all, so the CPU path dequantises each row to f32 before dotting it. */
             g_q_fn[4] = (void *)(size_t)GetProcAddress(h, "wubu_cuda_resident_q2_matvec");
             g_q_fn[5] = (void *)(size_t)GetProcAddress(h, "wubu_cuda_resident_iq2s_matvec");
+            g_q_fn[6] = (void *)(size_t)GetProcAddress(h, "wubu_cuda_resident_q4k_matvec");
         }
     }
     return (ty == 8) ? g_q_fn[0] : (ty == 14) ? g_q_fn[1] : (ty == 16) ? g_q_fn[2]
-         : (ty == 23) ? g_q_fn[3] : (ty == 42) ? g_q_fn[4] : (ty == 22) ? g_q_fn[5] : NULL;
+         : (ty == 23) ? g_q_fn[3] : (ty == 42) ? g_q_fn[4] : (ty == 22) ? g_q_fn[5]
+         : (ty == 12) ? g_q_fn[6] : NULL;
 }
 
 int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
@@ -1888,6 +1890,27 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                                 free(row); free(xx);
                             }
                         }
+                    }
+                    /* Q4_K on the lane. ty12 is 14 dense attention tensors -- the biggest type the lane did not serve
+                     * (0.065 s of 1.100 s). 156 tensors 1:1 before this went in, and the counter proves the branch
+                     * runs rather than silently falling through as the ty22 hook did for two builds. */
+                    if (getenv("IN2_GPU_Q") && g_q_fn[6]) {
+                        typedef int (*q4k_sig)(long long, const void *, unsigned long long,
+                                               const float *, int, float *, int);
+                        int all = 1;
+                        const double _q0 = (g_ph_on == 1 && omp_get_thread_num() == 0) ? omp_get_wtime() : 0.0;
+                        for (int i = 0; i < nt && all; ++i) {
+                            const int rc = ((q4k_sig)g_q_fn[6])((long long)sh.file_offset, src,
+                                                                (unsigned long long)rb12 * (unsigned long long)n_out,
+                                                                X + (size_t)i * n_in, n_in,
+                                                                Y + (size_t)i * n_out, n_out);
+                            if (rc != 0) {
+                                all = 0;
+                                if (getenv("IN2_Q4K_DBG")) fprintf(stderr, "Q4K rc=%d n_in=%d n_out=%d\n", rc, n_in, n_out);
+                            }
+                        }
+                        if (_q0 > 0.0 && all) { g_ph[3] += omp_get_wtime() - _q0; g_ph_qcalls++; }
+                        if (all) { free(slab12); return WUBU_INKLING2_OK; }
                     }
                     for (int i = 0; i < nt; ++i)
                         for (int o = 0; o < n_out; ++o)

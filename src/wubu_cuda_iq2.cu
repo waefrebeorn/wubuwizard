@@ -865,6 +865,111 @@ extern "C" int wubu_cuda_resident_iq2s_matvec(long long ident, const void *w, un
     return 0;
 }
 
+
+/* ---- Q4_K (ty12): 144 bytes per 256 weights, 6-bit scales shared by a pair of 32-element sub-blocks --------------
+ *
+ * ty12 was the largest dense type the lane did not serve (0.065 s of 1.100 s of token time, against ty14's 0.030 s),
+ * so it is the first place a new kernel can move the end-to-end number rather than the noise floor.
+ *
+ * Layout: d(f16) dmin(f16) scales[12] qs[128]. Per 64 elements the low nibbles of 32 bytes are one sub-block and the
+ * high nibbles the next, each with its own 6-bit scale and min, and the value is UNSIGNED: y = d*sc*q - dmin*m. The
+ * dequant is evaluated per element exactly as the CPU does it and then multiplied into x, so the only difference from
+ * the reference path is the order the warp sums in. */
+#define Q4_K_BLOCK_SIZE 144
+
+__device__ __forceinline__ void q4k_scale_min(int j, const unsigned char *q, unsigned char *sc, unsigned char *m)
+{
+    if (j < 4) {
+        *sc = (unsigned char)(q[j] & 63);
+        *m  = (unsigned char)(q[j + 4] & 63);
+    } else {
+        /* The 6-bit values straddle: the top two bits of the low half come from the *earlier* byte. */
+        *sc = (unsigned char)((q[j + 4] & 0x0F) | ((q[j - 4] >> 6) << 4));
+        *m  = (unsigned char)((q[j + 4] >> 4)  | ((q[j]     >> 6) << 4));
+    }
+}
+
+__device__ __forceinline__ float q4k_lane_dot(const unsigned char *block, const float *x, int lane)
+{
+    const float d    = iq2_h2f((unsigned short)(block[0] | (block[1] << 8)));
+    const float dmin = iq2_h2f((unsigned short)(block[2] | (block[3] << 8)));
+    const unsigned char *scales = block + 4;
+    const unsigned char *qs     = block + 16;
+
+    float acc = 0.0f;
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        unsigned char scA, mA, scB, mB;
+        q4k_scale_min(2 * g + 0, scales, &scA, &mA);
+        q4k_scale_min(2 * g + 1, scales, &scB, &mB);
+        const unsigned char byte = qs[g * 32 + lane];
+        const float xlo = x[g * 64 + lane];
+        const float xhi = x[g * 64 + 32 + lane];
+        const float vlo = fmaf(d * (float)scA, (float)(byte & 0x0F), -(dmin * (float)mA));
+        const float vhi = fmaf(d * (float)scB, (float)((byte >> 4) & 0x0F), -(dmin * (float)mB));
+        acc = fmaf(vlo, xlo, acc);
+        acc = fmaf(vhi, xhi, acc);
+    }
+    return acc;
+}
+
+__device__ __forceinline__ float q4k_row_dot(const unsigned char *row, int nb_k, const float *x, int bstride)
+{
+    const int lane = threadIdx.x & 31;
+    float acc = 0.0f;
+    for (int b = 0; b < nb_k; ++b)
+        acc += q4k_lane_dot(row + (size_t)b * (size_t)bstride, x + b * QK_K, lane);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+    return acc;
+}
+
+__global__ void q4k_gemv_kernel(const unsigned char *__restrict__ W, const float *__restrict__ x,
+                                float *__restrict__ y, int nb_k, int N, int stride, int bstride)
+{
+    const int warp = threadIdx.x >> 5;
+    const int row = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (row >= N) return;
+    const float v = q4k_row_dot(W + (size_t)row * (size_t)stride, nb_k, x, bstride);
+    if ((threadIdx.x & 31) == 0) y[row] = v;
+}
+
+extern "C" int wubu_cuda_resident_q4k_matvec(long long ident, const void *w, unsigned long long wbytes,
+                                             const float *x, int K, float *y, int n_out)
+{
+    if (!w || !x || !y || K <= 0 || n_out <= 0) return -2;
+    if (K % QK_K) return -3;
+    const int nb_k = K / QK_K;
+    if (wbytes != (unsigned long long)nb_k * Q4_K_BLOCK_SIZE * (unsigned long long)n_out) return -4;
+    const size_t rb = (size_t)nb_k * Q4_K_BLOCK_SIZE;
+    const int slot = iq2_slot_get((int64_t)ident, w, (size_t)wbytes, rb, Q4_K_BLOCK_SIZE);
+    if (slot < 0) return -5;
+    const size_t stride = g_iq_stride[slot];
+    const size_t bstride = g_iq_bstride[slot];
+    if (q_dx_cap < (size_t)K) {
+        if (q_dx) cudaFree(q_dx);
+        if (cudaMalloc(&q_dx, (size_t)K * sizeof(float)) != cudaSuccess) { q_dx = NULL; q_dx_cap = 0; return -6; }
+        q_dx_cap = (size_t)K;
+    }
+    if (q_dy_cap < (size_t)n_out) {
+        if (q_dy) cudaFree(q_dy);
+        if (cudaMalloc(&q_dy, (size_t)n_out * sizeof(float)) != cudaSuccess) { q_dy = NULL; q_dy_cap = 0; return -7; }
+        q_dy_cap = (size_t)n_out;
+    }
+    if (stage_in(x, K) != 0) return -8;
+    if (!t_stream && cudaStreamCreateWithFlags(&t_stream, cudaStreamNonBlocking) != cudaSuccess) return -8;
+    if (cudaMemcpyAsync(q_dx, h_xp, (size_t)K * sizeof(float), cudaMemcpyHostToDevice, t_stream) != cudaSuccess) return -8;
+    const int warps = 8;
+    q4k_gemv_kernel<<<(n_out + warps - 1) / warps, warps * 32, 0, t_stream>>>(
+        (const unsigned char *)g_iq_d[slot], q_dx, q_dy, nb_k, n_out, (int)stride, (int)bstride);
+    if (cudaGetLastError() != cudaSuccess) return -9;
+    if (stage_out_buf(n_out) != 0) return -10;
+    if (cudaMemcpyAsync(h_yp, q_dy, (size_t)n_out * sizeof(float), cudaMemcpyDeviceToHost, t_stream) != cudaSuccess) return -10;
+    if (cudaStreamSynchronize(t_stream) != cudaSuccess) return -10;
+    memcpy(y, h_yp, (size_t)n_out * sizeof(float));
+    return 0;
+}
+
 /* ---- submit / join: the shape every measurement in this engine pointed at ---------------------------------------
  *
  * Three separate results say the same thing: one synchronised call per projection is a ceiling. down per call was 6%
@@ -934,6 +1039,7 @@ static void df_launch(int ty, const unsigned char *W, float *dx, float *dy, int 
     const int grid = (n_out + warps - 1) / warps;
     switch (ty) {
         case 8:  q8_gemv_kernel  <<<grid, warps * 32, 0, s>>>(W, dx, dy, nb_k, n_out, stride, bstride); break;
+        case 12: q4k_gemv_kernel <<<grid, warps * 32, 0, s>>>(W, dx, dy, nb_k, n_out, stride, bstride); break;
         case 14: q6k_gemv_kernel <<<grid, warps * 32, 0, s>>>(W, dx, dy, nb_k, n_out, stride, bstride); break;
         case 16: iq2_gemv_kernel <<<grid, warps * 32, 0, s>>>(W, dx, dy, nb_k, n_out, stride, bstride); break;
         case 22: iq2s_gemv_kernel<<<grid, warps * 32, 0, s>>>(W, dx, dy, nb_k, n_out, stride, bstride); break;
@@ -952,6 +1058,7 @@ extern "C" int wubu_cuda_lane_submit(int ty, long long ident, const void *w, uns
     int nb_k, blk_bytes;
     switch (ty) {
         case 8:  nb_k = K / 32;  blk_bytes = Q8_0_BLOCK_SIZE;  break;
+        case 12: nb_k = K / QK_K; blk_bytes = Q4_K_BLOCK_SIZE; break;
         case 14: nb_k = K / QK_K; blk_bytes = Q6_K_BLOCK_SIZE; break;
         case 16: nb_k = K / QK_K; blk_bytes = IQ2_XXS_BLOCK_SIZE; break;
         case 22: nb_k = K / QK_K; blk_bytes = IQ2S_BLOCK_SIZE; break;
