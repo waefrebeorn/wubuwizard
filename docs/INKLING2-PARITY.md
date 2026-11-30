@@ -3830,3 +3830,26 @@ call, NaN after the weighted sum.
 
 The rule this is the fourth instance of this session: **"it fires" is not "it works", and "it works" is not "it helps".**
 Both have to be measured, and the batch path failed both tests.
+
+### The batched entry is correct; the engine integration is not -- and the difference is not yet known
+
+`tools/iq2_gpu_ab.c --multi` calls the batched entry directly, with n DISTINCT activations against one slab, and compares
+every result to the CPU owner:
+
+    n=1  k=0 worst_rel 1.688e-07  MATCH
+    n=3  k=0 1.688e-07  k=1 1.207e-06  k=2 2.110e-07  MATCH
+
+So the batch indexing, the per-expert activation slicing and the contiguous upload are all correct. Two hypotheses about
+the engine failure are now dead:
+
+- **act layout (k-major stride).** Disproved: `act` is `TOPK*DFF` and indexed `act + k*DFF` in the loop itself, and the
+  standalone probe reproduces that layout exactly and matches.
+- **shared staging race.** The batch entry used file-static `q_ax`/`q_oy`/`h_abp` while the per-call entries use
+  __thread buffers, and the expert lanes run inside omp regions -- a real defect, now fixed (they are __thread), but the
+  NaN survives it.
+
+Remaining candidates, in the order worth testing: the slab list this lane builds (`ids42/ws42` from `map_ptr` on a
+shifted tensor) differing from the standalone slab, `got` and `TOPK` disagreeing in a way that puts `xs[k]` past the
+arena, or the multi entry being re-entered from another lane while this one is mid-flight. Not guessed at further: the
+hook is disabled, the entry is unused, and the next move is a debug print of the actual slab bytes and lengths at the
+engine call site, compared against the same slab read standalone.

@@ -123,6 +123,59 @@ int main(int argc, char **argv)
         return sweep(ctx, hh);
     }
 
+    /* --multi: exercise the batched expert entry on its own, with n DISTINCT activations pointing at one slab. If n=1
+     * matches and n>1 does not, the batch indexing is wrong; if every n matches, the fault is in the engine's wiring
+     * (the act arena's layout), which is the hypothesis currently written next to the disabled hook. */
+    if (strcmp(argv[2], "--multi") == 0) {
+        if (argc < 6) { fprintf(stderr, "usage: %s <model> --multi <lib.so> <tensor> <n> [rows]\n", argv[0]); return 2; }
+        void *hh = dlopen(argv[3], RTLD_NOW);
+        if (!hh) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
+        typedef int (*multi_sig)(int, const long long *, const void *const *, const unsigned long long *,
+                                 const float *const *, int, float **, int);
+        multi_sig fn = (multi_sig)dlsym(hh, "wubu_cuda_resident_q2_multi");
+        if (!fn) { fprintf(stderr, "no wubu_cuda_resident_q2_multi in %s\n", argv[3]); return 1; }
+        gguf_tensor_info *mt = NULL;
+        for (int64_t i = 0; i < ctx->n_tensors; ++i)
+            if (strstr(ctx->tensors[i].name, argv[4])) { mt = &ctx->tensors[i]; break; }
+        if (!mt) { fprintf(stderr, "tensor %s not found\n", argv[4]); return 1; }
+        const int n = atoi(argv[5]);
+        const int rows = (argc > 6) ? atoi(argv[6]) : 8;
+        const int64_t n_in = mt->dims[0], n_out = mt->dims[1];
+        const size_t rb = gguf_raw_size(mt->ggml_type, n_in);
+        uint8_t *w = (uint8_t *)ctx->data_blob + (size_t)mt->data_offset;
+        printf("multi: %s type=%d n=%d n_in=%lld n_out=%lld row_bytes=%zu\n",
+               mt->name, (int)mt->ggml_type, n, (long long)n_in, (long long)n_out, rb);
+        float *acts = malloc((size_t)n * (size_t)n_in * sizeof(float));
+        for (int k = 0; k < n; ++k)
+            for (int64_t i = 0; i < n_in; ++i)
+                acts[(size_t)k * n_in + i] = (1.0f + 0.5f * (float)k) *
+                    (sinf((float)i * 0.01f + (float)k) + 0.25f * cosf((float)i * 0.017f));
+        const float *xs[64]; float *ys[64]; long long ids[64]; const void *ws[64]; unsigned long long wb[64];
+        if (n > 64) { fprintf(stderr, "n too large\n"); return 2; }
+        float *yg = calloc((size_t)n * (size_t)n_out, sizeof(float));
+        for (int k = 0; k < n; ++k) {
+            ids[k] = 1; ws[k] = w; wb[k] = (unsigned long long)rb * (unsigned long long)n_out;
+            xs[k] = acts + (size_t)k * n_in; ys[k] = yg + (size_t)k * n_out;
+        }
+        const int rc = fn(n, ids, ws, wb, xs, (int)n_in, ys, (int)n_out);
+        printf("multi rc=%d\n", rc);
+        if (rc != 0) return 1;
+        int bad = 0;
+        for (int k = 0; k < n; ++k) {
+            double worst = 0.0;
+            for (int r = 0; r < rows; ++r) {
+                const double c = cpu_dot("q2", w + (size_t)r * rb, xs[k], (int)n_in);
+                const double g = ys[k][r];
+                const double rel = fabs(c - g) / (fabs(c) > 1e-9 ? fabs(c) : 1.0);
+                if (rel > worst) worst = rel;
+            }
+            printf("  k=%d worst_rel=%.3e %s\n", k, worst, worst < 1e-5 ? "MATCH" : "BAD");
+            if (!(worst < 1e-5)) ++bad;
+        }
+        printf("=== multi: n=%d bad=%d\n", n, bad);
+        return bad ? 1 : 0;
+    }
+
     gguf_tensor_info *t = NULL;
     for (int64_t i = 0; i < ctx->n_tensors; ++i)
         if (strstr(ctx->tensors[i].name, argv[2])) { t = &ctx->tensors[i]; break; }

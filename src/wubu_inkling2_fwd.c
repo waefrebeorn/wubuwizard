@@ -3724,8 +3724,11 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
             /* MEASURED FAILURE: the batched down projection (one join per layer) produced NaN logits
              * (argmax 0, mean|d| nan) at 1038 ms against 951 for the per-expert CPU loop, so it is disabled here
              * and the library entry stays unused until the NaN is understood. Hypothesis to check first: the
-             * contiguous activation gather assumes `act` is got*DFF floats laid out k-major, which is true for the
-             * per-expert arena but unverified for this lane's buffer. Never enable on the strength of "it fires". */
+             * Standalone the entry is CORRECT: tools/iq2_gpu_ab.c --multi matches the CPU owner at n=1 (1.688e-07),
+             * n=3 (1.207e-06) and n=3 again (2.110e-07), so the batch indexing and the act layout hypothesis are both
+             * ruled out. Also ruled out: the shared-staging race (q_ax/q_oy/h_abp are __thread now, still NaN). What
+             * is left is specific to how this lane builds its slab list, and it is not worth guessing at: the entry
+             * stays unused until the engine-side difference is found by measurement, not by plausibility. */
             const int q2b = 0; (void)ty_dn;
 #ifdef _OPENMP
             #pragma omp parallel for num_threads(in2_threads()) schedule(dynamic) reduction(|:bad)

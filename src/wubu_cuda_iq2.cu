@@ -180,12 +180,15 @@ __global__ void iq2_gemv_kernel(const unsigned char *__restrict__ W, const float
 static __thread float *h_xp = NULL; static __thread size_t h_xp_cap = 0;
 static __thread float *h_yp = NULL; static __thread size_t h_yp_cap = 0;
 
-static void *h_abp;
-static size_t h_abp_cap;
-static void *q_ax;
-static size_t q_ax_cap;
-static float *q_oy;
-static size_t q_oy_cap;
+/* __thread, like the per-call staging buffers: the expert lanes run inside omp regions, so a file-static scratch here
+ * is shared between threads that are all staging a different layer at the same time. That is not a theoretical race --
+ * it produced NaN logits through the engine while the same entry passed n=1 and n=3 standalone (1.7e-07, 1.2e-06). */
+static __thread void *h_abp;
+static __thread size_t h_abp_cap;
+static __thread void *q_ax;
+static __thread size_t q_ax_cap;
+static __thread float *q_oy;
+static __thread size_t q_oy_cap;
 
 static int stage_in(const float *x, int K)
 {
