@@ -6,6 +6,7 @@
 #include <dirent.h>
 #include <stddef.h>
 #include <stdlib.h>   /* getenv in the shim below: without this the implicit int declaration conflicts with stdlib.h */
+#include "wubu_f16_bits.h"   /* the single owner of f16 conversion; no private copy in this file */
 typedef void *HMODULE;
 /* LoadLibraryA and GetModuleHandleA must name the SAME module. GetModuleHandleA used to return dlopen(NULL),
  * i.e. the main executable, so the scan-time lookup searched the wrong object and every dispatch pointer stayed
@@ -151,12 +152,37 @@ static void in2_f16_stat_dump(void)
             g_f16_stat[5], g_f16_stat[6], g_f16_stat[7]);
 }
 
+/* CPU f16 dot. The GPU lane only serves whole resident tensors; a sliced view is a contiguous element range, which
+ * for an f16 sidecar is simply a byte offset. Widening with F16C costs one instruction per eight weights and skips
+ * the block decode the quantised path pays, so this is the path that can actually serve the 2218 declining calls. */
+static float in2_dot_f16_cpu(const uint16_t *w, const float *x, int n)
+{
+#if defined(__F16C__) && defined(__AVX2__)
+    __m256 acc = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 8 <= n; i += 8)
+        acc = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (w + i))),
+                              _mm256_loadu_ps(x + i), acc);
+    __m128 lo = _mm256_castps256_ps128(acc), hi = _mm256_extractf128_ps(acc, 1);
+    __m128 sm = _mm_add_ps(lo, hi);
+    sm = _mm_hadd_ps(sm, sm); sm = _mm_hadd_ps(sm, sm);
+    float out = _mm_cvtss_f32(sm);
+    for (; i < n; ++i) out += wubu_f16_to_f32(w[i]) * x[i];
+    return out;
+#else
+    float out = 0.0f;
+    for (int i = 0; i < n; ++i) out += wubu_f16_to_f32(w[i]) * x[i];
+    return out;
+#endif
+}
+
 static int in2_try_f16(const wubu_in2_tensor_t *t, int64_t elem_off, const float *x, int n_out, int n_in, float *y)
 {
     const int big = (n_out >= IN2_BIG_OUT) && getenv("IN2_GPU_TRACE");
     if (!g_f16_stat_ready) { g_f16_stat_ready = 1; atexit(in2_f16_stat_dump); }
     g_f16_stat[0]++;
-    if (!getenv("IN2_GPU_F16") || elem_off != 0) {
+    const int want_cpu_slice = (elem_off != 0) && getenv("IN2_F16_CPU") != NULL;
+    if (!getenv("IN2_GPU_F16") || (elem_off != 0 && !want_cpu_slice)) {
         g_f16_stat[1]++;
         if (big) fprintf(stderr, "HEADTRY decline: no-gpu-env-or-offset (env=%d off=%lld n_out=%d)\n",
                          getenv("IN2_GPU_F16") ? 1 : 0, (long long) elem_off, n_out);
@@ -190,6 +216,18 @@ static int in2_try_f16(const wubu_in2_tensor_t *t, int64_t elem_off, const float
     }
     long long need = (long long) n_in * (long long) n_out * 2;
     if (big) fprintf(stderr, "HEADTRY reach: %s fby=%lld need=%lld n_out=%d\n", t->info->name, fby, need, n_out);
+    if (want_cpu_slice) {
+        const int64_t need_slice = elem_off + (int64_t) n_out * (int64_t) n_in;
+        if (need_slice <= fby / 2) {
+            const uint16_t *w = (const uint16_t *) fb + elem_off;
+            for (int i = 0; i < n_out; ++i) y[i] = in2_dot_f16_cpu(w + (int64_t) i * n_in, x, n_in);
+            if (getenv("IN2_GPU_TRACE")) fprintf(stderr, "F16 CPU slice %s off=%lld n_out=%d\n",
+                                                 t->info->name, (long long) elem_off, n_out);
+            return 1;
+        }
+        g_f16_stat[6]++;
+        return 0;
+    }
     if (fby != need) {
         g_f16_stat[6]++;
         if (getenv("IN2_GPU_TRACE")) fprintf(stderr, "F16 size mismatch %s need=%lld got=%lld\n", t->info->name, need, fby);

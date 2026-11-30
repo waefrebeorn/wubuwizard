@@ -3019,3 +3019,37 @@ Conclusion, stated as the measurement rather than the hope: f16 as a WEIGHT FORM
 bandwidth advantage measured in tools/f16_vs_quant_bench is real but only reachable if the arithmetic path consumes
 f16 directly throughout -- and this engine's hot path is dequantise-then-dot, where the decode it would remove is
 exactly what keeps parity.
+
+## The CPU f16 path: it serves the slices, and still loses -- the arithmetic says why
+
+The GPU lane refused 2218 of 3233 calls on elem_off != 0 (sliced views). A slice is a contiguous element range, which
+for an f16 sidecar is just a byte offset, so a CPU widen+FMA kernel can serve it with no transfer and no resident
+buffer. Added as in2_dot_f16_cpu (F16C + AVX2, conversion taken from wubu_f16_bits.h -- no private copy), behind
+IN2_F16_CPU so the default path cannot move:
+
+    F16STAT entry=1086 no_env_or_offset=0 exps=731 in_parallel=41 lookup_fail=0 size_mismatch=0 dispatch_declined=0
+    -> 314 served (the 731 declines are expert tensors, skipped by design in the export)
+
+So the lane now covers what it can cover. Measured:
+
+    baseline          1215 ms median
+    CPU f16 slices    1322 ms median   (-8.8%, plus one 2633 ms outlier)
+
+Slower, and the reason is not a defect in the kernel -- it is the format:
+
+    IQ2_XXS  ~2.06 bits per weight
+    f16      16    bits per weight      -> 7.8x more memory traffic
+
+This model is memory-bound in the decode path, so f16 asks for 7.8x the bytes to avoid a decode that costs less than
+the traffic. The measured 8.8% penalty is small precisely BECAUSE the decode is genuinely expensive -- but it is not
+expensive enough. The crossover is a bandwidth question, not a code question: on a device with roughly an eighth of
+this host's usable bandwidth, the trade flips. On this box it does not.
+
+That closes the f16-in-the-hole question for THIS engine, with three measured answers and no hand-waving:
+  * f16 vs f32 arithmetic   : 1.38x warm / 1.27x cold in cycles, dot within 3.589e-04 (inside the half-ulp ceiling)
+  * f16 vs block quant      : 8.8% SLOWER end to end (GPU whole-tensor lane: 22.6% slower)
+  * f16 vs the f64 oracle   : argmax identical, logits off by 2-5e-03, so not parity-transparent
+
+The library's claim survives intact and is now scoped exactly: everything DOES go in the f16 hole -- provably, at
+model scale, with zero misrounding -- and the hole is 2.00x smaller than f32. It is 7.8x larger than the IQ2_XXS
+that this particular model was shipped in, and that ratio, not the conversion, is what decides whether it pays.
