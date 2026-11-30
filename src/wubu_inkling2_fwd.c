@@ -1020,7 +1020,7 @@ static in2_ph_scope in2_ph_enter(int idx)
 /* Quantised resident GPU GEMV: the GPU reads the model's OWN bytes (Q8_0 / Q6_K) through kernels verified against
  * the CPU owners by tools/iq2_gpu_ab.c (Q8_0 4.799e-07, Q6_K 1.295e-06). Unlike the f16 lane this cannot perturb the
  * arithmetic, because it never widens a weight. */
-static void *g_q_fn[5];
+static void *g_q_fn[6];
 static int   g_q_tried = 0;
 static HMODULE g_q_h;
 static void *in2_qsym(int ty);
@@ -1053,10 +1053,11 @@ static void *in2_qsym(int ty)
             /* ty=42 Q2_0 is 19.1% of the model by weight -- the largest single type -- and it has no CPU fused dot at
              * all, so the CPU path dequantises each row to f32 before dotting it. */
             g_q_fn[4] = (void *)(size_t)GetProcAddress(h, "wubu_cuda_resident_q2_matvec");
+            g_q_fn[5] = (void *)(size_t)GetProcAddress(h, "wubu_cuda_resident_iq2s_matvec");
         }
     }
     return (ty == 8) ? g_q_fn[0] : (ty == 14) ? g_q_fn[1] : (ty == 16) ? g_q_fn[2]
-         : (ty == 23) ? g_q_fn[3] : (ty == 42) ? g_q_fn[4] : NULL;
+         : (ty == 23) ? g_q_fn[3] : (ty == 42) ? g_q_fn[4] : (ty == 22) ? g_q_fn[5] : NULL;
 }
 
 int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
@@ -1231,6 +1232,26 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                                 fprintf(stderr, "IQ2SCHECK rows=8 rel_max=%.3e n_out=%d\n", worst, n_out);
                                 free(row); free(xx);
                             }
+                        }
+                    }
+                    /* ty22 gate_up on the lane. gate_up is a MIXED-type tensor across the model -- blk.0 is ty19 and
+                     * blk.16/19/20/21/23 are ty22 -- so this covers only the ty22 layers and the IQ1_S kernel has to
+                     * cover the rest. The counter move is the same one that caught three silent CPU fallbacks this
+                     * session: if the call does not increment, the branch did not run. */
+                    if (getenv("IN2_GPU_Q2S")) {
+                        void *fn22 = in2_qsym(22);
+                        if (fn22) {
+                            typedef int (*q2s_sig)(long long, const void *, unsigned long long,
+                                                   const float *, int, float *, int);
+                            const double _q0 = (g_ph_on == 1 && omp_get_thread_num() == 0) ? omp_get_wtime() : 0.0;
+                            const int rc22 = ((q2s_sig)fn22)((long long)sh.file_offset, src,
+                                                             (unsigned long long)rb22 * (unsigned long long)n_out,
+                                                             x, n_in, y, n_out);
+                            if (_q0 > 0.0) { g_ph[3] += omp_get_wtime() - _q0; g_ph_qcalls++; }
+                            if (rc22 == 0) { free(slab22); return WUBU_INKLING2_OK; }
+                            else if (getenv("IN2_Q2S_DBG")) fprintf(stderr, "Q2S rc=%d n_in=%d n_out=%d\n", rc22, n_in, n_out);
+                        } else if (getenv("IN2_Q2S_DBG")) {
+                            fprintf(stderr, "Q2S sym missing\n");
                         }
                     }
                     for (int o = 0; o < n_out; ++o)

@@ -3911,3 +3911,32 @@ Two things came out of building it:
   written against the wrong format's layout.
 
 Next kernel is therefore IQ1_S (ty19, 9.4% of weights, 63.9% of expert time), and it is the one that matters.
+
+## ty22 gate_up on the lane: fires, parity holds, and buys nothing (within noise)
+
+`ffn_gate_up_exps` is a MIXED-type tensor across the model: `blk.0` is ty19 (IQ1_S) and `blk.16/19/20/21/23` are ty22
+(IQ2_S). The IQ2_S kernel covers those layers only; the sweep's own per-line type output is what showed this.
+
+    IN2_GPU_Q2S=1  PHASE_GPUQ calls=759 (was 738, +21 = 7 layers x 3 tokens)  -> the hook fires
+                   parity 4.525/6.095/5.305e-06  MATCH
+    bench on   983/1006/1037  spread 54
+    bench off  987/1011/1029  spread 42
+
+A spread larger than the delta means no result was measured: this is NEUTRAL, not a win. It stays opt-in and off.
+
+That is now three independent measurements pointing at the same wall:
+
+    down, per call     -6%          (1030 vs 960)
+    down, batched      NaN, slower  (1038 vs 951)
+    gate_up, per call  neutral      (1006 vs 1011, spreads 54/42)
+
+Per-call `cudaStreamSynchronize` inside an already-parallel expert loop is the binding constraint, and no amount of
+kernel work moves it. The next real step is not another kernel -- it is a submit/join API: enqueue the whole layer's
+expert work (all types, one activation upload), let the CPU do its scale/activation passes while the GPU runs, and join
+once at the layer barrier. The `q2_multi` entry is the prototype of that and is arithmetically proven by `--multi`
+(n=1 1.688e-07, n=3 1.688e-07/1.207e-06/2.110e-07); what remains is joining it to the engine correctly.
+
+Also worth recording: the ty22 hook silently did not exist for two builds. The patch script died on an assertion before
+writing anything, the build still passed (the assertion was in the Python, not the C), and the "measurement" that
+followed was CPU against CPU -- parity bit-identical, which is the tell. The type-counter printed `Q2S sym missing` the
+moment it was asked, which is why hooks in this file now carry one.
