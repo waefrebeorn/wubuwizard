@@ -834,8 +834,12 @@ test_quant_literals:
 # test_ssm was a prerequisite here with no rule, no source (tools/test_ssm.c does not exist) and no built binary, so
 # `make test` failed at graph construction and ran nothing. Removed rather than stubbed: a gate that cannot be built is
 # not a gate, and an empty recipe that exits 0 would be worse than the failure it replaced.
-test: test_own_model test_f16_oracle test_quant_literals
-	@echo "brain test aggregate: own_model + f16_oracle + quant_literals"
+test_wubu_wall: tools/test_wubu_wall.c src/wubu_wall.o
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+	@./$@
+
+test: test_wubu_wall test_own_model test_f16_oracle test_quant_literals
+	@echo "brain test aggregate: wubu_wall + own_model + f16_oracle + quant_literals"
 
 test_nested_ssm_run: test_nested_ssm
 	./test_nested_ssm
