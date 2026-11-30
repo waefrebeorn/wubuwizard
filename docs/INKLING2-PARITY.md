@@ -3259,3 +3259,35 @@ That reframes everything above it: the engine is at 29% of memory bandwidth AND 
 second number is the one with a 3x prize attached. Kernel micro-optimisation inside a region that already runs 3.6x
 below the machine cannot move the total; the serial third must be found first. Next instrument: time inside versus
 outside the parallel regions per layer, so the 37% is located rather than described.
+
+## Where the 37% is: CPU time says the work is 2.65 s and only 2.8 threads' worth runs at once
+
+No profiler was needed for the first cut, only CPU time versus wall time:
+
+    OMP=8   wall 1.18 s   user 3.30 s   sys 0.21 s   (= 297% CPU, average concurrency 2.8 of 8)
+    OMP=16  wall 1.54 s   user 4.81 s                  (more CPU burned, worse wall: contention)
+    1 thread wall 2.65 s  = the CPU-seconds of real work
+
+Solving wall = S + (work - S)/8 for the serial portion S:
+
+    total work        2.65 s
+    wall at 8T        1.18 s
+    SERIAL portion    0.97 s   (37% of all work)
+    parallel portion  1.68 s   -> would be 0.21 s at 8x
+    if serial -> 0    ~0.21 s  = 5.6x faster
+
+Two facts fall straight out of this and both matter:
+
+* the 8-thread run burns only 25% more CPU than the serial run, so the threads are NOT spinning -- the machine is
+  idle waiting, not thrashing. The 16-thread case is the one that burns CPU for nothing (4.81 s of user time for a
+  slower wall), which is why 16 threads lose to 8.
+* the prize is 5.6x, and it is entirely in the 0.97 s that does not overlap.
+
+First hypothesis tested and already eliminated: the head matvec (463 M MACs) is not serial -- both OpenMP regions in
+wubu_inkling2_model.c are the chunked vocab loop over the head, so it is parallelised. The layer path parallelises
+inside in2_matvec_quant_mt, called ~3211 times per token, so the fork/join granularity there is the next place to look
+rather than the head.
+
+Next instrument, stated so it is not re-derived: accumulate omp_get_wtime() around the layer matvec regions and inside
+in2_moe, print at exit under IN2_PHASE, and compare their sum with total wall -- the remainder is the serial 0.97 s,
+localised by phase instead of inferred from Amdahl.
