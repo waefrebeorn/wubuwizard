@@ -4153,3 +4153,57 @@ The `PHASE_TYPE` line was available before any of this was written and would hav
 
 Where the remaining time actually goes is therefore NOT these types, and the next step is a warm-state profile of what is
 left rather than a third nt kernel.
+
+## Warm-state profile: the MoE is now two thirds of the cost, and the thread count is a cliff at 8
+
+Cold numbers lie here because token 1 pays the residency load (`PHASE_GPUQ time` is ~1.63 s for one token and 0.35 s for
+eight). Profiling properly means asking the token list for 8 tokens -- and the CLI takes a token LIST, so `8` is token id
+8, not eight tokens. That mistake produced two identical "profiles" before it was caught.
+
+    tokens=1   moe=0.118  nt_impl=1.638  quant_wrap=0.010   GPUQ calls=278  time=1.632
+    tokens=8   moe=0.888  nt_impl=0.392  quant_wrap=0.073   GPUQ calls=2224 time=0.350
+
+Warm, the **CPU MoE is 0.888 s against nt_impl's 0.392 s** -- 65% of accounted work. Every nt-aware kernel written so far
+targets the 29% side, which is why they bought ~1%: they were aimed at the smaller half.
+
+Thread scaling, GPU on, 8 tokens, medians:
+
+    threads   4     6     8     10     16     24
+    ms     2137  2107  1634  1775   2126   2015
+
+A cliff, not a plateau: 6 -> 8 is a 29% improvement and 8 -> 10 gives 9% back. Eight is one thread per expert (8 experts
+per layer), so below that the experts queue and above it they contend for the same memory bandwidth on a laptop socket.
+The default of 8 is already at the peak, so this is a floor to defend, not a knob to turn.
+
+Implication for the next step: the remaining large block is the expert path, and the nt trick does not transfer to it --
+each token routes to different experts, so "read the weight once for nt tokens" has no meaning there. What would transfer
+is the batched entry (one upload, n experts in one launch), whose arithmetic is already proven standalone by `--multi`
+(1.688e-07 at n=1, 1.688e-07/1.207e-06/2.110e-07 at n=3) and whose engine wiring is what produced NaN. That wiring, not
+another kernel, is the work.
+
+## Warm-state profile: the MoE is now two thirds of the cost, and the thread count is a cliff at 8
+
+Cold numbers lie here because token 1 pays the residency load (`PHASE_GPUQ time` is ~1.63 s for one token and 0.35 s for
+eight). Profiling properly means asking the token list for 8 tokens -- and the CLI takes a token LIST, so `8` is token id
+8, not eight tokens. That mistake produced two identical "profiles" before it was caught.
+
+    tokens=1   moe=0.118  nt_impl=1.638  quant_wrap=0.010   GPUQ calls=278  time=1.632
+    tokens=8   moe=0.888  nt_impl=0.392  quant_wrap=0.073   GPUQ calls=2224 time=0.350
+
+Warm, the CPU MoE is 0.888 s against nt_impl 0.392 s -- 65% of accounted work. Every nt-aware kernel written so far
+targets the 29% side, which is why they bought ~1%: they were aimed at the smaller half.
+
+Thread scaling, GPU on, 8 tokens, medians:
+
+    threads   4     6     8     10     16     24
+    ms     2137  2107  1634  1775   2126   2015
+
+A cliff, not a plateau: 6 -> 8 is a 29% improvement and 8 -> 10 gives 9% back. Eight is one thread per expert (8 experts
+per layer), so below that the experts queue and above it they contend for the same memory bandwidth on a laptop socket.
+The default of 8 is already at the peak, so this is a floor to defend, not a knob to turn.
+
+Implication for the next step: the remaining large block is the expert path, and the nt trick does not transfer to it --
+each token routes to different experts, so "read the weight once for nt tokens" has no meaning there. What would transfer
+is the batched entry (one upload, n experts in one launch), whose arithmetic is already proven standalone by `--multi`
+(1.688e-07 at n=1, 1.688e-07/1.207e-06/2.110e-07 at n=3) and whose engine wiring is what produced NaN. That wiring, not
+another kernel, is the work.
