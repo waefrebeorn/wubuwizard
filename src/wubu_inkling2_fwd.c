@@ -995,6 +995,15 @@ static in2_ph_scope in2_ph_enter(int idx)
  * arithmetic, because it never widens a weight. */
 static void *g_q_fn[5];
 static int   g_q_tried = 0;
+static HMODULE g_q_h;
+static void *in2_qsym(int ty);
+
+/* Resolve any other entry point from the same lane library (the handle is created once, in in2_qsym). */
+static void *in2_qsym_any(const char *sym)
+{
+    if (!g_q_tried) (void)in2_qsym(42);
+    return (g_q_h && sym) ? (void *)(size_t)GetProcAddress(g_q_h, sym) : NULL;
+}
 
 static void *in2_qsym(int ty)
 {
@@ -1007,6 +1016,7 @@ static void *in2_qsym(int ty)
          * is not evidence, and it cannot be allowed to look like one. */
         if (!h && getenv("IN2_GPU_Q")) fprintf(stderr, "WARN GPU_Q: could not load %s -- running CPU path\n", nm ? nm : "wubu_cuda.dll");
         if (h) {
+            g_q_h = h;
             g_q_fn[0] = (void *)(size_t)GetProcAddress(h, "wubu_cuda_resident_q8_matvec");
             g_q_fn[1] = (void *)(size_t)GetProcAddress(h, "wubu_cuda_resident_q6k_matvec");
             g_q_fn[2] = (void *)(size_t)GetProcAddress(h, "wubu_cuda_resident_iq2_matvec");
@@ -1084,8 +1094,30 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                 const unsigned char *msrc = wubu_inkling2_map_ptr(ctx, &sh);
                 if (msrc || wubu_inkling2_read(ctx, &sh, slab42, rb42 * n_out) == WUBU_INKLING2_OK) {
                     const unsigned char *src = msrc ? msrc : slab42;
-                    for (int o = 0; o < n_out; ++o)
-                        dot_row_q2_0(src + (size_t)o * (size_t)rb42, x, (long)n_in, &y[o]);
+                    /* Q2_0 down-experts on the lane. This is the site that actually runs for ty42 (lane 3, the
+                     * expert-major loop), and it uses f32 activations -- so the resident kernel that consumes f32 is
+                     * the parity-correct one here, and the Q8_0 variant belongs to the nt lane that is not reached.
+                     * The expert loop is already an omp parallel for, so each expert's GEMM is submitted from a
+                     * different thread and the CPU orchestrates while the GPU computes. */
+                    int gpu42 = 0;
+                    if (getenv("IN2_GPU_Q2X")) {   /* opt-in: measured a 6% REGRESSION, see INKLING2-PARITY.md */
+                        void *fn42 = in2_qsym(42);
+                        if (fn42) {
+                            typedef int (*q2_sig)(long long, const void *, unsigned long long,
+                                                  const float *, int, float *, int);
+                            const double _q0 = (g_ph_on == 1 && omp_get_thread_num() == 0) ? omp_get_wtime() : 0.0;
+                            const int rc42 = ((q2_sig)fn42)((long long)sh.file_offset, src,
+                                                            (unsigned long long)rb42 * (unsigned long long)n_out,
+                                                            x, n_in, y, n_out);
+                            if (_q0 > 0.0) { g_ph[3] += omp_get_wtime() - _q0; g_ph_qcalls++; }
+                            if (rc42 == 0) gpu42 = 1;
+                            else if (getenv("IN2_Q2_DBG")) fprintf(stderr, "Q2 GPU rc=%d n_in=%d n_out=%d rb=%lld\n",
+                                                                  rc42, n_in, n_out, (long long)rb42);
+                        }
+                    }
+                    if (!gpu42)
+                        for (int o = 0; o < n_out; ++o)
+                            dot_row_q2_0(src + (size_t)o * (size_t)rb42, x, (long)n_in, &y[o]);
                     free(slab42);
                     return WUBU_INKLING2_OK;
                 }
@@ -1288,6 +1320,8 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
      * int8 error cannot arise, and the 5 MB f32 matrix is never materialised, so the exact lane's slowness cannot
      * arise either. Both problems the measurements named, answered by one kernel. IN2_NO_I4KERN restores the int8
      * path for A/B runs. */
+    /* NOTE (measured): ty42 never reaches this block -- it returns at the fast path above (:1085), which is why the
+     * counters here read try=0. Kept for ty8/14/16 slabs; do not read try==0 as "the gate is broken". */
     /* EXPERT GEMMs with f32 activations, the parity-clean way.
      *
      * The MoE batch lane is fast (932 vs 993 ms) but lands at 6.3e-02 because it quantises the ACTIVATION to Q8_K. The
@@ -3278,6 +3312,24 @@ int in2_matvec_quant_nt(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_
                                                 t->info->name);
                                     in2_gpu_calls += 1;
                                 }
+                            }
+                        }
+                        /* ty42 experts are the majority of the model by weight and this is the call that computes
+                         * them. The activations here are already Q8_0 blocks -- the same bytes the CPU dot uses --
+                         * so the GPU result differs only in the order of the float adds. */
+                        if (!gpu_took && getenv("IN2_GPU_Q") && ty == 42 && (n_in % 128) == 0) {
+                            void *fn42 = in2_qsym_any("wubu_cuda_resident_q2q8_nt");
+                            if (fn42 && ap[0] && op[0]) {
+                                typedef int (*q2nt_sig)(long long, const void *, unsigned long long,
+                                                        const void *, int, int, int, float *, int);
+                                const double _q0 = (g_ph_on == 1 && omp_get_thread_num() == 0) ? omp_get_wtime() : 0.0;
+                                const int rc42 = ((q2nt_sig)fn42)(
+                                    (long long)t->file_offset, src,
+                                    (unsigned long long)rb * (unsigned long long)n_out,
+                                    ap[0], (int)(ablk * (size_t)nab), nn, n_in, op[0], n_out);
+                                if (_q0 > 0.0) { g_ph[3] += omp_get_wtime() - _q0; g_ph_qcalls++; }
+                                if (rc42 == 0) gpu_took = 1;
+                                else if (getenv("IN2_Q2Q8_DBG")) fprintf(stderr, "Q2Q8 nt rc=%d ty=%d n_in=%d\n", rc42, ty, n_in);
                             }
                         }
                         if (!gpu_took) wubu_iq_rows(ty, src, (size_t) rb, n_in, ap, nn, op, 0, n_out);

@@ -3768,3 +3768,41 @@ Worse for parity: that nt path sets `q8_0_act = (ty == 8 || ty == 40 || ty == 42
 blocks before the integer GEMM. So a f32-activation kernel for ty42 is not an optimisation of this path, it is a different
 arithmetic and would move the logits. The parity-preserving GPU expert kernel has to be a Q2_0 x Q8_0 integer dot — 2-bit
 codes and int8 activations in the same register, `dp4a` across a 32-value sub-block — which is the next piece of work.
+
+## Q2_0 experts on the lane: it fires, parity holds, and it is 6% SLOWER
+
+The hook went in at the ty42 fast path (`src/wubu_inkling2_fwd.c:1085`), which is the site that actually runs for the
+down-experts (lane 3), and it uses **f32** activations -- so the f32 kernel is the parity-correct one here, and the
+Q8_0 twin written earlier belongs to the nt lane that is never reached. Measured:
+
+    GPU_Q (experts on lane)   calls 837  (was 738)   parity 4.777/5.675/4.517e-06  MATCH
+                              bench    min 1020  median 1030  max 1040
+    GPU_Q (experts on CPU)    calls 738             parity 4.266/6.259/5.416e-06  MATCH
+                              bench    min  948  median  960  max  973
+    CPU baseline              bench    min 1169  median 1174
+
+It fires, the numbers stay inside the gate, and the configuration is **worse**: 960 -> 1030 ms. So it is opt-in behind
+`IN2_GPU_Q2X` and OFF, and the honest reason is not uploads:
+
+    IQSTAT slots=361 uploads=361 hits=1169     (nothing evicted, cache not thrashing)
+
+The expert loop is already an `omp parallel for`. Each thread calls the lane, each call ends in its own
+`cudaStreamSynchronize`, so eight host threads spend the loop blocking on one device -- the CPU is no longer doing the
+sum, but it is also no longer doing anything else while it waits. Serialisation moved from arithmetic to synchronisation
+and the total went up.
+
+That is the real lesson of this whole chain, and it is the same one wubumm measured from the other side: **the win is in
+how work is submitted, not in who does it.** The fix is a per-layer batched submission -- gather the layer's active expert
+slabs, one upload, one launch, one join -- not one synchronised call per expert.
+
+## External references, sequestered (for the engine and for wubuwizard later)
+
+- **Inkling-2-mini at 2000 tok/s prefill / 80 tok/s generation** on AMD "Loom" (github.com/ROCm/hrx-system, via
+  @kbsingh). This engine runs the SAME model at ~3 tok/s, so the gap to a mature heterogeneous runtime on this exact
+  checkpoint is ~26x. hrx-system is a graph-based heterogeneous compute stack (Loom language/compiler, microsecond JIT,
+  no LLVM or ROCm dependency, `loom-serve` hosting several models); the transferable part is the execution graph across
+  CPU/GPU/NPU, which is exactly the "one submission, many branches" shape that the per-call sync above lacks.
+- **Gemma 4 fine-tuning guide (Google, 17 guides + 40 diagrams)**: VRAM tiers (a 24 GB card fine-tunes a 31B), training
+  methods, image/audio tuning, GGUF export. Training-side material for wubuwizard, not this parity work.
+- **Basalt 0.6.0** inference engine: 438 tok/s on an RTX 5090 (705 tok/s structured output), 144 tok/s on a 26B with a
+  5060 Ti. Again an engine-side gain, not a model-side one.

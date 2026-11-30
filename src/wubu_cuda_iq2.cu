@@ -180,6 +180,11 @@ __global__ void iq2_gemv_kernel(const unsigned char *__restrict__ W, const float
 static __thread float *h_xp = NULL; static __thread size_t h_xp_cap = 0;
 static __thread float *h_yp = NULL; static __thread size_t h_yp_cap = 0;
 
+static void *h_abp;
+static size_t h_abp_cap;
+static void *q_ax;
+static size_t q_ax_cap;
+
 static int stage_in(const float *x, int K)
 {
     if (h_xp_cap < (size_t)K) {
@@ -188,6 +193,18 @@ static int stage_in(const float *x, int K)
         h_xp_cap = (size_t)K;
     }
     memcpy(h_xp, x, (size_t)K * sizeof(float));
+    return 0;
+}
+
+/* Byte staging: Q8_0 activation blocks are 34 bytes each, so treating them as floats is a coincidence, not a contract. */
+static int stage_in_bytes(const void *src, size_t nbytes)
+{
+    if (h_abp_cap < nbytes) {
+        if (h_abp) cudaFreeHost(h_abp);
+        if (cudaHostAlloc((void **)&h_abp, nbytes, cudaHostAllocDefault) != cudaSuccess) { h_abp = NULL; h_abp_cap = 0; return -1; }
+        h_abp_cap = nbytes;
+    }
+    memcpy(h_abp, src, nbytes);
     return 0;
 }
 
@@ -586,3 +603,107 @@ extern "C" int wubu_cuda_resident_q2_matvec(long long ident, const void *w, unsi
     memcpy(y, h_yp, (size_t)n_out * sizeof(float));
     return 0;
 }
+
+/* ---- Q2_0 x Q8_0: the expert GEMM that can replace the CPU one --------------------------------------------------
+ *
+ * The nt path (in2_matvec_quant_nt) is what every layer uses for its experts, and for ty8/40/42 it quantises the
+ * ACTIVATION to Q8_0 before the integer GEMM (rows_q2_0 in src/wubu_iq_c11.c, ggml's shape). A f32-activation kernel is
+ * therefore NOT a drop-in: it changes the arithmetic and moves the logits. This one consumes the SAME Q8_0 blocks the
+ * CPU already built, so every product is the CPU's integer and only the order of the final float adds differs.
+ *
+ * Layout: a Q2_0 block is 64 values (d f16 + 16 packed bytes, four 2-bit codes per byte); a Q8_0 block is 32 values
+ * (d f16 + 32 int8, 34 bytes). One warp iteration covers TWO Q2_0 blocks = 128 values: lane l serves block (l>>4) and
+ * the 4 codes in byte (l&15) -- one byte, because four codes fit a byte -- dotted against the 4 int8s at the matching
+ * offset. Lanes that share (block, q8 sub-block) are contiguous groups of 8, so the reduce is a width-8 shuffle.
+ *
+ * (q-1): value = d_q2*(q-1), act = d_q8*q8, so the product is d_q2*d_q8*(q*q8 - q8). Both terms are integer dp4a, so
+ * the subtraction is exact. K must be a multiple of 128 (two 64-value blocks); 1152 and 2304 both are. */
+typedef struct { unsigned short d; signed char qs[32]; } q8_0_blk34;   /* exactly 34 bytes */
+
+__device__ __forceinline__ float q2q8_row_dot(const unsigned char *row, int nb_k64, const unsigned char *xb,
+                                              int bstride, int q8blk_bytes, int lane)
+{
+    const int blk = lane >> 4;      /* which of the two Q2_0 blocks this lane serves */
+    const int byt = lane & 15;      /* byte inside it: 4 codes = 4 values */
+    const int q8sub = byt >> 3;     /* the Q8_0 block (32 values) holding those 4 values */
+    const int off4 = (byt & 7) * 4; /* int8 offset inside that Q8_0 block */
+    float acc = 0.0f;
+    for (int b = 0; b + 1 < nb_k64; b += 2) {
+        const unsigned char *bp = row + (size_t)(b + blk) * (size_t)bstride;
+        const float dq2 = iq2_h2f((unsigned short)(bp[0] | (bp[1] << 8)));
+        const unsigned char code = bp[2 + byt];
+        const unsigned char *qb = xb + (size_t)((b >> 1) * 2 + q8sub) * (size_t)q8blk_bytes;
+        const float dq8 = iq2_h2f((unsigned short)(qb[0] | (qb[1] << 8)));
+        const int a = (int)(code & 3) | ((int)((code >> 2) & 3) << 8) |
+                      ((int)((code >> 4) & 3) << 16) | ((int)((code >> 6) & 3) << 24);
+        int w4;
+        memcpy(&w4, qb + 2 + off4, 4);
+        int dot = __dp4a(a, w4, 0);              /* sum q_i * x_i   */
+        int sx  = __dp4a(0x01010101, w4, 0);     /* sum x_i, for the -1 offset */
+        #pragma unroll
+        for (int sh = 4; sh > 0; sh >>= 1) {     /* groups of 8 lanes: same (block, q8 sub) */
+            dot += __shfl_down_sync(0xffffffffu, dot, sh, 8);
+            sx  += __shfl_down_sync(0xffffffffu, sx,  sh, 8);
+        }
+        if ((lane & 7) == 0) acc += dq2 * dq8 * (float)(dot - sx);
+    }
+    return acc;
+}
+
+__global__ void q2q8_gemv_nt_kernel(const unsigned char *__restrict__ W, const unsigned char *__restrict__ XB,
+                                    float *__restrict__ Y, int nt, int nb_k64, int N, int stride, int bstride,
+                                    int q8blk_bytes, size_t act_token_bytes)
+{
+    const int warp = threadIdx.x >> 5;
+    const int row = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (row >= N) return;
+    const int lane = threadIdx.x & 31;
+    const unsigned char *r = W + (size_t)row * (size_t)stride;
+    for (int t = 0; t < nt; ++t) {
+        float v = q2q8_row_dot(r, nb_k64, XB + (size_t)t * act_token_bytes, bstride, q8blk_bytes, lane);
+        #pragma unroll
+        for (int sh = 16; sh > 0; sh >>= 1) v += __shfl_down_sync(0xffffffffu, v, sh);
+        if (lane == 0) Y[(size_t)t * (size_t)N + row] = v;
+    }
+}
+
+/* act: nt consecutive Q8_0 activation buffers, act_token_bytes apart (the CPU built them already). */
+extern "C" int wubu_cuda_resident_q2q8_nt(long long ident, const void *w, unsigned long long wbytes,
+                                          const void *act, int act_token_bytes, int nt, int K, float *y, int n_out)
+{
+    if (!w || !act || !y || K <= 0 || n_out <= 0 || nt <= 0 || act_token_bytes <= 0) return -2;
+    if ((K % 128) != 0) return -3;
+    const int nb_k64 = K / 64;
+    const unsigned long long want = (unsigned long long)nb_k64 * Q2_BLOCK_SIZE * (unsigned long long)n_out;
+    if (wbytes != want) return -4;
+    const size_t rb = (size_t)nb_k64 * Q2_BLOCK_SIZE;
+    const int slot = iq2_slot_get((int64_t)ident, w, (size_t)wbytes, rb, Q2_BLOCK_SIZE);
+    if (slot < 0) return -5;
+    const size_t stride = g_iq_stride[slot];
+    const size_t bstride = g_iq_bstride[slot];
+    const size_t abytes = (size_t)act_token_bytes * (size_t)nt;
+    if (q_ax_cap < abytes) {
+        if (q_ax) cudaFree(q_ax);
+        if (cudaMalloc(&q_ax, abytes) != cudaSuccess) { q_ax = NULL; q_ax_cap = 0; return -6; }
+        q_ax_cap = abytes;
+    }
+    if (q_dy_cap < (size_t)(nt * n_out)) {
+        if (q_dy) cudaFree(q_dy);
+        if (cudaMalloc(&q_dy, (size_t)nt * (size_t)n_out * sizeof(float)) != cudaSuccess) { q_dy = NULL; q_dy_cap = 0; return -7; }
+        q_dy_cap = (size_t)(nt * n_out);
+    }
+    if (stage_in_bytes(act, abytes) != 0) return -8;
+    if (!t_stream && cudaStreamCreateWithFlags(&t_stream, cudaStreamNonBlocking) != cudaSuccess) return -8;
+    if (cudaMemcpyAsync(q_ax, h_abp, abytes, cudaMemcpyHostToDevice, t_stream) != cudaSuccess) return -8;
+    const int warps = 8;
+    q2q8_gemv_nt_kernel<<<(n_out + warps - 1) / warps, warps * 32, 0, t_stream>>>(
+        (const unsigned char *)g_iq_d[slot], (const unsigned char *)q_ax, q_dy, nt, nb_k64, n_out,
+        (int)stride, (int)bstride, 34, (size_t)act_token_bytes);
+    if (cudaGetLastError() != cudaSuccess) return -9;
+    if (stage_out_buf(nt * n_out) != 0) return -10;
+    if (cudaMemcpyAsync(h_yp, q_dy, (size_t)nt * (size_t)n_out * sizeof(float), cudaMemcpyDeviceToHost, t_stream) != cudaSuccess) return -10;
+    if (cudaStreamSynchronize(t_stream) != cudaSuccess) return -10;
+    memcpy(y, h_yp, (size_t)nt * (size_t)n_out * sizeof(float));
+    return 0;
+}
+
