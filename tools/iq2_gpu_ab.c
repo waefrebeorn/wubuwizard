@@ -23,12 +23,23 @@ extern float in2_dot_iq2_xxs_f32(const uint8_t *row, const float *x, int n_in);
 extern float in2_dot_q6k_f32(const uint8_t *row, const float *x, int n_in);
 extern float in2_dot_q8_0_f32(const uint8_t *row, const float *x, int n_in);
 extern float in2_dot_iq4_xs_f32(const uint8_t *row, const float *x, int n_in);
+extern void dequantize_row_q2_0(const unsigned char *data, float *output, long n_elems);
 
 static float cpu_dot(const char *kind, const uint8_t *row, const float *x, int n_in)
 {
     if (strcmp(kind, "q6k") == 0) return in2_dot_q6k_f32(row, x, n_in);
     if (strcmp(kind, "q8")  == 0) return in2_dot_q8_0_f32(row, x, n_in);
     if (strcmp(kind, "iq4") == 0) return in2_dot_iq4_xs_f32(row, x, n_in);
+    if (strcmp(kind, "q2") == 0) {
+        /* No fused CPU dot exists for Q2_0: the reference is dequantise-then-dot in double. */
+        float *r = (float *)malloc((size_t)n_in * sizeof(float));
+        if (!r) return 0.0f;
+        dequantize_row_q2_0(row, r, (long)n_in);
+        double t = 0.0;
+        for (int k = 0; k < n_in; ++k) t += (double)r[k] * (double)x[k];
+        free(r);
+        return (float)t;
+    }
     return in2_dot_iq2_xxs_f32(row, x, n_in);
 }
 
@@ -43,14 +54,17 @@ static int sweep(gguf_ctx *ctx, void *h)
         { 14, "wubu_cuda_resident_q6k_matvec", "q6k" },
         { 16, "wubu_cuda_resident_iq2_matvec", "iq2" },
         { 23, "wubu_cuda_resident_iq4xs_matvec", "iq4" },
+        { 42, "wubu_cuda_resident_q2_matvec",    "q2"  },
     };
     int checked = 0, failed = 0, skipped = 0;
     for (int64_t i = 0; i < ctx->n_tensors; ++i) {
         gguf_tensor_info *t = &ctx->tensors[i];
         const char *sym = NULL, *kind = NULL;
-        for (int m = 0; m < 4; ++m) if (t->ggml_type == map[m].ty) { sym = map[m].sym; kind = map[m].kind; }
+        for (int m = 0; m < 5; ++m) if (t->ggml_type == map[m].ty) { sym = map[m].sym; kind = map[m].kind; }
         if (!sym) { ++skipped; continue; }
-        if (strstr(t->name, "exps")) { ++skipped; continue; }
+        /* exps tensors are NOT skipped any more: the expert slabs are the majority of the model by weight and a sweep
+         * that avoids them verifies the 14% and calls the rest done. Only expert 0's rows are checked, which is enough
+         * to prove the block layout -- every expert uses the same one. */
         const int64_t n_in = t->dims[0], n_out = t->dims[1];
         if (n_out <= 0 || n_in <= 0) { ++skipped; continue; }
         const size_t rb = gguf_raw_size(t->ggml_type, n_in);

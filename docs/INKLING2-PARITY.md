@@ -3737,3 +3737,34 @@ reference path multiplies f32 activations. That is a different arithmetic, not a
 must be labelled an accuracy TRADE and left off, never quietly enabled because it benchmarks well.
 
 Rule this session keeps re-learning: faster is not a result until parity says so. IN2_MOE_BATCH stays opt-in and off.
+
+## Q2_0 on the lane: 19.1% of the model, and the two gates that hid it
+
+`ty=42 Q2_0` is the largest single type in the file (1.51 GiB, 19.1%) and had **no CPU fused dot at all** — the engine
+dequantises each row to f32 and then dots it. So it is the cheapest thing to win: `wubu_cuda_resident_q2_matvec` mirrors
+`dequantize_row_q2_0` (18 bytes / 64 values, d f16 + 16 packed bytes, four 2-bit codes per byte, value (q-1)*d), one lane
+per 2 values so a warp covers exactly one block.
+
+    expert slab blk.0.ffn_down_exps.weight: checked=8  bad=0  worst_rel=1.688e-07  row 5 rel 0.000e+00
+    per-call 20.6 us  (0.75 MB -> 36 GB/s)
+    === 1:1 SWEEP: 137 checked, 0 not 1:1, 607 skipped ===
+
+Two things had to be fixed before that number could be trusted, and both were invisible from outside:
+
+1. **The sweep skipped every `exps` tensor.** The expert slabs are most of the model by weight; a sweep that walks past
+   them verifies the 14% and reports the rest as done. Removing the skip took the check count 111 -> 137, and the
+   exps rows are where Q2_0 actually lives.
+2. **The gate used `n_in % 256 == 0`.** Expert rows are `DFF = 1152` values and 1152 % 256 = 128, so the condition was
+   false for every expert — the block read as "not applicable" rather than "blocked". A per-type check (Q2_0 needs 64,
+   Q6_K/Q8_0 need 256) is the correct condition; a blanket 256 silently excluded the only tensors the code existed for.
+
+### And the reason the experts were never on the lane at all
+
+`EXPGPU try=0` — the gate was never *entered*. The default expert lane is not `in2_matvec_quant_impl` at all: it is
+`in2_matvec_quant_nt` (`src/wubu_inkling2_fwd.c:3161`), the expert-major batched path, which every layer reaches through
+`in2_matvec_quant_nt(&L->gate_up, …, nb, 2*DFF, d, …)`. Hooking `_impl` could never have fired.
+
+Worse for parity: that nt path sets `q8_0_act = (ty == 8 || ty == 40 || ty == 42)` and quantises the ACTIVATION to Q8_0
+blocks before the integer GEMM. So a f32-activation kernel for ty42 is not an optimisation of this path, it is a different
+arithmetic and would move the logits. The parity-preserving GPU expert kernel has to be a Q2_0 x Q8_0 integer dot — 2-bit
+codes and int8 activations in the same register, `dp4a` across a 32-value sub-block — which is the next piece of work.

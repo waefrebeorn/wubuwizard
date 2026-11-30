@@ -908,6 +908,42 @@ static float in2_dot_f32_avx2(const float *a, const float *b, int n);   /* one o
 static double g_ph[6];
 static double g_ph_ty[64];
 static long long g_ph_qcalls;   /* wall per ggml_type on the master thread, so GPU work targets the right type */
+/* ---- per-region profile ---------------------------------------------------------------------------------------
+ * The engine already has numbered step checkpoints inside the layer (step1..step8). Rather than invent a second set of
+ * boundaries, each tick closes the interval opened by the previous one, so the table is "time spent between checkpoint
+ * N-1 and checkpoint N" -- the actual stages of a layer, measured where the code already changes subject. That is what
+ * "profile every part" has to mean: one row per stage, summed over all layers and tokens.
+ * IN2_REGION=1 prints at exit. */
+static void in2_region_dump(void);
+static double g_reg[16];
+static const char *g_reg_name[16] = { "0-entry", "1-attn-prep", "2-qkv", "3-attn-core", "4-attn-out",
+                                      "5-moe-prep", "6-router", "7-moe-conv", "8-moe", "9-tail" };
+static double g_reg_last;
+static long long g_reg_n;
+static void in2_region_tick(int id)
+{
+    static int reg_armed;
+    if (!getenv("IN2_REGION") || id < 0 || id > 15) return;
+    if (!reg_armed) { reg_armed = 1; atexit(in2_region_dump); }
+    const double t = omp_get_wtime();
+    if (g_reg_last > 0.0) g_reg[id - 1] += t - g_reg_last;   /* close the PREVIOUS interval into this boundary */
+    g_reg_last = t;
+    if (id == 1) ++g_reg_n;
+    if (id == 9) g_reg_last = 0.0;
+}
+static void in2_region_dump(void)
+{
+    if (!getenv("IN2_REGION")) return;
+    fprintf(stderr, "REGION over %lld layers:\n", g_reg_n);
+    double tot = 0.0;
+    for (int i = 0; i < 10; ++i) tot += g_reg[i];
+    for (int i = 0; i < 10; ++i)
+        if (g_reg[i] > 0.0)
+            fprintf(stderr, "  %-12s %7.3f s  %5.1f%%\n", g_reg_name[i], g_reg[i], 100.0 * g_reg[i] / (tot > 0 ? tot : 1));
+    fprintf(stderr, "  %-12s %7.3f s\n", "TOTAL", tot);
+}
+
+static long long g_eg_try, g_eg_nosym, g_eg_noraw, g_eg_nomap, g_eg_ok;
 static int g_ph_on = -1;
 static __thread int g_ph_depth;
 
@@ -920,12 +956,15 @@ static void in2_ph_finish(in2_ph_scope *s)
     if (--g_ph_depth == 0) g_ph[s->idx] += omp_get_wtime() - s->t0;
 }
 
+
 static void in2_ph_dump(void)
 {
     if (g_ph_on != 1) return;
     const double tot = g_ph[0] + g_ph[1] + g_ph[2] + g_ph[4] + g_ph[5];
     fprintf(stderr, "PHASE moe=%.3f nt_impl=%.3f matvec_impl=%.3f matvec_mt=%.3f quant_wrap=%.3f   (sum %.3f s)\n",
             g_ph[1], g_ph[4], g_ph[2], g_ph[0], g_ph[5], tot);
+    fprintf(stderr, "EXPGPU try=%lld nosym=%lld noraw=%lld nomap=%lld ok=%lld\n",
+            g_eg_try, g_eg_nosym, g_eg_noraw, g_eg_nomap, g_eg_ok);
     fprintf(stderr, "PHASE_GPUQ calls=%lld time=%.3f\n", g_ph_qcalls, g_ph[3]);
     fprintf(stderr, "PHASE_TYPE");
     for (int i = 0; i < 64; ++i) if (g_ph_ty[i] > 0.005) fprintf(stderr, " ty%d=%.3f", i, g_ph_ty[i]);
@@ -954,7 +993,7 @@ static in2_ph_scope in2_ph_enter(int idx)
 /* Quantised resident GPU GEMV: the GPU reads the model's OWN bytes (Q8_0 / Q6_K) through kernels verified against
  * the CPU owners by tools/iq2_gpu_ab.c (Q8_0 4.799e-07, Q6_K 1.295e-06). Unlike the f16 lane this cannot perturb the
  * arithmetic, because it never widens a weight. */
-static void *g_q_fn[4];
+static void *g_q_fn[5];
 static int   g_q_tried = 0;
 
 static void *in2_qsym(int ty)
@@ -974,10 +1013,13 @@ static void *in2_qsym(int ty)
             /* ty=23 IQ4_XS is the HEAD: 2304 x 201024, one dense GEMM, 463 M MAC per token. It was the largest single
              * dot product in the engine and it was not on the GPU at all. */
             g_q_fn[3] = (void *)(size_t)GetProcAddress(h, "wubu_cuda_resident_iq4xs_matvec");
+            /* ty=42 Q2_0 is 19.1% of the model by weight -- the largest single type -- and it has no CPU fused dot at
+             * all, so the CPU path dequantises each row to f32 before dotting it. */
+            g_q_fn[4] = (void *)(size_t)GetProcAddress(h, "wubu_cuda_resident_q2_matvec");
         }
     }
     return (ty == 8) ? g_q_fn[0] : (ty == 14) ? g_q_fn[1] : (ty == 16) ? g_q_fn[2]
-         : (ty == 23) ? g_q_fn[3] : NULL;
+         : (ty == 23) ? g_q_fn[3] : (ty == 42) ? g_q_fn[4] : NULL;
 }
 
 int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
@@ -1246,6 +1288,46 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
      * int8 error cannot arise, and the 5 MB f32 matrix is never materialised, so the exact lane's slowness cannot
      * arise either. Both problems the measurements named, answered by one kernel. IN2_NO_I4KERN restores the int8
      * path for A/B runs. */
+    /* EXPERT GEMMs with f32 activations, the parity-clean way.
+     *
+     * The MoE batch lane is fast (932 vs 993 ms) but lands at 6.3e-02 because it quantises the ACTIVATION to Q8_K. The
+     * dense lane already has f32-activation kernels for ty8/14/16, each verified 1:1 against its CPU owner, and an
+     * expert slab is just a smaller dense tensor: same block layout, same row stride, offset into the file. So the
+     * expert can use exactly the arithmetic the dense lane proved, with no new kernel and no Q8_K anywhere.
+     *
+     * Gate: IN2_GPU_Q (same switch as the dense lane) and a whole-slab read at the current element offset. */
+    /* The divisibility check has to be the KERNEL's, not a blanket 256. An expert row is DFF = 1152 values and
+     * 1152 % 256 = 128, so the blanket check excluded every expert by arithmetic alone -- the gate read as "not
+     * applicable" and the counters showed try=0, which is why nothing ever appeared in the phase time.
+     * Q2_0 works in 64-value blocks (1152 = 18 x 64); Q6_K/Q8_0 need 256. */
+    if (getenv("IN2_GPU_Q") && t && t->info && n_in > 0 && n_out > 0 &&
+        ((t->info->ggml_type == 42 && (n_in % 64) == 0) ||
+         ((t->info->ggml_type == 8 || t->info->ggml_type == 14 || t->info->ggml_type == 16) &&
+          (n_in % 256) == 0))) {
+        ++g_eg_try;
+        void *efn = in2_qsym((int)t->info->ggml_type);
+        const long long erb = gguf_raw_size((int)t->info->ggml_type, n_in);
+        if (!efn) ++g_eg_nosym;
+        if (erb <= 0) ++g_eg_noraw;
+        if (efn && erb > 0) {
+            const long long ebo = (elem_off == 0) ? 0 : gguf_raw_size((int)t->info->ggml_type, elem_off);
+            wubu_in2_tensor_t esh = *t;
+            esh.file_offset = t->file_offset + ebo;
+            const unsigned char *esrc = wubu_inkling2_map_ptr(ctx, &esh);
+            if (!esrc) ++g_eg_nomap;
+            if (esrc) {
+                ++g_eg_ok;
+                typedef int (*esig_t)(long long, const void *, unsigned long long, const float *, int, float *, int);
+                const double _e0 = (g_ph_on == 1 && omp_get_thread_num() == 0) ? omp_get_wtime() : 0.0;
+                const int erc = ((esig_t)efn)(esh.file_offset, esrc,
+                                              (unsigned long long)erb * (unsigned long long)n_out,
+                                              x, n_in, y, n_out);
+                if (_e0 > 0.0) { g_ph[3] += omp_get_wtime() - _e0; g_ph_qcalls++; }
+                if (erc == 0) return WUBU_INKLING2_OK;
+            }
+        }
+    }
+
     if (t && t->info && t->info->ggml_type == 23 && (n_in % 256) == 0 && n_out > 0 &&
         getenv("IN2_NO_I4KERN") == NULL) {
         const int64_t rb23 = gguf_raw_size(23, n_in);
@@ -2410,7 +2492,7 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
     _tk = clock(); _tkh = in2_now();
     float *an = in2_tensor_to_f32(ctx, &L->attn_norm, NULL);
     if (!an) { if (DBG) fprintf(stderr, "[L%d] attn_norm failed\n", il); return WUBU_INKLING2_ERR_IO; }
-    if (DBG) fprintf(stderr, "[L%d] step1 ok\n", il);
+    in2_region_tick(1); if (DBG) fprintf(stderr, "[L%d] step1 ok\n", il);
 
     /* 0. attention_input: the depth mix that runs on every layer above 0 (blk.0 has no attn_res_query).
      *    The layer was previously norming the raw hidden state and skipping this entirely, which is why
@@ -2593,7 +2675,7 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
     float *q = (float *)calloc((size_t)n_tok * qdim, sizeof(float));
     if (!q) { if (DBG) fprintf(stderr, "[L%d] q alloc failed\n", il);
         free(an); free(xn); free(qcl); free(q); return WUBU_INKLING2_ERR_IO; }
-    if (DBG) fprintf(stderr, "[L%d] step2 ok (qcl=%p)\n", il, (void*)qcl);
+    in2_region_tick(2); if (DBG) fprintf(stderr, "[L%d] step2 ok (qcl=%p)\n", il, (void*)qcl);
     if (in2_matvec_nt(ctx, &L->wq, xn, n_tok, d, qdim, q) != WUBU_INKLING2_OK) {
         free(an); free(xn); free(qcl); free(q); return WUBU_INKLING2_ERR_IO;
     }
@@ -2750,7 +2832,7 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
         if (_b) fprintf(stderr, "NANSTEP %-10s bad=%lld first=%lld\n", (tag),         \
                         (long long)_b, (long long)_f);                               \
     } } while (0)
-    if (DBG) fprintf(stderr, "[L%d] step4 rc=%d\n", il, rc);
+    in2_region_tick(4); if (DBG) fprintf(stderr, "[L%d] step4 rc=%d\n", il, rc);
     IN2_NAST("rs_all", rs_all, (int64_t)n_tok * NH * DREL);
     IN2_NAST("sink",   sink,   (int64_t)n_tok * NH);
 
@@ -2827,7 +2909,7 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
             for (int64_t i = 0; i < (int64_t)n_tok * qdim; ++i) if (!isfinite(attn_out[i])) ++bad;
             if (bad) fprintf(stderr, "ATTNTRACE il=%d attn_out bad=%ld of %lld\n", il, bad, (long long)n_tok * qdim);
         }
-    } else { rc = WUBU_INKLING2_ERR_IO; if (DBG) fprintf(stderr, "[L%d] step5 failed attn_out=%p alpha=%p logits=%p\n", il, (void*)attn_out, (void*)alpha, (void*)logits); }
+    } else { rc = WUBU_INKLING2_ERR_IO; in2_region_tick(5); if (DBG) fprintf(stderr, "[L%d] step5 failed attn_out=%p alpha=%p logits=%p\n", il, (void*)attn_out, (void*)alpha, (void*)logits); }
     if (DBG) fprintf(stderr, "[L%d] step5 rc=%d\n", il, rc);
     if (il == 1 && getenv("IN2_DUMP_ATTN")) {
         FILE *af = fopen(getenv("IN2_DUMP_ATTN"), "wb");
@@ -2856,7 +2938,7 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
                 }
             if (in2_matvec_nt(ctx, &L->wo, gate, n_tok, qdim, d, ao) != WUBU_INKLING2_OK) rc = WUBU_INKLING2_ERR_IO;
         }
-    } else { rc = WUBU_INKLING2_ERR_IO; if (DBG) fprintf(stderr, "[L%d] step6 failed gate=%p ao=%p\n", il, (void*)gate, (void*)ao); }
+    } else { rc = WUBU_INKLING2_ERR_IO; in2_region_tick(6); if (DBG) fprintf(stderr, "[L%d] step6 failed gate=%p ao=%p\n", il, (void*)gate, (void*)ao); }
     if (DBG) fprintf(stderr, "[L%d] step6 rc=%d\n", il, rc);
 
     if (getenv("IN2_DUMPX")) {
@@ -2921,7 +3003,7 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
                 const size_t idx = (size_t)t * d + i;
                 if (!boundary) res[idx] = h[idx] + res[idx];
             }
-    } else { rc = WUBU_INKLING2_ERR_IO; if (DBG) fprintf(stderr, "[L%d] step7 failed pc=%p res=%p\n", il, (void*)pc, (void*)res); }
+    } else { rc = WUBU_INKLING2_ERR_IO; in2_region_tick(7); if (DBG) fprintf(stderr, "[L%d] step7 failed pc=%p res=%p\n", il, (void*)pc, (void*)res); }
     if (DBG) fprintf(stderr, "[L%d] step7 rc=%d\n", il, rc);
     if (il == 1 && getenv("IN2_DUMP_AO")) {
         FILE *of = fopen(getenv("IN2_DUMP_AO"), "wb");
@@ -2998,7 +3080,7 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
          * original cause and say which buffer was missing. */
         const int _mrc = rc;
         if (_mrc == WUBU_INKLING2_OK) rc = WUBU_INKLING2_ERR_IO;
-        if (DBG) fprintf(stderr, "[L%d] step8 failed fn=%p moein=%p moeout=%p real rc=%d\n",
+        in2_region_tick(8); if (DBG) fprintf(stderr, "[L%d] step8 failed fn=%p moein=%p moeout=%p real rc=%d\n",
                          il, (void*)fn, (void*)moein, (void*)moeout, _mrc);
     }
     if (DBG) fprintf(stderr, "[L%d] step8 rc=%d\n", il, rc);
