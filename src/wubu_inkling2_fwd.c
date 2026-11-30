@@ -3,6 +3,7 @@
  * so provide them instead of stubbing the whole lane out. The stub block that used to live here declined every
  * call because "no such DLL exists on this platform" -- it builds today from src/wubu_cuda_f16.cu. */
 #include <dlfcn.h>
+#include "wubu_wall.h"
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -395,8 +396,10 @@ static double in2_now(void)
 }
 static double _tkh;    /* high-res companion to _tk */
 #define TKPH(i) do { const double _n = in2_now(); in2_phase[i] += _n - _tkh; _tkh = _n; } while (0)
-double in2_wall_now(void) { return in2_now(); }
-double in2_hires_now(void) { return in2_now(); }
+/* The clock now has one owner: include/wubu_wall.h. These two names stay because the engine and its callers already
+ * use them, but they are adapters, not a second implementation. */
+double in2_wall_now(void) { return wubu_wall_now(); }
+double in2_hires_now(void) { return wubu_wall_now(); }
 int    in2_ty_depth = 0;
 /* full-attention layer sections: state/mix, q, kv+conv, attention, gate+wo, mlp+moe */
 double in2_fph[8];

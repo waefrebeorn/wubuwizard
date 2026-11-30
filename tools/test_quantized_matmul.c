@@ -7,17 +7,30 @@
 #include <string.h>
 #include <math.h>
 
-int main(void) {
+/* Usage: test_quantized_matmul [model.gguf] [tensor]
+ * The model path and tensor used to be baked in, which made this a test of one machine's filesystem rather than of the
+ * code. Both now come from the command line, then the environment, and a missing prerequisite exits 77 (skip) with the
+ * missing path named -- the same convention tests/run.sh uses. */
+int main(int argc, char **argv) {
+    const char *model = (argc > 1) ? argv[1] : getenv("IN2_MODEL");
+    const char *tname = (argc > 2) ? argv[2] : getenv("IN2_TENSOR");
+    if (!model) model = "/models/Qwen3.6-35B-A3B-UD-IQ2_M.gguf";
+    if (!tname) tname = "blk.0.attn_qkv.weight";
+    {
+        FILE *probe = fopen(model, "rb");
+        if (!probe) { printf("PREREQ MISSING: %s\n", model); return 77; }
+        fclose(probe);
+    }
     // Open model to get quantized weight data
-    gguf_ctx *ctx = gguf_open("/models/Qwen3.6-35B-A3B-UD-IQ2_M.gguf");
-    if (!ctx) { printf("FAIL: gguf_open\n"); return 1; }
+    gguf_ctx *ctx = gguf_open(model);
+    if (!ctx) { printf("FAIL: gguf_open %s\n", model); return 1; }
     
     // Buffer the data blob so we have access to quantized weights
     gguf_buffer_data(ctx);
     
     // Find a Q5_K weight tensor (blk.0.attn_qkv.weight)
-    gguf_tensor_info *t = gguf_find_tensor(ctx, "blk.0.attn_qkv.weight");
-    if (!t) { printf("FAIL: tensor not found\n"); gguf_close(ctx); return 1; }
+    gguf_tensor_info *t = gguf_find_tensor(ctx, tname);
+    if (!t) { printf("PREREQ MISSING: tensor %s not in %s\n", tname, model); gguf_close(ctx); return 77; }
     
     printf("Tensor: %s, type=%d, dims=[%ld,%ld], data_offset=%lu\n",
            t->name, t->ggml_type, (long)t->dims[0], (long)t->dims[1],

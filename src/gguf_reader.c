@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "gguf_reader.h"
+#include "wubu_wall.h"
 #include "wubu_f16_bits.h"
 #include "wubu_alloc.h"
 #include "wubu_dequant_fp4.h"
@@ -595,16 +596,15 @@ static void gguf_skip(FILE *f, uint64_t n)
 }
 
 gguf_ctx* gguf_open(const char *path) {
-    extern double in2_wall_now(void);
-    const double _ge = in2_wall_now();
+    const double _ge = wubu_wall_now();
     gguf_ctx *ctx = calloc(1, sizeof(gguf_ctx));
     if (!ctx) return NULL;
     if (getenv("IN2_LOADTIME")) fprintf(stderr, "OPEN calloc=%.3f s (sizeof ctx=%zu)\n",
-                                        in2_wall_now() - _ge, sizeof(gguf_ctx));
+                                        wubu_wall_now() - _ge, sizeof(gguf_ctx));
     
     FILE *f = fopen(path, "rb");
     if (!f) { free(ctx); return NULL; }
-    if (getenv("IN2_LOADTIME")) fprintf(stderr, "OPEN fopen=%.3f s\n", in2_wall_now() - _ge);
+    if (getenv("IN2_LOADTIME")) fprintf(stderr, "OPEN fopen=%.3f s\n", wubu_wall_now() - _ge);
     ctx->file = f;
     
     // Magic
@@ -617,8 +617,7 @@ gguf_ctx* gguf_open(const char *path) {
     ctx->n_tensors = read_i64(f);
     ctx->n_kv = read_i64(f);
     ctx->alignment = 32; // default
-    extern double in2_wall_now(void);
-    const double _go0 = in2_wall_now();
+    const double _go0 = wubu_wall_now();
     
     fprintf(stderr, "GGUF v%u, %ld tensors, %ld KV pairs\n", 
             ctx->version, ctx->n_tensors, ctx->n_kv);
@@ -661,7 +660,7 @@ gguf_ctx* gguf_open(const char *path) {
         }
     }
     
-    if (getenv("IN2_LOADTIME")) fprintf(stderr, "OPEN kv=%.3f s\n", in2_wall_now() - _go0);
+    if (getenv("IN2_LOADTIME")) fprintf(stderr, "OPEN kv=%.3f s\n", wubu_wall_now() - _go0);
     // Record tensor info file offset
     ctx->tensors_offset = ftell(f);
     
@@ -677,13 +676,13 @@ gguf_ctx* gguf_open(const char *path) {
         ctx->tensors[i].data_offset = read_u64(f);
     }
     
-    if (getenv("IN2_LOADTIME")) fprintf(stderr, "OPEN tensors=%.3f s\n", in2_wall_now() - _go0);
+    if (getenv("IN2_LOADTIME")) fprintf(stderr, "OPEN tensors=%.3f s\n", wubu_wall_now() - _go0);
     // Data blob start
     long data_start = ftell(f);
     long pad = (ctx->alignment - (data_start % ctx->alignment)) % ctx->alignment;
     ctx->data_blob_offset = data_start + pad;
     
-    if (getenv("IN2_LOADTIME")) fprintf(stderr, "OPEN pre-blob=%.3f s\n", in2_wall_now() - _go0);
+    if (getenv("IN2_LOADTIME")) fprintf(stderr, "OPEN pre-blob=%.3f s\n", wubu_wall_now() - _go0);
     fprintf(stderr, "Tensor info end at offset %ld, aligned to %lu (pad=%ld, alignment=%ld)\n", 
             data_start, ctx->data_blob_offset, pad, ctx->alignment);
     
