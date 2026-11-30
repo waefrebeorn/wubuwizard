@@ -3648,3 +3648,32 @@ Bench protocol is now: one warm-up run, discarded, then N measured runs. With it
 
 This is the number to quote. Any earlier comparison that omitted a warm-up was comparing two different first-touch
 costs, which is why the same configuration appeared to move between 946 and 1083 ms.
+
+## The head on the GPU: verified, and a measured non-improvement
+
+`output.weight` is 2304 x 201024 = 463 M MAC per token -- the largest single dot product in the engine, and until now it
+was the one tensor of its type NOT on the lane. The IQ4_XS twin (`wubu_cuda_resident_iq4xs_matvec`) mirrors
+`in2_dot_iq4_blk` index for index: one lane per 8 values of a 32-value sub-block, nibble through the same 16-entry sign
+LUT. Two bugs found by the A/B before it ever ran end to end: `qs` never advanced by 16 bytes per sub-block, and the
+activation was indexed by the local offset instead of `ib*32 + j`. After both, worst_rel **7.045e-07** on the real
+tensor, and the whole 201024-row GEMM goes in one dispatch instead of a row loop.
+
+End to end it is SLOWER:
+
+    without head on GPU   min 947  median 949  max 961  spread 14 ms
+    with head on GPU      min 949  median 954  max 980  spread 31 ms
+
+5 ms worse, which is the kernel's own per-call cost (7.4 ms for 246 MB = 33 GB/s) exceeding what the CPU loop costs.
+It is therefore opt-in behind `IN2_GPU_HEAD`, off by default, kept as the argument against itself -- exactly like
+IN2_FAST_IQ2XXS. The lesson repeats: a kernel being correct says nothing about it being faster, and being faster in
+isolation says nothing about the total.
+
+Where the weights actually are, measured from the offset deltas of the 744 tensors (not assumed from type tables):
+
+    ty=42 Q2_0     1.51 GiB  19.1%      ty=16 IQ2_XXS  1.14 GiB  14.4%   <- served
+    ty=40 NVFP4    1.25 GiB  15.8%      ty=17 IQ2_XS   1.10 GiB  13.9%
+    ty=22 IQ2_S    1.01 GiB  12.8%      ty=19 IQ1_S    0.74 GiB   9.4%
+    ty=23 IQ4_XS   0.47 GiB   5.9%  (head + embedding)
+
+The lane serves 14.4% of the model by weight. The experts are the other 71%, and they are random-access under top-k
+routing rather than dense -- which is the next question, and a different one from "more dense GEMMs".

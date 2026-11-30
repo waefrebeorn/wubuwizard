@@ -435,3 +435,86 @@ extern "C" int wubu_cuda_resident_q8_matvec(long long ident, const void *w, unsi
     memcpy(y, h_yp, (size_t)n_out * sizeof(float));
     return 0;
 }
+
+/* ---- IQ4_XS (ty=23): the HEAD. output.weight is 2304 x 201024 = 463 M MAC per token, one dense GEMM, and until now it
+ * ran on the CPU -- it is the largest single dot product in the engine and it was not on the GPU at all. The CPU owner
+ * is in2_dot_iq4_blk (src/gguf_reader.c), which expands nibbles through a 16-entry sign LUT inside the kernel; this is
+ * the same arithmetic with one lane per 8 values of a 32-value sub-block, mirrored index for index.
+ *
+ * block_iq4_xs: d f16 (2), scales_h u16 (2), scales_l[4], qs[128] = 136 bytes / 256 values. */
+#define IQ4_XS_BLOCK_SIZE 136
+
+__constant__ signed char c_iq4_lut[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+};
+
+__device__ __forceinline__ float iq4_lane_dot(const unsigned char *blk, const float *x, int lane)
+{
+    const float d = iq2_h2f((unsigned short)(blk[0] | (blk[1] << 8)));
+    const unsigned int sh = (unsigned int)(blk[2] | (blk[3] << 8));
+    const unsigned char *sl = blk + 4;
+    const int ib = lane >> 2;              /* sub-block of 32 values */
+    const int joff = (lane & 3) * 8;       /* 8 values of that sub-block */
+    const unsigned char *qs = blk + 8 + 16 * ib;   /* 16 packed bytes per sub-block */
+    const float *xs = x + ib * 32;
+    const int ls = ((sl[ib >> 1] >> (4 * (ib & 1))) & 0xf) | (((sh >> (2 * ib)) & 3) << 4);
+    const float dl = d * (float)(ls - 32);
+    float acc = 0.0f;
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        const int j = joff + t;
+        const int q = (j < 16) ? (qs[j] & 0xf) : (qs[j - 16] >> 4);
+        acc = fmaf(dl * (float)c_iq4_lut[q], xs[j], acc);
+    }
+    return acc;
+}
+
+__device__ __forceinline__ float iq4_row_dot(const unsigned char *row, int nb_k, const float *x, int bstride, int lane)
+{
+    float acc = 0.0f;
+    for (int b = 0; b < nb_k; ++b)
+        acc += iq4_lane_dot(row + (size_t)b * (size_t)bstride, x + b * QK_K, lane);
+    return acc;
+}
+
+__global__ void iq4_gemv_kernel(const unsigned char *__restrict__ W, const float *__restrict__ x,
+                                float *__restrict__ y, int nb_k, int N, int stride, int bstride)
+{
+    const int warp = threadIdx.x >> 5;
+    const int row = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (row >= N) return;
+    const int lane = threadIdx.x & 31;
+    float v = iq4_row_dot(W + (size_t)row * (size_t)stride, nb_k, x, bstride, lane);
+    /* warp reduction, same shape as the other three kernels */
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+    if (lane == 0) y[row] = v;
+}
+
+extern "C" int wubu_cuda_resident_iq4xs_matvec(long long ident, const void *w, unsigned long long wbytes,
+                                               const float *x, int K, float *y, int n_out)
+{
+    if (!w || !x || !y || K <= 0 || n_out <= 0) return -2;
+    if (K % QK_K) return -3;
+    const int nb_k = K / QK_K;
+    if (wbytes != (unsigned long long)nb_k * IQ4_XS_BLOCK_SIZE * (unsigned long long)n_out) return -4;
+    const size_t rb = (size_t)nb_k * IQ4_XS_BLOCK_SIZE;
+    const int slot = iq2_slot_get((int64_t)ident, w, (size_t)wbytes, rb, IQ4_XS_BLOCK_SIZE);
+    if (slot < 0) return -5;
+    const size_t stride = g_iq_stride[slot];
+    const size_t bstride = g_iq_bstride[slot];
+    if (q_dx_cap < (size_t)K) { if (q_dx) cudaFree(q_dx); if (cudaMalloc(&q_dx, (size_t)K * sizeof(float)) != cudaSuccess) { q_dx = NULL; q_dx_cap = 0; return -6; } q_dx_cap = (size_t)K; }
+    if (q_dy_cap < (size_t)n_out) { if (q_dy) cudaFree(q_dy); if (cudaMalloc(&q_dy, (size_t)n_out * sizeof(float)) != cudaSuccess) { q_dy = NULL; q_dy_cap = 0; return -7; } q_dy_cap = (size_t)n_out; }
+    if (stage_in(x, K) != 0) return -8;
+    if (!t_stream && cudaStreamCreateWithFlags(&t_stream, cudaStreamNonBlocking) != cudaSuccess) return -8;
+    if (cudaMemcpyAsync(q_dx, h_xp, (size_t)K * sizeof(float), cudaMemcpyHostToDevice, t_stream) != cudaSuccess) return -8;
+    const int warps = 8;
+    iq4_gemv_kernel<<<(n_out + warps - 1) / warps, warps * 32, 0, t_stream>>>(
+        (const unsigned char *)g_iq_d[slot], q_dx, q_dy, nb_k, n_out, (int)stride, (int)bstride);
+    if (cudaGetLastError() != cudaSuccess) return -9;
+    if (stage_out_buf(n_out) != 0) return -10;
+    if (cudaMemcpyAsync(h_yp, q_dy, (size_t)n_out * sizeof(float), cudaMemcpyDeviceToHost, t_stream) != cudaSuccess) return -10;
+    if (cudaStreamSynchronize(t_stream) != cudaSuccess) return -10;
+    memcpy(y, h_yp, (size_t)n_out * sizeof(float));
+    return 0;
+}

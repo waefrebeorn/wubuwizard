@@ -22,11 +22,13 @@ typedef int (*gpu_fn)(long long, const void *, unsigned long long, const float *
 extern float in2_dot_iq2_xxs_f32(const uint8_t *row, const float *x, int n_in);
 extern float in2_dot_q6k_f32(const uint8_t *row, const float *x, int n_in);
 extern float in2_dot_q8_0_f32(const uint8_t *row, const float *x, int n_in);
+extern float in2_dot_iq4_xs_f32(const uint8_t *row, const float *x, int n_in);
 
 static float cpu_dot(const char *kind, const uint8_t *row, const float *x, int n_in)
 {
     if (strcmp(kind, "q6k") == 0) return in2_dot_q6k_f32(row, x, n_in);
     if (strcmp(kind, "q8")  == 0) return in2_dot_q8_0_f32(row, x, n_in);
+    if (strcmp(kind, "iq4") == 0) return in2_dot_iq4_xs_f32(row, x, n_in);
     return in2_dot_iq2_xxs_f32(row, x, n_in);
 }
 
@@ -40,12 +42,13 @@ static int sweep(gguf_ctx *ctx, void *h)
         {  8, "wubu_cuda_resident_q8_matvec",  "q8"  },
         { 14, "wubu_cuda_resident_q6k_matvec", "q6k" },
         { 16, "wubu_cuda_resident_iq2_matvec", "iq2" },
+        { 23, "wubu_cuda_resident_iq4xs_matvec", "iq4" },
     };
     int checked = 0, failed = 0, skipped = 0;
     for (int64_t i = 0; i < ctx->n_tensors; ++i) {
         gguf_tensor_info *t = &ctx->tensors[i];
         const char *sym = NULL, *kind = NULL;
-        for (int m = 0; m < 3; ++m) if (t->ggml_type == map[m].ty) { sym = map[m].sym; kind = map[m].kind; }
+        for (int m = 0; m < 4; ++m) if (t->ggml_type == map[m].ty) { sym = map[m].sym; kind = map[m].kind; }
         if (!sym) { ++skipped; continue; }
         if (strstr(t->name, "exps")) { ++skipped; continue; }
         const int64_t n_in = t->dims[0], n_out = t->dims[1];

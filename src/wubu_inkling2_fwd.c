@@ -954,7 +954,7 @@ static in2_ph_scope in2_ph_enter(int idx)
 /* Quantised resident GPU GEMV: the GPU reads the model's OWN bytes (Q8_0 / Q6_K) through kernels verified against
  * the CPU owners by tools/iq2_gpu_ab.c (Q8_0 4.799e-07, Q6_K 1.295e-06). Unlike the f16 lane this cannot perturb the
  * arithmetic, because it never widens a weight. */
-static void *g_q_fn[3];
+static void *g_q_fn[4];
 static int   g_q_tried = 0;
 
 static void *in2_qsym(int ty)
@@ -967,9 +967,13 @@ static void *in2_qsym(int ty)
             g_q_fn[0] = (void *)(size_t)GetProcAddress(h, "wubu_cuda_resident_q8_matvec");
             g_q_fn[1] = (void *)(size_t)GetProcAddress(h, "wubu_cuda_resident_q6k_matvec");
             g_q_fn[2] = (void *)(size_t)GetProcAddress(h, "wubu_cuda_resident_iq2_matvec");
+            /* ty=23 IQ4_XS is the HEAD: 2304 x 201024, one dense GEMM, 463 M MAC per token. It was the largest single
+             * dot product in the engine and it was not on the GPU at all. */
+            g_q_fn[3] = (void *)(size_t)GetProcAddress(h, "wubu_cuda_resident_iq4xs_matvec");
         }
     }
-    return (ty == 8) ? g_q_fn[0] : (ty == 14) ? g_q_fn[1] : (ty == 16) ? g_q_fn[2] : NULL;
+    return (ty == 8) ? g_q_fn[0] : (ty == 14) ? g_q_fn[1] : (ty == 16) ? g_q_fn[2]
+         : (ty == 23) ? g_q_fn[3] : NULL;
 }
 
 int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
@@ -1250,6 +1254,24 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                 const unsigned char *msrc = wubu_inkling2_map_ptr(ctx, &sh);
                 if (msrc || wubu_inkling2_read(ctx, &sh, slab, rb23 * n_out) == WUBU_INKLING2_OK) {
                     const unsigned char *src = msrc ? msrc : slab;
+                    /* This is the head: 2304 x 201024 = 463 M MAC per token, and the loop below is one row at a time.
+                     * The GPU twin is verified against in2_dot_iq4_xs_f32 at 7.045e-07 on this exact tensor, so the
+                     * whole GEMM can go to the lane in one dispatch. */
+                    /* IN2_NO_GPU_HEAD keeps the head on the CPU so its contribution can be measured instead of assumed. */
+                    /* MEASURED NON-IMPROVEMENT, so it is opt-in, not default. The kernel is correct (7.045e-07 against
+                     * in2_dot_iq4_xs_f32 on this exact tensor) but at 7.4 ms/call it is 5 ms SLOWER than the CPU head
+                     * loop it replaces: 949 ms without it, 954 ms with it, 3 runs each, warm. It stays behind a flag as
+                     * the argument against itself, the same way IN2_FAST_IQ2XXS does. */
+                    void *qfn23 = getenv("IN2_GPU_HEAD") ? in2_qsym(23) : NULL;
+                    if (qfn23 && elem_off == 0) {
+                        typedef int (*qsig_t)(long long, const void *, unsigned long long, const float *, int, float *, int);
+                        const double _q0 = (g_ph_on == 1 && omp_get_thread_num() == 0) ? omp_get_wtime() : 0.0;
+                        const int qrc = ((qsig_t)qfn23)((long long)t->file_offset, src,
+                                                        (unsigned long long)rb23 * (unsigned long long)n_out,
+                                                        x, n_in, y, n_out);
+                        if (_q0 > 0.0) { g_ph[3] += omp_get_wtime() - _q0; g_ph_qcalls++; }
+                        if (qrc == 0) return WUBU_INKLING2_OK;
+                    }
                     for (int o = 0; o < n_out; ++o)
                         y[o] = in2_dot_iq4_xs_f32(src + (size_t)o * (size_t)rb23, x, n_in);
                     /* A/B on the engine's own bytes: fused kernel against dequantise-then-dot for the same row. If
