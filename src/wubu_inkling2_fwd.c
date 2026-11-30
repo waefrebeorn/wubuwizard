@@ -1768,6 +1768,10 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                     static _Thread_local float *g_ntrow;
                     static _Thread_local size_t g_ntrow_cap;
                     #pragma omp parallel for if(n_out > 64)
+                    /* A work-based threshold (nt_work > 1<<20) was tried here and measured as a no-op: nt_impl 0.683 vs
+                     * 0.694, wall 1.18 vs 1.20, parity identical. Removed rather than kept -- an unproven qualifier is
+                     * dead code. The pragma itself is what the measurements do not yet explain: it exists, yet nt_impl
+                     * scales 1.23x while in2_moe scales 4.85x on the same 8 threads. */
                     for (int j = 0; j < n_out; ++j) {
                         if (g_ntrow_cap < (size_t)n_in) {
                             free(g_ntrow);

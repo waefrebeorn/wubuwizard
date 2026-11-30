@@ -3424,3 +3424,24 @@ Conclusion: the direction (fast parallel parts on the GPU, DMA-synced) is right,
 adopted and must not be patched into shape -- it needs an async double-buffered handoff before its speed means anything,
 and its correctness defect fixed before its digits mean anything. Both of those are larger than a loop; they are a
 sequencing change plus a data-contract change.
+
+## What the CPU paths cost, A/B'd, and what that says about "it should be a GPU GEMM"
+
+Three existing variants of the same matvec were measured on the hot path (8 threads, 3 tokens, same prompt):
+
+    NT float path (default, dequantise row -> f32 AVX2 dot)   nt_impl 0.706   wall 1.20   parity 4.793e-06 MATCH
+    fused quant kernels (IN2_NT_KERNELS=1)                    nt_impl 0.888   wall 1.36   parity 4.598e-06 MATCH
+    GPU f16 lane (IN2_GPU_F16=1)                              nt_impl 1.750   wall 2.33   parity max|d| 2.264 WRONG
+
+So the default is already the best CPU variant, the fused kernels are 26% slower (dequantising per row is cheaper than
+the kernel's per-32 grid/sign work on this box), and the GPU lane is both slow and incorrect.
+
+The incorrectness is NOT the batched path: a 1-token run is wrong too (max|d| 1.621), so the defect is in the
+single-tensor contract between sidecar bytes and kernel, not in the M=nt GEMM. That has to be found with a one-tensor
+A/B (same bytes, CPU dot vs GPU matvec) before any residency work, because every architecture below is built on it.
+
+The architecture question, answered with the model's own sizes: the dense (non-expert) tensors are 3.0 GB as f16 and the
+usable VRAM budget is 6.70 GiB, so the ENTIRE nt_impl workload fits on the GPU resident with room for activations. That
+is the shape worth building: dense tensors resident on the GPU, all their matvecs as GPU GEMMs, and the CPU reduced to
+feeding the quantised MoE bytes -- which are 6.2x denser than f16 and are the one thing that fits the CPU's bandwidth
+better than the GPU's residency. The blocker is not the design, it is that today's GPU lane computes wrong numbers.
