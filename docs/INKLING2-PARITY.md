@@ -4537,3 +4537,28 @@ itself (a wider SIMD width the CPU does not have, or lower precision), not a bet
 Note for whoever profiles this engine next: `IN2_PARTS` at `IN2_THREADS=1` reports all zeros, because at one thread the
 expert lane is never entered. Run it at 8 and divide by threads, and never divide a thread-summed number by wall time --
 that mistake is what produced the phantom `attn-core 71%` this session chased for hours.
+
+## The first run after a cold cache inflates the parts table by 6.5x
+
+The parts table had `q` at 35.3% of one run and 10.5% of the next for the same four tokens -- a 3.5x swing that looks
+exactly like a flaky dispatch decision. It is not. Three consecutive processes, same binary, same tokens:
+
+    run 1   q = 1.035 s, 1.043 s      (first process after the weights went cold)
+    run 2   q = 0.156 s, 0.163 s
+    run 3   q = 0.160 s, 0.168 s
+
+A 6.5x difference that persists ACROSS processes is page cache, not dispatch: the model is 7.9 GB, and the first process
+to touch each `q` tensor pays disk latency for it while every later process reads warm pages. Nothing in the code changes
+between those runs.
+
+Two consequences:
+
+- **Warm readings put the MoE at ~88% and `q` at ~11-18%**, which agrees with every other measurement this session
+  (`gu=64.9% / dn=30.1%`, `moe` the dominant block) and means the earlier `q = 35%` was a cold-cache artefact, not a new
+  target. The MoE stays closed.
+- **A parts-table A/B is only valid warm.** The GPU-lane on/off comparison (`q` 0.298 vs 0.327, wall 0.782 vs 1.061)
+  crossed a cold run: the OFF side was the first process. The trustworthy warm comparison is the bench harness, 855-873 ms
+  against 1172-1189 ms -- 1.34x -- and it already discards nothing, it just runs long enough to be warm.
+
+This is the session's fourth instrument trap and the cheapest to avoid: **discard the first process, or warm the file
+first, before reading any per-part share**.
