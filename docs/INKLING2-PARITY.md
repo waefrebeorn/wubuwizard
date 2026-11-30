@@ -2840,3 +2840,39 @@ So the host half works; what remains is data and measurement, not plumbing:
   2. run with IN2_GPU_F16=1 against the 1170 ms / 3-token median, parity digits unmoved
   3. and separately under the 8-thread MoE split, since the dispatch is documented single-thread-only (shared activation
      scratch) -- a GPU win at 1 thread does not imply a win at 8
+## f16 GPU lane: exported, ported, MEASURED -- and it does not accelerate this model
+
+Full export and both measurements are in. The honest result is a null one, and it is worth recording precisely because
+the plumbing all works:
+
+    export:  656 tensors, 3.0 GB, 88 expert tensors skipped by design, 0 failures -> /home/wubu/f16cache
+    scan:    "F16: scanned 656 tensors from /home/wubu/f16cache" (POSIX walk, engine-side)
+
+    8 threads:  baseline 1163 ms median (spread 63)   GPU lane 1185 ms (spread 35)   -> no gain, inside spread
+    1 thread :  baseline 2627 ms median (spread 29)   GPU lane 2664 ms (spread 163)  -> no gain, worse median
+    F16 hits :  0 in both runs
+
+Zero hits is the decisive datum. The lane was reached (the scan ran, and a failed dlopen would have printed "DLL export
+... not found" -- it did not), but no call was ever served by it. The dispatch is documented as declining inside an
+OpenMP region because its activation scratch is shared, which explains the 8-thread case exactly; the 1-thread case
+produced no hits either, so there is a second gate that has not been identified yet.
+
+What this does NOT say: it does not say the GPU is useless for this engine. It says this lane, keyed on materialised f16
+sidecars of a fully quantised model, serves nothing here. The model carries no F16 tensors (type histogram has 0 of type 1;
+it is IQ2_XXS/IQ4_XS/Q8_0 throughout), so an f16-weight lane has almost nothing to hold resident, and the per-tensor
+sidecar→CUDA path cannot help a workload whose hot kernels are quantised matvecs.
+
+The next honest step for GPU acceleration of THIS engine is therefore not more work on the f16 lane. It is a quantised
+kernel lane -- upload the IQ2_XXS/IQ4_XS blocks to the card and run the existing CUDA quant matvecs
+(wubu_cuda_quant.cu, which now compiles) against them. The f16 lane remains correct and available for f16 models.
+
+Recorded rather than dressed up: two measurements, both null, with the reason (zero served calls) and the identified
+gate (OpenMP region) plus the unidentified second gate.
+
+## Standing state after this stretch
+
+    engine parity            4.793 / 5.500 / 5.062 e-06, argmax MATCH x3
+    engine throughput        1163 ms median, 3 tokens, 8 threads
+    bench                    561 C + 25 CUDA objects, links, runs, 0 undefined, 0 duplicate symbols
+    CUDA                    13.5.37 system-wide, sm_120 native, 10.8 TFLOP/s FP32 measured
+    f16 lane                 exported (656 tensors), ported to Linux, measured, NOT accelerating this model
