@@ -3,6 +3,7 @@
 // All vec_dot types self-hosted — no libggml-cpu.so dependency.
 
 #include <stdint.h>
+#include "wubu_f16_bits.h"
 #include <string.h>
 #include <math.h>
 #include <assert.h>
@@ -19,14 +20,9 @@
 #define QK_K 256
 #define K_SCALE_SIZE 12
 
-static float fp16_to_fp32(uint16_t v) {
-    int sign = (v >> 15) & 1;
-    int exp  = (v >> 10) & 0x1F;
-    int mant =  v        & 0x3FF;
-    if (exp == 0) return ldexpf((float)mant / 1024.0f, -14) * (sign ? -1.0f : 1.0f);
-    if (exp == 31) return sign ? -INFINITY : INFINITY;
-    return ldexpf(1.0f + (float)mant / 1024.0f, exp - 15) * (sign ? -1.0f : 1.0f);
-}
+/* One owner: include/wubu_f16_bits.h. This body was a hand-rolled copy of the same integer rules; keeping
+ * several copies is how the subnormal handling drifted apart between files in the first place. */
+static float fp16_to_fp32(uint16_t v) { return wubu_f16_to_f32(v); }
 
 #pragma pack(push, 1)
 typedef struct { uint16_t d; uint16_t dmin; uint8_t scales[K_SCALE_SIZE]; uint8_t qs[QK_K/2]; } block_q4_K;

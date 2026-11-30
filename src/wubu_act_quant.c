@@ -14,6 +14,7 @@
  * is where the speedup comes from, not the kernel alone.
  */
 #include "wubu_iq2q8.h"
+#include "wubu_f16_bits.h"
 #include <math.h>
 #include <string.h>
 
@@ -45,29 +46,10 @@ uint16_t in2_f32_to_f16(float f)
     return (uint16_t)(sign | h);
 }
 
+/* One owner: include/wubu_f16_bits.h. This body was a hand-rolled copy of the same integer rules; keeping
+ * several copies is how the subnormal handling drifted apart between files in the first place. */
 float in2_f16_to_f32(uint16_t h)
-{
-    const uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
-    uint32_t expo = (h >> 10) & 0x1Fu;
-    uint32_t mant = h & 0x3FFu;
-    uint32_t out;
-    if (expo == 0) {
-        if (mant == 0) { out = sign; }
-        else {                                                                     /* subnormal */
-            int32_t e = -1;
-            do { mant <<= 1; e++; } while ((mant & 0x400u) == 0);
-            mant &= 0x3FFu;
-            out = sign | ((uint32_t)(127 - 15 - e) << 23) | (mant << 13);
-        }
-    } else if (expo == 0x1F) {
-        out = sign | 0x7F800000u | (mant << 13);
-    } else {
-        out = sign | ((expo - 15u + 127u) << 23) | (mant << 13);
-    }
-    float f;
-    memcpy(&f, &out, 4);
-    return f;
-}
+{ return wubu_f16_to_f32(h); }
 
 /* block_q8_K: 256 elements, scale convention taken from ggml (iscale = -128/maxv, d = 1/iscale) so a positive
  * extreme maps to negative quants and a negative scale; the product is unchanged but the bit pattern matches. */

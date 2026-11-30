@@ -8,6 +8,7 @@
  */
 
 #include "safetensors_reader.h"
+#include "wubu_f16_bits.h"
 #include "wubu_dequant_nf4.h"
 #include <stdlib.h>
 #include <string.h>
@@ -120,18 +121,9 @@ static int st_json_shape(const char **pp, const char *end, int64_t *dims, int ca
 }
 
 /* ---- F16 / BF16 -> F32 (used by st_read_tensor_f32) ---- */
-float st_f16_to_f32(uint16_t v) {
-    int sign = (v >> 15) & 1;
-    int exp  = (v >> 10) & 0x1F;
-    int mant = v & 0x03FF;
-    if (exp == 0) {
-        float s = (sign ? -1.0f : 1.0f);
-        return ldexpf((float)mant / 1024.0f, -14) * s;
-    }
-    if (exp == 31) return sign ? -INFINITY : INFINITY;
-    float s = (sign ? -1.0f : 1.0f);
-    return ldexpf(1.0f + (float)mant / 1024.0f, exp - 15) * s;
-}
+/* One owner: include/wubu_f16_bits.h. This body was a hand-rolled copy of the same integer rules; keeping
+ * several copies is how the subnormal handling drifted apart between files in the first place. */
+float st_f16_to_f32(uint16_t v) { return wubu_f16_to_f32(v); }
 
 float st_bf16_to_f32(uint16_t v) {
     uint32_t bits = (uint32_t)v << 16;   // bf16 is the top 16 bits of f32

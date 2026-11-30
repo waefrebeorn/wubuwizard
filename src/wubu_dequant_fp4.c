@@ -26,28 +26,10 @@ static const int8_t kvalues_fp4[16] = {
 };
 
 /* fp16 -> fp32 without libm (d is a ggml_half in Q2_0 blocks). */
+/* One owner: include/wubu_f16_bits.h. This body was a hand-rolled copy of the same integer rules; keeping
+ * several copies is how the subnormal handling drifted apart between files in the first place. */
 static float f16_to_f32(uint16_t h)
-{
-    const uint32_t sign = (uint32_t)(h & 0x8000u) << 16;
-    uint32_t exp = (h >> 10) & 0x1Fu;
-    uint32_t man = h & 0x3FFu;
-    uint32_t bits;
-    if (exp == 0) {
-        if (man == 0) return 0.0f;
-        /* subnormal: normalise */
-        int e = -1;
-        do { ++e; man <<= 1; } while ((man & 0x400u) == 0);
-        man &= 0x3FFu;
-        bits = sign | ((uint32_t)(127 - 15 - e) << 23) | (man << 13);
-    } else if (exp == 31) {
-        bits = sign | 0x7F800000u | (man << 13);
-    } else {
-        bits = sign | ((exp + 127 - 15) << 23) | (man << 13);
-    }
-    float out;
-    memcpy(&out, &bits, sizeof(out));
-    return out;
-}
+{ return wubu_f16_to_f32(h); }
 
 /* Unsigned E4M3 scale, identical to ggml_ue4m3_to_fp32(). */
 static float ue4m3_to_f32(uint8_t x)

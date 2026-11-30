@@ -15,6 +15,7 @@
  * Ported from ggml's ggml_vec_dot_iq4_xs_q8_K_generic (MIT).
  */
 #include "wubu_vecdot_iq4_xs.h"
+#include "wubu_f16_bits.h"
 #include "gguf_reader.h"
 
 #include <stdint.h>
@@ -30,16 +31,14 @@ float wubu_vec_dot_iq4_xs_q8_K(const void *vx, const void *vy, int n)
 {
     const uint8_t *x = (const uint8_t *)vx;
     const uint8_t *y = (const uint8_t *)vy;
-    const int nb = n / 256;
+    const int nb = n / gguf_block_elems(GGML_TYPE_IQ4_XS);
     float sumf = 0.0f;
 
     for (int ibl = 0; ibl < nb; ++ibl) {
-        const uint8_t *xb = x + (size_t)ibl * 136;
+        const uint8_t *xb = x + (size_t)ibl * gguf_block_bytes(GGML_TYPE_IQ4_XS);
         const uint8_t *yb = y + (size_t)ibl * 292;
 
-        uint16_t d_bits;
-        memcpy(&d_bits, xb, 2);
-        const float d4d8 = gguf_f16_to_f32(d_bits) * *(const float *)yb;
+        const float d4d8 = wubu_f16_to_f32(wubu_f16_from_bytes(xb, 0)) * *(const float *)yb;
 
         uint16_t h;
         memcpy(&h, xb + 2, 2);

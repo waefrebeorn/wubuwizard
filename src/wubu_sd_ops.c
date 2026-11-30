@@ -3,6 +3,7 @@
  * 64x64 latent: 320-1280 channels at 8x8-64x64 spatial is small).
  */
 #include "wubu_sd_ops.h"
+#include "wubu_f16_bits.h"
 #include "gguf_reader.h" /* gguf_f16_to_f32 — MUST be declared (implicit int return truncates) */
 #include <math.h>
 #include <string.h>
@@ -323,15 +324,7 @@ static float *sd_dequant_w(const void *W, int type, int K, int N) {
                 _mm256_storeu_ps(fj + k, hv);
             }
 #endif
-            for (; k < K; k++) {
-                uint32_t h = wj[k];
-                uint32_t u = ((h & 0x8000u) << 16)
-                           | ((((h >> 10) & 0x1Fu) + 112u) << 23)
-                           | ((h & 0x3FFu) << 13);
-                float v;
-                memcpy(&v, &u, 4);
-                fj[k] = v;
-            }
+            for (; k < K; k++) fj[k] = wubu_f16_to_f32((uint16_t)wj[k]);   /* one owner, and it handles subnormals */
         }
         } else if (type == 2) { /* Q4_0: 32-elem blocks, 18 bytes */
         const uint8_t *w = (const uint8_t *)W;

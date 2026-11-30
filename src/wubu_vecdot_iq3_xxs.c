@@ -7,6 +7,7 @@
  * final result carries ggml's 0.25 scale factor.
  */
 #include "wubu_vecdot_iq3_xxs.h"
+#include "wubu_f16_bits.h"
 #include "gguf_reader.h"
 
 #include <stdint.h>
@@ -86,9 +87,7 @@ float wubu_vec_dot_iq3_xxs_q8_K(const void *vx, const void *vy, int n)
         const uint8_t *xb = x + (size_t)i * 98;
         const uint8_t *yb = y + (size_t)i * 292;
 
-        uint16_t d_bits;
-        memcpy(&d_bits, xb, 2);
-        const float dx = gguf_f16_to_f32(d_bits);
+        const float dx = wubu_f16_to_f32(wubu_f16_from_bytes(xb, 0));
         float dy;
         memcpy(&dy, yb, 4);                       /* Q8_K stores d as f32 */
 

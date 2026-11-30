@@ -10,6 +10,7 @@
  */
 
 #include <stdint.h>
+#include "wubu_f16_bits.h"
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
@@ -149,21 +150,8 @@ void quantized_matmul(const float *x,
         for (int64_t j = 0; j < n_cols; j++) {
             float sum = 0.0f;
             for (int64_t k = 0; k < n_rows; k++) {
-                // F16 to F32
-                uint16_t h = w[k + j * stride_elems];
-                uint32_t sign = (h >> 15) & 1;
-                uint32_t exp  = (h >> 10) & 0x1F;
-                uint32_t mant = h & 0x03FF;
-                uint32_t f32;
-                if (exp == 0) {
-                    f32 = (sign << 31) | ((uint32_t)(127 - 15 + 1) << 23) | (mant << 13);
-                } else if (exp == 31) {
-                    f32 = (sign << 31) | (0xFF << 23) | (mant << 13);
-                } else {
-                    f32 = (sign << 31) | ((uint32_t)(127 - 15 + exp) << 23) | (mant << 13);
-                }
-                float val;
-                memcpy(&val, &f32, 4);
+                /* One owner: include/wubu_f16_bits.h (the inline version here mis-handled subnormal F16 weights). */
+                const float val = wubu_f16_to_f32(w[k + j * stride_elems]);
                 sum += x[k] * val;
             }
             y[j] = sum;
@@ -202,16 +190,11 @@ void quantized_matmul(const float *x,
             float sum = 0.0f;
             for (int64_t b = 0; b < n_blocks_per_col; b++) {
                 const uint8_t *blk = wj + b * BLK_BYTES;
-                uint16_t d_bits; memcpy(&d_bits, blk, 2);
-                // F16 to F32
-                uint32_t sign = (d_bits >> 15) & 1;
-                uint32_t exp  = (d_bits >> 10) & 0x1F;
-                uint32_t mant = d_bits & 0x03FF;
-                uint32_t f32;
-                if (exp == 0) f32 = (sign << 31) | ((uint32_t)(127 - 15 + 1) << 23) | (mant << 13);
-                else if (exp == 31) f32 = (sign << 31) | (0xFF << 23) | (mant << 13);
-                else f32 = (sign << 31) | ((uint32_t)(127 - 15 + exp) << 23) | (mant << 13);
-                float d; memcpy(&d, &f32, 4);
+                /* One owner: include/wubu_f16_bits.h. This block used to carry its own copy of the integer rules and
+                 * mishandled every subnormal scale (it wrote mant<<13 with an implicit leading 1 but never normalised,
+                 * so anything below 2^-14 came out wrong); the slot read now states the endianness rather than assuming
+                 * the host's. */
+                const float d = wubu_f16_to_f32(wubu_f16_from_bytes(blk, 0));
                 const int8_t *qs = (const int8_t *)(blk + 2);
                 int64_t remaining = n_rows - b * BLK;
                 if (remaining > BLK) remaining = BLK;

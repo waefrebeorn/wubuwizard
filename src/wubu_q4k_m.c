@@ -8,6 +8,7 @@
  */
 
 #include "wubu_q4k_m.h"
+#include "wubu_f16_bits.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -35,23 +36,9 @@ static inline uint16_t fp32_to_fp16(float f) {
     return (sign << 15) | (exp << 10) | (mant >> 13);
 }
 
-static inline float fp16_to_fp32(uint16_t h) {
-    int sign = (h >> 15) & 1;
-    int exp = (h >> 10) & 0x1F;
-    int mant = h & 0x3FF;
-    if (exp == 0x1F) {  /* inf/nan */
-        return (sign ? -INFINITY : INFINITY);
-    }
-    if (exp == 0) {     /* subnormal */
-        if (mant == 0) return sign ? -0.0f : 0.0f;
-        while ((mant & 0x400) == 0) { mant <<= 1; exp--; }
-        exp++; mant &= ~0x400;
-    }
-    exp = exp - 15 + 127;
-    uint32_t u = (sign << 31) | (exp << 23) | (mant << 13);
-    float f; memcpy(&f, &u, sizeof(f));
-    return f;
-}
+/* One owner: include/wubu_f16_bits.h. This body was a hand-rolled copy of the same integer rules; keeping
+ * several copies is how the subnormal handling drifted apart between files in the first place. */
+static inline float fp16_to_fp32(uint16_t h) { return wubu_f16_to_f32(h); }
 
 /* ---- Q4_K_M Quantization ---- */
 
@@ -193,7 +180,7 @@ float wubu_q4k_bytes_per_elem(wubu_q4k_variant_t variant) {
     switch (variant) {
         case WUBU_Q4K_BASE:
         case WUBU_Q4K_M:
-            return (float)(4 + 12 + 64) / 256.0f;  /* 80 bytes / 256 = 0.3125 bytes/elem */
+            return (float)gguf_block_bytes(GGML_TYPE_Q4_K) / (float)gguf_block_elems(GGML_TYPE_Q4_K);
         default:
             return 4.0f;
     }

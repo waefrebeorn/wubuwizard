@@ -1924,6 +1924,32 @@ int64_t gguf_raw_size(int ggml_type, int64_t n_elems) {
     }
 }
 
+/* Block geometry, exposed so a codec module can ask instead of writing 82 or 210 inline. The BYTES are not restated
+ * here: they come from gguf_raw_size() with n_elems equal to one block, so the type -> bytes table still exists once.
+ * Only elements-per-block is stated, which gguf_raw_size never had to say out loud. */
+int gguf_block_elems(int ggml_type)
+{
+    switch (ggml_type) {
+        case GGML_TYPE_Q8_0:
+        case GGML_TYPE_Q4_0:
+        case GGML_TYPE_IQ4_NL: return 32;
+        case 39: return 32;   /* MXFP4 */
+        case 40: return 64;   /* NVFP4 */
+        case 42: return 64;   /* Q2_0 */
+        case GGML_TYPE_F32:
+        case GGML_TYPE_F16:
+        case 30: return 1;    /* flat types have no block */
+        default: return 256;  /* every QK_K layout */
+    }
+}
+
+int gguf_block_bytes(int ggml_type)
+{
+    const int e = gguf_block_elems(ggml_type);
+    const int64_t n = gguf_raw_size(ggml_type, e);   /* exactly one block */
+    return (n > 0) ? (int) n : 0;
+}
+
 /* Windows read-ahead. The madvise() path below is inside #if defined(__linux__) and has therefore never been compiled
  * on this platform, so before this function existed the engine ran on pure demand paging: a 5.8 MB tensor arriving cold
  * cost 187 ms (31 MB/s) while the same tensor warm cost 147 us (39.5 GB/s), a 1273x spread, and pre-warming the page

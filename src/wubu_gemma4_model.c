@@ -12,6 +12,7 @@
  */
 
 #include "wubu_gemma4.h"
+#include "wubu_f16_bits.h"
 #include "gguf_reader.h"
 #include "wubu_residency.h"
 #include "wubu_gpu.h"
@@ -816,29 +817,8 @@ void g4_batched_qmatmul(const float *x, const g4_qweight_t *w,
                 int64_t n_blocks = (K + 31) / 32;
                 float sum = 0.0f;
                 for (int64_t b = 0; b < n_blocks; b++) {
-                    uint16_t d_bits;
-                    memcpy(&d_bits, col_data + b * 18, 2);
-                    uint32_t sign = (d_bits >> 15) & 1;
-                    uint32_t exp  = (d_bits >> 10) & 0x1F;
-                    uint32_t mant = d_bits & 0x03FF;
-                    uint32_t f32_bits;
-                    if (exp == 0) {
-                        /* subnormal fp16: normalize (mant<<shift until bit 10),
-                         * drop implicit 1, exponent 113-shift. The old code
-                         * assumed bit 10 set -> wrong scale for mant < 512. */
-                        if (mant == 0) f32_bits = sign << 31;
-                        else {
-                            int shift = __builtin_clz(mant) - 21;
-                            uint32_t m = ((uint32_t)mant << shift) & 0x3FFu;
-                            f32_bits = (sign << 31) | ((113u - (uint32_t)shift) << 23) | (m << 13);
-                        }
-                    }
-                    else if (exp == 31)
-                        f32_bits = (sign << 31) | (0xFF << 23) | (mant << 13);
-                    else
-                        f32_bits = (sign << 31) | ((uint32_t)(127 - 15 + exp) << 23) | (mant << 13);
-                    float d;
-                    memcpy(&d, &f32_bits, 4);
+                    /* One owner: include/wubu_f16_bits.h -- this was the same conversion written out again, correctly. */
+                    const float d = wubu_f16_to_f32(wubu_f16_from_bytes(col_data + b * 18, 0));
                     const uint8_t *qs = col_data + b * 18 + 2;
                     int64_t base = b * 32;
                     for (int j = 0; j < 32 && base + j < K; j++) {

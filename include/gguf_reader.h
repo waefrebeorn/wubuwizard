@@ -99,6 +99,8 @@ int gguf_kv_get_str(gguf_ctx *ctx, const char *key, char *out, size_t out_cap);
 
 // Calculate raw (quantized) byte size for a tensor type/element count
 int64_t gguf_raw_size(int ggml_type, int64_t n_elems);
+int gguf_block_elems(int ggml_type);   /* elements per block, 1 for flat types */
+int gguf_block_bytes(int ggml_type);   /* bytes per block, from gguf_raw_size itself */
 
 // Dequantize raw quantized bytes to f32
 void gguf_dequantize(const uint8_t *data, int ggml_type, int64_t n_elems, float *output);
