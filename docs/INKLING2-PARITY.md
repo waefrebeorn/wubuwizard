@@ -3020,6 +3020,10 @@ bandwidth advantage measured in tools/f16_vs_quant_bench is real but only reacha
 f16 directly throughout -- and this engine's hot path is dequantise-then-dot, where the decode it would remove is
 exactly what keeps parity.
 
+> **SUPERSEDED -- see "The definitive f16 result" at the end of this file.** This section's 8.8% figure described a
+> lane with partial coverage that was also copying 3 GB with malloc+fread, and its traffic explanation was later
+> retracted and then re-established at 5.03x with full coverage. Kept because the sequence of errors is the lesson.
+
 ## The CPU f16 path: it serves the slices, and still loses -- the arithmetic says why
 
 The GPU lane refused 2218 of 3233 calls on elem_off != 0 (sliced views). A slice is a contiguous element range, which
@@ -3116,6 +3120,10 @@ coverage shows a real gain is an open, measurable question -- and the decode sha
 The general lesson, recorded because it cost a wrong published claim: when a kernel measures 4.6x faster and the
 end-to-end result is slower, the difference is not the format. Instrument the delivery path before writing a
 narrative about bandwidth.
+
+> **SUPERSEDED -- see "The definitive f16 result" at the end of this file.** The "break-even" readings here came from a
+> lane serving NOTHING: mmap with a non-page-aligned offset returned EINVAL for every tensor. Full coverage measures
+> 5.03x slower.
 
 ## Full coverage built: still break-even, and the limiter moved
 
