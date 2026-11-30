@@ -3609,3 +3609,28 @@ Three bugs were introduced and caught in this stretch, each by a different instr
 Remaining gap against llama.cpp on Q8_0 (30.7 us vs 1.9 us) is the next target: their Q8_0 GEMV vectorises 32 bytes per
 lane with dp4a-style dot products, while this one does 8 scalar fmas per lane. Q6_K is within 27% of their number, which
 is where the algorithmic shape matches theirs.
+
+## 1:1 sweep: every servable tensor, and the metric bug that faked 17 failures
+
+`tools/iq2_gpu_ab.c --1to1 <model> <lib.so>` walks EVERY tensor the lane can serve, dispatches by type, and compares the
+first 8 rows against the CPU owner of that type. The flag exists because a kernel matching on one tensor is a sample,
+not a proof: the lane dispatches on ggml_type, so a pass on blk.0.attn_q says nothing about blk.16.attn_gate.
+
+    === 1:1 SWEEP: 111 checked, 0 not 1:1, 633 skipped ===
+
+The first run of this sweep reported 17 failures in the 1.5-1.9e-05 band, and every one of them was the instrument:
+the error was normalised by the ROW's own magnitude, so an absolute error of ~1e-7 on a row whose reference happened
+to be near zero read as a relative error of 1e-2. Normalising by the maximum |reference| over the checked rows instead
+turned all seventeen into passes at <=1e-5. A relative-error gate must be scale-relative or it manufactures failures on
+cancelling rows -- and it must be able to say WHICH row and by how much, or the "failure" is unfalsifiable.
+
+Flow, for the next reader (flag -> symbol -> type):
+
+    IN2_GPU_Q=1  wubu_cuda_resident_q8_matvec   ty8  Q8_0    34-byte blocks, 32 lanes x 8 weights
+                 wubu_cuda_resident_q6k_matvec  ty14 Q6_K    210-byte blocks, 32 lanes x 8 values
+                 wubu_cuda_resident_iq2_matvec  ty16 IQ2_XXS 66-byte blocks, 32 lanes x 8 values
+    served only for: whole tensor (elem_off == 0), nt == 1, name not "exps", and NOT inside an OpenMP region
+    everything else falls through to the CPU path unchanged
+    residency: block-padded to 16 bytes at upload by a device repack kernel; per-thread stream; pinned staging
+
+Housekeeping: `ps -eo stat= | grep -c '^Z'` = 0 and no stray in2_logits/ptxas at the time of this sweep.

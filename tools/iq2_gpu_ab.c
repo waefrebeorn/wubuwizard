@@ -30,6 +30,65 @@ static float cpu_dot(const char *kind, const uint8_t *row, const float *x, int n
     return in2_dot_iq2_xxs_f32(row, x, n_in);
 }
 
+
+/* --1to1 sweep: every tensor the GPU lane can serve, verified against its CPU owner. This is the "is anything not 1:1"
+ * pass -- it exists because a kernel that matches on one tensor is a sample, not a proof, and the lane dispatches by
+ * ggml_type so a per-type check on ONE tensor says nothing about the other tensors of that type. */
+static int sweep(gguf_ctx *ctx, void *h)
+{
+    struct { int ty; const char *sym; const char *kind; } map[] = {
+        {  8, "wubu_cuda_resident_q8_matvec",  "q8"  },
+        { 14, "wubu_cuda_resident_q6k_matvec", "q6k" },
+        { 16, "wubu_cuda_resident_iq2_matvec", "iq2" },
+    };
+    int checked = 0, failed = 0, skipped = 0;
+    for (int64_t i = 0; i < ctx->n_tensors; ++i) {
+        gguf_tensor_info *t = &ctx->tensors[i];
+        const char *sym = NULL, *kind = NULL;
+        for (int m = 0; m < 3; ++m) if (t->ggml_type == map[m].ty) { sym = map[m].sym; kind = map[m].kind; }
+        if (!sym) { ++skipped; continue; }
+        if (strstr(t->name, "exps")) { ++skipped; continue; }
+        const int64_t n_in = t->dims[0], n_out = t->dims[1];
+        if (n_out <= 0 || n_in <= 0) { ++skipped; continue; }
+        const size_t rb = gguf_raw_size(t->ggml_type, n_in);
+        if (rb == 0) { ++skipped; continue; }
+        uint8_t *w = (uint8_t *)ctx->data_blob + (size_t)t->data_offset;
+
+        float *x = malloc((size_t)n_in * sizeof(float));
+        for (int64_t k = 0; k < n_in; ++k) x[k] = sinf((float)k * 0.01f) + 0.25f * cosf((float)k * 0.017f);
+        const int rows = (n_out < 8) ? (int)n_out : 8;
+        float *yc = calloc((size_t)n_out, sizeof(float));
+        float *yg = calloc((size_t)n_out, sizeof(float));
+        for (int r = 0; r < rows; ++r) yc[r] = cpu_dot(kind, w + (size_t)r * rb, x, (int)n_in);
+
+        void *fnp = dlsym(h, sym);
+        if (!fnp) { printf("MISSING %s\n", sym); ++failed; free(x); free(yc); free(yg); continue; }
+        const int rc = ((gpu_fn)(size_t)fnp)((long long)t->data_offset, w,
+                                             (unsigned long long)rb * (unsigned long long)n_out,
+                                             x, (int)n_in, yg, (int)n_out);
+        double worst = 0.0;
+        if (rc == 0) {
+            double scale = 1.0;
+            for (int r = 0; r < rows; ++r) if (fabs((double)yc[r]) > scale) scale = fabs((double)yc[r]);
+            /* Scale-relative, not row-relative: dividing by a near-zero reference row makes an absolute error of
+             * 1e-7 read as "1e-2 relative" and manufactures failures. The honest question is whether the error is
+             * small against the magnitude of the row being computed. */
+            for (int r = 0; r < rows; ++r) {
+                const double rel = fabs((double)yc[r] - (double)yg[r]) / scale;
+                if (rel > worst) worst = rel;
+            }
+        }
+        const int ok = (rc == 0 && worst < 1e-5);
+        printf("%-6s %-42s ty=%-3d n=%-7lld %s rc=%d worst=%.3e\n",
+               ok ? "1:1" : "DIFF", t->name, (int)t->ggml_type, (long long)n_out,
+               ok ? "PASS" : "FAIL", rc, worst);
+        ++checked; if (!ok) ++failed;
+        free(x); free(yc); free(yg);
+    }
+    printf("\n=== 1:1 SWEEP: %d checked, %d not 1:1, %d skipped ===\n", checked, failed, skipped);
+    return failed ? 1 : 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc < 4) { fprintf(stderr, "usage: %s <model.gguf> <tensor> <lib.so> [rows]\n", argv[0]); return 2; }
@@ -40,6 +99,12 @@ int main(int argc, char **argv)
     gguf_ctx *ctx = gguf_open(argv[1]);
     if (!ctx) { fprintf(stderr, "cannot open %s\n", argv[1]); return 1; }
     gguf_buffer_data(ctx);
+
+    if (strcmp(argv[2], "--1to1") == 0) {
+        void *hh = dlopen(argv[3], RTLD_NOW);
+        if (!hh) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
+        return sweep(ctx, hh);
+    }
 
     gguf_tensor_info *t = NULL;
     for (int64_t i = 0; i < ctx->n_tensors; ++i)

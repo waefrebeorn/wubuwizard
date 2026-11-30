@@ -39,6 +39,8 @@ static unsigned long long g_iq_use[IQ2_SLOTS];
 static unsigned long long g_iq_clock = 0;
 static std::mutex g_iq_lock;   /* residency table is shared; the CUDA work itself is per-thread */
 static int g_iq_n = 0;
+static long long g_iq_up = 0, g_iq_hit = 0;
+static void iq2_stats(void){ if (getenv("IN2_IQ_STATS")) fprintf(stderr, "IQSTAT slots=%d uploads=%lld hits=%lld\n", g_iq_n, g_iq_up, g_iq_hit); }
 static int g_iq_tables = 0;
 
 static void iq2_tables_init(void)
@@ -84,7 +86,7 @@ static int iq2_slot_get_locked(int64_t ident, const void *h, size_t bytes, size_
     const size_t rows = bytes / row_bytes;
     for (int i = 0; i < g_iq_n; ++i) {
         if (g_iq_id[i] == ident && g_iq_b[i] == bytes && g_iq_stride[i] == stride &&
-            g_iq_bstride[i] == bstride) { g_iq_use[i] = ++g_iq_clock; return i; }
+            g_iq_bstride[i] == bstride) { g_iq_use[i] = ++g_iq_clock; ++g_iq_hit; return i; }
     }
     int slot;
     if (g_iq_n < IQ2_SLOTS) slot = g_iq_n++;
@@ -93,6 +95,7 @@ static int iq2_slot_get_locked(int64_t ident, const void *h, size_t bytes, size_
         for (int i = 1; i < g_iq_n; ++i) if (g_iq_use[i] < g_iq_use[slot]) slot = i;
         if (g_iq_d[slot]) { cudaFree(g_iq_d[slot]); g_iq_d[slot] = NULL; }
     }
+    if (!g_iq_up++) atexit(iq2_stats);
     if (cudaMalloc(&g_iq_d[slot], stride * rows) != cudaSuccess) { g_iq_d[slot] = NULL; return -1; }
     {
         void *raw = NULL;
