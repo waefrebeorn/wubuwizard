@@ -4434,3 +4434,29 @@ the whole.
 
 Note on the earlier sliding-window detail, which explains why the dot count is smaller than it first looks: the visible
 window is 8 full layers x 1024 keys plus 152 sliding layers x EXT(64), so ~17.9 k keys per token rather than 160 x 1024.
+
+## The attention head loop is ~0.25 ms per token, so the region's 1.6 s is somewhere else
+
+Instrumented the three parts the head loop actually has (key loop = gather + dot + bias, softmax, accumulate), gated by
+`IN2_ATTN_PARTS` and reported at exit:
+
+    ATTNPARTS logits=0.001s (49%) softmax=0.000s (18%) accum=0.000s (33%) total=0.001s
+
+That total is over FOUR tokens, i.e. ~0.25 ms per token for the entire per-head attention arithmetic. Two conclusions, both
+uncomfortable and both worth writing down:
+
+1. The head loop was never the cost. Parallelising it (earlier this session) and vectorising its dot (also earlier) were
+   both aimed at ~0.25 ms of work in a ~280 ms token. The +73 ms that the parallel version showed was almost certainly the
+   per-thread `calloc` of `attn_nt * attn_L` floats on every layer visit, not fork overhead as I concluded then -- 160
+   visits x 8 threads x 1025 floats per token is real allocation traffic.
+2. The `REGION 3-attn-core = 1.601 s (71%)` figure does not mean "the attention arithmetic". The region spans everything
+   between its two ticks, and the pieces that are plausibly expensive are the per-visit materialisations it contains:
+   `in2_tensor_to_f32(ctx, &L->wrel / &L->rel_clip / &L->rel_bias / &L->sink, NULL)` run once per layer visit, i.e. 160
+   dequantisations per token of tensors that do not change between tokens.
+
+So the next probe is not another loop: it is timing the candidate calls inside the region one at a time -- starting with
+those four materialisations, which are pure repeated work if nothing invalidates them between visits. That is also the
+kind of win the dense lane already proved: hoist or cache what is recomputed per visit.
+
+The instrumentation stays in the tree (`IN2_ATTN_PARTS`), because the next session should be able to re-measure rather
+than trust this number, and it costs nothing when the env is unset.

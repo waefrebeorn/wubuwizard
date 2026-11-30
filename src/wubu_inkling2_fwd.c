@@ -907,6 +907,19 @@ static float in2_dot_f32_avx2(const float *a, const float *b, int n);   /* one o
  * double-count (a matvec inside in2_moe is counted once, under moe). IN2_PHASE=1 prints at exit. */
 static double g_ph[6];
 static double g_ph_ty[64];
+
+/* Attention-core breakdown. The region total said 71% but not WHICH part, and vectorising the dot (the obvious suspect)
+ * changed nothing -- so measure the three pieces the head loop actually has. */
+static double g_ap[3];          /* 0 = key loop (gather + dot + bias), 1 = softmax, 2 = accumulate */
+static int    g_ap_on = -1, g_ap_armed;
+static void in2_ap_report(void)
+{
+    const double tot = g_ap[0] + g_ap[1] + g_ap[2];
+    if (tot <= 0.0) return;
+    fprintf(stderr, "ATTNPARTS logits=%.3fs (%.0f%%) softmax=%.3fs (%.0f%%) accum=%.3fs (%.0f%%) total=%.3fs\n",
+            g_ap[0], 100.0 * g_ap[0] / tot, g_ap[1], 100.0 * g_ap[1] / tot,
+            g_ap[2], 100.0 * g_ap[2] / tot, tot);
+}
 static long long g_ph_qcalls;   /* wall per ggml_type on the master thread, so GPU work targets the right type */
 /* ---- per-region profile ---------------------------------------------------------------------------------------
  * The engine already has numbered step checkpoints inside the layer (step1..step8). Rather than invent a second set of
@@ -3023,12 +3036,18 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
     float *alpha = (float *)calloc((size_t)n_tok + (size_t)pos0 + 1u, sizeof(float));
     float *logits = (float *)calloc((size_t)n_tok + (size_t)pos0 + 1u, sizeof(float));
     if (attn_out && alpha && logits && rc == WUBU_INKLING2_OK) {
+        if (g_ap_on < 0) {
+            g_ap_on = getenv("IN2_ATTN_PARTS") ? 1 : 0;
+            if (g_ap_on && !g_ap_armed) { g_ap_armed = 1; atexit(in2_ap_report); }
+        }
         for (int t = 0; t < n_tok; ++t) {
             const int kvh_stride = NH / NKV;
             /* bias table from the already-clipped per-token relative vector */
             in2_rel_bias_table(rs_all + (size_t)t * NH * DREL, P, NH, DREL, EXT, bias);
             IN2_NAST("bias", bias, (int64_t)NH * EXT);
             for (int hh = 0; hh < NH; ++hh) {
+                double _a0 = 0.0, _a1 = 0.0;
+                if (g_ap_on) _a0 = omp_get_wtime();
                 const int kvh = hh / kvh_stride;
                 /* Positions are addressed globally so the same loop serves a full recompute (pos0 = 0, every key
                  * local) and an incremental step (pos0 = already-cached prefix, keys read from the cache). With no
@@ -3057,7 +3076,9 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
                     logits[n_key] = in2_attn_dot(qa, kb, HD) * (1.0f / sqrtf((float)HD)) + bias[hh * EXT + dist];
                     ++n_key;
                 }
+                if (g_ap_on) { _a1 = omp_get_wtime(); g_ap[0] += _a1 - _a0; _a0 = _a1; }
                 in2_softmax_sink(logits, n_key, sink[(size_t)t * NH + hh], alpha);
+                if (g_ap_on) { _a1 = omp_get_wtime(); g_ap[1] += _a1 - _a0; _a0 = _a1; }
                 /* Layer index in the tag this time: a scan that prints only failures cannot say where the first
                  * one is, which is exactly how the previous NANSTEP line got misread as layer 0. */
                 if (getenv("IN2_ATTNTRACE")) {
@@ -3080,6 +3101,7 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
                     }
                     in2_attn_accum(o, vb, a, HD);
                 }
+                if (g_ap_on) g_ap[2] += omp_get_wtime() - _a0;
             }
         }
         if (getenv("IN2_ATTNTRACE")) {
