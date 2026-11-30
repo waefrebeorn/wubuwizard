@@ -4508,3 +4508,32 @@ Two rules this adds: **a profiler whose totals exceed the wall clock is broken, 
 before acting on a share; and **a counter shared by threads must be thread-local or atomic, or every number derived from
 it is fiction**. This is the third instrument failure of the session (after the silent hook and the unindexed self-check),
 and the only one that invalidated a whole line of work.
+
+## Where the profile stands now, and why the MoE is not worth another kernel
+
+Two profilers exist and both have to be read for what they are:
+
+- `IN2_REGION` (now thread-safe) reports wall spans between ticks. Checked against the denominator it is coherent:
+  0.957 s over 4 tokens = 239 ms/token against a ~280 ms/token wall.
+- `IN2_PARTS` reports per-part expert time, summed across threads. At 8 threads it gives
+  `region=2.952 s, gu=13.732 s, act=1.036 s, dn=6.374 s` and the share line `gu=64.9% act=4.9% dn=30.1%` of 21.1 s of
+  expert work -- and 21.1 / 8 threads = 2.6 s, which matches `region` x threads, so the two agree once the summation is
+  accounted for.
+
+The shares match the MAC ratio between the two expert projections (2304x2304 gate_up against 1152x2304 down = 2:1) to
+within a percent. That is the signature of a uniformly compute-bound part: nothing hides in it, and no rearrangement of
+working set, threading or submission will move it -- only FLOPs/s will.
+
+Which is why the MoE is closed, on measurements rather than fatigue:
+
+    CPU, 8 threads, AVX2 dot (dot_row_q2_0 has an _avx2 path; iq2s dot is AVX2)      the shipped path
+    GPU per-call                                                                    -20%  (one device vs 8 cores)
+    GPU batched                                                                     -8.6%
+    4/6/8/10/16/24 threads                                                          8 is the peak, a cliff either side
+
+Every alternative has been measured and lost. The remaining lever for this part is a better formulation of the arithmetic
+itself (a wider SIMD width the CPU does not have, or lower precision), not a better way to schedule it.
+
+Note for whoever profiles this engine next: `IN2_PARTS` at `IN2_THREADS=1` reports all zeros, because at one thread the
+expert lane is never entered. Run it at 8 and divide by threads, and never divide a thread-summed number by wall time --
+that mistake is what produced the phantom `attn-core 71%` this session chased for hours.
