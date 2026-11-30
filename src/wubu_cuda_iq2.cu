@@ -202,6 +202,22 @@ static int stage_in(const float *x, int K)
 }
 
 /* Byte staging: Q8_0 activation blocks are 34 bytes each, so treating them as floats is a coincidence, not a contract. */
+/* Stage n activation rows into one contiguous pinned block. Each row is copied from ITS OWN pointer: callers do not
+ * promise the rows are contiguous, and the expert path passes the SAME activation for every expert of a token. */
+static int stage_rows(const float *const *xs, int n, int K)
+{
+    const size_t row = (size_t)K * sizeof(float);
+    const size_t need = row * (size_t)n;
+    if (h_abp_cap < need) {
+        void *nb = NULL;
+        if (cudaHostAlloc(&nb, need, cudaHostAllocDefault) != cudaSuccess) return -1;
+        if (h_abp) cudaFreeHost(h_abp);
+        h_abp = nb; h_abp_cap = need;
+    }
+    for (int i = 0; i < n; ++i) memcpy((char *)h_abp + (size_t)i * row, xs[i], row);
+    return 0;
+}
+
 static int stage_in_bytes(const void *src, size_t nbytes)
 {
     if (h_abp_cap < nbytes) {
@@ -757,7 +773,11 @@ extern "C" int wubu_cuda_resident_q2_multi(int n, const long long *ids, const vo
     }
     if (stage_out_buf((int)(n * n_out)) != 0) return -10;
     if (!t_stream && cudaStreamCreateWithFlags(&t_stream, cudaStreamNonBlocking) != cudaSuccess) return -8;
-    if (stage_in_bytes(xs[0], abytes) != 0) return -8;   /* xs[] are n contiguous K-float rows in the caller's buffer */
+    /* Was: stage_in_bytes(xs[0], abytes), which trusted the caller to have n CONTIGUOUS rows. The engine passes one
+     * activation for all n experts of a token, so experts 1..n-1 read whatever followed xs[0] in memory -- the NaN this
+     * entry produced in the engine while passing its own distinct-activation probe. Multi-token probes never caught it
+     * because they happened to satisfy the assumption. */
+    if (stage_rows(xs, n, K) != 0) return -8;
     if (cudaMemcpyAsync(q_ax, h_abp, abytes, cudaMemcpyHostToDevice, t_stream) != cudaSuccess) return -8;
     const int warps = 8;
     for (int i = 0; i < n; ++i) {

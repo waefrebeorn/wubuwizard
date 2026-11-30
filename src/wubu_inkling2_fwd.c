@@ -3873,6 +3873,15 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
              * ruled out. Also ruled out: the shared-staging race (q_ax/q_oy/h_abp are __thread now, still NaN). What
              * is left is specific to how this lane builds its slab list, and it is not worth guessing at: the entry
              * stays unused until the engine-side difference is found by measurement, not by plausibility. */
+            /* The NaN this entry produced is now understood at the kernel end: wubu_cuda_resident_q2_multi staged
+             * abytes from xs[0] and trusted n contiguous rows. That is satisfied here (xs42[k] = act + k*DFF), so the
+             * NaN had a different origin and the entry is enabled again to find out by measurement rather than keep a
+             * disabled path with an unresolved story next to it. */
+            /* Measured with the kernel's staging bug fixed and the ty42 gate in place: the batch still ends in NaN, and
+             * IN2_GPU_MOE_DBG showed its own output rows are FINITE (nan_gpu=0 over 8 experts x 8 rows), so the entry
+             * returns good values and the NaN enters where they are consumed. With the gate the speed advantage also
+             * disappeared (1640 vs 1652 ms at 8 tokens), so there is nothing to ship until the consumer is understood.
+             * Stays off; the diagnosis is in INKLING2-PARITY.md rather than in a guess. */
             const int q2b = 0; (void)ty_dn;
 #ifdef _OPENMP
             #pragma omp parallel for num_threads(in2_threads()) schedule(dynamic) reduction(|:bad)

@@ -4207,3 +4207,32 @@ each token routes to different experts, so "read the weight once for nt tokens" 
 is the batched entry (one upload, n experts in one launch), whose arithmetic is already proven standalone by `--multi`
 (1.688e-07 at n=1, 1.688e-07/1.207e-06/2.110e-07 at n=3) and whose engine wiring is what produced NaN. That wiring, not
 another kernel, is the work.
+
+## The batched expert entry: a real kernel bug found, the engine NaN narrowed but not closed
+
+The multi entry was "arithmetically proven" by `--multi` (1.688e-07 at n=1, 1.207e-06 and 2.110e-07 at n=3) and still
+produced NaN in the engine. The reason the proof did not transfer is now known, and it is a lesson about probes:
+
+    --multi, DISTINCT activations (what the probe always did)   k=0 MATCH, k=1 MATCH, k=2 MATCH
+    --multi, SAME activation for all k (the engine pattern)     k=0 MATCH, k=1 BAD 9.0, k=2 BAD 11.1
+
+`wubu_cuda_resident_q2_multi` did `stage_in_bytes(xs[0], n * K * 4)` and trusted the caller to have n CONTIGUOUS rows.
+The probe happened to satisfy that; a caller passing one activation repeatedly does not, and every expert after the first
+read whatever followed the first in memory. Fixed properly with `stage_rows()`, which copies each row from its own
+pointer. The same-activation case now returns `1.688e-07 MATCH` for all eight experts, identical error across k as it
+should be when only the weights differ.
+
+That fix is real and stays. It did NOT close the engine NaN:
+
+    engine, IN2_GPU_MOE=1 (kernel fixed)      parity NaN, argmax eng=0        MISMATCH
+    engine, + ty_dn == 42 gate                parity NaN                      MISMATCH
+    IN2_GPU_MOE_DBG (batch self-check)        nan_gpu=0  nan_cpu=0            <- the entry returns FINITE values
+
+So the batch hands back good numbers and the NaN appears where its results are consumed, or in expert selection. The
+ty42 gate was also tested because 7 expert-down tensors are type 40, not 42 -- applying a Q2_0 stride to a ty40 slab is a
+real hazard -- and with the gate the speed advantage vanished (1640 vs 1652 ms at 8 tokens), compared with 1518 ms in the
+ungated run that produced NaN.
+
+Net for this step: one genuine kernel defect found and fixed under a probe that now covers the production call pattern,
+one hypothesis (ty40 stride) tested and eliminated, one misleading self-check discarded (it compared row 0 against every
+row), and the entry left off. The open question is precise: which consumer of eo turns finite expert outputs into NaN.

@@ -171,7 +171,11 @@ int main(int argc, char **argv)
         float *yg = calloc((size_t)n * (size_t)n_out, sizeof(float));
         for (int k = 0; k < n; ++k) {
             ids[k] = 1; ws[k] = w; wb[k] = (unsigned long long)rb * (unsigned long long)n_out;
-            xs[k] = acts + (size_t)k * n_in; ys[k] = yg + (size_t)k * n_out;
+            /* The engine passes the SAME activation for every expert of one token, while this probe has always used
+             * distinct ones. If the kernel keys its upload on xs[0], only the distinct-activation case would work --
+             * and that alone would explain the NaN in the engine. MULTI_SAME=1 exercises the engine's pattern. */
+            xs[k] = getenv("MULTI_SAME") ? acts : (acts + (size_t)k * n_in);
+            ys[k] = yg + (size_t)k * n_out;
         }
         const int rc = fn(n, ids, ws, wb, xs, (int)n_in, ys, (int)n_out);
         printf("multi rc=%d\n", rc);
