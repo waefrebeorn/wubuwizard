@@ -896,9 +896,49 @@ static int in2_kernels_enabled(void)
 
 static float in2_dot_f32_avx2(const float *a, const float *b, int n);   /* one owner, defined below */
 
+/* ---- IN2_PHASE: where the wall clock actually goes ------------------------------------------------------------
+ * The engine runs at 28% parallel efficiency (2.24x on 8 threads) and CPU time says 0.97 s of the 2.65 s of work is
+ * serial. To locate it without a profiler, accumulate wall time per phase with scope-cleanup so nesting cannot
+ * double-count (a matvec inside in2_moe is counted once, under moe). IN2_PHASE=1 prints at exit. */
+static double g_ph[4];
+static int g_ph_on = -1;
+static __thread int g_ph_depth;
+
+typedef struct { double t0; int idx; } in2_ph_scope;
+
+static void in2_ph_finish(in2_ph_scope *s)
+{
+    if (g_ph_on != 1 || s->t0 <= 0.0) return;
+    if (--g_ph_depth == 0) g_ph[s->idx] += omp_get_wtime() - s->t0;
+}
+
+static void in2_ph_dump(void)
+{
+    if (g_ph_on != 1) return;
+    const double tot = g_ph[0] + g_ph[1] + g_ph[2] + g_ph[3];
+    fprintf(stderr, "PHASE moe=%.3f matvec_mt=%.3f matvec_impl=%.3f other=%.3f   (sum %.3f s)\n",
+            g_ph[1], g_ph[0], g_ph[2], g_ph[3], tot);
+}
+
+static in2_ph_scope in2_ph_enter(int idx)
+{
+    in2_ph_scope s; s.idx = idx; s.t0 = 0.0;
+    if (g_ph_on < 0) {
+        g_ph_on = getenv("IN2_PHASE") != NULL;
+        if (g_ph_on) atexit(in2_ph_dump);
+    }
+    if (g_ph_on != 1) return s;
+    if (g_ph_depth == 0) s.t0 = omp_get_wtime();
+    g_ph_depth++;
+    return s;
+}
+
+#define IN2_PH_SCOPE(var, idx) in2_ph_scope var __attribute__((cleanup(in2_ph_finish))) = in2_ph_enter(idx)
+
 int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
                      const float *x, int n_out, int n_in, float *y)
 {
+    IN2_PH_SCOPE(_ph, 2);
     if (getenv("IN2_TYSEEN") && t && t->info) {
         static int seen[256];
         int ty = (int)t->info->ggml_type;
@@ -2906,6 +2946,7 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
 int in2_matvec_quant_mt(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
                         const float *x, int n_out, int n_in, float *y)
 {
+    IN2_PH_SCOPE(_ph, 0);
     if (in2_try_f16(t, elem_off, x, n_out, n_in, y)) return WUBU_INKLING2_OK;
     int nt = 0;
 #ifdef _OPENMP
@@ -3266,6 +3307,7 @@ static const unsigned char *in2_expert_slab(gguf_ctx *ctx, const wubu_in2_tensor
 int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
             int il, const float *x, int n_tok, float *out)
 {
+    IN2_PH_SCOPE(_ph, 1);
     if (getenv("IN2_MOE_NTOK")) fprintf(stderr, "MOENT il=%d n_tok=%d%c", il, n_tok, 10);
     const wubu_in2_layer_t *L = &m->layer[il];
     const int d = cfg->d_model, NE = cfg->n_expert, TOPK = cfg->n_expert_used, DFF = cfg->d_ff_expert;

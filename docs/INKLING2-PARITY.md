@@ -3291,3 +3291,46 @@ rather than the head.
 Next instrument, stated so it is not re-derived: accumulate omp_get_wtime() around the layer matvec regions and inside
 in2_moe, print at exit under IN2_PHASE, and compare their sum with total wall -- the remainder is the serial 0.97 s,
 localised by phase instead of inferred from Amdahl.
+
+## IN2_PHASE, its first reading, and why it needs a master-only variant
+
+The instrument is in: in2_ph_scope with cleanup-based nesting (a matvec inside in2_moe counts once, under moe), dumped
+at exit under IN2_PHASE. First run, 8 threads, 3 tokens:
+
+    PHASE moe=0.000 matvec_mt=0.000 matvec_impl=2.082 other=0.000   (sum 2.082 s)
+    wall=1.18 user=3.32
+
+Read honestly, this says two things and hides a third. It says in2_matvec_quant_impl accounts for 2.082 s against 3.32 s
+of user time -- 63% of all CPU burned is inside the matvec implementation -- and that in2_moe is not on this path at all
+(0.000), so the MoE entry point is not where the layer work happens for this model. What it also shows is its own
+defect: the sum (2.082 s) EXCEEDS the wall (1.18 s), which is impossible for a serial measurement and means the counter
+is aggregating across threads, not measuring the critical path. g_ph is shared while the depth counter is __thread, so
+each worker adds its own wall time.
+
+So the next fix is to the instrument, not the engine: accumulate only from omp_get_thread_num() == 0, or record per
+thread and report the max, which is the critical path. Until then the 0.97 s serial figure from CPU-time arithmetic
+stands as the number to beat, and 63% of CPU going to matvec_impl tells us the parallel side is where the work is --
+consistent with a serial remainder made of everything else (norms, routing, sampling, orchestration).
+
+## Tandem CPU+GPU, answered with numbers rather than principle
+
+Asked directly: can the CPU do one thing while the GPU does another with fixed, vsync-like cadence, and be faster?
+Yes -- that is exactly what a double-buffered fixed-cadence pipeline is, and the arithmetic for THIS machine and model
+is narrow but real:
+
+    weights                7.89 GiB
+    GPU usable VRAM        6.70 GiB after leaving 0.5 GiB for activations/KV
+    CPU share              1.19 GiB -> 59.5 ms at the measured rate
+    GPU share (2x CPU)    167.4 ms/token  -> cadence 167 ms = 2.4x faster than today
+    GPU share (3x CPU)    111.6 ms/token  -> cadence 112 ms = 3.5x faster
+    GPU share (5x CPU)     67.0 ms/token  -> cadence  67 ms = 5.9x faster
+
+The binding constraint is residency. If the weights are not resident and must cross PCIe each token, 7.89 GiB at
+16 GB/s is 0.50 s before any arithmetic -- worse than the entire current step. Tandem therefore pays only when both
+sides hold their shard in memory, which on this card means a model whose shard fits in 6.7 GiB.
+
+And "perfect tandem timing always" is not achievable the way vsync achieves it: vsync works because the cadence is
+FIXED and both sides are engineered to finish before the deadline, not because the work is uniform. The same trick
+applies here -- a static per-layer split, a mailbox handoff, double buffering, and the slower side setting the cadence.
+What you get is deterministic cadence with both units busy, not adaptive perfection; a late side stalls the line
+exactly like a missed vblank.
