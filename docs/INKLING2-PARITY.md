@@ -4562,3 +4562,26 @@ Two consequences:
 
 This is the session's fourth instrument trap and the cheapest to avoid: **discard the first process, or warm the file
 first, before reading any per-part share**.
+
+## The residency arena is doing its job: 93.8% hits, one upload per slab
+
+The last open question about the GPU lane was whether the residency arena actually earns the word "resident" or quietly
+re-uploads every call (which would explain the per-call cost and make a bigger arena or a different packing the obvious
+next move). Measured warm, 8 tokens, with the counters that had been cut off by a `head` in an earlier attempt:
+
+    IQSTAT slots=138  uploads=138  hits=2086
+    PHASE_GPUQ calls=2224  time=0.348 s
+
+138 uploads + 2086 hits = 2224 calls exactly, so every call is accounted for and the hit rate is **93.8%**: each distinct
+slab is transferred once and then reused. There is no thrash and no per-call DMA to remove, and the lane's thread-time is
+~156 us/call.
+
+This closes the residency thread and also retires an earlier reasoning error: the "5.81 MB per call at 46 GB/s" figure
+described the FIRST touch of a slab, not the steady state, and it was used to argue the lane was DMA-bound. At 94% hits it
+is kernel-bound, which is consistent with the measured per-call cost and with why submit/join (a launch-overhead fix)
+changed nothing.
+
+Coherent end-to-end numbers for 8 tokens, warm:
+
+    moe 0.903 s (CPU, 8 threads, AVX2)   nt_impl 0.392 s (dense lane)   gpuq 0.348 s (94% hits)
+    sum 1.371 s thread-time  ->  ~171 ms/token summed, against ~206 ms/token wall
