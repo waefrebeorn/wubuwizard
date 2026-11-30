@@ -2965,3 +2965,22 @@ The dense figures are unaffected (933 403 392 elements, misrounded 0, max_rel_no
 types were already handled by the old chain. Lesson recorded rather than quietly fixed: when a tool links
 prebuilt objects, editing the source is not enough -- the object must be rebuilt, or the measurement is of the
 previous code.
+
+### The speed claim, measured at last: 1.30x from bandwidth alone
+
+tools/f16_vs_quant_bench.c runs the identical FMA loop over the same real weights twice -- once reading an f32
+array, once widening f16 with vcvtph2ps (F16C) -- so the only difference is bytes moved per weight.
+
+    blk.0.attn_q.weight  type 14  elements 7 077 888  200 passes
+    path A  f32 array      1.617 ms/pass   0.23 ns/element
+    path B  f16 widened    1.246 ms/pass   0.18 ns/element
+    speedup               1.30x
+    dot agreement         rel 3.589e-04  (inside the half-ulp ceiling 4.883e-04)
+
+Read it for what it is: path A starts from an ALREADY DEQUANTISED array, so 1.30x is purely the memory-traffic
+halving, with no decode removed. The decode elimination is the larger half and is sized separately by the engine
+profile at 44-51% of single-thread time (in2_dot_iq2_xxs_f32 17.1%, in2_dot_iq2xs_blk 11.4%, dequantize_q5_K_row
+10.2%, dequantize_iq3_xxs_row 5.7%). Together those bound the ceiling near 2x.
+
+Still not measured: an end-to-end f16 engine run. The arithmetic and the profile shares are measured; the whole
+pipeline is not, and the README says so in those words.
