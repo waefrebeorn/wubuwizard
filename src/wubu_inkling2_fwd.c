@@ -3,6 +3,9 @@
  * so provide them instead of stubbing the whole lane out. The stub block that used to live here declined every
  * call because "no such DLL exists on this platform" -- it builds today from src/wubu_cuda_f16.cu. */
 #include <dlfcn.h>
+#include <fcntl.h>
+#include <sys/mman.h>
+#include <unistd.h>
 #include <dirent.h>
 #include <stddef.h>
 #include <stdlib.h>   /* getenv in the shim below: without this the implicit int declaration conflicts with stdlib.h */
@@ -160,9 +163,11 @@ static float in2_dot_f16_cpu(const uint16_t *w, const float *x, int n)
 #if defined(__F16C__) && defined(__AVX2__)
     __m256 acc = _mm256_setzero_ps();
     int i = 0;
-    for (; i + 8 <= n; i += 8)
+    for (; i + 8 <= n; i += 8) {
+        if ((i & 63) == 0 && i + 256 < n) __builtin_prefetch(w + i + 256, 0, 3);
         acc = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (w + i))),
                               _mm256_loadu_ps(x + i), acc);
+    }
     __m128 lo = _mm256_castps256_ps128(acc), hi = _mm256_extractf128_ps(acc, 1);
     __m128 sm = _mm_add_ps(lo, hi);
     sm = _mm_hadd_ps(sm, sm); sm = _mm_hadd_ps(sm, sm);
@@ -713,14 +718,17 @@ static int in2_f16_lookup(const char *name, void **buf, long long *len)
     for (int i = 0; i < g_f16_cnt; ++i) {
         if (strcmp(g_f16_name[i], name) != 0) continue;
         if (!g_f16_buf[i]) {
-            FILE *f = fopen(g_f16_path[i], "rb");
-            if (!f) return -1;
-            long long d0, d1; if (fread(&d0, 8, 1, f) != 1 || fread(&d1, 8, 1, f) != 1) { fclose(f); return -1; }
+            /* mmap, not malloc+fread. Copying every sidecar into anonymous memory duplicated the whole model in
+             * RAM (3 GB) and paid a full file read on first touch of each tensor; mapping lets the page cache
+             * hold one copy, faults in only what is used, and lets the kernel evict under pressure. */
+            int fd = open(g_f16_path[i], O_RDONLY);
+            if (fd < 0) return -1;
+            long long d0 = 0, d1 = 0;
+            if (pread(fd, &d0, 8, 0) != 8 || pread(fd, &d1, 8, 8) != 8) { close(fd); return -1; }
             long long nb = d0 * d1 * 2;
-            void *b = malloc((size_t) nb);
-            if (!b) { fclose(f); return -1; }
-            if (fread(b, 1, (size_t) nb, f) != (size_t) nb) { fclose(f); free(b); return -1; }
-            fclose(f);
+            void *b = mmap(NULL, (size_t) nb, PROT_READ, MAP_PRIVATE, fd, 16);
+            close(fd);
+            if (b == MAP_FAILED) return -1;
             g_f16_buf[i] = b; g_f16_len[i] = nb;
         }
         *buf = g_f16_buf[i]; *len = g_f16_len[i];

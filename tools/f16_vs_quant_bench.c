@@ -95,6 +95,19 @@ int main(int argc, char **argv)
 
     printf("tensor: %s  type=%d  elements=%lld\n", t->name, t->ggml_type, (long long) ne);
 
+    /* Decode cost alone, in cycles. This is what path A pays in the engine before any arithmetic, and it is the
+     * term that decides whether f16 can ever win: if decode costs less per element than the extra traffic f16
+     * needs, f16 loses no matter how good its kernel is. Timing the dequantise on its own puts a number on it. */
+    float *scratch = (float *) malloc((size_t) ne * sizeof(float));
+    long long cyc_decode = 0;
+    if (scratch) {
+        const int dreps = reps > 20 ? 20 : reps;      /* dequant is heavier than the dot; fewer passes suffice */
+        const long long d0 = __rdtsc();
+        for (int r = 0; r < dreps; ++r) gguf_read_tensor_f32(ctx, t, scratch, ne);
+        cyc_decode = (__rdtsc() - d0) / dreps;
+        free(scratch);
+    }
+
     /* SH4ZAM's benchmarking rule, applied here: report UNCACHED and CACHED separately, because they often disagree,
      * and report cycles rather than only wall time. The eviction buffer is larger than this host's LLC, so a cold pass
      * touches memory for every weight while a warm pass finds the whole tensor in cache. */
@@ -143,6 +156,9 @@ int main(int argc, char **argv)
                (double) cyc_f32_cold / (double) ne, (double) cyc_f16_cold / (double) ne);
         free(evict);
     }
+    if (cyc_decode)
+        printf("decode alone (quant -> f32)  : %lld cyc  (%.2f cyc/elem, %.3f ns/elem at ~4 GHz)\n",
+               cyc_decode, (double) cyc_decode / (double) ne, (double) cyc_decode / (double) ne / 4.0);
     printf("note: path A here starts from an ALREADY DEQUANTISED array, so this is the arithmetic floor; the\n"
            "      engine's real path also pays block decode per element on top (see the profile shares).\n");
 

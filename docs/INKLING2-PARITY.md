@@ -3081,3 +3081,38 @@ the tool's verdict line says which regime you are in instead of pretending one a
 
 Budgets are 90% of nominal VRAM and 80% of RAM on purpose: the marketing number is not the usable number, and a
 capacity table that quietly assumes it is has already lied.
+
+## Correction: the 8.8% was delivery overhead, not the format ratio
+
+The entry above attributed the CPU f16 lane's 8.8% penalty to memory traffic (16 bits/weight against ~2.6). The next
+measurement contradicted that, so the explanation was wrong and is corrected here rather than left standing.
+
+Measuring decode on its own, in cycles, removed the cover story:
+
+    decode alone (quant -> f32)  : 1.70 cyc/elem
+    f32 dot                      : 0.64 cyc/elem   -> quantised path ~2.34 cyc/elem
+    f16 widen + dot (cold)       : 0.51 cyc/elem
+
+A 4.6x compute advantage cannot produce an 8.8% loss. The loss was in DELIVERY: in2_f16_lookup did malloc + fread of
+the whole tensor on first touch, so the first access to each of 656 sidecars copied 3 GB into anonymous memory -- a
+second full copy of the model in RAM -- and paid a complete file read per tensor.
+
+Replaced with mmap(MAP_PRIVATE) of the payload (header still read with pread) and a __builtin_prefetch 256 elements
+ahead in the widen loop:
+
+    baseline                     1192 ms median  (spread 44)
+    f16 CPU, mmap + prefetch     1190 ms median  (spread 26)
+
+Equal within the spread. So the honest current status is: **break-even, not a regression and not a win.** The lane
+removes the decode for the 314 whole-dense calls it serves and gives it back in page-delivery cost; the 731 expert
+tensors -- the bulk of the FLOPs -- are still declined by name, which caps the achievable gain at well under what the
+0.51 vs 2.34 cyc/elem gap promises.
+
+What this changes about the earlier conclusion: "f16 loses because it is 7.8x more traffic" is not supported by the
+measurement and must not be cited. What is supported: f16 is 2.00x smaller than f32, its kernel is 4.6x cheaper per
+element than decode-then-dot, and on THIS engine it currently breaks even because coverage is partial. Whether full
+coverage shows a real gain is an open, measurable question -- and the decode share of 44-51% is the size of the prize.
+
+The general lesson, recorded because it cost a wrong published claim: when a kernel measures 4.6x faster and the
+end-to-end result is slower, the difference is not the format. Instrument the delivery path before writing a
+narrative about bandwidth.
