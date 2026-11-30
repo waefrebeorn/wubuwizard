@@ -3116,3 +3116,31 @@ coverage shows a real gain is an open, measurable question -- and the decode sha
 The general lesson, recorded because it cost a wrong published claim: when a kernel measures 4.6x faster and the
 end-to-end result is slower, the difference is not the format. Instrument the delivery path before writing a
 narrative about bandwidth.
+
+## Full coverage built: still break-even, and the limiter moved
+
+IN2_F16_EXPS=1 exports the expert tensors too (744 tensors, 49 GB of sidecars), and the CPU slice path is allowed to
+serve them. Measured:
+
+    3 tokens   baseline 1210 ms  ->  f16 1177 ms   (2.7%, but spread 92 vs 40: not resolved)
+    5 tokens   baseline 1917 ms  ->  f16 1904 ms   (0.7%, spread 49 vs 102: break-even)
+
+So full coverage does NOT convert the 4.6x kernel advantage into end-to-end time, and the reason is visible in the
+counters rather than inferred:
+
+    F16STAT entry=1058 no_env_or_offset=0 exps=8 in_parallel=750 lookup_fail=320 size_mismatch=0 dispatch_declined=0
+
+Only ~180 of 1058 attempts are served. **750 are declined inside an OpenMP parallel region** by design -- the lane
+skips there because the CPU kernel would be called from many threads on the shared activation scratch. That gate, not
+memory traffic and not the format, is now what caps the gain: 71% of attempts never reach the kernel.
+
+Two follow-ups this exposes, both measurable and neither guessed:
+  * the parallel-region gate has to go for the CPU path (it exists for the DLL's shared scratch, which a CPU kernel
+    with caller-provided x/y does not use) -- that is where the remaining headroom lives;
+  * enabling experts introduced lookup_fail=320, i.e. expert sidecar names do not match what the engine requests.
+    Naming, not data: the sidecars exist (written=744, failed=0). Diagnose by printing the requested name beside the
+    scanned first entry, the same way the earlier lookup failures were found.
+
+Status, stated without inflation: f16 weights are 2.00x smaller than f32, their kernel is 4.6x cheaper per element
+than decode-then-dot, and the engine is break-even because three quarters of the calls are refused by a gate that was
+correct for the GPU lane and is unnecessary for the CPU one.

@@ -62,7 +62,9 @@ int main(int argc, char **argv)
     for (int64_t i = 0; i < ctx->n_tensors; ++i) {
         if (max_t >= 0 && written >= max_t) break;
         gguf_tensor_info *t = &ctx->tensors[i];
-        if (!dry && strstr(t->name, "exps")) { skipped_exps++; continue; }   /* GPU lane declines expert tensors */
+        /* The resident GPU lane declines expert tensors, but the CPU slice path can serve them from a whole-tensor
+         * sidecar at an element offset -- and they are the bulk of the FLOPs, so coverage without them is capped. */
+        if (!dry && strstr(t->name, "exps") && !getenv("IN2_F16_EXPS")) { skipped_exps++; continue; }
 
         const int64_t ne = n_elems_of(t);
         if (ne <= 0) continue;

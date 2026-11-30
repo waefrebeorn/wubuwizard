@@ -198,7 +198,7 @@ static int in2_try_f16(const wubu_in2_tensor_t *t, int64_t elem_off, const float
         if (big) fprintf(stderr, "HEADTRY decline: nameless tensor (n_out=%d)\n", n_out);
         return 0;
     }
-    if (strstr(t->info->name, "exps")) {
+    if (strstr(t->info->name, "exps") && !want_cpu_slice) {
         g_f16_stat[3]++;
         if (big) fprintf(stderr, "HEADTRY decline: exps name %s\n", t->info->name);
         return 0;
