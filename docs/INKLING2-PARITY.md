@@ -2785,3 +2785,32 @@ deterministic pseudo-random bit patterns. The NaN comparison requires both sides
 payload bits legitimately differ; anything that turned NaN into inf or changed a normal value would have been counted.
 
 This is the first piece of the exporter chain and the only one that could be finished and proven without the loader.
+
+## The f16 sidecar exporter exists now -- the missing third piece of the GPU lane
+
+tools/in2_f16_export.c reads a GGUF, dequantises every dense tensor to f32, converts via wubu_f16_bits_from_f32()
+(integer-only, hardware-verified), and writes IN2_F16_DIR/idxNNNN_<tensor>.f16 -- exactly the layout the lane's scan
+looks for. Expert tensors (names containing "exps") are skipped, because the lane declines them.
+
+First real run against Inkling-2-Mini:
+
+    GGUF data blob mmap'd: 8081 MB
+    tensors: 744
+    wrote idx0000_output.weight.f16        (883.4 MB, type 23 IQ4_XS)
+    wrote idx0001_output_norm.weight.f16   (0.0 MB, type 0 F32)
+    wrote idx0002_output_res_query.weight.f16
+    done: written=3 skipped_exps=0 failed=0
+
+Verification: 201024 x 2304 x 2 bytes = 926,318,592 and the file is exactly 926,318,592 bytes. Decoding the f16 back gives
+plausible values -- norm weights in the 4.9-5.9 range, projection weights in +/-0.05 -- so it is not writing zeros or
+garbage.
+
+Two API facts learned the hard way and worth recording: gguf_read_tensor_f32() returns 0 on FAILURE (not success), and it
+wants gguf_buffer_data(ctx) called first so it reads through the mmap. Both were wrong on the first attempt and every
+tensor "failed" until they were fixed.
+
+Remaining for engine GPU acceleration, in order:
+  1. full export (the output tensor alone is 883 MB; the whole dense set is a few GB -- disk has room)
+  2. the loader port: 4 dlopen/dlsym shims + the opendir rewrite of the sidecar scan, and DELETE the three no-op stubs
+  3. measure IN2_GPU_F16=0 vs 1 against the 1170 ms / 3-token median with parity digits unmoved, and separately under the
+     8-thread MoE split since that dispatch is single-thread-only
