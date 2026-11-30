@@ -10,6 +10,14 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <stdio.h>
+
+/* Q4_0 block geometry, asked from the owner instead of repeated as `18` at twelve sites. Marked const so the compiler
+ * hoists it out of every block loop: the attribute promises "no side effects, result depends only on the arguments",
+ * and there are no arguments, so each loop keeps a single load. */
+#if defined(__GNUC__)
+__attribute__((const))
+#endif
+static size_t sd_q40_block_bytes(void) { return (size_t) gguf_block_bytes(GGML_TYPE_Q4_0); }
 #if defined(__AVX2__) || defined(__FMA__)
 #include "wubu_portable_simd.h"
 #include <immintrin.h>
@@ -331,14 +339,14 @@ static float *sd_dequant_w(const void *W, int type, int K, int N) {
         const int nblk = (K + 31) / 32;
         #pragma omp parallel for
         for (int j = 0; j < N; j++) {
-            const uint8_t *wj = w + (size_t)j * nblk * 18;
+            const uint8_t *wj = w + (size_t)j * nblk * sd_q40_block_bytes();
             float *fj = f32 + (size_t)j * K;
             int b = 0;
 #if defined(__AVX512F__) && defined(__FMA__)
             const __m512i zlo_mask = _mm512_set1_epi8(0x0F);
             const __m512 zeight = _mm512_set1_ps(8.0f);
             for (; b + 1 <= nblk; b++) {
-                const uint8_t *blk = wj + (size_t)b * 18;
+                const uint8_t *blk = wj + (size_t)b * sd_q40_block_bytes();
                 float d = wubu_sd_f16_to_f32(*(const uint16_t *)blk);
                 const uint8_t *qs = blk + 2;
                 __m512 dv = _mm512_set1_ps(d);
@@ -355,7 +363,7 @@ static float *sd_dequant_w(const void *W, int type, int K, int N) {
             const __m128i lo_mask = _mm_set1_epi8(0x0F);
             const __m256 eight = _mm256_set1_ps(8.0f);
             for (; b + 1 <= nblk; b++) {
-                const uint8_t *blk = wj + (size_t)b * 18;
+                const uint8_t *blk = wj + (size_t)b * sd_q40_block_bytes();
                 float d = wubu_sd_f16_to_f32(*(const uint16_t *)blk);
                 const uint8_t *qs = blk + 2;
                 __m256 dv = _mm256_set1_ps(d);
@@ -375,7 +383,7 @@ static float *sd_dequant_w(const void *W, int type, int K, int N) {
             }
 #endif
             for (; b < nblk; b++) {   /* partial tail block (K % 32) */
-                const uint8_t *blk = wj + (size_t)b * 18;
+                const uint8_t *blk = wj + (size_t)b * sd_q40_block_bytes();
                 float d = wubu_sd_f16_to_f32(*(const uint16_t *)blk);
                 const uint8_t *qs = blk + 2;
                 int base = b * 32;
@@ -460,12 +468,12 @@ static inline float sd_dot_col(const char *xr, int xf16, int K, const void *W,
             s += xv * wubu_sd_f16_to_f32(wr[k]);
         }
     } else {
-        const uint8_t *wq = (const uint8_t *)W + (size_t)col * nblk * 18;
+        const uint8_t *wq = (const uint8_t *)W + (size_t)col * nblk * sd_q40_block_bytes();
         for (int k = 0; k < K; k++) {
             float xv = xf16 ? wubu_sd_f16_to_f32(((const uint16_t *)xr)[k])
                             : ((const float *)xr)[k];
             int kb = k / 32, l = k % 32;
-            const uint8_t *blk = wq + (size_t)kb * 18;
+            const uint8_t *blk = wq + (size_t)kb * sd_q40_block_bytes();
             float d = wubu_sd_f16_to_f32(*(const uint16_t *)blk);
             const uint8_t *qs = blk + 2;
             int8_t q = (l < 16) ? (int8_t)(qs[l] & 0x0F) - 8
@@ -525,11 +533,11 @@ void wubu_sd_matmul_q(const void *x, int xf16, const void *W, int wtype,
                 }
             } else {  /* Q4_0 */
                 const uint8_t *wq[8];
-                for (int j = 0; j < N; j++) wq[j] = (const uint8_t *)W + (size_t)j * nblk * 18;
+                for (int j = 0; j < N; j++) wq[j] = (const uint8_t *)W + (size_t)j * nblk * sd_q40_block_bytes();
                 for (int kb = 0; kb < nblk_full; kb++) {
                     for (int j = 0; j < N; j++) {
                         __m256 w[4];
-                        sd_dequant_block_q40(wq[j] + (size_t)kb * 18, w);
+                        sd_dequant_block_q40(wq[j] + (size_t)kb * sd_q40_block_bytes(), w);
                         for (int s = 0; s < 4; s++) {
                             __m256 xv0 = xf16
                                 ? _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(x0c + (size_t)(kb * 32 + s * 8) * 2)))
@@ -549,7 +557,7 @@ void wubu_sd_matmul_q(const void *x, int xf16, const void *W, int wtype,
                                      : ((const float *)x1c)[k];
                     for (int j = 0; j < N; j++) {
                         int kb = k / 32, l = k % 32;
-                        const uint8_t *blk = wq[j] + (size_t)kb * 18;
+                        const uint8_t *blk = wq[j] + (size_t)kb * sd_q40_block_bytes();
                         float d = wubu_sd_f16_to_f32(*(const uint16_t *)blk);
                         const uint8_t *qs = blk + 2;
                         int8_t q = (l < 16) ? (int8_t)(qs[l] & 0x0F) - 8
@@ -617,11 +625,11 @@ void wubu_sd_matmul_q(const void *x, int xf16, const void *W, int wtype,
                 }
             } else {  /* Q4_0: raw blob, per-block dequant in registers */
                 const uint8_t *wq[8];
-                for (int a = 0; a < 8; a++) wq[a] = (const uint8_t *)W + (size_t)(j0 + a) * nblk * 18;
+                for (int a = 0; a < 8; a++) wq[a] = (const uint8_t *)W + (size_t)(j0 + a) * nblk * sd_q40_block_bytes();
                 for (int kb = 0; kb < nblk_full; kb++) {
                     for (int a = 0; a < 8; a++) {
                         __m256 w[4];
-                        sd_dequant_block_q40(wq[a] + (size_t)kb * 18, w);
+                        sd_dequant_block_q40(wq[a] + (size_t)kb * sd_q40_block_bytes(), w);
                         for (int s = 0; s < 4; s++) {
                             __m256 xv0 = xf16
                                 ? _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *)(x0c + (size_t)(kb * 32 + s * 8) * 2)))
@@ -642,7 +650,7 @@ void wubu_sd_matmul_q(const void *x, int xf16, const void *W, int wtype,
                                      : ((const float *)x1c)[k];
                     for (int a = 0; a < 8; a++) {
                         int kb = k / 32, l = k % 32;
-                        const uint8_t *blk = wq[a] + (size_t)kb * 18;
+                        const uint8_t *blk = wq[a] + (size_t)kb * sd_q40_block_bytes();
                         float d = wubu_sd_f16_to_f32(*(const uint16_t *)blk);
                         const uint8_t *qs = blk + 2;
                         int8_t q = (l < 16) ? (int8_t)(qs[l] & 0x0F) - 8
