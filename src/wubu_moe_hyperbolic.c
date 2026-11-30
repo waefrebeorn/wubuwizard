@@ -86,7 +86,7 @@ void topk_from_array(const float *vals, int n, int k,
 // ============================================================
 void wubu_poincare_router_init_random(float *centroids_out, unsigned int seed) {
     srand(seed);
-    int n = N_EXPERTS * D_MODEL;
+    int n = DEF_N_EXPERTS * D_MODEL;
     for (int i = 0; i < n; i++) {
         // Random in [-0.5, 0.5], scaled to ~R/2 to stay well inside the ball
         centroids_out[i] = ((float)rand() / (float)RAND_MAX - 0.5f) * R_POINCARE_INPUT * 0.8f;
@@ -108,7 +108,7 @@ void wubu_poincare_router_forward(const float *x, int B, int T,
 
     // Per-token scratch: mapped input + per-expert distances
     float *x_ball = (float *)malloc(d * sizeof(float));
-    float *dists = (float *)malloc(N_EXPERTS * sizeof(float));
+    float *dists = (float *)malloc(DEF_N_EXPERTS * sizeof(float));
 
     if (!x_ball || !dists) {
         fprintf(stderr, "Poincaré router: allocation failed\n");
@@ -118,19 +118,19 @@ void wubu_poincare_router_forward(const float *x, int B, int T,
 
     for (int s = 0; s < N; s++) {
         const float *x_s = x + s * d;
-        float *score_s = scores + s * N_EXPERTS;
+        float *score_s = scores + s * DEF_N_EXPERTS;
 
         // Step 1: Map input to Poincaré ball
         euclidean_to_poincare_ball(x_s, d, R, x_ball);
 
         // Step 2: Compute Poincaré distance to each centroid
-        for (int e = 0; e < N_EXPERTS; e++) {
+        for (int e = 0; e < DEF_N_EXPERTS; e++) {
             const float *cent_e = centroids + e * d;
             dists[e] = wubu_poincare_dist(x_ball, cent_e, d, R);
         }
 
         // Step 3: Convert distances to scores: score = -distance / temperature
-        for (int e = 0; e < N_EXPERTS; e++) {
+        for (int e = 0; e < DEF_N_EXPERTS; e++) {
             score_s[e] = -dists[e] / temp;
         }
     }
@@ -146,7 +146,7 @@ void wubu_nested_moe_router_init_random(float *coarse_out, float *fine_out,
                                         unsigned int seed) {
     srand(seed);
     int n_coarse = N_HYPERBOLIC_GROUPS * D_MODEL;
-    int n_fine = N_EXPERTS * D_MODEL;
+    int n_fine = DEF_N_EXPERTS * D_MODEL;
 
     // Coarse centroids: randomly placed in large ball (R=1.5)
     for (int i = 0; i < n_coarse; i++) {
@@ -177,8 +177,8 @@ void wubu_nested_moe_router_forward(const float *x, int B, int T,
     float *coarse_scores = (float *)malloc(N_HYPERBOLIC_GROUPS * sizeof(float));
     float *fine_dists = (float *)malloc(N_EXPERTS_PER_GROUP * sizeof(float));
     float *fine_scores = (float *)malloc(N_EXPERTS_PER_GROUP * sizeof(float));
-    float *all_scores = (float *)malloc(N_EXPERTS * sizeof(float));
-    int *all_indices = (int *)malloc(N_EXPERTS * sizeof(int));
+    float *all_scores = (float *)malloc(DEF_N_EXPERTS * sizeof(float));
+    int *all_indices = (int *)malloc(DEF_N_EXPERTS * sizeof(int));
 
     if (!x_ball_coarse || !x_ball_fine || !coarse_dists || !coarse_scores ||
         !fine_dists || !fine_scores || !all_scores || !all_indices) {
@@ -192,8 +192,8 @@ void wubu_nested_moe_router_forward(const float *x, int B, int T,
 
     for (int s = 0; s < N; s++) {
         const float *x_s = x + s * d;
-        int *inds_s = out_indices + s * N_ACTIVE_EXPTS;
-        float *wts_s = out_weights + s * N_ACTIVE_EXPTS;
+        int *inds_s = out_indices + s * DEF_N_ACTIVE_EXPTS;
+        float *wts_s = out_weights + s * DEF_N_ACTIVE_EXPTS;
 
         // Map input to both balls (same vector, different radii)
         euclidean_to_poincare_ball(x_s, d, R_POINCARE_COARSE, x_ball_coarse);
@@ -255,17 +255,17 @@ void wubu_nested_moe_router_forward(const float *x, int B, int T,
 
         // Select top-8 from 32 candidates
         if (n_candidates == 0) {
-            // Fallback: select first N_ACTIVE_EXPTS experts
-            for (int k = 0; k < N_ACTIVE_EXPTS; k++) {
+            // Fallback: select first DEF_N_ACTIVE_EXPTS experts
+            for (int k = 0; k < DEF_N_ACTIVE_EXPTS; k++) {
                 inds_s[k] = k;
-                wts_s[k] = 1.0f / N_ACTIVE_EXPTS;
+                wts_s[k] = 1.0f / DEF_N_ACTIVE_EXPTS;
             }
         } else {
             // Selection
             int used[32]; // max 32 candidates
             memset(used, 0, n_candidates * sizeof(int));
 
-            for (int k = 0; k < N_ACTIVE_EXPTS; k++) {
+            for (int k = 0; k < DEF_N_ACTIVE_EXPTS; k++) {
                 int best_idx = -1;
                 float best_val = -1e30f;
                 for (int i = 0; i < n_candidates; i++) {
@@ -286,10 +286,10 @@ void wubu_nested_moe_router_forward(const float *x, int B, int T,
 
             // Normalize weights to sum to 1 (handle negative scores)
             float sum_w = 0.0f;
-            for (int k = 0; k < N_ACTIVE_EXPTS; k++) sum_w += wts_s[k];
+            for (int k = 0; k < DEF_N_ACTIVE_EXPTS; k++) sum_w += wts_s[k];
             if (fabsf(sum_w) > 1e-30f) {
                 float inv_sum = 1.0f / sum_w;
-                for (int k = 0; k < N_ACTIVE_EXPTS; k++) wts_s[k] *= inv_sum;
+                for (int k = 0; k < DEF_N_ACTIVE_EXPTS; k++) wts_s[k] *= inv_sum;
             }
         }
     }

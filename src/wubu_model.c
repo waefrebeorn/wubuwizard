@@ -66,59 +66,53 @@ bool wubu_model_init(wubu_model_t *model, const char *gguf_path) {
     // Multi-model dimension extraction from GGUF
     // ============================================================
     // Detect tensor naming convention and architecture
-    model->tensor_naming = 0; // default: Qwen (blk.N.*)
+    g_tensor_naming = 0; // default: Qwen (blk.N.*)
     for (int i = 0; i < (int)ctx->n_tensors; i++) {
         if (strncmp(ctx->tensors[i].name, "model.layers.", 12) == 0) {
-            model->tensor_naming = 1; // Gemma-style
+            g_tensor_naming = 1; // Gemma-style
             break;
         }
     }
     // Detect pure GQA (no SSM layers) by checking for ssm_beta tensor
     {
-        const char *ssm_check = (model->tensor_naming == 1) ? "model.layers.0.ssm_beta.weight" : "blk.0.ssm_beta.weight";
+        const char *ssm_check = (g_tensor_naming == 1) ? "model.layers.0.ssm_beta.weight" : "blk.0.ssm_beta.weight";
         if (!gguf_find_tensor(ctx, ssm_check)) {
-            model->tensor_naming = 2; // pure GQA (DiffusionGemma/Gemma4)
+            g_tensor_naming = 2; // pure GQA (DiffusionGemma/Gemma4)
         }
     }
-    g_tensor_naming = model->tensor_naming; // set global for wubu_is_ssm_layer()
+    g_tensor_naming = g_tensor_naming; // set global for wubu_is_ssm_layer()
 
-    // Extract dynamic dimensions from GGUF tensor shapes
+    // Runtime dims: start from legacy defaults, then override from GGUF tensor shapes.
+    // wubu_dims_default()/wubu_dims_set() feed the WUBU_DIMS global that the
+    // D_MODEL/GQA_HEAD_DIM/etc. macros read (S6/S7 runtime-dims refactor).
+    wubu_dims_default();
     int d_model = 0;
     {
-        const char *norm_name = (model->tensor_naming == 1) ? "model.layers.0.attn_norm.weight" : "blk.0.attn_norm.weight";
+        const char *norm_name = (g_tensor_naming == 1) ? "model.layers.0.attn_norm.weight" : "blk.0.attn_norm.weight";
         gguf_tensor_info *nt = gguf_find_tensor(ctx, norm_name);
         if (nt && nt->n_dims >= 1) d_model = (int)nt->dims[0];
     }
     if (d_model == 0) d_model = D_MODEL; // fallback
-    model->d_model = d_model;
 
     // Extract GQA dimensions from tensor shapes
     int gqa_head_dim = GQA_HEAD_DIM;
     {
-        const char *q_norm_name = (model->tensor_naming == 1) ? "model.layers.0.attn_q_norm.weight" : "blk.0.attn_q_norm.weight";
+        const char *q_norm_name = (g_tensor_naming == 1) ? "model.layers.0.attn_q_norm.weight" : "blk.0.attn_q_norm.weight";
         gguf_tensor_info *qn = gguf_find_tensor(ctx, q_norm_name);
         if (qn && qn->n_dims >= 1) gqa_head_dim = (int)qn->dims[0];
     }
 
-    // Set all dynamic dimensions (use GGUF-extracted or fallback to macros)
-    model->d_inner = SSM_D_STATE * SSM_V_HEADS;  // VALUE_DIM
-    model->key_dim = SSM_D_STATE * SSM_K_HEADS;
-    model->conv_dim = 2 * model->key_dim + model->d_inner;
-    model->conv_kernel = CONV_KERNEL;
-    model->dt_rank = DT_RANK;
-    model->ssm_k_heads = SSM_K_HEADS;
-    model->ssm_v_heads = SSM_V_HEADS;
-    model->ssm_d_state = SSM_D_STATE;
-    model->gqa_q_heads = GQA_Q_HEADS;
-    model->gqa_kv_heads = GQA_KV_HEADS;
-    model->gqa_head_dim = gqa_head_dim;
-    model->rotary_dim = (int)(gqa_head_dim * PARTIAL_ROTARY_FACTOR);
-    model->d_ff = D_FF;
-    model->n_experts = N_EXPERTS;
-    model->n_active_experts = N_ACTIVE_EXPTS;
+    // Push GGUF-derived dims into the runtime global. wubu_dims_set() finalses
+    // the derived cross-products (key_dim, conv_dim, value_dim, gqa_kv_dim).
+    {
+        wubu_dims_t gd = WUBU_DIMS;
+        gd.d_model = d_model;
+        gd.gqa_head_dim = gqa_head_dim;
+        wubu_dims_set(&gd);
+    }
 
-    printf("  Model dims: d_model=%d, head_dim=%d\n", d_model, gqa_head_dim);
-    printf("  Naming: %s\n", model->tensor_naming == 1 ? "Gemma (model.layers.N.*)" : (model->tensor_naming == 2 ? "Pure-GQA (blk.N.*)" : "Qwen (blk.N.*)"));
+    printf("  Model dims: d_model=%d, head_dim=%d\n", D_MODEL, GQA_HEAD_DIM);
+    printf("  Naming: %s\n", g_tensor_naming == 1 ? "Gemma (model.layers.N.*)" : (g_tensor_naming == 2 ? "Pure-GQA (blk.N.*)" : "Qwen (blk.N.*)"));
 
     // Load layer norms and attention weights
     for (int l = 0; l < model->n_layers; l++) {
@@ -131,16 +125,16 @@ bool wubu_model_init(wubu_model_t *model, const char *gguf_path) {
         // attn_norm.weight (pre-attention RMSNorm)
         t = gguf_find_tensor(ctx, tensor_name_attn_norm(l));
         if (t) {
-            layer->attn_norm_weight = (float *)malloc(model->d_model * sizeof(float));
-            if (!gguf_read_tensor_f32(ctx, t, layer->attn_norm_weight, model->d_model))
+            layer->attn_norm_weight = (float *)malloc(D_MODEL * sizeof(float));
+            if (!gguf_read_tensor_f32(ctx, t, layer->attn_norm_weight, D_MODEL))
                 { fprintf(stderr, "Failed to load attn_norm[%d]\n", l); goto fail; }
         }
         
         // post_attention_norm.weight
         t = gguf_find_tensor(ctx, tensor_name_post_attn_norm(l));
         if (t) {
-            layer->post_attn_norm_weight = (float *)malloc(model->d_model * sizeof(float));
-            if (!gguf_read_tensor_f32(ctx, t, layer->post_attn_norm_weight, model->d_model))
+            layer->post_attn_norm_weight = (float *)malloc(D_MODEL * sizeof(float));
+            if (!gguf_read_tensor_f32(ctx, t, layer->post_attn_norm_weight, D_MODEL))
                 { fprintf(stderr, "Failed to load post_attn_norm[%d]\n", l); goto fail; }
         }
         
@@ -294,8 +288,8 @@ bool wubu_model_init(wubu_model_t *model, const char *gguf_path) {
     // Load final norm
     gguf_tensor_info *t = gguf_find_tensor(ctx, "output_norm.weight");
     if (t) {
-        model->norm_weight = (float *)malloc(model->d_model * sizeof(float));
-        gguf_read_tensor_f32(ctx, t, model->norm_weight, model->d_model);
+        model->norm_weight = (float *)malloc(D_MODEL * sizeof(float));
+        gguf_read_tensor_f32(ctx, t, model->norm_weight, D_MODEL);
         printf("  Final norm loaded\n");
     } else {
         printf("  WARNING: output_norm.weight not found\n");
@@ -310,7 +304,7 @@ bool wubu_model_init(wubu_model_t *model, const char *gguf_path) {
         if (t_emb && t_emb->n_dims >= 2) {
             int64_t n_emb = 1;
             for (int d = 0; d < t_emb->n_dims; d++) n_emb *= t_emb->dims[d];
-            int64_t vocab_from_emb = n_emb / model->d_model;
+            int64_t vocab_from_emb = n_emb / D_MODEL;
             if (vocab_from_emb > 0 && vocab_from_emb < 1000000) {
                 model->vocab_size = (int)vocab_from_emb;
             }
@@ -331,7 +325,7 @@ bool wubu_model_init(wubu_model_t *model, const char *gguf_path) {
         if (emb_f) {
             fseek(emb_f, 0, SEEK_END);
             long emb_size = ftell(emb_f);
-            int file_vocab = (int)(emb_size / (model->d_model * sizeof(float)));
+            int file_vocab = (int)(emb_size / (D_MODEL * sizeof(float)));
             if (file_vocab == model->vocab_size) {
                 printf("  Embeddings: %d tokens from file (%ld MB)\n", model->vocab_size, emb_size / (1024*1024));
                 fclose(emb_f);
@@ -516,7 +510,6 @@ bool wubu_model_init(wubu_model_t *model, const char *gguf_path) {
         if (model->layers[l].is_ssm) n_ssm_count++;
         else n_gqa_count++;
     }
-    model->n_gqa_layers = n_gqa_count;
     printf("Model initialized: %d layers (%d SSM, %d GQA), %d vocab\n",
            model->n_layers, n_ssm_count, n_gqa_count, model->vocab_size);
 
@@ -627,13 +620,13 @@ void wubu_model_forward_from_embd(wubu_model_t *model,
     const int N = B * T;
     
     // Allocate residual stream + reusable buffers (avoids 160 mallocs per forward)
-    float *x = (float *)malloc(N * model->d_model * sizeof(float));
-    memcpy(x, embeddings, N * model->d_model * sizeof(float));
-    float *normed = (float *)malloc(N * model->d_model * sizeof(float));
-    float *attn_out = (float *)malloc(N * model->d_model * sizeof(float));
-    float *normed2 = (float *)malloc(N * model->d_model * sizeof(float));
-    float *ffn_out = (float *)malloc(N * model->d_model * sizeof(float));
-    int *prev_experts = (int *)malloc(N * N_ACTIVE_EXPTS * sizeof(int));
+    float *x = (float *)malloc(N * D_MODEL * sizeof(float));
+    memcpy(x, embeddings, N * D_MODEL * sizeof(float));
+    float *normed = (float *)malloc(N * D_MODEL * sizeof(float));
+    float *attn_out = (float *)malloc(N * D_MODEL * sizeof(float));
+    float *normed2 = (float *)malloc(N * D_MODEL * sizeof(float));
+    float *ffn_out = (float *)malloc(N * D_MODEL * sizeof(float));
+    int *prev_experts = (int *)malloc(N * DEF_N_ACTIVE_EXPTS * sizeof(int));
     int have_prev_experts = 0;
     
     // Per-layer GQA debug counter (env var filters which GQA layer to dump)
@@ -652,11 +645,11 @@ void wubu_model_forward_from_embd(wubu_model_t *model,
         if (dl_env) dump_layer = atoi(dl_env);
         if (l == dump_layer) {
             FILE *f = fopen("/tmp/debug_hidden_before_l.bin", "wb");
-            if (f) { fwrite(x, sizeof(float), N * model->d_model, f); fclose(f); }
+            if (f) { fwrite(x, sizeof(float), N * D_MODEL, f); fclose(f); }
         }
         
         // Pre-attention RMSNorm
-        wubu_rms_norm(B, T, model->d_model, x, layer->attn_norm_weight, 1e-6f, normed);
+        wubu_rms_norm(B, T, D_MODEL, x, layer->attn_norm_weight, 1e-6f, normed);
         
         // Expert prefetch: if previous layer had MoE, prefetch this layer's expert weights
         // Uses the previous layer's selected expert indices (experts tend to persist across layers)
@@ -664,13 +657,13 @@ void wubu_model_forward_from_embd(wubu_model_t *model,
         if (have_prev_experts && l > 0 && layer->moe.loaded && layer->moe.ffn_gate_exps_q) {
             wubu_layer_t *prev = &model->layers[l-1];
             if (prev->moe.loaded) {
-                int64_t gate_bytes = gguf_raw_size(layer->moe.ffn_gate_exps_q_type, (int64_t)model->d_model * D_FF);
-                int64_t up_bytes   = gguf_raw_size(layer->moe.ffn_up_exps_q_type,   (int64_t)model->d_model * D_FF);
-                int64_t down_bytes = gguf_raw_size(layer->moe.ffn_down_exps_q_type, (int64_t)D_FF * model->d_model);
+                int64_t gate_bytes = gguf_raw_size(layer->moe.ffn_gate_exps_q_type, (int64_t)D_MODEL * DEF_D_FF);
+                int64_t up_bytes   = gguf_raw_size(layer->moe.ffn_up_exps_q_type,   (int64_t)D_MODEL * DEF_D_FF);
+                int64_t down_bytes = gguf_raw_size(layer->moe.ffn_down_exps_q_type, (int64_t)DEF_D_FF * D_MODEL);
                 const int64_t P_STRIDE = 256;  // 4 cache lines per prefetch
-                for (int k = 0; k < N_ACTIVE_EXPTS; k++) {
+                for (int k = 0; k < DEF_N_ACTIVE_EXPTS; k++) {
                     int e = prev_experts[k];
-                    if (e < 0 || e >= N_EXPERTS) continue;
+                    if (e < 0 || e >= DEF_N_EXPERTS) continue;
                     const uint8_t *g = layer->moe.ffn_gate_exps_q + (int64_t)e * gate_bytes;
                     const uint8_t *u = layer->moe.ffn_up_exps_q   + (int64_t)e * up_bytes;
                     const uint8_t *d = layer->moe.ffn_down_exps_q + (int64_t)e * down_bytes;
@@ -711,14 +704,14 @@ void wubu_model_forward_from_embd(wubu_model_t *model,
                         // Set GPU recurrence pointers so wubu_ssm_forward uses GPU
                         wubu_gpu_set_ssm_hybrid(model->gpu_ctx, l, &layer->ssm);
                         wubu_ssm_forward(normed, B, T, &layer->ssm,
-                            ssm_state, conv_state, attn_out, gpu_qkv, gpu_z);
+                            ssm_state, conv_state, attn_out, gpu_qkv, gpu_z, NULL);
                         // Clear GPU pointers to avoid stale state
                         layer->ssm.gpu_ssm_state = NULL;
                         layer->ssm.gpu_stream    = NULL;
                     } else {
                         // Allocation failed, fall back to CPU
                         wubu_ssm_forward(normed, B, T, &layer->ssm,
-                            ssm_state, conv_state, attn_out, NULL, NULL);
+                            ssm_state, conv_state, attn_out, NULL, NULL, NULL);
                     }
                     free(gpu_qkv);
                     free(gpu_z);
@@ -738,14 +731,14 @@ void wubu_model_forward_from_embd(wubu_model_t *model,
                     ssm_state, conv_state);
                 wubu_gpu_set_ssm_hybrid(model->gpu_ctx, l, &layer->ssm);
                 wubu_ssm_forward(normed, B, T, &layer->ssm,
-                    ssm_state, conv_state, attn_out, NULL, NULL);
+                    ssm_state, conv_state, attn_out, NULL, NULL, NULL);
                 layer->ssm.gpu_ssm_state = NULL;
                 layer->ssm.gpu_stream    = NULL;
             } else
 #endif
             {
                 wubu_ssm_forward(normed, B, T, &layer->ssm,
-                    ssm_state, conv_state, attn_out, NULL, NULL);
+                    ssm_state, conv_state, attn_out, NULL, NULL, NULL);
             }
         } else {
 #ifdef GPU_SUPPORT
@@ -764,8 +757,8 @@ void wubu_model_forward_from_embd(wubu_model_t *model,
                         while (remaining > 0) {
                             int c = remaining < chunk_sz ? remaining : chunk_sz;
                             wubu_model_gpu_gqa_forward(model, l,
-                                normed + offset * model->d_model, c,
-                                attn_out + offset * model->d_model);
+                                normed + offset * D_MODEL, c,
+                                attn_out + offset * D_MODEL);
                             offset += c;
                             remaining -= c;
                         }
@@ -817,7 +810,7 @@ void wubu_model_forward_from_embd(wubu_model_t *model,
                 v_out = v_cache;
                 k_in = NULL; v_in = NULL;
             }
-            wubu_gqa_forward(normed, B, T, &layer->gqa, model->d_model, attn_out,
+            wubu_gqa_forward(normed, B, T, &layer->gqa, D_MODEL, attn_out,
                              k_in, v_in, model->gqa_cache_len,
                              k_out, v_out,
                              layer->gqa.head_dim, layer->gqa.q_heads, layer->gqa.kv_heads);
@@ -833,25 +826,25 @@ void wubu_model_forward_from_embd(wubu_model_t *model,
         
         // NaN check: find exact index of first NaN
         int nan_idx = -1;
-        for (int i = 0; i < N * model->d_model; i++) {
+        for (int i = 0; i < N * D_MODEL; i++) {
             if (isnan(attn_out[i])) { nan_idx = i; break; }
         }
         if (nan_idx >= 0) {
-            int t = nan_idx / model->d_model;
-            int d = nan_idx % model->d_model;
+            int t = nan_idx / D_MODEL;
+            int d = nan_idx % D_MODEL;
             printf("  L%d (%s) *** NaN at [t=%d,d=%d] val=%+.4e prev=%+.4e next=%+.4e\n",
                    l, layer->is_ssm ? "SSM" : "GQA",
                    t, d, attn_out[nan_idx],
                    nan_idx > 0 ? (double)attn_out[nan_idx-1] : 0.0,
-                   nan_idx+1 < N*model->d_model ? (double)attn_out[nan_idx+1] : 0.0);
+                   nan_idx+1 < N*D_MODEL ? (double)attn_out[nan_idx+1] : 0.0);
         }
         
         // Residual: x = x + attn_out
-        #pragma omp parallel for if(N * model->d_model > 500000)
-        for (int i = 0; i < N * model->d_model; i++) x[i] += attn_out[i];
+        #pragma omp parallel for if(N * D_MODEL > 500000)
+        for (int i = 0; i < N * D_MODEL; i++) x[i] += attn_out[i];
         
         // Post-attention RMSNorm
-        wubu_rms_norm(B, T, model->d_model, x, layer->post_attn_norm_weight, 1e-6f, normed2);
+        wubu_rms_norm(B, T, D_MODEL, x, layer->post_attn_norm_weight, 1e-6f, normed2);
         
         // MoE (FFN) forward — use quantized path when available
         double t_moe0 = wall_time();
@@ -865,7 +858,7 @@ void wubu_model_forward_from_embd(wubu_model_t *model,
             }
 #endif
             wubu_moe_forward(normed2, B, T, &layer->moe, ffn_out, have_prev_experts ? prev_experts : NULL,
-                             model->n_active_experts, model->n_experts, model->d_model, model->d_ff);
+                             DEF_N_ACTIVE_EXPTS, DEF_N_EXPERTS, D_MODEL, DEF_D_FF);
             have_prev_experts = 1;
 #ifdef GPU_SUPPORT
             layer->moe.gpu_ctx = NULL;  // reset after use
@@ -873,16 +866,16 @@ void wubu_model_forward_from_embd(wubu_model_t *model,
         } else if (model->enable_moe && model->gguf_ctx &&
                    (model->moe_max_layers == 0 || l < model->moe_max_layers)) {
             // Fallback: F32 dequant path
-            if (wubu_moe_load_layer(model->gguf_ctx, l, &layer->moe, model->d_model, model->d_ff, model->n_experts)) {
+            if (wubu_moe_load_layer(model->gguf_ctx, l, &layer->moe, D_MODEL, DEF_D_FF, DEF_N_EXPERTS)) {
                 wubu_moe_forward(normed2, B, T, &layer->moe, ffn_out, NULL,
-                                 model->n_active_experts, model->n_experts, model->d_model, model->d_ff);
+                                 DEF_N_ACTIVE_EXPTS, DEF_N_EXPERTS, D_MODEL, DEF_D_FF);
                 wubu_moe_free_layer(&layer->moe);
             } else {
-                memcpy(ffn_out, normed2, N * model->d_model * sizeof(float));
+                memcpy(ffn_out, normed2, N * D_MODEL * sizeof(float));
             }
         } else {
             // Pass-through when MoE disabled
-            memcpy(ffn_out, normed2, N * model->d_model * sizeof(float));
+            memcpy(ffn_out, normed2, N * D_MODEL * sizeof(float));
         }
         
         double t_moe1 = wall_time();
@@ -891,8 +884,8 @@ void wubu_model_forward_from_embd(wubu_model_t *model,
         }
         
         // Residual: x = x + ffn_out
-        #pragma omp parallel for if(N * model->d_model > 500000)
-        for (int i = 0; i < N * model->d_model; i++) x[i] += ffn_out[i];
+        #pragma omp parallel for if(N * D_MODEL > 500000)
+        for (int i = 0; i < N * D_MODEL; i++) x[i] += ffn_out[i];
         
         // Dump per-layer hidden state (post-MoE residual = next layer's input)
         const char *dump_dir = getenv("DUMP_LAYER_DIR");
@@ -901,7 +894,7 @@ void wubu_model_forward_from_embd(wubu_model_t *model,
             snprintf(fname, sizeof(fname), "%s/our_layer_%d.bin", dump_dir, l);
             FILE *df = fopen(fname, "wb");
             if (df) {
-                fwrite(x, sizeof(float), N * model->d_model, df);
+                fwrite(x, sizeof(float), N * D_MODEL, df);
                 fclose(df);
             }
         }
@@ -914,14 +907,14 @@ void wubu_model_forward_from_embd(wubu_model_t *model,
     // Captures BEFORE final RMSNorm — MTP head receives raw layer 39 output
     float *save_h = model->save_last_hidden;
     if (save_h && N > 0) {
-        memcpy(save_h, x + (N - 1) * model->d_model, model->d_model * sizeof(float));
+        memcpy(save_h, x + (N - 1) * D_MODEL, D_MODEL * sizeof(float));
     }
 
     // Final RMSNorm
     if (model->norm_weight) {
-        float *final_normed = (float *)malloc(N * model->d_model * sizeof(float));
-        wubu_rms_norm(B, T, model->d_model, x, model->norm_weight, 1e-6f, final_normed);
-        memcpy(x, final_normed, N * model->d_model * sizeof(float));
+        float *final_normed = (float *)malloc(N * D_MODEL * sizeof(float));
+        wubu_rms_norm(B, T, D_MODEL, x, model->norm_weight, 1e-6f, final_normed);
+        memcpy(x, final_normed, N * D_MODEL * sizeof(float));
         free(final_normed);
     }
     
@@ -931,8 +924,8 @@ void wubu_model_forward_from_embd(wubu_model_t *model,
     if (model->skip_output_proj) {
         // Copy final hidden states to logits buffer (caller does GPU output proj)
         for (int i = 0; i < N; i++) {
-            memcpy(logits + i * model->vocab_size, x + i * model->d_model,
-                   model->d_model * sizeof(float));
+            memcpy(logits + i * model->vocab_size, x + i * D_MODEL,
+                   D_MODEL * sizeof(float));
         }
     } else if (model->output_weight_q && model->output_weight_type != GGML_TYPE_F32) {
         // Q4_K quantized matmul path
@@ -942,10 +935,10 @@ void wubu_model_forward_from_embd(wubu_model_t *model,
         // uses 1 thread per token when nested=off (default) — correct behavior.
         #pragma omp parallel for if(N > 1)
         for (int i = 0; i < N; i++) {
-            quantized_matmul(x + i * model->d_model,
+            quantized_matmul(x + i * D_MODEL,
                              model->output_weight_q,
                              model->output_weight_type,
-                             model->d_model, model->vocab_size, 0,
+                             D_MODEL, model->vocab_size, 0,
                              logits + i * model->vocab_size);
         }
         // Compare against F32 SGEMM when output_weight is also loaded
@@ -954,11 +947,11 @@ void wubu_model_forward_from_embd(wubu_model_t *model,
             #pragma omp parallel for collapse(2) if(N * model->vocab_size > 100000)
             for (int i = 0; i < N; i++) {
                 for (int j = 0; j < model->vocab_size; j++) {
-                    const float *h_i = x + i * model->d_model;
+                    const float *h_i = x + i * D_MODEL;
                     float *log_i = f32_logits + i * model->vocab_size;
                     double sum = 0.0;
-                    for (int k = 0; k < model->d_model; k++)
-                        sum += (double)h_i[k] * (double)model->output_weight[j * model->d_model + k];
+                    for (int k = 0; k < D_MODEL; k++)
+                        sum += (double)h_i[k] * (double)model->output_weight[j * D_MODEL + k];
                     log_i[j] = (float)sum;
                 }
             }
@@ -980,7 +973,7 @@ void wubu_model_forward_from_embd(wubu_model_t *model,
         }
     } else {
         // Fallback: copy hidden states only (no output weight loaded)
-        memcpy(logits, x, N * model->d_model * sizeof(float));
+        memcpy(logits, x, N * D_MODEL * sizeof(float));
     }
     
     free(x);
@@ -997,7 +990,7 @@ void wubu_model_forward(wubu_model_t *model,
                         float *logits) {
     const int N = B * T;
     // Simple embedding lookup: use token_embd if available, otherwise use file
-    float *embd = (float *)malloc(N * model->d_model * sizeof(float));
+    float *embd = (float *)malloc(N * D_MODEL * sizeof(float));
     if (!embd) { fprintf(stderr, "wubu_model_forward: alloc failed\n"); return; }
 
     if (model->token_embd) {
@@ -1005,8 +998,8 @@ void wubu_model_forward(wubu_model_t *model,
         for (int i = 0; i < N; i++) {
             int tok = token_ids[i];
             if (tok < 0 || tok >= model->vocab_size) tok = 0;
-            memcpy(embd + i * model->d_model, model->token_embd + tok * model->d_model,
-                   model->d_model * sizeof(float));
+            memcpy(embd + i * D_MODEL, model->token_embd + tok * D_MODEL,
+                   D_MODEL * sizeof(float));
         }
     } else if (model->use_embedding_file) {
         // Read from embedding file
@@ -1016,18 +1009,18 @@ void wubu_model_forward(wubu_model_t *model,
             for (int i = 0; i < N; i++) {
                 int tok = token_ids[i];
                 if (tok < 0 || tok >= model->vocab_size) tok = 0;
-                fseek(emb_f, (long)tok * model->d_model * sizeof(float), SEEK_SET);
-                fread(embd + i * model->d_model, sizeof(float), model->d_model, emb_f);
+                fseek(emb_f, (long)tok * D_MODEL * sizeof(float), SEEK_SET);
+                fread(embd + i * D_MODEL, sizeof(float), D_MODEL, emb_f);
             }
             fclose(emb_f);
         } else {
             fprintf(stderr, "wubu_model_forward: cannot open embedding file\n");
-            memset(embd, 0, N * model->d_model * sizeof(float));
+            memset(embd, 0, N * D_MODEL * sizeof(float));
         }
     } else if (model->token_embd_q) {
         // Large vocab: dequantize per-token from mmap'd GGUF blob
         gguf_tensor_info *t_emb = gguf_find_tensor(model->gguf_ctx, "token_embd.weight");
-        int bytes_per_token = (int)(model->d_model * sizeof(float));  // default: F32
+        int bytes_per_token = (int)(D_MODEL * sizeof(float));  // default: F32
         if (t_emb) {
             int64_t n_elems = 1;
             for (int d = 0; d < t_emb->n_dims; d++) n_elems *= t_emb->dims[d];
@@ -1039,10 +1032,10 @@ void wubu_model_forward(wubu_model_t *model,
             if (tok < 0 || tok >= model->vocab_size) tok = 0;
             size_t offset = (size_t)tok * bytes_per_token;
             gguf_dequantize(model->token_embd_q + offset,
-                             model->token_embd_type, model->d_model, embd + i * model->d_model);
+                             model->token_embd_type, D_MODEL, embd + i * D_MODEL);
         }
     } else {
-        memset(embd, 0, N * model->d_model * sizeof(float));
+        memset(embd, 0, N * D_MODEL * sizeof(float));
     }
 
     wubu_model_forward_from_embd(model, embd, B, T, logits);
@@ -1224,13 +1217,13 @@ int wubu_mtp_draft_forward(wubu_model_t *model,
     const int vs = model->vocab_size;
     
     // Per-draft buffers (reuse across B to avoid mallocs)
-    float *h_norm = (float *)malloc(model->d_model * sizeof(float));
-    float *e_norm = (float *)malloc(model->d_model * sizeof(float));
-    float *concat = (float *)malloc(2 * model->d_model * sizeof(float));
-    float *cur = (float *)malloc(model->d_model * sizeof(float));
-    float *temp_attn = (float *)malloc(model->d_model * sizeof(float));
-    float *temp_ffn = (float *)malloc(model->d_model * sizeof(float));
-    float *temp_norm = (float *)malloc(model->d_model * sizeof(float));
+    float *h_norm = (float *)malloc(D_MODEL * sizeof(float));
+    float *e_norm = (float *)malloc(D_MODEL * sizeof(float));
+    float *concat = (float *)malloc(2 * D_MODEL * sizeof(float));
+    float *cur = (float *)malloc(D_MODEL * sizeof(float));
+    float *temp_attn = (float *)malloc(D_MODEL * sizeof(float));
+    float *temp_ffn = (float *)malloc(D_MODEL * sizeof(float));
+    float *temp_norm = (float *)malloc(D_MODEL * sizeof(float));
     
     if (!h_norm || !e_norm || !concat || !cur || !temp_attn || !temp_ffn || !temp_norm) {
         fprintf(stderr, "MTP draft: alloc failed\n");
@@ -1240,22 +1233,22 @@ int wubu_mtp_draft_forward(wubu_model_t *model,
     }
     
     // Step 1: h_norm = rms_norm(x, hnorm)
-    wubu_rms_norm(1, 1, model->d_model, x, mtp->nextn_hnorm, 1e-6f, h_norm);
+    wubu_rms_norm(1, 1, D_MODEL, x, mtp->nextn_hnorm, 1e-6f, h_norm);
     
     // Process each draft token
     for (int b = 0; b < B; b++) {
-        const float *embd_b = token_embd + b * model->d_model;
+        const float *embd_b = token_embd + b * D_MODEL;
         float *logits_b = logits_out + b * vs;
         
         // Step 2: e_norm = rms_norm(token_embd[b], enorm)
-        wubu_rms_norm(1, 1, model->d_model, embd_b, mtp->nextn_enorm, 1e-6f, e_norm);
+        wubu_rms_norm(1, 1, D_MODEL, embd_b, mtp->nextn_enorm, 1e-6f, e_norm);
         
         // Step 3: concat = [e_norm | h_norm] (llama.cpp order: ggml_concat(e_norm, h_norm, 0))
-        memcpy(concat, e_norm, model->d_model * sizeof(float));
-        memcpy(concat + model->d_model, h_norm, model->d_model * sizeof(float));
+        memcpy(concat, e_norm, D_MODEL * sizeof(float));
+        memcpy(concat + D_MODEL, h_norm, D_MODEL * sizeof(float));
         
         // Step 4: cur = eh_proj @ concat (F32 SGEMM)
-        for (int j = 0; j < model->d_model; j++) {
+        for (int j = 0; j < D_MODEL; j++) {
             double sum = 0.0;
             for (int k = 0; k < mtp->nextn_eh_proj_dim; k++)
                 sum += (double)concat[k] * (double)mtp->nextn_eh_proj_f32[j * mtp->nextn_eh_proj_dim + k];
@@ -1264,40 +1257,40 @@ int wubu_mtp_draft_forward(wubu_model_t *model,
         
         // Step 5: Forward through blk.40 (GQA+MoE)
         // Pre-attention RMSNorm
-        wubu_rms_norm(1, 1, model->d_model, cur, blk40->attn_norm_weight, 1e-6f, temp_norm);
+        wubu_rms_norm(1, 1, D_MODEL, cur, blk40->attn_norm_weight, 1e-6f, temp_norm);
         
         // GQA forward with KV cache
         float *k_out = mtp->k_cache + (size_t)(mtp->cache_len + b) * mtp->kv_dim;
         float *v_out = mtp->v_cache + (size_t)(mtp->cache_len + b) * mtp->kv_dim;
-        wubu_gqa_forward(temp_norm, 1, 1, &blk40->gqa, model->d_model, temp_attn,
+        wubu_gqa_forward(temp_norm, 1, 1, &blk40->gqa, D_MODEL, temp_attn,
                          mtp->k_cache, mtp->v_cache, mtp->cache_len + b,
                          k_out, v_out,
                          blk40->gqa.head_dim, blk40->gqa.q_heads, blk40->gqa.kv_heads);
         
         // Residual
-        for (int i = 0; i < model->d_model; i++) cur[i] += temp_attn[i];
+        for (int i = 0; i < D_MODEL; i++) cur[i] += temp_attn[i];
         
         // Post-attention RMSNorm
-        wubu_rms_norm(1, 1, model->d_model, cur, blk40->post_attn_norm_weight, 1e-6f, temp_norm);
+        wubu_rms_norm(1, 1, D_MODEL, cur, blk40->post_attn_norm_weight, 1e-6f, temp_norm);
         
         // MoE forward
         if (blk40->moe.loaded) {
             wubu_moe_forward(temp_norm, 1, 1, &blk40->moe, temp_ffn, NULL,
-                             model->n_active_experts, model->n_experts, model->d_model, model->d_ff);
+                             DEF_N_ACTIVE_EXPTS, DEF_N_EXPERTS, D_MODEL, DEF_D_FF);
         } else {
-            memcpy(temp_ffn, temp_norm, model->d_model * sizeof(float));
+            memcpy(temp_ffn, temp_norm, D_MODEL * sizeof(float));
         }
         
         // Residual
-        for (int i = 0; i < model->d_model; i++) cur[i] += temp_ffn[i];
+        for (int i = 0; i < D_MODEL; i++) cur[i] += temp_ffn[i];
         
         // Step 6: shared_head_norm
-        wubu_rms_norm(1, 1, model->d_model, cur, mtp->nextn_shared_head_norm, 1e-6f, temp_norm);
+        wubu_rms_norm(1, 1, D_MODEL, cur, mtp->nextn_shared_head_norm, 1e-6f, temp_norm);
         
         // Step 7: output projection (via main model's output.weight)
         if (model->output_weight_q) {
             quantized_matmul(temp_norm, model->output_weight_q, model->output_weight_type,
-                            model->d_model, vs, 0, logits_b);
+                            D_MODEL, vs, 0, logits_b);
         } else {
             memset(logits_b, 0, vs * sizeof(float));
         }
@@ -1377,19 +1370,19 @@ void wubu_model_backward_from_embd(
     const wubu_model_t *model,
     const float *embeddings,
     const float *logits, const float *d_logits,
-    const float *saved_normed,     // [n_layers * N * model->d_model]
-    const float *saved_attn_out,   // [n_layers * N * model->d_model]
-    const float *saved_normed2,    // [n_layers * N * model->d_model]
-    const float *saved_ffn_out,    // [n_layers * N * model->d_model]
+    const float *saved_normed,     // [n_layers * N * D_MODEL]
+    const float *saved_attn_out,   // [n_layers * N * D_MODEL]
+    const float *saved_normed2,    // [n_layers * N * D_MODEL]
+    const float *saved_ffn_out,    // [n_layers * N * D_MODEL]
     float *d_embeddings,
     int B, int T)
 {
     const int N = B * T;
     const int n_layers = model->n_layers;
-    const int layer_sz = N * model->d_model;
+    const int layer_sz = N * D_MODEL;
     
-    float *d_x = (float *)malloc(N * model->d_model * sizeof(float));
-    memcpy(d_x, d_logits, N * model->d_model * sizeof(float));
+    float *d_x = (float *)malloc(N * D_MODEL * sizeof(float));
+    memcpy(d_x, d_logits, N * D_MODEL * sizeof(float));
     
     // Per-layer temp state buffers (reused via ssm_states/conv_states in model)
     // For exact backward, we need to re-run the forward with save
@@ -1401,19 +1394,19 @@ void wubu_model_backward_from_embd(
         const float *attn_out = saved_attn_out + l * layer_sz;
         const float *normed2 = saved_normed2 + l * layer_sz;
         
-        float *d_ffn_out = (float *)malloc(N * model->d_model * sizeof(float));
-        float *d_x_after_attn = (float *)malloc(N * model->d_model * sizeof(float));
-        float *d_attn_out = (float *)malloc(N * model->d_model * sizeof(float));
+        float *d_ffn_out = (float *)malloc(N * D_MODEL * sizeof(float));
+        float *d_x_after_attn = (float *)malloc(N * D_MODEL * sizeof(float));
+        float *d_attn_out = (float *)malloc(N * D_MODEL * sizeof(float));
         memcpy(d_ffn_out, d_x, layer_sz);
         memcpy(d_x_after_attn, d_x, layer_sz);
         
         // Post-attention RMSNorm backward
-        wubu_rms_norm_backward(B, T, model->d_model, normed2, layer->post_attn_norm_weight,
+        wubu_rms_norm_backward(B, T, D_MODEL, normed2, layer->post_attn_norm_weight,
                                1e-6f, d_ffn_out, d_x_after_attn);
         memcpy(d_attn_out, d_x_after_attn, layer_sz);
         
         // Layer backward — exact with saved intermediates
-        float *d_normed = (float *)calloc(N * model->d_model, sizeof(float));
+        float *d_normed = (float *)calloc(N * D_MODEL, sizeof(float));
         
         if (layer->is_ssm) {
             // Re-run SSM forward WITH save to capture intermediates for backward
@@ -1480,7 +1473,7 @@ void wubu_model_backward_from_embd(
             memcpy(saved_ssm_state, ssm_state_tmp, state_sz * sizeof(float));
             
             // Run forward with save — attn_out goes to a dummy buffer
-            float *fwd_out = (float *)malloc(N * model->d_model * sizeof(float));
+            float *fwd_out = (float *)malloc(N * D_MODEL * sizeof(float));
             wubu_ssm_forward_save(normed, B, T, &layer->ssm,
                                    ssm_state_tmp, conv_state_tmp,
                                    fwd_out, &save);
@@ -1547,12 +1540,12 @@ void wubu_model_backward_from_embd(
             save.attn_out_pre_gate = attn_pre_gate_b;
             
             // Run forward with save
-            float *fwd_out = (float *)malloc(N * model->d_model * sizeof(float));
-            wubu_gqa_forward_save(normed, B, T, &layer->gqa, model->d_model, fwd_out, &save,
+            float *fwd_out = (float *)malloc(N * D_MODEL * sizeof(float));
+            wubu_gqa_forward_save(normed, B, T, &layer->gqa, D_MODEL, fwd_out, &save,
                                    layer->gqa.head_dim, layer->gqa.q_heads, layer->gqa.kv_heads);
             
             // Run exact backward
-            wubu_gqa_backward(B, T, model->d_model, normed,
+            wubu_gqa_backward(B, T, D_MODEL, normed,
                               save.Q_norm, save.Q_raw,
                               save.K_norm, save.K_raw,
                               save.V,
@@ -1569,13 +1562,13 @@ void wubu_model_backward_from_embd(
         }
         
         // Pre-attention RMSNorm backward
-        float *d_x_pre_attn = (float *)malloc(N * model->d_model * sizeof(float));
+        float *d_x_pre_attn = (float *)malloc(N * D_MODEL * sizeof(float));
         memset(d_x_pre_attn, 0, layer_sz);
-        wubu_rms_norm_backward(B, T, model->d_model, normed, layer->attn_norm_weight,
+        wubu_rms_norm_backward(B, T, D_MODEL, normed, layer->attn_norm_weight,
                                1e-6f, d_normed, d_x_pre_attn);
         
         // Residual: x_pre_attn also feeds x_after_attn = x_pre_attn + attn_out
-        for (int i = 0; i < N * model->d_model; i++)
+        for (int i = 0; i < N * D_MODEL; i++)
             d_x_pre_attn[i] += d_x_after_attn[i];
         
         memcpy(d_x, d_x_pre_attn, layer_sz);
@@ -1587,7 +1580,7 @@ void wubu_model_backward_from_embd(
         free(d_x_pre_attn);
     }
     
-    memcpy(d_embeddings, d_x, N * model->d_model * sizeof(float));
+    memcpy(d_embeddings, d_x, N * D_MODEL * sizeof(float));
     free(d_x);
 }
 

@@ -212,10 +212,10 @@ void wubu_moe_backward(const float *d_output, int B, int T,
                        float *d_up_shexp,
                        float *d_down_shexp)
 {
-    const int n_experts = N_EXPERTS;
-    const int n_active_experts = N_ACTIVE_EXPTS;
+    const int n_experts = DEF_N_EXPERTS;
+    const int n_active_experts = DEF_N_ACTIVE_EXPTS;
     const int d_model = D_MODEL;
-    const int d_ff = D_FF;
+    const int d_ff = DEF_D_FF;
     float *x = (float *)normed2;
     float *d_x = d_normed2;
     int *selected_experts = NULL;
@@ -276,7 +276,7 @@ void wubu_moe_backward(const float *d_output, int B, int T,
         // ===== ROUTED EXPERT BACKWARD =====
         if (has_expert_weights && has_router) {
             // Compute d_wgt for each active expert
-            float d_wgt[64]; // max N_ACTIVE_EXPTS
+            float d_wgt[64]; // max DEF_N_ACTIVE_EXPTS
             for (int k = 0; k < n_active_experts; k++) {
                 int e = ind_s[k];
                 if (e < 0 || wt_s[k] < 1e-30f) { d_wgt[k] = 0.0f; continue; }
@@ -318,7 +318,7 @@ void wubu_moe_backward(const float *d_output, int B, int T,
             for (int k = 0; k < n_active_experts; k++)
                 if (ind_s[k] >= 0) sum_dw_s += d_wgt[k] * scores_s[ind_s[k]];
 
-            float d_softmax[256]; // max N_EXPERTS
+            float d_softmax[256]; // max DEF_N_EXPERTS
             memset(d_softmax, 0, sizeof(d_softmax));
             for (int k = 0; k < n_active_experts; k++) {
                 int e = ind_s[k];

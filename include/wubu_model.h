@@ -305,7 +305,7 @@ typedef struct wubu_model_t {
     // Expert selection recorder (for demoscene profiling, P3 prefetch matrix)
     // Set to a [n_layers * MAX_EXPERT_RECORDER_TOKENS][N_ACTIVE_EXPTS] buffer before forward.
     // Captured from wubu_moe_forward's selected_experts output parameter.
-    int (*expert_recorder)[N_ACTIVE_EXPTS];
+    int (*expert_recorder)[DEF_N_ACTIVE_EXPTS];
     int expert_recorder_tokens;  // number of tokens recorded so far
 
     // MoE test: only load MoE for first N layers (0 = all)
@@ -329,7 +329,7 @@ typedef struct wubu_model_t {
     // Records which 8 experts each layer selected on the last forward pass.
     // Expert prefetch history (P3: prompt-aware prefetch matrix)
     // Records which 8 experts each layer selected on the last forward pass.
-    int expert_history[40][N_ACTIVE_EXPTS];
+    int expert_history[40][DEF_N_ACTIVE_EXPTS];
     uint64_t last_prompt_hash;
     bool expert_history_valid;
 

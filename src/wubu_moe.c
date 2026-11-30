@@ -37,7 +37,7 @@ int wubu_moe_load_layer(gguf_ctx *ctx, int layer, moe_weights_t *moe, int d_mode
     const char *prefix = (g_tensor_naming == 1) ? "model.layers." : "blk.";
     // Note: we don't have access to g_adapter here, so we use the resolved names from wubu_model.c
 
-    // Router: ffn_gate_inp.weight [D_MODEL, N_EXPERTS]
+    // Router: ffn_gate_inp.weight [D_MODEL, DEF_N_EXPERTS]
     snprintf(name, sizeof(name), "%s.%d.ffn_gate_inp.weight", prefix, layer);
     gguf_tensor_info *t = gguf_find_tensor(ctx, name);
     if (!t) { fprintf(stderr, "MoE load: missing %s\n", name); return 0; }
@@ -45,7 +45,7 @@ int wubu_moe_load_layer(gguf_ctx *ctx, int layer, moe_weights_t *moe, int d_mode
     if (!gguf_read_tensor_f32(ctx, t, moe->ffn_gate_inp, d_model * n_experts))
         { fprintf(stderr, "MoE load: failed %s\n", name); return 0; }
 
-    // Expert gate [D_MODEL, D_FF, N_EXPERTS]
+    // Expert gate [D_MODEL, DEF_D_FF, DEF_N_EXPERTS]
     snprintf(name, sizeof(name), "%s.%d.ffn_gate_exps.weight", prefix, layer);
     t = gguf_find_tensor(ctx, name);
     if (!t) { fprintf(stderr, "MoE load: missing %s\n", name); return 0; }
@@ -54,7 +54,7 @@ int wubu_moe_load_layer(gguf_ctx *ctx, int layer, moe_weights_t *moe, int d_mode
     if (!gguf_read_tensor_f32(ctx, t, moe->ffn_gate_exps, n))
         { fprintf(stderr, "MoE load: failed %s\n", name); return 0; }
 
-    // Expert up [D_MODEL, D_FF, N_EXPERTS]
+    // Expert up [D_MODEL, DEF_D_FF, DEF_N_EXPERTS]
     snprintf(name, sizeof(name), "%s.%d.ffn_up_exps.weight", prefix, layer);
     t = gguf_find_tensor(ctx, name);
     if (!t) { fprintf(stderr, "MoE load: missing %s\n", name); return 0; }
@@ -62,7 +62,7 @@ int wubu_moe_load_layer(gguf_ctx *ctx, int layer, moe_weights_t *moe, int d_mode
     if (!gguf_read_tensor_f32(ctx, t, moe->ffn_up_exps, n))
         { fprintf(stderr, "MoE load: failed %s\n", name); return 0; }
 
-    // Expert down [D_FF, D_MODEL, N_EXPERTS]
+    // Expert down [DEF_D_FF, D_MODEL, DEF_N_EXPERTS]
     snprintf(name, sizeof(name), "%s.%d.ffn_down_exps.weight", prefix, layer);
     t = gguf_find_tensor(ctx, name);
     if (!t) { fprintf(stderr, "MoE load: missing %s\n", name); return 0; }
@@ -71,7 +71,7 @@ int wubu_moe_load_layer(gguf_ctx *ctx, int layer, moe_weights_t *moe, int d_mode
     if (!gguf_read_tensor_f32(ctx, t, moe->ffn_down_exps, n))
         { fprintf(stderr, "MoE load: failed %s\n", name); return 0; }
 
-    // Shared expert gate [D_MODEL, D_FF] (using d_ff as SHARED_D_FF)
+    // Shared expert gate [D_MODEL, DEF_D_FF] (using d_ff as SHARED_D_FF)
     snprintf(name, sizeof(name), "%s.%d.ffn_gate_shexp.weight", prefix, layer);
     t = gguf_find_tensor(ctx, name);
     if (!t) { fprintf(stderr, "MoE load: missing %s\n", name); return 0; }
@@ -79,7 +79,7 @@ int wubu_moe_load_layer(gguf_ctx *ctx, int layer, moe_weights_t *moe, int d_mode
     if (!gguf_read_tensor_f32(ctx, t, moe->ffn_gate_shexp, d_model * d_ff))
         { fprintf(stderr, "MoE load: failed %s\n", name); return 0; }
 
-    // Shared expert up [D_MODEL, D_FF]
+    // Shared expert up [D_MODEL, DEF_D_FF]
     snprintf(name, sizeof(name), "%s.%d.ffn_up_shexp.weight", prefix, layer);
     t = gguf_find_tensor(ctx, name);
     if (!t) { fprintf(stderr, "MoE load: missing %s\n", name); return 0; }
@@ -87,7 +87,7 @@ int wubu_moe_load_layer(gguf_ctx *ctx, int layer, moe_weights_t *moe, int d_mode
     if (!gguf_read_tensor_f32(ctx, t, moe->ffn_up_shexp, d_model * d_ff))
         { fprintf(stderr, "MoE load: failed %s\n", name); return 0; }
 
-    // Shared expert down [D_FF, D_MODEL]
+    // Shared expert down [DEF_D_FF, D_MODEL]
     snprintf(name, sizeof(name), "%s.%d.ffn_down_shexp.weight", prefix, layer);
     t = gguf_find_tensor(ctx, name);
     if (!t) { fprintf(stderr, "MoE load: missing %s\n", name); return 0; }
@@ -162,15 +162,15 @@ void wubu_moe_router_only(const float *x, int B, int T,
                           const moe_weights_t *w,
                           int *indices_out) {
     int N = B * T;
-    float *scores = (float *)malloc(N * N_EXPERTS * sizeof(float));
+    float *scores = (float *)malloc(N * DEF_N_EXPERTS * sizeof(float));
     if (!scores) return;
 
     // Step 1: Router scores: x_s @ ffn_gate_inp [2048] @ [2048, 256] -> [256]
     #pragma omp parallel for if(N > 1)
     for (int s = 0; s < N; s++) {
         const float *x_s = x + s * D_MODEL;
-        float *score_s = scores + s * N_EXPERTS;
-        for (int e = 0; e < N_EXPERTS; e++) {
+        float *score_s = scores + s * DEF_N_EXPERTS;
+        for (int e = 0; e < DEF_N_EXPERTS; e++) {
             float sum = 0.0f;
             for (int k = 0; k < D_MODEL; k++)
                 sum += x_s[k] * w->ffn_gate_inp[k + e * D_MODEL];
@@ -180,44 +180,44 @@ void wubu_moe_router_only(const float *x, int B, int T,
 
     // Step 2: Softmax + top-8 per token
     for (int s = 0; s < N; s++) {
-        float *score_s = scores + s * N_EXPERTS;
-        int *idx_s = indices_out + s * N_ACTIVE_EXPTS;
+        float *score_s = scores + s * DEF_N_EXPERTS;
+        int *idx_s = indices_out + s * DEF_N_ACTIVE_EXPTS;
 
         // Softmax with numerical stability
         float max_s = score_s[0];
-        for (int e = 1; e < N_EXPERTS; e++)
+        for (int e = 1; e < DEF_N_EXPERTS; e++)
             if (score_s[e] > max_s) max_s = score_s[e];
 
         float sum_exp = 0.0f;
-        for (int e = 0; e < N_EXPERTS; e++)
+        for (int e = 0; e < DEF_N_EXPERTS; e++)
             sum_exp += expf(score_s[e] - max_s);
         float inv_sum = 1.0f / (sum_exp + 1e-30f);
 
         // Top-8 single pass
-        float temp_w[N_ACTIVE_EXPTS];
-        int   temp_i[N_ACTIVE_EXPTS];
+        float temp_w[DEF_N_ACTIVE_EXPTS];
+        int   temp_i[DEF_N_ACTIVE_EXPTS];
 
         // Initialize with first 8
-        for (int k = 0; k < N_ACTIVE_EXPTS; k++) {
+        for (int k = 0; k < DEF_N_ACTIVE_EXPTS; k++) {
             temp_i[k] = k;
             temp_w[k] = expf(score_s[k] - max_s) * inv_sum;
         }
         // Sort ascending (worst first)
-        for (int i = 0; i < N_ACTIVE_EXPTS-1; i++)
-            for (int j = i+1; j < N_ACTIVE_EXPTS; j++)
+        for (int i = 0; i < DEF_N_ACTIVE_EXPTS-1; i++)
+            for (int j = i+1; j < DEF_N_ACTIVE_EXPTS; j++)
                 if (temp_w[i] > temp_w[j]) {
                     float tw = temp_w[i]; temp_w[i] = temp_w[j]; temp_w[j] = tw;
                     int ti = temp_i[i]; temp_i[i] = temp_i[j]; temp_i[j] = ti;
                 }
 
         // Remaining 248 experts: replace worst if better
-        for (int e = N_ACTIVE_EXPTS; e < N_EXPERTS; e++) {
+        for (int e = DEF_N_ACTIVE_EXPTS; e < DEF_N_EXPERTS; e++) {
             float val = expf(score_s[e] - max_s) * inv_sum;
             if (val > temp_w[0]) {
                 temp_w[0] = val;
                 temp_i[0] = e;
                 int pos = 0;
-                while (pos + 1 < N_ACTIVE_EXPTS && temp_w[pos] > temp_w[pos+1]) {
+                while (pos + 1 < DEF_N_ACTIVE_EXPTS && temp_w[pos] > temp_w[pos+1]) {
                     float tw = temp_w[pos]; temp_w[pos] = temp_w[pos+1]; temp_w[pos+1] = tw;
                     int ti = temp_i[pos]; temp_i[pos] = temp_i[pos+1]; temp_i[pos+1] = ti;
                     pos++;
@@ -226,7 +226,7 @@ void wubu_moe_router_only(const float *x, int B, int T,
         }
 
         // Write output
-        for (int k = 0; k < N_ACTIVE_EXPTS; k++)
+        for (int k = 0; k < DEF_N_ACTIVE_EXPTS; k++)
             idx_s[k] = temp_i[k];
     }
 
@@ -247,7 +247,7 @@ int wubu_moe_load_layer_quant(gguf_ctx *ctx, int layer,
     extern int g_tensor_naming;
     const char *prefix = (g_tensor_naming == 1) ? "model.layers." : "blk.";
 
-    // Expert gate — quantized [D_MODEL, D_FF, N_EXPERTS]
+    // Expert gate — quantized [D_MODEL, DEF_D_FF, DEF_N_EXPERTS]
     snprintf(name, sizeof(name), "%s.%d.ffn_gate_exps.weight", prefix, layer);
     gguf_tensor_info *t = gguf_find_tensor(ctx, name);
     if (!t) { fprintf(stderr, "MoE quant load: missing %s\n", name); return 0; }
@@ -262,7 +262,7 @@ int wubu_moe_load_layer_quant(gguf_ctx *ctx, int layer,
     memcpy(gate_q, src, raw_sz);  // first expert only (expert 0)
     if (gate_raw_size) *gate_raw_size = raw_sz;
 
-    // Expert up — quantized [D_MODEL, D_FF, N_EXPERTS]
+    // Expert up — quantized [D_MODEL, DEF_D_FF, DEF_N_EXPERTS]
     snprintf(name, sizeof(name), "%s.%d.ffn_up_exps.weight", prefix, layer);
     t = gguf_find_tensor(ctx, name);
     if (!t) { fprintf(stderr, "MoE quant load: missing %s\n", name); return 0; }
@@ -271,7 +271,7 @@ int wubu_moe_load_layer_quant(gguf_ctx *ctx, int layer,
     memcpy(up_q, src, raw_sz);
     if (up_raw_size) *up_raw_size = raw_sz;
 
-    // Expert down — quantized [D_FF, D_MODEL, N_EXPERTS]
+    // Expert down — quantized [DEF_D_FF, D_MODEL, DEF_N_EXPERTS]
     snprintf(name, sizeof(name), "%s.%d.ffn_down_exps.weight", prefix, layer);
     t = gguf_find_tensor(ctx, name);
     if (!t) { fprintf(stderr, "MoE quant load: missing %s\n", name); return 0; }
@@ -285,14 +285,14 @@ int wubu_moe_load_layer_quant(gguf_ctx *ctx, int layer,
 }
 
 // Compute one expert with on-the-fly IQ2_XXS dequant dot product
-// gate_q/up_q: quantized weight for one expert [D_MODEL, D_FF], column-major
-// down_q: quantized weight for one expert [D_FF, D_MODEL], column-major
-// temp: [D_FF * 3] scratch
+// gate_q/up_q: quantized weight for one expert [D_MODEL, DEF_D_FF], column-major
+// down_q: quantized weight for one expert [DEF_D_FF, D_MODEL], column-major
+// temp: [DEF_D_FF * 3] scratch
 void moe_expert_forward_dequant(const float *x,
                                 const uint8_t *gate_q, const uint8_t *up_q, const uint8_t *down_q,
                                 float *temp, float *output,
                                 int d_model, int d_ff) {
-    // Uses legacy IQ2_XXS kernel which assumes D_MODEL=2048, D_FF=512
+    // Uses legacy IQ2_XXS kernel which assumes D_MODEL=2048, DEF_D_FF=512
     // For dynamic dimensions, we'd need a new dequant kernel
     // This path is legacy - main path uses quantized matmul in wubu_moe_forward
     (void)x; (void)gate_q; (void)up_q; (void)down_q; (void)temp; (void)output;
@@ -311,13 +311,13 @@ void wubu_moe_forward(const float *x, int B, int T,
     int N = B * T;
     
     // Allocate scratch
-    float *scores = (float *)malloc(N * N_EXPERTS * sizeof(float));
-    int *topk_indices = (int *)malloc(N * N_ACTIVE_EXPTS * sizeof(int));
-    float *topk_weights = (float *)malloc(N * N_ACTIVE_EXPTS * sizeof(float));
+    float *scores = (float *)malloc(N * DEF_N_EXPERTS * sizeof(float));
+    int *topk_indices = (int *)malloc(N * DEF_N_ACTIVE_EXPTS * sizeof(int));
+    float *topk_weights = (float *)malloc(N * DEF_N_ACTIVE_EXPTS * sizeof(float));
     float *shared_gate_all = (float *)malloc(N * SHARED_D_FF * sizeof(float));
     float *shared_up_all = (float *)malloc(N * SHARED_D_FF * sizeof(float));
     float *shared_act_all = (float *)malloc(N * SHARED_D_FF * sizeof(float));
-    float *expert_temp_all = (float *)malloc(N * D_FF * 3 * sizeof(float));
+    float *expert_temp_all = (float *)malloc(N * DEF_D_FF * 3 * sizeof(float));
     
     if (!scores || !topk_indices || !topk_weights || !shared_gate_all || !shared_up_all || !shared_act_all || !expert_temp_all) {
         fprintf(stderr, "MoE forward: allocation failed\n");
@@ -337,13 +337,13 @@ void wubu_moe_forward(const float *x, int B, int T,
          * the selector swaps. */
         for (int s = 0; s < N; s++) {
             const float *x_s = x + s * D_MODEL;
-            int *indices_s = topk_indices + s * N_ACTIVE_EXPTS;
-            float *weights_s = topk_weights + s * N_ACTIVE_EXPTS;
+            int *indices_s = topk_indices + s * DEF_N_ACTIVE_EXPTS;
+            float *weights_s = topk_weights + s * DEF_N_ACTIVE_EXPTS;
             if (w->router->route(w->router->ctx, x_s, D_MODEL,
-                                 N_ACTIVE_EXPTS, indices_s, weights_s) != 0) {
-                for (int k = 0; k < N_ACTIVE_EXPTS; k++) {
+                                 DEF_N_ACTIVE_EXPTS, indices_s, weights_s) != 0) {
+                for (int k = 0; k < DEF_N_ACTIVE_EXPTS; k++) {
                     indices_s[k] = k;
-                    weights_s[k] = 1.0f / N_ACTIVE_EXPTS;
+                    weights_s[k] = 1.0f / DEF_N_ACTIVE_EXPTS;
                 }
             }
         }
@@ -354,13 +354,13 @@ void wubu_moe_forward(const float *x, int B, int T,
         // selected scores (normalization cancels to same relative weights).
         for (int s = 0; s < N; s++) {
             const float *x_s = x + s * D_MODEL;
-            const int *idx_s = w->precomputed_indices + s * N_ACTIVE_EXPTS;
-            int *indices_s = topk_indices + s * N_ACTIVE_EXPTS;
-            float *weights_s = topk_weights + s * N_ACTIVE_EXPTS;
+            const int *idx_s = w->precomputed_indices + s * DEF_N_ACTIVE_EXPTS;
+            int *indices_s = topk_indices + s * DEF_N_ACTIVE_EXPTS;
+            float *weights_s = topk_weights + s * DEF_N_ACTIVE_EXPTS;
 
             // Compute scores for selected 8 experts: x_s @ ffn_gate_inp[:, e]
-            float scores8[N_ACTIVE_EXPTS];
-            for (int k = 0; k < N_ACTIVE_EXPTS; k++) {
+            float scores8[DEF_N_ACTIVE_EXPTS];
+            for (int k = 0; k < DEF_N_ACTIVE_EXPTS; k++) {
                 int e = idx_s[k];
                 float sum = 0.0f;
                 for (int i = 0; i < D_MODEL; i++)
@@ -370,14 +370,14 @@ void wubu_moe_forward(const float *x, int B, int T,
 
             // Softmax over selected 8
             float max_s = scores8[0];
-            for (int k = 1; k < N_ACTIVE_EXPTS; k++)
+            for (int k = 1; k < DEF_N_ACTIVE_EXPTS; k++)
                 if (scores8[k] > max_s) max_s = scores8[k];
             float sum_exp = 0.0f;
-            for (int k = 0; k < N_ACTIVE_EXPTS; k++)
+            for (int k = 0; k < DEF_N_ACTIVE_EXPTS; k++)
                 sum_exp += expf(scores8[k] - max_s);
             float inv_sum = 1.0f / (sum_exp + 1e-30f);
             float tw = 0.0f;
-            for (int k = 0; k < N_ACTIVE_EXPTS; k++) {
+            for (int k = 0; k < DEF_N_ACTIVE_EXPTS; k++) {
                 float w_val = expf(scores8[k] - max_s) * inv_sum;
                 weights_s[k] = w_val;
                 indices_s[k] = idx_s[k];
@@ -386,7 +386,7 @@ void wubu_moe_forward(const float *x, int B, int T,
             // Normalize top-k weights to sum to 1
             if (tw > 1e-30f) {
                 float inv_tw = 1.0f / tw;
-                for (int k = 0; k < N_ACTIVE_EXPTS; k++)
+                for (int k = 0; k < DEF_N_ACTIVE_EXPTS; k++)
                     weights_s[k] *= inv_tw;
             }
         }
@@ -399,50 +399,50 @@ void wubu_moe_forward(const float *x, int B, int T,
         // (Using softmax — the model was trained with softmax routing.
         //  Sigmoid gating is a training-time optimization for load balancing.)
         for (int s = 0; s < N; s++) {
-            float *score_s = scores + s * N_EXPERTS;
+            float *score_s = scores + s * DEF_N_EXPERTS;
 
             // Find max for numerical stability
             float max_s = score_s[0];
-            for (int e = 1; e < N_EXPERTS; e++)
+            for (int e = 1; e < DEF_N_EXPERTS; e++)
                 if (score_s[e] > max_s) max_s = score_s[e];
 
             // Compute softmax denominator
             float sum_exp = 0.0f;
-            for (int e = 0; e < N_EXPERTS; e++)
+            for (int e = 0; e < DEF_N_EXPERTS; e++)
                 sum_exp += expf(score_s[e] - max_s);
             float inv_sum = 1.0f / (sum_exp + 1e-30f);
 
             // Compute softmax values
-            float softmax_vals[N_EXPERTS];
-            for (int e = 0; e < N_EXPERTS; e++)
+            float softmax_vals[DEF_N_EXPERTS];
+            for (int e = 0; e < DEF_N_EXPERTS; e++)
                 softmax_vals[e] = expf(score_s[e] - max_s) * inv_sum;
 
             // Find top-k indices — single pass O(E·K)
-            int *indices_s = topk_indices + s * N_ACTIVE_EXPTS;
-            float *weights_s = topk_weights + s * N_ACTIVE_EXPTS;
+            int *indices_s = topk_indices + s * DEF_N_ACTIVE_EXPTS;
+            float *weights_s = topk_weights + s * DEF_N_ACTIVE_EXPTS;
 
             // Initialize with first k elements
-            for (int k = 0; k < N_ACTIVE_EXPTS; k++) {
+            for (int k = 0; k < DEF_N_ACTIVE_EXPTS; k++) {
                 indices_s[k] = k;
                 weights_s[k] = softmax_vals[k];
             }
             // Sort first k ascending (worst first)
-            for (int i = 0; i < N_ACTIVE_EXPTS-1; i++)
-                for (int j = i+1; j < N_ACTIVE_EXPTS; j++)
+            for (int i = 0; i < DEF_N_ACTIVE_EXPTS-1; i++)
+                for (int j = i+1; j < DEF_N_ACTIVE_EXPTS; j++)
                     if (weights_s[i] > weights_s[j]) {
                         float tmp_w = weights_s[i]; weights_s[i] = weights_s[j]; weights_s[j] = tmp_w;
                         int tmp_i = indices_s[i]; indices_s[i] = indices_s[j]; indices_s[j] = tmp_i;
                     }
 
             // Single pass: for each remaining expert, replace worst if better
-            for (int e = N_ACTIVE_EXPTS; e < N_EXPERTS; e++) {
+            for (int e = DEF_N_ACTIVE_EXPTS; e < DEF_N_EXPERTS; e++) {
                 float val = softmax_vals[e];
                 if (val > weights_s[0]) {  // better than worst in top-k
                     weights_s[0] = val;
                     indices_s[0] = e;
                     // Bubble down to maintain sorted order (worst first)
                     int pos = 0;
-                    while (pos + 1 < N_ACTIVE_EXPTS && weights_s[pos] > weights_s[pos+1]) {
+                    while (pos + 1 < DEF_N_ACTIVE_EXPTS && weights_s[pos] > weights_s[pos+1]) {
                         float tw = weights_s[pos]; weights_s[pos] = weights_s[pos+1]; weights_s[pos+1] = tw;
                         int ti = indices_s[pos]; indices_s[pos] = indices_s[pos+1]; indices_s[pos+1] = ti;
                         pos++;
@@ -452,10 +452,10 @@ void wubu_moe_forward(const float *x, int B, int T,
 
             // Normalize top-k weights to sum to 1
             float sum_w = 0.0f;
-            for (int k = 0; k < N_ACTIVE_EXPTS; k++) sum_w += weights_s[k];
+            for (int k = 0; k < DEF_N_ACTIVE_EXPTS; k++) sum_w += weights_s[k];
             if (sum_w > 1e-30f) {
                 float inv_sum_w = 1.0f / sum_w;
-                for (int k = 0; k < N_ACTIVE_EXPTS; k++) weights_s[k] *= inv_sum_w;
+                for (int k = 0; k < DEF_N_ACTIVE_EXPTS; k++) weights_s[k] *= inv_sum_w;
             }
         }
     }
@@ -473,8 +473,8 @@ void wubu_moe_forward(const float *x, int B, int T,
         for (int s = 0; s < N; s++) {
             const float *x_s = x + s * D_MODEL;
             float *out_s = output + s * D_MODEL;
-            int *indices_s = topk_indices + s * N_ACTIVE_EXPTS;
-            float *weights_s = topk_weights + s * N_ACTIVE_EXPTS;
+            int *indices_s = topk_indices + s * DEF_N_ACTIVE_EXPTS;
+            float *weights_s = topk_weights + s * DEF_N_ACTIVE_EXPTS;
             
             // Thread-local buffers (each thread gets its own)
             float shared_gate[SHARED_D_FF];
@@ -530,12 +530,12 @@ void wubu_moe_forward(const float *x, int B, int T,
         for (int k = 0; k < d_model; k++) {
             float sum = 0.0f;
             for (int j = 0; j < d_ff; j++) {
-                sum += gate_shared[j] * up_shared[j] * w->ffn_down_shexp[k + j * d_model];  // [D_MODEL, D_FF] transposed
+                sum += gate_shared[j] * up_shared[j] * w->ffn_down_shexp[k + j * d_model];  // [D_MODEL, DEF_D_FF] transposed
             }
             
             // ---- Routed expert contributions via OpenMP tasks ----
             // Tasks avoid nested team creation overhead (~10-50μs)
-            float expert_contribs[N_ACTIVE_EXPTS][D_MODEL];
+            float expert_contribs[DEF_N_ACTIVE_EXPTS][D_MODEL];
             memset(expert_contribs, 0, sizeof(expert_contribs));
             
             if (w->gpu_ctx) {
@@ -549,7 +549,7 @@ void wubu_moe_forward(const float *x, int B, int T,
             } else {
             #pragma omp taskgroup
             {
-                for (int k = 0; k < N_ACTIVE_EXPTS; k++) {
+                for (int k = 0; k < DEF_N_ACTIVE_EXPTS; k++) {
                     #pragma omp task firstprivate(k) shared(x_s, w, indices_s, weights_s, expert_contribs)
                     {
                         int e = indices_s[k];
@@ -561,9 +561,9 @@ void wubu_moe_forward(const float *x, int B, int T,
                             e < 0 || wgt < 1e-30f) {
                             memset(exp_out, 0, D_MODEL * sizeof(float));
                         } else {
-                            float gate_out[D_FF];
-                            float up_out[D_FF];
-                            float act[D_FF];
+                            float gate_out[DEF_D_FF];
+                            float up_out[DEF_D_FF];
+                            float act[DEF_D_FF];
                         
                         if (w->ffn_gate_exps_q) {
                             // Q8_0 lazy dequant cache path (MTP draft head only)
@@ -579,22 +579,22 @@ void wubu_moe_forward(const float *x, int B, int T,
                                 quantize_row_q8_K(x_s, (block_q8_K *)exp_q8_buf, D_MODEL);
                                 quantized_matmul_from_q8(exp_q8_buf,
                                     slot->gate_q, slot->gate_type,
-                                    D_MODEL, D_FF, 0, gate_out);
+                                    D_MODEL, DEF_D_FF, 0, gate_out);
                                 quantized_matmul_from_q8(exp_q8_buf,
                                     slot->up_q, slot->up_type,
-                                    D_MODEL, D_FF, 0, up_out);
-                                for (int j = 0; j < D_FF; j++) {
+                                    D_MODEL, DEF_D_FF, 0, up_out);
+                                for (int j = 0; j < DEF_D_FF; j++) {
                                     float g = gate_out[j];
                                     act[j] = (g < -80.0f ? 0.0f : g / (1.0f + expf(-g))) * up_out[j];
                                 }
                                 quantized_matmul(act, slot->down_q, slot->down_type,
-                                    D_FF, D_MODEL, 0, exp_out);
+                                    DEF_D_FF, D_MODEL, 0, exp_out);
                                 for (int j = 0; j < D_MODEL; j++)
                                     exp_out[j] *= wgt;
                             } else {
-                            int64_t gate_bytes = gguf_raw_size(w->ffn_gate_exps_q_type, (int64_t)D_MODEL * D_FF);
-                            int64_t up_bytes   = gguf_raw_size(w->ffn_up_exps_q_type,   (int64_t)D_MODEL * D_FF);
-                            int64_t down_bytes = gguf_raw_size(w->ffn_down_exps_q_type, (int64_t)D_FF * D_MODEL);
+                            int64_t gate_bytes = gguf_raw_size(w->ffn_gate_exps_q_type, (int64_t)D_MODEL * DEF_D_FF);
+                            int64_t up_bytes   = gguf_raw_size(w->ffn_up_exps_q_type,   (int64_t)D_MODEL * DEF_D_FF);
+                            int64_t down_bytes = gguf_raw_size(w->ffn_down_exps_q_type, (int64_t)DEF_D_FF * D_MODEL);
                             
                             const uint8_t *gate_q = w->ffn_gate_exps_q + (int64_t)e * gate_bytes;
                             const uint8_t *up_q   = w->ffn_up_exps_q   + (int64_t)e * up_bytes;
@@ -605,46 +605,46 @@ void wubu_moe_forward(const float *x, int B, int T,
                             quantize_row_q8_K(x_s, (block_q8_K *)exp_q8_buf, D_MODEL);
                             quantized_matmul_from_q8(exp_q8_buf,
                                 gate_q, w->ffn_gate_exps_q_type,
-                                D_MODEL, D_FF, 0, gate_out);
+                                D_MODEL, DEF_D_FF, 0, gate_out);
                             quantized_matmul_from_q8(exp_q8_buf,
                                 up_q, w->ffn_up_exps_q_type,
-                                D_MODEL, D_FF, 0, up_out);
+                                D_MODEL, DEF_D_FF, 0, up_out);
                             
-                            for (int j = 0; j < D_FF; j++) {
+                            for (int j = 0; j < DEF_D_FF; j++) {
                                 float g = gate_out[j];
                                 act[j] = (g < -80.0f ? 0.0f : g / (1.0f + expf(-g))) * up_out[j];
                             }
                             
-                            quantized_matmul(act, down_q, w->ffn_down_exps_q_type, D_FF, D_MODEL, 0, exp_out);
+                            quantized_matmul(act, down_q, w->ffn_down_exps_q_type, DEF_D_FF, D_MODEL, 0, exp_out);
                             
                             for (int j = 0; j < D_MODEL; j++)
                                 exp_out[j] *= wgt;
                             }
                         } else {
-                            const float *gate_w = w->ffn_gate_exps + (int64_t)e * D_MODEL * D_FF;
-                            const float *up_w   = w->ffn_up_exps   + (int64_t)e * D_MODEL * D_FF;
-                            const float *down_w = w->ffn_down_exps + (int64_t)e * D_FF * D_MODEL;
+                            const float *gate_w = w->ffn_gate_exps + (int64_t)e * D_MODEL * DEF_D_FF;
+                            const float *up_w   = w->ffn_up_exps   + (int64_t)e * D_MODEL * DEF_D_FF;
+                            const float *down_w = w->ffn_down_exps + (int64_t)e * DEF_D_FF * D_MODEL;
                             
-                            for (int j = 0; j < D_FF; j++) {
+                            for (int j = 0; j < DEF_D_FF; j++) {
                                 float sum = 0.0f;
                                 for (int ii = 0; ii < D_MODEL; ii++)
                                     sum += x_s[ii] * gate_w[ii + j * D_MODEL];
                                 gate_out[j] = sum;
                             }
-                            for (int j = 0; j < D_FF; j++) {
+                            for (int j = 0; j < DEF_D_FF; j++) {
                                 float sum = 0.0f;
                                 for (int ii = 0; ii < D_MODEL; ii++)
                                     sum += x_s[ii] * up_w[ii + j * D_MODEL];
                                 up_out[j] = sum;
                             }
-                            for (int j = 0; j < D_FF; j++) {
+                            for (int j = 0; j < DEF_D_FF; j++) {
                                 float g = gate_out[j];
                                 act[j] = (g < -80.0f ? 0.0f : g / (1.0f + expf(-g))) * up_out[j];
                             }
                             for (int j = 0; j < D_MODEL; j++) {
                                 float sum = 0.0f;
-                                for (int ii = 0; ii < D_FF; ii++)
-                                    sum += act[ii] * down_w[ii + j * D_FF];
+                                for (int ii = 0; ii < DEF_D_FF; ii++)
+                                    sum += act[ii] * down_w[ii + j * DEF_D_FF];
                                 exp_out[j] = sum * wgt;
                             }
                         }

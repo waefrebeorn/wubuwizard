@@ -183,7 +183,7 @@ void wubu_poincare_router_backward(const float *x, int B, int T,
 
     // Zero centroids gradient if provided
     if (d_centroids)
-        memset(d_centroids, 0, (int64_t)N_EXPERTS * d * sizeof(float));
+        memset(d_centroids, 0, (int64_t)DEF_N_EXPERTS * d * sizeof(float));
 
     // Per-token scratch: x_ball, plus distance gradient temps
     float *x_ball = (float *)malloc(d * sizeof(float));
@@ -198,7 +198,7 @@ void wubu_poincare_router_backward(const float *x, int B, int T,
 
     for (int s = 0; s < N; s++) {
         const float *x_s = x + s * d;
-        const float *ds_s = d_scores + s * N_EXPERTS;
+        const float *ds_s = d_scores + s * DEF_N_EXPERTS;
 
         // Map input to Poincaré ball (same as forward)
         float nx2 = 0;
@@ -220,7 +220,7 @@ void wubu_poincare_router_backward(const float *x, int B, int T,
             d_x_ball_acc = (float *)calloc(d, sizeof(float));
         }
 
-        for (int e = 0; e < N_EXPERTS; e++) {
+        for (int e = 0; e < DEF_N_EXPERTS; e++) {
             float ds = ds_s[e];
             if (fabsf(ds) < 1e-15f) continue;
             const float *cent_e = centroids + e * d;
@@ -250,14 +250,14 @@ void wubu_poincare_router_backward(const float *x, int B, int T,
 // Nested MoE router backward (2-level hierarchy)
 // ============================================================
 // x:        [B*T, D_MODEL] — forward input (Euclidean)
-// out_indices:  [B*T, N_ACTIVE_EXPTS] — forward selected expert indices
-// out_weights:  [B*T, N_ACTIVE_EXPTS] — forward final normalized weights (not used for backward,
+// out_indices:  [B*T, DEF_N_ACTIVE_EXPTS] — forward selected expert indices
+// out_weights:  [B*T, DEF_N_ACTIVE_EXPTS] — forward final normalized weights (not used for backward,
 //                kept for API consistency; we recompute internally)
-// d_out_weights: [B*T, N_ACTIVE_EXPTS] — upstream gradient w.r.t. final normalized weights
+// d_out_weights: [B*T, DEF_N_ACTIVE_EXPTS] — upstream gradient w.r.t. final normalized weights
 // router:   coarse + fine centroids
 // d_x:      [B*T, D_MODEL] — gradient w.r.t. input (add to existing, or NULL)
 // d_coarse_centroids: [N_HYPERBOLIC_GROUPS * D_MODEL] — or NULL
-// d_fine_centroids: [N_EXPERTS * D_MODEL] — or NULL
+// d_fine_centroids: [DEF_N_EXPERTS * D_MODEL] — or NULL
 //
 // Straight-through: top-k at group level (coarse) and expert level (final) are
 // treated as non-differentiable. Only selected groups and experts receive gradients.
@@ -279,14 +279,14 @@ void wubu_nested_moe_router_backward(
 
     const int n_groups = N_HYPERBOLIC_GROUPS;
     const int n_fine_per_group = N_EXPERTS_PER_GROUP;
-    const int n_candidates = N_ACTIVE_EXPTS == 8 ? 32 : (2 * N_EXPERTS_PER_GROUP);
+    const int n_candidates = DEF_N_ACTIVE_EXPTS == 8 ? 32 : (2 * N_EXPERTS_PER_GROUP);
     // n_candidates = top-2 groups × N_EXPERTS_PER_GROUP = 32
 
     // Zero centroid gradients if provided
     if (d_coarse_centroids)
         memset(d_coarse_centroids, 0, (int64_t)n_groups * d * sizeof(float));
     if (d_fine_centroids)
-        memset(d_fine_centroids, 0, (int64_t)N_EXPERTS * d * sizeof(float));
+        memset(d_fine_centroids, 0, (int64_t)DEF_N_EXPERTS * d * sizeof(float));
 
     // Pre-allocate per-token scratch buffers
     int scratch_size = d                           // x_ball_coarse
@@ -333,8 +333,8 @@ void wubu_nested_moe_router_backward(
     // Per-token loop
     for (int s = 0; s < N; s++) {
         const float *x_s = x + s * d;
-        const int *inds_s = out_indices + s * N_ACTIVE_EXPTS;
-        const float *d_wts_s = d_out_weights + s * N_ACTIVE_EXPTS;
+        const int *inds_s = out_indices + s * DEF_N_ACTIVE_EXPTS;
+        const float *d_wts_s = d_out_weights + s * DEF_N_ACTIVE_EXPTS;
 
         // ============================================================
         // RECOMPUTE FORWARD (same as wubu_nested_moe_router_forward)
@@ -408,9 +408,9 @@ void wubu_nested_moe_router_backward(
         // ============================================================
 
         // Find which selected experts (from forward) correspond to which candidates
-        int selected_candidate_idx[N_ACTIVE_EXPTS];
+        int selected_candidate_idx[DEF_N_ACTIVE_EXPTS];
         int found_count = 0;
-        for (int k = 0; k < N_ACTIVE_EXPTS; k++) {
+        for (int k = 0; k < DEF_N_ACTIVE_EXPTS; k++) {
             int expert_id = inds_s[k];
             selected_candidate_idx[k] = -1;
             for (int i = 0; i < nc; i++) {
@@ -424,14 +424,14 @@ void wubu_nested_moe_router_backward(
 
         // If we couldn't find all selected experts, skip this token's backward
         // (This shouldn't happen with straight-through estimation, but guard against it.)
-        if (found_count < N_ACTIVE_EXPTS) continue;
+        if (found_count < DEF_N_ACTIVE_EXPTS) continue;
 
         // --- Step 1: Backprop through weight normalization ---
         // out_weights[k] = candidate_softmax[selected_idx] / sum(candidate_softmax[selected])
         // where sum is over the 8 selected experts
-        float selected_softmax[N_ACTIVE_EXPTS];
+        float selected_softmax[DEF_N_ACTIVE_EXPTS];
         float S = 0.0f;  // sum of selected softmax values
-        for (int k = 0; k < N_ACTIVE_EXPTS; k++) {
+        for (int k = 0; k < DEF_N_ACTIVE_EXPTS; k++) {
             int idx = selected_candidate_idx[k];
             selected_softmax[k] = candidate_softmax[idx];
             S += selected_softmax[k];
@@ -440,7 +440,7 @@ void wubu_nested_moe_router_backward(
         // d_selected_softmax[k] = d_w_k / S - (1/S²) * sum_j(d_w_j * selected_softmax[j])
         //      = d_w_k / S - C / S²   where C is constant for all k
         float C = 0.0f;
-        for (int k = 0; k < N_ACTIVE_EXPTS; k++)
+        for (int k = 0; k < DEF_N_ACTIVE_EXPTS; k++)
             C += d_wts_s[k] * selected_softmax[k];
 
         float inv_S = 1.0f / (S + 1e-30f);
@@ -449,8 +449,8 @@ void wubu_nested_moe_router_backward(
         // Initialize d_candidate_grad to zero (gradient through softmax pre-activation)
         memset(d_candidate_grad, 0, nc * sizeof(float));
 
-        float d_sel_softmax[N_ACTIVE_EXPTS];
-        for (int k = 0; k < N_ACTIVE_EXPTS; k++) {
+        float d_sel_softmax[DEF_N_ACTIVE_EXPTS];
+        for (int k = 0; k < DEF_N_ACTIVE_EXPTS; k++) {
             d_sel_softmax[k] = d_wts_s[k] * inv_S - C * inv_S2;
             int idx = selected_candidate_idx[k];
             d_candidate_grad[idx] = d_sel_softmax[k];

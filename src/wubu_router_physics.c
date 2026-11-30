@@ -90,19 +90,19 @@ static int poincare_route(void *ctx, const float *x, int dim, int k,
     int n = dim < D_MODEL ? dim : D_MODEL;
     for (int i = 0; i < n; i++) padded[i] = x[i];
 
-    float scores[N_EXPERTS];
+    float scores[DEF_N_EXPERTS];
     wubu_poincare_router_forward(padded, 1, 1, &pa->pr, scores);
-    poincare_scores_to_topk(scores, N_EXPERTS, k, out_idx, out_w);
+    poincare_scores_to_topk(scores, DEF_N_EXPERTS, k, out_idx, out_w);
     return 0;
 }
 static uint64_t poincare_active(const void *ctx) {
     (void)ctx;
-    return (uint64_t)N_ACTIVE_EXPTS;   /* k experts touched per token */
+    return (uint64_t)DEF_N_ACTIVE_EXPTS;   /* k experts touched per token */
 }
 static uint64_t poincare_total(const void *ctx) {
     (void)ctx;
-    /* centroids only: N_EXPERTS * D_MODEL weights */
-    return (uint64_t)N_EXPERTS * (uint64_t)D_MODEL;
+    /* centroids only: DEF_N_EXPERTS * D_MODEL weights */
+    return (uint64_t)DEF_N_EXPERTS * (uint64_t)D_MODEL;
 }
 static void poincare_free(void *ctx) {
     poincare_adapter_t *pa = (poincare_adapter_t *)ctx;
@@ -217,10 +217,10 @@ int wubu_moe_forward_router_probe(const float *x, int B, int T) {
     /* Expert 0 must not clip (indices 1..63 do). Give it one REAL F32
      * expert blob (zeroed) so the forward runs the complete path --
      * router hook -> quantized matmul -> accumulate. */
-    size_t nff = (size_t)D_MODEL * D_FF;
+    size_t nff = (size_t)D_MODEL * DEF_D_FF;
     mw.ffn_gate_exps_q = (const uint8_t *)calloc(nff, sizeof(float));
     mw.ffn_up_exps_q   = (const uint8_t *)calloc(nff, sizeof(float));
-    mw.ffn_down_exps_q = (const uint8_t *)calloc((size_t)D_FF * D_MODEL, sizeof(float));
+    mw.ffn_down_exps_q = (const uint8_t *)calloc((size_t)DEF_D_FF * D_MODEL, sizeof(float));
     mw.ffn_gate_exps_q_type = GGML_TYPE_F32;
     mw.ffn_up_exps_q_type   = GGML_TYPE_F32;
     mw.ffn_down_exps_q_type = GGML_TYPE_F32;
@@ -270,9 +270,9 @@ int wubu_router_register_physics(int n_balls, int dim, int k_active,
     poincare_adapter_t *pa = (poincare_adapter_t *)calloc(1, sizeof(*pa));
     if (!pa) return -1;
     pa->dim = dim;
-    /* The centroid router is D_MODEL-native: it inits N_EXPERTS*D_MODEL
+    /* The centroid router is D_MODEL-native: it inits DEF_N_EXPERTS*D_MODEL
      * floats regardless of the probe dim. Allocate its full space. */
-    pa->pr.centroids = (float *)malloc((size_t)N_EXPERTS * D_MODEL * sizeof(float));
+    pa->pr.centroids = (float *)malloc((size_t)DEF_N_EXPERTS * D_MODEL * sizeof(float));
     if (!pa->pr.centroids) { free(pa); return -1; }
     wubu_poincare_router_init_random(pa->pr.centroids, (unsigned)seed);
     pa->pr.temperature = HYPERBOLIC_TEMPERATURE;

@@ -320,10 +320,10 @@ void quantized_matmul(const float *x,
 // Matches ggml_mul_mat_id for one expert exactly
 //
 // x: [D_MODEL] F32 input
-// gate_q: IQ2_XXS weight [D_MODEL, D_FF]
-// up_q:   IQ2_XXS weight [D_MODEL, D_FF]
-// down_q: IQ3_XXS weight [D_FF, D_MODEL]
-// temp: [D_FF * 3] scratch
+// gate_q: IQ2_XXS weight [D_MODEL, DEF_D_FF]
+// up_q:   IQ2_XXS weight [D_MODEL, DEF_D_FF]
+// down_q: IQ3_XXS weight [DEF_D_FF, D_MODEL]
+// temp: [DEF_D_FF * 3] scratch
 // output: [D_MODEL]
 // ========================================================================
 void moe_expert_forward_lib(const float *x,
