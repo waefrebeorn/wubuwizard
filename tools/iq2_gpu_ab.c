@@ -170,7 +170,16 @@ int main(int argc, char **argv)
         if (n > 64) { fprintf(stderr, "n too large\n"); return 2; }
         float *yg = calloc((size_t)n * (size_t)n_out, sizeof(float));
         for (int k = 0; k < n; ++k) {
-            ids[k] = 1; ws[k] = w; wb[k] = (unsigned long long)rb * (unsigned long long)n_out;
+            /* MULTI_SLABS=1: each k gets a DIFFERENT expert slab and its own id, which is what the engine does. Every
+             * previous run gave all k the same slab, so multi-slab residency (eight distinct iq2_slot_get calls before
+             * one launch loop) was never exercised. */
+            if (getenv("MULTI_SLABS")) {
+                ws[k] = w + (size_t)k * rb * (size_t)n_out;
+                ids[k] = 100 + k;
+            } else {
+                ids[k] = 1; ws[k] = w;
+            }
+            wb[k] = (unsigned long long)rb * (unsigned long long)n_out;
             /* The engine passes the SAME activation for every expert of one token, while this probe has always used
              * distinct ones. If the kernel keys its upload on xs[0], only the distinct-activation case would work --
              * and that alone would explain the NaN in the engine. MULTI_SAME=1 exercises the engine's pattern. */
@@ -184,7 +193,8 @@ int main(int argc, char **argv)
         for (int k = 0; k < n; ++k) {
             double worst = 0.0;
             for (int r = 0; r < rows; ++r) {
-                const double c = cpu_dot("q2", w + (size_t)r * rb, xs[k], (int)n_in);
+                const uint8_t *wrow = (const uint8_t *)ws[k] + (size_t)r * rb;
+                const double c = cpu_dot("q2", wrow, xs[k], (int)n_in);
                 const double g = ys[k][r];
                 const double rel = fabs(c - g) / (fabs(c) > 1e-9 ? fabs(c) : 1.0);
                 if (rel > worst) worst = rel;

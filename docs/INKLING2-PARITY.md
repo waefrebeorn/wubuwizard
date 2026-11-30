@@ -4236,3 +4236,37 @@ ungated run that produced NaN.
 Net for this step: one genuine kernel defect found and fixed under a probe that now covers the production call pattern,
 one hypothesis (ty40 stride) tested and eliminated, one misleading self-check discarded (it compared row 0 against every
 row), and the entry left off. The open question is precise: which consumer of eo turns finite expert outputs into NaN.
+
+## What the batch's own inputs said, and the probe lesson that cost the most time
+
+Instrumenting the failing call directly (activations and output at the moment the batch returns):
+
+    MOE_OUT nan=4498   first k=0 r=1  got=8 d=2304 DFF=1152 rb_dn=324
+      x[0..] 0.152145 0.0940841 -0.38473 | y[0..] 174781 nan nan | w bytes 68 69 6b 68 | id=...
+    MOE_OUT nan=18432  first k=0 r=0
+      x[0..] -nan -nan -nan | y[0..] nan nan nan
+
+Three facts, in order of usefulness:
+
+1. Activations are FINITE on the first failing call and the output is garbage AT ROW 0. The kernel is therefore reading
+   the wrong memory, not mishandling the right one.
+2. The first weight bytes are `68 69 6b 68`, which as a Q2_0 f16 scale is ~241 -- not a plausible block-boundary value,
+   and consistent with a pointer landing mid-block.
+3. From the second call onward the ACTIVATIONS are already NaN, so one wrong `eo` poisons the residual stream and
+   everything after it. That is why the damage count saturates at 18432 = 8 x 2304 (every output).
+
+The suspect is therefore the slab offset: this hook builds `sh.file_offset + gguf_raw_size(42, e*d*DFF)` by hand, whereas
+the working single-call path passes an ELEMENT offset to `in2_matvec_quant` and lets it do the arithmetic.
+
+### The probe lesson
+
+`--multi` was made to match the engine on activations (same pointer), on slabs (eight distinct), and on ids -- and it
+matched at 1.688e-07 to 1.6e-06 every time. The engine still failed. The remaining difference is the one nobody thinks of
+as part of the call pattern: **which lane runs**. `OMP_NUM_THREADS=1` looked like proof of a race, because parity was
+clean -- but `IN2_REACH` showed lane 3 was never entered at one thread (0 hits) versus 384 at eight. The comparison was
+between two different code paths, and a whole theory (device-buffer eviction racing another thread's stream) was built and
+two fixes written against it before that was checked.
+
+So: when a probe matches and the engine does not, first prove the ENGINE takes the path under test in the configuration
+you are comparing. A counter on the branch is worth more than a theory. `IN2_REACH` already existed and would have said
+so in one line.
