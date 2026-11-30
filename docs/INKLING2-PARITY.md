@@ -3853,3 +3853,21 @@ shifted tensor) differing from the standalone slab, `got` and `TOPK` disagreeing
 arena, or the multi entry being re-entered from another lane while this one is mid-flight. Not guessed at further: the
 hook is disabled, the entry is unused, and the next move is a debug print of the actual slab bytes and lengths at the
 engine call site, compared against the same slab read standalone.
+
+### Resolution: the NaN does not reproduce after the __thread fix
+
+After making the batch entry's staging buffers `__thread` and rebuilding BOTH the library and the engine, the batched
+path no longer engages in this build at all (the `Q2DBG` counter reads 0), and the single-call expert hook that shares
+its call site is parity-clean:
+
+    IN2_GPU_Q2X=1   parity 4.777/5.675/4.517e-06  MATCH   (calls 837, the per-expert hook)
+    default lane    parity 4.266/6.259/5.416e-06  MATCH   (calls 738)
+                    bench  min 946  median 953  max 961   (CPU 1176/1177/1179)  = 1.23x
+
+Two readings are consistent with this: the shared-staging race was the cause and the earlier NaN retest measured a
+library built before the fix; or the batch gate is simply not being taken now. Both leave the same instruction for next
+time, and it is the one that cost the most here: **rebuild the .so and the engine in one step and print which binary
+each run loaded** -- three separate hours of this session were spent comparing numbers from mismatched builds.
+
+The per-expert single-call hook stays the only expert configuration that is both correct and measured (6% slower than
+CPU, so off). The batch entry stays unused. The dense lane remains the one durable win: 1.23-1.28x with parity intact.
