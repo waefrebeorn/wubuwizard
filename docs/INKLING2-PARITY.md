@@ -4124,3 +4124,32 @@ to show it end to end. The same kernel shape applied to the types with real resi
 
 Next: write the q8 nt kernel (the residue is 8x ty14's) and switch ty12/ty13 to nt form. Each is the same edit as this
 one -- unpack once, nt accumulators, reduce nt times.
+
+## Q8_0 nt-aware, and what the pair actually buys
+
+Same kernel shape as Q6_K's, on the type with 8x the residue:
+
+    blk.0.attn_v.weight ty=8 n=5
+      per-token   0.156 ms  (31.3 us/token)
+      nt-aware    0.115 ms  (23.1 us/token)   1.36x
+      worst_rel 1.013e-06, over_tol 0
+
+A trap worth naming: the first version returned instantly with `worst_rel 1.000e+00` because the export checked `wbytes`
+against `nb_k * 34` -- but Q8_0 blocks are 32 wide, so a row is `(K/32)*34` bytes, 8x more. The kernel never ran, rc was
+-4, and the probe happily compared against an untouched output buffer. The probe now prints the call's return code, and
+"instant result + error 1.0" is the signature of a rejected launch rather than a wrong kernel.
+
+Together, ty14 + ty8 nt-aware:
+
+    parity 4.661/5.092/4.706e-06  MATCH
+    PHASE_TYPE  ty8 0.099 -> 0.093, ty14 0.036 -> 0.033
+    tokens=5  1163 -> 1148/1151 ms  (barely outside the noise)
+    tokens=8  1648 -> 1616 ms       (~1.6%, spread 107/33)
+
+So: two kernels, each 1.36-1.64x on its own, and about 1% end to end. Both facts are true and the second is the one that
+matters: those types were ~13% of token time combined, so no honest arithmetic gets more than a few percent out of them.
+The `PHASE_TYPE` line was available before any of this was written and would have predicted it -- 0.099 + 0.036 against a
+~1.15 s token stack. Read the share before writing the kernel.
+
+Where the remaining time actually goes is therefore NOT these types, and the next step is a warm-state profile of what is
+left rather than a third nt kernel.

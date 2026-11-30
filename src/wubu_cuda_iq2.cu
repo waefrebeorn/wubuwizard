@@ -1179,6 +1179,92 @@ extern "C" int wubu_cuda_resident_q6k_nt(long long ident, const void *w, unsigne
     return 0;
 }
 
+
+/* ---- Q8_0 nt-aware: ty8 is 85 tensors and the largest residue left on the CPU dispatcher (0.099 s) --------------
+ *
+ * Same shape as the Q6_K nt kernel and the same argument: the per-token loop streams every weight once per token.
+ * Q8_0's values are already int8 times a half scale, so the regenerated weight is exact. */
+__device__ __forceinline__ void q8_lane_dot_nt(const unsigned char *blk, const float *xbase, long long xstride,
+                                               int nt, int oct, float *acc)
+{
+    const float d = iq2_h2f((unsigned short)(blk[0] | (blk[1] << 8)));
+    const signed char *qs = (const signed char *)(blk + 2) + oct * 8;
+    float w[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) w[j] = d * (float)qs[j];
+    for (int t = 0; t < nt; ++t) {
+        const float *xp = xbase + (long long)t * xstride;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) acc[t] = fmaf(w[j], xp[j], acc[t]);
+    }
+}
+
+__global__ void q8_gemv_nt_kernel(const unsigned char *__restrict__ W, const float *__restrict__ XB,
+                                  float *__restrict__ Y, int nt, int nb_k, int N, int stride, int bstride,
+                                  long long xstride)
+{
+    const int warp = threadIdx.x >> 5;
+    const int row = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (row >= N) return;
+    const int lane = threadIdx.x & 31;
+    const int blk_in_super = lane >> 2;
+    const int oct = lane & 3;
+    const unsigned char *rp = W + (size_t)row * (size_t)stride;
+    float acc[Q6K_NT_MAX];
+    for (int t = 0; t < nt; ++t) acc[t] = 0.0f;
+    for (int b = 0; b < nb_k; ++b) {
+        const unsigned char *blk = rp + ((size_t)b * 8 + (size_t)blk_in_super) * (size_t)bstride;
+        q8_lane_dot_nt(blk, XB + b * QK_K + blk_in_super * 32 + oct * 8, xstride, nt, oct, acc);
+    }
+    for (int t = 0; t < nt; ++t) {
+        float v = acc[t];
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+        if (lane == 0) Y[(size_t)t * (size_t)N + (size_t)row] = v;
+    }
+}
+
+extern "C" int wubu_cuda_resident_q8_nt(long long ident, const void *w, unsigned long long wbytes,
+                                        const float *x, int nt, int K, float *y, int n_out)
+{
+    if (!w || !x || !y || K <= 0 || n_out <= 0 || nt <= 0) return -2;
+    if (K % QK_K) return -3;
+    if (nt > Q6K_NT_MAX) return -11;
+    const int nb_k = K / QK_K;
+    /* Q8_0 blocks are 32 wide, so the row byte count is (K/32)*34 -- NOT nb_k*34. The single-token entry has the
+     * same line; getting it wrong here returned rc=-4 and the probe read an untouched output buffer as a 1.0 error. */
+    if (wbytes != (unsigned long long)(K / 32) * Q8_0_BLOCK_SIZE * (unsigned long long)n_out) return -4;
+    const size_t rb = (size_t)(K / 32) * Q8_0_BLOCK_SIZE;
+    const int slot = iq2_slot_get((int64_t)ident, w, (size_t)wbytes, rb, Q8_0_BLOCK_SIZE);
+    if (slot < 0) return -5;
+    const size_t stride = g_iq_stride[slot];
+    const size_t bstride = g_iq_bstride[slot];
+    const size_t abytes = (size_t)K * (size_t)nt * sizeof(float);
+    if (q_ax_cap < abytes) {
+        if (q_ax) cudaFree(q_ax);
+        if (cudaMalloc(&q_ax, abytes) != cudaSuccess) { q_ax = NULL; q_ax_cap = 0; return -6; }
+        q_ax_cap = abytes;
+    }
+    if (q_dy_cap < (size_t)(nt * n_out)) {
+        if (q_dy) cudaFree(q_dy);
+        if (cudaMalloc(&q_dy, (size_t)nt * (size_t)n_out * sizeof(float)) != cudaSuccess) { q_dy = NULL; q_dy_cap = 0; return -7; }
+        q_dy_cap = (size_t)(nt * n_out);
+    }
+    if (stage_in_bytes(x, abytes) != 0) return -8;
+    if (!t_stream && cudaStreamCreateWithFlags(&t_stream, cudaStreamNonBlocking) != cudaSuccess) return -8;
+    if (cudaMemcpyAsync(q_ax, h_abp, abytes, cudaMemcpyHostToDevice, t_stream) != cudaSuccess) return -8;
+    const int warps = 8;
+    q8_gemv_nt_kernel<<<(n_out + warps - 1) / warps, warps * 32, 0, t_stream>>>(
+        (const unsigned char *)g_iq_d[slot], (const float *)q_ax, q_dy, nt, nb_k, n_out,
+        (int)stride, (int)bstride, (long long)K);
+    if (cudaGetLastError() != cudaSuccess) return -9;
+    if (stage_out_buf(nt * n_out) != 0) return -10;
+    if (cudaMemcpyAsync(h_yp, q_dy, (size_t)nt * (size_t)n_out * sizeof(float), cudaMemcpyDeviceToHost, t_stream) != cudaSuccess) return -10;
+    if (cudaStreamSynchronize(t_stream) != cudaSuccess) return -10;
+    memcpy(y, h_yp, (size_t)nt * (size_t)n_out * sizeof(float));
+    return 0;
+}
+
 /* ---- submit / join: the shape every measurement in this engine pointed at ---------------------------------------
  *
  * Three separate results say the same thing: one synchronised call per projection is a ceiling. down per call was 6%

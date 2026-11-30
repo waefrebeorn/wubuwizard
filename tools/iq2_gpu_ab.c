@@ -292,7 +292,9 @@ int main(int argc, char **argv)
         clock_gettime(CLOCK_MONOTONIC, &b);
         const double one_ms = 1e3 * ((double)(b.tv_sec - a.tv_sec) + 1e-9 * (double)(b.tv_nsec - a.tv_nsec)) / 3.0;
         clock_gettime(CLOCK_MONOTONIC, &a);
-        for (int rep = 0; rep < 3; ++rep) (void)ntf(1, w, wb, acts, n, (int)n_in, y2, (int)n_out);
+        int ntrc = 0;
+        for (int rep = 0; rep < 3; ++rep) ntrc = ntf(1, w, wb, acts, n, (int)n_in, y2, (int)n_out);
+        if (ntrc != 0) { fprintf(stderr, "nt call rc=%d -- results below are from an untouched buffer\n", ntrc); }
         clock_gettime(CLOCK_MONOTONIC, &b);
         const double nt_ms = 1e3 * ((double)(b.tv_sec - a.tv_sec) + 1e-9 * (double)(b.tv_nsec - a.tv_nsec)) / 3.0;
         int bad = 0, exact = 1;
