@@ -4481,3 +4481,30 @@ Converted both paths to borrow. Two things this cost, both instructive:
 
 It stays because it is strictly less work for the same result (four fewer mallocs and copies per layer visit), not
 because it bought speed. Recorded so it is not re-litigated as a missed win: the number says nothing moved.
+
+## The region profiler was racy, and its numbers sent this session chasing a phantom
+
+`IN2_REGION` kept ONE global timestamp (`g_reg_last`) while the layer function it instruments runs from several threads at
+once, so concurrent visitors closed each other's intervals. The tell was arithmetic: the regions summed to 558 ms per
+token against a 280 ms per token wall clock -- impossible, and visible for a whole session before anyone checked the
+denominator.
+
+Fixed by making the timestamp thread-local and adding its interval atomically, and the header now says the table is
+thread-summed so nobody divides it by wall time again:
+
+    before (racy)                       after (thread-local)
+      0-entry      0.647 s  28.7%         0-entry      0.634 s  66.3%
+      1-attn-prep  0.004 s   0.2%         1-attn-prep  0.004 s   0.4%
+      3-attn-core  1.601 s  71.1%         3-attn-core  0.318 s  33.3%
+      TOTAL        2.252 s                TOTAL        0.957 s   (239 ms/token vs ~280 wall, coherent)
+
+The consequence is uncomfortable and worth stating: `3-attn-core 71%` was an artefact. Everything this session did to the
+attention core -- parallelising the head loop, vectorising its dot, hunting the per-visit materialisations -- was
+justified by that number. The arithmetic inside it really is as cheap as the per-part counter said (~0.25 ms/token), and
+in the corrected table the region is a third of the time, not most of it. The dominant block is `0-entry`, which is where
+the MoE work sits and matches the warm phase profile (`moe=0.888 s` vs `nt_impl=0.392 s` at 8 tokens).
+
+Two rules this adds: **a profiler whose totals exceed the wall clock is broken, not insightful** -- check the denominator
+before acting on a share; and **a counter shared by threads must be thread-local or atomic, or every number derived from
+it is fiction**. This is the third instrument failure of the session (after the silent hook and the unindexed self-check),
+and the only one that invalidated a whole line of work.

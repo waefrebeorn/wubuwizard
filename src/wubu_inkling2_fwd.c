@@ -931,7 +931,11 @@ static void in2_region_dump(void);
 static double g_reg[16];
 static const char *g_reg_name[16] = { "0-entry", "1-attn-prep", "2-qkv", "3-attn-core", "4-attn-out",
                                       "5-moe-prep", "6-router", "7-moe-conv", "8-moe", "9-tail" };
-static double g_reg_last;
+/* THREAD-LOCAL, because the measured layer function runs from several threads at once. With one global timestamp the
+ * intervals of concurrent visitors interleave: the regions summed to 558 ms/token against a 280 ms/token wall, which is
+ * arithmetically impossible and made `3-attn-core 71%` meaningless. Each thread now closes its own interval and adds it
+ * atomically, so the table is summed THREAD time (comparable to the phase counters, which are summed the same way). */
+static _Thread_local double g_reg_last;
 static long long g_reg_n;
 static void in2_region_tick(int id)
 {
@@ -939,15 +943,22 @@ static void in2_region_tick(int id)
     if (!getenv("IN2_REGION") || id < 0 || id > 15) return;
     if (!reg_armed) { reg_armed = 1; atexit(in2_region_dump); }
     const double t = omp_get_wtime();
-    if (g_reg_last > 0.0) g_reg[id - 1] += t - g_reg_last;   /* close the PREVIOUS interval into this boundary */
+    if (g_reg_last > 0.0) {
+        const double dt = t - g_reg_last;                     /* this thread's previous interval */
+#pragma omp atomic
+        g_reg[id - 1] += dt;
+    }
     g_reg_last = t;
-    if (id == 1) ++g_reg_n;
+    if (id == 1) {
+#pragma omp atomic
+        ++g_reg_n;
+    }
     if (id == 9) g_reg_last = 0.0;
 }
 static void in2_region_dump(void)
 {
     if (!getenv("IN2_REGION")) return;
-    fprintf(stderr, "REGION over %lld layers:\n", g_reg_n);
+    fprintf(stderr, "REGION over %lld layers (thread-summed; wall time is smaller by the parallelism):\n", g_reg_n);
     double tot = 0.0;
     for (int i = 0; i < 10; ++i) tot += g_reg[i];
     for (int i = 0; i < 10; ++i)
