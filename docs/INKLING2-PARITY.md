@@ -2945,3 +2945,23 @@ paths into one that needs a fifteen-year-old instruction.
 Speed is headroom, not a benchmark, and is documented as such: conversion runs at 69.3 / 80.7 M elements/s, and the
 engine's own profile put block-decode plus quantised-dot kernels at 44-51% of single-thread time -- the ceiling if
 those become a widen-and-FMA pass. An end-to-end f16 engine run has NOT been measured.
+
+### Correction: the first expert measurement used a stale object
+
+The expert fidelity run first reported 679 477 632 elements at zero misrounding -- but the tool links prebuilt
+build/*.o, and build/gguf_reader.o predated the dispatcher fix. Type 42 was still being refused; the four tensors
+counted were only those the old code supported. A stale object reads exactly like a passing test, and only the
+"unsupported GGML type 42" line still sitting in the log gave it away.
+
+After `gcc -c src/gguf_reader.c -o build/gguf_reader.o`, the honest numbers are:
+
+    blk.0.ffn_down_exps.weight   n=339 738 624  (Q2_0, type 42)  ok, misrounded 0
+    unsupported GGML type errors : 0
+    experts                      : 339 738 880 elements, MISROUNDED 0
+    max_rel_normals              : 4.466e-04   (half-ulp ceiling 4.883e-04)
+    throughput                   : 155.5 M elements/s
+
+The dense figures are unaffected (933 403 392 elements, misrounded 0, max_rel_normals 4.880e-04) because those
+types were already handled by the old chain. Lesson recorded rather than quietly fixed: when a tool links
+prebuilt objects, editing the source is not enough -- the object must be rebuilt, or the measurement is of the
+previous code.
