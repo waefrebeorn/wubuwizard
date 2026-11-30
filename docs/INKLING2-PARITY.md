@@ -3144,3 +3144,46 @@ Two follow-ups this exposes, both measurable and neither guessed:
 Status, stated without inflation: f16 weights are 2.00x smaller than f32, their kernel is 4.6x cheaper per element
 than decode-then-dot, and the engine is break-even because three quarters of the calls are refused by a gate that was
 correct for the GPU lane and is unnecessary for the CPU one.
+
+## The definitive f16 result: 5.03x slower, and the two "break-even" readings were dead lanes
+
+This entry supersedes every earlier f16 performance number in this document. The final measurement is unambiguous, and
+it only became trustworthy after two self-inflicted instrument failures were found and fixed.
+
+**What the lane looks like now** (whole tensors AND slices, inside and outside OpenMP regions):
+
+    F16STAT entry=1095  no_env_or_offset=0  exps=8  in_parallel=0  lookup_fail=0  size_mismatch=0  declined=0
+    -> 1087 of 1095 attempts served (99.3%)
+
+**What it costs:**
+
+    3 tokens, 5 runs   baseline 1183 ms median   ->   f16 5948 ms median   (5.03x slower)
+
+The decomposition is now exact and needs no narrative:
+
+    bytes per token, f16 vs native : 49 GiB / 7.89 GiB = 6.2x
+    kernel, per element            : 0.51 cyc (widen+FMA) vs 2.34 cyc (decode+dot) = 4.6x cheaper
+    measured end to end            : 5.03x slower
+
+6.2x the traffic, partly repaid by a kernel 4.6x cheaper per element, lands at 5.03x slower. That is the arithmetic
+of a memory-bound engine, and it is the same conclusion tools/f16_capacity.c prints from header data alone -- now
+confirmed by running the thing.
+
+**The two false readings, recorded because they were mine:**
+
+1. "8.8% slower" was measured with the lane serving 314 of 1086 calls and malloc+fread copying 3 GB; the number was
+   real but described a lane with partial coverage, not the format.
+2. "Equal within noise, so the traffic argument is retracted" was measured with a lane that was serving NOTHING.
+   `mmap(NULL, nb, PROT_READ, MAP_PRIVATE, fd, 16)` passed offset 16, and mmap offsets must be page-aligned, so every
+   map returned EINVAL and every lookup failed. The counters showed `lookup_fail=1119` -- including tensors that had
+   worked minutes earlier -- which is the only reason it was caught. A run that silently falls back to the baseline
+   path reproduces the baseline exactly, and "no difference" looks like a measurement rather than a dead lane.
+
+The rule this yields, and it cost two wrong published claims: **a lane that fails open reproduces the baseline and
+looks like a null result.** Before interpreting any A/B where A and B match, assert the lane served calls
+(`hits = entry - sum(declines)` must be large), not merely that the run completed.
+
+**Final status of "everything goes in the f16 hole" for this engine:** the conversion is proven (exhaustive through
+f16/f64/f128, zero misrounding at 26 G parameters), the format is 2.00x smaller than f32, and it is 6.2x larger than
+the IQ2_XXS this model ships in. On a memory-bound decode engine that ratio decides the outcome, and it decides
+against f16 by 5x. The library's claim stands scoped exactly there.

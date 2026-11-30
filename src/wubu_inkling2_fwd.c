@@ -186,7 +186,8 @@ static int in2_try_f16(const wubu_in2_tensor_t *t, int64_t elem_off, const float
     const int big = (n_out >= IN2_BIG_OUT) && getenv("IN2_GPU_TRACE");
     if (!g_f16_stat_ready) { g_f16_stat_ready = 1; atexit(in2_f16_stat_dump); }
     g_f16_stat[0]++;
-    const int want_cpu_slice = (elem_off != 0) && getenv("IN2_F16_CPU") != NULL;
+    const int cpu_ok = getenv("IN2_F16_CPU") != NULL;
+    const int want_cpu_slice = (elem_off != 0) && cpu_ok;
     if (!getenv("IN2_GPU_F16") || (elem_off != 0 && !want_cpu_slice)) {
         g_f16_stat[1]++;
         if (big) fprintf(stderr, "HEADTRY decline: no-gpu-env-or-offset (env=%d off=%lld n_out=%d)\n",
@@ -204,7 +205,10 @@ static int in2_try_f16(const wubu_in2_tensor_t *t, int64_t elem_off, const float
         return 0;
     }
 #ifdef _OPENMP
-    if (omp_in_parallel()) {
+    /* The parallel-region decline exists because the DLL has one shared activation scratch. in2_dot_f16_cpu takes x
+     * and y from the caller and owns no state, so it is safe inside a parallel region -- and 750 of 1058 attempts
+     * were being refused here, which is what capped the CPU lane at break-even. */
+    if (omp_in_parallel() && !cpu_ok) {
         g_f16_stat[4]++;
         if (big) fprintf(stderr, "HEADTRY decline: inside parallel region %s\n", t->info->name);
         return 0;
@@ -213,16 +217,15 @@ static int in2_try_f16(const wubu_in2_tensor_t *t, int64_t elem_off, const float
     void *fb; long long fby;
     if (in2_f16_lookup(t->info->name, &fb, &fby) != 0) {
         g_f16_stat[5]++;
-        /* the scanned-name table is declared further down the file; naming only the tensor is enough here */
-        if (g_f16_stat[5] <= 3) fprintf(stderr, "F16STAT lookup fail #%lld for [%s]\n",
-                                         g_f16_stat[5], t->info->name);
+        if (g_f16_stat[5] <= 6) fprintf(stderr, "F16STAT lookup fail #%lld for [%s]\n",
+                                        g_f16_stat[5], t->info->name);
         if (big) fprintf(stderr, "HEADTRY decline: lookup failed for %s (no f16 file or read error)\n", t->info->name);
         return 0;
     }
     long long need = (long long) n_in * (long long) n_out * 2;
     if (big) fprintf(stderr, "HEADTRY reach: %s fby=%lld need=%lld n_out=%d\n", t->info->name, fby, need, n_out);
-    if (want_cpu_slice) {
-        const int64_t need_slice = elem_off + (int64_t) n_out * (int64_t) n_in;
+    if (cpu_ok) {
+        const int64_t need_slice = elem_off + (int64_t) n_out * (int64_t) n_in;   /* whole tensor when elem_off==0 */
         if (need_slice <= fby / 2) {
             const uint16_t *w = (const uint16_t *) fb + elem_off;
             for (int i = 0; i < n_out; ++i) y[i] = in2_dot_f16_cpu(w + (int64_t) i * n_in, x, n_in);
@@ -726,9 +729,13 @@ static int in2_f16_lookup(const char *name, void **buf, long long *len)
             long long d0 = 0, d1 = 0;
             if (pread(fd, &d0, 8, 0) != 8 || pread(fd, &d1, 8, 8) != 8) { close(fd); return -1; }
             long long nb = d0 * d1 * 2;
-            void *b = mmap(NULL, (size_t) nb, PROT_READ, MAP_PRIVATE, fd, 16);
+            /* mmap offsets must be page-aligned, so map from 0 and skip the 16-byte dim header by hand. Passing 16
+             * returned EINVAL for EVERY tensor, which made the lane dead while the counters still read plausibly --
+             * the run then measured pure baseline and looked like "break-even". */
+            void *m = mmap(NULL, (size_t) nb + 16, PROT_READ, MAP_PRIVATE, fd, 0);
             close(fd);
-            if (b == MAP_FAILED) return -1;
+            if (m == MAP_FAILED) return -1;
+            void *b = (char *) m + 16;
             g_f16_buf[i] = b; g_f16_len[i] = nb;
         }
         *buf = g_f16_buf[i]; *len = g_f16_len[i];
