@@ -4095,3 +4095,32 @@ therefore to move FEWER BYTES, not to issue the same bytes better: keep the resi
 wants (one read per block rather than a strided block read), or feed activations as q8_0/q8_K blocks on every lane so
 the per-call activation upload becomes 1/4 of its float size. The f32 activation upload is the one cost in the lane that
 is pure overhead at 2304 floats.
+
+## Moving bytes instead of shapes: the nt-aware kernel (first type)
+
+Everything in the shape experiments was inside the noise because none of it touched the bytes. The engine calls the lane
+once per token, so a 2304x3072 Q6_K tensor (5.81 MB) is streamed **nt times per forward**. A nt-aware kernel unpacks each
+weight block once and applies it to nt activations held in nt accumulators:
+
+    blk.0.attn_q.weight ty=14 n=5
+      per-token   0.542 ms  (108.4 us/token)
+      nt-aware    0.331 ms  ( 66.1 us/token)   1.64x
+      bit-identical NO, worst_rel 9.537e-07, over_tol 0
+
+Not bit-identical, and the reason is ordering rather than error: the single-token kernel sums per BLOCK
+(`acc += lane_dot(block)`) while the nt form accumulates per ELEMENT across blocks, so the partials group differently.
+9.5e-07 is four orders inside the 1e-4 gate.
+
+End to end it is small, because ty14 was only ~4% of token time to begin with:
+
+    tokens=5   GPU 1163 ms  ->  GPU+NT 1148 ms   (spread 21 / 43)
+    tokens=8   GPU 1648 ms  ->  GPU+NT 1632 ms   (spread 62 / 20)
+
+So: the mechanism is proven (1.64x on the kernel, parity MATCH at 4.703/5.750/5.050e-06), the type chosen was too small
+to show it end to end. The same kernel shape applied to the types with real residue is where this pays:
+
+    ty8  0.099 s  (85 tensors, currently in2_dot_q8_0_f32, f32 activations -- same shape as ty14's block)
+    ty12 0.012 s, ty13 0.014 s  (on the lane per token today, so their weights are still streamed nt times)
+
+Next: write the q8 nt kernel (the residue is 8x ty14's) and switch ty12/ty13 to nt form. Each is the same edit as this
+one -- unpack once, nt accumulators, reduce nt times.

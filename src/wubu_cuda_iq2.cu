@@ -1067,6 +1067,118 @@ extern "C" int wubu_cuda_resident_q5k_matvec(long long ident, const void *w, uns
 }
 
 
+
+/* ---- multi-token lane: read each weight block ONCE for nt activations -------------------------------------------
+ *
+ * The engine calls the lane once per token, so a 5.81 MB tensor is streamed nt times per forward. At 46 GB/s of a
+ * measured 73.6 GB/s peak that re-read IS the cost: every shape experiment (per-call, submit/join, batching) was inside
+ * the noise because none of them touched the bytes. This kernel touches the bytes: one warp per row, the block unpacked
+ * and the weight values formed ONCE, then multiplied into nt activations held in nt accumulators.
+ *
+ * Same arithmetic per token in the same block order, so each token's result should match the single-token kernel
+ * exactly, not merely within tolerance. nt is capped at Q6K_NT_MAX; the caller chunks larger batches. */
+#define Q6K_NT_MAX 8
+
+__device__ __forceinline__ void q6k_lane_dot_nt(const unsigned char *block, const float *xbase, long long xstride,
+                                                int nt, int lane, float *acc)
+{
+    const int half  = lane & 1;
+    const int quad  = (lane >> 1) & 3;
+    const int h     = (lane >> 3) & 1;
+    const int chunk = lane >> 4;
+
+    const float d = iq2_h2f((unsigned short)(block[208] | (block[209] << 8)));
+    const unsigned char *ql = block + chunk * 64;
+    const unsigned char *qh = block + 128 + chunk * 32;
+    const signed char   *sc = (const signed char *)(block + 192 + chunk * 8);
+    unsigned char L1v[16], L2v[16], Qv[16];
+    unpack16(ql + h * 16, L1v);
+    unpack16(ql + 32 + h * 16, L2v);
+    unpack16(qh + h * 16, Qv);
+
+    const float scale = d * (float)sc[h + 2 * quad];
+    const int off = (chunk * 128) + h * 16 + quad * 32 + half * 8;
+
+    float w[8];
+    #pragma unroll
+    for (int j = 0; j < 8; ++j) {
+        const int i = half * 8 + j;
+        unsigned char lo, hi;
+        if (quad == 0)      { lo = L1v[i] & 0x0f; hi = Qv[i] & 0x03; }
+        else if (quad == 1) { lo = L2v[i] & 0x0f; hi = (Qv[i] >> 2) & 0x03; }
+        else if (quad == 2) { lo = (L1v[i] >> 4) & 0x0f; hi = (Qv[i] >> 4) & 0x03; }
+        else               { lo = (L2v[i] >> 4) & 0x0f; hi = (Qv[i] >> 6) & 0x03; }
+        w[j] = (float)((int)(lo | (hi << 4)) - 32) * scale;
+    }
+    for (int t = 0; t < nt; ++t) {
+        const float *xp = xbase + (long long)t * xstride + off;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) acc[t] = fmaf(w[j], xp[j], acc[t]);
+    }
+}
+
+__global__ void q6k_gemv_nt_kernel(const unsigned char *__restrict__ W, const float *__restrict__ XB,
+                                   float *__restrict__ Y, int nt, int nb_k, int N, int stride, int bstride,
+                                   long long xstride)
+{
+    const int warp = threadIdx.x >> 5;
+    const int row = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (row >= N) return;
+    const int lane = threadIdx.x & 31;
+    const unsigned char *rp = W + (size_t)row * (size_t)stride;
+    float acc[Q6K_NT_MAX];
+    for (int t = 0; t < nt; ++t) acc[t] = 0.0f;
+    for (int b = 0; b < nb_k; ++b) {
+        /* one weight read per block, nt activations */
+        q6k_lane_dot_nt(rp + (size_t)b * (size_t)bstride, XB + b * QK_K, xstride, nt, lane, acc);
+    }
+    for (int t = 0; t < nt; ++t) {
+        float v = acc[t];
+        #pragma unroll
+        for (int o = 16; o > 0; o >>= 1) v += __shfl_down_sync(0xffffffffu, v, o);
+        if (lane == 0) Y[(size_t)t * (size_t)N + (size_t)row] = v;
+    }
+}
+
+extern "C" int wubu_cuda_resident_q6k_nt(long long ident, const void *w, unsigned long long wbytes,
+                                         const float *x, int nt, int K, float *y, int n_out)
+{
+    if (!w || !x || !y || K <= 0 || n_out <= 0 || nt <= 0) return -2;
+    if (K % QK_K) return -3;
+    if (nt > Q6K_NT_MAX) return -11;
+    const int nb_k = K / QK_K;
+    if (wbytes != (unsigned long long)nb_k * Q6_K_BLOCK_SIZE * (unsigned long long)n_out) return -4;
+    const size_t rb = (size_t)nb_k * Q6_K_BLOCK_SIZE;
+    const int slot = iq2_slot_get((int64_t)ident, w, (size_t)wbytes, rb, Q6_K_BLOCK_SIZE);
+    if (slot < 0) return -5;
+    const size_t stride = g_iq_stride[slot];
+    const size_t bstride = g_iq_bstride[slot];
+    const size_t abytes = (size_t)K * (size_t)nt * sizeof(float);
+    if (q_ax_cap < abytes) {
+        if (q_ax) cudaFree(q_ax);
+        if (cudaMalloc(&q_ax, abytes) != cudaSuccess) { q_ax = NULL; q_ax_cap = 0; return -6; }
+        q_ax_cap = abytes;
+    }
+    if (q_dy_cap < (size_t)(nt * n_out)) {
+        if (q_dy) cudaFree(q_dy);
+        if (cudaMalloc(&q_dy, (size_t)nt * (size_t)n_out * sizeof(float)) != cudaSuccess) { q_dy = NULL; q_dy_cap = 0; return -7; }
+        q_dy_cap = (size_t)(nt * n_out);
+    }
+    if (stage_in_bytes(x, abytes) != 0) return -8;
+    if (!t_stream && cudaStreamCreateWithFlags(&t_stream, cudaStreamNonBlocking) != cudaSuccess) return -8;
+    if (cudaMemcpyAsync(q_ax, h_abp, abytes, cudaMemcpyHostToDevice, t_stream) != cudaSuccess) return -8;
+    const int warps = 8;
+    q6k_gemv_nt_kernel<<<(n_out + warps - 1) / warps, warps * 32, 0, t_stream>>>(
+        (const unsigned char *)g_iq_d[slot], (const float *)q_ax, q_dy, nt, nb_k, n_out,
+        (int)stride, (int)bstride, (long long)K);
+    if (cudaGetLastError() != cudaSuccess) return -9;
+    if (stage_out_buf(nt * n_out) != 0) return -10;
+    if (cudaMemcpyAsync(h_yp, q_dy, (size_t)nt * (size_t)n_out * sizeof(float), cudaMemcpyDeviceToHost, t_stream) != cudaSuccess) return -10;
+    if (cudaStreamSynchronize(t_stream) != cudaSuccess) return -10;
+    memcpy(y, h_yp, (size_t)nt * (size_t)n_out * sizeof(float));
+    return 0;
+}
+
 /* ---- submit / join: the shape every measurement in this engine pointed at ---------------------------------------
  *
  * Three separate results say the same thing: one synchronised call per projection is a ceiling. down per call was 6%

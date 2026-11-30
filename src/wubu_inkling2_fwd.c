@@ -1020,7 +1020,7 @@ static in2_ph_scope in2_ph_enter(int idx)
 /* Quantised resident GPU GEMV: the GPU reads the model's OWN bytes (Q8_0 / Q6_K) through kernels verified against
  * the CPU owners by tools/iq2_gpu_ab.c (Q8_0 4.799e-07, Q6_K 1.295e-06). Unlike the f16 lane this cannot perturb the
  * arithmetic, because it never widens a weight. */
-static void *g_q_fn[8];
+static void *g_q_fn[9];
 static int   g_q_tried = 0;
 static HMODULE g_q_h;
 static void *in2_qsym(int ty);
@@ -1056,6 +1056,7 @@ static void *in2_qsym(int ty)
             g_q_fn[5] = (void *)(size_t)GetProcAddress(h, "wubu_cuda_resident_iq2s_matvec");
             g_q_fn[6] = (void *)(size_t)GetProcAddress(h, "wubu_cuda_resident_q4k_matvec");
             g_q_fn[7] = (void *)(size_t)GetProcAddress(h, "wubu_cuda_resident_q5k_matvec");
+            g_q_fn[8] = (void *)(size_t)GetProcAddress(h, "wubu_cuda_resident_q6k_nt");
         }
     }
     return (ty == 8) ? g_q_fn[0] : (ty == 14) ? g_q_fn[1] : (ty == 16) ? g_q_fn[2]
@@ -2027,6 +2028,28 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                                 free(row); free(xx);
                             }
                         }
+                    }
+                    /* nt-aware lane: the per-token loop streams this tensor's weights once PER TOKEN. Reading them
+                     * once for the whole batch is the only change in this session that moves the bytes rather than
+                     * their shape, and at nt=5 it is 5x less weight traffic for the same arithmetic. */
+                    if (getenv("IN2_GPU_NT") && g_q_fn[8]) {
+                        typedef int (*q6nt_sig)(long long, const void *, unsigned long long,
+                                                const float *, int, int, float *, int);
+                        const double _q0 = (g_ph_on == 1 && omp_get_thread_num() == 0) ? omp_get_wtime() : 0.0;
+                        int all = 1;
+                        for (int g = 0; g < nt && all; g += 8) {
+                            const int nn = (nt - g < 8) ? (nt - g) : 8;
+                            const int rc = ((q6nt_sig)g_q_fn[8])((long long)sh.file_offset, src,
+                                                                 (unsigned long long)rb14 * (unsigned long long)n_out,
+                                                                 X + (size_t)g * n_in, nn, n_in,
+                                                                 Y + (size_t)g * n_out, n_out);
+                            if (rc != 0) {
+                                all = 0;
+                                if (getenv("IN2_Q6NT_DBG")) fprintf(stderr, "Q6NT rc=%d nn=%d n_in=%d n_out=%d\n", rc, nn, n_in, n_out);
+                            }
+                        }
+                        if (_q0 > 0.0 && all) { g_ph[3] += omp_get_wtime() - _q0; g_ph_qcalls++; }
+                        if (all) { free(slab14); return WUBU_INKLING2_OK; }
                     }
                     for (int i = 0; i < nt; ++i)
                         for (int o = 0; o < n_out; ++o)
