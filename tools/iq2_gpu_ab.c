@@ -179,6 +179,69 @@ int main(int argc, char **argv)
         return bad ? 1 : 0;
     }
 
+    /* --defer: the fork/join question, measured on its own. N independent projections, issued (a) one synchronised
+     * call each -- what the engine does today -- and (b) N submits plus ONE join. Same inputs, same kernels, so any
+     * difference is submission shape and nothing else. */
+    if (strcmp(argv[2], "--defer") == 0) {
+        if (argc < 7) { fprintf(stderr, "usage: %s <model> --defer <lib> <tensor> <n> <kind> <sym>\n", argv[0]); return 2; }
+        void *hh = dlopen(argv[3], RTLD_NOW);
+        if (!hh) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
+        typedef int (*one_sig)(long long, const void *, unsigned long long, const float *, int, float *, int);
+        typedef int (*sub_sig)(int, long long, const void *, unsigned long long, const float *, int, float *, int);
+        typedef int (*join_sig)(void);
+        one_sig one = (one_sig)dlsym(hh, (argc > 7) ? argv[7] : argv[6]);
+        sub_sig sub = (sub_sig)dlsym(hh, "wubu_cuda_lane_submit");
+        join_sig join = (join_sig)dlsym(hh, "wubu_cuda_lane_join");
+        if (!one || !sub || !join) { fprintf(stderr, "missing symbol (one=%p sub=%p join=%p)\n", (void*)one, (void*)sub, (void*)join); return 1; }
+        gguf_tensor_info *mt = NULL;
+        for (int64_t i = 0; i < ctx->n_tensors; ++i)
+            if (strstr(ctx->tensors[i].name, argv[4])) { mt = &ctx->tensors[i]; break; }
+        if (!mt) { fprintf(stderr, "tensor %s not found\n", argv[4]); return 1; }
+        const int n = atoi(argv[5]);
+        const int64_t n_in = mt->dims[0], n_out = mt->dims[1];
+        const size_t rb = gguf_raw_size(mt->ggml_type, n_in);
+        const unsigned long long wb = (unsigned long long)rb * (unsigned long long)n_out;
+        uint8_t *w = (uint8_t *)ctx->data_blob + (size_t)mt->data_offset;
+        printf("defer: %s ty=%d n=%d n_in=%lld n_out=%lld\n", mt->name, (int)mt->ggml_type, n,
+               (long long)n_in, (long long)n_out);
+        if (n > 32) { fprintf(stderr, "n too large\n"); return 2; }
+        float *acts = malloc((size_t)n * (size_t)n_in * sizeof(float));
+        float *y1 = calloc((size_t)n * (size_t)n_out, sizeof(float));
+        float *y2 = calloc((size_t)n * (size_t)n_out, sizeof(float));
+        for (int k = 0; k < n; ++k)
+            for (int64_t i = 0; i < n_in; ++i)
+                acts[(size_t)k * n_in + i] = (1.0f + 0.25f * (float)k) * sinf((float)i * 0.01f + (float)k);
+        const int ty = (int)mt->ggml_type;
+        struct timespec a, b;
+        /* warm both paths once */
+        for (int k = 0; k < n; ++k) (void)one(1, w, wb, acts + (size_t)k * n_in, (int)n_in, y1 + (size_t)k * n_out, (int)n_out);
+        clock_gettime(CLOCK_MONOTONIC, &a);
+        for (int rep = 0; rep < 3; ++rep)
+            for (int k = 0; k < n; ++k) (void)one(1, w, wb, acts + (size_t)k * n_in, (int)n_in, y1 + (size_t)k * n_out, (int)n_out);
+        clock_gettime(CLOCK_MONOTONIC, &b);
+        const double seq_ms = 1e3 * ((double)(b.tv_sec - a.tv_sec) + 1e-9 * (double)(b.tv_nsec - a.tv_nsec)) / 3.0;
+        clock_gettime(CLOCK_MONOTONIC, &a);
+        for (int rep = 0; rep < 3; ++rep) {
+            for (int k = 0; k < n; ++k) {
+                const int rc = sub(ty, 1, w, wb, acts + (size_t)k * n_in, (int)n_in, y2 + (size_t)k * n_out, (int)n_out);
+                if (rc != 0) { fprintf(stderr, "submit rc=%d at k=%d\n", rc, k); return 1; }
+            }
+            (void)join();
+        }
+        clock_gettime(CLOCK_MONOTONIC, &b);
+        const double def_ms = 1e3 * ((double)(b.tv_sec - a.tv_sec) + 1e-9 * (double)(b.tv_nsec - a.tv_nsec)) / 3.0;
+        int bad = 0;
+        for (int k = 0; k < n; ++k)
+            for (int64_t r = 0; r < n_out && r < 64; ++r) {
+                const double u = y1[(size_t)k * n_out + r], v = y2[(size_t)k * n_out + r];
+                if (!(fabs(u - v) <= 1e-6 * (fabs(u) > 1.0 ? fabs(u) : 1.0))) { ++bad; }
+            }
+        printf("  sequential %8.3f ms (%6.1f us/call)\n", seq_ms, 1000.0 * seq_ms / n);
+        printf("  submit+join%8.3f ms (%6.1f us/call)  speedup %.2fx  mismatches %d\n",
+               def_ms, 1000.0 * def_ms / n, seq_ms / (def_ms > 0 ? def_ms : 1e-9), bad);
+        return 0;
+    }
+
     gguf_tensor_info *t = NULL;
     for (int64_t i = 0; i < ctx->n_tensors; ++i)
         if (strstr(ctx->tensors[i].name, argv[2])) { t = &ctx->tensors[i]; break; }

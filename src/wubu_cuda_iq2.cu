@@ -864,3 +864,126 @@ extern "C" int wubu_cuda_resident_iq2s_matvec(long long ident, const void *w, un
     memcpy(y, h_yp, (size_t)n_out * sizeof(float));
     return 0;
 }
+
+/* ---- submit / join: the shape every measurement in this engine pointed at ---------------------------------------
+ *
+ * Three separate results say the same thing: one synchronised call per projection is a ceiling. down per call was 6%
+ * slower than the CPU, batched-down was slower still with the join moved but not removed, gate_up per call was neutral.
+ * In every case the host thread waited for its own result before issuing the next independent one, so the GPU idled
+ * between launches and the CPU idled during them.
+ *
+ * Here the two halves are separate: submit() enqueues and returns immediately (own stream, own device buffers, own
+ * pinned staging, so nothing aliases), and join() synchronises once and copies every result back. The caller can submit
+ * q, k and v -- or a layer's experts -- and join when it needs the answers, which is the fork/join the external engines
+ * (wubumm's concurrent tiles, hyperflare's auxiliary streams) both describe.
+ *
+ * Per-thread, because the expert lanes run inside omp regions. */
+#define Q_DEFER_MAX 32
+static __thread struct {
+    int       busy;
+    cudaStream_t s;
+    float    *dx, *dy;
+    size_t    dxc, dyc;
+    void     *hx, *hy;
+    size_t    hxc, hyc;
+    float    *host_y;
+    int       n_out;
+} g_df[Q_DEFER_MAX];
+static __thread int g_df_head;
+
+static int df_slot(int *out)
+{
+    for (int i = 0; i < Q_DEFER_MAX; ++i) {
+        const int k = (g_df_head + i) % Q_DEFER_MAX;
+        if (!g_df[k].busy) { *out = k; g_df_head = (k + 1) % Q_DEFER_MAX; return 0; }
+    }
+    return -1;   /* ring full: the caller should join, not grow */
+}
+
+static int df_ready(int k, size_t K, int n_out)
+{
+    if (g_df[k].hxc < K * sizeof(float)) {
+        if (g_df[k].hx) cudaFreeHost(g_df[k].hx);
+        if (cudaHostAlloc(&g_df[k].hx, K * sizeof(float), cudaHostAllocDefault) != cudaSuccess) { g_df[k].hx = NULL; g_df[k].hxc = 0; return -1; }
+        g_df[k].hxc = K * sizeof(float);
+    }
+    if (g_df[k].hyc < (size_t)n_out * sizeof(float)) {
+        if (g_df[k].hy) cudaFreeHost(g_df[k].hy);
+        if (cudaHostAlloc(&g_df[k].hy, (size_t)n_out * sizeof(float), cudaHostAllocDefault) != cudaSuccess) { g_df[k].hy = NULL; g_df[k].hyc = 0; return -1; }
+        g_df[k].hyc = (size_t)n_out * sizeof(float);
+    }
+    if (g_df[k].dxc < K * sizeof(float)) {
+        if (g_df[k].dx) cudaFree(g_df[k].dx);
+        if (cudaMalloc(&g_df[k].dx, K * sizeof(float)) != cudaSuccess) { g_df[k].dx = NULL; g_df[k].dxc = 0; return -1; }
+        g_df[k].dxc = K * sizeof(float);
+    }
+    if (g_df[k].dyc < (size_t)n_out * sizeof(float)) {
+        if (g_df[k].dy) cudaFree(g_df[k].dy);
+        if (cudaMalloc(&g_df[k].dy, (size_t)n_out * sizeof(float)) != cudaSuccess) { g_df[k].dy = NULL; g_df[k].dyc = 0; return -1; }
+        g_df[k].dyc = (size_t)n_out * sizeof(float);
+    }
+    if (!g_df[k].s && cudaStreamCreateWithFlags(&g_df[k].s, cudaStreamNonBlocking) != cudaSuccess) return -1;
+    return 0;
+}
+
+/* ty: 8 Q8_0, 14 Q6_K, 16 IQ2_XXS, 22 IQ2_S, 23 IQ4_XS, 42 Q2_0. */
+static void df_launch(int ty, const unsigned char *W, float *dx, float *dy, int nb_k, int n_out,
+                      int stride, int bstride, cudaStream_t s)
+{
+    const int warps = 8;
+    const int grid = (n_out + warps - 1) / warps;
+    switch (ty) {
+        case 8:  q8_gemv_kernel  <<<grid, warps * 32, 0, s>>>(W, dx, dy, nb_k, n_out, stride, bstride); break;
+        case 14: q6k_gemv_kernel <<<grid, warps * 32, 0, s>>>(W, dx, dy, nb_k, n_out, stride, bstride); break;
+        case 16: iq2_gemv_kernel <<<grid, warps * 32, 0, s>>>(W, dx, dy, nb_k, n_out, stride, bstride); break;
+        case 22: iq2s_gemv_kernel<<<grid, warps * 32, 0, s>>>(W, dx, dy, nb_k, n_out, stride, bstride); break;
+        case 23: iq4_gemv_kernel <<<grid, warps * 32, 0, s>>>(W, dx, dy, nb_k, n_out, stride, bstride); break;
+        case 42: q2_gemv_kernel  <<<grid, warps * 32, 0, s>>>(W, dx, dy, nb_k, n_out, stride, bstride); break;
+        default: break;
+    }
+}
+
+extern "C" int wubu_cuda_lane_submit(int ty, long long ident, const void *w, unsigned long long wbytes,
+                                     const float *x, int K, float *y, int n_out)
+{
+    if (!w || !x || !y || K <= 0 || n_out <= 0) return -2;
+    int k;
+    if (df_slot(&k) != 0) return -12;
+    int nb_k, blk_bytes;
+    switch (ty) {
+        case 8:  nb_k = K / 32;  blk_bytes = Q8_0_BLOCK_SIZE;  break;
+        case 14: nb_k = K / QK_K; blk_bytes = Q6_K_BLOCK_SIZE; break;
+        case 16: nb_k = K / QK_K; blk_bytes = IQ2_XXS_BLOCK_SIZE; break;
+        case 22: nb_k = K / QK_K; blk_bytes = IQ2S_BLOCK_SIZE; break;
+        case 23: nb_k = K / QK_K; blk_bytes = IQ4_XS_BLOCK_SIZE; break;
+        case 42: nb_k = K / 64;  blk_bytes = Q2_BLOCK_SIZE;    break;
+        default: return -3;
+    }
+    const size_t rb = (size_t)nb_k * (size_t)blk_bytes;
+    const int slot = iq2_slot_get((int64_t)ident, w, (size_t)wbytes, rb, blk_bytes);
+    if (slot < 0) return -5;
+    if (df_ready(k, (size_t)K, n_out) != 0) return -6;
+    memcpy(g_df[k].hx, x, (size_t)K * sizeof(float));
+    if (cudaMemcpyAsync(g_df[k].dx, g_df[k].hx, (size_t)K * sizeof(float), cudaMemcpyHostToDevice, g_df[k].s) != cudaSuccess) return -8;
+    df_launch(ty, (const unsigned char *)g_iq_d[slot], g_df[k].dx, g_df[k].dy, nb_k, n_out,
+              (int)g_iq_stride[slot], (int)g_iq_bstride[slot], g_df[k].s);
+    if (cudaGetLastError() != cudaSuccess) return -9;
+    if (cudaMemcpyAsync(g_df[k].hy, g_df[k].dy, (size_t)n_out * sizeof(float), cudaMemcpyDeviceToHost, g_df[k].s) != cudaSuccess) return -10;
+    g_df[k].host_y = y;
+    g_df[k].n_out = n_out;
+    g_df[k].busy = 1;
+    return 0;   /* NO synchronisation: that is the whole point */
+}
+
+extern "C" int wubu_cuda_lane_join(void)
+{
+    int done = 0;
+    for (int k = 0; k < Q_DEFER_MAX; ++k) {
+        if (!g_df[k].busy) continue;
+        if (cudaStreamSynchronize(g_df[k].s) != cudaSuccess) return -10;
+        memcpy(g_df[k].host_y, g_df[k].hy, (size_t)g_df[k].n_out * sizeof(float));
+        g_df[k].busy = 0;
+        ++done;
+    }
+    return done;
+}

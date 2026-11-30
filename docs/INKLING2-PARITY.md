@@ -3940,3 +3940,29 @@ Also worth recording: the ty22 hook silently did not exist for two builds. The p
 writing anything, the build still passed (the assertion was in the Python, not the C), and the "measurement" that
 followed was CPU against CPU -- parity bit-identical, which is the tell. The type-counter printed `Q2S sym missing` the
 moment it was asked, which is why hooks in this file now carry one.
+
+## Fork/join, measured: submit+join is 1.08-1.09x over one synchronised call each
+
+The lane now has the two halves the external engines describe -- `wubu_cuda_lane_submit` (enqueue, own stream and
+buffers, return immediately) and `wubu_cuda_lane_join` (one synchronisation, copy every result back). `tools/iq2_gpu_ab.c
+--defer` measures the difference on N independent projections of one tensor, same kernels, same inputs, so the delta is
+submission shape alone:
+
+    blk.0.attn_q.weight ty=14 n=8
+      sequential    0.999 ms  (124.9 us/call)
+      submit+join   0.916 ms  (114.5 us/call)  speedup 1.09x  mismatches 0
+
+    repeated: 1.08x (0.985 -> 0.912 ms), 1.09x again -- reproducible, zero mismatches
+
+So the hypothesis that three hardware sessions of measurements pointed at is confirmed: the join inside the per-call
+entry was costing ~10% even when every call's arithmetic is identical. This is INCREMENTAL on top of the lane's 1.27x,
+because it changes only how the same kernels are issued.
+
+Why it is not the 4.3x wubumm saw: their tiles were latency-bound at 0.6% of fp16 peak with 4-way concurrency. These
+GEMVs already run at 46 GB/s over 5.81 MB tensors -- near the 73.6 GB/s measured peak -- so overlapping two of them
+gains the launch/copy tail, not a factor. The size of the win is set by how much of each call is DMA and launch
+overhead, and at this tensor size that is about a tenth.
+
+Next: wire submit/join where the engine has genuinely independent branches (q/k/v of the same layer are the obvious
+three, joined before the attention core computes with them), then measure end to end. The standalone number says the
+ceiling for that change is ~10% of the projections' time, not of the whole token.
