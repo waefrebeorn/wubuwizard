@@ -4314,3 +4314,27 @@ them; the probe for that is already written and was reverted with this handoff, 
 `IN2_REACH` showed lane 3 is never entered at one thread: 0 hits versus 384 at eight. **Before comparing two
 configurations, prove the path under test runs in both.** A branch counter costs one line and would have saved the
 theory, the fixes, and a revert.
+
+### Eliminated: slab acquisition (the third hypothesis)
+
+The handoff's next step was tried -- the batch now gets each slab the way `in2_matvec_quant_impl` does (map, else
+`wubu_inkling2_read` into a per-expert heap buffer) instead of treating a NULL map as "abandon the batch":
+
+    build rc=0, IN2_GPU_MOE=1  ->  parity NaN, argmax eng=0   MISMATCH (unchanged)
+
+So the pointers, the staging and the ids are all eliminated as causes, and the self-check that reported
+`worst_rel 1.59e+02` earlier compared row 0 of the slab against row r of the output for varying r (its own bug). Three
+hypotheses are now dead:
+
+    staging from xs[0] with an implicit contiguity promise   FIXED (stage_rows), verified, kept
+    ty_dn gate (7 expert-down tensors are ty40)              tested, did not change the NaN
+    slab acquisition path (map vs heap read)                 tested here, did not change the NaN
+
+What is left, and it is now a small list: the value of `idx[]`/`got` versus the slabs built from them, the `eo`/`act`
+buffer geometry (`got` against `TOPK`), or the assumption that the float activations in `act` are what the batch should
+receive at all -- the working per-expert path feeds `ak` through `in2_matvec_quant`, which may transform it before the
+dot. That last one is the cheapest to test next: dump `act` as the CPU path sees it and as the batch sees it for the same
+expert and diff the two.
+
+The entry stays off. Everything else in the engine is unaffected: lane types 8/12/13/14/16/22/23/42, 172 tensors 1:1,
+parity 4.616/4.675/4.550e-06, 1.34x at 3 tokens, 1.81x at 8.
