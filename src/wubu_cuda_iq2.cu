@@ -970,6 +970,102 @@ extern "C" int wubu_cuda_resident_q4k_matvec(long long ident, const void *w, uns
     return 0;
 }
 
+
+/* ---- Q5_K (ty13): 176 bytes per 256 weights, the same 6-bit scales as Q4_K plus one high bit per value -----------
+ *
+ * 16 tensors, 0.049 s of token time, and unlike Q4_K it had no fused CPU dot at all -- it fell through the generic rows
+ * driver -- so the reference for the probe had to be dequantise-then-dot in double, the way Q2_0's is.
+ *
+ * Layout: d(f16) dmin(f16) scales[12] qh[32] qs[128]. qh[lane] carries two bits per 64-element chunk: bit 2g is the
+ * high bit of the low-nibble half and 2g+1 of the high-nibble half, so a lane's byte describes the same lane index in
+ * all four chunks. Values are 0..31 -- 4 low bits plus 16*high bit -- and again unsigned: y = d*sc*q - dmin*m. */
+#define Q5_K_BLOCK_SIZE 176
+
+__device__ __forceinline__ float q5k_lane_dot(const unsigned char *block, const float *x, int lane)
+{
+    const float d    = iq2_h2f((unsigned short)(block[0] | (block[1] << 8)));
+    const float dmin = iq2_h2f((unsigned short)(block[2] | (block[3] << 8)));
+    const unsigned char *scales = block + 4;
+    const unsigned char *qh     = block + 16;
+    const unsigned char *qs     = block + 48;
+    const unsigned char hb = qh[lane];
+
+    float acc = 0.0f;
+    #pragma unroll
+    for (int g = 0; g < 4; ++g) {
+        unsigned char scA, mA, scB, mB;
+        q4k_scale_min(2 * g + 0, scales, &scA, &mA);
+        q4k_scale_min(2 * g + 1, scales, &scB, &mB);
+        const unsigned char lo = qs[g * 32 + lane];
+        const int hi1 = (hb >> (g * 2 + 0)) & 1;
+        const int hi2 = (hb >> (g * 2 + 1)) & 1;
+        const float v1 = (float)((lo & 0x0F) + hi1 * 16);
+        const float v2 = (float)((lo >> 4)  + hi2 * 16);
+        const float y1 = fmaf(d * (float)scA, v1, -(dmin * (float)mA));
+        const float y2 = fmaf(d * (float)scB, v2, -(dmin * (float)mB));
+        acc = fmaf(y1, x[g * 64 + lane], acc);
+        acc = fmaf(y2, x[g * 64 + 32 + lane], acc);
+    }
+    return acc;
+}
+
+__device__ __forceinline__ float q5k_row_dot(const unsigned char *row, int nb_k, const float *x, int bstride)
+{
+    const int lane = threadIdx.x & 31;
+    float acc = 0.0f;
+    for (int b = 0; b < nb_k; ++b)
+        acc += q5k_lane_dot(row + (size_t)b * (size_t)bstride, x + b * QK_K, lane);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
+    return acc;
+}
+
+__global__ void q5k_gemv_kernel(const unsigned char *__restrict__ W, const float *__restrict__ x,
+                                float *__restrict__ y, int nb_k, int N, int stride, int bstride)
+{
+    const int warp = threadIdx.x >> 5;
+    const int row = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (row >= N) return;
+    const float v = q5k_row_dot(W + (size_t)row * (size_t)stride, nb_k, x, bstride);
+    if ((threadIdx.x & 31) == 0) y[row] = v;
+}
+
+extern "C" int wubu_cuda_resident_q5k_matvec(long long ident, const void *w, unsigned long long wbytes,
+                                             const float *x, int K, float *y, int n_out)
+{
+    if (!w || !x || !y || K <= 0 || n_out <= 0) return -2;
+    if (K % QK_K) return -3;
+    const int nb_k = K / QK_K;
+    if (wbytes != (unsigned long long)nb_k * Q5_K_BLOCK_SIZE * (unsigned long long)n_out) return -4;
+    const size_t rb = (size_t)nb_k * Q5_K_BLOCK_SIZE;
+    const int slot = iq2_slot_get((int64_t)ident, w, (size_t)wbytes, rb, Q5_K_BLOCK_SIZE);
+    if (slot < 0) return -5;
+    const size_t stride = g_iq_stride[slot];
+    const size_t bstride = g_iq_bstride[slot];
+    if (q_dx_cap < (size_t)K) {
+        if (q_dx) cudaFree(q_dx);
+        if (cudaMalloc(&q_dx, (size_t)K * sizeof(float)) != cudaSuccess) { q_dx = NULL; q_dx_cap = 0; return -6; }
+        q_dx_cap = (size_t)K;
+    }
+    if (q_dy_cap < (size_t)n_out) {
+        if (q_dy) cudaFree(q_dy);
+        if (cudaMalloc(&q_dy, (size_t)n_out * sizeof(float)) != cudaSuccess) { q_dy = NULL; q_dy_cap = 0; return -7; }
+        q_dy_cap = (size_t)n_out;
+    }
+    if (stage_in(x, K) != 0) return -8;
+    if (!t_stream && cudaStreamCreateWithFlags(&t_stream, cudaStreamNonBlocking) != cudaSuccess) return -8;
+    if (cudaMemcpyAsync(q_dx, h_xp, (size_t)K * sizeof(float), cudaMemcpyHostToDevice, t_stream) != cudaSuccess) return -8;
+    const int warps = 8;
+    q5k_gemv_kernel<<<(n_out + warps - 1) / warps, warps * 32, 0, t_stream>>>(
+        (const unsigned char *)g_iq_d[slot], q_dx, q_dy, nb_k, n_out, (int)stride, (int)bstride);
+    if (cudaGetLastError() != cudaSuccess) return -9;
+    if (stage_out_buf(n_out) != 0) return -10;
+    if (cudaMemcpyAsync(h_yp, q_dy, (size_t)n_out * sizeof(float), cudaMemcpyDeviceToHost, t_stream) != cudaSuccess) return -10;
+    if (cudaStreamSynchronize(t_stream) != cudaSuccess) return -10;
+    memcpy(y, h_yp, (size_t)n_out * sizeof(float));
+    return 0;
+}
+
 /* ---- submit / join: the shape every measurement in this engine pointed at ---------------------------------------
  *
  * Three separate results say the same thing: one synchronised call per projection is a ceiling. down per call was 6%
@@ -1040,6 +1136,7 @@ static void df_launch(int ty, const unsigned char *W, float *dx, float *dy, int 
     switch (ty) {
         case 8:  q8_gemv_kernel  <<<grid, warps * 32, 0, s>>>(W, dx, dy, nb_k, n_out, stride, bstride); break;
         case 12: q4k_gemv_kernel <<<grid, warps * 32, 0, s>>>(W, dx, dy, nb_k, n_out, stride, bstride); break;
+        case 13: q5k_gemv_kernel <<<grid, warps * 32, 0, s>>>(W, dx, dy, nb_k, n_out, stride, bstride); break;
         case 14: q6k_gemv_kernel <<<grid, warps * 32, 0, s>>>(W, dx, dy, nb_k, n_out, stride, bstride); break;
         case 16: iq2_gemv_kernel <<<grid, warps * 32, 0, s>>>(W, dx, dy, nb_k, n_out, stride, bstride); break;
         case 22: iq2s_gemv_kernel<<<grid, warps * 32, 0, s>>>(W, dx, dy, nb_k, n_out, stride, bstride); break;
@@ -1059,6 +1156,7 @@ extern "C" int wubu_cuda_lane_submit(int ty, long long ident, const void *w, uns
     switch (ty) {
         case 8:  nb_k = K / 32;  blk_bytes = Q8_0_BLOCK_SIZE;  break;
         case 12: nb_k = K / QK_K; blk_bytes = Q4_K_BLOCK_SIZE; break;
+        case 13: nb_k = K / QK_K; blk_bytes = Q5_K_BLOCK_SIZE; break;
         case 14: nb_k = K / QK_K; blk_bytes = Q6_K_BLOCK_SIZE; break;
         case 16: nb_k = K / QK_K; blk_bytes = IQ2_XXS_BLOCK_SIZE; break;
         case 22: nb_k = K / QK_K; blk_bytes = IQ2S_BLOCK_SIZE; break;

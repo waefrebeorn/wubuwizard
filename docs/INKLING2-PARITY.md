@@ -4004,3 +4004,38 @@ arithmetic one -- check the oracle before the kernel.
 
 Next by the same census: Q5_K (ty13, 16 tensors, 0.049 s) and IQ3_XXS (ty18, 3 tensors, 0.011 s) are the dense types
 still on the CPU path.
+
+## Q5_K (ty13) on the lane, and the lane's batch scaling
+
+`ty13` is 16 tensors (`blk.3/16.attn_q`, `blk.18.attn_gate`, `attn_v`, ...) at 0.049 s, and it is the one dense type with
+**no fused CPU dot at all** -- it reached the dispatcher through the generic rows driver, which is why the probe's
+reference had to be dequantise-then-dot in double via `gguf_dequantize(row, 13, n, r)`.
+
+    1:1 SWEEP: 172 checked, 0 not 1:1   (was 156)
+
+    PHASE_GPUQ calls 780 -> 834   (+54 = 18 tensor-token pairs, branch proven to fire)
+    parity 4.616/4.675/4.550e-06  MATCH
+
+Layout: 176 bytes per 256, `d dmin scales[12] qh[32] qs[128]`. `qh[lane]` holds two bits per 64-element chunk -- bit
+`2g` is the high bit of the low-nibble half, `2g+1` of the high-nibble half -- so one lane's byte describes the same lane
+index in all four chunks, and values are 0..31: `(qs nibble) + 16*(qh bit)`, still unsigned `y = d*sc*q - dmin*m`.
+
+### The lane now scales with batch size
+
+    tokens   GPU median   CPU median    speedup   spreads
+      3        875 ms      1171 ms       1.34x     63 / 90
+      5       1170 ms      1933 ms       1.65x     42 / 133
+      8       1652 ms      2982 ms       1.81x     52 / 44
+
+Per token that is 291 -> 234 -> 206 ms on the lane against 390 -> 386 -> 373 ms on the CPU. This is the shape one would
+expect from a per-call lane: a fixed launch-and-DMA cost per matvec amortises over more rows as the token batch grows.
+It also means the honest way to quote this engine's GPU number is with the batch size attached -- a bare "1.3x" is the
+3-token figure and understates the lane.
+
+Cumulative, this window: ty12 + ty13 took the lane from 1.27x (dense types 8/14/16/22/23/42 only) to 1.34x at 3 tokens
+and 1.81x at 8.
+
+Remaining dense types still on the CPU path, by the census: IQ3_XXS (ty18, 3 tensors, 0.011 s), IQ4_NL/other two-bit
+families, and the BF16 `attn_sink_proj` (32 tensors, unquantised). The gate_up experts span four types (IQ1_S 6, IQ2_XS 6,
+IQ2_XXS 7, IQ2_S 5) -- the lane serves IQ2_S and IQ2_XXS, so IQ1_S and IQ2_XS are the next expert-format kernels if the
+expert path is revisited.
