@@ -2293,11 +2293,53 @@ static float in2_dot_iq2_xxs_blk(const uint8_t *block, const float *x)
 }
 
 __attribute__((target("avx2,fma")))
+/* Same kernel, but the accumulator stays in a vector for the whole block and db is applied as a broadcast multiply,
+ * so the horizontal reduction happens ONCE per block instead of once per 32 weights. Mathematically identical to
+ * in2_dot_iq2_xxs_blk; the summation ORDER differs, which is the whole reason this sits behind IN2_FAST_IQ2XXS and
+ * must be judged on the three parity digits, not just on its own speed. */
+__attribute__((target("avx2,fma")))
+static float in2_dot_iq2_xxs_blk_fast(const uint8_t *block, const float *x)
+{
+    const float d = gguf_f16_to_f32(wubu_f16_from_bytes(block, 0));
+    const uint16_t *qs16 = (const uint16_t *)(const void *)(block + 2);
+    const __m256i bitv = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
+    const __m256i sgnb = _mm256_set1_epi32((int)0x80000000u);
+    __m256 acc = _mm256_setzero_ps();
+    for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+        uint32_t aux32[2];
+        memcpy(aux32, qs16 + 4 * ib32, 2 * sizeof(uint32_t));
+        const uint8_t *aux8 = (const uint8_t *)aux32;
+        const __m256 dbv = _mm256_set1_ps(d * (0.5f + (float)(aux32[1] >> 28)) * 0.25f);
+        const float *xp = x + ib32 * 32;
+        for (int l = 0; l < 4; ++l) {
+            const uint64_t g = iq2xxs_grid[aux8[l]];
+            const __m128i gb = _mm_loadl_epi64((const __m128i *)(const void *)&g);
+            const __m256 gf = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(gb));
+            const uint8_t signs = ksigns_iq2xs[(aux32[1] >> (7 * l)) & 127];
+            const __m256i sb = _mm256_set1_epi32((int)signs);
+            const __m256i hit = _mm256_cmpeq_epi32(_mm256_and_si256(sb, bitv), bitv);
+            const __m256 v = _mm256_xor_ps(gf, _mm256_castsi256_ps(_mm256_and_si256(hit, sgnb)));
+            acc = _mm256_fmadd_ps(_mm256_mul_ps(v, dbv), _mm256_loadu_ps(xp + l * 8), acc);
+        }
+    }
+    float lane[8];
+    _mm256_storeu_ps(lane, acc);
+    double t = 0.0;
+    for (int k = 0; k < 8; ++k) t += (double)lane[k];
+    return (float)t;
+}
+
 float in2_dot_iq2_xxs_f32(const uint8_t *row, const float *x, int n_in)
 {
     const int nb = n_in / QK_K;
+    static int fast = -1;
+    if (fast < 0) fast = getenv("IN2_FAST_IQ2XXS") != NULL;
     double sum = 0.0;
-    for (int b = 0; b < nb; ++b) sum += (double)in2_dot_iq2_xxs_blk(row + (size_t)b * IQ2_XXS_BLOCK_SIZE, x + b * QK_K);
+    for (int b = 0; b < nb; ++b) {
+        const uint8_t *blk = row + (size_t)b * IQ2_XXS_BLOCK_SIZE;
+        const float *xp = x + b * QK_K;
+        sum += (double)(fast ? in2_dot_iq2_xxs_blk_fast(blk, xp) : in2_dot_iq2_xxs_blk(blk, xp));
+    }
     return (float)sum;
 }
 

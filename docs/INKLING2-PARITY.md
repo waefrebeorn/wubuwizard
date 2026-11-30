@@ -3227,3 +3227,35 @@ Why it is not simply applied: it changes the summation order, so the end-to-end 
 way (+4.4%, +13.0%). The change must therefore be measured BOTH ways -- speed and the three parity positions -- and
 kept only if it wins on speed without leaving the band. That is the next instrument, and it is a kernel change with a
 known address rather than a search.
+
+## The reduction fix was falsified, and the real ceiling is thread scaling
+
+The kernel change named above was implemented behind IN2_FAST_IQ2XXS (vector accumulator held across the block, db as
+a broadcast, one reduction per block instead of one per 32 weights) and measured on BOTH axes:
+
+    parity, default : 4.793 / 5.500 / 5.062 e-06   mean 7.44 / 8.58 / 9.24 e-07   argmax MATCH x3
+    parity, fast    : 4.329 / 6.797 / 6.210 e-06   mean 1.15 / 1.47 / 1.37 e-06  argmax MATCH x3
+    speed, default  : 1166 ms median
+    speed, fast     : 1162 ms median   (0.3%, inside a 20-51 ms spread)
+
+So the hypothesis that the per-chunk horizontal reduction was costing real time is FALSIFIED: removing it changed
+end-to-end time by 0.3% while making the mean error 55-85% worse (float accumulation instead of a double per chunk).
+It stays behind the switch, off, as a measured non-improvement rather than being deleted -- the numbers are the
+argument against it. This is what "a hypothesis is falsified by its own instrument" is supposed to look like: the
+crafted, plausible optimisation earned nothing.
+
+The reason is visible in the scaling curve, which is where the time actually goes:
+
+    1 thread   2648 ms
+    2 threads  1822 ms   (1.45x)
+    4 threads  1359 ms   (1.95x)
+    8 threads  1181 ms   (2.24x)
+    16 threads 1711 ms   REGRESSION
+
+2.24x from 8 threads is 28% parallel efficiency, which implies a serial fraction near 37% (Amdahl). And 16 threads is
+worse than 8 on a 24-core machine, so the parallel regions are contending rather than scaling.
+
+That reframes everything above it: the engine is at 29% of memory bandwidth AND 28% of parallel efficiency, and the
+second number is the one with a 3x prize attached. Kernel micro-optimisation inside a region that already runs 3.6x
+below the machine cannot move the total; the serial third must be found first. Next instrument: time inside versus
+outside the parallel regions per layer, so the 37% is located rather than described.
