@@ -2988,8 +2988,11 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
     in2_kvconv_sec += in2_wall_now() - _kc0;
     TKPH(2);
     /* 4. relative bias table from the normed input, plus sinks. */
-    float *rcl = in2_tensor_to_f32(ctx, &L->rel_clip, NULL);
-    float *P = in2_tensor_to_f32(ctx, &L->rel_bias, NULL);
+    /* Borrow, do not copy: in2_tensor_to_f32 returns a copy the caller owns, so this pair memcpy'd on every layer
+     * visit even on a cache hit. Both callees take const, and the borrow's own comment puts the waste at ~448 MB per
+     * decode token when the same mistake was made on the big matrices. */
+    const float *rcl = in2_tensor_borrow(ctx, &L->rel_clip);
+    const float *P = in2_tensor_borrow(ctx, &L->rel_bias);
     /* The relative-projection width is 3*head_dim (the tensor is stored [d, 3*head_dim]), so DREL is
      * 3*HD/NH. The old constant 16 produced NH*16, which equals 3*head_dim ONLY on the real model
      * (24*16 = 384 = 3*128). The authored model stores 48 against 64, so the call read 1024 floats past the
@@ -3307,7 +3310,10 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
 
     free(an); free(xn); free(qcl); free(q);
     free(kc); free(vc); free(kraw); free(vraw); free(kt); free(vt); free(k); free(v);
-    free(rcl); free(P); free(rs_all); free(bias); free(sink);
+    /* rcl and P are BORROWED views of the dequant cache now -- freeing them aborts the process (free(): invalid
+     * size), which is exactly the contract in2_tensor_borrow documents. Only the buffers this function allocated are
+     * freed here. */
+    free(rs_all); free(bias); free(sink);
     free(attn_out); free(alpha); free(logits); free(gate); free(ao);
     free(pc); free(res); free(fn); free(moein); free(moeout); free(pm); free(mo); free(mixh);
     free(xkk); free(xvv);
@@ -4316,10 +4322,10 @@ int in2_layer_full(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
     }
 
     /* 4. relative bias + sinks, both conditioned on the q input */
-    float *Wrel = in2_tensor_to_f32(ctx, &L->wrel, NULL);
-    float *rcl = in2_tensor_to_f32(ctx, &L->rel_clip, NULL);
-    float *P = in2_tensor_to_f32(ctx, &L->rel_bias, NULL);
-    float *Wsk = in2_tensor_to_f32(ctx, &L->sink, NULL);
+    const float *Wrel = in2_tensor_borrow(ctx, &L->wrel);
+    const float *rcl = in2_tensor_borrow(ctx, &L->rel_clip);
+    const float *P = in2_tensor_borrow(ctx, &L->rel_bias);
+    const float *Wsk = in2_tensor_borrow(ctx, &L->sink);
     /* The relative-projection width is 3*head_dim (the tensor is stored [d, 3*head_dim]), so DREL is
      * 3*HD/NH. The old constant 16 produced NH*16, which equals 3*head_dim ONLY on the real model
      * (24*16 = 384 = 3*128). The authored model stores 48 against 64, so the call read 1024 floats past the
@@ -4402,7 +4408,8 @@ int in2_layer_full(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
     free(state); free(qn); free(kn); free(vn); free(xq); free(xk); free(xv);
     free(Wq); free(qcl); free(q); free(Wk); free(Wv); free(kc); free(vc); free(kp); free(vp);
     free(kraw); free(vraw); free(kt); free(vt); free(k); free(v);
-    free(Wrel); free(rcl); free(P); free(Wsk); free(rs); free(bias); free(sink);
+    /* Wrel/Wsk/rcl/P are borrowed views -- not ours to free. */
+    free(rs); free(bias); free(sink);
     free(attn_out); free(logit); free(alpha); free(Wg); free(Wo); free(gate); free(ao);
     free(pc); free(res); free(fq); free(mixed); free(fn); free(moein); free(moeout); free(pm); free(mo);
     return rc;

@@ -4460,3 +4460,24 @@ kind of win the dense lane already proved: hoist or cache what is recomputed per
 
 The instrumentation stays in the tree (`IN2_ATTN_PARTS`), because the next session should be able to re-measure rather
 than trust this number, and it costs nothing when the env is unset.
+
+## Per-visit tensor materialisations: borrow instead of copy (neutral, but strictly less work)
+
+`in2_tensor_to_f32` has a dequant cache, but its contract is "return a copy the caller owns", so it **malloc+memcpy's on
+every hit**. The per-visit sites (`rel_clip`, `rel_bias`, and in the other attention path `wrel`, `sink`) therefore copied
+once per layer visit even though nothing had changed. `in2_tensor_borrow` already exists for exactly this and its own
+comment quantifies the same mistake on the big matrices: ~448 MB of pure memcpy per decode token.
+
+Converted both paths to borrow. Two things this cost, both instructive:
+
+1. **Borrowing broke the free contract and crashed the engine** -- `free(): invalid size`, rc=134, on the first run.
+   `in2_tensor_to_f32` returns memory the caller frees; `in2_tensor_borrow` returns a view of the cache's buffer. The
+   `free(rcl); free(P); ...` and `free(Wrel); free(rcl); free(P); free(Wsk); ...` lines had to go with the conversion.
+   A crash is a much better outcome than a silent wrong answer, and it was caught because the harness printed the engine
+   return code beside the parity result instead of only the parity lines.
+2. **It measures neutral.** Parity is bit-identical (`4.616/4.675/4.550e-06`), and three clean runs gave 858/868/900 ms
+   against an 855-873 baseline. The copies were not on the critical path -- `rel_clip` and `rel_bias` are small vectors,
+   and the `wrel`/`sink` sites live in the path that does not run for sliding layers.
+
+It stays because it is strictly less work for the same result (four fewer mallocs and copies per layer visit), not
+because it bought speed. Recorded so it is not re-litigated as a missed win: the number says nothing moved.
