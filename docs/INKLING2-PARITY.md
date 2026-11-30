@@ -3634,3 +3634,17 @@ Flow, for the next reader (flag -> symbol -> type):
     residency: block-padded to 16 bytes at upload by a device repack kernel; per-thread stream; pinned staging
 
 Housekeeping: `ps -eo stat= | grep -c '^Z'` = 0 and no stray in2_logits/ptxas at the time of this sweep.
+
+## Measurement protocol: warm up first, or the median is half warm-up
+
+`PHASE_GPUQ` read 1.634 s on the first run and 0.255 / 0.259 s on the next two, same binary, same command. The model is
+7.90 GiB and the machine has 90 GiB free, so this is page-in of the weights plus one-off residency upload -- not the
+lane. `IQSTAT slots=108 uploads=108 hits=630` confirms the cache itself works: 108 uploads pay for 738 dispatches.
+
+Bench protocol is now: one warm-up run, discarded, then N measured runs. With it:
+
+    CPU    min 1178  median 1212  max 1230  spread 52 ms
+    GPU_Q  min  938  median  950  max  987  spread 49 ms    1.276x
+
+This is the number to quote. Any earlier comparison that omitted a warm-up was comparing two different first-touch
+costs, which is why the same configuration appeared to move between 946 and 1083 ms.

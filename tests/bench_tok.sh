@@ -20,6 +20,11 @@ TOKS=""
 for i in $(seq 1 "$NTOK"); do TOKS="${TOKS}371,"; done
 TOKS="${TOKS%,}"
 
+# Warm-up run, discarded. First touch of this 7.9 GiB model costs ~1.3 s of page-in and residency upload: measured
+# PHASE_GPUQ 1.634 s on run 1 vs 0.255 / 0.259 on runs 2 and 3 of the same binary. Without a warm-up, a 3-run median is
+# half warm-up, and two configurations with different first-touch costs cannot be compared at all.
+OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}" "$BIN" "$MODEL" 1 371 >/dev/null 2>&1
+
 times=()
 for i in $(seq 1 "$RUNS"); do
     s=$(date +%s%N)
