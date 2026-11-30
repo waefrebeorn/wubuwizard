@@ -659,7 +659,9 @@ void q4_K_vec_dot(int n, float *s, size_t bs, const void *vx, size_t bx, const v
 // ========================================================================
 void q8_0_vec_dot(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc) {
     (void)bs; (void)bx; (void)by; (void)nrc;
-    const int nb = n / 32;
+    const int qn = (int) gguf_block_elems(GGML_TYPE_Q8_0);  /* 32 elements per block -- one owner */
+    const int qb = (int) gguf_block_bytes(GGML_TYPE_Q8_0);  /* 34 bytes per block (2 scale + 32 quants) */
+    const int nb = n / qn;
     const uint8_t *w = (const uint8_t *)vx;   /* Q8_0 weights */
     const uint8_t *x = (const uint8_t *)vy;   /* Q8_0 activations */
 #ifdef __AVX2__
@@ -669,10 +671,10 @@ void q8_0_vec_dot(int n, float *s, size_t bs, const void *vx, size_t bx, const v
      * scalar path and an independent reference). */
     float accf = 0.0f;
     for (int i = 0; i < nb; i++) {
-        float d0 = fp16_to_fp32(*(const uint16_t *)(w + i * 34));
-        float d1 = fp16_to_fp32(*(const uint16_t *)(x + i * 34));
-        __m256i x_i = _mm256_loadu_si256((const __m256i *)(w + i * 34 + 2));
-        __m256i y_i = _mm256_loadu_si256((const __m256i *)(x + i * 34 + 2));
+        float d0 = fp16_to_fp32(*(const uint16_t *)(w + i * qb));
+        float d1 = fp16_to_fp32(*(const uint16_t *)(x + i * qb));
+        __m256i x_i = _mm256_loadu_si256((const __m256i *)(w + i * qb + 2));
+        __m256i y_i = _mm256_loadu_si256((const __m256i *)(x + i * qb + 2));
         __m256i xs = _mm256_sign_epi8(x_i, x_i);          /* |x| (u8) */
         __m256i ys = _mm256_sign_epi8(y_i, x_i);          /* y·sign(x) (s8) */
         __m256i p16 = _mm256_maddubs_epi16(xs, ys);       /* x·y pairs → s16 */
@@ -687,12 +689,12 @@ void q8_0_vec_dot(int n, float *s, size_t bs, const void *vx, size_t bx, const v
 #elif defined(__aarch64__)
     float32x4_t acc = vdupq_n_f32(0.0f);
     for (int i = 0; i < nb; i++) {
-        float d0 = fp16_to_fp32(*(const uint16_t *)(w + i * 34));
-        float d1 = fp16_to_fp32(*(const uint16_t *)(x + i * 34));
-        const int8_t *qw = (const int8_t *)(w + i * 34 + 2);
-        const int8_t *qx = (const int8_t *)(x + i * 34 + 2);
+        float d0 = fp16_to_fp32(*(const uint16_t *)(w + i * qb));
+        float d1 = fp16_to_fp32(*(const uint16_t *)(x + i * qb));
+        const int8_t *qw = (const int8_t *)(w + i * qb + 2);
+        const int8_t *qx = (const int8_t *)(x + i * qb + 2);
         int32x4_t sum = vdupq_n_s32(0);
-        for (int j = 0; j < 32; j += 8)
+        for (int j = 0; j < qn; j += 8)
             sum = vpadalq_s16(sum, vmull_s8(vld1_s8(qw + j), vld1_s8(qx + j)));
         acc = vmlaq_n_f32(acc, vcvtq_f32_s32(sum), d0 * d1);
     }
@@ -700,10 +702,10 @@ void q8_0_vec_dot(int n, float *s, size_t bs, const void *vx, size_t bx, const v
 #else
     float acc = 0.0f;
     for (int i = 0; i < nb; i++) {
-        float d0 = fp16_to_fp32(*(const uint16_t *)(w + i * 34));
-        float d1 = fp16_to_fp32(*(const uint16_t *)(x + i * 34));
-        const int8_t *qw = (const int8_t *)(w + i * 34 + 2);
-        const int8_t *qx = (const int8_t *)(x + i * 34 + 2);
+        float d0 = fp16_to_fp32(*(const uint16_t *)(w + i * qb));
+        float d1 = fp16_to_fp32(*(const uint16_t *)(x + i * qb));
+        const int8_t *qw = (const int8_t *)(w + i * qb + 2);
+        const int8_t *qx = (const int8_t *)(x + i * qb + 2);
         int sum = 0;
         for (int j = 0; j < 32; j++) sum += (int)qw[j] * (int)qx[j];
         acc += d0 * d1 * (float)sum;

@@ -48,9 +48,61 @@ static void test_one(gguf_ctx *ctx, const char *tensor_name) {
     free(W); free(x); free(ref); free(qy);
 }
 
-int main(void) {
-    gguf_ctx *ctx = gguf_open("/models/Qwen3.6-35B-A3B-UD-IQ2_M.gguf");
-    if (!ctx) return 1;
+/* ---- self-contained Q8_0 gate: no model file, so this half always runs -------------------------------
+ *
+ * q8_0_vec_dot() used to walk its blocks with a literal `i * 34` in three separate branches (AVX2, aarch64,
+ * scalar); it now asks gguf_block_bytes()/gguf_block_elems() once per call. This checks the arithmetic against a
+ * reference computed from the same bytes, so a wrong stride shows up as a wrong number rather than as a segfault
+ * somewhere downstream.
+ *
+ * Block layout: 2-byte fp16 scale then 32 int8 quant values. A scale of 0.5 is exactly representable in fp16
+ * (0x3800), which keeps the reference exact integer arithmetic scaled by 0.25.
+ */
+extern void q8_0_vec_dot(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
+
+static int test_q8_0_synthetic(void)
+{
+    enum { NB = 8, NELEM = NB * 32 };
+    unsigned char w[NB * 34], x[NB * 34];
+    for (int b = 0; b < NB; ++b) {
+        w[b * 34 + 0] = 0x00; w[b * 34 + 1] = 0x38;   /* fp16 0.5 */
+        x[b * 34 + 0] = 0x00; x[b * 34 + 1] = 0x38;   /* fp16 0.5 */
+        for (int j = 0; j < 32; ++j) {
+            w[b * 34 + 2 + j] = (unsigned char) (int8_t) (((b * 37 + j * 11) % 255) - 127);
+            x[b * 34 + 2 + j] = (unsigned char) (int8_t) (((b * 53 + j * 7) % 255) - 127);
+        }
+    }
+    double expect = 0.0;
+    for (int b = 0; b < NB; ++b)
+        for (int j = 0; j < 32; ++j)
+            expect += 0.25 * ((double) (int8_t) w[b * 34 + 2 + j] * (double) (int8_t) x[b * 34 + 2 + j]);
+
+    float got = 0.0f;
+    q8_0_vec_dot(NELEM, &got, 0, w, 0, x, 0, 1);
+
+    const double denom = (expect != 0.0) ? fabs(expect) : 1.0;
+    const double rel = fabs((double) got - expect) / denom;
+    if (rel > 1e-4) {
+        printf("FAIL: q8_0_vec_dot synthetic: got %.6f expect %.6f (rel %.3e)\n", (double) got, expect, rel);
+        return 1;
+    }
+    printf("PASS: q8_0_vec_dot synthetic (%d blocks, got %.6f, rel %.3e)\n", NB, (double) got, rel);
+    return 0;
+}
+
+int main(int argc, char **argv) {
+    int failures = test_q8_0_synthetic();
+
+    /* The model-based half needs a GGUF that this box does not carry; say so and skip instead of returning a silent 1
+     * from a program whose output was being discarded anyway (the recipe only compiled it). */
+    const char *model = (argc > 1) ? argv[1] : getenv("IN2_MODEL");
+    if (!model) model = "/models/Qwen3.6-35B-A3B-UD-IQ2_M.gguf";
+    gguf_ctx *ctx = gguf_open(model);
+    if (!ctx) {
+        printf("PREREQ MISSING: %s (skipping the GGUF tensor comparisons)\n", model);
+        if (failures) { printf("FAIL: test_vec_dot_types\n"); return 1; }
+        return 77;
+    }
     gguf_buffer_data(ctx);
     
     // Test Q5_K, Q6_K, Q4_K
@@ -61,5 +113,5 @@ int main(void) {
     
     gguf_close(ctx);
     printf("Done.\n");
-    return 0;
+    return failures ? 1 : 0;
 }

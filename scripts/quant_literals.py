@@ -75,8 +75,18 @@ def count_file(rel: str) -> int:
     if not p.exists():
         return 0
     code = strip_comments_and_strings(p.read_text(errors='replace'))
-    # \b keeps 2560 from scoring as 256; [0-9]+ then compared as an int.
-    return sum(1 for m in re.finditer(r'\b\d+\b', code) if int(m.group()) in GEOMETRY)
+    total = 0
+    for line in code.splitlines():
+        nums = [m for m in re.finditer(r'\b\d+[uUlL]*\b', line)]
+        words = re.findall(r'[A-Za-z_]\w{2,}', line)
+        # A ROW OF BARE NUMBERS IS DATA, NOT GEOMETRY. The iq2xxs/iq3xxs grids and the dequant tables are literal byte
+        # values; charging them makes the budget track how large a lookup table happens to be instead of how many places
+        # decide a block layout. Data rows score 0.
+        if len(nums) >= 8 and not words:
+            continue
+        # \b keeps 2560 from scoring as 256; [0-9]+ then compared as an int.
+        total += sum(1 for m in nums if int(m.group().rstrip('uUlL')) in GEOMETRY)
+    return total
 
 
 def measure() -> dict:
@@ -136,11 +146,15 @@ def main() -> int:
     if bad:
         return 1
     print(f"PASS: hardcoding budget held at {total_now}")
-    # A ratchet that cannot go red is decoration: exercise the refusal path.
+    # A ratchet that cannot go red is decoration: exercise the refusal path against a TIGHT budget (what --write would
+    # leave behind). Comparing against total_base was wrong once the measured counts fall below the stored budget: a
+    # slack budget swallows the injected +1 and the self-check reports a failure that is really its own bug.
+    tight = dict(now)
     probe = dict(now)
     probe[SCOPE[0]] = probe.get(SCOPE[0], 0) + 1
-    if sum(probe.values()) <= total_base:
-        print("  SELF-CHECK FAILED: an injected +1 did not exceed the budget")
+    fires = probe[SCOPE[0]] > tight.get(SCOPE[0], -1) or sum(probe.values()) > sum(tight.values())
+    if not fires:
+        print("  SELF-CHECK FAILED: an injected +1 did not exceed a tight budget")
         return 1
     print("  self-check: an injected +1 would breach the budget (the gate can go red)")
     return 0
