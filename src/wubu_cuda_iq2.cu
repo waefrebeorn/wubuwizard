@@ -37,7 +37,14 @@ static int64_t g_iq_id[IQ2_SLOTS];
 static size_t  g_iq_b[IQ2_SLOTS];
 static unsigned long long g_iq_use[IQ2_SLOTS];
 static unsigned long long g_iq_clock = 0;
-static std::mutex g_iq_lock;   /* residency table is shared; the CUDA work itself is per-thread */
+static std::mutex g_iq_lock;
+
+/* One GPU call at a time. The slot arena is process-global while streams are per-thread, so between a call resolving its
+ * slabs and its kernels reaching the card, another thread's call can recycle those slabs and overwrite the weights being
+ * read. Measured: the expert batch alone is correct and the dense lane alone is correct, but both together produced NaN
+ * at 8 threads. Serialising costs nothing real -- a single device serialises the work anyway, and 8 contending callers
+ * already measured no better than one (the per-call expert path was 6% SLOWER). */
+static std::mutex g_lane_mutex;   /* residency table is shared; the CUDA work itself is per-thread */
 static int g_iq_n = 0;
 static long long g_iq_up = 0, g_iq_hit = 0;
 static void iq2_stats(void){ if (getenv("IN2_IQ_STATS")) fprintf(stderr, "IQSTAT slots=%d uploads=%lld hits=%lld\n", g_iq_n, g_iq_up, g_iq_hit); }
@@ -245,6 +252,7 @@ static __thread float *q_dy = NULL; static __thread size_t q_dy_cap = 0;
 extern "C" int wubu_cuda_resident_iq2_matvec(long long ident, const void *w, unsigned long long wbytes,
                                              const float *x, int K, float *y, int n_out)
 {
+    std::lock_guard<std::mutex> lane_guard(g_lane_mutex);
     if (!w || !x || !y || K <= 0 || n_out <= 0) return -2;
     if (K % QK_K) return -3;                    /* this lane is IQ2_XXS only: 256 weights per super-block */
     const int nb_k = K / QK_K;
@@ -369,6 +377,7 @@ __global__ void q6k_gemv_kernel(const unsigned char *__restrict__ W, const float
 extern "C" int wubu_cuda_resident_q6k_matvec(long long ident, const void *w, unsigned long long wbytes,
                                              const float *x, int K, float *y, int n_out)
 {
+    std::lock_guard<std::mutex> lane_guard(g_lane_mutex);
     if (!w || !x || !y || K <= 0 || n_out <= 0) return -2;
     if (K % QK_K) return -3;
     const int nb_k = K / QK_K;
@@ -442,6 +451,7 @@ __global__ void q8_gemv_kernel(const unsigned char *__restrict__ W, const float 
 extern "C" int wubu_cuda_resident_q8_matvec(long long ident, const void *w, unsigned long long wbytes,
                                             const float *x, int K, float *y, int n_out)
 {
+    std::lock_guard<std::mutex> lane_guard(g_lane_mutex);
     if (!w || !x || !y || K <= 0 || n_out <= 0) return -2;
     if (K % 32) return -3;
     const int nb_k = K / QK_K;                       /* super-blocks, used only for the x offset */
@@ -532,6 +542,7 @@ __global__ void iq4_gemv_kernel(const unsigned char *__restrict__ W, const float
 extern "C" int wubu_cuda_resident_iq4xs_matvec(long long ident, const void *w, unsigned long long wbytes,
                                                const float *x, int K, float *y, int n_out)
 {
+    std::lock_guard<std::mutex> lane_guard(g_lane_mutex);
     if (!w || !x || !y || K <= 0 || n_out <= 0) return -2;
     if (K % QK_K) return -3;
     const int nb_k = K / QK_K;
@@ -601,6 +612,7 @@ __global__ void q2_gemv_kernel(const unsigned char *__restrict__ W, const float 
 extern "C" int wubu_cuda_resident_q2_matvec(long long ident, const void *w, unsigned long long wbytes,
                                             const float *x, int K, float *y, int n_out)
 {
+    std::lock_guard<std::mutex> lane_guard(g_lane_mutex);
     if (!w || !x || !y || K <= 0 || n_out <= 0) return -2;
     if (K % Q2_VALUES) return -3;
     const int nb_k = K / Q2_VALUES;
@@ -693,6 +705,7 @@ __global__ void q2q8_gemv_nt_kernel(const unsigned char *__restrict__ W, const u
 extern "C" int wubu_cuda_resident_q2q8_nt(long long ident, const void *w, unsigned long long wbytes,
                                           const void *act, int act_token_bytes, int nt, int K, float *y, int n_out)
 {
+    std::lock_guard<std::mutex> lane_guard(g_lane_mutex);
     if (!w || !act || !y || K <= 0 || n_out <= 0 || nt <= 0 || act_token_bytes <= 0) return -2;
     if ((K % 128) != 0) return -3;
     const int nb_k64 = K / 64;
@@ -743,6 +756,7 @@ extern "C" int wubu_cuda_resident_q2_multi(int n, const long long *ids, const vo
                                            const unsigned long long *wb, const float *const *xs, int K,
                                            float **ys, int n_out)
 {
+    std::lock_guard<std::mutex> lane_guard(g_lane_mutex);
     if (n <= 0 || !ids || !ws || !wb || !xs || !ys || K <= 0 || n_out <= 0) return -2;
     if (n > Q2_MULTI_MAX) return -11;
     if ((K % Q2_VALUES) != 0) return -3;
@@ -861,6 +875,7 @@ __global__ void iq2s_gemv_kernel(const unsigned char *__restrict__ W, const floa
 extern "C" int wubu_cuda_resident_iq2s_matvec(long long ident, const void *w, unsigned long long wbytes,
                                               const float *x, int K, float *y, int n_out)
 {
+    std::lock_guard<std::mutex> lane_guard(g_lane_mutex);
     if (!w || !x || !y || K <= 0 || n_out <= 0) return -2;
     if ((K % QK_K) != 0) return -3;
     const int nb_k = K / QK_K;
@@ -957,6 +972,7 @@ __global__ void q4k_gemv_kernel(const unsigned char *__restrict__ W, const float
 extern "C" int wubu_cuda_resident_q4k_matvec(long long ident, const void *w, unsigned long long wbytes,
                                              const float *x, int K, float *y, int n_out)
 {
+    std::lock_guard<std::mutex> lane_guard(g_lane_mutex);
     if (!w || !x || !y || K <= 0 || n_out <= 0) return -2;
     if (K % QK_K) return -3;
     const int nb_k = K / QK_K;
@@ -1053,6 +1069,7 @@ __global__ void q5k_gemv_kernel(const unsigned char *__restrict__ W, const float
 extern "C" int wubu_cuda_resident_q5k_matvec(long long ident, const void *w, unsigned long long wbytes,
                                              const float *x, int K, float *y, int n_out)
 {
+    std::lock_guard<std::mutex> lane_guard(g_lane_mutex);
     if (!w || !x || !y || K <= 0 || n_out <= 0) return -2;
     if (K % QK_K) return -3;
     const int nb_k = K / QK_K;
@@ -1163,6 +1180,7 @@ __global__ void q6k_gemv_nt_kernel(const unsigned char *__restrict__ W, const fl
 extern "C" int wubu_cuda_resident_q6k_nt(long long ident, const void *w, unsigned long long wbytes,
                                          const float *x, int nt, int K, float *y, int n_out)
 {
+    std::lock_guard<std::mutex> lane_guard(g_lane_mutex);
     if (!w || !x || !y || K <= 0 || n_out <= 0 || nt <= 0) return -2;
     if (K % QK_K) return -3;
     if (nt > Q6K_NT_MAX) return -11;
@@ -1247,6 +1265,7 @@ __global__ void q8_gemv_nt_kernel(const unsigned char *__restrict__ W, const flo
 extern "C" int wubu_cuda_resident_q8_nt(long long ident, const void *w, unsigned long long wbytes,
                                         const float *x, int nt, int K, float *y, int n_out)
 {
+    std::lock_guard<std::mutex> lane_guard(g_lane_mutex);
     if (!w || !x || !y || K <= 0 || n_out <= 0 || nt <= 0) return -2;
     if (K % QK_K) return -3;
     if (nt > Q6K_NT_MAX) return -11;

@@ -4338,3 +4338,31 @@ expert and diff the two.
 
 The entry stays off. Everything else in the engine is unaffected: lane types 8/12/13/14/16/22/23/42, 172 tensors 1:1,
 parity 4.616/4.675/4.550e-06, 1.34x at 3 tokens, 1.81x at 8.
+
+### CLOSED: the batch MoE NaN was two GPU callers sharing the residency arena
+
+The decisive experiment was the one never tried: run the batch with the dense lane OFF.
+
+    batch alone, dense lane off   4.793/5.500/5.062e-06  MATCH
+    dense lane alone              4.616/4.675/4.550e-06  MATCH
+    BOTH, 8 threads               NaN  (before the fix)  ->  4.616/4.675/4.550e-06 MATCH (after)
+
+So neither lane was wrong. The slot arena is process-global while the streams are per-thread: between a call resolving
+its slabs and its kernels reaching the card, ANOTHER caller could recycle those slabs and overwrite the weights being
+read. One caller at a time is correct; two are not. The lock that `iq2_slot_get` already held protects the table, not the
+lifetime of the buffer a caller is using.
+
+Fix: one lane mutex, taken by all twelve `wubu_cuda_resident_*` entries for the whole call. Cost measured at zero --
+dense-only is unchanged (873 ms at 3 tokens, 1646 at 8, both inside the previous spread) -- and the per-call expert path
+had already shown that eight contending callers buy nothing over one.
+
+What it is worth, honestly: correct, and marginal.
+
+    3 tokens   dense 873  ->  dense + batch MoE 914    (-4.7%, spread 31/104)
+    8 tokens   dense 1646 ->  dense + batch MoE 1619   (+1.6%, spread 25/44)
+    8 tokens   CPU   3021 ->  dense + batch MoE 1619    1.87x
+
+The 8% that made this path look like the big prize came from the NaN run doing less work, not from the batch being fast.
+The entry stays env-gated (IN2_GPU_MOE); the lock ships because it is a real correctness fix independent of the batch --
+any two concurrent residents could have corrupted each other, and the dense lane alone only escaped because its tensors
+happen to be reused in the same order every token.
