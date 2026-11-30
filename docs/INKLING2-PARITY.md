@@ -3713,3 +3713,27 @@ The same shape applies here and is not yet implemented: this engine dispatches e
 before returning, so q/k/v of a layer -- three independent GEMMs -- run strictly one after another. The lane already has
 a per-thread stream and pinned staging; what it lacks is a submit that does not sync and a join the caller controls.
 That is the next change, and the A/B for it is bit-identical output plus a lower wall, not a lower per-call time.
+
+## Tandem lanes: 1.27x wall, and parity 6.3e-02 -- so it does not ship
+
+Built one library that carries every lane (`iq2` dense GEMMs + `quant` MoE batch + `attn_ops`), linked against
+`wubu_backend.o` and `wubu_kernel_backends.o` so it actually LOADS (the previous two attempts died on
+`g_use_gpu_backend` and then `wubu_backend_cpu_get`, and every number taken in that state was the CPU path pretending
+to be the GPU -- hence the new WARN in in2_qsym).
+
+    CPU                     min 1161  median 1188  spread 54 ms
+    dense lane only         min  987  median  993  spread 13 ms
+    tandem dense + MoE      min  910  median  932  spread 45 ms
+
+The tandem configuration is the fastest thing measured in this engine so far, and it is NOT admissible:
+
+    PARITY pos 0 max|d|=6.274e-02 mean|d|=9.842e-03 MISMATCH
+    PARITY pos 1 max|d|=9.723e-02 mean|d|=1.877e-02 MISMATCH
+    PARITY pos 2 max|d|=3.063e-01 mean|d|=5.427e-02 MISMATCH
+
+Three orders of magnitude worse than the 4-6e-06 band the dense lane holds. The likely cause is structural rather than
+a bug: the MoE batch lane quantises the ACTIVATION to Q8_K before the expert matvec (the llama.cpp shape), while the
+reference path multiplies f32 activations. That is a different arithmetic, not a wrong implementation -- which is why it
+must be labelled an accuracy TRADE and left off, never quietly enabled because it benchmarks well.
+
+Rule this session keeps re-learning: faster is not a result until parity says so. IN2_MOE_BATCH stays opt-in and off.
