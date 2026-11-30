@@ -20,6 +20,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <stdio.h>
+#include <mutex>
 
 #define IQ2_XXS_BLOCK_SIZE 66
 #define QK_K 256
@@ -36,6 +37,7 @@ static int64_t g_iq_id[IQ2_SLOTS];
 static size_t  g_iq_b[IQ2_SLOTS];
 static unsigned long long g_iq_use[IQ2_SLOTS];
 static unsigned long long g_iq_clock = 0;
+static std::mutex g_iq_lock;   /* residency table is shared; the CUDA work itself is per-thread */
 static int g_iq_n = 0;
 static int g_iq_tables = 0;
 
@@ -47,11 +49,42 @@ static void iq2_tables_init(void)
     g_iq_tables = 1;
 }
 
-static int iq2_slot_get(int64_t ident, const void *h, size_t bytes)
+/* Block repack ON THE DEVICE. Doing it on the CPU cost every process start a full copy of every tensor (150+ MB of
+ * memcpy plus the same again over PCIe), which measured as an end-to-end REGRESSION (982 -> 1083 ms) even though the
+ * kernel itself got faster. One kernel run per tensor at upload removes that cost entirely. */
+__global__ void repack_blocks_kernel(const unsigned char *__restrict__ src, unsigned char *__restrict__ dst,
+                                     int nblk, int rows, int block_bytes, int bstride, int row_bytes, int stride)
+{
+    const long long total = (long long)nblk * rows;
+    for (long long i = (long long)blockIdx.x * blockDim.x + threadIdx.x; i < total; i += (long long)gridDim.x * blockDim.x) {
+        const int r = (int)(i / nblk), b = (int)(i % nblk);
+        const unsigned char *s = src + (size_t)r * row_bytes + (size_t)b * block_bytes;
+        unsigned char *d = dst + (size_t)r * stride + (size_t)b * bstride;
+        for (int k = 0; k < block_bytes; ++k) d[k] = s[k];   /* one thread owns one block */
+    }
+}
+
+static size_t   g_iq_stride[IQ2_SLOTS];
+static size_t   g_iq_bstride[IQ2_SLOTS];
+static int64_t  g_iq_rows[IQ2_SLOTS];
+
+/* Rows are padded to 16 bytes AT UPLOAD, once per tensor, so the kernels can use aligned vector loads afterwards.
+ * Q6_K rows are 1890 bytes and Q8_0 rows are a multiple of 34: neither is 4-aligned, so every vector load in the
+ * kernel was illegal and the byte-wise fallback ran at 34 GB/s against llama.cpp's 59 GB/s on the same tensor.
+ * Padding is a one-time copy of data that is already being copied in. */
+static int iq2_slot_get_locked(int64_t ident, const void *h, size_t bytes, size_t row_bytes, size_t block_bytes)
 {
     iq2_tables_init();
+    /* Pad the BLOCK, not just the row. A Q6_K block is 210 bytes, so padding rows to 16 still leaves every block
+     * inside a row misaligned -- vector loads there read the wrong bytes and diverged with worst_rel 1.000 while
+     * timing at 106 us. With block padding the kernel may use aligned 16-byte loads legally. */
+    const size_t bstride = ((block_bytes + 15) / 16) * 16;
+    const size_t nblk = row_bytes / block_bytes;
+    const size_t stride = nblk * bstride;
+    const size_t rows = bytes / row_bytes;
     for (int i = 0; i < g_iq_n; ++i) {
-        if (g_iq_id[i] == ident && g_iq_b[i] == bytes) { g_iq_use[i] = ++g_iq_clock; return i; }
+        if (g_iq_id[i] == ident && g_iq_b[i] == bytes && g_iq_stride[i] == stride &&
+            g_iq_bstride[i] == bstride) { g_iq_use[i] = ++g_iq_clock; return i; }
     }
     int slot;
     if (g_iq_n < IQ2_SLOTS) slot = g_iq_n++;
@@ -60,11 +93,35 @@ static int iq2_slot_get(int64_t ident, const void *h, size_t bytes)
         for (int i = 1; i < g_iq_n; ++i) if (g_iq_use[i] < g_iq_use[slot]) slot = i;
         if (g_iq_d[slot]) { cudaFree(g_iq_d[slot]); g_iq_d[slot] = NULL; }
     }
-    if (cudaMalloc(&g_iq_d[slot], bytes) != cudaSuccess) { g_iq_d[slot] = NULL; return -1; }
-    if (cudaMemcpy(g_iq_d[slot], h, bytes, cudaMemcpyHostToDevice) != cudaSuccess) return -1;
+    if (cudaMalloc(&g_iq_d[slot], stride * rows) != cudaSuccess) { g_iq_d[slot] = NULL; return -1; }
+    {
+        void *raw = NULL;
+        if (cudaMalloc(&raw, bytes) != cudaSuccess) return -1;
+        cudaError_t e = cudaMemcpy(raw, h, bytes, cudaMemcpyHostToDevice);
+        if (e == cudaSuccess)
+            repack_blocks_kernel<<<64, 256>>>((const unsigned char *)raw, (unsigned char *)g_iq_d[slot],
+                                              (int)nblk, (int)rows, (int)block_bytes, (int)bstride,
+                                              (int)row_bytes, (int)stride);
+        if (e == cudaSuccess) e = cudaDeviceSynchronize();
+        cudaFree(raw);
+        if (e != cudaSuccess) return -1;
+    }
     g_iq_id[slot] = ident; g_iq_b[slot] = bytes; g_iq_use[slot] = ++g_iq_clock;
+    g_iq_stride[slot] = stride; g_iq_bstride[slot] = bstride; g_iq_rows[slot] = (int64_t)rows;
     return slot;
 }
+
+static int iq2_slot_get(int64_t ident, const void *h, size_t bytes, size_t row_bytes, size_t block_bytes)
+{
+    std::lock_guard<std::mutex> guard(g_iq_lock);
+    return iq2_slot_get_locked(ident, h, bytes, row_bytes, block_bytes);
+}
+
+static size_t iq2_bstride_of(const void *unused, size_t block_bytes) { (void)unused; return ((block_bytes + 15) / 16) * 16; }
+
+/* One stream per CPU thread: the engine can then issue independent GEMMs from several threads at once and the GPU
+ * orders them, instead of every matvec blocking the calling thread for its own round trip. */
+static __thread cudaStream_t t_stream = NULL;
 
 __device__ __forceinline__ float iq2_h2f(unsigned short h)
 {
@@ -72,13 +129,13 @@ __device__ __forceinline__ float iq2_h2f(unsigned short h)
 }
 
 /* One row of the matvec: lane owns (ib, l). Returns the row's dot with x through warp shuffle. */
-__device__ __forceinline__ float iq2_row_dot(const unsigned char *row, int nb_k, const float *x)
+__device__ __forceinline__ float iq2_row_dot(const unsigned char *row, int nb_k, const float *x, int bstride)
 {
     const int lane = threadIdx.x & 31;
     const int ib = lane >> 2, l = lane & 3;
     float acc = 0.0f;
     for (int b = 0; b < nb_k; ++b) {
-        const unsigned char *blk = row + (size_t)b * IQ2_XXS_BLOCK_SIZE;
+        const unsigned char *blk = row + (size_t)b * (size_t)bstride;
         const float d = iq2_h2f((unsigned short)(blk[0] | (blk[1] << 8)));
         unsigned long long aux;
         memcpy(&aux, blk + 2 + 8 * ib, 8);
@@ -102,13 +159,43 @@ __device__ __forceinline__ float iq2_row_dot(const unsigned char *row, int nb_k,
 }
 
 __global__ void iq2_gemv_kernel(const unsigned char *__restrict__ W, const float *__restrict__ x,
-                                float *__restrict__ y, int nb_k, int N)
+                                float *__restrict__ y, int nb_k, int N, int stride, int bstride)
 {
     const int warp = threadIdx.x >> 5;
     const int row = blockIdx.x * (blockDim.x >> 5) + warp;
     if (row >= N) return;
-    const float v = iq2_row_dot(W + (size_t)row * (size_t)nb_k * IQ2_XXS_BLOCK_SIZE, nb_k, x);
+    const float v = iq2_row_dot(W + (size_t)row * (size_t)stride, nb_k, x, bstride);
     if ((threadIdx.x & 31) == 0) y[row] = v;
+}
+
+
+/* ---- pinned staging: 530 us per call was NOT arithmetic (that is ~12 us) -------------------------------------------------
+ * cudaMemcpy from pageable host memory is staged through an internal pinned buffer by the driver, which is why a 9 KB
+ * activation copy plus an n_out copy costs hundreds of microseconds. Staging through our own pinned buffers turns both
+ * transfers into direct DMA. The bytes are identical, so this cannot move a digit -- and the A/B tools prove it on
+ * demand. */
+static __thread float *h_xp = NULL; static __thread size_t h_xp_cap = 0;
+static __thread float *h_yp = NULL; static __thread size_t h_yp_cap = 0;
+
+static int stage_in(const float *x, int K)
+{
+    if (h_xp_cap < (size_t)K) {
+        if (h_xp) cudaFreeHost(h_xp);
+        if (cudaHostAlloc((void **)&h_xp, (size_t)K * sizeof(float), cudaHostAllocDefault) != cudaSuccess) { h_xp = NULL; h_xp_cap = 0; return -1; }
+        h_xp_cap = (size_t)K;
+    }
+    memcpy(h_xp, x, (size_t)K * sizeof(float));
+    return 0;
+}
+
+static int stage_out_buf(int n_out)
+{
+    if (h_yp_cap < (size_t)n_out) {
+        if (h_yp) cudaFreeHost(h_yp);
+        if (cudaHostAlloc((void **)&h_yp, (size_t)n_out * sizeof(float), cudaHostAllocDefault) != cudaSuccess) { h_yp = NULL; h_yp_cap = 0; return -1; }
+        h_yp_cap = (size_t)n_out;
+    }
+    return 0;
 }
 
 static __thread float *q_dx = NULL; static __thread size_t q_dx_cap = 0;
@@ -121,8 +208,11 @@ extern "C" int wubu_cuda_resident_iq2_matvec(long long ident, const void *w, uns
     if (K % QK_K) return -3;                    /* this lane is IQ2_XXS only: 256 weights per super-block */
     const int nb_k = K / QK_K;
     if (wbytes != (unsigned long long)nb_k * IQ2_XXS_BLOCK_SIZE * (unsigned long long)n_out) return -4;
-    const int slot = iq2_slot_get((int64_t)ident, w, (size_t)wbytes);
+    const size_t rb = (size_t)nb_k * IQ2_XXS_BLOCK_SIZE;
+    const int slot = iq2_slot_get((int64_t)ident, w, (size_t)wbytes, rb, IQ2_XXS_BLOCK_SIZE);
     if (slot < 0) return -5;
+    const size_t stride = g_iq_stride[slot];
+    const size_t bstride = g_iq_bstride[slot];
     if (q_dx_cap < (size_t)K) {
         if (q_dx) cudaFree(q_dx);
         if (cudaMalloc(&q_dx, (size_t)K * sizeof(float)) != cudaSuccess) { q_dx = NULL; q_dx_cap = 0; return -6; }
@@ -133,11 +223,16 @@ extern "C" int wubu_cuda_resident_iq2_matvec(long long ident, const void *w, uns
         if (cudaMalloc(&q_dy, (size_t)n_out * sizeof(float)) != cudaSuccess) { q_dy = NULL; q_dy_cap = 0; return -7; }
         q_dy_cap = (size_t)n_out;
     }
-    if (cudaMemcpy(q_dx, x, (size_t)K * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return -8;
+    if (stage_in(x, K) != 0) return -8;
+    if (!t_stream && cudaStreamCreateWithFlags(&t_stream, cudaStreamNonBlocking) != cudaSuccess) return -8;
+    if (cudaMemcpyAsync(q_dx, h_xp, (size_t)K * sizeof(float), cudaMemcpyHostToDevice, t_stream) != cudaSuccess) return -8;
     const int warps = 8;
-    iq2_gemv_kernel<<<(n_out + warps - 1) / warps, warps * 32>>>((const unsigned char *)g_iq_d[slot], q_dx, q_dy, nb_k, n_out);
+    iq2_gemv_kernel<<<(n_out + warps - 1) / warps, warps * 32, 0, t_stream>>>((const unsigned char *)g_iq_d[slot], q_dx, q_dy, nb_k, n_out, (int)stride, (int)bstride);
     if (cudaGetLastError() != cudaSuccess) return -9;
-    if (cudaMemcpy(y, q_dy, (size_t)n_out * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return -10;
+    if (stage_out_buf(n_out) != 0) return -10;
+    if (cudaMemcpyAsync(h_yp, q_dy, (size_t)n_out * sizeof(float), cudaMemcpyDeviceToHost, t_stream) != cudaSuccess) return -10;
+    if (cudaStreamSynchronize(t_stream) != cudaSuccess) return -10;
+    memcpy(y, h_yp, (size_t)n_out * sizeof(float));
     return 0;
 }
 
@@ -151,6 +246,22 @@ extern "C" int wubu_cuda_resident_iq2_matvec(long long ident, const void *w, uns
  * Thread map: 256 values / 8 per lane = exactly 32 lanes: lane = chunk*16 + h*8 + quad*2 + half.
  */
 #define Q6_K_BLOCK_SIZE 210
+
+/* Rows are padded to 16 bytes at upload, so every ql/qh group starts on a 16-byte boundary and one uint4 load per
+ * group is legal. The byte-wise version was measured at 34 GB/s against llama.cpp's 59 GB/s on the same tensor; the
+ * padding made this possible rather than the other way round. */
+__device__ __forceinline__ void unpack16(const unsigned char *p, unsigned char out[16])
+{
+    const uint4 v = *(const uint4 *)p;
+    const unsigned int w[4] = {v.x, v.y, v.z, v.w};
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {
+        out[i * 4 + 0] = (unsigned char)(w[i] & 0xff);
+        out[i * 4 + 1] = (unsigned char)((w[i] >> 8) & 0xff);
+        out[i * 4 + 2] = (unsigned char)((w[i] >> 16) & 0xff);
+        out[i * 4 + 3] = (unsigned char)((w[i] >> 24) & 0xff);
+    }
+}
 
 __device__ __forceinline__ float q6k_lane_dot(const unsigned char *block, const float *x, int lane)
 {
@@ -166,13 +277,13 @@ __device__ __forceinline__ float q6k_lane_dot(const unsigned char *block, const 
 
     /* Byte-wise, not uchar4: a Q6_K row is 1890 bytes, so block addresses are not 4-byte aligned and vector loads
      * fault with a misaligned-address error (which surfaced as memcpy rc=-10, not as a launch failure). */
+    /* Byte-wise: padding the ROW to 16 bytes is not enough, because a Q6_K block is 210 bytes, so block starts inside
+     * a row are still misaligned. Vector loads here read the wrong bytes and diverged (worst_rel 1.000) while measuring
+     * a 106 us/call. They come back only when the residency repacks BLOCKS to a 16-byte multiple as well. */
     unsigned char L1v[16], L2v[16], Qv[16];
-    #pragma unroll
-    for (int i = 0; i < 16; ++i) {
-        L1v[i] = ql[h * 16 + i];
-        L2v[i] = ql[32 + h * 16 + i];
-        Qv[i]  = qh[h * 16 + i];
-    }
+    unpack16(ql + h * 16, L1v);          /* legal now: blocks are 16-byte padded at residency */
+    unpack16(ql + 32 + h * 16, L2v);
+    unpack16(qh + h * 16, Qv);
 
     const int is = h;
     const float scale = d * (float)sc[is + 2 * quad];
@@ -193,24 +304,24 @@ __device__ __forceinline__ float q6k_lane_dot(const unsigned char *block, const 
     return acc;
 }
 
-__device__ __forceinline__ float q6k_row_dot(const unsigned char *row, int nb_k, const float *x)
+__device__ __forceinline__ float q6k_row_dot(const unsigned char *row, int nb_k, const float *x, int bstride)
 {
     const int lane = threadIdx.x & 31;
     float acc = 0.0f;
     for (int b = 0; b < nb_k; ++b)
-        acc += q6k_lane_dot(row + (size_t)b * Q6_K_BLOCK_SIZE, x + b * QK_K, lane);
+        acc += q6k_lane_dot(row + (size_t)b * (size_t)bstride, x + b * QK_K, lane);
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
     return acc;
 }
 
 __global__ void q6k_gemv_kernel(const unsigned char *__restrict__ W, const float *__restrict__ x,
-                                float *__restrict__ y, int nb_k, int N)
+                                float *__restrict__ y, int nb_k, int N, int stride, int bstride)
 {
     const int warp = threadIdx.x >> 5;
     const int row = blockIdx.x * (blockDim.x >> 5) + warp;
     if (row >= N) return;
-    const float v = q6k_row_dot(W + (size_t)row * (size_t)nb_k * Q6_K_BLOCK_SIZE, nb_k, x);
+    const float v = q6k_row_dot(W + (size_t)row * (size_t)stride, nb_k, x, bstride);
     if ((threadIdx.x & 31) == 0) y[row] = v;
 }
 
@@ -221,8 +332,11 @@ extern "C" int wubu_cuda_resident_q6k_matvec(long long ident, const void *w, uns
     if (K % QK_K) return -3;
     const int nb_k = K / QK_K;
     if (wbytes != (unsigned long long)nb_k * Q6_K_BLOCK_SIZE * (unsigned long long)n_out) return -4;
-    const int slot = iq2_slot_get((int64_t)ident, w, (size_t)wbytes);
+    const size_t rb = (size_t)nb_k * Q6_K_BLOCK_SIZE;
+    const int slot = iq2_slot_get((int64_t)ident, w, (size_t)wbytes, rb, Q6_K_BLOCK_SIZE);
     if (slot < 0) return -5;
+    const size_t stride = g_iq_stride[slot];
+    const size_t bstride = g_iq_bstride[slot];
     if (q_dx_cap < (size_t)K) {
         if (q_dx) cudaFree(q_dx);
         if (cudaMalloc(&q_dx, (size_t)K * sizeof(float)) != cudaSuccess) { q_dx = NULL; q_dx_cap = 0; return -6; }
@@ -233,11 +347,16 @@ extern "C" int wubu_cuda_resident_q6k_matvec(long long ident, const void *w, uns
         if (cudaMalloc(&q_dy, (size_t)n_out * sizeof(float)) != cudaSuccess) { q_dy = NULL; q_dy_cap = 0; return -7; }
         q_dy_cap = (size_t)n_out;
     }
-    if (cudaMemcpy(q_dx, x, (size_t)K * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return -8;
+    if (stage_in(x, K) != 0) return -8;
+    if (!t_stream && cudaStreamCreateWithFlags(&t_stream, cudaStreamNonBlocking) != cudaSuccess) return -8;
+    if (cudaMemcpyAsync(q_dx, h_xp, (size_t)K * sizeof(float), cudaMemcpyHostToDevice, t_stream) != cudaSuccess) return -8;
     const int warps = 8;
-    q6k_gemv_kernel<<<(n_out + warps - 1) / warps, warps * 32>>>((const unsigned char *)g_iq_d[slot], q_dx, q_dy, nb_k, n_out);
+    q6k_gemv_kernel<<<(n_out + warps - 1) / warps, warps * 32, 0, t_stream>>>((const unsigned char *)g_iq_d[slot], q_dx, q_dy, nb_k, n_out, (int)stride, (int)bstride);
     if (cudaGetLastError() != cudaSuccess) return -9;
-    if (cudaMemcpy(y, q_dy, (size_t)n_out * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return -10;
+    if (stage_out_buf(n_out) != 0) return -10;
+    if (cudaMemcpyAsync(h_yp, q_dy, (size_t)n_out * sizeof(float), cudaMemcpyDeviceToHost, t_stream) != cudaSuccess) return -10;
+    if (cudaStreamSynchronize(t_stream) != cudaSuccess) return -10;
+    memcpy(y, h_yp, (size_t)n_out * sizeof(float));
     return 0;
 }
 
@@ -248,14 +367,14 @@ extern "C" int wubu_cuda_resident_q6k_matvec(long long ident, const void *w, uns
  */
 #define Q8_0_BLOCK_SIZE 34
 
-__device__ __forceinline__ float q8_row_dot(const unsigned char *row, int nb_k, const float *x)
+__device__ __forceinline__ float q8_row_dot(const unsigned char *row, int nb_k, const float *x, int bstride)
 {
     const int lane = threadIdx.x & 31;
     const int blk_in_super = lane >> 2;          /* 0..7 */
     const int oct = lane & 3;                     /* 8-weight group within the 32-weight block */
     float acc = 0.0f;
     for (int b = 0; b < nb_k; ++b) {
-        const unsigned char *blk = row + ((size_t)b * 8 + (size_t)blk_in_super) * Q8_0_BLOCK_SIZE;
+        const unsigned char *blk = row + ((size_t)b * 8 + (size_t)blk_in_super) * (size_t)bstride;
         const float d = iq2_h2f((unsigned short)(blk[0] | (blk[1] << 8)));
         const signed char *qs = (const signed char *)(blk + 2) + oct * 8;
         const float *xp = x + b * QK_K + blk_in_super * 32 + oct * 8;
@@ -270,12 +389,12 @@ __device__ __forceinline__ float q8_row_dot(const unsigned char *row, int nb_k, 
 }
 
 __global__ void q8_gemv_kernel(const unsigned char *__restrict__ W, const float *__restrict__ x,
-                               float *__restrict__ y, int nb_k, int N)
+                               float *__restrict__ y, int nb_k, int N, int stride, int bstride)
 {
     const int warp = threadIdx.x >> 5;
     const int row = blockIdx.x * (blockDim.x >> 5) + warp;
     if (row >= N) return;
-    const float v = q8_row_dot(W + (size_t)row * (size_t)nb_k * 8 * Q8_0_BLOCK_SIZE, nb_k, x);
+    const float v = q8_row_dot(W + (size_t)row * (size_t)stride, nb_k, x, bstride);
     if ((threadIdx.x & 31) == 0) y[row] = v;
 }
 
@@ -286,8 +405,11 @@ extern "C" int wubu_cuda_resident_q8_matvec(long long ident, const void *w, unsi
     if (K % 32) return -3;
     const int nb_k = K / QK_K;                       /* super-blocks, used only for the x offset */
     if (wbytes != (unsigned long long)(K / 32) * Q8_0_BLOCK_SIZE * (unsigned long long)n_out) return -4;
-    const int slot = iq2_slot_get((int64_t)ident, w, (size_t)wbytes);
+    const size_t rb = (size_t)(K / 32) * Q8_0_BLOCK_SIZE;
+    const int slot = iq2_slot_get((int64_t)ident, w, (size_t)wbytes, rb, Q8_0_BLOCK_SIZE);
     if (slot < 0) return -5;
+    const size_t stride = g_iq_stride[slot];
+    const size_t bstride = g_iq_bstride[slot];
     if (q_dx_cap < (size_t)K) {
         if (q_dx) cudaFree(q_dx);
         if (cudaMalloc(&q_dx, (size_t)K * sizeof(float)) != cudaSuccess) { q_dx = NULL; q_dx_cap = 0; return -6; }
@@ -298,10 +420,15 @@ extern "C" int wubu_cuda_resident_q8_matvec(long long ident, const void *w, unsi
         if (cudaMalloc(&q_dy, (size_t)n_out * sizeof(float)) != cudaSuccess) { q_dy = NULL; q_dy_cap = 0; return -7; }
         q_dy_cap = (size_t)n_out;
     }
-    if (cudaMemcpy(q_dx, x, (size_t)K * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return -8;
+    if (stage_in(x, K) != 0) return -8;
+    if (!t_stream && cudaStreamCreateWithFlags(&t_stream, cudaStreamNonBlocking) != cudaSuccess) return -8;
+    if (cudaMemcpyAsync(q_dx, h_xp, (size_t)K * sizeof(float), cudaMemcpyHostToDevice, t_stream) != cudaSuccess) return -8;
     const int warps = 8;
-    q8_gemv_kernel<<<(n_out + warps - 1) / warps, warps * 32>>>((const unsigned char *)g_iq_d[slot], q_dx, q_dy, nb_k, n_out);
+    q8_gemv_kernel<<<(n_out + warps - 1) / warps, warps * 32, 0, t_stream>>>((const unsigned char *)g_iq_d[slot], q_dx, q_dy, nb_k, n_out, (int)stride, (int)bstride);
     if (cudaGetLastError() != cudaSuccess) return -9;
-    if (cudaMemcpy(y, q_dy, (size_t)n_out * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return -10;
+    if (stage_out_buf(n_out) != 0) return -10;
+    if (cudaMemcpyAsync(h_yp, q_dy, (size_t)n_out * sizeof(float), cudaMemcpyDeviceToHost, t_stream) != cudaSuccess) return -10;
+    if (cudaStreamSynchronize(t_stream) != cudaSuccess) return -10;
+    memcpy(y, h_yp, (size_t)n_out * sizeof(float));
     return 0;
 }

@@ -3569,3 +3569,43 @@ calls, i.e. 530 us per call against ~12 us of arithmetic at this GPU's bandwidth
 -- they are sitting at 44x under their own budget -- it is the handoff: one blocking H2D, one kernel, one blocking D2H
 per matvec. Batching per layer (or CUDA Graphs, measured elsewhere at 10-15% on H100 and -1.4% on a P100, so it needs
 measuring here) is what converts the remaining 0.391 s into overlap.
+
+## 1.275x: padding, vector loads, pinned staging and device repack, with three caught bugs in the chain
+
+Final measured state, same binary, back to back at 8 threads / 3 tokens:
+
+    CPU      min 1169  median 1206  max 1222  spread 53 ms
+    GPU_Q    min  937  median  946  max  964  spread 27 ms    1.275x
+    parity   4.266e-06 / 6.259e-06 / 5.416e-06  argmax MATCH x3
+
+Per-call cost of the two hot kernels in isolation (tools/iq2_gpu_ab.c, 200 repetitions, real tensors):
+
+    Q6_K blk.0.attn_q  166.7 us / 35 GB/s  ->  125.0 us / 46 GB/s   (llama.cpp reference: 98.8 us / 59 GB/s)
+    Q8_0 blk.0.attn_k   30.8 us / 81 GB/s  ->   30.7 us / 82 GB/s   (llama.cpp reference: 1.9 us -- see below)
+
+What produced it, in the order it was measured:
+
+1. PINNED STAGING. Pageable cudaMemcpy is driver-staged; moving both transfers onto our own pinned buffers took
+   dispatch from 530 to 396 us per call and, more importantly, removed the 2265 ms first-touch outlier (spread 1306 ->
+   61 ms).
+2. BLOCK PADDING AT RESIDENCY. Rows are 1890 bytes and blocks are 210, so nothing inside a Q6_K tensor is 16-byte
+   aligned. Residency now repacks every block to a 16-byte multiple once, letting the kernel use uint4 loads legally:
+   35 -> 46 GB/s.
+3. DEVICE REPACK. Doing that repack on the CPU cost every process start a full copy of every tensor and measured as an
+   END-TO-END REGRESSION (982 -> 1083 ms) even though the kernel had got faster. Moving the repack to one kernel at
+   upload recovered it (946).
+
+Three bugs were introduced and caught in this stretch, each by a different instrument, and all three are worth keeping:
+
+* uchar4 loads on 1890-byte rows faulted with a misaligned-address error that surfaced as memcpy rc=-10, NOT as a
+  launch failure -- the kernel had been silently falling back to the CPU while still paying the dispatch. That is what
+  the 1.5 s "unattributed" time actually was.
+* async copies on a per-thread stream with kernels still on the DEFAULT stream produced max|d| 1.6 and, in the A/B
+  tool, 7.4 us per call -- a 700 GB/s "speedup" that was simply the kernel reading stale buffers. The instrument that
+  caught it was the A/B's correctness column, not the timer.
+* the device repack kernel had a racy inner loop (every thread copying a different 16th of every block); it measured
+  125 us and diverged at 2.286. One thread owns one block.
+
+Remaining gap against llama.cpp on Q8_0 (30.7 us vs 1.9 us) is the next target: their Q8_0 GEMV vectorises 32 bytes per
+lane with dp4a-style dot products, while this one does 8 scalar fmas per lane. Q6_K is within 27% of their number, which
+is where the algorithmic shape matches theirs.

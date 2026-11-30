@@ -13,6 +13,7 @@
 #include <stdint.h>
 #include <math.h>
 #include <dlfcn.h>
+#include <time.h>
 #include "gguf_reader.h"
 
 typedef int (*gpu_fn)(long long, const void *, unsigned long long, const float *, int, float *, int);
@@ -84,6 +85,18 @@ int main(int argc, char **argv)
         if (rel > worst) worst = rel;
         if (rel > 1e-5) ++bad;
         if (r < 6) printf("  row %-4lld cpu %-16.8g gpu %-16.8g rel %.3e\n", (long long)r, y_cpu[r], y_gpu[r], rel);
+    }
+    /* Per-call cost in isolation: same tensor, same buffers, no engine around it. This is what the dispatch's
+     * 396 us/call has to be compared against. */
+    {
+        struct timespec a, b;
+        const int reps = 200;
+        clock_gettime(CLOCK_MONOTONIC, &a);
+        for (int i = 0; i < reps; ++i) fn(0, w, (unsigned long long)nbytes, x, (int)n_in, y_gpu, (int)n_out);
+        clock_gettime(CLOCK_MONOTONIC, &b);
+        const double us = ((double)(b.tv_sec - a.tv_sec) * 1e9 + (double)(b.tv_nsec - a.tv_nsec)) / 1e3 / reps;
+        const double bytes = (double)nbytes;
+        printf("  per-call %.1f us  (weights %.2f MB -> %.0f GB/s effective)\n", us, bytes / 1e6, bytes / (us * 1e3));
     }
     printf("  checked=%d bad(rel>1e-5)=%d worst_rel=%.3e   %s\n", check, bad, worst,
            worst < 1e-5 ? "GPU MATCHES CPU ARITHMETIC" : "DIVERGES");
