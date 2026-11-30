@@ -4391,3 +4391,24 @@ it is correct now -- `4.616/4.675/4.550e-06 MATCH` with the dense lane active, w
 Two things this session got wrong and fixed, recorded so they are not repeated: a lock scope that covered one function
 instead of the twelve callers that needed it, and a habit of attributing to the kernel what belonged to the memory
 lifetime. The counter that settled it was neither: it was running each lane ALONE.
+
+## Attention heads parallelised: correct, and slower -- so reverted
+
+The region profile put the attention core at 71% of the instrumented forward (1.601 s of 2.252 s over 4 tokens), and the
+head loop is plain serial code with no `omp` anywhere. Heads are independent -- each writes its own `attn_out` slice and
+reads only shared K/V -- so this looked like the biggest remaining lever after the expert thread closed.
+
+Done properly, with per-thread `logits`/`alpha` scratch (one shared pair would have had every thread softmaxing over
+another's scores -- the same class of bug as the shared residency arena, one layer up):
+
+    parity   4.616/4.675/4.550e-06  MATCH, bit-identical to the serial version
+    3 tokens 834 ms  ->  907 ms     (spread 33)     -8.7%
+
+Correct and slower, so it is out. The cause is structural rather than fixable by tuning this loop: the head loop runs once
+per layer visit, 160 visits per token, so an `omp parallel for` here forks a team 160 times per token. The work per head
+per visit (n_key x HD, at most 1024 x 72) does not pay for a team fork, and the fork also collides with the outer
+parallelism the engine already has.
+
+What would work, in the order worth trying: parallelise over (token, head) TOGETHER so prefill amortises one fork across
+many heads and tokens; or keep a persistent team alive across the layer loop instead of forking per visit. Neither is a
+one-line change, and both should be measured against the 834 ms baseline at 3 tokens the same way this was.
