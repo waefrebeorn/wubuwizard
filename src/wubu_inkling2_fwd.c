@@ -906,6 +906,7 @@ static float in2_dot_f32_avx2(const float *a, const float *b, int n);   /* one o
  * serial. To locate it without a profiler, accumulate wall time per phase with scope-cleanup so nesting cannot
  * double-count (a matvec inside in2_moe is counted once, under moe). IN2_PHASE=1 prints at exit. */
 static double g_ph[6];
+static double g_ph_ty[64];   /* wall per ggml_type on the master thread, so GPU work targets the right type */
 static int g_ph_on = -1;
 static __thread int g_ph_depth;
 
@@ -924,6 +925,9 @@ static void in2_ph_dump(void)
     const double tot = g_ph[0] + g_ph[1] + g_ph[2] + g_ph[4] + g_ph[5];
     fprintf(stderr, "PHASE moe=%.3f nt_impl=%.3f matvec_impl=%.3f matvec_mt=%.3f quant_wrap=%.3f   (sum %.3f s)\n",
             g_ph[1], g_ph[4], g_ph[2], g_ph[0], g_ph[5], tot);
+    fprintf(stderr, "PHASE_TYPE");
+    for (int i = 0; i < 64; ++i) if (g_ph_ty[i] > 0.005) fprintf(stderr, " ty%d=%.3f", i, g_ph_ty[i]);
+    fprintf(stderr, "\n");
 }
 
 static in2_ph_scope in2_ph_enter(int idx)
@@ -944,6 +948,27 @@ static in2_ph_scope in2_ph_enter(int idx)
 }
 
 #define IN2_PH_SCOPE(var, idx) in2_ph_scope var __attribute__((cleanup(in2_ph_finish))) = in2_ph_enter(idx)
+
+/* Quantised resident GPU GEMV: the GPU reads the model's OWN bytes (Q8_0 / Q6_K) through kernels verified against
+ * the CPU owners by tools/iq2_gpu_ab.c (Q8_0 4.799e-07, Q6_K 1.295e-06). Unlike the f16 lane this cannot perturb the
+ * arithmetic, because it never widens a weight. */
+static void *g_q_fn[3];
+static int   g_q_tried = 0;
+
+static void *in2_qsym(int ty)
+{
+    if (!g_q_tried) {
+        g_q_tried = 1;
+        const char *nm = getenv("IN2_CUDA_DLL");
+        HMODULE h = LoadLibraryA(nm && nm[0] ? nm : "wubu_cuda.dll");
+        if (h) {
+            g_q_fn[0] = (void *)(size_t)GetProcAddress(h, "wubu_cuda_resident_q8_matvec");
+            g_q_fn[1] = (void *)(size_t)GetProcAddress(h, "wubu_cuda_resident_q6k_matvec");
+            g_q_fn[2] = (void *)(size_t)GetProcAddress(h, "wubu_cuda_resident_iq2_matvec");
+        }
+    }
+    return (ty == 8) ? g_q_fn[0] : (ty == 14) ? g_q_fn[1] : (ty == 16) ? g_q_fn[2] : NULL;
+}
 
 int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
                      const float *x, int n_out, int n_in, float *y)
@@ -1581,6 +1606,27 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
         }
     }
     if (n_in > 0 && n_out > 0) in2_stage_note(t, (int64_t)nt * n_out, n_in);
+    /* Whole-tensor quantised GPU GEMV, single token, no slice: the same shape the CPU row loop computes. */
+    if (getenv("IN2_GPU_Q") && nt == 1 && t && t->info && t->info->name[0] &&
+        strstr(t->info->name, "exps") == NULL && !omp_in_parallel()) {
+        const int qty = t->info->ggml_type;
+        void *fn = in2_qsym(qty);
+        if (fn) {
+            const long long rb_q = gguf_raw_size(qty, n_in);
+            if (rb_q > 0) {
+                wubu_in2_tensor_t sh = *t;
+                const unsigned char *msrc = wubu_inkling2_map_ptr(ctx, &sh);
+                if (msrc) {
+                    typedef int (*qsig_t)(long long, const void *, unsigned long long, const float *, int, float *, int);
+                    const int qrc = ((qsig_t)fn)((long long)t->file_offset, msrc,
+                                                 (unsigned long long)rb_q * (unsigned long long)n_out,
+                                                 X, n_in, Y, n_out);
+                    if (qrc == 0) return WUBU_INKLING2_OK;
+                }
+            }
+        }
+    }
+
     /* f16 dense lane: this is the batched dense path the decode actually uses (wq/wk/wv/wo/wgate/wrel/head...).
      * Do each token's N=1 cuBLAS matvec serially here (single-threaded entry, before this function's own OpenMP),
      * and only if every token succeeds; otherwise fall through to the CPU path untouched. */
@@ -1950,7 +1996,12 @@ int in2_matvec_nt(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
         fprintf(stderr, "NESTCHK in2_threads=%d omp_in_parallel=%d omp_max=%d n_out=%d\n",
                 in2_threads(), omp_in_parallel(), omp_get_max_threads(), n_out); } }
     const double _t0 = in2_now();
+    const double _tw0 = (g_ph_on == 1 && omp_get_thread_num() == 0) ? omp_get_wtime() : 0.0;
     const int rc = in2_matvec_nt_impl(ctx, t, X, nt, n_in, n_out, Y);
+    if (_tw0 > 0.0) {
+        const int ty = (t && t->info && t->info->ggml_type >= 0 && t->info->ggml_type < 64) ? (int)t->info->ggml_type : 63;
+        g_ph_ty[ty] += omp_get_wtime() - _tw0;
+    }
     /* At the dispatcher, so EVERY lane is covered: borrow, kernel, GPU and float fallback. MVNAN only saw the
      * fallback and DQNAN only saw materialised buffers, which is how a NaN in wrel survived both. */
     if (getenv("IN2_NTMAN") && rc == WUBU_INKLING2_OK && Y) {

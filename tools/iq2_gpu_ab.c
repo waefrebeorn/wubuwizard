@@ -19,11 +19,22 @@ typedef int (*gpu_fn)(long long, const void *, unsigned long long, const float *
 
 /* from gguf_reader.c -- the single owner of the IQ2_XXS CPU arithmetic */
 extern float in2_dot_iq2_xxs_f32(const uint8_t *row, const float *x, int n_in);
+extern float in2_dot_q6k_f32(const uint8_t *row, const float *x, int n_in);
+extern float in2_dot_q8_0_f32(const uint8_t *row, const float *x, int n_in);
+
+static float cpu_dot(const char *kind, const uint8_t *row, const float *x, int n_in)
+{
+    if (strcmp(kind, "q6k") == 0) return in2_dot_q6k_f32(row, x, n_in);
+    if (strcmp(kind, "q8")  == 0) return in2_dot_q8_0_f32(row, x, n_in);
+    return in2_dot_iq2_xxs_f32(row, x, n_in);
+}
 
 int main(int argc, char **argv)
 {
     if (argc < 4) { fprintf(stderr, "usage: %s <model.gguf> <tensor> <lib.so> [rows]\n", argv[0]); return 2; }
     const int check = (argc > 4) ? atoi(argv[4]) : 24;
+    const char *kind = (argc > 5) ? argv[5] : "iq2";
+    const char *sym  = (argc > 6) ? argv[6] : "wubu_cuda_resident_iq2_matvec";
 
     gguf_ctx *ctx = gguf_open(argv[1]);
     if (!ctx) { fprintf(stderr, "cannot open %s\n", argv[1]); return 1; }
@@ -52,15 +63,15 @@ int main(int argc, char **argv)
     float *y_gpu = calloc((size_t)n_out, sizeof(float));
 
     for (int64_t r = 0; r < check; ++r)
-        y_cpu[r] = in2_dot_iq2_xxs_f32(w + (size_t)r * rb, x, (int)n_in);
+        y_cpu[r] = cpu_dot(kind, w + (size_t)r * rb, x, (int)n_in);
 
     void *h = dlopen(argv[3], RTLD_NOW);
     if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
-    gpu_fn fn = (gpu_fn)(size_t)dlsym(h, "wubu_cuda_resident_iq2_matvec");
+    gpu_fn fn = (gpu_fn)(size_t)dlsym(h, sym);
     if (!fn) { fprintf(stderr, "dlsym: %s\n", dlerror()); return 1; }
 
     const int rc = fn(0, w, (unsigned long long)nbytes, x, (int)n_in, y_gpu, (int)n_out);
-    printf("  gpu rc=%d\n", rc);
+    printf("  cpu=%s symbol=%s gpu rc=%d\n", kind, sym, rc);
     if (rc != 0) return 1;
 
     double worst = 0.0, scale = 0.0;

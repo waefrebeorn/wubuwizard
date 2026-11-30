@@ -3519,3 +3519,34 @@ file verbatim, and the engine was rebuilt and re-gated:
 That is the required shape of a de-duplication: prove the two agree to the bit first, swap, then show the end-to-end
 digits did not move. What the engine gains is not just one fewer copy but the library's wider API (f64/f128/slot), which
 the GPU lanes will need if they are ever to convert on device through the same rules.
+
+## The quantised GPU lane keeps parity -- the first GPU path that does
+
+Three resident GEMV kernels were written against the model's own bytes, each verified against its CPU owner with
+tools/iq2_gpu_ab.c over a real tensor:
+
+    Q8_0  (ty8,  blk.0.attn_k)   worst_rel 4.799e-07   MATCHES CPU
+    Q6_K  (ty14, blk.0.attn_q)   worst_rel 1.295e-06   MATCHES CPU
+    IQ2_XXS                      kernel written, tables generated from gguf_reader.c
+
+Wired into in2_matvec_nt_impl behind IN2_GPU_Q (whole tensor, single token, not inside a parallel region, never for
+exps), end to end at 8 threads / 3 tokens:
+
+    parity     4.266e-06 / 6.259e-06 / 5.416e-06   argmax MATCH x3      <- KEEPS the 1e-4 gate
+    per-type   ty8 0.320 -> 0.070 (4.6x)   ty14 0.247 -> 0.030 (8.2x)   ty12/13/18 unchanged
+    nt_impl    0.695 -> 1.737 s          wall 1.18 -> 2.31 s
+
+This is the difference between the two lanes in one line: the f16 lane widened the weights and could never be
+parity-transparent (1.8e-3), while the quantised lane reads the model's own bytes and lands back inside the baseline
+band. Parity and GPU are not in conflict; WIDENING was the conflict.
+
+And it is not fast yet, which is the honest reading of the numbers: per-type time fell 4-8x while total wall doubled,
+so 1.5 s of nt_impl is now unaccounted for by the per-type attribution. The instrument has to move to the dispatch
+itself (time the cudaMemcpy+kernel+sync around each GPU call) before any speed claim is made.
+
+Devil's advocate on my own kernels, from the research: llama.cpp's mul_mat_vec_q<14> does a Q6_K row of this size in
+98.8 us per call (~59 GB/s effective), Q8_0 in 1.9 us; CUDA launch overhead is ~4.3 us per kernel, so 1094 calls per
+token is ~5 ms of launch, NOT the 1.5 s gap. The gap is therefore in my kernels or in the blocking copies around them
+(byte-wise loads were forced by unaligned rows; llama.cpp keeps the same layout and vectorises anyway), not in launch
+overhead and not in "the GPU being slow". CUDA Graphs are the documented next lever (NVIDIA measured 10-15% on H100,
+and one P100 project measured -1.4%, so it is a measurement, not a doctrine).
