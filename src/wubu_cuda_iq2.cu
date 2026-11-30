@@ -1066,6 +1066,7 @@ extern "C" int wubu_cuda_resident_q5k_matvec(long long ident, const void *w, uns
     return 0;
 }
 
+
 /* ---- submit / join: the shape every measurement in this engine pointed at ---------------------------------------
  *
  * Three separate results say the same thing: one synchronised call per projection is a ceiling. down per call was 6%

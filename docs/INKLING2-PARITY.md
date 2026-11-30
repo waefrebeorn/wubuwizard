@@ -4039,3 +4039,30 @@ Remaining dense types still on the CPU path, by the census: IQ3_XXS (ty18, 3 ten
 families, and the BF16 `attn_sink_proj` (32 tensors, unquantised). The gate_up experts span four types (IQ1_S 6, IQ2_XS 6,
 IQ2_XXS 7, IQ2_S 5) -- the lane serves IQ2_S and IQ2_XXS, so IQ1_S and IQ2_XS are the next expert-format kernels if the
 expert path is revisited.
+
+## ty8 does not belong on the lane (measured twice, both forms)
+
+After ty12/ty13, ty8 (Q8_0, **85 tensors**) was the largest named type cost left at 0.099-0.134 s. It was wired three ways
+and every one of them measured neutral:
+
+    CPU only                      1891 ms   (378 ms/token, 5 tokens)
+    lane, one synchronised call   1165 ms   (233 ms/token)
+    lane, submit + join           1184 ms   (237 ms/token)
+    no ty8 on the lane            1163-1190 ms on earlier runs      <- the baseline the above is noise against
+
+The 85 tensors are individually small (`attn_k`/`attn_v` are 1024 wide, `attn_rel` 384), so at this size a synchronised
+launch costs about what the CPU dot costs, and the submit/join ring's own allocation and join overhead lands on top.
+Reverted: ty8 stays on the CPU path. The evidence that the revert is exact is the parity digits returning to
+`4.616/4.675/4.550e-06` and the call counter to 834 -- with the hook live they were different numbers, so the GPU really
+had been substituting values.
+
+### Why the first ty8 attempt was dead code, and the rule that prevents it
+
+The hook was first placed in the dispatcher's **generic kernel branch**, guarded by `ty == 8`. It never ran, and
+`IN2_TRACE_NT` printed nothing at all for ty8 -- because `in2_matvec_nt_impl` gives each hot type **its own early-return
+block**, and ty8's block (`n_in % 32`, feeding FLOAT activations to `in2_dot_q8_0_f32`) returns long before the generic
+branch is reached. The generic branch only ever sees types that do not have their own block.
+
+So the rule for this file: before hooking a type, find that type's own `if (ty == N && ...)` block and confirm which
+activation format it feeds. Two corollaries that both cost a build here: ty8 takes f32 activations (not the q8_0 blocks
+its name suggests), and a kernel written for the generic branch has no caller if the type returns earlier.
