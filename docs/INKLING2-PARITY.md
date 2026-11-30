@@ -3400,3 +3400,27 @@ over tokens: decode passes nt=1, so a token-level split would fan out one thread
 arithmetic-safe -- each row is an independent dot over the same weights, so no summation order changes and the three
 parity digits must stay exactly 4.793 / 5.500 / 5.062. That is the acceptance test for the change: same digits, less
 wall.
+
+## GPU lane re-measured on the hot path: slower AND wrong -- and why the sync is the defect
+
+Moving the hot parallel part (in2_matvec_nt_impl, 0.678 s of a 1.17 s wall) to the GPU was re-measured directly, same
+prompt, with IN2_PHASE, instead of through bench_tok.sh (which drives its own prompt and swallows stderr -- a run through
+it reported argmax 371, the raw first token, and was discarded):
+
+    CPU path   nt_impl=0.678  wall 1.17  parity 4.793e-06 argmax MATCH
+    GPU lane   nt_impl=1.750  wall 2.33  parity max|d| 2.264 argmax MATCH, MISMATCH at the gate
+               user 2.54 s on a 2.33 s wall
+
+Two independent failures, both measured:
+
+1. NO OVERLAP. user=2.54 s against a 2.33 s wall means the CPU stays busy for the whole run: the helper call blocks
+   until the copy and the kernel return, so moving work to the GPU ADDS a round trip rather than hiding one. Real DMA
+   syncing is issue-copy / return / do other work / wait only at the point of use, double-buffered. That is not what this
+   lane does, and no amount of making the kernel faster fixes a handoff that never overlaps.
+2. WRONG ARITHMETIC. 2.264 absolute error with a matching argmax is not rounding (baseline is 4.793e-06); the served
+   bytes are wrong, the same class as the earlier sidecar offset/format defects.
+
+Conclusion: the direction (fast parallel parts on the GPU, DMA-synced) is right, but this implementation cannot be
+adopted and must not be patched into shape -- it needs an async double-buffered handoff before its speed means anything,
+and its correctness defect fixed before its digits mean anything. Both of those are larger than a loop; they are a
+sequencing change plus a data-contract change.
