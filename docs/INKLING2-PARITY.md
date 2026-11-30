@@ -3053,3 +3053,31 @@ That closes the f16-in-the-hole question for THIS engine, with three measured an
 The library's claim survives intact and is now scoped exactly: everything DOES go in the f16 hole -- provably, at
 model scale, with zero misrounding -- and the hole is 2.00x smaller than f32. It is 7.8x larger than the IQ2_XXS
 that this particular model was shipped in, and that ratio, not the conversion, is what decides whether it pays.
+
+### Capacity, as a tool: tools/f16_capacity.c
+
+The packing question ("all AI tensor models into the f16 slot cards and CPU needs") is arithmetic, so it is answered by
+code rather than a table someone typed. It reads GGUF headers only -- no dequantisation, no payload -- and prints
+native bits/weight, f16 and f32 sizes, the traffic ratio, and a fit verdict per device budget:
+
+    === Inkling-2-Mini-UD-IQ2_XXS
+      parameters              : 26.070 G
+      native size             : 7.89 GiB   at 2.60 bits/weight
+      as f16                  : 48.56 GiB   (6.15x the native size)
+      as f32                  : 97.12 GiB   (12.31x the native size)
+      f16 vs f32              : 2.00x smaller
+      memory traffic, f16/naive: 6.15x  -- f16 costs far more traffic than the decode it removes: it will lose
+      fits in:
+        RTX 5050 laptop (8 GB, 90%)      7.2 GiB usable   native:no    f16:no
+        RTX 4090 / 5090 (24 GB, 90%)    21.6 GiB usable   native:yes   f16:no
+        RTX 6000 / H100 (80 GB, 90%)    72.0 GiB usable   native:yes   f16:yes
+        this host's RAM (93 GB, 80%)    74.4 GiB usable   native:yes   f16:yes
+
+Two things this makes unavoidable. First, the model does not fit the 8 GB card even natively -- 7.89 GiB of weights
+against 7.2 GiB usable once drivers and context are taken out, which is why every run in this document is a CPU run.
+Second, the f16 column is only green where nothing is scarce: the 80 GB tier and host RAM. That is the honest shape of
+"everything goes in the f16 hole" -- it is a 2.00x win over f32 and a 6.15x loss against a 2.60 bits/weight quant, and
+the tool's verdict line says which regime you are in instead of pretending one answer covers both.
+
+Budgets are 90% of nominal VRAM and 80% of RAM on purpose: the marketing number is not the usable number, and a
+capacity table that quietly assumes it is has already lied.
