@@ -60,38 +60,47 @@ static inline uint16_t wubu_f16_from_bytes(const uint8_t *p, int big_endian)
                       : (uint16_t)(((uint16_t)p[1] << 8) | p[0]);
 }
 
-/* binary32 bits -> binary16 bits, integer bit work only (no float, no library call).
+/* ---------------------------------------------------------------------------------------------------------
+ * THE LADDER: f16 <-> f32 <-> f64 <-> f128, all integer bit work, one owner.
  *
- * Rounding is round-to-nearest-even, overflow saturates to infinity, and NaN stays NaN with a non-zero payload.
- * Carries out of the mantissa are allowed to bump the exponent, which is exactly the correct rounding direction
- * for the values that sit just below a power of two.
+ * The point of a ladder rather than three unrelated converters: every rung is the same algorithm with a wider
+ * significand and bias, so a defect found at one width is a defect at all of them, and the tests can prove the
+ * whole family rather than three independent hopes.
  *
- * The other direction lives above as wubu_f32_bits_from_f16(); this is the same header so there is one owner of
- * f16 encoding, and no other file invents its own converter. */
+ *   format   sign  exponent  bias   explicit fract   implicit   shift to f16's 10 frac bits
+ *   binary16   1      5      15          10             11                 0
+ *   binary32   1      8     127          23             24                13
+ *   binary64   1     11    1023          52             53                42
+ *   binary128  1     15   16383         112            113               102
+ *
+ * Note "shift" = (explicit fract bits) - 10. That is the whole of the encoding rule.
+ * --------------------------------------------------------------------------------------------------------- */
+
+/* f32 bits -> f16 bits. Round-to-nearest-even, overflow saturates to inf, NaN keeps a non-zero payload. */
 static inline uint16_t wubu_f16_bits_from_f32(uint32_t f)
 {
     const uint32_t sign = (f >> 16) & 0x8000u;
-    const uint32_t mag  = f & 0x7fffffffu;
+    const uint32_t mag  = f & 0x7FFFFFFFu;
 
-    if (mag >= 0x7f800000u) {                       /* inf or NaN */
-        if (mag == 0x7f800000u) return (uint16_t)(sign | 0x7c00u);
-        uint16_t pay = (uint16_t)((mag >> 13) & 0x03ffu);
-        if (!pay) pay = 1u;                          /* NaN must not become inf */
-        return (uint16_t)(sign | 0x7c00u | pay);
+    if (mag >= 0x7F800000u) {
+        if (mag == 0x7F800000u) return (uint16_t)(sign | 0x7C00u);
+        uint16_t pay = (uint16_t)((mag >> 13) & 0x3FFu);
+        if (!pay) pay = 1u;
+        return (uint16_t)(sign | 0x7C00u | pay);
     }
 
-    const int e = (int)((mag >> 23) & 0xffu);
-    const uint32_t m = mag & 0x7fffffu;
+    const int e = (int)((mag >> 23) & 0xFFu);
+    const uint32_t m = mag & 0x7FFFFFu;
 
-    if (e == 0) return (uint16_t)sign;               /* f32 subnormal: far below f16 range */
+    if (e == 0) return (uint16_t)sign;               /* f32 subnormal is far below the f16 range */
 
     const int he = e - 127 + 15;
-    if (he >= 31) return (uint16_t)(sign | 0x7c00u); /* overflow -> inf */
+    if (he >= 31) return (uint16_t)(sign | 0x7C00u);
 
-    if (he <= 0) {                                   /* f16 subnormal or zero */
+    if (he <= 0) {                                   /* f16 subnormal: normalise into the 10-bit field */
         const int sh = 13 + (1 - he);
         if (sh >= 25) return (uint16_t)sign;
-        const uint32_t mm   = m | 0x800000u;         /* implicit leading 1, 24 bits */
+        const uint32_t mm   = m | 0x800000u;
         const uint32_t q    = mm >> sh;
         const uint32_t rem  = mm & ((1u << sh) - 1u);
         const uint32_t half = 1u << (sh - 1);
@@ -101,10 +110,216 @@ static inline uint16_t wubu_f16_bits_from_f32(uint32_t f)
     }
 
     const uint32_t q   = m >> 13;
-    const uint32_t rem = m & 0x1fffu;
+    const uint32_t rem = m & 0x1FFFu;
     uint16_t out = (uint16_t)(sign | ((uint32_t)he << 10) | q);
-    if (rem > 0x1000u || (rem == 0x1000u && (q & 1u))) out++;
+    if (rem > 0x1000u || (rem == 0x1000u && (q & 1u))) out++;   /* carry may bump the exponent, correctly */
     return out;
 }
+
+/* f16 bits -> f64 bits. EXACT: every binary16 value is representable in binary64. */
+static inline uint64_t wubu_f64_bits_from_f16(uint16_t h)
+{
+    const uint64_t sign = (uint64_t)(h >> 15) << 63;
+    const int exp  = (int)((h >> 10) & 0x1Fu);
+    const uint64_t mant = (uint64_t)(h & 0x3FFu);
+
+    if (exp == 0) {
+        if (mant == 0) return sign;
+        const int p = 31 - __builtin_clz((uint32_t)mant);   /* highest set bit, 0..9 */
+        const uint64_t rest = mant - (1u << p);
+        return sign | ((uint64_t)(999 + p) << 52) | (rest << (52 - p));   /* 1023 - 24 = 999, binary64 bias */
+    }
+    if (exp == 31) return sign | (0x7FFull << 52) | (mant << 42);
+    return sign | ((uint64_t)(exp - 15 + 1023) << 52) | (mant << 42);
+}
+
+/* f64 bits -> f16 bits. Round-to-nearest-even from a 53-bit significand. */
+static inline uint16_t wubu_f16_bits_from_f64(uint64_t d)
+{
+    const uint16_t sign = (uint16_t)((d >> 48) & 0x8000u);
+    const uint64_t mag  = d & 0x7FFFFFFFFFFFFFFFull;
+
+    if (mag >= 0x7FF0000000000000ull) {
+        if (mag == 0x7FF0000000000000ull) return (uint16_t)(sign | 0x7C00u);
+        uint16_t pay = (uint16_t)((mag >> 42) & 0x3FFu);
+        if (!pay) pay = 1u;
+        return (uint16_t)(sign | 0x7C00u | pay);
+    }
+
+    const int e = (int)((mag >> 52) & 0x7FFull);
+    const uint64_t m = mag & 0xFFFFFFFFFFFFFull;
+
+    if (e == 0) return sign;                          /* binary64 subnormal: below 1e-308, far under f16 */
+
+    const int he = e - 1023 + 15;
+    if (he >= 31) return (uint16_t)(sign | 0x7C00u);
+
+    if (he <= 0) {
+        const int sh = 42 + (1 - he);
+        if (sh >= 54) return sign;
+        const uint64_t mm   = m | (1ull << 52);
+        const uint64_t q    = mm >> sh;
+        const uint64_t rem  = mm & ((1ull << sh) - 1ull);
+        const uint64_t half = 1ull << (sh - 1);
+        uint64_t r = q;
+        if (rem > half || (rem == half && (r & 1ull))) r++;
+        return (uint16_t)(sign | r);
+    }
+
+    const uint64_t q   = m >> 42;
+    const uint64_t rem = m & ((1ull << 42) - 1ull);
+    uint16_t out = (uint16_t)(sign | ((uint32_t)he << 10) | (uint32_t)q);
+    if (rem > (1ull << 41) || (rem == (1ull << 41) && (q & 1ull))) out++;
+    return out;
+}
+
+static inline double wubu_f16_to_f64(uint16_t h)
+{
+    const uint64_t b = wubu_f64_bits_from_f16(h);
+    double d;
+    memcpy(&d, &b, 8);
+    return d;
+}
+
+#if defined(__SIZEOF_INT128__)
+/* ---------------------------------------------------------------------------------------------
+ * binary128. x86-64 has no binary128 ALU, but the FORMAT is just 113 significand bits and a
+ * 15-bit exponent, and a 113-bit integer fits in unsigned __int128. So the conversion is integer
+ * bit work like every rung above -- no libquadmath, no softfloat call, no rounding through double.
+ * --------------------------------------------------------------------------------------------- */
+typedef unsigned __int128 wubu_u128;
+
+#define WUBU_F128_FRAC_MASK ((((wubu_u128)1) << 112) - 1)
+
+/* f16 bits -> binary128 bits. EXACT. */
+static inline wubu_u128 wubu_f128_bits_from_f16(uint16_t h)
+{
+    const wubu_u128 sign = ((wubu_u128)(h >> 15)) << 127;
+    const int exp = (int)((h >> 10) & 0x1Fu);
+    const uint32_t mant = (uint32_t)(h & 0x3FFu);
+
+    if (exp == 0) {
+        if (mant == 0) return sign;
+        const int p = 31 - __builtin_clz(mant);
+        const uint32_t rest = mant - (1u << p);
+        return sign | ((wubu_u128)(16359 + p) << 112) | ((wubu_u128)rest << (112 - p));
+    }
+    if (exp == 31) return sign | ((wubu_u128)0x7FFF << 112) | ((wubu_u128)mant << 102);
+    return sign | ((wubu_u128)(exp - 15 + 16383) << 112) | ((wubu_u128)mant << 102);
+}
+
+/* binary128 bits -> f16 bits. Correctly rounded; overflow saturates to inf. */
+static inline uint16_t wubu_f16_bits_from_f128(wubu_u128 v)
+{
+    const uint16_t sign = (uint16_t)(((v >> 127) & 1u) << 15);   /* sign is bit 127, not the exponent low bit */
+    const int ex = (int)((v >> 112) & 0x7FFFu);
+    const wubu_u128 frac = v & WUBU_F128_FRAC_MASK;
+
+    if (ex == 0x7FFF) {
+        if (frac == 0) return (uint16_t)(sign | 0x7C00u);
+        uint16_t pay = (uint16_t)((frac >> 102) & 0x3FFu);
+        if (!pay) pay = 1u;
+        return (uint16_t)(sign | 0x7C00u | pay);
+    }
+    if (ex == 0) return sign;                          /* binary128 subnormal: below 1e-4900 */
+
+    const int he = ex - 16383 + 15;
+    if (he >= 31) return (uint16_t)(sign | 0x7C00u);
+
+    if (he <= 0) {
+        const int sh = 102 + (1 - he);
+        if (sh >= 114) return sign;
+        const wubu_u128 mm   = frac | ((wubu_u128)1 << 112);
+        const wubu_u128 q    = mm >> sh;
+        const wubu_u128 rem  = mm & ((((wubu_u128)1) << sh) - 1);
+        const wubu_u128 half = ((wubu_u128)1) << (sh - 1);
+        uint16_t r = (uint16_t)q;
+        if (rem > half || (rem == half && (r & 1u))) r++;
+        return (uint16_t)(sign | r);
+    }
+
+    const wubu_u128 q    = frac >> 102;
+    const wubu_u128 rem  = frac & ((((wubu_u128)1) << 102) - 1);
+    const wubu_u128 half = ((wubu_u128)1) << 101;
+    uint16_t out = (uint16_t)(sign | ((uint16_t)he << 10) | (uint16_t)q);
+    if (rem > half || (rem == half && (q & 1u))) out++;
+    return out;
+}
+
+static inline __float128 wubu_f16_to_f128(uint16_t h)
+{
+    const wubu_u128 b = wubu_f128_bits_from_f16(h);
+    __float128 q;
+    memcpy(&q, &b, 16);
+    return q;
+}
+
+/* ---------------------------------------------------------------------------------------------
+ * CONTAINER MODE: the same 16-bit cell used as a transport word rather than a number.
+ *
+ * This is what makes "everything goes in the f16 hole" literally true. A 16-bit slot is 16 bits of
+ * payload; a binary64 needs four of them and a binary128 needs eight, laid out little-endian by
+ * significance. Pack and unpack are exact inverses over the whole domain, which is a different
+ * guarantee from the numeric conversions above -- those round, these do not.
+ * --------------------------------------------------------------------------------------------- */
+static inline void wubu_slot_put_u64(uint16_t slot[4], uint64_t v)
+{
+    slot[0] = (uint16_t)(v & 0xFFFFu);
+    slot[1] = (uint16_t)((v >> 16) & 0xFFFFu);
+    slot[2] = (uint16_t)((v >> 32) & 0xFFFFu);
+    slot[3] = (uint16_t)((v >> 48) & 0xFFFFu);
+}
+
+static inline uint64_t wubu_slot_get_u64(const uint16_t slot[4])
+{
+    return (uint64_t)slot[0] | ((uint64_t)slot[1] << 16) |
+           ((uint64_t)slot[2] << 32) | ((uint64_t)slot[3] << 48);
+}
+
+static inline void wubu_slot_put_u128(uint16_t slot[8], wubu_u128 v)
+{
+    for (int i = 0; i < 8; ++i) slot[i] = (uint16_t)((v >> (16 * i)) & 0xFFFFu);
+}
+
+static inline wubu_u128 wubu_slot_get_u128(const uint16_t slot[8])
+{
+    wubu_u128 v = 0;
+    for (int i = 0; i < 8; ++i) v |= (wubu_u128)slot[i] << (16 * i);
+    return v;
+}
+
+/* f16 -> two bytes, the exact inverse of wubu_f16_from_bytes above. HIGH byte first when big_endian. */
+static inline void wubu_f16_to_bytes(uint16_t h, uint8_t *p, int big_endian)
+{
+    if (big_endian) { p[0] = (uint8_t)(h >> 8); p[1] = (uint8_t)(h & 0xFFu); }
+    else            { p[0] = (uint8_t)(h & 0xFFu); p[1] = (uint8_t)(h >> 8); }
+}
+
+/* Slot packing with the WORD ORDER selected by the caller.
+ *
+ * A packed binary64 occupies four 16-bit cells. Which end of the value comes first is a separate question from
+ * which byte of a cell comes first, and both matter on the wire: wubu_f16_to_bytes() decides the byte order
+ * INSIDE a cell, hi_word_first decides whether the most significant word leads. Naming both means a stream can
+ * be described completely instead of "little endian" meaning two different things to two readers.
+ *
+ * Keyed by significance, so hi_word_first = 0 puts cell 0 = bits 0..15 (little endian) and 1 puts cell 0 =
+ * bits 48..63 (big endian), regardless of the bytes inside each cell. */
+static inline void wubu_slot_put_u64_order(uint16_t slot[4], uint64_t v, int hi_word_first)
+{
+    if (!hi_word_first) { wubu_slot_put_u64(slot, v); return; }
+    slot[0] = (uint16_t)((v >> 48) & 0xFFFFu);
+    slot[1] = (uint16_t)((v >> 32) & 0xFFFFu);
+    slot[2] = (uint16_t)((v >> 16) & 0xFFFFu);
+    slot[3] = (uint16_t)(v & 0xFFFFu);
+}
+
+static inline uint64_t wubu_slot_get_u64_order(const uint16_t slot[4], int hi_word_first)
+{
+    if (!hi_word_first) return wubu_slot_get_u64(slot);
+    return ((uint64_t)slot[0] << 48) | ((uint64_t)slot[1] << 32) |
+           ((uint64_t)slot[2] << 16) | (uint64_t)slot[3];
+}
+#endif /* __SIZEOF_INT128__ */
+
 
 #endif /* WUBU_F16_BITS_H */

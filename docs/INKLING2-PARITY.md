@@ -3496,3 +3496,26 @@ of them a bug in this kernel:
    blocking D2H of the result. The kernel reads 14 MB in ~50 us of arithmetic and then waits on two round trips. No
    amount of kernel work fixes that; the calls have to be batched per layer (one upload, many matvecs, one download)
    -- which is the same async handoff the earlier measurement demanded from the other direction.
+
+## The f16 header was a fork, not the owner -- now it is the owner, proven 1:1
+
+The engine carried include/wubu_f16_bits.h as a 110-line COPY of waefrebeorn/wubu-f16-bits src/wubu_f16_bits.h (325
+lines, with f64/f128/slot modes). Two implementations of the same conversion rules, agreeing only by maintenance -- the
+exact failure the one-owner law exists to prevent, and the reason the library was not being used properly.
+
+tools/f16_1to1.c proves the relationship instead of asserting it, using two translation units so the two headers are
+genuinely separate implementations:
+
+    widen  : 0 mismatches out of 65536          (every binary16 pattern)
+    narrow : 0 mismatches                       (all exact halves + 522k inexact f32 patterns)
+    1:1 -- the copy and the owner agree bit for bit
+
+So the fork had not drifted numerically, and the fix is therefore safe to make: the copy was replaced with the owner's
+file verbatim, and the engine was rebuilt and re-gated:
+
+    build 0 errors
+    parity 4.793e-06 / 5.500e-06 / 5.062e-06  argmax MATCH x3   -- identical to before the swap
+
+That is the required shape of a de-duplication: prove the two agree to the bit first, swap, then show the end-to-end
+digits did not move. What the engine gains is not just one fewer copy but the library's wider API (f64/f128/slot), which
+the GPU lanes will need if they are ever to convert on device through the same rules.
