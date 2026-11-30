@@ -2814,3 +2814,29 @@ Remaining for engine GPU acceleration, in order:
   2. the loader port: 4 dlopen/dlsym shims + the opendir rewrite of the sidecar scan, and DELETE the three no-op stubs
   3. measure IN2_GPU_F16=0 vs 1 against the 1170 ms / 3-token median with parity digits unmoved, and separately under the
      8-thread MoE split since that dispatch is single-thread-only
+
+## Loader port done: the f16 lane is no longer Windows-only and the scan runs here
+
+Three changes to src/wubu_inkling2_fwd.c, and one deletion:
+
+  * the no-op stub block at the top (which declined every call because "no such DLL exists on this platform") is GONE,
+    replaced by POSIX host shims: HMODULE -> void*, LoadLibraryA -> dlopen (default libwubu_cuda.so),
+    GetProcAddress -> dlsym, GetModuleHandleA -> dlopen(NULL, RTLD_NOW). Plus <dlfcn.h>, <dirent.h>, <stddef.h>.
+  * the `#ifdef _WIN32` around the real implementation widened to `#if defined(_WIN32) || defined(__linux__)` -- the
+    existing scan/lookup/dispatch code is REUSED rather than reimplemented, which is the whole point of shims.
+  * the sidecar scan's Win32 find loop got a POSIX branch: opendir/readdir/closedir, same per-file logic.
+  * the removed stubs had also been serving as forward declarations; the three prototypes are now explicit at the top.
+
+Verified:
+    engine builds clean
+    parity unchanged: 4.793 / 5.500 / 5.062 e-06, argmax MATCH x3
+    IN2_GPU_F16=1 IN2_F16_DIR=/tmp/f16dir IN2_CUDA_DLL=./libwubu_cuda.so
+        -> "F16: scanned 2 tensors from /tmp/f16dir"     (the POSIX walk runs on the engine)
+        -> no "DLL export ... not found"                  (dlopen found and loaded libwubu_cuda.so)
+
+So the host half works; what remains is data and measurement, not plumbing:
+  1. full export of the dense set into IN2_F16_DIR (the exporter takes ~a minute per GB, and the output tensor alone
+     is 883 MB)
+  2. run with IN2_GPU_F16=1 against the 1170 ms / 3-token median, parity digits unmoved
+  3. and separately under the 8-thread MoE split, since the dispatch is documented single-thread-only (shared activation
+     scratch) -- a GPU win at 1 thread does not imply a win at 8

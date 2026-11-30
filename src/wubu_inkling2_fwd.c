@@ -1,15 +1,21 @@
 #if !defined(_WIN32)
-/* The f16 matvec fast path is a CUDA DLL export (LoadLibraryA + wubu_cuda_resident_f16_matvec). No such
- * DLL exists on this platform, so it declines instead of pretending: lookup says "not found" and
- * dispatch says "did not handle", which sends every row down the portable kernels. */
-static int in2_f16_lookup(const char *name, void **buf, long long *len)
-{ (void)name; (void)buf; (void)len; return -1; }
+/* POSIX host shims. The f16 lane was written against LoadLibraryA/GetProcAddress; both have exact equivalents,
+ * so provide them instead of stubbing the whole lane out. The stub block that used to live here declined every
+ * call because "no such DLL exists on this platform" -- it builds today from src/wubu_cuda_f16.cu. */
+#include <dlfcn.h>
+#include <dirent.h>
+#include <stddef.h>
+typedef void *HMODULE;
+static inline HMODULE LoadLibraryA(const char *p) { return dlopen((p && p[0]) ? p : "libwubu_cuda.so", RTLD_NOW); }
+static inline void *GetProcAddress(HMODULE h, const char *n) { return h ? dlsym(h, n) : NULL; }
+static inline HMODULE GetModuleHandleA(const char *n) { (void) n; return dlopen(NULL, RTLD_NOW); }
+
+/* Forward declarations: the removed stub block doubled as these, and the definitions live further down. */
+static int in2_f16_lookup(const char *name, void **buf, long long *len);
 static int in2_f16_dispatch(long long ident, const void *w, long long wbytes,
-                            const float *x, int K, float *y, int n_out)
-{ (void)ident; (void)w; (void)wbytes; (void)x; (void)K; (void)y; (void)n_out; return 0; }
+                            const float *x, int K, float *y, int n_out);
 static int in2_f16_dispatch_m(long long ident, const void *w, long long wbytes,
-                              const float *x, int M, int K, float *y, int n_out)
-{ (void)ident; (void)w; (void)wbytes; (void)x; (void)M; (void)K; (void)y; (void)n_out; return 0; }
+                              const float *x, int M, int K, float *y, int n_out);
 #endif
 
 /* wubu_inkling2_fwd.c -- EG-118 step 3: numeric primitives and the embedding path.
@@ -539,7 +545,7 @@ static int   in2_gpu_state;      /* 0 = untried, 1 = ready, -1 = not available *
 static double in2_gpu_sec;
 static int64_t in2_gpu_calls;
 
-#ifdef _WIN32
+#if defined(_WIN32) || defined(__linux__)
 typedef int (*in2_gpu_res_sig)(int, const void *, size_t, const void *, int, float *, int, int, int64_t);
 typedef int (*in2_gpu_up_sig)(const void *, const void *);
 extern const void *wubu_iq2xxs_grid_bytes(void);
@@ -583,10 +589,19 @@ static void in2_f16_scan(void)
     const char *dir = getenv("IN2_F16_DIR");
     if (!dir || !dir[0]) return;
     char pat[600]; snprintf(pat, sizeof pat, "%s\\*.f16", dir);
+#ifdef _WIN32
     WIN32_FIND_DATAA fd; HANDLE hd = FindFirstFileA(pat, &fd);
     if (hd == INVALID_HANDLE_VALUE) return;
     do {
         const char *cf = fd.cFileName;
+#else
+    (void) pat;
+    DIR *dp = opendir(dir);
+    if (!dp) return;
+    struct dirent *de2;
+    while ((de2 = readdir(dp))) {
+        const char *cf = de2->d_name;
+#endif
         if (cf[0] == '.' || strstr(cf, "_ref.f32")) continue;
         /* idxNNNN_<name>.f16 -> <name> */
         const char *us = strchr(cf, '_'); if (!us) continue;
@@ -598,8 +613,13 @@ static void in2_f16_scan(void)
         snprintf(g_f16_path[g_f16_cnt], sizeof g_f16_path[0], "%s\\%s", dir, cf);
         g_f16_buf[g_f16_cnt] = NULL; g_f16_len[g_f16_cnt] = 0;
         g_f16_cnt++;
+#ifdef _WIN32
     } while (FindNextFileA(hd, &fd));
     FindClose(hd);
+#else
+    }
+    closedir(dp);
+#endif
     fprintf(stderr, "F16: scanned %d tensors from %s\n", g_f16_cnt, dir);
 }
 
