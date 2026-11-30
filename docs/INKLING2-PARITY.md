@@ -3389,3 +3389,14 @@ So the right form of "hand it to the other engine" is to move the nt_impl matvec
 does the rest -- GPU via async copies (which IS DMA), or simply parallelising the loop on the CPU, which is cheaper and
 has no residency constraint. That is the next change, and it now has a symbol, a byte count and a measured 0.68 s
 attached to it instead of an Amdahl remainder.
+
+### Where the pragma has to go
+
+in2_matvec_nt_impl is the batched dense path the decode actually uses (wq/wk/wv/wo/wgate/wrel/head), taking nt tokens
+and dispatching per ggml type. It has no OpenMP inside OR around it, which is why it scales 1.15x on 8 cores.
+
+Parallelising it must be a parallel-for over the n_out OUTPUT ROWS inside whichever per-type kernel it dispatches to, not
+over tokens: decode passes nt=1, so a token-level split would fan out one thread. Row-level splitting is also
+arithmetic-safe -- each row is an independent dot over the same weights, so no summation order changes and the three
+parity digits must stay exactly 4.793 / 5.500 / 5.062. That is the acceptance test for the change: same digits, less
+wall.
