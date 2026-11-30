@@ -751,7 +751,12 @@ static int in2_f16_dispatch(long long ident, const void *w, long long wbytes,
         g_f16_fn_tried = 1;
         const char *nm = getenv("IN2_CUDA_DLL");
         HMODULE h = LoadLibraryA(nm && nm[0] ? nm : "wubu_cuda.dll");
-        if (h) g_f16_fn = (void *) (size_t) GetProcAddress(h, "wubu_cuda_resident_f16_matvec");
+        /* IN2_GPU_F16X selects the float-activation GEMV (half weights, float activations, float accumulation),
+         * which measured 6.840e-07 against the double reference where the cuBLAS lane measured 1.171e-03 -- the
+         * difference is the f16 rounding of the ACTIVATION, not of the weights. */
+        const char *xsym = getenv("IN2_GPU_F16X") ? "wubu_cuda_resident_f16_matvec_x"
+                                                 : "wubu_cuda_resident_f16_matvec";
+        if (h) g_f16_fn = (void *) (size_t) GetProcAddress(h, xsym);
         if (!g_f16_fn) fprintf(stderr, "F16: DLL export wubu_cuda_resident_f16_matvec not found\n");
     }
     if (!g_f16_fn) return -1;

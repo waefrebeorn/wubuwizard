@@ -68,12 +68,13 @@ int main(int argc, char **argv)
 
     void *h = dlopen(lib, RTLD_NOW);
     if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 1; }
-    gpu_fn fn = (gpu_fn)(size_t)dlsym(h, "wubu_cuda_resident_f16_matvec");
+    const char *sym = (argc > 4) ? argv[4] : "wubu_cuda_resident_f16_matvec";
+    gpu_fn fn = (gpu_fn)(size_t)dlsym(h, sym);
     if (!fn) { fprintf(stderr, "dlsym: %s\n", dlerror()); return 1; }
 
     /* ident 0 = fresh residency for this pointer; the lane keys residency by (ident, w). */
     const int rc = fn(0, (const void *)w, (unsigned long long)nb, x, K, y_gpu, N);
-    printf("  gpu rc=%d\n", rc);
+    printf("  symbol %s  gpu rc=%d\n", sym, rc);
     if (rc != 0) return 1;
 
     printf("  %-6s %-16s %-16s %-12s\n", "row", "cpu_ref", "gpu", "rel");

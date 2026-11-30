@@ -3471,3 +3471,28 @@ The weight format is fine. What has to change is that the activation must not be
 GEMM: either a per-call scratch plus a split (x_hi + x_lo, two GEMMs) or -- the honest version, and the one that matches
 "we make it ourselves" -- a kernel that reads half weights and float activations into registers with float accumulation.
 Both fixes are prerequisites for the GPU-resident design, because that design puts ALL dense matvecs behind this path.
+
+## The float-activation kernel is exact -- and parity still misses, for a reason that is not a bug
+
+wubu_cuda_resident_f16_matvec_x (own GEMV: half weights in device memory, FLOAT activations, float accumulation,
+per-thread static scratch) against the double reference in tools/f16_gpu_ab.c:
+
+    cuBLAS lane (f16 activations)   worst_rel 1.171e-03
+    new GEMV     (float activations) worst_rel 6.840e-07     <- 1700x better, f32-exact
+
+Wired in behind IN2_GPU_F16X and measured end to end (8 threads, 3 tokens):
+
+    nt_impl 1.690 s   wall 2.23 s   parity 1.788e-03 / 2.782e-03 / 2.900e-03   MISMATCH
+    (CPU path for comparison: nt_impl 0.683, wall 1.18, parity 4.793e-06)
+
+So the kernel defect is FIXED -- 1.621 collapsed by three orders of magnitude -- and two separate limits remain, neither
+of them a bug in this kernel:
+
+1. PARITY cannot be met by an f16 copy of the weights, because f16 weights are not IQ2_XXS weights. A half-ulp of
+   4.883e-04 per weight compounds to ~1e-03 end to end, which is exactly the band now seen (1.8-2.9e-03). Bit-parity
+   with the quantised model therefore requires the GPU to consume the QUANTISED bytes, not a widened copy of them.
+   This is the resident-block IQ2_XXS lane, and it is now the only parity-preserving GPU design left.
+2. SPEED is latency, not throughput: 1094 calls per token, each doing one blocking H2D of the activation and one
+   blocking D2H of the result. The kernel reads 14 MB in ~50 us of arithmetic and then waits on two round trips. No
+   amount of kernel work fixes that; the calls have to be batched per layer (one upload, many matvecs, one download)
+   -- which is the same async handoff the earlier measurement demanded from the other direction.

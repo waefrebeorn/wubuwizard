@@ -203,3 +203,69 @@ WUBU_EXPORT int wubu_cuda_vram_free_mb(void)
 {
     size_t fr, tot; if (cudaMemGetInfo(&fr, &tot) != cudaSuccess) return -1; return (int)(fr / 1048576);
 }
+
+/* ---- float-activation GEMV: half weights, FLOAT activations, FLOAT accumulation ----------------------------
+ *
+ * The cuBLAS lane above is A=f16 x B=f16, so the ACTIVATION is rounded to half before it is multiplied. Measured cost
+ * of that alone: 1.171e-03 relative on a single matvec (tools/f16_gpu_ab.c), against a weight half-ulp of 4.883e-04,
+ * compounding to 2.471e-03 end to end even single-threaded. The weights are within contract; the activation must not be
+ * reduced. cuBLAS cannot mix A/B types, so this is an own kernel: read half weights, multiply by float activations,
+ * accumulate in float. Same bytes read as before, no per-token dequant, no f16 activation round trip.
+ *
+ * Also fixes the second defect: scratch is per-thread static, not one global __half buffer shared by every caller. */
+__global__ void wubu_f16_gemv_f32a_kernel(const __half *__restrict__ W, const float *__restrict__ x,
+                                          float *__restrict__ y, int K, int N)
+{
+    const int row = blockIdx.x;
+    if (row >= N) return;
+    const __half *wr = W + (size_t)row * (size_t)K;
+    float acc = 0.0f;
+    const int half2K = K >> 1;
+    const __half2 *w2 = (const __half2 *)wr;
+    for (int i = threadIdx.x; i < half2K; i += blockDim.x) {
+        const float2 wf = __half22float2(w2[i]);
+        const int k = i << 1;
+        acc = fmaf(wf.x, x[k], acc);
+        acc = fmaf(wf.y, x[k + 1], acc);
+    }
+    if (K & 1) {
+        for (int k = K - 1; k < K; k += blockDim.x) acc = fmaf(__half2float(wr[k]), x[k], acc);
+    }
+    /* block reduction in shared memory */
+    __shared__ float s[256];
+    s[threadIdx.x] = acc;
+    __syncthreads();
+    for (int step = blockDim.x >> 1; step > 0; step >>= 1) {
+        if ((int)threadIdx.x < step) s[threadIdx.x] += s[threadIdx.x + step];
+        __syncthreads();
+    }
+    if (threadIdx.x == 0) y[row] = s[0];
+}
+
+static __thread float *t_dx = NULL; static __thread size_t t_dx_cap = 0;
+static __thread float *t_dy = NULL; static __thread size_t t_dy_cap = 0;
+
+extern "C" int wubu_cuda_resident_f16_matvec_x(long long ident, const void *w, unsigned long long wbytes,
+                                               const float *x, int K, float *y, int n_out)
+{
+    if (!w || !x || !y || K <= 0 || n_out <= 0) return -2;
+    const int slot = f16_slot_get((int64_t)ident, w, (size_t)wbytes);
+    if (slot < 0) return -3;
+    const __half *dW = (const __half *)g_f16_d[slot];
+
+    if (t_dx_cap < (size_t)K) {
+        if (t_dx) cudaFree(t_dx);
+        if (cudaMalloc(&t_dx, (size_t)K * sizeof(float)) != cudaSuccess) { t_dx = NULL; t_dx_cap = 0; return -4; }
+        t_dx_cap = (size_t)K;
+    }
+    if (t_dy_cap < (size_t)n_out) {
+        if (t_dy) cudaFree(t_dy);
+        if (cudaMalloc(&t_dy, (size_t)n_out * sizeof(float)) != cudaSuccess) { t_dy = NULL; t_dy_cap = 0; return -5; }
+        t_dy_cap = (size_t)n_out;
+    }
+    if (cudaMemcpy(t_dx, x, (size_t)K * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return -6;
+    wubu_f16_gemv_f32a_kernel<<<n_out, 256>>>(dW, t_dx, t_dy, K, n_out);
+    if (cudaGetLastError() != cudaSuccess) return -7;
+    if (cudaMemcpy(y, t_dy, (size_t)n_out * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return -8;
+    return 0;
+}
