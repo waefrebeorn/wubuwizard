@@ -3890,3 +3890,24 @@ Which means the targeting was wrong. Every expert experiment this session -- the
 multi entry, the Q8_0 dp4a kernel -- aimed at `down` (ty42), which is **31%** of expert work. The other **64%** is
 `gate_up`, and it is ty22 (IQ2_S), which has no GPU kernel at all. That is where the next kernel goes, and the Q2_0 work
 is the smaller half of a two-part job rather than the job itself.
+
+## IQ2_S on the lane, and the type that the profile actually pointed at
+
+`wubu_cuda_resident_iq2s_matvec` mirrors `in2_dot_iq2s_blk` (src/gguf_reader.c:2692): an 82-byte block per 256 values,
+d f16 at [0..1], qs[64] at +2 (second half is the sign bytes), qh[8] at +66, scales[8] at +74, two scales per ib32 (low
+nibble for l<2, high for l>=2), one lane per value so a warp is exactly one 32-value group.
+
+    === 1:1 SWEEP: 142 checked, 0 not 1:1, 602 skipped ===     (137 before ty22 joined the sweep)
+
+Two things came out of building it:
+
+- **The grid is 1024 entries, not 256.** The index is eight bits from `qs` plus two more from `qh`. Declaring 256 gave
+  "too many initializer values" at compile time. The table is `#include`d from the engine's own `iq2s_grid.inc` rather
+  than retyped, so this was caught by the compiler instead of by a silent wrong answer -- which is the argument for
+  including a table instead of copying it.
+- **`ffn_gate_up_exps` is ty19 (IQ1_S), not ty22.** So the 63.9% of expert work identified by IN2_PARTS belongs to
+  IQ1_S, and the IQ2_S kernel above serves the ty22 tensors (12.8% of the file) elsewhere. Getting the type from the
+  tensor is the whole reason `--1to1` reports a type per line; guessing "gate_up must be the IQ2_S one" cost a kernel
+  written against the wrong format's layout.
+
+Next kernel is therefore IQ1_S (ty19, 9.4% of weights, 63.9% of expert time), and it is the one that matters.

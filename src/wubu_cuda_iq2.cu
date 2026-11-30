@@ -773,3 +773,94 @@ extern "C" int wubu_cuda_resident_q2_multi(int n, const long long *ids, const vo
         memcpy(ys[i], h_yp + (size_t)i * (size_t)n_out, (size_t)n_out * sizeof(float));
     return 0;
 }
+
+/* ---- IQ2_S (ty=22): the GATE_UP expert projection, 63.9% of all expert work -------------------------------
+ *
+ * The per-part profile (IN2_PARTS) put gate_up at 63.9% and down at 30.8%, exactly the 2:1 MAC ratio between them
+ * (2304x2304 against 2304x1152), so this -- not the Q2_0 down projection -- is the part worth having on the lane.
+ *
+ * Arithmetic mirrored index-for-index from in2_dot_iq2s_blk (src/gguf_reader.c:2692), which is itself AVX2 over ggml's
+ * layout: an 82-byte block per 256 values, d f16 at [0..1], qs[64] at +2 (its second half is the sign bytes), qh[8] at
+ * +66, scales[8] at +74. Each ib32 has TWO scales, low nibble for l<2 and high nibble for l>=2. The grid is the
+ * engine's own table -- included, not retyped, so the values cannot drift. */
+#define IQ2S_BLOCK_SIZE 82
+
+/* 1024 entries, not 256: the index is 8 bits from qs plus 2 more from qh, so it addresses the full table. Declaring
+ * 256 compiled to "too many initializer values", which is the kind of thing a retyped table hides and an included one
+ * cannot. */
+__device__ __constant__ unsigned long long c_iq2s_grid[1024] = {
+#include "iq2s_grid.inc"
+};
+
+__device__ __forceinline__ float iq2s_lane_dot(const unsigned char *blk, const float *x, int lane)
+{
+    const float d = iq2_h2f((unsigned short)(blk[0] | (blk[1] << 8)));
+    const unsigned char *qs     = blk + 2;
+    const unsigned char *qh     = blk + 66;
+    const unsigned char *scales = blk + 74;
+    const unsigned char *signs  = qs + 32;
+    const int l = lane >> 3;          /* which 8-value group of the 32 */
+    const int j = lane & 7;           /* which value inside it */
+    float acc = 0.0f;
+    #pragma unroll
+    for (int ib = 0; ib < 8; ++ib) {
+        const float db0 = d * (0.5f + (float)(scales[ib] & 0x0f)) * 0.25f;
+        const float db1 = d * (0.5f + (float)(scales[ib] >> 4)) * 0.25f;
+        const unsigned int idx = (unsigned int)qs[4 * ib + l] |
+                                 ((((unsigned int)qh[ib] << (8 - 2 * l)) & 0x300u));
+        const unsigned long long g = c_iq2s_grid[idx];
+        const float gv = (float)(signed char)((g >> (8 * j)) & 0xffu);
+        const int signbit = (signs[4 * ib + l] >> j) & 1;
+        const float val = (signbit ? -gv : gv) * ((l < 2) ? db0 : db1);
+        acc = fmaf(val, x[ib * 32 + l * 8 + j], acc);
+    }
+    return acc;
+}
+
+__device__ __forceinline__ float iq2s_row_dot(const unsigned char *row, int nb_k, const float *x, int bstride, int lane)
+{
+    float acc = 0.0f;
+    for (int b = 0; b < nb_k; ++b)
+        acc += iq2s_lane_dot(row + (size_t)b * (size_t)bstride, x + (size_t)b * QK_K, lane);
+    return acc;
+}
+
+__global__ void iq2s_gemv_kernel(const unsigned char *__restrict__ W, const float *__restrict__ x,
+                                 float *__restrict__ y, int nb_k, int N, int stride, int bstride)
+{
+    const int warp = threadIdx.x >> 5;
+    const int row = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (row >= N) return;
+    const int lane = threadIdx.x & 31;
+    float v = iq2s_row_dot(W + (size_t)row * (size_t)stride, nb_k, x, bstride, lane);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+    if (lane == 0) y[row] = v;
+}
+
+extern "C" int wubu_cuda_resident_iq2s_matvec(long long ident, const void *w, unsigned long long wbytes,
+                                              const float *x, int K, float *y, int n_out)
+{
+    if (!w || !x || !y || K <= 0 || n_out <= 0) return -2;
+    if ((K % QK_K) != 0) return -3;
+    const int nb_k = K / QK_K;
+    if (wbytes != (unsigned long long)nb_k * IQ2S_BLOCK_SIZE * (unsigned long long)n_out) return -4;
+    const size_t rb = (size_t)nb_k * IQ2S_BLOCK_SIZE;
+    const int slot = iq2_slot_get((int64_t)ident, w, (size_t)wbytes, rb, IQ2S_BLOCK_SIZE);
+    if (slot < 0) return -5;
+    if (q_dx_cap < (size_t)K) { if (q_dx) cudaFree(q_dx); if (cudaMalloc(&q_dx, (size_t)K * sizeof(float)) != cudaSuccess) { q_dx = NULL; q_dx_cap = 0; return -6; } q_dx_cap = (size_t)K; }
+    if (q_dy_cap < (size_t)n_out) { if (q_dy) cudaFree(q_dy); if (cudaMalloc(&q_dy, (size_t)n_out * sizeof(float)) != cudaSuccess) { q_dy = NULL; q_dy_cap = 0; return -7; } q_dy_cap = (size_t)n_out; }
+    if (stage_in(x, K) != 0) return -8;
+    if (!t_stream && cudaStreamCreateWithFlags(&t_stream, cudaStreamNonBlocking) != cudaSuccess) return -8;
+    if (cudaMemcpyAsync(q_dx, h_xp, (size_t)K * sizeof(float), cudaMemcpyHostToDevice, t_stream) != cudaSuccess) return -8;
+    const int warps = 8;
+    iq2s_gemv_kernel<<<(n_out + warps - 1) / warps, warps * 32, 0, t_stream>>>(
+        (const unsigned char *)g_iq_d[slot], q_dx, q_dy, nb_k, n_out,
+        (int)g_iq_stride[slot], (int)g_iq_bstride[slot]);
+    if (cudaGetLastError() != cudaSuccess) return -9;
+    if (stage_out_buf(n_out) != 0) return -10;
+    if (cudaMemcpyAsync(h_yp, q_dy, (size_t)n_out * sizeof(float), cudaMemcpyDeviceToHost, t_stream) != cudaSuccess) return -10;
+    if (cudaStreamSynchronize(t_stream) != cudaSuccess) return -10;
+    memcpy(y, h_yp, (size_t)n_out * sizeof(float));
+    return 0;
+}
