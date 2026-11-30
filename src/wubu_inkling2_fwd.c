@@ -908,7 +908,8 @@ typedef struct { double t0; int idx; } in2_ph_scope;
 
 static void in2_ph_finish(in2_ph_scope *s)
 {
-    if (g_ph_on != 1 || s->t0 <= 0.0) return;
+    if (g_ph_on != 1) return;
+    if (s->t0 <= 0.0) { if (g_ph_depth > 0) g_ph_depth--; return; }
     if (--g_ph_depth == 0) g_ph[s->idx] += omp_get_wtime() - s->t0;
 }
 
@@ -928,6 +929,10 @@ static in2_ph_scope in2_ph_enter(int idx)
         if (g_ph_on) atexit(in2_ph_dump);
     }
     if (g_ph_on != 1) return s;
+    /* Master thread only. g_ph is global while the depth counter is __thread, so letting every worker accumulate made
+     * the sum (2.082 s) exceed the wall (1.18 s) -- impossible on a critical path. Counting only thread 0 measures the
+     * path the token actually takes, including its wait at each barrier. */
+    if (omp_get_thread_num() != 0) { g_ph_depth++; return s; }
     if (g_ph_depth == 0) s.t0 = omp_get_wtime();
     g_ph_depth++;
     return s;

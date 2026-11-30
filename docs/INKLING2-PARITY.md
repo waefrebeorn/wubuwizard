@@ -3334,3 +3334,39 @@ FIXED and both sides are engineered to finish before the deadline, not because t
 applies here -- a static per-layer split, a mailbox handoff, double buffering, and the slower side setting the cadence.
 What you get is deterministic cadence with both units busy, not adaptive perfection; a late side stalls the line
 exactly like a missed vblank.
+
+## PHASE, corrected: the MoE parallelises fine; the serial time is outside it
+
+With the counter restricted to thread 0 (so the sum can no longer exceed the wall), the picture is:
+
+    8 threads   moe=0.326  matvec_impl=0.030   sum 0.357 s   wall 1.17 s
+    1 thread    moe=1.622  matvec_impl=0.153   sum 1.775 s   wall 2.67 s
+
+in2_moe is 61% of the work at one thread (1.62 of 2.67 s) and parallelises 5.0x (1.62 -> 0.33). The matvec impl is
+nested inside it and correctly not double-counted. But at 8 threads only 0.33 s of the 1.17 s wall is MoE, which means
+**0.84 s is spent outside in2_moe** -- the attention path, norms, routing, sampling and orchestration. That matches the
+0.97 s serial figure from the CPU-time arithmetic and finally gives it an address: not the MoE, and not the head.
+
+The attention matvecs are also NOT going through in2_matvec_quant_impl (0.030 s outside MoE at 8T), so the next scopes
+belong on in2_matvec_nt_impl and the in2_matvec_quant wrapper -- one of them owns most of that 0.84 s.
+
+## "CPU does the slow parts, GPU reuses them" -- answered with the measured split
+
+The idea is a producer/consumer pipeline, and the split it needs is exactly the one just measured: CPU keeps the parts
+that do not parallelise (0.98 s), GPU takes the GEMM-shaped 1.67 s.
+
+    GPU 2x -> GPU side 0.83 s  -> pipelined wall = max(0.98, 0.83) = 0.98 s = 1.2x faster than today
+    GPU 3x -> GPU side 0.56 s  -> same wall
+    GPU 5x -> GPU side 0.33 s  -> same wall
+
+The shape is right, the payoff is small, and the reason is quantitative: the serial side is the LONG POLE. Once the CPU
+side is 0.98 s and the GPU does its share in 0.33-0.83 s, making the GPU faster stops helping entirely -- max() is
+clamped by the CPU. Pipelining 1.2x today, and it only becomes 2.7x once the serial parts are shrunk.
+
+And the one version of the idea that cannot work: having the CPU dequantise weights for the GPU to reuse. Dequantised
+f32 for this model is 31.6 GiB per token; at 16 GB/s that is 2.02 s of PCIe, four times worse than shipping the packed
+7.89 GiB (0.50 s) and worse than the entire current step. Reusable artefacts must be SMALL -- routing decisions, norms,
+sampling, KV bookkeeping -- never weights. What the GPU needs from the CPU is decisions and scalars, not numbers.
+
+Order of work that follows: shrink the 0.84 s serial remainder first (it is the long pole in both the CPU-only and the
+tandem configuration), and only then pipeline, because a pipeline hides a fraction of a long pole and all of a short one.
