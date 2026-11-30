@@ -2876,3 +2876,33 @@ gate (OpenMP region) plus the unidentified second gate.
     bench                    561 C + 25 CUDA objects, links, runs, 0 undefined, 0 duplicate symbols
     CUDA                    13.5.37 system-wide, sm_120 native, 10.8 TFLOP/s FP32 measured
     f16 lane                 exported (656 tensors), ported to Linux, measured, NOT accelerating this model
+## Locating the second gate: the call sites exist, but they never fire on this model
+
+Ran the engine with both switches on (IN2_GPU_F16=1 IN2_GPU_TRACE=1, full 656-tensor sidecar dir, 1 thread):
+
+    output: exactly one line -- "F16: scanned 656 tensors from /home/wubu/f16cache"
+
+No HEADTRY line, no HIT, no "DLL export ... not found". So in2_try_f16's own diagnostics never executed, which means
+either it is never entered or every call takes an early decline that prints nothing.
+
+Where it is called from (measured, by locating the enclosing function of each call site):
+
+    :816   in2_matvec_quant_impl      (the quant dispatcher)
+    :1442  in2_matvec_nt_impl         (the non-transposed dispatcher -- where IQ3_XXS was found earlier)
+    :2811  in2_matvec_quant_mt        (multi-token)
+
+The decline prints inside in2_try_f16 are gated on `big = (n_out >= IN2_BIG_OUT) && getenv("IN2_GPU_TRACE")`, so a
+small-tensor decline is silent by construction. The head call (n_out = 201024, which WOULD qualify as big) evidently does
+not route through these three functions on this model -- it goes through the head lane in wubu_inkling2_model.c.
+
+That leaves two candidate explanations, and they are distinguishable with one instrument:
+  (a) the big calls never reach in2_try_f16 at all (wrong dispatcher for this model's types), or
+  (b) they reach it and are declined by a check that prints nothing.
+
+The instrument that settles it is an unconditional counter (incremented at function entry and at each decline branch,
+printed at exit), not another env-gated trace. That is exactly the mistake this document has recorded four times already --
+an instrument that sits in a branch the engine does not take proves nothing, and gating the decline print on `big` is the
+same error in miniature.
+
+Not guessed at here: the counter is a small edit but it must be built, run and read, and this context cannot do that
+responsibly.
