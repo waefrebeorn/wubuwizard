@@ -3370,3 +3370,22 @@ sampling, KV bookkeeping -- never weights. What the GPU needs from the CPU is de
 
 Order of work that follows: shrink the 0.84 s serial remainder first (it is the long pole in both the CPU-only and the
 tandem configuration), and only then pipeline, because a pipeline hides a fraction of a long pole and all of a short one.
+
+## The serial 0.68 s is in2_matvec_nt_impl -- and it is not I/O, it is an unparallelised loop
+
+With scopes on the attention path the remainder resolves:
+
+    8T   moe=0.324  nt_impl=0.678  quant_wrap=0.028   sum 1.031   wall 1.17
+    1T   moe=1.591  nt_impl=0.783                     sum 2.528   wall 2.67
+
+in2_matvec_nt_impl takes 0.783 s at one thread and 0.678 s at eight: a 1.15x improvement on a 8x wider machine, i.e.
+it is effectively serial, and it is 58% of the wall at 8 threads. That is the long pole, named.
+
+It is also NOT memory delivery, so the obvious "DMA it" instinct needs correcting before it is acted on: system time is
+0.10 s of 1.24 s CPU, and major (I/O) page faults are ZERO -- the weights are already in page cache. Async page-in,
+io_uring or O_DIRECT would have nothing to overlap. What is serial is the arithmetic loop itself.
+
+So the right form of "hand it to the other engine" is to move the nt_impl matvecs to a unit that runs them while the CPU
+does the rest -- GPU via async copies (which IS DMA), or simply parallelising the loop on the CPU, which is cheaper and
+has no residency constraint. That is the next change, and it now has a symbol, a byte count and a measured 0.68 s
+attached to it instead of an Amdahl remainder.

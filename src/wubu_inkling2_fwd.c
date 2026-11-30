@@ -900,7 +900,7 @@ static float in2_dot_f32_avx2(const float *a, const float *b, int n);   /* one o
  * The engine runs at 28% parallel efficiency (2.24x on 8 threads) and CPU time says 0.97 s of the 2.65 s of work is
  * serial. To locate it without a profiler, accumulate wall time per phase with scope-cleanup so nesting cannot
  * double-count (a matvec inside in2_moe is counted once, under moe). IN2_PHASE=1 prints at exit. */
-static double g_ph[4];
+static double g_ph[6];
 static int g_ph_on = -1;
 static __thread int g_ph_depth;
 
@@ -916,9 +916,9 @@ static void in2_ph_finish(in2_ph_scope *s)
 static void in2_ph_dump(void)
 {
     if (g_ph_on != 1) return;
-    const double tot = g_ph[0] + g_ph[1] + g_ph[2] + g_ph[3];
-    fprintf(stderr, "PHASE moe=%.3f matvec_mt=%.3f matvec_impl=%.3f other=%.3f   (sum %.3f s)\n",
-            g_ph[1], g_ph[0], g_ph[2], g_ph[3], tot);
+    const double tot = g_ph[0] + g_ph[1] + g_ph[2] + g_ph[4] + g_ph[5];
+    fprintf(stderr, "PHASE moe=%.3f nt_impl=%.3f matvec_impl=%.3f matvec_mt=%.3f quant_wrap=%.3f   (sum %.3f s)\n",
+            g_ph[1], g_ph[4], g_ph[2], g_ph[0], g_ph[5], tot);
 }
 
 static in2_ph_scope in2_ph_enter(int idx)
@@ -1537,6 +1537,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
 int in2_matvec_quant(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
                      const float *x, int n_out, int n_in, float *y)
 {
+    IN2_PH_SCOPE(_ph5, 5);
     const double _q0 = in2_now();
     if (getenv("IN2_EXP_OFF") && t && t->info && strstr(t->info->name, "ffn_gate_up"))
         fprintf(stderr, "EXPOFF off=%lld n_out=%d n_in=%d\n", (long long) elem_off, n_out, n_in);
@@ -1564,6 +1565,7 @@ double in2_ty_macs[256];
 static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                   const float *X, int nt, int n_in, int n_out, float *Y)
 {
+    IN2_PH_SCOPE(_ph4, 4);
     if (getenv("IN2_TYSEEN") && t && t->info) {
         static int seen[256];
         int ty = (int)t->info->ggml_type;
