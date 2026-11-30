@@ -4066,3 +4066,32 @@ branch is reached. The generic branch only ever sees types that do not have thei
 So the rule for this file: before hooking a type, find that type's own `if (ty == N && ...)` block and confirm which
 activation format it feeds. Two corollaries that both cost a build here: ty8 takes f32 activations (not the q8_0 blocks
 its name suggests), and a kernel written for the generic branch has no caller if the type returns earlier.
+
+## The lane's shape experiments are all inside the noise now
+
+Two more shapes were measured and both came back neutral, which is itself the finding:
+
+    ty12/ty13 per token, one synchronised call each   1170 / 1180 ms   (spread 12 / 373)
+    ty12/ty13 per tensor, submit x nt + one join      1167 / 1153 ms   (spread 7 / 66)
+
+0.3% on the tight pair. The standalone probe said 1.08x (n=8) and 1.14x (n=16) for the same change, so the difference
+is instructive: in the probe the kernel dominates and the launch tail is worth reclaiming; in the engine the weight DMA
+dominates (5.81 MB per call at 46 GB/s against a measured 73.6 GB/s peak), and overlapping five of those saves nothing
+because they are already bandwidth-bound, one after another, on the same link.
+
+Both the defer path and the ty8 path were removed rather than left env-gated. The tree carries one GPU form per type.
+
+### Where this leaves the lane, and what the next real lever is
+
+On the lane: ty8 (single-token), ty12, ty13, ty14, ty16, ty22, ty23, ty42 -- 172 tensors 1:1, engine parity 4.6e-06
+against the f64 oracle, 1.34x at 3 tokens and 1.81x at 8.
+
+Measured neutral or negative and NOT in the tree: per-call experts (-6%), batched experts (NaN at the time, separately
+proven arithmetic), ty8 in three forms (neutral), ty12/ty13 deferred join (neutral), gate_up per call (neutral).
+
+The jump word in every one of those is bandwidth: these GEMVs run at 46 GB/s of a measured 73.6 GB/s peak, so shape
+changes move a tenth of a tail while the bytes keep costing the same. The next lever that is not micro-tuning is
+therefore to move FEWER BYTES, not to issue the same bytes better: keep the resident copy in the packing the kernel
+wants (one read per block rather than a strided block read), or feed activations as q8_0/q8_K blocks on every lane so
+the per-call activation upload becomes 1/4 of its float size. The f32 activation upload is the one cost in the lane that
+is pure overhead at 2304 floats.
