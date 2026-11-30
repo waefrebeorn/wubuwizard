@@ -831,8 +831,11 @@ test_own_model:
 test_quant_literals:
 	@python3 scripts/quant_literals.py --check
 
-test: test_ssm test_own_model test_f16_oracle test_quant_literals
-	./test_ssm
+# test_ssm was a prerequisite here with no rule, no source (tools/test_ssm.c does not exist) and no built binary, so
+# `make test` failed at graph construction and ran nothing. Removed rather than stubbed: a gate that cannot be built is
+# not a gate, and an empty recipe that exits 0 would be worse than the failure it replaced.
+test: test_own_model test_f16_oracle test_quant_literals
+	@echo "brain test aggregate: own_model + f16_oracle + quant_literals"
 
 test_nested_ssm_run: test_nested_ssm
 	./test_nested_ssm
