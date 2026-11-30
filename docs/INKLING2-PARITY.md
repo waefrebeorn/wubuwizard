@@ -3445,3 +3445,29 @@ usable VRAM budget is 6.70 GiB, so the ENTIRE nt_impl workload fits on the GPU r
 is the shape worth building: dense tensors resident on the GPU, all their matvecs as GPU GEMMs, and the CPU reduced to
 feeding the quantised MoE bytes -- which are 6.2x denser than f16 and are the one thing that fits the CPU's bandwidth
 better than the GPU's residency. The blocker is not the design, it is that today's GPU lane computes wrong numbers.
+
+## The GPU lane's two defects, separated by an A/B and a thread count
+
+A new tool, tools/f16_gpu_ab.c, isolates the single-tensor contract: it mmaps one sidecar, builds a deterministic
+activation, computes the reference from wubu_f16_bits.h in double, calls the DLL export directly, and also tests the
+transpose hypothesis. Verdict on blk.0.attn_q (2304 x 3072):
+
+    row 0  cpu -0.141382  gpu -0.141548  rel 1.171e-03
+    row 5  cpu -0.281354  gpu -0.281258  rel 3.408e-04
+    transpose hypothesis worst_rel 5.19  -> NOT a transpose
+
+So the kernel computes the right product with the right indexing. Three candidate causes remain, and two are now ruled
+in by measurement:
+
+1. THREAD RACE in the DLL's shared activation scratch. At OMP_NUM_THREADS=1 the end-to-end error collapses from
+   max|d| 1.621 to 2.471e-03 -- a 650x improvement from removing concurrency alone. g_f16_sx is one global __half
+   buffer; the source comment already warned it is not thread-safe, and the counters showed in_parallel=17.
+2. ACTIVATION ROUNDED TO f16. Even single-threaded, 2.471e-03 exceeds the f16 half-ulp (4.883e-04) by 5x, and one
+   matvec alone already shows 1.171e-03. The GEMM is A=f16 weights, B=__half activations, so the ACTIVATION is rounded
+   before it is multiplied; the weight rounding is within contract, the activation rounding is a second, larger error
+   that compounds over 24 layers.
+
+The weight format is fine. What has to change is that the activation must not be reduced to f16 to satisfy a same-type
+GEMM: either a per-call scratch plus a split (x_hi + x_lo, two GEMMs) or -- the honest version, and the one that matches
+"we make it ourselves" -- a kernel that reads half weights and float activations into registers with float accumulation.
+Both fixes are prerequisites for the GPU-resident design, because that design puts ALL dense matvecs behind this path.
