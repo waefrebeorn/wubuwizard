@@ -3871,3 +3871,22 @@ each run loaded** -- three separate hours of this session were spent comparing n
 
 The per-expert single-call hook stays the only expert configuration that is both correct and measured (6% slower than
 CPU, so off). The batch entry stays unused. The dense lane remains the one durable win: 1.23-1.28x with parity intact.
+
+## Per-part profile: the expert work is 64% gate_up, 31% down -- and I spent the whole session on the 31%
+
+The counters were already being accrued and never printed. `IN2_PARTS=1` now dumps them (with `IN2_THREADS=1` for
+attribution that sums to the wall; on 8 threads each thread adds its own slice, so read the RATIOS, not the totals):
+
+    PARTS decode: region=2.263 gu=10.267 act=0.846 dn=4.941 acc=0.002 | route=0.008
+    PARTS share : gu=63.9%  act=5.3%  dn=30.8%  acc=0.0%   (of 16.057 s of thread-summed expert work)
+    PHASE moe=0.363 nt_impl=0.709  (sum 1.100 s)            [8 threads, 3 tokens]
+
+The split is exactly the MAC ratio, which is the useful part: gate_up computes `2*DFF` outputs over `K = d` (2304 x 2304)
+and down computes `d` outputs over `K = DFF` (2304 x 1152) -- precisely 2:1, and the measurement says 63.9:30.8. So the
+CPU expert lane is uniformly compute-bound: no part of it is hiding a memcpy or a synchronisation, it is arithmetic all
+the way down, and the only way it gets faster is more FLOPs per second.
+
+Which means the targeting was wrong. Every expert experiment this session -- the single-call Q2_0 hook, the batched Q2_0
+multi entry, the Q8_0 dp4a kernel -- aimed at `down` (ty42), which is **31%** of expert work. The other **64%** is
+`gate_up`, and it is ty22 (IQ2_S), which has no GPU kernel at all. That is where the next kernel goes, and the Q2_0 work
+is the smaller half of a two-part job rather than the job itself.

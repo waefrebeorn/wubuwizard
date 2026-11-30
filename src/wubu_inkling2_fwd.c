@@ -957,6 +957,32 @@ static void in2_ph_finish(in2_ph_scope *s)
 }
 
 
+
+/* ---- per-part profile of the MoE, which is ~37% of a token ------------------------------------------------
+ * Every counter below was already being accrued by the engine and never printed, which is why "profile every part" had
+ * no answer beyond "moe takes a third". IN2_PARTS=1 prints the split at exit. Run with IN2_THREADS=1 for attribution
+ * that adds up: the expert loops are OMP-parallel, so on 8 threads the per-part sums exceed the wall time. */
+static void in2_parts_dump(void)
+{
+    const double tk = in2_tk_gu + in2_tk_act + in2_tk_dn + in2_tk_acc;
+    const double ms = in2_ms_setup + in2_ms_gath + in2_ms_gu + in2_ms_act + in2_ms_dn + in2_ms_scat +
+                      in2_ms_acc + in2_ms_route;
+    const double den = (tk > ms ? tk : ms);
+    fprintf(stderr, "PARTS decode: region=%.3f gu=%.3f act=%.3f dn=%.3f acc=%.3f | route=%.3f zero=%.3f\n",
+            in2_tk_region, in2_tk_gu, in2_tk_act, in2_tk_dn, in2_tk_acc, in2_tk_route, in2_tk_zero);
+    fprintf(stderr, "PARTS moe   : setup=%.3f route=%.3f gath=%.3f gu=%.3f act=%.3f dn=%.3f scat=%.3f acc=%.3f\n",
+            in2_ms_setup, in2_ms_route, in2_ms_gath, in2_ms_gu, in2_ms_act, in2_ms_dn, in2_ms_scat, in2_ms_acc);
+    if (den > 0.0)
+        fprintf(stderr, "PARTS share : gu=%.1f%% act=%.1f%% dn=%.1f%% acc=%.1f%%  (of %.3f s of expert work)\n",
+                100.0 * (tk > ms ? in2_tk_gu : in2_ms_gu) / den,
+                100.0 * (tk > ms ? in2_tk_act : in2_ms_act) / den,
+                100.0 * (tk > ms ? in2_tk_dn : in2_ms_dn) / den,
+                100.0 * (tk > ms ? in2_tk_acc : in2_ms_acc) / den, den);
+    fprintf(stderr, "PARTS macs  : ");
+    for (int i = 0; i < 64; ++i) if (in2_ty_macs[i] > 0.0) fprintf(stderr, "ty%d=%.2fG ", i, in2_ty_macs[i] / 1e9);
+    fprintf(stderr, "\n");
+}
+
 static void in2_ph_dump(void)
 {
     if (g_ph_on != 1) return;
@@ -977,6 +1003,7 @@ static in2_ph_scope in2_ph_enter(int idx)
     if (g_ph_on < 0) {
         g_ph_on = getenv("IN2_PHASE") != NULL;
         if (g_ph_on) atexit(in2_ph_dump);
+        if (getenv("IN2_PARTS")) atexit(in2_parts_dump);
     }
     if (g_ph_on != 1) return s;
     /* Master thread only. g_ph is global while the depth counter is __thread, so letting every worker accumulate made
