@@ -194,6 +194,7 @@ int in2_kv_init_pervisit(in2_kv_t *kv, int n_visit, int dim, int window, const i
     kv->vraw = (float *)calloc((size_t)n_visit * 3u * (size_t)dim, sizeof(float));
     if ((!kv->q8 && (!kv->k || !kv->v)) || !kv->kraw || !kv->vraw) { in2_kv_free(kv); return -1; }
     kv->n_stored = 0;
+    kv->n_pos_hi = 0;
     return 0;
 }
 
@@ -305,6 +306,7 @@ void in2_kv_store_post_k(in2_kv_t *kv, int visit, int pos, const float *row)
     if (!kv || (!kv->k && !kv->q8) || !row || visit < 0 || visit >= kv->n_visit || pos < 0 || pos >= kv->n_pos_max) return;
     const size_t el = in2_kv_off(kv, visit) + (size_t)in2_kv_row_slot(kv, visit, pos);
     if (kv->kpostag && el < kv->n_row_total) kv->kpostag[el] = pos + 1;
+    if (pos + 1 > kv->n_pos_hi) kv->n_pos_hi = pos + 1;
     if (kv->tq) {
         double n2 = 0.0;
         for (int i = 0; i < kv->dim; ++i) n2 += (double)row[i] * (double)row[i];
@@ -343,6 +345,7 @@ void in2_kv_store_post_v(in2_kv_t *kv, int visit, int pos, const float *row)
     if (!kv || (!kv->v && !kv->q8) || !row || visit < 0 || visit >= kv->n_visit || pos < 0 || pos >= kv->n_pos_max) return;
     const size_t el = in2_kv_off(kv, visit) + (size_t)in2_kv_row_slot(kv, visit, pos);
     if (kv->vpostag && el < kv->n_row_total) kv->vpostag[el] = pos + 1;
+    if (pos + 1 > kv->n_pos_hi) kv->n_pos_hi = pos + 1;
     if (kv->tq) {
         double n2 = 0.0;
         for (int i = 0; i < kv->dim; ++i) n2 += (double)row[i] * (double)row[i];
@@ -380,7 +383,10 @@ void in2_kv_conv_restore(in2_kv_t *kv)
 void in2_kv_rewind(in2_kv_t *kv, int from_pos)
 {
     if (!kv || from_pos < 0) return;
-    const int hi = kv->n_stored;
+    /* A high-water POSITION, not a token count: with positions from different bases (a batch spanning two
+     * sequences) n_stored and the highest position diverge, and rewinding over the count invalidates the wrong
+     * rows -- or none of them. */
+    const int hi = kv->n_pos_hi > 0 ? kv->n_pos_hi : kv->n_stored;
     for (int pos = from_pos; pos < hi; ++pos) {
         for (int v = 0; v < kv->n_visit; ++v) {
             const size_t e2 = in2_kv_off(kv, v) + (size_t)in2_kv_row_slot(kv, v, pos);
@@ -390,6 +396,7 @@ void in2_kv_rewind(in2_kv_t *kv, int from_pos)
         }
     }
     if (kv->n_stored > from_pos) kv->n_stored = from_pos;
+    kv->n_pos_hi = from_pos;
     for (int pos = from_pos; pos < hi && pos < kv->n_pos_max; ++pos) {
         if (kv->kitag) kv->kitag[pos] = -1;
         if (kv->vitag) kv->vitag[pos] = -1;

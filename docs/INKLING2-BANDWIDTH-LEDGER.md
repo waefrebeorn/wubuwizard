@@ -1657,3 +1657,32 @@ Method note worth keeping: four hypotheses in this thread died to a measurement 
 for them (mirror/rewind, dense-prefix tags as sufficient, `pos0` buffer sizes as the whole story, thread placement as
 a win). The reading is cheaper than the build every time, and this entry is the cheapest of the four -- one grep of
 `n_stored`.
+
+### The real blocker: the conv histories are single-stream (2026-12-02)
+
+Fixed the `n_stored`/position conflation (a high-water `n_pos_hi` now drives `in2_kv_rewind`, since a token count and
+the highest position diverge the moment a batch writes at 3 and 11). The probe did not move:
+
+    DISJOINT pos=3,11 | row0 966/201024 differ | row1 201023/201024 differ | argmax bat=220 seq=0
+
+And that is the point at which the test itself has to be examined rather than the code. Row 1 comes from the token at
+position 11, and its **single-token arm produces `argmax = 0`** -- a degenerate row. That is not the engine failing to
+match; it is the arm being ill-defined. There is no single-sequence equivalent of "a token at position 11 when
+positions 4..10 never existed": the 4-tap conv that feeds that token was never advanced through them, and the KV rows
+for that span were never written. My probe asked a question with no answer.
+
+Which exposes the actual architectural fact, and it is the one that matters:
+
+    g_kv  -- the residual-stream 4-tap conv history, one global
+    g_kv2 -- the attention-output and MoE conv histories, one global
+    n_stored / kitag / kpostag -- one position space, one stream
+
+**The engine has exactly one conv history and one position space, globally.** Multi-sequence batching does not need
+per-token positions (that part is done and inert); it needs per-sequence conv state *and* per-sequence KV addressing,
+because a second sequence's token must not convolve against the first sequence's history. That is the real prerequisite
+and it is a larger change than everything attempted in this thread so far.
+
+So the honest close on continuous batching: the measured 1.5x is real, the position plumbing is a genuine prerequisite
+and it is landed, one heap overflow and one hot-path `getenv` are fixed, one dead function is identified -- and the
+feature itself needs a second, per-sequence layer of state that does not exist in any form. Anyone picking this up
+should start at `g_kv`/`g_kv2` in `wubu_inkling2_fwd.c:700-730`, not at the scheduler.

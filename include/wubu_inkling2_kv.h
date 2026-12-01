@@ -10,7 +10,8 @@ typedef struct {
     int    window;      /* sliding window in positions; 0 = full attention, grows with context */
     int    n_pos_cap;   /* MAX rows allocated to any single visit (kept for the uniform case) */
     int    n_pos_max;   /* highest legal ABSOLUTE position; independent of the ring size, which is what wraps */
-    int    n_stored;    /* positions stored so far */
+    int    n_stored;   /* COUNT of tokens stored (contiguous assumption) */
+    int    n_pos_hi;   /* high-water POSITION + 1: the two coincide only while positions never repeat */    /* positions stored so far */
     int   *cap;         /* rows per visit; NULL means every visit gets n_pos_cap */
     size_t *off;        /* element offset of each visit inside k/v; NULL means uniform stride */
     float *k, *v;       /* post-conv keys/values, [n_visit][n_pos_cap][dim]; NULL when q8 is on */
