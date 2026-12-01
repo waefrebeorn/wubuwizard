@@ -398,3 +398,34 @@ So the integration is not "flip a flag". What is already built and unused is the
 arbitrary `K`/`rows`/`row_bytes` and keeps the slab in VRAM by id — exactly the shape this expert loop
 needs, with no caller in the engine. The remaining work is to call it from `wubu_inkling2_fwd.c`
 behind a flag and gate each expert's result against the CPU path before it is allowed to contribute.
+
+## The wiring, measured: 3.6x alone, slower inside the engine, and why
+
+`tools/slab_gpu_gate.c` loads one layer's real gate_up slab and calls both paths on identical
+activations. Parity holds on all eight experts:
+
+    layer 12  type 16  d_model 2304  d_ff 1152  experts 8  row 594 bytes
+    worst rel 1.48e-07 across 8 experts
+    one expert: 1.37 MB -> cpu 0.113-0.193 ms   gpu 0.068 ms
+    group of 8 back-to-back on the card: 0.553 ms (19.8 GB/s)
+    vs the engine's own group (moe_bench, 8 experts one-per-thread): 1.985 ms -> 3.59x
+
+Then the same lane was called from the expert loop behind `IN2_MOE_GPU` (weak symbol, so a CPU-only
+build still links and the CPU path stays the default). It made the token **slower**: gate_up went
+from 156 ms/token to 635 ms/token, with 49 calls landing on the card and 409 on the CPU.
+
+Two independent causes, both visible in that counter:
+
+1. **The lane is not safe to call eight ways.** `wubu_cuda_resident_iq2_matvec` takes a global
+   `g_lane_mutex` and synchronises a stream per call. Eight OpenMP threads therefore queue on one
+   another and each pays a full host round trip; a 68 us kernel becomes a serialised ping-pong. The
+   lane is a one-thread-at-a-time lane. The fix is one batched call per layer (all eight experts, one
+   launch, one sync), not more callers -- and at 19.8 GB/s a group, the per-call round trip, not the
+   kernel, is what dominates.
+2. **One format is a third of the work.** Across the 24 expert layers: gate_up is type 16 (IQ2_XXS)
+   in 7, type 17 in 6, 19 in 6, 22 in 5; down is type 40 in 7 and 42 in 17. A lane that speaks
+   IQ2_XXS can only ever address a third of gate_up, and none of down.
+
+So the honest position: the per-expert lane is proven correct and 3.6x, and the engine integration is
+not a wiring problem -- it needs a batched multi-expert entry point and lanes for five more formats
+before it can beat the CPU where the CPU is actually spending its time.
