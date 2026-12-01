@@ -158,6 +158,13 @@ int wubu_in2_threads(void)
          * fresh Windows thread per call (what this used to do) costs more than the split saves - measured 1.15x
          * from 1 to 4 threads against ~3.5x for the same kernels under a persistent pool. */
         n = e ? atoi(e) : omp_get_max_threads();
+        /* Cap the POOL, not just individual regions. Setting num_threads(8) on some
+         * pragmas while the runtime still owns 24 threads does not reproduce what
+         * OMP_NUM_THREADS=8 does: measured 2.26 s vs 2.00 s for the same 8-token decode,
+         * with moe 1.45 s -> 0.97 s. Capping regions one at a time made it WORSE
+         * (moe 1.18 / nt_impl 1.22), because the uncapped regions kept the pool hot.
+         * Only when the user has not asked for a specific count. */
+        if (!e && omp_get_max_threads() > 8) omp_set_num_threads(8);
 #else
         n = e ? atoi(e) : 1;
 #endif
