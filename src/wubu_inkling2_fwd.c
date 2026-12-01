@@ -930,6 +930,12 @@ static void __attribute__((destructor)) in2_ty22_report(void)
 }
 static double g_ph_ty[64];
 static long   g_ph_tyn[64];   /* calls per type: without it a type that is called 192 times and one called twice look alike */
+/* Per-type cost of the MoE path. g_ph_ty above only sees in2_matvec_nt, which the experts never reach -- they come
+ * through here -- so 1.577 s of a 3.772 s token had no attribution at all and every expert-type optimisation was
+ * blind. Separate arrays keep the two ledgers from double counting the same matvec. */
+static double g_ph_exty[256];
+static long   g_ph_extyn[256];
+
 
 /* Attention-core breakdown. The region total said 71% but not WHICH part, and vectorising the dot (the obvious suspect)
  * changed nothing -- so measure the three pieces the head loop actually has. */
@@ -1042,6 +1048,9 @@ static void in2_ph_dump(void)
     fprintf(stderr, "EXPGPU try=%lld nosym=%lld noraw=%lld nomap=%lld ok=%lld\n",
             g_eg_try, g_eg_nosym, g_eg_noraw, g_eg_nomap, g_eg_ok);
     fprintf(stderr, "PHASE_GPUQ calls=%lld time=%.3f\n", g_ph_qcalls, g_ph[3]);
+    fprintf(stderr, "PHASE_EXPTYPE");
+    for (int i = 0; i < 256; ++i) if (g_ph_exty[i] > 0.005 || g_ph_extyn[i] > 0) fprintf(stderr, " ty%d=%.3f/%ld", i, g_ph_exty[i], g_ph_extyn[i]);
+    fprintf(stderr, "\n");
     fprintf(stderr, "PHASE_TYPE");
     for (int i = 0; i < 64; ++i) if (g_ph_ty[i] > 0.005 || g_ph_tyn[i] > 0) fprintf(stderr, " ty%d=%.3f/%ld", i, g_ph_ty[i], g_ph_tyn[i]);
     fprintf(stderr, "\n");
@@ -1273,7 +1282,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                             float *q8outs[1] = { y };
                             wubu_iq_rows(42, src, (size_t)rb42, (int)n_in, q8acts, 1, q8outs, 0, (int)n_out);
                             free(actq);
-                            free(slabrb42);
+                            free(slab42);
                             return WUBU_INKLING2_OK;
                         }
                     }
@@ -1342,7 +1351,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                             float *q8outs[1] = { y };
                             wubu_iq_rows(40, src, (size_t)rb40, (int)n_in, q8acts, 1, q8outs, 0, (int)n_out);
                             free(actq);
-                            free(slabrb40);
+                            free(slab40);
                             return WUBU_INKLING2_OK;
                         }
                     }
@@ -3574,8 +3583,25 @@ int in2_matvec_quant_mt(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_
  * Deliberately NOT internally threaded (no in2_rows_parallel, no omp here): the caller parallelises over experts, and
  * two nested regions per expert is the one thing we measured to be strictly worse on mingw libgomp.
  */
+static int in2_matvec_quant_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
+                                    const float *X, int nt, int n_out, int n_in, float *Y);
+
 int in2_matvec_quant_nt(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
                         const float *X, int nt, int n_out, int n_in, float *Y)
+{
+    if (g_ph_on != 1) return in2_matvec_quant_nt_impl(ctx, t, elem_off, X, nt, n_out, n_in, Y);
+    const double t0 = omp_get_wtime();
+    const int rc = in2_matvec_quant_nt_impl(ctx, t, elem_off, X, nt, n_out, n_in, Y);
+    const int ty = (t && t->info && t->info->ggml_type >= 0 && t->info->ggml_type < 256) ? (int)t->info->ggml_type : 255;
+    #pragma omp atomic
+    g_ph_exty[ty] += omp_get_wtime() - t0;
+    #pragma omp atomic
+    g_ph_extyn[ty]++;
+    return rc;
+}
+
+static int in2_matvec_quant_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
+                                    const float *X, int nt, int n_out, int n_in, float *Y)
 {
     if (n_in <= 0 || n_out <= 0 || nt <= 0) return WUBU_INKLING2_ERR_IO;
     in2_stage_note(t, (int64_t)nt * n_out, n_in);
