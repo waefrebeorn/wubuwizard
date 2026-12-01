@@ -574,3 +574,28 @@ finding it would not change the verdict.
 a ceiling of a third of gate_up and no possibility of residency (7.25 GB of experts, 7.6 GiB of VRAM). It
 stays in the tree off by default, with its gate tool and its four ruled-out hypotheses recorded. Reopening
 it needs a reason bigger than 5 %: all six formats, or a model whose expert bank fits.
+
+## The DOWN projection: 2.5x above the floor, so it is the wrong target
+
+`tools/down_bench.c` measures `down` the way `moe_bench` measured `gate_up`, with row bytes from
+`gguf_raw_size` rather than a hand-written block size (the two-copies bug from the tiling work started
+exactly there):
+
+    layer 12  down  type 40  2304x1152  row 1440 B  per expert 3.32 MB  experts 8
+    best expert: 0.038 ms  70.2 GMAC/s  19.7 GB/s   floor@50GB/s 0.015 ms  -> 2.5x above floor
+    group of 8 sequential: 0.303 ms per layer per token
+
+Compare `gate_up`: **9.1x above the floor**. So `down` has 2.5x of headroom, not 9x -- it is much closer
+to memory-bound, and compute work on it has far less to win than the same work on `gate_up` would have
+had. That is a reason NOT to aim the next optimisation at `dn`, which is the opposite of what the phase
+timers suggest (dn looks big because it is 56 ms/token, not because it is inefficient).
+
+And the size of the gap between harness and engine is now the standing anomaly: `down_bench` says 0.038 ms
+a call with eight threads in-expert and the group is 0.303 ms a layer, i.e. ~7 ms a token over 24 layers,
+while the engine reports `dn` = 0.45 s per 8 tokens = 56 ms a token. Same kernel, same shape, one order of
+magnitude apart. This is the third phase where the in-engine cost is ~10x the harness cost (gate_up, the
+lane, now down), which makes it a property of the ENGINE, not of any one kernel -- the expert loop's
+thread-per-expert mapping, the per-call setup around each matvec, or the phase timers themselves.
+
+**That is the next investigation and it is worth more than any kernel work**: if the engine's own overhead
+is 10x a phase's real cost, the fastest available win is not a faster matvec.
