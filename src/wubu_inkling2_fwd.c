@@ -433,11 +433,23 @@ static double in2_now(void)
     QueryPerformanceCounter(&c);
     return (double)c.QuadPart / (double)freq.QuadPart;
 #else
-    return (double)clock() / (double)CLOCKS_PER_SEC;
+    /* WALL time. This used to be clock()/CLOCKS_PER_SEC, which is CPU time summed over every
+     * thread: with 8 workers a section could report 4.3x the wall clock, and the eight phase slots
+     * summed to 9.48 s inside a 2.2 s run. Every phase figure produced before this change (the
+     * "moe = 86 ms/token" included) is CPU-time, not elapsed time, and is not comparable to a tok/s
+     * number. Phase timing must be wall. */
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
 #endif
 }
 static double _tkh;    /* high-res companion to _tk */
-#define TKPH(i) do { const double _n = in2_now(); in2_phase[i] += _n - _tkh; _tkh = _n; } while (0)
+/* Thread 0 accumulates, because the slots straddle OpenMP regions. Note the FIRST diagnosis of the
+ * 9.5 s-in-a-2.2 s-run anomaly was wrong: it was not threads double-counting, it was in2_now()
+ * returning CPU time (clock()) summed over every thread. The real fix is below in in2_now(). */
+#define TKPH(i) do { const double _n = in2_now(); \
+    if (omp_get_thread_num() == 0) in2_phase[i] += _n - _tkh; \
+    _tkh = _n; } while (0)
 /* The clock now has one owner: include/wubu_wall.h. These two names stay because the engine and its callers already
  * use them, but they are adapters, not a second implementation. */
 double in2_wall_now(void) { return wubu_wall_now(); }
@@ -1085,6 +1097,16 @@ static void in2_ph_dump(void)
     fprintf(stderr, "EXPGPU try=%lld nosym=%lld noraw=%lld nomap=%lld ok=%lld\n",
             g_eg_try, g_eg_nosym, g_eg_noraw, g_eg_nomap, g_eg_ok);
     fprintf(stderr, "PHASE_GPUQ calls=%lld time=%.3f\n", g_ph_qcalls, g_ph[3]);
+    /* in2_phase[8] is filled by TKPH() at eight points in the layer and was never printed: the
+     * instrumentation cost was paid on every token and the result thrown away. Labels follow the
+     * array's own declaration (mix, q, kv, rel/sink, attn, gate/wo, resconv, mlp+moe). */
+    {
+        static const char *nm[8] = {"mix","q","kv","relsink","attn","gate_wo","resconv","mlp_moe"};
+        double s8 = 0.0;
+        fprintf(stderr, "PHASE8");
+        for (int i = 0; i < 8; i++) { s8 += in2_phase[i]; fprintf(stderr, " %s=%.3f", nm[i], in2_phase[i]); }
+        fprintf(stderr, "   (sum %.3f s)\n", s8);
+    }
     fprintf(stderr, "PHASE_EXPTYPE");
     for (int i = 0; i < 256; ++i) if (g_ph_exty[i] > 0.005 || g_ph_extyn[i] > 0) fprintf(stderr, " ty%d=%.3f/%ld", i, g_ph_exty[i], g_ph_extyn[i]);
     fprintf(stderr, "\n");
