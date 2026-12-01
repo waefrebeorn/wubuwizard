@@ -1282,3 +1282,29 @@ freed it at every exit -- 42 mmap/munmap pairs per token for a buffer that `src 
 reads when the map exists. Allocating only on the read path measures **3.75/3.81/3.83 tok/s against a 3.81/3.86
 baseline: neutral**, because munmapping untouched pages is cheap. Kept anyway -- it is strictly less work at
 identical behaviour, and the comment now says why the buffer exists at all.
+
+### The micro-benchmark, done before wiring this time: the format is not the bottleneck
+
+`tools/bench_q6k.c` (scratch probe, promoted to the tree so the number is reproducible):
+
+    gcc -O3 -mavx2 -mfma -I include -o /tmp/bench_q6k tools/bench_q6k.c src/quantized_dot_generic.c -lm
+    taskset -c 0 /tmp/bench_q6k
+
+    4096 rows x 2304 elements x 12 reps, single thread, pinned:
+    A q6_K_vec_dot (real Q6_K bytes, q8 activation) : 9.35 GMAC/s
+    B f32 AVX2 FMA dot (no format overhead)         : 6.82 GMAC/s
+    -> Q6_K is 1.37x FASTER per MAC than unpacked f32
+
+Which kills the dequantisation hypothesis outright: unpacking 6-bit blocks and multiplying against int8 costs
+*less* per MAC than touching f32 weights directly. The format is doing its job.
+
+That reframes the engine number. `mm` runs at 15.1 GMAC/s across 8 threads, and single-thread Q6_K is 9.35 -- so
+the matvec scales **1.6x on 8 threads**, not 8x. A kernel that is memory-bound at ~12 GB/s of weights
+(5.8 MB per call / 0.494 ms) looks exactly like this, and no amount of MAC or unpack work changes it, which is
+precisely what the two neutral experiments above showed.
+
+So the three hypotheses in a row were: MAC-bound (refuted, int8 route neutral), dequant-bound (refuted by this
+bench: Q6_K beats f32 per MAC), and byte-bound (consistent with every measurement so far). The lever, if there is
+one, is bytes read or access pattern -- a lower-bit format for the dense tensors, or the weights made resident --
+not a better inner loop. That is a different and much larger change, and it should start with a bandwidth probe
+of the actual mmap'd bank rather than with another kernel rewrite.
