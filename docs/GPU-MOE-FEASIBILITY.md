@@ -496,3 +496,24 @@ per-call path costs two orders of magnitude more than the kernel it wraps. What 
 order of leverage: one batched group call from the engine (the entry point exists and is verified), a
 non-per-thread staging path, and lanes for the remaining formats. None of them is a wiring task, and the
 flag stays off by default until one of them lands.
+
+### What is NOT the cause (so the next fix is not wasted)
+
+`gu` per token on the card vs the CPU, single-threaded, where there is no mutex contention and no
+duplication of staging buffers:
+
+    T=1  card 0.603 s/token   cpu 0.243 s/token
+    T=8  card 0.797 s/token   cpu 0.318 s/token
+
+The ratio is the same (~2.5x) at both thread counts, so the `__thread` staging duplication I named above
+is **not** the explanation, and neither is the mutex. With one thread, ~24 card calls per token must
+account for most of the card phase, which makes the per-call cost in-engine 10-20 ms against 0.068 ms for
+the same call with the same parameters in `tools/slab_gpu_gate.c`. That gap -- identical call, identical
+slab, two callers, 200x apart -- is the open question, and the probe that answers it is already built:
+`IN2_MOE_GPU_PROBE` prints the lane's own milliseconds.
+
+The next probe should time every card call (not the first 24), and print alongside it whether the slab's
+pages were already resident (`mincore`) and how many slots the lane holds at that moment. The two live
+candidates are page-fault traffic on the mmap'd slab and slot-table growth; the awkward part is that the
+warm-up test moved the first call from 1511 ms to 210 ms without moving the rest, which fits neither story
+cleanly.
