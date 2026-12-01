@@ -958,3 +958,30 @@ Two things stand. The message-gate vectorisation is still good and still 15/15 i
 under the *default* policy, i.e. a 43 % cut of that component measured on the safe path. And the end-to-end
 number for this line is now honest and modest: ~3.65-3.77 tok/s, with `mm` (0.182) the largest remaining part of
 the q phase, not `gate`.
+
+## mm, the q projection: threading scales 2.4x, and the kernel is SSE with a double accumulator
+
+`mm` is now the largest part of the q phase (0.181 s for eight tokens, 22.6 ms/token). Three knobs, measured:
+
+    default (threaded)                     mm 0.181   3.66 tok/s
+    IN2_GEMV_MIN=999999999 (serial)        mm 0.442   2.45 tok/s     -> 2.44x on 8 threads
+    IN2_NO_Q6KERN=1 (fallback)                        3.50 tok/s     -> the Q6_K kernel is the better path
+    IN2_THREADS=1                                     1.47 tok/s     -> the whole engine scales 2.5x
+    IN2_THREADS=16                                    1.78 tok/s     -> 16 is WORSE than 8, as measured before
+
+So the q matvec goes through `in2_gemv_rows(..., in2_dot_q6k_f32)`, which already threads over output rows
+above 65 536 MACs, and that threading is worth 2.44x of a possible 8. The reason is not scheduling: serial
+throughput is 0.13 GMAC/s, which is far too low to be a bandwidth or division-of-labour problem, and the
+block kernel behind it (`in2_dot_q6k_blk`, gguf_reader.c:1065) contains **no AVX2 at all** -- it is 128-bit
+SSE with a `double total` accumulator, while the same repository already ships AVX2 int8 kernels for the IQ2
+family. Threading a slow kernel multiplies a slow number.
+
+A correction to the attempt that produced this: I first parallelised the row loop inside
+`quantized_matmul_batched` for the few-token case. It measured **exactly unchanged** (`mm` 0.182 -> 0.183),
+because the attention tensors do not go through that function at all -- the source says so at fwd.c:2336 and I
+had read that line earlier in the same session. Reverted rather than left in as unproven code.
+
+Next step, and it is a kernel job rather than a threading job: measure `in2_dot_q6k_f32` against the
+`q6_K_vec_dot` that `wubu_vecdot_dispatch.c` already maps for the same type, and if the dispatch version wins,
+route the attention tensors to it. Q6_K owns 0.248 G elements a token across 26 tensors, so this is the
+largest single kernel on the critical path.
