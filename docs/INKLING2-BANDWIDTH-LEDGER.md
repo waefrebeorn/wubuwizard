@@ -1406,3 +1406,24 @@ GPU, for the record: the resident IQ2 GEMV is bit-exact at 0.07 ms/call against 
 cannot hold 7.9 GB of weights plus KV, and per-expert synchronous launches serialise inside the parallel region
 (measured 6.78 vs 7.46 tok/s). The card's role here is the batched expert slab -- one upload, many tokens -- which is
 the same step 3 and is why batching comes first.
+
+### The batching blocker was the batcher itself: 1.10x -> 1.36x (2026-12-02)
+
+`in2_moe` already had an expert-major bucketed path (`in2_moe_batch`, engaged at `n_tok >= 2`). It was the thing
+making batching lose. Forcing the per-token path inside a batched forward:
+
+    BATCHSPEED B=4, bucketing on : batched 97.94 ms/tok  moe 47.4  ratio 1.10x
+    BATCHSPEED B=4, bucketing off: batched 78.84 ms/tok  moe 29.7  ratio 1.39x
+
+So the bucketer was costing 1.6x on the MoE at B=4 and dragging the whole forward from 1.39x to 1.10x. It is now gated
+to `n_tok >= 8`, where a batch is long enough for most experts to carry many tokens:
+
+    after: BATCHSPEED B=4 batched 79.29 vs seq 107.58  = 1.36x, moe 29.9 vs 32.0 (1.07x)
+    oracle gate: 15/15 identical (and the 3-token prefill now takes the per-token path, which proves the two paths
+    agree numerically on this input)
+
+Decode is unchanged at 9.1-9.35 tok/s, as expected: generation runs at n_tok = 1.
+
+The next step is the one the measurements now point at directly: with 1.36x already banked, batching the **expert slab
+across the tokens that selected it** (the `nt` argument `wubu_iq_rows` already accepts, always passed 1) is what turns
+1.36x into something closer to 3x, and it is parity-free because it is the same dots in the same order.

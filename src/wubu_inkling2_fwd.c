@@ -4859,7 +4859,11 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
      * below streams each selected expert's slab once per token, so prefill re-reads ~1.5 GB of weights for every
      * position - measured as TY16 calls scaling exactly with token count at a flat 8.7 GOPS, and as prefill gaining
      * only 2.24x from 1 to 8 threads. Bucketing by expert reads each slab once per bucket instead. */
-    if (n_tok >= 2 && !getenv("IN2_MOE_1T")) {
+    /* Expert-major bucketing, gated to long batches because it MEASURABLY LOSES on short ones: at B=4 it costs
+     * 47.4 ms/token against 29.7 for the per-token path (IN2_BATCH_SPEED, IN2_MOE_1T=1), a 1.6x regression that
+     * was dragging the whole batched forward down from 1.39x to 1.10x. Bucketing only pays when a batch is long
+     * enough that most experts carry many tokens each; a speculative verify of 4 is not. */
+    if (n_tok >= 8 && !getenv("IN2_MOE_1T")) {
         rc = in2_moe_batch(ctx, m, cfg, il, x, n_tok, out, Wr, cb, gs, ds);
         free(cb); free(gs); free(ds); free(gu); free(dn); free(g); free(act); free(eo);
         if (getenv("IN2_TIME"))
