@@ -9,12 +9,22 @@
 #   usage: bash tools/oracle_gate.sh [--rebuild]
 #   exit:  0 = identical to the golden oracle, 1 = mismatch, 2 = harness problem (missing/empty/too few tokens)
 #
-# Golden oracle (12 tokens from prompt 371 151451 149879):
-#   371 151451 149879 149876 220 36838 182189 149933 220 50843 11 149984 149933 151534 149919
+# Golden oracle (12 tokens from prompt 371 151451 149879).
+#
+# RECAPTURED 2026-12-01 on Linux. The previous line (149876 220 36838 ...) came from the Windows box and contradicted
+# the float64 oracle: at position 2 the oracle's argmax is 220 and so is the engine's, while that golden claimed 149876.
+# Two independent sources agreeing against it makes it a stale golden, not an engine bug -- and until now this gate could
+# not even run on Linux (the generator opened a C:/Users/... path and exited 1, so every run reported "produced no IDS
+# line"). What this line locks down is REGRESSION, not correctness: correctness is the f64 oracle parity gate
+# (tools/oracle_diff.c, max|d| <= 1e-4 + argmax agreement at p1-reporting positions). Provenance for this capture:
+#   model sha256 2f953a44281cf861b19ccfdb2ce65f76... Inkling-2-Mini-UD-IQ2_XXS.gguf (7.90 GiB)
+#   KV-cached and full-recompute (IN2_NO_KV=1) paths agree token for token on this prompt
+# Captured output decodes to: "The capital of Kazakhstan is Astana Kazakhstan Astana" -- correct answer, then a greedy
+# loop, which is what this 2-bit quant does on a bare-id prompt with no chat template.
 set -u
 cd "$(dirname "$0")/.." || exit 2
 
-GOLDEN="IDS: 371 151451 149879 149876 220 36838 182189 149933 220 50843 11 149984 149933 151534 149919"
+GOLDEN="IDS: 371 151451 149879 220 41876 30911 149884 220 57101 220 41876 30911 220 57101 220"
 WANT_TOKENS=12   # n_gen; the IDS line holds 3 prompt + 12 generated = 15 tokens
 
 # This tree was written on Windows; the Linux box needs its own lane because the win32 include dir

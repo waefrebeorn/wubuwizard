@@ -139,8 +139,14 @@ static double wall_now(void) { return wubu_now_s(); }
 int main(int argc, char **argv)
 {
     const double t_proc = wall_now();
+    /* The old default was a Windows path (C:/Users/eman5/...), so every Linux run died in gguf_open and the oracle
+     * gate reported "produced no IDS line" as if the engine were broken. One default, expressed as a real path on the
+     * box this runs on; IN2_MODEL still overrides it. A missing model says so and exits 77 (SKIP), never a silent 1. */
     const char *path = getenv("IN2_MODEL") ? getenv("IN2_MODEL")
-        : "C:/Users/eman5/models/inkling-2-mini/Inkling-2-Mini-UD-IQ2_XXS.gguf";
+        : "/home/wubu/models/inkling-2-mini/Inkling-2-Mini-UD-IQ2_XXS.gguf";
+    FILE *probe = fopen(path, "rb");
+    if (!probe) { printf("PREREQ MISSING: %s\n", path); return 77; }
+    fclose(probe);
     if (argc < 3) { fprintf(stderr, "usage: %s <n_gen> <token> [token ...]\n", argv[0]); return 2; }
     const int n_gen = atoi(argv[1]);
 

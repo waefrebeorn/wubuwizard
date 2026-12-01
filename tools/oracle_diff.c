@@ -43,6 +43,8 @@ static int cmp_pos(const char *eng_path, const char *ref_path, int n_pos, int n_
     double *lp = (double *)malloc((size_t)n_vocab * sizeof(double));
     if (!lp) return 1;
     int failed = 0;
+    int agree = 0;
+    double kl_sum = 0.0, p1_min = 1.0;
     for (int t = 0; t < n_pos; ++t) {
         const float *er = eng + (size_t)t * (size_t)eng_w;
         const double *rr = ref + (size_t)t * (size_t)n_vocab;
@@ -61,11 +63,31 @@ static int cmp_pos(const char *eng_path, const char *ref_path, int n_pos, int n_
             if (v == 0 || lp[v] > lp[ea]) ea = v;
             if (v == 0 || rr[v] > rr[ra]) ra = v;
         }
+        /* Agreement, not just distance. A max|d| bound cannot say whether an approximation would have changed a
+         * token: what licenses a lossy change (FP8 KV, a narrower drafter, a fused kernel) is the next-token
+         * agreement against the full-precision reference and the confidence margin it was measured at. Reported
+         * per position so one confident disagreement cannot hide inside a good average. */
+        const double p1 = exp(rr[ra]);
+        int rank = 0;
+        double kl = 0.0;
+        for (int v = 0; v < n_vocab; ++v) {
+            if (lp[v] > lp[ra]) ++rank;               /* how many engine choices beat the oracle's */
+            const double pr = exp(rr[v]);
+            if (pr > 0.0) kl += pr * (rr[v] - lp[v]);
+        }
         const int ok = (maxd <= tol) && (ea == ra);
         if (!ok) failed = 1;
-        printf("PARITY pos %d max|d|=%.3e mean|d|=%.3e argmax eng=%d oracle=%d %s\n",
-               t, maxd, meantot / (double)n_vocab, ea, ra, ok ? "MATCH" : "MISMATCH");
+        printf("PARITY pos %d max|d|=%.3e mean|d|=%.3e KL=%.2e p1=%.3f rank=%d argmax eng=%d oracle=%d %s\n",
+               t, maxd, meantot / (double)n_vocab, kl, p1, rank, ea, ra, ok ? "MATCH" : "MISMATCH");
+        agree += (ea == ra);
+        kl_sum += kl;
+        if (p1 < p1_min) p1_min = p1;
     }
+    /* One summary line a human can gate on: how many positions agreed, the weakest margin among them, and the
+     * mean KL. Their recipe reports the same two things (agreement vs reference; the reference's own self-agreement)
+     * because that pair is what tells you whether an approximation is worth its memory. */
+    printf("SUMMARY agreement %d/%d  mean KL=%.2e  reference top-1 p: min=%.3f\n",
+           agree, n_pos, kl_sum / (double)n_pos, p1_min);
     free(eng); free(ref); free(lp);
     return failed;
 }

@@ -1458,3 +1458,8 @@ clean:
 test_f16_oracle:
 	gcc -O2 -std=c11 -Wall -Wextra -o f16_oracle_test tools/f16_oracle.c -lm
 	./f16_oracle_test --selftest
+oracle_diff_bin: tools/oracle_diff.c
+	gcc -O2 -std=c11 -Wall -Wextra -o oracle_diff tools/oracle_diff.c -lm
+
+test_oracle_diff: oracle_diff_bin
+	@echo "oracle_diff built (needs a logits dump + fixture; run: ./oracle_diff <eng.f32> <oracle.f64> <n_pos> <n_vocab> <tol>)"
