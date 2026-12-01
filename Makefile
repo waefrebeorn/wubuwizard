@@ -18,7 +18,7 @@ NVCC_FLAGS = -O3 -I include -arch=sm_86
 CUDA_LIBS = -lcublas -lcudart
 CUDA_INC = -I$(CUDA_HOME)/targets/x86_64-linux/include
 
-.PHONY: all clean
+.PHONY: all clean test_iq2s_q8
 # A file target whose recipe is "build then run" stops running the moment the file exists -- `make test_sd_ops` then
 # prints "is up to date" and exits 0 without executing anything, which is the exact failure this session keeps finding.
 # Everything named test_* must be phony: the run is the gate, not the artefact.
@@ -854,7 +854,7 @@ test_sd_ops_bin: tools/test_sd_ops_q40.c $(CORE_OBJ)
 test_sd_ops: test_sd_ops_bin
 	@./test_sd_ops_bin
 
-test: test_wubu_wall test_sd_ops test_own_model test_f16_oracle test_quant_literals
+test: test_wubu_wall test_sd_ops test_own_model test_f16_oracle test_quant_literals test_iq2s_q8
 	@echo "brain test aggregate: wubu_wall + sd_ops + own_model + f16_oracle + quant_literals"
 
 test_nested_ssm_run: test_nested_ssm
@@ -1474,3 +1474,17 @@ oracle_diff_bin: tools/oracle_diff.c
 
 test_oracle_diff: oracle_diff_bin
 	@echo "oracle_diff built (needs a logits dump + fixture; run: ./oracle_diff <eng.f32> <oracle.f64> <n_pos> <n_vocab> <tol>)"
+
+# IQ2_S vs its AVX2 q8_K kernel, judged against a DOUBLE reference built from the dequantiser on the same Q8_K blocks.
+# Two separate questions, because they have different answers: the kernel must be exact (sum rel ~1e-7), and the
+# activation quantisation is a deliberate trade (measured 8.5e-03 on random data). A faster kernel that returns
+# different numbers is not a candidate, so this gate exists before any wiring.
+test_iq2s_q8_bin: tools/test_iq2s_q8.c $(CORE_OBJ)
+	$(CC) $(CFLAGS) -o $@ tools/test_iq2s_q8.c $(CORE_OBJ) $(LDFLAGS)
+
+.PHONY: test_iq2s_q8
+test_iq2s_q8: test_iq2s_q8_bin
+	./test_iq2s_q8_bin 64
+
+bench_dot_iq2s_bin: tools/bench_dot_iq2s.c $(CORE_OBJ)
+	$(CC) $(CFLAGS) -o $@ tools/bench_dot_iq2s.c $(CORE_OBJ) $(LDFLAGS)

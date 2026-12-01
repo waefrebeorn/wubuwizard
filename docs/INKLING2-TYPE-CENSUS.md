@@ -89,10 +89,29 @@ Expert types do **not** appear because the MoE path calls `in2_matvec_quant_nt`,
 
 ## Where the next work is
 
-1. **NVFP4 down-experts (15.8%)**: `dot_row_nvfp4` dequantises with SIMD but reduces through a stack array of 8 floats
-   into a **double** accumulator per 16 elements. A float32 accumulator reduced once per row is the obvious 2-4x, but it
-   changes accumulation order — gate it end-to-end, not by self-check.
-2. **Q2_0 down-experts (19.2%)**: has an AVX2 path behind `WUBU_X86_DISPATCH`; confirm it is reached now that the lane
-   compiles AVX2 at all.
-3. **Dense Q8_0 (1692 calls/token)**: 4.5% of bytes but the top per-type time; check the same fetch-vs-dot split there
-   before touching the kernel.
+### Upstream's answer for both big types: q8_0 activations, integer accumulation
+
+Checked in llama.cpp's `ggml/src/ggml-cpu/quants.c` rather than guessed. Both of our largest blocks have a kernel there,
+and neither consumes f32 activations:
+
+- `ggml_vec_dot_nvfp4_q8_0_generic`: NVFP4 super-block is 64 values = 4 sub-blocks of 16 = **two q8_0 blocks**. Per
+  sub-block it accumulates an **integer** dot (`sumi_lo`, `sumi_hi`) of the two nibbles against the q8 codes, then does
+  `sumf += dy * d * (sumi_lo + sumi_hi)` once per 16 values — one float multiply per sub-block, not per element.
+- `ggml_vec_dot_q2_0_q8_0_generic`: one Q2_0 block (64 weights) maps to two q8_0 blocks; per block it sums
+  `(q2 - 1) * q8` in **int**, then `sumi += d1 * sumi_block`.
+
+Our `dot_row_nvfp4` instead converts each nibble to float, multiplies in float32, stores 8 lanes to a stack array and
+adds them in **double** every 16 elements — and `dot_row_q2_0_avx2` exists but the f32 variant is what the branch feeds.
+The upstream shape (integer accumulate + one float scale per sub-block) is the measured-efficient one and is the design
+to reimplement in C11 with our own gate.
+
+### Order of attack
+
+1. **NVFP4 down-experts (15.8%)**: rewrite as q8_0-activation integer accumulation, gated end-to-end (not by self-check —
+  a different accumulation order is a different arithmetic, which this tree has already learned).
+2. **Q2_0 down-experts (19.2%)**: confirm `dot_row_q2_0_avx2` is reached now that the lane compiles AVX2; then the same
+  q8_0-activation treatment if the f32 feed is the cost.
+3. **Dense Q8_0 (1692 calls/token, top per-type time)**: split fetch vs dot before touching the kernel — the IQ2_S branch
+  spent `0.0%` in fetch, so the same instrument decides this one too.
+4. **IQ1_S (9.4%) and IQ2_XXS (14.5%)**: scalar today; upstream has `ggml_vec_dot_q1_0_q8_0_generic`-style kernels to
+  read, and IQ2_XXS has an AVX2 q8_K kernel in ggml-cpu/arch/x86.
