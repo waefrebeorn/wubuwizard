@@ -1531,3 +1531,25 @@ So the refactor is a provable no-op on the path the model actually runs, which i
 land before the feature exists. What is NOT yet true: a disjoint-position batch has no equivalence test. That test is
 the next step and it cannot be faked -- it needs two sequences pre-filled at different cache bases, one batched
 forward taking a token from each, and a comparison of each row against its own single-token forward.
+
+### Step 2 attempted: the disjoint equivalence test crashes, and that is the finding (2026-12-02)
+
+The test was built as designed -- one batched forward with positions `{p0, p0+gap}` and tokens `{x, y}`, compared row
+by row against two single-token forwards at the same positions, with the batched arm run first so both arms see the
+same cache.
+
+It does not get as far as comparing anything:
+
+    munmap_chunk(): invalid pointer        (gap 64 and gap 8, with and without the warmup)
+
+A heap corruption in the disjoint path, before the first `DISJOINT` line prints. So the per-token position plumbing
+compiles, is bit-identical on the contiguous path (gate 15/15), and **is wrong somewhere the moment two positions come
+from different bases** -- most likely a buffer still sized by `pos0` while the attention bound is now `_maxp`, or the
+sliding path's `(j - pos0)` batch indexing, which only means anything contiguously.
+
+The probe has been removed again rather than left in the tree in a state that aborts: a test that crashes tells you
+nothing about the code it is meant to check, and a crashing tool in `tools/` is worse than no tool. The plumbing stays,
+because untouched by any caller it is provably inert.
+
+Next: `IN2_MALLOC_CHECK` / ASan build (`-fsanitize=address`) of the probe to get the exact frame, then fix whichever
+allocation is still `pos0`-sized. That is the honest state of step 2.
