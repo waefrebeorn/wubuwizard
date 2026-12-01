@@ -895,3 +895,39 @@ of a token; not worth vectorising yet.
 Two new C benches are in `tools/`: `rows_bench.c` (kernel rate at an exact shape, hot and cold, with a single-thread
 control) and `act_quant_bench.c` (a quantiser in isolation). Both exist because the Python harness round trip was
 slower than the measurement being taken.
+
+## The engine is not bandwidth-bound, and this ledger's own name is misleading (2026-12-02)
+
+`tools/membw.c`, 1 GB buffer, best of eight passes:
+
+    thr=1  22.97 GB/s      thr=4  56.32 GB/s
+    thr=2  41.29 GB/s      thr=8  64.53 GB/s      (93.80 GB/s on a 64 MB buffer)
+
+The engine delivers 1240 MB per token at 8.46 tok/s = **10.5 GB/s**, so it is running at one sixth of what these
+eight cores can read. Every section above that reasons about "the 50 GB/s floor" was reasoning about a wall the
+engine never reaches. The binding constraint is unpack cost per byte, not memory:
+
+    phase       bytes/token   ms/token   GB/s    note
+    dense q8_0      ~600 MB       36      17     18.5 GMAC/s aggregate
+    MoE experts     ~231 MB       34       6.8   33 GMAC/s aggregate, IQ 1.5-2.5 bpw
+    head             489 MB        9      55     the only phase near the wall
+
+IQ1_S at 12.4 GMAC/s per core is ~3 uops per 32 values = 24 uops per 256-value block, i.e. the AVX2 unpack ceiling
+llama.cpp's own kernel sits at, so the expert lane has no CPU headroom left. The dense lane has some (18.5 GMAC/s
+aggregate against 40+ hot), but it is being starved by 1024-3072-row calls, not by DRAM.
+
+Thread scaling at 64 tokens, same binary: 4 / 6 / 8 / 12 threads = 6.42 / 6.93 / 8.37 / 7.51 tok/s. Eight is the
+optimum; 12 puts work on the E-core half.
+
+**Compile-level, both refuted:** `-flto` 8.45/8.48 against 8.44/8.41 plain (+0.5 %, inside noise). PGO never applied
+(the `.gcda` files are written under the build binary's name and the second build had a different one), so that
+measurement is void rather than negative -- worth one clean retry, not a claim.
+
+**The GPU lane, measured properly this time.** With `IN2_MOE_GPU=1 IN2_MOE_GPU_PROBE=1` the resident IQ2_XXS GEMV is
+exact to the last bit (`rel=0.00e+00` on every expert) at **0.07 ms per expert call** against 450 us on the CPU. It
+still loses end to end (6.78 against 7.46 tok/s) because it is called once per expert from inside the eight-way
+parallel region: eight synchronous 70 us round trips serialise, where the CPU does the same eight experts in parallel
+in 450 us. The tree already has the answer for that shape -- `wubu_cuda_resident_iq2_group()` stages x once, launches
+every expert's GEMV on one stream and synchronises once -- and batching all eight would land near 150 us per layer, or
+about 1.5 ms of a 118 ms token. Not worth the restructuring today. The card needs the weights resident *and* batches
+of tens of MB per kernel for the ~70 us launch-and-sync cost to disappear; that is a CUDA-graph project, not a hook.
