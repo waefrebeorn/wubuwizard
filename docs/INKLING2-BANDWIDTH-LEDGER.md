@@ -310,3 +310,32 @@ question is whether they are fast together.
 Also note for whoever picks this up: `quantized_dot_generic.c` (which *is* linked) already defines `q8_0_vec_dot` with
 the AVX2 madd inner loop, so a narrower route exists — pair it with a 34-bytes-per-32-elements activation quantiser and
 skip `quantized_matmul` entirely. Duplicating that quantiser is the cost; the `madd` kernel itself is already ours.
+
+## CORRECTION: the link was the work, and it is done (2026-12-01)
+
+The section above ends with "prerequisite for the next attempt" and treats the missing `_vd` kernels as a reason to
+stop. That was wrong — it was a reason to link them, and it took one pass:
+
+    src/quantized_matmul.c    quantized_matmul(): activation quantise + q8 madd kernel
+    src/wubu_vecdot_q4_0.c    _vd owners it dispatches to
+    src/wubu_vecdot_iq4xs.c
+    src/wubu_vecdot_iq2xs.c
+    src/wubu_vecdot_q3_k.c
+    src/wubu_dims.c           WUBU_DIMS
+    src/wubu_dims_gpu_stub.c  wubu_dims_sync_gpu (no-GPU stub)
+
+Build green with all seven; `quantized_matmul()` is now callable from the generator, which it was not before.
+
+Measured with `IN2_Q8DIRECT=1` (mapping + quantized_matmul), best of four alternating runs:
+
+    default                    2.75 2.83 2.90 3.10   PARITY OK
+    IN2_Q8DIRECT + IN2_Q8MM    2.29 2.40 2.42 2.43   PARITY OK
+
+So the madd-from-mapping path is exact but **~20 % slower end to end**, and the default stays. The head census
+disagreed (125 ms/call with the direct path against 165 ms default) while the end-to-end rate said the opposite, which
+means the census mean per call is not a reliable comparator on a thermally drifting laptop — the min-of-N wall clock is.
+That is now the standard: **compare variants by best-of-N tok/s, never by census means.**
+
+What the link buys, which is the actual result of this step: the madd path, the MoE/MTP matmul entry point and the
+`_vd` kernels are all reachable from the generator target for the first time, so the next head experiment does not
+start from a link failure.

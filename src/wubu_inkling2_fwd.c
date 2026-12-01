@@ -2124,14 +2124,20 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
             const unsigned char *src = wubu_inkling2_map_ptr(ctx, &sh);
             if (src) {
                 const double _q0 = (g_ph_on == 1 && omp_get_thread_num() == 0) ? omp_get_wtime() : 0.0;
-                for (int i = 0; i < nt; ++i)
-                    for (int j = 0; j < n_out; ++j)
-                        Y[(size_t)i * (size_t)n_out + (size_t)j] =
-                            in2_dot_q8_0_f32(src + (size_t)j * (size_t)rb8, X + (size_t)i * n_in, n_in);
-                /* NOT WIRED: quantized_matmul() is the madd path this measurement points at, but it does not link into
-                 * this target -- it needs wubu_vec_dot_{iq4_xs,iq2_xs,q3_k}_q8_k_vd and WUBU_DIMS from modules the
-                 * generator never links. Adding quantized_matmul.c + wubu_vecdot_q4_0.c resolves four symbols and
-                 * uncovers the rest. Linking the *_vd kernel owner is the prerequisite; see INKLING2-BANDWIDTH-LEDGER. */
+                if (getenv("IN2_Q8MM")) {
+                    /* The combination both earlier measurements point at: the madd q8 kernel (32 MAC/instruction)
+                     * fed straight from the mapping, activation quantised once per call inside quantized_matmul --
+                     * no slab malloc, no f32 row. Reuses the module wubu_moe.c:499 and wubu_mtp.c:250 already use;
+                     * linking it required its _vd kernel owners (iq4xs, iq2xs, q3_k, q4_0) and WUBU_DIMS. */
+                    for (int i = 0; i < nt; ++i)
+                        quantized_matmul(X + (size_t)i * n_in, src, 8, n_in, n_out, rb8,
+                                         Y + (size_t)i * n_out);
+                } else {
+                    for (int i = 0; i < nt; ++i)
+                        for (int j = 0; j < n_out; ++j)
+                            Y[(size_t)i * (size_t)n_out + (size_t)j] =
+                                in2_dot_q8_0_f32(src + (size_t)j * (size_t)rb8, X + (size_t)i * n_in, n_in);
+                }
                 if (_q0 > 0.0) {
                     #pragma omp atomic
                     g_ph[3] += omp_get_wtime() - _q0;
