@@ -10,6 +10,13 @@
 #include <dirent.h>
 #include <stddef.h>
 #include <stdlib.h>   /* getenv in the shim below: without this the implicit int declaration conflicts with stdlib.h */
+/* AVX intrinsics for the f16 dot and the f32 dot below. This include used to sit at its first USE (line ~2415), so
+ * compiling with -march=native failed on __m256 at the earlier user: the AVX2/F16C blocks in this file had never been
+ * built by the lane script at all. Types are declared before every user now. */
+#if defined(__x86_64__) || defined(_M_X64)
+#include <immintrin.h>
+#endif
+#include "wubu_vecdot_iq.h"   /* the AVX2 IQ2_S kernel this file can use instead of a private scalar copy */
 #include "wubu_f16_bits.h"   /* the single owner of f16 conversion; no private copy in this file */
 typedef void *HMODULE;
 /* LoadLibraryA and GetModuleHandleA must name the SAME module. GetModuleHandleA used to return dlopen(NULL),
@@ -909,7 +916,20 @@ static float in2_dot_f32_avx2(const float *a, const float *b, int n);   /* one o
  * serial. To locate it without a profiler, accumulate wall time per phase with scope-cleanup so nesting cannot
  * double-count (a matvec inside in2_moe is counted once, under moe). IN2_PHASE=1 prints at exit. */
 static double g_ph[6];
+/* IQ2_S branch split: is the time in the dot or in fetching the bytes? 192 calls/token x 1.7 MB of slab would be
+ * 326 MB/token of pread if the mmap does not serve these slices, which would swamp a 2.47x faster kernel. Printed by
+ * a destructor so it costs one env check per call and nothing per token. */
+static long   g_t22_calls, g_t22_mmap;
+static double g_t22_fetch, g_t22_dot;
+static void __attribute__((destructor)) in2_ty22_report(void)
+{
+    if (getenv("IN2_TY22") && g_t22_calls > 0)
+        fprintf(stderr, "TY22 calls=%ld mmap=%ld fetch_s=%.3f dot_s=%.3f fetch_share=%.1f%%\n",
+                g_t22_calls, g_t22_mmap, g_t22_fetch, g_t22_dot,
+                100.0 * g_t22_fetch / (g_t22_fetch + g_t22_dot > 1e-9 ? g_t22_fetch + g_t22_dot : 1.0));
+}
 static double g_ph_ty[64];
+static long   g_ph_tyn[64];   /* calls per type: without it a type that is called 192 times and one called twice look alike */
 
 /* Attention-core breakdown. The region total said 71% but not WHICH part, and vectorising the dot (the obvious suspect)
  * changed nothing -- so measure the three pieces the head loop actually has. */
@@ -980,7 +1000,10 @@ static void in2_ph_finish(in2_ph_scope *s)
 {
     if (g_ph_on != 1) return;
     if (s->t0 <= 0.0) { if (g_ph_depth > 0) g_ph_depth--; return; }
-    if (--g_ph_depth == 0) g_ph[s->idx] += omp_get_wtime() - s->t0;
+    if (--g_ph_depth == 0) {
+        #pragma omp atomic
+        g_ph[s->idx] += omp_get_wtime() - s->t0;
+    }
 }
 
 
@@ -1020,7 +1043,7 @@ static void in2_ph_dump(void)
             g_eg_try, g_eg_nosym, g_eg_noraw, g_eg_nomap, g_eg_ok);
     fprintf(stderr, "PHASE_GPUQ calls=%lld time=%.3f\n", g_ph_qcalls, g_ph[3]);
     fprintf(stderr, "PHASE_TYPE");
-    for (int i = 0; i < 64; ++i) if (g_ph_ty[i] > 0.005) fprintf(stderr, " ty%d=%.3f", i, g_ph_ty[i]);
+    for (int i = 0; i < 64; ++i) if (g_ph_ty[i] > 0.005 || g_ph_tyn[i] > 0) fprintf(stderr, " ty%d=%.3f/%ld", i, g_ph_ty[i], g_ph_tyn[i]);
     fprintf(stderr, "\n");
 }
 
@@ -1223,7 +1246,12 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                             const int rc42 = ((q2_sig)fn42)((long long)sh.file_offset, src,
                                                             (unsigned long long)rb42 * (unsigned long long)n_out,
                                                             x, n_in, y, n_out);
-                            if (_q0 > 0.0) { g_ph[3] += omp_get_wtime() - _q0; g_ph_qcalls++; }
+                            if (_q0 > 0.0) {
+                                #pragma omp atomic
+                                g_ph[3] += omp_get_wtime() - _q0;
+                                #pragma omp atomic
+                                g_ph_qcalls++;
+                            }
                             if (rc42 == 0) gpu42 = 1;
                             else if (getenv("IN2_Q2_DBG")) fprintf(stderr, "Q2 GPU rc=%d n_in=%d n_out=%d rb=%lld\n",
                                                                   rc42, n_in, n_out, (long long)rb42);
@@ -1296,12 +1324,18 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
         const int64_t bo22 = (elem_off == 0) ? 0 : gguf_raw_size(22, elem_off);
         if (rb22 > 0 && bo22 >= 0) {
             unsigned char *slab22 = (unsigned char *)malloc((size_t)rb22 * (size_t)n_out);
+            const double _t22a = omp_get_wtime();
             if (slab22) {
                 wubu_in2_tensor_t sh = *t;
                 sh.file_offset = t->file_offset + bo22;
                 const unsigned char *msrc = wubu_inkling2_map_ptr(ctx, &sh);
                 if (msrc || wubu_inkling2_read(ctx, &sh, slab22, rb22 * n_out) == WUBU_INKLING2_OK) {
                     const unsigned char *src = msrc ? msrc : slab22;
+                    const double _t22b = omp_get_wtime();
+                    #pragma omp atomic
+                    g_t22_calls++; if (msrc) g_t22_mmap++;
+                    #pragma omp atomic
+                    g_t22_fetch += _t22b - _t22a;
                     if (getenv("IN2_IQ2SCHECK")) {
                         static int done22;
                         if (!done22) {
@@ -1336,14 +1370,53 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                             const int rc22 = ((q2s_sig)fn22)((long long)sh.file_offset, src,
                                                              (unsigned long long)rb22 * (unsigned long long)n_out,
                                                              x, n_in, y, n_out);
-                            if (_q0 > 0.0) { g_ph[3] += omp_get_wtime() - _q0; g_ph_qcalls++; }
+                            if (_q0 > 0.0) {
+                                #pragma omp atomic
+                                g_ph[3] += omp_get_wtime() - _q0;
+                                #pragma omp atomic
+                                g_ph_qcalls++;
+                            }
                             if (rc22 == 0) { free(slab22); return WUBU_INKLING2_OK; }
                             else if (getenv("IN2_Q2S_DBG")) fprintf(stderr, "Q2S rc=%d n_in=%d n_out=%d\n", rc22, n_in, n_out);
                         } else if (getenv("IN2_Q2S_DBG")) {
                             fprintf(stderr, "Q2S sym missing\n");
                         }
                     }
+                    /* Q8_K path for IQ2_S. The tree already owned an AVX2 kernel for this exact format
+                     * (wubu_vec_dot_iq2_s_q8_k in wubu_vecdot_iq.c, used by the quantized_matmul dispatch) while this
+                     * branch reimplemented the arithmetic scalar-wise and never reached it. Measured before wiring
+                     * (tools/bench_dot_iq2s.c, 8192 rows x 20 reps, n=2304):
+                     *     scalar in2_dot_iq2s_f32   8.02 GMAC/s  2568 MB/s of weights
+                     *     avx2   vec_dot_iq2_s_q8_k 19.84 GMAC/s 6354 MB/s   -> 2.47x
+                     * The cost is an activation quantised to Q8_K once per matvec instead of exact f32; the same trade
+                     * this file already makes for IQ2_XS (dot_row_iq2_xs_q8) and for every K-quant on the CPU lane.
+                     * IN2_Q8IQ2S=1 opts in; the exact scalar path is the default. */
+                    /* DEFAULT OFF (opt-in). Measured with AVX2 actually compiled: 3.01 tok/s with this path, 3.00 without --
+                     * neutral inside the run-to-run spread, because IQ2_S is 5 of 24 layers. A path that costs activation
+                     * precision and buys no measured speed is opt-in, not default. IN2_Q8IQ2S=1 enables it. */
+                    if (getenv("IN2_Q8IQ2S") != NULL && (n_in % 256) == 0) {
+                        const int nblk22 = (int) (n_in / 256);
+                        block_q8_K *q822 = (block_q8_K *) malloc(sizeof(block_q8_K) * (size_t) nblk22);
+                        if (q822) {
+                            quantize_row_q8_K(x, q822, n_in);
+                            const long macs22 = (long) n_out * (long) (n_in > 0 ? n_in : 1);
+                            const int par22 = !omp_in_parallel() && macs22 >= in2_gemv_min_macs();
+                            #pragma omp parallel for schedule(static) if(par22)
+                            for (int o = 0; o < n_out; ++o) {
+                                float v = 0.0f;
+                                wubu_vec_dot_iq2_s_q8_k(n_in, &v, src + (size_t) o * (size_t) rb22, q822);
+                                y[o] = v;
+                            }
+                            #pragma omp atomic
+                            g_t22_dot += omp_get_wtime() - _t22b;
+                            free(q822);
+                            free(slab22);
+                            return WUBU_INKLING2_OK;
+                        }
+                    }
                     in2_gemv_rows(1, n_in, n_out, rb22, src, x, y, in2_dot_iq2s_f32);
+                    #pragma omp atomic
+                    g_t22_dot += omp_get_wtime() - _t22b;
                     free(slab22);
                     return WUBU_INKLING2_OK;
                 }
@@ -1490,7 +1563,12 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                 const int erc = ((esig_t)efn)(esh.file_offset, esrc,
                                               (unsigned long long)erb * (unsigned long long)n_out,
                                               x, n_in, y, n_out);
-                if (_e0 > 0.0) { g_ph[3] += omp_get_wtime() - _e0; g_ph_qcalls++; }
+                if (_e0 > 0.0) {
+                    #pragma omp atomic
+                    g_ph[3] += omp_get_wtime() - _e0;
+                    #pragma omp atomic
+                    g_ph_qcalls++;
+                }
                 if (erc == 0) return WUBU_INKLING2_OK;
             }
         }
@@ -1523,7 +1601,12 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                         const int qrc = ((qsig_t)qfn23)((long long)t->file_offset, src,
                                                         (unsigned long long)rb23 * (unsigned long long)n_out,
                                                         x, n_in, y, n_out);
-                        if (_q0 > 0.0) { g_ph[3] += omp_get_wtime() - _q0; g_ph_qcalls++; }
+                        if (_q0 > 0.0) {
+                            #pragma omp atomic
+                            g_ph[3] += omp_get_wtime() - _q0;
+                            #pragma omp atomic
+                            g_ph_qcalls++;
+                        }
                         if (qrc == 0) return WUBU_INKLING2_OK;
                     }
                     in2_gemv_rows(1, n_in, n_out, rb23, src, x, y, in2_dot_iq4_xs_f32);
@@ -1899,7 +1982,12 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                     const int qrc = ((qsig_t)fn)((long long)t->file_offset, msrc,
                                                  (unsigned long long)rb_q * (unsigned long long)n_out,
                                                  X, n_in, Y, n_out);
-                    if (_q0 > 0.0) { g_ph[3] += omp_get_wtime() - _q0; g_ph_qcalls++; }
+                    if (_q0 > 0.0) {
+                        #pragma omp atomic
+                        g_ph[3] += omp_get_wtime() - _q0;
+                        #pragma omp atomic
+                        g_ph_qcalls++;
+                    }
                     if (qrc == 0) return WUBU_INKLING2_OK;
                 }
             }
@@ -1950,7 +2038,12 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                                 if (getenv("IN2_Q8NT_DBG")) fprintf(stderr, "Q8NT rc=%d nn=%d n_in=%d n_out=%d\n", rc, nn, n_in, n_out);
                             }
                         }
-                        if (_q0 > 0.0 && all) { g_ph[3] += omp_get_wtime() - _q0; g_ph_qcalls++; }
+                        if (_q0 > 0.0 && all) {
+                            #pragma omp atomic
+                            g_ph[3] += omp_get_wtime() - _q0;
+                            #pragma omp atomic
+                            g_ph_qcalls++;
+                        }
                         if (all) { free(slab8); return WUBU_INKLING2_OK; }
                     }
                     for (int i = 0; i < nt; ++i)
@@ -2014,7 +2107,12 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                                 if (getenv("IN2_Q4K_DBG")) fprintf(stderr, "Q4K rc=%d n_in=%d n_out=%d\n", rc, n_in, n_out);
                             }
                         }
-                        if (_q0 > 0.0 && all) { g_ph[3] += omp_get_wtime() - _q0; g_ph_qcalls++; }
+                        if (_q0 > 0.0 && all) {
+                            #pragma omp atomic
+                            g_ph[3] += omp_get_wtime() - _q0;
+                            #pragma omp atomic
+                            g_ph_qcalls++;
+                        }
                         if (all) { free(slab12); return WUBU_INKLING2_OK; }
                     }
                     in2_gemv_rows(nt, n_in, n_out, rb12, src, X, Y, in2_dot_q4k_f32);
@@ -2052,7 +2150,12 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                         if (getenv("IN2_Q5K_DBG")) fprintf(stderr, "Q5K rc=%d n_in=%d n_out=%d\n", rc, n_in, n_out);
                     }
                 }
-                if (_q0 > 0.0 && all) { g_ph[3] += omp_get_wtime() - _q0; g_ph_qcalls++; }
+                if (_q0 > 0.0 && all) {
+                    #pragma omp atomic
+                    g_ph[3] += omp_get_wtime() - _q0;
+                    #pragma omp atomic
+                    g_ph_qcalls++;
+                }
                 if (all) return WUBU_INKLING2_OK;
             }
         }
@@ -2145,7 +2248,12 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                                 if (getenv("IN2_Q6NT_DBG")) fprintf(stderr, "Q6NT rc=%d nn=%d n_in=%d n_out=%d\n", rc, nn, n_in, n_out);
                             }
                         }
-                        if (_q0 > 0.0 && all) { g_ph[3] += omp_get_wtime() - _q0; g_ph_qcalls++; }
+                        if (_q0 > 0.0 && all) {
+                            #pragma omp atomic
+                            g_ph[3] += omp_get_wtime() - _q0;
+                            #pragma omp atomic
+                            g_ph_qcalls++;
+                        }
                         if (all) { free(slab14); return WUBU_INKLING2_OK; }
                     }
                     in2_gemv_rows(nt, n_in, n_out, rb14, src, X, Y, in2_dot_q6k_f32);
@@ -2357,11 +2465,16 @@ int in2_matvec_nt(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
         fprintf(stderr, "NESTCHK in2_threads=%d omp_in_parallel=%d omp_max=%d n_out=%d\n",
                 in2_threads(), omp_in_parallel(), omp_get_max_threads(), n_out); } }
     const double _t0 = in2_now();
-    const double _tw0 = (g_ph_on == 1 && omp_get_thread_num() == 0) ? omp_get_wtime() : 0.0;
+    /* Every thread, not thread 0: the expert loop runs in parallel, so a thread-0-only timer reported one eighth of
+     * the per-type cost and made a 192-call type look cheap. */
+    const double _tw0 = (g_ph_on == 1) ? omp_get_wtime() : 0.0;
     const int rc = in2_matvec_nt_impl(ctx, t, X, nt, n_in, n_out, Y);
     if (_tw0 > 0.0) {
         const int ty = (t && t->info && t->info->ggml_type >= 0 && t->info->ggml_type < 64) ? (int)t->info->ggml_type : 63;
+        #pragma omp atomic
         g_ph_ty[ty] += omp_get_wtime() - _tw0;
+        #pragma omp atomic
+        g_ph_tyn[ty]++;
     }
     /* At the dispatcher, so EVERY lane is covered: borrow, kernel, GPU and float fallback. MVNAN only saw the
      * fallback and DQNAN only saw materialised buffers, which is how a NaN in wrel survived both. */
@@ -2384,7 +2497,6 @@ int in2_matvec_nt(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
 
 
 #if defined(__x86_64__) || defined(_M_X64)
-#include <immintrin.h>
 __attribute__((target("avx2,fma")))
 static float in2_dot_f32_avx2(const float *a, const float *b, int n)
 {
@@ -3554,7 +3666,12 @@ int in2_matvec_quant_nt(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_
                                     (long long)t->file_offset, src,
                                     (unsigned long long)rb * (unsigned long long)n_out,
                                     ap[0], (int)(ablk * (size_t)nab), nn, n_in, op[0], n_out);
-                                if (_q0 > 0.0) { g_ph[3] += omp_get_wtime() - _q0; g_ph_qcalls++; }
+                                if (_q0 > 0.0) {
+                                    #pragma omp atomic
+                                    g_ph[3] += omp_get_wtime() - _q0;
+                                    #pragma omp atomic
+                                    g_ph_qcalls++;
+                                }
                                 if (rc42 == 0) gpu_took = 1;
                                 else if (getenv("IN2_Q2Q8_DBG")) fprintf(stderr, "Q2Q8 nt rc=%d ty=%d n_in=%d\n", rc42, ty, n_in);
                             }
