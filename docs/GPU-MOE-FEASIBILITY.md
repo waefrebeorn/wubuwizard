@@ -54,6 +54,35 @@ resident weight set, a small active slice per token, and a bandwidth-bound acces
   no sm_120 target, so this is forward-compatible PTX that the driver JITs — which is the working
   configuration for the RTX 5050 here, not a workaround to be replaced later.
 
+## The lane is dimensionally wrong for this model — do not wire it as-is
+
+Reading `wubu_model_gpu.cu::wubu_model_gpu_moe_experts` against `gpu_moe_kernel.cu`:
+
+| quantity | kernel assumes | this model |
+|---|---|---|
+| expert intermediate width | `#define D_FF 512` (`DEF_D_FF` in wubu_moe.h) | **1152** |
+| d_model | `#define D_MODEL 2048` in the kernel TU | **2304** |
+| threads per block | `<<<1, D_FF>>>` = 512 | would be **1152 > the 1024 limit** |
+
+The caller computes per-expert byte counts as `gguf_raw_size(type, D_MODEL * D_FF)` using its own
+macros while the kernel consumes them with its own. For this model the caller would ask the kernel
+to process 512-wide experts that are really 1152-wide, so the kernel reads ~44 % of each matrix and
+the result is silent garbage — no error, no NaN necessarily, just wrong numbers. And at the real
+width the launch would exceed 1024 threads per block and fail outright.
+
+This is the same failure class as the 6x16 kernel that looked 15 % faster while writing columns
+8-15 nowhere, one order of magnitude worse: there, a gate caught it before a timing was believed.
+Here there is no gate at all, and the module is labelled "unreachable" rather than "wrong", which is
+exactly how it would get wired by someone reading the vtable and believing it.
+
+So the sequence changes: **parameterise before measuring.**
+
+1. Make `moe_expert_kernel` take `d_ff`/`d_model` as arguments (or template them), and tile the
+   reduction across blocks instead of one block on one SM — a single block cannot use 8 GB of
+   bandwidth no matter how wide the model.
+2. Then measure GPU MoE alone against the CPU's 86 ms/token with the real 0.422 GiB active slice.
+3. Then a logits parity gate against the CPU path, then backend selection behind a switch.
+
 ## What is actually missing
 
 1. **The build lane never compiles the `.cu` files** for the CPU runner (`gen_fast` links only the
