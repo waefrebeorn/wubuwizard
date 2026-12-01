@@ -4168,6 +4168,17 @@ static int in2_matvec_quant_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, i
 int in2_matvec_quant_nt(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
                         const float *X, int nt, int n_out, int n_in, float *Y)
 {
+    /* The expert tensors come through HERE, not through the two instrumented entries, which is why TYSEEN has never
+     * printed a ty19 line and why the MoE ledger could not reconcile 152 ty19 calls against the bench's 8-expert
+     * group shape. One print, once, of the shape decode actually issues. */
+    if (t && t->info && getenv("IN2_TY19SHAPE")) {
+        static int said[256];
+        const int ty0 = (int) t->info->ggml_type;
+        if (ty0 >= 0 && ty0 < 256 && !said[ty0]) { said[ty0] = 1;
+            fprintf(stderr, "TYSHAPE ty=%d name=%s nt=%d n_out=%d n_in=%d elem_off=%lld rowbytes=%lld in_par=%d thr=%d\n",
+                    ty0, t->info->name ? t->info->name : "?", nt, n_out, n_in, (long long) elem_off,
+                    (long long) gguf_raw_size(ty0, n_in), omp_in_parallel(), omp_get_thread_num()); }
+    }
     if (g_ph_on != 1) return in2_matvec_quant_nt_impl(ctx, t, elem_off, X, nt, n_out, n_in, Y);
     const double t0 = omp_get_wtime();
     const int rc = in2_matvec_quant_nt_impl(ctx, t, elem_off, X, nt, n_out, n_in, Y);
@@ -4752,7 +4763,11 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                 free((void *) srcs); free(scr); free(gy);
             }
         }
-        if (!getenv("IN2_STAGE") && got > 1 && wubu_in2_threads() > 1) {
+        /* IN2_MOE_SERIAL selects the other arrangement for the same arithmetic: experts one at a time, each with its
+         * rows split across the pool (in2_matvec_quant_mt), instead of one expert per thread. tools/moe_bench measures
+         * the row-split form at 0.211 ms/expert against 0.84 ms/expert for the per-thread form, so this is the A/B
+         * that says whether the engine pays for the arrangement it uses. */
+        if (!getenv("IN2_STAGE") && !getenv("IN2_MOE_SERIAL") && got > 1 && wubu_in2_threads() > 1) {
             const double _rg0 = in2_now();
             int bad = 0;
             /* ---- plan step 3: batch the down-projection across the layer's experts ---------------------------
@@ -4792,15 +4807,21 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
 in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\n", il);
                 if (in2_matvec_quant(ctx, &L->gate_up, (int64_t)e * 2 * DFF * d,
                                      x + (size_t)t * d, 2 * DFF, d, gk) != WUBU_INKLING2_OK) { bad = 1; continue; }
-                in2_tk_gu += in2_now() - _kt; _kt = in2_now();
+                { const double _d1 = in2_now() - _kt; _kt = in2_now();
+                  #pragma omp atomic
+                  in2_tk_gu += _d1; }
                 for (int i = 0; i < 2 * DFF; ++i) gk[i] *= gsc;
                 in2_expert_act(gk, gk + DFF, DFF, ak);
-                in2_tk_act += in2_now() - _kt; _kt = in2_now();
+                { const double _d2 = in2_now() - _kt; _kt = in2_now();
+                  #pragma omp atomic
+                  in2_tk_act += _d2; }
                 if (!q2b &&
                     in2_matvec_quant(ctx, &L->down, (int64_t)e * d * DFF, ak, d, DFF, ok) != WUBU_INKLING2_OK) {
                     bad = 1; continue;
                 }
-                in2_tk_dn += in2_now() - _kt;
+                { const double _d3 = in2_now() - _kt;
+                  #pragma omp atomic
+                  in2_tk_dn += _d3; }
             }
             in2_tk_region += in2_now() - _rg0;
             if (q2b) {

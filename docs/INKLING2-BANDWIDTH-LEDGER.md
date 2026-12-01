@@ -610,3 +610,62 @@ shape, not a kernel.
 
 Also still unexplained: 152 ty19 calls is not a multiple of 12 layers or 36 visits, so something about the loop's
 layer participation (which of layers 6-17 run MoE, and in which passes) is not what the doc assumes.
+
+## The expert call shape: per-expert, nt=1, inside a parallel region (2026-12-01, later the same day)
+
+The open question above was "instrument it: print n_out, n_in, elem_off and bytes per ty19 call once". Done, with
+`IN2_TY19SHAPE=1` on the batched-offset entry (`in2_matvec_quant_nt`), which is the entry the experts actually use --
+neither `in2_matvec_nt_impl` nor `in2_matvec_quant_impl` ever sees a ty19 call, which is why `TYSEEN` has never
+printed one and why the call-count arithmetic in the section above could not close.
+
+    TYSHAPE ty=19 name=blk.0.ffn_gate_up_exps.weight nt=1 n_out=2304 n_in=2304 elem_off=31850496 rowbytes=450 in_par=1 thr=5
+    TYSHAPE ty=42 name=blk.0.ffn_down_exps.weight     nt=1 n_out=2304 n_in=1152 elem_off=31850496 rowbytes=324 in_par=1 thr=6
+    TYSHAPE ty=16 name=blk.5.ffn_gate_up_exps.weight nt=1 n_out=2304 n_in=2304 elem_off=69009408 rowbytes=594 in_par=1 thr=0
+    TYSHAPE ty=17 name=blk.9.ffn_gate_up_exps.weight nt=1 n_out=2304 n_in=2304 elem_off=0         rowbytes=666 in_par=1 thr=0
+    TYSHAPE ty=22 name=blk.16.ffn_gate_up_exps.weight nt=1 n_out=2304 n_in=2304 elem_off=37158912 rowbytes=738 in_par=1 thr=0
+
+So: **one call per expert**, `n_out = 2304 = 2*d_ff_expert` rows, `nt = 1`, issued from **inside** the expert parallel
+region (in_par=1, different thread numbers per call). The bench's `MOE_EXP=1` case is the one that models this shape;
+the 8-expert group figure is a different arrangement (all 8 threads on one expert's rows).
+
+With that, the call counts close: 208 expert calls/token (96 gate_up + 96 down + shared), matching
+`PHASE_EXPTYPE` totals (`ty16 285, ty17 269, ty19 152, ty22 130, ty40 258, ty42 578` over 8 tokens).
+
+### Where the MoE time actually is, measured as wall
+
+`TOKENWALL` reports the expert region's wall time next to its cpu-span, which is the only way to tell a slow kernel
+from a fast one on 8 threads:
+
+    TOKENWALL route=0.017 zero=0.000 region=0.536 accum=0.001 | (cpu-spans: gu=2.965 act=0.067 down=1.078)
+
+    region wall   0.536 s / 8 tokens = 67 ms/token
+    cpu-span      4.111 s / 8 tokens = 514 ms/token   -> 7.7x concurrency on 8 threads (96 % efficient)
+    gate_up       2.965 s cpu = 371 ms cpu/token = 46 ms wall/token   (23 % of a 197 ms token)
+    down          1.078 s cpu = 135 ms cpu/token = 17 ms wall/token
+    activation    0.067 s cpu =   8 ms cpu/token =  1 ms wall
+
+and `MOEPHASE` puts the whole `in2_moe` call at 84.9 ms/token, so the expert matvecs (67) are 79 % of the MoE call and
+34 % of the token. The earlier "moe is 66 % of the forward" figure is not the expert matvecs.
+
+### The remaining gap is 2.3x, not 10-30x
+
+`tools/moe_bench` on layer 6, the same weights: **1.66 ms for the 8-expert gate_up group** at 8 threads. The engine
+runs 96 gate_up expert calls per token, 12 groups, in 46 ms wall = **3.8 ms per 8-expert group**. Same bytes, same
+machine, same kernel family -- 2.3x apart.
+
+The difference in arrangement is the whole story: the bench gives 8 threads **one expert's contiguous rows, split 8
+ways**; the engine gives 8 threads **8 different experts, one each**, so each core streams its own 1 MB region from a
+different address. That is the arrangement `MOE_EXP=1` measures at 0.211 ms per expert, and 8 x 0.211 = 1.69 ms --
+i.e. the group cost in situ should be ~1.7 ms and is 3.8 ms.
+
+Next step, one change and one number: run the expert loop in the **row-split** lane (`in2_matvec_quant_mt`, already
+threaded, already used by the non-parallel expert lane 4) instead of per-expert calls from inside a parallel region,
+and compare `MOEPHASE moe-call` ms/token. Both arrangements compute identical per-expert rows; only the partition
+differs. Success is gate_up wall/token falling from 46 ms toward 20 ms, with the oracle at 15/15.
+
+### Instrument bug fixed on the way
+
+`in2_tk_gu/act/dn` were accumulated with `+=` **inside** `#pragma omp parallel for` with no atomic, so `MOESPLIT` and
+`TOKENSPLIT` were a data race whose total depended on how the increments interleaved. They are `omp atomic` now. Both
+the racy and the fixed versions agree at ~4.1 s cpu per 8 tokens, which is a relief rather than a result: the numbers
+in the old sections that were read off `gu` were noise-tolerant but not wrong to within 5 %.
