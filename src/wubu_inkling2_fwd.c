@@ -1195,7 +1195,15 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
     if (n_in <= 0 || n_out <= 0) return WUBU_INKLING2_ERR_IO;
     in2_stage_note(t, n_out, n_in);
     if (in2_try_f16(t, elem_off, x, n_out, n_in, y)) return WUBU_INKLING2_OK;
-    float *row = (float *)malloc((size_t)n_in * sizeof(float));
+    /* Bounded stack buffer instead of a heap one. The scene: this function has a dozen early-success returns
+     * (`if (erc == 0) return OK;` and friends) scattered after this allocation, and every one of them that skipped
+     * free(row) leaked it. Measured with a live-bytes-per-call-site interposer: 420 MB in 67 372 blocks over 100
+     * tokens, ~4.2 MB/token, 6.2 KB a call -- the shape of this row and nothing else. n_in is the model's hidden
+     * width (1152 or 2304 here), so an 8192-float buffer covers it and the heap path stays as a fallback for a
+     * larger model. Fixing the twelve returns individually would leave the thirteenth to leak; removing the
+     * allocation removes every path at once. */
+    float row_stack[8192];
+    float *row = (n_in <= 8192) ? row_stack : (float *)malloc((size_t)n_in * sizeof(float));
     if (!row) return WUBU_INKLING2_ERR_IO;
     /* Q2_0 (`down` experts) never becomes floats. dot_row_q2_0 unpacks the 2-bit fields straight into an AVX2
      * multiply-accumulate: measured 12.64x against dequantise-then-dot on a 2304-element row, worst relative
@@ -1564,7 +1572,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                             fprintf(stderr, "I1CHECK %-32s n_in=%d n_out=%d off=%lld fused=%g ref=%g d=%g\n",
                                     t->info->name ? t->info->name : "?", n_in, n_out, (long long)elem_off,
                                     (double)y[0], ref, (double)y[0] - ref);
-                            free(row);
+                            if (row != row_stack) free(row);
                         }
                     }
                     free(slab);
@@ -1622,7 +1630,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                     #pragma omp atomic
                     g_ph_qcalls++;
                 }
-                if (erc == 0) return WUBU_INKLING2_OK;
+                if (erc == 0) return WUBU_INKLING2_OK;   /* row may be row_stack: never freed here */
             }
         }
     }
@@ -1914,7 +1922,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
         } else if (in2_dequant_slice(ctx, t, elem_off + (int64_t)o * n_in, n_in, row) != WUBU_INKLING2_OK) {
             free(actq);
             free(rawrow);
-            free(row);
+            if (row != row_stack) free(row);
             return WUBU_INKLING2_ERR_IO;
         }
         /* One dot owner. The row is already f32 (the f16 block scales are decoded with integer bit work in
@@ -1930,7 +1938,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
     free(bulk);
     free(actq);
     free(rawrow);
-    free(row);
+    if (row != row_stack) free(row);
     /* Covers EVERY branch. Q2CHECK sits on the row-kernel branch alone, so if the experts reach
      * in2_dequant_slice instead, that check is silent by absence rather than by measurement -- the same trap as
      * GYNAN sitting inside an if (okall) that never ran. This scan runs whichever path produced y. */
@@ -3306,7 +3314,11 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
     /* One slice per thread: the head loop is parallel now (heads write disjoint attn_out slices), so the logits/alpha
      * workspaces can no longer be shared. Capacity is unchanged -- only multiplied by the thread count. */
     const int nthreads_attn = omp_get_max_threads();
-    const size_t key_cap = ((size_t)n_tok + (size_t)pos0 + 1u);
+    /* Sized by the WINDOW, not by the position. The key loop reads at most EXT keys (j0 clamps to gp+1-EXT), so
+     * allocating n_tok + pos0 + 1 grew this scratch linearly with context and re-touched a bigger block every token.
+     * Freed each visit, but glibc keeps the arena: measured 4.5 MB/token of RssAnon growth, dozens of 64 MB arena
+     * chunks, heading for OOM a few thousand tokens in. The window is the real bound. */
+    const size_t key_cap = ((size_t)(EXT > 0 ? EXT : (n_tok + pos0 + 1)) + (size_t)n_tok + 1u);
     float *lg_all, *al_all;   /* aliases so the parallel body can shadow 'logits'/'alpha' with its own slice */
     float *alpha = (float *)calloc(key_cap * (size_t)nthreads_attn, sizeof(float));
     float *logits = (float *)calloc(key_cap * (size_t)nthreads_attn, sizeof(float));
