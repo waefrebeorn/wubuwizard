@@ -4966,3 +4966,24 @@ consecutive runs are byte-identical.
 It is a regression gate, not an oracle, and it now locks in agreement with the float64 reference instead of the defect.
 
 This also settles the two retracted sections above: neither decode nor the block bank was ever involved.
+
+## The "expected greedy loop" was not expected — it was this bug (2026-12-01)
+
+Earlier in this document, and in the header of `tools/oracle_gate.sh`, the repetition loop was written off as what a
+2-bit quant does on a bare-id prompt:
+
+    before:  The capital of Kazakhstan is Astana Kazakhstan Astana Kazakhstan Astana Kazakhstan Astana Kazakhstan
+    after :  The capital of Kazakhstan is Kazakhstan, Astana, is a city of contrasts. It is a city of gleaming skyscra...
+
+Same file, same prompt, same greedy argmax, same 2-bit weights. The loop was passes 2 and 3 running without messages —
+a broken engine producing a plausible-looking failure that had been rationalised as a property of the quantisation and
+written into the gate's own comments as expected behaviour.
+
+Sampling with `IN2_TEMP=0.8 IN2_TOP_K=40` now answers "Poland is Warsaw." — a different, coherent answer, which is what
+a sampled model of this size does; before the fix it produced the same loop under every seed, because the loop was in
+the arithmetic rather than in the sampling.
+
+**The lesson worth keeping:** an explanation that makes a defect sound like a property of the model is the most
+expensive kind, because it closes the investigation. "It's the 2-bit quant" survived in this repo for the entire
+session and was false. The float64 oracle disagreed at one position the whole time, and that single disagreement was
+the thread that unravelled it.
