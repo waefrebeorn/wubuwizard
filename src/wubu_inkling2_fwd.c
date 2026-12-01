@@ -440,6 +440,9 @@ double in2_arq_sec, in2_mixfn_sec, in2_tail_sec; long in2_arq_calls;
 double in2_alloc_sec;
 double in2_full_sec, in2_slide_sec;
 double in2_phase[8];   /* mix, q, kv, rel/sink, attn, gate/wo, resconv, mlp+moe */
+/* The q phase split, because the phase total alone cannot say whether to attack the matvec or the work
+ * around it. Three parts: the input norm(s), the projection itself, and the per-head scale+clip. */
+static double g_q_norm, g_q_mm, g_q_clip;
 static clock_t _tk;    /* file scope so the phase macro works in every layer body */
 
 /* High-resolution clock. clock() on Windows/MSYS resolves at ~15.6 ms, so every region shorter than that reads as
@@ -1251,6 +1254,7 @@ static void in2_ph_dump(void)
         fprintf(stderr, "PHASE8");
         for (int i = 0; i < 8; i++) { s8 += in2_phase[i]; fprintf(stderr, " %s=%.3f", nm[i], in2_phase[i]); }
         fprintf(stderr, "   (sum %.3f s)\n", s8);
+        fprintf(stderr, "QSPLIT norm=%.3f mm=%.3f clip=%.3f\n", g_q_norm, g_q_mm, g_q_clip);
     }
     fprintf(stderr, "PHASE_EXPTYPE");
     for (int i = 0; i < 256; ++i) if (g_ph_exty[i] > 0.005 || g_ph_extyn[i] > 0) fprintf(stderr, " ty%d=%.3f/%ld", i, g_ph_exty[i], g_ph_extyn[i]);
@@ -3330,6 +3334,7 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
     }
 
     TKPH(0);
+    const double _qn0 = in2_now();
     /* 1. attn_norm applied to the mixed state. In passes after the first, q/k/v each get their own
      *    message-gated input and the same norm is applied to all three (the reference uses one
      *    input_layernorm for sliding layers, unlike the full layers' three). */
@@ -3380,6 +3385,7 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
         }
     }
 
+    if (omp_get_thread_num() == 0) g_q_norm += in2_now() - _qn0;
     /* 2. q: project, scale+clip per head. */
     const int qdim = NH * HD, kdim = NKV * HD;
     if (il == cfg->loop_core_start && getenv("IN2_DUMP_MSG2")) {
@@ -3440,9 +3446,11 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
     if (!q) { if (DBG) fprintf(stderr, "[L%d] q alloc failed\n", il);
         free(an); free(xn); free(qcl); free(q); return WUBU_INKLING2_ERR_IO; }
     in2_region_tick(2); if (DBG) fprintf(stderr, "[L%d] step2 ok (qcl=%p)\n", il, (void*)qcl);
+    const double _qm0 = in2_now();
     if (in2_matvec_nt(ctx, &L->wq, xn, n_tok, d, qdim, q) != WUBU_INKLING2_OK) {
         free(an); free(xn); free(qcl); free(q); return WUBU_INKLING2_ERR_IO;
     }
+    if (omp_get_thread_num() == 0) g_q_mm += in2_now() - _qm0;
     /* Before the scale+clip, on request. The reference records its q seam at some point around here and the
      * post-clip dump cannot say WHICH: the two candidate vectors have similar norms (32.61 vs 32.62), so a
      * mismatch of 1.6% looks identical to a mispaired seam. Writing both lets the seam be validated instead of
@@ -3451,8 +3459,10 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
         FILE *pf = fopen(getenv("IN2_DUMP_Q_PRE"), "wb");
         if (pf) { fwrite(q, sizeof(float), (size_t)n_tok * qdim, pf); fclose(pf); }
     }
+    const double _qc0 = in2_now();
     for (int t = 0; t < n_tok; ++t)
         in2_l2_clip(q + (size_t)t * qdim, qcl, NH, HD, 22.6274166f);
+    if (omp_get_thread_num() == 0) g_q_clip += in2_now() - _qc0;
     /* The layer used to be hardcoded to 1, which made the q seam unmeasurable at the one layer that matters:
      * layer 0 is where the layer-wise comparison says the 1% gap is born. IN2_DUMP_QLAYER picks it; the
      * default stays 1 so every recorded run keeps meaning what it meant. */

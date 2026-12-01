@@ -835,3 +835,27 @@ shipping modes, and the sixth time on this line that the number was right and th
 Reverted; oracle 15/15, 3.59 tok/s. The next step is to instrument *inside* the `q` phase rather than around
 it: split TKPH(0)->TKPH(1) into matvec, rope, norm and layout, because that split is what would say whether
 either phase is worth touching at all.
+
+### The q phase, split: half matvec, half input preparation
+
+Instrumented inside the phase, between TKPH(0) and TKPH(1) -- the input norm block, the projection, and the
+per-head clip -- printed as `QSPLIT`:
+
+    q = 0.346 s      QSPLIT norm=0.167   mm=0.178   clip=0.001
+
+The parts sum to the phase total exactly, so the split is complete and there is no fourth thing hiding in it.
+Per token: **22.3 ms in the matvec and 20.9 ms in the input-preparation block**, of whose `in2_rmsnorm` over
+2304 floats is a microsecond, and the rest is the message-gated input construction (passes 2 and 3 give q/k/v
+their own gated input and re-norm each).
+
+This also corrects the previous section, which said "the q phase is not the matvec". It is half the matvec --
+I had inferred the opposite from the fact that forcing the matvec through a 6x-faster wrapper made the phase
+worse, which proves that *the wrapper's overhead exceeded its saving*, not that the matvec was cheap. The
+matvec is 51 % of the phase and runs at 2.78 ms per visit (2.5 GMAC/s) through `in2_matvec_nt_impl`, against
+`proj_bench`'s 4.56 ms for the same shape through `in2_matvec_quant_nt` and 0.73 ms through the threading
+wrapper. So `nt_impl` is 1.6x faster than `quant_nt` and still 3.8x slower than the wrapper, which leaves the
+wrapper's per-call fork/join -- paid 72 times a token -- as the thing that ate the win.
+
+Two facts to carry forward, both measured rather than inferred: the matvec has 3.8x of headroom if its cost
+can be had without per-call thread creation, and the input-preparation block is an equal-sized target that
+nobody has looked at.
