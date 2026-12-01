@@ -170,7 +170,17 @@ int wubu_in2_threads(void)
         n = e ? atoi(e) : 1;
 #endif
         if (n < 1) n = 1;
-        if (n > 8) n = 8;
+        /* Cap at the number of PHYSICAL cores, not at a literal 8. The 8 was written when this
+         * box was believed to have eight of them; it has sixteen (8 P + HT siblings, 8 E), so the
+         * cap was hiding eight cores from every request that asked for more. The default above
+         * still chooses 8 because that is what was measured; this only stops an explicit
+         * IN2_THREADS from being silently clamped to a stale topology. */
+        {
+            int cores[64];
+            const int phys = wubu_affinity_core_list(cores, (int)(sizeof cores / sizeof cores[0]));
+            if (phys > 0 && n > phys) n = phys;
+            else if (phys <= 0 && n > 8) n = 8;   /* no topology available: keep the old ceiling */
+        }
         /* Eight threads the runtime places freely are not eight performance cores: measured
          * 3.01-3.26 -> 3.62-3.64 tok/s and moe 0.89-0.99 -> 0.69 s from binding them to one CPU
          * per physical core. Done here because this is the first place the count is known, and

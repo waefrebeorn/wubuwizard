@@ -296,6 +296,36 @@ context 1024 -- so **experts and KV cannot both live in VRAM for any context wor
 model advertises a 1M-token context. The design consequence: experts resident, attention and KV
 host-side. Attention reads KV, MoE reads weights; only the MoE side needs the card.
 
+## Correction: the "1.13x parallel efficiency" was not a measurement
+
+An earlier revision of this document said the MoE section ran at 1.13x parallel efficiency with eight
+threads, on the strength of 106 ms of CPU time against 94 ms of wall time. That comparison was
+between two differently-scoped WALL timers (PHASE moe and PHASE8 mlp_moe), not CPU against wall, and
+the number meant nothing. Measured properly, by running the same decode at different thread counts:
+
+| threads | MoE wall, 8 tokens | token rate |
+|---|---|---|
+| 1 | 3.698 s | 0.84 tok/s |
+| 2 | 2.059 s | 1.44 tok/s |
+| 4 | 1.194 s | 2.35 tok/s |
+| **8** | **0.867 s** | **2.95 tok/s** |
+
+That is **4.27x on eight threads** -- the path is parallel, not serial. Total expert work accumulates
+4.079 s of CPU time inside 0.852 s of wall, about 4.8x.
+
+What the same exercise did find: the thread ceiling was a literal `if (n > 8) n = 8`, written when
+this box was believed to have eight physical cores. It has sixteen (8 P + HT siblings, 8 E), so an
+explicit request for more was silently clamped. The ceiling is now the physical core count from the
+affinity layer -- and using those extra cores is a measured negative: 8 threads 3.60/3.63/3.67 tok/s,
+12 threads 3.59/3.60/3.57, 16 threads 3.50/3.51/3.55. The E-cores add contention, not bandwidth.
+
+Inside the MoE path, `PARTS moe` splits the expert work: **gate_up 72.4 %** (1.248 s), **down 25.9 %**
+(0.452 s), gather/setup/route/scatter all under 0.01 s between them. Per thread that is 1.67 GB/s for
+gate_up and 2.3 GB/s for down, which is inside the range the CPU spikes measured for these formats
+(Q2_0 3.08, IQ2_XS 1.59, IQ2_S 5.67, IQ1_S 0.90 GB/s) -- so the path is near its kernel's limit and
+more threads will not help it. The headroom is in reading each expert slab once for several tokens
+instead of once per token.
+
 ## What that implies for a token
 
 Per token the router selects 8 of 128 experts, i.e. **0.422 GiB of expert bytes**. At the measured
