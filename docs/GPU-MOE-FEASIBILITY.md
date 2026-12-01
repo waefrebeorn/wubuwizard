@@ -1015,11 +1015,20 @@ The phase now counts its own calls instead of me assuming them:
     QSPLIT calls=320 (0.582 ms/call)                     -> 40 calls per token
 
 So 23 ms of a token goes to forty Q6_K matvecs of about 0.58 ms each, and `PHASE_TYPE ty14 = 0.168 s / 415`
-shows the q calls are the large majority of all Q6_K traffic. Forty calls where the layer needs one projection
-means the caller is issuing per head, or per group, or per pass -- and at 0.58 ms a call the work is large
-enough that each one is worth threading, which is exactly the 2.44x already measured.
+shows the q calls are the large majority of all Q6_K traffic.
 
-Two candidates follow, and they are now separable by measurement rather than argument: **batch the 40 into one
-call per layer** (row-safe, amortises fork/join and per-call setup) or **make the kernel 4x faster** with AVX2
-(the block is 128-bit SSE with a double accumulator today). They are not exclusive, and the second one helps
-every call in `PHASE_TYPE ty14` -- 415 calls against the 320 that q accounts for.
+**The count is not a split -- it is the model.** The config says it plainly:
+
+    layers 48  phys 24  n_loops=3  core=6..18  d_model=2304  n_head=24  hd=128
+
+Forty-eight logical layers are produced from twenty-four physical blocks by looping the 12-layer core three
+times, so a token passes through roughly forty attention visits and each one issues its own q projection with
+its own weights. I had written that "forty calls where the layer needs one projection means the caller is
+issuing per head, or per group, or per pass" -- that was wrong, and the config above is what corrects it: there
+is nothing to batch, because the forty calls are forty different layers, not forty slices of one.
+
+Which leaves one lever, and it is the kernel. Per call the q projection moves 7.1 M multiply-accumulates in
+0.58 ms, i.e. **12.2 GMAC/s across eight threads, about 1.5 GMAC/s per thread**, from a block kernel that uses
+128-bit SSE and accumulates in double. An AVX2 form of that block is the only thing that can move every one of
+the 415 ty14 calls, and the threading story is already understood: 2.44x of a possible 8, limited by per-call
+size, not by scheduling.
