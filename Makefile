@@ -19,6 +19,11 @@ CUDA_LIBS = -lcublas -lcudart
 CUDA_INC = -I$(CUDA_HOME)/targets/x86_64-linux/include
 
 .PHONY: all clean
+# A file target whose recipe is "build then run" stops running the moment the file exists -- `make test_sd_ops` then
+# prints "is up to date" and exits 0 without executing anything, which is the exact failure this session keeps finding.
+# Everything named test_* must be phony: the run is the gate, not the artefact.
+.PHONY: test test_wubu_wall test_sd_ops test_own_model test_f16_oracle test_quant_literals \
+        test_vec_dot_types test_quantized_matmul test_oracle_diff oracle_diff_bin
 
 # GPU targets are optional: hosts without nvcc get a full CPU build.
 NVCC_PRESENT := $(shell test -x $(NVCC) && echo yes)
@@ -671,13 +676,17 @@ ref_dumper: tools/ref_dumper.cpp
 ref_dumper_mtp: tools/ref_dumper_mtp.cpp
 	$(CXX) $(CFLAGS) -std=c++17 -I $(HOME)/llama.cpp/include -I $(HOME)/llama.cpp/src -I $(HOME)/llama.cpp/ggml/include -o $@ $^ $(LDFLAGS) $(HOME)/llama.cpp/build/bin/libllama.so $(HOME)/llama.cpp/build/bin/libggml.so $(HOME)/llama.cpp/build/bin/libggml-cpu.so $(HOME)/llama.cpp/build/bin/libggml-base.so -Wl,-rpath,$(HOME)/llama.cpp/build/bin
 
-test_quantized_matmul: tools/test_quantized_matmul.c $(CORE_OBJ) src/wubu_lora.o src/wubu_fp8.o
+test_quantized_matmul_bin: tools/test_quantized_matmul.c $(CORE_OBJ) src/wubu_lora.o src/wubu_fp8.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
-	@./$@ $(IN2_MODEL); rc=$$?; if [ $$rc -eq 77 ]; then echo "SKIP: test_quantized_matmul (prerequisite missing)"; else exit $$rc; fi
 
-test_vec_dot_types: tools/test_vec_dot_types.c $(CORE_OBJ)
+test_quantized_matmul: test_quantized_matmul_bin
+	@./test_quantized_matmul_bin $(IN2_MODEL); rc=$$?; if [ $$rc -eq 77 ]; then echo "SKIP: test_quantized_matmul (prerequisite missing)"; else exit $$rc; fi
+
+test_vec_dot_types_bin: tools/test_vec_dot_types.c $(CORE_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
-	@./$@ $(IN2_MODEL); rc=$$?; if [ $$rc -eq 77 ]; then echo "SKIP: test_vec_dot_types (GGUF half needs a model)"; else exit $$rc; fi
+
+test_vec_dot_types: test_vec_dot_types_bin
+	@./test_vec_dot_types_bin $(IN2_MODEL); rc=$$?; if [ $$rc -eq 77 ]; then echo "SKIP: test_vec_dot_types (GGUF half needs a model)"; else exit $$rc; fi
 
 test_iq_dot: tools/test_iq_dot.c $(CORE_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
@@ -839,9 +848,11 @@ test_wubu_wall: tools/test_wubu_wall.c src/wubu_wall.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 	@./$@
 
-test_sd_ops: tools/test_sd_ops_q40.c $(CORE_OBJ)
+test_sd_ops_bin: tools/test_sd_ops_q40.c $(CORE_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
-	@./$@
+
+test_sd_ops: test_sd_ops_bin
+	@./test_sd_ops_bin
 
 test: test_wubu_wall test_sd_ops test_own_model test_f16_oracle test_quant_literals
 	@echo "brain test aggregate: wubu_wall + sd_ops + own_model + f16_oracle + quant_literals"
