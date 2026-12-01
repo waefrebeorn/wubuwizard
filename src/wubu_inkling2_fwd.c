@@ -98,9 +98,6 @@ int    in2_ty_par = 0;
 /* moe-phase split (run with IN2_THREADS=1 for exact attribution: the expert loop is OMP-parallel) */
 double in2_ms_gath, in2_ms_gu, in2_ms_act, in2_ms_dn, in2_ms_scat, in2_ms_acc;
 double in2_ms_setup, in2_ms_free, in2_ms_route;
-/* How many expert gate_up calls the card took. Counted rather than inferred: a GPU path that silently
- * declines looks exactly like one that is working, so the number has to be visible. */
-long in2_moe_gpu_calls = 0, in2_moe_cpu_calls = 0;
 /* decode (per-token) expert split */
 double in2_tk_gu, in2_tk_act, in2_tk_dn, in2_tk_acc;
 double in2_tk_route, in2_tk_region, in2_tk_zero;            /* >0 while a parallel row region is running: leaf timers must not accumulate */
@@ -1090,8 +1087,6 @@ static void in2_parts_dump(void)
             in2_tk_region, in2_tk_gu, in2_tk_act, in2_tk_dn, in2_tk_acc, in2_tk_route, in2_tk_zero);
     fprintf(stderr, "PARTS moe   : setup=%.3f route=%.3f gath=%.3f gu=%.3f act=%.3f dn=%.3f scat=%.3f acc=%.3f\n",
             in2_ms_setup, in2_ms_route, in2_ms_gath, in2_ms_gu, in2_ms_act, in2_ms_dn, in2_ms_scat, in2_ms_acc);
-    if (getenv("IN2_MOE_GPU"))
-        fprintf(stderr, "MOEGPU gate_up calls: card=%ld cpu=%ld\n", in2_moe_gpu_calls, in2_moe_cpu_calls);
     if (den > 0.0)
         fprintf(stderr, "PARTS share : gu=%.1f%% act=%.1f%% dn=%.1f%% acc=%.1f%%  (of %.3f s of expert work)\n",
                 100.0 * (tk > ms ? in2_tk_gu : in2_ms_gu) / den,
@@ -4085,50 +4080,6 @@ static int in2_matvec_quant_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, i
 
 /* Expert-major MoE for multi-token forwards. See the call site in in2_moe for why this exists. */
 
-/* --- optional GPU lane for one expert's gate_up ------------------------------------------------
- * Weak symbol: a CPU-only build has no such definition, so this resolves to NULL instead of failing
- * the link. That is deliberate -- the engine must keep building without CUDA, and the phone-flagship
- * of this call is a runtime one (IN2_MOE_GPU), not a compile-time fork of the forward pass.
- *
- * Contract of the lane (src/wubu_cuda_iq2.cu): IQ2_XXS only, K a multiple of 256, wbytes exactly
- * nb_k*66*n_out, and it quantises the activation itself. Anything outside that returns -1 here and
- * the caller keeps the CPU path; the lane is never allowed to be approximately right.
- *
- * elem_off is the ELEMENT offset the CPU dispatcher takes (expert * n_out * d); the lane needs a byte
- * pointer, so the expert index is recovered from it rather than passed twice.
- *
- * MEASURED, and the reason this stays off by default: inside the parallel expert loop the lane makes
- * the token SLOWER (gu 156 -> 635 ms/token). Its g_lane_mutex plus a per-call stream synchronise means
- * eight OpenMP threads queue on one another and every call waits for a round trip, so a 68 us kernel
- * becomes a serialised ping-pong. The lane is fine from one thread (see tools/slab_gpu_gate.c: 3.6x
- * the group); it is not fine called 8-way. The fix is one batched call per layer for all experts, or a
- * stream per thread -- not more threads calling this entry point.
- *
- * It also only speaks IQ2_XXS, which is the gate_up of 7 of this model's 24 expert layers (17: 6,
- * 19: 6, 22: 5); down is type 40 (7) and 42 (17). Wiring one format buys at most a third of gate_up.
- */
-extern int wubu_cuda_resident_iq2_matvec(long long ident, const void *w, unsigned long long wbytes,
-                                         const float *x, int K, float *y, int n_out) __attribute__((weak));
-
-static int in2_moe_gpu_gate_up(gguf_ctx *ctx, wubu_in2_tensor_t *t, int64_t elem_off,
-                               const float *X, int nb, int n_out, int d, float *G, int ty)
-{
-    if (!wubu_cuda_resident_iq2_matvec) return -1;
-    if (!getenv("IN2_MOE_GPU")) return -1;
-    if (ty != 16) return -1;                       /* the lane is IQ2_XXS only */
-    if (nb != 1) return -1;                        /* decode shape only */
-    if (d <= 0 || (d % 256)) return -1;
-    const int64_t rb = gguf_raw_size(ty, d);
-    if (rb <= 0) return -1;
-    const unsigned char *base = wubu_inkling2_map_ptr(ctx, t);
-    if (!base) return -1;
-    const int64_t expert = elem_off / ((int64_t)n_out * d);
-    const unsigned char *w = base + expert * (int64_t)n_out * rb;
-    const unsigned long long wb = (unsigned long long)((int64_t)n_out * rb);
-    const long long ident = 0x4000 + (long long)((uintptr_t)t & 0xffff) * 256 + expert;
-    if (wubu_cuda_resident_iq2_matvec(ident, w, wb, X, d, G, n_out) != 0) return -1;
-    return 0;
-}
 
 static int in2_moe_batch(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
                          int il, const float *x, int n_tok, float *out,
@@ -4220,14 +4171,7 @@ static int in2_moe_batch(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wu
                 memcpy(Xe + (size_t) i * d, x + (size_t) (t0 + bt[start[e] + i]) * d, sizeof(float) * (size_t) d);
             in2_ms_gath += in2_now() - _mt; _mt = in2_now();
 in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\n", il);
-            const int64_t _gu_off = (int64_t) e * 2 * DFF * d;
-            const int _gpu_gu = in2_moe_gpu_gate_up(ctx, &L->gate_up, _gu_off, Xe, nb, 2 * DFF, d, Ge,
-                                                    L->gate_up.info ? L->gate_up.info->ggml_type : -1);
-            if (_gpu_gu == 0) {
-                in2_moe_gpu_calls++;
-                in2_ms_gu += in2_now() - _mt; _mt = in2_now();
-            } else if (in2_moe_cpu_calls++ >= 0 &&
-                       in2_matvec_quant_nt(ctx, &L->gate_up, _gu_off, Xe, nb, 2 * DFF, d, Ge)
+            if (in2_matvec_quant_nt(ctx, &L->gate_up, (int64_t) e * 2 * DFF * d, Xe, nb, 2 * DFF, d, Ge)
                 != WUBU_INKLING2_OK) {
                 bad = 1;
             } else {

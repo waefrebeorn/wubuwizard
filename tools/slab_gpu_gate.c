@@ -88,6 +88,17 @@ int main(int argc, char **argv)
     float *yg = calloc((size_t)2 * DFF, sizeof(float));
     if (!x || !yc || !yg) { fprintf(stderr, "oom\n"); return 1; }
     for (int i = 0; i < d; ++i) x[i] = (float)((i % 89) - 44) / 44.0f;
+    /* XSCALE: the engine feeds real RMSNorm'd activations, which are far from a +-1 ramp. If the lane's
+     * quantisation of the activation is what differs between the tool (1.48e-07) and the engine (NaN
+     * logits), a large activation scale should reproduce it here, in a tool that prints numbers. */
+    {
+        const char *xs = getenv("XSCALE");
+        if (xs) {
+            const float k = (float)atof(xs);
+            for (int i = 0; i < d; ++i) x[i] *= k;
+            printf("XSCALE %g applied\n", (double)k);
+        }
+    }
 
     double worst = 0.0, cpu_s = 1e30, gpu_s = 1e30;
     printf("%6s %12s %12s  %s\n", "expert", "cpu ms", "gpu ms", "rel");

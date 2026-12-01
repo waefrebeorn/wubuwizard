@@ -444,3 +444,27 @@ the next thing to measure -- slot re-uploads, contention across the eight thread
 So the honest position: the per-expert lane is proven correct and 3.5x, its kernel is at 20 GB/s, and
 the engine integration needs lanes for five more formats (and a faster kernel) before it can beat the
 CPU where the CPU is actually spending its time.
+
+## Withdrawn from the engine: the hook produced NaN logits
+
+The `IN2_MOE_GPU` hook in the expert loop was taken back out. With it enabled the decode produced
+`logit=nan` on the first generated token while the tool showed 1.48e-07 parity on the same layer, and
+`gu` went to 13.5 s for 4 tokens (~365 ms per card call against 68 us in the tool). A path that is
+opt-in, faster on paper and wrong in the token loop is worse than no path, so the CPU call is restored
+and the oracle gate is back to 15/15 identical.
+
+What has been ruled out, each with a measurement rather than a story:
+
+| hypothesis | test | result |
+|---|---|---|
+| activation magnitude (real RMSNorm values vs a +-1 ramp) | `XSCALE=1..100` in the tool | parity holds, 1.48-1.54e-07 -- not the cause |
+| call structure (8 threads, mutex, per-call sync) | batched group entry | 1.05x, so round trips are not the cost either |
+| the kernel being slow | 1.37 MB / 68 us | ~20 GB/s, so the KERNEL is the limit of the lane, separate from the engine bug |
+
+What remains is the plumbing between the engine and the lane -- the byte pointer and offset handed
+over per expert, or the residency key. The tool and the engine differ in exactly one of those, and
+finding which is the next step, not a guess to wire around.
+
+The verified pieces stay: `wubu_cuda_resident_iq2_group` (correct, 1.05x over singles), the gate tool
+with its per-expert error table, and the recorded knowledge that this lane's kernel runs at 20 GB/s --
+which is the number that has to change before any of it is worth wiring.
