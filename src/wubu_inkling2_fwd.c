@@ -3180,6 +3180,16 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
     /* The layer used to be hardcoded to 1, which made the q seam unmeasurable at the one layer that matters:
      * layer 0 is where the layer-wise comparison says the 1% gap is born. IN2_DUMP_QLAYER picks it; the
      * default stays 1 so every recorded run keeps meaning what it meant. */
+    /* IN2_DUMP_QDIR=<dir>: post-clip q per (layer, visit), appended across calls, in the oracle's own vocabulary
+     * (`blk.<V>.q`, shape [tokens, heads, head_dim]). IN2_DUMP_Q above overwrites a single file, so it only ever
+     * kept the last forward -- unusable for a per-pass, per-token comparison, which is exactly what the layer-6
+     * decode question needs. */
+    if (getenv("IN2_DUMP_QDIR")) {
+        char pq[600];
+        snprintf(pq, sizeof pq, "%s/blk.%d.v%d.q.bin", getenv("IN2_DUMP_QDIR"), il, vvis);
+        FILE *qf = fopen(pq, "ab");
+        if (qf) { fwrite(q, sizeof(float), (size_t)n_tok * qdim, qf); fclose(qf); }
+    }
     if (il == (getenv("IN2_DUMP_QLAYER") ? atoi(getenv("IN2_DUMP_QLAYER")) : 1) && getenv("IN2_DUMP_Q")) {
         FILE *qf = fopen(getenv("IN2_DUMP_Q"), "wb");
         if (qf) {
@@ -3256,6 +3266,19 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
             if (g_kv) {
                 in2_kv_store_post_v(g_kv, vvis, g_kv_pos + t, row);
             }
+        }
+        /* IN2_DUMP_QDIR also receives k and v (post-clip / post-rms, the oracle's `blk.<V>.k` and `.v`). The point of
+         * dumping them: q matched the reference to 2.4e-07 on the very rows where the layer's output is wrong, so the
+         * divergence is k, v, attention or ffn -- and k/v are the pair computed by two different code paths depending
+         * on whether the cache is on (row-by-row shortconv with a per-visit history vs one whole-block conv). */
+        if (getenv("IN2_DUMP_QDIR")) {
+            char pk[600];
+            snprintf(pk, sizeof pk, "%s/blk.%d.v%d.k.bin", getenv("IN2_DUMP_QDIR"), il, vvis);
+            FILE *kf = fopen(pk, "ab");
+            if (kf) { fwrite(k, sizeof(float), (size_t)n_tok * kdim, kf); fclose(kf); }
+            snprintf(pk, sizeof pk, "%s/blk.%d.v%d.v.bin", getenv("IN2_DUMP_QDIR"), il, vvis);
+            FILE *vf = fopen(pk, "ab");
+            if (vf) { fwrite(v, sizeof(float), (size_t)n_tok * kdim, vf); fclose(vf); }
         }
         if (g_kv && getenv("IN2_KV_VERIFY")) {
             /* read back what was just stored and compare with the live rows: this is an index test, not a numerics
@@ -3460,6 +3483,15 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
                     const float gv = 1.0f / (1.0f + expf(-gate[(size_t)t * qdim + i]));
                     gate[(size_t)t * qdim + i] = attn_out[(size_t)t * qdim + i] * gv;
                 }
+            /* IN2_DUMP_QDIR: `gate` is now the oracle's `attn_gated` (raw attention output times sigmoid(gate)),
+             * dumped before the output projection so it matches seam for seam. q, k and v were already exact here
+             * on the decode rows that fail, which puts the error inside attention itself or in this gate. */
+            if (getenv("IN2_DUMP_QDIR")) {
+                char pg[600];
+                snprintf(pg, sizeof pg, "%s/blk.%d.v%d.attn_gated.bin", getenv("IN2_DUMP_QDIR"), il, vvis);
+                FILE *gf = fopen(pg, "ab");
+                if (gf) { fwrite(gate, sizeof(float), (size_t)n_tok * qdim, gf); fclose(gf); }
+            }
             if (in2_matvec_nt(ctx, &L->wo, gate, n_tok, qdim, d, ao) != WUBU_INKLING2_OK) rc = WUBU_INKLING2_ERR_IO;
         }
     } else { rc = WUBU_INKLING2_ERR_IO; in2_region_tick(6); if (DBG) fprintf(stderr, "[L%d] step6 failed gate=%p ao=%p\n", il, (void*)gate, (void*)ao); }
@@ -3541,6 +3573,15 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
     float *fn = in2_tensor_to_f32(ctx, &L->ffn_norm, NULL);
     float *moein = (float *)calloc((size_t)n_tok * d, sizeof(float));
     float *moeout = (float *)calloc((size_t)n_tok * d, sizeof(float));
+    /* IN2_DUMP_QDIR: the FFN input, i.e. the oracle's `loop_ffn_in` (its control() output feeding the mlp/moe). The
+     * q/k/v/attn_gated chain is exact on the decode rows, so if this differs the error is in the mlp message path
+     * (msgs[3] / loop_ffn control) rather than in attention -- and routing is decided from exactly this tensor. */
+    if (getenv("IN2_DUMP_QDIR")) {
+        char pn[600];
+        snprintf(pn, sizeof pn, "%s/blk.%d.v%d.ffn_in.bin", getenv("IN2_DUMP_QDIR"), il, vvis);
+        FILE *nf = fopen(pn, "ab");
+        if (nf) { fwrite(moein, sizeof(float), (size_t)n_tok * d, nf); fclose(nf); }
+    }
     if (fn && moein && moeout && rc == WUBU_INKLING2_OK) {
         for (int t = 0; t < n_tok; ++t) {
             float *tmp = (float *)calloc((size_t)d, sizeof(float));
@@ -3629,6 +3670,12 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
         /* IN2_DUMP_OUT=<dir>: this (sliding) block's output, same vocabulary as the oracle's `blk.<V>.out` and the
          * same dump as in2_layer_full_seq. Only layers 5/11/17/23 go through the full-attention function, so without
          * this the 20 sliding layers had no value seam at all -- which is how layer 6 turned out to be undumpable. */
+        if (getenv("IN2_DUMP_QDIR")) {
+            char pf[600];
+            snprintf(pf, sizeof pf, "%s/blk.%d.v%d.ffn_out.bin", getenv("IN2_DUMP_QDIR"), il, vvis);
+            FILE *ff = fopen(pf, "ab");
+            if (ff) { fwrite(mo, sizeof(float), (size_t)n_tok * (size_t)d, ff); fclose(ff); }
+        }
         if (getenv("IN2_DUMP_OUT")) {
             char po[512];
             snprintf(po, sizeof po, "%s/blk.%d.out.bin", getenv("IN2_DUMP_OUT"), il);

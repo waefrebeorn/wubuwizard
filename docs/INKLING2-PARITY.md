@@ -4820,3 +4820,49 @@ the missing file then looked like "no difference". Replaced with one helper per 
 
 and the same for `tools/detok.c` (model path) and `tools/gen_text_gemma4.c` (two dumps). Verified: `grep -c 'C:/Users'`
 over `src/` and `tools/` is now 0 apart from the helper's own comment. Build green, `GATE PASS: 15/15`, ids unchanged.
+
+## Root cause of "prefill exact, decode wrong": the block bank is per-call (2026-12-01)
+
+The seam walk at layer 6, pass 1, per token, against the oracle:
+
+    seam         tok0     tok1     tok2     tok3(decode)  tok4(decode)
+    q           2.43e-07 2.59e-07 2.87e-07 2.79e-07      2.32e-07   PASS
+    k           2.54e-07 2.59e-07 3.03e-07 2.91e-07      2.51e-07   PASS
+    v           1.14e-07 1.34e-07 1.56e-07 1.50e-07      1.32e-07   PASS
+    attn_gated  9.63e-08 2.37e-07 3.16e-07 3.26e-07      3.03e-07   PASS
+    ffn_out     1.34e-07 1.24e-07 2.72e-07 2.27e-07      2.35e-07   PASS
+    out (= r + m)   ... 7.17e-01 and 5.13e-01 on tok3, tok4      FAIL
+
+Everything the layer computes is right except its output, so the only term left is the residual `r`. `r` is the one
+piece that reads the **block bank**, and the bank is the difference:
+
+    reference  s = rms(stack(blocks + [x]), 1)     # blocks: one row per block, each [T, d] -- the whole sequence
+    engine     const size_t ND = (size_t)n_tok * d;
+               float *blocks = calloc(16 * ND, ...)     # per CALL, sized by the CURRENT n_tok
+
+On a decode step `n_tok == 1`, so `blocks` is `16 x d` and holds nothing but the token being processed. The reference
+attends the current stream over every previous token's block state; the engine attends over a bank that was empty at
+the start of the call. That is exactly the signature measured three sections ago: three prefill tokens in one call are
+all present, so their rows pass; each single-token step has only itself, so its row fails — and every layer downstream
+(layer 23) fails on all rows because it inherits the damage.
+
+It also explains why routing looked like the culprit and was not: on pass 1 `msgs = None`, so q, k, v and the ffn are
+computed without touching the bank, which is why all four are exact while `out` is not. The earlier "layer 6 routing
+diverges on the decode rows" observation is a *consequence*: the router reads the ffn input, and by then `r` has
+already been mixed in.
+
+### What the fix has to be
+
+The bank has to be a persistent, position-indexed cache with the same lifetime as the KV streams, not a buffer owned
+by one forward call:
+
+1. allocate it against a max-position capacity once, alongside the KV, and index the block rows by **absolute
+   position** (a row per block per position, not `n_tok*d` reinterpreted per call);
+2. store on write the same way the KV stores post-clip k / post-rms v, so a decode step appends one row per block and
+   a prefill writes `n_tok` rows;
+3. keep the loop's per-pass bank semantics distinct from it: the reference's `bank = blocks[len(pre_blocks)+1:]` is
+   the *previous pass's* block starts, and those must be snapshotted per pass, not aliased to the position cache;
+4. gate it with the same three seams that found this (`blk.N.out` per token, at layer 6 and at layer 23, prefill and
+   decode), and require 1e-6 on **all** rows before believing it.
+
+This is the first defect in this session that explains a measured failure end to end rather than just narrowing it.
