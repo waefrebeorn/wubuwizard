@@ -148,7 +148,7 @@ static void in2_cs_add2(int entry, const wubu_in2_tensor_t *t, int ni, int no, d
         r->entry = entry; r->ni = ni; r->no = no; r->sec = sec; r->n = 1;
     }
 }
-static int in2_threads(void)
+int wubu_in2_threads(void)
 {
     static int n = -1;
     if (n < 0) {
@@ -348,7 +348,7 @@ static DWORD WINAPI in2_rows_worker(LPVOID p)
 static int in2_rows_parallel(int ty, const void *w, size_t rb, int n,
                              const void *const *act, int nt, float *const *out, int n_out)
 {
-    const int NT = in2_threads();
+    const int NT = wubu_in2_threads();
     if (NT < 2 || n_out < 256) return 0;
     in2_rows_job jobs[8];
     int chunk = (n_out + NT - 1) / NT;
@@ -2626,8 +2626,8 @@ int in2_matvec_nt(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                   const float *X, int nt, int n_in, int n_out, float *Y)
 {
     { static int once; if (!once && getenv("IN2_NESTCHK")) { once = 1;
-        fprintf(stderr, "NESTCHK in2_threads=%d omp_in_parallel=%d omp_max=%d n_out=%d\n",
-                in2_threads(), omp_in_parallel(), omp_get_max_threads(), n_out); } }
+        fprintf(stderr, "NESTCHK wubu_in2_threads=%d omp_in_parallel=%d omp_max=%d n_out=%d\n",
+                wubu_in2_threads(), omp_in_parallel(), omp_get_max_threads(), n_out); } }
     const double _t0 = in2_now();
     /* Every thread, not thread 0: the expert loop runs in parallel, so a thread-0-only timer reported one eighth of
      * the per-type cost and made a 192-call type look cheap. */
@@ -3802,7 +3802,7 @@ int in2_matvec_quant_mt(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_
     if (in2_try_f16(t, elem_off, x, n_out, n_in, y)) return WUBU_INKLING2_OK;
     int nt = 0;
 #ifdef _OPENMP
-    nt = in2_threads();
+    nt = wubu_in2_threads();
 #endif
     if (getenv("IN2_THREADS")) nt = atoi(getenv("IN2_THREADS"));
     if (nt <= 1 || n_out < 2 * nt) return in2_matvec_quant(ctx, t, elem_off, x, n_out, n_in, y);
@@ -4108,7 +4108,7 @@ static int in2_moe_batch(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wu
         /* Expert-major: one slab read per expert for its whole bucket, instead of once per token. */
         int bad = 0;
 #ifdef _OPENMP
-        #pragma omp parallel for num_threads(in2_threads()) schedule(dynamic) reduction(|:bad)
+        #pragma omp parallel for num_threads(wubu_in2_threads()) schedule(dynamic) reduction(|:bad)
 #endif
         for (int e = 0; e < NE; ++e) {
             const int nb = cnt[e];
@@ -4384,7 +4384,7 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                                           (long long)(first_bad % (2 * DFF)));
                     }
 #ifdef _OPENMP
-                    #pragma omp parallel for num_threads(in2_threads()) schedule(dynamic) reduction(|:bad)
+                    #pragma omp parallel for num_threads(wubu_in2_threads()) schedule(dynamic) reduction(|:bad)
 #endif
                     for (int k = 0; k < got; ++k) {
                         const int e = idx[k];
@@ -4411,7 +4411,7 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                 free((void *) srcs); free(scr); free(gy);
             }
         }
-        if (!getenv("IN2_STAGE") && got > 1 && in2_threads() > 1) {
+        if (!getenv("IN2_STAGE") && got > 1 && wubu_in2_threads() > 1) {
             const double _rg0 = in2_now();
             int bad = 0;
             /* ---- plan step 3: batch the down-projection across the layer's experts ---------------------------
@@ -4439,7 +4439,7 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
              * Stays off; the diagnosis is in INKLING2-PARITY.md rather than in a guess. */
             const int q2b = 0; (void)ty_dn;
 #ifdef _OPENMP
-            #pragma omp parallel for num_threads(in2_threads()) schedule(dynamic) reduction(|:bad)
+            #pragma omp parallel for num_threads(wubu_in2_threads()) schedule(dynamic) reduction(|:bad)
 #endif
             for (int k = 0; k < got; ++k) {
                 const int e = idx[k];

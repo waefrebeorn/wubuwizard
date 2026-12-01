@@ -552,7 +552,7 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
                  * identity-safe. It was serial: 25 chunks x ~650 us = 16 ms of a 172 ms step on one thread. */
                 int _hbad = 0;
 #ifdef _OPENMP
-                #pragma omp parallel for schedule(dynamic) num_threads(omp_get_max_threads())
+                #pragma omp parallel for schedule(dynamic) num_threads(wubu_in2_threads())
 #endif
                 for (int r = 0; r < cfg->vocab_size; r += CHUNK) {
                     const int n = (r + CHUNK <= cfg->vocab_size) ? CHUNK : (cfg->vocab_size - r);
@@ -621,7 +621,7 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
             const int CH = 8192;
             int bad2 = 0;
 #ifdef _OPENMP
-            #pragma omp parallel for schedule(dynamic) num_threads(omp_get_max_threads())
+            #pragma omp parallel for schedule(dynamic) num_threads(wubu_in2_threads())
 #endif
             for (int r2 = 0; r2 < cfg->vocab_size; r2 += CH) {
                 const int n2 = (r2 + CH <= cfg->vocab_size) ? CH : (cfg->vocab_size - r2);

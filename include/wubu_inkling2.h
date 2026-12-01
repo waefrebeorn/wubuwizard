@@ -155,6 +155,12 @@ int64_t wubu_inkling2_prefetch_all(gguf_ctx *ctx);
  * block-aligned; returns WUBU_INKLING2_ERR_SHAPE when they are not, so callers keep a whole-tensor fallback. */
 int  wubu_inkling2_read_row_f32(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t row, float *dst, int64_t max_elems);
 
+/* The engine's thread count for a matvec/expert/head loop: IN2_THREADS, else capped at
+ * 8. Uncapped, the MoE expert loops were fine (they already use this) but the output-head
+ * loops asked for omp_get_max_threads() -- 24 on this box -- and measured 11% slower end
+ * to end than the same run with OMP_NUM_THREADS=8. */
+int wubu_in2_threads(void);
+
 #ifdef __cplusplus
 }
 #endif
