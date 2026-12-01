@@ -589,6 +589,13 @@ int main(int argc, char **argv)
                   in2_arq_sec, in2_arq_calls, in2_mixfn_sec, in2_alloc_sec, in2_tail_sec,
                   1e3 * in2_arq_sec / n_gen, 1e3 * in2_mixfn_sec / n_gen,
                   1e3 * in2_alloc_sec / n_gen, 1e3 * in2_tail_sec / n_gen); }
+        /* Two phase arrays, two owners: in2_phase[] is bumped by TKPH() in the sliding path, in2_fph[] by FP2() in
+         * the full path. PHASE8 prints the second one only, which is why the 40 sliding visits per token looked like
+         * they had no phases at all. Print both, side by side, in ms/token. */
+        { extern double in2_phase[8], in2_fph[8];
+          fprintf(stderr, "PHASEBOTH ms/tok  i:  slide(TKPH)  full(FP2)\n");
+          for (int _i = 0; _i < 8; ++_i)
+              fprintf(stderr, "  [%d] %8.2f  %8.2f\n", _i, 1e3 * in2_phase[_i] / n_gen, 1e3 * in2_fph[_i] / n_gen); }
     }
     if (getenv("IN2_PERF")) {
         extern double in2_fph[8], in2_kvproj_sec, in2_kvconv_sec;

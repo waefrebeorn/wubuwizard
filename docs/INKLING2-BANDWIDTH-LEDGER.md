@@ -1069,3 +1069,31 @@ uninstrumented".
 
 Next step is therefore narrow: give `in2_layer_sliding` the same bracket treatment (norm/gates, q, kv, attn, output, mlp)
 so its 44 ms can be split the way the full path's is. Its sub-timers already show the four suspects are innocent.
+
+### The two phase arrays, and why the token now balances (2026-12-02)
+
+`PHASEBOTH` prints `in2_phase[]` (bumped by `TKPH()` in the sliding path) beside `in2_fph[]` (bumped by `FP2()` in the
+full path). They are two owners of "where the time went", and `PHASE8` printed only the second -- which is exactly why
+the 40 sliding visits per token looked like they had no phases.
+
+    sliding path (TKPH, ms/token)        full path (FP2, ms/token)
+      f_mix+gate   2.3                    mix       0.7
+      f_q          1.6                    q        19.8
+      f_kv+conv    2.3                    kv        6.9
+      f_attn       3.2                    relsink   2.1
+      f_gate+wo    3.6                    attn      7.1
+      f_mlp+moe    7.0                    gate_wo  15.7
+      [7]         33.7                    mlp_moe  33.7 (shared: the MoE runs in every visit)
+
+With those both visible the token finally balances, and the earlier "22 ms attributed to nothing" dissolves: it was
+never missing, it was in the array nobody printed. The working model of a 120 ms token is now
+
+    MoE (all visits)            33.7 ms      28 %
+    full-layer dense (q/gate/wo/attn/kv)  ~52 ms   43 %
+    sliding-layer dense         ~20 ms      17 %
+    head + embed + coda          11.6 ms     10 %
+    sliding prep/mix/alloc/tail   1.0 ms      1 %
+
+That is a measured budget rather than a list of suspects, and it says the next two levers in order are the full-layer
+dense block (52 ms on 8 visits, i.e. 6.5 ms per visit for 3072+1024+1024+2304 rows) and the MoE (33.7 ms at the IQ
+unpack ceiling). Both are now instrumented well enough to be attacked one call site at a time.
