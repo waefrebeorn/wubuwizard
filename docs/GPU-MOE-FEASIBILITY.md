@@ -758,34 +758,30 @@ The wall breakdown for eight tokens (`IN2_PHASE=1`), which is where the remainin
 `q` + `gate_wo` are 30 % of the token and are 6-40x above their floor; the MoE is 25 % and is already at its
 measured cost.
 
-## PHASE8's labels do not match its writers -- the wall breakdown is not yet trustworthy
+## RETRACTED: "PHASE8's labels do not match its writers"
 
-Before using the phase breakdown to pick a target, I checked which code writes each slot. The names in
-`nm[8]` are `mix, q, kv, relsink, attn, gate_wo, resconv, mlp_moe`, but the `IN2_PH_SCOPE` sites are:
+I wrote that section after checking which functions *contain* `IN2_PH_SCOPE`, found `in2_moe` writing slot 1
+(labelled `q`), and concluded the labels were fiction. **That was wrong, and the error was mine.** This file
+has two independent phase mechanisms and I read the writers of one against the printout of the other:
 
-| slot | label | written by |
-|---|---|---|
-| 0 | mix | `in2_matvec_quant_mt` |
-| 1 | q | **`in2_moe`** |
-| 2 | kv | `in2_matvec_quant_impl` |
-| 4 | attn | `in2_matvec_nt_impl` |
-| 5 | gate_wo | `in2_matvec_quant` |
+* `TKPH(i)` accumulates into `in2_phase[i]` and is called at **eight sequential points in the layer body**
+  (lines 3329, 3475, 3582, 3626, 3744, 3820, 3858, 3917) -- mix, q, kv, relsink, attn, gate_wo, resconv,
+  mlp_moe in order. That is the array PHASE8 prints, and its labels are correct.
+* `IN2_PH_SCOPE(var, idx)` accumulates into `g_ph[idx]`, a **different** array, used by the `PARTS` line.
 
-So the timer records **which matvec function ran**, not which step of the forward it belonged to, and the
-names attached to those slots are guesses. In particular "q" -- 43.6 ms/token, which I had called a dense
-projection -- is emitted by `in2_moe`, i.e. it is MoE work. Any conclusion that reads the column headings
-as steps is wrong, including my own claim that "q + gate_wo are 30 % of the token and are the dense
-projections". The `gate_wo` slot is at least written by `in2_matvec_quant`, which is a dense path; `q` is
-not what it says.
+So PHASE8's breakdown stands as published, including `q` at 43.6 ms/token and `gate_wo` at 40.1 ms/token
+being real wall time in those two named phases, ~30 % of the token between them. `q` divided by the eight
+full-attention visits is 5.45 ms/visit against `proj_bench`'s 4.56 ms for the `wq` matvec alone, which is
+what the label claims and what the numbers support.
 
-This is the sixth instrument defect on this line, and the same class as the others: the number was real and
-the label was fiction. It is also cheap to fix properly -- wrap the logical steps in the forward with the
-scopes instead of tagging inside the matvec functions, so a slot cannot be written by something the label
-does not name -- but until that is done, PHASE8 is not a basis for choosing what to optimise next.
+The lesson is the same one as the rest of this file, applied to myself: when two instruments disagree, first
+establish that they are measuring the same channel. I compared a writer list with a printout without checking
+that they shared an array -- and would have thrown away a correct breakdown on the strength of it.
 
-What survives from this section is the part that does not depend on labels: `proj_bench`'s per-call
-measurements (wq 39.3x above floor, 6.3x with `IN2_NT1_MT`; LM head 1.8x) and the fact that
-`in2_matvec_quant_mt` exists, is gated, and is 6.2x on a bare matvec.
+What this leaves open is a different and more interesting question: `IN2_NT1_MT` makes the `wq` matvec 6.2x
+faster in `proj_bench`, and if `q` really is ~5.45 ms/visit of which 4.56 ms is that matvec, gating it should
+have shown up in the `q` phase. It did not, so the engine's `q` call site is not going through the wrapper I
+gated. That is the next thing to look at, and it is a call-site grep.
 
 ### The threaded dense path: bit-identical, 6.2x on the matvec, ~1 % on the token
 
