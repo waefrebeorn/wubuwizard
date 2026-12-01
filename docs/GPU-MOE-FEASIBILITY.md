@@ -333,9 +333,11 @@ forwards, batched arm first so both start from the same cache position):
                    moe batched=81.5 seq=69.4 ms/tok (0.85x)
 
 **Batching makes MoE 17 % worse per token.** It saves 11-14 % end to end only because the non-MoE
-phases amortise; the expert work gets more expensive. That is the measurement saying the quant
-kernels are ARITHMETIC-bound in the dequant unpack, not bandwidth-bound: four tokens through one
-slab is 4x the unpack and 1x the bytes, and the unpack is what costs.
+phases amortise; the expert work gets more expensive. What that proves, without needing a new bench: each token still issues the same MACs (eight experts,
+same dimensions) while the bytes it causes to be read fall to a quarter, and yet it takes 17 % longer.
+A bandwidth-bound kernel cannot behave that way. **The path is not bandwidth-bound.** The likely
+mechanism -- dequant unpack cost, or register/cache pressure from four activation rows through one
+slab -- is a hypothesis, not measured here; what is measured is that reducing bytes does not help.
 
 Which is the strongest argument yet for the GPU lane, and it is a different argument than the one
 this document opened with: the card wins 16-42x on these kernels not because it has more bandwidth
