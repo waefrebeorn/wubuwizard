@@ -807,3 +807,31 @@ It stays opt-in for a second, independent reason: `in2_matvec_quant` is also cal
 inside a region that is already eight-way -- nested parallelism, which would oversubscribe the box. Wiring it
 as a default needs the call to know whether it is already inside a parallel region, and that is a real change
 rather than a flag flip.
+
+### Where the `q` phase goes: not the matvec
+
+`q` is 43.6 ms/token over eight full-attention visits, 5.45 ms each. The matvec inside it is called as
+`in2_matvec_nt(ctx, &L->wq, xn, n_tok, d, qdim, q)` -- a **third** implementation, `in2_matvec_nt` ->
+`in2_matvec_nt_impl`, which neither of the two gates I had tried can reach. That explains why gating
+`in2_matvec_quant_nt` and then `in2_matvec_quant` left the phase unmoved.
+
+Diverting the decode path to the threading wrapper made it **worse**, not better:
+
+    base          q 0.348  kv 0.136  gate_wo 0.321   (sum 1.687 s)
+    nt_impl -> mt q 0.461  kv 0.159  gate_wo 0.405   (sum 1.924 s)   +14 % on the token
+
+So `in2_matvec_nt_impl` already owns the faster route for these shapes, and forcing it through a row-parallel
+wrapper that is 6.2x faster on a bare `wq` matvec costs 14 %. Both things are true at once, which means the
+matvec is **not** what the `q` phase is spending its time on: if it were, replacing it with something 6x faster
+could not have made the phase 32 % slower. The remaining 5 ms a visit is the work around the matvec -- rope,
+the q/k norms, and the layout conversions -- and that is where `q` and `gate_wo` would actually be attacked.
+
+Consequence for `proj_bench`: its `wq` numbers (4.56 ms, 39.3x above floor, 0.73 ms with the thread wrapper)
+describe `in2_matvec_quant_nt`, which the engine does not use for the decoder's projections. They are a real
+measurement of a real function, and they are the wrong function. A bench that does not name the entry point it
+times is measuring the tree, not the engine -- the same defect as the sweep that could not enumerate the
+shipping modes, and the sixth time on this line that the number was right and the reference was wrong.
+
+Reverted; oracle 15/15, 3.59 tok/s. The next step is to instrument *inside* the `q` phase rather than around
+it: split TKPH(0)->TKPH(1) into matvec, rope, norm and layout, because that split is what would say whether
+either phase is worth touching at all.
