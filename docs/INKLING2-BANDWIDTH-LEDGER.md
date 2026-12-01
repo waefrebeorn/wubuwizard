@@ -1471,3 +1471,16 @@ faster single run.
 
 Recorded so nobody re-runs the experiment: batching pays 1.36x at B=4 and 1.54x at B=16 in isolation, and negative
 end to end with the only drafter in the tree.
+
+### Thread placement: tested, neutral (2026-12-02)
+
+The box is 8 P-cores with SMT (cpus 0-15) plus 8 E-cores without (16-23). OpenMP's default placement for 8 threads
+could have been 4 physical cores wearing SMT siblings, so it was worth measuring:
+
+    default OMP=8                                 9.38 tok/s
+    taskset one thread per physical P-core          9.33
+    taskset 16 threads on all P-core siblings       8.00
+    taskset 4 P-cores + 4 E-cores                   9.41
+
+Neutral. The runtime already spreads across physical cores, and adding the SMT siblings back costs 15 %. No placement
+win here, so 8 remains the number, now for a measured reason rather than a sweep's local minimum.
