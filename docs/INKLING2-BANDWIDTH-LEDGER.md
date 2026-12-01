@@ -423,3 +423,22 @@ DRAM — is the limit, which is the same conclusion the earlier standalone IQ2_X
 Next, and it is now a kernel question rather than an architecture question: make the IQ2_XXS row dot consume a full
 4- or 8-row strip per load so the per-row loop overhead and the x-vector reload amortise, then re-run `moe_bench` and
 require both a lower ms and unchanged `logit_gate.py`. The bench makes that a two-number test instead of a guess.
+
+## Located: type 19 has no fused branch, so it row-dequantises to f32 (2026-12-01)
+
+Follow-up to the moe_bench result (8 experts, 1.661 ms, 5 GB/s, 10.0x the floor). The dispatcher in
+`in2_matvec_quant_impl` has a fused branch for **type 16** only:
+
+    :3852   if (ty == 16 && (n_in % 256) == 0 && ...)   -> map_ptr, fused per-row dot, no f32
+
+There is **no branch for type 19**, and the expert gate_up in this file is type 19 (`moe_bench` prints it). So the single
+largest kernel in the forward — 66 % in `moe`, 74 % of that in `gu` — takes the generic fall-through, which dequantises
+each row into `row_stack` as f32 and then dots in float. That is exactly the shape of a 10x bandwidth loss: 1.66 ms for
+8.3 MB is 5 GB/s, while the f32 expansion reads and writes ~4x the weight bytes before any arithmetic happens.
+
+This also explains why the earlier `IN2_IQ2XS_8W` experiment changed nothing in situ: that kernel widens the *IQ2_XS*
+dot, and IQ2_XS is not the type taking this path.
+
+Next is now a small, bounded change with a two-number acceptance test: give type 19 the same fused dispatch type 16 has
+(map the slab, per-row dot on the bytes, no `row_stack`), then require `moe_bench` ms to fall below 1.661 and
+`logit_gate.py` to stay at <= 1e-6. The generic path remains the fallback for short or unaligned shapes.
