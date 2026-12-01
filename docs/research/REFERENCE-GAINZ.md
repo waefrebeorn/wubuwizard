@@ -54,3 +54,33 @@ to harvest this pull. impossible-os is TPM PCR contention and CI work (TODO-13),
    is a per-layer expert slab cache keyed by expert id — the exact thing Maya's `WIN_CPU_MERGE` does in its window.
 2. Only then consider placement: pin the hottest experts' bytes in a buffer that survives the pass, so the read that
    stays is an L3 hit instead of DRAM. The arithmetic is `tools/moe_bench`: 8.3 MB per layer-group, 12 core layers.
+
+## Measured: 56 % of expert reads repeat, and a CPU cache still cannot help (2026-12-01)
+
+`IN2_MOE_IDS=1` on a 12-token run gives 528 router calls with their picks. Consecutive-call Jaccard over the top-8:
+
+    layers 6-17 (the loop core, 33 calls each = 3 passes x 11 steps)   mean 0.376 .. 0.575
+    overall, 504 consecutive pairs                                     mean 0.390
+
+Random overlap over a 176-expert layer would be ~0.045, so 0.390 is **8.7x above chance** — routing is strongly
+concentrated. In set terms, J = k/(16-k) = 0.39 gives k ~= 4.5, i.e. **about 4.5 of the 8 experts read in one pass were
+already read in the previous pass**: ~56 % of the expert bytes per pass are re-reads.
+
+That is exactly the condition Maya's `MAYA_GLM_WIN_CPU_MERGE` exploits, and the numbers say it exists here too. But the
+mechanism does not transfer, and the arithmetic says why:
+
+- The file is already mmap'd, so the page cache *is* a cache; a second RAM copy of an expert is the same DRAM path and
+  the same 5 GB/s.
+- For L3 to serve the re-read, the 8-expert group (~12 MB at 1.5 MB/expert) would have to survive the intervening work.
+  Between layer 6 in pass 1 and layer 6 in pass 2 the schedule walks 11 other layers at ~12 MB each — ~132 MB of traffic
+  through a ~30 MB L3. It is evicted by construction.
+- Reordering to keep it hot is forbidden: the passes are sequential, which is why the redundancy exists at all.
+
+Maya gets its win because its tiers are VRAM and RAM over PCIe — avoiding a *transfer*, not a cache miss. Our engine has
+one tier, so there is nothing to avoid.
+
+**What the measurement is still good for:** it rules out a whole optimisation branch (expert slab caching, hot-set
+pinning) before anyone builds it, which is cheaper than building it. The remaining lever for the MoE is per-thread
+throughput — the same 12 MB in 1.66 ms is ~650 MB/s and ~3.3 GMAC/s per thread, which is instruction-bound inside the
+IQ1_S unpack, and the fused dispatch changing nothing in situ (ty19 0.304 vs 0.294) is consistent with both paths
+already sitting on that same instruction limit.
