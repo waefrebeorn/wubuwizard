@@ -1222,6 +1222,9 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                 sh.file_offset = t->file_offset + bo19;
                 const unsigned char *msrc = wubu_inkling2_map_ptr(ctx, &sh);
                 if (msrc) {
+                    if (getenv("IN2_TY19_TRACE")) { static int _t19n = 0; if (_t19n++ < 8)
+                        fprintf(stderr, "TY19 call n_out=%d n_in=%d elem_off=%lld bytes=%lld\n",
+                                n_out, n_in, (long long)elem_off, (long long)(rb19 * n_out)); }
                     in2_gemv_rows(1, n_in, n_out, rb19, msrc, x, y, in2_dot_iq1s_f32);
                     return WUBU_INKLING2_OK;
                 }

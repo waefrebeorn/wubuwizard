@@ -213,3 +213,7 @@ gen_fast
 f16_oracle_test
 in2_logits
 /bench_f16_converters
+/gen_fast
+/head_bench
+/moe_bench
+/infer_text_gpu
