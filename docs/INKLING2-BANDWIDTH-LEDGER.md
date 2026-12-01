@@ -816,3 +816,46 @@ rate, not scheduling.
 calls go through `in2_matvec_quant` / `in2_matvec_quant_impl`, which are not instrumented. The gu/down cpu-span is the
 trustworthy number for "how much expert work happened"; the per-type table is trustworthy only for "how fast is one
 call of this type".
+
+## The dense Q8_0 projections were running on one thread (2026-12-01, last)
+
+`PHASE8` after the expert work: `q 0.473 kv 0.217 gate_wo 0.532` of a 2.09 s sixteen-token run -- 58 % of the matvec
+time in three phases that all bottom out in one place, the ty8 Q8_0 row loop in `in2_matvec_nt_impl`.
+
+That loop had no `#pragma omp` on it at all:
+
+    for (int i = 0; i < nt; ++i)
+        for (int j = 0; j < n_out; ++j)
+            Y[i * n_out + j] = in2_dot_q8_0_f32(src + j * rb8, X + i * n_in, n_in);
+
+It was written for prefill, where the outer `i` over tokens supplied the parallelism. In decode nt == 1, so all 85
+Q8_0 tensors -- about 300 MB of weights per token -- went through ONE thread while seven sat idle. Row-major, each j
+writes only Y[j]; the split is exact. Adding the pragma:
+
+    tok/s                          4.08  ->  7.37      (16 tokens, 8 threads)
+    PHASE8 q 0.526 kv 0.250 gate_wo 0.661  ->  q 0.381 kv 0.130 gate_wo 0.295
+
+**And a lesson about attribution.** When the pragma was first added I measured 5.75 vs 5.76 and called it nil. That
+reading was true and the conclusion was wrong: the ty8 fast path above it was opt-in at the time, so ty8 was falling
+through to a different branch and the pragma was not on the path being measured. The same pragma is worth +80 % now
+that the block is the default path. *A nil measurement only means nil about the code that actually ran.*
+
+Two things came with it:
+
+- **`IN2_QA8` flipped to default** (`IN2_NO_QA8` restores the fall-through). It had been made opt-in on a 12-token run
+  where it was 2.89 tok/s against 3.49-3.77 -- measured again now: 7.45 vs 5.80, and the gate is 15/15 either way.
+- **`wubu_iq_rows(8)` over split row ranges** (`IN2_NO_ROWS8` restores the f32 row dot). The first version called it
+  once for the whole tensor and measured 4.92 tok/s: it has no internal threading, so that was the maddubs kernel
+  running on one thread and losing to the parallelised f32 loop. Splitting the ROW RANGE (`r0,r1`) across the pool
+  gets both properties: 7.46 / 7.47 / 7.40 against 7.25 / 7.26 / 7.26 base, three of three pairs, +2.8 %.
+
+Thread count is still 8 and still the optimum (re-checked at 7.4 tok/s: 10 and 12 threads cost 3 %).
+
+Progression, interleaved pairs on one binary, oracle green at each step:
+
+    3.97  baseline at the start of the expert work
+    4.70  ty16 + ty19 experts on wubu_iq_rows
+    5.47  ty17 + ty22
+    5.77  ty40 + ty42 (nvfp4, q2_0)
+    7.37  ty8 dense row loop parallelised + QA8 default
+    7.46  rows_q8_0 over split row ranges

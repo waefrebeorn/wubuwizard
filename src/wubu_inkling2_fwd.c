@@ -1446,12 +1446,22 @@ static void in2_gemv_rows(int nt, int n_in, int n_out, int64_t rb,
 {
     const long macs = (long) n_out * (long) (n_in > 0 ? n_in : 1);
     const int par = !omp_in_parallel() && macs >= in2_gemv_min_macs();
+    /* IN2_GEMVW: wall time of the row loop itself, reports every 4000 calls. The q phase has carried an unexplained
+     * ~200 us per call between "the kernel computed this" and "the caller waited this long" for three sessions; this
+     * is the instrument that separates the row loop from everything the call does around it. */
+    const double _gw0 = getenv("IN2_GEMVW") ? in2_now() : 0.0;
     for (int i = 0; i < nt; ++i) {
         const float *xi = X + (size_t) i * (size_t) n_in;
         float *yi = Y + (size_t) i * (size_t) n_out;
         #pragma omp parallel for schedule(static) if(par)
         for (int o = 0; o < n_out; ++o)
             yi[o] = dot(src + (size_t) o * (size_t) rb, xi, n_in);
+    }
+    if (getenv("IN2_GEMVW")) {
+        static double acc; static long n;
+        acc += in2_now() - _gw0; ++n;
+        if (n % 4000 == 0) fprintf(stderr, "GEMVW %ld calls %.3f s = %.1f us/call (n_out=%d n_in=%d par=%d)\n",
+                                   n, acc, acc * 1e6 / (double) n, n_out, n_in, par);
     }
 }
 
@@ -2453,10 +2463,14 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
      * entered even once. Q8_0 is 85 tensors here and its int8 activation is the same order as the 2.8e-3 layer-0
      * divergence this path is meant to remove.
      *
-     * MEASURED, and it is why this is now opt-in (IN2_QA8=1) instead of default:
-     *   12 tokens, 8 threads, AVX2 build      default(QA8)   IN2_NO_QA8=1
-     *   tok/s                                 2.89 (2.9-3.0)  3.49 / 3.72 / 3.77
-     *   PHASE_TYPE ty8                        1.528 s/2504   0.890 s/2504
+     * It was made opt-in on a 12-token measurement that had it at 2.89 tok/s against 3.49-3.77 without it, with
+     * PHASE_TYPE ty8 at 1.528 s against 0.890 s. Re-measured after the expert lane went onto the maddubs kernels,
+     * with the dense projections now the largest share of the token, it reverses and by more:
+     *   16 tokens, 8 threads, interleaved pairs   QA8            IN2_NO_QA8=1
+     *   tok/s                                     7.31/7.38/7.39 5.74/5.74/5.79   (+28 %)
+     *   PHASE8 q 0.381 kv 0.130 gate_wo 0.295     vs q 0.473 kv 0.217 gate_wo 0.532
+     * Oracle gate: GATE PASS 15/15 with it on. The activation rounding it introduces is q8_0 per 32 values, the same
+     * class as the expert routes, and the tokens do not move.
      *   PHASE nt_impl                         2.147 s        1.385 s
      *   generated ids                         identical      identical
      * The basket costs ~24 % of the token rate and removes no divergence this model can see, because it malloc+reads
@@ -2499,7 +2513,7 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
             }
         }
     }
-    if (ty == 8 && (n_in % 32) == 0 && n_out > 0 && getenv("IN2_QA8") != NULL) {
+    if (ty == 8 && (n_in % 32) == 0 && n_out > 0 && getenv("IN2_NO_QA8") == NULL) {
         const int64_t rb8 = gguf_raw_size(8, n_in);
         if (rb8 > 0) {
             unsigned char *slab8 = (unsigned char *)malloc((size_t)rb8 * (size_t)n_out);
@@ -2508,6 +2522,35 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                 const unsigned char *msrc = wubu_inkling2_map_ptr(ctx, &sh);
                 if (msrc || wubu_inkling2_read(ctx, &sh, slab8, rb8 * n_out) == WUBU_INKLING2_OK) {
                     const unsigned char *src = msrc ? msrc : slab8;
+                    /* ROWS8: the same owner the experts moved to. wubu_iq_rows(8) is rows_q8_0 -- the integer maddubs
+                     * kernel over a q8_0 activation, 32 values per instruction -- where the loop below calls
+                     * in2_dot_q8_0_f32 once per row and rebuilds f32 values from the block. Tested opt-in first
+                     * because the row loop, once parallelised, is already 7.4 tok/s. */
+                    if (getenv("IN2_NO_ROWS8") == NULL && (n_in % 32) == 0) {
+                        const int nab = (int) (n_in / 32);
+                        in2_q8_0_blk *aq = (in2_q8_0_blk *) malloc((size_t) nab * sizeof(in2_q8_0_blk));
+                        if (aq) {
+                            const int nth = omp_in_parallel() ? 1 : wubu_in2_threads();
+                            for (int i = 0; i < nt; ++i) {
+                                in2_q8_0_quantise(X + (size_t) i * n_in, nab, aq);
+                                const void *ap[1]; float *op[1];
+                                ap[0] = aq; op[0] = Y + (size_t) i * n_out;
+                                /* wubu_iq_rows has no internal threading -- it fills rows [r0,r1). Called once for
+                                 * the whole tensor it is single-threaded, which is why the first version of this
+                                 * block measured 4.92 tok/s against 7.34 for the parallel f32 loop. Split the ROW
+                                 * RANGE across the pool instead and it gets both: the maddubs kernel and 8 threads. */
+                                #pragma omp parallel for schedule(static) if(nth > 1)
+                                for (int c = 0; c < nth; ++c) {
+                                    const int r0 = (int) ((long long) n_out * c / nth);
+                                    const int r1 = (int) ((long long) n_out * (c + 1) / nth);
+                                    if (r1 > r0)
+                                        wubu_iq_rows(8, (const void *) src, (size_t) rb8, (int) n_in, ap, 1, op, r0, r1);
+                                }
+                            }
+                            free(aq); free(slab8);
+                            return WUBU_INKLING2_OK;
+                        }
+                    }
                     /* ty8 nt-aware: 85 tensors, the largest residue in this dispatcher, and the per-token loop was
                      * streaming each weight once per token. Same block, float activations, so no new activation
                      * format is needed. */
@@ -2535,10 +2578,19 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                         }
                         if (all) { free(slab8); return WUBU_INKLING2_OK; }
                     }
-                    for (int i = 0; i < nt; ++i)
+                    /* PARALLEL OVER ROWS, and this is the whole win. The loop had no omp pragma: it was written for
+                     * prefill, where the outer `i` over tokens supplied the parallelism, so decode (nt=1) ran every
+                     * Q8_0 tensor -- the q, kv and gate_wo phases, ~300 MB of weights per token -- on ONE thread
+                     * while seven sat idle. Each j writes only Y[j]; the row split is exact.
+                     * MEASURED: removing the pragma takes the engine from 7.37 to 4.08 tok/s. An earlier reading of
+                     * "no change" (5.75 vs 5.76) was taken when this block was opt-in and ty8 fell through to a
+                     * different branch, so the pragma was not on the path being measured at all. */
+                    for (int i = 0; i < nt; ++i) {
+                        #pragma omp parallel for schedule(static) if(!omp_in_parallel() && n_out >= 64)
                         for (int j = 0; j < n_out; ++j)
                             Y[(size_t)i * (size_t)n_out + (size_t)j] =
                                 in2_dot_q8_0_f32(src + (size_t)j * (size_t)rb8, X + (size_t)i * n_in, n_in);
+                    }
                     free(slab8);
                     return WUBU_INKLING2_OK;
                 }
