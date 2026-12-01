@@ -7,6 +7,7 @@
  * usage: inkling_gen <n_gen> <token> [token ...]
  */
 #include <stdio.h>
+#include <unistd.h>
 #include <time.h>
 #include <stdlib.h>
 #include <math.h>
@@ -183,8 +184,27 @@ static int pick_token(const float *logits, int V)
 /* Optional: pay CUDA context + PTX JIT here, outside every timer, when the GPU lane is enabled. */
 extern int wubu_cuda_iq2_warm(void) __attribute__((weak));
 
+/* The decode loop enters ~72 parallel regions a token, and libgomp parks the workers when a region ends,
+ * so every one of them pays a wake-up: measured 3.59 tok/s parked versus 3.87 with the workers spinning,
+ * the same binary and the same arithmetic (see docs/GPU-MOE-FEASIBILITY.md). libgomp reads OMP_WAIT_POLICY
+ * once, at its own library init, which is before main -- so setting it here has to be done by starting a
+ * fresh process with it in the environment. The marker stops it recursing, and a caller that has already
+ * chosen a value (including "passive") keeps it. */
+static void in2_keep_workers_spinning(char **argv)
+{
+    static const char *kMark = "IN2_REEXEC_WAIT";
+    if (getenv(kMark)) return;                     /* already re-executed: never loop */
+    if (getenv("OMP_WAIT_POLICY")) return;         /* the caller chose, including passive */
+    if (getenv("IN2_NO_REEXEC")) return;           /* escape hatch for debuggers and profilers */
+    setenv(kMark, "1", 1);
+    setenv("OMP_WAIT_POLICY", "active", 1);
+    execv("/proc/self/exe", argv);
+    /* exec failed: carry on parked rather than not at all */
+}
+
 int main(int argc, char **argv)
 {
+    in2_keep_workers_spinning(argv);
     const double t_proc = wall_now();
     /* The old default was a Windows path (C:/Users/eman5/...), so every Linux run died in gguf_open and the oracle
      * gate reported "produced no IDS line" as if the engine were broken. One default, expressed as a real path on the

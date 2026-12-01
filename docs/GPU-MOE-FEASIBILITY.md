@@ -882,3 +882,19 @@ a measured target to beat: 3.59 -> 3.87 tok/s.
 
 Measured while idling at 53 C, so the spin does not cost thermal headroom on this box today; on a hot run it
 would need re-checking, since spinning keeps the P-cores busy between regions.
+
+### The 8 % is now the default, not an env var
+
+libgomp reads OMP_WAIT_POLICY once, at its own library init, before main -- so setting it in the program is
+not enough by itself. The decode entry re-executes itself once with the variable set (marker prevents
+recursion, a caller's existing choice is respected, IN2_NO_REEXEC escapes):
+
+    no environment at all   3.88 / 3.87 / 3.89 tok/s   mm 0.149
+    IN2_NO_REEXEC=1         3.60 tok/s
+
+So the parked behaviour is now the opt-out rather than the default, and the oracle gate is unchanged at 15/15
+because the arithmetic does not change -- only when the workers sleep.
+
+Note for anyone reading the build output: `dequantize_iq4_xs_row` and `dequantize_iq3_xxs_row` are declared
+implicitly in wubu_inkling2_fwd.c (lines 1928, 2553). That is a latent defect of exactly the kind this line
+has been chasing: an implicit declaration assumes int, and it compiles green.
