@@ -23,10 +23,24 @@ extern "C" int wubu_gpu_moe_supports(int d_model, int d_ff) {
     return (d_model == D_MODEL && d_ff == D_FF) ? 1 : 0;
 }
 
+/* Tables are indexed DIVERGENTLY: in a warp, every lane looks at a different grid entry. Constant
+ * memory only broadcasts when all lanes read the same word, so such lookups serialise. Measured in
+ * the IQ2_XS spike (tools/spike_iq2_xs_gpu.cu): 3.46 GB/s in __constant__ vs 27.77 GB/s in
+ * __device__ -- 8x from one qualifier, parity unchanged. A/B'd on THIS kernel too (tools/
+ * spike_moe_xxs_ab.cu): 12.574 ms -> 1.947 ms per 8-expert call, 6.5x, identical checksum
+ * 2.412229e+02. So __device__ is the DEFAULT and WUBU_MOE_GRID_CONSTANT restores the old placement
+ * for future A/Bs. */
+#ifndef WUBU_MOE_GRID_CONSTANT
+static __device__ uint64_t d_iq2xxs_grid[256];
+static __device__ uint8_t  d_ksigns_iq2xs[128];
+static __device__ uint8_t  d_kmask_iq2xs[8];
+static __device__ uint32_t d_iq3xxs_grid[256];
+#else
 static __constant__ uint64_t d_iq2xxs_grid[256];
 static __constant__ uint8_t  d_ksigns_iq2xs[128];
 static __constant__ uint8_t  d_kmask_iq2xs[8];
 static __constant__ uint32_t d_iq3xxs_grid[256];
+#endif
 static const uint8_t h_kmask_iq2xs[8] = {1, 2, 4, 8, 16, 32, 64, 128};
 
 #include "iq2xxs_grid_data.inc"

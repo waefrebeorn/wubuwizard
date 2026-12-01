@@ -213,6 +213,25 @@ Two things were learned the hard way, both worth more than the kernel:
 
 Projected to a 24-layer token, these two formats alone: **Q2_0 46.5 -> 2.8 ms, IQ2_XS 92.8 -> 5.3 ms**.
 
+## The constant-memory tax was real in the production kernel too
+
+Prediction: `gpu_moe_kernel.cu` keeps its IQ2_XXS grid and sign tables in `__constant__` with the
+same divergent-lookup pattern, so it should pay the same tax. A/B'd on that kernel itself
+(`tools/spike_moe_xxs_ab.cu` drives `wubu_gpu_moe_forward_experts` at its native 2048x512), same
+values, only the memory space changing:
+
+| table space | ms per 8-expert call | GB/s | checksum |
+|---|---|---|---|
+| `__constant__` | 12.574 | 0.5 | 2.412229e+02 |
+| `__device__` | 1.947 | 3.3 | 2.412229e+02 |
+
+**6.5x, identical checksum.** `__device__` is now the default and `WUBU_MOE_GRID_CONSTANT` restores
+the old placement for future A/Bs (re-measured after the flip: 1.930 vs 12.273 ms, same checksum).
+
+Note the absolute rate is still only 3.3 GB/s, against 51 GB/s for the tuned Q2_0 kernel — this
+kernel is one block per expert (one SM) and also pays a 270 KB x 3 PCIe upload per expert per call in
+this harness. The table fix removes a tax; it does not make the kernel good.
+
 ## Risks that remain unmeasured
 
 - VRAM headroom: ~1.2 GiB must hold KV + activations **and** the display's own allocation
