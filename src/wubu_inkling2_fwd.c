@@ -2586,11 +2586,16 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
     if (ty == 14 && (n_in % 256) == 0 && n_out > 0 && getenv("IN2_NO_Q6KERN") == NULL) {
         const int64_t rb14 = gguf_raw_size(14, n_in);
         if (rb14 > 0) {
-            unsigned char *slab14 = (unsigned char *)malloc((size_t)rb14 * (size_t)n_out);
-            if (slab14) {
+            /* The slab is the read-into fallback for a tensor the ctx cannot mmap. It used to be allocated
+             * unconditionally, before anyone asked whether a map existed, and freed again at every exit: 5.8 MB
+             * of mmap/munmap churn on every one of the 42 q calls a token, for a buffer src = msrc ? msrc : slab14
+             * never reads when the map is present. Allocate it only on the path that reads into it. */
+            unsigned char *slab14 = NULL;
+            {
                 wubu_in2_tensor_t sh = *t;
                 const unsigned char *msrc = wubu_inkling2_map_ptr(ctx, &sh);
-                if (msrc || wubu_inkling2_read(ctx, &sh, slab14, rb14 * n_out) == WUBU_INKLING2_OK) {
+                if (!msrc) slab14 = (unsigned char *)malloc((size_t)rb14 * (size_t)n_out);
+                if (msrc || (slab14 && wubu_inkling2_read(ctx, &sh, slab14, rb14 * n_out) == WUBU_INKLING2_OK)) {
                     const unsigned char *src = msrc ? msrc : slab14;
                     /* Q8_K route for Q6_K. The experts already run at 37.2 GMAC/s through _mm256_maddubs_epi16
                      * while this dense path runs at 8.7 GMAC/s through 128-bit SSE over f32, a 4.2x gap on the

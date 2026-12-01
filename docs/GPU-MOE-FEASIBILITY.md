@@ -1274,3 +1274,11 @@ isolation with a micro-benchmark before it is wired anywhere, which is the order
 the first time.
 
 The opt-in route is kept: it is correct, it is gated, and it documents the refutation in place.
+
+### Also neutral, also kept: the 5.8 MB slab that was allocated for nothing
+
+`ty == 14` allocated `slab14` (the full tensor, 5.8 MB for wq) before asking whether the ctx could map it, then
+freed it at every exit -- 42 mmap/munmap pairs per token for a buffer that `src = msrc ? msrc : slab14` never
+reads when the map exists. Allocating only on the read path measures **3.75/3.81/3.83 tok/s against a 3.81/3.86
+baseline: neutral**, because munmapping untouched pages is cheap. Kept anyway -- it is strictly less work at
+identical behaviour, and the comment now says why the buffer exists at all.
