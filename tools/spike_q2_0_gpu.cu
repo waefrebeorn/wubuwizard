@@ -195,7 +195,7 @@ int main(void)
      * i.e. ~745 KB per matrix -- 8x the L2-friendly micro case, where bandwidth rather than latency
      * decides. This is the number a tuned kernel must beat. */
     {
-        const int shapes2[][2] = { {2304, 1152}, {1152, 2304} };
+        const int shapes2[][2] = { {1152, 2304}, {2304, 1152} };
         for (auto &sh : shapes2) {
             const int n_rows = sh[0], n_in = sh[1], nb = (n_in + QK - 1) / QK, reps = 20;
             std::vector<uint8_t> W((size_t)n_rows * nb * BLK);
@@ -238,7 +238,7 @@ int main(void)
     /* Per-layer MoE work: 8 routed experts, each a 2304x1152 matrix. This is what one layer costs,
      * so 24 of these is a token's worth of expert arithmetic in the Q2_0 portion. */
     {
-        const int n_exp = 8, rows_e = 2304, n_in = 1152, reps = 10;
+        const int n_exp = 8, rows_e = 1152, n_in = 2304, reps = 10;
         const int nb = (n_in + QK - 1) / QK, n_rows = n_exp * rows_e;
         std::vector<uint8_t> W((size_t)n_rows * nb * BLK);
         std::vector<float> x, yc(n_rows), yg(n_rows);
@@ -267,7 +267,7 @@ int main(void)
         double worst = 0, sc = 1e-30;
         for (int r = 0; r < n_rows; r++) { worst = std::max(worst, fabs((double)yc[r]-(double)yg[r])); sc = std::max(sc, fabs((double)yc[r])); }
         const double bytes = (double)n_rows * nb * BLK;
-        printf("\n  per-layer (8 experts x 2304x1152, %.1f MB):\n", bytes / 1e6);
+        printf("\n  per-layer (8 experts x 1152x2304, %.1f MB):\n", bytes / 1e6);
         printf("    CPU  %7.3f ms  %6.2f GB/s\n", cms, bytes / (cms * 1e6));
         printf("    GPU  %7.3f ms  %6.2f GB/s   %.2fx   rel=%.1e %s\n",
                gms, bytes / (gms * 1e6), cms / gms, worst / sc, (worst / sc) < 5e-5 ? "OK" : "MISMATCH");

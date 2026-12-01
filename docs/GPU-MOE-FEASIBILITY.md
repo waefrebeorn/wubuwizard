@@ -187,6 +187,32 @@ The micro-test is also ~3500x smaller than a real token's MoE work (192 expert m
 vs 128 rows here), so it does not measure the real regime — it only sets the floor that a real
 kernel must clear.
 
+## Second format: IQ2_XS (1.098 GiB, 6 tensors), and the constant-memory trap
+
+`tools/spike_iq2_xs_gpu.cu` does the same for IQ2_XS: 74-byte blocks (f16 d, 32 code words, 8 packed
+4-bit scales) covering 256 elements in 8 groups of 32, with the warp-per-row shape turned into
+lane-per-32-element-group. Gated against `dot_row_iq2_xs`: **4/4 shapes, rel 1.6e-07 … 2.4e-07**.
+
+Two things were learned the hard way, both worth more than the kernel:
+
+1. **`__constant__` memory is the wrong place for a lookup table indexed divergently.** Every lane
+   reads a different grid entry, and constant memory only broadcasts when all lanes read the same
+   word — otherwise it serialises. Moving the 4 KB grid from `__constant__` to `__device__` (L1/L2
+   resident) took the kernel from **3.46 GB/s to 27.8 GB/s**, i.e. from 2.14x to **17.50x** versus
+   the CPU, with parity unchanged. One qualifier, 8x of throughput.
+2. **Test only shapes the format allows.** `n_in` must be a multiple of 256 for IQ2_XS. My first
+   attempt used `n_in=1152` (4.5 blocks) and "failed" — because the CPU oracle reads a full block
+   past the end of the input, so the two sides disagreed about garbage. That is a bad test, not a
+   bad kernel. Tensor shapes confirm it: `ffn_down_exps` is `[1152, 2304, 128]`, i.e. 1152 output
+   rows by **2304** dot-dimension, which is 9 x 256.
+
+| format | per-layer (8 experts, 6.0-6.1 MB) CPU | GPU | ratio | parity |
+|---|---|---|---|---|
+| Q2_0 | 1.936 ms (3.08 GB/s) | 0.116 ms (51.4 GB/s) | **16.7x** | 2.6e-07 |
+| IQ2_XS | 3.868 ms (1.59 GB/s) | 0.221 ms (27.8 GB/s) | **17.5x** | 1.6e-07 |
+
+Projected to a 24-layer token, these two formats alone: **Q2_0 46.5 -> 2.8 ms, IQ2_XS 92.8 -> 5.3 ms**.
+
 ## Risks that remain unmeasured
 
 - VRAM headroom: ~1.2 GiB must hold KV + activations **and** the display's own allocation
