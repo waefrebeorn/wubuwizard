@@ -1844,3 +1844,23 @@ Remaining for a real two-stream run: allocate a second `in2_kv_t` with `IN2_KV_S
 base, build a `pos[]` + `ids[]` pair for one batched step, and compare each stream's row against running that stream alone.
 The pieces that previously made this impossible -- per-stream conv history, stream-aware offsets, per-token selection, and a
 base-bounded attention window -- are now all in the tree.
+
+### Step 3c: `in2_stream_new()` -- the last missing API (2026-12-02)
+
+A second stream is now three calls:
+
+    int s1 = in2_stream_new(20000);   /* shares the K/V rows, owns its own conv companion, base far from stream 0 */
+    in2_stream_use(s1);               /* g_kv / g_kv2 / g_kv_pos all move together */
+    in2_forward_at(... pos0 = 20000); /* prefill or step that stream */
+
+`in2_stream_new()` allocates the companion from the *existing* instance's `dim`/`n_visit` rather than from a constant, so a
+stream cannot be built with the wrong width. Nothing calls it yet: gate 15/15, and with no second stream the engine is
+byte-identical to before.
+
+Why a base as far as 20000 works without a second 1.36 GB cache: positions index a per-visit ring (`pos % cap`) and validity
+comes from `kpostag`/`vpostag`, so an unwritten slot is not served. Stream 1 at 20000 therefore coexists with stream 0 at 0..n
+in the same rows, and the `jlo = max(window, base)` bound (step 2) keeps each stream's attention inside its own range. That
+is what the segmented cache was for; it turns out the segments are just bases.
+
+So the two-stream harness is now: new -> use -> feed a token at the base -> build `pos[]` and `ids[]` for one batched step ->
+compare each stream's row against that stream run alone. Every call it needs exists.

@@ -734,6 +734,25 @@ int in2_stream_use(int i)
 }
 
 int in2_stream_current(void) { return g_stream_cur; }
+
+/* Create stream N sharing this cache's K/V rows but owning its conv history, at a base position far from stream 0's.
+ * Nothing calls this yet; it exists so a two-stream harness is three calls (new, use, forward) instead of re-deriving the
+ * companion cache. Returns the stream id, or -1. */
+int in2_stream_new(int base)
+{
+    const in2_kv_t *ref = g_streams[0].kv2 ? g_streams[0].kv2 : g_kv2;
+    if (!ref) return -1;
+    const int dim = ref->dim, n_visit = ref->n_visit;
+    for (int i = 1; i < IN2_MAX_STREAMS; ++i) {
+        if (g_streams[i].kv2) continue;
+        if (in2_kv_init(&g_boot2[i], n_visit, dim, 3, 3) != 0) return -1;
+        g_streams[i].kv  = g_streams[0].kv;
+        g_streams[i].kv2 = &g_boot2[i];
+        g_streams[i].base = base;
+        return i;
+    }
+    return -1;
+}
 /* The first absolute position the active stream owns. A token must never attend a row below it, even when the sliding
  * window would reach there: with one stream the base is 0 and every bound below is unchanged. */
 int in2_stream_base(void) { return g_streams[g_stream_cur].base; }
