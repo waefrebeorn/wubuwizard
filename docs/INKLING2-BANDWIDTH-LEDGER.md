@@ -442,3 +442,22 @@ dot, and IQ2_XS is not the type taking this path.
 Next is now a small, bounded change with a two-number acceptance test: give type 19 the same fused dispatch type 16 has
 (map the slab, per-row dot on the bytes, no `row_stack`), then require `moe_bench` ms to fall below 1.661 and
 `logit_gate.py` to stay at <= 1e-6. The generic path remains the fallback for short or unaligned shapes.
+
+## Type 19 wired to the fused dot: 1.37x faster, and it does not agree (2026-12-01)
+
+The dispatch gap above is now closed, and the measurement is unambiguous in both directions:
+
+    generic fall-through (default)    moe_bench 1.661 ms   5.0 GB/s   10.0x floor   PARITY OK
+    fused IQ2_S dot (IN2_I2S_FUSED=1) moe_bench 1.213 ms   6.8 GB/s    7.3x floor   PARITY FAIL
+
+So the fused kernel is **1.37x faster and numerically wrong** on this model's type-19 tensors. It is wired but left
+opt-in; the default path is unchanged and still parity-clean.
+
+Two candidate causes, both cheap to separate: the row byte offset (`gguf_raw_size(19, n_in)` as the stride, and
+`gguf_raw_size(19, elem_off)` as the expert offset) may not match the tensor's real layout, or `in2_dot_iq2s_f32`/
+`in2_dot_iq2s_blk` has a bug the generic path masks because it dequantises first. The separating test is a per-row
+comparison inside `moe_bench`: run one row through both paths (generic dequant+dot versus `in2_dot_iq2s_f32`) and
+print both sums. One row that differs proves the kernel; all rows equal proves the offset arithmetic.
+
+This is the right place to stop pushing: a 1.37x win that changes the output is worth exactly nothing until that test
+runs, and shipping it as a default would have traded the parity the whole session was spent earning.
