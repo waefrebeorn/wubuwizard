@@ -141,6 +141,14 @@ typedef struct {
  * struct is still filled so a caller can print the census). */
 int  wubu_inkling2_load(gguf_ctx *ctx, const wubu_inkling2_cfg_t *cfg,
                         wubu_inkling2_model_t *m);
+
+/* The forward entry points. Two tools used to declare these by hand -- one of them in a comment-shaped way
+ * that the compiler did not check at all (tools/in2_logits.c: "implicit declaration of in2_forward_at"),
+ * the other with a private copy in its own file. One declaration, in the header that owns the type. */
+int in2_forward_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
+                    const int *tokens, int n_tok, float *h, float *logits);
+int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
+                   const int *tokens, int n_tok, int pos0, float *h, float *logits);
 void wubu_inkling2_model_print(const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg);
 
 /* Reads a tensor's raw bytes. Used by the dequantising readers below. */

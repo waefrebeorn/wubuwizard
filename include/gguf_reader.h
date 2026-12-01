@@ -136,6 +136,12 @@ float in2_dot_q4k_f32(const uint8_t *row, const float *x, int n_in);
 float in2_dot_iq2_xxs_f32(const uint8_t *row, const float *x, int n_in);
 void dequantize_iq2_xs_row(const uint8_t *data, float *output, int64_t n_elems);
 void dequantize_iq2_s_row(const uint8_t *data, float *output, int64_t n_elems);
+/* These two were called from wubu_inkling2_fwd.c without a declaration, so the compiler assumed an int return
+ * and could not check the arguments. They return void, so nothing was computed wrongly -- but an implicit
+ * declaration is undefined behaviour that compiles green, and the next signature change would have been silent.
+ * They belong here, with their siblings, because gguf_reader.c is their only definition. */
+void dequantize_iq4_xs_row(const uint8_t *data, float *output, int64_t n_elems);
+void dequantize_iq3_xxs_row(const uint8_t *data, float *output, int64_t n_elems);
 
 // IQ2_XXS block-level operations (for on-the-fly dequant dot product)
 void dequantize_iq2_xxs_block(const uint8_t *block, float *output);

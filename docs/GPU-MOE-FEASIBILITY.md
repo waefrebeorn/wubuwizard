@@ -895,6 +895,9 @@ recursion, a caller's existing choice is respected, IN2_NO_REEXEC escapes):
 So the parked behaviour is now the opt-out rather than the default, and the oracle gate is unchanged at 15/15
 because the arithmetic does not change -- only when the workers sleep.
 
-Note for anyone reading the build output: `dequantize_iq4_xs_row` and `dequantize_iq3_xxs_row` are declared
-implicitly in wubu_inkling2_fwd.c (lines 1928, 2553). That is a latent defect of exactly the kind this line
-has been chasing: an implicit declaration assumes int, and it compiles green.
+The build output also exposed three implicit declarations, now fixed at their single owner rather than
+papered over: `dequantize_iq4_xs_row` and `dequantize_iq3_xxs_row` were called from wubu_inkling2_fwd.c with no
+declaration (they return void, so nothing was computed wrongly, but an implicit declaration assumes `int` and
+cannot check arguments -- undefined behaviour that compiles green), and `in2_forward_at` was declared by hand
+in one tool and not at all in another. All three now live in the headers that own their types, the private copy
+was removed, and the build is at zero warnings of that class.

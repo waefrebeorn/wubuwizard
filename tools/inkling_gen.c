@@ -23,10 +23,6 @@
 static unsigned long in2_faults(void) { return 0; }
 #endif
 
-int in2_forward_seq(gguf_ctx *, const wubu_inkling2_model_t *, const wubu_inkling2_cfg_t *,
-                    const int *, int, float *, float *);
-int in2_forward_at(gguf_ctx *, const wubu_inkling2_model_t *, const wubu_inkling2_cfg_t *,
-                   const int *, int, int, float *, float *);
 static double g_fwd_meas;   /* wall time inside in2_forward_at, to reconcile against in2_lay_sec */
 void in2_set_logits_all(float *);
 int  in2_state_save(void);
