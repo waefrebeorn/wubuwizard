@@ -391,6 +391,44 @@ int main(int argc, char **argv)
                     pos2[0], pos2[1], d0, nz0, cfg.vocab_size, d1, nz1, cfg.vocab_size, am0, am1, (double)la[0], (double)s0[0]);
             return (d0 == 0.0 && d1 == 0.0) ? 0 : 4;
         }
+        if (getenv("IN2_TWO_STREAM_PROBE")) {
+            /* Two sequences, one shared row cache, two conv histories. Stream 1 lives at a base far above stream 0's
+             * positions; the ring plus kpostag makes the gap unservable and jlo = max(window, base) keeps attention
+             * inside each stream. The comparison is stream 1's row: solo step first, rewind, then a batched step whose
+             * second token is the same token at the same position from the same conv state. */
+            extern int  in2_stream_new(int);
+            extern int  in2_stream_use(int);
+            extern void in2_conv_set_ids(const int *);
+            extern void in2_set_pos(const int *);
+            extern void in2_set_logits_all(float *);
+            extern void in2_state_rewind(int);
+            const int B = getenv("IN2_TWO_STREAM_BASE") ? atoi(getenv("IN2_TWO_STREAM_BASE")) : 20000;
+            const int s1 = in2_stream_new(B);
+            if (s1 < 0) { fprintf(stderr, "TWO_STREAM stream_new failed\n"); return 2; }
+            int pre[2] = { tt[0], tt[1] };
+            in2_stream_use(s1);
+            if (in2_forward_at(ctx, &m, &cfg, pre, 2, B, h, logits) != 0) return 3;
+            float *solo = (float *)calloc((size_t)cfg.vocab_size, sizeof(float));
+            if (!solo) return 2;
+            if (in2_forward_at(ctx, &m, &cfg, &tt[1], 1, B + 2, h, solo) != 0) return 3;
+            in2_state_rewind(B + 2);          /* stream 1's rows and conv go back to just after the prefill */
+            in2_stream_use(0);
+            float *both = (float *)calloc((size_t)2 * cfg.vocab_size, sizeof(float));
+            if (!both) return 2;
+            int pos2[2] = { p0, B + 2 };
+            int ids[2]  = { 0, s1 };
+            in2_set_logits_all(both); in2_set_pos(pos2); in2_conv_set_ids(ids);
+            const int rc = in2_forward_at(ctx, &m, &cfg, tt, 2, p0, h, logits);
+            in2_conv_set_ids(NULL); in2_set_pos(NULL); in2_set_logits_all(NULL);
+            if (rc != 0) { fprintf(stderr, "TWO_STREAM batched rc=%d\n", rc); return rc; }
+            double d = 0; int nz = 0;
+            for (int v = 0; v < cfg.vocab_size; ++v) {
+                const double a = fabs((double)both[cfg.vocab_size + v] - (double)solo[v]);
+                if (a > d) d = a; if (a != 0.0) ++nz;
+            }
+            fprintf(stderr, "TWO_STREAM base=%d | stream1 row max|d|=%.3e (%d/%d differ)\n", B, d, nz, cfg.vocab_size);
+            return d == 0.0 ? 0 : 4;
+        }
         if (batched) {
             float *la = (float *)calloc((size_t)2 * cfg.vocab_size, sizeof(float));
             if (!la) { fprintf(stderr, "probe oom\n"); return 2; }

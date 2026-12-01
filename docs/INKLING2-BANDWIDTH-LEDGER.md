@@ -1864,3 +1864,29 @@ is what the segmented cache was for; it turns out the segments are just bases.
 
 So the two-stream harness is now: new -> use -> feed a token at the base -> build `pos[]` and `ids[]` for one batched step ->
 compare each stream's row against that stream run alone. Every call it needs exists.
+
+## 1M context: exact at f32, lossy at q8 -- measured both ways (2026-12-02)
+
+The 1M-token question for local agentic flows, answered by the oracle gate rather than by arithmetic:
+
+    IN2_KV_POS=1048576                     GATE PASS: 15/15 oracle tokens identical   (~69 GB KV, f32)
+    IN2_KV_Q8=1 (default ctx)              FAILS at token 4  (want 220, got 149876)  (~0.6 GB KV, q8)
+    IN2_KV_POS=1048576 IN2_KV_Q8=1         FAILS at token 4                          (~17.5 GB KV, q8)
+
+Three facts, each of which changes the plan:
+
+1. **The 1M sizing is correct.** Allocating 1,048,576 positions per full-attention visit does not change a single token
+   when the rows are f32. The capacity is free *until you use it*: a short sequence over a 1M-sized cache costs what it
+   cost over a 1024-sized one, because the ring only touches the rows it is given.
+2. **f32 1M fits on this machine.** 8 full visits x 1M x 1024 dim x 2 (K,V) x 4 B = 68.7 GB, plus 0.5 GB of sliding rings,
+   against 89 GB available. The gate completed inside it.
+3. **q8 KV is not free fidelity.** It diverges at the fourth generated token -- immediately, not eventually. The 4x
+   capacity saving is paid in tokens, so a 1M context on q8 is a different model, and no throughput number measured on it
+   describes this one.
+
+So for agentic flows on this box the honest envelope is: **1M context with exact tokens costs ~69 GB and fits; 1M at 17.5 GB
+exists but changes the output from the fourth token on.** Anything long-context that must stay oracle-exact has to budget
+for the f32 cache, and anything that budgets 17.5 GB has accepted a lossy model.
+
+This also retires a claim I made earlier in this ledger ("1M context = 17.5 GB"): the number is right, the implication was
+not. The measurement was one gate run away and I should have run it before quoting the figure.
