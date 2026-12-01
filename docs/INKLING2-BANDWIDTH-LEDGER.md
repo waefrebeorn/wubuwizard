@@ -1609,3 +1609,24 @@ sharing position space collide in the mirror before the tags are ever consulted.
 State: contiguous path unchanged and gate-green (15/15, 9.35 tok/s); the position plumbing is inert; the strict-tag
 rule and the disjoint probe are both behind env flags; the mirror's missing sequence dimension is the identified
 blocker for multi-sequence batching.
+
+### The test protocol was wrong too, and fixing it moves row0 from 0 % to 99.5 % agreement (2026-12-02)
+
+The first equivalence run compared a batched forward against single-token forwards started from the state it left
+behind -- and the layer keeps 4-tap conv histories that advance per token, so the singles began from position 11's
+conv, not the prefill's. That invalidated the comparison, not the plumbing. Rewritten to save state, run, restore and
+`in2_state_rewind()` for every arm:
+
+    before: row0 201024/201024 differ, argmax bat=220 seq=8
+    after : row0    966/201024 differ, argmax bat=220 seq=0   (row0 max|d| still 1.000e+30)
+
+Row 0 goes from complete disagreement to **99.5 % agreement**, which says the per-token position plumbing is sound and
+the remaining delta is a specific, findable defect. Row 1 still disagrees everywhere, and the asymmetry is the clue:
+row 1 is the token at the far position, the one whose attention sees the gap.
+
+The candidate is the per-visit decode mirror: `kitag[pos] == visit` is invalidated by visit change but not by
+`in2_state_rewind()`, so a rewound arm reads rows the mirror decoded for the other arm. That is one array and one
+invalidation rule away, and it is now the only known blocker.
+
+Three defects found by building the test, one fixed (the `npos` heap overflow), one instrumented (`IN2_KV_STRICT_TAG`),
+one located but not fixed (mirror + rewind). The default path is untouched throughout: gate 15/15, 9.35-9.40 tok/s.

@@ -219,7 +219,9 @@ float *in2_kv_k(in2_kv_t *kv, int visit, int pos)
          * exists because the contiguous path always writes every position below the head, so 0 can only mean the
          * whole cache is fresh; with positions from different bases (several sequences) the gap slots were never
          * written and were being served as if they held keys, which produced 1e30 rows. */
-        if (getenv("IN2_KV_STRICT_TAG")) { if (tg != pos + 1) return NULL; }
+        static int strict = -1;
+        if (strict < 0) strict = getenv("IN2_KV_STRICT_TAG") != NULL;   /* getenv per row access is not free */
+        if (strict) { if (tg != pos + 1) return NULL; }
         else if (tg == -1 || (tg != 0 && tg != pos + 1)) return NULL;
     }
     if (kv->kmir && kv->kitag && pos < kv->n_pos_max && kv->kitag[pos] == visit)

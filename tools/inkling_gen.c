@@ -359,17 +359,26 @@ int main(int argc, char **argv)
             int pos2[2] = { p0, p0 + gap };
             float *la = (float *)calloc((size_t)2 * cfg.vocab_size, sizeof(float));
             if (!la) return 2;
+            /* The arms must start from IDENTICAL state: the 4-tap conv histories advance per token, so a
+             * single-token run after a batched one begins from the batched run's conv, not the prefill's. Save,
+             * run, restore + rewind for every arm. */
+            extern int in2_state_save(void);
+            extern void in2_state_restore(void);
+            extern void in2_state_rewind(int);
+            float *s0 = (float *)calloc((size_t)cfg.vocab_size, sizeof(float));
+            float *s1 = (float *)calloc((size_t)cfg.vocab_size, sizeof(float));
+            if (!s0 || !s1) return 2;
+            in2_state_save();
+            if (in2_forward_at(ctx, &m, &cfg, &tt[0], 1, pos2[0], h, s0) != WUBU_INKLING2_OK) return 3;
+            in2_state_restore(); in2_state_rewind(pos2[0]);
+            if (in2_forward_at(ctx, &m, &cfg, &tt[1], 1, pos2[1], h, s1) != WUBU_INKLING2_OK) return 3;
+            in2_state_restore(); in2_state_rewind(pos2[0]);
             in2_set_logits_all(la);
             in2_set_pos(pos2);
             int rc = in2_forward_at(ctx, &m, &cfg, tt, 2, p0, h, logits);
             in2_set_pos(NULL);
             in2_set_logits_all(NULL);
             if (rc != WUBU_INKLING2_OK) { fprintf(stderr, "disjoint batched rc=%d\n", rc); return rc; }
-            float *s0 = (float *)calloc((size_t)cfg.vocab_size, sizeof(float));
-            float *s1 = (float *)calloc((size_t)cfg.vocab_size, sizeof(float));
-            if (!s0 || !s1) return 2;
-            if (in2_forward_at(ctx, &m, &cfg, &tt[0], 1, pos2[0], h, s0) != WUBU_INKLING2_OK) return 3;
-            if (in2_forward_at(ctx, &m, &cfg, &tt[1], 1, pos2[1], h, s1) != WUBU_INKLING2_OK) return 3;
             double d0 = 0, d1 = 0; int nz0 = 0, nz1 = 0;
             for (int v = 0; v < cfg.vocab_size; ++v) {
                 const double a0 = fabs((double)la[v] - (double)s0[v]);
