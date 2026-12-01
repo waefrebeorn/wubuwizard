@@ -3662,6 +3662,12 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
             const float *dw = in2_tensor_borrow(ctx, &L->loop_down[s]);
             const float *fw = in2_tensor_borrow(ctx, &L->loop_forget[s]);
             const float *gw = in2_tensor_borrow(ctx, &L->loop_gain[s]);
+            if (s == 0 && getenv("IN2_GATE_DUMP")) { static int _sd; if (!_sd) { _sd = 1;
+                const wubu_in2_tensor_t *_t[3] = { &L->loop_down[0], &L->loop_forget[0], &L->loop_gain[0] };
+                fprintf(stderr, "GATE_TY down=%d forget=%d gain=%d (f32 dequant = 1.12 MB each at rank 64)\n",
+                        _t[0]->info ? (int)_t[0]->info->ggml_type : -1,
+                        _t[1]->info ? (int)_t[1]->info->ggml_type : -1,
+                        _t[2]->info ? (int)_t[2]->info->ggml_type : -1); } }
             float *dst = (s == 0) ? xn : (s == 1 ? xkk : xvv);
             for (int t = 0; t < n_tok; ++t) {
                 float *gated = gated_scratch;
@@ -5316,6 +5322,9 @@ void in2_messages(const float *srcs, int n_src, int n_tok,
 void in2_message_gate(const float *h, const float *message, const float *down, const float *forget,
                       const float *msgp, int d, int rank, float eps, float *out)
 {
+    if (getenv("IN2_GATE_DUMP")) { static int _said; if (!_said) { _said = 1;
+        fprintf(stderr, "GATE_SHAPE d=%d rank=%d down_bytes=%.2f MB\n", d, rank,
+                (double)rank * 2 * d * 4 / 1048576.0); } }
     float *cat = (float *)malloc((size_t)2 * d * sizeof(float));
     float *g = (float *)malloc((size_t)rank * sizeof(float));
     float *rh = (float *)malloc((size_t)d * sizeof(float));

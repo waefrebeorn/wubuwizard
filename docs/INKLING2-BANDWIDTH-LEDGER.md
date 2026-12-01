@@ -1248,3 +1248,25 @@ Final shape of a 120 ms token, everything measured:
 The one item in the list with obvious headroom is now the message gates: 240 us per visit to do six RMS norms and
 nine small f32 matvecs (`rank`-wide), with four `malloc`s and three `calloc`s per call bought every visit. That is the
 next target, and unlike the last four it is a real region with a real number.
+
+### The gates are f32 in the file, and they are 39 % of every byte the token reads (2026-12-02)
+
+Two new dumps answer why 240 us a visit, and neither answer is code:
+
+    GATE_SHAPE d=2304 rank=64 down_bytes=1.12 MB
+    GATE_TY   down=0 forget=0 gain=0        (ggml_type 0 = F32)
+
+`rank` is 64, so each of the three gate tensors is 64 x 4608 f32 = **1.12 MB**, and they are stored **F32 in the
+file** -- there is no quantised source to dot instead, so the "use in2_matvec_nt on the tensor" plan that would have
+cut bytes 4x has nothing to cut. Per token:
+
+    3 tensors x 1.12 MB x 3 slots x 48 visits = 483 MB
+
+against the 1240 MB the whole token reads. **The message gates are the second-largest byte consumer in the model after
+the MoE**, for nine rank-64 matvecs per visit. At the ~42 GB/s those reads actually achieve, that is exactly the 11.5
+ms measured. The cost is the parameter count, not the kernel, the allocation, or the loop.
+
+So the only lever left here is precision, and it is a real one: convert the nine gate tensors per layer to **f16 once
+at load** (340 MB total, held resident) and dot from f16. That halves 483 MB to 241 MB, i.e. ~5.7 ms/token, about +6 %
+end to end -- at the price of a numerically different gate, which must clear the 15/15 oracle before it is kept. That
+is the next piece of work, and it is the first proposal in this thread that reduces bytes rather than relabelling them.
