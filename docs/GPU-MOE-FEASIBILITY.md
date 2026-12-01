@@ -1133,3 +1133,39 @@ millisecond of a token now has a name, and the previous "~65 ms unaccounted" was
 What remains is inside the full-attention layer: 6.3 ms per visit, 28% more than a sliding layer, and only
 `f_loads` and `f_kv+conv` of its FP2 slots report anything (`0.000 s` and `0.038 s` over 8 tokens). Instrumenting
 those slots is the next step, and it is the one path in the model whose internals have never been measured.
+
+### The full-attention layer, measured: 100% attributed, and the MoE share was understated
+
+Printing the FP2 array the full-attention layer fills (`in2_fph`) closes the last path:
+
+    FULLSEQ loads=0.000 mix=0.025 q=0.029 kvconv=0.038 attn=0.043 gate_after=0.068 moe=0.191 | sum=0.397 s
+    VISITSPLIT full-seq=0.397 s                                   <- identical, so the slots partition the layer
+
+Per token that is 49.6 ms, and **the MoE is 23.9 ms of it (48%)**, with gate_after 8.5, attn 5.4, kvconv 4.75,
+q 3.6, mix 3.1, loads 0.0.
+
+Which forces a correction to an earlier conclusion in this file. The MoE was recorded as "67.8 ms of a 275 ms
+token (25%)". Measured now, the `mlp_moe` phase is **97.4 ms/token on sliding layers plus 23.9 on full-attention
+layers = 121 ms, i.e. 46% of the token** -- the largest single item by a wide margin. The routed-expert region
+alone is 72.5 ms (`TOKENWALL region=0.580 s`), so roughly 48 ms of the phase is the dense/shared path and
+post-conv, which no instrument currently splits out. The "25%" was scope, not arithmetic: it counted only the
+routed experts and only the sliding layers.
+
+Complete budget per token (262 ms, 3.82 tok/s):
+
+| component | per token |
+|---|---|
+| sliding layers (40 visits) | 198 ms |
+| -- mlp_moe | 97.4 |
+| -- gate_wo | 34.3 |
+| -- q | 33.8 |
+| -- kv | 15.8 |
+| -- attn | 9.4 |
+| -- relsink / mix / resconv | 5.5 |
+| full-attention layers (8 visits) | 49.6 ms |
+| -- moe | 23.9 |
+| -- gate_after / attn / kvconv / q / mix | 25.7 |
+| outside visits (embed, final norm, LM head) | 13.5 ms |
+
+Every row is measured. Nothing in a token is now unattributed, and the three biggest items are all MoE: 121 ms of
+mlp_moe, of which 72.5 ms is the expert region and ~48 ms is dense-path work that the next instrument must split.
