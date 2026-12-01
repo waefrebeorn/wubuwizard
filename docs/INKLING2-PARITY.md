@@ -4585,3 +4585,35 @@ Coherent end-to-end numbers for 8 tokens, warm:
 
     moe 0.903 s (CPU, 8 threads, AVX2)   nt_impl 0.392 s (dense lane)   gpuq 0.348 s (94% hits)
     sum 1.371 s thread-time  ->  ~171 ms/token summed, against ~206 ms/token wall
+
+## Activation quantisation is NOT the divergence (measured 2026-12-01)
+
+The open question above named `wubu_act_quant.c` as the first suspect for the position-1/5 flips. It is not.
+
+    baseline        : 371 151451 149879 220 41876 30911 149884 220 57101 220 41876
+    IN2_NO_ACTQ=1   : 371 151451 149879 220 41876 30911 149884 220 57101 220 41876
+
+Byte-identical, and still `149884` where the float64 oracle has `11`. The switch does what it says (it skips
+`in2_act_quantise` on the IQ2 rows, wubu_inkling2_fwd.c:1863-1869), so activation quantisation is ruled out as the
+cause with a direct A/B rather than an argument. The divergence is somewhere else: weight dequant, attention, routing,
+or the loop/residual structure.
+
+Two things this run also settled:
+
+- **The oracle is local and is ours to drive**: `mw00/project-maya` `ref/inkling2.py` at `/home/wubu/opt/project-maya`,
+  a float64 teacher-forced forward, wrapped by `tools/parity/inkling2_ref_published.py` for the published
+  `inkling2_loop.` metadata. It imports `numpy` and `torch`; this box has numpy 1.26 now (`python3-numpy`, via apt) and
+  **no torch**, so the wrapper stops at `import torch`. It also carries `--dump-dir`, which saves every seam as `.npy`
+  — that is the stage-gate material, and it is the reason not to bolt on a foreign implementation: the seam names on
+  both sides are already the same vocabulary.
+- **Coherence and parity are separate questions, and only one of them is answered.** The greedy loop
+  ("Astana Kazakhstan Astana") is expected for a 2-bit quant on a bare-id prompt. What is *not* expected is the engine
+  disagreeing with a float64 reference on identical weights: at position 5 the reference's gap is 0.159 and ours is
+  0.960, on the same two candidate tokens in the opposite order. Sampling (added this session, `IN2_TEMP`/`IN2_TOP_K`)
+  makes the loop go away but cannot make the model right — with margins of 0.16-0.50 nats the distribution is nearly
+  flat, so varied text from it is different, not better.
+
+Next, in order: get the float64 seams without torch (project-maya's forward in C11, widening through the
+`wubu-f16-bits` ladder — `f16 <-> f32 <-> f64 <-> f128` as integer bit work, one owner), then compare stage by stage
+from the embedding outward and stop at the first seam whose `rel_L2` exceeds 1e-6. A tolerance is not to be touched on
+the way.
