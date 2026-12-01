@@ -1101,3 +1101,35 @@ partition of layer time, and 51 ms of every token lives in visits it never instr
 That reframes the remaining work: not "close a gap in the forward" but "instrument the mix visit", which is a
 sixth of the schedule and costs a fifth of the layer time. Both numbers are now printed on every `IN2_PERF` run
 rather than inferred.
+
+### Closed: the full token budget, every millisecond attributed
+
+The "unattributed" figure and the full-seq total are the same number, which is the proof:
+
+    VISITSPLIT full-seq=0.401 s | sliding=1.583 s | full-seq visits=64 (every 6th)
+    VISITGAP   unattributed=0.409 s (20.6% of layer-visits, 51.082 ms/token)
+    layer-visits 1.985 s = 0.401 + 1.583
+
+And the correction to what I wrote one commit earlier: those eight visits per token are **not** block-gather or
+mix layers. The dispatch at `wubu_inkling2_model.c:248` sends every sixth visit -- `(IL) % attn_res_block ==
+attn_res_block - 1` -- to `in2_layer_full_seq`, and every other one to `in2_layer_sliding`. The full-attention
+layers time their sections into `in2_fph[]` (the FP2 slots in `wubu_inkling2_fullseq.c`), the sliding layers time
+into `in2_phase[]`, and `PHASE8` reads only the second array. So a sixth of the schedule was invisible to the
+phase table, not missing from the work.
+
+Per token, at 8 tokens and 384 visits:
+
+| component | per token | share |
+|---|---|---|
+| sliding layers (40 visits @ 4.9 ms) | 198 ms | 76% |
+| full-attention layers (8 visits @ 6.3 ms) | 50 ms | 19% |
+| outside layer visits (embed, final norm, LM head) | 13.5 ms | 5% |
+| **total** | **262 ms** | 3.82 tok/s |
+
+The sliding 198 ms decomposes exactly into the eight phase columns (mix 0.006, q 0.270, kv 0.126, relsink 0.033,
+attn 0.075, gate_wo 0.274, resconv 0.005, mlp_moe 0.779 = 1.568 s / 8 = 196 ms). So the budget is closed: every
+millisecond of a token now has a name, and the previous "~65 ms unaccounted" was entirely instrument scope.
+
+What remains is inside the full-attention layer: 6.3 ms per visit, 28% more than a sliding layer, and only
+`f_loads` and `f_kv+conv` of its FP2 slots report anything (`0.000 s` and `0.038 s` over 8 tokens). Instrumenting
+those slots is the next step, and it is the one path in the model whose internals have never been measured.

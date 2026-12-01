@@ -595,6 +595,8 @@ int main(int argc, char **argv)
                       g_fwd_meas, lay, g_fwd_meas > 0 ? 100.0 * lay / g_fwd_meas : 0.0,
                       g_fwd_meas - lay, g_fwd_meas > 0 ? 100.0 * (g_fwd_meas - lay) / g_fwd_meas : 0.0,
                       t_total > 0 ? 100.0 * (g_fwd_meas - t_total) / t_total : 0.0);
+              fprintf(stderr, "VISITSPLIT full-seq=%.3f s | sliding=%.3f s | full-seq visits=%ld (every %dth)\n",
+                      in2_full_sec, in2_slide_sec, in2_lay_n / 6, 6);
               fprintf(stderr, "VISITGAP unattributed=%.3f s (%.1f%% of layer-visits, %.3f ms/token)\n",
                       in2_unacc_sec, lay > 0 ? 100.0 * in2_unacc_sec / lay : 0.0,
                       n_gen > 0 ? in2_unacc_sec * 1e3 / n_gen : 0.0); }
