@@ -120,10 +120,12 @@ int wubu_model_init_safetensors_ssd(wubu_model_t *m, const char *path,
     {
         int pinned[64]; int k = wubu_affinity_pin_pcores(pinned, 64);
         if (k > 0) {
-            setenv("OMP_PROC_BIND", "close", 1);
-            setenv("OMP_PLACES", "cores", 1);
-            setenv("OMP_SCHEDULE", "dynamic,64", 1);
-            fprintf(stderr, "[affinity] pinned engine to %d P-cores (core0=%d)\n",
+            /* Setting OMP_* here does NOT work: libgomp parses those in its own constructor, before
+             * main, so a setenv at load time is invisible (verified with OMP_DISPLAY_ENV -- it went
+             * on reporting PROC_BIND='FALSE'). The pool has to be bound from inside itself, which is
+             * what wubu_affinity_bind_pool does; it is a no-op if the user set OMP_PROC_BIND. */
+            wubu_affinity_bind_pool(0);
+            fprintf(stderr, "[affinity] pinned engine to %d physical cores (core0=%d)\n",
                     k, pinned[0]);
         }
     }

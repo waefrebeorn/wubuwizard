@@ -21,6 +21,7 @@
  * C11 only, no allocation on the read path, no global state.
  */
 #include "wubu_inkling2_kv.h"
+#include "wubu_affinity.h"
 #include "wubu_kv_q8.h"
 #include "wubu_tqvec.h"
 #include <stdio.h>
@@ -144,8 +145,11 @@ int in2_kv_init_pervisit(in2_kv_t *kv, int n_visit, int dim, int window, const i
         if (!kv->tq) { in2_kv_free(kv); return -1; }
         kv->q8   = 1;
         kv->rowq = wubu_tqvec_code_bytes(kv->tq);
-        kv->kq   = (unsigned char *)calloc(1, nrows * kv->rowq);
-        kv->vq   = (unsigned char *)calloc(1, nrows * kv->rowq);
+        /* The quantised store is the largest allocation the engine makes (hundreds of MB), so it
+         * is the one that suffers 4K-page TLB pressure. Request hugepages for it; WUBU_NO_THP=1
+         * falls back so the effect is measurable rather than assumed. */
+        kv->kq   = (unsigned char *)wubu_huge_calloc(1, nrows * kv->rowq);
+        kv->vq   = (unsigned char *)wubu_huge_calloc(1, nrows * kv->rowq);
         kv->kn   = (float *)calloc(nrows, sizeof(float));
         kv->vn   = (float *)calloc(nrows, sizeof(float));
         kv->encsc = (float *)malloc((size_t)dim * sizeof(float));

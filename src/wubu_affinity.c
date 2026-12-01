@@ -10,6 +10,8 @@
 #include "wubu_affinity.h"
 #include "wubu_alloc.h"
 #include <stdlib.h>
+#include <stdint.h>
+#include <sys/mman.h>
 #include <stdio.h>
 #include <string.h>
 #include <sched.h>
@@ -93,6 +95,7 @@ void wubu_affinity_bind_pool(int nthreads) {
     static int done = 0;
     if (done) return;
     done = 1;
+    if (nthreads < 1) nthreads = omp_get_max_threads();   /* 0 = whatever the pool already has */
     if (nthreads < 1) nthreads = 1;
     int cores[256];
     int ncores = wubu_affinity_core_list(cores, 256);
@@ -131,14 +134,45 @@ void wubu_numa_free(void *p) {
 #endif
 }
 
-/* Hugepage-backed buffer for KV arena (item K.99): fewer TLB misses. */
+/* Hugepage-backed buffer for large arenas (KV): fewer TLB misses.
+ *
+ * The previous body aligned to 2 MB and *said* it hinted THP, but never called madvise. With
+ * /sys/kernel/mm/transparent_hugepage/enabled = [madvise] on this box, that means it got zero
+ * hugepages: alignment alone does nothing. It now issues the actual hint, and can be turned off
+ * with WUBU_NO_THP=1 so the effect can be measured instead of believed. */
+static void wubu_hint_thp(void *p, size_t bytes) {
+#if defined(__linux__)
+    if (!p || bytes == 0) return;
+    if (getenv("WUBU_NO_THP")) return;
+#ifdef MADV_HUGEPAGE
+    (void)madvise(p, bytes, MADV_HUGEPAGE);
+#endif
+#else
+    (void)p; (void)bytes;
+#endif
+}
+
 void *wubu_huge_alloc(size_t bytes) {
 #if defined(__linux__)
     void *p = NULL;
     if (posix_memalign(&p, 1 << 21, bytes) != 0) return NULL;  /* 2MB align */
-    /* Hint THP; actual hugepage depends on /sys/kernel/mm/transparent_hugepage */
+    wubu_hint_thp(p, bytes);
     return p;
 #else
     return malloc(bytes);
+#endif
+}
+
+/* Zeroed variant, for arenas that need calloc semantics (the KV quantised storage does). */
+void *wubu_huge_calloc(size_t n, size_t sz) {
+#if defined(__linux__)
+    if (n && sz > SIZE_MAX / n) return NULL;
+    const size_t bytes = n * sz;
+    void *p = calloc(1, bytes);
+    if (!p) return NULL;
+    if (bytes >= (size_t)2 << 20) wubu_hint_thp(p, bytes);   /* only worth hinting when large */
+    return p;
+#else
+    return calloc(n, sz);
 #endif
 }
