@@ -1513,3 +1513,21 @@ so every existing caller and the oracle gate are untouched), then
 
 Parity: with `pos == NULL` nothing changes, so the 15/15 gate is the regression test for the whole refactor; the
 batched path then needs its own equivalence test (N sequences run batched vs one at a time, token-identical).
+
+## Step 1 of continuous batching: per-token positions, landed and gate-green (2026-12-02)
+
+`in2_layer_sliding` and `in2_layer_full_seq` now take a trailing `const int *pos`, and `POS(t)` is
+`pos ? pos[t] : pos0 + t` at every place the layer used to compute an absolute position -- the tau log-scale, the
+causal bound, the kv store/read index, and the attention workspace size (which now takes the max position rather
+than `pos0 + n_tok`). `in2_forward_at`'s signature is untouched: the pointer is installed through `in2_set_pos()`,
+which keeps every existing caller and the entire contiguous path bit-identical.
+
+Verified on the only thing that can be verified yet:
+
+    GATE PASS: 15/15 oracle tokens identical (3 prompt + 12 generated)
+    9.44 tok/s  (was 9.38 -- noise)
+
+So the refactor is a provable no-op on the path the model actually runs, which is the property that makes it safe to
+land before the feature exists. What is NOT yet true: a disjoint-position batch has no equivalence test. That test is
+the next step and it cannot be faked -- it needs two sequences pre-filled at different cache bases, one batched
+forward taking a token from each, and a comparison of each row against its own single-token forward.

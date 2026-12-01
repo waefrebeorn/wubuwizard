@@ -40,11 +40,19 @@ const float *in2_tensor_borrow(gguf_ctx *, const wubu_in2_tensor_t *);
 
 int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
                        int il, float *h, int n_tok, int pos0, const float *blocks, int n_blocks,
-                       const float *msgs)
+                       const float *msgs, const int *pos)
 {
     const wubu_in2_layer_t *L = &m->layer[il];
     const int d = cfg->d_model, NH = cfg->n_head, NKV = cfg->n_kv_head, HD = cfg->head_dim;
     const int qdim = NH * HD, kdim = NKV * HD, DREL = 16, EXT = 1024;
+    /* pos == NULL is the contiguous batch every existing caller produces (position pos0 + t). A non-NULL array
+     * carries one absolute position per token, which is what several independent sequences sharing one cache
+     * need: sequence i sits at its own base + len, so a batch can serve N streams at once. Nothing else in the
+     * layer changes -- the same code runs with POS(t) == pos0 + t when pos is NULL, so the oracle gate is the
+     * regression test for the contiguous path. */
+    #define POS(t) (pos ? (pos)[(size_t)(t)] : (pos0 + (t)))
+    int _maxp = pos0 + (n_tok > 0 ? n_tok - 1 : 0);
+    if (pos) { for (int _t = 0; _t < n_tok; ++_t) if (pos[_t] > _maxp) _maxp = pos[_t]; }
     int vvis = 0, kv_pos0 = pos0;
     in2_kv_t *kv = in2_kv_current(&vvis, &kv_pos0);
     if (!kv) kv_pos0 = pos0;
@@ -169,7 +177,7 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
          * It scales the relative-bias query as well as q (llama.cpp inkling2.cpp:357-358), which the
          * port previously missed - invisible at short context, wrong past the floor. */
         const float tau = 1.0f + cfg->log_scale_alpha *
-            logf(fmaxf(((float)(pos0 + t) + 1.0f) / (float)cfg->log_scale_floor, 1.0f));
+            logf(fmaxf(((float)(POS(t)) + 1.0f) / (float)cfg->log_scale_floor, 1.0f));
         for (int i = 0; i < qdim; ++i) qt[i] *= tau;
     }
     /* FP2(2) closes at the end of the q loop. It used to sit 45 lines lower, past the k/v borrows and six callocs,
@@ -227,7 +235,7 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
             }
             in2_l2_clip(q, qcl, NH, HD, cfg->qk_clip);
             const float tau3 = 1.0f + cfg->log_scale_alpha *
-                logf(fmaxf(((float)(pos0) + 1.0f) / (float)cfg->log_scale_floor, 1.0f));
+                logf(fmaxf(((float)(POS(0)) + 1.0f) / (float)cfg->log_scale_floor, 1.0f));
             for (int i = 0; i < qdim; ++i) q[i] *= tau3;
         }
         if (kv) {
@@ -284,10 +292,10 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
             /* Stored here, before attention: the read path serves these same rows, and the earlier attempt wrote V
              * only at the end of the layer, so the same visit read calloc'd zeros. */
             if (kv) {
-                float *ck = in2_kv_k(kv, vvis, kv_pos0 + t);
-                float *cv = in2_kv_v(kv, vvis, kv_pos0 + t);
-                in2_kv_store_post_k(kv, vvis, kv_pos0 + t, k + (size_t)t * kdim);
-                in2_kv_store_post_v(kv, vvis, kv_pos0 + t, v + (size_t)t * kdim);
+                float *ck = in2_kv_k(kv, vvis, POS(t));
+                float *cv = in2_kv_v(kv, vvis, POS(t));
+                in2_kv_store_post_k(kv, vvis, POS(t), k + (size_t)t * kdim);
+                in2_kv_store_post_v(kv, vvis, POS(t), v + (size_t)t * kdim);
                 /* raw rows are pushed by the conv branch above, once each */
             }
         }
@@ -313,8 +321,8 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
     float *bias = (float *)calloc((size_t)NH * EXT, sizeof(float));
     float *sink = (float *)calloc((size_t)n_tok * NH, sizeof(float));
     /* sized for the visible prefix, not the batch: with a cache n_key = pos0 + t + 1 */
-    float *logit = (float *)malloc(sizeof(float) * ((size_t)n_tok + (size_t)pos0 + 1u));
-    float *alpha = (float *)malloc(sizeof(float) * ((size_t)n_tok + (size_t)pos0 + 1u));
+    float *logit = (float *)malloc(sizeof(float) * ((size_t)_maxp + 1u));
+    float *alpha = (float *)malloc(sizeof(float) * ((size_t)_maxp + 1u));
     float *attn_out = (float *)calloc((size_t)n_tok * qdim, sizeof(float));
     if (!(Wrel && rcl && P && Wsk && rs && bias && sink && logit && alpha && attn_out)) rc = WUBU_INKLING2_ERR_IO;
 
@@ -344,7 +352,7 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
                  * No effect below the 8192 floor, which is why it survived every short-context check. */
                 {
                     const float tau = 1.0f + cfg->log_scale_alpha *
-                        logf(fmaxf(((float)(pos0 + t) + 1.0f) / (float)cfg->log_scale_floor, 1.0f));
+                        logf(fmaxf(((float)(POS(t)) + 1.0f) / (float)cfg->log_scale_floor, 1.0f));
                     if (tau != 1.0f) for (int i = 0; i < NH * DREL; ++i) rs_t[i] *= tau;
                 }
                 in2_rel_bias_table(rs_t, P, NH, DREL, EXT, bias_t);
@@ -353,7 +361,7 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
                 for (int hh = 0; hh < NH; ++hh) {
                     const int kvh = hh / (NH / NKV);
                     int n_key = 0;
-                    const int gp = kv_pos0 + t;
+                    const int gp = POS(t);
                     /* the cache is a ring over the window, so keys older than it are no longer resident */
                     const int jstart = (g_kv_window > 0 && gp + 1 > g_kv_window) ? gp + 1 - g_kv_window : 0;
                     for (int j = jstart; j <= gp; ++j) {      /* causal, global positions */

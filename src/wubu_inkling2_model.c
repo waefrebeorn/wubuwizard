@@ -47,14 +47,20 @@ int in2_matvec_quant(gguf_ctx *, const wubu_in2_tensor_t *, int64_t, const float
 void in2_rmsnorm_unweighted(const float *x, int n, float eps, float *out);
 void in2_rmsnorm(const float *x, const float *w, int n, float eps, float *out);
 void in2_matvec(const float *W, const float *x, int n_in, int n_out, float *y);
+/* Installed by whoever drives a multi-sequence batch; NULL restores the contiguous single-sequence behaviour.
+ * It is a scope pointer rather than a parameter so that in2_forward_at's signature -- and its many callers -- stay
+ * exactly as they are, and so the contiguous path is provably untouched. */
+static const int *in2_pos_cur = NULL;
+void in2_set_pos(const int *pos) { in2_pos_cur = pos; }
+
 int  in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
                        int il, float *h, int n_tok, int pos0, const float *blocks, int n_blocks,
-                       const float *msgs);
+                       const float *msgs, const int *pos);
 void in2_messages(const float *srcs, int n_src, int n_tok,
                   const float *qres, const float *qkv, int li, int d, float eps, float *out);
 int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
                         int il, float *h, int n_tok, int pos0, const float *blocks, int n_blocks,
-                        const float *msgs);
+                        const float *msgs, const int *pos);
 int  in2_embed(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
                int token, float *out);
 float *in2_tensor_to_f32(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t *n_out);
@@ -246,9 +252,9 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
         const float *_bs = blocks;                                                      \
         const int _bn = use_pass_bank ? pass_bank_n : n_blocks;                          \
         if ((IL) % cfg->attn_res_block == cfg->attn_res_block - 1)                     \
-            rc = in2_layer_full_seq(ctx, m, cfg, (IL), h, n_tok, pos0, _bs, _bn, (MSG)); \
+            rc = in2_layer_full_seq(ctx, m, cfg, (IL), h, n_tok, pos0, _bs, _bn, (MSG), in2_pos_cur); \
         else                                                                            \
-            rc = in2_layer_sliding(ctx, m, cfg, (IL), h, n_tok, pos0, _bs, _bn, (MSG)); \
+            rc = in2_layer_sliding(ctx, m, cfg, (IL), h, n_tok, pos0, _bs, _bn, (MSG), in2_pos_cur); \
         { const char *_dp = getenv("IN2_DUMP_L");                                       \
           if (_dp && atoi(_dp) == (IL)) {                                               \
               char _p[512]; snprintf(_p, sizeof _p,                                     \

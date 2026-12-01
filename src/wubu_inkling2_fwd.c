@@ -798,7 +798,7 @@ void in2_kv_attach(in2_kv_t *kv, int pos0)
 
 int  in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
                        int il, float *h, int n_tok, int pos0, const float *blocks, int n_blocks,
-                       const float *msgs);
+                       const float *msgs, const int *pos);
 void in2_messages(const float *srcs, int n_src, int n_tok,
                   const float *qres, const float *qkv, int li, int d, float eps, float *out);
 void in2_message_gate(const float *h, const float *message, const float *down, const float *forget,
@@ -3546,9 +3546,16 @@ static void in2_softmax_sink(const float *logits, int n_key, float sink, float *
 
 int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
                       int il, float *h, int n_tok, int pos0, const float *blocks, int n_blocks,
-                      const float *msgs)
+                      const float *msgs, const int *pos)
 {
     const wubu_in2_layer_t *L = &m->layer[il];
+    /* Same contract as the full-attention path: pos == NULL means the contiguous batch (pos0 + t) that every
+     * existing caller produces; a non-NULL array is one absolute position per token, for several sequences
+     * sharing one cache. The non-cache recompute path indexes the batch buffer as (j - pos0), which only makes
+     * sense contiguously, so a disjoint batch is served from the cache. */
+    #define POS(t) (pos ? (pos)[(size_t)(t)] : (pos0 + (t)))
+    int _maxp = pos0 + (n_tok > 0 ? n_tok - 1 : 0);
+    if (pos) { for (int _t = 0; _t < n_tok; ++_t) if (pos[_t] > _maxp) _maxp = pos[_t]; }
     const int d = cfg->d_model, NH = cfg->n_head, NKV = cfg->n_kv_head, HD = cfg->head_dim;
     const float eps = cfg->rms_eps;
 
@@ -3979,7 +3986,7 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
      * allocating n_tok + pos0 + 1 grew this scratch linearly with context and re-touched a bigger block every token.
      * Freed each visit, but glibc keeps the arena: measured 4.5 MB/token of RssAnon growth, dozens of 64 MB arena
      * chunks, heading for OOM a few thousand tokens in. The window is the real bound. */
-    const size_t key_cap = ((size_t)(EXT > 0 ? EXT : (n_tok + pos0 + 1)) + (size_t)n_tok + 1u);
+    const size_t key_cap = ((size_t)(EXT > 0 ? EXT : (_maxp + 1)) + (size_t)n_tok + 1u);
     float *lg_all, *al_all;   /* aliases so the parallel body can shadow 'logits'/'alpha' with its own slice */
     float *alpha = (float *)calloc(key_cap * (size_t)nthreads_attn, sizeof(float));
     float *logits = (float *)calloc(key_cap * (size_t)nthreads_attn, sizeof(float));
@@ -4009,7 +4016,7 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
                 /* Positions are addressed globally so the same loop serves a full recompute (pos0 = 0, every key
                  * local) and an incremental step (pos0 = already-cached prefix, keys read from the cache). With no
                  * cache attached the lookup is the local array and the arithmetic is bit-identical to before. */
-                const int gp = pos0 + t;
+                const int gp = POS(t);
                 if (il == 6 && getenv("IN2_KROW") && t == 0 && hh == 0) {
                     const float *sk = g_kv ? in2_kv_k(g_kv, vvis, 0) : k;
                     const float *sv = g_kv ? in2_kv_v(g_kv, vvis, 0) : v;
