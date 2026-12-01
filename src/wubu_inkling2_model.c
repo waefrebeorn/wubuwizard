@@ -163,7 +163,7 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
      * Assemble the two globals from the per-block tensors, same rows, same order as the reference's own wrapper. */
     int q_owned = 0;
     const int n_core = cfg->loop_core_end - cfg->loop_core_start;
-    if ((!qres || !qkv) && n_core > 0) {
+    if ((!qres || !qkv) && n_core > 0 && getenv("IN2_NO_MSGQ") == NULL) {   /* IN2_NO_MSGQ=1 reproduces the pre-fix behaviour (msgs NULL for passes 2/3) */
         float *ar = (float *)calloc((size_t)2 * n_core * d, sizeof(float));
         float *ak = (float *)calloc((size_t)2 * n_core * d, sizeof(float));
         if (ar && ak) {
