@@ -970,11 +970,12 @@ the q phase, not `gate`.
     IN2_THREADS=16                                    1.78 tok/s     -> 16 is WORSE than 8, as measured before
 
 So the q matvec goes through `in2_gemv_rows(..., in2_dot_q6k_f32)`, which already threads over output rows
-above 65 536 MACs, and that threading is worth 2.44x of a possible 8. The reason is not scheduling: serial
-throughput is 0.13 GMAC/s, which is far too low to be a bandwidth or division-of-labour problem, and the
-block kernel behind it (`in2_dot_q6k_blk`, gguf_reader.c:1065) contains **no AVX2 at all** -- it is 128-bit
-SSE with a `double total` accumulator, while the same repository already ships AVX2 int8 kernels for the IQ2
-family. Threading a slow kernel multiplies a slow number.
+above 65 536 MACs, and that threading is worth 2.44x of a possible 8. The reason is not scheduling. I first wrote that serial throughput was 0.13 GMAC/s -- that figure was
+*derived* from an assumed number of q matvecs a token, which I never counted, so it is withdrawn; only the
+phase totals above are measured. What is a fact, read from the source, is that the block kernel behind it
+(`in2_dot_q6k_blk`, gguf_reader.c:1065) contains **no AVX2 at all**: it is 128-bit SSE with a `double total`
+accumulator, while the same repository already ships AVX2 int8 kernels for the IQ2 family. Threading a slow
+kernel multiplies a slow number, and 2.44x from 8 threads is what that looks like.
 
 A correction to the attempt that produced this: I first parallelised the row loop inside
 `quantized_matmul_batched` for the few-token case. It measured **exactly unchanged** (`mm` 0.182 -> 0.183),
