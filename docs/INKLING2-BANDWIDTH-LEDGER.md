@@ -1696,3 +1696,21 @@ thing -- a gap has no single-token equivalent -- and specifies the replacement (
 
 Step 1 of that plan is a pure refactor with a bit-identical gate as its proof; it is the right place for the next
 session to start, and it is deliberately not half-done here.
+
+### Multi-sequence step 1 landed: N streams, one active (2026-12-02)
+
+`in2_stream_t { kv, kv2, base }`, an array of eight, and `in2_stream_attach()` / `in2_stream_use()` / `in2_stream_current()`.
+`in2_stream_use()` is the seam that moves `g_kv`, `g_kv2` and `g_kv_pos` together, so a stream switch is one call rather
+than three assignments that can drift apart.
+
+The conv-only companion was bootstrapped once per **process** (`if (!g_kv2 && ...)` with a function-static `boot2`); it is
+now bootstrapped once per **stream** (`g_boot2[IN2_MAX_STREAMS]`, guarded on `g_streams[cur].kv2`). That was the one place
+where "one stream" and "many streams" were not the same code path, and it is why this step is a real change and not a
+mechanical rename.
+
+Verified: `GATE PASS: 15/15`, 9.14-9.49 tok/s (noise around the 9.35 baseline). Nothing attaches a second stream yet, so the
+behaviour is exactly what it was -- which is the property that lets this land before the feature exists, the same way the
+per-token positions did.
+
+Step 2 is now the interesting one: `base` is recorded and never read. Making the kv index `base + relative_pos` and the
+attention bound `max(base, jstart)` is where a second stream starts to mean something.

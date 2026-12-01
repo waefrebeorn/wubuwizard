@@ -705,6 +705,36 @@ void in2_kv_begin(int pos0) { g_visit = 0; g_kv_pos = pos0; }
  * produced different tokens from a full recompute: K and V were cached, these two were still pad-with-zeros. */
 static in2_kv_t *g_kv2;
 
+/* --- Per-stream state, step 1: N streams, one active ------------------------------------------------
+ * A stream is a pair of cache instances (rows + the residual-stream conv, and the conv-only companion) plus the base
+ * position it owns. That is all the state this engine keeps per sequence: the 4-tap conv history already lives inside
+ * in2_kv_t as kraw/vraw, so nothing needs lifting out of the hot path. With one stream attached the pointers are
+ * byte-for-byte what the single-stream code used, which is what makes this inert until a second stream exists. */
+#define IN2_MAX_STREAMS 8
+typedef struct { in2_kv_t *kv; in2_kv_t *kv2; int base; } in2_stream_t;
+static in2_stream_t g_streams[IN2_MAX_STREAMS];
+static int          g_stream_cur = 0;
+static in2_kv_t     g_boot2[IN2_MAX_STREAMS];   /* one conv-only companion per stream */
+
+int in2_stream_attach(int i, in2_kv_t *kv, in2_kv_t *kv2, int base)
+{
+    if (i < 0 || i >= IN2_MAX_STREAMS) return -1;
+    g_streams[i].kv = kv; g_streams[i].kv2 = kv2; g_streams[i].base = base;
+    return 0;
+}
+
+int in2_stream_use(int i)
+{
+    if (i < 0 || i >= IN2_MAX_STREAMS) return -1;
+    g_stream_cur = i;
+    if (g_streams[i].kv)  g_kv  = g_streams[i].kv;
+    if (g_streams[i].kv2) g_kv2 = g_streams[i].kv2;
+    g_kv_pos = g_streams[i].base;
+    return 0;
+}
+
+int in2_stream_current(void) { return g_stream_cur; }
+
 /* Sequence-state rollback for speculative verification. g_kv carries the residual stream's 4-tap conv history, g_kv2 the
  * attention-output and MoE convs (window 3). Save before verifying drafts, restore + rewind when fewer are accepted than
  * were verified, and replay the accepted tokens so both histories are rebuilt at the true prefix. */
@@ -3755,18 +3785,20 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
                 rows[v] = (v < 48 && (v % rb) == (rb - 1)) ? ctx : (swa < ctx ? swa : ctx);
             if (in2_kv_init_pervisit(&boot, 72, kdim, swa, rows) == 0) {
                 g_kv = &boot; g_kv_window = swa;
+                g_streams[g_stream_cur].kv  = &boot;
+                g_streams[g_stream_cur].base = 0;
                 fprintf(stderr, "KV    ctx=%d rows/visit: %d full x %d + %d sliding x %d = %.1f MB\n",
                         ctx, 8, ctx, 64, swa, (double) in2_kv_bytes(&boot) / 1048576.0);
             }
             free(rows);
         }
     }
-    if (!g_kv2 && in2_kv_enabled()) {
+    if (!g_streams[g_stream_cur].kv2 && in2_kv_enabled()) {   /* per stream, not per process */
         /* The residual and MoE convs only ever need the last three rows, so this record is a 3-row window per
          * visit rather than a position ring: 72 x 3 x 2304 x 4 B x 2 = 4 MB, against 1.36 GB if it were sized
          * like the K/V cache. */
-        static in2_kv_t boot2;
-        if (in2_kv_init(&boot2, 72, d, 3, 3) == 0) g_kv2 = &boot2;
+        in2_kv_t *boot2 = &g_boot2[g_stream_cur];
+        if (in2_kv_init(boot2, 72, d, 3, 3) == 0) { g_kv2 = boot2; g_streams[g_stream_cur].kv2 = boot2; }
     }
     /* pinned for the whole layer: the store advances g_visit at the end, so attention must not re-read it or it
      * would attend to the next visit's empty rows */
