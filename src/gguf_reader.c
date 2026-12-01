@@ -2357,8 +2357,11 @@ static float in2_dot_iq2_xxs_blk_fast(const uint8_t *block, const float *x)
 float in2_dot_iq2_xxs_f32(const uint8_t *row, const float *x, int n_in)
 {
     const int nb = n_in / QK_K;
+    /* The AVX2 block dot is the default. Measured on the 2304x2304 IQ2_XXS down/gate_up experts (12 tokens, 8
+     * threads): PHASE_EXPTYPE ty16 0.592 s -> 0.380 s (-36 %) and generated ids byte-identical, so the scalar block
+     * was simply the slower of two exact paths. IN2_SLOW_IQ2XXS restores it for a parity A/B. */
     static int fast = -1;
-    if (fast < 0) fast = getenv("IN2_FAST_IQ2XXS") != NULL;
+    if (fast < 0) fast = getenv("IN2_SLOW_IQ2XXS") == NULL;
     double sum = 0.0;
     for (int b = 0; b < nb; ++b) {
         const uint8_t *blk = row + (size_t)b * IQ2_XXS_BLOCK_SIZE;
