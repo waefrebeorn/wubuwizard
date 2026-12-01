@@ -2607,6 +2607,33 @@ static int in2_avx2(void) { static int c = -1; if (c < 0) c = __builtin_cpu_supp
  * and this dot is not where the time goes. */
 static float in2_attn_dot(const float *a, const float *b, int n)
 {
+#if defined(__x86_64__) || defined(_M_X64)
+    /* Same DOUBLE accumulation as the scalar loop -- the note above is about a float version, and that is not what
+     * this is. What changes is only how many instructions it takes: 8 floats are widened and FMA'd as two __m256d
+     * vectors instead of 8 scalar (convert, convert, multiply, add) sequences, then reduced once.
+     *
+     * The "this dot is not where the time goes" line above was measured at a 5-token prefix, where attention is
+     * 0.92 ms/token and invisible. Measured at 384 tokens with IN2_ATTN_PARTS: 24.65 ms/token, 73 % of it in this
+     * key loop, growing linearly with context. At the compression trigger this engine is configured for, it is the
+     * single largest cost in the forward. A conclusion about where time goes has to name the context length. */
+    if (in2_avx2() && n >= 8) {
+        __m256d a0 = _mm256_setzero_pd(), a1 = _mm256_setzero_pd();
+        int i = 0;
+        for (; n - i >= 8; i += 8) {
+            const __m256 av = _mm256_loadu_ps(a + i);
+            const __m256 bv = _mm256_loadu_ps(b + i);
+            a0 = _mm256_fmadd_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(av)),
+                                 _mm256_cvtps_pd(_mm256_castps256_ps128(bv)), a0);
+            a1 = _mm256_fmadd_pd(_mm256_cvtps_pd(_mm256_extractf128_ps(av, 1)),
+                                 _mm256_cvtps_pd(_mm256_extractf128_ps(bv, 1)), a1);
+        }
+        const __m256d s4 = _mm256_add_pd(a0, a1);
+        const __m128d s2 = _mm_add_pd(_mm256_castpd256_pd128(s4), _mm256_extractf128_pd(s4, 1));
+        double acc = _mm_cvtsd_f64(s2) + _mm_cvtsd_f64(_mm_unpackhi_pd(s2, s2));
+        for (; i < n; ++i) acc += (double)a[i] * (double)b[i];
+        return (float)acc;
+    }
+#endif
     double acc = 0.0;
     for (int i = 0; i < n; ++i) acc += (double)a[i] * (double)b[i];
     return (float)acc;
@@ -3276,8 +3303,14 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
     float *attn_out = (float *)calloc((size_t)n_tok * qdim, sizeof(float));
     /* sized for the visible window, not the batch: with a cache n_key = min(pos0+t+1, EXT) and a 1-token step at
      * pos0 = 3 writes four entries into a one-element buffer (that is the silent death on step 1). */
-    float *alpha = (float *)calloc((size_t)n_tok + (size_t)pos0 + 1u, sizeof(float));
-    float *logits = (float *)calloc((size_t)n_tok + (size_t)pos0 + 1u, sizeof(float));
+    /* One slice per thread: the head loop is parallel now (heads write disjoint attn_out slices), so the logits/alpha
+     * workspaces can no longer be shared. Capacity is unchanged -- only multiplied by the thread count. */
+    const int nthreads_attn = omp_get_max_threads();
+    const size_t key_cap = ((size_t)n_tok + (size_t)pos0 + 1u);
+    float *lg_all, *al_all;   /* aliases so the parallel body can shadow 'logits'/'alpha' with its own slice */
+    float *alpha = (float *)calloc(key_cap * (size_t)nthreads_attn, sizeof(float));
+    float *logits = (float *)calloc(key_cap * (size_t)nthreads_attn, sizeof(float));
+    lg_all = logits; al_all = alpha;
     if (attn_out && alpha && logits && rc == WUBU_INKLING2_OK) {
         if (g_ap_on < 0) {
             g_ap_on = getenv("IN2_ATTN_PARTS") ? 1 : 0;
@@ -3288,7 +3321,15 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
             /* bias table from the already-clipped per-token relative vector */
             in2_rel_bias_table(rs_all + (size_t)t * NH * DREL, P, NH, DREL, EXT, bias);
             IN2_NAST("bias", bias, (int64_t)NH * EXT);
+            /* Heads are independent: each writes attn_out[t][hh], reads only the bias/sink tables and the KV. Parallel
+             * over heads therefore changes no arithmetic -- every head computes exactly what it computed serially --
+             * which is why the reference ids stay identical rather than merely close. The head loop was the remaining
+             * single-threaded region in the forward; at 192 tokens of context the attention core was 20 % of the wall
+             * and all of it ran on one core. */
+            #pragma omp parallel for schedule(static)
             for (int hh = 0; hh < NH; ++hh) {
+                float *logits = lg_all + (size_t)omp_get_thread_num() * key_cap;
+                float *alpha  = al_all + (size_t)omp_get_thread_num() * key_cap;
                 double _a0 = 0.0, _a1 = 0.0;
                 if (g_ap_on) _a0 = omp_get_wtime();
                 const int kvh = hh / kvh_stride;
@@ -3303,6 +3344,8 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
                             g_kv ? "cache" : "local", pos0, gp + 1,
                             sk ? sk[0] : 0.f, sk ? sk[1] : 0.f, sv ? sv[0] : 0.f, sv ? sv[1] : 0.f);
                 }
+                /* 1/sqrt(HD) was recomputed per (head, key): 9216 sqrt+div per token at 384 keys. Loop-invariant. */
+                const float inv_sqrt_hd = 1.0f / sqrtf((float)HD);
                 const int j0 = (gp + 1 > EXT) ? (gp + 1 - EXT) : 0;
                 int n_key = 0;
                 for (int j = j0; j <= gp; ++j) {
@@ -3316,12 +3359,16 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
                     } else {
                         kb = k + (size_t)(j - pos0) * kdim + kvh * HD;
                     }
-                    logits[n_key] = in2_attn_dot(qa, kb, HD) * (1.0f / sqrtf((float)HD)) + bias[hh * EXT + dist];
+                    logits[n_key] = in2_attn_dot(qa, kb, HD) * inv_sqrt_hd + bias[hh * EXT + dist];
                     ++n_key;
                 }
-                if (g_ap_on) { _a1 = omp_get_wtime(); g_ap[0] += _a1 - _a0; _a0 = _a1; }
+                if (g_ap_on) { _a1 = omp_get_wtime(); 
+                    #pragma omp atomic
+                    g_ap[0] += _a1 - _a0; _a0 = _a1; }
                 in2_softmax_sink(logits, n_key, sink[(size_t)t * NH + hh], alpha);
-                if (g_ap_on) { _a1 = omp_get_wtime(); g_ap[1] += _a1 - _a0; _a0 = _a1; }
+                if (g_ap_on) { _a1 = omp_get_wtime(); 
+                    #pragma omp atomic
+                    g_ap[1] += _a1 - _a0; _a0 = _a1; }
                 /* Layer index in the tag this time: a scan that prints only failures cannot say where the first
                  * one is, which is exactly how the previous NANSTEP line got misread as layer 0. */
                 if (getenv("IN2_ATTNTRACE")) {
