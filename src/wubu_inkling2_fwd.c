@@ -4862,8 +4862,11 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
     /* Expert-major bucketing, gated to long batches because it MEASURABLY LOSES on short ones: at B=4 it costs
      * 47.4 ms/token against 29.7 for the per-token path (IN2_BATCH_SPEED, IN2_MOE_1T=1), a 1.6x regression that
      * was dragging the whole batched forward down from 1.39x to 1.10x. Bucketing only pays when a batch is long
-     * enough that most experts carry many tokens each; a speculative verify of 4 is not. */
-    if (n_tok >= 8 && !getenv("IN2_MOE_1T")) {
+     * enough that most experts carry many tokens each. It does not, at any batch size this engine can run: measured
+     * at B=4, 8, 16 and 32 the bucketed MoE is 47-50 ms/token against 28-30 for the per-token path (0.60-0.66x),
+     * because the router spreads 8 picks over 256 experts near-uniformly, so a batch of 32 tokens still lands ~1
+     * token per expert and no slab is shared. Gated to 64 to keep the code reachable (IN2_MOE_1T forces it off). */
+    if (n_tok >= 64 && !getenv("IN2_MOE_1T")) {
         rc = in2_moe_batch(ctx, m, cfg, il, x, n_tok, out, Wr, cb, gs, ds);
         free(cb); free(gs); free(ds); free(gu); free(dn); free(g); free(act); free(eo);
         if (getenv("IN2_TIME"))

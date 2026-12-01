@@ -330,8 +330,8 @@ int main(int argc, char **argv)
              * way left to read less per token is to read each expert slab ONCE for several tokens.
              * Batched runs first so both arms start from the same cache position, and the sequential
              * arm overwrites those positions. Logits are not needed for a timing. */
-            const int B = 4;
-            int tb[16];
+            const int B = getenv("IN2_BATCH_B") ? atoi(getenv("IN2_BATCH_B")) : 4;
+            int tb[64];
             for (int i = 0; i < B; i++) tb[i] = toks[i % n_prompt];
             extern double in2_phase[8];
             const double _b0 = wubu_now_s();

@@ -1427,3 +1427,26 @@ Decode is unchanged at 9.1-9.35 tok/s, as expected: generation runs at n_tok = 1
 The next step is the one the measurements now point at directly: with 1.36x already banked, batching the **expert slab
 across the tokens that selected it** (the `nt` argument `wubu_iq_rows` already accepts, always passed 1) is what turns
 1.36x into something closer to 3x, and it is parity-free because it is the same dots in the same order.
+
+### Batching's ceiling here is 1.5x, and the router is why (2026-12-02)
+
+Batch-size sweep, per-token expert path (the bucketer gated off), `IN2_BATCH_SPEED`:
+
+    B=4   batched 78.09 ms/tok  seq 108.89  = 1.39x    moe 29.4 vs 32.2
+    B=16  batched 67.61 ms/tok  seq 104.00  = 1.54x    moe 27.9 vs 29.4
+    B=32  batched 68.17 ms/tok  seq 101.07  = 1.48x    moe 29.6 vs 29.1
+
+Batching saturates at ~1.5x around B=16 and does not improve further, because **the MoE does not amortise at all**:
+28-30 ms/token at every batch size. The reason is visible in the router's own numbers -- 8 picks out of 256 experts,
+spread near-uniformly, so a batch of 32 tokens produces 256 picks that land on ~256 distinct experts. One token per
+expert. There is no slab to share, so there is no read to save.
+
+That is what the bucketed path was written to exploit, and the sweep says it never can at these batch sizes:
+
+    bucketed MoE: B=4 47.4, B=8 49.7, B=16 49.5, B=32 48.3 ms/token   (0.60-0.66x of the per-token path)
+
+So the bucketer is now gated to `n_tok >= 64` purely to keep it reachable, with the measurements in the comment.
+
+Practical conclusion: batching is worth ~1.5x on this model, all of it from the dense 68 % (q, gate+wo, head, gates),
+and none of it from the MoE. To beat 1.5x the options are (a) fewer bytes in the MoE -- precision, (b) a card that
+holds the experts resident, or (c) a router-aware compute order that is the model's design, not the engine's choice.
