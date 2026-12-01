@@ -1630,3 +1630,30 @@ invalidation rule away, and it is now the only known blocker.
 
 Three defects found by building the test, one fixed (the `npos` heap overflow), one instrumented (`IN2_KV_STRICT_TAG`),
 one located but not fixed (mirror + rewind). The default path is untouched throughout: gate 15/15, 9.35-9.40 tok/s.
+
+### Hypothesis eliminated by reading: rewind already invalidates the mirror; `n_stored` is the suspect (2026-12-02)
+
+My last entry blamed the decode mirror for not being invalidated by `in2_state_rewind()`. Reading `in2_kv_rewind()`
+(line 380) refutes that outright -- it does invalidate `kitag`/`vitag` for every position from the rewind point
+(lines 393-396). So that hypothesis is dead before it cost a build.
+
+What the same read did turn up, and it is a better suspect:
+
+    kv->n_stored = 0;              /* init */
+    ++kv->n_stored;                /* one per token stored, line 505 */
+    const int hi = kv->n_stored;   /* used as a POSITION bound in rewind */
+    if (kv->n_stored > from_pos) kv->n_stored = from_pos;   /* written as if it were a position */
+
+`n_stored` is a **count of tokens stored**, but `in2_kv_rewind` treats it as the **next position** -- identical numbers
+only while positions are contiguous and never repeated. The moment a batch writes at 3 and 11, count and position
+diverge, the rewind bound is meaningless, and `kpostag` entries the probe depends on are invalidated over the wrong
+range. (`in2_kv_resident()`, which also assumes `pos < n_stored`, is defined and never called -- dead code that would
+have been wrong for the same reason.)
+
+So the next change is small and specific: give the cache a true high-water **position** (or drive rewind from the
+`kpostag` array it already maintains per row) instead of overloading `n_stored`. Then re-run `IN2_DISJOINT_PROBE`.
+
+Method note worth keeping: four hypotheses in this thread died to a measurement or a read before any code was written
+for them (mirror/rewind, dense-prefix tags as sufficient, `pos0` buffer sizes as the whole story, thread placement as
+a win). The reading is cheaper than the build every time, and this entry is the cheapest of the four -- one grep of
+`n_stored`.
