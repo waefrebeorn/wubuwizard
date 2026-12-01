@@ -4625,6 +4625,7 @@ verified, and the verification command is given.
 | CPU python + numpy (small compares only) | `/usr/bin/python3` — numpy 1.26 from apt `python3-numpy`, **no torch** | `/usr/bin/python3 -c "import numpy;print(numpy.__version__)"` |
 | `python3` on PATH | a Hermes-managed venv, `~/.hermes/installs/<id>/environments/<id>/venv/bin/python3` — numpy 2.x, **no torch** (verified: `ModuleNotFoundError`); verify with `which -a python3`, never assume the tools dir | `python3 -c "import sys;print(sys.executable)"` |
 | the oracle | `/home/wubu/opt/project-maya/ref/inkling2.py` + wrapper `tools/parity/inkling2_ref_published.py` | `ls /home/wubu/opt/project-maya/ref/inkling2.py` |
+| **the oracle command** (needs `gguf-py`, which ships inside the llama.cpp checkout, and that venv has no pip) | `PYTHONPATH=/home/wubu/opt/llama.cpp/gguf-py /home/wubu/opt/h3d/bin/python tools/parity/inkling2_ref_published.py <gguf> --tokens a,b,c --dump-dir DIR` | run it; it prints `top-1:` then `N seams -> DIR` |
 | stage comparator | `tools/parity/seam_cmp.py` (cos >= 0.999999 and rel_L2 <= 1e-6; refuses on size mismatch; proven able to fail) | `python3 tools/parity/seam_cmp.py` |
 | heap leak finder | `tools/heaptrack-lite.c` -> `gcc -O2 -shared -fPIC -o /tmp/leak.so ... -ldl`, then `LD_PRELOAD=/tmp/leak.so` | the destructor prints live bytes per call site |
 | model | `/home/wubu/models/inkling-2-mini/Inkling-2-Mini-UD-IQ2_XXS.gguf` (7.90 GiB, 744 tensors) | `ls -la` |
