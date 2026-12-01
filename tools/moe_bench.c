@@ -1,0 +1,70 @@
+/* moe_bench -- time the MoE expert gate_up group for one token, the way decode actually calls it.
+ *
+ * WHY: PHASE says moe is 66 % of the forward and the expert gate_up is ~74 % of that, so this is the largest single
+ * component in the engine. The CALLSITE CENSUS cannot say whether it is slow (it double-counts overlapping thread
+ * spans -- see INKLING2-BANDWIDTH-LEDGER.md), and end-to-end tok/s drifts 20 % between runs. So: fixed input,
+ * min-of-N, and a bandwidth floor computed from the tensor's own quantised row size.
+ *
+ *   moe_bench MODEL.gguf [LAYER] [ITERS]
+ *
+ * Decode shape: nb = 1 token, n_expert_used experts, each n_out = 2*d_ff_expert rows of n_in = d_model.
+ * A GEMV per expert is what a single token can do -- but the floor tells us if it is already at memory speed.
+ */
+#include "wubu_inkling2.h"
+
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+int in2_matvec_quant(gguf_ctx *, const wubu_in2_tensor_t *, int64_t, const float *, int, int, float *);
+int64_t gguf_raw_size(int ty, int64_t n_in);
+double in2_wall_now(void);
+
+int main(int argc, char **argv)
+{
+    if (argc < 2) { fprintf(stderr, "usage: %s MODEL.gguf [LAYER] [ITERS]\n", argv[0]); return 2; }
+    gguf_ctx *ctx = gguf_open(argv[1]);
+    if (!ctx) { fprintf(stderr, "open failed\n"); return 1; }
+    wubu_inkling2_cfg_t cfg;
+    if (wubu_inkling2_probe(ctx, &cfg) != WUBU_INKLING2_OK) { fprintf(stderr, "probe failed\n"); return 1; }
+    wubu_inkling2_model_t *m = calloc(1, sizeof *m);
+    if (!m) return 1;
+    if (wubu_inkling2_load(ctx, &cfg, m) != WUBU_INKLING2_OK) { fprintf(stderr, "load failed\n"); return 1; }
+
+    const int layer = (argc > 2) ? atoi(argv[2]) : 6;
+    const int iters = (argc > 3) ? atoi(argv[3]) : 20;
+    const int d = (int)cfg.d_model, DFF = (int)cfg.d_ff_expert, used = (int)cfg.n_expert_used;
+    const wubu_in2_tensor_t *t = &m->layer[layer].gate_up;
+
+    const int ty = t->info ? t->info->ggml_type : -1;
+    const int64_t rbytes = gguf_raw_size(ty, d);                    /* bytes in one output row of the expert */
+    if (rbytes <= 0) { fprintf(stderr, "unknown type %d\n", ty); return 1; }
+    const int64_t per_expert = 2 * (int64_t)DFF * rbytes;           /* gate_up rows for one expert */
+
+    float *x = calloc((size_t)d, sizeof(float));
+    float *y = calloc((size_t)2 * DFF, sizeof(float));
+    if (!x || !y) { fprintf(stderr, "oom\n"); return 1; }
+    for (int i = 0; i < d; ++i) x[i] = (float)((i % 89) - 44) / 44.0f;
+
+    /* warmup: first touch faults in the expert slabs */
+    for (int e = 0; e < used; ++e)
+        in2_matvec_quant(ctx, t, (int64_t)e * 2 * DFF * d, x, 2 * DFF, d, y);
+
+    const double macs = (double)used * 2.0 * DFF * d;               /* 8 experts x (2*DFF x d) */
+    double best = 1e30;
+    for (int it = 0; it < iters; ++it) {
+        const double t0 = in2_wall_now();
+        for (int e = 0; e < used; ++e)
+            if (in2_matvec_quant(ctx, t, (int64_t)e * 2 * DFF * d, x, 2 * DFF, d, y) != WUBU_INKLING2_OK) {
+                fprintf(stderr, "matvec failed e=%d\n", e); return 1;
+            }
+        const double dt = in2_wall_now() - t0;
+        if (dt < best) best = dt;
+    }
+
+    const double bytes = (double)used * (double)per_expert;
+    printf("MOE layer %d type %d  %d experts x (%d x %d)\n", layer, ty, used, 2 * DFF, d);
+    printf("  best %.3f ms   %.2f GMAC/s   %.1f MB/group   floor@50GB/s %.2f ms -> %.1fx\n",
+           best * 1e3, macs / best / 1e9, bytes / 1e6, bytes / 50e9 * 1e3, best / (bytes / 50e9));
+    return 0;
+}

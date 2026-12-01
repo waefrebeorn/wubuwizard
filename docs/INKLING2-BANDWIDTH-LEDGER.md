@@ -394,3 +394,32 @@ fixed input and min-of-N is a fact.**
 
 Where the money actually is, from the one instrument that has not lied yet (PHASE, single-threaded accumulation,
 12 tokens = 3.149 s summed): `moe=2.065` (66 %), `nt_impl=1.022` (32 %). Those two are the only targets worth working.
+
+## Benched: the head is at its floor (1.0x), the MoE is ten times off it (10.0x) (2026-12-01)
+
+`tools/moe_bench` times the expert gate_up group exactly as decode calls it — `in2_matvec_quant_nt` with nb = 1,
+n_expert_used experts, each `2*d_ff_expert` rows of `d_model` — with a fixed input, min-of-N, and a floor computed from
+the tensor's own quantised row size:
+
+    layer 6, type 19, 8 experts x (2304 x 2304)
+        best 1.661 ms   25.56 GMAC/s   8.3 MB/group
+        floor at 50 GB/s: 0.17 ms   ->  10.0x the floor      (5 GB/s achieved)
+
+Against the head, benched the same way the same hour:
+
+    output.weight, whole vocab          9.40 ms   49.27 GMAC/s   1.0x the floor
+    output.weight, 25 chunks of 8192    9.24 ms   50.14 GMAC/s   0.369 ms/call
+
+So the engine has exactly one of each: **a matmul that is already at memory speed, and a matmul that is ten times
+below it.** The 10x one is the MoE expert gate_up, which PHASE attributes 66 % of the forward to and MOESPLIT puts 74 %
+of that in `gu` — roughly half the whole forward sits in a kernel running at 5 GB/s.
+
+Where the loss is, given the shape: each expert call is a GEMV of 2304 rows sharing one activation, so there is no
+token batching to exploit (nb = 1 at decode, and `in2_matvec_quant_nt` deliberately falls back per the `nt <= 1` guard).
+The per-row inner loop is IQ2_XXS: 72 blocks of 32 values per row, 0.28 B/param. At 5 GB/s the block unpack — not the
+DRAM — is the limit, which is the same conclusion the earlier standalone IQ2_XS bench reached (8.22 G weight/s against
+~2.66 G in situ).
+
+Next, and it is now a kernel question rather than an architecture question: make the IQ2_XXS row dot consume a full
+4- or 8-row strip per load so the per-row loop overhead and the x-vector reload amortise, then re-run `moe_bench` and
+require both a lower ms and unchanged `logit_gate.py`. The bench makes that a two-number test instead of a guess.

@@ -59,6 +59,7 @@ gcc $CFLAGS_LANE -o "$OUT" tools/inkling_gen.c "${SRCS[@]}" -lm
 # head_bench: the LM head alone, ms/call and MAC/s. End-to-end tok/s cannot resolve a 28 %-of-time component on a
 # laptop that drifts 20 % between runs; a fixed-input bench with min-of-N can.
 gcc $CFLAGS_LANE -o "$(dirname "$OUT")/head_bench" tools/head_bench.c "${SRCS[@]}" -lm
+gcc $CFLAGS_LANE -o "$(dirname "$OUT")/moe_bench" tools/moe_bench.c "${SRCS[@]}" -lm
 echo "built $OUT (linux lane)"
 
 # The parity tool: prints the engine's own top-k logits, so a token divergence can be told apart from a
