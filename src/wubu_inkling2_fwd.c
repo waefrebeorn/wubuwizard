@@ -3885,6 +3885,15 @@ static int in2_moe_batch(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wu
             float *wp = wt + (size_t) t * TOPK;
             const int got = in2_router(x + (size_t) (t0 + t) * d, Wr, cb, NE, d, TOPK,
                                        cfg->expert_weights_scale, ip, wp);
+            /* the batched/prefill site; the single-token decode site below has its own dump, and between them every
+             * routing decision reaches blk.<V>.picks.bin (found by running with IN2_DUMP_PICKS and getting _no file_
+             * at all for n_gen=1: the decode path routes elsewhere). */
+            if (getenv("IN2_DUMP_PICKS")) {
+                char pp[512];
+                snprintf(pp, sizeof pp, "%s/blk.%d.picks.bin", getenv("IN2_DUMP_PICKS"), il);
+                FILE *pf = fopen(pp, "ab");
+                if (pf) { fwrite(ip, sizeof(int), (size_t)got, pf); fclose(pf); }
+            }
             for (int k = got; k < TOPK; ++k) { ip[k] = -1; wp[k] = 0.0f; }
             for (int i = 0; i < d; ++i) out[(size_t) (t0 + t) * d + i] = 0.0f;
         }
@@ -4086,6 +4095,17 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
         int idx[256]; float w[256];
         const double _rt = in2_now();
         const int got = in2_router(x + (size_t)t * d, Wr, cb, NE, d, TOPK, cfg->expert_weights_scale, idx, w);
+        /* IN2_DUMP_PICKS=<dir>: the router's decision per visit, in the oracle's own vocabulary
+         * (ref/inkling2.py dumps `blk.<V>.picks` as [tokens, topk]). Routing is discrete, so this seam either
+         * matches or it does not -- unlike the f32 seams, there is no tolerance to argue about. Appended across
+         * calls so a prefill of 3 plus three single-token steps lands as 6 rows, which is what the teacher-forced
+         * oracle produced for the same six tokens. */
+        if (getenv("IN2_DUMP_PICKS")) {
+            char pp[512];
+            snprintf(pp, sizeof pp, "%s/blk.%d.picks.bin", getenv("IN2_DUMP_PICKS"), il);
+            FILE *pf = fopen(pp, "ab");
+            if (pf) { fwrite(idx, sizeof(int), (size_t)got, pf); fclose(pf); }
+        }
         in2_tk_route += in2_now() - _rt; const double _zt = in2_now();
         /* IN2_MOE_HIST: routing histogram keyed by (layer, expert). Answers the only question that decides whether a
          * hot-expert cache is worth building - how concentrated the router actually is - before any cache exists. */

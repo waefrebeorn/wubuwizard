@@ -4687,3 +4687,40 @@ Next: the oracle dumped **578 seams** (29 MB) — `embd`, `logprobs`, and per vi
 attn_out ffn_out picks`, plus `loop_q_in`/`loop_ffn_in` for the 24 stored layers. Walk outward from `embd` and stop at
 the first seam over tolerance. `picks` (MoE routing) is the one to look at first: it is discrete, so it either matches
 or it does not, and a mismatch there means structure rather than precision.
+
+## Where the divergence starts: routing is exact through layer 5, then it is not (2026-12-01)
+
+The oracle dumps `blk.<V>.picks` — the MoE routing decision, `[tokens, 8]` experts, and it **sorts** them
+(`inkling2.py:267`), so the comparison is over the pick *set*. Routing is discrete: unlike the f32 seams there is no
+tolerance to argue about, every row either names the same eight experts or it does not.
+
+`IN2_DUMP_PICKS=<dir>` writes the same thing from the engine. It needed **both** MoE call sites
+(`wubu_inkling2_fwd.c:3886` batched/prefill and `:4088` single-token decode) — with only the second, `n_gen=1`
+produced *no file at all*, which is how the second site was found rather than assumed.
+
+Exact sorted-set agreement, engine layer N vs oracle visit N:
+
+    layer 0  -> 5/5 rows
+    layer 1  -> 5/5
+    layer 5  -> 5/5
+    layer 6  -> 3/6      (first core-loop layer)
+    layer 23 -> 0/5, and 0/5 against every one of the 48 visits
+
+The visit index was checked, not assumed: for N < 6 the oracle's visit N is the engine's stored layer N (5/5 at N = 0,
+1 and 5), and layer 23 matches no visit at all — so this is not a naming offset.
+
+That is the localisation this document has been missing since it was written:
+
+- **Through layer 5 inclusive, the engine routes exactly as a float64 reference does**, on all six tokens. Embedding,
+  the pre-loop blocks, layer norm, the router and the expert gather are right — an error anywhere in those, in any
+  token, would have shown up as a different pick set.
+- **Layer 6 — the first pass of the 3-pass core loop — already disagrees on half the tokens.**
+- **By layer 23 the routing is unrelated to the reference's.**
+
+So the fault lives in the loop machinery (`loop_k_ctrl_{gain,forget,down}`, the q/ffn control path, the residual
+re-injection across passes) or in what the first core pass does to the hidden state, and not in the quantisation, the
+embedding, the router or the operator kernels that layers 0-5 already exercise.
+
+Next: compare `blk.5.out` (oracle) with the engine's layer-5 output — a float seam, so the 1e-6 gate applies — to see
+whether layer 5's *values* are as exact as its routing. If they are, the first wrong value is inside layer 6 and the
+loop control path is the place to look.
