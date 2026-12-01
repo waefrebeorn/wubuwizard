@@ -171,3 +171,36 @@ The tell was that all five configurations agreed within noise, which no real thr
 The per-type numbers are now all within ~2x of each other, which is the signature of a workload at a common bound
 rather than of one bad kernel. Dense Q8_0 sits at ~72 % of the probe's rate and the expert types sustain ~35 GB/s
 aggregate across 8 threads, so the next lever is BYTES, not instructions.
+
+
+## 2026-11-27 (long context): the curve is FLAT past the window, and memory was the real limit
+
+Two measurements rewrote the long-context picture, and one bug made it moot until it was fixed.
+
+**1. Throughput does not decay with context once the window binds.** A 384-token run had looked like a 32 % decay, and
+a 1024-token run like 23 %. Running a live ramp to 4200 tokens with unlimited memory (see point 3) shows the shape
+properly: 5.18 at ctx 128, 4.00 at ctx 1024, then **rising to 5.27 by ctx 2048 and holding 5.25-5.30 through 4200**.
+Inkling 2 Mini has 4 full-attention layers and 20 sliding ones with `window = 1024`, so past 1024 keys the per-token
+attention term stops growing, and what looked like decay was the cold page-cache ramp at the start of the run.
+
+**2. Attention was measured at the wrong context length and dismissed.** `in2_attn_dot` carried a comment saying it was
+"not where the time goes", measured at a 5-token prefix where attention is 0.92 ms/token. At 384 keys it is
+24.65 ms/token, 73 % of it in the key loop. Vectorising it in **double** (the earlier revert was a float version that
+moved a logit 27.1610 -> 25.0769) took the key loop 17.95 -> 10.16 ms/token, and running the heads in parallel — they
+write disjoint output slices, so the arithmetic is untouched — took the 384-token block medians from
+`4.96 4.69 4.30 3.92 3.65 3.45` to `5.03 4.87 5.03 4.63 4.54 4.70`, ids identical.
+
+**3. Memory, not bandwidth, was what forbade long context.** Anonymous RSS grew 4.7 MB/token. It was not the KV cache
+(allocated once, 604 MB), not the dequant cache, and not allocator retention (`MALLOC_ARENA_MAX=1` +
+`MALLOC_MMAP_THRESHOLD_=65536` still grew). Found with `tools/heaptrack-lite.c`, a live-bytes-per-call-site interposer:
+**420 MB in 67 372 blocks, `in2_matvec_quant_impl`** — a `row` buffer allocated once at the top of a function that has a
+dozen early-success returns after it, several skipping `free(row)`. A second, smaller leak (`src_cur`/`src_next` in
+`in2_forward_at`, 71 KB/token) surfaced after the first was fixed.
+
+At 4.27 MB/token a 300k context would have needed **1.2 TB**: long context was not slow, it was impossible. After both
+fixes the growth is **0.28 MB/token and one 3.9 GB mapping accounts for it** (found by diffing the process's largest
+mappings 60 s apart; it is not a malloc'd block, so the interposer does not see it). That mapping is the next target.
+
+Corollary for every future timing: a run that is killed by the OOM killer measures the allocator, not the kernel, and a
+decay curve taken while the model is still being paged in measures the page cache. Both were true of the earlier
+numbers in this document and both are now measured rather than assumed.
