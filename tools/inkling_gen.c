@@ -294,6 +294,35 @@ int main(int argc, char **argv)
             }
         }
         in2_state_save();
+        if (getenv("IN2_BATCH_SPEED")) {
+            /* Does a multi-token forward amortise the expert read? The profile says 72% of MoE is
+             * gate_up at ~1.7 GB/s per thread, which is the kernel's bandwidth limit -- so the only
+             * way left to read less per token is to read each expert slab ONCE for several tokens.
+             * Batched runs first so both arms start from the same cache position, and the sequential
+             * arm overwrites those positions. Logits are not needed for a timing. */
+            const int B = 4;
+            int tb[16];
+            for (int i = 0; i < B; i++) tb[i] = toks[i % n_prompt];
+            extern double in2_phase[8];
+            const double _b0 = wubu_now_s();
+            const double _bm0 = in2_phase[7];
+            int rc = in2_forward_at(ctx, &m, &cfg, tb, B, p0, h, logits);
+            const double bat_moe = (in2_phase[7] - _bm0) * 1e3 / B;
+            const double bat_ms = (wubu_now_s() - _b0) * 1e3 / B;
+            if (rc != WUBU_INKLING2_OK) { fprintf(stderr, "batchspeed rc=%d\n", rc); return rc; }
+            const double _s0 = wubu_now_s();
+            const double _sm0 = in2_phase[7];
+            for (int i = 0; i < B; i++) {
+                rc = in2_forward_at(ctx, &m, &cfg, &tb[i], 1, p0 + i, h, logits);
+                if (rc != WUBU_INKLING2_OK) { fprintf(stderr, "seqspeed rc=%d\n", rc); return rc; }
+            }
+            const double seq_ms = (wubu_now_s() - _s0) * 1e3 / B;
+            const double seq_moe = (in2_phase[7] - _sm0) * 1e3 / B;
+            fprintf(stderr, "BATCHSPEED B=%d batched=%.2f ms/tok seq=%.2f ms/tok ratio=%.2fx | "
+                            "moe batched=%.1f seq=%.1f ms/tok (%.2fx)\n",
+                    B, bat_ms, seq_ms, seq_ms / bat_ms, bat_moe, seq_moe, seq_moe / (bat_moe > 1e-9 ? bat_moe : 1e-9));
+            return 0;
+        }
         if (batched) {
             float *la = (float *)calloc((size_t)2 * cfg.vocab_size, sizeof(float));
             if (!la) { fprintf(stderr, "probe oom\n"); return 2; }

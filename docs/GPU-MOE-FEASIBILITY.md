@@ -323,8 +323,24 @@ Inside the MoE path, `PARTS moe` splits the expert work: **gate_up 72.4 %** (1.2
 (0.452 s), gather/setup/route/scatter all under 0.01 s between them. Per thread that is 1.67 GB/s for
 gate_up and 2.3 GB/s for down, which is inside the range the CPU spikes measured for these formats
 (Q2_0 3.08, IQ2_XS 1.59, IQ2_S 5.67, IQ1_S 0.90 GB/s) -- so the path is near its kernel's limit and
-more threads will not help it. The headroom is in reading each expert slab once for several tokens
-instead of once per token.
+more threads will not help it.
+
+The obvious remaining idea was batching: read each expert slab ONCE for several tokens instead of
+once per token. `IN2_BATCH_SPEED=1` measures it (4 tokens in one forward against four 1-token
+forwards, batched arm first so both start from the same cache position):
+
+    BATCHSPEED B=4 batched=194.02 ms/tok seq=216.16 ms/tok ratio=1.11x
+                   moe batched=81.5 seq=69.4 ms/tok (0.85x)
+
+**Batching makes MoE 17 % worse per token.** It saves 11-14 % end to end only because the non-MoE
+phases amortise; the expert work gets more expensive. That is the measurement saying the quant
+kernels are ARITHMETIC-bound in the dequant unpack, not bandwidth-bound: four tokens through one
+slab is 4x the unpack and 1x the bytes, and the unpack is what costs.
+
+Which is the strongest argument yet for the GPU lane, and it is a different argument than the one
+this document opened with: the card wins 16-42x on these kernels not because it has more bandwidth
+but because its ALUs do the unpack in parallel. Anything that reduces BYTES helps a bandwidth-bound
+kernel; the CPU MoE path is not that kernel.
 
 ## What that implies for a token
 
