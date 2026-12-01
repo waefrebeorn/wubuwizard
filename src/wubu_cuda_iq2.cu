@@ -285,6 +285,22 @@ extern "C" int wubu_cuda_resident_iq2_matvec(long long ident, const void *w, uns
     return 0;
 }
 
+/* Force context creation AND module load (the driver JITs the PTX for this arch on first launch) so the
+ * one-time cost lands at load time instead of inside the first timed forward pass. Measured cost when it
+ * does not: 1511 ms charged to whichever phase timer happens to wrap the first expert call.
+ */
+static __global__ void iq2_warm_kernel(float *p) { if (p) *p = 1.0f; }
+
+extern "C" int wubu_cuda_iq2_warm(void)
+{
+    float *d = NULL;
+    if (cudaMalloc(&d, sizeof(float)) != cudaSuccess) return -1;
+    iq2_warm_kernel<<<1, 1>>>(d);
+    const cudaError_t e = cudaDeviceSynchronize();
+    cudaFree(d);
+    return e == cudaSuccess ? 0 : -1;
+}
+
 /* ---- batched expert group: one launch, one sync ---------------------------------------------------------------
  * WHY: the expert loop is an OpenMP parallel-for over eight experts. Calling the single-expert entry from
  * inside it serialises the whole thing -- that entry takes g_lane_mutex and synchronises its stream on

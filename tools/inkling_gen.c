@@ -180,6 +180,9 @@ static int pick_token(const float *logits, int V)
     return idx[n - 1];
 }
 
+/* Optional: pay CUDA context + PTX JIT here, outside every timer, when the GPU lane is enabled. */
+extern int wubu_cuda_iq2_warm(void) __attribute__((weak));
+
 int main(int argc, char **argv)
 {
     const double t_proc = wall_now();
