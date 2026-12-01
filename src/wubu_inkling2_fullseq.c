@@ -435,6 +435,16 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
         }
         in2_conv_stream_moe(vvis, moeout, n_tok, d, pm, 4, mo);
         for (size_t i = 0; i < ND; ++i) h[i] = res[i] + mo[i];
+        /* IN2_DUMP_OUT=<dir>: this block's output, in the oracle's vocabulary (`blk.<V>.out`). Written here because
+         * this line is where the layer's result becomes `h`; anything later is the next block's input, not this one's
+         * output. Appended across calls, like the picks dump, so a 3-token prefill plus single-token steps lands as
+         * one row per token. */
+        if (getenv("IN2_DUMP_OUT")) {
+            char po[512];
+            snprintf(po, sizeof po, "%s/blk.%d.out.bin", getenv("IN2_DUMP_OUT"), il);
+            FILE *of = fopen(po, "ab");
+            if (of) { fwrite(h, sizeof(float), (size_t)n_tok * (size_t)d, of); fclose(of); }
+        }
     } else rc = WUBU_INKLING2_ERR_IO;
 
     free(qn); free(kn); free(vn); free(state); free(xq); free(xk); free(xv);

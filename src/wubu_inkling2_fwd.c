@@ -3604,6 +3604,15 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
         const double _tl0 = in2_now();
         in2_conv_stream(g_kv2, vvis, 1, moeout, n_tok, d, pm, 4, mo);
         for (size_t i = 0; i < (size_t)n_tok * d; ++i) h[i] = res[i] + mo[i];
+        /* IN2_DUMP_OUT=<dir>: this (sliding) block's output, same vocabulary as the oracle's `blk.<V>.out` and the
+         * same dump as in2_layer_full_seq. Only layers 5/11/17/23 go through the full-attention function, so without
+         * this the 20 sliding layers had no value seam at all -- which is how layer 6 turned out to be undumpable. */
+        if (getenv("IN2_DUMP_OUT")) {
+            char po[512];
+            snprintf(po, sizeof po, "%s/blk.%d.out.bin", getenv("IN2_DUMP_OUT"), il);
+            FILE *of = fopen(po, "ab");
+            if (of) { fwrite(h, sizeof(float), (size_t)n_tok * (size_t)d, of); fclose(of); }
+        }
         in2_tail_sec += (in2_now() - _tl0);
     } else rc = WUBU_INKLING2_ERR_IO;
 

@@ -4724,3 +4724,47 @@ embedding, the router or the operator kernels that layers 0-5 already exercise.
 Next: compare `blk.5.out` (oracle) with the engine's layer-5 output — a float seam, so the 1e-6 gate applies — to see
 whether layer 5's *values* are as exact as its routing. If they are, the first wrong value is inside layer 6 and the
 loop control path is the place to look.
+
+## The value seams: exact through layer 5, then prefill is right and decode is not (2026-12-01)
+
+`IN2_DUMP_OUT=<dir>` now writes each block's output (`blk.<N>.out.bin`, float32, one row per token), in the oracle's
+vocabulary. It had to be added to **two** functions: only layers 5/11/17/23 go through `in2_layer_full_seq`, the other
+twenty go through `in2_layer_sliding`, and the first attempt dumped four files instead of twenty-four, which is how the
+split was discovered.
+
+Engine vs oracle, first pass, rows 0-4 (rows 0-2 are the three prompt tokens, rows 3-4 the two decode steps):
+
+    layer 0   1.67e-07 2.17e-07 4.33e-07 1.99e-07 1.91e-07   PASS
+    layer 1   1.38e-07 1.81e-07 2.80e-07 1.68e-07 2.04e-07   PASS
+    layer 2   1.25e-07 1.67e-07 2.41e-07 1.60e-07 1.61e-07   PASS
+    layer 3   1.16e-07 1.61e-07 2.38e-07 1.45e-07 1.36e-07   PASS
+    layer 4   8.57e-08 1.46e-07 2.25e-07 1.77e-07 1.26e-07   PASS
+    layer 5   1.18e-07 1.38e-07 2.00e-07 1.68e-07 1.32e-07   PASS
+    layer 6   1.75e-07 1.39e-07 2.07e-07 7.17e-01 5.13e-01   FAIL
+    layer 7   1.81e-07 1.72e-07 2.15e-07 7.79e-01 6.17e-01   FAIL
+    layer 8   1.16e-07 2.29e-07 2.21e-07 8.40e-01 7.43e-01   FAIL
+    layer 11  1.06e-07 2.51e-07 2.32e-07 8.97e-01 1.20e+00   FAIL
+    layer 17  1.15e-07 1.56e-07 1.36e-07 7.42e-01 5.03e-01   FAIL
+    layer 23  4.51e+00 2.42e+00 2.31e+00 2.68e+00 3.67e+00   FAIL
+
+This is the sharpest statement yet of where the engine loses it:
+
+- **Six layers, every token, at 1-4e-7** — the embedding, both layer kinds, the router, the experts, and the whole
+  decode path are numerically faithful *for the pre-loop stack*. Every one of those is a gate that passes at the
+  1e-6 bar, on real weights, against a float64 reference.
+- **The core-loop layers are exact for prefill and wrong for decode.** Rows 0-2 (the three prompt tokens, one forward)
+  pass at ~2e-7 in layers 6, 7, 8, 11 and 17; rows 3-4 (the same layers, one token at a time) fail at 0.5-1.2. So the
+  loop layers compute correctly when all three tokens are presented together and correctly-ish for the first
+  single-token steps in layers 0-5, but not for their own single-token steps.
+- **Layer 23 fails on every row**, including the prefill rows — it is downstream of the state the core loop already
+  damaged, so it is a consequence, not a separate bug.
+
+`IN2_NO_KV=1` does **not** repair it: rows 3-4 still fail in every core layer (0.5-1.2), and it additionally breaks
+layers 0 and 5 on those rows (8.9e-1, 7.2e-1), so full recompute is worse, not better. Caveat recorded honestly: the
+no-KV path emits a different number of rows per layer, so that comparison's row alignment has not been proven the way
+the KV-path one has. What it does rule out is the simple story "the KV cache alone is the bug".
+
+Next: the decode step of a core-layer visit. The candidates, in the order the evidence points, are (a) how the loop's
+three passes index the KV position for a single token, (b) the loop control state (`loop_k_ctrl_*`) carried across
+calls, and (c) the sliding-window ring when a core layer revisits it in the same step. The oracle's per-visit
+`q k v r loop_q_in loop_ffn_in` seams localise which of the three on the very next comparison.
