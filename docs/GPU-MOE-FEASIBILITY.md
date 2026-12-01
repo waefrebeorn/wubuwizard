@@ -599,3 +599,26 @@ thread-per-expert mapping, the per-call setup around each matvec, or the phase t
 
 **That is the next investigation and it is worth more than any kernel work**: if the engine's own overhead
 is 10x a phase's real cost, the fastest available win is not a faster matvec.
+
+### Four lanes, four nulls: the engine's own cost is the thing
+
+`IN2_GPU_Q` already routes type-42 `down` through `wubu_cuda_resident_q2q8_nt`. Measured against the same
+run without it:
+
+    gpuq  3.57 / 3.59 tok/s   dn 0.459 / 0.456
+    base  3.63 / 3.61 tok/s   dn 0.447 / 0.450
+
+Null, exactly like the IQ2 lane. So the scoreboard for GPU work in this engine is 0 for 4 -- IQ2 gate_up
+neutral, the batched group entry 1.05x, prefault null, Q2Q8 down null -- while the standalone harnesses say
+these same kernels do the same work in ~7 ms/token where the engine reports 56 ms.
+
+The consistent story is not that the card is slow. It is that **the engine's expert loop costs ~10x what
+the arithmetic of its kernels accounts for**, and no amount of moving work to the card changes that,
+because the card is competing with the same overhead. Until that overhead is found and removed, any GPU
+kernel here is optimising a fraction of a phase that is dominated by something else.
+
+The next probe is therefore not about the card at all: instrument the `dn` iteration the way the MoE probe
+instruments gate_up -- per call, with the lane's own milliseconds beside the phase timer's -- to see where
+56 ms/token goes when the matvec accounts for ~7. The candidates are the per-iteration allocations around
+the call (Xe/Ge/Ae/Oe), the scatter into the combined tensor, and the phase timer itself measuring a
+broader scope than the matvec.
