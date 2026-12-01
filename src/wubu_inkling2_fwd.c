@@ -98,6 +98,7 @@ int    in2_ty_par = 0;
 /* moe-phase split (run with IN2_THREADS=1 for exact attribution: the expert loop is OMP-parallel) */
 double in2_ms_gath, in2_ms_gu, in2_ms_act, in2_ms_dn, in2_ms_scat, in2_ms_acc;
 double in2_ms_setup, in2_ms_free, in2_ms_route;
+
 /* decode (per-token) expert split */
 double in2_tk_gu, in2_tk_act, in2_tk_dn, in2_tk_acc;
 double in2_tk_route, in2_tk_region, in2_tk_zero;            /* >0 while a parallel row region is running: leaf timers must not accumulate */
@@ -475,6 +476,83 @@ double in2_nt_act_sec;
 double in2_kvproj_sec, in2_kvconv_sec;
 #include "wubu_inkling2_kv.h"
 const unsigned char *wubu_inkling2_map_ptr(gguf_ctx *, const wubu_in2_tensor_t *);
+
+/* --- GPU lane PROBE: diagnostic only, never authoritative ---------------------------------------
+ * The substitution hook produced NaN logits in the engine while the standalone tool showed 1.48e-07 on
+ * the same layer, so the difference is in the parameters handed over. This probe calls the lane into a
+ * SCRATCH buffer and prints the error against the CPU product the engine already computed -- it cannot
+ * change a single output value, which is what makes it safe to leave in a build.
+ *
+ * It prints exactly what two callers can differ in: the expert index recovered from elem_off, the row
+ * size, wbytes, the residency ident, the relative error, and whether the lane produced non-finite values.
+ */
+extern int wubu_cuda_resident_iq2_matvec(long long ident, const void *w, unsigned long long wbytes,
+                                         const float *x, int K, float *y, int n_out) __attribute__((weak));
+
+
+/* --- optional GPU substitution: the card computes, the CPU path is the fallback -----------------
+ * Weak symbol: a CPU-only build has no definition and this resolves to NULL, so the engine keeps building
+ * without CUDA and the choice stays a runtime one (IN2_MOE_GPU), not a compile-time fork.
+ *
+ * HISTORY, because it cost an hour: the first version of this hook silently ate the `else` branch that
+ * applies the per-expert gate_up scale, so the card's (correct) product was never scaled and the logits
+ * came out NaN. The lane was blamed for a bug in the edit. tools probe in2_moe_gpu_probe() now prints the
+ * card-vs-CPU error in the engine itself, which is what showed 1.3e-07 and cleared it.
+ */
+static int in2_moe_gpu_gate_up(gguf_ctx *ctx, wubu_in2_tensor_t *t, int64_t elem_off, const float *X,
+                               int nb, int n_out, int d, float *G, int ty)
+{
+    if (!wubu_cuda_resident_iq2_matvec) return -1;
+    if (!getenv("IN2_MOE_GPU")) return -1;
+    if (ty != 16 || nb != 1 || d <= 0 || (d % 256)) return -1;
+    const int64_t rb = gguf_raw_size(ty, d);
+    const unsigned char *base = wubu_inkling2_map_ptr(ctx, t);
+    if (rb <= 0 || !base) return -1;
+    const int64_t ex = elem_off / ((int64_t)n_out * d);
+    const unsigned char *w = base + ex * (int64_t)n_out * rb;
+    const long long ident = 0x4000 + (long long)((uintptr_t)t & 0xffff) * 256 + ex;
+    return wubu_cuda_resident_iq2_matvec(ident, w, (unsigned long long)((int64_t)n_out * rb), X, d, G, n_out);
+}
+
+long in2_moe_gpu_calls = 0, in2_moe_cpu_calls = 0;
+
+static void in2_moe_gpu_probe(gguf_ctx *ctx, wubu_in2_tensor_t *t, int64_t elem_off, const float *X,
+                              int nb, int n_out, int d, const float *G_cpu, int layer, int expert, int ty)
+{
+    static long shown = 0;
+    if (!wubu_cuda_resident_iq2_matvec || !getenv("IN2_MOE_GPU_PROBE")) return;
+    if (ty != 16 || nb != 1 || d <= 0 || (d % 256)) return;
+    const int64_t rb = gguf_raw_size(ty, d);
+    const unsigned char *base = wubu_inkling2_map_ptr(ctx, t);
+    if (rb <= 0 || !base) return;
+    const int64_t ex = elem_off / ((int64_t)n_out * d);
+    const unsigned char *w = base + ex * (int64_t)n_out * rb;
+    const unsigned long long wb = (unsigned long long)((int64_t)n_out * rb);
+    const long long ident = 0x4000 + (long long)((uintptr_t)t & 0xffff) * 256 + ex;
+    float *y = (float *)malloc((size_t)n_out * sizeof(float));
+    if (!y) return;
+    const double _t0 = in2_now();
+    const int rc = wubu_cuda_resident_iq2_matvec(ident, w, wb, X, d, y, n_out);
+    const double _ms = (in2_now() - _t0) * 1e3;
+    if (shown < 24) {
+        if (rc != 0) {
+            fprintf(stderr, "GPUPR il=%d e=%d rc=%d\n", layer, expert, rc);
+        } else {
+            double num = 0.0, den = 1e-30; int nonfinite = 0;
+            for (int i = 0; i < n_out; ++i) {
+                if (!(y[i] == y[i]) || y[i] > 3e38f || y[i] < -3e38f) nonfinite++;
+                const double dd = (double)G_cpu[i] - (double)y[i];
+                num += dd * dd; den += (double)G_cpu[i] * (double)G_cpu[i];
+            }
+            fprintf(stderr, "GPUPR il=%d e=%d ex=%lld rb=%lld wbytes=%llu ident=%lld ms=%.2f rel=%.2e "
+                            "nonfinite=%d cpu0=%.5f gpu0=%.5f\n", layer, expert, (long long)ex, (long long)rb,
+                    wb, ident, _ms, sqrt(num / den), nonfinite, (double)G_cpu[0], (double)y[0]);
+        }
+        shown++;
+    }
+    free(y);
+}
+
 #include "wubu_dequant_fp4.h"
 #include "wubu_iq2q8.h"
 #include "wubu_iq_c11.h"
@@ -1087,6 +1165,8 @@ static void in2_parts_dump(void)
             in2_tk_region, in2_tk_gu, in2_tk_act, in2_tk_dn, in2_tk_acc, in2_tk_route, in2_tk_zero);
     fprintf(stderr, "PARTS moe   : setup=%.3f route=%.3f gath=%.3f gu=%.3f act=%.3f dn=%.3f scat=%.3f acc=%.3f\n",
             in2_ms_setup, in2_ms_route, in2_ms_gath, in2_ms_gu, in2_ms_act, in2_ms_dn, in2_ms_scat, in2_ms_acc);
+    if (getenv("IN2_MOE_GPU"))
+        fprintf(stderr, "MOEGPU gate_up: card=%ld cpu=%ld\n", in2_moe_gpu_calls, in2_moe_cpu_calls);
     if (den > 0.0)
         fprintf(stderr, "PARTS share : gu=%.1f%% act=%.1f%% dn=%.1f%% acc=%.1f%%  (of %.3f s of expert work)\n",
                 100.0 * (tk > ms ? in2_tk_gu : in2_ms_gu) / den,
@@ -4171,11 +4251,17 @@ static int in2_moe_batch(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wu
                 memcpy(Xe + (size_t) i * d, x + (size_t) (t0 + bt[start[e] + i]) * d, sizeof(float) * (size_t) d);
             in2_ms_gath += in2_now() - _mt; _mt = in2_now();
 in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\n", il);
-            if (in2_matvec_quant_nt(ctx, &L->gate_up, (int64_t) e * 2 * DFF * d, Xe, nb, 2 * DFF, d, Ge)
-                != WUBU_INKLING2_OK) {
+            const int64_t _gu_off = (int64_t) e * 2 * DFF * d;
+            const int _gu_gpu = (in2_moe_gpu_gate_up(ctx, &L->gate_up, _gu_off, Xe, nb, 2 * DFF, d, Ge,
+                                                     L->gate_up.info ? L->gate_up.info->ggml_type : -1) == 0);
+            if (_gu_gpu) in2_moe_gpu_calls++; else in2_moe_cpu_calls++;
+            if (!_gu_gpu &&
+                in2_matvec_quant_nt(ctx, &L->gate_up, _gu_off, Xe, nb, 2 * DFF, d, Ge) != WUBU_INKLING2_OK) {
                 bad = 1;
             } else {
                 in2_ms_gu += in2_now() - _mt; _mt = in2_now();
+                in2_moe_gpu_probe(ctx, &L->gate_up, (int64_t) e * 2 * DFF * d, Xe, nb, 2 * DFF, d, Ge, il, e,
+                                  L->gate_up.info ? L->gate_up.info->ggml_type : -1);
                 const float gsc = gs ? gs[e] : 1.0f;
                 for (int i = 0; i < nb * 2 * DFF; ++i) Ge[i] *= gsc;
                 for (int i = 0; i < nb; ++i)

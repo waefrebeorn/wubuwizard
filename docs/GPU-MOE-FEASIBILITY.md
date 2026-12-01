@@ -445,26 +445,54 @@ So the honest position: the per-expert lane is proven correct and 3.5x, its kern
 the engine integration needs lanes for five more formats (and a faster kernel) before it can beat the
 CPU where the CPU is actually spending its time.
 
-## Withdrawn from the engine: the hook produced NaN logits
+## In the engine: correct, and still slower -- with the real cause found
 
-The `IN2_MOE_GPU` hook in the expert loop was taken back out. With it enabled the decode produced
-`logit=nan` on the first generated token while the tool showed 1.48e-07 parity on the same layer, and
-`gu` went to 13.5 s for 4 tokens (~365 ms per card call against 68 us in the tool). A path that is
-opt-in, faster on paper and wrong in the token loop is worse than no path, so the CPU call is restored
-and the oracle gate is back to 15/15 identical.
+The `IN2_MOE_GPU` hook is back in the expert loop, and the NaN it produced the first time was **my bug,
+not the lane's**. The first version replaced the CPU call together with the `else` branch that applies the
+per-expert `gate_up` scale, so the card's correct product was never scaled. A diagnostic probe
+(`IN2_MOE_GPU_PROBE`, which calls the lane into a scratch buffer and cannot change an output) printed the
+in-engine truth:
 
-What has been ruled out, each with a measurement rather than a story:
+    GPUPR il=5 e=6  ex=6  rb=594 wbytes=1368576 rel=1.28e-07 nonfinite=0 cpu0=16664.22070 gpu0=16664.22266
+    GPUPR il=5 e=89 ex=89 rb=594 wbytes=1368576 rel=1.31e-07 nonfinite=0 cpu0= 4856.74854 gpu0= 4856.74902
 
-| hypothesis | test | result |
-|---|---|---|
-| activation magnitude (real RMSNorm values vs a +-1 ramp) | `XSCALE=1..100` in the tool | parity holds, 1.48-1.54e-07 -- not the cause |
-| call structure (8 threads, mutex, per-call sync) | batched group entry | 1.05x, so round trips are not the cost either |
-| the kernel being slow | 1.37 MB / 68 us | ~20 GB/s, so the KERNEL is the limit of the lane, separate from the engine bug |
+Correct to 1.3e-07 inside the engine, for every expert including e=89. The lane was never wrong; the edit
+was. That is the second time in this file that a plausible story about the card was really a bug in my own
+code (the first was the operand swap in the GEMV mode).
 
-What remains is the plumbing between the engine and the lane -- the byte pointer and offset handed
-over per expert, or the residency key. The tool and the engine differ in exactly one of those, and
-finding which is the next step, not a guess to wire around.
+### Where the time goes, measured in the engine
 
-The verified pieces stay: `wubu_cuda_resident_iq2_group` (correct, 1.05x over singles), the gate tool
-with its per-expert error table, and the recorded knowledge that this lane's kernel runs at 20 GB/s --
-which is the number that has to change before any of it is worth wiring.
+| measurement | value |
+|---|---|
+| warm lane call, in-engine, 1 thread | 0.44 ms |
+| warm lane call, in-engine, 8 threads | ~0.44 ms |
+| first call in a fresh process | 1511 ms (CUDA context + PTX JIT for a 1000 us kernel) |
+| first call with the JIT cache warm | ~210 ms |
+| `gu` per token, 8 tokens, 8 threads | card 2.56-3.27 s vs cpu 1.25-1.28 s |
+| decode rate | card 3.28-3.36 tok/s vs cpu 3.63-3.64 tok/s |
+
+So the deck is: the card does ~24 expert calls per token at ~0.07 ms of kernel each -- about 1.6 ms of
+real work -- while `gu` costs 320-410 ms. Everything but a rounding error is per-call overhead, and it is
+still ~2.5x slower than the CPU path at both 1 and 8 threads, so it is not mutex contention between the
+eight expert threads either. The lane's staging (its stream, staging buffers and pinned host buffers are
+all `__thread`, so eight threads hold eight of each) and its per-call synchronise are where the remaining
+gap lives.
+
+### The size reality that decides the design
+
+    n_layer=48  n_expert=128  used=8  d_model=2304  d_ff=1152
+    expert layers=24   gate_up bank=4289 MB   down bank=2962 MB   TOTAL=7.25 GB
+
+Against 7.6 GiB of VRAM, of which the display takes a share. **The whole expert bank does not fit**, so
+"keep the experts resident" is not available on this model at this size; only a selective cache is, and the
+cold cost of bringing an expert in is what this file measured (0.35 ms of upload+repack in the tool,
+~1.5 s on first touch from disk).
+
+### Verdict
+
+MoE offload is correct and is not, on this model, a win: it covers 7 of 24 expert layers (type 16 only;
+17/19/22 and the 40/42 `down` are unimplemented in the lane), the bank is larger than VRAM, and the
+per-call path costs two orders of magnitude more than the kernel it wraps. What would change that, in
+order of leverage: one batched group call from the engine (the entry point exists and is verified), a
+non-per-thread staging path, and lanes for the remaining formats. None of them is a wiring task, and the
+flag stays off by default until one of them lands.

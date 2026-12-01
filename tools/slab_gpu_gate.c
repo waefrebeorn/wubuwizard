@@ -116,9 +116,13 @@ int main(int argc, char **argv)
             const double dt = now_s() - a;
             if (dt < cbest) cbest = dt;
         }
+        /* COLD: a fresh residency ident every iteration, i.e. what the engine actually does when it walks
+         * new experts. The steady-state number above is a cache HIT; this one is the upload + repack. */
+        const int cold = getenv("COLD") != NULL;
         for (int it = 0; it < iters; ++it) {
             const double a = now_s();
-            const int rc = wubu_cuda_resident_iq2_matvec(1000 + layer * 100 + e, w, (unsigned long long)per_expert,
+            const long long id = cold ? (1000 + layer * 100 + e) * 1000 + it : (1000 + layer * 100 + e);
+            const int rc = wubu_cuda_resident_iq2_matvec(id, w, (unsigned long long)per_expert,
                                                          x, d, yg, 2 * DFF);
             if (rc != 0) { printf("gpu rc=%d (ident %d) -- lane refused\n", rc, 1000 + layer * 100 + e); return 1; }
             const double dt = now_s() - a;
