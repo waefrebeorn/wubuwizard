@@ -1193,3 +1193,29 @@ more code than the mix and the three gates -- the same class of mislabelled brac
 The next step is therefore mechanical and certain: list every `TKPH(i)` call site in `in2_layer_sliding` with its line
 number and the code between it and the previous one, and fix the boundaries. No engine change until that table exists.
 Oracle gate still 15/15; timer-only changes this round.
+
+### TKPH(1)'s extent, and the q type (2026-12-02, last of this window)
+
+The bracket map for `in2_layer_sliding`, every marker with its line:
+
+    TKPH(0) 3644   TKPH(1) 3812   TKPH(2) 3919   TKPH(3) 3963
+    TKPH(4) 4081   TKPH(5) 4157   TKPH(6) 4195   TKPH(7) 4259
+
+`TKPH(1)` therefore spans 3644-3812, which is **not** "mix+gate": it runs from after the first marker, through the
+three message-gate slots, the three unweighted RMS norms, the **wq projection** (3774) and the k/v prep, to the line
+before wk/wv. Four different concerns under one label, which is the whole explanation for a number that no component
+could account for.
+
+Two measurements that bound it:
+
+    MIXW   1.6 ms/tok   (6270 calls, 16.3 us each)
+    GATEW  1.9 ms/tok   (512 visits, 238.7 us each)
+
+and a third that was guessed wrong twice: `IN2_Q_DUMP` shows **`Q_WQ ty=14 n_in=2304 n_out=3072`** -- the sliding
+projections are Q6_K, not Q8_0, so they never touch the `ty == 8` fast path I had been assuming was the slow one.
+`PHASE_TYPE` prices them honestly at 127 us/call, 6.4 ms/token across ~50 calls (they are fast: 55 GMAC/s aggregate).
+
+So the bracket is ~1.6 + 1.9 + 6.4 = 9.9 ms of measured content against a 19.9 ms label, and the 10 ms remainder is
+the RMS norms and k/v prep that nobody has ever timed. The correction to make next is to split 3644-3812 into its four
+parts rather than to optimise any of them -- four wrong hypotheses about one region is the cost of a label that names
+one of the four things inside it.
