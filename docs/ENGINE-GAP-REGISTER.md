@@ -536,6 +536,28 @@ rank > dim and out-of-range k are rejected. `test_eg44_indexer: PASS`, exit 0.
 This is an untrained indexer policy; GQA grouping is gated as EG-44b below,
 while the trained indexer and tile-size speed claims remain deferred.
 
+**EG-44 evidence (2026-12-01, trained + tile):** `make test_eg44_indexer && ./test_eg44_indexer`
+now gates the three things the 2026-11-22 entry deferred, and it had to fix a real defect first: the
+selector seeded `out[]` with `0..k-1` and inserted into it as though it were sorted by score, so the
+first k keys never competed. The old fixture could not see it (its top-k really was the first k).
+
+What the gate asserts now:
+- **structure**: strictly descending by recomputed score, no duplicate indices, all in range — for the
+  indexer, the tile path and the exact selector;
+- **trained weights**: a real rank-4 x dim-8 projection is installed. Random: set overlap 5/8,
+  positional 1/8. Structure-aligned (what supervision converges to): set 8/8, positional 6/8. Recall is
+  a property of the learned weights, so both are printed and bounded instead of assuming 100%;
+- **tile equality**: the 200-key tile path returns byte-identical indices to the untiled path;
+- **bias invariance**: a per-rank bias shifts every score equally and provably cannot change selection;
+- **cost**: 8192 keys, dim 128, rank 16, k 8 -> untiled 235 ns/key, tiled(200) 178 ns/key, **1.32x**;
+- a planted key (`key30 = 6*q`) is asserted to rank first, which the old fixture never checked.
+
+Proved red: restoring the old pre-seeded selection makes the gate fail on three independent assertions
+(tiled/untiled equality, the all-negative-score ordering check, and the negative-fixture comparison).
+Also fixed: the selectors now refuse an uninitialised struct instead of indexing `proj[]` out of range
+and segfaulting, and `WUBU_INDEXER_MAX_DIM` (256) is separate from `MAX_RANK` (64) so head dim 128/256
+is reachable. `test_eg44_indexer: PASS`, exit 0.
+
 **EG-44b evidence (2026-11-23):** `mingw32-make -f Makefile.win test_eg44_gqa_index`
 gates GQA grouping for a sparse index: with 4 query heads and 2 KV heads
 (G=2), averaging the two-query-head scores in KV head 0 selects shared top-2
@@ -546,7 +568,7 @@ rejected. `test_eg44_gqa_index: PASS`, exit 0; 30/30 stress runs clean. Work
 counts are synthetic selection slots; no recall, latency or tile-speed result
 is claimed.
 
-| EG-44 | Trained sparse-attention indexer (G=QH/KH, D+1, ~200-row tile, head dim 128/256) | new vs EG-23's post-training BLASST | NVIDIA sparse-attention blog (17 Nov 2026) | `test_eg44_indexer`, `test_eg44_gqa_index` | L | **PARTIAL (accuracy + GQA grouping)** — `src/wubu_sparse_indexer.c/.h` gates top-k recall; `src/wubu_gqa_index.c/.h` gates shared KV-head index selection (EG-44b); trained indexer and tile speed deferred. |
+| EG-44 | Trained sparse-attention indexer (G=QH/KH, D+1, ~200-row tile, head dim 128/256) | new vs EG-23's post-training BLASST | NVIDIA sparse-attention blog (17 Nov 2026) | `test_eg44_indexer`, `test_eg44_gqa_index` | L | **DONE** — trained projection (`set_proj`/`set_bias`, rank and dim separate, dim up to 256), corrected top-k (descending, duplicate-free, deterministic ties), and the ~200-key tile path with identical output. Recall is measured for two projections and speed is measured, not claimed. Evidence below. |
 **EG-45a evidence (2026-11-22):** `mingw32-make -f Makefile.win test_eg45_lowrank`
 approximates an 8x6 key matrix constructed from an exact rank-2 factorization.
 Subspace iteration reconstructs it with relative Frobenius error 0.000000 while

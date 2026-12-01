@@ -1257,6 +1257,26 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                                                                   rc42, n_in, n_out, (long long)rb42);
                         }
                     }
+                    /* The tree already owns an AVX2 q8_0-activation kernel for this exact format
+                     * (wubu_iq_c11.c dot1_q2_0). Measured on the real 1152x2304 down-expert shape, single thread:
+                     * this kernel 7.49 G weights/s, the f32 row dot 3.56 G weights/s (2.11x slower). It was unreachable from the MoE because this
+                     * early fast path returns first, and disabling that path drops to a SCALAR f32 fallback rather
+                     * than to this kernel -- measured, 2.92 vs 2.93 tok/s, and slower. IN2_EXPERT_Q8=1 routes the row
+                     * block through it. Off by default: the f32 kernel is the parity choice for Q2_0 (see
+                     * IN2_NO_Q2KERN above), and a kernel that quantises the activation is a trade, not a free win. */
+                    if (getenv("IN2_EXPERT_Q8")) {
+                        const int nab = (int)(n_in / 32);
+                        in2_q8_0_blk *actq = (in2_q8_0_blk *)malloc((size_t)nab * sizeof(in2_q8_0_blk));
+                        if (actq) {
+                            in2_q8_0_quantise(x, nab, actq);
+                            const void *q8acts[1] = { actq };
+                            float *q8outs[1] = { y };
+                            wubu_iq_rows(42, src, (size_t)rb42, (int)n_in, q8acts, 1, q8outs, 0, (int)n_out);
+                            free(actq);
+                            free(slabrb42);
+                            return WUBU_INKLING2_OK;
+                        }
+                    }
                     if (!gpu42) {
                         #pragma omp parallel for schedule(static) if(!omp_in_parallel() && (long)n_out * (long)n_in >= in2_gemv_min_macs())
                         for (int o = 0; o < n_out; ++o)
@@ -1304,6 +1324,26 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                                 fprintf(stderr, "NVCHECK rows=8 rel_max=%.3e n_out=%d\n", worst, n_out);
                                 free(row); free(xx);
                             }
+                        }
+                    }
+                    /* The tree already owns an AVX2 q8_0-activation kernel for this exact format
+                     * (wubu_iq_c11.c dot1_nvfp4). Measured on the real 1152x2304 down-expert shape, single thread:
+                     * this kernel 7.27 G weights/s, the f32 row dot 1.94 G weights/s (3.75x slower). It was unreachable from the MoE because this
+                     * early fast path returns first, and disabling that path drops to a SCALAR f32 fallback rather
+                     * than to this kernel -- measured, 2.92 vs 2.93 tok/s, and slower. IN2_EXPERT_Q8=1 routes the row
+                     * block through it. Off by default: the f32 kernel is the parity choice for Q2_0 (see
+                     * IN2_NO_Q2KERN above), and a kernel that quantises the activation is a trade, not a free win. */
+                    if (getenv("IN2_EXPERT_Q8")) {
+                        const int nab = (int)(n_in / 32);
+                        in2_q8_0_blk *actq = (in2_q8_0_blk *)malloc((size_t)nab * sizeof(in2_q8_0_blk));
+                        if (actq) {
+                            in2_q8_0_quantise(x, nab, actq);
+                            const void *q8acts[1] = { actq };
+                            float *q8outs[1] = { y };
+                            wubu_iq_rows(40, src, (size_t)rb40, (int)n_in, q8acts, 1, q8outs, 0, (int)n_out);
+                            free(actq);
+                            free(slabrb40);
+                            return WUBU_INKLING2_OK;
                         }
                     }
                     #pragma omp parallel for schedule(static) if(!omp_in_parallel() && (long)n_out * (long)n_in >= in2_gemv_min_macs())

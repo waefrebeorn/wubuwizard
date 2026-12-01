@@ -1032,6 +1032,12 @@ test_eg43_draftkv: tools/test_eg43_draftkv.c src/wubu_draft_kv.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-44: sparse-attention indexer accuracy gate.
+# f16 conversion audit: the four hand copies against the vendored owner header. Numbers only -- this is an
+# audit of a duplicated concern, and docs/F16-CONVERTER-AUDIT.md records why it cannot be a speed lever.
+bench_f16_converters: tools/bench_f16_converters.c include/wubu_f16_bits.h
+	$(CC) $(CFLAGS) -o $@ tools/bench_f16_converters.c -lm
+	@./$@
+
 test_eg44_indexer: tools/test_eg44_indexer.c src/wubu_sparse_indexer.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
