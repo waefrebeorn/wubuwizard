@@ -975,3 +975,26 @@ The live path is `src/wubu_inkling2_fullseq.c` : `in2_layer_full_seq()`, general
 with a `qkv_kernel` flag selecting a fused kernel and per-token loops otherwise (`in2_matvec_nt(ctx, &L->wq, xq + t*d,
 1, d, qdim, qt)` at line 150). That is where a wq/wk/wv fusion belongs -- and it is more work than the fwd.c version
 because the loops are per token, so the fused region has to be built per token or across the token dimension.
+
+### The exact edit for the live path (read, not yet made)
+
+`wubu_inkling2_fullseq.c:141-198`, default `qkv_kernel = 1` (only `IN2_NO_FULL_KERNEL` turns it off), so decode issues
+
+    in2_matvec_nt(ctx, &L->wq, xq + t*d, 1, d, qdim, q + t*qdim);        /* per token, per tensor */
+    in2_matvec_nt(ctx, &L->wk, xk + t*d, 1, d, kdim, kraw + t*kdim);
+    in2_matvec_nt(ctx, &L->wv, xv + t*d, 1, d, kdim, vraw + t*kdim);
+
+three separate calls on the same row geometry, i.e. three 300-384 KB-per-thread bursts. The fusion that the burst-length
+curve (313 KB -> 14.7, 934 KB -> 37, 64 MB -> 73 GB/s) argues for is a sibling of `in2_matvec_nt` that takes the three
+tensors and their row counts and runs one region:
+
+    int in2_matvec_nt3(gguf_ctx *ctx, const wubu_in2_tensor_t *t0, const float *x0, int n0,
+                                      const wubu_in2_tensor_t *t1, const float *x1, int n1,
+                                      const wubu_in2_tensor_t *t2, const float *x2, int n2,
+                                      int n_in, float *y0, float *y1, float *y2);
+
+lives in `wubu_inkling2_fwd.c` beside `in2_matvec_nt` (non-static, declared in `include/wubu_inkling2.h`), and for
+`n_tok == 1` replaces lines 148-159 and 189-198 with one call; `n_tok > 1` keeps the loop but can then batch t tokens x
+3 tensors into the same region, which is 3*n_tok long runs and should be measured separately. Fallback: any tensor that
+is not type 8, or a nested call, returns to the existing per-tensor loop unchanged -- the exactness argument is only
+"the same rows, cut differently", which is why the parity gate is the only gate this needs.
