@@ -2233,9 +2233,17 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
 }
 
 /* Timed wrapper: every return path counted by tensor name (entry 1 = quant). */
+/* The threaded entry was 6.2x on a bare wq matvec (39.3x above the memory floor down to 6.3x, see
+ * proj_bench) but it was only reachable from in2_matvec_quant_nt, which the dense steps do not call -- so
+ * gating it there changed nothing end to end. It is gated HERE, at the wrapper every dense caller actually
+ * goes through. mt's own row bodies call in2_matvec_quant_impl directly, so this cannot re-enter itself. */
+int in2_matvec_quant_mt(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
+                        const float *x, int n_out, int n_in, float *y);
+
 int in2_matvec_quant(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
                      const float *x, int n_out, int n_in, float *y)
 {
+    if (getenv("IN2_NT1_MT") && n_out >= 2) return in2_matvec_quant_mt(ctx, t, elem_off, x, n_out, n_in, y);
     IN2_PH_SCOPE(_ph5, 5);
     const double _q0 = in2_now();
     if (getenv("IN2_EXP_OFF") && t && t->info && strstr(t->info->name, "ffn_gate_up"))
@@ -3997,7 +4005,7 @@ int in2_matvec_quant_mt(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_
     nt = wubu_in2_threads();
 #endif
     if (getenv("IN2_THREADS")) nt = atoi(getenv("IN2_THREADS"));
-    if (nt <= 1 || n_out < 2 * nt) return in2_matvec_quant(ctx, t, elem_off, x, n_out, n_in, y);
+    if (nt <= 1 || n_out < 2 * nt) return in2_matvec_quant_impl(ctx, t, elem_off, x, n_out, n_in, y);
 
     int chunk = (n_out + nt - 1) / nt;
     chunk = (chunk + 15) & ~15;              /* keep chunks on 16-row boundaries for the row kernels */
@@ -4008,7 +4016,7 @@ int in2_matvec_quant_mt(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_
 #endif
     for (int r = 0; r < n_out; r += chunk) {
         const int n = (r + chunk <= n_out) ? chunk : (n_out - r);
-        if (in2_matvec_quant(ctx, t, elem_off + (int64_t)r * n_in, x, n, n_in, y + r) != WUBU_INKLING2_OK) bad = 1;
+        if (in2_matvec_quant_impl(ctx, t, elem_off + (int64_t)r * n_in, x, n, n_in, y + r) != WUBU_INKLING2_OK) bad = 1;
     }
     return bad ? WUBU_INKLING2_ERR_IO : WUBU_INKLING2_OK;
 }

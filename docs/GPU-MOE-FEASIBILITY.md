@@ -786,3 +786,28 @@ does not name -- but until that is done, PHASE8 is not a basis for choosing what
 What survives from this section is the part that does not depend on labels: `proj_bench`'s per-call
 measurements (wq 39.3x above floor, 6.3x with `IN2_NT1_MT`; LM head 1.8x) and the fact that
 `in2_matvec_quant_mt` exists, is gated, and is 6.2x on a bare matvec.
+
+### The threaded dense path: bit-identical, 6.2x on the matvec, ~1 % on the token
+
+`IN2_NT1_MT` was only reachable from `in2_matvec_quant_nt`, which the dense steps do not call, so gating it
+there changed nothing. It now gates `in2_matvec_quant` -- the wrapper every dense caller goes through -- with
+`mt`'s own row bodies pointed at `in2_matvec_quant_impl` so it cannot re-enter itself.
+
+Measured, three runs against two, eight tokens:
+
+    IN2_NT1_MT=1   3.68 / 3.61 / 3.65 tok/s
+    default        3.58 / 3.63       tok/s
+
+**~1.2 %, which is noise.** And the oracle gate is 15/15 **identical** with the flag on, because the matvec is
+row-parallel: every output row's dot product is unchanged and only the rows move between threads. So it is
+safe, it is 6.2x on a bare `wq` matvec (39.3x above floor to 6.3x), and it is worth ~nothing end to end.
+
+That is the third time the same lesson has been paid for on this line: a kernel can be 6x faster while the
+token does not move, because the kernel is not where the time is. `proj_bench` measures a matvec; a token
+is 72 layer visits plus everything between them.
+
+It stays opt-in for a second, independent reason: `in2_matvec_quant` is also called from inside the MoE's
+`omp parallel for` over experts, so enabling it globally spawns `wubu_in2_threads()` threads per expert from
+inside a region that is already eight-way -- nested parallelism, which would oversubscribe the box. Wiring it
+as a default needs the call to know whether it is already inside a parallel region, and that is a real change
+rather than a flag flip.
