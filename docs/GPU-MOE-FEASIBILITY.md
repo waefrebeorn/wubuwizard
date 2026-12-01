@@ -532,3 +532,28 @@ pages were already resident (`mincore`) and how many slots the lane holds at tha
 candidates are page-fault traffic on the mmap'd slab and slot-table growth; the awkward part is that the
 warm-up test moved the first call from 1511 ms to 210 ms without moving the rest, which fits neither story
 cleanly.
+
+### Steady state, measured with the init out of the timer: neutral
+
+`wubu_cuda_iq2_warm()` is called after a successful load in `tools/inkling_gen.c`, outside every timer
+(`WARM lane=ok`). Three runs against two:
+
+    gpu  3.56 / 3.58 / 3.58 tok/s   gu 1.378 / 1.411 / 1.431 s   (card 190 calls, cpu 633)
+    cpu  3.63 / 3.60       tok/s   gu 1.265 / 1.240       s
+
+The GPU path is now **within 1-2 % of the CPU path -- neutral, not a win**, instead of the 2.5x "slower"
+that the contaminated measurement reported. The arithmetic that predicts a win does not survive contact:
+the lane takes 190 of 823 gate_up calls, and at 73 us a call that is 14 ms of card time replacing ~285 ms
+of CPU time, which should have moved `gu` by 20 %. It moved by -150 ms instead, so the calls in the hot
+loop cost ~0.8 ms each rather than 73 us.
+
+That difference is the one thing left unexplained, and it is bounded and named: in the probe the slot is
+already warm (the hook touched it first), while in the hot loop most calls are a first touch of an mmap'd
+1.37 MB slab -- upload + repack measured at 0.35 ms in the tool, plus page-fault traffic on top. The next
+step is not more wiring; it is to make the card path not depend on cold mmap reads (pre-fault the routed
+experts, or touch them during the CPU's routing step which already reads the router weights).
+
+**Final verdict for this model, as measured:** correct to 1.3e-07, 90x per warm call, and neutral
+end-to-end. Not worth carrying for the three formats it does not speak, and its ceiling is a third of
+`gate_up` because only 7 of 24 expert layers are IQ2_XXS. What would change the maths: all formats, the
+batched group call from the engine, and pre-faulted slabs -- in that order.

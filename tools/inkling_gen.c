@@ -207,6 +207,12 @@ int main(int argc, char **argv)
                 cfg.n_expert, cfg.n_expert_used, cfg.d_ff, cfg.d_ff_expert, cfg.vocab_size);
     static wubu_inkling2_model_t m;
     if (wubu_inkling2_load(ctx, &cfg, &m) != WUBU_INKLING2_OK) { fprintf(stderr, "load failed\n"); return 3; }
+    /* Pay CUDA context creation + PTX JIT HERE, before any timer starts: when it landed inside the first
+     * forward pass it cost 1511 ms and read as the lane being 2.5x slower than the CPU. */
+    if (getenv("IN2_MOE_GPU") && wubu_cuda_iq2_warm) {
+        const int w_rc = wubu_cuda_iq2_warm();
+        fprintf(stderr, "WARM lane=%s\n", w_rc ? "failed" : "ok");
+    }
 
     /* Two ways in: a list of token ids, or --text and a prompt encoded with the .gguf's own tokenizer. The ids a text
      * prompt produces are the ones llama.cpp's /tokenize returns, so the tokenizer is testable against the oracle
