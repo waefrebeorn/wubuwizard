@@ -568,6 +568,13 @@ int main(int argc, char **argv)
     if (n_gen > 0 && t_total > 0)
         fprintf(stderr, "TIMING: %d tokens in %.1fs = %.2f tok/s (%s)\n",
                 n_gen, t_total, (double)n_gen / t_total, used_cache ? "KV cache" : "full recompute");
+    /* The phase timers inside the forward add up to ~5.6 s of a 7.8 s run, so a quarter of every token is spent
+     * somewhere that is neither a layer visit nor a phase. This line names the two halves: time inside
+     * in2_forward_at (head, embed, final norm, sampling) and time outside it (the harness). */
+    if (n_gen > 0 && t_total > 0 && getenv("IN2_PERF"))
+        fprintf(stderr, "FWDWALL forward=%.3f s (%.2f ms/tok) wall=%.3f s (%.2f ms/tok) outside-forward=%.3f s (%.2f ms/tok)\n",
+                g_fwd_meas, 1e3 * g_fwd_meas / n_gen, t_total, 1e3 * t_total / n_gen,
+                t_total - g_fwd_meas, 1e3 * (t_total - g_fwd_meas) / n_gen);
     if (getenv("IN2_PERF")) {
         extern double in2_fph[8], in2_kvproj_sec, in2_kvconv_sec;
         if (getenv("IN2_MOE_SPLIT")) {

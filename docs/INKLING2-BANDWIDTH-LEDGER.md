@@ -1018,3 +1018,32 @@ different tensors already present DRAM with one continuous stream, and the prefe
 14.7 GB/s cold reading was an artefact of the bench evicting between iterations, not of the engine's access pattern.
 Left in the tree behind the flag, default off, because it is exact and it is the shape prefill (`n_tok > 1`) would
 want -- but as a decode optimisation it is refuted, and the default stays as it was.
+
+## A quarter of every token is inside the forward but outside every phase (2026-12-02, later)
+
+`FWDWALL` (new, `IN2_PERF`) splits the token honestly for the first time:
+
+    TIMING:  64 tokens in 7.6 s = 8.42 tok/s (KV cache)
+    FWDWALL  forward=7.589 s (118.58 ms/tok)  wall=7.600 s (118.76 ms/tok)  outside-forward=0.012 s (0.18 ms/tok)
+
+So the harness costs nothing and **the entire token is inside `in2_forward_at`** -- but the phase timers only add up
+to 5.636 s (88 ms/tok). **30.5 ms of every token happens inside the forward and outside every phase timer.** That is
+26 %, larger than any phase except MoE and dense q.
+
+Also found while chasing it: `in2_kernels_enabled()` was written as
+
+    return getenv("IN2_FAST") != NULL && in2_kernels_enabled();
+
+an unconditional self-call, so every `IN2_FAST=1` run since that line was written died with SIGSEGV on a stack
+overflow inside `getenv()`. gdb shows thirty frames of the same function. Fixed to
+`getenv("IN2_FAST") != NULL && getenv("IN2_NOFAST") == NULL`, which is what every caller of it documents.
+
+With the crash gone the kernel lane can finally be measured: **IN2_FAST=1 is 2.60 tok/s against 8.13 exact**, so the
+opt-in lane is not a speed option at all and the "kernels are 3x faster" comment above it is about a different
+workload. That also explains why the head never got its kernel path: it was gated behind IN2_FAST together with
+everything else. It now has its own switch (`IN2_HEAD_KERNEL`), which measures 8.43/8.40 against 8.44/8.43 -- so the
+head is not the missing 30 ms either, and the float path there is evidently cheap (the borrowed view is not re-read
+per token).
+
+Next: the 30 ms is per-visit overhead across 72 visits (0.42 ms/visit) -- setup, shape bookkeeping and the buffers
+between the eight phase brackets -- and it needs a timer inside `in2_layer_full_seq`'s prologue, not another phase.

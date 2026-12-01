@@ -1116,7 +1116,11 @@ static void in2_stage_note(const wubu_in2_tensor_t *t, int64_t n_out, int64_t n_
  * speed is the thing to win back -- not the other way round. IN2_FAST=1 restores the kernels for A/B work. */
 static int in2_kernels_enabled(void)
 {
-    return getenv("IN2_FAST") != NULL && in2_kernels_enabled();
+    /* This function called itself unconditionally, so the first IN2_FAST=1 run died with SIGSEGV on a stack
+     * overflow inside getenv() -- found with gdb, frame after frame of in2_kernels_enabled at this line. The
+     * second condition is the one the callers document: the kernels stay off when IN2_NOFAST is set, so
+     * IN2_FAST=1 IN2_NOFAST=1 is still the exact lane rather than a contradiction. */
+    return getenv("IN2_FAST") != NULL && getenv("IN2_NOFAST") == NULL;
 }
 
 static float in2_dot_f32_avx2(const float *a, const float *b, int n);   /* one owner, defined below */

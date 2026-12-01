@@ -456,7 +456,11 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
      * keeps it a multiple of 64, so every chunk is legal for the kernels. Falls back to the float path unchanged
      * when the kernels are unavailable, so the old numbers stay reproducible with IN2_NOFAST=1. */
     int head_done = 0;
-    if (getenv("IN2_FAST") && !getenv("IN2_NOFAST") && !getenv("IN2_HEAD_EXACT")) {
+    /* IN2_HEAD_KERNEL turns on the chunked Q8_0 head on its own. IN2_FAST gates it together with every other kernel
+     * call site, and that combination measures 2.60 tok/s against 8.13 -- so the head's win was never available
+     * without the rest of the tree's slower kernel lane coming with it. The head is ~489 MB of Q8_0 read every token
+     * (the largest single read in the model) against a 1.85 GB float copy through in2_matvec on the fallback. */
+    if ((getenv("IN2_FAST") || getenv("IN2_HEAD_KERNEL")) && !getenv("IN2_NOFAST") && !getenv("IN2_HEAD_EXACT")) {
         gguf_tensor_info *oinfo = NULL;
         if (wubu_inkling2_global_tensor(ctx, "output.weight", &oinfo) == 1 && oinfo) {
             wubu_in2_tensor_t ot;
