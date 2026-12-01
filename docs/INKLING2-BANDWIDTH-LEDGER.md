@@ -779,3 +779,40 @@ The price of the "exact" lanes, measured rather than assumed: `IN2_EXACT_TY=17` 
 Beyond the experts, `WEIGHTBYTES` still says 1258.8 MB per token at 5.8 tok/s = 7.3 GB/s of weight reads, against ~55
 GB/s demonstrated by the LM head on this same box. The expert lane is no longer the outlier; the dense attention
 projections and the remaining per-call setup are.
+
+## After the expert lane: what did NOT move, and the thread ceiling (2026-12-01, late)
+
+Re-tested now that the experts are 2x faster and their share of the token has halved, because a change that was inside
+the noise before can surface once the thing next to it gets fixed -- and the reverse.
+
+**Q6_K on the int8 lane (`IN2_Q6K_Q8`): still nothing.** Five interleaved pairs, 16 tokens each:
+on 5.76 5.76 5.76 5.75 5.79 (mean 5.764), off 5.73 5.77 5.85 5.75 5.77 (mean 5.774). The kernel is 2.9x faster in
+isolation (0.085 -> 0.029 s per 8 tokens, 87 GMAC/s) and the token does not care, because ty14's whole share is
+~0.13 s per 16 tokens. Yesterday's "+5 % at 32 tokens over three pairs" was noise with three samples; five samples say
+zero. It stays opt-in and the comment in the source now says so.
+
+**Thread ceiling: 8 is not conservative, it is the optimum.** With the experts fixed the temptation is more threads,
+and the box has 16 physical cores:
+
+    OMP=8  5.85 tok/s
+    OMP=10 5.65
+    OMP=12 5.58
+    OMP_WAIT_POLICY=passive / GOMP_SPINCOUNT=0: no change at any thread count
+
+The 8-thread cap in `wubu_in2_threads()` is right: the expert region has one iteration per expert, and past 8 the
+extra threads land on the E-core half and pay more in migration and memory contention than they return. (An earlier
+reading of "OMP=10 -> 4.31" was an artefact of also setting IN2_THREADS; on its own, 10 threads costs ~3 %, not 25 %.)
+
+**MoE scaling, measured on the fused lane**, ms of `in2_moe` per token:
+
+    threads        1       2       4       8
+    moe-call     175.1   104.8    54.9    37.0      (4.7x on 8)
+
+and the expert region inside it 1.578 s -> 0.774 -> 0.491 s per 16 tokens for 2/4/8 threads, with the gu/down cpu-span
+flat at ~3.4 s -- i.e. 7.0x concurrency at 8 threads, so the region is genuinely parallel and the remainder is kernel
+rate, not scheduling.
+
+`PHASE_EXPTYPE` undercounts by ~4x and always has: it is only incremented in the two entries, and the region lane's
+calls go through `in2_matvec_quant` / `in2_matvec_quant_impl`, which are not instrumented. The gu/down cpu-span is the
+trustworthy number for "how much expert work happened"; the per-type table is trustworthy only for "how fast is one
+call of this type".
