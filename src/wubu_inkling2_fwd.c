@@ -5330,6 +5330,7 @@ void in2_message_gate(const float *h, const float *message, const float *down, c
     float *rh = (float *)malloc((size_t)d * sizeof(float));
     float *rm = (float *)malloc((size_t)d * sizeof(float));
     if (!cat || !g || !rh || !rm) { free(cat); free(g); free(rh); free(rm); return; }
+    const int _gpar = !omp_in_parallel();
     /* Separate unweighted RMS norms of x and m, concatenated as g = [rms(x); rms(m)] - x's columns first.
      * Authority: project-maya src/ik2/ik2_kernels.cuh:194-197, the loop_gates spec:
      *     g = D [rms(x); rms(m)] ;  y = (1 - tanh(F g)) x + tanh(G g) m
@@ -5351,13 +5352,29 @@ void in2_message_gate(const float *h, const float *message, const float *down, c
         memcpy(cat, rh, sizeof(float) * d);
         memcpy(cat + d, rm, sizeof(float) * d);
     }
-    in2_matvec(down, cat, 2 * d, rank, g);
+    /* Same kernel, same order per output row: the rank rows are independent, so the range is cut into one slice
+     * per thread and each slice calls in2_matvec unchanged. Bit-identical, and it takes the 4608-wide dots off
+     * the single thread that was doing them while seven idled. */
+    {
+        const int _nth = _gpar ? omp_get_max_threads() : 1;
+        const int _chunk = (rank + _nth - 1) / _nth;
+        #pragma omp parallel for schedule(static) if(_gpar)
+        for (int _r0 = 0; _r0 < rank; _r0 += _chunk) {
+            const int _r1 = (_r0 + _chunk < rank) ? _r0 + _chunk : rank;
+            if (_r1 > _r0) in2_matvec(down + (size_t)_r0 * (size_t)(2 * d), cat, 2 * d, _r1 - _r0, g + _r0);
+        }
+    }
     /* Two rank-length dot products per output element, and this loop was 84 % of the whole
      * input-preparation block (0.149 s of 0.178 s for eight tokens, 18.6 ms a token) because it accumulated
      * in double and could not be vectorised: 295 K multiply-adds a call at scalar-double speed, twice per
      * layer visit. Float partial sums with an OpenMP reduction let the compiler use SIMD; the values are
      * still passed through tanhf in the same order per element, and the oracle gate decides whether the
      * change is admissible. */
+    /* `omp simd` alone left this loop on ONE thread: measured 253.6 us/visit at 8 threads against 242.6 at 4,
+     * i.e. the gate block did not scale at all while seven cores idled. Every i is independent (af/am are
+     * per-iteration), so distributing i across threads is bit-identical -- the reduction inside each i keeps the
+     * same order it always had. */
+    #pragma omp parallel for schedule(static) if(_gpar)
     for (int i = 0; i < d; ++i) {
         float af = 0.0f, am = 0.0f;
         const float *fi = forget + (size_t)i * (size_t)rank;

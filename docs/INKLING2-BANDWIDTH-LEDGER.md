@@ -1270,3 +1270,33 @@ So the only lever left here is precision, and it is a real one: convert the nine
 at load** (340 MB total, held resident) and dot from f16. That halves 483 MB to 241 MB, i.e. ~5.7 ms/token, about +6 %
 end to end -- at the price of a numerically different gate, which must clear the 15/15 oracle before it is kept. That
 is the next piece of work, and it is the first proposal in this thread that reduces bytes rather than relabelling them.
+
+## The message gates were single-threaded, and that was worth 11 % (2026-12-02)
+
+The clue was a thread experiment I ran to test the bandwidth theory and it refuted it:
+
+    GATEW @8 threads: 253.6 us/visit      GATEW @4 threads: 242.6 us/visit
+
+Four threads were marginally *faster* than eight, so the gate block was not bandwidth-bound at all -- it did not
+scale, because it was running on one core. The cause was a `#pragma omp simd` where a `#pragma omp parallel for` was
+needed: SIMD only, one thread, 2304 iterations of a 128-MAC dot, 48 visits a token.
+
+Two changes, both bit-exact by construction (every `i` and every `rank` row is an independent output, and the
+per-element reduction keeps its original order):
+
+1. distribute the forget/gain loop over `i` across threads (`if(!omp_in_parallel())`);
+2. cut the `rank` range of the `down` matvec into one slice per thread and call `in2_matvec` on each slice unchanged.
+
+    GATEW   253.6 -> 162.2 -> 107.4 us/visit           (visits are 48/token: 12.2 -> 5.2 ms/token)
+    tok/s    8.44 -> 9.03 -> 9.37/9.39 @64 tokens      (+11.2 %)
+
+    GATE PASS: 15/15 oracle tokens identical (3 prompt + 12 generated)
+
+This also retires the f16 plan as the next move: the 483 MB of f32 gate weights were never the binding constraint --
+the single thread reading them was. Halving the bytes under a serialised loop would have paid a fraction of this and
+cost numerics; giving the loop its cores paid all of it and cost nothing.
+
+The lesson generalises past this function: `omp simd` looks like parallelisation and is not, and a region that does
+not scale with `OMP_NUM_THREADS` should be suspected of that before its memory traffic is blamed. Every earlier
+"bandwidth-bound" reading of this block (11.5 ms at 42 GB/s, arithmetic that agreed to three digits) was a coincidence
+of a serial loop that happened to cost what its bytes would have cost on eight threads.
