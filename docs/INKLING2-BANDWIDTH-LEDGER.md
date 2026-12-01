@@ -1686,3 +1686,13 @@ So the honest close on continuous batching: the measured 1.5x is real, the posit
 and it is landed, one heap overflow and one hot-path `getenv` are fixed, one dead function is identified -- and the
 feature itself needs a second, per-sequence layer of state that does not exist in any form. Anyone picking this up
 should start at `g_kv`/`g_kv2` in `wubu_inkling2_fwd.c:700-730`, not at the scheduler.
+
+### Handoff: the multi-sequence design is written down (2026-12-02)
+
+`docs/INKLING2-MULTISEQ-DESIGN.md` now holds the four steps, the exact struct, the file-scope globals that have to be
+lifted into it, and the gate each step must clear. It also records that the current disjoint probe tests the wrong
+thing -- a gap has no single-token equivalent -- and specifies the replacement (two streams pre-filled at bases 0 and
+64, one batched step, compared against running them separately).
+
+Step 1 of that plan is a pure refactor with a bit-identical gate as its proof; it is the right place for the next
+session to start, and it is deliberately not half-done here.
