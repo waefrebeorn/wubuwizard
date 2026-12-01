@@ -19,7 +19,7 @@ Claimed "the fastest Inkling-2-Mini engine", beating Strata, project-maya, PolyS
 | **AMD RX 580 8 GB, nearly 10 years old** | **18.5** vs llama.cpp 11.6 → 1.6x |
 
 The RX 580 row is the useful one for us: a 2017 GPU with ~256 GB/s of bandwidth and 8 GB of VRAM runs this model at
-18.5 tok/s. That is the floor our 8 GB RTX 5050 should clear, and ours is 3.45 tok/s on the GPU lane — a 5.4x gap on
+18.5 tok/s. That is the floor our 8 GB RTX 5050 should clear, and ours is 2.90 tok/s on either lane — a 6.4x gap on
 strictly better hardware. It is a hardware-independent statement about engine efficiency, which is why it belongs here
 rather than in a wishlist.
 
@@ -59,7 +59,7 @@ that hypothesis is in the recipe doc: the fork cost itself is not the problem (a
 | CPU, 8 threads (P-cores), 12-token greedy | **2.83 / 2.90 / 2.94** | median 2.90, after the row-loop fix |
 | CPU, 1 thread | 1.02 | 2.84x from 1 to 8 threads |
 | CPU pinned to E-cores only | 1.85 | E-cores are 3.7 GHz vs 5.0-5.2 |
-| GPU lane (`IN2_GPU_Q=1`), 8 threads | 3.45 | bit-identical tokens |
+| GPU lane (`IN2_GPU_Q=1`), 8 threads | **2.90** | bit-identical tokens; NOT faster than the CPU lane since the row-loop fix |
 | RX 580 8 GB (tqLLM) | 18.5 | 2017 hardware, ~5.4x ours |
 | RTX 3090 (tqLLM) | 164.2 | 1 token at a time, 40 prompts |
 | RTX PRO 6000 (llama.cpp, fused) | 131.4 | tg128 |
@@ -73,3 +73,10 @@ Single-core kernel reality on this box, from `tools/bench_dot_iq2` with enough w
 
 The engine delivers ~3.6 GMAC/s aggregated over 8 threads — half of ONE core's kernel speed. That number is the target
 now, and it is a property of the engine's dispatch, not of the kernel or the hardware.
+
+## Retraction, kept because it is the more useful half of the lesson
+
+An earlier measurement had the GPU lane at 3.45 tok/s against a 2.10 tok/s CPU lane and I wrote "1.64x for free" into
+the recipe doc. After the row-loop fix the same GPU lane measures **2.90** -- exactly the CPU lane. The shim was not
+faster; it was the only path that had been running in parallel. A speedup measured against a broken baseline is not a
+property of the thing you changed, and the correct response is to delete the claim, not to keep the better number.
