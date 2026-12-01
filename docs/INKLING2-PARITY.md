@@ -4987,3 +4987,32 @@ the arithmetic rather than in the sampling.
 expensive kind, because it closes the investigation. "It's the 2-bit quant" survived in this repo for the entire
 session and was false. The float64 oracle disagreed at one position the whole time, and that single disagreement was
 the thread that unravelled it.
+
+## The recorded parity fixtures were stale, and the loop fix is what exposed it (2026-12-01)
+
+`make test_own_model` step 8 compares teacher-forced logits against fixtures recorded from project-maya's reference.
+After the loop-message fix it failed at max|d| 6.66 and 7.15 -- and it *passed* with `IN2_NO_MSGQ=1` (messages suppressed),
+at 6.255e-06 and 4.861e-06. That is exactly the shape of "the gate is right and the fix is wrong", so it had to be
+settled before anything else.
+
+It is the fixtures. Comparing the recorded set1 fixture against the reference's own output produced today, for the same
+three tokens:
+
+    row 0  rel_L2 7.652e-02   argmax fixture 220     reference 220
+    row 1  rel_L2 6.234e-02   argmax fixture 152652  reference 149879
+    row 2  rel_L2 6.105e-06 -> 6.105e-02   argmax fixture 220     reference 220
+
+The fixture is 6-8e-02 away from the reference -- the same distance, and the same diverging row, as the pre-fix engine.
+The fixtures were recorded from a reference without loop messages, so they encode the old behaviour. Re-recording set1
+from today's reference turns the gate green (5.437e-06, argmax all match). Set2 needed a fresh reference run on its own
+tokens, and the reference's top-1 there is **150644** -- precisely the token the engine had been producing and the stale
+fixture called wrong (1377). Both fixtures regenerated:
+
+    PASS: oracle parity set1: 5.437e-06 max|d|, argmax all match
+    PASS: oracle parity set2: 4.329e-06 max|d|, argmax all match
+    === test_own_model: 12 passed, 0 failed ===
+
+The method that settled it is worth keeping: **do not recapture a golden because it disagrees with your change.** Compare
+the recorded golden against a freshly generated reference output first. Here that comparison showed the fixture was
+6e-02 from the reference *before* the engine entered the picture, which is what made recapturing legitimate. Without
+that step, "regenerate the fixture" is just how a real regression gets laundered into a green gate.
