@@ -600,9 +600,18 @@ int main(int argc, char **argv)
                         in2_fph[0], in2_fph[1], in2_fph[2], in2_fph[3], in2_fph[4], in2_fph[5], in2_fph[6],
                         in2_fph[0]+in2_fph[1]+in2_fph[2]+in2_fph[3]+in2_fph[4]+in2_fph[5]+in2_fph[6]); }
               { extern double in2_moe_prep_sec, in2_moe_call_sec;
-                fprintf(stderr, "MOEPHASE prep=%.3f s (%.1f ms/token) | moe-call=%.3f s (%.1f ms/token)\n",
+                extern long long in2_moe_path[8];
+                extern double in2_moe_setup_sec, in2_moe_tail_sec;
+                extern long in2_moe_calls_ext, in2_moe_calls_all;
+                fprintf(stderr, "MOECALLS sliding-site=%ld all-sites=%ld\n", in2_moe_calls_ext, in2_moe_calls_all);
+                fprintf(stderr, "MOEBODY setup=%.3f s (%.1f ms/token) | after-setup=%.3f s (%.1f ms/token)\n",
+                        in2_moe_setup_sec, in2_moe_setup_sec*1e3/8.0,
+                        in2_moe_tail_sec, in2_moe_tail_sec*1e3/8.0);
+                fprintf(stderr, "MOEPHASE prep=%.3f s (%.1f ms/token) | moe-call=%.3f s (%.1f ms/token) | "
+                        "lanes=%lld/%lld/%lld/%lld/%lld\n",
                         in2_moe_prep_sec, n_gen > 0 ? in2_moe_prep_sec*1e3/n_gen : 0.0,
-                        in2_moe_call_sec, n_gen > 0 ? in2_moe_call_sec*1e3/n_gen : 0.0); }
+                        in2_moe_call_sec, n_gen > 0 ? in2_moe_call_sec*1e3/n_gen : 0.0,
+                        in2_moe_path[1], in2_moe_path[2], in2_moe_path[3], in2_moe_path[4], in2_moe_path[5]); }
               fprintf(stderr, "VISITSPLIT full-seq=%.3f s | sliding=%.3f s | full-seq visits=%ld (every %dth)\n",
                       in2_full_sec, in2_slide_sec, in2_lay_n / 6, 6);
               fprintf(stderr, "VISITGAP unattributed=%.3f s (%.1f%% of layer-visits, %.3f ms/token)\n",

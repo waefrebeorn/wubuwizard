@@ -1191,3 +1191,32 @@ existing `MOESPLIT` counters cannot help: they report thread-time (gu 1.626 s, d
 274 ms/token of thread-time against 72 ms of wall), so they say nothing about where the wall goes. The next step
 is wall brackets around route / gather / gate_up / act / down / combine inside `in2_moe`, in the same style as the
 pair above.
+
+### Inside in2_moe: 73.3 ms of expert region, 2.3 ms routing, and a discrepancy I can name
+
+Wall brackets inside `in2_moe` (fwd.c:4473) plus call counters:
+
+    TOKENWALL route=0.017 zero=0.000 region=0.574 accum=0.001
+    MOECALLS sliding-site=320 all-sites=336
+    MOEBODY setup=0.010 s (1.3 ms/token) | after-setup=0.592 s (74.0 ms/token)
+    MOEPHASE prep=0.044 s (5.5 ms/token) | moe-call=0.746 s (93.2 ms/token) | lanes=783/0/2622/0/0
+
+So the interior of the call is: setup 1.3 ms, routed-expert region 71.8 ms, routing 2.1 ms, remainder ~1 ms. The
+expert region is the cost, and it is the number `moe_bench` already predicted -- the earlier "MoE front is closed"
+conclusion survives, arrived at this time by wall clock instead of thread-time.
+
+Two things this measurement corrects, both mine:
+
+* I wrote that `in2_moe` carries "21.4 ms/token outside its own expert region". That was a **denominator
+  mismatch**: the external bracket wraps only the sliding-layer call site (320 calls), while the internal
+  accumulators see 336. Comparing 0.746/320 against 0.602/336 manufactures a gap that is not there.
+* `in2_moe` is called **42 times per token, not 48** (`all-sites=336` over 8 tokens), and only 320 of those come
+  from the sliding site -- so the full-attention layers do not each make a plain MoE call, despite each having a
+  `moe` slot of 23.9 ms. That deserves its own look.
+* The residual 0.144 s between the external and internal totals is consistent with the single `n_tok >= 2`
+  prefill call, which returns through the batch branch at fwd.c:4522 before the epilogue where the internal
+  bracket sits. I have shown that by arithmetic only, not by measurement.
+
+The lane counters also settle which implementation runs: lane 1 (per-expert, expert-major, four mallocs per
+expert) 783 calls, lane 3 (fused region) 2622, lanes 2/4/5 unused. So "five MoE implementations" in this file
+means five code paths of which exactly two are live.

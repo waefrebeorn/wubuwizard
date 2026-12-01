@@ -489,6 +489,8 @@ double in2_fph[8];
 /* The mlp_moe phase is the largest item in a token (121 ms) and was one opaque interval. Split it: building
  * the MoE input (mix + message gate + rmsnorm, per token) vs the routed-expert call itself. */
 double in2_moe_prep_sec, in2_moe_call_sec;
+double in2_moe_setup_sec, in2_moe_tail_sec;
+long in2_moe_calls_ext, in2_moe_calls_all;
 /* per-call cost bisection for in2_matvec_nt: read vs kernel vs residual */
 double in2_nt_read_sec, in2_nt_kern_sec; long in2_nt_calls, in2_nt_unmapped;
 /* dense entry-point population: who is actually called, and how often */
@@ -3934,7 +3936,8 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
         { extern double in2_moe_prep_sec; in2_moe_prep_sec += in2_now() - _p0; }
         { const double _p1 = in2_now();
           rc = in2_moe(ctx, m, cfg, il, moein, n_tok, moeout);
-          extern double in2_moe_call_sec; in2_moe_call_sec += in2_now() - _p1; }
+          extern double in2_moe_call_sec; extern long in2_moe_calls_ext;
+          in2_moe_call_sec += in2_now() - _p1; ++in2_moe_calls_ext; }
         /* The MoE is the one block in layer 0's post-attention half that no instrument has covered: MVNAN watches the
          * fallback's in2_matvec, while experts go through in2_dequant_slice. Scan its output here, with the layer. */
         if (getenv("IN2_MOENAN")) {
@@ -4474,6 +4477,7 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
             int il, const float *x, int n_tok, float *out)
 {
     IN2_PH_SCOPE(_ph, 1);
+    const double _moe_entry = in2_now();
     if (getenv("IN2_MOE_NTOK")) fprintf(stderr, "MOENT il=%d n_tok=%d%c", il, n_tok, 10);
     const wubu_in2_layer_t *L = &m->layer[il];
     const int d = cfg->d_model, NE = cfg->n_expert, TOPK = cfg->n_expert_used, DFF = cfg->d_ff_expert;
@@ -4511,6 +4515,7 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
     if (rc != WUBU_INKLING2_OK) { free(cb); free(gs); free(ds); free(gu); free(dn); free(g); free(act); free(eo); return rc; }
 
     const double moe_t0 = in2_now();
+    in2_moe_setup_sec += moe_t0 - _moe_entry;
     /* Snapshots so the phase counters (route / zero / gate_up / act / down / acc) can be reported per layer. They have
      * been accumulated for a long time and never printed, which is why "the MoE costs 0.15 s" never had a cause. */
     const double _tk0_route = in2_tk_route, _tk0_zero = in2_tk_zero, _tk0_gu = in2_tk_gu,
@@ -4811,6 +4816,8 @@ in2_moe_path[5]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=5 il=%d\
         }
     }
     free(cb); free(gs); free(ds); free(gu); free(dn); free(g); free(act); free(eo);
+    in2_moe_tail_sec += in2_now() - moe_t0;
+    ++in2_moe_calls_all;
     if (getenv("IN2_TIME"))
         fprintf(stderr, "  moe L%-2d %.3fs%s route=%.0f zero=%.0f gu=%.0f act=%.0f dn=%.0f acc=%.0f ms\n",
                 il, (in2_now() - moe_t0),
