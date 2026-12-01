@@ -29,32 +29,40 @@ buy nothing. Evidence: `IN2_DISJOINT_PROBE=1` with positions `{3, 11}` disagrees
 existed, so there is no conv state for the arm to start from. The test asked an unanswerable question; the code was
 not lying.
 
-## The design
+## The design (corrected: the conv history is ALREADY per-instance)
 
-Introduce one struct that owns everything a stream needs, and pass a pointer to it instead of relying on file-scope
-globals:
+The first version of this document said the 4-tap conv histories were file-scope float arrays that had to be lifted into
+a new struct. **That is wrong**, and the correction makes the work considerably smaller: the conv history lives inside
+`in2_kv_t` as `kraw`/`vraw` (`[n_visit][3][dim]`, advanced by memmove), and `g_kv`, `g_kv2` are merely *pointers* to two
+`in2_kv_t` instances:
+
+    in2_kv_t *g_kv;    /* set by in2_kv_attach(kv, pos0) -- rows + the residual-stream conv */
+    in2_kv_t *g_kv2;   /* conv-only companion, bootstrapped at fwd.c:3764 with n_visit = 72 */
+
+So a stream is already almost a thing you can hold: **a pair of `in2_kv_t` pointers plus a base position**. Nothing needs
+lifting; what is missing is (a) a place to keep N pairs, and (b) per-token selection at the two seams where the pointer
+is read -- `in2_kv_attach()` and every `g_kv2` use (`in2_conv_stream(g_kv2, ...)` at 4187/4311, `in2_conv_out/_moe` at
+788/790).
 
 ```c
 typedef struct {
-    in2_kv_t  *kv;                 /* KV rows + tags, already per-instance */
-    float     *conv;               /* g_kv  shadow: 3 * d per visit, zeroed at stream start */
-    float     *conv2;              /* g_kv2 shadow */
-    int        n_conv;             /* visits covered by conv/conv2 */
-    int        base;               /* first position this stream owns in the shared cache */
-    int        len;                /* tokens fed so far */
-    int        seq_id;
+    in2_kv_t *kv;     /* rows + residual conv, already per-instance */
+    in2_kv_t *kv2;    /* conv-only companion */
+    int       base;   /* first absolute position this stream owns */
+    int       len;    /* tokens fed so far */
 } in2_stream_t;
 ```
 
 Steps, each independently verifiable:
 
-1. **Lift the conv histories into `in2_stream_t`.** `g_kv`/`g_kv2` become `st->conv`/`st->conv2`. With one stream
-   created at startup and `st->conv` sized as today, the gate must still pass 15/15 and the tok/s must not move.
-   This is a pure refactor and it is the whole risk of the design.
+1. **N streams, one active.** An `in2_stream_t` array with `in2_stream_attach(i)` setting `g_kv`/`g_kv2`/`g_kv_pos` from
+   stream `i`. With one stream the pointers are what they are today, so the gate must pass 15/15 and tok/s must not move.
+   The risk is limited to the bootstrap order at `fwd.c:3764` (that lazy `boot2` must become per-stream).
 2. **Segment the cache.** Give `in2_stream_t` a `base` and make every kv index `base + relative_pos`, with residency
    decided by `kpostag` (already per row) rather than by a global count. `n_stored` then becomes per-stream.
 3. **Segmented attention bounds.** The causal loop becomes `for (j = max(stream_lo, jstart); j <= gp; ++j)` where
    `stream_lo` is the stream's base -- so a token never attends another stream's rows even when the window overlaps.
+   Note `g_kv_window` (the sliding window) is another file-scope value a stream owns.
 4. **Only then** a scheduler: N streams, one batched `in2_forward_at` per step with `pos[]` built from each stream's
    `base + len`.
 
