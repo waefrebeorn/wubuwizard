@@ -1220,3 +1220,33 @@ Two things this measurement corrects, both mine:
 The lane counters also settle which implementation runs: lane 1 (per-expert, expert-major, four mallocs per
 expert) 783 calls, lane 3 (fused region) 2622, lanes 2/4/5 unused. So "five MoE implementations" in this file
 means five code paths of which exactly two are live.
+
+## The decisive comparison: the dense projections run 4.2x less efficiently than the experts
+
+Every component is now measured, so the question stops being "where does the time go" and becomes "which
+component is not doing its job well". Per MAC, at decode:
+
+    MoE routed experts : 2.68 GMAC/token over 72.0 ms -> 37.2 GMAC/s
+    dense q projection : 0.297 GMAC/token over 34.0 ms ->  8.7 GMAC/s
+    ratio              : 4.2x
+
+(The MoE figure is 8 experts x (2*1152*2304 + 2304*1152) MAC x 42 calls; q is 3072*2304 x 42 calls.)
+
+That is not a small gap and it is not noise: the same machine, the same 8 threads, the same token. And the cause
+is visible in the code rather than inferred:
+
+* **Experts** go through `_mm256_maddubs_epi16` (gguf_reader.c:2755) -- AVX2 int8 multiply-accumulate over
+  activations quantised once, which is the classic GEMV formulation and is why they reach 37 GMAC/s.
+* **Dense projections** go through `in2_dot_q6k_f32` -- 128-bit SSE, f32 activations, a double accumulator, no
+  256-bit anywhere. `IN2_QA8` (the int8-activation route) is wired for ty==8 only; **ty==14 (Q6_K) has no int8
+  route at all**, so the largest dense tensors in the model cannot use the fast formulation that the expert
+  weights already use.
+
+q (34.3 ms) + gate_wo (34.3 ms) are 68 ms of a 262 ms token, and both run at 8.7 GMAC/s. Bringing them to even
+20 GMAC/s is ~30 ms off the token -- 3.86 -> ~4.4 tok/s -- without touching the MoE, whose expert region is
+already at its measured kernel cost.
+
+The work is therefore specific: quantise x once per call and give ty==14 a `q6_K_vec_dot` route (the AVX2
+maddubs kernel already in `quantized_dot_generic.c` and already mapped by the dispatch table), gated so the
+oracle decides whether the activation quantisation is admissible. `IN2_QA8`'s earlier "24% slower" verdict was
+for ty==8 through a different formulation and is not evidence about this one.
