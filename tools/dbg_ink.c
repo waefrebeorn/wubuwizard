@@ -11,7 +11,7 @@ static const char *keys[] = {
 static const char *fkeys[] = {"inkling2.attention.layer_norm_rms_epsilon","inkling2.expert_weights_scale",
  "inkling2.activation.situ_beta","inkling2.activation.situ_linear_beta","inkling2.final_logit_softcapping", NULL};
 int main(void){
-  gguf_ctx *c = gguf_open("C:/Users/eman5/models/inkling-2-mini/Inkling-2-Mini-UD-IQ2_XXS.gguf");
+  gguf_ctx *c = gguf_open(getenv("IN2_MODEL") ? getenv("IN2_MODEL") : "/home/wubu/models/inkling-2-mini/Inkling-2-Mini-UD-IQ2_XXS.gguf");
   if(!c){printf("open fail\n");return 1;}
   char arch[64]={0};
   printf("arch str rc=%d val=%s\n", gguf_kv_get_str(c,"general.architecture",arch,sizeof arch), arch);

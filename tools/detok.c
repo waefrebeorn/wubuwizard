@@ -13,7 +13,8 @@
 #include <stdbool.h>
 #include "wubu_gguf_tokenizer.h"
 
-static const char *DEFAULT_GGUF = "C:/Users/eman5/models/inkling-2-mini/Inkling-2-Mini-UD-IQ2_XXS.gguf";
+/* was one Windows user's path; on Linux the tool then failed on a file that exists here */
+static const char *DEFAULT_GGUF = "/home/wubu/models/inkling-2-mini/Inkling-2-Mini-UD-IQ2_XXS.gguf";
 
 static void emit(const char *s)
 {

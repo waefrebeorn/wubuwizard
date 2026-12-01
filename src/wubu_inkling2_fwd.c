@@ -68,6 +68,28 @@ static int in2_f16_dispatch_m(long long ident, const void *w, long long wbytes,
 
 #include "wubu_inkling2.h"
 
+/* Debug dumps used to be written to "C:/Users/eman5/AppData/Local/Temp/", one Windows user's directory. On this box
+ * every one of those fopen calls failed silently, so a dump appeared to run and produced nothing -- and a comparison
+ * against the missing file then looked like "no difference". One helper, one place, overridable. IN2_DUMPDIR picks
+ * the directory; the default is created on first use. */
+#include <sys/stat.h>
+static const char *in2_dumpdir(void)
+{
+    static char d[400];
+    if (!d[0]) {
+        const char *e = getenv("IN2_DUMPDIR");
+        snprintf(d, sizeof d, "%s", e && *e ? e : "/tmp/inkling-dumps");
+        mkdir(d, 0777);
+    }
+    return d;
+}
+static FILE *in2_dumpf(const char *name)
+{
+    char p[600];
+    snprintf(p, sizeof p, "%s/%s", in2_dumpdir(), name);
+    return fopen(p, "wb");
+}
+
 /* per-type cost accounting, read out by IN2_TIMETY. Defined at file scope because both matvec paths feed it. */
 double in2_ty_sec[256];
 long   in2_ty_calls[256];
@@ -3024,9 +3046,9 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
         {
             float *kc = in2_tensor_to_f32(ctx, &((wubu_in2_layer_t *)L)->k_conv, NULL);
             float *vc = in2_tensor_to_f32(ctx, &((wubu_in2_layer_t *)L)->v_conv, NULL);
-            if (kc) { FILE *_f = fopen("C:/Users/eman5/AppData/Local/Temp/ctrl_kconv.bin", "wb");
+            if (kc) { FILE *_f = in2_dumpf("ctrl_kconv.bin");
                       if (_f) { fwrite(kc, sizeof(float), 4u * 1024u, _f); fclose(_f); } free(kc); }
-            if (vc) { FILE *_f = fopen("C:/Users/eman5/AppData/Local/Temp/ctrl_vconv.bin", "wb");
+            if (vc) { FILE *_f = in2_dumpf("ctrl_vconv.bin");
                       if (_f) { fwrite(vc, sizeof(float), 4u * 1024u, _f); fclose(_f); } free(vc); }
         }
     }
@@ -3453,7 +3475,7 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
         if (_want < 0 || _want == il) {
             char p[512];
             #define IN2_DX(NAME, PTR, N) do {                                       \
-                snprintf(p, sizeof p, "C:/Users/eman5/AppData/Local/Temp/d_%s_l%d_v%d.bin", (NAME), il, _visit); \
+                snprintf(p, sizeof p, "%s/d_%s_l%d_v%d.bin", in2_dumpdir(), (NAME), il, _visit); \
                 FILE *_f = fopen(p, "wb");                                          \
                 if (_f) { fwrite((PTR), sizeof(float), (size_t)(N), _f); fclose(_f); } \
             } while (0)
@@ -3478,7 +3500,7 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
             #undef IN2_DX
             if (_want == 0 && getenv("IN2_DUMP_W")) {
                 float *W = in2_tensor_to_f32(ctx, &L->wo, NULL);
-                FILE *_f = fopen("C:/Users/eman5/AppData/Local/Temp/d_wo_l0.bin", "wb");
+                FILE *_f = in2_dumpf("d_wo_l0.bin");
                 if (W && _f) {
                     fwrite(W, sizeof(float), (size_t)d * qdim, _f);
                     fprintf(stderr, "dumped wo layer0 %d x %d\n", d, qdim);

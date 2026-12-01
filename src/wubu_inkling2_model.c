@@ -20,6 +20,28 @@
 #include <time.h>
 #include "wubu_inkling2.h"
 #include "wubu_inkling2_kv.h"
+
+/* Debug dumps used to be written to "C:/Users/eman5/AppData/Local/Temp/", one Windows user's directory. On this box
+ * every one of those fopen calls failed silently, so a dump appeared to run and produced nothing -- and a comparison
+ * against the missing file then looked like "no difference". One helper, one place, overridable. IN2_DUMPDIR picks
+ * the directory; the default is created on first use. */
+#include <sys/stat.h>
+static const char *in2_dumpdir(void)
+{
+    static char d[400];
+    if (!d[0]) {
+        const char *e = getenv("IN2_DUMPDIR");
+        snprintf(d, sizeof d, "%s", e && *e ? e : "/tmp/inkling-dumps");
+        mkdir(d, 0777);
+    }
+    return d;
+}
+static FILE *in2_dumpf(const char *name)
+{
+    char p[600];
+    snprintf(p, sizeof p, "%s/%s", in2_dumpdir(), name);
+    return fopen(p, "wb");
+}
 int in2_matvec_quant(gguf_ctx *, const wubu_in2_tensor_t *, int64_t, const float *, int, int, float *);
 
 void in2_rmsnorm_unweighted(const float *x, int n, float eps, float *out);
@@ -120,7 +142,7 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
     const double _fw0 = in2_wall_now();
 
     if (getenv("IN2_DUMP_EMBD")) {
-        FILE *ef = fopen("C:/Users/eman5/AppData/Local/Temp/our_embd.bin", "wb");
+        FILE *ef = in2_dumpf("our_embd.bin");
         if (ef) { fwrite(h, sizeof(float), (size_t)ND, ef); fclose(ef);
                   fprintf(stderr, "dumped post-embedding stream (%d x %d)\n", n_tok, d); }
     }
@@ -138,7 +160,11 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
     if (qres && getenv("IN2_DUMP_MSGQ")) {
         FILE *qf = fopen(getenv("IN2_DUMP_MSGQ"), "wb");
         if (qf) { fwrite(qres, sizeof(float), (size_t)12 * 4 * d, qf); fclose(qf); }
-        if (qkv) { FILE *kf = fopen("C:/Users/eman5/AppData/Local/Temp/msgqkv.bin", "wb");
+        /* This wrote to a Windows user's Temp directory, so on Linux the kv half of the dump silently never
+         * existed -- the run still printed the clean half and looked complete. Dump beside the file the caller
+         * named instead, so both halves land where they were asked for. */
+        if (qkv) { char _kp[600]; snprintf(_kp, sizeof _kp, "%s.kv", getenv("IN2_DUMP_MSGQ"));
+                   FILE *kf = fopen(_kp, "wb");
                    if (kf) { fwrite(qkv, sizeof(float), (size_t)12 * 4 * d, kf); fclose(kf); } }
     }
     float *msgs = (float *)calloc((size_t)4 * (size_t)n_tok * d, sizeof(float));
@@ -189,7 +215,7 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
         { const char *_dp = getenv("IN2_DUMP_L");                                       \
           if (_dp && atoi(_dp) == (IL)) {                                               \
               char _p[512]; snprintf(_p, sizeof _p,                                     \
-                  "C:/Users/eman5/AppData/Local/Temp/our_l%d.bin", (IL));               \
+                  "%s/our_l%d.bin", in2_dumpdir(), (IL));               \
               FILE *_df = fopen(_p, "wb");                                              \
               if (_df) { fwrite(h, sizeof(float), (size_t)ND, _df); fclose(_df);        \
                          fprintf(stderr, "dumped l_out-%d to %s\n", (IL), _p); } } }    \
@@ -289,7 +315,7 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
             { const char *dp = getenv("IN2_DUMP_L");
               if (dp && atoi(dp) == il) {
                   char path[512];
-                  snprintf(path, sizeof path, "C:/Users/eman5/AppData/Local/Temp/our_l%d.bin", il);
+                  snprintf(path, sizeof path, "%s/our_l%d.bin", in2_dumpdir(), il);
                   FILE *df = fopen(path, "wb");
                   if (df) { fwrite(h, sizeof(float), (size_t)ND, df); fclose(df);
                             fprintf(stderr, "dumped l_out-%d (%d x %d) to %s\n", il, n_tok, d, path); } } }

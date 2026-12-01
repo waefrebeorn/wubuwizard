@@ -4768,3 +4768,55 @@ Next: the decode step of a core-layer visit. The candidates, in the order the ev
 three passes index the KV position for a single token, (b) the loop control state (`loop_k_ctrl_*`) carried across
 calls, and (c) the sliding-window ring when a core layer revisits it in the same step. The oracle's per-visit
 `q k v r loop_q_in loop_ffn_in` seams localise which of the three on the very next comparison.
+
+## Reading the reference's loop instead of guessing (2026-12-01)
+
+The engine's own loop implementation is intricate (`RUN_LAYER`, `use_pass_bank`, `src_cur`/`src_next`), so the
+authority had to be read, not remembered. `opt/project-maya/ref/inkling2.py:344-362` is the whole loop:
+
+    for L in range(c.core0 if c.n_pass > 1 else c.n_layers):   h, blocks = run(L, h, blocks)
+    if c.n_pass > 1:
+        pre_h, pre_blocks = h, blocks
+        for p in range(c.n_pass):
+            bank = last = None
+            if p > 0:  bank, last = blocks[len(pre_blocks) + 1:], h;  h, blocks = pre_h, pre_blocks
+            for L in range(c.core0, c.core1):
+                msgs = None
+                if p > 0:
+                    i = L - c.core0
+                    m_q, m_mlp = self.attn_res(bank, last, loop_res_query[2i:2i+2])
+                    m_k, m_v   = self.attn_res(bank, last, loop_kv_res_query[2i:2i+2])
+                    msgs = (m_q, m_k, m_v, m_mlp)
+                h, blocks = run(L, h, blocks, msgs, last=(p == n_pass - 1))
+        for L in range(c.core1, c.n_layers):  h, blocks = run(L, h, blocks)
+    h = self.attn_res(blocks, h, output_res_score)[0];  h = self.rms(h, output_norm)
+    logits = tanh(h @ output.weight.T / logit_cap) * logit_cap
+    logprobs = log_softmax(logits[:, :n_vocab], -1)
+
+Four facts that matter, each now checked rather than assumed:
+
+1. **Pass 0 runs with `msgs = None`**, and every later pass starts by *resetting* `h, blocks` to the pre-loop
+   `pre_h, pre_blocks`. The messages are the only thing crossing a pass boundary, and they are built from
+   `bank = blocks[len(pre_blocks)+1:]` (the block starts the previous pass added after its first) plus `last` = that
+   pass's final stream. The engine's `src_cur`/`src_next` is its version of exactly this, which is why the failure
+   being loop-core-only points there first.
+2. **`tau = 1 + alpha*log((pos+1)/n_floor)` is applied to `q` and `r`, for full layers only** (`inkling2.py:241`).
+   It is position dependent, so a decode step at pos 3 uses a different tau than the prefill. An error in how tau is
+   indexed would show up as "prefill right, decode wrong" in exactly the layers it applies to.
+3. **The logit softcap is real and the engine already has it**: `tanh(x/30)*30`, `final_logit_softcapping = 30.0`
+   from the file, applied at `wubu_inkling2_model.c:605`. Checked before blaming it — it is not the logit-gate gap.
+4. **`q` is `l2clip(q.view(T,H,D) * attn_q_clip.weight, qk_clip)`** — per-head clip scale applied *before* the clip,
+   and `k` is clipped while `v` is only RMS-normalised. Those asymmetries are the kind that a "looks close" cosine
+   hides; the seam gates are per stage for this reason.
+
+### Paths fixed (all of them, not the one I tripped over)
+
+Eight debug dumps wrote to `C:/Users/eman5/AppData/Local/Temp/` — one Windows user's directory. On this box every one
+of those `fopen` calls failed **silently**, so a dump appeared to run and produced nothing, and a comparison against
+the missing file then looked like "no difference". Replaced with one helper per file:
+
+    const char *in2_dumpdir(void)   /* IN2_DUMPDIR, default /tmp/inkling-dumps, created on first use */
+    FILE       *in2_dumpf(const char *name)
+
+and the same for `tools/detok.c` (model path) and `tools/gen_text_gemma4.c` (two dumps). Verified: `grep -c 'C:/Users'`
+over `src/` and `tools/` is now 0 apart from the helper's own comment. Build green, `GATE PASS: 15/15`, ids unchanged.

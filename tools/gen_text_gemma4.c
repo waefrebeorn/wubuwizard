@@ -178,10 +178,10 @@ int main(int argc, char **argv) {
                     ids[z], sqrt(l2), mx, bad);
             if (ids[z] == 100 || ids[z] == 101 || ids[z] == 45518) {
                 char fp[256];
-                snprintf(fp, sizeof(fp), "C:/Users/eman5/AppData/Local/hermes/cache/scratch/embd_%d.bin", ids[z]);
+                snprintf(fp, sizeof(fp), "/tmp/inkling-dumps/embd_%d.bin", ids[z]);
                 FILE *fh = fopen(fp, "wb");
                 if (fh) { fwrite(er, sizeof(float), G4_HIDDEN, fh); fclose(fh); }
-                snprintf(fp, sizeof(fp), "C:/Users/eman5/AppData/Local/hermes/cache/scratch/raw_%d.bin", ids[z]);
+                snprintf(fp, sizeof(fp), "/tmp/inkling-dumps/raw_%d.bin", ids[z]);
                 fh = fopen(fp, "wb");
                 if (fh) { fwrite(model.token_embd.data + (size_t)ids[z] * erb, 1, erb, fh); fclose(fh); }
             }
