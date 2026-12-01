@@ -211,6 +211,7 @@ Two things were learned the hard way, both worth more than the kernel:
 | Q2_0 | 1.936 ms (3.08 GB/s) | 0.116 ms (51.4 GB/s) | **16.7x** | 2.6e-07 |
 | IQ2_XS | 3.868 ms (1.59 GB/s) | 0.221 ms (27.8 GB/s) | **17.5x** | 1.6e-07 |
 | IQ2_S | 1.199 ms (5.67 GB/s, AVX2) | 0.074 ms (92.1 GB/s) | **16.2x** | 1.9e-07 |
+| NVFP4 | 8.012 ms (1.49 GB/s) | 0.190 ms (62.7 GB/s) | **42.1x** (31.6x vs `_fast`) | 1.3e-07 |
 
 IQ2_S (`tools/spike_iq2_s_gpu.cu`) is the third format: 82-byte blocks, `qh` supplying the grid
 high bits, two scale nibbles splitting the group into halves, x0.125 at the end -- and its reference
@@ -220,8 +221,14 @@ Its first speed number was 153x, which was **wrong to quote**: I had timed the s
 while production uses the AVX2 path. Against AVX2 it is 16.2x (136x only against the scalar oracle).
 The lesson is the one from docs/METHOD.md: compare against the path that would be replaced.
 
-Coverage after three kernels: Q2_0 1.513 + IQ2_XS 1.098 + IQ2_S 1.013 + the existing IQ2_XXS kernel
-1.142 = **4.77 GiB of 6.75 GiB (71 %)**. Remaining: NVFP4 (1.246 GiB) and IQ1_S (0.742 GiB).
+NVFP4 (`tools/spike_nvfp4_gpu.cu`) is not a ggml integer quant at all: a 36-byte block holds four
+ue4m3 scales and 32 bytes of E2M1 codes, so the kernel decodes a LUT value times a per-16-element
+scale. Lane-per-16-element-sub-block, 256 contiguous bytes per warp step, LUT in `__device__`.
+Parity 4/4, rel 1.0e-07 .. 1.3e-07. The engine's `dot_row_nvfp4` runs at 1.49 GB/s, `dot_row_nvfp4_fast`
+at 1.99 GB/s, so the honest ratios are 42.1x and 31.6x respectively -- the second is the one to quote.
+
+Coverage after four kernels: Q2_0 1.513 + IQ2_XS 1.098 + IQ2_S 1.013 + NVFP4 1.246 + the existing
+IQ2_XXS kernel 1.142 = **6.01 GiB of 6.75 GiB (89 %)**. Remaining: IQ1_S (0.742 GiB).
 
 Projected to a 24-layer token, these two formats alone: **Q2_0 46.5 -> 2.8 ms, IQ2_XS 92.8 -> 5.3 ms**.
 
