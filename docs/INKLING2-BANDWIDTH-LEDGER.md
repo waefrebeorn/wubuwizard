@@ -565,3 +565,48 @@ either (a) fewer weight bytes touched -- routing/expert selection or a smaller w
 of memory bandwidth, which on this box means not sharing DRAM with the OS and the browser.
 
 Kept on by default: exact, bench-superior, and never slower in situ (2.166 vs 2.226). `IN2_NO_IQ1S_FUSED=1` reverses it.
+
+## Expert-call accounting does not close, and two hypotheses died getting there (2026-12-01)
+
+Added `MOE_EXP=n` (bench only the first n experts) and `MOE_ROT=n` (rotate the expert slab each iteration) to
+`tools/moe_bench`. Results, layer 6, 40 iterations, best:
+
+    MOE_EXP=1   0.089 ms
+    MOE_EXP=2   0.183 ms
+    MOE_EXP=4   0.383 ms
+    MOE_EXP=8   0.764 ms      <- linear (8x = 8.6x), no fixed per-call cost
+
+    MOE_ROT=0   0.837 ms     (same 8 slabs every iteration)
+    MOE_ROT=8   0.803 ms
+    MOE_ROT=32  0.897 ms     (64 MB between visits, no L3 survives)
+
+    OMP=8       1.164 ms
+    OMP=24      1.221 ms     (8 vs 24 threads: no difference)
+
+**Hypothesis 1, dead: per-expert parallel-region overhead.** 8 experts cost 8.6x one expert, so there is no fixed fork/join
+to amortise. A batched multi-expert GEMM would save nothing here.
+
+**Hypothesis 2, dead: my own bench was L3-hot.** 8 expert slabs (~16 MB) do fit in a 30 MB L3, so re-reading the same
+slab 40 times could have been measuring cache instead of DRAM. Rotating over 32 slabs (64 MB between visits) changes the
+time by 7 %. The bench is honest; the DRAM stream really does run at ~9 GB/s / ~50 GMAC/s.
+
+**Hypothesis 3, dead: the bench and the engine differ by thread count.** 8 threads and 24 threads give the same time,
+so the kernel is already at whatever limit 8 threads reach.
+
+What is left is an accounting gap I cannot yet close, and it is not small:
+
+- `PHASE_EXPTYPE` reports **152 ty19 calls** in a 12-token run, i.e. ~12.7 per token. The core loop has 12 MoE layers x
+  3 passes = 36 visits per token, so ty19 is NOT one call per visit -- the call-count does not match the visit-count.
+- `MOESPLIT gu=12.186 s` over that run is 1.016 s per token, while the bench says one 8-expert group is ~0.9 ms. Even
+  at 36 groups per token that is 32 ms, not 1000 ms.
+- Either `gu` accumulates something other than whole expert groups, or the engine takes a different call shape than the
+  bench models (a per-expert call with `n_out = 2304` rather than one call of `n_out = 2*DFF`), or the engine's expert
+  weights come from a path with different block geometry.
+
+Do not resolve this by arithmetic -- instrument it: print `n_out`, `n_in`, `elem_off` and bytes per ty19 call once, then
+compare against the bench's shape. The gap is a factor of 10-30, so it is worth one instrumented run before any further
+optimisation: if the engine really is issuing 12 large calls where the bench models 36 small ones, the fix is a call
+shape, not a kernel.
+
+Also still unexplained: 152 ty19 calls is not a multiple of 12 layers or 36 visits, so something about the loop's
+layer participation (which of layers 6-17 run MoE, and in which passes) is not what the doc assumes.

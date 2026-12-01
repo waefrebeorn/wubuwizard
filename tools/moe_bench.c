@@ -38,6 +38,12 @@ int main(int argc, char **argv)
     const int layer = (argc > 2) ? atoi(argv[2]) : 6;
     const int iters = (argc > 3) ? atoi(argv[3]) : 20;
     const int d = (int)cfg.d_model, DFF = (int)cfg.d_ff_expert, used = (int)cfg.n_expert_used;
+    /* MOE_EXP=n: bench only the first n experts. If the cost of 8 is not 8x the cost of 1, the difference is fixed
+     * per-call overhead (a parallel-region fork/join per expert, 8 of them per layer visit, 12 layers, 3 passes) and
+     * that -- not the unpack -- is what a batched GEMM would remove. */
+    int used_bench = used, rot = 0;
+    { const char *rv = getenv("MOE_ROT"); if (rv) rot = atoi(rv); }
+    { const char *ev = getenv("MOE_EXP"); if (ev) { int v = atoi(ev); if (v > 0 && v <= used) used_bench = v; } }
     const wubu_in2_tensor_t *t = &m->layer[layer].gate_up;
 
     const int ty = t->info ? t->info->ggml_type : -1;
@@ -86,15 +92,20 @@ int main(int argc, char **argv)
         return 0;
     }
     /* warmup: first touch faults in the expert slabs */
-    for (int e = 0; e < used; ++e)
+    for (int e = 0; e < used_bench; ++e)
         in2_matvec_quant(ctx, t, (int64_t)e * 2 * DFF * d, x, 2 * DFF, d, y);
 
-    const double macs = (double)used * 2.0 * DFF * d;               /* 8 experts x (2*DFF x d) */
+    const double macs = (double)used_bench * 2.0 * DFF * d;         /* used_bench experts x (2*DFF x d) */
     double best = 1e30;
     for (int it = 0; it < iters; ++it) {
         const double t0 = in2_wall_now();
-        for (int e = 0; e < used; ++e)
-            if (in2_matvec_quant(ctx, t, (int64_t)e * 2 * DFF * d, x, 2 * DFF, d, y) != WUBU_INKLING2_OK) {
+        for (int e = 0; e < used_bench; ++e)
+            /* MOE_ROT=n: rotate the expert slab each iteration over n slabs. The default repeats the same 8 experts,
+             * and 8 x ~2 MB fits in a 30 MB L3 -- so the default measures an L3-hot loop, not the DRAM-cold stream the
+             * engine actually does (the weights were last touched a whole pass ago). Rotating over 32 slabs puts
+             * 64 MB between visits, which no L3 survives. */
+            if (in2_matvec_quant(ctx, t, (int64_t)((rot > 0 ? (it * used_bench + e) % rot : e)) * 2 * DFF * d,
+                                 x, 2 * DFF, d, y) != WUBU_INKLING2_OK) {
                 fprintf(stderr, "matvec failed e=%d\n", e); return 1;
             }
         const double dt = in2_wall_now() - t0;
