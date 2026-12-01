@@ -1484,3 +1484,32 @@ could have been 4 physical cores wearing SMT siblings, so it was worth measuring
 
 Neutral. The runtime already spreads across physical cores, and adding the SMT siblings back costs 15 %. No placement
 win here, so 8 remains the number, now for a measured reason rather than a sweep's local minimum.
+
+## Continuous batching: the plan, with the anchors (2026-12-02, next session's first task)
+
+The measured facts that make this the only parity-free lever left: batching is 1.36x at B=4 and 1.54x at B=16 in
+isolation (`IN2_BATCH_SPEED`), it cannot be spent on one greedy stream (prompt-lookup accepts 28.6 % -> 6.08 tok/s
+against 9.38), and the MoE never amortises because 8 of 256 experts are picked near-uniformly -- at B=32 the 256 picks
+still land on ~256 distinct experts, one token per slab.
+
+Continuous batching changes that last fact: with N independent sequences in flight, the same expert is picked by
+several of them at the same step, so the slab is finally shared, and the 1.54x becomes throughput rather than latency.
+
+What the tree already has, so this is smaller than it looks:
+
+  * `in2_kv_t` is a real object with create/attach/free (`src/wubu_inkling2_kv.c`), and `in2_kv_attach(kv, pos0)`
+    (fwd.c:792) already exists -- one cache per sequence is supported by the type, not by the call sites.
+  * `in2_forward_at(ctx, m, cfg, tokens, n_tok, pos0, h, logits)` (model.c:113) takes ONE `pos0`, so a batch is
+    necessarily contiguous in one sequence.
+  * The layer paths thread `pos0 + t` through attention and the KV write.
+
+The change is therefore: **give `in2_forward_at` a `const int *pos` array** (NULL = the current contiguous behaviour,
+so every existing caller and the oracle gate are untouched), then
+  1. use `pos[t]` instead of `pos0 + t` at the KV write and at the causal/mask comparison in the attention inner loop;
+  2. have the batcher pass `pos[t] = base_seq + len_seq` for each slot, with sequences occupying disjoint position
+     ranges of one paged cache (or N `in2_kv_t`s, one per slot, chosen per call);
+  3. keep the MoE bucketer off -- it loses at every batch size measured, and with sequences interleaved the per-token
+     path still wins because each token's 8 experts are distinct.
+
+Parity: with `pos == NULL` nothing changes, so the 15/15 gate is the regression test for the whole refactor; the
+batched path then needs its own equivalence test (N sequences run batched vs one at a time, token-identical).
