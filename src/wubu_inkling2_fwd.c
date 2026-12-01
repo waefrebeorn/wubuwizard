@@ -1595,10 +1595,12 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                      * (wubu_iq_c11.c dot1_q2_0). Measured on the real 1152x2304 down-expert shape, single thread:
                      * this kernel 7.49 G weights/s, the f32 row dot 3.56 G weights/s (2.11x slower). It was unreachable from the MoE because this
                      * early fast path returns first, and disabling that path drops to a SCALAR f32 fallback rather
-                     * than to this kernel -- measured, 2.92 vs 2.93 tok/s, and slower. IN2_EXPERT_Q8=1 routes the row
-                     * block through it. Off by default: the f32 kernel is the parity choice for Q2_0 (see
-                     * IN2_NO_Q2KERN above), and a kernel that quantises the activation is a trade, not a free win. */
-                    if (getenv("IN2_EXPERT_Q8")) {
+                     * than to this kernel -- measured, 2.92 vs 2.93 tok/s, and slower. This route used to be behind
+                     * IN2_EXPERT_Q8, off by default out of respect for the f32 parity choice for Q2_0. Measured again
+                     * with the rest of the expert lane fixed: ty40 0.245 -> 0.085 s per 16 tokens (2.9x), ty42 0.231 ->
+                     * 0.139 s, 5.41 -> 5.82 tok/s over three interleaved pairs, and the oracle gate 15/15 with it on.
+                     * Default now; IN2_NO_EXPERT_Q8 restores the f32 row dot. */
+                    if (getenv("IN2_NO_EXPERT_Q8") == NULL) {
                         const int nab = (int)(n_in / 32);
                         in2_q8_0_blk *actq = (in2_q8_0_blk *)malloc((size_t)nab * sizeof(in2_q8_0_blk));
                         if (actq) {
@@ -1664,10 +1666,12 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                      * (wubu_iq_c11.c dot1_nvfp4). Measured on the real 1152x2304 down-expert shape, single thread:
                      * this kernel 7.27 G weights/s, the f32 row dot 1.94 G weights/s (3.75x slower). It was unreachable from the MoE because this
                      * early fast path returns first, and disabling that path drops to a SCALAR f32 fallback rather
-                     * than to this kernel -- measured, 2.92 vs 2.93 tok/s, and slower. IN2_EXPERT_Q8=1 routes the row
-                     * block through it. Off by default: the f32 kernel is the parity choice for Q2_0 (see
-                     * IN2_NO_Q2KERN above), and a kernel that quantises the activation is a trade, not a free win. */
-                    if (getenv("IN2_EXPERT_Q8")) {
+                     * than to this kernel -- measured, 2.92 vs 2.93 tok/s, and slower. This route used to be behind
+                     * IN2_EXPERT_Q8, off by default out of respect for the f32 parity choice for Q2_0. Measured again
+                     * with the rest of the expert lane fixed: ty40 0.245 -> 0.085 s per 16 tokens (2.9x), ty42 0.231 ->
+                     * 0.139 s, 5.41 -> 5.82 tok/s over three interleaved pairs, and the oracle gate 15/15 with it on.
+                     * Default now; IN2_NO_EXPERT_Q8 restores the f32 row dot. */
+                    if (getenv("IN2_NO_EXPERT_Q8") == NULL) {
                         const int nab = (int)(n_in / 32);
                         in2_q8_0_blk *actq = (in2_q8_0_blk *)malloc((size_t)nab * sizeof(in2_q8_0_blk));
                         if (actq) {

@@ -724,3 +724,58 @@ Next step, sized honestly: port the maddubs form as `in2_dot_iq1s_q8` (q8_K acti
 `MOE_COLD=2048` before it goes anywhere near the engine, and only then check it in situ with `TOKENWALL`/`MOEPHASE`.
 Expected 2-3x if the instruction count is really the limit; the two refuted hypotheses above are the evidence that
 "obvious" is not a prediction.
+
+## The expert lane on the kernels the tree already owned: 3.97 -> 5.8 tok/s (2026-12-01, evening)
+
+Four types, one change each, no new kernel. Every one of them was running a slower second implementation of a concern
+`wubu_iq_c11.c` already owns -- the same grid, decoded per 8 values in f32, or the same row kernel called once per ROW
+from inside the expert region. `in2_rows_q8()` is now the single owner of "quantise the activation once, dispatch to
+`wubu_iq_rows`", on the mapped pointer, and both matvec entries call it.
+
+Per expert call, `n_out=2304`:
+
+    type  shape        before      after     what it was
+    19    2304x2304    1704 us     390 us    f32 grid rebuild, 4.3x
+    16    2304x2304    1295 us     450 us    f32 grid rebuild, 2.9x
+    17    2304x2304    1811 us     332 us    per-ROW int8 call, 3.8x
+    22    2304x2304    1292 us     700 us    per-ROW f32 dot, 1.8x
+    40    2304x1152     942 us     327 us    f32 nvfp4 row dot, 2.9x
+    42    2304x1152     400 us     241 us    q2_0 row dot, 1.7x
+
+End to end, 16 generated tokens, interleaved pairs on the same binary:
+
+    start of the expert work        3.97 tok/s   (ty16/17/19/22/40/42 all on the slow forms)
+    after 16+19                     4.70          (+5.4 %, 3 of 3 pairs)
+    after 17+22                     5.47          (+14 % over the previous)
+    after 40+42                     5.77          (+3.7 %, 2 of 3 pairs; one run at 5.04 in a noisy window)
+
+and the oracle gate says GATE PASS 15/15 at every step, including as the default.
+
+The price of the "exact" lanes, measured rather than assumed: `IN2_EXACT_TY=17` costs 24x on that type (6.282 s per
+16 tokens against 0.507 s, 1.88 tok/s overall). The f32 IQ kernels were never the safe default; they were the slow one.
+
+### What was actually wrong, in one sentence each
+
+1. **Two owners per concern.** The integer maddubs kernels existed, were reference-checked, and were called for types
+   40/42 in this very file -- while 16/17/19/22 ran f32 rebuilds of the same arithmetic.
+2. **Per-row calls.** ty17 and ty22 called a row kernel 2304 times per matvec, re-deriving the index setup each time,
+   instead of one call over the row block.
+3. **A copy where a map already existed.** The IQ2_XS/22 lane allocated and read() the whole slab on every call.
+4. **A gate that hid the fix.** That same lane was behind `in2_kernels_enabled()` (IN2_FAST), so the fast route could
+   not be reached without also enabling every other approximation in the tree.
+5. **An instrument that counted what it could see.** Patching only the `_nt` matvec entry moved nothing, because the
+   region lane calls the single-token entry; only 128 of ~285 ty16 calls took the new path until both were wired.
+
+### Where the next 30 % is, ranked by measured cpu per 16 tokens
+
+    ty16  0.278 s   286 calls   (still the largest; its route measures 450 us/call but PHASE_EXPTYPE reports 975 --
+                                  there is a second call site, or a prefill shape, that the route does not cover)
+    ty42  0.139 s   577 calls
+    ty19  0.140 s   152 calls
+    ty17  0.127 s   269 calls
+    ty22  0.092 s   130 calls
+    ty40  0.085 s   260 calls
+
+Beyond the experts, `WEIGHTBYTES` still says 1258.8 MB per token at 5.8 tok/s = 7.3 GB/s of weight reads, against ~55
+GB/s demonstrated by the LM head on this same box. The expert lane is no longer the outlier; the dense attention
+projections and the remaining per-call setup are.
