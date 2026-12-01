@@ -4866,3 +4866,48 @@ by one forward call:
    decode), and require 1e-6 on **all** rows before believing it.
 
 This is the first defect in this session that explains a measured failure end to end rather than just narrowing it.
+
+## CORRECTION (2026-12-01): it is the loop's later passes, not decode — and not the block bank
+
+The section above claims the block bank is per-call and that this explains a "prefill exact, decode wrong" split. **Both
+claims are wrong, and both came from my own row ordering.** It is kept in place because the method it describes is what
+found the real answer; this section supersedes its conclusion.
+
+`IN2_DUMP_OUT` appends per *call*, and each call runs **all three loop passes**. So a 15-row layer-6 file is ordered
+
+    [p1 t0, p1 t1, p1 t2][p2 t0, p2 t1, p2 t2][p3 t0..t2][p1 t3][p2 t3][p3 t3][p1 t4][p2 t4][p3 t4]
+
+Rows 3 and 4 are therefore **pass 2's first two tokens**, not the decode steps — and I had been calling them "decode
+rows" in every comparison above. Compared against the *right* reference visits:
+
+    engine pass 1 (rows 0-2) vs oracle visit 6   : 1.75e-07 1.39e-07 2.07e-07   PASS
+    engine pass 2 (rows 3-5) vs oracle visit 18  : 6.46e-01 4.62e-01 6.83e-01   FAIL
+    engine pass 3 (rows 6-8) vs oracle visit 30  : 3.69e-01 4.49e-01 6.86e-01   FAIL
+
+Note what this does to the earlier claims:
+
+- **"Prefill is exact and decode is not" is retracted.** There is no decode-specific defect. Every per-visit seam
+  (q, k, v, attn_gated, attn_out, ffn_out) was dumped into a *single visit's* file, so those five rows were always
+  tokens 0-4 of pass 1 — which is why they all matched while the pass-major `out` file appeared to fail "on decode".
+- **"The block bank is per-call" is retracted.** It is per-call, but that is not the defect: `attn_res` stacks along
+  the *block* axis and attends per token (`einsum("qc,tnc->tqn")`, `inkling2.py:208-211`), so a single-token call only
+  ever needs that token's own block rows, which the call computes. The bank cannot explain anything.
+
+What actually holds, measured:
+
+1. **Pass 1 of a core layer is exact end to end** — 1.4-2.1e-07 against the reference's visit 6, on every token, with
+   q, k, v, attn_gated, attn_out and ffn_out each gated separately at ~2e-07. Everything a core layer computes is right.
+2. **Passes 2 and 3 are wrong (0.37-0.69).** They differ from pass 1 in exactly one respect: `msgs` is not None.
+3. So the defect is the **pass-boundary message path** — `msgs = (m_q, m_k, m_v, m_mlp)` built by
+   `attn_res(bank, last, …)` from `bank = blocks[len(pre_blocks)+1:]` and `last` = the previous pass's final stream
+   (`inkling2.py:352-359`) — and its engine counterpart, `in2_messages` / `in2_message_gate` with
+   `src_cur`/`src_next`/`use_pass_bank`.
+
+Next: the oracle dumps `loop_q_in` and `loop_ffn_in` for passes 2 and 3 (24 seams each, visits 18-41) and none for pass
+1 — which is the reference telling us the same thing. Dump the engine's message-mixed input for visit 18 and gate it
+against `blk.18.loop_q_in`; that is one seam, already available on both sides, and it decides between the message
+tensor itself and the gate that mixes it.
+
+Lesson for the harness, worth more than the bug: **an appended dump has no row identity.** Every dump used in a
+comparison needs its (pass, token) recorded — a filename per visit, or a header — or the comparison silently measures
+row order. Two of my three wrong conclusions in this document came from exactly that.

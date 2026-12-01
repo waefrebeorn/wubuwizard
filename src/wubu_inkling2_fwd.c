@@ -3552,7 +3552,22 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
     float *pc = in2_tensor_to_f32(ctx, &L->attn_post_conv, NULL);
     float *res = (float *)calloc((size_t)n_tok * d, sizeof(float));
     if (pc && res && rc == WUBU_INKLING2_OK) {
+        /* ao is the attention output after the wo projection; the conv below is the 4-tap stream conv. Dump the two
+         * separately: attn_gated (pre-wo) is exact on the decode rows while r (= out - ffn_out) is not, so the fault is
+         * in one of these two steps and nothing else. */
+        if (getenv("IN2_DUMP_QDIR")) {
+            char pw[600];
+            snprintf(pw, sizeof pw, "%s/blk.%d.v%d.ao.bin", getenv("IN2_DUMP_QDIR"), il, vvis);
+            FILE *wf = fopen(pw, "ab");
+            if (wf) { fwrite(ao, sizeof(float), (size_t)n_tok * (size_t)d, wf); fclose(wf); }
+        }
         in2_conv_stream(g_kv2, vvis, 0, ao, n_tok, d, pc, 4, res);
+        if (getenv("IN2_DUMP_QDIR")) {
+            char pa[600];
+            snprintf(pa, sizeof pa, "%s/blk.%d.v%d.attn_out.bin", getenv("IN2_DUMP_QDIR"), il, vvis);
+            FILE *af = fopen(pa, "ab");
+            if (af) { fwrite(res, sizeof(float), (size_t)n_tok * (size_t)d, af); fclose(af); }
+        }
         const int boundary = (cfg->attn_res_block > 0) && (il % cfg->attn_res_block == 0);
         for (int t = 0; t < n_tok; ++t)
             for (int i = 0; i < d; ++i) {
