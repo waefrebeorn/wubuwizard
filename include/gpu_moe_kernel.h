@@ -9,6 +9,12 @@
 extern "C" {
 #endif
 
+// Whether this kernel build can run the given model shape. The fused kernel hardcodes its expert
+// width and model width (D_FF/D_MODEL macros), so a caller whose dims differ would have the kernel
+// read a different number of bytes per expert than the caller computed -- silent garbage, not an
+// error. Callers MUST check this and skip the GPU path when it returns 0.
+int wubu_gpu_moe_supports(int d_model, int d_ff);
+
 // Initialize GPU MoE: copies IQ2_XXS/IQ3_XXS lookup tables to GPU constant memory.
 // Must be called once after cudaSetDevice.
 void wubu_gpu_moe_init(void);

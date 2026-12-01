@@ -987,6 +987,18 @@ void wubu_model_gpu_moe_experts(
     if (!gpu || !gpu->initialized) return;
     cudaStream_t stream = gpu->stream;
 
+    /* Refuse the shape this kernel build was not made for. Without this, the byte counts computed
+     * below (from the model's dims) are handed to a kernel built for other dims, which reads a
+     * different amount per expert and returns plausible-looking garbage. */
+    static int shape_ok = -1;
+    if (shape_ok < 0) {
+        shape_ok = wubu_gpu_moe_supports(D_MODEL, D_FF);
+        if (!shape_ok)
+            fprintf(stderr, "GPU MoE SKIPPED: kernel build does not support d_model=%d d_ff=%d "
+                            "(CPU path stays authoritative)\n", D_MODEL, D_FF);
+    }
+    if (!shape_ok) return;
+
     static int printed_types = 0;
     if (!printed_types) { printed_types = 1;
         fprintf(stderr, "GPU MoE types: gate=%d up=%d down=%d\n",

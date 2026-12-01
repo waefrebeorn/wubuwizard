@@ -16,6 +16,13 @@
 #define D_MODEL 2048
 #define WARP_SIZE 32
 
+/* The fused kernel below is built for one shape. Expose that fact instead of letting a caller with
+ * a different shape hand it byte counts computed from other dims: the kernel would read roughly
+ * d_model*d_ff/K_K blocks and produce numbers that look plausible and are wrong. */
+extern "C" int wubu_gpu_moe_supports(int d_model, int d_ff) {
+    return (d_model == D_MODEL && d_ff == D_FF) ? 1 : 0;
+}
+
 static __constant__ uint64_t d_iq2xxs_grid[256];
 static __constant__ uint8_t  d_ksigns_iq2xs[128];
 static __constant__ uint8_t  d_kmask_iq2xs[8];

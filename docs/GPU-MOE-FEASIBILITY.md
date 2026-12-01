@@ -75,6 +75,12 @@ This is the same failure class as the 6x16 kernel that looked 15 % faster while 
 Here there is no gate at all, and the module is labelled "unreachable" rather than "wrong", which is
 exactly how it would get wired by someone reading the vtable and believing it.
 
+An interim guard now prevents the silent-wrong outcome: `wubu_gpu_moe_supports(d_model, d_ff)`
+reports the shape the kernel was BUILT for, and `wubu_model_gpu_moe_experts` returns early with a
+one-time message when the model's shape differs instead of handing the kernel byte counts computed
+from other dims. Verified by running: `supports(2048,512)=1`, `supports(2304,1152)=0` for this
+model, i.e. the GPU path declines and the CPU path stays authoritative.
+
 So the sequence changes: **parameterise before measuring.**
 
 1. Make `moe_expert_kernel` take `d_ff`/`d_model` as arguments (or template them), and tile the
