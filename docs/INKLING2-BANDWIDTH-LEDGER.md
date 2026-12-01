@@ -998,3 +998,23 @@ lives in `wubu_inkling2_fwd.c` beside `in2_matvec_nt` (non-static, declared in `
 3 tensors into the same region, which is 3*n_tok long runs and should be measured separately. Fallback: any tensor that
 is not type 8, or a nested call, returns to the existing per-tensor loop unchanged -- the exactness argument is only
 "the same rows, cut differently", which is why the parity gate is the only gate this needs.
+
+### The fused region, built and measured: exact, and neutral (2026-12-02)
+
+`in2_matvec_nt3()` now exists in `wubu_inkling2_fwd.c` (declared in `wubu_inkling2_fullseq.c` beside
+`in2_matvec_nt`) and `fullseq.c` calls it for decode when `IN2_QKV_FUSED=1`: wq/wk/wv as one virtual 5120-row array
+cut into eight equal 640-row runs, one `wubu_iq_rows(8,...)` per thread, clip+tau after. It runs -- the probe prints
+`QKV3 ran: rows 3072/1024/1024 n_in=2304` -- and it is bit-exact: `GATE PASS: 15/15` with the flag on.
+
+It is also, after fixing the first version's imbalance, **not faster**:
+
+    off    8.39  8.42  8.45   (mean 8.42)
+    fused  8.33  8.32  8.40   (mean 8.35)
+
+The first cut chunked per tensor (5/2/2 = nine pieces, one thread drawing two) and lost 0.14 tok/s, which looked like a
+balance bug; cutting the concatenation into exactly eight equal runs fixed the balance and moved nothing. So the
+burst-length curve from `rows_bench` does **not** transfer to the engine: consecutive `in2_matvec_nt` calls on
+different tensors already present DRAM with one continuous stream, and the prefetcher does not reset between them. The
+14.7 GB/s cold reading was an artefact of the bench evicting between iterations, not of the engine's access pattern.
+Left in the tree behind the flag, default off, because it is exact and it is the shape prefill (`n_tok > 1`) would
+want -- but as a decode optimisation it is refuted, and the default stays as it was.

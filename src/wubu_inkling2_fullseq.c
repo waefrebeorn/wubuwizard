@@ -31,7 +31,11 @@ int  in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_
 float *in2_tensor_to_f32(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t *n_out);
 
 int in2_matvec_nt(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
-                  const float *X, int nt, int n_in, int n_out, float *Y);
+                  const float *X, int in_par, int n_in, int n_out, float *Y);
+/* three type-8 projections in one region (see wubu_inkling2_fwd.c); returns 0 if it declined */
+int in2_matvec_nt3(gguf_ctx *ctx, const wubu_in2_tensor_t *t0, const float *x0, int n0, float *y0,
+                   const wubu_in2_tensor_t *t1, const float *x1, int n1, float *y1,
+                   const wubu_in2_tensor_t *t2, const float *x2, int n2, float *y2, int n_in);
 const float *in2_tensor_borrow(gguf_ctx *, const wubu_in2_tensor_t *);
 
 int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
@@ -139,6 +143,11 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
      * them through in2_matvec_nt like wrel/sink/gate/wo, and the borrow is skipped entirely when it does - the point
      * is to stop touching the float view, not merely to add a second way to read it. */
     const int qkv_kernel = !getenv("IN2_NO_FULL_KERNEL");
+    /* IN2_QKV_FUSED (decode only): wq/wk/wv run as one region so each thread streams a long contiguous run instead
+     * of three short ones. It needs kraw/vraw, which are allocated below, so the q matvec and the k/v matvec are
+     * skipped here and all three run after the k/v buffers exist. Any tensor that is not type 8 makes it decline and
+     * the skipped work is redone the normal way, so the fallback is exact rather than approximate. */
+    const int fuse3 = qkv_kernel && n_tok == 1 && getenv("IN2_QKV_FUSED") != NULL;
     const float *Wq = qkv_kernel ? NULL : in2_tensor_borrow(ctx, &L->wq);   /* table-owned, never freed */
     float *qcl = in2_tensor_to_f32(ctx, &L->q_clip, NULL);
     float *q = (float *)calloc((size_t)n_tok * qdim, sizeof(float));
@@ -147,6 +156,7 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
     const double _qt1 = qsplit ? in2_wall_now() : 0.0;
     for (int t = 0; t < n_tok; ++t) {
         float *qt = q + (size_t)t * qdim;
+        if (fuse3) continue;   /* in2_matvec_nt3 below does wq, then clip+tau, in the same region as wk/wv */
         if (qkv_kernel) in2_matvec_nt(ctx, &L->wq, xq + (size_t)t * d, 1, d, qdim, qt);
         else            in2_matvec(Wq, xq + (size_t)t * d, d, qdim, qt);
         in2_l2_clip(qt, qcl, NH, HD, cfg->qk_clip);
@@ -188,6 +198,7 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
     if ((!qkv_kernel && (!Wk || !Wv)) || !kc || !vc || !kp || !vp || !kraw || !vraw || !kt || !vt || !k || !v) rc = WUBU_INKLING2_ERR_IO;
     if (rc == WUBU_INKLING2_OK) {
         for (int t = 0; t < n_tok; ++t) {
+            if (fuse3) break;   /* done below with wq in one region */
             if (qkv_kernel) {
                 in2_matvec_nt(ctx, &L->wk, xk + (size_t)t * d, 1, d, kdim, kraw + (size_t)t * kdim);
                 in2_matvec_nt(ctx, &L->wv, xv + (size_t)t * d, 1, d, kdim, vraw + (size_t)t * kdim);
@@ -195,6 +206,20 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
                 in2_matvec(Wk, xk + (size_t)t * d, d, kdim, kraw + (size_t)t * kdim);
                 in2_matvec(Wv, xv + (size_t)t * d, d, kdim, vraw + (size_t)t * kdim);
             }
+        }
+        if (fuse3) {
+            int ok3 = in2_matvec_nt3(ctx, &L->wq, xq, qdim, q,
+                                          &L->wk, xk, kdim, kraw,
+                                          &L->wv, xv, kdim, vraw, d);
+            if (!ok3) {   /* declined (non type-8 tensor, unmapped): redo all three the normal way */
+                in2_matvec_nt(ctx, &L->wq, xq, 1, d, qdim, q);
+                in2_matvec_nt(ctx, &L->wk, xk, 1, d, kdim, kraw);
+                in2_matvec_nt(ctx, &L->wv, xv, 1, d, kdim, vraw);
+            }
+            in2_l2_clip(q, qcl, NH, HD, cfg->qk_clip);
+            const float tau3 = 1.0f + cfg->log_scale_alpha *
+                logf(fmaxf(((float)(pos0) + 1.0f) / (float)cfg->log_scale_floor, 1.0f));
+            for (int i = 0; i < qdim; ++i) q[i] *= tau3;
         }
         if (kv) {
             /* Prepend the three cached raw rows as if they were part of this batch, run the tested conv over

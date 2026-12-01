@@ -1442,6 +1442,72 @@ static int in2_rows_q8(int ty, const void *w, int64_t rb, int n_in, int n_out, c
     return 1;
 }
 
+/* Three projections, one region. Decode issues wq/wk/wv as three separate in2_matvec_nt calls of 1024-3072 rows,
+ * i.e. a 300-384 KB burst per thread, and this box delivers 14.7 GB/s on a 313 KB burst against 73 GB/s on a 64 MB
+ * one (tools/rows_bench.c, tools/membw.c). The kernel is unchanged -- the same wubu_iq_rows(8,...) runs -- the rows
+ * are just cut so each thread gets one long contiguous run. Rows are independent, so the split is exact.
+ * Returns 1 when it ran, 0 when any tensor is not type 8 / not mapped (caller then uses the per-tensor loop). */
+int in2_matvec_nt3(gguf_ctx *ctx, const wubu_in2_tensor_t *ct0, const float *x0, int n0, float *y0,
+                                  const wubu_in2_tensor_t *ct1, const float *x1, int n1, float *y1,
+                                  const wubu_in2_tensor_t *ct2, const float *x2, int n2, float *y2,
+                                  int n_in)
+{
+    if (omp_in_parallel()) return 0;
+    if (n_in <= 0 || (n_in % 32)) return 0;
+
+    wubu_in2_tensor_t *t[3] = { (wubu_in2_tensor_t *) ct0, (wubu_in2_tensor_t *) ct1, (wubu_in2_tensor_t *) ct2 };
+    const float *xs[3] = { x0, x1, x2 };
+    float *ys[3] = { y0, y1, y2 };
+    const int nr[3] = { n0, n1, n2 };
+    const unsigned char *src[3];
+    in2_q8_0_blk *aq[3];
+    const int nab = n_in / 32;
+    const size_t rb = (size_t) nab * 34u;   /* block_q8_0 on the wire: fp16 scale + 32 int8 */
+
+    for (int i = 0; i < 3; ++i) {
+        if (!t[i] || !t[i]->info || t[i]->info->ggml_type != 8 || nr[i] <= 0) return 0;
+        src[i] = (const unsigned char *) wubu_inkling2_map_ptr(ctx, t[i]);
+        if (!src[i]) return 0;
+    }
+    for (int i = 0; i < 3; ++i) {
+        aq[i] = (in2_q8_0_blk *) malloc((size_t) nab * sizeof(in2_q8_0_blk));
+        if (!aq[i]) { for (int j = 0; j < i; ++j) free(aq[j]); return 0; }
+        in2_q8_0_quantise(xs[i], nab, aq[i]);
+    }
+
+    /* Cut the three tensors as one virtual row array into 8 equal runs (3072+1024+1024 = 5120 -> 640 rows each).
+     * Proportional per-tensor chunking gave 5/2/2 = 9 pieces and one thread drew two of them, which is a 2x
+     * imbalance; cutting the concatenation is exact and needs at most two extra boundary pieces. */
+    const long long total = (long long) nr[0] + (long long) nr[1] + (long long) nr[2];
+    struct { const unsigned char *w; in2_q8_0_blk *a; float *y; int r0, r1; } jobs[24];
+    int nj = 0;
+    long long cbase = 0;
+    for (int k = 0; k < 8; ++k) {
+        const long long a = total * k / 8, b = total * (k + 1) / 8;
+        cbase = 0;
+        for (int i = 0; i < 3; ++i) {
+            const long long s = cbase, e = cbase + nr[i];
+            cbase = e;
+            const long long lo = a > s ? a : s, hi = b < e ? b : e;
+            if (hi <= lo || nj >= 24) continue;
+            jobs[nj].w = src[i]; jobs[nj].a = aq[i]; jobs[nj].y = ys[i];
+            jobs[nj].r0 = (int) (lo - s); jobs[nj].r1 = (int) (hi - s); ++nj;
+        }
+    }
+    if (nj <= 0) { for (int i = 0; i < 3; ++i) free(aq[i]); return 0; }
+
+    #pragma omp parallel for schedule(static)
+    for (int j = 0; j < nj; ++j) {
+        const void *ap[1]; float *op[1];
+        ap[0] = jobs[j].a; op[0] = jobs[j].y;
+        wubu_iq_rows(8, (const void *) jobs[j].w, rb, n_in, ap, 1, op, jobs[j].r0, jobs[j].r1);
+    }
+    for (int i = 0; i < 3; ++i) free(aq[i]);
+    { static int dbg; if (dbg++ == 0 && getenv("IN2_QKV_DBG"))
+        fprintf(stderr, "QKV3 ran: rows %d/%d/%d n_in=%d\n", nr[0], nr[1], nr[2], n_in); }
+    return 1;
+}
+
 static void in2_gemv_rows(int nt, int n_in, int n_out, int64_t rb,
                           const uint8_t *src, const float *X, float *Y, in2_dot_row_fn dot)
 {
