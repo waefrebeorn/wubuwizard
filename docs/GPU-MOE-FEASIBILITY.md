@@ -54,7 +54,35 @@ resident weight set, a small active slice per token, and a bandwidth-bound acces
   no sm_120 target, so this is forward-compatible PTX that the driver JITs — which is the working
   configuration for the RTX 5050 here, not a workaround to be replaced later.
 
-## The lane is dimensionally wrong for this model — do not wire it as-is
+## The bigger blocker: the experts are six different formats
+
+The GGUF is mixed-quant per layer, not one type. Expert weight tensors only:
+
+| format | tensors | GiB | GPU kernel support |
+|---|---|---|---|
+| Q2_0 | 17 | 1.513 | **none** |
+| NVFP4 | 7 | 1.246 | **none** |
+| IQ2_XXS | 7 | 1.142 | yes |
+| IQ2_XS | 6 | 1.098 | **none** |
+| IQ2_S | 5 | 1.013 | **none** |
+| IQ1_S | 6 | 0.742 | **none** |
+| **total** | **48** | **6.753** | **1.142 GiB = 17 %** |
+
+Per layer (gate_up / down) it is genuinely mixed, e.g. `blk.0` IQ1_S/Q2_0, `blk.5` IQ2_XXS/NVFP4,
+`blk.9` IQ2_XS/NVFP4, `blk.16` IQ2_S/Q2_0. So GPU MoE offload as currently written can cover at most
+**17 % of the expert bytes**, and "one fused kernel" is the wrong shape for the problem: the work is
+five additional dequantising dot kernels (Q2_0, IQ1_S, NVFP4, IQ2_XS, IQ2_S), each needing its own
+parity gate against the CPU path before a single token is timed.
+
+That is the real project, and it is worth stating plainly: the GPU lane is not "finish wiring", it is
+"five kernels plus a dispatcher". The payoff arithmetic above (86 ms/token -> 2-27 ms) still holds
+*if* coverage reaches most of the 6.75 GiB, because a partially covered MoE layer still pays the CPU
+cost for the formats it cannot run.
+
+Note the CPU side already has these paths (the engine dispatches ty16/ty17/ty19 and friends), so
+each GPU kernel has a reference implementation to gate against rather than a specification to guess.
+
+## The lane is also dimensionally wrong for this model — do not wire it as-is
 
 Reading `wubu_model_gpu.cu::wubu_model_gpu_moe_experts` against `gpu_moe_kernel.cu`:
 
