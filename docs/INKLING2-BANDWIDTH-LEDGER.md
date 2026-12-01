@@ -669,3 +669,58 @@ differs. Success is gate_up wall/token falling from 46 ms toward 20 ms, with the
 `TOKENSPLIT` were a data race whose total depended on how the increments interleaved. They are `omp atomic` now. Both
 the racy and the fixed versions agree at ~4.1 s cpu per 8 tokens, which is a relief rather than a result: the numbers
 in the old sections that were read off `gu` were noise-tolerant but not wrong to within 5 %.
+
+## The 10x "floor" framing is wrong: this kernel is unpack-bound, and two micro-fixes moved nothing (2026-12-01)
+
+`moe_bench` has always printed "floor@50GB/s 0.17 ms -> 10.0x", which invites the reading "the expert kernel is ten
+times slower than memory". It is not. The kernel is **instruction-throughput bound on the IQ1_S unpack**, and 50 GB/s
+is a rate it never asks for:
+
+    OMP=8   1.66 ms/group   25.8 GMAC/s   -> 4.8 GB/s of weight bytes
+    OMP=1   6.71 ms/group    6.3 GMAC/s   -> 1.2 GB/s of weight bytes
+
+For comparison the same box streams 492 MB of Q8_0 for the LM head at ~51 GMAC/s (45 GB/s) with `head_bench`, so DRAM
+is not the constraint here by an order of magnitude. 4.8 GB/s aggregate over 8 threads on 1.56-bit weights is
+~0.2 bytes/cycle/thread: the weights arrive faster than the unpack consumes them, and the unpack is the wall.
+
+**Control for "is it just L3-hot?"** (`MOE_COLD=MB` added to `moe_bench`: stream an MB-sized buffer between iterations
+so the slab cannot survive in LLC; the engine touches 7.9 GB of weights between two visits to the same expert, so its
+reads are DRAM-cold and a repeating bench is not):
+
+    MOE_COLD=0       1.705 ms
+    MOE_COLD=64      1.883 ms
+    MOE_COLD=512     2.571 ms
+    MOE_COLD=2048    2.867 ms      (+68 % when genuinely evicted)
+
+So cold DRAM is worth 1.2 ms of the 2.9 ms, and the engine's remaining gap over the bench is not a bench artefact of
+the size earlier sections assumed -- but neither is it 10x. A fair target for the group, cold, is ~2.6-2.9 ms.
+
+**Hypothesis A, dead: the FMA dependency chain.** `in2_dot_iq1s_blk` folded all 32 terms of a 256-block into ONE
+`__m256 acc`, so each `fmadd` waited on the previous one. Split into four independent accumulators (rounding changes,
+so it would have needed the gate): 1.645 ms, and 7.204 ms single-threaded against a 6.749 baseline. **No gain** --
+gcc was already renaming across the chain. Reverted, not shipped.
+
+**Hypothesis B, dead: the per-block horizontal reduction.** The row dot called the block dot 9 times per 2304-value
+row, and each call ended with 8 scalar double adds into one dependent accumulator -- serial latency the vector unit
+cannot hide. Restructured to one vector accumulator across the row and a single reduction: 1.636 ms (0.5 %), 6.709 ms
+single-threaded. **No gain.** Reverted, not shipped: a rounding change that measures nothing is not worth carrying.
+
+### What the reference implementation does differently
+
+llama.cpp's `ggml_vec_dot_iq1_s_q8_K` (ggml-cpu/arch/x86/quants.c) never touches f32 in the inner loop. It builds
+FOUR grid entries into one 256-bit vector with `_mm256_set_epi64x(iq1s_grid[i3], iq1s_grid[i2], iq1s_grid[i1],
+iq1s_grid[i0])`, dots 32 values at a time against a **q8_K activation** with `_mm256_maddubs_epi16`, folds scales with
+`_mm256_madd_epi16`, and handles the IQ1_DELTA term as a separate summed contribution
+(`*s = hsum_float_8(accum) + IQ1S_DELTA * accum1`).
+
+This tree's kernel is the f32 form: per 8 values it does a 64-bit grid load, `cvtepi8_epi32`, `cvtepi32_ps`, an FMA
+with the block scale, and an FMA with the activation -- ~5 uops per 8 values, where the reference spends ~3 per 32.
+That is the only structural difference left, and it explains the rate: 2304 values/row at ~1.8 values/cycle/thread
+predicts 0.9 ms per expert single-threaded, which is exactly what is measured. The kernel is at its own arithmetic
+rate; the arithmetic is what has to change.
+
+Next step, sized honestly: port the maddubs form as `in2_dot_iq1s_q8` (q8_K activation via the existing
+`quantize_row_q8_K`, four grids per vector, IQ1_DELTA as a separate accumulator), measure it in `moe_bench` with
+`MOE_COLD=2048` before it goes anywhere near the engine, and only then check it in situ with `TOKENWALL`/`MOEPHASE`.
+Expected 2-3x if the instruction count is really the limit; the two refuted hypotheses above are the evidence that
+"obvious" is not a prediction.

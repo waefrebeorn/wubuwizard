@@ -96,8 +96,24 @@ int main(int argc, char **argv)
         in2_matvec_quant(ctx, t, (int64_t)e * 2 * DFF * d, x, 2 * DFF, d, y);
 
     const double macs = (double)used_bench * 2.0 * DFF * d;         /* used_bench experts x (2*DFF x d) */
+    /* MOE_COLD=MB: stream an MB-sized buffer between iterations so the expert slab cannot survive in LLC. The
+     * engine touches 7.9 GB of weights between two visits to the same expert, so every expert read is DRAM-cold;
+     * a bench that repeats the same 8 slabs measures an L3-hot loop and credits the kernel with a rate the engine
+     * can never reach. This is the control for that claim: same loop, same kernel, slab evicted. */
+    const int cold_mb = getenv("MOE_COLD") ? atoi(getenv("MOE_COLD")) : 0;
+    unsigned char *cold = NULL;
+    if (cold_mb > 0) {
+        cold = (unsigned char *) malloc((size_t) cold_mb << 20);
+        if (!cold) { fprintf(stderr, "cold buffer alloc failed (%d MB)\n", cold_mb); return 1; }
+        memset(cold, 1, (size_t) cold_mb << 20);
+    }
     double best = 1e30;
     for (int it = 0; it < iters; ++it) {
+        if (cold) {
+            volatile unsigned long long sink = 0;
+            for (size_t o = 0; o < ((size_t) cold_mb << 20); o += 64) sink += cold[o];
+            (void) sink;
+        }
         const double t0 = in2_wall_now();
         for (int e = 0; e < used_bench; ++e)
             /* MOE_ROT=n: rotate the expert slab each iteration over n slabs. The default repeats the same 8 experts,
