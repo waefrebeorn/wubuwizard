@@ -486,6 +486,9 @@ double in2_hires_now(void) { return wubu_wall_now(); }
 int    in2_ty_depth = 0;
 /* full-attention layer sections: state/mix, q, kv+conv, attention, gate+wo, mlp+moe */
 double in2_fph[8];
+/* The mlp_moe phase is the largest item in a token (121 ms) and was one opaque interval. Split it: building
+ * the MoE input (mix + message gate + rmsnorm, per token) vs the routed-expert call itself. */
+double in2_moe_prep_sec, in2_moe_call_sec;
 /* per-call cost bisection for in2_matvec_nt: read vs kernel vs residual */
 double in2_nt_read_sec, in2_nt_kern_sec; long in2_nt_calls, in2_nt_unmapped;
 /* dense entry-point population: who is actually called, and how often */
@@ -3903,6 +3906,7 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
         if (nf) { fwrite(moein, sizeof(float), (size_t)n_tok * d, nf); fclose(nf); }
     }
     if (fn && moein && moeout && rc == WUBU_INKLING2_OK) {
+        const double _p0 = in2_now();
         for (int t = 0; t < n_tok; ++t) {
             float *tmp = (float *)calloc((size_t)d, sizeof(float));
             float *g2 = (float *)calloc((size_t)d, sizeof(float));
@@ -3927,7 +3931,10 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
             free(g2);
             free(tmp);
         }
-        rc = in2_moe(ctx, m, cfg, il, moein, n_tok, moeout);
+        { extern double in2_moe_prep_sec; in2_moe_prep_sec += in2_now() - _p0; }
+        { const double _p1 = in2_now();
+          rc = in2_moe(ctx, m, cfg, il, moein, n_tok, moeout);
+          extern double in2_moe_call_sec; in2_moe_call_sec += in2_now() - _p1; }
         /* The MoE is the one block in layer 0's post-attention half that no instrument has covered: MVNAN watches the
          * fallback's in2_matvec, while experts go through in2_dequant_slice. Scan its output here, with the layer. */
         if (getenv("IN2_MOENAN")) {

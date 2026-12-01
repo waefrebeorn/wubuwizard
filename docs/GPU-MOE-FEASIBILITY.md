@@ -1169,3 +1169,25 @@ Complete budget per token (262 ms, 3.82 tok/s):
 
 Every row is measured. Nothing in a token is now unattributed, and the three biggest items are all MoE: 121 ms of
 mlp_moe, of which 72.5 ms is the expert region and ~48 ms is dense-path work that the next instrument must split.
+
+### mlp_moe split: 5.5 ms building the input, 93.4 ms in the call, 72 ms of the call is the expert region
+
+The largest phase, opened up with two wall accumulators around the two things that live in its interval:
+
+    MOEPHASE prep=0.044 s (5.5 ms/token) | moe-call=0.747 s (93.4 ms/token)
+    TOKENWALL region=0.576 s (72.0 ms/token)
+
+Per token, inside `mlp_moe` (121 ms):
+
+* **5.5 ms** building the MoE input -- `in2_mix` / `in2_rmsnorm_unweighted`, `in2_message_gate`, `in2_rmsnorm`,
+  per token, at fwd.c:3906-3929. Note this is a *second* call to `in2_message_gate` per token, distinct from the
+  one in the q path that was vectorised earlier.
+* **93.4 ms** in `in2_moe` itself, of which **72.0 ms** is the routed-expert region measured by TOKENWALL.
+* **~22 ms** in the interval that neither bracket covers.
+
+So `in2_moe` carries **21.4 ms/token of work outside its own expert region** -- routing, activation gather,
+output combine -- and that is now the largest unmeasured block in the engine. It is also the one place where the
+existing `MOESPLIT` counters cannot help: they report thread-time (gu 1.626 s, down 0.530 s over 8 tokens, i.e.
+274 ms/token of thread-time against 72 ms of wall), so they say nothing about where the wall goes. The next step
+is wall brackets around route / gather / gate_up / act / down / combine inside `in2_moe`, in the same style as the
+pair above.

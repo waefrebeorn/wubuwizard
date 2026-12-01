@@ -599,6 +599,10 @@ int main(int argc, char **argv)
                 fprintf(stderr, "FULLSEQ loads=%.3f mix=%.3f q=%.3f kvconv=%.3f attn=%.3f gate_after=%.3f moe=%.3f | sum=%.3f s\n",
                         in2_fph[0], in2_fph[1], in2_fph[2], in2_fph[3], in2_fph[4], in2_fph[5], in2_fph[6],
                         in2_fph[0]+in2_fph[1]+in2_fph[2]+in2_fph[3]+in2_fph[4]+in2_fph[5]+in2_fph[6]); }
+              { extern double in2_moe_prep_sec, in2_moe_call_sec;
+                fprintf(stderr, "MOEPHASE prep=%.3f s (%.1f ms/token) | moe-call=%.3f s (%.1f ms/token)\n",
+                        in2_moe_prep_sec, n_gen > 0 ? in2_moe_prep_sec*1e3/n_gen : 0.0,
+                        in2_moe_call_sec, n_gen > 0 ? in2_moe_call_sec*1e3/n_gen : 0.0); }
               fprintf(stderr, "VISITSPLIT full-seq=%.3f s | sliding=%.3f s | full-seq visits=%ld (every %dth)\n",
                       in2_full_sec, in2_slide_sec, in2_lay_n / 6, 6);
               fprintf(stderr, "VISITGAP unattributed=%.3f s (%.1f%% of layer-visits, %.3f ms/token)\n",
