@@ -1714,3 +1714,25 @@ per-token positions did.
 
 Step 2 is now the interesting one: `base` is recorded and never read. Making the kv index `base + relative_pos` and the
 attention bound `max(base, jstart)` is where a second stream starts to mean something.
+
+### Step 2: `base` is read -- a token cannot attend below its stream (2026-12-02)
+
+`in2_stream_base()` now feeds the attention lower bound in both paths:
+
+    sliding : jlo = max(j0, base)      fwd.c:4063
+    full    : jlo = max(jstart, base)  fullseq.c:371
+
+This is the one line of the segmented-cache design that does not need the cache itself: even once several sequences share
+one position space, no token may attend a row below its own stream's first position, and the sliding window would
+otherwise reach straight into another stream's rows whenever the window is longer than the stream.
+
+With one stream the base is 0, so both bounds are exactly what they were -- verified, not assumed:
+
+    GATE PASS: 15/15 oracle tokens identical
+    9.15 tok/s  (baseline 9.35+-0.2, unchanged)
+
+What is still missing for a real two-stream test is the part the design doc lists as step 3: one cache with per-stream
+segments, so that a batched step can hold tokens from two streams at once. `in2_forward_at` still runs against the single
+`g_kv` that `in2_stream_use()` selects, which means today a stream can be *prefilled* independently (its own rows, its own
+conv companion) but two streams cannot yet share a step. That is the next brick, and the probe becomes answerable the
+moment it lands.

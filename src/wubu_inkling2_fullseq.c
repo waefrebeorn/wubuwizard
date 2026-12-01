@@ -37,6 +37,7 @@ int in2_matvec_nt3(gguf_ctx *ctx, const wubu_in2_tensor_t *t0, const float *x0, 
                    const wubu_in2_tensor_t *t1, const float *x1, int n1, float *y1,
                    const wubu_in2_tensor_t *t2, const float *x2, int n2, float *y2, int n_in);
 const float *in2_tensor_borrow(gguf_ctx *, const wubu_in2_tensor_t *);
+int  in2_stream_base(void);
 
 int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
                        int il, float *h, int n_tok, int pos0, const float *blocks, int n_blocks,
@@ -368,7 +369,8 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
                     const int gp = POS(t);
                     /* the cache is a ring over the window, so keys older than it are no longer resident */
                     const int jstart = (g_kv_window > 0 && gp + 1 > g_kv_window) ? gp + 1 - g_kv_window : 0;
-                    for (int j = jstart; j <= gp; ++j) {      /* causal, global positions */
+                    const int jlo = jstart > in2_stream_base() ? jstart : in2_stream_base();
+                    for (int j = jlo; j <= gp; ++j) {      /* causal, global positions */
                         const int dist = gp - j;
                         const float *kbp;
                         if (kv) { kbp = in2_kv_k(kv, vvis, j); if (!kbp) continue; kbp += kvh * HD; }

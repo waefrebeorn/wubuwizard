@@ -734,6 +734,9 @@ int in2_stream_use(int i)
 }
 
 int in2_stream_current(void) { return g_stream_cur; }
+/* The first absolute position the active stream owns. A token must never attend a row below it, even when the sliding
+ * window would reach there: with one stream the base is 0 and every bound below is unchanged. */
+int in2_stream_base(void) { return g_streams[g_stream_cur].base; }
 
 /* Sequence-state rollback for speculative verification. g_kv carries the residual stream's 4-tap conv history, g_kv2 the
  * attention-output and MoE convs (window 3). Save before verifying drafts, restore + rewind when fewer are accepted than
@@ -4060,7 +4063,8 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
                 const float inv_sqrt_hd = 1.0f / sqrtf((float)HD);
                 const int j0 = (gp + 1 > EXT) ? (gp + 1 - EXT) : 0;
                 int n_key = 0;
-                for (int j = j0; j <= gp; ++j) {
+                const int jlo = j0 > in2_stream_base() ? j0 : in2_stream_base();
+                for (int j = jlo; j <= gp; ++j) {
                     const int dist = gp - j;
                     const float *qa = q + (size_t)t * qdim + hh * HD;
                     const float *kb;
