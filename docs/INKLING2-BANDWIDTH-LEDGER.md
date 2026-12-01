@@ -230,3 +230,34 @@ reference at the fifth token, so it measured a faster, wrong engine.
 
 The correct baseline for future optimisation work is this one, on outputs that pass `tools/parity/logit_gate.py` at
 rel_L2 <= 7.7e-08. Optimisation from here can be trusted; optimisation before it could not.
+
+## The LM head is 27.5 % of all call time and it is not a GEMM of anything (2026-12-01)
+
+CALLSITE CENSUS, 6 tokens, cpu spans, 69.03 s total:
+
+    output.weight          2304>8192   143 calls  18.9606 s  27.5%   132591 us/call
+    blk.17.ffn_gate_up_exps 2304>2304  192 calls   2.9162 s   4.2%    15189 us/call
+    blk.15.ffn_gate_up_exps 2304>2304  192 calls   2.7562 s   4.0%    14356 us/call
+
+And by shape, the top of the table is all `ty=8` (Q8_0) at 2304->3072 and 3072->2304, 25.6 % + 20.5 %.
+
+Do the arithmetic on the head: 8192 outputs x 2304 = 18.9 M MACs in **132.6 ms** is 143 MMAC/s. A naive
+scalar dot with no vectorisation on one thread does ~1 GMAC/s, so the head is roughly **seven times slower than
+naive** and ~400x off what 8 threads should manage. A number that far off is not a batching problem. It is the
+signature of materialising f32 weights per call: 8192 x 2304 x 4 B = 75 MB of f32 per call, and the dequant cache is
+sized 48.88 MB, so the head can never fit in it and re-expands on every call, 25 chunks per token.
+
+So the honest answer to "anything that is not a GEMM should become one" is:
+
+- **The head is the prize, but GEMM will not fix it.** At decode N = 1, so a GEMM has nothing to batch; what it needs
+  is a dot straight on the quantised bytes (no f32 slab) and a cache that can hold a chunk. That is worth up to 27 %
+  of call time and it is the largest single item in the profile.
+- **The expert matmuls genuinely want GEMM only when n_tok > 1.** For 345 calls/token at ~1 ms wall each, batching
+  cannot help a single token; measurement already showed the widest in-situ kernel (`IN2_IQ2XS_8W`) is *slower* than
+  the default, so the rows are already bandwidth-limited per call, not instruction-limited.
+- **The one place batching is free is prefill** (n_tok = 3) and the `IN2_GPU_NT` path already carries an nt-aware
+  kernel for ty8; it is the only existing code that treats the expert/head math as a batch.
+
+Next: make the head a direct quantised dot (q4/IQ4 on bytes, f32 accumulate, no f32 materialisation) and gate it with
+`tools/parity/logit_gate.py` at <= 1e-6, exactly as the loop fix was gated. Everything else in this table is 4 % or
+less per site.
