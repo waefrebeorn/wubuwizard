@@ -10,6 +10,8 @@ typedef struct {
     int    window;      /* sliding window in positions; 0 = full attention, grows with context */
     int    n_pos_cap;   /* MAX rows allocated to any single visit (kept for the uniform case) */
     int    n_pos_max;   /* highest legal ABSOLUTE position; independent of the ring size, which is what wraps */
+    int    n_stream;    /* streams sharing this cache; conv history is indexed [stream][visit][3][dim] */
+    int    conv_stream; /* which stream the next conv call acts on -- 0 for the single-stream engine */
     int    n_stored;   /* COUNT of tokens stored (contiguous assumption) */
     int    n_pos_hi;   /* high-water POSITION + 1: the two coincide only while positions never repeat */    /* positions stored so far */
     int   *cap;         /* rows per visit; NULL means every visit gets n_pos_cap */

@@ -190,8 +190,17 @@ int in2_kv_init_pervisit(in2_kv_t *kv, int n_visit, int dim, int window, const i
         kv->k    = (float *)calloc(elems, sizeof(float));
         kv->v    = (float *)calloc(elems, sizeof(float));
     }
-    kv->kraw = (float *)calloc((size_t)n_visit * 3u * (size_t)dim, sizeof(float));
-    kv->vraw = (float *)calloc((size_t)n_visit * 3u * (size_t)dim, sizeof(float));
+    /* One conv history per stream: the 4-tap histories are per sequence, so two streams sharing this cache must not
+     * convolve against each other's last three rows. n_stream = 1 keeps the buffer and every offset below byte-for-byte
+     * what they were. */
+    {
+        const char *_ns = getenv("IN2_KV_STREAMS");
+        kv->n_stream = _ns ? atoi(_ns) : 1;
+        if (kv->n_stream < 1) kv->n_stream = 1;
+    }
+    kv->conv_stream = 0;
+    kv->kraw = (float *)calloc((size_t)kv->n_stream * (size_t)n_visit * 3u * (size_t)dim, sizeof(float));
+    kv->vraw = (float *)calloc((size_t)kv->n_stream * (size_t)n_visit * 3u * (size_t)dim, sizeof(float));
     if ((!kv->q8 && (!kv->k || !kv->v)) || !kv->kraw || !kv->vraw) { in2_kv_free(kv); return -1; }
     kv->n_stored = 0;
     kv->n_pos_hi = 0;
@@ -416,8 +425,8 @@ int in2_kv_resident(const in2_kv_t *kv, int pos)
 void in2_kv_store_raw(in2_kv_t *kv, int visit, const float *krow, const float *vrow)
 {
     if (!kv || visit < 0 || visit >= kv->n_visit) return;
-    float *kh = kv->kraw + (size_t)visit * 3u * (size_t)kv->dim;
-    float *vh = kv->vraw + (size_t)visit * 3u * (size_t)kv->dim;
+    float *kh = kv->kraw + ((size_t)kv->conv_stream * (size_t)kv->n_visit + (size_t)visit) * 3u * (size_t)kv->dim;
+    float *vh = kv->vraw + ((size_t)kv->conv_stream * (size_t)kv->n_visit + (size_t)visit) * 3u * (size_t)kv->dim;
     memmove(kh, kh + kv->dim, (size_t)kv->dim * 2u * sizeof(float));
     memmove(vh, vh + kv->dim, (size_t)kv->dim * 2u * sizeof(float));
     memcpy(kh + (size_t)kv->dim * 2u, krow, (size_t)kv->dim * sizeof(float));
@@ -495,14 +504,14 @@ void in2_kv_conv_row_dyn(const float *hist3, const float *xrow, int channels, co
 void in2_kv_store_row_k(in2_kv_t *kv, int visit, const float *row)
 {
     if (!kv || visit < 0 || visit >= kv->n_visit) return;
-    float *kh = kv->kraw + (size_t)visit * 3u * (size_t)kv->dim;
+    float *kh = kv->kraw + ((size_t)kv->conv_stream * (size_t)kv->n_visit + (size_t)visit) * 3u * (size_t)kv->dim;
     memmove(kh, kh + kv->dim, (size_t)kv->dim * 2u * sizeof(float));
     memcpy(kh + (size_t)kv->dim * 2u, row, (size_t)kv->dim * sizeof(float));
 }
 void in2_kv_store_row_v(in2_kv_t *kv, int visit, const float *row)
 {
     if (!kv || visit < 0 || visit >= kv->n_visit) return;
-    float *vh = kv->vraw + (size_t)visit * 3u * (size_t)kv->dim;
+    float *vh = kv->vraw + ((size_t)kv->conv_stream * (size_t)kv->n_visit + (size_t)visit) * 3u * (size_t)kv->dim;
     memmove(vh, vh + kv->dim, (size_t)kv->dim * 2u * sizeof(float));
     memcpy(vh + (size_t)kv->dim * 2u, row, (size_t)kv->dim * sizeof(float));
 }

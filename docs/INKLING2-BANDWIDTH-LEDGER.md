@@ -1736,3 +1736,31 @@ segments, so that a batched step can hold tokens from two streams at once. `in2_
 `g_kv` that `in2_stream_use()` selects, which means today a stream can be *prefilled* independently (its own rows, its own
 conv companion) but two streams cannot yet share a step. That is the next brick, and the probe becomes answerable the
 moment it lands.
+
+### Step 3a: the conv history gains a stream dimension (2026-12-02)
+
+The last shared piece is now separable. `kraw`/`vraw` were `[visit][3][dim]` -- three positions of 4-tap history per visit,
+**one history for the whole cache**. That is the thing that made two streams in one cache impossible: they would convolve
+against each other's last three rows.
+
+    int n_stream;      /* IN2_KV_STREAMS, default 1 */
+    int conv_stream;   /* which stream the next conv call acts on */
+
+    kraw/vraw  ->  [stream][visit][3][dim]
+    offset     ->  (conv_stream * n_visit + visit) * 3 * dim      (4 call sites)
+
+Cost at eight streams: 72 * 3 * 2304 * 4 B * 2 = 4 MB each, 32 MB total. Trivial next to the 1.36 GB K/V ring.
+
+Verified inert at `n_stream = 1`: the offsets reduce to `visit * 3 * dim` exactly, so
+
+    GATE PASS: 15/15 oracle tokens identical
+    9.15 tok/s  (unchanged)
+
+Known gap to close when `n_stream > 1` is actually used: `in2_kv_conv_save()`/`_restore()` snapshot `kraw`/`vraw` with a
+size computed from `n_visit * 3 * dim`, so at present they cover stream 0's history only. That is correct for every caller
+that exists today and wrong the first time a second stream is saved mid-flight -- the speculative-verification path,
+specifically. Worth stating plainly rather than discovering it as a wrong token.
+
+What remains for a two-stream batched step: set `conv_stream` per token inside the layer (from the token's stream), size the
+cache with `IN2_KV_STREAMS=2`, give each stream a non-overlapping `base`, and the existing `jlo = max(window, base)` bound
+(step 2) does the isolation for free. Then the disjoint probe can finally be rewritten as two real streams.
