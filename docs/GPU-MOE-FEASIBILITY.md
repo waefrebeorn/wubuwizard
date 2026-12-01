@@ -986,3 +986,23 @@ Next step, and it is a kernel job rather than a threading job: measure `in2_dot_
 `q6_K_vec_dot` that `wubu_vecdot_dispatch.c` already maps for the same type, and if the dispatch version wins,
 route the attention tensors to it. Q6_K owns 0.248 G elements a token across 26 tensors, so this is the
 largest single kernel on the critical path.
+
+### The withdrawn figure, replaced with a counted one -- and what it says
+
+The engine already counts calls per quant type, so the assumption I withdrew can simply be measured:
+
+    PHASE_TYPE ty14 = 0.162 s / 415 calls over 8 tokens   ->  52 Q6_K matvec calls per token, 0.39 ms each
+    (for comparison, ty8 = 0.515 s / 1692 calls, 212 per token)
+
+That reframes `mm` completely. The q projection is not one 7.1 M-MAC matvec that threads badly; it is **52
+small Q6_K calls a token**, each around 0.39 ms, each entering `in2_gemv_rows` and forking a team. Two
+consequences follow directly from the numbers already in this file:
+
+* Threading still pays -- forcing serial (`IN2_GEMV_MIN=999999999`) costs 3.66 -> 2.45 tok/s -- so the calls
+  are worth parallelising, they are just too small to scale 8x. That is the 2.44x.
+* The lever is therefore **call granularity**, not thread count: the same total MACs issued as fewer, larger
+  matvecs would amortise both the fork/join and the per-call setup, and would still be row-safe.
+
+Next step is now specific and testable: find what splits the 52 calls (per head, per tensor, or per loop pass)
+and issue them as one batched matvec per layer, or hoist the team creation with `thread_pool_global()` so small
+calls stop paying for it. Both are measurable against 0.162 s and 3.66 tok/s.
