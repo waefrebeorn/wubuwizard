@@ -1092,6 +1092,41 @@ static void *in2_qsym(int ty)
          : (ty == 12) ? g_q_fn[6] : (ty == 13) ? g_q_fn[7] : NULL;
 }
 
+
+/* ---- the GEMV row driver: why decode was single-threaded ------------------------------------------------
+ *
+ * Every per-type branch in the quantised dispatchers ended in the same loop:
+ *
+ *     for (int o = 0; o < n_out; ++o) y[o] = in2_dot_<type>_f32(src + o * rb, x, n_in);
+ *
+ * with no `#pragma omp` anywhere, so a decode step ran one core no matter what OMP_NUM_THREADS said. Measured:
+ * 2.31 tok/s at 8 threads, 1.94 at 16, 2.11 at 24 -- all noise, because the loop was serial all along -- and the
+ * Q8_0 attention tensors (0.36 GiB, 4.5% of the model) burned 0.5 s per three tokens at 0.78 GB/s against a measured
+ * 29 GB/s read roofline on this box.
+ *
+ * Each output row reads only X row i and weight row o and writes its own slot of Y, so the partition is EXACT: the
+ * result is bit-identical at any thread count (no reduction, no reordering of adds). That is what makes this safe to
+ * switch on without moving a parity digit.
+ */
+typedef float (*in2_dot_row_fn)(const uint8_t *, const float *, int);
+
+static float in2_dot_iq3_xxs_row(const uint8_t *row, const float *x, int n_in)
+{
+    return (float) in2_dot_iq3_xxs_f32(row, x, (int64_t) n_in);
+}
+
+static void in2_gemv_rows(int nt, int n_in, int n_out, int64_t rb,
+                          const uint8_t *src, const float *X, float *Y, in2_dot_row_fn dot)
+{
+    for (int i = 0; i < nt; ++i) {
+        const float *xi = X + (size_t) i * (size_t) n_in;
+        float *yi = Y + (size_t) i * (size_t) n_out;
+        #pragma omp parallel for schedule(static) if(!omp_in_parallel())
+        for (int o = 0; o < n_out; ++o)
+            yi[o] = dot(src + (size_t) o * (size_t) rb, xi, n_in);
+    }
+}
+
 int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
                      const float *x, int n_out, int n_in, float *y)
 {
@@ -1175,9 +1210,11 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                                                                   rc42, n_in, n_out, (long long)rb42);
                         }
                     }
-                    if (!gpu42)
+                    if (!gpu42) {
+                        #pragma omp parallel for schedule(static) if(!omp_in_parallel())
                         for (int o = 0; o < n_out; ++o)
                             dot_row_q2_0(src + (size_t)o * (size_t)rb42, x, (long)n_in, &y[o]);
+                    }
                     free(slab42);
                     return WUBU_INKLING2_OK;
                 }
@@ -1222,6 +1259,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                             }
                         }
                     }
+                    #pragma omp parallel for schedule(static) if(!omp_in_parallel())
                     for (int o = 0; o < n_out; ++o)
                         dot_row_nvfp4(src + (size_t)o * (size_t)rb40, x, n_in, &y[o]);
                     free(slab40);
@@ -1286,8 +1324,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                             fprintf(stderr, "Q2S sym missing\n");
                         }
                     }
-                    for (int o = 0; o < n_out; ++o)
-                        y[o] = in2_dot_iq2s_f32(src + (size_t)o * (size_t)rb22, x, n_in);
+                    in2_gemv_rows(1, n_in, n_out, rb22, src, x, y, in2_dot_iq2s_f32);
                     free(slab22);
                     return WUBU_INKLING2_OK;
                 }
@@ -1332,8 +1369,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                             }
                         }
                     }
-                    for (int o = 0; o < n_out; ++o)
-                        y[o] = in2_dot_iq2_xxs_f32(src + (size_t)o * (size_t)rb16, x, n_in);
+                    in2_gemv_rows(1, n_in, n_out, rb16, src, x, y, in2_dot_iq2_xxs_f32);
                     free(slab16);
                     return WUBU_INKLING2_OK;
                 }
@@ -1366,8 +1402,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                     static _Thread_local double tl_ns; static _Thread_local long tl_rows;
                     struct timespec _t0, _t1;
                     if (getenv("IN2_I1TIME")) clock_gettime(CLOCK_MONOTONIC, &_t0);
-                    for (int o = 0; o < n_out; ++o)
-                        y[o] = in2_dot_iq1s_f32(src + (size_t)o * (size_t)rb19, x, n_in);
+                    in2_gemv_rows(1, n_in, n_out, rb19, src, x, y, in2_dot_iq1s_f32);
                     if (getenv("IN2_I1TIME")) {
                         clock_gettime(CLOCK_MONOTONIC, &_t1);
                         const double ns = 1e9 * ((double)(_t1.tv_sec - _t0.tv_sec) +
@@ -1472,8 +1507,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                         if (_q0 > 0.0) { g_ph[3] += omp_get_wtime() - _q0; g_ph_qcalls++; }
                         if (qrc == 0) return WUBU_INKLING2_OK;
                     }
-                    for (int o = 0; o < n_out; ++o)
-                        y[o] = in2_dot_iq4_xs_f32(src + (size_t)o * (size_t)rb23, x, n_in);
+                    in2_gemv_rows(1, n_in, n_out, rb23, src, x, y, in2_dot_iq4_xs_f32);
                     /* A/B on the engine's own bytes: fused kernel against dequantise-then-dot for the same row. If
                      * these disagree the kernel is not reading the layout the rest of the engine reads. */
                     if (getenv("IN2_I4CHECK")) {
@@ -1964,10 +1998,7 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                         if (_q0 > 0.0 && all) { g_ph[3] += omp_get_wtime() - _q0; g_ph_qcalls++; }
                         if (all) { free(slab12); return WUBU_INKLING2_OK; }
                     }
-                    for (int i = 0; i < nt; ++i)
-                        for (int o = 0; o < n_out; ++o)
-                            Y[(size_t)i * (size_t)n_out + (size_t)o] =
-                                in2_dot_q4k_f32(src + (size_t)o * (size_t)rb12, X + (size_t)i * n_in, n_in);
+                    in2_gemv_rows(nt, n_in, n_out, rb12, src, X, Y, in2_dot_q4k_f32);
                     free(slab12);
                     return WUBU_INKLING2_OK;
                 }
@@ -2038,10 +2069,7 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                             }
                         }
                     }
-                    for (int i = 0; i < nt; ++i)
-                        for (int o = 0; o < n_out; ++o)
-                            Y[(size_t)i * (size_t)n_out + (size_t)o] =
-                                (float)in2_dot_iq3_xxs_f32(src + (size_t)o * (size_t)rb18, X + (size_t)i * n_in, n_in);
+                    in2_gemv_rows(nt, n_in, n_out, rb18, src, X, Y, in2_dot_iq3_xxs_row);
                     free(slab18);
                     return WUBU_INKLING2_OK;
                 }
@@ -2101,10 +2129,7 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                         if (_q0 > 0.0 && all) { g_ph[3] += omp_get_wtime() - _q0; g_ph_qcalls++; }
                         if (all) { free(slab14); return WUBU_INKLING2_OK; }
                     }
-                    for (int i = 0; i < nt; ++i)
-                        for (int o = 0; o < n_out; ++o)
-                            Y[(size_t)i * (size_t)n_out + (size_t)o] =
-                                in2_dot_q6k_f32(src + (size_t)o * (size_t)rb14, X + (size_t)i * n_in, n_in);
+                    in2_gemv_rows(nt, n_in, n_out, rb14, src, X, Y, in2_dot_q6k_f32);
                     free(slab14);
                     return WUBU_INKLING2_OK;
                 }
@@ -3437,10 +3462,7 @@ int in2_matvec_quant_nt(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_
                             }
                         }
                     }
-                    for (int i = 0; i < nt; ++i)
-                        for (int o = 0; o < n_out; ++o)
-                            Y[(size_t)i * (size_t)n_out + (size_t)o] =
-                                in2_dot_iq2_xxs_f32(src + (size_t)o * (size_t)rb2, X + (size_t)i * n_in, n_in);
+                    in2_gemv_rows(nt, n_in, n_out, rb2, src, X, Y, in2_dot_iq2_xxs_f32);
                     free(slab2);
                     return WUBU_INKLING2_OK;
                 }

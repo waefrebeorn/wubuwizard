@@ -124,3 +124,46 @@ decision metric at **confident** positions (`p1` high, as in code or JSON output
 positions including a 57k-token code prompt; three low-confidence positions are not the same measurement, and this gate
 must report `p1` beside every count or the count will be read as stronger than it is.
 
+## Where the time actually goes (measured, 2026-12-01)
+
+Roofline first, so "memory-bound" is a measurement: `tools/bw_probe.c` streams 1.5 GiB and sums it.
+
+| threads | read GB/s | copy GB/s |
+|---|---|---|
+| 1 | 6.0 | 9.7 |
+| 8 | 29.1 | 48.6 |
+| 16 | 43.3 | 60.6 |
+
+7.90 GiB / 29.1 GB/s = 0.292 s per token if decode were a straight stream of the whole model at 8 threads, which is
+exactly the 0.29 s/token we measured. That looked like proof of memory-boundedness. **It was a coincidence.**
+
+The test that refuted it: 16 threads must give ~5 tok/s if bandwidth-bound. Measured 2.31 / 1.94 / 2.11 tok/s at
+8 / 16 / 24 threads -- thread count changed nothing, so the bottleneck was not bandwidth. Per-type accounting then
+showed the absurdity directly: Q8_0 (the attention projections, 4.5% of the model's bytes) took 28% of the time at
+0.78 GB/s, and Q6_K (1.2% of bytes) took 23% at 0.25 GB/s -- 37x and 116x below the roofline.
+
+Root cause: every per-type branch of both quantised dispatchers ended in
+
+    for (int o = 0; o < n_out; ++o) y[o] = in2_dot_<type>_f32(src + o * rb, x, n_in);
+
+with **no `#pragma omp`**. Decode was single-threaded mod the few OpenMP regions elsewhere, so OMP_NUM_THREADS was
+decorative. One shared driver, `in2_gemv_rows()`, now partitions the row loop. Each output row reads only X row i and
+weight row o and writes its own slot of Y, so the partition is EXACT: the result is bit-identical at any thread count
+(no reduction, no reordering of adds). The token gate proves it -- `GATE PASS: 15/15` before and after.
+
+| | before | after |
+|---|---|---|
+| 1 thread | -- | 1.02 tok/s |
+| 8 threads | 2.10 / 2.31 | **2.83 / 2.90 / 2.94** (median 2.90) |
+| 16 threads | 1.94 | 1.89 |
+
++26% on 8 threads and 2.84x going from 1 to 8. 16 threads is *slower* than 8: on this laptop the row partition
+oversubscribes into a power/thermal ceiling rather than a bandwidth one.
+
+Measurement caveat learned here: the `PHASE`/`PHASE_TYPE` counters sum across threads, so after parallelisation
+`ty8=0.501` does not mean 0.5 s of wall -- it is ~8 x 0.06 s. Reading a thread-summed counter as wall time makes a
+fixed hotspot look unchanged. The `PARTS` block is comparable only against itself (thread-summed on both sides:
+`gu=10.646 s` of expert work in 1.5 s of wall).
+
+Next target, from the same instrument: of the expert work, `gu` (gate+up) is **69.6%** and `dn` (down) 27.6%. That is
+where their multi-segment GEMV / PDL patches aim, and it is the only large block left.
