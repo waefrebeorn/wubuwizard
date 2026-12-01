@@ -362,3 +362,35 @@ Both remaining explanations are consistent with that and both are testable in on
 The next step is a microbenchmark, not another end-to-end guess: call `in2_matvec_quant` on `output.weight` for a
 single token in a loop of 20, with and without `IN2_Q8DIRECT`, and report ms/call against the 10 ms floor. End-to-end
 tok/s cannot resolve a 28 %-of-time component on a laptop that drifts 20 % between runs; a microbenchmark can.
+
+## RETRACTION: the head is at the DRAM floor. The census was lying, not the engine (2026-12-01)
+
+`tools/head_bench` (new) fixes the input and reports min-of-N, which is the only stable number on this laptop:
+
+    in2_matvec_quant(output.weight), whole vocab, 8 threads
+        best 9.40 ms   mean 10.55 ms   49.27 GMAC/s   1.0x the 50 GB/s bandwidth floor
+    the same work as the engine actually calls it, 25 chunks of 8192
+        best 9.24 ms total   0.369 ms/call   50.14 GMAC/s
+
+Two conclusions, both of which reverse what this document said an hour ago:
+
+1. **The head is optimal.** 492 MB of Q8_0 weights in 9.3 ms is 53 GB/s — the quantised weights stream at DRAM speed.
+   There is nothing to fix. My "20-40x above the memory floor" claim, and the whole f32-materialisation theory built on
+   it, are **withdrawn**: they were derived from the census's 165 ms/call, and that number is not a measurement of the
+   head.
+2. **Chunking is free.** 25 calls of 8192 outputs cost 9.24 ms against 9.40 ms for one call over 201024. The per-chunk
+   setup is zero in practice, so "the head is re-expanding f32 per chunk" is also withdrawn.
+
+What actually produced 165 ms/call: the CALLSITE CENSUS accumulates wall-clock spans that overlap across threads, so a
+region entered by all 8 threads reports ~8x its wall time and a region nested inside a barrier reports the barrier's
+wait as its own. Its *shares* remain indicative of where threads spend time; its per-call absolutes are not usable, and
+the 27.5 % it attributed to the head is inflated by the same factor. At 9.3 ms against a ~330 ms token the head is
+about **3 %**.
+
+This is the third time in this document that a plausible-looking ratio from an instrument, rather than from a
+controlled measurement, sent the work in the wrong direction — after the 3.9 GB mapping (awk) and the "decode rows"
+(pass-major dumps). The rule this session keeps re-learning: **an instrument's aggregate is a hypothesis; a bench with a
+fixed input and min-of-N is a fact.**
+
+Where the money actually is, from the one instrument that has not lied yet (PHASE, single-threaded accumulation,
+12 tokens = 3.149 s summed): `moe=2.065` (66 %), `nt_impl=1.022` (32 %). Those two are the only targets worth working.
