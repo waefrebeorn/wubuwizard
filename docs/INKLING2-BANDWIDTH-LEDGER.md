@@ -8,7 +8,7 @@ the next kernel optimisation before it is written, because the arithmetic says w
 | quantity | value | how |
 |---|---|---|
 | model | 7.892 GiB = **8.47 GB**, 26.07 G params, 2.60 bits/weight | file + tensor sizes |
-| throughput | **4.0-4.1 tok/s** default after 2026-11-27 (was 2.9-3.0), quiet box ~4.08 | `gen_fast 12 ...` |
+| throughput | **4.0-4.2 tok/s** default after 2026-11-27 (was 2.9-3.0), quiet box ~4.13, best seen 4.20 | `gen_fast 12 ...` |
 | effective read | **25.4 GB/s** | 8.47 GB / 0.333 s |
 | roofline, 8 threads | **29.1 GB/s** | `tools/bw_probe.c`, 1.5 GiB stream |
 | efficiency | **68-87%** depending on machine load | 21-25 / 29.1 |
@@ -133,3 +133,41 @@ about 10%. Quote the aggregate when comparing against anything measured the same
    rewrite.
 3. **Batched prefill on the GPU with int8 tensor cores**, which needs the quantised weights dequantised on the fly into
    shared memory (the Marlin shape), not widened in advance: widening in VRAM would not fit.
+
+
+## 2026-11-27 (later): the 29.1 GB/s probe was a FLOOR, not the machine's ceiling
+
+After the four kernel changes the engine runs 4.05-4.20 tok/s at 8 threads. Against the 8.47 GB/token below, that is
+**~35 GB/s of effective traffic -- above the 29.1 GB/s the streaming probe measured**. So the probe under-counts what
+the engine actually sustains (L3 residency across layers is the likely reason), and every "ceiling" derived from it is
+a lower bound on the achievable rate rather than a wall. Keep the probe as a floor for judging whether a change is
+plausible; do not use it to declare the engine finished.
+
+Thread sweep on the new build (three runs each, `TIMING` line, not the first-token line):
+
+| threads | tok/s |
+|---|---|
+| 4 | 2.91 / 2.91 / 2.91 |
+| 8 | **4.20 / 4.05 / 4.13** |
+| 12 | 2.59 / 2.61 / 2.61 |
+| 16 | 2.75 / 2.34 / 2.26 |
+| 24 | 3.37 / 3.54 / 3.63 |
+
+8 is a structural optimum, not a comfort setting: the expert loop is `omp parallel for` over experts and there are 8
+experts per layer, so 8 threads is one expert each. 12-16 falls into the E-core half of this i7-14650HX and loses ~35 %.
+
+**A sweep trap, again:** the first version of this table read 1.0-1.6 tok/s for every thread count, because the grep
+took the first `tok/s` in the output -- which is `gen[0]`'s prefix-3 rate, not the run average. Read the `TIMING` line.
+The tell was that all five configurations agreed within noise, which no real thread sweep does.
+
+## Where the remaining time is (12 tokens, 8 threads, thread-summed)
+
+| part | s | note |
+|---|---|---|
+| dense `nt_impl` | 1.370 | ty8 0.889 dominates -- ~21 GB/s on the attention projections, ~72 % of the streaming probe |
+| MoE (`PHASE_EXPTYPE` sum) | 1.800 | ty17 0.524, ty16 0.388, ty40 0.247, ty19 0.233, ty42 0.230, ty22 0.178 |
+| quantise wrapper | 0.105 | |
+
+The per-type numbers are now all within ~2x of each other, which is the signature of a workload at a common bound
+rather than of one bad kernel. Dense Q8_0 sits at ~72 % of the probe's rate and the expert types sustain ~35 GB/s
+aggregate across 8 threads, so the next lever is BYTES, not instructions.
