@@ -8,7 +8,7 @@ the next kernel optimisation before it is written, because the arithmetic says w
 | quantity | value | how |
 |---|---|---|
 | model | 7.892 GiB = **8.47 GB**, 26.07 G params, 2.60 bits/weight | file + tensor sizes |
-| throughput | **2.1-3.4 tok/s** across this session, quiet box ~3.0 | `gen_fast 12 ...` |
+| throughput | **3.5-3.8 tok/s** default after 2026-11-27 (was 2.9-3.0), quiet box ~3.73 | `gen_fast 12 ...` |
 | effective read | **25.4 GB/s** | 8.47 GB / 0.333 s |
 | roofline, 8 threads | **29.1 GB/s** | `tools/bw_probe.c`, 1.5 GiB stream |
 | efficiency | **68-87%** depending on machine load | 21-25 / 29.1 |
@@ -28,6 +28,13 @@ Traffic-limited ceiling at 8 threads (29.1 GB/s), for the same 26.07 G weights:
 | representation | size | tok/s ceiling | verdict |
 |---|---|---|---|
 | native quantised (2.60 bits/weight) | 7.9 GiB | **3.4** | what runs now |
+
+**Correction (2026-11-27): 3.4 tok/s is not a hard ceiling — the default now runs at 3.73.** The roofline above
+assumes every weight byte is streamed from DRAM once per token. Both halves of that assumption are softer than the
+table implies: the mmap'd weights are re-read across 24 layers with enough L3 residency to beat pure DRAM streaming,
+and the 8.47 GB/token figure counted a Q8_0 dispatch path that has now been made opt-in. Measured, 12 tokens, 8
+threads, three runs: 3.55 / 3.73 / 3.75 tok/s, ids identical to the reference, oracle gate 15/15. The ceiling column
+stays as the *streaming* bound, which is what it actually computes; it is not the bound on this engine.
 | int8 | 24.3 GiB | 1.12 | 3x worse, despite DP4A being 3.30x faster per kernel |
 | f16 | 48.6 GiB | 0.56 | 6x worse (the engine measured 5.03x slower on a real run) |
 | f32 | 97.1 GiB | 0.28 | 12x worse |

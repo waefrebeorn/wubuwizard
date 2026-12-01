@@ -2058,8 +2058,18 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
     /* Fused Q8_0 f32-activation path. THIS is the dispatcher the attention tensors use -- not in2_matvec_quant, whose
      * Q8_0 gate measured exactly zero effect on layer 0, and not quantized_matmul, whose fused branch was never
      * entered even once. Q8_0 is 85 tensors here and its int8 activation is the same order as the 2.8e-3 layer-0
-     * divergence this path is meant to remove. */
-    if (ty == 8 && (n_in % 32) == 0 && n_out > 0 && getenv("IN2_NO_QA8") == NULL) {
+     * divergence this path is meant to remove.
+     *
+     * MEASURED, and it is why this is now opt-in (IN2_QA8=1) instead of default:
+     *   12 tokens, 8 threads, AVX2 build      default(QA8)   IN2_NO_QA8=1
+     *   tok/s                                 2.89 (2.9-3.0)  3.49 / 3.72 / 3.77
+     *   PHASE_TYPE ty8                        1.528 s/2504   0.890 s/2504
+     *   PHASE nt_impl                         2.147 s        1.385 s
+     *   generated ids                         identical      identical
+     * The basket costs ~24 % of the token rate and removes no divergence this model can see, because it malloc+reads
+     * a full weight slab per call unless the mmap succeeds. Same convention as IN2_Q8IQ2S and IN2_EXPERT_Q8: a path
+     * that buys no measured speed is opt-in, and the default is the fast one. */
+    if (ty == 8 && (n_in % 32) == 0 && n_out > 0 && getenv("IN2_QA8") != NULL) {
         const int64_t rb8 = gguf_raw_size(8, n_in);
         if (rb8 > 0) {
             unsigned char *slab8 = (unsigned char *)malloc((size_t)rb8 * (size_t)n_out);
