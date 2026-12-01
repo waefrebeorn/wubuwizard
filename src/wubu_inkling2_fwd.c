@@ -464,6 +464,7 @@ static int in2_ty_verified(int ty)
 }
 
 /* ---- prototypes (definitions follow in dependency order) ---- */
+void quantized_matmul(const float *, const void *, int, int64_t, int64_t, int64_t, float *);
 void in2_mix(const float *blocks, int n_blocks, int block_stride, int pos_off,
              const float *partial, const float *queries, int n_q, int d, float eps, float *out);
 void in2_shortconv_dynamic(const float *x, int n_tok, int channels, const float *stat,
@@ -2127,6 +2128,10 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                     for (int j = 0; j < n_out; ++j)
                         Y[(size_t)i * (size_t)n_out + (size_t)j] =
                             in2_dot_q8_0_f32(src + (size_t)j * (size_t)rb8, X + (size_t)i * n_in, n_in);
+                /* NOT WIRED: quantized_matmul() is the madd path this measurement points at, but it does not link into
+                 * this target -- it needs wubu_vec_dot_{iq4_xs,iq2_xs,q3_k}_q8_k_vd and WUBU_DIMS from modules the
+                 * generator never links. Adding quantized_matmul.c + wubu_vecdot_q4_0.c resolves four symbols and
+                 * uncovers the rest. Linking the *_vd kernel owner is the prerequisite; see INKLING2-BANDWIDTH-LEDGER. */
                 if (_q0 > 0.0) {
                     #pragma omp atomic
                     g_ph[3] += omp_get_wtime() - _q0;

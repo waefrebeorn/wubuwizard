@@ -283,3 +283,30 @@ The combination that has NOT been tried, and that both measurements point straig
 malloc, read 0.0000 s in the census) feeding the `madd` q8 kernel** — the copy removed from the one variant whose
 kernel is 4x better per instruction. That is the next experiment, and the parity gate already passes on both halves
 of it separately, so a regression would be attributable.
+
+## The untried combination is blocked on a link, not on an idea (2026-12-01)
+
+Attempted: feed `map_ptr` straight into `quantized_matmul()` — the madd q8 kernel with the activation quantised once
+per call, no slab malloc, no f32 row. That function is the module that already owns this concern and it is what
+`wubu_moe.c:499` and `wubu_mtp.c:250` use.
+
+It does not link into the generator target:
+
+    src/quantized_matmul.c:(.text+0x286f): undefined reference to `wubu_vec_dot_iq4_xs_q8_k_vd'
+    src/quantized_matmul.c:(.text+0x28ef): undefined reference to `wubu_vec_dot_iq2_xs_q8_k_vd'
+    src/quantized_matmul.c:(.text+0x2928): undefined reference to `wubu_vec_dot_q3_k_q8_k_vd'
+    src/quantized_matmul.c:(.text+0x29f5): undefined reference to `WUBU_DIMS'
+
+Adding `quantized_matmul.c` plus `wubu_vecdot_q4_0.c` to `SRCS` resolves four of them and uncovers the rest — the
+`_vd` kernels are spread across per-format owners and `WUBU_DIMS` is a globals symbol from another module. That is a
+dependency chain, not a one-line source addition, so both were **reverted** and the build is green again
+(2.97 tok/s, PARITY OK) with the gap written down at the call site rather than left as a half-linked tree.
+
+Prerequisite for the next attempt: link the `_vd` kernel owner(s) and whatever defines `WUBU_DIMS` into
+`tools/build_gen_linux.sh`, then route the ty8 branch through `quantized_matmul`. Both halves are already proven:
+`IN2_Q8DIRECT=1` shows the mapping read is exact, and `IN2_QA8=1` shows the madd kernel is exact. The only untested
+question is whether they are fast together.
+
+Also note for whoever picks this up: `quantized_dot_generic.c` (which *is* linked) already defines `q8_0_vec_dot` with
+the AVX2 madd inner loop, so a narrower route exists — pair it with a 34-bytes-per-32-elements activation quantiser and
+skip `quantized_matmul` entirely. Duplicating that quantiser is the cost; the `madd` kernel itself is already ours.
