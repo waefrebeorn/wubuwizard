@@ -157,6 +157,25 @@ Then the throughput, 128 rows x 2304 in, 200 reps:
 | CPU `dot_row_q2_0` (AVX2) | 0.027 ms | 3.10 GB/s |
 | GPU naive kernel | 0.183 ms | 0.45 GB/s (**0.15x**) |
 
+Then the same thing with a warp per output row, lane-per-block (lanes take blocks of the SAME row,
+which are contiguous, so 32 x 18 B per iteration coalesces; 64-element dots reduce by shuffle, and
+activations sit in shared memory):
+
+| shape | CPU AVX2 | GPU warp-per-row | ratio | parity |
+|---|---|---|---|---|
+| 2304 x 1152 | 0.235 ms (3.17 GB/s) | 0.016 ms (46.1 GB/s) | **14.5x** | rel 2.1e-07 |
+| 1152 x 2304 | 0.240 ms (3.10 GB/s) | 0.019 ms (40.0 GB/s) | **12.9x** | rel 2.6e-07 |
+| **per layer: 8 experts x 2304x1152 (6.0 MB)** | **1.906 ms (3.13 GB/s)** | **0.114 ms (52.3 GB/s)** | **16.7x** | rel 2.2e-07 |
+
+Projected to a 24-layer token's Q2_0 experts: **45.8 ms on CPU vs 2.7 ms on GPU**. Q2_0 is 22 % of
+expert bytes, so this alone is roughly a fifth of the 86 ms/token MoE cost.
+
+Two honest caveats on that ratio. The CPU side is our own `dot_row_q2_0` at ~3.1 GB/s, which is
+unpack-bound rather than bandwidth-bound — a better CPU kernel would narrow the gap, so 16.7x is
+"versus the path we would replace", not "versus the best possible CPU". And the weights are resident
+in VRAM in this benchmark: there is no per-token PCIe traffic, which is only true if residency
+works. That is the risk list below.
+
 The naive kernel is **6.6x slower** than the CPU. It launches one thread per output row — 128
 threads, four warps, no vectorised unpack, no shared activations — while the CPU path does eight
 floats per AVX2 instruction on ~89 KB that stays in L2. This is the useful result of the spike: it

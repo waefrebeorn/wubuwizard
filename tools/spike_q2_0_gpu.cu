@@ -54,6 +54,52 @@ __global__ void q2_0_dot_kernel(const uint8_t *__restrict__ W, const float *__re
     y[o] = (float)acc;
 }
 
+
+/* Tuned variant: one WARP per output row, lane-per-block.
+ *
+ * The naive kernel had one thread per row, so a warp's 32 threads touched 32 different rows (stride
+ * nb*18 bytes) and nothing coalesced. Here the 32 lanes of a warp take blocks 0..31 OF THE SAME ROW,
+ * which are contiguous -- 32 lanes x 18 B = 576 B of perfectly coalesced traffic per iteration --
+ * and the 64-element dot is reduced with shuffles instead of a serial loop. Activations live in
+ * shared memory once per block.
+ */
+__global__ void q2_0_dot_warp_kernel(const uint8_t *__restrict__ W, const float *__restrict__ x,
+                                     int n_rows, int n_in, float *__restrict__ y)
+{
+    extern __shared__ float sx[];
+    for (int i = threadIdx.x; i < n_in; i += blockDim.x) sx[i] = x[i];
+    __syncthreads();
+
+    const int lane = threadIdx.x & 31, warp = threadIdx.x >> 5;
+    const int warps = blockDim.x >> 5;
+    const int row = blockIdx.x * warps + warp;
+    if (row >= n_rows) return;
+
+    const int nb = (n_in + QK - 1) / QK;
+    const uint8_t *rowp = W + (size_t)row * nb * BLK;
+    float acc = 0.0f;
+    for (int b = lane; b < nb; b += 32) {
+        const uint8_t *blk = rowp + (size_t)b * BLK;
+        __half d; memcpy(&d, blk, 2);
+        const float df = __half2float(d);
+        const uint8_t *qs = blk + 2;
+        const float *xb = sx + b * QK;
+        const int lim = (b * QK + QK <= n_in) ? QK : (n_in - b * QK);
+        float s = 0.0f;
+        for (int j = 0; j < lim; j += 4) {           /* 4 quants per byte, one vector of x */
+            const uint8_t byte = qs[j >> 2];
+            const float4 xv = make_float4(xb[j], xb[j+1], xb[j+2], xb[j+3]);
+            s += (float)((int)(byte & 3) - 1) * xv.x;
+            s += (float)((int)((byte >> 2) & 3) - 1) * xv.y;
+            s += (float)((int)((byte >> 4) & 3) - 1) * xv.z;
+            s += (float)((int)((byte >> 6) & 3) - 1) * xv.w;
+        }
+        acc += df * s;
+    }
+    for (int o = 16; o > 0; o >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, o);
+    if (lane == 0) y[row] = acc;
+}
+
 /* Deterministic pseudo-random Q2_0 rows: real layout, arbitrary values, including awkward tails. */
 static void fill_rows(std::vector<uint8_t> &W, std::vector<float> &x, int n_rows, int n_in, uint32_t seed)
 {
@@ -138,10 +184,95 @@ int main(void)
         double cpu_ms = 1000.0 * (double)(clock() - c0) / CLOCKS_PER_SEC / reps;
 
         const double bytes = (double)n_rows * nb * BLK;
-        printf("\n  128 rows x 2304 in, %d reps:\n", reps);
+        printf("\n  128 rows x 2304 in, %d reps (micro: 89 KB, L2-resident):\n", reps);
         printf("    CPU dot_row_q2_0 (AVX2) %8.3f ms  %6.2f GB/s\n", cpu_ms, bytes / (cpu_ms * 1e6));
         printf("    GPU naive kernel       %8.3f ms  %6.2f GB/s  (%.2fx vs CPU)\n",
                gpu_ms, bytes / (gpu_ms * 1e6), cpu_ms / gpu_ms);
+        cudaFree(dW); cudaFree(dx); cudaFree(dy);
+    }
+
+    /* Realistic expert-matrix shapes: one layer's gate/up is 2304 rows x 1152 in (or its transpose),
+     * i.e. ~745 KB per matrix -- 8x the L2-friendly micro case, where bandwidth rather than latency
+     * decides. This is the number a tuned kernel must beat. */
+    {
+        const int shapes2[][2] = { {2304, 1152}, {1152, 2304} };
+        for (auto &sh : shapes2) {
+            const int n_rows = sh[0], n_in = sh[1], nb = (n_in + QK - 1) / QK, reps = 20;
+            std::vector<uint8_t> W((size_t)n_rows * nb * BLK);
+            std::vector<float> x, y(n_rows);
+            fill_rows(W, x, n_rows, n_in, 4242u + n_rows);
+            clock_t c0 = clock();
+            for (int i = 0; i < reps; i++)
+                for (int r = 0; r < n_rows; r++)
+                    dot_row_q2_0(W.data() + (size_t)r * nb * BLK, x.data(), n_in, &y[r]);
+            double ms = 1000.0 * (double)(clock() - c0) / CLOCKS_PER_SEC / reps;
+            const double bytes = (double)n_rows * nb * BLK;
+            /* same work on the tuned GPU kernel, plus a correctness check at this exact shape */
+            std::vector<float> yc(n_rows), yg(n_rows);
+            for (int r = 0; r < n_rows; r++)
+                dot_row_q2_0(W.data() + (size_t)r * nb * BLK, x.data(), n_in, &yc[r]);
+            uint8_t *dW; float *dx, *dy;
+            cudaMalloc(&dW, W.size()); cudaMalloc(&dx, x.size() * sizeof(float)); cudaMalloc(&dy, n_rows * sizeof(float));
+            cudaMemcpy(dW, W.data(), W.size(), cudaMemcpyHostToDevice);
+            cudaMemcpy(dx, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice);
+            const int TPB = 256, warps = TPB / 32;
+            cudaEvent_t a0, a1; cudaEventCreate(&a0); cudaEventCreate(&a1);
+            q2_0_dot_warp_kernel<<<(n_rows + warps - 1) / warps, TPB, n_in * sizeof(float)>>>(dW, dx, n_rows, n_in, dy);
+            cudaError_t e2 = cudaDeviceSynchronize();
+            if (e2 != cudaSuccess) { printf("  CUDA error: %s\n", cudaGetErrorString(e2)); return 1; }
+            cudaEventRecord(a0);
+            for (int i = 0; i < reps; i++)
+                q2_0_dot_warp_kernel<<<(n_rows + warps - 1) / warps, TPB, n_in * sizeof(float)>>>(dW, dx, n_rows, n_in, dy);
+            cudaEventRecord(a1); cudaEventSynchronize(a1);
+            float gms = 0; cudaEventElapsedTime(&gms, a0, a1); gms /= reps;
+            cudaMemcpy(yg.data(), dy, n_rows * sizeof(float), cudaMemcpyDeviceToHost);
+            double worst = 0, sc = 1e-30;
+            for (int r = 0; r < n_rows; r++) { worst = std::max(worst, fabs((double)yc[r]-(double)yg[r])); sc = std::max(sc, fabs((double)yc[r])); }
+            printf("  real shape %4d rows x %4d in: CPU %7.3f ms %6.2f GB/s | GPUwarp %7.3f ms %6.2f GB/s  %.2fx  rel=%.1e %s\n",
+                   n_rows, n_in, ms, bytes / (ms * 1e6), gms, bytes / (gms * 1e6), ms / gms, worst / sc,
+                   (worst / sc) < 5e-5 ? "OK" : "MISMATCH");
+            cudaFree(dW); cudaFree(dx); cudaFree(dy);
+        }
+    }
+
+    /* Per-layer MoE work: 8 routed experts, each a 2304x1152 matrix. This is what one layer costs,
+     * so 24 of these is a token's worth of expert arithmetic in the Q2_0 portion. */
+    {
+        const int n_exp = 8, rows_e = 2304, n_in = 1152, reps = 10;
+        const int nb = (n_in + QK - 1) / QK, n_rows = n_exp * rows_e;
+        std::vector<uint8_t> W((size_t)n_rows * nb * BLK);
+        std::vector<float> x, yc(n_rows), yg(n_rows);
+        fill_rows(W, x, n_rows, n_in, 777u);
+        clock_t c0 = clock();
+        for (int i = 0; i < reps; i++)
+            for (int r = 0; r < n_rows; r++)
+                dot_row_q2_0(W.data() + (size_t)r * nb * BLK, x.data(), n_in, &yc[r]);
+        double cms = 1000.0 * (double)(clock() - c0) / CLOCKS_PER_SEC / reps;
+
+        uint8_t *dW; float *dx, *dy;
+        cudaMalloc(&dW, W.size()); cudaMalloc(&dx, x.size() * sizeof(float)); cudaMalloc(&dy, n_rows * sizeof(float));
+        cudaMemcpy(dW, W.data(), W.size(), cudaMemcpyHostToDevice);
+        cudaMemcpy(dx, x.data(), x.size() * sizeof(float), cudaMemcpyHostToDevice);
+        const int TPB = 256, warps = TPB / 32;
+        cudaEvent_t a0, a1; cudaEventCreate(&a0); cudaEventCreate(&a1);
+        q2_0_dot_warp_kernel<<<(n_rows + warps - 1) / warps, TPB, n_in * sizeof(float)>>>(dW, dx, n_rows, n_in, dy);
+        const cudaError_t e3 = cudaDeviceSynchronize();
+        if (e3 != cudaSuccess) { printf("  CUDA error: %s\n", cudaGetErrorString(e3)); return 1; }
+        cudaEventRecord(a0);
+        for (int i = 0; i < reps; i++)
+            q2_0_dot_warp_kernel<<<(n_rows + warps - 1) / warps, TPB, n_in * sizeof(float)>>>(dW, dx, n_rows, n_in, dy);
+        cudaEventRecord(a1); cudaEventSynchronize(a1);
+        float gms = 0; cudaEventElapsedTime(&gms, a0, a1); gms /= reps;
+        cudaMemcpy(yg.data(), dy, n_rows * sizeof(float), cudaMemcpyDeviceToHost);
+        double worst = 0, sc = 1e-30;
+        for (int r = 0; r < n_rows; r++) { worst = std::max(worst, fabs((double)yc[r]-(double)yg[r])); sc = std::max(sc, fabs((double)yc[r])); }
+        const double bytes = (double)n_rows * nb * BLK;
+        printf("\n  per-layer (8 experts x 2304x1152, %.1f MB):\n", bytes / 1e6);
+        printf("    CPU  %7.3f ms  %6.2f GB/s\n", cms, bytes / (cms * 1e6));
+        printf("    GPU  %7.3f ms  %6.2f GB/s   %.2fx   rel=%.1e %s\n",
+               gms, bytes / (gms * 1e6), cms / gms, worst / sc, (worst / sc) < 5e-5 ? "OK" : "MISMATCH");
+        printf("    -> a 24-layer token's Q2_0 experts: CPU %.1f ms vs GPU %.1f ms\n",
+               24 * cms, 24 * gms);
         cudaFree(dW); cudaFree(dx); cudaFree(dy);
     }
 
