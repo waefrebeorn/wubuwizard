@@ -501,6 +501,10 @@ long g_q14_calls, g_q14_ntsum;
 double g_q14_macs;
 double g_q14_sec;
 double g_q14_map_sec;
+/* wall time between impl entry and the ty==14 branch: what the call costs before its kernel starts */
+double g_q14_pre;
+long g_head_calls;
+double g_head_sec;
 long g_q14_nested;
 long g_q14_q8;
 /* per-call cost bisection for in2_matvec_nt: read vs kernel vs residual */
@@ -1282,6 +1286,10 @@ static void in2_ph_dump(void)
                 g_q14_calls, g_q14_calls ? (double) g_q14_ntsum / (double) g_q14_calls : 0.0,
                 g_q14_macs / 1e9, g_q14_sec, g_q14_sec > 0.0 ? g_q14_macs / g_q14_sec / 1e9 : 0.0,
                 g_q14_map_sec, g_q14_calls ? g_q14_map_sec / g_q14_calls * 1e6 : 0.0);
+        fprintf(stderr, "HEADCHUNK n_in=2304 n_out=8192: %ld calls, %.3f s total, %.2f ms/call, %.1f ms/token (8 gen tokens)\n",
+                g_head_calls, g_head_sec, g_head_calls ? g_head_sec / g_head_calls * 1e3 : 0.0, g_head_sec / 8.0 * 1e3);
+        fprintf(stderr, "Q14PRE pre-kernel %.3f s (%.1f us/call) -- impl entry to the ty==14 branch\n",
+                g_q14_pre, g_q14_calls ? g_q14_pre / g_q14_calls * 1e6 : 0.0);
         fprintf(stderr, "Q14Q8 int8 route taken %ld times\n", g_q14_q8);
         fprintf(stderr, "Q14NEST calls inside an omp region: %ld / %ld (%.1f%%)  -> those run the row loop SERIAL\n",
                 g_q14_nested, g_q14_calls, g_q14_calls ? 100.0 * (double) g_q14_nested / (double) g_q14_calls : 0.0);
@@ -2287,7 +2295,9 @@ int in2_matvec_quant(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off
     if (getenv("IN2_EXP_OFF") && t && t->info && strstr(t->info->name, "ffn_gate_up"))
         fprintf(stderr, "EXPOFF off=%lld n_out=%d n_in=%d\n", (long long) elem_off, n_out, n_in);
     const int rc = in2_matvec_quant_impl(ctx, t, elem_off, x, n_out, n_in, y);
-    in2_cs_add2(1, t, n_in, n_out, in2_now() - _q0);
+    const double _q1 = in2_now();
+    if (n_in == 2304 && n_out == 8192) { g_head_calls++; g_head_sec += _q1 - _q0; }
+    in2_cs_add2(1, t, n_in, n_out, _q1 - _q0);
     return rc;
 }
 
@@ -2314,6 +2324,10 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                   const float *X, int nt, int n_in, int n_out, float *Y)
 {
     IN2_PH_SCOPE(_ph4, 4);
+    /* Entry stamp for the ty==14 branch: everything between here and the branch (type trials, GPU lanes, NaN
+     * guards) is real cost that the branch timer cannot see, and the q phase's wall time exceeded its kernel's by
+     * 2x with no explanation. */
+    const double _impl0 = in2_now();
     if (getenv("IN2_TYSEEN") && t && t->info) {
         static int seen[256];
         int ty = (int)t->info->ggml_type;
@@ -2605,6 +2619,7 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
         }
     }
     if (ty == 14 && (n_in % 256) == 0 && n_out > 0 && getenv("IN2_NO_Q6KERN") == NULL) {
+        g_q14_pre += in2_now() - _impl0;
         const int64_t rb14 = gguf_raw_size(14, n_in);
         if (rb14 > 0) {
             /* The slab is the read-into fallback for a tensor the ctx cannot mmap. It used to be allocated
@@ -2938,6 +2953,9 @@ int in2_matvec_nt(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                          (long long)bad, (long long)first);
     }
     const double _dt = in2_now() - _t0;
+    /* LM head: the vocab matvec arrives in ~25 fixed row chunks per token. Timed here, at the wrapper, so the number
+     * covers the whole call rather than one lane inside it. */
+    if (n_in == 2304 && n_out == 8192) { g_head_calls++; g_head_sec += _dt; }
     in2_ent_sec[0] += _dt;
     in2_ent_calls[0]++;
     in2_shp_add(n_in, n_out, (t && t->info) ? t->info->ggml_type : -1, _dt);
@@ -3539,9 +3557,9 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
     g_q_calls++;
     if (getenv("IN2_Q_DUMP")) { static int said;
         if (!said) { said = 1;
-            fprintf(stderr, "Q_WQ ty=%d n_in=%d n_out=%d n_tok=%d il=%d\n",
+            fprintf(stderr, "Q_WQ ty=%d n_in=%d n_out=%d n_tok=%d il=%d thr=%d in_par=%d maxthr=%d\n",
                     L->wq.info ? (int) L->wq.info->ggml_type : -1,
-                    d, qdim, n_tok, il); } }
+                    d, qdim, n_tok, il, omp_get_thread_num(), omp_in_parallel(), omp_get_max_threads()); } }
     if (in2_matvec_nt(ctx, &L->wq, xn, n_tok, d, qdim, q) != WUBU_INKLING2_OK) {
         free(an); free(xn); free(qcl); free(q); return WUBU_INKLING2_ERR_IO;
     }
