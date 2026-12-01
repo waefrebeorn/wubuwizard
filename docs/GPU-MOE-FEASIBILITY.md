@@ -724,3 +724,36 @@ real defect found on the way (the swallowed `else` scale branch that produced Na
 What is left of the token is not MoE: at 275 ms/token with ~68 ms in MoE, the remaining ~207 ms sits in
 attention, KV and the dense projections -- which is where the next front is, and where none of this file's
 findings apply.
+
+## The dense projections: a 6.2x kernel win that the engine does not use
+
+`tools/proj_bench.c` measures the dense matvecs against their own floor, on the same activation and timer
+as every other bench in this file. Pinned, eight threads, layer 5:
+
+    wq    type 14 (Q6_K)  3072x2304   5.81 MB   4.56 ms   1.6 GMAC/s   1.3 GB/s   39.3x floor
+    wq    same, IN2_NT1_MT=1                     0.73 ms   9.7 GMAC/s   8.0 GB/s    6.3x floor
+    wk    type  8 (Q8_0)  1024x2304   2.51 MB   0.86 ms   2.7 GMAC/s   2.9 GB/s   17.2x floor
+    wo    type  8         2304x3072   7.52 MB   2.63 ms   2.7 GMAC/s   2.9 GB/s   17.5x floor
+    wgate type  8         3072x2304   7.52 MB   2.62 ms   2.7 GMAC/s   2.9 GB/s   17.4x floor
+    LM head type 23       201024x2304 246 MB    9.07 ms  51.1 GMAC/s  27.1 GB/s    1.8x floor
+
+Three things, in order of usefulness:
+
+1. **There is already a multi-threaded entry for the decode path and it is 6.2x faster** --
+   `in2_matvec_quant_mt`, reached by `if (nt == 1 && getenv("IN2_NT1_MT"))` at fwd.c:4051, with the comment
+   "Gated while it is measured". For `wq` it takes 39.3x above floor down to 6.3x. That is the single
+   largest measured win sitting unused in this engine.
+2. **The engine's `q` and `gate_wo` phases do not change when it is enabled** (0.348/0.321 s versus
+   0.349/0.325 s for eight tokens), so those phases are NOT calling `in2_matvec_quant_nt` at `nt == 1`.
+   Something else serves them. Finding which function they use is the next step, and it is a grep, not a
+   rewrite.
+3. The LM head is already good -- 27.1 GB/s, 1.8x above floor, and unaffected by the flag, so it is already
+   on the threaded path. That is what a well-served matvec looks like in this engine, and it is the model
+   the other three should match.
+
+The wall breakdown for eight tokens (`IN2_PHASE=1`), which is where the remaining work is:
+
+    q 0.349  gate_wo 0.321  mlp_moe 0.748  kv 0.138  attn 0.080  relsink 0.039  mix 0.007  (sum 1.687 s)
+
+`q` + `gate_wo` are 30 % of the token and are 6-40x above their floor; the MoE is 25 % and is already at its
+measured cost.
