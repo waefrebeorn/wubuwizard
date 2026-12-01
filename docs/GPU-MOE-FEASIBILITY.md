@@ -557,3 +557,20 @@ experts, or touch them during the CPU's routing step which already reads the rou
 end-to-end. Not worth carrying for the three formats it does not speak, and its ceiling is a third of
 `gate_up` because only 7 of 24 expert layers are IQ2_XXS. What would change the maths: all formats, the
 batched group call from the engine, and pre-faulted slabs -- in that order.
+
+### The pre-fault test: null, so the line is closed
+
+`MADV_WILLNEED` on the exact slab range before each card call (switchable with `IN2_MOE_GPU_PREFAULT=0`):
+
+    prefault on   3.08 / 3.54 / 3.56 tok/s   gu 1.374 / 1.419 / 1.405
+    prefault off  3.55 / 3.51       tok/s   gu 1.402 / 1.424
+
+No effect. Page faults were the last of the four hypotheses (call structure, staging duplication, timer
+boundary, page-in) and it is also null. The residual ~150 ms over 190 calls -- roughly 0.8 ms a call
+against 73 us measured in isolation -- stays unexplained, and it is 5-12 % of the token: small enough that
+finding it would not change the verdict.
+
+**Closed.** The lane is correct (1.3e-07), 90x per warm call, and neutral end to end on this model, with
+a ceiling of a third of gate_up and no possibility of residency (7.25 GB of experts, 7.6 GiB of VRAM). It
+stays in the tree off by default, with its gate tool and its four ruled-out hypotheses recorded. Reopening
+it needs a reason bigger than 5 %: all six formats, or a model whose expert bank fits.

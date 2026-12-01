@@ -510,6 +510,22 @@ static int in2_moe_gpu_gate_up(gguf_ctx *ctx, wubu_in2_tensor_t *t, int64_t elem
     if (rb <= 0 || !base) return -1;
     const int64_t ex = elem_off / ((int64_t)n_out * d);
     const unsigned char *w = base + ex * (int64_t)n_out * rb;
+    /* Ask for the slab's pages before handing the pointer to the card. Without this the hot loop pays cold
+     * mmap faults per expert (~0.8 ms a call, measured) which erases the lane's 73 us advantage; the probe
+     * never saw them because the CPU matvec had already touched the same pages. IN2_MOE_GPU_PREFAULT=0
+     * turns it off so the two are comparable. */
+    {
+        const char *pf = getenv("IN2_MOE_GPU_PREFAULT");
+        if (!pf || atoi(pf) != 0) {
+            long pg = sysconf(_SC_PAGESIZE);
+            if (pg > 0) {
+                const unsigned long long wb_pf = (unsigned long long)((int64_t)n_out * rb);
+                const unsigned char *a = (const unsigned char *)((uintptr_t)w & ~(uintptr_t)(pg - 1));
+                const unsigned char *b = w + wb_pf;
+                madvise((void *)a, (size_t)(b - a), MADV_WILLNEED);
+            }
+        }
+    }
     const long long ident = 0x4000 + (long long)((uintptr_t)t & 0xffff) * 256 + ex;
     return wubu_cuda_resident_iq2_matvec(ident, w, (unsigned long long)((int64_t)n_out * rb), X, d, G, n_out);
 }
