@@ -1743,6 +1743,7 @@ IQ_AVX2 static float dot1_nvfp4(const uint8_t *row, int nb, const block_q8_0 *y)
 }
 
 /* ---- the rows wrappers: one ggml dot per (row, token) */
+/* IQ types keep the block_q8_K activation and the QK_K block count. */
 #define DEFINE_NEW_ROWS_8K(NAME)                                                                  \
 IQ_AVX2 static void rows_##NAME(int nt, const uint8_t *w, size_t row_bytes, int n,                 \
                                 const void *const *act, float *const *out, int r0, int r1)         \
@@ -1754,7 +1755,7 @@ IQ_AVX2 static void rows_##NAME(int nt, const uint8_t *w, size_t row_bytes, int 
             out[t][r] = dot1_##NAME(row, nb, (const block_q8_K *) act[t]);                          \
     }                                                                                             \
 }
-
+/* Q8_0-family types (q8_0, q2_0, nvfp4). */
 #define DEFINE_NEW_ROWS_80(NAME, QK)                                                              \
 IQ_AVX2 static void rows_##NAME(int nt, const uint8_t *w, size_t row_bytes, int n,                 \
                                 const void *const *act, float *const *out, int r0, int r1)         \

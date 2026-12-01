@@ -382,7 +382,12 @@ static int in2_rows_parallel(int ty, const void *w, size_t rb, int n,
 {
     const int NT = wubu_in2_threads();
     if (getenv("IN2_NO_ROWPOOL")) return 0;   /* kill switch for the A/B */
-    if (NT < 2 || n_out < 256) return 0;
+    if (NT < 2) return 0;
+    /* How small a call is worth a fork/join. Every ty8 projection in the q/kv phases is 1024-3072 rows, and an
+     * 8-way split of 1024 rows leaves 128 rows = 311 KB per thread, which a fork/join can easily eat. IN2_ROWMIN
+     * lets the threshold be measured instead of guessed (default = the old 256). */
+    { const char *rm = getenv("IN2_ROWMIN"); const int rmin = rm ? atoi(rm) : 256;
+      if (n_out < rmin) return 0; }
     in2_rows_job jobs[8];
     int chunk = (n_out + NT - 1) / NT;
     for (int i = 0; i < NT; ++i) {
@@ -2524,24 +2529,44 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                      * because the row loop, once parallelised, is already 7.4 tok/s. */
                     if (getenv("IN2_NO_ROWS8") == NULL && (n_in % 32) == 0) {
                         const int nab = (int) (n_in / 32);
+                        /* IN2_R8: where the 60 us that is NOT the kernel goes. At 1 thread this call is 295 us and
+                         * at 8 threads 97 us -- 3.0x, not 8x -- so something around the kernel is serial. Time the
+                         * allocation, the activation quantise and the parallel region separately. */
+                        const double _t0 = getenv("IN2_R8") ? in2_now() : 0.0;
                         in2_q8_0_blk *aq = (in2_q8_0_blk *) malloc((size_t) nab * sizeof(in2_q8_0_blk));
                         if (aq) {
+                            const double _t1 = getenv("IN2_R8") ? in2_now() : 0.0;
                             const int nth = omp_in_parallel() ? 1 : wubu_in2_threads();
                             for (int i = 0; i < nt; ++i) {
                                 in2_q8_0_quantise(X + (size_t) i * n_in, nab, aq);
+                                if (getenv("IN2_R8")) { static double tq; static long nq;
+                                    tq += in2_now() - _t1; ++nq;
+                                    if (nq % 4000 == 0) fprintf(stderr, "R8quant %ld calls %.1f us/call\n", nq, tq * 1e6 / (double) nq); }
                                 const void *ap[1]; float *op[1];
                                 ap[0] = aq; op[0] = Y + (size_t) i * n_out;
                                 /* wubu_iq_rows has no internal threading -- it fills rows [r0,r1). Called once for
                                  * the whole tensor it is single-threaded, which is why the first version of this
                                  * block measured 4.92 tok/s against 7.34 for the parallel f32 loop. Split the ROW
                                  * RANGE across the pool instead and it gets both: the maddubs kernel and 8 threads. */
-                                #pragma omp parallel for schedule(static) if(nth > 1)
-                                for (int c = 0; c < nth; ++c) {
-                                    const int r0 = (int) ((long long) n_out * c / nth);
-                                    const int r1 = (int) ((long long) n_out * (c + 1) / nth);
+                                const double _t2 = getenv("IN2_R8") ? in2_now() : 0.0;
+                                /* Chunk count: the bench does this same 1024-row call in 53 us where the engine takes
+                                 * 80, and the bench's difference is scheduling. Equal static chunks put every slow
+                                 * row on one thread and make the region wait for it. IN2_R8CH splits finer and
+                                 * dynamically; both are tested rather than assumed. */
+                                const int nch = getenv("IN2_R8CH") ? (nth * atoi(getenv("IN2_R8CH"))) : nth;
+                                #pragma omp parallel for schedule(dynamic,1) if(nth > 1)
+                                for (int c = 0; c < nch; ++c) {
+                                    const int r0 = (int) ((long long) n_out * c / nch);
+                                    const int r1 = (int) ((long long) n_out * (c + 1) / nch);
                                     if (r1 > r0)
                                         wubu_iq_rows(8, (const void *) src, (size_t) rb8, (int) n_in, ap, 1, op, r0, r1);
                                 }
+                                if (getenv("IN2_R8")) { const double _t3 = in2_now();
+                                    static double tk, tt, tm; static long nk;
+                                    tk += _t3 - _t2; tt += _t3 - _t0; tm += _t1 - _t0; ++nk;
+                                    if (nk % 4000 == 0)
+                                        fprintf(stderr, "R8 n=%ld mall=%.1f quant=%.1f region=%.1f total=%.1f us/call (n_out=%d nth=%d)\n",
+                                                nk, tm * 1e6 / nk, 0.0, tk * 1e6 / nk, tt * 1e6 / nk, n_out, nth); }
                             }
                             free(aq); free(slab8);
                             return WUBU_INKLING2_OK;

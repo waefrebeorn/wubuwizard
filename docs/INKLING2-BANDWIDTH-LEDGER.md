@@ -859,3 +859,39 @@ Progression, interleaved pairs on one binary, oracle green at each step:
     5.77  ty40 + ty42 (nvfp4, q2_0)
     7.37  ty8 dense row loop parallelised + QA8 default
     7.46  rows_q8_0 over split row ranges
+
+## The dense call is at the cold-DRAM ceiling, and four attempts to beat it failed (2026-12-01, later still)
+
+Steady state first, because the 16-token numbers in this ledger understate everything: the 3-token prefill is charged
+to the first token, so throughput rises with run length. 8.46 tok/s at 64 tokens against 7.4 at 16.
+
+**The kernel, measured in isolation** (new `tools/rows_bench.c` -- C, no model, no engine):
+
+    rows_q8_0 1024 rows x 2304, 8 threads   hot(L3)  36.6 us   68.6 GB/s
+                                            cold    194.9 us   12.9 GB/s
+    rows_q8_0 3072 rows x 2304, 8 threads   hot      96.5 us   78.0 GB/s
+                                            cold    217.1 us   34.6 GB/s
+
+The engine's ty8 call of the same shape costs 80 us of region (31 GB/s) for 1024 rows. That is *inside* the cold band,
+so the "1.9x gap against head_bench" I reported an hour ago was hot-bench against cold-engine -- the same trap as the
+original moe_bench numbers, caught this time before it went into a commit. Corrected here: there is no 2x sitting in
+the dense call, only the ~30 GB/s that 2.5 MB of cold DRAM spread over 8 threads actually delivers.
+
+**Four things tried against it, all refuted:**
+
+1. *Row-head prefetch* (3 prefetches per row, distance 2): cold 1024 rows 194.9/202.8/190.5 us with, 161.9/190.5/202.7
+   without -- no gain, slightly negative. Reverted; the macro pair is back to its original form.
+2. *Dynamic scheduling* with 1/2/4/8 chunks per thread: 8.49/8.41/8.48/8.46 tok/s. Nothing.
+3. *Fork/join threshold* (`IN2_ROWMIN`, 64 -> 4096 rows before the pool engages): 8.39/8.46/8.44/8.38/8.42. Flat, so
+   the per-call fork/join is not what makes the 1024-row call cost 98 us.
+4. *The GPU lanes* (`IN2_MOE_GPU`, `IN2_GPU_DENSE`, `IN2_GPU_Q`, `IN2_GPU_NT`, `IN2_GPU_F16`): 6.78/7.16/7.41/7.47/7.43
+   against 7.46 baseline. The trace explains why: `F16STAT entry=6819 no_env_or_offset=6820` -- every GPU path keys off
+   an f16 copy of the tensor, and this model has none. The 8 GB card cannot hold 7.9 GB of weights plus KV anyway.
+
+Also measured, on the way: `in2_q8_0_quantise` for 2304 floats is 3.6 us standalone (1.57 ns/float) where the in-engine
+timer read 17.6 us -- the instrument, not the quantiser, is the slow thing at that granularity. The quantiser is 0.6 %
+of a token; not worth vectorising yet.
+
+Two new C benches are in `tools/`: `rows_bench.c` (kernel rate at an exact shape, hot and cold, with a single-thread
+control) and `act_quant_bench.c` (a quantiser in isolation). Both exist because the Python harness round trip was
+slower than the measurement being taken.
