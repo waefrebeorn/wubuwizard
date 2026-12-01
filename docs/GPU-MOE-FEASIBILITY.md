@@ -138,6 +138,36 @@ So the sequence changes: **parameterise before measuring.**
 Do not reorder these. Step 2 is the one that can still kill the idea, and it costs a harness
 instead of a rewrite.
 
+## Measured: a naive port loses to the CPU
+
+`tools/spike_q2_0_gpu.cu` implements the biggest missing format (Q2_0) and gates it against
+`dot_row_q2_0`. Parity holds on all four shapes tested, including a trailing partial block:
+
+```
+rows=64  n_in=2304 nb=36 worst_abs=7.451e-09 rel=1.656e-07 OK
+rows=128 n_in=1152 nb=18 worst_abs=4.191e-09 rel=1.088e-07 OK
+rows=1   n_in=64   nb=1  worst_abs=5.821e-10 rel=8.332e-07 OK
+rows=33  n_in=2368 nb=37 worst_abs=4.657e-09 rel=1.388e-07 OK
+```
+
+Then the throughput, 128 rows x 2304 in, 200 reps:
+
+| | time | rate |
+|---|---|---|
+| CPU `dot_row_q2_0` (AVX2) | 0.027 ms | 3.10 GB/s |
+| GPU naive kernel | 0.183 ms | 0.45 GB/s (**0.15x**) |
+
+The naive kernel is **6.6x slower** than the CPU. It launches one thread per output row — 128
+threads, four warps, no vectorised unpack, no shared activations — while the CPU path does eight
+floats per AVX2 instruction on ~89 KB that stays in L2. This is the useful result of the spike: it
+shows the format is implementable and gateable in an afternoon, and that the GPU does not win by
+existing. A winning kernel needs Q8_K activations, a tiled reduction and many blocks, i.e. the same
+design work the IQ2 kernels got.
+
+The micro-test is also ~3500x smaller than a real token's MoE work (192 expert matrices per token
+vs 128 rows here), so it does not measure the real regime — it only sets the floor that a real
+kernel must clear.
+
 ## Risks that remain unmeasured
 
 - VRAM headroom: ~1.2 GiB must hold KV + activations **and** the display's own allocation
