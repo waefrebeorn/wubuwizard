@@ -6,11 +6,22 @@
 #include <stdio.h>
 #include <string.h>
 #include <math.h>
-#include <windows.h>
+#include "win_compat.h"   /* real windows.h on Windows; the SKIP branch elsewhere needs nothing */
 #include "wubu_expf.h"   /* same implementation the CPU attention uses */
 
 typedef int (*fn_t)(const float *, float *, int);
 
+#if !defined(_WIN32)
+/* Windows-only by nature: this gate loads a kernel DLL through LoadLibraryA/GetProcAddress, and dlopen would be a
+ * different gate against a different build. It reports SKIP and exits 77 -- a distinct outcome from PASS, because a
+ * gate that silently passes where it cannot run is not a gate. */
+#include <stdio.h>
+int main(void)
+{
+    printf("%s: SKIP (Windows-only: LoadLibraryA/GetProcAddress)\n", "test_eg128_expf");
+    return 77;
+}
+#else
 int main(int argc, char **argv)
 {
     HMODULE h = LoadLibraryA(argc > 1 ? argv[1] : "wubu_cuda.dll");
@@ -53,3 +64,5 @@ int main(int argc, char **argv)
     printf("EG-128 note: this is a measurement, not a pass/fail gate\n");
     return 0;
 }
+
+#endif /* _WIN32 */

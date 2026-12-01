@@ -212,3 +212,4 @@ wubu_qwen35_probe
 gen_fast
 f16_oracle_test
 in2_logits
+/bench_f16_converters

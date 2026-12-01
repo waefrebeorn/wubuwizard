@@ -10,7 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#include <windows.h>
+#include "win_compat.h"   /* QPC on Windows, CLOCK_MONOTONIC elsewhere */
 
 #include "gguf_reader.h"
 #include "wubu_vecdot_iq.h"
@@ -103,6 +103,16 @@ static void cpu_rope(float *q, float *k, float pos, float theta_scale)
     }
 }
 
+#if !defined(_WIN32)
+/* Also a DLL-loading gate (LoadLibraryA): Windows-only by nature, so it SKIPs (77) rather than passing where it
+ * cannot run. See the matching guards in eg115/122/123/126/127/128. */
+#include <stdio.h>
+int main(void)
+{
+    printf("%s: SKIP (Windows-only: LoadLibraryA/GetProcAddress)\n", "test_eg124_attn_half");
+    return 77;
+}
+#else
 int main(int argc, char **argv)
 {
     HMODULE h = LoadLibraryA(argc > 1 ? argv[1] : "wubu_cuda.dll");
@@ -228,3 +238,5 @@ int main(int argc, char **argv)
     printf("test_eg124_attn_half: PASS\n");
     return 0;
 }
+
+#endif /* _WIN32 */

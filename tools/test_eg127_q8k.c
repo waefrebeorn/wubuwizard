@@ -8,7 +8,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <windows.h>
+#include "win_compat.h"   /* real windows.h on Windows; the SKIP branch elsewhere needs nothing */
 
 typedef int (*fn_t)(const float *, void *, int);
 extern void quantize_row_q8_K(const float *x, void *y, long long k);
@@ -20,6 +20,17 @@ static float rnd(void)
     return ((float)((s >> 16) & 0x7FFF) / 16384.0f) - 1.0f;
 }
 
+#if !defined(_WIN32)
+/* Windows-only by nature: this gate loads a kernel DLL through LoadLibraryA/GetProcAddress, and dlopen would be a
+ * different gate against a different build. It reports SKIP and exits 77 -- a distinct outcome from PASS, because a
+ * gate that silently passes where it cannot run is not a gate. */
+#include <stdio.h>
+int main(void)
+{
+    printf("%s: SKIP (Windows-only: LoadLibraryA/GetProcAddress)\n", "test_eg127_q8k");
+    return 77;
+}
+#else
 int main(int argc, char **argv)
 {
     HMODULE h = LoadLibraryA(argc > 1 ? argv[1] : "wubu_cuda.dll");
@@ -74,3 +85,5 @@ int main(int argc, char **argv)
     printf("EG-127 %s\n", ok ? "PASS" : "FAIL");
     return ok ? 0 : 1;
 }
+
+#endif /* _WIN32 */

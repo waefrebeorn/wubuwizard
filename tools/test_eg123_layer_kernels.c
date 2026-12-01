@@ -9,7 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#include <windows.h>
+#include "win_compat.h"   /* QPC on Windows, CLOCK_MONOTONIC elsewhere */
 
 static int failures = 0;
 #define CHECK(c) do { if (!(c)) { \
@@ -58,6 +58,17 @@ static void cpu_rope(float *q, int d_head, int q_stride, int n_rot, float pos,
     }
 }
 
+#if !defined(_WIN32)
+/* Windows-only by nature: this gate loads a kernel DLL through LoadLibraryA/GetProcAddress, and dlopen would be a
+ * different gate against a different build. It reports SKIP and exits 77 -- a distinct outcome from PASS, because a
+ * gate that silently passes where it cannot run is not a gate. */
+#include <stdio.h>
+int main(void)
+{
+    printf("%s: SKIP (Windows-only: LoadLibraryA/GetProcAddress)\n", "test_eg123_layer_kernels");
+    return 77;
+}
+#else
 int main(int argc, char **argv)
 {
     HMODULE h = LoadLibraryA(argc > 1 ? argv[1] : "wubu_cuda.dll");
@@ -235,3 +246,5 @@ int main(int argc, char **argv)
     printf("test_eg123_layer_kernels: PASS\n");
     return 0;
 }
+
+#endif /* _WIN32 */

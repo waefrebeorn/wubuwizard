@@ -243,6 +243,20 @@ static int check2(gguf_ctx *ctx, int il, const char *family, int64_t d0, int64_t
     return 1;
 }
 
+/* One family, two names in the wild: the original `loop_k_gain` and the shipped `loop_k_ctrl_gain`.
+ * The loader (wubu_inkling2_load.c) already tries both; this checker only knew one, so a perfectly
+ * valid model reported 36 "missing" tensors and the EG-118 gate went red once it was pointed at a
+ * real GGUF instead of skipping on a hardcoded Windows path. */
+static void check2_either(gguf_ctx *ctx, int il, const char *a, const char *b,
+                          int64_t d0, int64_t d1, int *problems, int *shown)
+{
+    const int p0 = *problems, s0 = *shown;
+    if (check2(ctx, il, a, d0, d1, problems, shown)) return;
+    *problems = p0;   /* discard the first attempt: only report if BOTH names are absent */
+    *shown = s0;
+    check2(ctx, il, b, d0, d1, problems, shown);
+}
+
 static int check3(gguf_ctx *ctx, int il, const char *family,
                   int64_t d0, int64_t d1, int64_t d2, int *problems, int *shown)
 {
@@ -295,9 +309,12 @@ int wubu_inkling2_validate(gguf_ctx *ctx, const wubu_inkling2_cfg_t *cfg)
 
         /* Loop gates exist only on the looped core. */
         if (il >= cfg->loop_core_start && il < cfg->loop_core_end) {
-            check2(ctx, il, "loop_k_gain.weight", cfg->loop_gate_rank, D, &problems, &shown);
-            check2(ctx, il, "loop_k_forget.weight", cfg->loop_gate_rank, D, &problems, &shown);
-            check2(ctx, il, "loop_k_down.weight", 2 * D, cfg->loop_gate_rank, &problems, &shown);
+            check2_either(ctx, il, "loop_k_gain.weight", "loop_k_ctrl_gain.weight",
+                          cfg->loop_gate_rank, D, &problems, &shown);
+            check2_either(ctx, il, "loop_k_forget.weight", "loop_k_ctrl_forget.weight",
+                          cfg->loop_gate_rank, D, &problems, &shown);
+            check2_either(ctx, il, "loop_k_down.weight", "loop_k_ctrl_down.weight",
+                          2 * D, cfg->loop_gate_rank, &problems, &shown);
         }
     }
 

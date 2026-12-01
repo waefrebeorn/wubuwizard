@@ -35,7 +35,7 @@ int main(int argc, char **argv)
     const char *path = argc > 1 ? argv[1]
         : "C:/Users/eman5/models/gemma-12b/gemma-4-12b-it-UD-IQ2_M.gguf";
     gguf_ctx *ctx = gguf_open(path);
-    if (!ctx) { printf("test_eg121: SKIP (no %s)\n", path); return 0; }
+    if (!ctx) { printf("test_eg121: SKIP (no %s)\n", path); return 77; }   /* 77 = skipped, not passed */
     if (!ctx->data_blob && !gguf_buffer_data(ctx)) { fprintf(stderr, "cannot map blob\n"); return 1; }
 
     const gguf_tensor_info *pick = NULL;

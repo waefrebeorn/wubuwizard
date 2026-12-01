@@ -1041,6 +1041,48 @@ bench_f16_converters: tools/bench_f16_converters.c include/wubu_f16_bits.h
 test_eg44_indexer: tools/test_eg44_indexer.c src/wubu_sparse_indexer.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
+# --- EG gates that existed as sources but had no build rule (found by a 135-gate sweep: 17 could not be built
+# at all). A gate that cannot be built is not a gate, whatever its evidence row says. Deps follow the pattern of
+# the EG-111/113/114 rules: the kernel module, the reader that supplies tensors, and the generic quantiser.
+test_eg115_cuda_matvec: tools/test_eg115_cuda_matvec.c src/wubu_vecdot_iq.c src/wubu_vecdot_q3_k.c src/wubu_vecdot_q4_0.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/wubu_dequant_fp4.c
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+test_eg116_iq4xs: tools/test_eg116_iq4xs.c src/wubu_vecdot_iq4xs.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/wubu_dequant_fp4.c
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+test_eg117_iq2xs: tools/test_eg117_iq2xs.c src/wubu_vecdot_iq2xs.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/wubu_dequant_fp4.c
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+test_eg118_inkling_meta: tools/test_eg118_inkling_meta.c src/wubu_inkling2_meta.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/wubu_dequant_fp4.c
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+test_eg119_fp4_upstream: tools/test_eg119_fp4_upstream.c src/wubu_dequant_fp4.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+test_eg120_iq3_xxs: tools/test_eg120_iq3_xxs.c src/wubu_vecdot_iq3_xxs.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/wubu_dequant_fp4.c
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+test_eg121_iq4_xs: tools/test_eg121_iq4_xs.c src/wubu_vecdot_iq4_xs.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/wubu_dequant_fp4.c
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+test_eg122_cuda_iq_new: tools/test_eg122_cuda_iq_new.c src/wubu_vecdot_iq3_xxs.c src/wubu_vecdot_iq4_xs.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/wubu_dequant_fp4.c
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+test_eg123_layer_kernels: tools/test_eg123_layer_kernels.c
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+test_eg124_attn_half: tools/test_eg124_attn_half.c src/wubu_vecdot_iq.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/wubu_dequant_fp4.c
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+test_eg126_attn_dev: tools/test_eg126_attn_dev.c
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+test_eg127_q8k: tools/test_eg127_q8k.c
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
+test_eg128_expf: tools/test_eg128_expf.c
+	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
+
 # EG-45a: low-rank key approximation.
 test_eg45_lowrank: tools/test_eg45_lowrank.c src/wubu_lowrank_kv.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
@@ -1350,13 +1392,13 @@ test_eg108_kv_connector: tools/test_eg108_kv_connector.c src/wubu_kv_connector.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-109: table-free E4M3 arithmetic decode gate.
-test_eg114_q3_k: tools/test_eg114_q3_k.c src/wubu_vecdot_q3_k.c src/gguf_reader.c src/quantized_dot_generic.c
+test_eg114_q3_k: tools/test_eg114_q3_k.c src/wubu_vecdot_q3_k.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/wubu_dequant_fp4.c
 	$(CC) $(CFLAGS) -o $@ $^ -lm
 
-test_eg113_q4_0: tools/test_eg113_q4_0.c src/wubu_vecdot_q4_0.c src/gguf_reader.c src/quantized_dot_generic.c
+test_eg113_q4_0: tools/test_eg113_q4_0.c src/wubu_vecdot_q4_0.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/wubu_dequant_fp4.c
 	$(CC) $(CFLAGS) -o $@ $^ -lm
 
-test_eg111_iq_fused: tools/test_eg111_iq_fused.c src/wubu_vecdot_iq.c src/gguf_reader.c src/quantized_dot_generic.c
+test_eg111_iq_fused: tools/test_eg111_iq_fused.c src/wubu_vecdot_iq.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/wubu_dequant_fp4.c
 	$(CC) $(CFLAGS) -o $@ $^ -lm
 
 test_eg110_residency: tools/test_eg110_residency.c src/wubu_residency.c

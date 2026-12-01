@@ -15,10 +15,11 @@ static int failures = 0;
 int main(int argc, char **argv)
 {
     const char *path = argc > 1 ? argv[1] : getenv("INKLING_GGUF");
-    if (!path) path = "C:/Users/eman5/models/inkling-2-mini/Inkling-2-Mini-UD-IQ2_XXS.gguf";
+    /* local model first, then the path this gate was written against, then the env var's absence is a SKIP (77) */
+    if (!path) path = "/home/wubu/models/inkling-2-mini/Inkling-2-Mini-UD-IQ2_XXS.gguf";
 
     FILE *probe = fopen(path, "rb");
-    if (!probe) { printf("test_eg118: SKIP (no %s)\n", path); return 0; }
+    if (!probe) { printf("test_eg118: SKIP (no %s)\n", path); return 77; }   /* 77 = skipped, not passed */
     fclose(probe);
 
     gguf_ctx *ctx = gguf_open(path);

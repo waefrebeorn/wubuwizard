@@ -9,7 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
-#include <windows.h>
+#include "win_compat.h"   /* QPC on Windows, CLOCK_MONOTONIC elsewhere */
 #include <time.h>
 
 #include "gguf_reader.h"
@@ -97,6 +97,17 @@ static void fill_block(int type, uint8_t *b)
     }
 }
 
+#if !defined(_WIN32)
+/* This gate loads a CUDA DLL through LoadLibrary/GetFileAttributes: there is no honest POSIX equivalent that tests
+ * the same thing (dlopen would be a different gate). Rather than pretend, it reports SKIP and exits 77, which is a
+ * distinct outcome from PASS -- a gate that silently passes on a platform that cannot run it is not a gate. */
+#include <stdio.h>
+int main(void)
+{
+    printf("%s: SKIP (Windows-only: DLL loading via LoadLibrary)\n", "test_eg115_cuda_matvec");
+    return 77;
+}
+#else
 int main(int argc, char **argv)
 {
     const char *dll = argc > 1 ? argv[1] : "wubu_cuda.dll";
@@ -352,3 +363,5 @@ int main(int argc, char **argv)
     printf("test_eg115_cuda_matvec: PASS\n");
     return 0;
 }
+
+#endif /* _WIN32 */

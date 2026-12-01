@@ -30,7 +30,7 @@ int main(int argc, char **argv)
         : "C:/Users/eman5/models/gemma-12b/gemma-4-12b-it-UD-IQ2_M.gguf";
 
     gguf_ctx *ctx = gguf_open(path);
-    if (!ctx) { printf("test_eg120: SKIP (no %s)\n", path); return 0; }
+    if (!ctx) { printf("test_eg120: SKIP (no %s)\n", path); return 77; }   /* 77 = skipped, not passed */
     if (!ctx->data_blob && !gguf_buffer_data(ctx)) {
         fprintf(stderr, "test_eg120: cannot map data blob\n");
         return 1;

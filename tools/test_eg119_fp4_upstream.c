@@ -85,7 +85,7 @@ int main(int argc, char **argv)
     const char *path = argc > 1 ? argv[1] : getenv("INKLING_GGUF");
     if (!path) path = "C:/Users/eman5/models/inkling-2-mini/Inkling-2-Mini-UD-IQ2_XXS.gguf";
     gguf_ctx *ctx = gguf_open(path);
-    if (!ctx) { printf("test_eg119: SKIP file check (no %s)\n", path); }
+    if (!ctx) { printf("test_eg119: SKIP file check (no %s)\n", path); return 77; }   /* 77 = skipped, not passed */
     else {
         if (!ctx->data_blob && !gguf_buffer_data(ctx)) {
             fprintf(stderr, "EG-119 could not map the data blob\n");
