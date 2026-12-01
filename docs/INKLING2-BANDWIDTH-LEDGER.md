@@ -1820,3 +1820,27 @@ the timed-out runs were on battery at 1.2 GHz. They are not comparable, and this
 window (the first was 32 vs 64 tokens). Rule: before quoting or doubting a throughput figure, read the governor.
 
 No sudo was used to change the power state: the box is shared and unplugging is someone else's decision.
+
+### Step 3b: a batch may span streams, token by token (2026-12-02)
+
+`in2_conv_stream()` gained a per-token stream hook:
+
+    static const int *g_conv_ids;                 /* NULL for every caller today */
+    void in2_conv_set_ids(const int *ids);
+
+When ids are set, the batch cannot use the fused batch conv -- the 4-tap history is per stream, so tokens from different
+streams must read different history rows. The function then walks the batch with the single-token path, setting
+`kvc->conv_stream` per token and restoring it afterwards. That is deliberately the slow path: correctness first, and the
+batching win lives in the dense and MoE blocks, which stay batched regardless.
+
+Correctness is verified where it can be, on the powersave box:
+
+    GATE PASS: 15/15 oracle tokens identical (3 prompt + 12 generated)
+
+That is worth noting on its own: the gate runs 15 tokens and completes comfortably even at 1.18 GHz, so the *correctness*
+half of this work is not blocked by the power state -- only the throughput comparisons are.
+
+Remaining for a real two-stream run: allocate a second `in2_kv_t` with `IN2_KV_STREAMS=2`, attach it with a non-overlapping
+base, build a `pos[]` + `ids[]` pair for one batched step, and compare each stream's row against running that stream alone.
+The pieces that previously made this impossible -- per-stream conv history, stream-aware offsets, per-token selection, and a
+base-bounded attention window -- are now all in the tree.

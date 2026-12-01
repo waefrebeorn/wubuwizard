@@ -779,10 +779,26 @@ int in2_probe_rows(int pos, float *out, int stride, int *out_dim)
 
 int g_kv_window = 0;   /* ring size of the K/V cache, 0 = linear slots */
 
+/* Per-token stream ids for a batch that spans sequences. NULL (every caller today) keeps the batch conv. When it is set,
+ * the tokens cannot share one convolution: the 4-tap history is per stream, so the batch is walked token by token on the
+ * single-token path, which reads that stream's three rows and appends to it. Correctness first -- the batching win lives
+ * in the dense and MoE blocks, which stay batched either way. */
+static const int *g_conv_ids;
+void in2_conv_set_ids(const int *ids) { g_conv_ids = ids; }
+
 static void in2_conv_stream(in2_kv_t *kvc, int vvis, int which, const float *x, int n_tok,
                             int ch, const float *w, int k, float *out)
 {
     if (!kvc) { in2_shortconv(x, n_tok, ch, w, k, out); return; }
+    if (g_conv_ids && n_tok > 1) {
+        const int keep = kvc->conv_stream;
+        for (int t = 0; t < n_tok; ++t) {
+            kvc->conv_stream = g_conv_ids[t];
+            in2_conv_stream(kvc, vvis, which, x + (size_t)t * ch, 1, ch, w, k, out + (size_t)t * ch);
+        }
+        kvc->conv_stream = keep;
+        return;
+    }
     if (n_tok == 1) {
         const float *hist = which ? in2_kv_hist_v(kvc, vvis, 3) : in2_kv_hist_k(kvc, vvis, 3);
         in2_kv_conv_row(hist, x, ch, w, k, out);
