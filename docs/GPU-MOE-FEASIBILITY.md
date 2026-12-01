@@ -1032,3 +1032,26 @@ Which leaves one lever, and it is the kernel. Per call the q projection moves 7.
 128-bit SSE and accumulates in double. An AVX2 form of that block is the only thing that can move every one of
 the 415 ty14 calls, and the threading story is already understood: 2.44x of a possible 8, limited by per-call
 size, not by scheduling.
+
+## The Q6_K block dot: keep the sum in the vector lanes
+
+`in2_q6k_dot16` stored each 16-element partial product to a stack array and added its eight lanes **in double,
+one at a time**, and the block called it eight times per 256-element block. So a single row paid 72 stores and
+576 scalar double additions that existed only to reduce a vector.
+
+The fix is not exotic: accumulate into `__m256` lanes with a helper and reduce once per block (`_mm_hadd_ps`
+twice at the end). Same terms, different summation order -- which is exactly why the old path stays reachable as
+`IN2_Q6K_REF=1` and the oracle gate was the arbiter rather than my judgement of what "close enough" means.
+
+Three runs each, `gen_fast`, eight tokens:
+
+    fast (lanes)     3.88 / 3.86 / 3.86 tok/s    mm 0.155-0.158
+    ref  (double)    3.61 / 3.69 / 3.71 tok/s    mm 0.179-0.187
+
+**+5.4 % on the token, 13 % off `mm`**, and the oracle gate is **15/15 identical**, so the reassociation is
+invisible to the reference.
+
+What this does *not* do is make the kernel AVX2. The bit-unpacking of the 6-bit weights is still 128-bit
+(`_mm_*`) and still produces 16 values at a time; only the accumulation moved to 256-bit. A 32-element unpack
+that halves the unpack count is the next step on the same function, and it is now a contained job against a
+measured baseline (mm 0.156, token 3.87).
