@@ -1006,3 +1006,20 @@ consequences follow directly from the numbers already in this file:
 Next step is now specific and testable: find what splits the 52 calls (per head, per tensor, or per loop pass)
 and issue them as one batched matvec per layer, or hoist the team creation with `thread_pool_global()` so small
 calls stop paying for it. Both are measurable against 0.162 s and 3.66 tok/s.
+
+### Counted: the q projection is 40 matvec calls a token, 0.582 ms each
+
+The phase now counts its own calls instead of me assuming them:
+
+    QSPLIT norm=0.113 mm=0.186 clip=0.001 (gate=0.086 rms=0.001 rank=64)
+    QSPLIT calls=320 (0.582 ms/call)                     -> 40 calls per token
+
+So 23 ms of a token goes to forty Q6_K matvecs of about 0.58 ms each, and `PHASE_TYPE ty14 = 0.168 s / 415`
+shows the q calls are the large majority of all Q6_K traffic. Forty calls where the layer needs one projection
+means the caller is issuing per head, or per group, or per pass -- and at 0.58 ms a call the work is large
+enough that each one is worth threading, which is exactly the 2.44x already measured.
+
+Two candidates follow, and they are now separable by measurement rather than argument: **batch the 40 into one
+call per layer** (row-safe, amortises fork/join and per-call setup) or **make the kernel 4x faster** with AVX2
+(the block is 128-bit SSE with a double accumulator today). They are not exclusive, and the second one helps
+every call in `PHASE_TYPE ty14` -- 415 calls against the 320 that q accounts for.

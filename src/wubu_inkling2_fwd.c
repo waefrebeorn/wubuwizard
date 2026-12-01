@@ -445,6 +445,7 @@ double in2_phase[8];   /* mix, q, kv, rel/sink, attn, gate/wo, resconv, mlp+moe 
 static double g_q_norm, g_q_mm, g_q_clip;
 static double g_q_gate, g_q_rms;   /* inside the input-preparation block: the message gate vs the norm */
 static int g_q_rank;
+static long g_q_calls;   /* how many matvec calls the q phase actually issues -- counted, not assumed */
 static clock_t _tk;    /* file scope so the phase macro works in every layer body */
 
 /* High-resolution clock. clock() on Windows/MSYS resolves at ~15.6 ms, so every region shorter than that reads as
@@ -1258,6 +1259,8 @@ static void in2_ph_dump(void)
         fprintf(stderr, "   (sum %.3f s)\n", s8);
         fprintf(stderr, "QSPLIT norm=%.3f mm=%.3f clip=%.3f  (gate=%.3f rms=%.3f rank=%d)\n",
                 g_q_norm, g_q_mm, g_q_clip, g_q_gate, g_q_rms, g_q_rank);
+        fprintf(stderr, "QSPLIT calls=%ld  (%.3f ms/call)\n", g_q_calls,
+                g_q_calls ? g_q_mm * 1e3 / (double)g_q_calls : 0.0);
     }
     fprintf(stderr, "PHASE_EXPTYPE");
     for (int i = 0; i < 256; ++i) if (g_ph_exty[i] > 0.005 || g_ph_extyn[i] > 0) fprintf(stderr, " ty%d=%.3f/%ld", i, g_ph_exty[i], g_ph_extyn[i]);
@@ -3460,6 +3463,7 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
         free(an); free(xn); free(qcl); free(q); return WUBU_INKLING2_ERR_IO; }
     in2_region_tick(2); if (DBG) fprintf(stderr, "[L%d] step2 ok (qcl=%p)\n", il, (void*)qcl);
     const double _qm0 = in2_now();
+    g_q_calls++;
     if (in2_matvec_nt(ctx, &L->wq, xn, n_tok, d, qdim, q) != WUBU_INKLING2_OK) {
         free(an); free(xn); free(qcl); free(q); return WUBU_INKLING2_ERR_IO;
     }
