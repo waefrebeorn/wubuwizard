@@ -23,7 +23,11 @@ int wubu_affinity_core_list(int *out, int cap);
  * No-op if OMP_PROC_BIND is set, or when built without OpenMP. */
 void wubu_affinity_bind_pool(int nthreads);
 
-/* NUMA-aware allocation (falls back to aligned malloc). */
+/* Number of NUMA nodes present (0 when unknown). */
+int wubu_numa_node_count(void);
+
+/* Node-bound allocation: real MBIND when >1 node exists, otherwise an aligned malloc
+ * (this machine has a single node, so the bind is correctly skipped). */
 void *wubu_numa_alloc(size_t bytes, int node);
 void wubu_numa_free(void *p);
 

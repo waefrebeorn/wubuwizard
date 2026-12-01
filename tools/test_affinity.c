@@ -10,11 +10,25 @@ int main(void) {
     printf("online CPUs = %d\n", n);
     assert(n >= 1);
 
-    /* Pin to P-cores (first half). */
+    /* One CPU per physical core: every chosen CPU must be the lowest thread of its own core.
+     * The old "first half of online CPUs" heuristic failed this on an 8P+8E+HT part, where it
+     * picked 12 CPUs = 6 cores x 2 hyperthreads. */
     int pinned[64];
     int k = wubu_affinity_pin_pcores(pinned, 64);
-    printf("pinned %d P-cores (first core=%d)\n", k, k > 0 ? pinned[0] : -1);
-    assert(k >= 0);
+    printf("pinned %d physical cores (first core=%d)\n", k, k > 0 ? pinned[0] : -1);
+    assert(k > 0);
+    for (int i = 0; i < k; i++) {
+        char path[96], buf[256];
+        snprintf(path, sizeof path,
+                 "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", pinned[i]);
+        FILE *fp = fopen(path, "r");
+        assert(fp != NULL);
+        assert(fgets(buf, sizeof buf, fp) != NULL);
+        fclose(fp);
+        assert(atoi(buf) == pinned[i]);       /* lowest sibling of its core => one per core */
+        for (int j = 0; j < i; j++) assert(pinned[j] != pinned[i]);
+    }
+    printf("numa nodes = %d\n", wubu_numa_node_count());
 
     /* NUMA alloc + write + read back. */
     size_t bytes = 1 << 20; /* 1 MB */

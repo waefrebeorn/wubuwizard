@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <stdint.h>
 #include <sys/mman.h>
+#include <sys/syscall.h>
 #include <stdio.h>
 #include <string.h>
 #include <sched.h>
@@ -113,13 +114,37 @@ void wubu_affinity_bind_pool(int nthreads) {
 void wubu_affinity_bind_pool(int nthreads) { (void)nthreads; }
 #endif
 
-/* NUMA-aware buffer: allocate on the NUMA node local to the current thread.
- * Falls back to aligned malloc when libnuma unavailable. */
+/* Count NUMA nodes present (0 = unknown / single-node system). */
+int wubu_numa_node_count(void) {
+#if defined(__linux__)
+    int n = 0;
+    for (int i = 0; i < 64; i++) {
+        char path[64];
+        snprintf(path, sizeof path, "/sys/devices/system/node/node%d", i);
+        if (access(path, F_OK) == 0) n = i + 1;
+    }
+    return n;
+#else
+    return 0;
+#endif
+}
+
+/* Buffer bound to a NUMA node. The previous body ignored `node` entirely and its comment said a
+ * bind "would" happen -- on this machine there is exactly one node (verified: only
+ * /sys/devices/system/node/node0 exists), so "NUMA-aware" was a name promising behaviour the code
+ * did not implement. It now issues the real MBIND when the system has more than one node and the
+ * requested node exists, and documents the single-node case instead of pretending. */
 void *wubu_numa_alloc(size_t bytes, int node) {
 #if defined(__linux__)
     void *p = NULL;
     if (posix_memalign(&p, 64, bytes) != 0) return NULL;
-    (void)node; /* would call numa_set_bind_policy + mbind if libnuma present */
+#if defined(SYS_mbind)
+    if (node >= 0 && wubu_numa_node_count() > 1) {
+        unsigned long nodemask = 1UL << node;
+        /* MPOL_BIND = 2 (linux/mempolicy.h, not includable under strict C11 without _GNU_SOURCE) */
+        (void)syscall(SYS_mbind, p, bytes, 2, &nodemask, sizeof(nodemask) * 8, 0);
+    }
+#endif
     return p;
 #else
     (void)node;
