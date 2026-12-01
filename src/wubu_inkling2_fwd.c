@@ -491,6 +491,18 @@ double in2_fph[8];
 double in2_moe_prep_sec, in2_moe_call_sec;
 double in2_moe_setup_sec, in2_moe_tail_sec;
 long in2_moe_calls_ext, in2_moe_calls_all;
+/* Q6_K (ty==14) dense-matvec accounting. The previous step could not say whether the apparent per-call cost of
+ * this branch was bytes (a GGUF read on every call), threads, or the kernel itself, because nothing counted the
+ * three separately. These do: map hit/miss says whether the tensor was read at all, sec is the gemv wall time
+ * alone, macs/ntsum turn that into GMAC/s, and nested counts the calls that land inside an omp region and so run
+ * the row loop serially. Filled only in the ty==14 branch; printed with the phase dump. */
+long g_q14_hit, g_q14_miss;
+long g_q14_calls, g_q14_ntsum;
+double g_q14_macs;
+double g_q14_sec;
+double g_q14_map_sec;
+long g_q14_nested;
+long g_q14_q8;
 /* per-call cost bisection for in2_matvec_nt: read vs kernel vs residual */
 double in2_nt_read_sec, in2_nt_kern_sec; long in2_nt_calls, in2_nt_unmapped;
 /* dense entry-point population: who is actually called, and how often */
@@ -1264,6 +1276,15 @@ static void in2_ph_dump(void)
         fprintf(stderr, "PHASE8");
         for (int i = 0; i < 8; i++) { s8 += in2_phase[i]; fprintf(stderr, " %s=%.3f", nm[i], in2_phase[i]); }
         fprintf(stderr, "   (sum %.3f s)\n", s8);
+        fprintf(stderr, "Q14MAP map-hit=%ld read-miss=%ld (%s)\n", g_q14_hit, g_q14_miss,
+                g_q14_miss > g_q14_hit ? "READS THE TENSOR EVERY CALL" : "mapped");
+        fprintf(stderr, "Q14RATE calls=%ld nt/call=%.2f  %.1f GMAC total in %.3f s = %.1f GMAC/s  (kernel-only, ty==14) | map_ptr %.3f s (%.1f us/call)\n",
+                g_q14_calls, g_q14_calls ? (double) g_q14_ntsum / (double) g_q14_calls : 0.0,
+                g_q14_macs / 1e9, g_q14_sec, g_q14_sec > 0.0 ? g_q14_macs / g_q14_sec / 1e9 : 0.0,
+                g_q14_map_sec, g_q14_calls ? g_q14_map_sec / g_q14_calls * 1e6 : 0.0);
+        fprintf(stderr, "Q14Q8 int8 route taken %ld times\n", g_q14_q8);
+        fprintf(stderr, "Q14NEST calls inside an omp region: %ld / %ld (%.1f%%)  -> those run the row loop SERIAL\n",
+                g_q14_nested, g_q14_calls, g_q14_calls ? 100.0 * (double) g_q14_nested / (double) g_q14_calls : 0.0);
         fprintf(stderr, "QSPLIT norm=%.3f mm=%.3f clip=%.3f  (gate=%.3f rms=%.3f rank=%d)\n",
                 g_q_norm, g_q_mm, g_q_clip, g_q_gate, g_q_rms, g_q_rank);
         fprintf(stderr, "QSPLIT calls=%ld  (%.3f ms/call)\n", g_q_calls,
@@ -2593,7 +2614,17 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
             unsigned char *slab14 = NULL;
             {
                 wubu_in2_tensor_t sh = *t;
-                const unsigned char *msrc = wubu_inkling2_map_ptr(ctx, &sh);
+                const unsigned char *msrc;
+                { const double _m0 = in2_now();
+                  msrc = wubu_inkling2_map_ptr(ctx, &sh);
+                  g_q14_map_sec += in2_now() - _m0; }
+                { if (msrc) ++g_q14_hit; else ++g_q14_miss; }
+                { ++g_q14_calls; g_q14_ntsum += nt; if (omp_in_parallel()) ++g_q14_nested;
+                  g_q14_macs += (double) n_out * (double) n_in * (double) nt; }
+                { static int said; if (!said && getenv("IN2_Q14ENV")) { said = 1;
+                    fprintf(stderr, "Q14ENV in_par=%d maxthr=%d nthr=%d nt=%d n_in=%d n_out=%d rb=%lld map=%d\n",
+                            omp_in_parallel(), omp_get_max_threads(), omp_get_num_threads(), nt,
+                            n_in, n_out, (long long)rb14, msrc ? 1 : 0); } }
                 if (!msrc) slab14 = (unsigned char *)malloc((size_t)rb14 * (size_t)n_out);
                 if (msrc || (slab14 && wubu_inkling2_read(ctx, &sh, slab14, rb14 * n_out) == WUBU_INKLING2_OK)) {
                     const unsigned char *src = msrc ? msrc : slab14;
@@ -2610,6 +2641,7 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                         const int nblk = (int) (n_in / 256);
                         block_q8_K *q8k = (block_q8_K *) malloc(sizeof(block_q8_K) * (size_t) nblk);
                         if (q8k) {
+                            ++g_q14_q8;
                             quantize_row_q8_K(X, q8k, n_in);
                             const long macs = (long) n_out * (long) n_in;
                             const int par = !omp_in_parallel() && macs >= in2_gemv_min_macs();
@@ -2672,7 +2704,9 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                         }
                         if (all) { free(slab14); return WUBU_INKLING2_OK; }
                     }
-                    in2_gemv_rows(nt, n_in, n_out, rb14, src, X, Y, in2_dot_q6k_f32);
+                    { const double _t14 = in2_now();
+                      in2_gemv_rows(nt, n_in, n_out, rb14, src, X, Y, in2_dot_q6k_f32);
+                      g_q14_sec += in2_now() - _t14; }
                     free(slab14);
                     return WUBU_INKLING2_OK;
                 }
@@ -3503,6 +3537,11 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
     in2_region_tick(2); if (DBG) fprintf(stderr, "[L%d] step2 ok (qcl=%p)\n", il, (void*)qcl);
     const double _qm0 = in2_now();
     g_q_calls++;
+    if (getenv("IN2_Q_DUMP")) { static int said;
+        if (!said) { said = 1;
+            fprintf(stderr, "Q_WQ ty=%d n_in=%d n_out=%d n_tok=%d il=%d\n",
+                    L->wq.info ? (int) L->wq.info->ggml_type : -1,
+                    d, qdim, n_tok, il); } }
     if (in2_matvec_nt(ctx, &L->wq, xn, n_tok, d, qdim, q) != WUBU_INKLING2_OK) {
         free(an); free(xn); free(qcl); free(q); return WUBU_INKLING2_ERR_IO;
     }
