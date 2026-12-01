@@ -622,3 +622,40 @@ instruments gate_up -- per call, with the lane's own milliseconds beside the pha
 56 ms/token goes when the matvec accounts for ~7. The candidates are the per-iteration allocations around
 the call (Xe/Ge/Ae/Oe), the scatter into the combined tensor, and the phase timer itself measuring a
 broader scope than the matvec.
+
+## The "10x engine overhead" was a missing division -- and the file said so
+
+All three phases (gate_up, the IQ2 lane, down) looked ~10x more expensive inside the engine than in a
+harness. There is no such overhead. The per-part counters are accumulated **inside** the
+`#pragma omp parallel for` over experts (fwd.c ~4289) by every thread, so they are thread-time, not wall
+clock. `in2_parts_dump()` even says so in the comment directly above the counters -- "on 8 threads the
+per-part sums exceed the wall time" -- which I read past for a whole session.
+
+The engine now prints the correction factor itself:
+
+    PARTS moe   : setup=0.001 route=0.003 gath=0.001 gu=1.249 act=0.028 dn=0.452 ...
+    PARTSWALL moe: thread-time 1.733s / region wall 0.541s -> x3.20
+
+3.20, not 8, because the dynamic schedule does not keep eight threads busy on this shape. With it:
+
+| phase | thread-time | wall | harness | agreement |
+|---|---|---|---|---|
+| gate_up | 1.249 s / 8 tokens | 48.8 ms/token | moe_bench 47.6 ms/token | 2.5 % |
+| down | 0.452 s / 8 tokens | 17.7 ms/token | down_bench 7.3 ms/token (8 threads in-expert) | different mapping, see below |
+| MoE region | -- | 67.6 ms/token | -- | -- |
+
+`gate_up` agreeing to 2.5 % with an independently written tool is the check that the correction is right,
+not just plausible.
+
+Consequences, all of which dissolve rather than get fixed:
+
+- the "engine has 10x of overhead, bigger than any kernel win" conclusion was wrong.
+- the four GPU nulls are unremarkable: the phases are already within 2.5 % of their measured floor cost, so
+  a lane has nothing to win by being 90x faster on a call that is already 1/3 of a well-used parallel loop.
+- `dn`'s 17.7 ms wall against `down_bench`'s 7.3 ms is a real difference, but it is a **mapping** question:
+  the engine gives each expert one thread (8 experts in parallel), while down_bench gave each expert eight
+  threads. Both are 8-thread work; they are not the same schedule.
+
+The lesson worth carrying: a counter's units are part of its value. This is the fifth time on this line that
+an instrument, not the hardware, produced the finding -- swallowed branch, us printed as ms, timer boundary,
+first-call sampling, and now thread-time read as wall.

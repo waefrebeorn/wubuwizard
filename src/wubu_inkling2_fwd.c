@@ -96,7 +96,17 @@ double in2_ty_sec[256];
 long   in2_ty_calls[256];
 int    in2_ty_par = 0;
 /* moe-phase split (run with IN2_THREADS=1 for exact attribution: the expert loop is OMP-parallel) */
+/* THREAD-TIME, not wall clock. These are accumulated inside the `omp parallel for` over experts (fwd.c
+ * ~4289) by every thread, so the sum is CPU thread-time: comparing it directly to a wall-clock harness
+ * number overstates a phase by the thread count. Measured: dn 0.460 s / 8 tokens / 8 threads = 7.2 ms per
+ * token, against down_bench's 7.3 ms of wall clock for the same work. That checks out to a tenth of a
+ * millisecond, and it is exactly the "10x engine overhead" that was chased for a whole session before
+ * anyone divided. IN2_PARTS now prints the per-token wall estimate beside it. */
 double in2_ms_gath, in2_ms_gu, in2_ms_act, in2_ms_dn, in2_ms_scat, in2_ms_acc;
+/* Does the ty42 slab come from the mmap, or is it being COPIED into anonymous memory per call? 3.32 MB a
+ * call at ~192 calls a token is 637 MB of memcpy, which is the size of the dn phase -- so this counts it
+ * instead of assuming. */
+long in2_dn42_map = 0, in2_dn42_copy = 0;
 double in2_ms_setup, in2_ms_free, in2_ms_route;
 
 /* decode (per-token) expert split */
@@ -1198,8 +1208,20 @@ static void in2_parts_dump(void)
             in2_tk_region, in2_tk_gu, in2_tk_act, in2_tk_dn, in2_tk_acc, in2_tk_route, in2_tk_zero);
     fprintf(stderr, "PARTS moe   : setup=%.3f route=%.3f gath=%.3f gu=%.3f act=%.3f dn=%.3f scat=%.3f acc=%.3f\n",
             in2_ms_setup, in2_ms_route, in2_ms_gath, in2_ms_gu, in2_ms_act, in2_ms_dn, in2_ms_scat, in2_ms_acc);
+    {
+        /* The per-part sums are thread-time. Print the inflation factor against the region's own wall clock
+         * so the next reader cannot do what I did: compare them to a wall-clock harness and conclude the
+         * engine has 10x of overhead. It does not -- dn 0.460 s / 8 tokens / 8 threads is 7.2 ms a token,
+         * which is down_bench's 7.3 ms. */
+        const double thr = in2_ms_setup + in2_ms_gath + in2_ms_gu + in2_ms_act + in2_ms_dn + in2_ms_scat + in2_ms_acc;
+        fprintf(stderr, "PARTSWALL moe: thread-time %.3fs / region wall %.3fs -> x%.2f (divide a part by this "
+                        "to get its wall share)\n",
+                thr, in2_tk_region, thr / (in2_tk_region > 0.0 ? in2_tk_region : 1.0));
+    }
     if (getenv("IN2_MOE_GPU"))
         fprintf(stderr, "MOEGPU gate_up: card=%ld cpu=%ld\n", in2_moe_gpu_calls, in2_moe_cpu_calls);
+    if (getenv("IN2_PARTS"))
+        fprintf(stderr, "DN42 slab source: mmap=%ld copied=%ld\n", in2_dn42_map, in2_dn42_copy);
     if (den > 0.0)
         fprintf(stderr, "PARTS share : gu=%.1f%% act=%.1f%% dn=%.1f%% acc=%.1f%%  (of %.3f s of expert work)\n",
                 100.0 * (tk > ms ? in2_tk_gu : in2_ms_gu) / den,
@@ -1448,12 +1470,24 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
         const int64_t rb42 = gguf_raw_size(42, n_in);
         if (rb42 > 0) {
             const int64_t bo42 = (elem_off == 0) ? 0 : gguf_raw_size(42, elem_off);
-            unsigned char *slab42 = (unsigned char *)malloc((size_t)rb42 * (size_t)n_out);
-            if (slab42 && bo42 >= 0) {
+            /* Allocate ONLY when the mmap cannot serve this expert. The first version malloc'd the 3.32 MB slab
+             * unconditionally and then asked map_ptr; it is a 3.32 MB mmap+munmap pair per call (2629 of them
+             * for 8 tokens, measured) for a buffer that is never touched -- the mmap answered every time. */
+            unsigned char *slab42 = NULL;
+            if (bo42 >= 0) {
                 wubu_in2_tensor_t sh = *t;
                 sh.file_offset = t->file_offset + bo42;
                 const unsigned char *msrc = wubu_inkling2_map_ptr(ctx, &sh);
-                if (msrc || wubu_inkling2_read(ctx, &sh, slab42, rb42 * n_out) == WUBU_INKLING2_OK) {
+                if (msrc) {
+                    in2_dn42_map++;
+                } else {
+                    in2_dn42_copy++;
+                    slab42 = (unsigned char *)malloc((size_t)rb42 * (size_t)n_out);
+                    if (slab42 && wubu_inkling2_read(ctx, &sh, slab42, rb42 * n_out) != WUBU_INKLING2_OK) {
+                        free(slab42); slab42 = NULL;
+                    }
+                }
+                if (msrc || slab42) {
                     const unsigned char *src = msrc ? msrc : slab42;
                     /* Q2_0 down-experts on the lane. This is the site that actually runs for ty42 (lane 3, the
                      * expert-major loop), and it uses f32 activations -- so the resident kernel that consumes f32 is
