@@ -1115,13 +1115,32 @@ static float in2_dot_iq3_xxs_row(const uint8_t *row, const float *x, int n_in)
     return (float) in2_dot_iq3_xxs_f32(row, x, (int64_t) n_in);
 }
 
+/* A parallel region is not free: llama.cpp measured ~5700 kernel launches per Inkling 2 token on a GPU (PR #33060) and
+ * halved decode cost by fusing them, and a CPU fork/join costs the same order as a small launch. This engine runs the
+ * same thousands of tiny ops per token, so a row loop of 24 outputs must NOT fork 8 threads -- the join costs more than
+ * the work. Measured: the engine delivers 3.6 GMAC/s aggregated over 8 threads while ONE thread of the same kernel does
+ * 7.10 GMAC/s, which is what an unconditional fork per op looks like from outside. Threshold is a revolver, not a
+ * constant: IN2_GEMV_MIN (MACs) defaults to 65536 and 0 forces always-parallel. */
+static long in2_gemv_min_macs(void)
+{
+    static long v = -1;
+    if (v < 0) {
+        const char *e = getenv("IN2_GEMV_MIN");
+        v = e ? atol(e) : 65536L;
+        if (v < 0) v = 0;
+    }
+    return v;
+}
+
 static void in2_gemv_rows(int nt, int n_in, int n_out, int64_t rb,
                           const uint8_t *src, const float *X, float *Y, in2_dot_row_fn dot)
 {
+    const long macs = (long) n_out * (long) (n_in > 0 ? n_in : 1);
+    const int par = !omp_in_parallel() && macs >= in2_gemv_min_macs();
     for (int i = 0; i < nt; ++i) {
         const float *xi = X + (size_t) i * (size_t) n_in;
         float *yi = Y + (size_t) i * (size_t) n_out;
-        #pragma omp parallel for schedule(static) if(!omp_in_parallel())
+        #pragma omp parallel for schedule(static) if(par)
         for (int o = 0; o < n_out; ++o)
             yi[o] = dot(src + (size_t) o * (size_t) rb, xi, n_in);
     }
@@ -1211,7 +1230,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                         }
                     }
                     if (!gpu42) {
-                        #pragma omp parallel for schedule(static) if(!omp_in_parallel())
+                        #pragma omp parallel for schedule(static) if(!omp_in_parallel() && (long)n_out * (long)n_in >= in2_gemv_min_macs())
                         for (int o = 0; o < n_out; ++o)
                             dot_row_q2_0(src + (size_t)o * (size_t)rb42, x, (long)n_in, &y[o]);
                     }
@@ -1259,7 +1278,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                             }
                         }
                     }
-                    #pragma omp parallel for schedule(static) if(!omp_in_parallel())
+                    #pragma omp parallel for schedule(static) if(!omp_in_parallel() && (long)n_out * (long)n_in >= in2_gemv_min_macs())
                     for (int o = 0; o < n_out; ++o)
                         dot_row_nvfp4(src + (size_t)o * (size_t)rb40, x, n_in, &y[o]);
                     free(slab40);
