@@ -1450,3 +1450,24 @@ So the bucketer is now gated to `n_tok >= 64` purely to keep it reachable, with 
 Practical conclusion: batching is worth ~1.5x on this model, all of it from the dense 68 % (q, gate+wo, head, gates),
 and none of it from the MoE. To beat 1.5x the options are (a) fewer bytes in the MoE -- precision, (b) a card that
 holds the experts resident, or (c) a router-aware compute order that is the model's design, not the engine's choice.
+
+### Cashing batching in: prompt-lookup speculation loses, and the accept rate says why (2026-12-02)
+
+The engine already has a prompt-lookup speculator behind `IN2_LOOKUP`, with parity by construction (the drafter only
+proposes; verification is exact). Run at 64 tokens against a 9.38 tok/s baseline:
+
+    K=4   55 forwards for 64 tokens (0.86 fwd/token), drafted 49, accepted 14 = 28.6%, replays 5   6.08 tok/s
+    K=8   55 forwards, drafted 88, accepted 15 = 17.0%, replays 6                                  4.65 tok/s
+    K=16  55 forwards, drafted 132, accepted 15 = 11.4%, replays 6                                 3.62 tok/s
+
+Speculation is a **loss at every depth**, and monotonically worse with K. Each batched forward is 21 % cheaper per
+token (78 vs 107 ms for four), but at 28.6 % acceptance nearly three quarters of the drafted tokens are paid for and
+thrown away, plus five rollbacks.
+
+So the 1.5x batching ceiling is real but not spendable on a single greedy stream: it needs either a drafter that
+actually predicts this text (prompt-lookup does not -- the oracle prompt is not repetitive) or several independent
+sequences in flight at once, which is continuous batching -- a serving feature this engine does not have, not a
+faster single run.
+
+Recorded so nobody re-runs the experiment: batching pays 1.36x at B=4 and 1.54x at B=16 in isolation, and negative
+end to end with the only drafter in the tree.
