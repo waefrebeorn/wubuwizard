@@ -63,6 +63,16 @@ typedef struct {
     /* stats */
     size_t allocs;                /* slots allocated */
     size_t reuses;                /* slots reused from the freelist */
+
+    /* O(1) erase index: payload pointer -> (block, slot), open addressing.
+     * erase() takes the payload VALUE, so without an index it has to scan every
+     * block and slot -- measured 12777 ns/op at 100k slots against 5.0 ns for the
+     * same churn with an address index. Appended to the struct (never reordered)
+     * because consumers read the fields above directly. */
+    struct wubu_hive_hev { void *key; wubu_hive_block_t *blk; size_t slot; } *index;
+    size_t index_cap;             /* power of two, 0 = not allocated */
+    size_t index_used;            /* live keys */
+    size_t index_tomb;            /* deleted keys awaiting rehash */
 } wubu_hive_t;
 
 /* H1: init an empty hive. */

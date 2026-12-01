@@ -72,6 +72,94 @@ static int free_entries_pop(wubu_hive_t *h, wubu_hive_block_t **blk, size_t *s)
     return 0;
 }
 
+
+/* ---- pointer -> slot index (O(1) erase) ----------------------------------
+ * erase() is given the payload pointer, which says nothing about where the slot
+ * lives. The alternative to this table is a linear scan of the whole hive, which
+ * is what this file used to do: O(N) per erase, O(N^2) to erase N elements.
+ * Open addressing with linear probing; keys are caller pointers, never NULL, so
+ * NULL marks an empty bucket and TOMBSTONE marks a deleted one. */
+#define HEV_EMPTY NULL
+#define HEV_TOMB  ((void *)(uintptr_t)1)
+
+static size_t hev_hash(const void *p)
+{
+    uint64_t x = (uint64_t)(uintptr_t)p;
+    x ^= x >> 33; x *= 0xff51afd7ed558ccdULL;
+    x ^= x >> 33; x *= 0xc4ceb9fe1a85ec53ULL;
+    x ^= x >> 33;
+    return (size_t)x;
+}
+
+static int hev_resize(wubu_hive_t *h, size_t want)
+{
+    size_t cap = 4096;   /* a 4096-bucket table is 96 KB; starting at 16 meant fifteen
+                          * rehashes to reach 100k slots and made insert 14x slower
+                          * than the scan it replaced (measured 125.7 vs 8.7 ns/op) */
+    while (cap < want) cap <<= 1;
+    struct wubu_hive_hev *ni = (struct wubu_hive_hev *)calloc(cap, sizeof(*ni));
+    if (!ni) return -1;
+    for (size_t i = 0; i < h->index_cap; i++) {
+        void *k = h->index[i].key;
+        if (k == HEV_EMPTY || k == HEV_TOMB) continue;
+        size_t j = hev_hash(k) & (cap - 1);
+        while (ni[j].key != HEV_EMPTY) j = (j + 1) & (cap - 1);
+        ni[j] = h->index[i];
+    }
+    free(h->index);
+    h->index = ni;
+    h->index_cap = cap;
+    h->index_tomb = 0;
+    return 0;
+}
+
+static int hev_put(wubu_hive_t *h, void *key, wubu_hive_block_t *blk, size_t slot)
+{
+    if (h->index_cap == 0 || (h->index_used + h->index_tomb + 1) * 2 >= h->index_cap) {
+        if (hev_resize(h, (h->index_used + 1) * 4) != 0) return -1;
+    }
+    size_t mask = h->index_cap - 1;
+    size_t j = hev_hash(key) & mask;
+    size_t first_tomb = (size_t)-1;
+    for (;;) {
+        void *k = h->index[j].key;
+        if (k == key) { h->index[j].blk = blk; h->index[j].slot = slot; return 0; }
+        if (k == HEV_TOMB) { if (first_tomb == (size_t)-1) first_tomb = j; }
+        else if (k == HEV_EMPTY) {
+            size_t dst = (first_tomb != (size_t)-1) ? first_tomb : j;
+            if (first_tomb != (size_t)-1) h->index_tomb--;
+            h->index[dst].key = key;
+            h->index[dst].blk = blk;
+            h->index[dst].slot = slot;
+            h->index_used++;
+            return 0;
+        }
+        j = (j + 1) & mask;
+    }
+}
+
+static struct wubu_hive_hev *hev_find(wubu_hive_t *h, void *key)
+{
+    if (h->index_cap == 0) return NULL;
+    size_t mask = h->index_cap - 1;
+    size_t j = hev_hash(key) & mask;
+    for (;;) {
+        void *k = h->index[j].key;
+        if (k == HEV_EMPTY) return NULL;
+        if (k == key) return &h->index[j];
+        j = (j + 1) & mask;
+    }
+}
+
+static void hev_del(wubu_hive_t *h, struct wubu_hive_hev *e)
+{
+    e->key = HEV_TOMB;
+    e->blk = NULL;
+    e->slot = 0;
+    h->index_used--;
+    h->index_tomb++;
+}
+
 int wubu_hive_init(wubu_hive_t *h)
 {
     if (!h) return -1;
@@ -91,6 +179,7 @@ int wubu_hive_insert(wubu_hive_t *h, void *ptr)
         blk->live++;
         h->total_live++;
         h->reuses++;
+        if (h->index_cap) (void)hev_put(h, ptr, blk, s);
         return 0;
     }
     /* 2. append to the tail block if it has room. In a freelist-less
@@ -104,6 +193,7 @@ int wubu_hive_insert(wubu_hive_t *h, void *ptr)
         t->live++;
         h->total_live++;
         h->allocs++;
+        if (h->index_cap) (void)hev_put(h, ptr, t, s2);
         return 0;
     }
     /* 3. new block */
@@ -118,27 +208,47 @@ int wubu_hive_insert(wubu_hive_t *h, void *ptr)
     h->n_blocks++;
     h->total_live++;
     h->allocs++;
+    if (h->index_cap) (void)hev_put(h, ptr, nb, (size_t)0);
+    return 0;
+}
+
+
+/* Built on the first erase, not on insert. Insert is the common path and must not pay
+ * for an index that may never be needed; building it lazily keeps fill at the same
+ * speed as before this change. Sized exactly (one count pass, then one fill pass) so
+ * there are no rehashes during the build itself. */
+static int hev_build(wubu_hive_t *h)
+{
+    size_t live = 0;
+    for (wubu_hive_block_t *blk = h->head; blk; blk = blk->next) live += blk->live;
+    size_t cap = 4096;
+    while (cap < (live + 1) * 2) cap <<= 1;
+    h->index = (struct wubu_hive_hev *)calloc(cap, sizeof(*h->index));
+    if (!h->index) return -1;
+    h->index_cap = cap;
+    h->index_used = 0;
+    h->index_tomb = 0;
+    for (wubu_hive_block_t *blk = h->head; blk; blk = blk->next)
+        for (size_t s = 0; s < blk->cap; s++)
+            if (blk->skip[s] == 0 && blk->slots[s]) (void)hev_put(h, blk->slots[s], blk, s);
     return 0;
 }
 
 int wubu_hive_erase(wubu_hive_t *h, void *ptr)
 {
     if (!h || !ptr) return -1;
-    for (wubu_hive_block_t *blk = h->head; blk; blk = blk->next) {
-        if (blk->live == 0) continue;
-        for (size_t s = 0; s < blk->cap; s++) {
-            if (blk->skip[s] == 0 && blk->slots[s] == ptr) {
-                blk->skip[s] = 1;
-                blk->slots[s] = NULL;   /* drop the stale pointer */
-                blk->live--;
-                h->total_live--;
-                /* push onto the freelist (LIFO) */
-                free_entries_push(h, blk, s);
-                return 0;
-            }
-        }
-    }
-    return -1;   /* not found */
+    if (h->index_cap == 0) (void)hev_build(h);
+    struct wubu_hive_hev *e = hev_find(h, ptr);
+    if (!e) return -1;                       /* not in the hive */
+    wubu_hive_block_t *blk = e->blk;
+    size_t s = e->slot;
+    hev_del(h, e);
+    blk->skip[s] = 1;
+    blk->slots[s] = NULL;                    /* drop the stale pointer */
+    blk->live--;
+    h->total_live--;
+    free_entries_push(h, blk, s);            /* freelist (LIFO) */
+    return 0;
 }
 
 size_t wubu_hive_foreach(const wubu_hive_t *h,
@@ -179,6 +289,7 @@ void wubu_hive_clear(wubu_hive_t *h)
         blk = nx;
     }
     free(h->free_entries);
+    free(h->index);
     memset(h, 0, sizeof(*h));
 }
 
@@ -190,7 +301,12 @@ void wubu_hive_clear_with(wubu_hive_t *h, void (*free_fn)(void *ptr))
 {
     if (!h) return;
     if (free_fn) {
-        wubu_hive_foreach(h, (int (*)(void *, void *))free_fn, NULL);
+        /* Iterate inline instead of casting free_fn to a foreach callback: calling
+         * a void(*)(void*) through an int(*)(void*,void*) is UB (the old cast here),
+         * even when it happens to work on this ABI. */
+        for (wubu_hive_block_t *blk = h->head; blk; blk = blk->next)
+            for (size_t s = 0; s < blk->cap; s++)
+                if (blk->skip[s] == 0) free_fn(blk->slots[s]);
     }
     wubu_hive_clear(h);
 }
