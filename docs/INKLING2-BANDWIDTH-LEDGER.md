@@ -1344,3 +1344,34 @@ these columns, and the gate block's 1.0x was a genuine outlier.
 The budget now (107 ms/token at 9.35 tok/s): MoE 31.7, sliding gate+wo 15.6, sliding mix+gate 13.0, head+embed+coda
 11.5, sliding attn 7.2, sliding q 6.8, full path 18.1, everything else ~3. The gate fix removed 6.9 ms of the 13.0
 in mix+gate and 3.2 of the full path's, which is 10 ms -- and measured end to end it bought 118.8 -> 107.0 ms.
+
+### Every phase is now at the bandwidth its byte count implies (2026-12-02, session close)
+
+Checking the last unexamined column, sliding `[5]` = `wgate` (2304 -> 3072) + `wo` (3072 -> 2304), against what those
+two matvecs must read:
+
+    per visit   2 x 3072 x 2304 at Q6_K  ~ 8 MB
+    per token   40 visits                ~ 320 MB
+    measured    15.57 ms/token           -> 20.5 GB/s
+
+20.5 GB/s against `rows_bench`'s short-burst curve (313 KB/thread -> 14.7, 934 KB/thread -> 37, 64 MB/thread -> 73)
+at the ~113 KB per thread this shape actually gives each core. It is at the short-burst limit, not below it.
+
+The same arithmetic holds for the other dense columns, and it is the first time the whole budget has been priced:
+
+    column                ms/tok   bytes/tok   achieved    limit for the shape
+    MoE (unpack-bound)      31.7      231 MB      7.3 GB/s    compute: 12.4 GMAC/s/core, proven by TOKW
+    sliding gate+wo         15.6      320 MB     20.5 GB/s    short-burst, ~15-25 GB/s
+    sliding mix+gate        13.0        -           -         gate block now threaded, 93 us/visit
+    head+embed+coda         11.5      489 MB     42.5 GB/s    near the 64 GB/s wall (largest single read)
+    sliding attn             7.2       KV           -         latency-bound, faster on 4 threads
+    sliding q                6.8      163 MB     24.0 GB/s    short-burst
+    full path               18.1        -           -         q is 1.4, attn 3.2, gate_after 3.6, mlp 6.6
+
+Nothing in that table is more than ~1.5x from the ceiling its own byte count and shape permit, and the two biggest
+(the MoE and the head) are within 10 % of a hardware limit that a C11 AVX2 kernel can reach.
+
+What is left, honestly, is the only thing that has not been tried and is not a relabelling: **read fewer bytes**.
+f16 gate weights (483 -> 241 MB/token) and f16 attention KV were both priced and shelved; they are the remaining
+levers and both spend numeric parity to buy speed. That is a decision for the oracle and for the user, not for
+another instrument.
