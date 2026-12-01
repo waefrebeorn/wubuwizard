@@ -601,6 +601,10 @@ int main(int argc, char **argv)
                   in2_mix_n, in2_mix_n ? (double)in2_mix_blk / (double)in2_mix_n : 0.0,
                   1e3 * in2_mix_t[0] / n_gen, 1e3 * in2_mix_t[1] / n_gen,
                   in2_mix_n ? 1e6 * (in2_mix_t[0] + in2_mix_t[1]) / (double)in2_mix_n : 0.0); }
+        { extern double in2_gate_sec; extern long in2_gate_n;
+          fprintf(stderr, "GATEW %ld visits | %.2f ms/tok | %.1f us/visit\n",
+                  in2_gate_n, 1e3 * in2_gate_sec / n_gen,
+                  in2_gate_n ? 1e6 * in2_gate_sec / (double)in2_gate_n : 0.0); }
     }
     if (getenv("IN2_PERF")) {
         extern double in2_fph[8], in2_kvproj_sec, in2_kvconv_sec;

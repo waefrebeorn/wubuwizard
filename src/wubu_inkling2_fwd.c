@@ -5176,6 +5176,7 @@ in2_moe_path[5]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=5 il=%d\
 /* Three pieces, timed separately: the bank copy, the per-block RMS norm, and the dots. Two fix attempts (threads,
  * simd) moved the bracket by nothing, so the next step is to find out which of the three owns the 0.5 ms a visit. */
 double in2_mix_t[3]; long in2_mix_n, in2_mix_blk;
+double in2_gate_sec; long in2_gate_n;
 
 void in2_mix(const float *blocks, int n_blocks, int block_stride, int pos_off,
              const float *partial, const float *queries, int n_q, int d, float eps, float *out)

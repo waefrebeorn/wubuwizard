@@ -87,6 +87,9 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
         if (mf) { fwrite(state, sizeof(float), (size_t)n_tok * 3 * d, mf); fclose(mf); }
     }
 
+    /* GATEW: the block that the 19.9 ms "mix+gate" bracket is mostly made of, timed on its own. It was never
+     * separated from the mix, which is only 1.6 ms of that bracket (see MIXW). */
+    const double _gw0 = in2_wall_now();
     for (int sl = 0; sl < 3 && msgs; ++sl) {
         /* Borrowed: read-only message-gate weights. These were copied and freed per visit. */
         const float *dw = in2_tensor_borrow(ctx, &L->loop_down[sl]);
@@ -103,6 +106,8 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
         }
         /* dw/fw/gw are borrowed from the dequant cache, not owned here */
     }
+    { extern double in2_gate_sec; extern long in2_gate_n;
+      in2_gate_sec += in2_wall_now() - _gw0; ++in2_gate_n; }
 
     float *xq = (float *)calloc(ND, sizeof(float));
     float *xk = (float *)calloc(ND, sizeof(float));

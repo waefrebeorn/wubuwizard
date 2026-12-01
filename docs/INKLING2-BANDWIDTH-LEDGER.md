@@ -1173,3 +1173,23 @@ never measured it.
 
 Lesson recorded for the next window: three of four "0.5 ms per visit" stories in this ledger died the moment the
 inside of the function was timed, and each had been built on an inferred argument rather than a measured one.
+
+### The gates are cheap too, so the label -- not the code -- is the problem (2026-12-02, closing this thread)
+
+`GATEW`, timed around the message-gate block in the full path:
+
+    GATEW 512 visits | 1.91 ms/tok | 238.7 us/visit
+
+512 visits over 64 tokens is 8 a token, so the full path's gates are 1.91 ms/token, and `MIXW` puts the mix at 1.6
+ms/token. Both interiors are now measured and both are small. Yet the bracket they supposedly compose
+(`in2_phase[1]`, "f_mix+gate") reads **19.93 ms/token**.
+
+So the conclusion is not about the gates at all: **that label's extent is not what its name says.** Three successive
+hypotheses about its contents (block-bank memcpy, double-precision dots, message gates) have now been measured and all
+three are ~1.5-2 ms each. The remaining explanation is that `TKPH(1)` in the sliding path is placed after considerably
+more code than the mix and the three gates -- the same class of mislabelled bracket that made `q` look like 20 ms until
+`FP2(2)` was moved.
+
+The next step is therefore mechanical and certain: list every `TKPH(i)` call site in `in2_layer_sliding` with its line
+number and the code between it and the previous one, and fix the boundaries. No engine change until that table exists.
+Oracle gate still 15/15; timer-only changes this round.
