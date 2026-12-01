@@ -13,8 +13,15 @@ int wubu_affinity_self_pin(const int *cores, int n_cores);
 /* Number of online CPUs. */
 int wubu_affinity_n_cpus(void);
 
-/* Pin to first half of cores (typical P-core set on hybrid CPUs). Returns count. */
+/* Pin to one CPU per physical core (topology-derived). Returns count. */
 int wubu_affinity_pin_pcores(int *out_pinned, int max_out);
+
+/* Fill out[] with one CPU per physical core, lowest thread of each core's siblings. */
+int wubu_affinity_core_list(int *out, int cap);
+
+/* Bind the OpenMP pool to one CPU per physical core, once, from inside the pool.
+ * No-op if OMP_PROC_BIND is set, or when built without OpenMP. */
+void wubu_affinity_bind_pool(int nthreads);
 
 /* NUMA-aware allocation (falls back to aligned malloc). */
 void *wubu_numa_alloc(size_t bytes, int node);

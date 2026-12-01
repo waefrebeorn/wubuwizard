@@ -22,6 +22,7 @@ LOGOUT="${LOGOUT:-in2_logits}"
 EXTRA="${EXTRA:-}"
 
 SRCS=(
+  src/wubu_affinity.c
   src/wubu_inkling2_meta.c
   src/wubu_inkling2_load.c
   src/wubu_wall.c

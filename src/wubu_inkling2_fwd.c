@@ -4,6 +4,7 @@
  * call because "no such DLL exists on this platform" -- it builds today from src/wubu_cuda_f16.cu. */
 #include <dlfcn.h>
 #include "wubu_wall.h"
+#include "wubu_affinity.h"
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <unistd.h>
@@ -170,6 +171,11 @@ int wubu_in2_threads(void)
 #endif
         if (n < 1) n = 1;
         if (n > 8) n = 8;
+        /* Eight threads the runtime places freely are not eight performance cores: measured
+         * 3.01-3.26 -> 3.62-3.64 tok/s and moe 0.89-0.99 -> 0.69 s from binding them to one CPU
+         * per physical core. Done here because this is the first place the count is known, and
+         * once because the pool persists. */
+        wubu_affinity_bind_pool(n);
     }
     return n;
 }

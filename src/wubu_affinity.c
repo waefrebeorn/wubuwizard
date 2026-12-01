@@ -42,16 +42,73 @@ int wubu_affinity_n_cpus(void) {
 #endif
 }
 
-/* Detect Intel hybrid P-cores crudely: assume P-cores are 0..(n/2)-1 on
- * typical desktop parts; caller can override. Returns count pinned. */
-int wubu_affinity_pin_pcores(int *out_pinned, int max_out) {
+/* One CPU per physical core, from topology. For each online CPU we read
+ * thread_siblings_list and keep only the lowest sibling, which yields exactly one CPU per core on
+ * any topology -- hyperthreaded, hybrid or neither. The old body assumed "P-cores are 0..n/2-1",
+ * which on an 8P+8E+HT part is 12 CPUs = 6 cores x 2 hyperthreads, not 8 performance cores. */
+int wubu_affinity_core_list(int *out, int cap) {
+    if (!out || cap <= 0) return 0;
     int n = wubu_affinity_n_cpus();
-    int half = n / 2;
+    if (n <= 0) n = 8;
+    if (n > 256) n = 256;
     int k = 0;
-    for (int i = 0; i < half && k < max_out; i++) out_pinned[k++] = i;
+    for (int cpu = 0; cpu < n && k < cap; cpu++) {
+        char path[96], buf[256];
+        snprintf(path, sizeof path,
+                 "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", cpu);
+        int first = cpu;
+        FILE *fp = fopen(path, "r");
+        if (fp) {
+            if (fgets(buf, sizeof buf, fp)) first = atoi(buf);
+            fclose(fp);
+        }
+        if (first == cpu) out[k++] = cpu;
+    }
+    if (k == 0)
+        for (int i = 0; i < cap && i < n; i++) { out[i] = i; k = i + 1; }
+    return k;
+}
+
+/* Pin to one CPU per physical core. Returns count pinned. */
+int wubu_affinity_pin_pcores(int *out_pinned, int max_out) {
+    int k = wubu_affinity_core_list(out_pinned, max_out);
     if (k > 0) wubu_affinity_self_pin(out_pinned, k);
     return k;
 }
+
+#if defined(_OPENMP)
+#include <omp.h>
+/* Bind the existing thread pool to one CPU per physical core, from inside the pool.
+ *
+ * Measured on this 8P+8E laptop during an 8-token decode, interleaved in one window:
+ *   unpinned                      3.01 / 3.21 / 3.26 tok/s
+ *   bound (OMP_PROC_BIND=close)   3.62 / 3.64 tok/s      (+12-16%), PHASE moe 0.89-0.99 -> 0.69 s
+ *
+ * This cannot be done from a constructor: libgomp parses OMP_* in its own constructor, which runs
+ * before the executable's, so setenv from ours is invisible (verified: OMP_DISPLAY_ENV still
+ * reported PROC_BIND='FALSE'). The pool has to bind itself, once; pool threads persist.
+ * An explicit OMP_PROC_BIND always wins. */
+void wubu_affinity_bind_pool(int nthreads) {
+    if (getenv("OMP_PROC_BIND")) return;
+    static int done = 0;
+    if (done) return;
+    done = 1;
+    if (nthreads < 1) nthreads = 1;
+    int cores[256];
+    int ncores = wubu_affinity_core_list(cores, 256);
+    if (ncores <= 0) return;
+#pragma omp parallel num_threads(nthreads)
+    {
+        const int tid = omp_get_thread_num();
+        cpu_set_t set;
+        CPU_ZERO(&set);
+        CPU_SET(cores[tid % ncores], &set);
+        sched_setaffinity(0, sizeof set, &set);
+    }
+}
+#else
+void wubu_affinity_bind_pool(int nthreads) { (void)nthreads; }
+#endif
 
 /* NUMA-aware buffer: allocate on the NUMA node local to the current thread.
  * Falls back to aligned malloc when libnuma unavailable. */
