@@ -2592,6 +2592,33 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                 const unsigned char *msrc = wubu_inkling2_map_ptr(ctx, &sh);
                 if (msrc || wubu_inkling2_read(ctx, &sh, slab14, rb14 * n_out) == WUBU_INKLING2_OK) {
                     const unsigned char *src = msrc ? msrc : slab14;
+                    /* Q8_K route for Q6_K. The experts already run at 37.2 GMAC/s through _mm256_maddubs_epi16
+                     * while this dense path runs at 8.7 GMAC/s through 128-bit SSE over f32, a 4.2x gap on the
+                     * same machine. The AVX2 kernel for exactly this pair (q6_K_vec_dot, integer maddubs over an
+                     * activation quantised once) already exists in quantized_dot_generic.c and is what the
+                     * quantized_matmul dispatch maps Q6_K to; this branch never reached it. Same shape as the
+                     * IQ2_S q8 route above, and the same trade: one activation quantisation per matvec instead of
+                     * exact f32. Opt-in until the oracle says the precision is admissible. */
+                    if (getenv("IN2_Q6K_Q8") != NULL && nt == 1 && (n_in % 256) == 0 && n_out > 0) {
+                        void q6_K_vec_dot(int n, float *s, size_t bs, const void *vx, size_t bx,
+                                          const void *vy, size_t by, int nrc);
+                        const int nblk = (int) (n_in / 256);
+                        block_q8_K *q8k = (block_q8_K *) malloc(sizeof(block_q8_K) * (size_t) nblk);
+                        if (q8k) {
+                            quantize_row_q8_K(X, q8k, n_in);
+                            const long macs = (long) n_out * (long) n_in;
+                            const int par = !omp_in_parallel() && macs >= in2_gemv_min_macs();
+                            #pragma omp parallel for schedule(static) if(par)
+                            for (int o = 0; o < n_out; ++o) {
+                                float v = 0.0f;
+                                q6_K_vec_dot((int) n_in, &v, 0, src + (size_t) o * (size_t) rb14, 0, q8k, 0, 1);
+                                Y[o] = v;
+                            }
+                            free(q8k);
+                            if (!msrc) free(slab14);
+                            return WUBU_INKLING2_OK;
+                        }
+                    }
                     if (getenv("IN2_Q6CHECK")) {
                         static int done14;
                         if (!done14) {

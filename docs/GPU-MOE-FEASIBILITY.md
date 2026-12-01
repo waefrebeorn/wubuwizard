@@ -1250,3 +1250,27 @@ The work is therefore specific: quantise x once per call and give ty==14 a `q6_K
 maddubs kernel already in `quantized_dot_generic.c` and already mapped by the dispatch table), gated so the
 oracle decides whether the activation quantisation is admissible. `IN2_QA8`'s earlier "24% slower" verdict was
 for ty==8 through a different formulation and is not evidence about this one.
+
+### Tested and refuted: the 4.2x gap is not the multiply-accumulate instruction
+
+I implemented the obvious fix for the section above -- a Q8_K activation route for ty==14 through
+`q6_K_vec_dot`, the AVX2 integer-maddubs kernel the experts effectively use (opt-in, `IN2_Q6K_Q8=1`):
+
+    default        3.81 tok/s   mm=0.158   calls=320 (0.494 ms/call)
+    IN2_Q6K_Q8=1   3.75 tok/s   mm=0.160   calls=320 (0.500 ms/call)
+
+**Neutral.** The kernel swap changes nothing, which refutes the hypothesis I stated one section above: the dense
+path is not limited by the MAC instruction, so giving it an integer MAC buys nothing. The gap I measured is real
+but I attributed it to the wrong cause, and the arithmetic error was mine: 37.2 GMAC/s for the experts is not
+comparable to "34 ms of q phase". The q phase (34.3 ms) contains norm, clip, gate and rmsnorm; the matvec inside
+it is `mm` = **19.8 ms/token**, which is **15.1 GMAC/s** -- a 2.5x gap to the experts, not 4.2x. And a 2.5x gap
+that cannot be closed by changing the MAC means it is not a MAC gap at all.
+
+What that leaves, stated as the next hypothesis rather than a conclusion: **Q6_K dequantisation**. Each 256-element
+block is a 6-bit unpack (210 bytes in, 256 values out) before any MAC happens, and both kernels pay it -- the
+int8 route only changed what the unpacked values are multiplied against. If dequant dominates, the fix is a
+32-elements-at-a-time AVX2 unpack inside the block dot, not a different dot formulation. That is testable in
+isolation with a micro-benchmark before it is wired anywhere, which is the order this should have been done in
+the first time.
+
+The opt-in route is kept: it is correct, it is gated, and it documents the refutation in place.
