@@ -285,6 +285,86 @@ extern "C" int wubu_cuda_resident_iq2_matvec(long long ident, const void *w, uns
     return 0;
 }
 
+/* ---- batched expert group: one launch, one sync ---------------------------------------------------------------
+ * WHY: the expert loop is an OpenMP parallel-for over eight experts. Calling the single-expert entry from
+ * inside it serialises the whole thing -- that entry takes g_lane_mutex and synchronises its stream on
+ * every call, so eight threads queue on each other and pay eight host round trips. Measured in the engine:
+ * gate_up went 156 -> 635 ms/token.
+ *
+ * The fix is not more threads calling in, it is one call per layer that does the whole group: stage x once,
+ * launch every expert's GEMV back to back on the same stream, copy the results out in one go, synchronise
+ * once. Same kernel, same residency, same numbers -- eight round trips become one.
+ *
+ * ys[i] receives the i-th expert's n_out floats. Every expert must have the same wbytes (they do: same shape,
+ * same type), which is checked rather than assumed.
+ */
+extern "C" int wubu_cuda_resident_iq2_group(int n, const long long *idents,
+                                            const void *const *ws, const unsigned long long *wbytes,
+                                            const float *x, int K, float *const *ys, int n_out)
+{
+    if (n <= 0 || !idents || !ws || !wbytes || !x || !ys || K <= 0 || n_out <= 0) return -2;
+    if (K % QK_K) return -3;
+    const int nb_k = K / QK_K;
+    const size_t rb = (size_t)nb_k * IQ2_XXS_BLOCK_SIZE;
+    const unsigned long long need = (unsigned long long)nb_k * IQ2_XXS_BLOCK_SIZE * (unsigned long long)n_out;
+    for (int i = 0; i < n; ++i) {
+        if (!ws[i] || !ys[i]) return -2;
+        if (wbytes[i] != need) return -4;
+    }
+
+    std::lock_guard<std::mutex> lane_guard(g_lane_mutex);
+
+    /* Resolve every slot before touching the stream, so a bad expert fails the call instead of half-answering it. */
+    int slot[64];
+    if (n > 64) return -2;
+    for (int i = 0; i < n; ++i) {
+        slot[i] = iq2_slot_get((int64_t)idents[i], ws[i], (size_t)wbytes[i], rb, IQ2_XXS_BLOCK_SIZE);
+        if (slot[i] < 0) return -5;
+    }
+
+    if (q_dx_cap < (size_t)K) {
+        if (q_dx) cudaFree(q_dx);
+        if (cudaMalloc(&q_dx, (size_t)K * sizeof(float)) != cudaSuccess) { q_dx = NULL; q_dx_cap = 0; return -6; }
+        q_dx_cap = (size_t)K;
+    }
+    if (q_dy_cap < (size_t)n_out) {
+        if (q_dy) cudaFree(q_dy);
+        if (cudaMalloc(&q_dy, (size_t)n_out * sizeof(float)) != cudaSuccess) { q_dy = NULL; q_dy_cap = 0; return -7; }
+        q_dy_cap = (size_t)n_out;
+    }
+    if (!t_stream && cudaStreamCreateWithFlags(&t_stream, cudaStreamNonBlocking) != cudaSuccess) return -8;
+
+    /* One pinned host buffer for the whole group: copying every expert into the same buffer before the sync
+     * would race, and per-expert pinned buffers would be an allocation per call. */
+    static __thread float *g_yp = NULL; static __thread size_t g_yp_cap = 0;
+    const size_t tot = (size_t)n * (size_t)n_out;
+    if (g_yp_cap < tot) {
+        if (g_yp) cudaFreeHost(g_yp);
+        if (cudaHostAlloc((void **)&g_yp, tot * sizeof(float), cudaHostAllocDefault) != cudaSuccess) {
+            g_yp = NULL; g_yp_cap = 0; return -10;
+        }
+        g_yp_cap = tot;
+    }
+
+    if (stage_in(x, K) != 0) return -8;
+    if (cudaMemcpyAsync(q_dx, h_xp, (size_t)K * sizeof(float), cudaMemcpyHostToDevice, t_stream) != cudaSuccess) return -8;
+
+    const int warps = 8;
+    for (int i = 0; i < n; ++i) {
+        const size_t stride = g_iq_stride[slot[i]];
+        const size_t bstride = g_iq_bstride[slot[i]];
+        iq2_gemv_kernel<<<(n_out + warps - 1) / warps, warps * 32, 0, t_stream>>>(
+            (const unsigned char *)g_iq_d[slot[i]], q_dx, q_dy, nb_k, n_out, (int)stride, (int)bstride);
+        if (cudaGetLastError() != cudaSuccess) return -9;
+        if (cudaMemcpyAsync(g_yp + (size_t)i * n_out, q_dy, (size_t)n_out * sizeof(float),
+                            cudaMemcpyDeviceToHost, t_stream) != cudaSuccess) return -10;
+    }
+    if (cudaStreamSynchronize(t_stream) != cudaSuccess) return -10;
+
+    for (int i = 0; i < n; ++i) memcpy(ys[i], g_yp + (size_t)i * n_out, (size_t)n_out * sizeof(float));
+    return 0;
+}
+
 /* ---- Q6_K resident GEMV --------------------------------------------------------------------------------------
  * Q6_K is the type that actually owns attention in this model (blk.*.attn_q etc, 0.248 G elements per token), so this
  * is the GEMM that matters most. The index map is mirrored exactly from in2_dot_q6k_blk in gguf_reader.c, which is the

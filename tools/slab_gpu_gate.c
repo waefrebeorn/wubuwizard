@@ -33,6 +33,9 @@ extern const unsigned char *wubu_inkling2_map_ptr(gguf_ctx *, wubu_in2_tensor_t 
 extern int64_t gguf_raw_size(int ggml_type, int64_t n);
 extern int wubu_cuda_resident_iq2_matvec(long long ident, const void *w, unsigned long long wbytes,
                                          const float *x, int K, float *y, int n_out);
+extern int wubu_cuda_resident_iq2_group(int n, const long long *idents, const void *const *ws,
+                                        const unsigned long long *wbytes, const float *x, int K,
+                                        float *const *ys, int n_out);
 
 static double now_s(void)
 {
@@ -131,6 +134,37 @@ int main(int argc, char **argv)
         const double dt = now_s() - a;
         if (dt < gpu_group) gpu_group = dt;
     }
+
+    /* The batched entry: one launch sequence, one sync, for the whole group. This is the call the engine's
+     * parallel expert loop needs -- eight callers through the single-expert entry serialise on its mutex. */
+    long long g_ids[64]; const void *g_ws[64]; unsigned long long g_wb[64];
+    float *g_ys[64]; float *gyt = calloc((size_t)used * (size_t)2 * DFF, sizeof(float));
+    if (!gyt) { fprintf(stderr, "oom\n"); return 1; }
+    for (int e = 0; e < used; ++e) {
+        g_ids[e] = 1000 + layer * 100 + e;
+        g_ws[e] = base + (int64_t)e * per_expert;
+        g_wb[e] = (unsigned long long)per_expert;
+        g_ys[e] = gyt + (size_t)e * (size_t)2 * DFF;
+    }
+    double grp_best = 1e30, grp_worst = 0.0;
+    for (int rep = 0; rep < 5; ++rep) {
+        const double a = now_s();
+        const int rc = wubu_cuda_resident_iq2_group(used, g_ids, g_ws, g_wb, x, d, g_ys, 2 * DFF);
+        const double dt = now_s() - a;
+        if (rc != 0) { printf("group entry rc=%d\n", rc); return 1; }
+        if (dt < grp_best) grp_best = dt;
+    }
+    for (int e = 0; e < used; ++e) {
+        /* check the batched answers against the CPU path itself, not against the single-call output */
+        const int64_t elem = (int64_t)e * 2 * DFF * d;
+        if (in2_matvec_quant(ctx, t, elem, x, 2 * DFF, d, yc) != 0) { fprintf(stderr, "cpu rc\n"); return 1; }
+        const double r = rel_err(yc, g_ys[e], 2 * DFF);
+        if (r > grp_worst) grp_worst = r;
+    }
+    printf("group entry (one call, 8 experts): %.3f ms  worst rel vs cpu %.2e\n", grp_best * 1e3, grp_worst);
+    printf("  vs 8 single calls %.3f ms -> %.2fx   vs engine group 1.985 ms -> %.2fx\n",
+           gpu_group * 1e3, gpu_group / grp_best, 1.985e-3 / grp_best);
+
 
     const double gb = (double)(used * per_expert) / 1e9;
     const double macs = (double)used * 2.0 * DFF * d;

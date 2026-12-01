@@ -426,6 +426,21 @@ Two independent causes, both visible in that counter:
    in 7, type 17 in 6, 19 in 6, 22 in 5; down is type 40 in 7 and 42 in 17. A lane that speaks
    IQ2_XXS can only ever address a third of gate_up, and none of down.
 
-So the honest position: the per-expert lane is proven correct and 3.6x, and the engine integration is
-not a wiring problem -- it needs a batched multi-expert entry point and lanes for five more formats
-before it can beat the CPU where the CPU is actually spending its time.
+The obvious fix for cause 1 was a batched entry point, so I wrote one
+(`wubu_cuda_resident_iq2_group`: stage the activation once, launch all eight experts on one stream,
+one sync) and measured it against eight single calls:
+
+    group entry (one call, 8 experts): 0.526 ms  worst rel vs cpu 1.48e-07
+      vs 8 single calls 0.552 ms -> 1.05x
+      vs engine group   1.985 ms -> 3.77x
+
+**1.05x. The round trips were never the cost**, so the stated reason for the 8-way slowdown was wrong.
+What the arithmetic says instead: 1.37 MB in 68 us is ~20 GB/s, and the CPU path is ~5.7 GB/s per
+thread. This lane is ~3.5x the CPU because its kernel runs at 20 GB/s -- the kernel is the limit, not
+the call structure. (The engine's 156 -> 635 ms is therefore still unexplained by anything measured
+here: in the tool a call costs 68 us, in the engine the 49 card calls cost ~10 ms each. That gap is
+the next thing to measure -- slot re-uploads, contention across the eight threads, or both.)
+
+So the honest position: the per-expert lane is proven correct and 3.5x, its kernel is at 20 GB/s, and
+the engine integration needs lanes for five more formats (and a faster kernel) before it can beat the
+CPU where the CPU is actually spending its time.
