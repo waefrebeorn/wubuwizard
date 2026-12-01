@@ -212,6 +212,7 @@ Two things were learned the hard way, both worth more than the kernel:
 | IQ2_XS | 3.868 ms (1.59 GB/s) | 0.221 ms (27.8 GB/s) | **17.5x** | 1.6e-07 |
 | IQ2_S | 1.199 ms (5.67 GB/s, AVX2) | 0.074 ms (92.1 GB/s) | **16.2x** | 1.9e-07 |
 | NVFP4 | 8.012 ms (1.49 GB/s) | 0.190 ms (62.7 GB/s) | **42.1x** (31.6x vs `_fast`) | 1.3e-07 |
+| IQ1_S | 4.584 ms (0.90 GB/s) | 0.239 ms (17.4 GB/s) | **19.2x** | 3.1e-07 |
 
 IQ2_S (`tools/spike_iq2_s_gpu.cu`) is the third format: 82-byte blocks, `qh` supplying the grid
 high bits, two scale nibbles splitting the group into halves, x0.125 at the end -- and its reference
@@ -227,8 +228,31 @@ scale. Lane-per-16-element-sub-block, 256 contiguous bytes per warp step, LUT in
 Parity 4/4, rel 1.0e-07 .. 1.3e-07. The engine's `dot_row_nvfp4` runs at 1.49 GB/s, `dot_row_nvfp4_fast`
 at 1.99 GB/s, so the honest ratios are 42.1x and 31.6x respectively -- the second is the one to quote.
 
-Coverage after four kernels: Q2_0 1.513 + IQ2_XS 1.098 + IQ2_S 1.013 + NVFP4 1.246 + the existing
-IQ2_XXS kernel 1.142 = **6.01 GiB of 6.75 GiB (89 %)**. Remaining: IQ1_S (0.742 GiB).
+IQ1_S (`tools/spike_iq1_s_gpu.cu`) closes the set: 50-byte blocks, 1-bit grid with a per-group delta
+sign bit, gated against the engine's own `in2_dot_iq1s_f32`. Parity 4/4, rel 1.6e-07 .. 3.1e-07.
+
+**Coverage is now 100 %**: Q2_0 1.513 + IQ2_XS 1.098 + IQ2_S 1.013 + NVFP4 1.246 + IQ2_XXS 1.142 +
+IQ1_S 0.742 = **6.75 GiB of 6.75 GiB**, every format with a kernel that passes parity against a CPU
+implementation in this tree.
+
+## Five rules, each bought with a debugging cycle
+
+1. **One warp per output row; lanes stride a contiguous run of THAT row.** One thread per row
+   coalesces nothing and was 6.6x SLOWER than the CPU, not faster.
+2. **Divergent lookup tables go in `__device__`, never `__constant__`.** Constant memory broadcasts
+   only when every lane reads the same word. Moving a 4 KB grid cost one qualifier and bought 8x in
+   the IQ2_XS spike and 6.5x in the production MoE kernel.
+3. **Only test shapes the format allows.** IQ2_S/IQ1_S/XXS need `n_in % 256 == 0`; a "failure" at
+   n_in=1152 was the CPU oracle reading past the end of the input, not a kernel bug. Real tensors
+   confirm it: 1152 rows by 2304 dot-dimension.
+4. **Grid values can be SIGNED.** IQ1_S stores int8 in a uint64; reading it as `uint8_t` turned
+   -100 into +156 and produced results 500x off while looking plausible. The engine casts through
+   `_mm256_cvtepi8_epi32` -- signed. Check the cast, not just the index.
+5. **Compare against the path that would be replaced.** Timing IQ2_S against the scalar reference
+   gave 153x; against the AVX2 path production uses it is 16.2x. Same for NVFP4: 42.1x against
+   `dot_row_nvfp4`, 31.6x against `dot_row_nvfp4_fast`.
+
+Ten of these hypotheses were wrong at least once, and every one was caught by gating before timing.
 
 Projected to a 24-layer token, these two formats alone: **Q2_0 46.5 -> 2.8 ms, IQ2_XS 92.8 -> 5.3 ms**.
 
