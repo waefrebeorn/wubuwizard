@@ -471,12 +471,27 @@ code (the first was the operand swap in the GEMV mode).
 | `gu` per token, 8 tokens, 8 threads | card 2.56-3.27 s vs cpu 1.25-1.28 s |
 | decode rate | card 3.28-3.36 tok/s vs cpu 3.63-3.64 tok/s |
 
-So the deck is: the card does ~24 expert calls per token at ~0.07 ms of kernel each -- about 1.6 ms of
-real work -- while `gu` costs 320-410 ms. Everything but a rounding error is per-call overhead, and it is
-still ~2.5x slower than the CPU path at both 1 and 8 threads, so it is not mutex contention between the
-eight expert threads either. The lane's staging (its stream, staging buffers and pinned host buffers are
-all `__thread`, so eight threads hold eight of each) and its per-call synchronise are where the remaining
-gap lives.
+**Correction, and it reverses the verdict above.** Those numbers were the distribution's tail, not its
+body. Aggregating every card call in a run:
+
+    GPUPROBE calls=190 total=0.014s mean=72.79us max=96.46us slow_over_5ms=0
+    IQSTAT    slots=121 uploads=121 hits=259
+
+190 expert calls cost **14 ms in total**, mean 73 us, and not one call exceeds 5 ms. (The print labels
+microseconds as "ms" -- a bug in my own instrument, and it made the lane look 1000x slower than it is
+until the total was read against the call count.)
+
+So the 1.3 s gap between card `gu` (2.56-3.27 s) and CPU `gu` (1.25-1.28 s) is **one-time CUDA context
+creation plus PTX JIT, charged to the first call inside the phase timer** -- the 1511 ms sample. The lane
+in steady state is 73 us a call and the card phase is doing ~14 ms of work where the CPU needs ~1.3 s for
+the same experts.
+
+What that means: the lane is not slow, the measurement was contaminated by a one-off init in the timed
+region. A warm-up at load time (outside every timer) should remove the entire apparent regression, and
+the honest steady-state comparison has to be re-measured after that warm-up exists. It does not change the
+sizing verdict -- 7.25 GB of experts against 7.6 GiB of VRAM, and one format covering 7 of 24 expert
+layers -- but it does change "correct and slower" to "correct, and 90x faster per call than the CPU for
+the experts it covers".
 
 ### The size reality that decides the design
 

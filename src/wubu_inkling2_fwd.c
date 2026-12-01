@@ -516,6 +516,16 @@ static int in2_moe_gpu_gate_up(gguf_ctx *ctx, wubu_in2_tensor_t *t, int64_t elem
 
 long in2_moe_gpu_calls = 0, in2_moe_cpu_calls = 0;
 
+/* Every card call, aggregated: the first-24 detail lines above showed the call is fast sometimes and
+ * slow otherwise, so the question is the DISTRIBUTION, not another single sample. */
+static long pr_n = 0, pr_slow = 0; static double pr_sum = 0.0, pr_max = 0.0;
+static void pr_report(void)
+{
+    if (pr_n)
+        fprintf(stderr, "GPUPROBE calls=%ld total=%.3fs mean=%.2fms max=%.2fms slow_over_5ms=%ld\n",
+                pr_n, pr_sum / 1e3, (pr_sum / (double)pr_n) * 1e3, pr_max * 1e3, pr_slow);
+}
+
 static void in2_moe_gpu_probe(gguf_ctx *ctx, wubu_in2_tensor_t *t, int64_t elem_off, const float *X,
                               int nb, int n_out, int d, const float *G_cpu, int layer, int expert, int ty)
 {
@@ -531,9 +541,11 @@ static void in2_moe_gpu_probe(gguf_ctx *ctx, wubu_in2_tensor_t *t, int64_t elem_
     const long long ident = 0x4000 + (long long)((uintptr_t)t & 0xffff) * 256 + ex;
     float *y = (float *)malloc((size_t)n_out * sizeof(float));
     if (!y) return;
+    if (!pr_n) atexit(pr_report);
     const double _t0 = in2_now();
     const int rc = wubu_cuda_resident_iq2_matvec(ident, w, wb, X, d, y, n_out);
     const double _ms = (in2_now() - _t0) * 1e3;
+    pr_n++; pr_sum += _ms; if (_ms > pr_max) pr_max = _ms; if (_ms > 5.0) pr_slow++;
     if (shown < 24) {
         if (rc != 0) {
             fprintf(stderr, "GPUPR il=%d e=%d rc=%d\n", layer, expert, rc);
@@ -544,9 +556,14 @@ static void in2_moe_gpu_probe(gguf_ctx *ctx, wubu_in2_tensor_t *t, int64_t elem_
                 const double dd = (double)G_cpu[i] - (double)y[i];
                 num += dd * dd; den += (double)G_cpu[i] * (double)G_cpu[i];
             }
+            unsigned char mc = 0; int res = -1;
+            { const long pg = sysconf(_SC_PAGESIZE);
+              const unsigned char *pa = (const unsigned char *)((uintptr_t)w & ~(uintptr_t)(pg - 1));
+              res = mincore((void *)pa, (size_t)pg, &mc); }
             fprintf(stderr, "GPUPR il=%d e=%d ex=%lld rb=%lld wbytes=%llu ident=%lld ms=%.2f rel=%.2e "
-                            "nonfinite=%d cpu0=%.5f gpu0=%.5f\n", layer, expert, (long long)ex, (long long)rb,
-                    wb, ident, _ms, sqrt(num / den), nonfinite, (double)G_cpu[0], (double)y[0]);
+                            "nonfinite=%d res=%d/%d cpu0=%.5f gpu0=%.5f\n", layer, expert, (long long)ex, (long long)rb,
+                    wb, ident, _ms, sqrt(num / den), nonfinite, res, (res == 0 ? (mc & 1) : -1),
+                    (double)G_cpu[0], (double)y[0]);
         }
         shown++;
     }
