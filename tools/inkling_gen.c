@@ -136,6 +136,50 @@ static void fault_now(unsigned long long *flt, unsigned long long *rd_bytes, uns
  * is; this name stays because the call sites read better with it. */
 static double wall_now(void) { return wubu_now_s(); }
 
+/* Token selection. Greedy by default (unchanged); IN2_TEMP > 0 turns on sampling with optional top-k. The generator
+ * could only ever emit the argmax, which makes a repetition loop indistinguishable from a numerical fault: a small
+ * model asked "the capital of Kazakhstan is" answers "Astana" once and then repeats it forever under greedy decoding,
+ * and that is the model, not the engine. Sampling is also the only way to judge coherence at all -- greedy output on a
+ * weak model is a loop by construction, so a parity gate against a greedy reference cannot see quality. */
+static unsigned long long g_rng = 0;
+static int pick_token(const float *logits, int V)
+{
+    const char *te = getenv("IN2_TEMP");
+    const double T = te ? atof(te) : 0.0;
+    if (!(T > 0.0)) {                       /* greedy: exact previous behaviour */
+        int best = 0; float bv = -1e30f;
+        for (int i = 0; i < V; ++i) if (logits[i] > bv) { bv = logits[i]; best = i; }
+        return best;
+    }
+    if (!g_rng) { const char *se = getenv("IN2_SEED"); g_rng = se ? strtoull(se, NULL, 10) : 0x9E3779B97F4A7C15ULL; }
+    const char *ke = getenv("IN2_TOP_K");
+    int K = ke ? atoi(ke) : 0;
+    if (K <= 0 || K > V) K = V;
+    /* top-K by value, K small: selection without sorting the vocabulary */
+    int idx[512];
+    double val[512];
+    int n = 0;
+    float mx = -1e30f;
+    for (int i = 0; i < V; ++i) if (logits[i] > mx) mx = logits[i];
+    for (int i = 0; i < V; ++i) {
+        const double l = (double)logits[i];
+        if (n < K) { idx[n] = i; val[n] = l; ++n; }
+        else {
+            int worst = 0;
+            for (int j = 1; j < n; ++j) if (val[j] < val[worst]) worst = j;
+            if (l > val[worst]) { idx[worst] = i; val[worst] = l; }
+        }
+    }
+    double sum = 0.0;
+    for (int j = 0; j < n; ++j) { val[j] = exp((val[j] - (double)mx) / T); sum += val[j]; }
+    g_rng ^= g_rng >> 12; g_rng ^= g_rng << 25; g_rng ^= g_rng >> 27;
+    double u = (double)((g_rng * 2685821657736338717ULL) >> 11) / 9007199254740992.0;
+    u *= sum;
+    double c = 0.0;
+    for (int j = 0; j < n; ++j) { c += val[j]; if (u <= c) return idx[j]; }
+    return idx[n - 1];
+}
+
 int main(int argc, char **argv)
 {
     const double t_proc = wall_now();
@@ -328,9 +372,7 @@ int main(int argc, char **argv)
             ++n_forward;
             if (rc != WUBU_INKLING2_OK) { free(la); return rc; }
             used_cache = 1;
-            int best = 0; float bv = -1e30f;
-            for (int i = 0; i < cfg.vocab_size; ++i) if (logits[i] > bv) { bv = logits[i]; best = i; }
-            toks[n] = best; ++n; ++produced;
+            toks[n] = pick_token(logits, cfg.vocab_size); ++n; ++produced;
             /* draft: longest suffix of the history seen earlier, take up to K tokens that followed it */
             int nd = 0, draft[16];
             if (produced < n_gen) {
@@ -413,8 +455,17 @@ int main(int argc, char **argv)
         fault_now(&f1, &r1, &o1);
         if (rc != WUBU_INKLING2_OK) { fprintf(stderr, "step %d rc=%d\n", step, rc); return rc; }
         used_cache |= incremental;
-        int best = 0; float bv = -1e30f;
-        for (int i = 0; i < cfg.vocab_size; ++i) if (logits[i] > bv) { bv = logits[i]; best = i; }
+        /* The oracle calls this seam `logprobs` (project-maya ref/inkling2.py dumps log_softmax per position). The
+         * engine had no full-vector dump at all, only IN2_TOPK's five values, so no logit-vector gate against the
+         * oracle was possible. Dump the raw logits for every position; seam_cmp converts both sides to log-softmax. */
+        if (getenv("IN2_DUMP_LOGITS")) {
+            static FILE *lf = NULL;
+            if (!lf) lf = fopen(getenv("IN2_DUMP_LOGITS"), "wb");
+            if (lf) { fwrite(logits, sizeof(float), (size_t)cfg.vocab_size, lf); fflush(lf); }
+        }
+        /* This is the loop that actually emits tokens; the pick must go through the sampler or IN2_TEMP is ignored
+         * here and every seed produces the greedy string (measured: three seeds, identical output). */
+        int best = pick_token(logits, cfg.vocab_size); float bv = logits[best];
         toks[n] = best;
         const double t_after = wall_now();
         const double dt = t_after - t_step;

@@ -4649,3 +4649,41 @@ Next, in order: run the oracle on the GPU interpreter above with `--dump-dir`, c
 the engine with `tools/parity/seam_cmp.py`, then add per-layer dumps to the wrapper (instrumentation only — never
 arithmetic) and walk outward from the embedding, stopping at the first seam whose `rel_L2` exceeds 1e-6. A tolerance is
 not to be touched on the way.
+
+## The logit gate exists now, and it is red (measured 2026-12-01)
+
+`tools/parity/logit_gate.py` compares the engine against the float64 oracle over the whole vocabulary, per position.
+It is the gate `tools/oracle_gate.sh` cannot be: that one compares the engine to a golden of the engine. Both
+directions were proven before it was trusted — identical input gives `PARITY OK` (rel_L2 4.857e-10), the engine gives
+`PARITY FAIL`.
+
+Two things had to be right before the number meant anything, and both were wrong on the first attempt:
+
+- **The alignment is not index-for-index.** The oracle is teacher-forced over 6 fed tokens and returns a row per fed
+  position (row i predicts token i+1); the engine is a generator whose first row is the prediction after the whole
+  3-token prompt. So engine row i is oracle row i+2. Comparing without the offset produced rel_L2 0.15-0.33 at *every*
+  row — a catastrophic-looking result that measured my alignment, not the model.
+- **The vocabulary has to be sliced.** The file carries `vocab_size 201024` (padded) and `vocab_size_unpadded 200058`;
+  the tokenizer has 200058 tokens and the oracle scores only those, while the engine computes all 201024. Different
+  domains, and a different log-softmax normaliser over the difference.
+
+Aligned and sliced:
+
+    engine[0] vs oracle[2]  eng     220  orc     220  cos 0.998195989  rel_L2 6.049e-02  FAIL
+    engine[1] vs oracle[3]  eng   41876  orc   41876  cos 0.997089217  rel_L2 1.339e-01  FAIL
+    engine[2] vs oracle[4]  eng   30911  orc   30911  cos 0.997242758  rel_L2 8.140e-02  FAIL
+    engine[3] vs oracle[5]  eng  149884  orc      11  cos 0.995331664  rel_L2 9.655e-02  FAIL
+
+So: the first three generated tokens agree with the reference on argmax and the fourth does not — which matches the
+older table in this document and pins the first wrong token as the fourth, not the fifth. But **none** of the four is
+anywhere near a gate of cos 0.999999 / rel_L2 1e-6; the agreement on argmax was hiding a distribution that is 6-13 %
+off in L2 at every position. Two engines that pick the same token for different reasons is not parity, which is
+exactly the "do not treat same top-1 as parity" warning already in this document, now with a number behind it.
+
+`IN2_DUMP_LOGITS=<file>` is new: the engine had no full-vector logit dump at all, only `IN2_TOPK`'s five values, so no
+logit-vector gate was possible. It writes raw float32, `vocab_size` per position.
+
+Next: the oracle dumped **578 seams** (29 MB) — `embd`, `logprobs`, and per visit `q k v r out k_conv v_conv attn_gated
+attn_out ffn_out picks`, plus `loop_q_in`/`loop_ffn_in` for the 24 stored layers. Walk outward from `embd` and stop at
+the first seam over tolerance. `picks` (MoE routing) is the one to look at first: it is discrete, so it either matches
+or it does not, and a mismatch there means structure rather than precision.
