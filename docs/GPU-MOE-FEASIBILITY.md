@@ -926,3 +926,35 @@ within tolerance.
 stale binary. Rebuilt the right one (timestamp checked against the clock), re-ran, and it is genuinely 15/15 on
 the changed code: 4.08 tok/s on gen_fast. The lesson is the same one this file keeps relearning -- a verification
 step is only evidence if you confirm *what* it ran.
+
+## WITHDRAWN: the "free 8 %" from OMP_WAIT_POLICY=active -- it is a 12x regression here
+
+The section above claimed +8 % from making the OpenMP workers spin, and I made it the default with a one-time
+re-exec. Later the same binary measured **0.30 tok/s**. Isolated, reproduced, three ways:
+
+    default (no re-exec)                3.66 tok/s
+    OMP_WAIT_POLICY=passive             3.68 tok/s
+    OMP_WAIT_POLICY=active              0.31 tok/s      <- 12x slower
+    IN2_WAIT_ACTIVE=1 (new opt-in)      0.31 tok/s
+
+**The gain does not reproduce and the flag is withdrawn as a default.** It is now opt-in (`IN2_WAIT_ACTIVE=1`)
+so the harmful path stays reachable for anyone who wants to probe it, and the default is the state that has
+been measured thousands of times.
+
+The cause is documented, not guessed. `libgomp`'s own manual: with `OMP_WAIT_POLICY=ACTIVE` the spin count
+defaults to **30 billion** iterations, while unset it is 300 000 and with PASSIVE it is zero
+(https://gcc.gnu.org/onlinedocs/libgomp/OMP_005fWAIT_005fPOLICY.html, and the `GOMP_SPINCOUNT` entry which
+states those defaults). And the BOLT paper (Iwasaki et al., ANL, PACT 2019) states the consequence directly:
+the active policy "imposes immense overheads when oversubscription happens (e.g., parallelism is nested)".
+
+This engine nests: `in2_matvec_quant` is called from inside the MoE's `omp parallel for` over experts. Eight
+workers each spinning through a 30-billion-iteration budget while a nested region wants the same cores is
+exactly the oversubscription case that paper names. The earlier +8 % came from runs where that nesting was not
+being exercised; the number was real in that state and false as a general claim, and I generalised it without
+testing the nested case. That is the same error as the rest of this file, one level up: not a broken
+instrument, but an unstated precondition.
+
+Two things stand. The message-gate vectorisation is still good and still 15/15 identical: `gate` 0.149 -> 0.085
+under the *default* policy, i.e. a 43 % cut of that component measured on the safe path. And the end-to-end
+number for this line is now honest and modest: ~3.65-3.77 tok/s, with `mm` (0.182) the largest remaining part of
+the q phase, not `gate`.

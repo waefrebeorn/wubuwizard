@@ -190,6 +190,11 @@ static void in2_keep_workers_spinning(char **argv)
 {
     static const char *kMark = "IN2_REEXEC_WAIT";
     if (getenv(kMark)) return;                     /* already re-executed: never loop */
+    /* INVERTED. This defaulted to active after it measured +8 % (3.59 -> 3.87 tok/s, three runs, pinned).
+     * It then measured 0.30 tok/s -- twelve times SLOWER -- on the same binary path, three runs,
+     * reproducible: active 0.30 / passive 3.68 / no re-exec 3.66. Until that is understood the safe
+     * state is the one that was measured thousands of times, so the spin is now opt-in. */
+    if (!getenv("IN2_WAIT_ACTIVE")) return;
     if (getenv("OMP_WAIT_POLICY")) return;         /* the caller chose, including passive */
     if (getenv("IN2_NO_REEXEC")) return;           /* escape hatch for debuggers and profilers */
     setenv(kMark, "1", 1);
