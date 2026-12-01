@@ -1300,3 +1300,25 @@ The lesson generalises past this function: `omp simd` looks like parallelisation
 not scale with `OMP_NUM_THREADS` should be suspected of that before its memory traffic is blamed. Every earlier
 "bandwidth-bound" reading of this block (11.5 ms at 42 GB/s, arithmetic that agreed to three digits) was a coincidence
 of a serial loop that happened to cost what its bytes would have cost on eight threads.
+
+### The MoE is saturated: TOKW proves there is no serialised remainder in it (2026-12-02)
+
+Burned by the gate block, I applied the same thread test to the MoE before trusting "at the ceiling":
+
+    [7] mlp+moe @8 threads: 33.92 ms/tok      @4 threads: 50.80 ms/tok      (1.50x, not 2.00x)
+
+1.5x from doubling the threads is the signature of AVX2 unpack saturation across SMT siblings, not of a serial
+remainder -- but that is an inference, so here is the measurement. `TOKW`, printed from the timers the engine already
+keeps (thread-time, summed across threads):
+
+    gu=145.62  act=9.60  dn=70.21  acc=0.12  ms/tok   |  route=2.31  region=29.91
+
+    gu+act+dn+acc = 225.55 ms of thread-time / 8 threads = 28.2 ms wall, against a measured 29.91 ms region.
+
+The region is accounted for, to within 6 %, by matvec and activation work alone. Routing is 2.31 ms. There is no
+unmeasured remainder and no single-threaded section to rescue: gate/up is 65 % of the work, down is 31 %, and both sit
+on the IQ unpack path that earlier measured 12.4 GMAC/s/core, which is llama.cpp's own AVX2 ceiling for those formats.
+
+So the MoE really is at its ceiling, and this time the claim rests on a sum that closes rather than on an absence of
+ideas. The gate block was the anomaly -- a `simd` pragma hiding a single thread -- and it is now the only one found in
+a tree where `omp simd` appears exactly once.

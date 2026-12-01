@@ -605,6 +605,10 @@ int main(int argc, char **argv)
           fprintf(stderr, "GATEW %ld visits | %.2f ms/tok | %.1f us/visit\n",
                   in2_gate_n, 1e3 * in2_gate_sec / n_gen,
                   in2_gate_n ? 1e6 * in2_gate_sec / (double)in2_gate_n : 0.0); }
+        { extern double in2_tk_gu, in2_tk_act, in2_tk_dn, in2_tk_acc, in2_tk_route, in2_tk_region;
+          fprintf(stderr, "TOKW ms/tok  gu=%.2f act=%.2f dn=%.2f acc=%.2f | route=%.2f region=%.2f\n",
+                  1e3 * in2_tk_gu / n_gen, 1e3 * in2_tk_act / n_gen, 1e3 * in2_tk_dn / n_gen,
+                  1e3 * in2_tk_acc / n_gen, 1e3 * in2_tk_route / n_gen, 1e3 * in2_tk_region / n_gen); }
     }
     if (getenv("IN2_PERF")) {
         extern double in2_fph[8], in2_kvproj_sec, in2_kvconv_sec;
