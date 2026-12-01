@@ -362,3 +362,39 @@ decides whether this ships. A 16x kernel on a phase that is 31 % of the forward 
   residency policy that uploads lazily will stall on the first token that hits a cold expert.
 - No measurement yet of GPU vs CPU numerics for IQ2_XXS dequant — the CPU path has its own
   quantisation error budget, and parity must be gated, not assumed.
+
+## The CPU baseline the GPU has to beat, and why the two MoE paths are not the same one
+
+`moe_bench` times the 8-expert gate_up group exactly as decode calls it (nb=1, n_out = 2*d_ff rows of
+d_model). Layer 12, type 16 (IQ2_XXS), 2304 x 2304 per expert:
+
+    best 1.985 ms   21.40 GMAC/s   10.9 MB/group   floor@50GB/s 0.22 ms -> 9.1x
+
+**9.1x above the memory floor.** The CPU expert GEMV is not waiting on DRAM, it is waiting on the
+dequant unpack -- which is what the batching experiment showed from the other direction (four tokens
+through one slab: the same MACs per token, a quarter of the bytes, 17 % longer).
+
+That sets the prize in measured units rather than a percentage: gate_up is 1.985 ms per layer visit
+and the layer is visited 24 times per token, so about 47.6 ms of the 94 ms MoE wall is this one
+group. At the 16x the IQ2_XXS GPU kernel measured against the AVX2 path, that group becomes ~3 ms and
+a 275 ms token becomes ~205 ms (+34 %).
+
+Which brings up the structural fact that decides how to get it: **there are two MoE implementations in
+this tree, and the one that runs this model's token has no GPU path at all.**
+
+| path | who calls it | GPU? |
+|---|---|---|
+| `src/wubu_moe.c` -> `wubu_model_gpu_moe_experts` | `wubu_backend_cuda.c` (other model families) | yes, but `src/gpu_moe_kernel.cu` fixes `D_FF 512 / D_MODEL 2048` inside the .cu |
+| the expert loop in `src/wubu_inkling2_fwd.c` | the inkling2 token — the thing this document is about | **no** |
+
+The guard at `src/wubu_model_gpu.cu:995` does pass the runtime `WUBU_DIMS` (not a literal copy of the
+kernel's constants), so for this model it correctly answers "not supported" and the GPU path declines.
+The reason no `GPU MoE SKIPPED` line appears during a decode is simpler and worse: the inkling2
+forward never calls that function at all.
+
+So the integration is not "flip a flag". What is already built and unused is the useful part:
+`src/wubu_cuda_iq2.cu` exposes a dimension-generic, identity-resident stack
+(`wubu_cuda_resident_iq2_matvec`, `_q2_`, `_q6k_`, `_iq2s_`, `_q2_multi`, `_q2q8_nt`) that takes
+arbitrary `K`/`rows`/`row_bytes` and keeps the slab in VRAM by id — exactly the shape this expert loop
+needs, with no caller in the engine. The remaining work is to call it from `wubu_inkling2_fwd.c`
+behind a flag and gate each expert's result against the CPU path before it is allowed to contribute.
