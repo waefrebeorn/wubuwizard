@@ -1764,3 +1764,22 @@ specifically. Worth stating plainly rather than discovering it as a wrong token.
 What remains for a two-stream batched step: set `conv_stream` per token inside the layer (from the token's stream), size the
 cache with `IN2_KV_STREAMS=2`, give each stream a non-overlapping `base`, and the existing `jlo = max(window, base)` bound
 (step 2) does the isolation for free. Then the disjoint probe can finally be rewritten as two real streams.
+
+### Closing the snapshot gap: conv save/restore now spans every stream (2026-12-02)
+
+The gap flagged one step ago is closed. `in2_kv_conv_save()`/`_restore()` sized their copy from `n_visit * 3 * dim`, which
+covers stream 0's history and silently leaves any other stream's conv rows un-snapshotted -- a restore would then rebuild a
+second stream's past out of the first stream's rows. Both now use `n_stream * n_visit * 3 * dim`, and the `ksnap`/`vsnap`
+allocations were raised to match, because a save larger than its buffer is a heap overflow rather than a wrong answer.
+
+The env read is a single `in2_kv_nstream_cfg()` helper with one static, so two buffer sizes cannot disagree about the stream
+count.
+
+Verified at the default (`IN2_KV_STREAMS` unset -> 1): offsets unchanged, snapshot unchanged.
+
+    GATE PASS: 15/15 oracle tokens identical
+    8.97-9.15 tok/s  (thermal noise around the 9.35 baseline; two runs in this window landed 9.15 and 8.97)
+
+Remaining for a two-stream step, unchanged and now only wiring: set `conv_stream` per token in the layer, run the cache with
+`IN2_KV_STREAMS=2`, give each stream a non-overlapping `base`. The isolation then comes from two pieces already in the tree --
+the per-stream conv history and `jlo = max(window, base)`.

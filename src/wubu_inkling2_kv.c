@@ -51,6 +51,8 @@ static int in2_kv_row_slot(const in2_kv_t *kv, int visit, int pos)
     return pos % cap;
 }
 
+static int in2_kv_nstream_cfg(void);
+
 int in2_kv_init(in2_kv_t *kv, int n_visit, int dim, int window, int n_pos_cap)
 {
     if (!kv || n_visit <= 0 || dim <= 0 || n_pos_cap <= 0) return -1;
@@ -112,8 +114,8 @@ int in2_kv_init_pervisit(in2_kv_t *kv, int n_visit, int dim, int window, const i
     kv->n_row_total = nrows;
     kv->kpostag = (int *)calloc(nrows, sizeof(int));
     kv->vpostag = (int *)calloc(nrows, sizeof(int));
-    kv->ksnap = (float *)malloc(sizeof(float) * (size_t)n_visit * 3u * (size_t)dim);
-    kv->vsnap = (float *)malloc(sizeof(float) * (size_t)n_visit * 3u * (size_t)dim);
+    kv->ksnap = (float *)malloc(sizeof(float) * (size_t)in2_kv_nstream_cfg() * (size_t)n_visit * 3u * (size_t)dim);
+    kv->vsnap = (float *)malloc(sizeof(float) * (size_t)in2_kv_nstream_cfg() * (size_t)n_visit * 3u * (size_t)dim);
     /* Measured with the f32 shadow check (IN2_TQ_VERIFY): a stored row has norm ~24.87 and quantising it at b=4
      * leaves 0.31-0.39 absolute error (1.6 %), which is enough to change greedy output on this model; at b=6 it is
      * ~0.12 (0.5 %) and the answer is correct. So clamp below 6 rather than emit a wrong answer. */
@@ -193,11 +195,7 @@ int in2_kv_init_pervisit(in2_kv_t *kv, int n_visit, int dim, int window, const i
     /* One conv history per stream: the 4-tap histories are per sequence, so two streams sharing this cache must not
      * convolve against each other's last three rows. n_stream = 1 keeps the buffer and every offset below byte-for-byte
      * what they were. */
-    {
-        const char *_ns = getenv("IN2_KV_STREAMS");
-        kv->n_stream = _ns ? atoi(_ns) : 1;
-        if (kv->n_stream < 1) kv->n_stream = 1;
-    }
+    kv->n_stream = in2_kv_nstream_cfg();
     kv->conv_stream = 0;
     kv->kraw = (float *)calloc((size_t)kv->n_stream * (size_t)n_visit * 3u * (size_t)dim, sizeof(float));
     kv->vraw = (float *)calloc((size_t)kv->n_stream * (size_t)n_visit * 3u * (size_t)dim, sizeof(float));
@@ -205,6 +203,16 @@ int in2_kv_init_pervisit(in2_kv_t *kv, int n_visit, int dim, int window, const i
     kv->n_stored = 0;
     kv->n_pos_hi = 0;
     return 0;
+}
+
+/* Streams sharing one cache. Read once: the conv history and its snapshot are both indexed [stream][visit][3][dim],
+ * so this number decides two buffer sizes. Default 1 keeps every offset identical to the single-stream engine. */
+static int in2_kv_nstream_cfg(void);   /* defined below; used by the buffers above */
+static int in2_kv_nstream_cfg(void)
+{
+    static int n = -1;
+    if (n < 0) { const char *s = getenv("IN2_KV_STREAMS"); n = s ? atoi(s) : 1; if (n < 1) n = 1; }
+    return n;
 }
 
 void in2_kv_free(in2_kv_t *kv)
@@ -375,7 +383,9 @@ void in2_kv_store_post_v(in2_kv_t *kv, int visit, int pos, const float *row)
 int in2_kv_conv_save(in2_kv_t *kv)
 {
     if (!kv || !kv->ksnap || !kv->vsnap || !kv->kraw || !kv->vraw) return -1;
-    const size_t n = (size_t)kv->n_visit * 3u * (size_t)kv->dim;
+    /* Every stream's history, not just stream 0's: a snapshot that covered one stream would restore a second stream's
+     * conv rows from the first stream's past. */
+    const size_t n = (size_t)kv->n_stream * (size_t)kv->n_visit * 3u * (size_t)kv->dim;
     memcpy(kv->ksnap, kv->kraw, n * sizeof(float));
     memcpy(kv->vsnap, kv->vraw, n * sizeof(float));
     return 0;
@@ -384,7 +394,7 @@ int in2_kv_conv_save(in2_kv_t *kv)
 void in2_kv_conv_restore(in2_kv_t *kv)
 {
     if (!kv || !kv->ksnap || !kv->vsnap || !kv->kraw || !kv->vraw) return;
-    const size_t n = (size_t)kv->n_visit * 3u * (size_t)kv->dim;
+    const size_t n = (size_t)kv->n_stream * (size_t)kv->n_visit * 3u * (size_t)kv->dim;
     memcpy(kv->kraw, kv->ksnap, n * sizeof(float));
     memcpy(kv->vraw, kv->vsnap, n * sizeof(float));
 }
