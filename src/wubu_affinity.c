@@ -163,14 +163,21 @@ void *wubu_huge_alloc(size_t bytes) {
 #endif
 }
 
-/* Zeroed variant, for arenas that need calloc semantics (the KV quantised storage does). */
+/* Zeroed variant, for arenas that need calloc semantics (the KV quantised storage does).
+ *
+ * It must be 2 MB ALIGNED as well as hinted. A plain calloc returns a page-aligned mapping, and
+ * THP cannot fault a huge page into a VMA that is not 2 MB aligned -- measured: calloc + madvise +
+ * 256 MB touched gave AnonHugePages=0 kB and thp_fault_alloc delta 0, while the aligned variant
+ * faults huge pages immediately. So: aligned alloc, hint, then zero by hand. */
 void *wubu_huge_calloc(size_t n, size_t sz) {
 #if defined(__linux__)
     if (n && sz > SIZE_MAX / n) return NULL;
     const size_t bytes = n * sz;
-    void *p = calloc(1, bytes);
-    if (!p) return NULL;
-    if (bytes >= (size_t)2 << 20) wubu_hint_thp(p, bytes);   /* only worth hinting when large */
+    if (bytes < ((size_t)2 << 20)) return calloc(n, sz);   /* small: not worth aligning */
+    void *p = NULL;
+    if (posix_memalign(&p, (size_t)2 << 20, bytes) != 0) return NULL;
+    memset(p, 0, bytes);
+    wubu_hint_thp(p, bytes);
     return p;
 #else
     return calloc(n, sz);
