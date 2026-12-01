@@ -120,6 +120,8 @@ typedef struct {
     wubu_in2_tensor_t q_inp_norm, k_inp_norm, v_inp_norm, k_conv_proj, v_conv_proj;
     /* loop layers only: 4 control slots x {down, gain, forget} */
     wubu_in2_tensor_t loop_down[4], loop_gain[4], loop_forget[4];
+    wubu_in2_tensor_t loop_msg_query;   /* [4, d] roles q, moe, k, v -- the published file carries these per block and
+                                         * has NO global loop_res_query / loop_kv_res_query. */
     int is_full_attn;
     int is_loop_layer;
 } wubu_in2_layer_t;

@@ -3083,6 +3083,15 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
                                                      d, cfg->loop_gate_rank, eps, gated);
                 else                memcpy(gated, mixh + (size_t)t * d, sizeof(float) * d);
                 if (g_k && s == 1) memcpy(g_k + (size_t)t * d, gated, sizeof(float) * d);
+                /* IN2_DUMP_QDIR: the oracle's `loop_q_in` is exactly this -- the control() output for slot 0 BEFORE
+                 * the input norm. Passes 2 and 3 are the wrong ones, and this seam exists on both sides only for them,
+                 * which is the reference saying where to look. */
+                if (s == 0 && getenv("IN2_DUMP_QDIR")) {
+                    char pl[600];
+                    snprintf(pl, sizeof pl, "%s/blk.%d.v%d.loop_q_in.bin", getenv("IN2_DUMP_QDIR"), il, g_visit);  /* vvis is declared below; g_visit is its source */
+                    FILE *lf = fopen(pl, "ab");
+                    if (lf) { fwrite(gated, sizeof(float), (size_t)d, lf); fclose(lf); }
+                }
                 in2_rmsnorm(gated, an, d, eps, dst + (size_t)t * d);
                 free(gated);
             }
@@ -3691,9 +3700,11 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
             FILE *ff = fopen(pf, "ab");
             if (ff) { fwrite(mo, sizeof(float), (size_t)n_tok * (size_t)d, ff); fclose(ff); }
         }
+        /* Per VISIT, not per layer: each forward call runs all three loop passes, so a per-layer file interleaves them
+         * and its row 3 is pass 2's first token, not token 3. That cost two wrong conclusions in INKLING2-PARITY.md. */
         if (getenv("IN2_DUMP_OUT")) {
-            char po[512];
-            snprintf(po, sizeof po, "%s/blk.%d.out.bin", getenv("IN2_DUMP_OUT"), il);
+            char po[640];
+            snprintf(po, sizeof po, "%s/blk.%d.v%d.out.bin", getenv("IN2_DUMP_OUT"), il, vvis);
             FILE *of = fopen(po, "ab");
             if (of) { fwrite(h, sizeof(float), (size_t)n_tok * (size_t)d, of); fclose(of); }
         }

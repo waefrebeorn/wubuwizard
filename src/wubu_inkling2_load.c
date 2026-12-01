@@ -106,6 +106,10 @@ int wubu_inkling2_load(gguf_ctx *ctx, const wubu_inkling2_cfg_t *cfg, wubu_inkli
         resolve_layer(ctx, il, "exp_probs_b.bias",        base, &L->exp_bias,  1);
         resolve_layer(ctx, il, "ffn_post_conv.weight",    base, &L->ffn_post_conv, 1);
         resolve_layer(ctx, il, "ffn_res_query.weight",    base, &L->ffn_res_q, 1);
+        /* Optional, because only the 12 loop-core blocks carry one. This is the tensor the published file has
+         * instead of the two globals, and until now nothing resolved it: the forward asked for the global names,
+         * got NULL, and silently ran every loop pass with no messages at all. */
+        resolve_layer(ctx, il, "loop_msg_query.weight",   base, &L->loop_msg_query, 0);
 
         /* Optional: per-expert scales (20 of 24 layers) - the runtime multiplier that takes the
          * expert weights from +-hundreds down to the same range as the dense tensors. */

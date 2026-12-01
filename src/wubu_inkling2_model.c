@@ -154,6 +154,38 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
 
     float *qres = global_f32(ctx, "loop_res_query.weight");
     float *qkv  = global_f32(ctx, "loop_kv_res_query.weight");
+    /* THE PUBLISHED FILE HAS NO GLOBALS. It carries blk.N.loop_msg_query.weight [4, d] per core block, in the spec's
+     * role order (q, moe, k, v), and `test -e` on the two global names returns nothing -- verified by enumerating
+     * the GGUF: loop_res_query 0 tensors, loop_kv_res_query 0, loop_msg_query 12. The forward asked for the global
+     * names, got NULL, and line ~340 therefore passed msgs = NULL to every loop pass, so passes 2 and 3 ran as if
+     * they were pass 1. That is the measured defect: pass 1 matched the reference at 1.4e-07 on every token and the
+     * later passes were 0.37-0.69 off, and the reference dumps its message seams only for the later passes.
+     * Assemble the two globals from the per-block tensors, same rows, same order as the reference's own wrapper. */
+    int q_owned = 0;
+    const int n_core = cfg->loop_core_end - cfg->loop_core_start;
+    if ((!qres || !qkv) && n_core > 0) {
+        float *ar = (float *)calloc((size_t)2 * n_core * d, sizeof(float));
+        float *ak = (float *)calloc((size_t)2 * n_core * d, sizeof(float));
+        if (ar && ak) {
+            int n_found = 0;
+            for (int li = 0; li < n_core; ++li) {
+                const wubu_in2_layer_t *Lc = &m->layer[cfg->loop_core_start + li];
+                int64_t nn = 0;
+                float *q4 = in2_tensor_to_f32(ctx, &Lc->loop_msg_query, &nn);
+                if (!q4 || nn < (int64_t)4 * d) { free(q4); continue; }
+                memcpy(ar + (size_t)(2 * li) * d,     q4,            sizeof(float) * (size_t)d);  /* q    */
+                memcpy(ar + (size_t)(2 * li + 1) * d, q4 + (size_t)d, sizeof(float) * (size_t)d); /* moe  */
+                memcpy(ak + (size_t)(2 * li) * d,     q4 + 2 * (size_t)d, sizeof(float) * (size_t)d); /* k */
+                memcpy(ak + (size_t)(2 * li + 1) * d, q4 + 3 * (size_t)d, sizeof(float) * (size_t)d); /* v */
+                free(q4);
+                ++n_found;
+            }
+            if (n_found == n_core) { qres = ar; qkv = ak; q_owned = 1; }
+            else { free(ar); free(ak); }
+            if (getenv("IN2_MSGQ_TRACE"))
+                fprintf(stderr, "MSGQ assembled from %d/%d per-block loop_msg_query tensors\n", n_found, n_core);
+        }
+    }
     /* The reference has ONE message-query tensor of [n_core, 4, d]: four queries per loop layer. The four roles
      * therefore come from four consecutive rows of loop_res_query.weight, not from a second tensor. Dump the rows
      * so the row->role order can be settled against the reference's softmax instead of assumed. */
@@ -372,7 +404,8 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
     }
 
 
-    free(qres); free(qkv); free(msgs); free(pre_h); free(prev_h); free(prev_blocks);
+    if (q_owned) { free(qres); free(qkv); }   /* only the assembled pair is ours; global_f32 borrows from the cache */
+    free(msgs); free(pre_h); free(prev_h); free(prev_blocks);
     if (rc != WUBU_INKLING2_OK) { free(blocks); return rc; }
 
     float *fin = (float *)malloc(sizeof(float) * d);

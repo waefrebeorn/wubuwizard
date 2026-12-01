@@ -4911,3 +4911,58 @@ tensor itself and the gate that mixes it.
 Lesson for the harness, worth more than the bug: **an appended dump has no row identity.** Every dump used in a
 comparison needs its (pass, token) recorded — a filename per visit, or a header — or the comparison silently measures
 row order. Two of my three wrong conclusions in this document came from exactly that.
+
+## FIXED: the published file has no global loop queries, and the engine asked for them by name (2026-12-01)
+
+The loop passes were not wrong. They were **empty**.
+
+`wubu_inkling2_model.c` decided whether a pass gets messages with
+
+    RUN_LAYER(il, (qres && qkv && n_src_cur > 0) ? msgs : NULL);
+
+where `qres = global_f32(ctx, "loop_res_query.weight")` and `qkv = global_f32(ctx, "loop_kv_res_query.weight")`.
+Enumerating the actual GGUF:
+
+    loop_res_query       0 tensors
+    loop_kv_res_query    0 tensors
+    loop_msg_query      12 tensors   (blk.6 .. blk.17)
+
+The published file carries the queries **per block**, not as two globals. So both lookups returned NULL, the conditional
+evaluated false on every pass, and `msgs` was NULL for passes 2 and 3 — they ran exactly as pass 1. The loader's own
+comment even recorded the shape of it ("the published file has no global with this name: it carries a per-block
+blk.N.loop_msg_query.weight instead") while the forward asked for the missing global by name and got nothing. Nothing
+warned: `resolve_global(..., 0)` marked the absence optional, and the forward's fallback was silence.
+
+That is exactly the measurement profile: pass 1 matched the reference at 1.4e-07 on every token, later passes were
+0.37-0.69 off, and the reference emits its `loop_q_in`/`loop_ffn_in` seams only for the later passes.
+
+### The fix
+
+1. `wubu_in2_layer_t` gains `loop_msg_query`; the loader resolves `blk.N.loop_msg_query.weight` per layer (optional,
+   because only the 12 core blocks have one).
+2. When the globals are absent, the forward assembles them from those 12 tensors in the spec's role order —
+   rows 0,1 (q, moe) into `loop_res_query`, rows 2,3 (k, v) into `loop_kv_res_query`, indexed `2*li` / `2*li+1`,
+   which is the layout `in2_messages` already expects. Same rows, same order as the reference's own published-file
+   wrapper. The assembled pair is freed; a borrowed `global_f32` pointer is not.
+3. `IN2_MSGQ_TRACE=1` prints `MSGQ assembled from 12/12 per-block loop_msg_query tensors`, so the fallback can never
+   again be silent.
+
+### Result, measured against the float64 oracle
+
+    tools/parity/logit_gate.py            before                          after
+      engine[0] vs oracle[2]    cos 0.9982 rel_L2 6.049e-02   ->  cos 1.000000000 rel_L2 4.890e-08  PASS
+      engine[1] vs oracle[3]    cos 0.9971 rel_L2 1.339e-01   ->  cos 1.000000000 rel_L2 7.671e-08  PASS
+      engine[2] vs oracle[4]    cos 0.9972 rel_L2 8.140e-02   ->  cos 1.000000000 rel_L2 4.396e-08  PASS
+      engine[3] vs oracle[5]    cos 0.9953 rel_L2 9.655e-02   ->  cos 1.000000000 rel_L2 4.918e-08  PASS
+      verdict                   PARITY FAIL   (argmax 149884)  ->  PARITY OK   (argmax 11)
+
+    per-visit seams, layer 6:  pass 1 1.75e-07 / pass 2 1.34e-07 / pass 3 1.33e-07   (were 1.75e-07 / 6.5e-01 / 3.7e-01)
+
+The token stream now reads `... 220 41876 30911 11 220 57101 11 ...` — the `11` is precisely where the engine used to
+emit `149884` and where this document has been recording a disagreement with the reference since it was written. Three
+consecutive runs are byte-identical.
+
+`tools/oracle_gate.sh`'s golden was **recaptured**: the old line was captured from the buggy engine and encoded 149884.
+It is a regression gate, not an oracle, and it now locks in agreement with the float64 reference instead of the defect.
+
+This also settles the two retracted sections above: neither decode nor the block bank was ever involved.

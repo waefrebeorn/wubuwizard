@@ -24,7 +24,12 @@
 set -u
 cd "$(dirname "$0")/.." || exit 2
 
-GOLDEN="IDS: 371 151451 149879 220 41876 30911 149884 220 57101 220 41876 30911 220 57101 220"
+# RECAPTURED 2026-12-01 after the loop-message fix. The previous line was captured from an engine that silently ran
+# loop passes 2 and 3 with no messages (the published GGUF has no global loop_res_query / loop_kv_res_query, only
+# per-block loop_msg_query, and nothing resolved those), so it encoded the defect at exactly the position the float64
+# oracle disagreed on: it read 149884 where the reference reads 11. With the messages assembled the engine now emits
+# 11 and its logits match the oracle at rel_L2 4.4e-08 - 7.7e-08 on all four comparable positions.
+GOLDEN="IDS: 371 151451 149879 220 41876 30911 11 220 57101 11 149884 149878 152652 149879 155035"
 WANT_TOKENS=12   # n_gen; the IDS line holds 3 prompt + 12 generated = 15 tokens
 
 # This tree was written on Windows; the Linux box needs its own lane because the win32 include dir
