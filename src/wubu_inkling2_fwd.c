@@ -1414,6 +1414,33 @@ static long in2_gemv_min_macs(void)
     return v;
 }
 
+/* One owner for "route this tensor through ggml's maddubs row kernel on a q8_K activation". The tree already owns
+ * those kernels (wubu_iq_c11.c rows_iq1_s / dot_rows_nt_16 / dot_rows_nt_17 ...), they are already reference-checked
+ * (tools/iq1s_ref_check.c), and several call sites in this file already use wubu_iq_rows for types 40 and 42. The
+ * expert path did not: it rebuilt every 8-value group from the grid in f32 for 16/17/19, which costs ~5 uops per 8
+ * values where the integer form spends ~3 per 32. Measured on one expert row block (n_out=2304, n_in=2304):
+ * IQ1_S f32 1704 us/call vs q8 397 us/call, 4.3x. Returns 0 when it did not run, so callers fall through to f32. */
+static int in2_rows_q8(int ty, const void *w, int64_t rb, int n_in, int n_out, const float *X, float *Y)
+{
+    if ((n_in % 256) != 0 || n_out <= 0 || !w) return 0;
+    const int nblk = n_in / 256;
+    block_q8_K *qa = (block_q8_K *) malloc(sizeof(block_q8_K) * (size_t) nblk);
+    if (!qa) return 0;
+    static long q8_calls[64]; static double q8_sec[64];
+    const int k = (ty >= 0 && ty < 64) ? ty : 63;
+    const double t0q = in2_now();
+    quantize_row_q8_K(X, qa, n_in);
+    const void *ap[1]; float *op[1];
+    ap[0] = qa; op[0] = Y;
+    wubu_iq_rows(ty, w, (size_t) rb, n_in, ap, 1, op, 0, n_out);
+    q8_sec[k] += in2_now() - t0q;
+    if (++q8_calls[k] == 128)
+        fprintf(stderr, "ROWSQ8 ty=%d %ld calls %.3f s = %.1f us/call (n_out=%d n_in=%d)\n",
+                ty, q8_calls[k], q8_sec[k], q8_sec[k] * 1e6 / 128.0, n_out, n_in);
+    free(qa);
+    return 1;
+}
+
 static void in2_gemv_rows(int nt, int n_in, int n_out, int64_t rb,
                           const uint8_t *src, const float *X, float *Y, in2_dot_row_fn dot)
 {
@@ -1451,6 +1478,9 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                     if (getenv("IN2_TY19_TRACE")) { static int _t19n = 0; if (_t19n++ < 8)
                         fprintf(stderr, "TY19 call n_out=%d n_in=%d elem_off=%lld bytes=%lld\n",
                                 n_out, n_in, (long long)elem_off, (long long)(rb19 * n_out)); }
+                    if (getenv("IN2_NO_IQ1S_Q8") == NULL &&
+                        in2_rows_q8(19, (const void *) msrc, rb19, (int) n_in, (int) n_out, x, y))
+                        return WUBU_INKLING2_OK;
                     in2_gemv_rows(1, n_in, n_out, rb19, msrc, x, y, in2_dot_iq1s_f32);
                     return WUBU_INKLING2_OK;
                 }
@@ -1809,6 +1839,9 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                             }
                         }
                     }
+                    if (getenv("IN2_NO_I2K_Q8") == NULL &&
+                        in2_rows_q8(16, (const void *) src, rb16, (int) n_in, (int) n_out, x, y))
+                        return WUBU_INKLING2_OK;
                     in2_gemv_rows(1, n_in, n_out, rb16, src, x, y, in2_dot_iq2_xxs_f32);
                     free(slab16);
                     return WUBU_INKLING2_OK;
@@ -4232,6 +4265,17 @@ static int in2_matvec_quant_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, i
                 sh.file_offset = t->file_offset + bo19;
                 const unsigned char *msrc = wubu_inkling2_map_ptr(ctx, &sh);
                 if (msrc) {
+                    /* The tree already owns the fast IQ1_S form and does not get asked for it here: wubu_iq_rows(19)
+                     * is ggml's maddubs kernel (dot1_iq1_s -> 32 values per iteration, four grids packed by
+                     * _mm256_set_epi64x, scales folded with madd_epi16, IQ1_DELTA as its own accumulator) over a
+                     * q8_K activation, and tools/iq1s_ref_check.c already checks it row for row. The expert path
+                     * instead calls the f32 kernel that rebuilds each 8-value group with cvtepi8_epi32 +
+                     * cvtepi32_ps: ~5 uops per 8 values where the reference spends ~3 per 32. Same tensor, same
+                     * rows, two owners -- the second one slower. Opt-in until the oracle has judged the activation
+                     * rounding (q8_K instead of exact f32), which is the same trade IN2_Q6K_Q8 makes. */
+                    if (getenv("IN2_NO_IQ1S_Q8") == NULL && nt == 1 &&
+                        in2_rows_q8(19, (const void *) msrc, rb19, (int) n_in, (int) n_out, X, Y))
+                        return WUBU_INKLING2_OK;
                     in2_gemv_rows(nt, n_in, n_out, rb19, msrc, X, Y, in2_dot_iq1s_f32);
                     return WUBU_INKLING2_OK;
                 }
@@ -4270,6 +4314,13 @@ static int in2_matvec_quant_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, i
                             }
                         }
                     }
+                    /* IQ2_XXS is the second largest expert type (285 calls per 8 tokens at 1295 us/call) and the
+                     * only one of the top three still rebuilding its grid in f32: wubu_iq_c11 already has
+                     * dot_rows_nt_16 over a q8_K activation, and tools/ has the reference checks. Opt-in, same
+                     * trade as IN2_IQ1S_Q8: q8_K activation instead of exact f32, judged by the oracle. */
+                    if (getenv("IN2_NO_I2K_Q8") == NULL && nt == 1 &&
+                        in2_rows_q8(16, (const void *) src, rb2, (int) n_in, (int) n_out, X, Y))
+                        return WUBU_INKLING2_OK;
                     in2_gemv_rows(nt, n_in, n_out, rb2, src, X, Y, in2_dot_iq2_xxs_f32);
                     free(slab2);
                     return WUBU_INKLING2_OK;

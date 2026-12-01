@@ -654,6 +654,21 @@ int main(int argc, char **argv)
           if (in2_shp_n > 0) {
               double tot = 0; for (int i = 0; i < in2_shp_n; ++i) tot += in2_shp[i].sec;
               fprintf(stderr, "SHAPE TABLE (run-wide, %d shapes, %.4f s total)\n", in2_shp_n, tot);
+              /* Bytes actually demanded from the weights by every instrumented matvec. If the token is bound by
+                 memory this number times token rate is the machine's read bandwidth, and no kernel change can beat
+                 it; if it is far below the machine's streaming rate, the wall is elsewhere. */
+              { double bytes = 0.0;
+                for (int i2 = 0; i2 < in2_shp_n; ++i2) {
+                    const int64_t rb = gguf_raw_size(in2_shp[i2].ty, in2_shp[i2].ni);
+                    if (rb > 0) bytes += (double) rb * (double) in2_shp[i2].no * (double) in2_shp[i2].n;
+                }
+                if (n_gen > 0) {
+                    const double tps = (t_total > 0) ? (double) n_gen / t_total : 0.0;
+                    fprintf(stderr, "WEIGHTBYTES %.1f MB per token (%.2f GB over %d tokens); at %.2f tok/s that is %.1f GB/s of weight reads\n",
+                            bytes / (double) n_gen / 1e6, bytes / 1e9, n_gen, tps,
+                            (bytes / (double) n_gen) * tps / 1e9);
+                }
+              }
               unsigned char used[512] = {0};
               for (int k = 0; k < 12 && k < in2_shp_n; ++k) {
                   int best = -1;
