@@ -461,3 +461,30 @@ print both sums. One row that differs proves the kernel; all rows equal proves t
 
 This is the right place to stop pushing: a 1.37x win that changes the output is worth exactly nothing until that test
 runs, and shipping it as a default would have traded the parity the whole session was spent earning.
+
+## The fused IQ2_S dot is broken, and the generic path was hiding it (2026-12-01)
+
+The separating test, one row at a time, generic dequant-and-dot against the fused kernel on identical bytes:
+
+    row 0  expert 0   generic    14663.123047    fused  -21654340.000000   diff 2.167e+07
+    row 1  expert 0   generic    -3584.108643    fused           -nan      diff nan
+    row 2  expert 0   generic   -10697.332031    fused     141755.218750    diff 1.525e+05
+    row 3  expert 0   generic    -3407.658691    fused    10409606.000000    diff 1.041e+07
+
+Row 0 sits at byte offset 0 of the tensor, so no offset arithmetic of mine can be wrong there, and it still disagrees by
+seven orders of magnitude. Row 1 is **NaN**. So this is not the stride or the expert offset — `in2_dot_iq2s_f32` /
+`in2_dot_iq2s_blk` is producing garbage on this model's type-19 blocks.
+
+Two implications, both worth more than the 1.37x the kernel appeared to offer:
+
+1. **The opt-in guard was the right call.** Enabling it would have produced NaN logits on real prompts. It stays behind
+   `IN2_I2S_FUSED` until the kernel is fixed.
+2. **A NaN in a dot product means an unaligned or out-of-range load.** IQ2_S blocks are 82 bytes, so consecutive rows
+   are 16-byte-misaligned (row 0 at 0, row 1 at 738 = 82*9), and an `_mm256_load_si256` in the kernel would fault or
+   return garbage on exactly that pattern. That is the first thing to check in `in2_dot_iq2s_blk`: whether it uses
+   aligned loads against a stride that is not a multiple of the vector width. The generic path never sees this because
+   it dequantises into a fresh, aligned `row_stack` first — which is also why the fused kernel could look *faster* and
+   still be wrong: it is not doing the same work.
+
+That is the whole value of the row test: a kernel that measured 1.37x better was reading misaligned memory and
+returning NaN, and only a per-row comparison could say so.

@@ -15,10 +15,13 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <math.h>
 
 int in2_matvec_quant(gguf_ctx *, const wubu_in2_tensor_t *, int64_t, const float *, int, int, float *);
 int64_t gguf_raw_size(int ty, int64_t n_in);
 double in2_wall_now(void);
+float in2_dot_iq2s_f32(const unsigned char *, const float *, int);
+const unsigned char *wubu_inkling2_map_ptr(gguf_ctx *, wubu_in2_tensor_t *);
 
 int main(int argc, char **argv)
 {
@@ -46,6 +49,26 @@ int main(int argc, char **argv)
     if (!x || !y) { fprintf(stderr, "oom\n"); return 1; }
     for (int i = 0; i < d; ++i) x[i] = (float)((i % 89) - 44) / 44.0f;
 
+    /* ROWTEST: one row through BOTH paths. Generic = in2_matvec_quant with n_out=1 and the fused branch disabled by
+     * the caller (IN2_I2S_FUSED unset) -> dequantise to f32, then dot. Fused = the same bytes straight into
+     * in2_dot_iq2s_f32. Equal sums everywhere proves the offsets; any row differing proves the kernel. */
+    if (getenv("ROWTEST")) {
+        const int e = getenv("EXPERT") ? atoi(getenv("EXPERT")) : 0;
+        for (int o = 0; o < 4; ++o) {
+            const int64_t elem = (int64_t)e * 2 * DFF * d + (int64_t)o * d;
+            float gen = 0.0f;
+            if (in2_matvec_quant(ctx, t, elem, x, 1, d, &gen) != WUBU_INKLING2_OK) { fprintf(stderr, "generic failed\n"); return 1; }
+            wubu_in2_tensor_t sh = *t;
+            const int64_t bo = gguf_raw_size(ty, elem);
+            sh.file_offset = t->file_offset + bo;
+            const unsigned char *mp = wubu_inkling2_map_ptr(ctx, &sh);
+            if (!mp) { fprintf(stderr, "map failed row %d\n", o); return 1; }
+            const float fus = in2_dot_iq2s_f32(mp, x, d);
+            printf("  row %d expert %d  generic %.6f  fused %.6f  diff %.3e\n",
+                   o, e, (double)gen, (double)fus, fabs((double)gen - (double)fus));
+        }
+        return 0;
+    }
     /* warmup: first touch faults in the expert slabs */
     for (int e = 0; e < used; ++e)
         in2_matvec_quant(ctx, t, (int64_t)e * 2 * DFF * d, x, 2 * DFF, d, y);
