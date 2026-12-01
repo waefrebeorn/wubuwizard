@@ -488,3 +488,28 @@ Two implications, both worth more than the 1.37x the kernel appeared to offer:
 
 That is the whole value of the row test: a kernel that measured 1.37x better was reading misaligned memory and
 returning NaN, and only a per-row comparison could say so.
+
+## Refuted: it is not an alignment bug (2026-12-01)
+
+The alignment hypothesis is wrong, and checking took one read. `in2_dot_iq2s_blk` already uses unaligned-safe loads:
+
+    gguf_reader.c:2797  acc = _mm256_fmadd_ps(v, _mm256_loadu_ps(xp), acc);      <- loadu, not load
+    gguf_reader.c:2791  const __m128i gb = _mm_loadl_epi64((const __m128i *)(const void *)&g);
+
+An 82-byte block stride cannot break either of those. So the NaN is not the load pattern; it comes from the *values* the
+kernel receives.
+
+That narrows it to the two inputs of the block dot: the block's f16 scale `d` (first 2 bytes) and the 4-bit grid
+indices. A NaN scale means `wubu_f16_from_bytes(block, 0)` is reading something that is not an f16 block header — i.e.
+the pointer handed to the kernel is not a block boundary even though the *element offset* is 0. The generic path never
+exposes this because it dequantises through the engine's own tensor reader, which is the only code that knows the real
+layout.
+
+So the next test is not about the kernel's arithmetic at all: print the first 16 bytes of the row from both sides — the
+generic reader's view and the mapped view — plus the decoded scale. If the bytes differ, `wubu_inkling2_map_ptr` with a
+hand-modified `file_offset` is not returning the row I think it is, and every fused branch in this file that relies on
+that trick (including the type-16 one that "works") is worth re-auditing rather than trusting.
+
+Worth stating plainly: three hypotheses in a row about this kernel have now been wrong (f32 materialisation, then
+alignment), each refuted in one measurement. The measurements are cheap; the lesson is to make the *inputs* visible
+before theorising about the arithmetic again.
