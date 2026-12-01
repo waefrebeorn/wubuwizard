@@ -1881,7 +1881,14 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
             {
                 {
                     if (fast_ty == 42)     dot_row_q2_0(rowp, x, n_in, &y[o]);
-                    else if (actq)         y[o] = dot_row_iq2_xs_q8(rowp, actq, n_in / 32);
+                    /* 32-wide is the default: bit-identical (bench: worst |d| = 0.000e+00 over 16 rows) and 1.59x
+                     * on the kernel standalone, 446 -> 280 ns/row at 2304 elements. End-to-end it is inside this
+                     * box's spread (ty17 0.550 -> 0.507 s, a ~17 % share), and the engine sees ~2.66 G weights/s
+                     * where the bench sees 5.16, so this path is partly memory-bound in situ. It stays because it is
+                     * strictly less work per row and exact -- not because a token number moved.
+                     * IN2_IQ2XS_8W restores the 8-value reduction for a parity A/B. */
+                    else if (actq)         y[o] = getenv("IN2_IQ2XS_8W") ? dot_row_iq2_xs_q8(rowp, actq, n_in / 32)
+                                                                        : dot_row_iq2_xs_q8_fast(rowp, actq, n_in / 32);
                     else                   dot_row_iq2_xs(rowp, x, n_in, &y[o]);
                     /* The row kernels write y[o] unconditionally, so no status contract can catch a bad value: the
                      * only place to catch one is here. Report the row, the offset and whether the ACTIVATION or the

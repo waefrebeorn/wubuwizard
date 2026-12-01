@@ -1034,6 +1034,12 @@ test_eg43_draftkv: tools/test_eg43_draftkv.c src/wubu_draft_kv.c
 # EG-44: sparse-attention indexer accuracy gate.
 # f16 conversion audit: the four hand copies against the vendored owner header. Numbers only -- this is an
 # audit of a duplicated concern, and docs/F16-CONVERTER-AUDIT.md records why it cannot be a speed lever.
+# IQ2_XS kernel pricing: the shipped 8-wide reduction against the 32-wide one, standalone, with a bit-identity
+# check on the same buffer. The engine cannot resolve this ratio -- IQ2_XS is ~17 % of a token.
+bench-iq2xs:
+	$(CC) $(CFLAGS) -I include -o /tmp/iq2xs_wall tools/iq2xs_wall.c src/gguf_reader.c src/wubu_wall.c src/wubu_dequant_fp4.c src/wubu_fp8.c -lm
+	@/tmp/iq2xs_wall
+
 bench_f16_converters: tools/bench_f16_converters.c include/wubu_f16_bits.h
 	$(CC) $(CFLAGS) -o $@ tools/bench_f16_converters.c -lm
 	@./$@

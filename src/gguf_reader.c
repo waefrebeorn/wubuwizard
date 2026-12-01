@@ -2652,6 +2652,60 @@ float dot_row_iq2_xs_q8(const uint8_t *data, const in2_act_q8 *act, int64_t n_gr
 }
 #endif
 
+/* Same arithmetic, four times fewer reductions. The shipped path calls iq2_dot8 once per 8 values -- 288 times for a
+ * 2304-element expert row, each ending in a two-hadd collapse -- although the four 8-value words of one ib32 group are
+ * contiguous in BOTH the grid table and the quantised activation. This loads the group as one 32-byte word, runs the
+ * sign/maddubs/madd chain once, and takes TWO hadds for the group instead of eight.
+ *
+ * s0 and s1 are integer sums, so this is bit-identical to dot_row_iq2_xs_q8 by construction: only the reduction count
+ * changes, not the arithmetic. (Contrast the nt-aware kernels, which legitimately re-group partials.) */
+__attribute__((target("avx2")))
+float dot_row_iq2_xs_q8_fast(const uint8_t *data, const in2_act_q8 *act, int64_t n_groups)
+{
+    iq2_sign8_init();
+    const int64_t n_blocks = (n_groups + 7) / 8;
+    const __m256i ones = _mm256_set1_epi16(1);
+    double acc = 0.0;
+    for (int64_t b = 0; b < n_blocks; ++b) {
+        const uint8_t *block = data + b * IQ2_XS_BLOCK_SIZE;
+        const float d = gguf_f16_to_f32(wubu_f16_from_bytes((const uint8_t *)(block), 0));
+        const uint16_t *qs = (const uint16_t *)(const void *)(block + 2);
+        const uint8_t *scales = block + 2 + 64;
+        for (int ib32 = 0; ib32 < 8; ++ib32) {
+            const int64_t g = b * 8 + ib32;
+            if (g >= n_groups) break;
+            const uint16_t q0 = qs[4 * ib32 + 0], q1 = qs[4 * ib32 + 1];
+            const uint16_t q2 = qs[4 * ib32 + 2], q3 = qs[4 * ib32 + 3];
+            const __m128i g01 = _mm_unpacklo_epi64(
+                _mm_loadl_epi64((const __m128i *)(const void *)&iq2xs_grid[q0 & 511]),
+                _mm_loadl_epi64((const __m128i *)(const void *)&iq2xs_grid[q1 & 511]));
+            const __m128i g23 = _mm_unpacklo_epi64(
+                _mm_loadl_epi64((const __m128i *)(const void *)&iq2xs_grid[q2 & 511]),
+                _mm_loadl_epi64((const __m128i *)(const void *)&iq2xs_grid[q3 & 511]));
+            const __m128i s01 = _mm_unpacklo_epi64(
+                _mm_loadl_epi64((const __m128i *)(const void *)g_iq2_sign8[(q0 >> 9) & 127]),
+                _mm_loadl_epi64((const __m128i *)(const void *)g_iq2_sign8[(q1 >> 9) & 127]));
+            const __m128i s23 = _mm_unpacklo_epi64(
+                _mm_loadl_epi64((const __m128i *)(const void *)g_iq2_sign8[(q2 >> 9) & 127]),
+                _mm_loadl_epi64((const __m128i *)(const void *)g_iq2_sign8[(q3 >> 9) & 127]));
+            const __m256i m32 = _mm256_set_m128i(g23, g01);
+            const __m256i s32 = _mm256_set_m128i(s23, s01);
+            const __m256i a32 = _mm256_loadu_si256((const __m256i *)(const void *)act[g].q);
+            __m256i p = _mm256_maddubs_epi16(m32, _mm256_sign_epi8(a32, s32));
+            p = _mm256_madd_epi16(p, ones);
+            /* hadd(lo,hi) = [l0, l1, l2, l3] sums; s0 = l0+l1, s1 = l2+l3 exactly as the four iq2_dot8 calls did. */
+            const __m128i t = _mm_hadd_epi32(_mm256_castsi256_si128(p), _mm256_extracti128_si256(p, 1));
+            const int32_t s0 = _mm_cvtsi128_si32(t) + _mm_extract_epi32(t, 1);
+            const int32_t s1 = _mm_extract_epi32(t, 2) + _mm_extract_epi32(t, 3);
+            const float db0 = d * (0.5f + (scales[ib32] & 0xf)) * 0.25f;
+            const float db1 = d * (0.5f + (scales[ib32] >> 4)) * 0.25f;
+            const float as = act[g].scale;
+            acc += (double)db0 * as * (double)s0 + (double)db1 * as * (double)s1;
+        }
+    }
+    return (float)acc;
+}
+
 // ========== IQ2_S Dequantization (llama.cpp reference) ==========
 
 // block_iq2_s: d(fp16,2) + qs[64] + qh[8] + scales[8] = 82 bytes per 256 elements

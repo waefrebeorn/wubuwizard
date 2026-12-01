@@ -29,5 +29,7 @@ void  in2_act_quantise(const float *x, int64_t n_groups, in2_act_q8 *out);
 void  in2_q8k_quantise(const float *x, int64_t n_groups, in2_q8k_blk *out);
 void  in2_q8_0_quantise(const float *x, int64_t n_groups, in2_q8_0_blk *out);
 float dot_row_iq2_xs_q8(const uint8_t *data, const in2_act_q8 *act, int64_t n_groups);
+/* Same integer arithmetic, 32 values per reduction instead of 8. */
+float dot_row_iq2_xs_q8_fast(const uint8_t *data, const in2_act_q8 *act, int64_t n_groups);
 
 #endif
