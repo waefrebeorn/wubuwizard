@@ -1375,3 +1375,34 @@ What is left, honestly, is the only thing that has not been tried and is not a r
 f16 gate weights (483 -> 241 MB/token) and f16 attention KV were both priced and shelved; they are the remaining
 levers and both spend numeric parity to buy speed. That is a decision for the oracle and for the user, not for
 another instrument.
+
+## Batching: measured, and the reason it only pays 1.10x (2026-12-02, user directive)
+
+`IN2_BATCH_SPEED` runs a B=4 forward and a 4x1 sequential forward from the same cache position:
+
+    BATCHSPEED B=4  batched=97.94 ms/tok  seq=107.48 ms/tok  ratio=1.10x
+                    moe batched=47.4      seq=31.3 ms/tok     (0.66x)
+
+The overall 1.10x is the whole point of batching a memory-bound engine: one pass over the weights for four tokens.
+But it only delivers 1.1x because **the MoE gets 1.5x WORSE per token when batched** -- every other column improves,
+the largest one inverts.
+
+The reason is in the code and the code says so itself: `in2_moe` batches across the TOPK experts *within one token*
+("gather the layer's active slabs and issue ONE matvec for all of them", line 4908) but the whole expert block sits
+inside the per-token loop, so with n_tok=4 each expert slab is read four times. The `down` projection is explicitly
+deferred -- "down still goes per expert ... batching it needs act_stride the entry does not have yet (plan step 3)".
+
+What step 3 is worth, from the numbers already measured: if the MoE batched properly (each slab read once for all
+tokens) its 31.3 ms/token would fall toward 31.3/B, i.e. ~8 ms at B=4, and the token would be ~65 ms instead of 97.9
+-- about **15 tok/s**. That is the largest single remaining lever in the engine, it is worth ~1.6x on its own, and
+unlike the f16 work it costs no numeric parity at all: batched rows are the same dot products in the same order.
+
+Prerequisite, from `wubu_iq_rows`' own signature: the kernel already takes `act` and `nt` and reads a weight row once
+against all `nt` activations. Every call site in the MoE passes `nt = 1`. The work is to (a) gather per-expert the set
+of tokens that selected it, (b) pass that token list as the batch to the row kernel, and (c) give the down projection
+the `act_stride` the entry is missing so it can batch the same way.
+
+GPU, for the record: the resident IQ2 GEMV is bit-exact at 0.07 ms/call against 450 us on CPU, but 8 GB of card
+cannot hold 7.9 GB of weights plus KV, and per-expert synchronous launches serialise inside the parallel region
+(measured 6.78 vs 7.46 tok/s). The card's role here is the batched expert slab -- one upload, many tokens -- which is
+the same step 3 and is why batching comes first.
