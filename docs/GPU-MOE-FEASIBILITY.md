@@ -901,3 +901,28 @@ declaration (they return void, so nothing was computed wrongly, but an implicit 
 cannot check arguments -- undefined behaviour that compiles green), and `in2_forward_at` was declared by hand
 in one tool and not at all in another. All three now live in the headers that own their types, the private copy
 was removed, and the build is at zero warnings of that class.
+
+### The input-preparation half of q is the message gate, and it was scalar double
+
+Split inside the block (QSPLIT now prints both):
+
+    norm=0.178   gate=0.149   rms=0.001   rank=64
+
+So 84 % of the "norm" half is `in2_message_gate`: 295 K multiply-adds a call, twice per layer visit, 18.6 ms a
+token. Its inner loop accumulated two rank-64 dot products **in double**, one output element at a time, which
+no compiler will vectorise -- and then called `tanhf` twice per element. Hoisting the per-slot calloc out of the
+loop (three alloc/free pairs a visit) changed nothing (0.180 -> 0.180), which is worth recording: the
+allocation looked like the obvious waste and was not the cost.
+
+Float partial sums with an OpenMP reduction over the rank dimension:
+
+    gate 0.149 -> 0.089   norm 0.178 -> 0.118   token 3.88 -> 4.05 tok/s
+
+and the oracle gate is **15/15 identical**, so the reassociation is admissible against the reference, not merely
+within tolerance.
+
+**Instrument defect seven, caught before it shipped:** I first ran the gate after rebuilding only
+`build/gen_fast_gpu`, but `tools/oracle_gate.sh` runs `./gen_fast`. The 15/15 I reported would have described a
+stale binary. Rebuilt the right one (timestamp checked against the clock), re-ran, and it is genuinely 15/15 on
+the changed code: 4.08 tok/s on gen_fast. The lesson is the same one this file keeps relearning -- a verification
+step is only evidence if you confirm *what* it ran.

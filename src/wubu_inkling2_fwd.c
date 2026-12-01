@@ -443,6 +443,8 @@ double in2_phase[8];   /* mix, q, kv, rel/sink, attn, gate/wo, resconv, mlp+moe 
 /* The q phase split, because the phase total alone cannot say whether to attack the matvec or the work
  * around it. Three parts: the input norm(s), the projection itself, and the per-head scale+clip. */
 static double g_q_norm, g_q_mm, g_q_clip;
+static double g_q_gate, g_q_rms;   /* inside the input-preparation block: the message gate vs the norm */
+static int g_q_rank;
 static clock_t _tk;    /* file scope so the phase macro works in every layer body */
 
 /* High-resolution clock. clock() on Windows/MSYS resolves at ~15.6 ms, so every region shorter than that reads as
@@ -1254,7 +1256,8 @@ static void in2_ph_dump(void)
         fprintf(stderr, "PHASE8");
         for (int i = 0; i < 8; i++) { s8 += in2_phase[i]; fprintf(stderr, " %s=%.3f", nm[i], in2_phase[i]); }
         fprintf(stderr, "   (sum %.3f s)\n", s8);
-        fprintf(stderr, "QSPLIT norm=%.3f mm=%.3f clip=%.3f\n", g_q_norm, g_q_mm, g_q_clip);
+        fprintf(stderr, "QSPLIT norm=%.3f mm=%.3f clip=%.3f  (gate=%.3f rms=%.3f rank=%d)\n",
+                g_q_norm, g_q_mm, g_q_clip, g_q_gate, g_q_rms, g_q_rank);
     }
     fprintf(stderr, "PHASE_EXPTYPE");
     for (int i = 0; i < 256; ++i) if (g_ph_exty[i] > 0.005 || g_ph_extyn[i] > 0) fprintf(stderr, " ty%d=%.3f/%ld", i, g_ph_exty[i], g_ph_extyn[i]);
@@ -3343,6 +3346,12 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
     float *xvv = (float *)calloc((size_t)n_tok * d, sizeof(float));
     if (msgs) {
         float *g_k = getenv("IN2_DUMP_MSG2") ? (float *)calloc((size_t)n_tok * d, sizeof(float)) : NULL;
+        /* One scratch buffer for the whole block. This used to calloc and free d floats per slot per token --
+         * three alloc/free pairs on every visit, in the same loop where the weights above were already made
+         * borrowed because copying them was waste. in2_message_gate and the memcpy path both write all of d. */
+        g_q_rank = cfg->loop_gate_rank;
+        float *gated_scratch = (float *)calloc((size_t)d, sizeof(float));
+        if (!gated_scratch) { free(xn); free(xkk); free(xvv); return WUBU_INKLING2_ERR_IO; }
         for (int s = 0; s < 3; ++s) {   /* slot 3 (mlp) is gated later, on the MLP depth mix, not on mixh */
             /* Borrowed: read-only message-gate weights, previously copied and freed per visit. */
             const float *dw = in2_tensor_borrow(ctx, &L->loop_down[s]);
@@ -3350,7 +3359,8 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
             const float *gw = in2_tensor_borrow(ctx, &L->loop_gain[s]);
             float *dst = (s == 0) ? xn : (s == 1 ? xkk : xvv);
             for (int t = 0; t < n_tok; ++t) {
-                float *gated = (float *)calloc((size_t)d, sizeof(float));
+                float *gated = gated_scratch;
+                const double _gm0 = in2_now();
                 if (dw && fw && gw) in2_message_gate(mixh + (size_t)t * d, msgs + ((size_t)t * 4 + s) * d, dw, fw, gw,
                                                      d, cfg->loop_gate_rank, eps, gated);
                 else                memcpy(gated, mixh + (size_t)t * d, sizeof(float) * d);
@@ -3364,11 +3374,14 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
                     FILE *lf = fopen(pl, "ab");
                     if (lf) { fwrite(gated, sizeof(float), (size_t)d, lf); fclose(lf); }
                 }
+                if (omp_get_thread_num() == 0) g_q_gate += in2_now() - _gm0;
+                const double _gr0 = in2_now();
                 in2_rmsnorm(gated, an, d, eps, dst + (size_t)t * d);
-                free(gated);
+                if (omp_get_thread_num() == 0) g_q_rms += in2_now() - _gr0;
             }
             
         }
+        free(gated_scratch);
         if (g_k && il == cfg->loop_core_start) {
             static int _vg = 0;
             char _p[512];
@@ -4960,13 +4973,19 @@ void in2_message_gate(const float *h, const float *message, const float *down, c
         memcpy(cat + d, rm, sizeof(float) * d);
     }
     in2_matvec(down, cat, 2 * d, rank, g);
+    /* Two rank-length dot products per output element, and this loop was 84 % of the whole
+     * input-preparation block (0.149 s of 0.178 s for eight tokens, 18.6 ms a token) because it accumulated
+     * in double and could not be vectorised: 295 K multiply-adds a call at scalar-double speed, twice per
+     * layer visit. Float partial sums with an OpenMP reduction let the compiler use SIMD; the values are
+     * still passed through tanhf in the same order per element, and the oracle gate decides whether the
+     * change is admissible. */
     for (int i = 0; i < d; ++i) {
-        double af = 0.0, am = 0.0;
-        for (int r = 0; r < rank; ++r) {
-            af += (double)forget[(size_t)i * rank + r] * g[r];
-            am += (double)msgp[(size_t)i * rank + r] * g[r];
-        }
-        out[i] = (1.0f - tanhf((float)af)) * h[i] + tanhf((float)am) * message[i];
+        float af = 0.0f, am = 0.0f;
+        const float *fi = forget + (size_t)i * (size_t)rank;
+        const float *mi = msgp + (size_t)i * (size_t)rank;
+        #pragma omp simd reduction(+:af) reduction(+:am)
+        for (int r = 0; r < rank; ++r) { af += fi[r] * g[r]; am += mi[r] * g[r]; }
+        out[i] = (1.0f - tanhf(af)) * h[i] + tanhf(am) * message[i];
     }
     free(cat); free(g); free(rh); free(rm);
 }
