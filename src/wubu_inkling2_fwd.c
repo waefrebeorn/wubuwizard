@@ -339,7 +339,10 @@ static int in2_try_f16_m(const wubu_in2_tensor_t *t, const float *x, int nt, int
 
 #ifdef _WIN32
 #include <windows.h>
-/* Row-parallel kernel dispatch.
+#endif
+/* Row-parallel kernel dispatch. PORTABLE (this was inside `#ifdef _WIN32` until 2026-12-01, which meant that on the
+ * platform the engine actually runs on, every dense projection through this pool was serial -- the row split existed
+ * only for Windows builds and Linux compiled the callers out).
  *
  * Every row of a projection is independent and writes only its own output element, and wubu_iq_rows already takes
  * an r0/r1 range, so the split needs no accumulation changes and no new arithmetic: N threads, N disjoint row
@@ -351,17 +354,10 @@ typedef struct {
     const void *const *act; int nt; float *const *out; int r0, r1;
 } in2_rows_job;
 
-/* Call-site census keyed on TENSOR NAME across every dense entry point. Two attributions in a row were wrong because
- * I reasoned from call sites I had read rather than from names actually invoked; this counts names, so the population
- * is observed instead of inferred. entry: 0 = in2_matvec_nt, 1 = in2_matvec_quant. */
-struct in2_cs_rec { char name[28]; int entry, ni, no; double sec; long n; };
-struct in2_cs_rec in2_cs[512]; int in2_cs_n;
-
+/* The per-shape table and the call-site census live at the top of the file (one owner); this block only needs the job
+ * shape and the worker counters. */
 double in2_wj_sec; long in2_wj_rows, in2_wj_n, in2_wj_printed;
-/* Per-shape cost table: the table this project never had. Aggregated in the in2_matvec_nt wrapper. */
-struct in2_shp_rec { int ni, no, ty; double sec, mn, mx; long n; };
-struct in2_shp_rec in2_shp[96]; int in2_shp_n;
-static DWORD WINAPI in2_rows_worker(LPVOID p)
+static int in2_rows_worker(void *p)
 {
     in2_rows_job *j = (in2_rows_job *)p;
     const double _w0 = in2_hires_now();
@@ -385,6 +381,7 @@ static int in2_rows_parallel(int ty, const void *w, size_t rb, int n,
                              const void *const *act, int nt, float *const *out, int n_out)
 {
     const int NT = wubu_in2_threads();
+    if (getenv("IN2_NO_ROWPOOL")) return 0;   /* kill switch for the A/B */
     if (NT < 2 || n_out < 256) return 0;
     in2_rows_job jobs[8];
     int chunk = (n_out + NT - 1) / NT;
@@ -424,7 +421,6 @@ static int in2_rows_parallel(int ty, const void *w, size_t rb, int n,
     }
     return 1;
 }
-#endif
 
 /* Cache on by default; IN2_NO_KV forces the full-recompute path. Keeping this in one place matters because the
  * tool and the engine each used to test IN2_KV separately, and a caller asking for an incremental step while the
@@ -3006,10 +3002,8 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                         }
                     }
                     if (!gpu_took) {
-#ifdef _WIN32
-                    if (!in2_rows_parallel(ty, base, (size_t)rb, n_in, ap, nn, op, n_out))
-#endif
-                        wubu_iq_rows(ty, base, (size_t)rb, n_in, ap, nn, op, 0, n_out);
+                        if (!in2_rows_parallel(ty, base, (size_t)rb, n_in, ap, nn, op, n_out))
+                            wubu_iq_rows(ty, base, (size_t)rb, n_in, ap, nn, op, 0, n_out);
                     }
                     if (ty >= 0 && ty < 256) {
                         in2_ty_macs[ty] += (double)nn * (double)n_out * (double)n_in;
