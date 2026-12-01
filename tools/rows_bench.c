@@ -76,8 +76,19 @@ int main(int argc, char **argv)
     const int cold_mb = getenv("COLD") ? atoi(getenv("COLD")) : 0;
     char *cold = cold_mb > 0 ? malloc((size_t)cold_mb << 20) : NULL;
     if (cold_mb > 0 && !cold) { fprintf(stderr, "cold alloc failed\n"); return 1; }
+    /* Evict by READING the cold buffer, not by memsetting it. A 512 MB memset leaves 512 MB of dirty pages whose
+     * writeback competes with the timed region and made the first version of this control report 12.9 GB/s where
+     * mmapbw proves the same bytes stream at 64-73 GB/s -- i.e. the control was measuring its own dirty page
+     * traffic. A read-only sweep evicts the weights without adding writes. */
+    volatile uint64_t cold_sink = 0;
     for (int it = 0; it < iters; ++it) {
-        if (cold) memset(cold, it & 0xff, (size_t)cold_mb << 20);
+        if (cold) {
+            const uint64_t *cq = (const uint64_t *)cold;
+            const size_t cn = ((size_t)cold_mb << 20) / sizeof(uint64_t);
+            uint64_t s = 0;
+            for (size_t i = 0; i < cn; i += 8) s += cq[i];
+            cold_sink += s;
+        }
         const double t0 = now();
         #pragma omp parallel for schedule(static) num_threads(nth)
         for (int c = 0; c < nth; ++c) {
@@ -93,7 +104,13 @@ int main(int argc, char **argv)
      * call walks the whole tensor, so the next region iteration found the 2.5-7.5 MB slab in L3 and the region timing
      * measured cache, not memory. Two configurations of the same bench disagreed by 3x because of it. */
     for (int it = 0; it < 5; ++it) {
-        if (cold) memset(cold, it & 0xff, (size_t)cold_mb << 20);
+        if (cold) {
+            const uint64_t *cq = (const uint64_t *)cold;
+            const size_t cn = ((size_t)cold_mb << 20) / sizeof(uint64_t);
+            uint64_t s = 0;
+            for (size_t i = 0; i < cn; i += 8) s += cq[i];
+            cold_sink += s;
+        }
         const double t1 = now();
         wubu_iq_rows(8, w, row_bytes, n_in, act, 1, out, 0, n_out);
         const double d1 = now() - t1;

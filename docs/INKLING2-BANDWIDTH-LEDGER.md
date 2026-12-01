@@ -931,3 +931,35 @@ in 450 us. The tree already has the answer for that shape -- `wubu_cuda_resident
 every expert's GEMV on one stream and synchronises once -- and batching all eight would land near 150 us per layer, or
 about 1.5 ms of a 118 ms token. Not worth the restructuring today. The card needs the weights resident *and* batches
 of tens of MB per kernel for the ~70 us launch-and-sync cost to disappear; that is a CUDA-graph project, not a hook.
+
+## It is not the mmap, and it is not the wall: short bursts never reach bandwidth (2026-12-02, later)
+
+Second correction of the day, and this one names the actual constraint.
+
+`tools/mmapbw.c` reads the same 512-2048 MB of the model file two ways -- the `MAP_PRIVATE` mapping the engine uses,
+and the same bytes copied into anon memory with `MADV_HUGEPAGE`:
+
+    file-mmap  512 MB thr=8   73.32 GB/s      anon+THP  75.58 GB/s    (0.97x)
+    file-mmap 2048 MB thr=8   64.83 GB/s      anon+THP  73.85 GB/s    (0.88x)
+
+So the "promote the weights into anon memory to avoid 4 KB page-cache pages" idea -- which looked good, since a token
+touches ~310 000 pages -- buys nothing. The mapping is not the problem.
+
+But it also flushes out a **bench bug of my own**: `rows_bench COLD=` evicted by *memsetting* its buffer, and 384 MB of
+dirty pages writeback compete with the timed region. Evict by reading instead, and the real numbers are:
+
+    rows8 1024 rows   hot  38.4 us  65.3 GB/s      cold 170.7 us  14.7 GB/s   (313 KB/thread)
+    rows8 3072 rows   hot  97.2 us  77.4 GB/s      cold 202.8 us  37.1 GB/s   (934 KB/thread)
+    membw 512 MB                                   cold              73.3 GB/s   (64 MB/thread)
+
+Three points on one curve: **per-thread burst length sets the achievable bandwidth.** 313 KB gets 14.7 GB/s, 934 KB
+gets 37, 64 MB gets 73. Nothing is broken; the hardware prefetcher simply cannot ramp on a 300 KB burst, and every
+dense projection in this engine is issued as its own 1024-3072-row call, i.e. a 300-384 KB burst per thread.
+
+That makes the next step concrete and measurable rather than speculative: **fuse the independent projections of a
+layer into one parallel region**, so a thread streams wq+wk+wv's rows (~1.5 MB) instead of one tensor's (300 KB). The
+three are already adjacent in the attention block (`L->wq` with `xq`, `L->wk` with `xk`, `L->wv` with `xv`, all type 8,
+all n_in == d), and the only ordering constraint is that q's clip and tau run after the matvec, which moves one block.
+Expected: dense 36 ms/token at 17 GB/s toward 35-45 GB/s, i.e. 12-16 ms saved of a 118 ms token, 8.46 -> 9.5-10 tok/s.
+Not attempted yet -- it needs the clip/tau block moved below the three matvecs and an exact row-split fallback for any
+non-type-8 tensor.
