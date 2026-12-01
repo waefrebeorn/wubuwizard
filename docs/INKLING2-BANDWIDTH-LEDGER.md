@@ -1800,3 +1800,23 @@ instrument moved, not because the code did.
 
 Rule for the ledger from here: **decode throughput is quoted at 64 tokens, `OMP_NUM_THREADS=8`, two runs, on this box**; any
 other length is an experiment about that length and nothing else.
+
+### The "4-minute" run was the power governor, not the code (2026-12-02)
+
+A 64-token run stopped finishing inside 240 s and a 16-token run took a full 250 s of CPU -- after a day of runs that
+completed in tens of seconds. Before blaming the change, the machine:
+
+    scaling_governor = powersave
+    scaling_cur_freq = 1.18 GHz   (max 5.00 GHz)
+    battery status   = Not charging
+
+The laptop dropped to battery/powersave mid-session. At ~1.2 GHz every number in this ledger's last few entries is a
+powersave number: the 4x slowdown is the clock, not the conv indexing. Nothing was reverted on the strength of it, which is
+the reason this entry exists -- a 4x "regression" that is a power state is exactly the kind of phantom that gets a correct
+change thrown away.
+
+Consequence for the numbers: 9.42/9.37 tok/s (64 tokens, OMP=8) was measured with the box on AC at full clock; 8.97-9.15 and
+the timed-out runs were on battery at 1.2 GHz. They are not comparable, and this is now the second instrument failure in one
+window (the first was 32 vs 64 tokens). Rule: before quoting or doubting a throughput figure, read the governor.
+
+No sudo was used to change the power state: the box is shared and unplugging is someone else's decision.

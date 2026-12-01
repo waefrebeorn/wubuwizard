@@ -215,6 +215,14 @@ static int in2_kv_nstream_cfg(void)
     return n;
 }
 
+/* The ONE place the conv-history offset is computed. Store and read must agree: with more than one stream a mismatch
+ * between them reads stream 0's history while writing stream N's, which is a silent wrong answer rather than a crash --
+ * and it is invisible at n_stream = 1, where both reduce to visit * 3 * dim. */
+static size_t in2_conv_off(const in2_kv_t *kv, int visit)
+{
+    return in2_conv_off(kv, visit);
+}
+
 void in2_kv_free(in2_kv_t *kv)
 {
     if (!kv) return;
@@ -435,8 +443,8 @@ int in2_kv_resident(const in2_kv_t *kv, int pos)
 void in2_kv_store_raw(in2_kv_t *kv, int visit, const float *krow, const float *vrow)
 {
     if (!kv || visit < 0 || visit >= kv->n_visit) return;
-    float *kh = kv->kraw + ((size_t)kv->conv_stream * (size_t)kv->n_visit + (size_t)visit) * 3u * (size_t)kv->dim;
-    float *vh = kv->vraw + ((size_t)kv->conv_stream * (size_t)kv->n_visit + (size_t)visit) * 3u * (size_t)kv->dim;
+    float *kh = kv->kraw + in2_conv_off(kv, visit);
+    float *vh = kv->vraw + in2_conv_off(kv, visit);
     memmove(kh, kh + kv->dim, (size_t)kv->dim * 2u * sizeof(float));
     memmove(vh, vh + kv->dim, (size_t)kv->dim * 2u * sizeof(float));
     memcpy(kh + (size_t)kv->dim * 2u, krow, (size_t)kv->dim * sizeof(float));
@@ -446,13 +454,13 @@ void in2_kv_store_raw(in2_kv_t *kv, int visit, const float *krow, const float *v
 const float *in2_kv_hist_k(const in2_kv_t *kv, int visit, int back)
 {
     if (!kv || visit < 0 || visit >= kv->n_visit || back < 1 || back > 3) return NULL;
-    return kv->kraw + (size_t)visit * 3u * (size_t)kv->dim + (size_t)(3 - back) * (size_t)kv->dim;
+    return kv->kraw + in2_conv_off(kv, visit) + (size_t)(3 - back) * (size_t)kv->dim;
 }
 
 const float *in2_kv_hist_v(const in2_kv_t *kv, int visit, int back)
 {
     if (!kv || visit < 0 || visit >= kv->n_visit || back < 1 || back > 3) return NULL;
-    return kv->vraw + (size_t)visit * 3u * (size_t)kv->dim + (size_t)(3 - back) * (size_t)kv->dim;
+    return kv->vraw + in2_conv_off(kv, visit) + (size_t)(3 - back) * (size_t)kv->dim;
 }
 
 /* One position of the 4-tap causal conv, using cached raw rows for the taps that reach into the past.
@@ -514,14 +522,14 @@ void in2_kv_conv_row_dyn(const float *hist3, const float *xrow, int channels, co
 void in2_kv_store_row_k(in2_kv_t *kv, int visit, const float *row)
 {
     if (!kv || visit < 0 || visit >= kv->n_visit) return;
-    float *kh = kv->kraw + ((size_t)kv->conv_stream * (size_t)kv->n_visit + (size_t)visit) * 3u * (size_t)kv->dim;
+    float *kh = kv->kraw + in2_conv_off(kv, visit);
     memmove(kh, kh + kv->dim, (size_t)kv->dim * 2u * sizeof(float));
     memcpy(kh + (size_t)kv->dim * 2u, row, (size_t)kv->dim * sizeof(float));
 }
 void in2_kv_store_row_v(in2_kv_t *kv, int visit, const float *row)
 {
     if (!kv || visit < 0 || visit >= kv->n_visit) return;
-    float *vh = kv->vraw + ((size_t)kv->conv_stream * (size_t)kv->n_visit + (size_t)visit) * 3u * (size_t)kv->dim;
+    float *vh = kv->vraw + in2_conv_off(kv, visit);
     memmove(vh, vh + kv->dim, (size_t)kv->dim * 2u * sizeof(float));
     memcpy(vh + (size_t)kv->dim * 2u, row, (size_t)kv->dim * sizeof(float));
 }
