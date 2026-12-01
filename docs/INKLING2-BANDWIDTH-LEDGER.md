@@ -1322,3 +1322,25 @@ on the IQ unpack path that earlier measured 12.4 GMAC/s/core, which is llama.cpp
 So the MoE really is at its ceiling, and this time the claim rests on a sum that closes rather than on an absence of
 ideas. The gate block was the anomaly -- a `simd` pragma hiding a single thread -- and it is now the only one found in
 a tree where `omp simd` appears exactly once.
+
+### After the gate fix: the thread optimum is still 8, and the budget, re-read (2026-12-02)
+
+Thread sweep at the new state (64 tokens): **6 -> 7.42, 8 -> 9.35, 10 -> 8.42, 12 -> 8.11, 16 -> 7.86 tok/s.**
+Eight remains the optimum; ten and above spill onto the E-cores.
+
+Scaling 8 -> 4 threads on the phase columns, which is the test that found the gate bug:
+
+    [1] mix+gate   13.04 -> 18.27  (1.40x)
+    [2] q           6.76 ->  8.85  (1.31x)
+    [4] attn        7.15 ->  6.14  (0.86x -- attention is FASTER on four threads)
+    [5] gate+wo    15.57 -> 23.20  (1.49x)
+    [7] MoE        31.69 -> 48.29  (1.52x)
+
+Everything scales 1.3-1.5x, which is neither the 2.0x of clean parallelism nor the 1.0x of a serial loop; it is the
+shape of an AVX2 kernel set saturating memory on a shared laptop. Only [4] runs better on fewer threads -- attention
+is latency-bound over the KV cache and SMT siblings get in its way -- so no further serialisation bug is hiding in
+these columns, and the gate block's 1.0x was a genuine outlier.
+
+The budget now (107 ms/token at 9.35 tok/s): MoE 31.7, sliding gate+wo 15.6, sliding mix+gate 13.0, head+embed+coda
+11.5, sliding attn 7.2, sliding q 6.8, full path 18.1, everything else ~3. The gate fix removed 6.9 ms of the 13.0
+in mix+gate and 3.2 of the full path's, which is 10 ms -- and measured end to end it bought 118.8 -> 107.0 ms.
