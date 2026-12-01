@@ -1055,3 +1055,9 @@ What this does *not* do is make the kernel AVX2. The bit-unpacking of the 6-bit 
 (`_mm_*`) and still produces 16 values at a time; only the accumulation moved to 256-bit. A 32-element unpack
 that halves the unpack count is the next step on the same function, and it is now a contained job against a
 measured baseline (mm 0.156, token 3.87).
+
+And a null worth recording, because it says which way to go next: splitting the single accumulator into two
+independent chains (one per `h`, combined at the end) measured **3.83 / 3.85 / 3.86 tok/s with mm unchanged at
+0.156** -- identical to one chain. So the kernel is throughput-bound, not latency-bound, and no amount of
+instruction-level parallelism will help; the win has to come from doing fewer operations per element, i.e. the
+32-element AVX2 unpack. Reverted rather than kept as complexity that buys nothing.
