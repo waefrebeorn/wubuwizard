@@ -1,0 +1,85 @@
+# GPU MoE offload: feasibility, measured
+
+Question: `wubu_backend_cuda.c` is unreachable (docs/MODULE-STATUS.md). Is wiring it worth it on an
+8 GB laptop GPU, or is it a trap that looks like 25x and delivers a PCIe stall?
+
+## The numbers that decide it
+
+Read from the GGUF metadata (`inkling2_loop.*`) and the tensor table of
+`Inkling-2-Mini-UD-IQ2_XXS.gguf`:
+
+| quantity | value |
+|---|---|
+| layers / experts / used per token | 24 / 128 / 8 |
+| hidden / expert-ff | 2304 / 1152 |
+| model total | 7.892 GiB |
+| expert weights (`ffn_gate_up_exps` 3.995 + `ffn_down_exps` 2.759) | **6.753 GiB (85.6 %)** |
+| dense remainder | 1.139 GiB |
+| **active per token** (8 of 128 experts) | **0.422 GiB** |
+| VRAM | 8151 MiB = 7.96 GiB |
+
+So: **the whole model cannot fit** (7.892 GiB of 7.96 GiB leaves nothing for KV or activations),
+but **the expert set alone can** — 6.753 GiB leaves ~1.2 GiB, which covers the 576 MB KV at
+ctx 1024 plus activations, tightly.
+
+## What the CPU currently spends
+
+`IN2_PHASE=1`, 8-token decode, bound pool: `PHASE moe = 0.691 s` → **86 ms/token** in the MoE path,
+out of ~275 ms/token total (3.6 tok/s). MoE is ~64 % of forward, matching the earlier thread study.
+
+## What the GPU would have to beat, and by how much
+
+| scenario | bytes moved per token | at realistic bandwidth | time |
+|---|---|---|---|
+| experts resident in VRAM | 0.422 GiB | ~250 GB/s HBM/GDDR | **~1.8 ms** |
+| experts streamed over PCIe (no cache) | 0.422 GiB | ~16 GB/s PCIe4 x8 | ~27 ms |
+| one-time upload of all experts | 6.753 GiB | ~16 GB/s | ~0.45 s |
+
+Both scenarios beat 86 ms — even the pessimistic "stream every expert over PCIe on every token"
+case is ~3x faster than the CPU, and residency is ~45x the raw bandwidth. Compute is not the
+constraint either. IQ2_XXS is ~2.06 bits/weight, so 0.422 GiB of experts is ~1.76 G parameters
+active per token, i.e. ~3.5 GFLOP — about a millisecond at 4 TFLOPS, against a 1.8 ms bandwidth
+floor. (An earlier draft of this line divided the byte count as if the weights were fp16 and got
+0.84 GFLOP; the byte-vs-bit distinction matters at 2 bpw.)
+
+**Conclusion: this is not a trap.** The MoE phase is exactly the shape GPU offload likes — a large
+resident weight set, a small active slice per token, and a bandwidth-bound access pattern.
+
+## What already exists
+
+- `src/wubu_model_gpu.cu` (1559 lines) implements all 10 symbols `wubu_backend_cuda.c` needs,
+  including `wubu_model_gpu_moe_experts`; `src/gpu_moe_kernel.cu` has the IQ2_XXS kernels.
+- The backend vtable is complete and correct: `capabilities` claims CUDA GEMV / SSM / MoE / ATT.
+- It compiles on this box: `nvcc -arch=compute_80 -code=compute_80` builds in 0.8 s. CUDA 12.0 has
+  no sm_120 target, so this is forward-compatible PTX that the driver JITs — which is the working
+  configuration for the RTX 5050 here, not a workaround to be replaced later.
+
+## What is actually missing
+
+1. **The build lane never compiles the `.cu` files** for the CPU runner (`gen_fast` links only the
+   C11 sources), so `wubu_backend_cuda_get()` has no implementation in that binary.
+2. **Nothing selects the backend.** No env var, no dispatch: `wubu_backend_cuda_get()` has no caller
+   anywhere in the tree.
+3. **No harness with the real tensors.** `tools/vault/test_moe_gpu_direct.cu` hardcodes
+   `D_MODEL 2048 / D_FF 512` and opens a Qwen3.6 35B file — it cannot measure this model.
+
+## The order this must be done in
+
+1. Build lane: add the `.cu` objects to a `gen_fast_gpu` target (keep `gen_fast` CPU-only so the
+   parity oracle stays honest).
+2. Harness: measure GPU MoE alone against the CPU's 86 ms/token, with the real 0.422 GiB active
+   slice, **before** changing any decode path.
+3. Only then: backend selection behind an explicit switch, and a parity gate comparing GPU and CPU
+   logits on the same prompt — the 15-token oracle is the standard here.
+
+Do not reorder these. Step 2 is the one that can still kill the idea, and it costs a harness
+instead of a rewrite.
+
+## Risks that remain unmeasured
+
+- VRAM headroom: ~1.2 GiB must hold KV + activations **and** the display's own allocation
+  (15 MiB now, but a browser can take hundreds). Tight enough to need a fallback path.
+- Expert residency assumption: 8-of-128 per token means most experts are cold at any moment; a
+  residency policy that uploads lazily will stall on the first token that hits a cold expert.
+- No measurement yet of GPU vs CPU numerics for IQ2_XXS dequant — the CPU path has its own
+  quantisation error budget, and parity must be gated, not assumed.
