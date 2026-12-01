@@ -1792,6 +1792,9 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                             return WUBU_INKLING2_OK;
                         }
                     }
+                    if (getenv("IN2_NO_IQ2_Q8") == NULL &&
+                        in2_rows_q8(22, (const void *) src, rb22, (int) n_in, (int) n_out, x, y))
+                        return WUBU_INKLING2_OK;
                     in2_gemv_rows(1, n_in, n_out, rb22, src, x, y, in2_dot_iq2s_f32);
                     #pragma omp atomic
                     g_t22_dot += omp_get_wtime() - _t22b;
@@ -2141,21 +2144,33 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
     if (in2_kernels_enabled() && !bq_exact && (n_in % 256) == 0 &&
         (ty_mv == 16 || ty_mv == 17 || ty_mv == 22) && wubu_iq_supported(ty_mv)) {
         const int64_t rb = gguf_raw_size(ty_mv, n_in);
-        unsigned char *whole = (rb > 0) ? (unsigned char *)malloc((size_t)rb * (size_t)n_out) : NULL;
         in2_q8k_blk *act = (in2_q8k_blk *)malloc(((size_t)n_in / 256) * sizeof(in2_q8k_blk));
-        if (whole && act) {
+        if (act) {
             const int64_t eo   = elem_off;
             const int64_t boff = (eo == 0) ? 0 : gguf_raw_size(ty_mv, eo);
             wubu_in2_tensor_t sh = *t;
             sh.file_offset = t->file_offset + (boff < 0 ? 0 : boff);
-            if (boff >= 0 && wubu_inkling2_read(ctx, &sh, whole, rb * n_out) == WUBU_INKLING2_OK) {
+            /* MAP FIRST, do not copy. This lane used to malloc rb*n_out bytes and read() the whole slab on EVERY
+             * call -- one 1 MB allocation, one 1 MB read and one free per expert matvec, 269 times per token for
+             * IQ2_XS. The same tensor is already mmapped by every other branch in this file; the copy was there
+             * because this was the first version and it never got revisited. The mapped pointer needs no lifetime
+             * management and no copy, and wubu_iq_rows reads it exactly the same way. */
+            const unsigned char *msrc = (boff >= 0) ? wubu_inkling2_map_ptr(ctx, &sh) : NULL;
+            unsigned char *whole = NULL;
+            const unsigned char *srcp = msrc;
+            if (!srcp) {
+                whole = (unsigned char *)malloc((size_t)rb * (size_t)n_out);
+                if (whole && wubu_inkling2_read(ctx, &sh, whole, rb * n_out) == WUBU_INKLING2_OK) srcp = whole;
+            }
+            if (msrc || srcp) {
                 in2_q8k_quantise(x, n_in / 256, act);   /* groups, not elements: 9 blocks for a 2304 row */
                 const void *ap[1] = { (const void *)act };
                 float *op[1] = { y };
-                wubu_iq_rows(ty_mv, whole, (size_t)rb, n_in, ap, 1, op, 0, n_out);
-                free(act);
+                wubu_iq_rows(ty_mv, (const void *)srcp, (size_t)rb, n_in, ap, 1, op, 0, n_out);
+                free(act); free(whole);
                 return WUBU_INKLING2_OK;
             }
+            free(whole);
         }
         free(act);
     }
@@ -2174,6 +2189,24 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
     /* ty 17 (IQ2_XS) has a fused FMA kernel that multiplies the f32 activation directly (dot_row_iq2_xs), so it is
      * EXACT enough for the shipping lane -- it is not one of the int8-approximation kernels and does not need
      * IN2_FAST. Only the int8 activation (actq, below) is gated. */
+    /* IQ2_XS and IQ2_S through the same owner as 16/19: wubu_iq_rows(17) is dot_rows_nt_17, 32 values per iteration over a
+     * q8_K activation, where this lane calls dot_row_iq2_xs_q8_fast once per row. Measured in situ: ty17 was 1866
+     * us per expert call (n_out=2304, n_in=2304) against 450 us for ty16 on the wubu_iq_rows path, same shape, same
+     * bytes -- the per-row call and its repeated index setup is the difference. The branch below keeps the row lane
+     * as the fallback, and IN2_NO_IQ2_Q8 leaves this function exactly as it was. Exact f32 (IN2_EXACT_TY=17) costs
+     * 24x: 6.282 s of ty17 per 16 tokens against 0.507 s, and 1.88 tok/s against 4.76. */
+    if ((ty_mv == 17 || ty_mv == 22) && (n_in % 256) == 0 && n_out > 0 && getenv("IN2_NO_IQ2_Q8") == NULL) {
+        const int tq = (int) ty_mv;
+        const int64_t rbq = gguf_raw_size(tq, n_in);
+        const int64_t boq = (elem_off == 0) ? 0 : gguf_raw_size(tq, elem_off);
+        wubu_in2_tensor_t sh = *t;
+        if (rbq > 0 && boq >= 0) {
+            sh.file_offset = t->file_offset + boq;
+            const unsigned char *mq = wubu_inkling2_map_ptr(ctx, &sh);
+            if (mq && in2_rows_q8(tq, (const void *) mq, rbq, (int) n_in, (int) n_out, x, y))
+                return WUBU_INKLING2_OK;
+        }
+    }
     const int fast_ty = (getenv("IN2_NOFAST") == NULL && !ft_exact && (ty_mv == 42 || ty_mv == 17)) ? ty_mv : -1;
     const int64_t row_bytes = (fast_ty > 0) ? gguf_raw_size(fast_ty, n_in) : -1;
     unsigned char *rawrow = (row_bytes > 0) ? (unsigned char *)malloc((size_t)row_bytes) : NULL;
