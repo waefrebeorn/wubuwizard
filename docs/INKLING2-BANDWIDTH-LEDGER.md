@@ -513,3 +513,33 @@ that trick (including the type-16 one that "works") is worth re-auditing rather 
 Worth stating plainly: three hypotheses in a row about this kernel have now been wrong (f32 materialisation, then
 alignment), each refuted in one measurement. The measurements are cheap; the lesson is to make the *inputs* visible
 before theorising about the arithmetic again.
+
+## The bug was a type assumption: 19 is IQ1_S, not IQ2_S (2026-12-01)
+
+Researched the format instead of assuming it, per the standing rule. `ggml-common.h` defines
+
+    typedef struct { ggml_half d; uint8_t qs[QK_K/4]; uint8_t qh[QK_K/32]; uint8_t scales[QK_K/32]; } block_iq2_s;
+    // 2 + 64 + 8 + 8 = 82 bytes
+
+and `in2_dot_iq2s_blk` matches it exactly on every field (qs at +2, qh at +66, scales at +74, signs at qs+32, idx and
+scale arithmetic identical). The kernel was never wrong. What was wrong is that **type 19 is IQ1_S** — this tree's own
+enum says so (`include/gguf_reader.h:32  GGML_TYPE_IQ1_S = 19`, `:35  GGML_TYPE_IQ2_S = 22`) — and I had routed the
+expert gate_up into the IQ2_S reader. It read IQ1_S bytes as 82-byte blocks, which is why row 0 at offset 0 was off by
+1e7 and row 1 returned -nan: not misalignment, not offsets, a wrong format.
+
+A fused IQ1_S dot already existed (`gguf_reader.c:889`, whose own comment says "it is the 6 expert tensors that hold most
+of the 8.5 GB file") and was simply never reached by the dispatcher.
+
+With type 19 routed to `in2_dot_iq1s_f32`:
+
+    moe_bench   1.661 ms -> 1.162 ms   (5.0 -> 6.8 GB/s, 10.0x -> 7.0x the floor)
+    logit gate  PARITY OK
+
+End to end the rate is unchanged (2.86-3.04 tok/s), and the dispatcher says why: decode calls
+`in2_matvec_quant_nt(..., nb = 1)`, and that function's first line is
+`if (nt <= 1 || n_out < 2 * nt) return in2_matvec_quant_impl(...)`. The branch lives in the nt dispatcher, so the decode
+path never reaches it; only prefill (nb = 3) does. The branch therefore needs to exist in `in2_matvec_quant_impl` as
+well -- that is the next concrete edit, and the bench already predicts the gain (30 % on the kernel) once it lands.
+
+Three hypotheses died on this kernel today (f32 materialisation, alignment, offsets) before research killed the real
+one. The kernel was correct the whole time; the *type* was assumed.

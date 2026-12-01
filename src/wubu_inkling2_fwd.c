@@ -465,7 +465,7 @@ static int in2_ty_verified(int ty)
 
 /* ---- prototypes (definitions follow in dependency order) ---- */
 void quantized_matmul(const float *, const void *, int, int64_t, int64_t, int64_t, float *);
-float in2_dot_iq2s_f32(const uint8_t *, const float *, int);
+float in2_dot_iq1s_f32(const uint8_t *, const float *, int);
 void in2_mix(const float *blocks, int n_blocks, int block_stride, int pos_off,
              const float *partial, const float *queries, int n_q, int d, float eps, float *out);
 void in2_shortconv_dynamic(const float *x, int n_tok, int channels, const float *stat,
@@ -3850,11 +3850,13 @@ static int in2_matvec_quant_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, i
     /* IQ2_XXS: 0.621 G elements per token, the largest type with no fused kernel -- pure scalar dequant until now.
      * The check under IN2_I2CHECK compares this kernel against dequantize_iq2_xxs_row on REAL rows of THIS tensor,
      * because the only kernel of this family that was ever wrong was wrong in a way its own probe could not see. */
-    /* IQ2_S (type 19): the expert gate_up, and the largest single kernel in the forward. A fused dot for this type has
-     * existed all along (gguf_reader.c:2809, AVX2) but the dispatcher branched on type 16 ONLY, so type 19 fell through
-     * to the generic path that dequantises every row into row_stack as f32 and dots in float. Cost of that
-     * fall-through, measured with tools/moe_bench: 8 experts x (2304x2304) in 1.661 ms = 5 GB/s, 10.0x the floor. */
-    if (ty == 19 && n_out > 0 && getenv("IN2_I2S_FUSED") != NULL) {   /* opt-in: MEASURED 1.213 ms vs 1.661, but PARITY FAIL against the generic path */
+    /* IQ1_S (type 19) -- THE EXPERT GATE_UP, and NOT IQ2_S. ggml's enum puts IQ1_S at 19 and IQ2_S at 22, and this
+     * dispatcher had no branch for 19 at all, so the largest kernel in the forward fell through to the generic path and
+     * dequantised every row to f32 before dotting: tools/moe_bench measured 8 experts x (2304x2304) in 1.661 ms, 5 GB/s,
+     * 10.0x the 50 GB/s floor. A fused IQ1_S dot already existed (gguf_reader.c:889 -- "it is the 6 expert tensors that
+     * hold most of the 8.5 GB file") and was simply never reached. An earlier attempt routed 19 to the IQ2_S kernel,
+     * which read IQ1_S bytes as 82-byte blocks and produced -nan: the offsets were right, the TYPE was assumed. */
+    if (ty == 19 && n_out > 0 && getenv("IN2_NO_IQ1S_FUSED") == NULL) {
         const int64_t rb19 = gguf_raw_size(19, n_in);
         if (rb19 > 0) {
             wubu_in2_tensor_t sh = *t;
@@ -3863,7 +3865,7 @@ static int in2_matvec_quant_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, i
                 sh.file_offset = t->file_offset + bo19;
                 const unsigned char *msrc = wubu_inkling2_map_ptr(ctx, &sh);
                 if (msrc) {
-                    in2_gemv_rows(nt, n_in, n_out, rb19, msrc, X, Y, in2_dot_iq2s_f32);
+                    in2_gemv_rows(nt, n_in, n_out, rb19, msrc, X, Y, in2_dot_iq1s_f32);
                     return WUBU_INKLING2_OK;
                 }
             }

@@ -20,6 +20,7 @@
 int in2_matvec_quant(gguf_ctx *, const wubu_in2_tensor_t *, int64_t, const float *, int, int, float *);
 int64_t gguf_raw_size(int ty, int64_t n_in);
 double in2_wall_now(void);
+float gguf_f16_to_f32(unsigned short);
 float in2_dot_iq2s_f32(const unsigned char *, const float *, int);
 const unsigned char *wubu_inkling2_map_ptr(gguf_ctx *, wubu_in2_tensor_t *);
 
@@ -54,6 +55,21 @@ int main(int argc, char **argv)
      * in2_dot_iq2s_f32. Equal sums everywhere proves the offsets; any row differing proves the kernel. */
     if (getenv("ROWTEST")) {
         const int e = getenv("EXPERT") ? atoi(getenv("EXPERT")) : 0;
+        /* Who is lying: the mapping or the kernel? Read the row's first 16 bytes straight off the FILE, then the same
+         * 16 bytes through map_ptr with the tensor's own offset. Equal bytes mean the pointer is right and the NaN is
+         * inside in2_dot_iq2s_blk; different bytes mean the fused branches' file_offset trick is the bug. */
+        {
+            wubu_in2_tensor_t sh0 = *t;
+            const unsigned char *mp0 = wubu_inkling2_map_ptr(ctx, &sh0);
+            unsigned char from_file[16] = {0};
+            FILE *ff = fopen(argv[1], "rb");
+            if (ff) { fseek(ff, (long)t->file_offset, SEEK_SET); fread(from_file, 1, 16, ff); fclose(ff); }
+            printf("  tensor file_offset=%lld\n", (long long)t->file_offset);
+            printf("  file   :"); for (int i = 0; i < 16; ++i) printf(" %02x", from_file[i]); printf("\n");
+            if (mp0) { printf("  mapped :"); for (int i = 0; i < 16; ++i) printf(" %02x", mp0[i]); printf("\n"); }
+            else printf("  mapped : <null>\n");
+            /* the f16 scale of block 0, both ways */
+        }
         for (int o = 0; o < 4; ++o) {
             const int64_t elem = (int64_t)e * 2 * DFF * d + (int64_t)o * d;
             float gen = 0.0f;
