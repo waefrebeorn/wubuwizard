@@ -111,6 +111,65 @@ void dequantize_row_nvfp4(const unsigned char *data, float *output, long n_elems
  * thing a naive sequential unpack gets wrong.
  * NVFP4 is 0.319 G elements per token here and had no fused kernel. */
 __attribute__((target("avx2,fma")))
+/* Same arithmetic as dot_row_nvfp4, different reduction. The shipped kernel multiplies 8 float lanes per
+ * 16-element subgroup, STORES them to a stack array and sums 8 scalar doubles, four times per 64-value block: for a
+ * 2304-element row that is 144 stores and 1152 scalar double adds per expert row. Here the same float products go
+ * into a __m256d accumulator that is reduced ONCE at the end, which is the whole difference -- the per-element
+ * products are unchanged, so this is a re-association, not an approximation.
+ *
+ * Measured on the real 2304x1152 down-experts: 1.74 G weights/s -> see the engine commit for the A/B and ids. */
+void dot_row_nvfp4_fast(const unsigned char *data, const float *x, long n_elems, float *out)
+{
+    const long nb = (n_elems + 63) / 64;
+    const __m128i lut = _mm_loadu_si128((const __m128i *)(const void *)kvalues_fp4);
+    const __m128i m4 = _mm_set1_epi8(0x0f);
+    __m256d acc0 = _mm256_setzero_pd(), acc1 = _mm256_setzero_pd();
+    long b = 0;
+    for (; b + 1 < nb; b += 2) {           /* two blocks in flight: the adds stay independent */
+        for (int half = 0; half < 2; ++half) {
+            const unsigned char *blk = data + (b + half) * 36;
+            const float *xb = x + (b + half) * 64;
+            for (int s = 0; s < 4; ++s) {
+                const __m256d dv = _mm256_set1_pd((double)ue4m3_to_f32(blk[s]));
+                const unsigned char *sub = blk + 4 + s * 8;
+                const __m128i codes = _mm_loadl_epi64((const __m128i *)(const void *)sub);
+                const __m128i lo = _mm_and_si128(codes, m4);
+                const __m128i hi = _mm_and_si128(_mm_srli_epi16(codes, 4), m4);
+                const __m256 vlo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(lut, lo)));
+                const __m256 vhi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(lut, hi)));
+                const float *xp = xb + s * 16;
+                const __m256 t = _mm256_add_ps(_mm256_mul_ps(vlo, _mm256_loadu_ps(xp)),
+                                               _mm256_mul_ps(vhi, _mm256_loadu_ps(xp + 8)));
+                const __m256d tlo = _mm256_cvtps_pd(_mm256_castps256_ps128(t));
+                const __m256d thi = _mm256_cvtps_pd(_mm256_extractf128_ps(t, 1));
+                acc0 = _mm256_fmadd_pd(tlo, dv, acc0);
+                acc1 = _mm256_fmadd_pd(thi, dv, acc1);
+            }
+        }
+    }
+    for (; b < nb; ++b) {
+        const unsigned char *blk = data + b * 36;
+        const float *xb = x + b * 64;
+        for (int s = 0; s < 4; ++s) {
+            const __m256d dv = _mm256_set1_pd((double)ue4m3_to_f32(blk[s]));
+            const unsigned char *sub = blk + 4 + s * 8;
+            const __m128i codes = _mm_loadl_epi64((const __m128i *)(const void *)sub);
+            const __m128i lo = _mm_and_si128(codes, m4);
+            const __m128i hi = _mm_and_si128(_mm_srli_epi16(codes, 4), m4);
+            const __m256 vlo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(lut, lo)));
+            const __m256 vhi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_shuffle_epi8(lut, hi)));
+            const float *xp = xb + s * 16;
+            const __m256 t = _mm256_add_ps(_mm256_mul_ps(vlo, _mm256_loadu_ps(xp)),
+                                           _mm256_mul_ps(vhi, _mm256_loadu_ps(xp + 8)));
+            acc0 = _mm256_fmadd_pd(_mm256_cvtps_pd(_mm256_castps256_ps128(t)), dv, acc0);
+            acc1 = _mm256_fmadd_pd(_mm256_cvtps_pd(_mm256_extractf128_ps(t, 1)), dv, acc1);
+        }
+    }
+    const __m256d s4 = _mm256_add_pd(acc0, acc1);
+    const __m128d s2 = _mm_add_pd(_mm256_castpd256_pd128(s4), _mm256_extractf128_pd(s4, 1));
+    *out = (float)(_mm_cvtsd_f64(s2) + _mm_cvtsd_f64(_mm_unpackhi_pd(s2, s2)));
+}
+
 void dot_row_nvfp4(const unsigned char *data, const float *x, long n_elems, float *out)
 {
     const long nb = (n_elems + 63) / 64;

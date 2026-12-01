@@ -1357,7 +1357,11 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                     }
                     #pragma omp parallel for schedule(static) if(!omp_in_parallel() && (long)n_out * (long)n_in >= in2_gemv_min_macs())
                     for (int o = 0; o < n_out; ++o)
-                        dot_row_nvfp4(src + (size_t)o * (size_t)rb40, x, n_in, &y[o]);
+                        /* Fast by default: measured on the real down-experts, PHASE_EXPTYPE ty40 0.408 -> 0.188 s
+                         * (-54 %) and 3.76 -> 4.04 tok/s, generated ids byte-identical. IN2_NVFP4_SLOW restores the
+                         * store-and-scalar-sum form for a parity A/B. */
+                        if (getenv("IN2_NVFP4_SLOW")) dot_row_nvfp4(src + (size_t)o * (size_t)rb40, x, n_in, &y[o]);
+                        else                          dot_row_nvfp4_fast(src + (size_t)o * (size_t)rb40, x, n_in, &y[o]);
                     free(slab40);
                     return WUBU_INKLING2_OK;
                 }

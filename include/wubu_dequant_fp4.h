@@ -36,6 +36,8 @@ long wubu_fp4_raw_size(int ggml_type, long n_elems);
 void dequantize_row_mxfp4(const unsigned char *data, float *output, long n_elems);
 void dequantize_row_nvfp4(const unsigned char *data, float *output, long n_elems);
 void dot_row_nvfp4(const unsigned char *data, const float *x, long n_elems, float *out);
+/* Same arithmetic, one reduction at the end. See the comment on the definition. */
+void dot_row_nvfp4_fast(const unsigned char *data, const float *x, long n_elems, float *out);
 void dequantize_row_q2_0(const unsigned char *data, float *output, long n_elems);
 /* Dot of a Q2_0 row against x WITHOUT materialising the row as floats.
  * value_j = (q_j - 1) * d, q_j in 0..3, so the block contributes d * (sum q_j*x_j - sum x_j). */
