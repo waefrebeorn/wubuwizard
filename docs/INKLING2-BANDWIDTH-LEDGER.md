@@ -1154,3 +1154,22 @@ arithmetic, which is why neither threads nor SIMD moved it.
 The bracket is also misnamed: it is "mix+gate" and the gates (`in2_message_gate`, which callocs per token) were never
 separated from the mix. The next measurement is therefore to time the three pieces of `in2_mix` internally -- memcpy,
 rmsnorm, dots -- and the gate block separately, before touching any of them again.
+
+### in2_mix is 1.6 ms/token, not 20 -- and the 20 belongs to the message gates (2026-12-02)
+
+`MIXW` times the three pieces of `in2_mix` from inside:
+
+    MIXW 6270 calls, 2.4 blocks/call | copy 0.60 ms/tok  norm+dots 1.00 ms/tok  (16.3 us/call)
+
+98 calls per token, 2.4 blocks each, **1.6 ms/token all told** -- and the two fixes that "did nothing" now make
+sense: there was almost nothing there to fix. The bracket labelled `mix+gate` at 19.9 ms/token is therefore ~1.6 ms of
+mix and **~18 ms of message gates**, since those are the only other thing inside it: three `calloc(d)` / free pairs
+and three `in2_message_gate` calls per visit, 48 visits a token.
+
+That moves the lever again, and this time onto a target that has never been timed: `in2_message_gate` with its
+per-token `calloc`/`free` churn. It also kills the "block bank memcpy" theory -- the copy is 0.6 ms/token at 2.4
+blocks a call, because `n_blocks` is 2.4, not 108; I had inferred the bank size from a strawman arithmetic guess and
+never measured it.
+
+Lesson recorded for the next window: three of four "0.5 ms per visit" stories in this ledger died the moment the
+inside of the function was timed, and each had been built on an inferred argument rather than a measured one.

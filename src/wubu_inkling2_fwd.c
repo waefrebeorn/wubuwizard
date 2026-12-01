@@ -5173,10 +5173,15 @@ in2_moe_path[5]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=5 il=%d\
 /* blocks holds n_blocks entries, each a SEQUENCE of positions: entry i, position pos_off/d, lives at
  * blocks + i*block_stride + pos_off. For a single token block_stride == d and pos_off == 0, which is the
  * only case the earlier version supported. */
+/* Three pieces, timed separately: the bank copy, the per-block RMS norm, and the dots. Two fix attempts (threads,
+ * simd) moved the bracket by nothing, so the next step is to find out which of the three owns the 0.5 ms a visit. */
+double in2_mix_t[3]; long in2_mix_n, in2_mix_blk;
+
 void in2_mix(const float *blocks, int n_blocks, int block_stride, int pos_off,
              const float *partial, const float *queries, int n_q, int d, float eps, float *out)
 {
     const int n = n_blocks + 1;
+    const double _mt0 = in2_now();
     float *st = (float *)malloc((size_t)n * d * sizeof(float));
     float *nr = (float *)malloc((size_t)n * d * sizeof(float));
     float *al = (float *)malloc((size_t)n * sizeof(float));
@@ -5186,6 +5191,7 @@ void in2_mix(const float *blocks, int n_blocks, int block_stride, int pos_off,
     memcpy(st + (size_t)n_blocks * d, partial, sizeof(float) * d);
     for (int i = 0; i < n; ++i) in2_rmsnorm_unweighted(st + (size_t)i * d, d, eps, nr + (size_t)i * d);
 
+    const double _mt1 = in2_now();
     const float inv = 1.0f / sqrtf((float)d);
     for (int qi = 0; qi < n_q; ++qi) {
         const float *q = queries + (size_t)qi * d;
@@ -5205,6 +5211,10 @@ void in2_mix(const float *blocks, int n_blocks, int block_stride, int pos_off,
             out[(size_t)qi * d + j] = (float)acc;
         }
     }
+    const double _mt2 = in2_now();
+    in2_mix_t[0] += _mt1 - _mt0;   /* malloc + bank memcpy */
+    in2_mix_t[1] += _mt2 - _mt1;   /* rmsnorm + dots */
+    ++in2_mix_n; in2_mix_blk += n_blocks;
     free(st); free(nr); free(al);
 }
 

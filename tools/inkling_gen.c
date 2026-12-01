@@ -596,6 +596,11 @@ int main(int argc, char **argv)
           fprintf(stderr, "PHASEBOTH ms/tok  i:  slide(TKPH)  full(FP2)\n");
           for (int _i = 0; _i < 8; ++_i)
               fprintf(stderr, "  [%d] %8.2f  %8.2f\n", _i, 1e3 * in2_phase[_i] / n_gen, 1e3 * in2_fph[_i] / n_gen); }
+        { extern double in2_mix_t[3]; extern long in2_mix_n, in2_mix_blk;
+          fprintf(stderr, "MIXW %ld calls, %.1f blocks/call | copy %.2f ms/tok  norm+dots %.2f ms/tok  (%.1f us/call)\n",
+                  in2_mix_n, in2_mix_n ? (double)in2_mix_blk / (double)in2_mix_n : 0.0,
+                  1e3 * in2_mix_t[0] / n_gen, 1e3 * in2_mix_t[1] / n_gen,
+                  in2_mix_n ? 1e6 * (in2_mix_t[0] + in2_mix_t[1]) / (double)in2_mix_n : 0.0); }
     }
     if (getenv("IN2_PERF")) {
         extern double in2_fph[8], in2_kvproj_sec, in2_kvconv_sec;
