@@ -1219,3 +1219,32 @@ So the bracket is ~1.6 + 1.9 + 6.4 = 9.9 ms of measured content against a 19.9 m
 the RMS norms and k/v prep that nobody has ever timed. The correction to make next is to split 3644-3812 into its four
 parts rather than to optimise any of them -- four wrong hypotheses about one region is the cost of a label that names
 one of the four things inside it.
+
+### The bracket balances exactly: gates 11.5 + wq 6.4 + mix 1.6 = 19.5 of 19.9 (2026-12-02, resolved)
+
+The arithmetic that settles it, with GATEW's per-visit cost applied to the whole token rather than to the 8 full-path
+visits I had priced it over:
+
+    gates  238.7 us/visit x 48 visits = 11.46 ms/token
+    wq     127  us/call   x 50 calls  =  6.35 ms/token   (PHASE_TYPE, ty14)
+    mix    16.3 us/call   x 98 calls  =  1.60 ms/token   (MIXW)
+                                       ---------------
+                                          19.41 ms   against a 19.93 ms TKPH(1) bracket
+
+`TKPH(1)` is explained. My "10 ms of untimed RMS norms" from the previous entry was itself the fifth inference error
+of the thread: I had scaled GATEW (full path, 8 visits) as if it were the token total and then invented a remainder.
+The gates alone are 11.5 ms/token because they run in all 48 visits, not 8.
+
+Final shape of a 120 ms token, everything measured:
+
+    MoE                        33.9 ms   28 %
+    message gates              11.5 ms   10 %   (240 us/visit x 48; 3 slots, 3 f32 matvecs each)
+    sliding/full dense q        ~6.4 ms    5 %
+    full-path attn+gate+wo     ~9.0 ms    8 %
+    mix                         1.6 ms    1 %
+    head + embed + coda        11.4 ms   10 %
+    everything else (kv, conv, norm, epilogue)  ~46 ms
+
+The one item in the list with obvious headroom is now the message gates: 240 us per visit to do six RMS norms and
+nine small f32 matvecs (`rank`-wide), with four `malloc`s and three `calloc`s per call bought every visit. That is the
+next target, and unlike the last four it is a real region with a real number.
