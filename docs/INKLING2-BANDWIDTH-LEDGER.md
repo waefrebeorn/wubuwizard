@@ -1047,3 +1047,25 @@ per token).
 
 Next: the 30 ms is per-visit overhead across 72 visits (0.42 ms/visit) -- setup, shape bookkeeping and the buffers
 between the eight phase brackets -- and it needs a timer inside `in2_layer_full_seq`'s prologue, not another phase.
+
+## The missing 30 ms is the sliding path, which has no phase brackets (2026-12-02, later still)
+
+`IN2_TIMETY` gives the visit-level split, and the tool now prints it (the reconciler in model.c that would have printed
+this sits in a branch that never runs):
+
+    VISITS n=3072 inner=6.946 s (108.53 ms/tok, 2.26 ms/visit) outside-visits=0.740 s (11.56 ms/tok)
+    SLIDE  arq=0.000 s (2560 calls) mix=0.038 s alloc=0.000 s tail=0.021 s   -> 1.0 ms/token all told
+
+So the token is 108.5 ms of layer visits plus 11.6 ms of head/embed/coda -- the head is 11.6 and not 30, which closes
+that question. 3072 visits over 64 tokens = 48 per token: 8 full-attention visits at ~8 ms each (64 ms/token, the
+`PHASE8` numbers) and 40 sliding visits at ~1.1 ms each (44 ms/token). `PHASE8` sums to 86 ms/token, i.e. **22 ms of
+visits is attributed to nothing**, and the sliding path's own four accumulators (arq, mix, alloc, tail) account for
+**1.0 ms of its 44 ms**.
+
+That is the whole mystery, and it has a boring explanation: only `in2_layer_full_seq` carries `FP2()` brackets
+(`in2_fph[]`); `in2_layer_sliding` carries four ad-hoc timers around three calls and nothing around the rest. So the
+"30 ms outside every phase" is really "the path that runs 40 of the 48 visits per token is almost entirely
+uninstrumented".
+
+Next step is therefore narrow: give `in2_layer_sliding` the same bracket treatment (norm/gates, q, kv, attn, output, mlp)
+so its 44 ms can be split the way the full path's is. Its sub-timers already show the four suspects are innocent.

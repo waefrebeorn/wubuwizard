@@ -571,10 +571,25 @@ int main(int argc, char **argv)
     /* The phase timers inside the forward add up to ~5.6 s of a 7.8 s run, so a quarter of every token is spent
      * somewhere that is neither a layer visit nor a phase. This line names the two halves: time inside
      * in2_forward_at (head, embed, final norm, sampling) and time outside it (the harness). */
-    if (n_gen > 0 && t_total > 0 && getenv("IN2_PERF"))
+    if (n_gen > 0 && t_total > 0 && getenv("IN2_PERF")) {
+        extern double in2_lay_sec; extern long in2_lay_n;
         fprintf(stderr, "FWDWALL forward=%.3f s (%.2f ms/tok) wall=%.3f s (%.2f ms/tok) outside-forward=%.3f s (%.2f ms/tok)\n",
                 g_fwd_meas, 1e3 * g_fwd_meas / n_gen, t_total, 1e3 * t_total / n_gen,
                 t_total - g_fwd_meas, 1e3 * (t_total - g_fwd_meas) / n_gen);
+        /* visits vs the forward that contains them: the difference is what the forward does between layer visits
+         * (embed, head, coda) plus whatever the visit timer does not cover. */
+        fprintf(stderr, "VISITS n=%ld inner=%.3f s (%.2f ms/tok, %.2f ms/visit) outside-visits=%.3f s (%.2f ms/tok)\n",
+                in2_lay_n, in2_lay_sec, 1e3 * in2_lay_sec / n_gen,
+                in2_lay_n ? 1e3 * in2_lay_sec / (double) in2_lay_n : 0.0,
+                g_fwd_meas - in2_lay_sec, 1e3 * (g_fwd_meas - in2_lay_sec) / n_gen);
+        /* the sliding path's own accumulators, which until now were only printed from a dead branch in model.c */
+        { extern double in2_arq_sec, in2_mixfn_sec, in2_alloc_sec, in2_tail_sec;
+          extern long in2_arq_calls;
+          fprintf(stderr, "SLIDE arq=%.3f s (%ld) mix=%.3f s alloc=%.3f s tail=%.3f s | per token: arq %.2f ms mix %.2f ms alloc %.2f ms tail %.2f ms\n",
+                  in2_arq_sec, in2_arq_calls, in2_mixfn_sec, in2_alloc_sec, in2_tail_sec,
+                  1e3 * in2_arq_sec / n_gen, 1e3 * in2_mixfn_sec / n_gen,
+                  1e3 * in2_alloc_sec / n_gen, 1e3 * in2_tail_sec / n_gen); }
+    }
     if (getenv("IN2_PERF")) {
         extern double in2_fph[8], in2_kvproj_sec, in2_kvconv_sec;
         if (getenv("IN2_MOE_SPLIT")) {
