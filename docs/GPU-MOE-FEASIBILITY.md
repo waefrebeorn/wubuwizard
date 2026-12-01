@@ -859,3 +859,26 @@ wrapper's per-call fork/join -- paid 72 times a token -- as the thing that ate t
 Two facts to carry forward, both measured rather than inferred: the matvec has 3.8x of headroom if its cost
 can be had without per-call thread creation, and the input-preparation block is an equal-sized target that
 nobody has looked at.
+
+## A free 8 %: the OpenMP workers were parking between calls
+
+The `q` split said the matvec is 51 % of the phase and 3.8x slower than the threading wrapper, which pointed at
+per-call fork/join. The cheapest test of that is to stop the workers parking, and it is decisive. Eight tokens,
+three runs each, pinned:
+
+    base                          3.53 / 3.65 / 3.59 tok/s   mm 0.180    ->  3.59
+    OMP_WAIT_POLICY=active        3.88 / 3.87 / 3.87        mm 0.149    ->  3.87   (+7.9 %)
+    active + IN2_NT1_MT=1         3.92 / 3.88 / 3.91        mm 0.148    ->  3.90   (+8.7 %)
+
+**The win is the wait policy, not the gate.** `IN2_NT1_MT` adds ~1 % on top and both are within noise of each
+other, while the q matvec itself drops 17 % (0.180 -> 0.149 s for eight tokens) purely because the workers are
+still spinning when the next region starts instead of being parked and woken 72 times a token.
+
+Two things follow. First, the fork/join diagnosis was right, and the ceiling on fixing it well is ~8 % -- worth
+having, not worth a rewrite. Second, the durable fix is the `thread_pool_global()` that already exists in this
+tree (`include/thread_pool.h`, `src/thread_pool.c`): persistent workers, no OpenMP runtime involvement, and it
+also removes the nested-parallelism hazard that kept `IN2_NT1_MT` opt-in. That is the change to make, and it has
+a measured target to beat: 3.59 -> 3.87 tok/s.
+
+Measured while idling at 53 C, so the spin does not cost thermal headroom on this box today; on a hot run it
+would need re-checking, since spinning keeps the P-cores busy between regions.
