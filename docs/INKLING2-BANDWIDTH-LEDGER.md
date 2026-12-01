@@ -216,3 +216,17 @@ fixes the growth is **0.39 MB/token**, and that number is the one to trust:
 Corollary for every future timing: a run that is killed by the OOM killer measures the allocator, not the kernel, and a
 decay curve taken while the model is still being paged in measures the page cache. Both were true of the earlier
 numbers in this document and both are now measured rather than assumed.
+
+## Correction (2026-12-01): part of the measured throughput was a bug that skipped work
+
+The 3.55-3.75 tok/s figure in this document was measured while loop passes 2 and 3 ran with `msgs = NULL` — the
+published GGUF has no global `loop_res_query` / `loop_kv_res_query`, only 12 per-block `loop_msg_query` tensors, and
+nothing resolved them (`docs/INKLING2-PARITY.md`). Those passes did no message computation at all.
+
+With the messages actually assembled and applied, the same command measures **~3.24 tok/s** (12 tokens, 8 threads).
+That is not a regression to chase: it is the cost of the work the engine was supposed to be doing. Any throughput
+number recorded before this date is 10-15 % optimistic *and* was obtained on outputs that disagreed with the float64
+reference at the fifth token, so it measured a faster, wrong engine.
+
+The correct baseline for future optimisation work is this one, on outputs that pass `tools/parity/logit_gate.py` at
+rel_L2 <= 7.7e-08. Optimisation from here can be trusted; optimisation before it could not.
