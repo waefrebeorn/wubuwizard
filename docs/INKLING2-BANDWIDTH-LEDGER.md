@@ -339,3 +339,26 @@ That is now the standard: **compare variants by best-of-N tok/s, never by census
 What the link buys, which is the actual result of this step: the madd path, the MoE/MTP matmul entry point and the
 `_vd` kernels are all reachable from the generator target for the first time, so the next head experiment does not
 start from a link failure.
+
+## The head is parallel and still 20-40x off its floor (2026-12-01)
+
+Measured during a live 12-token run: `%cpu=784..807, nlwp=20..24` -- the head path really is using all 8 cores, so
+"it is not parallelised" is ruled out as the explanation for its cost.
+
+Floor check: 201024 x 2304 = 463 M MACs per token, and the weights are Q8_0 at 1.0625 B/param = 492 MB per token. At
+~50 GB/s that is ~10 ms; with AVX2 fma it is ~5-10 ms of compute across 8 cores. The census attributes 3.3 s of
+thread-time per token to `output.weight` (19.7 s / 6 tokens). That is 20-40x above the memory floor and ~200x above
+the instruction floor, with all cores busy.
+
+Both remaining explanations are consistent with that and both are testable in one run each:
+
+1. **f32 materialisation.** 25 chunks x 8192 x 2304 x 4 B = 1.9 GB of f32 written and re-read per token against a
+   48.88 MB dequant cache, so every chunk evicts the last. The `IN2_Q8DIRECT` path removes exactly this and measured
+   125 ms/call in the census -- but 20 % *slower* on wall clock, which is the contradiction this ledger has now
+   recorded twice and which is unresolved.
+2. **Page-cache misses on the 492 MB per token of weight reads.** `PAGEFAULT total=0` was reported earlier, but that
+   counter is the process's minor-fault count, not the block device's, so it does not settle this.
+
+The next step is a microbenchmark, not another end-to-end guess: call `in2_matvec_quant` on `output.weight` for a
+single token in a loop of 20, with and without `IN2_Q8DIRECT`, and report ms/call against the 10 ms floor. End-to-end
+tok/s cannot resolve a 28 %-of-time component on a laptop that drifts 20 % between runs; a microbenchmark can.
