@@ -215,7 +215,12 @@ float *in2_kv_k(in2_kv_t *kv, int visit, int pos)
     const size_t el = in2_kv_off(kv, visit) + (size_t)in2_kv_row_slot(kv, visit, pos);
     if (kv->kpostag && el < kv->n_row_total) {
         const int tg = kv->kpostag[el];
-        if (tg == -1 || (tg != 0 && tg != pos + 1)) return NULL;
+        /* IN2_KV_STRICT_TAG: a slot that was never written (tag 0) is NOT a row for `pos`. The lenient rule below
+         * exists because the contiguous path always writes every position below the head, so 0 can only mean the
+         * whole cache is fresh; with positions from different bases (several sequences) the gap slots were never
+         * written and were being served as if they held keys, which produced 1e30 rows. */
+        if (getenv("IN2_KV_STRICT_TAG")) { if (tg != pos + 1) return NULL; }
+        else if (tg == -1 || (tg != 0 && tg != pos + 1)) return NULL;
     }
     if (kv->kmir && kv->kitag && pos < kv->n_pos_max && kv->kitag[pos] == visit)
         return kv->kmir + (size_t) pos * (size_t) kv->dim;   /* already decoded for this visit */

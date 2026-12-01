@@ -377,8 +377,9 @@ int main(int argc, char **argv)
                 if (a0 > d0) d0 = a0; if (a1 > d1) d1 = a1;
                 if (a0 != 0.0) ++nz0; if (a1 != 0.0) ++nz1;
             }
-            fprintf(stderr, "DISJOINT pos=%d,%d | row0 max|d|=%.3e (%d/%d) | row1 max|d|=%.3e (%d/%d)\n",
-                    pos2[0], pos2[1], d0, nz0, cfg.vocab_size, d1, nz1, cfg.vocab_size);
+            int am0 = 0, am1 = 0; for (int v = 1; v < cfg.vocab_size; ++v) { if (la[v] > la[am0]) am0 = v; if (s0[v] > s0[am0]) am1 = v; }
+            fprintf(stderr, "DISJOINT pos=%d,%d | row0 max|d|=%.3e (%d/%d) | row1 max|d|=%.3e (%d/%d) | argmax bat=%d seq=%d | la0=%.4g s0=%.4g\n",
+                    pos2[0], pos2[1], d0, nz0, cfg.vocab_size, d1, nz1, cfg.vocab_size, am0, am1, (double)la[0], (double)s0[0]);
             return (d0 == 0.0 && d1 == 0.0) ? 0 : 4;
         }
         if (batched) {

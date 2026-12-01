@@ -1587,3 +1587,25 @@ prerequisite; `src/kv_paged_attention.c` exists in the tree and is the natural t
 
 Step 2 therefore produced exactly what a test is for: one real heap bug fixed, and a design constraint discovered that
 would otherwise have been discovered as silent corruption in a server.
+
+### Strict KV tags: necessary, not sufficient (2026-12-02)
+
+`kpostag`/`vpostag` already existed ("pos+1 = holds that position, -1 = invalidated, 0 = never written (behaves as
+before)"). The lenient rule serves a tag-0 slot anyway, which is exactly wrong for a gap, so `IN2_KV_STRICT_TAG` adds a
+strict `tg == pos + 1` rule behind an env flag (default off, so the contiguous path is byte-for-byte unchanged).
+
+It does not fix the disjoint case:
+
+    DISJOINT pos=3,11 | row0 max|d|=1.000e+30 | argmax bat=220 seq=8 | la0=16.63 s0=16.63
+
+`la[0] == s0[0]` exactly, and nearly every entry differs by some amount, with one entry at 1e30 -- so the rows are
+close but not equal, and one slot is badly wrong. The tag rule is therefore necessary but not sufficient: something
+else in the disjoint path still resolves a position to the wrong row (the per-visit mirror `kmir`/`kitag` is indexed by
+position alone, not by sequence, and would serve whatever visit last decoded that position).
+
+That is the next thread to pull, and it is narrow: `kitag[pos] == visit` has no sequence component, so two sequences
+sharing position space collide in the mirror before the tags are ever consulted.
+
+State: contiguous path unchanged and gate-green (15/15, 9.35 tok/s); the position plumbing is inert; the strict-tag
+rule and the disjoint probe are both behind env flags; the mirror's missing sequence dimension is the identified
+blocker for multi-sequence batching.
