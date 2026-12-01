@@ -1553,3 +1553,37 @@ because untouched by any caller it is provably inert.
 
 Next: `IN2_MALLOC_CHECK` / ASan build (`-fsanitize=address`) of the probe to get the exact frame, then fix whichever
 allocation is still `pos0`-sized. That is the honest state of step 2.
+
+### ASan found the heap bug, and the probe then found a bigger one (2026-12-02)
+
+The corruption was real and ASan named it in one run:
+
+    ERROR: AddressSanitizer: heap-buffer-overflow  WRITE of size 4
+      #0 in2_layer_full_seq._omp_fn.0  src/wubu_inkling2_fullseq.c:374
+      0 bytes after 24-byte region allocated at src/wubu_inkling2_fullseq.c:339
+
+Line 339 is the per-thread attention scratch:
+
+    const size_t npos = (size_t) n_tok + (size_t) pos0 + 1u;      /* WRONG with disjoint positions */
+
+I had converted the *outer* `logit`/`alpha` to `_maxp` and missed these two inside the `omp for` -- they are sized by
+`pos0 + n_tok`, which equals `_maxp + 1` only when the batch is contiguous. Fixed to `(size_t)_maxp + 1u`. Contiguous
+path: identical arithmetic, gate 15/15, 9.35 tok/s.
+
+With that fixed, the equivalence test runs to completion -- and returns garbage:
+
+    DISJOINT pos=3,11  | row0 max|d|=1.000e+30 (201023/201024) | row1 max|d|=1.000e+30 (201024/201024)
+    DISJOINT pos=3,67  | row0 max|d|=1.000e+30 (201024/201024) | row1 max|d|=1.000e+30 (201024/201024)
+
+Both arms disagree everywhere, and 1e30 is not a rounding difference -- it is a row that was never valid. The cause is
+structural, not a bug in the plumbing: **the KV cache is a single dense prefix**. `in2_kv_k(kv, vvis, j)` for a
+position between the two sequences (4..10 in the first case) returns a slot that was never written, and the attention
+loop happily reads it. There is no notion of "this position belongs to another sequence", because there has never
+been more than one sequence.
+
+So multi-sequence batching needs a segmented KV cache -- (sequence, position) addressing or a validity bitmap per
+slot -- before per-token positions mean anything. That is a bigger job than the `pos[]` plumbing and it is the real
+prerequisite; `src/kv_paged_attention.c` exists in the tree and is the natural thing to look at first.
+
+Step 2 therefore produced exactly what a test is for: one real heap bug fixed, and a design constraint discovered that
+would otherwise have been discovered as silent corruption in a server.

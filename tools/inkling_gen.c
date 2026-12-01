@@ -353,6 +353,34 @@ int main(int argc, char **argv)
                     B, bat_ms, seq_ms, seq_ms / bat_ms, bat_moe, seq_moe, seq_moe / (bat_moe > 1e-9 ? bat_moe : 1e-9));
             return 0;
         }
+        if (getenv("IN2_DISJOINT_PROBE")) {
+            extern void in2_set_pos(const int *);
+            const int gap = getenv("IN2_DISJOINT_GAP") ? atoi(getenv("IN2_DISJOINT_GAP")) : 64;
+            int pos2[2] = { p0, p0 + gap };
+            float *la = (float *)calloc((size_t)2 * cfg.vocab_size, sizeof(float));
+            if (!la) return 2;
+            in2_set_logits_all(la);
+            in2_set_pos(pos2);
+            int rc = in2_forward_at(ctx, &m, &cfg, tt, 2, p0, h, logits);
+            in2_set_pos(NULL);
+            in2_set_logits_all(NULL);
+            if (rc != WUBU_INKLING2_OK) { fprintf(stderr, "disjoint batched rc=%d\n", rc); return rc; }
+            float *s0 = (float *)calloc((size_t)cfg.vocab_size, sizeof(float));
+            float *s1 = (float *)calloc((size_t)cfg.vocab_size, sizeof(float));
+            if (!s0 || !s1) return 2;
+            if (in2_forward_at(ctx, &m, &cfg, &tt[0], 1, pos2[0], h, s0) != WUBU_INKLING2_OK) return 3;
+            if (in2_forward_at(ctx, &m, &cfg, &tt[1], 1, pos2[1], h, s1) != WUBU_INKLING2_OK) return 3;
+            double d0 = 0, d1 = 0; int nz0 = 0, nz1 = 0;
+            for (int v = 0; v < cfg.vocab_size; ++v) {
+                const double a0 = fabs((double)la[v] - (double)s0[v]);
+                const double a1 = fabs((double)la[cfg.vocab_size + v] - (double)s1[v]);
+                if (a0 > d0) d0 = a0; if (a1 > d1) d1 = a1;
+                if (a0 != 0.0) ++nz0; if (a1 != 0.0) ++nz1;
+            }
+            fprintf(stderr, "DISJOINT pos=%d,%d | row0 max|d|=%.3e (%d/%d) | row1 max|d|=%.3e (%d/%d)\n",
+                    pos2[0], pos2[1], d0, nz0, cfg.vocab_size, d1, nz1, cfg.vocab_size);
+            return (d0 == 0.0 && d1 == 0.0) ? 0 : 4;
+        }
         if (batched) {
             float *la = (float *)calloc((size_t)2 * cfg.vocab_size, sizeof(float));
             if (!la) { fprintf(stderr, "probe oom\n"); return 2; }

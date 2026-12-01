@@ -335,7 +335,11 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
         {
             float *rs_t    = (float *) calloc((size_t) NH * DREL, sizeof(float));
             float *bias_t  = (float *) calloc((size_t) NH * EXT,  sizeof(float));
-            const size_t npos = (size_t) n_tok + (size_t) pos0 + 1u;
+            /* nkey counts keys up to the largest absolute position in the batch, which is _maxp -- not
+             * pos0 + n_tok. With contiguous positions the two are equal; with positions from different bases
+             * (several sequences in one cache) pos0 + n_tok under-allocates and the very first attention loop
+             * writes past the end (ASan: heap-buffer-overflow at fullseq.c:374, 24-byte region from :339). */
+            const size_t npos = (size_t) _maxp + 1u;
             float *logit_t = (float *) malloc(sizeof(float) * npos);
             float *alpha_t = (float *) malloc(sizeof(float) * npos);
             if (rs_t && bias_t && logit_t && alpha_t) {
