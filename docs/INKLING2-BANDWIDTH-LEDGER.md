@@ -1133,3 +1133,24 @@ What the corrected budget says, and it reconciles with the visit split (107 ms v
 
 The lever has moved: it is `in2_mix` in the sliding path -- 0.5 ms per visit, 40 visits a token, for three 2304-wide
 queries over the block bank -- not the full-layer projections, which total 20 ms and are already fast.
+
+### in2_mix resists both fixes, and the call shape explains why (2026-12-02, end of window)
+
+Two attempts at the 19.9 ms/token sliding `mix+gate` bracket, both measured, both reverted:
+
+1. **Parallelise the three independent loops** (rmsnorm over blocks, the query dot over blocks, the output dot over
+   `d`) with `if(!omp_in_parallel())` guards. Result: bracket unchanged at 19.98 vs 19.93 ms/token, and the whole run
+   *slower* (8.29 vs 8.44) from 120 fork/joins a token. Reverted.
+2. **`#pragma omp simd reduction(+:acc)`** on both double-precision reductions, on the theory that gcc cannot
+   reassociate a double reduction without it and was running one MAC per two cycles. Result: 8.41/8.40 against
+   8.46/8.44 -- unchanged. Reverted.
+
+Reading the call site rather than the function explains both: `in2_mix(blocks, n_attn, n_tok*d, t*d, h + t*d, arq, 1,
+d, eps, ...)` -- `n_q` is **1**, and it is called once per token per visit. So the dots are 2 x n x 2304 with n = the
+block bank, and the per-call work is dominated by what happens before them: a `memcpy` of the whole bank (`n * d`
+floats, ~1 MB at 108 blocks) plus an unweighted RMS norm over the same `n * d` floats. That is memory traffic, not
+arithmetic, which is why neither threads nor SIMD moved it.
+
+The bracket is also misnamed: it is "mix+gate" and the gates (`in2_message_gate`, which callocs per token) were never
+separated from the mix. The next measurement is therefore to time the three pieces of `in2_mix` internally -- memcpy,
+rmsnorm, dots -- and the gate block separately, before touching any of them again.
