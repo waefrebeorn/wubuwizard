@@ -543,3 +543,25 @@ well -- that is the next concrete edit, and the bench already predicts the gain 
 
 Three hypotheses died on this kernel today (f32 materialisation, alignment, offsets) before research killed the real
 one. The kernel was correct the whole time; the *type* was assumed.
+
+## The IQ1_S branch is exact and does not move the engine's own ty19 time (2026-12-01)
+
+Put the branch where decode actually goes -- `in2_matvec_quant_impl`, since `in2_matvec_quant_nt` falls through to it
+for `nt <= 1` -- and gated it:
+
+    oracle gate   15/15 identical        logit gate   PARITY OK
+    PHASE moe     fused ON 2.166 s       fused OFF 2.226 s
+    PHASE_EXPTYPE ty19  0.304/152 calls  ty19      0.294/152 calls
+
+So the end-to-end effect is nil, and the per-type timer says why: the isolated bench showed 1.661 -> 1.162 ms for the
+8-expert group, but the engine's own ty19 bucket (152 calls over 12 tokens, ~1.9 ms/call, matching the bench's shape)
+does not improve at all. The kernel is 30 % faster in isolation and the component is unchanged in situ, which is the
+same pattern the head showed in the other direction: **in-situ cost is dominated by contention between 8 threads
+streaming 5-8 MB each, not by the inner loop.** Removing instruction work that is not the limiter removes nothing.
+
+Consequence for the plan: further micro-optimisation of quantised row dots is not where the remaining time is. ty19 is
+only 0.3 s of a 2.17 s moe bucket; ty17 (0.610/269) and ty16 (0.449/285) are larger and already fused. What is left is
+either (a) fewer weight bytes touched -- routing/expert selection or a smaller working set -- or (b) more threads' worth
+of memory bandwidth, which on this box means not sharing DRAM with the OS and the browser.
+
+Kept on by default: exact, bench-superior, and never slower in situ (2.166 vs 2.226). `IN2_NO_IQ1S_FUSED=1` reverses it.

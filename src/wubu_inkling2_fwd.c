@@ -1206,6 +1206,28 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                      const float *x, int n_out, int n_in, float *y)
 {
     IN2_PH_SCOPE(_ph, 2);
+    /* IQ1_S (type 19) -- THE EXPERT GATE_UP. ggml's enum puts IQ1_S at 19 (IQ2_S is 22; this tree's own gguf_reader.h
+     * agrees), and this dispatcher had no branch for it, so the largest kernel in the forward dequantised every row to
+     * f32 before dotting: tools/moe_bench measured 8 experts x (2304x2304) at 1.661 ms / 5 GB/s / 10.0x the 50 GB/s
+     * floor. A fused IQ1_S row dot already existed (gguf_reader.c:889) and was never reached. This lives in the impl,
+     * not only in the nt dispatcher, because decode calls with nb = 1 and in2_matvec_quant_nt falls through here for
+     * `nt <= 1` -- measured PARITY OK and 1.162 ms once routed. */
+    if (t && t->info && t->info->ggml_type == 19 && n_out > 0 && n_in > 0
+        && getenv("IN2_NO_IQ1S_FUSED") == NULL) {
+        const int64_t rb19 = gguf_raw_size(19, n_in);
+        if (rb19 > 0) {
+            wubu_in2_tensor_t sh = *t;
+            const int64_t bo19 = (elem_off == 0) ? 0 : gguf_raw_size(19, elem_off);
+            if (bo19 >= 0) {
+                sh.file_offset = t->file_offset + bo19;
+                const unsigned char *msrc = wubu_inkling2_map_ptr(ctx, &sh);
+                if (msrc) {
+                    in2_gemv_rows(1, n_in, n_out, rb19, msrc, x, y, in2_dot_iq1s_f32);
+                    return WUBU_INKLING2_OK;
+                }
+            }
+        }
+    }
     if (getenv("IN2_TYSEEN") && t && t->info) {
         static int seen[256];
         int ty = (int)t->info->ggml_type;
