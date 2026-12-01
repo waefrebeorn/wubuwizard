@@ -167,6 +167,10 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
             logf(fmaxf(((float)(pos0 + t) + 1.0f) / (float)cfg->log_scale_floor, 1.0f));
         for (int i = 0; i < qdim; ++i) qt[i] *= tau;
     }
+    /* FP2(2) closes at the end of the q loop. It used to sit 45 lines lower, past the k/v borrows and six callocs,
+     * so the "q" label measured a 0.40 ms projection plus ~2.1 ms of buffer churn per visit -- eight visits a token,
+     * 17 ms of a 120 ms token wearing the wrong name. The borrow/calloc block now has its own bracket, [7]. */
+    FP2(2); /* q */
 
     if (qsplit) {
         const double _qt2 = in2_wall_now();
@@ -176,7 +180,7 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
             fprintf(stderr, "QSPLIT avg/%d: prep=%.2f ms  wq+clip+tau=%.2f ms%c", qs_cnt,
                     qs_prep / qs_cnt * 1e3, qs_mm / qs_cnt * 1e3, 10);
     }
-    FP2(2); /* q */
+    FP2(7); /* k/v prep: six borrows + six callocs per visit, previously charged to q */
     /* 3. k and v with the dynamic short conv */
     /* Borrowed, not copied. in2_tensor_to_f32 returns memory the caller owns, so every one of these paid a full
      * matrix memcpy per full-layer visit (wk/wv are 9.4 MB each) and the copies were used once and freed. The

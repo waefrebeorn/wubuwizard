@@ -1097,3 +1097,39 @@ never missing, it was in the array nobody printed. The working model of a 120 ms
 That is a measured budget rather than a list of suspects, and it says the next two levers in order are the full-layer
 dense block (52 ms on 8 visits, i.e. 6.5 ms per visit for 3072+1024+1024+2304 rows) and the MoE (33.7 ms at the IQ
 unpack ceiling). Both are now instrumented well enough to be attacked one call site at a time.
+
+### Every label was on the wrong array, and q was never 20 ms (2026-12-02)
+
+Moved `FP2(2)` to close at the end of the q loop (it sat 45 lines lower, past the k/v borrows and six callocs) and gave
+that prep block its own slot, `FP2(7)`. The two arrays, in ms/token, now read:
+
+                    slide(TKPH)   full(FP2)
+      [0] loads         0.66          0.02
+      [1] mix+gate     19.93          2.27
+      [2] q             6.87          1.59
+      [3] kv+conv       2.03          2.33
+      [4] attn          7.03          3.15
+      [5] gate+wo      15.64          3.56
+      [6] mlp+moe       0.44          7.08
+      [7] prep          0.00          0.00
+
+Two corrections fall out of this, both of them mine:
+
+1. **`PHASE8` was never printing the full path.** Its labels (`mix, q, kv, relsink, attn, gate_wo, resconv, mlp_moe`)
+   match the TKPH column number for number -- 19.93 vs "q 19.8", 33.91 vs "mlp_moe 33.7". I had been reading the
+   sliding path's budget and calling it the full path's for several measurements.
+2. **q is 1.59 ms/token, not 19.8.** It closes at 0.20 ms per visit against `IN2_QSPLIT`'s 0.40 ms for matvec+clip+tau,
+   and the k/v prep bracket reads 0.00 -- so the borrows and callocs cost nothing and there is no 17 ms of buffer churn
+   to reclaim. That hypothesis is dead, refuted by the instrument that was supposed to support it.
+
+What the corrected budget says, and it reconciles with the visit split (107 ms visits + 11.4 ms head/coda):
+
+    MoE, both paths            33.9 ms   28 %     (at the IQ unpack ceiling, nothing left on CPU)
+    sliding mix+gate           19.9 ms   17 %     <-- now the largest dense item
+    sliding gate+wo            15.6 ms   13 %
+    full path, all brackets    20.0 ms   17 %
+    sliding q/attn/kv           15.9 ms   13 %
+    head + embed + coda        11.4 ms   10 %
+
+The lever has moved: it is `in2_mix` in the sliding path -- 0.5 ms per visit, 40 visits a token, for three 2304-wide
+queries over the block bank -- not the full-layer projections, which total 20 ms and are already fast.
