@@ -261,3 +261,25 @@ So the honest answer to "anything that is not a GEMM should become one" is:
 Next: make the head a direct quantised dot (q4/IQ4 on bytes, f32 accumulate, no f32 materialisation) and gate it with
 `tools/parity/logit_gate.py` at <= 1e-6, exactly as the loop fix was gated. Everything else in this table is 4 % or
 less per site.
+
+## The head: direct-from-mapping was measured, and the kernel — not the copy — is the cost (2026-12-01)
+
+Follow-up to the census above. Two changes were tried and both were gated with `tools/parity/logit_gate.py`:
+
+    default (row-dequant + float dot)          ~2.9-3.0 tok/s   PARITY OK
+    IN2_Q8DIRECT=1  (map_ptr + in2_dot_q8_0_f32) 2.27-2.40 tok/s  PARITY OK
+    IN2_QA8=1       (slab malloc + q8 kernel)    2.24-2.35 tok/s  PARITY OK
+
+So removing the copy made it **slower**, and `in2_dot_q8_0_f32` turned out to be AVX2 already
+(`gguf_reader.c:867`: `_mm256_fmadd_ps` over 32 values per block). The reason it loses is the instruction-per-byte
+ratio: the float kernel retires 8 MACs per FMA, while the q8 path uses `_mm256_madd_epi16` at 32 MACs per instruction.
+The q8 kernel is the fast one; the only thing that made it slower in practice was the per-call slab malloc+read that
+`IN2_QA8` does first (`malloc(rb8 * n_out)` = 20 MB for the head).
+
+**Neither experiment was kept on by default.** `IN2_Q8DIRECT=1` remains as an opt-in, and the measurements above are
+the reason: a path that is slower and exact is a stepping stone, not a default.
+
+The combination that has NOT been tried, and that both measurements point straight at: **`map_ptr` (no slab, no
+malloc, read 0.0000 s in the census) feeding the `madd` q8 kernel** — the copy removed from the one variant whose
+kernel is 4x better per instruction. That is the next experiment, and the parity gate already passes on both halves
+of it separately, so a regression would be attributable.

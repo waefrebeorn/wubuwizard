@@ -2110,6 +2110,33 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
      * The basket costs ~24 % of the token rate and removes no divergence this model can see, because it malloc+reads
      * a full weight slab per call unless the mmap succeeds. Same convention as IN2_Q8IQ2S and IN2_EXPERT_Q8: a path
      * that buys no measured speed is opt-in, and the default is the fast one. */
+    /* Q8_0, DIRECT FROM THE MAPPING. The default path row-dequantises to f32 and then dots; for the LM head that is
+     * 8192 x 2304 x 4 B = 75 MB of f32 written and read per call, against a 48.88 MB dequant cache, so the head can
+     * never fit and re-expands on every one of its 25 chunks per token: measured 132.6 ms/call, 143 MMAC/s, 7x slower
+     * than a naive scalar dot. in2_dot_q8_0_f32 already exists and the same fused form is what the QA8 branch uses --
+     * it just malloc+reads a slab first. The tensor is mmap'd here (CALLSITE CENSUS: read 0.0000 s), so dot on the
+     * bytes where they lie. No allocation, no f32 materialisation, same kernel. */
+    if (ty == 8 && (n_in % 32) == 0 && n_out > 0 && getenv("IN2_Q8DIRECT") != NULL   /* opt-in: MEASURED 2.30 tok/s vs 3.13 default, so in2_dot_q8_0_f32 is the slow part, not the f32 row */) {
+        const int64_t rb8 = gguf_raw_size(8, n_in);
+        if (rb8 > 0) {
+            wubu_in2_tensor_t sh = *t;
+            const unsigned char *src = wubu_inkling2_map_ptr(ctx, &sh);
+            if (src) {
+                const double _q0 = (g_ph_on == 1 && omp_get_thread_num() == 0) ? omp_get_wtime() : 0.0;
+                for (int i = 0; i < nt; ++i)
+                    for (int j = 0; j < n_out; ++j)
+                        Y[(size_t)i * (size_t)n_out + (size_t)j] =
+                            in2_dot_q8_0_f32(src + (size_t)j * (size_t)rb8, X + (size_t)i * n_in, n_in);
+                if (_q0 > 0.0) {
+                    #pragma omp atomic
+                    g_ph[3] += omp_get_wtime() - _q0;
+                    #pragma omp atomic
+                    g_ph_qcalls++;
+                }
+                return WUBU_INKLING2_OK;
+            }
+        }
+    }
     if (ty == 8 && (n_in % 32) == 0 && n_out > 0 && getenv("IN2_QA8") != NULL) {
         const int64_t rb8 = gguf_raw_size(8, n_in);
         if (rb8 > 0) {
