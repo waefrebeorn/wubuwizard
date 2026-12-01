@@ -963,3 +963,15 @@ all n_in == d), and the only ordering constraint is that q's clip and tau run af
 Expected: dense 36 ms/token at 17 GB/s toward 35-45 GB/s, i.e. 12-16 ms saved of a 118 ms token, 8.46 -> 9.5-10 tok/s.
 Not attempted yet -- it needs the clip/tau block moved below the three matvecs and an exact row-split fallback for any
 non-type-8 tensor.
+
+### Where the fusion has to go: not `wubu_inkling2_fwd.c` (2026-12-02)
+
+Implemented `in2_qkv_fused()` in `wubu_inkling2_fwd.c`, built it, and measured 8.44 against 8.43 tok/s -- nil. The
+reason is a tree fact worth writing down: the attention block in that file sits in `in2_layer_full()`, whose own comment
+says it is *"superseded by in2_layer_full_seq, kept only for single-token reference"*, and nothing calls it. The debug
+print added to the new helper never fired even with `IN2_NO_FULL_KERNEL=1`, which is what exposed it. Edit reverted.
+
+The live path is `src/wubu_inkling2_fullseq.c` : `in2_layer_full_seq()`, generalised to `n_tok` with causal masking,
+with a `qkv_kernel` flag selecting a fused kernel and per-token loops otherwise (`in2_matvec_nt(ctx, &L->wq, xq + t*d,
+1, d, qdim, qt)` at line 150). That is where a wq/wk/wv fusion belongs -- and it is more work than the fwd.c version
+because the loops are per token, so the fused region has to be built per token or across the token dimension.
