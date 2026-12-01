@@ -1783,3 +1783,20 @@ Verified at the default (`IN2_KV_STREAMS` unset -> 1): offsets unchanged, snapsh
 Remaining for a two-stream step, unchanged and now only wiring: set `conv_stream` per token in the layer, run the cache with
 `IN2_KV_STREAMS=2`, give each stream a non-overlapping `base`. The isolation then comes from two pieces already in the tree --
 the per-stream conv history and `jlo = max(window, base)`.
+
+### Measurement correction: 32-token runs are not comparable to 64-token runs (2026-12-02)
+
+I flagged the post-step-3 numbers (8.97, 9.15) as a possible regression from the stream indexing and promised an A/B before
+crediting or blaming the change. Running it properly:
+
+    32 tokens: 8.13, 9.15, 9.07      <- what I had been reading
+    64 tokens: 9.42, 9.37            <- the baseline this session has always used
+    package 64 C, one core at 4.9 GHz  <- not throttled
+
+No regression. The 32-token figure carries the same prefill as the 64-token one but half the decode steps, so fixed cost
+weighs twice as much; I had quietly changed the measurement length while the change was in flight, which is how a "slowdown"
+appeared out of nothing. It is the same error class as the earlier PHASE8 wrong-array reading: the number moved because the
+instrument moved, not because the code did.
+
+Rule for the ledger from here: **decode throughput is quoted at 64 tokens, `OMP_NUM_THREADS=8`, two runs, on this box**; any
+other length is an experiment about that length and nothing else.
