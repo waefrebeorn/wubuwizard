@@ -8,7 +8,7 @@ the next kernel optimisation before it is written, because the arithmetic says w
 | quantity | value | how |
 |---|---|---|
 | model | 7.892 GiB = **8.47 GB**, 26.07 G params, 2.60 bits/weight | file + tensor sizes |
-| throughput | **3.5-3.8 tok/s** default after 2026-11-27 (was 2.9-3.0), quiet box ~3.73 | `gen_fast 12 ...` |
+| throughput | **4.0-4.1 tok/s** default after 2026-11-27 (was 2.9-3.0), quiet box ~4.08 | `gen_fast 12 ...` |
 | effective read | **25.4 GB/s** | 8.47 GB / 0.333 s |
 | roofline, 8 threads | **29.1 GB/s** | `tools/bw_probe.c`, 1.5 GiB stream |
 | efficiency | **68-87%** depending on machine load | 21-25 / 29.1 |
@@ -38,6 +38,31 @@ stays as the *streaming* bound, which is what it actually computes; it is not th
 | int8 | 24.3 GiB | 1.12 | 3x worse, despite DP4A being 3.30x faster per kernel |
 | f16 | 48.6 GiB | 0.56 | 6x worse (the engine measured 5.03x slower on a real run) |
 | f32 | 97.1 GiB | 0.28 | 12x worse |
+
+## 2026-11-27: three kernel decisions, each measured on its own type
+
+The per-type ledgers (`PHASE_TYPE` for the dense path, `PHASE_EXPTYPE` for the experts -- the second one did not exist
+before this date, which is why half a token had no attribution) put the work in order. Every row below is a warm run on
+the same binary with the reference ids checked:
+
+| change | type | measured | ids | tok/s |
+|---|---|---|---|---|
+| fused Q8_0 dispatch made **opt-in** (`IN2_QA8`) | ty8 | 1.528 s -> 0.890 s, nt_impl 2.147 -> 1.385 s | identical | 3.01 -> 3.73 |
+| AVX2 IQ2_XXS block dot made the **default** (`IN2_SLOW_IQ2XXS` reverts) | ty16 | 0.592 s -> 0.380 s (-36 %) | identical | 3.73 -> 3.89 |
+| NVFP4 reduced **once** instead of per subgroup (`IN2_NVFP4_SLOW` reverts) | ty40 | 0.408 s -> 0.188 s (-54 %) | identical | 3.89 -> 4.08 |
+
+Two lessons worth keeping:
+
+- **A switch set the wrong way is the cheapest optimisation there is.** `IN2_FAST_IQ2XXS` existed and nothing set it;
+  running it alone bought 36 % on that type. The scalar default was not the exact path, it was the slower exact path.
+- **"Vectorised" must cover the reduction.** `dot_row_nvfp4` used AVX2 for dequant and multiply, then stored 8 lanes and
+  summed them with scalar double adds -- 1152 scalar adds per expert row -- and was the slowest kernel in the file
+  (1.74 G weights/s against Q2_0's 6.3 G). Counting scalar ops per row predicted the win better than the intrinsics did.
+
+Remaining per-type cost after all three (12 tokens, thread-summed): ty17 IQ2_XS **0.490** (the largest now, 2.0 ms per
+expert call at 2.66 G weights/s), ty16 0.371, ty19 0.250, ty42 0.237, ty22 0.177, ty40 0.188. IQ2_XS is the next
+kernel target; its int8-activation path was probed and is not the difference (0.519 vs 0.503 s, ids identical).
+
 
 This is the quantitative form of the rule the engine already learned the hard way: **a faster kernel on a wider
 representation is a slower engine.** The f16 lane work, the fused dequantise-and-pack, the branchless encoder — all of
