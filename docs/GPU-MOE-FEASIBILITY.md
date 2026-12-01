@@ -275,6 +275,37 @@ Note the absolute rate is still only 3.3 GB/s, against 51 GB/s for the tuned Q2_
 kernel is one block per expert (one SM) and also pays a 270 KB x 3 PCIe upload per expert per call in
 this harness. The table fix removes a tax; it does not make the kernel good.
 
+## Residency, measured against the real card
+
+`tools/probe_vram.cu` allocates and then COMMITS (memset + sync, so the driver must back the whole
+range) while the desktop is running:
+
+| quantity | value |
+|---|---|
+| VRAM total as the driver reports it | **7.616 GiB** (not the 7.96 GiB on the box) |
+| free with this process holding nothing | 7.512 GiB |
+| expert set allocated (6.753 GiB) | **succeeded on the first attempt** |
+| held after committing | 6.858 GiB |
+| left free | **0.758 GiB** |
+| pageable host-to-device upload | **15.41 GB/s** |
+| cost to fill the expert set once | **~0.4 s** |
+
+So expert residency is real, and the one-time fill is four tenths of a second. But the arithmetic
+changed in a way that matters: only 0.758 GiB remains, and the KV quantised store is 576 MB at
+context 1024 -- so **experts and KV cannot both live in VRAM for any context worth having**, and this
+model advertises a 1M-token context. The design consequence: experts resident, attention and KV
+host-side. Attention reads KV, MoE reads weights; only the MoE side needs the card.
+
+## What that implies for a token
+
+Per token the router selects 8 of 128 experts, i.e. **0.422 GiB of expert bytes**. At the measured
+GPU rates (17.4 GB/s for IQ1_S up to 62.7 GB/s for NVFP4, so ~25-30 GB/s for the real mix) that is
+**~15-18 ms**, against 86 ms today. End to end, with 189 ms of non-MoE work unchanged: ~275 ms ->
+~204 ms, i.e. **~3.6 -> ~4.9 tok/s (+36 %)**.
+
+That is a much smaller end-to-end number than the per-kernel ratios suggest, and it is the one that
+decides whether this ships. A 16x kernel on a phase that is 31 % of the forward pass is a 1.4x token.
+
 ## Risks that remain unmeasured
 
 - VRAM headroom: ~1.2 GiB must hold KV + activations **and** the display's own allocation
