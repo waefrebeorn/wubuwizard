@@ -659,3 +659,35 @@ Consequences, all of which dissolve rather than get fixed:
 The lesson worth carrying: a counter's units are part of its value. This is the fifth time on this line that
 an instrument, not the hardware, produced the finding -- swallowed branch, us printed as ms, timer boundary,
 first-call sampling, and now thread-time read as wall.
+
+## dn's thread mapping: already optimal, and cheaply proven so
+
+Per-expert `down` time by threads-per-expert (`down_bench`, pinned to the 8 P-cores):
+
+    T=1  0.203 ms  13.6x above floor     T=4  0.059 ms  4.0x
+    T=2  0.109 ms   7.3x                 T=8  0.038 ms  2.5x
+
+Three possible schedules for a layer's eight experts:
+
+| schedule | wall per layer | per token (24 layers) |
+|---|---|---|
+| one thread per expert, all eight at once (**what the engine does**) | 0.203 ms | 4.9 ms |
+| two experts at a time, four threads each | 0.236 ms | 5.7 ms |
+| experts one after another, eight threads each | 0.303 ms | 7.3 ms |
+
+The engine's mapping is the best of the three, and by a margin. Published GEMV work says the same thing
+from the other direction: memory-bound GEMV saturates at one thread per core, so adding threads per core
+does not help (ICL/UTK, *On the Design, Development, and Analysis of Optimized GEMV*: "the gemv routine is
+memory bound and one thread per core is enough to saturate the bandwidth, thus increasing the number of
+threads does not affect the performance"). Both the measurement and the literature say the same thing, so
+this is closed rather than merely untested.
+
+`dn` therefore has no scheduling win available; its measured per-call cost inside the engine (0.294 ms of
+thread-time) is 1.45x the harness's 0.203 ms, which is per-call overhead in the loop, not a mapping error.
+
+**Which leaves `gate_up` as the only large phase with a gap that is not explained.** `moe_bench` measures
+its group at 1.985 ms sequential for eight experts (0.248 ms each); under the engine's own mapping that
+would be 0.248 ms a layer, i.e. 6 ms a token, while `gu` reports 19.5-48.8 ms a token depending on the
+divisor. That is a 3-8x gap on the largest phase, and unlike `dn` it has not been explained. The probe that
+settles it is the same one used here: per-call thread-time against the achieved parallelism, computed
+separately for the gate_up site rather than for the whole region.
