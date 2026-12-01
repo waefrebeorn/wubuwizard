@@ -198,8 +198,20 @@ dozen early-success returns after it, several skipping `free(row)`. A second, sm
 `in2_forward_at`, 71 KB/token) surfaced after the first was fixed.
 
 At 4.27 MB/token a 300k context would have needed **1.2 TB**: long context was not slow, it was impossible. After both
-fixes the growth is **0.28 MB/token and one 3.9 GB mapping accounts for it** (found by diffing the process's largest
-mappings 60 s apart; it is not a malloc'd block, so the interposer does not see it). That mapping is the next target.
+fixes the growth is **0.39 MB/token**, and that number is the one to trust:
+
+- **Not allocator retention.** Re-measured with `MALLOC_ARENA_MAX=1` + `MALLOC_MMAP_THRESHOLD_=65536` +
+  `MALLOC_TRIM_THRESHOLD_=65536`, on the engine's own PID (verified against `/proc/<pid>/cmdline`, not a `pgrep`
+  pattern): 0.151 GB anon at ctx 234 -> 0.407 GB at ctx 886, **0.3934 MB/token**. Retention would have flattened;
+  it does not.
+- **Not a `malloc` block.** The interposer at 900 tokens reports no per-token site: the largest is 7.04 MB across
+  14 400 blocks (~0.5 KB each, all token-independent). So the memory is taken outside `malloc` — a thread stack, a
+  direct `mmap`, or something in a library.
+- **A correction to what this section first claimed.** It said "one 3.9 GB mapping accounts for it, found by diffing
+  the process's largest mappings". That was a bug in my own awk: it printed the `Rss:` line for *every* region under
+  the last `rw` address it had seen, so unrelated regions were summed into one fake mapping. Re-measured properly at
+  ctx 187, the only `rw` anonymous region over 200 MB is **591.1 MB — the KV cache**, i.e. exactly the allocation
+  this section already says is made once. There is no 3.9 GB mapping and the residual is still unlocated.
 
 Corollary for every future timing: a run that is killed by the OOM killer measures the allocator, not the kernel, and a
 decay curve taken while the model is still being paged in measures the page cache. Both were true of the earlier

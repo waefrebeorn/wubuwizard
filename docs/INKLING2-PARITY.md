@@ -4602,10 +4602,10 @@ Two things this run also settled:
 
 - **The oracle is local and is ours to drive**: `mw00/project-maya` `ref/inkling2.py` at `/home/wubu/opt/project-maya`,
   a float64 teacher-forced forward, wrapped by `tools/parity/inkling2_ref_published.py` for the published
-  `inkling2_loop.` metadata. It imports `numpy` and `torch`; this box has numpy 1.26 now (`python3-numpy`, via apt) and
-  **no torch**, so the wrapper stops at `import torch`. It also carries `--dump-dir`, which saves every seam as `.npy`
-  — that is the stage-gate material, and it is the reason not to bolt on a foreign implementation: the seam names on
-  both sides are already the same vocabulary.
+  `inkling2_loop.` metadata. It carries `--dump-dir`, which saves every seam as `.npy` — that is the stage-gate
+  material, and it is the reason not to bolt on a foreign implementation: the seam names on both sides are already the
+  same vocabulary. It exports seams as **float32** (`inkling2.py:183` casts with `.float()`), so a `rel_L2` around
+  1e-7 is the export's rounding, not a defect.
 - **Coherence and parity are separate questions, and only one of them is answered.** The greedy loop
   ("Astana Kazakhstan Astana") is expected for a 2-bit quant on a bare-id prompt. What is *not* expected is the engine
   disagreeing with a float64 reference on identical weights: at position 5 the reference's gap is 0.159 and ours is
@@ -4613,7 +4613,38 @@ Two things this run also settled:
   makes the loop go away but cannot make the model right — with margins of 0.16-0.50 nats the distribution is nearly
   flat, so varied text from it is different, not better.
 
-Next, in order: get the float64 seams without torch (project-maya's forward in C11, widening through the
-`wubu-f16-bits` ladder — `f16 <-> f32 <-> f64 <-> f128` as integer bit work, one owner), then compare stage by stage
-from the embedding outward and stop at the first seam whose `rel_L2` exceeds 1e-6. A tolerance is not to be touched on
-the way.
+## This box: the exact paths, so no session guesses again
+
+Written after getting three of them wrong in one session (a CPU torch installed next to an existing GPU build, a
+`pgrep` that measured a shell instead of the engine, and an awk that invented a 3.9 GB mapping). Every line here is
+verified, and the verification command is given.
+
+| thing | path / value | verify with |
+| --- | --- | --- |
+| **GPU torch (use this for the oracle)** | `/home/wubu/opt/h3d/bin/python` — torch 2.14.1+cu130, `cuda.is_available() == True`, RTX 5050 Laptop | `/home/wubu/opt/h3d/bin/python -c "import torch;print(torch.__version__, torch.cuda.is_available())"` |
+| CPU python + numpy (small compares only) | `/usr/bin/python3` — numpy 1.26 from apt `python3-numpy`, **no torch** | `/usr/bin/python3 -c "import numpy;print(numpy.__version__)"` |
+| `python3` on PATH | a Hermes-managed venv, `~/.hermes/installs/<id>/environments/<id>/venv/bin/python3` — numpy 2.x, **no torch** (verified: `ModuleNotFoundError`); verify with `which -a python3`, never assume the tools dir | `python3 -c "import sys;print(sys.executable)"` |
+| the oracle | `/home/wubu/opt/project-maya/ref/inkling2.py` + wrapper `tools/parity/inkling2_ref_published.py` | `ls /home/wubu/opt/project-maya/ref/inkling2.py` |
+| stage comparator | `tools/parity/seam_cmp.py` (cos >= 0.999999 and rel_L2 <= 1e-6; refuses on size mismatch; proven able to fail) | `python3 tools/parity/seam_cmp.py` |
+| heap leak finder | `tools/heaptrack-lite.c` -> `gcc -O2 -shared -fPIC -o /tmp/leak.so ... -ldl`, then `LD_PRELOAD=/tmp/leak.so` | the destructor prints live bytes per call site |
+| model | `/home/wubu/models/inkling-2-mini/Inkling-2-Mini-UD-IQ2_XXS.gguf` (7.90 GiB, 744 tensors) | `ls -la` |
+| llama.cpp | `/home/wubu/opt/llama.cpp` — **libraries only, no CLI**; `llama` is a library target. Not an oracle. | `ls /home/wubu/opt/llama.cpp/build/bin/` |
+
+Rules that come out of the same three mistakes:
+
+1. **Never install a second torch.** `opt/h3d` and `opt/tsr` already carry `2.14.1+cu130`; `~/.local` carries a CPU
+   build for python3.14. Adding one for python3.12 shadowed the GPU build and was removed the same session. Check
+   `opt/*/lib/python*/site-packages/torch/version.py` before installing anything.
+2. **Never measure a process found by pattern.** `pgrep -f 'gen_fast'` matches the shell whose command line contains
+   that text; it produced "2.7 MB anon for a 7.9 GB model", which was impossible and was printed anyway. Launch with
+   `systemd-run --user --unit=<name> --collect ...` and read `systemctl --user show <name> -p MainPID --value`; confirm
+   `/proc/<pid>/cmdline` before trusting a number.
+3. **Never parse `smaps` with a one-pass awk that carries an address across records.** Sum by region, or ask
+   `/proc/<pid>/status` for totals; the carried-address version fabricated a 3.9 GB mapping out of unrelated regions.
+4. **valgrind cannot run this model.** `--tool=massif` on 20 tokens hit the 900 s timeout (rc=143) with 0 tokens
+   generated. Use the interposer.
+
+Next, in order: run the oracle on the GPU interpreter above with `--dump-dir`, compare `embd` and `logprobs` against
+the engine with `tools/parity/seam_cmp.py`, then add per-layer dumps to the wrapper (instrumentation only — never
+arithmetic) and walk outward from the embedding, stopping at the first seam whose `rel_L2` exceeds 1e-6. A tolerance is
+not to be touched on the way.
