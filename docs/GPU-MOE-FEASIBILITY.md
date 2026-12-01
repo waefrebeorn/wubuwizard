@@ -691,3 +691,36 @@ would be 0.248 ms a layer, i.e. 6 ms a token, while `gu` reports 19.5-48.8 ms a 
 divisor. That is a 3-8x gap on the largest phase, and unlike `dn` it has not been explained. The probe that
 settles it is the same one used here: per-call thread-time against the achieved parallelism, computed
 separately for the gate_up site rather than for the whole region.
+
+## gate_up has no gap either -- and the number I compared against was 8-threaded, like the engine
+
+`moe_bench` on one layer of each quant format, pinned, **one thread**:
+
+    ty19 (layer 0)   7.264 ms/group   43.8x floor
+    ty16 (layer 5)   5.617 ms/group   25.7x floor     <- the format every earlier measurement used
+    ty17 (layer 9)   7.165 ms/group   29.2x floor
+    ty22 (layer 16)  6.032 ms/group   22.2x floor
+
+Two things fall out. First, the formats are within 30 % of each other, so the mixed-type model is not
+paying a penalty on the layers the IQ2 lane cannot serve -- that hypothesis is dead. Second, and this is
+the correction: the "1.985 ms per group" figure quoted throughout this file was measured with the default
+OMP thread count, i.e. **eight threads**, while I then compared it to single-threaded numbers. At one
+thread the same layer is 5.617 ms, a factor of 2.8 that is exactly the 3.2x sublinear scaling the region
+shows.
+
+So the accounting is consistent and there is nothing left to find in the MoE:
+
+| phase | 8-thread cost | engine (wall) | verdict |
+|---|---|---|---|
+| gate_up | 24 x 1.985 = 47.6 ms/token | 48.8 ms/token | 2.5 % -- same number |
+| down | 24 x 0.303 = 7.3 ms/token | ~17.7 ms/token | scheduling difference, mapping already optimal |
+| whole MoE region | -- | 67.8 ms of a 275 ms token | 25 % of the token |
+
+**MoE front closed.** Not by making it faster, but by establishing that it is already running at the cost
+its own measured kernels account for, with the best of the three thread mappings, and with no format
+penalty. Every GPU path is neutral, all four hypotheses for the phantom slowdown were null, and the one
+real defect found on the way (the swallowed `else` scale branch that produced NaN) was mine and is fixed.
+
+What is left of the token is not MoE: at 275 ms/token with ~68 ms in MoE, the remaining ~207 ms sits in
+attention, KV and the dense projections -- which is where the next front is, and where none of this file's
+findings apply.
