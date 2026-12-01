@@ -1061,3 +1061,43 @@ independent chains (one per `h`, combined at the end) measured **3.83 / 3.85 / 3
 0.156** -- identical to one chain. So the kernel is throughput-bound, not latency-bound, and no amount of
 instruction-level parallelism will help; the win has to come from doing fewer operations per element, i.e. the
 32-element AVX2 unpack. Reverted rather than kept as complexity that buys nothing.
+
+## The 63 ms that was "unaccounted": it was never outside the forward
+
+Three instrument faults, found in one chain, and the answer at the end of it.
+
+**1. FWDMEAS printed zeros.** `g_fwd_meas` was accumulated in three branches, none of which is the loop
+generation actually takes, and `in2_lay_sec` is only written when `IN2_TIMETY` is set -- a different flag from
+the `IN2_PERF`/`IN2_MOE_SPLIT` pair that prints the line. The reconciliation instrument was dead on the only
+path that runs.
+
+**2. It then printed layer-visits at 189% of the forward containing them.** Not a timing fault and not
+overlap: `in2_lay_sec` is the TOTAL of every visit, and `in2_full_sec` / `in2_slide_sec` are SUBSETS of it,
+added by the same macro from the same `_dt`. The line summed all three and counted every visit twice. Verifying
+that took a visit counter (`visits=384` for 8 tokens = exactly 48 per token) and a raw timestamp dump, which
+showed `start[n+1] == start[n] + dt[n]` -- contiguous, non-overlapping, so a second writer was the only
+remaining explanation.
+
+**3. The visit timer started after the visit began.** `_L0` was taken at the layer call, but the visit opens with
+`malloc(ND)` + `memcpy` and closes with `free`. Moved to the top of the macro.
+
+With all three fixed the forward reconciles to the wall:
+
+    FWDMEAS visits=384 forward=2.124 s | layer-visits=2.018 s (95.0%) | outside-layers=0.105 s (5.0%) | vs-wall=-0.1%
+
+So **layer visits are 95% of the forward and there is no hidden 63 ms outside it.** The 5% outside is 14.7
+ms/token -- embedding, final norm and the LM head, which was measured separately at 9 ms.
+
+What is left is inside the visits, and it is measurable the same way -- subtract the eight phase deltas from
+the visit wall:
+
+    VISITGAP unattributed=0.408 s (20.2% of layer-visits, 51.002 ms/token)
+
+Per visit the attribution is almost complete (`unacc=0.0001 s` is typical), with the whole of it concentrated in
+**8 of every 48 visits -- v=5, 11, 17, 23, 29, 35, 41, 47, every sixth visit**. Those visits execute **no phase
+slot at all** (`phases=0.0000`): they are the block-gather / mix visits. So `PHASE8`'s eight columns are not a
+partition of layer time, and 51 ms of every token lives in visits it never instruments.
+
+That reframes the remaining work: not "close a gap in the forward" but "instrument the mix visit", which is a
+sixth of the schedule and costs a fifth of the layer time. Both numbers are now printed on every `IN2_PERF` run
+rather than inferred.

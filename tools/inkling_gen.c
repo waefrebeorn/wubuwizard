@@ -495,6 +495,12 @@ int main(int argc, char **argv)
                 n_drafted, n_accepted, n_drafted ? 100.0 * (double)n_accepted / (double)n_drafted : 0.0, n_replay);
         t_total = wall_now() - t_start_lookup;
     } else {
+    /* Both sides of the FWDMEAS reconciliation must start at the same instant. g_fwd_meas lives here and starts
+     * at zero, but the layer-visit timers live in the engine and had already accumulated every forward this
+     * process ran before this loop -- which is why the line could report layer-visits at 189.8% of forward. */
+    g_fwd_meas = 0.0;
+    { extern double in2_lay_sec, in2_slide_sec, in2_full_sec;
+      in2_lay_sec = in2_slide_sec = in2_full_sec = 0.0; }
     for (int step = 0; step < n_gen; ++step) {
         const clock_t t_step0 = clock(); (void)t_step0;
         const int n = n_prompt + step;
@@ -511,6 +517,10 @@ int main(int argc, char **argv)
             ? in2_forward_at(ctx, &m, &cfg, &toks[n - 1], 1, n - 1, h, logits)
             : in2_forward_at(ctx, &m, &cfg, toks, n, 0, h, logits);
         const double t_f1 = wall_now();
+        /* The reconciliation FWDMEAS prints compares g_fwd_meas against the layer-visit timers, but this loop --
+         * the one generation actually takes -- never added to it, so the line printed forward=0.000 and
+         * outside-layers=0.000 and reported "-100.0% vs wall". Accumulate it here. */
+        g_fwd_meas += t_f1 - t_f0;
         fault_now(&f1, &r1, &o1);
         if (rc != WUBU_INKLING2_OK) { fprintf(stderr, "step %d rc=%d\n", step, rc); return rc; }
         used_cache |= incremental;
@@ -575,11 +585,19 @@ int main(int argc, char **argv)
             fprintf(stderr, "TOKENWALL route=%.3f zero=%.3f region=%.3f accum=%.3f | (cpu-spans: gu=%.3f act=%.3f down=%.3f)\n",
                     in2_tk_route, in2_tk_zero, in2_tk_region, in2_tk_acc, in2_tk_gu, in2_tk_act, in2_tk_dn);
             { extern double in2_lay_sec, in2_slide_sec, in2_full_sec;
-              const double lay = in2_lay_sec + in2_slide_sec + in2_full_sec;
-              fprintf(stderr, "FWDMEAS forward=%.3f s | layer-visits=%.3f s (%.1f%%) | outside-layers=%.3f s (%.1f%%) | vs-wall=%+.1f%%\n",
+              extern long in2_lay_n;
+              extern double in2_unacc_sec;
+              /* in2_lay_sec is the TOTAL of every visit; in2_full_sec / in2_slide_sec are SUBSETS of it, added
+               * by the same macro from the same _dt. Summing all three counted every visit twice -- which is why
+               * this line reported layer-visits at 189% of the forward it sits inside. */
+              const double lay = in2_lay_sec;
+              fprintf(stderr, "FWDMEAS visits=%ld  forward=%.3f s | layer-visits=%.3f s (%.1f%%) | outside-layers=%.3f s (%.1f%%) | vs-wall=%+.1f%%\n", in2_lay_n,
                       g_fwd_meas, lay, g_fwd_meas > 0 ? 100.0 * lay / g_fwd_meas : 0.0,
                       g_fwd_meas - lay, g_fwd_meas > 0 ? 100.0 * (g_fwd_meas - lay) / g_fwd_meas : 0.0,
-                      t_total > 0 ? 100.0 * (g_fwd_meas - t_total) / t_total : 0.0); }
+                      t_total > 0 ? 100.0 * (g_fwd_meas - t_total) / t_total : 0.0);
+              fprintf(stderr, "VISITGAP unattributed=%.3f s (%.1f%% of layer-visits, %.3f ms/token)\n",
+                      in2_unacc_sec, lay > 0 ? 100.0 * in2_unacc_sec / lay : 0.0,
+                      n_gen > 0 ? in2_unacc_sec * 1e3 / n_gen : 0.0); }
             fprintf(stderr, "TOKENSPLIT gu=%.3f act=%.3f down=%.3f accum=%.3f | sum=%.3f (%.1f%% gu, %.1f%% down, %.1f%% act, %.1f%% accum)\n",
                     in2_tk_gu, in2_tk_act, in2_tk_dn, in2_tk_acc, kt,
                     kt > 0 ? 100.0 * in2_tk_gu / kt : 0, kt > 0 ? 100.0 * in2_tk_dn / kt : 0,

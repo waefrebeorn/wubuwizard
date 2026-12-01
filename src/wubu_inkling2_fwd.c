@@ -115,6 +115,8 @@ double in2_tk_route, in2_tk_region, in2_tk_zero;            /* >0 while a parall
 double in2_hires_now(void);
 double in2_ty_macs[256];
 double in2_lay_sec, in2_moe_sec;
+long in2_lay_n;
+double in2_unacc_sec;   /* visit wall not attributed to any of the eight phase slots */   /* how many times the layer macro actually ran -- counted, so a doubled timer shows up as a count */
 
 void wubu_iq_rows(int ggml_type, const void *w, size_t row_bytes, int n,
                   const void *const *act, int nt, float *const *out, int r0, int r1);

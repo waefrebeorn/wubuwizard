@@ -227,6 +227,13 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
      * equal pass counters), and the DSpark drafter taps visits 5, 23, 41 and the final state. */
     int in2_visit_no = 0;
     #define RUN_LAYER(IL, MSG) do {                                                    \
+        extern double in2_wall_now(void);                                              \
+        /* The visit starts HERE, at its malloc, not at the layer call: the block buffer, the snapshot memcpy and \
+         * the trailing free are all visit work, and timing from the layer call put them outside every timer. */  \
+        const double _L0 = in2_wall_now();                                             \
+        extern double in2_phase[8], in2_unacc_sec;                                     \
+        extern long in2_lay_n;                                                        \
+        double _ph0 = 0; for (int _i = 0; _i < 8; ++_i) _ph0 += in2_phase[_i];          \
         float *_br = (float *)malloc(sizeof(float) * ND);                              \
         if (!_br) { rc = WUBU_INKLING2_ERR_IO; break; }                                \
         memcpy(_br, h, sizeof(float) * ND);                                            \
@@ -236,8 +243,6 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
             memcpy(blocks + (size_t)_slot * ND, _br, sizeof(float) * ND);                \
             if (_slot + 1 > n_blocks) n_blocks = _slot + 1;                              \
         }                                                                               \
-        extern double in2_wall_now(void);                                     \
-        const double _L0 = in2_wall_now();                                    \
         const float *_bs = blocks;                                                      \
         const int _bn = use_pass_bank ? pass_bank_n : n_blocks;                          \
         if ((IL) % cfg->attn_res_block == cfg->attn_res_block - 1)                     \
@@ -287,6 +292,14 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
             extern double in2_lay_sec, in2_moe_sec, in2_full_sec, in2_slide_sec;        \
             const double _dt = in2_wall_now() - _L0;                                    \
             in2_lay_sec += _dt;                                                         \
+            { double _ph1 = 0; for (int _i = 0; _i < 8; ++_i) _ph1 += in2_phase[_i];      \
+              if (in2_lay_n <= 48 && getenv("IN2_VGAP"))                                   \
+                  fprintf(stderr, "VGAP v=%ld layer=%d dt=%.4f phases=%.4f unacc=%.4f\n",  \
+                          in2_lay_n, (int)(IL), _dt, _ph1 - _ph0, _dt - (_ph1 - _ph0));     \
+              in2_unacc_sec += _dt - (_ph1 - _ph0); }                                   \
+            { extern long in2_lay_n; ++in2_lay_n;                                       \
+              if (in2_lay_n <= 4) fprintf(stderr, "VISIT %ld layer=%d start=%.6f dt=%.6f\n", \
+                                          in2_lay_n, (int)(IL), _L0, _dt); }              \
             if ((IL) % cfg->attn_res_block == cfg->attn_res_block - 1) in2_full_sec += _dt; \
             else                                                       in2_slide_sec += _dt; \
         }                                                                               \
