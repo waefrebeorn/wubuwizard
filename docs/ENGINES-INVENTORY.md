@@ -1535,3 +1535,30 @@ Two rules this adds to the ledger, both cheap:
 
 The prefill target is now honest and large: 58 GFLOPS on the expert path and 49 on the dense path, against a ~288 GFLOPS peak, on a 2-bit
 format. That is the gap worth closing, and it is the gap PR #27402's panel is built to close.
+
+## The dense path runs 6.8x below its own kernel's standalone speed (2026-12-02)
+
+`tools/rows_bench.c` timed the Q8_0 row kernel alone -- same `wubu_iq_rows`, same shapes, no engine around it:
+
+    n_out=2304 n_in=2304  thr=1  170.7 us  (33.0 GB/s, 31.1 GMAC/s)
+    n_out=2304 n_in=2304  thr=8   31.5 us  (179.0 GB/s, 168.4 GMAC/s, 14 ns/row)
+
+Against the engine's dense path, measured per forward as `nt` = 20.7 ms/token:
+
+    dense MACs/token   509.6 M   (attn_q + attn_gate + attn_output, 24 layers)
+    kernel speed       168 GMAC/s  ->  3.03 ms/token if called at the speed the bench measures
+    engine measured     24.6 GMAC/s -> 20.7 ms/token
+    gap                6.8x
+
+**The kernel is not the problem, and neither is the panel.** The same function, same shapes, runs 6.8x faster when the bench calls it
+than when the engine does. Something in the calling convention -- per-call thread dispatch, row-range splitting, per-call quantisation of
+the activation, or work that is serialised around the call -- is eating six sevenths of the dense budget.
+
+Closing it would take prefill from **55.8 to 38.1 ms/token, 17.9 -> 26.2 tok/s**, with no new kernel, no new format and no gate risk,
+because the arithmetic is unchanged and only the scheduling moves. That is a bigger win than every kernel idea in this file combined, and
+it is the same lesson as the morning's default-path bug wearing different clothes: **the engine is not slow at arithmetic, it is slow at
+arranging arithmetic.**
+
+The next measurement is a straight line from here: the dense `nt` entry takes 1219 calls for 17 tokens (72 per forward = 3 per layer) and
+each is a separate dispatch. Time one of those calls standalone at the same shape (the bench already can) and compare with the 20.7/72 =
+287 us the engine spends -- 31.5 us is what the same call costs in the bench. Then the question is only where the other 255 us goes.
