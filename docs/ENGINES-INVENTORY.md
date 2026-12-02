@@ -2042,3 +2042,33 @@ Which makes the honest next step a narrow one: give the expert path a multi-toke
 chose that expert -- per expert, not per slot, and without changing the routing or the per-token summation order. `in2_moe_batch` exists and
 measured 0.6x at the `n_tok >= 64` gate, but that gate was measured under the *old* bucketing default; it deserves one clean A/B now that the
 default is inverted and the totals are trustworthy.
+
+## Clean A/B: call-level expert batching is NEUTRAL, and the missing piece is an IQ2_S nt kernel (2026-12-02)
+
+Re-ran `in2_moe_batch` now that the bucketing default is inverted and the counters are trustworthy, with a 96-token prompt (past its
+`n_tok >= 64` gate), interleaved:
+
+    default          4.268 / 4.254 s
+    IN2_MOE_BATCH=1  4.261 / 4.238 s
+
+Neutral -- 0.5 % apart, inside the run-to-run spread. So the old "0.6x" verdict was a measurement of a different default, not of the idea, and
+the idea as implemented still buys nothing. **Batching at the call level is not the lever.** The engine already reorders the work; what it does
+not do is reuse the decode.
+
+The reason is in the kernels, and it is now visible:
+
+- `dot_nt_iq2_xxs_1` (`wubu_iq_c11.c:1407`) exists -- decode each block once, fold up to `nt` activations, used by `rows1_16` at `:1465`. It was
+  written for IQ2_XXS, where the card proved the shape pays 2.37x bit-exact.
+- The experts' `gate_up` is **IQ2_S (type 16)**, which has no nt variant anywhere: `wubu_vecdot_iq.c` holds a scalar reference
+  (`wubu_vec_dot_iq2_s_q8_k_scalar`, one dot at a time) and the engine's real path is in `quantized_matmul.c`.
+
+So the 184 us per expert call is the decode of 1.5 MB of block metadata used for exactly one dot, and nothing in the IQ2_S path can amortise it
+over tokens because no such kernel exists. That is the concrete build task, and it mirrors something already proven on this chip:
+
+    add dot_nt_iq2_s(row, nb, act[], nt, out): decode each IQ2_S block once, fold the tokens that chose this expert,
+    same operation order per token as the scalar path, so the 15/15 oracle contract is preserved by construction.
+
+Expected effect if IQ2_S behaves like IQ2_XXS did (2.37x on the same shape): MoE 25 ms -> ~11 ms per layer, prefill 52 ms -> ~38 ms per layer,
+i.e. roughly **1.35x prefill** from one kernel -- and it does not touch routing, the default path, or the gate.
+
+That is the next concrete step, and unlike the last four it is a build, not a measurement.
