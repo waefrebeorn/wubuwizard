@@ -1503,3 +1503,35 @@ found -- which is stated here rather than assumed away.
 
 The instrument stays behind `IN2_FWDSPLIT` (off by default) and is the correct basis for the next measurement round: bracketing both
 entries, then reconciling the 2x against the per-layer timer before any throughput figure is derived from either.
+
+## Reconciled: the per-layer timer under-reports the MoE by 2.08x -- both paths run at ~20 % of peak (2026-12-02)
+
+Both instruments in one process, same forward:
+
+    FWDSPLIT #1 n_tok=17  moe=0.596 s (35.0 ms/tok)  nt=0.352 s (20.7 ms/tok)
+    per-layer "moe L%d" sum, first 24 lines:        0.287 s
+
+Ratio **2.08x**. The tie-break is a second opinion: the independent `PHASE8 mlp_moe` counter reported 0.527 s for a 16-token forward
+(32.9 ms/token), which agrees with `g_ph[1]` (35.0) and not with the per-layer print (16.9). Two counters agree, one disagrees, so the
+`moe L%d` line is the narrow one -- it brackets a sub-stage of the expert work, not the expert stage.
+
+**Correcting the efficiency figure this file has quoted twice.** With the whole stage counted:
+
+    MoE    35.1 ms/token -> 2.04 GFLOP/token -> ~58 GFLOPS  = 20 % of the ~288 GFLOPS AVX2 peak
+    dense  20.7 ms/token -> 1.02 GFLOP/token -> ~49 GFLOPS  = 17 %
+    total  55.8 ms/token of layer work
+
+Both paths are at roughly **a fifth of peak**, not the "42 %" I recorded from the narrow timer. That matters because it changes what is
+plausible: at 42 % the remaining headroom was ~2x and the panel GEMM's 2x MoE claim would have been the whole budget; at 20 % there is
+real room, and upstream's "up to 10x dense, ~2x MoE" is consistent with a 17-20 % starting point rather than a fantasy.
+
+Also corrected: "0.71 ms/token/layer, flat in prompt length" was measured with the same narrow timer. The *flatness* conclusion survives --
+it compared the same instrument at 16 and 256 tokens, which is a valid A/B -- but the absolute value was half the truth.
+
+Two rules this adds to the ledger, both cheap:
+- **Tie-break a disagreement with a third counter, not with the more convenient number.** Here `PHASE8` decided it.
+- **A timer inside a stage can measure a fraction of it.** `IN2_TIME`'s per-layer line and `IN2_FWDSPLIT` do not name the same quantity,
+  and nothing in their names said so.
+
+The prefill target is now honest and large: 58 GFLOPS on the expert path and 49 on the dense path, against a ~288 GFLOPS peak, on a 2-bit
+format. That is the gap worth closing, and it is the gap PR #27402's panel is built to close.
