@@ -2062,6 +2062,21 @@ __global__ void iq1s_gemv_kernel(const unsigned char *__restrict__ W, const floa
     if ((threadIdx.x & 31) == 0) y[row] = v;
 }
 
+/* Device-pointer entry for the batched expert path (wubu_cuda_moe_batch_res gathers the 8 selected experts D2D into
+ * one contiguous buffer, so the caller needs a kernel over device memory, not an upload entry). bstride is 50 here and
+ * not 64: the gathered buffer is a straight copy of host slabs, unpadded, unlike the resident tier which repacks. */
+extern "C" int wubu_cuda_matvec_iq1s_dev(const void *W, const float *x, float *y, int K, int n_cols,
+                                         long long row_bytes, int bstride)
+{
+    if (!W || !x || !y || K <= 0 || n_cols <= 0 || row_bytes <= 0) return -2;
+    if (K % QK_K) return -3;
+    const int nb_k = K / QK_K;
+    const int warps = 8;
+    iq1s_gemv_kernel<<<(n_cols + warps - 1) / warps, warps * 32, 0, 0>>>((const unsigned char *) W, x, y,
+                                                                       nb_k, n_cols, (int) row_bytes, bstride);
+    return (cudaGetLastError() == cudaSuccess) ? 0 : -9;
+}
+
 extern "C" int wubu_cuda_resident_iq1s_matvec(long long ident, const void *w, unsigned long long wbytes,
                                               const float *x, int K, float *y, int n_out)
 {

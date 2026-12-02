@@ -3072,7 +3072,8 @@ WUBU_EXPORT void wubu_cuda_res_stats(long *hit, long *miss, long *evict, long *s
 WUBU_EXPORT int wubu_cuda_moe_batch(int type, const void *const *h_w, int n_exp, size_t wbytes_each,
                                    const void *h_act, int act_bytes, float *h_y, int K, int n_rows_each)
 {
-    if (type != 16 && type != 22) return -1;
+    /* 19 added: IQ1_S is 6 of the expert tensors and most of the file, and it had no batched lane at all. */
+    if (type != 16 && type != 19 && type != 22) return -1;
     if (!h_w || n_exp <= 0 || wbytes_each == 0 || !h_act || !h_y || K <= 0 || n_rows_each <= 0) return -1;
     const int64_t row_bytes = (int64_t) (wbytes_each / (size_t) n_rows_each);
     if (row_bytes <= 0 || (size_t) row_bytes * (size_t) n_rows_each != wbytes_each) return -1;
@@ -3115,7 +3116,8 @@ WUBU_EXPORT int wubu_cuda_moe_batch_res(int type, const int64_t *idents, const v
                                        size_t wbytes_each, const void *h_act, int act_bytes, float *h_y,
                                        int K, int n_rows_each)
 {
-    if (type != 16 && type != 22) return -1;
+    /* 19 added: IQ1_S is 6 of the expert tensors and most of the file, and it had no batched lane at all. */
+    if (type != 16 && type != 19 && type != 22) return -1;
     if (!idents || !h_w || n_exp <= 0 || wbytes_each == 0 || !h_act || !h_y || K <= 0 || n_rows_each <= 0) return -1;
     const int64_t row_bytes = (int64_t) (wbytes_each / (size_t) n_rows_each);
     if (row_bytes <= 0 || (size_t) row_bytes * (size_t) n_rows_each != wbytes_each) return -1;
@@ -3168,9 +3170,12 @@ WUBU_EXPORT int wubu_cuda_moe_batch_res(int type, const int64_t *idents, const v
         g_res_use[slot] = ++g_res_clock;
     }
     if (cudaMemcpy(b_act2, h_act, (size_t) act_bytes, cudaMemcpyHostToDevice) != cudaSuccess) B2_FAIL(-4);
+    extern int wubu_cuda_matvec_iq1s_dev(const void *, const float *, float *, int, int, long long, int);
     const int rc = (type == 16)
         ? wubu_cuda_matvec_iq2xxs(b_w2, b_act2, (float *) b_y2, K, n_cols, row_bytes, 1)
-        : wubu_cuda_matvec_iq2s_v2(b_w2, b_act2, (float *) b_y2, K, n_cols, row_bytes);
+        : (type == 19)
+            ? wubu_cuda_matvec_iq1s_dev(b_w2, (const float *) b_act2, (float *) b_y2, K, n_cols, row_bytes, 50)
+            : wubu_cuda_matvec_iq2s_v2(b_w2, b_act2, (float *) b_y2, K, n_cols, row_bytes);
     if (cudaDeviceSynchronize() != cudaSuccess) B2_FAIL(-5);
     if (cudaMemcpy(h_y, b_y2, yb, cudaMemcpyDeviceToHost) != cudaSuccess) B2_FAIL(-6);
     b2_lock.store(0);
@@ -3377,7 +3382,8 @@ WUBU_EXPORT int wubu_cuda_resident_matvec_nt(int type, int64_t ident, const void
                                              int K, int n_cols, int64_t col_stride_bytes, int n_tok)
 {
     if (!h_w || !h_act || !h_y || K <= 0 || n_cols <= 0 || n_tok <= 0 || wbytes == 0 || act_row_bytes <= 0) return -1;
-    if (type != 16 && type != 22) return -1;                 /* the two types the batched device path covers */
+    /* 19 added: IQ1_S is 6 of the expert tensors and most of the file, and it had no batched lane at all. */
+    if (type != 16 && type != 19 && type != 22) return -1;                 /* the two types the batched device path covers */
     if (cudaSetDevice(0) != cudaSuccess) return -2;
 
     static std::atomic<int> nt_lock{0};

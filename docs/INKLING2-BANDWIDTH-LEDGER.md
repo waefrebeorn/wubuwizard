@@ -2473,3 +2473,19 @@ as well as at 8 -- the per-expert H2D/kernel/D2H/sync round trip is the cost, no
 real (121.86 vs 42.7 G weights/s) and unreachable until several experts share one launch, which is what
 wubu_cuda_moe_batch_res(type, idents[], h_w[], n_exp, ...) already does for types 16 and 22 -- extending it to 19 is the
 next change, and it must be judged at the default thread count, not at 16.
+
+### The batched expert lane, extended to IQ1_S and measured (same session)
+
+wubu_cuda_moe_batch_res already existed for types 16 and 22 and gathers the selected experts device-to-device from the
+resident tier. Type 19 is now in it (wubu_cuda_matvec_iq1s_dev: same warp-per-row kernel over a device buffer, bstride 50
+because a gathered buffer is not repacked). tools/gpu_moe_batch_parity.c checks it against the Python oracle for 2 and 8
+experts on real slabs:
+
+    n_exp=2  rel 1.05e-07   batched 0.0966 ms   singles 0.1131 ms   1.2x
+    n_exp=8  rel 1.40e-07   batched 0.2751 ms   singles 0.3706 ms   1.3x   (per expert 0.0344 vs 0.0463 ms)
+
+So batching recovers part of the sync cost but the gather dominates: 8 x 1.04 MB D2D is 8 MB of traffic for 5.3 M MAC of
+work. Per token that is 22 gate_up batches ~ 6 ms against ~22 ms of CPU, i.e. ~14% of a 115 ms token, with the type-42
+down projection still on the CPU. That is worth wiring, and it is the size of the remaining prize -- not the 8x to
+Strata. The 8x needs the weights ON the card for the whole token, and 8.49 GB does not fit in 8.18 GB, which is the one
+constraint no kernel work removes.
