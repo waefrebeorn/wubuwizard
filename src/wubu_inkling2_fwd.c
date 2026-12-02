@@ -2,6 +2,7 @@
 /* POSIX host shims. The f16 lane was written against LoadLibraryA/GetProcAddress; both have exact equivalents,
  * so provide them instead of stubbing the whole lane out. The stub block that used to live here declined every
  * call because "no such DLL exists on this platform" -- it builds today from src/wubu_cuda_f16.cu. */
+#include "wubu_gemm_tandem.h"
 #include <dlfcn.h>
 #include "wubu_wall.h"
 #include "wubu_affinity.h"
@@ -1569,6 +1570,11 @@ static int in2_rows_q8_nt(int ty, const void *w, int64_t rb, int n_in, int n_out
 static int in2_rows_q8(int ty, const void *w, int64_t rb, int n_in, int n_out, const float *X, float *Y)
 {
     if ((n_in % 256) != 0 || n_out <= 0 || !w) return 0;
+    /* Hundreds of output rows make a GEMM, not a GEMV: hand it to the card whole. Measured 0.20 ms against 0.86 ms on eight host
+     * threads for the expert gate_up shape, and bit-identical (max|d| 0.0), so the parity gate is the referee and IN2_GPU_GEMM
+     * only decides whether we use it. */
+    if (ty == 8 && n_out >= 256 && getenv("IN2_GPU_GEMM") && wubu_gemm_tandem_q8_nt(8, w, (size_t) rb, n_in, n_out, X, 1, Y, 1.0, NULL))
+        return 1;
     const int nblk = n_in / 256;
     block_q8_K *qa = (block_q8_K *) malloc(sizeof(block_q8_K) * (size_t) nblk);
     if (!qa) return 0;

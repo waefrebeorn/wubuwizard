@@ -312,3 +312,27 @@ FlashAttention, quantized KV, MMQ, threads, ub, ncmoe), two are unavailable for 
 
 Reaching 1000 t/s prefill on this box therefore requires either more VRAM (so fewer expert layers stream from system RAM) or fewer
 bytes per token -- not a different kernel.
+
+## Tandem GEMM, built and proven bit-exact (2026-12-02)
+
+`src/wubu_gemm_tandem.c` + `include/wubu_gemm_tandem.h` + `tools/tandem_probe.c`. One quantised GEMM, rows split between the
+card and the host, each side started at once. Probe at the expert shape (K=2304, N=1472, q8_0, nt=8, 20 reps, OMP=8):
+
+    cpu-only          0.86 ms    reference, all 1472 rows
+    gpu-only          0.20 ms    max|d| vs cpu 0.000e+00     <- 4.3x, exactly equal
+    tandem 0.25       0.68 ms    gpu 0.2  cpu 0.7   rows 368+1104   max|d| 0.0
+    tandem 0.50       0.52 ms    gpu 0.2  cpu 0.4   rows 736+736    max|d| 0.0
+    tandem 0.75       0.38 ms    gpu 0.2  cpu 0.2   rows 1104+368   max|d| 0.0
+
+Two results, one of them inconvenient:
+
+1. **The card does this GEMM 4.3x faster than eight host threads, and the output is bit-identical** (max|d| exactly 0.0, not a
+   tolerance). That is the answer to "abstract it into GPU GEMM math": for these shapes there is nothing to split -- the whole
+   GEMM belongs on the card.
+2. **The tandem split is slower than gpu-only** (0.38 ms at the best fraction) because handing 25 % of the rows back to a 4.3x
+   slower engine is a loss. The split only pays when the card is the scarce resource -- several sequences in flight, or a batch
+   large enough that the card queues -- which is exactly the multi-stream case this engine has stubs for. The module is kept for
+   that case and for CPU-only builds, where it degrades cleanly to "all host".
+3. Wired behind `IN2_GPU_GEMM=1` at the `in2_rows_q8` entry (ty 8, n_out >= 256): 32 tokens in 3.662 s vs 3.681 s, **identical
+   token ids**, so the path is safe but not yet on a hot enough site to matter. The threshold and the call sites are the next
+   question, not the arithmetic.
