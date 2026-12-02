@@ -2390,3 +2390,17 @@ Next step is therefore explicit and not another flag: a device expert cache keye
 pinned, dispatch from the quantised expert path, and the probe shape already proven by gemm_gpu_probe (nt per launch).
 Until that exists, the honest statement is that this box's GPU is 5.4x faster at bytes and slower at every dispatch
 granularity this engine can currently produce.
+
+### The fetch-and-compute number that decides the expert cache (same session)
+
+tools/gpu_iq_wall.c, built against the new Linux .so, on a 1.31 MB quantised slab (5.31 M weights):
+
+    GPU fetch+compute, host->device copy included : 28.54 G weights/s (0.0002 s), copy-bound at 7.36 GB/s
+    CPU, single thread                            : 19.08 G weights/s
+    CPU, 8 threads (2.24x)                        : 42.7 G weights/s
+
+So "stream the expert to the card and compute it there" is a LOSS before any cache exists -- 28.5 against 42.7 G weights/s.
+A hot-expert cache only pays on the pins: the hit path skips the copy entirely and runs at kernel rate (the 262 GB/s
+figure is 4.5x the CPU's copy rate), while the 14% miss path pays the 0.2 ms. Pinning 32-of-128 per layer for 24 layers
+is ~2.1 GB and fits. That is the exact condition the next change has to meet -- pin, do not stream -- and the probe that
+will judge it is already here.
