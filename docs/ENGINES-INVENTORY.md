@@ -1795,3 +1795,27 @@ Two concrete targets, in order:
 
 Twelfth correction, and the most consequential of the day: the engine is not memory-bound, so every argument built on memory ceilings --
 including the panel-first recommendation -- was solving the wrong problem.
+
+## The forward partition now closes, and the outside block is essentially serial (2026-12-02)
+
+`FWDSPLIT` gained wall and the remainder, so `moe + nt + outside == wall` on one line:
+
+    1 thread :  moe=2.949 s  nt=1.652 s  wall=5.052 s  OUTSIDE=0.452 s ( 9 %)
+    8 threads:  moe=0.597 s  nt=0.356 s  wall=1.269 s  OUTSIDE=0.316 s (25 %)
+
+    phases scale   4.601 / 0.953 = 4.8x on 8 threads
+    outside scales 0.452 / 0.316 = 1.4x        <- essentially serial
+    if outside scaled like the phases: wall 1.02 s, 1.25x faster prefill
+
+**This is the first time a budget in this file has actually closed**, and it names the target precisely: a quarter of a forward is work that
+barely parallelises at all. It is not lm_head alone -- the census puts `output.weight` at 0.054 s at one thread, an eighth of the block --
+so the rest is embedding, sampling, the generator's per-token loop and whatever else runs between `in2_forward_at` returning and the next one
+starting. That block has never had a timer, and it is now the largest identified win in the engine.
+
+Two ways to read it, both worth keeping:
+- **Amdahl, measured.** 4.8x from 8 threads inside the phases and 1.4x outside is exactly the shape that caps a whole forward at 3.7x.
+- **A 1.25x prefill win that needs no kernel, no format and no bandwidth argument** -- only that this quarter be parallel or smaller.
+
+Next probe is narrow: bracket the outside block the same way (`in2_forward_at` enter to first layer, last layer to return, and the generator's
+gap between calls) and the 0.316 s splits into named pieces. Everything else in this file has an instrument now; this is the last blind spot,
+and it is the one that is 25 % of the wall.

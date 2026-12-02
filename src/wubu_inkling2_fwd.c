@@ -1492,6 +1492,7 @@ static int g_ph_on = -1;
  * 898 GFLOPS on a 288-GFLOPS chip). This brackets one forward and prints the delta, which is the only form the numbers are
  * meaningful in. */
 static double g_ph_base[6];
+static double g_fwd_t0;
 static int g_fwd_split = -1;
 
 void in2_fwd_split_begin(void)
@@ -1502,6 +1503,7 @@ void in2_fwd_split_begin(void)
     }
     if (!g_fwd_split) return;
     for (int i = 0; i < 6; ++i) g_ph_base[i] = g_ph[i];
+    g_fwd_t0 = omp_get_wtime();
 }
 
 void in2_fwd_split_end(int n_tok)
@@ -1510,8 +1512,12 @@ void in2_fwd_split_end(int n_tok)
     static int n;
     const double moe = g_ph[1] - g_ph_base[1], nt = g_ph[4] - g_ph_base[4];
     const double d = n_tok > 0 ? (double) n_tok : 1.0;
-    fprintf(stderr, "FWDSPLIT #%d n_tok=%3d  moe=%.3f s (%.3f ms/tok)  nt=%.3f s (%.3f ms/tok)\n",
-            ++n, n_tok, moe, moe * 1000.0 / d, nt, nt * 1000.0 / d);
+    /* wall - (moe + nt) is the quarter of a forward that no phase covers: lm_head, embedding, sampling and the
+     * generator's own loop. It has never had a timer in this file, and it is the single largest unattributed block. */
+    const double wall = omp_get_wtime() - g_fwd_t0;
+    const double out = wall - (moe + nt);
+    fprintf(stderr, "FWDSPLIT #%d n_tok=%3d  moe=%.3f s (%.3f ms/tok)  nt=%.3f s (%.3f ms/tok)  wall=%.3f s  OUTSIDE=%.3f s (%.0f%%)\n",
+            ++n, n_tok, moe, moe * 1000.0 / d, nt, nt * 1000.0 / d, wall, out, wall > 0.0 ? 100.0 * out / wall : 0.0);
 }
 
 static __thread int g_ph_depth;
