@@ -2055,3 +2055,87 @@ as the q8 path that already exists -- and the gate is already proven to hold thr
 
 This is also the answer to "faster AND accurate": the long-context cache becomes affordable at full oracle fidelity, and the
 bandwidth per token at depth drops by half with it (1M decode reads ~8.6 GB/step at f32, ~4.3 GB at f16).
+
+## The KV read scratch was shared across threads, and q8 was never wrong (2026-12-02)
+
+The dequantised row was ONE float buffer per cache (`kscr`/`vscr`, 1024 floats). The loops that consume it are OpenMP
+parallel -- `fullseq.c:335/347` over tokens, `fwd.c:4422` over (token, head) -- so twenty-odd threads decoded different
+keys into the same 1024 floats and read each other's rows. Nothing crashes and nothing prints: it surfaces as a small,
+load-dependent accuracy loss, which is exactly the shape a quantisation tier gets convicted on.
+
+Fixed by giving the codec a `_Thread_local` row per thread (grown on demand) and deleting `kscr`/`vscr` from the cache.
+The fields were the bug's home; a "scratch owned by the cache" cannot be right when its readers are a thread team.
+
+Measured after the fix, same binary, same golden:
+
+    IN2_KV_Q8=1      GATE PASS: 15/15 oracle tokens identical
+    IN2_KV_F16=1     GATE FAIL(1): diverges at position 3 (see below)
+    IN2_KV_TQ=6      GATE FAIL(1): degenerate output (pre-existing, see the end)
+    default (f32)    GATE PASS: 15/15
+
+And on the archive build of the previous commit, for contrast -- this is the tree the old verdict came from:
+
+    HEAD  IN2_KV_Q8=1   IDS: ... 149876 220 36838 182189 ...   (diverges at token 4)
+    fixed IN2_KV_Q8=1   IDS: ... 220 41876 30911 11 ...        (15/15)
+
+**So "q8 dies at the fourth generated token" was the race, not the 8-bit precision.** The 1M cache at q8 is 17.1 GiB
+against 64.5 GiB at f32, and it keeps the oracle -- that is the affordable long-context tier, and it was sitting in the
+tree mislabelled. Verified beyond the gate: a 51-token prompt followed by 12 generated tokens produces byte-identical IDS
+across f32, q8 and f16.
+
+## The f16 tier: exact as stored, and still one coin flip (2026-12-02)
+
+`IN2_KV_F16=1` stores each row as an IEEE half (rows*dim*2 bytes) and widens it into the per-thread row on read. F16C
+does 8 halves per instruction with a scalar fallback selected once at runtime, and the codec was checked standalone over
+1,048,576 values spanning normals, f16 subnormals, ties, 6e4 magnitudes and 1/3: **encode bits differ 0, decoded differ
+0, decode-vs-`_Float16`-cast differ 0** (`tools/f16_codec_probe.c`).
+
+In the engine it reproduces the rounding control bit for bit -- `IN2_KV_F16` and `IN2_KV_F16SIM` now return identical
+logits to four decimals and identical tokens -- but that control FAILS the gate, at a position that is a coin flip:
+
+    pos 2  f32     220:27.0890  149876:27.0823   margin 6.7e-3
+    pos 2  f16     149876:27.1260  220:27.1201   margin 5.9e-3
+
+The token flips because the top two are 7e-3 apart, not because 11 bits broke the arithmetic: q8 at the same position
+reads `220:27.1435 / 149876:27.1348` (margin 8.7e-3) and happens to land on the golden side. Both tiers move these
+logits by ~0.05; the gate's position 3 is a knife edge and cannot rank the tiers. **The earlier "f16 keeps 15/15" entry
+above was measured against the Windows-era golden line that this same rounding happens to reproduce** -- the golden was
+recaptured on 2026-12-01 and the claim no longer holds. f16 therefore stays an opt-in tier with this verdict beside it;
+the default stays f32, and q8 is the tier with both the bytes and the gate.
+
+Memory at a 1M context, from the engine's own report (`IN2_KV_POS=1048576`):
+
+    f32    66048.0 MB
+    f16    33024.0 MB
+    q8     17544.0 MB
+    tq6    12448.5 MB      (output is degenerate; see below)
+
+Prefill at 1088 tokens + 1 decode step, same binary, one arm each:
+
+    f32    77.05 s
+    f16    77.50 s        (+0.6%, inside the run-to-run spread)
+    q8    112.06 s        (+45%)   <-- the tier that passes the gate is the slow one at depth
+
+The q8 read path is the only one with the per-visit dequantised mirror, so the cost is in that path, not in the bytes --
+the next measurement is the `f_attn` phase split for q8 against f32 at the same prompt, because a cache that halves the
+bytes and costs 45% of prefill is not usable at 1M regardless of its memory number.
+
+## Two other things this thread turned up (2026-12-02)
+
+**The build was broken and the gate could not see it.** `in2_rows_q8()` calls `wubu_gemm_tandem_q8_nt()`, and
+`src/wubu_gemm_tandem.c` existed in the tree but was in NEITHER lane's SRCS list, so `tools/build_gen_linux.sh` died at
+link. The gate still printed PASS because `oracle_gate.sh` only rebuilds when the binary is missing -- it ran the previous
+session's binary. Both SRCS lists now carry the file, and the rule stands: run the build script itself, not only the gate,
+before believing a green.
+
+**`tools/kv_selftest.c` fails two conv assertions in the tree, and did before this change.** `incremental conv != batch
+conv, worst |diff| 3.187e-01` and `dynamic conv row-vs-batch worst |diff| 1.153e-01`, identical on the archive build of the
+previous commit. The engine's own token gate and its cached-vs-recompute comparison are green, so either the harness builds
+`hist3` differently from the layer or the row conv and the batch conv really have diverged -- 3e-1 is far too large for
+summation order (the earlier note recorded 3.8e-6), so treat it as an open defect, not a stale expectation, until proven.
+
+**`IN2_KV_TQ=6` is degenerate and was before this change.** On the archive build of the previous commit it emits
+`IDS: 371 151451 149879 0 0 0 ...` (all zeros after the third position), and it still does. That is a real defect in the
+TurboQuant tier (or in how the mirror serves it), not fallout from the thread-local row -- recorded here so the next
+session starts from the fact rather than re-deriving it.
+

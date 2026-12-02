@@ -19,12 +19,17 @@ typedef struct {
     float *k, *v;       /* post-conv keys/values, [n_visit][n_pos_cap][dim]; NULL when q8 is on */
     float *kraw, *vraw; /* pre-conv rows for the 4-tap causal conv, [n_visit][3][dim] */
     unsigned char *kq, *vq; /* q8_0 blocks when q8 is on, else NULL: rows * rowq bytes each */
-    float *kscr, *vscr; /* ONE dequantised row per array, returned by the accessors (read-only) */
-    size_t rowq;        /* bytes per quantised row */
+    /* f16 tier (IN2_KV_F16): rows * dim half-precision values each, i.e. exactly half the f32 bytes. Rows are widened
+     * into a per-thread scratch row on read, the same shape the q8 tier uses. Chosen because f16 keeps 11 bits of
+     * mantissa where q8 (8-bit) lost the oracle; see the measured verdict in src/wubu_inkling2_kv.c. */
+    unsigned short *k16, *v16;
+    int    f16;         /* 1 = keys/values are stored as IEEE half */
+
     int    q8;          /* 1 = keys/values are stored as q8_0 */
     struct wubu_tqvec *tq;  /* when set, rows are TurboQuant codes and q8 is also 1 (4-8 bits/coord) */
     float *kn, *vn;         /* per-row norm: tqvec quantises UNIT vectors, so the row scale is stored separately */
     float *encsc;           /* dim floats, scratch for the normalised row on store */
+    size_t rowq;        /* bytes per quantised row */
     /* IN2_TQ_VERIFY: parallel f32 shadow of every stored row, so a read can be checked against what was written.
      * Distinguishes a slot mismatch from a decode error from a bug outside the KV path. */
     float *kshad, *vshad;

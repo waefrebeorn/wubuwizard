@@ -48,6 +48,7 @@ SRCS=(
   src/wubu_vecdot_q3_k.c
   src/wubu_dims.c           # WUBU_DIMS
   src/wubu_dims_gpu_stub.c  # wubu_dims_sync_gpu (no-GPU build: stub owner)
+  src/wubu_gemm_tandem.c    # wubu_gemm_tandem_q8_nt: the IN2_GPU_GEMM split in2_rows_q8 calls (weak CUDA hooks)
 )
 
 # $EXTRA lets a caller add flags. -march=native matches the Makefile's CFLAGS so the lane binary exercises the same
