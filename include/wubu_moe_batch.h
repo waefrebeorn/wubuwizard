@@ -29,4 +29,15 @@ int wubu_moe_batch_gather(const float *x, int d, const int *pairs, int first, in
 int wubu_moe_batch_scatter(float *out, int d, const int *pairs, int first, int count,
                            const float *src, const float *w, const float *dsc);
 
+/* Invert routing by EXPERT ID, which is the unit a batched kernel call can use: slot k of different tokens selects
+ * different experts, so a slot-keyed batch would hand one kernel call a mixed set of weights. Tokens are bucketed by
+ * idx[t][k] instead, and each bucket is one nt call against one expert's slab.
+ *   bucket_of_expert  [n_expert]  output: number of (t,k) pairs that chose each expert
+ *   off              [n_expert+1] output: exclusive prefix sums of bucket_of_expert
+ *   pairs            [nt*topk]    output: token ids, grouped by expert, token order within a bucket
+ *   slot_of_pair     [nt*topk]    optional (may be NULL): which slot k each pair came from
+ * Returns 0 on success, -1 on bad arguments. Every (t,k) appears exactly once.
+ */
+int wubu_moe_batch_plan_by_expert(const int *idx, int nt, int topk, int n_expert, int *pairs, int *off, int *slot_of_pair);
+
 #endif

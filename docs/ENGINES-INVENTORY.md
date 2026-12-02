@@ -973,3 +973,28 @@ Two properties, both exact rather than approximate:
 
 What remains is the lane-3 call site: route all tokens, plan, then one nt call per slot with the pair list, using the kernel that
 already does 768 GFLOPS at nt=16 bit-exactly. The bookkeeping it will call is now proven and no longer part of the risk.
+
+## Design correction: batch by EXPERT, not by slot (2026-12-02)
+
+The plan written an hour ago said "build per-slot pair lists". That is **wrong for the kernel call**, and the reason matters: slot `k`
+of different tokens selects *different experts*, so a slot-keyed list hands one nt call a mixed set of weight matrices. The bucket
+must be keyed by **expert id**, which is the only unit one kernel launch can share.
+
+`wubu_moe_batch_plan_by_expert()` does that inversion: bucket count per expert, exclusive prefix sums, token ids grouped by expert in
+token order. `tools/moe_batch_test.c` now checks, over 200 randomised trials of nt=1..16, topk=1..8, n_expert=1..64:
+
+- every token in an expert's bucket actually selected that expert at some slot (no token crossing into a bucket it never chose);
+- **exact multiplicity** -- for every (token, expert) pair, the number of appearances in that bucket equals the number of slots that
+  chose it. A total-count check alone would pass on "one dropped + one duplicated", which is exactly the failure this module exists
+  to catch;
+- gather/scatter equivalence against a straight per-token accumulation (1e-4).
+
+    MOE_BATCH OK (200 trials each: slot partition, expert bucketing, gather/scatter equivalence)
+
+Also corrected: the accumulation order. Slot-major ordering is what the engine's consume loop uses, and it is preserved because the
+scatter writes into `out[t]` per token -- so the batching reorders independent work but never the summation order inside one token's
+result.
+
+Still open, and now clearly scoped: the lane-3 call site must (a) route all `nt` tokens before the expert work, (b) plan by expert,
+(c) issue one nt call per non-empty bucket, (d) scatter into the existing accumulate. Everything downstream of that call site --
+kernel, quantisation, bookkeeping -- is measured and tested.

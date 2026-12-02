@@ -86,6 +86,45 @@ int main(void)
         free(want); free(got); free(gath); free(res);
     }
 
-    printf(fails ? "MOE_BATCH FAIL (%d)\n" : "MOE_BATCH OK (200 trials: exact partition + gather/scatter equivalence)\n", fails);
+    /* Expert-keyed plan: the unit a batched kernel call can actually use. Every (t,k) must land in the bucket of its OWN
+     * expert, exactly once, and a bucket's tokens must all have selected that expert at some slot. */
+    for (int trial = 0; trial < 200; ++trial) {
+        const int nt = 1 + rnd(16), topk = 1 + rnd(8), ne = 1 + rnd(64);
+        int *idx = (int *) malloc(sizeof(int) * (size_t) nt * (size_t) topk);
+        for (int t = 0; t < nt; ++t)
+            for (int k = 0; k < topk; ++k) idx[t * topk + k] = rnd(ne);
+        int *pairs = (int *) malloc(sizeof(int) * (size_t) nt * (size_t) topk);
+        int *cursor = (int *) malloc(sizeof(int) * (size_t) ne);
+        int *off = (int *) calloc((size_t) ne + 1, sizeof(int));
+        int ok = 1;
+        if (wubu_moe_batch_plan_by_expert(idx, nt, topk, ne, pairs, off, cursor) != 0) ok = 0;
+        if (ok) {
+            if (off[ne] != nt * topk) ok = 0;
+            for (int e = 0; e < ne && ok; ++e) {
+                for (int j = off[e]; j < off[e + 1]; ++j) {
+                    const int t = pairs[j];
+                    int found = 0;
+                    for (int k = 0; k < topk; ++k) if (idx[t * topk + k] == e) found = 1;
+                    if (!found) { ok = 0; break; }              /* token in a bucket it never chose */
+                }
+            }
+            /* exact multiplicity: for every (token, expert), the number of times it appears in that expert's bucket must
+             * equal the number of slots that chose it. A total-count check alone would pass on a dropped pair plus a
+             * duplicated pair -- the precise failure mode this module exists to catch. */
+            for (int t = 0; t < nt && ok; ++t) {
+                for (int e = 0; e < ne && ok; ++e) {
+                    int want = 0;
+                    for (int k = 0; k < topk; ++k) if (idx[t * topk + k] == e) ++want;
+                    int got = 0;
+                    for (int j = off[e]; j < off[e + 1]; ++j) if (pairs[j] == t) ++got;
+                    if (got != want) { ok = 0; printf("FAIL multiplicity t=%d e=%d want=%d got=%d\n", t, e, want, got); }
+                }
+            }
+        }
+        if (!ok) { printf("FAIL expert plan nt=%d topk=%d ne=%d\n", nt, topk, ne); ++fails; }
+        free(idx); free(pairs); free(cursor); free(off);
+    }
+
+    printf(fails ? "MOE_BATCH FAIL (%d)\n" : "MOE_BATCH OK (200 trials each: slot partition, expert bucketing, gather/scatter equivalence)\n", fails);
     return fails ? 1 : 0;
 }
