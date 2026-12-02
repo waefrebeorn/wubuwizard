@@ -1907,3 +1907,28 @@ the embedding, or the prologue.
 
 Recorded because the pattern is now three-for-three today: **I guessed a fault in my instrument where there was a real measurement, and the fix
 was one debug line, not a relocation.** A number that surprises you is a hypothesis, not an error -- the difference is a probe.
+
+## SOLVED: the unattributed 18 % is the four full-attention layers, and nothing else (2026-12-02)
+
+`IN2_TIMETY=1 IN2_VGAP=1` already prints per-visit unaccounted time; sorted by that field the answer is unmistakable:
+
+    v=47 layer=23 dt=0.0547 phases=0.0000 unacc=0.0547
+    v=29 layer=17 dt=0.0267 phases=0.0000 unacc=0.0267
+    v=23 layer=11 dt=0.0244 phases=0.0000 unacc=0.0244
+    v= 5 layer= 5 dt=0.0232 phases=0.0000 unacc=0.0232
+    v=41 layer=17 dt=0.0225 ... v=17 layer=17 dt=0.0225
+
+**Layers 23, 17, 11 and 5 -- precisely `is_full_attn_layer` (`il % attn_res_block == attn_res_block - 1`, block 6) -- own the entire
+unattributed block.** Every other visit accounts for 0.0002 s of unaccounted time out of ~0.030 s. Summed over the two passes:
+`total_unacc = 0.233 s`, i.e. **18 % of the 1.28 s prefill**, all of it in four layers out of twenty-four.
+
+That closes the search that has run for several sections. It is not the head (0.011 s), not the prologue (<0.001 s), not embedding, not
+routing, not per-call malloc -- it is the full-sequence attention path, and it is unaccounted because `wubu_inkling2_fullseq.c` has no phase
+scope at all.
+
+The arithmetic test says this should be nearly free: four layers of 17-token attention is ~17x17 score pairs per head over 2304 dims, single
+milliseconds at worst. **0.055 s for one such layer is two orders of magnitude more than the math requires**, which points at the same
+pathology as the rest of today: a serial or narrowly-parallel implementation of a tiny computation, in a file that never got an instrument.
+
+Next step is now specific and cheap: bracket `wubu_inkling2_fullseq.c`, confirm serial versus parallel, and the 18 % is either recovered by a
+parallel-for over heads or by not materialising the full sequence at all. The other 22 layers need no work for this particular win.
