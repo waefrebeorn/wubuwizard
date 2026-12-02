@@ -1562,3 +1562,32 @@ arranging arithmetic.**
 The next measurement is a straight line from here: the dense `nt` entry takes 1219 calls for 17 tokens (72 per forward = 3 per layer) and
 each is a separate dispatch. Time one of those calls standalone at the same shape (the bench already can) and compare with the 20.7/72 =
 287 us the engine spends -- 31.5 us is what the same call costs in the bench. Then the question is only where the other 255 us goes.
+
+## RETRACTED (immediately): the 6.8x gap was my own bench measuring L3, not DRAM (2026-12-02)
+
+The section above claims the engine's dense path runs 6.8x below its kernel, from "the same function, same shapes, 168 GMAC/s standalone".
+That number was taken with a **5.3 MB tensor in a 30 MiB L3**, i.e. the bench was measuring cache, not the memory the engine actually walks.
+Re-ran with the working set pushed past L3:
+
+    n_out= 2304 ( 5.3 MB)  thr=8, 50 iters:   72.1 us  78.3 GB/s   73.7 GMAC/s
+    n_out=12000 (27.6 MB)  thr=8:            359.3 us  81.7 GB/s   76.9 GMAC/s
+    n_out=40000 (92.2 MB)  thr=8:           1343.3 us  72.9 GB/s   68.6 GMAC/s
+
+So the honest ceiling on this box is **~73 GMAC/s / ~78 GB/s from DRAM**, which matches the independent `tools/membw.c` figure of
+75.03 GB/s. (The earlier 168 GMAC/s appears only when the tensor fits in L3 *and* the loop repeats it 200 times -- 31.5 us at 200 iters
+versus 72.1 us at 50, same tensor, which is the tell I should have read.)
+
+Corrected position:
+
+    dense  24.6 GMAC/s = 34 % of the DRAM-bound ceiling  ->  2.96x headroom
+    MoE    ~29 GMAC/s  = 40 %                            ->  2.5x  headroom
+    dense at ceiling: 509.6 M MACs -> 7.0 ms/token (not 3.03)
+    prefill if dense closed: 55.8 -> 42.1 ms/token = 23.8 tok/s (not 26.2)
+
+**Both paths sit at roughly a third to two-fifths of the memory ceiling, and that is the real shape of the remaining work**: neither a
+6.8x scheduling catastrophe nor a kernel at 20 % of compute peak, but a memory-bound engine running at ~35 % of achievable DRAM
+bandwidth. The levers that matter for a bandwidth-bound path are traffic reduction -- reading each weight byte once per batch rather than
+once per token, which is precisely what the panel does -- not instruction-level tuning.
+
+Eighth withdrawal of the day, and again the instrument's premise rather than its arithmetic was wrong: a benchmark is only evidence about
+the memory hierarchy it ran in. Quote the working-set size beside any bandwidth number.
