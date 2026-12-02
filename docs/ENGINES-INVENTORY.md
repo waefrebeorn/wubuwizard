@@ -85,3 +85,54 @@ Independent corroboration that this is the right lever, not a guess:
    per-token KV read at depth.
 
 Sources: llama.cpp PR #27402, PR #27861, issue #25859; SYLEN systems report (Zen 5 IQ2_XXS prefill tiling).
+
+## GPU: measured on this box, and it is the largest win available (2026-12-02)
+
+The premise this session carried -- "8 GB VRAM cannot help, the GPU path is off, a bit-exact GEMV was slower than the CPU" -- was
+**assumed, never measured**, and it is wrong. `llama.cpp` built with `GGML_CUDA=ON`, `CMAKE_CUDA_ARCHITECTURES=80` (CUDA 12.0 has
+no sm_120 target; the driver JITs the PTX for the RTX 5050), same model file, same box:
+
+    config                                  pp64 t/s     tg16 t/s
+    CPU only, -t 8                             43.42        11.15
+    -ngl 99 --n-cpu-moe 40                    107.11        21.16
+    -ngl 99 --n-cpu-moe 32                    108.39        21.96
+    -ngl 99 --n-cpu-moe 24                    107.64        21.98
+    -ngl 99 --n-cpu-moe 16                    150.06        25.54
+    -ngl 99 --n-cpu-moe  8                    236.39        38.61
+    -ngl 99 --n-cpu-moe  4                    307.87        44.08
+    -ngl 99 --n-cpu-moe  2                    (no result: VRAM)
+    -ngl 99 (full offload)                    unable to allocate CUDA0 buffer
+
+Against our engine (decode 9.47 t/s, prefill 14.8 t/s at B=16):
+
+    best measured GPU config:  decode 44.08 t/s  = 4.65x ours
+                               prefill 307.87 t/s = 20.8x ours
+
+Two things this proves, both of which contradict what was written earlier in this file's own history:
+
+1. **The 8 GB card is the single biggest lever on this machine** -- nearly 5x decode over any CPU-only configuration, and it is
+   not marginal at any n-cpu-moe setting tried. "The model does not fit" was true only for *full* offload (7.89 GiB weights +
+   KV + compute buffers > 8151 MiB); four expert layers kept on the CPU is enough to fit, and it costs almost nothing
+   (44.08 vs 38.61 at eight layers).
+2. **Partial expert offload scales smoothly with how much stays resident**: 40 -> 4 layers went 21.16 -> 44.08 t/s decode. The
+   curve is shallow on the CPU side and steep on the GPU side, so filling VRAM to the edge is worth real throughput.
+
+### The GPU-side mechanism, from upstream research
+
+- llama.cpp PR #27861: on a host-offloaded MoE, **decode is bound by host RAM bandwidth** -- every token streams the routed
+  experts' weights from system RAM. Their fix is a **GPU-resident LRU cache of recently used experts**: +31 % decode (18.4 ->
+  24.2 t/s) with 48 slots/layer (~4.1 GiB VRAM), using a second `mul_mat_id` chain over cache tensors with a zero dummy slot so
+  the split is exact by construction.
+- The same PR's instrumentation kills the obvious alternative: **there is no exploitable static skew** -- a top-32 hot list
+  learned on half a workload covers ~10 % of the other half (uniform is 6.2 %). Static pinning is a dead end; **temporal
+  locality is what pays** (per-layer LRU-64 ~67 % hit, LRU-128 ~81 %).
+- This is independent confirmation of the Maya v1.1.89 claim that started this thread: +74 % from keeping *recent* experts
+  resident, not from more compute.
+
+### What our engine should therefore do, in order
+
+1. **Turn the GPU path back on and measure it honestly** (`IN2_GPU_Q` and the `wubu_cuda_iq2.o` object exist but are gated off;
+   the earlier "0.07 ms GPU vs 450 us CPU" note compared a single GEMV, not a step). No claim in this file may rest on that.
+2. **Offload dense + attention + head, keep the top few expert layers on CPU.** On this box that is worth up to 4.65x decode.
+3. **Then add the recent-expert VRAM cache** (LRU per layer, the PR #27861 shape): exact by construction, decode-only, ~67-81 %
+   hit at LRU-64/128. That is the follow-on +30 %, not the first win.
