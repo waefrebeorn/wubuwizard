@@ -778,6 +778,7 @@ int main(int argc, char **argv)
           }
           for (int _e = 0; _e < 8; ++_e) { in2_ent_calls[_e] = 0; in2_ent_sec[_e] = 0; }
           in2_nt_read_sec = 0; in2_nt_calls = 0; in2_nt_unmapped = 0; }
+        { extern void in2_cs_report(void); in2_cs_report(); }
         { extern struct in2_shp_rec { int ni, no, ty; double sec, mn, mx; long n; } in2_shp[96];
           extern int in2_shp_n;
           if (in2_shp_n > 0) {

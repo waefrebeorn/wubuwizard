@@ -163,6 +163,28 @@ static void in2_cs_add2(int entry, const wubu_in2_tensor_t *t, int ni, int no, d
         r->entry = entry; r->ni = ni; r->no = no; r->sec = sec; r->n = 1;
     }
 }
+/* Print the top call sites by total seconds, both entries. The only report that attributes time to a SHAPE, and the
+ * shape is what a batching or residency decision is actually about: "dense is 73 %" cannot be acted on, "ffn_gate_up
+ * ty16 2304x8192 costs 0.21 s over 3072 calls" can. Lives here because it owns the census struct. */
+void in2_cs_report(void)
+{
+    int idx[512];
+    const int m = in2_cs_n < 512 ? in2_cs_n : 512;
+    for (int i = 0; i < m; ++i) idx[i] = i;
+    for (int i = 1; i < m; ++i) {
+        const int v = idx[i]; int j = i - 1;
+        while (j >= 0 && in2_cs[idx[j]].sec < in2_cs[v].sec) { idx[j + 1] = idx[j]; --j; }
+        idx[j + 1] = v;
+    }
+    fprintf(stderr, "CS %-28s ent     ni x no      calls      sec     us/call\n", "tensor");
+    for (int i = 0; i < m && i < 12; ++i) {
+        const struct in2_cs_rec *r = &in2_cs[idx[i]];
+        fprintf(stderr, "CS %-28s %3d %5d x %-5d %8ld %8.3f %9.1f\n",
+                r->name, r->entry, r->ni, r->no, r->n, r->sec, r->n ? r->sec / r->n * 1e6 : 0.0);
+    }
+    in2_cs_n = 0;
+}
+
 int wubu_in2_threads(void)
 {
     static int n = -1;

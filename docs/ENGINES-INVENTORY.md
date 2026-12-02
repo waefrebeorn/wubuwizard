@@ -1083,3 +1083,31 @@ Two corrections to the section above, both from better data:
 So the honest state of the prefill question: three roughly equal thirds (dense nt 27 %, experts 27 %, unattributed 47 %), with the
 unattributed block the largest single item and the least understood. The next step is to time the `quant` entry the same way the `nt`
 entry is already timed -- `in2_ent_sec[1]` exists and is populated (`:1863`), it is simply not printed.
+
+## Per-shape attribution: `in2_cs_report()` and what it says about the 47 % (2026-12-02)
+
+The census structs (`in2_cs[]`, fed by `in2_cs_add2` from both the `nt` and `quant` entries) had no printer, so the split could not be
+attributed to a shape. Added `in2_cs_report()` in the file that owns the struct and wired it into the `IN2_PERF` path. It prints the top
+12 call sites by total seconds, with entry id, shape, call count and us/call.
+
+At 1 thread (5.150 s wall), the dense hot set is unambiguous:
+
+    CS blk.23.attn_output.weight    ent 0   3072 x 2304    17 calls   0.085 s   5021 us/call
+    CS output.weight                ent 1   2304 x 8192    24 calls   0.054 s   2230 us/call
+    CS blk.14.attn_gate.weight      ent 0   2304 x 3072     3 calls   0.038 s  12613 us/call
+    CS blk.14.attn_q.weight         ent 0   2304 x 3072     3 calls   0.038 s  12609 us/call
+    CS blk.17.attn_gate.weight      ent 0   2304 x 3072    51 calls   0.038 s    740 us/call
+    CS blk.17.attn_q.weight         ent 0   2304 x 3072    51 calls   0.038 s    739 us/call
+
+Two readings that matter:
+
+- **The dense hot set is the attention projections** (`attn_q`/`attn_gate`/`attn_output`, entry 0 = the `nt` path), plus `output.weight`
+  through the `quant` entry. And 51 calls to `blk.17` against 3 for `blk.14` is not a model fact -- it is a scheduling fact: the same
+  tensor is projected once per token for some layers and once per batch for others. That asymmetry is worth chasing.
+- **At 8 threads the ranking changes completely** (the MoE `gate_up` tensors rise to the top at ~490 us/call). The census records
+  *thread-seconds*, not wall: several OMP workers add their own deltas to the same record, so the totals exceed wall and cross-shaped
+  comparisons at 8 threads are unreliable. At 1 thread they are exact (sum ≈ wall), which is why the 1-thread table is the one quoted.
+
+So the next concrete lever is not "batch the dense path" in the abstract -- it is **`attn_q`/`attn_gate`/`attn_output` at 2304x3072**,
+which at 1 thread cost 5.0-12.6 ms per call, and whose call counts differ by layer for reasons that look schedulable rather than
+architectural.
