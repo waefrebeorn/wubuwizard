@@ -2100,3 +2100,32 @@ Two things this also settles:
 The kernel and its bench stay in the tree, unwired and documented as measured-and-rejected, exactly like `MAYA_IQ2_NT`: the next session should
 not spend a day rebuilding a bit-exact nt path to discover it is 11 % slower. Four hypotheses eliminated by measurement in one day is the useful
 output here, even though none of them made the engine faster.
+
+## The gate is not the obstacle to `dpbusd`: integer dot products are exact in any order (2026-12-02)
+
+The previous section ends by naming instruction count per MAC as the constraint, and pointing at the panel/`dpbusd` direction while flagging that
+upstream's version costs 0.24 % PPL -- which our 15/15 exact-token gate cannot accept. That flag is correct about *their* construction and wrong
+about the instruction, and the difference decides the next day's work.
+
+Confirmed on this box:
+
+    /proc/cpuinfo: avx2, avx_vnni        (no avx512f)
+    gcc -march=native + _mm256_dpbusd_epi32: compiles, executes
+
+`_mm256_dpbusd_epi32(acc, u8_weights, i8_activations)` accumulates **products of small integers into int32**. Our IQ2_S/Q2_0 path is already
+integer arithmetic before the final float scale: `sumi = Σ q8[j] * grid[j] * (±1)` into `int`, then `bsum = ls1*sumi1 + ls2*sumi2`, then one
+float multiply per block. Integer addition is associative and commutative and int32 cannot overflow at these magnitudes (|q8| ≤ 127,
+grid ≤ 15, 256 terms: |bsum| < 2^19), so **the SIMD sum equals the scalar sum bit-for-bit regardless of the order the lanes reduce in.**
+
+That is the crucial asymmetry with upstream: their 0.24 % PPL drift comes from re-quantising weights into an 8-row int8 *panel*, i.e. changing the
+numbers. A `dpbusd` kernel that keeps the existing IQ2_S grids, the existing q8_K activations and the existing int32 accumulation changes only
+*how* the same integers are added -- which is exactly the class of change our gate permits, and it is testable with the bench already in the tree:
+`tools/iq2s_nt_bench.c` prints `worst |d|` and requires it to be 0.
+
+The one genuine obstacle is arrangement: `dpbusd` sums groups of four byte-products, so an 8-lane vector covers 32 products and the 16+16 split
+between `sumi1` (grids g0,g1) and `sumi2` (g2,g3) has to be recovered from the lanes rather than read off directly. That is a shuffle problem,
+not a numerics problem -- which is the difference between a day of work and a day of arguing with the oracle gate.
+
+So the next concrete step is: a `dpbusd` IQ2_S dot in the bench first, bit-exactness checked there, and only then wired into the engine behind an
+env var with the gate as the arbiter. Same discipline that refuted the nt kernel in twenty minutes today, applied to the one hypothesis that
+survived it.
