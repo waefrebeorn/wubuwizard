@@ -238,3 +238,32 @@ thread count is flat (t 8/12 give 684/680), so the remaining limit is the card r
 
 Short-context decode stays 44.08 t/s at ncmoe 4 -- note the **two optima are different configurations**: decode wants maximum
 VRAM residency and a tiny batch, prefill wants ub 512 and therefore two more layers on the CPU.
+
+## "You need GPU": what our lane actually does when every gate is measured (2026-12-02)
+
+Time for 32 generated tokens, `OMP_NUM_THREADS=8`, one gate at a time (`/tmp/gen_map 32 ...`):
+
+    none                 5.251 s    (155 ms/token)
+    IN2_GPU_HEAD=1       5.282 s
+    IN2_GPU_MOE=1        5.118 s
+    IN2_GPU_DENSE=1      4.917 s    (154 ms/token, 6.4 % faster -- the best single gate)
+    IN2_GPU_EXPS=1       5.339 s
+    IN2_GPU_MOE+EXPS     5.293 s
+
+And correctness, which matters more than the speed: with `EXPS`/`MOE` the token ids are **byte-identical to the CPU run**
+(`371 151451 149879 220 41876 30911 11 220 57101 ...`), unlike `IN2_GPU_Q` which flips the first token. So our resident kernels are
+**exact** -- the lane is not just slow, it is *correct and slow*, which is a different bug and a much better one.
+
+Why 6 % and not the reference's 365 %:
+
+- Our dispatcher substitutes **individual matvecs** into a CPU-driven step. Each call stages `x`, launches, copies `y` back, and
+  takes a lane mutex. The 512-slot weight cache (`IQ2_SLOTS`) does hold weights, so this is not PCIe thrash -- it is that a
+  2304-row GEMV is *too small to amortise a launch*, while our CPU path already runs those at 75 GB/s effective.
+- `wubu_cuda_iq2_warm()` and `wubu_cuda_resident_iq2_group()` -- the batched one-launch-per-layer expert entry, whose own comment
+  records "gate_up went 156 -> 635 ms/token" when experts were called one at a time -- **are never called anywhere in the
+  engine**. The tool exists; nothing invokes it.
+- The reference wins by **placement and graph**: weights resident, experts split by `--n-cpu-moe`, one CUDA graph per step. That is
+  a scheduler change: hand the step to the device instead of the op.
+
+So the GPU work is not "write faster kernels". It is: call the group entry that already exists, then move the step's boundary so the
+device runs a graph rather than a sequence of one-off GEMVs.
