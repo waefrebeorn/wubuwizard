@@ -4,5 +4,8 @@
 #include <stddef.h>
 size_t kvq8_quantize_row(const float *x, unsigned char *out, int n);
 void   kvq8_dequantize_row(const unsigned char *in, float *x, int n);
+/* Scalar reference for the vector path; the public entry dispatches to AVX2 when the host has it. Exposed so a test can
+ * prove the two agree bit-for-bit instead of assuming it. */
+void   kvq8_dequantize_row_ref(const unsigned char *in, float *x, int n);
 size_t kvq8_row_bytes(int n);
 #endif

@@ -1,0 +1,93 @@
+# Research intake: what a paper has to change in THIS tree
+
+One entry per link, dated. Each says what the paper claims, what is checkable here, and what was actually measured. An
+entry that ends with no measurement is a bookmark, not intake — say so in the entry rather than leaving it ambiguous.
+
+## 2026-12-02 — Looped-model self-speculation (LoopSpec / WaveFront / LoopCache / Closing the Loop)
+
+Link: https://x.com/yasakani_dev/status/2127974082738352210 (summary of arXiv 2610.00673v2).
+
+Claims worth acting on: a looped model drafts from its own early recurrence and verifies with the full model, so
+speculation needs no second model; *Closing the Loop* reports 3.1 of 4 draft tokens accepted and 1.65x at batch 1
+against the same model with no speculation; *WaveFront* reports task-level acceptance 0.78-0.97; *LoopCache* says the
+only real cost is one KV per loop and lifts acceptance from 0.88 to 0.98 by sharing it across loops except in a few
+loop-sensitive shallow layers.
+
+Checkable here, and the reason this matters: **this engine is a looped transformer.** `inkling2.num_loops` repeats a
+12-layer core (`wubu_inkling2_meta.c:118-149`), `IN2_SINGLE_PASS=*** gives pass 1, and the verification plumbing
+(`in2_state_save/restore/rewind`, `wubu_inkling2_fwd.c:951-972`) already exists for a draft/verify loop. So the
+drafter these papers describe is a flag away from being measurable.
+
+Measured with `tools/acceptor.sh` (pass 1 vs full, teacher-forced, 17 positions of a repeating prompt):
+
+    ACCEPT 13/17 = 0.765   runs=5 mean_run=2.60 longest=4
+
+Which is in the papers' band (0.78-0.97 task-level, 0.92 overall) and better than their dense baseline, so the
+architecture transfers. **But acceptance is not a speedup on this engine**, and the arithmetic is unforgiving:
+
+    speedup = (1 + sum_{i=1..k} p^i) / (k * draft/token + (k+1) * verify/token)
+
+with `p = 0.765`, `draft/token = 1/n_loops = 1/3` for pass 1, and `verify/token = 1/1.36` from the batch table in
+`docs/INKLING2-BANDWIDTH-LEDGER.md` (B=4 measures 1.36x, B=16 1.57x — verification is NOT bandwidth-free here; the
+engine runs at 10.5 GB/s against a 64 GB/s wall because it is unpack-bound):
+
+    k=1  1.77 / (0.33 + 1.47) = 0.98x
+    k=2  2.35 / (0.67 + 2.21) = 0.82x
+    k=4  3.14 / (1.33 + 3.68) = 0.63x
+
+So pass-1 drafting is a LOSS at every chain length on this box. The same formula says what would win: with a drafter
+that costs ~0 (n-gram / prompt-lookup) k=1 gives 1.77/1.47 = 1.20x, and with a drafter at 1/6 of a token it gives
+1.77/(0.17+1.47) = 1.08x. **The next measurement is therefore the verifier's own cost curve** (one forward over
+k = 2..8 positions, same weights), because that single number decides whether any drafter can pay — and it is the one
+figure the batch table only implies.
+
+## 2026-12-02 — AsmEvo: assembly-level optimisation with the binary as the oracle
+
+Link: https://x.com/bebuu_ai/status/2127791017885876411 -> arXiv 2608.20711 (AMD, agentic, AMDGCN).
+
+Claims: given only a compiled AMDGPU code object, recover reassemblable assembly, let an agent propose instruction-level
+edits, rebuild an ABI-preserving object, and accept a candidate only after differential verification against the
+ORIGINAL binary under identical launches. 29/30 KernelBench kernels improved, 1.35x geometric mean, 3.88x maximum.
+
+The transferable half is the discipline, not the ISA: profile-guided hot windows, and nothing enters the lineage
+unless it is verified against the original before it is timed. That is the same rule this engine already lives by (the
+15/15 gate), so the adoptable part is "read what the compiler actually emitted before proposing a rewrite".
+
+Done here: disassembled the two kernels that were just hand-vectorised, to confirm the emitted code is the code
+intended — `kvq8_dequantize_row` contains `vpmovsxbd`/`vcvtdq2ps`/`vmulps`/`vmovups` (the AVX2 path is real and
+inlined), and `in2_kv_half_dec`/`_enc` show ~20 `vcvtph2ps`/`vcvtps2ph` plus `vpextrw`/`vmovss` pairs, i.e. the
+8-wide loops exist and the scalar tails were unrolled alongside them (tail-only cost at dim 1024, which the engine's
+own f16 arm confirms: 77.50 s against f32's 77.05 on a 1088-token prefill).
+
+What does NOT transfer: the 3.88x. This engine's remaining hot window is the 2-4 bpw expert row kernel, already
+measured at the AVX2 unpack ceiling (~12.4 GMAC/s per core against a 64 GB/s streaming wall), so an ISA rewrite has no
+headroom there; the headroom is fewer bytes or a different engine. Where an assembly-level optimiser with differential
+verification genuinely belongs in this tree is **wubunos** (own codegen) and **WEMU** (the x86-64 JIT) — both emit
+instruction streams for which the guest binary is the oracle.
+
+## 2026-12-02 — Strata v0.2.24: the reference numbers for OUR model, and an FP8 KV precedent
+
+Links: https://x.com/uctive/status/2128033992309985498 (release summary), https://x.com/populartourist/status/2127749723113025680
+(DeepSeek V4.1 Flash IQ1_M on a 5090: 27-45 tok/s decode, 2100 tok/s prefill, 1M context, 70 GiB RAM peak + SSD offload).
+
+The number that matters is this one: **RTX 5070, 4K-token document, Inkling 2 Mini: decode 37.5 -> 46.3 tok/s, identical
+answers across prompts.** That is *this* model on a card one tier above this box, i.e. the target this engine is being
+measured against whether or not anyone says so. Second: **FP8 KV cache is now ON BY DEFAULT on NVIDIA in Strata**, for a
+2x KV reduction — and llama.cpp-family FP8 KV is E4M3 (3 mantissa bits), which is *coarser* than the q8_0 tier that now
+passes this repo's 15/15 gate. Those two facts together settle an argument this tree has been having with itself: an
+8-bit KV cache is the industry default, not a compromise, and this repo's version of it is oracle-green while Strata's
+is coarser.
+
+Also concrete from the same release, for later: Radeon R9700 prefill 2,234 -> 3,773 tok/s with identical answers
+(a prompt-processing restructure, not a kernel rewrite), and improved long-prompt handling on cards with limited free
+VRAM — the partial-offload problem this box has at 8 GB against an 8.5 GB model.
+
+What this changes here: our own decode at 1K context is ~4 tok/s and every optimisation is currently argued in
+`ms/token` at 1088 tokens, while the comparison the world uses is tok/s on a 4K document. Measured our own 4K number so
+the gap is a quantity rather than an impression (see the ledger entry of the same date), then the placement sweep in
+`references/reference-engine-benchmarking.md` (`n-cpu-moe`, few expert layers on CPU) is the lever with 4-5x in it —
+Strata is not out-kernelling us by 10x, it is running the model on the GPU with an 8-bit KV cache, which is exactly what
+the tiers above now allow.
+
+The V4.1 Flash post is a different model (and a 5090 with 70 GiB), so treat its 27-45 tok/s as context, not a target:
+the like-for-like row is the 5070 / Inkling 2 Mini / 4K one.

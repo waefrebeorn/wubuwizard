@@ -21,6 +21,7 @@
  * C11 only, no allocation on the read path, no global state.
  */
 #include "wubu_inkling2_kv.h"
+#include "wubu_inkling2_kv_half.h"
 #include "wubu_affinity.h"
 #include "wubu_kv_q8.h"
 #include "wubu_tqvec.h"
@@ -40,99 +41,8 @@
  * The conversion runs once per row READ, and the attention loops call the accessor per (query, head, key), so this is
  * the hot path of the tier: F16C does 8 halves per instruction, and one runtime check picks the scalar form on a CPU
  * without it. Both forms produce the same bits (round-to-nearest-even on store, exact widening on read). */
-#if defined(__x86_64__) || defined(__i386__)
-#include <immintrin.h>
-#define IN2_KV_X86 1
-#endif
-
-static int in2_kv_have_f16c(void)
-{
-    static int v = -1;
-    if (v < 0) {
-#ifdef IN2_KV_X86
-        v = __builtin_cpu_supports("f16c") ? 1 : 0;
-#else
-        v = 0;
-#endif
-    }
-    return v;
-}
-
-static void in2_kv_half_dec_scalar(float *dst, const unsigned short *src, int n)
-{
-    for (int i = 0; i < n; ++i) {
-        const uint32_t h = src[i];
-        const uint32_t s = (h & 0x8000u) << 16;
-        const uint32_t e = (h >> 10) & 0x1fu;
-        uint32_t m = h & 0x3ffu, bits;
-        if (e == 0) {
-            if (m == 0) bits = s;
-            else {
-                uint32_t ee = 113u;
-                while (!(m & 0x400u)) { m <<= 1; --ee; }   /* subnormal: normalise, exponent falls below 2^-14 */
-                bits = s | (ee << 23) | ((m & 0x3ffu) << 13);
-            }
-        } else if (e == 31u) {
-            bits = s | 0x7f800000u | (m << 13);            /* inf / nan, payload preserved */
-        } else {
-            bits = s | ((e + 112u) << 23) | (m << 13);     /* bias 15 -> 127 */
-        }
-        float f;
-        memcpy(&f, &bits, sizeof f);
-        dst[i] = f;
-    }
-}
-
-#ifdef IN2_KV_X86
-__attribute__((target("avx,f16c")))
-static void in2_kv_half_dec_avx(float *dst, const unsigned short *src, int n)
-{
-    int i = 0;
-    for (; i + 8 <= n; i += 8)
-        _mm256_storeu_ps(dst + i, _mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (const void *) (src + i))));
-    for (; i < n; ++i) dst[i] = _mm_cvtss_f32(_mm_cvtph_ps(_mm_cvtsi32_si128((int) src[i])));
-}
-#endif
-
-static void in2_kv_half_dec(float *dst, const unsigned short *src, int n)
-{
-#ifdef IN2_KV_X86
-    if (in2_kv_have_f16c()) { in2_kv_half_dec_avx(dst, src, n); return; }
-#endif
-    in2_kv_half_dec_scalar(dst, src, n);
-}
-
-static void in2_kv_half_enc_scalar(unsigned short *dst, const float *src, int n)
-{
-    for (int i = 0; i < n; ++i) {
-        /* _Float16 is the language-level round-to-nearest-even conversion; the bits are what F16C stores. */
-        _Float16 h = (_Float16) src[i];
-        memcpy(&dst[i], &h, sizeof dst[i]);
-    }
-}
-
-#ifdef IN2_KV_X86
-__attribute__((target("avx,f16c")))
-static void in2_kv_half_enc_avx(unsigned short *dst, const float *src, int n)
-{
-    const int rn = _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC;
-    int i = 0;
-    for (; i + 8 <= n; i += 8)
-        _mm_storeu_si128((__m128i *) (void *) (dst + i), _mm256_cvtps_ph(_mm256_loadu_ps(src + i), rn));
-    for (; i < n; ++i) {
-        _Float16 h = (_Float16) src[i];
-        memcpy(&dst[i], &h, sizeof dst[i]);
-    }
-}
-#endif
-
-static void in2_kv_half_enc(unsigned short *dst, const float *src, int n)
-{
-#ifdef IN2_KV_X86
-    if (in2_kv_have_f16c()) { in2_kv_half_enc_avx(dst, src, n); return; }
-#endif
-    in2_kv_half_enc_scalar(dst, src, n);
-}
+/* The half codec is its own leaf (src/wubu_inkling2_kv_half.c, proven bit-exact by tools/f16_codec_probe.c):
+ * this file owns the cache LAYOUT, that one owns the bit pattern. */
 
 /* ---- the decoded-row scratch, one per THREAD -------------------------------------------------------------
  * A quantised tier cannot hand out a pointer into its store: the row has to be decoded somewhere. That "somewhere"
@@ -284,7 +194,11 @@ int in2_kv_init_pervisit(in2_kv_t *kv, int n_visit, int dim, int window, const i
             kv->kshad = (float *)calloc(nrows * (size_t)dim, sizeof(float));
             kv->vshad = (float *)calloc(nrows * (size_t)dim, sizeof(float));
         }
-        if (kv->n_pos_max > 0) {   /* per-visit mirror, window-sized: see the header comment */
+        /* The mirror is a per-visit decoded copy: it pays only where many queries read the same key in one visit
+         * (prefill). In single-token decode every (visit,pos) is read about once, so filling it is decode + 4 KB memcpy
+         * with no reader -- measured as f_attn 1.51 s (f32) against 3.74 s (q8) at ctx 1088. IN2_KV_NOMIRROR=1 pins it
+         * off for the A/B. */
+        if (kv->n_pos_max > 0 && !getenv("IN2_KV_NOMIRROR")) {
             const size_t mr = (size_t)kv->n_pos_max * (size_t)dim;
             kv->kmir  = (float *)malloc(mr * sizeof(float));
             kv->vmir  = (float *)malloc(mr * sizeof(float));
@@ -307,7 +221,11 @@ int in2_kv_init_pervisit(in2_kv_t *kv, int n_visit, int dim, int window, const i
         kv->rowq = kvq8_row_bytes(dim);
         kv->kq   = (unsigned char *)calloc(1, elems / (size_t)dim * kv->rowq);
         kv->vq   = (unsigned char *)calloc(1, elems / (size_t)dim * kv->rowq);
-        if (kv->n_pos_max > 0) {   /* per-visit mirror, window-sized: see the header comment */
+        /* The mirror is a per-visit decoded copy: it pays only where many queries read the same key in one visit
+         * (prefill). In single-token decode every (visit,pos) is read about once, so filling it is decode + 4 KB memcpy
+         * with no reader -- measured as f_attn 1.51 s (f32) against 3.74 s (q8) at ctx 1088. IN2_KV_NOMIRROR=1 pins it
+         * off for the A/B. */
+        if (kv->n_pos_max > 0 && !getenv("IN2_KV_NOMIRROR")) {
             const size_t mr = (size_t)kv->n_pos_max * (size_t)dim;
             kv->kmir  = (float *)malloc(mr * sizeof(float));
             kv->vmir  = (float *)malloc(mr * sizeof(float));

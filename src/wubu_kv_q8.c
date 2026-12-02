@@ -16,6 +16,11 @@
 #include <math.h>
 #include <float.h>
 
+#if defined(__x86_64__) && (defined(__GNUC__) || defined(__clang__))
+#include <immintrin.h>
+#define KVQ8_X86 1
+#endif
+
 #define KVQ8_BLOCK 32
 #define KVQ8_BYTES 34
 
@@ -67,14 +72,47 @@ size_t kvq8_quantize_row(const float *x, unsigned char *out, int n)
     return (size_t) (n / KVQ8_BLOCK) * KVQ8_BYTES;
 }
 
-/* Dequantise back into a caller-supplied f32 row (the cache will keep one scratch row per array). */
-void kvq8_dequantize_row(const unsigned char *in, float *x, int n)
+/* Dequantise back into a caller-supplied f32 row (the cache gives every thread one scratch row).
+
+ * This runs once per (visit, position) per token on the attention path -- ~626k calls at a 1088-token decode -- so it is
+ * a real hot loop, not a helper. The scalar form below measures 3.7 s of f_attn against f32's 1.5 s at that context; the
+ * AVX2 form converts 16 int8 per instruction pair and is the reason the tier is usable at depth. Scalar stays as the
+ * reference the vector path must equal (tools/kv_selftest.c compares them by round-tripping the same row). */
+void kvq8_dequantize_row_ref(const unsigned char *in, float *x, int n)
 {
     for (int i = 0; i < n; i += KVQ8_BLOCK) {
         const kvq8_blk *b = (const kvq8_blk *) (in + (size_t) (i / KVQ8_BLOCK) * KVQ8_BYTES);
         const float d = f16_to_f32(b->d);
         for (int j = 0; j < KVQ8_BLOCK; ++j) x[i + j] = d * (float) b->qs[j];
     }
+}
+
+#ifdef KVQ8_X86
+__attribute__((target("avx2")))
+static void kvq8_dequantize_row_avx2(const unsigned char *in, float *x, int n)
+{
+    for (int i = 0; i < n; i += KVQ8_BLOCK) {
+        const kvq8_blk *b = (const kvq8_blk *) (in + (size_t) (i / KVQ8_BLOCK) * KVQ8_BYTES);
+        const __m256 d = _mm256_set1_ps(f16_to_f32(b->d));
+        for (int j = 0; j < KVQ8_BLOCK; j += 16) {
+            const __m128i q = _mm_loadu_si128((const __m128i *) (const void *) (b->qs + j));
+            const __m256 lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q));
+            const __m256 hi = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(q, 8)));
+            _mm256_storeu_ps(x + i + j, _mm256_mul_ps(lo, d));
+            _mm256_storeu_ps(x + i + j + 8, _mm256_mul_ps(hi, d));
+        }
+    }
+}
+#endif
+
+void kvq8_dequantize_row(const unsigned char *in, float *x, int n)
+{
+#ifdef KVQ8_X86
+    static int avx2 = -1;
+    if (avx2 < 0) avx2 = __builtin_cpu_supports("avx2") ? 1 : 0;
+    if (avx2) { kvq8_dequantize_row_avx2(in, x, n); return; }
+#endif
+    kvq8_dequantize_row_ref(in, x, n);
 }
 
 size_t kvq8_row_bytes(int n) { return (size_t) (n / KVQ8_BLOCK) * KVQ8_BYTES; }

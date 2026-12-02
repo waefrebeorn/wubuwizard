@@ -2139,3 +2139,43 @@ summation order (the earlier note recorded 3.8e-6), so treat it as an open defec
 TurboQuant tier (or in how the mirror serves it), not fallout from the thread-local row -- recorded here so the next
 session starts from the fact rather than re-deriving it.
 
+
+
+## q8 attention cost is per-access, not per-byte: the AVX2 dequant only bought 12% (2026-12-02)
+
+Vectorising `kvq8_dequantize_row` (AVX2: 16 int8 -> float per instruction pair, scalar kept as the reference and
+compared BIT-FOR-BIT by `tools/kvq8_codec_probe.c`: `bits differ=0 values differ=0` over 64 rows x 1024) moved the
+attention phase at a 1088-token context, one decode token, two interleaved runs each:
+
+    f32               f_attn 1.510 / 1.509 s     WALL 72.64 / 72.53 s
+    q8, scalar deq    f_attn 3.723 / 3.724 s     WALL 87.44 / 90.49 s
+    q8, AVX2 deq      f_attn 3.282 / 3.273 s     WALL 85.15 / 85.30 s
+
+So the dequantiser is only ~12% of the q8 attention penalty: the tier still costs 2.2x f32 in that phase, and the
+remaining 1.77 s is spent per ACCESS, not per element. The accessor decodes a whole 1024-float row and the caller then
+uses one 128-float head slice of it; at ~7M accesses per token that is 8x more work than the arithmetic requires. The
+next change is a head-slice accessor (`in2_kv_k_head(kv, visit, pos, off, len)`), which deletes 7/8 of the decode work
+without touching a call site's arithmetic — and it is the same shape `in2_attn_dot` already consumes.
+
+**Retraction:** the earlier note in this session that q8's prefill penalty was "+45%" (112.06 s against 77.05 s) was
+machine state, not code. The same binary re-measured 85-90 s against 72.5 s once the box cooled (fan 6233 rpm, package
+73 C during the hot window), i.e. the prefill penalty is **17.6%**, and f16's own +0.6% was measured inside a different
+batch. Quote these only as interleaved pairs from one batch; a cross-batch percentage here is a thermal reading.
+
+## Acceptance of a pass-1 drafter, and why it still loses (2026-12-02)
+
+`tools/acceptor.sh` (new) compares argmax per position between an arm and the full model using `in2_logits`'s
+per-position top-k. Pass 1 (`IN2_SINGLE_PASS=1`) against the full loop on a repeating prompt, 17 positions:
+
+    ACCEPT 13/17 = 0.765   runs=5  mean_run=2.60  longest=4
+
+That is in the band the looped-model papers report (WaveFront 0.78-0.97 task-level) and the model is a looped 12-layer
+core repeated `n_loops` times, so the architecture transfers -- but acceptance is not speedup on this box:
+
+    speedup = (1 + sum_{i=1..k} p^i) / (k * draft + (k+1) * verify)
+
+with p = 0.765, draft = 1/n_loops = 1/3 of a token for pass 1, and verify = 1/1.36 token-times at B=4 from the batch
+table earlier in this file: k=1 -> 0.98x, k=2 -> 0.82x, k=4 -> 0.63x. **Pass-1 drafting loses at every chain length
+here**, because verification is not bandwidth-free on this engine (unpack-bound, 10.5 GB/s against a 64 GB/s wall). A
+near-free drafter (n-gram / prompt lookup) makes the same formula read 1.20x at k=1, which is where a drafter should
+come from if this is pursued. Full reasoning and the paper cluster: `docs/RESEARCH-INTAKE.md`.
