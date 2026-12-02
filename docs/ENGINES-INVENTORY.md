@@ -998,3 +998,36 @@ result.
 Still open, and now clearly scoped: the lane-3 call site must (a) route all `nt` tokens before the expert work, (b) plan by expert,
 (c) issue one nt call per non-empty bucket, (d) scatter into the existing accumulate. Everything downstream of that call site --
 kernel, quantisation, bookkeeping -- is measured and tested.
+
+## RETRACTED: expert-major batching is already here, and it is already measured SLOWER (2026-12-02)
+
+The two sections above proposed, designed, and built batching bookkeeping for a mechanism that **already exists in this tree**, was
+**already measured**, and **loses**:
+
+    in2_moe_batch()  at :4922, called from :5178 gated to n_tok >= 64
+    measured at B=4, 8, 16, 32:  47-50 ms/token bucketed  vs  28-30 per-token   = 0.60-0.66x
+    (the gate comment says so, and IN2_MOE_1T forces it off)
+
+And the reason recorded there is the one my design ignored: **8 picks over 256 experts is near-uniform**, so a batch of 32 still lands
+about one token per expert and no slab is shared. My claim that "at B=16 with 8 slots, average count[k] is ~16" confused sharing a
+**slot** with sharing an **expert** -- tokens pick different experts in the same slot, which is exactly the error I corrected one step
+ago when I changed the bucketing key, without following it to its conclusion. If tokens share an expert ~0.5 times each at B=16,
+there is nothing to amortise and the bucket machinery is pure overhead. Which is what the measurement says.
+
+**Deleted:** `src/wubu_moe_batch.c`, `include/wubu_moe_batch.h`, `tools/moe_batch_test.c` -- a second copy of logic that exists, which
+is the one thing this tree does not need (law 3: one owner per concern; if a function exists, CALL it). The module and its 200-trial
+test were correct and tested; they were also redundant, and correct-but-redundant is still a second copy.
+
+**What this means for the prefill gap, stated honestly:** the 46x is not waiting on better MoE batching. At 256 experts with 8 picks per
+token the expert work does not amortise across tokens at any batch size this engine can run -- llama.cpp is subject to the same
+constraint and answers it with heuristics (`GGML_IQP_MIN_BATCH_ID=8`) rather than with bucketing. The remaining candidates, in the order
+the numbers point:
+
+1. **Dense/attention batching** (q8_0 path), which does amortise -- every token shares every dense weight, unlike experts.
+2. **Fewer bytes per expert read**, i.e. keeping the hot experts resident, which the upstream PR measured at +31 % without any batching.
+3. Accept that prefill on this architecture is bounded by expert sparsity and stop chasing the reference's 684 t/s, which was measured
+   with `--n-cpu-moe` placing most experts on the CPU anyway.
+
+The lesson worth keeping, and it is the same one twice in one session: **search the tree before designing; the measurement may already
+be in it.** I spent a stretch designing around `in2_moe_batch` without grepping for it, and the gate comment at :5178 already contained
+the answer.
