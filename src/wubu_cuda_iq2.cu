@@ -27,8 +27,11 @@
 
 #include "wubu_iq2_tables.h"
 
-__constant__ unsigned long long c_grid[256];
-__constant__ unsigned char c_ksigns[128];
+/* __device__, NOT __constant__: every lane indexes these with a DIFFERENT value (its own grid code and sign mask), and
+ * constant memory serialises divergent accesses into one transaction per distinct address -- 32x here. As __device__
+ * globals they live in L1, which handles divergent reads natively. Same storage, same copy-in, different memory space. */
+__device__ unsigned long long c_grid[256];
+__device__ unsigned char c_ksigns[128];
 
 /* ---- residency: raw quantised bytes, keyed by tensor identity ------------------------------------------------- */
 #define IQ2_SLOTS 512

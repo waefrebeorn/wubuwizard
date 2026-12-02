@@ -662,3 +662,27 @@ thrown at it.
 
 That is the next real piece of work, and unlike the last three it is not a hypothesis about which path is right -- it is a measured
 25x gap between 10 GB/s and 250 GB/s, inside one function.
+
+## __device__ tables: 20 % off the GEMV; and the group path's real cost is on the master thread (2026-12-02)
+
+Two changes measured today, one of them a keeper:
+
+1. `c_grid` / `c_ksigns` moved from `__constant__` to `__device__`. Every lane indexes them with a *different* value (its own grid
+   code and sign mask), and constant memory serialises divergent reads. Steady cost fell from **26.3-26.9 ms/token to 20.3-23.2
+   ms/token** -- ~20 %, same tables, same arithmetic, no numerical change. Keeper.
+
+2. The group path is still a net loss, and the parts finally say why:
+
+       default  region=0.329  gu=1.544  act=0.097  dn=0.747
+       group    region=0.732  gu=0.935  act=0.149  dn=0.755
+
+   `gu` fell as it should -- the card took the work. But **`region` (the wall clock of the parallel region) more than doubled**,
+   from 0.329 to 0.732 s, which is +50 ms per token of serialisation that does not appear in the group call's own timing
+   (20-23 ms/token). So the cost is not the card: it is work added to the **master thread inside the critical path** -- the per-layer
+   `q8_K` quantise+dequant of the activation, and the `gk[i] = gy[...]*gsc` copy of 8 x 2304 floats per layer. Both sit between the
+   group launch and the parallel-for, so neither overlaps with anything.
+
+That is a much narrower and more actionable statement than "the GPU is slow": the card does its job in 20 ms/token and the host wastes
+50 ms/token around it. Next: hoist the quantisation out of the per-layer path (quantise once per token per layer input is required,
+but the dequant can be folded into the kernel as a q8_K-input variant, removing the 2304-element round-trip entirely), and fuse the
+`gsc` scale into `in2_expert_act` so the copy disappears.
