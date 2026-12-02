@@ -5276,6 +5276,64 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                      * card's answer differs by, on the real weights, in this lane -- parity is the blocker, not speed. */
                     in2_moe_gpu_probe(ctx, &L->gate_up, (int64_t) e * 2 * DFF * d, x + (size_t) t * d, 1, 2 * DFF, d, gk,
                                       il, e, L->gate_up.info ? L->gate_up.info->ggml_type : -1);
+                    if (k == 0 && getenv("IN2_GRP_PARITY") && atoi(getenv("IN2_GRP_PARITY")) >= 2) {
+                        /* Is the 1.3 % the card's arithmetic or the HOST's activation quantisation? The host path dots against
+                         * q8_K blocks (8-bit), the card dots against the raw f32 activation. Round the f32 activation through
+                         * q8_K here, hand that to the card, and see which one moves: if the card then matches the host, the
+                         * card was never the inaccurate side. */
+                        const int nbk = d / 256;
+                        block_q8_K *qb = (block_q8_K *) malloc(sizeof(block_q8_K) * (size_t) nbk);
+                        float *xd = (float *) malloc(sizeof(float) * (size_t) d);
+                        float *yg = (float *) malloc(sizeof(float) * (size_t) (2 * DFF));
+                        if (qb && xd && yg) {
+                            quantize_row_q8_K(x + (size_t) t * d, qb, d);
+                            for (int b = 0; b < nbk; ++b)
+                                for (int i = 0; i < 256; ++i) xd[b * 256 + i] = (float) qb[b].qs[i] * qb[b].d;
+                            const int64_t rb_gu = gguf_raw_size(16, d);
+                            const unsigned char *bgu = wubu_inkling2_map_ptr(ctx, &L->gate_up);
+                            if (rb_gu > 0 && bgu && wubu_cuda_resident_iq2_matvec) {
+                                const unsigned char *wg = bgu + (int64_t) e * (int64_t) (2 * DFF) * rb_gu;
+                                const long long idg = 0x7000 + (long long) ((uintptr_t) &L->gate_up & 0xffff) * 256 + e;
+                                if (wubu_cuda_resident_iq2_matvec(idg, wg, (unsigned long long) ((int64_t) (2 * DFF) * rb_gu),
+                                                                 xd, d, yg, 2 * DFF) == 0) {
+                                    double mxr = 0, sc2 = 0, mxr2 = 0;
+                                    for (int i = 0; i < 2 * DFF; ++i) {
+                                        double a = (double) gk[i] - (double) yg[i]; if (a < 0) a = -a;
+                                        if (a > mxr) mxr = a;
+                                        double r2 = (double) yg[i]; if (r2 < 0) r2 = -r2; if (r2 > sc2) sc2 = r2;
+                                    }
+                                    (void) mxr2;
+                                    fprintf(stderr, "GRPDQ f32-x-card vs q8K-x-card: max|d|=%.3e rel=%.3e\n", mxr, sc2 > 0 ? mxr / sc2 : 0.0);
+                                    /* THE decisive comparison: dequantise the weight row on the host to f32 and dot it with the
+                                     * same f32 activation. This is the "true" value with no quantisation on either side, so it
+                                     * says whether the card or the host is the approximate one. */
+                                    {
+                                        /* declared in the engine header */
+                                        float *wf = (float *) malloc(sizeof(float) * (size_t) d);
+                                        double eg = 0, eh = 0, sc3 = 0;
+                                        if (wf) {
+                                            for (int i = 0; i < 32; ++i) {
+                                                dequantize_iq2_xxs_row(wg + (size_t) i * (size_t) rb_gu, wf, d);
+                                                double dot = 0;
+                                                for (int j = 0; j < d; ++j) dot += (double) wf[j] * (double) x[(size_t) t * d + j];
+                                                double dg = (double) yg[i] - dot; if (dg < 0) dg = -dg;
+                                                double dh = (double) gk[i] - dot; if (dh < 0) dh = -dh;
+                                                if (dg > eg) eg = dg;
+                                                if (dh > eh) eh = dh;
+                                                double rr = dot < 0 ? -dot : dot; if (rr > sc3) sc3 = rr;
+                                                if (i < 4) fprintf(stderr, "GRDROW %d f32ref=%.6e card=%.6e ratio=%.6f host=%.6e\n",
+                                                                   i, dot, (double) yg[i], dot != 0 ? (double) yg[i] / dot : 0.0, (double) gk[i]);
+                                            }
+                                            fprintf(stderr, "GRDTRUE card-vs-f32ref rel=%.3e   host(q8K)-vs-f32ref rel=%.3e\n",
+                                                    sc3 > 0 ? eg / sc3 : 0.0, sc3 > 0 ? eh / sc3 : 0.0);
+                                            free(wf);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        free(qb); free(xd); free(yg);
+                    }
                     if (k == 0 && getenv("IN2_GRP_PARITY")) {
                         /* The card's own answer against the host's, on the real weights, element by element. This is the parity
                          * question that decides whether the group path can ever be enabled -- and it says nothing about speed. */

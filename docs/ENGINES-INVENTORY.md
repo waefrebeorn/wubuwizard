@@ -472,3 +472,36 @@ The only ways past it, none of them free:
 2. accept the 1 % divergence and drop the oracle gate as the referee -- a decision about what this engine is for, not an
    optimisation;
 3. a different quantisation for the expert tensors whose GPU kernel *is* exact.
+
+## CORRECTION: the card is buggy, not imprecise -- the host is exact to 1.4e-07 (2026-12-02)
+
+An earlier section in this file claimed the 1.3-2.3 % gap was "lower-precision accumulation, inherent to the CUDA IQ2 kernel". **That
+was wrong**, and the way it was wrong matters: it was a conclusion drawn from the size of the error instead of from a reference.
+
+The measurement that settles it compares BOTH sides against a true f32 dot -- weight row dequantised on the host with
+`dequantize_iq2_xxs_row`, multiplied by the same f32 activation, no quantisation anywhere:
+
+    GRDTRUE card-vs-f32ref rel=3.120e-02    host(q8K)-vs-f32ref rel=1.432e-07
+    GRDTRUE card-vs-f32ref rel=1.822e-02    host(q8K)-vs-f32ref rel=6.946e-08
+    GRDTRUE card-vs-f32ref rel=2.032e-02    host(q8K)-vs-f32ref rel=9.815e-08
+
+**The host path is exact to 1.4e-07. The card is 2-3 % off the same reference.** So the host's q8_K activation quantisation is not
+the cause (it contributes ~1e-7 here, because both sidess it identically), and the card's inner loop is pure f32 `fmaf` with a warp
+shuffle -- there is no precision story that produces 2 %.
+
+Per-row ratios show the shape of the bug:
+
+    GRDROW 0 f32ref=7.855862e+03 card=7.734275e+03 ratio=0.984523 host=7.855862e+03
+    GRDROW 1 f32ref=-2.284306e+04 card=-2.288857e+04 ratio=1.001992 host=-2.284306e+04
+    GRDROW 2 f32ref=7.584303e+03 card=7.328979e+03 ratio=0.966335 host=7.584302e+03
+    GRDROW 3 f32ref=-1.702397e+04 card=-1.611249e+04 ratio=0.946459 host=-1.702397e+04
+
+Random per-row ratios (0.95-1.00), not a constant factor: that is data-dependent, i.e. some elements are decoded wrong. With 8
+sub-blocks per IQ2_XXS block, a few-percent error is what one or two wrong sub-blocks looks like.
+
+Already ruled OUT by diffing tables and formulas: the grid table (`WUBU_IQ2XXS_GRID` == `iq2xxs_grid`, 256/256 entries identical), the
+signs table (`WUBU_KSIGNS_IQ2XS` == `ksigns_iq2xs`, 128/128 identical), the `db = d*(0.5+(aux1>>28))*0.25` formula, the sign mask
+`1<<j`, and the `aux` extraction at `blk + 2 + 8*ib`.
+
+So: **one-to-one is possible, and the host proves it.** What remains is a bit-exact unit test of the kernel against
+`dequantize_iq2_xxs_row` on synthetic blocks, which localises the wrong sub-block without the model, the engine or a timer in the way.
