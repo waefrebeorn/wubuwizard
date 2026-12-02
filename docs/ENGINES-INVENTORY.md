@@ -295,3 +295,20 @@ Two defects found while measuring, both fixed:
 The engine still calls these entries one token at a time. Wiring `in2_rows_q8_nt()` (which exists and is unused) to this path, with
 `nt >= 2`, is the change that turns 0.033 ms/token into 0.021 -- and, more importantly, stops the CPU from waiting on a GEMV it
 could have handed to the card as part of a batch.
+
+## MMQ vs cuBLAS: neutral on this model (closed 2026-12-02)
+
+The last untested lever, built (`GGML_CUDA_FORCE_MMQ=ON`, PTX compute_86, `-j3` after the -j6 build hit 90 C) and measured on the
+same placements as the cuBLAS build:
+
+    pp1024, ncmoe  7, ub 512:   MMQ 683.56   cuBLAS 684.37
+    pp1024, ncmoe 16, ub 512:   MMQ 568.97   cuBLAS 573.90
+    tg16,   ncmoe  4, pp 64:    MMQ  43.74   cuBLAS  44.08
+
+Every difference is inside the error bars. **Kernel choice is not the prefill limit** -- the 684 t/s ceiling is placement and
+bytes-per-token, and neither MMQ nor cuBLAS moves it. That closes the tuning list: of the levers the guides list (fit in VRAM,
+FlashAttention, quantized KV, MMQ, threads, ub, ncmoe), two are unavailable for `inkling2_loop` (FA, q8 KV), two are neutral here
+(MMQ, threads), and the winners were ub and ncmoe.
+
+Reaching 1000 t/s prefill on this box therefore requires either more VRAM (so fewer expert layers stream from system RAM) or fewer
+bytes per token -- not a different kernel.
