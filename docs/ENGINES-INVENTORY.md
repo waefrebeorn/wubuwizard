@@ -215,3 +215,26 @@ change, not a new math library.
 
 Concrete target for the engine: with the device owning the step, decode is bounded by which experts live where, and prefill by
 how many tokens one weight read serves. 614 t/s prefill on this card proves the hardware is not the obstacle.
+
+## Prefill ceiling found: 684 t/s at ncmoe 7 / ub 512 (2026-12-02)
+
+The `-ub` sweep, which the earlier table lacked, is what moves prefill:
+
+    pp1024, -t 8, ub 512      ncmoe 16  573.90
+                              ncmoe 12  641.82   (pp512)
+                              ncmoe 10  641.82
+                              ncmoe  8  672.23
+                              ncmoe  7  684.37   <- best
+                              ncmoe  6  CUDA error (VRAM)
+    pp1024, -t 8, ub 256      ncmoe 10  471.54
+                              ncmoe  5  560.57
+                              ncmoe  4  CUDA error
+    pp2048, ncmoe 7, ub 512             660.12
+    pp1024, ncmoe 7, t 12               680.27
+
+So: **684.37 t/s prefill** on this card, 46x our engine's 14.8. `ub 512` is worth ~90 t/s over `ub 256` at the same placement, and the
+VRAM wall sits precisely between ncmoe 7 (fits) and 6 (CUDA error) when ub is 512. Longer prompts do not help (pp2048 = 660), and
+thread count is flat (t 8/12 give 684/680), so the remaining limit is the card reading weights for 7 CPU-resident expert layers.
+
+Short-context decode stays 44.08 t/s at ncmoe 4 -- note the **two optima are different configurations**: decode wants maximum
+VRAM residency and a tiny batch, prefill wants ub 512 and therefore two more layers on the CPU.
