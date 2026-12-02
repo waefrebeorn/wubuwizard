@@ -23,6 +23,7 @@ static const int B_IQ2S = 82, B_Q8K = 292;
 int  wubu_vec_dot_iq2_s_q8_k_scalar(int n, float *s, const void *w, const void *q8);
 const uint64_t *wubu_iq2s_grid_ptr(void);
 void wubu_vec_dot_iq2_s_q8_k_dpbusd_nt(int n, float *out, int nt, const void *w, const void *const *q8p);
+void wubu_matvec_iq2_s_q8k_dpbusd(float *y, int n_out, int64_t rb, const void *w, int nt, const void *const *q8p, int d);
 int  wubu_vec_dot_iq2_s_q8_k_nt(int n, float *out, int nt, const void *w, const void *const *q8p);
 
 /* gguf_reader.c owns the production conversion but drags the whole reader's dequant table into the link, so the
@@ -174,6 +175,24 @@ int main(int argc, char **argv)
     printf("  nt kernel  : %.3f s  %.2f GMAC/s\n", tb, macs / tb / 1e9);
     printf("  speedup    : %.2fx\n", ta / tb);
     printf("  bit-exact  : %s (worst |d| = %.9g, %d of %d differ)\n", bad == 0 ? "YES" : "NO", worst, bad, nt);
+
+    /* (e) matvec: the whole expert slab in ONE call (row sweep inside), vs n_out row calls */
+    float *ymv = malloc(sizeof(float) * (size_t) n_out * (size_t) nt);
+    t0 = now();
+    for (int it = 0; it < iters; ++it)
+        wubu_matvec_iq2_s_q8k_dpbusd(ymv, n_out, NB * 82, W, nt, ap, NB * QK_K);
+    double te = now() - t0;
+    int bade = 0; float worste = 0.0f;
+    float refbuf[256];
+    for (int r = 0; r < n_out; ++r) {
+        wubu_vec_dot_iq2_s_q8_k_dpbusd_nt(NB * QK_K, refbuf, nt, W + (size_t) r * NB * 82, ap);
+        for (int t = 0; t < nt; ++t) {
+            float d = ymv[(size_t) r * nt + t] - refbuf[t]; if (d < 0) d = -d;
+            if (d > worste) worste = d; if (d != 0.0f) bade++;
+        }
+    }
+    printf("  matvec     : %.3f s  %.2f GMAC/s  speedup %.2fx vs per-row dpbusd\n", te, macs / te / 1e9, tc / te);
+    printf("  matvec exact: %s (worst |d| = %.9g, %d of %d differ)\n", bade == 0 ? "YES" : "NO", worste, bade, n_out * nt);
 
     /* (d) tiled: one weight decode per group, nt tokens folded through it */
     float *et = malloc(sizeof(float) * (size_t) nt);

@@ -67,10 +67,8 @@ const uint64_t *wubu_iq2s_grid_ptr(void) { return iq2s_grid; }
 /* Tiled: the weight side (grid loads + sign mask) is decoded once per (block, group) and then nt tokens are folded
  * through the same registers. This is the structure upstream's panel actually has; the per-token version above
  * decodes W again for every token, which is where its remaining cost sits. */
-void wubu_vec_dot_iq2_s_q8_k_dpbusd_nt(int n, float *out, int nt, const void *w, const void *const *q8p)
+static inline void dpbusd_row_iq2s(float *out, const void *w, const void *const *q8p, int nt, int nb)
 {
-    in2_sign_pm1_init();
-    const int nb = n / QK_K;
     for (int t = 0; t < nt; ++t) out[t] = 0.0f;
     const unsigned char *x = (const unsigned char *) w;
     for (int i = 0; i < nb; ++i) {
@@ -106,6 +104,25 @@ void wubu_vec_dot_iq2_s_q8_k_dpbusd_nt(int n, float *out, int nt, const void *w,
     for (int t = 0; t < nt; ++t) out[t] *= 0.125f;
 }
 
+
+void wubu_vec_dot_iq2_s_q8_k_dpbusd_nt(int n, float *out, int nt, const void *w, const void *const *q8p)
+{
+    in2_sign_pm1_init();
+    dpbusd_row_iq2s(out, w, q8p, nt, n / QK_K);
+}
+
+/* Matvec shape: the engine needs n_out rows x nt tokens per expert, 65k such products per layer. Calling the row
+ * kernel once per row would re-enter a function 65k times a layer -- the same call-count pathology as the per-token
+ * path -- so the row sweep lives in here and the arithmetic body is shared with the vec-dot above. Output is
+ * row-major: y[r * nt + t]. */
+void wubu_matvec_iq2_s_q8k_dpbusd(float *y, int n_out, int64_t rb, const void *w, int nt, const void *const *q8p, int d)
+{
+    in2_sign_pm1_init();
+    const int nb = d / QK_K;
+    const unsigned char *wp = (const unsigned char *) w;
+    for (int r = 0; r < n_out; ++r)
+        dpbusd_row_iq2s(y + (size_t) r * (size_t) nt, wp + (size_t) r * (size_t) rb, q8p, nt, nb);
+}
 
 int wubu_vec_dot_iq2_s_q8_k_scalar(int n, float *s, const void *w, const void *q8)
 {

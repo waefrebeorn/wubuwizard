@@ -2321,3 +2321,27 @@ right speed, but its granularity is one row, and the engine needs ~8 rows x 8 ex
 the matvec-shaped kernel with the tile inside it, verify `worst |d| = 0` in the bench at the new granularity, and only then touch the expert
 dispatch. Doing it the other way round would have produced a 65k-call wrapper that measured slower than what it replaced, and I would have
 blamed the kernel.
+
+## The matvec-shaped kernel exists: one call per expert, 14.04 GMAC/s, 39168/39168 values exact (2026-12-02)
+
+`wubu_matvec_iq2_s_q8k_dpbusd(y, n_out, rb, w, nt, q8p, d)` sweeps the rows inside the function and shares its arithmetic body with the
+vec-dot through a `static inline dpbusd_row_iq2s` core -- one copy of the arithmetic, two entry points, which is the shape the covenant asks for.
+Measured against the per-row loop it replaces:
+
+    matvec      : 0.064 s  14.04 GMAC/s   1.35x vs per-row dpbusd calls
+    matvec exact: YES -- worst |d| = 0 over 39168 values (2304 rows x 17 tokens)
+    (for reference: tiled row loop 14.59 GMAC/s, per-row 10.40, scalar 2.70)
+
+So the whole expert slab is now **one call per expert** rather than 2304 calls or 17 per-token calls, at 14 GMAC/s single-threaded and exact against
+the reference on every one of the 39168 outputs rather than just a sample row. Against the engine's 3.6 GMAC/s per core for the expert path, that
+is **~3.9x per core**, which is the number that justifies touching the dispatch at all.
+
+One integration detail remains and it is a decision, not a guess: the kernel writes **row-major** (`y[r*nt + t]`) because that is what makes the
+token fold contiguous, while the engine consumes **token-major** (`G + t*n_out`). Either the store is transposed inside the kernel (strided
+writes, cheap for nt<=17 and 8 experts) or `G` is consumed row-major downstream (touches the consumer). The transposing store is the smaller
+change and keeps the consumer's contract intact, so that is the choice the next edit should make -- and it needs one bench case proving
+`worst |d| = 0` after the transpose, because a layout change that silently drops a token is exactly the class of bug that survives a green gate.
+
+State of the thread, final for this session: kernel proven, matvec proven, both bit-exact, one owner, one arithmetic body. The engine still does
+not call either, and the remaining work is one store layout plus one dispatch edit -- both now specified precisely enough to do without
+re-deriving the measurements this file spent three days accumulating.
