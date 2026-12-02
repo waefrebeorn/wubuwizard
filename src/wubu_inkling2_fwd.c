@@ -1947,6 +1947,7 @@ static void in2_gemv_rows(int nt, int n_in, int n_out, int64_t rb,
  * of them at once. */
 static _Thread_local unsigned char *mv_buf;
 static _Thread_local size_t mv_cap, mv_used;
+static int mv_warned;   /* one shout per process if the per-call reset stops rewinding */
 
 static void *mv_alloc(size_t n)
 {
@@ -1960,6 +1961,15 @@ static void *mv_alloc(size_t n)
     }
     void *q = mv_buf + mv_used;
     mv_used += n;
+    /* Liveness check, because "gates green" does not mean "the arena resets". The first version of this reset landed
+     * inside a debug block, so mv_used never rewound: arithmetic stayed bit-exact (15/15 twice) while VmPeak went
+     * 303 GB -> 552 GB at 1088 tokens. A single call here needs a few MB; half a gigabyte means the reset is missing
+     * or a caller is looping, and it must say so out loud instead of silently eating the address space. */
+    if (mv_used > ((size_t) 512 << 20) && !mv_warned) {
+        mv_warned = 1;
+        fprintf(stderr, "ARENA WARN: mv_used=%zu MB in one call -- per-call reset is not rewinding\n",
+                (size_t) (mv_used >> 20));
+    }
     return q;
 }
 
@@ -1970,6 +1980,7 @@ static void mv_release(void *q) { (void) q; }
 int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
                      const float *x, int n_out, int n_in, float *y)
 {
+    mv_used = 0;   /* per-call bump: everything allocated below dies with this call */
     IN2_PH_SCOPE(_ph, 2);
     /* IQ1_S (type 19) -- THE EXPERT GATE_UP. ggml's enum puts IQ1_S at 19 (IQ2_S is 22; this tree's own gguf_reader.h
      * agrees), and this dispatcher had no branch for it, so the largest kernel in the forward dequantised every row to
@@ -2002,7 +2013,6 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
     if (getenv("IN2_TYSEEN") && t && t->info) {
         static int seen[256];
         int ty = (int)t->info->ggml_type;
-    mv_used = 0;   /* per-call bump: everything allocated below dies with this call */
         if (ty >= 0 && ty < 256 && !seen[ty]) {
             seen[ty] = 1;
             fprintf(stderr, "TYSEEN %s ty=%d n_in=%lld n_out=%lld\n", "in2_matvec_quant_impl",

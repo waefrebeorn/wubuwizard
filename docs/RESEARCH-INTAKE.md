@@ -165,3 +165,23 @@ control is a claim.
   launches per token before optimising a kernel. This engine already found one instance of the effect
   (`in2_moe_gpu_group` exists because per-expert launches measured 27% slower than one group launch), so the useful
   next step on the GPU lane is a launch census, not another GEMV micro-optimisation.
+
+## 2026-12-02 - Phrase-Based Attentions (1810.03444, ICLR19 reject): the span-level ancestor
+
+Link: https://x.com/xuanphinguyen/status/2128044673726038287 -> arXiv 1810.03444, "Phrase-Based Attentions" (Nguyen &
+Joty, Sep 2018, submitted to the same ICLR as the Universal Transformer it is a sibling of).
+
+Claims: attention over n-grams as entities rather than tokens, motivated by phrase-based SMT's phrasal alignments;
++1.3 BLEU en-de and +0.5 de-en on WMT'14 with WMT'16 training.
+
+Why it is in the ledger: it places the batch of 2026 KV work (TALA, LoopCache, Closing the Loop) in a lineage. The
+Universal Transformer is the ancestor of this engine's repeated 12-layer core; today's loop papers are its descendants
+fighting the per-loop KV cost; this is the same era's other idea, that the *unit* of attention can be a span instead of a
+token. That is precisely what a span-level KV cache is -- fewer, larger keys for the same text -- and it is the one
+compression axis this tree has not touched, because every tier here (f32/q8/f16/tq) compresses a token's row and none of
+them merges rows.
+
+Does not transfer as-is: the phrase encoder is learned, so it cannot be retrofitted into a fixed GGUF. The
+training-free relatives (token merging / span-averaged KV / H2O-style eviction) are the testable form, and the honest
+order is: fix what the leak and tiers bought first (measured, above), then measure span-averaged KV against the same 15/15
+gate before claiming anything. Recorded as a direction, not a plan.
