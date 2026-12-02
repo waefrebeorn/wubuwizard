@@ -517,6 +517,104 @@ extern "C" int wubu_cuda_resident_iq2_group_q8k(int n, const long long *idents,
     return 0;
 }
 
+/* ---- IQ2 multi-TOKEN GEMV: decode each weight block ONCE for nt activations --------------------------------
+ * This is the prefill shape. The CPU path decodes a block of weights per (row, token) pair, so a batch of 16 does 16
+ * decodes of the same bytes -- measured as the 3.1x prefill stall. Here a warp owns a row, decodes the block into
+ * registers once, and folds nt activations against it before moving on. Arithmetic per (row, token) is identical;
+ * the bytes are read once instead of nt times.
+ */
+#define IQ2_NT_MAX 16
+
+__global__ void iq2_q8k_nt_kernel(const unsigned char *__restrict__ W, const unsigned char *__restrict__ q8,
+                                  float *__restrict__ y, int nb_k, int N, int stride, int bstride, int nt)
+{
+    const int warp = threadIdx.x >> 5;
+    const int row = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (row >= N) return;
+    const int lane = threadIdx.x & 31;
+    const int ib = lane >> 2, l = lane & 3;
+    const unsigned char *w = W + (size_t)row * (size_t)stride;
+    float acc[IQ2_NT_MAX];
+    for (int t = 0; t < nt; ++t) acc[t] = 0.0f;
+    for (int b = 0; b < nb_k; ++b) {
+        const unsigned char *blk = w + (size_t)b * (size_t)bstride;
+        const float d = iq2_h2f((unsigned short)(blk[0] | (blk[1] << 8)));
+        unsigned long long aux;
+        memcpy(&aux, blk + 2 + 8 * ib, 8);
+        const unsigned int aux1 = (unsigned int)(aux >> 32);
+        const float db = d * (0.5f + (float)(aux1 >> 28)) * 0.25f;
+        const unsigned long long g = c_grid[(unsigned char)((aux >> (8 * l)) & 0xff)];
+        const unsigned char signs = c_ksigns[(aux1 >> (7 * l)) & 127];
+        int wv[8];
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            int v = (int)((g >> (8 * j)) & 0xff);
+            if (signs & (1u << j)) v = -v;
+            wv[j] = v;
+        }
+        for (int t = 0; t < nt; ++t) {
+            const unsigned char *qb8 = q8 + ((size_t)t * (size_t)nb_k + (size_t)b) * 292u;
+            const float d8 = *(const float *)qb8;
+            const signed char *q = (const signed char *)(qb8 + 4u) + ib * 32 + l * 8;
+            int dot = 0;
+            #pragma unroll
+            for (int j = 0; j < 8; ++j) dot += wv[j] * (int)q[j];
+            acc[t] = fmaf(db * d8, (float)dot, acc[t]);
+        }
+    }
+    for (int t = 0; t < nt; ++t) {
+        float v = acc[t];
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+        if (lane == 0) y[(size_t)t * (size_t)N + row] = v;
+    }
+}
+
+extern "C" int wubu_cuda_resident_iq2_q8k_nt(long long ident, const void *w, unsigned long long wbytes,
+                                             const void *q8k_blocks, int nt, int K, float *y, int n_out)
+{
+    if (!w || !q8k_blocks || !y || nt <= 0 || nt > IQ2_NT_MAX || K <= 0 || n_out <= 0 || (K % QK_K)) return -2;
+    const int nb_k = K / QK_K;
+    const size_t rb = (size_t)nb_k * IQ2_XXS_BLOCK_SIZE;
+    if (wbytes != (unsigned long long)rb * (unsigned long long)n_out) return -4;
+
+    std::lock_guard<std::mutex> lane_guard(g_lane_mutex);
+    const int slot = iq2_slot_get((int64_t)ident, w, (size_t)wbytes, rb, IQ2_XXS_BLOCK_SIZE);
+    if (slot < 0) return -5;
+
+    const size_t qb = (size_t)nt * (size_t)nb_k * 292u;
+    if (q_dx_cap < qb) {
+        if (q_dx) cudaFree(q_dx);
+        if (cudaMalloc(&q_dx, qb) != cudaSuccess) { q_dx = NULL; q_dx_cap = 0; return -6; }
+        q_dx_cap = qb;
+    }
+    const size_t tot = (size_t)nt * (size_t)n_out;
+    if (q_dy_cap < tot) {
+        if (q_dy) cudaFree(q_dy);
+        if (cudaMalloc(&q_dy, tot * sizeof(float)) != cudaSuccess) { q_dy = NULL; q_dy_cap = 0; return -7; }
+        q_dy_cap = tot;
+    }
+    if (!t_stream && cudaStreamCreateWithFlags(&t_stream, cudaStreamNonBlocking) != cudaSuccess) return -8;
+
+    static __thread float *g_yp = NULL; static __thread size_t g_yp_cap = 0;
+    if (g_yp_cap < tot) {
+        if (g_yp) cudaFreeHost(g_yp);
+        if (cudaHostAlloc((void **)&g_yp, tot * sizeof(float), cudaHostAllocDefault) != cudaSuccess) { g_yp = NULL; g_yp_cap = 0; return -10; }
+        g_yp_cap = tot;
+    }
+
+    if (cudaMemcpyAsync(q_dx, q8k_blocks, qb, cudaMemcpyHostToDevice, t_stream) != cudaSuccess) return -8;
+    const int warps = 8;
+    iq2_q8k_nt_kernel<<<(n_out + warps - 1) / warps, warps * 32, 0, t_stream>>>(
+        (const unsigned char *)g_iq_d[slot], (const unsigned char *)q_dx, q_dy,
+        nb_k, n_out, (int)g_iq_stride[slot], (int)g_iq_bstride[slot], nt);
+    if (cudaGetLastError() != cudaSuccess) return -9;
+    if (cudaMemcpyAsync(g_yp, q_dy, tot * sizeof(float), cudaMemcpyDeviceToHost, t_stream) != cudaSuccess) return -10;
+    if (cudaStreamSynchronize(t_stream) != cudaSuccess) return -10;
+    memcpy(y, g_yp, tot * sizeof(float));
+    return 0;
+}
+
 /* Fused group: ALL experts in ONE launch. The per-expert loop costs eight launches, eight D2H copies and eight
  * synchronisation points per layer -- 192 of each per token -- and the kernel itself is only ~0.1 ms of that. Rows are
  * mapped to (expert, row) across a single grid, so the whole layer is one launch and one copy-out. */

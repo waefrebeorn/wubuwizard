@@ -822,3 +822,32 @@ layer L's expert GEMV while L-1 finishes its attention), which is a restructure 
 is **46x behind the reference engine** (14.8 vs 684 t/s). Prefill is a batched GEMM -- the shape the card is good at and the shape
 `iq2_q8k_fused` can be extended to with an `nt` dimension exactly as the q8_0 path already does (measured: nt16 = 1.57x over nt1,
 163 GFLOPS). Chasing the last 5 % of decode when 46x sits in prefill would be optimising the wrong axis.
+
+## Prefill: the multi-token IQ2 kernel is bit-exact and 2.37x faster (2026-12-02)
+
+`wubu_cuda_resident_iq2_q8k_nt` + `iq2_q8k_nt_kernel`: a warp owns a row, decodes the weight block into registers **once**, and
+folds nt activations against it. Relative to the CPU path's one-decode-per-(row,token) that is the whole prefill stall, and it is
+also why the batch ceiling measured earlier was 1.57x at B=16 instead of 16x.
+
+`tools/iq2_nt_bench.c`, shape K=2304 N=2304, one expert slab, quantised activations:
+
+    nt   ms/call   GFLOPS   GB/s(weights)   max|d| vs nt=1
+     1     0.033    323.8      41.7        0.000e+00
+     2     0.045    472.2      30.4        0.000e+00
+     4     0.072    592.1      19.1        0.000e+00
+     8     0.113    748.8      12.1        0.000e+00
+    16     0.221    768.2       6.2        0.000e+00
+
+Two things to read from that table:
+
+- **max|d| = 0.000e+00 at every nt**: batching does not change a single bit of the answer versus the single-token path. The
+  arithmetic per (row, token) is identical; only the number of times the bytes are read changes.
+- **768 GFLOPS at nt=16 vs 324 at nt=1**, and the weight bandwidth falls from 41.7 to 6.2 GB/s -- which is the point: at nt=16 the
+  weight read is amortised 16 ways, so the kernel moves from bandwidth-bound to compute-bound exactly as it should.
+
+This is the axis with the value in it. Decode is within 5 % of the CPU and structurally capped (no overlap window in the MoE chain);
+prefill is **46x** behind the reference engine (14.8 vs 684 t/s), and this kernel is the mechanism that closes it -- the same one
+llama.cpp's CPU path uses and the one our own batch ceiling measurement (1.57x at B=16) pointed at from the other side.
+
+Next: wire it at the batched gate_up/down sites (the `in2_matvec_quant_nt` call sites), quantise the batch's activations once per
+layer rather than per expert, and measure prefill at B=16 again.
