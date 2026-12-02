@@ -1981,3 +1981,36 @@ order they should be probed:
 The lesson is the one this file keeps re-learning: **the call site that *looks* like the hot one is not necessarily the one that is.** The
 instrument said "this visit costs 29 ms"; it did not say which of the five things in the visit costs the 29 ms, and I treated a plausible
 reading as a measurement. The next probe brackets the visit internally -- `FP2` slots already exist for exactly this -- instead of assuming.
+
+## WITHDRAWN: the full-attention layers are not slow -- they were simply billed to a different counter (2026-12-02)
+
+Wired the existing `FP2` slots (which only ever printed on a path a 17-token prompt does not take) onto the `FWDSPLIT` line so the full-attention
+visit splits internally:
+
+    FULLSEQ loads=0.000 mix+gate=0.018 q=0.018 kv+conv=0.022 attn=0.016 gate+wo=0.040 mlp+moe=0.108  (sum 0.223 s)
+
+The dominant slots are `mlp+moe 0.108` and `gate+wo 0.040` -- the same work the sliding layers do, and the same work `g_ph` counts in
+`moe`/`nt` for *those* layers. Which means the "gap" was never missing time, it was **the same time counted on a different path**:
+
+    full-attention layers:  0.223 s / 4  = 55.8 ms per layer
+    sliding layers:         1.025 s / 20 = 51.3 ms per layer
+    ratio                   1.09x
+
+**The four full-attention layers run at essentially the same per-layer cost as the other twenty.** Nothing is 100x the arithmetic; nothing is
+serial that shouldn't be; the `unacc=0.233 s` that this file chased for four sections is the full-attention layers' ordinary MLP+MoE work,
+which simply does not pass through `in2_ph` because `wubu_inkling2_fullseq.c` has its own phase scopes (`FP2`) and the sliding path has
+`g_ph`. Two instruments, one engine, and I read the absence on one as waste on the other.
+
+Withdrawn from the two sections above: "18 % of prefill is unattributed", "0.055 s for one 17-token attention layer is 100x the arithmetic",
+"the full-attention path has no instrument" (it has FP2, it was just never printed on this path), and the batching hypothesis that tested
+neutral -- which is now explained rather than merely null.
+
+**The corrected total picture for prefill**, which is the first complete and honest decomposition this file has had:
+
+    1.27 s wall = 24 layers x ~52 ms + 0.011 s tail
+    per layer: moe ~25 ms, dense ~15 ms, attention/KV/glue ~12 ms
+    all 24 layers uniform within noise
+
+That also retires the "serial quarter" framing: the forward scales 4.8x on 8 threads and there is no hidden serial block left to find. What
+remains is that every layer does the same three things at the same speed, and the only way to go faster is to make one of them cheaper --
+which puts the panel/traffic argument back in play, on a proper footing this time, because the work is uniform and measurable end to end.
