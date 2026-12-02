@@ -1932,3 +1932,30 @@ pathology as the rest of today: a serial or narrowly-parallel implementation of 
 
 Next step is now specific and cheap: bracket `wubu_inkling2_fullseq.c`, confirm serial versus parallel, and the 18 % is either recovered by a
 parallel-for over heads or by not materialising the full sequence at all. The other 22 layers need no work for this particular win.
+
+## Root cause of the 18 %: full-attention projections run SINGLE-TOKEN and therefore serial (2026-12-02)
+
+`wubu_inkling2_fullseq.c:159` defaults `qkv_kernel` on, so the projections do take the quant path -- but the call site is
+`in2_matvec_nt(ctx, &L->wq, xq + t*d, 1, d, qdim, qt)` **inside a serial `for (t = 0; t < n_tok; ++t)` loop**: one token per call.
+And `in2_matvec_nt` at `:4726` begins `if (nt <= 1 || n_out < 2 * nt) return in2_matvec_quant_impl(...)` -- the nt path **forks to the
+serial `_impl` for exactly the case the full-attention layer uses**.
+
+    calls per forward: 4 layers x 4 projections x 17 tokens = 272, each nt=1
+    measured 0.233 s / 8 visits = 29 ms per layer visit
+    per call: 857 us for a 2304->2304 nt=1 matvec (~5.3 MB of weights) = ~6.2 GB/s
+    DRAM ceiling is 73 GB/s, so each call runs at 8 % of bandwidth
+
+So the four full-attention layers are slow for two compounding reasons, both already known to this file from other contexts:
+1. **The batch is never used.** 17 tokens that share the same weight bytes are dispatched as 17 separate calls, so 5.3 MB is re-read 17 times
+   per projection instead of once -- the exact amortisation the dense path already gets, and the reason the dense path improves with prompt
+   length while this one does not.
+2. **`nt <= 1` takes the serial branch.** Those calls cannot use the parallel row split at all, so the four layers that start from the *largest*
+   single matvecs run single-threaded while the other twenty use eight threads.
+
+The fix is one shape change, not a new kernel: pass the whole batch (`n_tok` tokens) to `in2_matvec_nt` per projection and let the existing
+parallel row split do the work -- the arithmetic and the accumulation order per token are unchanged, so the oracle gate is expected to hold at
+15/15. Expected recovery: 0.233 s -> ~0.01 s of a 1.28 s prefill, about **1.2x**, from four layers that currently receive no parallelism and
+no amortisation.
+
+This is the same lesson as the morning's bucketing gate, in the attention path: **the engine's problem is repeatedly that work which shares
+weights is executed one item at a time.**
