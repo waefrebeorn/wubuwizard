@@ -1136,3 +1136,33 @@ Next step, now specific: find the condition in the layer dispatch that sends a l
 (`il=5`, `11`, `17`, `23` enter it and the rest do not), and make it a property of the call -- "the caller supplied n_tok > 1" -- rather
 than of the layer. That single routing change would put the twenty per-token layers on the code that already works, and unlike every
 other idea in this file it does not need a new kernel, a new format or a new measurement to justify itself.
+
+## RETRACTED (same day): the four `FULL` layers are the model's full-attention layers, not a routing bug
+
+The section above claims that only four layers entering the full-sequence path is a path-consistency bug and "twenty layers of missed
+`nt` calls". **That is false**, and the reference is two files away:
+
+    src/wubu_inkling2_load.c:52
+    static int is_full_attn_layer(const wubu_inkling2_cfg_t *cfg, int il)
+    {
+        if (cfg->attn_res_block <= 1) return il == cfg->n_layer_phys - 1;
+        return (il % cfg->attn_res_block) == (cfg->attn_res_block - 1);
+    }
+
+With `attn_res_block = 6` that selects layers **5, 11, 17 and 23** -- precisely the four `FULL il=` lines counted, to the layer. Every
+other layer uses sliding-window attention, which is a property of the architecture: this model interleaves full attention every sixth
+layer with local attention in between. The engine is not skipping batching on twenty layers; those layers are a different attention
+kind with a different KV policy, and the 17x per-call spread between `blk.17.attn_q` and `blk.14.attn_q` is the difference between a
+full-attention projection over all positions and a sliding-window one.
+
+This is the fourth time in this file that a number was read as a cause without checking the reference that produced it, and the second
+time in this stretch. The rule the ledger already carries -- diagnose from a reference, not from an error's magnitude -- applies to
+*speed* magnitudes as much as to numeric ones: 51 calls versus 3 calls on the same shape looked like a scheduling defect and was in
+fact the layer rule of the model, written down in `load.c` where I did not look.
+
+What survives from the section above: the census is real and useful, the per-call spreads are real, and the dense hot set at 1 thread
+really is the attention projections. What does not survive: the conclusion that a routing change would put them on batched code.
+
+The open question is narrower than the retracted one: the twenty sliding-window layers still process tokens one at a time inside a
+16-token forward, and sliding attention does not forbid batching -- it only changes which KV rows are read. Whether that path has an
+`nt` variant at all is the next thing to check, before any claim about what it would save.
