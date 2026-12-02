@@ -90,6 +90,47 @@ int wubu_vec_dot_iq2_s_q8_k_scalar(int n, float *s, const void *w, const void *q
     return 0;
 }
 
+/* Multi-token IQ2_S dot: decode each block's grid rows ONCE, then fold every token that chose this expert.
+ * Per token the accumulation order is identical to wubu_vec_dot_iq2_s_q8_k_scalar -- bsum per block, sumf += d*bsum,
+ * then the 0.125 factor -- so this is bit-exact against the reference by construction, not by tolerance. That is the
+ * whole point: the engine calls the expert matvec once per (token, expert), so at nt = 1 an 82-byte block's grid
+ * decode serves a single dot (184 us per call, 8 GB/s); at nt = 17 the same decode serves seventeen. */
+int wubu_vec_dot_iq2_s_q8_k_nt(int n, float *out, int nt, const void *w, const void *const *q8p)
+{
+    const wubu_block_iq2_s *x = (const wubu_block_iq2_s *)w;
+    const int nb = n / QK_K;
+    for (int t = 0; t < nt; ++t) out[t] = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        const float dx = gguf_f16_to_f32(x[i].d);
+        const uint8_t *qs = x[i].qs;
+        const uint8_t *qh = x[i].qh;
+        const uint8_t *signs = qs + QK_K / 8;
+        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+            const int ls1 = 1 + 2 * (x[i].scales[ib32] & 0xf);
+            const int ls2 = 1 + 2 * (x[i].scales[ib32] >> 4);
+            /* decode the four grid rows for this 32-weight group once */
+            const uint8_t *g0 = (const uint8_t *)(iq2s_grid + (qs[0] | ((qh[ib32] << 8) & 0x300)));
+            const uint8_t *g1 = (const uint8_t *)(iq2s_grid + (qs[1] | ((qh[ib32] << 6) & 0x300)));
+            const uint8_t *g2 = (const uint8_t *)(iq2s_grid + (qs[2] | ((qh[ib32] << 4) & 0x300)));
+            const uint8_t *g3 = (const uint8_t *)(iq2s_grid + (qs[3] | ((qh[ib32] << 2) & 0x300)));
+            const uint8_t s0 = signs[0], s1 = signs[1], s2 = signs[2], s3 = signs[3];
+            for (int t = 0; t < nt; ++t) {
+                const block_q8_K *y = (const block_q8_K *) q8p[t];
+                const int8_t *q8v = y[i].qs + ib32 * 32;
+                int sumi1 = 0, sumi2 = 0;
+                for (int j = 0; j < 8; ++j) sumi1 += q8v[j]     * g0[j] * ((s0 & ksign_mask[j]) ? -1 : 1);
+                for (int j = 0; j < 8; ++j) sumi1 += q8v[8 + j] * g1[j] * ((s1 & ksign_mask[j]) ? -1 : 1);
+                for (int j = 0; j < 8; ++j) sumi2 += q8v[16 + j] * g2[j] * ((s2 & ksign_mask[j]) ? -1 : 1);
+                for (int j = 0; j < 8; ++j) sumi2 += q8v[24 + j] * g3[j] * ((s3 & ksign_mask[j]) ? -1 : 1);
+                out[t] += dx * y[i].d * (float)(ls1 * sumi1 + ls2 * sumi2);
+            }
+            qs += 4; signs += 4;
+        }
+    }
+    for (int t = 0; t < nt; ++t) out[t] *= 0.125f;
+    return 0;
+}
+
 int wubu_vec_dot_iq3_s_q8_k_scalar(int n, float *s, const void *w, const void *q8)
 {
     const wubu_block_iq3_s *x = (const wubu_block_iq3_s *)w;

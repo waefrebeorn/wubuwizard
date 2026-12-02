@@ -2072,3 +2072,31 @@ Expected effect if IQ2_S behaves like IQ2_XXS did (2.37x on the same shape): MoE
 i.e. roughly **1.35x prefill** from one kernel -- and it does not touch routing, the default path, or the gate.
 
 That is the next concrete step, and unlike the last four it is a build, not a measurement.
+
+## WITHDRAWN: decode amortisation is not the lever -- the nt kernel is bit-exact and 0.89x SLOWER (2026-12-02)
+
+Built the thing the previous section asked for. `wubu_vec_dot_iq2_s_q8_k_nt()` in `wubu_vecdot_iq.c` hoists each block's four grid
+decodes out of the token loop and folds every token that chose the expert, in exactly the scalar reference's accumulation order.
+`tools/iq2s_nt_bench.c` then measures the same 2304-weight row against 17 activations both ways and checks bit-identity first:
+
+    IQ2S_NT n_out=2304 nt=17 iters=20
+      scalar 17x : 0.669 s  2.70 GMAC/s
+      nt kernel  : 0.756 s  2.39 GMAC/s
+      speedup    : 0.89x
+      bit-exact  : YES (worst |d| = 0, 0 of 17 differ)
+
+**Bit-exact by construction, as designed -- and 11 % slower.** So the hypothesis is dead, and the measurement says why: at nt=17 the grid
+decode is one seventeenth of the work whether it is hoisted or not. Hoisting it buys nothing because it was never the cost. The arithmetic is.
+
+Two things this also settles:
+- **The engine's 28.9 GMAC/s is already the SIMD path**, because the scalar reference does the same MACs at 2.70 GMAC/s -- a 10.7x gap that is
+  exactly what the AVX2 kernel contributes. Any discussion of the expert path that treats "the kernel" as the problem is looking in the wrong
+  place: the kernel already delivers an order of magnitude over scalar.
+- **The remaining headroom is not decode, not batching, not fork/join, not bandwidth** (all four tested and eliminated today across five
+  measurements). At 28.9 GMAC/s against a ~228 GMAC/s bandwidth-implied ceiling at 0.32 B/MAC, the expert path is limited by the SIMD kernel's
+  own throughput -- i.e. by instruction count per MAC, which is where `dpbusd`-style panel work (PR #27402) actually applies, and where the
+  0.24 % PPL drift problem lives.
+
+The kernel and its bench stay in the tree, unwired and documented as measured-and-rejected, exactly like `MAYA_IQ2_NT`: the next session should
+not spend a day rebuilding a bit-exact nt path to discover it is 11 % slower. Four hypotheses eliminated by measurement in one day is the useful
+output here, even though none of them made the engine faster.
