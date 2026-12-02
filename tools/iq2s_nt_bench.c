@@ -13,6 +13,7 @@
 #include <string.h>
 #include <stdint.h>
 #include <time.h>
+#include <immintrin.h>
 #define _POSIX_C_SOURCE 200809L
 
 #define QK_K 256
@@ -20,6 +21,7 @@
 static const int B_IQ2S = 82, B_Q8K = 292;
 
 int  wubu_vec_dot_iq2_s_q8_k_scalar(int n, float *s, const void *w, const void *q8);
+const uint64_t *wubu_iq2s_grid_ptr(void);
 int  wubu_vec_dot_iq2_s_q8_k_nt(int n, float *out, int nt, const void *w, const void *const *q8p);
 
 /* gguf_reader.c owns the production conversion but drags the whole reader's dequant table into the link, so the
@@ -37,6 +39,62 @@ float gguf_f16_to_f32(uint16_t h)
     } else if (e == 31) f = (s << 31) | 0x7f800000u | (m << 13);
     else f = (s << 31) | ((e + 127 - 15) << 23) | (m << 13);
     float r; memcpy(&r, &f, 4); return r;
+}
+
+
+/* ---- dpbusd prototype: same integers, different order of addition ----
+ * Per 32-weight group the scalar does  sumi = SUM(q8[j] * grid[j] * (+/-1))  into int32.
+ * dpbusd accumulates groups of four u8*i8 products into int32 lanes, so the 32 products land in 8 lanes of 4.
+ * sumi1 (grids g0,g1) is lanes 0..3, sumi2 (grids g2,g3) is lanes 4..7. Integer, so the split is recovered exactly.
+ * The +/-1 sign is applied to the ACTIVATION (negating an int8 is exact) rather than to the weight.
+ */
+static int8_t g_sign[256][8];
+static void sign_init(void)
+{
+    for (int v = 0; v < 256; ++v)
+        for (int j = 0; j < 8; ++j) g_sign[v][j] = (int8_t)((v & (1 << j)) ? -1 : 1);
+}
+
+static void dot_dpbusd_iq2s(float *out, const void *w, const void *q8, int nb)
+{
+    const unsigned char *x = (const unsigned char *) w;
+    const unsigned char *yq = (const unsigned char *) q8;   /* block_q8_K: float d, int8 qs[256], int16 bsums[16] */
+    float sumf = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        const unsigned char *blk = x + (size_t) i * B_IQ2S;
+        const float dx = gguf_f16_to_f32(*(const uint16_t *)(const void *) blk);
+        float dy; memcpy(&dy, yq + (size_t) i * B_Q8K, 4);
+        const unsigned char *qs = blk + 2;             /* qs[QK_K/4] = 64 bytes */
+        const unsigned char *qh = blk + 2 + 64;        /* qh[QK_K/32] = 8 bytes */
+        const unsigned char *sc = blk + 2 + 64 + 8;    /* scales[QK_K/32] = 8 bytes */
+        const unsigned char *signs = qs + QK_K / 8;    /* sign bytes live inside qs */
+        const int8_t *q8v = (const int8_t *)(yq + (size_t) i * B_Q8K + 4);
+        int bsum = 0;
+        for (int ib32 = 0; ib32 < 8; ++ib32) {
+            unsigned char w32[32];
+            for (int l = 0; l < 4; ++l) {
+                const uint64_t g = wubu_iq2s_grid_ptr()[qs[ib32 * 4 + l] | ((qh[ib32] << (8 - 2 * l)) & 0x300)];
+                memcpy(w32 + l * 8, &g, 8);
+            }
+            const __m256i W = _mm256_loadu_si256((const __m256i *) w32);
+            int8_t a32[32];
+            for (int l = 0; l < 4; ++l)
+                for (int j = 0; j < 8; ++j) {
+                    const int8_t s = g_sign[signs[ib32 * 4 + l]][j];
+                    a32[l * 8 + j] = (int8_t)(q8v[ib32 * 32 + l * 8 + j] * s);
+                }
+            const __m256i A = _mm256_loadu_si256((const __m256i *) a32);
+            /* dpbusd(src, u8, i8): the WEIGHT is the unsigned operand, the ACTIVATION the signed one. */
+            const __m256i P = _mm256_dpbusd_epi32(_mm256_setzero_si256(), W, A);
+            int32_t lanes[8]; _mm256_storeu_si256((__m256i *) lanes, P);
+            const int sumi1 = lanes[0] + lanes[1] + lanes[2] + lanes[3];
+            const int sumi2 = lanes[4] + lanes[5] + lanes[6] + lanes[7];
+            const int ls1 = 1 + 2 * (sc[ib32] & 0xf), ls2 = 1 + 2 * (sc[ib32] >> 4);
+            bsum += ls1 * sumi1 + ls2 * sumi2;
+        }
+        sumf += dx * dy * (float) bsum;
+    }
+    *out = 0.125f * sumf;
 }
 
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
@@ -85,6 +143,15 @@ int main(int argc, char **argv)
     double tb = now() - t0;
     (void) ra; (void) rb;
 
+    /* (c) dpbusd, one call per token per row (same shape as the scalar loop it replaces) */
+    sign_init();
+    t0 = now();
+    for (int it = 0; it < iters; ++it)
+        for (int r = 0; r < n_out; ++r)
+            for (int t = 0; t < nt; ++t)
+                dot_dpbusd_iq2s(ptr + t, W + (size_t) r * row_bytes, A[t], NB);
+    double tc = now() - t0;
+
     /* bit-exactness on one row, full nt */
     float *ea = malloc(sizeof(float) * (size_t) nt), *eb = malloc(sizeof(float) * (size_t) nt);
     int bad = 0; float worst = 0.0f;
@@ -98,5 +165,13 @@ int main(int argc, char **argv)
     printf("  nt kernel  : %.3f s  %.2f GMAC/s\n", tb, macs / tb / 1e9);
     printf("  speedup    : %.2fx\n", ta / tb);
     printf("  bit-exact  : %s (worst |d| = %.9g, %d of %d differ)\n", bad == 0 ? "YES" : "NO", worst, bad, nt);
+
+    float *ec = malloc(sizeof(float) * (size_t) nt);
+    int badc = 0; float worstc = 0.0f;
+    for (int t = 0; t < nt; ++t) dot_dpbusd_iq2s(ec + t, W, A[t], NB);
+    for (int t = 0; t < nt; ++t) { float d = ea[t] - ec[t]; if (d < 0) d = -d; if (d > worstc) worstc = d; if (d != 0.0f) badc++; }
+    printf("  dpbusd     : %.3f s  %.2f GMAC/s  speedup %.2fx vs scalar, %.2fx vs nt\n",
+           tc, macs / tc / 1e9, ta / tc, tb / tc);
+    printf("  dpbusd exact: %s (worst |d| = %.9g, %d of %d differ)\n", badc == 0 ? "YES" : "NO", worstc, badc, nt);
     return bad == 0 ? 0 : 2;
 }

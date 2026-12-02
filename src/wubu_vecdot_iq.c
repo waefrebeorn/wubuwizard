@@ -46,6 +46,9 @@ static const uint32_t iq3s_grid[512] = {
 #include "iq3s_grid.inc"
 };
 
+/* Read-only accessor so a bench can decode the same grid without duplicating 1024 entries. */
+const uint64_t *wubu_iq2s_grid_ptr(void) { return iq2s_grid; }
+
 int wubu_vec_dot_iq2_s_q8_k_scalar(int n, float *s, const void *w, const void *q8)
 {
     const wubu_block_iq2_s *x = (const wubu_block_iq2_s *)w;

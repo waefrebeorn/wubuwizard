@@ -2129,3 +2129,31 @@ not a numerics problem -- which is the difference between a day of work and a da
 So the next concrete step is: a `dpbusd` IQ2_S dot in the bench first, bit-exactness checked there, and only then wired into the engine behind an
 env var with the gate as the arbiter. Same discipline that refuted the nt kernel in twenty minutes today, applied to the one hypothesis that
 survived it.
+
+## dpbusd prototype: 1.14x over scalar and NOT yet exact -- my wiring, not the instruction (2026-12-02)
+
+First attempt at the `dpbusd` IQ2_S dot, in `tools/iq2s_nt_bench.c` only, never wired into the engine:
+
+    scalar 17x : 2.70 GMAC/s
+    nt kernel  : 2.39 GMAC/s   0.89x
+    dpbusd     : 3.06 GMAC/s   1.14x vs scalar, 1.28x vs nt
+    dpbusd exact: NO -- worst |d| = 115552, 17 of 17 differ
+
+Two real bugs were found and fixed on the way (operand order -- `dpbusd` takes the **unsigned** operand first, so weights first and activations
+second; and the block layout -- `qh` is `QK_K/32` = 8 bytes and `scales` 8 bytes, not 16, which the `static_assert` in `ggml-common.h` states
+plainly and I had misread). After those, the result is *consistent* rather than garbage but still wrong.
+
+The disagreement is **integer**, so it is not a rounding or reassociation effect -- it is a wiring error in my code, and that is the honest reading.
+The two candidates, both checked and both plausible on paper: the sign application (negating the activation with a precomputed ±1 table indexed by
+each sign byte) and the lane split that recovers `sumi1` from lanes 0-3 and `sumi2` from 4-7. One of them does not match the scalar's
+`q8[j] * grid[j] * (±1)` ordering.
+
+What this prototype does establish, and why it is worth keeping in the tree:
+- `dpbusd` **runs on this chip** (avx_vnni) and is 1.14x the scalar reference even as a first, unoptimised attempt that still builds a 32-byte
+  weight staging array and a 32-byte sign-masked activation array per 32-weight group.
+- The staging arrays are the obvious next removal: the grid rows are contiguous `uint64` already and the sign mask can be applied to the loaded
+  activation vector with a single `vpsignb`. Removing both is where the real multiple lives -- this version is roughly the instruction count of
+  the scalar it beats.
+
+Recorded as an unfinished prototype with a located defect, not as a result. The bench compiles and runs, the engine and the gate are untouched,
+and the next step is mechanical: print `sumi1`/`sumi2` for one 32-weight group from both paths and diff them.
