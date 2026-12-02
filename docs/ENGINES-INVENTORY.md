@@ -1031,3 +1031,32 @@ the numbers point:
 The lesson worth keeping, and it is the same one twice in one session: **search the tree before designing; the measurement may already
 be in it.** I spent a stretch designing around `in2_moe_batch` without grepping for it, and the gate comment at :5178 already contained
 the answer.
+
+## Measured: prefill is DENSE-bound, not expert-bound -- 73 % of it is outside the MoE (2026-12-02)
+
+Ran 16 prompt tokens + 1 generated with the engine's own layer timers (`IN2_TIME=1`) and timed the wall separately:
+
+    wall            1.364 s      (16 prompt tokens + 1 generated = 12.5 tok/s)
+    moe (24 layers) 0.364 s   =  27 % of wall
+    everything else 1.000 s   =  73 % of wall   (attention, dense/q8 projections, norms, shortconv, lm_head)
+
+Per token: **~11 ms in the experts and ~31 ms everywhere else.**
+
+This is the number that should have been taken before any of the GPU expert work in this file, and it settles the direction:
+
+- The expert path -- the part with a bit-exact 768 GFLOPS kernel, the part every section above is about -- is **27 % of prefill**.
+  Even an infinitely fast expert path moves prefill from 12.5 to ~17 tok/s. It cannot close a 46x gap.
+- The 73 % is **dense matrix-vector work executed once per token**, and unlike experts it amortises perfectly across a batch: every
+  token multiplies the *same* dense weights. Sixteen tokens through a batched dense GEMM read those bytes once instead of sixteen
+  times. That is where llama.cpp's 684 t/s comes from, and it is why its own answer to the expert problem is a heuristic
+  (`GGML_IQP_MIN_BATCH_ID=8`) rather than a batching scheme.
+- It also explains the ratio between our two modes cleanly: decode is 9.29 tok/s with experts at ~83 % of the time (measured earlier
+  in PARTS), prefill is 12.5 tok/s with experts at 27 %. Different bottleneck, different mode -- not a single kernel to tune.
+
+So the next piece of work is **batched dense**: hoist the per-token dense matvecs (q8_0 attention projections, the 4.5 % q8 tensors, and
+lm_head) out of the token loop and run them with an `nt` dimension, exactly as `in2_matvec_quant_nt` already does -- and the q8_0 GPU
+tandem path, which is already bit-exact (`max|d| 0.000e+00`) and 4.3x faster per op, is the natural first consumer of that batch.
+
+Recorded as a correction of emphasis, not of fact: every expert-side result above stands and is still the right answer for **decode**,
+which is the mode a user actually waits on. But prefill is a dense problem, and this file spent a long stretch treating it as an expert
+problem.
