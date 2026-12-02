@@ -1432,6 +1432,8 @@ extern int wubu_cuda_resident_iq2s_matvec(long long, const void *, unsigned long
 extern int wubu_cuda_resident_q4k_matvec(long long, const void *, unsigned long long, const float *, int, float *, int) __attribute__((weak));
 extern int wubu_cuda_resident_q5k_matvec(long long, const void *, unsigned long long, const float *, int, float *, int) __attribute__((weak));
 
+extern int wubu_cuda_iq2_warm(void) __attribute__((weak));
+
 static void *in2_qsym(int ty);
 
 /* Resolve any other entry point from the same lane library (the handle is created once, in in2_qsym). */
@@ -1461,6 +1463,10 @@ static void *in2_qsym(int ty)
             g_q_fn[5] = (void *)(size_t) wubu_cuda_resident_iq2s_matvec;
             g_q_fn[6] = (void *)(size_t) wubu_cuda_resident_q4k_matvec;
             g_q_fn[7] = (void *)(size_t) wubu_cuda_resident_q5k_matvec;
+            {   /* the card has never been initialised by this engine: warm it once, here, where the pointers are bound */
+                static int warmed = 0;
+                if (!warmed) { warmed = 1; if (wubu_cuda_iq2_warm) wubu_cuda_iq2_warm(); }
+            }
             if (getenv("IN2_GPU_Q")) {
                 int bound = 0; for (int i = 0; i < 8; ++i) if (g_q_fn[i]) ++bound;
                 fprintf(stderr, "GPU_Q: no DLL, bound %d/8 linked resident kernels\n", bound);
