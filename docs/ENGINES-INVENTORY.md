@@ -1251,3 +1251,34 @@ whole the dense projections (28 % of wall) -- both narrower targets than the one
 That is the honest state of the goal: decode 9.29 tok/s with a bit-exact GPU expert path within 5 % of the CPU, prefill 12.5 tok/s
 expert-bound and compute-bound at 42 % of peak on a 2-bit format, oracle 15/15, every claim in this ledger measured by at least one
 instrument and the wrong ones struck with the measurement that killed them.
+
+## The CPU row loop re-decodes every weight block once per token -- the same bug the GPU kernel already fixed (2026-12-02)
+
+`rows1_16()` (`src/wubu_iq_c11.c:1386`) has this shape:
+
+    for (int r = r0; r < r1; ++r)              /* rows = output neurons      */
+        for (int t = 0; t < nt; ++t)           /* tokens                      */
+            out[t][r] = dot1_iq2_xxs_1(row, nb, y, p);
+
+`dot1_iq2_xxs_*` decodes the IQ2 block (grid lookups, sign table, the 2-bit unpack) and folds **one** activation. So for a
+`nt`-token batch the weights are decoded `nt` times and used once each -- exactly the waste the GPU `iq2_q8k_nt_kernel` was written to
+remove, and that kernel proved **2.37x, bit-exact (`max|d| = 0.000e+00`)** on this exact shape by decoding once and folding up to 16
+activations.
+
+On the CPU the same hoist is available and applies to every tensor where tokens share a row:
+- **dense projections** (`attn_q`, `attn_gate`, `attn_output`, `output.weight`) -- all 16 tokens always share every row: 28 % of prefill wall,
+  and the full 16x decode saving is real;
+- **MoE experts** only when several tokens route to the same expert (the measured ~0.5 tokens/expert at B=16 means usually one, so the
+  MoE sees little of this -- consistent with the 27 % MoE share being compute-bound at 42 % of peak rather than decode-bound).
+
+Also A/B'd the two sign variants while in the file, since it was one env var away (`MAYA_IQ2_VAR`, default 1 = table signs, 2 = ALU
+negation):
+
+    var=1  1.389 s, 1.393 s
+    var=2  1.356 s, 1.390 s
+
+Within noise. **Not claiming a win** -- recorded so the next session does not spend a run discovering the same thing. The default stays.
+
+So the concrete next change is a CPU `rows_nt` that hoists the block decode out of the token loop for the dense tensors, validated the way
+the GPU one was: each token's column must equal the `nt=1` result exactly, then measure. It is the one remaining lever whose premise has
+already been proven on the same shape rather than assumed.
