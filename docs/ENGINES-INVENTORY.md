@@ -2157,3 +2157,28 @@ What this prototype does establish, and why it is worth keeping in the tree:
 
 Recorded as an unfinished prototype with a located defect, not as a result. The bench compiles and runs, the engine and the gate are untouched,
 and the next step is mechanical: print `sumi1`/`sumi2` for one 32-weight group from both paths and diff them.
+
+## dpbusd is now BIT-EXACT: the bug was int8 negation at -128 (2026-12-02)
+
+One-line hypothesis, one run, resolved:
+
+    dpbusd exact: YES (worst |d| = 0, 0 of 17 differ)     3.06 GMAC/s, 1.14x scalar
+
+The dpbusd path negates the **activation** (the weight must stay unsigned for `vpbusedb`-style accumulate). Negating an int8 is exact for every
+value except **-128**, which maps to itself -- and the bench's random activation bytes hit -128 constantly. The sums were then off by
+`2*128*grid` per occurrence, which is exactly the magnitude of the 115552 discrepancy.
+
+That turned out to be a real correctness dependency, not a bench artefact, so it was checked against the production quantiser rather than
+assumed: `src/wubu_act_quant.c:73-74` clamps `q` to `[-127, 127]` (with the comment recording that ggml uses 127 and not 128 because at 128 every
+magnitude runs 128/127 too small). **So our q8_K activations are already -128-free and the dpbusd negation is exact on the engine's own data.**
+
+Three findings worth keeping from this prototype, in order of how much they matter:
+1. `dpbusd` is bit-exact for this format, as the integer argument predicted, once the -128 case is excluded -- so the oracle gate is not a
+   barrier to the panel direction, provided the clamp stays.
+2. **The clamp is now load-bearing.** If any future path feeds unclamped q8_K into a dpbusd kernel, results go wrong by integers, silently, and
+   only for satuating inputs. That deserves a comment at the clamp and a test, and neither exists yet.
+3. At 1.14x over the scalar reference, this prototype is *not* yet the win: it still stages a 32-byte weight array and a 32-byte signed
+   activation array per group. The next version loads the contiguous grid `uint64` straight into the accumulator and applies the sign with a
+   single `vpsignb` on the vector -- that is where the multiple is.
+
+The engine is still untouched and the gate is still 15/15; this is bench-only work that has now proven its correctness precondition.

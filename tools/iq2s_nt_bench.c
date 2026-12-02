@@ -122,7 +122,13 @@ int main(int argc, char **argv)
     for (int t = 0; t < nt; ++t) {
         unsigned char *y = malloc((size_t) NB * B_Q8K);
         for (size_t i = 0; i < (size_t) NB * B_Q8K; ++i) y[i] = (unsigned char) (rand() & 0xff);
-        for (int b = 0; b < NB; ++b) { float d = 1.0f; memcpy(y + (size_t) b * B_Q8K, &d, 4); }
+        for (int b = 0; b < NB; ++b) {
+            float d = 1.0f; memcpy(y + (size_t) b * B_Q8K, &d, 4);
+            /* q8_K values are clamped to [-127,127] by the quantiser: -128 cannot be negated in int8, and the dpbusd
+             * path negates the ACTIVATION (the weight is the unsigned operand). Random bytes hit -128 constantly. */
+            for (int j = 0; j < QK_K; ++j) { signed char *q = (signed char *)(y + (size_t) b * B_Q8K + 4 + j);
+                                             if (*q == -128) *q = -127; }
+        }
         A[t] = y; ap[t] = y;
     }
 
