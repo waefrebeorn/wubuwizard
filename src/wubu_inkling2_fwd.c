@@ -571,6 +571,34 @@ static int in2_moe_gpu_gate_up(gguf_ctx *ctx, wubu_in2_tensor_t *t, int64_t elem
     return wubu_cuda_resident_iq2_matvec(ident, w, (unsigned long long)((int64_t)n_out * rb), X, d, G, n_out);
 }
 
+/* One launch for a whole expert group of one token. All eight experts share that token's activation, which is exactly the shape
+ * the group entry was written for: stage x once, launch every expert's GEMV back to back on one stream, sync once. The
+ * per-expert entry measured 27 % SLOWER here (1.545 -> 1.959 s at 8 tokens) because it pays a lane lock and a sync per expert,
+ * so the group call is not an optimisation of that path -- it is the only shape that can win. */
+static int in2_moe_gpu_group(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *idx, int got, const float *x, float *G,
+                             int d, int n_out, int ty)
+{
+    extern int wubu_cuda_resident_iq2_group(int, const long long *, const void *const *, const unsigned long long *,
+                                            const float *, int, float *const *, int) __attribute__((weak));
+    if (!wubu_cuda_resident_iq2_group || ty != 16 || got <= 0 || got > 8 || n_out <= 0) return 0;
+    if (!getenv("IN2_MOE_GROUP")) return 0;
+    const int64_t rb = gguf_raw_size(ty, d);
+    const unsigned char *base = wubu_inkling2_map_ptr(ctx, t);
+    if (rb <= 0 || !base) return 0;
+    long long ids[8];
+    const void *ws[8];
+    unsigned long long wbs[8];
+    float *ys[8];
+    for (int k = 0; k < got; ++k) {
+        const int e = idx[k];
+        ids[k] = 0x6000 + (long long) ((uintptr_t) t & 0xffff) * 256 + e;
+        ws[k] = base + (int64_t) e * (int64_t) n_out * rb;
+        wbs[k] = (unsigned long long) ((int64_t) n_out * rb);
+        ys[k] = G + (size_t) k * (size_t) n_out;
+    }
+    return wubu_cuda_resident_iq2_group(got, ids, ws, wbs, x, d, ys, n_out) == 0 ? 1 : 0;
+}
+
 long in2_moe_gpu_calls = 0, in2_moe_cpu_calls = 0;
 
 /* Every card call, aggregated: the first-24 detail lines above showed the call is fast sometimes and
@@ -5196,6 +5224,8 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
              * disappeared (1640 vs 1652 ms at 8 tokens), so there is nothing to ship until the consumer is understood.
              * Stays off; the diagnosis is in INKLING2-PARITY.md rather than in a guess. */
             const int q2b = 0; (void)ty_dn;
+            const int grp_ok = in2_moe_gpu_group(ctx, &L->gate_up, idx, got, x + (size_t) t * d, g, d, 2 * DFF,
+                                                 L->gate_up.info ? L->gate_up.info->ggml_type : -1);
 #ifdef _OPENMP
             #pragma omp parallel for num_threads(wubu_in2_threads()) schedule(dynamic) reduction(|:bad)
 #endif
@@ -5210,7 +5240,9 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                 /* Decode runs THIS lane (3), not lane 1 -- which is why the card reported card=0 cpu=0 for a month: the GPU
                  * hook was attached to a path decode never takes. 83 % of decode thread-time is here and in `down` (PARTS:
                  * gu 1.572 s + dn 0.754 s of 2.8 s for 8 tokens), so this is the only place an offloaded GEMV can matter. */
-                if (getenv("IN2_MOE_GPU") &&
+                if (grp_ok) {
+                    /* gk already holds this expert's gate_up from the single group launch */
+                } else if (getenv("IN2_MOE_GPU") &&
                     in2_moe_gpu_gate_up(ctx, &L->gate_up, (int64_t)e * 2 * DFF * d, x + (size_t)t * d, 1, 2 * DFF, d, gk,
                                         L->gate_up.info ? L->gate_up.info->ggml_type : -1) == 0) {
                     /* the card produced gk */

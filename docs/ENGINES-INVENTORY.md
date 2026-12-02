@@ -357,3 +357,25 @@ is not bit-identical to the CPU path for IQ2_XXS.
 
 Both facts together define the remaining work precisely: batch the experts' rows into one card call per layer (`resident_iq2_group`
 already exists for that shape) and prove parity before it is enabled. The hook stays behind `IN2_MOE_GPU`, off by default; gate 15/15.
+
+## Group expert launch: gate_up 39 % faster, tokens not identical, region blows up without a prefault (2026-12-02)
+
+`in2_moe_gpu_group()` added beside the per-expert hook and called once per layer from lane 3 (`IN2_MOE_GROUP=1`):
+
+    PARTS decode, 8 tokens, OMP=8
+    default:      region 0.331   gu 1.559   act 0.097   dn 0.751
+    group GPU:    region 1.989   gu 0.951   act 0.153   dn 0.766
+                  ids 371 151451 149879 149876 220 36838 ...   (diverges at id 4)
+
+The **group call does the work faster**: gate_up 1.559 -> 0.951 s, i.e. -39 %, which is the first time any GPU shape has moved
+the engine's dominant term. Two things stop it from shipping:
+
+1. **`region` explodes 0.331 -> 1.989 s.** That is the cold-mmap fault cost the per-expert path already learned about: its own
+   comment records "~0.8 ms a call (measured)" for cold faults, and the group helper does not `madvise(MADV_WILLNEED)` the eight
+   expert slabs before handing pointers to the card. 0.8 ms x 8 experts x 24 layers is ~150 ms a token, which is almost exactly the
+   1.66 s of extra region over 8 tokens. Fix is known and cheap.
+2. **The tokens diverge at the fourth id.** Same failure as the per-expert entry: the IQ2 GPU kernel is not bit-identical to the CPU
+   path. Until that is resolved the group path cannot be enabled, because the parity gate -- not the clock -- decides.
+
+So the ordering is now explicit and evidence-backed: prefault first (measured cost), then parity (the hard one). Off by default;
+gate 15/15.
