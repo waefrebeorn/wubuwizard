@@ -80,3 +80,30 @@ Steps, each independently verifiable:
 Measured with `IN2_BATCH_SPEED`: batched forward at B=4 is **1.36x** the sequential time (79.3 vs 107.6 ms/token)
 with the expert-major bucketer correctly gated to `n_tok >= 8`. That is prompt processing, i.e. one sequence. Turning
 it into decode throughput requires the four steps above; nothing in this document is measured yet.
+
+## First two-stream result: it runs now, and it is wrong (2026-12-02)
+
+The probe stalled for hours at `IN2_KV_STREAMS=2` because `in2_conv_off()` was calling itself -- an infinite tail call, not an
+allocation bug (see the bandwidth ledger). With that fixed the probe completes in seconds:
+
+    TWO_STREAM entry base=20000 p0=3
+    TWO_STREAM stream=1 created
+    TWO_STREAM prefilled at 20000
+    TWO_STREAM solo done
+    TWO_STREAM base=20000 | stream1 row max|d|=1.000e+30 (201024/201024 differ)
+
+**Every one of the 201,024 logits differs, and the magnitude is the 1e30 sentinel** -- so the batched pass over stream 1 is
+reading memory that was never written (the base-20000 rows the solo arm wrote are not the rows the batched arm reads), not
+merely computing with different rounding. That is a stronger failure than "close but not equal": it says the base/stream
+wiring is not reaching the attention bound in the batched path at all.
+
+Next probes, in order:
+1. Print `in2_stream_current()` and `in2_stream_base()` inside the batched pass, per layer, and confirm they are 1 and 20000 --
+   the cheap way to tell "wrong stream" from "right stream, wrong rows".
+2. Check the row pointer: stream 1's `kv->k` is *shared* with stream 0 (that was the point of `in2_stream_new`), so if the
+   batched path dereferences `g_kv` instead of the current stream's `kv`, it silently reads stream 0's rows.
+3. Only then look at `jlo`: if the bound is right and the pointers are right, the remaining suspect is `POS(t)` in the batched
+   attention, where the batch's positions are 20000..20003 while `pos0` is 20000.
+
+Status: **unverified and currently wrong.** Nothing depends on it (default `n_stream = 1`), but no throughput claim may be made
+from this path until a row matches.
