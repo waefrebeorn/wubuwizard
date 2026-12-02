@@ -423,3 +423,29 @@ overlap anything with it.
 That fixes the design target: the card must be given work it can run *while* the host pipeline continues (async submit, join once
 per token, not per layer), which is precisely what `wubu_cuda_lane_submit()`/`wubu_cuda_lane_join()` exist for and what nothing
 calls. Per-layer synchronous grouping is now measured and rejected.
+
+## IQ2 parity: the card is 1.3-2.3 % off, so the expert path is ruled out by precision (2026-12-02)
+
+`IN2_GRP_PARITY=1` compares the group call's output against `in2_matvec_quant` (host) element by element, on real weights, in the
+lane decode actually runs:
+
+    GRPPARITY max|d|=9.115e+02  rel=1.333e-02   refmax=6.838e+04
+    GRPPARITY max|d|=2.801e+03  rel=2.177e-02   refmax=1.287e+05
+    GRPPARITY max|d|=7.338e+02  rel=1.379e-02   refmax=5.320e+04
+
+**1.3-2.3 % is not rounding.** fp32 accumulation-order differences land at 1e-7; this is the CUDA IQ2 kernel accumulating through
+lower precision (fp16 block scales / dp4a style) while the host accumulates in f32. For comparison, the q8_0 path measured
+`max|d| = 0.000e+00` on the same probe harness -- so the two kernels are simply different numerics, not the same math at different
+speed.
+
+Consequences, stated once so nobody re-opens this by feel:
+
+- The IQ2 expert offload can **never** be enabled as a default: it changes the model's outputs by ~1 %, which is 1000x the oracle
+  gate's tolerance. Speed is irrelevant to that decision.
+- Writing an f32-accumulate IQ2 CUDA kernel would restore parity but give up the precision-mode speed kernel -- that is a real
+  option, not a free one, and worth doing only if the expert path is the decided target.
+- **The q8_0 side is the opposite: bit-identical and 4.3x faster.** That is where the GPU belongs today, and the tandem module is
+  already exact there (`max|d| 0.0`, gate 15/15).
+
+So the GPU programme splits cleanly: exact-and-faster for q8_0 (ship), near-but-not-exact for IQ2 experts (hold, or pay for an
+f32 kernel). Nothing about that is a measurement gap any more.

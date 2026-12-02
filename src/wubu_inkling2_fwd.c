@@ -5266,7 +5266,31 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                  * hook was attached to a path decode never takes. 83 % of decode thread-time is here and in `down` (PARTS:
                  * gu 1.572 s + dn 0.754 s of 2.8 s for 8 tokens), so this is the only place an offloaded GEMV can matter. */
                 if (grp_ok) {
-                    /* gk already holds this expert's gate_up from the single group launch */
+                    /* gk already holds this expert's gate_up from the single group launch. Ask the existing probe what the
+                     * card's answer differs by, on the real weights, in this lane -- parity is the blocker, not speed. */
+                    in2_moe_gpu_probe(ctx, &L->gate_up, (int64_t) e * 2 * DFF * d, x + (size_t) t * d, 1, 2 * DFF, d, gk,
+                                      il, e, L->gate_up.info ? L->gate_up.info->ggml_type : -1);
+                    if (k == 0 && getenv("IN2_GRP_PARITY")) {
+                        /* The card's own answer against the host's, on the real weights, element by element. This is the parity
+                         * question that decides whether the group path can ever be enabled -- and it says nothing about speed. */
+                        float *ref = (float *) malloc(sizeof(float) * (size_t) (2 * DFF));
+                        if (ref) {
+                            if (in2_matvec_quant(ctx, &L->gate_up, (int64_t) e * 2 * DFF * d, x + (size_t) t * d, 2 * DFF, d,
+                                                 ref) == WUBU_INKLING2_OK) {
+                                double mx = 0, sc = 0;
+                                for (int i = 0; i < 2 * DFF; ++i) {
+                                    double dd = (double) gk[i] - (double) ref[i];
+                                    if (dd < 0) dd = -dd;
+                                    if (dd > mx) mx = dd;
+                                    double rr = (double) ref[i];
+                                    if (rr < 0) rr = -rr;
+                                    if (rr > sc) sc = rr;
+                                }
+                                fprintf(stderr, "GRPPARITY max|d|=%.3e rel=%.3e refmax=%.3e\n", mx, sc > 0 ? mx / sc : 0.0, sc);
+                            }
+                            free(ref);
+                        }
+                    }
                 } else if (getenv("IN2_MOE_GPU") &&
                     in2_moe_gpu_gate_up(ctx, &L->gate_up, (int64_t)e * 2 * DFF * d, x + (size_t)t * d, 1, 2 * DFF, d, gk,
                                         L->gate_up.info ? L->gate_up.info->ggml_type : -1) == 0) {
