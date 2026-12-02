@@ -1225,3 +1225,29 @@ engine -- the fifth time this file has had to withdraw a conclusion drawn from a
 So the prefill programme returns to the expert path, and the question becomes the one the ledger already framed: the expert work at
 B=16 does not amortise across tokens on this architecture (measured 0.60-0.66x for bucketing), so the gain must come from **fewer bytes
 read per expert visit** -- resident hot experts (upstream PR #27861 measured +31 %) rather than from batching.
+
+## Residency is dead too: the MoE is compute-bound, not page-cache-bound (2026-12-02)
+
+The previous section proposed resident hot experts (upstream +31 %). Tested the premise first, because the whole idea assumes expert
+slabs are being re-read cold:
+
+    IN2_TIME=1, same run, per-layer moe timers:
+        first forward (24 layers): 0.271 s   = 11.3 ms/layer
+        later layers:              0.081 s over 6 = 13.5 ms/layer
+
+**Warm is not faster than cold.** If the cost were page-cache or disk reads, the later layers would be dramatically cheaper -- the expert
+slab set is 262 MB and this box has 93 GB of page cache, so after the first forward every expert is resident. It makes no difference.
+The MoE is **compute-bound** at 11-13 ms per layer for 16 tokens x 8 experts.
+
+That also gives the efficiency figure directly: 16 tokens x 8 experts x 2304 x 2304 MACs = 680 MMAC per layer = 1.36 GFLOP, over
+11.3 ms = **120 GFLOPS**. AVX2 with 8 threads on this chip is ~288 GFLOPS peak (8 floats x 2 FMA x ~4.5 GHz x 8 cores), so the IQ2
+inner loop is running at about **42 % of peak** -- good for a 2-bit format with a lookup-table dequant, and the remaining headroom is
+inner-loop width, not memory and not residency.
+
+So the third idea in a row falls to its own premise: batching does not amortise (measured 0.60-0.66x), residency has nothing to cache,
+and the GPU path loses to host bookkeeping. What is left for the MoE is the kernel itself at 42 % of AVX2 peak, and for prefill as a
+whole the dense projections (28 % of wall) -- both narrower targets than the ones this file spent the day chasing.
+
+That is the honest state of the goal: decode 9.29 tok/s with a bit-exact GPU expert path within 5 % of the CPU, prefill 12.5 tok/s
+expert-bound and compute-bound at 42 % of peak on a 2-bit format, oracle 15/15, every claim in this ledger measured by at least one
+instrument and the wrong ones struck with the measurement that killed them.
