@@ -38,6 +38,19 @@ typedef struct {
 
 static const uint8_t ksign_mask[8] = {1, 2, 4, 8, 16, 32, 64, 128};
 
+/* +/-1 expansion of a sign byte, for the dpbusd path: it negates the ACTIVATION (the weight must stay the unsigned
+ * operand), and negating an int8 is exact only off -128 -- which the quantiser already excludes by clamping to
+ * [-127,127] (wubu_act_quant.c:73-74). That clamp is load-bearing for this kernel. */
+static int8_t g_sign_pm1[256][8];
+static void in2_sign_pm1_init(void)
+{
+    static int done = 0;
+    if (done) return;
+    for (int v = 0; v < 256; ++v)
+        for (int j = 0; j < 8; ++j) g_sign_pm1[v][j] = (int8_t)((v & (1 << j)) ? -1 : 1);
+    done = 1;
+}
+
 static const uint64_t iq2s_grid[1024] = {
 #include "iq2s_grid.inc"
 };
@@ -48,6 +61,51 @@ static const uint32_t iq3s_grid[512] = {
 
 /* Read-only accessor so a bench can decode the same grid without duplicating 1024 entries. */
 const uint64_t *wubu_iq2s_grid_ptr(void) { return iq2s_grid; }
+
+#include <immintrin.h>
+
+/* Tiled: the weight side (grid loads + sign mask) is decoded once per (block, group) and then nt tokens are folded
+ * through the same registers. This is the structure upstream's panel actually has; the per-token version above
+ * decodes W again for every token, which is where its remaining cost sits. */
+void wubu_vec_dot_iq2_s_q8_k_dpbusd_nt(int n, float *out, int nt, const void *w, const void *const *q8p)
+{
+    in2_sign_pm1_init();
+    const int nb = n / QK_K;
+    for (int t = 0; t < nt; ++t) out[t] = 0.0f;
+    const unsigned char *x = (const unsigned char *) w;
+    for (int i = 0; i < nb; ++i) {
+        const unsigned char *blk = x + (size_t) i * (int) sizeof(wubu_block_iq2_s);
+        const float dx = gguf_f16_to_f32(*(const uint16_t *)(const void *) blk);
+        const unsigned char *qs = blk + 2, *qh = blk + 2 + 64, *sc = blk + 2 + 72;
+        const unsigned char *signs = qs + QK_K / 8;
+        for (int ib32 = 0; ib32 < 8; ++ib32) {
+            const uint64_t *G = wubu_iq2s_grid_ptr();
+            const __m256i W = _mm256_set_epi64x(
+                (long long) G[qs[ib32*4+3] | ((qh[ib32] << 2) & 0x300)],
+                (long long) G[qs[ib32*4+2] | ((qh[ib32] << 4) & 0x300)],
+                (long long) G[qs[ib32*4+1] | ((qh[ib32] << 6) & 0x300)],
+                (long long) G[qs[ib32*4+0] | ((qh[ib32] << 8) & 0x300)]);
+            const __m256i M = _mm256_set_epi64x(
+                (long long) *(const uint64_t *)(const void *) g_sign_pm1[signs[ib32*4+3]],
+                (long long) *(const uint64_t *)(const void *) g_sign_pm1[signs[ib32*4+2]],
+                (long long) *(const uint64_t *)(const void *) g_sign_pm1[signs[ib32*4+1]],
+                (long long) *(const uint64_t *)(const void *) g_sign_pm1[signs[ib32*4+0]]);
+            const int ls1 = 1 + 2 * (sc[ib32] & 0xf), ls2 = 1 + 2 * (sc[ib32] >> 4);
+            for (int t = 0; t < nt; ++t) {
+                const block_q8_K *y = (const block_q8_K *) q8p[t];
+                const __m256i A0 = _mm256_loadu_si256((const __m256i *)(const void *)(y[i].qs + ib32 * 32));
+                const __m256i A = _mm256_sign_epi8(A0, M);
+                const __m256i P = _mm256_dpbusd_epi32(_mm256_setzero_si256(), W, A);
+                int32_t lanes[8]; _mm256_storeu_si256((__m256i *) lanes, P);
+                const int sumi = (ls1 * (lanes[0]+lanes[1]+lanes[2]+lanes[3]))
+                               + (ls2 * (lanes[4]+lanes[5]+lanes[6]+lanes[7]));
+                out[t] += dx * y[i].d * (float) sumi;
+            }
+        }
+    }
+    for (int t = 0; t < nt; ++t) out[t] *= 0.125f;
+}
+
 
 int wubu_vec_dot_iq2_s_q8_k_scalar(int n, float *s, const void *w, const void *q8)
 {

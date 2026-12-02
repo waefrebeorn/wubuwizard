@@ -2245,3 +2245,26 @@ Corrected standing of the whole panel thread, after three days:
 The next step is the one that has been deferred all day because the numbers kept moving, and now the numbers agree: wire `dot_dpbusd_iq2s_nt`
 into the expert path behind an env var, gate it at 15/15, and measure wall clock with the same A/B discipline. The bench has done its job; the
 question it could not answer is whether the per-core multiple survives call-site reality.
+
+## The tiled kernel now lives in its owner, single copy, 14.86 GMAC/s bit-exact (2026-12-02)
+
+`wubu_vec_dot_iq2_s_q8_k_dpbusd_nt()` moved out of the bench and into `src/wubu_vecdot_iq.c`, which already owns `iq2s_grid`, `ksign_mask`
+and the scalar reference. The bench now calls the production function instead of carrying its own copy -- one owner per concern, and the
+measurement still reproduces:
+
+    tiled nt   : 0.121 s  14.86 GMAC/s   5.52x vs scalar, 1.43x vs dpbusd/row
+    tiled exact: YES -- worst |d| = 0
+
+The +/-1 sign table is initialised once behind `in2_sign_pm1_init()`, and the comment beside it records the precondition that makes the whole
+thing exact: **the quantiser clamps q8_K to [-127,127], so negating the activation can never hit -128.** That clamp is now load-bearing for a
+kernel that exists, not for a prototype, and the note sits where someone editing the quantiser will see it.
+
+State of this thread, precisely: the kernel is **owned, tested, bit-exact, single-copy, and not yet called by the engine.** Wiring it into the
+MoE requires gathering the tokens that chose a given expert and handing them to one call -- the same per-expert grouping `in2_moe_batch`
+already builds (and which measured neutral on its own, precisely because the kernel it feeds was the per-token one). The kernel and the grouping
+are the two halves that were each neutral alone, and neither has yet been measured together.
+
+That is the next experiment and it is a clear one: `IN2_MOE_BATCH=1` (grouping) + the dpbusd kernel (rate), one env var each, measured
+separately and then together, with the oracle gate at 15/15 as the only entry ticket. If the per-core 4x survives the call site, prefill goes
+~52 ms -> ~34 ms per layer; if it does not, that is the single most informative negative this engine can produce, because it would say the
+bottleneck is neither the kernel nor the grouping but something at the boundary between them.
