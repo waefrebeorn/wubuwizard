@@ -1734,3 +1734,28 @@ The remaining 2x is a memory-traffic and call-granularity problem, exactly as th
 denominator for measuring progress on it is trusted: 52.443 GMAC, identical at every thread count, printed with the run.
 
 Eleven corrections today. The last one was architectural and got fixed rather than annotated, which is the only version that pays forward.
+
+## The traffic probe does not work, and the 52 %-of-ceiling figure stays an assumption (2026-12-02)
+
+Added a privilege-free proxy: `ru_minflt x 4 KiB` at exit should bound the bytes pulled through the page tables for mmap'd weights.
+It reports:
+
+    CS TRAFFIC 0.45 GB touched (108982 minor faults x 4 KiB), 0.01 B/MAC
+
+That is impossible -- 52.4 GMAC at the model's own 2-bit density cannot be done from 0.45 GB, and the model file is 8.49 GB. So the proxy
+is invalid for this workload: minor faults do not account for weight traffic when pages are populated in bulk (`MADV_WILLNEED`,
+fault-around) or when the reads are served through a largepage mapping. A counter that cannot reach the lower bound of what is physically
+required is not measuring traffic.
+
+**Consequence, stated rather than papered over: there is no measured byte count for this engine on this box.** `perf` and `ncu` are both
+unavailable here (the GPU profiler refuses on sm_120 and the counter interface denies user access), so DRAM traffic has no instrument.
+Which means:
+
+- "52 % of the 73 GMAC/s DRAM ceiling" is an inference that **assumes ~1 byte per MAC**. It is consistent with the wall time and the ceiling,
+  and it is not a measurement. It stays in this file labelled that way.
+- The MAC count (52.443 GMAC) and the wall time (1.39 s at 8 threads, 5.16 s at 1) are measured, path- and thread-independent, and can be
+  quoted without qualification.
+
+The honest ranking is therefore unchanged but properly labelled: ~38 GMAC/s of measured throughput, against a ceiling whose byte-per-MAC
+assumption is the one unverified link. If a future session gets a working counter, the first thing to settle is bytes per MAC for the dense
+tensor type versus the expert type -- 1.06 versus 0.25 changes every conclusion about which half of the engine to attack.

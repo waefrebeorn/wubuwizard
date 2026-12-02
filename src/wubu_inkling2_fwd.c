@@ -67,6 +67,7 @@ static int in2_f16_dispatch_m(long long ident, const void *w, long long wbytes,
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#include <sys/resource.h>
 
 #include "wubu_inkling2.h"
 
@@ -205,6 +206,13 @@ void in2_cs_report(void)
     fprintf(stderr, "CS MAC RATE %.1f GMAC/s (thread-seconds basis; compare against tools/membw, ~73 GMAC/s DRAM)\n",
             tot_all > 0.0 ? macs_all / tot_all / 1e9 : 0.0);
     fprintf(stderr, "CS %-28s ent     ni x no      calls      sec     us/call\n", "tensor");
+    /* Traffic proxy with no privileges: every first touch of an mmap'd weight page is a minor fault, so ru_minflt x 4 KiB
+     * bounds the bytes the run actually pulled through the page tables. Without this, "bytes per MAC" is an assumption
+     * dressed as a measurement -- and assuming 1 B/MAC is what produced the 52%-of-ceiling figure. */
+    { struct rusage _ru; double _pg = 0.0;
+      if (getrusage(RUSAGE_SELF, &_ru) == 0) _pg = (double) _ru.ru_minflt * 4096.0;
+      fprintf(stderr, "CS TRAFFIC %.2f GB touched (%.0f minor faults x 4 KiB), %.2f B/MAC\n",
+              _pg / 1e9, _pg / 4096.0, (double) __atomic_load_n(&in2_tot_macs, __ATOMIC_RELAXED) > 0 ? _pg / (double) __atomic_load_n(&in2_tot_macs, __ATOMIC_RELAXED) : 0.0); }
     fprintf(stderr, "CS TRUE TOTAL %lld calls, %.3f GMAC (path- and thread-independent)\n",
             (long long) __atomic_load_n(&in2_tot_calls, __ATOMIC_RELAXED), (double) __atomic_load_n(&in2_tot_macs, __ATOMIC_RELAXED) / 1e9);
     for (int i = 0; i < m && i < 12; ++i) {
