@@ -116,9 +116,16 @@ static void in2_mix(const float *blocks, int n_blocks, int block_stride, int pos
 static float *g_logits_all = NULL;
 void in2_set_logits_all(float *p) { g_logits_all = p; }
 
+/* Every return path from in2_forward_at must close the per-forward bracket, and this function has many returns; a
+ * cleanup-attributed local does it once instead of at each of them. */
+static void in2_fwd_split_cleanup(int *ntok) { extern void in2_fwd_split_end(int); in2_fwd_split_end(*ntok); }
+
 int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
                    const int *tokens, int n_tok, int pos0, float *h, float *logits)
 {
+    extern void in2_fwd_split_begin(void);
+    in2_fwd_split_begin();
+    __attribute__((cleanup(in2_fwd_split_cleanup))) int _in2_split_tok = n_tok;
     { static long _nf = 0; if (getenv("IN2_PATH") && _nf < 3)
         fprintf(stderr, "PATH in2_forward_at n_tok=%d pos0=%d call=%ld\n", n_tok, pos0, _nf);
       ++_nf; }

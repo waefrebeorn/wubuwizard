@@ -1451,6 +1451,34 @@ static void in2_region_dump(void)
 
 static long long g_eg_try, g_eg_nosym, g_eg_noraw, g_eg_nomap, g_eg_ok;
 static int g_ph_on = -1;
+
+/* Per-FORWARD split of the phase counters. The aggregate PHASE line spans every forward in a run -- prefill plus an unknown
+ * number of single-token steps -- so no per-token rate can be derived from it (dividing one by the prompt length produced
+ * 898 GFLOPS on a 288-GFLOPS chip). This brackets one forward and prints the delta, which is the only form the numbers are
+ * meaningful in. */
+static double g_ph_base[6];
+static int g_fwd_split = -1;
+
+void in2_fwd_split_begin(void)
+{
+    if (g_fwd_split < 0) {
+        g_fwd_split = getenv("IN2_FWDSPLIT") != NULL;
+        if (g_fwd_split && g_ph_on < 0) g_ph_on = 1;   /* the phase counters are only accumulated when the profiler is on */
+    }
+    if (!g_fwd_split) return;
+    for (int i = 0; i < 6; ++i) g_ph_base[i] = g_ph[i];
+}
+
+void in2_fwd_split_end(int n_tok)
+{
+    if (g_fwd_split != 1) return;
+    static int n;
+    const double moe = g_ph[1] - g_ph_base[1], nt = g_ph[4] - g_ph_base[4];
+    const double d = n_tok > 0 ? (double) n_tok : 1.0;
+    fprintf(stderr, "FWDSPLIT #%d n_tok=%3d  moe=%.3f s (%.3f ms/tok)  nt=%.3f s (%.3f ms/tok)\n",
+            ++n, n_tok, moe, moe * 1000.0 / d, nt, nt * 1000.0 / d);
+}
+
 static __thread int g_ph_depth;
 
 typedef struct { double t0; int idx; } in2_ph_scope;

@@ -1479,3 +1479,27 @@ prefill from generation. The fix is small and is the next step -- print `moe` an
 Recorded as a near-miss rather than a finding. This is the sixth time today a number had to be withdrawn, and the first time the sanity
 check (a rate above hardware peak is impossible) caught it before it was written down. That check is cheap and belongs in the habit: any
 derived throughput above the machine's peak means the denominator is wrong, always.
+
+## Per-forward split instrumented (`IN2_FWDSPLIT=1`) -- and it disagrees with the per-layer timer by 2x (2026-12-02)
+
+The aggregate phase counters cannot yield a per-token rate, so the bracket is now taken around one forward. `in2_fwd_split_begin/end`
+in `wubu_inkling2_fwd.c`, called from `in2_forward_at` through a cleanup-attributed local (that function has many returns; one
+attribute closes the bracket on all of them), printing the delta:
+
+    FWDSPLIT #1 n_tok=17  moe=0.571 s (33.585 ms/tok)  nt=0.347 s (20.411 ms/tok)
+
+Two facts come out of it at once:
+
+- **A forward with n_tok=17 costs 33.6 ms/token in the MoE and 20.4 ms/token in the dense `nt` entry.** Not the 17 ms I was about to
+  quote, and not derived from a run that mixed prefill with generation.
+- **The per-layer `IN2_TIME` timer says 0.271 s for the same 16 tokens (16.9 ms/token).** The two instruments differ by 2x on nominally
+  the same quantity, which means one of them is measuring something narrower: the `moe L%d` line is printed around part of the MoE
+  (gate_up/down) while `g_ph[1]` brackets the whole expert stage including routing, packing and the accumulate. Until that is resolved,
+  neither number may be quoted as "the MoE cost", and this is the seventh disagreement today.
+
+Also noted: only one `FWDSPLIT` line prints for a 17-token prefill plus generation, so the decode steps go through a different entry
+(`in2_forward_one` or the token loop inside the generator) and are not bracketed. The instrument covers prefill only until that entry is
+found -- which is stated here rather than assumed away.
+
+The instrument stays behind `IN2_FWDSPLIT` (off by default) and is the correct basis for the next measurement round: bracketing both
+entries, then reconciling the 2x against the per-layer timer before any throughput figure is derived from either.
