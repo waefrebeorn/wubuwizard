@@ -1503,7 +1503,7 @@ void in2_ph3_begin(void) { g_ph3_t0 = omp_get_wtime(); }
 void in2_ph3_end(void) { if (g_ph3_t0 > 0.0) { g_ph[3] += omp_get_wtime() - g_ph3_t0; g_ph3_t0 = 0.0; } }
 
 static double g_fwd_mark[2];   /* 0 = end of prologue/embedding, 1 = end of the layer loops */
-void in2_fwd_mark(int i) { if (i >= 0 && i < 2) g_fwd_mark[i] = omp_get_wtime() - g_fwd_t0; }
+void in2_fwd_mark(int i) { if (i >= 0 && i < 2) { g_fwd_mark[i] = omp_get_wtime() - g_fwd_t0; if (getenv("IN2_MARKDBG")) fprintf(stderr, "MARK %d at %.3f (t0=%.3f)\n", i, g_fwd_mark[i], g_fwd_t0); } }
 
 void in2_fwd_split_begin(void)
 {

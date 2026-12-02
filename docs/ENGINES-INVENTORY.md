@@ -1882,3 +1882,28 @@ scaling, seen at a smaller scale.
 
 Recorded with the placement fault stated rather than hidden: a mark that reads 0.000 is a mark I have not yet verified is on the live path,
 and today that exact mistake (the IQNT kernel, the ph3 branch) has already cost three probes.
+
+## Correction: prologue = 0.000 was a REAL zero, not a placement fault (2026-12-02)
+
+The previous section guessed that the prologue mark reading 0.000 was my anchor landing in the wrong function. It was wrong, and one debug line
+settled it:
+
+    MARK 0 at 0.000 (t0=298295.021)
+    MARK 1 at 1.267 (t0=298295.021)
+
+`in2_fwd_split_begin()` is called at `:131`, the first statement of `in2_forward_at`, and the mark at `:327` fires 0.000 s later. **The
+prologue -- embedding gather, KV setup, buffer allocation -- is genuinely under a millisecond for a 17-token prompt.** `global_f32` on
+`token_embd_norm.weight` is a 2304-element vector and the gather is 17 rows; there was never anything there to find.
+
+That leaves the accounting much cleaner than the previous section implied:
+
+    wall 1.279 s = moe 0.607 + nt 0.355 + layer-loop glue 0.307 + tail 0.011
+    layer-loop glue = PHASE8's mix+kv+relsink+attn+resconv 0.206 + ~0.10 s still unnamed
+    and 1.38 s process total - 1.279 s forward wall = ~0.10 s outside any forward (load, sampling, harness)
+
+So the engine's serial quarter is **inside the 24 layer iterations**, ~12.8 ms each, and the ~0.10 s that is neither moe, nt, glue nor tail is
+either the loop-core's extra passes or the full-attention layers' softmax path. Both are identifiable with one more mark; neither is the head,
+the embedding, or the prologue.
+
+Recorded because the pattern is now three-for-three today: **I guessed a fault in my instrument where there was a real measurement, and the fix
+was one debug line, not a relocation.** A number that surprises you is a hypothesis, not an error -- the difference is a probe.
