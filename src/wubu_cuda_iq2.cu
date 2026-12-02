@@ -390,8 +390,8 @@ extern "C" int wubu_cuda_resident_iq2_group(int n, const long long *idents,
  * block_q8_K layout (ggml): float d at 0, int8 qs[256] at 4, int16 bsums[16] at 260. 292 bytes.
  * IQ2 value is (db * g) with g in 0..255 and sign; q8 value is (d8 * q) with q int8. Their product summed over the
  * 32 values of a sub-block is exactly db*d8*sum(+-g*q), so the inner loop is integer and cannot lose precision. */
-__device__ __forceinline__ float iq2_q8k_row_dot(const unsigned char *row, int nb_k, const signed char *qs_base,
-                                                 const float *d_base, int bstride)
+__device__ __forceinline__ float iq2_q8k_row_dot(const unsigned char *row, int nb_k, const unsigned char *q8_base,
+                                                 int bstride)
 {
     const int lane = threadIdx.x & 31;
     const int ib = lane >> 2, l = lane & 3;
@@ -405,7 +405,9 @@ __device__ __forceinline__ float iq2_q8k_row_dot(const unsigned char *row, int n
         const float db = d * (0.5f + (float)(aux1 >> 28)) * 0.25f;
         const unsigned long long g = c_grid[(unsigned char)((aux >> (8 * l)) & 0xff)];
         const unsigned char signs = c_ksigns[(aux1 >> (7 * l)) & 127];
-        const signed char *q = qs_base + (size_t)b * 256 + ib * 32 + l * 8;
+        const unsigned char *qb8 = q8_base + (size_t)b * 292u;
+        const float d8 = *(const float *)qb8;
+        const signed char *q = (const signed char *)(qb8 + 4u) + ib * 32 + l * 8;
         int dot = 0;
         #pragma unroll
         for (int j = 0; j < 8; ++j) {
@@ -413,21 +415,20 @@ __device__ __forceinline__ float iq2_q8k_row_dot(const unsigned char *row, int n
             if (signs & (1u << j)) w = -w;
             dot += w * (int)q[j];
         }
-        acc = fmaf(db * d_base[b], (float)dot, acc);
+        acc = fmaf(db * d8, (float)dot, acc);
     }
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) acc += __shfl_down_sync(0xffffffffu, acc, off);
     return acc;
 }
 
-__global__ void iq2_q8k_gemv_kernel(const unsigned char *__restrict__ W, const signed char *__restrict__ qs,
-                                    const float *__restrict__ ds, float *__restrict__ y,
-                                    int nb_k, int N, int stride, int bstride)
+__global__ void iq2_q8k_gemv_kernel(const unsigned char *__restrict__ W, const unsigned char *__restrict__ q8,
+                                    float *__restrict__ y, int nb_k, int N, int stride, int bstride)
 {
     const int warp = threadIdx.x >> 5;
     const int row = blockIdx.x * (blockDim.x >> 5) + warp;
     if (row >= N) return;
-    const float v = iq2_q8k_row_dot(W + (size_t)row * (size_t)stride, nb_k, qs, ds, bstride);
+    const float v = iq2_q8k_row_dot(W + (size_t)row * (size_t)stride, nb_k, q8, bstride);
     if ((threadIdx.x & 31) == 0) y[row] = v;
 }
 
@@ -455,7 +456,7 @@ extern "C" int wubu_cuda_resident_iq2_group_q8k(int n, const long long *idents,
 
     /* block_q8_K is 292 bytes and NOT 4-aligned, so qs and d are staged separately: qs contiguous per block, d per block. */
     static float *q_d8 = NULL; static size_t q_d8_cap = 0;
-    const size_t qb = (size_t)nb_k * 256u;
+    const size_t qb = (size_t)nb_k * 292u;
     if (q_dx_cap < qb) {
         if (q_dx) cudaFree(q_dx);
         if (cudaMalloc(&q_dx, qb) != cudaSuccess) { q_dx = NULL; q_dx_cap = 0; return -6; }
@@ -493,20 +494,18 @@ extern "C" int wubu_cuda_resident_iq2_group_q8k(int n, const long long *idents,
         g_yp_cap = tot;
     }
 
-    const unsigned char *src = (const unsigned char *)q8k_blocks;
-    for (int b = 0; b < nb_k; ++b) {
-        memcpy(h_d + b, src + (size_t)b * 292u, sizeof(float));
-        memcpy(h_qs + (size_t)b * 256, src + (size_t)b * 292u + 4u, 256);
-    }
-    if (cudaMemcpyAsync(q_dx, h_qs, (size_t)nb_k * 256, cudaMemcpyHostToDevice, t_stream) != cudaSuccess) return -8;
-    if (cudaMemcpyAsync(q_d8, h_d, (size_t)nb_k * sizeof(float), cudaMemcpyHostToDevice, t_stream) != cudaSuccess) return -8;
+    /* ONE upload, no unpacking: the kernel reads block_q8_K in place (d at 0, qs at 4, stride 292), exactly the layout
+     * quantize_row_q8_K produced. Previously this split the blocks into a qs buffer and a d buffer and did two H2D
+     * copies per layer; small transfers have high fixed latency, and 24 layers x 3 transfers a token was most of the
+     * gap between the kernel's 4.2 ms/token and the engine's 11. */
+    if (cudaMemcpyAsync(q_dx, q8k_blocks, (size_t)nb_k * 292u, cudaMemcpyHostToDevice, t_stream) != cudaSuccess) return -8;
 
     const int warps = 8;
     for (int i = 0; i < n; ++i) {
         const size_t stride = g_iq_stride[slot[i]];
         const size_t bstride = g_iq_bstride[slot[i]];
         iq2_q8k_gemv_kernel<<<(n_out + warps - 1) / warps, warps * 32, 0, t_stream>>>(
-            (const unsigned char *)g_iq_d[slot[i]], (const signed char *)q_dx, q_d8, q_dy,
+            (const unsigned char *)g_iq_d[slot[i]], (const unsigned char *)q_dx, q_dy,
             nb_k, n_out, (int)stride, (int)bstride);
         if (cudaGetLastError() != cudaSuccess) return -9;
         if (cudaMemcpyAsync(g_yp + (size_t)i * n_out, q_dy, (size_t)n_out * sizeof(float),
@@ -528,14 +527,14 @@ struct iq2_fused_args {
 };
 
 __global__ void iq2_q8k_fused_kernel(struct iq2_fused_args a, int n, int nb_k,
-                                     const signed char *__restrict__ qs, const float *__restrict__ ds,
+                                     const unsigned char *__restrict__ q8,
                                      float *__restrict__ y, int N, int warps_per_block)
 {
     const int warp = threadIdx.x >> 5;
     const int gid = blockIdx.x * warps_per_block + warp;
     if (gid >= n * N) return;
     const int e = gid / N, row = gid - e * N;
-    const float v = iq2_q8k_row_dot(a.w[e] + (size_t)row * (size_t)a.stride[e], nb_k, qs, ds, a.bstride[e]);
+    const float v = iq2_q8k_row_dot(a.w[e] + (size_t)row * (size_t)a.stride[e], nb_k, q8, a.bstride[e]);
     if ((threadIdx.x & 31) == 0) y[(size_t)e * (size_t)N + row] = v;
 }
 
@@ -567,7 +566,7 @@ extern "C" int wubu_cuda_resident_iq2_group_q8k_fused(int n, const long long *id
     }
 
     static float *q_d8 = NULL; static size_t q_d8_cap = 0;
-    const size_t qb = (size_t)nb_k * 256u;
+    const size_t qb = (size_t)nb_k * 292u;
     if (q_dx_cap < qb) {
         if (q_dx) cudaFree(q_dx);
         if (cudaMalloc(&q_dx, qb) != cudaSuccess) { q_dx = NULL; q_dx_cap = 0; return -6; }
@@ -605,20 +604,35 @@ extern "C" int wubu_cuda_resident_iq2_group_q8k_fused(int n, const long long *id
         g_yp_cap = tot;
     }
 
-    const unsigned char *src = (const unsigned char *)q8k_blocks;
-    for (int b = 0; b < nb_k; ++b) {
-        memcpy(h_d + b, src + (size_t)b * 292u, sizeof(float));
-        memcpy(h_qs + (size_t)b * 256, src + (size_t)b * 292u + 4u, 256);
-    }
-    if (cudaMemcpyAsync(q_dx, h_qs, (size_t)nb_k * 256, cudaMemcpyHostToDevice, t_stream) != cudaSuccess) return -8;
-    if (cudaMemcpyAsync(q_d8, h_d, (size_t)nb_k * sizeof(float), cudaMemcpyHostToDevice, t_stream) != cudaSuccess) return -8;
+    /* ONE upload, no unpacking: the kernel reads block_q8_K in place (d at 0, qs at 4, stride 292), exactly the layout
+     * quantize_row_q8_K produced. Previously this split the blocks into a qs buffer and a d buffer and did two H2D
+     * copies per layer; small transfers have high fixed latency, and 24 layers x 3 transfers a token was most of the
+     * gap between the kernel's 4.2 ms/token and the engine's 11. */
+    /* Stage-level timing. The kernel measures 4.1 ms/token alone but the engine sees 11-16, and reasoning about which
+     * stage is responsible has already been wrong once, so time them: H2D, launch, D2H, and the sync that waits for all. */
+    static int stage_on = -1;
+    if (stage_on < 0) stage_on = getenv("IN2_GRP_STAGE") ? 1 : 0;
+    cudaEvent_t e0 = NULL, e1 = NULL, e2 = NULL;
+    if (stage_on) { cudaEventCreate(&e0); cudaEventCreate(&e1); cudaEventCreate(&e2); cudaEventRecord(e0, t_stream); }
+
+    if (cudaMemcpyAsync(q_dx, q8k_blocks, (size_t)nb_k * 292u, cudaMemcpyHostToDevice, t_stream) != cudaSuccess) return -8;
+    if (stage_on) cudaEventRecord(e1, t_stream);
 
     const int warps = 8;
     const int total_warps = n * n_out;
-    iq2_q8k_fused_kernel<<<(total_warps + warps - 1) / warps, warps * 32, 0, t_stream>>>(a, n, nb_k, (const signed char *)q_dx, q_d8, q_dy, n_out, warps);
+    iq2_q8k_fused_kernel<<<(total_warps + warps - 1) / warps, warps * 32, 0, t_stream>>>(a, n, nb_k, (const unsigned char *)q_dx, q_dy, n_out, warps);
     if (cudaGetLastError() != cudaSuccess) return -9;
+    if (stage_on) cudaEventRecord(e2, t_stream);
     if (cudaMemcpyAsync(g_yp, q_dy, tot * sizeof(float), cudaMemcpyDeviceToHost, t_stream) != cudaSuccess) return -10;
     if (cudaStreamSynchronize(t_stream) != cudaSuccess) return -10;
+    if (stage_on) {
+        float h2d = 0, kern = 0, rest = 0; cudaEvent_t e3; cudaEventCreate(&e3);
+        cudaEventSynchronize(e2); cudaEventRecord(e3, t_stream); cudaEventSynchronize(e3);
+        cudaEventElapsedTime(&h2d, e0, e1); cudaEventElapsedTime(&kern, e1, e2);
+        cudaEventElapsedTime(&rest, e2, e3);
+        { static long nn = 0; if (++nn % 24 == 1) fprintf(stderr, "GRPSTAGE h2d=%.3f kernel=%.3f d2h+sync=%.3f ms\n", h2d, kern, rest); }
+        cudaEventDestroy(e0); cudaEventDestroy(e1); cudaEventDestroy(e2); cudaEventDestroy(e3);
+    }
 
     for (int i = 0; i < n; ++i) memcpy(ys[i], g_yp + (size_t)i * n_out, (size_t)n_out * sizeof(float));
     return 0;

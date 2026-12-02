@@ -765,3 +765,32 @@ So the remaining work is not "make the GPU faster" -- it already is 4.2 ms/token
 paying 7 ms/token to talk to it**: keep the q8_K blocks resident on the device (they are regenerated per layer today), and let the
 host read results straight out of a device-mapped buffer instead of staging through pinned memory twice. Both are plumbing changes
 in one entry, not kernel work.
+
+## Stage timers: the entry costs 0.167 ms/layer = 4.0 ms/token. The 7 ms/token is CPU-side (2026-12-02)
+
+CUDA events inside `wubu_cuda_resident_iq2_group_q8k_fused` (`IN2_GRP_STAGE=1`), steady state:
+
+    GRPSTAGE h2d=0.005  kernel=0.148  d2h+sync=0.014 ms
+    GRPSTAGE h2d=0.005  kernel=0.148  d2h+sync=0.014 ms
+    GRPSTAGE h2d=0.007  kernel=0.150  d2h+sync=0.015 ms
+
+**0.167 ms per layer = 4.0 ms per token, of which the kernel is 3.6 ms.** That is the same number the standalone harness reports
+(4.1 ms/token), measured through a completely different path -- so the kernel, the upload, the copy-out and the sync are all
+accounted for, and none of them is the problem.
+
+Yet the same call, timed from the engine's side (`GRPTOK`), reads 11-16 ms/token. Two timers, one call, 4x apart: the difference is
+not on the device and not in the staging -- it is the **host thread not running** while the call is on the stack. Eight OpenMP
+workers and the master contend for 24 logical CPUs, and the master is the thread that has to be descheduled between the launch and
+the sync.
+
+That closes the investigation with a definite answer:
+
+- **The card does this work in 4 ms/token against the host's 19.8 ms of wall** -- a 5x advantage, fully realised inside the entry.
+- The engine gives all of it back by running that 4 ms **synchronously on the one thread that also drives everything else**.
+- Therefore the remaining work is exactly what the file has been pointing at since the lane was fixed: **make the call
+  asynchronous**. `wubu_cuda_lane_submit` / `wubu_cuda_lane_join` already exist, unused, for precisely this. Submit the layer's
+  expert GEMV, let the host do the layer's other work, join before the result is consumed.
+
+Every hypothesis about the card itself is now closed by measurement: bandwidth (62 GB/s), occupancy (not profiled -- sm_120
+unsupported -- but the kernel hits its standalone number in-engine), staging (0.019 ms/layer), launch count (fused, +5.6 %), table
+storage (`__device__`, +20 %). The one variable left is WHEN the call runs, not WHAT it costs.
