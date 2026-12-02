@@ -21,6 +21,7 @@
 #include "wubu_inkling2.h"
 
 void in2_ph3_begin(void);
+void in2_fwd_mark(int i);
 void in2_ph3_end(void);
 #include "wubu_inkling2_kv.h"
 
@@ -323,6 +324,7 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
     } while (0)
 
     /* pre-loop layers */
+    in2_fwd_mark(0);   /* end of prologue: embedding gather, KV setup, mixing buffers */
     for (int il = 0; il < cfg->loop_core_start && rc == WUBU_INKLING2_OK; ++il) RUN_LAYER(il, NULL);
     if (rc == WUBU_INKLING2_OK) { memcpy(pre_h, h, sizeof(float) * ND); pre_blocks = n_blocks; }
 
@@ -400,6 +402,7 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
     /* post-loop layers */
     for (int il = cfg->loop_core_end; il < cfg->n_layer_phys && rc == WUBU_INKLING2_OK; ++il)
         RUN_LAYER(il, NULL);
+    in2_fwd_mark(1);   /* end of the layer loops: everything after this is norm + head + sampling */
     #undef RUN_LAYER
 
     /* IN2_DUMP_FINAL=<dir>: the per-position residual after the last tail layer, before output_norm - both raw and

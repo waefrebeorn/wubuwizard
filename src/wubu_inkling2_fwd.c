@@ -1502,6 +1502,9 @@ static double g_ph3_t0;
 void in2_ph3_begin(void) { g_ph3_t0 = omp_get_wtime(); }
 void in2_ph3_end(void) { if (g_ph3_t0 > 0.0) { g_ph[3] += omp_get_wtime() - g_ph3_t0; g_ph3_t0 = 0.0; } }
 
+static double g_fwd_mark[2];   /* 0 = end of prologue/embedding, 1 = end of the layer loops */
+void in2_fwd_mark(int i) { if (i >= 0 && i < 2) g_fwd_mark[i] = omp_get_wtime() - g_fwd_t0; }
+
 void in2_fwd_split_begin(void)
 {
     if (g_fwd_split < 0) {
@@ -1522,9 +1525,12 @@ void in2_fwd_split_end(int n_tok)
     /* wall - (moe + nt) is the quarter of a forward that no phase covers: lm_head, embedding, sampling and the
      * generator's own loop. It has never had a timer in this file, and it is the single largest unattributed block. */
     const double wall = omp_get_wtime() - g_fwd_t0;
+    const double pre = g_fwd_mark[0], layers = g_fwd_mark[1] - g_fwd_mark[0], tail = wall - g_fwd_mark[1];
     const double out = wall - (moe + nt);
-    fprintf(stderr, "FWDSPLIT #%d n_tok=%3d  moe=%.3f s (%.3f ms/tok)  nt=%.3f s (%.3f ms/tok)  wall=%.3f s  OUTSIDE=%.3f s (%.0f%%)\n",
-            ++n, n_tok, moe, moe * 1000.0 / d, nt, nt * 1000.0 / d, wall, out, wall > 0.0 ? 100.0 * out / wall : 0.0);
+    fprintf(stderr, "FWDSPLIT #%d n_tok=%3d  moe=%.3f s (%.3f ms/tok)  nt=%.3f s (%.3f ms/tok)  wall=%.3f s  OUTSIDE=%.3f s (%.0f%%)\n"
+            "         prologue=%.3f layers=%0.3f tail=%.3f  (outside splits into prologue + (layers - moe - nt) + tail)\n",
+            ++n, n_tok, moe, moe * 1000.0 / d, nt, nt * 1000.0 / d, wall, out, wall > 0.0 ? 100.0 * out / wall : 0.0,
+            pre, layers, tail);
 }
 
 static __thread int g_ph_depth;

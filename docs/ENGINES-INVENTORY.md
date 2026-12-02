@@ -1857,3 +1857,28 @@ Worth stating plainly, because it cost three probes to establish: the head was t
 matrix *sounds* expensive), and it is 6 %. The intuition that "the biggest matrix must be the biggest cost" was wrong, which is why the
 budget is worth closing with instruments instead of shapes. The engine's own numbers have now contradicted my reading of the code three
 times today -- the 17x per-call spread, the 6.8x kernel gap, and this.
+
+## The outside quarter is inside the layer loop; the head and the prologue are 1 % (2026-12-02)
+
+Marks at the end of the prologue and at the end of the layer loops (first `RUN_LAYER` and after the post-loop layers) split the remainder:
+
+    FWDSPLIT #1 n_tok=17  moe=0.582  nt=0.348  wall=1.249  OUTSIDE=0.319 (26%)
+             prologue=0.000  layers=1.237  tail=0.011
+
+- **tail = 0.011 s (1 %)** -- norm + head + logits. Confirms the direct `HEADCHUNK` measurement (0.069 s across the whole run) and finally
+  kills the "the head is the quarter" hypothesis with a number instead of a branch reading.
+- **layers = 1.237 s** against moe + nt = 0.930 s, so **0.307 s of the layer loop is work that neither phase covers**.
+- prologue reads 0.000, which is a placement fault on my side (the anchor line I used is not on this path), not a measurement of zero; the
+  embedding gather is therefore still unmeasured but is bounded by whatever is left after the per-layer glue.
+
+Cross-checked against `PHASE8` at the same thread count -- `mix 0.009 + kv 0.063 + relsink 0.021 + attn 0.106 + resconv 0.007 = 0.206 s`
+beyond the `q`/`gate_wo` that belong to `nt` -- leaves roughly **0.10 s still unnamed even inside the layer loop**. So the serial quarter is
+distributed: ~0.21 s of attention/KV/residual plumbing plus ~0.10 s of something with no scope at all.
+
+The practical consequence: **the win is not one block, it is 24 repetitions of a small one.** 0.307 s / 24 layers = 12.8 ms per forward per
+layer outside the two big phases, and each of those pieces (KV append, the residual-sink mix, the sliding-window attention) is short enough
+that per-call overhead and narrow parallelism plausibly dominate their own arithmetic -- which is the same pathology as the 4.8-of-8 thread
+scaling, seen at a smaller scale.
+
+Recorded with the placement fault stated rather than hidden: a mark that reads 0.000 is a mark I have not yet verified is on the live path,
+and today that exact mistake (the IQNT kernel, the ph3 branch) has already cost three probes.
