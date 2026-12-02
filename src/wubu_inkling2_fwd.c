@@ -545,7 +545,7 @@ static int in2_moe_gpu_gate_up(gguf_ctx *ctx, wubu_in2_tensor_t *t, int64_t elem
 {
     if (!wubu_cuda_resident_iq2_matvec) return -1;
     if (!getenv("IN2_MOE_GPU")) return -1;
-    if (ty != 16 || nb != 1 || d <= 0 || (d % 256)) return -1;
+    if (ty != 16 || d <= 0 || (d % 256) || nb < 1) return -1;
     const int64_t rb = gguf_raw_size(ty, d);
     const unsigned char *base = wubu_inkling2_map_ptr(ctx, t);
     if (rb <= 0 || !base) return -1;
@@ -567,6 +567,23 @@ static int in2_moe_gpu_gate_up(gguf_ctx *ctx, wubu_in2_tensor_t *t, int64_t elem
             }
         }
     }
+    /* Batched tokens: the nt kernel decodes each weight block ONCE and folds nb activations against it -- measured
+     * 324 -> 768 GFLOPS at nb=16 with the answer bit-identical to nb=1 (max|d| 0.000e+00). This is the prefill shape,
+     * and it is where the engine is 46x behind the reference rather than 5 % behind on decode. */
+    if (nb > 1) {
+        extern int wubu_cuda_resident_iq2_q8k_nt(long long, const void *, unsigned long long,
+                                                 const void *, int, int, float *, int) __attribute__((weak));
+        if (!wubu_cuda_resident_iq2_q8k_nt) return -1;
+        const int nbk = d / 256;
+        block_q8_K *qb = (block_q8_K *) malloc(sizeof(block_q8_K) * (size_t) nbk * (size_t) nb);
+        if (!qb) return -1;
+        for (int i = 0; i < nb; ++i) quantize_row_q8_K(X + (size_t) i * d, qb + (size_t) i * nbk, d);
+        const long long idn = 0x5000 + (long long)((uintptr_t)t & 0xffff) * 256 + ex;
+        const int rc = wubu_cuda_resident_iq2_q8k_nt(idn, w, (unsigned long long)((int64_t)n_out * rb), qb, nb, d, G, n_out);
+        free(qb);
+        return rc == 0 ? 0 : -1;
+    }
+    if (nb != 1) return -1;
     const long long ident = 0x4000 + (long long)((uintptr_t)t & 0xffff) * 256 + ex;
     return wubu_cuda_resident_iq2_matvec(ident, w, (unsigned long long)((int64_t)n_out * rb), X, d, G, n_out);
 }

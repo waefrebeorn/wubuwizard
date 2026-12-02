@@ -851,3 +851,24 @@ llama.cpp's CPU path uses and the one our own batch ceiling measurement (1.57x a
 
 Next: wire it at the batched gate_up/down sites (the `in2_matvec_quant_nt` call sites), quantise the batch's activations once per
 layer rather than per expert, and measure prefill at B=16 again.
+
+## Wiring the nt kernel at the batched site: measured, and it loses 10 % -- the quantisation is per-expert (2026-12-02)
+
+Wired `iq2_q8k_nt` into `in2_moe_gpu_gate_up` for `nb > 1` (the batched/prefill lane) and measured with the engine's own A/B
+(`IN2_BATCH_SPEED=1 IN2_BATCH_B=16`):
+
+    cpu        BATCHSPEED B=16 batched=67.39 ms/tok seq=104.05 ratio=1.54x | moe batched=27.7 seq=29.3 (1.06x)
+    gpu nt     BATCHSPEED B=16 batched=73.98 ms/tok seq=107.84 ratio=1.46x | moe batched=33.5 seq=34.7 (1.04x)
+
+**Slower, and the harness already says why.** The kernel does 768 GFLOPS standalone (nt=16, bit-exact); the engine's batched MoE
+costs 33.5 ms/token through it against the CPU's 27.7. The difference is entirely in the wrapper: `in2_moe_gpu_gate_up` is called
+**once per expert**, and each call quantises that expert's whole `nb x d` activation block to q8_K -- 16 tokens x 2304 values,
+8 experts, 24 layers = ~7 M values a layer quantised eight times over for the *same* activation. The kernel never sees a warm input.
+
+The fix is structural and specific: quantise the batch's activations **once per layer** (they are identical for all eight experts --
+that is what a shared activation means) and pass the blocks down, exactly as the decode path already shares one quantised vector
+across the group. Until then the GPU nt path stays env-gated off; the kernel itself is proven and unchanged.
+
+This is the third time in this file that a GPU path lost to host bookkeeping rather than to the card, and the pattern is now
+unmistakable: the arithmetic moves at 5x to 12x the host's speed, and every wrapper that recomputes a shared input per expert pays
+it back with interest.
