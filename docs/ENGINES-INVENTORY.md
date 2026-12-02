@@ -136,3 +136,27 @@ Two things this proves, both of which contradict what was written earlier in thi
 2. **Offload dense + attention + head, keep the top few expert layers on CPU.** On this box that is worth up to 4.65x decode.
 3. **Then add the recent-expert VRAM cache** (LRU per layer, the PR #27861 shape): exact by construction, decode-only, ~67-81 %
    hit at LRU-64/128. That is the follow-on +30 %, not the first win.
+
+## Our own GPU lane was never running: a Windows DLL name on Linux (2026-12-02)
+
+Every `IN2_GPU_*` flag printed this and ran the CPU path:
+
+    WARN GPU_Q: could not load wubu_cuda.dll -- running CPU path
+
+The kernels were **already linked** -- `nm build/wubu_cuda_iq2.o` lists 13 `wubu_cuda_resident_*` symbols -- but the only route to
+them was `GetProcAddress` on `wubu_cuda.dll`. On Linux that name does not exist, so all ten function pointers stayed NULL. The
+"GPU is not faster" conclusion in this file's history came from measurements of a path that never executed.
+
+With the pointers bound to the linked symbols (`GPU_Q: no DLL, bound 8/8 linked resident kernels`):
+
+    IN2_GPU_Q=1, 8 tokens:  0.090-0.165 s/token  (11.11 tok/s at gen[2])
+    CPU, same run shape:    0.107-0.111 s/token  (9.29 tok/s)
+
+So ~1.2x, and **the tokens diverge from the start** (`id=149876` vs `id=220` at gen[0]; logits 27.13 vs 27.09, a near-tie). The GPU
+lane is therefore a different model numerically, not a faster one, and it stays opt-in behind `IN2_GPU_Q` with the gate as the
+referee. Gate with no flags: 15/15.
+
+Why ours is 1.2x where llama.cpp is 4.65x: theirs builds the **whole graph on the device** (weights resident, MoE experts split with
+`--n-cpu-moe`, one CUDA graph per step), while ours substitutes individual matvecs into a CPU-driven step, so every call pays
+launch and transfer. The gap is architecture, not kernel quality -- and the ordering in the section above still holds: make the
+device own the step, not the op.

@@ -1420,6 +1420,18 @@ static in2_ph_scope in2_ph_enter(int idx)
 static void *g_q_fn[10];
 static int   g_q_tried = 0;
 static HMODULE g_q_h;
+/* Every one of these is defined in build/wubu_cuda_iq2.o and was ALREADY LINKED into the binary, but the only way the
+ * engine reached them was GetProcAddress on a Windows "wubu_cuda.dll" -- which does not exist on Linux, so the pointers
+ * stayed NULL and every IN2_GPU_* flag silently ran the CPU path. Weak, so a CPU-only build still links. */
+extern int wubu_cuda_resident_q8_matvec(long long, const void *, unsigned long long, const float *, int, float *, int) __attribute__((weak));
+extern int wubu_cuda_resident_q6k_matvec(long long, const void *, unsigned long long, const float *, int, float *, int) __attribute__((weak));
+extern int wubu_cuda_resident_iq2_matvec(long long, const void *, unsigned long long, const float *, int, float *, int) __attribute__((weak));
+extern int wubu_cuda_resident_iq4xs_matvec(long long, const void *, unsigned long long, const float *, int, float *, int) __attribute__((weak));
+extern int wubu_cuda_resident_q2_matvec(long long, const void *, unsigned long long, const float *, int, float *, int) __attribute__((weak));
+extern int wubu_cuda_resident_iq2s_matvec(long long, const void *, unsigned long long, const float *, int, float *, int) __attribute__((weak));
+extern int wubu_cuda_resident_q4k_matvec(long long, const void *, unsigned long long, const float *, int, float *, int) __attribute__((weak));
+extern int wubu_cuda_resident_q5k_matvec(long long, const void *, unsigned long long, const float *, int, float *, int) __attribute__((weak));
+
 static void *in2_qsym(int ty);
 
 /* Resolve any other entry point from the same lane library (the handle is created once, in in2_qsym). */
@@ -1438,7 +1450,22 @@ static void *in2_qsym(int ty)
         /* A .so that does not load must SAY SO. Measured twice this session: an undefined symbol made dlopen fail and
          * every "GPU" number afterwards was the CPU path, silently, with the flag set. An instrument that did not load
          * is not evidence, and it cannot be allowed to look like one. */
-        if (!h && getenv("IN2_GPU_Q")) fprintf(stderr, "WARN GPU_Q: could not load %s -- running CPU path\n", nm ? nm : "wubu_cuda.dll");
+        if (!h) {
+            /* No DLL on Linux: bind the kernels that are already linked in, instead of giving up. This is the whole reason
+             * the GPU lane measured as "no faster than CPU" -- it never ran at all. */
+            g_q_fn[0] = (void *)(size_t) wubu_cuda_resident_q8_matvec;
+            g_q_fn[1] = (void *)(size_t) wubu_cuda_resident_q6k_matvec;
+            g_q_fn[2] = (void *)(size_t) wubu_cuda_resident_iq2_matvec;
+            g_q_fn[3] = (void *)(size_t) wubu_cuda_resident_iq4xs_matvec;
+            g_q_fn[4] = (void *)(size_t) wubu_cuda_resident_q2_matvec;
+            g_q_fn[5] = (void *)(size_t) wubu_cuda_resident_iq2s_matvec;
+            g_q_fn[6] = (void *)(size_t) wubu_cuda_resident_q4k_matvec;
+            g_q_fn[7] = (void *)(size_t) wubu_cuda_resident_q5k_matvec;
+            if (getenv("IN2_GPU_Q")) {
+                int bound = 0; for (int i = 0; i < 8; ++i) if (g_q_fn[i]) ++bound;
+                fprintf(stderr, "GPU_Q: no DLL, bound %d/8 linked resident kernels\n", bound);
+            }
+        }
         if (h) {
             g_q_h = h;
             g_q_fn[0] = (void *)(size_t)GetProcAddress(h, "wubu_cuda_resident_q8_matvec");
