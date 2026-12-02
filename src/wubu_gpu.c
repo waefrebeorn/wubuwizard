@@ -19,6 +19,18 @@
 
 #ifdef _WIN32
 #include <windows.h>
+#else
+/* The offload lane was written for the Windows build and opened the CUDA library with LoadLibraryA/GetProcAddress
+ * inside #ifdef _WIN32, so on Linux the whole lane compiled to "no GPU" and returned 0 -- on a machine with an
+ * RTX 5050 that measures 262 GB/s in a copy kernel. dlopen/dlsym are the same two calls under different names, so the
+ * portable form is a shim and one flag, not a second loader. RTLD_GLOBAL because the .so's own CUDA runtime symbol
+ * resolution needs it. */
+#include <dlfcn.h>
+#include <time.h>
+typedef void *HMODULE;
+#define LoadLibraryA(p)     dlopen((p), RTLD_NOW | RTLD_GLOBAL)
+#define GetProcAddress(h, s) dlsym((h), (s))
+#define FreeLibrary(h)      dlclose(h)
 #endif
 
 typedef int (*fn_avail)(void);
@@ -61,9 +73,8 @@ int wubu_gpu_init(void)
 {
     if (G.tried) return G.ready;
     G.tried = 1;
-#ifdef _WIN32
     const char *path = getenv("WUBU_CUDA_DLL");
-    if (!path) path = "wubu_cuda.dll";
+    if (!path) path = "libwubu_cuda.so";   /* the same library, built by tools/build_cuda_linux.sh */
     G.h = LoadLibraryA(path);
     if (!G.h) return 0;
     /* Wait policy first: cudaSetDeviceFlags only works before the context exists, and this
@@ -145,7 +156,6 @@ int wubu_gpu_init(void)
     if (name) name(dev, (int)sizeof(dev));
     fprintf(stderr, "[GPU] %s\n", dev[0] ? dev : "CUDA device ready");
     G.ready = 1;
-#endif
     return G.ready;
 }
 
@@ -212,7 +222,9 @@ static double gpu_now_ms(void)
     QueryPerformanceCounter(&c);
     return (double)c.QuadPart * 1000.0 / (double)freq.QuadPart;
 #else
-    return 0.0;
+    struct timespec t;
+    clock_gettime(CLOCK_MONOTONIC, &t);
+    return (double) t.tv_sec * 1000.0 + (double) t.tv_nsec / 1e6;
 #endif
 }
 

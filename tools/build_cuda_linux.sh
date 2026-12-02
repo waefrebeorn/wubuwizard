@@ -1,0 +1,39 @@
+#!/usr/bin/env bash
+# Build the CUDA offload library for the hosted engine on Linux.
+#
+# The lane was written against a Windows build and loaded with LoadLibraryA inside `#ifdef _WIN32`, so on Linux every
+# IN2_GPU_* switch was dead code no matter what the hardware did. src/wubu_gpu.c now shims LoadLibraryA/GetProcAddress
+# onto dlopen/dlsym, and this script produces the library it looks for.
+#
+# -arch=compute_80 + -code=compute_80: nvcc 12.0 predates sm_120 (RTX 50-series), so the build emits PTX and the
+# installed driver JITs it. Measured on this box: a copy kernel reaches 262 GB/s that way, 5.4x the CPU's DRAM rate,
+# which is why the lane is worth having even without native SASS.
+#
+# Usage:  bash tools/build_cuda_linux.sh [out.so]
+#         WUBU_CUDA_DLL=lib/libwubu_cuda.so IN2_GPU_Q=1 ./gen_fast ...
+set -eu
+cd "$(dirname "$0")/.."
+
+OUT="${1:-lib/libwubu_cuda.so}"
+NVCC="${NVCC:-nvcc}"
+ARCH="${CUDA_ARCH:-compute_80}"
+
+SRCS=(
+  src/wubu_cuda_bridge.cu
+  src/wubu_cuda_quant.cu
+  src/wubu_cuda_iq2.cu     # the resident per-type matvecs the engine binds by name (q8/q6k/iq2/iq4xs/q2k/q4k/q5k)
+  src/wubu_cuda_attn_ops.cu  # rope_kernel + wubu_cuda_attn_dev, referenced by the quant/bridge objects
+)
+
+mkdir -p "$(dirname "$OUT")"
+echo "[cuda] $($NVCC --version | tail -2 | head -1)"
+echo "[cuda] arch=$ARCH  out=$OUT"
+
+# -Xcompiler -fPIC is required for a shared object; keeping -O3 because the kernels are memory-bound and the unroll
+# matters more than compile time here.
+"$NVCC" -shared -Xcompiler -fPIC -arch="$ARCH" -code="$ARCH" -O3 -Iinclude -Isrc "${SRCS[@]}" -o "$OUT"
+
+echo "[cuda] built $OUT ($(stat -c %s "$OUT") bytes)"
+echo "[cuda] exported wubu_cuda_* symbols: $(nm -D "$OUT" | grep -c ' T wubu_cuda_' || true)"
+# The real smoke test is the engine itself, because the ABI is a table of function pointers, not a header:
+#   WUBU_CUDA_DLL=$PWD/$OUT IN2_GPU_TRACE=1 ./gen_fast 2 371 151451 149879
