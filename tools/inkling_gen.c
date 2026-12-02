@@ -287,7 +287,14 @@ int main(int argc, char **argv)
         const int64_t got = wubu_inkling2_prefetch_all(ctx);
         fprintf(stderr, "PREFETCH_ALL %.1f MB in %.2f s\n", (double) got / 1048576.0, wall_now() - tp0);
     }
-    float *h = (float *)calloc((size_t)cap * cfg.d_model, sizeof(float));
+    /* The hidden buffer must cover the largest batch the probes ask for, not just the CLI token count. IN2_BATCH_B=8 with a
+     * 4-token buffer was an out-of-bounds write into h (ASan: in2_rmsnorm, inkling_gen.c:339) -- the instrument corrupting
+     * itself, which read as "the engine cannot batch above 4". */
+    /* cap is const (the CLI token count); the probes can ask for a bigger batch than the prompt has tokens, and a hidden
+     * buffer sized for 4 while the probe batches 8 was an out-of-bounds write (ASan: in2_rmsnorm, inkling_gen.c:339). */
+    const int bb_env = getenv("IN2_BATCH_B") ? atoi(getenv("IN2_BATCH_B")) : 0;
+    const int cap_alloc = bb_env > cap ? bb_env : cap;
+    float *h = (float *)calloc((size_t)cap_alloc * cfg.d_model, sizeof(float));
     float *logits = (float *)calloc(cfg.vocab_size, sizeof(float));
     if (getenv("IN2_BATCH_PROBE")) {
         /* Batched (n_tok>1) vs sequential (n x 1-token) forward, in the configuration where speculation actually runs:

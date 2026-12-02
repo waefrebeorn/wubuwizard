@@ -2008,3 +2008,32 @@ heap -- the same class of mistake as the silent `return 3` and the swallowed exi
 To measure batch scaling (and therefore the right prefill chunk size) the harness must allocate `h`/`logits` for `B` tokens
 before it can ask the question. Until then the honest data is: B=4 -> 1.36-1.37x over sequential (77.9-79.5 vs 106.7-108.2
 ms/token), MoE alone only 1.07-1.09x, because 4 tokens x 8 of 256 experts leaves ~0.125 tokens per expert and nothing to reuse.
+
+## Batch scaling, measured to the end: the ceiling is 1.5x and large batches REGRESS (2026-12-02)
+
+Harness fixed (hidden buffer sized for `IN2_BATCH_B`), so the whole sweep is now honest. Four runs each, `OMP_NUM_THREADS=8`,
+performance profile, gate-green build:
+
+    B     batched      sequential    ratio     MoE batched   MoE seq   MoE ratio
+    4     77.9-79.5    106.7-108.2   1.36-1.37  29.7          32.3      1.07-1.09
+    8     74.08        99.92         1.35       30.6          28.9      0.94
+    16    67.47        105.67        1.57       28.0          30.0      1.07
+    32    66.58        100.67        1.51       28.7          28.9      1.01
+    64    87.73        102.94        1.17       48.4          29.3      0.61
+    128   86.31        103.20        1.20       47.9          29.3      0.61
+
+Three conclusions, and the third is the one that redirects the work:
+
+1. **B=16 is the optimum** (1.57x) and every larger batch is worse. There is no "bigger is better" ahead of this engine.
+2. **The MoE gets *worse* past B=32** -- 0.61x at B=64/128, i.e. 48 ms/token against 29 ms sequential. 256 experts x top-8 means
+   B=128 produces 1024 (expert, token) pairs, and the expert-major bucketer then thrashes the cache instead of reusing it. Batching
+   cannot beat sparsity: until a batch is large enough that each expert has many tokens *and* the working set still fits, per-expert
+   reuse is unavailable.
+3. **The remaining headroom is in the dense projections, not in batch size.** At B=16 the dense+attention+head part is 39 ms/token
+   batched against ~76 ms sequential (2x), while the MoE is flat. Dense weights are still read once per token because every
+   `wubu_iq_rows` call passes `nt=1`. That is the change worth making, and its ceiling is the dense part, not the whole step.
+
+So prefill on this engine, honestly: 9.4 tok/s sequential -> ~14.8 tok/s at B=16 (1.57x). A 256k prefill goes from ~7.6 h to ~4.8 h.
+Not a transform, and not nothing. The transform would be a weight-stationary quantised GEMM over the dense matrices (WuBuTiling's
+109 GFLOPS AVX2 microkernel is the measured reference point for what f32 GEMM costs on this box, and the quantised analogue does
+not exist in this tree yet).
