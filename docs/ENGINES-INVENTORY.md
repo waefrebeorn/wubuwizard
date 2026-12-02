@@ -2014,3 +2014,31 @@ neutral -- which is now explained rather than merely null.
 That also retires the "serial quarter" framing: the forward scales 4.8x on 8 threads and there is no hidden serial block left to find. What
 remains is that every layer does the same three things at the same speed, and the only way to go faster is to make one of them cheaper --
 which puts the panel/traffic argument back in play, on a proper footing this time, because the work is uniform and measurable end to end.
+
+## Where the 52 ms/layer actually goes, and why the per-call cost is the real target (2026-12-02)
+
+With the budget closed and all three instruments agreeing, the MoE half decomposes cleanly. Per layer, 17-token prefill:
+
+    136 expert matvec calls (8 experts x 17 tokens), moe ~25 ms  ->  184 us per call
+    expert tensor 2304x2304: 1.5 MB at Q2_0, 1.7 MB at IQ2_S     ->  8.1 / 9.2 GB/s per call
+    expert arithmetic: 8 x 2304 x 2304 x 17 = 722 MMAC            ->  28.9 GMAC/s
+    at ~0.3 B/MAC that is 8.7 GB/s, i.e. 12 % of the 73 GB/s DRAM ceiling
+
+So the MoE is at **12 % of DRAM and ~3 % of vector-ALU peak**, and the per-call figure is the whole story: 184 us to read 1.5 MB is 8 GB/s,
+when the same bytes at streaming rate take ~20 us.
+
+Two candidate causes were tested and eliminated:
+- **OpenMP fork/join per call.** `IN2_THREADS=8` (the engine's own persistent job pool, which avoids OMP regions entirely) is neutral against
+  `OMP_NUM_THREADS=8`: 1.364 / 1.386 s versus 1.383 / 1.401 s. The pool alone with one OMP thread is 2.94 s, so the pool is not a substitute
+  for the OMP path either.
+- **The measurement.** `CS TRUE TOTAL` (13081 calls / 52.443 GMAC, identical at 1 and 8 threads) and `PHASE` (moe + nt closes against wall)
+  agree, so the 25 ms is real work, not accounting.
+
+What is left is the kernel's amortisation: for `nt = 1` a row's IQ2/Q2_0 block is decoded and then used for **one** dot product. At `nt = 17`
+the same decode serves seventeen. That is the entire reason the dense path improves with prompt length and the expert path does not, and it is
+a *decode-amortisation* problem, not a bandwidth, ALU or scheduling problem.
+
+Which makes the honest next step a narrow one: give the expert path a multi-token call that decodes each block once and folds the tokens that
+chose that expert -- per expert, not per slot, and without changing the routing or the per-token summation order. `in2_moe_batch` exists and
+measured 0.6x at the `n_tok >= 64` gate, but that gate was measured under the *old* bucketing default; it deserves one clean A/B now that the
+default is inverted and the totals are trustworthy.
