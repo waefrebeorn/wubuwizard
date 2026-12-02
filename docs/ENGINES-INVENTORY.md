@@ -449,3 +449,26 @@ Consequences, stated once so nobody re-opens this by feel:
 
 So the GPU programme splits cleanly: exact-and-faster for q8_0 (ship), near-but-not-exact for IQ2 experts (hold, or pay for an
 f32 kernel). Nothing about that is a measurement gap any more.
+
+## Why the exact GPU path cannot move the needle on THIS model (2026-12-02)
+
+The q8_0 path is bit-exact and 4.3x faster, so the obvious next move is "route the q8_0 tensors to it". Instrumented the dispatch
+point (`Q8GEMM n=... avg=... ms`) and ran 16 tokens with `IN2_GPU_GEMM=1`:
+
+**The branch never fires: zero calls.** `in2_rows_q8()` is reached at decode for types 19/22/16 (IQ1_S / IQ2_S / IQ2_XXS), not for
+type 8 -- the Q8_0 tensors take the `in2_matvec_nt3()` three-projection path instead. So there is nothing at that site to offload.
+
+And the arithmetic that follows is the honest ceiling for this model:
+
+    Q8_0 tensors           0.36 GiB   4.5 % of weights   -> exact on the card, 4.3x
+    IQ2_XXS experts        ~83 % of decode time          -> 1.3-2.3 % off on the card
+
+An infinitely fast exact GPU path over 4.5 % of the weights is worth about 4 % end-to-end. The 83 % that would matter is the part
+the CUDA IQ2 kernel cannot reproduce in f32. **On this model, on this card, the GPU programme's ceiling is set by that precision
+split, not by kernels, placement, launch shape or dispatch.**
+
+The only ways past it, none of them free:
+1. an f32-accumulate IQ2 CUDA kernel (parity restored, the precision-mode speed kernel given up);
+2. accept the 1 % divergence and drop the oracle gate as the referee -- a decision about what this engine is for, not an
+   optimisation;
+3. a different quantisation for the expert tensors whose GPU kernel *is* exact.

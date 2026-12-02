@@ -1626,8 +1626,14 @@ static int in2_rows_q8(int ty, const void *w, int64_t rb, int n_in, int n_out, c
     /* Hundreds of output rows make a GEMM, not a GEMV: hand it to the card whole. Measured 0.20 ms against 0.86 ms on eight host
      * threads for the expert gate_up shape, and bit-identical (max|d| 0.0), so the parity gate is the referee and IN2_GPU_GEMM
      * only decides whether we use it. */
-    if (ty == 8 && n_out >= 256 && getenv("IN2_GPU_GEMM") && wubu_gemm_tandem_q8_nt(8, w, (size_t) rb, n_in, n_out, X, 1, Y, 1.0, NULL))
-        return 1;
+    if (ty == 8 && n_out >= 256 && getenv("IN2_GPU_GEMM")) {
+        const double _g0 = in2_now();
+        const int _ok = wubu_gemm_tandem_q8_nt(8, w, (size_t) rb, n_in, n_out, X, 1, Y, 1.0, NULL);
+        {   static long ng = 0; static double sg = 0;
+            if (_ok) { sg += in2_now() - _g0; ++ng;
+                if (ng % 128 == 0) fprintf(stderr, "Q8GEMM n=%ld avg=%.3f ms (n_out=%d n_in=%d)\n", ng, sg * 1e3 / (double) ng, n_out, n_in); } }
+        if (_ok) return 1;
+    }
     const int nblk = n_in / 256;
     block_q8_K *qa = (block_q8_K *) malloc(sizeof(block_q8_K) * (size_t) nblk);
     if (!qa) return 0;
