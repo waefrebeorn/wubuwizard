@@ -607,7 +607,21 @@ static int in2_moe_gpu_group(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *idx
             }
         }
     }
-    return wubu_cuda_resident_iq2_group(got, ids, ws, wbs, x, d, ys, n_out) == 0 ? 1 : 0;
+    const double _t0 = in2_now();
+    const int _rc = wubu_cuda_resident_iq2_group(got, ids, ws, wbs, x, d, ys, n_out);
+    /* Per-call cost, printed as first/max/recent so a residency hit is visibly different from a per-call upload. A first call
+     * that is 100x the rest means the slab upload is one-off; a flat profile means every call is paying it. */
+    {
+        static long n_calls = 0; static double sum = 0, mx = 0, first = -1;
+        const double dt = in2_now() - _t0;
+        if (first < 0) first = dt;
+        sum += dt; ++n_calls;
+        if (dt > mx) mx = dt;
+        if (n_calls % 64 == 0)
+            fprintf(stderr, "GRPCALL n=%ld avg=%.2f ms max=%.2f ms first=%.2f ms last=%.2f ms rc=%d\n",
+                    n_calls, sum * 1e3 / (double) n_calls, mx * 1e3, first * 1e3, dt * 1e3, _rc);
+    }
+    return _rc == 0 ? 1 : 0;
 }
 
 long in2_moe_gpu_calls = 0, in2_moe_cpu_calls = 0;

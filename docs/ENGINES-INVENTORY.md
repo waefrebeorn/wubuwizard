@@ -399,3 +399,27 @@ That is the next measurement, and it is a *trace* question, not a design questio
 
 What survives, unchanged and useful: the group call does reduce the *arithmetic* it reports (gu 1.563 -> 0.938), and the parity
 failure is still the blocker regardless.
+
+## Group call: steady state 0.58 ms, but the step gets SLOWER -- serialisation, not bandwidth (2026-12-02)
+
+Instrumented the group call itself (first / max / recent per 64 calls):
+
+    GRPCALL n=64   avg=25.19 ms  max=1516.39 ms  first=1516.39 ms  last=1.38 ms
+    GRPCALL n=128  avg=13.13 ms  max=1516.39 ms  first=1516.39 ms  last=0.58 ms
+
+So the "207 ms/token" figure in the section above was **my arithmetic, not the engine**: it divided a single 1.516 s cold start
+(first CUDA context + slot allocation + first uploads) across 8 tokens. In steady state one group call -- eight expert GEMVs --
+costs **0.58-1.38 ms**, i.e. ~0.1 ms per expert, against ~195 ms/token for the CPU gate_up.
+
+And yet a longer run is still slower:
+
+    64 tokens, OMP=8:   default 6.93 s (9.24 tok/s)     group 8.09 s (7.90 tok/s)   ids diverge at id 4
+
+**The per-call cost is not the problem; the call's serialisation is.** The group entry takes the lane mutex and synchronises once
+per layer, and that stalls the `#pragma omp parallel for` that used to overlap eight experts across eight threads. A 0.58 ms
+blocking call per layer, 24 layers, is 14 ms of hard serialisation per token -- and it removes the ability of the CPU path to
+overlap anything with it.
+
+That fixes the design target: the card must be given work it can run *while* the host pipeline continues (async submit, join once
+per token, not per layer), which is precisely what `wubu_cuda_lane_submit()`/`wubu_cuda_lane_join()` exist for and what nothing
+calls. Per-layer synchronous grouping is now measured and rejected.
