@@ -5200,7 +5200,11 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
      * at B=4, 8, 16 and 32 the bucketed MoE is 47-50 ms/token against 28-30 for the per-token path (0.60-0.66x),
      * because the router spreads 8 picks over 256 experts near-uniformly, so a batch of 32 tokens still lands ~1
      * token per expert and no slab is shared. Gated to 64 to keep the code reachable (IN2_MOE_1T forces it off). */
-    if (n_tok >= 64 && !getenv("IN2_MOE_1T")) {
+    /* OFF by default: the bucketing was measured at 0.60-0.66x and never been faster, so leaving it on the default path
+     * for long prompts was paying that regression on every prefill. Re-measured today at 256 tokens: 0.976
+     * ms/token/layer bucketed against 0.745 with IN2_MOE_1T, and the per-token figure matches the 16-token case (0.71),
+     * so the "batching" was the entire difference between short and long prompts. IN2_MOE_BATCH=1 restores it for A/B. */
+    if (n_tok >= 64 && getenv("IN2_MOE_BATCH") && !getenv("IN2_MOE_1T")) {
         rc = in2_moe_batch(ctx, m, cfg, il, x, n_tok, out, Wr, cb, gs, ds);
         free(cb); free(gs); free(ds); free(gu); free(dn); free(g); free(act); free(eo);
         if (getenv("IN2_TIME"))

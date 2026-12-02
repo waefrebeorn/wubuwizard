@@ -1376,3 +1376,31 @@ Why the MoE degrades with length is the open question, and there are two candida
 The test that separates them is cheap and is the next step: run the 256-token prompt with the identical 16 ids repeated (maximum expert
 reuse, 1) versus with 256 distinct ids (maximum diversity, 2). Same token count, same KV size, same everything else -- if the repeated-id
 run is near 0.71 ms/token/layer the cause is diversity; if it is near 0.98 the cause is cache pressure.
+
+## FIXED: the known-slower bucketing path was ON by default for long prompts -- prefill 24.79 -> 19.29 s (2026-12-02)
+
+The discriminator test settled the cause of the length degradation, and it was not either of my candidates:
+
+    256 tokens, repeated ids (max expert reuse):  0.976 ms/token/layer
+    256 tokens, distinct ids (max diversity):     0.894 ms/token/layer
+    16 tokens (for reference):                    0.71  ms/token/layer
+    256 tokens, IN2_MOE_1T (per-token forced):    0.745 ms/token/layer
+
+Diversity changes nothing (identical KV, identical length, 8 % apart = noise), so candidate 1 is dead, and candidate 2 (L3 pressure)
+cannot explain a difference that appears only between 16 and 256 tokens when the KV is the same in both 256-token runs. The difference is
+the **dispatch path**: `in2_moe_batch` is gated at `n_tok >= 64`, so every long prompt took the expert-major bucketing whose own comment
+in this file has recorded 0.60-0.66x since it was written:
+
+    /* ...47.4 ms/token against 29.7 for the per-token path (IN2_BATCH_SPEED, IN2_MOE_1T=1), a 1.6x regression that
+     * ...token per expert and no slab is shared. Gated to 64 to keep the code reachable (IN2_MOE_1T forces it off). */
+
+**A measured regression was left on the default path for long prompts.** The comment knew; the gate did not. Inverted it so bucketing
+requires `IN2_MOE_BATCH=1` and the per-token path is the default again:
+
+    256-token prompt, interleaved x2:  batch off 19.288 / 19.397 s   batch on 24.794 / 24.782 s
+    16-token prompt:                   1.396 / 1.392 s  (unchanged -- short prompts never took the gate)
+    oracle gate:                       GATE PASS 15/15
+
+That is **1.27x prefill** (11.0 -> ~14.3 tok/s at 256 tokens) from deleting a default, not from a kernel. The lesson is the one this
+ledger keeps relearning in new clothes: a documented regression is still a regression while it is enabled, and "keep the code reachable"
+is what environment variables are for. The default path should never be the one the file describes as slower.
