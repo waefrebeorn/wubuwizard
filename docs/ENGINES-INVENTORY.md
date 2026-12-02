@@ -2298,3 +2298,26 @@ The two halves have now been measured separately and both are ready:
 
 Neither has been measured together. That single experiment is the whole remaining question for this thread, and every input to it is now
 in the tree, tested, and named.
+
+## The spec above was wrong in one detail: the kernel is a vec-dot, not a matvec (2026-12-02)
+
+Reading the call site before writing the call caught it: `wubu_vec_dot_iq2_s_q8_k_dpbusd_nt(n, out, nt, w, q8p)` produces `nt` outputs for
+**one weight row** -- in the bench it is called inside a `for (r = 0; r < n_out; ++r)` loop, one row at a time. The call shape printed in the
+previous section would have handed it the whole expert slab and overwritten `G` with a single row's results, for every expert, silently.
+
+So integration needs one more piece, and it must exist before anything is wired:
+
+    void wubu_matvec_iq2_s_q8k_dpbusd(float *y, int n_out, int nt, const void *w, int64_t rb, const void *const *q8p);
+        for (r = 0; r < n_out; ++r)  wubu_vec_dot_iq2_s_q8_k_dpbusd_nt(d, y + r*nt, nt, (const char*)w + r*rb, q8p);
+
+with `y` laid out row-major (`y[r*nt + t]`) or transposed to the engine's per-token layout afterwards -- a detail that has to be decided
+against how `G` is consumed downstream, not guessed. And the row loop is where the per-call cost reappears: 8192 rows x 8 experts per layer is
+65k wrapper calls a layer, which is roughly the call count that made the per-token path slow in the first place. **A row loop that re-enters a
+function 65k times will eat the kernel's win**, so the tiling has to be inside the matvec (decode a weight block once, sweep the whole tile of
+rows and tokens) rather than wrapping the existing per-row kernel.
+
+That is a real design step, not a wiring step, and it is the honest finding of this turn: **the measured kernel is the right arithmetic at the
+right speed, but its granularity is one row, and the engine needs ~8 rows x 8 experts x 24 layers worth of them.** The next session should build
+the matvec-shaped kernel with the tile inside it, verify `worst |d| = 0` in the bench at the new granularity, and only then touch the expert
+dispatch. Doing it the other way round would have produced a 65k-call wrapper that measured slower than what it replaced, and I would have
+blamed the kernel.
