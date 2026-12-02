@@ -1191,3 +1191,37 @@ So the honest bottleneck ranking for prefill is now: **67 % non-matvec elementwi
 a quarter**, with 8 threads delivering 3.1x of 8x. The next useful measurement is a time split of the non-matvec third -- shortconv and
 softmax first, since both are already separate functions with clear entry points -- because that is the largest block and the one this
 file has never measured at all.
+
+## PHASE data: the MoE is 52-63 % of prefill after all -- correcting "matvecs are only a third" (2026-12-02)
+
+The engine has a phase profiler (`IN2_PHASE=1`, printed at exit) that covers the layer loop end to end, which the census never did.
+Same 16-token forward:
+
+    threads=8  wall 1.370 s
+      PHASE8  mix=0.009 q=0.147 kv=0.063 relsink=0.021 attn=0.106 gate_wo=0.130 resconv=0.007 mlp_moe=0.527   (sum 1.010 s)
+      PHASE   moe=0.592  nt_impl=0.353  quant_wrap=0.010
+
+    threads=1  wall 5.160 s
+      PHASE8  mix=0.008 q=0.521 kv=0.197 relsink=0.049 attn=0.090 gate_wo=0.636 resconv=0.006 mlp_moe=2.536   (sum 4.043 s)
+      PHASE   moe=2.961  nt_impl=1.658  quant_wrap=0.055
+
+Share of layer time, 8 threads: **mlp_moe 52 %**, q 15 %, gate_wo 13 %, attn 10 %, kv 6 %, relsink 2 %, conv 1 %.
+Share of layer time, 1 thread: **mlp_moe 63 %**, gate_wo 16 %, q 13 %, kv 5 %, attn 2 %.
+
+**Retracting the previous section's headline.** "Matvecs are only 33 % of the run" was computed from the CS census total (1.715 s of
+5.158 s at 1 thread). The phase profiler disagrees by a factor: `moe` alone is 2.961 s at 1 thread, and `moe + nt_impl` is 4.619 of
+4.675 s of entry time. The census undercounts the MoE because the expert matvecs are billed inside `in2_matvec_quant`'s inner loops and
+threads, not to the `in2_cs_add2` records I summed. So "a third" was a measurement artefact of the instrument, not a property of the
+engine -- the fifth time this file has had to withdraw a conclusion drawn from a number without a second instrument to check it.
+
+**What the corrected picture says, and it vindicates the original direction after a detour:**
+
+- The MoE really is the dominant cost of prefill (52-63 %), just as it is of decode (~83 % in PARTS). Both modes are expert-bound.
+- Dense attention projections are 38 % together (8 threads: q 15 + gate_wo 13 + attn 10), which is a real second target, but not the
+  first one.
+- Everything else -- kv, relsink, shortconv, mix -- is 9 % combined. There is no large unmeasured elementwise block; the 67 % I posited
+  two sections ago does not exist.
+
+So the prefill programme returns to the expert path, and the question becomes the one the ledger already framed: the expert work at
+B=16 does not amortise across tokens on this architecture (measured 0.60-0.66x for bucketing), so the gain must come from **fewer bytes
+read per expert visit** -- resident hot experts (upstream PR #27861 measured +31 %) rather than from batching.
