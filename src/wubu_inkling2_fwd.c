@@ -176,9 +176,16 @@ void in2_cs_report(void)
         while (j >= 0 && in2_cs[idx[j]].sec < in2_cs[v].sec) { idx[j + 1] = idx[j]; --j; }
         idx[j + 1] = v;
     }
-    double tot_all = 0.0; long calls_all = 0;
-    for (int i = 0; i < m; ++i) { tot_all += in2_cs[i].sec; calls_all += in2_cs[i].n; }
-    fprintf(stderr, "CS TOTAL matvec %.3f s over %ld calls in %d shapes (thread-seconds)\n", tot_all, calls_all, m);
+    double tot_all = 0.0; long calls_all = 0; double macs_all = 0.0;
+    for (int i = 0; i < m; ++i) {
+        tot_all += in2_cs[i].sec; calls_all += in2_cs[i].n;
+        macs_all += (double) in2_cs[i].ni * (double) in2_cs[i].no * (double) in2_cs[i].n;
+    }
+    /* MACs come from the census's own (ni, no, n) records, never from tensor names -- estimating them from shapes produced a
+     * figure that implied 419 GMAC/s against a 73 GMAC/s DRAM ceiling. A rate with a fabricated denominator is fiction. */
+    fprintf(stderr, "CS TOTAL matvec %.3f s over %ld calls, %.2f GMAC (thread-seconds)\n", tot_all, calls_all, macs_all / 1e9);
+    fprintf(stderr, "CS MAC RATE %.1f GMAC/s (thread-seconds basis; compare against tools/membw, ~73 GMAC/s DRAM)\n",
+            tot_all > 0.0 ? macs_all / tot_all / 1e9 : 0.0);
     fprintf(stderr, "CS %-28s ent     ni x no      calls      sec     us/call\n", "tensor");
     for (int i = 0; i < m && i < 12; ++i) {
         const struct in2_cs_rec *r = &in2_cs[idx[i]];

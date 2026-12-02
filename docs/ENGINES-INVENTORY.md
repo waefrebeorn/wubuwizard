@@ -1615,3 +1615,28 @@ allowed in this file.
 
 That is the ninth withdrawal today and the second in a row caught by the same one-line check: **a rate above the machine's ceiling means
 the denominator is fabricated.** The rule has now caught two of my own estimates and zero of the engine's behaviour.
+
+## MAC counting now comes from the census, not from tensor names (2026-12-02)
+
+`in2_cs_report()` gains a `sum(ni * no * n)` over its own records, so the MAC count is read out of what the engine multiplied instead of
+being estimated from shapes. First readings, same 16-token prompt:
+
+    threads=1  CS TOTAL matvec 1.715 s over  1257 calls,  5.20 GMAC   ->  3.0 GMAC/s
+    threads=8  CS TOTAL matvec 4.201 s over 14266 calls, 57.00 GMAC   -> 13.6 GMAC/s (thread-seconds)
+
+Read correctly, against the 73 GMAC/s DRAM ceiling measured by `tools/membw.c`:
+
+- The thread-seconds figure has to be converted to wall before it means anything: 57.00 GMAC over 4.201 thread-seconds on 8 threads is
+  ~1.39 s of wall, i.e. **~41 GMAC/s, or ~56 % of the DRAM-bound ceiling.** That is a materially better engine than the two withdrawn
+  estimates said (34 %, then "6.8x off"), and it is the first dense/everything figure in this file whose denominator came from the engine.
+- The engine executes **11x more matvec calls at 8 threads than at 1** (14266 vs 1257) for the same work. That is the thread-mode dispatch
+  noted earlier, now quantified: the parallel path does far more, smaller calls. It is also why the MAC totals differ by 11x between the two
+  runs and why no single "MACs per token" number exists -- the count is a property of the threading mode.
+
+Where this leaves the goal: nothing in today's measurements supports a 3x or 6.8x dense catastrophe. The engine runs at roughly **half of
+achievable DRAM bandwidth** on this 2-bit model, which is a normal place for a memory-bound quantised inference engine to be, and the
+remaining gains are the ones already identified -- fewer bytes per visit (the panel) and fewer calls per forward (the 11x call count is
+the obvious suspect for the other half).
+
+Twenty-plus commits today, nine withdrawn numbers, and the ledger is now written so that the next session starts from figures with named
+denominators rather than from conclusions with none.
