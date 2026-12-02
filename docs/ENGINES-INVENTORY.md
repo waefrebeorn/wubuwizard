@@ -1456,3 +1456,26 @@ What that leaves, in order of expected value and risk:
 
 Recorded so the next session does not re-derive it: the single-row dot is not the lever, the panel is, and the panel must be born
 gate-compatible.
+
+## Caught before it was recorded: the aggregate phase counters span prefill AND generation (2026-12-02)
+
+Attempted a dense-path GFLOPS figure from `PHASE nt_impl=5.513 s` over a 256-token run, dividing by 257 tokens. The result came out at
+**898 GFLOPS on a chip whose AVX2 peak is ~288**, which is the arithmetic telling me the denominator is wrong rather than the engine being
+fast.
+
+It is wrong for exactly the reason the earlier `PARTS` numbers were wrong: `PHASE` accumulates over *every* forward in the run, and the run
+generates far more tokens than the 256 in the prompt. So `nt_impl` and `moe` are totals across a prefill plus an unknown number of
+single-token forwards, and no per-token rate can be derived from them without knowing that split.
+
+What is solid, because it comes from the per-layer `IN2_TIME` timers on the *first* forward only:
+
+- MoE: **0.71 ms/token/layer** at both 16 and 256 tokens (post-fix) -> 8 experts x 2304 x 2304 MACs = 42.5 MMAC = 85 MFLOP per
+  token per layer -> **~120 GFLOPS, about 42 % of AVX2 peak.** That one is consistent from both directions.
+
+What is not yet measured, and should not be quoted until it is: the dense path's per-token rate. The instruments that exist cannot separate
+prefill from generation. The fix is small and is the next step -- print `moe` and `nt_impl` per forward (a counter and a reset, the way
+`GRPTOK` already does for the card) rather than only as a run total.
+
+Recorded as a near-miss rather than a finding. This is the sixth time today a number had to be withdrawn, and the first time the sanity
+check (a rate above hardware peak is impossible) caught it before it was written down. That check is cheap and belongs in the habit: any
+derived throughput above the machine's peak means the denominator is wrong, always.
