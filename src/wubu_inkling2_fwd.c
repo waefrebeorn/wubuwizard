@@ -3041,7 +3041,12 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                      * kernel over a q8_0 activation, 32 values per instruction -- where the loop below calls
                      * in2_dot_q8_0_f32 once per row and rebuilds f32 values from the block. Tested opt-in first
                      * because the row loop, once parallelised, is already 7.4 tok/s. */
-                    if (getenv("IN2_NO_ROWS8") == NULL && (n_in % 32) == 0) {
+                    if (getenv("IN2_NO_ROWS8") == NULL && (n_in % 32) == 0 && !getenv("IN2_GPU_NT")) {
+                        /* !IN2_GPU_NT is load-bearing: this block returns WUBU_INKLING2_OK at its end, so with the
+                         * maddubs path enabled the ty8 nt-aware GPU branch 40 lines below is unreachable — measured
+                         * 17.4 s vs 18.0 s for a 255-token prefill with and without the switch, i.e. noise, because
+                         * the switch never ran. A GPU switch must be able to override the CPU owner it is competing
+                         * with, or its number is a measurement of the CPU. */
                         const int nab = (int) (n_in / 32);
                         /* IN2_R8: where the 60 us that is NOT the kernel goes. At 1 thread this call is 295 us and
                          * at 8 threads 97 us -- 3.0x, not 8x -- so something around the kernel is serial. Time the
