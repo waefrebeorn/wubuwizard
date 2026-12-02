@@ -1665,3 +1665,23 @@ not a total. The only totals that have ever closed against wall in this file are
 Tenth withdrawal. The pattern across all ten is now unambiguous and worth the space it takes: **the arithmetic of an instrument is rarely
 wrong; what it covers, and in which units, almost always is.** Every one of today's errors was a coverage or unit mistake -- sub-stage
 timers, thread-sums, cache-resident benchmarks, fabricated denominators -- and not one was a broken clock.
+
+## FIXED: the census is master-only now, and the two thread modes finally agree (2026-12-02)
+
+`in2_cs_add2()` returns immediately when `omp_in_parallel()`. Same run, both modes:
+
+    threads=1  CS TOTAL matvec 1.708 s over 1257 calls, 5.20 GMAC
+    threads=8  CS TOTAL matvec 0.353 s over  960 calls, 4.61 GMAC
+
+Before the fix the same pair read 1257 calls / 5.20 GMAC and 14266 calls / 57.00 GMAC. The remaining difference (960 vs 1257, 4.61 vs
+5.20) is what it should be: with eight workers the master sees fewer, coarser calls, because the parallel path hands whole row ranges to
+workers that no longer record individually. **12 % apart on calls and 11 % on MACs, against 11x before** -- that is the difference between
+an instrument and an artefact.
+
+The 8-thread matvec total, 0.353 s, also matches the independent `PHASE nt` reading of 0.347 s for the same forward, so the census and the
+phase counter now agree on the dense path. That is the first time two instruments in this file have agreed without a reconciliation
+argument.
+
+Still true and still stated: the census covers ~5 GMAC against the expert path's architectural floor of 17.3 GMAC, so it remains a
+per-shape relative table and not a total. The difference from before is that the gap is now a known coverage boundary with a cause
+(the expert matvecs are billed elsewhere), not a unit error that silently doubled or decupled every number it touched.

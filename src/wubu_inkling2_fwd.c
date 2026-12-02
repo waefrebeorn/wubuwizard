@@ -153,6 +153,10 @@ static void in2_shp_add(int ni, int no, int ty, double sec)
 static void in2_cs_add2(int entry, const wubu_in2_tensor_t *t, int ni, int no, double sec)
 {
     if (!t || !t->info) return;
+    /* Master thread only. Every worker reaches this from inside the parallel regions, and letting them all add made the
+     * 8-thread census report 11.35x the calls and 10.96x the MACs of the 1-thread census for identical work -- two
+     * thread-sums wearing single-thread units, which is how "the parallel path makes 11x more calls" got written down. */
+    if (omp_in_parallel()) return;
     for (int i = 0; i < in2_cs_n; ++i)
         if (in2_cs[i].entry == entry && in2_cs[i].ni == ni && in2_cs[i].no == no && strncmp(in2_cs[i].name, t->info->name, 27) == 0) {
             in2_cs[i].sec += sec; in2_cs[i].n++; return;
