@@ -267,3 +267,31 @@ Why 6 % and not the reference's 365 %:
 
 So the GPU work is not "write faster kernels". It is: call the group entry that already exists, then move the step's boundary so the
 device runs a graph rather than a sequence of one-off GEMVs.
+
+## Batched GPU GEMM, measured with tools/gemm_gpu_probe.c (2026-12-02)
+
+The card's batched entries (`wubu_cuda_resident_q8_nt`) take nt activations and one weight read. Probe at the engine's real
+expert shape (K=2304, N=1472, q8_0, 3.4 MB weights):
+
+    nt    ms/launch   ms/token   GFLOPS
+     1      0.033       0.033     101.78
+     2      0.057       0.028     119.38
+     4      0.099       0.025     136.80
+     8      0.177       0.022     153.19
+    16      0.333       0.021     163.13
+
+So batching on the card is worth **1.57x in GFLOPS** (101.8 -> 163.1) and takes the op from 0.033 to 0.021 ms/token. Against the
+CPU's ~7.1 GMAC/s single-thread (0.48 ms for this op) the device does the same GEMV in **0.021 ms -- 22x**, and ~6x the eight-thread
+CPU figure. The device is not the problem; the dispatch is.
+
+Two defects found while measuring, both fixed:
+
+1. **nt was capped at 8** (`#define Q6K_NT_MAX 8`, with `float acc[Q6K_NT_MAX]` per thread). Raised to 16: 163.13 GFLOPS and
+   rc=0 at nt=16, where the probe had been returning rc=-11.
+2. **No Makefile rule existed for `build/wubu_cuda_iq2.o`.** `make build/wubu_cuda_iq2.o` answered "Nothing to be done" and then
+   "No rule to make target" -- so every edit to `wubu_cuda_iq2.cu` silently linked a stale artifact. Rule added, emitting PTX
+   (`compute_86`) as well as SASS because this host's card is sm_120 and JITs the PTX. Gate 15/15 after the rebuild.
+
+The engine still calls these entries one token at a time. Wiring `in2_rows_q8_nt()` (which exists and is unused) to this path, with
+`nt >= 2`, is the change that turns 0.033 ms/token into 0.021 -- and, more importantly, stops the CPU from waiting on a GEMV it
+could have handed to the card as part of a batch.

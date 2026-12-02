@@ -1210,7 +1210,7 @@ extern "C" int wubu_cuda_resident_q5k_matvec(long long ident, const void *w, uns
  *
  * Same arithmetic per token in the same block order, so each token's result should match the single-token kernel
  * exactly, not merely within tolerance. nt is capped at Q6K_NT_MAX; the caller chunks larger batches. */
-#define Q6K_NT_MAX 8
+#define Q6K_NT_MAX 16   /* raised from 8: acc[] is per-thread and 16 still fits registers; larger batches now amortise one launch over 16 tokens */
 
 __device__ __forceinline__ void q6k_lane_dot_nt(const unsigned char *block, const float *xbase, long long xstride,
                                                 int nt, int lane, float *acc)

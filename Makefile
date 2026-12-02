@@ -1542,3 +1542,10 @@ test_iq2s_q8: test_iq2s_q8_bin
 
 bench_dot_iq2s_bin: tools/bench_dot_iq2s.c $(CORE_OBJ)
 	$(CC) $(CFLAGS) -o $@ tools/bench_dot_iq2s.c $(CORE_OBJ) $(LDFLAGS)
+
+# The CUDA object had NO rule: `make build/wubu_cuda_iq2.o` answered "Nothing to be done" and "No rule to make target",
+# so edits to wubu_cuda_iq2.cu were never compiled and the engine linked a stale artifact. PTX (compute_86) is emitted
+# as well as SASS because this host's card is sm_120: the driver JITs the PTX, the sm_86 cubin is for older cards.
+build/wubu_cuda_iq2.o: src/wubu_cuda_iq2.cu
+	@mkdir -p build
+	$(NVCC) $(NVCC_FLAGS) -gencode arch=compute_86,code=compute_86 -c -o $@ $<
