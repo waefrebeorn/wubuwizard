@@ -1591,3 +1591,27 @@ once per token, which is precisely what the panel does -- not instruction-level 
 
 Eighth withdrawal of the day, and again the instrument's premise rather than its arithmetic was wrong: a benchmark is only evidence about
 the memory hierarchy it ran in. Quote the working-set size beside any bandwidth number.
+
+## The dense MAC figure is void too -- impossible-rate check again, on my own estimate (2026-12-02)
+
+Every dense throughput number in the two sections above rests on "509.6 M MACs/token", which I computed as
+`3 projections x 2304 x 3072 x 24 layers` from the *names* of the attention tensors. Test it against the measured call count:
+
+    72 dense calls per forward x 287 us = 20.7 ms
+    509.6 M MACs/token x 17 tokens      = 8.66 GMAC in 20.7 ms
+    => 419 GMAC/s against a 73 GMAC/s DRAM ceiling  -- impossible by 5.7x
+
+So the per-token MAC estimate is wrong, exactly as the previous one was, and for the same reason: I built a denominator from shapes I
+assumed rather than from what the engine actually multiplies. The type census alone contradicts it -- 747 `ty8` calls for the whole run
+is not 72 full-size 2304x3072 projections per forward across 24 layers plus generation.
+
+**What survives, and it is only this:** the dense `nt` entry costs 287 us per call, 72 calls per forward, 20.7 ms/token. Those are three
+measured numbers. Everything derived from them -- GFLOPS, percentage of ceiling, "2.96x headroom" -- is void until the call count and the
+per-call shape are read out of the engine rather than assumed from tensor names.
+
+The fix is small and already half-built: the census holds `ni` and `no` per record (`in2_cs`), so a `sum(ni*no*n)` line beside the
+existing total gives the true MAC count per forward from the engine's own records. Until that line exists, no dense efficiency claim is
+allowed in this file.
+
+That is the ninth withdrawal today and the second in a row caught by the same one-line check: **a rate above the machine's ceiling means
+the denominator is fabricated.** The rule has now caught two of my own estimates and zero of the engine's behaviour.
