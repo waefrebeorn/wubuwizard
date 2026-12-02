@@ -160,3 +160,58 @@ Why ours is 1.2x where llama.cpp is 4.65x: theirs builds the **whole graph on th
 `--n-cpu-moe`, one CUDA graph per step), while ours substitutes individual matvecs into a CPU-driven step, so every call pays
 launch and transfer. The gap is architecture, not kernel quality -- and the ordering in the section above still holds: make the
 device own the step, not the op.
+
+# Deep dive: GPU acceleration, measured on this box (2026-12-02)
+
+## The tuning surface that actually exists here
+
+`inkling2_loop` is a restrictive architecture in llama.cpp: **`-fa 1` is a CUDA error** and **any quantized KV
+(`-ctk/-ctv q8_0`) fails to create a context**, with or without FA. So two of the top-three levers in every tuning guide
+(FlashAttention, q8_0 KV) are simply unavailable for this model. What is left is placement and batch shape:
+
+    config                                pp512 t/s     pp1024 t/s    tg t/s
+    ncmoe 40                                497.87         --           21.10 (tg8)
+    ncmoe 32                                498.98        486.55        20.61
+    ncmoe 24                                498.98         --           20.61
+    ncmoe 16                                583.39        573.90        24.24
+    ncmoe 12, ub 512                        613.98         --           --
+    ncmoe 16, ub 1024                       577.99         --           --
+    ncmoe  8, ub 256                        511.21         --           --
+    ncmoe  8 (pp64)                         236.39 (pp64)  --           38.61
+    ncmoe  4 (pp64)                         307.87 (pp64)  --           44.08
+    ncmoe  4, pp512 / ub 128                OOM: "failed to allocate compute pp buffers" / CUDA error
+
+Threads stop mattering once the card owns the step: `-t` 8 / 16 / 24 at pp1024, ncmoe 16 give 570-574 t/s. The CPU-resident
+expert layers are not the prefill limit at 16; VRAM is.
+
+**Best measured on this machine: prefill 613.98 t/s (pp512, ncmoe 12), decode 44.08 t/s (short ctx, ncmoe 4).**
+Against our engine's 14.8 / 9.47 that is **41x prefill and 4.65x decode**.
+
+## What the research says reaches beyond that, and what it costs
+
+Ranked by measured effect elsewhere, with the reason it does or does not transfer here:
+
+1. **Fit the model in VRAM.** The top lever in every guide, and the one we cannot fully have: 7.89 GiB of weights + KV +
+   compute buffers > 8151 MiB. At pp512 even ncmoe 4 fails on compute buffers alone. This is why our best decode (44 t/s) comes
+   from a *small* batch and our best prefill (614 t/s) from a *mid* placement: the two optima are different configurations.
+2. **Speculative decoding / MTP** -- the only mechanism that reaches 200 t/s decode on this hardware. Arithmetic: a step must
+   stream ~1.5 GB of weights for one token, so at the ~300 GB/s class of this card the ceiling is ~200 t/s *with zero CPU cost*;
+   with 12-16 expert layers on the CPU at ~75 GB/s the honest single-token ceiling is nearer 60 t/s. Multiple accepted tokens per
+   forward is the only way past it -- llama.cpp exposes `--spec-draft-*` (draft model) but this architecture has no MTP head in
+   tree and the build has no ngram/self-draft flag.
+3. **FlashAttention** -- unavailable here (CUDA error). On architectures that support it the reported wins are +7 % decode at 44K
+   and up to 35 % from CUDA graphs alone.
+4. **Quantized KV (`-ctk/-ctv q8_0`)** -- reported +30-134 % prefill in one tuning table, and *requires* FA. Unavailable for
+   `inkling2_loop`; context creation fails.
+5. **MMQ vs cuBLAS** (`GGML_CUDA_FORCE_MMQ`, compile-time) -- matters most at small batch. Worth a rebuild test later; not yet
+   measured here.
+
+## What this means for our own engine
+
+Our GPU lane substitutes individual matvecs into a CPU-driven step (1.2x measured, tokens not identical). The reference does
+**placement + graph**: weights resident, experts split by `--n-cpu-moe`, one CUDA graph per step, and the whole step timed as one
+unit. Every number above is a *placement* result, not a kernel result -- which is the good news, because placement is a scheduler
+change, not a new math library.
+
+Concrete target for the engine: with the device owning the step, decode is bounded by which experts live where, and prefill by
+how many tokens one weight read serves. 614 t/s prefill on this card proves the hardware is not the obstacle.
