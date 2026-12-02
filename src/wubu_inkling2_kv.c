@@ -329,6 +329,15 @@ float *in2_kv_v(in2_kv_t *kv, int visit, int pos)
     return kv->v + el * (size_t)kv->dim;
 }
 
+/* f16 fidelity probe. The 1M cache costs 69 GB at f32 and 17.5 GB at q8, and q8 dies at the fourth generated token. This
+ * rounds a row through _Float16 on the way into the f32 buffer -- no memory saved, but it answers the question that decides
+ * whether a real f16 store is worth building: does 11 bits of mantissa keep the oracle's 15 tokens? Set IN2_KV_F16SIM=1. */
+static int in2_f16sim_cfg(void) { static int v = -1; if (v < 0) v = getenv("IN2_KV_F16SIM") ? 1 : 0; return v; }
+static void in2_f16_round_row(float *dst, const float *src, int dim)
+{
+    for (int i = 0; i < dim; ++i) { _Float16 h = (_Float16) src[i]; dst[i] = (float) h; }
+}
+
 void in2_kv_store_post_k(in2_kv_t *kv, int visit, int pos, const float *row)
 {
     if (!kv || (!kv->k && !kv->q8) || !row || visit < 0 || visit >= kv->n_visit || pos < 0 || pos >= kv->n_pos_max) return;
@@ -365,7 +374,8 @@ void in2_kv_store_post_k(in2_kv_t *kv, int visit, int pos, const float *row)
     }
     if (kv->q8) { kvq8_quantize_row(row, kv->kq + el * kv->rowq, kv->dim); return; }
     float *dst = kv->k + el * (size_t)kv->dim;
-    memcpy(dst, row, (size_t)kv->dim * sizeof(float));
+    if (in2_f16sim_cfg()) in2_f16_round_row(dst, row, kv->dim);
+    else memcpy(dst, row, (size_t)kv->dim * sizeof(float));
 }
 
 void in2_kv_store_post_v(in2_kv_t *kv, int visit, int pos, const float *row)
@@ -386,7 +396,8 @@ void in2_kv_store_post_v(in2_kv_t *kv, int visit, int pos, const float *row)
     }
     if (kv->q8) { kvq8_quantize_row(row, kv->vq + el * kv->rowq, kv->dim); return; }
     float *dst = kv->v + el * (size_t)kv->dim;
-    memcpy(dst, row, (size_t)kv->dim * sizeof(float));
+    if (in2_f16sim_cfg()) in2_f16_round_row(dst, row, kv->dim);
+    else memcpy(dst, row, (size_t)kv->dim * sizeof(float));
 }
 
 /* A sliding ring slot is only valid while it still holds the position asked for; once the window has moved

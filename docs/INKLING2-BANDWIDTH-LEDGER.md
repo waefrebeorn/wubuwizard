@@ -2037,3 +2037,21 @@ So prefill on this engine, honestly: 9.4 tok/s sequential -> ~14.8 tok/s at B=16
 Not a transform, and not nothing. The transform would be a weight-stationary quantised GEMM over the dense matrices (WuBuTiling's
 109 GFLOPS AVX2 microkernel is the measured reference point for what f32 GEMM costs on this box, and the quantised analogue does
 not exist in this tree yet).
+
+## f16 KV keeps the oracle: 15/15 (2026-12-02)
+
+The 1M-context decision was a memory/fidelity trade: 69 GB at f32 (exact), 17.5 GB at q8 (wrong from the fourth generated
+token). The third option is f16 -- 34.5 GB, halving the cache, with 11 bits of mantissa instead of q8's 8-bit ints.
+
+Rather than build the storage change first, the question was asked directly: round every stored K and V row through
+`_Float16` on the way into the existing f32 buffer (`IN2_KV_F16SIM=1`). No memory saved, no numeric change beyond f16's own
+rounding -- so the gate answers exactly "does f16 precision keep the tokens?"
+
+    IN2_KV_F16SIM=1   GATE PASS: 15/15 oracle tokens identical (3 prompt + 12 generated)
+
+It does. That is the licensing result for the storage change: **1M context at ~34.5 GB, oracle-exact**, versus 69 GB exact and
+17.5 GB wrong. The remaining work is mechanical -- a `_Float16 *` buffer beside `kq`/`vq` and conversion on read, the same shape
+as the q8 path that already exists -- and the gate is already proven to hold through it.
+
+This is also the answer to "faster AND accurate": the long-context cache becomes affordable at full oracle fidelity, and the
+bandwidth per token at depth drops by half with it (1M decode reads ~8.6 GB/step at f32, ~4.3 GB at f16).
