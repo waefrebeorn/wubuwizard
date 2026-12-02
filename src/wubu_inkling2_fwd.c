@@ -5207,7 +5207,14 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                 float *ok = eo + (size_t)k * d;
                 double _kt = in2_now();
 in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\n", il);
-                if (in2_matvec_quant(ctx, &L->gate_up, (int64_t)e * 2 * DFF * d,
+                /* Decode runs THIS lane (3), not lane 1 -- which is why the card reported card=0 cpu=0 for a month: the GPU
+                 * hook was attached to a path decode never takes. 83 % of decode thread-time is here and in `down` (PARTS:
+                 * gu 1.572 s + dn 0.754 s of 2.8 s for 8 tokens), so this is the only place an offloaded GEMV can matter. */
+                if (getenv("IN2_MOE_GPU") &&
+                    in2_moe_gpu_gate_up(ctx, &L->gate_up, (int64_t)e * 2 * DFF * d, x + (size_t)t * d, 1, 2 * DFF, d, gk,
+                                        L->gate_up.info ? L->gate_up.info->ggml_type : -1) == 0) {
+                    /* the card produced gk */
+                } else if (in2_matvec_quant(ctx, &L->gate_up, (int64_t)e * 2 * DFF * d,
                                      x + (size_t)t * d, 2 * DFF, d, gk) != WUBU_INKLING2_OK) { bad = 1; continue; }
                 { const double _d1 = in2_now() - _kt; _kt = in2_now();
                   #pragma omp atomic

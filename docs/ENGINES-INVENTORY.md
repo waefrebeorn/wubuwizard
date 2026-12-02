@@ -336,3 +336,24 @@ Two results, one of them inconvenient:
 3. Wired behind `IN2_GPU_GEMM=1` at the `in2_rows_q8` entry (ty 8, n_out >= 256): 32 tokens in 3.662 s vs 3.681 s, **identical
    token ids**, so the path is safe but not yet on a hot enough site to matter. The threshold and the call sites are the next
    question, not the arithmetic.
+
+## The GPU expert hook was on the wrong lane -- and moving it there proves per-expert offload loses (2026-12-02)
+
+`PARTS decode` for 8 tokens, OMP=8: `region 0.338  gu 1.572  act 0.098  dn 0.754` -- **the expert GEMMs are 83 % of decode
+thread-time**, so that is the only place an offloaded GEMV could matter.
+
+`IN2_REACH=1` says which path decode actually takes: **`REACH lane=3`, 2304 times** (8 experts x 8 tokens x 24 MoE layers). The GPU
+hook `in2_moe_gpu_gate_up()` was only called from **lane 1**, which decode never enters -- hence `MOEGPU gate_up: card=0 cpu=0` no
+matter what flag was set. That is the whole reason the GPU never helped: it was attached to a cold path.
+
+Moved the hook onto lane 3 (the single-token expert loop) behind `IN2_MOE_GPU=1` and measured the same 8 tokens:
+
+    CPU  (default):  gu 1.545 s     ids 371 151451 149879 220 41876 30911 11 ...
+    GPU  (hook on):  gu 1.959 s     ids 371 151451 149879 149876 220 36838 182189 ...
+
+**Slower by 27 %, and the tokens diverge at the fourth id.** So per-expert offload loses even on the hot path -- which is consistent
+with everything else measured today: the card needs the *whole GEMM*, not one 2304-row GEMV at a time, and `wubu_cuda_resident_iq2_matvec`
+is not bit-identical to the CPU path for IQ2_XXS.
+
+Both facts together define the remaining work precisely: batch the experts' rows into one card call per layer (`resident_iq2_group`
+already exists for that shape) and prove parity before it is enabled. The hook stays behind `IN2_MOE_GPU`, off by default; gate 15/15.
