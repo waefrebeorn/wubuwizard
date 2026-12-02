@@ -1939,3 +1939,20 @@ multi-token form diverged, the prefill tokens would change before the first gene
 Honest status: the win is untested here. This box is on battery at 1.18 GHz where 4x and 1x are the same measurement, and I
 will not quote a speedup I cannot measure. What is established is that the change is safe (bit-exact by the kernel's own
 contract) and that the call sites are five literals.
+
+## A heap overflow I put there myself, found by asking what the harness would do (2026-12-02)
+
+Step 3b added per-token conv stream ids. The buffers are sized `[stream][visit][3][dim]` at init from `IN2_KV_STREAMS`
+(default 1), but `in2_conv_stream()` trusted the ids it was handed. The moment the two-stream harness passes `{0,1}` against
+a cache built with the default, `in2_conv_off()` indexes `kraw` one whole stream past its end -- a write, not a read, and
+outside any bound ASan would see until the harness ran.
+
+Fixed by clamping the id to `[0, n_stream-1]` at the point of use. Clamping is not the right long-term behaviour -- two streams
+sharing one history is wrong -- but it is *bounded* and it shows up as a wrong token rather than as corrupted memory, and it
+makes the mistake reachable only where it can be diagnosed.
+
+    GATE PASS: 15/15 oracle tokens identical
+
+Worth stating plainly: this is the second memory bug in this thread that existed only because I added state without asking
+what an out-of-range caller would do with it. The first (`npos` sized `pos0 + n_tok`) was found by ASan in one run; this one
+was found by reading my own code and imagining the harness. Cheaper.

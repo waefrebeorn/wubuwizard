@@ -812,7 +812,14 @@ static void in2_conv_stream(in2_kv_t *kvc, int vvis, int which, const float *x, 
     if (g_conv_ids && n_tok > 1) {
         const int keep = kvc->conv_stream;
         for (int t = 0; t < n_tok; ++t) {
-            kvc->conv_stream = g_conv_ids[t];
+            /* Clamp to the cache's own stream count. The conv buffers are sized [stream][visit][3][dim] at init from
+             * IN2_KV_STREAMS, so an id at or above n_stream would write past kraw/vraw -- a heap overflow reachable the
+             * moment a harness passes ids {0,1} while the cache was built with the default of one stream. Clamping turns
+             * that into "two streams share the first history", which is wrong but bounded and visible in the output. */
+            int sid = g_conv_ids[t];
+            if (sid < 0) sid = 0;
+            if (sid >= kvc->n_stream) sid = kvc->n_stream - 1;
+            kvc->conv_stream = sid;
             in2_conv_stream(kvc, vvis, which, x + (size_t)t * ch, 1, ch, w, k, out + (size_t)t * ch);
         }
         kvc->conv_stream = keep;
