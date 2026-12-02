@@ -1495,6 +1495,13 @@ static double g_ph_base[6];
 static double g_fwd_t0;
 static int g_fwd_split = -1;
 
+/* lm_head / logits block timer (phase slot 3, otherwise unused). The head is the biggest piece of the "outside"
+ * quarter that no scope covered: it runs once per forward, outside the layer loop, and single-threaded in the
+ * fallback path. */
+static double g_ph3_t0;
+void in2_ph3_begin(void) { g_ph3_t0 = omp_get_wtime(); }
+void in2_ph3_end(void) { if (g_ph3_t0 > 0.0) { g_ph[3] += omp_get_wtime() - g_ph3_t0; g_ph3_t0 = 0.0; } }
+
 void in2_fwd_split_begin(void)
 {
     if (g_fwd_split < 0) {
@@ -1578,9 +1585,10 @@ static void in2_parts_dump(void)
 static void in2_ph_dump(void)
 {
     if (g_ph_on != 1) return;
-    const double tot = g_ph[0] + g_ph[1] + g_ph[2] + g_ph[4] + g_ph[5];
+    const double tot = g_ph[0] + g_ph[1] + g_ph[2] + g_ph[3] + g_ph[4] + g_ph[5];
     fprintf(stderr, "PHASE moe=%.3f nt_impl=%.3f matvec_impl=%.3f matvec_mt=%.3f quant_wrap=%.3f   (sum %.3f s)\n",
             g_ph[1], g_ph[4], g_ph[2], g_ph[0], g_ph[5], tot);
+    fprintf(stderr, "PHASE_HEAD lm_head+logits=%.3f s\n", g_ph[3]);
     fprintf(stderr, "EXPGPU try=%lld nosym=%lld noraw=%lld nomap=%lld ok=%lld\n",
             g_eg_try, g_eg_nosym, g_eg_noraw, g_eg_nomap, g_eg_ok);
     fprintf(stderr, "PHASE_GPUQ calls=%lld time=%.3f\n", g_ph_qcalls, g_ph[3]);

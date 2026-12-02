@@ -1819,3 +1819,22 @@ Two ways to read it, both worth keeping:
 Next probe is narrow: bracket the outside block the same way (`in2_forward_at` enter to first layer, last layer to return, and the generator's
 gap between calls) and the 0.316 s splits into named pieces. Everything else in this file has an instrument now; this is the last blind spot,
 and it is the one that is 25 % of the wall.
+
+## The head timer says 0.000 s: the live head path is not the branch I bracketed (2026-12-02)
+
+Bracketed the `output.weight` head block in `wubu_inkling2_model.c` (lines 477-635, brace-matched mechanically) into phase slot 3 and printed it:
+
+    PHASE     moe=0.595 nt_impl=0.351  (sum 0.955 s)
+    PHASE_HEAD lm_head+logits=0.000 s
+
+Zero. So that branch is not executed on the default path -- there are at least three head branches in that function (`:478` the one
+bracketed, `:646` the `IN2_HEAD_SERIAL` one, `:664` a `global_f32` one), and the live one is not the first. Which means the 0.316 s
+"outside" quarter is **not** the head, contrary to the hypothesis I wrote one section ago.
+
+The instrument stays (slot 3 is otherwise unused, the marks cost two `clock_gettime`s per forward, and it will report a real number the
+moment the live branch is bracketed too). What does not stay is the guess: the outside block is embedding, sampling, the generator's own
+loop, or glue between forwards -- and the way to find out is to bracket all three head branches rather than the one I happened to read
+first.
+
+Recorded because it is the cheapest possible version of today's most repeated lesson: **an instrument reading zero is either a zero or a
+dead branch, and those two look identical until you find the live one.**

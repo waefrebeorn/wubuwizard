@@ -19,6 +19,9 @@
 
 #include <time.h>
 #include "wubu_inkling2.h"
+
+void in2_ph3_begin(void);
+void in2_ph3_end(void);
 #include "wubu_inkling2_kv.h"
 
 /* Debug dumps used to be written to "C:/Users/eman5/AppData/Local/Temp/", one Windows user's directory. On this box
@@ -475,6 +478,7 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
      * (the largest single read in the model) against a 1.85 GB float copy through in2_matvec on the fallback. */
     if ((getenv("IN2_FAST") || getenv("IN2_HEAD_KERNEL")) && !getenv("IN2_NOFAST") && !getenv("IN2_HEAD_EXACT")) {
         gguf_tensor_info *oinfo = NULL;
+    in2_ph3_begin();
         if (wubu_inkling2_global_tensor(ctx, "output.weight", &oinfo) == 1 && oinfo) {
             wubu_in2_tensor_t ot;
             memset(&ot, 0, sizeof ot);
@@ -634,6 +638,7 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
                     in2_wall_now() - _h0, cfg->vocab_size, d);
             if (!head_done) fprintf(stderr, "lm_head kernel path failed at vocab %d, falling back\n", cfg->vocab_size);
         }
+    in2_ph3_end();
     }
     if (!head_done) {
         /* The default lane used to fall through to this: materialise the WHOLE unembed matrix, then one serial
