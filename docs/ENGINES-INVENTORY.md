@@ -1759,3 +1759,39 @@ Which means:
 The honest ranking is therefore unchanged but properly labelled: ~38 GMAC/s of measured throughput, against a ceiling whose byte-per-MAC
 assumption is the one unverified link. If a future session gets a working counter, the first thing to settle is bytes per MAC for the dense
 tensor type versus the expert type -- 1.06 versus 0.25 changes every conclusion about which half of the engine to attack.
+
+## Byte-per-MAC from the formats themselves: the engine is NOT bandwidth-bound, it is concurrency-bound (2026-12-02)
+
+No counter is needed to settle bytes per MAC -- the block sizes are in this tree's own `llama/ggml-common.h` asserts:
+
+    iq2_xxs  66 B / 256 weights = 0.2578 B/weight  (2.06 bits)
+    iq2_s    82 B / 256         = 0.3203 B/weight  (2.56 bits)
+    q8_0     34 B / 32          = 1.0625 B/weight  (8.50 bits)
+    q2_0     18 B / 64          = 0.2812 B/weight  (2.25 bits)
+
+The expert path is iq2_s and q2_0 -- the model's MACs are dominated by 2-bit types -- so:
+
+    measured 52.443 GMAC over 1.39 s at 8 threads = 37.7 GMAC/s
+    traffic at ~0.35 B/MAC = 18.4 GB -> 13.2 GB/s = ~18 % of the 73 GB/s DRAM ceiling
+    ALU    37.7 GMAC/s vs ~900 GMAC/s AVX2 maddubs peak on 8 cores = ~4 %
+
+**Neither ceiling binds.** The engine uses about a fifth of the memory bandwidth and about a twenty-fifth of the vector ALU, so the
+"52 % of ceiling" figure in the two sections above is withdrawn -- it assumed 1 B/MAC, which is the q8_0 ratio, and the engine's work is
+mostly 2-bit. What actually binds is concurrency:
+
+    thread scaling 10.2 -> 37.7 GMAC/s = 3.7x on 8 threads
+    inside the phases the scaling is better: moe 2.961 -> 0.592 s = 5.0x, nt 1.658 -> 0.353 s = 4.7x
+    but PHASE covers only 74-78 % of wall at either thread count, so ~a quarter of the run is serial
+
+So the engine is limited by having roughly a third of its work outside the parallel regions and by memory-latency concurrency inside
+them (5x of an available 8x), not by bytes and not by the arithmetic. **That redirects the priority: the panel (traffic reduction) is worth
+much less than I concluded an hour ago, and the serial quarter plus the 5-of-8 scaling are worth more.**
+
+Two concrete targets, in order:
+1. **The ~25 % outside the layer phases** -- lm_head, embedding, sampling, and the generator's own loop. One thread, every token, and no
+   timer on it anywhere in this file.
+2. **The 5-of-8 scaling inside the phases** -- the per-call row-split (`in2_rows_job`, chunk on 16-row boundaries) leaves the tail idle and
+   re-dispatches per call; that is a concurrency defect with a known shape, not a bandwidth wall.
+
+Twelfth correction, and the most consequential of the day: the engine is not memory-bound, so every argument built on memory ceilings --
+including the panel-first recommendation -- was solving the wrong problem.
