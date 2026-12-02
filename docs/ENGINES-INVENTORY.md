@@ -2182,3 +2182,31 @@ Three findings worth keeping from this prototype, in order of how much they matt
    single `vpsignb` on the vector -- that is where the multiple is.
 
 The engine is still untouched and the gate is still 15/15; this is bench-only work that has now proven its correctness precondition.
+
+## dpbusd, second version: 3.87x scalar, bit-exact -- and still 2.8x SLOWER than the engine's own kernel (2026-12-02)
+
+Removed the two staging arrays the first version built per 32-weight group (a 32-byte weight copy and a 32-byte signed activation copy), in
+favour of four `_mm256_set_epi64x` grid loads and a single `_mm256_sign_epi8` on the loaded activation vector:
+
+    dpbusd      : 0.174 s  10.39 GMAC/s   3.87x vs scalar, 4.35x vs the nt kernel
+    dpbusd exact: YES -- worst |d| = 0, 0 of 17 differ
+
+That is a 3.4x improvement over the first prototype (3.06 -> 10.39 GMAC/s) from removing two arrays and a `vpsignb`, which confirms the
+diagnosis exactly: the prototype's cost was staging, not arithmetic.
+
+**But it does not beat the engine.** The MoE's effective 28.9 GMAC/s is already 2.8x this kernel, so the existing `wubu_vec_dot_iq2_s_q8_k_vd`
+path is doing substantially better than a straightforward dpbusd formulation. Wiring this in today would be a 2.8x regression with a green gate,
+which is precisely the shape of mistake this ledger has already recorded five times.
+
+So the honest state of the panel direction after three days of work:
+- The **numerics objection is dead.** `dpbusd` is bit-exact for IQ2_S on our data, verified twice (`worst |d| = 0`), with the -128 clamp as its
+  one precondition and that clamp already present in `wubu_act_quant.c:73-74`.
+- The **performance premise is unproven and currently false.** A clean dpbusd kernel at 10.39 GMAC/s is well behind the existing AVX2 path at
+  28.9 GMAC/s. For the panel to pay, it has to preserve 8 rows of weights in registers and reuse each decoded block across a whole tile -- not
+  merely rename the inner loop. That is the part upstream's PR actually does, and it is the part I have not yet written.
+- The remaining 28.9 GMAC/s vs the ~228 GMAC/s bandwidth-implied ceiling is still unexplained by any of decode, batching, threads, bandwidth,
+  or inner-loop instruction choice, all of which are now individually measured.
+
+Next step, if this thread continues: either a genuinely tiled version (8 rows of activations against one decoded weight block, so the 32-byte
+`vpsignb` and the horizontal reduction amortise 8x), or drop the thread and attack the dense path -- where the same 5.3 MB per call is still
+read at 8 GB/s. The bench stays as the arbiter either way: `worst |d| = 0` is the entry ticket.

@@ -71,20 +71,21 @@ static void dot_dpbusd_iq2s(float *out, const void *w, const void *q8, int nb)
         const int8_t *q8v = (const int8_t *)(yq + (size_t) i * B_Q8K + 4);
         int bsum = 0;
         for (int ib32 = 0; ib32 < 8; ++ib32) {
-            unsigned char w32[32];
-            for (int l = 0; l < 4; ++l) {
-                const uint64_t g = wubu_iq2s_grid_ptr()[qs[ib32 * 4 + l] | ((qh[ib32] << (8 - 2 * l)) & 0x300)];
-                memcpy(w32 + l * 8, &g, 8);
-            }
-            const __m256i W = _mm256_loadu_si256((const __m256i *) w32);
-            int8_t a32[32];
-            for (int l = 0; l < 4; ++l)
-                for (int j = 0; j < 8; ++j) {
-                    const int8_t s = g_sign[signs[ib32 * 4 + l]][j];
-                    a32[l * 8 + j] = (int8_t)(q8v[ib32 * 32 + l * 8 + j] * s);
-                }
-            const __m256i A = _mm256_loadu_si256((const __m256i *) a32);
-            /* dpbusd(src, u8, i8): the WEIGHT is the unsigned operand, the ACTIVATION the signed one. */
+            /* No staging arrays: the four grid rows are 8-byte loads, and the +/-1 sign is one vpsignb on the
+             * activation vector. dpbusd(src, u8 = WEIGHT, i8 = ACTIVATION) then sums 4-byte groups into int32 lanes. */
+            const uint64_t *G = wubu_iq2s_grid_ptr();
+            const __m256i W = _mm256_set_epi64x(
+                (long long) G[qs[ib32 * 4 + 3] | ((qh[ib32] << 2) & 0x300)],
+                (long long) G[qs[ib32 * 4 + 2] | ((qh[ib32] << 4) & 0x300)],
+                (long long) G[qs[ib32 * 4 + 1] | ((qh[ib32] << 6) & 0x300)],
+                (long long) G[qs[ib32 * 4 + 0] | ((qh[ib32] << 8) & 0x300)]);
+            const __m256i A0 = _mm256_loadu_si256((const __m256i *)(const void *)(q8v + ib32 * 32));
+            const __m256i M = _mm256_set_epi64x(
+                (long long) *(const uint64_t *)(const void *) g_sign[signs[ib32 * 4 + 3]],
+                (long long) *(const uint64_t *)(const void *) g_sign[signs[ib32 * 4 + 2]],
+                (long long) *(const uint64_t *)(const void *) g_sign[signs[ib32 * 4 + 1]],
+                (long long) *(const uint64_t *)(const void *) g_sign[signs[ib32 * 4 + 0]]);
+            const __m256i A = _mm256_sign_epi8(A0, M);          /* negate where the sign bit is set */
             const __m256i P = _mm256_dpbusd_epi32(_mm256_setzero_si256(), W, A);
             int32_t lanes[8]; _mm256_storeu_si256((__m256i *) lanes, P);
             const int sumi1 = lanes[0] + lanes[1] + lanes[2] + lanes[3];
