@@ -1956,3 +1956,37 @@ makes the mistake reachable only where it can be diagnosed.
 Worth stating plainly: this is the second memory bug in this thread that existed only because I added state without asking
 what an out-of-range caller would do with it. The first (`npos` sized `pos0 + n_tok`) was found by ASan in one run; this one
 was found by reading my own code and imagining the harness. Cheaper.
+
+## The infinite tail call: 45 s per token, one core, no crash (2026-12-02)
+
+Symptom: one token took >45 s instead of 0.107 s, `user` equalled `real`, no crash, no error, and the oracle gate stayed
+15/15. Disk, clock, thermals and threading all checked out (membw 75 GB/s on 8 threads in the same shell, CPU 4.58 GHz,
+package 43-48 C) -- the machine was fine and the engine was not.
+
+Bisect (git archive per commit, same flags, 1 token): e6cc222a 418 ms, 5e0ff6d4 >45 s. The span covers two commits, and
+the culprit was in the first of them:
+
+    static size_t in2_conv_off(const in2_kv_t *kv, int visit)
+    {
+        return in2_conv_off(kv, visit);      /* itself */
+    }
+
+A single-owner refactor that replaced the body with a call to itself. At -O3 the tail call compiles to a jump, so it is not
+an overflow and not a crash -- it is an infinite loop that the conv path enters once per row, forever, on one core. That is
+exactly the shape of the measurement: no output, no stack trace, no memory growth, `user == real`.
+
+Two lessons, both about instruments rather than about the model:
+
+1. **A green gate does not mean the tree runs.** `tools/oracle_gate.sh` builds and runs its own binary from a clean tree, so
+   it kept reporting 15/15 while `/tmp/gen_map` built from the working tree was spinning. The gate is a correctness oracle,
+   not a liveness check -- it needs a sibling that times one token.
+2. **`user == real` is the cheapest liveness signal there is.** It said "one core, no parallelism" in a single `time` call,
+   before any profiling, and it cost nothing to read.
+
+Restored body, gate 15/15, and the number back where it belongs:
+
+    64 tokens, OMP_NUM_THREADS=8, performance profile:  9.47 / 9.43 tok/s   (was 9.37-9.44 before the break)
+
+Also worth recording: the "power state" story I told in this window was half wrong. The charger was connected
+(`ADP1/online = 1`) the whole time; the profile was `balanced`, which is a real but much smaller effect. The 4x that looked
+like a governor was this infinite loop arriving in the same window.

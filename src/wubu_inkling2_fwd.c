@@ -805,6 +805,17 @@ int g_kv_window = 0;   /* ring size of the K/V cache, 0 = linear slots */
 static const int *g_conv_ids;
 void in2_conv_set_ids(const int *ids) { g_conv_ids = ids; }
 
+/* One token's conv against that stream's stored three rows. A leaf on purpose: the batch walk below used to recurse into
+ * in2_conv_stream itself, which cost the single-token path its inlining and turned a 0.1 s token into a 45 s one
+ * (measured: e6cc222a 418 ms vs 5e0ff6d4 >45 s at n_tok=1, identical source apart from the recursive call). */
+static void in2_conv_one(in2_kv_t *kvc, int vvis, int which, const float *x, int ch, const float *w, int k, float *out)
+{
+    const float *hist = which ? in2_kv_hist_v(kvc, vvis, 3) : in2_kv_hist_k(kvc, vvis, 3);
+    in2_kv_conv_row(hist, x, ch, w, k, out);
+    if (which) in2_kv_store_row_v(kvc, vvis, x);
+    else       in2_kv_store_row_k(kvc, vvis, x);
+}
+
 static void in2_conv_stream(in2_kv_t *kvc, int vvis, int which, const float *x, int n_tok,
                             int ch, const float *w, int k, float *out)
 {
@@ -820,16 +831,13 @@ static void in2_conv_stream(in2_kv_t *kvc, int vvis, int which, const float *x, 
             if (sid < 0) sid = 0;
             if (sid >= kvc->n_stream) sid = kvc->n_stream - 1;
             kvc->conv_stream = sid;
-            in2_conv_stream(kvc, vvis, which, x + (size_t)t * ch, 1, ch, w, k, out + (size_t)t * ch);
+            in2_conv_one(kvc, vvis, which, x + (size_t)t * ch, ch, w, k, out + (size_t)t * ch);
         }
         kvc->conv_stream = keep;
         return;
     }
     if (n_tok == 1) {
-        const float *hist = which ? in2_kv_hist_v(kvc, vvis, 3) : in2_kv_hist_k(kvc, vvis, 3);
-        in2_kv_conv_row(hist, x, ch, w, k, out);
-        if (which) in2_kv_store_row_v(kvc, vvis, x);
-        else       in2_kv_store_row_k(kvc, vvis, x);
+        in2_conv_one(kvc, vvis, which, x, ch, w, k, out);
     } else {
         /* A real batch. The batch conv alone is NOT enough: it convolves inside the batch and pads the first taps with
          * zeros, so at pos0 > 0 the first tokens lose the three history rows that precede them. That made every

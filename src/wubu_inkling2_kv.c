@@ -220,7 +220,10 @@ static int in2_kv_nstream_cfg(void)
  * and it is invisible at n_stream = 1, where both reduce to visit * 3 * dim. */
 static size_t in2_conv_off(const in2_kv_t *kv, int visit)
 {
-    return in2_conv_off(kv, visit);
+    /* The ONLY owner of the [stream][visit][3][dim] index. It had been left calling itself: at -O3 the tail call became a
+     * jump, so every conv row spun on one core forever -- no crash, no output, one core at 100% (measured: 1 token >45 s,
+     * user == real). The oracle gate still passed because it builds and runs its own binary from a clean tree. */
+    return (((size_t) kv->conv_stream * (size_t) kv->n_visit) + (size_t) visit) * 3u * (size_t) kv->dim;
 }
 
 void in2_kv_free(in2_kv_t *kv)
