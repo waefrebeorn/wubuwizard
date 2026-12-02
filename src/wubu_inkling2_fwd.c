@@ -1493,6 +1493,31 @@ static long in2_gemv_min_macs(void)
  * expert path did not: it rebuilt every 8-value group from the grid in f32 for 16/17/19, which costs ~5 uops per 8
  * values where the integer form spends ~3 per 32. Measured on one expert row block (n_out=2304, n_in=2304):
  * IQ1_S f32 1704 us/call vs q8 397 us/call, 4.3x. Returns 0 when it did not run, so callers fall through to f32. */
+/* Multi-token form of the row kernel above. wubu_iq_rows takes ONE POINTER PER TOKEN (const void **act, float **out),
+ * and wubu_iq_c11.c documents the multi-token form as bit-identical per token ("several tokens at once ... same order of
+ * floating-point operations"). Every dense call site passes nt = 1 today, so a B-token batch reads each weight row B
+ * times -- that is the measured 1.36x at B=4 instead of the ~4x the traffic allows. This wrapper quantises each token row
+ * and fills the pointer arrays so one call serves all of them. Not yet called: the call sites need the activation block
+ * handed in as nt contiguous rows, which is exactly how h/xn are laid out. */
+static int in2_rows_q8_nt(int ty, const void *w, int64_t rb, int n_in, int n_out,
+                          const float *X, int nt, float *Y)
+{
+    if ((n_in % 256) != 0 || n_out <= 0 || !w || nt < 1 || nt > 16) return 0;
+    const int nblk = n_in / 256;
+    block_q8_K *qa = (block_q8_K *) malloc(sizeof(block_q8_K) * (size_t) nblk * (size_t) nt);
+    const void **ap = (const void **) malloc(sizeof(void *) * (size_t) nt);
+    float **op = (float **) malloc(sizeof(float *) * (size_t) nt);
+    if (!qa || !ap || !op) { free(qa); free(ap); free(op); return 0; }
+    for (int t = 0; t < nt; ++t) {
+        quantize_row_q8_K(X + (size_t) t * n_in, qa + (size_t) t * nblk, n_in);
+        ap[t] = qa + (size_t) t * nblk;
+        op[t] = Y + (size_t) t * n_out;
+    }
+    wubu_iq_rows(ty, w, (size_t) rb, n_in, ap, nt, op, 0, n_out);
+    free(qa); free(ap); free(op);
+    return 1;
+}
+
 static int in2_rows_q8(int ty, const void *w, int64_t rb, int n_in, int n_out, const float *X, float *Y)
 {
     if ((n_in % 256) != 0 || n_out <= 0 || !w) return 0;

@@ -1917,3 +1917,25 @@ engine and 256k/1M agentic use, is entirely a batched projection problem.
 Not attempted here: the call-site conversion needs a build and a real timing run, and this box is on battery at 1.2 GHz where
 a 4x and a 1x look the same. It is the first thing to do on AC, and the gate (15/15 at n_tok=3 prefill) is the regression
 test for it.
+
+## The batchable kernel's real interface: one pointer per token (2026-12-02)
+
+Reading `in2_rows_q8()` (fwd.c:1496) to plan the call-site conversion turned up the interface, and it is better than expected:
+
+    const void *ap[1]; float *op[1];
+    ap[0] = qa; op[0] = Y;
+    wubu_iq_rows(ty, w, rb, n_in, ap, 1, op, 0, n_out);
+
+**`act` and `out` are arrays of pointers, one per token**, and `wubu_iq_c11.c`'s own header describes the kernel as
+"the i-quant expert rows in 256-bit lanes, *several tokens at once*" with "the same order of floating-point operations" --
+i.e. bit-identical per token by construction. So batching needs no new kernel and no numeric risk whatsoever; it needs the
+pointer arrays filled for nt tokens and the count passed.
+
+Landed as `in2_rows_q8_nt()` (unused, additive, gate 15/15): quantises each of `nt` contiguous activation rows and issues one
+`wubu_iq_rows` call for the whole batch. The remaining work is mechanical -- route the dense call sites (fwd.c:1508/1575/1759/
+1830/2242) through it with `nt = n_tok` -- and the gate at `n_tok=3` prefill is the regression proof, because if the kernel's
+multi-token form diverged, the prefill tokens would change before the first generated one.
+
+Honest status: the win is untested here. This box is on battery at 1.18 GHz where 4x and 1x are the same measurement, and I
+will not quote a speedup I cannot measure. What is established is that the change is safe (bit-exact by the kernel's own
+contract) and that the call sites are five literals.
