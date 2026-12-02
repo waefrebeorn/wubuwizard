@@ -1890,3 +1890,30 @@ for the f32 cache, and anything that budgets 17.5 GB has accepted a lossy model.
 
 This also retires a claim I made earlier in this ledger ("1M context = 17.5 GB"): the number is right, the implication was
 not. The measurement was one gate run away and I should have run it before quoting the figure.
+
+## Why batching is 1.36x and not 4x: every dense projection passes nt=1 (2026-12-02)
+
+Found by reading, not by timing -- which is the only kind of finding this box can produce at 1.18 GHz.
+
+`wubu_iq_rows(ty, w, row_bytes, n, act, nt, out, r0, r1)` **already takes a token count**. The kernel was built for it, the
+row-job struct carries `nt`, and the dispatcher passes it through. But every dense call site in the layer passes a literal
+`1`:
+
+    fwd.c:1508   wubu_iq_rows(ty, w, rb, n_in, ap, 1, op, 0, n_out);          /* wq/wk/wv rows */
+    fwd.c:1575   wubu_iq_rows(8,  ...,  n_in, ap, 1, op, jobs[j].r0, ...);
+    fwd.c:1759   wubu_iq_rows(42, src, rb42, n_in, q8acts, 1, q8outs, 0, n_out);
+    fwd.c:1830   wubu_iq_rows(40, src, rb40, n_in, q8acts, 1, q8outs, 0, n_out);
+    fwd.c:2242   wubu_iq_rows(ty_mv, src, rb, n_in, ap, 1, opr, 0, n_out);
+
+So a four-token batch reads each weight row **four times**, once per token. That is exactly the measured 1.36x: the arithmetic
+is shared nowhere, and only the parts that are genuinely batched (attention, MoE plumbing) contribute.
+
+The fix is a parameter, not a kernel: pass `nt = n_tok` and hand the kernel the activation block as `n_tok` contiguous rows of
+`n_in` floats (which is how `h` and `xn` are already laid out), with the output block likewise. Decode (`n_tok == 1`) is
+unchanged by definition. Expected ceiling if the kernel is linear in rows read and the weights dominate: a batch of B costs
+about one token's weight traffic, i.e. ~4x at B=4 rather than 1.36x -- and prefill, which is the thing standing between this
+engine and 256k/1M agentic use, is entirely a batched projection problem.
+
+Not attempted here: the call-site conversion needs a build and a real timing run, and this box is on battery at 1.2 GHz where
+a 4x and a 1x look the same. It is the first thing to do on AC, and the gate (15/15 at n_tok=3 prefill) is the regression
+test for it.
