@@ -31,6 +31,7 @@ SRCS=(
   src/wubu_inkling2_model.c
   src/wubu_inkling2_kv.c      # cache layout + f32/q8/tq tiers; decode row is per-thread
   src/wubu_inkling2_kv_half.c # IEEE half codec for the f16 tier
+  src/wubu_inkling2_mem.c      # allocator contract: pinned thresholds + per-thread bump arena
   src/wubu_kv_q8.c
   src/wubu_tqvec.c
   src/wubu_gguf_tokenizer.c

@@ -116,3 +116,52 @@ same 15/15 oracle. Pass -> the cache is provably shareable on that prompt and ph
 win with no fidelity argument left. Fail -> the residual is exactly what a per-layer Stage has to absorb, and the logits
 say how much. Result recorded in the ledger; LoopCache's stronger form (shared across loops except a few loop-sensitive
 shallow layers) is the next refinement if the flat share does not hold.
+
+## 2026-12-02 - How engines that are not bloated allocate memory (llama.cpp + mallopt(3))
+
+Prompted by the measurement, not by taste: this engine reserved 270 MB of address space per prefill token and died at
+824 GB while touching 2.6 GB. Sources read:
+
+* **mallopt(3)** (manpages.debian.org/testing/manpages-dev/mallopt.3.en.html): glibc "uses a dynamic mmap threshold by
+  default. The initial value of the threshold is 128*1024, but when blocks larger than the current threshold and <=
+  DEFAULT_MMAP_THRESHOLD_MAX are freed, the threshold is adjusted upward to the size of the freed block", and "the
+  threshold for trimming the heap is also dynamically adjusted to be twice the dynamic mmap threshold". M_ARENA_MAX caps
+  arenas and the default grows with core count, each retaining what it was given.
+* **llama.cpp** (stanleyjacob.dev/oss/llama-cpp; ggml-alloc.c/ggml-alloc.h): tensors are created inside a `ggml_context`,
+  "a bump-allocated arena, so building a graph performs no per-node malloc", and `ggml_gallocr` walks the graph, tracks
+  each intermediate's last consumer and "assigns offsets in a shared buffer so that dead tensors' memory is immediately
+  reused ... This is why llama.cpp can state its compute buffer size up front at load time, and why that buffer is
+  megabytes when the naive sum of intermediates would be gigabytes." A measured decode is "zero heap allocations of
+  weights" per token.
+* **Arena pattern** (bytesbeneath.com/p/the-arena-custom-memory-allocators; zigllm's memory-management chapter): allocate
+  activations from an arena and `reset` it per token -- "a 32-layer model eliminates thousands of free() calls per
+  token", and free-all is two assignments.
+
+Combined verdict on what was being done wrong: this engine mallocs multi-megabyte scratch per row/expert/visit inside the
+forward pass across 24 OpenMP threads, and relies on glibc to give the address space back. glibc's documented behaviour
+is that it will not, once the dynamic threshold has walked up to the size of those blocks -- and the arenas multiply the
+retention by thread count. The engines that do not have this problem never ask the allocator per op: they bump-allocate
+into one buffer that is reserved once and reused forever.
+
+The fix landed with this entry (`src/wubu_inkling2_mem.c`, `include/wubu_inkling2_mem.h`): pin M_MMAP_THRESHOLD and
+M_TRIM_THRESHOLD at 128 KiB and bound M_ARENA_MAX, called from `in2_forward_at`/`in2_forward_seq` before anything large is
+allocated, plus a per-thread bump arena (`in2_pool_alloc`/`in2_pool_reset`) for the per-forward scratch so the hot path
+does not depend on allocator behaviour at all. `WUBU_POOL_OFF=1` keeps the old behaviour for A/B, because a fix without a
+control is a claim.
+
+## 2026-12-02 - Two claims about where the time and memory go, from engines that ship
+
+* **tobi/dgx-station-autoresearch** (github.com/tobi/dgx-station-autoresearch, via
+  https://x.com/tobi/status/2127894467030253948): a from-scratch Rust + SM103 CUDA engine for DeepSeek-V4.1-Flash on a DGX
+  Station GB300, written by agents in 173 commits over five days for ~$500 of tokens, reported at ~50% faster than
+  expert-tuned vLLM, 50x faster startup, 500 tok/s output, prefill 9,372 tok/s at a 15k prompt. What matters for this
+  tree is not the number: its first crate is `ds-arena` -- "allocation arenas and reusable buffers" -- i.e. an
+  agent-written engine from scratch put the arena at the front of the design, which is exactly the conclusion the
+  770 MB leak above forced on us from the other direction.
+* **Yuvraj Bhadoria** (https://x.com/yuvrajinfer/status/2127807498568777894): on an H100 a decode step issues 200-400+
+  kernel launches, many for microsecond RMSNorm/RoPE/residual/KV-store kernels, and the launch/retirement overhead now
+  exceeds the work inside them; CUDA graphs and persistent megakernels buy 1.3-1.8x at batch 1, and the leverage moves
+  from "optimise the hottest GEMM" to "reduce host-device crossings". Applies here as a measurement instruction: count
+  launches per token before optimising a kernel. This engine already found one instance of the effect
+  (`in2_moe_gpu_group` exists because per-expert launches measured 27% slower than one group launch), so the useful
+  next step on the GPU lane is a launch census, not another GEMV micro-optimisation.

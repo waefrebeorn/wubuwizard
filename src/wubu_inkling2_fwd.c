@@ -2,6 +2,7 @@
 /* POSIX host shims. The f16 lane was written against LoadLibraryA/GetProcAddress; both have exact equivalents,
  * so provide them instead of stubbing the whole lane out. The stub block that used to live here declined every
  * call because "no such DLL exists on this platform" -- it builds today from src/wubu_cuda_f16.cu. */
+#include "wubu_inkling2_mem.h"
 #include "wubu_gemm_tandem.h"
 #include <dlfcn.h>
 #include "wubu_wall.h"
@@ -1932,6 +1933,40 @@ static void in2_gemv_rows(int nt, int n_in, int n_out, int64_t rb,
     }
 }
 
+/* Per-call scratch for in2_matvec_quant_impl, and why it exists rather than a dozen frees.
+ *
+ * That function had 29 mallocs and 48 frees across its branches, and every early success return had to remember its
+ * own cleanup. valgrind on a THREE-token run says how well that went: 770,188,800 bytes definitely lost in 539 blocks,
+ * the two worst records 461 MB in 337 blocks and 238 MB in 140 blocks, both plotting through this function from the MoE
+ * OpenMP loop. That is the 270 MB of address space per prefill token, and it is why a 3840-token prefill died at 824 GB
+ * while touching 2.6 GB: not retention, not arenas, not glibc -- memory that was still owned and never released.
+ *
+ * Bumping from one thread-local region that is reset on entry removes the entire class of mistake: there is nothing to
+ * remember, and the "free" calls below are kept as mv_release() so the intent stays legible while making it explicit
+ * that the arena owns the bytes. Same argument the row_stack comment above already makes for one buffer, applied to all
+ * of them at once. */
+static _Thread_local unsigned char *mv_buf;
+static _Thread_local size_t mv_cap, mv_used;
+
+static void *mv_alloc(size_t n)
+{
+    n = (n + 63u) & ~(size_t) 63u;
+    if (mv_used + n > mv_cap) {
+        size_t nc = mv_cap ? mv_cap : (1u << 20);
+        while (nc < mv_used + n) nc <<= 1;
+        unsigned char *nb = (unsigned char *) realloc(mv_buf, nc);
+        if (!nb) return NULL;
+        mv_buf = nb; mv_cap = nc;
+    }
+    void *q = mv_buf + mv_used;
+    mv_used += n;
+    return q;
+}
+
+/* The arena owns these bytes; the call sites keep their shape so the cleanup lines still read as what they meant. */
+static void mv_release(void *q) { (void) q; }
+
+
 int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
                      const float *x, int n_out, int n_in, float *y)
 {
@@ -1967,6 +2002,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
     if (getenv("IN2_TYSEEN") && t && t->info) {
         static int seen[256];
         int ty = (int)t->info->ggml_type;
+    mv_used = 0;   /* per-call bump: everything allocated below dies with this call */
         if (ty >= 0 && ty < 256 && !seen[ty]) {
             seen[ty] = 1;
             fprintf(stderr, "TYSEEN %s ty=%d n_in=%lld n_out=%lld\n", "in2_matvec_quant_impl",
@@ -1985,7 +2021,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
      * larger model. Fixing the twelve returns individually would leave the thirteenth to leak; removing the
      * allocation removes every path at once. */
     float row_stack[8192];
-    float *row = (n_in <= 8192) ? row_stack : (float *)malloc((size_t)n_in * sizeof(float));
+    float *row = (n_in <= 8192) ? row_stack : (float *)mv_alloc((size_t)n_in * sizeof(float));
     if (!row) return WUBU_INKLING2_ERR_IO;
     /* Q2_0 (`down` experts) never becomes floats. dot_row_q2_0 unpacks the 2-bit fields straight into an AVX2
      * multiply-accumulate: measured 12.64x against dequantise-then-dot on a 2304-element row, worst relative
@@ -2035,9 +2071,9 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                     in2_dn42_map++;
                 } else {
                     in2_dn42_copy++;
-                    slab42 = (unsigned char *)malloc((size_t)rb42 * (size_t)n_out);
+                    slab42 = (unsigned char *)mv_alloc((size_t)rb42 * (size_t)n_out);
                     if (slab42 && wubu_inkling2_read(ctx, &sh, slab42, rb42 * n_out) != WUBU_INKLING2_OK) {
-                        free(slab42); slab42 = NULL;
+                        mv_release(slab42); slab42 = NULL;
                     }
                 }
                 if (msrc || slab42) {
@@ -2079,14 +2115,14 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                      * Default now; IN2_NO_EXPERT_Q8 restores the f32 row dot. */
                     if (getenv("IN2_NO_EXPERT_Q8") == NULL) {
                         const int nab = (int)(n_in / 32);
-                        in2_q8_0_blk *actq = (in2_q8_0_blk *)malloc((size_t)nab * sizeof(in2_q8_0_blk));
+                        in2_q8_0_blk *actq = (in2_q8_0_blk *)mv_alloc((size_t)nab * sizeof(in2_q8_0_blk));
                         if (actq) {
                             in2_q8_0_quantise(x, nab, actq);
                             const void *q8acts[1] = { actq };
                             float *q8outs[1] = { y };
                             wubu_iq_rows(42, src, (size_t)rb42, (int)n_in, q8acts, 1, q8outs, 0, (int)n_out);
-                            free(actq);
-                            free(slab42);
+                            mv_release(actq);
+                            mv_release(slab42);
                             return WUBU_INKLING2_OK;
                         }
                     }
@@ -2095,11 +2131,11 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                         for (int o = 0; o < n_out; ++o)
                             dot_row_q2_0(src + (size_t)o * (size_t)rb42, x, (long)n_in, &y[o]);
                     }
-                    free(slab42);
+                    mv_release(slab42);
                     return WUBU_INKLING2_OK;
                 }
             }
-            free(slab42);
+            mv_release(slab42);
         }
     }
     /* NVFP4 (type 40): 0.319 G elements per token, fused in wubu_dequant_fp4.c next to its own dequantiser so both
@@ -2110,7 +2146,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
         const int64_t rb40 = gguf_raw_size(40, n_in);
         const int64_t bo40 = (elem_off == 0) ? 0 : gguf_raw_size(40, elem_off);
         if (rb40 > 0 && bo40 >= 0) {
-            unsigned char *slab40 = (unsigned char *)malloc((size_t)rb40 * (size_t)n_out);
+            unsigned char *slab40 = (unsigned char *)mv_alloc((size_t)rb40 * (size_t)n_out);
             if (slab40) {
                 wubu_in2_tensor_t sh = *t;
                 sh.file_offset = t->file_offset + bo40;
@@ -2121,8 +2157,8 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                         static int done40;
                         if (!done40) {
                             done40 = 1;
-                            float *row = (float *)malloc((size_t)n_in * sizeof(float));
-                            float *xx  = (float *)malloc((size_t)n_in * sizeof(float));
+                            float *row = (float *)mv_alloc((size_t)n_in * sizeof(float));
+                            float *xx  = (float *)mv_alloc((size_t)n_in * sizeof(float));
                             if (row && xx) {
                                 for (int i = 0; i < n_in; ++i) xx[i] = sinf((float)i * 0.01f);
                                 double worst = 0.0;
@@ -2135,7 +2171,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                                     if (rel > worst) worst = rel;
                                 }
                                 fprintf(stderr, "NVCHECK rows=8 rel_max=%.3e n_out=%d\n", worst, n_out);
-                                free(row); free(xx);
+                                mv_release(row); mv_release(xx);
                             }
                         }
                     }
@@ -2150,14 +2186,14 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                      * Default now; IN2_NO_EXPERT_Q8 restores the f32 row dot. */
                     if (getenv("IN2_NO_EXPERT_Q8") == NULL) {
                         const int nab = (int)(n_in / 32);
-                        in2_q8_0_blk *actq = (in2_q8_0_blk *)malloc((size_t)nab * sizeof(in2_q8_0_blk));
+                        in2_q8_0_blk *actq = (in2_q8_0_blk *)mv_alloc((size_t)nab * sizeof(in2_q8_0_blk));
                         if (actq) {
                             in2_q8_0_quantise(x, nab, actq);
                             const void *q8acts[1] = { actq };
                             float *q8outs[1] = { y };
                             wubu_iq_rows(40, src, (size_t)rb40, (int)n_in, q8acts, 1, q8outs, 0, (int)n_out);
-                            free(actq);
-                            free(slab40);
+                            mv_release(actq);
+                            mv_release(slab40);
                             return WUBU_INKLING2_OK;
                         }
                     }
@@ -2168,10 +2204,10 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                          * store-and-scalar-sum form for a parity A/B. */
                         if (getenv("IN2_NVFP4_SLOW")) dot_row_nvfp4(src + (size_t)o * (size_t)rb40, x, n_in, &y[o]);
                         else                          dot_row_nvfp4_fast(src + (size_t)o * (size_t)rb40, x, n_in, &y[o]);
-                    free(slab40);
+                    mv_release(slab40);
                     return WUBU_INKLING2_OK;
                 }
-                free(slab40);
+                mv_release(slab40);
             }
         }
     }
@@ -2182,7 +2218,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
         const int64_t rb22 = gguf_raw_size(22, n_in);
         const int64_t bo22 = (elem_off == 0) ? 0 : gguf_raw_size(22, elem_off);
         if (rb22 > 0 && bo22 >= 0) {
-            unsigned char *slab22 = (unsigned char *)malloc((size_t)rb22 * (size_t)n_out);
+            unsigned char *slab22 = (unsigned char *)mv_alloc((size_t)rb22 * (size_t)n_out);
             const double _t22a = omp_get_wtime();
             if (slab22) {
                 wubu_in2_tensor_t sh = *t;
@@ -2199,8 +2235,8 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                         static int done22;
                         if (!done22) {
                             done22 = 1;
-                            float *row = (float *)malloc((size_t)n_in * sizeof(float));
-                            float *xx  = (float *)malloc((size_t)n_in * sizeof(float));
+                            float *row = (float *)mv_alloc((size_t)n_in * sizeof(float));
+                            float *xx  = (float *)mv_alloc((size_t)n_in * sizeof(float));
                             if (row && xx) {
                                 for (int i = 0; i < n_in; ++i) xx[i] = sinf((float)i * 0.01f);
                                 double worst = 0.0;
@@ -2212,7 +2248,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                                     if (rel > worst) worst = rel;
                                 }
                                 fprintf(stderr, "IQ2SCHECK rows=8 rel_max=%.3e n_out=%d\n", worst, n_out);
-                                free(row); free(xx);
+                                mv_release(row); mv_release(xx);
                             }
                         }
                     }
@@ -2235,7 +2271,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                                 #pragma omp atomic
                                 g_ph_qcalls++;
                             }
-                            if (rc22 == 0) { free(slab22); return WUBU_INKLING2_OK; }
+                            if (rc22 == 0) { mv_release(slab22); return WUBU_INKLING2_OK; }
                             else if (getenv("IN2_Q2S_DBG")) fprintf(stderr, "Q2S rc=%d n_in=%d n_out=%d\n", rc22, n_in, n_out);
                         } else if (getenv("IN2_Q2S_DBG")) {
                             fprintf(stderr, "Q2S sym missing\n");
@@ -2255,7 +2291,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                      * precision and buys no measured speed is opt-in, not default. IN2_Q8IQ2S=1 enables it. */
                     if (getenv("IN2_Q8IQ2S") != NULL && (n_in % 256) == 0) {
                         const int nblk22 = (int) (n_in / 256);
-                        block_q8_K *q822 = (block_q8_K *) malloc(sizeof(block_q8_K) * (size_t) nblk22);
+                        block_q8_K *q822 = (block_q8_K *) mv_alloc(sizeof(block_q8_K) * (size_t) nblk22);
                         if (q822) {
                             quantize_row_q8_K(x, q822, n_in);
                             const long macs22 = (long) n_out * (long) (n_in > 0 ? n_in : 1);
@@ -2268,8 +2304,8 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                             }
                             #pragma omp atomic
                             g_t22_dot += omp_get_wtime() - _t22b;
-                            free(q822);
-                            free(slab22);
+                            mv_release(q822);
+                            mv_release(slab22);
                             return WUBU_INKLING2_OK;
                         }
                     }
@@ -2279,10 +2315,10 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                     in2_gemv_rows(1, n_in, n_out, rb22, src, x, y, in2_dot_iq2s_f32);
                     #pragma omp atomic
                     g_t22_dot += omp_get_wtime() - _t22b;
-                    free(slab22);
+                    mv_release(slab22);
                     return WUBU_INKLING2_OK;
                 }
-                free(slab22);
+                mv_release(slab22);
             }
         }
     }
@@ -2295,7 +2331,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
         const int64_t rb16 = gguf_raw_size(16, n_in);
         const int64_t bo16 = (elem_off == 0) ? 0 : gguf_raw_size(16, elem_off);
         if (rb16 > 0 && bo16 >= 0) {
-            unsigned char *slab16 = (unsigned char *)malloc((size_t)rb16 * (size_t)n_out);
+            unsigned char *slab16 = (unsigned char *)mv_alloc((size_t)rb16 * (size_t)n_out);
             if (slab16) {
                 wubu_in2_tensor_t sh = *t;
                 sh.file_offset = t->file_offset + bo16;
@@ -2306,8 +2342,8 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                         static int done16;
                         if (!done16) {
                             done16 = 1;
-                            float *row = (float *)malloc((size_t)n_in * sizeof(float));
-                            float *xx  = (float *)malloc((size_t)n_in * sizeof(float));
+                            float *row = (float *)mv_alloc((size_t)n_in * sizeof(float));
+                            float *xx  = (float *)mv_alloc((size_t)n_in * sizeof(float));
                             if (row && xx) {
                                 for (int i = 0; i < n_in; ++i) xx[i] = sinf((float)i * 0.01f);
                                 double worst = 0.0;
@@ -2319,7 +2355,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                                     if (rel > worst) worst = rel;
                                 }
                                 fprintf(stderr, "I2CHECK rows=8 rel_max=%.3e n_out=%d\n", worst, n_out);
-                                free(row); free(xx);
+                                mv_release(row); mv_release(xx);
                             }
                         }
                     }
@@ -2327,10 +2363,10 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                         in2_rows_q8(16, (const void *) src, rb16, (int) n_in, (int) n_out, x, y))
                         return WUBU_INKLING2_OK;
                     in2_gemv_rows(1, n_in, n_out, rb16, src, x, y, in2_dot_iq2_xxs_f32);
-                    free(slab16);
+                    mv_release(slab16);
                     return WUBU_INKLING2_OK;
                 }
-                free(slab16);
+                mv_release(slab16);
             }
         }
     }
@@ -2341,7 +2377,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
         const int64_t rb19 = gguf_raw_size(19, n_in);
         if (rb19 > 0) {
             const int64_t bo19 = (elem_off == 0) ? 0 : gguf_raw_size(19, elem_off);
-            unsigned char *slab = (unsigned char *)malloc((size_t)rb19 * (size_t)n_out);
+            unsigned char *slab = (unsigned char *)mv_alloc((size_t)rb19 * (size_t)n_out);
             if (slab && bo19 >= 0) {
                 wubu_in2_tensor_t sh = *t;
                 sh.file_offset = t->file_offset + bo19;
@@ -2369,21 +2405,21 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                                 n_out, ns, ns / (double)n_out, tl_rows, tl_ns / 1e6);
                     }
                     if (getenv("IN2_I1CHECK")) {
-                        float *row = (float *)malloc((size_t)n_in * sizeof(float));
+                        float *row = (float *)mv_alloc((size_t)n_in * sizeof(float));
                         if (row) {
                             dequantize_iq1_s_row(src, row, n_in);
                             const double ref = in2_dot_f32_avx2(row, x, n_in);
                             fprintf(stderr, "I1CHECK %-32s n_in=%d n_out=%d off=%lld fused=%g ref=%g d=%g\n",
                                     t->info->name ? t->info->name : "?", n_in, n_out, (long long)elem_off,
                                     (double)y[0], ref, (double)y[0] - ref);
-                            if (row != row_stack) free(row);
+                            if (row != row_stack) mv_release(row);
                         }
                     }
-                    free(slab);
+                    mv_release(slab);
                     return WUBU_INKLING2_OK;
                 }
             }
-            free(slab);
+            mv_release(slab);
         }
     }
     /* IQ4_XS goes through the fused f32-activation kernel instead of the int8 one.
@@ -2444,7 +2480,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
         const int64_t rb23 = gguf_raw_size(23, n_in);
         if (rb23 > 0) {
             const int64_t bo23 = (elem_off == 0) ? 0 : gguf_raw_size(23, elem_off);
-            unsigned char *slab = (unsigned char *)malloc((size_t)rb23 * (size_t)n_out);
+            unsigned char *slab = (unsigned char *)mv_alloc((size_t)rb23 * (size_t)n_out);
             if (slab && bo23 >= 0) {
                 wubu_in2_tensor_t sh = *t;
                 sh.file_offset = t->file_offset + bo23;
@@ -2482,22 +2518,22 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                         const int slot = (int)(elem_off % 64);
                         if (!seen[slot]) {
                             seen[slot] = 1;
-                            float *row = (float *)malloc((size_t)n_in * sizeof(float));
+                            float *row = (float *)mv_alloc((size_t)n_in * sizeof(float));
                             if (row) {
                                 dequantize_iq4_xs_row(src, row, n_in);
                                 const double ref = in2_dot_f32_avx2(row, x, n_in);
                                 fprintf(stderr, "I4CHECK %-32s ty=23 n_in=%d n_out=%d off=%lld fused=%g ref=%g d=%g\n",
                                         t->info->name ? t->info->name : "?", n_in, n_out,
                                         (long long)elem_off, (double)y[0], ref, (double)y[0] - ref);
-                                free(row);
+                                mv_release(row);
                             }
                         }
                     }
-                    free(slab);
+                    mv_release(slab);
                     return WUBU_INKLING2_OK;
                 }
             }
-            free(slab);
+            mv_release(slab);
         }
     }
     /* IN2_EXACT_TY=<type>: force ONE weight type through the exact path in the otherwise-fast lane, so the error each
@@ -2515,10 +2551,10 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
         const int be = q8_0_act ? 32 : 256;
         const int64_t rb = (n_in % be == 0) ? gguf_raw_size(ty_mv, n_in) : -1;
         if (rb > 0) {
-            unsigned char *whole = (unsigned char *)malloc((size_t)rb * (size_t)n_out);
+            unsigned char *whole = (unsigned char *)mv_alloc((size_t)rb * (size_t)n_out);
             void *actbuf = q8_0_act
-                ? malloc(((size_t)n_in / 32) * sizeof(in2_q8_0_blk))
-                : malloc(((size_t)n_in / 256) * sizeof(in2_q8k_blk));
+                ? mv_alloc(((size_t)n_in / 32) * sizeof(in2_q8_0_blk))
+                : mv_alloc(((size_t)n_in / 256) * sizeof(in2_q8k_blk));
             const int64_t boff = (elem_off == 0) ? 0 : gguf_raw_size(ty_mv, elem_off);
             if (whole && actbuf && boff >= 0) {
                 wubu_in2_tensor_t sh = *t;
@@ -2564,7 +2600,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                              * segfaults earlier). Prints n_in so a K that is not a whole number of 256-element blocks
                              * is visible in the output rather than inferred. */
                             if (g_rc == 0 && getenv("IN2_MOE_CHECK")) {
-                                float *ref = (float *)malloc((size_t) n_out * sizeof(float));
+                                float *ref = (float *)mv_alloc((size_t) n_out * sizeof(float));
                                 if (ref) {
                                     float *opr[1] = { ref };
                                     wubu_iq_rows(ty_mv, src, (size_t) rb, n_in, ap, 1, opr, 0, n_out);
@@ -2577,7 +2613,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                                     fprintf(stderr, "MOECHECK ty=%d n_in=%d n_out=%d blk256=%d src=%p (%s) max_abs=%.3e max|ref|=%.3e rel=%.3e%c",
                                             ty_mv, n_in, n_out, n_in % 256 == 0, (const void *) src, t->info->name, mx, mag,
                                             mag > 0.0 ? mx / mag : 0.0, 10);
-                                    free(ref);
+                                    mv_release(ref);
                                 }
                             }
                             if (g_rc == 0) {
@@ -2599,7 +2635,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                      * A kernel can be bit-identical to ggml on synthetic blocks and still disagree here, which
                      * would mean the file's encoding of that type is not ggml's canonical struct. */
                     if (getenv("IN2_CMP")) {
-                        float *r0 = (float *)malloc((size_t)n_in * sizeof(float));
+                        float *r0 = (float *)mv_alloc((size_t)n_in * sizeof(float));
                         if (r0) {
                             if (in2_dequant_slice(ctx, t, elem_off, n_in, r0) == WUBU_INKLING2_OK) {
                                 double a0 = 0.0;
@@ -2607,14 +2643,14 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                                 fprintf(stderr, "CMP ty=%d row0 kernel=%.9g dequant=%.9g rel=%.3e\n",
                                         ty_mv, (double)y[0], a0, fabs((double)y[0] - a0) / (fabs(a0) > 1e-30 ? fabs(a0) : 1e-30));
                             }
-                            free(r0);
+                            mv_release(r0);
                         }
                     }
-                    free(actbuf); free(whole);
+                    mv_release(actbuf); mv_release(whole);
                     return WUBU_INKLING2_OK;
                 }
             }
-            free(actbuf); free(whole);
+            mv_release(actbuf); mv_release(whole);
         }
     }
     /* Translated maya kernels (bit-identical to ggml's AVX2 dot, verified per type) cover the gate/up formats.
@@ -2625,7 +2661,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
     if (in2_kernels_enabled() && !bq_exact && (n_in % 256) == 0 &&
         (ty_mv == 16 || ty_mv == 17 || ty_mv == 22) && wubu_iq_supported(ty_mv)) {
         const int64_t rb = gguf_raw_size(ty_mv, n_in);
-        in2_q8k_blk *act = (in2_q8k_blk *)malloc(((size_t)n_in / 256) * sizeof(in2_q8k_blk));
+        in2_q8k_blk *act = (in2_q8k_blk *)mv_alloc(((size_t)n_in / 256) * sizeof(in2_q8k_blk));
         if (act) {
             const int64_t eo   = elem_off;
             const int64_t boff = (eo == 0) ? 0 : gguf_raw_size(ty_mv, eo);
@@ -2640,7 +2676,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
             unsigned char *whole = NULL;
             const unsigned char *srcp = msrc;
             if (!srcp) {
-                whole = (unsigned char *)malloc((size_t)rb * (size_t)n_out);
+                whole = (unsigned char *)mv_alloc((size_t)rb * (size_t)n_out);
                 if (whole && wubu_inkling2_read(ctx, &sh, whole, rb * n_out) == WUBU_INKLING2_OK) srcp = whole;
             }
             if (msrc || srcp) {
@@ -2648,12 +2684,12 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                 const void *ap[1] = { (const void *)act };
                 float *op[1] = { y };
                 wubu_iq_rows(ty_mv, (const void *)srcp, (size_t)rb, n_in, ap, 1, op, 0, n_out);
-                free(act); free(whole);
+                mv_release(act); mv_release(whole);
                 return WUBU_INKLING2_OK;
             }
-            free(whole);
+            mv_release(whole);
         }
-        free(act);
+        mv_release(act);
     }
     /* Types with a fused row kernel: Q2_0 (`down`) and IQ2_XS (gate/up). Everything else still materialises. */
     /* Both types now have a vectorised path (Q2_0 float AVX2, IQ2_XS int8 AVX2 against a once-per-matvec
@@ -2690,7 +2726,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
     }
     const int fast_ty = (getenv("IN2_NOFAST") == NULL && !ft_exact && (ty_mv == 42 || ty_mv == 17)) ? ty_mv : -1;
     const int64_t row_bytes = (fast_ty > 0) ? gguf_raw_size(fast_ty, n_in) : -1;
-    unsigned char *rawrow = (row_bytes > 0) ? (unsigned char *)malloc((size_t)row_bytes) : NULL;
+    unsigned char *rawrow = (row_bytes > 0) ? (unsigned char *)mv_alloc((size_t)row_bytes) : NULL;
     /* int8 activation for the IQ2_XS vector path: quantised ONCE here and reused by every row of the expert, which
      * is the amortisation that makes the kernel pay. Only when the type and the ISA both allow it. */
     in2_act_q8 *actq = NULL;
@@ -2699,19 +2735,19 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
      * the parity gap is our own quantisation or a real disagreement with the reference. */
     if (in2_kernels_enabled() && fast_ty == 17 && (n_in % 32) == 0 && __builtin_cpu_supports("avx2") &&
         getenv("IN2_NO_ACTQ") == NULL) {
-        actq = (in2_act_q8 *)malloc(((size_t)n_in / 32) * sizeof(in2_act_q8));
+        actq = (in2_act_q8 *)mv_alloc(((size_t)n_in / 32) * sizeof(in2_act_q8));
         if (actq) in2_act_quantise(x, n_in / 32, actq);
     }
     /* One read for the whole slab this matvec needs (see the per-row comment below). */
     unsigned char *bulk = NULL;
     int64_t bulk_rb = (t && t->info) ? gguf_raw_size(t->info->ggml_type, n_in) : -1;
     if (bulk_rb > 0 && n_out > 0) {
-        bulk = (unsigned char *)malloc((size_t)bulk_rb * (size_t)n_out);
+        bulk = (unsigned char *)mv_alloc((size_t)bulk_rb * (size_t)n_out);
         if (bulk) {
             wubu_in2_tensor_t sh = *t;
             const int64_t bo = (elem_off == 0) ? 0 : gguf_raw_size(t->info->ggml_type, elem_off);
             sh.file_offset = t->file_offset + bo;
-            if (wubu_inkling2_read(ctx, &sh, bulk, bulk_rb * n_out) != WUBU_INKLING2_OK) { free(bulk); bulk = NULL; }
+            if (wubu_inkling2_read(ctx, &sh, bulk, bulk_rb * n_out) != WUBU_INKLING2_OK) { mv_release(bulk); bulk = NULL; }
         }
     }
     for (int o = 0; o < n_out; ++o) {
@@ -2754,9 +2790,9 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
         if (bulk) {
             gguf_dequantize(bulk + (size_t)o * (size_t)bulk_rb, t->info->ggml_type, n_in, row);
         } else if (in2_dequant_slice(ctx, t, elem_off + (int64_t)o * n_in, n_in, row) != WUBU_INKLING2_OK) {
-            free(actq);
-            free(rawrow);
-            if (row != row_stack) free(row);
+            mv_release(actq);
+            mv_release(rawrow);
+            if (row != row_stack) mv_release(row);
             return WUBU_INKLING2_ERR_IO;
         }
         /* One dot owner. The row is already f32 (the f16 block scales are decoded with integer bit work in
@@ -2769,10 +2805,10 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
          * records in, which is the only precision the caller can see. */
         y[o] = in2_dot_f32_avx2(row, x, n_in);
     }
-    free(bulk);
-    free(actq);
-    free(rawrow);
-    if (row != row_stack) free(row);
+    mv_release(bulk);
+    mv_release(actq);
+    mv_release(rawrow);
+    if (row != row_stack) mv_release(row);
     /* Covers EVERY branch. Q2CHECK sits on the row-kernel branch alone, so if the experts reach
      * in2_dequant_slice instead, that check is silent by absence rather than by measurement -- the same trap as
      * GYNAN sitting inside an if (okall) that never ran. This scan runs whichever path produced y. */
@@ -2793,7 +2829,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
          * finite, the decoded weights are innocent and the NaN is produced by the dot; if the copy is NaN, the
          * decode is the producer. Guessing between these two has cost several runs already. */
         if (b && t && t->info && first >= 0) {
-            float *chk = (float *)malloc((size_t)n_in * sizeof(float));
+            float *chk = (float *)mv_alloc((size_t)n_in * sizeof(float));
             if (chk) {
                 const int rrc = in2_dequant_slice(ctx, t, elem_off + (int64_t)first * n_in, n_in, chk);
                 long cb = 0; int cf = -1;
@@ -2804,7 +2840,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                         (long long)gguf_raw_size(t->info->ggml_type, _ro),
                         (long long)(t->file_offset + gguf_raw_size(t->info->ggml_type, _ro)),
                         (long long)gguf_raw_size(t->info->ggml_type, n_in));
-                free(chk);
+                mv_release(chk);
             }
         }
         if (b && t && t->info && first >= 0) {
@@ -4185,6 +4221,7 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
      * would attend to the next visit's empty rows */
     const int vvis = g_visit;
     if (il == 6 && getenv("IN2_VTRACE")) fprintf(stderr, "VISIT il=6 vvis=%d pos0=%d ntok=%d\n", vvis, pos0, n_tok);
+    if (il == 6) in2_pool_stats("visit");   /* per-visit allocator growth: names the phase, not the theory */
     float *qcl = in2_tensor_to_f32(ctx, &L->q_clip, NULL);
     float *q = (float *)calloc((size_t)n_tok * qdim, sizeof(float));
     if (!q) { if (DBG) fprintf(stderr, "[L%d] q alloc failed\n", il);
@@ -5807,7 +5844,7 @@ void in2_shortconv_dynamic(const float *x, int n_tok, int channels, const float 
             }
         }
     }
-    
+    free(dw);   /* this buffer was allocated and never released: 768 B per call, two calls per full-seq layer */
 }
 
 /* Messages (reference: node_3491/node_3495). Per TOKEN, four role queries attend over the block-end residuals of

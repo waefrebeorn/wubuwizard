@@ -9,6 +9,7 @@
  * model. A partial graph that answers anyway is worse than one that says what it cannot do.
  */
 #include <stdio.h>
+#include "wubu_inkling2_mem.h"
 #include <stdlib.h>
 #ifdef _OPENMP
 #include <omp.h>
@@ -127,6 +128,10 @@ static void in2_fwd_split_cleanup(int *ntok) { extern void in2_fwd_split_end(int
 int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
                    const int *tokens, int n_tok, int pos0, float *h, float *logits)
 {
+    in2_pool_boot();      /* idempotent: pins the allocator before anything big is allocated */
+    in2_pool_reset();     /* per-forward bump arena: scratch is reused, not malloc'd, next token */
+    in2_pool_trim();     /* hand back what the previous pass left mapped; measured cost is a syscall per token */
+    in2_pool_stats("forward-in");
     extern void in2_fwd_split_begin(void);
     in2_fwd_split_begin();
     __attribute__((cleanup(in2_fwd_split_cleanup))) int _in2_split_tok = n_tok;
@@ -773,5 +778,9 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
 int in2_forward_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
                     const int *tokens, int n_tok, float *h, float *logits)
 {
+    in2_pool_boot();      /* idempotent: pins the allocator before anything big is allocated */
+    in2_pool_reset();     /* per-forward bump arena: scratch is reused, not malloc'd, next token */
+    in2_pool_trim();     /* hand back what the previous pass left mapped; measured cost is a syscall per token */
+    in2_pool_stats("forward-in");
     return in2_forward_at(ctx, m, cfg, tokens, n_tok, 0, h, logits);
 }

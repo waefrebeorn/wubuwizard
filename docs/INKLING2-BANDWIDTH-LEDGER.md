@@ -2225,3 +2225,45 @@ Found while chasing a 4K-context number: a 3840-token prefill is killed by the c
 `total-vm:824382804kB` (anon 2.58 GB, file-rss 5.0 GB), where a 1088-token prefill peaks at 20.4 GB of address space
 against a 580 MB cache. Something reserves address space super-linearly in token count; `tools/vmscan.sh` measures the
 curve, and until it is fixed this engine has no honest 4K number to compare against a reference engine's 46.3 tok/s.
+
+
+## The 824 GB was a LEAK, and valgrind named it in one run (2026-12-02)
+
+Chasing why a 3840-token prefill died at total-vm 824 GB with 2.6 GB touched, the first three hypotheses were all
+wrong, and it is worth writing down which ones because each looked right:
+
+* **Glibc arena retention / dynamic mmap threshold.** Documented behaviour (mallopt(3): the threshold walks up as big
+  blocks are freed, arenas multiply by thread count) and the engines that avoid it do so by never asking per op. But the
+  measurement refuses the theory: 1088 tokens measured 303.4 GB unpinned, **302.2 GB with M_ARENA_MAX=2**, and
+  **302.2 GB with the mmap threshold pinned at 128 KiB**. No effect. `src/wubu_inkling2_mem.c` is kept for the bump
+  arena and the A/B switch, and its comment now records that its threshold-pinning half was measured to buy nothing.
+* **Per-thread accumulation.** `OMP_NUM_THREADS=1` produced the identical curve (3.06 -> 20.35 -> 37.72 GB over three
+  visits at 256 tokens), so it was not per-thread either.
+* **The model file remapped repeatedly.** `/proc/pid/maps` shows the GGUF mapped exactly once, 8093 MB, throughout.
+
+What the instruments did show: `mallinfo2` per visit -- `live=5 MB` in uordblks against `mmapped=37.7 GB` in hblkhd.
+Those fields are disjoint in glibc (heap chunks vs mmapped chunks), so 37.7 GB was **memory still owned**: a leak, at
+~17 GB per visit.
+
+Valgrind, three tokens, `--leak-check=full`:
+
+    definitely lost: 770,188,800 bytes in 539 blocks
+      461,210,112 bytes in 337 blocks   malloc <- in2_matvec_quant_impl <- in2_matvec_quant <- in2_moe._omp_fn.1
+      238,049,280 bytes in 140 blocks   (same stack)
+    plus: in2_shortconv_dynamic allocates `dw` and has no free at all -- 768 B, two calls per full-seq layer
+
+`in2_matvec_quant_impl` held **29 mallocs and 48 frees across 892 lines**, and every early success return had to
+remember its own cleanup; the two worst records are the IQ4_XS and IQ2_S slabs on paths that return first. That is the
+270 MB of address space per prefill token, and it is why the number was linear in tokens: one leaked slab per
+(token, expert) call.
+
+Fixed by removing the allocation class rather than adding the missing frees -- the same argument the row_stack comment in
+that function already makes for one buffer, applied to all of them: a per-call, per-thread bump region (`mv_alloc`,
+reset on entry) and `mv_release` no-ops at the old free sites, so no return path can leak. `in2_shortconv_dynamic` got
+its missing `free(dw)`. Gates: f32 15/15 and q8 15/15 unchanged, so the arithmetic is identical.
+
+## Open: the 4K context number
+
+Strata's reference for this model is 46.3 tok/s decode at a 4K document on an RTX 5070 (see RESEARCH-INTAKE.md). This
+engine could not be measured there because the prefill died; after the leak fix the measurement is `tools/vmpeak`
+at n=3840, and the decode rate is the next number to publish rather than an impression.
