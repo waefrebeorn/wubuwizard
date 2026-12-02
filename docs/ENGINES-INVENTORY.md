@@ -738,3 +738,30 @@ behind the layer's other work, which needs the async submit/join that has been s
 
 The next instrument is a profiler, not a benchmark: `ncu` on the fused kernel says in one shot whether those 16 GB/s are latency,
 occupancy or request inefficiency.
+
+## The kernel does 62 GB/s and 4.2 ms/token. The engine spends 11 ms getting to it (2026-12-02)
+
+`ncu` cannot profile this card (sm_120 unsupported by the installed build: `Profiling is not supported on device 0`), so the kernel
+was measured the other way -- alone, in `tools/iq2_gemv_bw.c`, with the engine's real shapes and its real working set (192 distinct
+expert slabs, 262 MB, rotated exactly as a token rotates them):
+
+    8 slabs    (L2-sized, 10.9 MB)    0.190 ms/layer   57.6 GB/s   4.6 ms/token
+    192 slabs  (engine regime, 262 MB) 0.176 ms/layer   62.2 GB/s   4.2 ms/token
+
+**The kernel is fine.** 62 GB/s from VRAM, 483 GFLOPS on 2-bit weights, and the working-set size barely matters (57.6 vs 62.2 GB/s),
+so it is not cache-thrashing as previously suspected.
+
+But the engine reports the *same entry* at 8-15 ms/token (median ~11), i.e. **~0.46 ms per layer of cost that the harness does not
+have**. `OMP_WAIT_POLICY=passive` changes nothing, so it is not worker threads spinning through the call. What differs is
+everything around it: the engine's 8 worker threads are streaming ~8.6 GB/token of host RAM at the same time, and the call's pinned
+staging, H2D of the activation blocks and 73 KB D2H copy-out all share that same bus and memory controller.
+
+Numbers as they stand, 96 tokens, ids identical in all three:
+
+    default                          9.29 tok/s
+    group + q8_K + fused             8.82 tok/s     (kernel alone would predict a win of ~14 %)
+
+So the remaining work is not "make the GPU faster" -- it already is 4.2 ms/token against the host's 19.8 ms wall. It is **stop
+paying 7 ms/token to talk to it**: keep the q8_K blocks resident on the device (they are regenerated per layer today), and let the
+host read results straight out of a device-mapped buffer instead of staging through pinned memory twice. Both are plumbing changes
+in one entry, not kernel work.
