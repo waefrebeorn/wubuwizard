@@ -403,14 +403,18 @@ int main(int argc, char **argv)
             extern void in2_set_logits_all(float *);
             extern void in2_state_rewind(int);
             const int B = getenv("IN2_TWO_STREAM_BASE") ? atoi(getenv("IN2_TWO_STREAM_BASE")) : 20000;
+            fprintf(stderr, "TWO_STREAM entry base=%d p0=%d\n", B, p0);
             const int s1 = in2_stream_new(B);
             if (s1 < 0) { fprintf(stderr, "TWO_STREAM stream_new failed\n"); return 2; }
+            fprintf(stderr, "TWO_STREAM stream=%d created\n", s1);
             int pre[2] = { tt[0], tt[1] };
             in2_stream_use(s1);
-            if (in2_forward_at(ctx, &m, &cfg, pre, 2, B, h, logits) != 0) return 3;
+            if (in2_forward_at(ctx, &m, &cfg, pre, 2, B, h, logits) != 0) { fprintf(stderr, "TWO_STREAM prefill failed\n"); return 3; }
+            fprintf(stderr, "TWO_STREAM prefilled at %d\n", B);
             float *solo = (float *)calloc((size_t)cfg.vocab_size, sizeof(float));
             if (!solo) return 2;
-            if (in2_forward_at(ctx, &m, &cfg, &tt[1], 1, B + 2, h, solo) != 0) return 3;
+            if (in2_forward_at(ctx, &m, &cfg, &tt[1], 1, B + 2, h, solo) != 0) { fprintf(stderr, "TWO_STREAM solo failed\n"); return 3; }
+            fprintf(stderr, "TWO_STREAM solo done\n");
             in2_state_rewind(B + 2);          /* stream 1's rows and conv go back to just after the prefill */
             in2_stream_use(0);
             float *both = (float *)calloc((size_t)2 * cfg.vocab_size, sizeof(float));
