@@ -1838,3 +1838,22 @@ first.
 
 Recorded because it is the cheapest possible version of today's most repeated lesson: **an instrument reading zero is either a zero or a
 dead branch, and those two look identical until you find the live one.**
+
+## The head measured directly: 0.069-0.080 s, and it is not the outside quarter (2026-12-02)
+
+`IN2_HEAD_KERNEL=1` reports its own line, which settles the question the zero-reading timer could not:
+
+    HEADCHUNK n_in=2304 n_out=8192: 24 calls, 0.069 s total, 2.87 ms/call, 8.6 ms/token (8 gen tokens)
+    PHASE_HEAD lm_head+logits=0.010 s
+
+24 chunks x 8192 rows covers the 201024-row vocabulary, so the head is **~0.07-0.08 s of a 1.38 s run** -- about 6 %, not the 25 % quarter.
+A/B against the default path is flat to the millisecond (1.381/1.385 default vs 1.384/1.384 with the kernel head), which also tells us the
+default fallback is not slow in the way the comment implies, and that the head has no meaningful headroom to win.
+
+So the "outside 0.316 s" is **embedding, sampling, `in2_mix`, the final rmsnorm and the generator's own loop** -- the per-token work that
+surrounds the layers. That is where the serial quarter lives, and it is now the only unmeasured block in the forward.
+
+Worth stating plainly, because it cost three probes to establish: the head was the obvious suspect (a 463M-MAC projection over a 201024-row
+matrix *sounds* expensive), and it is 6 %. The intuition that "the biggest matrix must be the biggest cost" was wrong, which is why the
+budget is worth closing with instruments instead of shapes. The engine's own numbers have now contradicted my reading of the code three
+times today -- the 17x per-call spread, the 6.8x kernel gap, and this.
