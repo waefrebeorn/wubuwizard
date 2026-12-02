@@ -2367,3 +2367,36 @@ Everything the dispatch edit needs now exists and is proven:
 
 The only thing left is the guard (`IN2_MOE_DPBUSD`, default off), the type check (`ty == 16`), and one A/B -- which is the next edit and the one
 this session has been building toward since the moe decomposition.
+
+## Wired it, and it was WRONG and SLOWER -- reverted within the hour (2026-12-02)
+
+The two things I said would decide the dispatch edit, decided against it on both counts:
+
+    default            : 1.339 / 1.385 s   gen[0] id=11     logit=28.9834
+    IN2_MOE_DPBUSD=1   : 1.501 / 1.511 s   gen[0] id=157729 logit=20.2757
+
+**Parity broken** -- a different token, not a slightly different logit -- and **11 % slower**. Both, at the per-token call site. Reverted
+immediately; the engine is back on `in2_matvec_quant` and the IDS line is correct again.
+
+Two independent causes, and the second is the one worth remembering:
+
+1. **The activation contract was assumed, not read.** `in2_moe_cpu_dpbusd` quantised the activation itself with `quantize_row_q8_K` and
+   passed the blocks to the kernel. That is not what `in2_matvec_quant` does for an IQ2_S tensor -- whatever it does internally is the
+   reference, and substituting my own quantisation changed the numbers. The kernel's own bit-exactness (`worst |d| = 0`) says nothing about
+   this: it proves the kernel computes the same function as the *scalar reference on the same q8_K input*, not that my input matches the
+   engine's. **Exactness of a kernel is conditional on its inputs, and I wired it without matching the input.**
+2. **nt = 1 at this site**, so every advantage of the tiled kernel evaporates: one token per call means no tile to amortise the weight decode
+   over, plus a fresh activation quantisation per call. The bench measured nt = 17 precisely because that is where the win is; calling it with
+   nt = 1 tests the one shape it was never designed for.
+
+That second point is the whole reason the dispatch edit was specified as an **expert-outer loop inversion** rather than a drop-in replacement, and
+having tried the shortcut confirms it: at the per-token site the kernel cannot win, regardless of how fast it is in isolation.
+
+So the thread's position is now sharper than it was this morning:
+- the kernel and matvec are proven, exact, single-copy, and correctly shaped for tile-major work
+- the tile-major shape only exists if tokens are gathered per expert first
+- gathering per expert is `in2_moe_batch`'s job, measured neutral alone because it fed the per-token kernel
+- **and the activation quantisation must come from the engine, not from a fresh call I write at the site**
+
+The next edit is therefore exactly one thing: make `in2_moe_batch` call `wubu_matvec_iq2_s_q8k_dpbusd` with the q8_K blocks the engine has
+already produced for those tokens. Every other combination has now been measured and lost.
