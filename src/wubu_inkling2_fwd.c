@@ -638,10 +638,16 @@ static int in2_moe_gpu_group(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *idx
         qb8 = (block_q8_K *) malloc(sizeof(block_q8_K) * (size_t) (d / 256));
         if (qb8) quantize_row_q8_K(x, qb8, d);
     }
+    extern int wubu_cuda_resident_iq2_group_q8k_fused(int, const long long *, const void *const *,
+                                                      const unsigned long long *, const void *, int, float *const *, int)
+        __attribute__((weak));
+    const int use_fused = qb8 && getenv("IN2_MOE_GROUP_FUSED") && wubu_cuda_resident_iq2_group_q8k_fused;
     const double _t0 = in2_now();
-    const int _rc = qb8
-        ? wubu_cuda_resident_iq2_group_q8k(got, ids, ws, wbs, qb8, d, ys, n_out)
-        : wubu_cuda_resident_iq2_group(got, ids, ws, wbs, xq ? xq : x, d, ys, n_out);
+    const int _rc = use_fused
+        ? wubu_cuda_resident_iq2_group_q8k_fused(got, ids, ws, wbs, qb8, d, ys, n_out)
+        : (qb8
+           ? wubu_cuda_resident_iq2_group_q8k(got, ids, ws, wbs, qb8, d, ys, n_out)
+           : wubu_cuda_resident_iq2_group(got, ids, ws, wbs, xq ? xq : x, d, ys, n_out));
     free(qb8);
     free(xq);
     /* Per-call cost, printed as first/max/recent so a residency hit is visibly different from a per-call upload. A first call

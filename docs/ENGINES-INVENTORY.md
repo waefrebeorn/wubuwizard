@@ -712,3 +712,29 @@ question from the path. It is still not a win, and the reason is now down to one
 (11 MB in 0.8 ms is 14 GB/s) and not arithmetic-bound; what is left is per-call structure -- eight separate launches and eight
 separate D2H copies per layer, 192 of each per token, each with its own synchronisation point. One launch per layer, rows mapped to
 (expert, row) across a single grid, and one copy-out is the next edit, and it is the last one with a plausible 2-3x in it.
+
+## One launch per layer (fused): 8.35 -> 8.82 tok/s, still 5 % behind the CPU (2026-12-02)
+
+`wubu_cuda_resident_iq2_group_q8k_fused` maps all `n * n_out` rows of a layer to a single grid -- (expert, row) decoded from the
+global warp id -- so a layer is one launch, one D2H copy and one synchronisation instead of eight of each.
+
+    96 tokens, OMP=8, ids identical to default in every configuration:
+
+    default                                       10.32 s   9.29 tok/s
+    group + q8_K blocks (8 launches/layer)        11.48 s   8.35 tok/s
+    group + q8_K + fused (1 launch/layer)         10.88 s   8.82 tok/s
+
+Fusing is worth +5.6 %, and it confirms the diagnosis was right about the *structure*: 192 launches and 192 syncs per token really
+were costing ~5 % of end-to-end throughput. But the card still trails eight CPU threads by 5 %, and the arithmetic says why it is
+close rather than why it should win:
+
+    card, fused       ~15 ms/token of expert work, serial on the master thread
+    host, 8 threads   ~19.8 ms/token of wall (6.338 s / 40 tokens / 8 threads)
+
+The card is 1.3x ahead per token of *blocking* time, which is why the CPR path is 5 % behind and not 20 %: it wins the work and loses
+it again to the fact that it cannot overlap with the rest of the layer. Everything from here is either (a) make the kernel genuinely
+faster -- it moves 11 MB a layer at ~16 GB/s against ~250 available, so the 2-bit GEMV is still the suspect -- or (b) hide the call
+behind the layer's other work, which needs the async submit/join that has been sitting unused in this file since the lane was fixed.
+
+The next instrument is a profiler, not a benchmark: `ncu` on the fused kernel says in one shot whether those 16 GB/s are latency,
+occupancy or request inefficiency.

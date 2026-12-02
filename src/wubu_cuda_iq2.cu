@@ -518,6 +518,112 @@ extern "C" int wubu_cuda_resident_iq2_group_q8k(int n, const long long *idents,
     return 0;
 }
 
+/* Fused group: ALL experts in ONE launch. The per-expert loop costs eight launches, eight D2H copies and eight
+ * synchronisation points per layer -- 192 of each per token -- and the kernel itself is only ~0.1 ms of that. Rows are
+ * mapped to (expert, row) across a single grid, so the whole layer is one launch and one copy-out. */
+struct iq2_fused_args {
+    const unsigned char *w[16];
+    int stride[16];
+    int bstride[16];
+};
+
+__global__ void iq2_q8k_fused_kernel(struct iq2_fused_args a, int n, int nb_k,
+                                     const signed char *__restrict__ qs, const float *__restrict__ ds,
+                                     float *__restrict__ y, int N, int warps_per_block)
+{
+    const int warp = threadIdx.x >> 5;
+    const int gid = blockIdx.x * warps_per_block + warp;
+    if (gid >= n * N) return;
+    const int e = gid / N, row = gid - e * N;
+    const float v = iq2_q8k_row_dot(a.w[e] + (size_t)row * (size_t)a.stride[e], nb_k, qs, ds, a.bstride[e]);
+    if ((threadIdx.x & 31) == 0) y[(size_t)e * (size_t)N + row] = v;
+}
+
+extern "C" int wubu_cuda_resident_iq2_group_q8k_fused(int n, const long long *idents,
+                                                      const void *const *ws, const unsigned long long *wbytes,
+                                                      const void *q8k_blocks, int K, float *const *ys, int n_out)
+{
+    if (n <= 0 || n > 16 || !idents || !ws || !wbytes || !q8k_blocks || !ys || K <= 0 || n_out <= 0) return -2;
+    if (K % QK_K) return -3;
+    const int nb_k = K / QK_K;
+    const size_t rb = (size_t)nb_k * IQ2_XXS_BLOCK_SIZE;
+    const unsigned long long need = (unsigned long long)nb_k * IQ2_XXS_BLOCK_SIZE * (unsigned long long)n_out;
+    for (int i = 0; i < n; ++i) {
+        if (!ws[i] || !ys[i]) return -2;
+        if (wbytes[i] != need) return -4;
+    }
+
+    std::lock_guard<std::mutex> lane_guard(g_lane_mutex);
+
+    struct iq2_fused_args a;
+    memset(&a, 0, sizeof(a));
+    int slot[16];
+    for (int i = 0; i < n; ++i) {
+        slot[i] = iq2_slot_get((int64_t)idents[i], ws[i], (size_t)wbytes[i], rb, IQ2_XXS_BLOCK_SIZE);
+        if (slot[i] < 0) return -5;
+        a.w[i] = (const unsigned char *)g_iq_d[slot[i]];
+        a.stride[i] = (int)g_iq_stride[slot[i]];
+        a.bstride[i] = (int)g_iq_bstride[slot[i]];
+    }
+
+    static float *q_d8 = NULL; static size_t q_d8_cap = 0;
+    const size_t qb = (size_t)nb_k * 256u;
+    if (q_dx_cap < qb) {
+        if (q_dx) cudaFree(q_dx);
+        if (cudaMalloc(&q_dx, qb) != cudaSuccess) { q_dx = NULL; q_dx_cap = 0; return -6; }
+        q_dx_cap = qb;
+    }
+    if (q_d8_cap < (size_t)nb_k) {
+        if (q_d8) cudaFree(q_d8);
+        if (cudaMalloc(&q_d8, (size_t)nb_k * sizeof(float)) != cudaSuccess) { q_d8 = NULL; q_d8_cap = 0; return -7; }
+        q_d8_cap = (size_t)nb_k;
+    }
+    const size_t tot = (size_t)n * (size_t)n_out;
+    if (q_dy_cap < tot) {
+        if (q_dy) cudaFree(q_dy);
+        if (cudaMalloc(&q_dy, tot * sizeof(float)) != cudaSuccess) { q_dy = NULL; q_dy_cap = 0; return -7; }
+        q_dy_cap = tot;
+    }
+    if (!t_stream && cudaStreamCreateWithFlags(&t_stream, cudaStreamNonBlocking) != cudaSuccess) return -8;
+
+    static __thread signed char *h_qs = NULL; static __thread size_t h_qs_cap = 0;
+    static __thread float *h_d = NULL; static __thread size_t h_d_cap = 0;
+    static __thread float *g_yp = NULL; static __thread size_t g_yp_cap = 0;
+    if (h_qs_cap < (size_t)nb_k * 256) {
+        if (h_qs) cudaFreeHost(h_qs);
+        if (cudaHostAlloc((void **)&h_qs, (size_t)nb_k * 256, cudaHostAllocDefault) != cudaSuccess) { h_qs = NULL; h_qs_cap = 0; return -10; }
+        h_qs_cap = (size_t)nb_k * 256;
+    }
+    if (h_d_cap < (size_t)nb_k) {
+        if (h_d) cudaFreeHost(h_d);
+        if (cudaHostAlloc((void **)&h_d, (size_t)nb_k * sizeof(float), cudaHostAllocDefault) != cudaSuccess) { h_d = NULL; h_d_cap = 0; return -10; }
+        h_d_cap = (size_t)nb_k;
+    }
+    if (g_yp_cap < tot) {
+        if (g_yp) cudaFreeHost(g_yp);
+        if (cudaHostAlloc((void **)&g_yp, tot * sizeof(float), cudaHostAllocDefault) != cudaSuccess) { g_yp = NULL; g_yp_cap = 0; return -10; }
+        g_yp_cap = tot;
+    }
+
+    const unsigned char *src = (const unsigned char *)q8k_blocks;
+    for (int b = 0; b < nb_k; ++b) {
+        memcpy(h_d + b, src + (size_t)b * 292u, sizeof(float));
+        memcpy(h_qs + (size_t)b * 256, src + (size_t)b * 292u + 4u, 256);
+    }
+    if (cudaMemcpyAsync(q_dx, h_qs, (size_t)nb_k * 256, cudaMemcpyHostToDevice, t_stream) != cudaSuccess) return -8;
+    if (cudaMemcpyAsync(q_d8, h_d, (size_t)nb_k * sizeof(float), cudaMemcpyHostToDevice, t_stream) != cudaSuccess) return -8;
+
+    const int warps = 8;
+    const int total_warps = n * n_out;
+    iq2_q8k_fused_kernel<<<(total_warps + warps - 1) / warps, warps * 32, 0, t_stream>>>(a, n, nb_k, (const signed char *)q_dx, q_d8, q_dy, n_out, warps);
+    if (cudaGetLastError() != cudaSuccess) return -9;
+    if (cudaMemcpyAsync(g_yp, q_dy, tot * sizeof(float), cudaMemcpyDeviceToHost, t_stream) != cudaSuccess) return -10;
+    if (cudaStreamSynchronize(t_stream) != cudaSuccess) return -10;
+
+    for (int i = 0; i < n; ++i) memcpy(ys[i], g_yp + (size_t)i * n_out, (size_t)n_out * sizeof(float));
+    return 0;
+}
+
 /* ---- IQ2 multi-expert, PER-EXPERT activations ---------------------------------------------------------------
  * `iq2_group` shares one activation across experts -- the gate_up shape. `down` is the other shape: each expert's
  * input is its own activation output, so eight different x vectors. Calling iq2_matvec eight times was measured 27 %
