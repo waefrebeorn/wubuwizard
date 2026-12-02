@@ -1807,6 +1807,24 @@ static int in2_rows_q8_nt(int ty, const void *w, int64_t rb, int n_in, int n_out
                           const float *X, int nt, float *Y)
 {
     if ((n_in % 256) != 0 || n_out <= 0 || !w || nt < 1 || nt > 16) return 0;
+    /* The activation format is the type's, not this function's: wubu_iq_act_kind says 8 takes block_q8_0 while 19/14
+     * take block_q8_K. Quantising q8_0 weights against q8_K activations -- which is what this did on its first call
+     * site -- reads the activation as if it had 4x the blocks, and the whole run decodes token 0. */
+    if (ty == 8) {
+        const int ng = n_in / 32;
+        in2_q8_0_blk *qb = (in2_q8_0_blk *) malloc(sizeof(in2_q8_0_blk) * (size_t) ng * (size_t) nt);
+        const void **ap0 = (const void **) malloc(sizeof(void *) * (size_t) nt);
+        float **op0 = (float **) malloc(sizeof(float *) * (size_t) nt);
+        if (!qb || !ap0 || !op0) { free(qb); free(ap0); free(op0); return 0; }
+        for (int t = 0; t < nt; ++t) {
+            in2_q8_0_quantise(X + (size_t) t * n_in, ng, qb + (size_t) t * ng);
+            ap0[t] = qb + (size_t) t * ng;
+            op0[t] = Y + (size_t) t * n_out;
+        }
+        wubu_iq_rows(ty, w, (size_t) rb, n_in, ap0, nt, op0, 0, n_out);
+        free(qb); free(ap0); free(op0);
+        return 1;
+    }
     const int nblk = n_in / 256;
     block_q8_K *qa = (block_q8_K *) malloc(sizeof(block_q8_K) * (size_t) nblk * (size_t) nt);
     const void **ap = (const void **) malloc(sizeof(void *) * (size_t) nt);
@@ -3076,6 +3094,13 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                 wubu_in2_tensor_t sh = *t;
                 const unsigned char *msrc = wubu_inkling2_map_ptr(ctx, &sh);
                 if (msrc || wubu_inkling2_read(ctx, &sh, slab8, rb8 * n_out) == WUBU_INKLING2_OK) {
+                    /* in2_rows_q8_nt existed and was never called ("Not yet called: the call sites need the activation
+                     * block handed in as nt contiguous rows, which is exactly how h/xn are laid out" -- its own
+                     * comment). Prefill is the shape it was written for: every weight row read once for nt tokens
+                     * instead of once per token. This is the first call site; identity is the gate's business. */
+                    if (getenv("IN2_R8NT") && nt >= 2 && in2_rows_q8_nt(8, (const void *) (msrc ? msrc : slab8), rb8,
+                                                  (int) n_in, (int) n_out, X, nt, Y))
+                        return WUBU_INKLING2_OK;
                     const unsigned char *src = msrc ? msrc : slab8;
                     /* ROWS8: the same owner the experts moved to. wubu_iq_rows(8) is rows_q8_0 -- the integer maddubs
                      * kernel over a q8_0 activation, 32 values per instruction -- where the loop below calls

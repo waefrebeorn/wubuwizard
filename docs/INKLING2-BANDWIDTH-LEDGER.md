@@ -2489,3 +2489,29 @@ work. Per token that is 22 gate_up batches ~ 6 ms against ~22 ms of CPU, i.e. ~1
 down projection still on the CPU. That is worth wiring, and it is the size of the remaining prize -- not the 8x to
 Strata. The 8x needs the weights ON the card for the whole token, and 8.49 GB does not fit in 8.18 GB, which is the one
 constraint no kernel work removes.
+
+### Three GPU switches that already existed, and the dead prefill batcher (2026-12-02)
+
+Before writing a fourth MoE lane, ran the three the tree already had. 16 decode tokens, steady state, 2 reps, engine
+default thread count:
+
+    cpu                          8.21 / 8.48 tok/s
+    IN2_MOE_GPU=1                8.57 / 8.46      (per-expert resident gate_up, type 16)
+    IN2_MOE_GROUP=1              8.36 / 8.38      (grouped resident call)
+    both                         8.42 / 8.83
+    IN2_GPU_EXPS=1 (new, ty19)   7.92 / 8.14      (my per-call lane: costs more than it saves)
+
+All four are inside run-to-run noise of the CPU. The MoE GPU lane is a wash on this box, and the honest reason is the one
+tools/gpu_moe_batch_parity.c measures: 8 MB of device-to-device gather for 5.3 M MAC of work.
+
+in2_rows_q8_nt -- the multi-token CPU batcher, whose own comment said "Not yet called: the call sites need the activation
+block handed in as nt contiguous rows" -- got its first call site and was wrong: it quantised **block_q8_K** activations
+for type 8, but wubu_iq_act_kind says 8 takes **block_q8_0**. Decoded token 0 for every token. Fixed (q8_0 quantiser for
+type 8, q8_K kept for 19), gate 15/15 with IN2_R8NT=1, and then measured at 255-token prefill:
+
+    cpu        16.872 / 16.776 s
+    IN2_R8NT=1 16.896 / 17.250 s
+
+So the batching buys nothing either, and prefill's cost is not per-row weight re-reading -- consistent with the earlier
+190 MB/token at 2.75 GB/s figure. The function stays opt-in, correct and unprofitable, which is a better state than
+correct-by-accident and uncalled.
