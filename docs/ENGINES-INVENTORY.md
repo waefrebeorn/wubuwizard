@@ -1959,3 +1959,25 @@ no amortisation.
 
 This is the same lesson as the morning's bucketing gate, in the attention path: **the engine's problem is repeatedly that work which shares
 weights is executed one item at a time.**
+
+## Batching the Q projection alone is NEUTRAL -- reverted, and the 18 % is not where I said (2026-12-02)
+
+Implemented the obvious version of the fix in the section above -- one `in2_matvec_nt` for all 17 tokens in the full-attention layer's Q
+projection instead of 17 calls of one token -- rebuilt, and measured with the same instrument that found the problem:
+
+    batched wq:  total_unacc 0.231 s   (before: 0.233 s)  -- unchanged
+    wall:        1.329 / 1.380 s       (before: 1.381 / 1.385 s)  -- inside noise
+
+So the hypothesis in that section -- "the per-token nt=1 dispatch is the cost" -- is **wrong for Q**, and the change is reverted rather than
+kept as an unproven edit in the attention path. A neutral change with no measurement behind it is a liability, not an optimisation.
+
+What the null result does buy is a boundary: of the full-attention visit's 29 ms, the Q projection is not it. Candidates that remain, in the
+order they should be probed:
+1. `in2_l2_clip` + the tau scaling loop per token -- both serial, both over `qdim`, both called `n_tok` times;
+2. the K/V branch: `in2_shortconv_dynamic`, `in2_tensor_to_f32` on three norm vectors, the per-token `memcpy` + `in2_l2_clip` + per-head
+   `in2_rmsnorm_unweighted` over NKV heads x n_tok, and four KV stores per token;
+3. the `#pragma omp parallel` region itself: two `calloc`s per thread per visit, forked once per layer.
+
+The lesson is the one this file keeps re-learning: **the call site that *looks* like the hot one is not necessarily the one that is.** The
+instrument said "this visit costs 29 ms"; it did not say which of the five things in the visit costs the 29 ms, and I treated a plausible
+reading as a measurement. The next probe brackets the visit internally -- `FP2` slots already exist for exactly this -- instead of assuming.
