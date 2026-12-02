@@ -634,10 +634,16 @@ static int in2_moe_gpu_group(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *idx
     /* Per-call cost, printed as first/max/recent so a residency hit is visibly different from a per-call upload. A first call
      * that is 100x the rest means the slab upload is one-off; a flat profile means every call is paying it. */
     {
-        static long n_calls = 0; static double sum = 0, mx = 0, first = -1;
+        static long n_calls = 0; static long ntok = 0; static double stok = 0;
+        static double sum = 0, mx = 0, first = -1;
         const double dt = in2_now() - _t0;
         if (first < 0) first = dt;
         sum += dt; ++n_calls;
+        stok += dt;
+        if (++ntok == 24) {
+            if (getenv("IN2_GRP_TOT")) fprintf(stderr, "GRPTOK %.3f ms per token (24 layers)\n", stok * 1e3);
+            stok = 0; ntok = 0;
+        }
         if (dt > mx) mx = dt;
         if (n_calls % 64 == 0)
             fprintf(stderr, "GRPCALL n=%ld avg=%.2f ms max=%.2f ms first=%.2f ms last=%.2f ms rc=%d\n",
@@ -5231,6 +5237,9 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                         in2_expert_act(gk, gk + DFF, DFF, ak);
                         /* down still goes per expert: its activation differs per expert, so batching it needs an
                          * act_stride the entry does not have yet (plan step 3). */
+                        if (il == 0 && getenv("IN2_DOWN_TYPE"))
+                            fprintf(stderr, "DOWN ty=%d K=%d n_out=%d rb=%lld\n", L->down.info ? L->down.info->ggml_type : -1,
+                                    DFF, d, (long long) gguf_raw_size(L->down.info ? L->down.info->ggml_type : 0, DFF));
                         if (in2_matvec_quant(ctx, &L->down, (int64_t) e * d * DFF, ak, d, DFF, ok) != WUBU_INKLING2_OK) bad = 1;
                     }
                     free((void *) srcs); free(scr); free(gy);
@@ -5391,6 +5400,10 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                 { const double _d2 = in2_now() - _kt; _kt = in2_now();
                   #pragma omp atomic
                   in2_tk_act += _d2; }
+                if (getenv("IN2_DOWN_TYPE") && e == 0)
+                    fprintf(stderr, "DOWN2 ty=%d K=%d n_out=%d rb=%lld q2b=%d\n",
+                            L->down.info ? L->down.info->ggml_type : -1, DFF, d,
+                            (long long) gguf_raw_size(L->down.info ? L->down.info->ggml_type : 0, DFF), q2b);
                 if (!q2b &&
                     in2_matvec_quant(ctx, &L->down, (int64_t)e * d * DFF, ak, d, DFF, ok) != WUBU_INKLING2_OK) {
                     bad = 1; continue;

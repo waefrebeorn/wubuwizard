@@ -636,3 +636,29 @@ research.
 Expected value, from measurements already in hand: `down` is ~0.75 s thread-time per 8 tokens (~94 ms serial, ~12 ms wall at 8
 threads), and the card does the same class of work at ~0.58 ms per expert group. Taking `down` as well as `gate_up` puts ~75 % of
 decode through the card instead of ~50 %.
+
+## The card ties 8 CPU threads because the kernel reads VRAM at 10 GB/s (2026-12-02)
+
+Instrumented the group call per token (`IN2_GRP_TOT`):
+
+    first token  289.341 ms per token (192 expert slabs uploaded once)
+    steady       26.3 / 26.2 / 26.9 ms per token   ->   ~1.1 ms per layer
+
+So residency is working (one upload, then hits), and the steady cost is all kernel. The arithmetic of that kernel:
+
+    8 experts x 2304 rows x 594 B  =  10.9 MB read per layer
+    10.9 MB / 1.1 ms               =  ~10 GB/s
+    RTX 5050 available             =  ~250 GB/s
+
+**The kernel runs at ~4 % of available VRAM bandwidth.** That single number explains everything measured before it: the card ties
+eight CPU threads (~87 vs ~80 GFLOPS) instead of beating them, the group path is a wash, and no amount of submission or scheduling
+work would have changed it.
+
+The cause is visible in the inner loop: each lane fetches its 8-byte `aux` word with `memcpy(&aux, blk + 2 + 8*ib, 8)` -- 8-byte
+grabs scattered by the (ib, l) thread map -- and then does grid/sign table lookups on top. 2-bit GEMV is a pure streaming problem
+(11 MB against 42 M MACs is 3.8 bytes per MAC), so it belongs at full width: 16-byte vector loads covering the row linearly,
+redistribution through shared memory, integer dot after. The existing layout cannot reach bandwidth no matter how many warps are
+thrown at it.
+
+That is the next real piece of work, and unlike the last three it is not a hypothesis about which path is right -- it is a measured
+25x gap between 10 GB/s and 250 GB/s, inside one function.
