@@ -2210,3 +2210,38 @@ So the honest state of the panel direction after three days of work:
 Next step, if this thread continues: either a genuinely tiled version (8 rows of activations against one decoded weight block, so the 32-byte
 `vpsignb` and the horizontal reduction amortise 8x), or drop the thread and attack the dense path -- where the same 5.3 MB per call is still
 read at 8 GB/s. The bench stays as the arbiter either way: `worst |d| = 0` is the entry ticket.
+
+## CORRECTION, and the panel is ALIVE: the tiled kernel is 5.56x scalar and 4.1x the engine PER CORE (2026-12-02)
+
+Two things happened in one step. First the tiling worked:
+
+    tiled nt   : 0.121 s  14.93 GMAC/s   5.56x vs scalar, 1.44x vs dpbusd-per-row
+    tiled exact: YES -- worst |d| = 0, 0 of 17 differ
+
+Decode the weight side (four grid loads + the sign mask) once per (block, group) and fold all 17 tokens through it, and the rate goes
+10.39 -> 14.93 GMAC/s with the arithmetic still bit-exact. That is the structure upstream's panel has, and it pays for the reason predicted:
+the sign and the grid decode amortise over the tile.
+
+Second, and more important: **the comparison in the previous section was invalid.** `tools/iq2s_nt_bench.c` is single-threaded -- it has no OMP
+at all -- while the 28.9 GMAC/s I compared against is the engine's MoE rate *across eight threads*. Dividing by the machine rather than by the
+core:
+
+    tiled dpbusd, per core        : 14.93 GMAC/s
+    engine MoE, per core (28.9/8) :  3.6  GMAC/s
+    ratio                         :  4.1x in the kernel's favour
+    if the tiled kernel scales like the rest of the engine: ~119 GMAC/s vs 28.9
+
+So "the panel is 2.8x slower than what we have" was a units error of exactly the kind this ledger keeps catching -- single-thread benchmark
+against a multi-thread engine -- and the corrected reading is that **a tiled dpbusd IQ2_S kernel is roughly four times the per-core throughput of
+the current expert path, bit-exactly.**
+
+Corrected standing of the whole panel thread, after three days:
+- numerics: **cleared** (`worst |d| = 0` twice, -128 clamp precondition already satisfied in `wubu_act_quant.c:73-74`)
+- kernel shape: **proven** (tiled, 5.56x the scalar reference, 14.93 GMAC/s single-threaded)
+- integration: **not started** -- the engine still calls the per-token path, so no wall-clock win exists yet
+- expected wall effect if the ~4x per-core figure survives threading: MoE 25 ms -> ~7 ms per layer, prefill 52 ms -> ~34 ms per layer, about
+  **1.5x prefill** and a similar gain on decode's expert share
+
+The next step is the one that has been deferred all day because the numbers kept moving, and now the numbers agree: wire `dot_dpbusd_iq2s_nt`
+into the expert path behind an env var, gate it at 15/15, and measure wall clock with the same A/B discipline. The bench has done its job; the
+question it could not answer is whether the per-core multiple survives call-site reality.

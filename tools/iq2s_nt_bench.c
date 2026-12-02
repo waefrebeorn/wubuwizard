@@ -98,6 +98,48 @@ static void dot_dpbusd_iq2s(float *out, const void *w, const void *q8, int nb)
     *out = 0.125f * sumf;
 }
 
+
+/* Tiled: the weight side (grid loads + sign mask) is decoded once per (block, group) and then nt tokens are folded
+ * through the same registers. This is the structure upstream's panel actually has; the per-token version above
+ * decodes W again for every token, which is where its remaining cost sits. */
+static void dot_dpbusd_iq2s_nt(float *out, const void *w, const void *const *q8p, int nt, int nb)
+{
+    for (int t = 0; t < nt; ++t) out[t] = 0.0f;
+    const unsigned char *x = (const unsigned char *) w;
+    for (int i = 0; i < nb; ++i) {
+        const unsigned char *blk = x + (size_t) i * B_IQ2S;
+        const float dx = gguf_f16_to_f32(*(const uint16_t *)(const void *) blk);
+        const unsigned char *qs = blk + 2, *qh = blk + 2 + 64, *sc = blk + 2 + 72;
+        const unsigned char *signs = qs + QK_K / 8;
+        for (int ib32 = 0; ib32 < 8; ++ib32) {
+            const uint64_t *G = wubu_iq2s_grid_ptr();
+            const __m256i W = _mm256_set_epi64x(
+                (long long) G[qs[ib32*4+3] | ((qh[ib32] << 2) & 0x300)],
+                (long long) G[qs[ib32*4+2] | ((qh[ib32] << 4) & 0x300)],
+                (long long) G[qs[ib32*4+1] | ((qh[ib32] << 6) & 0x300)],
+                (long long) G[qs[ib32*4+0] | ((qh[ib32] << 8) & 0x300)]);
+            const __m256i M = _mm256_set_epi64x(
+                (long long) *(const uint64_t *)(const void *) g_sign[signs[ib32*4+3]],
+                (long long) *(const uint64_t *)(const void *) g_sign[signs[ib32*4+2]],
+                (long long) *(const uint64_t *)(const void *) g_sign[signs[ib32*4+1]],
+                (long long) *(const uint64_t *)(const void *) g_sign[signs[ib32*4+0]]);
+            const int ls1 = 1 + 2 * (sc[ib32] & 0xf), ls2 = 1 + 2 * (sc[ib32] >> 4);
+            for (int t = 0; t < nt; ++t) {
+                const unsigned char *yb = (const unsigned char *) q8p[t] + (size_t) i * B_Q8K;
+                float dy; memcpy(&dy, yb, 4);
+                const __m256i A0 = _mm256_loadu_si256((const __m256i *)(const void *)(yb + 4 + ib32 * 32));
+                const __m256i A = _mm256_sign_epi8(A0, M);
+                const __m256i P = _mm256_dpbusd_epi32(_mm256_setzero_si256(), W, A);
+                int32_t lanes[8]; _mm256_storeu_si256((__m256i *) lanes, P);
+                const int sumi = (ls1 * (lanes[0]+lanes[1]+lanes[2]+lanes[3]))
+                               + (ls2 * (lanes[4]+lanes[5]+lanes[6]+lanes[7]));
+                out[t] += dx * dy * (float) sumi;
+            }
+        }
+    }
+    for (int t = 0; t < nt; ++t) out[t] *= 0.125f;
+}
+
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 
 int main(int argc, char **argv)
@@ -172,6 +214,20 @@ int main(int argc, char **argv)
     printf("  nt kernel  : %.3f s  %.2f GMAC/s\n", tb, macs / tb / 1e9);
     printf("  speedup    : %.2fx\n", ta / tb);
     printf("  bit-exact  : %s (worst |d| = %.9g, %d of %d differ)\n", bad == 0 ? "YES" : "NO", worst, bad, nt);
+
+    /* (d) tiled: one weight decode per group, nt tokens folded through it */
+    float *et = malloc(sizeof(float) * (size_t) nt);
+    t0 = now();
+    for (int it = 0; it < iters; ++it)
+        for (int r = 0; r < n_out; ++r)
+            dot_dpbusd_iq2s_nt(et, W + (size_t) r * row_bytes, ap, nt, NB);
+    double td = now() - t0;
+    int badt = 0; float worstt = 0.0f;
+    dot_dpbusd_iq2s_nt(et, W, ap, nt, NB);
+    for (int t = 0; t < nt; ++t) { float d = ea[t] - et[t]; if (d < 0) d = -d; if (d > worstt) worstt = d; if (d != 0.0f) badt++; }
+    printf("  tiled nt   : %.3f s  %.2f GMAC/s  speedup %.2fx vs scalar, %.2fx vs dpbusd/row\n",
+           td, macs / td / 1e9, ta / td, tc / td);
+    printf("  tiled exact: %s (worst |d| = %.9g, %d of %d differ)\n", badt == 0 ? "YES" : "NO", worstt, badt, nt);
 
     float *ec = malloc(sizeof(float) * (size_t) nt);
     int badc = 0; float worstc = 0.0f;
