@@ -872,3 +872,23 @@ across the group. Until then the GPU nt path stays env-gated off; the kernel its
 This is the third time in this file that a GPU path lost to host bookkeeping rather than to the card, and the pattern is now
 unmistakable: the arithmetic moves at 5x to 12x the host's speed, and every wrapper that recomputes a shared input per expert pays
 it back with interest.
+
+## Quantise once per layer: +2.4 ms/token, still behind the CPU at B=16 (2026-12-02)
+
+Cached the batch's q8_K blocks per layer (keyed on pointer **and** a content signature, because malloc recycles addresses between
+layers and a pointer-only cache would feed the card the previous layer's activation):
+
+    gpu nt, quantise per expert      BATCHSPEED B=16 batched=73.98 ms/tok  moe 33.5
+    gpu nt, quantise per layer       BATCHSPEED B=16 batched=71.58 ms/tok  moe 31.9
+    cpu                              BATCHSPEED B=16 batched=67.39 ms/tok  moe 27.7
+
+The redundant work was real and worth 2.4 ms/token, but the GPU batched path is still 4.2 ms/token behind the CPU, and by the
+kernel's own standalone numbers it should be far ahead: 768 GFLOPS at nt=16 is 0.221 ms per expert per layer = 2.65 ms/token for
+all 24 layers, against a CPU MoE of 27.7.
+
+So the gap is not the arithmetic and not the quantisation either. With 192 calls per 16-token batch, each carrying an H2D, a
+launch, a D2H and a blocking sync, the per-call fixed cost is what remains -- the same finding as the decode lane, arriving from a
+different direction: **the card wins the maths and loses the round trips.** The next measurement to take is the nt entry's stage
+timings (`IN2_GRP_STAGE` style) at B=16, because guessing at it has already produced one wrong conclusion here today.
+
+State: path stays env-gated (`IN2_MOE_GPU`, off by default), gate 15/15, decode unaffected.
