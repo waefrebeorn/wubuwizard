@@ -950,3 +950,26 @@ roughly that factor -- which is the difference between 14.8 t/s and the referenc
 
 Not started. This is the next piece of work and it is a routing change in one function, using a kernel and a quantisation path that are
 both already measured.
+
+## Batching bookkeeping landed and tested in isolation (2026-12-02)
+
+`include/wubu_moe_batch.h` + `src/wubu_moe_batch.c`: the part of expert-major batching that carries the bugs -- inverting
+token->slot routing into per-slot token lists, gathering those tokens' activations, and scatter-accumulating results back.
+
+Separated deliberately. A batching bug here does not crash or produce NaN: a dropped pair loses one expert's contribution, a
+duplicated pair counts it twice, and both yield finite logits that look almost right. That is exactly the class of error this
+session has already published three times, so it gets its own module and its own test.
+
+`tools/moe_batch_test.c`, 200 randomised trials over nt=1..16 and topk=1..8:
+
+    MOE_BATCH OK (200 trials: exact partition + gather/scatter equivalence)
+
+Two properties, both exact rather than approximate:
+
+1. **Exact partition** -- each slot's list holds exactly `nt` tokens, every (token, slot) appears once, slot-major then token
+   order, `off[0]==0` and `off[topk]==nt*topk`. A dropped or duplicated pair fails here, not later in a perplexity number.
+2. **Equivalence** -- gather through the plan, stand in the kernel's result rows, scatter back: the accumulated output matches a
+   straight per-token accumulation to 1e-4 across all trials.
+
+What remains is the lane-3 call site: route all tokens, plan, then one nt call per slot with the pair list, using the kernel that
+already does 768 GFLOPS at nt=16 bit-exactly. The bookkeeping it will call is now proven and no longer part of the risk.
