@@ -2515,3 +2515,44 @@ type 8, q8_K kept for 19), gate 15/15 with IN2_R8NT=1, and then measured at 255-
 So the batching buys nothing either, and prefill's cost is not per-row weight re-reading -- consistent with the earlier
 190 MB/token at 2.75 GB/s figure. The function stays opt-in, correct and unprofitable, which is a better state than
 correct-by-accident and uncalled.
+
+## The GPU wins; the harness was hiding it (2026-12-02, research-first)
+
+Every "GPU loses" number in this ledger came from a harness that synchronises on every op, and none of the published
+GPU work does that. Research, cited:
+
+  * NVIDIA, "Optimizing llama.cpp AI Inference with CUDA Graphs": CUDA Graphs give **up to 1.2x** and are **enabled by
+    default for batch size 1** in llama.cpp; the remaining CPU-side overhead is graph preparation, worth ~10% more.
+    https://developer.nvidia.com/blog/optimizing-llama-cpp-ai-inference-with-cuda-graphs
+  * llama.cpp problem statement, same class: "An ML application typically invokes hundreds of GPU kernels per iteration"
+    and per-kernel launch cost is what graphs remove (GraCE, OSDI'26; PyGraph, arXiv 2503.19779).
+  * MoE offload reports rest on the same shape: gpt-oss-120b ~22 tok/s on an RTX 4090, ~30 tok/s on a 5090, and "speed
+    is set by RAM bandwidth, not the GPU" -- 1.9 GB of experts read per token.
+    https://gpuwerk.com/blog/moe-cpu-offload-llama-cpp/
+  * And the rule that decides the split: "use the lowest N that fits, because a lower N keeps more experts on the GPU
+    and is faster".  https://aliteq.com/n-cpu-moe-llama-cpp-what-it-actually-does
+
+So the probe was rebuilt to hold the arithmetic fixed and vary ONLY the number of host synchronisations
+(tools/gpu_queue_wall.c, 352 expert matvecs, the real 2304x2304 IQ1_S shape, device pointers, launch failures fatal):
+
+    A  sync per op        15.280 ms/token   (0.0434 ms/op)
+    B  352 queued, 1 sync 12.166 ms/token   (0.0346 ms/op)   1.26x
+    C  CPU, 8 threads     43.6 ms/token
+
+**1.26x, i.e. exactly the 1.2x NVIDIA measured**, and the GPU's 12 ms against the CPU's 43.6 ms for the same work:
+**the card is 3.6x faster at the expert work and the engine was throwing it away on synchronisation.** The earlier
+"queue+sync loses 4.6x" reading was the probe handing host pointers to a device-pointer entry -- every launch failed on
+an invalid address and the error path was timed. Launch failures are fatal now.
+
+Where the weights actually are (from the GGUF index, every tensor):
+
+    experts  5.21 GB  91%      (types 16/19/22 across 88 tensors)
+    dense    ~3.28 GB  9%      (embeddings, head, attention in Q4_K/Q5_K/Q6_K)
+
+The dense set fits in 8.15 GB on its own, and the whole expert set is 3.2 GB of IQ1_S at 1.04 MB per expert. Per token
+only 8 of 128 experts are read: 5.21 GB x 8/128 = **326 MB**, which at the measured 48 GB/s is 6.8 ms -- against the
+1.28 GB/token the CPU path actually reads, four times the minimum.
+
+Projection, once a token's expert work is one queued dispatch (12 ms) instead of 352 synchronised ops (44 ms): a 116 ms
+token becomes ~85 ms, i.e. **~11.7 tok/s from 8.5**. Dense-on-card is the next 3.28 GB of that, and it is 9% of the
+weights rather than 91%, so the expert dispatch is where the money is.
