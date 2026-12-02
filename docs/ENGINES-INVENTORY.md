@@ -586,3 +586,28 @@ steady-state cost is 0.58 ms a layer (14 ms a token) against the host's ~195 ms 
 So the remaining work is unambiguous and needs no more diagnosis: **submit the card's work without waiting (lane_submit / lane_join
 at token granularity), so the host pipeline keeps running while the card works**, then measure. Parity is in hand; the clock is the
 last variable.
+
+## Correction to my own "14 vs 195 ms" framing: the host figure is THREAD time, not wall time (2026-12-02)
+
+The previous section says the card's 14 ms/token of expert work sits against "the host's ~195 ms a token for the same work" and
+calls the difference the prize. **That comparison is not like-for-like.** `PARTS gu 1.563 s` for 8 tokens is *thread-time summed
+across the OpenMP region* -- the same diagnostic file already warns about exactly this ("the per-part sums are thread-time...
+the engine does not have 10x of overhead"). The wall-time cost of lane 3's expert loop is roughly that sum divided by the number of
+threads doing it:
+
+    host gate_up, thread time   ~195 ms/token  -> wall ~24 ms/token at 8 threads
+    card gate_up, measured       14 ms/token (0.58 ms x 24 layers), and it BLOCKS
+
+So the card is about **1.7x** faster than the parallel host on gate_up, not 14x. Perfect asynchronous overlap would therefore be worth
+something like 10 ms of a ~108 ms token -- ~9 %, not a step change. That also explains the observed 15 % *regression* almost exactly:
+a ~14 ms blocking call replaces a ~24 ms parallel region, and the serialisation eats the difference and then some.
+
+The conclusion that survives is narrower but solid, and it points at the same place the very first profile did:
+
+- **The card must take more than gate_up.** Offloading `down` (0.75 s thread-time / ~94 ms, ~12 ms wall) as well is what turns 1.7x on
+  one term into 1.7x on ~75 % of decode.
+- Then, and only then, does async submit/join matter -- with 28 ms of card work a token hidden behind a host pipeline, overlap is worth
+  a third of the step instead of 9 %.
+
+Ordering correction is worth more than another measurement here: I nearly spent the next hour making the 9 % path asynchronous and
+calling it the big win.
