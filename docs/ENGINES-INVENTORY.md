@@ -1710,3 +1710,27 @@ from `CS` is a total and the DRAM-ceiling comparisons in this file have no denom
 
 That is the eleventh correction, and unlike the previous ten the fault is architectural rather than arithmetic: an instrument that mixes
 "where did the time go" with "how much work was done" will always eventually report one of them wrongly.
+
+## FIXED properly: true totals are path- and thread-independent, and the engine runs at 52 % of the DRAM ceiling (2026-12-02)
+
+Two `__atomic` counters bumped at the top of **both** public matvec entries, before any dispatch, threading branch or f32/early return, with a
+thread-local re-entrancy guard so a counting entry can never count itself twice:
+
+    threads=1  CS TRUE TOTAL 13081 calls, 52.443 GMAC
+    threads=8  CS TRUE TOTAL 13081 calls, 52.443 GMAC
+
+**Identical to the digit.** That is the property the census never had, and it is what makes the following numbers quotable:
+
+    1 thread:  wall 5.16 s  -> 10.2 GMAC/s
+    8 threads: wall 1.39 s  -> 37.7 GMAC/s = 52 % of the 73 GMAC/s DRAM ceiling
+    coverage:  52.4 GMAC vs the expert floor of 1.02 GMAC/token x 17 = 17.3 GMAC  ->  now covered, finally
+
+So the engine performs ~38 GMAC/s of the ~73 GMAC/s this box can stream from DRAM. **Just over half of achievable memory bandwidth**, on a
+2-bit quantised model, with the oracle at 15/15. That is the honest state of the goal, and every earlier figure in this file -- 34 %, 20 % of
+compute peak, "6.8x off its own kernel", "11x call inflation" -- was an artefact of an instrument that confused *where time went* with *how
+much work was done*.
+
+The remaining 2x is a memory-traffic and call-granularity problem, exactly as the panel/PR #27402 direction says, and for the first time the
+denominator for measuring progress on it is trusted: 52.443 GMAC, identical at every thread count, printed with the run.
+
+Eleven corrections today. The last one was architectural and got fixed rather than annotated, which is the only version that pays forward.

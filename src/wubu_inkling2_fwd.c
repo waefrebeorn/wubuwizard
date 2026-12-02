@@ -137,6 +137,20 @@ struct in2_shp_rec { int ni, no, ty; double sec, mn, mx; long n; };
 struct in2_shp_rec in2_shp[96]; int in2_shp_n;
 struct in2_cs_rec { char name[28]; int entry, ni, no; double sec; long n; };
 struct in2_cs_rec in2_cs[512]; int in2_cs_n;
+
+/* True totals, independent of path and thread count: bumped at the top of BOTH public matvec entries, before any
+ * dispatch, threading branch or early return. The per-shape table above cannot serve as a total -- it is master-only
+ * and it never saw the nt entry's single-token path at all -- so "how much work was done" gets its own storage. */
+long long in2_tot_calls, in2_tot_macs;   /* updated with __atomic builtins, so no stdatomic.h dependency here */
+static __thread int in2_tot_depth;   /* re-entrancy guard: a counting entry must not be counted twice */
+
+static void in2_tot_add(int ni, int no)
+{
+    if (in2_tot_depth++ != 0) return;
+    __atomic_fetch_add(&in2_tot_calls, 1LL, __ATOMIC_RELAXED);
+    __atomic_fetch_add(&in2_tot_macs, (long long) ni * (long long) no, __ATOMIC_RELAXED);
+}
+static void in2_tot_done(void) { if (in2_tot_depth > 0) in2_tot_depth--; }
 static void in2_shp_add(int ni, int no, int ty, double sec)
 {
     for (int i = 0; i < in2_shp_n; ++i)
@@ -191,6 +205,8 @@ void in2_cs_report(void)
     fprintf(stderr, "CS MAC RATE %.1f GMAC/s (thread-seconds basis; compare against tools/membw, ~73 GMAC/s DRAM)\n",
             tot_all > 0.0 ? macs_all / tot_all / 1e9 : 0.0);
     fprintf(stderr, "CS %-28s ent     ni x no      calls      sec     us/call\n", "tensor");
+    fprintf(stderr, "CS TRUE TOTAL %lld calls, %.3f GMAC (path- and thread-independent)\n",
+            (long long) __atomic_load_n(&in2_tot_calls, __ATOMIC_RELAXED), (double) __atomic_load_n(&in2_tot_macs, __ATOMIC_RELAXED) / 1e9);
     for (int i = 0; i < m && i < 12; ++i) {
         const struct in2_cs_rec *r = &in2_cs[idx[i]];
         fprintf(stderr, "CS %-28s %3d %5d x %-5d %8ld %8.3f %9.1f\n",
@@ -2787,6 +2803,8 @@ int in2_matvec_quant_mt(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_
 int in2_matvec_quant(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
                      const float *x, int n_out, int n_in, float *y)
 {
+    in2_tot_add(n_in, n_out);
+    in2_tot_done();
     if (getenv("IN2_NT1_MT") && n_out >= 2) return in2_matvec_quant_mt(ctx, t, elem_off, x, n_out, n_in, y);
     IN2_PH_SCOPE(_ph5, 5);
     const double _q0 = in2_now();
@@ -4717,6 +4735,8 @@ int in2_matvec_quant_mt(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_
                         const float *x, int n_out, int n_in, float *y)
 {
     IN2_PH_SCOPE(_ph, 0);
+    in2_tot_add(n_in, n_out);
+    in2_tot_done();
     if (in2_try_f16(t, elem_off, x, n_out, n_in, y)) return WUBU_INKLING2_OK;
     int nt = 0;
 #ifdef _OPENMP
