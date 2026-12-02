@@ -892,3 +892,31 @@ different direction: **the card wins the maths and loses the round trips.** The 
 timings (`IN2_GRP_STAGE` style) at B=16, because guessing at it has already produced one wrong conclusion here today.
 
 State: path stays env-gated (`IN2_MOE_GPU`, off by default), gate 15/15, decode unaffected.
+
+## The batched MoE lane is never executed. That is the prefill gap (2026-12-02)
+
+The nt kernel was instrumented and printed **nothing**, which is the interesting result:
+
+    IN2_GRP_STAGE + B=16 + IN2_MOE_GPU   ->  0 NTSTAGE lines
+    IN2_REACH    + B=16 + IN2_MOE_GPU   ->  13440 x "REACH lane=3",  0 x lane=1
+
+`in2_moe_gpu_gate_up` lives on **lane 1**. Every batched expert call in the engine -- B=16 prefill included -- executes **lane 3**.
+So the nt wiring, the per-expert quantisation, the per-layer quant cache, and every "gpu nt" number recorded in the two sections above
+were all measurements of **the CPU path**, because the hook sits on code the engine does not run. This is the same defect that hid
+the GPU for a month in the decode lane (`IN2_MOE_GPU` reporting `card=0 cpu=0`), and it caught me again from the other side.
+
+The consequence is the whole prefill story:
+
+- **There is no live batched MoE path.** `in2_matvec_quant_nt` is called at exactly two sites (`:5020` gate_up, `:5032` down), both
+  inside lane 1. Lane 3, which owns all real traffic, works one token at a time.
+- Therefore prefill is not "batched and slow because of the kernel" -- it is **not batched at all**. The measured 1.54x at B=16 is
+  accumulated from cache and scheduling effects, not from a kernel reading each weight block once for many tokens.
+- Which is why the engine is 46x behind the reference on prefill while being within 5 % on decode: decode has no batch to win,
+  prefill has a batch to win and never collects it.
+
+The kernel for this already exists, is bit-exact and does 768 GFLOPS at nt=16. What is missing is the path: lane 3 must group its
+`nb` tokens and call the nt entry, instead of looping tokens through the single-token path. That is the next piece of work, and it is
+a routing change in lane 3 -- not another kernel.
+
+Recorded because it is the third time this file has had to say it: **verify a GPU hook is on the live path before measuring it**
+(`IN2_REACH` costs one run). A hook on dead code reports perfect correctness and the speed of the thing it did not replace.

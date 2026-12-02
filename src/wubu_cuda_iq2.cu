@@ -603,14 +603,28 @@ extern "C" int wubu_cuda_resident_iq2_q8k_nt(long long ident, const void *w, uns
         g_yp_cap = tot;
     }
 
+    static int st_on = -1;
+    if (st_on < 0) st_on = getenv("IN2_GRP_STAGE") ? 1 : 0;
+    cudaEvent_t ev0 = NULL, ev1 = NULL, ev2 = NULL, ev3 = NULL;
+    if (st_on) { cudaEventCreate(&ev0); cudaEventCreate(&ev1); cudaEventCreate(&ev2); cudaEventCreate(&ev3); cudaEventRecord(ev0, t_stream); }
+
     if (cudaMemcpyAsync(q_dx, q8k_blocks, qb, cudaMemcpyHostToDevice, t_stream) != cudaSuccess) return -8;
+    if (st_on) cudaEventRecord(ev1, t_stream);
     const int warps = 8;
     iq2_q8k_nt_kernel<<<(n_out + warps - 1) / warps, warps * 32, 0, t_stream>>>(
         (const unsigned char *)g_iq_d[slot], (const unsigned char *)q_dx, q_dy,
         nb_k, n_out, (int)g_iq_stride[slot], (int)g_iq_bstride[slot], nt);
     if (cudaGetLastError() != cudaSuccess) return -9;
+    if (st_on) cudaEventRecord(ev2, t_stream);
     if (cudaMemcpyAsync(g_yp, q_dy, tot * sizeof(float), cudaMemcpyDeviceToHost, t_stream) != cudaSuccess) return -10;
     if (cudaStreamSynchronize(t_stream) != cudaSuccess) return -10;
+    if (st_on) {
+        float a = 0, b2 = 0, c = 0;
+        cudaEventRecord(ev3, t_stream); cudaEventSynchronize(ev3);
+        cudaEventElapsedTime(&a, ev0, ev1); cudaEventElapsedTime(&b2, ev1, ev2); cudaEventElapsedTime(&c, ev2, ev3);
+        { static long nst = 0; if (++nst <= 3 || nst % 96 == 1) fprintf(stderr, "NTSTAGE nt=%d h2d=%.3f kernel=%.3f d2h+sync=%.3f ms\n", nt, a, b2, c); }
+        cudaEventDestroy(ev0); cudaEventDestroy(ev1); cudaEventDestroy(ev2); cudaEventDestroy(ev3);
+    }
     memcpy(y, g_yp, tot * sizeof(float));
     return 0;
 }
