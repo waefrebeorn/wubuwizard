@@ -1340,3 +1340,39 @@ So the prefill target is not "make the IQ2 kernel 2x faster" -- that is worth at
 independent of prompt length", which is a property of the *loop structure*, and the 11 tok/s at 256 tokens is the number to move. The next
 measurement is precise: per-layer `PHASE8 kv` and `attn` at 16 versus 256 tokens. If `attn` grows faster than linearly, the batched
 attention path is not being taken for the sliding layers at all, which would be a concrete, fixable defect rather than a bandwidth wall.
+
+## Per-phase growth 16 -> 256 tokens: dense amortises, the MoE gets 1.62x WORSE per token (2026-12-02)
+
+Same phase profiler, prompt repeated 16x (16x the tokens):
+
+    phase        16tok   256tok   x total   x/token
+    mix          0.009    0.138     15.33      0.96
+    q            0.146    1.805     12.36      0.77   <- cheaper per token
+    kv           0.062    0.938     15.13      0.95
+    relsink      0.023    0.324     14.09      0.88
+    attn         0.106    2.086     19.68      1.23
+    gate_wo      0.128    2.016     15.75      0.98
+    resconv      0.007    0.084     12.00      0.75   <- cheaper per token
+    mlp_moe      0.516   13.378     25.93      1.62   <- 62 % worse per token
+    SUM          0.997   20.769     20.83      1.30
+
+This is the cleanest diagnostic in the ledger, because 16x more tokens should cost 16x more of everything and does not:
+
+- **The dense projections batch correctly.** `q` costs 0.77x per token at 16x the length, `resconv` 0.75x, `gate_wo` 0.98x. The `nt`
+  machinery on the dense path works and amortises -- so the prefill problem is *not* "dense is unbatched", which I claimed twice today and
+  have now measured the opposite of.
+- **The MoE does not batch, and actively degrades**: 1.62x the per-token cost at 16x the length. Confirmed independently from the
+  per-layer `IN2_TIME` timers: 0.71 ms/token/layer at 16 tokens vs 0.98 ms/token/layer at 256.
+- `attn` grows 1.23x per token -- ordinary context growth, and small.
+
+Why the MoE degrades with length is the open question, and there are two candidate causes which the data does not yet separate:
+
+1. **Expert diversity.** At 16 tokens the 128 picks land on few distinct experts; at 256 tokens the 2048 picks cover most of the 256, so the
+   per-visit weight slab is never revisited. This is the measured 0.60-0.66x batching penalty seen from the other side.
+2. **Cache pressure from the KV.** The expert working set is 262 MB against a shared L3, and a 256-token KV competes for it. The earlier
+   "warm equals cold" test ruled out *page cache* and DRAM residency, not L3 eviction -- those are different mechanisms and that test does
+   not settle this one.
+
+The test that separates them is cheap and is the next step: run the 256-token prompt with the identical 16 ids repeated (maximum expert
+reuse, 1) versus with 256 distinct ids (maximum diversity, 2). Same token count, same KV size, same everything else -- if the repeated-id
+run is near 0.71 ms/token/layer the cause is diversity; if it is near 0.98 the cause is cache pressure.
