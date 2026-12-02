@@ -2345,3 +2345,25 @@ change and keeps the consumer's contract intact, so that is the choice the next 
 State of the thread, final for this session: kernel proven, matvec proven, both bit-exact, one owner, one arithmetic body. The engine still does
 not call either, and the remaining work is one store layout plus one dispatch edit -- both now specified precisely enough to do without
 re-deriving the measurements this file spent three days accumulating.
+
+## Token-major store done: no transpose needed downstream, 14.78 GMAC/s, all 39168 exact (2026-12-02)
+
+The matvec now writes in the layout the engine already consumes -- `y[t * n_out + r]`, i.e. `G + t*n_out` -- via a stride argument on the shared
+row core (`ostride`), so the vec-dot keeps stride 1 and the arithmetic body stays single:
+
+    matvec      : 0.061 s  14.78 GMAC/s   1.42x vs per-row dpbusd
+    matvec exact: YES -- worst |d| = 0, 0 of 39168 differ
+
+Slightly faster than the row-major version (14.04 -> 14.78 GMAC/s) and, more importantly, **the consumer's contract is untouched**: no transpose
+loop, no second pass over `G`, no layout assumption for the dispatch edit to get wrong. The exactness check covers the full 2304 rows x 17 tokens
+against the reference vec-dot, so a silently dropped token would show as a nonzero count here rather than as a slightly worse perplexity three
+weeks from now.
+
+Everything the dispatch edit needs now exists and is proven:
+- `wubu_matvec_iq2_s_q8k_dpbusd(G_expert, 2*DFF, rb, w_expert, nb, q8p, d)`
+- `q8p[t] = cQb + t*nbk` from the quantisation already cached at `:652`
+- `w = base + ex * n_out * rb`, `rb = gguf_raw_size(16, d)` -- the same expressions the GPU sibling computes at `:616`
+- output straight into `G + t*n_out`, token-major, exact
+
+The only thing left is the guard (`IN2_MOE_DPBUSD`, default off), the type check (`ty == 16`), and one A/B -- which is the next edit and the one
+this session has been building toward since the moe decomposition.

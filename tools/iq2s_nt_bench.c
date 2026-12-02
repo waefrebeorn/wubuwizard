@@ -187,7 +187,8 @@ int main(int argc, char **argv)
     for (int r = 0; r < n_out; ++r) {
         wubu_vec_dot_iq2_s_q8_k_dpbusd_nt(NB * QK_K, refbuf, nt, W + (size_t) r * NB * 82, ap);
         for (int t = 0; t < nt; ++t) {
-            float d = ymv[(size_t) r * nt + t] - refbuf[t]; if (d < 0) d = -d;
+            /* output is token-major now: y[t * n_out + r] */
+            float d = ymv[(size_t) t * (size_t) n_out + (size_t) r] - refbuf[t]; if (d < 0) d = -d;
             if (d > worste) worste = d; if (d != 0.0f) bade++;
         }
     }

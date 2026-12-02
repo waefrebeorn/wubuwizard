@@ -67,9 +67,9 @@ const uint64_t *wubu_iq2s_grid_ptr(void) { return iq2s_grid; }
 /* Tiled: the weight side (grid loads + sign mask) is decoded once per (block, group) and then nt tokens are folded
  * through the same registers. This is the structure upstream's panel actually has; the per-token version above
  * decodes W again for every token, which is where its remaining cost sits. */
-static inline void dpbusd_row_iq2s(float *out, const void *w, const void *const *q8p, int nt, int nb)
+static inline void dpbusd_row_iq2s(float *out, int ostride, const void *w, const void *const *q8p, int nt, int nb)
 {
-    for (int t = 0; t < nt; ++t) out[t] = 0.0f;
+    for (int t = 0; t < nt; ++t) out[(size_t) t * ostride] = 0.0f;
     const unsigned char *x = (const unsigned char *) w;
     for (int i = 0; i < nb; ++i) {
         const unsigned char *blk = x + (size_t) i * (int) sizeof(wubu_block_iq2_s);
@@ -97,18 +97,18 @@ static inline void dpbusd_row_iq2s(float *out, const void *w, const void *const 
                 int32_t lanes[8]; _mm256_storeu_si256((__m256i *) lanes, P);
                 const int sumi = (ls1 * (lanes[0]+lanes[1]+lanes[2]+lanes[3]))
                                + (ls2 * (lanes[4]+lanes[5]+lanes[6]+lanes[7]));
-                out[t] += dx * y[i].d * (float) sumi;
+                out[(size_t) t * ostride] += dx * y[i].d * (float) sumi;
             }
         }
     }
-    for (int t = 0; t < nt; ++t) out[t] *= 0.125f;
+    for (int t = 0; t < nt; ++t) out[(size_t) t * ostride] *= 0.125f;
 }
 
 
 void wubu_vec_dot_iq2_s_q8_k_dpbusd_nt(int n, float *out, int nt, const void *w, const void *const *q8p)
 {
     in2_sign_pm1_init();
-    dpbusd_row_iq2s(out, w, q8p, nt, n / QK_K);
+    dpbusd_row_iq2s(out, 1, w, q8p, nt, n / QK_K);
 }
 
 /* Matvec shape: the engine needs n_out rows x nt tokens per expert, 65k such products per layer. Calling the row
@@ -120,8 +120,10 @@ void wubu_matvec_iq2_s_q8k_dpbusd(float *y, int n_out, int64_t rb, const void *w
     in2_sign_pm1_init();
     const int nb = d / QK_K;
     const unsigned char *wp = (const unsigned char *) w;
+    /* Token-major store: y[t * n_out + r], the layout the engine consumes (G + t*n_out), so no transpose is needed
+     * downstream. The stride argument keeps the arithmetic body shared with the vec-dot, which passes stride 1. */
     for (int r = 0; r < n_out; ++r)
-        dpbusd_row_iq2s(y + (size_t) r * (size_t) nt, wp + (size_t) r * (size_t) rb, q8p, nt, nb);
+        dpbusd_row_iq2s(y + r, n_out, wp + (size_t) r * (size_t) rb, q8p, nt, nb);
 }
 
 int wubu_vec_dot_iq2_s_q8_k_scalar(int n, float *s, const void *w, const void *q8)
