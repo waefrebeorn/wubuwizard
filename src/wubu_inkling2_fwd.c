@@ -610,8 +610,27 @@ static int in2_moe_gpu_group(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *idx
             }
         }
     }
+    /* THE PARITY FIX: the host path dots against a q8_K-quantised activation, so the card must see the same activation or it
+     * is answering a slightly different question (which is why tokens diverged: the card was more accurate than the model the
+     * oracle was built from). Round x through q8_K ONCE per layer -- shared by all eight experts -- and hand the card that.
+     * 2304 elements a layer is nothing next to 8 expert matrices. */
+    float *xq = NULL;
+    if (getenv("IN2_MOE_GROUP_QUANT")) {
+        const int nbk = d / 256;
+        if (nbk > 0 && (d % 256) == 0) {
+            block_q8_K *qb = (block_q8_K *) malloc(sizeof(block_q8_K) * (size_t) nbk);
+            xq = (float *) malloc(sizeof(float) * (size_t) d);
+            if (qb && xq) {
+                quantize_row_q8_K(x, qb, d);
+                for (int b = 0; b < nbk; ++b)
+                    for (int i = 0; i < 256; ++i) xq[b * 256 + i] = (float) qb[b].qs[i] * qb[b].d;
+            } else { free(xq); xq = NULL; }
+            free(qb);
+        }
+    }
     const double _t0 = in2_now();
-    const int _rc = wubu_cuda_resident_iq2_group(got, ids, ws, wbs, x, d, ys, n_out);
+    const int _rc = wubu_cuda_resident_iq2_group(got, ids, ws, wbs, xq ? xq : x, d, ys, n_out);
+    free(xq);
     /* Per-call cost, printed as first/max/recent so a residency hit is visibly different from a per-call upload. A first call
      * that is 100x the rest means the slab upload is one-off; a flat profile means every call is paying it. */
     {

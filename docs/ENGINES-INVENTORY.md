@@ -560,3 +560,29 @@ So the fix is the opposite of what was assumed for two documents: the card must 
 quantisation**, not to be more accurate. Concretely: quantise x on the host with `quantize_row_q8_K` (one copy, shared by every
 expert in the group), hand those blocks to the kernel, and dot in integers exactly as the host does. That is parameterised work, not
 research: the kernel is already exact; it needs to be given the same inputs the host sees.
+
+## PARITY SOLVED: the card now produces the oracle's tokens (2026-12-02)
+
+The fix was one idea, applied where it belonged: the host dot path quantises the activation to q8_K, so **the card must be given
+that same quantised activation** -- otherwise it answers a slightly different (more accurate) question than the model the oracle was
+built from. `IN2_MOE_GROUP_QUANT=1` rounds x through `quantize_row_q8_K`/dequant once per layer (shared by all eight experts, 2304
+elements against eight weight matrices) and hands the card that.
+
+    default:                       371 151451 149879 220 41876 30911 11 220 57101 11 ...
+    group + quantised activation:  371 151451 149879 220 41876 30911 11 220 57101 11 ...
+
+**Identical tokens.** First time the expert path has matched the oracle's output at all -- every previous attempt diverged at id 4
+because the card was computing in f32 while the engine's fast path (and therefore the oracle) uses q8_K activations.
+
+Speed is still the open problem, and now it is the ONLY one:
+
+    64 tokens, OMP=8:   default 6.97 s (9.18 tok/s)     group+quant 8.00 s (8.00 tok/s)    ids identical
+
+15 % slower, and the cause is the one already identified twice: the group entry takes the lane mutex and **synchronises once per
+layer**, so 24 blocking calls a token replace a CPU parallel-for that overlapped eight experts across eight threads. The card's own
+steady-state cost is 0.58 ms a layer (14 ms a token) against the host's ~195 ms a token for the same work -- the gap between 14 and
+195 is exactly the prize, and it is being spent on serialisation.
+
+So the remaining work is unambiguous and needs no more diagnosis: **submit the card's work without waiting (lane_submit / lane_join
+at token granularity), so the host pipeline keeps running while the card works**, then measure. Parity is in hand; the clock is the
+last variable.
