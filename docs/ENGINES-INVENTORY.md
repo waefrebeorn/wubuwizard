@@ -611,3 +611,28 @@ The conclusion that survives is narrower but solid, and it points at the same pl
 
 Ordering correction is worth more than another measurement here: I nearly spent the next hour making the 9 % path asynchronous and
 calling it the big win.
+
+## What blocking the `down` offload: the entry does not exist (2026-12-02)
+
+Checked before building on it, because building on an assumption is what produced the last three wrong conclusions:
+
+    $ grep -n multi src/wubu_cuda_iq2.cu
+    851: extern "C" int wubu_cuda_resident_q2_multi(int n, const long long *ids, const void *const *ws, ...
+
+The only multi-expert entry in the IQ2 translation unit is **`q2_multi`, for Q2_0 weights**. There is no `iq2_multi`. The existing
+IQ2 entries are:
+
+- `iq2_matvec` -- one expert, one activation, one sync (measured 27 % SLOWER in the engine: it pays a lane lock and a sync per expert)
+- `iq2_group` -- n experts, **one shared activation** (which is exactly gate_up: all eight experts see the same token vector)
+
+`down` is the other shape: n experts, **n different activations** (each expert's own activation output). So `iq2_group` cannot express
+it, and calling `iq2_matvec` eight times reproduces the 27 % regression rather than fixing it.
+
+So the next piece is a real, small kernel: `iq2_multi(n, ids, ws, xs, K, ys, n_out)` -- stage each expert's x once, launch every
+expert's GEMV back to back on one stream, sync once, copy out once. That is the same pattern `q2_multi` already implements for Q2_0 and
+`iq2_group` implements for the shared-activation case; it is a third case of a shape the file already knows how to build, not new
+research.
+
+Expected value, from measurements already in hand: `down` is ~0.75 s thread-time per 8 tokens (~94 ms serial, ~12 ms wall at 8
+threads), and the card does the same class of work at ~0.58 ms per expert group. Taking `down` as well as `gate_up` puts ~75 % of
+decode through the card instead of ~50 %.
