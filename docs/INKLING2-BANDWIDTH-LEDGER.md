@@ -1990,3 +1990,21 @@ Restored body, gate 15/15, and the number back where it belongs:
 Also worth recording: the "power state" story I told in this window was half wrong. The charger was connected
 (`ADP1/online = 1`) the whole time; the profile was `balanced`, which is a real but much smaller effect. The 4x that looked
 like a governor was this infinite loop arriving in the same window.
+
+## Batch scaling beyond B=4 is blocked by the harness, not the engine (2026-12-02)
+
+`IN2_BATCH_SPEED` measures at B=4 and the probe reads B from `IN2_BATCH_B`. Asking for 8 crashes:
+
+    corrupted double-linked list          (glibc, plain build)
+    ERROR: AddressSanitizer: SEGV on unknown address 0x530000010000
+      #0 in2_rmsnorm  src/wubu_inkling2_fwd.c:911
+      #1 in2_forward_at src/wubu_inkling2_model.c:142
+      #2 main         tools/inkling_gen.c:339
+
+Line 339 is the tool's own batched call, and the hidden buffer it passes was sized for the token count on the command line
+(4), not for `IN2_BATCH_B`. So this is the **instrument** overflowing its own scratch buffer, not the engine corrupting its
+heap -- the same class of mistake as the silent `return 3` and the swallowed exit code in this window.
+
+To measure batch scaling (and therefore the right prefill chunk size) the harness must allocate `h`/`logits` for `B` tokens
+before it can ask the question. Until then the honest data is: B=4 -> 1.36-1.37x over sequential (77.9-79.5 vs 106.7-108.2
+ms/token), MoE alone only 1.07-1.09x, because 4 tokens x 8 of 256 experts leaves ~0.125 tokens per expert and nothing to reuse.
