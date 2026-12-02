@@ -1111,3 +1111,28 @@ Two readings that matter:
 So the next concrete lever is not "batch the dense path" in the abstract -- it is **`attn_q`/`attn_gate`/`attn_output` at 2304x3072**,
 which at 1 thread cost 5.0-12.6 ms per call, and whose call counts differ by layer for reasons that look schedulable rather than
 architectural.
+
+## Why one shape costs 17x another: the engine runs TWO attention paths, and picks per layer (2026-12-02)
+
+The census showed `blk.17.attn_q` at 51 calls / 740 us and `blk.14.attn_q` at 3 calls / 12 613 us -- the same shape, 17x apart. The
+cause is not the kernel:
+
+    IN2_KV_TRACE=1, same 16-token run, counting entries into the full-sequence path:
+        3 x "FULL il=17"
+        3 x "FULL il=11"
+        1 x "FULL il=5"
+        1 x "FULL il=23"
+
+**Four layers out of 24 ever enter `wubu_inkling2_fullseq.c`.** The other twenty run the per-token path in `wubu_inkling2_fwd.c`, one
+token at a time, even when the caller hands the engine sixteen tokens in a single forward call. So the same weight matrix is projected
+once per batch in four layers and once per token in twenty, and the census records that honestly as a 17x per-call spread.
+
+This is the sharpest statement of the prefill problem in this file, and it is much better news than a bandwidth wall: **the batched code
+already exists and is already correct** -- it is simply not the path most layers take. Prefill is 12.5 tok/s not because batching does
+not pay on this architecture, but because twenty of twenty-four layers never batch. The 46x gap to the reference is, at least in part,
+twenty layers of missed `nt` calls.
+
+Next step, now specific: find the condition in the layer dispatch that sends a layer to `in2_layer_full` versus the per-token loop
+(`il=5`, `11`, `17`, `23` enter it and the rest do not), and make it a property of the call -- "the caller supplied n_tok > 1" -- rather
+than of the layer. That single routing change would put the twenty per-token layers on the code that already works, and unlike every
+other idea in this file it does not need a new kernel, a new format or a new measurement to justify itself.
