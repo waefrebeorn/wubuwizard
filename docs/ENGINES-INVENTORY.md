@@ -1315,3 +1315,28 @@ Two things survive and one does not:
   IQ2 and irrelevant to Q8_0, where the per-token cost is the weight *load*, not a table decode. The hoist for Q8_0 is still worth doing --
   load the row once, maddubs it against up to 16 activations -- but it is a different kernel against a different type, and it should be
   written as such rather than presumed from the IQ2 case.
+
+## Prefill gets SLOWER per token as the prompt grows -- the opposite of the reference (2026-12-02)
+
+The 14.8 t/s prefill figure came from a 16-token prompt, while the reference 684 t/s was `pp1024`. Different rulers, so the gap was
+measured properly before being quoted again. Same engine, same 16 ids repeated to length:
+
+    16-token prompt:   wall 1.365 s
+    256-token prompt:  wall 24.607 s   ->  ~11 tok/s of prefill
+
+**Prefill throughput falls from 12.5 to 11.0 tok/s as the prompt grows 16x.** llama.cpp moves the other way -- `pp64 307.87` to
+`pp1024 684.37`, a 2.2x *improvement* with length, which is what a batched forward looks like: fixed weight traffic amortised over more
+tokens, and attention growth not yet dominant. Ours goes backwards.
+
+That single comparison is worth more than the last several sections of kernel work, because it separates two explanations that the 46x
+number could not:
+
+- If our engine were merely *unoptimised per token*, throughput would be flat in prompt length, and the gap would be a constant factor
+  fixable by a faster kernel.
+- It is not flat. It **falls**, so per-token work is increasing with length. Either attention is not batched at all (each new token
+  re-reads the whole KV) or the KV path scales worse than O(n). The reference removes both effects by batching.
+
+So the prefill target is not "make the IQ2 kernel 2x faster" -- that is worth at most 13 % of wall. It is "make prefill cost per token
+independent of prompt length", which is a property of the *loop structure*, and the 11 tok/s at 256 tokens is the number to move. The next
+measurement is precise: per-layer `PHASE8 kv` and `attn` at 16 versus 256 tokens. If `attn` grows faster than linearly, the batched
+attention path is not being taken for the sliding layers at all, which would be a concrete, fixable defect rather than a bandwidth wall.
