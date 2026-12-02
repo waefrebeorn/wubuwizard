@@ -1404,3 +1404,18 @@ requires `IN2_MOE_BATCH=1` and the per-token path is the default again:
 That is **1.27x prefill** (11.0 -> ~14.3 tok/s at 256 tokens) from deleting a default, not from a kernel. The lesson is the one this
 ledger keeps relearning in new clothes: a documented regression is still a regression while it is enabled, and "keep the code reachable"
 is what environment variables are for. The default path should never be the one the file describes as slower.
+
+## Confirmed at the phase level: moe 14.655 -> 9.335 s, and now 63 % of prefill (2026-12-02)
+
+Re-ran the 256-token prompt with the fix in place:
+
+    PHASE moe=9.335 nt_impl=5.513   (sum 14.858 s)
+    before:  moe=14.655 nt_impl=5.448  (sum 20.113 s)
+
+`moe` drops 36 % while `nt_impl` (the dense projections) is unchanged to within noise, exactly as expected from a dispatch-path change
+that only affects the expert loop. Per token the MoE is now 0.71 ms/token/layer -- **flat against the 16-token case**, which was the
+property prefill was missing.
+
+The new ranking, and it is the one this file started from this morning before four wrong turns: **MoE 63 %, dense 37 %** at long prompt
+lengths (the MoE share rises with length precisely because the dense path amortises and the expert path cannot). The prefill target is
+therefore unchanged and now correctly measured: the expert inner loop at 42 % of AVX2 peak, with the dense `nt` path as the secondary.
