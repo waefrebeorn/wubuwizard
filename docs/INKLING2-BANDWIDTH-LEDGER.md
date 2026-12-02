@@ -2426,3 +2426,31 @@ So the arithmetic now closes:
 That fits an 8 GB card 5 times over. The remaining work is not in doubt about the payoff, only in size: device kernels
 exist for types 16 and 22, and the model's experts are types 19 (IQ1_S, 6 tensors), 42 (Q2_K down, 17), 40 (IQ3_XXS, 7),
 16 (7), 17 (IQ2_XS, 6), 22 (IQ2_S, 5). Four of those six need a kernel before the cache can hold a whole layer.
+
+## IQ1_S on the card: correct, and still not faster than the best CPU config (2026-12-02)
+
+IQ1_S had no device kernel at all; it is 6 of the expert tensors and most of the 8.5 GB file. Added one to
+src/wubu_cuda_iq2.cu (warp per row, one lane per (ib,l) pair, grid in __device__ memory not __constant__ because every
+lane reads a different entry and divergent constant access serialises 32-way), uploaded ggml's 2048-entry grid from
+gguf_get_iq1s_grid, and taught the ty19 paths in both dispatchers to use it.
+
+Correctness, against an oracle written separately in Python straight from ggml's block layout -- not against the C it
+mirrors:
+    real expert slab (blk.0.ffn_gate_up_exps, K=2304, n_out=2304, IQ1_S 50-byte blocks):
+    max|d| = 0.00586 over 2304 rows, rel = 1.05e-07, no NaN      tools/gpu_iq1s_parity.c
+    oracle gate with the lane live: 15/15 f32 and 15/15 q8
+
+Speed, and this is where the honest answer is "no":
+    pinned slab, standalone            0.0436 ms/call = 121.86 G weights/s
+    CPU 8-thread reference (measured)  --------------------- 42.7 G weights/s        (2.85x per call)
+    engine, 16 tokens, steady state   CPU 9.14 / 9.75 tok/s    GPU 8.41 / 8.44 tok/s
+So the 2.85x per call does not survive contact with the engine: the resident entry takes g_lane_mutex and each expert is
+one H2D + kernel + D2H + sync, so ~350 calls per token serialise behind a mutex while 15 other threads wait.
+
+Two things found on the way that matter more than the GPU result:
+
+  * IQ2_SLOTS was 512 for a dense model's tensor count. Experts are 24 x 128 = 3072 slabs, so every token re-malloc'd
+    and re-uploaded the working set: measured 1.71 tok/s, 2.6x SLOWER than the CPU with correct tokens, and a silent
+    cudaMalloc storm. Now 4096 (~3.2 GB of IQ1_S, which the 8 GB card holds).
+  * OMP_NUM_THREADS=8 vs the 16-core default is worth 39%: CPU decode 9.4 tok/s at 8 threads against 6.76 at 16. Every
+    A/B in this ledger that was run at the default was run in the worse configuration, mine included.

@@ -1125,7 +1125,8 @@ static void *in2_gpu_res_fn;
  * within a single tensor, device rel error 3.7-5.3 on the affected rows). */
 static void *in2_gpu_res_id_fn;
 static void *in2_gpu_batch_fn;
-static void *in2_gpu_batch_res_fn;  /* same, but gathers device-to-device from resident slots - the H2D gather cost
+static void *in2_gpu_batch_res_fn;
+static void *in2_gpu_iq1s_fn;   /* wubu_cuda_resident_iq1s_matvec: ty19 is 6 expert tensors holding most of the file */  /* same, but gathers device-to-device from resident slots - the H2D gather cost
                                      * 250 MB/token and measured SLOWER than per-expert calls (5804 vs 5120 ms) */   /* batched expert matvec: one launch per layer instead of one per expert */
 static int   in2_gpu_state;      /* 0 = untried, 1 = ready, -1 = not available */
 static double in2_gpu_sec;
@@ -1317,6 +1318,16 @@ static void in2_gpu_init(void)
         typedef int (*iq2xs_sig)(const void *);
         iq2xs_sig t2 = (iq2xs_sig) (void *) (size_t) GetProcAddress(h, "wubu_cuda_upload_tables_iq2xs");
         (void) t2;
+    }
+    /* IQ1_S: the expert tensors the file is mostly made of. The kernel needs ggml's 2048-entry grid, which this
+     * translation unit already owns (gguf_get_iq1s_grid), and without the upload it returns zeros while reporting
+     * success -- measured on the standalone probe: NaN and rc=0 before the upload, rel 1.05e-07 after. */
+    in2_gpu_iq1s_fn = (void *) (size_t) GetProcAddress(h, "wubu_cuda_resident_iq1s_matvec");
+    {
+        typedef int (*upg_sig)(const void *);
+        upg_sig upg = (upg_sig) (void *) (size_t) GetProcAddress(h, "wubu_cuda_upload_iq1s");
+        extern const uint64_t *gguf_get_iq1s_grid(void);
+        if (upg) upg((const void *) gguf_get_iq1s_grid());
     }
     if (getenv("IN2_GPU_STATS")) atexit(in2_gpu_stats_dump);
     in2_gpu_state = 1;
@@ -2001,6 +2012,35 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                     if (getenv("IN2_TY19_TRACE")) { static int _t19n = 0; if (_t19n++ < 8)
                         fprintf(stderr, "TY19 call n_out=%d n_in=%d elem_off=%lld bytes=%lld\n",
                                 n_out, n_in, (long long)elem_off, (long long)(rb19 * n_out)); }
+                    /* Resident GPU lane for the type that holds most of the file. Pinned, not streamed: measured on
+                     * a real slab, tools/gpu_iq1s_parity.c puts this kernel at 121.86 G weights/s (0.0436 ms/call,
+                     * rel 1.05e-07 against an independent Python oracle) where the 8-thread CPU does 42.7 G. */
+                    /* NOT guarded by !omp_in_parallel(): the MoE expert loop runs inside the parallel region (the
+                     * comment at the nt dispatcher says so explicitly -- experts reach here through mt -> quant), so
+                     * that guard made this branch unreachable and the first three measurements of it a measurement of
+                     * the CPU. Concurrency is safe: the resident entry takes g_lane_mutex and each call carries its
+                     * own activation vector. */
+                    if (getenv("IN2_GPU_EXPS")) in2_gpu_init();   /* binds the lane and uploads ggml's IQ1_S grid */
+                    if (getenv("IN2_GPU_EXPS") && in2_gpu_iq1s_fn) {
+                        typedef int (*iq1s_gpu_sig)(long long, const void *, unsigned long long, const float *,
+                                                    int, float *, int);
+                        const int g_rc = ((iq1s_gpu_sig) in2_gpu_iq1s_fn)(
+                            (long long) sh.file_offset, (const void *) msrc,
+                            (unsigned long long) rb19 * (unsigned long long) n_out,
+                            x, (int) n_in, y, (int) n_out);
+                        if (g_rc == 0) {
+                            if (getenv("IN2_GPU_TRACE")) {
+                                static int t19 = 0;
+                                if (t19++ == 0) fprintf(stderr, "IQ1S-GPU took ident=%lld n_out=%d n_in=%d (first call)\n",
+                                                        (long long) sh.file_offset, n_out, n_in);
+                            }
+                            return WUBU_INKLING2_OK;
+                        }
+                        if (getenv("IN2_GPU_TRACE")) {
+                            static int w19 = 0;
+                            if (!w19++) fprintf(stderr, "IQ1S-GPU refused rc=%d n_out=%d n_in=%d\n", g_rc, n_out, n_in);
+                        }
+                    }
                     if (getenv("IN2_NO_IQ1S_Q8") == NULL &&
                         in2_rows_q8(19, (const void *) msrc, rb19, (int) n_in, (int) n_out, x, y))
                         return WUBU_INKLING2_OK;
@@ -4930,6 +4970,30 @@ static int in2_matvec_quant_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, i
                      * cvtepi32_ps: ~5 uops per 8 values where the reference spends ~3 per 32. Same tensor, same
                      * rows, two owners -- the second one slower. Opt-in until the oracle has judged the activation
                      * rounding (q8_K instead of exact f32), which is the same trade IN2_Q6K_Q8 makes. */
+                    /* Resident GPU lane for the type that holds most of the file: pinned slab, 121.86 G weights/s
+                     * measured on a real expert slab vs 42.7 G for the 8-thread CPU (tools/gpu_iq1s_parity.c).
+                     * Decode only (nt==1): a prefill batch is what the CPU row kernel is good at, and the resident
+                     * entry runs one activation vector per call. */
+                    if (nt == 1 && getenv("IN2_GPU_EXPS") && in2_gpu_iq1s_fn && !omp_in_parallel()) {
+                        typedef int (*iq1s_gpu_sig)(long long, const void *, unsigned long long, const float *,
+                                                    int, float *, int);
+                        const int g_rc = ((iq1s_gpu_sig) in2_gpu_iq1s_fn)(
+                            (long long) sh.file_offset, (const void *) msrc,
+                            (unsigned long long) rb19 * (unsigned long long) n_out,
+                            X, (int) n_in, Y, (int) n_out);
+                        if (g_rc == 0) {
+                            if (getenv("IN2_GPU_TRACE")) {
+                                static int t19 = 0;
+                                if (t19++ == 0) fprintf(stderr, "IQ1S-GPU took ident=%lld n_out=%d n_in=%d (first call)\n",
+                                                        (long long) sh.file_offset, n_out, n_in);
+                            }
+                            return WUBU_INKLING2_OK;
+                        }
+                        if (getenv("IN2_GPU_TRACE")) {
+                            static int w19 = 0;
+                            if (!w19++) fprintf(stderr, "IQ1S-GPU refused rc=%d n_out=%d n_in=%d\n", g_rc, n_out, n_in);
+                        }
+                    }
                     if (getenv("IN2_NO_IQ1S_Q8") == NULL && nt == 1 &&
                         in2_rows_q8(19, (const void *) msrc, rb19, (int) n_in, (int) n_out, X, Y))
                         return WUBU_INKLING2_OK;
