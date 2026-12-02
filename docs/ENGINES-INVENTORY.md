@@ -686,3 +686,29 @@ That is a much narrower and more actionable statement than "the GPU is slow": th
 50 ms/token around it. Next: hoist the quantisation out of the per-layer path (quantise once per token per layer input is required,
 but the dequant can be folded into the kernel as a q8_K-input variant, removing the 2304-element round-trip entirely), and fuse the
 `gsc` scale into `in2_expert_act` so the copy disappears.
+
+## q8_K-input kernel: parity by construction, and the overhead drops from 15 % to 9 % (2026-12-02)
+
+Added `wubu_cuda_resident_iq2_group_q8k` + `iq2_q8k_row_dot`: the activation is `quantize_row_q8_K`'d once per layer and the
+**blocks themselves** are handed to the card, so the inner loop is an integer dot (`sum(+-g*q)` then one `db*d8` scale) instead of
+f32 fmaf over a host-dequantised vector. Two things fall out at once:
+
+- **Numerical parity is structural**, not simulated: the card now computes the same arithmetic the host fast path computes.
+  `IN2_MOE_GROUP_Q8K=1` -> **IDS IDENTICAL** to the default run, no probing, no rounding trickery.
+- The 2304-element host dequantisation round-trip per layer is gone with it.
+
+Measured, 64 tokens, OMP=8:
+
+    default                            6.99 s   9.15 tok/s
+    group + q8_K blocks (this)         7.64 s   8.38 tok/s     ids identical
+
+9 % slower, where the dequant-vector version was 15 % slower -- so the change is worth ~0.4 tok/s and removes the last numerical
+question from the path. It is still not a win, and the reason is now down to one number:
+
+    group cost          17-22 ms/token  (0.7-0.9 ms per layer)
+    host parallel wall  ~19.8 ms/token (gu 6.338 s / 40 tokens / 8 threads)
+
+**The card is exactly as fast as eight CPU threads on this shape.** Everything measured so far says the kernel is not bandwidth-bound
+(11 MB in 0.8 ms is 14 GB/s) and not arithmetic-bound; what is left is per-call structure -- eight separate launches and eight
+separate D2H copies per layer, 192 of each per token, each with its own synchronisation point. One launch per layer, rows mapped to
+(expert, row) across a single grid, and one copy-out is the next edit, and it is the last one with a plausible 2-3x in it.

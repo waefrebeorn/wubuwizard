@@ -628,8 +628,21 @@ static int in2_moe_gpu_group(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *idx
             free(qb);
         }
     }
+    /* q8_K-input path: quantise once, hand the BLOCKS over, and let the kernel do the integer dot the host path does.
+     * No dequantisation round-trip, and the card then computes the same arithmetic as the CPU by construction. */
+    block_q8_K *qb8 = NULL;
+    extern int wubu_cuda_resident_iq2_group_q8k(int, const long long *, const void *const *,
+                                                const unsigned long long *, const void *, int, float *const *, int)
+        __attribute__((weak));
+    if (getenv("IN2_MOE_GROUP_Q8K") && wubu_cuda_resident_iq2_group_q8k && (d % 256) == 0) {
+        qb8 = (block_q8_K *) malloc(sizeof(block_q8_K) * (size_t) (d / 256));
+        if (qb8) quantize_row_q8_K(x, qb8, d);
+    }
     const double _t0 = in2_now();
-    const int _rc = wubu_cuda_resident_iq2_group(got, ids, ws, wbs, xq ? xq : x, d, ys, n_out);
+    const int _rc = qb8
+        ? wubu_cuda_resident_iq2_group_q8k(got, ids, ws, wbs, qb8, d, ys, n_out)
+        : wubu_cuda_resident_iq2_group(got, ids, ws, wbs, xq ? xq : x, d, ys, n_out);
+    free(qb8);
     free(xq);
     /* Per-call cost, printed as first/max/recent so a residency hit is visibly different from a per-call upload. A first call
      * that is 100x the rest means the slab upload is one-off; a flat profile means every call is paying it. */
@@ -3689,6 +3702,19 @@ void in2_expert_act(const float *gate, const float *up, int n, float *out)
     }
 }
 
+/* Same arithmetic with the expert's routed scale folded in, so the caller does not have to materialise a
+ * scaled copy of gate_up first. That copy was 8 x 2304 floats per layer, done on the master thread between the
+ * GPU launch and the parallel-for, where it overlapped with nothing (measured: region 0.329 -> 0.732 s/token
+ * when the group path added it). Folding the multiply into the activation removes the pass entirely. */
+static void in2_expert_act_s(const float *gate, const float *up, int n, float *out, float s)
+{
+    for (int i = 0; i < n; ++i) {
+        const float g = gate[i] * s;
+        const float sig = 1.0f / (1.0f + expf(-g));
+        out[i] = in2_softcap(g, 4.0f) * sig * in2_softcap(up[i] * s, 25.0f);
+    }
+}
+
 /* Router: sigmoid scores, selection by score + correction bias, weights from the UNBIASED scores
  * renormalised to sum 1 and then multiplied by the routed scaling factor (8.0).
  *
@@ -5233,10 +5259,19 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                         float *gk = g + (size_t) k * 2 * DFF;
                         float *ak = act + (size_t) k * DFF;
                         float *ok = eo + (size_t) k * d;
-                        for (int i = 0; i < 2 * DFF; ++i) gk[i] = gy[(size_t) k * 2 * DFF + i] * gsc;
-                        in2_expert_act(gk, gk + DFF, DFF, ak);
-                        /* down still goes per expert: its activation differs per expert, so batching it needs an
-                         * act_stride the entry does not have yet (plan step 3). */
+                        /* No scaled copy: read the group output in place and fold gsc into the activation. The
+                         * only reason to materialise gk was the parity probe, which asks for it explicitly. */
+                        {
+                            const float *gsrc = gy + (size_t) k * 2 * DFF;
+                            if (getenv("IN2_GRP_PARITY")) {
+                                for (int i = 0; i < 2 * DFF; ++i) gk[i] = gsrc[i] * gsc;
+                                in2_expert_act(gk, gk + DFF, DFF, ak);
+                            } else if (gsc == 1.0f) {
+                                in2_expert_act(gsrc, gsrc + DFF, DFF, ak);
+                            } else {
+                                in2_expert_act_s(gsrc, gsrc + DFF, DFF, ak, gsc);
+                            }
+                        }
                         if (il == 0 && getenv("IN2_DOWN_TYPE"))
                             fprintf(stderr, "DOWN ty=%d K=%d n_out=%d rb=%lld\n", L->down.info ? L->down.info->ggml_type : -1,
                                     DFF, d, (long long) gguf_raw_size(L->down.info ? L->down.info->ggml_type : 0, DFF));
