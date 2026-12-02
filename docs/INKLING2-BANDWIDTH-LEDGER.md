@@ -2267,3 +2267,32 @@ its missing `free(dw)`. Gates: f32 15/15 and q8 15/15 unchanged, so the arithmet
 Strata's reference for this model is 46.3 tok/s decode at a 4K document on an RTX 5070 (see RESEARCH-INTAKE.md). This
 engine could not be measured there because the prefill died; after the leak fix the measurement is `tools/vmpeak`
 at n=3840, and the decode rate is the next number to publish rather than an impression.
+
+
+## 4K context: measured, and where the wall actually is (2026-12-02)
+
+First honest 4K numbers, 3840-token prompt (repeated `371 151451 149879`), 8 generated tokens, `IN2_PERF=1`,
+`IN2_KV_POS=3840`, this laptop (i7-14650HX, DDR5-5200 dual channel, 83.2 GB/s theoretical peak):
+
+    tier   prefill          decode        per-token fwd   VmPeak      RSS
+    f32    3840 in 266.3 s  5.72 tok/s    0.173-0.179 s   12.2 GB     8.04 GB
+    q8     3840 in 266.3 s  6.31 tok/s    0.157-0.159 s   12.2 GB     8.04 GB
+
+Two findings, and the second is the one that matters:
+
+1. **q8 KV is 10% FASTER than f32 at 4K** (6.31 vs 5.72 tok/s), the first time any KV tier has beaten f32 on speed
+   here. That is the signature of a bandwidth-bound decode: 4x less cache traffic, and the arithmetic (extra dequant)
+   hides behind the memory stalls it removes. At 1088 tokens the same comparison was a dead heat (1.522 vs 1.519 s
+   attention); at 3840 the KV read volume finally dominates the budget it is part of.
+2. **CPU decode is at the memory wall, and prefill is nowhere near its own.** Decode moves the 8.5 GB model once per
+   token: 8.49 GB / 0.173 s = **48.5 GB/s** (f32) and / 0.158 s = **53.7 GB/s** (q8), i.e. 58-65% of the 83.2 GB/s peak
+   -- which is where a memcpy-shaped loop lives on DDR5. There is no big CPU decode win left in this engine; the 8x gap
+   to Strata's 46.3 tok/s at the same 4K document on an RTX 5070 is the GPU lane, not a missing micro-optimisation.
+   Prefill, by contrast, reads the model once per BATCH: 8.49 GB over 266.3 s is 32 MB/s, and 3840 tokens in 266.3 s is
+   **14.4 tok/s of prefill**, which is 69 ms per token of batched work -- the shape of a path that is still paying
+   per-token costs inside a batch.
+
+Instrumentation defect, recorded rather than quietly fixed: `WEIGHTBYTES 99531.6 MB per token` cannot be true (99.5 GB in
+0.173 s = 555 GB/s, faster than the box can move bytes), so that counter double-counts, probably per visit or per
+thread. It is the instrument the above conclusions lean on, so the counter gets fixed before it is used for any further
+claim.
