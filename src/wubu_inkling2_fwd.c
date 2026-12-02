@@ -176,6 +176,9 @@ void in2_cs_report(void)
         while (j >= 0 && in2_cs[idx[j]].sec < in2_cs[v].sec) { idx[j + 1] = idx[j]; --j; }
         idx[j + 1] = v;
     }
+    double tot_all = 0.0; long calls_all = 0;
+    for (int i = 0; i < m; ++i) { tot_all += in2_cs[i].sec; calls_all += in2_cs[i].n; }
+    fprintf(stderr, "CS TOTAL matvec %.3f s over %ld calls in %d shapes (thread-seconds)\n", tot_all, calls_all, m);
     fprintf(stderr, "CS %-28s ent     ni x no      calls      sec     us/call\n", "tensor");
     for (int i = 0; i < m && i < 12; ++i) {
         const struct in2_cs_rec *r = &in2_cs[idx[i]];

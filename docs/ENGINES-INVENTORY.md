@@ -1166,3 +1166,28 @@ really is the attention projections. What does not survive: the conclusion that 
 The open question is narrower than the retracted one: the twenty sliding-window layers still process tokens one at a time inside a
 16-token forward, and sliding attention does not forbid batching -- it only changes which KV rows are read. Whether that path has an
 `nt` variant at all is the next thing to check, before any claim about what it would save.
+
+## Census total: matvecs are only a THIRD of the run, and the call count itself changes with thread count (2026-12-02)
+
+Added a total line to `in2_cs_report()` and ran the same 16-token forward at two thread counts:
+
+    threads=1  wall 5.158 s   CS TOTAL matvec 1.715 s over  1257 calls in 170 shapes
+    threads=8  wall 1.388 s   CS TOTAL matvec 4.367 s over 14282 calls in 218 shapes
+
+Three findings, in order of how much they change the plan:
+
+1. **Matvecs are 33 % of the run at 1 thread.** 1.715 of 5.158 s. The other two thirds is elementwise and structural work --
+   shortconv, softmax and the attention reductions, norms, KV writes -- which no matvec kernel, GPU or otherwise, can touch. Every
+   section in this file about expert GEMV bandwidth was therefore optimising a third of prefill, at best.
+2. **8 threads buy 3.1x, not 8x.** 5.158 -> 1.388 wall against 8x parallel capacity. That is Amdahl with a large serial part, and it
+   is consistent with the 24-call-per-token sync pattern the decode lane already showed.
+3. **The call count changes with the thread count**: 1257 calls at 1 thread, 14282 at 8. The engine takes a *different dispatch path*
+   when it is inside an OMP region (`in2_matvec_quant_mt`, `omp_in_parallel()` guards, the per-thread slabs), so "how many matvecs does
+   a token do" is not a property of the model -- it is a property of the threading mode. Any census taken at one thread count does not
+   describe the other, which is why the 8-thread table ranked MoE tensors first and the 1-thread table ranked attention projections
+   first. Both tables are correct about their own run.
+
+So the honest bottleneck ranking for prefill is now: **67 % non-matvec elementwise/attention work, 33 % matvec, of which the experts are
+a quarter**, with 8 threads delivering 3.1x of 8x. The next useful measurement is a time split of the non-matvec third -- shortconv and
+softmax first, since both are already separate functions with clear entry points -- because that is the largest block and the one this
+file has never measured at all.
