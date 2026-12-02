@@ -1060,3 +1060,26 @@ tandem path, which is already bit-exact (`max|d| 0.000e+00`) and 4.3x faster per
 Recorded as a correction of emphasis, not of fact: every expert-side result above stands and is still the right answer for **decode**,
 which is the mode a user actually waits on. But prefill is a dense problem, and this file spent a long stretch treating it as an expert
 problem.
+
+## Splitting the 73 %: dense nt 27 %, quant entry 11 975 calls, and 47 % still unattributed (2026-12-02)
+
+The engine already carries a dense-entry population counter (`in2_ent_calls[]`, `IN2_PERF=1`), so the 73 % could be split without
+writing a new instrument:
+
+    wall                    1.364 s
+    ENTRY nt               1219 calls, 0.362 s = 297.2 us/call   (27 %)   <- the dense projections
+    moe (IN2_TIME)                       0.364 s                (27 %)
+    ENTRY quant           11975 calls       (untimed per call)
+    remaining                            0.638 s                (47 %)
+
+Two corrections to the section above, both from better data:
+
+- The dense projections are **not** 73 % on their own -- they are 27 %, essentially tied with the experts. My "73 % dense" lumped the
+  quant entry, attention maths, shortconv, norms and lm_head in with them.
+- **11 975 `quant` calls** is the striking number. At 16 tokens x 24 layers that is ~31 quant-entry calls per token-layer, against 8
+  experts per token-layer for the MoE -- so the quant entry is being entered far more often than the expert loop alone explains. Until
+  it is timed per call, the 47 % cannot be attributed, and guessing at it would be the fourth wrong conclusion in this file.
+
+So the honest state of the prefill question: three roughly equal thirds (dense nt 27 %, experts 27 %, unattributed 47 %), with the
+unattributed block the largest single item and the least understood. The next step is to time the `quant` entry the same way the `nt`
+entry is already timed -- `in2_ent_sec[1]` exists and is populated (`:1863`), it is simply not printed.
