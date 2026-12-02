@@ -536,3 +536,27 @@ that divergence is now an open *correctness* question about how the group result
 
 Lesson, recorded because it cost two wrong published conclusions: an error's *magnitude* is not a diagnosis. Both times the wrong
 answer came from comparing two things that differed in more than the axis under test.
+
+## Which side is approximate: the ENGINE'S CPU PATH, by 1-2 % (2026-12-02)
+
+With the probe fixed, the three-way comparison reads differently from every earlier attempt:
+
+    group (card, raw f32 x)   vs  true f32 dot  ->  1.432e-07
+    host  (in2_matvec_quant)  vs  group         ->  1.3-2.3 %      (the GRPPARITY lines)
+
+Combining them: the **card is exact to f32 round-off, and our CPU path is the one that is 1-2 % off the true product** -- because
+`in2_matvec_quant` quantises the activation to q8_K (8-bit) before dotting, which is what the engine has always done to keep the
+weights' resident-quant fast path. llama.cpp does the same thing, so this is not a defect; it is the normal cost of the fast path,
+and it is baked into the oracle.
+
+That resolves the token divergence, and it is *not* a GPU bug:
+
+- The gate's 15 tokens were produced **through the CPU path's q8_K quantisation**. That is the definition of "correct" for this
+  engine.
+- The group call produces the *more accurate* answer, which is by definition a **different** model at the 1-2 % level -- enough to
+  flip a near-tie, which is exactly the `220` -> `149876` seen at token 4.
+
+So the fix is the opposite of what was assumed for two documents: the card must be made to **reproduce the CPU's activation
+quantisation**, not to be more accurate. Concretely: quantise x on the host with `quantize_row_q8_K` (one copy, shared by every
+expert in the group), hand those blocks to the kernel, and dot in integers exactly as the host does. That is parameterised work, not
+research: the kernel is already exact; it needs to be given the same inputs the host sees.
