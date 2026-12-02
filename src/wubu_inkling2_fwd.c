@@ -4743,7 +4743,10 @@ static int in2_moe_batch(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wu
      * chunk either way and a small chunk only halves the reads (measured 47.5 -> 38.4 s at 320 tokens, 19%). At
      * CH = 512 the same 320 tokens fit in one chunk, every slab is read once, and the amortisation is real:
      * 512 x 8 x 2304 floats = 37.7 MB of per-(token,slot) output, which is a fair trade. */
-    const int CH = n_tok < 512 ? n_tok : 512;
+    /* Chunk cap is a knob: B=64/128 measured the MoE at 0.61x sequential, and the only difference from B=16 (1.07x) is how
+     * many tokens one bucketing pass covers. IN2_MOE_CH=16 tests that directly without touching the default. */
+    const int CH_max = getenv("IN2_MOE_CH") ? atoi(getenv("IN2_MOE_CH")) : 512;
+    const int CH = n_tok < CH_max ? n_tok : (CH_max > 0 ? CH_max : 1);
     int rc = WUBU_INKLING2_OK;
 
     int *idx = (int *) malloc((size_t) CH * TOPK * sizeof(int));
