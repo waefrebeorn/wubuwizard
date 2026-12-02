@@ -2348,3 +2348,45 @@ it: it is a WSL/CUDA-13.1 script and reports CUDA BROKEN on a native Mint box th
 So the standing claim "the 8x gap to Strata is the GPU lane" was right for the wrong reason, and the work is concrete:
 wire the Linux load path (dlopen a libwubu_cuda.so instead of LoadLibraryA), build the .cu set at compute_80, and measure
 the same token with IN2_GPU_* on. Nothing about that is blocked by the platform; it was blocked by me never running it.
+
+
+## The GPU, exercised: four lanes, four losses, and the one shape that is left (2026-12-02)
+
+The card works (262 GB/s copy kernel, nvcc 12.0 compute_80 + driver JIT), the library builds (lib/libwubu_cuda.so,
+2.79 MB, 80 symbols, dlopen clean), and the engine now actually reaches it. Every lane measured slower than the CPU:
+
+    decode, 8 tokens, ctx 128            CPU 6.68-6.76 tok/s
+      IN2_GPU_Q   (per-tensor GEMV)      5.55 tok/s   -18%
+      IN2_GPU_DENSE + IN2_NO_QA8         6.26 tok/s   -23%   (nvidia-smi: 22% util, so it did run)
+    prefill, same binary
+      30 tokens    CPU 2.1 s   GPU_NT 2.3 s   -9%
+      120 tokens   CPU 8.2 s   GPU_NT 8.8 s   -7%
+      255 tokens   CPU 17.5 s  GPU_NT 19.2 s  -9%
+
+None of that is a kernel problem: tools/gpu_q8_parity.c puts the resident q8 kernel at max|d| 1.9e-06 over 512 rows
+against a CPU reference on the same quantised bytes (rel 1.3e-07), and tools/gemm_gpu_probe.c shows the card's own
+batched nt-GEMM at 0.041 ms/token (nt=1) down to 0.021 (nt=16) -- 162 GB/s effective at K=2304 N=1472. It is dispatch:
+one launch plus one sync per tensor, hundreds of tensors per token, on an 8 GB card that cannot hold an 8.49 GB model,
+so nothing is ever resident for free and PCIe is in the path.
+
+Two dead switches were found on the way and are worth recording because both made the GPU look measured when it was not:
+  * IN2_GPU_NT was unreachable -- the ty8 branch returns OK at the end of the maddubs path, 40 lines above it. Now the
+    maddubs entry carries `&& !getenv("IN2_GPU_NT")`.
+  * IN2_GPU_DENSE only runs with IN2_NO_QA8 set, because ty8 never reaches that block while the ROWS8 path is live. With
+    the switch alone the card stayed at 0% utilisation and 15 MiB for a whole 40-token run -- a GPU measurement that
+    never touched the GPU.
+
+What the routing data says about the one remaining shape. IN2_MOE_HIST over 18 tokens x 24 layers x 8 picks:
+    distinct experts touched per layer: 55.8 of 128
+    top-8 experts hold 43.0% of picks   (uniform: 6.25%)   -> 6.9x
+    top-32 experts hold 85.9% of picks  (uniform: 25.0%)   -> 3.4x
+So a hot set exists and is small: 32 of 128 per layer is 2.1 GB of expert weights for all 24 layers, which FITS in the
+8 GB card. That is the only GPU shape with a real argument -- persistent device residency plus one launch per layer
+instead of one per tensor. It is also the shape nothing in the tree implements today: the resident cache is keyed per
+tensor slab (IQ2_SLOTS 512, keyed by ident/pointer/bytes) and the expert tensors reach it through in2_matvec_quant_impl,
+which the GPU lane never enters at all.
+
+Next step is therefore explicit and not another flag: a device expert cache keyed by (layer, expert) with the hot set
+pinned, dispatch from the quantised expert path, and the probe shape already proven by gemm_gpu_probe (nt per launch).
+Until that exists, the honest statement is that this box's GPU is 5.4x faster at bytes and slower at every dispatch
+granularity this engine can currently produce.
