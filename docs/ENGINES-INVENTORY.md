@@ -1282,3 +1282,36 @@ Within noise. **Not claiming a win** -- recorded so the next session does not sp
 So the concrete next change is a CPU `rows_nt` that hoists the block decode out of the token loop for the dense tensors, validated the way
 the GPU one was: each token's column must equal the `nt=1` result exactly, then measure. It is the one remaining lever whose premise has
 already been proven on the same shape rather than assumed.
+
+## The CPU nt hoist: written, compiles, passes the gate -- and never fires, because the dense path is Q8_0 (2026-12-02)
+
+Implemented `dot_nt_iq2_xxs_1()` in `src/wubu_iq_c11.c`: decode each IQ2_XXS weight block once, fold up to 16 activations, with the
+per-token arithmetic identical to `dot1_iq2_xxs_1` (same maddubs / madd / fmadd order, scale `dw * y.d` computed exactly as dot1 does).
+Wired it into `rows1_16` behind `MAYA_IQ2_NT`, defaulting **off**.
+
+    MAYA_IQ2_NT=1 bash tools/oracle_gate.sh   ->  GATE PASS: 15/15
+    MAYA_IQ2_NT=0 bash tools/oracle_gate.sh   ->  GATE PASS: 15/15
+    timing, 3 interleaved pairs:  nt=0 1.391/1.349/1.351 s   nt=1 1.334/1.383/1.375 s
+
+Then applied this session's own rule -- verify the hook is on the live path before believing a measurement -- and put a one-shot marker in
+the branch:
+
+    MAYA_IQ2_NT=1 ... | grep IQNT   ->  (nothing)
+
+**The branch never executes.** So the 15/15 above is vacuous: it proves only that dead code does not break the gate. The reason is in the
+type census, not in the wiring:
+
+    PHASE_TYPE  ty8=0.176s/747   ty12=0.060/62   ty13=0.039/66   ty14=0.074/177   ty18=0.010/3   ty30=0.004/176
+
+The dense path is **type 8 (Q8_0), 747 calls, 0.176 s** -- and IQ2_XXS (`ty18`) is **3 calls, 0.010 s**, about 1 % of prefill. The nt hoist
+was written for the format that is nearly absent from the dense path and not written for the format that dominates it.
+
+Two things survive and one does not:
+
+- **Survives:** the kernel is correct and gated off, so it costs nothing and is ready if IQ2 ever appears on a dense path in quantity.
+- **Survives:** the marker pattern. A gate pass on an unexercised branch is exactly the "test that passes without running" failure this
+  tree has a skill about, and it took one 3-line print to catch instead of a whole afternoon.
+- **Does not survive:** the premise. "The CPU row loop re-decodes every weight block per token, so hoist it for the dense path" is true of
+  IQ2 and irrelevant to Q8_0, where the per-token cost is the weight *load*, not a table decode. The hoist for Q8_0 is still worth doing --
+  load the row once, maddubs it against up to 16 activations -- but it is a different kernel against a different type, and it should be
+  written as such rather than presumed from the IQ2 case.

@@ -48,6 +48,7 @@
 
 #include <math.h>
 #include <stdatomic.h>
+#include <stdio.h>          /* the IQNT one-shot marker below */
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdlib.h>
@@ -1336,6 +1337,18 @@ static int iq_env_pf_rows(void)
     return v;
 }
 
+static int iq_env_iq2_nt(void)
+{
+    static _Atomic int cached = -2;
+    int v = atomic_load_explicit(&cached, memory_order_relaxed);
+    if (v == -2) {
+        const char *e = getenv("MAYA_IQ2_NT");
+        v = e != NULL ? atoi(e) : 0;   /* OFF by default until the oracle gate has proven it */
+        atomic_store_explicit(&cached, v, memory_order_relaxed);
+    }
+    return v == 1;
+}
+
 static int iq_env_iq2_var(void)
 {
     static _Atomic int cached = -2;
@@ -1383,6 +1396,56 @@ IQ_AVX2 static void rows1_##TY(const uint8_t *w, size_t row_bytes, int n,       
 DEFINE_ROWS1(18)
 DEFINE_ROWS1(21)
 
+#define IQ_NT_CPU_MAX 16
+
+/* nt-token IQ2_XXS row: decode each weight block ONCE, fold up to 16 activations.
+ * The card proved this shape pays 2.37x bit-exact; the CPU loop in rows1_16 still called dot1 once per
+ * token, redoing the grid lookups, the sign table and the 2-bit unpack for every activation. Per token the
+ * arithmetic here is IDENTICAL to dot1_iq2_xxs_1 -- same maddubs, same madd, same fmadd order, and the
+ * scale is dw * y.d exactly as dot1 computes it -- so the output must be bit-equal; the oracle gate is the
+ * check, not a tolerance. */
+IQ_AVX2 static void dot_nt_iq2_xxs_1(const uint8_t *row, int nb, const block_q8_K *const *act, int nt, float *out)
+{
+    const uint64_t *signs64 = iq2xxs_signs();
+    const __m256i shifts = _mm256_setr_epi32(0, 0, 7, 7, 14, 14, 21, 21);
+    const __m256i spread = _mm256_setr_epi8(0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12,
+                                            0, 0, 0, 0, 4, 4, 4, 4, 8, 8, 8, 8, 12, 12, 12, 12);
+    const __m256i bits = _mm256_set1_epi64x((long long) 0x8040201008040201ull);
+    const __m256i parity = _mm256_broadcastsi128_si256(
+        _mm_setr_epi8(0, -128, -128, 0, -128, 0, 0, -128, -128, 0, 0, -128, 0, -128, -128, 0));
+    const block_iq2_xxs *x = (const block_iq2_xxs *) row;
+    __m256 accumf[IQ_NT_CPU_MAX];
+    for (int t = 0; t < nt; ++t) accumf[t] = _mm256_setzero_ps();
+    for (int i = 0; i < nb; ++i) {
+        const float dw = h2f(x[i].d);
+        const uint8_t *q2 = (const uint8_t *) x[i].qs;
+        __m256i sumi[IQ_NT_CPU_MAX];
+        for (int t = 0; t < nt; ++t) sumi[t] = _mm256_setzero_si256();
+        for (int ib32 = 0; ib32 < QK_K / 32; ib32 += 2) {
+            const uint32_t a0 = u32(q2), a1 = u32(q2 + 4), a2 = u32(q2 + 8), a3 = u32(q2 + 12);
+            q2 += 16;
+            const __m256i q2_1 = tab4(iq2xxs_grid, a0 & 255, (a0 >> 8) & 255, (a0 >> 16) & 255, a0 >> 24);
+            const __m256i q2_2 = tab4(iq2xxs_grid, a2 & 255, (a2 >> 8) & 255, (a2 >> 16) & 255, a2 >> 24);
+            const __m256i n1 = tab4(signs64, a1 & 127, (a1 >> 7) & 127, (a1 >> 14) & 127, (a1 >> 21) & 127);
+            const __m256i n2 = tab4(signs64, a3 & 127, (a3 >> 7) & 127, (a3 >> 14) & 127, (a3 >> 21) & 127);
+            const __m256i s1 = _mm256_set1_epi16((short) (2 * (a1 >> 28) + 1));
+            const __m256i s2 = _mm256_set1_epi16((short) (2 * (a3 >> 28) + 1));
+            for (int t = 0; t < nt; ++t) {
+                const int8_t *q8 = act[t][i].qs + ib32 * 32;
+                const __m256i d1 = _mm256_maddubs_epi16(
+                    q2_1, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *) q8), n1));
+                const __m256i d2 = _mm256_maddubs_epi16(
+                    q2_2, _mm256_sign_epi8(_mm256_loadu_si256((const __m256i *) (q8 + 32)), n2));
+                sumi[t] = _mm256_add_epi32(
+                    sumi[t], _mm256_add_epi32(_mm256_madd_epi16(d1, s1), _mm256_madd_epi16(d2, s2)));
+            }
+        }
+        for (int t = 0; t < nt; ++t)
+            accumf[t] = _mm256_fmadd_ps(_mm256_set1_ps(dw * act[t][i].d), _mm256_cvtepi32_ps(sumi[t]), accumf[t]);
+    }
+    for (int t = 0; t < nt; ++t) out[t] = 0.125f * hsum_ggml(accumf[t]);
+}
+
 /* IQ2_XXS rows1: the three decode variants and the prefetch distance, read once. */
 IQ_AVX2 static void rows1_16(const uint8_t *w, size_t row_bytes, int n,
                              const void *const *act, int nt, float *const *out, int r0, int r1)
@@ -1390,9 +1453,19 @@ IQ_AVX2 static void rows1_16(const uint8_t *w, size_t row_bytes, int n,
     const int nb = n / QK_K;
     const int pf_rows = iq_env_pf_rows();
     const int var = iq_env_iq2_var();
+    const int nt_on = nt > 1 && nt <= IQ_NT_CPU_MAX && iq_env_iq2_nt();
     for (int r = r0; r < r1; ++r) {
         const uint8_t *row = w + (size_t) r * row_bytes;
         const uint8_t *pf = pf_rows > 0 && r + pf_rows < r1 ? row + (size_t) pf_rows * row_bytes : NULL;
+        if (nt_on) {
+            static _Atomic int ntseen;
+            int seen = atomic_fetch_add(&ntseen, 1);
+            if (seen < 3) fprintf(stderr, "IQNT fired nt=%d r0=%d rows=%d\n", nt, r0, r1 - r0);
+            float tmp[IQ_NT_CPU_MAX];
+            dot_nt_iq2_xxs_1(row, nb, (const block_q8_K *const *) act, nt, tmp);
+            for (int t = 0; t < nt; ++t) out[t][r] = tmp[t];
+            continue;
+        }
         for (int t = 0; t < nt; ++t) {
             const block_q8_K *y = (const block_q8_K *) act[t];
             const uint8_t *p = t == 0 ? pf : NULL;
