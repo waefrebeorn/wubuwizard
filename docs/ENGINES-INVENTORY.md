@@ -1419,3 +1419,40 @@ property prefill was missing.
 The new ranking, and it is the one this file started from this morning before four wrong turns: **MoE 63 %, dense 37 %** at long prompt
 lengths (the MoE share rises with length precisely because the dense path amortises and the expert path cannot). The prefill target is
 therefore unchanged and now correctly measured: the expert inner loop at 42 % of AVX2 peak, with the dense `nt` path as the secondary.
+
+## Researched: how upstream actually fixes IQ prefill, and why we cannot copy it verbatim (2026-12-02)
+
+Standing rule is research first, so before writing another kernel: what does the upstream project do about exactly this cost?
+
+**ggml-org/llama.cpp PR #27402** ("AVX2: Speed up large batch size prompt processing of IQ models") states the problem in our words --
+*"during a 512-token batch, every weight in the model is decoded 512 times from the associated lookup table"* -- and its answer is not a
+better single-row dot but a **GEMM panel**:
+
+    struct block_iqp_x8 { float dfac[8]; int32_t bias[8]; int8_t iscales[16*8]; int8_t qs[256*8]; };
+    decode 8 weight rows x 256 columns into an int8 tile once, then run integer GEMM (_mm256_dpbusd_epi32) over the tile
+
+Reported results: **up to 10x for dense, ~2x for MoE**, at a **PPL shift of ~0.24 %** ("margin of error"). Interleaving is
+`qs[16*sb + 4*g + k]` so one 32-byte load pulls 4 consecutive columns for each of 8 rows -- the operand shape `dpbusd` wants against a
+broadcast int32 of 4 activations, advancing eight output rows per instruction. Sub-blocks of 16 (not 32) so one kernel covers iq2_xs/iq2_s
+whose scale is a nibble per 32-weight half.
+
+**The constraint that stops us copying it.** Upstream accepts a 0.24 % PPL shift; this engine's contract is `GATE PASS: 15/15` on exact
+tokens, and a panel GEMM accumulates in a different order than the per-(token, expert) path the oracle was generated with. That is not a
+detail to wave through -- it is the same rule that already forced the card to reproduce the host's q8_K activation quantisation rather than
+exceed it. So a panel implementation here must reproduce the current summation order per output element, or the gate moves, and moving the
+gate is not on the table.
+
+What that leaves, in order of expected value and risk:
+
+1. **Panel with preserved order.** The int8 tile decode amortises 8 rows exactly as upstream does; the GEMM must accumulate each output
+   element in the same sequence as `dot1`. Harder than upstream's version, but the decode win (8x fewer grid lookups) is order-independent
+   and survives.
+2. **`_mm256_dpbusd_epi32` in the existing dot** (PR #2198's single-gather trick for IQ2_S's 8-byte rows is the companion idea). Our chip is
+   an i7-14650HX with AVX2 + **AVX-VNNI** and no AVX-512, so `dpbusd` is available. Arithmetic says the gain is small on the single-row
+   dot -- `maddubs`+`madd` is 2 ops per 32 products, `dpbusd` + a deferred per-group scale is also ~2 -- so this is only worth doing as part
+   of 1, where the scale folding falls out of the tiling.
+3. Nothing else. The CPU IQ2 path is at upstream parity today (this file's kernel is upstream's structure), so no amount of tuning it as-is
+   reaches 10x; the 10x is the panel.
+
+Recorded so the next session does not re-derive it: the single-row dot is not the lever, the panel is, and the panel must be born
+gate-compatible.
