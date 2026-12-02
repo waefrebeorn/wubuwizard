@@ -35,10 +35,30 @@ struct wubu_tqvec {
     uint64_t seed;
     signed char *sign; /* d random +/-1: the whole transform is a seed plus these signs */
     double  *cent;     /* 2^bits centroids */
-    double  *scratch;  /* d doubles for the rotated query */
-    double  *dscr;     /* d doubles for decode: decode ran once per row READ, and a malloc failure there
-                        * returned silently leaving the caller's buffer uninitialised */
 };
+
+/* Per-thread transform scratch. A codec is shared read-only across an OpenMP team -- the KV cache hands every reader the
+ * same const wubu_tqvec -- but the rotated row and the decode accumulator used to be single buffers INSIDE the codec.
+ * Two threads encoding different positions then overwrote each other's row mid-transform: the TurboQuant KV tier
+ * returned NaN logits, and since NaN compares false in every direction the argmax stayed at 0, so the gate saw twelve
+ * zero tokens and nothing said "race". Same defect class as the shared kscr/vscr rows in the KV module; same answer --
+ * the scratch belongs to the thread, the codebook belongs to the codec. */
+static _Thread_local double *tqv_s1;
+static _Thread_local double *tqv_s2;
+static _Thread_local int tqv_s1cap, tqv_s2cap;
+
+static double *tqv_buf(double **buf, int *cap, int d)
+{
+    if (*cap < d) {
+        double *nb = (double *) realloc(*buf, (size_t) d * sizeof(double));
+        if (!nb) return NULL;
+        *buf = nb;
+        *cap = d;
+    }
+    return *buf;
+}
+#define TQV_S1(c) tqv_buf(&tqv_s1, &tqv_s1cap, (c)->d)
+#define TQV_S2(c) tqv_buf(&tqv_s2, &tqv_s2cap, (c)->d)
 
 static uint64_t tqv_next(uint64_t *s)
 {
@@ -115,9 +135,7 @@ wubu_tqvec *wubu_tqvec_init(int d, int bits, uint64_t seed)
     c->d = d; c->bits = bits; c->ncent = 1 << bits; c->nblk = d / TQV_BLOCK; c->seed = seed;
     c->sign = malloc((size_t) c->d);
     c->cent = malloc(sizeof(double) * (size_t) c->ncent);
-    c->scratch = calloc((size_t) d, sizeof(double));
-    c->dscr = malloc((size_t) d * sizeof(double));
-    if (!c->sign || !c->cent || !c->scratch || !c->dscr) { wubu_tqvec_free(c); return NULL; }
+    if (!c->sign || !c->cent) { wubu_tqvec_free(c); return NULL; }
 
     uint64_t s = seed;
     for (int i = 0; i < c->d; ++i) c->sign[i] = (tqv_next(&s) & 1u) ? 1 : -1;
@@ -128,7 +146,7 @@ wubu_tqvec *wubu_tqvec_init(int d, int bits, uint64_t seed)
 void wubu_tqvec_free(wubu_tqvec *c)
 {
     if (!c) return;
-    free(c->sign); free(c->cent); free(c->scratch); free(c->dscr); free(c);
+    free(c->sign); free(c->cent); free(c);
 }
 
 int    wubu_tqvec_dim(const wubu_tqvec *c)  { return c ? c->d : 0; }
@@ -166,7 +184,8 @@ static void tqv_rotate(const wubu_tqvec *c, const float *x, double *out)
 static void tqv_unrotate(const wubu_tqvec *c, const double *z, float *out)
 {
     const double sc = 1.0 / sqrt((double) c->d);
-    double *t = c->scratch;   /* distinct from dscr, which holds z */
+    double *t = TQV_S2(c);    /* distinct from the decode accumulator, which holds z */
+    if (!t) return;
     for (int i = 0; i < c->d; ++i) t[i] = z[i];
     tqv_fwht(t, c->d);
     for (int i = 0; i < c->d; ++i) out[i] = (float) (t[i] * (double) c->sign[i] * sc);
@@ -207,8 +226,10 @@ void wubu_tqvec_encode(const wubu_tqvec *c, const float *x, void *code)
     if (!c || !x || !code) return;
     unsigned char *out = (unsigned char *) code;
     memset(out, 0, wubu_tqvec_code_bytes(c));
-    tqv_rotate(c, x, c->scratch);
-    for (int i = 0; i < c->d; ++i) tqv_put(out, i, c->bits, (unsigned) tqv_nearest(c, c->scratch[i]));
+    double *t = TQV_S2(c);
+    if (!t) return;
+    tqv_rotate(c, x, t);
+    for (int i = 0; i < c->d; ++i) tqv_put(out, i, c->bits, (unsigned) tqv_nearest(c, t[i]));
 }
 
 /* Hot path for a corpus scan: the score is a sum of q_z[r] * centroid[code_r] in the ROTATED frame, so the stored code
@@ -217,9 +238,11 @@ float wubu_tqvec_score(const wubu_tqvec *c, const float *q, const void *code)
 {
     if (!c || !q || !code) return 0.0f;
     const unsigned char *in = (const unsigned char *) code;
-    tqv_rotate(c, q, c->scratch);
+    double *t = TQV_S2(c);
+    if (!t) return 0.0f;
+    tqv_rotate(c, q, t);
     double s = 0.0;
-    for (int i = 0; i < c->d; ++i) s += c->scratch[i] * c->cent[tqv_get(in, i, c->bits)];
+    for (int i = 0; i < c->d; ++i) s += t[i] * c->cent[tqv_get(in, i, c->bits)];
     return (float) s;
 }
 
@@ -227,7 +250,7 @@ void wubu_tqvec_decode(const wubu_tqvec *c, const void *code, float *out)
 {
     if (!c || !code || !out) return;
     const unsigned char *in = (const unsigned char *) code;
-    double *z = c->dscr;
+    double *z = TQV_S1(c);
     if (!z) return;                            /* was a double z[256] with "if (d > 256) return" - which silently
                                                 * left the output untouched for the KV dim (1024) */
     for (int i = 0; i < c->d; ++i) z[i] = c->cent[tqv_get(in, i, c->bits)];

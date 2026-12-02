@@ -52,6 +52,11 @@
  * exactly how a quantisation tier gets wrongly convicted. One row per thread, grown on demand. */
 typedef struct { float *p; int cap; } in2_row_t;
 static _Thread_local in2_row_t in2_tls_krow;
+/* TurboQuant stores a NORMALISED row, and the scratch that held it was one malloc shared by the whole OpenMP team:
+ * two threads encoding different positions at the same time overwrote each other's row, and the model returned NaN
+ * logits (argmax of NaN is 0, so the gate saw twelve zero tokens). Same defect class as kscr/vscr before it, same fix:
+ * the scratch is per-thread, because the readers and writers are a thread team. */
+static _Thread_local in2_row_t in2_tls_encrow;
 static _Thread_local in2_row_t in2_tls_vrow;
 
 static float *in2_kv_rowbuf(in2_row_t *r, int dim)
@@ -189,7 +194,6 @@ int in2_kv_init_pervisit(in2_kv_t *kv, int n_visit, int dim, int window, const i
         kv->vq   = (unsigned char *)wubu_huge_calloc(1, nrows * kv->rowq);
         kv->kn   = (float *)calloc(nrows, sizeof(float));
         kv->vn   = (float *)calloc(nrows, sizeof(float));
-        kv->encsc = (float *)malloc((size_t)dim * sizeof(float));
         if (getenv("IN2_TQ_VERIFY")) {
             kv->kshad = (float *)calloc(nrows * (size_t)dim, sizeof(float));
             kv->vshad = (float *)calloc(nrows * (size_t)dim, sizeof(float));
@@ -207,7 +211,7 @@ int in2_kv_init_pervisit(in2_kv_t *kv, int n_visit, int dim, int window, const i
             if (!kv->kmir || !kv->vmir || !kv->kitag || !kv->vitag) { in2_kv_free(kv); return -1; }
             for (int i = 0; i < kv->n_pos_max; ++i) { kv->kitag[i] = -1; kv->vitag[i] = -1; }
         }
-        if (!kv->kq || !kv->vq || !kv->kn || !kv->vn || !kv->encsc) { in2_kv_free(kv); return -1; }
+        if (!kv->kq || !kv->vq || !kv->kn || !kv->vn) { in2_kv_free(kv); return -1; }
     } else if (getenv("IN2_KV_F16")) {
         /* Half the f32 bytes with 11 bits of mantissa instead of 24: 33.0 GiB instead of 66.0 GiB at a 1M context, and
          * measured at f32's speed on a 1088-token prefill (77.5 s against 77.05). Opt-in, not default: the gate's position 3
@@ -279,7 +283,7 @@ void in2_kv_free(in2_kv_t *kv)
     free(kv->k); free(kv->v); free(kv->kraw); free(kv->vraw);
     free(kv->k16); free(kv->v16);
     free(kv->kq); free(kv->vq); free(kv->cap); free(kv->off);
-    wubu_tqvec_free(kv->tq); free(kv->kn); free(kv->vn); free(kv->encsc);
+    wubu_tqvec_free(kv->tq); free(kv->kn); free(kv->vn);
     free(kv->kshad); free(kv->vshad);
     free(kv->kmir); free(kv->vmir); free(kv->kitag); free(kv->vitag);
     free(kv->kpostag); free(kv->vpostag); free(kv->ksnap); free(kv->vsnap);
@@ -479,8 +483,10 @@ void in2_kv_store_post_k(in2_kv_t *kv, int visit, int pos, const float *row)
         for (int i = 0; i < kv->dim; ++i) n2 += (double)row[i] * (double)row[i];
         const float nrm = (float)sqrt(n2);
         kv->kn[el] = nrm > 0.0f ? nrm : 1.0f;
-        for (int i = 0; i < kv->dim; ++i) kv->encsc[i] = row[i] / kv->kn[el];
-        wubu_tqvec_encode(kv->tq, kv->encsc, kv->kq + el * kv->rowq);
+        float *enc = in2_kv_rowbuf(&in2_tls_encrow, kv->dim);
+        if (!enc) return;
+        for (int i = 0; i < kv->dim; ++i) enc[i] = row[i] / kv->kn[el];
+        wubu_tqvec_encode(kv->tq, enc, kv->kq + el * kv->rowq);
         if (kv->kshad) memcpy(kv->kshad + el * (size_t)kv->dim, row, (size_t)kv->dim * sizeof(float));
         if (getenv("IN2_TQ_DBG")) {
             static int once = 0;
@@ -521,8 +527,10 @@ void in2_kv_store_post_v(in2_kv_t *kv, int visit, int pos, const float *row)
         for (int i = 0; i < kv->dim; ++i) n2 += (double)row[i] * (double)row[i];
         const float nrm = (float)sqrt(n2);
         kv->vn[el] = nrm > 0.0f ? nrm : 1.0f;
-        for (int i = 0; i < kv->dim; ++i) kv->encsc[i] = row[i] / kv->vn[el];
-        wubu_tqvec_encode(kv->tq, kv->encsc, kv->vq + el * kv->rowq);
+        float *enc = in2_kv_rowbuf(&in2_tls_encrow, kv->dim);
+        if (!enc) return;
+        for (int i = 0; i < kv->dim; ++i) enc[i] = row[i] / kv->vn[el];
+        wubu_tqvec_encode(kv->tq, enc, kv->vq + el * kv->rowq);
         if (kv->vshad) memcpy(kv->vshad + el * (size_t)kv->dim, row, (size_t)kv->dim * sizeof(float));
         return;
     }
