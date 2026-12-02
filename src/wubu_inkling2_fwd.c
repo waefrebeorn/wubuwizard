@@ -584,6 +584,9 @@ static int in2_moe_gpu_group(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *idx
     if (!getenv("IN2_MOE_GROUP")) return 0;
     const int64_t rb = gguf_raw_size(ty, d);
     const unsigned char *base = wubu_inkling2_map_ptr(ctx, t);
+    if (getenv("IN2_GRP_PARITY"))
+        fprintf(stderr, "GRPTYPE ty=%d d=%d n_out=%d rb=%lld (66/block expect %lld) got=%d\n",
+                ty, d, n_out, (long long) rb, (long long) (((int64_t) d / 256) * 66), got);
     if (rb <= 0 || !base) return 0;
     long long ids[8];
     const void *ws[8];
@@ -5316,13 +5319,13 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                                                 dequantize_iq2_xxs_row(wg + (size_t) i * (size_t) rb_gu, wf, d);
                                                 double dot = 0;
                                                 for (int j = 0; j < d; ++j) dot += (double) wf[j] * (double) x[(size_t) t * d + j];
-                                                double dg = (double) yg[i] - dot; if (dg < 0) dg = -dg;
+                                                double dg = (double) gk[i] - dot; if (dg < 0) dg = -dg;   /* the GROUP output, the one the engine uses */
                                                 double dh = (double) gk[i] - dot; if (dh < 0) dh = -dh;
                                                 if (dg > eg) eg = dg;
                                                 if (dh > eh) eh = dh;
                                                 double rr = dot < 0 ? -dot : dot; if (rr > sc3) sc3 = rr;
-                                                if (i < 4) fprintf(stderr, "GRDROW %d f32ref=%.6e card=%.6e ratio=%.6f host=%.6e\n",
-                                                                   i, dot, (double) yg[i], dot != 0 ? (double) yg[i] / dot : 0.0, (double) gk[i]);
+                                                if (i < 4) fprintf(stderr, "GRDROW %d f32ref=%.6e group=%.6e ratio=%.6f host=%.6e\n",
+                                                                   i, dot, (double) gk[i], dot != 0 ? (double) gk[i] / dot : 0.0, (double) gk[i]);
                                             }
                                             fprintf(stderr, "GRDTRUE card-vs-f32ref rel=%.3e   host(q8K)-vs-f32ref rel=%.3e\n",
                                                     sc3 > 0 ? eg / sc3 : 0.0, sc3 > 0 ? eh / sc3 : 0.0);

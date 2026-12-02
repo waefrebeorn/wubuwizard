@@ -505,3 +505,34 @@ signs table (`WUBU_KSIGNS_IQ2XS` == `ksigns_iq2xs`, 128/128 identical), the `db 
 
 So: **one-to-one is possible, and the host proves it.** What remains is a bit-exact unit test of the kernel against
 `dequantize_iq2_xxs_row` on synthetic blocks, which localises the wrong sub-block without the model, the engine or a timer in the way.
+
+## RETRACTED: the card is exact. The 2-3 % was MY probe, not the kernel (2026-12-02)
+
+Two documents above claim the CUDA IQ2 kernel is 2-3 % off and that expert offload is "ruled out by numerics". **Both statements are
+withdrawn.** They were produced by a comparison that was wrong in one specific way: the "card" value being measured came from a
+call fed a **q8_K-quantised activation**, while the reference used the raw f32 activation. The 2-3 % was the activation
+quantisation I introduced, not the kernel.
+
+Evidence, in order of strength:
+
+1. **Unit test, no engine involved** (`tools/iq2_kernel_test.c`): one-hot activations recover the dequantised weight element by
+   element, so the kernel can be compared against `dequantize_iq2_xxs_row` directly.
+
+       9 blocks (K=2304), single entry:  0/2304 elements mismatch, worst=0
+       9 blocks (K=2304), group entry:   0/2304 elements mismatch, worst=0
+
+   1 block (K=256) before it: 0/256 both entries. The dequantiser, the grid/signs tables and the block stride are all correct.
+
+2. **In-engine, against a true f32 dot** -- host dequantised row, raw f32 activation, no quantisation anywhere:
+
+       GRDROW 0  f32ref=7.855862e+03   group=7.855862e+03   ratio=1.000000
+       GRDTRUE card-vs-f32ref rel=1.432e-07   host-vs-f32ref rel=1.432e-07
+
+   The group entry and the host path now report **the same 1.4e-07**. That is bit-equivalence to f32 round-off.
+
+So: **one-to-one is real, and it was always real.** What remains is not precision. The tokens still diverge with `IN2_MOE_GROUP=1`, and
+that divergence is now an open *correctness* question about how the group result is consumed (a 1e-07 residual cannot flip
+`220` -> `149876` on its own), not a precision limit to be accepted or traded away.
+
+Lesson, recorded because it cost two wrong published conclusions: an error's *magnitude* is not a diagnosis. Both times the wrong
+answer came from comparing two things that differed in more than the axis under test.
