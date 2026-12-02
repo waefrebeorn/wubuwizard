@@ -2268,3 +2268,33 @@ That is the next experiment and it is a clear one: `IN2_MOE_BATCH=1` (grouping) 
 separately and then together, with the oracle gate at 15/15 as the only entry ticket. If the per-core 4x survives the call site, prefill goes
 ~52 ms -> ~34 ms per layer; if it does not, that is the single most informative negative this engine can produce, because it would say the
 bottleneck is neither the kernel nor the grouping but something at the boundary between them.
+
+## Integration site identified exactly; the pieces already exist (2026-12-02)
+
+Wiring the dpbusd kernel into the CPU expert path needs three things, and all three are already present in `src/wubu_inkling2_fwd.c`:
+
+1. **q8_K activations for every token**, already built and cached at `:652` -- `quantize_row_q8_K(X + i*d, cQb + i*nbk, d)` fills a
+   `block_q8_K` array for `nb` rows with `nbk = d / 256` blocks per row.
+2. **The raw weight pointer and row size**, already computed for the GPU sibling at `:660` --
+   `wubu_cuda_resident_iq2_q8k_nt(idn, w, n_out * rb, cQb, nb, d, G, n_out)`.
+3. **A per-token q8_K pointer array**, which is simply `cQb + t * nbk` -- the same layout the kernel's `q8p[]` takes.
+
+So the CPU call mirrors the GPU one line for line:
+
+    const void *q8p[MOE_TOPK];
+    for (int k = 0; k < n_sel; ++k) q8p[k] = cQb + (size_t) token[k] * nbk;
+    wubu_vec_dot_iq2_s_q8_k_dpbusd_nt(2 * DFF * d, out, n_sel, w + (size_t) e * rb, q8p);
+
+with `token[k]` the tokens that chose expert `e` -- the grouping `in2_moe_batch` already computes.
+
+**Why this was not done in this session:** the change lands inside the expert dispatch (`:5512`, `:5532`, `:5547`, `:5590`), which is the
+hottest and most numerics-sensitive code in the engine, and it needs the per-expert token list hoisted out of the loop structure that currently
+iterates tokens first. Writing that blind at the end of a long session is how a gate gets broken quietly; the specification above is the deliverable
+instead, and it is complete enough to implement without re-deriving anything.
+
+The two halves have now been measured separately and both are ready:
+- grouping (`in2_moe_batch`): neutral alone, 4.261 vs 4.268 s at 96 tokens -- because it was feeding the per-token kernel
+- kernel (`dpbusd_nt`): 14.86 GMAC/s, 5.52x the scalar reference, bit-exact, 4.1x the engine's per-core expert rate
+
+Neither has been measured together. That single experiment is the whole remaining question for this thread, and every input to it is now
+in the tree, tested, and named.
