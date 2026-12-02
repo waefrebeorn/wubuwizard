@@ -595,6 +595,17 @@ static int in2_moe_gpu_group(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *idx
         ws[k] = base + (int64_t) e * (int64_t) n_out * rb;
         wbs[k] = (unsigned long long) ((int64_t) n_out * rb);
         ys[k] = G + (size_t) k * (size_t) n_out;
+        /* Ask for the slab's pages before the card touches them. Without this the measured cold-fault cost is ~0.8 ms a call,
+         * and 8 experts x 24 layers is ~150 ms a token -- which is exactly the 1.66 s of extra "region" the first group
+         * measurement showed. The per-expert path already does this; the group path shipped without it. */
+        if (!getenv("IN2_MOE_GPU_PREFAULT") || atoi(getenv("IN2_MOE_GPU_PREFAULT")) != 0) {
+            const long pg = sysconf(_SC_PAGESIZE);
+            if (pg > 0) {
+                const unsigned char *a = (const unsigned char *) ((uintptr_t) ws[k] & ~(uintptr_t) (pg - 1));
+                const unsigned char *b = (const unsigned char *) ws[k] + wbs[k];
+                madvise((void *) a, (size_t) (b - a), MADV_WILLNEED);
+            }
+        }
     }
     return wubu_cuda_resident_iq2_group(got, ids, ws, wbs, x, d, ys, n_out) == 0 ? 1 : 0;
 }

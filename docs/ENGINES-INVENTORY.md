@@ -379,3 +379,23 @@ the engine's dominant term. Two things stop it from shipping:
 
 So the ordering is now explicit and evidence-backed: prefault first (measured cost), then parity (the hard one). Off by default;
 gate 15/15.
+
+## The prefault hypothesis was WRONG -- the group call itself costs ~207 ms/token (2026-12-02)
+
+Added `madvise(MADV_WILLNEED)` for all eight expert slabs before the group launch, predicting it would recover the 1.66 s of extra
+"region". Measured the same 8 tokens again:
+
+    default:              region 0.332   gu 1.563   act 0.097   dn 0.756
+    group + prefault:     region 1.989   gu 0.938   act 0.151   dn 0.757   (identical to before the prefault)
+
+**Prefault changed nothing: 1.989 s either way.** So the extra region is not cold faults. It is the group call's own wall time --
+1.657 s over 8 tokens = **207 ms per token**, i.e. 26 ms for each of the 8 expert GEMVs in a layer. Compare the q8_0 nt probe at the
+same shape: 0.021 ms/token at nt=16, 0.033 at nt=1. The IQ2 group path is three orders of magnitude off that, which means the cost
+is almost certainly not the arithmetic at all: either `iq2_slot_get()` is re-uploading the weight slab every call (8 experts x 24
+layers of IQ2_XXS is ~650 MB a token, ~80 ms at PCIe), or the nt=1 IQ2 kernel is simply not vectorised the way the q8_0 one is.
+
+That is the next measurement, and it is a *trace* question, not a design question: time the slot resolve and the launch inside
+`wubu_cuda_resident_iq2_group` separately. Guessing again would be the same mistake twice.
+
+What survives, unchanged and useful: the group call does reduce the *arithmetic* it reports (gu 1.563 -> 0.938), and the parity
+failure is still the blocker regardless.
