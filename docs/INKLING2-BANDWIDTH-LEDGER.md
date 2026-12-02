@@ -2296,3 +2296,55 @@ Instrumentation defect, recorded rather than quietly fixed: `WEIGHTBYTES 99531.6
 0.173 s = 555 GB/s, faster than the box can move bytes), so that counter double-counts, probably per visit or per
 thread. It is the instrument the above conclusions lean on, so the counter gets fixed before it is used for any further
 claim.
+
+
+## WEIGHTBYTES was right about the bytes and wrong about the token (2026-12-02)
+
+The 4K run printed `WEIGHTBYTES 99531.6 MB per token (796.25 GB over 8 tokens)`, which is 555 GB/s if the token really
+took 0.173 s -- faster than the box can move bytes, so I called the counter broken. It is not. `tools/inkling_gen.c`
+sums `raw_bytes(type, n_in) x n_out x calls` over the WHOLE run and then divides by the number of *generated* tokens
+only. With a 3840-token prefill in front of 8 generated tokens, the prefill's calls are divided by 8, which is why the
+number looked impossible. The denominator is wrong, not the sum.
+
+Read correctly, the same number answers the prefill question that mattered:
+
+    total weight bytes over the run      796.25 GB
+    decode alone, 8 tokens x 8.49 GB      ~68 GB
+    prefill, 3840 tokens                 ~728 GB  ->  190 MB per prefill token
+
+So prefill is NOT re-streaming the model per token (that would be 8.49 GB/token, 45x more) -- the batched path already
+reuses each weight slab across about 45 tokens. And 190 MB in 69 ms is **2.75 GB/s**, i.e. prefill leaves roughly 20x of
+the memory system idle. Prefill is therefore not a batching problem and not a bandwidth problem; it is compute, latency
+or threading, and the O(n^2) attention at 3840 tokens is only ~2.4e11 flops, which is seconds at this machine's FMA rate,
+not 266 of them. The next instrument is the per-phase table on a prefill run, not another bandwidth argument.
+
+
+## Retraction: decode was never at the memory wall, and the GPU was never tried (2026-12-02)
+
+I wrote that CPU decode ran at 48.5-53.7 GB/s of an 83.2 GB/s peak, "where a memcpy-shaped loop lives", and that no big
+CPU win was left. That arithmetic divided the whole 8.49 GB model file by the 0.173 s token time -- an assumption that
+every weight in the file is read on every token. It is not. The engine's own byte counter, read with the right
+denominator (a short prompt, so prefill cannot pollute it):
+
+    ./gen_fast 8 371 151451 149879   ->   WEIGHTBYTES 1284.5 MB per token; at 4.93 tok/s that is 6.3 GB/s
+
+1.28 GB per token, not 8.49 GB: the MoE bucket path really does read only the experts that were selected (n_expert_used
+of n_expert). So decode sustains **6.3 GB/s against ~48 GB/s measured elsewhere in this engine** -- it is leaving ~7.6x
+of the memory system idle, and it is bound by per-visit latency and barriers, not by bytes. 72 visits per token at
+0.173 s is 2.4 ms a visit for ~0.37 ms of weight reads at the achieved rate.
+
+That also reframes the 4K comparison: q8 KV beating f32 by 10% (6.31 vs 5.72 tok/s) was read as proof of a bandwidth
+wall; it is better read as evidence that KV reads are a larger share of a latency-bound token than I assumed, which is
+still a reason to keep q8, but not the reason I gave.
+
+And the GPU: this box has an RTX 5050 Laptop, 8151 MiB, sm_120, driver 615.71.09, and nvcc 12.0 works (build
+-arch=compute_80, code=compute_80, driver JITs it). Measured by a copy kernel this session: **262 GB/s**, 5.4x the CPU's
+DRAM rate, against 1.28 GB of weights per token. The engine already carries 26 .cu sources -- cuda_kernels,
+wubu_cuda_iq2, gpu_moe_kernel, flash_attn_q4_0{,_opt,_prefill_opt}, kv_arena, wubu_gpu_weight_cache and the rest -- and a
+per-component offload lane behind IN2_GPU_{Q,NT,DENSE,MOE,EXPS,HEAD,GEMM,F16}. But src/wubu_gpu.c opens the CUDA library
+inside `#ifdef _WIN32` only, so on Linux the lane compiles to "no GPU" and returns 0. tools/check_cuda_env.sh compounds
+it: it is a WSL/CUDA-13.1 script and reports CUDA BROKEN on a native Mint box that just ran a 262 GB/s kernel.
+
+So the standing claim "the 8x gap to Strata is the GPU lane" was right for the wrong reason, and the work is concrete:
+wire the Linux load path (dlopen a libwubu_cuda.so instead of LoadLibraryA), build the .cu set at compute_80, and measure
+the same token with IN2_GPU_* on. Nothing about that is blocked by the platform; it was blocked by me never running it.

@@ -12,6 +12,7 @@
 
 #include "wubu_inkling2.h"
 #include "wubu_inkling2_kv.h"
+#include "wubu_inkling2_w16.h"
 
 void in2_rmsnorm_unweighted(const float *x, int n, float eps, float *out);
 void in2_rmsnorm(const float *x, const float *w, int n, float eps, float *out);
@@ -162,16 +163,21 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
      * skipped here and all three run after the k/v buffers exist. Any tensor that is not type 8 makes it decline and
      * the skipped work is redone the normal way, so the fallback is exact rather than approximate. */
     const int fuse3 = qkv_kernel && n_tok == 1 && getenv("IN2_QKV_FUSED") != NULL;
-    const float *Wq = qkv_kernel ? NULL : in2_tensor_borrow(ctx, &L->wq);   /* table-owned, never freed */
+    /* IN2_W16: stage wq as f16 instead of f32 -- half the bytes for a matrix decode streams eight times a token. The
+     * f32 borrow stays available and is the fallback when the tensor does not fit the f16 budget. */
+    const int w16on = getenv("IN2_W16") != NULL;
+    const unsigned short *Wq16 = (qkv_kernel || !w16on) ? NULL : in2_tensor_w16(ctx, &L->wq);
+    const float *Wq = (qkv_kernel || Wq16) ? NULL : in2_tensor_borrow(ctx, &L->wq);   /* table-owned, never freed */
     float *qcl = in2_tensor_to_f32(ctx, &L->q_clip, NULL);
     float *q = (float *)calloc((size_t)n_tok * qdim, sizeof(float));
-    if ((!qkv_kernel && !Wq) || !q) { free(qn); free(kn); free(vn); free(state); free(xq); free(xk); free(xv);
+    if ((!qkv_kernel && !Wq && !Wq16) || !q) { free(qn); free(kn); free(vn); free(state); free(xq); free(xk); free(xv);
                      free(qcl); free(q); return WUBU_INKLING2_ERR_IO; }
     const double _qt1 = qsplit ? in2_wall_now() : 0.0;
     for (int t = 0; t < n_tok; ++t) {
         float *qt = q + (size_t)t * qdim;
         if (fuse3) continue;   /* in2_matvec_nt3 below does wq, then clip+tau, in the same region as wk/wv */
         if (qkv_kernel) in2_matvec_nt(ctx, &L->wq, xq + (size_t)t * d, 1, d, qdim, qt);
+        else if (Wq16)  in2_matvec_w16(Wq16, xq + (size_t)t * d, d, qdim, qt);
         else            in2_matvec(Wq, xq + (size_t)t * d, d, qdim, qt);
         in2_l2_clip(qt, qcl, NH, HD, cfg->qk_clip);
         /* tau = 1 + alpha * log(max(1, (pos+1)/floor)); reads 1.0 for every position below the floor.
@@ -200,8 +206,10 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
      * matrix memcpy per full-layer visit (wk/wv are 9.4 MB each) and the copies were used once and freed. The
      * borrowed pointer is the dequant cache's own buffer - identical floats, no copy - and must NOT be freed, which is
      * why the free list at the end of this function no longer mentions them. */
-    const float *Wk = qkv_kernel ? NULL : in2_tensor_borrow(ctx, &L->wk);
-    const float *Wv = qkv_kernel ? NULL : in2_tensor_borrow(ctx, &L->wv);
+    const unsigned short *Wk16 = (qkv_kernel || !w16on) ? NULL : in2_tensor_w16(ctx, &L->wk);
+    const unsigned short *Wv16 = (qkv_kernel || !w16on) ? NULL : in2_tensor_w16(ctx, &L->wv);
+    const float *Wk = (qkv_kernel || Wk16) ? NULL : in2_tensor_borrow(ctx, &L->wk);
+    const float *Wv = (qkv_kernel || Wv16) ? NULL : in2_tensor_borrow(ctx, &L->wv);
     const float *kc = in2_tensor_borrow(ctx, &L->k_conv);
     const float *vc = in2_tensor_borrow(ctx, &L->v_conv);
     const float *kp = in2_tensor_borrow(ctx, &L->k_conv_proj);
@@ -213,7 +221,7 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
     float *k = (float *)calloc((size_t)n_tok * kdim, sizeof(float));
     float *v = (float *)calloc((size_t)n_tok * kdim, sizeof(float));
     int rc = WUBU_INKLING2_OK;
-    if ((!qkv_kernel && (!Wk || !Wv)) || !kc || !vc || !kp || !vp || !kraw || !vraw || !kt || !vt || !k || !v) rc = WUBU_INKLING2_ERR_IO;
+    if ((!qkv_kernel && ((!Wk && !Wk16) || (!Wv && !Wv16))) || !kc || !vc || !kp || !vp || !kraw || !vraw || !kt || !vt || !k || !v) rc = WUBU_INKLING2_ERR_IO;
     if (rc == WUBU_INKLING2_OK) {
         for (int t = 0; t < n_tok; ++t) {
             if (fuse3) break;   /* done below with wq in one region */
@@ -221,8 +229,10 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
                 in2_matvec_nt(ctx, &L->wk, xk + (size_t)t * d, 1, d, kdim, kraw + (size_t)t * kdim);
                 in2_matvec_nt(ctx, &L->wv, xv + (size_t)t * d, 1, d, kdim, vraw + (size_t)t * kdim);
             } else {
-                in2_matvec(Wk, xk + (size_t)t * d, d, kdim, kraw + (size_t)t * kdim);
-                in2_matvec(Wv, xv + (size_t)t * d, d, kdim, vraw + (size_t)t * kdim);
+                if (Wk16) in2_matvec_w16(Wk16, xk + (size_t)t * d, d, kdim, kraw + (size_t)t * kdim);
+                else      in2_matvec(Wk, xk + (size_t)t * d, d, kdim, kraw + (size_t)t * kdim);
+                if (Wv16) in2_matvec_w16(Wv16, xv + (size_t)t * d, d, kdim, vraw + (size_t)t * kdim);
+                else      in2_matvec(Wv, xv + (size_t)t * d, d, kdim, vraw + (size_t)t * kdim);
             }
         }
         if (fuse3) {

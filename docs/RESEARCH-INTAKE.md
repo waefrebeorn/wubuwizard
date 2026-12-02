@@ -185,3 +185,27 @@ Does not transfer as-is: the phrase encoder is learned, so it cannot be retrofit
 training-free relatives (token merging / span-averaged KV / H2O-style eviction) are the testable form, and the honest
 order is: fix what the leak and tiers bought first (measured, above), then measure span-averaged KV against the same 15/15
 gate before claiming anything. Recorded as a direction, not a plan.
+
+## 2026-12-02 - BasinKV: KV tiering as a benchmark, and what it does not say about this box
+
+Link: https://x.com/swarogan/status/2128128281228583139 ("VRAM is no longer a limitation for local AI"). Claims for a
+project called BasinKV, no weights changed, no retraining, llama.cpp/SGLang/vLLM front-ends: 256K context for
+Qwen3.6-35B-A3B on a 24 GB L4 at 67 tok/s where llama.cpp OOMs at 64K; A100 95 -> 141 tok/s at 256K; 128K on an A100
+54 -> 124; Gemma 4 E4B 128K 31 -> 61.
+
+What it is: the cache is tiered -- resident fragments on the card, the rest in RAM or NVMe, fetched as a step needs them.
+That is the same conclusion this engine reached from the memory side (f32 63 GB at 1M -> q8 16.7 -> TQ6 11.9, all in
+RAM, no OOM at either target), reached from the opposite direction: they started with a card that cannot hold the cache,
+we started with a cache that was leaking 270 MB of address space per token.
+
+Two differences keep this from being a lever HERE, and both are worth stating because the numbers are tempting:
+  * The tier they add is card -> RAM. This box has no card in the decode path; the cache already lives in RAM, so there
+    is no cheaper tier below it except NVMe, and the decode wall measured at 4K is DRAM bandwidth (48-54 GB/s of an
+    83.2 GB/s peak). Spilling to NVMe would make the wall worse, not better.
+  * "Only the fragments needed" works when attention is sparse or windowed. This model already exploits the one
+    structure it has (8 full visits + 64 sliding visits of 1024), which is why 1M costs 11.9 GB rather than 68. The eight
+    full visits still read every position on every token, so there is nothing to page out of that read.
+
+What it IS good for: a public yardstick for long-context decode per gigabyte of cache, and a reminder that the next real
+win on this engine is not a smaller cache but a cheaper per-token pass over it -- and, for any future GPU lane, the
+tiering design is already written down here.
