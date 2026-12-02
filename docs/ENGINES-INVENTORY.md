@@ -1640,3 +1640,28 @@ the obvious suspect for the other half).
 
 Twenty-plus commits today, nine withdrawn numbers, and the ledger is now written so that the next session starts from figures with named
 denominators rather than from conclusions with none.
+
+## The census "11x call inflation" is per-thread accounting, and the census does not cover the experts (2026-12-02)
+
+Two checks on the numbers added in the previous section, both of which fail:
+
+    calls ratio   14266 / 1257 = 11.35x
+    MACs  ratio   57.00 / 5.20 = 10.96x
+
+Calls and MACs inflate by the same factor, so this is not the engine splitting work into more, smaller calls -- it is **the census
+accumulating per thread**. `in2_cs_add2()` is reached inside parallel regions, so every worker adds its own call and its own MACs to one
+global record, and the 8-thread figures are thread-sums wearing the same units as the 1-thread figures. The "11x more calls" sentence in
+the section above is therefore wrong and is withdrawn; there is no evidence of call inflation at all.
+
+Then the second check, which is worse: the census total at 1 thread is **5.20 GMAC for a 17-token run**, and the expert path alone is a
+hard architectural floor of 8 experts x 2304 x 2304 x 24 layers = 1.02 GMAC per token, i.e. **17.3 GMAC for 17 tokens**. The census
+reports less than a third of the compute the model must perform. So the census under-covers the engine -- most plausibly it never sees the
+expert matvecs, which is the same coverage gap that made `PHASE` and `CS` disagree by a factor of 2.7 earlier in the day.
+
+**Consequences, stated plainly:** no figure derived from `CS TOTAL` is a statement about the engine's whole work, and none of them may be
+compared to the DRAM ceiling. The census is a per-shape *relative* table -- genuinely useful for "which shape is expensive" -- and it is
+not a total. The only totals that have ever closed against wall in this file are `PHASE` (moe + nt) and `FWDSPLIT`.
+
+Tenth withdrawal. The pattern across all ten is now unambiguous and worth the space it takes: **the arithmetic of an instrument is rarely
+wrong; what it covers, and in which units, almost always is.** Every one of today's errors was a coverage or unit mistake -- sub-stage
+timers, thread-sums, cache-resident benchmarks, fabricated denominators -- and not one was a broken clock.
