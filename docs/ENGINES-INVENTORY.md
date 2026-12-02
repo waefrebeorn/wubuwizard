@@ -2400,3 +2400,40 @@ So the thread's position is now sharper than it was this morning:
 
 The next edit is therefore exactly one thing: make `in2_moe_batch` call `wubu_matvec_iq2_s_q8k_dpbusd` with the q8_K blocks the engine has
 already produced for those tokens. Every other combination has now been measured and lost.
+
+## The expert slab is IQ2_XXS, not IQ2_S -- and the MoE has no token axis to tile (2026-12-02)
+
+Two corrections, both of which invalidate a week of assumptions about where the dpbusd kernel could land.
+
+**1. Type 16 is IQ2_XXS.** `include/gguf_reader.h:35` puts `GGML_TYPE_IQ2_S = 22`. Type 16 is IQ2_XXS, whose block is
+`d(2) + qs[64] = 66` bytes, and `gate_up` row bytes 594 = 9 blocks x 66 confirms it against a 2304-wide row. The ledger has been
+calling the expert gate_up "IQ2_S" for several sessions; it is not, and that is the type the dpbusd kernel was built for.
+IQ2_S (22) is the unsigned-grid-with-sign-bits format the `vpsignb` trick needs; IQ2_XXS stores signed int8 grid bytes directly,
+so `_mm256_dpbusd_epi32` cannot take it as the unsigned operand without a fresh abs/sign-mask pass. **The kernel is correct and
+has no expert target in this model.**
+
+**2. The tile axis for tokens does not exist.** `in2_rows_q8_nt()` -- the tiled multi-token version -- was already sitting in the
+tree with *no call sites*, so an expert bucket of `nb` tokens rebuilt every IQ2_XXS grid in f32 while the q8_K row kernel did
+the same rows ~3x faster per core. Wiring it took ten minutes and changed nothing:
+
+    default            : 1.376 / 1.385 / 1.390 s   IDS identical
+    ty16 nt>1 wired    : 1.384 / 1.390 / 1.394 s   IDS identical
+    FWDSPLIT default   : moe=0.598 s
+    FWDSPLIT wired     : moe=0.605 s
+
+A marker inside the nt>1 arm **never printed**, even at 96 tokens. The reason is in the code comment at `:5295-5305`: expert
+bucketing is off by default because it measures 0.60-0.66x. The router spreads 8 picks over 256 experts near-uniformly, so a
+32-token batch still lands ~1 token per expert -- there is no sharing to amortise, and the per-token path wins. Every prefill
+therefore reaches `in2_rows_q8` with `nt == 1`, which is why ROWSQ8 counts climb while `in2_rows_q8_nt` stays cold.
+
+Reverted; the tree is byte-identical to the pushed commit.
+
+**What this leaves.** The only reuse available in the expert path is over ROWS, not tokens: one activation vector is dotted
+against 2*DFF rows, so the activation's 9 q8_K blocks are re-decoded 2304 times per gate_up. A row-tiled kernel that decodes
+one activation block per block-index and streams the rows cannot reuse *weights* (each is touched once) but can reuse the
+activation decode and the dpbusd sign setup. That is a different kernel from the one bench-measured at 14 GMAC/s, and it is
+the only tiling shape the routing statistics permit.
+
+Bookkeeping from this thread worth keeping: `in2_rows_q8` reaches 12.1 GMAC/s single-threaded on ty16 (401 us for 2304x2304),
+against the engine's measured 3.6 GMAC/s per core for the MoE -- so the existing kernel is already ~3.4x the engine per core,
+and the gap is scheduling and call shape, not arithmetic.
