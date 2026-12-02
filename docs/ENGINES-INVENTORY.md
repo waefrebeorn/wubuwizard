@@ -1685,3 +1685,28 @@ argument.
 Still true and still stated: the census covers ~5 GMAC against the expert path's architectural floor of 17.3 GMAC, so it remains a
 per-shape relative table and not a total. The difference from before is that the gap is now a known coverage boundary with a cause
 (the expert matvecs are billed elsewhere), not a unit error that silently doubled or decupled every number it touched.
+
+## The master-only fix traded inflation for a coverage hole; the real shape of the census bug (2026-12-02)
+
+The guard fixed the units and broke the coverage, and the two live in different places:
+
+1. **`in2_matvec_quant_nt()` bypasses the census entirely for single-token work.** `:4726` reads
+   `if (nt <= 1 || n_out < 2 * nt) return in2_matvec_quant_impl(...)` -- the `_impl` call is not wrapped by `in2_cs_add2`, so every
+   expert matvec that takes the nt path with one token is invisible to the table. That is why the 1-thread total (5.20 GMAC) sat below
+   the expert path's floor of 17.3 GMAC: the path that does most of the arithmetic is the path that is not counted.
+2. **The master-only guard then removed the other half.** The MoE call sites (`:5382`, `:5512`, `:5547`, `:5590`) run inside OMP regions,
+   so with the guard in place their records are skipped as well. Net effect: the 8-thread table kept the dense shapes and lost the experts,
+   which is the opposite of what a coverage fix should do.
+
+So the census has never covered the MoE at either thread count, by two different mechanisms, and the earlier "11x inflation" and today's
+"5.20 GMAC" are both consequences of that single design flaw: **per-shape attribution and totals were the same data structure, and that
+structure is not thread-safe or complete.**
+
+The correct fix, recorded here rather than half-built: keep the master-only per-shape table for *relative* attribution (which shape is
+expensive), and add a separate lock-free total -- two `_Atomic long long` counters for calls and MACs, bumped at the top of
+`in2_matvec_quant` **and** `in2_matvec_quant_nt` before any dispatch, threading branch or early return. One atomic add, no linear scan,
+no `strncmp`, and a total that is true regardless of which path ran or how many threads ran it. Until those two counters exist, no figure
+from `CS` is a total and the DRAM-ceiling comparisons in this file have no denominator.
+
+That is the eleventh correction, and unlike the previous ten the fault is architectural rather than arithmetic: an instrument that mixes
+"where did the time go" with "how much work was done" will always eventually report one of them wrongly.
