@@ -920,3 +920,33 @@ a routing change in lane 3 -- not another kernel.
 
 Recorded because it is the third time this file has had to say it: **verify a GPU hook is on the live path before measuring it**
 (`IN2_REACH` costs one run). A hook on dead code reports perfect correctness and the speed of the thing it did not replace.
+
+## Design: how lane 3 becomes batched (the piece that closes the 46x prefill gap)
+
+Facts established by measurement, all in this file: lane 3 owns all traffic; its MoE block sits inside `for (int t = 0; t < nt_; ++t)`
+(`:5051`), so tokens go through one at a time; each token routes to **its own** eight experts; and the nt kernel that would amortise the
+weight read is written, bit-exact, and does 768 GFLOPS at nt=16 (0.221 ms per expert per layer).
+
+The change is expert-major iteration with a token list per expert:
+
+1. **Route first, for all tokens.** For each `t`, run the router into `idx[t][k]`, `w[t][k]`, `gsc[t][k]`, `dsc[t][k]`. The router is
+   a small matvec against the 483 MB gate tensor and is already per-token work; this only moves it before the expert loop.
+2. **Build the pairs.** For each slot `k` in 0..TOPK-1, `pairs[k]` = the list of `t` that selected that slot. A count per k, then a
+   filled array. This is the only new bookkeeping, and it is O(nt * TOPK).
+3. **Call the nt kernel per slot**, not per token: one call for `pairs[k]`'s tokens with `nt = count[k]`, gathering their activations into
+   a contiguous `count[k] x d` buffer first (the existing `Xe` gather does exactly this for the lane-1 shape). One quantisation of that
+   gathered buffer per (layer, slot) -- the per-layer cache written today already makes that cheap and correct.
+4. **Scatter back**: `out[t] += w * act(down(gate_up))` per token in the pair list, which is the existing accumulate loop with the pair
+   list instead of a contiguous `k`.
+
+Why this preserves the oracle: the arithmetic per (token, expert) is untouched -- the nt kernel was measured at `max|d| 0.000e+00`
+against the single-token path at every nt. The only thing that changes is the order in which independent results are computed, and the
+accumulate stays in the same order per token.
+
+Expected effect, from numbers already measured: the expert weight read is currently paid once per (token, expert); here it is paid once
+per (expert, layer) for all tokens that chose that expert. At B=16 with 8 slots, average `count[k]` is ~16, so the weight bytes fall by
+roughly that factor -- which is the difference between 14.8 t/s and the reference's 684, and the reason our own batch ceiling measured
+1.54x instead of 16x (there is no batching to amortise).
+
+Not started. This is the next piece of work and it is a routing change in one function, using a kernel and a quantisation path that are
+both already measured.
