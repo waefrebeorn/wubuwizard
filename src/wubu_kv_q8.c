@@ -115,4 +115,20 @@ void kvq8_dequantize_row(const unsigned char *in, float *x, int n)
     kvq8_dequantize_row_ref(in, x, n);
 }
 
+/* Decode only [off, off+len) of a row, off and len multiples of KVQ8_BLOCK. The attention call sites use one head's
+ * slice (128 of 1024 floats) of each key row, and decoding the other 896 elements was 87.5% of q8's attention penalty
+ * (f_attn 3.28 s against f32's 1.51 s at a 1088-token context). Same arithmetic per block as the full-row form, so the
+ * values are identical bit for bit -- tools/kvq8_codec_probe.c checks the full row, and the range form shares the body. */
+void kvq8_dequantize_range(const unsigned char *row, float *x, int off, int len)
+{
+    if (off < 0 || len <= 0 || (off % KVQ8_BLOCK) || (len % KVQ8_BLOCK)) return;
+    const unsigned char *in = row + (size_t)(off / KVQ8_BLOCK) * KVQ8_BYTES;
+#ifdef KVQ8_X86
+    static int avx2 = -1;
+    if (avx2 < 0) avx2 = __builtin_cpu_supports("avx2") ? 1 : 0;
+    if (avx2) { kvq8_dequantize_row_avx2(in, x, len); return; }
+#endif
+    kvq8_dequantize_row_ref(in, x, len);
+}
+
 size_t kvq8_row_bytes(int n) { return (size_t) (n / KVQ8_BLOCK) * KVQ8_BYTES; }

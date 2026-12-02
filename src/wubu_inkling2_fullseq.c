@@ -373,7 +373,7 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
                     for (int j = jlo; j <= gp; ++j) {      /* causal, global positions */
                         const int dist = gp - j;
                         const float *kbp;
-                        if (kv) { kbp = in2_kv_k(kv, vvis, j); if (!kbp) continue; kbp += kvh * HD; }
+                        if (kv) { kbp = in2_kv_k_head(kv, vvis, j, kvh * HD, HD); if (!kbp) continue; }
                         else    { kbp = k + (size_t)(j - kv_pos0) * kdim + kvh * HD; }
                         double acc = 0.0;
                         for (int e = 0; e < HD; ++e) acc += (double)q[(size_t)t * qdim + hh * HD + e] * (double)kbp[e];
@@ -391,7 +391,7 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
                     float *o = attn_out + (size_t)t * qdim + hh * HD;
                     for (int j = 0; j < n_key; ++j) {
                         const float *vbp;
-                        if (kv) { vbp = in2_kv_v(kv, vvis, j); if (!vbp) continue; vbp += kvh * HD; }
+                        if (kv) { vbp = in2_kv_v_head(kv, vvis, j, kvh * HD, HD); if (!vbp) continue; }
                         else    { vbp = v + (size_t)(j - kv_pos0) * kdim + kvh * HD; }
                         for (int e = 0; e < HD; ++e) o[e] += alpha_t[j] * vbp[e];
                     }

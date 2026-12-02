@@ -84,6 +84,11 @@ float *in2_kv_k(in2_kv_t *kv, int visit, int pos);
 void  in2_kv_store_post_k(in2_kv_t *kv, int visit, int pos, const float *row);
 void  in2_kv_store_post_v(in2_kv_t *kv, int visit, int pos, const float *row);
 float *in2_kv_v(in2_kv_t *kv, int visit, int pos);
+/* Head slices: the attention call sites use one HD-float head of a row (`+ kvh * HD`). These decode only that slice
+ * (off/len may be unaligned for f16/f32; q8 needs off and len to be multiples of 32) and return a pointer to its FIRST
+ * element -- a real row pointer on f32, the per-thread scratch otherwise, valid until this thread's next call. */
+const float *in2_kv_k_head(in2_kv_t *kv, int visit, int pos, int off, int len);
+const float *in2_kv_v_head(in2_kv_t *kv, int visit, int pos, int off, int len);
 int   in2_kv_resident(const in2_kv_t *kv, int pos);
 void  in2_kv_store_raw(in2_kv_t *kv, int visit, const float *krow, const float *vrow);
 const float *in2_kv_hist_k(const in2_kv_t *kv, int visit, int back);

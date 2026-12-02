@@ -4447,9 +4447,8 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
                     const float *qa = q + (size_t)t * qdim + hh * HD;
                     const float *kb;
                     if (g_kv) {
-                        kb = in2_kv_k(g_kv, vvis, j);
+                        kb = in2_kv_k_head(g_kv, vvis, j, kvh * HD, HD);
                         if (!kb) continue;
-                        kb += kvh * HD;
                     } else {
                         kb = k + (size_t)(j - pos0) * kdim + kvh * HD;
                     }
@@ -4477,9 +4476,8 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
                     const float a = alpha[j];
                     const float *vb;
                     if (g_kv) {
-                        vb = in2_kv_v(g_kv, vvis, j0 + j);
+                        vb = in2_kv_v_head(g_kv, vvis, j0 + j, kvh * HD, HD);
                         if (!vb) continue;
-                        vb += kvh * HD;
                     } else {
                         vb = v + (size_t)(j0 + j - pos0) * kdim + kvh * HD;
                     }

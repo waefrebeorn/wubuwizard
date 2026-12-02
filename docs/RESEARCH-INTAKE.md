@@ -91,3 +91,28 @@ the tiers above now allow.
 
 The V4.1 Flash post is a different model (and a 5090 with 70 GiB), so treat its 27-45 tok/s as context, not a target:
 the like-for-like row is the 5070 / Inkling 2 Mini / 4K one.
+
+## 2026-12-02 — TALA (Token-Anchored Latent Attention): the KV-per-loop bottleneck, named
+
+Link: https://x.com/nft_chen/status/2128047559910605227 (Shanghai AI Lab + SJTU, circulated 2026-12-02). Names GLM-5.4
+and **Inkling 2 Mini** explicitly, because looped transformers make parameter sharing free and depth arbitrary while the
+KV cache explodes linearly in the number of loops.
+
+Claims: early-loop KV is largely reusable by later loops and middle-loop state is still useful, so split it into a
+globally shared Base plus a low-dimensional per-layer, per-loop Stage; the counterintuitive part is that the WIDER the
+Base sharing the better, with the Base built straight from token embeddings that have had no context modelling. Reported:
+~12x KV compression against a plain looped transformer, 28.4% fewer training FLOPs, lower loss, 1.92x compute
+efficiency at matched NLL, 92 IsoFLOPs runs with no crossing, and 36x-compressed TALA beating 6x-compressed LT-MLA.
+Also helps ordinary (non-looped) transformers against GQA/MLA/CLA/CLLA/YOCO-SWA.
+
+Why this is the most directly actionable paper of the batch here: **this engine's KV is per visit**, i.e. 72 full KV
+sets at n_loops=3, and that is precisely the number that decides the 1M-context figure in the bandwidth ledger
+(66,048 MB f32). It also explains WHY `IN2_KV_Q8=1` and the f16 tier were worth doing -- they buy 4x and 2x on a quantity
+that a shared KV would buy up to 72x on, but only if the loops' keys really are interchangeable.
+
+TALA is a training-time architecture and cannot be retrofitted into an existing GGUF, so what is testable here is the
+claim underneath it: added `IN2_KV_XVISIT=1`, which redirects every store and every read to visit 0 and then runs the
+same 15/15 oracle. Pass -> the cache is provably shareable on that prompt and physically storing one copy is a memory
+win with no fidelity argument left. Fail -> the residual is exactly what a per-layer Stage has to absorb, and the logits
+say how much. Result recorded in the ledger; LoopCache's stronger form (shared across loops except a few loop-sensitive
+shallow layers) is the next refinement if the flat share does not hold.

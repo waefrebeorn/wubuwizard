@@ -286,8 +286,26 @@ void in2_kv_free(in2_kv_t *kv)
     memset(kv, 0, sizeof *kv);
 }
 
+/* IN2_KV_XVISIT: serve EVERY visit's keys and values from visit 0.
+ *
+ * TALA (arXiv, Shanghai AI Lab + SJTU, 2026-12) and LoopCache both report that early-loop KV is largely reusable by the
+ * later loops, because a looped transformer's later passes re-encode the same token positions with the same weights'
+ * attention head -- TALA compresses ~12x by sharing one Base and keeping only a low-rank per-loop Stage. This engine
+ * stores one full KV per visit (72 of them at n_loops=3), which is the "KV per loop" cost that dominates the 1M-context
+ * figure in the ledger. This switch is the cheapest possible test of the claim on THIS model: redirect every store and
+ * every read to visit 0, then run the 15/15 oracle. If the gate still passes, the KV is provably shareable on that
+ * prompt and physically storing one copy is a memory win with no fidelity argument left; if it fails, the drift is the
+ * thing a per-layer Stage has to absorb, and the logits say how much. */
+static int in2_kv_xvisit(int visit)
+{
+    static int on = -1;
+    if (on < 0) on = getenv("IN2_KV_XVISIT") != NULL;
+    return on ? 0 : visit;
+}
+
 float *in2_kv_k(in2_kv_t *kv, int visit, int pos)
 {
+    visit = in2_kv_xvisit(visit);
     if (!kv || (!kv->k && !kv->q8 && !kv->f16) || visit < 0 || visit >= kv->n_visit || pos < 0 || pos >= kv->n_pos_max) return NULL;
     const size_t el = in2_kv_off(kv, visit) + (size_t)in2_kv_row_slot(kv, visit, pos);
     if (kv->kpostag && el < kv->n_row_total) {
@@ -341,6 +359,7 @@ float *in2_kv_k(in2_kv_t *kv, int visit, int pos)
 
 float *in2_kv_v(in2_kv_t *kv, int visit, int pos)
 {
+    visit = in2_kv_xvisit(visit);
     if (!kv || (!kv->v && !kv->q8 && !kv->f16) || visit < 0 || visit >= kv->n_visit || pos < 0 || pos >= kv->n_pos_max) return NULL;
     const size_t el = in2_kv_off(kv, visit) + (size_t)in2_kv_row_slot(kv, visit, pos);
     if (kv->vpostag && el < kv->n_row_total) {
@@ -385,6 +404,59 @@ float *in2_kv_v(in2_kv_t *kv, int visit, int pos)
     return row;
 }
 
+/* ---- head slices ---------------------------------------------------------------------------------------------
+ * Attention consumes ONE 128-float head of each key row (`+ kvh * HD` at every call site), and the accessors above
+ * decoded all 1024 floats for it. Measured at a 1088-token context, one decode token: f_attn 1.51 s on f32 against
+ * 3.28 s on q8 even after the dequantiser was vectorised, and 7/8 of that decode is elements nobody reads. These return
+ * a pointer to the FIRST element of the slice: a real row pointer on f32, the per-thread scratch otherwise (same
+ * contract: valid until this thread's next call). TurboQuant is the exception -- its transform is global to the row, so
+ * it decodes the whole row and returns row + off. */
+static const float *in2_kv_head_common(in2_kv_t *kv, int visit, int pos, int off, int len, int which)
+{
+    visit = in2_kv_xvisit(visit);
+    if (!kv || (!kv->k && !kv->q8 && !kv->f16) || visit < 0 || visit >= kv->n_visit ||
+        pos < 0 || pos >= kv->n_pos_max || off < 0 || len <= 0 || off + len > kv->dim) return NULL;
+    const size_t el = in2_kv_off(kv, visit) + (size_t)in2_kv_row_slot(kv, visit, pos);
+    const int *tag = which ? kv->vpostag : kv->kpostag;
+    if (tag && el < kv->n_row_total) {
+        const int tg = tag[el];
+        static int strict = -1;
+        if (strict < 0) strict = getenv("IN2_KV_STRICT_TAG") != NULL;
+        if (strict) { if (tg != pos + 1) return NULL; }
+        else if (tg == -1 || (tg != 0 && tg != pos + 1)) return NULL;
+    }
+    if (which ? (kv->vmir && kv->vitag && kv->vitag[pos] == visit)
+              : (kv->kmir && kv->kitag && kv->kitag[pos] == visit)) {
+        const float *m = which ? kv->vmir : kv->kmir;
+        return m + (size_t) pos * (size_t) kv->dim + off;
+    }
+    if (!kv->tq && !kv->q8 && !kv->f16) {
+        const float *base = which ? kv->v : kv->k;
+        return base + el * (size_t) kv->dim + off;
+    }
+    float *row = in2_kv_rowbuf(which ? &in2_tls_vrow : &in2_tls_krow, kv->dim);
+    if (!row) return NULL;
+    if (kv->tq) {
+        const unsigned char *code = (which ? kv->vq : kv->kq) + el * kv->rowq;
+        wubu_tqvec_decode(kv->tq, code, row);
+        const float sc = (which ? kv->vn : kv->kn) ? (which ? kv->vn : kv->kn)[el] : 1.0f;
+        for (int i = 0; i < kv->dim; ++i) row[i] *= sc;
+        return row + off;
+    }
+    if (kv->q8) {
+        kvq8_dequantize_range((which ? kv->vq : kv->kq) + el * kv->rowq, row, off, len);
+        return row;
+    }
+    in2_kv_half_dec(row, (which ? kv->v16 : kv->k16) + el * (size_t)kv->dim + off, len);
+    return row;
+}
+
+const float *in2_kv_k_head(in2_kv_t *kv, int visit, int pos, int off, int len)
+{ return in2_kv_head_common(kv, visit, pos, off, len, 0); }
+
+const float *in2_kv_v_head(in2_kv_t *kv, int visit, int pos, int off, int len)
+{ return in2_kv_head_common(kv, visit, pos, off, len, 1); }
+
 /* f16 fidelity probe: rounds a row through _Float16 on the way into the f32 buffer -- no memory saved, so it isolates the
  * ROUNDING from the storage. IN2_KV_F16 (the real half-precision tier) reproduces this control bit for bit, and both flip
  * the gate at its position-3 coin flip (f32 margin 6.7e-3, f16 5.9e-3). The earlier claim that this control keeps 15/15 was
@@ -397,6 +469,7 @@ static void in2_f16_round_row(float *dst, const float *src, int dim)
 
 void in2_kv_store_post_k(in2_kv_t *kv, int visit, int pos, const float *row)
 {
+    visit = in2_kv_xvisit(visit);
     if (!kv || (!kv->k && !kv->q8 && !kv->f16) || !row || visit < 0 || visit >= kv->n_visit || pos < 0 || pos >= kv->n_pos_max) return;
     const size_t el = in2_kv_off(kv, visit) + (size_t)in2_kv_row_slot(kv, visit, pos);
     if (kv->kpostag && el < kv->n_row_total) kv->kpostag[el] = pos + 1;
@@ -438,6 +511,7 @@ void in2_kv_store_post_k(in2_kv_t *kv, int visit, int pos, const float *row)
 
 void in2_kv_store_post_v(in2_kv_t *kv, int visit, int pos, const float *row)
 {
+    visit = in2_kv_xvisit(visit);
     if (!kv || (!kv->v && !kv->q8 && !kv->f16) || !row || visit < 0 || visit >= kv->n_visit || pos < 0 || pos >= kv->n_pos_max) return;
     const size_t el = in2_kv_off(kv, visit) + (size_t)in2_kv_row_slot(kv, visit, pos);
     if (kv->vpostag && el < kv->n_row_total) kv->vpostag[el] = pos + 1;

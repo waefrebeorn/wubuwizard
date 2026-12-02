@@ -2179,3 +2179,49 @@ table earlier in this file: k=1 -> 0.98x, k=2 -> 0.82x, k=4 -> 0.63x. **Pass-1 d
 here**, because verification is not bandwidth-free on this engine (unpack-bound, 10.5 GB/s against a 64 GB/s wall). A
 near-free drafter (n-gram / prompt lookup) makes the same formula read 1.20x at k=1, which is where a drafter should
 come from if this is pursued. Full reasoning and the paper cluster: `docs/RESEARCH-INTAKE.md`.
+
+
+## The head slice was the whole q8 penalty: q8 attention now costs what f32 costs (2026-12-02)
+
+`in2_kv_k`/`in2_kv_v` decode a whole row, and every attention call site then reads ONE 128-float head of it
+(`kb += kvh * HD`). Added `in2_kv_k_head`/`in2_kv_v_head(kv, visit, pos, off, len)` (plus `kvq8_dequantize_range`), and
+switched the four hot call sites (`fwd.c:4450/4480`, `fullseq.c:376/394`). Same arithmetic per block, so it is
+bit-exact: f16 reproduces its documented coin-flip divergence token for token, f32 and q8 stay 15/15.
+
+Two interleaved reps each, 1088-token prefill, one decode token, `IN2_PERF=1`:
+
+    arm   f_attn            WALL
+    f32   1.519 / 1.520 s   72.68 / 72.40 s
+    q8    1.522 / 1.523 s   72.99 / 72.31 s
+    f16   1.484 / 1.479 s   72.99 / 71.64 s
+
+q8's attention went 3.723 s (scalar dequant) -> 3.282 s (AVX2 dequant) -> **1.522 s (head slice)**, i.e. from +145% to
++0.2% against f32, and the 17.6% prefill penalty went with it. The split of the win is the lesson: vectorising the
+conversion bought 12%, and not decoding the other 896 floats bought the other 88% -- the tier was never slow because
+int8 is slow, it was slow because it decoded 8x more elements than the caller reads. f16 is now the FASTEST arm in both
+phases (half the bytes) while occupying half the KV, and it still fails the gate on the 6.7e-3 coin flip, so it stays
+opt-in: a tier that is faster and smaller is still not a tier that is right.
+
+## Sharing one KV across all visits does NOT hold on this model (IN2_KV_XVISIT, 2026-12-02)
+
+TALA (Shanghai AI Lab + SJTU, 2026-12) reports ~12x KV compression for looped transformers by sharing an early-loop Base
+across later loops, and LoopCache reports the same effect with a few loop-sensitive shallow layers kept independent.
+This engine stores one full KV per visit -- 72 of them -- so if the loops' keys were interchangeable, that is the
+largest memory lever in the tree (up to 72x, against q8's 4x).
+
+Tested directly: `IN2_KV_XVISIT=1` redirects every store and every read to visit 0 (`in2_kv_xvisit`), then the same
+15/15 oracle runs.
+
+    GATE FAIL(1): IDS: 371 151451 149879 220 1377 68014 371 220 1377 1377 1377 1377 16 11 87
+
+Four tokens match and then the answer is gone, which is what "the visits carry distinct weights" predicts: unlike the
+papers' looped models, Inkling-2's 72 visits are not re-applications of one block, so their K/V are genuinely
+per-visit and a flat share cannot be rescued by precision. The premise does not transfer, and the honest consequence is
+that **the memory lever here is precision (q8 4x, now free in time) and the per-visit capacity rule, not sharing**.
+LoopCache's stronger form -- share except the loop-sensitive shallow layers -- remains worth a per-layer delta map, but
+this result says the map would have to be mostly independent to be useful.
+
+Found while chasing a 4K-context number: a 3840-token prefill is killed by the cgroup OOM killer at
+`total-vm:824382804kB` (anon 2.58 GB, file-rss 5.0 GB), where a 1088-token prefill peaks at 20.4 GB of address space
+against a 580 MB cache. Something reserves address space super-linearly in token count; `tools/vmscan.sh` measures the
+curve, and until it is fixed this engine has no honest 4K number to compare against a reference engine's 46.3 tok/s.
