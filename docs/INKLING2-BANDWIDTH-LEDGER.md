@@ -2404,3 +2404,25 @@ A hot-expert cache only pays on the pins: the hit path skips the copy entirely a
 figure is 4.5x the CPU's copy rate), while the 14% miss path pays the 0.2 ms. Pinning 32-of-128 per layer for 24 layers
 is ~2.1 GB and fits. That is the exact condition the next change has to meet -- pin, do not stream -- and the probe that
 will judge it is already here.
+
+### The pin probe: 152 G weights/s against 42.7 for the CPU, so the expert cache has a real target
+
+tools/gpu_pin_wall.c, real shape (K=2304, n_out=2304), q8_0 slab of 5.38 MB, one ident, 300 calls after warm-up:
+
+    cold call (JIT + upload)   231.5 ms      (this is PTX JIT for sm_120, not the copy)
+    pinned                     0.035 ms/call  =  152.25 G weights/s   (39.3 GB/s)
+    CPU, 8 threads (measured)  -------------      42.7 G weights/s
+    => 3.6x on the hit path
+
+Two probe bugs had to be fixed before that number meant anything, and both are the same class of lie the ledger keeps
+catching: the type-dispatch entry takes the activation ALREADY QUANTISED in the tensor's own block format (the engine
+passes ablk*nab bytes per token), and handing it floats returned NaN with rc=0 -- success reported, nothing measured.
+Same for the IQ2_XXS grid tables: without the upload the kernel returns zeros/NaN and still says 0.
+
+So the arithmetic now closes:
+    stream an expert  28.5 G w/s  -> loses to the CPU, no cache can fix that
+    pin an expert    152.3 G w/s  -> 3.6x the CPU
+    hot set 32/128 x 24 layers ~ 1.4 GB (experts are IQ1_S/IQ2-XS/IQ3_XXS at ~1.8 MB each, DFF is 1152 not 2304)
+That fits an 8 GB card 5 times over. The remaining work is not in doubt about the payoff, only in size: device kernels
+exist for types 16 and 22, and the model's experts are types 19 (IQ1_S, 6 tensors), 42 (Q2_K down, 17), 40 (IQ3_XXS, 7),
+16 (7), 17 (IQ2_XS, 6), 22 (IQ2_S, 5). Four of those six need a kernel before the cache can hold a whole layer.
