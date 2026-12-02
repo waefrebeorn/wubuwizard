@@ -624,7 +624,20 @@ extern "C" int wubu_cuda_resident_iq2_group_q8k_fused(int n, const long long *id
     if (cudaGetLastError() != cudaSuccess) return -9;
     if (stage_on) cudaEventRecord(e2, t_stream);
     if (cudaMemcpyAsync(g_yp, q_dy, tot * sizeof(float), cudaMemcpyDeviceToHost, t_stream) != cudaSuccess) return -10;
-    if (cudaStreamSynchronize(t_stream) != cudaSuccess) return -10;
+    /* Sync strategy matters at 24 calls a token: the driver's blocking wait costs ~0.3 ms of wake-up latency per call, which
+     * is 7 ms/token -- exactly the gap between the entry's own 0.167 ms/layer and the 0.6 ms the engine observes. Spinning on
+     * an event keeps the wait in userspace and returns as soon as the copy lands. Outer fallback keeps the old path. */
+    static int spin_sync = -1;
+    if (spin_sync < 0) spin_sync = getenv("IN2_SPIN_SYNC") ? 1 : 0;
+    if (spin_sync) {
+        static cudaEvent_t ev = NULL;
+        if (!ev && cudaEventCreateWithFlags(&ev, cudaEventDisableTiming) != cudaSuccess) { ev = NULL; spin_sync = 0; }
+        if (ev) {
+            if (cudaEventRecord(ev, t_stream) != cudaSuccess) return -10;
+            while (cudaEventQuery(ev) == cudaErrorNotReady) { }
+            (void) cudaGetLastError();
+        } else if (cudaStreamSynchronize(t_stream) != cudaSuccess) return -10;
+    } else if (cudaStreamSynchronize(t_stream) != cudaSuccess) return -10;
     if (stage_on) {
         float h2d = 0, kern = 0, rest = 0; cudaEvent_t e3; cudaEventCreate(&e3);
         cudaEventSynchronize(e2); cudaEventRecord(e3, t_stream); cudaEventSynchronize(e3);

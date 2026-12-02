@@ -794,3 +794,31 @@ That closes the investigation with a definite answer:
 Every hypothesis about the card itself is now closed by measurement: bandwidth (62 GB/s), occupancy (not profiled -- sm_120
 unsupported -- but the kernel hits its standalone number in-engine), staging (0.019 ms/layer), launch count (fused, +5.6 %), table
 storage (`__device__`, +20 %). The one variable left is WHEN the call runs, not WHAT it costs.
+
+## Spin sync: measured, and it makes things WORSE. The MoE chain has no overlap window (2026-12-02)
+
+Tested the obvious next idea -- replace the driver's blocking `cudaStreamSynchronize` with an event spin (the sync's wake-up latency was
+the suspected 7 ms/token). Both the per-call reading and the end-to-end result say no:
+
+    GRPTOK, driver sync   15.9 / 17.1 / 13.7 ms/token
+    GRPTOK, spin sync     10.2 / 16.5 / 12.2 ms/token     (looks better, noisy)
+
+    96 tokens, two interleaved runs each:
+    default                                9.25 / 9.30 tok/s
+    group+q8K+fused+spin                   7.63 / 7.84 tok/s     <- WORSE than without spin (8.82)
+
+Spinning wins the wait and loses the core it spins on: the master thread burns a CPU the eight OpenMP workers need, and the whole
+layer slows down by more than the sync saved. **Keeper: spin stays off** (env-gated, default off, documented as a regression).
+
+And that closes the last cheap idea, because the real constraint is structural and now visible:
+
+    layer MoE chain:  x -> gate_up -> act -> down -> accumulate -> next layer
+
+The card finishes gate_up in 4 ms/token -- 5x faster than the host's wall -- but there is **nothing on the CPU to do while it runs**,
+because `act` and `down` both need exactly the output that is in flight. Overlap therefore requires pipelining across layers (compute
+layer L's expert GEMV while L-1 finishes its attention), which is a restructure of the token loop, not a flag.
+
+**Where the value actually is**, by the numbers already measured: generation is within 5 % of the CPU (9.29 vs 8.82), while prefill
+is **46x behind the reference engine** (14.8 vs 684 t/s). Prefill is a batched GEMM -- the shape the card is good at and the shape
+`iq2_q8k_fused` can be extended to with an `nt` dimension exactly as the q8_0 path already does (measured: nt16 = 1.57x over nt1,
+163 GFLOPS). Chasing the last 5 % of decode when 46x sits in prefill would be optimising the wrong axis.
