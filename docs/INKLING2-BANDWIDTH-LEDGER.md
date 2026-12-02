@@ -2454,3 +2454,22 @@ Two things found on the way that matter more than the GPU result:
     cudaMalloc storm. Now 4096 (~3.2 GB of IQ1_S, which the 8 GB card holds).
   * OMP_NUM_THREADS=8 vs the 16-core default is worth 39%: CPU decode 9.4 tok/s at 8 threads against 6.76 at 16. Every
     A/B in this ledger that was run at the default was run in the worse configuration, mine included.
+
+### Correction: the engine already caps at 8 threads, and I kept setting OMP=16
+
+src/wubu_inkling2_fwd.c:243 caps the pool at 8 when OMP_NUM_THREADS is unset. Most A/B runs in this ledger were launched
+with OMP_NUM_THREADS=16 explicitly, i.e. in a configuration 15-30% worse than the engine's own default, and the numbers
+were reported as if they were the default. 16 decode tokens, steady state, two reps each:
+
+    OMP=6   7.31 / 7.33 tok/s
+    OMP=8   9.20 / 9.79        <- matches the built-in cap, and is the best measured
+    OMP=12  8.65 / 8.73
+    OMP=16  8.33 / 8.48        <- what most of this session's A/Bs used
+    OMP=24  8.58 / 8.68
+    engine default (no env)  8.43 / 8.68   CPU    7.65 / 7.76   with IN2_GPU_EXPS
+
+So decode is ~8.5-9.5 tok/s, not the 6.76 repeated earlier, and the GPU IQ1_S lane is ~10% behind the CPU at the default
+as well as at 8 -- the per-expert H2D/kernel/D2H/sync round trip is the cost, not the kernel. The 2.85x per-call win is
+real (121.86 vs 42.7 G weights/s) and unreachable until several experts share one launch, which is what
+wubu_cuda_moe_batch_res(type, idents[], h_w[], n_exp, ...) already does for types 16 and 22 -- extending it to 19 is the
+next change, and it must be judged at the default thread count, not at 16.
