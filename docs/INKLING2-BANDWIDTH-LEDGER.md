@@ -7887,3 +7887,36 @@ the same effect in miniature.
 The target is therefore the call count: 168 -> 56 a token by stacking the three simultaneous role passes, which is what
 IN2_ROLEORD proved is possible (same dense-call stamp for all three, so no ordering constraint). Expected ~2.5x on 33.5 ms:
 about 20 ms of a 125 ms token, and this time the mechanism is measured rather than inferred.
+
+#### The bill, by shape: 168 calls, 586 MB, 17.0 ms -- and the K-quant shapes run at 6 GB/s beside Q8_0's 70
+
+`IN2_NTLOG` now times each projection. One token, OMP_NUM_THREADS=8, summed by (n_in, n_out, ty):
+
+    2304x3072 ty14 (Q6_K)   21 calls   116.3 MB   2.8 ms   41.5 GB/s
+    3072x2304 ty13 (Q5_K)    3 calls    13.9 MB   2.2 ms    6.2 GB/s   <-- 10x off
+    2304x3072 ty8  (Q8_0)   21 calls   150.6 MB   2.2 ms   68.2 GB/s
+    3072x2304 ty8           21 calls   150.6 MB   2.0 ms   73.6 GB/s
+    2304x384  ty8           18 calls    16.1 MB   1.7 ms    9.5 GB/s   <-- small, overhead
+    2304x1024 ty8           42 calls   100.4 MB   1.7 ms   59.5 GB/s
+    2304x1024 ty13           6 calls     9.3 MB   1.6 ms    6.0 GB/s   <-- 10x off
+    2304x3072 ty12 (Q4_K)    6 calls    22.8 MB   1.4 ms   16.7 GB/s
+    2304x384  ty12           3 calls     1.4 MB   0.6 ms    2.3 GB/s   <-- worst
+    2304x384  ty14           3 calls     2.1 MB   0.4 ms    4.8 GB/s
+    2304x24   ty30 (BF16)   24 calls     2.5 MB   0.3 ms    8.2 GB/s
+    TOTAL 168 calls  586 MB  17.0 ms  34.5 GB/s
+
+Two separate faults, and neither is arithmetic:
+ - **The K-quant decode path is roughly ten times slower per byte than the Q8_0 path.** Q8_0 sustains 59-74 GB/s on exactly
+   the shapes where Q5_K and Q4_K sustain 6.0-6.2; nine Q5_K calls move 23 MB and cost 3.8 ms, which is more time than the
+   150 MB of Q8_0 in 2.2 ms. Different kernels, same machine, same threads: this is not a bandwidth wall, it is one code
+   path being ten times worse than another in the same file.
+ - **Small shapes pay a fixed cost that dwarfs their bytes**: 2304x384 at 9.5 GB/s and 2304x24 at 8.2 GB/s, ~94 us a call for
+   0.9 MB. That is the parallel-region entry, and it is where the earlier clone3 profile went.
+
+And a correction to the previous entry's headline: the whole dense matvec is 17.0 ms, not 33.5 -- the other ~16 ms is norm,
+quantise and mix work that these counters never covered. So the ceiling on fixing everything inside these 168 calls is about
+7-10 ms a token, not 20. The 3-to-1 batching idea keeps its 2.56x as a measured property of the kernel, but it does not
+apply to these calls: the 3x and 9x read counts come from 28 shared tensors serving 168 calls at DIFFERENT layers, so those
+activations are sequential, not simultaneous. That idea is dead for the dense path and alive only for the MoE roles.
+
+Next: fix the Q5_K/Q4_K path to the Q8_0 path's standard (3.8 ms -> ~0.4 ms), then the small-shape fixed cost.
