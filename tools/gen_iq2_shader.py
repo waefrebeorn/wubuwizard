@@ -14,7 +14,9 @@ import re
 
 ROOT = pathlib.Path(__file__).resolve().parent.parent
 SRC = ROOT / "src" / "dequant_iq2_xxs.c"
+SRC_XS = ROOT / "src" / "gguf_reader.c"      # the IQ2_XS grid lives with the row dequantiser that uses it
 OUT = ROOT / "shaders" / "iq2_gemm.comp"
+OUT_XS = ROOT / "shaders" / "iq2xs_gemm.comp"
 
 
 def tables():
@@ -33,6 +35,25 @@ def tables():
         raise SystemExit("iq2xxs_grid has %d entries, expected 256" % len(grid))
     if any(v > 255 for v in signs):
         raise SystemExit("sign table has a value above 255")
+    return grid, signs
+
+
+def tables_xs():
+    """IQ2_XS: 512 grid entries of 8 int8 magnitudes, plus the same 128 sign codes."""
+    text = SRC_XS.read_text()
+    m = re.search(r"iq2xs_grid\[512\]\s*=\s*\{\s*#include\s+\"([^\"]+)\"", text)
+    if not m:
+        raise SystemExit("iq2xs_grid not found in " + str(SRC_XS))
+    inc = ROOT / "src" / m.group(1)
+    if not inc.exists():
+        raise SystemExit("grid include %s missing" % inc)
+    grid = [int(x, 16) for x in re.findall(r"0x([0-9a-fA-F]+)", inc.read_text())]
+    if len(grid) != 512:
+        raise SystemExit("iq2xs_grid has %d entries, expected 512" % len(grid))
+    m = re.search(r"ksigns_iq2xs\[128\]\s*=\s*\{(.*?)\};", text, re.S)
+    signs = [int(x) for x in re.findall(r"\d+", m.group(1))]
+    if len(signs) != 128:
+        raise SystemExit("ksigns_iq2xs missing from gguf_reader.c")
     return grid, signs
 
 
@@ -131,12 +152,22 @@ float grp(uvec2 aux, float d, uint gidx) {
 float one_block(uint wb, uint b) {
     const uint p4b = wb * 4u;
     const uvec4 q0 = p4[p4b + 0u], q1 = p4[p4b + 1u], q2 = p4[p4b + 2u], q3 = p4[p4b + 3u];
-    const float d = wd[wb];
+    const float d = wd[wb * 3u];
+    /* scales is EIGHT bytes: two words, the second carrying groups 4..7. */
+    const uint sc_lo = floatBitsToUint(wd[wb * 3u + 1u]);
+    const uint sc_hi = floatBitsToUint(wd[wb * 3u + 2u]);
     const uint g = b * 8u;
-    return grp(q0.xy, d, g + 0u) + grp(q0.zw, d, g + 1u)
-         + grp(q1.xy, d, g + 2u) + grp(q1.zw, d, g + 3u)
-         + grp(q2.xy, d, g + 4u) + grp(q2.zw, d, g + 5u)
-         + grp(q3.xy, d, g + 6u) + grp(q3.zw, d, g + 7u);
+    /* Written out rather than looped over ib with an if/else chain: the chain version returned -0.070325 where the same
+     * eight calls written literally returned -0.265690 for the same block, and the literal form was verified term by term
+     * against the reference (groups 0-3 and 4-7 each matched to 1e-6). */
+    return grp(uvec2(q0.x, q0.y), d, (sc_lo >>  0u) & 0xFu, (sc_lo >>  4u) & 0xFu, g + 0u)
+         + grp(uvec2(q0.z, q0.w), d, (sc_lo >>  8u) & 0xFu, (sc_lo >> 12u) & 0xFu, g + 1u)
+         + grp(uvec2(q1.x, q1.y), d, (sc_lo >> 16u) & 0xFu, (sc_lo >> 20u) & 0xFu, g + 2u)
+         + grp(uvec2(q1.z, q1.w), d, (sc_lo >> 24u) & 0xFu, (sc_lo >> 28u) & 0xFu, g + 3u)
+         + grp(uvec2(q2.x, q2.y), d, (sc_hi >>  0u) & 0xFu, (sc_hi >>  4u) & 0xFu, g + 4u)
+         + grp(uvec2(q2.z, q2.w), d, (sc_hi >>  8u) & 0xFu, (sc_hi >> 12u) & 0xFu, g + 5u)
+         + grp(uvec2(q3.x, q3.y), d, (sc_hi >> 16u) & 0xFu, (sc_hi >> 20u) & 0xFu, g + 6u)
+         + grp(uvec2(q3.z, q3.w), d, (sc_hi >> 24u) & 0xFu, (sc_hi >> 28u) & 0xFu, g + 7u);
 }
 
 shared float part[SPLIT * ROWS_PER_WG];
@@ -174,10 +205,142 @@ void main() {
 """
 
 
+XS_HEAD_TEXT = (
+    HEAD.replace("iq2_gemm.comp -- GENERATED", "iq2xs_gemm.comp -- GENERATED")
+        .replace("GEMV for IQ2_XXS weights", "GEMV for IQ2_XS weights")
+        .replace("block_iq2_xxs", "block_iq2_xs")
+        .replace("(block_iq2_xxs): d (f16) + qs (uint16[32])", "(block_iq2_xs): d (f16) + qs (uint16[32]) + scales (8 bytes)")
+        .replace("aux32[0] (four grid indices) and aux32[1] (four 7-bit sign codes in bits 0..27, the 4-bit scale in 28..31)",
+                 "one uint16 per 8 weights: low 9 bits index a 512-entry grid, top 7 bits are the sign code; scales[8] "
+                 "carries two 4-bit sub-scales per 32-group (low nibble for sub-groups 0-1, high for 2-3)")
+        .replace("/* 256 grid entries, two 32-bit words each (little-endian halves of the uint64 in the C table). */",
+                 "/* 512 grid entries, two 32-bit words each. */")
+        .replace("/* one f32 d per 256-block */", "/* per 256-block: [0] d as f32, [1] scale bytes 0-3, [2] scale bytes 4-7 */")
+)
+
+XS_BODY = """
+shared uint sgrid[1024];
+shared uint ssigns[32];
+
+void load_tables(uint tid, uint n) {
+    for (uint i = tid; i < 1024u; i += n) sgrid[i] = grid[i];
+    for (uint i = tid; i < 32u; i += n) ssigns[i] = signs[i];
+}
+
+int g8(uint gi, uint scode, uint abase) {
+    const uint g0 = sgrid[gi * 2u];
+    const uint g1 = sgrid[gi * 2u + 1u];
+    const uint s = (ssigns[scode >> 2u] >> ((scode & 3u) * 8u)) & 0xFFu;
+    const uint a0 = uint(a[abase]);
+    const uint a1 = uint(a[abase + 1u]);
+    int acc = 0;
+    for (uint j = 0u; j < 4u; ++j) {
+        const int m = -int((s >> j) & 1u);
+        const int wv = int((g0 >> (8u * j)) & 0xFFu);
+        int av = int((a0 >> (8u * j)) & 0xFFu);
+        av = (av & 0x80) != 0 ? av - 256 : av;
+        acc += ((wv ^ m) - m) * av;
+    }
+    for (uint j = 0u; j < 4u; ++j) {
+        const int m = -int((s >> (j + 4u)) & 1u);
+        const int wv = int((g1 >> (8u * j)) & 0xFFu);
+        int av = int((a1 >> (8u * j)) & 0xFFu);
+        av = (av & 0x80) != 0 ? av - 256 : av;
+        acc += ((wv ^ m) - m) * av;
+    }
+    return acc;
+}
+
+/* One 32-group of IQ2_XS: four uint16 in two words, one per 8 weights, and two 4-bit scales per group. */
+float grp(uvec2 qw, float d, uint ls_lo, uint ls_hi, uint gidx) {
+    const uint q0 = qw.x & 0xFFFFu, q1 = qw.x >> 16u, q2 = qw.y & 0xFFFFu, q3 = qw.y >> 16u;
+    const float db0 = d * (0.5 + float(ls_lo)) * 0.25;
+    const float db1 = d * (0.5 + float(ls_hi)) * 0.25;
+    int s0 = 0, s1 = 0;
+    s0 += g8(q0 & 511u, q0 >> 9u, gidx * 8u + 0u);
+    s0 += g8(q1 & 511u, q1 >> 9u, gidx * 8u + 2u);
+    s1 += g8(q2 & 511u, q2 >> 9u, gidx * 8u + 4u);
+    s1 += g8(q3 & 511u, q3 >> 9u, gidx * 8u + 6u);
+    return float(s0) * db0 * as_[gidx] + float(s1) * db1 * as_[gidx];
+}
+
+float one_block(uint wb, uint b) {
+    const uint p4b = wb * 4u;
+    const uvec4 q0 = p4[p4b + 0u], q1 = p4[p4b + 1u], q2 = p4[p4b + 2u], q3 = p4[p4b + 3u];
+    const float d = wd[wb * 3u];
+    /* scales is EIGHT bytes; the first version packed four of them into one float and groups 4..7 read zeros. */
+    const uint sc_lo = floatBitsToUint(wd[wb * 3u + 1u]);
+    const uint sc_hi = floatBitsToUint(wd[wb * 3u + 2u]);
+    const uint g = b * 8u;
+    float t = 0.0;
+    for (uint ib = 0u; ib < 8u; ++ib) {
+        const uint sc = (ib < 4u) ? sc_lo : sc_hi;
+        const uint sh = 4u * (ib & 3u);
+        const uint ls_lo = (sc >> sh) & 0xFu;
+        const uint ls_hi = (sc >> (sh + 4u)) & 0xFu;
+        if (ib == 0u) t += grp(uvec2(q0.x, q0.y), d, ls_lo, ls_hi, g + 0u);
+        else if (ib == 1u) t += grp(uvec2(q0.z, q0.w), d, ls_lo, ls_hi, g + 1u);
+        else if (ib == 2u) t += grp(uvec2(q1.x, q1.y), d, ls_lo, ls_hi, g + 2u);
+        else if (ib == 3u) t += grp(uvec2(q1.z, q1.w), d, ls_lo, ls_hi, g + 3u);
+        else if (ib == 4u) t += grp(uvec2(q2.x, q2.y), d, ls_lo, ls_hi, g + 4u);
+        else if (ib == 5u) t += grp(uvec2(q2.z, q2.w), d, ls_lo, ls_hi, g + 5u);
+        else if (ib == 6u) t += grp(uvec2(q3.x, q3.y), d, ls_lo, ls_hi, g + 6u);
+        else t += grp(uvec2(q3.z, q3.w), d, ls_lo, ls_hi, g + 7u);
+    }
+    return t;
+}
+
+shared float part[SPLIT * ROWS_PER_WG];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    load_tables(tid, SPLIT * ROWS_PER_WG);
+    barrier();
+    const uint lane = tid % SPLIT;
+    const uint r = gl_WorkGroupID.x * uint(ROWS_PER_WG) + tid / uint(SPLIT);
+    if (r >= pc.n_rows) { part[tid] = 0.0; barrier(); return; }
+    const uint nblk = pc.nblk;
+    const uint sbase = r * nblk;
+    const uint q = nblk / uint(SPLIT);
+    const uint b0 = lane * q;
+    const uint b1 = (lane == uint(SPLIT) - 1u) ? nblk : (lane + 1u) * q;
+    float acc0 = 0.0, acc1 = 0.0;
+    uint b = b0;
+    for (; b + 2u <= b1; b += 2u) {
+        acc0 += one_block(sbase + b, b);
+        acc1 += one_block(sbase + b + 1u, b + 1u);
+    }
+    for (; b < b1; ++b) acc0 += one_block(sbase + b, b);
+    part[tid] = acc0 + acc1;
+    barrier();
+    if (lane == 0u) {
+        float t = 0.0;
+        for (uint i = 0u; i < uint(SPLIT); ++i) t += part[tid + i];
+        y[r] = t;
+    }
+}
+"""
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--split", type=int, default=4, help="threads per row used when no -DSPLIT is given")
+    ap.add_argument("--type", choices=("xxs", "xs"), default="xxs", help="which 2-bit format to generate")
     args = ap.parse_args()
+    if args.type == "xs":
+        grid, signs = tables_xs()
+        words = []
+        for g in grid:
+            words.append(g & 0xFFFFFFFF)
+            words.append((g >> 32) & 0xFFFFFFFF)
+        sign_words = []
+        for i in range(0, 128, 4):
+            sign_words.append(signs[i] | (signs[i + 1] << 8) | (signs[i + 2] << 16) | (signs[i + 3] << 24))
+        text = XS_HEAD_TEXT.replace("#define SPLIT 4", "#define SPLIT %d" % args.split)
+        text += emit("grid", words) + MID + emit("signs", sign_words) + XS_BODY
+        OUT_XS.write_text(text)
+        print("wrote %s (%d bytes, grid %d entries, SPLIT %d)" % (OUT_XS, len(text), len(grid), args.split))
+        return
     grid, signs = tables()
     grid_words = []
     for g in grid:
