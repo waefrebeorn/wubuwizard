@@ -2605,3 +2605,41 @@ Two hard numbers are worth keeping anyway:
   (mv_alloc is `_Thread_local`, no lock), and the leaf (wubu_iq_c11.c has no omp pragma at all, so parallelism is entirely the
   caller's expert loop). Next instrument is **wall-clock per phase at the outer level** -- the thread-sum counters cannot
   answer a question about latency, and every confusion in this section came from asking them to.
+
+### The token is not compute-bound: 87k context switches and a 27x smoking gun (2026-12-02)
+
+`perf stat` on 8 tokens, q8 KV, engine default threads, `powersave` governor (BAT1 Not charging, CPU 2.72 GHz):
+
+    task-clock          6,226.66 msec
+    time elapsed        1.344 s          -> 4.6 of 8 threads busy, i.e. ~2/3 of the wall spent not computing
+    cpu_core/cycles     24,995,073,116
+    instructions        75,722,091,684   -> IPC 3.03, so the code that does run is efficient
+    context-switches    87,688           -> 65,000/s, ~11,000 per token
+
+IPC 3.03 with two thirds of the wall idle is the definition of a synchronisation-bound run, not an arithmetic one. The
+confirming experiment is not subtle:
+
+    default                          8.48 tok/s
+    OMP_WAIT_POLICY=active           0.31 tok/s     (-27x)
+    OMP_PROC_BIND=close              6.32 tok/s     (-25%)
+    GOMP_SPINCOUNT=100000000         0.31 tok/s     (-27x)
+
+Letting the libgomp workers *spin* instead of sleep between parallel regions is 27x SLOWER, which can only happen if the
+regions are far too small: the threads spend all their time in barrier wake-ups. This engine opens a parallel region per
+matvec (the profile shows several `_omp_fn.N` per call -- `in2_matvec_nt_impl._omp_fn.0` 16.4%, `_omp_fn.3` 9.7%), and a
+token is ~176 expert matvecs plus attention, mixing and the conv, so it is opening regions by the hundred per token.
+
+**The next build is therefore not a kernel: it is one parallel region per layer**, with the matvecs handed to it as work
+instead of each one opening its own region. That is what the dead `in2_rows_q8_nt` batcher was reaching for, and it is the
+only change that addresses the measured 2/3 idle.
+
+Two negative results recorded so the next session does not repeat them:
+
+* `IN2_NT_KERNELS=1` (the fused int8 kernels instead of the exact dequantise+f32 tier) passes the gate 15/15 and runs at
+  **4.19/4.20 tok/s against 8.24/8.45** -- the int8 kernels are 2x SLOWER here, so the 9.7% `gguf_dequantize` in the profile
+  is not waste, it is the fast path on this box (2717 MHz, no AVX-512, powersave).
+* `madvise(MADV_WILLNEED)` / `MAP_POPULATE` were already measured as noise for this mapping, and the 173,736 minor faults a
+  run (~10,800/token) are consistent with that: at ~0.2 us a fault they are a few percent, not the missing third.
+
+The whole of this ledger's absolute tok/s numbers are under `powersave` on battery. The A/Bs are interleaved so the
+comparisons hold, but no figure here should be quoted as this model's speed on AC.
