@@ -3140,3 +3140,27 @@ mapping, C indexing and the encoder (111 -> 6 round-trip failures, all in the sa
 an interaction that only appears with many non-zero elements at once, which none of the isolated tests reproduce. It stays a
 probe until the engine gate can rule on it; the residency loader is the higher-value next step because its kernels are already
 parity-clean and its win is measured.
+
+#### The 20% was a wrong tensor offset, and the rest is UE4M3 exponent 15 (2026-12-02)
+
+Two findings close the FP4 parity question.
+
+**1. I had been reading the tensor 2240 bytes early.** `tools/gpu_fp4_tc` was pointed at `1810528000` for
+`blk.5.ffn_down_exps.weight`; the GGUF index puts it at `1810530240`. The bytes at the old offset are the tail of the
+preceding **fp32** tensor -- the giveaway is the repeating `00 00 24 3f` pattern, which is fp32 0.64 little-endian, not four
+UE4M3 scale bytes. The correct base is `11979968` (32-byte aligned) and every offset is `base + rel`; the index's own
+`data_start` of 11979954 is 14 bytes off and must not be used directly. At the correct offset:
+
+    aggregate |d|/|ref|  0.207 -> 4.117e-03        (50x better)
+    rows within 1e-3     101/2304 -> 2226/2304      (96.6%)
+    rows 0..127 exact    11/128 -> 125/128
+    374.8 G weights/s per activation column
+
+**2. Every remaining outlier is a UE4M3 exponent-15 scale byte.** 78 rows exceed 1e-3, **all 78 contain a scale byte >= 0x78**,
+and no outlier lacks one -- a perfect correlation, not a tendency. Exponent 15 makes the byte NaN/inf in UE4M3, so the card
+cannot represent it while this tree's `ue4m3_to_f32` computes a large finite value. 81 of 2304 rows contain such a byte, so the
+FP4 tensor-core path is **exact wherever the card can represent the weights** and differs only where the format is undefined.
+
+That is a property of the checkpoint, not of the kernel: a gate on this path has to either accept a 3.4 % row set or exclude
+those tensors. Worth stating plainly because it is the one place where "the card's native format" and "what the file means"
+cannot be made equal.
