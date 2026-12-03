@@ -8193,3 +8193,24 @@ Vulkan head path lost 8 % because it uploads the tensor per call (240 MB of PCIe
 building uploads ONCE per process -- the same residency fix that the down-projection lane needs and that the Q8_0 dense lane
 already gets from wubu_cuda_res_pool -- and then dispatches per token against resident weights. Anything that re-uploads a
 240 MB tensor per token cannot win, and two of the four head paths this session did exactly that.
+
+#### The card head has never executed a single call, and two entries above need correcting
+
+IN2_VK_CALLS on the head path prints `head=inf prep=inf pipe=inf cache=inf` -- infinities are a division by zero, so the
+lane served ZERO head calls across twelve tokens while the token gate stayed bit-identical to the CPU path. Two
+conclusions follow, and both contradict what I wrote above.
+
+1. **A real bug, now fixed.** One flag (`_hvk_off`) meant both "the bytes are read" and "do not dispatch again", so the card
+   answered the very FIRST token and then switched itself off for the life of the process. Tokens 2..n paid the CPU head
+   after having paid the 246 MB read and the upload. It is now two flags: `_hvk_up` (bytes resident, read once) and
+   `_hvk_off` (declined, stop trying). Residency means the bytes stop moving -- not that the kernel stops running.
+
+2. **The lane cannot serve IQ4_XS at all.** cache_upload packs `nblk * 8` words a row, i.e. a 32 B block -- the IQ2/IQ1 group
+   format the lane was built for. IQ4_XS blocks are 136 B. So the head is declined by the packer regardless of the flag, and
+   every "card head" number in this ledger (the -8 % for IN2_VK_HEAD, the -1.5 % after the fix, the +1.5 % for
+   IN2_HEAD_GPU) is a CPU-versus-CPU comparison that differs only in one-time read and upload cost.
+
+So the head's 10 ms stands, unattacked, and the honest next step is not another flag: it is a packer and a shader for
+136 B IQ4_XS blocks in the dense lane (where ty8 already lives), or the CUDA `g_q_fn[3]` IQ4_XS kernel with the same
+residency contract. Both are kernel work, not wiring, and neither is worth starting without the 10 ms number in hand -- which
+IN2_SKIP_HEAD now provides in one run.

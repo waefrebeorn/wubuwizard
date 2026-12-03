@@ -687,7 +687,8 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
              * tensor in the lazy-read build (measured: map=0xfffffffff4b6ccc0), so leaning on the mapping here would be
              * a segfault dressed as a fast path. One 246 MB read, once, then the lane keeps the packed copy in VRAM and
              * no later token touches it again. */
-            static int _hvk_off = 0;
+            static int _hvk_off = 0;    /* declined, or the one read failed: stop trying */
+            static int _hvk_up = 0;     /* bytes read and resident in VRAM: dispatch every token from now on */
             if (!_hvk_off && wubu_vk_matvec && getenv("IN2_VK_HEAD") &&
                 oinfo->ggml_type == 23 && d > 0 && (d % 256) == 0) {
                 const int64_t _rb = gguf_raw_size(23, d);
@@ -697,12 +698,20 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
                  * first version freed the buffer and re-read it on every token -- 246 MB at ~2.8 GB/s, 87 ms a token,
                  * which turned a 24x head win into a 40% token loss until the wall clock showed it. */
                 static unsigned char *_hbuf = NULL;
-                if (!_hbuf && _rb > 0 && _nb > 0) _hbuf = (unsigned char *) malloc((size_t) _nb);
-                if (!_hbuf || wubu_inkling2_read(ctx, &ot, _hbuf, _nb) != WUBU_INKLING2_OK) _hvk_off = 1;
-                else if (wubu_vk_matvec((long long) ot.file_offset, _hbuf, 23, cfg->vocab_size, d, fin, logits_out)) {
-                    done2 = 1;
-                    _hvk_off = 1;                        /* resident: never read or dispatch this again */
-                } else _hvk_off = 1;                     /* declined once, never pay the read again */
+                /* READ once; DISPATCH every token. The previous version set one flag for both, so the card answered the
+                 * very first token and then switched itself off for the life of the process -- 95 of 96 tokens ran the
+                 * head on the CPU after paying the 246 MB read and the upload, which is exactly the -8 % it measured.
+                 * Residency means the bytes stop moving, not that the kernel stops running. */
+                if (!_hvk_up) {
+                    if (!_hbuf && _rb > 0 && _nb > 0) _hbuf = (unsigned char *) malloc((size_t) _nb);
+                    if (!_hbuf || wubu_inkling2_read(ctx, &ot, _hbuf, _nb) != WUBU_INKLING2_OK) _hvk_off = 1;
+                    else _hvk_up = 1;
+                }
+                if (_hvk_up) {
+                    if (wubu_vk_matvec((long long) ot.file_offset, _hbuf, 23, cfg->vocab_size, d, fin, logits_out))
+                        done2 = 1;
+                    else _hvk_off = 1;                   /* declined once, never pay the read again */
+                }
             }
             if (!done2) {
 #ifdef _OPENMP
