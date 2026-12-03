@@ -5424,3 +5424,26 @@ and a float path is not -- so the kernel to write is the integer one, not a dequ
 
 Block layout for the kernel (from `wubu_dequant_fp4.h`): `32 bytes` of E2M1 codes per sub-block, `8 bytes per sub-block` grouping low->j and high->j+8,
 `36 bytes total per 64 values` with the E4M3 scale alongside.
+
+#### NVFP4 card kernel written and proven: rel 7.6e-08 / 5.3e-08 / 2.7e-07 on random rows (2026-12-03)
+
+`wubu_cuda_resident_nvfp4_multi` + `nvfp4_multi_kernel` in `src/wubu_cuda_iq2.cu`, decoding type 40 exactly as
+`dequantize_row_nvfp4` does: 36 B per 64 values, 4 UE4M3 scales at `blk[0..3]`, 32 B of E2M1 codes, sub-block s at
+`qs + s*8` with the **low nibble = element j, high nibble = element j+8**, and codes through the full 16-entry table
+(0..12 and negations), not a sign+magnitude pair.
+
+New gate `tools/nvfp4_parity.c` builds random blocks, dequantises with the shipped host reference, dots in double,
+and compares against the card:
+
+    NVFP4PARITY rows=8 rel=7.583e-08 max=1.698e-03 refmax=2.240e+04   (seed 7)
+    NVFP4PARITY rows=8 rel=5.300e-08 max=1.666e-03 refmax=3.143e+04   (seed 11)
+    NVFP4PARITY rows=8 rel=2.742e-07 max=3.709e-03 refmax=1.353e+04   (seed 23)
+
+f32 rounding. The type-40 down layers now have a correct kernel; it is not wired into the engine yet and its staging is deliberately
+simple (per-expert cudaMalloc + cudaMemcpy, one sync) so that correctness came first and the timing question stays separate.
+
+**And the packing note is the design for the timed version, not an optimisation to try later:** a 32-bit register holds **8 E2M1 codes**,
+so the intended kernel takes one `uint32` per lane, expands the two nibble groups, and runs `dp4a` against **int8 activations**, applying
+the UE4M3 scale once per 16-value sub-block instead of per element. The current version reads nibbles individually and multiplies in f32,
+which is correct and slow -- exactly the "cheating" density the packed-register form exists to reach. Sub-blocks align inside the int8
+activation's 32-value scale groups, so one scale per sub-block is exact.

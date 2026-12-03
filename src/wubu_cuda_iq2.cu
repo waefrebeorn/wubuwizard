@@ -2242,3 +2242,98 @@ extern "C" int wubu_cuda_resident_iq1s_matvec(long long ident, const void *w, un
     memcpy(y, h_yp, (size_t) n_out * sizeof(float));
     return 0;
 }
+
+/* ---- NVFP4 (ggml type 40): 36 bytes per 64 values ------------------------------------------------
+ * Layout, from dequantize_row_nvfp4(): 4 UE4M3 scales at blk[0..3], then 32 bytes of E2M1 codes.
+ * Sub-block s (16 values) uses qs + s*8; within a byte the LOW nibble is element j and the HIGH
+ * nibble is element j+8 -- the pairing a naive sequential unpack gets wrong.
+ * Codes are the full 16-entry table (0..12 and their negations), NOT a sign+magnitude pair.
+ * rb for K=1152 is 18 blocks x 36 = 648, which is what the tensor reports.
+ */
+__constant__ float c_nvfp4v[16] = {0.f,1.f,2.f,3.f,4.f,6.f,8.f,12.f,0.f,-1.f,-2.f,-3.f,-4.f,-6.f,-8.f,-12.f};
+
+__device__ __forceinline__ float nvfp4_scale(unsigned int x)
+{
+    x &= 0xFFu;
+    if (x == 0u || x == 0x7Fu) return 0.0f;
+    const int e = (int)((x >> 3) & 0xFu);
+    const int m = (int)(x & 0x7u);
+    float raw;
+    if (e == 0) raw = (float)m / 512.0f;
+    else {
+        const int ex = e - 7;
+        const float base = 1.0f + (float)m / 8.0f;
+        raw = (ex >= 0) ? base * (float)(1u << ex) : base / (float)(1u << -ex);
+    }
+    return raw * 0.5f;
+}
+
+/* lane owns two elements per 64-value block: i0 = lane, i1 = lane + 32 (both sub-blocks covered). */
+__device__ __forceinline__ float nvfp4_lane_dot(const unsigned char *blk, const float *x, int lane)
+{
+    const int s0 = lane >> 4, j0 = lane & 15;
+    const int i1 = lane + 32, s1 = i1 >> 4, j1 = i1 & 15;
+    const unsigned char b0 = blk[4 + s0 * 8 + (j0 & 7)];
+    const unsigned char b1 = blk[4 + s1 * 8 + (j1 & 7)];
+    const int c0 = (j0 < 8) ? (b0 & 0x0F) : (b0 >> 4);
+    const int c1 = (j1 < 8) ? (b1 & 0x0F) : (b1 >> 4);
+    const float d0 = nvfp4_scale(blk[s0]);
+    const float d1 = nvfp4_scale(blk[s1]);
+    return c_nvfp4v[c0] * d0 * x[lane] + c_nvfp4v[c1] * d1 * x[lane + 32];
+}
+
+__device__ __forceinline__ float nvfp4_row_dot(const unsigned char *row, int nb_k, const float *x, int lane)
+{
+    float acc = 0.0f;
+    for (int b = 0; b < nb_k; ++b)
+        acc += nvfp4_lane_dot(row + (size_t)b * 36u, x + (size_t)b * 64u, lane);
+    return acc;
+}
+
+__global__ void nvfp4_multi_kernel(const unsigned char *const *W, const float *const *X, float *const *Y,
+                                   int n, int nb_k, int n_out)
+{
+    const int gid = blockIdx.x * (blockDim.x >> 5) + (threadIdx.x >> 5);
+    if (gid >= n * n_out) return;
+    const int e = gid / n_out, row = gid - e * n_out;
+    float v = nvfp4_row_dot(W[e] + (size_t)row * (size_t)nb_k * 36u, nb_k, X[e], threadIdx.x & 31);
+    /* warp reduction */
+    const unsigned mask = 0xFFFFFFFFu;
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(mask, v, off);
+    if ((threadIdx.x & 31) == 0) Y[e][row] = v;
+}
+
+extern "C" int wubu_cuda_resident_nvfp4_multi(int n, const long long *ids, const void *const *ws,
+                                              const unsigned long long *wb, const float *const *xs, int K,
+                                              float **ys, int n_out)
+{
+    if (n <= 0 || n > 16 || !ids || !ws || !wb || !xs || !ys || K <= 0 || n_out <= 0) return -2;
+    if (K % 64) return -3;
+    const int nb_k = K / 64;
+    const unsigned long long want = (unsigned long long)nb_k * 36ull * (unsigned long long)n_out;
+    for (int i = 0; i < n; ++i)
+        if (!xs[i] || wb[i] != want) return -4;
+
+    static __thread unsigned char *dW[16];
+    static __thread float *dX[16], *dY[16];
+    static __thread size_t cW[16], cX[16], cY[16];
+    for (int i = 0; i < n; ++i) {
+        if (cW[i] < (size_t)wb[i]) { if (dW[i]) cudaFree((void *)dW[i]);
+            if (cudaMalloc((void **)&dW[i], (size_t)wb[i]) != cudaSuccess) { dW[i] = 0; cW[i] = 0; return -6; } cW[i] = (size_t)wb[i]; }
+        if (cX[i] < (size_t)K * sizeof(float)) { if (dX[i]) cudaFree(dX[i]);
+            if (cudaMalloc((void **)&dX[i], (size_t)K * sizeof(float)) != cudaSuccess) { dX[i] = 0; cX[i] = 0; return -7; } cX[i] = (size_t)K * sizeof(float); }
+        if (cY[i] < (size_t)n_out * sizeof(float)) { if (dY[i]) cudaFree(dY[i]);
+            if (cudaMalloc((void **)&dY[i], (size_t)n_out * sizeof(float)) != cudaSuccess) { dY[i] = 0; cY[i] = 0; return -7; } cY[i] = (size_t)n_out * sizeof(float); }
+        if (cudaMemcpy(dW[i], ws[i], (size_t)wb[i], cudaMemcpyHostToDevice) != cudaSuccess) return -8;
+        if (cudaMemcpy(dX[i], xs[i], (size_t)K * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return -8;
+    }
+    const int warps = 8;
+    const int total = n * n_out;
+    nvfp4_multi_kernel<<<(total + warps - 1) / warps, warps * 32>>>((const unsigned char *const *)dW, (const float *const *)dX, dY, n, nb_k, n_out);
+    if (cudaGetLastError() != cudaSuccess) return -9;
+    if (cudaDeviceSynchronize() != cudaSuccess) return -10;
+    for (int i = 0; i < n; ++i)
+        if (cudaMemcpy(ys[i], dY[i], (size_t)n_out * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return -10;
+    (void)ids;
+    return 0;
+}
