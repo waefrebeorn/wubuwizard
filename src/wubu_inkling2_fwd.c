@@ -2067,6 +2067,9 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                      * the CPU. Concurrency is safe: the resident entry takes g_lane_mutex and each call carries its
                      * own activation vector. */
                     if (getenv("IN2_GPU_EXPS")) in2_gpu_init();   /* binds the lane and uploads ggml's IQ1_S grid */
+                    if (getenv("IN2_ACT_TRACE") ) { static int _an=0; if (_an++ < 2)
+                        fprintf(stderr, "ACT_WORK elem_off=%lld n_out=%d n_in=%d x=[%.5f %.5f %.5f %.5f]\n",
+                                (long long) elem_off, n_out, n_in, x[0], x[1], x[2], x[3]); }
                     if (getenv("IN2_GPU_EXPS") && in2_gpu_iq1s_fn) {
                         typedef int (*iq1s_gpu_sig)(long long, const void *, unsigned long long, const float *,
                                                     int, float *, int);
@@ -5676,6 +5679,18 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                                         if (u1) u1((const void *) gguf_get_iq1s_grid());
                                         if (u2) u2((const void *) wubu_vecdot_iq2_xs_grid(), (const void *) wubu_vecdot_iq2_xs_signs());
                                     }
+                                }
+                                if (getenv("IN2_ACT_TRACE") && il == 0) { static int _an2=0; if (_an2++ < 2) {
+                                    const float *xp = x + (size_t) t * d;
+                                    fprintf(stderr, "ACT_LANE t=%d d=%d x=[%.5f %.5f %.5f %.5f]\n",
+                                            t, d, xp[0], xp[1], xp[2], xp[3]); } }
+                                if (getenv("IN2_GPU_TRACE") && il == 0 && srcs[0]) {
+                                    wubu_in2_tensor_t zsh = L->gate_up; zsh.file_offset = 0;
+                                    const char *base = (const char *) wubu_inkling2_map_ptr(ctx, &zsh);
+                                    const long long got_off = base ? (long long) ((const char *) srcs[0] - base) : -1;
+                                    const long long want_off = (long long) ids[0];
+                                    fprintf(stderr, "LANE_OFFSET got=%lld want=%lld  %s\n", got_off, want_off,
+                                            got_off == want_off ? "MATCH" : "*** OFFSET ERROR ***");
                                 }
                                 if (getenv("IN2_GPU_TRACE") && il == 0)
                                     fprintf(stderr, "LANE_ARGS ty=%d d=%d DFF=%d n_out=%d rb=%zu wb=%zu dims=[%lld,%lld,%lld] ident0=%lld\n",

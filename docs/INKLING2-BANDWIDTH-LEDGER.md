@@ -3724,3 +3724,40 @@ which is honest only if the model's own ties are smaller than the tolerance -- t
 flips for accuracy loss and should be refused; or (b) match the CPU's activation quantiser on the card so the number stops moving,
 which is the only version that can pass a tie-sensitive gate. (b) is the real answer and it is a kernel-side change: quantise q8_K
 the same way on both sides instead of letting the card quantise float inputs its own way.
+
+#### Correcting two of my own claims, and locating the real asymmetry (2026-12-02)
+
+**Correction 1: `ty42` is Q2_0, not IQ4_XS.** `wubu_cuda_iq2.cu:1959` lists the type map -- 23 is IQ4_XS, 42 is Q2_0 -- and my
+previous entry asserted the opposite. Q2_0 is 19.1 % of this model by weight and is 18 bytes per 64 values (`d` f16, 16 packed bytes,
+four 2-bit codes each, `value = (q-1)*d`).
+
+**Correction 2: the hi/lo nibble handling is correct where I checked it**, so the 0.16-logit drift is not a packing bug:
+
+- IQ2_S: `db[0]=lo, db[1]=hi, db[l/2]` in `gguf_reader.c:2801` matches `(l<2) ? db0 : db1` in `wubu_cuda_iq2.cu:1434`, offsets
+  qs@2 / qh@66 / scales@74 / signs=qs+32, 82 bytes. Identical.
+- Q2_0: oracle `(qs[j>>2] >> ((j&3)*2)) & 3` and `(q-1)*d` matches `q2q8_row_dot`'s
+  `code&3 | (code>>2&3)<<8 | (code>>4&3)<<16 | (code>>6&3)<<24` plus `dot - sx`, stride 18 B / 64 values on both sides, and the
+  `__shfl_down_sync(..., 8)` width exactly separates the two Q8_0 scales between lanes 0-7 and 8-15. Identical.
+
+**The actual asymmetry is arithmetic, not layout.** Three different Q2_0 arithmetic paths exist in this tree:
+
+| where | arithmetic | exact? |
+|---|---|---|
+| `wubu_dequant_fp4.c:290` `dequantize_row_q2_0` | materialise f32 row, dot in float | per-element exact, order-dependent |
+| `wubu_iq_c11.c:1722` `q2_0_acc_block` | Q8_0 activation + integer dot (ggml's shape) | **bit-exact** |
+| `wubu_cuda_iq2.cu:1175` `q2_lane_dot` (what the lane runs) | `d*((q0-1)*x0 + (q1-1)*x1)` on float x | order-dependent |
+| `wubu_cuda_iq2.cu:1249` `q2q8_row_dot` | dp4a on Q8_0 activations | **bit-exact, and it has NO CALLERS** |
+
+So `wubu_cuda_resident_q2q8_nt` is an exported, compiled, never-called kernel -- the exact-integer path exists on the card and nothing
+invokes it, while the lane runs the float variant. That is the same failure shape as the ten dead switches: the right code is present
+and unreachable.
+
+**This is what the hi/lo register rule means here, and the user's correction was right**: the packed integer dot is not a speed
+trick, it is the reproducibility contract. Both halves of a byte must go through dp4a with the Q8_0 scale of the half they belong to,
+so the sum is over integers and is bit-identical to the CPU. Run the same weights through float multiplies and you get a kernel that
+is structurally identical, fast, plausible, and off by 0.16 logits -- which the exact-id gate then correctly rejects, for the wrong
+reason, and which I spent this evening mis-attributing to quantisation loss.
+
+Next step, one seam: wire `case 42` to `wubu_cuda_resident_q2q8_nt` with a Q8_0 activation built by the same quantiser the CPU uses,
+then re-measure with `tools/logit_cmp`. If the 0.278 nats collapses toward 1e-6 the lane is bit-exact and `IN2_LANE_SUB` becomes a
+number worth reading for the first time.
