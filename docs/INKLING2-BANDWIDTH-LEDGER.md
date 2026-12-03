@@ -4830,3 +4830,30 @@ Expected wall time at the measured ~58 ms/prompt-token: ~95-100 minutes.
 
 That OOM is itself the useful finding: **the mirror doubles KV and the doubling is what puts 100k out of reach on this box**; without it, 100k
 fits, and the question becomes time rather than memory.
+
+#### ALL types on the card: correct to 1.7e-06 and still no faster -- because we re-upload weights per call (2026-12-03)
+
+`IN2_GPU_ALLTY=1 IN2_GPU_GEMM=1`, 256-token prefill:
+
+    [GEMMPARITY] ty=12 nt=256 max|cpu-card| = 1.73e-06 / 1.69e-06
+    PHASE_GPUGEMM calls=2897 card=6.504 s
+    PHASE8 ... mlp_moe=6.253
+    (sum 11.741 s)      vs CPU-only 12.033 s      -> 2.4 % -- inside noise
+
+Every type on the card is **numerically right** (1.7e-06 out of ~3e5 MACs) and **still does not pay**, and the reason is structural, not
+tuning: each call dequantises on the host and uploads an f32 weight matrix over PCIe. Across 2897 calls that is the same bytes the CPU reads
+from DRAM, moved over a bus 3.5x slower. The GPU then does the GEMM in microseconds.
+
+**That is the difference between this engine and llama.cpp / Strata.** Both of those keep weights resident in VRAM and run every chunk's
+GEMMs against that resident copy; the transfer happens once at load, not once per projection. Strata's own docs describe the same shape from
+the other side (`docs/ds4-skip-unpicked.md`: chunked prefill that transfers only the experts a chunk picks; `--kv-streaming` on by default).
+We, by contrast, have: correct GEMM, correct dequant, and a per-call upload -- so the card has been measured, repeatedly, doing correct
+arithmetic that the bus then erases.
+
+The fix is weight residency, not another kernel: upload each tensor once (quantised), expand it in VRAM once, and reuse it across every
+chunk and every token of the run; page it out only when VRAM is needed. At 7.9 GB of weights against 8 GB of VRAM the full model does not
+fit alongside KV, which is exactly the partition problem Paged Experts solves -- resident attention + hot experts, paged cold ones.
+
+Until residency exists, the honest statement is: **the card path is correct and useless**, and the CPU path at 96 % of DRAM remains the
+engine's real speed. The user's standard -- anything slower than the other engines is wrong -- is met in the arithmetic and not yet in the
+architecture.
