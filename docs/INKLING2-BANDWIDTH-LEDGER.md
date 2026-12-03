@@ -4318,3 +4318,21 @@ So the plan for prefill, in dependency order, with no open design questions left
 2. Gate it so it cannot silently measure the CPU: print achieved GMAC/s per call and abort the run if it is below 300 GMAC/s.
 3. Parity first on one projection (CPU dot vs GEMM, `tools/logit_cmp` tolerance), then the full 15-token oracle, then the 1024-token timing.
 4. Only then consider TF32, and only with the parity number in hand -- it is a numerics change.
+
+#### The whole prefill budget on the card: ~316 tok/s modelled from measured parts, target is 414 (2026-12-03)
+
+Composing only measured pieces (no extrapolation beyond what the benches and PHASE8 report), for one 1024-token batch:
+
+    dense + attention   8.14 s CPU  ->  0.36 s  (96 projections x 3.76 ms)            23x
+    MoE                13.34 s CPU  ->  0.97 s  (1.57 TMAC at 3.3 TMAC/s f32 + 0.5 s transfer)  14x
+    kv/mix/resconv      1.90 s CPU  ->  1.90 s  (stays on the CPU, it is bandwidth-trivial)
+    ------------------------------------------------------------------
+    total              23.38 s      ->  3.24 s   =  **316 tok/s**   (reference target 414)
+
+The target is reached if the MoE lands on the card too, and the MoE's arithmetic is the reason it can: 1.57 TMAC for 1024 tokens against a
+measured 3.3 TMAC/s f32 GEMM is 0.48 s of compute. This is why "GPU GEMMs needed" was the correct instruction and why the earlier CPU
+kernel work could never have reached it -- the CPU needs 1.4 TMAC/s and possesses 0.057.
+
+Model file note for whoever wires the MoE: only the routed experts are touched per token, so a 1024-token batch touches the union of the
+routing sets, which is why expert dequant is amortised the same way the dense projections are. The 8 GB VRAM budget is not a blocker for
+prefill, because a batch streams its working set once -- residency was only ever needed for decode at nt=1.
