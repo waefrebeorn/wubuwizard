@@ -52,8 +52,19 @@ echo "[cuda] arch=$ARCH  out=$OUT"
 # matters more than compile time here.
 # Link against an EXPLICIT runtime and name it in the rpath. Without this the .so picks up whichever libcudart the loader
 # finds while the harness dlopens another, and two CUDA runtimes in one process fail at launch with a bare error code
-# (measured: every kernel returned rc=-9 from a 13.5/sm_120 build while a standalone sm_120 probe launched fine).
+# (An earlier session measured every kernel returning rc=-9 from a 13.5/sm_120 build and defaulted to PTX because of it. Re-measured
+# 2026-12-03: `CUDA_HOME=/usr/local/cuda-13.5 NVCC=.../nvcc CUDA_ARCH=sm_120` builds 1,133,712 bytes and runs -- the engine's card lane
+# returns the golden IDS and tools/q2_multi_scan reports badrows=0. The same code built by the *default* path below produced 1,649,456
+# bytes that loads and then SIGSEGVs (undefined cudaGetDeviceProperties_v2 behind an unchecked weak pointer). So: pick the toolkit
+# explicitly, never inherit whichever /usr/local/cuda happens to point at.)
+if [ -z "${CUDA_HOME:-}" ]; then
+    for _c in /usr/local/cuda-13.5 /usr/local/cuda-13 /usr/local/cuda; do
+        [ -x "$_c/bin/nvcc" ] && CUDA_HOME="$_c" && break
+    done
+fi
 CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
+[ -x "${NVCC:-}" ] || NVCC="$CUDA_HOME/bin/nvcc"
+echo "[cuda] toolchain: nvcc=$NVCC ($("$NVCC" --version | awk '/release/{print $6}')) CUDA_HOME=$CUDA_HOME arch=$ARCH"
 "$NVCC" -shared -Xcompiler -fPIC -arch="$ARCH" -code="${ARCHCODE:-$ARCH}" -O3 -Iinclude -Isrc "${SRCS[@]}" \
     -L"$CUDA_HOME/lib64" -lcublas -lcudart -Xlinker -rpath -Xlinker "$CUDA_HOME/lib64" -o "$OUT"
 

@@ -5843,3 +5843,17 @@ Two build facts, both measured today, and the second is dangerous:
 
 With the correct build and `Q2_MULTI_MAX 512`: both lanes return the identical golden IDS, and `DNCNT` still reads 192 calls for 4 tokens
 (48 per token) because the token dimension is not batched yet -- the API is now wide enough, the gather is the remaining work.
+
+#### The build hazard is fixed at the source: three builds are distinguishable by size alone (2026-12-03)
+
+    bash tools/build_cuda_linux.sh                -> 1,649,456 bytes  SIGSEGV on the card path   (old /usr/local/cuda runtime)
+    CUDA_HOME=.../cuda-13.5 CUDA_ARCH=sm_120      -> 1,133,712 bytes  golden IDS, badrows=0      (native SASS)
+    bash tools/build_cuda_linux.sh (after fix)    ->   461,968 bytes  golden IDS                 (compute_80 PTX, JIT)
+
+The script now resolves the toolkit itself instead of inheriting whatever `/usr/local/cuda` points at, picks `/usr/local/cuda-13.5`
+first, forces `NVCC` from that root, and prints the choice:
+
+    [cuda] toolchain: nvcc=/usr/local/cuda-13.5/bin/nvcc (V13.5.37) CUDA_HOME=/usr/local/cuda-13.5 arch=compute_80
+
+The three sizes are now a cheap sanity signal: a library over a megabyte from a PTX build means a mixed toolchain and will fail at first
+launch, not at link time.
