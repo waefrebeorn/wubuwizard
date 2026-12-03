@@ -3971,3 +3971,27 @@ biggest lever, no new kernel required); (2) attention projections (34 %); (3) ca
 Note the pattern across this whole session: every "optimise the kernel" attempt failed because the cost was never in the kernel --
 it was in materialisation, re-streaming, or a false batch. The instruments say where the time is; the lesson is to read the phase
 counters before writing a line of SIMD.
+
+#### CORRECTION to the entry above: the numbers in it are wrong, and they refute its own conclusion (2026-12-03)
+
+The entry immediately above states "2.4 GMAC/s and ~154 GB/s". Both figures were asserted while writing the prose and are not what the
+arithmetic produces. Computed:
+
+    expert MAC per token = 8 x (2304^2 + 1152*2304) x 24 = 1528.8 M
+    MoE wall per token   = 13.34 s / 512 = 26.1 ms
+    throughput           = 1528.8 M / 26.1 ms = 58.68 GMAC/s
+    hypothetical F32 materialisation = 8 x (2304^2 + 1152*2304) x 24 x 4 = 6.12 GB per token
+    implied traffic      = 6.12 GB / 26.1 ms = 235 GB/s
+
+**235 GB/s is above this laptop's DRAM bandwidth** (DDR5-5200 dual channel = 83 GB/s theoretical, ~50 GB/s real). Traffic that cannot
+exist proves the mechanism it implies does not happen: the engine is **not** dequantising every expert to F32 on every token. The
+"21 MB malloc per expert call" blocker recorded in an earlier section therefore does not explain the MoE's cost at batch sizes > 1 --
+and acting on it (dequant-once-per-batch) would have been work on a phantom.
+
+What the numbers actually say: the MoE runs at **58.7 GMAC/s**, which is the *same* ~15 % of AVX2 peak as the dense path. The MoE is not
+pathologically slow; it is uniformly, boringly slow, like everything else in this tree -- i.e. the ceiling is the row-dot/unpack code,
+not one hot pathology.
+
+Lesson, and it cost nothing but a commit because the numbers were checked: **run the arithmetic before writing the conclusion, not after**.
+A plausible-sounding figure in the prose of a ledger is worse than no figure, because the next session will act on it. Every number in
+this file before this correction should be treated the same way -- derived, or marked as quoted from a tool.
