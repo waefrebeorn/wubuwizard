@@ -6317,7 +6317,20 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                         if (bbad) fprintf(stderr, "EONAN before got=%d eo_bad=%lld of %d xbad=%lld ty=%d rb=%lld\n",
                                           got, (long long)bbad, got * d, (long long)xbad, ty_dn, (long long)rb_dn);
                     }
-                    const int rcb = ((multi_sig)fnm)(got, ids42, ws42, wbs42, xs42, DFF, ys42, d);                    if (getenv("IN2_EONAN")) {
+                    const double _c0 = in2_now();
+                    const int rcb = ((multi_sig)fnm)(got, ids42, ws42, wbs42, xs42, DFF, ys42, d);
+                    if (getenv("IN2_DNCNT")) {
+                        static double _sum = 0.0; static long _n = 0; static double _mx = 0.0;
+                        #pragma omp atomic
+                        _sum += in2_now() - _c0;
+                        #pragma omp atomic
+                        ++_n;
+                        const double _dt = in2_now() - _c0;
+                        #pragma omp critical
+                        if (_dt > _mx) _mx = _dt;
+                        if ((_n % 256) == 0) fprintf(stderr, "DNCNT calls=%ld total=%.3f s avg=%.3f ms max=%.3f ms\n",
+                                                      _n, _sum, _sum / (double)_n * 1e3, _mx * 1e3);
+                    }                    if (getenv("IN2_EONAN")) {
                         int64_t abad = 0; int64_t fk = -1, fi = -1;
                         for (int k = 0; k < got; ++k)
                             for (int i = 0; i < d; ++i)

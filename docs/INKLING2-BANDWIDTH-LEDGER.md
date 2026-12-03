@@ -5724,3 +5724,25 @@ the join is paid for.**
 So `IN2_DOWN_CARD` stays opt-in. What would earn the default is not a faster kernel -- the kernel is proven and correct -- but keeping the
 activations resident and the result on device across the layer, so the join disappears. That is the next design question, not a retry of
 this one.
+
+#### The 1.8 s regression is join latency, not bandwidth: 0.68 ms per call x 48 calls per token (2026-12-03)
+
+`IN2_DNCNT` instruments the card down call itself (calls, total, avg, max):
+
+    DNCNT calls=256 total=1.688 s avg=6.593 ms max=1515.422 ms
+    DNCNT calls=512 total=1.850 s avg=3.613 ms
+    DNCNT calls=768 total=2.035 s avg=2.650 ms
+
+Steady state is (2035-1688)/(768-256) = **0.68 ms per call**, and the 1515 ms maximum is the first call only (8 slabs x 746 KB uploaded
+once). Against 42 MFLOP of work per call, 0.68 ms is three orders of magnitude of pure overhead: the mutex plus a stream synchronise,
+serialised across the 8 OpenMP threads.
+
+Rate: 768 calls for a 16-token forward = **48 calls per token** (2 per layer-token), so 64 tokens = 3072 calls x 0.68 ms ~= 2.1 s --
+which is exactly the measured 1.8 s gap against the CPU lane. Not the copies (36 KB in, 73 KB out), not the kernel, not the transfer:
+the number of joins.
+
+So the fix is not a faster kernel and not residency of every slab. It is **fewer calls**: the API already takes per-entry slab,
+activation and output pointers, so one call can carry every (expert, token) pair of a layer instead of one call per (layer, token).
+At got=8 and 64 tokens that is 512 entries per layer -- 2 calls per layer instead of 128, roughly **32x fewer joins** -- and it needs
+`Q2_MULTI_MAX` raised from 32 and the engine to gather the per-token pointers it already has. The kernel is untouched: it is proven
+correct at 18431/18432 rows and the byte bug is fixed.
