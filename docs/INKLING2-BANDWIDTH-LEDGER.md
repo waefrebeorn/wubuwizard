@@ -7860,3 +7860,30 @@ What survives from the batch idea, and it is worth having: the three MoE role ac
 those CAN be stacked into one submission (one fence instead of three, the 71 us x 2 fixed cost I measured) -- a ~3.4 ms a
 token change with no fidelity risk, and a natural place to use the n_tok=3 kernel if the gate_up groups were ever done on
 the CPU.
+
+#### The dense path is call-overhead-bound, not byte-bound: 586 MB a token in 168 calls, every weight read 3x or 9x
+
+`IN2_NTLOG` prints one line per dense projection with the weight's file offset, so a single generated token's reads can be
+grouped by tensor instead of dividing a total by a footprint. One token's decode:
+
+    dense calls        168
+    bytes              586 MB      (NOT the 2313.7 MB the old census reported -- that counted prefill too)
+    distinct tensors   28          
+    read-counts        14 tensors read 3x a token, 14 tensors read 9x a token
+
+So the redundancy is real, every dense weight is fetched at least three times, and the ratio I first computed was right
+about repetition and wrong about magnitude because the total was inflated by prefill traffic.
+
+The number that matters is the per-call one: **586 MB over 168 calls is 3.5 MB a call in 199 us**, i.e. 17.5 GB/s. That is
+not a bandwidth number -- this box does 30-60 GB/s single-threaded and the kernel measures 2.56x cheaper when three calls
+become one. A call that reads 3.5 MB and takes 199 us is spending most of it on everything else a call costs: entering the
+parallel region, the dispatch, the per-call setup. 168 calls x ~100 us of setup is 17 of the 33.5 ms.
+
+That also explains, at last, why all three earlier null results were null. q8_K activations, int8 maddubs and a cheaper
+block body each changed the BYTES or the ARITHMETIC of a call while leaving the call count at 168. Nothing that keeps 168
+calls a token can win, no matter how well the inside of a call is written -- and NTBENCH's 3-calls-to-1 measuring 2.56x is
+the same effect in miniature.
+
+The target is therefore the call count: 168 -> 56 a token by stacking the three simultaneous role passes, which is what
+IN2_ROLEORD proved is possible (same dense-call stamp for all three, so no ordering constraint). Expected ~2.5x on 33.5 ms:
+about 20 ms of a 125 ms token, and this time the mechanism is measured rather than inferred.

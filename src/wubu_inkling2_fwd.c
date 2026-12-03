@@ -4340,6 +4340,11 @@ int in2_matvec_nt(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
      * the per-type cost and made a 192-call type look cheap. */
     const double _tw0 = (g_ph_on == 1) ? omp_get_wtime() : 0.0;
     ++in2_nt_calls;
+    /* NTLOG: one line per dense projection, with the weight's file offset so a single token's reads can be grouped by
+     * tensor. Dividing a byte total by a weight footprint is how I got 2.99x and could not say where it came from. */
+    if (getenv("IN2_NTLOG"))
+        fprintf(stderr, "NTLOG off=%lld ty=%d n_in=%d n_out=%d nt=%d\n", (long long) t->file_offset,
+                t->info ? (int) t->info->ggml_type : -1, n_in, n_out, nt);
     const int rc = in2_matvec_nt_impl(ctx, t, X, nt, n_in, n_out, Y);
     if (_tw0 > 0.0) {
         const int ty = (t && t->info && t->info->ggml_type >= 0 && t->info->ggml_type < 64) ? (int)t->info->ggml_type : 63;
