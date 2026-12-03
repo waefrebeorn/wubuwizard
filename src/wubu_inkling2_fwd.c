@@ -5207,7 +5207,7 @@ static void in2_moe_resident_fill(gguf_ctx *ctx, const wubu_inkling2_model_t *m,
     /* Refuse the combination that computes wrong numbers: the batched MoE entry walks slabs at its own idea of the block
      * stride, while an arena slab is raw file layout. Measured: identical text until token 5, then it diverges
      * (152652 -> 149876) -- so residency is switched off here rather than silently producing different tokens. */
-    if (getenv("IN2_MOE_BATCH_1T")) {
+    if (getenv("IN2_MOE_BATCH_1T") && !getenv("IN2_LANE_SUB")) {
         fprintf(stderr, "[RESIDENT] disabled: IN2_MOE_BATCH_1T walks padded slabs, arena slabs are raw (diverges at token 5)\n");
         dead = 1;
         return;
@@ -5622,7 +5622,29 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
                         }
                         if (okall) {
 in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\n", il);
-                            const int r1 = in2_gpu_moe_batch_res(ty_b, ids, srcs, got, wb_b, act_b, ab, gy, d, 2 * DFF);
+                            int r1;
+                            /* One submit per expert, ONE join per layer: exactly the configuration tools/gpu_res_layer
+                             * measured at 0.541 ms/layer with 24/24 parity. The lane takes float activations, so the q8_K
+                             * block pass above is only needed by the padded-stride batch entry this replaces. */
+                            static void *ls_fn, *lj_fn;
+                            if (!ls_fn && g_wubu_cuda_mod) {
+                                ls_fn = (void *) (size_t) GetProcAddress(g_wubu_cuda_mod, "wubu_cuda_lane_submit");
+                                lj_fn = (void *) (size_t) GetProcAddress(g_wubu_cuda_mod, "wubu_cuda_lane_join");
+                            }
+                            if (getenv("IN2_LANE_SUB") && ls_fn && lj_fn) {
+                                typedef int (*lsub_t)(int, long long, const void *, unsigned long long, const float *, int, float *, int);
+                                typedef int (*ljoin_t)(void);
+                                int ok2 = 1;
+                                for (int k = 0; ok2 && k < got; ++k)
+                                    if (((lsub_t) ls_fn)(ty_b, (long long) ids[k], srcs[k], (unsigned long long) wb_b,
+                                                         x + (size_t) t * d, d, gy + (size_t) (2 * DFF) * k, 2 * DFF) != 0)
+                                        ok2 = 0;
+                                if (ok2) ok2 = (((ljoin_t) lj_fn)() == 0);
+                                r1 = ok2 ? 0 : -1;
+                                if (getenv("IN2_GPU_TRACE"))
+                                    fprintf(stderr, "LANE_SUB il=%d got=%d rc=%d\n", il, got, r1);
+                            } else
+                                r1 = in2_gpu_moe_batch_res(ty_b, ids, srcs, got, wb_b, act_b, ab, gy, d, 2 * DFF);
                             if (r1 != 0 && !ty19_b)
                                 okall = (in2_gpu_moe_batch(ty_b, srcs, got, wb_b, act_b, ab, gy, d, 2 * DFF) == 0);
                             else if (r1 != 0 && getenv("IN2_GPU_TRACE"))

@@ -3429,3 +3429,41 @@ is what caught the divergence a few minutes ago.
 Not written yet, deliberately: the combine tail is the hottest loop in the model and a half-edited version of it is exactly how
 the ty17 partition and the ty19 grid shipped broken. The seam is now specified down to the argument list, which is the part that
 cost the most time to establish.
+
+#### KTransformers says physical cores; measured here it is the P-cores, and the peak is sharp (2026-12-02)
+
+Source (user-supplied): https://github.com/kvcache-ai/ktransformers -- "A Flexible Framework for Experiencing Cutting-edge
+LLM Inference/Fine-tune Optimizations", MADSys Lab @ Tsinghua. The X post that pointed at it is about CPU+GPU heterogeneous
+inference with INT4/INT8 and MoE expert scheduling, which is the same problem as this ledger's, from the other direction: they
+hold experts on the CPU and stream the rest to a GPU; this ledger tried to hold everything on the GPU.
+
+What their docs actually say, and what it costs here:
+
+- **AVX2-only is a supported backend**, not a degraded one (`doc/en/kt-kernel/AVX2-Tutorial.md`, Mar 2026; env
+  `KT_RAWINT4_BACKEND=avx2`, `CPUINFER_CPU_INSTRUCT=AVX2`). Requirement is x86-64 + AVX2 + FMA (Haswell 2013+), which this
+  box meets -- so the 12 GMAC/s `ROWSQ8` number is a defect in our kernel, not a hardware ceiling.
+- **`--kt-cpuinfer` is set to the number of PHYSICAL cores**, and `--kt-threadpool-count` to the number of NUMA nodes (1 here).
+- They are explicit that **memory bandwidth is usually the bottleneck**.
+- Their expert-scheduling doc (`experts-sched-Tutorial.md`) ranks placement strategies: **frequency** beats **uniform** at every
+  GPU-expert ratio below 100 % (20 %: 58.75 vs 60.28; 90 %: 88.82 vs 107.15 tok/s on their 4x4090 box), with
+  `--kt-enable-dynamic-expert-update` on prefill.
+
+Measured here, same binary, 16 tokens, mean of last 6, golden ids unchanged in every run:
+
+| threads | tok/s |
+|---|---|
+| 6 | 8.96 |
+| 7 | 8.66 |
+| **8** | **11.40** |
+| 9 | 10.20 |
+| 10 | 10.21 |
+| 16 (physical) | 9.78 |
+| 24 (logical) | 10.42 |
+
+The peak is **8**, which is this chip's P-core count (8P + 8E, 16 physical, 24 logical), and the cliff between 7 and 8 is sharp
+enough to be scheduling, not arithmetic: 2304 rows / 8 = 288 exactly. Going from the 24-thread default to 8 is **+10 %** with no
+code change -- and it is the same advice KTransformers gives, arrived at independently.
+
+So: the thread count is the cheapest real win found all session, and the KTransformers frequency-placement result says the next
+one is to put the *most activated* experts on the card rather than all of them equally -- which is measurable here with the
+existing route data (`route=0` timings already show routing is free).
