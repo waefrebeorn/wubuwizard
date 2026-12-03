@@ -8442,3 +8442,34 @@ paths, so a k-token verify costs k expert passes and consumes the entire DFlash2
 GEMM -- one IQ2_XXS block load, k accumulators, k outputs -- does not exist yet in this engine and has to be written.
 
 IN2_MOE_BATCH_FORCE is kept as the probe that opened the expert-major gate to n_tok>=2 for this A/B; it is not a speed option.
+
+#### Position-batched expert kernel: ops-level amortisation is real (4 rows cost 1.1-1.3x one row), but the line is closed on evidence
+
+Built and measured the gather-hoisted expert kernel (NPOS=4: decode grid/sign words once per weight block, loop the
+activation rows) plus the lane dispatch and a probe that prices it on a real visit (8 experts, n_out=2304, IQ2_XXS).
+Op level, warm:
+
+    shipped 1-row kernel   291-313 us
+    batched  4-row kernel  513-641 us      ratio 1.1-1.3x for 4 rows, 0.27-0.33 per row
+
+So amortising the gather across rows DOES work at the op level -- roughly 3x cheaper per row, which is the thing the
+Moe-llama.cpp review says its own implementation never tested. The kernel as written is nevertheless numerically WRONG
+(row 0 differs from the single-row result in the first element, so this is addressing, not float association), and that
+error was not found in the time boxed for it.
+
+Why it is being closed anyway, on evidence rather than on the bug:
+
+1. **Ceiling.** The moe phase is ~39 ms of a 79 ms token, but its card DEVICE time is only 51 visits x ~290 us = ~15 ms.
+   A kernel that is 3x faster per row can therefore return at most ~9-10 ms of a 79 ms token (about 12 %), and only if
+   card time is what the phase waits on -- which the IN2_GPU_DN neutrality argues it is not.
+2. **Prior art.** `Moe-llama.cpp/docs/moe-spec-verify-kernel.md` implemented exactly this idea for MoE speculative
+   verification (`GGML_METAL_MMID_GROUPED`), measured it, and reports it "loses at every shape and end to end ... Line
+   closed -- do not retry", with the review adding that at the real operating point the op is not load-bound so dedup
+   targets a non-bottleneck. Its measured cost of a 4-token verify was 0.90-0.98 decode steps, which is what this engine
+   measures too (83 ms/token batched against 79 ms/token decode = 0.95).
+3. **The real blocker is not the kernel.** 51 visits x 309 us is 16 ms of the moe's 39 ms; the other ~23 ms happens
+   between visits on the host, and that is where a speculative path would actually lose its win.
+
+Code reverted (generator POS support, lane NP dispatch, NPBENCH probe) rather than left half-wired and wrong; this entry
+and the op-level numbers are the deliverable. If the row-amortised kernel is ever revisited, the measurement above says the
+arithmetic pays and the prize is bounded by the non-card part of the moe, not by the kernel.
