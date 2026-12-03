@@ -3311,3 +3311,20 @@ What the fill needs:
 Expected effect, from measurements already in hand rather than a projection: the per-token H2D and repack of a layer's 16 tensors
 disappears (that is the 0.3 GB/token that made `IN2_GPU_DN` lose), and the MoE cost becomes the resident 12.99 ms/token. The
 engine A/B and `tools/oracle_gate.sh` decide, not this paragraph.
+
+#### Residency fill written into the engine (2026-12-02)
+
+`in2_moe_resident_fill()` in `src/wubu_inkling2_fwd.c`, called at the top of `in2_moe_batch()`, gated by `IN2_MOE_RESIDENT`:
+per layer, per tensor, per expert it puts `wubu_inkling2_map_ptr(ctx, &sh)` into the arena under
+`ident = sh.file_offset` -- the exact number the resident call sites already pass, so no call site changed. It reports
+`[RESIDENT] layer N: puts, used of cap GB, slabs` to stderr, and if the pool cannot be created it says so once and lets the
+experts stream rather than pretending to be resident.
+
+Compiles into the engine (`make infer_unified` links clean). The A/B it needs cannot be run yet: **`tools/inkling_gen.c` has
+no Makefile target** -- `make tools/inkling_gen` falls through to the builtin rule and fails at link with the wrong object
+list, and grepping the Makefile for `inkling_gen` returns nothing. That is the same class as a doc naming a path that does not
+exist: the decode binary every tok/s number in this ledger came from cannot currently be rebuilt by the build system.
+
+So the state is: fill written and building, engine A/B blocked on a missing build target, and `MODEL_OBJ` is not the right
+dependency list for it (it names the 40-layer Qwen model, not the Inkling-2 forward pass). Restoring that target is the next
+concrete step, then `IN2_MOE_RESIDENT=1 IN2_GPU_EXPS=1` against the plain run, with `tools/oracle_gate.sh` as the judge.
