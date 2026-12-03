@@ -5021,3 +5021,30 @@ So the gap is one kernel and one condition:
 
 No CPU work is queued: the arithmetic on this box is AVX2+VNNI only, and the reference's own CPU lane requires AVX-512 that this i7 does
 not have. The card is the lever, and it is currently gated shut on a type check.
+
+#### ROOT CAUSE: prefill runs the per-token decode lane, where no batching and no GPU hook exists (2026-12-03)
+
+`IN2_REACH=1`, 64-token prefill, counted by lane:
+
+    REACH lane=3   24576      (64 tokens x 24 layers x 16 experts -- one call per expert per token)
+    REACH lane=1       0      (the batched gate/up lane, the only one with a GPU hook)
+
+So the 6.2 s `mlp_moe` block is 24,576 sequential expert calls in a chunk that could have been 384 batched ones, and the card is idle
+because the hook lives on lane 1. The source says the same thing from the decode side, in its own words at `:6034`:
+
+    "Decode runs THIS lane (3), not lane 1 -- which is why the card reported card=0 cpu=0 for a month: the GPU hook was
+     attached to a path decode never takes."
+
+Apply that sentence to prefill and it is the whole story: **an offload that is attached to a lane the hot path does not enter is worth exactly
+zero, and every phase counter will happily report that zero as though it were a measurement.** This is the twelve-dead-switch rule caught
+in the act for the thirteenth time -- and this time the dead switch is the main one.
+
+Nothing about the card needs redesigning to fix it. `in2_moe_gpu_gate_up` handles `nb > 1` already (`:648` -> `wubu_cuda_resident_iq2_q8k_nt`),
+and lane 1 gathers `nb` tokens of one expert into `Xe` before the call. The work is to make the hot path *take* lane 1: either route a
+prefill chunk through it, or give lane 3 the same batch of tokens per expert. The second is smaller and touches one loop.
+
+Order from here:
+1. In lane 3, loop tokens inside and experts outside (it already iterates per expert per token; swapping costs nothing) so `nb` becomes the
+   chunk length and the existing lane-1 call shape applies.
+2. Then -- and only then -- `IN2_MOE_GPU=1` has something to switch on, and its parity check against the CPU answer has to pass on real
+   weights before a single timing is quoted.
