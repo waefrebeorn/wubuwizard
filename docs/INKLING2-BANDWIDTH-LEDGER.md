@@ -4241,3 +4241,32 @@ type I spent hours on -- is only 597 MB of the 3.7 GB per token, i.e. 16 % of th
 
 Entry point for the GPU work, already in the tree and unused by this path: `src/cuda_kernels.cu:29 wubu_cuda_matmul()`, a correct
 cuBLAS SGEMM wrapper for GGUF's column-major [K,N] weights (`op(A)=T, op(B)=N, ld=K`). GPU GEMMs here are a wiring job, not research.
+
+#### THE GPU GEMM NUMBER: 20x the CPU, from a wrapper that was never linked (2026-12-03)
+
+`tools/gpu_gemm_bench.cu` links `src/cuda_kernels.o` directly and calls the engine's own `wubu_cuda_matmul` (cuBLAS SGEMM, GGUF
+column-major weights, `op(A)=T, op(B)=N, ld=K`):
+
+    GEMM M=1024 N=2304 K=2304   f32   4.660 ms  2333 GFLOP/s  1167 GMAC/s
+                                TF32  4.480 ms  2427 GFLOP/s  1213 GMAC/s
+    GEMM M=1    N=2304 K=2304   f32   0.022 ms   475 GFLOP/s   238 GMAC/s
+
+    CPU aggregate (measured, PHASE_RATE / PHASE_BYTES):                        57 GMAC/s
+
+**20.5x on the prefill shape.** The 414 tok/s prefill target needs 1.4 TMAC/s; this wrapper does 1.17-1.21 TMAC/s f32/TF32 on the tile
+that matters, i.e. **the target is inside reach of a GEMM that already exists in the tree.**
+
+Two findings that matter more than the speed:
+
+1. **`wubu_cuda_matmul` is not in the built library.** `nm -D lib/libwubu_cuda.so` shows 104 `wubu_cuda_*` symbols and no `matmul`;
+   `nm src/cuda_kernels.o` (Nov 30) shows it as a defined text symbol. `dlsym` fails, which is how it was found. The GPU GEMM was
+   written, compiled into an object, and then never linked -- so every earlier "GPU" experiment in this session went through the per-type
+   GEMV lanes and never touched the one kernel with tensor-core throughput. That is the same dead-code class as the ten dead switches,
+   at the library boundary.
+2. **Decode is not a GEMM problem.** At M=1 the card does 238 GMAC/s with weights already resident, so the arithmetic is free; decode at
+   nt=1 is bound by streaming 3.70 GB/token over PCIe (15.3 GB/s pageable, 18.6 pinned) = ~200 ms, worse than the CPU's 73 ms. Decode
+   must keep the CPU or keep experts resident; prefill is where the card wins 20x.
+
+Next step, now fully specified: link `cuda_kernels.o` (plus the flash-attn objects) into `libwubu_cuda.so`, dequantise each projection
+once per prefill batch into a reusable VRAM buffer, and call `wubu_cuda_matmul` for `nt > 64`; keep `nt == 1` on `rows_*`. Gate with
+`tools/oracle_gate.sh`; TF32 is a numerics change and must be justified against `tools/logit_cmp`, not against exact ids.
