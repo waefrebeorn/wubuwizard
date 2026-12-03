@@ -7592,3 +7592,35 @@ latency-bound, not throughput-bound. That is why `wubu_iq_rows1` exists -- and i
 step, which is the same fidelity trade in a different place.
 
 Recorded so the next attempt starts from "decode is the cost" rather than from another activation format.
+
+#### After gate_up is on the card, the down projection is 97.7 % of what is left -- and it is ty42, not one of the four
+
+`IN2_PARTS` with the lane on, 32 tokens:
+
+    CPU   expert work 17.645 s   gu 73.1 %  dn 26.7 %
+    CARD  expert work  5.196 s   gu  0.2 %  dn 97.7 %   (region thread-time 5.457 s / 32 tok / 8 thr = 20 ms a token)
+
+So the card took the gate_up and left the down projection as essentially all of the remaining expert work: **~20 ms of a
+95 ms token**, moving **143 MB a token** (24 layers x 8 experts x 2304 rows x 324 B). At the lane's measured 55 GB/s that
+is 2.6 ms, plus 24 dispatches of ~120 us of non-GPU overhead -- roughly 5.5 ms, a ~15 ms a token win, and it is also the
+only way the card stops being idle for 90 % of the decode: gate_up -> activation -> down is a chain, so no amount of
+splitting or cross-layer pipelining keeps the card busy without it.
+
+The blocker was never the kernel, it was the format: down is **ty42 Q2_0** (`DOWN2 ty=42 K=1152 n_out=2304 rb=324`, and
+ty40 on some layers), an 18-byte block -- f16 scale + 16 bytes of 2-bit quants, four per byte,
+`value = (q - 1) * d` -- and K=1152 is not a multiple of 256, so the lane's `(n_in % 256)` guard refuses it before any
+kernel is even considered. Q2_0 needs 64-element blocks, which 1152 satisfies 18 times over.
+
+**Landed this round:** `shaders/q2_0_gemm.comp` + `.spv` (5,620 B, glslangValidator 0 errors) -- the decode in-kernel, no
+codebook, so it is hand-written rather than generated (there is nothing for a generator to keep in sync). The activation
+is deliberately **f32**: the CPU's down projector is `dot_row_q2_0` (fused, f32), so quantising it would change tokens,
+which is exactly what q8_K did to the dense path (0.01-8.54 % a row).
+
+**Next, and it is plumbing, not design:** Q2_0's block payload is already exactly one `uvec4` and its scales one f32 per
+block, so the upload is a copy plus an f16->f32 convert; the group descriptor layout and pipeline layout can be reused
+outright if the shader's bindings match the IQ group's order (0 payload, 1 wd, 2 activation, 3 unused, 4 y, 5 expo, push
+constants n_rows/nblk/n_out) -- which is why the kernel was written to that order. Then `in2_moe_expert_one` needs a third
+stage: gu -> act -> down, with the down of all eight experts dispatched as one group after the act pass.
+
+Also measured and dismissed: more threads is not the answer to this being decode-bound. 8 threads 7.49 tok/s, 12 -> 5.82,
+16 -> 5.98, 20 -> 4.69. The 8 P-core cap is right; the E-cores make it worse by stealing the memory the P-cores need.
