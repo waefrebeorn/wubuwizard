@@ -2968,3 +2968,25 @@ lane**, not a fourth bespoke quant kernel. Coverage, measured from the offset ta
 `include/wubu_f16_bits.h` (integer-only, exhaustively proven by `tools/f16_oracle.c`). Parity is unchanged at **1.402e-07**,
 which is the point: the tool's job is to decode the Q2_0 *block layout* independently, and re-owning the bit-level split added
 no independence, only a fourth copy.
+
+### Retraction: the f16 lane cannot hold the experts, so the quant kernels are not optional (2026-12-02)
+
+Last section said the uncovered types (ty40/ty17/ty22) should be routed through the resident f16 lane. That is wrong, and the
+element counts say so plainly -- measured from the GGUF dims, not estimated:
+
+    ty42  17 tensors  1.62 GB   5.78 G elems  0.281 B/elem   f16 copy 11.55 GB
+    ty40   7 tensors  1.34 GB   2.38 G elems  0.562 B/elem   f16 copy  4.76 GB
+    ty16   7 tensors  1.23 GB   4.76 G elems  0.258 B/elem   f16 copy  9.51 GB
+    ty17   6 tensors  1.18 GB   4.08 G elems  0.289 B/elem   f16 copy  8.15 GB
+    ty22   5 tensors  1.09 GB   3.40 G elems  0.320 B/elem   f16 copy  6.79 GB
+    ty19   6 tensors  0.80 GB   4.08 G elems  0.195 B/elem   f16 copy  8.15 GB
+    ---------------------------------------------------------------------------
+    all experts      7.25 GB  24.46 G elems                    f16 copy 48.92 GB   (card: 8.18 GB)
+
+The f16 lane is a **dense-weight** lane: 3.22 GB of dense set fits as f16, 24.46 G expert elements do not fit at 6.7x the card
+in any arrangement. So for the MoE the quantised resident kernels are the only option, and the 3.65-of-7.26 GB coverage gap is
+a real one that has to be closed with kernels written to the same standard as Q2_0 now is: one thread per row, `float4`
+activations, `__launch_bounds__` with the ptxas number checked, parity against an independently decoded reference.
+
+Priority by volume: **ty40 NVFP4 1.34 GB** first (its CPU path is the slowest, 1.74 G weights/s, so the card has the most to
+gain there), then ty17 1.18 GB, then ty22 1.09 GB.
