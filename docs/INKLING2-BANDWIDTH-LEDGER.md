@@ -6569,3 +6569,27 @@ Verified state after the restore, freshly built:
 
 So the block-outer path remains slower even on the corrected build, and its parity is 3e-07 rather than exact. Neither number changes the conclusion -- the
 refactor is refused -- but both change what may honestly be claimed, and the earlier claim was wrong.
+
+#### Per-type measurement localises the cost to IQ dequant: 11.8 vs 26.7 G weights/s (2026-12-03)
+
+`IN2_TIMETY=1` prints per-type spans; the engine's own numbers for one 8-token decode, per expert-sized row job (n_out=2304, n_in=2304):
+
+    ROWSQ8 ty=16 (IQ2_XXS)  128 calls  0.058 s  449.8 us/call
+    ROWSQ8 ty=17 (IQ2_XS)   128 calls  0.045 s  348.3 us/call
+    ROWSQ8 ty=19 (IQ1_S)    128 calls  0.048 s  375.5 us/call
+    ROWSQ8 ty=22            128 calls  0.068 s  530.1 us/call
+
+Against the q8_0 probe's per-row call on the same shape (199 us), **IQ2_XXS costs 2.3x more time for the same MACs**: 11.8 G weights/s versus 26.7 G
+weights/s. Per *byte* it is worse still -- the IQ2 slab is 4x smaller, so per byte of weight read the IQ path is roughly 9x slower than q8_0.
+
+That is the compute side the batching experiments could not touch, and it is where the engine's 78 ms/token actually goes: not into moving bytes (the
+generic batch path measured 26-32 GB/s against a 50.7 GB/s DRAM, so it is not saturating memory), but into expanding 2-bit grid-coded weights into
+something a dot product can consume.
+
+Two honest caveats recorded with it: the search result pointing at "Faster one-token IQ2_XXS rows on AVX2" resolved to an unrelated renumbered issue when
+fetched, so no technique from it is claimed here; and the per-type table counts leaf spans with the depth guard described at `wubu_iq_c11.c:1944`, so the
+numbers are per kernel and do not double count the parallel region.
+
+Next lever, stated as a hypothesis to test rather than a plan: the IQ row path expands grid codes per call. A one-token row job could instead cache the
+expanded int8 quants for the hot expert slab and reuse them across the tokens that hit the same expert -- which is arithmetic saved, not re-ordered, and is
+the only class of change the measurements leave open.
