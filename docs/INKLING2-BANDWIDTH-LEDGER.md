@@ -8370,3 +8370,29 @@ sustaining roughly **392 G integer ops/s** -- it is ALU bound, at 38 GB/s where 
 That fixes what the next attempt must be, and it is not a knob: the decode needs the 4-byte-integer dot (OpSDot / dp4a) so
 four weights retire per instruction instead of one, which is a 4x arithmetic reduction and the only change with enough
 headroom to matter. SPLIT tuning (already swept, 4 is best) changes the parallelism around a bottleneck that is arithmetic.
+
+#### Both GPUs exist and the second one cannot carry this kernel -- but the idle 5050 says where the time really goes
+
+The Vulkan lane had always picked a DISCRETE device, which on this box is the RTX 5050 -- the same card the CUDA lane uses
+for the dense projections. `vulkaninfo` shows three devices (Intel(R) Graphics RPL-S, the RTX 5050, llvmpipe), and the
+integrated one had done nothing for the entire session. So the hypothesis was worth its measurement: put the experts on the
+iGPU, keep dense work on the 5050, and let two GPUs work at once.
+
+The lane now takes IN2_VK_DEV=integrated|discrete|cpu|<substring>, and the iGPU runs the SAME shaders with the SAME tokens
+(`IDS ... 155893`), so the path is real and correct. The number kills the idea:
+
+    experts on RTX 5050 (default)    8.8 tok/s      309 us a visit
+    experts on Intel iGPU            1.25 tok/s     ~15.7 ms a visit
+
+51 visits a token, so the iGPU is ~51x slower per visit, not the ~7x a compute-only comparison would predict: every visit
+uploads 10.95 MB into the lane's host-visible buffer, and the iGPU pays that through host memory where the discrete card has
+its own VRAM. A split sized by that ratio would hand the iGPU 2 % of the experts, which is noise inside the run-to-run band.
+
+What the same measurement does establish is the more useful half: with the expert lane working on the 5050, `nvidia-smi`
+reports **13 % average utilisation (38-40 % peak) over a whole run**. The card is not saturated. The moe phase is 40.5 ms of
+a 79 ms token while its device time is 51 x ~290 us = ~15 ms, and the lane waits on a fence after every submission, so the
+card idles between visits while the host prepares the next one. That is where a 2x lives -- in keeping the queue fed, not in
+a second device.
+
+Recorded as a negative with its reason, because "there are two GPUs, use both" is correct as a statement about the hardware
+and wrong as a plan for this kernel.

@@ -192,9 +192,20 @@ int wubu_vk_ready(void) {
 
     uint32_t qfam = 0;
     int have_idp = 0;
+    /* Which GPU this lane gets. It used to be hard-wired to a DISCRETE device, which on this box is the RTX 5050 -- the
+     * same device the CUDA lane already uses for the dense projections, so the integrated GPU sat idle for the whole
+     * session while the expert lane and the dense lane serialised on one card. IN2_VK_DEV=integrated moves the experts to
+     * the iGPU so the two GPUs work at once; a plain substring (e.g. IN2_VK_DEV=Intel) also works. */
+    const char *want = getenv("IN2_VK_DEV");
     for (uint32_t d = 0; d < ndev && !L.phys; ++d) {
         VkPhysicalDeviceProperties pr; vkGetPhysicalDeviceProperties(devs[d], &pr);
-        if (pr.deviceType != VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU) continue;
+        int ok;
+        if (!want) ok = (pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+        else if (!strcmp(want, "integrated")) ok = (pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_INTEGRATED_GPU);
+        else if (!strcmp(want, "discrete"))   ok = (pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_DISCRETE_GPU);
+        else if (!strcmp(want, "cpu"))        ok = (pr.deviceType == VK_PHYSICAL_DEVICE_TYPE_CPU);
+        else ok = (strstr(pr.deviceName, want) != NULL);
+        if (!ok) continue;
         uint32_t nq = 0; vkGetPhysicalDeviceQueueFamilyProperties(devs[d], &nq, NULL);
         VkQueueFamilyProperties *qf = malloc(nq * sizeof(*qf));
         vkGetPhysicalDeviceQueueFamilyProperties(devs[d], &nq, qf);
@@ -210,7 +221,8 @@ int wubu_vk_ready(void) {
         }
     }
     free(devs);
-    if (!L.phys) { fprintf(stderr, "wubu_vk_lane: no discrete compute device\n"); return 0; }
+    fprintf(stderr, "wubu_vk_lane: selected device '%s'\n", L.devname);   /* which GPU the expert lane actually got */
+    if (!L.phys) { fprintf(stderr, "wubu_vk_lane: no matching compute device (IN2_VK_DEV=%s)\n", want ? want : "discrete"); return 0; }
 
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
