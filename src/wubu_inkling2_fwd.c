@@ -691,7 +691,17 @@ static int in2_moe_gpu_group(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *idx
                           const float *, int, float *const *, int);
     static grp_fn grp;
     if (!grp) { void *m = in2_cuda_mod(); grp = m ? (grp_fn) dlsym(m, "wubu_cuda_resident_iq2_group") : 0; }
-    if (!grp || ty != 16 || got <= 0 || got > 8 || n_out <= 0) return 0;
+    if (!grp || ty != 16 || got <= 0 || got > 8 || n_out <= 0) {
+        if (getenv("IN2_GRPWHY")) {
+            static long _d_ty = 0, _d_got = 0, _d_mod = 0;
+            if (!grp) ++_d_mod; else if (ty != 16) ++_d_ty; else ++_d_got;
+            static long _n = 0;
+            if ((++_n % 64) == 0)
+                fprintf(stderr, "GRPWHY declines=%ld (no_sym=%ld ty!=16=%ld got_out_of_range=%ld) last ty=%d got=%d n_out=%d\n",
+                        _n, _d_mod, _d_ty, _d_got, ty, got, n_out);
+        }
+        return 0;
+    }
     if (!getenv("IN2_MOE_GROUP")) return 0;
     const int64_t rb = gguf_raw_size(ty, d);
     const unsigned char *base = wubu_inkling2_map_ptr(ctx, t);
@@ -3163,6 +3173,21 @@ int in2_matvec_quant(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off
 {
     in2_tot_add(n_in, n_out);
     in2_tot_done();
+    if (getenv("IN2_MVCNT")) {   /* bucket by shape: the last call printed is not the distribution */
+        static long _gu = 0, _dn = 0, _ot = 0;
+        if (n_in == 2304 && n_out == 2304) {
+            #pragma omp atomic
+            ++_gu;
+        } else if (n_in == 1152 && n_out == 2304) {
+            #pragma omp atomic
+            ++_dn;
+        } else {
+            #pragma omp atomic
+            ++_ot;
+        }
+        if (((_gu + _dn + _ot) % 128) == 0)
+            fprintf(stderr, "MVCNT gu(2304->2304)=%ld dn(1152->2304)=%ld other=%ld\n", _gu, _dn, _ot);
+    }
     if (getenv("IN2_NT1_MT") && n_out >= 2) return in2_matvec_quant_mt(ctx, t, elem_off, x, n_out, n_in, y);
     IN2_PH_SCOPE(_ph5, 5);
     const double _q0 = in2_now();

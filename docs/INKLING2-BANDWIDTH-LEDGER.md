@@ -6039,3 +6039,37 @@ per-expert CPU gate/up dot actually get skipped? The earlier `IN2_PARTS` split s
 thirds of the CPU gate/up runs even when the card has already produced it. If those experts are being computed twice, that is the whole deficit -- and
 it is a control-flow bug on the consumer side, the same family as the `-1` offset and the blind `isfinite`: the expensive part is correct and the
 plumbing around it is not.
+
+#### WHY the card group never wins: 65 % of the gate/up layers are type 19 and the group path only accepts type 16 (2026-12-03)
+
+Counted, not assumed. `in2_moe_gpu_group` declines and the reason for each decline, on a 3-token run:
+
+    GRPWHY declines=64  no_sym=0  ty!=16=64  got_out_of_range=0  last ty=19 got=8 n_out=2304
+
+The guard is `if (!grp || ty != 16 || got <= 0 || got > 8 || n_out <= 0) return 0;`. Nothing is missing (no_sym=0), the expert count is in range
+(got=8), and **every decline is a type decline, with ty=19 (IQ1_S)**. Cross-checked against the CPU dot counts for the same 3 tokens:
+
+    default          gu=1128  dn=1126      (every gate/up on the CPU)
+    IN2_MOE_GROUP=1  gu= 734  dn=1136      (394 of 1128 removed = 35 %)
+
+So the card covers 35 % of gate/up work, and it was never a join cost, a scheduling problem, a probe, or a load-imbalance artefact -- those were all
+symptoms of a one-line type gate. The Model has a **mixed** expert quantisation: type 16 (IQ2_XXS) layers and type 19 (IQ1_S) layers, and the group
+path was written for the first only.
+
+The library already has the pieces for IQ1_S: `wubu_cuda_lane_submit(int ty, ...)` dispatches `case 19: nb_k = K / QK_K; blk_bytes = 50;` to
+`iq1s_gemv_kernel`, gated on `g_iq1s_ready` (uploaded by `wubu_cuda_upload_iq1s`, refusing with -98 when the grid is absent). So this is wiring an
+existing proven-shape kernel into the group path, not writing new arithmetic -- and it needs the same parity gate the other types got before they were
+trusted.
+
+Research, while looking for how the reference engines handle exactly this split:
+
+* **llama.cpp `--n-cpu-moe N` / `--cpu-moe`** -- the documented control for keeping expert tensors on the CPU while attention stays on the card;
+  `-ncmoe N` keeps the FIRST N layers' experts on the CPU. (freakyjolly.com/llama-cpp-moe-offload; HF blog "Performant local mixture-of-experts
+  CPU inference with GPU acceleration in llama.cpp".)
+* **llama.cpp issue #20757, two-tier GPU+RAM expert cache** -- baseline `--n-cpu-moe 24` measured **72.1 tok/s**, with pure CPU offload at ~0.5-1
+  tok/s on the same box; the whole thread is about eviction policy for a GPU-resident expert cache, i.e. the same design as this engine's slot table.
+* **FreeToken (arXiv 2608.16157)** -- "at small decode batches, expert execution is memory-bound: each token streams the routed expert weights once",
+  which is the 4.8 GB/token figure this ledger measured, stated as a property of the regime rather than a defect of one implementation.
+
+The pattern across all three: put experts where the bandwidth is, cache them on the card, and make the *dispatch* cover every type the model actually
+uses. The engine has the cache and the arithmetic; it is missing the second type.
