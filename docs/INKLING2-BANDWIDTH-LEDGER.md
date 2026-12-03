@@ -8068,3 +8068,28 @@ because a first-token log measures one-time VRAM uploads -- it reported 187 ms o
 tiny 2304x24 at 11.2 us for 9.5 GB/s. 10240 calls, 38 GB, 537 ms, 52.5 us a call: the big shapes are near the card's limit
 and the residual per-call overhead averages ~23 us, so batching submissions is worth ~4.8 ms a token, not the 12 I would have
 guessed. Residency of the down tensors is the larger and cheaper win.
+
+#### Steady state on the card is 82 ms a token (12.2 tok/s), and a third of it is a block no counter covers
+
+IN2_FWDSPLIT, card default, tokens 37-48 (all within 1 % of each other, so this is steady state and not a transient):
+
+    moe      40.1 ms/token   (49 %)
+    nt       17.7 ms/token   (21 %)   the dense projections, now on the card
+    OUTSIDE  24.0 ms/token   (30 %)   wall - moe - nt
+    wall     82 ms/token   = 12.2 tok/s
+
+Two things follow. First, the number I have been quoting -- 9.02/9.10 tok/s at 128 tokens -- is the END-TO-END average,
+including the first tokens where the card uploads the dense weights; steady state is 82 ms a token. Both are true and the
+distinction matters, because 12.2 is the number a change should be judged against and 9.0 is the number a user feels while
+the engine warms up.
+
+Second, the largest unexplained block is now OUTSIDE at 24 ms a token and 30 % of the wall -- bigger than the down
+projection I was about to go and optimise, and bigger than the card's entire fence wait (15.7 ms). It is everything the two
+counters do not cover: the LM head (234 MB, ~3.4 ms at 70 GB/s), attention's own projections, norms, softmax, sampling and
+the router. It has been 19-30 % of the wall in every profile this session and has never once been broken down, which makes
+it the honest next target rather than another pass at the experts.
+
+The down projection is also now measured properly under the card default: IN2_DOWN_CARD + IN2_DN_VK halves dn's thread time
+(5.190 -> 2.730 s over 32 tokens) and the region with it (5.408 -> 3.697 s), and the end-to-end rate does not move (9.00 vs
+9.02) -- so dn is not on the critical path at all, and the residency work I planned for it would buy nothing. That is a
+cancelled task, not a deferred one.
