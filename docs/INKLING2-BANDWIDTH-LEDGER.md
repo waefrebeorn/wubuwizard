@@ -8421,3 +8421,24 @@ Consequences, all of them cancellations rather than deferrals:
   routing and the mix. That is the next thing to bisect, and it has to be bisected with the same deletion method.
 
 Probe kept: IN2_SKIP_DN (tokens meaningless when set; it exists to price work, not to run).
+
+#### RETRACTION: there is no position amortisation in either moe path, and my "8 ms/token" was one noisy run
+
+I reported an 8.4x amortisation from a single pair of timings (n_tok=6 -> 5.5 s, n_tok=18 -> 5.6 s). Repeated properly, two
+reps each, same prompt cycle, rc=0 everywhere:
+
+    n_tok    default path    forced expert-major (IN2_MOE_BATCH + IN2_MOE_BATCH_FORCE)
+      6        4.3 s            4.1 s
+     18        5.3 s            5.8 s
+    slope    83 ms/token     142 ms/token
+
+So the required conclusion is the opposite of what I said: the expert-major path is **worse** at the small batches a
+speculative verify would use (142 vs 83 ms/token), and the default path runs at 83 ms/token against a 79 ms/token single-token
+decode -- i.e. **batching positions buys about 5 %, not 8x**. The single-sample difference that looked like a breakthrough was
+noise; a 0.1 s gap over 12 tokens is inside the run-to-run band, and I should have repeated it before announcing it.
+
+Corrected statement of the blocker, which is what the draft-model survey depends on: weights are re-read per position in BOTH
+paths, so a k-token verify costs k expert passes and consumes the entire DFlash2/MTP acceptance win. The amortising expert
+GEMM -- one IQ2_XXS block load, k accumulators, k outputs -- does not exist yet in this engine and has to be written.
+
+IN2_MOE_BATCH_FORCE is kept as the probe that opened the expert-major gate to n_tok>=2 for this A/B; it is not a speed option.

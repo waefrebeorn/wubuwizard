@@ -6413,7 +6413,10 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
      * for long prompts was paying that regression on every prefill. Re-measured today at 256 tokens: 0.976
      * ms/token/layer bucketed against 0.745 with IN2_MOE_1T, and the per-token figure matches the 16-token case (0.71),
      * so the "batching" was the entire difference between short and long prompts. IN2_MOE_BATCH=1 restores it for A/B. */
-    if ((n_tok >= 64 || (n_tok == 1 && getenv("IN2_MOE_BATCH_1T"))) && getenv("IN2_MOE_BATCH") && !getenv("IN2_MOE_1T")) {
+    /* IN2_MOE_BATCH_FORCE opens the expert-major path to the small batches a speculative verify would use (k = 2..16).
+     * The gate was 64 because that is where prefill lives; a verify pass never gets there. */
+    if ((n_tok >= 64 || (n_tok == 1 && getenv("IN2_MOE_BATCH_1T")) || (n_tok >= 2 && getenv("IN2_MOE_BATCH_FORCE")))
+        && getenv("IN2_MOE_BATCH") && !getenv("IN2_MOE_1T")) {
         rc = in2_moe_batch(ctx, m, cfg, il, x, n_tok, out, Wr, cb, gs, ds);
         free(cb); free(gs); free(ds); free(gu); free(dn); free(g); free(act); free(eo);
         if (getenv("IN2_TIME"))
