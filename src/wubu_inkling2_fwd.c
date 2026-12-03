@@ -1825,10 +1825,45 @@ static long in2_gemv_min_macs(void)
  * times -- that is the measured 1.36x at B=4 instead of the ~4x the traffic allows. This wrapper quantises each token row
  * and fills the pointer arrays so one call serves all of them. Not yet called: the call sites need the activation block
  * handed in as nt contiguous rows, which is exactly how h/xn are laid out. */
+/* One owner of the card GEMM. Returns 1 if the projection ran on the card, 0 if the switch is off or below threshold.
+ * Under IN2_GPU_GEMM there is NO CPU fallback: a card failure aborts, because a silent fallback makes every timing CPU-bound
+ * by construction and that is how a "GPU" number was published about a path that was 88 % CPU. */
+static void *in2_cuda_mod(void);   /* sole owner of the CUDA dlopen handle; defined far below */
+static int in2_gpu_gemm_try(int ty, const void *w, int64_t rb, int n_in, int n_out,
+                            const float *X, int nt, float *Y)
+{
+    const char *e = getenv("IN2_GPU_GEMM");
+    const int min = e ? atoi(e) : 0;
+    if (min <= 0 || nt < min || ty <= 0) return 0;
+    static int (*fn)(const float *, int, int, const float *, int, float *);
+    static int tried;
+    if (!tried) {
+        tried = 1;
+        void *m = in2_cuda_mod();
+        fn = m ? (int (*)(const float *, int, int, const float *, int, float *)) dlsym(m, "wubu_cuda_gemm_f32") : 0;
+        if (!fn) { fprintf(stderr, "[GPU_GEMM] FATAL: library does not export wubu_cuda_gemm_f32\n"); abort(); }
+    }
+    float *Wf = (float *) malloc(sizeof(float) * (size_t) n_out * (size_t) n_in);
+    if (!Wf) return 0;
+    for (int o = 0; o < n_out; ++o)
+        gguf_dequantize((const uint8_t *) w + (size_t) o * (size_t) rb, ty, n_in, Wf + (size_t) o * (size_t) n_in);
+    const double t0 = in2_now();
+    const int rc = fn(X, nt, n_in, Wf, n_out, Y);
+    const double dt = in2_now() - t0;
+    free(Wf);
+    if (rc != 0) { fprintf(stderr, "[GPU_GEMM] FATAL ty=%d nt=%d %dx%d rc=%d\n", ty, nt, n_out, n_in, rc); abort(); }
+    in2_gpu_gemm_sec += dt; in2_gpu_gemm_calls += 1;
+    { static int said; if (said++ < 3)
+        fprintf(stderr, "[GPU_GEMM] ty=%d nt=%d %dx%d %.2f ms %.0f GMAC/s\n", ty, nt, n_out, n_in, dt * 1e3,
+                dt > 0 ? (double) nt * n_in * n_out / 1e9 / dt : 0.0); }
+    return 1;
+}
+
 static int in2_rows_q8_nt(int ty, const void *w, int64_t rb, int n_in, int n_out,
                           const float *X, int nt, float *Y)
 {
     if ((n_in % 256) != 0 || n_out <= 0 || !w || nt < 1 || nt > 16) return 0;
+    if (in2_gpu_gemm_try(ty, w, rb, n_in, n_out, X, nt, Y)) return 1;
     /* The activation format is the type's, not this function's: wubu_iq_act_kind says 8 takes block_q8_0 while 19/14
      * take block_q8_K. Quantising q8_0 weights against q8_K activations -- which is what this did on its first call
      * site -- reads the activation as if it had 4x the blocks, and the whole run decodes token 0. */
@@ -1978,51 +2013,11 @@ int in2_matvec_nt3(gguf_ctx *ctx, const wubu_in2_tensor_t *ct0, const float *x0,
     return 1;
 }
 
-static void *in2_cuda_mod(void);   /* sole owner of the CUDA dlopen handle; defined far below, used by the GEMM branch */
+static int in2_gpu_gemm_try(int ty, const void *w, int64_t rb, int n_in, int n_out, const float *X, int nt, float *Y);
 static void in2_gemv_rows(int nt, int n_in, int n_out, int64_t rb,
                           const uint8_t *src, const float *X, float *Y, in2_dot_row_fn dot, int ty)
 {
-    /* IN2_GPU_GEMM=<n>: for nt >= n, dequantise the projection once to f32 and run it as a cuBLAS GEMM. The weight-side cost
-     * (dequant + H2D) is paid once per batch while the CPU pays its row dots nt times, which is why this only pays for prefill.
-     * Gated twice: nothing happens unless the library really exports the entry point, and a run that achieves less than 300
-     * GMAC/s prints UNVALIDATED rather than being quoted as a GPU result. */
-    { const char *_e = getenv("IN2_GPU_GEMM"); const int _min = _e ? atoi(_e) : 0;
-      if (_min > 0 && nt >= _min && ty > 0) {
-          static void *fn; static int tried;
-          if (!tried) { tried = 1; void *m = in2_cuda_mod(); fn = m ? dlsym(m, "wubu_cuda_gemm_f32") : 0;
-                        if (!fn) { fprintf(stderr, "[GPU_GEMM] FATAL: library does not export wubu_cuda_gemm_f32\n"); abort(); } }
-          if (fn) {
-              float *Wf = (float *) malloc(sizeof(float) * (size_t) n_out * (size_t) n_in);
-              if (Wf) {
-                  for (int o = 0; o < n_out; ++o)
-                      gguf_dequantize(src + (size_t) o * (size_t) rb, ty, n_in, Wf + (size_t) o * (size_t) n_in);
-                  const double t0 = in2_now();
-                  const int rc = ((int (*)(const float *, int, int, const float *, int, float *)) fn)
-                                     (X, nt, n_in, Wf, n_out, Y);
-                  const double dt = in2_now() - t0;
-                  free(Wf);
-                  const double gmacs = (double) nt * (double) n_in * (double) n_out / 1e9;
-                  static int said;
-                  if (said++ < 4) fprintf(stderr, "[GPU_GEMM] ty=%d nt=%d %dx%d %.2f ms %.0f GMAC/s rc=%d\n",
-                                          ty, nt, n_out, n_in, dt * 1e3, dt > 0 ? gmacs / dt : 0.0, rc);
-                  /* A completed GEMM is already correct, so USE it: falling back re-did the same projection on the CPU and
-                   * paid for both (measured: 15.09 s against 14.13 s with the old fallback). Only shout when it was slower than
-                   * the CPU it replaced, so a slow shape is visible without being silently wasted. */
-                  /* HARD GATE. A CPU fallback inside a "GPU" run makes every timing CPU-bound by construction, which is how
-                   * "2.6 % slower" got quoted about a GPU path that was never actually exercised end to end. Under
-                   * IN2_GPU_GEMM nothing may run on the CPU: a projection that cannot go to the card aborts the run and names
-                   * itself, so the only numbers that can be produced are card numbers. */
-                  if (rc == 0) {
-                      extern double in2_gpu_gemm_sec; extern long in2_gpu_gemm_calls;
-                      in2_gpu_gemm_sec += dt; in2_gpu_gemm_calls += 1;
-                      return;
-                  }
-                  fprintf(stderr, "[GPU_GEMM] FATAL ty=%d nt=%d %dx%d: card call failed rc=%d -- refusing to fall back to "
-                                  "the CPU inside a GPU run\n", ty, nt, n_out, n_in, rc);
-                  abort();
-              }
-          }
-      } }
+    if (in2_gpu_gemm_try(ty, src, rb, n_in, n_out, X, nt, Y)) return;
     const long macs = (long) n_out * (long) (n_in > 0 ? n_in : 1);
     const int par = !omp_in_parallel() && macs >= in2_gemv_min_macs();
     /* IN2_GEMVW: wall time of the row loop itself, reports every 4000 calls. The q phase has carried an unexplained

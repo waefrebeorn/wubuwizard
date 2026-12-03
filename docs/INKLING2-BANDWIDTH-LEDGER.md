@@ -4421,3 +4421,25 @@ Extrapolation with the measured per-type shares, if the other types were covered
 projections moved off the CPU, and the CPU-side 59 s is overwhelmingly projections, so a fully covered batch lands in the low seconds --
 the same order as llama.cpp's measured 236 t/s (4.3 s per 1024 tokens) rather than 414 t/s, which this card cannot do at 7.89 GiB of
 weights against 7.8 GiB of VRAM.
+
+#### ty8 cannot reach the card: the only nt-aware ty8 path refuses nt > 16 (2026-12-03)
+
+Refactored the card GEMM into one owner (`in2_gpu_gemm_try`) called from both `in2_gemv_rows` and `in2_rows_q8_nt`, then ran a 1024-token
+prefill with `IN2_R8NT=1 IN2_GPU_GEMM=256`:
+
+    wall 56.59 s      PHASE_GPUGEMM calls=56  card=1.918 s      (all ty14, none ty8)
+
+The reason is a one-line precondition:
+
+    in2_rows_q8_nt:  if ((n_in % 256) != 0 || n_out <= 0 || !w || nt < 1 || nt > 16) return 0;
+
+**A 1024-token prefill is nt=1024, so the only nt-aware ty8 path refuses to run at exactly the size where the card would pay off.**
+ty8 is ~25 % of the token, and its prefill matmul therefore stays on the CPU by construction, no matter what the GEMM switch says.
+
+Next fix, precisely: the `nt > 16` bound belongs to the *stack-allocated pointer arrays* (`jobs[8]`, per-token pointer lists), not to the
+kernel, so it must become a mobile limit -- chunk the batch into 16-token groups inside `in2_rows_q8_nt` (each chunk is still one call,
+each still benefits from reading the weight row once), or replace the fixed arrays with a malloc'd list. Then ty8 joins the 56 calls
+already going to the card.
+
+Recorded because this is the third time a silent precondition, not a kernel, was what stood between the switch and the work: the
+`lane_join` return convention, the `in2_gpu_state == -1` gate, and now `nt > 16`.
