@@ -3493,3 +3493,28 @@ two defects:
 So the engine's default decode goes from **10.35 to 11.47 tok/s (+10.8 %)** with no environment and no new code path -- the
 second of the two bugs was actively punishing anyone who used the knob, which is the seventh dead-switch-class defect this
 session and the first that made a switch *slower* than not using it.
+
+#### Roofline: the CPU MoE is dequant-bound, not bandwidth-bound (2026-12-02)
+
+KTransformers' tuning note says memory bandwidth is usually the bottleneck, so the first thing to do is find out whether it is
+here. Using the measured 2 ms/layer x 24 layers and the file's own shapes (gu 2304x2304, dn 2304x1152, the real ones):
+
+    per expert      7.96 M MAC   (5.31 gate_up + 2.65 down)
+    per token       1.529 GMAC over 0.453 GB (8 of 128 experts x 24 layers)
+    measured        31.9 GMAC/s and 9.4 GB/s
+    density         0.30 bytes per MAC
+
+0.30 B/MAC is the whole argument: at 100 GMAC/s this kernel would only need **30 GB/s**, which is half of what DDR5-5200 dual
+channel delivers. So bandwidth is **not** the limit and packing more experts onto the card cannot help -- the kernel is limited by
+the instructions that unpack 4-bit and 1-bit weights into registers.
+
+That reframes three earlier findings at once:
+- residency measured negative because the CPU is instruction-bound, so moving weights closer changes nothing;
+- 32 GMAC/s on 8 threads is 4 GMAC/s per thread, where llama.cpp's IQ2/IQ1-class AVX2 dots reach roughly three to five times that
+  by keeping the unpack in registers (`_mm256_maddubs_epi16` against the grid tables) instead of walking elements;
+- `wubu_iq_c11.c` contains not one omp pragma and the row split lives in the caller, so there is no opportunity for the compiler
+  to keep a decoded block live across rows.
+
+The next change is therefore in `wubu_iq_c11.c`'s inner loop, not in placement, not in the arena, and not on the card: unpack the
+IQ2/IQ1 block into registers once and FMA it against the activation, the way llama.cpp's `iq2_s`/`iq1_s` AVX2 dots do. The gate is
+`gguf_dequantize` row parity plus the golden 15 ids, both of which this session has already used to catch three kernel bugs.
