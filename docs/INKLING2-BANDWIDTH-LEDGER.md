@@ -8396,3 +8396,28 @@ a second device.
 
 Recorded as a negative with its reason, because "there are two GPUs, use both" is correct as a statement about the hardware
 and wrong as a plan for this kernel.
+
+#### The down projection costs NOTHING in wall time -- proved by removing it, not by timing it
+
+IN2_SKIP_DN removes the dot call inside the per-expert down loop (it keeps the loop, the activation and the memory traffic
+around it) so the difference prices that dot in wall seconds by subtraction:
+
+    normal      moe = 39.05 ms/token
+    IN2_SKIP_DN moe = 39.82 ms/token      (inside the run-to-run band)
+
+Removing the entire down projection changes the moe phase by nothing. So the 42.3 % of expert THREAD-TIME that dn owns is
+work spread across eight threads inside the parallel region, and it is completely hidden behind the card's expert waits. This
+is the fourth time this session that thread-time was mistaken for wall, and the first time the mistake was settled by
+deletion instead of arithmetic: PARTS said dn was the largest block and the wall clock says it costs zero.
+
+Consequences, all of them cancellations rather than deferrals:
+
+- every "move dn to the card" attempt was doomed before it started (IN2_GPU_DN neutral, IN2_DOWN_CARD 6.74 vs 8.28,
+  IN2_DN_VK neutral) -- the work is not on the critical path, so removing it from the CPU cannot help and adding it to the
+  card can only cost;
+- the ledger's earlier claim that dn residency "would buy ~17 ms a token" was wrong by exactly that 17 ms;
+- the moe's 39-40 ms is NOT arithmetic and NOT the down projection. Its card wait is 51 visits x ~309 us = ~16 ms, so ~23 ms
+  remains inside the region and belongs to whatever runs between visits: the per-expert activation, the slab touches, the
+  routing and the mix. That is the next thing to bisect, and it has to be bisected with the same deletion method.
+
+Probe kept: IN2_SKIP_DN (tokens meaningless when set; it exists to price work, not to run).

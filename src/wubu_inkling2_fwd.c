@@ -6644,6 +6644,7 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                         }
                         continue;
                     }
+                    const int skip_dn = getenv("IN2_SKIP_DN") != NULL;
 #ifdef _OPENMP
                     #pragma omp parallel for num_threads(wubu_in2_threads()) schedule(dynamic) reduction(|:bad)
 #endif
@@ -6669,7 +6670,12 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                         if (il == 0 && getenv("IN2_DOWN_TYPE"))
                             fprintf(stderr, "DOWN ty=%d K=%d n_out=%d rb=%lld\n", L->down.info ? L->down.info->ggml_type : -1,
                                     DFF, d, (long long) gguf_raw_size(L->down.info ? L->down.info->ggml_type : 0, DFF));
-                        if (in2_matvec_quant(ctx, &L->down, (int64_t) e * d * DFF, ak, d, DFF, ok) != WUBU_INKLING2_OK) bad = 1;
+                        /* IN2_SKIP_DN: timing probe only. Removing the dot (not the loop, not the memory traffic around
+                         * it) prices the down projection in WALL by subtraction -- the accumulators above it are
+                         * thread-time sums and have now produced three wrong conclusions in this ledger. Tokens are
+                         * meaningless when this is set. */
+                        if (skip_dn) { (void) ak; (void) ok; }
+                        else if (in2_matvec_quant(ctx, &L->down, (int64_t) e * d * DFF, ak, d, DFF, ok) != WUBU_INKLING2_OK) bad = 1;
                     }
                     free((void *) srcs); free(scr); free(gy);
                     if (bad) { rc = WUBU_INKLING2_ERR_IO; break; }
