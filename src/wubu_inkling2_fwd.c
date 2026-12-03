@@ -1866,6 +1866,13 @@ static int in2_gpu_gemm_try(int ty, const void *w, int64_t rb, int n_in, int n_o
     { static int tsaid; if (tsaid++ < 6)
         fprintf(stderr, "[GEMMTRY] ty=%d nt=%d n_out=%d n_in=%d rb=%lld w=%p sizeofWf=%.1f MB\n", ty, nt, n_out, n_in,
                 (long long) rb, (const void *) w, (double) n_out * (double) n_in * 4 / 1e6); }
+    { /* Does this call own the whole tensor, or only a slice? Touch the first and last byte it is about to read. */
+      static int rsaid; if (rsaid++ < 3) {
+          const unsigned char *b0 = (const unsigned char *) w;
+          const unsigned char *b1 = b0 + (size_t) (n_out - 1) * (size_t) rb + (size_t) rb - 1;
+          fprintf(stderr, "[GEMMREGION] ty=%d first=%02x last=%02x span=%lld bytes\n", ty, b0[0], b1[0],
+                  (long long) (n_out * (long long) rb)); fflush(stderr);
+      } }
     float *Wf = (float *) malloc(sizeof(float) * (size_t) n_out * (size_t) n_in);
     if (!Wf) return 0;
     for (int o = 0; o < n_out; ++o)

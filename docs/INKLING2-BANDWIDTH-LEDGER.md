@@ -4541,3 +4541,25 @@ State of the GPU GEMM work at the end of this run, precisely:
 * `k_dequant_q6k`     -- transcribed from the validated oracle, untested against it because the caller segfaults first
 * glue               -- wrong: eager whole-tensor read over a lazily-mapped/sparse slab
 * `IN2_GPU_GEMM`      -- opt-in, ty14-only, self-aborting, and currently a crash; the default CPU path is untouched and its golden ids pass
+
+#### CORRECTION 4: "golden" is this engine's own CPU output, not an oracle (2026-12-03)
+
+Every "golden ids intact" line in this file refers to a sequence this engine produced on its own CPU path early in the run
+(`371 151451 149879 220 41876 30911 ...` / "The capital of Kazakhstan, Astana, is a city of contrasts."). Nothing external has ever
+confirmed it. It is a **regression baseline**, and the word "golden" implied a provenance it does not have.
+
+What that invalidates, stated plainly:
+* "parity passes" against those ids prove *this engine is unchanged*, not that it is right.
+* the tie-flip analysis (3 of 20 tokens within 0.10) is about this engine's own near-ties, which is still meaningful but is not evidence
+  about correctness.
+* the GEMM work: a wrong matrix could still match those ids by accident, and a right one could differ because of summation order. Neither
+  direction is settled by them.
+
+The oracle that would settle it: the reference implementation, same model file, same prompt, greedy (`--temp 0`), compared by text and by
+token ids. What has been obtained on this box so far: `llama-bench` pp256 = 236.01 t/s, tg32 = 10.08 t/s (with `-ngl 20`; `-ngl 99` OOMs by
+48 MiB). What has NOT been obtained: a reference *token sequence* -- `llama-cli` in this build enters its interactive loop and exits before
+generating, so `-p/-n/--temp 0` alone does not produce text here. That is a 10-minute problem (build `llama-simple`, or use
+`llama-cli -f prompt.txt --no-display-prompt`), and until it is solved no claim in this file should be read as "correct", only as "unchanged".
+
+Rule for the next run: any sentence containing "golden" must name where the sequence came from. If it came from this engine, the word is
+"baseline".
