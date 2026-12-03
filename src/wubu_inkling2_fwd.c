@@ -4400,7 +4400,11 @@ int in2_matvec_nt(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
      * tensor. Dividing a byte total by a weight footprint is how I got 2.99x and could not say where it came from. */
     const double _nt0 = in2_now();
     const int rc = in2_matvec_nt_impl(ctx, t, X, nt, n_in, n_out, Y);
-    if (getenv("IN2_NTLOG"))
+    /* IN2_NTLOG_SKIP=N: stay silent for the first N projections. A first-token log is dominated by one-time VRAM uploads
+     * (the same table read 187 ms of dense time on a first token where the whole token is 110 ms), which is how a
+     * measurement of steady-state call cost turned into a measurement of cudaMemcpy. */
+    const char *ntskip = getenv("IN2_NTLOG_SKIP");
+    if (getenv("IN2_NTLOG") && (!ntskip || in2_nt_calls > atol(ntskip)))
         fprintf(stderr, "NTLOG off=%lld ty=%d n_in=%d n_out=%d nt=%d us=%.1f\n", (long long) t->file_offset,
                 t->info ? (int) t->info->ggml_type : -1, n_in, n_out, nt, (in2_now() - _nt0) * 1e6);
     if (_tw0 > 0.0) {

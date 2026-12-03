@@ -8039,3 +8039,32 @@ standard. The honest fidelity test is the logit dump against the f32 owners, and
 
 Speed is still the point, and the next structural item is unchanged: 168 dense dispatches a token each pay their own fence.
 Batching them per layer (24 submissions) is the next measured step, and the dense weights are the thing to keep resident.
+
+#### With the card doing gate_up, the down projection is exposed -- and the reason it cannot move is that we re-upload it
+
+PARTS with the card as default, 48 tokens: `gu=0.017 act=0.152 dn=7.688 acc=0.006`, and dn is 97.8 % of the expert work.
+That is 160 ms of CPU thread-time a token (20 ms of wall across 8 threads) against gate_up's 17 ms of card time -- the exact
+inverse of the situation that made "put dn on the card" measure as a null two rounds ago. The old null was real and it was
+about the old configuration: when the CPU owned gate_up, the CPU's down projection hid behind the card's group wait. It no
+longer hides, because gate_up now finishes in 17 ms.
+
+Re-measured under the new configuration, and the null holds for a different reason:
+
+    default (card)              9.02 / 9.10 tok/s
+    + IN2_DOWN_CARD             6.95 / 6.98      <-- CUDA Q2_0 path, a 2 tok/s regression
+    + IN2_DOWN_CARD IN2_DN_VK   9.00 / 9.06      <-- Vulkan Q2_0 path, neutral
+
+The Vulkan path is neutral because it uploads the whole 95 MB down tensor once per layer VISIT: 24 visits a token is 2.3 GB
+of PCIe traffic to replace 287 MB of CPU reads. It is doing the right arithmetic and the wrong memory movement. The CPU
+path reads 287 MB a token at ~14 GB/s; the card would read the same bytes at 100+ GB/s if they were already there.
+
+So the fix is residency, not a kernel: all 24 down tensors are 2.3 GB and fit in the card, so upload each ONCE per process
+and let every visit read it in place. That turns dn from 20 ms of wall into a few ms, which at the current 108 ms a token is
+~17 ms and takes the engine from 9.1 to about 11 tok/s.
+
+Also measured this round, the first uncontaminated per-call table for the dense lane (IN2_NTLOG with IN2_NTLOG_SKIP=6000,
+because a first-token log measures one-time VRAM uploads -- it reported 187 ms of dense time where the whole token is 110):
+2304x3072 ty8 80.7 us/call at 88.8 GB/s, 3072x2304 ty8 57.6 us at 124.6 GB/s, 2304x1024 ty8 31.5 us at 75.9 GB/s, and the
+tiny 2304x24 at 11.2 us for 9.5 GB/s. 10240 calls, 38 GB, 537 ms, 52.5 us a call: the big shapes are near the card's limit
+and the residual per-call overhead averages ~23 us, so batching submissions is worth ~4.8 ms a token, not the 12 I would have
+guessed. Residency of the down tensors is the larger and cheaper win.
