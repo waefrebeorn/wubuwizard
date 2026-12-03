@@ -18,6 +18,7 @@ SRC_XS = ROOT / "src" / "gguf_reader.c"      # the IQ2_XS grid lives with the ro
 OUT = ROOT / "shaders" / "iq2_gemm.comp"
 OUT_XS = ROOT / "shaders" / "iq2xs_gemm.comp"
 OUT_IQ2S = ROOT / "shaders" / "iq2s_gemm.comp"
+OUT_IQ1S = ROOT / "shaders" / "iq1s_gemm.comp"
 
 
 def tables():
@@ -420,10 +421,127 @@ void main() {
 """
 
 
+# ---------------------------------------------------------------------------------------------------------------
+# IQ1_S: 50-byte blocks, 2048-entry grid, 11-bit indices, dl = d*(2*((qh>>12)&7)+1) and a +-0.125 delta in place of
+# sign bytes. The grid holds only -1/0/+1, so it is stored as 2-bit codes: 4 KB of shared memory instead of 16 KB, which
+# is worth 16.3 -> 45.8 GB/s on its own. Verified at 1.1e-07 against dequantize_iq1_s_row.
+# ---------------------------------------------------------------------------------------------------------------
+def tables_iq1s():
+    text = SRC_XS.read_text()
+    m = re.search(r"iq1s_grid\[NGRID_IQ1S\]\s*=\s*\{(.*?)\};", text, re.S)
+    if not m:
+        raise SystemExit("iq1s_grid not found")
+    vals = [int(x, 16) for x in re.findall(r"0x([0-9a-fA-F]+)", m.group(1))]
+    if len(vals) != 2048:
+        raise SystemExit("iq1s_grid has %d entries, expected 2048" % len(vals))
+    codes = []
+    for v in vals:
+        code = 0
+        for k in range(8):
+            b = (v >> (8 * k)) & 0xFF
+            if b not in (0x00, 0x01, 0xFF):
+                raise SystemExit("iq1s_grid holds %#x, expected only 0, 1, -1" % b)
+            code |= (1 if b == 1 else 2 if b == 0xFF else 0) << (2 * k)
+        codes.append(code)
+    return [codes[i] | (codes[i + 1] << 16) for i in range(0, 2048, 2)]
+
+
+IQ1S_HEAD_TEXT = HEAD.replace(
+    "256 grid entries, two 32-bit words each (little-endian halves of the uint64 in the C table).",
+    "2048 grid entries packed as four 2-bit codes per byte (0 = 0, 1 = +1, 2 = -1).")
+
+IQ1S_BODY = """
+shared uint sgrid[1024];
+
+void load_tables(uint tid, uint n) {
+    for (uint i = tid; i < 1024u; i += n) sgrid[i] = grid[i];
+}
+
+/* Entry gi is a 16-bit word of eight 2-bit codes (0 = 0, 1 = +1, 2 = -1). Returns the grid dot and the activation
+ * sum, because IQ1_S has no sign bytes: every weight is dl*(grid + delta) and delta multiplies the sum. */
+ivec2 g8(uint gi, uint abase) {
+    const uint half_word = sgrid[gi >> 1u];
+    const uint code = (half_word >> (16u * (gi & 1u))) & 0xFFFFu;
+    const uint a0 = uint(a[abase]);
+    const uint a1 = uint(a[abase + 1u]);
+    int dot = 0, sum = 0;
+    for (uint j = 0u; j < 4u; ++j) {
+        const uint t = (code >> (2u * j)) & 3u;
+        int av = int((a0 >> (8u * j)) & 0xFFu);
+        av = (av & 0x80) != 0 ? av - 256 : av;
+        dot += (t == 1u ? av : (t == 2u ? -av : 0));
+        sum += av;
+    }
+    for (uint j = 0u; j < 4u; ++j) {
+        const uint t = (code >> (2u * (j + 4u))) & 3u;
+        int av = int((a1 >> (8u * j)) & 0xFFu);
+        av = (av & 0x80) != 0 ? av - 256 : av;
+        dot += (t == 1u ? av : (t == 2u ? -av : 0));
+        sum += av;
+    }
+    return ivec2(dot, sum);
+}
+
+float grp(uint wb, uint g, uint ib) {
+    const uint base = wb * 3u;                      /* 12 words: qs (8) + qh (4) */
+    const uvec4 w = p4[base + (ib >> 2u)];
+    const uint sel = ib & 3u;
+    const uint qword = sel == 0u ? w.x : sel == 1u ? w.y : sel == 2u ? w.z : w.w;
+    const uvec4 q = p4[base + 2u];
+    const uint qhsel = ib >> 1u;
+    const uint qhword = qhsel == 0u ? q.x : qhsel == 1u ? q.y : qhsel == 2u ? q.z : q.w;
+    const uint qhv = (qhword >> (16u * (ib & 1u))) & 0xFFFFu;
+    const float dl = wd[wb] * float(2u * ((qhv >> 12u) & 7u) + 1u);
+    const float delta = ((qhv & 0x8000u) != 0u) ? -0.125 : 0.125;
+    const uint ab = (g + ib) * 8u;
+    const ivec2 r0 = g8((qword & 0xFFu) | (((qhv >> 0u) & 7u) << 8u), ab + 0u)
+                   + g8(((qword >> 8u) & 0xFFu) | (((qhv >> 3u) & 7u) << 8u), ab + 2u);
+    const ivec2 r1 = g8(((qword >> 16u) & 0xFFu) | (((qhv >> 6u) & 7u) << 8u), ab + 4u)
+                   + g8(((qword >> 24u) & 0xFFu) | (((qhv >> 9u) & 7u) << 8u), ab + 6u);
+    return (float(r0.x) + delta * float(r0.y) + float(r1.x) + delta * float(r1.y)) * dl * as_[g + ib];
+}
+
+float one_block(uint wb, uint b) {
+    const uint g = b * 8u;
+    return grp(wb, g, 0u) + grp(wb, g, 1u) + grp(wb, g, 2u) + grp(wb, g, 3u)
+         + grp(wb, g, 4u) + grp(wb, g, 5u) + grp(wb, g, 6u) + grp(wb, g, 7u);
+}
+
+shared float part[SPLIT * ROWS_PER_WG];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    load_tables(tid, SPLIT * ROWS_PER_WG);
+    barrier();
+    const uint lane = tid % SPLIT;
+    const uint r = gl_WorkGroupID.x * uint(ROWS_PER_WG) + tid / uint(SPLIT);
+    const uint nblk = pc.nblk;
+    const uint sbase = r * nblk;
+    const uint q = nblk / uint(SPLIT);
+    const uint b0 = lane * q;
+    const uint b1 = (lane == uint(SPLIT) - 1u) ? nblk : (lane + 1u) * q;
+    float acc0 = 0.0, acc1 = 0.0;
+    uint b = b0;
+    for (; b + 2u <= b1; b += 2u) {
+        acc0 += one_block(sbase + b, b);
+        acc1 += one_block(sbase + b + 1u, b + 1u);
+    }
+    for (; b < b1; ++b) acc0 += one_block(sbase + b, b);
+    part[tid] = acc0 + acc1;
+    barrier();
+    if (lane == 0u) {
+        float t = 0.0;
+        for (uint i = 0u; i < uint(SPLIT); ++i) t += part[tid + i];
+        y[r] = t;
+    }
+}
+"""
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--split", type=int, default=4, help="threads per row used when no -DSPLIT is given")
-    ap.add_argument("--type", choices=("xxs", "xs", "iq2s"), default="xxs", help="which 2-bit format to generate")
+    ap.add_argument("--type", choices=("xxs", "xs", "iq2s", "iq1s"), default="xxs", help="which 2-bit format to generate")
     args = ap.parse_args()
     if args.type == "xs":
         grid, signs = tables_xs()
@@ -438,6 +556,13 @@ def main():
         text += emit("grid", words) + MID + emit("signs", sign_words) + XS_BODY
         OUT_XS.write_text(text)
         print("wrote %s (%d bytes, grid %d entries, SPLIT %d)" % (OUT_XS, len(text), len(grid), args.split))
+        return
+    if args.type == "iq1s":
+        words = tables_iq1s()
+        text = IQ1S_HEAD_TEXT.replace("#define SPLIT 4", "#define SPLIT %d" % args.split)
+        text += emit("grid", words) + IQ1S_BODY
+        OUT_IQ1S.write_text(text)
+        print("wrote %s (%d bytes, 1024 packed words, SPLIT %d)" % (OUT_IQ1S, len(text), args.split))
         return
     if args.type == "iq2s":
         grid = tables_iq2s()

@@ -88,8 +88,9 @@ int main(int argc, char **argv) {
     const int REPS = (argc > 3) ? atoi(argv[3]) : 20;
     const int is_xs   = (argc > 4 && strcmp(argv[4], "xs") == 0);     /* 74 B, 512-entry grid, nibble scales */
     const int is_iq2s = (argc > 4 && strcmp(argv[4], "iq2s") == 0);   /* 82 B, 1024-entry grid, qh high bits */
-    const int BLK = is_iq2s ? 82 : (is_xs ? 74 : 66);
-    const size_t PBLK = is_iq2s ? 20u : 16u;                          /* payload words per 256-block */
+    const int is_iq1s = (argc > 4 && strcmp(argv[4], "iq1s") == 0);   /* 50 B, 2048-entry grid, delta instead of signs */
+    const int BLK = is_iq1s ? 50 : (is_iq2s ? 82 : (is_xs ? 74 : 66));
+    const size_t PBLK = is_iq1s ? 12u : (is_iq2s ? 20u : 16u);        /* payload words per 256-block */
     const int wdstride = is_xs ? 3 : 1;
     /* unit mode: every block is grid 0 / sign 0 / scale 0 with d = 1, i.e. every weight is exactly 1.0, so the answer
      * must be the sum of the quantised activation. It tests packing and group mapping without depending on any table. */
@@ -160,7 +161,11 @@ int main(int argc, char **argv) {
         for (int b = 0; b < nblk; ++b) {
             const uint8_t *src = blk + ((size_t) r * nblk + b) * (size_t) BLK;
             uint16_t h; memcpy(&h, src, 2);
-            if (is_iq2s) {
+            if (is_iq1s) {
+                /* d apart; payload = qs (32 B) + qh (16 B) = 12 words. */
+                wd[(size_t) r * nblk + b] = f16_to_f32(h);
+                memcpy(pw + (size_t) r * wpr + (size_t) b * PBLK, src + 2, 48);
+            } else if (is_iq2s) {
                 /* d in its own array; payload = qs (64 B) + qh (8 B) + scales (8 B) = 20 words. */
                 wd[(size_t) r * nblk + b] = f16_to_f32(h);
                 memcpy(pw + (size_t) r * wpr + (size_t) b * PBLK, src + 2, 80);
@@ -176,7 +181,7 @@ int main(int argc, char **argv) {
             } else {
                 wd[(size_t) r * nblk + b] = f16_to_f32(h);
             }
-            if (!is_iq2s)   /* IQ2_S packed its 20 words above; this 16-word form would overwrite blocks 1+ */
+            if (!is_iq2s && !is_iq1s)   /* 20/12-word formats packed above; this 16-word form would overwrite blocks 1+ */
             for (int w = 0; w < 16; ++w)
                 pw[(size_t) r * wpr + (size_t) b * 16 + w] = (int32_t) ((uint32_t) src[2 + w * 4]
                     | ((uint32_t) src[2 + w * 4 + 1] << 8) | ((uint32_t) src[2 + w * 4 + 2] << 16)
@@ -186,10 +191,17 @@ int main(int argc, char **argv) {
     /* float64 reference over the same bytes, decoded by the tree's own function */
     void dequantize_iq2_xs_row(const uint8_t *data, float *output, long long n_elems);
     void dequantize_iq2_s_row(const uint8_t *data, float *output, long long n_elems);
+    void dequantize_iq1_s_row(const uint8_t *data, float *output, long long n_elems);
     float *xw = malloc((size_t) K * sizeof(float));
     if (unit) for (int r = 0; r < N; ++r) ref[r] = sum_aq;
     for (int r = 0; r < N && !unit; ++r) {
         double acc = 0.0;
+        if (is_iq1s) {
+            dequantize_iq1_s_row(blk + (size_t) r * nblk * (size_t) BLK, xw, K);
+            for (int i = 0; i < K; ++i) acc += (double) xw[i] * (double) aq[i];
+            ref[r] = acc;
+            continue;
+        }
         if (is_iq2s) {
             dequantize_iq2_s_row(blk + (size_t) r * nblk * (size_t) BLK, xw, K);
             for (int i = 0; i < K; ++i) acc += (double) xw[i] * (double) aq[i];
@@ -230,9 +242,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    /* Scalar simulator of the shader: same tables, same indices, same int32 accumulation. If this agrees with ref and y
-     * does not, the fault is in the shader or in what the host uploaded; if it disagrees with ref, the reference is the
-     * thing that is wrong. Written because guessing between the two cost an hour. */
+    if (!is_iq2s && !is_iq1s && !is_xs)   /* the simulator below decodes IQ2_XXS alone; the other formats have no simulator */
     {
         extern const uint64_t *iq2xxs_grid_probe(void);
         extern const uint8_t *ksigns_iq2xs_probe(void);
@@ -350,7 +360,7 @@ int main(int argc, char **argv) {
     VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
     pli.setLayoutCount = 1; pli.pSetLayouts = &dsl; pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &pcr;
     VkPipelineLayout pl; CK(vkCreatePipelineLayout(dev, &pli, NULL, &pl));
-    const char *defspv = is_iq2s ? "shaders/iq2s_gemm.spv" : (is_xs ? "shaders/iq2xs_gemm.spv" : "shaders/iq2_gemm.spv");
+    const char *defspv = is_iq1s ? "shaders/iq1s_gemm.spv" : is_iq2s ? "shaders/iq2s_gemm.spv" : (is_xs ? "shaders/iq2xs_gemm.spv" : "shaders/iq2_gemm.spv");
     VkShaderModule sh = load_shader(dev, getenv("VK_IQ2_SPV") ? getenv("VK_IQ2_SPV") : defspv);
     VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
     cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -407,7 +417,7 @@ int main(int argc, char **argv) {
     const double per = total_s / (double) REPS;
     const double packed_bytes = (double) N * nblk * (double) BLK;   /* what the model actually stores */
     printf("DEVICE %s\n", devname);
-    printf("SHAPE  %d x %d  %s blocks %d  reps %d\n", N, K, is_iq2s ? "iq2_s" : (is_xs ? "iq2_xs" : "iq2_xxs"), nblk, REPS);
+    printf("SHAPE  %d x %d  %s blocks %d  reps %d\n", N, K, is_iq1s ? "iq1_s" : is_iq2s ? "iq2_s" : (is_xs ? "iq2_xs" : "iq2_xxs"), nblk, REPS);
     printf("PARITY max|d|=%.3e  worst rel=%.3e  (vs float64, reference = iq2_xxs_decode_int8)\n", worst, worst_rel);
     printf("UPLOAD %.3f ms  %.2f GB/s\n", upload_s * 1e3, (double) (wbytes + dbytes) / upload_s / 1e9);
     printf("DISPATCH %.3f ms  packed-read %.2f GB/s  %.2f GMAC/s\n", per * 1e3, packed_bytes / per / 1e9,
