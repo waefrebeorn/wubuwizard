@@ -6220,3 +6220,36 @@ context ceiling, it hit the clock.
 Two harness bugs found and fixed on the way, both of the "measures nothing" kind: `g_t0` initialised to 0 against an epoch clock, so every budgeted run
 exited instantly and reported a fantastic tok/s; and the timing line dividing by the requested token count instead of the produced one. A timed run that
 can exit in 0.6 s and still print a number is the same class of defect as a dead switch -- it cannot fail, so it cannot inform.
+
+#### Towards 1M context: measured depth scaling, one unexplained number, and the literature (2026-12-03)
+
+The KV cache is per-visit (`in2_kv_init_pervisit`) with `IN2_KV_POS` as the depth knob. Measured, single token, `maxRSS` from /usr/bin/time:
+
+    ctx      reported KV        maxRSS
+    1024     576.0 MB           ~1.8 GB
+    4096     768.0 MB           1.82 GB
+    16384    1536.0 MB          1.82 GB
+    262144   3184.5 MB          5.08 GB (TQ off) / 5.61 GB (TQ 7 -- LARGER, so the tier is not a memory win here)
+    1048576  66048.0 MB         1.82 GB   <-- allocated, never touched: virtual only, no faults
+
+Two facts and one defect:
+
+1. Depth beyond 1024 allocates and generates correctly (`IDS` unchanged at every setting), so the old ceiling is a default, not a limit.
+2. 1M reserves 66 GB, which fits in 93 GB but leaves nothing over -- and it is only ever *touched* in proportion to tokens actually seen, so the real
+   cost at depth D is the working set, not the reservation.
+3. **Unexplained**: 16384 -> 1536 MB and 262144 -> 3184.5 MB is not linear (16x the depth, 2x the memory). Either rows are clamped somewhere above a
+   threshold or the reported figure is not the allocation. This must be resolved before any 1M claim: a knob that saturates silently is the dead-switch
+   defect in a different costume. Next measurement is the scaling curve at 32k/65k/131k/262k/524k and a fit against `total_rows * dim * 8`.
+
+The literature, for what to build rather than what to measure:
+
+* **PagedAttention** (arXiv 2309.06180) -- paging the KV like OS virtual memory; the reason vLLM serves long contexts without pre-reserving per sequence.
+  This engine already has the pieces (per-visit `cap[]`/`off[]`), it just sizes them eagerly.
+* **StreamingLLM / attention sinks** (arXiv 2309.17453) -- keep a few early tokens plus a rolling window and a finite-window model streams
+  arbitrarily long text. Directly applicable to the 64 sliding layers, which already do the window half.
+* **KIVI** (arXiv 2402.02750) -- 2-bit asymmetric KV, per-channel for keys, per-token for values. This engine's `IN2_KV_TQ` measured that 4 bits
+  changes greedy output on this model while 6 bits does not, which is consistent with KIVI's finding that keys need finer precision than values -- so
+  the next quantisation attempt should quantise K and V at different widths rather than one width for both.
+* **TurboQuant** (arXiv 2504.19874) and **Spend Bits Where Queries Look** (arXiv 2608.04074) -- query-aware bit allocation; the latter is the same
+  insight this engine's "8 full + 64 sliding" split already encodes structurally.
+* **Benchmarking KV-Cache Optimizations** (arXiv 2607.05399) -- quality-vs-memory across mechanisms, useful as the gate matrix for whichever tier ships.
