@@ -1843,6 +1843,22 @@ static int in2_gpu_gemm_try(int ty, const void *w, int64_t rb, int n_in, int n_o
         fn = m ? (int (*)(const float *, int, int, const float *, int, float *)) dlsym(m, "wubu_cuda_gemm_f32") : 0;
         if (!fn) { fprintf(stderr, "[GPU_GEMM] FATAL: library does not export wubu_cuda_gemm_f32\n"); abort(); }
     }
+    /* ty14 has a card-side dequantiser, so its weights cross the bus as quantised bytes only (1.06 GB/token instead of
+     * 2.1 GB): no host dequant, no f32 weight upload. */
+    static int (*fnq)(const void *, long long, int, int, const float *, int, float *);
+    if (!fnq) { void *m2 = in2_cuda_mod(); fnq = m2 ? (int (*)(const void *, long long, int, int, const float *, int, float *))
+                                                         dlsym(m2, "wubu_cuda_gemm_q6k") : 0; }
+    if (ty == 14 && fnq) {
+        const double q0 = in2_now();
+        const int qrc = fnq(w, rb, n_in, n_out, X, nt, Y);
+        const double qdt = in2_now() - q0;
+        if (qrc != 0) { fprintf(stderr, "[GPU_GEMM] FATAL ty=14 card-dequant rc=%d\n", qrc); abort(); }
+        in2_gpu_gemm_sec += qdt; in2_gpu_gemm_calls += 1;
+        { static int said2; if (said2++ < 3)
+            fprintf(stderr, "[GPU_GEMM] ty=14 nt=%d %dx%d CARD-DEQ %.2f ms %.0f GMAC/s\n",
+                    nt, n_out, n_in, qdt * 1e3, qdt > 0 ? (double) nt * n_in * n_out / 1e9 / qdt : 0.0); }
+        return 1;
+    }
     float *Wf = (float *) malloc(sizeof(float) * (size_t) n_out * (size_t) n_in);
     if (!Wf) return 0;
     for (int o = 0; o < n_out; ++o)

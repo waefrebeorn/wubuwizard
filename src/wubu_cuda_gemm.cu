@@ -12,6 +12,7 @@
 #include <cublas_v2.h>
 #include <cuda_runtime.h>
 #include <stdlib.h>
+#include <cuda_fp16.h>
 
 extern "C" int wubu_cuda_matmul(cublasHandle_t handle,
                                 const float *A, int M, int K,
@@ -75,4 +76,57 @@ extern "C" void wubu_cuda_gemm_release(void) {
     if (g_dB) { cudaFree(g_dB); g_dB = 0; g_cB = 0; }
     if (g_dC) { cudaFree(g_dC); g_dC = 0; g_cC = 0; }
     if (g_cb_init) { cublasDestroy(g_cb); g_cb_init = 0; }
+}
+
+/* ---- Q6_K: dequantise ON THE CARD. Transcribed line for line from src/gguf_reader.c:1004 (dequantize_q6_K_row), which is the
+ * oracle this engine already validates against -- d at byte 208 of a 210-byte block, ql[128], qh[64], sc[16], n stepping 128,
+ * ql+=64 qh+=32 sc+=8 per half. Shipping the quantised block and expanding it in VRAM transfers 1.06 GB/token instead of
+ * 2.1 GB (quantised + f32), which is the only way a projection can beat reading the same weights from DRAM at 53 GB/s. */
+__device__ __forceinline__ float q6k_h2f(unsigned short h) { return __half2float(__ushort_as_half(h)); }
+
+__global__ void k_dequant_q6k(const unsigned char *__restrict__ Wq, long long rb, int K, int nb, float *__restrict__ out)
+{
+    const long long row = blockIdx.y;
+    for (int b = blockIdx.x; b < nb; b += gridDim.x) {
+        const unsigned char *block = Wq + row * rb + (long long) b * 210;
+        const float d = q6k_h2f(*(const unsigned short *) (block + 208));
+        const unsigned char *ql = block, *qh = block + 128;
+        const signed char *sc = (const signed char *) (block + 192);
+        for (int n = 0; n < 256; n += 128) {
+            for (int l = 0; l < 32; ++l) {
+                const int is = l / 16;
+                const int q1 = ((ql[l] & 0xF)    | (((qh[l] >> 0) & 3) << 4)) - 32;
+                const int q2 = ((ql[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
+                const int q3 = ((ql[l] >> 4)      | (((qh[l] >> 4) & 3) << 4)) - 32;
+                const int q4 = ((ql[l + 32] >> 4) | (((qh[l] >> 6) & 3) << 4)) - 32;
+                const long long base = row * (long long) K + b * 256 + n;
+                out[base + l + 0]  = d * sc[is + 0] * q1;
+                out[base + l + 32] = d * sc[is + 2] * q2;
+                out[base + l + 64] = d * sc[is + 4] * q3;
+                out[base + l + 96] = d * sc[is + 6] * q4;
+            }
+            ql += 64; qh += 32; sc += 8;
+        }
+    }
+}
+
+static unsigned char *g_qw; static float *g_qf; static size_t g_cqw, g_cqf;
+
+extern "C" int wubu_cuda_gemm_q6k(const void *Wq, long long rb, int K, int N, const float *A, int M, float *C)
+{
+    if (M <= 0 || N <= 0 || K <= 0 || (K % 256) != 0) return -2;
+    if (!g_cb_init) { if (cublasCreate(&g_cb) != CUBLAS_STATUS_SUCCESS) return -3; g_cb_init = 1; }
+    const size_t nq = (size_t) rb * (size_t) N, nf = (size_t) N * (size_t) K;
+    if (nq > g_cqw) { if (g_qw) cudaFree(g_qw); if (cudaMalloc((void **) &g_qw, nq)) return -4; g_cqw = nq; }
+    if (nf > g_cqf) { if (g_qf) cudaFree(g_qf); if (cudaMalloc((void **) &g_qf, nf * sizeof(float))) return -5; g_cqf = nf; }
+    if (gemm_reserve(&g_dA, &g_cA, (size_t) M * K) || gemm_reserve(&g_dC, &g_cC, (size_t) M * N)) return -6;
+    if (cudaMemcpy(g_qw, Wq, nq, cudaMemcpyHostToDevice) != cudaSuccess) return -7;
+    dim3 grid(64, N);
+    k_dequant_q6k<<<grid, 32>>>(g_qw, rb, K, K / 256, g_qf);
+    if (cudaGetLastError() != cudaSuccess) return -8;
+    if (cudaMemcpy(g_dA, A, (size_t) M * K * sizeof(float), cudaMemcpyHostToDevice) != cudaSuccess) return -9;
+    if (wubu_cuda_matmul(g_cb, g_dA, M, K, g_qf, N, g_dC, 1.0f, 0.0f) != 0) return -10;
+    if (cudaDeviceSynchronize() != cudaSuccess) return -11;
+    if (cudaMemcpy(C, g_dC, (size_t) M * N * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return -12;
+    return 0;
 }

@@ -4468,3 +4468,26 @@ compute, only of bytes -- and the bus has fewer bytes per second than the memory
 
 This is the same distinction the bytes-per-value table predicted two entries ago, now confirmed end to end with a counter: it is not about
 which kernel is faster, it is about which side of the bus the bytes are on.
+
+#### Card-side Q6_K dequant runs at 1.33 ms/call and produces WRONG tokens -- not trusted, not quoted (2026-12-03)
+
+`wubu_cuda_gemm_q6k` transfers the quantised blocks once, expands them in VRAM (`k_dequant_q6k`, transcribed from
+`gguf_reader.c:1004`), and GEMMs. It executes:
+
+    [GPU_GEMM] ty=14 nt=2 3072x2304 CARD-DEQ 1.33 ms
+    IDS: 371 151451 68665 133495 6143 ...     golden: 371 151451 149879 220 41876 ...
+
+**Diverges at the third token, so the kernel is wrong and its timing means nothing.** Not disabled, not quoted, not summarised as a win.
+
+Where the error can be, in order of likelihood, to be settled by isolating each:
+1. **The f32 GEMM path itself** has never had its ids checked at nt=1 either -- `IN2_GPU_GEMM=1` puts every type on that path, so this run
+   cannot distinguish "card dequant wrong" from "GEMM layout wrong". First test: run with the q6k entry disabled and see whether ids survive.
+   If they do not, the bug is in `wubu_cuda_matmul`'s operand pairing, not in the dequant.
+2. **`rb` vs 210*nb**: if the engine's row stride includes align16 padding, `row*rb + b*210` is right; if it does not, the kernel reads the
+   next row's blocks. A single-row dump comparison (host `gguf_dequantize` vs device output, 2304 floats) settles it in one run.
+3. **The half-split pointer advance** (`ql+=64 qh+=32 sc+=8`) transcribed from an oracle that walks `n` in steps of 128 -- if the device loop
+   re-enters with stale pointers under the `b += gridDim.x` stride, every second block is drawn from the wrong place.
+
+The test to write first is the cheapest one that discriminates: a `tools/q6k_dequant_parity.c` that dequantises one real row both ways and
+prints the first differing index and both values. Until that passes, `IN2_GPU_GEMM` stays opt-in and no card number appears in this ledger
+without `PHASE_GPUGEMM` beside it.
