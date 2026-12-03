@@ -4943,3 +4943,28 @@ Sequencing, so nothing is claimed before it is measured:
    wired into the engine. The bf16 crash earlier today is the reminder of what happens without this step.
 2. Wire it as the nt>1 path only; nt==1 decode keeps the current matvec (a batch of one has nothing to amortise).
 3. Quote the number only when PHASE_BYTES shows the traffic fell by ~100x and IDS still match the oracle.
+
+#### LOOP INVERSION PROVEN: max|A-B| = 0, traffic cut 64x, and it alone buys only 1.14x -- compute is the next wall (2026-12-03)
+
+`tools/batch_parity.c`, real shapes (n_out=3072, n_in=2304, nt=64), output-row block outside and tokens inside:
+
+    token-major :   0.194 s   1.81 GB moved   9.3 GB/s
+    row-batched :   0.171 s   0.03 GB moved   0.2 GB/s
+    max|A-B|    : 0            IDENTICAL ARITHMETIC
+    traffic cut : 64x
+    projected 256-token prefill traffic: 841.4 GB -> 13.1 GB
+
+Two conclusions, one of which is a correction to my own framing:
+
+1. The inversion is **arithmetically exact** (bit-identical here, same summation order per output) and cuts weight traffic by the chunk length.
+   It is safe to wire.
+2. **It is not enough on its own.** Single-threaded it bought 1.14x, because the multiply-accumulate work is unchanged -- removing the
+   re-reads only helps once the weights no longer fit in cache (28 MB here against a 30 MB L3, so the test hides the cost that the engine
+   pays through its mmap). Say it plainly: the 107x traffic redundancy is real and worth fixing, but **the remaining wall is FLOPs, not
+   bytes**, and CPU SIMD dot products will not cross it.
+
+That is why the reference wins by 64x and not by 1.14x: project-maya puts the same inverted loop on cuBLAS bf16 tensor cores. The plan is
+therefore inversion + resident bf16 GEMM, in that order, and the 1,349 tok/s number is claimed only for the pair.
+
+Sequencing unchanged and now evidenced: inversion wired as the nt>1 path with IDS checked against the oracle; then `tools/gemm_bf16.cu`
+(double reference) to clear the bf16 wiring that currently crashes; then the two together, measured with PHASE_BYTES and PHASE_GPUGEMM.
