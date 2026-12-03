@@ -616,6 +616,10 @@ int wubu_vk_iq_group_collect(float *y);
 static _Thread_local double g_iq_pipe, g_iq_cache, g_iq_ready, g_iq_getenv;
 static _Thread_local double g_iq_entry;   /* wall clock at the wrapper's entry, so the inner function can charge the front of the call */
 static _Thread_local long g_iq_calls; static _Thread_local double g_iq_total, g_iq_upload_t, g_iq_quant, g_iq_rec, g_iq_copy, g_iq_head, g_iq_prep;
+/* The fence wait was never timed, so "dispatch" carried both the submission and the device's execution, and there was no
+ * way to tell a kernel that is slow from a queue round trip that is slow. head is not it either: it reads 837 us because
+ * the engine calls begin/collect directly, so the wrapper's entry stamp is stale when begin measures against it. */
+static _Thread_local double g_iq_wait;
 int wubu_vk_iq_group(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
                      const int *idx, int n_exps, int n_out, const float *x, float *y) {
     const double e0 = vk_now();
@@ -634,6 +638,8 @@ int wubu_vk_iq_group(int64_t id, const void *rows, int ty, int n_rows_total, int
         fprintf(stderr, "VKEXPS   head=%.1f prep=%.1f pipe=%.1f cache=%.1f\n",
                 g_iq_head / (double) g_iq_calls * 1e6, g_iq_prep / (double) g_iq_calls * 1e6,
                 g_iq_pipe / (double) g_iq_calls * 1e6, g_iq_cache / (double) g_iq_calls * 1e6);
+        fprintf(stderr, "VKEXPS   wait=%.1f us/call  (device execution + queue latency: the part total loses)\n",
+                g_iq_wait / (double) g_iq_calls * 1e6);
         fprintf(stderr, "VKEXPS   inits=%ld hits=%ld\n", g_vk_inits, L.hits);
         fprintf(stderr, "VKEXPS   ready=%.1f getenv=%.1f\n",
                 g_iq_ready / (double) g_iq_calls * 1e6, g_iq_getenv / (double) g_iq_calls * 1e6);
@@ -699,7 +705,6 @@ int wubu_vk_iq_group_begin(int64_t id, const void *rows, int ty, int n_rows_tota
     vkCmdBindDescriptorSets(L.cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.plg, 0, 1, &e->dsg, 0, NULL);
     vkCmdPushConstants(L.cb, L.plg, VK_SHADER_STAGE_COMPUTE_BIT, 0, 12, &pc);
     vkCmdDispatch(L.cb, groups, 1, 1);
-    vkEndCommandBuffer(L.cb);
     g_iq_rec += vk_now() - trec;
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &L.cb;
@@ -716,7 +721,10 @@ int wubu_vk_iq_group_begin(int64_t id, const void *rows, int ty, int n_rows_tota
 int wubu_vk_iq_group_collect(float *y) {
     if (!L.iq_pending) return 0;
     const double t0 = vk_now();
-    if (vkWaitForFences(L.dev, 1, &L.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return 0;
+    {   const double _w0 = vk_now();
+        const VkResult _wr = vkWaitForFences(L.dev, 1, &L.fence, VK_TRUE, UINT64_MAX);
+        g_iq_wait += vk_now() - _w0;
+        if (_wr != VK_SUCCESS) return 0; }
     vkResetFences(L.dev, 1, &L.fence);
     L.iq_dispatch_s += vk_now() - t0;
     const double tcp = vk_now();

@@ -7661,3 +7661,28 @@ card's own gate_up wall time: 13.674 s over 256 tokens is 53 ms a token, and eve
 that wait. The next lever is therefore to stop paying a fence per visit -- submit the visit's gate_up and its down in ONE
 command buffer, and collect once -- rather than to move more work off the CPU. That is also why the split experiment
 lost: same reason, per-visit round trips.
+
+#### A visit is device-execution-bound, not queue-bound: 289 us of dispatch, 71 us of everything else
+
+The fence wait was the one part of the visit nothing measured -- "dispatch" carried both the submission and the device's
+execution, so a slow kernel and a slow queue looked identical. Now timed (`VKEXPS wait=`), and separated with a probe that
+submits the identical dispatch a second time inside the SAME submission -- the cleanest way to tell the two apart, because
+the submission count and the command recording are unchanged and only the device's work doubles:
+
+    one dispatch    wait = 360.2 us a call
+    two dispatches  wait = 649.5 us a call
+
+so a dispatch is **289 us of device work and ~71 us of everything else**. Batching submissions is therefore worth ~71 us a
+visit, not the 456 I first assumed -- the lane's time is the kernel, and the kernel is doing 8 experts x 2304 rows =
+5.6 MB in 289 us, which is **19 GB/s**, against the 55 GB/s the same lane reaches on the larger lane shapes. The visit is
+small: 2.4 KB a workgroup, and each lane reads 66-byte IQ blocks, so the accesses are not wide enough to saturate.
+
+Also fixed a statistic that has been lying since it was written: `head` is not a cost at all. It measures from a stamp the
+wrapper sets, but the engine calls `begin`/`collect` directly, so the stamp is stale and head reads 837-1675 us -- it is
+the gap between calls, not work inside one. It is why every earlier breakdown of this lane summed to less than its total
+and the missing time was never hunted down.
+
+Order of levers, now measured rather than guessed:
+ 1. the kernel's access width at these shapes: 19 GB/s against 55 GB/s is 200+ us a visit, 48 visits a token;
+ 2. fewer visits: the engine calls the lane ~48 times a token (two per layer), each with ~71 us of submission;
+ 3. nothing else on the CPU side matters -- the down projection, the dense path and the split all measured as hidden.
