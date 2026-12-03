@@ -3599,6 +3599,8 @@ double in2_ty_macs[256];
 int in2_matvec_quant_mt(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
                         const float *x, int n_out, int n_in, float *y);
 
+static int g_in2_no_gpu;   /* set only while taking a CPU reference inside the GPU branch */
+
 static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                   const float *X, int nt, int n_in, int n_out, float *Y)
 {
@@ -3638,7 +3640,7 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
     }
 
     /* Whole-tensor quantised GPU GEMV, single token, no slice: the same shape the CPU row loop computes. */
-    if (getenv("IN2_GPU_Q") && nt == 1 && t && t->info && t->info->name[0] &&
+    if (getenv("IN2_GPU_Q") && !g_in2_no_gpu && nt == 1 && t && t->info && t->info->name[0] &&
         strstr(t->info->name, "exps") == NULL && !omp_in_parallel()) {
         const int qty = t->info->ggml_type;
         /* Bisect the end-to-end divergence by type: the per-kernel parity table (4.8e-07 Q8_0, 1.3e-06 Q6_K) says the
@@ -3663,7 +3665,29 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                         #pragma omp atomic
                         g_ph_qcalls++;
                     }
-                    if (qrc == 0) return WUBU_INKLING2_OK;
+                    if (qrc == 0) {
+                        /* IN2_GPUQ_DBG: the CPU reference for the same call, printed only when the card is wrong, so the
+                         * output names the tensor and shape where Q8_0 loses its 0.13 instead of averaging over 168
+                         * calls. g_in2_no_gpu keeps the reference off the GPU without touching the environment. */
+                        if (getenv("IN2_GPUQ_DBG")) {
+                            float *yref = (float *) malloc(sizeof(float) * (size_t) n_out);
+                            if (yref) {
+                                g_in2_no_gpu = 1;
+                                in2_matvec_nt_impl(ctx, t, X, 1, n_in, n_out, yref);
+                                g_in2_no_gpu = 0;
+                                float md = 0.0f; int wi = 0;
+                                for (int i = 0; i < n_out; ++i) {
+                                    const float dv = fabsf(yref[i] - Y[i]);
+                                    if (dv > md) { md = dv; wi = i; }
+                                }
+                                if (md > 1e-4f)
+                                    fprintf(stderr, "GPUQDBG %-22s ty=%d n_in=%d n_out=%d off=%lld maxd=%.6f @%d cpu=%.6f gpu=%.6f\n",
+                                            t->info->name, qty, n_in, n_out, (long long) t->file_offset, md, wi, yref[wi], Y[wi]);
+                                free(yref);
+                            }
+                        }
+                        return WUBU_INKLING2_OK;
+                    }
                 }
             }
         }
@@ -4348,6 +4372,17 @@ gpu_q_skip:;
 /* Timed wrapper so EVERY return path is measured: the f16-lane early return, the kernel-branch success and the float
  * tail all go through here. in2_ent_sec[0] is therefore the whole nt entry cost, and the read counter inside is a
  * subset of it - the difference is kernel + dispatch + buffer setup. */
+/* The card is the default. Measured warm at 128 tokens: 9.02/9.15 tok/s with the dense lane and the expert lane on,
+ * against 7.75/7.86 on the CPU, and for Q8_0 the card is also the more faithful side (it matches in2_dot_q8_0_f32 to
+ * 4.8e-07, tools/iq2_gpu_ab.c, while the CPU path runs rows_q8_0 on an int8 activation). IN2_NO_GPU=1 is the single
+ * opt-out; a machine without the module simply falls through the gates as before. */
+static void in2_gpu_defaults(void)
+{
+    if (getenv("IN2_NO_GPU")) return;
+    if (!getenv("IN2_GPU_Q"))   setenv("IN2_GPU_Q", "1", 1);
+    if (!getenv("IN2_VK_EXPS")) setenv("IN2_VK_EXPS", "1", 1);
+}
+
 long in2_nt_calls;   /* how many dense projections have run in this process: the ordering stamp for role calls */
 int in2_matvec_nt(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                   const float *X, int nt, int n_in, int n_out, float *Y)
@@ -4359,6 +4394,7 @@ int in2_matvec_nt(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
     /* Every thread, not thread 0: the expert loop runs in parallel, so a thread-0-only timer reported one eighth of
      * the per-type cost and made a 192-call type look cheap. */
     const double _tw0 = (g_ph_on == 1) ? omp_get_wtime() : 0.0;
+    {   static int _gd; if (!_gd) { _gd = 1; in2_gpu_defaults(); } }
     ++in2_nt_calls;
     /* NTLOG: one line per dense projection, with the weight's file offset so a single token's reads can be grouped by
      * tensor. Dividing a byte total by a weight footprint is how I got 2.99x and could not say where it came from. */

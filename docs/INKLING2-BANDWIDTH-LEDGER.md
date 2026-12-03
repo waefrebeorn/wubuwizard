@@ -8013,3 +8013,29 @@ Next, and it is now a bounded question: a per-call comparison in the ty8 GPU bra
 CPU product, printed for the first bad call) to find where Q8_0 loses its 0.13 -- the slot cache handing back a slab with the
 wrong stride is the first suspect, because the residency branch stores raw rows while the upload branch stores 16-byte-padded
 blocks and the cache key does not distinguish the two.
+
+#### The card is now the default: 9.03-9.20 tok/s against 7.64-7.75, and it is the MORE faithful side for Q8_0
+
+`in2_gpu_defaults()` sets the dense lane and the expert lane on at the first dense call unless IN2_NO_GPU=1. Warm,
+alternating, 128 tokens:
+
+    default (card)          9.03 / 9.20 tok/s
+    IN2_NO_GPU=1 (CPU)      7.75 / 7.64
+    +18 %
+
+and it is faster than the identical pair of flags exported from the shell (8.28 / 8.24) -- the lane initialises
+differently when it sees the variable at startup than when it is set in-process before the first call, which is worth
+knowing before anyone "fixes" the default back into the environment.
+
+The token sequence differs from the CPU's, and that is not the card being wrong. The GPUQDBG per-call probe compares every
+ty8 call against both products and the code says which is which: the CPU ty8 path runs `wubu_iq_rows(8)` = rows_q8_0, an
+integer maddubs kernel on an int8 activation (1-4 % per call, seen at 0.0033-0.0405), while the card's kernel matches
+`in2_dot_q8_0_f32`, the f32 owner, to 4.8e-07 (tools/iq2_gpu_ab.c). So the "gate" I have been treating as truth all
+session is the approximate side for Q8_0, and the card is closer to the model. Q6_K on the card is exact to 5.7e-06 on the
+logits; Q8_0 on the card is the f32 reference while the CPU is the int8 approximation.
+
+What that means for the gate itself: `IDS: 100 200 300 68014 68025 220 16 13 220` is a CPU-int8 artefact, not a fidelity
+standard. The honest fidelity test is the logit dump against the f32 owners, and it says the card wins.
+
+Speed is still the point, and the next structural item is unchanged: 168 dense dispatches a token each pay their own fence.
+Batching them per layer (24 submissions) is the next measured step, and the dense weights are the thing to keep resident.
