@@ -5300,3 +5300,30 @@ expert block is real and recorded; it does not ship while the answer is wrong.
 
 That makes the immediate target concrete and small: find what `q2_multi` leaves uninitialised or mis-scaled for the 8 experts, at token 31, with
 the same three-way test used for `gu` (card vs host vs f64). The shape is already wired; only the arithmetic at the consumer is in question.
+
+#### The down card path is ~1 % off, not NaN -- and DFF=1152 is 4.5 blocks, which is why the gu fix does not transfer (2026-12-03)
+
+First measurement of the down output itself (`IN2_DN_PARITY`, card expert-0 vector vs the host's, same real weights):
+
+    DNPARITY e=64 rel=7.458e-03 max=2.102e+01 refmax=2.819e+03 bad=0
+    DNPARITY e=64 rel=1.313e-02 ... 1.022e-02      bad=0 throughout
+
+`bad=0`: **no NaN, no inf.** The disabled path's note said a NaN enters where the values are consumed, but at the source the card is simply ~1 %
+away, consistently -- the same signature as the gate/up mismatch (raw f32 against a q8-quantised host dot), which compounds over 24 layers into
+the token flip at 31.
+
+So I tried the `gu` fix: quantise each expert's activation with `in2_q8k_quantise` and hand the card the dequantised values so both sides
+multiply identical numbers. It made the error **374x worse**, and the reason is arithmetic rather than a coding slip:
+
+    DFF = 1152, QK_K = 256  ->  1152 / 256 = 4.5 blocks
+
+`in2_q8k_quantise(act, DFF / 256, qk)` truncates to **4 blocks = 1024 elements**, leaving the last **128 elements of every expert activation
+untouched** (stale stack contents). That is a 2.6 % tail of garbage per vector, which explains a 374x relative blow-up exactly.
+
+Which is the useful part: **the down projection cannot borrow the gate/up activation scheme at all**, because its K is not a multiple of QK_K.
+Whatever the correct answer is, it has to handle a 128-element remainder -- either a partial q8_K block, a padded activation with a masked tail,
+or the scalar tail the host path presumably uses for the same reason. That the host path runs `dot_row_q2_0` on 4 blocks for a 1152-element row
+is itself worth checking: it may be doing the same truncation and silently dropping the tail in the **reference**.
+
+State: the `xq` experiment reverted, `IN2_DN_PARITY` kept (it localises what timing cannot), `IN2_DOWN_CARD` off, default path re-verified
+`IDS IDENTICAL`, and `DNPARITY rel=7.458e-03` reproduced after the revert.

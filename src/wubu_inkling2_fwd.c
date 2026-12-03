@@ -6209,6 +6209,26 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                         if (getenv("IN2_Q2_DBG")) fprintf(stderr, "Q2M rc=%d got=%d\n", rcb, got);
                     }
                 }
+                if (ok42 && getenv("IN2_DN_PARITY")) {
+                    /* The down result was never compared, only timed -- so the divergence at token 31 had no localiser.
+                     * Same three-way discipline as the gate/up path: the card's expert-0 vector against the host's. */
+                    float *rf = (float *) malloc(sizeof(float) * (size_t) d);
+                    if (rf) {
+                        if (in2_matvec_quant(ctx, &L->down, (int64_t) idx[0] * d * DFF, act, d, DFF, rf) == WUBU_INKLING2_OK) {
+                            double mx = 0, sc = 0; int nn = 0;
+                            for (int i = 0; i < d; ++i) {
+                                double v = (double) eo[i];
+                                if (v != v || v > 1e30 || v < -1e30) nn++;
+                                double dd = v - (double) rf[i]; if (dd < 0) dd = -dd;
+                                if (dd > mx) mx = dd;
+                                double rr = (double) rf[i]; if (rr < 0) rr = -rr; if (rr > sc) sc = rr;
+                            }
+                            fprintf(stderr, "DNPARITY e=%d rel=%.3e max=%.3e refmax=%.3e bad=%d\n",
+                                    idx[0], sc > 0 ? mx / sc : 0.0, mx, sc, nn);
+                        }
+                        free(rf);
+                    }
+                }
                 if (!ok42)   /* fall back to the per-expert CPU projection, exactly as before */
                     for (int k = 0; k < got; ++k)
                         if (in2_matvec_quant(ctx, &L->down, (int64_t)idx[k] * d * DFF,
