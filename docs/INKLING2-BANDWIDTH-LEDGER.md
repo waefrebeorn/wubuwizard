@@ -7920,3 +7920,23 @@ apply to these calls: the 3x and 9x read counts come from 28 shared tensors serv
 activations are sequential, not simultaneous. That idea is dead for the dense path and alive only for the MoE roles.
 
 Next: fix the Q5_K/Q4_K path to the Q8_0 path's standard (3.8 ms -> ~0.4 ms), then the small-shape fixed cost.
+
+#### Retraction: the "K-quant runs at 6 GB/s where Q8_0 runs at 70" table was a COLD PAGE CACHE, and the fix for it is a null
+
+The per-shape bill that named Q5_K/Q4_K as ten times worse than Q8_0 was measured immediately after a rebuild, on an 8.5 GB
+model that had just been evicted. Warm, the same binary reports the same nine Q5_K calls at 0.56 ms instead of 3.8 -- 53 GB/s,
+right alongside Q8_0. Every row I called slow (Q5_K, Q4_K, the small shapes) was simply cold.
+
+I did build the fix before noticing: IN2_Q5K_FAST routes type 13 through the tree's existing AVX2 kernel
+(`ggml_vec_dot_q5_K_q8_K_avx2`) with the activation quantised to q8_K once per call. It is exact -- the token gate is
+unchanged, `IDS: 100 200 300 68014 68025 220 16 13 220` -- and on the ty13 subset it is ~10 % faster. End to end at 128
+tokens, alternating two rounds: base 8.34/8.42, fast 8.38/8.41 tok/s. A null, so the branch is removed and only the
+knowledge stays.
+
+The rule this session keeps re-learning, now with its most expensive instance: **a per-shape timing table on a cold cache is a
+measurement of the page cache, not of the kernels.** Any table of per-call costs is taken on the SECOND run and states that
+it was warm -- and "type X is N times slower than type Y" is only ever claimed when both were measured in the same warm run,
+ideally alternating.
+
+Where the engine actually stands, measured warm: 8.34-8.42 tok/s on the CPU path at 128 tokens (the 7.56-7.79 recorded
+earlier in this file was measured on a colder cache and is not comparable), dense matvec ~13.8 ms a token across 168 calls.
