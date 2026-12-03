@@ -7466,3 +7466,26 @@ down matvec, then the accumulate) has to become a function taking a `gu_done` fl
 card's four experts' absence while the CPU does the other four -- then collect, then a second loop finishes the card's
 four with act and down. Expected on the arithmetic above: ~58 ms of expert wall to ~26 ms, a token from ~135 to ~117 ms.
 Do it as two passes over the same body, not a rewrite; the tokens are the gate and they are cheap to check.
+
+#### Splitting a visit between card and CPU is a loss: 6.02 against 8.05 tok/s
+
+The expert body is now one function, `in2_moe_expert_one` (124 lines), called in two passes with a `gu_done` flag, and the
+lane's `begin()` lets the CPU take the trailing half while the card works the leading half. It is correct -- forcing
+`IN2_VK_SPLIT=8` (card takes all, submission left open, then collected, then the same body with `gu_done`) reproduces the
+baseline tokens exactly, which is what proves the two-pass structure is faithful -- and it is slower:
+
+    256 tokens      CPU 7.56 tok/s (mlp_moe 14.887 s)
+                    card 8.05 tok/s (mlp_moe 13.674 s)
+                    split 6.02 tok/s (mlp_moe 21.063 s)
+
+Two reasons, both structural. A visit's card work is 191 us; halving the experts does not halve that, because the submit,
+the fence and the activation staging are all per-visit, so the card's cost per token barely moves while it now does half
+the useful work. And the second pass is a second OpenMP region per visit -- 24 a token -- which costs more than the
+overlap saves. The idea in the previous entry was wrong: the threads were not idle *while the card worked*, they were
+idle *because the card worked*, and giving them half the experts does not change what one visit costs.
+
+Kept as opt-in, off by default, so the negative is reproducible rather than folklore.
+
+**Where the token actually goes now.** 256 tokens: wall 33.9 s, PHASE8 accounts for 24.7 s, so **36 ms a token is outside
+every phase** -- more than mlp_moe's wall share and twice what the card can ever recover there. That is the next thing to
+measure, not another kernel.

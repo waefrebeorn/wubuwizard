@@ -694,6 +694,167 @@ typedef int (*in2_multi19_fn)(int, const long long *, const void *const *, const
                               const float *const *, int, float **, int);
 extern const void *wubu_iq1s_grid(void);
 
+
+/* One expert's gate-up, activation and down projection, split out of the layer loop so the SAME code can run twice
+ * around the card's turn: once for the experts the CPU owns while the card is working, and once for the experts the card
+ * answered (`gu_done`, gk already filled), after the collect. The alternative -- a second copy of these 120 lines of
+ * quantisation and offset subtleties -- is exactly the sort of duplicate that drifts. */
+static void in2_moe_gpu_probe(gguf_ctx *ctx, wubu_in2_tensor_t *t, int64_t elem_off, const float *X,
+                              int nb, int n_out, int d, const float *G_cpu, int layer, int expert, int ty);
+
+/* How many leading experts of the current layer-visit the card is answering. Set by in2_moe_gpu_group: the whole visit in
+ * the plain case, half of it when IN2_VK_SPLIT is on, in which case the submission is still open and the caller collects
+ * after giving the CPU threads the other half. */
+int in2_moe_card_n;
+int in2_moe_card_open;   /* the card's submission is outstanding: the caller must collect before using g */
+
+typedef struct {
+    gguf_ctx *ctx;
+    const wubu_in2_layer_t *L;
+    const int *idx;
+    int got, d, DFF, q2b, il;
+    int64_t t;
+    const float *x;
+    float *g, *act, *eo;
+    const float *gs;
+} in2_moe_xargs;
+
+static void in2_moe_expert_one(const in2_moe_xargs *a, int k, int gu_done, int *bad) {
+    gguf_ctx *ctx = a->ctx;
+    const wubu_in2_layer_t *L = a->L;
+    const int *idx = a->idx;
+    const int got = a->got, d = a->d, DFF = a->DFF, q2b = a->q2b, il = a->il;
+    const int64_t t = a->t;
+    const float *x = a->x;
+    float *g = a->g, *act = a->act, *eo = a->eo;
+    const float *gs = a->gs;
+    (void) got;
+                const int e = idx[k];
+                const float gsc = gs ? gs[e] : 1.0f;
+                float *gk = g  + (size_t)k * 2 * DFF;
+                float *ak = act + (size_t)k * DFF;
+                float *ok = eo + (size_t)k * d;
+                double _kt = in2_now();
+in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\n", il);
+                /* Decode runs THIS lane (3), not lane 1 -- which is why the card reported card=0 cpu=0 for a month: the GPU
+                 * hook was attached to a path decode never takes. 83 % of decode thread-time is here and in `down` (PARTS:
+                 * gu 1.572 s + dn 0.754 s of 2.8 s for 8 tokens), so this is the only place an offloaded GEMV can matter. */
+                if (gu_done) {
+                    /* gk already holds this expert's gate_up from the single group launch. Ask the existing probe what the
+                     * card's answer differs by, on the real weights, in this lane -- parity is the blocker, not speed. */
+                    /* DIAGNOSTIC, not production: this asks the card the same question a second time for every expert, so
+                     * with the group enabled the lane paid the group call PLUS n probe calls per layer-visit -- which is
+                     * the likeliest reason the card group never won end-to-end while its arithmetic was always correct.
+                     * Gated on the flag that documents it. */
+                    if (getenv("IN2_GRP_PARITY"))
+                    in2_moe_gpu_probe(ctx, &L->gate_up, (int64_t) e * 2 * DFF * d, x + (size_t) t * d, 1, 2 * DFF, d, gk,
+                                      il, e, L->gate_up.info ? L->gate_up.info->ggml_type : -1);
+                    if (k == 0 && getenv("IN2_GRP_PARITY") && atoi(getenv("IN2_GRP_PARITY")) >= 2) {
+                        /* Is the 1.3 % the card's arithmetic or the HOST's activation quantisation? The host path dots against
+                         * q8_K blocks (8-bit), the card dots against the raw f32 activation. Round the f32 activation through
+                         * q8_K here, hand that to the card, and see which one moves: if the card then matches the host, the
+                         * card was never the inaccurate side. */
+                        const int nbk = d / 256;
+                        block_q8_K *qb = (block_q8_K *) malloc(sizeof(block_q8_K) * (size_t) nbk);
+                        float *xd = (float *) malloc(sizeof(float) * (size_t) d);
+                        float *yg = (float *) malloc(sizeof(float) * (size_t) (2 * DFF));
+                        if (qb && xd && yg) {
+                            quantize_row_q8_K(x + (size_t) t * d, qb, d);
+                            for (int b = 0; b < nbk; ++b)
+                                for (int i = 0; i < 256; ++i) xd[b * 256 + i] = (float) qb[b].qs[i] * qb[b].d;
+                            const int64_t rb_gu = gguf_raw_size(16, d);
+                            const unsigned char *bgu = wubu_inkling2_map_ptr(ctx, &L->gate_up);
+                            if (rb_gu > 0 && bgu && wubu_cuda_resident_iq2_matvec) {
+                                const unsigned char *wg = bgu + (int64_t) e * (int64_t) (2 * DFF) * rb_gu;
+                                const long long idg = 0x7000 + (long long) ((uintptr_t) &L->gate_up & 0xffff) * 256 + e;
+                                if (wubu_cuda_resident_iq2_matvec(idg, wg, (unsigned long long) ((int64_t) (2 * DFF) * rb_gu),
+                                                                 xd, d, yg, 2 * DFF) == 0) {
+                                    double mxr = 0, sc2 = 0, mxr2 = 0;
+                                    for (int i = 0; i < 2 * DFF; ++i) {
+                                        double a = (double) gk[i] - (double) yg[i]; if (a < 0) a = -a;
+                                        if (a > mxr) mxr = a;
+                                        double r2 = (double) yg[i]; if (r2 < 0) r2 = -r2; if (r2 > sc2) sc2 = r2;
+                                    }
+                                    (void) mxr2;
+                                    fprintf(stderr, "GRPDQ f32-x-card vs q8K-x-card: max|d|=%.3e rel=%.3e\n", mxr, sc2 > 0 ? mxr / sc2 : 0.0);
+                                    /* THE decisive comparison: dequantise the weight row on the host to f32 and dot it with the
+                                     * same f32 activation. This is the "true" value with no quantisation on either side, so it
+                                     * says whether the card or the host is the approximate one. */
+                                    {
+                                        /* declared in the engine header */
+                                        float *wf = (float *) malloc(sizeof(float) * (size_t) d);
+                                        double eg = 0, eh = 0, sc3 = 0;
+                                        if (wf) {
+                                            for (int i = 0; i < 32; ++i) {
+                                                dequantize_iq2_xxs_row(wg + (size_t) i * (size_t) rb_gu, wf, d);
+                                                double dot = 0;
+                                                for (int j = 0; j < d; ++j) dot += (double) wf[j] * (double) x[(size_t) t * d + j];
+                                                double dg = (double) gk[i] - dot; if (dg < 0) dg = -dg;   /* the GROUP output, the one the engine uses */
+                                                double dh = (double) gk[i] - dot; if (dh < 0) dh = -dh;
+                                                if (dg > eg) eg = dg;
+                                                if (dh > eh) eh = dh;
+                                                double rr = dot < 0 ? -dot : dot; if (rr > sc3) sc3 = rr;
+                                                if (i < 4) fprintf(stderr, "GRDROW %d f32ref=%.6e group=%.6e ratio=%.6f host=%.6e\n",
+                                                                   i, dot, (double) gk[i], dot != 0 ? (double) gk[i] / dot : 0.0, (double) gk[i]);
+                                            }
+                                            fprintf(stderr, "GRDTRUE card-vs-f32ref rel=%.3e   host(q8K)-vs-f32ref rel=%.3e\n",
+                                                    sc3 > 0 ? eg / sc3 : 0.0, sc3 > 0 ? eh / sc3 : 0.0);
+                                            free(wf);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        free(qb); free(xd); free(yg);
+                    }
+                    if (k == 0 && getenv("IN2_GRP_PARITY")) {
+                        /* The card's own answer against the host's, on the real weights, element by element. This is the parity
+                         * question that decides whether the group path can ever be enabled -- and it says nothing about speed. */
+                        float *ref = (float *) malloc(sizeof(float) * (size_t) (2 * DFF));
+                        if (ref) {
+                            if (in2_matvec_quant(ctx, &L->gate_up, (int64_t) e * 2 * DFF * d, x + (size_t) t * d, 2 * DFF, d,
+                                                 ref) == WUBU_INKLING2_OK) {
+                                double mx = 0, sc = 0;
+                                for (int i = 0; i < 2 * DFF; ++i) {
+                                    double dd = (double) gk[i] - (double) ref[i];
+                                    if (dd < 0) dd = -dd;
+                                    if (dd > mx) mx = dd;
+                                    double rr = (double) ref[i];
+                                    if (rr < 0) rr = -rr;
+                                    if (rr > sc) sc = rr;
+                                }
+                                fprintf(stderr, "GRPPARITY max|d|=%.3e rel=%.3e refmax=%.3e\n", mx, sc > 0 ? mx / sc : 0.0, sc);
+                            }
+                            free(ref);
+                        }
+                    }
+                } else if (getenv("IN2_MOE_GPU") &&
+                    in2_moe_gpu_gate_up(ctx, &L->gate_up, (int64_t)e * 2 * DFF * d, x + (size_t)t * d, 1, 2 * DFF, d, gk,
+                                        L->gate_up.info ? L->gate_up.info->ggml_type : -1) == 0) {
+                    /* the card produced gk */
+                } else if (in2_matvec_quant(ctx, &L->gate_up, (int64_t)e * 2 * DFF * d,
+                                     x + (size_t)t * d, 2 * DFF, d, gk) != WUBU_INKLING2_OK) { *bad = 1; return; }
+                { const double _d1 = in2_now() - _kt; _kt = in2_now();
+                  #pragma omp atomic
+                  in2_tk_gu += _d1; }
+                for (int i = 0; i < 2 * DFF; ++i) gk[i] *= gsc;
+                in2_expert_act(gk, gk + DFF, DFF, ak);
+                { const double _d2 = in2_now() - _kt; _kt = in2_now();
+                  #pragma omp atomic
+                  in2_tk_act += _d2; }
+                if (getenv("IN2_DOWN_TYPE") && e == 0)
+                    fprintf(stderr, "DOWN2 ty=%d K=%d n_out=%d rb=%lld q2b=%d\n",
+                            L->down.info ? L->down.info->ggml_type : -1, DFF, d,
+                            (long long) gguf_raw_size(L->down.info ? L->down.info->ggml_type : 0, DFF), q2b);
+                if (!q2b &&
+                    in2_matvec_quant(ctx, &L->down, (int64_t)e * d * DFF, ak, d, DFF, ok) != WUBU_INKLING2_OK) {
+                    *bad = 1; return;
+                }
+                { const double _d3 = in2_now() - _kt;
+                  #pragma omp atomic
+                  in2_tk_dn += _d3; }
+}
+
 static int in2_moe_gpu_group(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *idx, int got, const float *x, float *G,
                              int d, int n_out, int ty)
 {
@@ -711,10 +872,20 @@ static int in2_moe_gpu_group(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *idx
         n_out > 0 && d > 0 && t && t->info) {
         const unsigned char *vbase = wubu_inkling2_map_ptr(ctx, t);
         const int64_t vrows = (t->info->n_dims >= 3) ? (t->info->dims[1] * t->info->dims[2]) : t->info->dims[1];
+        /* Split the visit when asked: the card takes the leading half and the submission stays open, so the CPU threads
+         * work on the trailing half in the same wall time instead of eight of them idling through the wait. */
+        const int split = (getenv("IN2_VK_SPLIT") != NULL) && got >= 4;
+        const char *spenv = getenv("IN2_VK_SPLIT");
+        int n_card = split ? got / 2 : got;
+        if (spenv && atoi(spenv) > 0 && atoi(spenv) <= got) n_card = atoi(spenv);   /* probe: force the count */
+        const int64_t vid = (int64_t) 0x9A0000000000LL | (int64_t) (t->info->data_offset >> 6);
         if (vbase && vrows > 0 && vrows <= 320 * 1024 &&
-            wubu_vk_iq_group((int64_t) 0x9A0000000000LL | (int64_t) (t->info->data_offset >> 6),
-                             vbase, ty, (int) vrows, d, idx, got, n_out, x, G))
+            (split ? wubu_vk_iq_group_begin(vid, vbase, ty, (int) vrows, d, idx, n_card, n_out, x)
+                   : wubu_vk_iq_group(vid, vbase, ty, (int) vrows, d, idx, got, n_out, x, G))) {
+            in2_moe_card_n = n_card;
+            in2_moe_card_open = split;
             return 1;
+        }
     }
     if (((ty == 16 && !grp) || (ty != 16 && ty != 19)) || got <= 0 || got > 8 || n_out <= 0) {
         if (getenv("IN2_GRPWHY")) {
@@ -6387,6 +6558,8 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
              * the Q2_0 path -- only the symbol and the block size differ, both taken from ty_dn. */
             const int nv4b = (ty_dn == 40) && getenv("IN2_DOWN_CARD");
             const double _g0 = in2_now();
+            in2_moe_card_n = 0;
+            in2_moe_card_open = 0;
             const int grp_ok = in2_moe_gpu_group(ctx, &L->gate_up, idx, got, x + (size_t) t * d, g, d, 2 * DFF,
                                                  L->gate_up.info ? L->gate_up.info->ggml_type : -1);
             if (getenv("IN2_GPCNT")) {
@@ -6401,134 +6574,25 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                 if ((_gn % 64) == 0) fprintf(stderr, "GPCNT calls=%ld total=%.3f s avg=%.3f ms max=%.3f ms\n",
                                              _gn, _gs, _gs / (double)_gn * 1e3, _gx * 1e3);
             }
+            /* Two passes over one expert body. The card is already working (begin() left the submission open), so the CPU
+             * takes the experts the card did NOT take; then collect, then finish the card's experts with their activation
+             * and down projection. Splitting the visit in half is what makes the card's latency invisible instead of eight
+             * idle threads -- with IN2_VK_SPLIT unset this is exactly one pass over all `got` experts, as before. */
+            const in2_moe_xargs xa = { ctx, L, idx, got, d, DFF, q2b, il, (int64_t) t, x, g, act, eo, gs };
+            const int card_n = grp_ok ? in2_moe_card_n : 0;
 #ifdef _OPENMP
             #pragma omp parallel for num_threads(wubu_in2_threads()) schedule(dynamic) reduction(|:bad)
 #endif
-            for (int k = 0; k < got; ++k) {
-                const int e = idx[k];
-                const float gsc = gs ? gs[e] : 1.0f;
-                float *gk = g  + (size_t)k * 2 * DFF;
-                float *ak = act + (size_t)k * DFF;
-                float *ok = eo + (size_t)k * d;
-                double _kt = in2_now();
-in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\n", il);
-                /* Decode runs THIS lane (3), not lane 1 -- which is why the card reported card=0 cpu=0 for a month: the GPU
-                 * hook was attached to a path decode never takes. 83 % of decode thread-time is here and in `down` (PARTS:
-                 * gu 1.572 s + dn 0.754 s of 2.8 s for 8 tokens), so this is the only place an offloaded GEMV can matter. */
-                if (grp_ok) {
-                    /* gk already holds this expert's gate_up from the single group launch. Ask the existing probe what the
-                     * card's answer differs by, on the real weights, in this lane -- parity is the blocker, not speed. */
-                    /* DIAGNOSTIC, not production: this asks the card the same question a second time for every expert, so
-                     * with the group enabled the lane paid the group call PLUS n probe calls per layer-visit -- which is
-                     * the likeliest reason the card group never won end-to-end while its arithmetic was always correct.
-                     * Gated on the flag that documents it. */
-                    if (getenv("IN2_GRP_PARITY"))
-                    in2_moe_gpu_probe(ctx, &L->gate_up, (int64_t) e * 2 * DFF * d, x + (size_t) t * d, 1, 2 * DFF, d, gk,
-                                      il, e, L->gate_up.info ? L->gate_up.info->ggml_type : -1);
-                    if (k == 0 && getenv("IN2_GRP_PARITY") && atoi(getenv("IN2_GRP_PARITY")) >= 2) {
-                        /* Is the 1.3 % the card's arithmetic or the HOST's activation quantisation? The host path dots against
-                         * q8_K blocks (8-bit), the card dots against the raw f32 activation. Round the f32 activation through
-                         * q8_K here, hand that to the card, and see which one moves: if the card then matches the host, the
-                         * card was never the inaccurate side. */
-                        const int nbk = d / 256;
-                        block_q8_K *qb = (block_q8_K *) malloc(sizeof(block_q8_K) * (size_t) nbk);
-                        float *xd = (float *) malloc(sizeof(float) * (size_t) d);
-                        float *yg = (float *) malloc(sizeof(float) * (size_t) (2 * DFF));
-                        if (qb && xd && yg) {
-                            quantize_row_q8_K(x + (size_t) t * d, qb, d);
-                            for (int b = 0; b < nbk; ++b)
-                                for (int i = 0; i < 256; ++i) xd[b * 256 + i] = (float) qb[b].qs[i] * qb[b].d;
-                            const int64_t rb_gu = gguf_raw_size(16, d);
-                            const unsigned char *bgu = wubu_inkling2_map_ptr(ctx, &L->gate_up);
-                            if (rb_gu > 0 && bgu && wubu_cuda_resident_iq2_matvec) {
-                                const unsigned char *wg = bgu + (int64_t) e * (int64_t) (2 * DFF) * rb_gu;
-                                const long long idg = 0x7000 + (long long) ((uintptr_t) &L->gate_up & 0xffff) * 256 + e;
-                                if (wubu_cuda_resident_iq2_matvec(idg, wg, (unsigned long long) ((int64_t) (2 * DFF) * rb_gu),
-                                                                 xd, d, yg, 2 * DFF) == 0) {
-                                    double mxr = 0, sc2 = 0, mxr2 = 0;
-                                    for (int i = 0; i < 2 * DFF; ++i) {
-                                        double a = (double) gk[i] - (double) yg[i]; if (a < 0) a = -a;
-                                        if (a > mxr) mxr = a;
-                                        double r2 = (double) yg[i]; if (r2 < 0) r2 = -r2; if (r2 > sc2) sc2 = r2;
-                                    }
-                                    (void) mxr2;
-                                    fprintf(stderr, "GRPDQ f32-x-card vs q8K-x-card: max|d|=%.3e rel=%.3e\n", mxr, sc2 > 0 ? mxr / sc2 : 0.0);
-                                    /* THE decisive comparison: dequantise the weight row on the host to f32 and dot it with the
-                                     * same f32 activation. This is the "true" value with no quantisation on either side, so it
-                                     * says whether the card or the host is the approximate one. */
-                                    {
-                                        /* declared in the engine header */
-                                        float *wf = (float *) malloc(sizeof(float) * (size_t) d);
-                                        double eg = 0, eh = 0, sc3 = 0;
-                                        if (wf) {
-                                            for (int i = 0; i < 32; ++i) {
-                                                dequantize_iq2_xxs_row(wg + (size_t) i * (size_t) rb_gu, wf, d);
-                                                double dot = 0;
-                                                for (int j = 0; j < d; ++j) dot += (double) wf[j] * (double) x[(size_t) t * d + j];
-                                                double dg = (double) gk[i] - dot; if (dg < 0) dg = -dg;   /* the GROUP output, the one the engine uses */
-                                                double dh = (double) gk[i] - dot; if (dh < 0) dh = -dh;
-                                                if (dg > eg) eg = dg;
-                                                if (dh > eh) eh = dh;
-                                                double rr = dot < 0 ? -dot : dot; if (rr > sc3) sc3 = rr;
-                                                if (i < 4) fprintf(stderr, "GRDROW %d f32ref=%.6e group=%.6e ratio=%.6f host=%.6e\n",
-                                                                   i, dot, (double) gk[i], dot != 0 ? (double) gk[i] / dot : 0.0, (double) gk[i]);
-                                            }
-                                            fprintf(stderr, "GRDTRUE card-vs-f32ref rel=%.3e   host(q8K)-vs-f32ref rel=%.3e\n",
-                                                    sc3 > 0 ? eg / sc3 : 0.0, sc3 > 0 ? eh / sc3 : 0.0);
-                                            free(wf);
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                        free(qb); free(xd); free(yg);
-                    }
-                    if (k == 0 && getenv("IN2_GRP_PARITY")) {
-                        /* The card's own answer against the host's, on the real weights, element by element. This is the parity
-                         * question that decides whether the group path can ever be enabled -- and it says nothing about speed. */
-                        float *ref = (float *) malloc(sizeof(float) * (size_t) (2 * DFF));
-                        if (ref) {
-                            if (in2_matvec_quant(ctx, &L->gate_up, (int64_t) e * 2 * DFF * d, x + (size_t) t * d, 2 * DFF, d,
-                                                 ref) == WUBU_INKLING2_OK) {
-                                double mx = 0, sc = 0;
-                                for (int i = 0; i < 2 * DFF; ++i) {
-                                    double dd = (double) gk[i] - (double) ref[i];
-                                    if (dd < 0) dd = -dd;
-                                    if (dd > mx) mx = dd;
-                                    double rr = (double) ref[i];
-                                    if (rr < 0) rr = -rr;
-                                    if (rr > sc) sc = rr;
-                                }
-                                fprintf(stderr, "GRPPARITY max|d|=%.3e rel=%.3e refmax=%.3e\n", mx, sc > 0 ? mx / sc : 0.0, sc);
-                            }
-                            free(ref);
-                        }
-                    }
-                } else if (getenv("IN2_MOE_GPU") &&
-                    in2_moe_gpu_gate_up(ctx, &L->gate_up, (int64_t)e * 2 * DFF * d, x + (size_t)t * d, 1, 2 * DFF, d, gk,
-                                        L->gate_up.info ? L->gate_up.info->ggml_type : -1) == 0) {
-                    /* the card produced gk */
-                } else if (in2_matvec_quant(ctx, &L->gate_up, (int64_t)e * 2 * DFF * d,
-                                     x + (size_t)t * d, 2 * DFF, d, gk) != WUBU_INKLING2_OK) { bad = 1; continue; }
-                { const double _d1 = in2_now() - _kt; _kt = in2_now();
-                  #pragma omp atomic
-                  in2_tk_gu += _d1; }
-                for (int i = 0; i < 2 * DFF; ++i) gk[i] *= gsc;
-                in2_expert_act(gk, gk + DFF, DFF, ak);
-                { const double _d2 = in2_now() - _kt; _kt = in2_now();
-                  #pragma omp atomic
-                  in2_tk_act += _d2; }
-                if (getenv("IN2_DOWN_TYPE") && e == 0)
-                    fprintf(stderr, "DOWN2 ty=%d K=%d n_out=%d rb=%lld q2b=%d\n",
-                            L->down.info ? L->down.info->ggml_type : -1, DFF, d,
-                            (long long) gguf_raw_size(L->down.info ? L->down.info->ggml_type : 0, DFF), q2b);
-                if (!q2b &&
-                    in2_matvec_quant(ctx, &L->down, (int64_t)e * d * DFF, ak, d, DFF, ok) != WUBU_INKLING2_OK) {
-                    bad = 1; continue;
-                }
-                { const double _d3 = in2_now() - _kt;
-                  #pragma omp atomic
-                  in2_tk_dn += _d3; }
+            for (int k = card_n; k < got; ++k) in2_moe_expert_one(&xa, k, 0, &bad);
+            const int kn = card_n < got ? card_n : got;
+            if (card_n > 0) {
+                /* Split only: the submission is still open, so wait here. In the plain case wubu_vk_iq_group() collected
+                 * already and there is nothing owed -- but the experts still need their activation and down projection. */
+                if (in2_moe_card_open && !wubu_vk_iq_group_collect(g)) bad = 1;
+#ifdef _OPENMP
+                #pragma omp parallel for num_threads(wubu_in2_threads()) schedule(dynamic) reduction(|:bad)
+#endif
+                for (int k = 0; k < kn; ++k) in2_moe_expert_one(&xa, k, 1, &bad);
             }
             in2_tk_region += in2_now() - _rg0;
             if (q2b || nv4b) {
