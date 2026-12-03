@@ -5764,3 +5764,24 @@ That reframes the fix precisely: raising `Q2_MULTI_MAX` and gathering expert-tok
 to happen **outside** the parallel region, over the layer's full selected set, or the joins reproduce at thread granularity no matter how wide
 the API is. The measurement that will prove the fix is the same one that located it: `DNCNT calls` must fall to ~2 per layer-token regardless
 of thread count, and only then does the 1.8 s gap have any chance of closing.
+
+#### 48 joins per token, one per layer-visit: the call site is already optimal, the batching must cross TOKENS (2026-12-03)
+
+Scaling the counter against token count isolates the structure:
+
+    2 tokens   -> 96 calls   (48 per token)
+    4 tokens   -> 192 calls  (48 per token)
+    16 tokens  -> 768 calls  (48 per token)
+
+48 = 24 physical layers x 2 loop-core passes. So the down call already happens **once per layer-visit**; it is not fragmented per expert,
+and my earlier reading of "two joins per layer-token" as a call-site duplication was wrong -- the second pass is the model running its loop
+core twice, which is real work, not overhead. The `in2_moe_gpu_group` call sits above the `omp parallel for` for exactly this reason and the
+structure there is right.
+
+What remains is the token dimension. For a fixed layer-visit, the tokens are processed in sequence and each issues its own join, so a 64-token
+prefill pays 64 x 48 = 3072 joins at ~0.7-1.0 ms each. Batching those into one call per layer-visit means carrying `got x nt` entries in a
+single submission -- the API already takes per-entry slab/activation/output pointers, so the change is `Q2_MULTI_MAX` (32 -> 512) plus
+gathering the (token, expert) pairs already known at the call site, and it does not touch the kernel.
+
+Expected: joins fall from 3072 to 48 for a 64-token prefill, i.e. ~64x fewer, and at 0.7 ms each that is the entire 1.8 s regression plus
+margin. The verification is the same counter (48 calls regardless of token count) followed by the 64-token A/B against the CPU lane.
