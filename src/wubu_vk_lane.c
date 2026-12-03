@@ -660,6 +660,12 @@ int wubu_vk_iq_group_begin(int64_t id, const void *rows, int ty, int n_rows_tota
     if (n_in <= 0 || n_in > VK_LANE_MAX_IN || (n_in % 256)) return 0;
     if (n_out <= 0 || n_rows_total <= 0 || n_rows_total > VK_LANE_MAX_ROWS) return 0;
     if ((size_t) n_exps * (size_t) n_out > (size_t) VK_LANE_MAX_ROWS) return 0;
+    if (getenv("IN2_VK_CALLS")) {
+        double _h = 0.0;
+        for (int _i = 0; _i < n_in; ++_i) _h += (double) x[_i] * (double) (_i & 15);   /* cheap fingerprint of the input */
+        fprintf(stderr, "IQCALL id=%lld ty=%d rows=%d n_in=%d exps=%d n_out=%d xh=%.9f x0=%.6f\n",
+                (long long) id, ty, n_rows_total, n_in, n_exps, n_out, _h, (double) x[0]);
+    }
     const double tp0 = vk_now();
     VkPipeline pipe = pipe_for(slot);
     if (pipe == VK_NULL_HANDLE) return 0;

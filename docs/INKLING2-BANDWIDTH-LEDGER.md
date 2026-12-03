@@ -7686,3 +7686,32 @@ Order of levers, now measured rather than guessed:
  1. the kernel's access width at these shapes: 19 GB/s against 55 GB/s is 200+ us a visit, 48 visits a token;
  2. fewer visits: the engine calls the lane ~48 times a token (two per layer), each with ~71 us of submission;
  3. nothing else on the CPU side matters -- the down projection, the dense path and the split all measured as hidden.
+
+#### The lane is called THREE times a layer with the same weights and three different inputs -- and my 19 GB/s was bad arithmetic
+
+Before cutting the number of submissions, I checked whether they were redundant. `IN2_VK_CALLS` fingerprints each call's
+activation. Same tensor id, same 294912 x 2304 shape, three calls in a row, and three DIFFERENT inputs:
+
+    id=...274720  exps=8  xh=113.164406  x0= 0.175626
+    id=...274720  exps=8  xh= 48.535899  x0= 0.570957
+    id=...274720  exps=8  xh=-304.859682  x0=-0.234741
+
+so it is not three passes over the same thing, it is the layer applying gate_up to three different vectors (the stream, the
+loop-carried state and the block's own input). Nothing to delete.
+
+And the 19 GB/s I put in the previous entry was my own arithmetic, not the kernel's: I used 297 bytes a row where IQ2_XXS
+is 9 blocks x 66 B = 594, so the visit is 10.95 MB, not 5.6, and 289 us of dispatch is **38 GB/s** -- inside the range the
+generated kernel's own header records (64.58 GB/s measured on this shape with 4-byte loads, and a decode-skipped variant
+measuring the same, so the load count was already the floor). The kernel is not the embarrassment I wrote down; the
+per-visit submission is.
+
+What a token actually costs on the card side, at 24 layers and three groups a layer:
+    dispatch   3 x 289 us x 24 = 20.8 ms   (790 MB a token at 38 GB/s, which is the kernel doing its job)
+    fixed      3 x  71 us x 24 =  5.1 ms   (submission, recording, fence)
+    after the CPU's own work inside those waits, the moe phase measures 39.6 ms a token
+
+So the remaining two levers, both small and both real: coalesce the layer's three dispatches into ONE submission (the weights
+are already resident and the activations are independent, so this is three vkCmdDispatch in one command buffer and one
+fence: ~3.4 ms a token of fixed cost), and raise occupancy at this shape if it can be done without touching the decode
+(38 -> 55 GB/s would be 6.4 ms a token). Neither is the 40 % I went looking for; the honest total on the table is ~10 ms of
+a 79 ms token.
