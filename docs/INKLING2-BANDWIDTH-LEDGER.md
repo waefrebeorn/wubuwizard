@@ -5468,3 +5468,24 @@ the shared residency slot table (192 down slabs of ~746 KB are now in it, and th
 `iq2_slot_get`, so an eviction there would corrupt a different consumer), and the final norm's input.
 
 `IN2_DOWN_CARD` stays off. The correctness result stands on its own: two down types, 192 checks, 1e-07.
+
+#### Checked the hive before blaming it: 4096 slots, 192 in use, size-aware lookup (2026-12-03)
+
+Read `iq2_slot_get_locked` rather than theorising about it. It already carries the rules that matter:
+
+* identity is the quadruple `(ident, bytes, stride, bstride)` -- a tensor cannot be confused with a differently-packaged copy of itself, which is the
+  mistake that produces "correct but reads another slab's bytes";
+* `bstride` pads the **block**, not just the row (a 210-byte Q6_K block inside a 16-aligned row still misaligns), with the worst_rel 1.000 failure
+  recorded in the comment as the reason;
+* eviction is LRU by use-clock and **cannot free a borrowed arena pointer** (`if (g_iq_d[sl] && g_iq_own[sl]) cudaFree(...)`), which is the bug a hive
+  with stable addresses would otherwise invite.
+
+And the count settles it: `IQ2_SLOTS 4096`, `g_iq_n` at 192 after both down types went to the card. **No eviction happens at all**, so the residency
+table is not the cause of the flat logits -- third hypothesis eliminated by measurement (NaN, mapping, now recycling).
+
+Where the hive philosophy does apply, and is not yet implemented: **nothing detects a stale slot**. A caller that cached a slot index across calls is
+invisible to this table; honeycomb handles catch exactly that with a generation counter per slot (4 B/slot), distinguishing dropped, dropped-and-
+recycled and cleared. That is the correct hardening for the next pass, but it is not a fix for a defect whose arithmetic is already proven at 1e-07.
+
+Remaining suspects after three eliminations, in order: `IN2_DUMP_LOGITS` being unwired (so the logits vector is still unobservable and every
+guess about it is unbounded), then the final-norm input. Making the logits observable is the next step, and it is cheap.
