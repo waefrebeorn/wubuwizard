@@ -5785,3 +5785,34 @@ gathering the (token, expert) pairs already known at the call site, and it does 
 
 Expected: joins fall from 3072 to 48 for a 64-token prefill, i.e. ~64x fewer, and at 0.7 ms each that is the entire 1.8 s regression plus
 margin. The verification is the same counter (48 calls regardless of token count) followed by the 64-token A/B against the CPU lane.
+
+#### Research: every reference engine batches expert-token pairs into ONE indexed GEMM and combines on device (2026-12-03)
+
+Sources read for this entry:
+
+* **llama.cpp `MUL_MAT_ID`** -- the primitive is *"batched matrix multiplication indexed by expert ids"*: the (token, expert) selection is an
+  input tensor and the whole layer's matmuls happen in one graph node. (Bare-metal kernel doc, fossies llama.cpp `mul_mat_id_f32` source.)
+* **ggml-org/llama.cpp PR #32065** -- "CUDA: few-row MMQ for MUL_MAT_ID (MoE expert mat-muls) **for 2-24 tokens**", where `mul_mat_q_few` gains
+  a `has_ids` flag so **a block computes one expert**. Our prefill regime (small token counts) is exactly the case this PR exists to fix.
+* **unslothai/llama.cpp PR #264** -- "faster MoE prompt processing (**compact MMQ tiling, device expert sort, GET_ROWS**)". The sort and the
+  gather happen **on device**.
+* **ggml-org/llama.cpp PR #27861** -- "GPU-resident LRU cache for host-offloaded MoE expert weights", **18.4 -> 24.2 tok/s (+31 %) with 48
+  slots/layer at 2 uploads/layer/step**. Independent confirmation of the residency-slot design this engine already runs (4096 slots, LRU by use
+  clock, 97.7 % hit).
+* **`~/opt/project-maya/src/ik2/ik2_kernels.cu`** -- `moe_combine_kernel` / `moe_combine_f32_kernel` take `y`, an **inverse permutation `inv[]`**
+  and weights `wt[]`, and produce `out` in one launch; `moe_combine_conv_kernel` fuses the combine with the following conv. Per-expert outputs
+  never come back to the host.
+
+The pattern is the same in all four: the layer's experts are addressed by an **index tensor**, the results are **combined on the device**, and
+the host issues one node. The engine here instead issues one synchronised submission per layer-visit per token (48 per token, 0.7-1.0 ms
+each, measured), copies each expert's 2304 floats back, and accumulates in scalar C loops. That is the outlier -- and it is why a correct
+kernel still loses to the CPU lane.
+
+Two changes follow, in order of value:
+
+1. **Stop copying back.** Accumulate `out[t] += w[k] * eo[k] * dsc` on the device into the layer's output buffer and return once. This removes
+   the transfer *and* the scalar accumulate loop (`acc=0.1 %` of thread time, but 2304 floats x experts x tokens of host work).
+2. **One indexed submission per layer.** With the result on device, the entries become the layer's whole (token, expert) set -- 512 at got=8 and
+   64 tokens -- which is what `Q2_MULTI_MAX 512` now permits. `DNCNT calls` must read 48 for a 64-token prefill instead of 3072.
+
+Maya's `inv[]` is the piece this engine lacks: the per-token `idx[k]` is exactly that inverse map, so the combine kernel can take it directly.

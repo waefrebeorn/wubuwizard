@@ -1180,7 +1180,10 @@ extern "C" int wubu_cuda_resident_iq4xs_matvec(long long ident, const void *w, u
  *
  * Mirroring it means the f32 row never exists. One lane takes 2 values of every 64-value block, so a warp covers a block
  * exactly, and the accumulator stays in registers across blocks like the other three kernels. */
-#define Q2_MULTI_MAX 32
+/* 512, not 32: the down projection wants every (expert, token) pair of a layer in ONE submission. At got=8 and a
+ * 64-token prefill that is 512 entries; the previous limit forced a join per token, measured at 48 joins per token
+ * (one per layer-visit) and ~0.7 ms each, which was the entire 1.8 s regression against the CPU lane. */
+#define Q2_MULTI_MAX 512
 #define Q2_BLOCK_SIZE 18
 #define Q2_VALUES     64
 
