@@ -6073,3 +6073,22 @@ Research, while looking for how the reference engines handle exactly this split:
 
 The pattern across all three: put experts where the bandwidth is, cache them on the card, and make the *dispatch* cover every type the model actually
 uses. The engine has the cache and the arithmetic; it is missing the second type.
+
+#### The IQ1_S card kernel is proven AND 2.6x faster than eight CPU threads (2026-12-03)
+
+`tools/gpu_iq1s_parity` -- an oracle written separately in Python from ggml's `block_iq1_s` layout and ggml's own 2048-entry grid, against a real
+expert slab from the GGUF -- re-run on the current library:
+
+    y[0]=9399.3828  ref[0]=9399.3848      y[1]=2993.2773  ref[1]=2993.2766
+    max|d|=0.00585938 at row 863 (max|ref|=55618.1)   rel=1.05e-07   non-finite=0
+    IQ1S PARITY OK
+    pinned: 0.0478 ms/call over 200 calls = 110.99 G weights/s (21.7 GB/s)
+    cpu 8 threads reference: 42.7 G weights/s
+
+So the type that carries **65 % of the gate/up layers** is not only supported on the card, it runs **2.6x** the throughput of the eight-thread CPU path it
+currently falls back to. That reframes the entire card question: the deficit was never the join, the probe, the scheduler or the lane -- it was that the
+fastest, best-proven kernel in the tree was sitting behind a type gate that excluded the majority of the work.
+
+Note the honest comparison: this probe measures a single 2304x2304 slab against a CPU reference for the same slab (42.7 G weights/s), not an end-to-end
+decode. Wiring it into the group path is the next step, and the end-to-end claim must then be earned the way every other claim in this file was: measure
+the engine, interleaved, and report what it says even if it disagrees.
