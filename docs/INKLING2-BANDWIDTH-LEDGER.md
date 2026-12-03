@@ -7070,3 +7070,34 @@ across them. That is a real but bounded win -- the per-element `fmadd` chain, wh
 density. The choice is the quantised-activation lane (8.0 tok/s, KL 4.65e-06/3.56e-04, argmax 3/3, matching what ggml
 ships) or the exact lane (6.17 tok/s, max|d| 5.7e-06). Both are now gated (see the two-tier parity gate). What is NOT
 honest is claiming one is free.
+
+#### The head is at its bandwidth floor, and that gives the token a real floor: 8.0 is 55 % of it (2026-12-03)
+
+`tools/head_bench.c` says why the tail cannot be fixed and what it costs: the LM head is **201,024 x 2304** -- 463 M weights,
+**492 MB per weight-pass in Q8_0**, not the 8192-row head the phase budget assumed. Measured on the real model
+(`OMP_NUM_THREADS=8`, best of 8):
+
+    it 5   9.23 ms  50.17 GMAC/s
+    it 7   9.29 ms  49.84 GMAC/s
+    HEAD 201024 x 2304  best 9.23 ms  mean 10.65 ms   492 MB/weight-pass
+    FLOOR at 50 GB/s: 9.84 ms  -> head is 0.9x the bandwidth floor
+
+**0.94x of the bandwidth floor.** The head is the single largest read in a token (492 MB of the 1.2589 GB -- 39 %) and it is
+already running as fast as DDR5-5200 allows. Nothing here is recoverable by kernel work; the only lever would be a lower
+weight format for the head, which would change the published model and is therefore not ours to take.
+
+**Which gives the token a floor.** With every phase at its own measured limit:
+
+    head            9.84 ms   bandwidth floor (measured 9.23)
+    MoE (q8 lane)  34.0  ms   kernel floor: 14.8 ns/block x 19.06 M blocks / 8 P-cores
+    attention+dense ~24  ms   the nt phase, itself at the dense kernels' rate
+    ----------------------
+    floor          ~68 ms     ->  ~14.7 tok/s
+
+We ship at **7.99 tok/s, i.e. 55 % of that floor**, and at 6.17 in the exact lane (42 %). So the remaining work is not in the
+arithmetic -- each phase is at or near its own measured limit -- it is in what the phases do that the limits do not describe:
+serialisation between them, the 24 ms OUTSIDE split, and the per-call fork/join of roughly 270 matvec calls per token across
+16 regions.
+
+This also finishes the Maya comparison honestly: 63.6 tok/s needs 80 GB/s for this token's traffic, which no CPU on this box
+can supply, and the head alone would cost 6.2 ms of a 15.7 ms token at that rate.
