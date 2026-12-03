@@ -3899,3 +3899,30 @@ to a row-dot and therefore could not.
 Also note the sequencing lesson: `IN2_GPU_NT` at decode nt=1 measured 11.21 vs 11.47 and looked like "the card loses". At nt=1024 it is
 14.6 vs 16.7 and looks the same, but for a completely different reason (chunking, not launch latency). A single-context measurement
 would have booked the wrong cause twice.
+
+#### Every "batched" path in this tree is a fake batch (2026-12-03)
+
+Prefill, 512 tokens, engine's own counters:
+
+    PHASE8  mlp_moe=13.34  q=2.80  gate_wo=2.73  attn=2.61  kv=1.22  mix=0.20  relsink=0.35  resconv=0.26
+    PHASE   moe=15.23 nt_impl=7.57 (sum 22.82 s)
+
+MoE is 57 % of prefill, Q6_K most of the rest -- the same GEMM problem in two costumes. So the existing batch entry was tested:
+
+    IN2_MOE_BATCH_1T=1   moe = 23.31 s     (vs 15.45 s plain)
+
+**Slower.** And `IN2_GPU_NT` on prefill was 14.6 vs 16.7 tok/s. So all three "batch" mechanisms in the tree -- `in2_gemv_rows(nt>1)`,
+`IN2_MOE_BATCH_1T`, `IN2_GPU_NT` -- are `nt` invocations of a row-dot with padding overhead, not one pass with a token tile. None of them
+can be made fast by tuning; the batch abstraction itself is the defect.
+
+Consolidated state of the evidence after this session, one line each:
+
+- decode hot spot: Q6_K row-dot (58 %); making it integer changed nothing (11.01 vs 11.48)
+- prefill hot spot: MoE row-dot (57 %); its batch entry is slower (23.31 vs 15.45)
+- CPU: 57 GMAC/s of a ~380 GMAC/s AVX2 peak, ALU-bound on unpack, loop order irrelevant
+- GPU: correct (2.3e-06 parity, identical ids on prefill) and slower, because each launch re-streams the tensor
+- ceiling arithmetic: 414 t/s prefill needs 1.4 TMAC/s -- 3.7x above this CPU's absolute AVX2 peak, so the target is a card GEMM
+
+Work item, unchanged and now fully justified: **one tiled quantised GEMM**, weight tile resident, accumulator tile over (rows x tokens),
+used by prefill (nt = prompt) and MoE (8 experts x tokens), with the existing GEMV as the nt=1 fallback. Everything else measured this
+session is noise against it, and no amount of kernel golf inside a row-dot reaches the target.
