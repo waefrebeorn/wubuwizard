@@ -6658,3 +6658,40 @@ reference engine's implied figure.
 **200 tok/s cannot come from this CPU.** It needs ~0.08 instructions per weight, which is not reachable when a weight must at minimum be loaded and expanded.
 That target is a GPU number: the card's 384 GB/s (derived: nvidia-smi memory clock 12001 MHz, GDDR7 128-bit) against 1.26 GB/token is ~305 tok/s of raw
 headroom, which is the only place 200 lives.
+
+#### The 1M/30s goalpost measured against physics, and the batched-prefill lane measured against itself (2026-12-03)
+
+**The goalpost.** 1M tokens of context, first token out in 30 seconds. Arithmetic, from the measured weight demand:
+
+    per token        4.88 G weights  ->  9.8 GFLOP
+    1M prefill       9.76 PFLOP      ->  325 TFLOP/s sustained to finish in 30 s
+
+Reference: this laptop CPU delivers 0.17 TFLOP/s utile today (17.3 tok/s measured), the RTX 5050 Laptop is ~50-100 TOPS int8, and Maya's
+published 1,349 tok/s on this class of model is 13 TFLOP/s -- which is 1M in 12.4 minutes. So the 30-second number is a data-centre figure, not a
+hardware capability of this box; no engine work closes 1,900x. What IS an engine defect and fully in scope is the 78x between our 17.3 tok/s and
+Maya's 1,349 on the same model class.
+
+**Our prefill does not batch at all.** Measured flat: 128 tokens 7.49 s (17.1 tok/s), 256 14.71 s (17.4), 512 29.67 s (17.3). A flat rate means the
+batched forward is paying full per-token cost, i.e. the weights are re-read for every position. That is the whole 78x.
+
+**The batched lane, measured on its own terms.** `in2_moe_batch` (expert bucketing) with the type-16/19 `nt` route wired in, at 512 tokens:
+default 29.41 s (17.4 tok/s) versus `IN2_MOE_BATCH=1` 36.60 s (14.0 tok/s) -- **24.5 % slower**, and the generated id is identical (88), so it is
+correct and simply not faster. Two suspects eliminated:
+
+- **Allocation.** The scratch was 4 malloc/free pairs per expert per layer = 24,576 per 512-token chunk. Hoisted to one allocation per thread sized
+  to the largest bucket: 36.654 s versus 36.60 s before. **No effect** -- allocation was not the cost.
+- **Gather/scatter.** Instrumented with the split counters, which existed and had never been printed. They are now printed under `IN2_MOESPLIT`:
+
+      MOESPLIT il=23 chunks=1 total=65.565 s: route=0.223 setup=0.000 gath=0.186 gu=50.328 act=0.287 dn=14.262 scat=0.279 free=0.000
+
+  So the expert row jobs are 77 % (gu) and 21 % (dn) of the cost and the data movement around them is 0.5 % together. These are **thread-sums**,
+  not wall clock -- the same reading defect this ledger records at `070da450` -- so divide by the thread count before comparing to a wall time.
+
+**What that means.** The kernel probe says batching one expert over 16 tokens is 2.39x (exact). The engine's buckets are 3-7 tokens at 256 tokens of
+prompt (measured with `IN2_TY19SHAPE`: `nt=3`, `nt=7`, `nt=6` on different layers), because the router spreads 8 picks over 256 experts. Amortising the
+grid decode over 3-7 tokens recovers a fraction of 2.39x, and the bucketed path's own overhead plus the loss of per-token parallelism eats it. That is
+why bucketing has never won here, at any size: **the routing is too uniform for expert bucketing to be the lever**, which is the same fact that makes
+the `nt` kernel useless for decode (there, nt is 1 by construction).
+
+Recorded honestly as measured-neutral and kept: the `nt` route for ty16/19 (reachable only via bucketing; identical output) and the scratch hoist (a
+real cleanup, 24,576 allocations removed, no timing effect).

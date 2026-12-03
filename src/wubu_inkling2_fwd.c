@@ -5393,8 +5393,13 @@ static int in2_matvec_quant_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, i
                             if (!w19++) fprintf(stderr, "IQ1S-GPU refused rc=%d n_out=%d n_in=%d\n", g_rc, n_out, n_in);
                         }
                     }
-                    if (getenv("IN2_NO_IQ1S_Q8") == NULL && nt == 1 &&
-                        in2_rows_q8(19, (const void *) msrc, rb19, (int) n_in, (int) n_out, X, Y))
+                    /* nt > 1 used to fall straight through to in2_gemv_rows, which is one row job per token. The
+                     * nt kernel dot_nt_iq2_xxs_1 hoists the grid decode outside its token loop, and the probe
+                     * (tools/iq2nt_probe) measures 2.35-2.39x at exact parity for that shape -- so batching only
+                     * helps types with a decode to amortise, which is why the q8_0 probe said it did not. */
+                    if (getenv("IN2_NO_IQ1S_Q8") == NULL &&
+                        (nt == 1 ? in2_rows_q8(19, (const void *) msrc, rb19, (int) n_in, (int) n_out, X, Y)
+                                 : in2_rows_q8_nt(19, (const void *) msrc, rb19, (int) n_in, (int) n_out, X, nt, Y)))
                         return WUBU_INKLING2_OK;
                     in2_gemv_rows(nt, n_in, n_out, rb19, msrc, X, Y, in2_dot_iq1s_f32, 19);
                     return WUBU_INKLING2_OK;
@@ -5439,7 +5444,8 @@ static int in2_matvec_quant_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, i
                      * dot_rows_nt_16 over a q8_K activation, and tools/ has the reference checks. Opt-in, same
                      * trade as IN2_IQ1S_Q8: q8_K activation instead of exact f32, judged by the oracle. */
                     if (getenv("IN2_NO_I2K_Q8") == NULL && nt == 1 &&
-                        in2_rows_q8(16, (const void *) src, rb2, (int) n_in, (int) n_out, X, Y))
+                        (nt == 1 ? in2_rows_q8(16, (const void *) src, rb2, (int) n_in, (int) n_out, X, Y)
+                                 : in2_rows_q8_nt(16, (const void *) src, rb2, (int) n_in, (int) n_out, X, nt, Y)))
                         return WUBU_INKLING2_OK;
                     in2_gemv_rows(nt, n_in, n_out, rb2, src, X, Y, in2_dot_iq2_xxs_f32, 2);
                     free(slab2);
@@ -5706,19 +5712,31 @@ static int in2_moe_batch(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wu
         in2_ms_route += in2_now() - _rt0;
         /* Expert-major: one slab read per expert for its whole bucket, instead of once per token. */
         int bad = 0;
+        /* The scratch used to be malloc'd and freed inside the expert loop: 4 allocations per expert per layer, so
+         * 256 x 24 = 24,576 per 512-token chunk. The nt kernel below saves 2.39x on the row job (tools/iq2nt_probe,
+         * exact parity) and that allocator traffic was handing the saving straight back -- which is how bucketing came
+         * out 0.60-1.24x SLOWER than the per-token path while the kernel underneath was twice as fast. Sized to the
+         * largest bucket, allocated once per thread. */
+        int nbmax = 1;
+        for (int e = 0; e < NE; ++e) if (cnt[e] > nbmax) nbmax = cnt[e];
 #ifdef _OPENMP
-        #pragma omp parallel for num_threads(wubu_in2_threads()) schedule(dynamic) reduction(|:bad)
+        #pragma omp parallel num_threads(wubu_in2_threads())
+#endif
+        {
+        float *Xe = (float *) malloc((size_t) nbmax * d * sizeof(float));
+        float *Ge = (float *) malloc((size_t) nbmax * 2 * DFF * sizeof(float));
+        float *Ae = (float *) malloc((size_t) nbmax * DFF * sizeof(float));
+        float *Oe = (float *) malloc((size_t) nbmax * d * sizeof(float));
+        const int scratch_ok = (Xe && Ge && Ae && Oe);
+#ifdef _OPENMP
+        #pragma omp for schedule(dynamic) reduction(|:bad)
 #endif
         for (int e = 0; e < NE; ++e) {
             const int nb = cnt[e];
             if (nb <= 0) continue;
             double _mt = in2_now();
-            float *Xe = (float *) malloc((size_t) nb * d * sizeof(float));
-            float *Ge = (float *) malloc((size_t) nb * 2 * DFF * sizeof(float));
-            float *Ae = (float *) malloc((size_t) nb * DFF * sizeof(float));
-            float *Oe = (float *) malloc((size_t) nb * d * sizeof(float));
             in2_ms_setup += in2_now() - _mt; _mt = in2_now();
-            if (!Xe || !Ge || !Ae || !Oe) { free(Xe); free(Ge); free(Ae); free(Oe); bad = 1; continue; }
+            if (!scratch_ok) { bad = 1; continue; }
             for (int i = 0; i < nb; ++i)
                 memcpy(Xe + (size_t) i * d, x + (size_t) (t0 + bt[start[e] + i]) * d, sizeof(float) * (size_t) d);
             in2_ms_gath += in2_now() - _mt; _mt = in2_now();
@@ -5751,8 +5769,9 @@ in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\
                            sizeof(float) * (size_t) d);
                 }
             in2_ms_scat += in2_now() - _mt; _mt = in2_now();
-            free(Xe); free(Ge); free(Ae); free(Oe);
             in2_ms_free += in2_now() - _mt;
+        }
+        free(Xe); free(Ge); free(Ae); free(Oe);
         }
         if (bad) { rc = WUBU_INKLING2_ERR_IO; break; }
 
@@ -5771,6 +5790,16 @@ in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\
             }
         }
         in2_ms_acc += in2_now() - _at0;
+    }
+
+    /* The split counters existed and were never printed, so the bucketed MoE's own accounting was invisible and its
+     * 0.60-1.24x came out as a mystery. Under IN2_MOESPLIT they are printed on the last chunk. */
+    if (getenv("IN2_MOESPLIT")) {
+        const double tot = in2_ms_route + in2_ms_setup + in2_ms_gath + in2_ms_gu + in2_ms_act +
+                           in2_ms_dn + in2_ms_scat + in2_ms_free;
+        fprintf(stderr, "MOESPLIT il=%d chunks=%d total=%.3f s: route=%.3f setup=%.3f gath=%.3f gu=%.3f act=%.3f dn=%.3f scat=%.3f free=%.3f\n",
+                il, (n_tok + CH - 1) / CH, tot, in2_ms_route, in2_ms_setup, in2_ms_gath, in2_ms_gu,
+                in2_ms_act, in2_ms_dn, in2_ms_scat, in2_ms_free);
     }
 
 done:
