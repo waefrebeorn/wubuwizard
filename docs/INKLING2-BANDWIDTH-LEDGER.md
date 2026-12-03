@@ -4563,3 +4563,30 @@ generating, so `-p/-n/--temp 0` alone does not produce text here. That is a 10-m
 
 Rule for the next run: any sentence containing "golden" must name where the sequence came from. If it came from this engine, the word is
 "baseline".
+
+#### The external oracle is reachable, and it does not speak the same dialect as this engine (2026-12-03)
+
+The reference engine on this box, same GGUF, same prompt, greedy (`--temp 0 -ngl 20 -st --no-display-prompt`), generates:
+
+    [Start thinking]  The user asks: "The capital of Kazakhstan". This is a factual
+
+This engine, raw prompt, greedy, generates:
+
+    The capital of Kazakhstan, Astana, is a city of contrasts. It ...
+
+**Both are the same model answering the same words, and neither sequence can be compared to the other.** llama-cli applies the model's chat
+template and opens a reasoning block, so its first tokens are template tokens and its task is "reply to a user", while this engine continues
+a bare text prefix. A correct GPU kernel would "fail" an id comparison against that output, and an equally wrong one could pass -- the
+test has no discriminating power until the template mode matches.
+
+What that means for the correction above: the problem is not only that "golden" was self-derived, it is that the reference as invoked is not
+a like-for-like oracle either. Two things are needed, in this order:
+1. a reference run in **raw continuation mode** (no chat template, no system prompt) -- llama.cpp exposes this through the completion path
+   rather than the conversation one, e.g. `-p` with the conversation disabled, or `llama-simple`, which does not template at all;
+2. the prompt tokenised by the *reference* tokeniser and fed to both, so the engines see identical token ids.
+
+Verified working invocation for anyone continuing this:
+    cd /home/wubu/opt/llama.cpp/build-cuda/bin
+    LD_LIBRARY_PATH=. ./llama-cli -m <gguf> -p "<prompt>" -n 20 --temp 0 -ngl 20 -st --no-display-prompt
+(`-ngl 20` because `-ngl 99` needs 7847 MiB against 7799 available; `-st` is what stops it dropping into the interactive loop, and the
+whole output is on stdout with the banner lines filtered.)
