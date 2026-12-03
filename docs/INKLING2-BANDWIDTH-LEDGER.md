@@ -3926,3 +3926,24 @@ Consolidated state of the evidence after this session, one line each:
 Work item, unchanged and now fully justified: **one tiled quantised GEMM**, weight tile resident, accumulator tile over (rows x tokens),
 used by prefill (nt = prompt) and MoE (8 experts x tokens), with the existing GEMV as the nt=1 fallback. Everything else measured this
 session is noise against it, and no amount of kernel golf inside a row-dot reaches the target.
+
+#### Refinement: the card kernel IS already a per-row GEMM -- and it can only ever win 8 % of prefill (2026-12-03)
+
+`q6k_gemv_nt_kernel` (wubu_cuda_iq2.cu:1748) does not re-read weights per token: `q6k_lane_dot_nt(block, XB+b*QK_K,
+xstride, nt, lane, acc)` reads one Q6_K block and accumulates into `acc[nt]`, one accumulator per token, then reduces
+once per token. **The weight block is read once and used for nt tokens.** That is the tiled-GEMM pattern, already
+implemented, capped at Q6K_NT_MAX tokens per launch.
+
+So "every kernel in this tree is a row-dot" was too broad -- correct for the CPU (`in2_gemv_rows`) and for the MoE
+batch entry, wrong for this one. The card already has the shape; what it lacks is headroom in `Q6K_NT_MAX` and, far
+more importantly, **coverage**: `PHASE_TYPE` puts ty14 (Q6_K) at 1.928 s of a 23.5 s prefill, i.e. 8 %. Even an
+infinitely fast Q6_K kernel buys 8 % of prefill. That is why `IN2_GPU_NT=1` measured 70.2 s against 61.4 s and looked
+paradoxical: it optimised 8 % of the work while adding PCIe and launch cost on 4187 calls.
+
+Prefill's real distribution is `mlp_moe 13.34 s` (57 %) and `q 2.80 + gate_wo 2.73 + attn 2.61` (34 %), with Q6_K a
+rounding error. **The card path must cover MoE and attention before Q6_K matters at all** -- and the MoE batch entry
+(`IN2_MOE_BATCH_1T`, 23.31 vs 15.45 s) is the one that is genuinely a fake batch.
+
+Priority, corrected by this measurement: (1) an nt-aware expert kernel on the card -- 8 routed experts x tokens with
+the weight read amortised, which is the same `acc[nt]` pattern as q6k_lane_dot_nt applied to the IQ quants; (2) attention
+projections (q/gate_wo, 34 %); (3) Q6_K last, at 8 %.
