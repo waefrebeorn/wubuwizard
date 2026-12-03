@@ -5101,3 +5101,29 @@ State of the three questions, all measured:
 * dead switch (weak extern vs unlinked lib): **fixed**, path reachable, first real trace produced.
 * batching across tokens: **already rejected by measurement** in-tree; drop it from the plan.
 * card group kernel at got=8: **slower and 2 % off**; needs its own correctness and throughput work before it can be believed, let alone quoted.
+
+#### The 2 % "card error" is probably the REFERENCE's error: CPU dots are Q8_K, the card dot is f32 (2026-12-03)
+
+Followed `iq2_gemv_kernel` -> `iq2_row_dot` after the GRPPARITY figures, expecting a wrong block format, and the format is **correct**:
+`c_grid` is loaded from `WUBU_IQ2XXS_GRID`, `c_ksigns` from `WUBU_KSIGNS_IQ2XS`, and the kernel's index/scale/sign arithmetic matches
+`dequantize_iq2_xxs_row` (`gguf_reader.c:2290`) step for step -- `db = d * (0.5 + (aux1>>28)) * 0.25`, grid byte `(aux >> 8l) & 0xff`,
+signs `(aux1 >> 7l) & 127`, magnitudes applied absolute rather than offset by 8. `rb = 594 = 9 x 66` is exactly the IQ2_XXS layout.
+
+Which leaves the comparison itself as the suspect. `in2_moe_gpu_group` checks parity against `wubu_iq_rows`, and **that path quantises the
+activations to Q8_K** (`in2_q8k_quantise`, 9 blocks of int8 with one scale each) while the card kernel multiplies the f32 activation
+directly. So `GRPPARITY rel = 2.0e-02` may be measuring the CPU's activation quantisation, not a card defect -- the card side being the more
+precise of the two.
+
+This is the third time in this file that a comparison has been trusted before the comparator was:
+* the 122x wrapper was quoted before its values were ever checked;
+* `PHASE_BYTES` was read as traffic when it counts MACs x bytes;
+* and now a parity number whose reference is quantised to 8 bits.
+
+So the card MoE path is **not condemned**: it is unjudged. To settle it, compare both against an f64 reference computed from the dequantised
+weights (the same construction as `tools/gemm_parity.cu`), not against each other. Two outcomes, both useful: if the card matches f64 and the
+CPU is 2 % off, the CPU path has a quantisation bug worth fixing and the card is a correctness *upgrade*; if the card is off from f64, the
+bug is real and now has a precise target.
+
+Also unjudged, and overlapping: the 38 % slowness. `iq2_gemv_kernel` is one warp per output row with a `__shfl_down_sync` reduction, called
+once per expert with a host sync each time -- the per-call overhead measured earlier at ~530 us is in that path. Slowness is a separate claim
+from accuracy and gets its own measurement.
