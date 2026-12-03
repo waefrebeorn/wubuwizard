@@ -7214,3 +7214,33 @@ q 15, gate+wo 14, k+v 6, attn 3.6, head ~2.4, outside ~20. The MoE is half the t
 the 218.6 GB/s this kernel demonstrates is **5.7 ms** against the 63 ms measured -- the one place in this engine where the
 card's advantage is large enough to survive per-call costs, and it needs a 66-byte-block kernel plus a per-token batched
 expert call, not 2629 single-expert dispatches (that shape measured 2.96 tok/s and is what made the CUDA lane look bad).
+
+#### IQ2_XXS decoded in-kernel on the card: parity exact, 39.5 GB/s and climbing (2026-12-03)
+
+The experts are the one place the card can win: 1.26 GB of 2.06-bit weights per token, 63 ms on the CPU. This needs the
+66 bytes read AS 66 bytes -- an f32 expansion is 7.6 GB/token and an int8 expansion 4.9 GB, both of which hand the win
+back before the kernel starts.
+
+`shaders/iq2_gemm.comp` decodes in-kernel: grid and sign tables extracted from `src/dequant_iq2_xxs.c` by the generator
+that wrote the shader (one owner, no second copy), 8 groups of 32 per 256-block, integer accumulation per 32-group with
+`db = d*(0.5+scale)*0.25`. `tools/vk_iq2_bench.c` checks it against float64 where the reference is
+`iq2_xxs_decode_int8` from that same file.
+
+**Parity: worst rel 1.146e-07.** Getting there took three bugs, all caught by instruments rather than by reading:
+
+  * the activation buffer was sized from the weight payload (K/16 words) instead of K/4 -- only a quarter was uploaded;
+  * the bench's reference stepped 32 elements per 256-weight block instead of 256;
+  * in the shader, all four 8-weight sub-groups of a 32-group dotted the SAME eight activation elements, because the
+    sub-group base was the group base. The decisive datum was an integer: the shader produced 11725 where the C side
+    produced 7039 for the same group, with byte-identical tables and a byte-identical reference. `tools/iq2_decode_probe.c`
+    proved the tables were right (0 mismatches of 256) before any of that was believed.
+
+**Bandwidth so far, 2304 x 2304, reps 20:** 2304 rows 14.15 GB/s, 16384 rows 29.01, 65536 rows **39.53 GB/s**
+(0.985 ms for 39 MB). The first version measured 9.52 GB/s because dynamic indexing into a `const` array is not a
+constant-memory access; moving the 2.1 KB of tables into shared memory and replacing the per-element sign branch with
+`(v ^ m) - m` took it to 39.5. At 39.5 GB/s a token's 1.26 GB is 32 ms against the CPU's 63 ms -- a 2x win that is still
+worthless without residency, because it presumes the experts are already in VRAM.
+
+**What is next, in order:** (1) decode once per four rows instead of per row -- the decode is ~3 ops per weight and the
+multiply is one, so sharing it across rows is where the remaining 5x is; (2) residency, which on an 8191 MiB card against
+a 6.5 GB expert set is a budget problem of its own, not a kernel problem.
