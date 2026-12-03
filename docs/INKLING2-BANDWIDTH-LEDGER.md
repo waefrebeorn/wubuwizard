@@ -5489,3 +5489,33 @@ recycled and cleared. That is the correct hardening for the next pass, but it is
 
 Remaining suspects after three eliminations, in order: `IN2_DUMP_LOGITS` being unwired (so the logits vector is still unobservable and every
 guess about it is unbounded), then the final-norm input. Making the logits observable is the next step, and it is cheap.
+
+#### Addressable assembly kernels: 141 hand-assembled SASS kernels, verified scoreboards, and sm_120 is unclaimed (2026-12-03)
+
+`00-engine/README.md` states the mechanism plainly: "Every GEMM, GEMV, IMMA/HMMA Tensor Core tile, DP4A quantized dot-product, Gated DeltaNet
+recurrence, and MoE router kernel is hand-assembled directly to 128-bit SM86 SASS machine code with verified scoreboard barriers (0 hazards across
+141 kernels / 29,958 instructions)." No `nvcc`, no `ptxas`, no `libcuda.so`, and in bare-metal mode no `nvidia.ko` at all. They ship
+`tools/sass-toolchain/` -- a standalone SASS **assembler, disassembler and scoreboard verifier**.
+
+Measured, same model class as this engine:
+
+| Mode | Model | Prefill | Decode |
+| --- | --- | --: | --: |
+| Linux static ELF + `/dev/nvidia*` | Qwen3.5-35B-A3B Q4_K_M, 64K ctx | **5,610 tok/s (`pp512`)** | **224.55 tok/s** |
+| Bare-metal UEFI | same, FP16 KV 64K | -- | 194-226 tok/s |
+
+For scale: Maya v1.1.91 reports 1,349 prefill on this model; this engine currently runs ~21 tok/s prefill (256 tokens in ~12 s).
+
+Why "addressable" is the operative word: the kernel is a blob of final machine code, so there is no register allocator to spill a live value and no
+fma contraction that was not asked for. The instruction stream is the artifact, and the scoreboard hazards are verified offline before it ever runs.
+That is a category the source-level work in this file cannot reach -- you cannot compile your way to a scheduler that a compiler did not write.
+
+**The gap that is ours:** their support matrix lists `nvidia-gb20x` (RTX 5090 / 5080, **SM120**) as *Help Wanted*, and the SASS toolchain covers
+SM86/SM89 only. This machine is **sm_120** (RTX 5050 Laptop). So the addressable-assembly path does not exist for our ISA yet, on either side.
+
+Practical reading for this engine, hosted and with libc available:
+1. `cuModuleLoadData` accepts a **cubin blob** directly, so hand-assembled SASS is addressable here without touching the driver story.
+2. Hand-assembling a new ISA from scratch is not a next step; but the *hot* kernel is small -- one IQ2_XXS/NVFP4 row dot -- and the scoreboard
+   verifier is the part that makes hand-written SASS trustworthy rather than hopeful.
+3. Everything in this file that is still stuck (the flat-logits defect included) is stuck in the host C, not the device code. Fixing the host
+   binding stays the precondition; the SASS path is how the *ceiling* moves after that.
