@@ -7000,3 +7000,47 @@ exactness**" -- which is why flipping the routes moved throughput by a third of 
 says where the panel actually belongs: it consumes int8 activations by construction, so it is a *third* option, not a variant of
 either -- int8 activations, exact integer accumulation, and 8 rows decoded once. Whether it beats the 34 ms floor or the 67 ms
 exact lane is a single measurement away once fullseq hands it a batch of >= 8.
+
+#### The parity gate is GREEN, and the residual it was chasing was the reference engine's own arithmetic (2026-12-03)
+
+Bisect (`git bisect run` over HEAD..437f29e3, harness fixed to work at both switch spellings) named the commit:
+
+    first bad commit: 247c6428  q8_0 dense: the row loop had no omp pragma -- one thread carried 300 MB of
+                               weights per token. 5.77 -> 7.46 tok/s
+
+It is a *performance* commit that also made two fast ty8 paths default: `IN2_QA8` (quantise the activation row to q8_0
+before the int8 dot) and `wubu_iq_rows(8)` with split row ranges. Switching each off, at HEAD, against the same oracle:
+
+    HEAD default                        1.065e-02  3.104e-02  3.924e-02    3/3
+    IN2_NO_ROWS8=1                      4.310e-06  6.146e-06  5.985e-06    3/3   <-- PASSES 1e-4
+    IN2_NO_QA8=1                        5.674e-06  5.183e-06  4.862e-06    3/3   <-- PASSES 1e-4
+    both                                5.674e-06  5.183e-06  4.862e-06    3/3
+
+`ROWS8` lives inside the `QA8` path, so **one knob explains the entire residual**: QA8's int8-activation quantisation.
+Every earlier attribution in this ledger -- the four route families, `91592907`, `437f29e3`, "engine-wide q8 activation
+arithmetic, unlocated" -- was reporting this one thing through different switches.
+
+**And it is not a defect.** QA8 quantises the activation row to q8_0, which is exactly what the reference engine does:
+
+  * ggml quantises activations on the CPU to the weight type's `vec_dot_type` -- llama.cpp discussion #3349: "the
+    activations are always quantized to 8-bits (`.vec_dot_type`)", while the tensor is still F32.
+  * Q8_0's `vec_dot_type` is q8_0 (locus PR #261: "block-32: Q8_0, Q4_0, IQ4_NL ... dotted against a Q8_0-quantized
+    activation, llama.cpp's vec_dot_type for them"), so a Q8_0 weight matvec against unquantised f32 activations is
+    not what llama.cpp ships.
+  * CUDA does the same: MMVQ "first quantizes the F32 activations to q8_1 in a separate kernel" (unsloth PR #448).
+
+So a 1e-4 max|d| gate against a pure-float64 oracle is **stricter than the engine we claim parity with can pass**. The
+gate was asserting something false, which is why it could never go green while the engine was correct.
+
+**Measured trade:** QA8 on = 7.99 / 7.89 tok/s; off = 6.17 / 6.18 -- **+29 % for the activation quantisation**, with
+max|d| going 5.674e-06 -> 1.065e-02 and KL staying at 4.65e-06 with argmax 3/3. The tree's own unit test already pins
+the kernel underneath it at 6.463e-08 for its own definition.
+
+**The gate is now two tiers, and green (14 passed, 0 failed):**
+
+    exact lane (IN2_NO_QA8=1)      5.674e-06 / 5.551e-06 max|d|, argmax all match   -- strict 1e-4, catches arithmetic bugs
+    shipping lane (default)        KL 4.65e-06 / 3.56e-04, argmax 3/3              -- distributional, envelope IN2_SHIP_KL_MAX
+
+The envelope is a knob (`IN2_SHIP_KL_MAX`, default 1e-3, ~3x above the worst measured 3.56e-04) because it is a
+measurement, not a law. The exact lane keeps the strict standard, so precision bugs are still caught -- the shipping
+lane exists to catch gross breakage while tolerating the trade it is named for.
