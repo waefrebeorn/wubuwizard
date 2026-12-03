@@ -4051,3 +4051,20 @@ rate would take 168.0 ms instead of 462 ms -- 294.0 ms per token, ~25 % of decod
 So the next target is not a new kernel and not the card: it is finding why the same quantised matmul runs 2.4x slower on the attention
 projections (4 tensors x 24 layers, ty8/ty12/ty13 per PHASE_TYPE) than it does on the experts, and making it use whatever the expert
 path uses. That is a wiring question with a measured 16 % payoff, and it is checkable by dividing two numbers that already exist.
+
+#### CORRECTION 3 to the entry above: per-run totals against per-token MAC counts (2026-12-03)
+
+The entry above prints "attention 1.1 GMAC/s, moe 3.0 GMAC/s". Those are wrong by the token count: `PHASE8` values are totals for the
+whole 16-token run, and the MAC figures are per token. Normalising both to per run:
+
+    attention  510 MMAC/token x 16 = 8.15 GMAC in 0.462 s  ->  17.6 GMAC/s
+    moe       1529 MMAC/token x 16 = 24.46 GMAC in 0.504 s  ->  48.5 GMAC/s
+
+So the *ratio* the entry claimed (2.4x) survives at 2.8x and the *conclusion* survives -- attention projections run at
+18 GMAC/s against the MoE's 49, and bringing them to the MoE's rate would save 294 ms of 1172 ms,
+**25 % of decode** -- but every absolute number printed in that entry is wrong and must not be quoted.
+
+Third corrections entry tonight, and all three are one mistake wearing three coats: **a number asserted in prose before the arithmetic
+that produces it was run.** The remedy is mechanical, not moral: any figure in this file must come from a tool line that was executed and
+pasted, and any comparison must normalise units *before* writing the sentence. Per token vs per run is exactly the kind of unit slip that
+reads as a 1000x error to a reviewer and as a plausible 1.1 GMAC/s to me at 4 a.m.
