@@ -7735,3 +7735,23 @@ gate I ran. The rules that follow, so this cannot repeat:
 
 The 224 us "wait win" from the 16-rows-per-workgroup trial in that same window is void -- it was measured on the broken
 build -- so occupancy is still untested and the 360 us baseline stands.
+
+#### The occupancy trial is inconclusive, because the one number it turns on moves 1.8x run to run
+
+Now that the lane's submission is fixed, the fence wait for a visit (8 experts x 2304 rows x 594 B = 10.95 MB) reads:
+
+    8 rows/workgroup, four separate runs     256.5 / 355.3 / 360.2 / 456.4 us
+    16 rows/workgroup, one run               516.7 us
+
+A 200 us spread on an unchanged build is the machine, not the kernel -- the same reason every earlier A/B in this file had
+to be interleaved. So 10.95 MB over ~185-385 us of device time is **28-59 GB/s**, and I do not get to say which, and the
+16-row reading (516.7) sits inside that noise band rather than clearly outside it. Nothing about occupancy is proven; the
+only honest statement is that 16 did not show a win, and settling it needs the two builds measured alternately in one
+process, which a shader constant cannot do without a second pipeline.
+
+What that leaves, with the numbers that ARE solid (each stated with its own measurement):
+ - the kernel itself is not obviously starved: at the low end it is already at 59 GB/s, which is the header's 64.58 for
+   this shape, so the search for occupancy is likely hunting a problem that is not there;
+ - the per-visit fixed cost is 71 us (from the doubled-dispatch probe, 360.2 -> 649.5), 3 x 24 = 5.1 ms a token, and that
+   is the one remaining card-side number that is both small and certain;
+ - everything else -- dense path, down projection, split, thread count -- has a measurement saying it is hidden.
