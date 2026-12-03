@@ -6916,3 +6916,30 @@ one expert's block overlap the arithmetic of another's. The tree's existing knob
 rows within one expert and measured no change (11.26), and `MAYA_IQ2_VAR` / `MAYA_IQ2XXS_1T` were both neutral or worse. That is
 the next lever, and it is a restructure of the per-token MoE visit loop (several experts interleaved per thread), not another
 kernel tweak.
+
+#### Correction to the entry above: the kernel is compute-bound, not latency-bound -- and what that leaves (2026-12-03)
+
+The previous entry concluded "latency-bound, 14.5 GB/s against 50.7" from the gap between the kernel's single-thread rate and the
+engine's achieved rate. That inference is wrong, and the experiment that kills it is this one -- `tools/iq2nt_probe` at nt=1 with
+the slab count varied so the working set crosses the cache boundaries:
+
+    slabs=1    5.5 MB   (L3-resident)   0.306 ms   14.8 ns/block   4.5 GB/s
+    slabs=4     22 MB   (edge of L3)    0.308 ms   14.8 ns/block   4.4 GB/s
+    slabs=16    88 MB   (past L3)       0.311 ms   14.8 ns/block   4.4 GB/s
+    slabs=64   350 MB   (DRAM)          0.304 ms   14.7 ns/block   4.5 GB/s
+
+**Identical to within 2 % across a 64x change in working set.** If the kernel were latency- or bandwidth-bound, the L3-resident case
+would be dramatically faster. It is not: the row kernel is **compute-bound at ~14.8 ns per 256-weight block**, and memory residency
+is irrelevant to it. So `MAYA_IQ_PF_ROWS` doing nothing is not a broken knob -- there is nothing to prefetch that would help.
+
+That also corrects the arithmetic in the previous entry. Single-thread kernel = 17.4 G weights/s, so 8 P-cores = 138 G weights/s =
+35.6 GB/s, i.e. **~35 ms for a token's 1.2589 GB of expert weights**, and `FULLSEQ` puts mlp+moe at 34 ms/token. The two agree, so
+the engine is already running the expert kernels at essentially their measured compute limit.
+
+**Where the rest of the 87 ms/token therefore is:** attention and the dense projections are 27 of the 61 ms the FP2 markers account
+for, and `FWDSPLIT` reports 24 ms OUTSIDE every phase entirely (26 %). Those two are the remaining target, not the experts. And the
+Maya comparison is now settled by arithmetic rather than assumption: 63.6 tok/s on this model needs 80 GB/s, which is 1.6x the
+DRAM ceiling of the machine, so that figure cannot be a CPU result -- it is GPU-assisted, and our CPU number is not comparable to it.
+
+Open next step: attribute the 24 ms OUTSIDE and the 27 ms of dense/attention per token. The expert path is at its limit and further
+kernel work there has no headroom.
