@@ -8247,3 +8247,37 @@ warp so the 9 KB fetch is amortised over several rows, which is exactly what mak
 One genuine win to keep: the card head is BIT-IDENTICAL to the CPU head on the token sequence (`IDS ... 155893` either
 way), so the IQ4_XS kernel's arithmetic is exact against in2_dot_iq4_xs_f32 -- the first card path in this engine that
 reproduces the CPU exactly rather than being the more faithful side of a disagreement.
+
+#### The head moves to the card for real: +5 % over the CPU head, and the reason it took six paths
+
+Two bugs stood between the head and the card, and neither was in the arithmetic.
+
+**1. The CUDA lane has been built for the wrong arch since the last default build.** tools/build_cuda_linux.sh defaults to
+`CUDA_ARCH=compute_80` with whatever `nvcc` is on PATH, which on this box is CUDA 12.0. The resulting library loads fine and
+fails at the FIRST LAUNCH with `the provided PTX was compiled with an unsupported toolchain (222)`, and every caller in this
+engine treats a non-zero return as "declined" and silently runs the CPU path. Measured, not guessed: the -9 return was
+instrumented to print cudaGetErrorString, which is a one-line change that should have been there from the start. The correct
+build is the one already documented at line 69 of the script:
+
+    CUDA_HOME=/usr/local/cuda-13.5 NVCC=/usr/local/cuda-13.5/bin/nvcc CUDA_ARCH=sm_120 bash tools/build_cuda_linux.sh
+
+which produces 1,133,944 bytes against the default's 466,296. Every card measurement in this session before that point used
+a stale 03:49 binary; the ones after it use a library that demonstrably launches (rc=0 on all 24 head chunks).
+
+**2. My own barrier bug, caught by the token gate.** Moving c_iq4_lut into shared memory put `__syncthreads()` AFTER the
+`if (row >= N) return;` early-out, so a partial block synchronised with threads that had already left -- undefined behaviour
+that produced `IDS ... 91401 220 22 13` instead of `... 155893`. The gate caught it immediately because it is exact. Barrier
+first, then the early-out.
+
+With both fixed, same library, same gate (`... 155893` both sides), warm and alternating, 96 tokens:
+
+    shared-LUT kernel (barrier first)   8.81 / 8.78
+    HEAD kernel (same build)            8.58 / 8.52      <-- the LUT is worth +3.0 % on its own
+    head on CPU (IN2_NO_IQ4_GPU)        8.38 / 8.43      <-- the card head is worth +5.2 % over the CPU
+    head skipped (IN2_SKIP_HEAD)        9.22 / 9.20
+
+So the head now costs ~4.7 ms a token instead of ~9.8, and the constant-cache replay really was the cost: eight per-lane
+lookups a block, 72 a row, on a __constant__ array indexed per lane. Sharing 16 floats per block removes it. The head is
+still the single largest remaining per-token block outside moe, and 4-bit weights are still moving at ~43 GB/s against the
+dense lane's 124.6 on Q8_0, but the direction is now measured in the right currency: the card, resident, with a kernel that
+does not replay.

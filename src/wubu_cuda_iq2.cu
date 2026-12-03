@@ -1102,7 +1102,7 @@ __constant__ signed char c_iq4_lut[16] = {
     -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
 };
 
-__device__ __forceinline__ float iq4_lane_dot(const unsigned char *blk, const float *x, int lane)
+__device__ __forceinline__ float iq4_lane_dot(const unsigned char *blk, const float *x, int lane, const float *lut)
 {
     const float d = iq2_h2f((unsigned short)(blk[0] | (blk[1] << 8)));
     const unsigned int sh = (unsigned int)(blk[2] | (blk[3] << 8));
@@ -1118,27 +1118,34 @@ __device__ __forceinline__ float iq4_lane_dot(const unsigned char *blk, const fl
     for (int t = 0; t < 8; ++t) {
         const int j = joff + t;
         const int q = (j < 16) ? (qs[j] & 0xf) : (qs[j - 16] >> 4);
-        acc = fmaf(dl * (float)c_iq4_lut[q], xs[j], acc);
+        acc = fmaf(dl * lut[q], xs[j], acc);
     }
     return acc;
 }
 
-__device__ __forceinline__ float iq4_row_dot(const unsigned char *row, int nb_k, const float *x, int bstride, int lane)
+__device__ __forceinline__ float iq4_row_dot(const unsigned char *row, int nb_k, const float *x, int bstride, int lane, const float *lut)
 {
     float acc = 0.0f;
     for (int b = 0; b < nb_k; ++b)
-        acc += iq4_lane_dot(row + (size_t)b * (size_t)bstride, x + b * QK_K, lane);
+        acc += iq4_lane_dot(row + (size_t)b * (size_t)bstride, x + b * QK_K, lane, lut);
     return acc;
 }
 
 __global__ void iq4_gemv_kernel(const unsigned char *__restrict__ W, const float *__restrict__ x,
                                 float *__restrict__ y, int nb_k, int N, int stride, int bstride)
 {
+    /* c_iq4_lut is __constant__ and the index is per-lane, so every lookup is a constant-cache replay: eight per lane per
+     * block, 72 a row. Copying the 16-entry table into shared memory once per block removes that path. The barrier MUST
+     * come before the `row >= N` early return -- the first version put it after, so a partial block hit __syncthreads()
+     * and the kernel returned garbage tokens (IDS ... 91401 220 22 13) instead of the correct ... 155893. */
+    __shared__ float slut[16];
+    if (threadIdx.x < 16) slut[threadIdx.x] = (float) c_iq4_lut[threadIdx.x];
+    __syncthreads();
     const int warp = threadIdx.x >> 5;
     const int row = blockIdx.x * (blockDim.x >> 5) + warp;
     if (row >= N) return;
     const int lane = threadIdx.x & 31;
-    float v = iq4_row_dot(W + (size_t)row * (size_t)stride, nb_k, x, bstride, lane);
+    float v = iq4_row_dot(W + (size_t)row * (size_t)stride, nb_k, x, bstride, lane, slut);
     /* warp reduction, same shape as the other three kernels */
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
@@ -1166,7 +1173,9 @@ extern "C" int wubu_cuda_resident_iq4xs_matvec(long long ident, const void *w, u
     const int warps = 8;
     iq4_gemv_kernel<<<(n_out + warps - 1) / warps, warps * 32, 0, t_stream>>>(
         (const unsigned char *)g_iq_d[slot], q_dx, q_dy, nb_k, n_out, (int)stride, (int)bstride);
-    if (cudaGetLastError() != cudaSuccess) return -9;
+    { cudaError_t _le = cudaGetLastError();
+      if (_le != cudaSuccess) { fprintf(stderr, "iq4_gemv launch failed: %s (%d) n_out=%d nb_k=%d warps=%d\n",
+                                         cudaGetErrorString(_le), (int) _le, n_out, nb_k, warps); return -9; } }
     if (stage_out_buf(n_out) != 0) return -10;
     if (cudaMemcpyAsync(h_yp, q_dy, (size_t)n_out * sizeof(float), cudaMemcpyDeviceToHost, t_stream) != cudaSuccess) return -10;
     if (cudaStreamSynchronize(t_stream) != cudaSuccess) return -10;
