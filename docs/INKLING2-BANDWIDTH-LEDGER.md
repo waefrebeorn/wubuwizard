@@ -5857,3 +5857,17 @@ first, forces `NVCC` from that root, and prints the choice:
 
 The three sizes are now a cheap sanity signal: a library over a megabyte from a PTX build means a mixed toolchain and will fail at first
 launch, not at link time.
+
+#### Native sm_120 SASS is not faster than PTX here, because the prefill is not kernel-bound (2026-12-03)
+
+Same 64-token prefill, three runs each, only the library differed:
+
+    PTX  (compute_80, JIT to sm_120)  0.28 / 0.28 / 0.28 tok/s
+    SASS (native sm_120)              0.27 / 0.27 / 0.28 tok/s
+
+No difference beyond noise. This is a **negative result and it is the expected one**: with 3072 synchronised submissions per prefill at
+~0.7-1.0 ms each, the kernels are idle between joins, so their instruction stream cannot matter. Choosing a build flavour to chase this number
+would be measuring the wrong layer.
+
+Where it *does* matter is a regime with enough work per join to hide the latency -- larger batches, or after the gather lands. Until then the
+honest statement is: native SASS builds and runs on sm_120 (proven), and buys nothing for this workload yet.
