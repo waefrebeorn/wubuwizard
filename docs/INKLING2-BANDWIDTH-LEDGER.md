@@ -5949,3 +5949,35 @@ Unresolved: why the same row dot disagrees here and not through `nt`. The two pa
 activations, so the suspects are the shared `q_ax` buffer (it was previously sized for f32 and is reused by several kernels) and the staging
 helper, not the arithmetic. Next attempt should NOT re-derive the arithmetic: wire the down projection through the **proven** `q2q8_nt` with
 tokens batched (one call per expert over `nt` tokens, quantised once per layer-visit), which is both the faster shape and the already-gated one.
+
+#### Decode is the gap: 10.4 tok/s against Maya's 63.6, gate/up-dominated, and the card group cuts work without cutting wall time (2026-12-03)
+
+First decode measurement of this engine at a realistic prefix, and the baseline everything else is now judged against:
+
+    ./inkling_gen 8 149879     TIMING: 8 tokens in 0.9 s = 8.79 tok/s (KV cache)
+                               per-forward 0.095 s = 10.48 tok/s at prefix 8
+
+Maya v1.1.91 on Strix Halo decodes at 63.6 tok/s, so this is **6x behind** -- a bigger gap than the prefill numbers suggested, and the one that
+matters to anyone using it.
+
+Where the 95 ms goes, `IN2_PARTS` on a 3-token run (thread-seconds of expert work 0.693 s, i.e. ~87 ms across 8 threads):
+
+    PARTS share : gu=67.0% act=0.6% dn=32.3% acc=0.1%
+    PARTS decode: region=0.132  gu=0.464  act=0.005  dn=0.224  route=0.006
+
+Gate/up is two thirds of decode, exactly as it is of prefill -- so the part that would pay is also the part already resident, already proven, and
+already cheap per call (0.13 ms per layer-visit).
+
+Turning it on, however:
+
+    default           10.43 tok/s at prefix 8
+    IN2_MOE_GROUP=1   10.45 tok/s at prefix 8      (IDS identical)
+
+No gain, although the work *does* disappear:
+
+    default   expert work 0.693 s  (gu 0.464)
+    group on  expert work 0.547 s  (gu 0.294)   <- 21% less work
+
+21 % less work and 0 % less wall time is a load-imbalance signature: the OpenMP loop's critical path is unchanged because the remaining CPU experts
+still bill the slowest thread. That is the next thing to fix, and it is a scheduling problem, not a kernel problem -- the arithmetic is already
+proven on both sides.
