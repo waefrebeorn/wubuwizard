@@ -95,6 +95,7 @@ static struct {
      * PCIe by every workgroup. The host-written copies stay where they are and are a two-command copy away. */
     VkBuffer dact, dacts;
     VkDeviceMemory dactm, dactsm;
+    long iq_pending;             /* floats owed to the caller by collect() */
     int32_t *act_map; float *acts_map; float *out_map;
     entry cache[VK_LANE_CACHE];
     int cache_n;
@@ -571,8 +572,9 @@ static void quant_act(const float *x, int nblk) {
     }
 }
 
-static int wubu_vk_iq_group_inner(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
-                                  const int *idx, int n_exps, int n_out, const float *x, float *y);
+int wubu_vk_iq_group_begin(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
+                           const int *idx, int n_exps, int n_out, const float *x);
+int wubu_vk_iq_group_collect(float *y);
 
 /* One launch for a whole layer-visit: n_exps experts of n_out rows each, sharing one activation. Eight launches would
  * pay eight submissions (46 us each, measured) against about 290 us of work. */
@@ -584,7 +586,8 @@ int wubu_vk_iq_group(int64_t id, const void *rows, int ty, int n_rows_total, int
     const double e0 = vk_now();
     g_iq_entry = e0;
     const long u0 = L.iq_uploads;
-    int rc = wubu_vk_iq_group_inner(id, rows, ty, n_rows_total, n_in, idx, n_exps, n_out, x, y);
+    int rc = wubu_vk_iq_group_begin(id, rows, ty, n_rows_total, n_in, idx, n_exps, n_out, x);
+    if (rc) rc = wubu_vk_iq_group_collect(y);
     g_iq_total += vk_now() - e0;
     if (L.iq_uploads != u0) g_iq_upload_t += vk_now() - e0;
     if (getenv("IN2_VK_STATS") && (++g_iq_calls % 8) == 0)
@@ -602,8 +605,9 @@ int wubu_vk_iq_group(int64_t id, const void *rows, int ty, int n_rows_total, int
     return rc;
 }
 
-static int wubu_vk_iq_group_inner(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
-                                  const int *idx, int n_exps, int n_out, const float *x, float *y) {
+int wubu_vk_iq_group_begin(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
+                           const int *idx, int n_exps, int n_out, const float *x) {
+    float *y = NULL; (void) y;
     const double tr0 = vk_now();
     if (!wubu_vk_ready()) return 0;
     g_iq_ready += vk_now() - tr0;
@@ -666,22 +670,29 @@ static int wubu_vk_iq_group_inner(int64_t id, const void *rows, int ty, int n_ro
     si.commandBufferCount = 1; si.pCommandBuffers = &L.cb;
     double t0 = vk_now();
     if (vkQueueSubmit(L.q, 1, &si, L.fence) != VK_SUCCESS) return 0;
+    L.iq_dispatch_s += vk_now() - t0;
+    L.iq_dispatches++;
+    L.iq_pending = n_exps * n_out;   /* what collect() must copy, and that a wait is owed */
+    return 1;
+}
+
+/* Waits for the submission begin() made and hands the caller the results. Splitting the two is the point: a layer visit
+ * can put half its experts on the card and half on the CPU threads in the same wall time instead of taking turns. */
+int wubu_vk_iq_group_collect(float *y) {
+    if (!L.iq_pending) return 0;
+    const double t0 = vk_now();
     if (vkWaitForFences(L.dev, 1, &L.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return 0;
     vkResetFences(L.dev, 1, &L.fence);
     L.iq_dispatch_s += vk_now() - t0;
-    L.iq_dispatches++;
-    if (getenv("IN2_VK_EXPS") && getenv("IN2_VK_STATS") && (L.iq_dispatches % 64) == 0)
-        fprintf(stderr, "VKEXPS calls=%ld dispatch=%.1f us/call ty=%d exps=%d n_out=%d uploads=%ld (%.2f s)\n",
-                L.iq_dispatches, L.iq_dispatch_s / (double) L.iq_dispatches * 1e6, ty, n_exps, n_out,
-                L.iq_uploads, L.iq_upload_s);
     const double tcp = vk_now();
     {   /* HOST_CACHED memory needs the driver told the GPU stopped writing */
         VkMappedMemoryRange mr = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
         mr.memory = L.outm; mr.offset = 0; mr.size = VK_WHOLE_SIZE;
         vkInvalidateMappedMemoryRanges(L.dev, 1, &mr);
     }
-    memcpy(y, L.out_map, (size_t) n_exps * (size_t) n_out * sizeof(float));
+    memcpy(y, L.out_map, (size_t) L.iq_pending * sizeof(float));
     g_iq_copy += vk_now() - tcp;
+    L.iq_pending = 0;
     return 1;
 }
 

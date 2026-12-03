@@ -7454,3 +7454,15 @@ the CPU, in the same wall time.** The lane already takes an arbitrary `idx`/`n_e
 late wait, and the engine needs to run its existing loop over the other half. Until then the honest reading is that the
 card and this CPU decode the same bytes at about the same speed, and offloading cannot beat a machine that is already
 using all eight cores -- only running both at once can.
+
+#### The next step is wired at the lane end: submit without waiting
+
+`wubu_vk_iq_group_begin()` records and submits a layer-visit and returns; `wubu_vk_iq_group_collect()` waits, invalidates
+and copies the results out. `wubu_vk_iq_group()` is now exactly begin+collect, and 24 tokens still match the CPU exactly,
+so the split did not change behaviour. One submission may be in flight at a time (`L.iq_pending` guards it).
+
+What remains is engine-side and mechanical but not small: the expert body in `in2_moe` (gu, then `in2_expert_act`, then the
+down matvec, then the accumulate) has to become a function taking a `gu_done` flag, so a first parallel loop can run the
+card's four experts' absence while the CPU does the other four -- then collect, then a second loop finishes the card's
+four with act and down. Expected on the arithmetic above: ~58 ms of expert wall to ~26 ms, a token from ~135 to ~117 ms.
+Do it as two passes over the same body, not a rewrite; the tokens are the gate and they are cheap to check.
