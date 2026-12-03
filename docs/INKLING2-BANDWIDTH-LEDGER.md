@@ -3045,3 +3045,28 @@ The next step is therefore a **diagnostic harness, not more kernels**: call `cud
 guess. Also outstanding: `wubu_cuda_lane_submit(ty=40)` returns wrong numbers (max|d| 3.8e5 against the reference) -- the lane's
 `stride`/`bstride` convention does not match the packed NVFP4 rows, and the resident entry (0.050 ms, 52.8 G weights/s) is
 correct, so the defect is in the routing, not the format.
+
+### Native sm_120 works: the failure was two CUDA runtimes, not the code (2026-12-02)
+
+The diagnostic harness settled it in one run. A standalone probe built with CUDA 13.5 for sm_120 launches cleanly:
+
+    device=0 NVIDIA GeForce RTX 5050 Laptop GPU  cc=12.0  runtime=13050  driver=13040
+    cudaMalloc=no error   launch=no error   sync=no error
+    funcattrs: regs=8 maxThreads=1024 ptx=120 binary=120
+
+So the toolkit can target this card natively, and the `rc=-9` came from **the .so being built against one libcudart while the
+harness dlopened another**: two runtimes in one process, kernels refused to launch, and the entries returned a bare code with
+no reason. Two build-script defects had to be fixed first: `-Wl,-rpath` is not an nvcc option (it needs
+`-Xlinker -rpath -Xlinker <dir>`), and `-arch=sm_120` is a fatal nvcc error because `-arch` wants the virtual arch -- it now
+accepts `sm_120` and splits it into `-arch=compute_120 -code=sm_120`.
+
+Now, on the real arch with a coherent runtime:
+
+    .so links libcudart.so.13, build=0, no errors
+    Q2_0 parity 1.402e-07, 56.7 G weights/s        (was 56.4 under JIT'd compute_80)
+    NVFP4 parity 2.369e-04, 55.3 G weights/s       (was 33.8 -- native FP4-era codegen, +64%)
+    queued layer 0.519 ms = 122.7 G weights/s      (was 0.527 / 120.8)
+
+The FP4 kernel's 64% is the first thing this machine has gained from being compiled for the card it is actually running on, and
+Blackwell's FP4 tensor cores are now reachable rather than theoretical. The JIT path was not merely slow to build: it was
+forfeit.

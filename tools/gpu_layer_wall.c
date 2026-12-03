@@ -50,7 +50,7 @@ int main(int argc, char **argv)
 
     void *h = dlopen(argv[1], RTLD_NOW);
     if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 2; }
-    void *cr = dlopen("libcudart.so", RTLD_NOW);
+    void *cr = dlopen("libcudart.so.13", RTLD_NOW);
     if (!cr) cr = dlopen("libcudart.so.12", RTLD_NOW);
     if (!cr) { fprintf(stderr, "no cudart\n"); return 2; }
 

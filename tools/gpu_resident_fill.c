@@ -28,7 +28,7 @@ int main(int argc, char **argv)
 {
     if (argc < 3) { fprintf(stderr, "usage: %s <manifest> <gguf>\n", argv[0]); return 2; }
 
-    void *cr = dlopen("libcudart.so", RTLD_NOW);
+    void *cr = dlopen("libcudart.so.13", RTLD_NOW);
     if (!cr) cr = dlopen("libcudart.so.12", RTLD_NOW);
     if (!cr) { fprintf(stderr, "no cudart: %s\n", dlerror()); return 2; }
     typedef int (*malloc_t)(void **, size_t);

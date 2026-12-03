@@ -17,6 +17,10 @@ cd "$(dirname "$0")/.."
 OUT="${1:-lib/libwubu_cuda.so}"
 NVCC="${NVCC:-nvcc}"
 ARCH="${CUDA_ARCH:-compute_80}"
+# nvcc wants a VIRTUAL arch for -arch and a real one for -code. Accept "sm_120" and split it, so the arch can be selected
+# from the command line without knowing that distinction (measured: -arch=sm_120 is a fatal nvcc error).
+ARCHNOM="${ARCH#sm_}"
+[[ "$ARCH" == sm_* ]] && ARCH="compute_${ARCHNOM}" && ARCHCODE="sm_${ARCHNOM}"
 
 SRCS=(
   src/wubu_cuda_bridge.cu
@@ -34,7 +38,12 @@ echo "[cuda] arch=$ARCH  out=$OUT"
 
 # -Xcompiler -fPIC is required for a shared object; keeping -O3 because the kernels are memory-bound and the unroll
 # matters more than compile time here.
-"$NVCC" -shared -Xcompiler -fPIC -arch="$ARCH" -code="$ARCH" -O3 -Iinclude -Isrc "${SRCS[@]}" -o "$OUT"
+# Link against an EXPLICIT runtime and name it in the rpath. Without this the .so picks up whichever libcudart the loader
+# finds while the harness dlopens another, and two CUDA runtimes in one process fail at launch with a bare error code
+# (measured: every kernel returned rc=-9 from a 13.5/sm_120 build while a standalone sm_120 probe launched fine).
+CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
+"$NVCC" -shared -Xcompiler -fPIC -arch="$ARCH" -code="${ARCHCODE:-$ARCH}" -O3 -Iinclude -Isrc "${SRCS[@]}" \
+    -L"$CUDA_HOME/lib64" -lcudart -Xlinker -rpath -Xlinker "$CUDA_HOME/lib64" -o "$OUT"
 
 echo "[cuda] built $OUT ($(stat -c %s "$OUT") bytes)"
 echo "[cuda] exported wubu_cuda_* symbols: $(nm -D "$OUT" | grep -c ' T wubu_cuda_' || true)"
