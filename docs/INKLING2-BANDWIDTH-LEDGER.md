@@ -5545,3 +5545,22 @@ not 1.3e-07), but "no NaN" from any of those probes means nothing until re-run w
 
 Also recorded: `IN2_DUMP_LOGITS` existed in **no source line at all** -- documented, referenced, never implemented. The head also does not take
 the nt dispatcher (it takes `in2_matvec_quant`, type 23 IQ4_XS), so wiring the flag at the dispatcher produced no output whatsoever.
+
+#### NANSCAN was blind too; with a bit test it names layer 0 and a PARTIAL WRITE (2026-12-03)
+
+`IN2_NANSCAN` already existed at exactly the right place -- after every layer, over the whole hidden state -- and it was written with
+`isfinite()`, so in this `-ffast-math` build it reported nothing for a NaN residual. Bit test, same run, `IN2_DOWN_CARD=1`:
+
+    NANSCAN layer 0 pass 0: 3328 of 9216 non-finite
+    NANSCAN layer 1 pass 0: 9216 of 9216 non-finite
+
+9216 = 4 tokens x 2304 dims, so **3328 = 832 dims per token, every token**. Not a blow-up: a partial write. A total arithmetic failure
+(0/0 in a norm, an overflow in an accumulator) would take the whole vector or a scattered set; 832 of 2304 is a *region*, which is what a
+stride or offset error looks like.
+
+So the chain is now: layer 0's projections all receive finite input and emit finite output (`XNAN` shows zero lines for blk.0, using the same
+bit test), yet the hidden state leaving layer 0 is 36 % non-finite. The NaN is written between the last projection of layer 0 and the residual
+add -- i.e. in the expert block's output buffer or in the add.
+
+This also settles why the earlier hunt stalled: `IN2_DOWN_CARD` was blamed, un-blamed, re-blamed and gated three times, each time judged by a
+probe that could not see a NaN. The defect was never ambiguous, only unobservable.

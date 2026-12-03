@@ -300,7 +300,13 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
         }                                                                               \
         if (rc == WUBU_INKLING2_OK && getenv("IN2_NANSCAN")) {                          \
             long _bad = 0;                                                              \
-            for (long _i = 0; _i < (long)ND; ++_i) if (!isfinite(h[_i])) ++_bad;         \
+            /* BIT test, not isfinite(): -ffast-math folds isfinite() to false, so the   \
+             * original version of this scan reported clean for a NaN residual and the    \
+             * layer-0 -> layer-1 boundary went unnoticed. */                            \
+            for (long _i = 0; _i < (long)ND; ++_i) {                                    \
+                union { float f; unsigned u; } _v; _v.f = h[_i];                        \
+                if ((_v.u & 0x7f800000u) == 0x7f800000u) ++_bad;                        \
+            }                                                                           \
             if (_bad) fprintf(stderr, "NANSCAN layer %d pass %d: %ld of %ld non-finite\n", \
                               (IL), in2_dump_pass, _bad, (long)ND);                     \
         }                                                                               \
