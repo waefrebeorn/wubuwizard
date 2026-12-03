@@ -88,7 +88,10 @@ int main(int argc, char **argv) {
     const int REPS = (argc > 3) ? atoi(argv[3]) : 20;
     const int is_xs   = (argc > 4 && strcmp(argv[4], "xs") == 0);     /* 74 B, 512-entry grid, nibble scales */
     const int is_iq2s = (argc > 4 && strcmp(argv[4], "iq2s") == 0);   /* 82 B, 1024-entry grid, qh high bits */
-    const int is_iq1s = (argc > 4 && strcmp(argv[4], "iq1s") == 0);   /* 50 B, 2048-entry grid, delta instead of signs */
+    const int is_iq1s = (argc > 4 && strcmp(argv[4], "iq1s") == 0);
+    /* VK_IQ2_EXPS=n exercises the GROUP entry: one launch for n experts of n_out rows each, rows laid out
+     * consecutively, exactly as a layer-visit will present them. */
+    const int gexp = getenv("VK_IQ2_EXPS") ? atoi(getenv("VK_IQ2_EXPS")) : 0;   /* 50 B, 2048-entry grid, delta instead of signs */
     const int BLK = is_iq1s ? 50 : (is_iq2s ? 82 : (is_xs ? 74 : 66));
     const size_t PBLK = is_iq1s ? 12u : (is_iq2s ? 20u : 16u);        /* payload words per 256-block */
     const int wdstride = is_xs ? 3 : 1;
@@ -350,51 +353,71 @@ int main(int argc, char **argv) {
     CK(vkResetFences(dev, 1, &fence));
     double upload_s = now_s() - t00;
 
-    VkDescriptorSetLayoutBinding bnd[5];
+    gbuf dExpo = {0};
+    if (gexp > 0) {
+        dExpo = buf_new(phys, dev, (VkDeviceSize) gexp * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1);
+        uint32_t *eo = dExpo.map;
+        for (int e = 0; e < gexp; ++e) eo[e] = (uint32_t) ((size_t) e * (size_t) (N / gexp));
+    }
+    const int nbnd = gexp > 0 ? 6 : 5;
+
+    VkDescriptorSetLayoutBinding bnd[6];
     memset(bnd, 0, sizeof bnd);
-    for (int i = 0; i < 5; ++i) { bnd[i].binding = (uint32_t) i; bnd[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; bnd[i].descriptorCount = 1; bnd[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT; }
+    for (int i = 0; i < nbnd; ++i) { bnd[i].binding = (uint32_t) i; bnd[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; bnd[i].descriptorCount = 1; bnd[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT; }
     VkDescriptorSetLayoutCreateInfo dli = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
-    dli.bindingCount = 5; dli.pBindings = bnd;
+    dli.bindingCount = nbnd; dli.pBindings = bnd;
     VkDescriptorSetLayout dsl; CK(vkCreateDescriptorSetLayout(dev, &dli, NULL, &dsl));
-    VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 8 };
+    VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, gexp > 0 ? 12u : 8u };
     VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
     pli.setLayoutCount = 1; pli.pSetLayouts = &dsl; pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &pcr;
     VkPipelineLayout pl; CK(vkCreatePipelineLayout(dev, &pli, NULL, &pl));
-    const char *defspv = is_iq1s ? "shaders/iq1s_gemm.spv" : is_iq2s ? "shaders/iq2s_gemm.spv" : (is_xs ? "shaders/iq2xs_gemm.spv" : "shaders/iq2_gemm.spv");
+    const char *defspv = gexp > 0
+        ? (is_iq1s ? "shaders/iq1s_group.spv" : is_iq2s ? "shaders/iq2s_group.spv" : (is_xs ? "shaders/iq2xs_group.spv" : "shaders/iq2_group.spv"))
+        : (is_iq1s ? "shaders/iq1s_gemm.spv" : is_iq2s ? "shaders/iq2s_gemm.spv" : (is_xs ? "shaders/iq2xs_gemm.spv" : "shaders/iq2_gemm.spv"));
     VkShaderModule sh = load_shader(dev, getenv("VK_IQ2_SPV") ? getenv("VK_IQ2_SPV") : defspv);
     VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
     cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; cpi.stage.module = sh; cpi.stage.pName = "main";
     cpi.layout = pl;
     VkPipeline pipe; CK(vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi, NULL, &pipe));
-    VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5 };
+    VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, (uint32_t) nbnd };
     VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
     dpi.maxSets = 1; dpi.poolSizeCount = 1; dpi.pPoolSizes = &ps;
     VkDescriptorPool dp; CK(vkCreateDescriptorPool(dev, &dpi, NULL, &dp));
     VkDescriptorSetAllocateInfo dsa = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
     dsa.descriptorPool = dp; dsa.descriptorSetCount = 1; dsa.pSetLayouts = &dsl;
     VkDescriptorSet ds; CK(vkAllocateDescriptorSets(dev, &dsa, &ds));
-    VkDescriptorBufferInfo dbi[5] = {
+    VkDescriptorBufferInfo dbi[6] = {
         { dW.buf, 0, VK_WHOLE_SIZE }, { dWd.buf, 0, VK_WHOLE_SIZE }, { dA.buf, 0, VK_WHOLE_SIZE },
-        { dAs.buf, 0, VK_WHOLE_SIZE }, { dY.buf, 0, VK_WHOLE_SIZE }
+        { dAs.buf, 0, VK_WHOLE_SIZE }, { dY.buf, 0, VK_WHOLE_SIZE }, { dExpo.buf, 0, VK_WHOLE_SIZE }
     };
-    VkWriteDescriptorSet wr[5];
+    VkWriteDescriptorSet wr[6];
     memset(wr, 0, sizeof wr);
-    for (int i = 0; i < 5; ++i) {
+    for (int i = 0; i < nbnd; ++i) {
         wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; wr[i].dstSet = ds; wr[i].dstBinding = (uint32_t) i;
         wr[i].descriptorCount = 1; wr[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wr[i].pBufferInfo = &dbi[i];
     }
-    vkUpdateDescriptorSets(dev, 5, wr, 0, NULL);
+    vkUpdateDescriptorSets(dev, nbnd, wr, 0, NULL);
 
-    struct { uint32_t n_rows, nblk; } pc = { (uint32_t) N, (uint32_t) nblk };
+    struct { uint32_t n_rows, nblk, n_exps; } pc = { 0, (uint32_t) nblk, 0 };
     const uint32_t rows_per_wg = 8;
-    const uint32_t groups = (uint32_t) ((N + rows_per_wg - 1) / rows_per_wg);
+    uint32_t groups;
+    if (gexp > 0) {
+        if (N % gexp) { fprintf(stderr, "VK_IQ2_EXPS=%d does not divide N=%d\n", gexp, N); return 2; }
+        const uint32_t n_out = (uint32_t) (N / gexp);
+        pc.n_rows = n_out; pc.n_exps = (uint32_t) gexp;
+        groups = (uint32_t) (gexp * ((n_out + rows_per_wg - 1) / rows_per_wg));
+    } else {
+        pc.n_rows = (uint32_t) N;
+        groups = (uint32_t) ((N + rows_per_wg - 1) / rows_per_wg);
+    }
 
     for (int rep = -1; rep < REPS; ++rep) {
         CK(vkBeginCommandBuffer(cb, &bi));
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
         vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pl, 0, 1, &ds, 0, NULL);
-        vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 8, &pc);
+        vkCmdPushConstants(cb, pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, gexp > 0 ? 12u : 8u, &pc);
         vkCmdDispatch(cb, groups, 1, 1);
         CK(vkEndCommandBuffer(cb));
         CK(vkQueueSubmit(q, 1, &si, fence));

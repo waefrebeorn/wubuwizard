@@ -7364,3 +7364,30 @@ no 2-bit alphabet to exploit. A 6-bit repack would recover 2 KB of 8, which is n
 
 **Now measured, not assumed:** 4.29 GB of expert weights per token, 2.52 G elements over 686 calls, all four formats
 exact on the card. CPU effective rate on the same bytes is 10.5 GB/s. The remaining work is no longer kernel work.
+
+#### The expert lane works and does not yet pay: 67.1 vs 59.8 ms/token (2026-12-03)
+
+All four expert formats are now wired into the engine behind `IN2_VK_EXPS=1`, in `src/wubu_vk_lane.c` rather than a new
+module because that file already owned the device, the residency cache, the activation buffers and the descriptor
+layout. The lane reads the file's own blocks (66/74/82/50 bytes) and never re-quantises, which is the whole point: the
+older CUDA lane dequantised and re-quantised to int8 and moved four times the bytes.
+
+**Correct.** `inkling_gen 24 100 200 300` gives the identical 24-token sequence with and without the lane
+(`68014 68025 220 16 13 220 6085 140133 2369 ...`), and every other phase is unchanged in the timer
+(q 1.132/1.163, kv 0.550/0.555, attn 0.374/0.377, gate_wo 1.300/1.332 over 96 tokens) -- the card is not disturbing
+anything it is not doing itself.
+
+**Not faster.** 96 tokens, steady state, uploads amortised:
+
+    mlp_moe   CPU 5.742 s = 59.8 ms/token      IN2_VK_EXPS 6.442 s = 67.1 ms/token      +7.3 ms/token
+    total     CPU 12.8 s  = 7.51 tok/s          IN2_VK_EXPS 13.5 s  = 7.11 tok/s
+
+The lane's own counters say where it goes: **2368 calls at 0.70 ms each, of which 0.495 ms is submit-to-fence**. Each
+call reads 8 experts x 2304 rows x 9 blocks x 66 B = 10.9 MB, so 0.495 ms is **22 GB/s**, half what the same kernel does
+on contiguous rows in the bench (40 GB/s at this size, 64 GB/s at 262144 rows). The eight slabs of a layer-visit are
+1.37 MB apiece and scattered across a 175 MB tensor, so the difference is locality, not arithmetic. The other 0.2 ms per
+call is host-side and would go if the visits were batched.
+
+At the bench's rate the same bytes are 13.5 ms/token against the CPU's 52 ms, so the lane is winnable; it is not won.
+Two things to do, in this order: cut the 0.2 ms host cost per call (49 calls a token), then the scattered-read rate.
+Recorded as a measured loss, opt-in, exactly as it is.

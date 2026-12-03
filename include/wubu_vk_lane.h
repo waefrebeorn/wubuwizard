@@ -37,6 +37,12 @@ int wubu_vk_ready(void);
  * 0 if the lane declined -- the caller must then take the CPU path. */
 int wubu_vk_matvec(int64_t tensor_id, const void *rows, int ty, int n_rows, int n_in, const float *x, float *y);
 
+/* One launch for a whole layer-visit of routed experts: n_exps slabs of n_out rows inside one tensor of n_rows_total
+ * rows, sharing one activation. Returns 1 with y filled, 0 when the lane declines (no device, no kernel for the type, or
+ * IN2_VK_EXPS unset) so the caller falls back to the CPU path rather than guessing. */
+int wubu_vk_iq_group(int64_t tensor_id, const void *rows, int ty, int n_rows_total, int n_in,
+                     const int *idx, int n_exps, int n_out, const float *x, float *y);
+
 /* Q8_0 form, kept because it is what the standalone harness and most call sites want. */
 int wubu_vk_q8_matvec(int64_t tensor_id, const void *rows, int n_rows, int n_in, const float *x, float *y);
 

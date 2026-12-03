@@ -538,56 +538,104 @@ void main() {
 """
 
 
+# ---------------------------------------------------------------------------------------------------------------
+# Group dispatch: one launch for all experts of a layer-visit. The tensor holds every expert as a slab of n_out rows,
+# so a group needs the row base of each selected expert (binding 5) and runs n_exps * ceil(n_out / ROWS_PER_WG)
+# workgroups. Eight separate launches per visit cost 8 x 46 us of submission against ~290 us of work.
+# ---------------------------------------------------------------------------------------------------------------
+GROUP_MAIN = """
+layout(set = 0, binding = 5) readonly buffer Expo { uint expo[]; };   /* row base of each expert in this launch */
+layout(push_constant) uniform PC2 { uint n_out; uint nblk; uint n_exps; } pc2;
+
+shared float gpart[SPLIT * ROWS_PER_WG];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    load_tables(tid, SPLIT * ROWS_PER_WG);
+    barrier();
+    const uint per = (pc2.n_out + uint(ROWS_PER_WG) - 1u) / uint(ROWS_PER_WG);
+    const uint ex = gl_WorkGroupID.x / per;
+    const uint row = (gl_WorkGroupID.x % per) * uint(ROWS_PER_WG) + tid / uint(SPLIT);
+    if (row >= pc2.n_out) return;
+    const uint lane = tid % SPLIT;
+    const uint nblk = pc2.nblk;
+    const uint ordinal = ex * pc2.n_out + row;          /* where this row's answer goes */
+    const uint sbase = (expo[ex] + row) * nblk;
+    const uint q = nblk / uint(SPLIT);
+    const uint b0 = lane * q;
+    const uint b1 = (lane == uint(SPLIT) - 1u) ? nblk : (lane + 1u) * q;
+    float acc0 = 0.0, acc1 = 0.0;
+    uint b = b0;
+    for (; b + 2u <= b1; b += 2u) {
+        acc0 += one_block(sbase + b, b);
+        acc1 += one_block(sbase + b + 1u, b + 1u);
+    }
+    for (; b < b1; ++b) acc0 += one_block(sbase + b, b);
+    gpart[tid] = acc0 + acc1;
+    barrier();
+    if (lane == 0u) {
+        float t = 0.0;
+        for (uint i = 0u; i < uint(SPLIT); ++i) t += gpart[tid + i];
+        y[ordinal] = t;
+    }
+}
+"""
+
+
+def build(head_text, tables_text, body, out_path, split, group):
+    """Emit one shader. In group mode the retail main is replaced by the group main and the push-constant block is
+    re-declared with n_exps, so the plain declaration has to go."""
+    head = head_text.replace("#define SPLIT 4", "#define SPLIT %d" % split)
+    if not group:
+        out_path.write_text(head + tables_text + body)
+    else:
+        pc = "layout(push_constant) uniform PC { uint n_rows; uint nblk; } pc;\n"
+        if pc not in head:
+            raise SystemExit("push-constant declaration not found; group shader would declare two blocks")
+        keep = body[:body.index("shared float part[")]
+        out_path.write_text(head.replace(pc, "") + tables_text + keep + GROUP_MAIN)
+    print("wrote %s (%d bytes)" % (out_path, len(out_path.read_text())))
+
+
 def main():
+    global ARGS
     ap = argparse.ArgumentParser()
     ap.add_argument("--split", type=int, default=4, help="threads per row used when no -DSPLIT is given")
     ap.add_argument("--type", choices=("xxs", "xs", "iq2s", "iq1s"), default="xxs", help="which 2-bit format to generate")
     args = ap.parse_args()
-    if args.type == "xs":
-        grid, signs = tables_xs()
-        words = []
+    ARGS = args
+    sq = lambda a: a
+    def pair_words(grid):
+        w = []
         for g in grid:
-            words.append(g & 0xFFFFFFFF)
-            words.append((g >> 32) & 0xFFFFFFFF)
-        sign_words = []
+            w.append(g & 0xFFFFFFFF)
+            w.append((g >> 32) & 0xFFFFFFFF)
+        return w
+    def sign_words(signs):
+        w = []
         for i in range(0, 128, 4):
-            sign_words.append(signs[i] | (signs[i + 1] << 8) | (signs[i + 2] << 16) | (signs[i + 3] << 24))
-        text = XS_HEAD_TEXT.replace("#define SPLIT 4", "#define SPLIT %d" % args.split)
-        text += emit("grid", words) + MID + emit("signs", sign_words) + XS_BODY
-        OUT_XS.write_text(text)
-        print("wrote %s (%d bytes, grid %d entries, SPLIT %d)" % (OUT_XS, len(text), len(grid), args.split))
-        return
-    if args.type == "iq1s":
-        words = tables_iq1s()
-        text = IQ1S_HEAD_TEXT.replace("#define SPLIT 4", "#define SPLIT %d" % args.split)
-        text += emit("grid", words) + IQ1S_BODY
-        OUT_IQ1S.write_text(text)
-        print("wrote %s (%d bytes, 1024 packed words, SPLIT %d)" % (OUT_IQ1S, len(text), args.split))
-        return
-    if args.type == "iq2s":
+            w.append(signs[i] | (signs[i + 1] << 8) | (signs[i + 2] << 16) | (signs[i + 3] << 24))
+        return w
+
+    if args.type == "xs":
+        grid, sg = tables_xs()
+        tb = emit("grid", pair_words(grid)) + MID + emit("signs", sign_words(sg))
+        build(XS_HEAD_TEXT, tb, XS_BODY, OUT_XS, args.split, False)
+        build(XS_HEAD_TEXT, tb, XS_BODY, ROOT / "shaders" / "iq2xs_group.comp", args.split, True)
+    elif args.type == "iq1s":
+        tb = emit("grid", tables_iq1s())
+        build(IQ1S_HEAD_TEXT, tb, IQ1S_BODY, OUT_IQ1S, args.split, False)
+        build(IQ1S_HEAD_TEXT, tb, IQ1S_BODY, ROOT / "shaders" / "iq1s_group.comp", args.split, True)
+    elif args.type == "iq2s":
         grid = tables_iq2s()
-        words = []
-        for g in grid:
-            words.append(g & 0xFFFFFFFF)
-            words.append((g >> 32) & 0xFFFFFFFF)
-        text = IQ2S_HEAD_TEXT.replace("#define SPLIT 4", "#define SPLIT %d" % args.split)
-        text += emit("grid", words) + IQ2S_BODY
-        OUT_IQ2S.write_text(text)
-        print("wrote %s (%d bytes, grid %d entries, SPLIT %d)" % (OUT_IQ2S, len(text), len(grid), args.split))
-        return
-    grid, signs = tables()
-    grid_words = []
-    for g in grid:
-        grid_words.append(g & 0xFFFFFFFF)
-        grid_words.append((g >> 32) & 0xFFFFFFFF)
-    sign_words = []
-    for i in range(0, 128, 4):
-        sign_words.append(signs[i] | (signs[i + 1] << 8) | (signs[i + 2] << 16) | (signs[i + 3] << 24))
-    text = HEAD.replace("#define SPLIT 4", "#define SPLIT %d" % args.split)
-    text += emit("grid", grid_words) + MID + emit("signs", sign_words) + BODY
-    OUT.write_text(text)
-    print("wrote %s (%d bytes, grid %d entries, signs %d codes, SPLIT %d)"
-          % (OUT, len(text), len(grid), len(signs), args.split))
+        tb = emit("grid", pair_words(grid))
+        build(IQ2S_HEAD_TEXT, tb, IQ2S_BODY, OUT_IQ2S, args.split, False)
+        build(IQ2S_HEAD_TEXT, tb, IQ2S_BODY, ROOT / "shaders" / "iq2s_group.comp", args.split, True)
+    else:
+        grid, sg = tables()
+        tb = emit("grid", pair_words(grid)) + MID + emit("signs", sign_words(sg))
+        build(HEAD, tb, BODY, OUT, args.split, False)
+        build(HEAD, tb, BODY, ROOT / "shaders" / "iq2_group.comp", args.split, True)
 
 
 if __name__ == "__main__":

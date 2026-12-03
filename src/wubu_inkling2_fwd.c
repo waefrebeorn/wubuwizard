@@ -704,6 +704,18 @@ static int in2_moe_gpu_group(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *idx
                           const float *, int, float *const *, int);
     static grp_fn grp;
     if (!grp) { void *m = in2_cuda_mod(); grp = m ? (grp_fn) dlsym(m, "wubu_cuda_resident_iq2_group") : 0; }
+    /* Vulkan expert lane, before the CUDA one: it reads the file's own 66/74/82/50-byte blocks instead of dequantising
+     * and re-quantising them to int8 (which moved 4x the bytes and is why the older lane lost to the CPU). One launch
+     * for the whole visit. It declines by returning 0, so the CPU path stays the fallback and never a guess. */
+    if (getenv("IN2_VK_EXPS") && (ty == 16 || ty == 17 || ty == 22 || ty == 19) && got > 0 && got <= 8 &&
+        n_out > 0 && d > 0 && t && t->info) {
+        const unsigned char *vbase = wubu_inkling2_map_ptr(ctx, t);
+        const int64_t vrows = (t->info->n_dims >= 3) ? (t->info->dims[1] * t->info->dims[2]) : t->info->dims[1];
+        if (vbase && vrows > 0 && vrows <= 320 * 1024 &&
+            wubu_vk_iq_group((int64_t) 0x9A0000000000LL | (int64_t) (t->info->data_offset >> 6),
+                             vbase, ty, (int) vrows, d, idx, got, n_out, x, G))
+            return 1;
+    }
     if (((ty == 16 && !grp) || (ty != 16 && ty != 19)) || got <= 0 || got > 8 || n_out <= 0) {
         if (getenv("IN2_GRPWHY")) {
             static long _d_ty = 0, _d_got = 0, _d_mod = 0;
