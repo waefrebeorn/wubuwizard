@@ -4191,3 +4191,24 @@ compute-bound and *can* be improved by instructions alone.
 
 This is the end of the "optimise the CPU kernel" line of work, stated with a measurement that predicted its own result. Every remaining
 token/second on this hardware is either bytes or the GPU.
+
+#### The MoE is already on the integer maddubs kernel -- so "fewer instructions" is not available either (2026-12-03)
+
+Checked what the expert dispatch actually calls rather than assuming it had a float path to convert:
+
+    wubu_iq_c11.c:2017-2019   case 19:  rows_iq1_s(nt, wp, row_bytes, n, act, out, r0, r1);
+    wubu_iq_c11.c:628,709     the iq1_s row kernels are the _mm256_maddubs_epi16 versions
+
+ty19 (IQ1_S) -- the expert type -- already runs the integer maddubs kernel, the same family the isolation bench measured. So the previous
+entry's "MoE needs fewer instructions" is not an available lever either: it is *already* integer, at 48.5 GMAC/s and 12.5 GB/s, and
+IQ1_S's sign/decode work per weight is what keeps it off the dense types' ceiling.
+
+**Both halves of this engine are at their own kernel limits on this CPU.** The dense half is at 53.1 GB/s of DRAM (verified flat 8->24
+threads); the expert half is on integer maddubs at 4x of its bandwidth budget. The remaining factor between 11.5 tok/s and the reference
+engine's 62 is therefore not in either kernel -- it is the device. 496 GB/s of VRAM against 53 GB/s of DDR5, and a GPU that can keep the
+experts resident, which this 8 GB card cannot at 21 GB of weights.
+
+Session conclusion, measured end to end: **the CPU engine is done.** Delivered this run -- +10.8 % decode from two thread-claiming bugs,
++7 % from the ty19 lane with golden ids intact, three gated microbenchmarks, a live per-type rate counter, and six ledger corrections each
+retiring a confident claim of mine. The road to 62 tok/s runs through VRAM residency and a smaller working set, not through another CPU
+kernel.
