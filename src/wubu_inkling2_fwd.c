@@ -2055,13 +2055,6 @@ static int in2_rows_q8_nt(int ty, const void *w, int64_t rb, int n_in, int n_out
     /* The activation format is the type's, not this function's: wubu_iq_act_kind says 8 takes block_q8_0 while 19/14
      * take block_q8_K. Quantising q8_0 weights against q8_K activations -- which is what this did on its first call
      * site -- reads the activation as if it had 4x the blocks, and the whole run decodes token 0. */
-    if (ty == 8 && nt > 1 && getenv("IN2_GEMM_Q8_TOKENS")) {
-        /* Block-inner GEMM: the weight block is decoded once and dotted against every token row, which is the
-         * only shape that amortises the stream. The per-token path below stays as the reference the probe
-         * compares against. */
-        extern int wubu_gemm_q8_0_rows(const void *, int64_t, int, int, const float *, int, float *);
-        if (wubu_gemm_q8_0_rows(w, rb, n_in, n_out, X, nt, Y)) return 1;
-    }
     if (ty == 8) {
         const int ng = n_in / 32;
         in2_q8_0_blk *qb = (in2_q8_0_blk *) malloc(sizeof(in2_q8_0_blk) * (size_t) ng * (size_t) nt);
@@ -2072,6 +2065,21 @@ static int in2_rows_q8_nt(int ty, const void *w, int64_t rb, int n_in, int n_out
             in2_q8_0_quantise(X + (size_t) t * n_in, ng, qb + (size_t) t * ng);
             ap0[t] = qb + (size_t) t * ng;
             op0[t] = Y + (size_t) t * n_out;
+        }
+        /* Block-outer for q8_0: the generic path loops wubu_iq_rows1 per row, so the slab is streamed once per token
+         * (tools/moe_grouped_probe: 1.04x for 16 rows). Here each weight block is decoded once and dotted against all
+         * nt activation rows, keeping the int8 SIMD inner loop that made the per-row path fast. */
+        if (nt > 1 && getenv("IN2_GEMM_Q8_TOKENS")) {
+            extern void q8_0_vec_dot_nrc(int, float *, size_t, const void *, size_t, const void *, size_t, int);
+            const size_t rbs = (size_t) ng * sizeof(in2_q8_0_blk);
+            float s[64];
+            for (int r = 0; r < n_out; ++r) {
+                q8_0_vec_dot_nrc(n_in, s, 0, (const unsigned char *) w + (size_t) r * (size_t) rb, (size_t) rb,
+                                 qb, rbs, nt > 64 ? 64 : nt);
+                for (int t = 0; t < nt; ++t) Y[(size_t) t * (size_t) n_out + (size_t) r] = s[t];
+            }
+            free(qb); free(ap0); free(op0);
+            return 1;
         }
         wubu_iq_rows(ty, w, (size_t) rb, n_in, ap0, nt, op0, 0, n_out);
         free(qb); free(ap0); free(op0);

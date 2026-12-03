@@ -6488,3 +6488,18 @@ Corrected order of work: (1) rewrite `wubu_iq_rows` block-outer / rows-inner so 
 SIMD sequence now in `q8_0_vec_dot_nrc`; (2) re-run `tools/moe_grouped_probe` until it shows the real speedup at exact parity; (3) only then the
 gather/sort/scatter in the MoE layer; (4) then engine timing. Each step has a gate that costs seconds, which is the only reason the 1.04x was caught before
 any of it was built on.
+
+#### The probe itself was invalid: 5.3 MB of slab is cache-resident, so it measured compute, not streams (2026-12-03)
+
+Block-outer rewrite of the q8_0 rows path (weight block decoded once, int8 SIMD dot against all `nt` rows, exact parity 0.000e+00) measured **1.03x** at both
+nt=4 and nt=16. My earlier fp32 variant measured 0.60-0.73x with rel 4.1e-03, so it was removed rather than left as a second, slower, numerically different
+implementation of the same arithmetic.
+
+Then the arithmetic of the probe itself: 2304 x 2304 q8_0 is **5.3 MB**, and the probe runs 10 reps over the same slab. That fits in L3. The per-row path
+reports ~129 GB/s "effective", which is above DRAM bandwidth (50.7 GB/s) precisely because none of it is coming from DRAM. **The probe cannot see weight
+streaming at all** -- it is measuring L3-resident compute, where batching has nothing to amortise. The 1.04x is therefore not evidence that batching fails;
+it is evidence that this probe does not test the claim.
+
+Fix to the instrument before the next attempt: rotate a set of distinct slabs sized well past L3 (e.g. 16 slabs x 64 MB), so each rep streams from DRAM, and
+report GB/s against DRAM bandwidth as the sanity check -- a number above 50.7 GB/s means the working set is still cached and the measurement is void. That is
+the same class of error as the dead switches and the instant 60-second run: an instrument that cannot fail cannot inform.
