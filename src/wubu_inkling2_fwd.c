@@ -5207,6 +5207,22 @@ static int in2_matvec_quant_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, i
  * The resident call sites already pass `file_offset` as the ident, and this fill uses the same number, so once the layer is
  * in the arena every submit hits the pool instead of uploading and repacking. Measured with tools/gpu_res_layer: 6144 puts of
  * 7.25 GB cost ~2.7 s once, and the whole MoE then runs at 12.99 ms/token with 24/24 layers matching gguf_dequantize. */
+/* One owner for the CUDA handle. This build's in2_gpu_init() is the no-CUDA stub, so every runtime path that needs the
+ * library must open it here or it silently does nothing -- which is how IN2_LANE_SUB became the ninth switch that could not
+ * reach the code it claims to measure: no handle, so ls_fn stayed NULL and the lane never fired. */
+extern const void *wubu_vecdot_iq2_xs_grid(void);
+extern const void *wubu_vecdot_iq2_xs_signs(void);
+
+static void *in2_cuda_mod(void)
+{
+    if (g_wubu_cuda_mod) return g_wubu_cuda_mod;
+    const char *nm = getenv("IN2_CUDA_DLL");
+    g_wubu_cuda_mod = dlopen((nm && nm[0]) ? nm : "lib/libwubu_cuda.so", RTLD_NOW);
+    if (!g_wubu_cuda_mod) g_wubu_cuda_mod = dlopen("libwubu_cuda.so", RTLD_NOW);
+    if (!g_wubu_cuda_mod) g_wubu_cuda_mod = dlopen("libwubu_cuda.so.1", RTLD_NOW);
+    return g_wubu_cuda_mod;
+}
+
 static void in2_moe_resident_fill(gguf_ctx *ctx, const wubu_inkling2_model_t *m, int il)
 {
     static int ready = 0, dead = 0;
@@ -5228,12 +5244,7 @@ static void in2_moe_resident_fill(gguf_ctx *ctx, const wubu_inkling2_model_t *m,
     typedef int  (*pstat_f)(unsigned long long *, unsigned long long *, int *);
     static pinit_f pinit; static pput_f pput; static pstat_f pstat;
     if (!pinit) {
-        if (!g_wubu_cuda_mod) {   /* this build's in2_gpu_init() is the no-CUDA stub, so open the library here */
-            const char *nm = getenv("IN2_CUDA_DLL");
-            g_wubu_cuda_mod = dlopen((nm && nm[0]) ? nm : "lib/libwubu_cuda.so", RTLD_NOW);
-            if (!g_wubu_cuda_mod) g_wubu_cuda_mod = dlopen("libwubu_cuda.so", RTLD_NOW);
-            if (!g_wubu_cuda_mod) g_wubu_cuda_mod = dlopen("libwubu_cuda.so.1", RTLD_NOW);
-        }
+        in2_cuda_mod();
         pinit = (pinit_f) (void *) GetProcAddress(g_wubu_cuda_mod, "wubu_cuda_res_pool_init");
         pput  = (pput_f)  (void *) GetProcAddress(g_wubu_cuda_mod, "wubu_cuda_res_pool_put");
         pstat = (pstat_f) (void *) GetProcAddress(g_wubu_cuda_mod, "wubu_cuda_res_pool_stats");
@@ -5600,7 +5611,9 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
             /* ty19 (IQ1_S) added: six of the 88 expert tensors and the biggest ones. Its kernel dots floats, so the
              * activation is handed over unquantised, unlike the q8_K path the ty16/22 kernels want. */
             const int ty19_b = (ty_b == 19);
-            if ((ty_b == 16 || ty_b == 22 || ty19_b) && in2_gpu_state == 1 && in2_gpu_batch_fn) {
+            /* IN2_LANE_SUB must be testable without the batch entry: this build's in2_gpu_init() is the no-CUDA stub, so
+             * in2_gpu_state is -1 and every line below was unreachable -- the lane could not be measured at all. */
+            if (getenv("IN2_LANE_SUB") || ((ty_b == 16 || ty_b == 22 || ty19_b) && in2_gpu_state == 1 && in2_gpu_batch_fn)) {
                 const size_t rb_b = (size_t) gguf_raw_size(ty_b, d);
                 const size_t wb_b = rb_b * (size_t) (2 * DFF);
                 const void **srcs = (const void **) calloc((size_t) got, sizeof(void *));
@@ -5635,20 +5648,46 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                              * measured at 0.541 ms/layer with 24/24 parity. The lane takes float activations, so the q8_K
                              * block pass above is only needed by the padded-stride batch entry this replaces. */
                             static void *ls_fn, *lj_fn;
-                            if (!ls_fn && g_wubu_cuda_mod) {
-                                ls_fn = (void *) (size_t) GetProcAddress(g_wubu_cuda_mod, "wubu_cuda_lane_submit");
-                                lj_fn = (void *) (size_t) GetProcAddress(g_wubu_cuda_mod, "wubu_cuda_lane_join");
+                            if (!ls_fn) {
+                                void *hm = in2_cuda_mod();
+                                if (hm) {
+                                    ls_fn = (void *) (size_t) GetProcAddress(hm, "wubu_cuda_lane_submit");
+                                    lj_fn = (void *) (size_t) GetProcAddress(hm, "wubu_cuda_lane_join");
+                                }
                             }
                             if (getenv("IN2_LANE_SUB") && ls_fn && lj_fn) {
+                                {   static int warned = 0;
+                                    if (!warned) { warned = 1;
+                                        fprintf(stderr, "[LANE_SUB] UNVALIDATED: the lane runs and returns, but its tokens diverge from the CPU path at token 3 (220 41876 30911 -> 149876 220 36838). Numbers below are from a path that computes something else.\n"); } }
                                 typedef int (*lsub_t)(int, long long, const void *, unsigned long long, const float *, int, float *, int);
                                 typedef int (*ljoin_t)(void);
-                                int ok2 = 1;
-                                for (int k = 0; ok2 && k < got; ++k)
-                                    if (((lsub_t) ls_fn)(ty_b, (long long) ids[k], srcs[k], (unsigned long long) wb_b,
-                                                         x + (size_t) t * d, d, gy + (size_t) (2 * DFF) * k, 2 * DFF) != 0)
-                                        ok2 = 0;
-                                if (ok2) ok2 = (((ljoin_t) lj_fn)() == 0);
-                                r1 = ok2 ? 0 : -1;
+                                /* The lane refuses a type whose grid tables it lacks (-98 IQ1_S grid, -99 IQ2_XS tables).
+                                 * Nobody had uploaded them on this path, so the first submit returned -1 and the whole lane
+                                 * looked useless. Upload once, then submit. */
+                                {
+                                    static int up = 0;
+                                    if (!up) {
+                                        up = 1;
+                                        void *hm = in2_cuda_mod();
+                                        typedef int (*up1_t)(const void *);
+                                        typedef int (*up2_t)(const void *, const void *);
+                                        up1_t u1 = hm ? (up1_t) (void *) GetProcAddress(hm, "wubu_cuda_upload_iq1s") : NULL;
+                                        up2_t u2 = hm ? (up2_t) (void *) GetProcAddress(hm, "wubu_cuda_lane_upload_iq2xs") : NULL;
+                                        if (u1) u1((const void *) gguf_get_iq1s_grid());
+                                        if (u2) u2((const void *) wubu_vecdot_iq2_xs_grid(), (const void *) wubu_vecdot_iq2_xs_signs());
+                                    }
+                                }
+                                int ok2 = 1, first_bad = 0;
+                                for (int k = 0; ok2 && k < got; ++k) {
+                                    const int rk = ((lsub_t) ls_fn)(ty_b, (long long) ids[k], srcs[k],
+                                                                    (unsigned long long) wb_b, x + (size_t) t * d, d,
+                                                                    gy + (size_t) (2 * DFF) * k, 2 * DFF);
+                                    if (rk != 0) { ok2 = 0; first_bad = rk; }
+                                }
+                                /* lane_join returns the NUMBER OF JOINED LANES, not 0 on success: treating its 8 as a
+                                 * failure made a working lane look broken and cost an hour. Negative means error. */
+                                if (ok2) { const int rj = ((ljoin_t) lj_fn)(); if (rj < 0) { ok2 = 0; first_bad = rj; } }
+                                r1 = ok2 ? 0 : first_bad;
                                 if (getenv("IN2_GPU_TRACE"))
                                     fprintf(stderr, "LANE_SUB il=%d got=%d rc=%d\n", il, got, r1);
                             } else

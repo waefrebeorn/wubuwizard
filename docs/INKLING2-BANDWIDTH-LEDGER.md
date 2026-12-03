@@ -3617,3 +3617,25 @@ per-expert round trip, not the kernel.
 That is a full, honest circle back to where this session started -- with numbers now instead of assertions: CPU MoE 48 ms/token,
 the card 13 ms/token, residency negative because the CPU is the thing being replaced and the round trips eat the difference.
 `tools/iq1s_bench.c` stays in the tree as a gated benchmark so the next attempt starts from 0.449 ms, not from zero.
+
+#### The lane reaches decode, runs, and computes different tokens (2026-12-02)
+
+Three of my own bugs, in order, each one hiding the next:
+
+1. **`IN2_LANE_SUB` could not reach the lane at all.** `in2_gpu_state == 1 && in2_gpu_batch_fn` gated the whole branch, and this
+   build's `in2_gpu_init()` is the no-CUDA stub that sets state to -1 -- so the lane was unreachable in *every* configuration, and
+   `IN2_MOE_BATCH_1T`'s earlier identical-to-CPU timings were measuring nothing. The branch now admits `IN2_LANE_SUB` on its own.
+2. **No CUDA handle on that path.** The library was only opened inside the residency fill, so `dlsym` had nothing to look in. One
+   owner now (`in2_cuda_mod()`), used by both.
+3. **`lane_join` returns the number of joined lanes, not 0 on success.** 8 experts -> 8, which my success test read as failure. A
+   working lane looked broken for an hour because of a return-value convention.
+
+With all three fixed the lane runs -- and **computes different text**: golden `220 41876 30911` becomes `149876 220 36838` at token 3.
+So the engine's lane call is not the call `tools/gpu_res_layer` validated (same types, same parity, 24/24 at 2.3e-6 there), and the
+difference is in what the engine passes or sets up, not in the kernel. The switch now says so out loud:
+`[LANE_SUB] UNVALIDATED: ... its tokens diverge from the CPU path at token 3`.
+
+Where to look next, narrowed by what the probe did differently: the probe uploads `gguf_get_iq1s_grid()` for ty19 and
+`wubu_cuda_upload_tables_iq2xs` for ty17/22, and passes `K` = the tensor's own row width with `n_out` = the expert's row count. The
+engine passes `K = d` and `n_out = 2*DFF` and uploads through `wubu_cuda_lane_upload_iq2xs(grid, signs)` -- if `DFF` is not the
+dimension the slab was built with, the call is well-formed and wrong, which is exactly the symptom.
