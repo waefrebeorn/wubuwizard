@@ -3293,3 +3293,32 @@ const void *wubu_iq2xxs_ksigns_bytes(void) { return (const void *) ksigns_iq2xs;
 const void *wubu_iq4nl_bytes(void)         { return (const void *) kvalues_iq4nl; }
 const void *wubu_iq2s_grid_bytes(void)      { return (const void *) iq2s_grid; }
 const void *wubu_iq3s_grid_bytes(void)      { return (const void *) iq3s_grid; }
+
+/* ---- Q6_K integer decode path -----------------------------------------------------------
+ * in2_dot_q6k_f32 is 58 % of a decode token (perf -F 1999, 16 tokens): 0.248 G elements over 26 tensors, 203 MB of
+ * weights in ~50 ms = 4 GB/s, i.e. compute-bound, because a 6-bit code costs unpack + cvtepi32_ps + fma per four values.
+ * dot1_q6_K (src/wubu_iq_c11.c) does the same arithmetic in integers against Q8_K activations -- ggml's -32 offset
+ * carried through bsums -- which is the form llama.cpp uses for this exact reason. Activations are quantised once per
+ * token here instead of once per tensor, which is the second half of the win.
+ */
+extern float wubu_iq_dot_q6_K_q8K(const unsigned char *row, int nb, const void *y);
+
+int in2_gemv_q6k_q8(int nt, int n_in, int n_out, int64_t rb, const unsigned char *src,
+                    const float *X, float *Y)
+{
+    if (nt <= 0 || n_in <= 0 || n_out <= 0 || (n_in % 256) != 0) return -1;
+    const int nb = n_in / 256;
+    block_q8_K *q8a = (block_q8_K *) malloc(sizeof(block_q8_K) * (size_t) nb * (size_t) nt);
+    if (!q8a) return -2;
+    for (int t = 0; t < nt; ++t)
+        quantize_row_q8_K(X + (size_t) t * (size_t) n_in, q8a + (size_t) t * (size_t) nb, n_in);
+    for (int t = 0; t < nt; ++t) {
+        const block_q8_K *yq = q8a + (size_t) t * (size_t) nb;
+        float *yi = Y + (size_t) t * (size_t) n_out;
+        #pragma omp parallel for schedule(static)
+        for (int o = 0; o < n_out; ++o)
+            yi[o] = wubu_iq_dot_q6_K_q8K(src + (size_t) o * (size_t) rb, nb, yq);
+    }
+    free(q8a);
+    return 0;
+}

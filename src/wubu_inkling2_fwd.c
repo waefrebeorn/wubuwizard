@@ -3478,7 +3478,11 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                         if (all) { free(slab14); return WUBU_INKLING2_OK; }
                     }
                     { const double _t14 = in2_now();
-                      in2_gemv_rows(nt, n_in, n_out, rb14, src, X, Y, in2_dot_q6k_f32);
+                      /* Integer Q6_K path, OPT-IN ONLY: measured 11.01 tok/s against 11.48 for the f32 dot, so Q6_K is not
+                       * limited by the float multiply and shipping this as default would be a regression. Kept because the
+                       * kernel is correct and exact, and because the next person should not re-derive that it is no faster. */
+                      if (!getenv("IN2_Q6K_Q8") || in2_gemv_q6k_q8(nt, n_in, n_out, rb14, src, X, Y) != 0)
+                          in2_gemv_rows(nt, n_in, n_out, rb14, src, X, Y, in2_dot_q6k_f32);
                       g_q14_sec += in2_now() - _t14; }
                     free(slab14);
                     return WUBU_INKLING2_OK;

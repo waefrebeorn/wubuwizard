@@ -168,6 +168,7 @@ typedef struct {
 
 // Quantize F32 values to Q8_K blocks (k must be multiple of 256)
 void quantize_row_q8_K(const float *x, block_q8_K *y, int64_t k);
+int in2_gemv_q6k_q8(int nt, int n_in, int n_out, int64_t rb, const unsigned char *src, const float *X, float *Y);
 
 // Generic Q8_K-based quantized matmul
 void quantized_matmul(const float *x,

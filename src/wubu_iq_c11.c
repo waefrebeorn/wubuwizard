@@ -55,6 +55,9 @@
 #include <string.h>
 
 /* The whole kernel body runs under this attribute; no global -mavx2 is needed. */
+/* Exported: the f32 Q6_K dot is 58 % of a decode token in this engine; this is the integer form. */
+extern float wubu_iq_dot_q6_K_q8K(const unsigned char *row, int nb, const void *y);
+
 #define IQ_AVX2 __attribute__((target("avx2,fma,f16c")))
 
 /* Q5_K's min term: fused or the two rounding steps (see wubu_iq_set_q5k_fused). */
@@ -2057,4 +2060,10 @@ void wubu_iq4nl_down_rows(const void *w, size_t row_bytes, int n,
             wubu_iq4nl_down_rows(w, row_bytes, n, hq + t0, k, out + t0, r0, r1);
         }
     }
+}
+
+/* Integer Q6_K x Q8_K dot, exported for the engine's decode path (dot1_q6_K is file-static above). */
+float wubu_iq_dot_q6_K_q8K(const unsigned char *row, int nb, const void *y)
+{
+    return dot1_q6_K(row, nb, (const block_q8_K *) y);
 }

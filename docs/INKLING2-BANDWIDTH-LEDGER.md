@@ -3796,3 +3796,24 @@ Order of work now: (1) call the integer Q6_K kernel from the 26 Q6_K sites with 
 already builds them -- 33.77 % of profile is it being called more than once per token, which is a second bug worth fixing for free);
 (2) re-profile, expect ~18 tok/s; (3) only then revisit experts/card. Speculative decoding (DFlash2-class drafter) is the next 2x and
 is gate-safe by construction: the verifier keeps the exact-id contract, so it does not need the tolerance the GPU lane needed.
+
+#### The integer Q6_K dot is correct and 4 % slower -- another recorded negative (2026-12-02)
+
+Wired `wubu_iq_c11.c`'s `dot1_q6_K` (ggml's integer Q6_K x Q8_K, -32 offset through bsums) into the 26-tensor Q6_K decode path
+with activations quantised once per token, and A/B'd it against the f32 dot on 16 tokens:
+
+    f32 dot (default)      11.48 tok/s   golden ids
+    integer Q6_K x Q8_K    11.01 tok/s   diverges at the same 0.015-margin tie as the GPU lane
+
+So **58 % of the token's profile time is not the float multiply.** The integer form is arithmetically exact and does less work per
+element, and it lost -- which means the ~50 ms attributed to `in2_dot_q6k_f32` is dominated by **memory stalls on first touch of
+203 MB of mmap'd weights**, not by arithmetic. perf attributes a page fault to whichever function touches the page, and the dot is
+the toucher.
+
+Lesson worth keeping: a sampler's self-time tells you *where the thread was parked*, not what it was waiting for. This engine already
+owns the honest instrument -- `IN2_GEMVW` prints wall time of the row loop and `g_ph[]` gives per-phase seconds -- and those, not
+perf, are what should have attributed the 63 ms before any kernel was rewritten.
+
+The switch stays opt-in (`IN2_Q6K_Q8=1`), default keeps the f32 dot and the golden ids. The function and its wrapper remain in the
+tree, because a future attempt at the real fix -- keeping Q6_K pages resident, or prefetching the next tensor's rows while the
+current one dots -- should start from a correct integer kernel rather than from scratch.
