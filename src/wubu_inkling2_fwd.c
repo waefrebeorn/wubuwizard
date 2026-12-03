@@ -1863,7 +1863,25 @@ static int in2_rows_q8(int ty, const void *w, int64_t rb, int n_in, int n_out, c
     quantize_row_q8_K(X, qa, n_in);
     const void *ap[1]; float *op[1];
     ap[0] = qa; op[0] = Y;
-    wubu_iq_rows(ty, w, (size_t) rb, n_in, ap, 1, op, 0, n_out);
+    /* wubu_iq_c11.c contains not one omp pragma: every matvec on this path runs on the calling thread, and the profile
+     * shows the cost -- 379.7 us for a 2304x2304 IQ1_S call, 53 ms of a 116 ms token across the four types. The leaf
+     * already takes an r0/r1 row range, so the rows split cleanly and need no new kernel. Guarded on
+     * !omp_in_parallel() so a caller that already parallelised over experts does not get 8x oversubscription. */
+    int nth_r = 0;
+    if (n_out >= 128 && !omp_in_parallel()) {
+        nth_r = wubu_in2_threads();
+        if (nth_r < 2) nth_r = 0;
+    }
+    if (nth_r) {
+        const int per = (n_out + nth_r - 1) / nth_r;
+        #pragma omp parallel for num_threads(nth_r) schedule(static)
+        for (int c = 0; c < nth_r; ++c) {
+            const int r0 = c * per;
+            const int r1 = (r0 + per < n_out) ? r0 + per : n_out;
+            if (r0 < r1) wubu_iq_rows(ty, w, (size_t) rb, n_in, ap, 1, op, r0, r1);
+        }
+    } else
+        wubu_iq_rows(ty, w, (size_t) rb, n_in, ap, 1, op, 0, n_out);
     q8_sec[k] += in2_now() - t0q;
     if (++q8_calls[k] == 128)
         fprintf(stderr, "ROWSQ8 ty=%d %ld calls %.3f s = %.1f us/call (n_out=%d n_in=%d)\n",

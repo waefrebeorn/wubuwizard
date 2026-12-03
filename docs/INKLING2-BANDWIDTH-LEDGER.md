@@ -2581,3 +2581,27 @@ RAM** and the CPU reads them (43.6 ms, no crossing at all). Uploading per token 
 Also from the profile, unexplained and worth its own look: in2_rows_q8 reports **ty19 379.7 us/call, ty16 438.9, ty17 327.1,
 ty22 505.6** for the 2304x2304 shape, where the same shape measured 124 us in a pinned standalone probe. That is 3-4x of
 headroom sitting in the single-token rows path, on the CPU, in every configuration.
+
+### Where a token actually goes: thread-time vs wall, and the scaling gap (2026-12-02)
+
+IN2_PERF on 6 tokens, q8 KV, POS=128, engine default threads:
+
+    TOKW ms/tok  gu=197.47  act=12.85  dn=96.51  acc=0.16 | route=2.93  region=47.87
+    FWDWALL forward=0.957 s (159.44 ms/tok)
+    MIXW 760 calls, 2.4 blocks/call | copy 0.82 ms/tok  norm+dots 1.28 ms/tok (16.6 us/call)
+    GATEW 48 visits | 2.43 ms/tok | 304.2 us/visit
+
+The counters are **thread-sums**, so gu/dn/region cannot be read against a 116-159 ms wall directly -- that mistake is what
+made "the rows path is 53 ms of the token" look like a 3-4x CPU win earlier in this session, and it is not one: 197 + 12.9 +
+96.5 + 47.9 thread-ms over 8 threads is ~44 ms of wall, and the wall is 116. So ~70 ms per token is NOT in these counters,
+and the honest statement is that the dominant phase is unidentified rather than that gate_up is it.
+
+Two hard numbers are worth keeping anyway:
+
+* **gate_up is 197 ms of thread-time a token** -- 176 matvecs (8 experts x 22 layers) at 1.12 ms each. IQ1_S decode at 4.06
+  bits is ALU-bound: 5.3 M weights in 1.12 ms is ~0.5 cycles a weight single-threaded, which is already near the table-decode
+  limit, so this is not a kernel waiting to be written -- it wants either more effective threads or the card.
+* **The parallel speedup is ~2.5x on 8 threads**, not 8x, and that is the real anomaly. Ruled out: the per-call bump arena
+  (mv_alloc is `_Thread_local`, no lock), and the leaf (wubu_iq_c11.c has no omp pragma at all, so parallelism is entirely the
+  caller's expert loop). Next instrument is **wall-clock per phase at the outer level** -- the thread-sum counters cannot
+  answer a question about latency, and every confusion in this section came from asking them to.
