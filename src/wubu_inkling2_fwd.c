@@ -1,3 +1,4 @@
+#define _GNU_SOURCE 1   /* Dl_info/dli_fname for the dladdr diagnostic */
 #if !defined(_WIN32)
 /* POSIX host shims. The f16 lane was written against LoadLibraryA/GetProcAddress; both have exact equivalents,
  * so provide them instead of stubbing the whole lane out. The stub block that used to live here declined every
@@ -1846,6 +1847,10 @@ static int in2_gpu_gemm_try(int ty, const void *w, int64_t rb, int n_in, int n_o
         void *m = in2_cuda_mod();
         fn = m ? (int (*)(const float *, int, int, const float *, int, float *)) dlsym(m, "wubu_cuda_gemm_f32") : 0;
         if (!fn) { fprintf(stderr, "[GPU_GEMM] FATAL: library does not export wubu_cuda_gemm_f32\n"); abort(); }
+        { Dl_info di; if (dladdr((void *) fn, &di) && di.dli_fname)
+              fprintf(stderr, "[GPU_GEMM] gemm_f32 resolved to %p in %s (+0x%lx)\n", (void *) fn, di.dli_fname,
+                      (unsigned long) ((const char *) fn - (const char *) di.dli_fbase));
+          else fprintf(stderr, "[GPU_GEMM] gemm_f32 at %p (dladdr found no file)\n", (void *) fn); }
     }
     /* ty14 has a card-side dequantiser, so its weights cross the bus as quantised bytes only (1.06 GB/token instead of
      * 2.1 GB): no host dequant, no f32 weight upload. */
@@ -1875,12 +1880,23 @@ static int in2_gpu_gemm_try(int ty, const void *w, int64_t rb, int n_in, int n_o
       } }
     float *Wf = (float *) malloc(sizeof(float) * (size_t) n_out * (size_t) n_in);
     if (!Wf) return 0;
-    for (int o = 0; o < n_out; ++o)
+    { static int ck; if (ck++ < 2) fprintf(stderr, "[CKPT] dequant begin n_out=%d n_in=%d rb=%lld ty=%d\n", n_out, n_in, (long long) rb, ty); }
+    for (int o = 0; o < n_out; ++o) {
+        if ((o & 255) == 0) { static int ck2; if (ck2 < 40) { ++ck2; fprintf(stderr, "[CKPT] row %d\n", o); } }
         gguf_dequantize((const uint8_t *) w + (size_t) o * (size_t) rb, ty, n_in, Wf + (size_t) o * (size_t) n_in);
+    }
+    { static int ck3; if (ck3++ < 2) fprintf(stderr, "[CKPT] dequant done, calling card\n"); }
+    { static int ckx; if (ckx++ < 2) {   /* is X really nt contiguous rows of n_in? touch both ends of the span we will pass */
+          const float *x0 = X, *x1 = X + (size_t) (nt - 1) * (size_t) n_in + (size_t) n_in - 1;
+          fprintf(stderr, "[CKPTX] X=%p first=%g last=%g nt=%d n_in=%d Y=%p\n", (const void *) X, (double) x0[0],
+                  (double) x1[0], nt, n_in, (void *) Y); fflush(stderr);
+          /* the GEMM writes nt*n_out floats: is that region actually Y's? */
+          volatile float *y1 = (volatile float *) (Y + (size_t) (nt - 1) * (size_t) n_out + (size_t) n_out - 1);
+          fprintf(stderr, "[CKPTY] Y end (%lld floats in) readable, value=%g\n",
+                  (long long) ((size_t) (nt - 1) * (size_t) n_out + (size_t) n_out - 1), (double) *y1); fflush(stderr); } }
     const double t0 = in2_now();
     const int rc = fn(X, nt, n_in, Wf, n_out, Y);
     const double dt = in2_now() - t0;
-    free(Wf);
     if (rc != 0) { fprintf(stderr, "[GPU_GEMM] FATAL ty=%d nt=%d %dx%d rc=%d\n", ty, nt, n_out, n_in, rc); abort(); }
     { static int psaid; if (psaid++ < 2) {   /* numeric parity on real data: the bench only ever timed this wrapper */
           double worst = 0.0; int wi = 0;
@@ -1890,9 +1906,10 @@ static int in2_gpu_gemm_try(int ty, const void *w, int64_t rb, int n_in, int n_o
               if (d2 < 0) d2 = -d2;
               if (d2 > worst) { worst = d2; wi = o; }
           }
-          fprintf(stderr, "[GEMMPARITY] ty=%d nt=%d row%d max|cpu-card|=%.6g  (cpu=%.6f card=%.6f)\n", ty, nt, wi, worst,
-                  (double) Y[wi], (double) Y[wi]);
+          fprintf(stderr, "[GEMMPARITY] ty=%d nt=%d row%d max|cpu-card|=%.6g  (card=%.6f)\n", ty, nt, wi, worst,
+                  (double) Y[wi]);
       } }
+    free(Wf);
     in2_gpu_gemm_sec += dt; in2_gpu_gemm_calls += 1;
     { static int said; if (said++ < 3)
         fprintf(stderr, "[GPU_GEMM] ty=%d nt=%d %dx%d %.2f ms %.0f GMAC/s\n", ty, nt, n_out, n_in, dt * 1e3,

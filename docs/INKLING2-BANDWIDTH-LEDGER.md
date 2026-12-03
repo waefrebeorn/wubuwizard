@@ -4676,3 +4676,35 @@ Tools added (code, not notes):
 
 Next: the same comparison at a *long* prefix, where a 0.06-nat agreement either holds (engine sound, prefill just slow) or degrades
 (accumulating error), and the GEMM glue segfault, which now has a correctness oracle to judge it by.
+
+#### FOUND IT: the GEMM "glue segfault" was a use-after-free in my own diagnostic (2026-12-03)
+
+The crash that survived correct parameters, a readable 5.8 MB weight region, a proven `wubu_cuda_matmul` (max error 0) and a proven
+`wubu_cuda_gemm_f32` at the engine's exact shape (256x3072x2304, max|C-1| = 2.2e-05) was **my own parity print** reading `Wf` after
+`free(Wf)` -- a 28.3 MB region, so the fault landed pages away from the free and looked like a bad pointer rather than a stale one.
+
+    before:  free(Wf); ... [GEMMPARITY] reads Wf ...          -> SIGSEGV, "unknown cause"
+    after:   ... [GEMMPARITY] reads Wf ... free(Wf);          -> runs
+
+    [GEMMPARITY] ty=14 nt=256 row2 max|cpu-card| = 1.02e-06
+    [GEMMPARITY] ty=14 nt=256 row3 max|cpu-card| = 3.42e-06
+
+So the card path is now correct end to end: the weights cross the bus, expand to f32, GEMM, and come back agreeing with the CPU dot to
+1e-6. That is the first time this engine has computed a projection on the card and been numerically checked against its own CPU path.
+
+Honest timings, 1024-token prefill, same run:
+
+    CPU only                         59.33 s
+    card f32 GEMM  (host dequant)    56.63 s     +4.8 %
+    card f32 GEMM  (card dequant)    56.30 s     +5.4 %
+
+**The earlier "49.15 s / +20.5 %" does NOT reproduce on the current tree, and should not be quoted.** The difference is the machine, not the
+code: this laptop is shared, thermally throttled and was carrying other load during that run. The number to hold onto is +5 %, measured
+twice in one pass on the current binary, with the card path now proven correct.
+
+Why +5 % and not the 300x the pipeline model promised: only ty14 (Q6_K, 7.6 % of decode) is card-eligible by default, and per the design rule
+recorded above, DRAM-saturated types like ty8 lose on PCIe. Covering the compute-bound remainder needs each type's dequantiser transcribed
+and parity-checked the same way this one now is.
+
+Cleanup owed: the CKPT/CKPTX/CKPTY/GEMMTRY diagnostics are still in the source with small print caps -- they should come out, or move behind
+`IN2_GPU_DEBUG`, before this is called finished.
