@@ -7514,3 +7514,21 @@ win. `IN2_NT1_MT` (route n_tok==1 through the threaded GEMV) is not the answer -
 worse, because it pays a thread spawn per call, seven calls a layer. `IN2_Q8DIRECT` is the fused path and its own comment
 records it losing when it was last tried (2.30 against 3.13 tok/s); that measurement predates the expert kernels, so it
 is worth re-running before believing it.
+
+#### The dense path: the kernel is already fused, and the flag that looked promising is serial
+
+Re-ran `IN2_Q8DIRECT` on this build: **4.20 tok/s against 7.54**, `nt` 121.8 against 33.6 ms a token. Not the kernel -- the
+loop it enables is
+
+    for (int j = 0; j < n_out; ++j) Y[j] = in2_dot_q8_0_f32(src + j*rb8, X, n_in);
+
+with **no `#pragma omp`**, so it computes the whole 8192-row head on one thread. `in2_dot_q8_0_f32` itself is fused
+(dequantises eight weights into registers per FMA, no temporary) and is what the *default* QA8 branch already calls, in a
+threaded row loop. That is why the default wins: same kernel, eight threads.
+
+So the dense path's 36 ms a token is 0.383 GB at 11.4 GB/s, and the traffic is not the problem -- 34 bytes per 32 weights
+is already minimal. What costs is that the kernel is **f32-FMA on dequantised weights** (`cvtepi8_epi32`, `cvtepi32_ps`,
+`mul`, `fma`: four instructions per eight weights) instead of an int8 madd (`maddubs` + `madd`: two per 32, sixteen times
+the work per instruction). Exploiting that needs the activation quantised to Q8_0, which changes the arithmetic, so it is a
+fidelity decision first and a speed decision second -- `q8_0_vec_dot` and `q8_0_vec_dot_nrc` in
+`src/quantized_dot_generic.c` are the kernels, and the gate has to be logit parity against the f32 path, not tok/s.
