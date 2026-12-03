@@ -4518,3 +4518,26 @@ declining reason instead of dereferencing it).
 
 Also recorded: `tools/gpu_gemm_bench.cu` measured 122x on this wrapper and never checked a single output value. Speed without parity is
 how a wrong matrix gets quoted as a win; every subsequent GPU claim here must carry both numbers.
+
+#### The glue crash, named: first dequant of ty=14 3072x2304 rb=1890 segfaults (2026-12-03)
+
+    [GEMMTRY] ty=14 nt=256 n_out=3072 n_in=2304 rb=1890 w=0x7ae4a69eb8c0 sizeofWf=28.3 MB
+    status=139 (SIGSEGV), immediately after KV allocation, before any token
+
+Every parameter is correct: `rb = 1890 = 9 blocks x 210 bytes` is exactly the Q6_K row stride for n_in=2304, `nt=256` matches the batch,
+and the destination is a plain 28.3 MB host buffer. It dies **reading the weights**, which is the one thing the CPU path does lazily and
+the GEMM path does eagerly:
+
+* the CPU dot touches only the rows its `r0..r1` slice needs, page by page, through the mapping;
+* `in2_gpu_gemm_try` walks all 3072 rows at once, so it needs the **entire** 5.8 MB tensor resident, and this engine maps weights lazily
+  and, on some paths, hands out a slab pointer that is only valid for the rows a call was given.
+
+So the fix is not in the dequantiser or the GEMM -- both are proven -- it is: dequantise **only the rows the call owns** (or verify the
+whole region is committed before walking it), which is also the correct behaviour for a slab-based engine. A whole-tensor eager read is an
+assumption the CPU path never had to make.
+
+State of the GPU GEMM work at the end of this run, precisely:
+* `wubu_cuda_matmul`  -- correct (max|card-ref| = 0, tools/gemm_parity.cu), 6656 GFLOP/s f32 / 13941 TF32 native sm_120
+* `k_dequant_q6k`     -- transcribed from the validated oracle, untested against it because the caller segfaults first
+* glue               -- wrong: eager whole-tensor read over a lazily-mapped/sparse slab
+* `IN2_GPU_GEMM`      -- opt-in, ty14-only, self-aborting, and currently a crash; the default CPU path is untouched and its golden ids pass

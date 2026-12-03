@@ -1835,6 +1835,10 @@ static int in2_gpu_gemm_try(int ty, const void *w, int64_t rb, int n_in, int n_o
     const char *e = getenv("IN2_GPU_GEMM");
     const int min = e ? atoi(e) : 0;
     if (min <= 0 || nt < min || ty <= 0) return 0;
+    if (!w || n_in <= 0 || n_out <= 0 || rb <= 0) return 0;
+    /* Default to ty14: that is the one type whose dequantiser is proven against the oracle (gguf_reader.c:1004). Other types
+     * come back when their own parity exists, rather than being switched on with the whole engine as the test. */
+    if (ty != 14 && !getenv("IN2_GPU_ALLTY")) return 0;
     static int (*fn)(const float *, int, int, const float *, int, float *);
     static int tried;
     if (!tried) {
@@ -1859,6 +1863,9 @@ static int in2_gpu_gemm_try(int ty, const void *w, int64_t rb, int n_in, int n_o
                     nt, n_out, n_in, qdt * 1e3, qdt > 0 ? (double) nt * n_in * n_out / 1e9 / qdt : 0.0); }
         return 1;
     }
+    { static int tsaid; if (tsaid++ < 6)
+        fprintf(stderr, "[GEMMTRY] ty=%d nt=%d n_out=%d n_in=%d rb=%lld w=%p sizeofWf=%.1f MB\n", ty, nt, n_out, n_in,
+                (long long) rb, (const void *) w, (double) n_out * (double) n_in * 4 / 1e6); }
     float *Wf = (float *) malloc(sizeof(float) * (size_t) n_out * (size_t) n_in);
     if (!Wf) return 0;
     for (int o = 0; o < n_out; ++o)
