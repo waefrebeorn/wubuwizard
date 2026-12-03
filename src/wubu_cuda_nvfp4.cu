@@ -47,11 +47,11 @@ __device__ __forceinline__ float nvfp4_val(unsigned c)
     return (c & 8u) ? -m : m;
 }
 
-__device__ __forceinline__ float nvfp4_row_dot(const unsigned char *row, int nb, const float *x, int n)
+__device__ __forceinline__ float nvfp4_row_dot_s(const unsigned char *row, int nb, const float *x, int n, int bstride)
 {
     float acc = 0.0f;
     for (int b = 0; b < nb; ++b) {
-        const unsigned char *blk = row + (size_t) b * NVFP4_BLK;
+        const unsigned char *blk = row + (size_t) b * (size_t) bstride;
         const int base = b * NVFP4_NE;
         #pragma unroll
         for (int s = 0; s < 4; ++s) {
@@ -85,7 +85,7 @@ __global__ void __launch_bounds__(256, 8) nvfp4_gemv_kernel(const unsigned char 
      * dropped from 8.9e-05 to 4.2e-04 and max|d| doubled, which is exactly what a partly loaded LUT looks like. */
     const int r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= n_rows) return;
-    y[r] = nvfp4_row_dot(W + (size_t) r * (size_t) nb * NVFP4_BLK, nb, x, n_in);
+    y[r] = nvfp4_row_dot_s(W + (size_t) r * (size_t) nb * NVFP4_BLK, nb, x, n_in, NVFP4_BLK);
 }
 
 /* Resolve the slab through the arena: resident if present, uploaded once otherwise. Never silently computes from zeros --
@@ -121,4 +121,30 @@ extern "C" int wubu_cuda_resident_nvfp4_matvec(long long ident, const void *h_w,
     cudaFree(dx);
     cudaFree(dy);
     return 0;
+}
+
+/* Lane entry, shaped exactly like q2_gemv_kernel so wubu_cuda_lane_submit can dispatch it: warp per row, the resident slot's
+ * row stride and block stride applied here rather than assumed. Belongs in this TU because NVFP4 is this file's format; the
+ * lane dispatcher only routes to it. */
+__global__ void __launch_bounds__(256, 8) nvfp4_lane_kernel(const unsigned char *__restrict__ W, const float *__restrict__ x,
+                                                            float *__restrict__ y, int nb_k, int N, int stride, int bstride)
+{
+    const int warp = threadIdx.x >> 5;
+    const int row = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (row >= N) return;
+    const int lane = threadIdx.x & 31;
+    float v = nvfp4_row_dot_s(W + (size_t) row * (size_t) stride, nb_k, x, nb_k * 64, bstride);
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
+    if (lane == 0) y[row] = v;
+}
+
+extern "C" int wubu_cuda_nvfp4_lane_launch(const void *W, float *dx, float *dy, int nb_k, int n_out, int stride,
+                                           int bstride, cudaStream_t s)
+{
+    if (!W || !dx || !dy || nb_k <= 0 || n_out <= 0) return -2;
+    const int warps = 8;
+    nvfp4_lane_kernel<<<(n_out + warps - 1) / warps, warps * 32, 0, s>>>((const unsigned char *) W, dx, dy, nb_k, n_out,
+                                                                      stride, bstride);
+    return (cudaGetLastError() == cudaSuccess) ? 0 : -9;
 }

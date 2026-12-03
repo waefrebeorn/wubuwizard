@@ -1927,7 +1927,10 @@ static int df_ready(int k, size_t K, int n_out)
     return 0;
 }
 
-/* ty: 8 Q8_0, 14 Q6_K, 16 IQ2_XXS, 22 IQ2_S, 23 IQ4_XS, 42 Q2_0. */
+/* ty: 8 Q8_0, 12 Q4_K, 13 Q5_K, 14 Q6_K, 16 IQ2_XXS, 22 IQ2_S, 23 IQ4_XS, 40 NVFP4, 42 Q2_0.
+ * NVFP4 lives in wubu_cuda_nvfp4.cu -- this switch only routes to it, because the format has one owner. */
+extern "C" int wubu_cuda_nvfp4_lane_launch(const void *W, float *dx, float *dy, int nb_k, int n_out, int stride,
+                                           int bstride, cudaStream_t s);
 static void df_launch(int ty, const unsigned char *W, float *dx, float *dy, int nb_k, int n_out,
                       int stride, int bstride, cudaStream_t s)
 {
@@ -1942,6 +1945,7 @@ static void df_launch(int ty, const unsigned char *W, float *dx, float *dy, int 
         case 22: iq2s_gemv_kernel<<<grid, warps * 32, 0, s>>>(W, dx, dy, nb_k, n_out, stride, bstride); break;
         case 23: iq4_gemv_kernel <<<grid, warps * 32, 0, s>>>(W, dx, dy, nb_k, n_out, stride, bstride); break;
         case 42: q2_gemv_kernel  <<<grid, warps * 32, 0, s>>>(W, dx, dy, nb_k, n_out, stride, bstride); break;
+        case 40: wubu_cuda_nvfp4_lane_launch(W, dx, dy, nb_k, n_out, stride, bstride, s); break;
         default: break;
     }
 }
@@ -1961,6 +1965,7 @@ extern "C" int wubu_cuda_lane_submit(int ty, long long ident, const void *w, uns
         case 16: nb_k = K / QK_K; blk_bytes = IQ2_XXS_BLOCK_SIZE; break;
         case 22: nb_k = K / QK_K; blk_bytes = IQ2S_BLOCK_SIZE; break;
         case 23: nb_k = K / QK_K; blk_bytes = IQ4_XS_BLOCK_SIZE; break;
+        case 40: nb_k = K / 64;  blk_bytes = 36;                break;   /* NVFP4: 36 bytes per 64 */
         case 42: nb_k = K / 64;  blk_bytes = Q2_BLOCK_SIZE;    break;
         default: return -3;
     }

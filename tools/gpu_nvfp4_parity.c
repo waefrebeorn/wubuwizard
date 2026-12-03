@@ -142,6 +142,33 @@ int main(int argc, char **argv)
     printf("vs double ref (true value):  rel=%.3e  max|d|=%.6f  non-finite=%d  -> %s\n", maxr, maxd, bad,
            (maxr < 1e-3 && bad == 0) ? "PARITY OK (float32 accumulation)" : "PARITY FAIL");
 
+    /* Same tensor through the QUEUED LANE (wubu_cuda_lane_submit, ty 40) -- the path the engine will actually use, and the
+     * one that was exported but bound by nothing until now. Judged against the double reference, not against the other
+     * kernel, so the two paths cannot agree on a shared mistake. */
+    typedef int (*sub_t)(int, long long, const void *, unsigned long long, const float *, int, float *, int);
+    typedef int (*join_t)(void);
+    sub_t submit = (sub_t) dlsym(h, "wubu_cuda_lane_submit");
+    join_t join = (join_t) dlsym(h, "wubu_cuda_lane_join");
+    if (submit && join) {
+        float *yl = calloc((size_t) NR, sizeof(float));
+        int rc2 = submit(40, off, W, (unsigned long long) (row_bytes * (size_t) NR), x, K, yl, NR);
+        join();
+        if (rc2) { printf("lane submit (ty40) refused rc=%d\n", rc2); }
+        else {
+            double lm = 0.0;
+            int lbad = 0;
+            for (int i = 0; i < NR; ++i) {
+                const double d = fabs((double) yl[i] - (double) yr[i]);
+                if (d > lm) lm = d;
+                if (!isfinite(yl[i])) ++lbad;
+            }
+            printf("lane submit ty40          max|d| vs double ref=%.6f  non-finite=%d  -> %s\n", lm, lbad,
+                   (lm < 0.02 && lbad == 0) ? "LANE OK" : "LANE WRONG");
+        }
+    } else {
+        printf("lane submit               not exported\n");
+    }
+
     const int reps = 50;
     mv(off, W, x, yg, K, NR);
     const double t0 = now();

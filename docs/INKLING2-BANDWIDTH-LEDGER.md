@@ -3021,3 +3021,27 @@ all of it. And one uniform NV4 kernel at 33.8 G weights/s is *slower* than the t
 (Q2_0 56.4, IQ1_S 121.9, queued layer 120.8). So NV4 is the right format where the weights already are NV4 (ty40, 1.34 GB,
 the slowest CPU fallback at 1.74 G weights/s) and the wrong universal target: it would cost storage the card does not have and
 throughput the engine cannot spare.
+
+### The card's fastest ability is FP4 tensor cores, and this box has the toolkit for it (2026-12-02)
+
+The GPU library has been built with **CUDA 12.0 for `compute_80` PTX and JIT'd onto sm_120 at first launch** this whole time.
+That is why every arch-specific path has been unavailable. The box also has **CUDA 13.5 (nvcc V13.5.37) and cuBLAS 13.10** at
+`/usr/local/cuda-13.5`, and CUDA 13.5 compiles `-arch=sm_120` natively with `cuda_fp4.h` -- verified:
+
+    /usr/local/cuda-13.5/bin/nvcc -arch=sm_120 /tmp/fp4probe.cu   ->  compiles, sizeof(__nv_fp4_e2m1) == 1
+
+So Blackwell's native FP4 tensor cores are reachable on this machine, and **ty40's weights are already NVFP4** -- the exact
+format the hardware wants, no conversion. That is the "pack into the card's fastest ability" path: hand cuBLASLt the NVFP4
+weights and the per-16 UE4M3 block scales that are already in the file.
+
+**State of it:** the whole `src/*.cu` set builds clean against 13.5 for `-arch=sm_120` (`build=0`, no errors), but every kernel
+then fails to launch -- `rc=-9` from the entries, unchanged with `/usr/local/cuda-13.5/lib64` on `LD_LIBRARY_PATH`, and the
+runtime never says why because these entries return a bare code. Reverted to the 12.0/`compute_80` build (gate green, Q2_0
+parity 1.402e-07, 56.7 G weights/s) so the tree stays working.
+
+The next step is therefore a **diagnostic harness, not more kernels**: call `cudaGetErrorString`, `cudaDeviceGetAttribute`
+(`cudaDevAttrComputeCapabilityMajor/Minor`) and `cudaFuncGetAttributes` on the failing launch, so the difference between
+"toolkit cannot target sm_120", "driver refused the cubin" and "linkage against the 12.0 runtime" is a printed fact instead of a
+guess. Also outstanding: `wubu_cuda_lane_submit(ty=40)` returns wrong numbers (max|d| 3.8e5 against the reference) -- the lane's
+`stride`/`bstride` convention does not match the packed NVFP4 rows, and the resident entry (0.050 ms, 52.8 G weights/s) is
+correct, so the defect is in the routing, not the format.
