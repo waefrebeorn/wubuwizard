@@ -6471,3 +6471,20 @@ loop -- which is what the probe measures and what the 3.6x needs.
 
 Recorded as a negative result rather than a quiet revert: the structure was right, the arithmetic width was not, and the probe caught it in 14 seconds
 instead of after a forward-pass refactor.
+
+#### Found the real owner of the batch, and a signature that lied (2026-12-03)
+
+Two code facts, both from reading rather than guessing:
+
+1. **`q8_0_vec_dot` advertises `nrc` and discards it** -- the body opens with `(void)bs; (void)bx; (void)by; (void)nrc;`. Every caller that passes more
+   than one row silently gets one row's work. That is a defect in the ggml-compat batch interface itself, and it is one of the reasons batching measures
+   1.04x here. Added `q8_0_vec_dot_nrc` beside it: weight block decoded once per block, dotted against all `nrc` activation rows before advancing, honouring
+   `bx`/`by` as row strides so a GEMM shape needs no per-row calls. The old function is untouched (its other callers keep their semantics).
+2. **`wubu_iq_rows(ty, w, rb, n_in, ap[], nt, op[], 0, n_out)` is the real owner of the batch** -- `in2_rows_q8_nt` quantises all `nt` rows, then hands
+   `nt` activation pointers and `nt` output pointers to one call. So the token dimension already reaches the bottom of the stack as a *set of rows*; the
+   probe's 1.04x says that function then loops the rows outside the weight read. That is the function to fix, not the layer above it.
+
+Corrected order of work: (1) rewrite `wubu_iq_rows` block-outer / rows-inner so the weight block is decoded once per block for all `nt` rows, reusing the
+SIMD sequence now in `q8_0_vec_dot_nrc`; (2) re-run `tools/moe_grouped_probe` until it shows the real speedup at exact parity; (3) only then the
+gather/sort/scatter in the MoE layer; (4) then engine timing. Each step has a gate that costs seconds, which is the only reason the 1.04x was caught before
+any of it was built on.

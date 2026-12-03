@@ -1225,3 +1225,58 @@ void ggml_vec_dot_q6_K_q8_K_sse(int n, float * GGML_RESTRICT s, size_t bs,
     *s = sumf;
 }
 #endif // __SSE4_1__
+
+
+/* ---------------------------------------------------------------------------------------------------------
+ * q8_0_vec_dot_nrc -- the rows-per-call variant this file's signature has always advertised.
+ *
+ * q8_0_vec_dot above takes `nrc` and then does `(void)nrc`, so every caller that passes more than one row
+ * silently gets one row's worth of work. That is a defect in a function whose whole existence is the ggml
+ * batch interface, and it is why token batching measures 1.04x in this tree (tools/moe_grouped_probe).
+ *
+ * Here the loops are the right way round for batching: the weight block is decoded ONCE per block, then
+ * dotted against every one of the `nrc` activation rows before advancing. Weight traffic becomes per-call
+ * instead of per-row. Strides: `bx` is the weight row stride, `by` the activation row stride, both in bytes;
+ * passing bx = rb and by = row bytes with vx/vy at row 0 gives the GEMM shape the expert path needs.
+ * --------------------------------------------------------------------------------------------------------- */
+void q8_0_vec_dot_nrc(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc) {
+    (void)bs;
+    if (!s || !vx || !vy || nrc <= 0) return;
+    const int qn = (int) gguf_block_elems(GGML_TYPE_Q8_0);
+    const int qb = (int) gguf_block_bytes(GGML_TYPE_Q8_0);
+    const int nb = n / qn;
+    const uint8_t *w = (const uint8_t *)vx;
+    const uint8_t *x = (const uint8_t *)vy;
+    if (!bx) bx = (size_t) nb * (size_t) qb;
+    if (!by) by = (size_t) nb * (size_t) qb;
+    for (int r = 0; r < nrc; ++r) s[r] = 0.0f;
+    for (int i = 0; i < nb; ++i) {
+        const uint8_t *wb = w + (size_t) i * (size_t) qb;              /* decoded once, used nrc times */
+        const float d0 = fp16_to_fp32(*(const uint16_t *) wb);
+#ifdef __AVX2__
+        const __m256i wi = _mm256_loadu_si256((const __m256i *) (wb + 2));
+        for (int r = 0; r < nrc; ++r) {
+            const uint8_t *xb = x + (size_t) r * by + (size_t) i * (size_t) qb;
+            const float d1 = fp16_to_fp32(*(const uint16_t *) xb);
+            const __m256i xi = _mm256_loadu_si256((const __m256i *) (xb + 2));
+            __m256i p = _mm256_maddubs_epi16(_mm256_sign_epi8(wi, wi), _mm256_sign_epi8(xi, wi));
+            __m256i q32 = _mm256_madd_epi16(p, _mm256_set1_epi16(1));
+            __m128i lo = _mm256_castsi256_si128(q32), hi = _mm256_extracti128_si256(q32, 1);
+            __m128i a = _mm_add_epi32(lo, hi);
+            a = _mm_hadd_epi32(a, a);
+            a = _mm_hadd_epi32(a, a);
+            s[r] += d0 * d1 * (float) _mm_cvtsi128_si32(a);
+        }
+#else
+        for (int r = 0; r < nrc; ++r) {
+            const uint8_t *xb = x + (size_t) r * by + (size_t) i * (size_t) qb;
+            const float d1 = fp16_to_fp32(*(const uint16_t *) xb);
+            const int8_t *wq = (const int8_t *) (wb + 2);
+            const int8_t *xq = (const int8_t *) (xb + 2);
+            int acc = 0;
+            for (int k = 0; k < qn; ++k) acc += (int) wq[k] * (int) xq[k];
+            s[r] += d0 * d1 * (float) acc;
+        }
+#endif
+    }
+}
