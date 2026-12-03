@@ -679,12 +679,18 @@ static int in2_moe_gpu_gate_up(gguf_ctx *ctx, wubu_in2_tensor_t *t, int64_t elem
  * the group entry was written for: stage x once, launch every expert's GEMV back to back on one stream, sync once. The
  * per-expert entry measured 27 % SLOWER here (1.545 -> 1.959 s at 8 tokens) because it pays a lane lock and a sync per expert,
  * so the group call is not an optimisation of that path -- it is the only shape that can win. */
+static void *in2_cuda_mod(void);
 static int in2_moe_gpu_group(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *idx, int got, const float *x, float *G,
                              int d, int n_out, int ty)
 {
-    extern int wubu_cuda_resident_iq2_group(int, const long long *, const void *const *, const unsigned long long *,
-                                            const float *, int, float *const *, int) __attribute__((weak));
-    if (!wubu_cuda_resident_iq2_group || ty != 16 || got <= 0 || got > 8 || n_out <= 0) return 0;
+    /* The library is dlopen'd (see in2_cuda_mod), never linked, so a weak extern reference is ALWAYS NULL here and the old check
+     * `if (!wubu_cuda_resident_iq2_group ...) return 0;` silently disabled this whole path -- the same dead-switch failure that made
+     * the card report card=0 cpu=0. Resolve through the module handle instead. */
+    typedef int (*grp_fn)(int, const long long *, const void *const *, const unsigned long long *,
+                          const float *, int, float *const *, int);
+    static grp_fn grp;
+    if (!grp) { void *m = in2_cuda_mod(); grp = m ? (grp_fn) dlsym(m, "wubu_cuda_resident_iq2_group") : 0; }
+    if (!grp || ty != 16 || got <= 0 || got > 8 || n_out <= 0) return 0;
     if (!getenv("IN2_MOE_GROUP")) return 0;
     const int64_t rb = gguf_raw_size(ty, d);
     const unsigned char *base = wubu_inkling2_map_ptr(ctx, t);
@@ -751,7 +757,7 @@ static int in2_moe_gpu_group(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *idx
         ? wubu_cuda_resident_iq2_group_q8k_fused(got, ids, ws, wbs, qb8, d, ys, n_out)
         : (qb8
            ? wubu_cuda_resident_iq2_group_q8k(got, ids, ws, wbs, qb8, d, ys, n_out)
-           : wubu_cuda_resident_iq2_group(got, ids, ws, wbs, xq ? xq : x, d, ys, n_out));
+           : grp(got, ids, ws, wbs, xq ? xq : x, d, ys, n_out));
     free(qb8);
     free(xq);
     /* Per-call cost, printed as first/max/recent so a residency hit is visibly different from a per-call upload. A first call

@@ -5048,3 +5048,34 @@ Order from here:
    chunk length and the existing lane-1 call shape applies.
 2. Then -- and only then -- `IN2_MOE_GPU=1` has something to switch on, and its parity check against the CPU answer has to pass on real
    weights before a single timing is quoted.
+
+#### THE DEAD SWITCH WAS A WEAK SYMBOL: the MoE card path could never have run (2026-12-03)
+
+`in2_moe_gpu_group` opened with
+
+    extern int wubu_cuda_resident_iq2_group(...) __attribute__((weak));
+    if (!wubu_cuda_resident_iq2_group || ty != 16 ...) return 0;
+
+`inkling_gen` **does not link libwubu_cuda.so** (`ldd inkling_gen | grep cuda` = 0 matches; `nm inkling_gen` shows the symbols as `w`,
+undefined weak). A weak undefined symbol is address 0, so that check was `if (!0) return 0;` -- the path returned before reading a weight
+byte, for its entire life. This is the mechanic behind the source's own note that "the card reported card=0 cpu=0 for a month".
+
+Fixed by resolving through the module handle the rest of the file already uses: `grp = dlsym(in2_cuda_mod(), "wubu_cuda_resident_iq2_group")`.
+The path now actually executes -- `GRPTYPE ty=16 d=2304 n_out=2304 rb=594 got=8` is the first real trace it has ever produced, and rb matches
+the 66-byte/block expectation exactly.
+
+**And it is not usable yet, measured twice:**
+
+    parity : GRPPARITY max|d| = 1.682e+03  rel = 2.009e-02   (refmax 8.4e+04)
+    timing : mlp_moe 2.233 s  vs  1.613 s CPU baseline   (64-token prefill, sum 3.467 s vs 2.827 s)
+
+So the card MoE kernel is 38 % **slower** than the CPU at this shape and 2 % off numerically, where greedy decoding needs ~1e-3. Both numbers
+are recorded, the path stays behind `IN2_MOE_GROUP`, and neither a speed nor a parity claim is attached to it.
+
+The lesson worth keeping: **a switch that cannot reach its code must be proven reachable before it is believed.** Weak externs against an
+unlinked library are indistinguishable from `off`, and every phase counter reports them as an honest zero. The GEMM path never had this bug
+because it used `dlopen`; the MoE path did, and it cost a month of "card=0 cpu=0" plus every GPU hypothesis built on top of it.
+
+Next: with the switch real, the remaining question is whether `wubu_cuda_resident_iq2_group` can be made both correct (2 % -> 1e-3) and
+faster at got=8 -- or whether lane 3 needs the `nb`-token batch (lane 1's shape) instead of the got-expert group. That is a kernel question
+now, not a plumbing one.
