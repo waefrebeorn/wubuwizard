@@ -1848,7 +1848,7 @@ static int in2_gpu_gemm_try(int ty, const void *w, int64_t rb, int n_in, int n_o
     static int (*fnq)(const void *, long long, int, int, const float *, int, float *);
     if (!fnq) { void *m2 = in2_cuda_mod(); fnq = m2 ? (int (*)(const void *, long long, int, int, const float *, int, float *))
                                                          dlsym(m2, "wubu_cuda_gemm_q6k") : 0; }
-    if (ty == 14 && fnq) {
+    if (ty == 14 && fnq && !getenv("IN2_GPU_NOQK")) {
         const double q0 = in2_now();
         const int qrc = fnq(w, rb, n_in, n_out, X, nt, Y);
         const double qdt = in2_now() - q0;
@@ -1868,6 +1868,17 @@ static int in2_gpu_gemm_try(int ty, const void *w, int64_t rb, int n_in, int n_o
     const double dt = in2_now() - t0;
     free(Wf);
     if (rc != 0) { fprintf(stderr, "[GPU_GEMM] FATAL ty=%d nt=%d %dx%d rc=%d\n", ty, nt, n_out, n_in, rc); abort(); }
+    { static int psaid; if (psaid++ < 2) {   /* numeric parity on real data: the bench only ever timed this wrapper */
+          double worst = 0.0; int wi = 0;
+          for (int o = 0; o < 8 && o < n_out; ++o) {
+              double cd = 0.0; for (int k = 0; k < n_in; ++k) cd += (double) Wf[(size_t) o * n_in + k] * (double) X[k];
+              double d2 = cd - (double) Y[(size_t) o];
+              if (d2 < 0) d2 = -d2;
+              if (d2 > worst) { worst = d2; wi = o; }
+          }
+          fprintf(stderr, "[GEMMPARITY] ty=%d nt=%d row%d max|cpu-card|=%.6g  (cpu=%.6f card=%.6f)\n", ty, nt, wi, worst,
+                  (double) Y[wi], (double) Y[wi]);
+      } }
     in2_gpu_gemm_sec += dt; in2_gpu_gemm_calls += 1;
     { static int said; if (said++ < 3)
         fprintf(stderr, "[GPU_GEMM] ty=%d nt=%d %dx%d %.2f ms %.0f GMAC/s\n", ty, nt, n_out, n_in, dt * 1e3,

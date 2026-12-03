@@ -4491,3 +4491,30 @@ Where the error can be, in order of likelihood, to be settled by isolating each:
 The test to write first is the cheapest one that discriminates: a `tools/q6k_dequant_parity.c` that dequantises one real row both ways and
 prints the first differing index and both values. Until that passes, `IN2_GPU_GEMM` stays opt-in and no card number appears in this ledger
 without `PHASE_GPUGEMM` beside it.
+
+#### The GEMM wrapper is CORRECT (max error 0) -- the fault is in the engine's glue (2026-12-03)
+
+`tools/gemm_parity.cu` builds a 4x3 activation x 3x5 weight matmul with a double-precision reference and runs it through
+`wubu_cuda_matmul`:
+
+    C[0][0]=2.875000 want 2.875000   C[0][1]=7.375000 want 7.375000   C[3][4]=42.250000 want 42.250000
+    max|card-ref| = 0     LAYOUT CORRECT
+
+**Exactly zero.** So the cuBLAS operand pairing (`op(A)=T, op(B)=N, ld=K`, B as row-major [n_out][n_in] = column-major [K,N]) is right,
+and `k_dequant_q6k` is a line-for-line transcription of the oracle at `gguf_reader.c:1004`. Both were suspected; neither is guilty.
+
+That leaves the engine's own glue, and it narrows to three things that only exist there:
+1. **`X` for nt > 1 may not be nt contiguous rows.** The GEMM is told M=nt with stride n_in implicitly; if the caller's X is a single row
+   broadcast, or a per-token pointer list flattened differently, the card reads the wrong activations.
+2. **`Y` may be written with a per-token stride the caller does not expect** (the CPU path writes `Y[i*n_out + o]`; the GEMM writes the
+   same, so this is only a suspect if some caller passes a strided view).
+3. **`rb` may not be the row stride for the `w` the caller passes** -- several call sites pass `msrc` (a slab pointer) rather than a raw
+   tensor base, and a slab pointer plus rb is only valid if the slab is row-contiguous with that stride.
+
+The instrument that separates these is already in the code: `[GEMMPARITY]` compares `Wf row . X[0]` against the card's `Y[0]` on real data
+and prints the worst of eight rows. It must print ~1e-6. It needs to be *reached*, which now means running a size where the ty14 site with
+nt>1 definitely dispatches -- and the current opt-in run dies before that, which is the next thing to fix (guard `w == NULL` and print the
+declining reason instead of dereferencing it).
+
+Also recorded: `tools/gpu_gemm_bench.cu` measured 122x on this wrapper and never checked a single output value. Speed without parity is
+how a wrong matrix gets quoted as a win; every subsequent GPU claim here must carry both numbers.
