@@ -5816,3 +5816,30 @@ Two changes follow, in order of value:
    64 tokens -- which is what `Q2_MULTI_MAX 512` now permits. `DNCNT calls` must read 48 for a 64-token prefill instead of 3072.
 
 Maya's `inv[]` is the piece this engine lacks: the per-token `idx[k]` is exactly that inverse map, so the combine kernel can take it directly.
+
+#### Native sm_120 SASS builds and runs; the DEFAULT build path produces a library that loads and then segfaults (2026-12-03)
+
+Two build facts, both measured today, and the second is dangerous:
+
+1. **Native sm_120 works.** The builder's comment says nvcc 12.0 predates sm_120, so only PTX JIT was believed possible. With the toolkit this
+   box actually has:
+
+       CUDA_HOME=/usr/local/cuda-13.5 NVCC=/usr/local/cuda-13.5/bin/nvcc CUDA_ARCH=sm_120 bash tools/build_cuda_linux.sh
+       [cuda] built lib/libwubu_cuda.so (1133712 bytes)
+       [cuda] exported wubu_cuda_* symbols: 114
+
+   `tools/q2_multi_scan` afterwards: `Q2PARITY badrows=0`, and the engine's card lane returns the golden `IDS`. So the addressable-SASS question from
+   the llm.asm harvest has a concrete answer on this box: the ISA is reachable today, not only through PTX.
+
+2. **The default invocation is broken in a way that looks like a kernel bug.** `bash tools/build_cuda_linux.sh` with no environment picks
+   `CUDA_HOME=/usr/local/cuda` and the default arch; the resulting library links `libcudart.so.13` but resolves against an older runtime, so it
+   loads and then *crashes the engine with SIGSEGV (exit 139)* on the card path while the CPU lane keeps working perfectly. My first reading of that
+   signature was "the Q2_MULTI_MAX change broke the down kernel" -- it had not; `dlopen` was reporting
+   `undefined symbol: cudaGetDeviceProperties_v2` and a NULL entry was being called through an unchecked weak pointer.
+
+   Two lessons worth keeping: a rebuilt artifact is a *variable*, so re-verify a known-good lane immediately after any rebuild before attributing a
+   new failure to the change just made; and a build script that needs three environment variables to be correct should refuse to run without them
+   rather than emit a library that fails at first launch.
+
+With the correct build and `Q2_MULTI_MAX 512`: both lanes return the identical golden IDS, and `DNCNT` still reads 192 calls for 4 tokens
+(48 per token) because the token dimension is not batched yet -- the API is now wide enough, the gather is the remaining work.
