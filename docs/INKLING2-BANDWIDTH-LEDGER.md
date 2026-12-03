@@ -7244,3 +7244,28 @@ worthless without residency, because it presumes the experts are already in VRAM
 **What is next, in order:** (1) decode once per four rows instead of per row -- the decode is ~3 ops per weight and the
 multiply is one, so sharing it across rows is where the remaining 5x is; (2) residency, which on an 8191 MiB card against
 a 6.5 GB expert set is a budget problem of its own, not a kernel problem.
+
+#### The expert byte figure was wrong twice over, and the measured map matters more than the kernel (2026-12-03)
+
+Two claims in the entry above are corrected here, both by instruments rather than by arithmetic.
+
+**"1.26 GB of experts per token" was never measured.** It came from multiplying a block count by 66 bytes. The engine's
+own accounting (`IN2_ELEMS=1`, 4 tokens) says the experts are **2.52 G elements and 686 calls per token**, and the model's
+GGUF header says those weights live in four different 2-bit formats:
+
+    ty 16 IQ2_XXS  1.226 GB      ty 17 IQ2_XS  1.178 GB
+    ty 22 IQ2_S    1.088 GB      ty 19 IQ1_S   0.796 GB      (+ ty 40 for part of the expert work)
+
+so a token reads about **0.66 GB** of expert bytes, not 1.26. The card's opportunity is correspondingly smaller in bytes
+and correspondingly larger in ratio: the CPU spends 63 ms on those 686 calls, i.e. 10.5 GB/s effective, against a
+161 GB/s no-decode floor and 66.7 GB/s with the IQ2_XXS decode in place.
+
+**"The decode is not the bottleneck, the loads are" was wrong.** That conclusion came from a "floor" variant that still
+executed the decode (the probe inserted its short-circuit before the loop instead of replacing it). A real no-decode
+variant -- read the same four `uvec4` per block, touch them, return -- measures **160.96 GB/s / 0.967 ms** for 157 MB
+against 66.71 GB/s for the full kernel. The decode costs 2.4x, and it is arithmetic, not memory.
+
+**Shape of the remaining work, in the order the numbers demand:** IQ2_XXS is 25 % of the expert elements per token. Its
+sibling formats share the codebook structure (grid + sign codes + per-32 scale) and together are 59 %, so the kernel
+generalises to ty 17 and ty 22 before anything else is attempted. Residency is no longer doubtful: 4.29 GB of experts
+plus 0.49 GB of head fits an 8191 MiB card, and the one-time upload at the lane's measured 13 GB/s is ~0.3 s.
