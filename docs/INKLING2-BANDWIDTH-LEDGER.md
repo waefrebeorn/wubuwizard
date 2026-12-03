@@ -6190,3 +6190,19 @@ So 1M is not a bigger allocation, it is a **tiering problem for eight layers**: 
 with anything else running. The three viable routes, in the order they should be tried: (1) q8 KV for those layers, which is 31 GB and needs an
 accuracy gate the sliding layers already have; (2) tier them -- hot window in RAM, cold history on NVMe, paged by the same slot logic the experts use;
 (3) approximate them -- window + attention sinks -- which changes results and needs a quality gate before it can be a default.
+
+#### Varied prompt: +29.6 % (9.22 -> 11.95), and the dead-switch control that proves the flag matters (2026-12-03)
+
+Two runs from the same session, both worth keeping:
+
+    varied prompt, baseline            9.22 tok/s
+    varied prompt, K=4, 100 % accepted 10.14
+    varied prompt, K=12, 100 % accepted 11.95      -> **+29.6 %**
+
+and the control, which I ran first by accident: `IN2_LOOKUP_K` set WITHOUT `IN2_LOOKUP=1`:
+
+    K=2  10.34    K=4  10.34    K=8  10.43
+
+Three gear settings, identical throughput, because the whole speculative branch is gated on `IN2_LOOKUP` and the gear env is inert without it. That is
+the ninth dead-switch shape this file has recorded, caught this time as a *control* rather than as a wasted experiment -- the guard works, it just needs
+both variables, and a measurement that varies only one of them measures nothing.
