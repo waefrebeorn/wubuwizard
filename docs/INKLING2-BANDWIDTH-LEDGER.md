@@ -8712,3 +8712,32 @@ Step 2, next: a lane entry that stages n_pos activation vectors contiguously (qu
 scale offsets, so this is a loop, not new arithmetic), fills expo[] with (pos << 24) | (expert * n_out), dispatches once
 for n_pos * TOPK entries, and collects per-entry rows -- which lays position p's outputs at entries [p*TOPK, (p+1)*TOPK).
 That turns 24 layers x 3 positions = 72 round trips into 24 layers x 1 = 24.
+
+#### CORRECTION: the ~630 us is DEVICE EXECUTION, not round-trip overhead -- the kernel is the target
+
+IN2_VK_STATS on the shipped Vulkan lane, 12 tokens, 672 calls (per call):
+
+    dispatch 337.2 us   <- includes the fence wait, see below
+    wait     331.0 us   <- device execution + queue latency
+    quant      3.7 us | rec 12.1 us | copy 9.0 us
+    ready   2158 us/call  <- amortisation artefact: ONE device init (~1.4 s) divided by 672 calls
+
+`dispatch` is charged from before vkQueueSubmit until after the wait, so the submit itself is ~337 - 331 = **~6 us**,
+not 630. The earlier entry that attributed ~630 us per visit to a submit+fence round trip was wrong: that figure was the
+cost of the OPERATION (a down-projection call's device time), and it is why the same experiment showed identical card
+device time on both arms -- the card was doing the work either way.
+
+Consequence: collapsing dispatches (the union work, 72 -> 24 calls per decode forward) saves 48 x ~6 us = **0.3 ms/token**,
+not 15. The shader work done for it stands (it is verified and costs nothing at n_pos = 1), but it is no longer the lever.
+
+The real number: 10.95 MB of IQ2_XXS weights per visit in 331 us = **33 GB/s on a card that copies at ~256 GB/s**. The
+kernel reads every weight byte exactly once (rows within a workgroup belong to different rows of the same expert, so there
+is no redundant read to remove) -- which means it is not bandwidth bound at all: it is ALU bound in the dequant, at
+~257 GFLOP/s equivalent. That is where Vulkan speed has to come from: fewer instructions per weight, not fewer launches.
+
+Routes, in order of expected value:
+ 1. dp4a in the inner dot. The hardware has it (integerDotProduct4x8BitPackedSignedAccelerated = true) and the algebraic
+    fold is already written down ((wv^m)-m in {wv, wv-256} => dot(wv,a) - 256*dot(bits,a), two unsigned packed dots).
+    glslang 15.1.0 cannot emit OpSDot, so this needs the spirv-as route or a source-built glslang -- both already scoped.
+ 2. Fewer ALU ops per 256-weight block in the existing integer path.
+ 3. Only then launches/positions: worth 0.3 ms/token as measured above.

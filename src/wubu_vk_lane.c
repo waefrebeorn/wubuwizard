@@ -22,6 +22,8 @@
 #define VK_LANE_CACHE     512            /* distinct tensors held resident */
 #define VK_LANE_ROWS_WG   8              /* must match ROWS_PER_WG in q8_gemm.comp and in every iq *_group.comp */
 #define VK_LANE_MAX_EXPS  8              /* experts visited per layer-visit */
+#define VK_LANE_MAX_POS   4              /* positions (tokens) one union launch may serve */
+#define VK_LANE_MAX_ENTRIES (VK_LANE_MAX_EXPS * VK_LANE_MAX_POS)   /* expert entries in a union launch */
 /* Payload words and source bytes per 256-weight block, indexed by the format's slot. The card reads the block as it
  * sits in the file: no dequantise, no re-quantise, so the bytes moved are the bytes the file has. */
 /* The fifth slot is Q2_0: 18-byte blocks of 64 weights, so its block COUNT per row is K/64, not K/256, and it is the
@@ -101,7 +103,7 @@ static struct {
     VkBuffer xq, xqm, dxq, dxqm; float *xq_map;
     long q_calls; double q_fill;
     VkDescriptorPool dpg;
-    VkBuffer expo; VkDeviceMemory expom; uint32_t *expo_map;
+    VkBuffer expo; VkDeviceMemory expom, expond; uint32_t *expo_map;
     long iq_dispatches, iq_uploads; double iq_upload_s, iq_dispatch_s;
     VkBuffer act, acts, out;
     VkDeviceMemory actm, actsm, outm;
@@ -677,8 +679,11 @@ int wubu_vk_iq_group(int64_t id, const void *rows, int ty, int n_rows_total, int
     return rc;
 }
 
-int wubu_vk_iq_group_begin(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
-                           const int *idx, int n_exps, int n_out, const float *x) {
+/* One implementation, two entry points: the plain visit passes epos = NULL, n_pos = 1 and packs position 0, which is
+ * the pre-union behaviour exactly. A union launch passes one entry per (position, expert) and packs the position into the
+ * top 8 bits of expo, so the shader can index a different activation per entry without a seventh binding. */
+static int iq_begin_impl(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
+                         const int *idx, const int *epos, int n_entries, int n_pos, int n_out, const float *x) {
     float *y = NULL; (void) y;
     const double tr0 = vk_now();
     if (!wubu_vk_ready()) return 0;
@@ -687,15 +692,16 @@ int wubu_vk_iq_group_begin(int64_t id, const void *rows, int ty, int n_rows_tota
     if (!getenv("IN2_VK_EXPS")) return 0;
     g_iq_getenv += vk_now() - tg0;
     const int slot = iq_slot(ty);
-    if (slot < 0 || n_exps <= 0 || n_exps > VK_LANE_MAX_EXPS) return 0;
+    if (slot < 0 || n_entries <= 0 || n_entries > VK_LANE_MAX_ENTRIES) return 0;
+    if (n_pos <= 0 || n_pos > VK_LANE_MAX_POS) return 0;
     if (n_in <= 0 || n_in > VK_LANE_MAX_IN || (n_in % 256)) return 0;
     if (n_out <= 0 || n_rows_total <= 0 || n_rows_total > VK_LANE_MAX_ROWS) return 0;
-    if ((size_t) n_exps * (size_t) n_out > (size_t) VK_LANE_MAX_ROWS) return 0;
+    if ((size_t) n_entries * (size_t) n_out > (size_t) VK_LANE_MAX_ROWS) return 0;
     if (getenv("IN2_VK_CALLS")) {
         double _h = 0.0;
         for (int _i = 0; _i < n_in; ++_i) _h += (double) x[_i] * (double) (_i & 15);   /* cheap fingerprint of the input */
         fprintf(stderr, "IQCALL id=%lld ty=%d rows=%d n_in=%d exps=%d n_out=%d xh=%.9f x0=%.6f\n",
-                (long long) id, ty, n_rows_total, n_in, n_exps, n_out, _h, (double) x[0]);
+                (long long) id, ty, n_rows_total, n_in, n_entries, n_out, _h, (double) x[0]);
     }
     const double tp0 = vk_now();
     VkPipeline pipe = pipe_for(slot);
@@ -714,22 +720,25 @@ int wubu_vk_iq_group_begin(int64_t id, const void *rows, int ty, int n_rows_tota
     }
     g_iq_head += vk_now() - g_iq_entry;   /* device ready + residency lookup + upload check */
     const double tqa = vk_now();
-    quant_act(x, n_in / 32);   /* blocks of 32; the quantiser handles eight at a time */
+    if (!epos) quant_act(x, n_in / 32);   /* blocks of 32; the quantiser handles eight at a time */
+    else for (int p = 0; p < n_pos; ++p)   /* one contiguous activation block per position */
+             quant_act_at(x + (size_t) p * (size_t) n_in, n_in / 32, p * (n_in / 4), p * (n_in / 32));
     g_iq_quant += vk_now() - tqa;
     const double tqa2 = vk_now();
-    for (int k = 0; k < n_exps; ++k) L.expo_map[k] = (uint32_t) ((size_t) idx[k] * (size_t) n_out);
+    for (int k = 0; k < n_entries; ++k)
+        L.expo_map[k] = (uint32_t) (((uint32_t) (epos ? epos[k] : 0) << 24) | ((uint32_t) idx[k] * (uint32_t) n_out));
 
-    struct { uint32_t n_out, nblk, n_exps; } pc = { (uint32_t) n_out, (uint32_t) (n_in / 256), (uint32_t) n_exps };
+    struct { uint32_t n_out, nblk, n_exps; } pc = { (uint32_t) n_out, (uint32_t) (n_in / 256), (uint32_t) n_entries };
     const uint32_t per = (uint32_t) ((n_out + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG);
-    const uint32_t groups = (uint32_t) n_exps * per;
+    const uint32_t groups = (uint32_t) n_entries * per;
 
     g_iq_prep += vk_now() - tqa2;
     const double trec = vk_now();
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     vkBeginCommandBuffer(L.cb, &bi);
     {   /* the activation the kernel will read: 32 KB and 2 KB, staged in the same submission as the compute */
-        const VkDeviceSize ab = (VkDeviceSize) (n_in / 32) * 8u * 4u;
-        const VkDeviceSize sb = (VkDeviceSize) (n_in / 32) * 4u;
+        const VkDeviceSize ab = (VkDeviceSize) (n_in / 32) * 8u * 4u * (VkDeviceSize) n_pos;
+        const VkDeviceSize sb = (VkDeviceSize) (n_in / 32) * 4u * (VkDeviceSize) n_pos;
         VkBufferCopy ca = { 0, 0, ab }, cs = { 0, 0, sb };
         vkCmdCopyBuffer(L.cb, L.act, L.dact, 1, &ca);
         vkCmdCopyBuffer(L.cb, L.acts, L.dacts, 1, &cs);
@@ -739,7 +748,7 @@ int wubu_vk_iq_group_begin(int64_t id, const void *rows, int ty, int n_rows_tota
                              0, 1, &mb, 0, NULL, 0, NULL);
     }
     if (getenv("IN2_NP_DBG")) fprintf(stderr, "VKDBG begin: id=%lld slot=%d n_in=%d n_out=%d n_exps=%d act[0..3]=%d %d %d %d "
-            "scale[0..1]=%.4f %.4f ds=%p pipe=%p\n", (long long) id, slot, n_in, n_out, n_exps,
+            "scale[0..1]=%.4f %.4f ds=%p pipe=%p\n", (long long) id, slot, n_in, n_out, n_entries,
             L.act_map[0], L.act_map[1], L.act_map[2], L.act_map[3], (double) L.acts_map[0], (double) L.acts_map[1],
             (void *) e->dsg, (void *) pipe);
     vkCmdBindPipeline(L.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
@@ -754,8 +763,22 @@ int wubu_vk_iq_group_begin(int64_t id, const void *rows, int ty, int n_rows_tota
     if (vkQueueSubmit(L.q, 1, &si, L.fence) != VK_SUCCESS) return 0;
     L.iq_dispatch_s += vk_now() - t0;
     L.iq_dispatches++;
-    L.iq_pending = n_exps * n_out;   /* what collect() must copy, and that a wait is owed */
+    L.iq_pending = n_entries * n_out;   /* what collect() must copy, and that a wait is owed */
     return 1;
+}
+
+int wubu_vk_iq_group_begin(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
+                           const int *idx, int n_exps, int n_out, const float *x) {
+    return iq_begin_impl(id, rows, ty, n_rows_total, n_in, idx, NULL, n_exps, 1, n_out, x);
+}
+
+/* One launch for every (position, expert) pair of a batched decode step. Position p's answers land at entries
+ * [p * topk, (p + 1) * topk) of y, which is exactly the layout the caller already reads per position. */
+int wubu_vk_iq_group_union(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
+                           const int *idx, const int *epos, int n_entries, int n_pos, int n_out,
+                           const float *x, float *y) {
+    if (!iq_begin_impl(id, rows, ty, n_rows_total, n_in, idx, epos, n_entries, n_pos, n_out, x)) return 0;
+    return wubu_vk_iq_group_collect(y);
 }
 
 /* Waits for the submission begin() made and hands the caller the results. Splitting the two is the point: a layer visit
