@@ -4359,3 +4359,25 @@ Also fixed while measuring: the first version *fell back* to the CPU after a com
 
 Next measurement, not another edit: find the crossing point by running the same prompt at 512, 1024 and 2048 tokens with the switch on and
 off. That number -- not 64 -- belongs in the default. The wiring is in place for it; only the threshold is unmeasured.
+
+#### HARD GATE: no CPU fallback inside a GPU run, and card time counted separately (2026-12-03)
+
+A GPU switch that falls back to the CPU cannot be measured -- every wall-clock number it produces is CPU-bound by construction, which is
+how "2.6 % slower" got published about a path that was only partly on the card. Corrected:
+
+* `IN2_GPU_GEMM` now **aborts** (with the type, shape and rc named) if a projection cannot run on the card. There is no fallback path,
+  so a run either produces card numbers or dies.
+* Card time is counted on its own: `in2_gpu_gemm_sec` / `in2_gpu_gemm_calls`, printed as `PHASE_GPUGEMM calls=N card=X s`.
+* A GPU run may only be quoted from `PHASE_GPUGEMM`, never from wall time.
+
+First honest reading, 256-token prefill, `IN2_GPU_GEMM=64`:
+
+    PHASE_GPUGEMM calls=56  card=1.728 s        (of ~14 s wall)
+    [GPU_GEMM] ty=14 nt=256 3072x2304  3.59 ms  505 GMAC/s
+
+**56 projections on the card, everything else still on the CPU.** `in2_gemv_rows` is one of several projection paths; only the ty==14
+sites route through it, so ty8/ty12/ty13/ty16/ty19/ty22/ty23/ty42 still execute on the CPU. Coverage -- not throughput -- is the gap: the
+card does 505 GMAC/s per call and is idle 88 % of the batch.
+
+Next: thread the same treatment through the `in2_matvec_quant` sites for the remaining types, then re-read `PHASE_GPUGEMM`. The target
+number is card= the whole batch time with the CPU counter near zero.

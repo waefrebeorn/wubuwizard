@@ -95,6 +95,8 @@ static FILE *in2_dumpf(const char *name)
 }
 
 /* per-type cost accounting, read out by IN2_TIMETY. Defined at file scope because both matvec paths feed it. */
+double in2_gpu_gemm_sec;   /* card time only: what a GPU run is allowed to be quoted on */
+long   in2_gpu_gemm_calls;
 double in2_ty_sec[256];
 long   in2_ty_calls[256];
 int    in2_ty_par = 0;
@@ -1631,6 +1633,7 @@ static void in2_ph_dump(void)
     {
         static const char *nm[8] = {"mix","q","kv","relsink","attn","gate_wo","resconv","mlp_moe"};
         double s8 = 0.0;
+        fprintf(stderr, "PHASE_GPUGEMM calls=%ld card=%.3f s\n", in2_gpu_gemm_calls, in2_gpu_gemm_sec);
         fprintf(stderr, "PHASE8");
         for (int i = 0; i < 8; i++) { s8 += in2_phase[i]; fprintf(stderr, " %s=%.3f", nm[i], in2_phase[i]); }
         fprintf(stderr, "   (sum %.3f s)\n", s8);
@@ -1987,7 +1990,7 @@ static void in2_gemv_rows(int nt, int n_in, int n_out, int64_t rb,
       if (_min > 0 && nt >= _min && ty > 0) {
           static void *fn; static int tried;
           if (!tried) { tried = 1; void *m = in2_cuda_mod(); fn = m ? dlsym(m, "wubu_cuda_gemm_f32") : 0;
-                        if (!fn) fprintf(stderr, "[GPU_GEMM] library does not export wubu_cuda_gemm_f32 -- staying on the CPU\n"); }
+                        if (!fn) { fprintf(stderr, "[GPU_GEMM] FATAL: library does not export wubu_cuda_gemm_f32\n"); abort(); } }
           if (fn) {
               float *Wf = (float *) malloc(sizeof(float) * (size_t) n_out * (size_t) n_in);
               if (Wf) {
@@ -2005,11 +2008,18 @@ static void in2_gemv_rows(int nt, int n_in, int n_out, int64_t rb,
                   /* A completed GEMM is already correct, so USE it: falling back re-did the same projection on the CPU and
                    * paid for both (measured: 15.09 s against 14.13 s with the old fallback). Only shout when it was slower than
                    * the CPU it replaced, so a slow shape is visible without being silently wasted. */
+                  /* HARD GATE. A CPU fallback inside a "GPU" run makes every timing CPU-bound by construction, which is how
+                   * "2.6 % slower" got quoted about a GPU path that was never actually exercised end to end. Under
+                   * IN2_GPU_GEMM nothing may run on the CPU: a projection that cannot go to the card aborts the run and names
+                   * itself, so the only numbers that can be produced are card numbers. */
                   if (rc == 0) {
-                      if (dt > 0 && gmacs / dt < 300.0)
-                          fprintf(stderr, "[GPU_GEMM] SLOW ty=%d nt=%d: %.0f GMAC/s (still used)\n", ty, nt, gmacs / dt);
+                      extern double in2_gpu_gemm_sec; extern long in2_gpu_gemm_calls;
+                      in2_gpu_gemm_sec += dt; in2_gpu_gemm_calls += 1;
                       return;
                   }
+                  fprintf(stderr, "[GPU_GEMM] FATAL ty=%d nt=%d %dx%d: card call failed rc=%d -- refusing to fall back to "
+                                  "the CPU inside a GPU run\n", ty, nt, n_out, n_in, rc);
+                  abort();
               }
           }
       } }
