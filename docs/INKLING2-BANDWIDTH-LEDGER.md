@@ -8810,3 +8810,37 @@ streaming, not the 218.6 GB/s in the comment). The CPU chunk loop does the same 
 DEVICE_LOCAL memory and is uploaded exactly ONCE in 16 tokens (VKUPLOAD ty=23, 521.1 MB in 32 ms), so this is not a
 re-upload: the ty23 (IQ4_XS) kernel is simply not achieving bandwidth. Until that kernel streams at VRAM speed the head
 stays on the CPU, and the comment claiming 2.384 ms is marked wrong here rather than left to mislead the next session.
+
+#### The head on the card is real, is in true VRAM, and is not faster than the CPU -- plus a coalescing negative result
+
+Settled with three measurements, because three plausible causes had to be ruled out:
+
+1. **Not residency.** `IN2_VK_DEBUG` shows the head's 463 MB weight buffer at `alloc 463159296 B type 1 (props 1)` --
+   DEVICE_LOCAL only, the real VRAM heap, not the ReBAR window (host-visible types are 3/14 here). It is expanded to
+   int8 once (2304 B/row + 72 block scales = 521 MB) and uploaded exactly ONCE in 16 tokens (`VKUPLOAD ty=23 521.1 MB
+   in 32 ms`). Nothing is re-streamed per token, so PCIe is not in the per-token path.
+2. **Not the launch count.** `IN2_VK_HEAD=1` really does answer the whole 201024-row head in one dispatch: HEADCHUNK
+   drops 768 -> 0 calls.
+3. **Steady state is 13.7 ms/call** (measured over 64 calls, after the upload amortises; 521 MB = 38 GB/s), and the
+   head BLOCK is 19.7 ms/token either way -- 1.262 s CPU vs 1.267 s card over 64 tokens. So the card matvec is ~2x
+   the CPU matvec and the block gains nothing: the remaining ~6 ms is outside the kernel.
+
+**Negative result, recorded so it is not re-tried.** The 38 GB/s was attributed to the access pattern: q8_gemm gives
+each thread a whole row while the eight rows in a warp sit 2592 B apart, so a warp issues scattered sector reads and
+(then the theory went) thrashes DRAM pages. A warp-cooperative kernel was written to test it -- one row per warp, 32
+lanes striding the row's 32-byte blocks so every warp-load is 32 consecutive words = 128 contiguous bytes, integer
+block dots preserved, one subgroupAdd per row. Measured on the same 201024 x 2304 head, steady state over 64 calls:
+
+    thread-per-row (q8_gemm)        13.74 ms/call
+    warp-cooperative, 4096 groups   20.36 ms/call
+    warp-cooperative, 25128 groups  16.09 ms/call
+
+The coalesced version is SLOWER at both group counts. The DRAM-page explanation is therefore wrong, the old pattern
+stays, and the kernel was deleted rather than left behind a flag. 38 GB/s on this card is not a coalescing problem.
+
+**Consequence for the plan.** Residency and DMA are already in the shape they need to be: weights resident once in
+VRAM, one DMA pass per run, iGPU available as a second device via IN2_VK_DEV=integrated. The thing still NOT on the
+card is the moe's down projection, and it is blocked by arithmetic shape, not by bandwidth: the down matvec has
+n_in = DFF = 1152, and every lane entry refuses n_in % 256 != 0 (lane lines 697/858) even though the kernel's real
+divisibility is the format block (64 for Q2_0). Next step is a down entry that accepts 1152 so a layer becomes one
+submission: gate_up -> act -> down, with the activation never leaving the card.
