@@ -151,6 +151,37 @@ void dequantize_iq2_xxs_block(const uint8_t *block, float *output) {
 }
 
 // ============================================================
+// Integer form of the same block: weights as int8 (grid x sign, so +-8/25/43) with the
+// sub-block scale split out as a small integer. db = d * (2l+1) / 8, and (2l+1) is 1..31, so
+// the scale factorises exactly into a float (d/8) and an integer. That is what lets a panel
+// accumulate a whole 256-weight block in int32 and touch float once, instead of once per
+// 8-weight group -- measured bit-exact against a float64 reference where the per-group form
+// carries ~8.7e-07 (tools/iq2_panel_probe.c).
+// ============================================================
+
+void iq2_xxs_decode_int8(const uint8_t *block, int8_t *w256, int8_t *isc8, float *dfac)
+{
+    uint16_t d_bits = wubu_f16_from_bytes((const uint8_t *)(block), 0);
+    const float d = f16_to_f32_local(d_bits);
+    const uint16_t *qs16 = (const uint16_t *)(block + 2);
+    uint32_t aux32[2];
+    const uint8_t *aux8 = (const uint8_t *)aux32;
+    if (dfac) *dfac = d * 0.125f;
+    for (int ib32 = 0; ib32 < QK_K/32; ib32++) {
+        memcpy(aux32, qs16 + 4*ib32, 2*sizeof(uint32_t));
+        const int l4 = (int)(aux32[1] >> 28);
+        if (isc8) isc8[ib32] = (int8_t)(1 + 2*l4);
+        for (int l = 0; l < 4; l++) {
+            const uint8_t *grid = (const uint8_t *)(&iq2xxs_grid[aux8[l]]);
+            const uint8_t signs = ksigns_iq2xs[(aux32[1] >> (7*l)) & 127];
+            const int base = ib32 * 32 + l * 8;
+            for (int j = 0; j < 8; j++)
+                w256[base + j] = (int8_t)((signs & kmask_iq2xs[j]) ? -(int)grid[j] : (int)grid[j]);
+        }
+    }
+}
+
+// ============================================================
 // Fused: dequantize one IQ2_XXS block AND compute dot product
 // with input vector x[base:base+256]
 // ============================================================

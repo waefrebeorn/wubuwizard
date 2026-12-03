@@ -98,6 +98,7 @@ CORE_OBJ += src/wubu_fp8_shift.o
 # the reader needs this object. It was only in the inkling_gen line, which is why test_iq2s_q8_bin and test_sd_ops_bin
 # failed to LINK (not to compile) while the engine itself built fine.
 CORE_OBJ += src/wubu_iq_c11.o
+CORE_OBJ += src/wubu_iq2_panel.o
 # ...and that object needs ggml-common.h, which lives in llama/ and is not on the global include path: give it its own
 # rule instead of widening CFLAGS for every translation unit in the tree.
 src/wubu_iq_c11.o: src/wubu_iq_c11.c
@@ -562,7 +563,7 @@ test_decode_path: tools/test_decode_path.c $(MODEL_OBJ)
 # The decode binary the bandwidth ledger's tok/s numbers came from had no rule at all, so nothing could rebuild it and
 # `make tools/inkling_gen` fell through to the builtin rule and failed at link. Its dependency set is the Inkling-2 forward
 # plus the quantisation paths it calls; discovered by linking, not guessed (MODEL_OBJ is the 40-layer Qwen model, not this).
-inkling_gen: tools/inkling_gen.c src/gguf_reader.c \
+inkling_gen: tools/inkling_gen.c src/wubu_iq2_panel.c src/dequant_iq2_xxs.c src/gguf_reader.c \
              src/quantized_dot_generic.c \
              src/quantized_matmul.c src/wubu_dims.c src/wubu_dims_gpu_stub.c \
              src/wubu_act_quant.c \
@@ -1575,6 +1576,10 @@ test_oracle_diff: oracle_diff_bin
 # Two separate questions, because they have different answers: the kernel must be exact (sum rel ~1e-7), and the
 # activation quantisation is a deliberate trade (measured 8.5e-03 on random data). A faster kernel that returns
 # different numbers is not a candidate, so this gate exists before any wiring.
+# panel arithmetic vs a float64 reference on identical activations (builds standalone, no engine)
+iq2_panel_gemm_probe_bin: tools/iq2_panel_gemm_probe.c src/wubu_iq2_panel.c src/dequant_iq2_xxs.c
+	$(CC) $(CFLAGS) -Iinclude -Isrc -Illama -o $@ $^ -lm
+
 test_iq2s_q8_bin: tools/test_iq2s_q8.c $(CORE_OBJ)
 	$(CC) $(CFLAGS) -o $@ tools/test_iq2s_q8.c $(CORE_OBJ) $(LDFLAGS)
 

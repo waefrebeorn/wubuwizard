@@ -2051,6 +2051,36 @@ static int in2_rows_q8_nt(int ty, const void *w, int64_t rb, int n_in, int n_out
     /* The card form has no per-token pointer arrays, so it takes the whole batch: the 16-token bound below belongs to the CPU
      * form's fixed arrays, and applying it here refused nt=1024 -- which is exactly the size where the card pays. */
     if (in2_gpu_gemm_try(ty, w, rb, n_in, n_out, X, nt, Y)) return 1;
+    /* The panel: decode 8 weight rows into int8 ONCE, then dot them against every token. This is the dense prefill
+     * shape -- all tokens share the same rows -- and it is where "every weight is decoded once per token" (llama.cpp
+     * #27402's description of the same defect) costs us the flat 17.3 tok/s. Integer scales make the accumulation
+     * exact: the panel probe measures it bit-exact against float64 where the per-group form carries 8.7e-07. Gated
+     * until it is measured in the engine. */
+    if (getenv("IN2_PANEL") && ty == 16 && nt >= 8 && n_out >= 8 && (n_out % 8) == 0 && !getenv("IN2_NO_PANEL")) {
+        static int panel_calls = 0;
+        if (getenv("IN2_PANEL_WHY") && panel_calls < 6)
+            fprintf(stderr, "PANEL #%d ty=%d nt=%d n_out=%d n_in=%d\n", panel_calls, ty, nt, n_out, n_in);
+        panel_calls++;
+        int8_t *aq = (int8_t *) malloc((size_t) nt * (size_t) n_in);
+        if (aq) {
+            for (int t = 0; t < nt; ++t) {
+                const float *src = X + (size_t) t * (size_t) n_in;
+                int8_t *dst = aq + (size_t) t * (size_t) n_in;
+                for (int i = 0; i < n_in; ++i) {
+                    float v = src[i] * 16.0f;
+                    dst[i] = (int8_t) (v > 127.f ? 127.f : (v < -127.f ? -127.f : v));
+                }
+            }
+            extern int in2_iq2_panel_gemm8(const unsigned char *, size_t, int, const signed char *, int, int,
+                                           float *, int);
+            memset(Y, 0, (size_t) nt * (size_t) n_out * sizeof(float));
+            for (int r = 0; r + 8 <= n_out; r += 8)
+                in2_iq2_panel_gemm8((const unsigned char *) w + (size_t) r * (size_t) rb, (size_t) rb, n_in,
+                                    aq, n_in, nt, Y + r, n_out);
+            free(aq);
+            return 1;
+        }
+    }
     if (nt > 16) return 0;
     /* The activation format is the type's, not this function's: wubu_iq_act_kind says 8 takes block_q8_0 while 19/14
      * take block_q8_K. Quantising q8_0 weights against q8_K activations -- which is what this did on its first call

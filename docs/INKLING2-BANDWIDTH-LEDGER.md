@@ -6812,3 +6812,26 @@ only accumulation order differs:
 That reproduces llama.cpp #27402's claim (their words: the int32 version is 12-22 % more accurate than upstream vec_dot) and
 means the panel is the one change that can close the 31.8 % WITHOUT paying fidelity -- it pays the other way. Their measured
 gain for IQ2_XXS MoE on a 35B-A3B at batch 512 is 105.68 -> 273.43 tok/s (2.59x), gated per expert at >= 8 columns.
+
+#### The flat prefill is a per-token loop in fullseq.c, not routing: prefill never reaches any batched entry (2026-12-03)
+
+Instrumented the panel hook so it reports whether it fires at all (`IN2_PANEL_WHY`), then ran a 256-token prefill:
+**zero panel calls**. Ran the shape probe (`IN2_TY19SHAPE=1`) over a 64-token prefill: **zero TYSHAPE lines**, so prefill does not
+call `in2_matvec_quant_nt` at all. Both batched entry points in the engine are bypassed by prompt processing, which explains every
+"the batching lane is dead" result in this ledger and why throughput is flat in prompt length.
+
+The cause is mechanical and now located: `src/wubu_inkling2_fullseq.c`, a 517-line file, walks tokens explicitly --
+
+    for (int t = 0; t < n_tok; ++t) {
+        float *qt = q + (size_t)t * qdim;
+        if (qkv_kernel) in2_matvec_nt(ctx, &L->wq, xq + (size_t)t * d, 1, d, qdim, qt);   /* n0 = 1, per token */
+
+-- with the same pattern at lines 90, 109, 129, 176 and onwards. Every projection is issued with `n0 = 1`, so no kernel can
+amortise a weight read across the prompt no matter what it is capable of. That is the 78x against Maya, and it is a refactor of
+this file, not of the quantisation kernels.
+
+Consequence for the panel work: ty16 rows are only reachable through `in2_rows_q8_nt`, which prefill never calls, so hooking the
+panel there measures nothing (256-token prefill: id 119 both ways, 26.459 s vs 26.733 s). The panel is therefore landed **gated and
+off**, with its arithmetic proven (`tools/iq2_panel_probe.c`: bit-exact vs float64; `make iq2_panel_gemm_probe_bin` reproduces it),
+ready to be connected once fullseq hands it a batch. Wiring it before that would be a switch that cannot reach its code -- the
+exact defect class this ledger already records nine times.
