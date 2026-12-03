@@ -3566,3 +3566,34 @@ That is 32 int8 lanes per group, four groups per 256-element block, with the onl
 Not written yet. Two guesses were already refuted tonight by reading instead of assuming (the vecdot file *is* vectorised;
 IQ2_XXS *does* have an AVX2 dot), so the kernel gets written against this quoted layout with `gguf_dequantize` row parity as the
 referee, and only then timed. The number to beat is 361 us/call for a 2304x2304 IQ1_S row set, measured.
+
+#### The AVX2 IQ1_S dot works, is exact, and LOSES to the path it was meant to replace (2026-12-02)
+
+`tools/iq1s_bench.c` implements the kernel derived from the quoted block layout, gated on the tree's own
+`dequantize_iq1_s_row`. It is **exact** -- 4/4 rows at rel <= 2.2e-6 -- and faster than a per-row F32 reference:
+
+    avx2     0.4 us/call   5.8 GMAC/s
+    f32ref   2.2 us/call   1.0 GMAC/s
+    speedup  x5.59
+
+Then the comparison that actually decides it. The engine does not dequantise per row; it dequantises a whole expert once and
+SGEMMs, so its measured 361 us/call for a 2304x2304 IQ1_S expert is the real competitor:
+
+    matvec 2304 rows, 1 thread : 0.954 ms
+    matvec 2304 rows, 2 threads: 0.743 ms
+    matvec 2304 rows, 4 threads: 0.545 ms
+    matvec 2304 rows, 8 threads: 0.495 ms      <- engine's f32 path: 0.361 ms
+
+**So the new kernel is 1.37x SLOWER**, and the scaling says why: 1 -> 8 threads only recovers 1.9x, so it is latency-bound, not
+throughput-bound. Each 32-element group is a dependent chain (4 grid loads -> sign -> maddubs -> madd -> cvt -> 2 FMAs) chained
+through a single `facc`, and 72 such groups per row cannot overlap.
+
+And the path it meant to replace is **bandwidth-bound in the right way**: it writes 21 MB of F32 per call, and 21 MB / 0.361 ms
+is 58 GB/s, which is this box's ceiling. The F32 materialisation is not waste at this size -- it is a 21 MB write traded for a
+5.3 M-MAC dot, and the write is what the hardware is best at.
+
+This refutes the "3-5x sits in the IQ1_S dot" hypothesis I built from the roofline, by measurement rather than argument. What the
+kernel would need to win: independent accumulators (4+, not 1) so 72 groups overlap, and 64 elements per iteration. Then it
+would have to beat 58 GB/s-equivalent, not 1.0 GMAC/s. Worth one more attempt, but the prior is now "probably a wash", and the
+honest next target is the 21 MB F32 write itself -- keep weights quantised end to end and never materialise F32 at all, which is
+what the card's lane already does.
