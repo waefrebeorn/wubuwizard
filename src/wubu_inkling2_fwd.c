@@ -1862,8 +1862,11 @@ static int in2_gpu_gemm_try(int ty, const void *w, int64_t rb, int n_in, int n_o
 static int in2_rows_q8_nt(int ty, const void *w, int64_t rb, int n_in, int n_out,
                           const float *X, int nt, float *Y)
 {
-    if ((n_in % 256) != 0 || n_out <= 0 || !w || nt < 1 || nt > 16) return 0;
+    if ((n_in % 256) != 0 || n_out <= 0 || !w || nt < 1) return 0;
+    /* The card form has no per-token pointer arrays, so it takes the whole batch: the 16-token bound below belongs to the CPU
+     * form's fixed arrays, and applying it here refused nt=1024 -- which is exactly the size where the card pays. */
     if (in2_gpu_gemm_try(ty, w, rb, n_in, n_out, X, nt, Y)) return 1;
+    if (nt > 16) return 0;
     /* The activation format is the type's, not this function's: wubu_iq_act_kind says 8 takes block_q8_0 while 19/14
      * take block_q8_K. Quantising q8_0 weights against q8_K activations -- which is what this did on its first call
      * site -- reads the activation as if it had 4x the blocks, and the whole run decodes token 0. */

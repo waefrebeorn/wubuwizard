@@ -4443,3 +4443,28 @@ already going to the card.
 
 Recorded because this is the third time a silent precondition, not a kernel, was what stood between the switch and the work: the
 `lane_join` return convention, the `in2_gpu_state == -1` gate, and now `nt > 16`.
+
+#### The design rule falls out of the numbers: the card helps compute-bound types and HURTS bandwidth-bound ones (2026-12-03)
+
+Fixed the `nt > 16` refusal, so ty8 now reaches the card. 1024-token prefill:
+
+    56 card calls  (ty14 only)     wall 49.15 s
+    225 card calls (+ ty8)         wall 52.72 s     card=2.859 s
+
+**More card work made it slower**, and this is not a bug: it is the traffic.
+
+    ty8 streams 1033 MB per token. From DRAM at 53 GB/s that is 0 ms. Over PCIe at 15.3 GB/s it is 0 ms.
+    PCIe is 53/15.3 = 3.5x slower per byte than the CPU's own memory.
+
+The host-dequant path ships the quantised weights **and** the f32 result of the dequant, so a type that the CPU already reads at DRAM speed
+cannot win by moving to a bus that is 3.5x slower than DRAM. Q6_K wins because it is compute-bound (38.6 GB/s of a 53 GB/s budget) and
+the card's GEMM removes the compute; the experts would win for the same reason (12.5 GB/s). ty8 loses because it was never short of
+compute, only of bytes -- and the bus has fewer bytes per second than the memory it replaced.
+
+**Design rule, measured, not assumed:**
+* compute-bound types (Q6_K, IQ1_S experts, IQ2/Q4) -> card, via GEMM
+* DRAM-saturated types (Q8_0) -> stay local, unless the weights are already resident in VRAM
+* device-side dequant (one transfer of the quantised bytes, not two) would halve the PCIe cost and is the only way ty8 could ever move
+
+This is the same distinction the bytes-per-value table predicted two entries ago, now confirmed end to end with a counter: it is not about
+which kernel is faster, it is about which side of the bus the bytes are on.
