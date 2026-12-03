@@ -7755,3 +7755,14 @@ What that leaves, with the numbers that ARE solid (each stated with its own meas
  - the per-visit fixed cost is 71 us (from the doubled-dispatch probe, 360.2 -> 649.5), 3 x 24 = 5.1 ms a token, and that
    is the one remaining card-side number that is both small and certain;
  - everything else -- dense path, down projection, split, thread count -- has a measurement saying it is hidden.
+
+#### Two ways I nearly reported a false regression today
+
+Both cost real time and neither was a code problem:
+ - `grep -oE "[0-9.]+ tok/s" | head -1` returns the PREFILL rate (2.07 tok/s at prefix 3), not the decode rate (7.57-7.69).
+   Three runs measured "2.07 vs 7.7" and I started hunting a throttled box: the CPU was at 4.0 GHz, 70 C, nothing else
+   running, and `IN2_FWDSPLIT` showed a clean 0.127 s a token the whole time. Take the LAST line, or read the per-token
+   lines, never the first.
+ - A backgrounded benchmark left running (`(... &)`) competed with the two runs that followed it, which is what made the
+   first "slow" reading look real. One benchmark at a time in one shell, and check `ps -eo comm|grep -c inkling_gen` is 0
+   before trusting a number.
