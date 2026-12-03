@@ -3185,3 +3185,38 @@ Offsets come from `gguf_reader` (`data_blob_offset + data_offset`), never from h
 (`iq2xs_matvec_kernel`) but it takes quantised activations, so it needs a float-x lane variant before those 6 layers can ride.
 
 Timing only, parity not yet wired into this tool -- the resident scalars are gated separately (Q2_0 1.402e-07, IQ1_S, IQ2).
+
+#### Residency meets two hard walls: repack expansion and the lane's slot table (2026-12-02)
+
+Ran all 24 layers in one process (one pool fill) and hit both:
+
+**1. The lane stores weights REPACKED, and the repacked set does not fit.** `iq2_slot_get_locked` pads every block up to a
+16-byte stride (`bstride = align16(block_bytes)`), so the on-card footprint is not the file's:
+
+| type | file B/elem | block -> bstride | repacked B/elem | all 24 layers |
+|---|---|---|---|---|
+| 42 Q2_0 | 0.281 | 18 -> 32 | 0.500 | 1.62 -> 2.88 GB |
+| 40 NVFP4 | 0.5625 | 36 -> 48 | 0.750 | 1.34 -> 1.79 GB |
+| 19 IQ1_S | 0.195 | 50 -> 64 | 0.250 | 0.79 -> 1.01 GB |
+| 16 IQ2_XXS | 0.258 | 66 -> 80 | 0.3125 | 1.23 -> 1.49 GB |
+| 22 IQ2_S | 0.320 | 82 -> 96 | 0.375 | 1.09 -> 1.28 GB |
+
+**Raw 7.25 GB of model becomes ~8.45 GB repacked**, against 7.97 GB usable. All-layer residency therefore cannot be
+"everything repacked at once"; it has to be either raw-layout kernels or a resident working set with a small ring.
+
+**2. The lane's own slot table is 4096 and the per-expert split needs 6144.** 24 layers x 128 experts x 2 tensors = 6144
+idents. The table evicts, `cudaMalloc` eventually fails against a full arena, and `lane_submit` starts returning -5 (seen as
+`gate_up ty22 rc` at layer 19, while layer 19 alone runs fine at 1.003 ms). A probe that silently ignored that code would
+have reported a fast nothing -- one did, at 0.091 ms with all-zero output, which is why the tool now gates both the return
+code and a non-zero output check.
+
+Per-layer resident timings that ARE valid (16 tensors live in the slot cache, uploads outside the timed region):
+
+    ty19 gate_up + ty42 down   0.333 ms/layer   (layers 0,1,2,3,4,6)
+    ty16 gate_up + ty42 down   0.485 ms/layer   (layers 5,7,8,12,13,14)
+    ty16 gate_up + ty40 down   0.539 ms/layer   (layer 18)
+    ty22 gate_up + ty42 down   0.973..1.003 ms  (layers 16,19,20,21,23)
+
+Note what this implies about the engine's -25 % for `IN2_GPU_DN`: the upload is NOT paid per token (the slot cache holds the
+16 tensors of a layer between tokens), so the earlier explanation was wrong. The loss has to be found in the sync policy or in
+the 6 ty17 layers that have no lane case at all, not in H2D.

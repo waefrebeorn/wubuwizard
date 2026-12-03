@@ -1931,6 +1931,10 @@ static int df_ready(int k, size_t K, int n_out)
  * NVFP4 lives in wubu_cuda_nvfp4.cu -- this switch only routes to it, because the format has one owner. */
 extern "C" int wubu_cuda_nvfp4_lane_launch(const void *W, float *dx, float *dy, int nb_k, int n_out, int stride,
                                            int bstride, cudaStream_t s);
+/* forward: defined below df_launch, so the switch needs a declaration */
+__global__ void iq1s_gemv_kernel(const unsigned char *__restrict__ W, const float *__restrict__ x,
+                                 float *__restrict__ y, int nb_k, int N, int stride, int bstride);
+
 static void df_launch(int ty, const unsigned char *W, float *dx, float *dy, int nb_k, int n_out,
                       int stride, int bstride, cudaStream_t s)
 {
@@ -1942,6 +1946,7 @@ static void df_launch(int ty, const unsigned char *W, float *dx, float *dy, int 
         case 13: q5k_gemv_kernel <<<grid, warps * 32, 0, s>>>(W, dx, dy, nb_k, n_out, stride, bstride); break;
         case 14: q6k_gemv_kernel <<<grid, warps * 32, 0, s>>>(W, dx, dy, nb_k, n_out, stride, bstride); break;
         case 16: iq2_gemv_kernel <<<grid, warps * 32, 0, s>>>(W, dx, dy, nb_k, n_out, stride, bstride); break;
+        case 19: iq1s_gemv_kernel<<<grid, warps * 32, 0, s>>>(W, dx, dy, nb_k, n_out, stride, bstride); break;
         case 22: iq2s_gemv_kernel<<<grid, warps * 32, 0, s>>>(W, dx, dy, nb_k, n_out, stride, bstride); break;
         case 23: iq4_gemv_kernel <<<grid, warps * 32, 0, s>>>(W, dx, dy, nb_k, n_out, stride, bstride); break;
         case 42: q2_gemv_kernel  <<<grid, warps * 32, 0, s>>>(W, dx, dy, nb_k, n_out, stride, bstride); break;
@@ -1963,6 +1968,7 @@ extern "C" int wubu_cuda_lane_submit(int ty, long long ident, const void *w, uns
         case 13: nb_k = K / QK_K; blk_bytes = Q5_K_BLOCK_SIZE; break;
         case 14: nb_k = K / QK_K; blk_bytes = Q6_K_BLOCK_SIZE; break;
         case 16: nb_k = K / QK_K; blk_bytes = IQ2_XXS_BLOCK_SIZE; break;
+        case 19: nb_k = K / QK_K; blk_bytes = 50; break;   /* IQ1_S: 50 bytes per 256 */
         case 22: nb_k = K / QK_K; blk_bytes = IQ2S_BLOCK_SIZE; break;
         case 23: nb_k = K / QK_K; blk_bytes = IQ4_XS_BLOCK_SIZE; break;
         case 40: nb_k = K / 64;  blk_bytes = 36;                break;   /* NVFP4: 36 bytes per 64 */

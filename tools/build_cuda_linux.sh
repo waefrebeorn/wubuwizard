@@ -34,6 +34,16 @@ SRCS=(
 
 mkdir -p "$(dirname "$OUT")"
 echo "[cuda] $($NVCC --version | tail -2 | head -1)"
+# A toolkit that predates the target arch does not fail here -- it fails at the first launch, or worse, silently falls back to
+# a JIT for an older virtual arch. Gate it: sm_100+ needs CUDA 12.9+, and this box has 13.5 for the 5050.
+NVCC_MAJ=$("$NVCC" --version | sed -n 's/.*release \([0-9]*\)\.\([0-9]*\).*/\1/p' | head -1)
+NVCC_MIN=$("$NVCC" --version | sed -n 's/.*release \([0-9]*\)\.\([0-9]*\).*/\2/p' | head -1)
+if [[ -n "$NVCC_MAJ" && "${ARCHNOM:-0}" -ge 100 ]]; then
+    if (( NVCC_MAJ < 12 || (NVCC_MAJ == 12 && NVCC_MIN < 9) )); then
+        echo "[cuda] NVCC_TOO_OLD: $NVCC is release $NVCC_MAJ.$NVCC_MIN but sm_${ARCHNOM} needs 12.9+ (use CUDA_HOME=/usr/local/cuda-13.5 NVCC=/usr/local/cuda-13.5/bin/nvcc)" >&2
+        exit 1
+    fi
+fi
 echo "[cuda] arch=$ARCH  out=$OUT"
 
 # -Xcompiler -fPIC is required for a shared object; keeping -O3 because the kernels are memory-bound and the unroll

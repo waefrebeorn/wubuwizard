@@ -68,7 +68,7 @@ int main(int argc, char **argv)
     }
     printf("layers %d, expert bytes %.2f GB\n", nl, (double) total / 1e9);
     if (layer >= nl) { fprintf(stderr, "layer out of range\n"); return 2; }
-    if (nex > gu[layer].nexp) nex = gu[layer].nexp;
+    if (nex > gu[(layer < 0) ? 0 : layer].nexp) nex = gu[(layer < 0) ? 0 : layer].nexp;   /* layer -1 means every layer */
 
     if (wubu_cuda_res_pool_init(total + (256ULL << 20)) != 0) { fprintf(stderr, "pool init failed\n"); return 2; }
     for (int l = 0; l < nl; ++l) {
@@ -83,40 +83,56 @@ int main(int argc, char **argv)
     wubu_cuda_res_pool_stats(&cap, &used, &cnt);
     printf("arena: %d slabs, %.2f of %.2f GB resident\n", cnt, (double) used / 1e9, (double) cap / 1e9);
 
-    const int K1 = gu[layer].K, NO1 = gu[layer].nout, K2 = dn[layer].K, NO2 = dn[layer].nout;
+    const int K1 = gu[0].K, NO1 = gu[0].nout, K2 = dn[0].K, NO2 = dn[0].nout;
     float *x1 = calloc((size_t) K1, sizeof(float));
-    float *y1 = calloc((size_t) (size_t) NO1 * nex, sizeof(float));
-    float *y2 = calloc((size_t) (size_t) NO2 * nex, sizeof(float));
+    float *y1 = calloc((size_t) NO1 * nex, sizeof(float));
+    float *y2 = calloc((size_t) NO2 * nex, sizeof(float));
     for (int i = 0; i < K1; ++i) x1[i] = (float) (0.01 * ((i * 7919) % 97) - 0.5);
 
-    /* warm */
-    for (int e = 0; e < nex; ++e)
-        wubu_cuda_lane_submit(gu[layer].ty, gu[layer].base + (long long) gu[layer].eb * e, gu[layer].p, gu[layer].eb, x1, K1, y1 + (size_t) NO1 * e, NO1);
-    wubu_cuda_lane_join();
-    for (int e = 0; e < nex; ++e)
-        wubu_cuda_lane_submit(dn[layer].ty, dn[layer].base + (long long) dn[layer].eb * e, dn[layer].p, dn[layer].eb, y1, K2, y2 + (size_t) NO2 * e, NO2);
-    wubu_cuda_lane_join();
-
+    /* layer < 0 means: run EVERY layer in one process, which is what a token actually pays -- one pool fill, 24 layers. */
+    const int lo = (layer < 0) ? 0 : layer;
+    const int hi = (layer < 0) ? nl - 1 : layer;
+    double total_ms = 0.0;
+    int ran = 0, skipped = 0;
     struct timespec t0, t1;
-    clock_gettime(CLOCK_MONOTONIC, &t0);
-    for (int it = 0; it < iters; ++it) {
+    for (int L = lo; L <= hi; ++L) {
+        if (gu[L].ty == 17 || dn[L].ty == 17) { ++skipped; printf("layer %2d: SKIP (ty17 not covered by the lane)\n", L); continue; }
+        /* warm: the first submit of a type takes the kernel-load path */
         for (int e = 0; e < nex; ++e)
-            wubu_cuda_lane_submit(gu[layer].ty, gu[layer].base + (long long) gu[layer].eb * e, gu[layer].p, gu[layer].eb, x1, K1, y1 + (size_t) NO1 * e, NO1);
+            if (wubu_cuda_lane_submit(gu[L].ty, gu[L].base + (long long) gu[L].eb * e, gu[L].p, gu[L].eb, x1, K1, y1 + (size_t) NO1 * e, NO1) != 0) { fprintf(stderr, "gate_up ty%d rc\n", gu[L].ty); return 4; }
         wubu_cuda_lane_join();
         for (int e = 0; e < nex; ++e)
-            wubu_cuda_lane_submit(dn[layer].ty, dn[layer].base + (long long) dn[layer].eb * e, dn[layer].p, dn[layer].eb, y1, K2, y2 + (size_t) NO2 * e, NO2);
+            if (wubu_cuda_lane_submit(dn[L].ty, dn[L].base + (long long) dn[L].eb * e, dn[L].p, dn[L].eb, y1, K2, y2 + (size_t) NO2 * e, NO2) != 0) { fprintf(stderr, "down ty%d rc\n", dn[L].ty); return 4; }
         wubu_cuda_lane_join();
-    }
-    clock_gettime(CLOCK_MONOTONIC, &t1);
-    const double ms = ((double) (t1.tv_sec - t0.tv_sec) * 1e3 + (double) (t1.tv_nsec - t0.tv_nsec) / 1e6) / iters;
+        int nz = 0;
+        for (long i = 0; i < (long) NO2 * nex; ++i) if (y2[i] != 0.0f) ++nz;
+        if (nz == 0) { fprintf(stderr, "GATE: layer %d produced all-zero output -- not measuring\n", L); return 5; }
 
-    int bad = 0;
-    for (long i = 0; i < (long) NO2 * nex; ++i) if (!(y2[i] == y2[i]) || y2[i] > 1e30f || y2[i] < -1e30f) ++bad;
-    printf("layer %d (gu ty%d %dx%d, dn ty%d %dx%d, %d experts): %.3f ms/layer  non-finite %d/%ld\n",
-           layer, gu[layer].ty, K1, NO1, dn[layer].ty, K2, NO2, nex, ms, bad, (long) NO2 * nex);
-    printf("projected 24 layers of MoE: %.2f ms/token -> %.1f tok/s ceiling if nothing else ran\n",
-           24 * ms, 1000.0 / (24 * ms));
-    printf("sample y2[0]=%.6f y2[%d]=%.6f\n", y2[0], NO2, y2[NO2]);
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        for (int it = 0; it < iters; ++it) {
+            for (int e = 0; e < nex; ++e) {
+                const int rc = wubu_cuda_lane_submit(gu[L].ty, gu[L].base + (long long) gu[L].eb * e, gu[L].p, gu[L].eb, x1, K1, y1 + (size_t) NO1 * e, NO1);
+                if (rc != 0) { fprintf(stderr, "layer %d gu e%d ty%d rc=%d (it=%d)\n", L, e, gu[L].ty, rc, it); return 4; }
+            }
+            wubu_cuda_lane_join();
+            for (int e = 0; e < nex; ++e) {
+                const int rc = wubu_cuda_lane_submit(dn[L].ty, dn[L].base + (long long) dn[L].eb * e, dn[L].p, dn[L].eb, y1, K2, y2 + (size_t) NO2 * e, NO2);
+                if (rc != 0) { fprintf(stderr, "layer %d dn e%d ty%d rc=%d (it=%d)\n", L, e, dn[L].ty, rc, it); return 4; }
+            }
+            wubu_cuda_lane_join();
+        }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        const double ms = ((double) (t1.tv_sec - t0.tv_sec) * 1e3 + (double) (t1.tv_nsec - t0.tv_nsec) / 1e6) / iters;
+        total_ms += ms;
+        ++ran;
+        if (layer >= 0 || L % 6 == 0) printf("layer %2d: gu ty%-2d dn ty%-2d  %.3f ms\n", L, gu[L].ty, dn[L].ty, ms);
+    }
+    printf("ran %d layers, skipped %d;  total %.2f ms/token of MoE\n", ran, skipped, total_ms);
+    if (ran) {
+        const double per = total_ms / ran;
+        printf("mean %.3f ms/layer;  all 24 layers at that mean = %.2f ms -> %.1f tok/s MoE ceiling\n",
+               per, per * nl, 1000.0 / (per * nl));
+    }
     wubu_cuda_res_pool_free();
     gguf_close(g);
     return 0;
