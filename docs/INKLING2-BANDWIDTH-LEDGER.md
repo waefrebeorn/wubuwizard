@@ -3377,3 +3377,29 @@ Two things this settles, and one it corrects:
 The lever is therefore the per-expert q8 row path and the 8-way expert loop, both of which are CPU-side and both of which the
 card already does in 0.54 ms/layer. The 4 % residency penalty measured a few minutes ago is noise next to a 35 ms gap that is
 sitting there unclaimed.
+
+#### The batched lane reaches decode -- and computes the wrong text with raw slabs (2026-12-02)
+
+Two findings, one of them a trap:
+
+**The engine never used the batched lane in decode.** `IN2_GPU_EXPS` binds only `in2_gpu_iq1s_fn`, i.e. ty19 -- six of the
+twenty-four layers -- one expert per call. The batched entry that covers ty16/17/19/22 sits behind `n_tok >= 64`, so at
+`n_tok == 1` the decode path never reached the lane that does all 24 layers at 12.99 ms/token. `IN2_MOE_BATCH_1T=1` now opens
+that gate for decode. A/B (16 tokens, mean of last 6):
+
+    cpu                                    9.88 tok/s
+    IN2_GPU_EXPS=1 (ty19 lane only)       10.44
+    IN2_MOE_BATCH=1 IN2_MOE_BATCH_1T=1    10.20
+    + IN2_MOE_RESIDENT=1                  10.29  <-- WRONG TEXT
+
+**The trap:** with residency on, the batched entry produces identical text up to token 4 and then diverges
+(`152652 149879 155035` becomes `149876 220 36838`). The batched entry walks slabs at its own idea of the block stride; an
+arena slab is raw file layout with `bstride = block_bytes`. Same class as the ty17 partition bug: fast, plausible, wrong. The
+fill therefore refuses to run when `IN2_MOE_BATCH_1T` is set -- it prints
+`[RESIDENT] disabled: IN2_MOE_BATCH_1T walks padded slabs, arena slabs are raw (diverges at token 5)` and the golden ids come
+back intact.
+
+So the ordering that is now established by measurement: the lane helps only where it is used (ty19, +5.7 %), the batched entry
+is reachable but slower than the CPU path even when correct, and raw arena slabs are incompatible with the batched stride.
+Fixing the batched entry to take a block stride would let residency and batching coexist -- that is the next real change, and it
+needs a parity gate on the batched path (ids at 16 tokens is what caught this one).

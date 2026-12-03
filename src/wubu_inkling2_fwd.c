@@ -5204,6 +5204,14 @@ static void in2_moe_resident_fill(gguf_ctx *ctx, const wubu_inkling2_model_t *m,
     static int ready = 0, dead = 0;
     static unsigned long long done_mask = 0;
     if (!getenv("IN2_MOE_RESIDENT") || dead || il < 0 || il >= 64) return;
+    /* Refuse the combination that computes wrong numbers: the batched MoE entry walks slabs at its own idea of the block
+     * stride, while an arena slab is raw file layout. Measured: identical text until token 5, then it diverges
+     * (152652 -> 149876) -- so residency is switched off here rather than silently producing different tokens. */
+    if (getenv("IN2_MOE_BATCH_1T")) {
+        fprintf(stderr, "[RESIDENT] disabled: IN2_MOE_BATCH_1T walks padded slabs, arena slabs are raw (diverges at token 5)\n");
+        dead = 1;
+        return;
+    }
     if (done_mask & (1ULL << il)) return;
     /* Resolve through the engine's own dlopen handle: the library is loaded at runtime, so weak symbols stay NULL and a
      * weak-only fill silently never runs (measured: 9.66 vs 9.43 tok/s with zero [RESIDENT] lines, i.e. noise). */
@@ -5434,6 +5442,18 @@ static int in2_gpu_moe_batch(int type, const void *const *w, int n_exp, size_t w
                              const void *act, int act_bytes, float *y, int K, int n_rows)
 {
     if (!in2_gpu_batch_fn) return -1;
+    /* Time the card's batched MoE call for what it is, so a 6 % loss cannot be argued about: the engine's own phase lines
+     * only cover the CPU path. */
+    {   typedef int (*in2gpu_fn_t)(int, const void *const *, int, size_t, const void *, int, float *, int, int);
+        static long nc = 0; static double sc = 0; const double _t0 = in2_now();
+        in2gpu_fn_t _f = (in2gpu_fn_t) in2_gpu_batch_fn;
+        const int _r = _f(type, w, n_exp, wbytes_each, act, act_bytes, y, K, n_rows);
+        sc += in2_now() - _t0;
+        if (++nc % 128 == 0)
+            fprintf(stderr, "GPUMOE ty=%d n=%ld avg=%.3f ms (n_exp=%d K=%d rows=%d rc=%d)\n",
+                    type, nc, sc * 1e3 / (double) nc, n_exp, K, n_rows, _r);
+        return _r;
+    }
     typedef int (*sig_t)(int, const void *const *, int, size_t, const void *, int, float *, int, int);
     return ((sig_t) in2_gpu_batch_fn)(type, w, n_exp, wbytes_each, act, act_bytes, y, K, n_rows);
 }
@@ -5518,7 +5538,7 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
      * for long prompts was paying that regression on every prefill. Re-measured today at 256 tokens: 0.976
      * ms/token/layer bucketed against 0.745 with IN2_MOE_1T, and the per-token figure matches the 16-token case (0.71),
      * so the "batching" was the entire difference between short and long prompts. IN2_MOE_BATCH=1 restores it for A/B. */
-    if (n_tok >= 64 && getenv("IN2_MOE_BATCH") && !getenv("IN2_MOE_1T")) {
+    if ((n_tok >= 64 || (n_tok == 1 && getenv("IN2_MOE_BATCH_1T"))) && getenv("IN2_MOE_BATCH") && !getenv("IN2_MOE_1T")) {
         rc = in2_moe_batch(ctx, m, cfg, il, x, n_tok, out, Wr, cb, gs, ds);
         free(cb); free(gs); free(ds); free(gu); free(dn); free(g); free(act); free(eo);
         if (getenv("IN2_TIME"))
