@@ -47,6 +47,40 @@ __device__ __forceinline__ float nvfp4_val(unsigned c)
     return (c & 8u) ? -m : m;
 }
 
+/* Lane-partitioned: this lane handles blocks lane, lane+32, ... and the warp reduction in the caller sums the partials.
+ * The first version ignored the lane and computed the WHOLE row in every one of the 32 lanes, so the shuffle reduction added
+ * 32 copies and the result came out exactly 32x too large (measured max|d| 377501 against a reference of ~11800). */
+__device__ __forceinline__ float nvfp4_row_dot_lane(const unsigned char *row, int nb, const float *x, int n, int bstride,
+                                                    int lane)
+{
+    float acc = 0.0f;
+    for (int b = lane; b < nb; b += 32) {
+        const unsigned char *blk = row + (size_t) b * (size_t) bstride;
+        const int base = b * NVFP4_NE;
+        #pragma unroll
+        for (int s = 0; s < 4; ++s) {
+            const float d = nvfp4_scale(blk[s]);
+            const unsigned char *sub = blk + 4 + s * 8;
+            const int o = base + s * 16;
+            if (o >= n) break;
+            const float4 xlo = *reinterpret_cast<const float4 *>(x + o);
+            const float4 xhi = *reinterpret_cast<const float4 *>(x + o + 4);
+            const float4 xlo8 = *reinterpret_cast<const float4 *>(x + o + 8);
+            const float4 xhi8 = *reinterpret_cast<const float4 *>(x + o + 12);
+            float s0 = nvfp4_val(sub[0] & 0xF) * xlo.x + nvfp4_val(sub[1] & 0xF) * xlo.y +
+                       nvfp4_val(sub[2] & 0xF) * xlo.z + nvfp4_val(sub[3] & 0xF) * xlo.w;
+            float s1 = nvfp4_val(sub[4] & 0xF) * xhi.x + nvfp4_val(sub[5] & 0xF) * xhi.y +
+                       nvfp4_val(sub[6] & 0xF) * xhi.z + nvfp4_val(sub[7] & 0xF) * xhi.w;
+            float s2 = nvfp4_val(sub[0] >> 4) * xlo8.x + nvfp4_val(sub[1] >> 4) * xlo8.y +
+                       nvfp4_val(sub[2] >> 4) * xlo8.z + nvfp4_val(sub[3] >> 4) * xlo8.w;
+            float s3 = nvfp4_val(sub[4] >> 4) * xhi8.x + nvfp4_val(sub[5] >> 4) * xhi8.y +
+                       nvfp4_val(sub[6] >> 4) * xhi8.z + nvfp4_val(sub[7] >> 4) * xhi8.w;
+            acc += d * ((s0 + s1) + (s2 + s3));
+        }
+    }
+    return acc;
+}
+
 __device__ __forceinline__ float nvfp4_row_dot_s(const unsigned char *row, int nb, const float *x, int n, int bstride)
 {
     float acc = 0.0f;
@@ -133,7 +167,7 @@ __global__ void __launch_bounds__(256, 8) nvfp4_lane_kernel(const unsigned char 
     const int row = blockIdx.x * (blockDim.x >> 5) + warp;
     if (row >= N) return;
     const int lane = threadIdx.x & 31;
-    float v = nvfp4_row_dot_s(W + (size_t) row * (size_t) stride, nb_k, x, nb_k * 64, bstride);
+    float v = nvfp4_row_dot_lane(W + (size_t) row * (size_t) stride, nb_k, x, nb_k * 64, bstride, lane);
     #pragma unroll
     for (int off = 16; off > 0; off >>= 1) v += __shfl_down_sync(0xffffffffu, v, off);
     if (lane == 0) y[row] = v;
