@@ -4328,6 +4328,7 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
 /* Timed wrapper so EVERY return path is measured: the f16-lane early return, the kernel-branch success and the float
  * tail all go through here. in2_ent_sec[0] is therefore the whole nt entry cost, and the read counter inside is a
  * subset of it - the difference is kernel + dispatch + buffer setup. */
+long in2_nt_calls;   /* how many dense projections have run in this process: the ordering stamp for role calls */
 int in2_matvec_nt(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                   const float *X, int nt, int n_in, int n_out, float *Y)
 {
@@ -4338,6 +4339,7 @@ int in2_matvec_nt(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
     /* Every thread, not thread 0: the expert loop runs in parallel, so a thread-0-only timer reported one eighth of
      * the per-type cost and made a 192-call type look cheap. */
     const double _tw0 = (g_ph_on == 1) ? omp_get_wtime() : 0.0;
+    ++in2_nt_calls;
     const int rc = in2_matvec_nt_impl(ctx, t, X, nt, n_in, n_out, Y);
     if (_tw0 > 0.0) {
         const int ty = (t && t->info && t->info->ggml_type >= 0 && t->info->ggml_type < 64) ? (int)t->info->ggml_type : 63;
@@ -6626,6 +6628,11 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
             const double _g0 = in2_now();
             in2_moe_card_n = 0;
             in2_moe_card_open = 0;
+            if (getenv("IN2_ROLEORD")) {
+                double _h = 0.0;
+                for (int _i = 0; _i < d; ++_i) _h += (double) x[(size_t) t * d + _i] * (double) (_i & 15);
+                fprintf(stderr, "ROLE il=%d nt_calls=%ld xh=%.6f\n", il, in2_nt_calls, _h);
+            }
             const int grp_ok = in2_moe_gpu_group(ctx, &L->gate_up, idx, got, x + (size_t) t * d, g, d, 2 * DFF,
                                                  L->gate_up.info ? L->gate_up.info->ggml_type : -1);
             if (getenv("IN2_GPCNT")) {

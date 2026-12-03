@@ -7833,3 +7833,30 @@ So the honest state of this lever:
 Next measurement, and it is cheap: log the three activations' provenance on one layer -- whether slot k's input is computed
 before slot k+1's projection is issued, or whether all three are ready and merely issued in sequence. The second case is the
 one that pays, and it is visible in the call order alone, without a refactor.
+
+#### The roles are simultaneous (good), but they are the MoE, not the dense path -- so 2.99x was the wrong attribution
+
+`IN2_ROLEORD` stamps each role call with how many dense projections have run so far:
+
+    ROLE il=0 nt_calls=7  xh=113.164407
+    ROLE il=0 nt_calls=7  xh= 48.535899
+    ROLE il=0 nt_calls=7  xh=-304.859682
+    ROLE il=1 nt_calls=14 ...        (three more, all 14)
+    ROLE il=2 nt_calls=21 ...        (three more, all 21)
+
+Nothing runs between the three: all three activations exist before the first projection is issued. That is the case that
+pays, and it is now proven for the MoE roles.
+
+But the same log kills my attribution: only 7 dense projections separate one layer's roles from the next layer's, so the
+dense path is NOT run three times per layer. The three simultaneous calls are the MoE gate_up groups -- the thing the card
+already does -- and each layer then does 7 dense projections ONCE. So when I divided 2313.7 MB of dense traffic by 696 MB of
+per-layer dense weights and got 2.99x, I read a ratio as a repetition: the 3.0 is real as a number, but "three roles each
+re-read every dense weight" is not what produces it, and I have no measurement yet of what does. Candidates to check next,
+in order: the census may count the MoE's own dense projections (in2_matvec_quant and friends) alongside ty8 attention; the
+per-layer dense weight sum may be short by the shared expert's matrices if its tensors do not carry "exps" in the name; and
+the LM head and output norm are counted in one place and not the other.
+
+What survives from the batch idea, and it is worth having: the three MoE role activations are simultaneously available, so
+those CAN be stacked into one submission (one fence instead of three, the 71 us x 2 fixed cost I measured) -- a ~3.4 ms a
+token change with no fidelity risk, and a natural place to use the n_tok=3 kernel if the gate_up groups were ever done on
+the CPU.
