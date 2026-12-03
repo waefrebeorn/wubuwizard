@@ -6362,3 +6362,34 @@ every other claim here was gated: identical tokens and a numeric parity check ag
 
 That also explains the prefill numbers already in this file without contradiction: a 16-token prefill cost 16 single-token decodes because the expert
 path is single-token, not because batching is impossible.
+
+#### The refactor that reaches 200 tok/s, specified from the code (2026-12-03)
+
+Confirmed by reading the MoE block: it is **token-major**. Every expert call site inside the layer passes one token's activation --
+
+    :6208  in2_moe_gpu_group(ctx, &L->gate_up, idx, got, x + (size_t) t * d, g...)
+    :6244  in2_moe_gpu_probe(ctx, &L->gate_up, (int64_t) e * 2 * DFF * d, x + (size_t) t ...
+    :6309  (parity branch) in2_matvec_quant(ctx, &L->gate_up, ..., x + (size_t) t * d, ...)
+
+-- so the outer loop is over tokens `t`, and each token streams its own 8 experts (plus 8 down) from memory. A verification pass of 5 drafts therefore
+streams ~5 x 16 expert slabs, which is exactly the ~87 ms per token inside the pass that the measurement showed.
+
+**The change: make it expert-major.** For one layer and `nt` tokens:
+
+1. Route all `nt` tokens first, storing `idx[t][k]` and `w[t][k]` for k < got. The router is per-token work on a small tensor and is already computed per
+   token today, so this is a lift, not new arithmetic.
+2. Invert to a per-expert work list: for each of the ~64 experts, the list of tokens that selected it. With `nt = 16` and `got = 8` that is 128
+   selections over 64 experts -- nearly every expert is touched, and each is streamed **once**.
+3. For each expert, one slab read, then a GEMM of `[2*DFF x d]` against the gathered token rows (`in2_rows_q8_nt` already does exactly this shape at
+   `:2047`, calling `wubu_gemm_tandem_q8_nt`), writing into the per-token output rows.
+4. Down-projection the same way, then the weighted combine (the router weights are already per token).
+
+Weight streams per pass: **~64 experts once** instead of `nt x 16` times. At `nt = 16` that is the 3.6x with margin to spare, and it is the only route
+from 11.5 to 200 tok/s that the measurements leave open.
+
+Gates, in order, no exceptions: (a) identical `IDS` at `nt = 1` and `nt = 16` against the current path; (b) numeric parity per layer against the
+token-major result, like `GRPPARITY` does for the card path, because a gather bug produces plausible garbage; (c) only then the timing, interleaved,
+repeated, and reported even if it disagrees.
+
+Not attempted in this session: the tree is green and the remaining context is better spent on the specification than on a half-applied edit to a 7,210-line
+forward pass. The next session starts here, with `in2_rows_q8_nt` as the batch primitive and `:6208`/`:6244`/`:6309` as the call sites to invert.
