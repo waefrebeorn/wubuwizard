@@ -5700,3 +5700,27 @@ disagreeing with the file. Six days were spent on the kernel, the comparator, th
 correct the whole time. The lesson is the one this file keeps relearning in a new costume: **when a device path disagrees with the host
 on identical inputs, check that the inputs are identical before checking the arithmetic.** The cheapest test that separates them is
 printing the first bytes each path reads. It would have taken one afternoon.
+
+#### Correct is not the same as fast: the fixed down path measured 1.5x SLOWER, so it stays opt-in (2026-12-03)
+
+With the byte fixed and `IDS` matching the CPU lane, the 64-token prefill A/B, two runs each, identical every time:
+
+    CARD  run1  TIMING: 1 tokens in 5.4s = 0.18 tok/s
+    CPU   run1  TIMING: 1 tokens in 3.6s = 0.28 tok/s
+    CARD  run2  5.4s
+    CPU   run2  3.6s
+
+and the expert-work split says why:
+
+    CARD default : gu=85.7% act=0.5% dn=13.6%  (10.576 s of expert work)
+    CPU opt-out  : gu=68.9% act=0.5% dn=30.5%  (12.489 s of expert work)
+
+The down share of *thread-time* drops from 30.5 % to 13.6 % -- the GEMM really is cheaper on the card -- while total wall time gets 50 %
+worse. The difference is the round trip: every call stages that expert's activations over pageable PCIe (15.3 GB/s) and copies the 2304-float
+result back, once per layer, and the GPU product (2304x1152) is too small to amortise it. Local work got faster and the whole got slower,
+which is the same shape as the earlier `q2b` result and the same lesson: **a part-level improvement is not an end-to-end improvement until
+the join is paid for.**
+
+So `IN2_DOWN_CARD` stays opt-in. What would earn the default is not a faster kernel -- the kernel is proven and correct -- but keeping the
+activations resident and the result on device across the layer, so the join disappears. That is the next design question, not a retry of
+this one.

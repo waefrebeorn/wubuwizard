@@ -6117,11 +6117,14 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
              * PARTS share dn 42.3 % -> 20.6 %, expert thread-time 9.190 s -> 3.327 s. But IDS diverges at token 31 against the CPU
              * lane, so the answer is wrong -- consistent with the note above about a NaN entering at the consumer. Speed without
              * parity is not a result, so it stays behind a flag until the divergence is explained. */
-            const int q2b = (ty_dn == 42) && !getenv("IN2_DOWN_NO_CARD");   /* default ON: the -1 offset is fixed */
+            /* CORRECT since the -1 offset fix (IDS matches the CPU lane) but SLOWER: measured 5.4 s vs 3.6 s on a 64-token prefill,
+             * because every call stages activations out and results back over pageable PCIe for a 2304x1152 product. Opt-in until the
+             * activations stay resident on the device; correctness alone does not earn a default. */
+            const int q2b = (ty_dn == 42) && getenv("IN2_DOWN_CARD");
             /* NVFP4 (type 40) down layers: 36 B per 64 values, twice the bytes of the Q2_0 layers, and they had no card path at all
              * until wubu_cuda_resident_nvfp4_multi (proven at rel 7.6e-08 against dequantize_row_nvfp4). Same per-expert shape as
              * the Q2_0 path -- only the symbol and the block size differ, both taken from ty_dn. */
-            const int nv4b = (ty_dn == 40) && !getenv("IN2_DOWN_NO_CARD");
+            const int nv4b = (ty_dn == 40) && getenv("IN2_DOWN_CARD");
             const int grp_ok = in2_moe_gpu_group(ctx, &L->gate_up, idx, got, x + (size_t) t * d, g, d, 2 * DFF,
                                                  L->gate_up.info ? L->gate_up.info->ggml_type : -1);
 #ifdef _OPENMP
