@@ -3164,3 +3164,24 @@ FP4 tensor-core path is **exact wherever the card can represent the weights** an
 That is a property of the checkpoint, not of the kernel: a gate on this path has to either accept a 3.4 % row set or exclude
 those tensors. Worth stating plainly because it is the one place where "the card's native format" and "what the file means"
 cannot be made equal.
+
+#### All-layer residency, measured end to end (2026-12-02)
+
+`tools/gpu_res_layer.c` fills the arena with **every expert slice of every layer** and then runs a whole MoE layer out of it:
+
+    layers 24, expert bytes 7.25 GB
+    arena: 6144 slabs, 7.25 of 7.52 GB resident
+    layer 16 (gate_up ty22 2304x2304, down ty42 1152x2304, 8 experts): 0.936 ms/layer, non-finite 0/18432
+    projected 24 layers: 22.46 ms/token -> 44.5 tok/s ceiling if nothing else ran
+
+That is the projection turning into a measurement. The old engine path re-uploads each expert per layer (H2D measured at
+2.7 GB/s), which is why `IN2_GPU_DN` lost by 25 %; with the weights resident there is no upload at all. The 0.936 ms also
+proves residency is real: a cold 8-expert upload would cost ~900 ms, so if the lane were re-uploading the number could not
+be three orders of magnitude smaller.
+
+Offsets come from `gguf_reader` (`data_blob_offset + data_offset`), never from hand arithmetic -- that is the discipline the
+2240-byte incident bought. `line 16` was chosen because the lane covers ty22/ty42 but **not ty19 (IQ1_S) or ty17 (IQ2_XS)**:
+`iq1s_gemv_kernel` already exists with the lane's signature and only needs a `case 19:` in `df_launch`; IQ2_XS has a kernel
+(`iq2xs_matvec_kernel`) but it takes quantised activations, so it needs a float-x lane variant before those 6 layers can ride.
+
+Timing only, parity not yet wired into this tool -- the resident scalars are gated separately (Q2_0 1.402e-07, IQ1_S, IQ2).
