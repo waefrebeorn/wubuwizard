@@ -3353,3 +3353,27 @@ dense parts) is where the engine's time actually goes, and no amount of expert r
 
 Two things this leaves standing: the residency machinery is correct and gated (24/24 parity, copy-free by ident, keepable for
 a future where the working set exceeds the card), and the engine's real bottleneck is not the experts.
+
+#### Where the 100 ms actually goes: the CPU MoE, not attention (2026-12-02)
+
+`IN2_TIME=1`, 6 tokens, one layer line each:
+
+    moe L6  0.002s [fused] route=0 zero=0 gu=6 act=0 dn=3 acc=0 ms      <- 2 ms/layer, x24 = ~48 ms/token
+    moe L16 0.002s [fused] route=0 zero=0 gu=8 act=0 dn=3 acc=0 ms
+    ROWSQ8 ty=16 128 calls 0.056 s = 433.9 us/call (n_out=2304 n_in=2304)
+    ROWSQ8 ty=17 128 calls 0.041 s = 318.0 us/call
+    ROWSQ8 ty=19 128 calls 0.046 s = 361.4 us/call
+
+Two things this settles, and one it corrects:
+
+1. The engine's MoE is **~48 ms/token on the CPU** (2 ms x 24 layers), not the 13 ms the card needs. So the earlier statement
+   "MoE is only 13 % of a token" was wrong -- it described the *card's* number, not the engine's. The engine's MoE is roughly
+   half of a 100 ms token, which is why residency "not helping" was the wrong conclusion to draw from the A/B: the GPU path was
+   already failing to beat the CPU path for a different reason.
+2. `ROWSQ8` at **434 us/call** for a 2304x2304 row is 5.3 M MAC in 434 us = **12 GMAC/s** -- an order of magnitude below what an
+   AVX2 dot should reach. This is the q8 quantise-then-dot path, and it is called ~128 times per type per run.
+3. `route=0` on every layer: the routing time is not even measurable, so attention/routing are not where the time is either.
+
+The lever is therefore the per-expert q8 row path and the 8-way expert loop, both of which are CPU-side and both of which the
+card already does in 0.54 ms/layer. The 4 % residency penalty measured a few minutes ago is noise next to a 35 ms gap that is
+sitting there unclaimed.
