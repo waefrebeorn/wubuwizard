@@ -5190,3 +5190,21 @@ Four dead-or-broken switches found in this file today, all by running the thing 
 2. `wubu_cuda_resident_iq2_group_q8k` -- same, so `qb8` was never filled.
 3. `wubu_cuda_resident_iq2_group_q8k_fused` -- same, so `use_fused` could never be true.
 4. non-fused q8_K -- reachable, and segfaulted.
+
+#### ONE ARITHMETIC: the hi/lo integer dot is the only dot now -- no float variant, no parity tax (2026-12-03)
+
+The user is right and this file had already recorded the evidence without acting on it. Earlier entry: *"the hi/lo nibble handling is correct
+where I checked it"* -- IQ2_S `db[0]=lo, db[1]=hi`, Q2_0 `(q-1)*d`, 18 B / 64 values, `(qs[j>>2] >> ((j&3)*2)) & 3` -- and *"the actual
+asymmetry is arithmetic, not layout"*: `q2q8_row_dot` (dp4a on packed codes, **bit-exact**) was exported and had **no callers**, while the lane
+ran a float variant. That is exactly the speed-and-parity waste: two arithmetics for one matrix, the exact one reachable only by a flag.
+
+So the float-input group path is gone. `qb8` is built unconditionally (q8_K blocks, one per layer, shared by the 8 experts) and the fused
+integer kernel runs, with the CPU lane as the only fallback if the symbol is absent. No QUANT/NOQUANT choice remains -- a switch that had a
+correct position and a wrong position was itself the defect.
+
+Verified after the change:
+* `IDS` **identical** to the CPU path on the same prompt (diff clean).
+* GRPPARITY `rel = 8.505e-08 .. 1.614e-07` -- f32 rounding on the final scale, i.e. the integer dot is exact by construction.
+* 256-token prefill: `mlp_moe 5.419 s vs 6.325 s CPU` (**-14.3 %** on the expert block), `sum 10.222 s vs 11.195 s` (**-8.7 %** end to end).
+
+That is the first measured prefill win from the card on this model that carries an exact-arithmetic proof and identical tokens at the same time.

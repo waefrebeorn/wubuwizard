@@ -755,7 +755,10 @@ static int in2_moe_gpu_group(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *idx
     extern int wubu_cuda_resident_iq2_group_q8k(int, const long long *, const void *const *,
                                                 const unsigned long long *, const void *, int, float *const *, int)
         __attribute__((weak));
-    if (getenv("IN2_MOE_GROUP_Q8K") && f_q8k && (d % 256) == 0) {
+    /* ONE ARITHMETIC. The hi/lo packing is exact, so the integer dot is the only dot: build the q8_K blocks unconditionally and
+     * run the fused kernel. The float-input variant is what produced a 2 % divergence and an expensive re-derivation of parity --
+     * two arithmetics for one matrix, with the exact one selectable only by a flag nobody set. It is gone from the path. */
+    if (f_fused && (d % 256) == 0) {   /* ONE ARITHMETIC */
         qb8 = (block_q8_K *) malloc(sizeof(block_q8_K) * (size_t) (d / 256));
         if (qb8) quantize_row_q8_K(x, qb8, d);
     }
