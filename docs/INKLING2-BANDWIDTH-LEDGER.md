@@ -8324,3 +8324,24 @@ the build-script arch detection): `make -k -j6 test` reports **14 passed, 0 fail
 tests (5.551e-06 max|d|) and the shipping-lane KL gates.
 
 Steady state is now 79 ms a token (12.7 tok/s): moe 40.5, nt 18.0, OUTSIDE 21 (of which the head is now 4, down from 10).
+
+#### The expert shader's threads-per-row is already at its best value, and the sweep also shows it changes the arithmetic
+
+The Vulkan expert kernel runs at 38 GB/s (10.95 MB a visit in 289 us of device time) against 262 GB/s on a copy, and the
+shader explains it: every weight is a shared-memory table gather (as_[gidx], eight per 256-weight block), so the inner loop
+is LUT-gather bound, not bandwidth bound. The only runtime knob that touches that is SPLIT, the number of threads sharing a
+row, which the generator bakes into the .comp as `#define SPLIT`. Swept by regenerating and recompiling the two shaders only
+(the .spv is loaded at runtime, so no C rebuild), warm, 96 tokens, alternating:
+
+    SPLIT=4 (shipped)   8.73 / 8.70 tok/s   tokens ... 57262 149880
+    SPLIT=8             8.60 / 8.51         tokens ... 57262 149880
+    SPLIT=2             8.53               tokens ... 49879 151339   <-- different sequence
+
+Two results, one of them a warning. Four threads a row is the best of the three, so the knob stays where it was -- but SPLIT
+is not numerically neutral: at 2 the summation order changes enough to change the token sequence, while 4 and 8 agree. Any
+future experiment on this shader has to report which sequence it produced, because "same speed, different answer" is exactly
+the kind of change that would otherwise be recorded as free.
+
+The 38 GB/s ceiling itself is not reachable by tuning: it needs a different decode (int8 weights + dp4a, or a coarse grid
+that turns the gather into arithmetic), which is a kernel rewrite rather than a knob. That is the honest state of the expert
+lane: it is 5x off the card's rate, and it is the largest block in the token at 40.5 ms.
