@@ -8550,3 +8550,26 @@ So the ordered plan, in descending leverage:
    token, whereas the round trips alone are worth ~17 ms.
 
 Instrumentation committed so the next reader starts from numbers, not from "the moe takes a third".
+
+#### Down projection on Vulkan: neutral again (2nd independent A/B), so fusion is the only lever left
+
+`wubu_vk_q20_group` already exists (Vulkan, multi-expert, Q2_0 18-byte/64-elem) and IN2_DN_VK routes the down projection
+to it. A/B, same binary, alternating, 30 tokens, identical IDS both sides:
+
+    rep0  base 5.462 s moe / 4.636 s card   |  dn-vulkan 4.093 / 3.260     (base was a cold-upload outlier)
+    rep1  base 4.107 s moe / 3.260 s card   |  dn-vulkan 4.120 / 3.280     -> neutral, again
+
+So moving the down projection between the CUDA entry and the Vulkan kernel does not change the phase, for the third time
+(IN2_GPU_DN neutral, IN2_DOWN_CARD regression, IN2_DN_VK neutral x2). The reason is now measured rather than argued: the
+phase is not dominated by WHICH kernel does the down work, but by the number of submit+fence round trips around it -- 48
+per token, two per layer, one API each.
+
+Therefore the only remaining Vulkan-side lever is structural: record gate_up -> act -> down as ONE command buffer with one
+submit and one fence per layer (48 -> 24 round trips). Prerequisites, in order:
+ 1. an `act` compute shader (silu(gate) * up) writing the activation to a DEVICE buffer, because the CPU silu is what
+    currently forces the fence between gate_up and down;
+ 2. the Q2_0 group kernel reading its activations from that device buffer instead of the f32 host arrays;
+ 3. a lane entry that records all three dispatches with the two COMPUTE->COMPUTE barriers the Vulkan guide specifies
+    (srcAccess SHADER_WRITE, dstAccess SHADER_READ), then one submit and one fence.
+No CUDA migration: the user's steer is Vulkan, and CUDA graphs are unsafe on sm_120 laptops anyway (llama.cpp issue
+27330: RTX 5090 sm_120, Xid 8 channel hangs, workaround is disabling graphs entirely).

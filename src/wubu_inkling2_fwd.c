@@ -6816,18 +6816,6 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
             const int grp_ok = in2_moe_gpu_group(ctx, &L->gate_up, idx, got, x + (size_t) t * d, g, d, 2 * DFF,
                                                  L->gate_up.info ? L->gate_up.info->ggml_type : -1);
             in2_w_card += in2_now() - _g0;   /* the visit itself, fence wait included */
-            if (getenv("IN2_GPCNT")) {
-                static double _gs = 0.0; static long _gn = 0; static double _gx = 0.0;
-                #pragma omp atomic
-                _gs += in2_now() - _g0;
-                #pragma omp atomic
-                ++_gn;
-                const double _gd = in2_now() - _g0;
-                #pragma omp critical
-                if (_gd > _gx) _gx = _gd;
-                if ((_gn % 64) == 0) fprintf(stderr, "GPCNT calls=%ld total=%.3f s avg=%.3f ms max=%.3f ms\n",
-                                             _gn, _gs, _gs / (double)_gn * 1e3, _gx * 1e3);
-            }
             /* Two passes over one expert body. The card is already working (begin() left the submission open), so the CPU
              * takes the experts the card did NOT take; then collect, then finish the card's experts with their activation
              * and down projection. Splitting the visit in half is what makes the card's latency invisible instead of eight
