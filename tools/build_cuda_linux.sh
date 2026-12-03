@@ -22,7 +22,8 @@ SRCS=(
   src/wubu_cuda_bridge.cu
   src/wubu_cuda_quant.cu
   src/wubu_cuda_iq2.cu
-  src/wubu_cuda_q2_0.cu     # the resident per-type matvecs the engine binds by name (q8/q6k/iq2/iq4xs/q2k/q4k/q5k)
+  src/wubu_cuda_q2_0.cu
+  src/wubu_cuda_pool.cu     # the resident per-type matvecs the engine binds by name (q8/q6k/iq2/iq4xs/q2k/q4k/q5k)
   src/wubu_cuda_attn_ops.cu  # rope_kernel + wubu_cuda_attn_dev, referenced by the quant/bridge objects
 )
 

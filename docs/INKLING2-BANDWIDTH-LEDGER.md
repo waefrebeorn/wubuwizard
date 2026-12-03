@@ -2916,3 +2916,24 @@ resident weights -- and the reachable figure is the better one.
 
 Against the measured CPU cost of the same matvecs (1.53 ms of wall per layer), 0.598 is **2.56x**, and 24 all-expert-resident
 layers put the MoE at **14.4 ms a token against ~37 ms today, i.e. 110 ms -> ~88 ms, about 11.4 tok/s (+26%)**.
+
+### The residency arena exists and holds the whole expert set (2026-12-02)
+
+`src/wubu_cuda_pool.cu` -- one cudaMalloc, a bump allocator, and a slab table keyed by the **full 64-bit ident** with linear
+probing, so a collision cannot return another expert's weights the way the q2_0 slot cache did. `wubu_cuda_res_pool_put()`
+uploads once and returns the device pointer; `get()` returns NULL for a miss, which callers must treat as a miss and fall back
+from, never as zeros.
+
+    arena 7600 MiB
+    filled 88 slabs, 7.25 GB in 2.7 s = 2.7 GB/s   (the malloc-per-slab path measured 1.7 GB/s)
+    arena: 88 slabs, 7.25 GB of 7.97 GB
+    every ident resolved to its own pointer; a non-resident ident returned NULL
+
+Two things learned the hard way: the first version was named `wubu_cuda_pool_*` and **failed to link**, because
+`wubu_cuda_pool_stats(void)` already exists in `wubu_cuda_quant.cu` as a different function -- two `extern "C"` definitions
+of one name is a link error, and the rename to `res_pool` is the fix, not a shadow. And reserving 7600 MiB leaves only
+**0.10 GB free of 8.18 GB**, so the engine's arena should be sized ~7.55 GB: the slabs need 7.25 GB and the headroom has to be
+there before the first kernel runs.
+
+The remaining work is engine-side and mechanical now: load the mapping into the arena at open (2.7 s), then have the layer path
+call the two device-pointer kernels with pool pointers and one sync per stage.
