@@ -319,10 +319,17 @@ static entry *stage_pack(int64_t id, int ty, int n_rows, int n_in, int nblk,
     entry *e = NULL;
     if (getenv("IN2_VK_DEBUG")) fprintf(stderr, "stage_pack: id=%lld ty=%d rows=%d nblk=%d wb=%zu sb=%zu dev=%p\n",
                                        (long long) id, ty, n_rows, nblk, wbytes, sbytes, (void *) L.dev);
+    /* HOST_CACHED for the staging copy as well: a plain memcpy into write-combined memory ran at 1.07 GB/s and turned the
+     * one-off 4.3 GB upload into 4.3 s, which is a third of a hundred-token run. Cached system memory copies at RAM
+     * speed and the device still reads it across PCIe. */
     if (!buf_make((VkDeviceSize) wbytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                  1, &sw, &swm, &swm_map) &&
+        !buf_make((VkDeviceSize) wbytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1, &sw, &swm, &swm_map)) goto done;
     if (!buf_make((VkDeviceSize) sbytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1, &sws, &swsm, &swsm_map)) goto done;
+                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
+                  1, &sws, &swsm, &swsm_map)) goto done;
     if (getenv("IN2_VK_DEBUG")) fprintf(stderr, "  staging ok, copying %zu + %zu\n", wbytes, sbytes);
     memcpy(swm_map, pw, wbytes);
     memcpy(swsm_map, ps, sbytes);
@@ -357,6 +364,9 @@ static entry *stage_pack(int64_t id, int ty, int n_rows, int n_in, int nblk,
     vkWaitForFences(L.dev, 1, &L.fence, VK_TRUE, UINT64_MAX);
     vkResetFences(L.dev, 1, &L.fence);
     L.upload_s += vk_now() - t0;
+    if (getenv("IN2_VK_STATS"))
+        fprintf(stderr, "VKUPLOAD ty=%d %.1f MB in %.0f ms (%.2f GB/s)\n", ty, (double) (wbytes + sbytes) / 1e6,
+                (vk_now() - t0) * 1e3, (double) (wbytes + sbytes) / (vk_now() - t0 + 1e-9) / 1e9);
     L.uploads++;
     L.cache_n++;
 

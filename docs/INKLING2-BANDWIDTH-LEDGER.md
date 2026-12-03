@@ -7424,3 +7424,33 @@ recorded as the cause.
 
 Next: the upload rate (1.07 GB/s is one third of PCIe), then `dn` -- the down projection is still on the CPU and is now
 98 % of the remaining expert work.
+
+#### Correction, same session: the upload was the win, not the lane -- and the lane alone cannot win
+
+Two numbers, both true, and the second one is the one that counts.
+
+**Upload: 1.07 -> 17.2 GB/s.** The staging buffers were HOST_COHERENT only, so `memcpy` into write-combined memory ran at
+1.07 GB/s and 4.29 GB took 4.3 s. Asking for HOST_CACHED as well (with a coherent fallback) gives 17-19 GB/s and the
+same upload takes **0.25 s**. Every short run before this was measuring the upload.
+
+**The lane is at parity, not ahead.** 96 tokens against the CPU, interleaved:
+
+    unlocked clocks   mlp_moe 6.784 s   total 14.0 s   6.83 tok/s      (CPU 5.660 / 12.7 / 7.59)
+    clocks locked 2 GHz  mlp_moe 5.951 s   total 12.9 s   7.47 tok/s
+    CPU baseline      mlp_moe 5.660 s   total 12.7 s   7.59 tok/s
+
+The 256-token run that showed 8.21 against 7.41 was the same code with the 4.3 s upload still in it; the difference
+between it and this one is GPU clocks -- an idle RTX 5050 idles at 180 MHz, and a layer visit that arrives once every
+two milliseconds never gets it to boost. Locking the clocks recovers 0.79 s of the 1.13 s gap.
+
+**Why parity is the ceiling here, arithmetic included.** gu is 2.08 G weights a token. Single-threaded the CPU needs
+342 ms for it; eight threads, ~43 ms. The card moves the same weights as 0.536 GB and does it at 55 GB/s = **9.7 ms**.
+So the card is ~4x cheaper in principle and total moved by 13 ms/token, not 33. The missing 20 ms is 51 calls a token of
+submit-and-wait latency that no one is filling -- the CPU threads sit idle while the card works, and the card sits idle
+while the CPU works.
+
+That is the shape of the next fix and it is not a faster kernel: **split the eight experts, four to the card and four to
+the CPU, in the same wall time.** The lane already takes an arbitrary `idx`/`n_exps`, so it needs an async submit and a
+late wait, and the engine needs to run its existing loop over the other half. Until then the honest reading is that the
+card and this CPU decode the same bytes at about the same speed, and offloading cannot beat a machine that is already
+using all eight cores -- only running both at once can.
