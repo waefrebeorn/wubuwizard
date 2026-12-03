@@ -4590,3 +4590,27 @@ Verified working invocation for anyone continuing this:
     LD_LIBRARY_PATH=. ./llama-cli -m <gguf> -p "<prompt>" -n 20 --temp 0 -ngl 20 -st --no-display-prompt
 (`-ngl 20` because `-ngl 99` needs 7847 MiB against 7799 available; `-st` is what stops it dropping into the interactive loop, and the
 whole output is on stdout with the banner lines filtered.)
+
+#### The external oracle now exists and the CPU path MATCHES it (2026-12-03)
+
+`tools/ref_oracle.sh` runs the reference implementation (`llama-simple`, raw prompt, no chat template, CPU `-ngl 0`, greedy) and this
+engine on the same prompt. Reference output, verbatim:
+
+    The capital of Kazakhstan, Astana, is a city of contrasts. It is a city of modernity and tradition, of gleam...
+
+This engine's continuation from the same prefix:
+
+    The capital of Kazakhstan, Astana, is a city of contrasts. It ...
+
+**Same words, from a foreign engine, on the same weights.** So the CPU path is no longer validated only by itself: CORRECTION 4's concern is
+answered for the text span, and "golden" ids can now be called a verified baseline for that span rather than an assumption.
+
+Two format facts the harness has to live with, recorded so nobody re-learns them:
+* `llama-cli` is the WRONG oracle -- it applies the model's chat template and opens a reasoning block ("[Start thinking] The user asks..."),
+  answering a different prompt. `llama-simple` is the right one and is one cmake target away.
+* the reference prints **text**, this engine prints **token ids** plus a per-token trace. Comparing them needs a detokeniser in this tree;
+  until it exists the harness reports both sequences side by side and the comparison is on the text span the reference covers.
+
+Verified invocation, both sides:
+    ./tools/ref_oracle.sh "The capital" 24
+    (reference: llama-simple -m <gguf> -n 24 -ngl 0 "<prompt>"; ours: ./inkling_gen 24 371 151451)
