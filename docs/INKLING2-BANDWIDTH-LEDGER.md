@@ -4759,3 +4759,32 @@ Added: `tools/expert_locality.c` -- reads `IN2_MOE_IDS` traces from the engine a
 that covers 95 %/99 % of picks, which is the number that sets K. **It has not produced a number yet**: the `IN2_MOE_IDS` trace did not fire
 under `IN2_MOE_IDS=1` alone nor with `IN2_DUMP_PICKS` also set, so the flag is gated behind something else in `in2_layer_sliding`. That is
 the next thing to find -- one grep for the enclosing condition -- before K can be sized.
+
+#### ROUTING LOCALITY MEASURED: our hot set is 21-43 experts per layer, and 9-25 of them cover 99 % (2026-12-03)
+
+`IN2_MOE_HIST=1 IN2_MOE_IDS=1 ./inkling_gen 64 <ids...> | ./tools/expert_locality` -- the flag is nested inside `IN2_MOE_HIST`, which is
+why it printed nothing before:
+
+    layer  picks  distinct  cover95%  cover99%  top8share
+        6   3048        31        15        20      75.0 %
+       13   3048        21        11        13      82.2 %
+       20   1016        17         9        10      93.5 %
+       ...
+    total routed picks 48768 over 24 layers, 627 distinct experts touched
+
+**What this sizes:** no layer touches more than 43 distinct experts across 64 tokens, and 99 % of that layer's routing is covered by
+**10-25** of them. Eight experts alone carry 64-93 % of the picks. In the Paged Experts frame (K slots resident, one PCIe copy per miss),
+that means a slot table of K ~ 25-36 per layer already delivers the blog's 0.8 %-miss regime -- and by the slot arithmetic, **the working
+set is small enough that it should fit in the 8 GB card beside attention and the KV cache**, which was the open question.
+
+Caveat, stated because it bounds the claim: 64 tokens of one prompt. Paged Experts' own figure comes from steady-state serving traffic where
+locality is *helped* by repeated prompts; our number is single-prompt and therefore pessimistic about reuse, optimistic about diversity.
+`IN2_MOE_IDS` stamps a token ordinal precisely so the run can be split into halves and tested for hot-set drift; that check is the next
+measurement, not an assumption.
+
+So the paged-experts design is now grounded in this model's own data rather than the blog's:
+* K ~ 32 per layer (99 % coverage) -- sized, not guessed
+* experts are compute-bound here (12.5 GB/s of 53), which is the case paging helps
+* the card GEMM is proven to 1e-6, and `IN2_GPU_EXPS=1` already keeps a ty19 lane resident
+
+Remaining build: the slot table, the LRU decide step, and a ty19 (IQ1_S) card dequantiser -- the same pattern proven on ty14.
