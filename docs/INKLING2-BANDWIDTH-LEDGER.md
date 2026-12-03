@@ -5208,3 +5208,25 @@ Verified after the change:
 * 256-token prefill: `mlp_moe 5.419 s vs 6.325 s CPU` (**-14.3 %** on the expert block), `sum 10.222 s vs 11.195 s` (**-8.7 %** end to end).
 
 That is the first measured prefill win from the card on this model that carries an exact-arithmetic proof and identical tokens at the same time.
+
+#### Down projection is 42.3 % of the expert block and still on the CPU -- and it cannot be fixed by swapping a call (2026-12-03)
+
+`IN2_PARTS=1`, 64-token prefill with the card `gu` path live:
+
+    PARTS share : gu=56.8 %  act=0.8 %  dn=42.3 %  acc=0.1 %   (of 9.190 s of expert work)
+    PARTS macs  : ty8=55.32G ty17=43.49G ty19=21.74G ty22=19.03G ty40=20.38G ty42=44.85G
+
+So the first card win (-14.3 % on mlp_moe) came from `gu` alone; **`dn` is the other 42.3 %** and it is still CPU. Note also that ty19 really is
+in the mix (21.74 G MACs), alongside ty17/ty22 -- the expert set is not one type.
+
+Why it is not a one-line change: the down matvec at `:6164` sits **inside** the per-expert `for (int k = 0; k < got; ++k)` loop, so handing it
+to `in2_moe_gpu_group` would dispatch got=1 per call -- the exact per-call overhead shape that made the group path 17 % slower in the first
+place. The fix is a hoist: run gate/up for all 8 experts, the activation for all 8, then **one** group call for down over the 8 activation
+vectors, then accumulate. That is a loop restructure around `:6153-6166`, not a call swap, and it touches the accumulation order, so it needs
+its own IDS check afterwards.
+
+Sequencing, with the same discipline that the last three fixes needed:
+1. Hoist the down projection out of the per-expert loop and issue one group call for the 8 experts.
+2. Prove `IDS` identical to the CPU lane on the same prompt (the exact check that caught the 2 % before).
+3. Then measure: expected effect is up to -42 % of the remaining expert time, i.e. mlp_moe 5.419 s -> ~3.5-4 s, if the group call's overhead
+   stays where it is now that residency is warm (214 uploads / 34,602 hits at 256 tokens).
