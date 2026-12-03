@@ -4168,3 +4168,26 @@ It also finally explains the number that started this session: 11.5 tok/s decode
 9200.0 GB/s... measured directly: 800 MB x 11.5/s = 9.2 GB/s of *effective* weight traffic, because most
 blocks are read once per token and the model is 21 GB -- the engine is nowhere near streaming its weights at DRAM speed end to end,
 which means the remaining gap is scheduling and per-call overhead, not bandwidth on the critical path.
+
+#### The DRAM ceiling is verified by its own prediction: flat from 8 to 24 threads (2026-12-03)
+
+A bandwidth ceiling makes one falsifiable promise -- more threads must not help. Testing it:
+
+    threads=8  ty8=50.0 GMAC/s     threads=16  ty8=47.9 GMAC/s
+    threads=12 ty8=50.0 GMAC/s     threads=24  ty8=48.5 GMAC/s
+
+Flat to within noise, and 24 threads is marginally *worse* than 8. 16 physical cores cannot add a single GMAC/s to the dense path.
+At 1.0625 B/value that is **53.1 GB/s sustained** -- the machine's real DRAM bandwidth for this pattern, not a theoretical figure.
+
+So the dense half of this engine is finished on this CPU. Not "needs a better kernel", not "needs more parallelism" -- **saturated**, and
+the only three ways forward are all byte-reduction or device-change:
+
+1. fewer bytes per weight (4-bit storage: Q8_0's 1.0625 B/val down to ~0.55 -- would nearly double the ceiling)
+2. different memory (the card: 496 GB/s vs 53, an order of magnitude, but residency cannot hold 21 GB)
+3. fewer bytes read per token (expert caching, so the dense repeated read is the only DRAM traffic)
+
+And the MoE is the opposite case at 0.258 B/val and 12.5 GB/s of a 53 GB/s budget -- 4x of headroom under the ceiling, so it is
+compute-bound and *can* be improved by instructions alone.
+
+This is the end of the "optimise the CPU kernel" line of work, stated with a measurement that predicted its own result. Every remaining
+token/second on this hardware is either bytes or the GPU.
