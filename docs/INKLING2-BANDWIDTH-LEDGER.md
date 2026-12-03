@@ -5178,3 +5178,15 @@ Count of dead switches found in this file so far: **three** (`group`, `group_q8k
 a weak symbol reads as a legitimate NULL and every counter reports the resulting zero as a measurement. The general fix, when the next one is
 suspected: grep for `__attribute__((weak))` in this file and resolve every one of them through `in2_cuda_mod()`, or stop using weak externs for
 this library entirely.
+
+#### The crashing combination is now unreachable (2026-12-03)
+
+Non-fused q8_K reproduced at **exit 139 (segfault)** on 8 tokens; the fused kernel at the same shape answers at rel 8.5e-08. Rather than
+document the broken option, `use_fused` is now `qb8 && f_fused` -- asking for q8_K gets the fused kernel, and there is no switch that reaches
+the segfault. Verified: same command now exits 0 with `GRPPARITY rel = 8.505e-08`.
+
+Four dead-or-broken switches found in this file today, all by running the thing instead of reading it:
+1. `wubu_cuda_resident_iq2_group` -- weak extern vs unlinked lib, never ran.
+2. `wubu_cuda_resident_iq2_group_q8k` -- same, so `qb8` was never filled.
+3. `wubu_cuda_resident_iq2_group_q8k_fused` -- same, so `use_fused` could never be true.
+4. non-fused q8_K -- reachable, and segfaulted.

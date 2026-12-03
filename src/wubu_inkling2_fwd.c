@@ -762,7 +762,10 @@ static int in2_moe_gpu_group(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *idx
     extern int wubu_cuda_resident_iq2_group_q8k_fused(int, const long long *, const void *const *,
                                                       const unsigned long long *, const void *, int, float *const *, int)
         __attribute__((weak));
-    const int use_fused = qb8 && f_fused && getenv("IN2_MOE_GROUP_FUSED");
+    /* Q8K WITHOUT FUSED SEGFAULTS (exit 139, reproduced on 8 tokens): the non-fused q8_K kernel is broken, the fused one is not
+     * (rel 1.614e-07). So the safe choice is not offered -- asking for q8_K gets the fused kernel, and the crashing combination is
+     * unreachable rather than merely discouraged. */
+    const int use_fused = qb8 && f_fused;
     const double _t0 = in2_now();
     const int _rc = use_fused
         ? f_fused(got, ids, ws, wbs, qb8, d, ys, n_out)
