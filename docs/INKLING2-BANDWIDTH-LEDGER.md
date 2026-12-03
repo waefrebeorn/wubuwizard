@@ -7044,3 +7044,29 @@ the kernel underneath it at 6.463e-08 for its own definition.
 The envelope is a knob (`IN2_SHIP_KL_MAX`, default 1e-3, ~3x above the worst measured 3.56e-04) because it is a
 measurement, not a law. The exact lane keeps the strict standard, so precision bugs are still caught -- the shipping
 lane exists to catch gross breakage while tolerating the trade it is named for.
+
+#### Why the exact ty8 lane is 29 % slower, and the only lever left on it (2026-12-03)
+
+`in2_dot_q8_0_f32` (gguf_reader.c:867) is already the right algorithm and is already vectorised: `target("avx2,fma")`,
+32 elements per block in four 8-wide steps, `_mm256_cvtepi8_epi32` -> `_mm256_cvtepi32_ps` -> `_mm256_fmadd_ps`, block
+scale applied as one `mul` per 8. It is the same shape llama.cpp's CUDA uses for the batch-1 case (unsloth PR #448:
+"the Q8_0 weights are dequantized in registers (int8 to float through a byte permute, no I2F) and dotted with the F32
+activations directly, so src1 is never quantized"), which is the reference's own answer to paying the q8_1 quantise.
+
+So the 29 % (7.99/7.89 vs 6.17/6.18 tok/s) is **instruction density, not implementation sloppiness**:
+
+    exact lane, per 8 elements   1 load (8 B) + cvtepi8_epi32 + cvtepi32_ps + 1 load + fmadd  ~ 6 ops
+    int8 lane,  per 32 elements  vpmaddubsw + vpmaddwd + 1 madd accumulate                   ~ 3 ops
+
+Roughly 0.75 ops/element against ~0.1. A 32-element block costs the exact lane ~24 ops and the int8 lane ~3, and no
+rewrite of the loop changes that ratio -- int8 arithmetic is dense by construction and f32 arithmetic is not.
+
+**The one lever that survives** is amortising the parts that are per-output-row rather than per-element: the 8-byte
+weight load, the `q*sign` extension and the block `d` multiply are all repeated for every output column that consumes
+the same activation. Processing 2-4 output columns in one pass reuses `x` (9 KB, L1-resident) and the `d` broadcast
+across them. That is a real but bounded win -- the per-element `fmadd` chain, which dominates, cannot be removed.
+
+**Stated plainly, so it is not re-litigated:** there is no f32-activation formulation of a Q8_0 dot that reaches int8
+density. The choice is the quantised-activation lane (8.0 tok/s, KL 4.65e-06/3.56e-04, argmax 3/3, matching what ggml
+ships) or the exact lane (6.17 tok/s, max|d| 5.7e-06). Both are now gated (see the two-tier parity gate). What is NOT
+honest is claiming one is free.
