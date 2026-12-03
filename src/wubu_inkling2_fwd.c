@@ -868,8 +868,17 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
 
 static int in2_np_bench_ty(void) { const char *e = getenv("IN2_NP_BENCH_TY"); return e ? atoi(e) : 16; }
 
+static int in2_moe_gpu_group_u(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *idx, int got, const float *x, float *G,
+                               int d, int n_out, int ty, const int *epos, int n_entries, int n_pos);
+
 static int in2_moe_gpu_group(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *idx, int got, const float *x, float *G,
                              int d, int n_out, int ty)
+{
+    return in2_moe_gpu_group_u(ctx, t, idx, got, x, G, d, n_out, ty, NULL, got, 1);
+}
+
+static int in2_moe_gpu_group_u(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *idx, int got, const float *x, float *G,
+                               int d, int n_out, int ty, const int *epos, int n_entries, int n_pos)
 {
     if (getenv("IN2_CALLCOMP")) {
         static long n_tot, n_ty[64]; static long n_by_nout[8];
@@ -899,6 +908,18 @@ static int in2_moe_gpu_group(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *idx
         int n_card = split ? got / 2 : got;
         if (spenv && atoi(spenv) > 0 && atoi(spenv) <= got) n_card = atoi(spenv);   /* probe: force the count */
         const int64_t vid = (int64_t) 0x9A0000000000LL | (int64_t) (t->info->data_offset >> 6);
+        /* Union launch: one dispatch for every (position, expert) entry of a batched step. Same lane, same weights, one
+         * more parameter -- the shader reads a different activation per entry via the position packed into expo. */
+        if (epos) {
+            extern int wubu_vk_iq_group_union(int64_t, const void *, int, int, int, const int *, const int *, int, int,
+                                              int, const float *, float *);
+            if (vbase && vrows > 0 &&
+                wubu_vk_iq_group_union(vid, vbase, ty, vrows, d, idx, epos, n_entries, n_pos, n_out, x, G) > 0) {
+                in2_moe_card_n = n_entries;
+                return 1;
+            }
+            return 0;
+        }
         if (getenv("IN2_NP_BENCH") && vbase && vrows > 0 && ty == in2_np_bench_ty()) {
             static int _npb;
             if (_npb < 3) {
@@ -6497,10 +6518,29 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
                     (in2_now() - moe_t0));
         return rc;
     }
+    /* ---- one launch for all positions (IN2_UNION). Routing is a per-token matvec against the router, so computing it
+     * for every position up front costs nothing measurable and buys the thing that matters: a single dispatch can then
+     * serve every (position, expert) entry, instead of one dispatch per position at ~180 us of fixed cost each. The
+     * per-position path below stays as the fallback AND as the definition of correct. */
+    int up_hoisted = 0, up_ok = 0, up_stride = 0;
+    int up_got[4]; int up_idx[4][256]; float up_w[4][256];
+    static float *up_G = NULL; static size_t up_Gn = 0;
+    if (n_tok > 1 && n_tok <= 4 && getenv("IN2_UNION") && !getenv("IN2_VK_SPLIT")) {
+        up_hoisted = 1;
+        for (int tt = 0; tt < n_tok; ++tt)
+            up_got[tt] = in2_router(x + (size_t) tt * d, Wr, cb, NE, d, TOPK, cfg->expert_weights_scale,
+                                    up_idx[tt], up_w[tt]);
+    }
     for (int t = 0; t < n_tok && rc == WUBU_INKLING2_OK; ++t) {
         int idx[256]; float w[256];
         const double _rt = in2_now();
-        const int got = in2_router(x + (size_t)t * d, Wr, cb, NE, d, TOPK, cfg->expert_weights_scale, idx, w);
+        int got;
+        if (up_hoisted) {
+            got = up_got[t];
+            if (got > 0 && got <= 256) { memcpy(idx, up_idx[t], sizeof(int) * (size_t) got);
+                                         memcpy(w, up_w[t], sizeof(float) * (size_t) got); }
+        } else
+            got = in2_router(x + (size_t)t * d, Wr, cb, NE, d, TOPK, cfg->expert_weights_scale, idx, w);
         /* IN2_DUMP_PICKS=<dir>: the router's decision per visit, in the oracle's own vocabulary
          * (ref/inkling2.py dumps `blk.<V>.picks` as [tokens, topk]). Routing is discrete, so this seam either
          * matches or it does not -- unlike the f32 seams, there is no tolerance to argue about. Appended across
@@ -6849,8 +6889,31 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                 fprintf(stderr, "ROLE il=%d nt_calls=%ld xh=%.6f\n", il, in2_nt_calls, _h);
             }
             if (getenv("IN2_CALLT")) fprintf(stderr, "CALLT il=%d t=%d n_tok=%d\n", il, t, n_tok);
-            const int grp_ok = in2_moe_gpu_group(ctx, &L->gate_up, idx, got, x + (size_t) t * d, g, d, 2 * DFF,
-                                                 L->gate_up.info ? L->gate_up.info->ggml_type : -1);
+            /* TIMING ONLY (IN2_GOT_CAP): dispatch fewer experts than the layer needs, so the kernel's cost can be
+             * separated into fixed overhead and per-expert work. Output is wrong by construction when the cap bites. */
+            const int got_cap = getenv("IN2_GOT_CAP") ? atoi(getenv("IN2_GOT_CAP")) : got;
+            const int got_eff = (got_cap > 0 && got_cap < got) ? got_cap : got;
+            int grp_ok;
+            if (up_hoisted && !up_ok && t == 0 && got > 0 && got <= 8) {
+                const int stride = got * 2 * DFF;
+                const size_t need = sizeof(float) * (size_t) n_tok * (size_t) stride;
+                if (up_Gn < need) { free(up_G); up_G = (float *) malloc(need); up_Gn = up_G ? need : 0; }
+                if (up_G) {
+                    int ents[32], epos_u[32];
+                    for (int tt = 0; tt < n_tok; ++tt)
+                        for (int k = 0; k < got; ++k) { ents[tt * got + k] = up_idx[tt][k]; epos_u[tt * got + k] = tt; }
+                    up_stride = stride;
+                    up_ok = in2_moe_gpu_group_u(ctx, &L->gate_up, ents, got, x, up_G, d, 2 * DFF,
+                                                L->gate_up.info ? L->gate_up.info->ggml_type : -1,
+                                                epos_u, n_tok * got, n_tok);
+                    if (getenv("IN2_UNION")) fprintf(stderr, "UNION il=%d entries=%d n_pos=%d ok=%d\n", il, n_tok * got, n_tok, up_ok);
+                }
+            }
+            if (up_ok && up_G)
+                { memcpy(g, up_G + (size_t) t * (size_t) up_stride, sizeof(float) * (size_t) up_stride); grp_ok = 1; }
+            else
+                grp_ok = in2_moe_gpu_group(ctx, &L->gate_up, idx, got_eff, x + (size_t) t * d, g, d, 2 * DFF,
+                                           L->gate_up.info ? L->gate_up.info->ggml_type : -1);
             in2_w_card += in2_now() - _g0;   /* the visit itself, fence wait included */
             /* Two passes over one expert body. The card is already working (begin() left the submission open), so the CPU
              * takes the experts the card did NOT take; then collect, then finish the card's experts with their activation

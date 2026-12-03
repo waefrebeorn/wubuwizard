@@ -8741,3 +8741,44 @@ Routes, in order of expected value:
     glslang 15.1.0 cannot emit OpSDot, so this needs the spirv-as route or a source-built glslang -- both already scoped.
  2. Fewer ALU ops per 256-weight block in the existing integer path.
  3. Only then launches/positions: worth 0.3 ms/token as measured above.
+
+#### Union dispatch, step 3: it works, and its token stream is identical -- plus the measurement trap that cost a detour
+
+`IN2_UNION=1` hoists the router for every position to the top of the moe (a per-token matvec, free at this scale), then
+issues ONE launch for all n_tok x TOPK entries: position p's answers land at entries [p*topk, (p+1)*topk), which is the
+layout the caller already reads per position. Routing for position t, the expert list, the activation slice and the per-
+position fallback all stay, so the old path is still the definition of correct.
+
+Verified by the only test that counts here: twenty positions of token IDS, identical to the baseline
+(`... 38579 149879 149876 151873 150008 156904 150081 149878 165514 149881 149876` both ways).
+
+THE TRAP, recorded because it will catch the next person: the first parity probe reported max|d| = 8.6e+04 with position 0
+exact and positions 1-2 returning literal zeros, and it took a long detour to establish that the kernel was innocent.
+The probe called begin()+collect() INSIDE the moe's open submission -- the fused path deliberately leaves a submission
+open while the CPU expert threads work -- so it began a command buffer that was already recording and waited on a fence
+in the middle of someone else's submission. Every reading after position 0 was undefined behaviour, including a
+tempting "positions read zeros" that had nothing to do with the shader.
+
+Rule: a probe that touches the lane must run at a point where no submission is open. The hoisted union launch is exactly
+such a point (t == 0, before the layer's first visit), which is why it can be trusted where the probe could not.
+
+Pitfalls found on the way, all real: `expo` was still allocated for 8 entries while the union wrote 24, and the two
+diagnostics that finally mattered were printing the host-side staged words (distinct) and the packed expo hex
+(00014400 / 01022500 / 02041d00 -- position in the top byte, row base below, exactly as designed).
+
+#### Union dispatch, step 4: shipped (opt-in), token-identical, and neutral on single-token decode -- which is the point
+
+Measured on the current binary, 32 tokens, steady state read from the per-token lines (not from the 32-token average,
+which is 5.4 tok/s because it carries prefill and setup):
+
+    base  gen[58..63]  12.28 12.63 12.67 12.04 12.26 11.84 tok/s
+    union gen[60..63]  12.49 12.57 12.58 12.22 tok/s
+
+Neutral, and it MUST be: a plain decode forward has n_tok = 1, so there are no sibling positions to collapse. The union
+pays on forwards that carry several positions -- prefill and draft-verified batches -- where it replaces n_tok dispatches
+with one and saves (n_tok - 1) x ~180 us of per-dispatch fixed cost per layer. It stays opt-in (`IN2_UNION=1`) until a
+batched-forward measurement shows the gain, and the token-ID gate covers it either way.
+
+Also re-measured, because the old phase tree no longer describes this binary: PHASE8 sums CPU time ACROSS THREADS
+(mlp_moe 3.565 s for a 5.9 s run), so it can never be read as wall. The honest per-token budget has to come from the
+wall-based counters (MOEW / FWDWALL), not from PHASE8.

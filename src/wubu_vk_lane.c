@@ -313,7 +313,7 @@ int wubu_vk_ready(void) {
     if (vkCreateDescriptorPool(L.dev, &dpi, NULL, &L.dp) != VK_SUCCESS) return vk_fail("descriptor pool", -1);
 
     /* ---- the group layout: six storage buffers (the fifth is the expert row bases), 12 bytes of push constants ---- */
-    if (!buf_make((VkDeviceSize) VK_LANE_MAX_EXPS * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+    if (!buf_make((VkDeviceSize) VK_LANE_MAX_ENTRIES * 4   /* a union launch indexes positions x experts here */, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1,
                   &L.expo, &L.expom, (void **) &L.expo_map)) return 0;
     {
@@ -720,9 +720,21 @@ static int iq_begin_impl(int64_t id, const void *rows, int ty, int n_rows_total,
     }
     g_iq_head += vk_now() - g_iq_entry;   /* device ready + residency lookup + upload check */
     const double tqa = vk_now();
+    if (getenv("IN2_UNION_DBG"))
+        fprintf(stderr, "UNPB epos=%s n_entries=%d n_pos=%d n_in=%d n_out=%d\n",
+                epos ? "set" : "NULL", n_entries, n_pos, n_in, n_out);
     if (!epos) quant_act(x, n_in / 32);   /* blocks of 32; the quantiser handles eight at a time */
-    else for (int p = 0; p < n_pos; ++p)   /* one contiguous activation block per position */
+    else for (int p = 0; p < n_pos; ++p) {  /* one contiguous activation block per position */
              quant_act_at(x + (size_t) p * (size_t) n_in, n_in / 32, p * (n_in / 4), p * (n_in / 32));
+         }
+    if (getenv("IN2_UNION_DBG") && n_pos > 1) {
+        long h0 = 0, h1 = 0; float s0 = 0, s1 = 0;
+        for (int i = 0; i < n_in / 4; ++i) h0 += L.act_map[i], h1 += L.act_map[(size_t) (n_in / 4) + i];
+        s0 = L.acts_map[0]; s1 = L.acts_map[n_in / 32];
+        fprintf(stderr, "UNPB staged words: p0 sum=%ld p1 sum=%ld (%s) | scale p0=%.6f p1=%.6f | w0=%d w576=%d\n",
+                h0, h1, h0 == h1 ? "IDENTICAL - staging did not write p1" : "distinct",
+                (double) s0, (double) s1, L.act_map[0], L.act_map[n_in / 4]);
+    }
     g_iq_quant += vk_now() - tqa;
     const double tqa2 = vk_now();
     for (int k = 0; k < n_entries; ++k)
@@ -732,6 +744,11 @@ static int iq_begin_impl(int64_t id, const void *rows, int ty, int n_rows_total,
     const uint32_t per = (uint32_t) ((n_out + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG);
     const uint32_t groups = (uint32_t) n_entries * per;
 
+    if (getenv("IN2_UNION_DBG")) {
+        fprintf(stderr, "UNPB pc n_out=%u nblk=%u n_ents=%u groups=%u | expo:", pc.n_out, pc.nblk, pc.n_exps, groups);
+        for (int k = 0; k < n_entries && k < 26; ++k) fprintf(stderr, " %08x", L.expo_map[k]);
+        fprintf(stderr, "\n");
+    }
     g_iq_prep += vk_now() - tqa2;
     const double trec = vk_now();
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
@@ -755,6 +772,9 @@ static int iq_begin_impl(int64_t id, const void *rows, int ty, int n_rows_total,
     vkCmdBindDescriptorSets(L.cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.plg, 0, 1, &e->dsg, 0, NULL);
     vkCmdPushConstants(L.cb, L.plg, VK_SHADER_STAGE_COMPUTE_BIT, 0, 12, &pc);
     vkCmdDispatch(L.cb, groups, 1, 1);
+    /* TIMING ONLY (IN2_DOUBLE): record the same dispatch a second time into the SAME submission. If the per-call fixed
+     * cost is per-submission, this costs ~nothing; if it is per-dispatch, it costs the full fixed cost again. */
+    if (getenv("IN2_DOUBLE")) vkCmdDispatch(L.cb, groups, 1, 1);
     vkEndCommandBuffer(L.cb);   /* deleted by the probe removal that took three lines where it had inserted three minus one */
     g_iq_rec += vk_now() - trec;
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
