@@ -744,20 +744,28 @@ static int in2_moe_gpu_group(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *idx
     /* q8_K-input path: quantise once, hand the BLOCKS over, and let the kernel do the integer dot the host path does.
      * No dequantisation round-trip, and the card then computes the same arithmetic as the CPU by construction. */
     block_q8_K *qb8 = NULL;
+    /* Same weak-extern trap as above: these resolve to NULL because the library is dlopen'd, never linked. Both the q8_K path
+     * and the fused variant were dead for exactly that reason -- `qb8` stayed NULL, so `use_fused` could never be true. */
+    typedef int (*q8k_fn)(int, const long long *, const void *const *, const unsigned long long *,
+                          const void *, int, float *const *, int);
+    static q8k_fn f_q8k, f_fused;
+    if (!f_q8k) { void *mm = in2_cuda_mod();
+                  f_q8k = mm ? (q8k_fn) dlsym(mm, "wubu_cuda_resident_iq2_group_q8k") : 0;
+                  f_fused = mm ? (q8k_fn) dlsym(mm, "wubu_cuda_resident_iq2_group_q8k_fused") : 0; }
     extern int wubu_cuda_resident_iq2_group_q8k(int, const long long *, const void *const *,
                                                 const unsigned long long *, const void *, int, float *const *, int)
         __attribute__((weak));
-    if (getenv("IN2_MOE_GROUP_Q8K") && wubu_cuda_resident_iq2_group_q8k && (d % 256) == 0) {
+    if (getenv("IN2_MOE_GROUP_Q8K") && f_q8k && (d % 256) == 0) {
         qb8 = (block_q8_K *) malloc(sizeof(block_q8_K) * (size_t) (d / 256));
         if (qb8) quantize_row_q8_K(x, qb8, d);
     }
     extern int wubu_cuda_resident_iq2_group_q8k_fused(int, const long long *, const void *const *,
                                                       const unsigned long long *, const void *, int, float *const *, int)
         __attribute__((weak));
-    const int use_fused = qb8 && getenv("IN2_MOE_GROUP_FUSED") && wubu_cuda_resident_iq2_group_q8k_fused;
+    const int use_fused = qb8 && f_fused && getenv("IN2_MOE_GROUP_FUSED");
     const double _t0 = in2_now();
     const int _rc = use_fused
-        ? wubu_cuda_resident_iq2_group_q8k_fused(got, ids, ws, wbs, qb8, d, ys, n_out)
+        ? f_fused(got, ids, ws, wbs, qb8, d, ys, n_out)
         : (qb8
            ? wubu_cuda_resident_iq2_group_q8k(got, ids, ws, wbs, qb8, d, ys, n_out)
            : grp(got, ids, ws, wbs, xq ? xq : x, d, ys, n_out));

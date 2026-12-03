@@ -5156,3 +5156,25 @@ each call**, and the earlier profile put ~530 us/call in staging. The fix is a s
 `wubu_cuda_resident_iq2_group_q8k` and `_fused` already exist as that shape and are the next thing to measure with the same parity gate.
 
 Nothing here is claimed as a speedup yet. The claim that is now safe: **the card computes the experts correctly.**
+
+#### TWO MORE DEAD SWITCHES: the q8_K and fused group paths were NULL-gated too (2026-12-03)
+
+`use_fused = qb8 && getenv("IN2_MOE_GROUP_FUSED") && wubu_cuda_resident_iq2_group_q8k_fused`, and `qb8` was only filled
+`if (getenv("IN2_MOE_GROUP_Q8K") && wubu_cuda_resident_iq2_group_q8k && ...)`. Both of those names are **weak externs** against a library the
+binary never links, so both were NULL: the q8_K path never quantised, the fused path could never be chosen. Resolved through `in2_cuda_mod()`
+like the first one, and now:
+
+    IN2_MOE_GROUP=1 IN2_MOE_GROUP_Q8K=1 IN2_MOE_GROUP_FUSED=1
+      GRPPARITY rel = 1.614e-07        (correct)
+      mlp_moe 1.885 s   sum 3.098 s    vs CPU 1.624 s / 2.832 s
+
+Still ~16 % slower than the CPU, so nothing is claimed, but the sum improved from 3.404 s to 3.098 s with the fused kernel now actually running.
+
+**One result left unresolved and recorded as such:** the non-fused q8_K case (`..._Q8K=1` without `FUSED`) printed **no PHASE line at all** in that
+run -- no parity, no phase summary -- which is the signature of a crash rather than an error path. It needs `echo $?` and a log read before it is
+called either working or broken.
+
+Count of dead switches found in this file so far: **three** (`group`, `group_q8k`, `group_q8k_fused`), all the same defect, all invisible because
+a weak symbol reads as a legitimate NULL and every counter reports the resulting zero as a measurement. The general fix, when the next one is
+suspected: grep for `__attribute__((weak))` in this file and resolve every one of them through `in2_cuda_mod()`, or stop using weak externs for
+this library entirely.
