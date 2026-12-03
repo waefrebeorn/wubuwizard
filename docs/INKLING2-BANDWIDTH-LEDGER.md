@@ -3843,3 +3843,34 @@ lane (11.21) are noise against it.
 
 Concrete next step: batch the prefill loop -- N prompt tokens per forward, per-layer GEMM instead of GEMV, KV written in one pass --
 and gate it on the golden ids continuing to match at short prefix, then re-run this ladder at 1024/4096/16384 and expect 100-400 t/s.
+
+#### Loop interchange changes nothing: prefill is compute-bound on the CPU, and that sets the ceiling (2026-12-03)
+
+The prompt already enters as ONE batched call (`in2_forward_at(ctx, &m, &cfg, toks, n_prompt, 0, ...)`), so prefill is not
+unbatched at the call level -- it is unbatched at the *loop* level: `in2_gemv_rows` ran tokens outside, rows inside, re-streaming
+every tensor per token. Interchanging that nest so each row is loaded once and used for the whole batch, with identical arithmetic
+per (row, token):
+
+    1024-token prefill before: 62.0 s    after: 61.4 s
+
+**Zero.** So prefill is not load-bound, it is compute-bound in the unpacking: 1024 tokens x ~3.4 GMAC in 61 s = ~57 GMAC/s, against an
+AVX2 FMA ceiling of ~8 floats x 2/cycle x 3.0 GHz x 8 cores = ~380 GMAC/s. The kernel is at ~15 % of peak and the loop order was never
+the problem.
+
+**The arithmetic that decides the design:**
+
+| | required | our CPU ceiling | verdict |
+|---|---|---|---|
+| prefill 414 t/s | 1.4 TMAC/s | ~0.38 TMAC/s at 100 % AVX2 | **impossible on CPU**, 3.7x short at absolute peak |
+| decode 62 t/s | 210 GMAC/s | ~380 GMAC/s peak, ~37 achieved | possible in principle, needs 5x kernel efficiency |
+
+PolyStrata's 414 t/s prefill on an RTX 4060 is ~1.4 TMAC/s, which that card reaches only through tensor cores/FP16 -- **it is not a
+CPU number and cannot be one.** So the 24x prefill gap and the 5.4x decode gap are the same fact: their matmuls run on the card and
+ours run on eight cores.
+
+That makes the GPU lane the foundation rather than the detour this session treated it as: it is already correct (2.3e-06 parity on
+24/24 layers), already resident, and already +7 % on the six ty19 layers -- but it only covers experts. Dense/Q6_K/head coverage is
+where the 5x lives, and it needs the batched-token entry the card path does not yet have.
+
+Also recorded: the loop interchange is kept (it is correct, bit-identical, and does no harm at nt=1), so the next attempt at batched
+matmul starts from the right nest instead of re-deriving it.

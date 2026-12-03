@@ -1975,12 +1975,25 @@ static void in2_gemv_rows(int nt, int n_in, int n_out, int64_t rb,
      * ~200 us per call between "the kernel computed this" and "the caller waited this long" for three sessions; this
      * is the instrument that separates the row loop from everything the call does around it. */
     const double _gw0 = getenv("IN2_GEMVW") ? in2_now() : 0.0;
+    /* Rows outside, tokens inside: each weight row is loaded ONCE and multiplied against every token in the batch.
+     * The previous order (tokens outside) re-streamed the whole tensor per token -- for a 4096-token prompt that is
+     * 4096 passes over the same bytes, which is why prefill measured 17 tok/s. Loop order only; each (o,t) product is
+     * the same dot with the same operand order, so results are bit-identical to the old nest. */
+    if (nt > 1) {
+        #pragma omp parallel for schedule(static) if(par)
+        for (int o = 0; o < n_out; ++o) {
+            const uint8_t *w = src + (size_t) o * (size_t) rb;
+            for (int i = 0; i < nt; ++i)
+                Y[(size_t) i * (size_t) n_out + (size_t) o] = dot(w, X + (size_t) i * (size_t) n_in, n_in);
+        }
+    } else {
     for (int i = 0; i < nt; ++i) {
         const float *xi = X + (size_t) i * (size_t) n_in;
         float *yi = Y + (size_t) i * (size_t) n_out;
         #pragma omp parallel for schedule(static) if(par)
         for (int o = 0; o < n_out; ++o)
             yi[o] = dot(src + (size_t) o * (size_t) rb, xi, n_in);
+    }
     }
     if (getenv("IN2_GEMVW")) {
         static double acc; static long n;
