@@ -6123,3 +6123,33 @@ to state as a rule: **at batch 1, on this machine, a PCIe-attached laptop GPU do
 kernel quality changes that -- only a change in *who pays for the bytes* would. The card stays opt-in behind `IN2_MOE_GROUP`, the new entry point stays
 in the library because it is correct and cheaper than the per-expert form, and the honest next target is the CPU side of that 50.7 GB/s wall, not the
 lane.
+
+#### The CPU wall is a batch-1 wall, and batching buys 1.75x: 95 ms -> 54 ms per token (2026-12-03)
+
+Decode costs 0.095 s a token, which at 50.7 GB/s is ~4.8 GB of expert streaming -- the CPU side is at its DRAM ceiling, so no kernel work helps.
+The lever a bandwidth wall leaves is arithmetic intensity, and it is measurable in this engine today by varying how many tokens share one pass
+(wall clock includes ~0.26 s of model load; the marginal column is what matters):
+
+    tokens   wall     per-token    marginal
+       1     0.33 s   330 ms       --
+       2     0.40 s   200 ms       ~70 ms
+       4     0.52 s   130 ms       ~60 ms
+       8     0.74 s    92.5 ms     ~55 ms
+      16     1.17 s    73.1 ms     ~54 ms
+
+Single-token decode: 95 ms. Marginal cost at batch >= 8: **54 ms**, i.e. **1.75x** -- exactly the amortisation of one weight read over more than one
+token, and it flattens at 54 ms, which says the remaining limit is no longer the weight stream alone.
+
+Research on the same regime, all of it consistent:
+
+* batch-1 decode "reads each weight and uses it once -- intensity ~ 1", and batching "is the one move that changes decode's fundamental character"
+  (aicassindra.com CPU inference pipelines).
+* "Single-stream autoregressive decoding ... is bound by memory bandwidth: each generated token requires one full forward pass through the target
+  model" (arXiv 2607.17283, "Lossless but Not Free").
+* MoE-specific: hiding offload latency with speculative decoding (arXiv 2508.21706), MoESD (2505.19645), SpecMoE (2604.10152) -- all of them spend
+  *extra* tokens per pass to amortise expert weight movement, which is the same 1.75x this table measures.
+
+So the next feature is not a faster dot product, it is **more tokens per weight read**: draft K tokens cheaply and verify them in one forward, accepting
+only the prefix that matches (lookup/n-gram drafting is lossless and needs no draft model -- the trick llama.cpp ships as lookup decoding). The engine
+already performs multi-token forwards for prefill and already has a KV cache that indexes by position, so the missing pieces are a proposal source, a
+K-token verification call, and the accept/rollback rule. That is the next thing to build, and the 1.75x is already measured rather than hoped for.
