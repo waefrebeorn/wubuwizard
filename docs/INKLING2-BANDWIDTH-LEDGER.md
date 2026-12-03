@@ -5405,3 +5405,22 @@ branch. That is the next thing to look at, and it is a mixed-branch state proble
 
 Type coverage also sets the ceiling honestly: covering the ty=40 layers as well would be the larger win, since rb=648 says they are 2x the bytes of the
 Q2_0 layers.
+
+#### ty=40 is NVFP4, and it is the largest uncovered byte share on the card (2026-12-03)
+
+Named precisely rather than guessed: `gguf_reader.c:1881` maps type 40 to `dequantize_row_nvfp4`, and `wubu_fp4_raw_size(40, n)` gives **36 bytes per
+64 values**. Check against the tensor: `rb = 648`, `K = 1152` -> 1152/64 = 18 blocks x 36 = **648 exact**. So the layers whose down projection is not
+Q2_0 are **NVFP4 (E2M1 codes + E4M3 microscale)**, at **2x the bytes per layer** of the Q2_0 path (648 vs 324).
+
+`grep q4_0|Q4_0` in `wubu_cuda_iq2.cu` returns nothing and there is no NVFP4 device kernel anywhere in the CUDA tree -- the dequantiser exists only on
+the host (`wubu_dequant_fp4.h`, `dequantize_row_nvfp4`, plus `dot_row_q2_0_ref/_avx2` next to it). So:
+
+* the Q2_0 down layers have a correct card path (rel 1.3e-07) behind `IN2_DOWN_CARD`
+* the NVFP4 down layers have **no card path at all** and carry twice the bytes
+* that makes the NVFP4 down kernel the largest single remaining win, and it is independent of the unresolved mixed-branch decode defect
+
+Which is also where the hi/lo note belongs: E2M1 codes with an E4M3 microscale is exactly the shape where the packed-register integer dot is bit-exact
+and a float path is not -- so the kernel to write is the integer one, not a dequantise-to-f32 one.
+
+Block layout for the kernel (from `wubu_dequant_fp4.h`): `32 bytes` of E2M1 codes per sub-block, `8 bytes per sub-block` grouping low->j and high->j+8,
+`36 bytes total per 64 values` with the E4M3 scale alongside.
