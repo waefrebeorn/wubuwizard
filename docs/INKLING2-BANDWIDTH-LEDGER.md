@@ -7564,3 +7564,31 @@ thread storm.
 **Next step, ranked by what the profile shows:** extend ty16 to a fused row kernel of the same shape as `dot_row_iq2_xs`
 (12.9 % of samples, and the largest single dense slice), then weigh the q8_K activation route for the dense path, which is
 where the 3-4x actually is and which the expert path already uses.
+
+#### The dense path is decode-bound: q8_K activations bought nothing and cost fidelity
+
+The idea was to hand the dense projections to `wubu_iq_rows` -- the kernels the experts already use -- with one q8_K
+activation per call. Speed, interleaved base/q8k at 128 tokens, three pairs:
+
+    base  7.60  7.62  7.50      (median 7.60)
+    q8k   7.51  7.61  7.13      (median 7.51)
+
+**No win, and a single un-interleaved run had shown 9.25 against 7.39.** That 25 % was machine state, not the change; the
+same trap as the 256-token "win" that turned out to be the upload. Fidelity, one row of a 2304x2304 tensor, q8_K against
+the f32 dot the engine ships:
+
+    ty22 IQ2_S    -3162.470 vs -3162.802    +0.01 %
+    ty16 IQ2_XXS  12616.029 vs 12423.087    +1.55 %
+    ty19 IQ1_S    -4228.518 vs -4623.169    +8.54 %
+
+Tokens per type on the 9-token gate: ty19 exact, ty16 and ty22 each flip the ninth. So the route is a fidelity cost with
+nothing to buy it with, and the branch is removed rather than left dead.
+
+**What the three null results together say.** The dense path moves ~578 MB a token at 11-17 GB/s, and it is not
+bandwidth-bound (q8_K and Q8_0-int8 both move a third of the bytes for no speed), not madd-bound (`maddubs`+`madd` is
+sixteen times the work per instruction and changed nothing), and not helped by a better block body (`IN2_FAST_IQ2XXS`,
+inside noise). What is left is **decode**: every IQ block needs codebook grid and sign table lookups, and those are
+latency-bound, not throughput-bound. That is why `wubu_iq_rows1` exists -- and it is explicitly the approximate decode
+step, which is the same fidelity trade in a different place.
+
+Recorded so the next attempt starts from "decode is the cost" rather than from another activation format.
