@@ -89,6 +89,38 @@ int main(int argc, char **argv)
     }
     printf("Q2SCAN seed=%u rc=%d bad=%ld unwritten=%ld firstbad=%ld runs=%ld of %d\n",
            seed, rc, bad, unwritten, firstbad, runs, NEXP * N_OUT);
+
+    /* parity, not just finiteness: a stride/repack bug produces FINITE garbage, which a non-finite scan cannot see.
+     * Host reference per the Q2_0 layout documented at Q2_BLOCK_SIZE: d f16, then 16 bytes holding four 2-bit codes
+     * each, value (q-1)*d. Compares row by row and names the FIRST row that disagrees, because a stride error drifts
+     * by whole rows rather than damaging all of them equally. */
+    {
+        double worst = 0.0, refmax = 0.0;
+        long badrow = -1, nbadrow = 0; int badr_i = -1;
+        for (int e = 0; e < NEXP; ++e) {
+            for (int r = 0; r < N_OUT; ++r) {
+                const unsigned char *row = w[e] + (size_t)r * rb;
+                double ref = 0.0;
+                for (int b = 0; b < nb; ++b) {
+                    const unsigned char *blk = row + (size_t)b * Q2B;
+                    const float d = f16_to_f32((uint16_t)(blk[0] | (blk[1] << 8)));
+                    for (int j = 0; j < Q2V; ++j) {
+                        const int q = (blk[2 + (j >> 2)] >> ((j & 3) * 2)) & 3;
+                        ref += (double)d * (double)(q - 1) * (double)x[e][b * Q2V + j];
+                    }
+                }
+                const double got = (double)y[e][r];
+                const double err = (double)fabs((double)y[e][r] - ref);
+                const double rel = err / (fabs(ref) > 1e-30 ? fabs(ref) : 1e-30);
+                if (rel > worst) { worst = rel; if (badr_i < 0) badr_i = r; }
+                if (fabs(ref) > refmax) refmax = fabs(ref);
+                if (rel > 1e-3) { if (badrow < 0) badrow = (long)e * N_OUT + r; ++nbadrow; }
+            }
+        }
+        printf("Q2PARITY worst_rel=%.3e max_abs=%.3e refmax=%.3e badrows=%ld first_bad=%ld first_bad_row=%d\n",
+               worst, worst * refmax, refmax, nbadrow, badrow, badr_i);
+        if (nbadrow) return 1;
+    }
     printf("        y[0][0]=%g y[0][1]=%g y[0][%d]=%g  (sentinel 12345 means never written)\n",
            y[0][0], y[0][1], N_OUT - 1, y[0][N_OUT - 1]);
     return (bad || unwritten) ? 1 : 0;

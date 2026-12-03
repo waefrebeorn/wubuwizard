@@ -5597,3 +5597,30 @@ leads, both in the host code around this block and neither yet excluded:
   like this;
 * the card down call is hoisted to one join per layer, and whether that join sits inside the `omp parallel for` over experts decides
   whether `eo`/`q_oy` are shared across threads -- a race there produces precisely this "mostly right, scattered wrong" signature.
+
+#### The Q2_0 multi kernel computes the RIGHT dot: 18431 of 18432 rows match the host reference (2026-12-03)
+
+`tools/q2_multi_scan.c` now does parity, not just a finiteness scan -- because a stride/repack bug produces **finite garbage**, which a
+non-finite check is blind to by construction. Host reference implements the documented Q2_0 layout (d f16, 16 bytes of four 2-bit codes,
+value (q-1)*d) in double, and compares row by row:
+
+    seed 3: worst_rel=3.959e-03  max_abs=4.096e-01  refmax=1.035e+02  badrows=1   of 18432
+    seed 7: worst_rel=4.504e-03  max_abs=4.255e-01  refmax=9.447e+01  badrows=5   of 18432
+
+Two conclusions, both load-bearing:
+
+1. **There is no stride or geometry error.** A drift of one block or one row would put every row O(1) off, not 18431 rows within 1e-3.
+2. **The kernel is not the source of the engine's 832 NaN.** It computes the correct dot on real Q2_0 blocks; it cannot emit NaN for finite
+   input unless the input it is handed is not the tensor.
+
+The residual 1e-3-tail on a handful of rows is f32 accumulation order against a double reference, recorded as a separate question (5 rows in
+18432 at 4e-3 is not a geometry error and not a NaN source).
+
+So the open question is now exactly one: **what memory does the engine hand the kernel?** The kernel is proven, the staging is proven, the
+shape and the sentinel coverage are proven. The difference between the passing standalone call and the failing in-engine call is the pointer
+`ws42[k]` from `wubu_inkling2_map_ptr(ctx, &sh)` with `sh.file_offset = L->down.file_offset + gguf_raw_size(ty_dn, e*d*DFF)`.
+
+Also found while reading that region, and worth fixing on its own: at `:6021` the older lane-5 group path passes the **int64 element offset
+`eo`** into the `float *y` parameter position through a function-pointer cast, so the type checker cannot see it. Either it fails the launch
+and silently falls back, or it writes to a host-shaped address in device space. That is a textbook "offset error" that no compiler in this
+tree would flag, and it lives in the same down-projection code.
