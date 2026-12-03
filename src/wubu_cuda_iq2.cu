@@ -1957,7 +1957,10 @@ static __device__ float iq2xs_row_dot(const unsigned char *row, int nb_k, const 
     const int lane = threadIdx.x & 31;
     const int g = lane >> 2, l = lane & 3;
     float sum = 0.0f;
-    for (int b = lane; b < nb_k; b += 32) {
+    /* Every lane must walk EVERY block: the warp covers one 256-value block (32 lanes x 8 values). Partitioning blocks
+     * across lanes instead (b = lane; b += 32) made each lane read 8 of the same 8 values and threw away 31/32 of the row,
+     * which is what the 2.28 mismatch was. */
+    for (int b = 0; b < nb_k; ++b) {
         const unsigned char *blk = row + (size_t) b * (size_t) bstride;
         const unsigned short db = (unsigned short) (blk[0] | ((unsigned) blk[1] << 8));
         const unsigned char *scales = blk + 66;
@@ -2008,6 +2011,7 @@ static void df_launch(int ty, const unsigned char *W, float *dx, float *dy, int 
         case 14: q6k_gemv_kernel <<<grid, warps * 32, 0, s>>>(W, dx, dy, nb_k, n_out, stride, bstride); break;
         case 16: iq2_gemv_kernel <<<grid, warps * 32, 0, s>>>(W, dx, dy, nb_k, n_out, stride, bstride); break;
         case 19: iq1s_gemv_kernel<<<grid, warps * 32, 0, s>>>(W, dx, dy, nb_k, n_out, stride, bstride); break;
+        case 17: iq2xs_gemv_kernel<<<grid, warps * 32, 0, s>>>(W, dx, dy, nb_k, n_out, stride, bstride); break;
         case 22: iq2s_gemv_kernel<<<grid, warps * 32, 0, s>>>(W, dx, dy, nb_k, n_out, stride, bstride); break;
         case 23: iq4_gemv_kernel <<<grid, warps * 32, 0, s>>>(W, dx, dy, nb_k, n_out, stride, bstride); break;
         case 42: q2_gemv_kernel  <<<grid, warps * 32, 0, s>>>(W, dx, dy, nb_k, n_out, stride, bstride); break;
@@ -2042,8 +2046,7 @@ extern "C" int wubu_cuda_lane_submit(int ty, long long ident, const void *w, uns
          * (rel 2.28 on row 0 of blk.9 while every other type is 1e-7..1e-9). Refuse it rather than compute something wrong:
          * a lane that silently returns plausible numbers is the exact failure this whole ledger keeps recording. */
         const int trc = iq2xs_tables_init();
-        if (trc != 0) return -99;
-        return -97;
+        if (trc != 0) return -99;   /* grid+signs must be uploaded; a zero grid is silently wrong, not slow */
     }
     if (ty == 19 && !g_iq1s_ready) return -98;                                        /* IQ1_S grid never uploaded */
     const size_t rb = (size_t)nb_k * (size_t)blk_bytes;

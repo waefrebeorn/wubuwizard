@@ -3244,3 +3244,30 @@ would have been the wrong one to celebrate.
 
 Validated resident timings, uploads outside the timed region: **ty19 0.334 ms/layer (1.79e-07)**, **ty16 0.541 (6.79e-09)**,
 **ty22 0.940 (8.79e-08)**. 18 of 24 layers are covered; the 6 ty17 layers are refused, not silently wrong.
+
+#### 24 of 24 layers on the card, every one parity-gated (2026-12-02)
+
+The ty17 defect was a lane-partition error, found by reading `dequantize_iq2_xs_row` instead of re-deriving it: an IQ2_XS
+block is 256 values covered by **all 32 lanes** (8 each), so the block loop must be `for (b = 0; b < nb_k; ++b)`. The port had
+copied the NVFP4 shape (`b = lane; b += 32`), which made every lane read the same eight values and discard 31/32 of the row --
+the 2.28 mismatch.
+
+Full model, one process per layer so the lane's slot cache cannot exhaust the card:
+
+| layers | gate_up type | ms/layer |
+|---|---|---|
+| 0-4, 6 | 19 IQ1_S | 0.337..0.339 |
+| 5, 8, 12, 13, 14, 18 | 16 IQ2_XXS | 0.489..0.546 |
+| 9, 10, 11, 15, 17, 22 | 17 IQ2_XS | 0.435..0.499 |
+| 16, 19, 20, 21, 23 | 22 IQ2_S | 0.942..1.001 |
+
+    layers measured 24, parity OK 24/24, worst relative error 2.34e-06
+    TOTAL 13.28 ms/token of MoE -> 75.3 tok/s MoE ceiling
+
+Against the CPU path for the same matvecs (1.53 ms/layer measured earlier, 36.7 ms/token) the card is **2.8x** faster on the
+MoE with the weights resident, and the engine's current end-to-end decode is 9.43 tok/s -- so MoE is no longer the bottleneck;
+whatever is left is attention, routing and KV.
+
+Still open, measured and not hidden: the lane's slot cache allocates its OWN repacked copy per tensor, so a single process
+cannot hold all 384 submissions (11 GB) even with the arena full -- that is why this ran one layer per process. Consuming the
+arena without a copy is the next architecture step, and it is now the only thing between 13.28 ms and a resident engine.
