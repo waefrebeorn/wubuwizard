@@ -6943,3 +6943,29 @@ DRAM ceiling of the machine, so that figure cannot be a CPU result -- it is GPU-
 
 Open next step: attribute the 24 ms OUTSIDE and the 27 ms of dense/attention per token. The expert path is at its limit and further
 kernel work there has no headroom.
+
+#### Thread knobs: a 22 % regression that was already documented, and no win to take (2026-12-03)
+
+Chasing the gap between the MoE's measured 73 ms/token and the ~35 ms the kernel arithmetic predicts for 8 P-cores, I swept the
+thread controls:
+
+    IN2_THREADS=2   2.84 tok/s        OMP_NUM_THREADS=16  8.03 tok/s
+    IN2_THREADS=4   5.06              OMP_NUM_THREADS=24  8.01
+    IN2_THREADS=8   7.64              (unset, default)    7.63 -- 7.85 across runs
+    IN2_THREADS=12  5.91
+    IN2_THREADS=16  5.97  <-- 22 % below the 8-thread value
+
+That 12/16 regression looked like a free win ("the engine over-subscribes its own cores"). It is not: `wubu_in2_threads()`
+already documents the trap one line above the default branch -- "An explicit count must set the POOL too: leaving the runtime at
+24 while the regions ask for 8, and the pool is then bound to 8 cores, measures 5.19 tok/s." `IN2_THREADS` sets the region count
+without re-sizing the pool, so above the physical core count it divides one core's worth of pool across more regions. The
+supported control, `OMP_NUM_THREADS`, is **flat at 7.6--8.0 tok/s from 16 to 24 and equal to the default**, i.e. the engine
+already picks the right width and there is nothing to reclaim here.
+
+Also retracted, before it became a claim: the earlier "8 -> 16 threads buys 1.07x" line. That was comparing the default against an
+explicit `OMP_NUM_THREADS=16`, which is a 5 % effect at most, not a doubling. The accurate statement is that width beyond the
+physical cores is neutral via `OMP_NUM_THREADS` and harmful via `IN2_THREADS`.
+
+Consequence: with the accurate lane at ~7.8 tok/s (127 ms/token) and MoE at 73 ms of it, versus a 35 ms kernel floor at 8 cores,
+the MoE still carries roughly 2x overhead over its own arithmetic -- but the q8-activation lane reaches 10.6 tok/s, so a large part
+of that difference is the f32-activation dot rather than thread scheduling. That is where the next measurement goes.
