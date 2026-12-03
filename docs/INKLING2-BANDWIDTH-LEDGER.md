@@ -5079,3 +5079,25 @@ because it used `dlopen`; the MoE path did, and it cost a month of "card=0 cpu=0
 Next: with the switch real, the remaining question is whether `wubu_cuda_resident_iq2_group` can be made both correct (2 % -> 1e-3) and
 faster at got=8 -- or whether lane 3 needs the `nb`-token batch (lane 1's shape) instead of the got-expert group. That is a kernel question
 now, not a plumbing one.
+
+#### Lane 1 is not a bug: bucketing by expert was measured to lose (2026-12-03)
+
+Correcting yesterday's entry in this same file. Lane 1 (expert-major bucketing, `in2_moe_batch`) is not unused because of a plumbing fault --
+the source records the measurement that turned it off:
+
+    "Expert-major bucketing, gated to long batches because it MEASURABLY LOSES on short ones: at B=4 it costs ...
+     because the router spreads 8 picks over 256 experts near-uniformly, so a batch of 32 tokens still lands ~1 token per expert."
+
+So "give lane 3 lane 1's nb-token shape" is not a fix, it is a regression that has already been run. What lane 3 does -- one call per expert per
+token -- is the *correct* shape for this model's routing, and the 24,576 calls per 64-token chunk are the honest consequence of 8-of-256
+routing, not an oversight.
+
+That revises where the GPU can help. Not by batching across tokens (nothing to batch), but by removing per-call overhead: keep N experts
+resident and issue ONE launch per layer that computes all 8 selected experts for the token, with no host sync per expert. `wubu_cuda_resident_iq2_group`
+is already that launch (got=8, one call) -- and it measured 38 % slower than the CPU and 2 % off, so the kernel's inside, not the dispatch, is
+where the next work is.
+
+State of the three questions, all measured:
+* dead switch (weak extern vs unlinked lib): **fixed**, path reachable, first real trace produced.
+* batching across tokens: **already rejected by measurement** in-tree; drop it from the plan.
+* card group kernel at got=8: **slower and 2 % off**; needs its own correctness and throughput work before it can be believed, let alone quoted.
