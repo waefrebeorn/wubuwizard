@@ -7766,3 +7766,28 @@ Both cost real time and neither was a code problem:
  - A backgrounded benchmark left running (`(... &)`) competed with the two runs that followed it, which is what made the
    first "slow" reading look real. One benchmark at a time in one shell, and check `ps -eo comm|grep -c inkling_gen` is 0
    before trusting a number.
+
+#### The dense path reads every one of its weights THREE times a token -- and that is 2.1 GB of the 2.3 GB census
+
+The experts are no longer the biggest thing in a token: with the card on, `mlp_moe` is 39.6 ms of a ~125 ms token, so the
+CPU's dense and attention path is ~85 ms and the single largest account in the engine. The dense census said 2313.7 MB a
+token over four shapes. Reading the model's own tensor table settles what that is:
+
+    total 7.89 GB     experts 6.75 GB     non-expert 1166 MB
+      of the non-expert: token_embd 234.7 MB (prompt only), output (LM head) 234.7 MB, per-layer dense ~696 MB
+
+    2313.7 MB/token - 234.7 MB (LM head) = 2079 MB against 696 MB of per-layer dense weights = **2.99x**
+
+Three reads of every dense weight, which is exactly the three slots the layer already exercises for gate_up (and the same
+reason the lane gets three calls a layer with three different activations). This is the one redundancy in the engine that
+has never been attacked, because the three null results on this path all tested *arithmetic* -- q8_K activations, int8
+maddubs, a cheaper block body -- while the waste is bytes, not flops: each weight is fetched three times to meet three
+activations that are known at the same moment.
+
+The lever therefore is a batched GEMV, n_tok=3, one weight pass for three dots: 2079 MB -> 696 MB, which at the dense
+path's measured 69 GB/s (2313.7 MB in 33.5 ms) is 33.5 ms -> ~11 ms, call it 20 ms of a 125 ms token. `in2_matvec_nt`
+already takes an n_tok argument and is only ever called with 1, so the kernel side exists; the work is in the layer loop,
+where the three slots are currently three sequential passes.
+
+Also worth stating plainly: the LM head is 234.7 MB a token for one row of logits, 3.4 ms, and it is not in any phase
+counter I have.
