@@ -4381,3 +4381,28 @@ card does 505 GMAC/s per call and is idle 88 % of the batch.
 
 Next: thread the same treatment through the `in2_matvec_quant` sites for the remaining types, then re-read `PHASE_GPUGEMM`. The target
 number is card= the whole batch time with the CPU counter near zero.
+
+#### CALIBRATION: the proven stack on THIS box is 236 prefill / 10 decode -- and our decode already beats it (2026-12-03)
+
+Ran llama.cpp's CUDA build (already on this machine at /home/wubu/opt/llama.cpp/build-mmq, `libggml-cuda.so`) on the same model:
+
+    llama-bench -ngl 99  -> ggml_backend_buft_alloc_buffer_n_default: failed to allocate 8228250496 bytes (7847 MiB requested,
+                            7799 MiB available). The model does not fit; it is 48 MiB short.
+    llama-bench -ngl 20  -> pp256  236.01 t/s      tg32  10.08 t/s
+
+Against this engine, measured the same night:
+
+    prefill 16.7 t/s (1024 tokens, 61.4 s)      decode 11.47 t/s (9-token prefix)
+
+**Decode: this engine is already at parity (11.47 vs 10.08), on the CPU.** Prefill: **14x behind** (16.7 vs 236), and the entire gap is the
+GPU MMQ path -- proven code that ships in the same tree we are standing in.
+
+**The 62 t/s / 414 t/s dashboard is not this hardware.** On this laptop, with 7.8 GiB of VRAM against a 7.89 GiB model, the reference engine
+itself reaches 236 prefill and 10 decode. Chasing 414/62 here was chasing another machine's numbers; the reachable targets are pp~236 and
+tg~10, with decode already met.
+
+What that changes about priorities, concretely:
+1. **Prefill is the only real gap** (14x, and it is one mechanism: batched matmul on the card).
+2. Decode does not need the card at all on this box -- residency was never going to fit, and the CPU already wins.
+3. The work to do is exactly what llama.cpp does: offload what fits, keep the rest on the CPU, and run the offloaded layers' matmuls
+   through a real quantised GEMM (MMQ), not per-row GEMV.
