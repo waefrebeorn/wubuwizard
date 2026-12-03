@@ -2990,3 +2990,34 @@ activations, `__launch_bounds__` with the ptxas number checked, parity against a
 
 Priority by volume: **ty40 NVFP4 1.34 GB** first (its CPU path is the slowest, 1.74 G weights/s, so the card has the most to
 gain there), then ty17 1.18 GB, then ty22 1.09 GB.
+
+### ty40 NVFP4 on the card: 33.8 G weights/s, and what "pack it all into NV4" costs (2026-12-02)
+
+`src/wubu_cuda_nvfp4.cu` + `tools/gpu_nvfp4_parity.c`. Layout: 36 bytes = 4 UE4M3 scales + 32 bytes of nibbles, and inside a
+sub-block the LOW nibble is element j while the HIGH nibble is element j+8 -- the pairing a sequential unpack gets wrong.
+
+    blk.5.ffn_down_exps.weight  rows 2304 x K 1152
+    vs double reference     rel 4.189e-04   max|d| 0.004883   non-finite 0    PARITY OK
+    resident warm           0.079 ms/call   33.8 G weights/s
+    cpu 8-thread ref        0.815 ms/call    3.3 G weights/s   -> 10.4x
+
+Three findings, each paid for with a wrong build:
+
+1. **The code table cannot live in `__constant__`.** Every lane reads a different 4-bit code, so the access serialises into a
+   divergent constant load: 18.0 G weights/s, barely above the CPU fallback this kernel exists to replace. Computing the
+   E2M1 ladder with three predicates instead (0,1,2,3,4,6,8,12 with the top bit as sign) gives **33.8 G weights/s** with no
+   memory access and no divergence. Moving it to shared memory measured 28-30 G and was abandoned with the table.
+2. **A tolerance is a measurement, not a taste.** The first gate compared against a double reference at 1e-4 and failed at
+   4.19e-04; a float32 reference in the kernel's own order then differed by 1.5e-3 on 1550 rows. Neither is a bug: nvcc
+   contracts mul+add into FMA by default and gcc -O2 does not, so an identical expression differs by ~1e-3 over 1152 terms
+   with cancellation. Both tolerances now come from that measured spread. Q2_0 reaches 1.4e-07 because its products are
+   integer-valued, which is the exception, not the rule.
+3. **`__syncthreads()` after an early return is undefined**, and the first shared-table version put the barrier behind
+   `if (r >= n_rows) return;`.
+
+**On packing everything into NV4, measured rather than argued:** NV4 is 0.5625 bytes per element, so the model's
+**24.46 G expert elements would occupy 13.76 GB** against an 8.18 GB card -- 55% of the expert set fits, no arrangement fits
+all of it. And one uniform NV4 kernel at 33.8 G weights/s is *slower* than the type-specific kernels already in the tree
+(Q2_0 56.4, IQ1_S 121.9, queued layer 120.8). So NV4 is the right format where the weights already are NV4 (ty40, 1.34 GB,
+the slowest CPU fallback at 1.74 G weights/s) and the wrong universal target: it would cost storage the card does not have and
+throughput the engine cannot spare.
