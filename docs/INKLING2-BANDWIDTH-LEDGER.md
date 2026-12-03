@@ -4406,3 +4406,18 @@ What that changes about priorities, concretely:
 2. Decode does not need the card at all on this box -- residency was never going to fit, and the CPU already wins.
 3. The work to do is exactly what llama.cpp does: offload what fits, keep the rest on the CPU, and run the offloaded layers' matmuls
    through a real quantised GEMM (MMQ), not per-row GEMV.
+
+#### Crossing point found: at 1024 tokens the card path is 1.21x faster with ty14 coverage alone (2026-12-03)
+
+    1024-token prefill, IN2_GPU_GEMM off  59.33 s   -> 17.3 t/s
+    1024-token prefill, IN2_GPU_GEMM=256  49.15 s   -> 20.8 t/s    (+20.5 %)
+
+only 56-ish Q6_K projections were on the card in that run; the rest of the batch stayed on the CPU. So the speedup comes from a
+minority of the work, which is the useful part: **coverage is the lever, not kernel tuning.** At 256 tokens the same switch was 2.6 %
+slower (fixed per-projection cost, dequant + H2D, divided by too few tokens); at 1024 it wins by 20 %. The threshold belongs at
+`256 <= n <= 1024` on this box, to be fixed by the same run at both sizes.
+
+Extrapolation with the measured per-type shares, if the other types were covered too: the card time would grow roughly with the
+projections moved off the CPU, and the CPU-side 59 s is overwhelmingly projections, so a fully covered batch lands in the low seconds --
+the same order as llama.cpp's measured 236 t/s (4.3 s per 1024 tokens) rather than 414 t/s, which this card cannot do at 7.89 GiB of
+weights against 7.8 GiB of VRAM.
