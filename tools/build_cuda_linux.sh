@@ -5,9 +5,11 @@
 # IN2_GPU_* switch was dead code no matter what the hardware did. src/wubu_gpu.c now shims LoadLibraryA/GetProcAddress
 # onto dlopen/dlsym, and this script produces the library it looks for.
 #
-# -arch=compute_80 + -code=compute_80: nvcc 12.0 predates sm_120 (RTX 50-series), so the build emits PTX and the
-# installed driver JITs it. Measured on this box: a copy kernel reaches 262 GB/s that way, 5.4x the CPU's DRAM rate,
-# which is why the lane is worth having even without native SASS.
+# ARCH: defaults to the compute capability the GPU reports (sm_120 on the RTX 5050 here). It used to default to
+# compute_80/PTX on the theory that the driver would JIT it, and on this box that library loads and then fails at the FIRST
+# launch with "the provided PTX was compiled with an unsupported toolchain (222)" -- every caller treats a non-zero return as
+# "declined" and silently runs the CPU, so the default build produced an engine with no working card path at all. Set
+# CUDA_ARCH to override; nothing here guesses silently, both choices are echoed.
 #
 # Usage:  bash tools/build_cuda_linux.sh [out.so]
 #         WUBU_CUDA_DLL=lib/libwubu_cuda.so IN2_GPU_Q=1 ./gen_fast ...
@@ -16,12 +18,7 @@ cd "$(dirname "$0")/.."
 
 OUT="${1:-lib/libwubu_cuda.so}"
 NVCC="${NVCC:-nvcc}"
-ARCH="${CUDA_ARCH:-compute_80}"
-# nvcc wants a VIRTUAL arch for -arch and a real one for -code. Accept "sm_120" and split it, so the arch can be selected
-# from the command line without knowing that distinction (measured: -arch=sm_120 is a fatal nvcc error).
-ARCHNOM="${ARCHNOM:-}"   # set -u: this stays unset when ARCH is a compute_* default, which killed the build at line 42
-[[ "$ARCH" == sm_* ]] && ARCHNOM="${ARCH#sm_}"
-[[ "$ARCH" == sm_* ]] && ARCH="compute_${ARCHNOM}" && ARCHCODE="sm_${ARCHNOM}"
+ARCH="${CUDA_ARCH:-}"
 
 SRCS=(
   src/wubu_cuda_bridge.cu
@@ -51,6 +48,26 @@ CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
 # Line 18 defaults NVCC to the bare word "nvcc", so a non-empty NVCC does NOT mean the caller chose one. Treat that sentinel as
 # "whatever is on PATH" and prefer the resolved toolkit root, which is the only place a new enough nvcc is guaranteed to live.
 if [ -n "$_NVCC_ENV" ] && [ "$_NVCC_ENV" != "nvcc" ] && [ -x "$_NVCC_ENV" ]; then NVCC="$_NVCC_ENV"; else NVCC="$CUDA_HOME/bin/nvcc"; fi
+# Pick the arch from the hardware unless the caller named one. A wrong arch here does not fail the build -- it fails at the
+# first launch, which looks exactly like "the kernel is slow/declined" from inside the engine.
+if [ -z "$ARCH" ]; then
+    _cap=""
+    if command -v nvidia-smi >/dev/null 2>&1; then
+        _cap=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -1 | tr -d ' .')
+    fi
+    if [ -n "${_cap:-}" ]; then
+        ARCH="sm_${_cap}"
+        echo "[cuda] CUDA_ARCH unset; GPU reports $_cap -> $ARCH"
+    else
+        ARCH="compute_80"
+        echo "[cuda] CUDA_ARCH unset and no GPU query succeeded; falling back to compute_80 PTX." >&2
+        echo "[cuda] WARNING: on sm_100+ hardware this library fails at launch with error 222. Set CUDA_ARCH=sm_<cap>." >&2
+    fi
+fi
+# nvcc wants a VIRTUAL arch for -arch and a real one for -code. Accept "sm_120" and split it (measured: -arch=sm_120 is a
+# fatal nvcc error, so the split is not cosmetic).
+ARCHNOM="${ARCHNOM:-}"
+[[ "$ARCH" == sm_* ]] && ARCHNOM="${ARCH#sm_}" && ARCH="compute_${ARCHNOM}" && ARCHCODE="sm_${ARCHNOM}"
 NVCC_MAJ=$("$NVCC" --version | sed -n 's/.*release \([0-9]*\)\.\([0-9]*\).*/\1/p' | head -1)
 NVCC_MIN=$("$NVCC" --version | sed -n 's/.*release \([0-9]*\)\.\([0-9]*\).*/\2/p' | head -1)
 if [[ -n "$NVCC_MAJ" && "${ARCHNOM:-0}" -ge 100 ]]; then

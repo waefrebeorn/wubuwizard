@@ -8281,3 +8281,24 @@ lookups a block, 72 a row, on a __constant__ array indexed per lane. Sharing 16 
 still the single largest remaining per-token block outside moe, and 4-bit weights are still moving at ~43 GB/s against the
 dense lane's 124.6 on Q8_0, but the direction is now measured in the right currency: the card, resident, with a kernel that
 does not replay.
+
+#### build_cuda_linux.sh now picks the arch from the GPU, because the wrong default produced a library with no working card path
+
+The default was `compute_80`/PTX on the theory that the driver JITs it. On this box it does not: the library loads and the
+first launch fails with error 222, and every caller silently falls back to the CPU. That is the worst possible failure shape
+-- the engine runs, the tokens are correct, and the card does nothing, so a measurement of it reads as "the kernel is a
+null". It cost this session most of an hour and produced three false "card head" conclusions before the launch error was
+printed.
+
+The script now derives the arch from `nvidia-smi --query-gpu=compute_cap` when CUDA_ARCH is unset, and says which it chose:
+
+    [cuda] CUDA_ARCH unset; GPU reports 120 -> sm_120
+    [cuda] arch=compute_120  out=lib/libwubu_cuda.so
+    [cuda] built lib/libwubu_cuda.so (1133944 bytes)
+
+with the token gate back to the card values (`IDS ... 155893`). If no GPU query succeeds it still falls back to compute_80 but
+now warns that this cannot launch on sm_100+ hardware, rather than failing quietly.
+
+Rule for the next session: after ANY .cu change, run tools/build_cuda_linux.sh and check that (a) the .so timestamp moved and
+(b) the token gate shows the CARD sequence, not the CPU one. An unchanged gate after a kernel change means the kernel is not
+running, not that the change was neutral.
