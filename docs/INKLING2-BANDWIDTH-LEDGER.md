@@ -4068,3 +4068,24 @@ Third corrections entry tonight, and all three are one mistake wearing three coa
 that produces it was run.** The remedy is mechanical, not moral: any figure in this file must come from a tool line that was executed and
 pasted, and any comparison must normalise units *before* writing the sentence. Per token vs per run is exactly the kind of unit slip that
 reads as a 1000x error to a reviewer and as a plausible 1.1 GMAC/s to me at 4 a.m.
+
+#### Before claiming an attention win: the per-call rates are already healthy (2026-12-03)
+
+`IN2_PHASE=1` on a 16-token decode, reading the instruments the engine already had:
+
+    Q14MAP  map-hit=808 read-miss=0 (mapped)          <- weights are mapped, not re-read per call
+    Q14RATE 808 calls  nt/call=1.05  4.2 GMAC in 0.090 s = 47.0 GMAC/s
+    Q14NEST 17/808 calls inside an omp region -> those run the row loop SERIAL
+
+    PHASE_TYPE ty8=0.295/3282 = 90 us/call; at 2304x2304 per call that is 59 GMAC/s
+
+So Q6_K runs at 47 GMAC/s and Q8_0 at ~59, both healthy against this CPU's ~380 GMAC/s AVX2 peak. **The "attention projections at
+17.6 GMAC/s" figure in the entry above therefore rests on my assumed tensor shapes (4 x 2304^2 x 24), not on a measured MAC count for
+those tensors**, and the 25 % "opportunity" derived from it is not yet supported. Retracting the number, keeping the open question.
+
+What *is* measured and does look actionable: `Q14NEST 17/808 (2.1 %)` -- a small fraction of calls land inside an omp region and run
+their row loop serially. And `ty8` at 3282 calls/16 tokens = 205 calls per token, which is more than 4 projections x 24 layers = 96, so
+ty8 is covering several different tensor roles and the per-call MAC count is not uniform. Both are checkable without guessing shapes.
+
+Next step, and it is a measurement not an edit: instrument per-type GMAC/s the way ty14 already is (`Q14RATE`), for ty8/ty12/ty13, so the
+attention-phase deficit is attributed to a type with a real MAC count before any wiring is changed.
