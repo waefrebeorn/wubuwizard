@@ -2714,3 +2714,34 @@ rather than to all of them.
 Bounded expectation, from today's measurements: ty19 is 32 calls a token at ~0.36 ms of CPU thread-time, so moving it fully to
 the card removes roughly 12 ms of CPU work and adds ~0 of crossing. That is a ~10% token, not a 3x one -- the 3x in the
 isolated probe came from pinning the same 8 slabs and never paying to fill them.
+
+### The GPU thread closes, and a ceiling derived from measured constants (2026-12-02)
+
+Steady state, 34 tokens with the first 12 dropped, AC + performance governor:
+
+    cpu              warm 0.1150 s/tok  8.69 tok/s
+    IN2_GPU_EXPS=1   warm 0.1230 s/tok  8.13 tok/s   (-7%)
+
+Residency was the last untested GPU hypothesis (every earlier A/B was cold, so slot filling was inside the measurement).
+Warm it still loses: the per-call sync and the two 9 KB activation transfers cost more than the 0.32 ms of CPU work each call
+saves, once the kernel is only 0.0436 ms. **Every GPU configuration on this box is now measured and none wins**: per-op
+resident (-7 to -23%), all four MoE switches (noise), batched experts (-10%, crossing priced at 11.9 ms/token), warmed
+residency (-7%). The kernels are exact throughout -- this is a topology verdict, not a kernel one.
+
+So here is the model to work against, in measured units rather than opinion. Weights touched per token, from the shapes:
+
+    gate_up  1019 M   (24 layers x 8 experts x 2304 x 2304)
+    down      510 M
+    qkv        64 M   (4 attention layers, attn_res.block_size 6)
+    o          21 M
+    head      349 M   (151,552 x 2304, every token)
+    -----------------
+            1963 M weights a token
+
+At the measured 42.7 G weights/s aggregate for 8 threads on IQ1_S-class table decode, that is a **46.0 ms token, 21.8 tok/s
+ceiling**. Measured is 115.0 ms and 8.69 tok/s: **2.5x off**, and the gap is exactly the 4.65-of-8 effective thread count plus
+the serial prologue (routing, attention glue, sampling) that no kernel change touches.
+
+The head is worth naming: **349 M weights a token is 18% of the work** and it is a single 151552x2304 matvec that row-splits
+across 8 threads once per token -- the least parallel phase in the token and the second-largest term. That, not the experts,
+is where the next 2.5x most plausibly lives.
