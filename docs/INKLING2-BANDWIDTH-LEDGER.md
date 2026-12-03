@@ -8345,3 +8345,28 @@ the kind of change that would otherwise be recorded as free.
 The 38 GB/s ceiling itself is not reachable by tuning: it needs a different decode (int8 weights + dp4a, or a coarse grid
 that turns the gather into arithmetic), which is a kernel rewrite rather than a knob. That is the honest state of the expert
 lane: it is 5x off the card's rate, and it is the largest block in the token at 40.5 ms.
+
+#### IN2_GPU_DN is the real down-projection flag and it is neutral; the expert kernel is ALU-bound at ~392 Gops/s
+
+Two corrections to entries above.
+
+**The flag.** The card down-projection path is gated on `IN2_GPU_DN` (lane 5, wubu_cuda_resident_q2_0_group, resident by
+tensor offset, one submission and one synchronisation per layer). Every earlier test in this ledger used `IN2_DOWN_CARD` and
+`IN2_DN_VK`, which are a different lane entirely, so "the card dn path is a 2 tok/s regression" described Vulkan code that
+the engine does not reach by default. Measured properly, warm and alternating, 96 tokens, identical tokens both sides:
+
+    base           8.56 / 8.84 tok/s
+    IN2_GPU_DN=1   8.66 / 8.84        neutral
+
+Neutral, and that is the useful part: the CPU's down projection is genuinely hidden behind the card's expert waits, so moving
+it to the card cannot help even when the transfer is free. The moe phase is device-bound, not CPU-bound, and no amount of
+host-side work will move it.
+
+**Where the device time goes.** Per visit the expert kernel reads 10.95 MB in 289 us = 38 GB/s, and the shader says why it is
+not memory bound: g8() decodes eight weights with about six integer ops each (grid bytes from shared memory, per-byte sign
+negation via (v ^ m) - m, then an int multiply against the activation bytes). One visit is 18.9 M weights, so the kernel is
+sustaining roughly **392 G integer ops/s** -- it is ALU bound, at 38 GB/s where a copy on this card does 262.
+
+That fixes what the next attempt must be, and it is not a knob: the decode needs the 4-byte-integer dot (OpSDot / dp4a) so
+four weights retire per instruction instead of one, which is a 4x arithmetic reduction and the only change with enough
+headroom to matter. SPLIT tuning (already swept, 4 is best) changes the parallelism around a bottleneck that is arithmetic.
