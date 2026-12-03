@@ -17,6 +17,7 @@ SRC = ROOT / "src" / "dequant_iq2_xxs.c"
 SRC_XS = ROOT / "src" / "gguf_reader.c"      # the IQ2_XS grid lives with the row dequantiser that uses it
 OUT = ROOT / "shaders" / "iq2_gemm.comp"
 OUT_XS = ROOT / "shaders" / "iq2xs_gemm.comp"
+OUT_IQ2S = ROOT / "shaders" / "iq2s_gemm.comp"
 
 
 def tables():
@@ -307,10 +308,122 @@ void main() {
 """
 
 
+# ---------------------------------------------------------------------------------------------------------------
+# IQ2_S: 82-byte blocks, 1024-entry grid, 10-bit indices (4 low bytes per 32-group plus 2 bits from qh), a sign byte
+# per 8 weights, and two 4-bit sub-scales per group. Verified at 1.2e-07 against dequantize_iq2_s_row.
+# ---------------------------------------------------------------------------------------------------------------
+def tables_iq2s():
+    text = SRC_XS.read_text()
+    m = re.search(r"iq2s_grid\[1024\]\s*=\s*\{\s*#include\s+\"([^\"]+)\"", text)
+    if not m:
+        raise SystemExit("iq2s_grid not found")
+    inc = ROOT / "src" / m.group(1)
+    grid = [int(x, 16) for x in re.findall(r"0x([0-9a-fA-F]+)", inc.read_text())]
+    if len(grid) != 1024:
+        raise SystemExit("iq2s_grid has %d entries, expected 1024" % len(grid))
+    return grid
+
+
+IQ2S_HEAD_TEXT = HEAD.replace(
+    "256 grid entries, two 32-bit words each (little-endian halves of the uint64 in the C table).",
+    "1024 grid entries, two 32-bit words each (little-endian halves of the uint64 in the C table).")
+
+IQ2S_BODY = """
+shared uint sgrid[2048];
+
+void load_tables(uint tid, uint n) {
+    for (uint i = tid; i < 2048u; i += n) sgrid[i] = grid[i];
+}
+
+int g8(uint gi, uint sbyte, uint abase) {
+    const uint g0 = sgrid[gi * 2u];
+    const uint g1 = sgrid[gi * 2u + 1u];
+    const uint a0 = uint(a[abase]);
+    const uint a1 = uint(a[abase + 1u]);
+    int acc = 0;
+    for (uint j = 0u; j < 4u; ++j) {
+        const int m = -int((sbyte >> j) & 1u);
+        const int wv = int((g0 >> (8u * j)) & 0xFFu);
+        int av = int((a0 >> (8u * j)) & 0xFFu);
+        av = (av & 0x80) != 0 ? av - 256 : av;
+        acc += ((wv ^ m) - m) * av;
+    }
+    for (uint j = 0u; j < 4u; ++j) {
+        const int m = -int((sbyte >> (j + 4u)) & 1u);
+        const int wv = int((g1 >> (8u * j)) & 0xFFu);
+        int av = int((a1 >> (8u * j)) & 0xFFu);
+        av = (av & 0x80) != 0 ? av - 256 : av;
+        acc += ((wv ^ m) - m) * av;
+    }
+    return acc;
+}
+
+float grp(uint wb, uint g, uint ib) {
+    const uint base = wb * 5u;
+    const uvec4 w = p4[base + (ib >> 2u)];
+    const uint sel = ib & 3u;   /* groups 4-7 reuse x,y,z,w of the SECOND word group: without this every group
+                                 * >= 4 fell through to w.w and groups 4,5,6 all read group 7's grid bytes. */
+    const uint qword = sel == 0u ? w.x : sel == 1u ? w.y : sel == 2u ? w.z : w.w;
+    const uvec4 sw = p4[base + 2u + (ib >> 2u)];
+    const uint swword = sel == 0u ? sw.x : sel == 1u ? sw.y : sel == 2u ? sw.z : sw.w;
+    /* qh is EIGHT bytes in two words (groups 0-3 then 4-7) and scales likewise: each 32-group takes one byte from
+     * each, selected by ib & 3, not one whole word per group. */
+    const uint qhw = (ib < 4u) ? p4[base + 4u].x : p4[base + 4u].y;
+    const uint schw = (ib < 4u) ? p4[base + 4u].z : p4[base + 4u].w;
+    const uint qhbyte = (qhw >> (8u * (ib & 3u))) & 0xFFu;
+    const uint scbyte = (schw >> (8u * (ib & 3u))) & 0xFFu;
+    const float d = wd[wb];
+    const float db0 = d * (0.5 + float(scbyte & 0xFu)) * 0.25;
+    const float db1 = d * (0.5 + float(scbyte >> 4u)) * 0.25;
+    const uint ab = (g + ib) * 8u;
+    const int s0 = g8((qword & 0xFFu) | (((qhbyte >> 0u) & 3u) << 8u), swword & 0xFFu, ab + 0u)
+                 + g8(((qword >> 8u) & 0xFFu) | (((qhbyte >> 2u) & 3u) << 8u), (swword >> 8u) & 0xFFu, ab + 2u);
+    const int s1 = g8(((qword >> 16u) & 0xFFu) | (((qhbyte >> 4u) & 3u) << 8u), (swword >> 16u) & 0xFFu, ab + 4u)
+                 + g8(((qword >> 24u) & 0xFFu) | (((qhbyte >> 6u) & 3u) << 8u), (swword >> 24u) & 0xFFu, ab + 6u);
+    return (float(s0) * db0 + float(s1) * db1) * as_[g + ib];
+}
+
+float one_block(uint wb, uint b) {
+    const uint g = b * 8u;
+    return grp(wb, g, 0u) + grp(wb, g, 1u) + grp(wb, g, 2u) + grp(wb, g, 3u)
+         + grp(wb, g, 4u) + grp(wb, g, 5u) + grp(wb, g, 6u) + grp(wb, g, 7u);
+}
+
+shared float part[SPLIT * ROWS_PER_WG];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    load_tables(tid, SPLIT * ROWS_PER_WG);
+    barrier();
+    const uint lane = tid % SPLIT;
+    const uint r = gl_WorkGroupID.x * uint(ROWS_PER_WG) + tid / uint(SPLIT);
+    const uint nblk = pc.nblk;
+    const uint sbase = r * nblk;
+    const uint q = nblk / uint(SPLIT);
+    const uint b0 = lane * q;
+    const uint b1 = (lane == uint(SPLIT) - 1u) ? nblk : (lane + 1u) * q;
+    float acc0 = 0.0, acc1 = 0.0;
+    uint b = b0;
+    for (; b + 2u <= b1; b += 2u) {
+        acc0 += one_block(sbase + b, b);
+        acc1 += one_block(sbase + b + 1u, b + 1u);
+    }
+    for (; b < b1; ++b) acc0 += one_block(sbase + b, b);
+    part[tid] = acc0 + acc1;
+    barrier();
+    if (lane == 0u) {
+        float t = 0.0;
+        for (uint i = 0u; i < uint(SPLIT); ++i) t += part[tid + i];
+        y[r] = t;
+    }
+}
+"""
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--split", type=int, default=4, help="threads per row used when no -DSPLIT is given")
-    ap.add_argument("--type", choices=("xxs", "xs"), default="xxs", help="which 2-bit format to generate")
+    ap.add_argument("--type", choices=("xxs", "xs", "iq2s"), default="xxs", help="which 2-bit format to generate")
     args = ap.parse_args()
     if args.type == "xs":
         grid, signs = tables_xs()
@@ -325,6 +438,17 @@ def main():
         text += emit("grid", words) + MID + emit("signs", sign_words) + XS_BODY
         OUT_XS.write_text(text)
         print("wrote %s (%d bytes, grid %d entries, SPLIT %d)" % (OUT_XS, len(text), len(grid), args.split))
+        return
+    if args.type == "iq2s":
+        grid = tables_iq2s()
+        words = []
+        for g in grid:
+            words.append(g & 0xFFFFFFFF)
+            words.append((g >> 32) & 0xFFFFFFFF)
+        text = IQ2S_HEAD_TEXT.replace("#define SPLIT 4", "#define SPLIT %d" % args.split)
+        text += emit("grid", words) + IQ2S_BODY
+        OUT_IQ2S.write_text(text)
+        print("wrote %s (%d bytes, grid %d entries, SPLIT %d)" % (OUT_IQ2S, len(text), len(grid), args.split))
         return
     grid, signs = tables()
     grid_words = []

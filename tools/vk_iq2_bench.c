@@ -86,8 +86,11 @@ int main(int argc, char **argv) {
     const int N = (argc > 1) ? atoi(argv[1]) : 2304;
     const int K = (argc > 2) ? atoi(argv[2]) : 2304;
     const int REPS = (argc > 3) ? atoi(argv[3]) : 20;
-    const int is_xs = (argc > 4 && strcmp(argv[4], "xs") == 0);   /* IQ2_XS: 74 B blocks, 512-entry grid, nibble scales */
-    const int BLK = is_xs ? 74 : 66;
+    const int is_xs   = (argc > 4 && strcmp(argv[4], "xs") == 0);     /* 74 B, 512-entry grid, nibble scales */
+    const int is_iq2s = (argc > 4 && strcmp(argv[4], "iq2s") == 0);   /* 82 B, 1024-entry grid, qh high bits */
+    const int BLK = is_iq2s ? 82 : (is_xs ? 74 : 66);
+    const size_t PBLK = is_iq2s ? 20u : 16u;                          /* payload words per 256-block */
+    const int wdstride = is_xs ? 3 : 1;
     /* unit mode: every block is grid 0 / sign 0 / scale 0 with d = 1, i.e. every weight is exactly 1.0, so the answer
      * must be the sum of the quantised activation. It tests packing and group mapping without depending on any table. */
     const int unit = (argc > 5 && strcmp(argv[5], "unit") == 0);
@@ -95,14 +98,14 @@ int main(int argc, char **argv) {
     if (K % 256) { fprintf(stderr, "K must be a multiple of 256 for IQ2_XXS\n"); return 2; }
     const int nblk = K / 256;             /* 256-weight blocks */
     const int n32 = K / 32;               /* 32-weight groups, the activation/scale granularity */
-    const size_t wpr = (size_t) nblk * 16;   /* payload words per row: qs only, 64 bytes per block */
+    const size_t wpr = (size_t) nblk * PBLK;   /* payload words per row */
 
     uint8_t *blk = malloc((size_t) N * nblk * (size_t) BLK);   /* the bytes as they exist in the gguf */
     int32_t *pw  = malloc((size_t) N * wpr * sizeof(int32_t));
     /* XS needs three floats per block (d, scale bytes 0-3, scale bytes 4-7). Allocating one made every write land past
      * the end of the heap block, which is why the same kernel passed at N<=32 and produced unscaled integer sums above
      * it: the corruption hit whatever malloc had put next, including the activation and its scales. */
-    float   *wd  = malloc((size_t) N * nblk * (size_t) (is_xs ? 3 : 1) * sizeof(float));
+    float   *wd  = malloc((size_t) N * nblk * (size_t) wdstride * sizeof(float));
     int8_t  *a   = malloc((size_t) K);
     float   *as  = malloc((size_t) n32 * sizeof(float));
     /* The activation buffer is K/4 WORDS -- independent of the weight payload. The first version sized it from wpr
@@ -157,7 +160,11 @@ int main(int argc, char **argv) {
         for (int b = 0; b < nblk; ++b) {
             const uint8_t *src = blk + ((size_t) r * nblk + b) * (size_t) BLK;
             uint16_t h; memcpy(&h, src, 2);
-            if (is_xs) {
+            if (is_iq2s) {
+                /* d in its own array; payload = qs (64 B) + qh (8 B) + scales (8 B) = 20 words. */
+                wd[(size_t) r * nblk + b] = f16_to_f32(h);
+                memcpy(pw + (size_t) r * wpr + (size_t) b * PBLK, src + 2, 80);
+            } else if (is_xs) {
                 /* XS keeps 8 scale bytes per block beside d: pack them as float bits in slot [1]. */
                 wd[((size_t) r * nblk + b) * 3] = f16_to_f32(h);
                 for (int half = 0; half < 2; ++half) {          /* scales[8] needs TWO words, not one */
@@ -169,6 +176,7 @@ int main(int argc, char **argv) {
             } else {
                 wd[(size_t) r * nblk + b] = f16_to_f32(h);
             }
+            if (!is_iq2s)   /* IQ2_S packed its 20 words above; this 16-word form would overwrite blocks 1+ */
             for (int w = 0; w < 16; ++w)
                 pw[(size_t) r * wpr + (size_t) b * 16 + w] = (int32_t) ((uint32_t) src[2 + w * 4]
                     | ((uint32_t) src[2 + w * 4 + 1] << 8) | ((uint32_t) src[2 + w * 4 + 2] << 16)
@@ -177,10 +185,17 @@ int main(int argc, char **argv) {
 
     /* float64 reference over the same bytes, decoded by the tree's own function */
     void dequantize_iq2_xs_row(const uint8_t *data, float *output, long long n_elems);
+    void dequantize_iq2_s_row(const uint8_t *data, float *output, long long n_elems);
     float *xw = malloc((size_t) K * sizeof(float));
     if (unit) for (int r = 0; r < N; ++r) ref[r] = sum_aq;
     for (int r = 0; r < N && !unit; ++r) {
         double acc = 0.0;
+        if (is_iq2s) {
+            dequantize_iq2_s_row(blk + (size_t) r * nblk * (size_t) BLK, xw, K);
+            for (int i = 0; i < K; ++i) acc += (double) xw[i] * (double) aq[i];
+            ref[r] = acc;
+            continue;
+        }
         if (is_xs) {
             /* the row dequantiser is the owner: dequantise to f32, then dot in double over the quantised activation */
             dequantize_iq2_xs_row(blk + (size_t) r * nblk * (size_t) BLK, xw, K);
@@ -207,8 +222,9 @@ int main(int argc, char **argv) {
     if (getenv("VK_IQ2_DUMP")) {                     /* one block + the quantised activation, for offline diffing */
         FILE *f = fopen(getenv("VK_IQ2_DUMP"), "wb");
         if (f) {
-            fwrite(blk, 1, (size_t) BLK, f);
+            fwrite(blk, 1, (size_t) BLK * (size_t) nblk, f);   /* the whole row: multi-block cases need every block */
             fwrite(a, 1, (size_t) K, f);
+            fwrite(pw, 4, wpr, f);                   /* the packed payload, so a host-side packing bug is visible */
             for (int i = 0; i < n32; ++i) fwrite(&as[i], 4, 1, f);
             fclose(f);
         }
@@ -288,7 +304,7 @@ int main(int argc, char **argv) {
     VkDevice dev; CK(vkCreateDevice(phys, &dci, NULL, &dev));
     VkQueue q; vkGetDeviceQueue(dev, qfam, 0, &q);
 
-    const VkDeviceSize wbytes = (VkDeviceSize) N * wpr * 4, dbytes = (VkDeviceSize) N * nblk * (is_xs ? 12 : 4);
+    const VkDeviceSize wbytes = (VkDeviceSize) N * wpr * 4, dbytes = (VkDeviceSize) N * nblk * (VkDeviceSize) (wdstride * 4);
     gbuf dW  = buf_new(phys, dev, wbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
     gbuf dWd = buf_new(phys, dev, dbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0);
     gbuf sW  = buf_new(phys, dev, wbytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT, VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1);
@@ -334,7 +350,7 @@ int main(int argc, char **argv) {
     VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
     pli.setLayoutCount = 1; pli.pSetLayouts = &dsl; pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &pcr;
     VkPipelineLayout pl; CK(vkCreatePipelineLayout(dev, &pli, NULL, &pl));
-    const char *defspv = is_xs ? "shaders/iq2xs_gemm.spv" : "shaders/iq2_gemm.spv";
+    const char *defspv = is_iq2s ? "shaders/iq2s_gemm.spv" : (is_xs ? "shaders/iq2xs_gemm.spv" : "shaders/iq2_gemm.spv");
     VkShaderModule sh = load_shader(dev, getenv("VK_IQ2_SPV") ? getenv("VK_IQ2_SPV") : defspv);
     VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
     cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -391,7 +407,7 @@ int main(int argc, char **argv) {
     const double per = total_s / (double) REPS;
     const double packed_bytes = (double) N * nblk * (double) BLK;   /* what the model actually stores */
     printf("DEVICE %s\n", devname);
-    printf("SHAPE  %d x %d  %s blocks %d  reps %d\n", N, K, is_xs ? "iq2_xs" : "iq2_xxs", nblk, REPS);
+    printf("SHAPE  %d x %d  %s blocks %d  reps %d\n", N, K, is_iq2s ? "iq2_s" : (is_xs ? "iq2_xs" : "iq2_xxs"), nblk, REPS);
     printf("PARITY max|d|=%.3e  worst rel=%.3e  (vs float64, reference = iq2_xxs_decode_int8)\n", worst, worst_rel);
     printf("UPLOAD %.3f ms  %.2f GB/s\n", upload_s * 1e3, (double) (wbytes + dbytes) / upload_s / 1e9);
     printf("DISPATCH %.3f ms  packed-read %.2f GB/s  %.2f GMAC/s\n", per * 1e3, packed_bytes / per / 1e9,
