@@ -4968,3 +4968,37 @@ therefore inversion + resident bf16 GEMM, in that order, and the 1,349 tok/s num
 
 Sequencing unchanged and now evidenced: inversion wired as the nt>1 path with IDS checked against the oracle; then `tools/gemm_bf16.cu`
 (double reference) to clear the bf16 wiring that currently crashes; then the two together, measured with PHASE_BYTES and PHASE_GPUGEMM.
+
+#### RETRACTION: the 107x traffic redundancy was an artifact of the counter. Real DRAM traffic is 1.72 GB (2026-12-03)
+
+`PHASE_BYTES` is computed as `in2_ty_macs[i] * bytes_per_value` -- it bills each weight once per multiply-accumulate it takes part in, so a
+weight used for 256 tokens is counted 256 times. It is a **logical** lower bound, not a measurement, and it was read as one. Retracted.
+
+Measured with perf on the same 256-token prefill (`perf stat -e LLC-load-misses,cache-misses,instructions`):
+
+    cpu_core/LLC-load-misses/   26,939,514  x 64 B  =  1.72 GB of physical DRAM traffic
+    cpu_core/cache-misses/     216,938,125  x 64 B  = 13.9 GB (all cache levels)
+    cpu_core/instructions/   1,325,152,764,  99 % of 87.1 G slots
+
+So the engine moves **1.72 GB per 256-token chunk**, not 841.4 GB -- it is already batching (`in2_moe_batch` -> `in2_moe_gpu_gate_up` with
+nb experts per call at :5541), and the "loop inversion" that this file had queued as the next fix is **not needed**: there is no traffic to
+remove. `tools/batch_parity.c` stands as a correct experiment that answered a question the engine had already solved.
+
+What the numbers actually say: 12.0 s for a 256-token prefill of a 26 B MoE, moving 1.72 GB, is **compute-bound at roughly 1.1 TFLOP/s**.
+That is the 64x gap to Maya's 1,349 tok/s -- arithmetic throughput, not bytes and not the bus. Which is what `tools/batch_parity.c` had
+already hinted at by buying only 1.14x from better order: the FLOPs do not change, so neither does the wall.
+
+Where the reference gets its arithmetic: `src/ik2/ik2_cpu.cpp` is an AVX-**512** lane behind a spin-then-sleep thread pool sized so that
+"an expert's chunks come ~1 ms apart, a wake-up costs tens of us" -- i.e. they built a CPU lane as a first-class path, and their GPU work
+rides on top of the same structure (`kLendBatch = 64` experts in flight, prefetch ring per layer). Ours is AVX2 dots under OpenMP with no
+reasoning about chunk spacing.
+
+Next, and it is a compute job:
+1. Confirm the current dot kernel's instruction mix (1.33e12 instructions for 12 s) against the AVX-512 requirement in `ik2_cpu.cpp` --
+   check what `__builtin_cpu_supports` reports here, since an AVX-512 lane is worthless on a CPU without it.
+2. If AVX-512 is present (i7-14650HX: it is not, that is Alder/Raptor Lake = AVX2 only), the reference CPU lane is unavailable by hardware,
+   and the arithmetic gap has to be closed with int8/int4 multiply-adds (VNNI) or on tensor cores -- in which case the earlier GPU framing
+   was right for the wrong reason.
+
+Rule for the ledger from here: `PHASE_BYTES` gets renamed or annotated as LOGICAL in every future quote, and no traffic claim is made
+without `perf`'s LLC-load-misses beside it.
