@@ -4089,3 +4089,18 @@ ty8 is covering several different tensor roles and the per-call MAC count is not
 
 Next step, and it is a measurement not an edit: instrument per-type GMAC/s the way ty14 already is (`Q14RATE`), for ty8/ty12/ty13, so the
 attention-phase deficit is attributed to a type with a real MAC count before any wiring is changed.
+
+#### The per-type MAC counter belongs in the worker, not the wrapper (2026-12-03)
+
+Attempted: accumulate `n_in x n_out x nt` per type at the `in2_rows_parallel` choke point so PHASE_RATE could quote GMAC/s per type.
+It compiles and prints nothing, because **the types that matter do not go through that wrapper** -- ty8/ty12/ty13 reach
+`wubu_iq_rows()` by another route, so the counter never increments. Reverted clean (`git diff` empty, golden ids intact) rather than
+leave a dead counter in the tree; a metric that silently reads zero is the same failure class as the ten dead switches.
+
+Where it has to go: inside `wubu_iq_rows`' worker, `src/wubu_iq_c11.c`, where `ty`, the row range `r1-r0`, the row width and `nt` are all
+in scope -- `macs[ty] += (r1-r0) * n * nt`, accumulated atomically across the job pool, and printed next to `PHASE_TYPE`.
+
+State of the attribution question after tonight: ty14 47.0 GMAC/s (its own instrument, kernel-only), ty8 ~59 GMAC/s per call by
+division, and no measured MAC count for the attention phase itself -- which is why the "attention is 2.7x slower" claim remains an
+open hypothesis rather than a finding. The next session should land the counter in the worker first and let it decide, instead of
+continuing to divide assumed shapes.
