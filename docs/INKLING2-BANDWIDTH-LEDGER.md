@@ -4788,3 +4788,45 @@ So the paged-experts design is now grounded in this model's own data rather than
 * the card GEMM is proven to 1e-6, and `IN2_GPU_EXPS=1` already keeps a ty19 lane resident
 
 Remaining build: the slot table, the LRU decide step, and a ty19 (IQ1_S) card dequantiser -- the same pattern proven on ty14.
+
+#### CONCENTRATION MEASURED: 34x at K=16, 57x at K=32 -- paging beats CPU-compute here by an order of magnitude (2026-12-03)
+
+`tools/expert_locality.c` now runs the LRU simulation over the real pick sequence (64 decode tokens, 48,768 picks, 24 layers):
+
+    K   measured miss   uniform 1-K/E   concentration
+    16        2.58 %        87.50 %         34.0x
+    24        1.51 %        81.25 %         53.8x
+    32        1.31 %        75.00 %         57.3x
+    48        1.29 %        62.50 %         48.6x
+    64        1.29 %        50.00 %         38.9x
+
+Paged Experts' decision inequality -- paging beats computing the offloaded experts on the CPU when
+`concentration > B_cpu / B_link`:
+
+    this box:  B_cpu = 53 GB/s measured DRAM, B_link = 15.3 GB/s pageable H2D (18.6 pinned)  ->  ratio 3.5 (2.9 pinned)
+    ours:      concentration 34-57x  >>  3.5
+
+**So paging wins by roughly a factor of ten on this machine**, and K = 32 of the hot set already sits at 1.3 % miss -- the same regime as
+SGLang's 0.8 % at 91/128. Note the shape of the curve: miss barely improves from K=32 to K=64, so 32 slots per layer is the knee.
+
+Two corrections to earlier reasoning in this file, both from the blog's own measurements:
+1. **Paging is a DECODE win, not a prefill win.** "A prefill routes to nearly every expert, so paging copies every non-resident expert once
+   per prefill chunk, while CPU offload computes its experts where they are." Our mlp_moe is 52 % of *prefill*: paging does not fix that
+   number, and pinning it as the prefill target was wrong. For prefill the options remain CPU compute (what we do) or full residency.
+2. **A frozen hot set is not an option.** Their trace shows the popular experts move with the workload (a frozen set lost 28 points of hit
+   rate on the trace it was fitted to, 53 on other data). The slot table must be an LRU cache, which is also what the numbers above simulate.
+
+#### 100k context does not fit with the KV mirror: 112 GB requested against 93 GB (2026-12-03)
+
+First 100k run died with **exit 137 (OOM-kill)**, before a single forward pass. The KV arithmetic explains it exactly:
+
+    576.0 MB / 1024 positions = 0.5625 MB per position
+    x 100,000 positions      = 56.3 GB
+    x 2 (KV mirror)          = 112.5 GB   >  93 GB RAM
+
+Re-launched with `IN2_KV_NOMIRROR=1` (56.3 GB + 8 GB model), which survives allocation and is now running a 100,000-token prefill with
+`IN2_MOE_HIST=1 IN2_MOE_IDS=1` so the routing trace over long context can be measured rather than the 64-token figure being extrapolated.
+Expected wall time at the measured ~58 ms/prompt-token: ~95-100 minutes.
+
+That OOM is itself the useful finding: **the mirror doubles KV and the doubling is what puts 100k out of reach on this box**; without it, 100k
+fits, and the question becomes time rather than memory.
