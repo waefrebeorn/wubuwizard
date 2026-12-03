@@ -8302,3 +8302,25 @@ now warns that this cannot launch on sm_100+ hardware, rather than failing quiet
 Rule for the next session: after ANY .cu change, run tools/build_cuda_linux.sh and check that (a) the .so timestamp moved and
 (b) the token gate shows the CARD sequence, not the CPU one. An unchanged gate after a kernel change means the kernel is not
 running, not that the change was neutral.
+
+#### Overlapping the expert visit with the CPU does not work here, and the suite is green after the head work
+
+IN2_VK_SPLIT hands the leading half of an expert visit to the card and leaves the submission open so the CPU can work the
+trailing half in the same wall time. Warm, alternating, 96 tokens, machine otherwise idle (`ps -eo comm|grep -c inkling_gen`
+= 0 before each round):
+
+    base (one submission a visit)   8.77 / 8.80 tok/s
+    IN2_VK_SPLIT=1                  6.08 / 6.14
+    IN2_VK_SPLIT=4                  6.24 / 6.24
+    IN2_VK_SPLIT=6                  6.35 / 6.34
+
+A 30 % regression, so the overlap is not real: the CPU's half cannot run while the submission is open without waiting for it
+to close, and what the split actually buys is fewer experts per card submission plus a wait that lands anyway. The negative
+is worth keeping because "the card is idle while the CPU works" is the obvious next idea on every profile, and it has now
+been measured rather than assumed.
+
+Full test suite after the head changes (the `_hvk_off` split, the ty23 routing in in2_matvec_quant, the shared-LUT kernel and
+the build-script arch detection): `make -k -j6 test` reports **14 passed, 0 failed**, exit 0, including the exact-lane parity
+tests (5.551e-06 max|d|) and the shipping-lane KL gates.
+
+Steady state is now 79 ms a token (12.7 tok/s): moe 40.5, nt 18.0, OUTSIDE 21 (of which the head is now 4, down from 10).
