@@ -74,6 +74,7 @@ static int in2_f16_dispatch_m(long long ident, const void *w, long long wbytes,
 #include <sys/resource.h>
 
 #include "wubu_inkling2.h"
+#include "wubu_q8_dot.h"
 
 /* Debug dumps used to be written to "C:/Users/eman5/AppData/Local/Temp/", one Windows user's directory. On this box
  * every one of those fopen calls failed silently, so a dump appeared to run and produced nothing -- and a comparison
@@ -1626,6 +1627,7 @@ static double g_ph3_t0;
 void in2_ph3_begin(void) { g_ph3_t0 = omp_get_wtime(); }
 void in2_ph3_end(void) { if (g_ph3_t0 > 0.0) { g_ph[3] += omp_get_wtime() - g_ph3_t0; g_ph3_t0 = 0.0; } }
 
+long g_q8_map_hit, g_q8_map_miss;
 static double g_fwd_mark[2];   /* 0 = end of prologue/embedding, 1 = end of the layer loops */
 void in2_fwd_mark(int i) { if (i >= 0 && i < 2) { g_fwd_mark[i] = omp_get_wtime() - g_fwd_t0; if (getenv("IN2_MARKDBG")) fprintf(stderr, "MARK %d at %.3f (t0=%.3f)\n", i, g_fwd_mark[i], g_fwd_t0); } }
 
@@ -1737,7 +1739,9 @@ static void in2_ph_dump(void)
         fprintf(stderr, "PHASE8");
         for (int i = 0; i < 8; i++) { s8 += in2_phase[i]; fprintf(stderr, " %s=%.3f", nm[i], in2_phase[i]); }
         fprintf(stderr, "   (sum %.3f s)\n", s8);
-        fprintf(stderr, "Q14MAP map-hit=%ld read-miss=%ld (%s)\n", g_q14_hit, g_q14_miss,
+        fprintf(stderr, "Q8MAP map-hit=%ld read-miss=%ld (%s)\n", g_q8_map_hit, g_q8_map_miss,
+            g_q8_map_miss > g_q8_map_hit ? "READS THE TENSOR EVERY CALL" : "mapped");
+    fprintf(stderr, "Q14MAP map-hit=%ld read-miss=%ld (%s)\n", g_q14_hit, g_q14_miss,
                 g_q14_miss > g_q14_hit ? "READS THE TENSOR EVERY CALL" : "mapped");
         fprintf(stderr, "Q14RATE calls=%ld nt/call=%.2f  %.1f GMAC total in %.3f s = %.1f GMAC/s  (kernel-only, ty==14) | map_ptr %.3f s (%.1f us/call)\n",
                 g_q14_calls, g_q14_calls ? (double) g_q14_ntsum / (double) g_q14_calls : 0.0,
@@ -3476,10 +3480,21 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
     if (ty == 8 && (n_in % 32) == 0 && n_out > 0 && getenv("IN2_NO_QA8") == NULL) {
         const int64_t rb8 = gguf_raw_size(8, n_in);
         if (rb8 > 0) {
-            unsigned char *slab8 = (unsigned char *)malloc((size_t)rb8 * (size_t)n_out);
-            if (slab8) {
-                wubu_in2_tensor_t sh = *t;
-                const unsigned char *msrc = wubu_inkling2_map_ptr(ctx, &sh);
+            wubu_in2_tensor_t sh = *t;
+            const unsigned char *msrc = wubu_inkling2_map_ptr(ctx, &sh);
+            /* Allocate the fallback ONLY when the map failed. The old order malloc'd and freed a full slab -- ~5.6 MB for
+             * a 2304x2304 tensor, 203 times per token -- before discovering the tensor was already mapped, and a failed
+             * malloc (or a machine under pressure) skipped the whole fast path. Q8MAP proves all 812 calls in a 4-token
+             * run are mapped, so the allocation was pure waste. Nothing is allocated that will not be used. */
+            unsigned char *slab8 = msrc ? NULL : (unsigned char *)malloc((size_t)rb8 * (size_t)n_out);
+            if (msrc || slab8) {
+                /* The ty14 path already warns when it reads a tensor every call (Q14MAP). ty8 needed the same probe: the
+                 * dense phases move ~134 MB per token in ~76 ms, which is 1.8 GB/s -- neither bandwidth nor arithmetic
+                 * -- and a per-call read() of the whole slab is the only mechanism that produces that number. */
+                extern long g_q8_map_hit, g_q8_map_miss;
+                { long *ctr = msrc ? &g_q8_map_hit : &g_q8_map_miss;
+                  #pragma omp atomic
+                  (*ctr)++; }
                 if (msrc || wubu_inkling2_read(ctx, &sh, slab8, rb8 * n_out) == WUBU_INKLING2_OK) {
                     /* in2_rows_q8_nt existed and was never called ("Not yet called: the call sites need the activation
                      * block handed in as nt contiguous rows, which is exactly how h/xn are laid out" -- its own
@@ -3578,10 +3593,26 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                      * "no change" (5.75 vs 5.76) was taken when this block was opt-in and ty8 fell through to a
                      * different branch, so the pragma was not on the path being measured at all. */
                     for (int i = 0; i < nt; ++i) {
+                        /* REGISTER BLOCKING over output rows. Four rows share one pass over the activation, and each
+                         * row's block scale is applied once per 32-weight block instead of once per 8 elements -- the
+                         * same mathematics with 4x fewer activation loads and 8x fewer scale multiplies. Gated so it
+                         * is raced against the row-at-a-time form on this same binary (IN2_Q8R4=1). */
+                        if (getenv("IN2_Q8R4") && n_out >= 4) {
+                            const int n4 = n_out & ~3;   /* OpenMP needs a canonical bound; the 0-3 row tail runs after */
+                            #pragma omp parallel for schedule(static) if(!omp_in_parallel() && n_out >= 64)
+                            for (int jb = 0; jb < n4; jb += 4)
+                                wubu_q8_f32_dot4(src + (size_t)jb * (size_t)rb8, (size_t)rb8,
+                                                 X + (size_t)i * n_in, n_in,
+                                                 Y + (size_t)i * (size_t)n_out + (size_t)jb);
+                            for (int j = n_out & ~3; j < n_out; ++j)
+                                Y[(size_t)i * (size_t)n_out + (size_t)j] =
+                                    wubu_q8_f32_dot_tail(src + (size_t)j * (size_t)rb8, X + (size_t)i * n_in, n_in);
+                        } else {
                         #pragma omp parallel for schedule(static) if(!omp_in_parallel() && n_out >= 64)
                         for (int j = 0; j < n_out; ++j)
                             Y[(size_t)i * (size_t)n_out + (size_t)j] =
                                 in2_dot_q8_0_f32(src + (size_t)j * (size_t)rb8, X + (size_t)i * n_in, n_in);
+                        }
                     }
                     free(slab8);
                     return WUBU_INKLING2_OK;

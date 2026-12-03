@@ -99,6 +99,7 @@ CORE_OBJ += src/wubu_fp8_shift.o
 # failed to LINK (not to compile) while the engine itself built fine.
 CORE_OBJ += src/wubu_iq_c11.o
 CORE_OBJ += src/wubu_iq2_panel.o
+CORE_OBJ += src/wubu_q8_dot.o
 # ...and that object needs ggml-common.h, which lives in llama/ and is not on the global include path: give it its own
 # rule instead of widening CFLAGS for every translation unit in the tree.
 src/wubu_iq_c11.o: src/wubu_iq_c11.c
@@ -563,7 +564,7 @@ test_decode_path: tools/test_decode_path.c $(MODEL_OBJ)
 # The decode binary the bandwidth ledger's tok/s numbers came from had no rule at all, so nothing could rebuild it and
 # `make tools/inkling_gen` fell through to the builtin rule and failed at link. Its dependency set is the Inkling-2 forward
 # plus the quantisation paths it calls; discovered by linking, not guessed (MODEL_OBJ is the 40-layer Qwen model, not this).
-inkling_gen: tools/inkling_gen.c src/wubu_iq2_panel.c src/dequant_iq2_xxs.c src/gguf_reader.c \
+inkling_gen: tools/inkling_gen.c src/wubu_iq2_panel.c src/wubu_q8_dot.c src/dequant_iq2_xxs.c src/gguf_reader.c \
              src/quantized_dot_generic.c \
              src/quantized_matmul.c src/wubu_dims.c src/wubu_dims_gpu_stub.c \
              src/wubu_act_quant.c \

@@ -28,6 +28,7 @@ SRCS=(
   src/wubu_omp_pool.c
   src/wubu_wall.c
   src/wubu_inkling2_fwd.c
+  src/wubu_q8_dot.c
   src/wubu_inkling2_fullseq.c
   src/wubu_inkling2_model.c
   src/wubu_inkling2_kv.c      # cache layout + f32/q8/tq tiers; decode row is per-thread

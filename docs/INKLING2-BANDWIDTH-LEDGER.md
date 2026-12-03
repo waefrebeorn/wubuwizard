@@ -7101,3 +7101,42 @@ serialisation between them, the 24 ms OUTSIDE split, and the per-call fork/join 
 
 This also finishes the Maya comparison honestly: 63.6 tok/s needs 80 GB/s for this token's traffic, which no CPU on this box
 can supply, and the head alone would cost 6.2 ms of a 15.7 ms token at that rate.
+
+#### Register blocking, K-tiling and hive-style allocation on the exact ty8 lane: implemented, measured, NEUTRAL (2026-12-03)
+
+The exact Q8_0 lane costs 1.97x the int8 lane on the dense phases, so it was rebuilt the three requested ways -- register
+blocking over output rows, the block scale hoisted out of the inner loop, and allocation discipline instead of a per-call
+slab. All three are implemented and verified; **two of the three measure nothing**, and that is the result.
+
+**What was built.** `include/wubu_q8_dot.h` + `src/wubu_q8_dot.c`: `wubu_q8_f32_dot` (scale hoisted: `sum_b d_b * sum_i
+q_bi x_i`, one rounding per (block,row) instead of 32) and `wubu_q8_f32_dot4` (four weight rows per activation pass, so each
+8-wide activation load feeds four fmadds). Wired at fwd.c:3580, the ty8 fall-through that actually runs, gated `IN2_Q8R4`.
+
+**Two dead-path mistakes caught before they were believed.** (1) The first wiring went into `quantized_matmul.c`'s Q8_0
+branch; `IN2_Q80TRACE` printed **zero** lines, so that branch is never reached and the change was inert -- reverted rather
+than left in. (2) The first race measured "default vs +R4" and showed +0.5 %, which is meaningless because `IN2_Q8R4` lives
+only in the fall-through that the default lane does not enter. Re-raced on the lane it lives in:
+
+    exact lane (IN2_NO_QA8=1)      6.095 tok/s median       (4 interleaved pairs)
+    exact lane + register blocking 6.135 tok/s median        +0.7 %  -- noise
+    default lane (QA8)             7.83  tok/s median
+    default lane + IN2_Q8R4        7.87  tok/s median        +0.5 %  -- noise (and it does not even run here)
+
+**Why it cannot pay: the dense ty8 path is not instruction-bound.** New probe `Q8MAP` (mirroring Q14MAP) counts mapped vs
+read-every-call: **812 map-hits, 0 read-misses** for a 4-token run, so no slab is being copied. And `PHASE8` localises the
+exact lane's 29 ms precisely:
+
+    gate_wo  0.076 -> 0.142 s/4tok   (+16.5 ms/token)   kv  0.037 -> 0.060  (+5.8 ms/token)
+    q        0.127 -> 0.123          (unchanged)        mlp_moe 0.382 -> 0.321
+
+Those phases move ~134 MB of Q8_0 weights per token in ~76 ms -- **1.8 GB/s**, which is neither the 50 GB/s the DRAM can
+supply nor the rate the instruction count predicts. Fewer instructions in the kernel change nothing because instructions
+were not the limit.
+
+**The hive-style fix: correct, and speed-neutral.** fwd.c:3483 malloc'd a full slab (~5.6 MB for a 2304x2304 tensor) *before*
+asking whether the tensor was already mapped, then freed it -- 203 times per token, and a failed malloc skipped the fast
+path entirely. It now allocates only on the fall-through. Measured median 7.955 vs 7.83-8.00 before: neutral, because the
+pages were never touched. Kept because it removes a failure mode and stops asking the allocator for gigabytes it discards.
+
+**What the numbers leave.** 203 ty8 calls per token at ~370 us each, where the arithmetic says ~90 us: the remaining cost is
+per-call, not per-element. Tiling inside one call cannot address that; the next lever is the call structure itself.
