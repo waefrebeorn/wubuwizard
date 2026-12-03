@@ -3540,3 +3540,29 @@ twice tonight. It gets measured before it gets claimed.
 
 Next: write `wubu_vec_dot_iq1_s_q8_k_avx2` against the tree's scalar `dequantize_iq1_s_row` as the oracle and time it on
 2304x2304 against the current path, then gate it on row parity plus the 15 golden ids.
+
+#### IQ1_S block layout, read out of the tree so the kernel can be written without guessing (2026-12-02)
+
+`src/gguf_reader.c:3120 dequantize_iq1_s_row`, quoted as ground truth:
+
+    block is 50 bytes:  d (f16) at 0 | qs[32] at 2 | qh[8 x uint16] at 34
+    per 32-element group ib:
+        dl    = d * (2*((qh[ib] >> 12) & 7) + 1)
+        delta = (qh[ib] & 0x8000) ? -IQ1S_DELTA : +IQ1S_DELTA
+        for l in 0..3:
+            idx  = qs[ib*4 + l] | (((qh[ib] >> (3*l)) & 7) << 8)     // 11-bit grid index
+            grid = iq1s_grid[idx]                                     // 8 signed int8 packed in a uint64
+            out[j] = dl * (grid[j] + delta),  j = 0..7
+
+The AVX2 dot falls straight out of that shape: the grid is **int8**, so `_mm256_maddubs_epi16` can dot it against q8_K
+directly, and `delta` is a **constant offset**, so it never needs to enter the multiply -- accumulate `dot(grid, q8)` and
+`sum(q8)` separately per group and fold `delta * sum8` in once:
+
+    acc += dl * ( dot8(grid, q8) + delta * sum8(q8) )
+
+That is 32 int8 lanes per group, four groups per 256-element block, with the only scalar work being the per-group `dl` and the
+`delta` correction. Same construction applies to IQ2_XS, which the tree decodes at `::2505` with a 512-entry grid.
+
+Not written yet. Two guesses were already refuted tonight by reading instead of assuming (the vecdot file *is* vectorised;
+IQ2_XXS *does* have an AVX2 dot), so the kernel gets written against this quoted layout with `gguf_dequantize` row parity as the
+referee, and only then timed. The number to beat is 361 us/call for a 2304x2304 IQ1_S row set, measured.
