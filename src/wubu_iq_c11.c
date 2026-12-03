@@ -1946,24 +1946,31 @@ static void wubu_iq_gu_rows_impl(int ggml_type, const void *blob, size_t gu_row,
  * (a batch entry calls the per-row entry), so their sum read 4.20 s inside a 3.50 s run. Timing the LEAF with a
  * depth guard gives one non-overlapping span per kernel invocation. clock() was also replaced by QPC: on Windows
  * clock() quantises to ~15.6 ms, which made short kernels read as 0.000 s. */
-extern double in2_hires_now(void);
-extern double in2_ty_sec[256];
-extern long   in2_ty_calls[256];
-extern int    in2_ty_depth;
+/* Weak definitions, not extern declarations: this module is a leaf and must link into standalone tools that have no
+ * engine. The engine's strong definitions override these, and anything linking only this object gets a working
+ * fallback (clock_gettime) plus zeroed counters instead of an undefined reference. Same pattern as in2_ty_macs below. */
+#include <time.h>
+__attribute__((weak)) double in2_hires_now(void)
+{
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (double) ts.tv_sec + 1e-9 * (double) ts.tv_nsec;
+}
+__attribute__((weak)) double in2_ty_sec[256];
+__attribute__((weak)) long   in2_ty_calls[256];
+__attribute__((weak)) int    in2_ty_depth;
 
 static void iq_time_begin(int t, double *t0, int *leaf)
 {
-    extern int in2_ty_par;
+    extern int in2_ty_par __attribute__((weak));
     *leaf = 0; *t0 = 0.0;
-    if (in2_ty_par > 0) return;                 /* the parallel region is timed as one span; workers must not add */
-    if (t >= 0 && t < 256 && in2_ty_depth == 0) { *t0 = in2_hires_now(); *leaf = 1; }
-    in2_ty_depth++;
+    if (&in2_ty_par && in2_ty_par > 0) return;  /* the parallel region is timed as one span; workers must not add */
+    if (t >= 0 && t < 256 && (!&in2_ty_depth || in2_ty_depth == 0)) { *t0 = in2_hires_now(); *leaf = 1; }
+    if (&in2_ty_depth) in2_ty_depth++;
 }
 static void iq_time_end(int t, double t0, int leaf)
 {
-    extern int in2_ty_par;
-    if (in2_ty_par > 0 && !leaf) return;         /* nothing was counted on the way in */
-    in2_ty_depth--;
+    extern int in2_ty_par __attribute__((weak));
+    if (&in2_ty_par && in2_ty_par > 0 && !leaf) return;  /* nothing was counted on the way in */
+    if (&in2_ty_depth) in2_ty_depth--;
     if (leaf) { in2_ty_sec[t] += in2_hires_now() - t0; in2_ty_calls[t] += 1; }
 }
 

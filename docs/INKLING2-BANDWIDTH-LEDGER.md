@@ -6695,3 +6695,28 @@ the `nt` kernel useless for decode (there, nt is 1 by construction).
 
 Recorded honestly as measured-neutral and kept: the `nt` route for ty16/19 (reachable only via bucketing; identical output) and the scratch hoist (a
 real cleanup, 24,576 allocations removed, no timing effect).
+
+#### Two test binaries had never linked, and the cause was a leaf module with engine dependencies (2026-12-03)
+
+`make -k test` reported `test_own_model: 10 passed, 2 failed` in the tail I had been reading, and buried above it:
+
+    collect2: error: ld returned 1 exit status
+    make: *** [Makefile:1571: test_iq2s_q8_bin] Error 1
+    make: *** [Makefile:886: test_sd_ops_bin] Error 1
+
+Both failed to **link**, not compile. `gguf_reader.c` calls `wubu_iq_dot_q6_K_q8K`; the only definition is in `src/wubu_iq_c11.c`, and that object was
+listed only in the engine's own link line. Three fixes, in order of what each revealed:
+
+1. `CORE_OBJ += src/wubu_iq_c11.o` -- the reader needs that object wherever it is used.
+2. It then failed to *compile*: `ggml-common.h: No such file or directory`, because the generic object rule does not carry `-Illama`. Gave that object its
+   own rule rather than widening CFLAGS for every translation unit in the tree.
+3. It then failed to link on `in2_ty_par` / `in2_ty_depth` / `in2_hires_now` / `in2_ty_sec` / `in2_ty_calls` -- engine globals that the IQ module
+   referenced as strong externs.
+
+(3) is the real defect and the reason this was worth more than a Makefile edit: **a leaf quantisation module must not hard-depend on the engine that happens
+to call it.** Fixed the way this file already handles `in2_ty_macs` -- `__attribute__((weak))` definitions with a working fallback
+(`clock_gettime` for the timer, zeroed counters), so the engine's strong definitions still win and a standalone tool links and runs. The module is
+self-contained now, which is what it always claimed to be.
+
+Verified: both binaries build and pass (`iq2s_q8`: q8-activation dot at 6.463e-08 sum rel, f32-vs-q8 gap 8.496e-03 is the activation trade; `sd_ops`:
+Q4_0 linear worst 2.385e-07 rel). Engine rebuilt with 0 errors and `IDS: 149879 149876` unchanged -- the weak fallbacks are not reached when the engine links.

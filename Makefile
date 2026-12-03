@@ -94,6 +94,14 @@ CORE_OBJ += src/wubu_bench_stats.o
 CORE_OBJ += src/wubu_virt_kv.o
 CORE_OBJ += src/wubu_kv_connector.o
 CORE_OBJ += src/wubu_fp8_shift.o
+# gguf_reader.c calls wubu_iq_dot_q6_K_q8K (defined in wubu_iq_c11.c) for Q6_K dequant, so every target that links
+# the reader needs this object. It was only in the inkling_gen line, which is why test_iq2s_q8_bin and test_sd_ops_bin
+# failed to LINK (not to compile) while the engine itself built fine.
+CORE_OBJ += src/wubu_iq_c11.o
+# ...and that object needs ggml-common.h, which lives in llama/ and is not on the global include path: give it its own
+# rule instead of widening CFLAGS for every translation unit in the tree.
+src/wubu_iq_c11.o: src/wubu_iq_c11.c
+	$(CC) $(CFLAGS) -Iinclude -Isrc -Illama -c -o $@ $<
 CUDA_OBJ = src/cuda_kernels.o src/gpu_output_proj.o src/flash_attn_q4_0_opt.o src/flash_attn_q4_0_prefill_opt.o
 GPU_OBJ = src/wubu_model_gpu.o src/gpu_quant_matmul.o src/gpu_quant_matmul_row_major.o src/gpu_moe_kernel.o src/gpu_ssm_recurrence.o
 RSGD_OBJ = src/rsgd.o
