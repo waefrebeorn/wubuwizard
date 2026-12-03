@@ -7940,3 +7940,28 @@ ideally alternating.
 
 Where the engine actually stands, measured warm: 8.34-8.42 tok/s on the CPU path at 128 tokens (the 7.56-7.79 recorded
 earlier in this file was measured on a colder cache and is not comparable), dense matvec ~13.8 ms a token across 168 calls.
+
+#### GPU is faster (8.82 vs 7.74) and WRONG, and the fault is the Q8_0 dense kernel's int8 activation
+
+Measured warm, 128 tokens, alternating:
+
+    CPU                            7.74 / 7.81 tok/s
+    GPU dense (Q6_K only)          7.25 / 7.15
+    GPU dense + expert lane        8.82 / 8.76     <-- +14 % over CPU
+
+All three GPU configurations produce a different token sequence from the CPU. That is the whole reason the GPU is not the
+default, and it is a fidelity failure, not a speed one: the speed is there and it is 14 %.
+
+Bisected by type (`IN2_GPU_Q_TY`): with only Q6_K on the card the 16-token gate is IDENTICAL to CPU; with only Q8_0 it
+diverges at position 9 (`16 156530` where CPU has `220 6085`). Q8_0 is 85 tensors and 301 MB of the 586 MB dense
+traffic, so the type that breaks first is also the type that matters most. The engine's own note on this path says the
+Q8_0 GPU kernel dots an INT8 activation, whose error is the same 2.8e-3 that was already measured on layer 0 -- a per-kernel
+parity of 4.8e-07 does not save a decode, because 24 layers of 2.8e-3 moves an argmax. Q6_K's kernel dots f32 and holds the
+gate at 16 tokens; it still drifts by 128.
+
+So the ranking is not in doubt and neither is the target:
+ 1. Give the Q8_0 dense kernel an f32-activation dot (the Q6_K kernel's shape is the model to copy). Exactness first.
+ 2. Re-check Q6_K at 128 and 256 tokens; 16 was too short a gate to prove it.
+ 3. Then the structural win: 168 dense dispatches a token each pay their own fence -- batch them per layer (24 submissions)
+    and keep the 696 MB of dense weights resident, which is what makes the card's 300+ GB/s count for something.
+Every step is gated on the token sequence, not on a parity number, because a parity number is exactly what let this through.

@@ -3626,6 +3626,10 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
     if (getenv("IN2_GPU_Q") && nt == 1 && t && t->info && t->info->name[0] &&
         strstr(t->info->name, "exps") == NULL && !omp_in_parallel()) {
         const int qty = t->info->ggml_type;
+        /* Bisect the end-to-end divergence by type: the per-kernel parity table (4.8e-07 Q8_0, 1.3e-06 Q6_K) says the
+         * kernels are right, so if one type alone lands the token gate and the other does not, the fault is in the
+         * wiring of that type and not in the arithmetic. */
+        if (getenv("IN2_GPU_Q_TY") && atoi(getenv("IN2_GPU_Q_TY")) != qty) goto gpu_q_skip;
         void *fn = in2_qsym(qty);
         if (fn) {
             const long long rb_q = gguf_raw_size(qty, n_in);
@@ -3649,6 +3653,7 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
             }
         }
     }
+gpu_q_skip:;
 
     /* f16 dense lane: this is the batched dense path the decode actually uses (wq/wk/wv/wo/wgate/wrel/head...).
      * Do each token's N=1 cuBLAS matvec serially here (single-threaded entry, before this function's own OpenMP),
