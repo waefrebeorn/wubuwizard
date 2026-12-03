@@ -61,21 +61,9 @@ static int is_full_attn_layer(const wubu_inkling2_cfg_t *cfg, int il)
 int wubu_inkling2_load(gguf_ctx *ctx, const wubu_inkling2_cfg_t *cfg, wubu_inkling2_model_t *m)
 {
     if (!ctx || !cfg || !m) return WUBU_INKLING2_ERR_MISSING;
-    /* Pool size has to be fixed BEFORE libgomp's first team, or it is born at 24 and resized on every region.
-     * Measured with strace -c -e trace=clone3 on 4 tokens: 1,559 clone3 calls (each with a stack mmap+munmap) when the
-     * pool is left at 24, and 7 when OMP_NUM_THREADS=8 is in the environment. omp_set_num_threads(8) later does not fix
-     * it -- a region asking for a different size still grows and shrinks the team. That churn is also why setting
-     * OMP_NUM_THREADS=8 by hand always measured faster than the engine's own default: it was the churn, not the count. */
-#ifdef _OPENMP
-    if (!getenv("OMP_NUM_THREADS") && !getenv("IN2_THREADS")) {
-        char ntbuf[8];
-        const int np = omp_get_num_procs();
-        int want = np > 8 ? 8 : np;
-        if (want < 1) want = 1;
-        snprintf(ntbuf, sizeof ntbuf, "%d", want);
-        setenv("OMP_NUM_THREADS", ntbuf, 1);
-    }
-#endif
+    /* Pool size is pinned by src/wubu_omp_pool.c, which re-execs with OMP_NUM_THREADS set. Doing it here is too late:
+     * libgomp reads the environment in its own constructor, before main. Measured: this version still issued 1,559
+     * clone3 calls per 4 tokens; the constructor version issues 7. */
     memset(m, 0, sizeof *m);
     m->n_layer = cfg->n_layer_phys;
 

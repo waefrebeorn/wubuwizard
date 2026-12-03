@@ -25,6 +25,7 @@ SRCS=(
   src/wubu_affinity.c
   src/wubu_inkling2_meta.c
   src/wubu_inkling2_load.c
+  src/wubu_omp_pool.c
   src/wubu_wall.c
   src/wubu_inkling2_fwd.c
   src/wubu_inkling2_fullseq.c

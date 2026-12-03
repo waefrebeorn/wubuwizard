@@ -2782,3 +2782,21 @@ ty42/40/16/17/22/19/23/8 -- the engine has 19, 16 and 8 today, which is why the 
 Projection for 22/24 layers resident: the pinned IQ1_S kernel measured 121.86 G weights/s against the CPU's 42.7, so a
 22/24-resident token is roughly 115 ms x (22/24/2.8 + 2/24) = **~47 ms, ~21 tok/s** -- and that is before CUDA graphs, which
 NVIDIA measures at 1.2x on top.
+
+### +11% from the thread pool, found by counting syscalls (2026-12-02)
+
+`perf`'s children report showed `create_thread` -> `clone3` in the hot path, which should never happen with a persistent
+OpenMP pool. `strace -f -c -e trace=clone3` on 4 decode tokens:
+
+    default                          1,559 clone3 (+2,247 mmap, +1,575 munmap)   ~390 thread creations a token
+    OMP_NUM_THREADS=8 in the env         7 clone3
+
+libgomp reads OMP_NUM_THREADS in **its own constructor, before main**, so `setenv` from the loader is too late (that version
+still measured 1,559). `src/wubu_omp_pool.c` is a constructor that sets the variable and re-execs through /proc/self/exe
+exactly once. Result, 34 tokens with the first 12 dropped, AC, performance governor:
+
+    before   0.1177 s/tok   8.49 tok/s
+    after    0.1060 s/tok   9.43 tok/s      +11%, and clone3 1,559 -> 7
+
+Gate 15/15 after. This also explains a standing anomaly in this file: `OMP_NUM_THREADS=8` always measured faster than the
+engine's own default, and it was never the thread *count* -- it was the pool being rebuilt ~390 times a token.
