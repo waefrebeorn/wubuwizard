@@ -4916,3 +4916,30 @@ Stated plainly: the reference's advantage is *identified* (bf16 + tensor cores) 
 quoted as a speed until `[GEMMPARITY]`-style evidence exists for it -- the same rule that caught the 122x wrapper and the use-after-free.
 Next: a standalone `tools/gemm_bf16.cu` in the shape of `gemm_parity.cu` (double reference, 4x3x5, then 256x3072x2304), which will either
 clear the wiring or name the bug in one run instead of another 256-token crash.
+
+#### THE BUG, WITH ITS ARITHMETIC: prefill re-reads the weights 107x per chunk (2026-12-03)
+
+Correction to the plan, forced by the user's rule that anything slow enough to take 95 minutes is a defect and not a work item. It is:
+
+    PHASE_BYTES, 256-token prefill:      841.4 GB   =  3.29 GB per token
+    batched (weights once per chunk):      7.9 GB   =  0.031 GB per token
+    redundancy:                              107x
+    at 53 GB/s:  measured 15.9 s of pure DRAM time,  batched 0.15 s
+
+The code confirms it: `in2_matvec_nt_impl` is token-major -- `for (int i = 0; i < nt; ++i)` around per-token matvecs -- so every one of the
+256 tokens walks the entire weight set again. That is why 100k-token prefill estimates at 95 minutes: it is 100,000 passes over the weights
+instead of ~1 pass per chunk. Maya's 1,349 tok/s on an iGPU is not magic; it is cuBLAS amortising each weight block across the whole chunk.
+
+The fix is a loop inversion, not a kernel: **outside loop over output-row blocks, inside loop over tokens.** Each weight block is
+dequantised once per chunk and multiplied against every token in it, so DRAM traffic drops from 3.29 GB/token to ~0.03 GB/token and the
+work stops being bandwidth-bound at all.
+
+Scale of the change: `in2_matvec_nt_impl` is the single owner of this path (good -- one place to fix), but it carries per-type branches for
+ty8/12/13/14/16/17/19/22/40/42. The inversion is a new common core (block over rows, stream weights once, accumulate nt dot products per
+row) with the type-specific dot kept as-is inside it, so types come along for free as they are converted.
+
+Sequencing, so nothing is claimed before it is measured:
+1. `tools/gemm_batch_parity.cu` -- the inverted kernel against the existing per-token path on small shapes, max|diff| ~1e-6, before it is
+   wired into the engine. The bf16 crash earlier today is the reminder of what happens without this step.
+2. Wire it as the nt>1 path only; nt==1 decode keeps the current matvec (a batch of one has nothing to amortise).
+3. Quote the number only when PHASE_BYTES shows the traffic fell by ~100x and IDS still match the oracle.
