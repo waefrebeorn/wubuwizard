@@ -8638,3 +8638,25 @@ worth ~100 us, so ANY op offloaded as its own submission loses by roughly 6x. Of
 rides inside a submission that was happening anyway -- which is precisely the one-command-buffer fusion (gate_up -> act
 -> down) this series is building toward, and it explains, in one number, every "card path is slower" result recorded in
 this ledger so far (down on card, iq_group probe, per-expert probes, the split sweep).
+
+#### What the 48 calls actually are, and why the down projection was never the bottleneck
+
+Two counters on the same run (IN2_MOE_NTOK + the new IN2_CALLCOMP):
+
+    layer-visits 96   group calls 192   -> exactly 2 per layer-visit
+    all calls are gate_up group launches (ty 16/17/19/22, got=8, n_out=2304, d=2304): 85 ty16, 80 ty17, 40 ty19, 35 ty22
+    n_tok = 3         -> the engine batches three positions per forward and still issues two round trips per layer-visit
+
+At the measured ~630 us per round trip that is ~48 round trips per forward, ~30 ms per forward, ~10 ms per token at three
+tokens per forward. That is the entire prize available from collapsing dispatches, and it is the number the fusion work
+should be judged against -- not a kernel speedup.
+
+It also settles the down projection: with dn on the CPU the phase still spends its time in round trips, and removing dn
+outright (IN2_SKIP_DN) measured 39.05 vs 39.82 ms/token. The 97.4% "dn" share is thread-time summed over eight threads,
+not wall time. A CPU-side op that is parallel across threads is nearly free in wall time, which is exactly why
+offloading it to the card at one round trip per call made the phase 17% SLOWER (4.67 vs 4.02 s moe over 20 tokens).
+
+Ordered target list by measured wall cost, not by profiler share:
+ 1. two round trips per layer-visit -> one (the only change worth ~10 ms/token)
+ 2. position batching inside that call (NP kernels already exist for IQ2_XXS/IQ2_XS; IQ1_S/IQ2_S need ssigns in emit_np)
+ 3. kernels: last, as always -- the ops themselves are microseconds, the round trips are hundreds.

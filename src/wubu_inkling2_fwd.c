@@ -871,6 +871,13 @@ static int in2_np_bench_ty(void) { const char *e = getenv("IN2_NP_BENCH_TY"); re
 static int in2_moe_gpu_group(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *idx, int got, const float *x, float *G,
                              int d, int n_out, int ty)
 {
+    if (getenv("IN2_CALLCOMP")) {
+        static long n_tot, n_ty[64]; static long n_by_nout[8];
+        ++n_tot; if (ty >= 0 && ty < 64) ++n_ty[ty];
+        if (getenv("IN2_CALLCOMP_DUMP") == NULL) {
+            fprintf(stderr, "CALLCOMP ty=%d got=%d n_out=%d d=%d\n", ty, got, n_out, d);
+        }
+    }
     /* The library is dlopen'd (see in2_cuda_mod), never linked, so a weak extern reference is ALWAYS NULL here and the old check
      * `if (!wubu_cuda_resident_iq2_group ...) return 0;` silently disabled this whole path -- the same dead-switch failure that made
      * the card report card=0 cpu=0. Resolve through the module handle instead. */
