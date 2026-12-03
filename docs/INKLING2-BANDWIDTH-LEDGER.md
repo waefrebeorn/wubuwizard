@@ -6343,3 +6343,22 @@ What that changes, in order of importance:
 
 Recorded because it is the third time in this session that a number I attributed to one cause turned out to belong to another: the card deficit was a type
 gate, the batch wall was a token-serial matvec, and this was a quantisation tier. The instrument was right each time; the attribution was not.
+
+#### The token-batched GEMM already exists; the MoE expert path just does not call it (2026-12-03)
+
+Read the code instead of planning a rewrite, and the job shrank. Three facts:
+
+1. `in2_rows_q8_nt(ty, w, rb, n_in, n_out, X, nt, Y, ...)` at `:2047` is a **token-batched** rows function -- it takes `X` as `nt` rows and calls
+   `wubu_gemm_tandem_q8_nt(8, w, rb, n_in, n_out, X, nt, Y, 1.0, NULL)` at `:2096`.
+2. `in2_matvec_quant`'s batched path already loads the whole slab once (`whole = malloc(rb * n_out)`, one `wubu_inkling2_read`) and then, in the
+   comment at `:5526`, falls back to **"Same answer, one position at a time"** -- a per-position loop over `in2_matvec_quant` at `:5528`. That fallback is
+   the re-streaming: it re-reads the slab for every position.
+3. The MoE expert call sites -- `:6309` (gate/up), `:6344` (down), `:6453` (down, other branch) -- pass a single token each (`x + (size_t) t * ...`), so
+   every token in a verification pass pays a full weight stream even though the slab is already in hand.
+
+So the 3.6x is not a missing GEMM; it is the expert path using the single-token entry point while a batched one sits in the same file. The change is to
+route the expert gate/up and down through the batched rows path for the `nt > 1` case, keeping the per-token path as the reference -- and gate it the way
+every other claim here was gated: identical tokens and a numeric parity check against the per-token result *before* believing any speed number.
+
+That also explains the prefill numbers already in this file without contradiction: a 16-token prefill cost 16 single-token decodes because the expert
+path is single-token, not because batching is impossible.
