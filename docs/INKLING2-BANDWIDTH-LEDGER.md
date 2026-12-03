@@ -8150,3 +8150,26 @@ So the head's 240 MB a token moves at ~24 GB/s aggregate and none of the three p
 reads the same kinds of bytes at 70-125 GB/s, so the gap is the head's dot, not the memory: IQ4_XS has a fused
 f32-activation kernel in the dense lane and the head is not reaching it. That is the next thing to check, and it is worth
 ~6.6 ms a token if the head reaches dense-lane speed.
+
+#### The fourth head path: IN2_VK_HEAD loses 8 % because it uploads the head every call -- residency, again
+
+    base         8.58 / 8.52 tok/s
+    IN2_VK_HEAD  7.88 / 7.87          -8 %
+
+Same signature as the down-projection lane: a Vulkan path that moves the tensor to the card on every call. The head is
+240 MB (196608 logits x 2304 weights at IQ4_XS's 136 B/256), so a per-call upload is 240 MB of PCIe to save 240 MB of CPU
+reads -- strictly worse, and measured so.
+
+Tally of every head path this engine offers, all warm and alternating:
+
+    fallback row loop (default)   8.58 / 8.52
+    IN2_HEAD_KERNEL chunked       8.43 / 8.36
+    IN2_HEAD_GPU (type 23 on card) 8.44 / 8.27
+    IN2_VK_HEAD (Vulkan)          7.88 / 7.87   <-- regression
+    (none: IN2_SKIP_HEAD)         9.17 / 9.15   the 10 ms the head costs at all
+
+The head runs IQ4_XS at ~24 GB/s aggregate where the dense lane runs Q8_0 and Q6_K at 70-125 GB/s. That is the format, not
+the call site: Q8_0 and Q6_K have fused dots that decode a block and fold 32 or 256 weights in registers, while IQ4_XS is a
+16-entry table looked up per 4-bit group. Four call sites have now been tried and none of them changes it, which is the
+signal that the fifth attempt should change the KERNEL and make the tensor resident, in that order -- and that a per-call
+upload is not a candidate at all.
