@@ -5275,3 +5275,28 @@ Regression check on the existing shape, before wiring anything new:
 So the parameterised kernel still answers the gate/up question exactly as it did, and the down shape now has a home. Next: build the eight
 per-expert q8_K sets where `ak` is produced (`:6153`) and issue the single multi call in place of the per-expert `in2_matvec_quant` at `:6164`,
 then `IN2_PARTS` to watch dn's 42.3 % move.
+
+#### FIFTH DEAD SWITCH -- and it was the 42.3 %: `q2b` was a hardcoded `0` (2026-12-03)
+
+The hoisted, multi-expert down path I was about to write **already existed**: after the per-expert loop there is a block that fills
+ids42/ws42/wbs42/**xs42[k] = act + k*DFF**/ys42[k] = eo + k*d and issues ONE `wubu_cuda_resident_q2_multi` call -- exactly the shape I said the
+group kernel lacked. It was unreachable because the guard above it read:
+
+    const int q2b = 0; (void)ty_dn;
+
+`ty_dn` was even computed and discarded. And the down tensor here **is** type 42 (`DOWN2 ty=42 K=1152 n_out=2304`), the one type that path
+handles. So the single largest remaining share of expert time was sitting behind a constant zero.
+
+Measured with `(ty_dn == 42)`:
+
+    PARTS share : gu=78.2 % act=1.1 % dn=20.6 % acc=0.1 %   (of 3.327 s of expert work)
+    was: gu=56.8 % act=0.8 % dn=42.3 %                     (of 9.190 s of expert work)
+
+Expert thread-time **9.190 s -> 3.327 s**. And `IDS` **diverges at token 31** (`0` vs `149879`), which is precisely what the comment above the
+line warned about ("returns good values and the NaN enters where they are consumed"), and why someone disabled it rather than fixing it.
+
+So it is gated: `q2b = (ty_dn == 42) && getenv("IN2_DOWN_CARD")`, default off, **default path verified `IDS IDENTICAL` again**. The 2.8x on the
+expert block is real and recorded; it does not ship while the answer is wrong.
+
+That makes the immediate target concrete and small: find what `q2_multi` leaves uninitialised or mis-scaled for the 8 experts, at token 31, with
+the same three-way test used for `gu` (card vs host vs f64). The shape is already wired; only the arithmetic at the consumer is in question.

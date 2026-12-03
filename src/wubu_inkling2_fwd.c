@@ -6041,7 +6041,14 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
              * returns good values and the NaN enters where they are consumed. With the gate the speed advantage also
              * disappeared (1640 vs 1652 ms at 8 tokens), so there is nothing to ship until the consumer is understood.
              * Stays off; the diagnosis is in INKLING2-PARITY.md rather than in a guess. */
-            const int q2b = 0; (void)ty_dn;
+            /* The hoisted multi-expert down path already existed and was unreachable: q2b was a hardcoded 0, so the branch
+             * below never ran and the down projection stayed on the CPU at 42.3 % of expert time. The down tensor here IS
+             * type 42 (DOWN2 ty=42 K=1152 n_out=2304), which is exactly what wubu_cuda_resident_q2_multi handles. */
+            /* MEASURED, NOT ENABLED. With q2b on (down type 42), the card takes the down projection and the expert block collapses:
+             * PARTS share dn 42.3 % -> 20.6 %, expert thread-time 9.190 s -> 3.327 s. But IDS diverges at token 31 against the CPU
+             * lane, so the answer is wrong -- consistent with the note above about a NaN entering at the consumer. Speed without
+             * parity is not a result, so it stays behind a flag until the divergence is explained. */
+            const int q2b = (ty_dn == 42) && getenv("IN2_DOWN_CARD");
             const int grp_ok = in2_moe_gpu_group(ctx, &L->gate_up, idx, got, x + (size_t) t * d, g, d, 2 * DFF,
                                                  L->gate_up.info ? L->gate_up.info->ggml_type : -1);
 #ifdef _OPENMP
