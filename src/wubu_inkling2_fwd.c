@@ -1839,7 +1839,7 @@ static int in2_gpu_gemm_try(int ty, const void *w, int64_t rb, int n_in, int n_o
     if (!w || n_in <= 0 || n_out <= 0 || rb <= 0) return 0;
     /* Default to ty14: that is the one type whose dequantiser is proven against the oracle (gguf_reader.c:1004). Other types
      * come back when their own parity exists, rather than being switched on with the whole engine as the test. */
-    if (ty != 14 && !getenv("IN2_GPU_ALLTY")) return 0;
+    if (ty != 14 && ty != 19 && !getenv("IN2_GPU_ALLTY")) return 0;
     static int (*fn)(const float *, int, int, const float *, int, float *);
     static int tried;
     if (!tried) {
@@ -1870,14 +1870,28 @@ static int in2_gpu_gemm_try(int ty, const void *w, int64_t rb, int n_in, int n_o
     }
     float *Wf = (float *) malloc(sizeof(float) * (size_t) n_out * (size_t) n_in);
     if (!Wf) return 0;
-    for (int o = 0; o < n_out; ++o) {
+    for (int o = 0; o < n_out; ++o)
         gguf_dequantize((const uint8_t *) w + (size_t) o * (size_t) rb, ty, n_in, Wf + (size_t) o * (size_t) n_in);
-    }
-    free(Wf);
+    const double t0 = in2_now();
+    const int rc = fn(X, nt, n_in, Wf, n_out, Y);
+    const double dt = in2_now() - t0;
+    if (rc != 0) { fprintf(stderr, "[GPU_GEMM] FATAL ty=%d nt=%d %dx%d rc=%d\n", ty, nt, n_out, n_in, rc); abort(); }
     in2_gpu_gemm_sec += dt; in2_gpu_gemm_calls += 1;
     { static int said; if (said++ < 3)
         fprintf(stderr, "[GPU_GEMM] ty=%d nt=%d %dx%d %.2f ms %.0f GMAC/s\n", ty, nt, n_out, n_in, dt * 1e3,
                 dt > 0 ? (double) nt * n_in * n_out / 1e9 / dt : 0.0); }
+    { static int psaid; if (getenv("IN2_GPU_DEBUG") && psaid++ < 2) {   /* numeric parity: the bench only ever timed this wrapper */
+          double worst = 0.0; int wi = 0;
+          for (int o = 0; o < 8 && o < n_out; ++o) {
+              double cd = 0.0; for (int k = 0; k < n_in; ++k) cd += (double) Wf[(size_t) o * n_in + k] * (double) X[k];
+              double d2 = cd - (double) Y[(size_t) o];
+              if (d2 < 0) d2 = -d2;
+              if (d2 > worst) { worst = d2; wi = o; }
+          }
+          fprintf(stderr, "[GEMMPARITY] ty=%d nt=%d row%d max|cpu-card|=%.6g  (card=%.6f)\n", ty, nt, wi, worst,
+                  (double) Y[wi]);
+      } }
+    free(Wf);
     return 1;
 }
 

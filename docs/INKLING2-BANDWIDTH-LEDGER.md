@@ -4730,3 +4730,32 @@ transfer quantised, expand in VRAM, cublasSgemm, compare against the CPU dot.
 
 Cleanup done in this pass: the CKPT/CKPTX/CKPTY/GEMMTRY/GEMMREGION diagnostics are out of `src/wubu_inkling2_fwd.c` (2807 bytes), the
 numeric parity print now sits behind `IN2_GPU_DEBUG`, and the engine rebuilds clean.
+
+#### Paged Experts (LMSYS/SGLang, 2026-12-02) is the published form of our measured design rule (2026-12-03)
+
+Source: https://www.lmsys.org/blog/2026-12-02-paged-experts/ and https://docs.sglang.io/docs/advanced_features/paged_experts
+
+The blog states, in its own words, the three things this ledger arrived at by measurement:
+
+* "A decode step is a byte problem."  -- same conclusion as `PHASE_BYTES`: 3.70 GB/token at 50.7 of 53 GB/s.
+* "The link is 16x slower than VRAM, so only unread weights can leave the GPU." -- the same arithmetic that made ty8 lose on PCIe
+  (15.3 GB/s against 53 GB/s) while Q6_K wins.
+* at K = 91 of 128 experts resident, **0.8 % of routed experts miss**, because consecutive tokens keep returning to the same experts.
+
+Their construction, which is what we do not yet have: each MoE layer keeps **K of its E experts in a slot table in VRAM**, all E in pinned
+host RAM, and before the layer runs a *decide* kernel checks the routed experts against the slots, copying misses over PCIe into the LRU
+slot -- **all computed on the GPU**, storage only host-backed, routing untouched. Reported results: Qwen3-Next-80B NVFP4 (48 GB) at
+116 tok/s on a 16 GB 5070 Ti; DeepSeek-V4-Flash (167 GB) at 13.0 tok/s with 62 GB RAM; a 4070 *Laptop* 8 GB in their test matrix, which is
+this machine's class.
+
+Mapping onto our numbers: mlp_moe is 52 % of prefill and ty19 is only 16 % of bytes (597 MB of 3.70 GB per token) while running at
+12.5 GB/s of a 53 GB/s budget -- i.e. **our experts are compute-bound, exactly the case paging helps**, because the card removes the compute
+and the bytes only cross on a miss.
+
+What exists in this tree already: `IN2_GPU_EXPS=1` keeps a ty19 lane resident (best decode config, 11.48 tok/s) and the card GEMM is proven
+(`[GEMMPARITY]` 1e-6). What is missing is the slot table, the LRU decide step and a ty19 card dequantiser.
+
+Added: `tools/expert_locality.c` -- reads `IN2_MOE_IDS` traces from the engine and prints, per layer, distinct experts touched and the count
+that covers 95 %/99 % of picks, which is the number that sets K. **It has not produced a number yet**: the `IN2_MOE_IDS` trace did not fire
+under `IN2_MOE_IDS=1` alone nor with `IN2_DUMP_PICKS` also set, so the flag is gated behind something else in `in2_layer_sliding`. That is
+the next thing to find -- one grep for the enclosing condition -- before K can be sized.
