@@ -6092,3 +6092,34 @@ fastest, best-proven kernel in the tree was sitting behind a type gate that excl
 Note the honest comparison: this probe measures a single 2304x2304 slab against a CPU reference for the same slab (42.7 G weights/s), not an end-to-end
 decode. Wiring it into the group path is the next step, and the end-to-end claim must then be earned the way every other claim in this file was: measure
 the engine, interleaved, and report what it says even if it disagrees.
+
+#### Type 19 is now wired end-to-end and STILL loses to the CPU: 9.0-9.6 vs 10.6 tok/s (2026-12-03)
+
+Wiring done, all of it proven before it was trusted:
+
+* `wubu_iq1s_grid()` exported from gguf_reader.c so the device gets the SAME 2048-entry table the CPU uses (no retyped copy).
+* `in2_moe_gpu_group` accepts ty19 and routes it, uploading the grid once and refusing cleanly when it cannot.
+* **`wubu_cuda_resident_iq1s_multi`** added -- every expert of a layer-visit in one round trip (resident slabs, one activation upload,
+  n launches, one join), the same shape as `wubu_cuda_resident_q2_multi`, because the per-expert route was measured WORSE first
+  (9.9/9.89/9.94 against 10.4/10.37/10.48) at 8 x 0.048 ms of synchronisation per visit.
+* Page prefault added to the ty19 branch for the reason the ty16 path documents (~0.8 ms per call when the slab pages are cold).
+
+Effect on the work actually removed, counted through `in2_matvec_quant`:
+
+    before   gu=1128  dn=1126
+    after    gu= 512  dn=1102      (55 % of the CPU gate/up dots gone, IDS identical throughout)
+
+and on the thing that matters:
+
+    default          10.52  10.54  10.55   (then 10.65, 10.60)
+    IN2_MOE_GROUP=1   8.97   8.59   9.12   (then 9.55, 8.99)
+
+So 55 % of the CPU gate/up work disappears and decode gets **15 % slower**. The card is not winning on the work it replaces, even though the
+single-slab probe measured it at 2.6x the CPU (110.99 vs 42.7 G weights/s). The remaining cost is per-visit data movement and synchronisation
+(48 joins a token, 8 x 4608 floats back each time) against a CPU that is already streaming from DDR5 at 50.7 GB/s with sixteen cores.
+
+This is the third independent time the device lane has been correct, proven and slower (q2b down, ty16 group, now ty19). The pattern is stable enough
+to state as a rule: **at batch 1, on this machine, a PCIe-attached laptop GPU does not beat eight CPU threads doing expert GEMV**, and no amount of
+kernel quality changes that -- only a change in *who pays for the bytes* would. The card stays opt-in behind `IN2_MOE_GROUP`, the new entry point stays
+in the library because it is correct and cheaper than the per-expert form, and the honest next target is the CPU side of that 50.7 GB/s wall, not the
+lane.

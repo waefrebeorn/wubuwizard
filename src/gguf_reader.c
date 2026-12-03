@@ -3322,3 +3322,9 @@ int in2_gemv_q6k_q8(int nt, int n_in, int n_out, int64_t rb, const unsigned char
     free(q8a);
     return 0;
 }
+
+
+/* The IQ1_S grid is static here because it is only needed by in2_dot_iq1s_blk, but the device lane needs the same 2048 entries
+ * uploaded as a constant symbol. Exporting it keeps ONE copy of the table: a device-side retyped grid is the kind of second
+ * implementation that drifts silently. */
+const void *wubu_iq1s_grid(void) { return (const void *) iq1s_grid; }

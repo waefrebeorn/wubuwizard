@@ -2079,6 +2079,61 @@ static void df_launch(int ty, const unsigned char *W, float *dx, float *dy, int 
     }
 }
 
+/* IQ1_S, every expert of a layer in ONE round trip. The per-expert `wubu_cuda_lane_submit` case 19 works and is proven, but it
+ * costs one synchronised submission per expert -- measured at 0.048 ms each, so 8 experts is 0.38 ms per layer-visit against
+ * 0.13 ms for the batched gate/up path, and wiring it that way made decode measurably WORSE (9.9 vs 10.4 tok/s). This is the
+ * same shape as wubu_cuda_resident_q2_multi: resident slabs, one activation upload, n launches, one join, n copies back. */
+extern "C" int wubu_cuda_resident_iq1s_multi(int n, const long long *ids, const void *const *ws,
+                                             const unsigned long long *wb, const float *const *xs, int K,
+                                             float **ys, int n_out)
+{
+    std::lock_guard<std::mutex> lane_guard(g_lane_mutex);
+    if (n <= 0 || !ids || !ws || !wb || !xs || !ys || K <= 0 || n_out <= 0) return -2;
+    if (n > Q2_MULTI_MAX) return -11;
+    if (!g_iq1s_ready) return -98;                 /* no grid -> no lane; never compute against a zero table */
+    if ((K % QK_K) != 0) return -3;
+    const int nb_k = K / QK_K;
+    const int blk = 50;                            /* IQ1_S: d f16 + qs[32] + qh[8] u16 = 50 bytes per 256 values */
+    const size_t rb = (size_t)nb_k * (size_t)blk;
+    const unsigned long long want = (unsigned long long)rb * (unsigned long long)n_out;
+    int slots[Q2_MULTI_MAX];
+    for (int i = 0; i < n; ++i) {
+        if (!xs[i]) return -2;
+        if (wb[i] != want) return -4;
+        slots[i] = iq2_slot_get((int64_t)ids[i], ws[i], (size_t)wb[i], rb, blk);
+        if (slots[i] < 0) return -5;
+    }
+    const size_t abytes = (size_t)n * (size_t)K * sizeof(float);
+    const size_t obytes = (size_t)n * (size_t)n_out * sizeof(float);
+    if (q_ax_cap < abytes) {
+        if (q_ax) cudaFree(q_ax);
+        if (cudaMalloc(&q_ax, abytes) != cudaSuccess) { q_ax = NULL; q_ax_cap = 0; return -6; }
+        q_ax_cap = abytes;
+    }
+    if (q_oy_cap < obytes) {
+        if (q_oy) cudaFree(q_oy);
+        if (cudaMalloc(&q_oy, obytes) != cudaSuccess) { q_oy = NULL; q_oy_cap = 0; return -7; }
+        q_oy_cap = obytes;
+    }
+    if (stage_out_buf((int)(n * n_out)) != 0) return -10;
+    if (!t_stream && cudaStreamCreateWithFlags(&t_stream, cudaStreamNonBlocking) != cudaSuccess) return -8;
+    if (stage_rows(xs, n, K) != 0) return -8;
+    if (cudaMemcpyAsync(q_ax, h_abp, abytes, cudaMemcpyHostToDevice, t_stream) != cudaSuccess) return -8;
+    const int warps = 8;
+    for (int i = 0; i < n; ++i) {
+        iq1s_gemv_kernel<<<(n_out + warps - 1) / warps, warps * 32, 0, t_stream>>>(
+            (const unsigned char *)g_iq_d[slots[i]], (const float *)q_ax + (size_t)i * (size_t)K,
+            (float *)q_oy + (size_t)i * (size_t)n_out, nb_k, n_out,
+            (int)g_iq_stride[slots[i]], (int)g_iq_bstride[slots[i]]);
+        const cudaError_t le = cudaGetLastError();
+        if (le != cudaSuccess) { if (getenv("IN2_CUDA_ERR")) fprintf(stderr, "[iq1s_multi] %s\n", cudaGetErrorString(le)); return -9; }
+    }
+    if (cudaMemcpyAsync(h_yp, q_oy, obytes, cudaMemcpyDeviceToHost, t_stream) != cudaSuccess) return -10;
+    if (cudaStreamSynchronize(t_stream) != cudaSuccess) return -10;
+    for (int i = 0; i < n; ++i) memcpy(ys[i], h_yp + (size_t)i * (size_t)n_out, (size_t)n_out * sizeof(float));
+    return 0;
+}
+
 extern "C" int wubu_cuda_lane_submit(int ty, long long ident, const void *w, unsigned long long wbytes,
                                      const float *x, int K, float *y, int n_out)
 {

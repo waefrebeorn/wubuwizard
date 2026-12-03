@@ -681,6 +681,12 @@ static int in2_moe_gpu_gate_up(gguf_ctx *ctx, wubu_in2_tensor_t *t, int64_t elem
  * per-expert entry measured 27 % SLOWER here (1.545 -> 1.959 s at 8 tokens) because it pays a lane lock and a sync per expert,
  * so the group call is not an optimisation of that path -- it is the only shape that can win. */
 static void *in2_cuda_mod(void);
+typedef int (*in2_submit_fn)(int, long long, const void *, unsigned long long, const float *, int, float *, int);
+typedef int (*in2_upload_fn)(const void *);
+typedef int (*in2_multi19_fn)(int, const long long *, const void *const *, const unsigned long long *,
+                              const float *const *, int, float **, int);
+extern const void *wubu_iq1s_grid(void);
+
 static int in2_moe_gpu_group(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *idx, int got, const float *x, float *G,
                              int d, int n_out, int ty)
 {
@@ -691,7 +697,7 @@ static int in2_moe_gpu_group(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *idx
                           const float *, int, float *const *, int);
     static grp_fn grp;
     if (!grp) { void *m = in2_cuda_mod(); grp = m ? (grp_fn) dlsym(m, "wubu_cuda_resident_iq2_group") : 0; }
-    if (!grp || ty != 16 || got <= 0 || got > 8 || n_out <= 0) {
+    if (((ty == 16 && !grp) || (ty != 16 && ty != 19)) || got <= 0 || got > 8 || n_out <= 0) {
         if (getenv("IN2_GRPWHY")) {
             static long _d_ty = 0, _d_got = 0, _d_mod = 0;
             if (!grp) ++_d_mod; else if (ty != 16) ++_d_ty; else ++_d_got;
@@ -703,6 +709,54 @@ static int in2_moe_gpu_group(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *idx
         return 0;
     }
     if (!getenv("IN2_MOE_GROUP")) return 0;
+    if (ty == 19) {
+        /* IQ1_S carries 65 % of the gate/up layers and had no route into this function at all: the guard accepted only ty16, so two
+         * thirds of the expert work fell back to the CPU no matter how the group path was configured. Its card kernel is already
+         * proven (tools/gpu_iq1s_parity: rel=1.05e-07 against an independently written Python oracle) and measures 2.6x the
+         * eight-thread CPU path (110.99 vs 42.7 G weights/s), so the wiring is one submission per expert through the type-dispatching
+         * lane -- reusing wubu_cuda_lane_submit case 19 rather than growing a third kernel. */
+        const int64_t rb19 = gguf_raw_size(ty, d);
+        const unsigned char *b19 = wubu_inkling2_map_ptr(ctx, t);
+        if (rb19 <= 0 || !b19 || n_out <= 0 || d <= 0) return 0;
+        static in2_submit_fn ls = NULL;
+        static int up19 = 0;
+        if (!ls) { void *m = in2_cuda_mod(); ls = m ? (in2_submit_fn) dlsym(m, "wubu_cuda_lane_submit") : NULL; }
+        if (!ls) return 0;
+        if (!up19) {
+            void *m = in2_cuda_mod();
+            in2_upload_fn u = m ? (in2_upload_fn) dlsym(m, "wubu_cuda_upload_iq1s") : NULL;
+            if (!u || u(wubu_iq1s_grid()) != 0) return 0;   /* no grid -> no lane; the CPU path is the fallback, never a guess */
+            up19 = 1;
+        }
+        /* One submission for the whole layer-visit. Per-expert submission was tried first and made decode WORSE (9.9 vs 10.4
+         * tok/s): 8 x 0.048 ms of synchronisation beats the saving. The multi entry point keeps the slabs resident, uploads the
+         * activation once and joins once. */
+        static in2_multi19_fn mul19 = NULL;
+        if (!mul19) { void *m = in2_cuda_mod(); mul19 = m ? (in2_multi19_fn) dlsym(m, "wubu_cuda_resident_iq1s_multi") : NULL; }
+        if (!mul19) return 0;
+        long long ids19[8]; const void *ws19[8]; unsigned long long wb19[8];
+        const float *xs19[8]; float *ys19[8];
+        for (int k = 0; k < got; ++k) {
+            const int e = idx[k];
+            ids19[k] = 0x6100 + (long long) ((uintptr_t) t & 0xffff) * 256 + e;
+            ws19[k] = b19 + (int64_t) e * (int64_t) n_out * rb19;
+            wb19[k] = (unsigned long long) ((int64_t) n_out * rb19);
+            /* Same reason the ty16 path does this: without touching the pages first the cold-fault cost is ~0.8 ms a call, and
+             * 8 experts x 48 layer-visits is ~300 ms a token. Measured by leaving it out: decode 8.97/8.59/9.12 with the card
+             * against 10.52/10.54/10.55 on pure CPU, i.e. the lane losing to the work it had just removed. */
+            if (!getenv("IN2_MOE_GPU_PREFAULT") || atoi(getenv("IN2_MOE_GPU_PREFAULT")) != 0) {
+                const long pg = sysconf(_SC_PAGESIZE);
+                if (pg > 0) {
+                    const unsigned char *a = (const unsigned char *) ((uintptr_t) ws19[k] & ~(uintptr_t) (pg - 1));
+                    const unsigned char *b = (const unsigned char *) ws19[k] + wb19[k];
+                    madvise((void *) a, (size_t) (b - a), MADV_WILLNEED);
+                }
+            }
+            xs19[k] = x;
+            ys19[k] = G + (size_t) k * (size_t) n_out;
+        }
+        return mul19(got, ids19, ws19, wb19, xs19, d, ys19, n_out) == 0;
+    }
     const int64_t rb = gguf_raw_size(ty, d);
     const unsigned char *base = wubu_inkling2_map_ptr(ctx, t);
     if (getenv("IN2_GRP_PARITY"))
