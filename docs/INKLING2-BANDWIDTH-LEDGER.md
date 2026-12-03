@@ -6529,3 +6529,24 @@ inside a layer regardless of batching.
 What survives from this thread and is worth keeping: `q8_0_vec_dot_nrc` (correct, exact parity, honours the `nrc` the old signature discarded -- a real defect
 fixed), the probe with its L3/DRAM guard, and the knowledge that `wubu_iq_rows`'s batch entry calls the per-row entry. What does not survive as a claim is
 that batching the token dimension buys 3.6x here. It buys 1.14-1.33x through the generic path and nothing through a hand-written block-outer kernel.
+
+#### AVX-VNNI cannot do this dot as written: dpbusd saturates in int16 pairs (2026-12-03)
+
+Tried the compute-side route -- the machine reports `avx_vnni` and the tree only uses it in the IQ kernels -- by biasing the signed weight byte +128 so one
+operand of `_mm256_dpbusd_epi32` is unsigned, then removing the bias with a second dpbusd against ones. Measured against the block-outer AVX2 form:
+
+    nt=4     VNNI 1.718 ms   0.66x   rel 3.809e-07   (was exact)
+    nt=16    VNNI 6.074 ms   0.53x   rel 3.214e-07
+
+**Slower, and no longer exact.** Both symptoms have the same cause, and it is a property of the instruction rather than of the code: `dpbusd` forms pairwise
+products as **saturating int16** before widening to int32. With the +128 bias the unsigned operand reaches 255, so a single pair can reach 2 x 255 x 127 =
+64770, past 32767 -- the pair saturates, losing exactly the top of the sum. That is the 3e-07 (rare saturation, small magnitude) and the extra cost is the
+second dpbusd plus two horizontal reductions, which costs more than maddubs saved.
+
+Reverted in full: the file is back to the AVX2 form, the probe's comparison is exact again (`max|d| = 0.000e+00`), and no VNNI claim is left standing. A
+correct VNNI version would need the *activation* to be the unsigned operand with its own scaling, not a biased weight -- which is a different kernel, not a
+patch.
+
+Three compute-side experiments now measured and refused: fp32 block-outer GEMM (0.58-0.73x), int8 block-outer with AVX2 (0.67-0.75x), and VNNI (0.53-0.66x).
+The per-row AVX2 path through the generic batch entry remains the fastest shape this tree has for q8_0 rows, and any further gain has to come from doing
+less arithmetic, not from laying it out differently.
