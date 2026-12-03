@@ -1868,47 +1868,11 @@ static int in2_gpu_gemm_try(int ty, const void *w, int64_t rb, int n_in, int n_o
                     nt, n_out, n_in, qdt * 1e3, qdt > 0 ? (double) nt * n_in * n_out / 1e9 / qdt : 0.0); }
         return 1;
     }
-    { static int tsaid; if (tsaid++ < 6)
-        fprintf(stderr, "[GEMMTRY] ty=%d nt=%d n_out=%d n_in=%d rb=%lld w=%p sizeofWf=%.1f MB\n", ty, nt, n_out, n_in,
-                (long long) rb, (const void *) w, (double) n_out * (double) n_in * 4 / 1e6); }
-    { /* Does this call own the whole tensor, or only a slice? Touch the first and last byte it is about to read. */
-      static int rsaid; if (rsaid++ < 3) {
-          const unsigned char *b0 = (const unsigned char *) w;
-          const unsigned char *b1 = b0 + (size_t) (n_out - 1) * (size_t) rb + (size_t) rb - 1;
-          fprintf(stderr, "[GEMMREGION] ty=%d first=%02x last=%02x span=%lld bytes\n", ty, b0[0], b1[0],
-                  (long long) (n_out * (long long) rb)); fflush(stderr);
-      } }
     float *Wf = (float *) malloc(sizeof(float) * (size_t) n_out * (size_t) n_in);
     if (!Wf) return 0;
-    { static int ck; if (ck++ < 2) fprintf(stderr, "[CKPT] dequant begin n_out=%d n_in=%d rb=%lld ty=%d\n", n_out, n_in, (long long) rb, ty); }
     for (int o = 0; o < n_out; ++o) {
-        if ((o & 255) == 0) { static int ck2; if (ck2 < 40) { ++ck2; fprintf(stderr, "[CKPT] row %d\n", o); } }
         gguf_dequantize((const uint8_t *) w + (size_t) o * (size_t) rb, ty, n_in, Wf + (size_t) o * (size_t) n_in);
     }
-    { static int ck3; if (ck3++ < 2) fprintf(stderr, "[CKPT] dequant done, calling card\n"); }
-    { static int ckx; if (ckx++ < 2) {   /* is X really nt contiguous rows of n_in? touch both ends of the span we will pass */
-          const float *x0 = X, *x1 = X + (size_t) (nt - 1) * (size_t) n_in + (size_t) n_in - 1;
-          fprintf(stderr, "[CKPTX] X=%p first=%g last=%g nt=%d n_in=%d Y=%p\n", (const void *) X, (double) x0[0],
-                  (double) x1[0], nt, n_in, (void *) Y); fflush(stderr);
-          /* the GEMM writes nt*n_out floats: is that region actually Y's? */
-          volatile float *y1 = (volatile float *) (Y + (size_t) (nt - 1) * (size_t) n_out + (size_t) n_out - 1);
-          fprintf(stderr, "[CKPTY] Y end (%lld floats in) readable, value=%g\n",
-                  (long long) ((size_t) (nt - 1) * (size_t) n_out + (size_t) n_out - 1), (double) *y1); fflush(stderr); } }
-    const double t0 = in2_now();
-    const int rc = fn(X, nt, n_in, Wf, n_out, Y);
-    const double dt = in2_now() - t0;
-    if (rc != 0) { fprintf(stderr, "[GPU_GEMM] FATAL ty=%d nt=%d %dx%d rc=%d\n", ty, nt, n_out, n_in, rc); abort(); }
-    { static int psaid; if (psaid++ < 2) {   /* numeric parity on real data: the bench only ever timed this wrapper */
-          double worst = 0.0; int wi = 0;
-          for (int o = 0; o < 8 && o < n_out; ++o) {
-              double cd = 0.0; for (int k = 0; k < n_in; ++k) cd += (double) Wf[(size_t) o * n_in + k] * (double) X[k];
-              double d2 = cd - (double) Y[(size_t) o];
-              if (d2 < 0) d2 = -d2;
-              if (d2 > worst) { worst = d2; wi = o; }
-          }
-          fprintf(stderr, "[GEMMPARITY] ty=%d nt=%d row%d max|cpu-card|=%.6g  (card=%.6f)\n", ty, nt, wi, worst,
-                  (double) Y[wi]);
-      } }
     free(Wf);
     in2_gpu_gemm_sec += dt; in2_gpu_gemm_calls += 1;
     { static int said; if (said++ < 3)

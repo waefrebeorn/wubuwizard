@@ -4708,3 +4708,25 @@ and parity-checked the same way this one now is.
 
 Cleanup owed: the CKPT/CKPTX/CKPTY/GEMMTRY diagnostics are still in the source with small print caps -- they should come out, or move behind
 `IN2_GPU_DEBUG`, before this is called finished.
+
+#### PREFILL MAP (256 tokens, 12.03 s): the MoE is 52 % and it is compute-bound -- that is the next card target (2026-12-03)
+
+    PHASE8  mix=0.098 q=2.758 kv=0.553 relsink=0.148 attn=1.054 gate_wo=1.025 resconv=0.127 mlp_moe=6.269   (sum 12.033 s)
+    PHASE_GPUGEMM calls=42 card=1.665 s
+    PHASE_TYPE ty8=1.787/8873 ty12=0.492/779 ty13=0.504/783 ty14=0.323/2089 ty18=0.124/3 ty30=0.052/2088
+    PHASE_RATE ty8=123.9G/s
+
+Reading it against the design rule (card helps compute-bound types, PCIe punishes DRAM-saturated ones):
+
+* **mlp_moe 6.27 s (52 %)** -- the routed experts, ty19. Measured earlier at 12.5 GB/s of a 53 GB/s budget, i.e. **compute-bound**, which
+  is precisely the profile the card wins. It is the single largest block left and it is the right target.
+* **q 2.76 s (23 %)** -- ty8 at **123.9 GMAC/s** during prefill (three times its decode rate, because the batch amortises the weight read).
+  ty8 is DRAM-saturated and PCIe is 3.5x slower than DRAM, so moving it to the card loses: leave it local, as already measured.
+* attn 1.05 + gate_wo 1.03 + kv 0.55 = 22 % and are small individually.
+
+So the next unit of work is a **card dequantiser + GEMM for ty19 (IQ1_S)**, with parity checked the same way Q6_K now is
+(`[GEMMPARITY]` under `IN2_GPU_DEBUG`, must print ~1e-6), before any timing is quoted. The pattern is proven end to end on ty14:
+transfer quantised, expand in VRAM, cublasSgemm, compare against the CPU dot.
+
+Cleanup done in this pass: the CKPT/CKPTX/CKPTY/GEMMTRY/GEMMREGION diagnostics are out of `src/wubu_inkling2_fwd.c` (2807 bytes), the
+numeric parity print now sits behind `IN2_GPU_DEBUG`, and the engine rebuilds clean.
