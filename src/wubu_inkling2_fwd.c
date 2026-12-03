@@ -6292,7 +6292,40 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                     typedef int (*multi_sig)(int, const long long *, const void *const *, const unsigned long long *,
                                              const float *const *, int, float **, int);
                     const double _b0 = (g_ph_on == 1 && omp_get_thread_num() == 0) ? omp_get_wtime() : 0.0;
-                    const int rcb = ((multi_sig)fnm)(got, ids42, ws42, wbs42, xs42, DFF, ys42, d);
+                    if (getenv("IN2_EONAN")) {
+                        int64_t bbad = 0, xbad = 0;
+                        for (int k = 0; k < got; ++k) {
+                            for (int i = 0; i < d; ++i) if (in2_nonfinite(eo[(size_t)k * d + i])) ++bbad;
+                            for (int i = 0; i < DFF; ++i) if (in2_nonfinite(xs42[k][i])) ++xbad;
+                        }
+                        if (bbad) fprintf(stderr, "EONAN before got=%d eo_bad=%lld of %d xbad=%lld ty=%d rb=%lld\n",
+                                          got, (long long)bbad, got * d, (long long)xbad, ty_dn, (long long)rb_dn);
+                    }
+                    const int rcb = ((multi_sig)fnm)(got, ids42, ws42, wbs42, xs42, DFF, ys42, d);                    if (getenv("IN2_EONAN")) {
+                        int64_t abad = 0; int64_t fk = -1, fi = -1;
+                        for (int k = 0; k < got; ++k)
+                            for (int i = 0; i < d; ++i)
+                                if (in2_nonfinite(eo[(size_t)k * d + i])) { ++abad; if (fk < 0) { fk = k; fi = i; } }
+                        if (abad) {
+                            /* the SHAPE of the poison names the bug: a contiguous run is a row/n_out coverage error,
+                             * a strided pattern is a stride/block-index error. */
+                            int64_t runs = 0, pre = 0, last = -1;
+                            for (int i = 0; i < d; ++i) {
+                                const int bad = in2_nonfinite(eo[(size_t)fk * d + i]);
+                                if (bad) { last = i; if (pre == i) ++pre; }
+                            }
+                            for (int i = 0; i < d; ++i) {
+                                const int bad = in2_nonfinite(eo[(size_t)fk * d + i]);
+                                const int prev = (i > 0) ? in2_nonfinite(eo[(size_t)fk * d + i - 1]) : 0;
+                                if (bad && !prev) ++runs;
+                            }
+                            fprintf(stderr, "EONAN after rc=%d got=%d eo_bad=%lld first_k=%lld first_i=%lld ty=%d\n"
+                                            "  SHAPE k=%lld: prefix_bad=%lld last_bad_i=%lld runs=%lld of %d\n",
+                                    rcb, got, (long long)abad, (long long)fk, (long long)fi, ty_dn,
+                                    (long long)fk, (long long)pre, (long long)last, (long long)runs, d);
+                        }
+                    }
+
                     if (_b0 > 0.0) { g_ph[3] += omp_get_wtime() - _b0; g_ph_qcalls += got; }
                     if (rcb != 0) {
                         ok42 = 0;

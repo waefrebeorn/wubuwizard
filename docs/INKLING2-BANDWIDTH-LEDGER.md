@@ -5564,3 +5564,36 @@ add -- i.e. in the expert block's output buffer or in the add.
 
 This also settles why the earlier hunt stalled: `IN2_DOWN_CARD` was blamed, un-blamed, re-blamed and gated three times, each time judged by a
 probe that could not see a NaN. The defect was never ambiguous, only unobservable.
+
+#### The Q2_0 down kernel is innocent; the buffer arriving there is poisoned, in a scattered shape (2026-12-03)
+
+Two new pieces of evidence, both bit-level rather than arithmetic:
+
+**1. The kernel, isolated, is clean.** New `tools/q2_multi_scan.c` calls `wubu_cuda_resident_q2_multi` at the engine's exact down shape
+(K=1152, n_out=2304, 8 experts, 746496 B/expert) with random Q2_0 blocks, finite f16 scales, finite activations, and a **sentinel** in
+the output so an unwritten element is visible:
+
+    Q2SCAN seed=3 rc=0 bad=0 unwritten=0 firstbad=-1 runs=0 of 18432
+
+Every one of 18432 outputs was written and none is non-finite. So the kernel, its staging, `stage_rows`, the slab upload and the
+block/stride geometry are all correct **for memory that really is the tensor**.
+
+**2. In the engine the same call leaves 832 non-finite, scattered.** New `IN2_EONAN` probe, bit-tested, around the card down call:
+
+    EONAN after  rc=0 got=8 eo_bad=832 first_k=5 first_i=0 ty=42
+      SHAPE k=5: prefix_bad=1 last_bad_i=2302 runs=528 of 2304
+    EONAN before got=8 eo_bad=832 of 18432 xbad=0
+
+`xbad=0` -- the activations handed over are finite. The first call emits no `before` line, so `eo` started clean and **the 832 appear
+between the call's entry and its exit**. The shape is the discriminator: 528 short runs spread from i=0 to i=2302, not a contiguous
+region and not a whole-row pattern. That is neither a coverage gap (the sentinel test rules those out) nor a divide-by-zero (which would
+hit whole rows through a shared activation scale).
+
+So the kernel is proven right and the engine is feeding it -- or receiving from it -- something that is not the tensor. Two concrete
+leads, both in the host code around this block and neither yet excluded:
+
+* an integer `eo` (a byte offset, `idx[k] * d * DFF`) and a float `eo` (the expert output buffer) live in the same scope region; the
+  accumulation reads `eo + k*d` while the offset form is used for the slab address, so a shadowing slip would scatter writes exactly
+  like this;
+* the card down call is hoisted to one join per layer, and whether that join sits inside the `omp parallel for` over experts decides
+  whether `eo`/`q_oy` are shared across threads -- a race there produces precisely this "mostly right, scattered wrong" signature.
