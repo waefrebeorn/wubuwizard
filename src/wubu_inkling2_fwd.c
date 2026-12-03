@@ -1111,6 +1111,8 @@ static void in2_moe_gpu_probe(gguf_ctx *ctx, wubu_in2_tensor_t *t, int64_t elem_
 
 #include "wubu_dequant_fp4.h"
 #include "wubu_iq2q8.h"
+/* Q8_0 x Q8_0 dot, owned by src/quantized_dot_generic.c; no header declares it, so the prototype lives at the one use. */
+void q8_0_vec_dot(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc);
 #include "wubu_iq_c11.h"
 
 /* block_q8_K lives in wubu_iq2q8.h now, together with its quantiser, so the layout is defined once and can be
@@ -3593,6 +3595,26 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
         }
     }
     if (n_in > 0 && n_out > 0) in2_stage_note(t, (int64_t)nt * n_out, n_in);
+    /* Which dense calls actually make up the 33 ms `nt` block, and how many bytes they move. Distinct shapes are keyed by
+     * (n_out, n_in) so a token's 168 calls collapse to a handful of lines. */
+    if (getenv("IN2_DENSEMAP") && t && t->info && (int) t->info->ggml_type == 8) {
+        static struct { int n_out, n_in; long calls; double bytes; } dm[64];
+        static int ndm, ncall;
+        const double rb_ = (double) gguf_raw_size(8, n_in);
+        int f = -1;
+        for (int i = 0; i < ndm; ++i) if (dm[i].n_out == n_out && dm[i].n_in == n_in) { f = i; break; }
+        if (f < 0 && ndm < 64) { f = ndm++; dm[f].n_out = n_out; dm[f].n_in = n_in; }
+        if (f >= 0) { dm[f].calls++; dm[f].bytes += rb_ * (double) n_out; }
+        if ((++ncall % 2048) == 0) {
+            double tot = 0.0;
+            for (int i = 0; i < ndm; ++i) tot += dm[i].bytes;
+            fprintf(stderr, "DENSEMAP calls=%d total=%.1f MB (per token: %.1f MB)\n", ncall, tot / 1e6, tot / 1e6 / 4.0);
+            for (int i = 0; i < ndm; ++i)
+                fprintf(stderr, "  %5d x %5d  calls=%6ld  %.1f MB  %.1f%%\n", dm[i].n_out, dm[i].n_in,
+                        dm[i].calls, dm[i].bytes / 1e6, tot > 0 ? 100.0 * dm[i].bytes / tot : 0.0);
+        }
+    }
+
     /* Whole-tensor quantised GPU GEMV, single token, no slice: the same shape the CPU row loop computes. */
     if (getenv("IN2_GPU_Q") && nt == 1 && t && t->info && t->info->name[0] &&
         strstr(t->info->name, "exps") == NULL && !omp_in_parallel()) {
@@ -3657,7 +3679,8 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
      * than a naive scalar dot. in2_dot_q8_0_f32 already exists and the same fused form is what the QA8 branch uses --
      * it just malloc+reads a slab first. The tensor is mmap'd here (CALLSITE CENSUS: read 0.0000 s), so dot on the
      * bytes where they lie. No allocation, no f32 materialisation, same kernel. */
-    if (ty == 8 && (n_in % 32) == 0 && n_out > 0 && getenv("IN2_Q8DIRECT") != NULL   /* opt-in: MEASURED 2.30 tok/s vs 3.13 default, so in2_dot_q8_0_f32 is the slow part, not the f32 row */) {
+    static int s_q8d = -1; if (s_q8d < 0) s_q8d = getenv("IN2_Q8DIRECT") != NULL;
+    if (ty == 8 && (n_in % 32) == 0 && n_out > 0 && s_q8d   /* opt-in: MEASURED 2.30 tok/s vs 3.13 default, so in2_dot_q8_0_f32 is the slow part, not the f32 row */) {
         const int64_t rb8 = gguf_raw_size(8, n_in);
         if (rb8 > 0) {
             wubu_in2_tensor_t sh = *t;
@@ -3688,7 +3711,50 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
             }
         }
     }
-    if (ty == 8 && (n_in % 32) == 0 && n_out > 0 && getenv("IN2_NO_QA8") == NULL) {
+    /* Q8_0 weights against a Q8_0-quantised activation: maddubs+madd is two instructions per 32 weights where the f32 path
+     * needs four per eight, which is the whole 36 ms a token the dense projections cost. The activation is quantised once
+     * per call, so nothing extra is read. This CHANGES the arithmetic -- the reference path dots f32 against dequantised
+     * weights -- so it is opt-in and the gate is logit parity (IN2_DUMP_LOGITS against the default path), not tok/s. */
+    static int s_q8i8 = -1; if (s_q8i8 < 0) s_q8i8 = getenv("IN2_Q8I8") != NULL;
+    if (ty == 8 && (n_in % 32) == 0 && n_out > 0 && s_q8i8) {
+        const int64_t rbi = gguf_raw_size(8, n_in);
+        if (rbi > 0) {
+            wubu_in2_tensor_t sh = *t;
+            const unsigned char *src = wubu_inkling2_map_ptr(ctx, &sh);
+            const int ngi = n_in / 32;
+            in2_q8_0_blk *qa = (in2_q8_0_blk *) malloc(sizeof(in2_q8_0_blk) * (size_t) ngi * (size_t) nt);
+            if (src && qa) {
+                for (int i = 0; i < nt; ++i) in2_q8_0_quantise(X + (size_t) i * n_in, ngi, qa + (size_t) i * ngi);
+                const double _q0 = (g_ph_on == 1 && omp_get_thread_num() == 0) ? omp_get_wtime() : 0.0;
+                const int nthr = wubu_in2_threads();
+                if (getenv("IN2_Q8I8DBG")) { static int once;
+                    if (!once) { once = 1; fprintf(stderr, "Q8I8 n_out=%d n_in=%d nthr=%d in_par=%d max=%d\n",
+                        n_out, n_in, nthr, omp_in_parallel() ? 1 : 0, omp_get_max_threads()); } }
+#ifdef _OPENMP
+                #pragma omp parallel for num_threads(nthr) schedule(static)
+#endif
+                for (int j = 0; j < n_out; ++j) {
+                    const unsigned char *wr = src + (size_t) j * (size_t) rbi;
+                    for (int i = 0; i < nt; ++i) {
+                        float sacc = 0.0f;
+                        q8_0_vec_dot(n_in, &sacc, sizeof(float), wr, 0, qa + (size_t) i * ngi, 0, 1);
+                        Y[(size_t) i * (size_t) n_out + (size_t) j] = sacc;
+                    }
+                }
+                if (_q0 > 0.0) {
+                    #pragma omp atomic
+                    g_ph[3] += omp_get_wtime() - _q0;
+                    #pragma omp atomic
+                    g_ph_qcalls++;
+                }
+                free(qa);
+                return WUBU_INKLING2_OK;
+            }
+            free(qa);
+        }
+    }
+    static int s_noqa8 = -1; if (s_noqa8 < 0) s_noqa8 = getenv("IN2_NO_QA8") == NULL;
+    if (ty == 8 && (n_in % 32) == 0 && n_out > 0 && s_noqa8) {
         const int64_t rb8 = gguf_raw_size(8, n_in);
         if (rb8 > 0) {
             wubu_in2_tensor_t sh = *t;

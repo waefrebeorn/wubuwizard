@@ -7532,3 +7532,35 @@ is already minimal. What costs is that the kernel is **f32-FMA on dequantised we
 the work per instruction). Exploiting that needs the activation quantised to Q8_0, which changes the arithmetic, so it is a
 fidelity decision first and a speed decision second -- `q8_0_vec_dot` and `q8_0_vec_dot_nrc` in
 `src/quantized_dot_generic.c` are the kernels, and the gate has to be logit parity against the f32 path, not tok/s.
+
+#### The dense path is not Q8_0 arithmetic, and not one kernel: a perf profile of where the cycles go
+
+Two null results first, both measured, both recorded as null:
+
+- **Q8_0 x Q8_0 int8 dense path (`IN2_Q8I8`)**: tokens identical to the baseline -- `IDS: 100 200 300 68014 68025 220 16 13 220` --
+  and **7.40 against 7.57 tok/s**, `nt` 34.2 against 33.5 ms. The kernel does 32 weights in `maddubs`+`madd` where the f32 path
+  needs four instructions per eight, and it changes nothing, which is the useful part: the dense path is **not arithmetic-bound**.
+- **`IN2_FAST_IQ2XXS`** (the AVX2 block body with a different summation order): 7.65 against 7.54 tok/s, tokens identical.
+  Inside noise.
+
+`IN2_DENSEMAP` (distinct ty8 shapes only) says the Q8_0 dense calls move **578 MB a token** through four shapes:
+
+    2304 x 3072  41 %      1024 x 2304  21 %      3072 x 2304  41 %      384 x 2304  3 %
+
+but `perf record -e cpu_core/cycles/` on a 48-token decode says the dense row loop is **not** those calls. Of P-core
+samples, **39.5 % are `in2_gemv_rows`, split in2_dot_iq2_xxs_f32 12.9 %, iq1s 8.7 %, iq4_xs 6.8 %, iq2s 5.8 %, q6k 3.9 %**,
+and another 11.5 % is `dot_row_iq2_xs` inside `in2_moe`. The dense projections are the **same IQ formats the experts use**,
+dotted with an **f32 activation** through the generic per-block row loop.
+
+That matters because the tree already shows the two strategies side by side: ty17 has `dot_row_iq2_xs`, a fused row kernel
+that keeps the accumulation in registers, and it is why ty17 is the fastest of the four here; ty16 has only
+`in2_dot_iq2_xxs_blk`, called once per 256-element block with a function call and a horizontal sum each time. The expert
+path does the same formats through `quantize_row_q8_K` + int8 dots at 40-55 GB/s.
+
+Also measured and dismissed: `OMP_WAIT_POLICY=active` 7.67 against 7.67 default, and `+GOMP_SPINCOUNT=200000` 7.73 --
+inside noise, so the 14.8 % of samples sitting in `clone3`/`start_thread` is startup and prefill, not a per-region
+thread storm.
+
+**Next step, ranked by what the profile shows:** extend ty16 to a fused row kernel of the same shape as `dot_row_iq2_xs`
+(12.9 % of samples, and the largest single dense slice), then weigh the q8_K activation route for the dense path, which is
+where the 3-4x actually is and which the expert path already uses.
