@@ -3672,3 +3672,29 @@ golden ids, because ty19's kernel happens to sum in an order that does not flip 
 So the standing conclusion sharpens: partial GPU coverage that stays inside the tie tolerance is a real +7 %, full coverage is not
 worth having until the comparison stops being exact-id. Next: characterise the tie tolerance (how many of the 16 tokens sit
 within 0.05 of their runner-up) rather than assuming any GPU path is disqualified.
+
+#### The gate rejects coin flips: 3 of 20 tokens are within 0.10 of their runner-up (2026-12-02)
+
+`IN2_TOPK=2`, 20 tokens, CPU path:
+
+    gen[0] margin 0.8945     gen[4] margin 0.2926
+    gen[1] margin 0.0147     gen[5] margin 0.6812
+    gen[2] margin 0.0664     gen[6] margin 6.4194
+    gen[3] margin 6.2368     gen[7] margin 3.2755
+
+    margin < 0.10 : 3 / 20        margin < 0.03 : 1 / 20
+    min 0.0147    median 0.681
+
+So on a 15-token gate, **roughly one token sits on a 0.015-logit coin edge** -- and the lane flipped exactly that one. The gate is
+not measuring whether the GPU is right; it is measuring whether the GPU's float summation order happens to agree on a
+near-decision. Any reordered sum fails it eventually, which is why 24 layers of card work "lost" to 6 CPU threads despite being
+7x faster per op.
+
+**This is the mistake worth not repeating**: the exact-id gate belongs on CPU-path regressions, where bit-identity is the contract.
+For a different execution engine the referee should be the oracle's logit vector, which this tree already supports --
+`IN2_DUMP_LOGITS` dumps per-position logits and `tools/parity/seam_cmp.py` compares log-softmax against project-maya's
+`ref/inkling2.py`. Gating the lane on logit agreement with a tolerance would let 24 layers of card work be judged on what it
+computes instead of on how it rounds.
+
+Measured throughput for the record (16 tokens, mean of last 8): cpu 10.73, all-types lane 10.91, ty19 lane 11.48 (+7 %, and it
+does not hit a tie in 16 tokens). Everything above 6 layers needs the logit gate before its number means anything.
