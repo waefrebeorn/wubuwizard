@@ -5386,3 +5386,22 @@ slice it cannot produce for most experts.
 
 Also confirmed from `IN2_REACH`: **decode runs lane 3**, the same block as prefill -- so `q2b` does affect decode, and the flat-logits failure is
 inside this block rather than in a parallel decode-only path.
+
+#### CORRECTION: 132/1536 is type coverage, not a mapping failure (2026-12-03)
+
+My previous entry said `ok42` was false for 91.4 % of calls and blamed slab mapping. Wrong. `IN2_Q2_DBG` printed **no non-zero returns at all**, and the
+reason is upstream of the call: the down tensor's type **varies per layer** --
+
+    DOWN2 ty=40 K=1152 n_out=2304 rb=648     (some layers)
+    DOWN2 ty=42 K=1152 n_out=2304 rb=324     (the rest)
+
+`q2b = (ty_dn == 42)` therefore covers only the Q2_0 layers; `ty=40` (rb=648, a 3-bit block) has no card path at all and correctly runs on the CPU.
+So 132 successes is what the type distribution predicts, and there is nothing failing.
+
+The real remaining defect is unchanged and still isolated: with `IN2_DOWN_CARD=1` the **generated** token is 0 (flat logits) while prefill parity is
+1.3e-07. The card path covering only part of the layers means the wrong answer cannot come from the covered layers' arithmetic -- it must come from
+what the covered layers leave behind: `eo`/`act` buffers, or the accumulation `out += w[k]*ok[i]*dsc` when only some of these calls take the card
+branch. That is the next thing to look at, and it is a mixed-branch state problem rather than a numeric one.
+
+Type coverage also sets the ceiling honestly: covering the ty=40 layers as well would be the larger win, since rb=648 says they are 2x the bytes of the
+Q2_0 layers.
