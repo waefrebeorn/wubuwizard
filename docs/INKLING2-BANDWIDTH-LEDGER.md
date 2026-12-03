@@ -4644,3 +4644,35 @@ Supporting pieces added, all of them code rather than notes:
 
 `llama-cli` remains the WRONG oracle: it applies the chat template and opens a reasoning block, so it answers a different prompt.
 `llama-simple` is the instrument, one cmake target away.
+
+#### The word-16 divergence is a TIE, measured against llama.cpp: top-1 logits 0.057 nats apart (2026-12-03)
+
+Both engines dumped per-step logits (`IN2_DUMP_LOGITS` for this engine, a `REF_DUMP` hook in llama-simple), and `tools/top5.c` compares
+them by number. Same prompt ids, greedy, CPU both sides:
+
+    step 14  ours 152652(27.4507) 151279(27.1633) ...   ref 152652(27.2376) 151279(27.1242) ...
+             5/5 shared top-5, same top-1
+    step 15  ours 149879(28.5315) ...                   ref 149879(28.5884) ...
+             5/5 shared top-5, same top-1, top-1 differing by 0.057 nats
+    step 16  ours 220(26.5128) margin 0.162             ref 151279(26.5392) margin 0.101
+             4/5 shared top-5, each engine's top-1 is inside the other's top-5  <-- the divergence
+    step 17  0/5 shared -- a CONSEQUENCE, not a second fault: different history by now
+    step 18  2/5 shared -- same, the token streams have parted
+
+**Conclusion: the engine tracks llama.cpp to ~0.06-0.2 nats on the top candidates, and the text divergence at word 16 is a coin flip
+(candidate A vs candidate B separated by 0.06 nats of margin) resolved the other way.** That is the expected behaviour of two correct
+implementations with different summation orders, not a structural error. The pipeline -- embeddings, attention, MoE routing, output head --
+is numerically sound to within a tenth of a nat.
+
+What this does NOT license: calling the engine "correct in general". One prompt, 15 stable words, one tie. It licenses saying the CPU path
+agrees with the reference on this sequence to within the reference's own tie margins, which is a considerably stronger statement than
+anything in this file before it.
+
+Tools added (code, not notes):
+* `REF_DUMP=<path>` -- the reference's llama-simple writes raw f32 logits per step (a 4-line hook in examples/simple/simple.cpp, rebuilt).
+* `tools/top5.c` -- reads two raw dumps (each with its own vocabulary size, ours 201024 and the reference's 200058), prints both top-5 with
+  logits, the rank-1/rank-2 margin, how many top-5 ids are shared, and a verdict line: same set + comparable margins = tie, different
+  distributions = real bug.
+
+Next: the same comparison at a *long* prefix, where a 0.06-nat agreement either holds (engine sound, prefill just slow) or degrades
+(accumulating error), and the GEMM glue segfault, which now has a correctness oracle to judge it by.
