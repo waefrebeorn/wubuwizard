@@ -2878,3 +2878,26 @@ So the honest projection for 22 resident layers is a **18.6 ms saving on a 110 m
 Two probe bugs worth keeping, both caught by the probe refusing to run rather than by a wrong number: it uploaded `NULL` as
 the IQ1_S grid and never read `argv[2]` ("grid upload failed"), and the first `uint4` code load in the Q2_0 kernel faulted on
 a misaligned address.
+
+### The resident set measured: all 88 expert slabs = 7.25 GB, 4.2 s to fill, 0.76 GB left (2026-12-02)
+
+`tools/gpu_resident_fill.c` allocates and copies the real expert slab ranges (manifest from the GGUF offset table), no
+kernels, so this is purely about memory:
+
+    expert slabs       88 tensors   7.25 GB
+    filled in          4.2 s        1.7 GB/s end to end (file read + H2D, not the 15.3 GB/s pure H2D rate)
+    VRAM held          7.30 GB of 8.18 GB, 0.76 GB free
+
+So the question "does it fit" is answered: **every expert tensor in the model fits on the card at once**, with 0.76 GB left
+over -- enough for activations and scratch, not enough for a 300k q8 KV cache (5.1 GB), which stays in host RAM where this
+engine's CPU attention already keeps it.
+
+That is a different design from the one I costed an hour ago, and better: 22 resident *layers* (7.47 GB) would push the
+attention weights onto the card and starve it, while **all-layer expert residency** puts the 78% of per-token weight traffic
+that is MoE on the card and leaves attention and KV on the CPU where they already are. Startup cost 4.2 s, not the 8-minute
+fill the 15.3 GB/s figure implied.
+
+The arithmetic that remains is the one measured in the previous section: 1.53 ms of CPU wall per layer of expert work against
+0.685 ms for a queued layer, i.e. **18.6 ms off a 110 ms token if the engine submits a layer at a time instead of an op at a
+time**. Everything the build needs is now measured: capacity, fill rate, kernel parity (q2_0 1.4e-07, IQ1_S 1.05e-07), and
+the queue's 1.26x.
