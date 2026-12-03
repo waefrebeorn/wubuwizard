@@ -2800,3 +2800,32 @@ exactly once. Result, 34 tokens with the first 12 dropped, AC, performance gover
 
 Gate 15/15 after. This also explains a standing anomaly in this file: `OMP_NUM_THREADS=8` always measured faster than the
 engine's own default, and it was never the thread *count* -- it was the pool being rebuilt ~390 times a token.
+
+### Q2_0 on the card: kernel, independent parity, and an honest comparison (2026-12-02)
+
+ty42 is **Q2_0** (18-byte block: fp16 d + 16 bytes of 2-bit codes, value = (code-1)*d) and at 1.62 GB over 17 tensors it is the
+largest resident type in this model -- the MoE down projection that every earlier GPU lane left on the CPU.
+
+    src/wubu_cuda_q2_0.cu      resident GEMV, weights cached by tensor offset, never uploaded per token
+    tools/gpu_q2_0_parity.c    independent reference decode (own fp16 split, no shared code with the kernel)
+
+Measured on blk.0.ffn_down_exps.weight (2304 rows x 1152):
+
+    parity        rel 1.402e-07   max|d| 0.003906   non-finite 0     OK
+    gpu warm      0.047 ms/call   56.4 G weights/s
+    cpu 8-thread  0.807 ms/call    3.3 G weights/s   -> 17.15x
+
+Two things must be said about that 17.15x, because this file has a history of quoting numbers that do not survive:
+
+* The CPU number is a **naive scalar reference inside the parity tool**, not the engine's own ty42 path. It is the honest
+  same-arithmetic baseline for the tool, and it is not the engine's cost.
+* 56.4 G weights/s is well below the 121.86 G weights/s the IQ1_S kernel reaches, and the first version of this kernel was
+  31.4 G weights/s because it did a shift per element and a scalar x read; the rewrite (one thread per row, `float4`
+  activations, four `uint32` code words per block) is what doubled it.
+
+Two bugs worth keeping: the `uint4` code load **faults** because Q2_0 blocks are 18 bytes apart so `blk+2` is never 16-byte
+aligned (symptom: rc=-6 from the D2H copy, kernel aborted on a misaligned address), and the first parity run refused the call
+outright rather than silently returning wrong numbers.
+
+Next: wire it into the down-projection site behind a gate, and A/B against the engine's own CPU path -- that is the number
+that decides whether ty42 moves, and the only one that should be quoted.
