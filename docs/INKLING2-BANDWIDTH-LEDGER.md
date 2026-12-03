@@ -8173,3 +8173,23 @@ the call site: Q8_0 and Q6_K have fused dots that decode a block and fold 32 or 
 16-entry table looked up per 4-bit group. Four call sites have now been tried and none of them changes it, which is the
 signal that the fifth attempt should change the KERNEL and make the tensor resident, in that order -- and that a per-call
 upload is not a candidate at all.
+
+#### The fused IQ4_XS head dot is a null as well: the head costs 10 ms whichever kernel reads it
+
+The head's engine (in2_matvec_quant) dequantises IQ4_XS rows and dots them in f32, and a fused row dot
+(in2_dot_iq4_xs_f32) exists in gguf_reader.c that the head never reached -- the exact shape of the IQ1_S bug fixed earlier
+in the same dispatcher. I wired it, and it is bit-identical on the token sequence (`IDS ... 155893` either way), so the
+patch is correct:
+
+    fused    8.39 / 8.50 tok/s
+    dequant  8.49 / 8.35 tok/s
+
+No difference. IN2_SKIP_HEAD still says the head costs 10 ms (9.15 without it), so the head's cost is not its arithmetic
+kernel: both ways of reading those 240 MB cost the same, at ~24 GB/s aggregate across eight threads where the dense lane
+sustains 70-125 GB/s on the same machine. The branch is removed rather than left in as dead code; the knowledge is here.
+
+What that leaves as the head's next step, and it is the third appearance of the same theme in this session: the card. The
+Vulkan head path lost 8 % because it uploads the tensor per call (240 MB of PCIe to save 240 MB of reads). The version worth
+building uploads ONCE per process -- the same residency fix that the down-projection lane needs and that the Q8_0 dense lane
+already gets from wubu_cuda_res_pool -- and then dispatches per token against resident weights. Anything that re-uploads a
+240 MB tensor per token cannot win, and two of the four head paths this session did exactly that.
