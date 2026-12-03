@@ -2855,3 +2855,26 @@ oracles, the queue is 1.26x real, the pool churn was worth +11% -- and **no per-
 engine**, because the engine's CPU arrangement already overlaps exactly what each GPU call serialises. The remaining
 untested GPU configuration is the one llama.cpp actually ships: whole layers resident on the card, graph split at the layer
 boundary, no per-op round trip at all.
+
+### The layer test the whole design needed: 0.685 ms per queued layer (2026-12-02)
+
+`tools/gpu_layer_wall.c` runs one layer's real MoE arithmetic -- 8 IQ1_S gate_up (2304x2304) + 8 Q2_0 down (2304x1152), the
+actual shapes and the actual slabs -- as **16 kernels on one stream with a single synchronisation at the end**, which is what
+a graph split at a layer boundary gives you and what no per-op lane in this engine ever did:
+
+    queued layer      0.685 ms/layer      93.0 G weights/s
+    x22 layers       15.1 ms/token
+
+Two comparisons, and only the second is fair:
+
+* Against the whole token (110 ms over 24 layers = 4.6 ms of wall per layer) it looks like 6.7x. That is not the same work --
+  the token also pays attention, routing, activations and the head.
+* Against **the CPU's cost for exactly those matvecs**, from this file's own measured thread-time (gu 197.47 + dn 96.51
+  thread-ms per token, over 24 layers and 8 threads = **1.53 ms of wall per layer**), the queued card is **2.24x**.
+
+So the honest projection for 22 resident layers is a **18.6 ms saving on a 110 ms token: 91 ms, ~10.9 tok/s (+21%)**, not the
+15 ms token the naive comparison suggests. Real, worth building, and nothing like the 3x the per-op probes hinted at.
+
+Two probe bugs worth keeping, both caught by the probe refusing to run rather than by a wrong number: it uploaded `NULL` as
+the IQ1_S grid and never read `argv[2]` ("grid upload failed"), and the first `uint4` code load in the Q2_0 kernel faulted on
+a misaligned address.
