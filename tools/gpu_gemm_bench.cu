@@ -9,6 +9,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <time.h>
+#include <dlfcn.h>
 #include <cublas_v2.h>
 
 extern "C" int wubu_cuda_matmul(cublasHandle_t, const float *, int, int, const float *, int, float *, float, float);
@@ -27,8 +28,12 @@ int main(int argc, char **argv)
     const int K = (argc > 3) ? atoi(argv[3]) : 2304;
     const int iters = (argc > 4) ? atoi(argv[4]) : 10;
 
-    /* linked against src/cuda_kernels.o: the wrapper exists there but is not in libwubu_cuda.so, so dlsym found nothing. */
-    matmul_fn mm = wubu_cuda_matmul;
+    /* dlopen the SHIPPED library: this is the check that failed when wubu_cuda_matmul was in cuda_kernels.o but unlinked. */
+    void *h = dlopen("lib/libwubu_cuda.so", RTLD_NOW);
+    if (!h) h = dlopen("./libwubu_cuda.so", RTLD_NOW);
+    if (!h) { fprintf(stderr, "dlopen: %s\n", dlerror()); return 2; }
+    matmul_fn mm = (matmul_fn) dlsym(h, "wubu_cuda_matmul");
+    if (!mm) { fprintf(stderr, "dlsym: %s\n", dlerror()); return 2; }
 
     cublasHandle_t cb;
     if (cublasCreate(&cb) != CUBLAS_STATUS_SUCCESS) { fprintf(stderr, "cublasCreate failed\n"); return 2; }

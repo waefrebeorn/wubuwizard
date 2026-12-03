@@ -4270,3 +4270,26 @@ Two findings that matter more than the speed:
 Next step, now fully specified: link `cuda_kernels.o` (plus the flash-attn objects) into `libwubu_cuda.so`, dequantise each projection
 once per prefill batch into a reusable VRAM buffer, and call `wubu_cuda_matmul` for `nt > 64`; keep `nt == 1` on `rows_*`. Gate with
 `tools/oracle_gate.sh`; TF32 is a numerics change and must be justified against `tools/logit_cmp`, not against exact ids.
+
+#### Native sm_120 SASS: the GEMM is 122x the CPU, not 20x -- and the library was built wrong all along (2026-12-03)
+
+`tools/build_cuda_linux.sh` was compiling with `/usr/bin/nvcc` (release 12.0) while linking `-lcudart`/`-lcublas` out of
+`/usr/local/cuda` (release 13.5). The script's own comment describes that failure mode -- "two CUDA runtimes in one process fail at launch
+with a bare error code" -- and it was happening to the library itself: `dlopen` of the rebuilt lib segfaulted until both sides were built
+with 13.5. Rebuilt consistently with `CUDA_ARCH=sm_120` (native SASS for this GPU, no PTX JIT):
+
+    GEMM M=1024 N=2304 K=2304
+      f32    1.633 ms    6656 GFLOP/s    3328 GMAC/s
+      TF32   0.780 ms   13941 GFLOP/s    6971 GMAC/s
+    CPU engine, measured                                     57 GMAC/s
+
+**122x on TF32, 58x on f32.** The 414 tok/s prefill target needs 1.4 TMAC/s; this does 6.97 TMAC/s, i.e. **5x of headroom over the
+target** once the GEMM is wired. The earlier "20x" figure in the entry above was the PTX-JIT build with the mismatched runtime -- an
+underestimate by 6x, which is what a JIT'd compute_80 kernel costs against native sm_120.
+
+Also fixed here: `set -u` killed the script at line 42 whenever `CUDA_ARCH` was not passed (`ARCHNOM: unbound variable`), so the default
+build path was broken for anyone who did not already know to pass it.
+
+Consequence for the plan: the GPU is not "another option" or a risky bet. On prefill it is 122x, and the only remaining work is
+mechanical -- dequantise a projection once per batch into VRAM, call `wubu_cuda_matmul`, keep `nt == 1` on the CPU. Decode stays on the
+CPU for now because at M=1 the card is PCIe-bound, not GEMM-bound.

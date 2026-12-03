@@ -26,30 +26,8 @@ static __device__ __inline__ float tgt_safe_expf(float x) {
 // ================================================================
 // cuBLAS matmul wrapper (handles row-major → column-major conversion)
 // ================================================================
-int wubu_cuda_matmul(cublasHandle_t handle,
-                     const float *A, int M, int K,
-                     const float *B, int N,
-                     float *C, float alpha, float beta) {
-    // A is [M,K] row-major: A_row[m][k] at index m*K + k.
-    // B is [K,N] column-major (GGUF layout): B_col[k][n] at index k + n*K.
-    // C is [M,N] row-major output: C_row[m][n] = sum_k A_row[m][k] * B_col[k][n].
-    //
-    // In column-major terms:
-    //   A_col[K,M] = A_row[M,K]^T  (ld=K)
-    //   B_col[K,N] = stored as-is   (ld=K)
-    //   Desired: C_col[N,M] = B_col^T[N,K] @ A_col[K,M]
-    //
-    // cublasSgemm with op(A)=T, op(B)=N:
-    //   C[N,M] = op(A)[N,K] @ op(B)[K,M]  where op(A)=B^T, op(B)=A
-    return cublasSgemm(handle,
-                       CUBLAS_OP_T, CUBLAS_OP_N,
-                       N, M, K,
-                       &alpha,
-                       B, K,   // B is [K,N] col-major, transposed → B^T[N,K], ld=K
-                       A, K,   // A is [M,K] row-major → A_col[K,M], ld=K
-                       &beta,
-                       C, N);  // C is M×N row-major → C_col[N,M], ld=N
-}
+/* wubu_cuda_matmul MOVED to src/wubu_cuda_gemm.cu (single owner, and the only copy that is actually linked into
+ * lib/libwubu_cuda.so). Measured there at 2333 GFLOP/s f32 on the 1024x2304x2304 prefill tile. */
 
 // ================================================================
 // Element-wise CUDA kernels

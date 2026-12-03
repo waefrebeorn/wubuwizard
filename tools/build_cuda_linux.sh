@@ -19,7 +19,8 @@ NVCC="${NVCC:-nvcc}"
 ARCH="${CUDA_ARCH:-compute_80}"
 # nvcc wants a VIRTUAL arch for -arch and a real one for -code. Accept "sm_120" and split it, so the arch can be selected
 # from the command line without knowing that distinction (measured: -arch=sm_120 is a fatal nvcc error).
-ARCHNOM="${ARCH#sm_}"
+ARCHNOM="${ARCHNOM:-}"   # set -u: this stays unset when ARCH is a compute_* default, which killed the build at line 42
+[[ "$ARCH" == sm_* ]] && ARCHNOM="${ARCH#sm_}"
 [[ "$ARCH" == sm_* ]] && ARCH="compute_${ARCHNOM}" && ARCHCODE="sm_${ARCHNOM}"
 
 SRCS=(
@@ -30,6 +31,7 @@ SRCS=(
   src/wubu_cuda_nvfp4.cu
   src/wubu_cuda_pool.cu     # the resident per-type matvecs the engine binds by name (q8/q6k/iq2/iq4xs/q2k/q4k/q5k)
   src/wubu_cuda_attn_ops.cu  # rope_kernel + wubu_cuda_attn_dev, referenced by the quant/bridge objects
+  src/wubu_cuda_gemm.cu     # the GGUF-layout cuBLAS GEMM (was in cuda_kernels.cu, never linked)
 )
 
 mkdir -p "$(dirname "$OUT")"
@@ -53,7 +55,7 @@ echo "[cuda] arch=$ARCH  out=$OUT"
 # (measured: every kernel returned rc=-9 from a 13.5/sm_120 build while a standalone sm_120 probe launched fine).
 CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
 "$NVCC" -shared -Xcompiler -fPIC -arch="$ARCH" -code="${ARCHCODE:-$ARCH}" -O3 -Iinclude -Isrc "${SRCS[@]}" \
-    -L"$CUDA_HOME/lib64" -lcudart -Xlinker -rpath -Xlinker "$CUDA_HOME/lib64" -o "$OUT"
+    -L"$CUDA_HOME/lib64" -lcublas -lcudart -Xlinker -rpath -Xlinker "$CUDA_HOME/lib64" -o "$OUT"
 
 echo "[cuda] built $OUT ($(stat -c %s "$OUT") bytes)"
 echo "[cuda] exported wubu_cuda_* symbols: $(nm -D "$OUT" | grep -c ' T wubu_cuda_' || true)"
