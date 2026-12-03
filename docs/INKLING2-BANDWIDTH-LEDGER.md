@@ -8573,3 +8573,50 @@ submit and one fence per layer (48 -> 24 round trips). Prerequisites, in order:
     (srcAccess SHADER_WRITE, dstAccess SHADER_READ), then one submit and one fence.
 No CUDA migration: the user's steer is Vulkan, and CUDA graphs are unsafe on sm_120 laptops anyway (llama.cpp issue
 27330: RTX 5090 sm_120, Xid 8 channel hangs, workaround is disabling graphs entirely).
+
+#### RETRACTION: "down projection on Vulkan is neutral" was measuring a dead switch
+
+The previous entry reported IN2_DN_VK as "neutral, again" from a 4.107 vs 4.120 s A/B. That comparison was worthless and
+is withdrawn. `q2b` -- the flag that routes the down projection to the card at all -- is
+`(ty_dn == 42) && getenv("IN2_DOWN_CARD")`, so with the default environment the card down block is never entered:
+IN2_DN_VK only chooses BETWEEN card entries that neither run. Instrumented proof, not inference:
+
+    VKQ20   never printed (wubu_vk_q20_group is never called without IN2_DOWN_CARD)
+    DNBLOCK never printed ("if (q2b || nv4b)" is never entered)
+    DOWN2   ty=42 K=1152 n_out=2304 rb=324 q2b=0   <- the type says 42, the flag says no
+
+So the shipped default does the down projection on the CPU, in in2_moe_expert_one line 860 (in2_matvec_quant), which is
+exactly the `dn = 97.4%` of expert thread-time that PARTS has been reporting all along. Every earlier "down on card"
+A/B that did not set IN2_DOWN_CARD was a no-op, including the ones cited as neutral or as a regression.
+
+With the switch actually on (IN2_DOWN_CARD=1, IN2_DN_CUDA=1 so the CUDA multi entry is chosen), two reps, 30 tokens:
+
+    rep0  off 4.512 s moe / 3.285 s card   |  on 5.446 s moe
+    rep1  off 4.536 s moe / 3.265 s card   |  on 5.401 s moe
+    IDS   off ... 13 155893 68014 371 220 |  on ... 13 16 156530 267 152126   <- diverges at token 9
+
+The card down path is therefore **slower AND numerically different** today. It stays off, and the reason is not the
+kernel: 8 experts x 324 bytes/row x 2304 rows is a gather of eight separate slabs per layer, and the host still stages
+xs42 and the Q8_0 requantisation (xq) for every expert before the call. That staging pass is the thing to measure next,
+not the dot product.
+
+#### Vulkan alignment: the shaders are now part of the build
+
+The build had no shader rules at all -- 15 .comp sources and 13 .spv blobs, with `glslangValidator` named nowhere in the
+tree, so a fresh clone could not produce the Vulkan lane. `make spv` now compiles every shaders/*.comp to SPIR-V and
+`inkling_gen` takes the set as an order-only prerequisite (order-only, because a normal dependency put the blobs into $^
+and broke the link). Two sources that had never compiled were removed rather than kept: iq1s_group_np / iq2s_group_np
+fail with "Missing entry point" because the NP generator does not emit ssigns for those formats. 13 sources, 13 blobs.
+
+#### The activation on the card matches the engine exactly
+
+shaders/act.comp reproduces in2_expert_act (softcapped SwiGLU: tanh(g/4)*4 * sigmoid(g) * tanh(u/25)*25, sigmoid on the
+RAW scaled gate, not on the softcapped one -- a generic silu*up shader gets this wrong). Gated against the very array the
+down projection consumes, over 8 experts x 1152:
+
+    max|d| 9.537e-07, maxrel 4.688e-07   (hardware exp/tanh vs libm: ~4 ULP, the class the GLSL spec allows)
+    ACTTIME cold 2357 us | warm 154 us
+
+154 us warm is the submit+fence round trip, not the arithmetic, so on its own the shader is a 154 us LOSS per layer.
+It only pays as part of the one-command-buffer fusion (gate_up -> act -> down, one fence), which is why it is committed
+as a shader plus a lane entry and NOT wired into the hot path yet.

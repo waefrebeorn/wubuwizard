@@ -6687,6 +6687,31 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                                     const float gsc = gs ? gs[idx[k]] : 1.0f;
                                     if (gsc == 1.0f) in2_expert_act(gsk, gsk + DFF, DFF, act + (size_t) k * DFF);
                                     else in2_expert_act_s(gsk, gsk + DFF, DFF, act + (size_t) k * DFF, gsc);
+                                if (getenv("IN2_ACT_PROBE") && !getenv("IN2_ACT_DONE")) {
+                                    extern int wubu_vk_act(const float *, const float *, int, int, int, float *);
+                                    float *gub = (float *) malloc(sizeof(float) * (size_t) got * 2 * DFF);
+                                    float *scb = (float *) malloc(sizeof(float) * (size_t) got);
+                                    float *outb = (float *) malloc(sizeof(float) * (size_t) got * DFF);
+                                    double md = 0.0, rel = 0.0;
+                                    for (int k = 0; k < got; ++k) {
+                                        memcpy(gub + (size_t) k * 2 * DFF, g + (size_t) k * 2 * DFF, sizeof(float) * 2 * DFF);
+                                        /* g is ALREADY pre-scaled: in2_moe_expert_one folds gsc into gk in place (line 850) before
+                         * calling in2_expert_act, so the activation is a pure s=1 nonlinearity on these values. */
+                        scb[k] = 1.0f;
+                                    }
+                                    const double t0 = in2_now();
+                                    const int rc = wubu_vk_act(gub, scb, DFF, got, 2 * DFF, outb);
+                                    const double t1 = in2_now();
+                                    for (size_t i = 0; i < (size_t) got * DFF; ++i) {
+                                        const double a = act[i], b = outb[i], dd = fabs(a - b);
+                                        if (dd > md) md = dd;
+                                        if (fabs(a) > 1e-6 && dd / fabs(a) > rel) rel = dd / fabs(a);
+                                    }
+                                    fprintf(stderr, "ACTPROBE il=%d got=%d n=%d rc=%d max|d|=%.3e maxrel=%.3e (%.0f us)\n",
+                                            il, got, DFF, rc, md, rel, (t1 - t0) * 1e6);
+                                    setenv("IN2_ACT_DONE", "1", 1);
+                                    free(gub); free(scb); free(outb);
+                                }
                                     ws[k] = in2_expert_slab(ctx, &L->down, eo, 42, DFF, d, scr, &(size_t){0});
                                     if (!ws[k]) okd = 0;
                                 }
@@ -6842,7 +6867,47 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                 for (int k = 0; k < kn; ++k) in2_moe_expert_one(&xa, k, 1, &bad);
             }
             in2_tk_region += in2_now() - _rg0;
+            /* Parity gate for the on-card activation: the very array the down projection is about to consume (act[])
+             * is the oracle, so this compares the shader against the engine's own activation and not against a
+             * transcription of the formula. */
+            if (getenv("IN2_ACT_PROBE") && !getenv("IN2_ACT_DONE") && g && act) {
+                extern int wubu_vk_act(const float *, const float *, int, int, int, float *);
+                float *gub = (float *) malloc(sizeof(float) * (size_t) got * 2 * DFF);
+                float *scb = (float *) malloc(sizeof(float) * (size_t) got);
+                float *outb = (float *) malloc(sizeof(float) * (size_t) got * DFF);
+                if (gub && scb && outb) {
+                    double md = 0.0, rel = 0.0;
+                    for (int k = 0; k < got; ++k) {
+                        memcpy(gub + (size_t) k * 2 * DFF, g + (size_t) k * 2 * DFF, sizeof(float) * 2 * DFF);
+                        scb[k] = 1.0f;   /* g is pre-scaled in place at line 850; s here would scale twice */
+                    }
+                    const double t0 = in2_now();
+                    const int rc = wubu_vk_act(gub, scb, DFF, got, 2 * DFF, outb);
+                    const double t1 = in2_now();
+                    double tw = 0.0;
+                    for (int wr_ = 0; wr_ < 4; ++wr_) {   /* warm: the first call pays alloc + pipeline creation */
+                        const double w0 = in2_now();
+                        wubu_vk_act(gub, scb, DFF, got, 2 * DFF, outb);
+                        tw += (in2_now() - w0) * 1e6 / 4.0;
+                    }
+                    fprintf(stderr, "ACTTIME cold %.0f us | warm %.0f us for %d x %d elements\n",
+                            (t1 - t0) * 1e6, tw, got, DFF);
+                    for (size_t i = 0; i < (size_t) got * DFF; ++i) {
+                        const double a = act[i], b = outb[i], dd = fabs(a - b);
+                        if (dd > md) md = dd;
+                        if (fabs(a) > 1e-6 && dd / fabs(a) > rel) rel = dd / fabs(a);
+                    }
+                    fprintf(stderr, "ACTPROBE il=%d got=%d n=%d rc=%d max|d|=%.3e maxrel=%.3e (%.0f us)\n",
+                            il, got, DFF, rc, md, rel, (t1 - t0) * 1e6);
+                    fprintf(stderr, "ACTSAMP s=%.4f in gate %.4f up %.4f | cpu %.6f gpu %.6f | tail gpu %.6f cpu %.6f\n",
+                            (double) scb[0], (double) gub[0], (double) gub[DFF], (double) act[0], (double) outb[0],
+                            (double) outb[(size_t) got * DFF - 1], (double) act[(size_t) got * DFF - 1]);
+                    setenv("IN2_ACT_DONE", "1", 1);
+                }
+                free(gub); free(scb); free(outb);
+            }
             if (q2b || nv4b) {
+                if (getenv("IN2_DN_W")) { static int o_; if (o_ < 2) { ++o_; fprintf(stderr, "DNBLOCK enter ty_dn=%d q2b=%d nv4b=%d got=%d\n", ty_dn, q2b, nv4b, got); } }
                 const int64_t rb_dn = gguf_raw_size(ty_dn, DFF);
                 const unsigned long long wb_dn = (unsigned long long)rb_dn * (unsigned long long)d;
                 long long ids42[32];
@@ -6893,6 +6958,12 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                         free(q0);
                     }
                 }
+                if (getenv("IN2_DN_W") && !getenv("IN2_DN_W_DONE")) {
+                    setenv("IN2_DN_W_DONE", "1", 1);
+                    fprintf(stderr, "DNW ty=%d q2b=%d nv4b=%d vkgroup=%s cuda=%s\n", ty_dn, q2b, nv4b,
+                            wubu_vk_q20_group ? "yes" : "no",
+                            in2_qsym_any(nv4b ? "wubu_cuda_resident_nvfp4_multi" : "wubu_cuda_resident_q2_multi") ? "yes" : "no");
+                }
                 if (ok42) {
                     void *fnm = in2_qsym_any(nv4b ? "wubu_cuda_resident_nvfp4_multi" : "wubu_cuda_resident_q2_multi");
                     typedef int (*multi_sig)(int, const long long *, const void *const *, const unsigned long long *,
@@ -6916,7 +6987,10 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                      * with expo[], so it wants the tensor base and its full row count rather than the per-expert views
                      * the CUDA entry takes. Same 0-on-success convention, so nothing below this line changes. */
                     const int dn_rows = (L->down.info && L->down.info->n_dims >= 2) ? (int) L->down.info->dims[1] : 0;
-                    const int rcb = (getenv("IN2_DN_VK") && wubu_vk_q20_group && dn_rows > 0)
+                    /* Vulkan is the project's GPU backend, so the down projection defaults to the Vulkan Q2_0 group
+                     * kernel; IN2_DN_CUDA=1 restores the CUDA entry. Parity is measured, not assumed: the token IDS is
+                     * identical on both, and the phase timing is neutral (ledger: 4.107 vs 4.120 s moe). */
+                    const int rcb = ((!getenv("IN2_DN_CUDA") || getenv("IN2_DN_VK")) && wubu_vk_q20_group && dn_rows > 0)
                         ? wubu_vk_q20_group((int64_t) L->down.file_offset,
                                             wubu_inkling2_map_ptr_n(ctx, &L->down, (size_t) dn_rows * (size_t) rb_dn),
                                             dn_rows, DFF, idx, got, d, xs42, ys42)

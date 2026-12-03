@@ -886,6 +886,7 @@ int wubu_vk_q20_group(int64_t id, const void *rows, int n_rows_total, int n_in,
     if (n_out <= 0 || n_rows_total < n_out) return -3;
     if ((size_t) n_exps * (size_t) n_out > (size_t) VK_LANE_MAX_ROWS) return -4;
     if (L.iq_pending) return -5;                     /* one submission in flight, as the group lane keeps it */
+    if (getenv("IN2_DN_W")) { static int once; if (!once) { once = 1; fprintf(stderr, "VKQ20 fired: the down projection is on Vulkan\n"); } }
     const int nblk = n_in / 64;
     const unsigned long long rb = (unsigned long long) nblk * 18ull;
     if (!rows || (unsigned long long) n_rows_total * rb > (unsigned long long) VK_LANE_MAX_ROWS * rb) return -6;
@@ -1047,4 +1048,102 @@ void wubu_vk_shutdown(void) {
                 L.iq_dispatches, L.iq_dispatch_s, L.iq_dispatches ? L.iq_dispatch_s / (double) L.iq_dispatches * 1e6 : 0.0,
                 L.iq_uploads, L.iq_upload_s);
     memset(&L, 0, sizeof L);
+}
+
+
+/* ---- softcapped SwiGLU on the card ----------------------------------------------------------------------------
+ * The CPU activation (in2_expert_act_s) sits between the gate_up dispatch and the down dispatch, which is precisely
+ * why those two can never share a command buffer today: the host has to read gate_up, activate, then hand the result
+ * back. Moving the activation onto the card removes that fence rather than making it cheaper.
+ * Its own layout and pool: three storage buffers and 12 bytes of push constants, nothing in common with the expert
+ * lane, and a separate set keeps the expert lane's binding order untouched.
+ */
+static struct {
+    VkDescriptorSetLayout dsl; VkDescriptorPool pool; VkDescriptorSet ds;
+    VkPipelineLayout pl; VkPipeline pipe;
+    VkBuffer gu, sc, ac; VkDeviceMemory gum, scm, acm; float *gup, *scp, *acp;
+    VkCommandBuffer cb; VkFence fence;   /* own submission: the expert lane keeps ITS command buffer open across a visit */
+    int ready, failed;
+} A;
+
+static int act_ready(void)
+{
+    if (A.ready) return 1;
+    if (A.failed) return 0;
+    VkDescriptorSetLayoutBinding b[3];
+    for (int i = 0; i < 3; ++i) {
+        b[i].binding = (uint32_t) i; b[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        b[i].descriptorCount = 1; b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT; b[i].pImmutableSamplers = NULL;
+    }
+    VkDescriptorSetLayoutCreateInfo li = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+    li.bindingCount = 3; li.pBindings = b;
+    if (vkCreateDescriptorSetLayout(L.dev, &li, NULL, &A.dsl) != VK_SUCCESS) { A.failed = 1; return 0; }
+    VkPushConstantRange r = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 12 };
+    VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+    pli.setLayoutCount = 1; pli.pSetLayouts = &A.dsl;
+    pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &r;
+    if (vkCreatePipelineLayout(L.dev, &pli, NULL, &A.pl) != VK_SUCCESS) { A.failed = 1; return 0; }
+    VkShaderModule sh = load_spv("shaders/act.spv");
+    if (sh == VK_NULL_HANDLE) { A.failed = 1; return 0; }
+    VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+    cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; cpi.stage.module = sh; cpi.stage.pName = "main";
+    cpi.layout = A.pl;
+    const VkResult pr = vkCreateComputePipelines(L.dev, VK_NULL_HANDLE, 1, &cpi, NULL, &A.pipe);
+    vkDestroyShaderModule(L.dev, sh, NULL);
+    if (pr != VK_SUCCESS) { A.pipe = VK_NULL_HANDLE; A.failed = 1; return 0; }
+    VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 };
+    VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    dpi.maxSets = 1; dpi.poolSizeCount = 1; dpi.pPoolSizes = &ps;
+    if (vkCreateDescriptorPool(L.dev, &dpi, NULL, &A.pool) != VK_SUCCESS) { A.failed = 1; return 0; }
+    VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    ai.descriptorPool = A.pool; ai.descriptorSetCount = 1; ai.pSetLayouts = &A.dsl;
+    if (vkAllocateDescriptorSets(L.dev, &ai, &A.ds) != VK_SUCCESS) { A.failed = 1; return 0; }
+    const VkMemoryPropertyFlags hp = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    if (!buf_make((VkDeviceSize) VK_LANE_MAX_ROWS * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hp, 1, &A.gu, &A.gum, (void **) &A.gup) ||
+        !buf_make((VkDeviceSize) VK_LANE_MAX_EXPS * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hp, 1, &A.sc, &A.scm, (void **) &A.scp) ||
+        !buf_make((VkDeviceSize) VK_LANE_MAX_ROWS * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hp, 1, &A.ac, &A.acm, (void **) &A.acp)) {
+        A.failed = 1; return 0;
+    }
+    VkDescriptorBufferInfo dbi[3] = { { A.gu, 0, VK_WHOLE_SIZE }, { A.sc, 0, VK_WHOLE_SIZE }, { A.ac, 0, VK_WHOLE_SIZE } };
+    VkWriteDescriptorSet wr[3];
+    for (int i = 0; i < 3; ++i) {
+        wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; wr[i].pNext = NULL;
+        wr[i].dstSet = A.ds; wr[i].dstBinding = (uint32_t) i; wr[i].dstArrayElement = 0;
+        wr[i].descriptorCount = 1; wr[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        wr[i].pImageInfo = NULL; wr[i].pBufferInfo = &dbi[i]; wr[i].pTexelBufferView = NULL;
+    }
+    vkUpdateDescriptorSets(L.dev, 3, wr, 0, NULL);
+    VkCommandBufferAllocateInfo cbi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+    cbi.commandPool = L.pool; cbi.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbi.commandBufferCount = 1;
+    if (vkAllocateCommandBuffers(L.dev, &cbi, &A.cb) != VK_SUCCESS) { A.failed = 1; return 0; }
+    VkFenceCreateInfo fi = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    if (vkCreateFence(L.dev, &fi, NULL, &A.fence) != VK_SUCCESS) { A.failed = 1; return 0; }
+    A.ready = 1;
+    return 1;
+}
+
+int wubu_vk_act(const float *gu, const float *sc, int n, int n_exps, int stride, float *out)
+{
+    if (!wubu_vk_ready() || !act_ready()) return 0;
+    if (n <= 0 || n_exps <= 0 || n_exps > VK_LANE_MAX_EXPS || stride < 2 * n) return 0;
+    if ((size_t) n_exps * (size_t) stride > (size_t) VK_LANE_MAX_ROWS) return 0;
+    memcpy(A.gup, gu, sizeof(float) * (size_t) n_exps * (size_t) stride);
+    memcpy(A.scp, sc, sizeof(float) * (size_t) n_exps);
+    struct { uint32_t n, n_exps, stride; } pc = { (uint32_t) n, (uint32_t) n_exps, (uint32_t) stride };
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    vkBeginCommandBuffer(A.cb, &bi);
+    vkCmdBindPipeline(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, A.pipe);
+    vkCmdBindDescriptorSets(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, A.pl, 0, 1, &A.ds, 0, NULL);
+    vkCmdPushConstants(A.cb, A.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc);
+    const uint32_t tot = (uint32_t) n * (uint32_t) n_exps;
+    vkCmdDispatch(A.cb, (tot + 255u) / 256u, 1u, 1u);
+    vkEndCommandBuffer(A.cb);
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1; si.pCommandBuffers = &A.cb;
+    vkResetFences(L.dev, 1, &A.fence);
+    if (vkQueueSubmit(L.q, 1, &si, A.fence) != VK_SUCCESS) return 0;
+    if (vkWaitForFences(L.dev, 1, &A.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return 0;
+    memcpy(out, A.acp, sizeof(float) * (size_t) tot);
+    return 1;
 }

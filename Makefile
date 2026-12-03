@@ -564,6 +564,21 @@ test_decode_path: tools/test_decode_path.c $(MODEL_OBJ)
 # The decode binary the bandwidth ledger's tok/s numbers came from had no rule at all, so nothing could rebuild it and
 # `make tools/inkling_gen` fell through to the builtin rule and failed at link. Its dependency set is the Inkling-2 forward
 # plus the quantisation paths it calls; discovered by linking, not guessed (MODEL_OBJ is the 40-layer Qwen model, not this).
+# ---- Vulkan shaders -------------------------------------------------------------------------------------------
+# These were previously produced by hand: 15 sources, 13 SPIR-V blobs, and nothing in the tree named the compiler,
+# so a fresh clone could not build the Vulkan lane at all. Every .comp now has a rule and the engine depends on all
+# of them, which makes the shader set part of the build instead of part of one developer's shell history.
+GLSLANG ?= glslangValidator
+SPV_SRC := $(wildcard shaders/*.comp)
+SPV_BIN := $(patsubst shaders/%.comp,shaders/%.spv,$(SPV_SRC))
+
+shaders/%.spv: shaders/%.comp
+	$(GLSLANG) -V $< -o $@
+
+spv: $(SPV_BIN)
+.PHONY: spv
+
+inkling_gen: | $(SPV_BIN)
 inkling_gen: tools/inkling_gen.c src/wubu_iq2_panel.c src/wubu_q8_dot.c src/wubu_vk_lane.c src/dequant_iq2_xxs.c src/gguf_reader.c \
              src/quantized_dot_generic.c \
              src/quantized_matmul.c src/wubu_dims.c src/wubu_dims_gpu_stub.c \

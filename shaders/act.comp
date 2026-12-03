@@ -1,0 +1,34 @@
+#version 450
+/* Softcapped SwiGLU, element for element what in2_expert_act_s() does on the CPU (wubu_inkling2_fwd.c:4847):
+ *
+ *     g   = gate[i] * s
+ *     act = tanh(g/4)*4 * (1/(1+exp(-g))) * tanh(u/25)*25      with u = up[i] * s
+ *
+ * Two things that a generic "silu * up" shader gets wrong and this one does not: the sigmoid sees the RAW scaled
+ * gate (not the softcapped one), and BOTH the gate's linear factor and `up` are softcapped. Getting either wrong
+ * changes the gate non-linearly, which is silent in tok/s and fatal to the token sequence.
+ *
+ * This exists to delete the CPU pass that currently forces a fence between the gate_up dispatch and the down
+ * dispatch: with the activation on the card, gate_up -> act -> down can be one command buffer and one fence.
+ */
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly  buffer GU { float gu[]; };   /* per expert: gate[n] then up[n] */
+layout(set = 0, binding = 1) readonly  buffer SC { float sc[]; };   /* per expert routed scale */
+layout(set = 0, binding = 2) writeonly buffer AC { float act[]; };
+
+layout(push_constant) uniform PC { uint n; uint n_exps; uint stride; } pc;
+
+void main()
+{
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n_exps * pc.n) return;
+    const uint e = i / pc.n;
+    const uint k = i - e * pc.n;
+    const float s = sc[e];
+    const uint base = e * pc.stride;
+    const float g = gu[base + k] * s;
+    const float u = gu[base + pc.n + k] * s;
+    const float sig = 1.0 / (1.0 + exp(-g));
+    act[e * pc.n + k] = tanh(g * 0.25) * 4.0 * sig * tanh(u * 0.04) * 25.0;
+}
