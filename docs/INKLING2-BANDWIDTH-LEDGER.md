@@ -4883,3 +4883,36 @@ Order of work, by measured share of the 12.0 s prefill:
 
 The invariant to keep: `[GEMMPARITY]` must read ~1e-6 for each newly resident type before its timing is quoted, and `resid_hit` must be
 printed beside `card=` so a cache that silently misses cannot be mistaken for a fast path.
+
+#### THE BENCHMARK TO BEAT NAMED: Inkling-2 Mini at 63.6 decode / 1,349 prefill on an AMD iGPU (2026-12-03)
+
+Project Maya v1.1.91 announcement, for the *same model this engine runs*: **Inkling 2 Mini -- 63.6 tok/s decode, 1,349 tok/s prefill** on
+AMD Strix/Gorgon Halo. This engine: ~11.5 decode, ~21 prefill at 256 tokens. So the reference does **64x** our prefill throughput on an
+integrated GPU with unified memory, on this box's own model. That is the number to be measured against, not llama.cpp's 236 (which is a
+different model and a different prompt dialect), and the source is on disk at `~/opt/project-maya`.
+
+Reading it rather than guessing (`src/prefill/gemm.cu`, `src/ik2/`) gives two structural facts:
+
+1. **`#include "maya/kernels/dequant_bf16.hpp"`** -- the reference expands weights to **bf16**, not f32. Half the VRAM per resident weight
+   (so twice the working set fits an 8 GB card) and the GEMM lands on tensor cores, which f32 cuBLAS cannot use. Our residency stores f32:
+   4 bytes per weight value and CUDA cores only.
+2. **`src/prefill/gemm.cu` is cuBLAS with fail-closed error handling** (`ck()` turns a cuBLAS failure into a request error rather than a
+   process abort) and a HIP/hipBLASLt path for the Strix target. i.e. the same library we use, driven as batched GEMM over the chunk against
+   resident weights.
+
+#### BF16 residency written, SEGFAULTS at 256 tokens, gated OFF (2026-12-03)
+
+`wubu_cuda_resid_bf16()` exists and is exported: quantised bytes uploaded once, device dequant (Q6_K or IQ1_S) to f32 scratch, cast to bf16
+in VRAM, `cublasGemmEx` with `CUDA_R_16BF` operands and `CUBLAS_COMPUTE_32F` accumulation. First defect found and fixed: the slot table was
+96 entries while a 256-token prefill makes 2090 calls over more distinct tensors, so it wrote past the array -- the `exit=139` was that
+out-of-bounds write, now bounded with round-robin eviction.
+
+It still **SIGSEGVs at 256 tokens** after that fix, at 3.2 s, with no FATAL from our own checks, which points at the `cublasGemmEx`
+leading-dimension wiring (the f32 path goes through `wubu_cuda_matmul`, proven against a double reference; the bf16 one is my own
+transcription and has never been checked against anything). **It is therefore gated behind `IN2_RESID_BF16` and off by default**, and the
+live path is the f32 resident cache, re-verified green after the gate: exit=0, `card=1.853 s resid_hit=2057 resid_miss=33`, sum 11.909 s.
+
+Stated plainly: the reference's advantage is *identified* (bf16 + tensor cores) and *implemented* but **not yet proven**, and it does not get
+quoted as a speed until `[GEMMPARITY]`-style evidence exists for it -- the same rule that caught the 122x wrapper and the use-after-free.
+Next: a standalone `tools/gemm_bf16.cu` in the shape of `gemm_parity.cu` (double reference, 4x3x5, then 256x3072x2304), which will either
+clear the wiring or name the bug in one run instead of another 256-token crash.

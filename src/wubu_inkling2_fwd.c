@@ -1865,6 +1865,40 @@ static int in2_gpu_gemm_try(int ty, const void *w, int64_t rb, int n_in, int n_o
     if (!fnr) { void *m3 = in2_cuda_mod();
                 fnr = m3 ? (int (*)(const void *, const void *, long long, int, int, const float *, int, float *, int *))
                            dlsym(m3, "wubu_cuda_gemm_resid") : 0; }
+    static int (*fnb)(const void *, const void *, long long, int, int, int, const float *, int, float *, int *);
+    if (!fnb) { void *m5 = in2_cuda_mod();
+                fnb = m5 ? (int (*)(const void *, const void *, long long, int, int, int, const float *, int, float *, int *))
+                           dlsym(m5, "wubu_cuda_resid_bf16") : 0; }
+    static int (*fni)(const void *, const void *, long long, int, int, const float *, int, float *, int *);
+    if (!fni) { void *m4 = in2_cuda_mod();
+                fni = m4 ? (int (*)(const void *, const void *, long long, int, int, const float *, int, float *, int *))
+                           dlsym(m4, "wubu_cuda_gemm_resid_iq1s") : 0; }
+    if ((ty == 19 || ty == 14) && fnb && getenv("IN2_RESID_BF16") && !getenv("IN2_GPU_NORESID")) {
+        int hit = 0;
+        const double t0 = in2_now();
+        const int rrc = fnb(w, w, rb, n_in, n_out, ty, X, nt, Y, &hit);
+        const double dt = in2_now() - t0;
+        if (rrc != 0) { fprintf(stderr, "[GPU_RESID] FATAL bf16 rc=%d ty=%d nt=%d %dx%d\n", rrc, ty, nt, n_out, n_in); abort(); }
+        in2_gpu_gemm_sec += dt; in2_gpu_gemm_calls += 1;
+        if (hit) in2_resid_hits++; else in2_resid_miss++;
+        if (getenv("IN2_GPU_DEBUG")) {   /* first call only: dequantise row 0 on the host and compare one dot product */
+            static int ps;
+            if (ps++ < 1 && ty == 19) {
+                float *row = (float *) malloc(sizeof(float) * (size_t) n_in);
+                if (row) {
+                    gguf_dequantize((const uint8_t *) w, ty, n_in, row);
+                    double cd = 0.0;
+                    for (int k = 0; k < n_in; ++k) cd += (double) row[k] * (double) X[k];
+                    double d = cd - (double) Y[0];
+                    if (d < 0) d = -d;
+                    fprintf(stderr, "[IQ1SPARITY] ty=19 nt=%d out0 max|cpu-card|=%.6g (card=%.6f host=%.6f)\n", nt, d,
+                            (double) Y[0], cd);
+                    free(row);
+                }
+            }
+        }
+        return 1;
+    }
     if (ty == 14 && fnr && !getenv("IN2_GPU_NORESID")) {
         int hit = 0;
         const double r0 = in2_now();
