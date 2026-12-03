@@ -6720,3 +6720,26 @@ self-contained now, which is what it always claimed to be.
 
 Verified: both binaries build and pass (`iq2s_q8`: q8-activation dot at 6.463e-08 sum rel, f32-vs-q8 gap 8.496e-03 is the activation trade; `sd_ops`:
 Q4_0 linear worst 2.385e-07 rel). Engine rebuilt with 0 errors and `IDS: 149879 149876` unchanged -- the weak fallbacks are not reached when the engine links.
+
+#### BasinKV / OasisKV: the published fix for exactly our depth penalty (2026-12-03, user-supplied source)
+
+Our 1M reading is that reserving 1M positions costs 4.4x throughput **at 46 positions of actual depth** (2.93 tok/s against 12.78 at 8k). The
+published system for that class of defect is **BasinKV** (Zellige AI), built on **OasisKV, arXiv:2608.08097** — lookahead prefetch with a *fixed*
+working set:
+
+- GPU working set pinned to **2,048 tokens** by default; the rest of the KV history lives in host RAM or NVMe.
+- A small **on-GPU index** decides which blocks are needed next, and they are prefetched **over PCIe during the previous layer's compute**, so the
+  transfer hides behind work instead of blocking.
+- Buffer shapes stay fixed, which is what lets FlashAttention and CUDA graphs run unmodified.
+- Measured (24 GB L4, Qwen3.6-35B-A3B, 256K context): **67.1 tok/s at 256K against 69.9 at 0** — depth is essentially free — with KV+index at 84.8 MiB.
+  A100 80 GB: 141 vs 95 tok/s and 8.9 GiB less VRAM. SGLang, 16 concurrent x 64K: 581 tok/s.
+- Stated limits, worth keeping honest: when the full context *does* fit in HBM the stock path is ~20 % faster, and RULER-style exhaustive counting
+  degrades at very small windows.
+
+Why this matters here and what it changes: our cache already has the structure the technique needs — `cap[]`/`off[]` per visit, per-visit rows sized from
+`IN2_KV_POS`, and a TurboQuant tier — but the cost is present at **zero depth**, so the defect is on our side of the line: capacity is being used where
+length should be. The BasinKV result says the achievable target is "depth costs nothing", which for us means 1M reservation should not change the tok/s at
+46 positions at all. That is a measurable, bounded goal with a published reference, unlike the 1M-in-30 s figure which is 325 TFLOP/s of hardware.
+
+Not claimed: any BasinKV result is theirs, on GPU, with offload tiers we do not have. What is transferable is the shape — fixed working set, index-driven
+prefetch during compute, never size the loops by capacity.
