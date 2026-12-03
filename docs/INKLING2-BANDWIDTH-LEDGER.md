@@ -3292,3 +3292,22 @@ is that the run completes at all with a 7.25 GB arena already resident.
 
 That closes the loop on "no engine path consumes the arena": the lane consumes it now, by ident, and returns exact results
 against the tree's dequantiser for every type in the file.
+
+#### Engine wiring: the idents already match, so the fill is the only missing piece (2026-12-02)
+
+Checked before writing anything: the engine's resident calls pass `sh.file_offset` as the ident (see the ty19 site at
+`src/wubu_inkling2_fwd.c:2046..2066`), and `sh.file_offset = t->file_offset + gguf_raw_size(ty, elem_off)`. The arena fill
+uses `data_blob_offset + data_offset + expert_bytes * e`. Those are the same numbers -- `t->file_offset` is already
+`data_blob_offset + data_offset` -- so **every existing resident call will hit the pool as soon as the arena is filled**, with
+no call-site change at all.
+
+What the fill needs:
+1. one call per expert slice: ident as above, host pointer from `wubu_inkling2_map_ptr(ctx, &sh)`, bytes `gguf_raw_size(ty, K*nout)`
+   per expert -> 24 layers x 2 tensors x 128 experts = **6144 puts, 7.25 GB**, 2.7 s at the measured 2.7 GB/s;
+2. a once-guard, gated by `IN2_MOE_RESIDENT=1`;
+3. hook it next to an existing `in2_gpu_init()` site (`:2061`, `:2666`, `:3606`) -- those are reached inside the MoE expert
+   loop, so a static once-flag is required, and it must run before the first expert submit of the first token.
+
+Expected effect, from measurements already in hand rather than a projection: the per-token H2D and repack of a layer's 16 tensors
+disappears (that is the 0.3 GB/token that made `IN2_GPU_DN` lose), and the MoE cost becomes the resident 12.99 ms/token. The
+engine A/B and `tools/oracle_gate.sh` decide, not this paragraph.
