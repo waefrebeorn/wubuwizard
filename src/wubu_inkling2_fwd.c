@@ -6328,7 +6328,7 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                         const double _dt = in2_now() - _c0;
                         #pragma omp critical
                         if (_dt > _mx) _mx = _dt;
-                        if ((_n % 256) == 0) fprintf(stderr, "DNCNT calls=%ld total=%.3f s avg=%.3f ms max=%.3f ms\n",
+                        if ((_n % 32) == 0) fprintf(stderr, "DNCNT calls=%ld total=%.3f s avg=%.3f ms max=%.3f ms\n",
                                                       _n, _sum, _sum / (double)_n * 1e3, _mx * 1e3);
                     }                    if (getenv("IN2_EONAN")) {
                         int64_t abad = 0; int64_t fk = -1, fi = -1;

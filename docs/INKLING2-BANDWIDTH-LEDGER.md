@@ -5746,3 +5746,21 @@ activation and output pointers, so one call can carry every (expert, token) pair
 At got=8 and 64 tokens that is 512 entries per layer -- 2 calls per layer instead of 128, roughly **32x fewer joins** -- and it needs
 `Q2_MULTI_MAX` raised from 32 and the engine to gather the per-token pointers it already has. The kernel is untouched: it is proven
 correct at 18431/18432 rows and the byte bug is fixed.
+
+#### The joins multiply with thread count: 8 threads issue 768 down calls for 16 tokens, one thread issues almost none (2026-12-03)
+
+Measured, same 16-token forward:
+
+    OMP_NUM_THREADS=8  DNCNT calls=768  total=2.035 s
+    OMP_NUM_THREADS=4  DNCNT calls=768  total=2.021 s
+    OMP_NUM_THREADS=1  (fewer than 32 calls -- the counter never prints)
+
+768 = 16 tokens x 24 layers x 2, i.e. **two joins per layer-token at 4 and 8 threads**, and with a single thread the count collapses
+entirely. So the code comment "one join per layer, not one per expert" is true of the *call site* and false of the *execution*: the expert
+loop is `omp parallel for`, each thread holds its own `idx[]`/`got`, so what reaches the library is a per-thread selection rather than the
+layer's whole set. The batching that the API supports is defeated by the parallel structure above it.
+
+That reframes the fix precisely: raising `Q2_MULTI_MAX` and gathering expert-token pointers is necessary but not sufficient -- the gather has
+to happen **outside** the parallel region, over the layer's full selected set, or the joins reproduce at thread granularity no matter how wide
+the API is. The measurement that will prove the fix is the same one that located it: `DNCNT calls` must fall to ~2 per layer-token regardless
+of thread count, and only then does the 1.8 s gap have any chance of closing.
