@@ -1275,7 +1275,11 @@ __device__ __forceinline__ float q2q8_row_dot(const unsigned char *row, int nb_k
         const unsigned char *bp = row + (size_t)(b + blk) * (size_t)bstride;
         const float dq2 = iq2_h2f((unsigned short)(bp[0] | (bp[1] << 8)));
         const unsigned char code = bp[2 + byt];
-        const unsigned char *qb = xb + (size_t)((b >> 1) * 2 + q8sub) * (size_t)q8blk_bytes;
+        /* Was ((b >> 1) * 2 + q8sub), which advances ONE q8 block per pair of Q2_0 blocks while each Q2_0 block needs TWO
+         * (64 values = 2 x 32), so both blocks of a pair read the same activation and a row consumed only K/2 values --
+         * caught by tools/q2q8_nt_parity.c at 9210 of 9216 rows wrong before anything timed it. The Q2_0 block this lane
+         * serves is (b + blk), so its two Q8_0 sub-blocks are 2*(b + blk) + {0,1}. */
+        const unsigned char *qb = xb + (size_t)((((b + blk)) << 1) + q8sub) * (size_t)q8blk_bytes;
         const float dq8 = iq2_h2f((unsigned short)(qb[0] | (qb[1] << 8)));
         const int a = (int)(code & 3) | ((int)((code >> 2) & 3) << 8) |
                       ((int)((code >> 4) & 3) << 16) | ((int)((code >> 6) & 3) << 24);
@@ -1343,7 +1347,15 @@ extern "C" int wubu_cuda_resident_q2q8_nt(long long ident, const void *w, unsign
     q2q8_gemv_nt_kernel<<<(n_out + warps - 1) / warps, warps * 32, 0, t_stream>>>(
         (const unsigned char *)g_iq_d[slot], (const unsigned char *)q_ax, q_dy, nt, nb_k64, n_out,
         (int)stride, (int)bstride, 34, (size_t)act_token_bytes);
-    if (cudaGetLastError() != cudaSuccess) return -9;
+    {   /* A launch failure returned as a bare -9 is indistinguishable from an arithmetic bug: name it. */
+        const cudaError_t le = cudaGetLastError();
+        if (le != cudaSuccess) {
+            if (getenv("IN2_CUDA_ERR"))
+                fprintf(stderr, "[q2q8_nt] launch failed: %s (nt=%d K=%d n_out=%d blocks=%d act_token_bytes=%d)\n",
+                        cudaGetErrorString(le), nt, K, n_out, (n_out + warps - 1) / warps, act_token_bytes);
+            return -9;
+        }
+    }
     if (stage_out_buf(nt * n_out) != 0) return -10;
     if (cudaMemcpyAsync(h_yp, q_dy, (size_t)nt * (size_t)n_out * sizeof(float), cudaMemcpyDeviceToHost, t_stream) != cudaSuccess) return -10;
     if (cudaStreamSynchronize(t_stream) != cudaSuccess) return -10;

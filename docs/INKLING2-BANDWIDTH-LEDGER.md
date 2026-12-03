@@ -5894,3 +5894,38 @@ the crossover is between those two sizes, which is the regime the gather has to 
 
 Next probe, cheap and decisive: time the down call with `OMP_NUM_THREADS=1` against 8. If the per-call time collapses with one thread the cost is
 mutex contention between lanes, and the fix is per-lane streams and per-lane request buffers rather than a wider API.
+
+#### The Q2_0 x Q8_0 multi-token kernel was reading HALF the activations (2026-12-03)
+
+New gate: `tools/q2q8_nt_parity.c` -- one expert, four tokens, Q8_0 activations built to ggml's byte layout, reference computed in double
+precision **from the same quantised bytes** (comparing against the pre-quantisation floats would measure the quantiser, not the kernel).
+
+First run, after the library was rebuilt correctly:
+
+    Q2Q8PARITY seed=3 rc=0 bad=0 unwritten=0 worst_rel=3.442e+04 refmax=1.763e+06 badrows=9210 of 9216
+
+9210 of 9216 rows wrong, every value written, no non-finite output, magnitudes in the right ballpark -- the exact "calm finite garbage" class
+that a finiteness scan cannot see and that this gate was written to catch.
+
+Cause, in `q2q8_row_dot`:
+
+    const unsigned char *qb = xb + (size_t)((b >> 1) * 2 + q8sub) * (size_t)q8blk_bytes;
+
+Each Q2_0 block covers 64 values and therefore needs **two** Q8_0 sub-blocks of 32. The pair loop steps `b += 2`, and the index above advances
+only one q8 block per step, so both Q2_0 blocks of a pair read the **same** activation and a 1152-wide row consumes just 576 values. The lane
+serves Q2_0 block `b + blk`, so its sub-blocks are `2 * (b + blk) + {0,1}`:
+
+    const unsigned char *qb = xb + (size_t)(((b + blk) << 1) + q8sub) * (size_t)q8blk_bytes;
+
+After the fix, three seeds:
+
+    seed 3   worst_rel=3.356e-03  badrows=1   (refmax 1.763e+06)
+    seed 7   worst_rel=3.939e-04  badrows=0
+    seed 11  worst_rel=3.235e-04  badrows=0
+
+The single flagged row is f32 accumulation of nine terms against a double reference at a cancellation point (absolute error ~5.9e3 on 1.8e6), not
+a layout error -- every other row of every seed is within 4e-4.
+
+Two things this proves, again at the cost of an afternoon rather than a week: **a gate that compares numbers beats a gate that checks they are
+numbers**, and the kernel that was sitting in the tree unproven was genuinely wrong -- it had never been exercised at parity, only at finiteness,
+if at all.

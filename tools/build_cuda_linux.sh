@@ -38,6 +38,19 @@ mkdir -p "$(dirname "$OUT")"
 echo "[cuda] $($NVCC --version | tail -2 | head -1)"
 # A toolkit that predates the target arch does not fail here -- it fails at the first launch, or worse, silently falls back to
 # a JIT for an older virtual arch. Gate it: sm_100+ needs CUDA 12.9+, and this box has 13.5 for the 5050.
+# Resolve the toolkit BEFORE nvcc is first used. The previous order set NVCC from PATH first, so a 12.0 nvcc on PATH silently
+# won over the 13.5 root and sm_120 died at the version gate below -- which is how the default build produced a library that
+# loaded and then segfaulted (undefined cudaGetDeviceProperties_v2). Toolkit root first, explicit NVCC env honoured.
+_NVCC_ENV="${NVCC:-}"
+if [ -z "${CUDA_HOME:-}" ]; then
+    for _c in /usr/local/cuda-13.5 /usr/local/cuda-13 /usr/local/cuda; do
+        [ -x "$_c/bin/nvcc" ] && CUDA_HOME="$_c" && break
+    done
+fi
+CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
+# Line 18 defaults NVCC to the bare word "nvcc", so a non-empty NVCC does NOT mean the caller chose one. Treat that sentinel as
+# "whatever is on PATH" and prefer the resolved toolkit root, which is the only place a new enough nvcc is guaranteed to live.
+if [ -n "$_NVCC_ENV" ] && [ "$_NVCC_ENV" != "nvcc" ] && [ -x "$_NVCC_ENV" ]; then NVCC="$_NVCC_ENV"; else NVCC="$CUDA_HOME/bin/nvcc"; fi
 NVCC_MAJ=$("$NVCC" --version | sed -n 's/.*release \([0-9]*\)\.\([0-9]*\).*/\1/p' | head -1)
 NVCC_MIN=$("$NVCC" --version | sed -n 's/.*release \([0-9]*\)\.\([0-9]*\).*/\2/p' | head -1)
 if [[ -n "$NVCC_MAJ" && "${ARCHNOM:-0}" -ge 100 ]]; then
@@ -57,14 +70,6 @@ echo "[cuda] arch=$ARCH  out=$OUT"
 # returns the golden IDS and tools/q2_multi_scan reports badrows=0. The same code built by the *default* path below produced 1,649,456
 # bytes that loads and then SIGSEGVs (undefined cudaGetDeviceProperties_v2 behind an unchecked weak pointer). So: pick the toolkit
 # explicitly, never inherit whichever /usr/local/cuda happens to point at.)
-if [ -z "${CUDA_HOME:-}" ]; then
-    for _c in /usr/local/cuda-13.5 /usr/local/cuda-13 /usr/local/cuda; do
-        [ -x "$_c/bin/nvcc" ] && CUDA_HOME="$_c" && break
-    done
-fi
-CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"
-[ -x "${NVCC:-}" ] || NVCC="$CUDA_HOME/bin/nvcc"
-echo "[cuda] toolchain: nvcc=$NVCC ($("$NVCC" --version | awk '/release/{print $6}')) CUDA_HOME=$CUDA_HOME arch=$ARCH"
 "$NVCC" -shared -Xcompiler -fPIC -arch="$ARCH" -code="${ARCHCODE:-$ARCH}" -O3 -Iinclude -Isrc "${SRCS[@]}" \
     -L"$CUDA_HOME/lib64" -lcublas -lcudart -Xlinker -rpath -Xlinker "$CUDA_HOME/lib64" -o "$OUT"
 
