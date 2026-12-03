@@ -8782,3 +8782,31 @@ batched-forward measurement shows the gain, and the token-ID gate covers it eith
 Also re-measured, because the old phase tree no longer describes this binary: PHASE8 sums CPU time ACROSS THREADS
 (mlp_moe 3.565 s for a 5.9 s run), so it can never be read as wall. The honest per-token budget has to come from the
 wall-based counters (MOEW / FWDWALL), not from PHASE8.
+
+#### The decode budget, measured honestly at last -- and the two big items are not the ones the old tree said
+
+Two instrument defects had to be fixed before any of these numbers meant anything:
+
+1. `in2_ph_finish` accumulated into g_ph[] from EVERY thread (`g_ph_depth` is `__thread`), so each OMP region was
+   counted once per worker and the eight slots summed to more than the run they described. Now gated to thread 0, whose
+   scope closes at the region's implicit barrier, so its delta IS the region's wall.
+2. Phase totals are dominated by prefill and cold starts unless generation is long. At 32 tokens the same counters read
+   mlp_moe 4.836 s inside a 5.9 s run -- i.e. "the moe is 98% of everything", which is false. Over 128 tokens:
+
+     mlp_moe 53.2 ms/token (64%)   lm_head 17.7 ms/token (21%)
+     q 8.8 | kv 3.8 | attn 5.0 | gate_wo 6.0 | relsink 1.7 | conv/mix 0.9   (15%)
+     steady state 12.1 tok/s = 82 ms/token
+
+Inside the moe (IN2_PERF, thread-summed over 8 workers, so divide by the worker count): `gu=0.34 act=3.23 dn=156.46
+acc=0.12 | route=2.53 region=103.76 ms/tok`. Read as wall: **dn ~20 ms/token is the largest single CPU item in the
+model**, act and route are noise, and the gate_up CPU side is nil because the card does it.
+
+#### The whole head on the card exists and is SLOWER than the CPU -- the claim in its own comment does not reproduce
+
+`IN2_VK_HEAD=1` does take the card path: HEADCHUNK drops from 768 calls to 0, so the 201024-row head really is answered
+by one lane entry. But the head block's wall does not move (0.761 s -> 0.769 s over 32 tokens) because the card call
+itself takes **34 ms** (98.6 -> 50.2 -> 34.1 as the single 521 MB upload amortises; 521 MB at 15.3 GB/s, i.e. PCIe-class
+streaming, not the 218.6 GB/s in the comment). The CPU chunk loop does the same head in ~24 ms. The card copy is in
+DEVICE_LOCAL memory and is uploaded exactly ONCE in 16 tokens (VKUPLOAD ty=23, 521.1 MB in 32 ms), so this is not a
+re-upload: the ty23 (IQ4_XS) kernel is simply not achieving bandwidth. Until that kernel streams at VRAM speed the head
+stays on the CPU, and the comment claiming 2.384 ms is marked wrong here rather than left to mislead the next session.

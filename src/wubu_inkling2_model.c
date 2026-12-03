@@ -710,10 +710,28 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
                     else _hvk_up = 1;
                 }
                 if (_hvk_up) {
-                    if (wubu_vk_matvec((long long) ot.file_offset, _hbuf, 23, cfg->vocab_size, d, fin, logits_out))
+                    struct timespec _ts; clock_gettime(CLOCK_MONOTONIC, &_ts);
+                    const double _h0 = (double) _ts.tv_sec + (double) _ts.tv_nsec * 1e-9;
+                    const int _hr = wubu_vk_matvec((long long) ot.file_offset, _hbuf, 23, cfg->vocab_size, d, fin, logits_out);
+                    if (getenv("IN2_VK_HEAD_DBG")) {
+                        static long _hn; static double _hs;
+                        clock_gettime(CLOCK_MONOTONIC, &_ts);
+                        ++_hn; _hs += ((double) _ts.tv_sec + (double) _ts.tv_nsec * 1e-9) - _h0;
+                        if (_hn % 8 == 0) fprintf(stderr, "HEADVK matvec %.2f ms/call avg over %ld calls, rows=%d\n",
+                                                  1e3 * _hs / (double) _hn, _hn, (int) cfg->vocab_size);
+                    }
+                    if (_hr)
                         done2 = 1;
                     else _hvk_off = 1;                   /* declined once, never pay the read again */
                 }
+            }
+            if (getenv("IN2_VK_HEAD") && !done2) {
+                static int _once;
+                if (!_once) { _once = 1;
+                    fprintf(stderr, "HEADVK declined: global=%d type=%d d=%d vocab=%d matvec=%p vk_off=%d vk_up=%d\n",
+                            (int) wubu_inkling2_global_tensor(ctx, "output.weight", &oinfo),
+                            oinfo ? (int) oinfo->ggml_type : -1, d, (int) cfg->vocab_size,
+                            (void *) (size_t) wubu_vk_matvec, _hvk_off, _hvk_up); }
             }
             if (!done2) {
 #ifdef _OPENMP

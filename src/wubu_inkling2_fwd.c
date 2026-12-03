@@ -1945,7 +1945,11 @@ static void in2_ph_finish(in2_ph_scope *s)
 {
     if (g_ph_on != 1) return;
     if (s->t0 <= 0.0) { if (g_ph_depth > 0) g_ph_depth--; return; }
-    if (--g_ph_depth == 0) {
+    if (--g_ph_depth == 0 && omp_get_thread_num() == 0) {
+        /* MASTER THREAD ONLY. The scope state is __thread, so inside an OMP region every worker closed its own copy
+         * and added its own elapsed time: a phase could report 8x the wall and the eight slots could sum to more than
+         * the run. Thread 0 exits its scope at the region's implicit barrier, so its delta IS the region's wall.
+         * Every phase figure printed before this line was inflated by the worker count. */
         #pragma omp atomic
         g_ph[s->idx] += omp_get_wtime() - s->t0;
     }
