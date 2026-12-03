@@ -6887,3 +6887,32 @@ inside those two phases rather than in the arithmetic.
 Also checked and dismissed as a cost: the activation scratch in the hot dispatcher (line 3933) is a malloc per call, but it is
 ~2.4 KB at n_in=2304 with q8_0 blocks, not the 1.5 MB weight buffer -- and that weight buffer was already hoisted to a
 thread-local reusable allocation by an earlier fix.
+
+#### Phase breakdown of a decode token, and the frontier it exposes: 14.5 GB/s on a 50.7 GB/s machine (2026-12-03)
+
+`in2_fph[8]` was collected by seven FP2 markers and printed only inside the FWDSPLIT block, so the per-phase split of a decode
+token had never been read off. It is now, at prefix 8:
+
+    FULLSEQ loads=0.000  mix+gate=0.020  q=0.012  kv+conv=0.021  attn=0.028  gate+wo=0.026  mlp+moe=0.136   (sum 0.244 s)
+
+**mlp+moe is 56 % of the token** (0.136 of 0.244); attention proper is 11 %, q + kv + wo together 24 %. So the expert matvecs are
+the cost, not attention -- which contradicts the impression left by the earlier `FWDSPLIT` split (moe 33 ms vs nt 36 ms), where
+"nt" bundled the projections and norms in with attention.
+
+Now put the two measurements together:
+
+    kernel, single thread   14.7 ns/block  ->  256 weights / 14.7 ns  = 17.4 G weights/s  =  4.5 GB/s at 2.0625 bpw
+    x 8 P-cores                                                                              = 36 GB/s expected
+    decode measured         11.5 tok/s at 1.2589 GB/token                                    = 14.5 GB/s achieved
+    DRAM ceiling            memtester-class 50.7 GB/s -> 40 tok/s if bandwidth-bound
+
+**We achieve 14.5 GB/s where the kernel arithmetic and core count say 36 GB/s, and the machine can supply 50.7.** The engine is
+**latency-bound, not bandwidth-bound and not instruction-bound**: 40 % of the throughput the kernel can already deliver. This is
+also why doubling threads from 8 to 16 bought only 1.07x (10.54 -> 11.25 tok/s) and why two concurrent 8-thread streams
+aggregate to the same 11.14 -- the limiter is shared and it is not arithmetic.
+
+Latency-bound gather loops are fixed with memory-level parallelism: independent experts in flight per thread so the LUT loads of
+one expert's block overlap the arithmetic of another's. The tree's existing knobs do not do this -- `MAYA_IQ_PF_ROWS=4` prefetches
+rows within one expert and measured no change (11.26), and `MAYA_IQ2_VAR` / `MAYA_IQ2XXS_1T` were both neutral or worse. That is
+the next lever, and it is a restructure of the per-token MoE visit loop (several experts interleaved per thread), not another
+kernel tweak.
