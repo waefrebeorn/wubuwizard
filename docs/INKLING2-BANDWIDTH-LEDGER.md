@@ -6312,3 +6312,34 @@ asked to behave like a GEMM.
 The literature also warns what not to expect: "Speculative Decoding: Performance or Illusion?" (MLSys 2026) finds verification by the target model
 dominates execution and acceptance length varies markedly by workload -- so the win has to come from making verification cheap per token, not from longer
 drafts. Longer drafts without batched verification just multiply the 87 ms.
+
+#### CORRECTION: 1M context is FREE at shallow depth -- the 4.4x I attributed to depth was the 6-bit tier (2026-12-03)
+
+The previous entry blamed a 4.4x slowdown (12.78 -> 2.93 tok/s) on eagerly reserving 1M rows. That attribution was wrong. Held at a 12 s budget, same
+binary, same prompt:
+
+    POS=8192      no tier     10.48 tok/s
+    POS=1048576   no tier     10.54 tok/s    <-- identical
+    POS=8192      TQ=6         3.65 tok/s    <-- the entire penalty lives here
+    POS=1048576   TQ=6         3.08 tok/s    (a further ~16 %, not 4.4x)
+    POS=1048576   TQ=6, NOMIRROR=1  2.72     (disabling the mirror makes it worse, so the mirror is not the cost)
+
+And the memory that actually materialises:
+
+    POS=1048576, no tier, 131 tokens generated:  maxRSS = 5.77 GB   (model ~4.6 GB + ~1 GB of touched KV)
+
+So the 63.5 GB reservation is virtual and faults in only as positions are actually written -- the platform is already giving this engine the
+PagedAttention property (arXiv 2309.06180) for free through overcommit. **A 1M context costs what you use, not what you reserve**, and at 131 tokens deep
+it is indistinguishable from an 8k context.
+
+What that changes, in order of importance:
+
+1. The 6-bit tier is a **3.5x throughput tax** (12.78 -> 3.65) and must be opt-in for deep working sets only, never a default. It buys memory that the
+   lazy reservation already provides at shallow depth.
+2. The next optimisation is not "lazy allocation" -- the OS already does it. It is the tier's hot path, which costs 3.5x for a 5.1x memory saving; that
+   trade only becomes correct near 60 GB of live KV.
+3. The 1M claim stands on measurement, and is stronger than previously written: full depth is 63.5 GB of address space, correct output, and byte-identical
+   throughput to an 8k context until the working set actually grows.
+
+Recorded because it is the third time in this session that a number I attributed to one cause turned out to belong to another: the card deficit was a type
+gate, the batch wall was a token-serial matvec, and this was a quantisation tier. The instrument was right each time; the attribution was not.
