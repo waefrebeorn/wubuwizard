@@ -3403,3 +3403,29 @@ So the ordering that is now established by measurement: the lane helps only wher
 is reachable but slower than the CPU path even when correct, and raw arena slabs are incompatible with the batched stride.
 Fixing the batched entry to take a block stride would let residency and batching coexist -- that is the next real change, and it
 needs a parity gate on the batched path (ids at 16 tokens is what caught this one).
+
+#### The seam that closes it: lane_submit per expert, one join, raw slabs are fine (2026-12-02)
+
+The lane's own entry point already does exactly what decode needs, and it takes raw slabs without an opinion about stride:
+
+    int  wubu_cuda_lane_submit(int ty, long long ident, const void *w, unsigned long long wbytes,
+                              const float *, int K, float *y, int rows);
+    int  wubu_cuda_lane_join(void);
+
+`tools/gpu_res_layer` calls it once per expert and joins once per layer, and that is the exact configuration that measured
+**0.541 ms/layer mean, 24/24 parity, 12.99 ms/token** against the arena. Two consequences for the engine:
+
+1. The lane takes **float activations**, not q8_K blocks -- so for ty16/22 the engine's `quantize_row_q8_K` + block pass on the
+   expert path is not needed at all when the submit goes to the card;
+2. One `lane_join()` per layer instead of a sync per expert is the difference between the measured 0.54 ms and whatever the
+   per-expert path is actually costing.
+
+The insertion point is the existing `IN2_MOE_BATCH && got > 1` branch (`src/wubu_inkling2_fwd.c:5569`), which already gathers
+`srcs[k]` and allocates `gy`; the ident is the same expression the slab uses,
+`L->gate_up.file_offset + gguf_raw_size(ty_b, idx[k]*2*DFF*d)`. That branch's tail does the weighted combine over `gy`, so a
+submit loop can replace the single batched call without touching the combine. Gated on ids at 16 tokens, as always -- that gate
+is what caught the divergence a few minutes ago.
+
+Not written yet, deliberately: the combine tail is the hottest loop in the model and a half-edited version of it is exactly how
+the ty17 partition and the ty19 grid shipped broken. The seam is now specified down to the argument list, which is the part that
+cost the most time to establish.
