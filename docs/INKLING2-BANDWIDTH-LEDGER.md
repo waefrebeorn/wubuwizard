@@ -2829,3 +2829,29 @@ outright rather than silently returning wrong numbers.
 
 Next: wire it into the down-projection site behind a gate, and A/B against the engine's own CPU path -- that is the number
 that decides whether ty42 moves, and the only one that should be quoted.
+
+### ty42 on the card, wired and measured: correct, and slower (2026-12-02)
+
+`IN2_GPU_DN` runs a layer's Q2_0 down projections through `wubu_cuda_resident_q2_0_group` (weights resident by tensor
+offset, one submission, one sync). Reach proved by counter, not assumed: **130 `REACH lane=5` submissions** in a 3-token run.
+34 tokens, first 12 dropped, AC, performance governor:
+
+    cpu                            0.1105 s/tok   9.05 tok/s
+    IN2_MOE_BATCH=1                0.1114 s/tok   8.98 tok/s
+    IN2_MOE_BATCH=1 IN2_GPU_DN=1   0.1481 s/tok   6.75 tok/s    (-25%)
+
+Gate 15/15 in the GPU configuration. So the kernel is exact and the lane is live, and it is still a quarter slower: the
+CPU's 8-thread down projection already costs about what the card charges for 8 launches, two 2-D copies and a sync per
+layer, and the sync stalls the pipeline the CPU path overlaps for free. Recorded as a negative, and the gate stays opt-in.
+
+**A correctness bug came out of it, and it is the durable find of this stretch.** The slot cache keyed on
+`ident % Q2_SLOTS` and compared only the byte count, so any hash collision returned a DIFFERENT expert's weights with no
+error at all. In the engine that read as correct reach and wrong tokens (`IDS: ... 7570 38405 129215` against `... 220 41876
+30911`), and the oracle gate is what caught it. The slot now stores and compares the full ident. Any future residency work
+would have hit this.
+
+The honest ledger reading for the GPU thread as a whole: three kernels (q8, IQ1_S, Q2_0) are exact against independent
+oracles, the queue is 1.26x real, the pool churn was worth +11% -- and **no per-op GPU lane has ever beaten the CPU in this
+engine**, because the engine's CPU arrangement already overlaps exactly what each GPU call serialises. The remaining
+untested GPU configuration is the one llama.cpp actually ships: whole layers resident on the card, graph split at the layer
+boundary, no per-op round trip at all.

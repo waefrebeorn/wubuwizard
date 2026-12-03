@@ -18,7 +18,10 @@
 #define Q2_0_BLK 18
 #define Q2_0_NE 64
 
-typedef struct { unsigned char *d; size_t bytes; } q2slot;
+/* ident is stored and compared, not just hashed: the first version keyed on (ident % Q2_SLOTS) and checked only the byte
+ * count, so any collision returned a DIFFERENT expert's weights with no error. In the engine that showed up as correct
+ * reach (130 lane=5 submissions) and wrong tokens (IDS 7570 at position 3 against 220). */
+typedef struct { unsigned char *d; size_t bytes; long long ident; } q2slot;
 
 #define Q2_SLOTS 4096
 static q2slot g_slots[Q2_SLOTS];
@@ -81,13 +84,14 @@ static int q2_slot_get(long long ident, const void *h_w, size_t bytes)
     std::lock_guard<std::mutex> g(g_mtx);
     const int s = (int) (((unsigned long long) ident) % Q2_SLOTS);
     q2slot &sl = g_slots[s];
-    if (sl.d && sl.bytes == bytes) return s;
-    if (sl.d) { cudaFree(sl.d); sl.d = NULL; sl.bytes = 0; }
+    if (sl.d && sl.bytes == bytes && sl.ident == ident) return s;
+    if (sl.d) { cudaFree(sl.d); sl.d = NULL; sl.bytes = 0; sl.ident = 0; }
     if (cudaMalloc(&sl.d, bytes) != cudaSuccess) return -1;
     if (cudaMemcpy(sl.d, h_w, bytes, cudaMemcpyHostToDevice) != cudaSuccess) {
         cudaFree(sl.d); sl.d = NULL; sl.bytes = 0; return -1;
     }
     sl.bytes = bytes;
+    sl.ident = ident;
     return s;
 }
 
@@ -128,4 +132,42 @@ extern "C" int wubu_cuda_matvec_q2_0_dev(const void *d_W, const float *d_x, floa
     const int nb = K / Q2_0_NE, tpb = 256;
     q2_0_gemv_kernel<<<(n_rows + tpb - 1) / tpb, tpb>>>((const unsigned char *) d_W, nb, d_x, d_y, n_rows, K);
     return (cudaGetLastError() == cudaSuccess) ? 0 : -9;
+}
+
+/* Group entry: the layer's experts in one submission, one synchronisation. Per-expert calls inside an OpenMP region each
+ * pay a launch, a sync and a mutex, which is the pattern that has lost every time in this engine; a layer's experts do not
+ * need to be independent round trips. Weights are resident by ident, so after the first token this crosses only activations. */
+extern "C" int wubu_cuda_resident_q2_0_group(const long long *idents, const void *const *h_w, int n_exp,
+                                             unsigned long long wbytes_each, const float *h_act, int act_stride,
+                                             float *h_y, int K, int n_rows, int y_stride)
+{
+    if (!idents || !h_w || !h_act || !h_y || n_exp <= 0 || n_exp > 64 || K <= 0 || n_rows <= 0) return -2;
+    if ((K % Q2_0_NE) != 0) return -2;
+    const size_t need = (size_t) (K / Q2_0_NE) * Q2_0_BLK * (size_t) n_rows;
+    if (wbytes_each && wbytes_each != need) return -3;
+
+    float *d_x = NULL, *d_y = NULL;
+    if (cudaMalloc(&d_x, (size_t) n_exp * (size_t) K * sizeof(float)) != cudaSuccess) return -4;
+    if (cudaMalloc(&d_y, (size_t) n_exp * (size_t) n_rows * sizeof(float)) != cudaSuccess) { cudaFree(d_x); return -4; }
+    if (cudaMemcpy2D(d_x, (size_t) K * sizeof(float), h_act, (size_t) act_stride * sizeof(float),
+                     (size_t) K * sizeof(float), (size_t) n_exp, cudaMemcpyHostToDevice) != cudaSuccess) {
+        cudaFree(d_x); cudaFree(d_y); return -4;
+    }
+
+    const int nb = K / Q2_0_NE, tpb = 256;
+    for (int e = 0; e < n_exp; ++e) {
+        const int sl = q2_slot_get(idents[e], h_w[e], need);
+        if (sl < 0) { cudaFree(d_x); cudaFree(d_y); return -5; }
+        q2_0_gemv_kernel<<<(n_rows + tpb - 1) / tpb, tpb>>>(g_slots[sl].d, nb, d_x + (size_t) e * K,
+                                                            d_y + (size_t) e * n_rows, n_rows, K);
+        const cudaError_t le = cudaGetLastError();
+        if (le != cudaSuccess) { cudaFree(d_x); cudaFree(d_y); return -9; }
+    }
+    if (cudaDeviceSynchronize() != cudaSuccess) { cudaFree(d_x); cudaFree(d_y); return -9; }
+    if (cudaMemcpy2D(h_y, (size_t) y_stride * sizeof(float), d_y, (size_t) n_rows * sizeof(float),
+                     (size_t) n_rows * sizeof(float), (size_t) n_exp, cudaMemcpyDeviceToHost) != cudaSuccess) {
+        cudaFree(d_x); cudaFree(d_y); return -6;
+    }
+    cudaFree(d_x); cudaFree(d_y);
+    return 0;
 }

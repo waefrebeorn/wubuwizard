@@ -1126,6 +1126,7 @@ static void *in2_gpu_res_fn;
 static void *in2_gpu_res_id_fn;
 static void *in2_gpu_batch_fn;
 static void *in2_gpu_batch_res_fn;
+static void *in2_gpu_q2_0_grp;   /* wubu_cuda_resident_q2_0_group: a layer's Q2_0 down projections in one submission */
 static void *in2_gpu_iq1s_fn;   /* wubu_cuda_resident_iq1s_matvec: ty19 is 6 expert tensors holding most of the file */  /* same, but gathers device-to-device from resident slots - the H2D gather cost
                                      * 250 MB/token and measured SLOWER than per-expert calls (5804 vs 5120 ms) */   /* batched expert matvec: one launch per layer instead of one per expert */
 static int   in2_gpu_state;      /* 0 = untried, 1 = ready, -1 = not available */
@@ -1323,6 +1324,7 @@ static void in2_gpu_init(void)
      * translation unit already owns (gguf_get_iq1s_grid), and without the upload it returns zeros while reporting
      * success -- measured on the standalone probe: NaN and rc=0 before the upload, rel 1.05e-07 after. */
     in2_gpu_iq1s_fn = (void *) (size_t) GetProcAddress(h, "wubu_cuda_resident_iq1s_matvec");
+    in2_gpu_q2_0_grp = (void *) (size_t) GetProcAddress(h, "wubu_cuda_resident_q2_0_group");
     {
         typedef int (*upg_sig)(const void *);
         upg_sig upg = (upg_sig) (void *) (size_t) GetProcAddress(h, "wubu_cuda_upload_iq1s");
@@ -5570,6 +5572,52 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                                           il, got, (long long)nbad, (long long)((int64_t)got * 2 * DFF),
                                           (long long)first_bad, (long long)(first_bad / (2 * DFF)),
                                           (long long)(first_bad % (2 * DFF)));
+                    }
+                    /* ty42 down projections of the whole layer, one submission, one synchronisation. Weights are resident
+                     * by tensor offset, so after the first token the card crosses activations only. Gated because the only
+                     * number that matters is the engine A/B. */
+                    int dn_card = 0;
+                    {
+                        const int ty_dn = L->down.info ? L->down.info->ggml_type : -1;
+                        if (getenv("IN2_GPU_DN") && ty_dn == 42 && got > 1) {
+                            extern int wubu_cuda_resident_q2_0_group(const long long *, const void *const *, int,
+                                                                     unsigned long long, const float *, int, float *, int,
+                                                                     int, int) __attribute__((weak));
+                            in2_gpu_init();
+                            if (in2_gpu_state == 1 && in2_gpu_q2_0_grp) {
+                                long long ids[64];
+                                const void *ws[64];
+                                const size_t rb_d = (size_t) gguf_raw_size(42, DFF);
+                                int okd = 1;
+                                for (int k = 0; okd && k < got; ++k) {
+                                    const int64_t eo = (int64_t) idx[k] * d * DFF;
+                                    ids[k] = L->down.file_offset + ((eo == 0) ? 0 : gguf_raw_size(42, eo));
+                                    const float *gsk = gy + (size_t) k * 2 * DFF;
+                                    const float gsc = gs ? gs[idx[k]] : 1.0f;
+                                    if (gsc == 1.0f) in2_expert_act(gsk, gsk + DFF, DFF, act + (size_t) k * DFF);
+                                    else in2_expert_act_s(gsk, gsk + DFF, DFF, act + (size_t) k * DFF, gsc);
+                                    ws[k] = in2_expert_slab(ctx, &L->down, eo, 42, DFF, d, scr, &(size_t){0});
+                                    if (!ws[k]) okd = 0;
+                                }
+                                if (okd) {
+                                    const int rg = ((int (*)(const long long *, const void *const *, int, unsigned long long,
+                                                             const float *, int, float *, int, int, int)) in2_gpu_q2_0_grp)(
+                                        ids, ws, got, (unsigned long long) (rb_d * (size_t) d), act, DFF, eo, DFF, d, d);
+                                    if (rg == 0) { dn_card = 1; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=5 il=%d got=%d\n", il, got); }
+                                    else if (getenv("IN2_GPU_TRACE")) fprintf(stderr, "DOWN42 refused rc=%d il=%d\n", rg, il);
+                                }
+                            }
+                        }
+                    }
+                    if (dn_card) {
+                        free((void *) srcs); free(scr); free(gy);
+                        for (int k = 0; k < got; ++k) {
+                            const int e = idx[k];
+                            const float dsc = ds ? ds[e] : 1.0f;
+                            const float *ok = eo + (size_t) k * d;
+                            for (int i = 0; i < d; ++i) out[(size_t) t * d + i] += w[k] * ok[i] * dsc;
+                        }
+                        continue;
                     }
 #ifdef _OPENMP
                     #pragma omp parallel for num_threads(wubu_in2_threads()) schedule(dynamic) reduction(|:bad)
