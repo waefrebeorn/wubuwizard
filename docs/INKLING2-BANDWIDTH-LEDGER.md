@@ -5002,3 +5002,22 @@ Next, and it is a compute job:
 
 Rule for the ledger from here: `PHASE_BYTES` gets renamed or annotated as LOGICAL in every future quote, and no traffic claim is made
 without `perf`'s LLC-load-misses beside it.
+
+#### WHY THE CARD IS IDLE FOR 6.2 s OF EVERY PREFILL (2026-12-03)
+
+`IN2_MOE_GPU=1` on a 256-token prefill changes **nothing**: `mlp_moe=6.273 s`, no `MOEGPU` line, wall 15.08 s. The gate at
+`in2_moe_gpu_gate_up` (`:617`) returns -1 immediately because it hard-requires `if (ty != 16 ...) return -1;` -- so unless the expert
+gate/up tensors are IQ2 it never even resolves the kernel. Both switches were on (`IN2_MOE_GPU=1 IN2_GPU_GEMM=1`) and the MoE still ran
+entirely on the CPU.
+
+The card MoE machinery that *does* exist and was never measured on this model: **`wubu_cuda_resident_iq2_q8k_nt`** -- resident weights,
+Q8_K activations, batched over tokens (the `nb > 1` branch at `:648`), i.e. exactly the shape of kernel the 6.2 s block needs.
+
+So the gap is one kernel and one condition:
+1. `wubu_cuda_resident_iq1s_q8k_nt` -- the IQ1_S (ty19) counterpart, mirroring the IQ2 one rather than the f32 GEMM wrapper, since the
+   experts are quantised and a Q8_K activation dot keeps the weight in its 1.5625 bpw form.
+2. Widen `if (ty != 16)` to admit the type the experts actually are, and require the symbol at load so a missing kernel aborts instead of
+   silently falling back to CPU (the twelve-dead-switch rule).
+
+No CPU work is queued: the arithmetic on this box is AVX2+VNNI only, and the reference's own CPU lane requires AVX-512 that this i7 does
+not have. The card is the lever, and it is currently gated shut on a type check.
