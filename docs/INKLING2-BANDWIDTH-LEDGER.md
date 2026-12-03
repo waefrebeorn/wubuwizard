@@ -6393,3 +6393,35 @@ repeated, and reported even if it disagrees.
 
 Not attempted in this session: the tree is green and the remaining context is better spent on the specification than on a half-applied edit to a 7,210-line
 forward pass. The next session starts here, with `in2_rows_q8_nt` as the batch primitive and `:6208`/`:6244`/`:6309` as the call sites to invert.
+
+#### The gather/sort/scatter design for expert-major MoE, taken from the engines that ship it (2026-12-03)
+
+The refactor should not invert the token loop in place -- every reference implementation instead **sorts the work, then calls a grouped GEMM over a
+contiguous token layout**. Concretely:
+
+* **unslothai/llama.cpp PR #264**: `mm_ids_helper` builds the token-to-expert permutation with a **counting sort**, activations are gathered into a compact
+  per-expert layout with `GET_ROWS`, all experts are computed in one call, results scattered back. Its own framing: compact MMQ tiling + device expert
+  sort + GET_ROWS.
+* **ggml-org/llama.cpp PR #27861**: an `I32` `expert id -> slot` table per layer, with `ggml_get_rows` remapping `selected_experts` into slot ids for a
+  second `mul_mat_id` -- the slot table is the same idea this engine already uses for resident slabs.
+* **vLLM fused MoE**: carries `FusedMoEExpertMetadata` -- the expert-to-token mapping plus per-expert block sizes -- explicitly as kernel metadata rather
+  than as control flow.
+* **DeepGEMM**: "groups only the M-axis, while N and K stay fixed", i.e. MoE is a **grouped GEMM over contiguous token blocks**, not a loop of GEMVs.
+
+Mapped onto this engine, for one layer and `nt` tokens with `got` experts each:
+
+1. **Route** all tokens first: `ids[t][k]`, `w[t][k]` for `k < got` (router work already exists per token; it only needs its output kept instead of
+   consumed immediately).
+2. **Counting sort** over the `nt * got` selections: `counts[E]`, prefix-sum `offset[E]`, and a `slot -> (t,k)` map.
+3. **Gather** the activation rows into `Xg[nt*got][d]` at `offset[e]` -- a plain fp32 memcpy per row, no arithmetic.
+4. **One grouped call per expert** that has `cnt > 0`: `in2_rows_q8_nt(ty, slab, rb, d, n_out, Xg + offset[e]*d, cnt, Yg + offset[e]*n_out)`.
+   The slab is read **once** for all its tokens; that is the entire 3.6x.
+5. **Scatter** with the router weights: `out[t] += w[t][k] * Yg[slot]`, then the existing down-projection and combine do the same in reverse.
+
+Why this shape rather than a loop inversion: the sort makes the M dimension contiguous, so the existing batched primitive applies unchanged; the
+`slot -> (t,k)` map keeps the scatter exact; and the single-token path stays untouched as the reference oracle, which is what the parity gate compares
+against.
+
+Costs to expect, stated up front so the measurement is not a surprise: a `nt*got*d` gather plus scatter (at nt=16, got=8, d=2304 that is 128 x 2304
+floats = 1.2 MB per layer, ~118 MB per token across 96 layer-passes), which is real traffic and must be counted against the 3.6x rather than assumed
+free. The counting sort is O(nt*got) and the per-expert loop is over at most 64 experts instead of 128 selections.
