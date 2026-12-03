@@ -6771,3 +6771,44 @@ was really measuring the per-token path. With the guard fixed, an interleaved dr
 
 So bucketing loses for the third time, now with the kernel path actually reachable, and the same 24.5 %-slower conclusion stands on honest ground. Expert
 bucketing is refused; the `nt` routes stay because they are exact and they do help once a bucket exists.
+
+#### Parity attributed: four q8-activation expert routes, 21x of the drift, and the speed they were buying (2026-12-03)
+
+Two bisects with the harness forced clean, both sides built from the same script:
+
+    91592907^   pos 0 max|d|=5.674e-06  KL 7.68e-09  agreement 3/3   PASS  (matches the recorded 5.437e-06 standard)
+    91592907    pos 0 max|d|=8.190e-02  KL 6.30e-04  agreement 2/3   FAIL
+    ...then with that commit's own routes pinned off, HEAD still failed, so a second bisect over 91592907..HEAD named
+    437f29e3    experts: IQ2_XS and IQ2_S on the same owner too
+
+So the drift is a **family**, not one commit: experts were routed through kernels that quantise activations to q8_K instead of
+keeping f32. Four such families existed, each behind a default-on kill switch: `IN2_NO_IQ1S_Q8`, `IN2_NO_EXPERT_Q8`,
+`IN2_NO_IQ2_Q8`, `IN2_NO_I2K_Q8`. Turning all four off moves the gate from
+
+    max|d| 2.277e-01 -> 1.065e-02   (21x better)
+    KL     5.51e-04 -> 7.60e-06    (730x better)
+    argmax agreement 2/3 -> 3/3
+
+all eight sites are now **opt-in** (`IN2_IQ1S_Q8` etc.), so the shipping default keeps f32 expert activations.
+
+**What that costs, measured interleaved on the same binary:** 7.98 tok/s with f32 activations against 10.52 with the q8
+routes, i.e. the fast lane was buying **+31.8 %** of decode for a 21x fidelity loss and one flipped token in three. That is
+not a trade this project accepts by default, so the default is now the accurate one and the 31.8 % is a known, recorded debt.
+
+**Still open, stated exactly:** 1.065e-02 is above the 1e-4 gate, so step 8 remains RED even with all four routes off. The
+residual cannot be one of the four (they are off) and no q8-routing commit landed after 437f29e3, so it is the engine-wide
+q8_K activation arithmetic that predates them. Next lever is the one that does not trade: the integer-scale panel below, which
+the probe measures as bit-exact against float64 where the shipped per-group form carries 8.74e-06.
+
+**Panel probe (tools-level, scratch) -- arithmetic proven before integration:**
+`iq2_panel_probe` fabricates valid IQ2_XXS blocks (grid bytes only 8/25/43, sign byte obeying ksigns[s] = s | parity<<7),
+decodes 32-weight sub-blocks to int8, and compares three forms against a float64 reference *on identical int8 activations* so
+only accumulation order differs:
+
+    float-scale per-group (what we ship)   worst rel 3.30e-07 .. 8.74e-07
+    integer-scale panel (d/8 x (2l+1))     worst rel 0.00e+00   bit-exact
+    SIMD path vs scalar replay             identical on every token
+
+That reproduces llama.cpp #27402's claim (their words: the int32 version is 12-22 % more accurate than upstream vec_dot) and
+means the panel is the one change that can close the 31.8 % WITHOUT paying fidelity -- it pays the other way. Their measured
+gain for IQ2_XXS MoE on a 35B-A3B at batch 512 is 105.68 -> 273.43 tok/s (2.59x), gated per expert at >= 8 columns.

@@ -2355,7 +2355,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                             if (!w19++) fprintf(stderr, "IQ1S-GPU refused rc=%d n_out=%d n_in=%d\n", g_rc, n_out, n_in);
                         }
                     }
-                    if (getenv("IN2_NO_IQ1S_Q8") == NULL &&
+                    if (getenv("IN2_IQ1S_Q8") != NULL &&
                         in2_rows_q8(19, (const void *) msrc, rb19, (int) n_in, (int) n_out, x, y))
                         return WUBU_INKLING2_OK;
                     in2_gemv_rows(1, n_in, n_out, rb19, msrc, x, y, in2_dot_iq1s_f32, 19);
@@ -2481,7 +2481,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                      * with the rest of the expert lane fixed: ty40 0.245 -> 0.085 s per 16 tokens (2.9x), ty42 0.231 ->
                      * 0.139 s, 5.41 -> 5.82 tok/s over three interleaved pairs, and the oracle gate 15/15 with it on.
                      * Default now; IN2_NO_EXPERT_Q8 restores the f32 row dot. */
-                    if (getenv("IN2_NO_EXPERT_Q8") == NULL) {
+                    if (getenv("IN2_EXPERT_Q8") != NULL) {
                         const int nab = (int)(n_in / 32);
                         in2_q8_0_blk *actq = (in2_q8_0_blk *)mv_alloc((size_t)nab * sizeof(in2_q8_0_blk));
                         if (actq) {
@@ -2552,7 +2552,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                      * with the rest of the expert lane fixed: ty40 0.245 -> 0.085 s per 16 tokens (2.9x), ty42 0.231 ->
                      * 0.139 s, 5.41 -> 5.82 tok/s over three interleaved pairs, and the oracle gate 15/15 with it on.
                      * Default now; IN2_NO_EXPERT_Q8 restores the f32 row dot. */
-                    if (getenv("IN2_NO_EXPERT_Q8") == NULL) {
+                    if (getenv("IN2_EXPERT_Q8") != NULL) {
                         const int nab = (int)(n_in / 32);
                         in2_q8_0_blk *actq = (in2_q8_0_blk *)mv_alloc((size_t)nab * sizeof(in2_q8_0_blk));
                         if (actq) {
@@ -2677,7 +2677,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                             return WUBU_INKLING2_OK;
                         }
                     }
-                    if (getenv("IN2_NO_IQ2_Q8") == NULL &&
+                    if (getenv("IN2_IQ2_Q8") != NULL &&
                         in2_rows_q8(22, (const void *) src, rb22, (int) n_in, (int) n_out, x, y))
                         return WUBU_INKLING2_OK;
                     in2_gemv_rows(1, n_in, n_out, rb22, src, x, y, in2_dot_iq2s_f32, 22);
@@ -2727,7 +2727,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                             }
                         }
                     }
-                    if (getenv("IN2_NO_I2K_Q8") == NULL &&
+                    if (getenv("IN2_I2K_Q8") != NULL &&
                         in2_rows_q8(16, (const void *) src, rb16, (int) n_in, (int) n_out, x, y))
                         return WUBU_INKLING2_OK;
                     in2_gemv_rows(1, n_in, n_out, rb16, src, x, y, in2_dot_iq2_xxs_f32, 16);
@@ -3080,7 +3080,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
      * bytes -- the per-row call and its repeated index setup is the difference. The branch below keeps the row lane
      * as the fallback, and IN2_NO_IQ2_Q8 leaves this function exactly as it was. Exact f32 (IN2_EXACT_TY=17) costs
      * 24x: 6.282 s of ty17 per 16 tokens against 0.507 s, and 1.88 tok/s against 4.76. */
-    if ((ty_mv == 17 || ty_mv == 22) && (n_in % 256) == 0 && n_out > 0 && getenv("IN2_NO_IQ2_Q8") == NULL) {
+    if ((ty_mv == 17 || ty_mv == 22) && (n_in % 256) == 0 && n_out > 0 && getenv("IN2_IQ2_Q8") != NULL) {
         const int tq = (int) ty_mv;
         const int64_t rbq = gguf_raw_size(tq, n_in);
         const int64_t boq = (elem_off == 0) ? 0 : gguf_raw_size(tq, elem_off);
@@ -5397,7 +5397,7 @@ static int in2_matvec_quant_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, i
                      * nt kernel dot_nt_iq2_xxs_1 hoists the grid decode outside its token loop, and the probe
                      * (tools/iq2nt_probe) measures 2.35-2.39x at exact parity for that shape -- so batching only
                      * helps types with a decode to amortise, which is why the q8_0 probe said it did not. */
-                    if (getenv("IN2_NO_IQ1S_Q8") == NULL &&
+                    if (getenv("IN2_IQ1S_Q8") != NULL &&
                         (nt == 1 ? in2_rows_q8(19, (const void *) msrc, rb19, (int) n_in, (int) n_out, X, Y)
                                  : in2_rows_q8_nt(19, (const void *) msrc, rb19, (int) n_in, (int) n_out, X, nt, Y)))
                         return WUBU_INKLING2_OK;
@@ -5445,7 +5445,7 @@ static int in2_matvec_quant_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, i
                      * trade as IN2_IQ1S_Q8: q8_K activation instead of exact f32, judged by the oracle. */
                     /* The nt == 1 here made my own ternary dead code: the guard required nt == 1 and then tested nt == 1,
                      * so ty16 (the main expert type) never reached the nt kernel even with bucketing enabled. */
-                    if (getenv("IN2_NO_I2K_Q8") == NULL &&
+                    if (getenv("IN2_I2K_Q8") != NULL &&
                         (nt == 1 ? in2_rows_q8(16, (const void *) src, rb2, (int) n_in, (int) n_out, X, Y)
                                  : in2_rows_q8_nt(16, (const void *) src, rb2, (int) n_in, (int) n_out, X, nt, Y)))
                         return WUBU_INKLING2_OK;
