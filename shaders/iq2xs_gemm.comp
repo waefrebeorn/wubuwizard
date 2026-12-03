@@ -216,28 +216,23 @@ float grp(uvec2 qw, float d, uint ls_lo, uint ls_hi, uint gidx) {
 
 float one_block(uint wb, uint b) {
     const uint p4b = wb * 4u;
-    const uvec4 q0 = p4[p4b + 0u], q1 = p4[p4b + 1u], q2 = p4[p4b + 2u], q3 = p4[p4b + 3u];
     const float d = wd[wb * 3u];
-    /* scales is EIGHT bytes; the first version packed four of them into one float and groups 4..7 read zeros. */
+    /* scales is EIGHT bytes: two words, the second carrying groups 4..7. */
     const uint sc_lo = floatBitsToUint(wd[wb * 3u + 1u]);
     const uint sc_hi = floatBitsToUint(wd[wb * 3u + 2u]);
     const uint g = b * 8u;
-    float t = 0.0;
-    for (uint ib = 0u; ib < 8u; ++ib) {
-        const uint sc = (ib < 4u) ? sc_lo : sc_hi;
-        const uint sh = 4u * (ib & 3u);
-        const uint ls_lo = (sc >> sh) & 0xFu;
-        const uint ls_hi = (sc >> (sh + 4u)) & 0xFu;
-        if (ib == 0u) t += grp(uvec2(q0.x, q0.y), d, ls_lo, ls_hi, g + 0u);
-        else if (ib == 1u) t += grp(uvec2(q0.z, q0.w), d, ls_lo, ls_hi, g + 1u);
-        else if (ib == 2u) t += grp(uvec2(q1.x, q1.y), d, ls_lo, ls_hi, g + 2u);
-        else if (ib == 3u) t += grp(uvec2(q1.z, q1.w), d, ls_lo, ls_hi, g + 3u);
-        else if (ib == 4u) t += grp(uvec2(q2.x, q2.y), d, ls_lo, ls_hi, g + 4u);
-        else if (ib == 5u) t += grp(uvec2(q2.z, q2.w), d, ls_lo, ls_hi, g + 5u);
-        else if (ib == 6u) t += grp(uvec2(q3.x, q3.y), d, ls_lo, ls_hi, g + 6u);
-        else t += grp(uvec2(q3.z, q3.w), d, ls_lo, ls_hi, g + 7u);
-    }
-    return t;
+    /* Every grp() reads its two words STRAIGHT FROM THE BUFFER. Holding four local uvec4 and passing uvec2(q0.x, q0.y)
+     * out of them returned -0.070325 where the same eight terms written individually returned -0.265690 for the same
+     * block; with no locals it agrees to 1.5e-07. Whatever the compiler does with four live uvec4 feeding eight two-word
+     * views, it is not what the source says, and the buffer read is cheap and unambiguous. */
+    return grp(uvec2(p4[p4b].x, p4[p4b].y), d, sc_lo & 0xFu, (sc_lo >> 4u) & 0xFu, g + 0u)
+         + grp(uvec2(p4[p4b].z, p4[p4b].w), d, (sc_lo >> 8u) & 0xFu, (sc_lo >> 12u) & 0xFu, g + 1u)
+         + grp(uvec2(p4[p4b + 1u].x, p4[p4b + 1u].y), d, (sc_lo >> 16u) & 0xFu, (sc_lo >> 20u) & 0xFu, g + 2u)
+         + grp(uvec2(p4[p4b + 1u].z, p4[p4b + 1u].w), d, (sc_lo >> 24u) & 0xFu, (sc_lo >> 28u) & 0xFu, g + 3u)
+         + grp(uvec2(p4[p4b + 2u].x, p4[p4b + 2u].y), d, sc_hi & 0xFu, (sc_hi >> 4u) & 0xFu, g + 4u)
+         + grp(uvec2(p4[p4b + 2u].z, p4[p4b + 2u].w), d, (sc_hi >> 8u) & 0xFu, (sc_hi >> 12u) & 0xFu, g + 5u)
+         + grp(uvec2(p4[p4b + 3u].x, p4[p4b + 3u].y), d, (sc_hi >> 16u) & 0xFu, (sc_hi >> 20u) & 0xFu, g + 6u)
+         + grp(uvec2(p4[p4b + 3u].z, p4[p4b + 3u].w), d, (sc_hi >> 24u) & 0xFu, (sc_hi >> 28u) & 0xFu, g + 7u);
 }
 
 shared float part[SPLIT * ROWS_PER_WG];

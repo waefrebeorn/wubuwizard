@@ -7293,3 +7293,24 @@ from the block itself.
 **Therefore:** IQ2_XXS (25 % of the expert elements per token) is verified at 1.146e-07 and can be wired; IQ2_XS (the next
 25 %) must not be, and neither must IQ2_S or IQ1_S. Recording a negative result with its evidence is the point: the
 lane's whole claim to usefulness rests on numbers that were each reproduced a second way, and this one was not.
+
+#### IQ2_XS is verified after all: it was the local `uvec4`s (2026-12-03)
+
+The entry above recorded IQ2_XS as unverified. It is verified now, and the cause is worth keeping because it cost more
+than the kernel did.
+
+`one_block()` held four local `uvec4` (`q0..q3`) and passed `uvec2(q0.x, q0.y)` out of them into eight `grp()` calls.
+That returned **-0.070325** for a block whose eight terms, written out individually against the same buffer, summed to
+**-0.265690** -- the reference value. Holding the four vectors as function locals and viewing them two words at a time is
+where the two paths diverged; reading each `uvec2` straight from the buffer instead agrees to **1.5e-07**. No
+table, index, scale or reference was ever wrong: the tables are byte-identical to `iq2xs_grid.inc`, group 0's integer dot
+was 11085 in both, and groups 0-3 and 4-7 each matched the reference on their own.
+
+**Both formats verify against float64 now**, the tree's own decoders as reference:
+
+    IQ2_XXS  K=2304  N=65536  9.651e-08   46.89 GB/s      N=262144  66.62 GB/s
+    IQ2_XS   K=2304  N=65536  1.088e-07   48.88 GB/s      N=262144  66.90 GB/s
+
+Both sit on the same ~66 GB/s plateau, against a no-decode floor of 160.96 GB/s: the 2.4x is the codebook decode, and it
+is what the next kernel change has to attack. Between them these two formats are ~50 % of the expert elements a token
+touches; IQ2_S (1.09 GB) and IQ1_S (0.80 GB) are the rest, and they need their own decoders before the MoE can move.
