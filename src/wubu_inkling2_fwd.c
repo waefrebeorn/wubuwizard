@@ -6125,8 +6125,21 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
              * until wubu_cuda_resident_nvfp4_multi (proven at rel 7.6e-08 against dequantize_row_nvfp4). Same per-expert shape as
              * the Q2_0 path -- only the symbol and the block size differ, both taken from ty_dn. */
             const int nv4b = (ty_dn == 40) && getenv("IN2_DOWN_CARD");
+            const double _g0 = in2_now();
             const int grp_ok = in2_moe_gpu_group(ctx, &L->gate_up, idx, got, x + (size_t) t * d, g, d, 2 * DFF,
                                                  L->gate_up.info ? L->gate_up.info->ggml_type : -1);
+            if (getenv("IN2_GPCNT")) {
+                static double _gs = 0.0; static long _gn = 0; static double _gx = 0.0;
+                #pragma omp atomic
+                _gs += in2_now() - _g0;
+                #pragma omp atomic
+                ++_gn;
+                const double _gd = in2_now() - _g0;
+                #pragma omp critical
+                if (_gd > _gx) _gx = _gd;
+                if ((_gn % 64) == 0) fprintf(stderr, "GPCNT calls=%ld total=%.3f s avg=%.3f ms max=%.3f ms\n",
+                                             _gn, _gs, _gs / (double)_gn * 1e3, _gx * 1e3);
+            }
 #ifdef _OPENMP
             #pragma omp parallel for num_threads(wubu_in2_threads()) schedule(dynamic) reduction(|:bad)
 #endif

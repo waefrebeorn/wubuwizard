@@ -5871,3 +5871,26 @@ would be measuring the wrong layer.
 
 Where it *does* matter is a regime with enough work per join to hide the latency -- larger batches, or after the gather lands. Until then the
 honest statement is: native SASS builds and runs on sm_120 (proven), and buys nothing for this workload yet.
+
+#### The down call is 8x more expensive than the group call for the same work, and residency is not the reason (2026-12-03)
+
+Both calls run once per layer-visit, both carry 8 experts, both compute 2304x1152, and they cost wildly different amounts:
+
+    GPCNT  (gate/up, IN2_MOE_GROUP=1)  768 calls, total 1.617 s, first call 1526.9 ms -> steady **0.13 ms per call**
+    DNCNT  (down,    IN2_DOWN_CARD=1)  768 calls, total 2.035 s, first call 1520.4 ms -> steady **0.68 ms per call**
+
+Same shape, same expert count, same maths: a **5x gap** that has nothing to do with the kernel and everything to do with the path around it.
+
+And it is not re-uploading. `IN2_IQ_STATS` on an 8-token run:
+
+    IQSTAT slots=360 uploads=360 hits=1752
+
+Slots equal uploads -- each slab is uploaded exactly once and then hit 1752 times. The residency design is doing its job; the copy is not in the
+steady state. `DQ` reports the same picture from the other side: 157.3 MB produced, only 6.0 MB copied.
+
+So the remaining ~0.55 ms per call sits in the request path: array construction, the lane mutex, and the stream join itself. With `IN2_MOE_GROUP`
+the prefill is *slower* than the CPU lane (0.26 vs 0.28 tok/s at 64 tokens) even though each call is cheap, and at 256 tokens the card wins --
+the crossover is between those two sizes, which is the regime the gather has to be tuned for rather than guessed at.
+
+Next probe, cheap and decisive: time the down call with `OMP_NUM_THREADS=1` against 8. If the per-call time collapses with one thread the cost is
+mutex contention between lanes, and the fix is per-lane streams and per-lane request buffers rather than a wider API.
