@@ -2352,6 +2352,10 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                 wubu_in2_tensor_t sh = *t;
                 sh.file_offset = t->file_offset + bo42;
                 const unsigned char *msrc = wubu_inkling2_map_ptr(ctx, &sh);
+                if (msrc && getenv("IN2_EONAN")) { static int _n42 = 0; if (_n42++ < 6)
+                    fprintf(stderr, "CPU42 %s base=%lld elem_off=%lld off=%lld bytes=%02x%02x%02x%02x %02x%02x%02x%02x\n",
+                            t->info->name ? t->info->name : "?", (long long)t->file_offset, (long long)elem_off, (long long)sh.file_offset,
+                            msrc[0], msrc[1], msrc[2], msrc[3], msrc[4], msrc[5], msrc[6], msrc[7]); }
                 if (msrc) {
                     in2_dn42_map++;
                 } else {
@@ -6113,11 +6117,11 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
              * PARTS share dn 42.3 % -> 20.6 %, expert thread-time 9.190 s -> 3.327 s. But IDS diverges at token 31 against the CPU
              * lane, so the answer is wrong -- consistent with the note above about a NaN entering at the consumer. Speed without
              * parity is not a result, so it stays behind a flag until the divergence is explained. */
-            const int q2b = (ty_dn == 42) && getenv("IN2_DOWN_CARD");
+            const int q2b = (ty_dn == 42) && !getenv("IN2_DOWN_NO_CARD");   /* default ON: the -1 offset is fixed */
             /* NVFP4 (type 40) down layers: 36 B per 64 values, twice the bytes of the Q2_0 layers, and they had no card path at all
              * until wubu_cuda_resident_nvfp4_multi (proven at rel 7.6e-08 against dequantize_row_nvfp4). Same per-expert shape as
              * the Q2_0 path -- only the symbol and the block size differ, both taken from ty_dn. */
-            const int nv4b = (ty_dn == 40) && getenv("IN2_DOWN_CARD");
+            const int nv4b = (ty_dn == 40) && !getenv("IN2_DOWN_NO_CARD");
             const int grp_ok = in2_moe_gpu_group(ctx, &L->gate_up, idx, got, x + (size_t) t * d, g, d, 2 * DFF,
                                                  L->gate_up.info ? L->gate_up.info->ggml_type : -1);
 #ifdef _OPENMP
@@ -6257,7 +6261,15 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                 for (int k = 0; k < got && ok42; ++k) {
                     const int e = idx[k];
                     wubu_in2_tensor_t sh = L->down;
-                    sh.file_offset = L->down.file_offset + gguf_raw_size(ty_dn, (int64_t)e * d * DFF);
+                    /* gguf_raw_size(ty, 0) returns -1, so an expert at element offset 0 must add 0 rather than the
+                     * result of the call. Without this guard expert 0 is addressed at base-1: one byte early, which
+                     * shifts every 18-byte Q2_0 block by one byte and turns the f16 scale fields into random bits.
+                     * 2.46% of those random fields have an all-ones exponent (1/32 from five exponent bits), the
+                     * device propagates them through __half2float as NaN while the host f16_to_f32 maps exponent 31
+                     * to 0 -- so the card read NaN and the CPU read a calm, finite, wrong-by-one-byte number. The
+                     * exact same guard already exists in the ty19 branch above; this path was written without it. */
+                    const int64_t eoff_dn = (int64_t)e * d * DFF;
+                    sh.file_offset = L->down.file_offset + (eoff_dn == 0 ? 0 : gguf_raw_size(ty_dn, eoff_dn));
                     const unsigned char *sp = wubu_inkling2_map_ptr_n(ctx, &sh, (size_t)wb_dn);
                     if (!sp) { ok42 = 0; break; }   /* unmapped slab: the CPU path is the fallback, never a guess */
                     ids42[k] = (long long)sh.file_offset;
@@ -6369,8 +6381,8 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                                                 const unsigned char *sl2 = (const unsigned char *)ws42[kk];
                                                 const unsigned bh = (unsigned)(sl2[0] | (sl2[1] << 8));
                                                 const float d0 = in2_f16_to_f32((uint16_t)bh);
-                                                fprintf(stderr, "EONANHEAD k=%d off=%lld d=0x%04x(%.6g) bytes=%02x%02x%02x%02x %02x%02x%02x%02x\n",
-                                                        kk, (long long)ids42[kk], bh, d0, sl2[0], sl2[1], sl2[2], sl2[3],
+                                                fprintf(stderr, "EONANHEAD il=%d k=%d base=%lld off=%lld d=0x%04x(%.6g) bytes=%02x%02x%02x%02x %02x%02x%02x%02x\n",
+                                                        il, kk, (long long)L->down.file_offset, (long long)ids42[kk], bh, d0, sl2[0], sl2[1], sl2[2], sl2[3],
                                                         sl2[4], sl2[5], sl2[6], sl2[7]);
                                             }
                                             fprintf(stderr, "EONANSCALE slab_d_naninf=%d d_zero=%d of %d blocks\n",

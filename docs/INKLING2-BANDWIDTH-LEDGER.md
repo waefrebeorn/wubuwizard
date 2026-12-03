@@ -5656,3 +5656,47 @@ So the defect is the pointer the card path builds: `sh.file_offset = L->down.fil
 `wubu_inkling2_map_ptr_n`. It is self-consistent (the arithmetic is exact: 324 * 2304 = 746496) and entirely wrong, which is why every
 self-consistency probe passed for six days: **the offset is internally consistent and externally incorrect.** The next measurement is
 the CPU's own pointer for the same expert, compared byte for byte with `ws42[k]`; the delta is the bug.
+
+#### THE OFFSET ERROR: gguf_raw_size(ty, 0) returns -1, so expert 0 was read one byte early (2026-12-03)
+
+The bug, stated exactly:
+
+    sh.file_offset = L->down.file_offset + gguf_raw_size(ty_dn, e * d * DFF);
+
+`gguf_raw_size(ty, 0)` returns **-1**, not 0. So for expert index `e == 0` the slab was addressed at `base - 1`. The type-19 branch
+twenty lines above has the guard `(elem_off == 0) ? 0 : gguf_raw_size(...)`; the down path was written without it.
+
+One byte is enough. Every 18-byte Q2_0 block shifts by one, so the f16 scale field of each block becomes the last code byte of the
+previous block plus the real scale's low byte -- effectively random bits. **2.46 % of random 16-bit fields have an all-ones exponent**
+(1/32, five exponent bits), which is the number `EONANSCALE` measured: 1022 of 41472 blocks, uniform across every block index.
+
+Then two behaviours of two converters turn that into the symptom:
+
+* the device does `__half2float`, so an all-ones exponent propagates as **NaN**;
+* the host `f16_to_f32` maps exponent 31 to **0**, so the CPU produced a calm finite number from the same wrong bytes.
+
+That is why `card=nan` and `cpu=-1711.97` came from the same expert, same activation, same nominal slab: they were reading **one byte
+apart**. Proof, side by side:
+
+    CPU42 blk.1.ffn_down_exps.weight base=786046656 elem_off=0 off=786046656 bytes=fd5d2165 c4a9938d
+    EONANHEAD il=1 k=0 base=786046656 off=786046655 d=0xfd38(-nan) bytes=38fd5d21 65c4a993
+
+The card's first bytes are the CPU's shifted by exactly one position.
+
+**Fix** (one guard, and the same one already present for ty19):
+
+    const int64_t eoff_dn = (int64_t)e * d * DFF;
+    sh.file_offset = L->down.file_offset + (eoff_dn == 0 ? 0 : gguf_raw_size(ty_dn, eoff_dn));
+
+Result, with the card down path now the default (`IN2_DOWN_NO_CARD` opts out):
+
+    IDS: 149879 149879 149879 149879 149879     <- identical to the CPU lane; the trailing 0 is gone
+    EONAN:   0 non-finite
+    NANSCAN: 0 non-finite
+
+**What this cost, and why every probe missed it:** the expression was internally consistent and externally wrong. `rb`, `want`, the
+stride, the sentinel, the kernel parity, the buffer size -- all derived from the same base, so all agreed with each other while
+disagreeing with the file. Six days were spent on the kernel, the comparator, the quantisation and the slot table; the kernel had been
+correct the whole time. The lesson is the one this file keeps relearning in a new costume: **when a device path disagrees with the host
+on identical inputs, check that the inputs are identical before checking the arithmetic.** The cheapest test that separates them is
+printing the first bytes each path reads. It would have taken one afternoon.
