@@ -6503,3 +6503,29 @@ it is evidence that this probe does not test the claim.
 Fix to the instrument before the next attempt: rotate a set of distinct slabs sized well past L3 (e.g. 16 slabs x 64 MB), so each rep streams from DRAM, and
 report GB/s against DRAM bandwidth as the sanity check -- a number above 50.7 GB/s means the working set is still cached and the measurement is void. That is
 the same class of error as the dead switches and the instant 60-second run: an instrument that cannot fail cannot inform.
+
+#### Token-batched GEMV FAILS in this engine: 0.67-0.75x on a DRAM-resident working set (2026-12-03)
+
+With the probe rebuilt so it can actually fail -- 16 distinct slabs, 90.2 MB working set, past L3, with a DRAM-ceiling check that marks any row above ~55 GB/s
+as void -- the block-outer q8_0 kernel (weight block decoded once by `q8_0_vec_dot_nrc`, int8 SIMD dot against all `nt` rows) measured:
+
+    nt=4     grouped 1.497 ms (15.1 GB/s)   per-row 1.118 ms   0.75x   parity exact
+    nt=16    grouped 4.755 ms (19.0 GB/s)   per-row 3.185 ms   0.67x   parity exact
+
+and the generic path through `wubu_iq_rows`:
+
+    nt=4     grouped 0.857 ms (26.3 GB/s)   per-row 1.140 ms   1.33x
+    nt=16    grouped 2.827 ms (31.9 GB/s)   per-row 3.214 ms   1.14x
+
+Both are **below DRAM bandwidth**, so neither is weight-stream bound: the inner compute dominates at these sizes. That falsifies the premise three steps of work
+were built on. Token batching amortises the *weight read*, and the weight read is not what limits this kernel -- 5.3 MB at 50.7 GB/s is 105 us, while the
+measured per-row call is 199 us (nt=1: 3.185/16). So roughly half the per-token cost is compute and quantise, not streaming, and batching cannot touch it.
+
+**Consequence for 200 tok/s: the token-batched expert path is not the route.** It was the route the arithmetic pointed at (15.6 tokens per weight stream), and
+the instrument now says the arithmetic was right about bytes and wrong about *which* bytes matter. The remaining honest routes are the ones that reduce work
+rather than re-order it: fewer experts per token (already 8 of 64), a cheaper activation quantisation in the hot loop, or expert weight reuse across tokens
+inside a layer regardless of batching.
+
+What survives from this thread and is worth keeping: `q8_0_vec_dot_nrc` (correct, exact parity, honours the `nrc` the old signature discarded -- a real defect
+fixed), the probe with its L3/DRAM guard, and the knowledge that `wubu_iq_rows`'s batch entry calls the per-row entry. What does not survive as a claim is
+that batching the token dimension buys 3.6x here. It buys 1.14-1.33x through the generic path and nothing through a hand-written block-outer kernel.

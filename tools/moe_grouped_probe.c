@@ -53,6 +53,8 @@ int main(int argc, char **argv)
     const int n_in  = argc > 2 ? atoi(argv[2]) : 2304;
     const int nt    = argc > 3 ? atoi(argv[3]) : 16;
     const int reps  = argc > 4 ? atoi(argv[4]) : 20;
+    const int nslab = argc > 5 ? atoi(argv[5]) : 16;   /* distinct slabs per rep: the working set must exceed L3
+                                                       * or the probe measures cache hits, not weight streams */
 
     if ((n_in % 256) != 0) { fprintf(stderr, "n_in must be a multiple of 256\n"); return 2; }
     if (nt < 1 || nt > 1024) { fprintf(stderr, "nt out of range\n"); return 2; }
@@ -60,7 +62,7 @@ int main(int argc, char **argv)
     const int nb = n_in / 32;                 /* q8_0 blocks per row */
     const int64_t rb = (int64_t) nb * 34;     /* bytes per row        */
     const int64_t wb = rb * n_out;
-    unsigned char *w = (unsigned char *) malloc((size_t) wb);
+    unsigned char *w = (unsigned char *) malloc((size_t) wb * (size_t) nslab);
     float *X = (float *) malloc(sizeof(float) * (size_t) nt * (size_t) n_in);
     float *Yg = (float *) malloc(sizeof(float) * (size_t) nt * (size_t) n_out);
     float *Ys = (float *) malloc(sizeof(float) * (size_t) nt * (size_t) n_out);
@@ -69,8 +71,9 @@ int main(int argc, char **argv)
     /* Deterministic, finite, and non-trivial: a slab of all zeros would make every timing a
      * measurement of nothing. */
     uint32_t s = 12345u;
+    for (int sl = 0; sl < nslab; ++sl)
     for (int r = 0; r < n_out; ++r) {
-        unsigned char *row = w + (int64_t) r * rb;
+        unsigned char *row = w + (int64_t) sl * wb + (int64_t) r * rb;
         for (int b = 0; b < nb; ++b) {
             float amax = 0.0f;
             int8_t q[32];
@@ -90,7 +93,7 @@ int main(int argc, char **argv)
     const double t0 = now_s();
     int okg = 1;
     for (int it = 0; it < reps; ++it)
-        okg &= in2_rows_q8_nt_pub(8, w, rb, n_in, n_out, X, nt, Yg);
+        okg &= in2_rows_q8_nt_pub(8, w + (int64_t) (it % nslab) * wb, rb, n_in, n_out, X, nt, Yg);
     const double tg = (now_s() - t0) / (double) reps;
 
     /* Per-row: the shape the engine's MoE path uses today. */
@@ -98,7 +101,7 @@ int main(int argc, char **argv)
     int oks = 1;
     for (int it = 0; it < reps; ++it)
         for (int t = 0; t < nt; ++t)
-            oks &= in2_rows_q8_nt_pub(8, w, rb, n_in, n_out, X + (size_t) t * (size_t) n_in, 1,
+            oks &= in2_rows_q8_nt_pub(8, w + (int64_t) (it % nslab) * wb, rb, n_in, n_out, X + (size_t) t * (size_t) n_in, 1,
                                       Ys + (size_t) t * (size_t) n_out);
     const double ts = (now_s() - t1) / (double) reps;
 
@@ -110,12 +113,17 @@ int main(int argc, char **argv)
         if (dd > mx) mx = dd;
         if (fabs((double) Ys[i]) > sc) sc = fabs((double) Ys[i]);
     }
-    const double gb = (double) nt * (double) wb / 1e9;
-    printf("PROBE n_out=%d n_in=%d nt=%d reps=%d\n", n_out, n_in, nt, reps);
+    const double gb = (double) nt * (double) wb / 1e9;                 /* bytes of weight traffic per pass */
+    const double ws = (double) wb * (double) nslab / 1e6;
+    printf("PROBE n_out=%d n_in=%d nt=%d reps=%d slabs=%d working_set=%.1f MB (L3 must be exceeded)\n",
+           n_out, n_in, nt, reps, nslab, ws);
     printf("PARITY max|d|=%.3e rel=%.3e refmax=%.3e\n", mx, sc > 0 ? mx / sc : 0.0, sc);
     printf("TIME   grouped %.3f ms (%.2f GB/s)  per-row %.3f ms (%.2f GB/s)  speedup %.2fx\n",
            tg * 1e3, tg > 0 ? gb / tg : 0.0, ts * 1e3, ts > 0 ? (double) nt * gb / ts : 0.0,
            tg > 0 ? ts / tg : 0.0);
+    /* Sanity: if either path exceeds DRAM bandwidth the working set is still cached and the row is void. */
+    printf("CHECK  %.1f GB/s DRAM ceiling; grouped %.1f GB/s %s\n", 50.7, tg > 0 ? gb / tg : 0.0,
+           (tg > 0 && gb / tg > 55.0) ? "*** CACHED - VOID ***" : "ok");
     free(w); free(X); free(Yg); free(Ys);
     return mx > 1e-6 * (sc > 0 ? sc : 1.0) ? 1 : 0;
 }
