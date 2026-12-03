@@ -5519,3 +5519,29 @@ Practical reading for this engine, hosted and with libc available:
    verifier is the part that makes hand-written SASS trustworthy rather than hopeful.
 3. Everything in this file that is still stuck (the flat-logits defect included) is stuck in the host C, not the device code. Fixing the host
    binding stays the precondition; the SASS path is how the *ceiling* moves after that.
+
+#### The NaN probes were blind: -ffast-math constant-folds isfinite() to false (2026-12-03)
+
+`CFLAGS` carries `-ffast-math`. Under it `isnan()` and `isfinite()` are **permitted to fold to false** because the compiler may assume no NaNs
+exist. A probe written with them reports `bad=0` for a buffer full of NaNs -- and that is exactly what happened: the first version of the new
+logits probe printed `nan=0 inf=0` **on the same line as** `max=-nan`, which is only possible if the test itself was compiled away.
+
+Replaced with a bit test (`(bits & 0x7f800000) == 0x7f800000`), and the truth appeared immediately:
+
+    LOGITCHUNK ty=23 output.weight n_out=8192 nan=8192 max=-nan
+    LOGITIN    x0=-nan xmax=nan xnonfinite=2304
+
+So the decode failure is **not** "flat logits": every logit is NaN. And with the bit test, `IN2_XNAN` localises it:
+
+    XNAN blk.1.ffn_gate_up_exps ty=19 n_in=2304 badin=2304 x0=nan
+    XNAN blk.0...                                                     0 lines
+
+Layer 0 is clean through every projection, and the residual reaching layer 1 is already entirely NaN. The NaN is manufactured at the
+**blk.0 -> blk.1 boundary**, which no projection-level probe can see because both sides of it look finite.
+
+This also retroactively weakens, and must not be read as proof from, every earlier NaN claim built on `isfinite`: NTMAN's `bad`, ATTNTRACE's
+`bad_logits`, MVNAN, and DNPARITY's `bad=0` are all blind in this build. DNPARITY's `rel` values remain valid (a NaN would have made `rel` NaN,
+not 1.3e-07), but "no NaN" from any of those probes means nothing until re-run with the bit test.
+
+Also recorded: `IN2_DUMP_LOGITS` existed in **no source line at all** -- documented, referenced, never implemented. The head also does not take
+the nt dispatcher (it takes `in2_matvec_quant`, type 23 IQ4_XS), so wiring the flag at the dispatcher produced no output whatsoever.

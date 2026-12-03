@@ -1545,6 +1545,15 @@ static double g_ph_base[6];
 static double g_fwd_t0;
 static int g_fwd_split = -1;
 
+/* The build is -ffast-math, so isnan()/isfinite() are CONSTANT-FOLDED TO FALSE: a probe written with them reports
+ * "bad=0" for a buffer full of NaNs, and four earlier probes in this engine (NTMAN, ATTNTRACE, DNPARITY, MVNAN) were
+ * written that way. Test the exponent bits instead -- that has no arithmetic for the optimiser to assume away. */
+static inline int in2_nonfinite(float v)
+{
+    uint32_t b; memcpy(&b, &v, sizeof b);
+    return (b & 0x7f800000u) == 0x7f800000u;   /* inf or NaN */
+}
+
 /* lm_head / logits block timer (phase slot 3, otherwise unused). The head is the biggest piece of the "outside"
  * quarter that no scope covered: it runs once per forward, outside the layer loop, and single-threaded in the
  * fallback path. */
@@ -3155,8 +3164,45 @@ int in2_matvec_quant(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off
     if (getenv("IN2_EXP_OFF") && t && t->info && strstr(t->info->name, "ffn_gate_up"))
         fprintf(stderr, "EXPOFF off=%lld n_out=%d n_in=%d\n", (long long) elem_off, n_out, n_in);
     const int rc = in2_matvec_quant_impl(ctx, t, elem_off, x, n_out, n_in, y);
+    /* IN2_XNAN: NTMAN only covers the nt dispatcher and the LM head does not go through it, so a NaN shows up as
+     * all-NaN logits with no record of its origin. Test BITS, not isfinite(): this build is -ffast-math and
+     * isfinite()/isnan() constant-fold to false, which is exactly how the first version of this probe missed 2304
+     * non-finite inputs and reported nothing. Check input AND output so the first projection that EMITS a NaN is the
+     * one that gets named. */
+    if (getenv("IN2_XNAN")) {
+        const char *nm = (t && t->info && t->info->name) ? t->info->name : "?";
+        int64_t bx = 0, by = 0;
+        if (x) for (int64_t i = 0; i < n_in; ++i) if (in2_nonfinite(x[i])) ++bx;
+        if (y) for (int64_t i = 0; i < n_out; ++i) if (in2_nonfinite(y[i])) ++by;
+        if (bx || by) fprintf(stderr, "XNAN %-36s ty=%d n_in=%d n_out=%d off=%lld badin=%lld badout=%lld x0=%g\n",
+                              nm, (t && t->info) ? t->info->ggml_type : -1, n_in, n_out,
+                              (long long)elem_off, (long long)bx, (long long)by, x ? x[0] : 0.0f);
+    }
     const double _q1 = in2_now();
-    if (n_in == 2304 && n_out == 8192) { g_head_calls++; g_head_sec += _q1 - _q0; }
+    if (n_in == 2304 && n_out == 8192) {
+        g_head_calls++; g_head_sec += _q1 - _q0;
+        /* IN2_DUMP_LOGITS: this is the path the LM head actually takes (Q8_0 direct from the mapping), so the probe
+         * belongs here -- wiring it only at the nt dispatcher produced no output at all, which is how a documented
+         * flag can be dead. max@index plus the nonzero count separates "flat because zero" from "flat because the
+         * accumulator never ran". */
+        if (getenv("IN2_DUMP_LOGITS") && rc == WUBU_INKLING2_OK && y) {
+            int am = 0; float mx = y[0], mn = y[0]; int64_t nz = 0;
+            for (int i = 0; i < n_out; ++i) {
+                if (y[i] > mx) { mx = y[i]; am = i; }
+                if (y[i] < mn) mn = y[i];
+                if (y[i] != 0.0f || in2_nonfinite(y[i])) ++nz;
+            }
+            int64_t nan = 0, inf = 0;
+            for (int i = 0; i < n_out; ++i) if (in2_nonfinite(y[i])) ++nan;
+            float xmx = 0.0f; int64_t xnf = 0;
+            for (int i = 0; x && i < n_in; ++i) { const float a = fabsf(x[i]); if (a > xmx) xmx = a; if (in2_nonfinite(x[i])) ++xnf; }
+            fprintf(stderr, "LOGITCHUNK ty=%d %-24s n_out=%d off=%lld nonzero=%lld nan=%lld inf=%lld max=%g@%d first=%g\n",
+                    (t && t->info) ? t->info->ggml_type : -1,
+                    (t && t->info && t->info->name) ? t->info->name : "?",
+                    n_out, (long long)elem_off, (long long)nz, (long long)nan, (long long)inf, mx, am, y[0]);
+            fprintf(stderr, "  LOGITIN x0=%g xmax=%g xnonfinite=%lld n_in=%d\n", x ? x[0] : 0.0f, xmx, (long long)xnf, n_in);
+        }
+    }
     in2_cs_add2(1, t, n_in, n_out, _q1 - _q0);
     return rc;
 }
@@ -3877,6 +3923,24 @@ int in2_matvec_nt(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
         #pragma omp atomic
         g_ph_tyn[ty]++;
     }
+    /* IN2_DUMP_LOGITS: the LM head arrives as ~25 row chunks of (n_in=2304, n_out=8192). Until now this flag was
+     * documented but existed in NO source line, so the logits vector was unobservable and every statement about the
+     * decode failure was unbounded guesswork. Per chunk: max, its index, min and first -- enough to distinguish
+     * "flat because every chunk is zero" from "flat because the accumulator never ran". */
+    if (getenv("IN2_DUMP_LOGITS") && rc == WUBU_INKLING2_OK && Y && n_in == 2304 && n_out == 8192) {
+        for (int64_t r = 0; r < (int64_t)nt; ++r) {
+            const float *y = Y + r * n_out;
+            int am = 0; float mx = y[0], mn = y[0]; int64_t nz = 0;
+            for (int64_t i = 0; i < n_out; ++i) {
+                if (y[i] > mx) { mx = y[i]; am = (int)i; }
+                if (y[i] < mn) mn = y[i];
+                if (y[i] != 0.0f || in2_nonfinite(y[i])) ++nz;
+            }
+            fprintf(stderr, "LOGITCHUNK row=%lld n_out=%d nonzero=%lld max=%g@%d min=%g first=%g\n",
+                    (long long)r, n_out, (long long)nz, mx, am, mn, y[0]);
+        }
+    }
+
     /* At the dispatcher, so EVERY lane is covered: borrow, kernel, GPU and float fallback. MVNAN only saw the
      * fallback and DQNAN only saw materialised buffers, which is how a NaN in wrel survived both. */
     if (getenv("IN2_NTMAN") && rc == WUBU_INKLING2_OK && Y) {
