@@ -6206,3 +6206,17 @@ and the control, which I ran first by accident: `IN2_LOOKUP_K` set WITHOUT `IN2_
 Three gear settings, identical throughput, because the whole speculative branch is gated on `IN2_LOOKUP` and the gear env is inert without it. That is
 the ninth dead-switch shape this file has recorded, caught this time as a *control* rather than as a wasted experiment -- the guard works, it just needs
 both variables, and a measurement that varies only one of them measures nothing.
+
+#### The 60-second timed run: 811 tokens, 13.33 tok/s, context depth 819 (2026-12-03)
+
+`IN2_SECONDS=<s>` now bounds generation by wall clock in both paths (lookup and plain), with `RACE:` reporting distance travelled rather than the
+requested count -- the first attempts divided by `n_gen`, which is why an interrupted run printed "100000 tokens in 0.6s = 160738 tok/s".
+
+    60 s, IN2_LOOKUP=1, K=12:   811 tokens in 60.86 s = **13.33 tok/s**, context depth 819, 662 drafts accepted (100 %)
+
+At that rate a full 1M context is **75019 s = 20.8 hours** of continuous generation, and 819 of 1024 KV rows were used -- the run did not hit the
+context ceiling, it hit the clock.
+
+Two harness bugs found and fixed on the way, both of the "measures nothing" kind: `g_t0` initialised to 0 against an epoch clock, so every budgeted run
+exited instantly and reported a fantastic tok/s; and the timing line dividing by the requested token count instead of the produced one. A timed run that
+can exit in 0.6 s and still print a number is the same class of defect as a dead switch -- it cannot fail, so it cannot inform.

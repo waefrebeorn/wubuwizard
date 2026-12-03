@@ -132,6 +132,7 @@ static void fault_now(unsigned long long *flt, unsigned long long *rd_bytes, uns
 /* The clock lives in wubu_clock.h so the runner and the library cannot disagree about what a second
  * is; this name stays because the call sites read better with it. */
 static double wall_now(void) { return wubu_now_s(); }
+static double g_t0 = 0.0;   /* IN2_SECONDS budget starts at first use */
 
 /* Token selection. Greedy by default (unchanged); IN2_TEMP > 0 turns on sampling with optional top-k. The generator
  * could only ever emit the argmax, which makes a repetition loop indistinguishable from a numerical fault: a small
@@ -215,6 +216,7 @@ int main(int argc, char **argv)
     FILE *probe = fopen(path, "rb");
     if (!probe) { printf("PREREQ MISSING: %s\n", path); return 77; }
     fclose(probe);
+    const double quant_budget = getenv("IN2_SECONDS") ? atof(getenv("IN2_SECONDS")) : 0.0;
     if (argc < 3) { fprintf(stderr, "usage: %s <n_gen> <token> [token ...]\n", argv[0]); return 2; }
     const int n_gen = atoi(argv[1]);
 
@@ -488,6 +490,7 @@ int main(int argc, char **argv)
 
 
     const double t_start_lookup = wall_now();
+    g_t0 = wall_now();   /* the timed run starts when generation starts, not when the model loads */
     if (getenv("IN2_LOOKUP") && atoi(getenv("IN2_LOOKUP")) != 0) {
         /* Prompt-lookup speculative decoding. Parity is by construction: the drafter only PROPOSES, and a draft is accepted
          * only when the target's own greedy argmax at that position equals it, so every emitted token is one the plain
@@ -519,7 +522,7 @@ int main(int argc, char **argv)
             for (int i = 0; i < cfg.vocab_size; ++i) if (logits[i] > v0) { v0 = logits[i]; b0 = i; }
             toks[n] = b0; ++n; ++produced;
         }
-        while (produced < n_gen) {
+        while (produced < n_gen && (!quant_budget || wall_now() - g_t0 < quant_budget)) {
             /* prime: one ordinary step. Processes position n-1 and yields the token for position n. */
         const double _ga = wubu_now_s();
             int rc = in2_forward_at(ctx, &m, &cfg, &toks[n - 1], 1, n - 1, h, logits);
@@ -597,8 +600,10 @@ int main(int argc, char **argv)
         }
         free(la);
         fprintf(stderr, "LOOKUP: %lld forwards for %d tokens (%.2f fwd/token), drafted %lld, accepted %lld = %.1f%%, replays %lld\n",
-                n_forward, n_gen, n_gen ? (double)n_forward / (double)n_gen : 0.0,
+                n_forward, produced, produced ? (double)n_forward / (double)produced : 0.0,
                 n_drafted, n_accepted, n_drafted ? 100.0 * (double)n_accepted / (double)n_drafted : 0.0, n_replay);
+        fprintf(stderr, "RACE: %d tokens in %.2f s = %.2f tok/s, context depth %d\n",
+                produced, wall_now() - t_start_lookup, produced / (wall_now() - t_start_lookup), n);
         t_total = wall_now() - t_start_lookup;
     } else {
     /* Both sides of the FWDMEAS reconciliation must start at the same instant. g_fwd_meas lives here and starts
@@ -607,7 +612,8 @@ int main(int argc, char **argv)
     g_fwd_meas = 0.0;
     { extern double in2_lay_sec, in2_slide_sec, in2_full_sec;
       in2_lay_sec = in2_slide_sec = in2_full_sec = 0.0; }
-    for (int step = 0; step < n_gen; ++step) {
+    if (g_t0 <= 0.0) g_t0 = wall_now();
+    for (int step = 0; step < n_gen && (!quant_budget || wall_now() - g_t0 < quant_budget); ++step) {
         const clock_t t_step0 = clock(); (void)t_step0;
         const int n = n_prompt + step;
         /* With a cache the prompt is prefilled once and each step pushes a single token at its real position;
