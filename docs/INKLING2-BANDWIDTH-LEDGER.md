@@ -2643,3 +2643,31 @@ Two negative results recorded so the next session does not repeat them:
 
 The whole of this ledger's absolute tok/s numbers are under `powersave` on battery. The A/Bs are interleaved so the
 comparisons hold, but no figure here should be quoted as this model's speed on AC.
+
+### Correction: it is not the number of parallel regions (2026-12-02)
+
+The section above ends "the next build is one parallel region per layer" on the strength of `OMP_WAIT_POLICY=active` being
+27x slower. A sweep of the engine's own threshold, `in2_gemv_min_macs()` (`IN2_GEMV_MIN`), contradicts the reasoning:
+
+    IN2_GEMV_MIN=0          8.64 tok/s      (parallelise everything)
+    IN2_GEMV_MIN=65536      8.42 tok/s      (the default)
+    IN2_GEMV_MIN=1000000    8.31 tok/s
+    IN2_GEMV_MIN=5000000    7.95 tok/s
+    IN2_GEMV_MIN=20000000   5.94 tok/s      (parallelise only the very largest)
+
+Raising the threshold means FEWER regions and it is monotonically WORSE. So the region count is not what costs the wall, and
+"open one region per layer instead of per matvec" is not justified by these numbers -- the plan is withdrawn, not carried
+forward. `OMP_WAIT_POLICY=active` being 27x slower is still a real observation, but it says spinning loses on a box where the
+threads do not have dedicated cores, not that the regions are too small.
+
+What the numbers do support, and it is consistent with everything measured today:
+
+    357 thread-ms a token (gu 197 + dn 96 + region 48 + act 13 + route 3)
+    divided by 4.65 effective threads (task-clock 6.23 s in 1.34 s elapsed)
+    = 77 ms of the ~116 ms token
+
+The token is explained by its counters once the *effective* thread count is used -- and that count, 4.65 of 8, is the whole
+remaining margin. The serial phases (routing, the attention/mix prologue, barriers) cap the average, so the lever is raising
+parallel efficiency in the expert phase, not restructuring regions.
+
+Standing caveat: `powersave` on battery, 2717 MHz. All of the above is that machine state.
