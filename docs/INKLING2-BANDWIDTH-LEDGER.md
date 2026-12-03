@@ -3518,3 +3518,25 @@ That reframes three earlier findings at once:
 The next change is therefore in `wubu_iq_c11.c`'s inner loop, not in placement, not in the arena, and not on the card: unpack the
 IQ2/IQ1 block into registers once and FMA it against the activation, the way llama.cpp's `iq2_s`/`iq1_s` AVX2 dots do. The gate is
 `gguf_dequantize` row parity plus the golden 15 ids, both of which this session has already used to catch three kernel bugs.
+
+#### The IQ1_S path materialises F32, and my first two guesses were both wrong (2026-12-02)
+
+Following the roofline down to the kernel. Three checks, two of which refuted me:
+
+- I guessed `wubu_vecdot_iq.c` was scalar. It is not: `wubu_vec_dot_iq2_s_q8_k` dispatches to
+  `wubu_vec_dot_iq2_s_q8_k_avx2` under `__AVX2__`, and the engine builds with `-march=native` so that path is live.
+- I guessed IQ2_XXS had no dot at all. It has one: `iq2_xxs_vec_dot` in `src/quantized_dot_generic.c` calls
+  `ggml_vec_dot_iq2_xxs_q8_K_avx2`, llama.cpp's own kernel, vendored.
+- **What is actually true:** `src/quantized_matmul.c:161` sends `IQ2_S, IQ2_XS, IQ1_S, IQ1_M, IQ3_S, Q2_K, Q3_K` into a
+  "dequant entire weight to F32 then SGEMM" branch -- `malloc(n_rows*n_cols*4)`, a full `gguf_dequantize` of the weight, then a
+  scalar accumulation loop. For one 2304x2304 expert that is 21 MB of F32 written per call, and the engine's own counters
+  agree: `DQ f32 produced 157.3 MB, copied 42.0 MB, borrow miss 255 hit 2883, to_f32 calls 3601`.
+
+So the honest state of the hypothesis: **IQ1_S is the type without a real dot kernel**, not because nobody wrote one but because the
+generic path chose F32 materialisation, and llama.cpp does have `ggml_vec_dot_iq1_s_q8_K` to port. Whether an AVX2 IQ1_S dot
+actually recovers the 3-5x is **UNVERIFIED** -- the per-call profile does not show the F32 path losing to the AVX2 path outright
+(IQ1_S 361 us/call against IQ2_XXS 434 us with a real AVX2 dot), which is exactly the kind of thing that has already been wrong
+twice tonight. It gets measured before it gets claimed.
+
+Next: write `wubu_vec_dot_iq1_s_q8_k_avx2` against the tree's scalar `dequantize_iq1_s_row` as the oracle and time it on
+2304x2304 against the current path, then gate it on row parity plus the 15 golden ids.
