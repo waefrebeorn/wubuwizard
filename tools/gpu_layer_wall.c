@@ -101,12 +101,28 @@ int main(int argc, char **argv)
         if (dsync()) { fprintf(stderr, "sync failed\n"); return 3; }
     }
     const double t1 = now();
+    /* Realistic variant: the activation is applied on the host between the two matvec stages, so a layer cannot be one
+     * queue -- gate_up, sync, activate, down, sync. This is the number the engine can actually reach. */
+    const double t2 = now();
+    for (int r = 0; r < reps; ++r) {
+        for (int e = 0; e < 8; ++e)
+            if (d19((const char *) d_gu + e * gu_need, (const float *) d_x, (float *) d_y, K_GU, N_GU,
+                    (long long) (K_GU / 256) * 50, 50)) { fprintf(stderr, "launch refused\n"); return 3; }
+        if (dsync()) return 3;
+        for (int e = 0; e < 8; ++e)
+            if (d42((const char *) d_dn + e * dn_need, (const float *) d_y, (float *) d_a, K_DN, N_DN)) return 3;
+        if (dsync()) return 3;
+    }
+    const double t3 = now();
+    const double ms_two = (t3 - t2) / reps;
     const double ms_layer = (t1 - t0) / reps;
     const double gw = 8.0 * ((double) N_GU * K_GU + (double) N_DN * K_DN);
-    printf("queued layer (8 gate_up + 8 down, one sync): %.3f ms/layer, %.1f G weights/s\n", ms_layer,
+    printf("queued layer (8 gate_up + 8 down, one sync):     %.3f ms/layer, %.1f G weights/s\n", ms_layer,
            gw / (ms_layer / 1e3) / 1e9);
+    printf("two-stage layer (sync, activate, sync):          %.3f ms/layer, %.1f G weights/s  <- engine-reachable\n",
+           ms_two, gw / (ms_two / 1e3) / 1e9);
     printf("engine cpu: ~110 ms/token over 24 layers = %.1f ms/layer of wall\n", 110.0 / 24.0);
-    printf("-> 22 resident layers would cost %.1f ms/token on the card, vs %.0f ms today\n",
-           22.0 * ms_layer, 110.0);
+    printf("-> 24 all-expert-resident layers: %.1f ms/token one-sync, %.1f ms two-stage, vs %.0f ms today\n",
+           24.0 * ms_layer, 24.0 * ms_two, 110.0);
     return 0;
 }

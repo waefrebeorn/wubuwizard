@@ -2901,3 +2901,18 @@ The arithmetic that remains is the one measured in the previous section: 1.53 ms
 0.685 ms for a queued layer, i.e. **18.6 ms off a 110 ms token if the engine submits a layer at a time instead of an op at a
 time**. Everything the build needs is now measured: capacity, fill rate, kernel parity (q2_0 1.4e-07, IQ1_S 1.05e-07), and
 the queue's 1.26x.
+
+### Correction: the engine-reachable shape is two syncs a layer, and it is faster (2026-12-02)
+
+The 0.685 ms/layer probe queued all 16 kernels with one sync, which no engine can do: the CPU applies the activation between
+the two matvec stages. Adding the realistic split (gate_up, sync, activate, down, sync) on the same slabs:
+
+    one sync, 16 kernels queued   0.671 ms/layer    94.9 G weights/s
+    two stages, 2 syncs           0.598 ms/layer   106.4 G weights/s     <- engine-reachable
+
+The two-stage form is **faster**, not slower: queueing all 16 before a single sync lets the tail kernels wait on the head ones'
+completion without the second stage's independent work filling the gaps. So the design does not need a graph to be cheap, only
+resident weights -- and the reachable figure is the better one.
+
+Against the measured CPU cost of the same matvecs (1.53 ms of wall per layer), 0.598 is **2.56x**, and 24 all-expert-resident
+layers put the MoE at **14.4 ms a token against ~37 ms today, i.e. 110 ms -> ~88 ms, about 11.4 tok/s (+26%)**.
