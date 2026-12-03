@@ -58,3 +58,8 @@ void wubu_vk_stats(long *dispatches, long *resident_hits, long *uploads, double 
 void wubu_vk_shutdown(void);
 
 #endif /* WUBU_VK_LANE_H */
+
+/* Q2_0 (ggml type 42) down projection: n experts, one f32 activation each, results written into ys[i]. Returns 0 on
+ * success, negative on decline -- the same convention as the CUDA multi-expert entry the engine calls. */
+int wubu_vk_q20_group(int64_t id, const void *rows, int n_rows_total, int n_in,
+                      const int *idx, int n_exps, int n_out, const float *const *xs, float **ys);

@@ -7624,3 +7624,40 @@ stage: gu -> act -> down, with the down of all eight experts dispatched as one g
 
 Also measured and dismissed: more threads is not the answer to this being decode-bound. 8 threads 7.49 tok/s, 12 -> 5.82,
 16 -> 5.98, 20 -> 4.69. The 8 P-core cap is right; the E-cores make it worse by stealing the memory the P-cores need.
+
+#### The down projection on the card is a null too -- because the CPU's down was already hidden behind the card's gate_up
+
+The Q2_0 kernel is done and it is fast: hand-written, 5,788-byte SPIR-V, decodes the 18-byte blocks in-kernel, and it
+matches `dot_row_q2_0` to 7e-07 a row (1519.461182 against 1519.462280). The token gate is exact on its own and exact
+with the card's gate_up lane on: `IDS: 100 200 300 68014 68025 220 16 13 220`. `IN2_DNCNT` says **0.039 ms a call**, and
+that average is entirely the one 95 MB upload -- 3,136 calls take 0.123 s in total, the slowest of which is 122.772 ms,
+i.e. every call after the first is free. Against the CPU's ~20 ms a token for the same work.
+
+And it still does not make the engine faster. Interleaved, 128 tokens, tokens exact in both arms:
+
+    all CPU                     7.79 / 7.75     m oe 69.0 ms/tok
+    card dn (12 ty42 layers)    7.63 / 7.64     moe 72.1 ms/tok
+    card gate_up                7.92 / 8.02
+    card gate_up + card dn      7.78 / 7.78
+
+`IN2_PARTS` explains it. With the dn on the card the CPU's dn thread-time really does halve, 4.716 s -> 2.508 s (only the
+ty42 layers move; ty40 has no Vulkan kernel), yet the moe wall goes UP by 3.1 ms. The dn work it removes is not on the
+critical path: with gate_up in flight on the card, the CPU's allocation for that visit is already spent waiting, so the
+down projection costs nothing that removing it could recover. The 97.7 % I recorded earlier was a share of *thread-time*,
+and thread-time that overlaps with a device wait is not on the clock. Then the call itself has to pay for a second
+submit-and-fence per visit, which does break the overlap -- that is the 3.1 ms.
+
+Two things this round also proved by accident, both worth keeping:
+ - `IN2_DOWN_CARD` set `nv4b` as well, so it silently routed the ty40 layers into the CUDA NVFP4 entry, whose thread
+   mapping runs this shape at 6 GB/s and synchronises per call. With both on the moe phase measured 82.6 ms a token
+   against 69.2 all-CPU: 13.4 ms of pure regression from twelve layers x ~1.1 ms. Now gated off when IN2_DN_VK is set.
+ - The first version uploaded per expert slab (746 KB) instead of per layer (95 MB). The cache holds 512 entries and a
+   decade of routing can touch 3,072 slabs, so after two tokens every call declined, the engine kept the previous
+   token's output and the sequence collapsed to one repeated id. Uploading the tensor once per layer and picking the
+   eight experts out with `expo[]` -- what the IQ group lane already does -- is both correct and smaller: 24 entries.
+
+So the answer to "where do the other 40 % live" is NOT the down projection. The critical path with the lane on is the
+card's own gate_up wall time: 13.674 s over 256 tokens is 53 ms a token, and everything the CPU still does fits inside
+that wait. The next lever is therefore to stop paying a fence per visit -- submit the visit's gate_up and its down in ONE
+command buffer, and collect once -- rather than to move more work off the CPU. That is also why the split experiment
+lost: same reason, per-visit round trips.

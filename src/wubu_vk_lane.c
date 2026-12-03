@@ -24,13 +24,17 @@
 #define VK_LANE_MAX_EXPS  8              /* experts visited per layer-visit */
 /* Payload words and source bytes per 256-weight block, indexed by the format's slot. The card reads the block as it
  * sits in the file: no dequantise, no re-quantise, so the bytes moved are the bytes the file has. */
-static const int iq_words[4] = { 16, 16, 20, 12 };   /* iq2_xxs, iq2_xs, iq2_s, iq1_s */
-static const int iq_blk[4]   = { 66, 74, 82, 50 };
-static const char *const iq_spv[4] = {
-    "shaders/iq2_group.spv", "shaders/iq2xs_group.spv", "shaders/iq2s_group.spv", "shaders/iq1s_group.spv"
+/* The fifth slot is Q2_0: 18-byte blocks of 64 weights, so its block COUNT per row is K/64, not K/256, and it is the
+ * only slot whose kernel takes an f32 activation (the CPU's dot_row_q2_0 does, and this must match it token for token). */
+static const int iq_words[5] = { 16, 16, 20, 12, 4 };   /* iq2_xxs, iq2_xs, iq2_s, iq1_s, q2_0 */
+static const int iq_blk[5]   = { 66, 74, 82, 50, 18 };
+static const int iq_elems[5] = { 256, 256, 256, 256, 64 };
+static const char *const iq_spv[5] = {
+    "shaders/iq2_group.spv", "shaders/iq2xs_group.spv", "shaders/iq2s_group.spv", "shaders/iq1s_group.spv",
+    "shaders/q2_0_gemm.spv"
 };
 static int iq_slot(int ty) {
-    switch (ty) { case 16: return 0; case 17: return 1; case 22: return 2; case 19: return 3; }
+    switch (ty) { case 16: return 0; case 17: return 1; case 22: return 2; case 19: return 3; case 42: return 4; }
     return -1;
 }
 
@@ -85,7 +89,10 @@ static struct {
     VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe;
     VkDescriptorPool dp;
     /* IQ2/IQ1 expert lane: the original packed blocks, dispatched as one group per layer-visit */
-    VkDescriptorSetLayout dslg; VkPipelineLayout plg; VkPipeline pipeg[4];
+    VkDescriptorSetLayout dslg; VkPipelineLayout plg; VkPipeline pipeg[5];
+    /* Q2_0 down lane: f32 activation, one per expert, staged host-side then mirrored device-local in the same submission */
+    VkBuffer xq, xqm, dxq, dxqm; float *xq_map;
+    long q_calls; double q_fill;
     VkDescriptorPool dpg;
     VkBuffer expo; VkDeviceMemory expom; uint32_t *expo_map;
     long iq_dispatches, iq_uploads; double iq_upload_s, iq_dispatch_s;
@@ -287,7 +294,9 @@ int wubu_vk_ready(void) {
         VkDescriptorSetLayoutCreateInfo gl = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
         gl.bindingCount = 6; gl.pBindings = gb;
         if (vkCreateDescriptorSetLayout(L.dev, &gl, NULL, &L.dslg) != VK_SUCCESS) return vk_fail("group set layout", -1);
-        VkPushConstantRange gpcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 12 };
+        /* 16, not 12: the Q2_0 kernel carries an output row offset in its fourth word. A 12-byte push inside a 16-byte
+         * range is legal, so the four IQ group kernels keep their own 12-byte blocks and share this layout. */
+        VkPushConstantRange gpcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 16 };
         VkPipelineLayoutCreateInfo gpli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
         gpli.setLayoutCount = 1; gpli.pSetLayouts = &L.dslg;
         gpli.pushConstantRangeCount = 1; gpli.pPushConstantRanges = &gpcr;
@@ -297,6 +306,13 @@ int wubu_vk_ready(void) {
         gdpi.maxSets = VK_LANE_CACHE; gdpi.poolSizeCount = 1; gdpi.pPoolSizes = &gps;
         if (vkCreateDescriptorPool(L.dev, &gdpi, NULL, &L.dpg) != VK_SUCCESS) return vk_fail("group pool", -1);
     }
+
+    if (!buf_make((VkDeviceSize) VK_LANE_MAX_EXPS * (VkDeviceSize) VK_LANE_MAX_IN * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 1,
+                  &L.xq, &L.xqm, (void **) &L.xq_map)) return 0;
+    if (!buf_make((VkDeviceSize) VK_LANE_MAX_EXPS * (VkDeviceSize) VK_LANE_MAX_IN * 4,
+                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &L.dxq, &L.dxqm, NULL)) return 0;
 
     (void) have_idp;
     L.state = 1;
@@ -456,6 +472,25 @@ done:
 
 
 /* Six-binding descriptor set write: the Q8 set plus the expert row bases. */
+/* Same six-binding layout as the group set, except binding 2 is the f32 activation (Q2_0's kernel reads floats, not the
+ * q8_K ints the IQ kernels read) and binding 3 is a dummy: the shader has no per-32 scales. Declaring all six and
+ * pointing the unused one at an existing buffer lets the SAME descriptor set layout and pipeline layout be reused. */
+static void write_set_q(VkDescriptorSet ds, VkBuffer w, VkBuffer ws) {
+    VkDescriptorBufferInfo dbi[6] = {
+        { w, 0, VK_WHOLE_SIZE }, { ws, 0, VK_WHOLE_SIZE },
+        { L.dxq, 0, VK_WHOLE_SIZE }, { L.acts, 0, VK_WHOLE_SIZE }, { L.out, 0, VK_WHOLE_SIZE },
+        { L.expo, 0, VK_WHOLE_SIZE }
+    };
+    VkWriteDescriptorSet wr[6];
+    memset(wr, 0, sizeof wr);
+    for (int i = 0; i < 6; ++i) {
+        wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        wr[i].dstSet = ds; wr[i].dstBinding = (uint32_t) i; wr[i].descriptorCount = 1;
+        wr[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wr[i].pBufferInfo = &dbi[i];
+    }
+    vkUpdateDescriptorSets(L.dev, 6, wr, 0, NULL);
+}
+
 static void write_set_g(VkDescriptorSet ds, VkBuffer w, VkBuffer ws) {
     VkDescriptorBufferInfo dbi[6] = {
         { w, 0, VK_WHOLE_SIZE }, { ws, 0, VK_WHOLE_SIZE },
@@ -491,7 +526,7 @@ static VkPipeline pipe_for(int slot) {
 static entry *cache_upload_iq(int64_t id, const void *rows, int ty, int n_rows, int n_in) {
     const int slot = iq_slot(ty);
     if (slot < 0 || L.cache_n >= VK_LANE_CACHE) return NULL;
-    const int W = iq_words[slot], BB = iq_blk[slot], nb256 = n_in / 256;
+    const int W = iq_words[slot], BB = iq_blk[slot], nb256 = n_in / iq_elems[slot];
     /* IQ2_XS keeps its 8 sub-scale bytes out of the payload (they do not divide into 32-bit words evenly with qs), so
      * its kernel reads three float slots per block -- d, then the two words through floatBitsToUint. Every other format
      * carries its scales inside the payload and needs one. */
@@ -527,7 +562,7 @@ static entry *cache_upload_iq(int64_t id, const void *rows, int ty, int n_rows, 
     VkDescriptorSetAllocateInfo dsa = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
     dsa.descriptorPool = L.dpg; dsa.descriptorSetCount = 1; dsa.pSetLayouts = &L.dslg;
     if (vkAllocateDescriptorSets(L.dev, &dsa, &e->dsg) != VK_SUCCESS) return NULL;
-    write_set_g(e->dsg, e->w, e->ws);
+    if (slot == 4) write_set_q(e->dsg, e->w, e->ws); else write_set_g(e->dsg, e->w, e->ws);
     L.iq_uploads++;
     return e;
 }
@@ -694,6 +729,85 @@ int wubu_vk_iq_group_collect(float *y) {
     g_iq_copy += vk_now() - tcp;
     L.iq_pending = 0;
     return 1;
+}
+
+/* ---- Q2_0 down projection: the whole tensor, once per layer, indexed by expert -------------------------------
+ * Down is ty42 Q2_0 (18-byte blocks of 64 weights, K=1152), which the group lane refuses because it is built on 256-
+ * weight blocks -- so it gets the fifth slot, a hand-written kernel and this entry point. It is also the only projection
+ * where the eight experts of a visit do NOT share an input, so the activation is per expert (n_exps * K floats, expert e
+ * at e * K, staged device-local in the same submission).
+ *
+ * The tensor is uploaded ONCE PER LAYER (128 slabs, 95 MB) and the eight experts of a visit are picked out with expo[],
+ * exactly as the IQ group lane does. Uploading per expert instead is what the first version did, and it is wrong twice
+ * over: the same 746 KB slab arrives again whenever the router picks that expert on a later token, and the cache (512
+ * entries) is exhausted after two tokens by a set that can reach 3072 slabs -- at which point the call declines, the
+ * engine keeps the previous token's result, and the sequence degenerates into the same token forever. Fifteen layers of
+ * that is a 128-token run reporting a single repeated id.
+ *
+ * Returns 0 on success (the convention the engine's multi-expert call site uses), negative on decline. */
+int wubu_vk_q20_group(int64_t id, const void *rows, int n_rows_total, int n_in,
+                      const int *idx, int n_exps, int n_out, const float *const *xs, float **ys)
+{
+    if (!wubu_vk_ready()) return -1;
+    if (n_exps <= 0 || n_exps > VK_LANE_MAX_EXPS || n_in <= 0 || (n_in % 64) != 0 || n_in > VK_LANE_MAX_IN) return -2;
+    if (n_out <= 0 || n_rows_total < n_out) return -3;
+    if ((size_t) n_exps * (size_t) n_out > (size_t) VK_LANE_MAX_ROWS) return -4;
+    if (L.iq_pending) return -5;                     /* one submission in flight, as the group lane keeps it */
+    const int nblk = n_in / 64;
+    const unsigned long long rb = (unsigned long long) nblk * 18ull;
+    if (!rows || (unsigned long long) n_rows_total * rb > (unsigned long long) VK_LANE_MAX_ROWS * rb) return -6;
+    const double t0 = vk_now();
+    for (int i = 0; i < n_exps; ++i) {
+        if (!xs[i] || !ys[i] || idx[i] < 0 || idx[i] >= n_rows_total / n_out) return -7;
+        L.expo_map[i] = (uint32_t) (idx[i] * n_out);          /* expert e's slab starts here, in rows */
+        memcpy(L.xq_map + (size_t) i * (size_t) n_in, xs[i], (size_t) n_in * sizeof(float));
+    }
+    entry *e = cache_get(id);
+    if (!e) e = cache_upload_iq(id, rows, 42, n_rows_total, n_in);
+    if (!e || e->ty != 42 || e->n_in != n_in || e->n_rows != n_rows_total) return -8;
+    L.q_fill += vk_now() - t0;
+    VkPipeline pipe = pipe_for(4);
+    if (pipe == VK_NULL_HANDLE) return -9;
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    vkBeginCommandBuffer(L.cb, &bi);
+    {   /* the per-expert f32 activation, staged device-local so no workgroup fetches it over PCIe */
+        const VkBufferCopy ca = { 0, 0, (VkDeviceSize) n_exps * (VkDeviceSize) n_in * 4u };
+        vkCmdCopyBuffer(L.cb, L.xq, L.dxq, 1, &ca);
+        VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(L.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 1, &mb, 0, NULL, 0, NULL);
+    }
+    const uint32_t total_rows = (uint32_t) n_exps * (uint32_t) n_out;
+    const uint32_t groups = (total_rows + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG;
+    vkCmdBindPipeline(L.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    vkCmdBindDescriptorSets(L.cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.plg, 0, 1, &e->dsg, 0, NULL);
+    {   struct { uint32_t n_rows, nblk_, n_out_, ybase; } pc = { total_rows, (uint32_t) nblk, (uint32_t) n_out, 0u };
+        vkCmdPushConstants(L.cb, L.plg, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &pc); }
+    vkCmdDispatch(L.cb, groups, 1, 1);
+    vkEndCommandBuffer(L.cb);
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1; si.pCommandBuffers = &L.cb;
+    const double tw = vk_now();
+    if (vkQueueSubmit(L.q, 1, &si, L.fence) != VK_SUCCESS) return -10;
+    if (vkWaitForFences(L.dev, 1, &L.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return -11;
+    vkResetFences(L.dev, 1, &L.fence);
+    {   VkMappedMemoryRange mr = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
+        mr.memory = L.outm; mr.offset = 0; mr.size = VK_WHOLE_SIZE;
+        vkInvalidateMappedMemoryRanges(L.dev, 1, &mr); }
+    L.iq_dispatch_s += vk_now() - tw;
+    for (int i = 0; i < n_exps; ++i)
+        memcpy(ys[i], L.out_map + (size_t) i * (size_t) n_out, (size_t) n_out * sizeof(float));
+    L.q_calls++;
+    if (getenv("IN2_Q2_DBG")) {
+        extern void dot_row_q2_0(const unsigned char *, const float *, long, float *);
+        float ref = 0.0f;
+        const unsigned char *slab = (const unsigned char *) rows + (size_t) idx[0] * (size_t) n_out * (size_t) rb;
+        dot_row_q2_0(slab, xs[0], (long) n_in, &ref);
+        fprintf(stderr, "Q2VK n=%d K=%d n_out=%d total=%d nblk=%d e0=%d y0=%.6f ref=%.6f\n",
+                n_exps, n_in, n_out, n_rows_total, nblk, idx[0], ys[0][0], ref);
+    }
+    return 0;
 }
 
 int wubu_vk_matvec(int64_t tensor_id, const void *rows, int ty, int n_rows, int n_in, const float *x, float *y) {

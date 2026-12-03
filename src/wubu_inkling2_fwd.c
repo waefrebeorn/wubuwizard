@@ -81,6 +81,13 @@ static int in2_f16_dispatch_m(long long ident, const void *w, long long wbytes,
 extern int wubu_vk_q8_matvec(long long, const void *, int, int, const float *, float *) __attribute__((weak));
 extern void wubu_vk_stats(long *, long *, long *, double *, double *) __attribute__((weak));
 extern int wubu_vk_matvec(long long, const void *, int, int, int, const float *, float *) __attribute__((weak));
+/* The group/collect/Q2_0 entries had NO declaration here at all, so five call sites were implicit (warnings that C11
+ * only tolerates by extension). Declared weak with the header's exact types: same reason as the three above. */
+extern int wubu_vk_iq_group_begin(int64_t, const void *, int, int, int, const int *, int, int, const float *) __attribute__((weak));
+extern int wubu_vk_iq_group(int64_t, const void *, int, int, int, const int *, int, int, const float *, float *) __attribute__((weak));
+extern int wubu_vk_iq_group_collect(float *) __attribute__((weak));
+extern int wubu_vk_q20_group(int64_t, const void *, int, int, const int *, int, int,
+                             const float *const *, float **) __attribute__((weak));
 
 /* Debug dumps used to be written to "C:/Users/eman5/AppData/Local/Temp/", one Windows user's directory. On this box
  * every one of those fopen calls failed silently, so a dump appeared to run and produced nothing -- and a comparison
@@ -6580,7 +6587,11 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
             /* NVFP4 (type 40) down layers: 36 B per 64 values, twice the bytes of the Q2_0 layers, and they had no card path at all
              * until wubu_cuda_resident_nvfp4_multi (proven at rel 7.6e-08 against dequantize_row_nvfp4). Same per-expert shape as
              * the Q2_0 path -- only the symbol and the block size differ, both taken from ty_dn. */
-            const int nv4b = (ty_dn == 40) && getenv("IN2_DOWN_CARD");
+            /* ...but NOT when IN2_DN_VK is in play: that switch turns the Q2_0 layers into a Vulkan kernel worth 0.04 ms a
+             * call, and leaving the ty40 layers on the CUDA NVFP4 entry then costs more than the Q2_0 layers gain (its
+             * thread mapping runs this shape at 6 GB/s and it synchronises per call -- 12 layers x ~1.1 ms). Measured:
+             * with both on, the moe phase is 82.6 ms a token against 69.2 all-CPU; the CUDA half is the regression. */
+            const int nv4b = (ty_dn == 40) && getenv("IN2_DOWN_CARD") && !getenv("IN2_DN_VK");
             const double _g0 = in2_now();
             in2_moe_card_n = 0;
             in2_moe_card_open = 0;
@@ -6685,7 +6696,19 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                                           got, (long long)bbad, got * d, (long long)xbad, ty_dn, (long long)rb_dn);
                     }
                     const double _c0 = in2_now();
-                    const int rcb = ((multi_sig)fnm)(got, ids42, ws42, wbs42, xs42, DFF, ys42, d);
+                    /* IN2_DN_VK routes the same call to the hand-written Q2_0 Vulkan kernel. The CUDA entry is correct
+                     * but runs this shape at 6 GB/s (0.97 ms a call), because its thread mapping gives each row too
+                     * little work; the Vulkan kernel splits a row across lanes like the IQ lane does. Both take the
+                     * same arguments and the same 0-on-success convention, so the call site does not care which. */
+                    /* The Vulkan path uploads the WHOLE down tensor once per layer and picks the eight experts out of it
+                     * with expo[], so it wants the tensor base and its full row count rather than the per-expert views
+                     * the CUDA entry takes. Same 0-on-success convention, so nothing below this line changes. */
+                    const int dn_rows = (L->down.info && L->down.info->n_dims >= 2) ? (int) L->down.info->dims[1] : 0;
+                    const int rcb = (getenv("IN2_DN_VK") && wubu_vk_q20_group && dn_rows > 0)
+                        ? wubu_vk_q20_group((int64_t) L->down.file_offset,
+                                            wubu_inkling2_map_ptr_n(ctx, &L->down, (size_t) dn_rows * (size_t) rb_dn),
+                                            dn_rows, DFF, idx, got, d, xs42, ys42)
+                        : ((multi_sig)fnm)(got, ids42, ws42, wbs42, xs42, DFF, ys42, d);
                     if (getenv("IN2_DNCNT")) {
                         static double _sum = 0.0; static long _n = 0; static double _mx = 0.0;
                         #pragma omp atomic
