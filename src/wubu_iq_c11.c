@@ -1967,11 +1967,18 @@ static void iq_time_end(int t, double t0, int leaf)
     if (leaf) { in2_ty_sec[t] += in2_hires_now() - t0; in2_ty_calls[t] += 1; }
 }
 
+/* MAC totals per type, weak so the tree's standalone tools still link: a rate must be counted here, in the worker that owns
+ * (ty, rows, width, nt), not inferred downstream from assumed tensor shapes. */
+__attribute__((weak)) double in2_ty_macs[256];
+
 void wubu_iq_rows(int ggml_type, const void *w, size_t row_bytes, int n,
                   const void *const *act, int nt, float *const *out, int r0, int r1)
 {
     double t0; int leaf;
     iq_time_begin(ggml_type, &t0, &leaf);
+    if (ggml_type >= 0 && ggml_type < 256 && r1 > r0)
+        #pragma omp atomic
+        in2_ty_macs[ggml_type] += (double) (r1 - r0) * (double) n * (double) nt;
     wubu_iq_rows_impl(ggml_type, w, row_bytes, n, act, nt, out, r0, r1);
     iq_time_end(ggml_type, t0, leaf);
 }

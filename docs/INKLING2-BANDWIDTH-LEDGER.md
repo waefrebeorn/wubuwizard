@@ -4104,3 +4104,35 @@ State of the attribution question after tonight: ty14 47.0 GMAC/s (its own instr
 division, and no measured MAC count for the attention phase itself -- which is why the "attention is 2.7x slower" claim remains an
 open hypothesis rather than a finding. The next session should land the counter in the worker first and let it decide, instead of
 continuing to divide assumed shapes.
+
+#### MEASURED: every block runs at ~50 GMAC/s -- there is no bad block, and that is the finding (2026-12-03)
+
+`PHASE_RATE` is live. The MAC counter now sits in `wubu_iq_rows` (weak symbol, atomic, `(r1-r0) x n x nt` per job), which is where
+`ty`, rows, width and `nt` coexist -- the wrapper was the wrong owner and the dead counter was reverted before it could be quoted.
+
+    PHASE_RATE ty8=52.3G/s
+
+Three independent measurements, three different instruments, one answer:
+
+| block | rate | source |
+|---|---|---|
+| ty8 attention projections | **52.3 GMAC/s** | PHASE_RATE (counted MACs / g_ph_ty seconds) |
+| ty14 Q6_K | 47.0 GMAC/s | Q14RATE (kernel-only) |
+| MoE experts | 48.5 GMAC/s | derived from PHASE8 + counted MAC/token |
+
+**The "attention is 2.7x slower than the MoE" hypothesis is refuted.** Every phase of decode runs at 47-52 GMAC/s, and 52 GMAC/s against
+this CPU's ~380 GMAC/s AVX2 peak means the whole engine sits at a uniform **~13 % of peak**. There is no pathological block to fix; the
+deficit is uniform, and uniform deficits are fixed by changing the kernel family, not by finding a hotspot.
+
+Which makes tonight's isolation benches the actual roadmap: `tools/q6k_bench` measured the integer kernels at **39.5 GMAC/s (Q6_K,
+3.9x) and 32.6 GMAC/s (Q8_0, 2.9x) single-threaded**, while the engine's fused paths do 47-52 across all 8 cores. Per core that is
+~6.5 GMAC/s for the engine against ~35 for the integer kernel -- a **5x instruction-density gap** hiding behind a comfortable-looking
+aggregate. The earlier "integer Q6_K is 4 % slower end to end" result is explained: at 7.6 % share, a 5x faster kernel cannot show
+through a 16-token measurement.
+
+So the one change worth making is not per-block but **fleet-wide**: move the dense and expert matmuls onto the integer q8-activation
+kernels, accept that activation quantisation changes the last bits (the tie-flip already measured, 0.015 margin), and gate on
+`tools/logit_cmp` rather than exact ids. Expected 2-4x on 92 % of the token.
+
+The instruments that made this answerable -- PHASE8, PHASE_TYPE, PHASE_RATE, Q14RATE, Q14MAP, Q14NEST -- were already in the tree. The
+session's failure was not missing tools; it was reaching for `perf` and for kernel golf before reading the ones that shipped.

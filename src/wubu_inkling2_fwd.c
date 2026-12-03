@@ -1657,6 +1657,10 @@ static void in2_ph_dump(void)
     fprintf(stderr, "\n");
     fprintf(stderr, "PHASE_TYPE");
     for (int i = 0; i < 64; ++i) if (g_ph_ty[i] > 0.005 || g_ph_tyn[i] > 0) fprintf(stderr, " ty%d=%.3f/%ld", i, g_ph_ty[i], g_ph_tyn[i]);
+    fprintf(stderr, "\n    PHASE_RATE");
+    for (int i = 0; i < 64; ++i)
+        if (g_ph_ty[i] > 0.005 && in2_ty_macs[i] > 0.0)
+            fprintf(stderr, " ty%d=%.1fG/s", i, in2_ty_macs[i] / g_ph_ty[i] / 1e9);
     fprintf(stderr, "\n");
 }
 
