@@ -8519,3 +8519,34 @@ visit is not ALU-bound in the way the op-level arithmetic suggests, or the CUDA 
 Either way the 51 visits x ~300 us = ~16 ms of card time sits inside a moe phase that costs 39-40 ms, so at most ~9-10 ms
 of a 79 ms token is available from making the expert kernel faster at all -- and the ~23 ms the host spends between
 visits is the larger prize.
+
+#### The moe's host time is the paper's exact failure mode: one synchronisation per dispatch
+
+Measured with wall clocks added to the fused path (IN2_MOE_W / IN2_CARDN, both now printed):
+
+    IN2_CARDN   experts asked 5376, taken by card 5376 (100.0%), cpu fallback 0  -> NOT a CPU-fallback story
+    setup       0.020-0.022 s for a whole run                                     -> not the per-layer malloc/tensor_to_f32
+    VKUPLOAD    ty=19 138.0 MB in 6 ms (21.27 GB/s)                               -> not upload bandwidth
+    VKEXPS      wait = 342.7 / 374.5 us per call                                  -> the round trip itself
+    calls       48 per token (2 per layer: one gate_up visit, one down visit)
+
+48 round trips x ~350 us = ~17 ms of a 39 ms moe, which is the published failure mode exactly:
+
+* arXiv 2608.08730 (Maczan, "Dispatch Overhead, Not Kernel Quality", WebGPU LLM inference at batch size 1) measures
+  command-buffer submission at 12.9 us/dispatch (40% of CPU time) and encoder creation+completion at 12.5 us, and shows a
+  naive per-op measurement "folds in a 450 us synchronization cost that happens once per token, not once per dispatch",
+  overestimating per-dispatch cost by ~20x. Its conclusion: at batch size 1 the lever is **dispatch count, not kernel
+  quality**; dropping dispatches 876 -> 564 with unchanged shaders gained **53%** (TTFT 71.4 -> 41.6 ms).
+
+This engine pays that synchronisation ~48 times per token instead of once, and the two reasons it cannot simply wait once
+are real: gate_up's result must reach the CPU silu before the down dispatch can be recorded, and the router needs the
+layer output before the next layer can be dispatched.
+
+So the ordered plan, in descending leverage:
+1. **Move silu onto the card** and record gate_up + silu + down as one command buffer with one submit and one fence per
+   layer. That halves the round trips (48 -> 24) and deletes the CPU activation, without touching the arithmetic.
+2. If that holds, the same reasoning extends to one submission per token once the router also runs on the card.
+3. Kernel micro-work (dp4a, position batching) stays last: 51 visits x 259-350 us is a ceiling of ~9-10 ms on a 79 ms
+   token, whereas the round trips alone are worth ~17 ms.
+
+Instrumentation committed so the next reader starts from numbers, not from "the moe takes a third".

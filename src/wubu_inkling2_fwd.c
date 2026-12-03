@@ -134,6 +134,8 @@ double in2_ms_setup, in2_ms_free, in2_ms_route;
 
 /* decode (per-token) expert split */
 double in2_tk_gu, in2_tk_act, in2_tk_dn, in2_tk_acc;
+long in2_cardn_card, in2_cardn_got, in2_cardn_zero, in2_cardn_calls;
+double in2_w_card, in2_w_tokbody;   /* wall clock: the card visit itself, and the whole per-token body */
 double in2_tk_route, in2_tk_region, in2_tk_zero;            /* >0 while a parallel row region is running: leaf timers must not accumulate */
 double in2_hires_now(void);
 double in2_ty_macs[256];
@@ -1956,6 +1958,23 @@ static void in2_parts_dump(void)
                 100.0 * (tk > ms ? in2_tk_act : in2_ms_act) / den,
                 100.0 * (tk > ms ? in2_tk_dn : in2_ms_dn) / den,
                 100.0 * (tk > ms ? in2_tk_acc : in2_ms_acc) / den, den);
+    if (getenv("IN2_CARDN")) {
+        extern long in2_cardn_card, in2_cardn_got, in2_cardn_zero, in2_cardn_calls;
+        fprintf(stderr, "CARDN total: experts asked %ld, taken by card %ld (%.1f%%), cpu fallback %ld (%.1f%%), visits with none %ld/%ld\n",
+                in2_cardn_got, in2_cardn_card, 100.0 * (double) in2_cardn_card / (in2_cardn_got ? (double) in2_cardn_got : 1),
+                in2_cardn_got - in2_cardn_card,
+                100.0 * (double) (in2_cardn_got - in2_cardn_card) / (in2_cardn_got ? (double) in2_cardn_got : 1),
+                in2_cardn_zero, in2_cardn_calls);
+    }
+    if (getenv("IN2_MOE_W")) {
+        const double tail = in2_moe_tail_sec;
+        const double all = tail + in2_moe_setup_sec;
+        fprintf(stderr, "MOEW wall: moe total %.3fs = setup %.3fs (%.0f%%) + tail %.3fs | card visits %.3fs (%.1f%% of total) | "
+                        "host-in-tail %.3fs (%.1f%%) | calls %ld\n",
+                all, in2_moe_setup_sec, 100.0 * in2_moe_setup_sec / (all > 0 ? all : 1), tail,
+                in2_w_card, 100.0 * in2_w_card / (all > 0 ? all : 1),
+                tail - in2_w_card, 100.0 * (tail - in2_w_card) / (all > 0 ? all : 1), in2_moe_calls_all);
+    }
     fprintf(stderr, "PARTS macs  : ");
     for (int i = 0; i < 64; ++i) if (in2_ty_macs[i] > 0.0) fprintf(stderr, "ty%d=%.2fG ", i, in2_ty_macs[i] / 1e9);
     fprintf(stderr, "\n");
@@ -6796,6 +6815,7 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
             }
             const int grp_ok = in2_moe_gpu_group(ctx, &L->gate_up, idx, got, x + (size_t) t * d, g, d, 2 * DFF,
                                                  L->gate_up.info ? L->gate_up.info->ggml_type : -1);
+            in2_w_card += in2_now() - _g0;   /* the visit itself, fence wait included */
             if (getenv("IN2_GPCNT")) {
                 static double _gs = 0.0; static long _gn = 0; static double _gx = 0.0;
                 #pragma omp atomic
@@ -6814,6 +6834,11 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
              * idle threads -- with IN2_VK_SPLIT unset this is exactly one pass over all `got` experts, as before. */
             const in2_moe_xargs xa = { ctx, L, idx, got, d, DFF, q2b, il, (int64_t) t, x, g, act, eo, gs };
             const int card_n = grp_ok ? in2_moe_card_n : 0;
+            if (getenv("IN2_CARDN")) { in2_cardn_card += card_n; in2_cardn_got += got; ++in2_cardn_calls; if (!card_n) ++in2_cardn_zero;
+                static long s_card, s_got, s_zero; s_card += card_n; s_got += got; if (!card_n) ++s_zero;
+                fprintf(stderr, "CARDN il=%d t=%d got=%d card=%d cpu=%d\n", il, t, got, card_n, got - card_n);
+                static int done; if (!done && s_got > 0 && il == 23 && t == 0) { done = 1; } }
+
 #ifdef _OPENMP
             #pragma omp parallel for num_threads(wubu_in2_threads()) schedule(dynamic) reduction(|:bad)
 #endif
