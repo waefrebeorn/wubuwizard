@@ -6619,3 +6619,42 @@ a different prompt and then reads as a mystery.
 `IN2_SECONDS`, `IN2_GEMM...`), and `quantized_dot_generic.c` was restored to its pre-experiment commit and verified by symbol count. So nothing here should
 reach the default lane -- but "should" is not evidence. The attribution test is a bisect of `in2_logits` over this session's commits, which is the next task,
 and until it runs the failure stays recorded as open rather than assumed stale.
+
+#### Decode is INSTRUCTION-bound: 1.62 instructions per weight, and that number *is* the speed (2026-12-03)
+
+Two corrections first, both of claims made earlier in this session:
+
+1. **"decode is at 84 % of the DRAM ceiling" is WRONG.** That used 3.70 GB/token, a prefill-scale figure from `0e530b93`. The engine's own per-token weight
+   demand is 1258.9 MB (`91592907`'s WEIGHTBYTES note; the printer has since been removed, so it is historical and unverified -- treat as indicative). At
+   11.5 tok/s that is 14.5 GB/s, about **27 % of DRAM**, not 84 %. So bandwidth was never the wall, which is exactly what the batching, block-outer and VNNI
+   experiments kept telling me from the other direction.
+2. **The bisect's "first bad commit" was misleading.** It named `91592907` (the maddubs expert route), but disabling *both* of that commit's routes does not
+   restore parity: none `2.277e-01`, `IN2_NO_IQ1S_Q8=1` `2.369e-01`, `IN2_NO_I2K_Q8=1` `2.189e-01`, both `2.611e-01`. A switch that does not move the result
+   has not been shown to cause it. The parity drift's cause is still open, and the bisect verdict is withdrawn pending a route-level attribution.
+
+**The measurement that reframes the problem** -- `perf stat` over a 4-token decode:
+
+    cpu_core instructions 31,565,173,089   cycles 10,128,369,961   IPC 3.12
+    => 7.89 G instructions/token
+
+With 1258.9 MB/token at 2.0625 bpw that is 4.88 G weights/token, so the engine spends **1.62 instructions per weight**. Issue rate = IPC 3.12 x 8 P-cores x
+3.0 GHz = 74.9 G inst/s, which predicts **104 ms/token** against the measured 90-94 ms. The fit is close enough to be the explanation, not a coincidence.
+
+So decode speed is governed by instructions per weight, and the curve is:
+
+    1.60 instr/weight -> 104.3 ms/token ->  9.6 tok/s   (today)
+    0.80 instr/weight ->  52.2 ms/token -> 19.2 tok/s
+    0.40 instr/weight ->  26.1 ms/token -> 38.3 tok/s
+    0.25 instr/weight ->  16.3 ms/token -> 61.3 tok/s   <-- Maya's 63.6 tok/s on this model lands here
+
+That last line is the useful one: the reference engine's published 63.6 tok/s on this same model is exactly what ~0.25 instructions per weight buys, so it is
+reproducible in principle on this box -- by cutting instructions, not bandwidth. And it explains the one real win of the whole session: routing experts through
+the maddubs kernels cut the IQ path from ~5 uops per 8 values to ~3 per 32 and paid **+7%**, which is the same lever moving in the same direction.
+
+Source for the frame (user-supplied, used as method not as fact): the NVBit-profiled 4-bit KV work reporting a ~7-instruction-per-byte issue budget on an
+H200, where the winning kernel stayed under it and hid decode behind loads. Our budget analogue is instructions per weight, measured at 1.62, with ~0.25 the
+reference engine's implied figure.
+
+**200 tok/s cannot come from this CPU.** It needs ~0.08 instructions per weight, which is not reachable when a weight must at minimum be loaded and expanded.
+That target is a GPU number: the card's 384 GB/s (derived: nvidia-smi memory clock 12001 MHz, GDDR7 128-bit) against 1.26 GB/token is ~305 tok/s of raw
+headroom, which is the only place 200 lives.
