@@ -42,6 +42,7 @@ static void   *g_iq_d[IQ2_SLOTS];
 static int64_t g_iq_id[IQ2_SLOTS];
 static size_t  g_iq_b[IQ2_SLOTS];
 static unsigned long long g_iq_use[IQ2_SLOTS];
+static unsigned char g_iq_own[IQ2_SLOTS];   /* 1 = we malloc'd it, 0 = it points into the residency arena */
 static unsigned long long g_iq_clock = 0;
 static std::mutex g_iq_lock;
 
@@ -87,6 +88,10 @@ static int64_t  g_iq_rows[IQ2_SLOTS];
  * Q6_K rows are 1890 bytes and Q8_0 rows are a multiple of 34: neither is 4-aligned, so every vector load in the
  * kernel was illegal and the byte-wise fallback ran at 34 GB/s against llama.cpp's 59 GB/s on the same tensor.
  * Padding is a one-time copy of data that is already being copied in. */
+static unsigned long long g_iq_res_hit;   /* how many submissions were served straight from the arena */
+
+extern "C" void *wubu_cuda_res_pool_get(long long ident, unsigned long long *bytes);
+
 static int iq2_slot_get_locked(int64_t ident, const void *h, size_t bytes, size_t row_bytes, size_t block_bytes)
 {
     iq2_tables_init();
@@ -101,12 +106,35 @@ static int iq2_slot_get_locked(int64_t ident, const void *h, size_t bytes, size_
         if (g_iq_id[i] == ident && g_iq_b[i] == bytes && g_iq_stride[i] == stride &&
             g_iq_bstride[i] == bstride) { g_iq_use[i] = ++g_iq_clock; ++g_iq_hit; return i; }
     }
+    /* Residency first: if the caller already put this tensor in the arena there is nothing to copy, nothing to repack and
+     * nothing to free. The slab is raw file layout, so the stride is the row bytes and the block stride is the bare block
+     * size -- the kernels must read unaligned, which is the price of holding the whole model on the card. */
+    {
+        unsigned long long ab = 0;
+        void *ap = wubu_cuda_res_pool_get((long long) ident, &ab);
+        if (ap && ab == (unsigned long long) bytes) {
+            int sl;
+            if (g_iq_n < IQ2_SLOTS) sl = g_iq_n++;
+            else {
+                sl = 0;
+                for (int i = 1; i < g_iq_n; ++i) if (g_iq_use[i] < g_iq_use[sl]) sl = i;
+                if (g_iq_d[sl] && g_iq_own[sl]) cudaFree(g_iq_d[sl]);
+            }
+            g_iq_d[sl] = ap; g_iq_own[sl] = 0;
+            g_iq_id[sl] = ident; g_iq_b[sl] = bytes;
+            g_iq_stride[sl] = row_bytes; g_iq_bstride[sl] = block_bytes;
+            g_iq_rows[sl] = (int64_t) rows; g_iq_use[sl] = ++g_iq_clock;
+            ++g_iq_res_hit;
+            return sl;
+        }
+    }
+
     int slot;
     if (g_iq_n < IQ2_SLOTS) slot = g_iq_n++;
     else {
         slot = 0;
         for (int i = 1; i < g_iq_n; ++i) if (g_iq_use[i] < g_iq_use[slot]) slot = i;
-        if (g_iq_d[slot]) { cudaFree(g_iq_d[slot]); g_iq_d[slot] = NULL; }
+        if (g_iq_d[slot]) { if (g_iq_own[slot]) cudaFree(g_iq_d[slot]); g_iq_d[slot] = NULL; }
     }
     if (!g_iq_up++) atexit(iq2_stats);
     if (cudaMalloc(&g_iq_d[slot], stride * rows) != cudaSuccess) { g_iq_d[slot] = NULL; return -1; }
@@ -122,6 +150,7 @@ static int iq2_slot_get_locked(int64_t ident, const void *h, size_t bytes, size_
         cudaFree(raw);
         if (e != cudaSuccess) return -1;
     }
+    g_iq_own[slot] = 1;
     g_iq_id[slot] = ident; g_iq_b[slot] = bytes; g_iq_use[slot] = ++g_iq_clock;
     g_iq_stride[slot] = stride; g_iq_bstride[slot] = bstride; g_iq_rows[slot] = (int64_t)rows;
     return slot;

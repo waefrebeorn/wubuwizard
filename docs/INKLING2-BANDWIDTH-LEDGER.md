@@ -3271,3 +3271,24 @@ whatever is left is attention, routing and KV.
 Still open, measured and not hidden: the lane's slot cache allocates its OWN repacked copy per tensor, so a single process
 cannot hold all 384 submissions (11 GB) even with the arena full -- that is why this ran one layer per process. Consuming the
 arena without a copy is the next architecture step, and it is now the only thing between 13.28 ms and a resident engine.
+
+#### The arena is consumed directly: 24 layers, one process, 12.99 ms/token (2026-12-02)
+
+`iq2_slot_get_locked` now checks the residency arena BEFORE allocating anything. A hit registers the slab itself:
+
+    g_iq_d[slot] = arena_pointer;  g_iq_own[slot] = 0;
+    g_iq_stride[slot] = row_bytes; g_iq_bstride[slot] = block_bytes;   /* raw file layout, no repack */
+
+so there is no H2D copy, no `repack_blocks_kernel`, and nothing to free (eviction only frees when `g_iq_own`). The kernels
+read unaligned blocks, which is the price of holding the whole model instead of a working set -- and it costs almost nothing:
+ty22 0.940 -> 0.939 ms, ty16 0.481 -> 0.480, ty19 0.334 -> 0.351, ty17 0.472.
+
+    one process, all 24 layers:  exit 0, 24/24 parity OK, 12.99 ms/token -> 77.0 tok/s MoE ceiling
+    mean 0.541 ms/layer
+
+This is the measurement that could not be made an hour ago: the same run died at layer 19 with `lane_submit` rc=-5 because the
+lane was keeping its own repacked copy of every tensor (~11 GB of copies against 7.97 GB). The proof that the copies are gone
+is that the run completes at all with a 7.25 GB arena already resident.
+
+That closes the loop on "no engine path consumes the arena": the lane consumes it now, by ident, and returns exact results
+against the tree's dequantiser for every type in the file.
