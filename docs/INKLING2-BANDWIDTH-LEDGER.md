@@ -2745,3 +2745,40 @@ the serial prologue (routing, attention glue, sampling) that no kernel change to
 The head is worth naming: **349 M weights a token is 18% of the work** and it is a single 151552x2304 matvec that row-splits
 across 8 threads once per token -- the least parallel phase in the token and the second-largest term. That, not the experts,
 is where the next 2.5x most plausibly lives.
+
+### What llama.cpp actually does, read from its source, and how much of this model fits (2026-12-02)
+
+The engine's GPU lanes are all **per-op**: a matvec goes to the card, synchronises, comes back. Every one of them lost. That
+is not how llama.cpp works, and the source says so plainly (`/home/wubu/opt/llama.cpp`, ba16f3f, 1 Dec 2026):
+
+* `src/llama-model.cpp:1923` -- `const int i_gpu_start = std::max(n_layer_all + 1 - n_gpu_layers, 0);` : offload is assigned
+  **per layer**, and the GPU takes the *last* N layers.
+* `src/llama-model.cpp:1944` -- `pimpl->dev_layer[il] = get_layer_buft_list(il);` : each layer gets ONE backend, and every
+  tensor in it is allocated in that backend's buffer once, at load.
+* `tools/llama-bench/llama-bench.cpp:1250` -- `--n-cpu-moe` is implemented as a per-layer regex
+  `llm_ffn_block_regex(i, LLM_FFN_EXPS_REGEX)` mapped to `ggml_backend_cpu_buffer_type()` : the *expert tensors* of a layer
+  are demoted to RAM while the rest of the layer stays on the card.
+* The graph is then split at backend boundaries by the scheduler, so a CPU/GPU boundary costs **one copy per boundary**, not
+  one per op.
+
+Two consequences, both of which invalidate claims written earlier today:
+
+1. **Weights are resident for the whole run.** Nothing is uploaded per token. My "the crossing is 11.9 ms/token" number is an
+   artifact of the per-op design, not a property of the hardware.
+2. **This model fits, nearly.** Computed from the GGUF offset table (authoritative -- consecutive tensor offsets, not a
+   per-type estimate): 8.47 GB of tensor payload, globals (embedding/head/norms) 0.49 GB, **per-layer mean 333 MB** (min 255,
+   max 427). With 8151 MiB of VRAM, 19.1 MB of KV at this context and 250 MB of scratch:
+
+       22 of 24 layers resident = 7.47 GB, leaving 0.51 GB (2 layers) on the CPU
+
+   which is exactly `-ngl 22`. The earlier statement "8.49 GB of weights against 8.15 GB, the throwaway ~4% is what forces
+   every gather" was the right arithmetic on the wrong object: it compared the *whole file* to VRAM instead of asking how many
+   **layers** fit, which is the question llama.cpp asks.
+
+Type volumes for the resident set, from the same table: ty42 1.62 GB (17 tensors), ty40 1.34 (7), ty16 1.23 (7), ty17 1.18 (6),
+ty22 1.09 (5), ty19 0.80 (6), ty23 0.49 (2), ty8 0.38 (85). A layer-resident backend therefore needs GEMV kernels for
+ty42/40/16/17/22/19/23/8 -- the engine has 19, 16 and 8 today, which is why the plan is a kernel ladder, not a switch.
+
+Projection for 22/24 layers resident: the pinned IQ1_S kernel measured 121.86 G weights/s against the CPU's 42.7, so a
+22/24-resident token is roughly 115 ms x (22/24/2.8 + 2/24) = **~47 ms, ~21 tok/s** -- and that is before CUDA graphs, which
+NVIDIA measures at 1.2x on top.
