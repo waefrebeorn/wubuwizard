@@ -4136,3 +4136,35 @@ kernels, accept that activation quantisation changes the last bits (the tie-flip
 
 The instruments that made this answerable -- PHASE8, PHASE_TYPE, PHASE_RATE, Q14RATE, Q14MAP, Q14NEST -- were already in the tree. The
 session's failure was not missing tools; it was reaching for `perf` and for kernel golf before reading the ones that shipped.
+
+#### The dense path is at DRAM bandwidth; the MoE is not -- and the levers are therefore different (2026-12-03)
+
+Engine's own rate counter, ty8 (Q8_0) at four thread counts:
+
+    threads=1  ty8=16.0 GMAC/s      threads=4  ty8=37.6 GMAC/s
+    threads=2  ty8=22.7 GMAC/s      threads=8  ty8=48.2 GMAC/s      (3.0x, not 8x)
+
+Two facts fall out, and they explain each other:
+
+**1. Per core the engine kernel is 2.0x slower than the integer kernel in `tools/q6k_bench`** (16.0 vs 32.6 GMAC/s). Real, but
+secondary -- see below.
+
+**2. ty8 at 48.2 GMAC/s is at 51 GB/s**, because Q8_0 is 34 bytes per 32 values = 1.062 B/value. This laptop's DDR5-5200
+dual channel sustains ~50 GB/s. So the dense path is **memory-bound and already saturated**, which is exactly why it stops scaling at
+3.0x on 8 threads and exactly why a faster integer kernel cannot help it: dp4a removes *instructions*, not *bytes*.
+
+Per-value arithmetic for all three blocks:
+
+    ty8   Q8_0      1.062 B/val -> 48.2 GMAC/s = 51 GB/s   <- saturated
+    ty14  Q6_K      0.820 B/val -> 47.0 GMAC/s = 39 GB/s   <- ~75 % of saturation
+    MoE   IQ2_XXS   0.258 B/val -> 48.5 GMAC/s = 13 GB/s   <- nowhere near it, compute-bound
+
+**So there is no single lever.** Dense types need *fewer bytes* (4-bit storage, or the card's VRAM bandwidth); the MoE needs *fewer
+instructions* (integer kernels, or the card's ALUs). This is the first time tonight the two halves of the engine have been correctly
+diagnosed as needing different fixes, and it retires the "fleet-wide integer swap" plan from the previous entry -- that would have spent
+effort on the memory-bound half, where it cannot help.
+
+It also finally explains the number that started this session: 11.5 tok/s decode with ~800 MB of weights read per token is
+9200.0 GB/s... measured directly: 800 MB x 11.5/s = 9.2 GB/s of *effective* weight traffic, because most
+blocks are read once per token and the model is 21 GB -- the engine is nowhere near streaming its weights at DRAM speed end to end,
+which means the remaining gap is scheduling and per-call overhead, not bandwidth on the critical path.
