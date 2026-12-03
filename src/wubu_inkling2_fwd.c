@@ -3539,6 +3539,13 @@ int in2_matvec_quant(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off
     const double _q1 = in2_now();
     if (n_in == 2304 && n_out == 8192) {
         g_head_calls++; g_head_sec += _q1 - _q0;
+        /* The head owns a card kernel (g_q_fn[3], IQ4_XS through the f32-activation path) but every GPU gate also
+         * requires !omp_in_parallel(). If the head is called from inside a region it silently runs on the CPU at a
+         * quarter of the rate, which is exactly what a 9 GB/s head looks like. */
+        if (getenv("IN2_HEADDIR"))
+            fprintf(stderr, "HEADDIR in_parallel=%d thr=%d gpu_q=%s headcalls=%ld\n",
+                    omp_in_parallel(), omp_get_thread_num(), getenv("IN2_GPU_Q") ? getenv("IN2_GPU_Q") : "(unset)",
+                    (long) g_head_calls);
         /* IN2_DUMP_LOGITS: this is the path the LM head actually takes (Q8_0 direct from the mapping), so the probe
          * belongs here -- wiring it only at the nt dispatcher produced no output at all, which is how a documented
          * flag can be dead. max@index plus the nonzero count separates "flat because zero" from "flat because the
@@ -3641,7 +3648,12 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
 
     /* Whole-tensor quantised GPU GEMV, single token, no slice: the same shape the CPU row loop computes. */
     if (getenv("IN2_GPU_Q") && !g_in2_no_gpu && nt == 1 && t && t->info && t->info->name[0] &&
-        strstr(t->info->name, "exps") == NULL && !omp_in_parallel()) {
+        strstr(t->info->name, "exps") == NULL &&
+        /* The head (IQ4_XS, 240 MB a token) is issued from INSIDE the parallel region on all eight threads -- HEADDIR
+         * measured in_parallel=1 with gpu_q=1 on every chunk -- so !omp_in_parallel() shut it out of its own kernel and
+         * it ran on the CPU at ~9 GB/s, a third of the whole token. The lane is already serialised by g_lane_mutex, so
+         * the head is allowed through from inside a region when IN2_HEAD_GPU is set; everything else keeps the rule. */
+        (!omp_in_parallel() || (t->info->ggml_type == 23 && getenv("IN2_HEAD_GPU")))) {
         const int qty = t->info->ggml_type;
         /* Bisect the end-to-end divergence by type: the per-kernel parity table (4.8e-07 Q8_0, 1.3e-06 Q6_K) says the
          * kernels are right, so if one type alone lands the token gate and the other does not, the fault is in the

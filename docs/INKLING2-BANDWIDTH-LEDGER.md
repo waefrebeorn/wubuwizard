@@ -8093,3 +8093,31 @@ The down projection is also now measured properly under the card default: IN2_DO
 (5.190 -> 2.730 s over 32 tokens) and the region with it (5.408 -> 3.697 s), and the end-to-end rate does not move (9.00 vs
 9.02) -- so dn is not on the critical path at all, and the residency work I planned for it would buy nothing. That is a
 cancelled task, not a deferred one.
+
+#### The head is not the OUTSIDE: it is already eight-way parallel and moving it to the card is +1.5 % (noise)
+
+Two measurements, one of which corrects the entry above.
+
+HEADDIR proved a real structural fact: every head chunk is issued with `in_parallel=1 thr=7 ... gpu_q=1`, so the head is
+inside the parallel region on all eight threads and every GPU gate's `!omp_in_parallel()` shut it out of its own kernel
+(`g_q_fn[3]`, IQ4_XS through the f32-activation path). IN2_HEAD_GPU lets type 23 through from inside a region, which is
+safe because the lane is already serialised by g_lane_mutex. Measured warm, 128 tokens, two rounds:
+
+    base      8.77 / 8.95 tok/s
+    head-gpu  9.13 / 9.05 tok/s      +1.5 %, inside the noise
+
+That is the second measurement and it kills the conclusion I drew from the first. If the head were 26 ms of an 82 ms token
+-- a third of the wall, as its thread-time and its 9 GB/s implied -- then moving it to a kernel that reads the same bytes at
+a hundred GB/s would be worth far more than 0.2 ms. It is not, so the head was never 26 ms of wall: PHASE_HEAD's 0.629 s
+over 24 tokens is a THREAD-TIME sum across eight threads, and its wall share is ~3.3 ms. Eight CPU threads at ~9 GB/s each
+is ~72 GB/s aggregate, which is already the card's neighbourhood -- the head needed no rescue, and the 9 GB/s figure that
+looked alarming was per thread, not for the work.
+
+So the OUTSIDE block is still unattributed, and the reason is now specific: every phase counter in this engine accumulates
+thread-time, and thread-time divided by eight threads is not wall unless the work is perfectly balanced. The next instrument
+is not another counter of that kind -- it is a thread-0 wall timer around the layer-loop sections that lie outside the moe
+call and outside in2_matvec_nt. Until OUTSIDE is broken down with wall numbers, any statement about what it contains is a
+guess, and this round produced two wrong guesses in a row from exactly that class of arithmetic.
+
+IN2_HEAD_GPU stays as an opt-in (it is not a regression, it is simply not a win) and IN2_HEADDIR stays as the probe that
+shows where the head is issued from.
