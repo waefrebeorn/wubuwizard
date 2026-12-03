@@ -5981,3 +5981,22 @@ No gain, although the work *does* disappear:
 21 % less work and 0 % less wall time is a load-imbalance signature: the OpenMP loop's critical path is unchanged because the remaining CPU experts
 still bill the slowest thread. That is the next thing to fix, and it is a scheduling problem, not a kernel problem -- the arithmetic is already
 proven on both sides.
+
+#### Correction: the missing 21% is NOT load imbalance -- the card group is a net loss at decode (2026-12-03)
+
+The previous entry offered load imbalance as the explanation for "21 % less work, 0 % less wall time". Tested directly, and the explanation is
+wrong:
+
+                    1 thread          8 threads
+    default         2.56 tok/s        10.94 tok/s
+    IN2_MOE_GROUP=1 2.56 tok/s        10.02 tok/s
+
+At one thread the two configurations are identical to two decimals, which means the card group **is not executing at all** in that configuration --
+the `got > 1` branch takes a different road, consistent with the down counter going silent at one thread earlier. And at eight threads the group
+path is 8 % *slower*, not equal. So there is no hidden saving to recover: the work removed from the CPU is real, the synchronisation added costs
+more than it, and the honest statement is that this path loses at decode today.
+
+Two things follow. First, the engine's own variance is around 5 % between runs (10.43 -> 10.94 for the same command), so any decode claim needs
+interleaved repeats or it cannot be distinguished from noise -- this project has been burned by exactly that before. Second, the card group needs
+to be made *cheaper per call* before it can win anywhere: at 0.13 ms for 8 experts it still loses to eight CPU threads doing the same experts in
+parallel, which means the comparison is not arithmetic at all but 8-way CPU parallelism against one serialised device lane.
