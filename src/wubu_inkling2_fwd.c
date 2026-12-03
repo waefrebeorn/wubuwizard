@@ -135,6 +135,7 @@ double in2_ms_setup, in2_ms_free, in2_ms_route;
 /* decode (per-token) expert split */
 double in2_tk_gu, in2_tk_act, in2_tk_dn, in2_tk_acc;
 long in2_cardn_card, in2_cardn_got, in2_cardn_zero, in2_cardn_calls;
+double in2_dn_stage_s; long in2_dn_n;
 double in2_w_card, in2_w_tokbody;   /* wall clock: the card visit itself, and the whole per-token body */
 double in2_tk_route, in2_tk_region, in2_tk_zero;            /* >0 while a parallel row region is running: leaf timers must not accumulate */
 double in2_hires_now(void);
@@ -1968,6 +1969,8 @@ static void in2_parts_dump(void)
     }
     if (getenv("IN2_MOE_W")) {
         const double tail = in2_moe_tail_sec;
+        if (in2_dn_n) fprintf(stderr, "DNWSTAGE host staging for the card down: %.3fs over %ld layer-visits (%.0f us each)\n",
+                               in2_dn_stage_s, in2_dn_n, 1e6 * in2_dn_stage_s / (double) in2_dn_n);
         const double all = tail + in2_moe_setup_sec;
         fprintf(stderr, "MOEW wall: moe total %.3fs = setup %.3fs (%.0f%%) + tail %.3fs | card visits %.3fs (%.1f%% of total) | "
                         "host-in-tail %.3fs (%.1f%%) | calls %ld\n",
@@ -6908,6 +6911,7 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
             }
             if (q2b || nv4b) {
                 if (getenv("IN2_DN_W")) { static int o_; if (o_ < 2) { ++o_; fprintf(stderr, "DNBLOCK enter ty_dn=%d q2b=%d nv4b=%d got=%d\n", ty_dn, q2b, nv4b, got); } }
+                const double _st0 = in2_now();
                 const int64_t rb_dn = gguf_raw_size(ty_dn, DFF);
                 const unsigned long long wb_dn = (unsigned long long)rb_dn * (unsigned long long)d;
                 long long ids42[32];
@@ -6964,6 +6968,7 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                             wubu_vk_q20_group ? "yes" : "no",
                             in2_qsym_any(nv4b ? "wubu_cuda_resident_nvfp4_multi" : "wubu_cuda_resident_q2_multi") ? "yes" : "no");
                 }
+                if (getenv("IN2_DN_W")) { in2_dn_stage_s += in2_now() - _st0; ++in2_dn_n; }
                 if (ok42) {
                     void *fnm = in2_qsym_any(nv4b ? "wubu_cuda_resident_nvfp4_multi" : "wubu_cuda_resident_q2_multi");
                     typedef int (*multi_sig)(int, const long long *, const void *const *, const unsigned long long *,

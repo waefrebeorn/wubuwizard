@@ -8620,3 +8620,21 @@ down projection consumes, over 8 experts x 1152:
 154 us warm is the submit+fence round trip, not the arithmetic, so on its own the shader is a 154 us LOSS per layer.
 It only pays as part of the one-command-buffer fusion (gate_up -> act -> down, one fence), which is why it is committed
 as a shader plus a lane entry and NOT wired into the hot path yet.
+
+#### A round trip costs ~630 us: measured by offloading one 100 us op
+
+Like-for-like, 20 tokens, two alternating reps, identical call count (960) on both arms:
+
+    cpu-dn   moe 4.052 / 3.983 s   card 3.157 / 3.094 s   host 0.873 / 0.868 s
+    card-dn  moe 4.666 / 4.675 s   card 3.100 / 3.111 s   host 1.545 / 1.543 s
+
+Card device time is IDENTICAL (3.10 s) and the call count is IDENTICAL (960), so nothing about the kernels changed.
+Every bit of the 0.67 s regression is host wall time, and it is NOT the staging: DNWSTAGE measures the whole per-visit
+staging region (eight slab mappings + the Q8_0 requantisation of every expert's activation) at **8 us per layer-visit,
+0.008 s for the run**. The remaining ~630 us per visit is the submit+fence round trip of the down call itself.
+
+That is the number the whole plan hangs on. A round trip on this box costs ~630 us while the operation it carries is
+worth ~100 us, so ANY op offloaded as its own submission loses by roughly 6x. Offloading is only ever a win when the op
+rides inside a submission that was happening anyway -- which is precisely the one-command-buffer fusion (gate_up -> act
+-> down) this series is building toward, and it explains, in one number, every "card path is slower" result recorded in
+this ledger so far (down on card, iq_group probe, per-expert probes, the split sweep).
