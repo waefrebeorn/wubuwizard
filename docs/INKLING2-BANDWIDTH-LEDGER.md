@@ -5350,3 +5350,20 @@ investigation goes, not into the arithmetic.
 
 State: `IN2_DOWN_CARD` still off by default; `IN2_DN_PARITY` retained and now green; expert work with the card down measured at 4.992 s against
 9.190 s CPU-side with `dn` 13.7 % of it.
+
+#### The zero is the generated token, not a lost slot: decode gives flat logits while prefill is exact (2026-12-03)
+
+Clarified by counting: `n_gen = 1`, so `IDS: <prompt...> 0` means **the one generated token is 0** -- argmax over a flat/zero logit vector, not a
+missing write. Everything printed before it is the echoed prompt, which is why "the last token differs" looked like a lost output.
+
+So the split is now precise:
+* **prefill arithmetic:** exact. `DNPARITY rel = 1.3e-07 .. 2.3e-07`, gate/up at 8.5e-08 .. 1.6e-07.
+* **the single decode step:** produces flat logits, so the first generated token is always `0`.
+
+That isolates it to the decode branch, a different code path from the prefill block the parity probe sits in -- the probe never covers it, which is
+exactly why timing and parity both looked solved. `IN2_DUMP_LOGITS` printed nothing in either configuration, so it is not (or no longer) wired
+to the decode path and needs fixing before it can be used as evidence.
+
+Next step is narrow: instrument the decode branch's down projection the way `:6164` was instrumented, and check whether `q2b` (or the multi
+call it enables) is even reachable there. If decode takes a separate per-expert loop, `IN2_DOWN_CARD` cannot affect it and the flat logits have a
+different cause -- a shared buffer sized for the prefill shape is the first suspect.
