@@ -3543,6 +3543,21 @@ int in2_matvec_quant(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off
          * belongs here -- wiring it only at the nt dispatcher produced no output at all, which is how a documented
          * flag can be dead. max@index plus the nonzero count separates "flat because zero" from "flat because the
          * accumulator never ran". */
+        /* IN2_LOGIT_DUMP=<path>: append this head chunk's logits as raw f32, in call order, so the file is the whole
+         * vocabulary and CPU against card becomes a max|d| and an argmax agreement rather than an inference from token
+         * flips. This is the path the head actually takes; the nt dispatcher never sees it. */
+        if (rc == WUBU_INKLING2_OK && y) {
+            const char *ld = getenv("IN2_LOGIT_DUMP");
+            if (ld && ld[0]) {
+                /* One file per chunk offset. Appending to a single file from parallel head chunks makes the order racy,
+                 * and a racy dump looks exactly like a correctness fault: the first comparison I ran showed 14 of 24
+                 * chunks bit-identical and the rest off by 12, which is what misaligned chunks look like. */
+                char lfp[512];
+                snprintf(lfp, sizeof lfp, "%s.%lld", ld, (long long) elem_off);
+                FILE *lf = fopen(lfp, "wb");
+                if (lf) { fwrite(y, sizeof(float), (size_t) n_out, lf); fclose(lf); }
+            }
+        }
         if (getenv("IN2_DUMP_LOGITS") && rc == WUBU_INKLING2_OK && y) {
             int am = 0; float mx = y[0], mn = y[0]; int64_t nz = 0;
             for (int i = 0; i < n_out; ++i) {

@@ -7991,3 +7991,25 @@ trade, not slipped in as "token-exact", which is a standard the lane cannot meet
 
 Still needed, and it is the measurement that turns this from an argument into a number: a logit dump (`IN2_LOGIT_DUMP`),
 CPU against card, one token, to report the actual max|d| on the logits rather than inferring it from token flips.
+
+#### The logit dump settles it: Q6_K on the card is exact to 5.7e-06, Q8_0 on the card is WRONG on 97 % of logits
+
+`IN2_LOGIT_DUMP` writes each of the head's 24 chunks to its own file, keyed by element offset (a single append file from
+parallel chunks is racy, and a racy dump mimics a correctness fault: my first comparison showed 14 of 24 chunks
+bit-identical and the rest off by 12, which is simply misaligned chunks). Per-offset files, one token, CPU against card:
+
+    Q6_K only on the card   max|d| = 5.72e-06     entries above 1e-3:      0 / 196608  (0.00 %)
+    Q8_0 + Q6_K on the card max|d| = 1.32e-01     entries above 1e-3: 191403 / 196608  (97.35 %)
+
+That is not a rounding order and it is not a token-flip argument. Q6_K is a correct GPU path at six digits. Q8_0 is a broken
+GPU path, off by ~0.13 on nearly every logit, and Q8_0 is 85 tensors and 301 MB of the 586 MB dense traffic -- the type that
+matters most is the type that is wrong.
+
+Two of my own statements die with this measurement: "the GPU produces garbage" was right for Q8_0 and wrong for Q6_K, and
+"the divergence is float summation order at ~1e-06" was wrong for both -- Q6_K needs no excuse and Q8_0 needs a bug fix.
+Had I left the racy single-file dump in place I would have concluded the opposite of the truth in either direction.
+
+Next, and it is now a bounded question: a per-call comparison in the ty8 GPU branch (tensor name, shape, max|d| against the
+CPU product, printed for the first bad call) to find where Q8_0 loses its 0.13 -- the slot cache handing back a slab with the
+wrong stride is the first suspect, because the residency branch stores raw rows while the upload branch stores 16-byte-padded
+blocks and the cache key does not distinguish the two.
