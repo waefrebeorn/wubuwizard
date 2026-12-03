@@ -501,8 +501,8 @@ int main(int argc, char **argv)
         const int Kcap = getenv("IN2_LOOKUP_K") ? atoi(getenv("IN2_LOOKUP_K")) : 4;
         const int ramp = getenv("IN2_LOOKUP_RAMP") ? atoi(getenv("IN2_LOOKUP_RAMP")) : 0;
         int K = ramp ? 2 : Kcap;
-        if (K > 16) K = 16;                       /* draft[16] / feed[17] bound the gear */
-        if (Kcap > 16) fprintf(stderr, "LOOKUP: K capped at 16 (draft array bound)\n");
+        if (K > 64) K = 64;                       /* draft[64] / feed[65] bound the gear */
+        if (Kcap > 64) fprintf(stderr, "LOOKUP: K capped at 64 (draft array bound)\n");
         if (K > 0) fprintf(stderr, "LOOKUP: spec loop enabled; batched n_tok>1 verify verified bit-identical to sequential at warm=13 (see IN2_BATCH_PROBE). Accept stats below.\n");
         /* Sized to the CAP, not to the current gear: with the ramp the gear grows after this point, and a buffer sized for
          * the first gear lets a later verification write (K+1) rows into 3 -- silent corruption, and the first ramp run did
@@ -533,7 +533,7 @@ int main(int argc, char **argv)
             used_cache = 1;
             toks[n] = pick_token(logits, cfg.vocab_size); ++n; ++produced;
             /* draft: longest suffix of the history seen earlier, take up to K tokens that followed it */
-            int nd = 0, draft[16];
+            int nd = 0, draft[64];
             if (produced < n_gen) {
                 for (int len = 8; len >= 1 && nd == 0; --len) {
                     if (n - len - 1 < len) continue;
@@ -549,7 +549,7 @@ int main(int argc, char **argv)
             if (nd <= 0) { fflush(stdout); continue; }
             /* verify: feed position n-1 (the token just emitted, not yet processed) plus the drafts. Row q is the
              * prediction for the token at position n+q, which is draft q. */
-            int feed[17];
+            int feed[65];
             feed[0] = toks[n - 1];
             for (int q = 0; q < nd; ++q) feed[q + 1] = draft[q];
             in2_state_save();
@@ -568,7 +568,7 @@ int main(int argc, char **argv)
             }
             n_drafted += nd; n_accepted += acc;
             if (ramp) {
-                if (nd > 0 && acc == nd) { K += 2; if (K > 16) K = 16; if (K > Kcap) K = Kcap; }
+                if (nd > 0 && acc == nd) { K += 2; if (K > 64) K = 64; if (K > Kcap) K = Kcap; }
                 else if (nd > 0) K = 2;                     /* missed: back to first gear, the long draft was wasted work */
                 if (K < 2) K = 2;
             }

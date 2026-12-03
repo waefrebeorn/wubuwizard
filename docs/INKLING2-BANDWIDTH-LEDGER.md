@@ -6283,3 +6283,32 @@ front. The next step is lazy per-visit growth, and the 4.4x is the number it has
 
 Also verified in the same session: `IN2_KV_POS=8192` runs **1471 tokens to depth 1479** at 12.78 tok/s with 1202 drafts accepted (100 %), i.e. generation
 crosses the old 1024-row ceiling correctly rather than clamping.
+
+#### 200 tok/s is a token-batching problem: the engine already commits 4.35 tokens per forward and gets 11.5 tok/s (2026-12-03)
+
+Measured on the lookup path, 48 tokens, K=12 against K=64:
+
+    K=12   0.23 fwd/token   41 accepted (100 %)   11.52 tok/s
+    K=64   0.23 fwd/token   41 accepted (100 %)   11.51 tok/s
+
+**0.23 forwards per token means 4.35 tokens are committed per forward pass.** The gear size changes nothing because the drafter, not K, bounds the
+draft length on this text. So speculative decoding is already doing its job -- four tokens for one weight stream -- and the throughput is still 11.5 tok/s.
+Working backwards: 4.35 tokens per pass at 11.5 tok/s is **0.378 s per verification pass**, i.e. ~87 ms for every token *inside* the pass, against 78 ms
+for a single-token decode step.
+
+That is the finding that matters: **the verification pass costs time proportional to the number of tokens it verifies.** A batched forward over 5 tokens
+does not stream the expert weights once for all five -- it streams them five times. Cross-checked against the prefill sweep already in this file: 16 tokens
+in 1.17 s is 73 ms/token, and 16 x 0.078 s = 1.25 s, so a 16-token prefill is 16 single-token decodes, not one amortised pass.
+
+Consequence, stated as arithmetic rather than as a hope: at 78 ms per weight stream, **200 tok/s requires 15.6 tokens committed per stream**. The drafter
+already delivers 4.35. The missing factor of 3.6x is a **token-batched expert matvec** -- for each expert, read its slab once and multiply it against every
+token row that selected it, instead of looping tokens outside the weight read. That is GEMV -> GEMM with the token dimension inside the loop, and it is the
+only change that can move this number, because every other lever has already been measured to be at its ceiling.
+
+This is also exactly what the reference engines do: `MUL_MAT_ID` exists precisely to compute one expert against a *set* of token rows, and llama.cpp's
+few-row MMQ (PR #32065) targets the 2-24 token regime by making a block compute one expert for many rows. The engine is shaped like a GEMV and is being
+asked to behave like a GEMM.
+
+The literature also warns what not to expect: "Speculative Decoding: Performance or Illusion?" (MLSys 2026) finds verification by the target model
+dominates execution and acceptance length varies markedly by workload -- so the win has to come from making verification cheap per token, not from longer
+drafts. Longer drafts without batched verification just multiply the 87 ms.
