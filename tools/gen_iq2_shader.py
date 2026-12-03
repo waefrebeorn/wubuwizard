@@ -582,7 +582,139 @@ void main() {
 """
 
 
-def build(head_text, tables_text, body, out_path, split, group):
+
+POS_MAIN = r"""
+/* ---------- position-batched expert GEMV: four activation rows per weight block ----------
+ * A verify pass asks one expert's weights for several rows at once, so the grid/sign decode is hoisted out of the row
+ * loop and each sub-group's eight weights are multiplied against four activation rows. The four accumulators are the
+ * lanes of a vec4 (not an array indexed by a loop variable): an array there is a local-memory candidate, and the first
+ * version of this kernel was numerically wrong as well as slow, so nothing here is left to the compiler to place. */
+layout(set = 0, binding = 5) readonly buffer Expo { uint expo[]; };   /* row base of each expert in this launch */
+layout(push_constant) uniform PC4 { uint n_out; uint nblk; uint n_exps; uint n_pos; uint astride; uint asstride; uint ystride; } pc4;
+
+shared float part0[SPLIT * ROWS_PER_WG];
+shared float part1[SPLIT * ROWS_PER_WG];
+shared float part2[SPLIT * ROWS_PER_WG];
+shared float part3[SPLIT * ROWS_PER_WG];
+
+/* Eight weights against one activation row, at the word offset `abase`. */
+float g8p(uint g0w, uint g1w, uint s, uint abase) {
+    const uint a0 = uint(a[abase]), a1 = uint(a[abase + 1u]);
+    int t = 0;
+    for (uint j = 0u; j < 4u; ++j) {
+        const int m = -int((s >> j) & 1u);
+        const int wv = int((g0w >> (8u * j)) & 0xFFu);
+        int av = int((a0 >> (8u * j)) & 0xFFu);
+        av = (av & 0x80) != 0 ? av - 256 : av;
+        t += ((wv ^ m) - m) * av;
+    }
+    for (uint j = 0u; j < 4u; ++j) {
+        const int m = -int((s >> (j + 4u)) & 1u);
+        const int wv = int((g1w >> (8u * j)) & 0xFFu);
+        int av = int((a1 >> (8u * j)) & 0xFFu);
+        av = (av & 0x80) != 0 ? av - 256 : av;
+        t += ((wv ^ m) - m) * av;
+    }
+    return float(t);
+}
+
+/* One 32-group. `gi` is BOTH the grid index and the activation word index -- that is exactly how grp() calls g8(). */
+void grp_acc(uvec2 aux, float d, uint gidx, inout vec4 acc) {
+    const float db = d * (0.5 + float(aux.y >> 28u)) * 0.25;
+    const uint st = pc4.astride, ss = pc4.asstride;
+    for (uint l = 0u; l < 4u; ++l) {
+        /* Two different indices, and conflating them was this kernel's bug: grp() hands g8 (aux.x >> 8l) & 0xFF as the
+         * GRID entry (0..255) and gidx * 8 + l*2 as the ACTIVATION word. Same-looking expression, different index. */
+        const uint gi = (aux.x >> (8u * l)) & 0xFFu;
+        const uint ab = gidx * 8u + l * 2u;
+        const uint scode = (aux.y >> (7u * l)) & 0x7Fu;
+        const uint s = (ssigns[scode >> 2u] >> ((scode & 3u) * 8u)) & 0xFFu;
+        const uint g0w = sgrid[gi * 2u], g1w = sgrid[gi * 2u + 1u];
+        acc += vec4(g8p(g0w, g1w, s, ab),
+                    g8p(g0w, g1w, s, ab + st),
+                    g8p(g0w, g1w, s, ab + 2u * st),
+                    g8p(g0w, g1w, s, ab + 3u * st))
+             * db * vec4(as_[gidx], as_[ss + gidx], as_[2u * ss + gidx], as_[3u * ss + gidx]);
+    }
+}
+
+void block_acc(uint wb, uint b, inout vec4 acc) {
+    const uint p4b = wb * 4u;
+    const uvec4 q0 = p4[p4b + 0u], q1 = p4[p4b + 1u], q2 = p4[p4b + 2u], q3 = p4[p4b + 3u];
+    const float d = wd[wb];
+    const uint g = b * 8u;
+    grp_acc(q0.xy, d, g + 0u, acc); grp_acc(q0.zw, d, g + 1u, acc);
+    grp_acc(q1.xy, d, g + 2u, acc); grp_acc(q1.zw, d, g + 3u, acc);
+    grp_acc(q2.xy, d, g + 4u, acc); grp_acc(q2.zw, d, g + 5u, acc);
+    grp_acc(q3.xy, d, g + 6u, acc); grp_acc(q3.zw, d, g + 7u, acc);
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    load_tables(tid, SPLIT * ROWS_PER_WG);
+    barrier();
+    const uint per = (pc4.n_out + uint(ROWS_PER_WG) - 1u) / uint(ROWS_PER_WG);
+    const uint ex = gl_WorkGroupID.x / per;
+    const uint row = (gl_WorkGroupID.x % per) * uint(ROWS_PER_WG) + tid / uint(SPLIT);
+    if (row >= pc4.n_out) return;
+    const uint lane = tid % SPLIT;
+    const uint nblk = pc4.nblk;
+    const uint ordinal = ex * pc4.n_out + row;
+    const uint sbase = (expo[ex] + row) * nblk;
+    const uint q = nblk / uint(SPLIT);
+    const uint b0 = lane * q;
+    const uint b1 = (lane == uint(SPLIT) - 1u) ? nblk : (lane + 1u) * q;
+    vec4 acc = vec4(0.0);
+    for (uint b = b0; b < b1; ++b) block_acc(sbase + b, b, acc);
+    part0[tid] = acc.x; part1[tid] = acc.y; part2[tid] = acc.z; part3[tid] = acc.w;
+    barrier();
+    if (lane == 0u) {
+        vec4 t = vec4(0.0);
+        for (uint i = 0u; i < uint(SPLIT); ++i) {
+            t.x += part0[tid + i]; t.y += part1[tid + i]; t.z += part2[tid + i]; t.w += part3[tid + i];
+        }
+        y[ordinal] = t.x;
+        y[pc4.ystride + ordinal] = t.y;
+        y[2u * pc4.ystride + ordinal] = t.z;
+        y[3u * pc4.ystride + ordinal] = t.w;
+    }
+}
+"""
+
+PROBE_MAIN = r"""
+layout(set = 0, binding = 5) readonly buffer Expo { uint expo[]; };
+layout(push_constant) uniform PC4 { uint n_out; uint nblk; uint n_exps; uint n_pos; uint astride; uint asstride; uint ystride; } pc4;
+shared float part[SPLIT * ROWS_PER_WG];
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    load_tables(tid, SPLIT * ROWS_PER_WG);
+    barrier();
+    const uint per = (pc4.n_out + uint(ROWS_PER_WG) - 1u) / uint(ROWS_PER_WG);
+    const uint ex = gl_WorkGroupID.x / per;
+    const uint row = (gl_WorkGroupID.x % per) * uint(ROWS_PER_WG) + tid / uint(SPLIT);
+    if (row >= pc4.n_out) return;
+    const uint lane = tid % SPLIT;
+    const uint nblk = pc4.nblk;
+    const uint ordinal = ex * pc4.n_out + row;
+    const uint sbase = (expo[ex] + row) * nblk;
+    const uint q = nblk / uint(SPLIT);
+    const uint b0 = lane * q;
+    const uint b1 = (lane == uint(SPLIT) - 1u) ? nblk : (lane + 1u) * q;
+    float a0 = 0.0, a1 = 0.0;
+    uint b = b0;
+    for (; b + 2u <= b1; b += 2u) { a0 += one_block(sbase + b, b); a1 += one_block(sbase + b + 1u, b + 1u); }
+    for (; b < b1; ++b) a0 += one_block(sbase + b, b);
+    part[tid] = a0 + a1;
+    barrier();
+    if (lane == 0u) {
+        float t = 0.0;
+        for (uint i = 0u; i < uint(SPLIT); ++i) t += part[tid + i];
+        y[ordinal] = t;   /* TEST: single write, byte-identical to the shipped kernel's output */
+    }
+}
+"""
+
+def build(head_text, tables_text, body, out_path, split, group, main_text=None):
     """Emit one shader. In group mode the retail main is replaced by the group main and the push-constant block is
     re-declared with n_exps, so the plain declaration has to go."""
     head = head_text.replace("#define SPLIT 4", "#define SPLIT %d" % split)
@@ -593,13 +725,14 @@ def build(head_text, tables_text, body, out_path, split, group):
         if pc not in head:
             raise SystemExit("push-constant declaration not found; group shader would declare two blocks")
         keep = body[:body.index("shared float part[")]
-        out_path.write_text(head.replace(pc, "") + tables_text + keep + GROUP_MAIN)
+        out_path.write_text(head.replace(pc, "") + tables_text + keep + (main_text or GROUP_MAIN))
     print("wrote %s (%d bytes)" % (out_path, len(out_path.read_text())))
 
 
 def main():
     global ARGS
     ap = argparse.ArgumentParser()
+    ap.add_argument("--npos", type=int, default=1, help="also emit the 4-row position-batched group shader")
     ap.add_argument("--split", type=int, default=4, help="threads per row used when no -DSPLIT is given")
     ap.add_argument("--type", choices=("xxs", "xs", "iq2s", "iq1s"), default="xxs", help="which 2-bit format to generate")
     args = ap.parse_args()
@@ -617,11 +750,16 @@ def main():
             w.append(signs[i] | (signs[i + 1] << 8) | (signs[i + 2] << 16) | (signs[i + 3] << 24))
         return w
 
+    def emit_np(head_text, tables_text, body, name):
+        if args.npos <= 1: return
+        build(head_text, tables_text, body, ROOT / "shaders" / name, args.split, True, POS_MAIN)
+
     if args.type == "xs":
         grid, sg = tables_xs()
         tb = emit("grid", pair_words(grid)) + MID + emit("signs", sign_words(sg))
         build(XS_HEAD_TEXT, tb, XS_BODY, OUT_XS, args.split, False)
         build(XS_HEAD_TEXT, tb, XS_BODY, ROOT / "shaders" / "iq2xs_group.comp", args.split, True)
+        emit_np(XS_HEAD_TEXT, tb, XS_BODY, "iq2xs_group_np.comp")
     elif args.type == "iq1s":
         tb = emit("grid", tables_iq1s())
         build(IQ1S_HEAD_TEXT, tb, IQ1S_BODY, OUT_IQ1S, args.split, False)
@@ -636,6 +774,11 @@ def main():
         tb = emit("grid", pair_words(grid)) + MID + emit("signs", sign_words(sg))
         build(HEAD, tb, BODY, OUT, args.split, False)
         build(HEAD, tb, BODY, ROOT / "shaders" / "iq2_group.comp", args.split, True)
+        emit_np(HEAD, tb, BODY, "iq2_group_np.comp")
+
+
+if __name__ == "__main__":
+    main()
 
 
 if __name__ == "__main__":

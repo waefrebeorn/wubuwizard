@@ -84,6 +84,7 @@ extern int wubu_vk_matvec(long long, const void *, int, int, int, const float *,
 /* The group/collect/Q2_0 entries had NO declaration here at all, so five call sites were implicit (warnings that C11
  * only tolerates by extension). Declared weak with the header's exact types: same reason as the three above. */
 extern int wubu_vk_iq_group_begin(int64_t, const void *, int, int, int, const int *, int, int, const float *) __attribute__((weak));
+extern int wubu_vk_iq_group_np(int64_t, const void *, int, int, int, const int *, int, int, const float *, int, float *);
 extern int wubu_vk_iq_group(int64_t, const void *, int, int, int, const int *, int, int, const float *, float *) __attribute__((weak));
 extern int wubu_vk_iq_group_collect(float *) __attribute__((weak));
 extern int wubu_vk_q20_group(int64_t, const void *, int, int, const int *, int, int,
@@ -862,6 +863,8 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                   in2_tk_dn += _d3; }
 }
 
+static int in2_np_bench_ty(void) { const char *e = getenv("IN2_NP_BENCH_TY"); return e ? atoi(e) : 16; }
+
 static int in2_moe_gpu_group(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *idx, int got, const float *x, float *G,
                              int d, int n_out, int ty)
 {
@@ -886,6 +889,47 @@ static int in2_moe_gpu_group(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *idx
         int n_card = split ? got / 2 : got;
         if (spenv && atoi(spenv) > 0 && atoi(spenv) <= got) n_card = atoi(spenv);   /* probe: force the count */
         const int64_t vid = (int64_t) 0x9A0000000000LL | (int64_t) (t->info->data_offset >> 6);
+        if (getenv("IN2_NP_BENCH") && vbase && vrows > 0 && ty == in2_np_bench_ty()) {
+            static int _npb;
+            if (_npb < 3) {
+                ++_npb;
+                float *X4 = (float *) malloc(sizeof(float) * (size_t) 4 * (size_t) d);
+                float *Y4 = (float *) malloc(sizeof(float) * (size_t) 4 * (size_t) got * (size_t) n_out);
+                for (int q = 0; q < 4; ++q) memcpy(X4 + (size_t) q * d, x, sizeof(float) * (size_t) d);
+                const double b0 = in2_now();
+                const int r1 = wubu_vk_iq_group(vid, vbase, ty, (int) vrows, d, idx, got, n_out, x, G);
+                const double b1 = in2_now();
+                const double g0a = (double) G[0];
+                const int r1b = wubu_vk_iq_group(vid, vbase, ty, (int) vrows, d, idx, got, n_out, x, G);
+                const double g0b = (double) G[0];
+                fprintf(stderr, "NPBENCH repeat: call1 G0=%.6f call2 G0=%.6f %s rc=%d/%d\n",
+                        g0a, g0b, (g0a == g0b ? "DETERMINISTIC" : "NONDETERMINISTIC"), r1, r1b);
+                const int r4 = wubu_vk_iq_group_np(vid, vbase, ty, (int) vrows, d, idx, got, n_out, X4, 4, Y4);
+                const double b2 = in2_now();
+                double maxd = 0.0, maxr = 0.0;
+                if (r1 && r4) for (size_t i = 0; i < (size_t) got * (size_t) n_out; ++i) {
+                    const double dd = fabs((double) G[i] - (double) Y4[i]);
+                    if (dd > maxd) maxd = dd;
+                    const double rr = fabs((double) G[i]);
+                    if (rr > maxr) maxr = rr;
+                }
+                fprintf(stderr, "NPBENCH ty=%d exps=%d n_out=%d | 1row %.1f us | 4row %.1f us | ratio %.2f | per-row %.2f | "
+                                "max|d| %.3e rel %.3e | G0 %.4f Y0 %.4f rc=%d/%d\n",
+                        ty, got, n_out, (b1 - b0) * 1e6, (b2 - b1) * 1e6,
+                        (b2 - b1) / (b1 - b0 > 0 ? b1 - b0 : 1), (b2 - b1) / (4.0 * (b1 - b0 > 0 ? b1 - b0 : 1)),
+                        maxd, maxd / (maxr > 0 ? maxr : 1), (double) G[0], (double) Y4[0], r1, r4);
+                { int bestk = -1; double bd = 1e30; int bestr = -1;
+                  for (int k = 0; k < got; ++k) for (int r = 0; r < n_out; ++r) {
+                      const double dd = fabs((double) G[(size_t) k * n_out + r] - (double) Y4[0]);
+                      if (dd < bd) { bd = dd; bestk = k; bestr = r; } }
+                  fprintf(stderr, "NPBENCH Y4[0]=%.4f matches G[expert %d row %d]=%.4f (|d|=%.3e)\n",
+                          (double) Y4[0], bestk, bestr, (double) G[(size_t) (bestk < 0 ? 0 : bestk) * n_out + (bestr < 0 ? 0 : bestr)], bd); }
+                fprintf(stderr, "NPBENCH d=%d n_out=%d | G[0..1]=%.4f %.4f | rows: %.4f %.4f %.4f %.4f\n", d, n_out,
+                        (double) G[0], (double) G[1], (double) Y4[0], (double) Y4[got * n_out],
+                        (double) Y4[2 * got * n_out], (double) Y4[3 * got * n_out]);
+                free(X4); free(Y4);
+            }
+        }
         if (vbase && vrows > 0 && vrows <= 320 * 1024 &&
             (split ? wubu_vk_iq_group_begin(vid, vbase, ty, (int) vrows, d, idx, n_card, n_out, x)
                    : wubu_vk_iq_group(vid, vbase, ty, (int) vrows, d, idx, got, n_out, x, G))) {

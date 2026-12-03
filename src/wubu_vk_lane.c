@@ -33,6 +33,11 @@ static const char *const iq_spv[5] = {
     "shaders/iq2_group.spv", "shaders/iq2xs_group.spv", "shaders/iq2s_group.spv", "shaders/iq1s_group.spv",
     "shaders/q2_0_gemm.spv"
 };
+/* Batched (4-row) variants, same slot order. Only the formats whose blocks carry a sign table have one: IQ1_S/IQ2_S
+ * decode signs inside their grid words, so hoisting the grid read there would mean a second decoder per format. */
+static const char *const iq_spv_np[5] = {
+    "shaders/iq2_group_np.spv", "shaders/iq2xs_group_np.spv", NULL, NULL, NULL
+};
 static int iq_slot(int ty) {
     switch (ty) { case 16: return 0; case 17: return 1; case 22: return 2; case 19: return 3; case 42: return 4; }
     return -1;
@@ -90,6 +95,7 @@ static struct {
     VkDescriptorPool dp;
     /* IQ2/IQ1 expert lane: the original packed blocks, dispatched as one group per layer-visit */
     VkDescriptorSetLayout dslg; VkPipelineLayout plg; VkPipeline pipeg[5];
+    VkPipelineLayout plg_np; VkPipeline pipeg_np[5];   /* 4-row batched expert lane, per format */
     /* Q2_0 down lane: f32 activation, one per expert, staged host-side then mirrored device-local in the same submission */
     VkBuffer xq, xqm, dxq, dxqm; float *xq_map;
     long q_calls; double q_fill;
@@ -584,7 +590,7 @@ static entry *cache_upload_iq(int64_t id, const void *rows, int ty, int n_rows, 
  * is unchanged. The kernels read one scale per 32-group, so all eight groups of a 256-block get the same d -- which
  * multiplies through to the same answer. Matching this matters: quantising per 32 instead moved the logits by about a
  * percent, which is invisible in a dot product and fatal to a token. */
-static void quant_act(const float *x, int nblk) {
+static void quant_act_at(const float *x, int nblk, int woff, int soff) {
     for (int b = 0; b < nblk; ++b) {
         const float *xb = x + (size_t) b * 32;
         float d = 0.0f;
@@ -606,18 +612,19 @@ static void quant_act(const float *x, int nblk) {
                             if (v < -128) v = -128;
                             word |= (int32_t) ((uint32_t) (uint8_t) (int8_t) v << (8 * k));
                         }
-                        L.act_map[(size_t) (b + g) * 8 + (size_t) w] = word;
+                        L.act_map[(size_t) woff + (size_t) (b + g) * 8 + (size_t) w] = word;
                     }
                 }
                 d = (iscale != 0.0f) ? 1.0f / iscale : 0.0f;
             } else {
                 for (int g = 0; g < 8; ++g)
-                    for (int w = 0; w < 8; ++w) L.act_map[(size_t) (b + g) * 8 + (size_t) w] = 0;
+                    for (int w = 0; w < 8; ++w) L.act_map[(size_t) woff + (size_t) (b + g) * 8 + (size_t) w] = 0;
             }
-            for (int g = 0; g < 8; ++g) L.acts_map[b + g] = d;
+            for (int g = 0; g < 8; ++g) L.acts_map[soff + b + g] = d;
         }
     }
 }
+static void quant_act(const float *x, int nblk) { quant_act_at(x, nblk, 0, 0); }
 
 int wubu_vk_iq_group_begin(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
                            const int *idx, int n_exps, int n_out, const float *x);
@@ -719,6 +726,10 @@ int wubu_vk_iq_group_begin(int64_t id, const void *rows, int ty, int n_rows_tota
         vkCmdPipelineBarrier(L.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                              0, 1, &mb, 0, NULL, 0, NULL);
     }
+    if (getenv("IN2_NP_DBG")) fprintf(stderr, "VKDBG begin: id=%lld slot=%d n_in=%d n_out=%d n_exps=%d act[0..3]=%d %d %d %d "
+            "scale[0..1]=%.4f %.4f ds=%p pipe=%p\n", (long long) id, slot, n_in, n_out, n_exps,
+            L.act_map[0], L.act_map[1], L.act_map[2], L.act_map[3], (double) L.acts_map[0], (double) L.acts_map[1],
+            (void *) e->dsg, (void *) pipe);
     vkCmdBindPipeline(L.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     vkCmdBindDescriptorSets(L.cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.plg, 0, 1, &e->dsg, 0, NULL);
     vkCmdPushConstants(L.cb, L.plg, VK_SHADER_STAGE_COMPUTE_BIT, 0, 12, &pc);
@@ -756,6 +767,89 @@ int wubu_vk_iq_group_collect(float *y) {
     g_iq_copy += vk_now() - tcp;
     L.iq_pending = 0;
     return 1;
+}
+
+/* ---- 4-row batched expert visit -------------------------------------------------------------------------------
+ * Same expert set, same submission, four activation rows. The stride fields are the only new state: astride words per
+ * row in the q8_0 staging buffer, asstride scales per row, ystride floats per row in the output. */
+static VkPipeline pipe_np(int slot) {
+    if (slot < 0 || slot > 4 || !iq_spv_np[slot]) return VK_NULL_HANDLE;
+    if (L.pipeg_np[slot] != VK_NULL_HANDLE) return L.pipeg_np[slot];
+    if (L.plg_np == VK_NULL_HANDLE) {
+        VkPushConstantRange r = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 28 };
+        VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+        pli.setLayoutCount = 1; pli.pSetLayouts = &L.dslg;
+        pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &r;
+        if (vkCreatePipelineLayout(L.dev, &pli, NULL, &L.plg_np) != VK_SUCCESS) { L.plg_np = VK_NULL_HANDLE; return VK_NULL_HANDLE; }
+    }
+    VkShaderModule sh = load_spv(iq_spv_np[slot]);
+    if (sh == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+    VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+    cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; cpi.stage.module = sh; cpi.stage.pName = "main";
+    cpi.layout = L.plg_np;
+    if (vkCreateComputePipelines(L.dev, VK_NULL_HANDLE, 1, &cpi, NULL, &L.pipeg_np[slot]) != VK_SUCCESS)
+        L.pipeg_np[slot] = VK_NULL_HANDLE;
+    vkDestroyShaderModule(L.dev, sh, NULL);
+    return L.pipeg_np[slot];
+}
+
+int wubu_vk_iq_group_np(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
+                        const int *idx, int n_exps, int n_out, const float *X, int n_pos, float *Y) {
+    if (!wubu_vk_ready() || !getenv("IN2_VK_EXPS")) return 0;
+    if (n_pos != 4) return 0;                       /* the shader is generated for exactly four rows */
+    const int slot = iq_slot(ty);
+    if (slot < 0 || n_exps <= 0 || n_exps > VK_LANE_MAX_EXPS) return 0;
+    if (n_in <= 0 || n_in > VK_LANE_MAX_IN / 4 || (n_in % 256)) return 0;
+    if (n_out <= 0 || n_rows_total <= 0 || n_rows_total > VK_LANE_MAX_ROWS) return 0;
+    if ((size_t) n_exps * (size_t) n_out > (size_t) VK_LANE_MAX_ROWS) return 0;
+    /* HARNESS TEST: dispatch the shipped 1-row pipeline through this code path (same buffers, same push constants).
+     * If that matches the reference, the harness is sound and the difference is the shader; if it does not, the
+     * harness is the bug and no amount of shader reading will find it. */
+    const int old_pipe = getenv("IN2_NP_OLDPIPE") != NULL;
+    VkPipeline pipe = old_pipe ? pipe_for(slot) : pipe_np(slot);
+    if (pipe == VK_NULL_HANDLE) return 0;
+    entry *e = cache_get(id);
+    if (!e) { e = cache_upload_iq(id, rows, ty, n_rows_total, n_in); if (!e) return 0; }
+    else { L.hits++; if (e->ty != ty || e->n_in != n_in || e->n_rows != n_rows_total) return 0; }
+    const int ngroups = n_in / 32;      /* 32-element groups: one activation scale each */
+    const int nblocks = n_in / 256;     /* 256-weight blocks: one f16 d each, what the kernel walks */
+    for (int p = 0; p < 4; ++p) quant_act_at(X + (size_t) p * (size_t) n_in, ngroups, p * ngroups * 8, p * ngroups);
+    for (int k = 0; k < n_exps; ++k) L.expo_map[k] = (uint32_t) ((size_t) idx[k] * (size_t) n_out);
+    struct { uint32_t n_out, nblk, n_exps, n_pos, astride, asstride, ystride; } pc = {
+        (uint32_t) n_out, (uint32_t) nblocks, (uint32_t) n_exps, 4u,
+        (uint32_t) (ngroups * 8), (uint32_t) ngroups, (uint32_t) (n_exps * n_out) };
+    const uint32_t per = (uint32_t) ((n_out + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG);
+    const uint32_t groups = (uint32_t) n_exps * per;
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    vkBeginCommandBuffer(L.cb, &bi);
+    {
+        const VkDeviceSize ab = (VkDeviceSize) 4 * (VkDeviceSize) ngroups * 8u * 4u;
+        const VkDeviceSize sb = (VkDeviceSize) 4 * (VkDeviceSize) ngroups * 4u;
+        VkBufferCopy ca = { 0, 0, ab }, cs = { 0, 0, sb };
+        vkCmdCopyBuffer(L.cb, L.act, L.dact, 1, &ca);
+        vkCmdCopyBuffer(L.cb, L.acts, L.dacts, 1, &cs);
+        VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(L.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 1, &mb, 0, NULL, 0, NULL);
+    }
+    if (getenv("IN2_NP_DBG")) fprintf(stderr, "VKDBG np:    id=%lld slot=%d n_in=%d nblocks=%d ngroups=%d n_out=%d n_exps=%d "
+            "act[0..3]=%d %d %d %d scale[0..1]=%.4f %.4f ds=%p pipe=%p\n", (long long) id, slot, n_in, nblocks, ngroups,
+            n_out, n_exps, L.act_map[0], L.act_map[1], L.act_map[2], L.act_map[3],
+            (double) L.acts_map[0], (double) L.acts_map[1], (void *) e->dsg, (void *) (old_pipe ? pipe_for(slot) : pipe));
+    VkPipelineLayout lay = (old_pipe || getenv("IN2_NP_USEPLG")) ? L.plg : L.plg_np;
+    vkCmdBindPipeline(L.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    vkCmdBindDescriptorSets(L.cb, VK_PIPELINE_BIND_POINT_COMPUTE, lay, 0, 1, &e->dsg, 0, NULL);
+    vkCmdPushConstants(L.cb, lay, VK_SHADER_STAGE_COMPUTE_BIT, 0, old_pipe ? 12u : (uint32_t) sizeof pc, &pc);
+    vkCmdDispatch(L.cb, groups, 1, 1);
+    vkEndCommandBuffer(L.cb);
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1; si.pCommandBuffers = &L.cb;
+    if (vkQueueSubmit(L.q, 1, &si, L.fence) != VK_SUCCESS) return 0;
+    L.iq_dispatches++;
+    L.iq_pending = 4 * n_exps * n_out;
+    return wubu_vk_iq_group_collect(Y);
 }
 
 /* ---- Q2_0 down projection: the whole tensor, once per layer, indexed by expert -------------------------------

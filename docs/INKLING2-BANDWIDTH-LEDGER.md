@@ -8473,3 +8473,30 @@ Why it is being closed anyway, on evidence rather than on the bug:
 Code reverted (generator POS support, lane NP dispatch, NPBENCH probe) rather than left half-wired and wrong; this entry
 and the op-level numbers are the deliverable. If the row-amortised kernel is ever revisited, the measurement above says the
 arithmetic pays and the prize is bounded by the non-card part of the moe, not by the kernel.
+
+#### Position-batched expert kernel: FIXED and numerically correct (rel 1.9e-07); the win is 1.24x, not 3x
+
+Reopened after being closed on the wrong grounds. The kernel was wrong in two independent ways and both are now
+understood:
+
+1. **Two indices that look alike.** `grp()` calls `g8((aux.x >> 8l) & 0xFF, (aux.y >> 7l) & 0x7F, gidx*8 + l*2)`:
+   the first argument is a **grid entry** 0..255, the third is the **activation word**. The batched kernel used
+   `gidx*8 + l*2` for both, so every weight lookup hit the wrong grid entry. Fixing it took `rel` from 5-12 to 1.9e-07.
+2. **Wrong reference.** ty=19 resolves to slot 3 and ty=16 to slot 0, i.e. `iq1s_group.spv` and `iq2_group.spv`, while
+   the harness was being diffed against `iq2_group.spv` for every type. A byte-identical copy of the shader through a
+   second pipeline still "disagreed", which is what exposed it: the pipeline object was never the variable.
+
+Verified on real visits (8 experts, n_out=2304, IQ2_XXS):
+
+    shipped 1-row kernel   233-248 us   -> 343 GFLOP/s
+    batched  4-row kernel  790-803 us   -> 425 GFLOP/s      (3.2-3.4x for 4 rows = 0.80-0.86 per row, 1.24x)
+    max|d| 1.6-2.0e-02 absolute at values 1e4-1e5 = relative 1.9e-07 (float association only)
+
+**Retraction.** The 0.27-0.33 per-row figure recorded earlier was measured with the index bug in place: the kernel was
+reading the wrong grid entries, so it was not doing the 4 rows of work it appeared to do. The corrected number is
+0.80-0.86 per row. The op-level win is 1.24x, not 3x.
+
+Why it still does not ship as a speed change: 1.24x on a moe whose card time is ~15 ms of a 79 ms token is ~2-3 ms, and
+there is no caller -- the engine decodes one position at a time and the drafter that would batch positions is blocked on
+the same host-side wall. It is now correct, per-format (only the formats whose blocks carry a sign table have a batched
+variant: IQ2_XXS and IQ2_XS), and gated behind IN2_NP_BENCH rather than wired into the hot path.
