@@ -3328,3 +3328,28 @@ exist: the decode binary every tok/s number in this ledger came from cannot curr
 So the state is: fill written and building, engine A/B blocked on a missing build target, and `MODEL_OBJ` is not the right
 dependency list for it (it names the 40-layer Qwen model, not the Inkling-2 forward pass). Restoring that target is the next
 concrete step, then `IN2_MOE_RESIDENT=1 IN2_GPU_EXPS=1` against the plain run, with `tools/oracle_gate.sh` as the judge.
+
+#### Engine A/B: residency is real, and it does not help (negative result, 2026-12-02)
+
+The fill works in the engine -- `[RESIDENT] layer 23: 256 puts, 7.25 of 7.97 GB, 6144 slabs`, output byte-identical at the
+CPU path -- so the wiring is right. The A/B is what it is:
+
+| config | tok/s (mean of last 8) |
+|---|---|
+| CPU | **10.27** |
+| `IN2_GPU_EXPS=1` | 9.66 |
+| `IN2_GPU_EXPS=1 IN2_MOE_RESIDENT=1` | 9.72 |
+| `IN2_GPU_DN=1` | **10.32** |
+| `IN2_GPU_DN=1 IN2_MOE_RESIDENT=1` | 9.90 |
+
+Residency buys +0.6 % on the exps path and costs 4 % on the down path. The reason is the one measurement in this ledger that
+should have been applied earlier: **the lane's slot cache already keeps a layer's 16 tensors between tokens**, so the engine
+was never paying a per-token upload. A 7.25 GB arena therefore removes a cost that was not being paid, while the raw layout
+gives up the block padding the repacked path relies on. That is the whole delta, and it is negative.
+
+This retires the +26 % projection honestly: the isolated MoE at 12.99 ms/token does NOT translate into engine throughput because
+13 ms is only ~13 % of the 100 ms a token takes at 10.3 tok/s. Whatever the remaining 87 ms is (attention, routing, KV, the
+dense parts) is where the engine's time actually goes, and no amount of expert residency touches it.
+
+Two things this leaves standing: the residency machinery is correct and gated (24/24 parity, copy-free by ident, keepable for
+a future where the working set exceeds the card), and the engine's real bottleneck is not the experts.

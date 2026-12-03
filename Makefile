@@ -550,6 +550,40 @@ test_chunked_ssm: tools/test_chunked_ssm.c src/wubu_moe_cpu.o $(filter-out src/w
 test_decode_path: tools/test_decode_path.c $(MODEL_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
+
+# The decode binary the bandwidth ledger's tok/s numbers came from had no rule at all, so nothing could rebuild it and
+# `make tools/inkling_gen` fell through to the builtin rule and failed at link. Its dependency set is the Inkling-2 forward
+# plus the quantisation paths it calls; discovered by linking, not guessed (MODEL_OBJ is the 40-layer Qwen model, not this).
+inkling_gen: tools/inkling_gen.c src/gguf_reader.c \
+             src/quantized_dot_generic.c \
+             src/quantized_matmul.c src/wubu_dims.c src/wubu_dims_gpu_stub.c \
+             src/wubu_act_quant.c \
+             src/wubu_affinity.c \
+             src/wubu_dequant_fp4.c \
+             src/wubu_gemm_tandem.c \
+             src/wubu_gguf_tokenizer.c \
+             src/wubu_inkling2_fullseq.c \
+             src/wubu_inkling2_fwd.c \
+             src/wubu_inkling2_kv.c \
+             src/wubu_inkling2_kv_half.c \
+             src/wubu_inkling2_load.c \
+             src/wubu_inkling2_mem.c \
+             src/wubu_inkling2_meta.c \
+             src/wubu_inkling2_model.c \
+             src/wubu_inkling2_w16.c \
+             src/wubu_iq_c11.c \
+             src/wubu_kv_q8.c \
+             src/wubu_spawn.c \
+             src/wubu_tokenizer.c \
+             src/wubu_tqvec.c \
+             src/wubu_vecdot_iq.c \
+             src/wubu_vecdot_iq2xs.c \
+             src/wubu_vecdot_iq4xs.c \
+             src/wubu_vecdot_q3_k.c \
+             src/wubu_vecdot_q4_0.c \
+             src/wubu_wall.c
+	$(CC) $(CFLAGS) -fopenmp -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -lm -lpthread -ldl
+
 test_nested_ssm: tools/test_nested_ssm.c $(CORE_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 

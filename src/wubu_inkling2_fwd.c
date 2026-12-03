@@ -5205,12 +5205,27 @@ static void in2_moe_resident_fill(gguf_ctx *ctx, const wubu_inkling2_model_t *m,
     static unsigned long long done_mask = 0;
     if (!getenv("IN2_MOE_RESIDENT") || dead || il < 0 || il >= 64) return;
     if (done_mask & (1ULL << il)) return;
-    extern int  wubu_cuda_res_pool_init(unsigned long long bytes);
-    extern void *wubu_cuda_res_pool_put(long long ident, const void *h, unsigned long long bytes);
-    extern int  wubu_cuda_res_pool_stats(unsigned long long *, unsigned long long *, int *);
+    /* Resolve through the engine's own dlopen handle: the library is loaded at runtime, so weak symbols stay NULL and a
+     * weak-only fill silently never runs (measured: 9.66 vs 9.43 tok/s with zero [RESIDENT] lines, i.e. noise). */
+    typedef int  (*pinit_f)(unsigned long long);
+    typedef void *(*pput_f)(long long, const void *, unsigned long long);
+    typedef int  (*pstat_f)(unsigned long long *, unsigned long long *, int *);
+    static pinit_f pinit; static pput_f pput; static pstat_f pstat;
+    if (!pinit) {
+        if (!g_wubu_cuda_mod) {   /* this build's in2_gpu_init() is the no-CUDA stub, so open the library here */
+            const char *nm = getenv("IN2_CUDA_DLL");
+            g_wubu_cuda_mod = dlopen((nm && nm[0]) ? nm : "lib/libwubu_cuda.so", RTLD_NOW);
+            if (!g_wubu_cuda_mod) g_wubu_cuda_mod = dlopen("libwubu_cuda.so", RTLD_NOW);
+            if (!g_wubu_cuda_mod) g_wubu_cuda_mod = dlopen("libwubu_cuda.so.1", RTLD_NOW);
+        }
+        pinit = (pinit_f) (void *) GetProcAddress(g_wubu_cuda_mod, "wubu_cuda_res_pool_init");
+        pput  = (pput_f)  (void *) GetProcAddress(g_wubu_cuda_mod, "wubu_cuda_res_pool_put");
+        pstat = (pstat_f) (void *) GetProcAddress(g_wubu_cuda_mod, "wubu_cuda_res_pool_stats");
+    }
+    if (!pinit || !pput) { fprintf(stderr, "[RESIDENT] pool entry points not exported by the loaded library\n"); dead = 1; return; }
     if (!ready) {
         ready = 1;
-        if (wubu_cuda_res_pool_init(7600ULL << 20) != 0) {
+        if (pinit(7600ULL << 20) != 0) {
             /* No arena means no residency; say so once and fall back to the streaming path rather than pretending. */
             fprintf(stderr, "[RESIDENT] pool init failed -- experts will stream\n");
             dead = 1;
@@ -5232,12 +5247,12 @@ static void in2_moe_resident_fill(gguf_ctx *ctx, const wubu_inkling2_model_t *m,
             wubu_in2_tensor_t sh = *tt;
             sh.file_offset = tt->file_offset + (int64_t) eb * e;
             const unsigned char *hp = wubu_inkling2_map_ptr(ctx, &sh);
-            if (hp && wubu_cuda_res_pool_put((long long) sh.file_offset, hp, (unsigned long long) eb)) ++puts;
+            if (hp && pput((long long) sh.file_offset, hp, (unsigned long long) eb)) ++puts;
         }
     }
     done_mask |= 1ULL << il;
     unsigned long long cap = 0, used = 0; int cnt = 0;
-    wubu_cuda_res_pool_stats(&cap, &used, &cnt);
+    if (pstat) pstat(&cap, &used, &cnt);
     fprintf(stderr, "[RESIDENT] layer %d: %d puts, %.2f of %.2f GB, %d slabs\n",
             il, puts, (double) used / 1e9, (double) cap / 1e9, cnt);
 }
@@ -5246,7 +5261,6 @@ static int in2_moe_batch(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wu
                          int il, const float *x, int n_tok, float *out,
                          const float *Wr, const float *cb, const float *gs, const float *ds)
 {
-    in2_moe_resident_fill(ctx, m, il);
     const wubu_in2_layer_t *L = &m->layer[il];
     const int d = cfg->d_model, NE = cfg->n_expert, TOPK = cfg->n_expert_used, DFF = cfg->d_ff_expert;
     /* Chunk the tokens so the per-(token,slot) expert outputs stay bounded - a 1M prefill cannot allocate
@@ -5447,6 +5461,7 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
     IN2_PH_SCOPE(_ph, 1);
     const double _moe_entry = in2_now();
     if (getenv("IN2_MOE_NTOK")) fprintf(stderr, "MOENT il=%d n_tok=%d%c", il, n_tok, 10);
+    in2_moe_resident_fill(ctx, m, il);   /* first visit to this layer: put its experts in the arena */
     const wubu_in2_layer_t *L = &m->layer[il];
     const int d = cfg->d_model, NE = cfg->n_expert, TOPK = cfg->n_expert_used, DFF = cfg->d_ff_expert;
     /* Borrowed: the router matrix is a read-only matvec weight and was being copied (1.1 MB) and freed on every visit. */
