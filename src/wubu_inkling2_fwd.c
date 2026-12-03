@@ -6157,6 +6157,11 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                 if (grp_ok) {
                     /* gk already holds this expert's gate_up from the single group launch. Ask the existing probe what the
                      * card's answer differs by, on the real weights, in this lane -- parity is the blocker, not speed. */
+                    /* DIAGNOSTIC, not production: this asks the card the same question a second time for every expert, so
+                     * with the group enabled the lane paid the group call PLUS n probe calls per layer-visit -- which is
+                     * the likeliest reason the card group never won end-to-end while its arithmetic was always correct.
+                     * Gated on the flag that documents it. */
+                    if (getenv("IN2_GRP_PARITY"))
                     in2_moe_gpu_probe(ctx, &L->gate_up, (int64_t) e * 2 * DFF * d, x + (size_t) t * d, 1, 2 * DFF, d, gk,
                                       il, e, L->gate_up.info ? L->gate_up.info->ggml_type : -1);
                     if (k == 0 && getenv("IN2_GRP_PARITY") && atoi(getenv("IN2_GRP_PARITY")) >= 2) {

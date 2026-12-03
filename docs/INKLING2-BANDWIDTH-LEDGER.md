@@ -6022,3 +6022,20 @@ it is one serialised device lane against eight CPU threads, and with DDR5 at 50.
 way for the card to win is to remove the per-layer-visit join entirely -- issue the step's expert work as one submission against VRAM-resident slabs,
 so the ~4.8 GB/token stops crossing the DIMM bus at all. That is a different architecture from tuning what exists, and it is the next thing worth
 building rather than the next thing worth measuring.
+
+#### Found a diagnostic on the production path; gating it did not change the verdict (2026-12-03)
+
+Inside `if (grp_ok)`, for **every expert**, the lane called `in2_moe_gpu_probe(...)` -- a second card submission that re-asks the question the group
+call had just answered. With `IN2_MOE_GROUP=1` the cost was therefore the group call PLUS n probe calls per layer-visit, which is the kind of thing
+that makes a correct kernel look slow. It is now gated on `IN2_GRP_PARITY`, the flag that documents it.
+
+Measured after (interleaved, two repeats each, because the engine's run-to-run variance is ~5 %):
+
+    default          10.61 / 10.62 tok/s at prefix 8
+    IN2_MOE_GROUP=1  10.40 / 10.19 tok/s
+
+Still behind, so the probe was not the cause. The open question is now narrow and answerable by reading rather than timing: with `grp_ok` true, does the
+per-expert CPU gate/up dot actually get skipped? The earlier `IN2_PARTS` split says the work only fell from 0.464 s to 0.294 s (37 %), so roughly two
+thirds of the CPU gate/up runs even when the card has already produced it. If those experts are being computed twice, that is the whole deficit -- and
+it is a control-flow bug on the consumer side, the same family as the `-1` offset and the blind `isfinite`: the expensive part is correct and the
+plumbing around it is not.
