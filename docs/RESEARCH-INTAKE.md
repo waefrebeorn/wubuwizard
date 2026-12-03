@@ -237,3 +237,28 @@ Two differences keep this from being a lever HERE, and both are worth stating be
 What it IS good for: a public yardstick for long-context decode per gigabyte of cache, and a reminder that the next real
 win on this engine is not a smaller cache but a cheaper per-token pass over it -- and, for any future GPU lane, the
 tiering design is already written down here.
+
+## NVFP4 tensor cores on Blackwell: the exact cuBLASLt contract (intake 2026-12-02)
+
+Source: `cfregly/ai-performance-engineering`, `code/ch09/optimized_cublaslt_gemm_fp4.cu` at `0e80e057`, whose header states the
+recipe was "validated, cuBLASLt 13.4 on sm_103", plus NVIDIA's cuBLAS 13.1 documentation (FP4 support in cuBLASLt).
+
+Why this matters here: this box has **CUDA 13.5 + cuBLAS 13.10**, the GPU is **cc=12.0 (Blackwell)**, and ty40 of the Inkling-2
+checkpoint is **already NVFP4 with per-16 UE4M3 block scales** -- the exact format the tensor cores consume, with no conversion
+needed. The scalar kernel measures 55.3 G weights/s; Blackwell FP4 tensor cores are specified at 3-5x FP16 throughput.
+
+The contract, which is where naive attempts fail:
+
+1. **TN layout only.** `transa = CUBLAS_OP_T`, `transb = CUBLAS_OP_N`, both operands K-major, **FP16 output**. An N/N layout
+   returns `CUBLAS_STATUS_NOT_SUPPORTED` -- and that return is what makes people conclude "FP4 is unavailable on this box".
+   It is a layout bug, not a driver gap.
+2. **Block scales must be in the CUTLASS/Colfax SF swizzle**: VEC16_UE4M3, laid out as 512-byte tiles of 128 rows x 4 SF-K, not
+   the packed per-tensor order the GGUF stores. Repacking the file's scales into that swizzle is the real work; the GEMM call
+   itself is short.
+3. **Requires CUDA 12.9+ and sm_100+**, so it is unreachable from the `compute_80` JIT path the library used until now (see the
+   bandwidth ledger: native sm_120 now builds and links `libcudart.so.13`).
+4. One strided-batched TN matmul can process many expert matrices at once, which maps onto the MoE layer as a single submission.
+
+Open question to settle before trusting it: FP4 requires **both** operands in E2M1, so activations get 4-bit quantised as well.
+The engine's `oracle_gate.sh` (15/15 identical tokens) is the judge of whether that is acceptable -- the same gate that already
+rejected `IN2_NT_KERNELS` and the per-op GPU lanes.
