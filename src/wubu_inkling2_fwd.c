@@ -233,14 +233,22 @@ int wubu_in2_threads(void)
         /* Parallel by default: a decode step makes ~270 matvec calls, so the split has to be cheap. Spawning a
          * fresh Windows thread per call (what this used to do) costs more than the split saves - measured 1.15x
          * from 1 to 4 threads against ~3.5x for the same kernels under a persistent pool. */
-        n = e ? atoi(e) : omp_get_max_threads();
+        /* An explicit count must set the POOL too: leaving the runtime at 24 while the regions ask for 8, and the pool
+         * is then bound to 8 cores, measures 5.19 tok/s. The default branch caps the pool first and only then reads n,
+         * because nth_r becomes num_threads() on every row split and a stale count oversubscribes every region
+         * (10.42 tok/s with the stale value against 11.40 with 8). */
+        if (e) { n = atoi(e); if (n > 0) omp_set_num_threads(n); }
+        else {
+            n = omp_get_max_threads();
+            if (n > 8) omp_set_num_threads(8);
+            n = omp_get_max_threads();
+        }
         /* Cap the POOL, not just individual regions. Setting num_threads(8) on some
          * pragmas while the runtime still owns 24 threads does not reproduce what
          * OMP_NUM_THREADS=8 does: measured 2.26 s vs 2.00 s for the same 8-token decode,
          * with moe 1.45 s -> 0.97 s. Capping regions one at a time made it WORSE
          * (moe 1.18 / nt_impl 1.22), because the uncapped regions kept the pool hot.
          * Only when the user has not asked for a specific count. */
-        if (!e && omp_get_max_threads() > 8) omp_set_num_threads(8);
 #else
         n = e ? atoi(e) : 1;
 #endif

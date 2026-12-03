@@ -3467,3 +3467,29 @@ code change -- and it is the same advice KTransformers gives, arrived at indepen
 So: the thread count is the cheapest real win found all session, and the KTransformers frequency-placement result says the next
 one is to put the *most activated* experts on the card rather than all of them equally -- which is measurable here with the
 existing route data (`route=0` timings already show routing is free).
+
+#### Two thread bugs, one of them costing 10.8 % by default (2026-12-02)
+
+KTransformers' `--kt-cpuinfer` advice (physical cores, pool not just regions) sent me to read `wubu_in2_threads()`, which had
+two defects:
+
+1. **`n` was read before the pool was capped.** The default path capped the OpenMP pool to 8 but returned the pre-cap count
+   (24), and `nth_r` is passed as `num_threads()` on every row split -- so every region asked for 24 threads from an 8-thread
+   pool. Fixed by capping the pool first and reading `n` after it.
+2. **An explicit `IN2_THREADS` left the pool uncapped**, so `IN2_THREADS=8` meant "24-thread pool, bound to 8 cores":
+   **5.19 tok/s, half speed**, from a knob whose whole purpose is to be used. Fixed by calling `omp_set_num_threads(n)` in that
+   branch too.
+
+16 tokens, mean of last 6, golden ids identical in every row:
+
+| config | tok/s |
+|---|---|
+| **default (fixed)** | **11.47** |
+| `OMP_NUM_THREADS=8` | 11.51 |
+| `IN2_THREADS=8` (was 5.19) | 11.11 |
+| `IN2_THREADS=16` (was 5.24) | 8.96 |
+| `IN2_THREADS=12` | 8.58 |
+
+So the engine's default decode goes from **10.35 to 11.47 tok/s (+10.8 %)** with no environment and no new code path -- the
+second of the two bugs was actively punishing anyone who used the knob, which is the seventh dead-switch-class defect this
+session and the first that made a switch *slower* than not using it.
