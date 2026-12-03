@@ -2055,6 +2055,13 @@ static int in2_rows_q8_nt(int ty, const void *w, int64_t rb, int n_in, int n_out
     /* The activation format is the type's, not this function's: wubu_iq_act_kind says 8 takes block_q8_0 while 19/14
      * take block_q8_K. Quantising q8_0 weights against q8_K activations -- which is what this did on its first call
      * site -- reads the activation as if it had 4x the blocks, and the whole run decodes token 0. */
+    if (ty == 8 && nt > 1 && getenv("IN2_GEMM_Q8_TOKENS")) {
+        /* Block-inner GEMM: the weight block is decoded once and dotted against every token row, which is the
+         * only shape that amortises the stream. The per-token path below stays as the reference the probe
+         * compares against. */
+        extern int wubu_gemm_q8_0_rows(const void *, int64_t, int, int, const float *, int, float *);
+        if (wubu_gemm_q8_0_rows(w, rb, n_in, n_out, X, nt, Y)) return 1;
+    }
     if (ty == 8) {
         const int ng = n_in / 32;
         in2_q8_0_blk *qb = (in2_q8_0_blk *) malloc(sizeof(in2_q8_0_blk) * (size_t) ng * (size_t) nt);

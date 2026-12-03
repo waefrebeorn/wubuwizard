@@ -119,3 +119,60 @@ int wubu_gemm_tandem_q8_nt(int ty, const void *w, size_t rb, int n_in, int n_out
     /* jb.rc != 0 means the card declined; its rows are then unwritten, so the caller must not trust Y and has to fall back. */
     return jb.rc == 0 ? 1 : 0;
 }
+
+
+/* ---------------------------------------------------------------------------------------------------------
+ * Genuine token-batched q8_0 GEMM.
+ *
+ * wubu_gemm_tandem_q8_nt takes an `nt` but loops the token dimension OUTSIDE the weight read, so sixteen rows
+ * cost sixteen slab streams -- measured with tools/moe_grouped_probe: 2.676 ms for 16 rows versus 2.789 ms for
+ * sixteen separate calls, i.e. 1.04x. This function is the same arithmetic with the loops the right way
+ * round: for each output row, each 32-value weight block is decoded ONCE and dotted against every token's
+ * activation slice, so weight traffic is per-call rather than per-token.
+ *
+ * Layout: w is q8_0 (2-byte f16 scale + 32 int8 per 32 values), X is [nt][n_in] fp32, Y is [nt][n_out] fp32,
+ * written (not accumulated) so callers need no zeroing contract.
+ * --------------------------------------------------------------------------------------------------------- */
+static float wgt_q8_0_scale(const unsigned char *blk)
+{
+    const unsigned short h = (unsigned short) (blk[0] | ((unsigned short) blk[1] << 8));
+    const int e = (h >> 10) & 0x1f, m = h & 0x3ff;
+    if (e == 0) return (float) m * (1.0f / 16777216.0f);
+    if (e == 31) return 0.0f;                       /* never propagate a NaN into a whole row */
+    const float f = 1.0f + (float) m / 1024.0f;
+    int sh = e - 15;
+    float r = f;
+    while (sh > 0) { r *= 2.0f; --sh; }
+    while (sh < 0) { r *= 0.5f; ++sh; }
+    return r;
+}
+
+int wubu_gemm_q8_0_rows(const void *w, int64_t rb, int n_in, int n_out,
+                        const float *X, int nt, float *Y)
+{
+    if (!w || !X || !Y || n_in <= 0 || n_out <= 0 || nt <= 0 || nt > 64) return 0;
+    if ((n_in % 32) != 0) return 0;
+    const int nb = n_in / 32;
+    if ((int64_t) nb * 34 > rb + 1) return 0;
+    float acc[64];
+    const unsigned char *base = (const unsigned char *) w;
+    for (int r = 0; r < n_out; ++r) {
+        const unsigned char *row = base + (int64_t) r * rb;
+        for (int t = 0; t < nt; ++t) acc[t] = 0.0f;
+        for (int b = 0; b < nb; ++b) {
+            const unsigned char *blk = row + (int64_t) b * 34;
+            const float d = wgt_q8_0_scale(blk);
+            const signed char *q = (const signed char *) (blk + 2);
+            float qf[32];
+            for (int i = 0; i < 32; ++i) qf[i] = (float) q[i];   /* decode ONCE for all tokens */
+            for (int t = 0; t < nt; ++t) {
+                const float *x = X + (size_t) t * (size_t) n_in + (size_t) b * 32u;
+                float dot = 0.0f;
+                for (int i = 0; i < 32; ++i) dot += qf[i] * x[i];
+                acc[t] += d * dot;
+            }
+        }
+        for (int t = 0; t < nt; ++t) Y[(size_t) t * (size_t) n_out + (size_t) r] = acc[t];
+    }
+    return 1;
+}

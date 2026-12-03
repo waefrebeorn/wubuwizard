@@ -6448,3 +6448,26 @@ it costs 14 seconds to run. Writing a GEMM without this instrument is how the la
 
 Order of work now: (1) block-inner q8_0 token-GEMM in the owner file `src/wubu_gemm_tandem.c`, (2) `in2_rows_q8_nt` prefers it for nt > 1, (3) re-run this
 probe until it reports the real speedup at exact parity, (4) only then the gather/sort/scatter in the MoE layer, (5) then the engine-level timing.
+
+#### First block-inner GEMM attempt: 0.58-0.73x, slower -- and the probe says why (2026-12-03)
+
+Wrote `wubu_gemm_q8_0_rows` in the owner file (block loop outside the token loop, weight block decoded once, dotted against every token row) and routed
+`in2_rows_q8_nt` to it for `nt > 1`. Measured with the same probe:
+
+    nt=4    grouped 1.198 ms   per-row 0.698 ms   0.58x   rel 4.100e-03
+    nt=16   grouped 3.814 ms   per-row 2.766 ms   0.73x   rel 3.617e-03
+
+**Slower, not faster**, and the reason is visible in the units rather than the structure: the existing per-token path reaches ~129 GB/s effective because
+it dots quantised activations against int8 weights with SIMD (`_mm256_sign_epi8` and friends, the IQ/Q8 kernels in this tree), while the new function
+converts the block to `float[32]` and runs an fp32 dot per token. Decoding the block once saved weight traffic and then gave it back four times over in
+activation width and lost int8 vector throughput. Amortising the wrong operation.
+
+Wiring kept but gated behind `IN2_GEMM_Q8_TOKENS` (opt-in, default off) so the engine cannot regress into a slower path by accident; engine verified green
+after the change: 0 build errors, `IDS: 149879 149876`.
+
+The next attempt must keep the int8 dot and batch only the *stream*: quantise the `nt` activation rows to q8 once (the tree already does this), then for each
+weight block compute `nt` int8 dots with the existing SIMD kernel before advancing. That keeps the fast inner loop and moves the block read out of the token
+loop -- which is what the probe measures and what the 3.6x needs.
+
+Recorded as a negative result rather than a quiet revert: the structure was right, the arithmetic width was not, and the probe caught it in 14 seconds
+instead of after a forward-pass refactor.
