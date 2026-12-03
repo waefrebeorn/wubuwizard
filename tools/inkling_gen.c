@@ -492,9 +492,19 @@ int main(int argc, char **argv)
         /* Prompt-lookup speculative decoding. Parity is by construction: the drafter only PROPOSES, and a draft is accepted
          * only when the target's own greedy argmax at that position equals it, so every emitted token is one the plain
          * loop would have emitted from the same logits. */
-        const int K = getenv("IN2_LOOKUP_K") ? atoi(getenv("IN2_LOOKUP_K")) : 4;
+        /* K is the "gear": a longer draft means more tokens per weight read, which is the only lever a bandwidth wall
+         * leaves. IN2_LOOKUP_RAMP spools it like a turbo -- start at 2, add 2 for every fully-accepted draft, drop straight
+         * back to 2 on the first rejection -- instead of paying the flat-gear cost of a long draft that keeps missing. */
+        const int Kcap = getenv("IN2_LOOKUP_K") ? atoi(getenv("IN2_LOOKUP_K")) : 4;
+        const int ramp = getenv("IN2_LOOKUP_RAMP") ? atoi(getenv("IN2_LOOKUP_RAMP")) : 0;
+        int K = ramp ? 2 : Kcap;
+        if (K > 16) K = 16;                       /* draft[16] / feed[17] bound the gear */
+        if (Kcap > 16) fprintf(stderr, "LOOKUP: K capped at 16 (draft array bound)\n");
         if (K > 0) fprintf(stderr, "LOOKUP: spec loop enabled; batched n_tok>1 verify verified bit-identical to sequential at warm=13 (see IN2_BATCH_PROBE). Accept stats below.\n");
-        float *la = (float *)malloc(sizeof(float) * (size_t)(K + 1) * (size_t)cfg.vocab_size);
+        /* Sized to the CAP, not to the current gear: with the ramp the gear grows after this point, and a buffer sized for
+         * the first gear lets a later verification write (K+1) rows into 3 -- silent corruption, and the first ramp run did
+         * exactly that: exit 0, no generation, no error. */
+        float *la = (float *)malloc(sizeof(float) * (size_t)(Kcap + 2) * (size_t)cfg.vocab_size);
         if (!la) { fprintf(stderr, "IN2_LOOKUP: oom for %d x %d logits\n", K + 1, cfg.vocab_size); return 2; }
         long long n_drafted = 0, n_accepted = 0, n_forward = 0, n_replay = 0;
         int produced = 0, n = n_prompt;
@@ -554,6 +564,11 @@ int main(int argc, char **argv)
                 acc = q + 1;
             }
             n_drafted += nd; n_accepted += acc;
+            if (ramp) {
+                if (nd > 0 && acc == nd) { K += 2; if (K > 16) K = 16; if (K > Kcap) K = Kcap; }
+                else if (nd > 0) K = 2;                     /* missed: back to first gear, the long draft was wasted work */
+                if (K < 2) K = 2;
+            }
             if (acc < nd) {
                 /* Roll back. Histories return to the pre-verification snapshot, K/V rows at or beyond n are invalidated,
                  * then the accepted drafts are replayed so both conv histories sit at the true prefix. Without this the
@@ -573,6 +588,10 @@ int main(int argc, char **argv)
                 int a = 0; float av = -1e30f;
                 for (int i = 0; i < cfg.vocab_size; ++i) if (row[i] > av) { av = row[i]; a = i; }
                 toks[n] = a; ++n; ++produced;
+            }
+            if (!getenv("IN2_NO_060")) {
+                static int _s60 = 0;
+                if (!_s60 && produced >= 60) { _s60 = 1; fprintf(stderr, "0-60: %.2f s (gear K=%d)\n", wall_now() - t_start_lookup, K); }
             }
             fflush(stdout);
         }

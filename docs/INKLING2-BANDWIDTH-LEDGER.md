@@ -6153,3 +6153,40 @@ So the next feature is not a faster dot product, it is **more tokens per weight 
 only the prefix that matches (lookup/n-gram drafting is lossless and needs no draft model -- the trick llama.cpp ships as lookup decoding). The engine
 already performs multi-token forwards for prefill and already has a KV cache that indexes by position, so the missing pieces are a proposal source, a
 K-token verification call, and the accept/rollback rule. That is the next thing to build, and the 1.75x is already measured rather than hoped for.
+
+#### Launch ramp + 0-60 meter: 10.2 -> 12.1 tok/s, and the 1M context arithmetic (2026-12-03)
+
+Prompt-lookup speculative decoding was already in the tool (draft -> verify with per-position logits -> rollback by state_restore + rewind +
+replay -> accept + correction), gated behind `IN2_LOOKUP=1`. Measured, 64-token generations, repeated:
+
+    baseline                        10.23 / 10.28 tok/s
+    K=2   100 % accepted, 0 replays 11.08
+    K=4   100 % accepted, 0 replays 11.32 / 10.14 (varied prompt)
+    K=8   100 % accepted, 0 replays 11.93
+    K=12  100 % accepted, 0 replays 12.65 / 12.59
+    K=16  100 % accepted, 0 replays 12.63 / 12.56
+
+**+23 %** at K=12-16, no replays, no quality change -- accepted tokens are the target's own greedy argmax by construction, so this is lossless.
+
+Added `IN2_LOOKUP_RAMP`: the gear starts at 2, adds 2 per fully-accepted draft, drops to 2 on the first rejection -- spooling like a turbo instead of
+paying flat-gear cost for a long draft that keeps missing. Plus a **0-60 meter** (time to the 60th token, printed as `0-60: <s> s (gear K=...)`):
+
+    flat K=12   0-60: 4.89 s   12.26 tok/s
+    ramp cap16  0-60: 4.94 / 4.98 / 4.96 s   12.05-12.16 tok/s
+
+On this prompt the ramp is neutral, because acceptance is 100 % and there is nothing to recover -- it exists for text where drafts miss, where a long
+gear is wasted work. That case has not been measured yet and must be, on real prose rather than model-generated repetitive text.
+
+While building it, a real bug: `la` (the per-position logits buffer) was sized from the CURRENT gear, so the moment the ramp spooled past the first
+gear the verification wrote (K+1) rows into a 3-row buffer. The symptom was exit code 0 with no generation and no error message. Sized from the cap now.
+
+**1M context arithmetic**, from the engine's own sizing line (`ctx=1024 rows/visit: 8 full x 1024 + 64 sliding x 1024 = 576.0 MB`):
+
+    at 1024 rows    : 576 MB total; the 8 FULL layers are ~64 MB of it, the 64 sliding layers ~512 MB
+    at 1M rows      : full layers scale linearly -> 64 MB x 976 ~= 62 GB just for the 8 full layers
+    sliding layers  : O(window) -- they stay ~512 MB at a 1024 window, which is the whole point of the sliding design
+
+So 1M is not a bigger allocation, it is a **tiering problem for eight layers**: 62 GB of full-attention KV does not fit beside a 7.9 GB model in 93 GB
+with anything else running. The three viable routes, in the order they should be tried: (1) q8 KV for those layers, which is 31 GB and needs an
+accuracy gate the sliding layers already have; (2) tier them -- hot window in RAM, cold history on NVMe, paged by the same slot logic the experts use;
+(3) approximate them -- window + attention sinks -- which changes results and needs a quality gate before it can be a default.
