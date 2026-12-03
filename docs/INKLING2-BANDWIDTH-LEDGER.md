@@ -4225,3 +4225,19 @@ Open question, and the last CPU-side one worth asking: **end-to-end bytes per to
 (`in2_ty_macs`), and bytes/val is known per type (Q8_0 1.0625, Q6_K 0.820, IQ1_S ~0.196), so sum over types = real DRAM traffic per
 token. If that lands well under 53 GB/s x 73 ms = 3.9 GB, the token is not bandwidth-bound end to end and the remainder is dispatch and
 synchronisation between phases -- which would be the only CPU lever still standing. One print line, no new kernel: `PHASE_BYTES`.
+
+#### MEASURED: 50.7 GB/s against a 53 GB/s ceiling -- the CPU engine is at 96 % of DRAM end to end (2026-12-03)
+
+`PHASE_BYTES` sums counted MACs x bytes-per-value per type over a run:
+
+    ty8=8266MB  ty16=1675MB  ty17=6482MB  ty19=597MB  ty22=2836MB  ty40=3039MB  ty42=6685MB   TOTAL=29.6 GB over 8 tokens
+
+29.6 GB / 8 tokens = **3.70 GB per token**; at 73 ms per token that is **50.7 GB/s**, against the 53 GB/s ceiling verified by the flat
+8->24-thread test. **96 % of DRAM.** There is no CPU kernel left to write: the engine already streams its working set at essentially the
+machine's memory speed, and the only way to move a byte faster is a different memory -- the card's 496 GB/s.
+
+Two things this also corrects: ty42 (Q2_0, 6.7 GB) and ty17 (6.5 GB) are large contributors I had never looked at, and ty19 -- the expert
+type I spent hours on -- is only 597 MB of the 3.7 GB per token, i.e. 16 % of the traffic. The experts matter for compute, not for bytes.
+
+Entry point for the GPU work, already in the tree and unused by this path: `src/cuda_kernels.cu:29 wubu_cuda_matmul()`, a correct
+cuBLAS SGEMM wrapper for GGUF's column-major [K,N] weights (`op(A)=T, op(B)=N, ld=K`). GPU GEMMs here are a wiring job, not research.

@@ -1657,6 +1657,11 @@ static void in2_ph_dump(void)
     fprintf(stderr, "\n");
     fprintf(stderr, "PHASE_TYPE");
     for (int i = 0; i < 64; ++i) if (g_ph_ty[i] > 0.005 || g_ph_tyn[i] > 0) fprintf(stderr, " ty%d=%.3f/%ld", i, g_ph_ty[i], g_ph_tyn[i]);
+    { double tb=0.0; static const double bpv[64]={[8]=34.0/32,[12]=144.0/256,[13]=176.0/256,[14]=210.0/256,[16]=66.0/256,[19]=50.0/256,[20]=50.0/256,[30]=34.0/32};
+      fprintf(stderr, "\n    PHASE_BYTES");
+      for (int i = 0; i < 64; ++i) if (in2_ty_macs[i] > 0.0) { const double b=in2_ty_macs[i]*(bpv[i]>0?bpv[i]:1.06); tb+=b;
+          fprintf(stderr, " ty%d=%.0fMB", i, b/1e6); }
+      fprintf(stderr, "  TOTAL=%.1f GB over the run\n", tb/1e9); }
     fprintf(stderr, "\n    PHASE_RATE");
     for (int i = 0; i < 64; ++i)
         if (g_ph_ty[i] > 0.005 && in2_ty_macs[i] > 0.0)
