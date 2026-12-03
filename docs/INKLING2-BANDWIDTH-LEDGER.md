@@ -3698,3 +3698,29 @@ computes instead of on how it rounds.
 
 Measured throughput for the record (16 tokens, mean of last 8): cpu 10.73, all-types lane 10.91, ty19 lane 11.48 (+7 %, and it
 does not hit a tie in 16 tokens). Everything above 6 layers needs the logit gate before its number means anything.
+
+#### `tools/logit_cmp.c` -- and what the lane's logits actually cost (2026-12-02)
+
+The gate the previous entry asked for, in C, with two design rules learned by getting them wrong first:
+
+1. **Stop at the first top-1 divergence.** Past that point the two runs consumed different prefixes, so every later position's
+   distribution is legitimately unrelated. The first version compared all 8 and reported 26.97 nats -- an artefact of comparing
+   different sequences, not an error.
+2. **Weight the statistic by mass.** A pair of 1e-8 probabilities differing by 0.69 nats is true and meaningless, and it masked
+   the real number. Only tokens with p >= 1e-4 on either side count.
+
+Result, cpu vs the all-types lane, 8 tokens, vocab 201024:
+
+    FIRST top-1 divergence at pos 1: A=220 (27.1386) vs B=149876, A margin 0.0147
+    log-softmax max |d| 2.780e-01 at pos 0     <- the only position both runs computed from the same prefix
+
+**0.278 nats, and 0.16 logits on the top token itself** (26.411 vs 26.251). That is not rounding noise and it is not a tie flip: the
+lane's activation quantisation rounds differently from the CPU's `rowsq8`, and 0.16 logits is ten times this model's smallest
+observed tie margin (0.0147). So the lane is measurably *less accurate*, and that -- not its speed, not its summation order -- is why
+it changes the text.
+
+To be usable the lane has two options, both concrete: (a) accept a 0.3-nat tolerance and gate on `logit_cmp` instead of ids,
+which is honest only if the model's own ties are smaller than the tolerance -- they are (0.0147 << 0.278), so this trades tie
+flips for accuracy loss and should be refused; or (b) match the CPU's activation quantiser on the card so the number stops moving,
+which is the only version that can pass a tie-sensitive gate. (b) is the real answer and it is a kernel-side change: quantise q8_K
+the same way on both sides instead of letting the card quantise float inputs its own way.
