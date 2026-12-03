@@ -1,0 +1,89 @@
+#version 450
+// q8_gemm.comp -- GEMV for Q8_0-shaped weights on Vulkan compute.
+//
+// Weights stay packed int8 in VRAM for the life of the process, never expanded to f32 (the CUDA lane this replaces
+// dequantised every weight to f32 on device before each use -- 4x the bytes -- which is how a 384 GB/s card measured
+// 0.5 GB/s). Wp is row-major packed four bytes per word, Ws one f32 block scale per row per block; both are built
+// once at upload and then resident.
+//
+// TWO MEASURED DEAD ENDS, recorded so they are not re-tried:
+//   * transposing to a [word][row] panel (contiguous across lanes, strided within a lane): 11 GB/s vs 60 -- row-major
+//     already consumes a whole 32-byte sector per eight-word block, so the sequential stream was the good pattern;
+//   * splitting K across four threads with a shared-memory reduction (9216 invocations): 17 GB/s -- interleaving
+//     blocks breaks the stream for no gain in outstanding loads.
+//
+// What works: one thread per output row, sequential blocks, and FOUR independent accumulators over four consecutive
+// blocks so four block dots are in flight at once. The limit is DRAM latency, not instruction count, so the fix is
+// outstanding loads, not fewer instructions.
+//
+// VK_KHR_shader_integer_dot_product exists here but glslang 15.1.0 rejects GL_EXT/GL_KHR_shader_integer_dot_product
+// and has no dotPacked4x8EXT, so unpacking is explicit; at 21 M MACs against 5.3 MB resident it costs nothing.
+
+#ifndef SPLIT
+#define SPLIT 4          /* threads per output row, each taking a contiguous quarter of the block range */
+#endif
+#define ROWS_PER_WG 8
+layout(local_size_x = SPLIT * ROWS_PER_WG, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Wpack  { int   w[];   };
+layout(set = 0, binding = 1) readonly buffer Wscale { float ws[];  };
+layout(set = 0, binding = 2) readonly buffer Apack  { int   a[];   };
+layout(set = 0, binding = 3) readonly buffer Ascale { float as_[]; };
+layout(set = 0, binding = 4) writeonly buffer Yout  { float y[];   };
+
+layout(push_constant) uniform PC {
+    uint n_rows;
+    uint nblk;
+} pc;
+
+int dot4(int x, int y) {
+    int s = 0;
+    for (int k = 0; k < 4; ++k) {
+        int xv = (x >> (8 * k)) & 0xFF; xv = (xv & 0x80) != 0 ? xv - 256 : xv;
+        int yv = (y >> (8 * k)) & 0xFF; yv = (yv & 0x80) != 0 ? yv - 256 : yv;
+        s += xv * yv;
+    }
+    return s;
+}
+
+int blockdot(int wbase, uint abase) {
+    int s = 0;
+    for (uint k = 0u; k < 8u; ++k) s += dot4(a[abase + k], w[wbase + int(k)]);
+    return s;
+}
+
+shared float part[SPLIT * ROWS_PER_WG];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint lane = tid % SPLIT;
+    const uint r = gl_WorkGroupID.x * uint(ROWS_PER_WG) + tid / uint(SPLIT);
+    const uint nblk = pc.nblk;
+    if (r >= pc.n_rows) { part[tid] = 0.0; barrier(); return; }
+    const int wrow = int(r * (nblk * 8u));
+    const uint sbase = r * nblk;
+    /* CONTIGUOUS quarter of the block range -- not interleaved. Four threads per row gives 9216 invocations
+     * (one per SM instead of one per four SMs) while every thread still walks its own blocks sequentially. */
+    const uint q = nblk / uint(SPLIT);
+    const uint b0 = lane * q;
+    const uint b1 = (lane == uint(SPLIT) - 1u) ? nblk : (lane + 1u) * q;
+
+    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
+    uint b = b0;
+    for (; b + 4u <= b1; b += 4u) {
+        /* four blocks per iteration, four separate accumulators: four independent load streams per thread */
+        acc0 += float(blockdot(wrow + int((b + 0u) * 8u), (b + 0u) * 8u)) * ws[sbase + b + 0u] * as_[b + 0u];
+        acc1 += float(blockdot(wrow + int((b + 1u) * 8u), (b + 1u) * 8u)) * ws[sbase + b + 1u] * as_[b + 1u];
+        acc2 += float(blockdot(wrow + int((b + 2u) * 8u), (b + 2u) * 8u)) * ws[sbase + b + 2u] * as_[b + 2u];
+        acc3 += float(blockdot(wrow + int((b + 3u) * 8u), (b + 3u) * 8u)) * ws[sbase + b + 3u] * as_[b + 3u];
+    }
+    for (; b < b1; ++b)
+        acc0 += float(blockdot(wrow + int(b * 8u), b * 8u)) * ws[sbase + b] * as_[b];
+    part[tid] = (acc0 + acc1) + (acc2 + acc3);
+    barrier();
+    if (lane == 0u) {
+        float t = 0.0;
+        for (uint i = 0u; i < uint(SPLIT); ++i) t += part[tid + i];
+        y[r] = t;
+    }
+}

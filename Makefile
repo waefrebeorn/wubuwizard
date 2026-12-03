@@ -564,7 +564,7 @@ test_decode_path: tools/test_decode_path.c $(MODEL_OBJ)
 # The decode binary the bandwidth ledger's tok/s numbers came from had no rule at all, so nothing could rebuild it and
 # `make tools/inkling_gen` fell through to the builtin rule and failed at link. Its dependency set is the Inkling-2 forward
 # plus the quantisation paths it calls; discovered by linking, not guessed (MODEL_OBJ is the 40-layer Qwen model, not this).
-inkling_gen: tools/inkling_gen.c src/wubu_iq2_panel.c src/wubu_q8_dot.c src/dequant_iq2_xxs.c src/gguf_reader.c \
+inkling_gen: tools/inkling_gen.c src/wubu_iq2_panel.c src/wubu_q8_dot.c src/wubu_vk_lane.c src/dequant_iq2_xxs.c src/gguf_reader.c \
              src/quantized_dot_generic.c \
              src/quantized_matmul.c src/wubu_dims.c src/wubu_dims_gpu_stub.c \
              src/wubu_act_quant.c \
@@ -592,7 +592,7 @@ inkling_gen: tools/inkling_gen.c src/wubu_iq2_panel.c src/wubu_q8_dot.c src/dequ
              src/wubu_vecdot_q3_k.c \
              src/wubu_vecdot_q4_0.c \
              src/wubu_wall.c
-	$(CC) $(CFLAGS) -fopenmp -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -lm -lpthread -ldl
+	$(CC) $(CFLAGS) -fopenmp -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -lm -lpthread -ldl -lvulkan
 
 test_nested_ssm: tools/test_nested_ssm.c $(CORE_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)

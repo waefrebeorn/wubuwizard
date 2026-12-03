@@ -7140,3 +7140,49 @@ pages were never touched. Kept because it removes a failure mode and stops askin
 
 **What the numbers leave.** 203 ty8 calls per token at ~370 us each, where the arithmetic says ~90 us: the remaining cost is
 per-call, not per-element. Tiling inside one call cannot address that; the next lever is the call structure itself.
+
+#### The Vulkan lane: built, measured, and it does not pay at batch 1 -- here is exactly why (2026-12-03)
+
+**Files, all new and all exercised:** `include/wubu_vk_lane.h`, `src/wubu_vk_lane.c` (VRAM-residency cache keyed by
+tensor file offset, staging-buffer DMA, one dispatch per call), `shaders/q8_gemm.comp` + `q8_gemm.spv` (int8 packed four
+per word, SPLIT=8 threads per row over a contiguous eighth of the block range, four accumulators), `tools/vk_q8_bench.c`
+(shape/bandwidth harness with a float64 parity reference), `tools/vk_lane_test.c` (residency proof: uploads must be 1 then
+0). Wired at fwd.c:3505 behind `IN2_VK` with a size knob `IN2_VK_MIN`; declared weak so the static build still links;
+`-lvulkan` added to the `inkling_gen` link only.
+
+**What the card actually does** (`tools/vk_lane_test`, 5 runs, RTX 5050 idle, 0 % utilisation, 31 C):
+
+    upload        0.437 ms for 5.64 MB  = 12.9 GB/s   (once per tensor, then never again)
+    resident hit  uploads=0                            (proven by the counters, not assumed)
+    dispatch      0.042 ms median (36/42/42/50/42 - 134 GB/s), parity rel 1.175e-07 vs float64
+    at 2304x2304  57-70 GB/s ... 16384 rows 150 GB/s ... 65536 rows 172 GB/s ... 201024 rows 218.6 GB/s
+
+So the lane is **launch-bound, not bandwidth-bound**, below roughly 64 MB of weights: 5.6 MB in 42 us is 134 GB/s
+against a card that does 219 GB/s at 521 MB. That is the "10 % of the card" reading, and it is a property of the shape,
+not of the kernel.
+
+**Two measured dead ends, kept so they are not retried:** a transposed `[word][row]` panel (contiguous across lanes,
+strided within a lane) measured 11 GB/s against 60 for row-major -- eight consecutive words are one 32-byte sector, so the
+row-major block loop was already consuming whole sectors; and splitting K across four threads with interleaved blocks
+measured 17 GB/s against 69, because it breaks the sequential stream. SPLIT over contiguous eighths is what works.
+
+**In-engine it does not beat the CPU, and the sweep says so:**
+
+    cpu baseline            7.61 / 7.95 / 8.10 tok/s
+    IN2_VK  (all ty8)       6.62 / 7.16 / 7.41         1624 dispatches / 8 tokens
+    IN2_VK_MIN=500k..4M     6.84 .. 8.02               nothing above the baseline
+
+Cause, from the phase counters: **203 ty8 calls per token at ~137 us of round trip each** (submit + fence + download),
+against CPU shapes of 5.3-7.1 M MACs where the card only reaches 57-70 GB/s. The invocation is worth ~40 us of GPU work
+and costs ~137 us of latency, and the CPU's int8 lane does the same 5.6 MB in under 100 us. A round trip per call at
+batch 1 cannot win; the engine's own `IN2_VK_MIN` sweep is the evidence, not an opinion.
+
+**Why the one big shape that does win is not in this lane.** The LM head is **ty 23 (IQ4_XS)**, 201024 x 2304 in 25 chunks
+of 8192 rows (`TYSEEN in2_matvec_quant_impl ty=23 n_in=2304 n_out=8192`), so it never enters the ty8 branch. On the card's
+own terms that shape measures **2.384 ms at 218.6 GB/s** against the CPU's 9.23 ms -- a 3.9x win sitting behind a shader
+that does not exist yet (IQ4_XS needs its 20-byte block layout and 6-bit scales, not the Q8_0 layout this kernel reads).
+
+**What this establishes.** The three techniques work when the work is big enough: residency is proven, DMA is measured,
+packing+tiling took the kernel from 60 to 134 GB/s at 2304 rows and to 219 GB/s at 201024. What does not work is
+dispatching 203 times a token at 5-7 M MACs each. The lane's home is batched work -- one weight read serving many tokens
+-- which is exactly the flat-prefill defect already recorded, and IQ4_XS for the head is the second.

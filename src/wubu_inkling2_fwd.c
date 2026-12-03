@@ -75,6 +75,11 @@ static int in2_f16_dispatch_m(long long ident, const void *w, long long wbytes,
 
 #include "wubu_inkling2.h"
 #include "wubu_q8_dot.h"
+/* The card lane is optional at LINK time as well as at run time: the static build (tools/build_gen_fast.sh) cannot link
+ * libvulkan, and it must not fail to build because a device it will never talk to is absent. Declared weak, and the
+ * address is tested in the gate, so a build without the lane takes the CPU path and says nothing. */
+extern int wubu_vk_q8_matvec(long long, const void *, int, int, const float *, float *) __attribute__((weak));
+extern void wubu_vk_stats(long *, long *, long *, double *, double *) __attribute__((weak));
 
 /* Debug dumps used to be written to "C:/Users/eman5/AppData/Local/Temp/", one Windows user's directory. On this box
  * every one of those fopen calls failed silently, so a dump appeared to run and produced nothing -- and a comparison
@@ -1739,7 +1744,12 @@ static void in2_ph_dump(void)
         fprintf(stderr, "PHASE8");
         for (int i = 0; i < 8; i++) { s8 += in2_phase[i]; fprintf(stderr, " %s=%.3f", nm[i], in2_phase[i]); }
         fprintf(stderr, "   (sum %.3f s)\n", s8);
-        fprintf(stderr, "Q8MAP map-hit=%ld read-miss=%ld (%s)\n", g_q8_map_hit, g_q8_map_miss,
+        if (wubu_vk_stats) {
+        long d = 0, h = 0, u = 0; double us = 0.0, ds = 0.0;
+        wubu_vk_stats(&d, &h, &u, &us, &ds);
+        fprintf(stderr, "VKLANE dispatch=%ld resident_hits=%ld uploads=%ld upload=%.3f s dispatch_time=%.3f s\n", d, h, u, us, ds);
+    }
+    fprintf(stderr, "Q8MAP map-hit=%ld read-miss=%ld (%s)\n", g_q8_map_hit, g_q8_map_miss,
             g_q8_map_miss > g_q8_map_hit ? "READS THE TENSOR EVERY CALL" : "mapped");
     fprintf(stderr, "Q14MAP map-hit=%ld read-miss=%ld (%s)\n", g_q14_hit, g_q14_miss,
                 g_q14_miss > g_q14_hit ? "READS THE TENSOR EVERY CALL" : "mapped");
@@ -3488,6 +3498,22 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
              * run are mapped, so the allocation was pure waste. Nothing is allocated that will not be used. */
             unsigned char *slab8 = msrc ? NULL : (unsigned char *)malloc((size_t)rb8 * (size_t)n_out);
             if (msrc || slab8) {
+                /* THE CARD LANE. Q8_0 tensors are packed once and held resident in VRAM, keyed by file offset; a call
+                 * costs one dispatch (43 us measured for 2304x2304 at 130 GB/s) instead of reading 5.6 MB through the
+                 * CPU. Fully gated: without IN2_VK, or without a mapped tensor, or on a shape the lane refuses, the
+                 * CPU path below runs exactly as before. */
+                /* A dispatch costs ~140 us of round trip in context (submit + fence + download). A projection whose
+                 * whole dot product is smaller than that is a loss on the card no matter how fast the kernel is, so
+                 * the lane takes only shapes big enough to amortise the round trip. The threshold is a knob and the
+                 * sweep that set it is in docs/INKLING2-BANDWIDTH-LEDGER.md. */
+                static long vk_min = -1;
+                if (vk_min < 0) { const char *e = getenv("IN2_VK_MIN"); vk_min = e ? atol(e) : 1000000L; }
+                if (msrc && nt == 1 && getenv("IN2_VK") && wubu_vk_q8_matvec &&
+                    (long long) n_out * (long long) n_in >= (long long) vk_min &&
+                    wubu_vk_q8_matvec((long long) sh.file_offset, msrc, (int) n_out, (int) n_in, X, Y)) {
+                    free(slab8);
+                    return WUBU_INKLING2_OK;
+                }
                 /* The ty14 path already warns when it reads a tensor every call (Q14MAP). ty8 needed the same probe: the
                  * dense phases move ~134 MB per token in ~76 ms, which is 1.8 GB/s -- neither bandwidth nor arithmetic
                  * -- and a per-call read() of the whole slab is the only mechanism that produces that number. */

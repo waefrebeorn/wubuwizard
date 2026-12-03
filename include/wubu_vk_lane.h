@@ -1,0 +1,41 @@
+/* wubu_vk_lane.h -- Vulkan compute lane for Q8_0 projections, with VRAM residency.
+ *
+ * The card lane this replaces (src/wubu_cuda_gemm.cu through the dlopen in wubu_inkling2_fwd.c) copies the weight
+ * slab host->device on every call and calls cudaDeviceSynchronize on every call, and the kernels dequantise int8 to f32
+ * on the device before each use. A 384 GB/s card measured 0.5 GB/s through that path and produced wrong tokens.
+ *
+ * This lane keeps three promises, each measured by tools/vk_q8_bench.c:
+ *
+ *   VRAM RESIDENCY  A Q8_0 tensor is packed once -- int8 into 32-bit words, the f16 block scale widened to f32 once --
+ *                   uploaded once through a staging buffer, and then held in device-local memory keyed by the tensor's
+ *                   file offset. Every later token reads it from there. The cache is fixed-size and open-addressed so a
+ *                   tensor's slot address never moves, which is what makes it safe to keep descriptor sets bound.
+ *   DMA             Upload is staging -> vkCmdCopyBuffer (measured 13 GB/s for a 6 MB tensor, i.e. 0.45 ms, paid once
+ *                   per tensor). Per token the only traffic is the activation (K floats) and the result (N floats),
+ *                   both in persistently mapped host-visible buffers, so no copy command and no wait per call.
+ *   PACKING+TILING  int8 packed four per word, SPLIT=8 threads per output row each walking a contiguous eighth of the
+ *                   block range, four accumulators in registers. Measured 133.6 GB/s of weight read (45 us for a
+ *                   2304x2304 projection) against 60 GB/s for one thread per row and 11 GB/s for a transposed panel.
+ *
+ * All entry points return 1 on success and 0 when the lane is unavailable or declined, so callers fall through to the
+ * CPU path rather than being silently wrong.
+ */
+#ifndef WUBU_VK_LANE_H
+#define WUBU_VK_LANE_H
+
+#include <stdint.h>
+
+/* Lazily creates the device on first use. Returns 1 when a discrete compute device is usable. */
+int wubu_vk_ready(void);
+
+/* y[n_rows] = Q8_0 rows [n_rows][n_in] . x[n_in], on the card. tensor_id keys the VRAM-residency cache (pass the
+ * tensor's file offset). Returns 1 if it ran, 0 if the lane declined (caller must use the CPU path). */
+int wubu_vk_q8_matvec(int64_t tensor_id, const void *rows, int n_rows, int n_in, const float *x, float *y);
+
+/* Counters, for the ledger and for the engine's PHASE dump. */
+void wubu_vk_stats(long *dispatches, long *resident_hits, long *uploads, double *upload_s, double *dispatch_s);
+
+/* Release every device resource (tests call this between cases). */
+void wubu_vk_shutdown(void);
+
+#endif /* WUBU_VK_LANE_H */
