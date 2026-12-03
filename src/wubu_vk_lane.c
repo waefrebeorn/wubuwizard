@@ -96,6 +96,7 @@ static struct {
     /* IQ2/IQ1 expert lane: the original packed blocks, dispatched as one group per layer-visit */
     VkDescriptorSetLayout dslg; VkPipelineLayout plg; VkPipeline pipeg[5];
     VkPipelineLayout plg_np; VkPipeline pipeg_np[5];   /* 4-row batched expert lane, per format */
+    int dot4;   /* shaderIntegerDotProduct: packed 4x8 dot products are available */
     /* Q2_0 down lane: f32 activation, one per expert, staged host-side then mirrored device-local in the same submission */
     VkBuffer xq, xqm, dxq, dxqm; float *xq_map;
     long q_calls; double q_fill;
@@ -233,7 +234,18 @@ int wubu_vk_ready(void) {
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
     qci.queueFamilyIndex = qfam; qci.queueCount = 1; qci.pQueuePriorities = &prio;
+    /* Hardware DP4A. The 5050 reports integerDotProduct4x8BitPackedSignedAccelerated = true, so SPIR-V OpSDot with
+     * packed 4x8 operands maps to one instruction. Vulkan 1.3 makes the feature core, so no extension string is needed;
+     * it must be enabled at device creation or a pipeline using it fails to create. Queried, never assumed. */
+    VkPhysicalDeviceShaderIntegerDotProductFeatures dotq = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES };
+    VkPhysicalDeviceFeatures2 f2q = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+    f2q.pNext = &dotq;
+    vkGetPhysicalDeviceFeatures2(L.phys, &f2q);
+    L.dot4 = dotq.shaderIntegerDotProduct;
+    VkPhysicalDeviceShaderIntegerDotProductFeatures dotf = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES };
+    dotf.shaderIntegerDotProduct = L.dot4;
     VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
+    if (L.dot4) dci.pNext = &dotf;
     dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
     if (vkCreateDevice(L.phys, &dci, NULL, &L.dev) != VK_SUCCESS) return vk_fail("vkCreateDevice", -1);
     vkGetDeviceQueue(L.dev, qfam, 0, &L.q);

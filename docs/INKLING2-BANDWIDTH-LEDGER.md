@@ -8500,3 +8500,22 @@ Why it still does not ship as a speed change: 1.24x on a moe whose card time is 
 there is no caller -- the engine decodes one position at a time and the drafter that would batch positions is blocked on
 the same host-side wall. It is now correct, per-format (only the formats whose blocks carry a sign table have a batched
 variant: IQ2_XXS and IQ2_XS), and gated behind IN2_NP_BENCH rather than wired into the hot path.
+
+#### Hardware DP4A is present but unreachable from this box's GLSL front end
+
+The 5050 reports `integerDotProduct4x8BitPackedSignedAccelerated = true` (vulkaninfo), i.e. packed int8 dot products map
+to one instruction -- the same primitive llama.cpp's CUDA expert kernel uses (`__dp4a`, `src/wubu_cuda_iq2.cu:1297`), and
+the one thing the Vulkan shader does not use. Lane now queries `VkPhysicalDeviceShaderIntegerDotProductFeatures` and
+enables it at device creation (it was enabling no pNext features at all, so any such shader would have failed to create).
+
+The shader itself cannot be built here: the Ubuntu glslang 15.1.0 front end rejects `GL_EXT_integer_dot_product` under
+every target env (spirv1.6 / vulkan1.2 / vulkan1.3 / vulkan1.4), the binary contains only the SPIR-V capability name
+`SPV_KHR_integer_dot_product`, and the distro's `glslc` (2023.8) is older still. Reachable routes if this is revisited:
+build glslang from source, or assemble the kernel's inner loop with `spirv-as` (present), or move the visit to the CUDA
+lane which already has dp4a.
+
+Which is why the CUDA lane measuring identical to the Vulkan lane (8.86/8.71 vs 8.76/8.71) is informative: the expert
+visit is not ALU-bound in the way the op-level arithmetic suggests, or the CUDA dp4a kernel is not the one being reached.
+Either way the 51 visits x ~300 us = ~16 ms of card time sits inside a moe phase that costs 39-40 ms, so at most ~9-10 ms
+of a 79 ms token is available from making the expert kernel faster at all -- and the ~23 ms the host spends between
+visits is the larger prize.
