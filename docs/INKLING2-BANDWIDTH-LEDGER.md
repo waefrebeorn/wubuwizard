@@ -6253,3 +6253,33 @@ The literature, for what to build rather than what to measure:
 * **TurboQuant** (arXiv 2504.19874) and **Spend Bits Where Queries Look** (arXiv 2608.04074) -- query-aware bit allocation; the latter is the same
   insight this engine's "8 full + 64 sliding" split already encodes structurally.
 * **Benchmarking KV-Cache Optimizations** (arXiv 2607.05399) -- quality-vs-memory across mechanisms, useful as the gate matrix for whichever tier ships.
+
+#### 1M CONTEXT IS LIVE: 12.4 GB of KV, correct output, and a 4.4x throughput bill to pay next (2026-12-03)
+
+Depth scaling measured properly, single token, KV bytes as the engine reports them:
+
+    ctx        4096    32768    65536   131072   262144
+    KV MB       768     2560     4608     8704    16896
+
+Perfectly linear: **64 MB per 1024 rows** = 8 full visits x 1024 rows x 1024 dim x 8 B. Extrapolated, 1M is 63.5 GB in f32 -- which is the 62 GB this
+file already predicted, so the arithmetic was never wrong, only the reading of it.
+
+**Correction to my own previous entry**: I reported 262144 costing 3184.5 MB and 1M costing 66048 MB, and concluded the tier made things *larger*. Both
+readings were wrong for the same reason -- `IN2_KV_TQ=` with an EMPTY value is non-NULL, so `atoi("")` returns 0 and the code clamps up to 6 bits.
+That run was not "TQ disabled", it was "TQ at 6 bits", which is the compressible case. Passing nothing at all is what disables it.
+
+With the tier actually on, at full depth:
+
+    IN2_KV_POS=1048576 IN2_KV_TQ=6   KV = 12448.5 MB   maxRSS = 14.5 GB   IDS 149879 149876 (correct)
+    generation at that depth:        2.93 tok/s at context depth 46
+
+So: **1M context fits and produces correct tokens today**, in 12.4 GB rather than 63.5 -- a 5.1x reduction from the 6-bit tier, close to the 5.3x the
+first (misread) run had already shown.
+
+The bill: 2.93 tok/s against 12.78 at `IN2_KV_POS=8192`, a **4.4x slowdown while only 46 positions exist**. Nothing is attending over 1M rows; the cost is
+structural -- eagerly reserving and touching a 12.4 GB region for a conversation that has used 46 rows. That is precisely the defect PagedAttention
+(arXiv 2309.06180) exists to fix, and this engine already has the per-visit `cap[]`/`off[]` addressing needed to allocate pages on demand instead of up
+front. The next step is lazy per-visit growth, and the 4.4x is the number it has to recover.
+
+Also verified in the same session: `IN2_KV_POS=8192` runs **1471 tokens to depth 1479** at 12.78 tok/s with 1202 drafts accepted (100 %), i.e. generation
+crosses the old 1024-row ceiling correctly rather than clamping.
