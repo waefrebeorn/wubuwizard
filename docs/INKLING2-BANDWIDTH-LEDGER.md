@@ -2937,3 +2937,34 @@ there before the first kernel runs.
 
 The remaining work is engine-side and mechanical now: load the mapping into the arena at open (2.7 s), then have the layer path
 call the two device-pointer kernels with pool pointers and one sync per stage.
+
+### Registers were the whole difference, and the f16 lane was already in the tree (2026-12-02)
+
+Two corrections from the architect, both landing:
+
+**1. Register pressure.** `ptxas -v` said the Q2_0 kernel used **35 registers**, which is 7 of the 8 thread-blocks an SM can
+hold at 256 threads. `__launch_bounds__(256, 8)` asked for 32: ptxas gave **31 with 0 spill stores and 0 spill loads**, so it
+traded an unused register for a block of occupancy instead of pushing values to local memory. The effect is not cosmetic:
+
+    layer, 16 queued kernels    0.671 -> 0.527 ms/layer    94.9 -> 120.8 G weights/s   (+12%)
+    two-stage (engine-reachable) 0.598 -> 0.530 ms/layer  106.4 -> 120.1 G weights/s
+
+and the one-sync vs two-sync gap disappeared, which means the earlier "two stages is faster" result was really an occupancy
+symptom, not a scheduling one. (Reasoning reference: CUDA C++ Best Practices Guide, occupancy and register usage. The number
+itself comes from ptxas, never from memory.)
+
+**2. The f16 lane was already built and I was writing new kernels beside it.** `src/wubu_cuda_f16.cu` is a resident
+single-f16 dense lane over cuBLAS with page-locked host staging, async copies on its own stream and a bounded LRU ring;
+its own header records **23.5-24.4 ms/token for the whole 3.22 GB dense set at 132-137 GB/s**. That is 2.4x the best number
+my hand-written Q2_0 kernel reaches (56.4 G weights/s) and 1.1x the queued expert layer (120.8), so for the remaining
+uncovered types -- ty40 NVFP4 at 1.34 GB, ty17 1.18 GB, ty22 1.09 GB -- the correct move is **dequantise once into the f16
+lane**, not a fourth bespoke quant kernel. Coverage, measured from the offset table, is exactly what that gap is:
+
+    gate_up   ty19 0.80 GB   ty16 1.23 GB   ty17 1.18 GB   ty22 1.09 GB
+    down      ty42 1.62 GB   ty40 1.34 GB
+    kernels exist for ty19, ty16, ty42 only -> 3.65 of 7.26 GB of expert bytes (50%)
+
+**3. One owner for f16 bits, restored.** `tools/gpu_q2_0_parity.c` had grown its own fp16 split; it now uses
+`include/wubu_f16_bits.h` (integer-only, exhaustively proven by `tools/f16_oracle.c`). Parity is unchanged at **1.402e-07**,
+which is the point: the tool's job is to decode the Q2_0 *block layout* independently, and re-owning the bit-level split added
+no independence, only a fourth copy.

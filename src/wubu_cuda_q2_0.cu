@@ -72,7 +72,12 @@ __device__ __forceinline__ float q2_0_row_dot(const unsigned char *row, int nb, 
     return acc;
 }
 
-__global__ void q2_0_gemv_kernel(const unsigned char *W, int nb, const float *x, float *y, int n_rows, int n_in)
+/* 35 registers measured with ptxas put this at 7 of the 8 thread-blocks an SM can hold (256 threads, 64K regs). The
+ * launch bound asks ptxas for 32 so eight fit; the compiler spilled nothing at 35, so it is trading an unused register for
+ * a block of occupancy rather than pushing values to local memory.
+ * (Reference for the reasoning: CUDA C++ Best Practices Guide, "Occupancy" and register usage; and ptxas -v is the only
+ * source of the actual number, which is why it is quoted here rather than assumed.) */
+__global__ void __launch_bounds__(256, 8) q2_0_gemv_kernel(const unsigned char *W, int nb, const float *x, float *y, int n_rows, int n_in)
 {
     const int r = blockIdx.x * blockDim.x + threadIdx.x;
     if (r >= n_rows) return;

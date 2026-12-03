@@ -10,6 +10,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include "wubu_f16_bits.h"
 #include <stdint.h>
 #include <math.h>
 #include <dlfcn.h>
@@ -23,13 +24,10 @@ static double now(void)
     return (double) t.tv_sec * 1e3 + (double) t.tv_nsec / 1e6;
 }
 
-static float f16_to_f32(uint16_t h)
-{
-    const int sign = (h >> 15) & 1, exp = (h >> 10) & 0x1f, man = h & 0x3ff;
-    if (exp == 0) return (sign ? -1.0f : 1.0f) * ldexpf((float) man, -24);
-    if (exp == 31) return man ? NAN : (sign ? -INFINITY : INFINITY);
-    return (sign ? -1.0f : 1.0f) * ldexpf((float) (man | 0x400), exp - 25);
-}
+/* f16 bits are NOT re-owned here: include/wubu_f16_bits.h is the one owner (integer-only, exhaustively proven by
+ * tools/f16_oracle.c). The parity below is about the Q2_0 BLOCK LAYOUT, which stays decoded independently -- sharing the
+ * bit-level split does not let a layout bug hide, it only stops this tool being the fourth copy of it. */
+#define f16_to_f32 wubu_f16_to_f32
 
 int main(int argc, char **argv)
 {
