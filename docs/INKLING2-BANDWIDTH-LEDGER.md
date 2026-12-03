@@ -5447,3 +5447,24 @@ so the intended kernel takes one `uint32` per lane, expands the two nibble group
 the UE4M3 scale once per 16-value sub-block instead of per element. The current version reads nibbles individually and multiplies in f32,
 which is correct and slow -- exactly the "cheating" density the packed-register form exists to reach. Sub-blocks align inside the int8
 activation's 32-value scale groups, so one scale per sub-block is exact.
+
+#### Both down types on the card: 192 parity checks, all 1e-07 -- and the flat-logits defect is still there (2026-12-03)
+
+Wired `nv4b = (ty_dn == 40) && IN2_DOWN_CARD` beside the Q2_0 path, with the block size and the symbol taken from `ty_dn`
+(`gguf_raw_size(ty_dn, ...)`, `nvfp4_multi` vs `q2_multi`) and the Q8_0 activation rounding kept to the Q2_0 branch only, since the
+host NVFP4 dot takes f32.
+
+    DNPARITY calls  132 -> 192        (the NVFP4 layers joined)
+    DNPARITY rel    1.299e-07 .. 2.336e-07, plus rel=0.000e where the reference is exactly zero
+    generated token still 0
+
+So the flat logits are **not** type coverage. Every expert of every layer, both down types, is now checked at 1e-07 against the host, and the
+answer is still wrong -- which rules out the down arithmetic, the mapping, the activation rounding and the type split, i.e. everything this
+stretch investigated.
+
+What that leaves is the part no probe has covered yet: the **logits path itself**. `IN2_DUMP_LOGITS` prints nothing in either configuration,
+so the final projection is currently unobservable, and the first thing to do is make it observable rather than guess. Suspects, in order:
+the shared residency slot table (192 down slabs of ~746 KB are now in it, and the resident matvec that produces logits is keyed by the same
+`iq2_slot_get`, so an eviction there would corrupt a different consumer), and the final norm's input.
+
+`IN2_DOWN_CARD` stays off. The correctness result stands on its own: two down types, 192 checks, 1e-07.

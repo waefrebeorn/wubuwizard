@@ -6049,6 +6049,10 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
              * lane, so the answer is wrong -- consistent with the note above about a NaN entering at the consumer. Speed without
              * parity is not a result, so it stays behind a flag until the divergence is explained. */
             const int q2b = (ty_dn == 42) && getenv("IN2_DOWN_CARD");
+            /* NVFP4 (type 40) down layers: 36 B per 64 values, twice the bytes of the Q2_0 layers, and they had no card path at all
+             * until wubu_cuda_resident_nvfp4_multi (proven at rel 7.6e-08 against dequantize_row_nvfp4). Same per-expert shape as
+             * the Q2_0 path -- only the symbol and the block size differ, both taken from ty_dn. */
+            const int nv4b = (ty_dn == 40) && getenv("IN2_DOWN_CARD");
             const int grp_ok = in2_moe_gpu_group(ctx, &L->gate_up, idx, got, x + (size_t) t * d, g, d, 2 * DFF,
                                                  L->gate_up.info ? L->gate_up.info->ggml_type : -1);
 #ifdef _OPENMP
@@ -6176,8 +6180,8 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                   in2_tk_dn += _d3; }
             }
             in2_tk_region += in2_now() - _rg0;
-            if (q2b) {
-                const int64_t rb_dn = gguf_raw_size(42, DFF);
+            if (q2b || nv4b) {
+                const int64_t rb_dn = gguf_raw_size(ty_dn, DFF);
                 const unsigned long long wb_dn = (unsigned long long)rb_dn * (unsigned long long)d;
                 long long ids42[32];
                 const void *ws42[32];
@@ -6188,7 +6192,7 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                 for (int k = 0; k < got && ok42; ++k) {
                     const int e = idx[k];
                     wubu_in2_tensor_t sh = L->down;
-                    sh.file_offset = L->down.file_offset + gguf_raw_size(42, (int64_t)e * d * DFF);
+                    sh.file_offset = L->down.file_offset + gguf_raw_size(ty_dn, (int64_t)e * d * DFF);
                     const unsigned char *sp = wubu_inkling2_map_ptr(ctx, &sh);
                     if (!sp) { ok42 = 0; break; }   /* unmapped slab: the CPU path is the fallback, never a guess */
                     ids42[k] = (long long)sh.file_offset;
@@ -6198,7 +6202,7 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                     ys42[k] = eo + (size_t)k * d;
                 }
                 float *xq = NULL;
-                if (ok42) {
+                if (ok42 && q2b) {
                     /* The host Q2_0 dot takes **int8-quantised** activations (32-element Q8_0 blocks, 18-byte weight blocks at 64
                      * values); the card was handed raw f32 and answered ~1 % away. 1152 / 32 = 36 exactly, so unlike q8_K (4.5
                      * blocks, which dropped a 128-element tail and made the error 374x worse) this quantisation has no remainder:
@@ -6220,7 +6224,7 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                     }
                 }
                 if (ok42) {
-                    void *fnm = in2_qsym_any("wubu_cuda_resident_q2_multi");
+                    void *fnm = in2_qsym_any(nv4b ? "wubu_cuda_resident_nvfp4_multi" : "wubu_cuda_resident_q2_multi");
                     typedef int (*multi_sig)(int, const long long *, const void *const *, const unsigned long long *,
                                              const float *const *, int, float **, int);
                     const double _b0 = (g_ph_on == 1 && omp_get_thread_num() == 0) ? omp_get_wtime() : 0.0;
