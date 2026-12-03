@@ -6848,6 +6848,7 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                 for (int _i = 0; _i < d; ++_i) _h += (double) x[(size_t) t * d + _i] * (double) (_i & 15);
                 fprintf(stderr, "ROLE il=%d nt_calls=%ld xh=%.6f\n", il, in2_nt_calls, _h);
             }
+            if (getenv("IN2_CALLT")) fprintf(stderr, "CALLT il=%d t=%d n_tok=%d\n", il, t, n_tok);
             const int grp_ok = in2_moe_gpu_group(ctx, &L->gate_up, idx, got, x + (size_t) t * d, g, d, 2 * DFF,
                                                  L->gate_up.info ? L->gate_up.info->ggml_type : -1);
             in2_w_card += in2_now() - _g0;   /* the visit itself, fence wait included */

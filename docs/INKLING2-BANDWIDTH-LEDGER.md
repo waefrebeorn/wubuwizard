@@ -8660,3 +8660,35 @@ Ordered target list by measured wall cost, not by profiler share:
  1. two round trips per layer-visit -> one (the only change worth ~10 ms/token)
  2. position batching inside that call (NP kernels already exist for IQ2_XXS/IQ2_XS; IQ1_S/IQ2_S need ssigns in emit_np)
  3. kernels: last, as always -- the ops themselves are microseconds, the round trips are hundreds.
+
+#### The token in phases, and the exact shape of the round trips
+
+IN2_PHASE, 40 tokens, one run:
+
+    PHASE8  mix 0.020 | q 0.412 | kv 0.176 | relsink 0.073 | attn 0.170 | gate_wo 0.282 | resconv 0.018 | mlp_moe 5.145
+    PHASE   moe 5.900 | nt_impl 1.014 | quant_wrap 0.174 ; HEAD 0.872 ; GPUGEMM calls 0
+
+The moe is 82% of the layer work (5.145 of 6.296 s), attention in all its parts is 0.83 s, the LM head 0.87 s. So the
+moe is the right target and the earlier focus was correct -- but the reason is wall time in round trips, not the kernels
+or the down projection.
+
+IN2_CALLT, same binary, 2 tokens requested:
+
+    96 layer-visits = 48 visits with n_tok=1 (prefill) + 48 visits with n_tok=3 (batched decode)
+    calls by position: t=0 -> 96, t=1 -> 48, t=2 -> 48  (192 total, one group launch per (layer, position))
+    => a decode forward issues 24 layers x 3 positions = 72 round trips
+
+At ~630 us each that is ~45 ms per decode forward, i.e. ~15 ms per accepted token when the three drafted positions are
+accepted -- and it is the single largest removable cost in the moe phase.
+
+The fix is not position batching through one expert set (the three positions route to different experts, so the NP kernel
+-- which reuses ONE expert set across rows -- does not apply). It is the indexed/union dispatch that ggml uses: `mul_mat_id`
+is a row-indexed matmul that serves every token's selected experts in ONE dispatch, and unslothai/llama.cpp PR 264 ("CUDA:
+faster MoE prompt processing -- compact MMQ tiling, device expert sort, GEMM") is the production form of the same idea.
+For this engine that means: build the union of experts across the n_tok positions, issue one group call with a
+per-position expert list and a position stride, and let the shader select rows per position.
+
+Ordered, measured:
+ 1. union/indexed dispatch per layer -> 72 round trips become 24 (the ~15 ms/token item)
+ 2. keep the activation on the card inside that submission (shader already at parity 9.5e-07)
+ 3. kernels last -- PHASE_TYPE shows the whole CPU matvec population at 1.0 s (ty8 0.509 over 8188, ty14 0.363 over 2015)
