@@ -21,6 +21,8 @@ double in2_hires_now(void) { return wubu_wall_now(); }
 
 extern float in2_dot_q6k_f32(const uint8_t *row, const float *x, int n_in);
 extern float wubu_iq_dot_q6_K_q8K(const unsigned char *row, int nb, const void *y);
+extern float wubu_iq_dot_q8_0_q8(const unsigned char *row, int nb, const void *y);
+extern float in2_dot_q8_0_f32(const uint8_t *row, const float *x, int n_in);
 extern void  quantize_row_q8_K(const float *x, block_q8_K *y, int64_t k);
 
 static double now(void)
@@ -64,6 +66,31 @@ int main(int argc, char **argv)
     printf("  in2_dot_q6k_f32    %8.3f ms/call  %6.2f GMAC/s\n", tf * 1e3, macs / tf / 1e9);
     printf("  iq_dot_q6_K_q8K    %8.3f ms/call  %6.2f GMAC/s\n", ti * 1e3, macs / ti / 1e9);
     printf("  integer/f32        %8.3fx\n", ti / tf);
+    /* ---- Q8_0: 34 bytes per 32 values, so 72 blocks at K=2304 ---- */
+    {
+        const int nb8 = K / 32;
+        const size_t rb8 = (size_t) nb8 * 34;
+        uint8_t *W8 = (uint8_t *) malloc(rb8 * (size_t) rows);
+        block_q8_K *unused = NULL; (void) unused;
+        /* a Q8_0 activation buffer: d + 32 int8 per block, same 34-byte shape */
+        uint8_t *y8 = (uint8_t *) malloc(rb8);
+        for (size_t i = 0; i < rb8 * (size_t) rows; ++i) W8[i] = (uint8_t) ((i * 53u + 7u) & 0xff);
+        for (int b = 0; b < nb8; ++b) { W8[b * 34] = 0x00; W8[b * 34 + 1] = 0x3c; y8[b * 34] = 0x00; y8[b * 34 + 1] = 0x3c; }
+        for (int b = 0; b < nb8; ++b) for (int j = 0; j < 32; ++j) y8[b * 34 + 2 + j] = (uint8_t) ((j * 8) - 100);
+        double a0 = now();
+        for (int it = 0; it < iters; ++it)
+            for (int o = 0; o < rows; ++o) out[o] = in2_dot_q8_0_f32(W8 + (size_t) o * rb8, x, K);
+        const double t8f = (now() - a0) / (double) iters;
+        a0 = now();
+        for (int it = 0; it < iters; ++it)
+            for (int o = 0; o < rows; ++o) out[o] = wubu_iq_dot_q8_0_q8(W8 + (size_t) o * rb8, nb8, y8);
+        const double t8i = (now() - a0) / (double) iters;
+        printf("Q8_0 %d rows x %d = %.1f MMAC\n", rows, K, macs / 1e6);
+        printf("  in2_dot_q8_0_f32   %8.3f ms/call  %6.2f GMAC/s\n", t8f * 1e3, macs / t8f / 1e9);
+        printf("  iq_dot_q8_0_q8     %8.3f ms/call  %6.2f GMAC/s\n", t8i * 1e3, macs / t8i / 1e9);
+        printf("  integer/f32        %8.3fx\n", t8i / t8f);
+        free(W8); free(y8);
+    }
     (void) out;
     return 0;
 }

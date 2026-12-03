@@ -4027,3 +4027,27 @@ therefore unchanged and finally correctly aimed: run those two on the card with 
 2. A kernel benchmark and an engine A/B answer different questions. The bench says the kernel is 7.4x better; the engine says its call
    site is 7.6 % of the token; both are true and neither alone predicts the other. When they disagree, the instrument is measuring the
    wrong thing -- do not "fix" the kernel.
+
+#### ty8 is already the fast path; attention projections are the real gap (2026-12-03)
+
+`tools/q6k_bench` now measures both types against the engine's sibling functions:
+
+    Q6_K   in2_dot_q6k_f32   0.528 ms  10.05 GMAC/s   |  iq_dot_q6_K_q8K  0.134 ms  39.48 GMAC/s   (3.9x)
+    Q8_0   in2_dot_q8_0_f32  0.479 ms  11.08 GMAC/s   |  iq_dot_q8_0_q8    0.163 ms  32.57 GMAC/s   (2.9x)
+
+But `PHASE_TYPE ty8=0.295 s / 3282 calls` = **90 us per 5.3 MMAC = 59 GMAC/s** -- the engine's default ty8 path is already
+*faster than the integer kernel in my bench*, which is exactly why both `IN2_Q8DIRECT` sites in the engine are marked "measured
+slower" and left opt-in. Comparing a sibling function is not comparing the path in use; that is the same strawman as the IQ1_S bench
+two sessions ago, caught this time by dividing the phase counter by the call count before trusting the bench.
+
+Doing that division for the two decode blocks that actually matter:
+
+    attention projections  510 MMAC in 462 ms  ->  1.1 GMAC/s
+    moe experts            1529 MMAC in 504 ms  ->  3.0 GMAC/s
+
+The MoE is at 58.7 GMAC/s; **attention projections are at 1 GMAC/s, 2.4x worse**. Running them at the MoE's
+rate would take 168.0 ms instead of 462 ms -- 294.0 ms per token, ~25 % of decode.
+
+So the next target is not a new kernel and not the card: it is finding why the same quantised matmul runs 2.4x slower on the attention
+projections (4 tensors x 24 layers, ty8/ty12/ty13 per PHASE_TYPE) than it does on the experts, and making it use whatever the expert
+path uses. That is a wiring question with a measured 16 % payoff, and it is checkable by dividing two numbers that already exist.
