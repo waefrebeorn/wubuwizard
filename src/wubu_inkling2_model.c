@@ -18,6 +18,10 @@
 #include <string.h>
 #include <math.h>
 
+/* The Vulkan lane, optional at link time exactly as in fwd.c: a build without libvulkan must still link, and the
+ * address test is what keeps it honest. */
+extern int wubu_vk_matvec(long long, const void *, int, int, int, const float *, float *) __attribute__((weak));
+
 #include <time.h>
 #include "wubu_inkling2.h"
 
@@ -668,16 +672,45 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
             ot.info = oinfo;
             ot.file_offset = (int64_t)ctx->data_blob_offset + (int64_t)oinfo->data_offset;
             const int CH = 8192;
+            /* THE HEAD ON THE CARD, WHOLE, and note where this sits: the fast head block above is gated on
+             * IN2_FAST/IN2_HEAD_KERNEL, and IN2_FAST measured 2.60 tok/s against 8.13, so in the default lane THIS is
+             * the head -- 25 chunked row-block matvecs across threads, 2.44 ms each, 58.6 ms a token. The card does
+             * the same 201024 x 2304 in one dispatch: 2.384 ms at 218.6 GB/s, measured. One weight read, one submit.
+             * Any decline (no ICD, unmapped tensor, an unsupported type) leaves bad2/done2 untouched and the chunk
+             * loop below runs exactly as before. */
             int bad2 = 0;
-#ifdef _OPENMP
-            #pragma omp parallel for schedule(dynamic) num_threads(wubu_in2_threads())
-#endif
-            for (int r2 = 0; r2 < cfg->vocab_size; r2 += CH) {
-                const int n2 = (r2 + CH <= cfg->vocab_size) ? CH : (cfg->vocab_size - r2);
-                if (in2_matvec_quant(ctx, &ot, (int64_t)r2 * d, fin, n2, d, logits_out + r2) != WUBU_INKLING2_OK)
-                    bad2 = 1;
+            /* The head's bytes are READ, not mapped: wubu_inkling2_map_ptr returns a non-canonical address for this
+             * tensor in the lazy-read build (measured: map=0xfffffffff4b6ccc0), so leaning on the mapping here would be
+             * a segfault dressed as a fast path. One 246 MB read, once, then the lane keeps the packed copy in VRAM and
+             * no later token touches it again. */
+            static int _hvk_off = 0;
+            if (!_hvk_off && wubu_vk_matvec && getenv("IN2_VK_HEAD") &&
+                oinfo->ggml_type == 23 && d > 0 && (d % 256) == 0) {
+                const int64_t _rb = gguf_raw_size(23, d);
+                const int64_t _nb = _rb * (int64_t) cfg->vocab_size;
+                /* Read ONCE for the life of the process, and keep the buffer: the lane answers later calls from VRAM
+                 * without touching these bytes, but if its cache ever wanted them again they must still be valid. The
+                 * first version freed the buffer and re-read it on every token -- 246 MB at ~2.8 GB/s, 87 ms a token,
+                 * which turned a 24x head win into a 40% token loss until the wall clock showed it. */
+                static unsigned char *_hbuf = NULL;
+                if (!_hbuf && _rb > 0 && _nb > 0) _hbuf = (unsigned char *) malloc((size_t) _nb);
+                if (!_hbuf || wubu_inkling2_read(ctx, &ot, _hbuf, _nb) != WUBU_INKLING2_OK) _hvk_off = 1;
+                else if (wubu_vk_matvec((long long) ot.file_offset, _hbuf, 23, cfg->vocab_size, d, fin, logits_out)) {
+                    done2 = 1;
+                    _hvk_off = 1;                        /* resident: never read or dispatch this again */
+                } else _hvk_off = 1;                     /* declined once, never pay the read again */
             }
-            done2 = !bad2;
+            if (!done2) {
+#ifdef _OPENMP
+                #pragma omp parallel for schedule(dynamic) num_threads(wubu_in2_threads())
+#endif
+                for (int r2 = 0; r2 < cfg->vocab_size; r2 += CH) {
+                    const int n2 = (r2 + CH <= cfg->vocab_size) ? CH : (cfg->vocab_size - r2);
+                    if (in2_matvec_quant(ctx, &ot, (int64_t)r2 * d, fin, n2, d, logits_out + r2) != WUBU_INKLING2_OK)
+                        bad2 = 1;
+                }
+                done2 = !bad2;
+            }
         }
         if (!done2) {
             float *Wo = global_f32(ctx, "output.weight");

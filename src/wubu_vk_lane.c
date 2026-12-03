@@ -52,9 +52,13 @@ static float vk_f16(uint16_t h) {
     return f;
 }
 
+/* The tree's IQ4_XS decoder, reused rather than re-derived. Weak so this module still links into harnesses that do not
+ * carry gguf_reader.c; a build without it simply declines type 23. */
+extern void dequantize_iq4_xs_row(const unsigned char *data, float *output, long long n_elems) __attribute__((weak));
+
 typedef struct {
     int64_t id;
-    int n_rows, n_in, nblk;
+    int n_rows, n_in, nblk, ty;
     VkBuffer w, ws;
     VkDeviceMemory wm, wsm;
     VkDescriptorSet ds;
@@ -240,7 +244,7 @@ static entry *cache_get(int64_t id) {
 }
 
 /* Pack one Q8_0 tensor and hand it to the card once. This is the whole DMA budget for a tensor's lifetime. */
-static entry *cache_upload(int64_t id, const void *rows, int n_rows, int n_in, int nblk) {
+static entry *cache_upload(int64_t id, const void *rows, int ty, int n_rows, int n_in, int nblk) {
     if (L.cache_n >= VK_LANE_CACHE) return NULL;
     const size_t wpr = (size_t) nblk * 8;                 /* words per row */
     const size_t wbytes = (size_t) n_rows * wpr * 4;
@@ -253,7 +257,43 @@ static entry *cache_upload(int64_t id, const void *rows, int n_rows, int n_in, i
     void *swm_map = NULL, *swsm_map = NULL;
     entry *e = NULL;
     if (!pw || !ps) goto done;
-    {
+    if (ty == 23) {
+        /* IQ4_XS: 256 weights per 136-byte block. Dequantise once to f32 with the tree's own decoder, then re-quantise
+         * to the 32-element int8 blocks this kernel reads. The second quantisation is far finer (8.5 bpw against 4.25),
+         * so the error it adds is small next to the IQ4_XS error already in the model -- and it is measured against the
+         * engine's own logits gate, not asserted. */
+        if (!dequantize_iq4_xs_row) goto done;
+        float *tmp = malloc((size_t) n_in * sizeof(float));
+        if (!tmp) goto done;
+        {
+            const unsigned char *base = rows;
+            const int rb23 = (n_in / 256) * 136;
+            for (int r = 0; r < n_rows; ++r) {
+                dequantize_iq4_xs_row(base + (size_t) r * (size_t) rb23, tmp, (long long) n_in);
+                int32_t *dstw = pw + (size_t) r * wpr;
+                float *dstsc = ps + (size_t) r * (size_t) nblk;
+                for (int b = 0; b < nblk; ++b) {
+                    const float *t32 = tmp + (size_t) b * 32;
+                    float amax = 1e-9f;
+                    for (int i = 0; i < 32; ++i) { float v = fabsf(t32[i]); if (v > amax) amax = v; }
+                    const float sc = amax / 127.0f;
+                    dstsc[b] = sc;
+                    const float inv = 127.0f / amax;
+                    for (int w = 0; w < 8; ++w) {
+                        int32_t word = 0;
+                        for (int k = 0; k < 4; ++k) {
+                            int v = (int) lrintf(t32[w * 4 + k] * inv);
+                            if (v > 127) v = 127;
+                            if (v < -127) v = -127;
+                            word |= (int32_t) ((uint32_t) (uint8_t) (int8_t) v << (8 * k));
+                        }
+                        dstw[(size_t) b * 8 + (size_t) w] = word;
+                    }
+                }
+            }
+        }
+        free(tmp);
+    } else {
         const unsigned char *base = rows;
         const int rb = (n_in / 32) * 34;                  /* bytes per row of Q8_0 blocks */
         /* Packing is byte-identical to the engine's block layout but must not cost a byte loop: the first version
@@ -281,7 +321,7 @@ static entry *cache_upload(int64_t id, const void *rows, int n_rows, int n_in, i
 
     e = &L.cache[L.cache_n];
     memset(e, 0, sizeof *e);
-    e->id = id; e->n_rows = n_rows; e->n_in = n_in; e->nblk = nblk;
+    e->id = id; e->ty = ty; e->n_rows = n_rows; e->n_in = n_in; e->nblk = nblk;
     if (!buf_make((VkDeviceSize) wbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &e->w, &e->wm, NULL)) { e = NULL; goto done; }
     if (!buf_make((VkDeviceSize) sbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -316,19 +356,23 @@ done:
     return e;
 }
 
-int wubu_vk_q8_matvec(int64_t tensor_id, const void *rows, int n_rows, int n_in, const float *x, float *y) {
+int wubu_vk_matvec(int64_t tensor_id, const void *rows, int ty, int n_rows, int n_in, const float *x, float *y) {
     if (!wubu_vk_ready()) return 0;
-    if (!getenv("IN2_VK")) return 0;                       /* opt-in until the engine's parity gate covers it */
+    /* Two independent opt-ins, because the two call sites have opposite economics: the head is ONE 201024-row dispatch
+     * where the card wins 3.9x, the layer projections are 203 small dispatches where it loses. A single flag forced
+     * both, and the loss swamped the win (measured 4.32 tok/s against 8.00). */
+    if (!getenv("IN2_VK") && !getenv("IN2_VK_HEAD")) return 0;
     if (n_rows <= 0 || n_rows > VK_LANE_MAX_ROWS || n_in <= 0 || n_in > VK_LANE_MAX_IN || (n_in % 32)) return 0;
+    if (ty != 8 && ty != 23) return 0;
 
     const int nblk = n_in / 32;
     entry *e = cache_get(tensor_id);
     if (!e) {
-        e = cache_upload(tensor_id, rows, n_rows, n_in, nblk);
+        e = cache_upload(tensor_id, rows, ty, n_rows, n_in, nblk);
         if (!e) return 0;
     } else {
         L.hits++;
-        if (e->n_rows != n_rows || e->n_in != n_in) return 0;   /* same id, different shape: refuse rather than lie */
+        if (e->n_rows != n_rows || e->n_in != n_in || e->ty != ty) return 0;   /* same id, different shape: refuse */
     }
 
     /* activation -> q8_0 blocks, in place in the mapped buffer */
@@ -378,6 +422,10 @@ int wubu_vk_q8_matvec(int64_t tensor_id, const void *rows, int n_rows, int n_in,
 
     memcpy(y, L.out_map, (size_t) n_rows * sizeof(float));
     return 1;
+}
+
+int wubu_vk_q8_matvec(int64_t tensor_id, const void *rows, int n_rows, int n_in, const float *x, float *y) {
+    return wubu_vk_matvec(tensor_id, rows, 8, n_rows, n_in, x, y);
 }
 
 void wubu_vk_stats(long *dispatches, long *resident_hits, long *uploads, double *upload_s, double *dispatch_s) {

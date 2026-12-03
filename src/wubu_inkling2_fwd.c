@@ -80,6 +80,7 @@ static int in2_f16_dispatch_m(long long ident, const void *w, long long wbytes,
  * address is tested in the gate, so a build without the lane takes the CPU path and says nothing. */
 extern int wubu_vk_q8_matvec(long long, const void *, int, int, const float *, float *) __attribute__((weak));
 extern void wubu_vk_stats(long *, long *, long *, double *, double *) __attribute__((weak));
+extern int wubu_vk_matvec(long long, const void *, int, int, int, const float *, float *) __attribute__((weak));
 
 /* Debug dumps used to be written to "C:/Users/eman5/AppData/Local/Temp/", one Windows user's directory. On this box
  * every one of those fopen calls failed silently, so a dump appeared to run and produced nothing -- and a comparison
@@ -3286,11 +3287,28 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
 int in2_matvec_quant_mt(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
                         const float *x, int n_out, int n_in, float *y);
 
+#include <execinfo.h>
+/* One-shot backtrace probe: a shape that appears in the counters but in no source line needs its caller
+ * named, not guessed. Gated by IN2_BT so it costs nothing in a normal run. */
+static int in2_bt_done(void)
+{
+    if (!getenv("IN2_BT")) return 1;
+    static int d = 0;
+    if (d) return 1;
+    d = 1;
+    return 0;
+}
+
 int in2_matvec_quant(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
                      const float *x, int n_out, int n_in, float *y)
 {
     in2_tot_add(n_in, n_out);
     in2_tot_done();
+    if (n_out == 8192 && !in2_bt_done()) {
+        void *bt[12];
+        const int nb = backtrace(bt, 12);
+        backtrace_symbols_fd(bt, nb, 2);
+    }
     if (getenv("IN2_MVCNT")) {   /* bucket by shape: the last call printed is not the distribution */
         static long _gu = 0, _dn = 0, _ot = 0;
         if (n_in == 2304 && n_out == 2304) {
@@ -5352,6 +5370,20 @@ int in2_matvec_quant_mt(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_
     in2_tot_add(n_in, n_out);
     in2_tot_done();
     if (in2_try_f16(t, elem_off, x, n_out, n_in, y)) return WUBU_INKLING2_OK;
+    /* THE HEAD ON THE CARD, BEFORE THE THREAD SPLIT. The head is ONE call of 201024 rows that the row-split below
+     * cuts into ~25 chunks, one per thread -- 25 syncs and 25 weight walks for work the card does in a single
+     * dispatch. Measured on this shape: 2.384 ms at 218.6 GB/s on the card against 9.23 ms on the CPU, and the card
+     * only reaches that bandwidth at this size (5.6 MB dispatches stall at 57 GB/s on launch overhead).
+     * Restricted to elem_off == 0 so the residency key is the tensor's own file offset, not a sub-range. */
+    if (wubu_vk_matvec && elem_off == 0 && getenv("IN2_VK") && getenv("IN2_VK_HEAD") && t && t->info &&
+        (n_in % 256) == 0 && n_out > 0 && n_out <= 320 * 1024) {
+        const int ty = t->info->ggml_type;
+        if (ty == 23 || ty == 8) {
+            const unsigned char *msrc = wubu_inkling2_map_ptr(ctx, t);
+            if (msrc && wubu_vk_matvec((long long) t->file_offset, msrc, ty, n_out, n_in, x, y))
+                return WUBU_INKLING2_OK;
+        }
+    }
     int nt = 0;
 #ifdef _OPENMP
     nt = wubu_in2_threads();

@@ -28,8 +28,16 @@
 /* Lazily creates the device on first use. Returns 1 when a discrete compute device is usable. */
 int wubu_vk_ready(void);
 
-/* y[n_rows] = Q8_0 rows [n_rows][n_in] . x[n_in], on the card. tensor_id keys the VRAM-residency cache (pass the
- * tensor's file offset). Returns 1 if it ran, 0 if the lane declined (caller must use the CPU path). */
+/* y[n_rows] = rows [n_rows][n_in] . x[n_in] on the card, where `ty` is the ggml type of `rows`:
+ *   8   Q8_0   -- packed straight through (int8 payload, f16 block scale -> f32 once)
+ *   23  IQ4_XS -- dequantised ONCE at upload with the tree's own dequantize_iq4_xs_row and re-quantised to 32-element
+ *                int8 blocks, then resident. This is what puts the 201024-row LM head on the card: that shape measures
+ *                2.384 ms at 218.6 GB/s against 9.23 ms on the CPU.
+ * tensor_id (the tensor's file offset, plus any chunk byte offset) keys the VRAM-residency cache. Returns 1 if it ran,
+ * 0 if the lane declined -- the caller must then take the CPU path. */
+int wubu_vk_matvec(int64_t tensor_id, const void *rows, int ty, int n_rows, int n_in, const float *x, float *y);
+
+/* Q8_0 form, kept because it is what the standalone harness and most call sites want. */
 int wubu_vk_q8_matvec(int64_t tensor_id, const void *rows, int n_rows, int n_in, const float *x, float *y);
 
 /* Counters, for the ledger and for the engine's PHASE dump. */

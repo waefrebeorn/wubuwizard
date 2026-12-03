@@ -7186,3 +7186,31 @@ that does not exist yet (IQ4_XS needs its 20-byte block layout and 6-bit scales,
 packing+tiling took the kernel from 60 to 134 GB/s at 2304 rows and to 219 GB/s at 201024. What does not work is
 dispatching 203 times a token at 5-7 M MACs each. The lane's home is batched work -- one weight read serving many tokens
 -- which is exactly the flat-prefill defect already recorded, and IQ4_XS for the head is the second.
+
+#### CORRECTION: the head win was measured against a path the engine does not run (2026-12-03)
+
+The IQ4_XS head now runs on the card through the same lane: `dequantize_iq4_xs_row` (the tree's own decoder, no second
+copy) unpacks each 136-byte block to f32 once, re-quantises to 32-element int8 blocks, uploads 521 MB of VRAM and answers
+every later token in ONE dispatch -- 2.384 ms, none of the 24 chunk calls, token IDs identical. That part is real and
+gated on `IN2_VK_HEAD`.
+
+**It buys nothing, and the reason is a measurement error I made.** The head's `HEADCHUNK n_out=8192 ... 2.46 ms/call,
+59.0 ms/token` line is THREAD-SUMMED: 24 chunk calls each timed on its own thread and added. The engine's default head is
+a 25-way OpenMP row split, so those 59 ms are ~2.4 ms of wall. This is the exact trap the engine's own comment records
+for `clock()` ("~7x its wall cost"), and I walked into it with an atomic counter instead. Wall clock, 10 tokens,
+steady state:
+
+    serial head (IN2_HEAD_SERIAL=1)      824.4 ms/token
+    25-way parallel chunks (default)     127.0 ms/token
+    head on the card                    127.6 ms/token
+
+So the CPU head was already at the card's speed, and the "9.23 ms vs 2.384 ms = 3.9x" comparison was against a serial
+single-call path the default lane never uses. The head is ~2 % of a token, not 45 %.
+
+**Where the 127 ms actually goes** (`PHASE8`, 10 tokens, wall-checked against the per-token line): mlp_moe **63 ms**,
+q 15, gate+wo 14, k+v 6, attn 3.6, head ~2.4, outside ~20. The MoE is half the token.
+
+**What that means for the card.** The experts are IQ2_XXS: 19.06 M blocks of 66 bytes = 1.26 GB read per token, which at
+the 218.6 GB/s this kernel demonstrates is **5.7 ms** against the 63 ms measured -- the one place in this engine where the
+card's advantage is large enough to survive per-call costs, and it needs a 66-byte-block kernel plus a per-token batched
+expert call, not 2629 single-expert dispatches (that shape measured 2.96 tok/s and is what made the CUDA lane look bad).
