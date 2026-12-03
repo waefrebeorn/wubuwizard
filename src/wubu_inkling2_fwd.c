@@ -5443,7 +5443,9 @@ static int in2_matvec_quant_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, i
                      * only one of the top three still rebuilding its grid in f32: wubu_iq_c11 already has
                      * dot_rows_nt_16 over a q8_K activation, and tools/ has the reference checks. Opt-in, same
                      * trade as IN2_IQ1S_Q8: q8_K activation instead of exact f32, judged by the oracle. */
-                    if (getenv("IN2_NO_I2K_Q8") == NULL && nt == 1 &&
+                    /* The nt == 1 here made my own ternary dead code: the guard required nt == 1 and then tested nt == 1,
+                     * so ty16 (the main expert type) never reached the nt kernel even with bucketing enabled. */
+                    if (getenv("IN2_NO_I2K_Q8") == NULL &&
                         (nt == 1 ? in2_rows_q8(16, (const void *) src, rb2, (int) n_in, (int) n_out, X, Y)
                                  : in2_rows_q8_nt(16, (const void *) src, rb2, (int) n_in, (int) n_out, X, nt, Y)))
                         return WUBU_INKLING2_OK;

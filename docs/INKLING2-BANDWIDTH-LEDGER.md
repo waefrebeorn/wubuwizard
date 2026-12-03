@@ -6743,3 +6743,31 @@ length should be. The BasinKV result says the achievable target is "depth costs 
 
 Not claimed: any BasinKV result is theirs, on GPU, with offload tiers we do not have. What is transferable is the shape — fixed working set, index-driven
 prefetch during compute, never size the loops by capacity.
+
+#### Corrections: 1M costs 22 % not 4.4x, and expert bucketing loses 20 % with the ty16 nt path finally live (2026-12-03)
+
+**The 4.4x depth bill was a first-touch artefact.** Measured over 8 generated tokens (past the one-off), prefix 8:
+
+    IN2_KV_POS=8192 (f32 KV)              8.41 tok/s
+    IN2_KV_POS=8192 IN2_KV_TQ=6           6.95 tok/s   TurboQuant attention costs 17 %
+    IN2_KV_POS=8192 IN2_KV_TQ=4           6.78 tok/s   19 %
+    IN2_KV_POS=1048576 IN2_KV_TQ=6        6.55 tok/s   reserving 1M costs a further 7 %, 22 % in total
+    IN2_KV_POS=1048576 IN2_KV_TQ=6 NOMIRROR  3.46 tok/s   the mirror is a FAST PATH, removing it halves the rate
+
+`IN2_FWDSPLIT` at 1M shows why the old reading was wrong: the first token is `wall=3.214 s OUTSIDE=3.059 s (95%)`, which is first-touch of
+the 12.4 GB reservation, and steady state afterwards is 130 ms/token against 93 at 8k. The 4.4x figure came from a run too short to escape that
+one-off. **The real price of 1M is the 6-bit attention, not the reservation** -- against BasinKV's "depth costs nothing" we are at 7 % on capacity.
+
+**My own patch had dead code.** The ty16 expert route read
+`getenv("IN2_NO_I2K_Q8") == NULL && nt == 1 && (nt == 1 ? in2_rows_q8(...) : in2_rows_q8_nt(...))`,
+so the `nt` ternary could never execute and the dominant expert type never reached the nt kernel -- which is why every earlier bucketing measurement
+was really measuring the per-token path. With the guard fixed, an interleaved drag race at 256 tokens, four alternating rounds:
+
+    round 0: default 14.83  bucket 18.57  +25.2 %
+    round 1: default 14.70  bucket 17.85  +21.4 %
+    round 2: default 14.83  bucket 17.82  +20.1 %
+    round 3: default 14.89  bucket 17.80  +19.5 %
+    median +20.2 %, best +21.1 %, output id identical (88)
+
+So bucketing loses for the third time, now with the kernel path actually reachable, and the same 24.5 %-slower conclusion stands on honest ground. Expert
+bucketing is refused; the `nt` routes stay because they are exact and they do help once a bucket exists.
