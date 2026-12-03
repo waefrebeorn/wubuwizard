@@ -2056,7 +2056,13 @@ static int in2_rows_q8_nt(int ty, const void *w, int64_t rb, int n_in, int n_out
      * #27402's description of the same defect) costs us the flat 17.3 tok/s. Integer scales make the accumulation
      * exact: the panel probe measures it bit-exact against float64 where the per-group form carries 8.7e-07. Gated
      * until it is measured in the engine. */
-    if (getenv("IN2_PANEL") && ty == 16 && nt >= 8 && n_out >= 8 && (n_out % 8) == 0 && !getenv("IN2_NO_PANEL")) {
+    /* Weak: not every target that compiles this file also links the panel object, and a strong extern there turned two
+     * clean builds into undefined-reference failures. Absent the module the condition below is simply false and the
+     * per-row paths run -- the switch degrades instead of breaking the link. */
+    extern int in2_iq2_panel_gemm8(const unsigned char *, size_t, int, const signed char *, int, int,
+                                   float *, int) __attribute__((weak));
+    if (getenv("IN2_PANEL") && &in2_iq2_panel_gemm8 && ty == 16 && nt >= 8 && n_out >= 8 &&
+        (n_out % 8) == 0 && !getenv("IN2_NO_PANEL")) {
         static int panel_calls = 0;
         if (getenv("IN2_PANEL_WHY") && panel_calls < 6)
             fprintf(stderr, "PANEL #%d ty=%d nt=%d n_out=%d n_in=%d\n", panel_calls, ty, nt, n_out, n_in);
@@ -2071,8 +2077,7 @@ static int in2_rows_q8_nt(int ty, const void *w, int64_t rb, int n_in, int n_out
                     dst[i] = (int8_t) (v > 127.f ? 127.f : (v < -127.f ? -127.f : v));
                 }
             }
-            extern int in2_iq2_panel_gemm8(const unsigned char *, size_t, int, const signed char *, int, int,
-                                           float *, int);
+
             memset(Y, 0, (size_t) nt * (size_t) n_out * sizeof(float));
             for (int r = 0; r + 8 <= n_out; r += 8)
                 in2_iq2_panel_gemm8((const unsigned char *) w + (size_t) r * (size_t) rb, (size_t) rb, n_in,

@@ -6835,3 +6835,30 @@ panel there measures nothing (256-token prefill: id 119 both ways, 26.459 s vs 2
 off**, with its arithmetic proven (`tools/iq2_panel_probe.c`: bit-exact vs float64; `make iq2_panel_gemm_probe_bin` reproduces it),
 ready to be connected once fullseq hands it a batch. Wiring it before that would be a switch that cannot reach its code -- the
 exact defect class this ledger already records nine times.
+
+#### What prefill actually runs: the lane trace, and why hoisting the call does nothing (2026-12-03)
+
+Three independent probes agree, and together they close the "just batch the prefill" branch of this ledger:
+
+    panel hook (IN2_PANEL_WHY)       0 calls during a 256-token prefill
+    shape probe (IN2_TY19SHAPE)      0 lines during a 64-token prefill
+    kernel-lane probe (IN2_PATH_TRACE) 0 lines even when the whole prompt is passed in ONE call (IN2_QNT=1)
+
+`IN2_TYSEEN` at the dispatcher entry names the lanes prefill actually uses:
+
+    in2_matvec_nt_impl     ty=14 (Q6_K) 2304->3072   ty=8 (Q8_0) 2304->1024   ty=13 2304->3072   ty=30 2304->24
+    in2_matvec_quant_impl  ty=42 1152->2304   ty=16 (IQ2_XXS) 2304->2304   ty=40 1152->2304   ty=17 2304->2304
+
+So the dense projections reach `in2_matvec_nt_impl` and the **experts reach `in2_matvec_quant_impl`, the per-token entry**. Both
+are issued once per token by `fullseq.c`.
+
+**Hoisting the call is measured worthless.** Changing the q projection from one call per token to a single call with
+`n_tok` (=256) tokens produced identical output (`id=119` both ways) and identical wall time: 26.037 s vs 26.004 s, then
+26.069 s vs 26.102 s on a second interleaved pair. The batched-call form reaches no batched kernel, so the work is the same
+work. That is the difference between "the loop is in the caller" and "the loop is in the callee" -- and it is in the callee.
+
+**Consequence, stated plainly:** in this engine's structure, prefill cost is tokens x per-token cost, and the per-token MoE has
+already been measured faster than the bucketed form (20.2 % median, four interleaved rounds, after the ty16 guard bug was
+fixed). So expert batching cannot make prefill cheaper here, and neither can moving a loop across a function call. What remains
+is making the per-token kernel itself cheaper -- instructions per weight -- which is the same lever decode needs, and the panel
+is the one candidate that pays for it with exactness rather than against it.

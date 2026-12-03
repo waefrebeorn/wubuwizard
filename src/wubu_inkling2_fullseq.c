@@ -173,10 +173,16 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
     if ((!qkv_kernel && !Wq && !Wq16) || !q) { free(qn); free(kn); free(vn); free(state); free(xq); free(xk); free(xv);
                      free(qcl); free(q); return WUBU_INKLING2_ERR_IO; }
     const double _qt1 = qsplit ? in2_wall_now() : 0.0;
+    /* The whole projection batch in ONE call instead of one call per token. The per-token form passes n0 = 1, so the
+     * weight row is re-read for every position and no kernel can amortise it -- that is why prefill is flat in prompt
+     * length. Gated (IN2_QNT) until measured against the per-token form on the same binary. */
+    const int q_batch = (qkv_kernel && !fuse3 && n_tok > 1 && getenv("IN2_QNT")) ? 1 : 0;
+    if (q_batch) in2_matvec_nt(ctx, &L->wq, xq, n_tok, d, qdim, q);
     for (int t = 0; t < n_tok; ++t) {
         float *qt = q + (size_t)t * qdim;
         if (fuse3) continue;   /* in2_matvec_nt3 below does wq, then clip+tau, in the same region as wk/wv */
-        if (qkv_kernel) in2_matvec_nt(ctx, &L->wq, xq + (size_t)t * d, 1, d, qdim, qt);
+        if (q_batch) { /* computed above for the whole batch */ }
+        else if (qkv_kernel) in2_matvec_nt(ctx, &L->wq, xq + (size_t)t * d, 1, d, qdim, qt);
         else if (Wq16)  in2_matvec_w16(Wq16, xq + (size_t)t * d, d, qdim, qt);
         else            in2_matvec(Wq, xq + (size_t)t * d, d, qdim, qt);
         in2_l2_clip(qt, qcl, NH, HD, cfg->qk_clip);
