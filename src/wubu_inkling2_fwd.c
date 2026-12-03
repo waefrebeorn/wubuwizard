@@ -1,4 +1,6 @@
-#define _GNU_SOURCE 1   /* Dl_info/dli_fname for the dladdr diagnostic */
+#define _GNU_SOURCE 1
+/* card weight-cache counters: a hit means the tensor never re-crossed the bus */
+static long in2_resid_hits, in2_resid_miss;   /* Dl_info/dli_fname for the dladdr diagnostic */
 #if !defined(_WIN32)
 /* POSIX host shims. The f16 lane was written against LoadLibraryA/GetProcAddress; both have exact equivalents,
  * so provide them instead of stubbing the whole lane out. The stub block that used to live here declined every
@@ -1634,7 +1636,7 @@ static void in2_ph_dump(void)
     {
         static const char *nm[8] = {"mix","q","kv","relsink","attn","gate_wo","resconv","mlp_moe"};
         double s8 = 0.0;
-        fprintf(stderr, "PHASE_GPUGEMM calls=%ld card=%.3f s\n", in2_gpu_gemm_calls, in2_gpu_gemm_sec);
+        fprintf(stderr, "PHASE_GPUGEMM calls=%ld card=%.3f s resid_hit=%ld resid_miss=%ld\n", in2_gpu_gemm_calls, in2_resid_hits, in2_resid_miss, in2_gpu_gemm_sec);
         fprintf(stderr, "PHASE8");
         for (int i = 0; i < 8; i++) { s8 += in2_phase[i]; fprintf(stderr, " %s=%.3f", nm[i], in2_phase[i]); }
         fprintf(stderr, "   (sum %.3f s)\n", s8);
@@ -1857,6 +1859,22 @@ static int in2_gpu_gemm_try(int ty, const void *w, int64_t rb, int n_in, int n_o
     static int (*fnq)(const void *, long long, int, int, const float *, int, float *);
     if (!fnq) { void *m2 = in2_cuda_mod(); fnq = m2 ? (int (*)(const void *, long long, int, int, const float *, int, float *))
                                                          dlsym(m2, "wubu_cuda_gemm_q6k") : 0; }
+    /* RESIDENT: the tensor crosses the bus once, is expanded to f32 in VRAM once, and every later projection GEMMs against it.
+     * This is the architecture difference measured against llama.cpp and Strata; per-call uploads were proven useless (2.4 %). */
+    static int (*fnr)(const void *, const void *, long long, int, int, const float *, int, float *, int *);
+    if (!fnr) { void *m3 = in2_cuda_mod();
+                fnr = m3 ? (int (*)(const void *, const void *, long long, int, int, const float *, int, float *, int *))
+                           dlsym(m3, "wubu_cuda_gemm_resid") : 0; }
+    if (ty == 14 && fnr && !getenv("IN2_GPU_NORESID")) {
+        int hit = 0;
+        const double r0 = in2_now();
+        const int rrc = fnr(w, w, rb, n_in, n_out, X, nt, Y, &hit);
+        const double rdt = in2_now() - r0;
+        if (rrc != 0) { fprintf(stderr, "[GPU_RESID] FATAL rc=%d ty=14 nt=%d %dx%d\n", rrc, nt, n_out, n_in); abort(); }
+        in2_gpu_gemm_sec += rdt; in2_gpu_gemm_calls += 1;
+        if (hit) in2_resid_hits++; else in2_resid_miss++;
+        return 1;
+    }
     if (ty == 14 && fnq && !getenv("IN2_GPU_NOQK")) {
         const double q0 = in2_now();
         const int qrc = fnq(w, rb, n_in, n_out, X, nt, Y);

@@ -4857,3 +4857,29 @@ fit alongside KV, which is exactly the partition problem Paged Experts solves --
 Until residency exists, the honest statement is: **the card path is correct and useless**, and the CPU path at 96 % of DRAM remains the
 engine's real speed. The user's standard -- anything slower than the other engines is wrong -- is met in the arithmetic and not yet in the
 architecture.
+
+#### WEIGHT RESIDENCY BUILT: 98.4 % hit rate, card time 3.910 s -> 1.855 s for identical work (2026-12-03)
+
+`wubu_cuda_gemm_resid(key, Wq, rb, K, N, A, M, C, &was_hit)` -- a VRAM cache keyed by the host pointer of the quantised tensor. On a miss
+it uploads the quantised bytes once, expands them to f32 in VRAM once, and keeps them; on a hit the projection GEMMs against the resident
+copy and no weight byte crosses the bus. LRU eviction under a budget (`IN2_RESID_MB`, default 3 GiB, because KV and activations need the rest
+of an 8 GiB card). Weights are immutable for a run, so the key is exact and there is no invalidation problem.
+
+256-token prefill, `IN2_GPU_GEMM=1`:
+
+    calls=2090   card=1.855 s   resid_hit=2057   resid_miss=33      (98.4 % hit)
+
+against the same call count before residency: **card=3.910 s**. So the resident cache halves the card time -- the per-call upload that made
+every previous GPU measurement "correct and useless" (2.4 % against the CPU) is gone from 98.4 % of calls.
+
+Total wall stays ~12.0 s because ty14 is not the bottleneck: `mlp_moe` is 6.27 s and that is ty19, still on the CPU. **The residency
+architecture is now proven; what remains is extending it to the types that carry the time**, which needs a device dequantiser per type --
+Q6_K exists, IQ1_S (ty19) is next, then Q8_0 and Q2_0.
+
+Order of work, by measured share of the 12.0 s prefill:
+1. ty19 / IQ1_S  -- mlp_moe 6.27 s (52 %)   [+ its device dequant, the biggest single win available]
+2. ty8  / Q8_0   -- q 2.74 s (23 %)          [DRAM-saturated on CPU; only wins if resident, which residency now makes possible]
+3. ty42 / ty17   -- inside the remaining 3 s
+
+The invariant to keep: `[GEMMPARITY]` must read ~1e-6 for each newly resident type before its timing is quoted, and `resid_hit` must be
+printed beside `card=` so a cache that silently misses cannot be mistaken for a fast path.

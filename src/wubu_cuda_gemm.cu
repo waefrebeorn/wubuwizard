@@ -130,3 +130,73 @@ extern "C" int wubu_cuda_gemm_q6k(const void *Wq, long long rb, int K, int N, co
     if (cudaMemcpy(C, g_dC, (size_t) M * N * sizeof(float), cudaMemcpyDeviceToHost) != cudaSuccess) return -12;
     return 0;
 }
+
+/* ---- WEIGHT RESIDENCY: the fix for "correct and useless". ------------------------------------------------
+ * Measured: every type on the card at 1.7e-06 parity, and 11.741 s against 12.033 s on the CPU -- no gain, because each call
+ * re-uploads the weight matrix over PCIe (15.3 GB/s) when the CPU would have read it from DRAM (53 GB/s) for free. llama.cpp and
+ * Strata keep weights resident in VRAM and GEMM every chunk against that copy; the transfer happens once at load.
+ *
+ * This is that cache: keyed by the host pointer of the quantised tensor, expanded to f32 in VRAM on first use, reused thereafter,
+ * evicted LRU when the budget is reached. Weights are immutable for a run, so the key is exact (no invalidation problem).
+ * Budget defaults to 3 GiB, overridable with IN2_RESID_MB, because KV and activations need the rest of an 8 GiB card.
+ */
+typedef struct {
+    const void *key; int K, N; long long rb; unsigned char *dq; float *df; unsigned long long tick; int used;
+} resid_ent;
+#define RESID_MAX 64
+static resid_ent g_rs[RESID_MAX];
+static unsigned long long g_rtick;
+static size_t g_resid_bytes, g_resid_cap = (size_t) 3 << 30;
+
+static size_t resid_cap(void)
+{
+    const char *e = getenv("IN2_RESID_MB");
+    if (e) { long mb = atol(e); if (mb > 0) g_resid_cap = (size_t) mb << 20; }
+    return g_resid_cap;
+}
+
+static void resid_evict(size_t need)
+{
+    while (g_resid_bytes + need > resid_cap()) {
+        int lru = -1; unsigned long long best = ~0ULL;
+        for (int i = 0; i < RESID_MAX; ++i)
+            if (g_rs[i].used && g_rs[i].tick < best) { best = g_rs[i].tick; lru = i; }
+        if (lru < 0) return;
+        cudaFree(g_rs[lru].dq); cudaFree(g_rs[lru].df);
+        g_resid_bytes -= (size_t) g_rs[lru].N * g_rs[lru].rb + (size_t) g_rs[lru].N * g_rs[lru].K * 4;
+        g_rs[lru].used = 0;
+    }
+}
+
+extern "C" int wubu_cuda_gemm_resid(const void *key, const void *Wq, long long rb, int K, int N,
+                                    const float *A, int M, float *C, int *was_hit)
+{
+    if (was_hit) *was_hit = 0;
+    if (!key || M <= 0 || N <= 0 || K <= 0 || (K % 256) != 0) return -2;
+    if (!g_cb_init) { if (cublasCreate(&g_cb) != CUBLAS_STATUS_SUCCESS) return -3; g_cb_init = 1; }
+    int slot = -1;
+    for (int i = 0; i < RESID_MAX; ++i) if (g_rs[i].used && g_rs[i].key == key) { slot = i; g_rs[i].tick = ++g_rtick; break; }
+    if (slot < 0) {
+        const size_t nq = (size_t) N * (size_t) rb, nf = (size_t) N * (size_t) K * 4;
+        resid_evict(nq + nf);
+        for (int i = 0; i < RESID_MAX && slot < 0; ++i) if (!g_rs[i].used) slot = i;
+        if (slot < 0) return -4;                       /* cache full of live entries: caller falls back */
+        if (cudaMalloc((void **) &g_rs[slot].dq, nq)) return -5;
+        if (cudaMalloc((void **) &g_rs[slot].df, nf)) { cudaFree(g_rs[slot].dq); return -6; }
+        if (cudaMemcpy(g_rs[slot].dq, Wq, nq, cudaMemcpyHostToDevice)) return -7;
+        dim3 grid(64, N);
+        k_dequant_q6k<<<grid, 32>>>(g_rs[slot].dq, rb, K, K / 256, g_rs[slot].df);
+        if (cudaGetLastError() != cudaSuccess) return -8;
+        g_rs[slot].key = key; g_rs[slot].K = K; g_rs[slot].N = N; g_rs[slot].rb = rb;
+        g_rs[slot].tick = ++g_rtick; g_rs[slot].used = 1;
+        g_resid_bytes += nq + nf;
+    } else if (was_hit) *was_hit = 1;
+    if (gemm_reserve(&g_dA, &g_cA, (size_t) M * K) || gemm_reserve(&g_dC, &g_cC, (size_t) M * N)) return -9;
+    if (cudaMemcpy(g_dA, A, (size_t) M * K * sizeof(float), cudaMemcpyHostToDevice)) return -10;
+    if (wubu_cuda_matmul(g_cb, g_dA, M, K, g_rs[slot].df, N, g_dC, 1.0f, 0.0f) != 0) return -11;
+    if (cudaDeviceSynchronize() != cudaSuccess) return -12;
+    if (cudaMemcpy(C, g_dC, (size_t) M * N * sizeof(float), cudaMemcpyDeviceToHost)) return -13;
+    return 0;
+}
+
+extern "C" size_t wubu_cuda_resid_bytes(void) { return g_resid_bytes; }
