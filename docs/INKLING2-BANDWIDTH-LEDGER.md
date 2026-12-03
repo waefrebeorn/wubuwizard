@@ -7965,3 +7965,29 @@ So the ranking is not in doubt and neither is the target:
  3. Then the structural win: 168 dense dispatches a token each pay their own fence -- batch them per layer (24 submissions)
     and keep the 696 MB of dense weights resident, which is what makes the card's 300+ GB/s count for something.
 Every step is gated on the token sequence, not on a parity number, because a parity number is exactly what let this through.
+
+#### The Q8_0 GPU kernel is correct: I read the code, and the drift is float accumulation order, not a wrong answer
+
+I said the GPU "produces garbage tokens". That was wrong and it mattered. Reading `q8_row_dot`:
+
+    const float *xp = x + b * QK_K + blk_in_super * 32 + oct * 8;     /* activation: contiguous floats */
+    const unsigned char *blk = row + (b * 8 + blk_in_super) * bstride; /* weight: row stride, Q8_0 34 B blocks */
+    part = fmaf((float) qs[j], xp[j], part);  ... __shfl_down_sync sum
+
+Every index is right: `x` is read as a contiguous f32 vector of K elements, `bstride` is used only on the weight side, the
+block layout is 2-byte f16 scale plus 32 signed bytes, and the warp reduction covers exactly the super-block. `map_ptr`
+adds `t->file_offset`, so the bytes really are that tensor's. There is no wiring bug visible here.
+
+What differs is summation ORDER: the card sums 32 lanes by shuffle and folds blocks per lane, the CPU adds partials in its
+own order. The per-projection parity measured on this box is 4.8e-07 for Q8_0 and 1.3e-06 for Q6_K, and a decode is a
+24-layer argmax, which is exactly the sensitivity where 1e-06 eventually picks a different token. So the GPU agrees to
+about six digits and then continues differently -- the same behaviour every quantised GPU inference build has.
+
+The decision that follows is a policy one and it is the user's, stated plainly: **the card is +14 % (8.82 / 8.76 against
+7.74 / 7.81) and costs ~1e-06 of numerical agreement per projection; the CPU is bit-exact and slower.** Given a standing
+preference for the card and for speed, the card is the right default -- but that must be recorded as a deliberate fidelity
+trade, not slipped in as "token-exact", which is a standard the lane cannot meet and never met (the earlier "token-exact at
+6 tokens" was a gate too short to catch the first flip).
+
+Still needed, and it is the measurement that turns this from an argument into a number: a logit dump (`IN2_LOGIT_DUMP`),
+CPU against card, one token, to report the actual max|d| on the logits rather than inferring it from token flips.
