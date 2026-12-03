@@ -5367,3 +5367,22 @@ to the decode path and needs fixing before it can be used as evidence.
 Next step is narrow: instrument the decode branch's down projection the way `:6164` was instrumented, and check whether `q2b` (or the multi
 call it enables) is even reachable there. If decode takes a separate per-expert loop, `IN2_DOWN_CARD` cannot affect it and the flat logits have a
 different cause -- a shared buffer sized for the prefill shape is the first suspect.
+
+#### The card down path is reached only 132 times out of 1536 (2026-12-03)
+
+Counted instead of assumed, 4-token run:
+
+    REACH lane=3          1536      (every expert every layer, as expected: 4 x 24 x 16)
+    DNPARITY (ok42)        132      (the card took the down projection 8.6 % of the time)
+
+So `ok42` -- the flag that says all eight experts resolved a mapped slab -- is false for the overwhelming majority of calls, and those fall back to the
+per-expert CPU projection. Which explains two things at once: why the measured speedup was partial (4.992 s against 9.190 s is far less than the
+9.190 -> ~3.3 s the earlier thread-time figure suggested), and why the output can be wrong in a way no per-vector parity check detects -- expert 0
+was right the times it was checked, and the other 91.4 % of calls never went to the card at all.
+
+That one number is the thing to chase next: `ok42` is set from `wubu_inkling2_map_ptr` succeeding for every `k < got`, so the failure is slab
+mapping, not arithmetic. Either some experts are genuinely unmapped (and the fallback is correct behaviour), or the mapping is being asked for a
+slice it cannot produce for most experts.
+
+Also confirmed from `IN2_REACH`: **decode runs lane 3**, the same block as prefill -- so `q2b` does affect decode, and the flat-logits failure is
+inside this block rather than in a parallel decode-only path.
