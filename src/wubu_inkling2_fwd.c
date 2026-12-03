@@ -6197,6 +6197,28 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                     xs42[k] = act + (size_t)k * DFF;
                     ys42[k] = eo + (size_t)k * d;
                 }
+                float *xq = NULL;
+                if (ok42) {
+                    /* The host Q2_0 dot takes **int8-quantised** activations (32-element Q8_0 blocks, 18-byte weight blocks at 64
+                     * values); the card was handed raw f32 and answered ~1 % away. 1152 / 32 = 36 exactly, so unlike q8_K (4.5
+                     * blocks, which dropped a 128-element tail and made the error 374x worse) this quantisation has no remainder:
+                     * round each expert's activation the way the host does and hand the card the dequantised values. */
+                    xq = (float *) malloc(sizeof(float) * (size_t) got * (size_t) DFF);
+                    in2_q8_0_blk *q0 = (in2_q8_0_blk *) malloc(sizeof(in2_q8_0_blk) * (size_t) (DFF / 32));
+                    if (!xq || !q0) { free(xq); free(q0); xq = NULL; ok42 = 0; }
+                    else {
+                        for (int k = 0; k < got; ++k) {
+                            in2_q8_0_quantise(act + (size_t) k * DFF, DFF / 32, q0);
+                            float *dst = xq + (size_t) k * DFF;
+                            for (int b = 0; b < DFF / 32; ++b) {
+                                const float sc = in2_f16_to_f32(q0[b].d);
+                                for (int i = 0; i < 32; ++i) dst[(size_t) b * 32 + i] = sc * (float) q0[b].qs[i];
+                            }
+                            xs42[k] = dst;
+                        }
+                        free(q0);
+                    }
+                }
                 if (ok42) {
                     void *fnm = in2_qsym_any("wubu_cuda_resident_q2_multi");
                     typedef int (*multi_sig)(int, const long long *, const void *const *, const unsigned long long *,
@@ -6235,6 +6257,7 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                                              act + (size_t)k * DFF, d, DFF, eo + (size_t)k * d) != WUBU_INKLING2_OK) {
                             bad = 1; break;
                         }
+                free(xq);
             }
             if (bad) { rc = WUBU_INKLING2_ERR_IO; break; }
             const double _ac0 = in2_now();

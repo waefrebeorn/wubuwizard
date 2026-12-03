@@ -5327,3 +5327,26 @@ is itself worth checking: it may be doing the same truncation and silently dropp
 
 State: the `xq` experiment reverted, `IN2_DN_PARITY` kept (it localises what timing cannot), `IN2_DOWN_CARD` off, default path re-verified
 `IDS IDENTICAL`, and `DNPARITY rel=7.458e-03` reproduced after the revert.
+
+#### DOWN PARITY SOLVED: Q8_0, not Q8_K -- rel 1.3e-07, and one residual in the last step (2026-12-03)
+
+The 1 % was activation rounding after all, but with the **wrong block size** in my first attempt. The host Q2_0 dot runs on 18-byte weight
+blocks covering **64** values and takes **int8 activations in 32-element Q8_0 blocks**:
+
+    DFF = 1152, Q8_0 block = 32  ->  36 blocks exactly   (QK_K = 256 -> 4.5, which is what dropped the 128-element tail)
+
+Quantising each expert's activation with `in2_q8_0_quantise(act + k*DFF, DFF/32, q0)`, dequantising back to f32 with
+`in2_f16_to_f32(q0[b].d) * qs`, and handing the card those values:
+
+    DNPARITY e=64 rel=1.299e-07 max=3.662e-04 refmax=2.819e+03 bad=0
+    DNPARITY e=64 rel=2.076e-07 ... 2.336e-07                            bad=0
+
+**1e-07 -- f32 rounding, the same standard the gate/up path reached.** Both card dots are now exact against the host.
+
+Remaining residual, and it is a different kind of bug: `IDS` differs from the CPU lane in exactly **one position -- the last generated token,
+which comes back `0`** while every earlier token matches, at both 8 and 32 tokens. `0` means the argmax saw a flat vector, i.e. the final
+step's output was never accumulated. So the down kernel is right and the *final* forward step loses its result; that is where the next
+investigation goes, not into the arithmetic.
+
+State: `IN2_DOWN_CARD` still off by default; `IN2_DN_PARITY` retained and now green; expert work with the card down measured at 4.992 s against
+9.190 s CPU-side with `dn` 13.7 % of it.
