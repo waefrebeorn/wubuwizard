@@ -5012,6 +5012,37 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
             fprintf(stderr, "Q_WQ ty=%d n_in=%d n_out=%d n_tok=%d il=%d thr=%d in_par=%d maxthr=%d\n",
                     L->wq.info ? (int) L->wq.info->ggml_type : -1,
                     d, qdim, n_tok, il, omp_get_thread_num(), omp_in_parallel(), omp_get_max_threads()); } }
+    /* NTBENCH: does one n_tok=3 pass cost less than three n_tok=1 passes on the same weights? The dense path reads
+     * every weight 2.99 times a token (2079 MB against 696 MB), so this is the measurement that decides whether batching
+     * the three slots is worth a layer-loop refactor. Same tensor, same shapes, same kernel. */
+    if (getenv("IN2_NTBENCH")) {
+        static int _ntb_done;
+        if (!_ntb_done) {
+            _ntb_done = 1;
+            const int _nt = 3;
+            float *_x3 = malloc(sizeof(float) * (size_t) _nt * (size_t) d);
+            float *_y1 = malloc(sizeof(float) * (size_t) qdim);
+            float *_y3 = malloc(sizeof(float) * (size_t) _nt * (size_t) qdim);
+            if (_x3 && _y1 && _y3) {
+                for (size_t _i = 0; _i < (size_t) _nt * (size_t) d; ++_i)
+                    _x3[_i] = (float) (((_i * 2654435761u) % 1000u) - 500) / 1000.0f;
+                const double _a0 = in2_now();
+                for (int _r = 0; _r < _nt; ++_r) in2_matvec_nt(ctx, &L->wq, _x3 + (size_t) _r * d, 1, d, qdim, _y1);
+                const double _a1 = in2_now();
+                in2_matvec_nt(ctx, &L->wq, _x3, _nt, d, qdim, _y3);
+                const double _a2 = in2_now();
+                double _er = 0.0;
+                for (int _j = 0; _j < qdim; ++_j) {
+                    const double _dv = fabs((double) _y3[(size_t) (_nt - 1) * qdim + _j] - (double) _y1[_j]);
+                    if (_dv > _er) _er = _dv;
+                }
+                fprintf(stderr, "NTBENCH three nt=1: %.1f us   one nt=3: %.1f us   speedup %.2fx   max|d| last row %.3e\n",
+                        (_a1 - _a0) * 1e6, (_a2 - _a1) * 1e6, (_a1 - _a0) / (_a2 - _a1), _er);
+            }
+            free(_x3); free(_y1); free(_y3);
+        }
+    }
+
     if (in2_matvec_nt(ctx, &L->wq, xn, n_tok, d, qdim, q) != WUBU_INKLING2_OK) {
         free(an); free(xn); free(qcl); free(q); return WUBU_INKLING2_ERR_IO;
     }

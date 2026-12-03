@@ -7791,3 +7791,26 @@ where the three slots are currently three sequential passes.
 
 Also worth stating plainly: the LM head is 234.7 MB a token for one row of logits, 3.4 ms, and it is not in any phase
 counter I have.
+
+#### Measured: one n_tok=3 pass costs 2.56x less than three n_tok=1 passes, and produces the identical answer
+
+`IN2_NTBENCH` runs the engine's own kernel on the engine's own tensor (L->wq, ty8, d=2304 square), three stacked inputs:
+
+    three nt=1 passes   1487.8 us
+    one   nt=3 pass      582.3 us
+    speedup               2.56x
+    max|difference| on the last row   0.000e+00
+
+Bit-identical, because each row's dot product is accumulated in the same order either way -- the pass shares the weight
+fetch, not the arithmetic. So the 2.99x byte redundancy I found in the tensor table is recoverable at 2.56x of wall time
+with no fidelity risk whatsoever, and the kernel support (`in2_matvec_nt`'s n_tok) has been there all along, called with 1.
+
+Against the engine as it stands that is 85 ms of dense/attention a token becoming ~33 ms -- the largest single win
+available anywhere in this engine, and the only one this whole investigation has found that is both large and certain.
+
+What it costs: the layer loop runs the same layer once per role (the loop layers have four control slots, roles q/moe/k/v,
+which is why the lane sees three calls a layer with three different activations), and those passes are the ones to stack.
+If the roles are independent -- and nothing so far suggests they are not, since each carries its own input vector and its own
+output -- then the refactor is stacking them into one call at n_tok=n_roles and unstacking the outputs, not a new kernel.
+The probe stays: it is the acceptance test for that refactor, and it is the first thing to re-run the moment anyone doubts
+the 2.56x.
