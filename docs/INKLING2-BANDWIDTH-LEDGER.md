@@ -3874,3 +3874,28 @@ where the 5x lives, and it needs the batched-token entry the card path does not 
 
 Also recorded: the loop interchange is kept (it is correct, bit-identical, and does no harm at nt=1), so the next attempt at batched
 matmul starts from the right nest instead of re-deriving it.
+
+#### The card's Q6_K nt path is reached, is correct, and still loses -- because it chunks 8 tokens per weight pass (2026-12-03)
+
+1024-token prefill, same ids both ways:
+
+    CPU                      61.4 s   16.7 tok/s
+    IN2_GPU_NT=1 (card)      70.2 s   14.6 tok/s   ids identical
+
+So the resident Q6_K path does reach the card and does produce the same tokens -- and it is 15 % slower. The reason is in its own shape:
+`for (g = 0; g < nt; g += 8) { nn = min(8, nt - g); launch(...) }`. A 1024-token prompt is 128 launches, and **each launch streams the
+whole tensor again**. The token batch is split, not amortised: 128 passes over 203 MB instead of one.
+
+That is the precise difference between a GEMV applied in a loop and a GEMM: the card needs **one weight read serving many tokens**,
+which means a tiled kernel -- weight tile in registers/shared memory, accumulator tile over (rows x tokens) -- not `nt` invocations of a
+row-dot. Every kernel in this tree, on both CPU and GPU, is a row-dot; that is why the CPU sits at 15 % of AVX2 peak and the card at a
+loss, and it is the single structural reason both are far behind a real inference engine.
+
+Work item, now unambiguous and large: **one quantised GEMM** (row tile x token tile, weights resident on card, KV written once) to be
+used by prefill (nt = prompt length) and by decode (nt = 1 falls back to the existing GEMV). Nothing smaller closes the gap; every
+micro-optimisation attempted this session -- IQ1_S SIMD, four accumulators, integer Q6_K, loop interchange, lane coverage -- was applied
+to a row-dot and therefore could not.
+
+Also note the sequencing lesson: `IN2_GPU_NT` at decode nt=1 measured 11.21 vs 11.47 and looked like "the card loses". At nt=1024 it is
+14.6 vs 16.7 and looks the same, but for a completely different reason (chunking, not launch latency). A single-context measurement
+would have booked the wrong cause twice.
