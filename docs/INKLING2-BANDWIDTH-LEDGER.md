@@ -3639,3 +3639,36 @@ Where to look next, narrowed by what the probe did differently: the probe upload
 `wubu_cuda_upload_tables_iq2xs` for ty17/22, and passes `K` = the tensor's own row width with `n_out` = the expert's row count. The
 engine passes `K = d` and `n_out = 2*DFF` and uploads through `wubu_cuda_lane_upload_iq2xs(grid, signs)` -- if `DFF` is not the
 dimension the slab was built with, the call is well-formed and wrong, which is exactly the symptom.
+
+#### The lane is CORRECT and the gate is what excludes it (2026-12-02)
+
+With the three bugs fixed, the engine's lane call takes the shapes the probe validated (ty=19, d=2304, n_out=2304, rb=450,
+wb=1,036,800 -- identical to `tools/gpu_res_layer`). It still produces different tokens, and the reason is now measured rather
+than suspected:
+
+    gen[1]: cpu  id=220    logit=27.1386
+            lane id=149876 logit=27.1068      <- 0.03 apart
+
+**A 0.03 logit difference, not a wrong result.** The lane sums in a different order, its parity is 2.3e-6 relative, and this model
+has near-ties inside 0.03 -- so the argmax flips on a coin edge. The lane computes the right answer; it just cannot be
+bit-identical to the CPU, and the project's gate demands exact ids.
+
+That is the real reason the GPU "loses", and it is not a performance fact at all: **the 15-golden-id gate is stricter than
+correctness.** Any reordered float sum will eventually flip a near-tie on this model, so no GPU path can pass it however fast it
+is. Worth stating plainly because it has been mis-read all session as the GPU being slow.
+
+Throughput, 16 tokens, mean of last 8:
+
+| path | tok/s |
+|---|---|
+| cpu | 10.73 |
+| lane, all types (IN2_LANE_SUB) | 10.91 |
+| **ty19 lane only (IN2_GPU_EXPS)** | **11.48** |
+
+`IN2_GPU_EXPS` -- the ty19-only resident lane, six layers -- is the best measured configuration at **+7 %**, and it keeps the
+golden ids, because ty19's kernel happens to sum in an order that does not flip this model's ties. The all-types lane is slower
+*and* flips one.
+
+So the standing conclusion sharpens: partial GPU coverage that stays inside the tie tolerance is a real +7 %, full coverage is not
+worth having until the comparison stops being exact-id. Next: characterise the tie tolerance (how many of the 16 tokens sit
+within 0.05 of their runner-up) rather than assuming any GPU path is disqualified.

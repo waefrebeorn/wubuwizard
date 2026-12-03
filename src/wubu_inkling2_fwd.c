@@ -5677,6 +5677,11 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                                         if (u2) u2((const void *) wubu_vecdot_iq2_xs_grid(), (const void *) wubu_vecdot_iq2_xs_signs());
                                     }
                                 }
+                                if (getenv("IN2_GPU_TRACE") && il == 0)
+                                    fprintf(stderr, "LANE_ARGS ty=%d d=%d DFF=%d n_out=%d rb=%zu wb=%zu dims=[%lld,%lld,%lld] ident0=%lld\n",
+                                            ty_b, d, DFF, 2 * DFF, rb_b, wb_b,
+                                            (long long) L->gate_up.info->dims[0], (long long) L->gate_up.info->dims[1],
+                                            (long long) L->gate_up.info->dims[2], (long long) ids[0]);
                                 int ok2 = 1, first_bad = 0;
                                 for (int k = 0; ok2 && k < got; ++k) {
                                     const int rk = ((lsub_t) ls_fn)(ty_b, (long long) ids[k], srcs[k],
