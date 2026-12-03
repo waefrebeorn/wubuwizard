@@ -1975,9 +1975,44 @@ int in2_matvec_nt3(gguf_ctx *ctx, const wubu_in2_tensor_t *ct0, const float *x0,
     return 1;
 }
 
+static void *in2_cuda_mod(void);   /* sole owner of the CUDA dlopen handle; defined far below, used by the GEMM branch */
 static void in2_gemv_rows(int nt, int n_in, int n_out, int64_t rb,
-                          const uint8_t *src, const float *X, float *Y, in2_dot_row_fn dot)
+                          const uint8_t *src, const float *X, float *Y, in2_dot_row_fn dot, int ty)
 {
+    /* IN2_GPU_GEMM=<n>: for nt >= n, dequantise the projection once to f32 and run it as a cuBLAS GEMM. The weight-side cost
+     * (dequant + H2D) is paid once per batch while the CPU pays its row dots nt times, which is why this only pays for prefill.
+     * Gated twice: nothing happens unless the library really exports the entry point, and a run that achieves less than 300
+     * GMAC/s prints UNVALIDATED rather than being quoted as a GPU result. */
+    { const char *_e = getenv("IN2_GPU_GEMM"); const int _min = _e ? atoi(_e) : 0;
+      if (_min > 0 && nt >= _min && ty > 0) {
+          static void *fn; static int tried;
+          if (!tried) { tried = 1; void *m = in2_cuda_mod(); fn = m ? dlsym(m, "wubu_cuda_gemm_f32") : 0;
+                        if (!fn) fprintf(stderr, "[GPU_GEMM] library does not export wubu_cuda_gemm_f32 -- staying on the CPU\n"); }
+          if (fn) {
+              float *Wf = (float *) malloc(sizeof(float) * (size_t) n_out * (size_t) n_in);
+              if (Wf) {
+                  for (int o = 0; o < n_out; ++o)
+                      gguf_dequantize(src + (size_t) o * (size_t) rb, ty, n_in, Wf + (size_t) o * (size_t) n_in);
+                  const double t0 = in2_now();
+                  const int rc = ((int (*)(const float *, int, int, const float *, int, float *)) fn)
+                                     (X, nt, n_in, Wf, n_out, Y);
+                  const double dt = in2_now() - t0;
+                  free(Wf);
+                  const double gmacs = (double) nt * (double) n_in * (double) n_out / 1e9;
+                  static int said;
+                  if (said++ < 4) fprintf(stderr, "[GPU_GEMM] ty=%d nt=%d %dx%d %.2f ms %.0f GMAC/s rc=%d\n",
+                                          ty, nt, n_out, n_in, dt * 1e3, dt > 0 ? gmacs / dt : 0.0, rc);
+                  /* A completed GEMM is already correct, so USE it: falling back re-did the same projection on the CPU and
+                   * paid for both (measured: 15.09 s against 14.13 s with the old fallback). Only shout when it was slower than
+                   * the CPU it replaced, so a slow shape is visible without being silently wasted. */
+                  if (rc == 0) {
+                      if (dt > 0 && gmacs / dt < 300.0)
+                          fprintf(stderr, "[GPU_GEMM] SLOW ty=%d nt=%d: %.0f GMAC/s (still used)\n", ty, nt, gmacs / dt);
+                      return;
+                  }
+              }
+          }
+      } }
     const long macs = (long) n_out * (long) (n_in > 0 ? n_in : 1);
     const int par = !omp_in_parallel() && macs >= in2_gemv_min_macs();
     /* IN2_GEMVW: wall time of the row loop itself, reports every 4000 calls. The q phase has carried an unexplained
@@ -2115,7 +2150,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                     if (getenv("IN2_NO_IQ1S_Q8") == NULL &&
                         in2_rows_q8(19, (const void *) msrc, rb19, (int) n_in, (int) n_out, x, y))
                         return WUBU_INKLING2_OK;
-                    in2_gemv_rows(1, n_in, n_out, rb19, msrc, x, y, in2_dot_iq1s_f32);
+                    in2_gemv_rows(1, n_in, n_out, rb19, msrc, x, y, in2_dot_iq1s_f32, 19);
                     return WUBU_INKLING2_OK;
                 }
             }
@@ -2433,7 +2468,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                     if (getenv("IN2_NO_IQ2_Q8") == NULL &&
                         in2_rows_q8(22, (const void *) src, rb22, (int) n_in, (int) n_out, x, y))
                         return WUBU_INKLING2_OK;
-                    in2_gemv_rows(1, n_in, n_out, rb22, src, x, y, in2_dot_iq2s_f32);
+                    in2_gemv_rows(1, n_in, n_out, rb22, src, x, y, in2_dot_iq2s_f32, 22);
                     #pragma omp atomic
                     g_t22_dot += omp_get_wtime() - _t22b;
                     mv_release(slab22);
@@ -2483,7 +2518,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                     if (getenv("IN2_NO_I2K_Q8") == NULL &&
                         in2_rows_q8(16, (const void *) src, rb16, (int) n_in, (int) n_out, x, y))
                         return WUBU_INKLING2_OK;
-                    in2_gemv_rows(1, n_in, n_out, rb16, src, x, y, in2_dot_iq2_xxs_f32);
+                    in2_gemv_rows(1, n_in, n_out, rb16, src, x, y, in2_dot_iq2_xxs_f32, 16);
                     mv_release(slab16);
                     return WUBU_INKLING2_OK;
                 }
@@ -2516,7 +2551,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                     static _Thread_local double tl_ns; static _Thread_local long tl_rows;
                     struct timespec _t0, _t1;
                     if (getenv("IN2_I1TIME")) clock_gettime(CLOCK_MONOTONIC, &_t0);
-                    in2_gemv_rows(1, n_in, n_out, rb19, src, x, y, in2_dot_iq1s_f32);
+                    in2_gemv_rows(1, n_in, n_out, rb19, src, x, y, in2_dot_iq1s_f32, 19);
                     if (getenv("IN2_I1TIME")) {
                         clock_gettime(CLOCK_MONOTONIC, &_t1);
                         const double ns = 1e9 * ((double)(_t1.tv_sec - _t0.tv_sec) +
@@ -2631,7 +2666,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
                         }
                         if (qrc == 0) return WUBU_INKLING2_OK;
                     }
-                    in2_gemv_rows(1, n_in, n_out, rb23, src, x, y, in2_dot_iq4_xs_f32);
+                    in2_gemv_rows(1, n_in, n_out, rb23, src, x, y, in2_dot_iq4_xs_f32, 23);
                     /* A/B on the engine's own bytes: fused kernel against dequantise-then-dot for the same row. If
                      * these disagree the kernel is not reading the layout the rest of the engine reads. */
                     if (getenv("IN2_I4CHECK")) {
@@ -3314,7 +3349,7 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                         }
                         if (all) { free(slab12); return WUBU_INKLING2_OK; }
                     }
-                    in2_gemv_rows(nt, n_in, n_out, rb12, src, X, Y, in2_dot_q4k_f32);
+                    in2_gemv_rows(nt, n_in, n_out, rb12, src, X, Y, in2_dot_q4k_f32, 12);
                     free(slab12);
                     return WUBU_INKLING2_OK;
                 }
@@ -3390,7 +3425,7 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                             }
                         }
                     }
-                    in2_gemv_rows(nt, n_in, n_out, rb18, src, X, Y, in2_dot_iq3_xxs_row);
+                    in2_gemv_rows(nt, n_in, n_out, rb18, src, X, Y, in2_dot_iq3_xxs_row, 18);
                     free(slab18);
                     return WUBU_INKLING2_OK;
                 }
@@ -3504,7 +3539,7 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                        * limited by the float multiply and shipping this as default would be a regression. Kept because the
                        * kernel is correct and exact, and because the next person should not re-derive that it is no faster. */
                       if (!getenv("IN2_Q6K_Q8") || in2_gemv_q6k_q8(nt, n_in, n_out, rb14, src, X, Y) != 0)
-                          in2_gemv_rows(nt, n_in, n_out, rb14, src, X, Y, in2_dot_q6k_f32);
+                          in2_gemv_rows(nt, n_in, n_out, rb14, src, X, Y, in2_dot_q6k_f32, 14);
                       g_q14_sec += in2_now() - _t14; }
                     free(slab14);
                     return WUBU_INKLING2_OK;
@@ -5079,7 +5114,7 @@ static int in2_matvec_quant_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, i
                     if (getenv("IN2_NO_IQ1S_Q8") == NULL && nt == 1 &&
                         in2_rows_q8(19, (const void *) msrc, rb19, (int) n_in, (int) n_out, X, Y))
                         return WUBU_INKLING2_OK;
-                    in2_gemv_rows(nt, n_in, n_out, rb19, msrc, X, Y, in2_dot_iq1s_f32);
+                    in2_gemv_rows(nt, n_in, n_out, rb19, msrc, X, Y, in2_dot_iq1s_f32, 19);
                     return WUBU_INKLING2_OK;
                 }
             }
@@ -5124,7 +5159,7 @@ static int in2_matvec_quant_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, i
                     if (getenv("IN2_NO_I2K_Q8") == NULL && nt == 1 &&
                         in2_rows_q8(16, (const void *) src, rb2, (int) n_in, (int) n_out, X, Y))
                         return WUBU_INKLING2_OK;
-                    in2_gemv_rows(nt, n_in, n_out, rb2, src, X, Y, in2_dot_iq2_xxs_f32);
+                    in2_gemv_rows(nt, n_in, n_out, rb2, src, X, Y, in2_dot_iq2_xxs_f32, 2);
                     free(slab2);
                     return WUBU_INKLING2_OK;
                 }

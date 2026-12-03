@@ -4336,3 +4336,26 @@ kernel work could never have reached it -- the CPU needs 1.4 TMAC/s and possesse
 Model file note for whoever wires the MoE: only the routed experts are touched per token, so a 1024-token batch touches the union of the
 routing sets, which is why expert dequant is amortised the same way the dense projections are. The 8 GB VRAM budget is not a blocker for
 prefill, because a batch streams its working set once -- residency was only ever needed for decode at nt=1.
+
+#### IN2_GPU_GEMM is wired, runs, and is 2.6 % SLOWER at 256 tokens (2026-12-03)
+
+The path exists end to end now: `in2_gemv_rows` takes `ty`, and for `nt >= IN2_GPU_GEMM` it dequantises the projection once to f32,
+calls `wubu_cuda_gemm_f32` in the library, and uses the result. It runs -- `[GPU_GEMM] ty=14 nt=256 3072x2304 3.65 ms 496 GMAC/s rc=0`,
+eight times the CPU's ~57 GMAC/s on that shape.
+
+End to end at a 256-token prompt:
+
+    IN2_GPU_GEMM=0   14.39 s
+    IN2_GPU_GEMM=64  14.76 s   (2.6 % slower, 14 shapes below 300 GMAC/s)
+
+**Negative at this size, and the reason is arithmetic rather than a bug.** Per projection the card pays dequant (~1 ms at 3072x2304,
+0.74 ms measured at 2304x2304) plus H2D of the f32 weights (28 MB = ~1.9 ms) before any FLOPs; that fixed cost must be divided by nt to
+compete with the CPU. At nt=256 it is ~3 ms of overhead against a CPU dot of ~38 ms on the wide shapes -- a clear win there -- but the
+narrow projections (n_out in the hundreds) do less MACs than the overhead costs, and there are more of them. The model predicted the win
+at large nt; 256 is simply below the crossing point.
+
+Also fixed while measuring: the first version *fell back* to the CPU after a completed GEMM, redoing the projection it had just finished
+(15.09 s against 14.13 s). A completed GEMM is already correct, so it is now always used, with a SLOW line when it was slower.
+
+Next measurement, not another edit: find the crossing point by running the same prompt at 512, 1024 and 2048 tokens with the switch on and
+off. That number -- not 64 -- belongs in the default. The wiring is in place for it; only the threshold is unmeasured.
