@@ -2691,3 +2691,26 @@ And the arrangement the repo's own bench recommended is the wrong one in the eng
 this file before: the bench measures rows over one activation, the engine measures a layer of experts with per-expert
 activation, scaling and the down projection around it. The per-thread arrangement stays the default and the microbenchmark's
 0.211 number should not be quoted as an engine prediction.
+
+### Why the batch lane loses, to the millisecond, and the one residency plan that fits (2026-12-02)
+
+Checked rather than assumed: `in2_expert_slab` already returns the **mapped** pointer when the GGUF is mmap'd
+(`if (msrc) return msrc;`), so the lane is not copying slabs through `scr`. The whole 12 ms loss is the crossing itself:
+
+    8.3 MB per layer (8 experts x 1.04 MB) at the measured 15.3 GB/s pageable = 0.54 ms/layer
+    0.54 ms x 22 layers = 11.9 ms/token      <- the measured -10% at 116 ms/token
+
+Pinning (18.6 GB/s) would take that to 9.6 ms and still lose. **The only GPU configuration that wins is zero crossing**, so:
+
+    8.49 GB total weights against 8.15 GB of VRAM
+    experts 5.21 GB, of which IQ1_S is 3.19 GB (128 x 1.04 MB x 24)
+    dense   ~3.28 GB, most of it embeddings and the head, touched once per token
+
+A resident set that actually fits is therefore **IQ1_S experts (3.19 GB) + attention/head**, with embeddings and the
+ty16/22/17 experts staying in host RAM and on the CPU -- 6.5 GB, leaving 1.6 GB for KV and scratch. That is the llama.cpp
+shape from the cited sources ("lowest N that fits; more experts on the GPU is faster"), applied to the tensors we can fit
+rather than to all of them.
+
+Bounded expectation, from today's measurements: ty19 is 32 calls a token at ~0.36 ms of CPU thread-time, so moving it fully to
+the card removes roughly 12 ms of CPU work and adds ~0 of crossing. That is a ~10% token, not a 3x one -- the 3x in the
+isolated probe came from pinning the same 8 slabs and never paying to fill them.
