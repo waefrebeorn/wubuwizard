@@ -6425,3 +6425,26 @@ against.
 Costs to expect, stated up front so the measurement is not a surprise: a `nt*got*d` gather plus scatter (at nt=16, got=8, d=2304 that is 128 x 2304
 floats = 1.2 MB per layer, ~118 MB per token across 96 layer-passes), which is real traffic and must be counted against the 3.6x rather than assumed
 free. The counting sort is O(nt*got) and the per-expert loop is over at most 64 experts instead of 128 selections.
+
+#### The "batched" rows primitive does NOT batch: 1.04x for 16 tokens, measured (2026-12-03)
+
+Built `tools/moe_grouped_probe.c` (fabricated q8_0 slab, no model, calls the primitive exactly as the expert path would) to test the refactor's premise
+before touching the forward pass. `in2_rows_q8_nt_pub` is a pass-through added to the engine so the probe exercises the real function rather than a copy.
+
+    nt=4    grouped 0.712 ms   per-row 0.700 ms   0.98x   parity max|d| = 0.0
+    nt=16   grouped 2.676 ms   per-row 2.789 ms   1.04x   parity max|d| = 0.0
+
+The outputs agree exactly, so the primitive is *correct* -- and it is **not amortised**. Sixteen token rows through a 2304x2304 q8_0 slab take 2.676 ms,
+which is 31.7 GB/s of weight traffic: the slab is streamed once **per row inside the single call**, so the token dimension is batched at the API and not at
+the weight read. `wubu_gemm_tandem_q8_nt` is a loop of GEMVs that happens to take an `nt` argument.
+
+**Consequence: the expert-major refactor as specified would have delivered ~1.0x.** The gather/sort/scatter design is still right -- it is what llama.cpp,
+vLLM and DeepGEMM do -- but it is not sufficient. The missing piece is one level lower: a genuine GEMM whose *block* loop is outside the token loop,
+i.e. dequantise a 32-value weight block **once** and dot it against all `nt` activation slices before advancing, so that weight traffic is
+`n_out*n_in*block_bytes` per call rather than multiplied by `nt`.
+
+That is now the real first task, and the probe is its gate: the same binary will show the speedup the moment the kernel underneath is genuinely batched, and
+it costs 14 seconds to run. Writing a GEMM without this instrument is how the last attempt would have "succeeded" at 1.04x while claiming 3.6x.
+
+Order of work now: (1) block-inner q8_0 token-GEMM in the owner file `src/wubu_gemm_tandem.c`, (2) `in2_rows_q8_nt` prefers it for nt > 1, (3) re-run this
+probe until it reports the real speedup at exact parity, (4) only then the gather/sort/scatter in the MoE layer, (5) then the engine-level timing.

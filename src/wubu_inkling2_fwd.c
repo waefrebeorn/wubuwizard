@@ -7208,3 +7208,13 @@ int in2_embed(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2
     free(emb);
     return WUBU_INKLING2_OK;
 }
+
+
+/* Public pass-through so tools/moe_grouped_probe.c can exercise the batched rows primitive exactly as
+ * the expert path would call it. One owner for the arithmetic: the probe measures this function, it
+ * does not reimplement it. */
+int in2_rows_q8_nt_pub(int ty, const void *w, int64_t rb, int n_in, int n_out,
+                       const float *X, int nt, float *Y)
+{
+    return in2_rows_q8_nt(ty, w, rb, n_in, n_out, X, nt, Y);
+}
