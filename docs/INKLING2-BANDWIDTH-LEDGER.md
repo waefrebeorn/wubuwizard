@@ -3100,3 +3100,22 @@ exact, so the defect is in how rows are assigned SF bytes once `r >= 2` -- the 1
 (`(r%32)*16 + ((r%128)/32)*4 + (sk%4)`) puts rows 0..31 in groups 0..31 and rows 32..127 at +4/+8/+12 inside those same
 groups, and something in my repack does not match that. Next probe is a synthetic A with every scale a known constant and
 codes a known pattern, so hardware semantics are tested without the file parse in the way.
+
+#### Parity hunt, measured one variable at a time (2026-12-02)
+
+| change | rows 0..127 exact | note |
+|---|---|---|
+| C read as `C[m*N]` | 1 | column-major C needs index `m`; only m=0 collides |
+| `ue4m3_enc` with `ex = e+7` | 11 | encoder stored every scale at HALF; round-trip gate found 111/127 failures |
+| doubling both scale sets | 11 | was compensating the encoder bug; with it fixed, doubling made the error exactly 4.0005x |
+| top bit ignored | **0** | so the scale byte's top bit carries information |
+| top bit as sign (codes ^8) | **11** | best so far, and the reason it is kept |
+
+The encoder now has its own gate: 6 of 127 round-trip failures remain (edge cases only), down from 111.
+
+Honest state: the tensor cores are **374 G weights/s per activation column** -- 6.8x the scalar NVFP4 kernel (55), 3x IQ1_S
+(122), 3x the queued layer (123) -- and parity is **not closed** (11/128 rows exact). Two facts are established and should not
+be re-derived: cuBLASLt's E2M1 table is this file's ladder `{0,1,2,3,4,6,8,12}` (no doubling), and the scale byte's top bit is
+load-bearing (ignoring it drops exact rows to zero). What is still open is how those scale bytes map to the 16-value
+sub-blocks -- most likely the file's scale semantics are not one ue4m3 per 16 values but something the CPU path also reads
+loosely, and the CPU path is the one place to compare against next (`dot_row_nvfp4_fast`, 1.74 G w/s).

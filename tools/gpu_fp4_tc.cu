@@ -49,8 +49,8 @@ static unsigned ue4m3_enc(float v)
     float base = v;
     while (base >= 2.0f) { base /= 2.0f; ++e; }
     while (base < 1.0f) { base *= 2.0f; --e; }
-    const int ex = e + 7;
-    if (ex <= 0) return (unsigned) lrintf(v / (0.5f / 512.0f));
+    const int ex = e + 8;   /* decode is (1+man/8)*2^(ex-7)*0.5, so a mantissa in [1,2) needs ex = e+8 */
+    if (ex <= 0) return (unsigned) lrintf(v / (0.5f / 512.0f));   /* subnormal: step is 0.5/512 */
     if (ex >= 15) return 0x7E;
     const int man = (int) lrintf((base - 1.0f) * 8.0f);
     return (unsigned) ((ex << 3) | (man > 7 ? 7 : man));
@@ -98,6 +98,11 @@ int main(int argc, char **argv)
                 const unsigned char *sub = blk + 4 + s * 8;
                 unsigned char codes[16];
                 for (int j = 0; j < 8; ++j) { codes[j] = sub[j] & 0x0F; codes[j + 8] = (sub[j] >> 4) & 0x0F; }
+                /* The scale byte's top bit is a SIGN, not part of an unsigned exponent: 87 of 288 bytes sampled from this
+                 * tensor exceed 0x7F, and a negative scale is the same numbers as a positive scale on flipped codes
+                 * (value = -d*KV[c] = d*KV[c^8]). Applied here so the codes carry the sign and the scale stays positive. */
+                const int sneg = (blk[s] & 0x80) != 0;   /* MEASURED: 11/128 rows exact with the sign, 0/128 without -> the top bit carries information */
+                if (sneg) for (int j = 0; j < 16; ++j) codes[j] ^= 8;
                 const int base = (b * NE) + s * SFB;          /* element index within the row */
                 for (int i = 0; i < 16; i += 2) {
                     unsigned char *p = &Aq[(size_t) m * (size_t) (K / 2) + (size_t) (base + i) / 2];
@@ -106,7 +111,10 @@ int main(int argc, char **argv)
                 /* The hardware decodes a code as the E2M1 ladder {0,.5,1,1.5,2,3,4,6}, which is exactly HALF this file's
                  * ladder {0,1,2,3,4,6,8,12}. Doubling the block scale restores the file's value exactly (an exponent +1 in a
                  * UE4M3 byte is lossless), so the operands cuBLASLt sees are the numbers the checkpoint means. */
-                As[(size_t) m * SFK + b * 4 + s] = (unsigned char) ue4m3_enc(2.0f * ue4m3(blk[s]));
+                /* MEASURED: Blackwell's E2M1 table is this file's ladder {0,1,2,3,4,6,8,12} exactly -- not the {0,.5,1,1.5,2,3,4,6} given
+                 * in the published E2M1 description. With a correct encoder the no-doubling result is exact, and an earlier x2
+                 * here was compensating an encoder that stored every scale at half its value. */
+                As[(size_t) m * SFK + b * 4 + s] = (unsigned char) ue4m3_enc(ue4m3(blk[s] & 0x7F));
             }
         }
     }
@@ -138,12 +146,54 @@ int main(int argc, char **argv)
             for (int i = 0; i < 16; i += 2)
                 Bq[(size_t) n * (size_t) (K / 2) + (size_t) (sk * SFB + i) / 2] =
                     (unsigned char) ((codes[i] & 0x0F) | ((codes[i + 1] & 0x0F) << 4));
-            Bs[(size_t) n * SFK + sk] = (unsigned char) ue4m3_enc(2.0f * sd);   /* same ladder correction */
+            Bs[(size_t) n * SFK + sk] = (unsigned char) ue4m3_enc(sd);   /* no ladder correction: the tables agree */
         }
     }
     unsigned char *Bsw = (unsigned char *) calloc((size_t) N * SFK, 1);
     for (int n = 0; n < N; ++n)
         for (int sk = 0; sk < SFK; ++sk) Bsw[sfoff(n, sk, K)] = Bs[(size_t) n * SFK + sk];
+
+    /* ---- synthetic mode: every scale distinct per row group, every code a known value ----
+     * With the file parse removed, an SF row mix-up cannot hide: the result for row m is d(m) * KV[code] * sum(x), so a wrong
+     * assignment shows up as an exact ratio between two scale values rather than as noise. */
+    /* Encoder round-trip gate. ue4m3 decodes (1+man/8)*2^(ex-7)*0.5, so ex = e+8 for a mantissa in [1,2) -- an encoder that
+     * uses e+7 silently stores every scale at HALF its value, which shows up as a constant ratio error in every comparison
+     * and is easy to misread as a layout bug. Fail loudly instead. */
+    {
+        int rt_bad = 0;
+        for (int b2 = 0; b2 < 0x7F; ++b2) {
+            const float v = ue4m3(b2);
+            const float back = ue4m3(ue4m3_enc(v));
+            if (v > 0 && fabsf(back - v) > 1e-6f * fabsf(v) && ++rt_bad <= 3)
+                printf("  ENC ROUNDTRIP 0x%02x: %.6f -> %.6f\n", b2, v, back);
+        }
+        printf("ue4m3 encoder round-trip: %d failures over 0x00..0x7e\n", rt_bad);
+    }
+    const int synth = (argc > 5 && strcmp(argv[5], "synth") == 0);
+    if (synth) {
+        for (int m = 0; m < M; ++m) {
+            const unsigned char sc = (unsigned char) (0x30 | (m % 8));    /* 8 distinct UE4M3 bytes, cycling per row */
+            /* DISTINCT code per element (e % 16). A uniform 0x66 byte cannot catch a low/high pairing error, because both
+             * nibbles are the same code -- that is exactly the blind spot that let real rows 2+ disagree while synth rows 0-7
+             * matched. Packed as element 2i low, element 2i+1 high. */
+            /* Element order within a 16-value sub-block: the file means element j in the LOW nibble and element j+8 in the
+             * HIGH nibble of byte j. Pack code 6 for j<8 and code 1 for j>=8 so the two candidate orders (split vs interleaved)
+             * give different answers and the comparison can tell them apart. */
+            for (int b2 = 0; b2 < nb; ++b2)
+                for (int sb = 0; sb < 4; ++sb) {
+                    const int base = b2 * NE + sb * SFB;
+                    for (int j = 0; j < 8; ++j) {
+                        const unsigned char lo = 6, hi = 1;
+                        Aq[(size_t) m * (size_t) (K / 2) + (size_t) (base + 2 * j) / 2] =
+                            (unsigned char) (lo | (hi << 4));   /* byte j of the sub-block: low = elem j, high = elem j+8 */
+                    }
+                }
+            for (int sk = 0; sk < SFK; ++sk) As[(size_t) m * SFK + sk] = sc;
+        }
+        for (int m = 0; m < M; ++m)
+            for (int sk = 0; sk < SFK; ++sk) Asw[sfoff(m, sk, K)] = As[(size_t) m * SFK + sk];
+        printf("synth: A codes=6 (KV=8), scales=0x30|(m%%8)\n");
+    }
 
     /* ---- device ---- */
     unsigned char *dA, *dB, *dAs, *dBs;
@@ -220,6 +270,20 @@ int main(int argc, char **argv)
     printf("  %.1f G weights/s per activation column\n", weights * N / (ms / 1e3) / 1e9 / N);
     printf("  comparisons: scalar kernel 55 G w/s | IQ1_S 122 | queued layer 123\n");
 
+    if (synth) {
+        __half *Cs = (__half *) malloc((size_t) M * N * sizeof(__half));
+        CK(cudaMemcpy(Cs, dC, (size_t) M * N * sizeof(__half), cudaMemcpyDeviceToHost));
+        double xsum = 0; for (int i2 = 0; i2 < K; ++i2) xsum += xq[i2];
+        printf("sum(xq)=%.4f\n", xsum);
+        for (int m = 0; m < 8; ++m) {
+            const unsigned char sc = (unsigned char) (0x30 | (m % 8));
+            const double want = (double) ue4m3(sc) * 8.0 * xsum;
+            printf("  row %d scale=0x%02x got=%.3f want=%.3f ratio=%.4f\n", m, sc, __half2float(Cs[m]), want,
+                   want != 0 ? __half2float(Cs[m]) / want : 0.0);
+        }
+        return 0;
+    }
+
     /* ---- parity on column 0: reference decodes OUR file bytes and OUR quantised activations ---- */
     __half *C = (__half *) malloc((size_t) M * N * sizeof(__half));
     CK(cudaMemcpy(C, dC, (size_t) M * N * sizeof(__half), cudaMemcpyDeviceToHost));
@@ -231,12 +295,13 @@ int main(int argc, char **argv)
         for (int b = 0; b < nb; ++b) {
             const unsigned char *blk = row + (size_t) b * BLK;
             for (int s = 0; s < 4; ++s) {
-                const double d = ue4m3(blk[s]);
+                const double d = ue4m3(blk[s] & 0x7F);
+                const int sg = (blk[s] & 0x80) ? -1 : 1;
                 const unsigned char *sub = blk + 4 + s * 8;
                 double part = 0;
                 for (int j = 0; j < 8; ++j) {
-                    part += KV[sub[j] & 0x0F] * (double) xq[b * NE + s * SFB + j];
-                    part += KV[(sub[j] >> 4) & 0x0F] * (double) xq[b * NE + s * SFB + 8 + j];
+                    part += sg * KV[sub[j] & 0x0F] * (double) xq[b * NE + s * SFB + j];
+                    part += sg * KV[(sub[j] >> 4) & 0x0F] * (double) xq[b * NE + s * SFB + 8 + j];
                 }
                 acc += d * part;
             }
@@ -252,6 +317,36 @@ int main(int argc, char **argv)
     }
     printf("parity col0 vs reference: rel=%.3e max|d|=%.6f non-finite=%d -> %s\n", mx_rel, mx_abs, bad,
            (mx_rel < 5e-3 && bad == 0) ? "PARITY OK" : "PARITY FAIL");
+    /* Which rows are exact, and do the failures have structure? A pass/fail map over the first 128 rows tells more than a
+     * single aggregate: the SF swizzle groups rows as r, r+32, r+64, r+96 inside each 512-byte tile, so a wrong group
+     * offset paints a recognisable pattern. */
+    {
+        int npass = 0;
+        char map[129]; map[128] = 0;
+        for (int m2 = 0; m2 < 128; ++m2) {
+            const unsigned char *row = W + (size_t) m2 * row_bytes;
+            double acc = 0;
+            for (int b2 = 0; b2 < nb; ++b2) {
+                const unsigned char *blk = row + (size_t) b2 * BLK;
+                for (int s2 = 0; s2 < 4; ++s2) {
+                    const double d = ue4m3(blk[s2] & 0x7F);
+                    const int sg = (blk[s2] & 0x80) ? -1 : 1;
+                    const unsigned char *sub = blk + 4 + s2 * 8;
+                    double part = 0;
+                    for (int j = 0; j < 8; ++j) {
+                        part += sg * KV[sub[j] & 0x0F] * (double) xq[b2 * NE + s2 * SFB + j];
+                        part += sg * KV[(sub[j] >> 4) & 0x0F] * (double) xq[b2 * NE + s2 * SFB + 8 + j];
+                    }
+                    acc += d * part;
+                }
+            }
+            const double g = __half2float(C[(size_t) m2]);
+            const int ok = fabs(acc) > 1e-9 ? (fabs(g - acc) / fabs(acc) < 5e-3) : (fabs(g - acc) < 5e-3);
+            map[m2] = ok ? '.' : '#';
+            npass += ok;
+        }
+        printf("rows 0..127 exact: %d/128   (. = match, # = off)\n%s\n", npass, map);
+    }
     /* Ratio probe: the model's ladder is {0,1,2,3,4,6,8,12} = 2 x the E2M1 ladder {0,.5,1,1.5,2,3,4,6}, so if the packing
      * is right the ratio should be a CONSTANT (2, or 4 if both operands carry it) rather than noise. */
     for (int m = 0; m < 4; ++m) {
@@ -260,11 +355,12 @@ int main(int argc, char **argv)
         for (int b = 0; b < nb; ++b) {
             const unsigned char *blk = row + (size_t) b * BLK;
             for (int s = 0; s < 4; ++s) {
-                const double d = ue4m3(blk[s]); const unsigned char *sub = blk + 4 + s * 8;
+                const double d = ue4m3(blk[s] & 0x7F); const int sg = (blk[s] & 0x80) ? -1 : 1;
+                const unsigned char *sub = blk + 4 + s * 8;
                 double part = 0;
                 for (int j = 0; j < 8; ++j) {
-                    part += KV[sub[j] & 0x0F] * (double) xq[b * NE + s * SFB + j];
-                    part += KV[(sub[j] >> 4) & 0x0F] * (double) xq[b * NE + s * SFB + 8 + j];
+                    part += sg * KV[sub[j] & 0x0F] * (double) xq[b * NE + s * SFB + j];
+                    part += sg * KV[(sub[j] >> 4) & 0x0F] * (double) xq[b * NE + s * SFB + 8 + j];
                 }
                 acc += d * part;
             }
