@@ -5624,3 +5624,35 @@ Also found while reading that region, and worth fixing on its own: at `:6021` th
 `eo`** into the `float *y` parameter position through a function-pointer cast, so the type checker cannot see it. Either it fails the launch
 and silently falls back, or it writes to a host-shaped address in device space. That is a textbook "offset error" that no compiler in this
 tree would flag, and it lives in the same down-projection code.
+
+#### The slab handed to the card is NOT the down tensor: uniform random scale fields, and the CPU reads different bytes (2026-12-03)
+
+Chain of eliminations, each by measurement:
+
+1. **Kernel:** `tools/q2_multi_scan` now carries a real double-precision Q2_0 parity reference -- 18431 of 18432 rows match, and with the
+   scale range widened to signed f16 (including zero and subnormals) it stays clean. No stride error, no NaN, no coverage gap.
+2. **Buffer:** `eo` is `TOPK*d`, starts clean, and is fully overwritten. No overrun.
+3. **Determinism:** `IN2_EONAN` copies the offending slab to fresh malloc with a fresh ident and re-runs the same kernel -- `same=1`,
+   `copy_bad=832`. The NaN is a property of those **bytes**, not of the slot, the mapping identity or concurrency.
+4. **Same bytes, two answers:** for the same expert, activation and slab, `card=nan` while the CPU reference returns `cpu=-1711.97`
+   with `cpu_bad=0`.
+
+Then the discriminator. Counting Q2_0 scale fields whose f16 exponent is all ones (a NaN/Inf `d`, impossible in real quantised weights):
+
+    EONANSCALE slab_d_naninf=1022 of 41472 blocks        (2.46 %)
+    EONANBYBLOCK b0=56 b1=62 b2=62 b17=56               (uniform across block index)
+
+2.46 % is 1/32, the rate you get from **random bytes** with five exponent bits, and it is uniform across every block position -- so there
+is no intra-row drift, no per-expert misalignment, no stride issue. The whole slab is uniformly wrong by a constant.
+
+The magnitudes confirm it independently: the sampled scales are `d=0xda7e (-207.75)`, `0x5b2a (229.25)`, `0x60fa (637.0)`, and a dot of
+1152 terms at those scales against activations of order 1 cannot land at the CPU's `-1711.97` -- it would be five to six orders of
+magnitude larger. **The CPU and the card are reading different bytes for the same expert.**
+
+The host sanitises a NaN `d` to 0 (`f16_to_f32` maps exponent 31 to 0) where the device propagates it via `__half2float`, which is why the
+card reports NaN and the CPU reports a calm finite number from the same wrong region.
+
+So the defect is the pointer the card path builds: `sh.file_offset = L->down.file_offset + gguf_raw_size(ty_dn, e*d*DFF)`, handed to
+`wubu_inkling2_map_ptr_n`. It is self-consistent (the arithmetic is exact: 324 * 2304 = 746496) and entirely wrong, which is why every
+self-consistency probe passed for six days: **the offset is internally consistent and externally incorrect.** The next measurement is
+the CPU's own pointer for the same expert, compared byte for byte with `ws42[k]`; the delta is the bug.

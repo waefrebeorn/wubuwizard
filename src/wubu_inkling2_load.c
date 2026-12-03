@@ -392,6 +392,21 @@ static int in2_try_map(gguf_ctx *ctx)
 }
 #endif
 
+/* Bounds-checked mapping. wubu_inkling2_map_ptr validates only that the START is inside the view, so a per-expert slab
+ * whose extent runs past the end of the file is handed back as a legal pointer -- and the bytes the kernel then reads
+ * are whatever the page after the mapping happens to hold, not the tensor. This variant rejects the whole slice. */
+const unsigned char *wubu_inkling2_map_ptr(gguf_ctx *ctx, const wubu_in2_tensor_t *t);
+const unsigned char *wubu_inkling2_map_ptr_n(gguf_ctx *ctx, const wubu_in2_tensor_t *t, size_t nbytes)
+{
+    if (!in2_try_map(ctx)) return NULL;
+    const unsigned char *p = wubu_inkling2_map_ptr(ctx, t);
+    if (!p) return NULL;
+    if (g_view_size <= 0) return NULL;
+    if (t->file_offset < 0) return NULL;
+    if ((uint64_t)t->file_offset + (uint64_t)nbytes > (uint64_t)g_view_size) return NULL;
+    return p;
+}
+
 const unsigned char *wubu_inkling2_map_ptr(gguf_ctx *ctx, const wubu_in2_tensor_t *t)
 {
 #ifdef _WIN32

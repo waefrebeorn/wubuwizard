@@ -69,7 +69,10 @@ int main(int argc, char **argv)
         x[e] = (float *)malloc(sizeof(float) * K);
         y[e] = (float *)malloc(sizeof(float) * N_OUT);
         for (size_t i = 0; i < wbytes; i += Q2B) {
-            const uint16_t d = 0x3c00;            /* f16 1.0: nonzero scale, never a div-by-zero */
+            /* REAL range, not just 1.0: the engine's failure depends on the CONTENT of the slab (same bytes, CPU finite,
+             * card NaN), and every earlier run used d=1.0 exclusively. Draw finite f16 patterns including zero and the
+             * subnormal range, which is where a hand-rolled h2f conversion usually breaks. */
+            const uint16_t d = (uint16_t)(rand() & 0xfbff);   /* SIGNED: real Q2_0 scales carry the sign bit */
             memcpy(w[e] + i, &d, 2);
             for (int j = 0; j < 16; ++j) w[e][i + 2 + j] = (unsigned char)(rand() & 0xff);
         }

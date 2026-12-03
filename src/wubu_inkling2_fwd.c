@@ -591,6 +591,7 @@ double in2_nt_act_sec;
 double in2_kvproj_sec, in2_kvconv_sec;
 #include "wubu_inkling2_kv.h"
 const unsigned char *wubu_inkling2_map_ptr(gguf_ctx *, const wubu_in2_tensor_t *);
+const unsigned char *wubu_inkling2_map_ptr_n(gguf_ctx *, const wubu_in2_tensor_t *, size_t);
 
 /* --- GPU lane PROBE: diagnostic only, never authoritative ---------------------------------------
  * The substitution hook produced NaN logits in the engine while the standalone tool showed 1.48e-07 on
@@ -6257,7 +6258,7 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                     const int e = idx[k];
                     wubu_in2_tensor_t sh = L->down;
                     sh.file_offset = L->down.file_offset + gguf_raw_size(ty_dn, (int64_t)e * d * DFF);
-                    const unsigned char *sp = wubu_inkling2_map_ptr(ctx, &sh);
+                    const unsigned char *sp = wubu_inkling2_map_ptr_n(ctx, &sh, (size_t)wb_dn);
                     if (!sp) { ok42 = 0; break; }   /* unmapped slab: the CPU path is the fallback, never a guess */
                     ids42[k] = (long long)sh.file_offset;
                     ws42[k] = sp;
@@ -6318,6 +6319,70 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                                 const int bad = in2_nonfinite(eo[(size_t)fk * d + i]);
                                 const int prev = (i > 0) ? in2_nonfinite(eo[(size_t)fk * d + i - 1]) : 0;
                                 if (bad && !prev) ++runs;
+                            }
+                            if (fk >= 0) {
+                                /* the decisive split: recompute the SAME expert with the CPU reference and compare at the
+                                 * exact index the card got wrong. If the host agrees with the card it is NaN too, the
+                                 * weights themselves are not the tensor; if the host is finite, the card is at fault. */
+                                float *tmp = (float *)malloc(sizeof(float) * (size_t)d);
+                                if (tmp && in2_matvec_quant(ctx, &L->down, (int64_t)idx[(int)fk] * d * DFF,
+                                                            act + (size_t)fk * DFF, d, DFF, tmp) == WUBU_INKLING2_OK) {
+                                    fprintf(stderr, "EONANCMP k=%lld i=%lld card=%g cpu=%g cpu_nonfinite=%d act0=%g\n",
+                                            (long long)fk, (long long)fi, eo[(size_t)fk * d + fi],
+                                            tmp[fi], in2_nonfinite(tmp[fi]), act[(size_t)fk * DFF]);
+                                    int cb = 0, pb = 0;
+                                    for (int i = 0; i < d; ++i) { if (in2_nonfinite(eo[(size_t)fk*d+i])) ++cb; if (in2_nonfinite(tmp[i])) ++pb; }
+                                    fprintf(stderr, "EONANCMP counts card_bad=%d cpu_bad=%d\n", cb, pb);
+                                    /* same bytes, fresh buffer, fresh ident: if the NaN disappears the slot/mapping
+                                     * identity is at fault; if it persists the bytes themselves drive it. */
+                                    unsigned char *cpslab = (unsigned char *)malloc((size_t)wb_dn);
+                                    float *cpout = (float *)malloc(sizeof(float) * (size_t)d);
+                                    float *cpact = (float *)malloc(sizeof(float) * (size_t)DFF);
+                                    if (cpslab && cpout && cpact) {
+                                        memcpy(cpslab, ws42[(int)fk], (size_t)wb_dn);
+                                        memcpy(cpact, xs42[(int)fk], sizeof(float) * (size_t)DFF);
+                                        for (int i = 0; i < d; ++i) cpout[i] = 0.0f;
+                                        const void *cpw[1] = { cpslab };
+                                        const unsigned long long cpwb[1] = { wb_dn };
+                                        const float *cpx[1] = { cpact };
+                                        float *cpy[1] = { cpout };
+                                        const long long cpid[1] = { ids42[(int)fk] + 1 };
+                                        const int cprc = ((multi_sig)fnm)(1, cpid, cpw, cpwb, cpx, DFF, cpy, d);
+                                        int cbad = 0;
+                                        for (int i = 0; i < d; ++i) if (in2_nonfinite(cpout[i])) ++cbad;
+                                        {
+                                            const unsigned char *sl = ws42[(int)fk];
+                                            int nbad_d = 0, nzero = 0;
+                                            int byb[32]; memset(byb, 0, sizeof byb);
+                                            int byrow[8]; memset(byrow, 0, sizeof byrow);
+                                            for (int r = 0; r < d; ++r)
+                                                for (int b = 0; b < DFF / 64; ++b) {
+                                                    const unsigned char *blk = sl + (size_t)r * (size_t)rb_dn + (size_t)b * 18;
+                                                    const unsigned bh = (unsigned)(blk[0] | (blk[1] << 8));
+                                                    if ((bh & 0x7c00u) == 0x7c00u) { ++nbad_d; if (b < 32) ++byb[b]; if (r < 8) ++byrow[r]; }
+                                                    if ((bh & 0x7fffu) == 0) ++nzero;
+                                                }
+                                            fprintf(stderr, "EONANBYBLOCK b0=%d b1=%d b2=%d b17=%d | rows0..7=%d,%d,%d,%d,%d,%d,%d,%d\n",
+                                                    byb[0], byb[1], byb[2], byb[17], byrow[0], byrow[1], byrow[2], byrow[3],
+                                                    byrow[4], byrow[5], byrow[6], byrow[7]);
+                                            for (int kk = 0; kk < got && kk < 3; ++kk) {
+                                                const unsigned char *sl2 = (const unsigned char *)ws42[kk];
+                                                const unsigned bh = (unsigned)(sl2[0] | (sl2[1] << 8));
+                                                const float d0 = in2_f16_to_f32((uint16_t)bh);
+                                                fprintf(stderr, "EONANHEAD k=%d off=%lld d=0x%04x(%.6g) bytes=%02x%02x%02x%02x %02x%02x%02x%02x\n",
+                                                        kk, (long long)ids42[kk], bh, d0, sl2[0], sl2[1], sl2[2], sl2[3],
+                                                        sl2[4], sl2[5], sl2[6], sl2[7]);
+                                            }
+                                            fprintf(stderr, "EONANSCALE slab_d_naninf=%d d_zero=%d of %d blocks\n",
+                                                    nbad_d, nzero, d * (DFF / 64));
+                                        }
+                                        fprintf(stderr, "EONANCOPY rc=%d copy_bad=%d copy0=%g card0=%g same=%d\n",
+                                                cprc, cbad, cpout[0], eo[(size_t)fk * d],
+                                                cpslab && ws42[(int)fk] ? (memcmp(cpslab, ws42[(int)fk], (size_t)wb_dn) == 0) : -1);
+                                    }
+                                    free(cpslab); free(cpout); free(cpact);
+                                }
+                                free(tmp);
                             }
                             fprintf(stderr, "EONAN after rc=%d got=%d eo_bad=%lld first_k=%lld first_i=%lld ty=%d\n"
                                             "  SHAPE k=%lld: prefix_bad=%lld last_bad_i=%lld runs=%lld of %d\n",
