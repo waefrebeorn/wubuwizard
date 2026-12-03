@@ -4614,3 +4614,33 @@ Two format facts the harness has to live with, recorded so nobody re-learns them
 Verified invocation, both sides:
     ./tools/ref_oracle.sh "The capital" 24
     (reference: llama-simple -m <gguf> -n 24 -ngl 0 "<prompt>"; ours: ./inkling_gen 24 371 151451)
+
+#### EXTERNAL ORACLE, FIRST REAL NUMBER: 15 words identical to llama.cpp, then divergence (2026-12-03)
+
+`./tools/ref_oracle.sh "The capital of Kazakhstan" 20` -- identical prompt ids on both sides (371 151451 149879 220 41876 30911,
+produced by this tree's own tokeniser via `tools/tok enc`), reference = llama-simple CPU `-ngl 0` raw prompt greedy:
+
+    reference:  The capital of Kazakhstan, Astana, is a city of contrasts. It is a city of modernity and tradition
+    ours:       The capital of Kazakhstan, Astana, is a city of contrasts. It is a city of gleaming sky
+
+    common prefix: 15 words   DIVERGE at word 16: reference=modernity   ours=gleaming
+
+**This is the first correctness datum in this file that does not come from this engine.** Fifteen words of exact agreement means the
+pipeline (embedding, attention, MoE routing, output head, sampling) is right for the easy part of the sequence; the divergence at word 16
+is either a near-tie resolved differently (in which case logits are within a few 1e-3 and the run is healthy) or a real error that only
+appears once the context is long enough to matter.
+
+How to tell them apart, next: dump the top-5 logits at the divergence position from both engines and compare margins. A margin under ~0.05
+nats with the same top-5 set in a different order = tie, acceptable. A different top-5 set, or a margin over 0.5 nats = a real bug, and the
+position becomes a probe point for the per-layer dumps (`IN2_DUMP_OUT`, `IN2_DUMP_PICKS`) that already exist.
+
+Supporting pieces added, all of them code rather than notes:
+* `tools/tok.c` -- id<->text both ways, reusing `wubu_tokenizer`/`wubu_gguf_tokenizer` (no second vocabulary reader);
+  `enc` round-trips "The capital of Kazakhstan" to exactly the six ids the reference uses.
+* `tools/ref_oracle.sh` -- builds `llama-simple` and `tools/tok` if absent, encodes the prompt once, feeds the SAME ids to both engines,
+  decodes both outputs, and prints the word-level common prefix with the divergence located. Exit 1 on divergence.
+* the engine already prints `FULL_TEXT:` and `IDS:`; the harness reads those rather than inventing a decoder (an earlier grep for
+  `printf("TEXT` missed them, which is what made the format gap look bigger than it was).
+
+`llama-cli` remains the WRONG oracle: it applies the chat template and opens a reasoning block, so it answers a different prompt.
+`llama-simple` is the instrument, one cmake target away.
