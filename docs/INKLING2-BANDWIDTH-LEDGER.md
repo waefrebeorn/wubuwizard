@@ -2671,3 +2671,23 @@ remaining margin. The serial phases (routing, the attention/mix prologue, barrie
 parallel efficiency in the expert phase, not restructuring regions.
 
 Standing caveat: `powersave` on battery, 2717 MHz. All of the above is that machine state.
+
+### Power state corrected: plugged in, governor now performance (2026-12-02, user correction)
+
+The user: "remove the governor i never asked for it and its wrong the laptop is plugged in." Correct on both counts.
+
+* `BAT1/status = "Not charging"` is a **full battery on AC**, not a battery run -- and `ADP1/online = 1` says so directly. Every
+  "on battery, powersave" caveat written earlier this session was wrong.
+* Nothing in /etc/systemd, /etc/udev, /usr/local/bin or ~/.config sets a governor; `powersave` was simply the distro default.
+  All 24 CPUs set to `performance` by hand (`scaling_available_governors` = performance powersave). It was boosting to 4044 MHz
+  under powersave anyway, so the cost was small: 8.63/8.61 tok/s against 8.42/8.48 on powersave.
+
+And the arrangement the repo's own bench recommended is the wrong one in the engine:
+
+    IN2_MOE_SERIAL=1   3.87 / 3.88 tok/s     (row-split: 0.211 ms/expert in tools/moe_bench)
+    default            8.63 / 8.61 tok/s     (one expert per thread: 0.84 ms/expert in the same bench)
+
+2.2x slower, not the 4x faster the microbenchmark predicted. The bench and the engine differ in exactly the way that has bitten
+this file before: the bench measures rows over one activation, the engine measures a layer of experts with per-expert
+activation, scaling and the down projection around it. The per-thread arrangement stays the default and the microbenchmark's
+0.211 number should not be quoted as an engine prediction.
