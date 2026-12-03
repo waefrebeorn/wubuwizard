@@ -6862,3 +6862,28 @@ already been measured faster than the bucketed form (20.2 % median, four interle
 fixed). So expert batching cannot make prefill cheaper here, and neither can moving a loop across a function call. What remains
 is making the per-token kernel itself cheaper -- instructions per weight -- which is the same lever decode needs, and the panel
 is the one candidate that pays for it with exactness rather than against it.
+
+#### Correction: the IQ2_XXS row kernel is already FASTER than the published reference, so no kernel win is available (2026-12-03)
+
+This ledger has been carrying "1.62 instructions per weight" and "~415 instructions per 256-weight block" as the reason both phases
+are slow. Both came from `perf stat` across a heterogeneous CPU (8 P-cores + E-cores), which counts every core's instructions into
+one number and cannot be divided per block. Measured directly instead -- `tools/iq2nt_probe` with `OMP_NUM_THREADS=1`, 16 slabs,
+21.9 MB working set, exact parity (`max|d|=0.000e+00`):
+
+    per-token path   4.867 ms for 16 tokens x 20736 blocks  =  14.7 ns/block single-threaded
+    nt path          2.038 ms for the same 331776 blocks    =   6.1 ns/block, 2.39x
+
+Reference points from the published work: ggml's AVX2 `vec_dot_iq2_xxs_q8_K` runs at **28 ns/block** on a Broadwell Xeon, and the
+Strata port improves it to 22.2 ns/block. **We are at 14.7 ns/block, i.e. already ~1.9x faster than ggml's figure and ~1.5x faster
+than the tuned port.** Caveat, stated because it bounds the claim: different microarchitecture, and our probe uses q8 (int8)
+activations rather than ggml's q8_K, so this is an order-of-magnitude comparison, not a controlled bake-off.
+
+**What that changes.** The kernel is not the gap, so the instruction-bound story is retired as the primary explanation, and the
+panel's headline benefit (fewer decodes per weight) has less headroom than assumed in the per-token path. The cost of a decode
+token (87 ms at 11.5 tok/s) therefore sits in per-token overhead and attention, not in the quantised dot: `FWDSPLIT` still puts
+moe at 33 ms and attention/dense at 36 ms per token, and with the kernels worth ~35 ms across 8 P-cores, most of the remainder is
+inside those two phases rather than in the arithmetic.
+
+Also checked and dismissed as a cost: the activation scratch in the hot dispatcher (line 3933) is a malloc per call, but it is
+~2.4 KB at n_in=2304 with q8_0 blocks, not the 1.5 MB weight buffer -- and that weight buffer was already hoisted to a
+thread-local reusable allocation by an earlier fix.
