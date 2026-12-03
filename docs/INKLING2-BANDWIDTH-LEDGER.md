@@ -5230,3 +5230,25 @@ Sequencing, with the same discipline that the last three fixes needed:
 2. Prove `IDS` identical to the CPU lane on the same prompt (the exact check that caught the 2 % before).
 3. Then measure: expected effect is up to -42 % of the remaining expert time, i.e. mlp_moe 5.419 s -> ~3.5-4 s, if the group call's overhead
    stays where it is now that residency is warm (214 uploads / 34,602 hits at 256 tokens).
+
+#### Why the down projection cannot reuse the group kernel: one activation, n experts (2026-12-03)
+
+Checked the shape before writing the hoist, and the API says no:
+
+    wubu_cuda_resident_iq2_group_q8k_fused(int n, idents, ws, wbytes, const void *q8k_blocks, int K, ys, n_out)
+
+**One** `q8k_blocks` for all `n` experts. That is exactly right for gate/up -- one token's activation against eight different expert matrices --
+and structurally wrong for down, where each of the eight experts has its **own** activation vector (its gated product), so the call needs n
+q8_K block sets, not one.
+
+So the 42.3 % cannot be moved by restructuring the C loop; the kernel has to accept `const void *const *qs`, one block set per expert, with the
+warp already mapped to (expert, row range) -- the indexing inside `iq2_q8k_fused_kernel` is the only thing that changes: `qs[i]` instead of
+`qs`. Same grid, same reduction, same exact integer dot.
+
+That is a small, well-bounded change in `wubu_cuda_iq2.cu` plus a new export for the down shape (n activations, n experts, n outputs), and it
+keeps the one-arithmetic rule: still q8_K against IQ2_XXS/XXS-family codes, still bit-exact.
+
+Order:
+1. `wubu_cuda_resident_iq2_group_q8k_multi(n, idents, ws, wbytes, const void *const *qs, K, ys, n_out)`.
+2. Wire it in place of the per-expert down matvec at `:6164`, with the activation blocks built per expert right where `ak` is produced today.
+3. `IDS` identical, then `IN2_PARTS` to see the 42.3 % fall.
