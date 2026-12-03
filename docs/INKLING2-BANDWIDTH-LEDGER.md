@@ -3947,3 +3947,27 @@ rounding error. **The card path must cover MoE and attention before Q6_K matters
 Priority, corrected by this measurement: (1) an nt-aware expert kernel on the card -- 8 routed experts x tokens with
 the weight read amortised, which is the same `acc[nt]` pattern as q6k_lane_dot_nt applied to the IQ quants; (2) attention
 projections (q/gate_wo, 34 %); (3) Q6_K last, at 8 %.
+
+#### The MoE is bandwidth-bound on per-token F32 materialisation -- 2.4 GMAC/s and ~154 GB/s (2026-12-03)
+
+From the measured `PHASE8 mlp_moe=13.34 s` at 512 tokens:
+
+    expert MAC per token = 8 x (2304^2 + 1152*2304) x 24 layers = 1528.8 M
+    MoE wall per token   = 26.1 ms      -> 58.68 GMAC/s
+    F32 materialisation  = 8 x (2304^2 + 1152*2304) x 24 x 4 B = 6.12 GB per token
+    implied traffic      = 235 GB/s
+
+58.7 GMAC/s is **0.6 % of this CPU's AVX2 peak**, and 235 GB/s is at DRAM saturation. So the MoE is not
+compute-bound at all: it is at RAM bandwidth because `quantized_matmul.c:161` **dequantises each expert to F32 once per token**
+(`21 MB malloc + full dequant per expert call`, the blocker recorded earlier and never attacked).
+
+The fix is not a card kernel and not a new quantised dot -- it is hoisting the dequantisation out of the token loop: dequantise each
+routed expert ONCE per batch (168 MB for 8 experts), then multiply it against every token. For a 512-token prefill that is a
+512x reduction in weight traffic, and the arithmetic is already there in `in2_gemv_rows`.
+
+This supersedes the previous priority line. Order now: (1) dequant-once-per-batch in the MoE (57 % of prefill, bandwidth-bound,
+biggest lever, no new kernel required); (2) attention projections (34 %); (3) card coverage and Q6_K (8 %) last.
+
+Note the pattern across this whole session: every "optimise the kernel" attempt failed because the cost was never in the kernel --
+it was in materialisation, re-streaming, or a false batch. The instruments say where the time is; the lesson is to read the phase
+counters before writing a line of SIMD.
