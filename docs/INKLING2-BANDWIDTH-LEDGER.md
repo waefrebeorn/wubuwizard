@@ -6969,3 +6969,34 @@ physical cores is neutral via `OMP_NUM_THREADS` and harmful via `IN2_THREADS`.
 Consequence: with the accurate lane at ~7.8 tok/s (127 ms/token) and MoE at 73 ms of it, versus a 35 ms kernel floor at 8 cores,
 the MoE still carries roughly 2x overhead over its own arithmetic -- but the q8-activation lane reaches 10.6 tok/s, so a large part
 of that difference is the f32-activation dot rather than thread scheduling. That is where the next measurement goes.
+
+#### Exactness costs 2x on the dominant phase: the MoE measured with and without q8 activations (2026-12-03)
+
+Same binary, same tokens, one env string apart, `FWDSPLIT` per-token phases:
+
+    accurate lane (routes off)   moe = 66.9 ms/tok   nt = 33.9 ms/tok   wall = 0.124 s
+    fast lane     (4 q8 routes)  moe = 34.0 ms/tok   nt = 36.6 ms/tok   wall = 0.094 s
+
+Two things fall out of that table.
+
+**1. The fast lane's MoE is AT the kernel floor.** 34.0 ms measured against 35 ms predicted from the independently measured
+14.8 ns/block x 19.06 M blocks/token / 8 P-cores. There is no overhead left to remove in the q8-activation MoE -- it is running
+at the speed the kernel arithmetic allows, which is the strongest possible evidence that the 14.8 ns/block figure is real and not
+a probe artefact.
+
+**2. Exactness costs 1.97x on the MoE, and nothing on attention.** `nt` is unchanged (33.9 vs 36.6), so the entire difference is
+in the expert matvecs. The tree's own comment at fwd.c:2484 says why: the expert-major lane for ty42 uses **f32 activations** --
+"the resident kernel that consumes f32 is the parity-correct one here, and the Q8_0 variant belongs to the nt lane that is not
+reached". So the accurate path feeds f32 into the expert dot and the fast path feeds q8, and q8 is twice as fast because the
+conversion and per-block scaling disappears.
+
+This corrects a mid-session inference of mine, recorded here so it is not repeated: I read fwd.c:3086 (`in2_q8k_quantise(x,
+n_in / 256, act)` immediately before `wubu_iq_rows`) and concluded that *both* lanes quantise activations and therefore the 31.8 %
+was pure kernel selection with no fidelity cost. That line is a fallback lane, not the main one; the expert-major path that
+actually runs keeps f32 and calls the resident kernel. The 2x is real and it is precision.
+
+**What this reframes.** The trade the engine faces is not "31.8 % for a parity regression" but "**2x on 54 % of the token for
+exactness**" -- which is why flipping the routes moved throughput by a third of a token while moving the gate by 21x. It also
+says where the panel actually belongs: it consumes int8 activations by construction, so it is a *third* option, not a variant of
+either -- int8 activations, exact integer accumulation, and 8 rows decoded once. Whether it beats the 34 ms floor or the 67 ms
+exact lane is a single measurement away once fullseq hands it a batch of >= 8.
