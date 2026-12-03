@@ -91,6 +91,10 @@ static struct {
     long iq_dispatches, iq_uploads; double iq_upload_s, iq_dispatch_s;
     VkBuffer act, acts, out;
     VkDeviceMemory actm, actsm, outm;
+    /* device-local mirrors of the activation: the kernel reads these, so a 2304-element activation is not fetched over
+     * PCIe by every workgroup. The host-written copies stay where they are and are a two-command copy away. */
+    VkBuffer dact, dacts;
+    VkDeviceMemory dactm, dactsm;
     int32_t *act_map; float *acts_map; float *out_map;
     entry cache[VK_LANE_CACHE];
     int cache_n;
@@ -161,9 +165,11 @@ static void write_set(VkDescriptorSet ds, VkBuffer w, VkBuffer ws) {
     vkUpdateDescriptorSets(L.dev, 5, wr, 0, NULL);
 }
 
+long g_vk_inits;
 int wubu_vk_ready(void) {
     if (L.state) return L.state == 1;
     L.state = -1;
+    __atomic_fetch_add(&g_vk_inits, 1, __ATOMIC_RELAXED);
 
     VkApplicationInfo app = { VK_STRUCTURE_TYPE_APPLICATION_INFO };
     app.pApplicationName = "wubu vk lane"; app.apiVersion = VK_API_VERSION_1_3;
@@ -212,9 +218,20 @@ int wubu_vk_ready(void) {
     if (!buf_make((VkDeviceSize) (VK_LANE_MAX_IN / 32) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1,
                   &L.acts, &L.actsm, (void **) &L.acts_map)) return 0;
+    /* HOST_CACHED, not COHERENT: reading results straight out of write-combined host-visible memory measured 227 us for
+     * 74 KB (0.3 GB/s) and was most of a layer-visit's cost. Cached system memory copies at RAM speed; the fence orders
+     * the writes and vkInvalidateMappedMemoryRanges below makes them visible. */
     if (!buf_make((VkDeviceSize) VK_LANE_MAX_ROWS * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
-                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1,
-                  &L.out, &L.outm, (void **) &L.out_map)) return 0;
+                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 1,
+                  &L.out, &L.outm, (void **) &L.out_map)) {
+        if (!buf_make((VkDeviceSize) VK_LANE_MAX_ROWS * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                      VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1,
+                      &L.out, &L.outm, (void **) &L.out_map)) return 0;
+    }
+    if (!buf_make((VkDeviceSize) VK_LANE_MAX_IN * 2, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &L.dact, &L.dactm, NULL)) return 0;
+    if (!buf_make((VkDeviceSize) (VK_LANE_MAX_IN / 32) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &L.dacts, &L.dactsm, NULL)) return 0;
 
     VkCommandPoolCreateInfo pci = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
     pci.queueFamilyIndex = qfam; pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
@@ -431,7 +448,7 @@ done:
 static void write_set_g(VkDescriptorSet ds, VkBuffer w, VkBuffer ws) {
     VkDescriptorBufferInfo dbi[6] = {
         { w, 0, VK_WHOLE_SIZE }, { ws, 0, VK_WHOLE_SIZE },
-        { L.act, 0, VK_WHOLE_SIZE }, { L.acts, 0, VK_WHOLE_SIZE }, { L.out, 0, VK_WHOLE_SIZE },
+        { L.dact, 0, VK_WHOLE_SIZE }, { L.dacts, 0, VK_WHOLE_SIZE }, { L.out, 0, VK_WHOLE_SIZE },
         { L.expo, 0, VK_WHOLE_SIZE }
     };
     VkWriteDescriptorSet wr[6];
@@ -549,35 +566,53 @@ static int wubu_vk_iq_group_inner(int64_t id, const void *rows, int ty, int n_ro
 
 /* One launch for a whole layer-visit: n_exps experts of n_out rows each, sharing one activation. Eight launches would
  * pay eight submissions (46 us each, measured) against about 290 us of work. */
-static long g_iq_calls; static double g_iq_total, g_iq_upload_t;
+static _Thread_local double g_iq_pipe, g_iq_cache, g_iq_ready, g_iq_getenv;
+static _Thread_local double g_iq_entry;   /* wall clock at the wrapper's entry, so the inner function can charge the front of the call */
+static _Thread_local long g_iq_calls; static _Thread_local double g_iq_total, g_iq_upload_t, g_iq_quant, g_iq_rec, g_iq_copy, g_iq_head, g_iq_prep;
 int wubu_vk_iq_group(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
                      const int *idx, int n_exps, int n_out, const float *x, float *y) {
     const double e0 = vk_now();
-    long u0 = L.iq_uploads;
+    g_iq_entry = e0;
+    const long u0 = L.iq_uploads;
     int rc = wubu_vk_iq_group_inner(id, rows, ty, n_rows_total, n_in, idx, n_exps, n_out, x, y);
     g_iq_total += vk_now() - e0;
     if (L.iq_uploads != u0) g_iq_upload_t += vk_now() - e0;
-    if (getenv("IN2_VK_STATS") && (++g_iq_calls % 64) == 0)
-        fprintf(stderr, "VKEXPS total=%.1f us/call dispatch=%.1f us/call upload_inside=%.2f s calls=%ld\n",
+    if (getenv("IN2_VK_STATS") && (++g_iq_calls % 8) == 0)
+        fprintf(stderr, "VKEXPS total=%.1f us/call dispatch=%.1f quant=%.1f rec=%.1f copy=%.1f calls=%ld\n",
                 g_iq_total / (double) g_iq_calls * 1e6,
                 L.iq_dispatches ? L.iq_dispatch_s / (double) L.iq_dispatches * 1e6 : 0.0,
-                g_iq_upload_t, g_iq_calls);
+                g_iq_quant / (double) g_iq_calls * 1e6, g_iq_rec / (double) g_iq_calls * 1e6,
+                g_iq_copy / (double) g_iq_calls * 1e6, g_iq_calls);
+        fprintf(stderr, "VKEXPS   head=%.1f prep=%.1f pipe=%.1f cache=%.1f\n",
+                g_iq_head / (double) g_iq_calls * 1e6, g_iq_prep / (double) g_iq_calls * 1e6,
+                g_iq_pipe / (double) g_iq_calls * 1e6, g_iq_cache / (double) g_iq_calls * 1e6);
+        fprintf(stderr, "VKEXPS   inits=%ld hits=%ld\n", g_vk_inits, L.hits);
+        fprintf(stderr, "VKEXPS   ready=%.1f getenv=%.1f\n",
+                g_iq_ready / (double) g_iq_calls * 1e6, g_iq_getenv / (double) g_iq_calls * 1e6);
     return rc;
 }
 
 static int wubu_vk_iq_group_inner(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
                                   const int *idx, int n_exps, int n_out, const float *x, float *y) {
+    const double tr0 = vk_now();
     if (!wubu_vk_ready()) return 0;
+    g_iq_ready += vk_now() - tr0;
+    const double tg0 = vk_now();
     if (!getenv("IN2_VK_EXPS")) return 0;
+    g_iq_getenv += vk_now() - tg0;
     const int slot = iq_slot(ty);
     if (slot < 0 || n_exps <= 0 || n_exps > VK_LANE_MAX_EXPS) return 0;
     if (n_in <= 0 || n_in > VK_LANE_MAX_IN || (n_in % 256)) return 0;
     if (n_out <= 0 || n_rows_total <= 0 || n_rows_total > VK_LANE_MAX_ROWS) return 0;
     if ((size_t) n_exps * (size_t) n_out > (size_t) VK_LANE_MAX_ROWS) return 0;
+    const double tp0 = vk_now();
     VkPipeline pipe = pipe_for(slot);
     if (pipe == VK_NULL_HANDLE) return 0;
+    g_iq_pipe += vk_now() - tp0;
 
+    const double tc0 = vk_now();
     entry *e = cache_get(id);
+    g_iq_cache += vk_now() - tc0;
     if (!e) {
         e = cache_upload_iq(id, rows, ty, n_rows_total, n_in);
         if (!e) return 0;
@@ -585,20 +620,38 @@ static int wubu_vk_iq_group_inner(int64_t id, const void *rows, int ty, int n_ro
         L.hits++;
         if (e->ty != ty || e->n_in != n_in || e->n_rows != n_rows_total) return 0;
     }
+    g_iq_head += vk_now() - g_iq_entry;   /* device ready + residency lookup + upload check */
+    const double tqa = vk_now();
     quant_act(x, n_in / 32);   /* blocks of 32; the quantiser handles eight at a time */
+    g_iq_quant += vk_now() - tqa;
+    const double tqa2 = vk_now();
     for (int k = 0; k < n_exps; ++k) L.expo_map[k] = (uint32_t) ((size_t) idx[k] * (size_t) n_out);
 
     struct { uint32_t n_out, nblk, n_exps; } pc = { (uint32_t) n_out, (uint32_t) (n_in / 256), (uint32_t) n_exps };
     const uint32_t per = (uint32_t) ((n_out + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG);
     const uint32_t groups = (uint32_t) n_exps * per;
 
+    g_iq_prep += vk_now() - tqa2;
+    const double trec = vk_now();
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     vkBeginCommandBuffer(L.cb, &bi);
+    {   /* the activation the kernel will read: 32 KB and 2 KB, staged in the same submission as the compute */
+        const VkDeviceSize ab = (VkDeviceSize) (n_in / 32) * 8u * 4u;
+        const VkDeviceSize sb = (VkDeviceSize) (n_in / 32) * 4u;
+        VkBufferCopy ca = { 0, 0, ab }, cs = { 0, 0, sb };
+        vkCmdCopyBuffer(L.cb, L.act, L.dact, 1, &ca);
+        vkCmdCopyBuffer(L.cb, L.acts, L.dacts, 1, &cs);
+        VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(L.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 1, &mb, 0, NULL, 0, NULL);
+    }
     vkCmdBindPipeline(L.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     vkCmdBindDescriptorSets(L.cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.plg, 0, 1, &e->dsg, 0, NULL);
     vkCmdPushConstants(L.cb, L.plg, VK_SHADER_STAGE_COMPUTE_BIT, 0, 12, &pc);
     vkCmdDispatch(L.cb, groups, 1, 1);
     vkEndCommandBuffer(L.cb);
+    g_iq_rec += vk_now() - trec;
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &L.cb;
     double t0 = vk_now();
@@ -611,7 +664,14 @@ static int wubu_vk_iq_group_inner(int64_t id, const void *rows, int ty, int n_ro
         fprintf(stderr, "VKEXPS calls=%ld dispatch=%.1f us/call ty=%d exps=%d n_out=%d uploads=%ld (%.2f s)\n",
                 L.iq_dispatches, L.iq_dispatch_s / (double) L.iq_dispatches * 1e6, ty, n_exps, n_out,
                 L.iq_uploads, L.iq_upload_s);
+    const double tcp = vk_now();
+    {   /* HOST_CACHED memory needs the driver told the GPU stopped writing */
+        VkMappedMemoryRange mr = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
+        mr.memory = L.outm; mr.offset = 0; mr.size = VK_WHOLE_SIZE;
+        vkInvalidateMappedMemoryRanges(L.dev, 1, &mr);
+    }
     memcpy(y, L.out_map, (size_t) n_exps * (size_t) n_out * sizeof(float));
+    g_iq_copy += vk_now() - tcp;
     return 1;
 }
 

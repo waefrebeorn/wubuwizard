@@ -7391,3 +7391,36 @@ call is host-side and would go if the visits were batched.
 At the bench's rate the same bytes are 13.5 ms/token against the CPU's 52 ms, so the lane is winnable; it is not won.
 Two things to do, in this order: cut the 0.2 ms host cost per call (49 calls a token), then the scattered-read rate.
 Recorded as a measured loss, opt-in, exactly as it is.
+
+#### The expert lane wins once the results stop being read out of write-combined memory: 8.21 against 7.41 tok/s
+
+The lane was correct and slow: 67.1 against 59.8 ms a token in the expert phase. Two cost centres, both on the host, and
+neither was the kernel:
+
+**Reading results cost 227 us a call.** `memcpy` out of a HOST_VISIBLE|COHERENT buffer -- write-combined system memory --
+moved 74 KB at 0.3 GB/s and was most of a layer-visit. Allocating it HOST_VISIBLE|HOST_CACHED and calling
+`vkInvalidateMappedMemoryRanges` after the fence took that to **7.3 us**.
+
+**The kernel was reading the activation over PCIe.** The activation lived in host-visible memory and every one of 2304
+workgroups fetched it again. It now gets copied into device-local memory in the same submission (a 32 KB and a 2 KB
+`vkCmdCopyBuffer` plus a transfer-to-compute barrier), which costs ~10 us and removes the remote reads.
+
+Per call, measured in the engine: 0.520 ms -> **0.198 ms**, of which 191 us is submit-to-fence -- 10.9 MB at **55 GB/s**,
+against 40 GB/s for the same kernel on contiguous rows in the bench. The 2304-workgroup visit is simply a good shape.
+
+**256 tokens, interleaved, one process each:**
+
+    mlp_moe   15.173 s -> 13.079 s        (-13.8 %)
+    total     34.6 s   -> 31.2 s          (7.41 -> 8.21 tok/s, +10.8 %)
+
+Same tokens. The rest of the phases move by less than the run-to-run spread (q 3.069/2.939, kv 1.505/1.444,
+attn 1.259/1.225, gate_wo 3.594/3.479), which is the signature of the card only doing the work it was given.
+
+**Two corrections to the entry above.** The 4.29 GB upload takes **4.3 s at 1.07 GB/s**, so any run under a few hundred
+tokens is measuring PCIe and not the lane -- the 96-token runs said "loses by 7 ms a token" when the truth was a one-off
+4.3 s. And a layer visit's slabs are 1.37 MB each inside a 175 MB tensor: locality is worth nothing here (24.0 --
+26.6 GB/s spread, total 8 against total 128 experts), which kills the scattered-read theory this ledger previously
+recorded as the cause.
+
+Next: the upload rate (1.07 GB/s is one third of PCIe), then `dn` -- the down projection is still on the CPU and is now
+98 % of the remaining expert work.
