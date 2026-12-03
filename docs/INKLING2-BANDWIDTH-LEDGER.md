@@ -6000,3 +6000,25 @@ Two things follow. First, the engine's own variance is around 5 % between runs (
 interleaved repeats or it cannot be distinguished from noise -- this project has been burned by exactly that before. Second, the card group needs
 to be made *cheaper per call* before it can win anywhere: at 0.13 ms for 8 experts it still loses to eight CPU threads doing the same experts in
 parallel, which means the comparison is not arithmetic at all but 8-way CPU parallelism against one serialised device lane.
+
+#### Sweep: the card group never wins end-to-end, and the earlier 256-token "win" was mlp_moe-only (2026-12-03)
+
+Prefill throughput with one generated token, default vs `IN2_MOE_GROUP=1`, same prompts:
+
+    tokens   default   card group
+       8      1.65        0.45
+      32      0.53        0.48
+      64      0.28        0.25
+     128      0.14        0.14
+
+The card path is behind at every size, and catastrophically behind at 8 tokens (3.7x), where the per-call join dominates completely. The earlier
+256-token result -- `mlp_moe 5.419 s vs 6.325 s` -- was a **part-level** measurement of the MoE block, which is why it looked like a win: the part
+got faster while the whole did not, the same shape as the earlier `q2b` down result and the reason this file keeps insisting that a part improvement
+is not an end-to-end improvement.
+
+So the honest state of the device lane: every arithmetic claim about it holds (NVFP4 7.6e-08, Q2_0 x Q8_0 3e-4 after the half-activation fix, residency
+without re-upload, 0.13 ms per group join), and it is still the slower choice at every workload measured. The competition is not kernel-vs-kernel:
+it is one serialised device lane against eight CPU threads, and with DDR5 at 50.7 GB/s already 96 % saturated on the CPU side, the only structural
+way for the card to win is to remove the per-layer-visit join entirely -- issue the step's expert work as one submission against VRAM-resident slabs,
+so the ~4.8 GB/token stops crossing the DIMM bus at all. That is a different architecture from tuning what exists, and it is the next thing worth
+building rather than the next thing worth measuring.
