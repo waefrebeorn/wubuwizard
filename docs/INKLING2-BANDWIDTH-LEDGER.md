@@ -7489,3 +7489,28 @@ Kept as opt-in, off by default, so the negative is reproducible rather than folk
 **Where the token actually goes now.** 256 tokens: wall 33.9 s, PHASE8 accounts for 24.7 s, so **36 ms a token is outside
 every phase** -- more than mlp_moe's wall share and twice what the card can ever recover there. That is the next thing to
 measure, not another kernel.
+
+#### Where a token actually goes: moe 60 ms, dense projections 36 ms, tail 24 ms (127 total)
+
+IN2_FWDSPLIT + PHASE8, 64 tokens, one thread pool, nothing on the card:
+
+    FWDSPLIT  moe=69.2 ms/tok  nt=33.5 ms/tok  wall=127 ms  OUTSIDE=24 ms (19 %)
+    FWDWALL   forward=132.7 ms/tok, outside-forward=0.2 ms/tok   <- the harness is not the problem
+    PHASE8    mix/q/kv/attn/gate_wo = 35.7 ms/tok, mlp_moe 59.8 ms/tok
+
+`nt` is `in2_matvec_nt_impl`, and every dense projection in the layer -- wq, wk, wv, wrel, sink, wgate, wo -- goes through
+`in2_matvec_nt()` with n_tok=1 during decode. Its own comment says what it costs: for ty8 (Q8_0, which is the LM head and
+these projections, 0.383 GB) the default path **row-dequantises to f32 and then dots**, so it writes and reads 8192 x 2304 x
+4 B of temporary per call. 0.383 GB of weights at 36 ms a token is **10.6 GB/s**, against 40-55 GB/s on the expert path.
+
+So the ordering of the remaining work is now measured, not guessed:
+
+    60 ms  moe      -- the card covers this at 55 GB/s and wins ~5 ms of it
+    36 ms  dense    -- 10.6 GB/s because of the f32 round trip; a fused Q8_0 dot already exists (in2_dot_q8_0_f32)
+    24 ms  tail     -- head is in `nt` too, so this is embedding, final norm, sampling, KV append
+
+The dense path is the largest thing a kernel can fix: at the expert path's rate those bytes are ~10 ms, a 26 ms a token
+win. `IN2_NT1_MT` (route n_tok==1 through the threaded GEMV) is not the answer -- measured 7.49 against 7.56 tok/s,
+worse, because it pays a thread spawn per call, seven calls a layer. `IN2_Q8DIRECT` is the fused path and its own comment
+records it losing when it was last tried (2.30 against 3.13 tok/s); that measurement predates the expert kernels, so it
+is worth re-running before believing it.
