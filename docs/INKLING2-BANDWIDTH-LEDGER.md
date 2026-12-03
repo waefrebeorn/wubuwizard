@@ -3817,3 +3817,29 @@ perf, are what should have attributed the 63 ms before any kernel was rewritten.
 The switch stays opt-in (`IN2_Q6K_Q8=1`), default keeps the f32 dot and the golden ids. The function and its wrapper remain in the
 tree, because a future attempt at the real fix -- keeping Q6_K pages resident, or prefetching the next tensor's rows while the
 current one dots -- should start from a correct integer kernel rather than from scratch.
+
+#### The long-context test: prefill is unbatched, and that is why 100k is unreachable (2026-12-03)
+
+`IN2_KV_POS` is a cache write offset, not a prefix: every tok/s number in this ledger so far was measured at a **9 to 48 token
+prefix**. PolyStrata's 62 t/s is at **128K**. Those are different measurements and the comparison should never have been made.
+
+So the ladder was built (synthetic ids through argv, `/usr/bin/time`):
+
+    1024-token prompt   62 s    16.5 tok/s
+    4096-token prompt  237 s    17.3 tok/s
+
+Linear at ~58 ms per *prompt* token. Decode is 11 tok/s = ~90 ms. So prefill costs the same order as decode: **the prefill path runs the
+full 24-layer forward once per token with no batching.** 100,000 tokens at this rate is 98 minutes before a single generated token, so
+the 100k decode measurement cannot be taken -- the engine cannot reach position 100k in usable time.
+
+Their number for the same operation is **414 t/s prefill**, 24x ours, and the mechanism is not a faster kernel: it is *many tokens per
+forward pass*. `PolyStrata/docs/DETAILS.md` also describes 8,192-token prefill chunks and streaming the next layer's experts over PCIe
+while the current layer computes -- both of which assume batched tokens.
+
+**This changes the order of work and supersedes the earlier plan**: batched prefill is the only change that unlocks (a) usable
+long-context, (b) the 100k test that decides whether decode scales, and (c) every expert-cache and residency design, since a cache hit
+rate only means anything under real routing traffic from real long prompts. Kernel form (Q6_K integer, 11.01 vs 11.48) and the GPU
+lane (11.21) are noise against it.
+
+Concrete next step: batch the prefill loop -- N prompt tokens per forward, per-layer GEMM instead of GEMV, KV written in one pass --
+and gate it on the golden ids continuing to match at short prefix, then re-run this ladder at 1024/4096/16384 and expect 100-400 t/s.
