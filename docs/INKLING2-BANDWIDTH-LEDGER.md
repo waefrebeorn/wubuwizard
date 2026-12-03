@@ -2556,3 +2556,28 @@ only 8 of 128 experts are read: 5.21 GB x 8/128 = **326 MB**, which at the measu
 Projection, once a token's expert work is one queued dispatch (12 ms) instead of 352 synchronised ops (44 ms): a 116 ms
 token becomes ~85 ms, i.e. **~11.7 tok/s from 8.5**. Dense-on-card is the next 3.28 GB of that, and it is 9% of the
 weights rather than 91%, so the expert dispatch is where the money is.
+
+### The batched expert lane live, and the number that explains the loss (2026-12-02)
+
+IN2_MOE_BATCH (the instrumented lane that already existed for ty16/22) now takes ty19. Confirmed live by IN2_REACH:
+**160 lane=2 submissions** for a 3-token run, and the gate passes 15/15. End to end, 16 tokens, engine default threads:
+
+    cpu              8.53 / 8.47 tok/s
+    IN2_MOE_BATCH=1  7.68 / 7.70 tok/s      (-10%)
+
+Same lane that wins 3.6x in isolation (12.17 ms vs 43.6 ms for a token's expert work). So the loss is not the kernel and not
+the sync -- the expert slabs *change every token*, and the engine crosses them over PCIe each time. Measured on this laptop
+(tools/gpu_h2d_wall.c, 183 MB = 8 experts x 1.04 MB x 22 layers, the exact per-token volume):
+
+    H2D pageable  183 MB  11.681 ms  15.3 GB/s
+    H2D pinned    183 MB   9.591 ms  18.6 GB/s
+
+11.7 ms of pure crossing per token against a 12.17 ms kernel -- the lane spends as much time being fed as computing, and the
+engine's version adds a per-layer malloc plus a copy of every slab into `scr`, so it lands at +12 ms rather than the ~0 ms the
+kernel's margin would allow. Design conclusion, from the same sources that were cited for TALA/MoE offload: either the experts
+are **resident** (5.21 GB alone fits in 8.15 GB, but not with the 3.28 GB of dense weights and the KV) or they stay in **host
+RAM** and the CPU reads them (43.6 ms, no crossing at all). Uploading per token is the third option and the worst of the three.
+
+Also from the profile, unexplained and worth its own look: in2_rows_q8 reports **ty19 379.7 us/call, ty16 438.9, ty17 327.1,
+ty22 505.6** for the 2304x2304 shape, where the same shape measured 124 us in a pinned standalone probe. That is 3-4x of
+headroom sitting in the single-token rows path, on the CPU, in every configuration.

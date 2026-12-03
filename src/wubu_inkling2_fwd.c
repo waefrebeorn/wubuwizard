@@ -5486,7 +5486,10 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
         if (getenv("IN2_MOE_BATCH") && got > 1) {
             const int ty_b = (L->gate_up.info) ? L->gate_up.info->ggml_type : -1;
             in2_gpu_init();
-            if ((ty_b == 16 || ty_b == 22) && in2_gpu_state == 1 && in2_gpu_batch_fn) {
+            /* ty19 (IQ1_S) added: six of the 88 expert tensors and the biggest ones. Its kernel dots floats, so the
+             * activation is handed over unquantised, unlike the q8_K path the ty16/22 kernels want. */
+            const int ty19_b = (ty_b == 19);
+            if ((ty_b == 16 || ty_b == 22 || ty19_b) && in2_gpu_state == 1 && in2_gpu_batch_fn) {
                 const size_t rb_b = (size_t) gguf_raw_size(ty_b, d);
                 const size_t wb_b = rb_b * (size_t) (2 * DFF);
                 const void **srcs = (const void **) calloc((size_t) got, sizeof(void *));
@@ -5503,10 +5506,11 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
                     if (!sp || wbk != wb_b) okall = 0; else srcs[k] = sp;
                 }
                 if (okall) {
-                    void *aq = malloc(((size_t) d / 256) * sizeof(in2_q8k_blk));
-                    const int ab = (d / 256) * (int) sizeof(in2_q8k_blk);
-                    if (aq) {
-                        in2_q8k_quantise(x + (size_t) t * d, d / 256, (in2_q8k_blk *) aq);
+                    void *aq = ty19_b ? NULL : malloc(((size_t) d / 256) * sizeof(in2_q8k_blk));
+                    const int ab = ty19_b ? d * (int) sizeof(float) : (d / 256) * (int) sizeof(in2_q8k_blk);
+                    const void *act_b = ty19_b ? (const void *) (x + (size_t) t * d) : (const void *) aq;
+                    if (aq || ty19_b) {
+                        if (aq) in2_q8k_quantise(x + (size_t) t * d, d / 256, (in2_q8k_blk *) aq);
                         int64_t ids[64];
                         if (got > 64) okall = 0;
                         for (int k = 0; okall && k < got; ++k) {
@@ -5515,8 +5519,11 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
                         }
                         if (okall) {
 in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\n", il);
-                            const int r1 = in2_gpu_moe_batch_res(ty_b, ids, srcs, got, wb_b, aq, ab, gy, d, 2 * DFF);
-                            if (r1 != 0) okall = (in2_gpu_moe_batch(ty_b, srcs, got, wb_b, aq, ab, gy, d, 2 * DFF) == 0);
+                            const int r1 = in2_gpu_moe_batch_res(ty_b, ids, srcs, got, wb_b, act_b, ab, gy, d, 2 * DFF);
+                            if (r1 != 0 && !ty19_b)
+                                okall = (in2_gpu_moe_batch(ty_b, srcs, got, wb_b, act_b, ab, gy, d, 2 * DFF) == 0);
+                            else if (r1 != 0 && getenv("IN2_GPU_TRACE"))
+                                fprintf(stderr, "MOE_BATCH ty19 refused rc=%d il=%d got=%d\n", r1, il, got);
                         }
                     } else okall = 0;
                     free(aq);
