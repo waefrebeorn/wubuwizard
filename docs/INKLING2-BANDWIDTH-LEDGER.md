@@ -3761,3 +3761,38 @@ reason, and which I spent this evening mis-attributing to quantisation loss.
 Next step, one seam: wire `case 42` to `wubu_cuda_resident_q2q8_nt` with a Q8_0 activation built by the same quantiser the CPU uses,
 then re-measure with `tools/logit_cmp`. If the 0.278 nats collapses toward 1e-6 the lane is bit-exact and `IN2_LANE_SUB` becomes a
 number worth reading for the first time.
+
+#### Profile first: 58 % of decode is one Q6_K dot, and the MoE was never the problem (2026-12-02)
+
+A 16-token run under `perf -F 1999` (load-time symbols excluded by running long enough to amortise the mmap):
+
+    in2_dot_q6k_f32       57.93 %
+    wubu_iq_rows          33.77 %
+    gguf_dequantize       11.08 %
+    in2_dot_iq4_xs_f32    10.19 %
+    row_dot_16_1           9.71 %
+
+MoE experts -- the thing this entire session optimised, kernel-golfed and GPU-laned -- do not appear in the top five. `moe Lx`
+measures 1.01 ms/layer x 24 = 24 ms of an 87 ms token; the other **63 ms is Q6_K**.
+
+Q6_K here is 0.248 G elements per token over 26 tensors (`gguf_reader.c:1044`), i.e. **203 MB of weights per token**, and it takes
+~50 ms -> **4 GB/s effective** on a host that sustains 50-70 GB/s. So it is not bandwidth-bound: it is a compute-bound dot running at
+~5 GMAC/s where AVX2 FMA peak is ~48 GMAC/s. `in2_dot_q6k_f32` is already AVX2 (`in2_q6k_dot16`, target avx2,fma) -- the cost is that
+it multiplies **floats**: 6-bit unpack, cvtepi32_ps, fma, four values per 128-bit register.
+
+The integer form exists in this tree and is not called from here: `wubu_iq_c11.c:1612` is `ggml_vec_dot_q6_K_q8_K` (the -32 offset
+through bsums), which reads 8-bit activations and does the multiply as integers. That is the same "right kernel, unreachable" shape as
+`wubu_cuda_resident_q2q8_nt` (no callers) and the Q2_0 dp4a path.
+
+**Why this matters more than anything else measured tonight**: a 3x on 58 % of the token is 87 ms -> ~55 ms, i.e. 11.5 -> 18 tok/s,
+without touching the MoE, the GPU, or residency. Every prior hour of this session aimed at a 24 ms slice and left a 50 ms slice
+unexamined, because nobody profiled.
+
+Comparison that forced this: PolyStrata's dashboard shows **62.4 t/s decode avg on an RTX 4060 8 GB** at IQ3_S with 128K context,
+7.7 GB VRAM and 1,608 experts cached, PCIe Gen3 x4, disk read 0.9 MB/s -- and its own author's numbers say *no drafting* already
+gives 62.1 t/s (the DFlash2 drafter then reaches 95). So 5.4x is available in plain decode, and it is not speculation and not the card.
+
+Order of work now: (1) call the integer Q6_K kernel from the 26 Q6_K sites with q8 activations built once per token (`wubu_iq_rows`
+already builds them -- 33.77 % of profile is it being called more than once per token, which is a second bug worth fixing for free);
+(2) re-profile, expect ~18 tok/s; (3) only then revisit experts/card. Speculative decoding (DFlash2-class drafter) is the next 2x and
+is gate-safe by construction: the verifier keeps the exact-id contract, so it does not need the tolerance the GPU lane needed.
