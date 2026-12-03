@@ -1,3 +1,31 @@
+
+## TALA -- Token-Anchored Latent Attention (arXiv 2611.39694, 29 Nov 2026) -- 2026-12-02
+
+Zheng et al., Shanghai AI Lab + Fudan. Looped Transformers reuse one set of layers but still pay a KV cache that grows
+with recursion depth, because every recursion stores its own K/V. TALA splits the cache: a **base latent** derived from
+each token's *initial* representation, shared across every physical layer and every recursion, plus a **compact stage
+latent** carrying only what the current layer/round adds; each layer decodes base+stage into K/V and sums them before
+attention. Reported at ~450M params, 4 recursions, 20B tokens: **~12x KV compression, 28.4% fewer training FLOPs, NLL
+2.538 -> 2.511, RULER-NIAH 73.81% -> 80.74%**, and it transfers to plain Transformers. Code: github.com/ddshif/TALA
+(Apache-2.0, model+training+eval; **no released checkpoints or logs**, so reproducing means training it yourself).
+
+Assessment for this engine -- two separate verdicts, because the paper does two different things:
+
+1. **As an inference-time trick on an existing checkpoint: not applicable.** The sharing policy is learned during
+   pretraining ("by learning memory-sharing policies during pretraining"). There is no post-hoc projection that gives an
+   Inkling-2-Mini checkpoint TALA's behaviour; grafting one would be a lossy approximation with no error bound, i.e.
+   exactly the kind of thing this ledger refuses to call a win without an oracle.
+2. **The observation that matters here is already in the architecture.** Inkling-2-Mini runs attention only at
+   attention-residual block boundaries -- `n_attn = (cfg->attn_res_block > 0 && il % cfg->attn_res_block == 0)` in
+   src/wubu_inkling2_fullseq.c:88, with `attn_res.block_size 6` from the GGUF -- so 24 physical layers produce **4
+   attention layers' worth of KV**, not 24. That is a 6x structural saving of the same kind TALA buys by learning, and it
+   is why the 300k KV figures (q8 5,116.5 MB, TQ6 3,630 MB) are as small as they are. Any KV-tier work here is therefore
+   amortised 6x less than a naive parameter count suggests: the lever left is bytes per token (q8 -> TQ6 -> TQ4), not
+   cache structure.
+
+For WuBu's own training pipeline (the wubuwizard brain), TALA is a **pretraining-time** design worth stealing: base+stage
+latents, ~12x KV at equal quality, 28.4% fewer FLOPs, and 1.92x training compute efficiency at matched NLL. That is a
+model-architecture decision for a future checkpoint, not a change to this engine.
 # Research intake: what a paper has to change in THIS tree
 
 One entry per link, dated. Each says what the paper claims, what is checkable here, and what was actually measured. An
