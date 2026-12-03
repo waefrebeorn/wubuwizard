@@ -6593,3 +6593,29 @@ numbers are per kernel and do not double count the parallel region.
 Next lever, stated as a hypothesis to test rather than a plan: the IQ row path expands grid codes per call. A one-token row job could instead cache the
 expanded int8 quants for the hot expert slab and reuse them across the tokens that hit the same expert -- which is arithmetic saved, not re-ordered, and is
 the only class of change the measurements leave open.
+
+#### Two results: no throughput scaling across streams, and an open gate failure I have not attributed (2026-12-03)
+
+**1. Concurrency does not scale.** Two decode processes, 8 threads each, run side by side:
+
+    s1 5.66 tok/s    s2 5.48 tok/s    aggregate 11.14
+
+against a single stream at 11.25-11.26 on 16 threads. So one stream already saturates this machine; there is no spare throughput to harvest by running more
+streams, and the aggregate ceiling on this laptop is ~11 tok/s for this model. For 200 tok/s that means the per-token cost itself must fall ~18x -- no
+scheduling, batching or concurrency arrangement can close it, which is consistent with every layout experiment refusing to help.
+
+**2. `make -k -j6 test` is RED: test_own_model step 8, 2 failures.**
+
+    10 passed, 2 failed
+    FAIL: parity set1: max|d|=2.277e-01 mean|d|=3.603e-02 KL=5.51e-04 p1=0.132 argmax eng=220 oracle=220
+    FAIL: parity set2: max|d|=3.143e-01 mean|d|=7.667e-02 KL=1.53e-03 p1=0.449 argmax eng=150644 oracle=150644
+
+That step runs the **shipping default** lane (`OMP_NUM_THREADS=1`, no IN2_NOFAST, no special flags) against project-maya's float64 oracle on both token sets,
+with a 1e-4 threshold. `docs/INKLING2-PARITY.md:5011` records `PASS: oracle parity set1: 5.437e-06 max|d|, argmax all match`, so this is a 40,000x drift
+from the documented state. Argmax matches on both sets, which is why the token lanes still look correct -- this is the class of defect that flips a token on
+a different prompt and then reads as a mystery.
+
+**Not attributed.** Every edit made in this session is behind an environment gate whose default is off (`IN2_GEMM_Q8_TOKENS`, `IN2_MOE_GROUP`, `IN2_LOOKUP`,
+`IN2_SECONDS`, `IN2_GEMM...`), and `quantized_dot_generic.c` was restored to its pre-experiment commit and verified by symbol count. So nothing here should
+reach the default lane -- but "should" is not evidence. The attribution test is a bisect of `in2_logits` over this session's commits, which is the next task,
+and until it runs the failure stays recorded as open rather than assumed stale.
