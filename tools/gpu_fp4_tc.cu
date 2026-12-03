@@ -26,6 +26,9 @@
 
 #define BLK 36      /* NVFP4 block in this file: 4 UE4M3 scales + 32 nibble bytes = 64 values */
 #define NE  64
+#ifndef FP4_SF
+#define FP4_SF 1.0f   /* scale factor applied to both operands; 1.0 is exact against the tree decoder */
+#endif
 #define SFB 16      /* elements per scale */
 
 static const float KV[16] = { 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
@@ -101,7 +104,7 @@ int main(int argc, char **argv)
                 /* The scale byte's top bit is a SIGN, not part of an unsigned exponent: 87 of 288 bytes sampled from this
                  * tensor exceed 0x7F, and a negative scale is the same numbers as a positive scale on flipped codes
                  * (value = -d*KV[c] = d*KV[c^8]). Applied here so the codes carry the sign and the scale stays positive. */
-                const int sneg = (blk[s] & 0x80) != 0;   /* MEASURED: 11/128 rows exact with the sign, 0/128 without -> the top bit carries information */
+                const int sneg = 0;   /* the TREE decoder (dot_row_nvfp4_fast) reads scales unsigned; measured against it directly, so no sign */
                 if (sneg) for (int j = 0; j < 16; ++j) codes[j] ^= 8;
                 const int base = (b * NE) + s * SFB;          /* element index within the row */
                 for (int i = 0; i < 16; i += 2) {
@@ -114,7 +117,7 @@ int main(int argc, char **argv)
                 /* MEASURED: Blackwell's E2M1 table is this file's ladder {0,1,2,3,4,6,8,12} exactly -- not the {0,.5,1,1.5,2,3,4,6} given
                  * in the published E2M1 description. With a correct encoder the no-doubling result is exact, and an earlier x2
                  * here was compensating an encoder that stored every scale at half its value. */
-                As[(size_t) m * SFK + b * 4 + s] = (unsigned char) ue4m3_enc(ue4m3(blk[s] & 0x7F));
+                As[(size_t) m * SFK + b * 4 + s] = (unsigned char) ue4m3_enc((float) FP4_SF * ue4m3(blk[s]));
             }
         }
     }
@@ -146,7 +149,7 @@ int main(int argc, char **argv)
             for (int i = 0; i < 16; i += 2)
                 Bq[(size_t) n * (size_t) (K / 2) + (size_t) (sk * SFB + i) / 2] =
                     (unsigned char) ((codes[i] & 0x0F) | ((codes[i + 1] & 0x0F) << 4));
-            Bs[(size_t) n * SFK + sk] = (unsigned char) ue4m3_enc(sd);   /* no ladder correction: the tables agree */
+            Bs[(size_t) n * SFK + sk] = (unsigned char) ue4m3_enc((float) FP4_SF * sd);
         }
     }
     unsigned char *Bsw = (unsigned char *) calloc((size_t) N * SFK, 1);
@@ -193,6 +196,70 @@ int main(int argc, char **argv)
         for (int m = 0; m < M; ++m)
             for (int sk = 0; sk < SFK; ++sk) Asw[sfoff(m, sk, K)] = As[(size_t) m * SFK + sk];
         printf("synth: A codes=6 (KV=8), scales=0x30|(m%%8)\n");
+    }
+
+    { FILE *fx = fopen("/tmp/xq.bin", "wb"); if (fx) { fwrite(xq, sizeof(float), (size_t) K, fx); fclose(fx); } }
+
+    /* ---- "tables" mode: MEASURE the hardware's own decoders instead of deriving them ----
+     * Row r carries exactly one non-zero element (element 0, code 7) and a scale byte of r for sub-block 0, everything else
+     * zero. With x = [1, 0, 0, ...] the GEMM output for row r is exactly hw_e2m1(7) * hw_ue4m3(r), which reads the card's
+     * tables straight out. A second sweep fixes the scale at 0x38 and varies the code, giving hw_e2m1(c) the same way. */
+    const int tables = (argc > 5 && strcmp(argv[5], "tables") == 0);
+    if (tables) {
+        if (M < 256) { fprintf(stderr, "tables mode needs M >= 256 (128 scale bytes + 16 codes)\n"); return 2; }
+        memset(Aq, 0, (size_t) M * (size_t) (K / 2));
+        memset(As, 0, (size_t) M * SFK);
+        for (int m = 0; m < 128; ++m) {                      /* rows 0..127: scale byte = m, code 7 at element 0 */
+            Aq[(size_t) m * (size_t) (K / 2)] = 0x07;        /* byte 0: low nibble = element 0 */
+            As[(size_t) m * SFK] = (unsigned char) m;
+        }
+        for (int m = 128; m < 144; ++m) {                    /* rows 128..143: scale 0x38, code = m-128 */
+            Aq[(size_t) m * (size_t) (K / 2)] = (unsigned char) ((m - 128) & 0x0F);
+            As[(size_t) m * SFK] = 0x38;
+        }
+        memset(Asw, 0, (size_t) M * SFK);
+        for (int m = 0; m < 144; ++m)
+            for (int sk = 0; sk < SFK; ++sk) Asw[sfoff(m, sk, K)] = As[(size_t) m * SFK + sk];
+        /* x: element 0 = 1.0 (code 1), everything else 0, scale 0x38 so hw factor is 1 */
+        memset(Bq, 0, (size_t) N * (size_t) (K / 2));
+        memset(Bs, 0, (size_t) N * SFK);
+        for (int n = 0; n < N; ++n) {
+            Bq[(size_t) n * (size_t) (K / 2)] = 0x01;
+            for (int sk = 0; sk < SFK; ++sk) Bs[(size_t) n * SFK + sk] = 0x38;
+        }
+        memset(Bsw, 0, (size_t) N * SFK);
+        for (int n = 0; n < N; ++n)
+            for (int sk = 0; sk < SFK; ++sk) Bsw[sfoff(n, sk, K)] = Bs[(size_t) n * SFK + sk];
+    }
+
+    /* ---- "skmap" mode: one non-zero element per row, placed at a different 16-value sub-block for each row, x all ones.
+     * Every row must then produce the SAME value. Any row that does not is a sub-block (sfk) mapping error -- the dimension
+     * the earlier tests never exercised, because they all put their data in sub-block 0. */
+    /* "uniformB": keep the real weights but give the activation operand ONE scale for the whole row, so a wrong B-side scale
+     * swizzle cannot show up (all sub-blocks carry the same value either way). If parity improves here, the defect is in the
+     * B swizzle, not in A. */
+    const int uniformB = (argc > 5 && strcmp(argv[5], "uniformB") == 0);
+    const int skmap = (argc > 5 && strcmp(argv[5], "skmap") == 0);
+    if (skmap) {
+        memset(Aq, 0, (size_t) M * (size_t) (K / 2));
+        memset(As, 0, (size_t) M * SFK);
+        for (int m = 0; m < SFK && m < M; ++m) {
+            const int e = m * SFB;                        /* element 16*m */
+            Aq[(size_t) m * (size_t) (K / 2) + (size_t) e / 2] = 0x07;
+            As[(size_t) m * SFK + m] = 0x38;
+        }
+        memset(Asw, 0, (size_t) M * SFK);
+        for (int m = 0; m < M; ++m)
+            for (int sk = 0; sk < SFK; ++sk) Asw[sfoff(m, sk, K)] = As[(size_t) m * SFK + sk];
+        memset(Bq, 0, (size_t) N * (size_t) (K / 2));
+        memset(Bs, 0, (size_t) N * SFK);
+        for (int n = 0; n < N; ++n) {
+            for (int e = 0; e < K; e += 2) Bq[(size_t) n * (size_t) (K / 2) + (size_t) e / 2] = 0x11;  /* code 1 both */
+            for (int sk = 0; sk < SFK; ++sk) Bs[(size_t) n * SFK + sk] = 0x38;
+        }
+        memset(Bsw, 0, (size_t) N * SFK);
+        for (int n = 0; n < N; ++n)
+            for (int sk = 0; sk < SFK; ++sk) Bsw[sfoff(n, sk, K)] = Bs[(size_t) n * SFK + sk];
     }
 
     /* ---- device ---- */
@@ -270,6 +337,27 @@ int main(int argc, char **argv)
     printf("  %.1f G weights/s per activation column\n", weights * N / (ms / 1e3) / 1e9 / N);
     printf("  comparisons: scalar kernel 55 G w/s | IQ1_S 122 | queued layer 123\n");
 
+    if (skmap) {
+        __half *Cm = (__half *) malloc((size_t) M * N * sizeof(__half));
+        CK(cudaMemcpy(Cm, dC, (size_t) M * N * sizeof(__half), cudaMemcpyDeviceToHost));
+        int bad = 0; double ref = __half2float(Cm[0]);
+        for (int m = 0; m < SFK; ++m) {
+            const double v = __half2float(Cm[(size_t) m]);
+            if (fabs(v - ref) > 1e-3 * (fabs(ref) + 1e-6)) { if (++bad <= 12) printf("  sk=%d -> %.6f (want %.6f)\n", m, v, ref); }
+        }
+        printf("skmap: %d/%d sub-blocks produce the expected value (ref %.6f)\n", SFK - bad, SFK, ref);
+        return 0;
+    }
+
+    if (tables) {
+        __half *Ct = (__half *) malloc((size_t) M * N * sizeof(__half));
+        CK(cudaMemcpy(Ct, dC, (size_t) M * N * sizeof(__half), cudaMemcpyDeviceToHost));
+        printf("TABLE\n");
+        for (int m = 0; m < 144; ++m) printf("T %d %.9g\n", m, __half2float(Ct[(size_t) m]));
+        printf("ENDTABLE\n");
+        return 0;
+    }
+
     if (synth) {
         __half *Cs = (__half *) malloc((size_t) M * N * sizeof(__half));
         CK(cudaMemcpy(Cs, dC, (size_t) M * N * sizeof(__half), cudaMemcpyDeviceToHost));
@@ -287,6 +375,8 @@ int main(int argc, char **argv)
     /* ---- parity on column 0: reference decodes OUR file bytes and OUR quantised activations ---- */
     __half *C = (__half *) malloc((size_t) M * N * sizeof(__half));
     CK(cudaMemcpy(C, dC, (size_t) M * N * sizeof(__half), cudaMemcpyDeviceToHost));
+    { FILE *fy = fopen("/tmp/gpu_y.bin", "wb");   /* column-major C: element (m,0) is at index m */
+      if (fy) { for (int m0 = 0; m0 < M; ++m0) { float v = __half2float(C[(size_t) m0]); fwrite(&v, sizeof v, 1, fy); } fclose(fy); } }
     double mx_rel = 0, mx_abs = 0;
     int bad = 0;
     for (int m = 0; m < M; ++m) {
@@ -346,6 +436,36 @@ int main(int argc, char **argv)
             npass += ok;
         }
         printf("rows 0..127 exact: %d/128   (. = match, # = off)\n%s\n", npass, map);
+        /* Error distribution over ALL rows. A single max|d| is dominated by the largest output in the tensor and says nothing
+         * about whether the kernel is right; buckets against each row's own magnitude do. */
+        int b1 = 0, b2 = 0, b3 = 0, b4 = 0, b5 = 0;
+        double sum_abs = 0, sum_ref = 0;
+        for (int m3 = 0; m3 < M; ++m3) {
+            const unsigned char *row = W + (size_t) m3 * row_bytes;
+            double acc = 0;
+            for (int b2_ = 0; b2_ < nb; ++b2_) {
+                const unsigned char *blk = row + (size_t) b2_ * BLK;
+                for (int s2 = 0; s2 < 4; ++s2) {
+                    const double d = ue4m3(blk[s2] & 0x7F);
+                    const int sg = (blk[s2] & 0x80) ? -1 : 1;
+                    const unsigned char *sub = blk + 4 + s2 * 8;
+                    double part = 0;
+                    for (int j = 0; j < 8; ++j) {
+                        part += sg * KV[sub[j] & 0x0F] * (double) xq[b2_ * NE + s2 * SFB + j];
+                        part += sg * KV[(sub[j] >> 4) & 0x0F] * (double) xq[b2_ * NE + s2 * SFB + 8 + j];
+                    }
+                    acc += d * part;
+                }
+            }
+            const double g = __half2float(C[(size_t) m3]);
+            const double re = fabs(acc) > 1e-9 ? fabs(g - acc) / fabs(acc) : (fabs(g - acc) < 1e-9 ? 0.0 : 1e9);
+            sum_abs += fabs(g - acc); sum_ref += fabs(acc);
+            if (re < 1e-3) ++b1; else if (re < 1e-2) ++b2; else if (re < 5e-2) ++b3;
+            else if (re < 2e-1) ++b4; else ++b5;
+        }
+        printf("error buckets: <1e-3 %d | <1e-2 %d | <5e-2 %d | <2e-1 %d | worse %d   (of %d)\n",
+               b1, b2, b3, b4, b5, M);
+        printf("sum|got-ref|/sum|ref| = %.3e\n", sum_ref > 0 ? sum_abs / sum_ref : 0.0);
     }
     /* Ratio probe: the model's ladder is {0,1,2,3,4,6,8,12} = 2 x the E2M1 ladder {0,.5,1,1.5,2,3,4,6}, so if the packing
      * is right the ratio should be a CONSTANT (2, or 4 if both operands carry it) rather than noise. */

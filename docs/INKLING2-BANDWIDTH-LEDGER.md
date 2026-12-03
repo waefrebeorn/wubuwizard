@@ -3119,3 +3119,24 @@ be re-derived: cuBLASLt's E2M1 table is this file's ladder `{0,1,2,3,4,6,8,12}` 
 load-bearing (ignoring it drops exact rows to zero). What is still open is how those scale bytes map to the 16-value
 sub-blocks -- most likely the file's scale semantics are not one ue4m3 per 16 values but something the CPU path also reads
 loosely, and the CPU path is the one place to compare against next (`dot_row_nvfp4_fast`, 1.74 G w/s).
+
+#### The card's NVFP4 tables, MEASURED not derived (2026-12-02)
+
+`tools/gpu_fp4_tc.cu` gained four self-test modes that read the hardware's decoders instead of trusting documentation:
+
+- **`tables`** — one non-zero element per row, scale byte = row index, x = [1,0,...]. Reads out `hw_ue4m3` directly:
+  **hw = 0.5 x this tree's `ue4m3_to_f32`, uniformly** (min = median = max = 0.500000 across 126 scale bytes).
+- **`tables`** with scale 0x38 and code = row: `hw_e2m1` = `{0,1,2,3,4,6,8,12}`, i.e. **exactly this tree's
+  `kvalues_fp4`**, not the `{0,.5,1,1.5,2,3,4,6}` the published E2M1 description shows. The file's ladder is the card's.
+- **`skmap`** — one element per row at a different 16-value sub-block, x all ones: **72/72 sub-blocks produce the identity
+  value**, so the `sfoff()` sub-block term is right.
+- **scale sweep** against the tree's own `dot_row_nvfp4_fast` (compiled into `tools/fp4_cpu_ref.c`): factor 1.0 gives
+  **101/2304 rows exact, 0.207 aggregate**; 0.5 gives 0/2304 at 0.75; 2.0 gives 0/2304 at 2.24; 4.0 gives inf. So 1.0 is the
+  correct scale handling and the remaining 20 % is **not** a global factor.
+
+Honest state: 374 G weights/s per activation column (6.8x the scalar NVFP4 kernel) with **numerically unproven output**
+(101/2304 rows exact against the tree decoder). Structure is verified — scale table, E2M1 table, sub-block mapping, row
+mapping, C indexing and the encoder (111 -> 6 round-trip failures, all in the saturated 0x78..0x7e range) — so what is left is
+an interaction that only appears with many non-zero elements at once, which none of the isolated tests reproduce. It stays a
+probe until the engine gate can rule on it; the residency loader is the higher-value next step because its kernels are already
+parity-clean and its win is measured.
