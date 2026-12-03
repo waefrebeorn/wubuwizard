@@ -4212,3 +4212,16 @@ Session conclusion, measured end to end: **the CPU engine is done.** Delivered t
 +7 % from the ty19 lane with golden ids intact, three gated microbenchmarks, a live per-type rate counter, and six ledger corrections each
 retiring a confident claim of mine. The road to 62 tok/s runs through VRAM residency and a smaller working set, not through another CPU
 kernel.
+
+#### Dead switches found by asking them to speak: IN2_WJ, IN2_ROWMIN, IN2_NO_ROWPOOL (2026-12-03)
+
+`IN2_WJ=1` on a decode run prints **nothing**. The worker-job diagnostic lives behind `in2_rows_parallel`, and ty8/ty12/ty13/ty14 never
+enter it -- they reach `wubu_iq_rows` by another route (which is why the first attempt at a per-type MAC counter, placed in that wrapper,
+read zero). Therefore `IN2_ROWMIN` and `IN2_NO_ROWPOOL`, which only gate that wrapper, are **dead switches for every type that matters in
+decode**, and any past A/B run with them was measuring nothing. This is the tenth dead-switch incident and the same lesson: a knob that
+cannot reach the code it claims to measure must be gated by a counter that proves it fired.
+
+Open question, and the last CPU-side one worth asking: **end-to-end bytes per token against 73 ms**. Per-type MACs are now counted
+(`in2_ty_macs`), and bytes/val is known per type (Q8_0 1.0625, Q6_K 0.820, IQ1_S ~0.196), so sum over types = real DRAM traffic per
+token. If that lands well under 53 GB/s x 73 ms = 3.9 GB, the token is not bandwidth-bound end to end and the remainder is dispatch and
+synchronisation between phases -- which would be the only CPU lever still standing. One print line, no new kernel: `PHASE_BYTES`.
