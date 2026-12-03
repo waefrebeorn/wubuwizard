@@ -2552,7 +2552,37 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
      * floor. A fused IQ1_S row dot already existed (gguf_reader.c:889) and was never reached. This lives in the impl,
      * not only in the nt dispatcher, because decode calls with nb = 1 and in2_matvec_quant_nt falls through here for
      * `nt <= 1` -- measured PARITY OK and 1.162 ms once routed. */
-    if (t && t->info && t->info->ggml_type == 19 && n_out > 0 && n_in > 0
+        /* IQ4_XS (type 23) -- THE LM HEAD, on the card with residency. wubu_cuda_resident_iq4xs_matvec (bound to g_q_fn[3]
+     * by in2_qsym) keys its VRAM slot on the ident it is given and uploads raw IQ4_XS bytes only on a miss, which is the
+     * contract every other lane in this engine gets wrong by re-uploading per call. The ident carries the chunk offset so
+     * each 8192-row slice keeps its own slot and the offset cannot be silently dropped by a cache hit.
+     * 240 MB a token at ~24 GB/s on the CPU is 10 ms of an 82 ms token (IN2_SKIP_HEAD), and the CPU-side fused dot was
+     * measured to change nothing, so the only remaining lever is the card. */
+    if (t && t->info && t->info->ggml_type == 23 && n_out > 0 && n_in > 0 && (n_in % 256) == 0
+        && getenv("IN2_NO_IQ4_GPU") == NULL && getenv("IN2_NO_GPU") == NULL && getenv("IN2_GPU_Q")) {
+        const int64_t rb23g = gguf_raw_size(23, n_in);
+        if (rb23g > 0 && in2_qsym(23) && g_q_fn[3]) {
+            wubu_in2_tensor_t sh23 = *t;
+            const int64_t bo23 = (elem_off == 0) ? 0 : gguf_raw_size(23, elem_off);
+            if (bo23 >= 0) {
+                sh23.file_offset = t->file_offset + bo23;
+                const unsigned char *m23 = wubu_inkling2_map_ptr(ctx, &sh23);
+                if (m23) {
+                    typedef int (*iq4xs_gpu_sig)(long long, const void *, unsigned long long, const float *,
+                                                 int, float *, int);
+                    const int g23 = ((iq4xs_gpu_sig) g_q_fn[3])(
+                        (long long) sh23.file_offset, (const void *) m23,
+                        (unsigned long long) rb23g * (unsigned long long) n_out,
+                        x, (int) n_in, y, (int) n_out);
+                    if (getenv("IN2_IQ4_DBG")) { static int _n23 = 0; if (_n23++ < 6)
+                        fprintf(stderr, "IQ4GPU rc=%d n_out=%d n_in=%d off=%lld wb=%lld\n", g23, n_out, n_in,
+                                (long long) sh23.file_offset, (long long) (rb23g * n_out)); }
+                    if (g23 == 0) return WUBU_INKLING2_OK;
+                }
+            }
+        }
+    }
+if (t && t->info && t->info->ggml_type == 19 && n_out > 0 && n_in > 0
         && getenv("IN2_NO_IQ1S_FUSED") == NULL) {
         const int64_t rb19 = gguf_raw_size(19, n_in);
         if (rb19 > 0) {

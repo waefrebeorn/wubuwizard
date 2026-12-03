@@ -675,7 +675,9 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
             memset(&ot, 0, sizeof ot);
             ot.info = oinfo;
             ot.file_offset = (int64_t)ctx->data_blob_offset + (int64_t)oinfo->data_offset;
-            const int CH = 8192;
+            /* 8192 rows a call is 24 dispatches for a 201024-row head, and the card path carries a stream sync per call,
+             * so the chunk size is pure overhead there; 32768 gives 7 calls and the buffers are 131 KB. */
+            const int CH = getenv("IN2_HEAD_CH") ? atoi(getenv("IN2_HEAD_CH")) : 8192;
             /* THE HEAD ON THE CARD, WHOLE, and note where this sits: the fast head block above is gated on
              * IN2_FAST/IN2_HEAD_KERNEL, and IN2_FAST measured 2.60 tok/s against 8.13, so in the default lane THIS is
              * the head -- 25 chunked row-block matvecs across threads, 2.44 ms each, 58.6 ms a token. The card does

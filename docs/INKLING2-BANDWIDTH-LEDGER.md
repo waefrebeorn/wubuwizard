@@ -8214,3 +8214,36 @@ So the head's 10 ms stands, unattacked, and the honest next step is not another 
 136 B IQ4_XS blocks in the dense lane (where ty8 already lives), or the CUDA `g_q_fn[3]` IQ4_XS kernel with the same
 residency contract. Both are kernel work, not wiring, and neither is worth starting without the 10 ms number in hand -- which
 IN2_SKIP_HEAD now provides in one run.
+
+#### The head now genuinely runs on the card -- bit-identical, and no faster, because both engines do ~22 GB/s on IQ4_XS
+
+The Vulkan lane could never take the head (32 B packing against 136 B blocks). The CUDA lane can: in2_qsym(23) binds
+wubu_cuda_resident_iq4xs_matvec to g_q_fn[3], and it keeps a VRAM slot keyed on the ident it is handed, uploading raw
+IQ4_XS bytes only on a miss. The head's chunk offset is folded into the ident, so a cache hit cannot silently drop it. The
+branch is in in2_matvec_quant and IN2_IQ4_DBG proves it executes:
+
+    IQ4GPU rc=0 n_out=8192 n_in=2304 off=11979968 wb=10027008      (24 of these a token, 201 MB total)
+
+Result, warm, alternating, 96 tokens:
+
+    head on card            8.59 / 8.54 tok/s
+    head on CPU (opt-out)   8.51 / 8.46
+    head skipped            9.25 / 9.20
+
+So the card wins ~1 %, inside the noise, and the head still costs ~9 ms. It is NOT per-call overhead: raising the chunk from
+8192 to 32768 rows (24 dispatches -> 7) changes nothing (8.57 / 8.51), and it actively hurts the CPU head (8.19 / 8.10), so
+the knob stays at 8192 by default.
+
+The number that explains all of it: 201 MB in ~9 ms is **22 GB/s on the card**, against 24 GB/s on eight CPU threads. The
+IQ4_XS gemv is slow on BOTH engines -- iq4_gemv_kernel runs one block per output row, so each block reads 9 KB and does
+almost no work with it, and the CPU's table-driven dot is the same shape of problem. The head is not blocked on residency,
+dispatch count, call site, thread balance or arithmetic precision; it is blocked on a kernel that streams 4-bit weights at a
+fifth of what this card does on Q8_0 (124.6 GB/s measured on the dense lane).
+
+Six head paths have now been measured this session and they span 7.88 to 9.25 tok/s with everything but the skip inside
+1.5 %. Every one of them was a call-site or residency argument. The next attempt has to be a kernel: multi-row blocks per
+warp so the 9 KB fetch is amortised over several rows, which is exactly what makes the Q8_0 dense kernel fast.
+
+One genuine win to keep: the card head is BIT-IDENTICAL to the CPU head on the token sequence (`IDS ... 155893` either
+way), so the IQ4_XS kernel's arithmetic is exact against in2_dot_iq4_xs_f32 -- the first card path in this engine that
+reproduces the CPU exactly rather than being the more faithful side of a disagreement.
