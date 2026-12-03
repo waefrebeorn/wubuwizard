@@ -4293,3 +4293,28 @@ build path was broken for anyone who did not already know to pass it.
 Consequence for the plan: the GPU is not "another option" or a risky bet. On prefill it is 122x, and the only remaining work is
 mechanical -- dequantise a projection once per batch into VRAM, call `wubu_cuda_matmul`, keep `nt == 1` on the CPU. Decode stays on the
 CPU for now because at M=1 the card is PCIe-bound, not GEMM-bound.
+
+#### Prefill design settled by measurement: host dequant amortises over the batch (2026-12-03)
+
+`tools/q6k_bench` now times the third piece the pipeline needs -- the host dequantiser:
+
+    dequant Q6_K -> f32   0.739 ms per 2304x2304 tensor (7.18 Gval/s, 21 MB f32 written)
+    H2D 21 MB pageable    1.39 ms
+    cuBLAS GEMM M=1024    1.63 ms
+    ------------------------------------
+    pipeline              3.76 ms per projection
+    CPU at 1024 tokens    1213 ms  (1.185 ms x 1024, measured f32 dot)
+
+**322x per projection**, and the reason is structural rather than clever: dequant + H2D (2.13 ms) is paid **once** and amortised across all
+N tokens, while the CPU pays its dot cost N times. The break-even is small -- even at N=32 the card wins -- so the threshold can be low and
+the risk is limited to short prompts.
+
+Across the 96 dense projections of one 1024-token batch: 361 ms against the 8.14 s attention phase (**22x**), of which only 130 ms is
+PCIe. First optimisation after it works: dequant on the device, which halves the traffic (read 1.06 GB quantised, write f32 in VRAM)
+instead of shipping 2 GB of f32 over the bus.
+
+So the plan for prefill, in dependency order, with no open design questions left:
+1. `IN2_GPU_GEMM=<n>` -- for `nt >= n`, dequantise each projection once into a reusable f32 VRAM buffer, `wubu_cuda_matmul`, D2H the result.
+2. Gate it so it cannot silently measure the CPU: print achieved GMAC/s per call and abort the run if it is below 300 GMAC/s.
+3. Parity first on one projection (CPU dot vs GEMM, `tools/logit_cmp` tolerance), then the full 15-token oracle, then the 1024-token timing.
+4. Only then consider TF32, and only with the parity number in hand -- it is a numerics change.

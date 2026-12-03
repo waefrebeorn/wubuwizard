@@ -23,6 +23,7 @@ extern float in2_dot_q6k_f32(const uint8_t *row, const float *x, int n_in);
 extern float wubu_iq_dot_q6_K_q8K(const unsigned char *row, int nb, const void *y);
 extern float wubu_iq_dot_q8_0_q8(const unsigned char *row, int nb, const void *y);
 extern float in2_dot_q8_0_f32(const uint8_t *row, const float *x, int n_in);
+extern void gguf_dequantize(const uint8_t *data, int ggml_type, int64_t n_elems, float *output);
 extern void  quantize_row_q8_K(const float *x, block_q8_K *y, int64_t k);
 
 static double now(void)
@@ -90,6 +91,20 @@ int main(int argc, char **argv)
         printf("  iq_dot_q8_0_q8     %8.3f ms/call  %6.2f GMAC/s\n", t8i * 1e3, macs / t8i / 1e9);
         printf("  integer/f32        %8.3fx\n", t8i / t8f);
         free(W8); free(y8);
+    }
+    /* ---- host dequant throughput: decides host-dequant+GEMM vs a fused on-device kernel ---- */
+    {
+        float *dst = (float *) malloc(sizeof(float) * (size_t) rows * (size_t) K);
+        double d0 = now();
+        for (int it = 0; it < 5; ++it)
+            for (int o = 0; o < rows; ++o)
+                gguf_dequantize(W + (size_t) o * rb, 14, nb, dst + (size_t) o * K);
+        const double tq = (now() - d0) / 5.0;
+        printf("  dequant Q6_K -> f32: %7.3f ms/call  %.2f Gval/s  (%.0f MB f32 written)\n",
+               tq * 1e3, macs / tq / 1e9, (double) rows * K * 4 / 1e6);
+        printf("  H2D of that %.0f MB at 15.3 GB/s (pageable): %.2f ms  -> pipeline vs CPU dot %.3f ms\n",
+               (double) rows * K * 4 / 1e6, (double) rows * K * 4 / 15.3e9 * 1e3, tf * 1e3);
+        free(dst);
     }
     (void) out;
     return 0;
