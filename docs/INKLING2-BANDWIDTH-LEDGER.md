@@ -3995,3 +3995,35 @@ not one hot pathology.
 Lesson, and it cost nothing but a commit because the numbers were checked: **run the arithmetic before writing the conclusion, not after**.
 A plausible-sounding figure in the prose of a ledger is worse than no figure, because the next session will act on it. Every number in
 this file before this correction should be treated the same way -- derived, or marked as quoted from a tool.
+
+#### CORRECTION 2: the perf profile was load-dominated -- Q6_K is 7.6 % of decode, and the hottest kernel is 7.4x faster in isolation (2026-12-03)
+
+Two measurements taken minutes apart, both real, that together overturn the earlier "58 % Q6_K" claim.
+
+**(a) In isolation, the integer Q6_K dot is 7.4x faster.** `tools/q6k_bench` (2304 rows x 2304, 20 iters, same blocks, timing the
+dot only):
+
+    in2_dot_q6k_f32      1.039 ms/call    5.11 GMAC/s
+    iq_dot_q6_K_q8K      0.140 ms/call   37.86 GMAC/s     (0.135x)
+
+So the kernel I wrote and then booked as a 4 % loss is, in fact, 7.4x faster than the one it replaces. The engine A/B that called it
+lost because of the engine, not the kernel: at that time it was measured end-to-end where its call site covers 7.6 % of the token.
+
+**(b) decode's honest split, from the engine's own counters (16 tokens, sum 1.172 s = 73 ms/token):**
+
+    mlp_moe 0.504 (43 %)   gate_wo 0.232 (20 %)   q 0.230 (20 %)   kv 0.102 (9 %)   attn 0.058 (5 %)   Q6_K 0.089 (7.6 %)
+    PHASE_TYPE  ty8=0.295/3282   ty13=0.153   ty14=0.089
+
+**Q6_K is 7.6 %.** The perf `-F 1999` run that reported 57.93 % attributed page-fault stalls to whichever function first touched the
+pages, in a run that spent ~93 % of its wall time loading a 21 GB model. The profile was of the loader, wearing the decoder's clothes.
+
+**What this means for the plan**: decode is MoE (43 %) plus attention projections (39 %) -- 82 % between them -- and prefill is the same
+two blocks (57 % / 34 %). Both are the *same* operation at different shapes: a quantised matmul against 1 or N tokens. The work is
+therefore unchanged and finally correctly aimed: run those two on the card with the `acc[nt]` pattern, keep GEMV for nt=1.
+
+**Two process lessons, both paid for tonight:**
+1. Never profile a run whose wall time is dominated by model loading. Compare `PHASE` sums to total wall time first -- 1.172 s of
+   counters against a ~20 s process should have been an alarm, not a datum.
+2. A kernel benchmark and an engine A/B answer different questions. The bench says the kernel is 7.4x better; the engine says its call
+   site is 7.6 % of the token; both are true and neither alone predicts the other. When they disagree, the instrument is measuring the
+   wrong thing -- do not "fix" the kernel.
