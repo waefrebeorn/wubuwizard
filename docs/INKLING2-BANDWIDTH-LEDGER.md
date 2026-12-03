@@ -8121,3 +8121,32 @@ guess, and this round produced two wrong guesses in a row from exactly that clas
 
 IN2_HEAD_GPU stays as an opt-in (it is not a regression, it is simply not a win) and IN2_HEADDIR stays as the probe that
 shows where the head is issued from.
+
+#### The head is 10 ms a token and no existing path beats it -- measured by removing it
+
+IN2_SKIP_HEAD runs the whole forward and skips the head (logits zero, tokens meaningless, timing the point). Warm, 96
+tokens, two rounds:
+
+    full           8.35 / 8.45 tok/s
+    IN2_SKIP_HEAD  9.17 / 9.15
+
+1/8.40 - 1/9.16 = **10.0 ms a token**, which is the entire 9 ms "tail" plus change. So the head is 12 % of the wall and the
+OUTSIDE block is now fully attributed: **head 10 ms + in-layer work outside moe/nt 15 ms** (FWDSPLIT: prologue 0.000,
+layers 0.074, tail 0.009, moe 41.05, nt 17.75).
+
+It also corrects me twice over. I first called the head 26 ms of wall from a thread-time sum (wrong), then corrected it to
+"~3.3 ms because eight threads" (also wrong -- the head is not perfectly balanced and does not divide by eight). The only
+number that survived is the one produced by removing the work and measuring the difference, which is the technique this
+ledger should have reached for an hour earlier.
+
+Every existing alternative head measures neutral, warm, two rounds:
+
+    base                 8.46 / 8.50
+    IN2_HEAD_KERNEL=1    8.43 / 8.36    the chunked Q8_0 kernel head, gated off by default
+    IN2_HEAD_GPU=1       8.44 / 8.27    type 23 through the card from inside the region
+    both                 8.49 / 8.36
+
+So the head's 240 MB a token moves at ~24 GB/s aggregate and none of the three paths on offer improves it. The dense lane
+reads the same kinds of bytes at 70-125 GB/s, so the gap is the head's dot, not the memory: IQ4_XS has a fused
+f32-activation kernel in the dense lane and the head is not reaching it. That is the next thing to check, and it is worth
+~6.6 ms a token if the head reaches dense-lane speed.

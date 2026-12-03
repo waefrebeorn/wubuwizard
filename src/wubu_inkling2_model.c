@@ -490,6 +490,10 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
      * keeps it a multiple of 64, so every chunk is legal for the kernels. Falls back to the float path unchanged
      * when the kernels are unavailable, so the old numbers stay reproducible with IN2_NOFAST=1. */
     int head_done = 0;
+    /* IN2_SKIP_HEAD: run the whole forward and skip the head entirely (logits stay zero, tokens are meaningless, the
+     * TIMING is the point). Only way to price the head in wall seconds without a thread-time sum, which is what the
+     * phase counters are and what twice led me to the wrong answer. */
+    if (getenv("IN2_SKIP_HEAD")) head_done = 1;
     /* IN2_HEAD_KERNEL turns on the chunked Q8_0 head on its own. IN2_FAST gates it together with every other kernel
      * call site, and that combination measures 2.60 tok/s against 8.13 -- so the head's win was never available
      * without the rest of the tree's slower kernel lane coming with it. The head is ~489 MB of Q8_0 read every token
