@@ -3597,3 +3597,23 @@ kernel would need to win: independent accumulators (4+, not 1) so 72 groups over
 would have to beat 58 GB/s-equivalent, not 1.0 GMAC/s. Worth one more attempt, but the prior is now "probably a wash", and the
 honest next target is the 21 MB F32 write itself -- keep weights quantised end to end and never materialise F32 at all, which is
 what the card's lane already does.
+
+#### Four accumulators: 9 %, and the diagnosis was wrong too (2026-12-02)
+
+    single thread  0.964 ms  (was 0.954 -- no change at all)
+    8 threads      0.449 ms  (was 0.495, -9 %)
+    engine f32     0.361 ms  -- still wins by 1.24x
+
+The accumulator chain was not the limiter: breaking it into four moved single-thread by **zero**, which is the cleanest possible
+refutation of the latency hypothesis. What is left is the per-group work itself -- 4 grid loads, index shifts and masks, sign,
+two madds, two converts, two FMAs for 32 elements -- and at 5.8 GMAC/s single-thread it is the shift/mask/index arithmetic, not
+the vector math, that costs.
+
+Verdict on this thread: **the IQ1_S dot is not where the 3-5x lives.** The engine's F32-materialising SGEMM path is already
+bandwidth-optimal at 58 GB/s for a 5.3 M-MAC matvec, and two different rewrites of it lost. The only path that beats it without
+arguing about 9 % is the card's lane (0.048 ms for the same shape, measured earlier), and the reason it loses end to end is the
+per-expert round trip, not the kernel.
+
+That is a full, honest circle back to where this session started -- with numbers now instead of assertions: CPU MoE 48 ms/token,
+the card 13 ms/token, residency negative because the CPU is the thing being replaced and the round trips eat the difference.
+`tools/iq1s_bench.c` stays in the tree as a gated benchmark so the next attempt starts from 0.449 ms, not from zero.

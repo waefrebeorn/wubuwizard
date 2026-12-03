@@ -57,7 +57,7 @@ static float iq1s_dot_avx2(const uint8_t *row, const block_q8_K *y, int nb)
     const uint64_t *grid = gguf_get_iq1s_grid();
     const __m256i ones8 = _mm256_set1_epi8(1);
     const __m256i ones16 = _mm256_set1_epi16(1);
-    __m256 facc = _mm256_setzero_ps();
+    __m256 facc[4] = { _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps(), _mm256_setzero_ps() };
     float total = 0.0f;
 
     for (int b = 0; b < nb; ++b) {
@@ -85,11 +85,13 @@ static float iq1s_dot_avx2(const uint8_t *row, const block_q8_K *y, int nb)
             const __m256i sum = _mm256_madd_epi16(_mm256_maddubs_epi16(ones8, q), ones16);
 
             /* Scale in VECTOR registers: a scalar hsum per group was 72 extracts a row and cost 5x the arithmetic. */
-            facc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dot), _mm256_set1_ps(dl), facc);
-            facc = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sum), _mm256_set1_ps(dl * delta), facc);
+            /* Four independent accumulators: one chained facc made the kernel latency-bound (1->8 threads recovered
+             * only 1.9x). The scale still applies per group, but the FMA chains no longer wait on each other. */
+            facc[ib & 3] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(dot), _mm256_set1_ps(dl), facc[ib & 3]);
+            facc[ib & 3] = _mm256_fmadd_ps(_mm256_cvtepi32_ps(sum), _mm256_set1_ps(dl * delta), facc[ib & 3]);
         }
-        total += y[b].d * hsum_ps(facc);
-        facc = _mm256_setzero_ps();
+        total += y[b].d * (hsum_ps(facc[0]) + hsum_ps(facc[1]) + hsum_ps(facc[2]) + hsum_ps(facc[3]));
+        facc[0] = facc[1] = facc[2] = facc[3] = _mm256_setzero_ps();
     }
     return total;
 }
