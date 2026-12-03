@@ -7814,3 +7814,22 @@ If the roles are independent -- and nothing so far suggests they are not, since 
 output -- then the refactor is stacking them into one call at n_tok=n_roles and unstacking the outputs, not a new kernel.
 The probe stays: it is the acceptance test for that refactor, and it is the first thing to re-run the moment anyone doubts
 the 2.56x.
+
+#### Correction to the entry above: role independence is NOT established, and the 20 ms is not yet bankable
+
+I wrote that "nothing so far suggests" the layer's role passes are independent. That was too strong. Reading the loop:
+`in2_mix(blocks, n_attn, n_tok * d, ...)` combines n_blocks residual STREAMS with learned weights, and the mlp role is gated
+through `loop_down[3]/loop_forget[3]/loop_gain[3]` against `msgs + (t*4 + 3)*d` -- so the streams are mixed together inside
+the layer, not carried independently. Where a stream's output feeds the next stream's input, three passes cannot be stacked
+into one n_tok=3 call no matter what the kernel costs.
+
+So the honest state of this lever:
+ - PROVEN: one n_tok=3 pass is 2.56x cheaper than three n_tok=1 passes on the real kernel, bit-identical (IN2_NTBENCH).
+ - PROVEN: the dense path fetches each weight 2.99x a token (2079 MB against 696 MB, from the tensor table).
+ - NOT ESTABLISHED: whether any of those three fetches are of three INDEPENDENT activations at the same moment. If they are
+   two independent plus one dependent, the win is 2x or 1.5x on part of the path; if the streams are a strict recurrence,
+   the win is zero and this whole line of attack is closed.
+
+Next measurement, and it is cheap: log the three activations' provenance on one layer -- whether slot k's input is computed
+before slot k+1's projection is issued, or whether all three are ready and merely issued in sequence. The second case is the
+one that pays, and it is visible in the call order alone, without a refactor.
