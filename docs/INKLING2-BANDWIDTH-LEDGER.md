@@ -5127,3 +5127,32 @@ bug is real and now has a precise target.
 Also unjudged, and overlapping: the 38 % slowness. `iq2_gemv_kernel` is one warp per output row with a `__shfl_down_sync` reduction, called
 once per expert with a host sync each time -- the per-call overhead measured earlier at ~530 us is in that path. Slowness is a separate claim
 from accuracy and gets its own measurement.
+
+#### CARD MoE PROVEN CORRECT ON REAL WEIGHTS: rel 1.78e-07, and the flag nothing set is now the default (2026-12-03)
+
+The 2 % was exactly the comparator, as suspected, and the fix already existed under a flag no code path set. With `IN2_MOE_GROUP_QUANT=1`
+the group path rounds x through q8_K once per layer (shared by the 8 experts) and hands the card the same activation the host path uses:
+
+    GRPPARITY max|d| = 1.562e-02   rel = 1.776e-07   (refmax 8.8e+04)
+    GRPPARITY max|d| = 1.221e-02   rel = 1.404e-07
+
+That is f32 rounding, not a defect. **This is the first time the card expert path has been numerically proven on real weights** -- every
+earlier MoE card claim in this file was either unreachable (the weak-extern dead switch) or compared against a differently-quantised reference.
+
+Changes:
+* `IN2_MOE_GROUP_QUANT` is now the default (`IN2_MOE_GROUP_NOQUANT` opts out). A switch whose off position produces a different answer must
+  not be the default one.
+* Side benefit, measured: the same flag also made the path faster, because quantising once per layer is cheaper than what the kernel did with
+  raw f32 input.
+
+Timing now, 64-token prefill, same ids on both sides:
+
+    CPU lane 3      mlp_moe 1.624 s   sum 2.832 s
+    card group      mlp_moe 1.894 s   sum 3.404 s     -> 17 % slower (was 38 %)
+
+So the card expert path is **correct and 17 % slower**, down from correct-and-unjudged-and-38 %-slower. The remaining cost is per-call
+overhead, not arithmetic: `iq2_gemv_kernel` is one warp per output row with a shuffle reduction, launched once per expert with a **host sync
+each call**, and the earlier profile put ~530 us/call in staging. The fix is a single launch per layer over all 8 experts with one sync
+`wubu_cuda_resident_iq2_group_q8k` and `_fused` already exist as that shape and are the next thing to measure with the same parity gate.
+
+Nothing here is claimed as a speedup yet. The claim that is now safe: **the card computes the experts correctly.**

@@ -725,7 +725,10 @@ static int in2_moe_gpu_group(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *idx
      * oracle was built from). Round x through q8_K ONCE per layer -- shared by all eight experts -- and hand the card that.
      * 2304 elements a layer is nothing next to 8 expert matrices. */
     float *xq = NULL;
-    if (getenv("IN2_MOE_GROUP_QUANT")) {
+    /* PROVEN DEFAULT: with QUANT off the card answers a different question (f32 activation vs the host path's q8_K) and diverges
+     * by ~2 %, which reads as a card defect. With it on, GRPPARITY is 1.8e-07 (f32 rounding only). So the group path quantises unless
+     * explicitly told not to -- a switch that produces the wrong answer must not be the default. */
+    if (!getenv("IN2_MOE_GROUP_NOQUANT")) {   /* MOE_GROUP_QUANT_DEFAULT */
         const int nbk = d / 256;
         if (nbk > 0 && (d % 256) == 0) {
             block_q8_K *qb = (block_q8_K *) malloc(sizeof(block_q8_K) * (size_t) nbk);
