@@ -7715,3 +7715,23 @@ are already resident and the activations are independent, so this is three vkCmd
 fence: ~3.4 ms a token of fixed cost), and raise occupancy at this shape if it can be done without touching the decode
 (38 -> 55 GB/s would be 6.4 ms a token). Neither is the 40 % I went looking for; the honest total on the table is ~10 ms of
 a 79 ms token.
+
+#### I deleted vkEndCommandBuffer and committed it: the lane was submitting an un-ended command buffer
+
+The probe that proved a visit is device-bound inserted three lines and my removal skipped three lines -- starting one line
+early, so it took `vkEndCommandBuffer(L.cb);` with them. Every visit then submitted a command buffer that was never ended,
+and the driver segfaulted inside libnvidia-eglcore after about 110 calls. Restored; the lane runs 3/3 and the gate is exact.
+
+What let it through is the process, not the typing: the token gate (`./inkling_gen 6`) never touches the lane, so a build
+whose Vulkan path is broken passes it silently, and the commit went in on the strength of the CPU gate because that is the
+gate I ran. The rules that follow, so this cannot repeat:
+ - a change to `src/wubu_vk_lane.c` or a shader is verified by running WITH the lane on (`IN2_VK_EXPS=1`) before it is
+   committed, not just by the token gate;
+ - a removal guided by a line count is re-read at the site afterwards; three-insert/three-skip is off by one whenever the
+   skip starts on the first inserted line rather than the last;
+ - a crash in libnvidia-eglcore is treated as OUR malformed submission first. The ICD has a real headless reputation, and
+   that is exactly why it is a bad first hypothesis: it cost four builds of bisecting before the diff showed the missing
+   call, on a one-line change I had already convinced myself was inert.
+
+The 224 us "wait win" from the 16-rows-per-workgroup trial in that same window is void -- it was measured on the broken
+build -- so occupancy is still untested and the 360 us baseline stands.
