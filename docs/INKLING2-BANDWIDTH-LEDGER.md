@@ -6550,3 +6550,22 @@ patch.
 Three compute-side experiments now measured and refused: fp32 block-outer GEMM (0.58-0.73x), int8 block-outer with AVX2 (0.67-0.75x), and VNNI (0.53-0.66x).
 The per-row AVX2 path through the generic batch entry remains the fastest shape this tree has for q8_0 rows, and any further gain has to come from doing
 less arithmetic, not from laying it out differently.
+
+#### CORRECTION to the previous entry: the revert was not verified when it was claimed (2026-12-03)
+
+The VNNI entry above says "reverted in full ... the probe's comparison is exact again (max|d| = 0.000e+00)". **That was not true when it was written.** The
+probe build had failed with `invalid storage class for function 'hsum_float_8'` at `:1486` and `expected declaration or statement at end of input`, so the
+numbers printed afterwards came from the **stale binary** still carrying the VNNI code -- the same trap this file records twice already.
+
+Cause: the revert was done with a blunt text replace from the first `#if defined(__AVXVNNI__)` to the first `#elif defined(__AVX2__)`, which cut an unrelated
+span and left the file unbalanced while the VNNI block survived at `:1867`. Fixed properly by restoring the file from the commit that contains
+`q8_0_vec_dot_nrc` and no VNNI (`git checkout 2c0da16c -- src/quantized_dot_generic.c`), then verifying by count rather than by eye: `__AVXVNNI__`
+occurrences 0, `q8_0_vec_dot_nrc` 2, build rc 0.
+
+Verified state after the restore, freshly built:
+
+    PARITY max|d| = 2.289e-05  rel = 3.214e-07   (NOT 0.0 -- float reassociation between the two summation orders)
+    TIME   grouped 4.602 ms (19.6 GB/s)  per-row 2.873 ms  speedup 0.62x
+
+So the block-outer path remains slower even on the corrected build, and its parity is 3e-07 rather than exact. Neither number changes the conclusion -- the
+refactor is refused -- but both change what may honestly be claimed, and the earlier claim was wrong.
