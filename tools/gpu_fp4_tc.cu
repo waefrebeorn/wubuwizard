@@ -1,0 +1,276 @@
+/* NVFP4 tensor cores on Blackwell, fed with this model's own ty40 weights.
+ *
+ * The scalar kernel does 55 G weights/s. Blackwell FP4 tensor cores are specified at 3-5x FP16, and ty40 is ALREADY NVFP4
+ * with per-16 UE4M3 block scales -- so the file's own bytes are the operand, and the only work is repacking them into the
+ * layout cuBLASLt requires plus swizzling the scales.
+ *
+ * The contract, from cfregly/ai-performance-engineering code/ch09/optimized_cublaslt_gemm_fp4.cu (validated cuBLASLt 13.4 on
+ * sm_103) and NVIDIA's cuBLAS 13.1 docs:
+ *   - TN only: TRANSB=N, TRANSA=T, K-major operands, FP16 out. N/N returns CUBLAS_STATUS_NOT_SUPPORTED.
+ *   - scales in the VEC16_UE4M3 SF swizzle (512-byte tiles of 128 rows x 4 SF-K).
+ *   - both operands are E2M1, so the ACTIVATIONS are 4-bit quantised too. That is the accuracy question, and it is why this
+ *     probe reports parity against a reference that applies the same quantisation.
+ *
+ * Build: /usr/local/cuda-13.5/bin/nvcc -arch=sm_120 -O3 tools/gpu_fp4_tc.cu -o tools/gpu_fp4_tc \\
+ *            -L/usr/local/cuda-13.5/lib64 -lcublasLt -lcudart -Xlinker -rpath -Xlinker /usr/local/cuda-13.5/lib64
+ * Run:   ./tools/gpu_fp4_tc <gguf> <abs_offset> <rows> <K>
+ */
+#include <cuda_runtime.h>
+#include <cublasLt.h>
+#include <cuda_fp4.h>
+#include <cuda_fp16.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+
+#define BLK 36      /* NVFP4 block in this file: 4 UE4M3 scales + 32 nibble bytes = 64 values */
+#define NE  64
+#define SFB 16      /* elements per scale */
+
+static const float KV[16] = { 0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12 };
+
+static float ue4m3(unsigned x)
+{
+    if (x == 0 || x == 0x7F) return 0.0f;
+    const int ex = (x >> 3) & 0xF, man = x & 7;
+    if (ex == 0) return (float) man / 512.0f * 0.5f;
+    const float base = 1.0f + (float) man / 8.0f;
+    const int e = ex - 7;
+    return (e >= 0 ? base * (float) (1u << e) : base / (float) (1u << -e)) * 0.5f;
+}
+
+/* UE4M3 encode, nearest: exponent then mantissa. Only used for the activation operand, where the scale is chosen as
+ * max|x|/6 so the largest value lands on the top rung of the E2M1 ladder. */
+static unsigned ue4m3_enc(float v)
+{
+    if (v <= 0.0f) return 0;
+    int e = 0;
+    float base = v;
+    while (base >= 2.0f) { base /= 2.0f; ++e; }
+    while (base < 1.0f) { base *= 2.0f; --e; }
+    const int ex = e + 7;
+    if (ex <= 0) return (unsigned) lrintf(v / (0.5f / 512.0f));
+    if (ex >= 15) return 0x7E;
+    const int man = (int) lrintf((base - 1.0f) * 8.0f);
+    return (unsigned) ((ex << 3) | (man > 7 ? 7 : man));
+}
+
+/* VEC16_UE4M3 swizzle: 512-byte tile of 128 rows x 4 SF-K. Requires rows%128==0 and (K/16)%4==0. */
+static size_t sfoff(int r, int sk, int K)
+{
+    const int RK = (K / SFB) / 4;
+    return (size_t) (r / 128) * 512 * RK + (size_t) (sk / 4) * 512 + (size_t) (r % 32) * 16 +
+           (size_t) ((r % 128) / 32) * 4 + (size_t) (sk % 4);
+}
+
+#define CK(x) do { cudaError_t e_ = (x); if (e_ != cudaSuccess) { \
+    fprintf(stderr, "CUDA %s:%d %s\n", __FILE__, __LINE__, cudaGetErrorString(e_)); exit(4);} } while (0)
+#define LT(x) do { cublasStatus_t s_ = (x); if (s_ != CUBLAS_STATUS_SUCCESS) { \
+    fprintf(stderr, "cuBLASLt %s:%d status=%d\n", __FILE__, __LINE__, (int) s_); exit(5);} } while (0)
+
+int main(int argc, char **argv)
+{
+    if (argc < 5) { fprintf(stderr, "usage: %s <gguf> <offset> <rows> <K>\n", argv[0]); return 2; }
+    const long long off = atoll(argv[2]);
+    const int M = atoi(argv[3]), K = atoi(argv[4]);
+    const int N = 128;                      /* cuBLASLt NVFP4 wants N%128==0; 128 activations = one batched forward */
+    if (M % 128 || K % 64 || (K / SFB) % 4) { fprintf(stderr, "shape must be M%%128, K%%64, (K/16)%%4\n"); return 2; }
+
+    const int nb = K / NE, SFK = K / SFB;
+    const size_t row_bytes = (size_t) nb * BLK;
+
+    FILE *f = fopen(argv[1], "rb");
+    if (!f) { perror(argv[1]); return 2; }
+    fseek(f, (long) off, SEEK_SET);
+    unsigned char *W = (unsigned char *) malloc(row_bytes * (size_t) M);
+    if (fread(W, 1, row_bytes * (size_t) M, f) != row_bytes * (size_t) M) { fprintf(stderr, "short read\n"); return 2; }
+    fclose(f);
+
+    /* ---- repack A: this file's NVFP4 -> K-major E2M1 pairs, scales into the SF swizzle ---- */
+    unsigned char *Aq = (unsigned char *) calloc((size_t) M * (size_t) (K / 2), 1);
+    unsigned char *As = (unsigned char *) calloc((size_t) M * (size_t) SFK, 1);
+    for (int m = 0; m < M; ++m) {
+        const unsigned char *row = W + (size_t) m * row_bytes;
+        for (int b = 0; b < nb; ++b) {
+            const unsigned char *blk = row + (size_t) b * BLK;
+            for (int s = 0; s < 4; ++s) {
+                const unsigned char *sub = blk + 4 + s * 8;
+                unsigned char codes[16];
+                for (int j = 0; j < 8; ++j) { codes[j] = sub[j] & 0x0F; codes[j + 8] = (sub[j] >> 4) & 0x0F; }
+                const int base = (b * NE) + s * SFB;          /* element index within the row */
+                for (int i = 0; i < 16; i += 2) {
+                    unsigned char *p = &Aq[(size_t) m * (size_t) (K / 2) + (size_t) (base + i) / 2];
+                    *p = (unsigned char) ((codes[i] & 0x0F) | ((codes[i + 1] & 0x0F) << 4));
+                }
+                /* The hardware decodes a code as the E2M1 ladder {0,.5,1,1.5,2,3,4,6}, which is exactly HALF this file's
+                 * ladder {0,1,2,3,4,6,8,12}. Doubling the block scale restores the file's value exactly (an exponent +1 in a
+                 * UE4M3 byte is lossless), so the operands cuBLASLt sees are the numbers the checkpoint means. */
+                As[(size_t) m * SFK + b * 4 + s] = (unsigned char) ue4m3_enc(2.0f * ue4m3(blk[s]));
+            }
+        }
+    }
+    unsigned char *Asw = (unsigned char *) calloc((size_t) M * SFK, 1);
+    for (int m = 0; m < M; ++m)
+        for (int sk = 0; sk < SFK; ++sk) Asw[sfoff(m, sk, K)] = As[(size_t) m * SFK + sk];
+
+    /* ---- activations: 128 columns, all the same x, quantised to E2M1 with a per-16 UE4M3 scale ---- */
+    float *x = (float *) malloc((size_t) K * sizeof(float));
+    for (int i = 0; i < K; ++i) x[i] = sinf(0.013f * (float) i) * 0.35f;
+    unsigned char *Bq = (unsigned char *) calloc((size_t) N * (size_t) (K / 2), 1);
+    unsigned char *Bs = (unsigned char *) calloc((size_t) N * (size_t) SFK, 1);
+    float *xq = (float *) calloc((size_t) K, sizeof(float));         /* the dequantised activations, for the reference */
+    for (int n = 0; n < N; ++n) {
+        for (int sk = 0; sk < SFK; ++sk) {
+            float mx = 1e-9f;
+            for (int j = 0; j < SFB; ++j) { const float a = fabsf(x[sk * SFB + j]); if (a > mx) mx = a; }
+            const float d = mx / 6.0f;                     /* top rung of the E2M1 ladder */
+            const unsigned se = ue4m3_enc(d);
+            const float sd = ue4m3(se);
+            unsigned char codes[16];
+            for (int j = 0; j < SFB; ++j) {
+                const float v = x[sk * SFB + j] / (sd > 0 ? sd : 1.0f);
+                int best = 0; float bd = 1e30f;
+                for (int c = 0; c < 16; ++c) { const float dd = fabsf(KV[c] - v); if (dd < bd) { bd = dd; best = c; } }
+                codes[j] = (unsigned char) best;
+                if (n == 0) xq[sk * SFB + j] = KV[best] * sd;
+            }
+            for (int i = 0; i < 16; i += 2)
+                Bq[(size_t) n * (size_t) (K / 2) + (size_t) (sk * SFB + i) / 2] =
+                    (unsigned char) ((codes[i] & 0x0F) | ((codes[i + 1] & 0x0F) << 4));
+            Bs[(size_t) n * SFK + sk] = (unsigned char) ue4m3_enc(2.0f * sd);   /* same ladder correction */
+        }
+    }
+    unsigned char *Bsw = (unsigned char *) calloc((size_t) N * SFK, 1);
+    for (int n = 0; n < N; ++n)
+        for (int sk = 0; sk < SFK; ++sk) Bsw[sfoff(n, sk, K)] = Bs[(size_t) n * SFK + sk];
+
+    /* ---- device ---- */
+    unsigned char *dA, *dB, *dAs, *dBs;
+    __half *dC;
+    CK(cudaMalloc(&dA, (size_t) M * (size_t) (K / 2)));
+    CK(cudaMalloc(&dB, (size_t) N * (size_t) (K / 2)));
+    CK(cudaMalloc(&dAs, (size_t) M * SFK));
+    CK(cudaMalloc(&dBs, (size_t) N * SFK));
+    CK(cudaMalloc(&dC, (size_t) M * N * sizeof(__half)));
+    CK(cudaMemcpy(dA, Aq, (size_t) M * (size_t) (K / 2), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dB, Bq, (size_t) N * (size_t) (K / 2), cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dAs, Asw, (size_t) M * SFK, cudaMemcpyHostToDevice));
+    CK(cudaMemcpy(dBs, Bsw, (size_t) N * SFK, cudaMemcpyHostToDevice));
+    CK(cudaMemset(dC, 0, (size_t) M * N * sizeof(__half)));
+
+    cublasLtHandle_t lt;
+    LT(cublasLtCreate(&lt));
+    cudaStream_t st;
+    CK(cudaStreamCreateWithFlags(&st, cudaStreamNonBlocking));
+
+    cublasLtMatmulDesc_t desc;
+    LT(cublasLtMatmulDescCreate(&desc, CUBLAS_COMPUTE_32F, CUDA_R_32F));
+    cublasOperation_t ta = CUBLAS_OP_T, tb = CUBLAS_OP_N;
+    LT(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSA, &ta, sizeof ta));
+    LT(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_TRANSB, &tb, sizeof tb));
+    cublasLtMatmulMatrixScale_t sm = CUBLASLT_MATMUL_MATRIX_SCALE_VEC16_UE4M3;
+    LT(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_MODE, &sm, sizeof sm));
+    LT(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_MODE, &sm, sizeof sm));
+    void *pas = dAs, *pbs = dBs;
+    LT(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_A_SCALE_POINTER, &pas, sizeof pas));
+    LT(cublasLtMatmulDescSetAttribute(desc, CUBLASLT_MATMUL_DESC_B_SCALE_POINTER, &pbs, sizeof pbs));
+
+    cublasLtMatrixLayout_t la, lb, lc;
+    LT(cublasLtMatrixLayoutCreate(&la, CUDA_R_4F_E2M1, K, M, K));
+    LT(cublasLtMatrixLayoutCreate(&lb, CUDA_R_4F_E2M1, K, N, K));
+    LT(cublasLtMatrixLayoutCreate(&lc, CUDA_R_16F, M, N, M));
+
+    float alpha = 1.0f, beta = 0.0f;
+    size_t ws = 32ull << 20;
+    void *dws = NULL;
+    CK(cudaMalloc(&dws, ws));
+    cublasLtMatmulPreference_t pref;
+    LT(cublasLtMatmulPreferenceCreate(&pref));
+    LT(cublasLtMatmulPreferenceSetAttribute(pref, CUBLASLT_MATMUL_PREF_MAX_WORKSPACE_BYTES, &ws, sizeof ws));
+
+    cublasLtMatmulHeuristicResult_t hr[8] = {};
+    int got = 0;
+    cublasStatus_t hs = cublasLtMatmulAlgoGetHeuristic(lt, desc, la, lb, lc, lc, pref, 8, hr, &got);
+    printf("heuristic status=%d algorithms=%d\n", (int) hs, got);
+    if (hs != CUBLAS_STATUS_SUCCESS || got == 0) {
+        printf("RESULT: cuBLASLt offered no NVFP4 algorithm for this shape on this driver\n");
+        return 3;
+    }
+
+    CK(cudaDeviceSynchronize());
+    const int reps = 50;
+    cudaEvent_t e0, e1;
+    CK(cudaEventCreate(&e0));
+    CK(cudaEventCreate(&e1));
+    LT(cublasLtMatmul(lt, desc, &alpha, dA, la, dB, lb, &beta, dC, lc, dC, lc, &hr[0].algo, dws, ws, st));
+    CK(cudaStreamSynchronize(st));
+    CK(cudaEventRecord(e0, st));
+    for (int i = 0; i < reps; ++i)
+        LT(cublasLtMatmul(lt, desc, &alpha, dA, la, dB, lb, &beta, dC, lc, dC, lc, &hr[0].algo, dws, ws, st));
+    CK(cudaEventRecord(e1, st));
+    CK(cudaStreamSynchronize(st));
+    float ms = 0;
+    CK(cudaEventElapsedTime(&ms, e0, e1));
+    ms /= reps;
+
+    const double weights = (double) M * K;
+    printf("tensor-core GEMM  M=%d N=%d K=%d  %.3f ms/call\n", M, N, K, ms);
+    printf("  %.1f G weights/s at N=128 (batch of 128 activations)\n", weights * N / (ms / 1e3) / 1e9);
+    printf("  %.1f G weights/s per activation column\n", weights * N / (ms / 1e3) / 1e9 / N);
+    printf("  comparisons: scalar kernel 55 G w/s | IQ1_S 122 | queued layer 123\n");
+
+    /* ---- parity on column 0: reference decodes OUR file bytes and OUR quantised activations ---- */
+    __half *C = (__half *) malloc((size_t) M * N * sizeof(__half));
+    CK(cudaMemcpy(C, dC, (size_t) M * N * sizeof(__half), cudaMemcpyDeviceToHost));
+    double mx_rel = 0, mx_abs = 0;
+    int bad = 0;
+    for (int m = 0; m < M; ++m) {
+        const unsigned char *row = W + (size_t) m * row_bytes;
+        double acc = 0;
+        for (int b = 0; b < nb; ++b) {
+            const unsigned char *blk = row + (size_t) b * BLK;
+            for (int s = 0; s < 4; ++s) {
+                const double d = ue4m3(blk[s]);
+                const unsigned char *sub = blk + 4 + s * 8;
+                double part = 0;
+                for (int j = 0; j < 8; ++j) {
+                    part += KV[sub[j] & 0x0F] * (double) xq[b * NE + s * SFB + j];
+                    part += KV[(sub[j] >> 4) & 0x0F] * (double) xq[b * NE + s * SFB + 8 + j];
+                }
+                acc += d * part;
+            }
+        }
+        /* C is COLUMN-major with ldc=M, so element (m,0) is at index 0*M + m = m. Reading m*N (row-major) is what made row 0
+         * match and every other row look like garbage: only m=0 is the same address in both layouts. */
+        const double got_v = __half2float(C[(size_t) m]);
+        const double absd = fabs(got_v - acc);
+        const double reld = fabs(acc) > 1e-9 ? absd / fabs(acc) : absd;
+        if (absd > mx_abs) mx_abs = absd;
+        if (reld > mx_rel) mx_rel = reld;
+        if (!isfinite(got_v)) ++bad;
+    }
+    printf("parity col0 vs reference: rel=%.3e max|d|=%.6f non-finite=%d -> %s\n", mx_rel, mx_abs, bad,
+           (mx_rel < 5e-3 && bad == 0) ? "PARITY OK" : "PARITY FAIL");
+    /* Ratio probe: the model's ladder is {0,1,2,3,4,6,8,12} = 2 x the E2M1 ladder {0,.5,1,1.5,2,3,4,6}, so if the packing
+     * is right the ratio should be a CONSTANT (2, or 4 if both operands carry it) rather than noise. */
+    for (int m = 0; m < 4; ++m) {
+        const unsigned char *row = W + (size_t) m * row_bytes;
+        double acc = 0;
+        for (int b = 0; b < nb; ++b) {
+            const unsigned char *blk = row + (size_t) b * BLK;
+            for (int s = 0; s < 4; ++s) {
+                const double d = ue4m3(blk[s]); const unsigned char *sub = blk + 4 + s * 8;
+                double part = 0;
+                for (int j = 0; j < 8; ++j) {
+                    part += KV[sub[j] & 0x0F] * (double) xq[b * NE + s * SFB + j];
+                    part += KV[(sub[j] >> 4) & 0x0F] * (double) xq[b * NE + s * SFB + 8 + j];
+                }
+                acc += d * part;
+            }
+        }
+        const double g = __half2float(C[(size_t) m]);
+        printf("  row %d: got=%.4f ref=%.4f ratio=%.4f\n", m, g, acc, (fabs(acc) > 1e-9 ? g / acc : 0.0));
+    }
+    return 0;
+}

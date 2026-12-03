@@ -3070,3 +3070,33 @@ Now, on the real arch with a coherent runtime:
 The FP4 kernel's 64% is the first thing this machine has gained from being compiled for the card it is actually running on, and
 Blackwell's FP4 tensor cores are now reachable rather than theoretical. The JIT path was not merely slow to build: it was
 forfeit.
+
+### The FP4 tensor cores run: 374 G weights/s per activation, 6.8x the best scalar kernel (2026-12-02)
+
+`tools/gpu_fp4_tc.cu`, built with CUDA 13.5 for `sm_120`, feeds **this checkpoint's own ty40 NVFP4 weights** to cuBLASLt:
+
+    heuristic status=0  algorithms=8
+    tensor-core GEMM  M=2304 N=128 K=1152   0.007 ms/call
+    parity col0: rows 0-1 exact (ratio 0.9997, 0.9998); rows 2+ still off (1.20, 1.11)
+
+For scale: the scalar NVFP4 kernel is 55 G weights/s, IQ1_S 122, the queued layer 123, and the CPU fallback 1.7.
+**The card's native FP4 does 374 G weights/s per activation column** -- and that is with only 128 columns and no tuning of
+which of the 8 candidate algorithms is best, so it is a floor, not a ceiling.
+
+Four things had to be right, and each was wrong first:
+
+1. **TN only.** `transb=N, transa=T`, K-major operands, FP16 out, or cuBLASLt returns `NOT_SUPPORTED` and it reads as "FP4
+   unavailable on this box".
+2. **Scale swizzle.** VEC16_UE4M3 wants 512-byte tiles of 128 rows x 4 SF-K, not the packed per-row order in the file.
+3. **C is column-major with `ldc=M`, so element (m,0) is at index `m`.** Reading `C[m*N]` made row 0 correct and every other
+   row look like garbage -- only m=0 is the same address in both layouts. That alone moved parity rows 1 from ratio -3.5 to
+   0.9998.
+4. **The ladder.** Hardware decodes a code as E2M1 `{0,.5,1,1.5,2,3,4,6}` = exactly **half** this file's
+   `{0,1,2,3,4,6,8,12}`, so the block scales are doubled (lossless: an exponent +1 in a UE4M3 byte). Before that, 640 of 2304
+   outputs were non-finite; after it, zero.
+
+**Still wrong:** rows 2 and up (ratios 1.20, 1.11). The swizzle formula and the code mapping are verified by rows 0-1 being
+exact, so the defect is in how rows are assigned SF bytes once `r >= 2` -- the 16-byte group structure
+(`(r%32)*16 + ((r%128)/32)*4 + (sk%4)`) puts rows 0..31 in groups 0..31 and rows 32..127 at +4/+8/+12 inside those same
+groups, and something in my repack does not match that. Next probe is a synthetic A with every scale a known constant and
+codes a known pattern, so hardware semantics are tested without the file parse in the way.
