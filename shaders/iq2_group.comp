@@ -150,16 +150,20 @@ float grp(uvec2 aux, float d, uint gidx) {
     return float(s) * db * as_[gidx];
 }
 
-float one_block(uint wb, uint b) {
+float one_block_g(uint wb, uint b, uint gb) {
     const uint p4b = wb * 4u;
     const uvec4 q0 = p4[p4b + 0u], q1 = p4[p4b + 1u], q2 = p4[p4b + 2u], q3 = p4[p4b + 3u];
     const float d = wd[wb];
-    const uint g = b * 8u;
+    const uint g = gb + b * 8u;
     return grp(q0.xy, d, g + 0u) + grp(q0.zw, d, g + 1u)
          + grp(q1.xy, d, g + 2u) + grp(q1.zw, d, g + 3u)
          + grp(q2.xy, d, g + 4u) + grp(q2.zw, d, g + 5u)
          + grp(q3.xy, d, g + 6u) + grp(q3.zw, d, g + 7u);
 }
+
+/* Zero-base wrapper: the gemm and NP mains dot one activation against many rows and never index a
+ * position, so they keep the two-argument call and pay nothing for the union support. */
+float one_block(uint wb, uint b) { return one_block_g(wb, b, 0u); }
 
 
 layout(set = 0, binding = 5) readonly buffer Expo { uint expo[]; };   /* row base of each expert in this launch */
@@ -178,17 +182,21 @@ void main() {
     const uint lane = tid % SPLIT;
     const uint nblk = pc2.nblk;
     const uint ordinal = ex * pc2.n_out + row;          /* where this row's answer goes */
-    const uint sbase = (expo[ex] + row) * nblk;
+    /* expo carries the expert's row base in the low 24 bits and, in a batched (union) launch, the POSITION its
+     * activation belongs to in the top 8 bits. A single-position launch packs 0, which makes the expression below
+     * reduce to the original bit for bit -- an offset multiplied by zero, not a branch. */
+    const uint sbase = ((expo[ex] & 0xFFFFFFu) + row) * nblk;
+    const uint gb = (expo[ex] >> 24u) * (nblk * 8u);
     const uint q = nblk / uint(SPLIT);
     const uint b0 = lane * q;
     const uint b1 = (lane == uint(SPLIT) - 1u) ? nblk : (lane + 1u) * q;
     float acc0 = 0.0, acc1 = 0.0;
     uint b = b0;
     for (; b + 2u <= b1; b += 2u) {
-        acc0 += one_block(sbase + b, b);
-        acc1 += one_block(sbase + b + 1u, b + 1u);
+        acc0 += one_block_g(sbase + b, b, gb);
+        acc1 += one_block_g(sbase + b + 1u, b + 1u, gb);
     }
-    for (; b < b1; ++b) acc0 += one_block(sbase + b, b);
+    for (; b < b1; ++b) acc0 += one_block_g(sbase + b, b, gb);
     gpart[tid] = acc0 + acc1;
     barrier();
     if (lane == 0u) {

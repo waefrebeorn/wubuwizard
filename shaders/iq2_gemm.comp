@@ -151,16 +151,20 @@ float grp(uvec2 aux, float d, uint gidx) {
     return float(s) * db * as_[gidx];
 }
 
-float one_block(uint wb, uint b) {
+float one_block_g(uint wb, uint b, uint gb) {
     const uint p4b = wb * 4u;
     const uvec4 q0 = p4[p4b + 0u], q1 = p4[p4b + 1u], q2 = p4[p4b + 2u], q3 = p4[p4b + 3u];
     const float d = wd[wb];
-    const uint g = b * 8u;
+    const uint g = gb + b * 8u;
     return grp(q0.xy, d, g + 0u) + grp(q0.zw, d, g + 1u)
          + grp(q1.xy, d, g + 2u) + grp(q1.zw, d, g + 3u)
          + grp(q2.xy, d, g + 4u) + grp(q2.zw, d, g + 5u)
          + grp(q3.xy, d, g + 6u) + grp(q3.zw, d, g + 7u);
 }
+
+/* Zero-base wrapper: the gemm and NP mains dot one activation against many rows and never index a
+ * position, so they keep the two-argument call and pay nothing for the union support. */
+float one_block(uint wb, uint b) { return one_block_g(wb, b, 0u); }
 
 shared float part[SPLIT * ROWS_PER_WG];
 

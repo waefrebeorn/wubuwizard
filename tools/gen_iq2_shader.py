@@ -151,16 +151,20 @@ float grp(uvec2 aux, float d, uint gidx) {
     return float(s) * db * as_[gidx];
 }
 
-float one_block(uint wb, uint b) {
+float one_block_g(uint wb, uint b, uint gb) {
     const uint p4b = wb * 4u;
     const uvec4 q0 = p4[p4b + 0u], q1 = p4[p4b + 1u], q2 = p4[p4b + 2u], q3 = p4[p4b + 3u];
     const float d = wd[wb];
-    const uint g = b * 8u;
+    const uint g = gb + b * 8u;
     return grp(q0.xy, d, g + 0u) + grp(q0.zw, d, g + 1u)
          + grp(q1.xy, d, g + 2u) + grp(q1.zw, d, g + 3u)
          + grp(q2.xy, d, g + 4u) + grp(q2.zw, d, g + 5u)
          + grp(q3.xy, d, g + 6u) + grp(q3.zw, d, g + 7u);
 }
+
+/* Zero-base wrapper: the gemm and NP mains dot one activation against many rows and never index a
+ * position, so they keep the two-argument call and pay nothing for the union support. */
+float one_block(uint wb, uint b) { return one_block_g(wb, b, 0u); }
 
 shared float part[SPLIT * ROWS_PER_WG];
 
@@ -256,13 +260,13 @@ float grp(uvec2 qw, float d, uint ls_lo, uint ls_hi, uint gidx) {
     return float(s0) * db0 * as_[gidx] + float(s1) * db1 * as_[gidx];
 }
 
-float one_block(uint wb, uint b) {
+float one_block_g(uint wb, uint b, uint gb) {
     const uint p4b = wb * 4u;
     const float d = wd[wb * 3u];
     /* scales is EIGHT bytes: two words, the second carrying groups 4..7. */
     const uint sc_lo = floatBitsToUint(wd[wb * 3u + 1u]);
     const uint sc_hi = floatBitsToUint(wd[wb * 3u + 2u]);
-    const uint g = b * 8u;
+    const uint g = gb + b * 8u;
     /* Every grp() reads its two words STRAIGHT FROM THE BUFFER. Holding four local uvec4 and passing uvec2(q0.x, q0.y)
      * out of them returned -0.070325 where the same eight terms written individually returned -0.265690 for the same
      * block; with no locals it agrees to 1.5e-07. Whatever the compiler does with four live uvec4 feeding eight two-word
@@ -384,8 +388,8 @@ float grp(uint wb, uint g, uint ib) {
     return (float(s0) * db0 + float(s1) * db1) * as_[g + ib];
 }
 
-float one_block(uint wb, uint b) {
-    const uint g = b * 8u;
+float one_block_g(uint wb, uint b, uint gb) {
+    const uint g = gb + b * 8u;
     return grp(wb, g, 0u) + grp(wb, g, 1u) + grp(wb, g, 2u) + grp(wb, g, 3u)
          + grp(wb, g, 4u) + grp(wb, g, 5u) + grp(wb, g, 6u) + grp(wb, g, 7u);
 }
@@ -501,8 +505,8 @@ float grp(uint wb, uint g, uint ib) {
     return (float(r0.x) + delta * float(r0.y) + float(r1.x) + delta * float(r1.y)) * dl * as_[g + ib];
 }
 
-float one_block(uint wb, uint b) {
-    const uint g = b * 8u;
+float one_block_g(uint wb, uint b, uint gb) {
+    const uint g = gb + b * 8u;
     return grp(wb, g, 0u) + grp(wb, g, 1u) + grp(wb, g, 2u) + grp(wb, g, 3u)
          + grp(wb, g, 4u) + grp(wb, g, 5u) + grp(wb, g, 6u) + grp(wb, g, 7u);
 }
@@ -560,17 +564,21 @@ void main() {
     const uint lane = tid % SPLIT;
     const uint nblk = pc2.nblk;
     const uint ordinal = ex * pc2.n_out + row;          /* where this row's answer goes */
-    const uint sbase = (expo[ex] + row) * nblk;
+    /* expo carries the expert's row base in the low 24 bits and, in a batched (union) launch, the POSITION its
+     * activation belongs to in the top 8 bits. A single-position launch packs 0, which makes the expression below
+     * reduce to the original bit for bit -- an offset multiplied by zero, not a branch. */
+    const uint sbase = ((expo[ex] & 0xFFFFFFu) + row) * nblk;
+    const uint gb = (expo[ex] >> 24u) * (nblk * 8u);
     const uint q = nblk / uint(SPLIT);
     const uint b0 = lane * q;
     const uint b1 = (lane == uint(SPLIT) - 1u) ? nblk : (lane + 1u) * q;
     float acc0 = 0.0, acc1 = 0.0;
     uint b = b0;
     for (; b + 2u <= b1; b += 2u) {
-        acc0 += one_block(sbase + b, b);
-        acc1 += one_block(sbase + b + 1u, b + 1u);
+        acc0 += one_block_g(sbase + b, b, gb);
+        acc1 += one_block_g(sbase + b + 1u, b + 1u, gb);
     }
-    for (; b < b1; ++b) acc0 += one_block(sbase + b, b);
+    for (; b < b1; ++b) acc0 += one_block_g(sbase + b, b, gb);
     gpart[tid] = acc0 + acc1;
     barrier();
     if (lane == 0u) {
@@ -642,7 +650,7 @@ void block_acc(uint wb, uint b, inout vec4 acc) {
     const uint p4b = wb * 4u;
     const uvec4 q0 = p4[p4b + 0u], q1 = p4[p4b + 1u], q2 = p4[p4b + 2u], q3 = p4[p4b + 3u];
     const float d = wd[wb];
-    const uint g = b * 8u;
+    const uint g = gb + b * 8u;
     grp_acc(q0.xy, d, g + 0u, acc); grp_acc(q0.zw, d, g + 1u, acc);
     grp_acc(q1.xy, d, g + 2u, acc); grp_acc(q1.zw, d, g + 3u, acc);
     grp_acc(q2.xy, d, g + 4u, acc); grp_acc(q2.zw, d, g + 5u, acc);
@@ -660,7 +668,11 @@ void main() {
     const uint lane = tid % SPLIT;
     const uint nblk = pc4.nblk;
     const uint ordinal = ex * pc4.n_out + row;
-    const uint sbase = (expo[ex] + row) * nblk;
+    /* expo carries the expert's row base in the low 24 bits and, in a batched (union) launch, the POSITION its
+     * activation belongs to in the top 8 bits. A single-position launch packs 0, which makes the expression below
+     * reduce to the original bit for bit -- an offset multiplied by zero, not a branch. */
+    const uint sbase = ((expo[ex] & 0xFFFFFFu) + row) * nblk;
+    const uint gb = (expo[ex] >> 24u) * (nblk * 8u);
     const uint q = nblk / uint(SPLIT);
     const uint b0 = lane * q;
     const uint b1 = (lane == uint(SPLIT) - 1u) ? nblk : (lane + 1u) * q;
@@ -696,7 +708,11 @@ void main() {
     const uint lane = tid % SPLIT;
     const uint nblk = pc4.nblk;
     const uint ordinal = ex * pc4.n_out + row;
-    const uint sbase = (expo[ex] + row) * nblk;
+    /* expo carries the expert's row base in the low 24 bits and, in a batched (union) launch, the POSITION its
+     * activation belongs to in the top 8 bits. A single-position launch packs 0, which makes the expression below
+     * reduce to the original bit for bit -- an offset multiplied by zero, not a branch. */
+    const uint sbase = ((expo[ex] & 0xFFFFFFu) + row) * nblk;
+    const uint gb = (expo[ex] >> 24u) * (nblk * 8u);
     const uint q = nblk / uint(SPLIT);
     const uint b0 = lane * q;
     const uint b1 = (lane == uint(SPLIT) - 1u) ? nblk : (lane + 1u) * q;

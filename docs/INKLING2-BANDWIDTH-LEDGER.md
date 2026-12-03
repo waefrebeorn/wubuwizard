@@ -8692,3 +8692,23 @@ Ordered, measured:
  1. union/indexed dispatch per layer -> 72 round trips become 24 (the ~15 ms/token item)
  2. keep the activation on the card inside that submission (shader already at parity 9.5e-07)
  3. kernels last -- PHASE_TYPE shows the whole CPU matvec population at 1.0 s (ty8 0.509 over 8188, ty14 0.363 over 2015)
+
+#### Union dispatch, step 1: the group shader can index a position (and pays nothing when there is none)
+
+The blocker for serving all n_tok positions in one dispatch was that the group shader derives its activation index
+purely from the block number: `g = b * 8u`, a single vector shared by every expert entry in the launch. Now:
+
+    one_block_g(wb, b, gb)   the real body, activation group index = gb + b*8
+    one_block(wb, b)         wrapper: one_block_g(wb, b, 0u)  -- gemm and NP mains keep their two-arg call
+    GROUP_MAIN               gb = (expo[ex] >> 24) * (nblk * 8);  sbase = ((expo[ex] & 0xFFFFFF) + row) * nblk
+
+The position rides in the TOP 8 BITS of expo[], which already held an expert row base bounded by 128 experts x 2304 rows
+= 294912, comfortably inside the 24 bits that remain. Consequences: no seventh binding, no new buffer, no change to the
+16-byte push block (its fourth word was already unused), and a single-position launch packs 0 -- so the change reduces to
+`x + 0` and `(x & mask)` with every value below 2^24. Verified rather than argued: all 13 shaders compile, and the token
+IDS is byte-identical to the pre-change baseline (`... 13 155893 68014 371 220 38579 149879 149876`).
+
+Step 2, next: a lane entry that stages n_pos activation vectors contiguously (quant_act_at already takes explicit word and
+scale offsets, so this is a loop, not new arithmetic), fills expo[] with (pos << 24) | (expert * n_out), dispatches once
+for n_pos * TOPK entries, and collects per-entry rows -- which lays position p's outputs at entries [p*TOPK, (p+1)*TOPK).
+That turns 24 layers x 3 positions = 72 round trips into 24 layers x 1 = 24.
