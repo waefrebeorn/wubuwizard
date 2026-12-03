@@ -5929,3 +5929,23 @@ a layout error -- every other row of every seed is within 4e-4.
 Two things this proves, again at the cost of an afternoon rather than a week: **a gate that compares numbers beats a gate that checks they are
 numbers**, and the kernel that was sitting in the tree unproven was genuinely wrong -- it had never been exercised at parity, only at finiteness,
 if at all.
+
+#### Tried: move the multi-expert down GEMV onto Q8_0 activations. Reverted -- parity disagreed (2026-12-03)
+
+Same arithmetic that proves at 3e-4 through `q2q8_nt` was moved into the multi-expert path: quantise each activation to Q8_0 on the host
+(`d = amax/127`, 34 B per 32 values), stage one contiguous block, and have `q2_gemv_q8_kernel` call the SAME `q2q8_row_dot` per row.
+
+Result, `tools/q2_multi_scan` with its reference corrected to decode the quantised activations (so it measures the kernel, not the quantiser):
+
+    seed 3  Q2PARITY worst_rel=8.274e-01  max_abs=1.564e+06  badrows=3062
+    seed 7  Q2PARITY worst_rel=6.038e+00  max_abs=1.584e+07  badrows=3071
+    q2q8_nt, same row dot, same seed  3.356e-03 / 3.939e-04  badrows=0..1
+
+**Reverted**, and the file is back to `q2_gemv_kernel` on f32 (`Q2PARITY 2.214e-04, badrows=0`). The engine's `IDS` had stayed correct throughout, which
+is exactly why the numeric gate matters: a residual that robust would have hidden a wrong down projection indefinitely, and this project has
+already shipped one "correct" path that was reading the wrong bytes.
+
+Unresolved: why the same row dot disagrees here and not through `nt`. The two paths differ in expert count (8 vs 1) and in who stages the
+activations, so the suspects are the shared `q_ax` buffer (it was previously sized for f32 and is reused by several kernels) and the staging
+helper, not the arithmetic. Next attempt should NOT re-derive the arithmetic: wire the down projection through the **proven** `q2q8_nt` with
+tokens batched (one call per expert over `nt` tokens, quantised once per layer-visit), which is both the faster shape and the already-gated one.
