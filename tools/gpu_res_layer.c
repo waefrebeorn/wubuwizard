@@ -20,6 +20,11 @@ extern void wubu_cuda_res_pool_free(void);
 extern int wubu_cuda_lane_submit(int ty, long long ident, const void *w, unsigned long long wbytes,
                                  const float *x, int K, float *y, int n_out);
 extern int wubu_cuda_lane_join(void);
+extern int wubu_cuda_lane_upload_iq2xs(const void *grid_512_u64, const void *signs_128);
+extern const void *wubu_vecdot_iq2_xs_grid(void);
+extern int wubu_cuda_upload_iq1s(const void *grid);
+extern const uint64_t *gguf_get_iq1s_grid(void);
+extern const void *wubu_vecdot_iq2_xs_signs(void);
 
 #define MAXL 64
 typedef struct { int ty; int K; int nout; int nexp; long long base; size_t eb; const unsigned char *p; } ten;
@@ -83,6 +88,12 @@ int main(int argc, char **argv)
     wubu_cuda_res_pool_stats(&cap, &used, &cnt);
     printf("arena: %d slabs, %.2f of %.2f GB resident\n", cnt, (double) used / 1e9, (double) cap / 1e9);
 
+    {   /* type 17 needs its 4 KB grid on the card before any ty17 layer runs */
+        const int trc = wubu_cuda_lane_upload_iq2xs(wubu_vecdot_iq2_xs_grid(), wubu_vecdot_iq2_xs_signs());
+        if (trc != 0) { fprintf(stderr, "iq2xs tables upload rc=%d\n", trc); return 6; }
+        const int irc = wubu_cuda_upload_iq1s(gguf_get_iq1s_grid());
+        if (irc != 0) { fprintf(stderr, "iq1s grid upload rc=%d\n", irc); return 6; }
+    }
     const int K1 = gu[0].K, NO1 = gu[0].nout, K2 = dn[0].K, NO2 = dn[0].nout;
     float *x1 = calloc((size_t) K1, sizeof(float));
     float *y1 = calloc((size_t) NO1 * nex, sizeof(float));
@@ -96,7 +107,6 @@ int main(int argc, char **argv)
     int ran = 0, skipped = 0;
     struct timespec t0, t1;
     for (int L = lo; L <= hi; ++L) {
-        if (gu[L].ty == 17 || dn[L].ty == 17) { ++skipped; printf("layer %2d: SKIP (ty17 not covered by the lane)\n", L); continue; }
         /* warm: the first submit of a type takes the kernel-load path */
         for (int e = 0; e < nex; ++e)
             if (wubu_cuda_lane_submit(gu[L].ty, gu[L].base + (long long) gu[L].eb * e, gu[L].p, gu[L].eb, x1, K1, y1 + (size_t) NO1 * e, NO1) != 0) { fprintf(stderr, "gate_up ty%d rc\n", gu[L].ty); return 4; }
@@ -107,6 +117,18 @@ int main(int argc, char **argv)
         int nz = 0;
         for (long i = 0; i < (long) NO2 * nex; ++i) if (y2[i] != 0.0f) ++nz;
         if (nz == 0) { fprintf(stderr, "GATE: layer %d produced all-zero output -- not measuring\n", L); return 5; }
+        {   /* PARITY: row 0 of expert 0 against the tree's own dequantiser. A fast number is worthless if the new lane case
+             * is quietly computing something else -- exactly what a missing table does. */
+            float *tmp = malloc((size_t) K1 * sizeof(float));
+            gguf_dequantize(gu[L].p, gu[L].ty, (int64_t) K1, tmp);
+            double ref = 0.0;
+            for (int i = 0; i < K1; ++i) ref += (double) tmp[i] * (double) x1[i];
+            const double got = (double) y1[0];
+            const double rel = (fabs(ref) > 1e-9) ? fabs(got - ref) / fabs(ref) : 0.0;
+            printf("  parity gu row0: gpu %.6f ref %.6f rel %.2e %s\n", got, ref, rel, rel < 2e-2 ? "OK" : "MISMATCH");
+            if (!(rel < 2e-2)) return 7;
+            free(tmp);
+        }
 
         clock_gettime(CLOCK_MONOTONIC, &t0);
         for (int it = 0; it < iters; ++it) {

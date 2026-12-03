@@ -43,6 +43,8 @@ static const uint8_t wubu_ksigns_iq2xs[128] = {
 };
 
 const void *wubu_vecdot_iq2_xs_grid(void) { return (const void *)iq2xs_grid; }
+/* The 7-bit sign table lives here too; expose it rather than let the device side define a third copy. */
+const void *wubu_vecdot_iq2_xs_signs(void) { return (const void *)wubu_ksigns_iq2xs; }
 
 int wubu_vec_dot_iq2_xs_q8_k_scalar(int n, float *s, const void *w, const void *q8v)
 {

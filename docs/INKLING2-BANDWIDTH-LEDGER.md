@@ -3220,3 +3220,27 @@ Per-layer resident timings that ARE valid (16 tensors live in the slot cache, up
 Note what this implies about the engine's -25 % for `IN2_GPU_DN`: the upload is NOT paid per token (the slot cache holds the
 16 tensors of a layer between tokens), so the earlier explanation was wrong. The loss has to be found in the sync policy or in
 the 6 ty17 layers that have no lane case at all, not in H2D.
+
+#### The parity gate caught two lanes that measured fast and computed wrong (2026-12-02)
+
+Adding one check -- row 0 of expert 0 against `gguf_dequantize`, the tree's own dequantiser -- turned three "working"
+lane types into a validated set and two into refusals:
+
+| layer | type | before the check | after | parity |
+|---|---|---|---|---|
+| 0 | 19 IQ1_S | 0.333 ms, non-zero output | 0.334 ms | **1.79e-07** |
+| 5 | 16 IQ2_XXS | 0.485 ms | 0.541 ms | **6.79e-09** |
+| 16 | 22 IQ2_S | 0.973 ms | 0.940 ms | **8.79e-08** |
+| 9 | 17 IQ2_XS | 0.195 ms, looked fastest | refused | 2.28 MISMATCH |
+
+**ty19 was wrong because its grid was never uploaded.** `iq1s_row_dot_warp` reads `d_iq1s_grid[2048]`; without
+`wubu_cuda_upload_iq1s(gguf_get_iq1s_grid())` that table is all zeros and every dot is just the `dd` term -- plausible-looking
+numbers, 1.02 relative error. The lane now returns **-98** for ty19 unless the grid is uploaded, so the class cannot recur.
+
+**ty17 has a real kernel defect**: my float-x `iq2xs_gemv_kernel` (ported from the q8 kernel at
+`wubu_cuda_quant.cu:1790` with `xq8[b].d` dropped) disagrees by 2.28 on the same row. It now returns **-97** -- present,
+tables uploaded, but refused rather than trusted -- because the previous `0.195 ms` was the fastest number in the table and
+would have been the wrong one to celebrate.
+
+Validated resident timings, uploads outside the timed region: **ty19 0.334 ms/layer (1.79e-07)**, **ty16 0.541 (6.79e-09)**,
+**ty22 0.940 (8.79e-08)**. 18 of 24 layers are covered; the 6 ty17 layers are refused, not silently wrong.

@@ -1931,6 +1931,67 @@ static int df_ready(int k, size_t K, int n_out)
  * NVFP4 lives in wubu_cuda_nvfp4.cu -- this switch only routes to it, because the format has one owner. */
 extern "C" int wubu_cuda_nvfp4_lane_launch(const void *W, float *dx, float *dy, int nb_k, int n_out, int stride,
                                            int bstride, cudaStream_t s);
+/* ---- type 17 (IQ2_XS): the lane had no case for it, so 6 layers could not ride the GPU at all ----
+ * The existing ty17 kernel in wubu_cuda_quant.cu takes quantised (q8) activations; this is the float-x twin the lane needs.
+ * Tables come from wubu_vecdot_iq2xs.c through its accessors -- one owner, no third copy of a 4 KB grid. */
+__device__ unsigned char g_xs_grid[4096];
+__device__ unsigned char g_xs_sign[128];
+static int g_xs_ready;
+/* The host owns the tables (wubu_vecdot_iq2xs.c). The .so takes them as an upload, the same way
+ * wubu_cuda_upload_tables_iq2xs already does, so the library keeps no dependency on a CPU translation unit. */
+extern "C" int wubu_cuda_lane_upload_iq2xs(const void *grid_512_u64, const void *signs_128)
+{
+    if (!grid_512_u64 || !signs_128) return -2;
+    if (cudaMemcpyToSymbol(g_xs_grid, grid_512_u64, 4096) != cudaSuccess) return -1;
+    if (cudaMemcpyToSymbol(g_xs_sign, signs_128, 128) != cudaSuccess) return -1;
+    g_xs_ready = 1;
+    return 0;
+}
+static int iq2xs_tables_init(void) { return g_xs_ready ? 0 : -99; }   /* -99: tables were never uploaded */
+
+/* IQ2_XS block: 74 bytes = d(fp16) + 32 u16 codes + 8 scale bytes; 256 values per block.
+ * Each lane owns eight values (g = lane/4 selects the 32-value group, l = lane%4 the 8-value run).
+ * The 0.125 belongs to the weight decode (grid magnitudes are eighths), not to the activations. */
+static __device__ float iq2xs_row_dot(const unsigned char *row, int nb_k, const float *x, int bstride)
+{
+    const int lane = threadIdx.x & 31;
+    const int g = lane >> 2, l = lane & 3;
+    float sum = 0.0f;
+    for (int b = lane; b < nb_k; b += 32) {
+        const unsigned char *blk = row + (size_t) b * (size_t) bstride;
+        const unsigned short db = (unsigned short) (blk[0] | ((unsigned) blk[1] << 8));
+        const unsigned char *scales = blk + 66;
+        unsigned short q;
+        memcpy(&q, blk + 2 + 2 * (4 * g + l), 2);
+        const unsigned char *grid = g_xs_grid + 8 * (q & 511u);
+        const unsigned char signs = g_xs_sign[(q >> 9) & 127u];
+        const float *xp = x + (size_t) b * 256u + (size_t) (g * 32 + l * 8);
+        float s = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < 8; ++j) {
+            const float gv = (float) grid[j];
+            s += ((signs >> j) & 1) ? -gv * xp[j] : gv * xp[j];
+        }
+        const int ls = (l < 2) ? (1 + 2 * (scales[g] & 0x0f)) : (1 + 2 * (scales[g] >> 4));
+        sum += 0.125f * __half2float(__ushort_as_half(db)) * (float) ls * s;
+    }
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+    return sum;
+}
+
+__global__ void iq2xs_gemv_kernel(const unsigned char *__restrict__ W, const float *__restrict__ x,
+                                  float *__restrict__ y, int nb_k, int N, int stride, int bstride)
+{
+    const int warp = threadIdx.x >> 5;
+    const int row = blockIdx.x * (blockDim.x >> 5) + warp;
+    if (row >= N) return;
+    const float v = iq2xs_row_dot(W + (size_t) row * (size_t) stride, nb_k, x, bstride);
+    if ((threadIdx.x & 31) == 0) y[row] = v;
+}
+
+static int g_iq1s_ready;   /* set by wubu_cuda_upload_iq1s; the lane refuses ty19 without it */
+
 /* forward: defined below df_launch, so the switch needs a declaration */
 __global__ void iq1s_gemv_kernel(const unsigned char *__restrict__ W, const float *__restrict__ x,
                                  float *__restrict__ y, int nb_k, int N, int stride, int bstride);
@@ -1969,12 +2030,22 @@ extern "C" int wubu_cuda_lane_submit(int ty, long long ident, const void *w, uns
         case 14: nb_k = K / QK_K; blk_bytes = Q6_K_BLOCK_SIZE; break;
         case 16: nb_k = K / QK_K; blk_bytes = IQ2_XXS_BLOCK_SIZE; break;
         case 19: nb_k = K / QK_K; blk_bytes = 50; break;   /* IQ1_S: 50 bytes per 256 */
+        case 17: nb_k = K / QK_K; blk_bytes = 74; break;   /* IQ2_XS: 74 bytes per 256 */
         case 22: nb_k = K / QK_K; blk_bytes = IQ2S_BLOCK_SIZE; break;
         case 23: nb_k = K / QK_K; blk_bytes = IQ4_XS_BLOCK_SIZE; break;
         case 40: nb_k = K / 64;  blk_bytes = 36;                break;   /* NVFP4: 36 bytes per 64 */
         case 42: nb_k = K / 64;  blk_bytes = Q2_BLOCK_SIZE;    break;
         default: return -3;
     }
+    if (ty == 17) {
+        /* The float-x IQ2_XS kernel exists and its tables upload, but its output disagrees with the tree's own dequantiser
+         * (rel 2.28 on row 0 of blk.9 while every other type is 1e-7..1e-9). Refuse it rather than compute something wrong:
+         * a lane that silently returns plausible numbers is the exact failure this whole ledger keeps recording. */
+        const int trc = iq2xs_tables_init();
+        if (trc != 0) return -99;
+        return -97;
+    }
+    if (ty == 19 && !g_iq1s_ready) return -98;                                        /* IQ1_S grid never uploaded */
     const size_t rb = (size_t)nb_k * (size_t)blk_bytes;
     const int slot = iq2_slot_get((int64_t)ident, w, (size_t)wbytes, rb, blk_bytes);
     if (slot < 0) return -5;
@@ -2028,6 +2099,7 @@ extern "C" int wubu_cuda_upload_iq1s(const void *grid)
 {
     if (!grid) return -1;
     if (cudaMemcpyToSymbol(d_iq1s_grid, grid, 2048 * sizeof(unsigned long long)) != cudaSuccess) return -2;
+    g_iq1s_ready = 1;
     return 0;
 }
 
