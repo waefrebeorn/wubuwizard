@@ -672,19 +672,22 @@ struct iq2_fused_args {
 
 __global__ void iq2_q8k_fused_kernel(struct iq2_fused_args a, int n, int nb_k,
                                      const unsigned char *__restrict__ q8,
-                                     float *__restrict__ y, int N, int warps_per_block)
+                                     float *__restrict__ y, int N, int warps_per_block, int per_e)
 {
     const int warp = threadIdx.x >> 5;
     const int gid = blockIdx.x * warps_per_block + warp;
     if (gid >= n * N) return;
     const int e = gid / N, row = gid - e * N;
-    const float v = iq2_q8k_row_dot(a.w[e] + (size_t)row * (size_t)a.stride[e], nb_k, q8, a.bstride[e]);
+    /* per_e == 0: one activation set shared by every expert (gate/up: one token against eight matrices).
+     * per_e == nb_k: one set PER expert (down: eight different activations against eight matrices). */
+    const unsigned char *qe = per_e ? q8 + (size_t) e * (size_t) per_e * 292u : q8;
+    const float v = iq2_q8k_row_dot(a.w[e] + (size_t)row * (size_t)a.stride[e], nb_k, qe, a.bstride[e]);
     if ((threadIdx.x & 31) == 0) y[(size_t)e * (size_t)N + row] = v;
 }
 
-extern "C" int wubu_cuda_resident_iq2_group_q8k_fused(int n, const long long *idents,
-                                                      const void *const *ws, const unsigned long long *wbytes,
-                                                      const void *q8k_blocks, int K, float *const *ys, int n_out)
+static int iq2_group_q8k_core(int n, const long long *idents,
+                             const void *const *ws, const unsigned long long *wbytes,
+                             const void *q8k_blocks, int K, float *const *ys, int n_out, int per_e)
 {
     if (n <= 0 || n > 16 || !idents || !ws || !wbytes || !q8k_blocks || !ys || K <= 0 || n_out <= 0) return -2;
     if (K % QK_K) return -3;
@@ -710,7 +713,7 @@ extern "C" int wubu_cuda_resident_iq2_group_q8k_fused(int n, const long long *id
     }
 
     static float *q_d8 = NULL; static size_t q_d8_cap = 0;
-    const size_t qb = (size_t)nb_k * 292u;
+    const size_t qb = (size_t)nb_k * 292u * (size_t)(per_e ? n : 1);
     if (q_dx_cap < qb) {
         if (q_dx) cudaFree(q_dx);
         if (cudaMalloc(&q_dx, qb) != cudaSuccess) { q_dx = NULL; q_dx_cap = 0; return -6; }
@@ -759,12 +762,12 @@ extern "C" int wubu_cuda_resident_iq2_group_q8k_fused(int n, const long long *id
     cudaEvent_t e0 = NULL, e1 = NULL, e2 = NULL;
     if (stage_on) { cudaEventCreate(&e0); cudaEventCreate(&e1); cudaEventCreate(&e2); cudaEventRecord(e0, t_stream); }
 
-    if (cudaMemcpyAsync(q_dx, q8k_blocks, (size_t)nb_k * 292u, cudaMemcpyHostToDevice, t_stream) != cudaSuccess) return -8;
+    if (cudaMemcpyAsync(q_dx, q8k_blocks, (size_t)nb_k * 292u * (size_t)(per_e ? n : 1), cudaMemcpyHostToDevice, t_stream) != cudaSuccess) return -8;
     if (stage_on) cudaEventRecord(e1, t_stream);
 
     const int warps = 8;
     const int total_warps = n * n_out;
-    iq2_q8k_fused_kernel<<<(total_warps + warps - 1) / warps, warps * 32, 0, t_stream>>>(a, n, nb_k, (const unsigned char *)q_dx, q_dy, n_out, warps);
+    iq2_q8k_fused_kernel<<<(total_warps + warps - 1) / warps, warps * 32, 0, t_stream>>>(a, n, nb_k, (const unsigned char *)q_dx, q_dy, n_out, warps, per_e);
     if (cudaGetLastError() != cudaSuccess) return -9;
     if (stage_on) cudaEventRecord(e2, t_stream);
     if (cudaMemcpyAsync(g_yp, q_dy, tot * sizeof(float), cudaMemcpyDeviceToHost, t_stream) != cudaSuccess) return -10;
@@ -794,6 +797,18 @@ extern "C" int wubu_cuda_resident_iq2_group_q8k_fused(int n, const long long *id
     for (int i = 0; i < n; ++i) memcpy(ys[i], g_yp + (size_t)i * n_out, (size_t)n_out * sizeof(float));
     return 0;
 }
+
+extern "C" int wubu_cuda_resident_iq2_group_q8k_fused(int n, const long long *idents,
+                                                      const void *const *ws, const unsigned long long *wbytes,
+                                                      const void *q8k_blocks, int K, float *const *ys, int n_out)
+{ return iq2_group_q8k_core(n, idents, ws, wbytes, q8k_blocks, K, ys, n_out, 0); }
+
+/* Down projection: n experts, each with its OWN q8_K activation set (its gated product), against n matrices.
+ * Same kernel and same exact integer dot -- per_e tells it the blocks are per-expert instead of shared. */
+extern "C" int wubu_cuda_resident_iq2_group_q8k_multi(int n, const long long *idents,
+                                                      const void *const *ws, const unsigned long long *wbytes,
+                                                      const void *q8k_blocks, int K, float *const *ys, int n_out)
+{ return iq2_group_q8k_core(n, idents, ws, wbytes, q8k_blocks, K, ys, n_out, K / QK_K); }
 
 /* ---- IQ2 multi-expert, PER-EXPERT activations ---------------------------------------------------------------
  * `iq2_group` shares one activation across experts -- the gate_up shape. `down` is the other shape: each expert's

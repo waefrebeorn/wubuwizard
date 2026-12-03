@@ -5252,3 +5252,26 @@ Order:
 1. `wubu_cuda_resident_iq2_group_q8k_multi(n, idents, ws, wbytes, const void *const *qs, K, ys, n_out)`.
 2. Wire it in place of the per-expert down matvec at `:6164`, with the activation blocks built per expert right where `ak` is produced today.
 3. `IDS` identical, then `IN2_PARTS` to see the 42.3 % fall.
+
+#### The multi-activation kernel exists: one parameter, no second copy (2026-12-03)
+
+`iq2_q8k_fused_kernel` gained `int per_e`. `per_e == 0` is the gate/up shape -- one activation set shared by every expert; `per_e == nb_k`
+means the q8_K blocks are **per expert**, which is what the down projection needs. The kernel computes `qe = q8 + e * per_e * 292` and is
+otherwise untouched: same warp-per-row mapping, same reduction, same exact integer dot.
+
+No duplication: the working extern became `iq2_group_q8k_core(..., int per_e)` and two thin exports route through it --
+
+    wubu_cuda_resident_iq2_group_q8k_fused   -> core(..., 0)
+    wubu_cuda_resident_iq2_group_q8k_multi   -> core(..., K / QK_K)
+
+so there is one staging path, one allocation, one rounding rule, and the buffer sizing (`qb`, the H2D length) scales with `per_e ? n : 1`.
+Both symbols confirmed in `lib/libwubu_cuda.so`.
+
+Regression check on the existing shape, before wiring anything new:
+
+    GRPPARITY max|d| = 7.812e-03   rel = 1.565e-07   refmax = 4.994e+04
+    IDS IDENTICAL (gu path unchanged)
+
+So the parameterised kernel still answers the gate/up question exactly as it did, and the down shape now has a home. Next: build the eight
+per-expert q8_K sets where `ak` is produced (`:6153`) and issue the single multi call in place of the per-expert `in2_matvec_quant` at `:6164`,
+then `IN2_PARTS` to watch dn's 42.3 % move.
