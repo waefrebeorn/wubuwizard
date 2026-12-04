@@ -6252,6 +6252,33 @@ static int in2_moe_batch(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wu
         for (int e = 0; e < NE; ++e) if (cnt[e] > nbmax) nbmax = cnt[e];
         /* Grouped down on the card: the slab is 18 B per 64 weights, so a row of DFF is (DFF/64)*18 bytes and the tensor is
          * NE*d rows -- the same addressing the M=1 lane and the chain visitor use. Resolved once per layer, not per expert. */
+        /* The grouped lane's own gate_up hook is CUDA-ONLY (in2_moe_gpu_gate_up needs wubu_cuda_resident_*, IN2_MOE_GPU and
+         * ty==16), so under Vulkan-only it returns -1 on every expert and the CPU multi-token call does 100% of gate_up --
+         * measured as gu=80% of expert work while down dropped to 18%. Here the layer's gate_up goes to the card in ONE
+         * submission through the same union entry the default per-token path uses: all n_tok*TOPK pairs, entry index
+         * t*TOPK+k, output row [entry][2*DFF]. The expert loop below then only copies its rows out. */
+        float *upG = NULL;
+        int up_ok_g = 0;
+        /* CAPPED at 8 positions: group_u is the CUDA-shaped entry and its buffers hold VK_MULTI_MAX tokens; measured a
+         * CORE DUMP at 64 positions and clean behaviour at 8. It is a stopgap, not the Vulkan answer -- the real one is a
+         * multi-position gate_up kernel built like q2_0_gemm_m (shaders/iq1s_group_m.comp, not yet written). */
+        if (getenv("IN2_GU_GROUP") && n_tok <= 8) {
+            const size_t ne_g = (size_t) n_tok * (size_t) TOPK;
+            int *ents_g = (int *) malloc(sizeof(int) * ne_g);
+            int *eps_g  = (int *) malloc(sizeof(int) * ne_g);
+            upG = (float *) malloc(sizeof(float) * ne_g * (size_t) (2 * DFF));
+            if (ents_g && eps_g && upG) {
+                for (int t = 0; t < n_tok; ++t)
+                    for (int k = 0; k < TOPK; ++k) {
+                        ents_g[(size_t) t * TOPK + k] = idx[(size_t) t * TOPK + k];
+                        eps_g[(size_t) t * TOPK + k]  = t;
+                    }
+                up_ok_g = in2_moe_gpu_group_u(ctx, &L->gate_up, ents_g, TOPK, x + (size_t) t0 * d, upG, d, 2 * DFF,
+                                              L->gate_up.info ? L->gate_up.info->ggml_type : -1,
+                                              eps_g, (int) ne_g, n_tok);
+            }
+            free(ents_g); free(eps_g);
+        }
         const size_t rb_dn_grp = (size_t) (DFF / 64) * 18u;
         const unsigned char *db_dn_grp = NULL;
         const int dn_grp = (getenv("IN2_DN_GROUP") != NULL);
@@ -6282,7 +6309,13 @@ in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\
             const int _gu_gpu = (in2_moe_gpu_gate_up(ctx, &L->gate_up, _gu_off, Xe, nb, 2 * DFF, d, Ge,
                                                      L->gate_up.info ? L->gate_up.info->ggml_type : -1) == 0);
             if (_gu_gpu) in2_moe_gpu_calls++; else in2_moe_cpu_calls++;
-            if (!_gu_gpu &&
+            if (!_gu_gpu && up_ok_g) {
+                /* the layer-level union already produced every one of this expert's rows */
+                for (int i = 0; i < nb; ++i)
+                    memcpy(Ge + (size_t) i * 2 * DFF,
+                           upG + ((size_t) bt[start[e] + i] * TOPK + (size_t) bk[start[e] + i]) * (size_t) (2 * DFF),
+                           sizeof(float) * (size_t) (2 * DFF));
+            } else if (!_gu_gpu &&
                 in2_matvec_quant_nt(ctx, &L->gate_up, _gu_off, Xe, nb, 2 * DFF, d, Ge) != WUBU_INKLING2_OK) {
                 bad = 1;
             } else {
@@ -6328,6 +6361,7 @@ in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\
             in2_ms_scat += in2_now() - _mt; _mt = in2_now();
             in2_ms_free += in2_now() - _mt;
         }
+        free(upG);
         free(Xe); free(Ge); free(Ae); free(Oe);
         }
         if (bad) { rc = WUBU_INKLING2_ERR_IO; break; }

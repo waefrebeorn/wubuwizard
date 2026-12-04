@@ -13229,3 +13229,42 @@ grouped path's gate_up match the default path's -- either by calling the union e
 token-expert pairs in one submission) from the expert-major lane, or by giving gate_up the same M-dimension treatment the down just
 got. If grouped gate_up reaches the union's rate, the grouped lane becomes ~0.5-0.6 s of down plus a card gate_up and should beat
 23.3 s outright.
+
+## Vulkan alignment audit: the engine still has 40 CUDA-hook references, and one of them was doing 80% of grouped gate_up on the CPU
+
+The grouped lane's gate_up hook is `in2_moe_gpu_gate_up`, and it is **CUDA-only** by construction:
+
+```
+if (!wubu_cuda_resident_iq2_matvec) return -1;
+if (!getenv("IN2_MOE_GPU")) return -1;
+if (ty != 16 || d <= 0 || (d % 256) || nb < 1) return -1;
+```
+
+On this box the CUDA module is never loaded, `IN2_MOE_GPU` is not set by default and gate_up is ty=19, so it returns -1 on **every**
+expert -- which is exactly the `gu=80%` of expert work measured in that lane. The hook was not slow; it never ran. Wiring the proven
+Vulkan union in its place worked at 8 tokens, and **core-dumped at 64**; `group_u` is the CUDA-shaped entry (its buffers are sized for
+VK_MULTI_MAX positions), so it is now capped at `n_tok <= 8` and documented as a stopgap, not the answer.
+
+Audit numbers: `wubu_cuda_resident_*` appears **40 times in `wubu_inkling2_fwd.c` and 0 times in `wubu_vk_lane.c`**. Every one of those
+is a branch that can only fall through on a Vulkan-only machine, and each one is a place where a measurement can be misattributed to
+"the card is slow" when in fact the card was never asked. That is the concrete meaning of aligning the project with Vulkan: not a new
+backend, but removing the CUDA-shaped branches that shadow the Vulkan path and making the Vulkan route the one that gets tried first.
+
+### The Vulkan-native shape is confirmed by upstream, not invented here
+
+llama.cpp's Vulkan backend already builds its quantized matvec this way: `vulkan-shaders/mul_mat_vecq.comp` holds
+`FLOAT_TYPE temp[NUM_COLS][NUM_ROWS]` with `int32_t cache_b_qs[K_PER_ITER / 4]` and `vec2 cache_b_ds` -- **the B block is cached and
+reused across several result rows** -- and PR #10296's described gain is "compute two result elements per workgroup ... This reuses the
+B loads across the two". That is the same design as `shaders/q2_0_gemm_m.comp`, which is the reassurance that the 5.2-6.0x measured on
+the down shape is a property of the design and not of this kernel's luck.
+
+### What the Vulkan alignment therefore is, in order
+
+1. **gate_up gets an M kernel.** `iq1s_group.comp` is the int8-activation MMVQ (binding 2 is packed q8_0 with per-32 scales), so the
+   multi-position version needs the activation packed per position: M x DFF int8 plus M x DFF/32 scales. Then the same block-cached
+   loop as `q2_0_gemm_m`. This is the single biggest remaining win: gate_up is 69-80% of expert work in every lane measured.
+2. **Retire the CUDA-shaped entries** the engine still calls first (`in2_moe_gpu_gate_up`, `group_u` above 8 positions, the tandem
+   path), or rename them so they cannot be mistaken for the Vulkan route.
+3. Re-measure `PHASE_BYTES` after each: bytes/token approaching bytes/run is the only proof that a kernel actually batched.
+
+Default path re-verified after the guard: 330-token prefill **22.5 s**, unchanged; 8-token GU_GROUP path 5.1 s, no core dump.
