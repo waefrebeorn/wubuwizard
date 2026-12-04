@@ -12454,3 +12454,34 @@ The lane is not idle either: `VKLANE dispatch=4620 resident_hits=20426 uploads=3
 A realistic, evidence-based projection: if the MoE and the ty8 path both move to the card at the rates measured this session
 (880-960 G MAC/s compute, ~270 GB/s for reads), prefill lands in the 6-9 s range, i.e. **~40-55 tok/s**. That is a 3-4x on
 today's 14.2 and still far from ~1000; the rest needs the whole forward pass on the card, not just the big two.
+
+## The lane is already worth 1.46x, and it already supports 8-token batches -- the forward pass never fills them
+
+A/B on a 330-token prefill, phase counters on:
+
+```
+lane on  : total 24.5 s   moe=16.059 s
+lane off : total 35.8 s   moe=25.624 s   (IN2_NO_GPU=1)
+```
+
+The resident IQ1_S Vulkan lane is **1.60x on the MoE phase and 1.46x end-to-end**, with 20,426 resident hits against 4,620
+dispatches. So the card is not decoration, and any plan that starts by "moving the MoE to the GPU" is really a plan to *widen* a
+path that already exists.
+
+The important structural fact found while measuring it: `wubu_vk_lane.c` already sizes its activation, scale and result buffers
+for **`VK_MULTI_MAX 8` tokens per batched submission** (`:233`, `:355`, `:364`, `:370`), and says why in a comment -- "a batched
+dispatch stages every token's activation at once, so the windows are token-strided. Sizing this for one token is what forces a
+round trip per token". The lane is built for 8-token batching; the forward pass calls it one token at a time, which is the same
+mismatch found in the CPU path this session (grouping primitive present, multi-token entry present, caller not using either).
+
+So the three pieces that exist and do not meet:
+
+```
+lane            : batched buffers for 8 tokens, per-token call sites
+CPU matvec      : in2_matvec_quant_rows (gated exact), called with nt = 1 from in2_moe
+grouping        : wubu_moe_group_pairs (gated 200/200), called only by the debug probes
+```
+
+The next unit of work is therefore one forward-pass change that supplies batches to entries that already accept them, not new
+kernels. That is a much better position than "write a GPU GEMM": every measurement this session has moved the problem from
+"the card is slow" to "the caller never batches".
