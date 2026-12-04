@@ -14786,3 +14786,21 @@ dispatch at the same 23 us.
 
 **Next step:** the grouped multi-position form for Q8_0/Q6_K (the q20_group_m pattern generalised), verified against the per-position path with
 the same `rel_max` discipline and gated on 128-token id equality.
+
+### The dispatch fit is build-independent and stable: 23.9 vs 24.2 us across two binaries
+
+The Makefile target `vk_dispatch_probe` builds the probe with the engine's own `CFLAGS` (`-O3 -funroll-loops`), while the first binary was
+built by hand with `-O2`. A single run of the Makefile build read 38.5 us/call at 64 rows against 22.6 for the `-O2` binary, which looked
+like a flag effect on the host path. Back-to-back in the same minute it was not:
+
+```
+/tmp/vkd (-O2)                FIT b = 23.9 us per dispatch   4096 rows 0.001034 s
+./vk_dispatch_probe (-O3)     FIT b = 24.2 us per dispatch   4096 rows 0.001036 s
+```
+
+So the constant stands at **~24 us per dispatch**, independent of build flags, and the earlier 38.5 us reading was transient load from the
+session's own parallel work -- the same trap this ledger already records for wall-clock races. Recorded here because a probe whose number
+moves with its own build is not an instrument: this one does not, once the box is quiet.
+
+`make vk_dispatch_probe` now reproduces it (source list pinned in `VKD_SRC`, binary gitignored, exits 77 when the lane declines, needs
+`IN2_VK=1`).

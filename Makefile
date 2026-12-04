@@ -1750,3 +1750,12 @@ moe_group_test: tools/moe_group_test.c src/wubu_moe_group.c include/wubu_moe_gro
 
 moe_group_gate: moe_group_test
 	./moe_group_test
+
+# Fits the Vulkan lane's per-dispatch cost: t = a + b*N, from N calls of one resident Q8_0 matvec.
+# Answers "is this lane dispatch-bound?" with a measured constant instead of wall-minus-counter.
+# Run with IN2_VK=1 (the gate that lets Q8_0 reach the card); exits 77 when the lane declines.
+VKD_SRC = tools/vk_dispatch_probe.c src/wubu_vk_lane.c src/wubu_k_repack.c src/dequant_iq2_xxs.c src/gguf_reader.c \
+          src/wubu_iq2_panel.c src/wubu_q8_dot.c src/wubu_dequant_fp4.c src/wubu_affinity.c src/wubu_act_quant.c \
+          src/quantized_dot_generic.c src/wubu_dims.c src/wubu_wall.c src/wubu_iq_c11.c src/wubu_dims_gpu_stub.c
+vk_dispatch_probe: $(VKD_SRC) include/wubu_vk_lane.h
+	$(CC) $(CFLAGS) -Iinclude -Illama -o $@ $(VKD_SRC) $(LDFLAGS) -lpthread -lvulkan
