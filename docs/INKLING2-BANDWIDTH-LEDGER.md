@@ -14131,3 +14131,30 @@ runs four instructions per 16 values, twice per sub-step, and the LUT values are
 this is what llama.cpp's non-Blackwell `mmq_nvfp4_w4a8.cu` does -- LUT-dequantise FP4 to **int8** at tile load and then use integer dot products
 (bit-exact by construction) -- rather than converting to float per sub-step. That keeps whatever integer accumulation the ids tolerate, which is the
 only kind of change that has survived the gate today.
+
+## The 13% in clone3 was a false lead: the OMP spin-count win did not survive an interleaved binary A/B
+
+The valid profile's third entry was `clone3`/`start_thread` at 13.06%, which looked like free money -- numerically irrelevant, above the noise
+floor. Testing it at the environment level was encouraging:
+
+```
+r1 default 23.4 s   OMP_WAIT_POLICY=active 21.4 s   GOMP_SPINCOUNT=200000 21.6 s
+r2 default 22.4 s   OMP_WAIT_POLICY=active 21.8 s   GOMP_SPINCOUNT=200000 21.4 s
+```
+
+Four of four non-default runs beat both defaults, every paired difference negative. So the setting was baked into the binary twice, and both times the
+interleaved A/B against the unpatched binary (**the only test that counts**) said no:
+
+```
+in2_gpu_defaults setenv       old 24.7/22.2 s   new 23.3/22.1 s    (-1.4, -0.1)
+__attribute__((constructor))  old 22.9/22.5 s   new 23.1/22.4 s    (+0.2, -0.1)
+```
+
+**Reverted.** The environment-level result was run ordering, not the setting: the three configs ran in sequence within each round, so "default" was
+always the first, coldest run of the pair. That is the same trap as the perf profile -- a plausible improvement, a measurement shaped so that the
+hypothesis could not lose.
+
+Two things carry forward. First, the honest step for a candidate like this is one A/B of *two binaries*, not a sweep of environment variables, because
+the env sweep cannot blind the ordering. Second, `clone3`'s 13% is most likely the one-time creation of 24 workers plus thread-pool growth, which a
+prefill with hundreds of small regions pays once and cannot amortise at all -- so the profile entry was real but not actionable, and the correct read of
+it is "threads exist", not "threads are being created repeatedly".
