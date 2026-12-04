@@ -3969,9 +3969,12 @@ gpu_q_skip:;
                                                 const float *, int, int, float *, int);
                         const double _q0 = (g_ph_on == 1 && omp_get_thread_num() == 0) ? omp_get_wtime() : 0.0;
                         int all = 1;
-                        /* Chunk at the lane's weight-stationary tile width, not 8. At 8 the run needed 6384 dispatches and
-                         * each costs ~4 ms of round trip, which WAS the whole prefill time (dispatch_time counted only the
-                         * submissions: 0.55 s). Wider chunks are the only way that cost falls. */
+                        /* Chunk at the lane's weight-stationary tile width. NOTE the original comment here claimed
+                         * "~4 ms of round trip" per dispatch and that it "WAS the whole prefill time" -- that figure was
+                         * inferred, and a fitted measurement (tools/vk_dispatch_probe.c, when idle) puts the marginal
+                         * dispatch at 23.4 us: 4620 dispatches = 0.11 s, not the prefill. Do not size chunks from the old
+                         * number; a per-call figure also folds in any upload, which is why an unresident tensor looks
+                         * milliseconds while a resident one is tens of microseconds. */
                         for (int g = 0; g < nt && all; g += 8) {
                             const int nn = (nt - g < 8) ? (nt - g) : 8;
                             const int rc = ((q8nt_sig)g_q_fn[9])((long long)sh.file_offset, src,
@@ -4253,9 +4256,12 @@ gpu_q_skip:;
                                                 const float *, int, int, float *, int);
                         const double _q0 = (g_ph_on == 1 && omp_get_thread_num() == 0) ? omp_get_wtime() : 0.0;
                         int all = 1;
-                        /* Chunk at the lane's weight-stationary tile width, not 8. At 8 the run needed 6384 dispatches and
-                         * each costs ~4 ms of round trip, which WAS the whole prefill time (dispatch_time counted only the
-                         * submissions: 0.55 s). Wider chunks are the only way that cost falls. */
+                        /* Chunk at the lane's weight-stationary tile width. NOTE the original comment here claimed
+                         * "~4 ms of round trip" per dispatch and that it "WAS the whole prefill time" -- that figure was
+                         * inferred, and a fitted measurement (tools/vk_dispatch_probe.c, when idle) puts the marginal
+                         * dispatch at 23.4 us: 4620 dispatches = 0.11 s, not the prefill. Do not size chunks from the old
+                         * number; a per-call figure also folds in any upload, which is why an unresident tensor looks
+                         * milliseconds while a resident one is tens of microseconds. */
                         for (int g = 0; g < nt && all; g += 8) {
                             const int nn = (nt - g < 8) ? (nt - g) : 8;
                             const int rc = ((q6nt_sig)g_q_fn[8])((long long)sh.file_offset, src,
