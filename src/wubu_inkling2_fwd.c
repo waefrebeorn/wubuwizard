@@ -144,6 +144,10 @@ double in2_w_card, in2_w_tokbody;   /* wall clock: the card visit itself, and th
 double in2_tk_route, in2_tk_region, in2_tk_zero;            /* >0 while a parallel row region is running: leaf timers must not accumulate */
 double in2_hires_now(void);
 double in2_ty_macs[256];
+/* Bytes of EXPERT WEIGHT actually read, per ggml type. in2_ty_macs * bpv cannot express this: it charges every expert row
+ * to every token, so a kernel that decodes one block and multiplies four rows looks identical to four separate reads. This
+ * counter is charged per CALL at the row rate times the number of times the weights are actually touched. */
+double in2_ph_bytes[256];
 double in2_lay_sec, in2_moe_sec;
 long in2_lay_n;
 double in2_unacc_sec;   /* visit wall not attributed to any of the eight phase slots */   /* how many times the layer macro actually ran -- counted, so a doubled timer shows up as a count */
@@ -1904,6 +1908,9 @@ static void in2_parts_dump(void)
                 100.0 * (tk > ms ? in2_tk_act : in2_ms_act) / den,
                 100.0 * (tk > ms ? in2_tk_dn : in2_ms_dn) / den,
                 100.0 * (tk > ms ? in2_tk_acc : in2_ms_acc) / den, den);
+    { double _tb = 0.0;
+      for (int q = 0; q < 256; ++q) _tb += in2_ph_bytes[q];
+      if (_tb > 0.0) fprintf(stderr, "\n    EXPW: %.1f G weight-elements touched by the grouped lane\n", _tb / 1e9); }
     if (getenv("IN2_CARDN")) {
         extern long in2_cardn_card, in2_cardn_got, in2_cardn_zero, in2_cardn_calls;
         fprintf(stderr, "CARDN total: experts asked %ld, taken by card %ld (%.1f%%), cpu fallback %ld (%.1f%%), visits with none %ld/%ld\n",
@@ -6330,6 +6337,9 @@ static int in2_moe_batch(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wu
             in2_ms_gath += in2_now() - _mt; _mt = in2_now();
 in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\n", il);
             const int64_t _gu_off = (int64_t) e * 2 * DFF * d;
+            /* weight bytes touched by this expert's gate_up: one read per 4-token chunk when the position kernel runs,
+             * one read per token when it does not. */
+            double _pub = 0.0;
             int _gu_gpu = 0;
             if (gu_np && gubase_g && nb >= 2) {
                 const int n_og = 2 * DFF;
@@ -6363,6 +6373,12 @@ in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\
                 _gu_gpu = (in2_moe_gpu_gate_up(ctx, &L->gate_up, _gu_off, Xe, nb, 2 * DFF, d, Ge,
                                                L->gate_up.info ? L->gate_up.info->ggml_type : -1) == 0);
             if (_gu_gpu) in2_moe_gpu_calls++; else in2_moe_cpu_calls++;
+            /* Exact count of weight ELEMENTS the gate_up touched: one row-set per 4-token chunk on the position kernel,
+             * one per token on the CPU multi-token call. No bits-per-weight assumption, so the ratio is the measurement. */
+            _pub = (_gu_gpu && gu_np && nb >= 2)
+                 ? (double) ((nb + 3) / 4) * (double) (2 * DFF) * (double) d
+                 : (double) nb * (double) (2 * DFF) * (double) d;
+            if (gty_g >= 0) in2_ph_bytes[gty_g] += _pub;
             if (!_gu_gpu && up_ok_g) {
                 /* the layer-level union already produced every one of this expert's rows */
                 for (int i = 0; i < nb; ++i)
@@ -6402,6 +6418,9 @@ in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\
                         ++in2_dn_grp_calls;
                     }
                 }
+                /* the position kernel walks 32 positions per slab read (MAXPOS), the CPU call one per token */
+                in2_ph_bytes[L->down.info ? L->down.info->ggml_type : 0] +=
+                    (_dn_g ? (double) ((nb + 31) / 32) : (double) nb) * (double) d * (double) DFF;
                 if (!_dn_g && in2_matvec_quant_nt(ctx, &L->down, (int64_t) e * d * DFF, Ae, nb, d, DFF, Oe)
                     != WUBU_INKLING2_OK) bad = 1;
                 in2_ms_dn += in2_now() - _mt; _mt = in2_now();

@@ -13420,3 +13420,28 @@ can work is a single launch whose `expo[]` names, for all 128 experts, the row b
 down kernel's `n_pos`-per-expert shape, which is exactly what `q2_0_gemm_m` already does and what measured 5.2-6.0x.
 
 `IN2_GU_NP` stays opt-in and off; nothing in the default path changed (22.5 s / 330 tokens, 8.67 tok/s decode).
+
+## Weight traffic, measured: the down graft cuts expert weight-elements touched 336.3 G -> 12.3 G (27x)
+
+`in2_ty_macs[i] * bpv[i]` cannot express batching: it charges every expert row to every token, so a kernel that decodes a block once
+and multiplies four rows is indistinguishable from four separate reads. Added `in2_ph_bytes[ty]`, charged per CALL at the row rate times
+the number of times the weights are actually touched, counting **weight ELEMENTS** rather than bytes so no bits-per-weight assumption
+enters the number. It prints as `EXPW` in the PARTS block.
+
+330-token prefill, grouped lane:
+
+```
+IN2_MOE_BATCH=1                 36.0 s   EXPW 336.3 G weight-elements touched
+IN2_MOE_BATCH=1 IN2_DN_GROUP=1  27.5 s   EXPW  12.3 G weight-elements touched
+```
+
+**27x less expert-weight traffic, and the wall clock moved with it (36.0 -> 27.5 s).** The down kernel walks 32 positions per slab
+read, so the down term collapses from one read per token to one per 32 tokens -- which is the whole reason `q2_0_gemm_m` measured
+5.2-6.0x in isolation. This is the first time the ledger's stated criterion (traffic, not milliseconds, is the prefill test) has been
+readable end to end, and it agrees with the clock instead of contradicting it.
+
+It also localises what is left precisely: after the graft, the remaining 12.3 G is almost all **gate_up**, which is still one read per
+token, and gate_up is 2x the weights of down per pair (2*DFF rows against DFF). Getting gate_up from 1 read/token to 1 read/4 tokens
+would put total traffic near 4 G; to 1 read/32 tokens, near 1.5 G. The 4-row attempt already failed for a different reason (15,360
+submissions), so the shape that matters is the one the down kernel proved: **one submission per layer with a position chunk**, not one
+submission per expert-chunk.
