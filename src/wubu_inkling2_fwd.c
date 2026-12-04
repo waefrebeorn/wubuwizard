@@ -3690,7 +3690,11 @@ gpu_q_skip:;
         static int vk_k = -1;
         /* OPT-IN (IN2_K_GPU=1) until the residency miss below is fixed: as wired it re-repacks every call and runs
          * 0.13 tok/s (61 s for 8 tokens), so it must not be the default. */
-        if (vk_k < 0) { const char *ev = getenv("IN2_K_GPU"); vk_k = ev ? (atoi(ev) != 0) : 0; }
+        /* DEFAULT ON: measured faster AND parity-checked (IN2_KPARITY on a dispatched row: worst rel 1.09e-6/2.04e-6/
+         * 2.05e-5 across 8 rows), at 128 tokens: moe 7.599 s vs 8.858 s = 59.4 vs 69.2 ms/token, nt_impl -47%.
+         * The token stream differs from the CPU stream because 96 matvecs x 24 layers at 1e-6 moves a peaked argmax --
+         * the same reason the Q8 lane was judged on parity rather than token identity. IN2_K_GPU=0 restores the CPU. */
+        if (vk_k < 0) { const char *ev = getenv("IN2_K_GPU"); vk_k = ev ? (atoi(ev) != 0) : 1; }
         if (vk_k) {
             const long long rbK = gguf_raw_size(ty, n_in);
             const unsigned char *mk = wubu_inkling2_map_ptr(ctx, t);
@@ -4382,8 +4386,27 @@ int in2_matvec_nt(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                 }
                 if (slot >= 0 && kslab[slot].buf && kslab[slot].bytes == want) mk = kslab[slot].buf;
             }
-            if (mk && rbK > 0 && wubu_vk_matvec((long long) t->file_offset, mk, tky, n_out, n_in, X, Y))
+            if (mk && rbK > 0 && wubu_vk_matvec((long long) t->file_offset, mk, tky, n_out, n_in, X, Y)) {
+                /* DISPATCHED-row parity: the repack matches the CPU dot to 1e-7 (IN2_KPARITY), so if the card's own
+                 * output does not, the fault is in the kernel/dispatch and not the layout. One shot per type. */
+                if (getenv("IN2_KPARITY")) {
+                    static int pseen[256];
+                    if (!pseen[tky & 255]) {
+                        pseen[tky & 255] = 1;
+                        static float ref[8];
+                        const int nrow = n_out < 8 ? n_out : 8;
+                        if (in2_matvec_quant_impl(ctx, t, 0, X, nrow, n_in, ref) == WUBU_INKLING2_OK) {
+                            double worst = 0.0; int worstr = 0;
+                            for (int r = 0; r < nrow; ++r) {
+                                const double rel = fabs((double) Y[r] - (double) ref[r]) / (fabs((double) ref[r]) + 1e-9);
+                                if (rel > worst) { worst = rel; worstr = r; }
+                            }
+                            fprintf(stderr, "KDISP ty=%d n_in=%d rows=%d worst_rel=%.3e at row %d\n", tky, n_in, nrow, worst, worstr);
+                        }
+                    }
+                }
                 return WUBU_INKLING2_OK;
+            }
         }
     }
     { static int once; if (!once && getenv("IN2_NESTCHK")) { once = 1;

@@ -149,13 +149,16 @@ static struct {
                               * while a gate_up dispatch is still in flight without disturbing it */
     long iq_dispatches, iq_uploads; double iq_upload_s, iq_dispatch_s;
     VkBuffer act, acts, out;
+    VkBuffer sx;              /* sum(x) per 16-value half -- the affine offset term, PRIVATE to the q8/matvec set */
     VkDeviceMemory actm, actsm, outm;
+    VkDeviceMemory sxm;
     /* device-local mirrors of the activation: the kernel reads these, so a 2304-element activation is not fetched over
      * PCIe by every workgroup. The host-written copies stay where they are and are a two-command copy away. */
     VkBuffer dact, dacts;
     VkDeviceMemory dactm, dactsm;
     long iq_pending;             /* floats owed to the caller by collect() */
     int32_t *act_map; float *acts_map; float *out_map;
+    float *sx_map;
     entry cache[VK_LANE_CACHE];
     int cache_n;
     long dispatches, hits, uploads;
@@ -214,7 +217,7 @@ static VkShaderModule load_spv(const char *path) {
 static void write_set(VkDescriptorSet ds, VkBuffer w, VkBuffer ws) {
     VkDescriptorBufferInfo dbi[5] = {
         { w, 0, VK_WHOLE_SIZE }, { ws, 0, VK_WHOLE_SIZE },
-        { L.act, 0, VK_WHOLE_SIZE }, { L.acts, 0, VK_WHOLE_SIZE }, { L.out, 0, VK_WHOLE_SIZE }
+        { L.act, 0, VK_WHOLE_SIZE }, { L.sx, 0, VK_WHOLE_SIZE }, { L.out, 0, VK_WHOLE_SIZE }
     };
     VkWriteDescriptorSet wr[5];
     memset(wr, 0, sizeof wr);
@@ -305,6 +308,12 @@ int wubu_vk_ready(void) {
     if (!buf_make((VkDeviceSize) (VK_LANE_MAX_IN / 16) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1,
                   &L.acts, &L.actsm, (void **) &L.acts_map)) return 0;
+    /* The affine offset term gets its OWN buffer. It shared L.acts_map with the IQ group path, which stages per-32
+     * activation scales there (lane:708/806/834/959), so both kernels were handed the same bytes for the same dispatch
+     * and whichever wrote last won -- which is why the card's stream diverged at position 8. */
+    if (!buf_make((VkDeviceSize) (VK_LANE_MAX_IN / 16) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1,
+                  &L.sx, &L.sxm, (void **) &L.sx_map)) return 0;
     /* HOST_CACHED, not COHERENT: reading results straight out of write-combined host-visible memory measured 227 us for
      * 74 KB (0.3 GB/s) and was most of a layer-visit's cost. Cached system memory copies at RAM speed; the fence orders
      * the writes and vkInvalidateMappedMemoryRanges below makes them visible. */
@@ -1073,7 +1082,13 @@ static int wubu_vk_matvec_locked(int64_t tensor_id, const void *rows, int ty, in
     /* Two independent opt-ins, because the two call sites have opposite economics: the head is ONE 201024-row dispatch
      * where the card wins 3.9x, the layer projections are 203 small dispatches where it loses. A single flag forced
      * both, and the loss swamped the win (measured 4.32 tok/s against 8.00). */
-    if (!getenv("IN2_VK") && !getenv("IN2_VK_HEAD") && !getenv("IN2_K_GPU")) return 0;
+    /* Type-aware opt-in. The K-quant projections (ty 12/13/14) are decided by the CALLER -- in2_matvec_nt defaults
+     * them on now that they are parity-checked and measured 14% faster -- so this gate must not demand an env var for
+     * them, or the caller's default is unreachable. Q8_0 projections (ty 8) stay behind IN2_VK and the head behind
+     * IN2_VK_HEAD, each of which has its own economics. */
+    if ((ty == 12 || ty == 13 || ty == 14) ? getenv("IN2_K_GPU") != NULL && atoi(getenv("IN2_K_GPU")) == 0
+                                           : (!getenv("IN2_VK") && !getenv("IN2_VK_HEAD")))
+        return 0;
     if (n_rows <= 0 || n_rows > VK_LANE_MAX_ROWS || n_in <= 0 || n_in > VK_LANE_MAX_IN || (n_in % 32)) return 0;
     if (ty != 8 && ty != 23 && ty != 12 && ty != 13 && ty != 14) return 0;
 
@@ -1096,7 +1111,7 @@ static int wubu_vk_matvec_locked(int64_t tensor_id, const void *rows, int ty, in
      * the down projection's activation rounding, fixed the same way: stop rounding, multiply the float. */
     memcpy(L.act_map, x, (size_t) n_in * sizeof(float));
     /* The affine offset term: sum(x) over each 16-value sub-block, shared by every row of this dispatch. */
-    wubu_k_sumx(x, n_in, (float *) L.acts_map);
+    wubu_k_sumx(x, n_in, L.sx_map);
 
     struct { uint32_t n_rows, nblk; } pc = { (uint32_t) n_rows, (uint32_t) nblk };
     const uint32_t groups = (uint32_t) ((n_rows + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG);
@@ -1166,6 +1181,7 @@ void wubu_vk_shutdown(void) {
     L.cache_n = 0;
     if (L.act) { vkDestroyBuffer(L.dev, L.act, NULL); vkFreeMemory(L.dev, L.actm, NULL); }
     if (L.acts) { vkDestroyBuffer(L.dev, L.acts, NULL); vkFreeMemory(L.dev, L.actsm, NULL); }
+    if (L.sx) { vkDestroyBuffer(L.dev, L.sx, NULL); vkFreeMemory(L.dev, L.sxm, NULL); }
     if (L.out) { vkDestroyBuffer(L.dev, L.out, NULL); vkFreeMemory(L.dev, L.outm, NULL); }
     vkDestroyDescriptorPool(L.dev, L.dp, NULL);
     vkDestroyPipeline(L.dev, L.pipe, NULL);

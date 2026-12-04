@@ -9525,3 +9525,31 @@ buffer, not a share.
 
 So: the thread-safety fix is real and kept; the numbers are flat but for the right reason; and the divergence has one
 suspect with a concrete mechanism.
+
+## K-quant projections are ON by default: 71.2 -> 60.6 ms/token (median of 3), parity 2e-5
+
+The three things that had to be true all are, each measured rather than asserted:
+
+1. **The repack is faithful.** wubu_k_repack vs the engine's own K-quant dot, no GPU: 4.048e-07 (Q6_K), 1.991e-06
+   (Q4_K), 1.754e-07 (Q5_K).
+2. **The dispatched output is faithful too.** IN2_KPARITY against in2_matvec_quant_impl on a row the CARD produced,
+   8 rows each: worst rel **1.091e-06 / 2.036e-06 / 2.051e-05**. So the kernel and the affine term are right, and the
+   earlier token divergence is float association moving a peaked argmax -- the same reason the Q8_0 lane was judged on
+   parity, not token identity.
+3. **It is faster.** Medians of 3, 128 tokens, same session, AC power:
+
+```
+CARD  8.218 / 7.688 / 7.751  -> 7.751 s = 60.6 ms/token   nt_impl 3.400
+CPU   9.115 / 9.123 / 8.457  -> 9.115 s = 71.2 ms/token   nt_impl 4.330
+```
+
+**14.97% faster on the moe, nt_impl -21%.** Default is on; `IN2_K_GPU=0` restores the CPU stream.
+
+Two wrong suspects were eliminated on the way, both by measurement rather than argument: the segfault was **thread
+safety** (the validation layer named it: UNASSIGNED-Threading-MultipleThreads-Write plus four VUIDs, fixed by an
+external-synchronisation mutex, which the Vulkan spec requires for a VkQueue and a recording command buffer), and the
+`L.acts` buffer collision was **not** the cause of the divergence -- moving sum(x) to its own buffer changed nothing,
+because the kernel was already correct.
+
+The lesson worth keeping: I proposed three causes for the crash (buffer sizing, dispatch geometry, shared buffer) and all
+three were wrong; the validation layer answered it in one run. Ask the tool that knows, first.
