@@ -10341,3 +10341,31 @@ half, so the counter now tracks every check: **0/8**.
 
 Remaining for an end-to-end Qwen4 SSM layer: the `ssm_in` projection and (x,z) split, and the `ssm_x`/`ssm_dt` projections
 that produce dt, B and C -- all dense matvecs over quantised weights, i.e. the part this engine already does.
+
+## Sparse indexer: exact top-k selection, gated (6/6) -- the second Qwen4 subsystem starts here
+
+Qwen4's 10 full-attention layers pick `indexer.top_k = 2048` entries out of a pool compressed 4:1
+(`attention.compress_ratios` = 4 on exactly the non-recurrent layers), and DeepSeek-V4 documents the same construction --
+CSA, `compress_rate_csa` default **4**, a Lightning Indexer gathering the top `index_topk` blocks. Two independent models
+landing on the same 4:1 pool plus block top-k is a strong signal the shape is right and not a Qwen4 quirk.
+
+`src/wubu_topk.c` implements the selection core: min-heap of size k, **O(n log k) time and O(k) memory**, so it does not
+care whether the context is 8k or 1M. A full sort would be O(n log n) *and* need an n-element index array -- at 250k
+pooled entries per query, per layer, per token that is the difference between fitting in cache and thrashing.
+
+**Ties resolve to the LOWER index, stated in the header.** Without a rule, two runs on identical input can pick different
+blocks, which makes parity testing impossible and turns a numerical difference into an unreproducible one. The gate
+therefore includes inputs drawn from only 3-7 distinct values, where ties are dense and a wrong tie-break cannot hide:
+
+```
+n=1000    k=33    vals=0   PASS      n=1000    k=33    vals=3   PASS
+n=64      k=64    vals=5   PASS      n=17      k=1     vals=2   PASS
+n=200000  k=2048  vals=0   PASS      n=5000    k=2048  vals=7   PASS
+TOPK GATE PASSED (0/6 checks)
+```
+
+The 200,000 x 2048 row is the real scale: a 1M-token context at 4:1 pooling is 250k entries against a 2048 budget.
+
+Still missing for the indexer: the scoring pass itself (queries against the pooled keys, 4 heads x 128 dims, with the
+per-head weights) and the pool construction. Both are dots and reductions the engine already has; the selection was the
+part whose exactness decides whether the layer attends to the same blocks twice in a row.

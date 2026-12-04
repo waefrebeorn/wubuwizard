@@ -1626,3 +1626,7 @@ model_arch_probe: tools/model_arch_probe.c src/wubu_model_arch.c src/wubu_wall.c
 # Gate for the Mamba-2 scan core: float path vs its double-precision reference, plus state carry across calls.
 mamba2_test: tools/mamba2_test.c src/wubu_mamba2.c
 	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS) -lm
+
+# Gate for the sparse indexer's selection core: heap top-k vs brute force, dense ties included.
+topk_test: tools/topk_test.c src/wubu_topk.c
+	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS) -lm
