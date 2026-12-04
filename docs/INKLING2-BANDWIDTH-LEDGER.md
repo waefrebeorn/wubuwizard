@@ -9267,3 +9267,32 @@ per 128 tokens when it goes away). That is the work Vulkan now has to take back,
 Vulkan matvec entry point is not being used for projections at all -- the projections are CPU-resident.
 
 Vulkan is faster than CPU-only when it does answer: 71.3 ms/token against 95.8.
+
+## VULKAN ONLY: CUDA deleted, not disabled
+
+The backend rule is now structural rather than a default. Deleted from `src/wubu_inkling2_fwd.c`:
+
+- `in2_gpu_gemm_try` and every residency form it reached (113 lines) -- it was a dlsym that aborted the process when the
+  symbol was missing, which is not a fallback.
+- the entire CUDA tail of `in2_moe_gpu_group_u` (164 lines): the pq4/q8_K slab staging, the ty==19 multi-expert
+  submission and the ty16/17/22 multi-expert submission.
+- the multi-expert down's CUDA entry (the `fnm` ternary), the q2q8 `fn42` path, and the fresh-slab probe that called it.
+
+Three doors are shut, so nothing can reopen it by configuration:
+
+| door | before | now |
+|---|---|---|
+| `in2_cuda_mod()` (dlopen handle) | opened libwubu_cuda | `return NULL` |
+| `in2_qsym()` (LoadLibraryA loader) | loaded wubu_cuda.dll | `return NULL` |
+| `in2_qsym_any()` (symbol lookup) | GetProcAddress | `return NULL` |
+
+Every `wubu_cuda_*` weak extern is NULL precisely because nothing is ever dlopen'd, so each call site reads "not
+available" and falls to the CPU -- the oracle the token stream follows.
+
+Verified after the cuts: tokens are exactly the CPU oracle's
+(`100 200 300 68014 68025 220 16 13 220 6085 140133 2369 ...`), moe **64.1 ms/token** (median of 3 at 128 tokens:
+8.207 s), 0 zombies, build clean.
+
+That is 1.9 ms/token slower than the CUDA-assisted path was (62.2), and the 1.9 ms is the price of not running a second
+backend whose answers did not match the f32 owners. Vulkan plus CPU is now 33 % faster than CPU alone (64.1 vs 95.8
+ms/token), so the lane is carrying its weight.

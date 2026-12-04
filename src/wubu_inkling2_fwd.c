@@ -1027,170 +1027,11 @@ static int in2_moe_gpu_group_u(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *i
             return 1;
         }
     }
-    if (((ty == 16 && !grp) || (ty != 16 && ty != 19)) || got <= 0 || got > 8 || n_out <= 0) {
-        if (getenv("IN2_GRPWHY")) {
-            static long _d_ty = 0, _d_got = 0, _d_mod = 0;
-            if (!grp) ++_d_mod; else if (ty != 16) ++_d_ty; else ++_d_got;
-            static long _n = 0;
-            if ((++_n % 64) == 0)
-                fprintf(stderr, "GRPWHY declines=%ld (no_sym=%ld ty!=16=%ld got_out_of_range=%ld) last ty=%d got=%d n_out=%d\n",
-                        _n, _d_mod, _d_ty, _d_got, ty, got, n_out);
-        }
-        return 0;
-    }
-    if (!getenv("IN2_MOE_GROUP")) return 0;
-    if (ty == 19) {
-        /* IQ1_S carries 65 % of the gate/up layers and had no route into this function at all: the guard accepted only ty16, so two
-         * thirds of the expert work fell back to the CPU no matter how the group path was configured. Its card kernel is already
-         * proven (tools/gpu_iq1s_parity: rel=1.05e-07 against an independently written Python oracle) and measures 2.6x the
-         * eight-thread CPU path (110.99 vs 42.7 G weights/s), so the wiring is one submission per expert through the type-dispatching
-         * lane -- reusing wubu_cuda_lane_submit case 19 rather than growing a third kernel. */
-        const int64_t rb19 = gguf_raw_size(ty, d);
-        const unsigned char *b19 = wubu_inkling2_map_ptr(ctx, t);
-        if (rb19 <= 0 || !b19 || n_out <= 0 || d <= 0) return 0;
-        static in2_submit_fn ls = NULL;
-        static int up19 = 0;
-        if (!ls) { void *m = in2_cuda_mod(); ls = m ? (in2_submit_fn) dlsym(m, "wubu_cuda_lane_submit") : NULL; }
-        if (!ls) return 0;
-        if (!up19) {
-            void *m = in2_cuda_mod();
-            in2_upload_fn u = m ? (in2_upload_fn) dlsym(m, "wubu_cuda_upload_iq1s") : NULL;
-            if (!u || u(wubu_iq1s_grid()) != 0) return 0;   /* no grid -> no lane; the CPU path is the fallback, never a guess */
-            up19 = 1;
-        }
-        /* One submission for the whole layer-visit. Per-expert submission was tried first and made decode WORSE (9.9 vs 10.4
-         * tok/s): 8 x 0.048 ms of synchronisation beats the saving. The multi entry point keeps the slabs resident, uploads the
-         * activation once and joins once. */
-        static in2_multi19_fn mul19 = NULL;
-        if (!mul19) { void *m = in2_cuda_mod(); mul19 = m ? (in2_multi19_fn) dlsym(m, "wubu_cuda_resident_iq1s_multi") : NULL; }
-        if (!mul19) return 0;
-        long long ids19[8]; const void *ws19[8]; unsigned long long wb19[8];
-        const float *xs19[8]; float *ys19[8];
-        for (int k = 0; k < got; ++k) {
-            const int e = idx[k];
-            ids19[k] = 0x6100 + (long long) ((uintptr_t) t & 0xffff) * 256 + e;
-            ws19[k] = b19 + (int64_t) e * (int64_t) n_out * rb19;
-            wb19[k] = (unsigned long long) ((int64_t) n_out * rb19);
-            /* Same reason the ty16 path does this: without touching the pages first the cold-fault cost is ~0.8 ms a call, and
-             * 8 experts x 48 layer-visits is ~300 ms a token. Measured by leaving it out: decode 8.97/8.59/9.12 with the card
-             * against 10.52/10.54/10.55 on pure CPU, i.e. the lane losing to the work it had just removed. */
-            if (!getenv("IN2_MOE_GPU_PREFAULT") || atoi(getenv("IN2_MOE_GPU_PREFAULT")) != 0) {
-                const long pg = sysconf(_SC_PAGESIZE);
-                if (pg > 0) {
-                    const unsigned char *a = (const unsigned char *) ((uintptr_t) ws19[k] & ~(uintptr_t) (pg - 1));
-                    const unsigned char *b = (const unsigned char *) ws19[k] + wb19[k];
-                    madvise((void *) a, (size_t) (b - a), MADV_WILLNEED);
-                }
-            }
-            xs19[k] = x;
-            ys19[k] = G + (size_t) k * (size_t) n_out;
-        }
-        return mul19(got, ids19, ws19, wb19, xs19, d, ys19, n_out) == 0;
-    }
-    const int64_t rb = gguf_raw_size(ty, d);
-    const unsigned char *base = wubu_inkling2_map_ptr(ctx, t);
-    if (getenv("IN2_GRP_PARITY"))
-        fprintf(stderr, "GRPTYPE ty=%d d=%d n_out=%d rb=%lld (66/block expect %lld) got=%d\n",
-                ty, d, n_out, (long long) rb, (long long) (((int64_t) d / 256) * 66), got);
-    if (rb <= 0 || !base) return 0;
-    long long ids[8];
-    const void *ws[8];
-    unsigned long long wbs[8];
-    float *ys[8];
-    for (int k = 0; k < got; ++k) {
-        const int e = idx[k];
-        ids[k] = 0x6000 + (long long) ((uintptr_t) t & 0xffff) * 256 + e;
-        ws[k] = base + (int64_t) e * (int64_t) n_out * rb;
-        wbs[k] = (unsigned long long) ((int64_t) n_out * rb);
-        ys[k] = G + (size_t) k * (size_t) n_out;
-        /* Ask for the slab's pages before the card touches them. Without this the measured cold-fault cost is ~0.8 ms a call,
-         * and 8 experts x 24 layers is ~150 ms a token -- which is exactly the 1.66 s of extra "region" the first group
-         * measurement showed. The per-expert path already does this; the group path shipped without it. */
-        if (!getenv("IN2_MOE_GPU_PREFAULT") || atoi(getenv("IN2_MOE_GPU_PREFAULT")) != 0) {
-            const long pg = sysconf(_SC_PAGESIZE);
-            if (pg > 0) {
-                const unsigned char *a = (const unsigned char *) ((uintptr_t) ws[k] & ~(uintptr_t) (pg - 1));
-                const unsigned char *b = (const unsigned char *) ws[k] + wbs[k];
-                madvise((void *) a, (size_t) (b - a), MADV_WILLNEED);
-            }
-        }
-    }
-    /* THE PARITY FIX: the host path dots against a q8_K-quantised activation, so the card must see the same activation or it
-     * is answering a slightly different question (which is why tokens diverged: the card was more accurate than the model the
-     * oracle was built from). Round x through q8_K ONCE per layer -- shared by all eight experts -- and hand the card that.
-     * 2304 elements a layer is nothing next to 8 expert matrices. */
-    float *xq = NULL;
-    /* PROVEN DEFAULT: with QUANT off the card answers a different question (f32 activation vs the host path's q8_K) and diverges
-     * by ~2 %, which reads as a card defect. With it on, GRPPARITY is 1.8e-07 (f32 rounding only). So the group path quantises unless
-     * explicitly told not to -- a switch that produces the wrong answer must not be the default. */
-    if (!getenv("IN2_MOE_GROUP_NOQUANT")) {   /* MOE_GROUP_QUANT_DEFAULT */
-        const int nbk = d / 256;
-        if (nbk > 0 && (d % 256) == 0) {
-            block_q8_K *qb = (block_q8_K *) malloc(sizeof(block_q8_K) * (size_t) nbk);
-            xq = (float *) malloc(sizeof(float) * (size_t) d);
-            if (qb && xq) {
-                quantize_row_q8_K(x, qb, d);
-                for (int b = 0; b < nbk; ++b)
-                    for (int i = 0; i < 256; ++i) xq[b * 256 + i] = (float) qb[b].qs[i] * qb[b].d;
-            } else { free(xq); xq = NULL; }
-            free(qb);
-        }
-    }
-    /* q8_K-input path: quantise once, hand the BLOCKS over, and let the kernel do the integer dot the host path does.
-     * No dequantisation round-trip, and the card then computes the same arithmetic as the CPU by construction. */
-    block_q8_K *qb8 = NULL;
-    /* Same weak-extern trap as above: these resolve to NULL because the library is dlopen'd, never linked. Both the q8_K path
-     * and the fused variant were dead for exactly that reason -- `qb8` stayed NULL, so `use_fused` could never be true. */
-    typedef int (*q8k_fn)(int, const long long *, const void *const *, const unsigned long long *,
-                          const void *, int, float *const *, int);
-    static q8k_fn f_q8k, f_fused;
-    if (!f_q8k) { void *mm = in2_cuda_mod();
-                  f_q8k = mm ? (q8k_fn) dlsym(mm, "wubu_cuda_resident_iq2_group_q8k") : 0;
-                  f_fused = mm ? (q8k_fn) dlsym(mm, "wubu_cuda_resident_iq2_group_q8k_fused") : 0; }
-    extern int wubu_cuda_resident_iq2_group_q8k(int, const long long *, const void *const *,
-                                                const unsigned long long *, const void *, int, float *const *, int)
-        __attribute__((weak));
-    /* ONE ARITHMETIC. The hi/lo packing is exact, so the integer dot is the only dot: build the q8_K blocks unconditionally and
-     * run the fused kernel. The float-input variant is what produced a 2 % divergence and an expensive re-derivation of parity --
-     * two arithmetics for one matrix, with the exact one selectable only by a flag nobody set. It is gone from the path. */
-    if (f_fused && (d % 256) == 0) {   /* ONE ARITHMETIC */
-        qb8 = (block_q8_K *) malloc(sizeof(block_q8_K) * (size_t) (d / 256));
-        if (qb8) quantize_row_q8_K(x, qb8, d);
-    }
-    extern int wubu_cuda_resident_iq2_group_q8k_fused(int, const long long *, const void *const *,
-                                                      const unsigned long long *, const void *, int, float *const *, int)
-        __attribute__((weak));
-    /* Q8K WITHOUT FUSED SEGFAULTS (exit 139, reproduced on 8 tokens): the non-fused q8_K kernel is broken, the fused one is not
-     * (rel 1.614e-07). So the safe choice is not offered -- asking for q8_K gets the fused kernel, and the crashing combination is
-     * unreachable rather than merely discouraged. */
-    const int use_fused = qb8 && f_fused;
-    const double _t0 = in2_now();
-    const int _rc = use_fused
-        ? f_fused(got, ids, ws, wbs, qb8, d, ys, n_out)
-        : (qb8
-           ? wubu_cuda_resident_iq2_group_q8k(got, ids, ws, wbs, qb8, d, ys, n_out)
-           : grp(got, ids, ws, wbs, xq ? xq : x, d, ys, n_out));
-    free(qb8);
-    free(xq);
-    /* Per-call cost, printed as first/max/recent so a residency hit is visibly different from a per-call upload. A first call
-     * that is 100x the rest means the slab upload is one-off; a flat profile means every call is paying it. */
-    {
-        static long n_calls = 0; static long ntok = 0; static double stok = 0;
-        static double sum = 0, mx = 0, first = -1;
-        const double dt = in2_now() - _t0;
-        if (first < 0) first = dt;
-        sum += dt; ++n_calls;
-        stok += dt;
-        if (++ntok == 24) {
-            if (getenv("IN2_GRP_TOT")) fprintf(stderr, "GRPTOK %.3f ms per token (24 layers)\n", stok * 1e3);
-            stok = 0; ntok = 0;
-        }
-        if (dt > mx) mx = dt;
-        if (n_calls % 64 == 0)
-            fprintf(stderr, "GRPCALL n=%ld avg=%.2f ms max=%.2f ms first=%.2f ms last=%.2f ms rc=%d\n",
-                    n_calls, sum * 1e3 / (double) n_calls, mx * 1e3, first * 1e3, dt * 1e3, _rc);
-    }
-    return _rc == 0 ? 1 : 0;
+    /* VULKAN ONLY. Everything from here to the end of the function used to be the CUDA group: the pq4/q8_K slab staging,
+     * the ty==19 multi-expert submission and the ty16/17/22 multi-expert submission, all resolved by dlsym out of
+     * libwubu_cuda. The Vulkan lane above is the card path now, and it declines by returning 0, so the CPU -- the oracle
+     * the token stream actually follows -- is the only fallback. Nothing here can silently answer for a layer again. */
+    return 0;
 }
 
 long in2_moe_gpu_calls = 0, in2_moe_cpu_calls = 0;
@@ -2180,60 +2021,19 @@ static void *in2_qsym(int ty);
 /* Resolve any other entry point from the same lane library (the handle is created once, in in2_qsym). */
 static void *in2_qsym_any(const char *sym)
 {
-    if (!g_q_tried) (void)in2_qsym(42);
-    return (g_q_h && sym) ? (void *)(size_t)GetProcAddress(g_q_h, sym) : NULL;
+    /* VULKAN ONLY: CUDA is not a backend of this engine any more, so no symbol is ever handed out. Returning NULL here
+     * switches off every GPU form reached through it at once -- the q2q8 n_t= path, the multi-expert down, the nvfp4
+     * entry -- and each of those call sites already treats NULL as "decline" and falls to the CPU. */
+    (void) sym; (void) g_q_h; (void) g_q_tried;
+    return NULL;
 }
 
 static void *in2_qsym(int ty)
 {
-    if (!g_q_tried) {
-        g_q_tried = 1;
-        const char *nm = getenv("IN2_CUDA_DLL");
-        HMODULE h = LoadLibraryA(nm && nm[0] ? nm : "wubu_cuda.dll");
-        /* A .so that does not load must SAY SO. Measured twice this session: an undefined symbol made dlopen fail and
-         * every "GPU" number afterwards was the CPU path, silently, with the flag set. An instrument that did not load
-         * is not evidence, and it cannot be allowed to look like one. */
-        if (!h) {
-            /* No DLL on Linux: bind the kernels that are already linked in, instead of giving up. This is the whole reason
-             * the GPU lane measured as "no faster than CPU" -- it never ran at all. */
-            g_q_fn[0] = (void *)(size_t) wubu_cuda_resident_q8_matvec;
-            g_q_fn[1] = (void *)(size_t) wubu_cuda_resident_q6k_matvec;
-            g_q_fn[2] = (void *)(size_t) wubu_cuda_resident_iq2_matvec;
-            g_q_fn[3] = (void *)(size_t) wubu_cuda_resident_iq4xs_matvec;
-            g_q_fn[4] = (void *)(size_t) wubu_cuda_resident_q2_matvec;
-            g_q_fn[5] = (void *)(size_t) wubu_cuda_resident_iq2s_matvec;
-            g_q_fn[6] = (void *)(size_t) wubu_cuda_resident_q4k_matvec;
-            g_q_fn[7] = (void *)(size_t) wubu_cuda_resident_q5k_matvec;
-            {   /* the card has never been initialised by this engine: warm it once, here, where the pointers are bound */
-                static int warmed = 0;
-                if (!warmed) { warmed = 1; if (wubu_cuda_iq2_warm) wubu_cuda_iq2_warm(); }
-            }
-            if (getenv("IN2_GPU_Q")) {
-                int bound = 0; for (int i = 0; i < 8; ++i) if (g_q_fn[i]) ++bound;
-                fprintf(stderr, "GPU_Q: no DLL, bound %d/8 linked resident kernels\n", bound);
-            }
-        }
-        if (h) {
-            g_q_h = h;
-            g_q_fn[0] = (void *)(size_t)GetProcAddress(h, "wubu_cuda_resident_q8_matvec");
-            g_q_fn[1] = (void *)(size_t)GetProcAddress(h, "wubu_cuda_resident_q6k_matvec");
-            g_q_fn[2] = (void *)(size_t)GetProcAddress(h, "wubu_cuda_resident_iq2_matvec");
-            /* ty=23 IQ4_XS is the HEAD: 2304 x 201024, one dense GEMM, 463 M MAC per token. It was the largest single
-             * dot product in the engine and it was not on the GPU at all. */
-            g_q_fn[3] = (void *)(size_t)GetProcAddress(h, "wubu_cuda_resident_iq4xs_matvec");
-            /* ty=42 Q2_0 is 19.1% of the model by weight -- the largest single type -- and it has no CPU fused dot at
-             * all, so the CPU path dequantises each row to f32 before dotting it. */
-            g_q_fn[4] = (void *)(size_t)GetProcAddress(h, "wubu_cuda_resident_q2_matvec");
-            g_q_fn[5] = (void *)(size_t)GetProcAddress(h, "wubu_cuda_resident_iq2s_matvec");
-            g_q_fn[6] = (void *)(size_t)GetProcAddress(h, "wubu_cuda_resident_q4k_matvec");
-            g_q_fn[7] = (void *)(size_t)GetProcAddress(h, "wubu_cuda_resident_q5k_matvec");
-            g_q_fn[8] = (void *)(size_t)GetProcAddress(h, "wubu_cuda_resident_q6k_nt");
-            g_q_fn[9] = (void *)(size_t)GetProcAddress(h, "wubu_cuda_resident_q8_nt");
-        }
-    }
-    return (ty == 8) ? g_q_fn[0] : (ty == 14) ? g_q_fn[1] : (ty == 16) ? g_q_fn[2]
-         : (ty == 23) ? g_q_fn[3] : (ty == 42) ? g_q_fn[4] : (ty == 22) ? g_q_fn[5]
-         : (ty == 12) ? g_q_fn[6] : (ty == 13) ? g_q_fn[7] : NULL;
+    /* VULKAN ONLY. This was the other CUDA door: a LoadLibraryA("wubu_cuda.dll") loader kept for the shim. It is shut. */
+    (void) ty;
+    g_q_tried = 1;
+    return NULL;
 }
 
 
@@ -2292,120 +2092,10 @@ static long in2_gemv_min_macs(void)
  * Under IN2_GPU_GEMM there is NO CPU fallback: a card failure aborts, because a silent fallback makes every timing CPU-bound
  * by construction and that is how a "GPU" number was published about a path that was 88 % CPU. */
 static void *in2_cuda_mod(void);   /* sole owner of the CUDA dlopen handle; defined far below */
-static int in2_gpu_gemm_try(int ty, const void *w, int64_t rb, int n_in, int n_out,
-                            const float *X, int nt, float *Y)
-{
-    const char *e = getenv("IN2_GPU_GEMM");
-    const int min = e ? atoi(e) : 0;
-    if (min <= 0 || nt < min || ty <= 0) return 0;
-    if (!w || n_in <= 0 || n_out <= 0 || rb <= 0) return 0;
-    /* Default to ty14: that is the one type whose dequantiser is proven against the oracle (gguf_reader.c:1004). Other types
-     * come back when their own parity exists, rather than being switched on with the whole engine as the test. */
-    if (ty != 14 && ty != 19 && !getenv("IN2_GPU_ALLTY")) return 0;
-    static int (*fn)(const float *, int, int, const float *, int, float *);
-    static int tried;
-    if (!tried) {
-        tried = 1;
-        void *m = in2_cuda_mod();
-        fn = m ? (int (*)(const float *, int, int, const float *, int, float *)) dlsym(m, "wubu_cuda_gemm_f32") : 0;
-        if (!fn) { fprintf(stderr, "[GPU_GEMM] FATAL: library does not export wubu_cuda_gemm_f32\n"); abort(); }
-        { Dl_info di; if (dladdr((void *) fn, &di) && di.dli_fname)
-              fprintf(stderr, "[GPU_GEMM] gemm_f32 resolved to %p in %s (+0x%lx)\n", (void *) fn, di.dli_fname,
-                      (unsigned long) ((const char *) fn - (const char *) di.dli_fbase));
-          else fprintf(stderr, "[GPU_GEMM] gemm_f32 at %p (dladdr found no file)\n", (void *) fn); }
-    }
-    /* ty14 has a card-side dequantiser, so its weights cross the bus as quantised bytes only (1.06 GB/token instead of
-     * 2.1 GB): no host dequant, no f32 weight upload. */
-    static int (*fnq)(const void *, long long, int, int, const float *, int, float *);
-    if (!fnq) { void *m2 = in2_cuda_mod(); fnq = m2 ? (int (*)(const void *, long long, int, int, const float *, int, float *))
-                                                         dlsym(m2, "wubu_cuda_gemm_q6k") : 0; }
-    /* RESIDENT: the tensor crosses the bus once, is expanded to f32 in VRAM once, and every later projection GEMMs against it.
-     * This is the architecture difference measured against llama.cpp and Strata; per-call uploads were proven useless (2.4 %). */
-    static int (*fnr)(const void *, const void *, long long, int, int, const float *, int, float *, int *);
-    if (!fnr) { void *m3 = in2_cuda_mod();
-                fnr = m3 ? (int (*)(const void *, const void *, long long, int, int, const float *, int, float *, int *))
-                           dlsym(m3, "wubu_cuda_gemm_resid") : 0; }
-    static int (*fnb)(const void *, const void *, long long, int, int, int, const float *, int, float *, int *);
-    if (!fnb) { void *m5 = in2_cuda_mod();
-                fnb = m5 ? (int (*)(const void *, const void *, long long, int, int, int, const float *, int, float *, int *))
-                           dlsym(m5, "wubu_cuda_resid_bf16") : 0; }
-    static int (*fni)(const void *, const void *, long long, int, int, const float *, int, float *, int *);
-    if (!fni) { void *m4 = in2_cuda_mod();
-                fni = m4 ? (int (*)(const void *, const void *, long long, int, int, const float *, int, float *, int *))
-                           dlsym(m4, "wubu_cuda_gemm_resid_iq1s") : 0; }
-    if ((ty == 19 || ty == 14) && fnb && getenv("IN2_RESID_BF16") && !getenv("IN2_GPU_NORESID")) {
-        int hit = 0;
-        const double t0 = in2_now();
-        const int rrc = fnb(w, w, rb, n_in, n_out, ty, X, nt, Y, &hit);
-        const double dt = in2_now() - t0;
-        if (rrc != 0) { fprintf(stderr, "[GPU_RESID] FATAL bf16 rc=%d ty=%d nt=%d %dx%d\n", rrc, ty, nt, n_out, n_in); abort(); }
-        in2_gpu_gemm_sec += dt; in2_gpu_gemm_calls += 1;
-        if (hit) in2_resid_hits++; else in2_resid_miss++;
-        if (getenv("IN2_GPU_DEBUG")) {   /* first call only: dequantise row 0 on the host and compare one dot product */
-            static int ps;
-            if (ps++ < 1 && ty == 19) {
-                float *row = (float *) malloc(sizeof(float) * (size_t) n_in);
-                if (row) {
-                    gguf_dequantize((const uint8_t *) w, ty, n_in, row);
-                    double cd = 0.0;
-                    for (int k = 0; k < n_in; ++k) cd += (double) row[k] * (double) X[k];
-                    double d = cd - (double) Y[0];
-                    if (d < 0) d = -d;
-                    fprintf(stderr, "[IQ1SPARITY] ty=19 nt=%d out0 max|cpu-card|=%.6g (card=%.6f host=%.6f)\n", nt, d,
-                            (double) Y[0], cd);
-                    free(row);
-                }
-            }
-        }
-        return 1;
-    }
-    if (ty == 14 && fnr && !getenv("IN2_GPU_NORESID")) {
-        int hit = 0;
-        const double r0 = in2_now();
-        const int rrc = fnr(w, w, rb, n_in, n_out, X, nt, Y, &hit);
-        const double rdt = in2_now() - r0;
-        if (rrc != 0) { fprintf(stderr, "[GPU_RESID] FATAL rc=%d ty=14 nt=%d %dx%d\n", rrc, nt, n_out, n_in); abort(); }
-        in2_gpu_gemm_sec += rdt; in2_gpu_gemm_calls += 1;
-        if (hit) in2_resid_hits++; else in2_resid_miss++;
-        return 1;
-    }
-    if (ty == 14 && fnq && !getenv("IN2_GPU_NOQK")) {
-        const double q0 = in2_now();
-        const int qrc = fnq(w, rb, n_in, n_out, X, nt, Y);
-        const double qdt = in2_now() - q0;
-        if (qrc != 0) { fprintf(stderr, "[GPU_GEMM] FATAL ty=14 card-dequant rc=%d\n", qrc); abort(); }
-        in2_gpu_gemm_sec += qdt; in2_gpu_gemm_calls += 1;
-        { static int said2; if (said2++ < 3)
-            fprintf(stderr, "[GPU_GEMM] ty=14 nt=%d %dx%d CARD-DEQ %.2f ms %.0f GMAC/s\n",
-                    nt, n_out, n_in, qdt * 1e3, qdt > 0 ? (double) nt * n_in * n_out / 1e9 / qdt : 0.0); }
-        return 1;
-    }
-    float *Wf = (float *) malloc(sizeof(float) * (size_t) n_out * (size_t) n_in);
-    if (!Wf) return 0;
-    for (int o = 0; o < n_out; ++o)
-        gguf_dequantize((const uint8_t *) w + (size_t) o * (size_t) rb, ty, n_in, Wf + (size_t) o * (size_t) n_in);
-    const double t0 = in2_now();
-    const int rc = fn(X, nt, n_in, Wf, n_out, Y);
-    const double dt = in2_now() - t0;
-    if (rc != 0) { fprintf(stderr, "[GPU_GEMM] FATAL ty=%d nt=%d %dx%d rc=%d\n", ty, nt, n_out, n_in, rc); abort(); }
-    in2_gpu_gemm_sec += dt; in2_gpu_gemm_calls += 1;
-    { static int said; if (said++ < 3)
-        fprintf(stderr, "[GPU_GEMM] ty=%d nt=%d %dx%d %.2f ms %.0f GMAC/s\n", ty, nt, n_out, n_in, dt * 1e3,
-                dt > 0 ? (double) nt * n_in * n_out / 1e9 / dt : 0.0); }
-    { static int psaid; if (getenv("IN2_GPU_DEBUG") && psaid++ < 2) {   /* numeric parity: the bench only ever timed this wrapper */
-          double worst = 0.0; int wi = 0;
-          for (int o = 0; o < 8 && o < n_out; ++o) {
-              double cd = 0.0; for (int k = 0; k < n_in; ++k) cd += (double) Wf[(size_t) o * n_in + k] * (double) X[k];
-              double d2 = cd - (double) Y[(size_t) o];
-              if (d2 < 0) d2 = -d2;
-              if (d2 > worst) { worst = d2; wi = o; }
-          }
-          fprintf(stderr, "[GEMMPARITY] ty=%d nt=%d row%d max|cpu-card|=%.6g  (card=%.6f)\n", ty, nt, wi, worst,
-                  (double) Y[wi]);
-      } }
-    free(Wf);
-    return 1;
-}
+/* in2_gpu_gemm_try and every CUDA residency form it reached were DELETED here: VULKAN IS THE BACKEND. The whole
+ * helper was a dlsym into libwubu_cuda and it aborted the process when the symbol was missing, which is no way to
+ * fall back. The CPU path below is the oracle, and the Vulkan lane answers before it when the tensor fits. */
+
 
 static int in2_rows_q8_nt(int ty, const void *w, int64_t rb, int n_in, int n_out,
                           const float *X, int nt, float *Y)
@@ -2413,7 +2103,6 @@ static int in2_rows_q8_nt(int ty, const void *w, int64_t rb, int n_in, int n_out
     if ((n_in % 256) != 0 || n_out <= 0 || !w || nt < 1) return 0;
     /* The card form has no per-token pointer arrays, so it takes the whole batch: the 16-token bound below belongs to the CPU
      * form's fixed arrays, and applying it here refused nt=1024 -- which is exactly the size where the card pays. */
-    if (in2_gpu_gemm_try(ty, w, rb, n_in, n_out, X, nt, Y)) return 1;
     /* The panel: decode 8 weight rows into int8 ONCE, then dot them against every token. This is the dense prefill
      * shape -- all tokens share the same rows -- and it is where "every weight is decoded once per token" (llama.cpp
      * #27402's description of the same defect) costs us the flat 17.3 tok/s. Integer scales make the accumulation
@@ -2614,11 +2303,9 @@ int in2_matvec_nt3(gguf_ctx *ctx, const wubu_in2_tensor_t *ct0, const float *x0,
     return 1;
 }
 
-static int in2_gpu_gemm_try(int ty, const void *w, int64_t rb, int n_in, int n_out, const float *X, int nt, float *Y);
 static void in2_gemv_rows(int nt, int n_in, int n_out, int64_t rb,
                           const uint8_t *src, const float *X, float *Y, in2_dot_row_fn dot, int ty)
 {
-    if (in2_gpu_gemm_try(ty, src, rb, n_in, n_out, X, nt, Y)) return;
     const long macs = (long) n_out * (long) (n_in > 0 ? n_in : 1);
     const int par = !omp_in_parallel() && macs >= in2_gemv_min_macs();
     /* IN2_GEMVW: wall time of the row loop itself, reports every 4000 calls. The q phase has carried an unexplained
@@ -6210,11 +5897,11 @@ static void *in2_cuda_mod(void)
      * one place, with the CPU as the only fallback: a fallback that is deterministic and is the oracle the tokens follow,
      * unlike the dlopen'd module, which silently answered for ty=40 layers and poisoned the run from layer 5.
      * Only an explicit IN2_CUDA_DLL names a library, so CUDA is reachable only when someone asks for it by name. */
-    if (g_wubu_cuda_mod) return g_wubu_cuda_mod;
-    const char *nm = getenv("IN2_CUDA_DLL");
-    if (!nm || !nm[0]) return NULL;
-    g_wubu_cuda_mod = dlopen(nm, RTLD_NOW);
-    return g_wubu_cuda_mod;
+    /* VULKAN ONLY: this handle is how the expert group, the multi-expert down, the lane submit/upload and the resident
+     * GEMMs reached libwubu_cuda. It is never opened, not even with an env var, so CUDA cannot become a backend again by
+     * accident or by memo. The weak externs below are NULL exactly because nothing is ever dlopen'd, which is why every
+     * `wubu_cuda_*` check in this file now reads as "not available" and the CPU is the fallback everywhere. */
+    return NULL;
 }
 
 static void in2_moe_resident_fill(gguf_ctx *ctx, const wubu_inkling2_model_t *m, int il)
@@ -7222,13 +6909,10 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                     setenv("IN2_DN_W_DONE", "1", 1);
                     fprintf(stderr, "DNW ty=%d q2b=%d nv4b=%d vkgroup=%s cuda=%s\n", ty_dn, q2b, nv4b,
                             wubu_vk_q20_group ? "yes" : "no",
-                            in2_qsym_any(nv4b ? "wubu_cuda_resident_nvfp4_multi" : "wubu_cuda_resident_q2_multi") ? "yes" : "no");
+                            "no (VULKAN ONLY)");
                 }
                 if (getenv("IN2_DN_W")) { in2_dn_stage_s += in2_now() - _st0; ++in2_dn_n; }
                 if (ok42) {
-                    void *fnm = in2_qsym_any(nv4b ? "wubu_cuda_resident_nvfp4_multi" : "wubu_cuda_resident_q2_multi");
-                    typedef int (*multi_sig)(int, const long long *, const void *const *, const unsigned long long *,
-                                             const float *const *, int, float **, int);
                     const double _b0 = (g_ph_on == 1 && omp_get_thread_num() == 0) ? omp_get_wtime() : 0.0;
                     if (getenv("IN2_EONAN")) {
                         int64_t bbad = 0, xbad = 0;
@@ -7256,11 +6940,14 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                     /* Vulkan is the project's GPU backend, so the down projection defaults to the Vulkan Q2_0 group
                      * kernel; IN2_DN_CUDA=1 restores the CUDA entry. Parity is measured, not assumed: the token IDS is
                      * identical on both, and the phase timing is neutral (ledger: 4.107 vs 4.120 s moe). */
-                    const int rcb = ((!getenv("IN2_DN_CUDA") || getenv("IN2_DN_VK")) && wubu_vk_q20_group && dn_rows > 0)
+                    /* VULKAN ONLY: this used to fall through to the CUDA multi-expert entry when the Vulkan kernel was
+                     * unavailable. With CUDA deleted there is no second card answer, so an unavailable Vulkan kernel is a
+                     * decline and the CPU runs -- visible as rcb=-1, never as a silent slower backend. */
+                    const int rcb = (wubu_vk_q20_group && dn_rows > 0)
                         ? wubu_vk_q20_group((int64_t) L->down.file_offset,
                                             wubu_inkling2_map_ptr_n(ctx, &L->down, (size_t) dn_rows * (size_t) rb_dn),
                                             dn_rows, DFF, idx, got, d, xs42, ys42)
-                        : ((multi_sig)fnm)(got, ids42, ws42, wbs42, xs42, DFF, ys42, d);
+                        : -1;
                     if (getenv("IN2_Q2_RC")) fprintf(stderr, "Q2RC rcb=%d dn_rows=%d DFF=%d got=%d d=%d rb_dn=%lld rows=%p\n",
                                                       rcb, dn_rows, DFF, got, d, (long long) rb_dn,
                                                       (void *) wubu_inkling2_map_ptr_n(ctx, &L->down, (size_t) dn_rows * (size_t) rb_dn));
@@ -7320,7 +7007,10 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                                         const float *cpx[1] = { cpact };
                                         float *cpy[1] = { cpout };
                                         const long long cpid[1] = { ids42[(int)fk] + 1 };
-                                        const int cprc = ((multi_sig)fnm)(1, cpid, cpw, cpwb, cpx, DFF, cpy, d);
+                                        /* VULKAN ONLY: this fresh-slab probe called the CUDA multi entry. Left as a
+                                         * non-zero "not run" so the surrounding diagnostic still compiles and can never
+                                         * read a CUDA answer as evidence. */
+                                        const int cprc = -1; (void) cpid; (void) cpw; (void) cpwb; (void) cpx; (void) cpy;
                                         int cbad = 0;
                                         for (int i = 0; i < d; ++i) if (in2_nonfinite(cpout[i])) ++cbad;
                                         {
