@@ -9677,3 +9677,25 @@ Two things this retires:
 - The projections are no longer the target -- 13.6 GB/s and 24 ms is the *good* part of the engine now.
 
 So the next build is the expert path: 5.3 MB slabs read 203 times a token at roughly a third of the achievable bandwidth.
+
+## The 1M-token race reframes the goal: it is a PREFILL number, and we do not have that path in the loop
+
+1,000,000 tokens in about five minutes is **3,333 tok/s**. This engine does 11.66 tok/s, i.e. **23.8 hours** for the same
+1M -- roughly a 286x gap. That is not a kernel-quality gap and no amount of GEMV work closes it.
+
+It is the prefill/decode split:
+
+- **Prefill** processes n_tok tokens in ONE forward pass. Every projection becomes a real GEMM (n_out x n_in by n_in x n_tok),
+  hundreds or thousands of tokens per dispatch, compute-bound, and that is exactly the shape a GPU eats. llama.cpp's
+  thousands of tok/s is this.
+- **Decode** processes one token, turns every projection into a GEMV, and is bandwidth-bound: ~923 MB streamed per token
+  at 10.8 GB/s. The same wall the moe-stream author measured from the other direction, where decode sat at 18 GB/s of DDR
+  and 22 tok/s while prompt processing scaled with threads to 56.9 tok/s.
+
+So the engine has optimised the wrong half for this race, and today's work -- projections on the card at 14.9% -- is
+decode-side work: real, kept, but bounded by memory bandwidth. The engine already HAS a batched path
+(`n_tok >= 8` gates the bucketed MoE, and the BATCHSPEED A/B in this ledger measured 1.36x at B=4). What it does not have
+is that path inside the generation loop, and no card GEMM behind it.
+
+The 1M race is therefore a prefill benchmark, and the honest next step is to measure the batched path's tokens/second at
+a real batch size and compare it against the same model in a reference engine -- not against our decode number.
