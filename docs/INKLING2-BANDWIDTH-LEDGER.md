@@ -13529,3 +13529,31 @@ That closes the residency question with a measured answer instead of a policy gu
 So the position-batched kernels are not an optimisation on top of the budget question -- they are the **only** lever, because they divide
 the bytes each token needs. The measured 336.3 G -> 12.3 G traffic reduction is what makes a streamed configuration feasible at all, and
 the next gate_up work should be judged by the same counter.
+
+## The default 22.5 s path is 97.7% DOWN, and the down is running at ~1.8x parallelism -- not 24x
+
+The grouped lane and the default lane disagree so completely that one of my models had to be wrong. Measured on the default path, 330
+tokens, `IN2_PARTS=1`:
+
+```
+TIMING: 1 tokens in 22.9s
+PARTS decode: region=11.790  gu=0.032  act=0.459  dn=21.519  acc=0.026 | route=0.003 zero=0.049
+PARTS share : gu=0.1%  act=2.1%  dn=97.7%  acc=0.1%   (of 22.036 s of expert work)
+```
+
+Gate_up is **0.032 s** here -- it is already batched (the union path is on by default). Every hour spent chasing gate_up batching was spent
+on the grouped lane, which is not the path that runs at 22.5 s. **Down is 97.7% of the default path's expert work.**
+
+And the number that matters is not the 21.5 s, it is what it implies: the decode region's wall is 11.790 s while `dn` accumulates 21.519 s
+of thread-time. Down is therefore executing at roughly **1.8x parallelism on a 24-thread box**, so it is very close to serial. A CPU down
+of 2,640 matvecs (330 positions x 8 experts x 24 layers, 7.0 G MAC) has no business costing 21.5 s of thread-time at the 45-52 G MAC/s the
+CPU oracle demonstrates -- it should be ~0.15 s of work spread over the experts.
+
+So the 22.5 s is not a bandwidth wall and not a kernel-shape wall: it is a **parallelism defect in the down path of the default lane**, and
+that reframes the next step entirely. The down evidence already collected says what the fix looks like -- `wubu_vk_q20_group_m` moves the
+same work at 314-345 G MAC/s, 5.2-6.0x the CPU, and `IN2_DN_GROUP` cut touched weight-elements from 336.3 G to 12.3 G. Neither is being
+reached in this path at 330 tokens: the down policy's card branch is not firing here, and the CPU branch that runs instead is nearly serial.
+
+Next step, in order: (1) instrument the down call count per path so "is the card down reached at 330 in the default lane" is a printed
+fact rather than an inference from a timer; (2) find why the CPU down runs at 1.8x parallelism when the expert loop is meant to fan out
+across 128 experts. Either one plausibly accounts for most of the 22.5 s.
