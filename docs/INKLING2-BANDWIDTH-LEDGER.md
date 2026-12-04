@@ -11090,3 +11090,44 @@ So "no loss ever" is a specific, bounded change, and it is a REPACK change first
 
 That is the work. It costs panel size (16 scale terms instead of 4) and the SPLIT reduction. It is not blocked by anything
 except the decision to spend the bandwidth and the lanes on exactness instead of on 2x throughput.
+
+## RETRACTION, then a negative result: summation order is NOT the source of the 1.2e-7
+
+**Retracted:** I wrote that `wubu_k_repack` folds "sixteen scale multiplies into two affine pairs". It does not.
+`wubu_k_repack.c`'s own header states the panel carries "int8 values plus a **per-16-value (scale, offset) pair**", and the
+shader reads `a = ab[p*4 + hlf*2]` -- one scale per 16 weights, exactly the granularity the oracle uses. Nothing is lost at
+repack time. The claim was written from the memory of a layout rather than from the file, which is the error this ledger is
+supposed to catch.
+
+**Then the hypothesis that replaced it failed too.** Since the panel does carry per-16 scales and the panel's `a` is the
+exactly-widened `d*sc`, the remaining candidate was summation order, so I built `shaders/q8_gemm_xq.comp` to reproduce the
+oracle's arithmetic literally:
+
+- one thread per row (the oracle's accumulator is a single eight-lane vector, so any split changes the order);
+- the oracle's strided group order -- `chunk*128 + hlf*16 + qidx*32`, i.e. 0,32,64,96 then 16,48,80,112, NOT 0..255;
+- `(q*scale)*x` association, with `precise` to forbid FMA contraction;
+- `acc = add(acc, add(mul(a,x), mul(b,x+8)))`, matching `in2_q6k_acc16` exactly;
+- the oracle's horizontal tree `((a0+a4)+(a1+a5)) + ((a2+a6)+(a3+a7))`;
+- block results carried in double-float and rounded once, like `(float)` of a `double` sum.
+
+Result, same weights, same activation, same generator:
+
+```
+oracle vs card (fast kernel):  exact 104/512  max_abs 3.052e-05  rel 1.202e-07  mean_rel 2.194e-06
+xq (oracle order)           :  exact 104/512  max_abs 3.052e-05  rel 1.202e-07  mean_rel 1.220e-06
+xq single token             :  230.5 us/activation   (the fast kernel: ~96 us)
+```
+
+**Identical maximum error to four digits, 2.4x slower.** Reordering the summation did not move the worst case at all, which
+means the 1.2e-7 is a SYSTEMATIC term, not accumulated rounding drift. The kernel was deleted rather than kept.
+
+Where a systematic term can still hide, to be isolated next:
+
+- the panel's `q` byte may not be the oracle's `q - 32` (the repack comment says Q6_K folds the -32 in, but that has not
+  been checked byte for byte);
+- `a` may differ from `d*sc` in one rounding step even though both are f32 multiplies of the same two values;
+- the sign extension / byte order of the panel words against the oracle's `_mm_sub_epi8(q, 32)`.
+
+The isolating test is one block, one row, three numbers: oracle block dot, panel-affine block dot in double, card's block
+dot. That splits a systematic difference from an ordering difference in a single run, and it does not need the 12288-row
+projection or the timing loop that has been hiding the answer inside an average.
