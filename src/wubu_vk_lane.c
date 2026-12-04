@@ -1220,7 +1220,9 @@ int wubu_vk_matvec(int64_t tensor_id, const void *rows, int ty, int n_rows, int 
 static int wubu_vk_matvec_bt_locked(int64_t tensor_id, const void *rows, int ty, int n_rows, int n_in,
                                     const float *x, int nn, float *y, VkPipeline pipe) {
     if (!wubu_vk_ready() || pipe == VK_NULL_HANDLE) return 0;
-    if (nn != VK_BT_TOK) return 0;
+    /* 1..VK_BT_TOK, not exactly VK_BT_TOK: prefill's M is whatever the prompt left over, so a ragged tail must be padded
+     * rather than refused. The extra token columns are computed against zeros and simply not copied back. */
+    if (nn < 1 || nn > VK_BT_TOK) return 0;
     if ((ty == 12 || ty == 13 || ty == 14) ? getenv("IN2_K_GPU") != NULL && atoi(getenv("IN2_K_GPU")) == 0
                                            : (!getenv("IN2_VK") && !getenv("IN2_VK_HEAD")))
         return 0;
@@ -1233,9 +1235,18 @@ static int wubu_vk_matvec_bt_locked(int64_t tensor_id, const void *rows, int ty,
     if (!e) { e = cache_upload(tensor_id, rows, ty, n_rows, n_in, nblk); if (!e) return 0; }
     else { L.hits++; if (e->n_rows != n_rows || e->n_in != n_in || e->ty != ty) return 0; }
 
-    for (int t = 0; t < nn; ++t) {
-        memcpy(L.act_map + (size_t) t * (size_t) n_in, x + (size_t) t * (size_t) n_in, (size_t) n_in * sizeof(float));
-        wubu_k_sumx(x + (size_t) t * (size_t) n_in, n_in, L.sx_map + (size_t) t * (size_t) (n_in / 16));
+    for (int t = 0; t < VK_BT_TOK; ++t) {
+        float *act = L.act_map + (size_t) t * (size_t) n_in;
+        float *sx = L.sx_map + (size_t) t * (size_t) (n_in / 16);
+        if (t < nn) {
+            memcpy(act, x + (size_t) t * (size_t) n_in, (size_t) n_in * sizeof(float));
+            wubu_k_sumx(x + (size_t) t * (size_t) n_in, n_in, sx);
+        } else {
+            /* padding: zero activation AND zero sum(x), or the affine offset term would inject a term the padded token
+             * never had. The result is discarded, but leaving it uninitialised would be reading stale activations. */
+            memset(act, 0, (size_t) n_in * sizeof(float));
+            memset(sx, 0, (size_t) (n_in / 16) * sizeof(float));
+        }
     }
 
     struct { uint32_t n_rows, nblk, xbase, ybase; } pc = { (uint32_t) n_rows, (uint32_t) nblk, 0u, 0u };
@@ -1269,11 +1280,24 @@ int wubu_vk_matvec_bt(int64_t tensor_id, const void *rows, int ty, int n_rows, i
     return rc;
 }
 
+/* Weight-stationary tile, ragged M: pads to VK_BT_TOK and copies back only the live tokens. This is what lets the
+ * prefill batch (any M) use the kernel that measured 1.9-2.0x on projection shapes. */
+int wubu_vk_matvec_bt_any(int64_t tensor_id, const void *rows, int ty, int n_rows, int n_in, const float *X, int nn, float *Y) {
+    if (nn < 1 || nn > VK_BT_TOK) return 0;
+    pthread_mutex_lock(&g_vk_lane_mtx);
+    const int rc = wubu_vk_matvec_bt_locked(tensor_id, rows, ty, n_rows, n_in, X, nn, Y, L.pipe_bt);
+    pthread_mutex_unlock(&g_vk_lane_mtx);
+    return rc;
+}
+
 /* Batched entry: nn activations against the SAME weights, one submission. Nonzero = handled (same convention as the
  * single-token entry); 0 = decline, caller falls back. */
 int wubu_vk_matvec_multi(int64_t tensor_id, const void *rows, int ty, int n_rows, int n_in,
                          const float *X, int nn, float *Y) {
     if (nn <= 1) return wubu_vk_matvec(tensor_id, rows, ty, n_rows, n_in, X, Y);
+    /* Prefer the weight-stationary tile: it measured 1.9-2.0x over per-token dispatches on the same weights, because one
+     * block load serves VK_BT_TOK activations. Falls through to the multi-token dispatcher when it declines. */
+    if (nn <= VK_BT_TOK && wubu_vk_matvec_bt_any(tensor_id, rows, ty, n_rows, n_in, X, nn, Y)) return 1;
     pthread_mutex_lock(&g_vk_lane_mtx);
     const int rc = wubu_vk_matvec_locked(tensor_id, rows, ty, n_rows, n_in, X, nn, Y);
     pthread_mutex_unlock(&g_vk_lane_mtx);

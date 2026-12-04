@@ -11283,3 +11283,24 @@ tok/s. Nothing here justifies a claim either way, and the opt-in path stays opt-
 Next concrete step for whoever picks this up: route `wubu_vk_matvec_multi` (nn <= 8) onto the proven weight-stationary
 kernel, then measure prefill with the slope method at 330 and 1650 tokens -- the two lengths the existing 15.40 tok/s figure
 came from, so the numbers are comparable.
+
+## The weight-stationary tile now serves ragged prefill batches
+
+`wubu_vk_matvec_bt_locked` accepted exactly `VK_BT_TOK` (8) tokens, which is why nothing in the engine could use it: prefill
+passes whatever `M` the prompt has. It now accepts 1..8 and pads the unused columns:
+
+- padded columns get a zeroed activation AND a zeroed `sum(x)` -- zeroing only the activation would leave the affine offset
+  term `b*sum(x)` injecting a contribution the padded token never had (the result is discarded, but stale values are the
+  kind of thing that becomes a bug the moment someone reuses the buffer);
+- the readback copies `nn` tokens, not 8.
+
+`wubu_vk_matvec_multi` (the batched entry prefill reaches at `wubu_inkling2_fwd.c:2021`) now tries the tile first for
+`nn <= 8` and falls through to the older multi-token dispatcher if it declines.
+
+Kernel-level verification after the change: `1.79x` tile speedup, wins 9/9, parity `exact 104/512, rel 1.202e-07` --
+unchanged, so the padding path does not disturb the full-tile case.
+
+**NOT YET MEASURED: prefill by slope.** That is the number that decides whether any of this matters, and it needs two prompt
+lengths (330 and 1650, the pair the existing 15.40 tok/s figure came from) with `IN2_TILED_CHECK=1` so the batched path is
+reached at all. Until that runs, the honest claim is "the engine can now reach a kernel that measured 1.9-2.0x on projection
+shapes", not "prefill got faster".
