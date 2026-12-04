@@ -10793,3 +10793,49 @@ rotate_half because "Qwen uses rotate_half", every norm and parity check would s
 
 Norm and rotary apply to **q and k only** -- `v` and `gate` stay raw, which the gate asserts directly by comparing `v`
 against its own projection and `gate` against the second half of the fused weight.
+
+## Vulkan alignment: measured, and the real defect is weight re-streaming, not dispatch count
+
+The standing directive is that any CPU touch prices the whole path at CPU speed. Measuring what the lane actually does
+before changing its shape:
+
+```
+A/B at 128 tokens, Q6_K projections
+  IN2_K_GPU on (default)   7.86 tok/s   16776 submit/wait pairs   (131/token)
+  K-quants on CPU          7.87 tok/s    6264 submit/wait pairs   ( 49/token)
+
+per dispatch on the matvec path
+  VKMV disp=52.6..53.1 us roundtrip   copy=0.7 us
+```
+
+Two conclusions, both numerical:
+
+1. **The offload is throughput-neutral today.** 2.7x more blocking round trips for 0.1% -- inside noise. The earlier note
+   that K-quants on GPU were "14% faster" does not reproduce in this configuration; treat it as configuration-specific.
+2. **Batching cannot fix it.** 53 us x ~95 round trips = 5.0 ms of a 122 ms token -- 4%. Cutting every round trip saves
+   at most 4%.
+
+```
+Crossover probe, Q6_K 12288x2048 (19.7 MB of weights), tools/vk_xover.c
+  nn=   1   0.185 ms   184.9 us/activation   5408 tok/s equiv
+  nn=   8   1.426 ms   178.3 us/activation   5609 tok/s equiv
+```
+
+185 us to stream 19.7 MB is **106 GB/s, about 55% of this laptop card's memory bandwidth** -- the dispatch is
+bandwidth-bound, not compute-bound. And nn=8 buys 3.6% because **the kernel re-streams the whole weight for every
+activation**: it is a GEMV, so batching activations adds arithmetic without reusing a byte. That is the actual defect.
+
+### The architecture this forces
+
+- Activations must stay on the device across the whole layer; the host must never write an activation.
+- Weights must be streamed **once per batch** and reused across activations (weight-stationary tiling), which is the only
+  way `nn` pays.
+- One submit per token (or per batch), one fence at the end; the CPU samples and nothing else.
+
+### The concrete blocker to the resident chain
+
+The shader's affine offset term `sx` (`sum(x)` per 16-value sub-block) is computed **on the host** by `wubu_k_sumx` from
+the activation, and the host also memcpys the activation into `L.act` before every dispatch. A resident chain removes both,
+so `sx` must move into a device dispatch (or into the matvec kernel itself). Until that exists, every projection pays two
+host touches regardless of how the command buffer is organised. That is the next piece of work, and it is a shader change,
+not a plumbing change.

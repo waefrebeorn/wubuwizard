@@ -1674,3 +1674,7 @@ attn_prep_test: tools/attn_prep_test.c src/wubu_attn_prep.c
 # Gate for the attention q|gate/k/v projection chain (interleaved q+gate, norms, IMROPE).
 attn_qkv_test: tools/attn_qkv_test.c src/wubu_attn_qkv.c src/wubu_attn_prep.c src/wubu_rope.c
 	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS) -lm
+
+# Crossover probe: activations per dispatch at which the card beats the CPU (Q6_K, synthetic weights).
+vk_xover: tools/vk_xover.c src/wubu_vk_lane.c src/wubu_k_repack.c src/wubu_dequant_fp4.c
+	$(CC) $(CFLAGS) -Iinclude -Isrc -o $@ $^ $(LDFLAGS) -lm -lpthread -ldl -lvulkan

@@ -231,3 +231,4 @@ gqa_test
 rope_test
 attn_prep_test
 attn_qkv_test
+vk_xover

@@ -1,0 +1,84 @@
+/* vk_xover.c -- how many activations must a dispatch carry before the RTX 5050 beats the CPU dot kernel?
+ *
+ * The lane is currently called once per (projection, token): nn = 1. That is the worst possible shape for a GPU -- the
+ * dispatch latency (measured 53 us round trip) dwarfs the arithmetic (a 2048-wide Q6_K GEMV is ~2.5 M MACs, ~30 us on
+ * one core). The card only wins when ONE dispatch carries many activations, which is exactly what prefill does and what
+ * our prefill does not do (it walks tokens one at a time).
+ *
+ * This probe measures, in C, the same Q6_K tensor at nn = 1, 8, 64, 256, 1024, so the crossover is a number instead of
+ * an opinion. Weights are synthetic Q6_K blocks with a fixed tensor id, so the residency cache uploads once and every
+ * timing after that is dispatch + execute only.
+ *
+ * Run: ./vk_xover [rows] [n_in]
+ */
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <time.h>
+
+extern int wubu_vk_matvec(long long tensor_id, const void *rows, int ty, int n_rows, int n_in, const float *x, float *y);
+extern int wubu_vk_matvec_multi(long long tensor_id, const void *rows, int ty, int n_rows, int n_in,
+                                const float *X, int nn, float *Y);
+
+static double now_s(void) {
+    struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
+    return (double) ts.tv_sec + 1e-9 * (double) ts.tv_nsec;
+}
+
+int main(int argc, char **argv)
+{
+    const int n_rows = argc > 1 ? atoi(argv[1]) : 12288;   /* attn_qkv_gate width */
+    const int n_in   = argc > 2 ? atoi(argv[2]) : 2048;    /* n_embd */
+    const int nblk = n_in / 256, nn_max = 1024;
+    if (n_in % 256) { fprintf(stderr, "n_in must be a multiple of 256\n"); return 2; }
+
+    /* synthetic Q6_K: 210 bytes per 256 weights */
+    const size_t wbytes = (size_t) n_rows * nblk * 210;
+    unsigned char *w = malloc(wbytes);
+    if (!w) { fprintf(stderr, "alloc %zu MB failed\n", wbytes >> 20); return 2; }
+    srand(9);
+    for (size_t i = 0; i < wbytes; ++i) w[i] = (unsigned char) (rand() & 0xff);
+    /* scales must be finite: Q6_K keeps fp16 d at the end of each block; set them sanely */
+    for (size_t b = 0; b < (size_t) n_rows * nblk; ++b) {
+        unsigned short h = 0x2000;                       /* ~0.0156 as fp16 */
+        memcpy(w + b * 210 + 208, &h, 2);
+        memset(w + b * 210 + 200, 0, 8);                 /* dscales */
+    }
+
+    float *X = calloc((size_t) nn_max * n_in, 4), *Y = calloc((size_t) nn_max * n_rows, 4);
+    for (int i = 0; i < nn_max * n_in; ++i) X[i] = (float) ((rand() / (double) RAND_MAX) * 2.0 - 1.0);
+
+    printf("Q6_K %dx%d  weights %.1f MB\n", n_rows, n_in, (double) wbytes / 1048576.0);
+    const int nns[] = { 1, 8, 64, 256, 1024 };
+    for (size_t k = 0; k < sizeof(nns) / sizeof(nns[0]); ++k) {
+        const int nn = nns[k];
+        /* warm: first call uploads */
+        if (!wubu_vk_matvec_multi(0x5150, w, 14, n_rows, n_in, X, nn, Y)) {
+            printf("nn=%4d  lane declined (ty=14 unsupported or no device)\n", nn);
+            continue;
+        }
+        const int reps = nn <= 8 ? 20 : (nn <= 64 ? 8 : 3);
+        double best = 1e9;
+        for (int r = 0; r < reps; ++r) {
+            const double t0 = now_s();
+            wubu_vk_matvec_multi(0x5150, w, 14, n_rows, n_in, X, nn, Y);
+            const double dt = now_s() - t0;
+            if (dt < best) best = dt;
+        }
+        printf("nn=%4d  %8.3f ms  %7.1f us/activation  %8.1f tok/s equivalent\n",
+               nn, best * 1e3, best * 1e6 / nn, nn / best);
+    }
+    /* single-token entry, for the shape the model actually uses today */
+    {
+        const int reps = 20; double best = 1e9;
+        for (int r = 0; r < reps; ++r) {
+            const double t0 = now_s();
+            wubu_vk_matvec(0x5151, w, 14, n_rows, n_in, X, Y);
+            const double dt = now_s() - t0;
+            if (dt < best) best = dt;
+        }
+        printf("wubu_vk_matvec (nn=1 path) %8.1f us/call  = %8.1f tok/s equivalent\n", best * 1e6, 1.0 / best);
+    }
+    free(w); free(X); free(Y);
+    return 0;
+}
