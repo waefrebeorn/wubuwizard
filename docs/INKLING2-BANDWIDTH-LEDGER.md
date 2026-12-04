@@ -13926,3 +13926,27 @@ end-to-end on the expert path. That is the only lever left that is large enough 
 
 Recording it as the next concrete step rather than starting it: a Q6_K slot needs its bit-unpack expressed in GLSL (the 6-bit split across ql/qh, the
 per-16 scales, and the f16 block scale), plus a parity gate against `IN2_Q6K_REF` identical to the one the expert kernels use.
+
+## A parity-checked Q6_K GPU path exists and is NOT being exercised at 330 tokens -- while 86% of prefill runs the CPU dot
+
+`wubu_vk_matvec` already accepts **ty 14 (Q6_K)**, and its own comment records the economics: *"The K-quant projections (ty 12/13/14) are
+decided by the CALLER -- in2_matvec_nt defaults them on now that they are parity-checked and measured 14% faster."* There are live ty-14 call
+sites at `:2048`, `:4484` and `:5809`.
+
+So the GPU route for the single hottest type in the model already exists. The test is whether it runs, and `IN2_K_GPU=0` is the switch that
+disables it:
+
+```
+r1  K-quant GPU on 23.9 s   IN2_K_GPU=0 23.8 s
+r2  K-quant GPU on 24.2 s   IN2_K_GPU=0 24.7 s
+```
+
+**No effect, both rounds.** Disabling the Q6_K GPU path changes nothing, which means it is not being exercised at 330 tokens -- consistent with
+`perf` putting 85.77% of samples inside the CPU `in2_dot_q6k_f32`. The 330-token prefill reaches `in2_gemv_rows(..., in2_dot_q6k_f32, 14)` at
+`:4231`, the CPU fallback, while the lane's type-14 route waits on the `in2_matvec_nt` side of the engine.
+
+This is a much better position than "write a Q6_K shader": **the shader, the slot, the parity check and a 14% measured win already exist.** What
+is missing is that the prefill path does not call the entry that uses them. The next step is therefore instrumentation, not implementation: count
+`wubu_vk_matvec` calls by type at 330 tokens (one counter and one print, the same `IN2_KDBG` shape the lane already has at `:1227`), then trace
+why the `in2_gemv_rows` site at `:4231` is preferred over the `in2_matvec_nt` route for the same tensor. Getting that dispatch right moves 86% of
+the prefill onto hardware that has already been measured to run it faster, without writing a line of GLSL.
