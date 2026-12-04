@@ -9424,3 +9424,31 @@ and until it is fixed the default keeps the CPU projections (verified unchanged:
 
 So the kernel side of "everything gets a kernel" now covers the projections; the submission side still does not, and the
 measurements say that is where the speed is.
+
+## RETRACTION: the K projections never reached the lane; "+36 ms for 96 dispatches" was noise
+
+The previous section says the card path cost +36 ms for 96 projections = ~375 us a submission. **That is wrong.** The
+coverage counter (`IN2_KDBG`, KCOV) reads:
+
+```
+KCOV try=608 ok=0 noslab=0 lane0=608
+```
+
+**Zero calls ever succeeded.** The cause is one line in `wubu_vk_matvec` (src/wubu_vk_lane.c:1077):
+
+```c
+if (!getenv("IN2_VK") && !getenv("IN2_VK_HEAD")) return 0;
+```
+
+`IN2_K_GPU` was not one of the two accepted opt-ins, so every K call returned there, one `getenv` deep -- before
+`cache_upload`, before any upload, before any dispatch. The +36 ms was run-to-run variance between two CPU-path runs
+(133 vs 169 ms/token across separate processes), and it should never have been attributed to submissions.
+
+Opening the gate (`&& !getenv("IN2_K_GPU")`) is correct and necessary, and it exposes the next real fault: the process
+**segfaults before the first `KUPL` line**, i.e. in `cache_upload`'s setup -- which still sizes its packed-word buffer
+for Q8_0's 34-byte blocks, not for a K row -- or in the buffer allocated before the K branch. That is where the work
+stands: the gate is closed again in the tree (the fix is written down here, not left half-applied), the default path is
+verified, and the crash site is identified but not yet fixed.
+
+Lesson, recorded because it cost a wrong commit: **a lane call returning 0 is not a slow call.** Count successes, not
+attempts, before attributing time to a dispatch.
