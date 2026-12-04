@@ -20,6 +20,8 @@
 extern int wubu_vk_matvec(long long tensor_id, const void *rows, int ty, int n_rows, int n_in, const float *x, float *y);
 extern int wubu_vk_matvec_multi(long long tensor_id, const void *rows, int ty, int n_rows, int n_in,
                                 const float *X, int nn, float *Y);
+extern int wubu_vk_matvec_bt(long long tensor_id, const void *rows, int ty, int n_rows, int n_in,
+                             const float *X, int nn, float *Y);
 
 static double now_s(void) {
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -83,6 +85,38 @@ int main(int argc, char **argv)
     /* NOTE: a device-side sum(x) variant (q8_gemm_lsx.comp) was built, measured and DELETED. It removed the host's
      * 128-float write but added a shared-memory fill plus a barrier per dispatch: 222.9 us against 165.8 us for the same
      * dispatch, and it did not even reproduce the host result. The host touch it removed was never the cost. */
+    /* ---- WEIGHT-STATIONARY TILE: 8 activations, one weight load, against 8 separate dispatches ---- */
+    {
+        const int nn = 8;
+        float *Y1 = calloc((size_t) nn * n_rows, 4), *Y2 = calloc((size_t) nn * n_rows, 4);
+        unsetenv("IN2_K_GPU");
+        int ok1 = 1;
+        for (int t = 0; t < nn; ++t)
+            if (!wubu_vk_matvec(0x5160, w, 14, n_rows, n_in, X + (size_t) t * n_in, Y1 + (size_t) t * n_rows)) ok1 = 0;
+        const int ok2 = wubu_vk_matvec_bt(0x5161, w, 14, n_rows, n_in, X, nn, Y2);
+        if (ok1 && ok2) {
+            double worst = 0.0, scale = 0.0;
+            for (size_t i = 0; i < (size_t) nn * n_rows; ++i) {
+                const double d = fabs((double) Y1[i] - (double) Y2[i]);
+                if (d > worst) worst = d;
+                if (fabs((double) Y1[i]) > scale) scale = fabs((double) Y1[i]);
+            }
+            printf("tile parity vs 8 dispatches: max abs %.3e scale %.3e rel %.3e %s\n", worst, scale,
+                   scale > 0 ? worst / scale : 0.0, worst == 0.0 ? "(bit-exact)" : "");
+        } else printf("tile: declined (sep=%d tiled=%d)\n", ok1, ok2);
+
+        if (ok1) { double best = 1e9;
+            for (int r = 0; r < 6; ++r) { const double t0 = now_s();
+                for (int t = 0; t < nn; ++t) wubu_vk_matvec(0x5162, w, 14, n_rows, n_in, X + (size_t) t * n_in, Y1 + (size_t) t * n_rows);
+                const double dt = now_s() - t0; if (dt < best) best = dt; }
+            printf("8 separate dispatches : %8.3f ms  %7.1f us/activation\n", best * 1e3, best * 1e6 / nn); }
+        if (ok2) { double best = 1e9;
+            for (int r = 0; r < 6; ++r) { const double t0 = now_s();
+                wubu_vk_matvec_bt(0x5162, w, 14, n_rows, n_in, X, nn, Y2);
+                const double dt = now_s() - t0; if (dt < best) best = dt; }
+            printf("one tiled dispatch    : %8.3f ms  %7.1f us/activation\n", best * 1e3, best * 1e6 / nn); }
+        free(Y1); free(Y2);
+    }
     free(w); free(X); free(Y);
     return 0;
 }

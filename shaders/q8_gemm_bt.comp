@@ -1,0 +1,105 @@
+#version 450
+// q8_gemm_bt.comp -- the same quantised dot as q8_gemm.comp, but WEIGHT-STATIONARY over a token tile.
+//
+// WHY: measured on this card (tools/vk_xover.c), a 12288x2048 Q6_K projection costs 185 us for ONE activation and 178
+// us per activation for EIGHT. It streams 19.7 MB of weights at 106 GB/s -- about 55% of the card's bandwidth -- and
+// then streams all of it again for the next token. The kernel is bandwidth-bound, so batching activations into separate
+// dispatches adds arithmetic and reuses nothing.
+//
+// WHAT THIS DOES DIFFERENTLY: for each weight block the eight words are loaded ONCE and multiplied against TOK
+// activations before moving on. Bytes per token drop by TOK, which is the only lever that changes a bandwidth-bound
+// kernel. Arithmetic is unchanged -- same (a, b) affine pair, same raw f32 activation, same summation order per token as
+// the single-token kernel, so parity against it is exact rather than approximate.
+//
+// LAYOUT: activation windows are consecutive, token t at xf[xbase + t*n_in], and the per-16 sums likewise at
+// sx[t*n_in/16 + ...]. Output goes to y[ybase + t*n_rows + r], so a tile of tokens occupies a contiguous slab.
+//
+// NOT A PREFILL-ONLY KERNEL, but prefill is where it pays: decode is one token, and with TOK=1 this is the old kernel.
+
+#ifndef SPLIT
+#define SPLIT 4
+#endif
+#define ROWS_PER_WG 8
+#define TOK 8            /* activations per weight load: the tile. Fixed at compile time. */
+#define WG (SPLIT * ROWS_PER_WG)
+layout(local_size_x = WG, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Wpack  { uvec4 w[];   };
+layout(set = 0, binding = 1) readonly buffer Wab    { float ab[];  };
+layout(set = 0, binding = 2) readonly buffer Xf      { float xf[];  };
+layout(set = 0, binding = 3) readonly buffer Asumx  { float sumx[]; };
+layout(set = 0, binding = 4) writeonly buffer Yout  { float y[];   };
+
+layout(push_constant) uniform PC {
+    uint n_rows;
+    uint nblk;
+    uint xbase;   /* element offset of token 0 in xf */
+    uint ybase;   /* row offset of token 0 in y    */
+} pc;
+
+/* One block against TOK activations. The words and the affine pair are read once, outside the token loop. */
+void blockdot_tok(int wv4, uint blk, uint abbase, uint xb, uint n_in, uint sxb, inout float acc[TOK]) {
+    uvec4 w0 = w[wv4], w1 = w[wv4 + 1];
+    const uint base = blk * 32u;
+    const uint s0i = (blk * 2u + 0u) * 2u, s1i = (blk * 2u + 1u) * 2u;
+    const float a0 = ab[abbase + s0i + 0u], b0 = ab[abbase + s0i + 1u];
+    const float a1 = ab[abbase + s1i + 0u], b1 = ab[abbase + s1i + 1u];
+    for (int t = 0; t < TOK; ++t) {
+        const uint xo = xb + uint(t) * n_in + base;
+        float s0 = 0.0, s1 = 0.0;
+        for (int k = 0; k < 4; ++k) {
+            const int sh = 24 - 8 * k;
+            s0 += float((int(w0.x) << sh) >> 24) * xf[xo + 0u + uint(k)];
+            s0 += float((int(w0.y) << sh) >> 24) * xf[xo + 4u + uint(k)];
+            s0 += float((int(w0.z) << sh) >> 24) * xf[xo + 8u + uint(k)];
+            s0 += float((int(w0.w) << sh) >> 24) * xf[xo + 12u + uint(k)];
+            s1 += float((int(w1.x) << sh) >> 24) * xf[xo + 16u + uint(k)];
+            s1 += float((int(w1.y) << sh) >> 24) * xf[xo + 20u + uint(k)];
+            s1 += float((int(w1.z) << sh) >> 24) * xf[xo + 24u + uint(k)];
+            s1 += float((int(w1.w) << sh) >> 24) * xf[xo + 28u + uint(k)];
+        }
+        const uint st = sxb + uint(t) * (n_in / 16u);
+        acc[t] += a0 * s0 + b0 * sumx[st + blk * 2u + 0u]
+                + a1 * s1 + b1 * sumx[st + blk * 2u + 1u];
+    }
+}
+
+/* SPLIT partial sums per (row, token). */
+shared float part[WG * TOK];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint lane = tid % uint(SPLIT);
+    const uint r = gl_WorkGroupID.x * uint(ROWS_PER_WG) + tid / uint(SPLIT);
+    const uint nblk = pc.nblk;
+    const uint n_in = nblk * 32u;
+    const uint sxb = pc.xbase / 16u;
+
+    if (r >= pc.n_rows) {
+        for (int t = 0; t < TOK; ++t) part[tid * TOK + t] = 0.0;
+        barrier();
+        return;
+    }
+    const int wrow = int(r * (nblk * 2u));
+    const uint abbase = r * nblk * 4u;
+    const uint q = nblk / uint(SPLIT);
+    const uint b0 = lane * q;
+    const uint b1 = (lane == uint(SPLIT) - 1u) ? nblk : (lane + 1u) * q;
+
+    float acc[TOK];
+    for (int t = 0; t < TOK; ++t) acc[t] = 0.0;
+
+    /* block-outer so the weight words are live across all TOK tokens -- the whole point of the file */
+    for (uint b = b0; b < b1; ++b)
+        blockdot_tok(wrow + int(b * 2u), b, abbase, pc.xbase, n_in, sxb, acc);
+
+    for (int t = 0; t < TOK; ++t) part[tid * TOK + t] = acc[t];
+    barrier();
+    if (lane == 0u) {
+        for (int t = 0; t < TOK; ++t) {
+            float s = 0.0;
+            for (uint i = 0u; i < uint(SPLIT); ++i) s += part[(tid + i) * TOK + t];
+            y[pc.ybase + uint(t) * pc.n_rows + r] = s;
+        }
+    }
+}

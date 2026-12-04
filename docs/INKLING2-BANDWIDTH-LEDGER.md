@@ -10864,3 +10864,34 @@ It was slower AND wrong, so it was deleted rather than tuned. Two lessons worth 
 
 The measured wall stands unchanged: the Q6_K GEMV is bandwidth-bound at 106 GB/s (~55% of this card), and it re-streams the
 full weight for every activation, which is why `nn=8` buys 3.6%. The win has to come from weight-stationary reuse.
+
+## Weight-stationary token tile: 2.07x on the same dispatch, parity 1.28e-07
+
+`shaders/q8_gemm_bt.comp` + `wubu_vk_matvec_bt`: the eight words of a weight block stay live across eight activations
+instead of being re-streamed per activation.
+
+```
+tile parity vs 8 dispatches: max abs 1.221e-04  scale 9.542e+02  rel 1.279e-07
+8 separate dispatches :    1.507 ms    188.3 us/activation
+one tiled dispatch    :    0.729 ms     91.2 us/activation
+```
+
+**2.07x**, on identical weights and identical activations, with parity at float rounding.
+
+### Why it is 2.07x and not 8x -- the next lever, named
+
+The win should approach the tile width if the weight were the only traffic. It does not, and the shape of the kernel says
+why. The original file records the reason it was fast in the first place:
+
+> *"FOUR independent accumulators over four consecutive blocks so four block dots are in flight per thread. The limit is
+> DRAM latency, not instruction count."*
+
+The tiled version moves the block loop outside the token loop, which reuses the weight -- and destroys that four-deep
+unrolling, leaving ONE block in flight per thread. So it trades memory-level parallelism for reuse and keeps only part of
+the gain. The two are not in conflict; the next iteration carries four blocks in flight AND eight activations:
+
+- four blocks in flight x eight tokens = 32 live accumulators per thread (register pressure decides whether that is
+  4 blocks x 8 tokens or 2 blocks x 8 tokens),
+- measured against the same parity gate, so a variant that regresses is deleted rather than kept.
+
+That is a shader iteration with a number attached to both sides, not a hypothesis about why the card is slow.

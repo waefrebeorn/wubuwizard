@@ -161,6 +161,7 @@ static struct {
     float *sx_map;
     entry cache[VK_LANE_CACHE];
     int cache_n;
+    VkPipeline pipe_bt;    /* q8_gemm_bt: weight-stationary over an 8-token tile */
     long dispatches, hits, uploads;
     double upload_s, dispatch_s, copy_s;
     char devname[256];
@@ -369,6 +370,19 @@ int wubu_vk_ready(void) {
     cpi.layout = L.pl;
     if (vkCreateComputePipelines(L.dev, VK_NULL_HANDLE, 1, &cpi, NULL, &L.pipe) != VK_SUCCESS) return vk_fail("pipeline", -1);
     vkDestroyShaderModule(L.dev, sh, NULL);
+
+    /* The token-tiled kernel: one weight load, TOK activations. Only useful when more than one activation arrives
+     * together, which today means prefill; a missing SPIR-V simply leaves the pointer null. */
+    {
+        VkShaderModule shb = load_spv("shaders/q8_gemm_bt.spv");
+        if (shb != VK_NULL_HANDLE) {
+            VkComputePipelineCreateInfo cib = cpi;
+            cib.stage.module = shb;
+            if (vkCreateComputePipelines(L.dev, VK_NULL_HANDLE, 1, &cib, NULL, &L.pipe_bt) != VK_SUCCESS)
+                L.pipe_bt = VK_NULL_HANDLE;
+            vkDestroyShaderModule(L.dev, shb, NULL);
+        }
+    }
 
     VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5 * VK_LANE_CACHE };
     VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
@@ -1196,6 +1210,70 @@ static pthread_mutex_t g_vk_lane_mtx = PTHREAD_MUTEX_INITIALIZER;
 int wubu_vk_matvec(int64_t tensor_id, const void *rows, int ty, int n_rows, int n_in, const float *x, float *y) {
     pthread_mutex_lock(&g_vk_lane_mtx);
     const int rc = wubu_vk_matvec_locked(tensor_id, rows, ty, n_rows, n_in, x, 1, y);
+    pthread_mutex_unlock(&g_vk_lane_mtx);
+    return rc;
+}
+
+/* WEIGHT-STATIONARY TOKEN TILE -- the shape that makes a bandwidth-bound kernel pay.
+ *
+ * The plain entry dispatches once per activation and each dispatch streams the whole weight matrix; measured, a
+ * 12288x2048 Q6_K projection costs ~185 us for one activation and ~178 us per activation for eight, i.e. the weight is
+ * read eight times and the arithmetic is free. Here the eight words of a block stay live across TOK activations, so one
+ * read serves all of them.
+ *
+ * v1 takes exactly TOK (8) activations. A tile smaller than TOK stays on the plain kernel, where the old per-token loop
+ * is already the right shape; a larger batch calls this once per tile.
+ */
+#define VK_BT_TOK 8
+
+static int wubu_vk_matvec_bt_locked(int64_t tensor_id, const void *rows, int ty, int n_rows, int n_in,
+                                    const float *x, int nn, float *y) {
+    if (!wubu_vk_ready() || L.pipe_bt == VK_NULL_HANDLE) return 0;
+    if (nn != VK_BT_TOK) return 0;
+    if ((ty == 12 || ty == 13 || ty == 14) ? getenv("IN2_K_GPU") != NULL && atoi(getenv("IN2_K_GPU")) == 0
+                                           : (!getenv("IN2_VK") && !getenv("IN2_VK_HEAD")))
+        return 0;
+    if (n_rows <= 0 || n_rows > VK_LANE_MAX_ROWS || n_in <= 0 || n_in > VK_LANE_MAX_IN || (n_in % 32)) return 0;
+    if (ty != 8 && ty != 23 && ty != 12 && ty != 13 && ty != 14) return 0;
+    if ((size_t) nn * (size_t) n_in > (size_t) VK_LANE_MAX_IN * 8u) return 0;
+
+    const int nblk = n_in / 32;
+    entry *e = cache_get(tensor_id);
+    if (!e) { e = cache_upload(tensor_id, rows, ty, n_rows, n_in, nblk); if (!e) return 0; }
+    else { L.hits++; if (e->n_rows != n_rows || e->n_in != n_in || e->ty != ty) return 0; }
+
+    for (int t = 0; t < nn; ++t) {
+        memcpy(L.act_map + (size_t) t * (size_t) n_in, x + (size_t) t * (size_t) n_in, (size_t) n_in * sizeof(float));
+        wubu_k_sumx(x + (size_t) t * (size_t) n_in, n_in, L.sx_map + (size_t) t * (size_t) (n_in / 16));
+    }
+
+    struct { uint32_t n_rows, nblk, xbase, ybase; } pc = { (uint32_t) n_rows, (uint32_t) nblk, 0u, 0u };
+    const uint32_t groups = (uint32_t) ((n_rows + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG);
+
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    vkBeginCommandBuffer(L.cb, &bi);
+    vkCmdBindPipeline(L.cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.pipe_bt);
+    vkCmdBindDescriptorSets(L.cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.pl, 0, 1, &e->ds, 0, NULL);
+    vkCmdPushConstants(L.cb, L.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &pc);
+    vkCmdDispatch(L.cb, groups, 1, 1);
+    vkEndCommandBuffer(L.cb);
+
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1; si.pCommandBuffers = &L.cb;
+    const double t0 = vk_now();
+    ++g_vk_subs; if (vkQueueSubmit(L.q, 1, &si, L.fence) != VK_SUCCESS) return 0;
+    if (vk_counted_wait(L.dev, 1, &L.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return 0;
+    vkResetFences(L.dev, 1, &L.fence);
+    L.dispatch_s += vk_now() - t0;
+    L.dispatches++;
+    memcpy(y, L.out_map, (size_t) nn * (size_t) n_rows * sizeof(float));
+    return 1;
+}
+
+int wubu_vk_matvec_bt(int64_t tensor_id, const void *rows, int ty, int n_rows, int n_in,
+                      const float *x, int nn, float *y) {
+    pthread_mutex_lock(&g_vk_lane_mtx);
+    const int rc = wubu_vk_matvec_bt_locked(tensor_id, rows, ty, n_rows, n_in, x, nn, y);
     pthread_mutex_unlock(&g_vk_lane_mtx);
     return rc;
 }
