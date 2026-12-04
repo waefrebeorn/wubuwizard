@@ -397,3 +397,33 @@ yet built into the engine is the *history*: predecessors for the hash window, an
 store prior token ids and prior conv inputs, which is the next piece of work; the arithmetic they feed is now known-correct.
 
 Also fixed in passing: the reference dumper hard-coded layer 0, so every layer-1 tensor silently produced no file. It now accepts layers 0 and 1.
+
+## PLE is now a module, and its history is verified where it actually reads history
+
+`src/wubu_ple.c` (+ `include/wubu_ple.h`) holds the whole path: n-gram hash, IQ4_NL gather, both projections, both grouped norms, the
+signed-sqrt sigmoid gate, the gated value, and the dilated causal conv with the state it needs. `tools/q4_ple_step.c` runs that module --
+not a copy -- and compares each stage to the reference.
+
+One token (`ple_embd` bit-exact, conv cos 1.000000) is not enough, and the reason is worth writing down: at position 0 **no conv tap reads
+history** (`t - (K-1-k)*dil < 0` for every `k < K-1`), and at position 1 the only live tap is still `back = 0`. A prompt of one or two tokens
+therefore passes while the history read is wrong. The dilation is the n-gram size, 3, so a real history tap first appears at position 3.
+
+Four-token prompt, position 3, one history tap live:
+
+```
+--- position 3 of a 4-token prompt (1 history taps live) ---
+ple_embd           our_rms= 0.254970 ref_rms= 0.254970 max|d|= 0.000000 cos= 1.000000
+ple_gated          our_rms= 0.019508 ref_rms= 0.019513 max|d|= 0.000271 cos= 0.999999
+ple_conv           our_rms= 0.007759 ref_rms= 0.007758 max|d|= 0.000065 cos= 1.000000
+```
+
+`ple_embd` at position 3 is exact with a three-deep window (two real predecessors plus EOS), so the hash's window construction and its
+ordering are right; `ple_conv` is exact with a genuine `t-3` tap, so the tap-major indexing, the dilation and the ring ordering are right.
+
+Two things had to change in the reference dumper to make this possible, and both were silent failures rather than errors: it accepted one
+token only (`llama_batch_get_one(&t0, 1)`) and its context had `n_batch = 1`, so a multi-token prompt aborted inside `llama_decode` on
+`n_tokens_all <= cparams.n_batch`. It now takes a comma-separated prompt and runs `n_batch = n_ubatch = n_ctx = 512`.
+
+State of Qwen4 subsystem verification: layer 0 whole block `cos 0.999272`; delta core exact on the reference's inputs; shared-expert gate
+identical; PLE exact on the gather and the conv at every position tested. What remains for a whole model is the 7 full-attention layers
+(mRoPE plus the indexer/QSA path), the output head, and the loader that binds 40 layers instead of one.
