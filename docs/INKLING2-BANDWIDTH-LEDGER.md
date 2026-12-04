@@ -14434,3 +14434,26 @@ is 85 tensors and still chunks at 8, dominates the dispatch count.
 **Next step is therefore not a new kernel.** It is to stop paying a fence per dispatch: submit the chunks of a tensor and wait once, or let
 the lane's multi dispatcher cover nn beyond the tile width. The gate stays id-only for behaviour plus rel_max against the f32 reference
 for the arithmetic -- the logit comparison is a diagnostic, not a pass/fail, exactly because association alone moves it by ~1%.
+
+### The fence theory was half right; the second half is that the lane has no Q8_0 kernel
+
+Acting on the previous entry, `VK_MULTI_MAX` (the tokens-per-submission cap, and the reason the caller chunks at 8) was raised 8 -> 64.
+
+```
+before:  dispatch=4620  upload=1.130 s  dispatch_time=0.189 s
+after:   dispatch=4872  upload=0.516 s  dispatch_time=0.557 s   Q14RATE total = 0.000 s (counter broken)
+wall:    29.4 s (vs 27.04 s CPU baseline)   logit 29.0610, id 220
+```
+
+No gain, a broken kernel timer, and 8x the buffer. **Reverted**; the tree is back to the 27.040 s baseline with logit 28.8056 exactly.
+The dispatch count did not fall because the chunking lives at the *call sites* (the ty8 loop still steps by 8 across 85 tensors), not
+because of this constant.
+
+Then the residue question, answered at the source. The lane's type dispatch handles `ty == 23`, `ty == 12/13/14` -- and nothing else. There
+is **no Q8_0 path in the batched entry**, which is exactly why the newly-bound slot 9 declines and Q8_0 stays on the CPU at 54.49% of the
+profile. The old `g_q_fn[9]` call site was never merely unbound; the kernel behind it does not exist.
+
+So the ordered work is: write the Q8_0 batched kernel (block 32 values / 34 bytes: f16 scale + 32 int8, the simplest format we carry),
+bound it to slot 9, gate it on `rel_max` against the f32 reference like Q6_K's `5.629e-07`, then re-measure the 330-token prefill. Only
+after that is it worth revisiting dispatch granularity, because with Q8_0 still on the CPU the fence cost is buried under real CPU work
+rather than exposed.

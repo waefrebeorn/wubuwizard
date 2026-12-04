@@ -240,7 +240,9 @@ static void write_set(VkDescriptorSet ds, VkBuffer w, VkBuffer ws) {
 }
 
 #ifndef VK_MULTI_MAX
-#define VK_MULTI_MAX 8   /* tokens per batched submission */
+#define VK_MULTI_MAX 8   /* tokens per batched submission. Raising this to 64 was tried and REVERTED: it did not reduce
+                          * the dispatch count (4620 -> 4872) and it broke the Q14RATE kernel timer (0.000 s). The chunking
+                          * lives at the call sites, not here. */
 #endif
 
 long g_vk_inits;
