@@ -641,3 +641,30 @@ q4_attn_layer   layer 3 attention, cos 0.999961
 
 The layer function is now the only place that knows the order mix -> block -> combine -> mix -> FFN -> combine, and the only place that
 dispatches on layer type. A 40-layer driver can call it in a loop with a position and a KV cache, which is the next step.
+
+## Correction: every attention layer carries an indexer -- and our layer-3 parity passed because it was inert
+
+Two earlier statements in this file are wrong and are retracted here:
+
+1. "indexer ... only on layers 11, 15, 19, ...; layer 3 has none" -- false. The tensor list has `.indexer.` on layers
+   **3, 7, 11, 15, 19, 23, 27, 31, 35, 39, 40**, i.e. every full-attention layer plus the MTP layer.
+2. The claim that layer 3 could be "validated with the layer-3 method" without the indexer, because it lacked one.
+
+The metadata that settles it:
+
+```
+qwen4exp.attention.recurrent_layers = [1,1,1,0] x 10, then 0     (1 = linear attention, 0 = full attention)
+qwen4exp.attention.compress_ratios  = 0,0,0,4 repeated, then 4   (4 exactly on the full-attention layers)
+```
+
+So the schedule is rigid: layers 0,1,2 linear, layer 3 full attention (with indexer), repeating every four; layer 40 is the MTP block.
+
+**Why the layer-3 measurement still passed without an indexer**: at two tokens no pool is complete. Pool `p` covers cells
+`p*kpool .. (p+1)*kpool-1` and only becomes visible at token `(p+1)*kpool - 1`; with `kpool = 4` the dump showed tokens 0, 1 and 2 with
+**no visible pools at all**. An indexer that selects nothing changes nothing, so attention was dense and our dense implementation matched
+(`cos 0.999961`) for a reason that has nothing to do with the indexer being unnecessary.
+
+That is the same trap as rope at position 0 and the conv at position 3: a feature that is inactive at the position being tested looks
+verified. Any layer-3 attention test at fewer than four tokens cannot distinguish an implemented indexer from a missing one, and the
+first honest test needs at least `4*kpool` positions so that selection can actually drop something (`top_k/kpool = 512`, so real dropping
+needs > 2048 tokens -- at any shorter length selection keeps every complete pool and the indexer only adds the mask).
