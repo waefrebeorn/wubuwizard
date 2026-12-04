@@ -12819,3 +12819,41 @@ card's ~270 GB/s instead of the CPU's per-thread 3.4 G MAC/s.
 
 Everything needed is already gated and in the tree: `wubu_moe_group_pairs` (200/200), `in2_matvec_quant_rows` (bit-exact at 51 expert
 offsets), the union's staging design, and the k-order scatter rule. What is NOT needed is another gate_up experiment.
+
+## The existing MoE chain (gate_up+act+down in one submission) RUNS and returns ZEROS -- and it owns 98.7% of expert work
+
+`IN2_MOE_CHAIN=1` is the only path in the tree that moves the **down projection** to the card, and the down projection is 98.7% of
+MoE expert time (`PARTS: dn=48.916 s, gu=0.063 s`). Tested at 8 tokens with the union off, because the chain lives in the
+non-union branch:
+
+```
+CHAIN il=22 t=0 got=8 done=1
+CHAIN il=23 t=0 got=8 done=1
+TIMING: 8 tokens in 7.2s = 1.11 tok/s (KV cache)
+IDS: 1000 1001 1002 1003 1004 1005 1006 1007 0 0 0 0 0 0 0 0
+```
+
+Two facts, both important:
+
+1. **It is broken.** The card path reports success (`done=1` on every layer) and the model then emits **eight zeros**. The gate_up of
+   every expert is taken by the card, the activation and down are supposed to follow in the same submission, and the result never
+   reaches `eo` / the residual. That is why the chain is opt-in and why `dn` is CPU today.
+2. **It is also slower even while broken** (7.2 s against 4.6 s for the default 8-token path), so there is no number here to
+   preserve -- the path has no working measurement to its name at all.
+
+This reframes the next unit of work, and it is much better news than another graft: **the mechanism that owns 98.7% of expert time
+already exists and only needs to be made correct.** Writing a down-union from scratch would have been the fifth graft attempt on this
+phase; debugging an existing chain that reports success and returns zeros is a parity problem with a known oracle.
+
+The probe that should open the next window, in order:
+
+1. Run the same 8 tokens with `IN2_MOE_CHAIN=1` and compare `eo` (the expert down result at `k*d`) against the CPU path expert by
+   expert -- `in2_moe_chain_visit` already has a parity probe hooked behind `IN2_CHAIN_PROBE` (`:7100`) and an activation variant at
+   `IN2_CHAIN_ACT` (`:7047`). Use those before reading any new code.
+2. If `eo` is zeros for a specific expert, the down weight base (`dbase = map_ptr_n(ctx, &L->down, dn_rows * rb_dn)`, `:908`) and
+   the `dn_rows` derivation from `dims[1]*dims[2]` (`:904`) are the first suspects: dims vs experts x rows-per-expert is exactly the
+   confusion already commented at `:7262`.
+3. Only after the chain yields the CPU's values at 8 tokens is it worth timing, and the timing that matters is `PARTS dn`.
+
+Recorded because the session spent four attempts building gate_up machinery for the 0.1% while the 98.7% already had a
+half-working path sitting behind a flag.
