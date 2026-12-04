@@ -12293,3 +12293,37 @@ memory traffic in the harness.
 
 Next: re-baseline the three kernels (KHR, NV2, NV2 2-chain, MMA-only) with null-subtracted timings, then decide which to wire
 into prefill using those numbers rather than the old ones.
+
+## Corrected kernel baseline: null-subtracted. NV2 is 1.15 T MAC/s, and loads cost half of it
+
+Null baseline measured with identical buffers and grid: **300.97 ms**. Subtracting it from each kernel's wall time on
+`12288x2048x1650` int8 (41.52 G MAC):
+
+```
+null (no work)      wall  300.97  kernel   0.00 ms       --      (the harness floor)
+KHR i8 16x16x32     wall  669.57  kernel 368.60 ms     112.6 G MAC/s    2.5x CPU
+NV2 i8 128x256      wall  337.05  kernel  36.08 ms    1150.9 G MAC/s   25.6x CPU
+NV2 i8 2-chain      wall  340.16  kernel  39.19 ms    1059.4 G MAC/s   23.5x CPU
+NV2 MMA-only        wall  319.10  kernel  18.13 ms    2290.1 G MAC/s   50.9x CPU
+```
+
+Three things fall out that the old numbers hid completely:
+
+1. **Workgroup-scope NV2 is ~10x the subgroup-scope KHR kernel** (1151 vs 113 G MAC/s). NVIDIA's own Vulkanised deck said
+   8 TFLOPS for KHR versus 116 for coopmat2 on an RTX 4070 -- a 14x ratio -- and this card reproduces the ratio, not the
+   absolute number. The earlier "KHR 61.5 G vs NV2 106.4 G, only 1.73x apart" was two numbers a fixed 300 ms apart.
+2. **The 2-chain variant is neutral at 1059 vs 1151 G MAC/s** (0.92x, i.e. slightly worse) -- which now means something: with
+   the harness removed, the two independent accumulation chains genuinely do not help.
+3. **Loads cost half the kernel.** MMA-only (loads hoisted out of the K loop) runs 18.13 ms against 36.08 ms with loads --
+   so 50% of the working kernel is `coopMatLoadTensorNV`, not arithmetic. Earlier this same experiment read as "loads are 6%"
+   because it was computed against a 348 ms figure with ~300 ms of harness in it.
+
+### What this means for the target
+
+At 1.15 T MAC/s and ~3.4 G MAC per prefill token, the dot work alone is ~3.0 ms/token = ~330 tok/s. At the MMA-only rate
+(2.29 T MAC/s) it is ~1.5 ms/token = ~660 tok/s. Both are the right order of magnitude against the reference's ~1000 tok/s on
+this hardware class, and both are 20-45x what the engine does today.
+
+Note on f16: `mul_mm_f16_nv2.spv` did not complete inside a 600 s wall for three bench configurations and was not measured here;
+the earlier f16 numbers (591 ms / 1118 ms) are wall-clock with the same 300 ms of harness, so they are not comparable to this
+table either.
