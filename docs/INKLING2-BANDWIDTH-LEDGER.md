@@ -13765,3 +13765,32 @@ turned a 2% win into a 50% loss.
 
 Worth stating plainly: at this point the single biggest measured cost in the engine has a correctness-proven faster inner loop that is not yet
 wired to its callers. That is a better position than an unmeasured claim, and it is one focused edit away from being testable.
+
+## RETRACTION: the conversion-bound story was wrong. VNNI raises instructions, and the tree already knew
+
+I claimed the two hot kernels were capped at ~12 G MAC/s by `cvtepi8_epi32 + cvtepi32_ps` and that AVX-VNNI would move the ceiling. The
+instruction counts say otherwise, and they are not a share of anything:
+
+```
+330 tokens, cpu_core:
+  base           863.9 G instructions   299.4 G cycles    IPC 2.89
+  IN2_Q6K_VNNI   918.6 G instructions   353.7 G cycles    IPC 2.60
+```
+
+The VNNI kernel is **correct** (identical ids) and **more expensive** in both instructions and cycles. The quadrature is clear:
+`perf stat` also gives 1.62 G LLC loads with only 64.9 M misses (4%), so the run is not memory-bound either -- it is instruction-bound at
+roughly **10.5 instructions per dot element** (82 G elements touched, 863.9 G instructions), and the integer route does not reduce that here
+because the activation quantisation is re-paid per output row by a per-row gemv.
+
+Worse for my reasoning: the tree already contained the answer. At `wubu_inkling2_fwd.c:4227` there is an existing `IN2_Q6K_Q8` integer path
+with the note *"measured 11.01 tok/s against 11.48 for the f32 dot, so Q6_K is not limited by the float multiply and shipping this as default
+would be a regression. Kept because the kernel is correct and exact, and because the next person should not re-derive that it is no faster."*
+I re-derived it. Two independent integer implementations, same verdict: **Q6_K in this engine is not limited by int-to-float conversion.**
+
+So the "86% is one kernel, therefore optimise its arithmetic" step was right about the target and wrong about the mechanism. What the numbers
+actually point at is the **per-row gemv structure**: 10.5 instructions per element with a 4% LLC miss rate and good IPC means the loop itself
+is doing too many things per element, and every attempt to make the per-element work cheaper (integer, VNNI) has to pay a per-row setup that
+cancels the gain. The lever is amortising that setup -- batching output rows so an activation is prepared once -- not a faster multiply.
+
+`IN2_Q6K_VNNI` stays in the tree, off, documented as correct-and-slower, next to the `IN2_Q6K_Q8` note that already said the same thing. The
+honest summary of this line of work: measured, retracted, and pointed at the structure rather than the arithmetic.
