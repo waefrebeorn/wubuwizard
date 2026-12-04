@@ -14993,3 +14993,31 @@ correctly sized by `_nt`; the production path's `q` and the layer scratch buffer
 
 Method note, earned twice today: gdb is the wrong tool for a crash that the debugger suppresses, and a core dump is the right one. It cost three
 "clean under gdb" runs (and one wrong conclusion drawn from them) before the pattern was pointed at a file.
+
+### The faulting call, named: Q6_K gate/up at rows=3072, in=2304, nn=18 -- the RAGGED TAIL
+
+Instrumenting the copy-back to print the shape before it runs, with TOK=24 (deterministic crash), gives 56 lane calls before the fault and the
+last one is the one that dies:
+
+```
+BT tid=504114368 nn=24 rows=3072 in=2304 ty=14 y=0x79866fbe2010     full chunk, returns
+BT tid=504114368 nn=24 rows=3072 in=2304 ty=14 y=0x79866fc2a010     full chunk, returns
+BT tid=504114368 nn=18 rows=3072 in=2304 ty=14 y=0x79866fc72010     <- FAULT (copy-back of 18 x 3072 floats)
+```
+
+So the shape is the Q6_K projection at 3072 rows x 2304 in, and the failing call is **the ragged tail** (330 = 13 * 24 + 18), not a full tile.
+Between consecutive chunks the destination advances by 0x480000 (4,718,592 B), which is 16x the 24*3072*4 = 294,912 B a chunk should need --
+so the destination is not a simple `Y + g*n_out` walk of one buffer. That difference is the thing to explain next, and it is the only remaining
+unknown in this whole thread: everything else is measured.
+
+Two candidate readings, both testable:
+
+1. the destination for this tensor is a per-chunk region whose size is computed from a full tile (24) while the tail writes 18 -- which fits
+   (no overrun) and so does not explain a fault;
+2. the destination is a shared scratch whose stride is 384 tokens' worth, and the tail lands past the end of it -- which does.
+
+The instrument that answers it is already in the tree now (the `IN2_Q8NT_DBG` print before the copy-back), so this needs no new tooling: print
+`y` and the buffer's end, or read the allocation at the Q6_K gate/up call site.
+
+Reverted to green again (TOK 8). The print is intentionally NOT kept: it is a diagnostic that fires from the lane on every batched call, and a
+diagnostic left in a hot path is how the last several days of drift started. It goes back in when the buffer question is being answered.
