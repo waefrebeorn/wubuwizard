@@ -592,6 +592,7 @@ inkling_gen: tools/inkling_gen.c src/wubu_iq2_panel.c src/wubu_q8_dot.c src/wubu
              src/wubu_inkling2_kv.c \
              src/wubu_inkling2_kv_half.c \
              src/wubu_inkling2_load.c \
+             src/wubu_moe_group.c \
              src/wubu_inkling2_mem.c \
              src/wubu_inkling2_meta.c \
              src/wubu_inkling2_model.c \

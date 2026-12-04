@@ -6496,6 +6496,19 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
             for (int tt = 0; tt < n_tok; ++tt)
                 up_got[tt] = in2_router(x + (size_t) tt * d, Wr, cb, NE, d, TOPK, cfg->expert_weights_scale,
                                         up_idx + (size_t) tt * 256, up_w + (size_t) tt * 256);
+            /* Load balance of the real routing, once per process: this is the factor a grouped MoE GEMM divides weight
+             * traffic by -- not the prompt length -- so it decides whether the fix is worth 10x or 330x. */
+            if (getenv("IN2_GROUP_DBG") && !getenv("IN2_GROUP_DBG_DONE") && n_tok * TOPK <= 32768 && NE <= 1024) {
+                static int pk[32768], cn[1024], of[1025], orr[32768], pr[32768];
+                for (int tt = 0; tt < n_tok; ++tt)
+                    for (int k = 0; k < TOPK; ++k) pk[tt * TOPK + k] = up_idx[(size_t) tt * 256 + k];
+                const int placed = wubu_moe_group_pairs(n_tok, TOPK, pk, NE, cn, of, orr, pr);
+                int touched = 0, mx = 0;
+                for (int e = 0; e < NE; ++e) { if (cn[e]) ++touched; if (cn[e] > mx) mx = cn[e]; }
+                fprintf(stderr, "GROUP n_tok=%d TOPK=%d NE=%d placed=%d touched=%d max_group=%d avg=%.2f\n",
+                        n_tok, TOPK, NE, placed, touched, mx, touched ? (double) placed / (double) touched : 0.0);
+                setenv("IN2_GROUP_DBG_DONE", "1", 1);
+            }
         }
     }
     for (int t = 0; t < n_tok && rc == WUBU_INKLING2_OK; ++t) {
@@ -6887,6 +6900,25 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                                                 L->gate_up.info ? L->gate_up.info->ggml_type : -1,
                                                 epos_u, n_tok * got, n_tok);
                     if (getenv("IN2_UNION")) fprintf(stderr, "UNION il=%d entries=%d n_pos=%d ok=%d\n", il, n_tok * got, n_tok, up_ok);
+                    /* Real-routing load balance: how many tokens each expert actually serves. This is the factor a grouped
+                     * MoE GEMM divides weight traffic by -- NOT the prompt length -- so it decides whether the fix is worth
+                     * 10x or 330x. One report per process. */
+                    if (getenv("IN2_GROUP_DBG") && !getenv("IN2_GROUP_DBG_DONE")) {
+                        static int picks_buf[4096 * 8];
+                        static int cnt[1024], off[1025], ord[4096 * 8], pr[4096 * 8];
+                        const int npk = n_tok * TOPK;
+                        if (npk <= 4096 * 8 && NE <= 1024) {
+                            for (int tt = 0; tt < n_tok; ++tt)
+                                for (int k = 0; k < TOPK; ++k) picks_buf[tt * TOPK + k] = up_idx[(size_t) tt * 256 + k];
+                            const int placed = wubu_moe_group_pairs(n_tok, TOPK, picks_buf, NE, cnt, off, ord, pr);
+                            int touched = 0, mx = 0; long long placed_ll = 0;
+                            for (int e = 0; e < NE; ++e) { if (cnt[e]) ++touched; if (cnt[e] > mx) mx = cnt[e]; placed_ll += cnt[e]; }
+                            fprintf(stderr, "GROUP n_tok=%d TOPK=%d NE=%d placed=%d touched=%d max_group=%d avg=%d/%d=%.2f\n",
+                                    n_tok, TOPK, NE, placed, touched, mx, (int) placed_ll, touched,
+                                    touched ? (double) placed_ll / (double) touched : 0.0);
+                            setenv("IN2_GROUP_DBG_DONE", "1", 1);
+                        }
+                    }
                     union_skip: ;
                 }
             }
