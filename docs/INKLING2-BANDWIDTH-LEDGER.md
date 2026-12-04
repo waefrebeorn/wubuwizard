@@ -13006,3 +13006,32 @@ And the reason a crossover exists at all is the same staging cost measured every
 activations out and results back per call, so it only pays when enough tokens share a round trip. The fix that would collapse the
 crossover to small batches is keeping activations resident across a layer's experts -- the `IN2_UNION` lesson applied to the down
 projection.
+
+## The slab cache is not the crossover's cause (512 vs 4096 = neutral), and a stray process can fake a 3x regression
+
+Hypothesis: `IN2_DOWN_CARD`'s size crossover comes from slab re-upload, since `VK_LANE_CACHE` holds 512 tensors while the down
+projection alone is 128 slabs x 24 layers = 3072 slabs. Raised it to 4096 (2.3 GB, which fits the 8 GB card).
+
+First readings looked like a win -- decode 9.09 / 8.97 tok/s against a ~8.7 baseline, prefill 22.4-23.0 s against ~23.3. Then a later
+pass measured **3.76 / 3.01 tok/s**, a catastrophic-looking regression that I nearly committed as "4096 collapses decode".
+
+It was neither. A stray `inkling_gen` from an interrupted cell was holding 3.1 GB of the 8 GB card, which pushes the lane onto a
+software Vulkan device: with that process alive, decode measured 0.75 tok/s. The clean serialized A/B, GPU verified empty before every
+run, two rounds per config:
+
+```
+cache=512   gpu0=17 MiB   decode 8.66 tok/s   prefill 23.4 s
+cache=4096  gpu0=17 MiB   decode 8.71 tok/s   prefill 23.5 s
+cache=512   gpu0=17 MiB   decode 8.62 tok/s   prefill 23.3 s
+cache=4096  gpu0=17 MiB   decode 8.75 tok/s   prefill 22.7 s
+```
+
+**Neutral**: decode 8.64 vs 8.73 tok/s (+1%), prefill 23.35 vs 23.1 s (+1%), both inside the +-4% run noise already measured for this
+engine. Reverted to 512. The hypothesis is dead: slab eviction is not what sets the down crossover, so the cost is the per-call
+activation/result staging itself, exactly as the path's own comment said. The fix is residency across the layer's experts, not a
+bigger cache.
+
+The instrument lesson is the important one and it cost an hour: **an `inkling_gen` left alive by a killed cell silently degrades every
+subsequent timing by 3-10x, and it looks exactly like a code regression.** `pgrep -x inkling_gen` returning 1 is not "a benchmark is
+running", it is "this measurement is void". And `nvidia-smi --query-compute-apps` showed *no* apps while 2444 MiB was still held, so
+free-VRAM alone is not a sufficient check either.
