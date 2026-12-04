@@ -14573,3 +14573,36 @@ opt-in, and the default is verified back at logit 28.8056.
 
 The honest lesson: one A/B pair is not a measurement on this machine. Difference must be shown across interleaved repetitions, or the
 box's ~1.5 s of run-to-run spread will read as a speedup.
+
+### Prefill does not scale past 8 threads: ~20 s of it is serial, and it is NOT the Vulkan lane
+
+The 25% attribution to sliding attention invited a query-tiling rewrite. Before writing one, two measurements were taken, and together they
+say the tiling rewrite would have been aimed at the wrong thing.
+
+**Thread scaling** (330-token prefill, same prompt, `OMP_NUM_THREADS`):
+
+```
+threads=4   fwd 34.135 s
+threads=8   fwd 26.872 s
+threads=16  fwd 27.143 s      <- 8 -> 16 buys nothing, slightly worse
+```
+
+Solving `T = S + P/n` on the first two points: `P = 56 s`, `S = 20 s`. **Roughly 20 of the 27 seconds is serial**, which is why the
+profile keeps pointing at whatever happens to be parallel inside the remaining third: the parallel work is a minority of the wall clock.
+
+**The obvious suspect was tested and cleared.** The K-quant projections go through the Vulkan lane under one global mutex and one command
+buffer, and `IN2_K_GPU` is on by default, so a serialised lane would have fitted the data:
+
+```
+IN2_K_GPU=0 (all projections on CPU)   27.594 / 27.987 s   logit 28.9444
+default (lane serving them)            27.061 / 27.074 s   logit 28.8056
+```
+
+The lane is *not* the serial section -- removing it is slower. (It also shifts the first logit by 0.14, the same association-sized
+difference seen between the double and float QK dots; the two paths are behaviourally equivalent so far, and the lane's version is the one
+that matches the engine's recorded baseline.)
+
+So the serial 20 s is elsewhere: the candidates left are the mmap weight streaming (a 330-token prefill touches most of a 26 GB model once,
+through per-expert gathers) and per-visit serial work between the parallel regions. **The next measurement is a single-thread run** to get
+`P` directly instead of inferring it from two points, followed by `perf` on the serial segments -- the tiling rewrite is deferred until the
+serial section has a name, because the current evidence says it would optimise the part that is already parallel.
