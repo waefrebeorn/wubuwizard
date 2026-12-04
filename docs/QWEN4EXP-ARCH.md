@@ -345,3 +345,27 @@ name silently overwrites the previous dump unless the dumper keeps a per-name co
 
 Next: layer 1 -- the first layer that takes PLE -- then the remaining 39 layers and a whole-model logit comparison against the
 reference's `argmax 381 (logit 16.448112)`.
+
+## PLE steps 1 and 2: the n-gram hash and the IQ4_NL gather are bit-exact
+
+PLE is the one part of Qwen4 computed on the host: the graph receives 16 row indices per token and gathers them from `per_layer_token_embd`
+(11.5 GB, IQ4_NL `[128, 160003584]`, in shard 2 -- it is *not* in shard 1, which is why it looked absent). That makes the hash the natural
+first target, because it can be checked with nothing else implemented.
+
+```
+rows: 4948691 16669529 24206626 35177402 48563367 53162779 69573158 73602230
+      81408162 93255248 108314101 119839871 126193452 133934502 140538017 158982637
+ple_embd  n=2048 rms=0.245291 max=0.826015 first=-0.215845
+vs reference: ref_rms=0.245291 our_rms=0.245291 max|d|=0.00000000 cos=1.00000000
+```
+
+All sixteen heads are individually exact (per-head `max|d| 0.00000000`), which is the check that matters: a wrong per-head vocabulary or
+offset would show as a single bad head rather than a general blur, and the per-head printout would name it.
+
+That certifies, by measurement: the `n = 2..3` window construction, the multipliers, the `mixed % vocab[h] + offset[h]` mapping with all
+sixteen distinct vocabularies, the EOS padding for predecessors that do not exist, and `wubu_dequant_iq4nl_row` (new, `src/dequant_iq4nl.c`,
+copied from ggml's `dequantize_row_iq4_nl` with `kvalues_iq4nl` verbatim -- not reconstructed).
+
+Also recorded: `per_layer_token_embd.weight` lives only in shard 2, so a reader that opens shard 1 alone concludes PLE is absent. It is not.
+
+Next: the rest of PLE -- `ple_key`/`ple_value` (BF16), the two grouped norms, the signed-sqrt sigmoid gate, and the dilated depthwise conv.
