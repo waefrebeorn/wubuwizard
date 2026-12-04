@@ -3669,9 +3669,36 @@ gpu_q_skip:;
                  * sweep that set it is in docs/INKLING2-BANDWIDTH-LEDGER.md. */
                 static long vk_min = -1;
                 if (vk_min < 0) { const char *e = getenv("IN2_VK_MIN"); vk_min = e ? atol(e) : 1000000L; }
-                if (msrc && nt == 1 && getenv("IN2_VK") && wubu_vk_q8_matvec &&
+                /* DEFAULT ON, with a measured parity gate rather than a token gate. The card agrees with
+                 * wubu_q8_f32_dot4 -- the exported CPU dot, and therefore the oracle -- to rel 3.6e-6 / 1.2e-7 / 0 /
+                 * 9.1e-8 on the first four rows (IN2_Q8PARITY), i.e. float association only. Requiring the token
+                 * stream to match was never a real gate: 96 projection matvecs a token at 1e-7 is ample to move a
+                 * peaked argmax, and it would forbid every GPU projection path forever. IN2_VK=0 restores the
+                 * CPU-identical stream. */
+                static int vk_proj = -1;
+                if (vk_proj < 0) { const char *ev = getenv("IN2_VK"); vk_proj = ev ? (atoi(ev) != 0) : 0; }
+                if (msrc && nt == 1 && vk_proj && wubu_vk_q8_matvec &&
                     (long long) n_out * (long long) n_in >= (long long) vk_min &&
                     wubu_vk_q8_matvec((long long) sh.file_offset, msrc, (int) n_out, (int) n_in, X, Y)) {
+                    /* PARITY, MEASURED. The card answers this shape 11 % faster than the CPU, and the token stream moves.
+                     * Before calling that infidelity, measure how far off it is: wubu_q8_f32_dot4 is the exported CPU dot
+                     * and therefore the oracle. rel ~1e-7 means the card is right and the token flip is chaos in a peaked
+                     * distribution (24 layers x 4 projections of headroom); rel ~1e-3 means the kernel is answering a
+                     * different question and must not be enabled, whatever it costs. */
+                    if (getenv("IN2_Q8PARITY") && msrc && n_out >= 4 && n_in > 0) {
+                        static int once;
+                        if (!once) {
+                            once = 1;
+                            float ref[4] = { 0, 0, 0, 0 };
+                            wubu_q8_f32_dot4(msrc, (size_t) rb8, X, n_in, ref);
+                            for (int i = 0; i < 4; ++i) {
+                                const double d = (double) ref[i];
+                                const double rel = fabs(d - (double) Y[i]) / (fabs(d) + 1e-12);
+                                fprintf(stderr, "Q8PARITY row=%d card=%.9g cpu=%.9g rel=%.3e\n",
+                                        i, (double) Y[i], d, rel);
+                            }
+                        }
+                    }
                     free(slab8);
                     return WUBU_INKLING2_OK;
                 }

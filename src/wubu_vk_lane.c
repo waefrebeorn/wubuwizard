@@ -1065,30 +1065,11 @@ int wubu_vk_matvec(int64_t tensor_id, const void *rows, int ty, int n_rows, int 
         if (e->n_rows != n_rows || e->n_in != n_in || e->ty != ty) return 0;   /* same id, different shape: refuse */
     }
 
-    /* activation -> q8_0 blocks, in place in the mapped buffer */
-    {
-        const size_t wpr = (size_t) nblk * 8;
-        for (int b = 0; b < nblk; ++b) {
-            float amax = 1e-9f;
-            for (int i = 0; i < 32; ++i) { float v = fabsf(x[b * 32 + i]); if (v > amax) amax = v; }
-            const float s = amax / 127.0f;
-            const float inv = 127.0f / amax;      /* one division per block, multiplies inside: 2304 divides a call
-                                                   * became 72, which matters because this runs 203 times a token */
-            L.acts_map[b] = s;
-            for (int w = 0; w < 8; ++w) {
-                int32_t word = 0;
-                for (int k = 0; k < 4; ++k) {
-                    float q = x[b * 32 + w * 4 + k] * inv;
-                    int v = (int) lrintf(q);
-                    if (v > 127) v = 127;
-                    if (v < -127) v = -127;
-                    word |= (int32_t) ((uint32_t) (uint8_t) (int8_t) v << (8 * k));
-                }
-                L.act_map[(size_t) b * 8 + (size_t) w] = word;
-            }
-        }
-        (void) wpr;
-    }
+    /* The activation goes to the card as f32, exactly as the CPU dot consumes it (src/wubu_q8_dot.c: d * sum(q*x)
+     * with x untouched). The int8 rounding that used to happen here -- amax/127, lrintf -- is what made this kernel
+     * 11 % faster than the CPU path and wrong: it produced a different token stream at position 8. Same error class as
+     * the down projection's activation rounding, fixed the same way: stop rounding, multiply the float. */
+    memcpy(L.act_map, x, (size_t) n_in * sizeof(float));
 
     struct { uint32_t n_rows, nblk; } pc = { (uint32_t) n_rows, (uint32_t) nblk };
     const uint32_t groups = (uint32_t) ((n_rows + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG);

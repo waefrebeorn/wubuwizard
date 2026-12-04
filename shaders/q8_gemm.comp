@@ -1,28 +1,30 @@
 #version 450
-/* dp4a. glslang registers the extension as GL_EXT_integer_dot_product (the spec calls it
- * GL_EXT_shader_integer_dot_product) and only from 15.2.0 onward -- 15.1.0 rejects it in every target env, which is why
- * this sat unused. dotPacked4x8EXT lowers to OpSDot: four int8 MACs in one instruction, replacing the shift, mask, sign
- * extend and multiply per weight. Integer sums are exact, so the result is unchanged. */
-#extension GL_EXT_integer_dot_product : require
-// q8_gemm.comp -- GEMV for Q8_0-shaped weights on Vulkan compute.
+// q8_gemm.comp -- GEMV for Q8_0/IQ4_XS-shaped weights on Vulkan compute, dotting packed int8 weights against a
+// RAW f32 ACTIVATION.
 //
-// Weights stay packed int8 in VRAM for the life of the process, never expanded to f32 (the CUDA lane this replaces
-// dequantised every weight to f32 on device before each use -- 4x the bytes -- which is how a 384 GB/s card measured
-// 0.5 GB/s). Wp is row-major packed four bytes per word, Ws one f32 block scale per row per block; both are built
-// once at upload and then resident.
+// WHY THE ACTIVATION IS NOT QUANTISED HERE -- this is the whole point of the file:
+//   src/wubu_q8_dot.c, the CPU path and therefore the oracle the token stream follows, computes
+//       sum_b  d_b * sum_i ( q_i * x_i )
+//   with q int8 from the weight block and x the float activation, untouched. There is no int8 rounding of x on that
+//   path anywhere.
+//   This kernel used to round x to int8 per 32 values (amax/127, lrintf) and dp4a it against the weights, which
+//   answered a different question: measured, it produced a different token stream from the CPU at position 8
+//   (155893 against 220) while running 11 % faster. Same error already found and fixed once in the down projection --
+//   "the int8 rounding of the activation was added to correct a 1 % error and *was* the 1 % error" (DNPARITY 1e-2 ->
+//   3.6e-7 once removed). So the activation arrives f32 and is multiplied f32.
 //
-// TWO MEASURED DEAD ENDS, recorded so they are not re-tried:
-//   * transposing to a [word][row] panel (contiguous across lanes, strided within a lane): 11 GB/s vs 60 -- row-major
-//     already consumes a whole 32-byte sector per eight-word block, so the sequential stream was the good pattern;
+// Weights still stay packed int8 in VRAM, never expanded to f32: Wp is row-major four bytes per word, Ws one f32
+// block scale per row per block, both built once at upload and then resident.
+//
+// MEASURED DEAD ENDS, kept so they are not re-tried:
+//   * transposing to a [word][row] panel: 11 GB/s vs 60 -- row-major already consumes a whole 32-byte sector per
+//     eight-word block, so the sequential stream was the good pattern;
 //   * splitting K across four threads with a shared-memory reduction (9216 invocations): 17 GB/s -- interleaving
 //     blocks breaks the stream for no gain in outstanding loads.
 //
-// What works: one thread per output row, sequential blocks, and FOUR independent accumulators over four consecutive
-// blocks so four block dots are in flight at once. The limit is DRAM latency, not instruction count, so the fix is
-// outstanding loads, not fewer instructions.
-//
-// VK_KHR_shader_integer_dot_product exists here but glslang 15.1.0 rejects GL_EXT/GL_KHR_shader_integer_dot_product
-// and has no dotPacked4x8EXT, so unpacking is explicit; at 21 M MACs against 5.3 MB resident it costs nothing.
+// What works: SPLIT threads per output row, each taking a CONTIGUOUS quarter of the block range, with FOUR
+// independent accumulators over four consecutive blocks so four block dots are in flight per thread. The limit is
+// DRAM latency, not instruction count.
 
 #ifndef SPLIT
 #define SPLIT 4          /* threads per output row, each taking a contiguous quarter of the block range */
@@ -30,13 +32,13 @@
 #define ROWS_PER_WG 8
 layout(local_size_x = SPLIT * ROWS_PER_WG, local_size_y = 1, local_size_z = 1) in;
 
-/* uvec4 views: 16 bytes per load. The first version issued 16 separate 4-byte loads per 32-weight block; the kernel was
- * starvation-bound on outstanding loads (Nsight's "bytes in flight"), and llama.cpp's Vulkan mat-vec work moved the same
- * way -- fewer, wider loads. The buffer contents and the arithmetic are unchanged, so tokens must not move. */
+/* uvec4 views: 16 bytes per load. */
 layout(set = 0, binding = 0) readonly buffer Wpack  { uvec4 w[];   };
 layout(set = 0, binding = 1) readonly buffer Wscale { float ws[];  };
-layout(set = 0, binding = 2) readonly buffer Apack  { uvec4 a[];   };
-layout(set = 0, binding = 3) readonly buffer Ascale { float as_[]; };
+/* The activation: one f32 per input element. Binding 3 is still declared because the lane's descriptor set layout
+ * carries the old activation-scale buffer; nothing reads it now. */
+layout(set = 0, binding = 2) readonly buffer Xf      { float xf[];  };
+layout(set = 0, binding = 3) readonly buffer Aunused { float as_[]; };
 layout(set = 0, binding = 4) writeonly buffer Yout  { float y[];   };
 
 layout(push_constant) uniform PC {
@@ -44,13 +46,24 @@ layout(push_constant) uniform PC {
     uint nblk;
 } pc;
 
-int blockdot(int wv4, uint av4) {
+/* One 32-value block: sign-extend each packed byte and multiply it by the float activation. The integer dot used to
+ * be exact here; now the products are the same products the CPU forms, in f32, which is what parity requires. */
+float blockdot(int wv4, uint blk) {
     uvec4 w0 = w[wv4], w1 = w[wv4 + 1];
-    uvec4 a0 = a[av4],  a1 = a[av4 + 1u];
-    return dotPacked4x8EXT(int(w0.x), int(a0.x)) + dotPacked4x8EXT(int(w0.y), int(a0.y))
-         + dotPacked4x8EXT(int(w0.z), int(a0.z)) + dotPacked4x8EXT(int(w0.w), int(a0.w))
-         + dotPacked4x8EXT(int(w1.x), int(a1.x)) + dotPacked4x8EXT(int(w1.y), int(a1.y))
-         + dotPacked4x8EXT(int(w1.z), int(a1.z)) + dotPacked4x8EXT(int(w1.w), int(a1.w));
+    const uint base = blk * 32u;
+    float s = 0.0;
+    for (int k = 0; k < 4; ++k) {
+        const int sh = 24 - 8 * k;
+        s += float((int(w0.x) << sh) >> 24) * xf[base + 0u + uint(k)];
+        s += float((int(w0.y) << sh) >> 24) * xf[base + 4u + uint(k)];
+        s += float((int(w0.z) << sh) >> 24) * xf[base + 8u + uint(k)];
+        s += float((int(w0.w) << sh) >> 24) * xf[base + 12u + uint(k)];
+        s += float((int(w1.x) << sh) >> 24) * xf[base + 16u + uint(k)];
+        s += float((int(w1.y) << sh) >> 24) * xf[base + 20u + uint(k)];
+        s += float((int(w1.z) << sh) >> 24) * xf[base + 24u + uint(k)];
+        s += float((int(w1.w) << sh) >> 24) * xf[base + 28u + uint(k)];
+    }
+    return s;
 }
 
 shared float part[SPLIT * ROWS_PER_WG];
@@ -63,8 +76,7 @@ void main() {
     if (r >= pc.n_rows) { part[tid] = 0.0; barrier(); return; }
     const int wrow = int(r * (nblk * 2u));   /* uvec4 units: 8 words per block = 2 */
     const uint sbase = r * nblk;
-    /* CONTIGUOUS quarter of the block range -- not interleaved. Four threads per row gives 9216 invocations
-     * (one per SM instead of one per four SMs) while every thread still walks its own blocks sequentially. */
+    /* CONTIGUOUS quarter of the block range -- not interleaved. */
     const uint q = nblk / uint(SPLIT);
     const uint b0 = lane * q;
     const uint b1 = (lane == uint(SPLIT) - 1u) ? nblk : (lane + 1u) * q;
@@ -73,13 +85,13 @@ void main() {
     uint b = b0;
     for (; b + 4u <= b1; b += 4u) {
         /* four blocks per iteration, four separate accumulators: four independent load streams per thread */
-        acc0 += float(blockdot(wrow + int((b + 0u) * 2u), (b + 0u) * 2u)) * ws[sbase + b + 0u] * as_[b + 0u];
-        acc1 += float(blockdot(wrow + int((b + 1u) * 2u), (b + 1u) * 2u)) * ws[sbase + b + 1u] * as_[b + 1u];
-        acc2 += float(blockdot(wrow + int((b + 2u) * 2u), (b + 2u) * 2u)) * ws[sbase + b + 2u] * as_[b + 2u];
-        acc3 += float(blockdot(wrow + int((b + 3u) * 2u), (b + 3u) * 2u)) * ws[sbase + b + 3u] * as_[b + 3u];
+        acc0 += blockdot(wrow + int((b + 0u) * 2u), b + 0u) * ws[sbase + b + 0u];
+        acc1 += blockdot(wrow + int((b + 1u) * 2u), b + 1u) * ws[sbase + b + 1u];
+        acc2 += blockdot(wrow + int((b + 2u) * 2u), b + 2u) * ws[sbase + b + 2u];
+        acc3 += blockdot(wrow + int((b + 3u) * 2u), b + 3u) * ws[sbase + b + 3u];
     }
     for (; b < b1; ++b)
-        acc0 += float(blockdot(wrow + int(b * 2u), b * 2u)) * ws[sbase + b] * as_[b];
+        acc0 += blockdot(wrow + int(b * 2u), b) * ws[sbase + b];
     part[tid] = (acc0 + acc1) + (acc2 + acc3);
     barrier();
     if (lane == 0u) {

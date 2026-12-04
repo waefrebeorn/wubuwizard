@@ -9328,3 +9328,35 @@ The card is therefore answering a different question -- exactly the error alread
 So the 11 % is not free and not lost either: it needs the same fix in the other direction -- bind the **f32 activation**
 and cheaply multiply `float(q_i) * x_i` in the shader instead of dp4a over a quantised activation. Both card paths then
 answer the CPU's question, and the measured 11 % becomes bankable.
+
+## The 11 % was the wrong answer, and correcting it costs the 11 % (Vulkan projections, measured)
+
+The Q8_0 lane quantised the activation to int8 before dp4a, which the CPU never does. Removing that (the shader now
+dots packed int8 weights against the **f32** activation, `blockdot` in `shaders/q8_gemm.comp`) makes the card match the
+oracle:
+
+```
+Q8PARITY row=0 card=0.0572010875 cpu=0.0572012961 rel=3.647e-06
+Q8PARITY row=1 card=1.01391017   cpu=1.01391029   rel=1.176e-07
+Q8PARITY row=2 card=2.27377558   cpu=2.27377558   rel=0.000e+00
+Q8PARITY row=3 card=-1.31171632  cpu=-1.31171644  rel=9.088e-08
+```
+
+Float association only -- the card is right. And with the card right, it is **not faster**:
+
+| path | moe, median of 3 at 128 tok |
+|---|---|
+| Vulkan projections (correct, f32 activation) | 8.405 s = 65.7 ms/token |
+| CPU projections (`IN2_VK=0`, the oracle's own stream) | 8.333 s = 65.1 ms/token |
+
+0.9 % slower, i.e. neutral. The earlier "11 % faster" (`7.944` against `8.938`) was bought by rounding the activation
+-- by answering a different question. dp4a over an int8 activation is what made the lane quick, and that is precisely
+the part that was wrong. So the lane stays opt-in (`IN2_VK=1` for the corrected kernel); the default keeps the
+CPU-identical stream.
+
+**The lesson this makes unarguable, now measured three separate ways:** a dispatch is worth moving to the card only if
+it REDUCES the number of submissions. The projections are 4 per layer = 96 round trips a token at ~300 us each, which
+is ~29 ms of pure overhead -- more than the 33 ms of CPU work it competes with, so no amount of kernel quality closes
+it. Only fusion does: the four projections of a layer in ONE submission (24 a token), and gate_up+act+down in one (the
+chain). Every per-dispatch optimisation in this ledger has now lost for the same reason, and the two fusions are the
+only two that have not been tried to completion.
