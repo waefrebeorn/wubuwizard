@@ -78,7 +78,7 @@ int main(int argc, char **argv) {
     if (vkCreateDevice(phys, &dci, NULL, &dev) != VK_SUCCESS) { printf("device failed\n"); return 1; }
     VkQueue q; vkGetDeviceQueue(dev, qfam, 0, &q);
 
-    if (!wubu_vk_gemm_i8_init(phys, dev, q, qfam, spv)) { printf("init failed\n"); return 1; }
+    if (!wubu_vk_gemm_i8_init(phys, dev, q, qfam, spv, MIN >= 64)) { printf("init failed\n"); return 1; }
 
     int fails = 0, total = 0;
     /* ragged rows and ragged tokens, at or above the kernel's tile floor */

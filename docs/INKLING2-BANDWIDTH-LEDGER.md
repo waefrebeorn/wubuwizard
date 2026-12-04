@@ -11558,3 +11558,38 @@ kernel is unproven and must not be described as a fast path in anything but inte
 
 Everything KHR-side remains green: `gemm_i8_test` with the original kernel still passes all three exact cases, and the
 engine still runs with cooperative matrix enabled.
+
+## NV2 passes the exact gate and is 1.73x faster than KHR -- and still loses to the GEMV path
+
+The failure was NOT the tensor-layout axis mapping. It was a contract mismatch: `mul_mm_i8.comp` reads `x[t][k]`
+(column-major cooperative load) while `mul_mm_i8_nv2.comp` reads `xt[k][t]` (row-major tensor load), and the module had been
+reverted to sending the natural layout. The NV2 kernel was reading a transposed buffer, which is exactly why it produced
+plausible dot products of the wrong pairing. The activation layout is now an explicit argument to
+`wubu_vk_gemm_i8_init(..., activation_k_major)` rather than an implicit assumption -- a contract, not a comment.
+
+Both kernels, exact gate:
+
+```
+KHR  mul_mm_i8.comp    : exact 3/3 (512x2048x16, 40x2048x16, 512x2048x37)
+NV2  mul_mm_i8_nv2.comp: exact 3/3 (512x2048x64, 128x2048x64, 512x2048x127)   <- includes a ragged 127-token tile
+```
+
+Same shape, same harness, panel staged once:
+
+```
+KHR : med 674.67 ms  best 661.12 ms  (61.5 G int8 MAC/s)  = 409 us/prefill-token
+NV2 : med 390.09 ms  best 388.18 ms  (106.4 G int8 MAC/s) = 236 us/prefill-token
+```
+
+So workgroup scope + tensor addressing buys **1.73x** over subgroup-scope cooperative matrices, which matches the direction of
+NVIDIA's slide (KHR ~8 TFLOPS vs NV2 ~98 TFLOPS) but nothing like its magnitude on this workload.
+
+**The honest bottom line: neither is usable.** 106 G int8 MAC/s is 0.21 TOPS, roughly 450x below the vendor's claim, and the
+plain GEMV path already covers 12288 x 2048 in ~97 us/activation = ~160 ms for 1650 -- still faster than both. The next
+question is therefore not "which cooperative-matrix kernel", it is **whether INT8 cooperative matrix is hardware-backed at all
+on this part**: the probe reports the int8 shapes, but a shape being advertised does not mean a native MMA instruction
+implements it, and an emulated int8 path would look exactly like this -- correct, plausible, and an order of magnitude slow.
+
+The experiment that answers it in one step: time an **FP16** cooperative-matrix GEMM on the same shape. If FP16 lands near
+tensor-core rates while INT8 does not, the int8 path is emulated and the right prefill design is fp16 with a hi/lo activation
+split (weights widen to f16 exactly; the split keeps x near f32; two GEMMs, f32 accumulate).

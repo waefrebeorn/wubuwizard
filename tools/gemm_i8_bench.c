@@ -62,7 +62,7 @@ int main(int argc, char **argv) {
     VkDevice dev; if (vkCreateDevice(phys, &dci, NULL, &dev) != VK_SUCCESS) { printf("device failed\n"); return 1; }
     VkQueue q; vkGetDeviceQueue(dev, qfam, 0, &q);
 
-    if (!wubu_vk_gemm_i8_init(phys, dev, q, qfam, "shaders/mul_mm_i8.spv")) { printf("init failed\n"); return 1; }
+    if (!wubu_vk_gemm_i8_init(phys, dev, q, qfam, getenv("GEMM_SPV") ? getenv("GEMM_SPV") : "shaders/mul_mm_i8.spv", getenv("GEMM_KMAJOR") ? atoi(getenv("GEMM_KMAJOR")) : 0)) { printf("init failed\n"); return 1; }
     int8_t *w = malloc((size_t) n_rows * n_in), *x = malloc((size_t) nn * n_in);
     int32_t *o = malloc((size_t) nn * n_rows * 4);
     srand(7);

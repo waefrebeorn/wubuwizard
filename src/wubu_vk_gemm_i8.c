@@ -34,6 +34,8 @@ static struct {
     VkDeviceMemory wm, xm, ym;
     void *wmap, *xmap, *ymap;
     VkDeviceSize wcap, xcap, ycap;
+    int8_t *xt_tmp; VkDeviceSize xt_cap;   /* host staging for the K-major activation transpose */
+    int k_major;   /* 1 = the shader wants xt[k][t]; 0 = it wants the natural x[t][k] */
     uint32_t mt_host;   /* HOST_VISIBLE|HOST_COHERENT index, chosen once at init */
     int ready;
 } G;
@@ -74,8 +76,10 @@ static VkShaderModule load(const char *path) {
     return sm;
 }
 
-int wubu_vk_gemm_i8_init(VkPhysicalDevice phys, VkDevice dev, VkQueue q, uint32_t qfam, const char *spv_path) {
+int wubu_vk_gemm_i8_init(VkPhysicalDevice phys, VkDevice dev, VkQueue q, uint32_t qfam, const char *spv_path,
+                         int activation_k_major) {
     memset(&G, 0, sizeof(G));
+    G.k_major = activation_k_major;
     {
         VkPhysicalDeviceMemoryProperties mp;
         vkGetPhysicalDeviceMemoryProperties(phys, &mp);
@@ -145,7 +149,19 @@ int wubu_vk_gemm_i8(const int8_t *wq, const int8_t *xq, int n_rows, int n_in, in
     if (!mk_buf(xsz, &G.xb, &G.xm, &G.xmap, &G.xcap)) return 0;
     if (!mk_buf(ysz, &G.yb, &G.ym, &G.ymap, &G.ycap)) return 0;
     memcpy(G.wmap, wq, (size_t) wsz);
-    memcpy(G.xmap, xq, (size_t) xsz);
+    /* The activation layout is part of the kernel contract, not an optimisation detail: mul_mm_i8.comp indexes x[t][k]
+     * (column-major cooperative load), mul_mm_i8_nv2.comp indexes xt[k][t] (row-major tensor load). Sending the wrong one
+     * produces plausible dot products of the wrong pairing, which is exactly how the NV2 gate first failed. */
+    if (G.k_major) {
+        if (G.xt_cap < xsz) { free(G.xt_tmp); G.xt_tmp = malloc((size_t) xsz); G.xt_cap = xsz; }
+        if (!G.xt_tmp) return 0;
+        for (int k = 0; k < n_in; ++k)
+            for (int t = 0; t < nn; ++t)
+                G.xt_tmp[(size_t) k * nn + t] = xq[(size_t) t * n_in + k];
+        memcpy(G.xmap, G.xt_tmp, (size_t) xsz);
+    } else {
+        memcpy(G.xmap, xq, (size_t) xsz);
+    }
 
     VkDescriptorBufferInfo bi[3] = { { G.wb, 0, VK_WHOLE_SIZE }, { G.xb, 0, VK_WHOLE_SIZE }, { G.yb, 0, VK_WHOLE_SIZE } };
     VkWriteDescriptorSet wr[3];
