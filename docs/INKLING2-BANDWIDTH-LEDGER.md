@@ -13892,3 +13892,37 @@ That reframes the whole day honestly: there is no clever inner-loop rewrite wait
 hardware's limit. The remaining levers are volume (a property of the model, not the code) and **parallelism past 8 threads**, which is measured to
 saturate: 164.7 s at 1 thread, 22.4 s at 8, 23.3 s at 24. Eight threads with the Q6_K gemv is the ceiling today, and that ceiling -- not any kernel
 micro-optimisation -- is where the next multi-second win has to come from.
+
+## The CPU Q6_K path is at its hardware limit on every axis measured; the 86% has to move to Vulkan
+
+Three experiments close the CPU question:
+
+**1. Threads saturate at 8 and extra hardware adds nothing.** 165-token prompt, two rounds each:
+
+```
+t=8   14.1 / 12.8 s      t=12  13.0 / 13.6 s      t=16  13.1 / 13.0 s      t=24  13.0 / 12.9 s
+```
+
+The 8 P-cores are the ceiling; the 8 E-cores buy nothing measurable, which matches the hybrid-core literature (E-cores are ~half the per-core
+throughput and OpenMP's default placement does not model them).
+
+**2. The kernel does not degrade on a large working set.** Same probe, working set swept from 1.9 MB (L3-resident) to 756 MB (far past L3):
+
+```
+rows=1,000    8.60 G elem/s      rows=20,000   8.23      rows=100,000  7.95      rows=400,000  9.78
+```
+
+Flat. Memory hierarchy is not costing anything here, so the "in-situ is 2x slower than isolated" gap I suspected does not exist -- the earlier
+per-token volume estimate was simply too small.
+
+**3. Combined, the numbers say the volume is ~3 G Q6_K elements per token.** 8 threads x ~8.5 G elem/s = 68 G elem/s, and Q6_K occupies 86% of a
+~45 ms/token budget. There is no remaining CPU lever: correct format, 2.24 instructions per element, IPC 2.9, page-cache-resident weights, flat
+across working sets, and saturating exactly at the number of physical performance cores.
+
+**Therefore the next step is not a CPU optimisation at all.** 86% of the prefill is a dense Q6_K gemv running at the limit of 8 CPU cores, and this
+project's own directive is that everything gets Vulkan. A Q6_K slot on the vk lane moves that work to a device with far more arithmetic per second,
+and the lane already has the machinery: quantised weight slots addressed by type, the descriptor/UBO plumbing, and a measured 880-960 G MAC/s
+end-to-end on the expert path. That is the only lever left that is large enough to see above this box's 2-second noise floor.
+
+Recording it as the next concrete step rather than starting it: a Q6_K slot needs its bit-unpack expressed in GLSL (the 6-bit split across ql/qh, the
+per-16 scales, and the f16 block scale), plus a parity gate against `IN2_Q6K_REF` identical to the one the expert kernels use.
