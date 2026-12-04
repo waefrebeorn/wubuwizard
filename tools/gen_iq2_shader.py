@@ -596,6 +596,88 @@ void main() {
 
 
 
+# IQ1_S cannot use POS_MAIN: that template is xxS-shaped (uvec2 aux + ssigns, 8-bit grid codes), while IQ1_S decodes through
+# grid[] with a per-group delta and has no sign table at all. This is the same idea written against IQ1_S's own decode: one
+# 12-word block is fetched and decoded ONCE, then multiplied against four activation rows whose word bases differ by
+# pc4.astride and whose scale indices differ by pc4.asstride. The four accumulators live in a vec4 -- an array indexed by a
+# loop variable is a local-memory candidate, and that mistake has already cost this tree one kernel.
+IQ1S_POS_MAIN = r"""
+layout(set = 0, binding = 5) readonly buffer Expo { uint expo[]; };
+layout(push_constant) uniform PC4 { uint n_out; uint nblk; uint n_exps; uint n_pos; uint astride; uint asstride; uint ystride; } pc4;
+
+shared float part0[SPLIT * ROWS_PER_WG];
+shared float part1[SPLIT * ROWS_PER_WG];
+shared float part2[SPLIT * ROWS_PER_WG];
+shared float part3[SPLIT * ROWS_PER_WG];
+
+/* grp()'s arithmetic, minus its single scale multiply, at an arbitrary activation word base. */
+float grp_at(uint qword, uint qhv, float delta, uint ab) {
+    const ivec2 r0 = g8((qword & 0xFFu) | (((qhv >> 0u) & 7u) << 8u), ab + 0u)
+                   + g8(((qword >> 8u) & 0xFFu) | (((qhv >> 3u) & 7u) << 8u), ab + 2u);
+    const ivec2 r1 = g8(((qword >> 16u) & 0xFFu) | (((qhv >> 6u) & 7u) << 8u), ab + 4u)
+                   + g8(((qword >> 24u) & 0xFFu) | (((qhv >> 9u) & 7u) << 8u), ab + 6u);
+    return float(r0.x) + delta * float(r0.y) + float(r1.x) + delta * float(r1.y);
+}
+
+/* One 32-group of this block, against all four positions at once. */
+vec4 grp4(uint wb, uint b, uint ib) {
+    const uint base = wb * 3u;
+    const uvec4 w = p4[base + (ib >> 2u)];
+    const uint sel = ib & 3u;
+    const uint qword = sel == 0u ? w.x : sel == 1u ? w.y : sel == 2u ? w.z : w.w;
+    const uvec4 q = p4[base + 2u];
+    const uint qhsel = ib >> 1u;
+    const uint qhword = qhsel == 0u ? q.x : qhsel == 1u ? q.y : qhsel == 2u ? q.z : q.w;
+    const uint qhv = (qhword >> (16u * (ib & 1u))) & 0xFFFFu;
+    const float dl = wd[wb] * float(2u * ((qhv >> 12u) & 7u) + 1u);
+    const float delta = ((qhv & 0x8000u) != 0u) ? -0.125 : 0.125;
+    const uint g = b * 8u + ib;
+    const uint ab = g * 8u;
+    const uint st = pc4.astride, ss = pc4.asstride;
+    const vec4 v = vec4(grp_at(qword, qhv, delta, ab),
+                        grp_at(qword, qhv, delta, ab + st),
+                        grp_at(qword, qhv, delta, ab + 2u * st),
+                        grp_at(qword, qhv, delta, ab + 3u * st));
+    return v * dl * vec4(as_[g], as_[ss + g], as_[2u * ss + g], as_[3u * ss + g]);
+}
+
+void block_acc(uint wb, uint b, inout vec4 acc) {
+    acc += grp4(wb, b, 0u); acc += grp4(wb, b, 1u); acc += grp4(wb, b, 2u); acc += grp4(wb, b, 3u);
+    acc += grp4(wb, b, 4u); acc += grp4(wb, b, 5u); acc += grp4(wb, b, 6u); acc += grp4(wb, b, 7u);
+}
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    load_tables(tid, SPLIT * ROWS_PER_WG);
+    barrier();
+    const uint per = (pc4.n_out + uint(ROWS_PER_WG) - 1u) / uint(ROWS_PER_WG);
+    const uint ex = gl_WorkGroupID.x / per;
+    const uint row = (gl_WorkGroupID.x % per) * uint(ROWS_PER_WG) + tid / uint(SPLIT);
+    if (row >= pc4.n_out) return;
+    const uint lane = tid % uint(SPLIT);
+    const uint nblk = pc4.nblk;
+    const uint ordinal = ex * pc4.n_out + row;
+    const uint sbase = ((expo[ex] & 0xFFFFFFu) + row) * nblk;
+    const uint q = nblk / uint(SPLIT);
+    const uint b0 = lane * q;
+    const uint b1 = (lane == uint(SPLIT) - 1u) ? nblk : (lane + 1u) * q;
+    vec4 acc = vec4(0.0);
+    for (uint b = b0; b < b1; ++b) block_acc(sbase + b, b, acc);
+    part0[tid] = acc.x; part1[tid] = acc.y; part2[tid] = acc.z; part3[tid] = acc.w;
+    barrier();
+    if (lane == 0u) {
+        vec4 t = vec4(0.0);
+        for (uint i = 0u; i < uint(SPLIT); ++i) {
+            t.x += part0[tid + i]; t.y += part1[tid + i]; t.z += part2[tid + i]; t.w += part3[tid + i];
+        }
+        y[ordinal] = t.x;
+        if (pc4.n_pos > 1u) y[pc4.ystride + ordinal] = t.y;
+        if (pc4.n_pos > 2u) y[2u * pc4.ystride + ordinal] = t.z;
+        if (pc4.n_pos > 3u) y[3u * pc4.ystride + ordinal] = t.w;
+    }
+}
+"""
+
 POS_MAIN = r"""
 /* ---------- position-batched expert GEMV: four activation rows per weight block ----------
  * A verify pass asks one expert's weights for several rows at once, so the grid/sign decode is hoisted out of the row
@@ -785,6 +867,8 @@ def main():
         tb = emit("grid", tables_iq1s())
         build(IQ1S_HEAD_TEXT, tb, IQ1S_BODY, OUT_IQ1S, args.split, False)
         build(IQ1S_HEAD_TEXT, tb, IQ1S_BODY, ROOT / "shaders" / "iq1s_group.comp", args.split, True)
+        # POS_MAIN is xxS-shaped and does not fit this format; the position variant uses IQ1S_POS_MAIN instead.
+        build(IQ1S_HEAD_TEXT, tb, IQ1S_BODY, ROOT / "shaders" / "iq1s_group_np.comp", args.split, True, IQ1S_POS_MAIN)
     elif args.type == "iq2s":
         grid = tables_iq2s()
         tb = emit("grid", pair_words(grid))

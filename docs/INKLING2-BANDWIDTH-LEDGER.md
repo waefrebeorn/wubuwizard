@@ -13327,3 +13327,26 @@ now explained rather than stale.
 What this unblocks: an IQ1_S position main. `POS_MAIN` remains unusable for it -- `uvec2 aux` and `ssigns` are xxS concepts -- so the
 next kernel is a grid/delta-shaped four-accumulator main over this format's `grp()`/`one_block_g()`, and the gate must sweep position
 counts the way `q2_0_gemm_m`'s did, because `_np` has only ever been emitted for four rows.
+
+## A position-batched IQ1_S kernel now exists and compiles; it is not dispatched yet
+
+`IQ1S_POS_MAIN` is in the generator and emitted as `shaders/iq1s_group_np.comp` (22,309 bytes, `glslangValidator -V
+--target-env vulkan1.3`: **0 errors**). It is the same idea as `q2_0_gemm_m` and as xxS's `POS_MAIN`, written against IQ1_S's own
+decode, because the xxS template cannot compile here at all (`uvec2 aux` + `ssigns` do not exist in this format):
+
+- `grp_at(qword, qhv, delta, ab)` is `grp()`'s arithmetic minus its single scale multiply, at an arbitrary activation word base.
+- `grp4` fetches and decodes the 12-word block **once**, then evaluates `grp_at` at `ab`, `ab+astride`, `ab+2*astride`,
+  `ab+3*astride` and multiplies the vector by `vec4(as_[g], as_[ss+g], as_[2ss+g], as_[3ss+g])`.
+- The four accumulators are the lanes of a `vec4` and the four partials are four separate `shared` arrays -- explicitly not an array
+  indexed by a loop variable, which is a local-memory candidate.
+- Output writes `y[ordinal]` then `y[ystride + ordinal]`, `y[2*ystride + ordinal]`, `y[3*ystride + ordinal]` for `n_pos` 2..4.
+
+What it is **not**: dispatched. `iq_spv_np[3]` is still NULL in the lane, no staging exists for four position-strided activations
+(`astride` words per position in `a[]`, `asstride` scales per position in `as_[]`), and nothing has been compared against the CPU.
+This is the same standing rule the ledger has held all session: a kernel that compiles is not a kernel that is right, and `_np` has
+only ever been emitted for four positions -- so the gate has to sweep 1, 2, 4 positions and confirm that `n_pos=1` reproduces the
+single-position output exactly before any of it is trusted.
+
+Regeneration is now byte-stable: `git status` after `python3 tools/gen_iq2_shader.py --type iq1s` shows only the new `_np` files, so
+the committed `iq1s_gemm.comp` / `iq1s_group.comp` reproduce exactly from the generator. Reference ids unchanged:
+`34921 198 220 150644 220 16 13 220`.
