@@ -506,3 +506,32 @@ applied to the attention output before the projection.
 
 Still open in that block: the `attn_output` projection is loaded but not yet compared, and the layers that carry an indexer
 (11, 15, ...: `indexer.q_proj`, `k_proj`, `q_norm`, `k_norm` plus a pooled top-k selection) are untouched.
+
+## The attention block is closed: attn_output verified, and the whole block is now measured
+
+The reference emits `attn_gated` (attention output scaled by the sigmoid gate) and `attn_output` (that tensor through `wo`) with nothing
+between them, so this comparison contains no residual, no hyper-connection and no attention -- one matvec and its layout:
+
+```
+blk.3.attn_output.weight: 4096 x 2048
+attn_output (Wo @ attn_gated)  our_rms= 0.172853 ref_rms= 0.172977 max|d|= 0.010502 cos= 0.999876
+```
+
+Layer 0 could never have tested this: it is a linear-attention layer and uses `ssm_out`, so layers 3, 7, ... are the only places this
+weight is used at all. The 0.012% residual is the reference's quantised matvec again.
+
+**Full-attention block, complete** (layer 3, real weights):
+
+```
+stage                     verdict
+q/gate split              per-head interleaved [q(256)|gate(256)]   cos 0.999966, gate 1.000000
+q/k per-head norms        rms over head_dim, gamma shared            cos 0.999987
+IMRoPE                    NeoX halves over 64 of 256 dims            max|d| 0.000000
+GQA broadcast             blocked, q head h reads kv head h/8        cos 0.999988
+attention (2 keys)        causal softmax, 1/sqrt(256)                cos 1.000000
+attn_output               Wo @ (attn * sigmoid(gate))                cos 0.999876
+```
+
+Only the indexer layers remain unverified in this block type. Layers 11, 15, ... add `indexer.q_proj`, `k_proj`, `q_norm`, `k_norm` and a
+pooled top-k key selection (`indexer_top_k`, with `indexer_kpool` a per-model compress ratio) -- a retrieval mechanism over the KV cache,
+not a change to the attention arithmetic that is now measured.
