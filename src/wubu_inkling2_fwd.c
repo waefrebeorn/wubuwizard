@@ -4670,6 +4670,24 @@ static float in2_attn_dot(const float *a, const float *b, int n)
      * 0.92 ms/token and invisible. Measured at 384 tokens with IN2_ATTN_PARTS: 24.65 ms/token, 73 % of it in this
      * key loop, growing linearly with context. At the compression trigger this engine is configured for, it is the
      * single largest cost in the forward. A conclusion about where time goes has to name the context length. */
+    /* IN2_ATTN_FLOAT: keep the double path but ALSO run a float-accumulating variant, so the claim that double is
+     * required can be re-measured on the same binary at the same context length instead of trusted from a note. */
+    static int attn_float = -1;
+    if (attn_float < 0) attn_float = getenv("IN2_ATTN_FLOAT") != NULL;
+    if (attn_float && in2_avx2() && n >= 8) {
+        __m256 f0 = _mm256_setzero_ps(), f1 = _mm256_setzero_ps();
+        int i = 0;
+        for (; n - i >= 16; i += 16) {
+            f0 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i), _mm256_loadu_ps(b + i), f0);
+            f1 = _mm256_fmadd_ps(_mm256_loadu_ps(a + i + 8), _mm256_loadu_ps(b + i + 8), f1);
+        }
+        __m256 fs = _mm256_add_ps(f0, f1);
+        const __m128 lo = _mm_add_ps(_mm256_castps256_ps128(fs), _mm256_extractf128_ps(fs, 1));
+        const __m128 s2 = _mm_hadd_ps(lo, lo);
+        float accf = _mm_cvtss_f32(_mm_hadd_ps(s2, s2));
+        for (; i < n; ++i) accf += a[i] * b[i];
+        return accf;
+    }
     if (in2_avx2() && n >= 8) {
         __m256d a0 = _mm256_setzero_pd(), a1 = _mm256_setzero_pd();
         int i = 0;

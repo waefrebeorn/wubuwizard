@@ -14519,3 +14519,28 @@ So the plan for the next pass, in order: (a) tile queries by 4-8 and hold their 
 (b) keep the double accumulation inside the dot and keep `in2_softmax_sink` as the single owner of the softmax semantics; (c) gate on the
 same thing the rest of the engine uses -- id and logit at a fixed prompt (28.8056 / 220 at 330 tokens), with `rel_max` against the f32 path
 for the dot itself. Nothing about the mask or the sink logic changes; this is a loop-order and data-reuse change inside the window.
+
+### The double accumulation costs ~4%, and the float variant may match the ORACLE better -- so it stays opt-in
+
+The note in `in2_attn_dot` says float accumulation moved a logit 27.1610 -> 25.0769 and was therefore forbidden. That was measured on a
+different prompt, at a different context length, before the current parity work. Re-measured on the same binary, same 330-token prompt,
+interleaved:
+
+```
+double (default)     26.607 / 27.282 s   logit 28.8056   id 220
+IN2_ATTN_FLOAT=1     25.648 / 26.527 s   logit 28.9419   id 220
+```
+
+**Float is ~4% faster (0.9--1.0 s) and moves the logit by 0.136 (0.47%), with the token unchanged.** That is not the 2.1 collapse the old note
+describes, so the old note does not apply to this code path at this length.
+
+The subtlety worth writing down: *more accurate is not the same as matching the oracle*. Double accumulation is closer to the exact real sum,
+but llama.cpp accumulates QK in **f32**, so the float variant is plausibly the one that reproduces the reference more closely. We cannot claim
+that without the reference's own logit for this prompt -- so:
+
+- double stays the default,
+- `IN2_ATTN_FLOAT=1` is the opt-in A/B, present in the same binary so it can be re-measured without a rebuild,
+- the parity question is open until the reference logit at 330 tokens is measured, and the default flips only if float is shown to be at
+  least as close to the oracle.
+
+That is the honest ordering: the speed is measured, the correctness claim is not, so the flag does not ship on.
