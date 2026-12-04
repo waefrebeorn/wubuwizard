@@ -15051,3 +15051,35 @@ working set.
 
 Reverted to green (TOK 8). Standing state: 28.8056 on the CPU path, GPU arm rc=0, 16-tile measured bit-stable, 32-tile measured at 272 GMAC/s
 and still unwired.
+
+### The destination is DRIVER-MAPPED MEMORY, not host memory -- and that is why ASAN was silent
+
+ASAN rebuilt the engine, engaged the lane ("cooperative matrix: ENABLED"), and ran the 24-tile on 312 tokens **clean, rc=0, zero reports**. That
+is not a contradiction of the crash, it is a statement about where the destination lives. A new core was taken and the fault read against the
+process map:
+
+```
+rdi             0x7e6585fde000                        (page-aligned: the write walked to a boundary)
+containing seg  0x7e6585f9e000 - 0x7e6585fde000  0x40000  /dev/nvidiactl
+fault AT segment end: TRUE
+```
+
+The destination `y` is inside a **262,144-byte `/dev/nvidiactl` mapping** -- driver memory, which is what `vkMapMemory` of a host-visible Vulkan
+buffer looks like in `/proc/self/maps`. ASAN only redzones `malloc`/`calloc`; it is *blind* to mapped device memory, which is exactly why it
+reported nothing while the write ran off the end of that mapping.
+
+So the engine is passing the lane a destination that lives in **driver-mapped Vulkan memory**, sized for fewer tokens than the tile writes, and
+`memcpy(y, L.out_map, nn * n_rows * 4)` runs off the end of the mapping. Everything observed now fits one story:
+
+- fails only above an 8-wide chunk (the mapped region was sized under the 8-token assumption),
+- fault probability rises with nn (how far past the end the copy reaches),
+- lands in `memcpy` (the only place that writes a variable length through that pointer),
+- gdb suppresses it and ASAN misses it (both change or ignore mapping layout),
+- the ragged tail looked culpable only because 330 = 13*24 + 18 reaches furthest.
+
+**Next step, and it is one grep away:** find the call site that hands a mapped Vulkan buffer to `in2_matvec_nt` as its destination `Y`. It is not
+`gate` (that is `calloc(n_tok * qdim)`), and it is not the weight mmap (`wubu_inkling2_map_ptr` is file-backed and read-only). The pointer is
+the result of a `vkMapMemory` fast path, and its size is where the 8-token assumption is hiding.
+
+Reverted to green (TOK 8). Tooling note for the next arm: ASAN cannot see device-mapped memory, so a clean ASAN run is not evidence about this
+class of bug -- the core plus `info proc mappings` is, because it names the mapping the write fell off.
