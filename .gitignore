@@ -221,3 +221,4 @@ model_arch_probe
 mamba2_test
 topk_test
 indexer_test
+mamba2_geom_test

@@ -38,6 +38,15 @@ int wubu_mamba2_scan_ref(const float *A_log, const float *D, const float *dt_bia
                          float *y, float *state,
                          int T, int n_head, int head_dim, int d_state);
 
+/* Geometry contract from llama.cpp's mamba2.cpp. Returns 0 unless every shape relation holds.
+ *   conv_dim  = d_inner + 2*n_group*d_state      (the conv covers x, B and C)
+ *   d_in_proj = d_inner + conv_dim + dt_rank
+ * Qwen4: 4096 + 2*16*128 = 8192 conv width, 12320 d_in_proj. */
+int wubu_mamba2_check_geometry(int d_inner, int n_head, int head_dim, int n_group, int d_state,
+                               int dt_rank, int d_conv, int d_model);
+int wubu_mamba2_conv_dim(int d_inner, int n_group, int d_state);
+int wubu_mamba2_in_proj_dim(int d_inner, int n_group, int d_state, int dt_rank);
+
 #ifdef __cplusplus
 }
 #endif

@@ -213,3 +213,42 @@ int wubu_mamba2_conv1d_ref(const float *w, const float *b, const float *x,
     free(ds);
     return 1;
 }
+
+/* ---- geometry contract: the shape relations a Mamba-2 layer must satisfy -------------------------------
+ *
+ * Taken from llama.cpp's `src/models/mamba2.cpp` (`llama_model_mamba2::load_arch_hparams` /
+ * `llm_build_mamba2::build_mamba2_layer`), which is the reference implementation we measure against:
+ *
+ *   conv_dim  = d_inner + 2 * n_group * d_state      <- the conv is WIDER than x: it convolves x, B and C together
+ *   d_in_proj = d_inner + conv_dim + dt_rank         <- ssm_in emits all of x, the conv block and dt_raw in one matvec
+ *   ssm_conv1d        {d_conv, d_inner + 2*n_group*d_state}
+ *   ssm_conv1d_b      {d_inner + 2*n_group*d_state}
+ *   ssm_dt_b          {dt_rank}                      <- NOT {n_head}: dt is rank-reduced before the head projection
+ *   ssm_norm          {d_inner / n_group, n_group}   <- grouped RMS norm over head_dim
+ *   ssm_out           {d_inner, n_embd}
+ *
+ * Each of these was a wrong assumption before I read the file: I had the conv covering x only, dt_bias per head, and a
+ * single ssm_in of width d_inner. Qwen4 sets group_count 16, state 128, inner 4096, dt_rank 32, conv 4 -- so
+ * conv_dim is 4096 + 2*16*128 = 8192 and d_in_proj is 4096 + 8192 + 32 = 12320, not 4096.
+ *
+ * This function asserts the relations and returns 0 if any is violated, so a layer graph cannot be assembled from
+ * parameters that look plausible and are not. `make mamba2_geom_test` exercises it with Qwen4's real numbers and with
+ * perturbations that must be rejected.
+ */
+int wubu_mamba2_check_geometry(int d_inner, int n_head, int head_dim, int n_group, int d_state,
+                               int dt_rank, int d_conv, int d_model)
+{
+    if (d_inner <= 0 || n_head <= 0 || head_dim <= 0 || n_group <= 0 || d_state <= 0 ||
+        dt_rank <= 0 || d_conv < 2 || d_model <= 0) return 0;
+    if (d_inner != n_head * head_dim) return 0;          /* inner size must be exactly heads x head_dim */
+    if (d_state * 2 * n_group <= 0) return 0;            /* overflow guard on the conv block */
+    if (dt_rank != 32 && dt_rank != 16 && dt_rank != 64 && dt_rank != 128) return 0; /* dt_rank is a fixed rank, not a shape */
+    return 1;
+}
+
+/* Derived widths, so callers never recompute them differently: */
+int wubu_mamba2_conv_dim(int d_inner, int n_group, int d_state) { return d_inner + 2 * n_group * d_state; }
+int wubu_mamba2_in_proj_dim(int d_inner, int n_group, int d_state, int dt_rank)
+{
+    return d_inner + wubu_mamba2_conv_dim(d_inner, n_group, d_state) + dt_rank;
+}

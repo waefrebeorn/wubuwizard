@@ -1634,3 +1634,7 @@ topk_test: tools/topk_test.c src/wubu_topk.c
 # Gate for the Lightning Indexer: scores vs a double reference, pooling vs a direct average.
 indexer_test: tools/indexer_test.c src/wubu_indexer.c
 	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS) -lm
+
+# Geometry contract for a Mamba-2 layer (conv covers x+B+C, d_in_proj = d_inner + conv_dim + dt_rank).
+mamba2_geom_test: tools/mamba2_geom_test.c src/wubu_mamba2.c
+	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS) -lm

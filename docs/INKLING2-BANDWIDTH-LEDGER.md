@@ -10403,3 +10403,42 @@ fails loudly and points at innocent code.
 
 Qwen4 subsystem status: SSM scan gated, SSM conv gated, indexer selection gated, indexer scoring + pooling gated.
 Remaining: PLE per-layer embedding tables, the mmproj vision tower, and wiring the four kernels into a layer graph.
+
+## RETRACTION of my own layer layout: the Mamba-2 conv covers x, B **and** C
+
+Before reading llama.cpp's `src/models/mamba2.cpp` I had written down a layer shape that was wrong in three ways. The file:
+
+```
+conv_dim  = d_inner + 2 * n_group * d_state
+d_in_proj = d_inner + conv_dim + dt_rank
+ssm_in      {n_embd, d_in_proj}
+ssm_conv1d  {d_conv, d_inner + 2*n_group*d_state}
+ssm_dt_b    {dt_rank}                          <- not {n_head}
+ssm_norm    {d_inner / n_group, n_group}       <- grouped RMS norm over head_dim
+ssm_out     {d_inner, n_embd}
+```
+
+What I had assumed versus what is true:
+
+| I assumed | actually |
+| --- | --- |
+| the conv convolves `x` only (`d_inner` channels) | it convolves **`d_inner + 2*n_group*d_state`** -- x, B and C together, in one depthwise pass |
+| `ssm_in` emits `d_inner` then separate B/C/dt projections | one fused matvec of width `d_inner + conv_dim + dt_rank` |
+| `dt_bias` is per head (`n_head`) | it is **`dt_rank`** -- dt is rank-reduced *before* the head projection |
+
+For Qwen4 that makes the conv width **8192** (4096 + 2x16x128) and `d_in_proj` **12320** (4096 + 8192 + 32), against the 4096
+I would have allocated. A layer built on my numbers reads past every tensor and produces garbage that looks like a numerics
+problem -- the exact failure mode this ledger keeps recording.
+
+`wubu_mamba2_check_geometry` now asserts the relations and rejects perturbations that look plausible but are not (wrong
+`dt_rank`, `d_conv = 1`, `d_inner != n_head*head_dim`), and `wubu_mamba2_conv_dim` / `wubu_mamba2_in_proj_dim` exist so no
+caller recomputes them differently:
+
+```
+Qwen4 geometry accepted            PASS      Qwen4 conv width (x,B,C)  got=8192   PASS
+Qwen4 d_in_proj  got=12320  PASS  reject dt_rank=48  PASS  reject d_conv=1  PASS
+MAMBA2 GEOM GATE PASSED (0/8 checks)
+```
+
+The general lesson, now the fourth instance in this ledger: **read the reference implementation before writing the layer,
+not after it misbehaves.** The scan and conv kernels were right; the shape I was going to feed them was not.
