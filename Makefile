@@ -1695,3 +1695,10 @@ shaders/mul_mm_i8.spv: shaders/mul_mm_i8.comp
 
 gemm_i8_bench: tools/gemm_i8_bench.c src/wubu_vk_gemm_i8.c shaders/mul_mm_i8.spv
 	$(CC) $(CFLAGS) -Iinclude -o $@ tools/gemm_i8_bench.c src/wubu_vk_gemm_i8.c $(LDFLAGS) -lvulkan
+
+# Grouped-MoE bucketing gate: pure logic, gated against brute force on random routing.
+moe_group_test: tools/moe_group_test.c src/wubu_moe_group.c include/wubu_moe_group.h
+	$(CC) $(CFLAGS) -Iinclude tools/moe_group_test.c src/wubu_moe_group.c -o $@ -lm
+
+moe_group_gate: moe_group_test
+	./moe_group_test
