@@ -61,5 +61,10 @@ void wubu_vk_shutdown(void);
 
 /* Q2_0 (ggml type 42) down projection: n experts, one f32 activation each, results written into ys[i]. Returns 0 on
  * success, negative on decline -- the same convention as the CUDA multi-expert entry the engine calls. */
+/* Multi-position Q2_0 down projection (slot 5, shaders/q2_0_gemm_m.comp): one expert slab read serves n_pos tokens.
+ * xs is [expert][pos][n_in] and ys is [expert][pos][n_out], expert-major flat. Returns 0 or negative. */
+int wubu_vk_q20_group_m(int64_t id, const void *rows, int n_rows_total, int n_in,
+                        const int *idx, int n_exps, int n_out, int n_pos,
+                        const float *xs, float *ys);
 int wubu_vk_q20_group(int64_t id, const void *rows, int n_rows_total, int n_in,
                       const int *idx, int n_exps, int n_out, const float *const *xs, float **ys);

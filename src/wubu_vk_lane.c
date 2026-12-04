@@ -24,18 +24,25 @@
 #define VK_LANE_CACHE     512            /* distinct tensors held resident */
 #define VK_LANE_ROWS_WG   8              /* must match ROWS_PER_WG in q8_gemm.comp and in every iq *_group.comp */
 #define VK_LANE_MAX_EXPS  8              /* experts visited per layer-visit */
+/* Staging for the multi-position down GEMM (q2_0_gemm_m): the same expert set but n_pos tokens' activations and results.
+ * A single-vector staging buffer holds only 16384/1152 = 14 positions at this model's DFF, so the buffers carry 8x that:
+ * 4 MB host-cached in, 4 MB device-local. The output buffer (VK_LANE_MAX_ROWS*4*VK_MULTI_MAX = 10.5 MB) already covers
+ * 113 positions x 8 experts x 2304 outputs, so only the input pair needs the multiplier. */
+#define VK_LANE_POS_SHARE 8
 #define VK_LANE_MAX_POS   4              /* positions (tokens) one union launch may serve */
 #define VK_LANE_MAX_ENTRIES (VK_LANE_MAX_EXPS * VK_LANE_MAX_POS)   /* expert entries in a union launch */
 /* Payload words and source bytes per 256-weight block, indexed by the format's slot. The card reads the block as it
  * sits in the file: no dequantise, no re-quantise, so the bytes moved are the bytes the file has. */
 /* The fifth slot is Q2_0: 18-byte blocks of 64 weights, so its block COUNT per row is K/64, not K/256, and it is the
  * only slot whose kernel takes an f32 activation (the CPU's dot_row_q2_0 does, and this must match it token for token). */
-static const int iq_words[5] = { 16, 16, 20, 12, 4 };   /* iq2_xxs, iq2_xs, iq2_s, iq1_s, q2_0 */
-static const int iq_blk[5]   = { 66, 74, 82, 50, 18 };
-static const int iq_elems[5] = { 256, 256, 256, 256, 64 };
-static const char *const iq_spv[5] = {
+/* slot 5 is the MULTI-POSITION Q2_0 down kernel (q2_0_gemm_m): same block layout as slot 4, same six-binding layout,
+ * its 4th push word carries n_pos instead of the always-zero ybase. */
+static const int iq_words[6] = { 16, 16, 20, 12, 4, 4 };   /* iq2_xxs, iq2_xs, iq2_s, iq1_s, q2_0, q2_0 multi-pos */
+static const int iq_blk[6]   = { 66, 74, 82, 50, 18, 18 };
+static const int iq_elems[6] = { 256, 256, 256, 256, 64, 64 };
+static const char *const iq_spv[6] = {
     "shaders/iq2_group.spv", "shaders/iq2xs_group.spv", "shaders/iq2s_group.spv", "shaders/iq1s_group.spv",
-    "shaders/q2_0_gemm.spv"
+    "shaders/q2_0_gemm.spv", "shaders/q2_0_gemm_m.spv"
 };
 /* Batched (4-row) variants, same slot order. Only the formats whose blocks carry a sign table have one: IQ1_S/IQ2_S
  * decode signs inside their grid words, so hoisting the grid read there would mean a second decoder per format. */
@@ -136,7 +143,7 @@ static struct {
     VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe;
     VkDescriptorPool dp;
     /* IQ2/IQ1 expert lane: the original packed blocks, dispatched as one group per layer-visit */
-    VkDescriptorSetLayout dslg; VkPipelineLayout plg; VkPipeline pipeg[5];
+    VkDescriptorSetLayout dslg; VkPipelineLayout plg; VkPipeline pipeg[6];
     VkPipelineLayout plg_np; VkPipeline pipeg_np[5];   /* 4-row batched expert lane, per format */
     int dot4;
     int cmat;   /* VK_KHR_cooperative_matrix enabled on the device (prefill GEMM) */   /* shaderIntegerDotProduct: packed 4x8 dot products are available */
@@ -461,11 +468,11 @@ int wubu_vk_ready(void) {
         if (vkCreateDescriptorPool(L.dev, &gdpi, NULL, &L.dpg) != VK_SUCCESS) return vk_fail("group pool", -1);
     }
 
-    if (!buf_make((VkDeviceSize) VK_LANE_MAX_EXPS * (VkDeviceSize) VK_LANE_MAX_IN * 4,
+    if (!buf_make((VkDeviceSize) VK_LANE_MAX_EXPS * (VkDeviceSize) VK_LANE_MAX_IN * 4 * VK_LANE_POS_SHARE,
                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 1,
                   &L.xq, &L.xqm, (void **) &L.xq_map)) return 0;
-    if (!buf_make((VkDeviceSize) VK_LANE_MAX_EXPS * (VkDeviceSize) VK_LANE_MAX_IN * 4,
+    if (!buf_make((VkDeviceSize) VK_LANE_MAX_EXPS * (VkDeviceSize) VK_LANE_MAX_IN * 4 * VK_LANE_POS_SHARE,
                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &L.dxq, &L.dxqm, NULL)) return 0;
 
@@ -1241,6 +1248,77 @@ static int wubu_vk_matvec_locked(int64_t tensor_id, const void *rows, int ty, in
  * vanished. A mutex is the fix that matches the single-fence submission model: concurrent projections queue, and they
  * would be serialised by that one fence anyway. */
 static pthread_mutex_t g_vk_lane_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+/* Multi-position Q2_0 down projection: one expert slab read serves n_pos tokens (shaders/q2_0_gemm_m.spv, slot 5).
+ *
+ * The M=1 entry above (wubu_vk_q20_group) is what makes prefill traffic per-token: its activation binding holds one vector per
+ * expert, so the engine calls it once per token and every slab is re-read for every token -- MEASURED at 918 MB/token flat, 606 GB
+ * for a 660-token prompt. Here the weight block is the outer loop and n_pos accumulators share it, so slab traffic drops by n_pos.
+ *
+ * xs is [expert][pos][n_in] and ys is [expert][pos][n_out], both flat and expert-major, matching binding 2 and binding 4. Every
+ * expert must resolve to the same n_out and the same n_in; a caller with more tokens than capacity (see VK_LANE_POS_SHARE) chunks
+ * by position, which costs a round trip per chunk instead of one per token.
+ *
+ * Returns 0 on success, negative on refusal --- the same contract as the M=1 entry, extended with:
+ *   -12 n_pos out of range or staging capacity, -13 a pointer that does not match the layout. */
+int wubu_vk_q20_group_m(int64_t id, const void *rows, int n_rows_total, int n_in,
+                        const int *idx, int n_exps, int n_out, int n_pos,
+                        const float *xs, float *ys)
+{
+    if (!wubu_vk_ready()) return -1;
+    if (n_exps <= 0 || n_exps > VK_LANE_MAX_EXPS || n_in <= 0 || (n_in % 64) != 0 || n_in > VK_LANE_MAX_IN) return -2;
+    if (n_out <= 0 || n_rows_total < n_out) return -3;
+    if (n_pos <= 0 || n_pos > 4096) return -12;
+    if ((size_t) n_exps * (size_t) n_out > (size_t) VK_LANE_MAX_ROWS) return -4;
+    if ((size_t) n_exps * (size_t) n_pos * (size_t) n_in > (size_t) VK_LANE_MAX_EXPS * (size_t) VK_LANE_MAX_IN * VK_LANE_POS_SHARE) return -12;
+    if ((size_t) n_exps * (size_t) n_pos * (size_t) n_out > (size_t) VK_LANE_MAX_ROWS * VK_MULTI_MAX) return -12;
+    if (L.iq_pending) return -5;
+    if (!xs || !ys) return -13;
+    for (int i = 0; i < n_exps; ++i) {
+        if (idx[i] < 0 || idx[i] >= n_rows_total / n_out) return -7;
+        L.expo_dn_map[i] = (uint32_t) (idx[i] * n_out);       /* expert e's slab starts here, in rows */
+    }
+    const int nblk = n_in / 64;
+    const double t0 = vk_now();
+    memcpy(L.xq_map, xs, (size_t) n_exps * (size_t) n_pos * (size_t) n_in * sizeof(float));
+    entry *e = cache_get(id);
+    if (!e) e = cache_upload_iq(id, rows, 42, n_rows_total, n_in);
+    if (!e || e->ty != 42 || e->n_in != n_in || e->n_rows != n_rows_total) return -8;
+    L.q_fill += vk_now() - t0;
+    VkPipeline pipe = pipe_for(5);
+    if (pipe == VK_NULL_HANDLE) return -9;
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    vkBeginCommandBuffer(L.cb, &bi);
+    {   const VkBufferCopy ca = { 0, 0, (VkDeviceSize) n_exps * (VkDeviceSize) n_pos * (VkDeviceSize) n_in * 4u };
+        vkCmdCopyBuffer(L.cb, L.xq, L.dxq, 1, &ca);
+        VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(L.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 1, &mb, 0, NULL, 0, NULL);
+    }
+    const uint32_t total_rows = (uint32_t) n_exps * (uint32_t) n_out;
+    const uint32_t groups = (total_rows + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG;
+    vkCmdBindPipeline(L.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    vkCmdBindDescriptorSets(L.cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.plg, 0, 1, &e->dsg, 0, NULL);
+    {   /* word 3 is n_pos, not ybase: the M=1 kernel never used ybase (always 0), so the field was free and the pipeline
+         * layout, the descriptor set layout and the IQ kernels' 12-byte pushes all stay exactly as they were. */
+        struct { uint32_t n_rows, nblk_, n_out_, n_pos_; } pc = { total_rows, (uint32_t) nblk, (uint32_t) n_out, (uint32_t) n_pos };
+        vkCmdPushConstants(L.cb, L.plg, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &pc); }
+    vkCmdDispatch(L.cb, groups, 1, 1);
+    vkEndCommandBuffer(L.cb);
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1; si.pCommandBuffers = &L.cb;
+    const double tw = vk_now();
+    ++g_vk_subs; if (vkQueueSubmit(L.q, 1, &si, L.fence) != VK_SUCCESS) return -10;
+    if (vk_counted_wait(L.dev, 1, &L.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return -11;
+    vkResetFences(L.dev, 1, &L.fence);
+    {   VkMappedMemoryRange mr = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
+        mr.memory = L.outm; mr.offset = 0; mr.size = VK_WHOLE_SIZE;
+        vkInvalidateMappedMemoryRanges(L.dev, 1, &mr); }
+    L.iq_dispatch_s += vk_now() - tw;
+    memcpy(ys, L.out_map, (size_t) n_exps * (size_t) n_pos * (size_t) n_out * sizeof(float));
+    return 0;
+}
 
 int wubu_vk_matvec(int64_t tensor_id, const void *rows, int ty, int n_rows, int n_in, const float *x, float *y) {
     pthread_mutex_lock(&g_vk_lane_mtx);

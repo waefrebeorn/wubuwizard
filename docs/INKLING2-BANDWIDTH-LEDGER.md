@@ -13119,3 +13119,42 @@ The concrete change is written up in the skill as `references/grouped-prefill-ge
 activation buffer `[pos][expert][n_in]`, widen `red[][][M]`, and reuse one dequantised block across M accumulators inside the existing
 K-block loop. Gate order: down first (98.7% of expert time), bit-exact at M=1, then M=8, 22, 330, and the success criterion is
 `PHASE_BYTES` falling toward bytes-per-run -- if that counter does not move, the kernel did not batch, whatever the wall clock says.
+
+## The multi-position down kernel exists, is correct to f32 rounding, and amortises -- but it is not yet a win
+
+Wrote `shaders/q2_0_gemm_m.comp` (pipeline slot 5) and lane entry `wubu_vk_q20_group_m`, keeping the proven M=1 kernel untouched.
+Same six bindings, same 16-byte push range, same Q2_0 block layout; `n_pos` rides in push word 3, which the M=1 kernel never used
+(`ybase` was always 0), so no new pipeline or descriptor layout was needed. Binding 2 becomes `[expert][pos][n_in]` and binding 4
+`[expert][pos][n_out]`. Inside the K-block loop the 64 dequantised weights are held in a local array and dotted with all `n_pos`
+activations, so **the slab read is shared across positions** -- the whole point.
+
+Also enlarged the activation staging pair from 512 KB to 4 MB (`VK_LANE_POS_SHARE 8`), because one expert set at this model's DFF
+holds only 14 positions otherwise. The output buffer (10.5 MB) already covered 113 positions x 8 experts x 2304 outputs.
+
+Gate (`IN2_Q20M_GATE`, deterministic pseudo-activations, 8 experts, real down slab, CPU reference is `in2_matvec_quant` -- the same
+call the engine's down path makes):
+
+```
+n_pos=1   rc=0  lane=1.602s  max_abs=1.953e-02  scale=51545.0
+n_pos=8   rc=0  lane=0.169s  max_abs=2.148e-02  scale=60556.5
+n_pos=22  rc=0  lane=0.168s  max_abs=2.173e-02  scale=60556.5
+```
+
+Three things to read out of that, in order of confidence:
+
+1. **Correct.** `max_abs 2.2e-2` against values reaching 60,556 is **3.6e-7 relative** -- f32 accumulation order, the expected
+   difference between a GPU warp reduction and a serial CPU dot. Contrast the broken chain, which was 10-20x too large with wrong
+   signs: this is the signature of *right addressing, different rounding*, not an off-by-one in the slab.
+2. **Amortising.** 22 positions cost the same as 8 (0.168 s vs 0.169 s) -- the slab dominates and is now shared, exactly as designed.
+3. **Not yet fast, and not wired in.** 8 experts x 2304 outputs x 1152 in x 22 positions is 467 M MAC; at ~0.17 s that is only
+   **~2.8 G MAC/s**, and since 22 positions cost the same as 8 the 0.17 s cannot be compute -- it is the fixed per-call cost (cold
+   process, 95 MB tensor upload, fence, readback). So this number says nothing about the kernel's steady-state rate: it needs a
+   **warm loop** (same process, repeated calls) before any claim, and the kernel itself is still a per-row GEMV with `SPLIT=4`
+   lanes, not a tiled cooperative-matrix GEMM.
+
+**Verdict: foundation, not a win.** The wiring into the MoE prefill path is deliberately not done -- wiring an unmeasured 2.8 G MAC/s
+kernel in would be the fifth graft this session. Next: warm-loop benchmark of slot 5 at M=8/22/113, then a tiled version if the
+steady-state rate is short of the CPU's ~45 G MAC/s, and only then the engine call site.
+
+Default path verified unchanged by the new shader and the larger buffers: `IDS 34921 198 220 150644 220 16 13 220` identical, prefill
+330 tokens 23.3 s, decode 128 tokens 8.67 tok/s.

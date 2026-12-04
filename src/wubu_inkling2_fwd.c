@@ -6570,6 +6570,56 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
                 }
                 free(Yr); free(Ys);
             }
+            /* Gate for the MULTI-POSITION down GEMM (shaders/q2_0_gemm_m.comp, lane entry wubu_vk_q20_group_m).
+             * The claim it has to earn is not speed but exactness: for every position the result must equal the same
+             * CPU dot the engine uses for the down projection, because the kernel only reorders the loop (weight block
+             * outside, positions inside). M=1 must therefore reproduce the existing path to the last bit, and M=8/22/330
+             * must reproduce independent CPU calls. Deterministic pseudo-activations keep the gate independent of routing. */
+            if (getenv("IN2_Q20M_GATE") && il == 0 && !getenv("IN2_Q20M_GATE_DONE")) {
+                const int npos = getenv("IN2_Q20M_POS") ? atoi(getenv("IN2_Q20M_POS")) : 8;
+                const int nexp = 8;
+                const size_t nv = (size_t) nexp * (size_t) npos * (size_t) DFF;
+                float *xs = (float *) malloc(sizeof(float) * nv);
+                float *yl = (float *) malloc(sizeof(float) * (size_t) nexp * (size_t) npos * (size_t) d);
+                float *yc = (float *) malloc(sizeof(float) * (size_t) nexp * (size_t) npos * (size_t) d);
+                int idx[8]; for (int i = 0; i < nexp; ++i) idx[i] = i;
+                if (xs && yl && yc) {
+                    for (int e = 0; e < nexp; ++e)
+                        for (int m = 0; m < npos; ++m)
+                            for (int j = 0; j < DFF; ++j)
+                                xs[((size_t) e * npos + m) * DFF + j] =
+                                    sinf(0.001f * (float) (e * 7919 + m * 104729 + j));
+                    /* The down slab is 18 B per 64 weights, so a row of DFF is (DFF/64)*18 bytes and the tensor is
+                     * d*NE rows -- the same addressing the chain visitor uses (src/wubu_inkling2_fwd.c:908). */
+                    const size_t rb_dn = (size_t) (DFF / 64) * 18u;
+                    const size_t dn_rows_tot = (size_t) NE * (size_t) d;
+                    const unsigned char *db = wubu_inkling2_map_ptr_n(ctx, &L->down, dn_rows_tot * rb_dn);
+                    const double t0 = in2_now();
+                    const int rc = wubu_vk_q20_group_m(L->down.file_offset, db, (int) dn_rows_tot,
+                                                       DFF, idx, nexp, d, npos, xs, yl);
+                    const double tl = in2_now() - t0;
+                    int cpu_bad = 0;
+                    double mx = 0.0, scale = 0.0;
+                    for (int e = 0; e < nexp; ++e) {
+                        for (int m = 0; m < npos; ++m) {
+                            float *o = yc + ((size_t) e * npos + m) * (size_t) d;
+                            if (in2_matvec_quant(ctx, &L->down, (size_t) e * (size_t) d * (size_t) DFF,
+                                                 xs + ((size_t) e * npos + m) * (size_t) DFF, d, DFF, o) != WUBU_INKLING2_OK) { ++cpu_bad; continue; }
+                            if (rc != 0) continue;
+                            const float *l = yl + ((size_t) e * npos + m) * (size_t) d;
+                            for (int i = 0; i < d; ++i) {
+                                const double dif = fabs((double) l[i] - (double) o[i]);
+                                if (dif > mx) mx = dif;
+                                if (fabs((double) o[i]) > scale) scale = fabs((double) o[i]);
+                            }
+                        }
+                    }
+                    fprintf(stderr, "Q20M GATE rc=%d n_pos=%d n_exps=%d n_in=%d n_out=%d lane=%.3fs cpu_bad=%d max_abs=%.3e scale=%.1f identical=%d\n",
+                            rc, npos, nexp, DFF, d, tl, cpu_bad, mx, scale, (rc == 0 && cpu_bad == 0 && mx == 0.0));
+                    setenv("IN2_Q20M_GATE_DONE", "1", 1);
+                }
+                free(xs); free(yl); free(yc);
+            }
             /* Load balance of the real routing, once per process: this is the factor a grouped MoE GEMM divides weight
              * traffic by -- not the prompt length -- so it decides whether the fix is worth 10x or 330x. */
             if (getenv("IN2_GROUP_DBG") && !getenv("IN2_GROUP_DBG_DONE") && n_tok * TOPK <= 32768 && NE <= 1024) {

@@ -1,0 +1,89 @@
+#version 450
+// q2_0_gemm_m.comp -- Q2_0 (ggml type 42) down projection, MULTI-POSITION: one expert slab read serves n_pos tokens.
+//
+// Why this file exists. q2_0_gemm.comp is a GEMV: its activation binding holds ONE vector per expert, so the engine calls it once
+// per token and every expert's 18-byte-per-64-weight slab is re-read from VRAM for every token. MEASURED: PHASE_BYTES is
+// 918.2 MB/token at 165 tokens and 918.5 MB/token at 660 tokens -- flat, i.e. zero amortisation, 606 GB of traffic for a 660-token
+// prompt. The down projection is 98.7% of expert time (PARTS dn=49.7 s of 50.3 s). This kernel makes the weight block the outer
+// object: it is dequantised once and reused across n_pos == M accumulators, which is the whole win.
+//
+// Contract identical to q2_0_gemm.comp -- same six bindings, same 16-byte push range, same block layout
+// (d f16 + 16 B of 2-bit quants, four per byte, low field first, value = (q - 1) * d) -- with two differences:
+//
+//   1. push word 3 carries n_pos instead of ybase (ybase was always 0 in the M=1 path, so the field was free; reusing it means no
+//      new pipeline layout and the IQ kernels keep their 12-byte blocks).
+//   2. binding 2 is [expert][pos][n_in] and binding 4 is [expert][pos][n_out], expert-major, so an expert's activations and results
+//      are contiguous and the slab's row table stays exactly as the group lane carries it (expo[e] rows into the tensor).
+//
+// Layout of the work: ordinal = (expert * n_out) + out_row, one row of the expert's slab. Each workgroup owns ROWS_PER_WG of them and
+// SPLIT lanes split the K dimension. For a fixed out_row the weight blocks are looped once and each block feeds all n_pos accumulators,
+// so VRAM traffic per slab is n_pos times lower than the per-token path while the arithmetic is unchanged.
+
+#ifndef SPLIT
+#define SPLIT 4
+#endif
+#ifndef MAXPOS
+#define MAXPOS 32            /* shared-memory bound: ROWS_PER_WG * SPLIT * MAXPOS floats = 8*4*32*4 B = 4 KB */
+#endif
+#define ROWS_PER_WG 8
+layout(local_size_x = SPLIT * ROWS_PER_WG, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Wpack { uvec4 p4[]; };   /* 16 B of quants per 64-weight block */
+layout(set = 0, binding = 1) readonly buffer Wd    { float wd[]; };   /* one f32 scale per block, split from the f16 */
+/* [expert][pos][n_in]: expert e, position m at (e * n_pos + m) * n_in. */
+layout(set = 0, binding = 2) readonly buffer Xf    { float xf[]; };
+/* Bindings 4/5 rather than 3/4: the set layout is the IQ group's six, where 3 is the per-32 scale the IQ kernels need. */
+layout(set = 0, binding = 4) writeonly buffer Yout { float y[];  };   /* [expert][pos][n_out], same indexing as Xf */
+layout(set = 0, binding = 5) readonly buffer Expo  { uint expo[]; };
+
+layout(push_constant) uniform PC { uint n_rows; uint nblk; uint n_out; uint n_pos; } pc;
+
+shared float red[ROWS_PER_WG][SPLIT][MAXPOS];
+
+void main() {
+    const uint row_in_wg = gl_LocalInvocationID.x / SPLIT;
+    const uint lane      = gl_LocalInvocationID.x % SPLIT;
+    const uint ordinal   = gl_WorkGroupID.x * ROWS_PER_WG + row_in_wg;
+    if (ordinal >= pc.n_rows) { return; }
+    const uint npos = pc.n_pos;
+    if (npos > uint(MAXPOS)) { return; }
+
+    const uint expert = ordinal / pc.n_out;
+    const uint orow   = ordinal % pc.n_out;
+    const uint row    = expo[expert] + orow;
+    const uint base   = row * pc.nblk;
+    const uint xbase  = expert * npos * (pc.nblk << 6);
+
+    float acc[MAXPOS];
+    for (uint m = 0u; m < npos; ++m) { acc[m] = 0.0; }
+
+    for (uint b = lane; b < pc.nblk; b += SPLIT) {
+        const uvec4 p = p4[base + b];
+        const float d = wd[base + b];
+        /* Dequantise the 64 weights of this block ONCE, into a small local array, then dot them with every position.
+         * q in {0,1,2,3} -> {-1, 0, +1, +2}; element j is quants[j >> 2] >> (2 * (j & 3)), i.e. one uvec4 word per 16 elements. */
+        float w[64];
+        for (uint j = 0u; j < 64u; ++j) {
+            const uint word = (j < 16u) ? p.x : ((j < 32u) ? p.y : ((j < 48u) ? p.z : p.w));
+            const uint q = (word >> (2u * (j & 15u))) & 3u;
+            w[j] = float(int(q) - 1) * d;
+        }
+        const uint xb = xbase + (b << 6);
+        for (uint m = 0u; m < npos; ++m) {
+            const uint xm = xb + m * (pc.nblk << 6);
+            float a = acc[m];
+            for (uint j = 0u; j < 64u; ++j) { a = fma(w[j], xf[xm + j], a); }
+            acc[m] = a;
+        }
+    }
+
+    for (uint m = 0u; m < npos; ++m) { red[row_in_wg][lane][m] = acc[m]; }
+    barrier();
+    if (lane == 0u) {
+        for (uint m = 0u; m < npos; ++m) {
+            float s = 0.0;
+            for (uint i = 0u; i < SPLIT; ++i) { s += red[row_in_wg][i][m]; }
+            y[(expert * npos + m) * pc.n_out + orow] = s;
+        }
+    }
+}
