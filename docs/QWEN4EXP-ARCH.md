@@ -1011,3 +1011,36 @@ written against it.
 
 I reverted my own loader edit rather than leave unverified code in a file that does not build: `wubu_mtp.c` cannot be compiled today, so any change
 in it is unproven by construction. The transcription in the previous entry stands -- it came from a file that does compile, upstream's.
+
+### blk.40 (the MTP block) measured: 30 tensors, and the shapes fix the dataflow
+
+`tools/gguf_nextn_shapes.c <gguf> "blk.40."` (ggml convention: dims[0] = row length = INPUT, dims[1] = rows = OUTPUT):
+
+```
+attn_q            [2048, 8192]    = 2 x (32 heads x 128)      Q | GATE, gated attention
+attn_k            [2048,  512]    = 4 kv heads x 128          GQA
+attn_v            [2048,  512]
+attn_output       [4096, 2048]    = 32 heads x 128 -> n_embd
+attn_q_norm       [256]   attn_k_norm [256]                   per-head RMS on 128-dim heads? 256 = 2 x 128
+hc_attn_norm      [8192]          hc_attn_down_inject [8192, 260]   hc_attn_up [256, 8192]
+hc_ffn_norm       [8192]          hc_ffn_down_inject  [8192, 260]   hc_ffn_up  [256, 8192]
+ffn_gate_exps     [2048, 512, 256]   ffn_up_exps [2048, 512, 256]   ffn_down_exps [512, 2048, 256]
+ffn_gate_inp      [2048, 256]        ffn_gate_inp_shexp [2048]
+ffn_gate_shexp    [2048, 512]        ffn_up_shexp [2048, 512]       ffn_down_shexp [512, 2048]
+indexer.q_proj    [2048, 512] BF16   indexer.k_proj [2048, 128] BF16
+indexer.q_norm    [128]              indexer.k_norm   [128]
+nextn.*           the 6 head tensors measured earlier
+```
+
+Three things this settles, each of which I had written down as an open question or an inference:
+
+1. **The block does not consume an hc-wide vector.** `attn_q` takes 2048 in, not 8192: `hc_mix` collapses the four streams to
+   `mixed [n_embd]`, the block runs on that, and `hc_combine` injects the result back. The earlier line "the layer entry point has to
+   accept hc-wide input" is right only in that the *entry point* takes streams (`hc x n_embd`); the block's own matmuls are n_embd-wide.
+2. **`hc_attn_down_inject` is `[8192, 260]`** -- exactly `[hc*n_embd][hc_lr + hc]`, matching the layout `include/wubu_hc.h` documents. Two
+   independently written descriptions agree, so the mixer binding is not in doubt.
+3. **The attention is gated**: `attn_q` is twice the width of the query output, so the gate is the second half -- the same shape upstream's
+   `graph_mtp` transcribes, now confirmed against our own weights.
+
+`attn_q_norm`/`attn_k_norm` are 256 wide while a head is 128: they are not per-head scalars, so the norm layout needs its own check before the
+block is wired rather than being assumed per-head. Recorded as the next question, not a conclusion.
