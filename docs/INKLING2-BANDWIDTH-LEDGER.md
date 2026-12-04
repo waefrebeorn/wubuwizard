@@ -12629,3 +12629,37 @@ The lane is already the fastest thing available for this phase: 12.9 s where CPU
 situ. The remaining lever is making **the lane's own** staging cheaper (`wubu_k_sumx` per call, per-call upload of 0.6 s over 34
 uploads) or keeping one submission open across a layer's experts instead of fence-per-call -- `IN2_UNION` is the design that
 already attempts the latter, and it is the thing to tune. Not another CPU path.
+
+## Grouped CPU fill, third placement, third loss: the in-situ MoE path is lane-served and the CPU cannot beat it
+
+With the fill competing directly against the *baseline* (not against the union), at a matched 330-token prompt:
+
+```
+baseline            : 24.1 s   mlp_moe=12.716 s
+IN2_GROUPED=1       : 42.1 s   mlp_moe=29.336 s    (exact: ok=1 max_group=191 placed=2640, IDS identical)
+IN2_UNION=1         : 23.6 s   mlp_moe=12.181 s    (best of the three)
+```
+
+That settles what the last two entries only half-said. The in-situ per-token MoE path is **not** CPU work: `VKLANE
+dispatch=4620 resident_hits=20426` shows the resident lane serving it, which is why the baseline is 12.7 s and not 25 s. The
+`GROUP BENCH` number (`per_token 0.360 s`, `grouped 0.238 s`, "1.55x") compared two CPU formulations in a bench harness and does
+not transfer to the engine at all: in the engine the grouped CPU fill costs ~29 s against the lane's 12.2-12.7 s.
+
+Deleted. Three placements were tried -- replacing the union, competing with the baseline, and parallelised over experts with
+per-iteration staging -- and every one lost by 2.2-2.3x. The lesson is not "try a fourth placement":
+
+**On this engine, for the MoE, the resident lane is the fast path and any CPU multi-token formulation loses to it. Stop
+optimising the CPU side of this phase.**
+
+What that leaves, in the order the measurements support it:
+
+1. `IN2_UNION=1` is a real but small win over the baseline: `mlp_moe 12.716 -> 12.181 s`, total `24.1 -> 23.6 s` (~2%). It is
+   the only MoE knob measured this session that helps, and it helps by making the lane do *fewer, larger* submissions.
+2. The lane's own staging is the next honest target: `upload` is 0.42 s without union and 0.97 s with it, dipatch 0.19-0.20 s,
+   and `wubu_k_sumx` runs per call. Fewer, larger submissions won already; the question is whether the staging inside one call
+   can be dropped (activations staged once for the prompt, affine term computed once) rather than per expert.
+3. Literal dispatch overhead per op is ~180 us of fixed cost per submission (already noted at the union code), which at 4620
+   dispatches is ~0.83 s of the run -- the same order as everything else the lane spends.
+
+The 1.55x CPU-grouping result stays in the ledger as a benchmark fact with its scope stated explicitly: it compares CPU
+formulations only, and the engine does not use a CPU formulation here.
