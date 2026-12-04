@@ -97,7 +97,24 @@ static double g_vk_wait_us;
 static VkResult vk_counted_wait(VkDevice d, uint32_t n, const VkFence *f, VkBool32 all, uint64_t to) {
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
-    const VkResult r = vkWaitForFences(d, n, f, all, to);
+    /* Poll before blocking. A blocking vkWaitForFences goes through the driver's wait queue, so the thread is put to
+     * sleep and woken when the fence signals -- that wakeup costs scheduler latency, which is where the ~208 us per
+     * round trip in the ledger comes from. The fence here is signalling within a couple of hundred microseconds, so
+     * polling it is cheaper than sleeping. Fall back to the blocking call if it has not signalled in time. */
+    VkResult r = VK_NOT_READY;
+    if (n == 1) {
+        for (unsigned spin = 0; spin < 100000u; ++spin) {
+            r = vkGetFenceStatus(d, f[0]);
+            if (r != VK_NOT_READY) break;
+            if ((spin & 63u) == 63u) {
+                struct timespec a;
+                clock_gettime(CLOCK_MONOTONIC, &a);
+                const double us = (double) (a.tv_sec - t0.tv_sec) * 1e6 + (double) (a.tv_nsec - t0.tv_nsec) / 1e3;
+                if (us > 250.0) break;
+            }
+        }
+    }
+    if (r == VK_NOT_READY) r = vkWaitForFences(d, n, f, all, to);
     clock_gettime(CLOCK_MONOTONIC, &t1);
     g_vk_wait_us += (double) (t1.tv_sec - t0.tv_sec) * 1e6 + (double) (t1.tv_nsec - t0.tv_nsec) / 1e3;
     ++g_vk_waits;

@@ -9165,3 +9165,24 @@ load 1.1 -- neither is a regression and neither is the rate. Both include roughl
 The steady-state figure comes from the phase totals, which start after load:
 **`PHASE moe` 62.2 ms + `PHASE_HEAD` 17.6 ms = 79.8 ms/token = 12.5 tok/s.** Quote that, and quote short runs only for
 token identity, never for rate.
+
+## Two negative results that retarget the work, and a retraction of my own "structural lesson"
+
+**Fence polling buys nothing.** Replacing the blocking `vkWaitForFences` with a `vkGetFenceStatus` spin (time-bounded
+250 us, then falling back to the blocking call) gives `moe` 7.957 s against 7.964 s, tokens identical. So the wait is not
+sleep/wakeup latency. The earlier "~208 us per call of pure latency" was arithmetic on a **32-token** run, where the
+first tokens are cold; at 128 tokens the blocked total is 1938 ms / 128 = **15.1 ms/token against 12.7 ms of compute**,
+so **~85% of every wait is the device actually executing**. The round trips are not the defect I thought they were.
+
+**The CPU down is not thread-starved.** `OMP_NUM_THREADS` 4 / 8 / 16 gives `moe` 9.534 / 8.058 / 8.091 s. Eight threads
+is already the knee, so the down's ~47 ms/token is bandwidth-bound on the host, not a scheduling failure.
+
+**Retraction.** I wrote last turn that "moving a dispatch to the card does not pay unless it removes a round trip". That
+was measured on `IN2_DOWN_CARD=1`, which is *broken* -- it emits all-zero tokens -- and a broken path's timing says
+nothing about a correct one's. With the waits now shown to be ~85% real execution, adding 24 correct card submissions at
+~300 us each would cost ~7 ms against the ~47 ms the host down takes, which would be the largest single win available.
+The claim stands only as: *an incorrect card path is slower*, which is not a lesson.
+
+So the remaining budget is: 17.6 ms head + 15.1 ms device execution (of which 12.7 ms is the IQ kernels) + **~47 ms host
+down and routing**. The host down is now the target, and the way to test it is to fix `IN2_DOWN_CARD` until its tokens
+are correct, not to pace around it.

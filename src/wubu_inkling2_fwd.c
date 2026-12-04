@@ -6983,6 +6983,9 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                 if (chain_done) { grp_ok = 1; in2_moe_card_n = 0; in2_moe_card_open = 0; }
                 else grp_ok = in2_moe_gpu_group(ctx, &L->gate_up, idx, got_eff, x + (size_t) t * d, g, d, 2 * DFF,
                                                L->gate_up.info ? L->gate_up.info->ggml_type : -1);
+                if (getenv("IN2_GOT_DBG"))
+                    fprintf(stderr, "GOTCALL il=%d t=%d got=%d got_eff=%d ty=%d ok=%d\n", il, t, got, got_eff,
+                            L->gate_up.info ? L->gate_up.info->ggml_type : -1, grp_ok);
             }
             in2_w_card += in2_now() - _g0;   /* the visit itself, fence wait included */
             /* Two passes over one expert body. The card is already working (begin() left the submission open), so the CPU
