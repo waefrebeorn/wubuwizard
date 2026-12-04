@@ -11826,3 +11826,43 @@ chain count or load strategy.
   ~25% of this CPU's AVX2 int8 ceiling. That is where a 2-4x lives.
 - The cooperative-matrix kernels stay in the tree as gated exact references, and every hypothesis eliminated here is written
   down so it is not re-run.
+
+## AVX-VNNI int8 dot: 1.11x, at 0.4% error -- not worth it. The unpack, not the multiply, is the cost.
+
+Prefill is 90.77% `in2_dot_q6k_f32`, running at IPC 3.13 with ~141 MB/s of DRAM traffic, so it is instruction-throughput
+bound rather than memory bound. The obvious lever is int8xint8 dot: `vpdpbusd` does 32 products per instruction where the
+current kernel converts every weight int8 to int32 to float and does float FMAs. This host has `avx_vnni`, so the path is
+available.
+
+`tools/q6k_vnni.c` implements it and measures it against the shipped float kernel on identical data, interleaved, 6 rounds:
+
+```
+rows 8192  iters 100  rounds 6
+float(int8->f32 FMA) : med 0.021 s  = 10.0 G MAC/s
+AVX-VNNI int8        : med 0.019 s  = 11.1 G MAC/s   speedup 1.11x (median)
+error vs float path  : max_abs 5.417e+01  max_rel 1.656e+02  (ref magnitude 1.254e+04)
+```
+
+**1.11x, at ~0.4% worst-case error, is not a trade worth making.** Three earlier readings of "2.08x" and "3.06x" in this same
+tool were noise from runs too short to time (0.02 G MAC), which is exactly why the final numbers are interleaved and
+repeated; the honest figure is the 1.11x.
+
+### What the 1.11x teaches, and it is worth more than the number
+
+The multiply was never the cost. Both paths must walk the same Q6_K bit layout -- 12 shift/mask/or operations to unpack every
+32 values -- and that unpack is identical in both. Replacing ten float instructions with one integer instruction therefore
+buys only about a tenth of the time, because the unpack and the loads dominate.
+
+So the lever is not the instruction, it is **reuse of the unpack**: the engine calls a one-token dot per (row, token), which
+means the same 210-byte weight block is unpacked once per token -- 330 times for a 330-token prefill -- and the unpacked bits
+are thrown away each time. A kernel that unpacks a block once and dots it against 4 or 8 activations amortises that work 4-8x,
+and it does so for the float path as well as the int8 path, with no change to the numerics at all.
+
+### Bugs found while building it (both worth recording)
+
+- The activation scale was omitted from the first VNNI version: `q8x` holds `X->q` (int8) and `X->scale` (per-32 group), and a
+  kernel that uses `q` without `scale` is off by the scale factor -- which looked like a factor-of-18 numerical bug, not a
+  missing multiply. The scalar twin (also initially wrong, in the same way) is what localised it.
+- The Q6_K plane/nibble mapping is genuinely subtle: planes 1 and 3 read `ql + 32`, planes 2 and 3 use the high nibble, and the
+  `qh` shift is 0/2/4/6 for planes 0/1/2/3 from the same 16 bytes. A decoded-weight comparison (`q decode: 0/256 differ`) is
+  the cheapest way to prove a reimplementation of that layout is right, and it should be the first thing written, not the last.
