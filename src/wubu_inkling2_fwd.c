@@ -92,6 +92,7 @@ extern int wubu_vk_iq_group(int64_t, const void *, int, int, int, const int *, i
 extern int wubu_vk_iq_group_collect(float *) __attribute__((weak));
 extern int wubu_vk_q20_group(int64_t, const void *, int, int, const int *, int, int,
                              const float *const *, float **) __attribute__((weak));
+extern int wubu_vk_q20_group_m(int64_t, const void *, int, int, const int *, int, int, int, const float *, float *);
 
 /* Debug dumps used to be written to "C:/Users/eman5/AppData/Local/Temp/", one Windows user's directory. On this box
  * every one of those fopen calls failed silently, so a dump appeared to run and produced nothing -- and a comparison
@@ -6165,6 +6166,7 @@ static void in2_moe_resident_fill(gguf_ctx *ctx, const wubu_inkling2_model_t *m,
             il, puts, (double) used / 1e9, (double) cap / 1e9, cnt);
 }
 
+static long in2_dn_grp_calls;
 static int in2_moe_batch(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
                          int il, const float *x, int n_tok, float *out,
                          const float *Wr, const float *cb, const float *gs, const float *ds)
@@ -6248,6 +6250,12 @@ static int in2_moe_batch(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wu
          * largest bucket, allocated once per thread. */
         int nbmax = 1;
         for (int e = 0; e < NE; ++e) if (cnt[e] > nbmax) nbmax = cnt[e];
+        /* Grouped down on the card: the slab is 18 B per 64 weights, so a row of DFF is (DFF/64)*18 bytes and the tensor is
+         * NE*d rows -- the same addressing the M=1 lane and the chain visitor use. Resolved once per layer, not per expert. */
+        const size_t rb_dn_grp = (size_t) (DFF / 64) * 18u;
+        const unsigned char *db_dn_grp = NULL;
+        const int dn_grp = (getenv("IN2_DN_GROUP") != NULL);
+        if (dn_grp) db_dn_grp = wubu_inkling2_map_ptr_n(ctx, &L->down, (size_t) NE * (size_t) d * rb_dn_grp);
 #ifdef _OPENMP
         #pragma omp parallel num_threads(wubu_in2_threads())
 #endif
@@ -6287,7 +6295,27 @@ in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\
                     in2_expert_act(Ge + (size_t) i * 2 * DFF, Ge + (size_t) i * 2 * DFF + DFF, DFF,
                                    Ae + (size_t) i * DFF);
                 in2_ms_act += in2_now() - _mt; _mt = in2_now();
-                if (in2_matvec_quant_nt(ctx, &L->down, (int64_t) e * d * DFF, Ae, nb, d, DFF, Oe)
+                /* IN2_DN_GROUP: this expert's nb tokens are already gathered contiguously in Ae, which is exactly the
+                 * [expert][pos][n_in] layout the multi-position kernel wants (n_exps=1, n_pos=nb), so the whole grouped
+                 * down for the expert becomes one lane call and the CPU multi-token call stays as the fallback. */
+                int _dn_g = 0;
+                if (dn_grp && db_dn_grp) {
+                    int _e1 = e;
+                    /* The lane owns ONE command buffer and ONE fence, so concurrent calls from the omp expert loop
+                     * corrupt it -- measured as an immediate core dump right after "cooperative matrix: ENABLED".
+                     * Serialised: each call is still ~5x the CPU on this shape, and the expert loop is the only
+                     * caller. A future version submits all experts in one recording instead of contending here. */
+                    #pragma omp critical(in2_dn_lane)
+                    {
+                        _dn_g = (wubu_vk_q20_group_m(L->down.file_offset, db_dn_grp, (int) ((size_t) NE * (size_t) d),
+                                                    DFF, &_e1, 1, d, nb, Ae, Oe) == 0);
+                    }
+                    if (_dn_g) {
+                        #pragma omp atomic
+                        ++in2_dn_grp_calls;
+                    }
+                }
+                if (!_dn_g && in2_matvec_quant_nt(ctx, &L->down, (int64_t) e * d * DFF, Ae, nb, d, DFF, Oe)
                     != WUBU_INKLING2_OK) bad = 1;
                 in2_ms_dn += in2_now() - _mt; _mt = in2_now();
             }

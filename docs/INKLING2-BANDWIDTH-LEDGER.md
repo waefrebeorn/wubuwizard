@@ -13196,3 +13196,36 @@ inside a 23.3 s prefill. Prefill would land near 11-12 s (~28 tok/s) before the 
 projection, not a measurement -- the wiring is the next step and it is the graft that must be re-earned, not inherited.
 
 RETRACTION: the 2,482 and 2,857 G MAC/s figures above are not kernel throughput. They are the no-op path and must not be quoted.
+
+## The grouped down is grafted and works in situ: grouped path 36.5 -> 27.85 s, tokens identical. Grouped gate_up is now the bottleneck.
+
+`in2_moe_batch` (the expert-major lane 1) already gathers each expert's tokens contiguously into `Ae` and calls a CPU
+`in2_matvec_quant_nt` for the down. That buffer layout is exactly what the multi-position kernel wants (`n_exps=1`, `n_pos=nb`), so
+the graft is one call, gated by `IN2_DN_GROUP`, with the CPU call kept as the fallback, and the down base resolved once per layer
+(`NE*d` rows of `(DFF/64)*18` bytes).
+
+First attempt **core dumped** immediately after `[vk-lane] cooperative matrix: ENABLED`. Cause: the lane owns ONE command buffer and
+ONE fence, and the `#pragma omp for` over 128 experts called it from 8 threads at once. Serialised with a named critical section.
+
+Measured, 330-token prefill, two interleaved rounds each:
+
+```
+IN2_MOE_BATCH=1              37.1 s   gu=69.5%  dn=29.7%
+IN2_MOE_BATCH=1 IN2_DN_GROUP 27.8 s   gu=80.0%  dn=18.2%
+IN2_MOE_BATCH=1              35.9 s   gu=69.4%  dn=29.8%
+IN2_MOE_BATCH=1 IN2_DN_GROUP 27.9 s   gu=79.7%  dn=18.6%
+```
+
+**2/2, ~24% off the grouped path, and the generated tokens are identical** between CPU-down and lane-down over 16 tokens
+(`... 110 68014 68025 220 16 13 220 27001 27932 ...` both ways).
+
+But be exact about what this is worth: the grouped path is still **slower than the default per-token path (23.3 s)**, because the
+graft moved the bottleneck rather than removing it -- gate_up is now 80% of expert work in that lane, and it is the CPU multi-token
+call there while the default path gets gate_up from the union on the card. The down share fell from 29.7% to 18.2% of a smaller total,
+which is the 5x kernel showing up but not dominating.
+
+So: **the down graft is proven, the lane that contains it is not yet the best lane.** The next step is not another graft but making the
+grouped path's gate_up match the default path's -- either by calling the union entry (`in2_moe_gpu_group_u`, which already serves all
+token-expert pairs in one submission) from the expert-major lane, or by giving gate_up the same M-dimension treatment the down just
+got. If grouped gate_up reaches the union's rate, the grouped lane becomes ~0.5-0.6 s of down plus a card gate_up and should beat
+23.3 s outright.
