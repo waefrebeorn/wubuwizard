@@ -9501,3 +9501,27 @@ anyway by the single fence), or make the per-entry state thread-local. A mutex i
 lane is already used; the cost is that concurrent projections queue, which is what the submission shape forces anyway.
 
 Note the layer also reports a 124 timeout in this configuration: the mutex-less path wedges rather than only crashing.
+
+## The mutex works: the K projections now run on the card and take 44% of the CPU projection time with them
+
+Applying the exernal-synchronisation mutex (spec "Threading Behavior": commands may be called concurrently, but a VkQueue
+and a recording command buffer need external sync) fixes the segfault outright. Measured, same conditions, 32 tokens:
+
+```
+CPU  projections:  moe 4.240 s   nt_impl 1.132 s
+CARD projections:  moe 4.174 s   nt_impl 0.637 s      (IN2_K_GPU=1)
+```
+
+**nt_impl fell 44%** -- the projections really are being computed by the card now, not merely attempted. Net moe is flat
+(-1.6%) because the dispatches replace the CPU work rather than adding to it, which is the first time that has been true
+of any lane attempt.
+
+**But the token stream deviates at position 8**: card `... 220 16 13 155893 68014 371 220 38579 ...` against the oracle's
+`... 220 16 13 220 6085 140133 ...`. The repack is faithful to 1e-7 (IN2_KPARITY), so the fault is in the dispatch, and
+the prime suspect is named rather than guessed: **`L.acts` is shared**. The IQ group path stages its own per-32 activation
+scales into `L.acts_map`, and the K path now stages `sum(x)` per 16-value half into the same buffer for the same
+dispatch. Whichever writes last wins, and both the Q8_0 head and the expert lane read that buffer. It needs its own
+buffer, not a share.
+
+So: the thread-safety fix is real and kept; the numbers are flat but for the right reason; and the divergence has one
+suspect with a concrete mechanism.

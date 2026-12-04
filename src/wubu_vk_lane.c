@@ -10,6 +10,7 @@
  */
 #include "wubu_vk_lane.h"
 #include "wubu_k_repack.h"
+#include <pthread.h>
 
 #include <vulkan/vulkan.h>
 #include <stdio.h>
@@ -1067,7 +1068,7 @@ int wubu_vk_q20_group(int64_t id, const void *rows, int n_rows_total, int n_in,
     return 0;
 }
 
-int wubu_vk_matvec(int64_t tensor_id, const void *rows, int ty, int n_rows, int n_in, const float *x, float *y) {
+static int wubu_vk_matvec_locked(int64_t tensor_id, const void *rows, int ty, int n_rows, int n_in, const float *x, float *y) {
     if (!wubu_vk_ready()) return 0;
     /* Two independent opt-ins, because the two call sites have opposite economics: the head is ONE 201024-row dispatch
      * where the card wins 3.9x, the layer projections are 203 small dispatches where it loses. A single flag forced
@@ -1119,6 +1120,28 @@ int wubu_vk_matvec(int64_t tensor_id, const void *rows, int ty, int n_rows, int 
 
     memcpy(y, L.out_map, (size_t) n_rows * sizeof(float));
     return 1;
+}
+
+/* EXTERNAL SYNCHRONISATION. The lane owns one command buffer, one fence and one residency cache, and Vulkan requires
+ * external synchronisation for a VkQueue and for a command buffer in the recording state (spec "Threading Behavior":
+ * commands may be called from several threads, but objects needing external sync must not be used concurrently).
+ *
+ * This was not academic: hooking the K projections in in2_matvec_nt put the lane inside the parallel expert loop, and
+ * the validation layer reported, in one run,
+ *     UNASSIGNED-Threading-MultipleThreads-Write
+ *     VUID-vkBindBufferMemory-buffer-07459          (a buffer bound to memory twice)
+ *     VUID-vkBeginCommandBuffer-commandBuffer-00049 (CB begun while already recording)
+ *     VUID-vkQueueSubmit-fence-00064                (fence resubmitted while in flight)
+ * i.e. 24 threads corrupting the shared state and the heap, which is why the upload "succeeded" and then the process
+ * vanished. A mutex is the fix that matches the single-fence submission model: concurrent projections queue, and they
+ * would be serialised by that one fence anyway. */
+static pthread_mutex_t g_vk_lane_mtx = PTHREAD_MUTEX_INITIALIZER;
+
+int wubu_vk_matvec(int64_t tensor_id, const void *rows, int ty, int n_rows, int n_in, const float *x, float *y) {
+    pthread_mutex_lock(&g_vk_lane_mtx);
+    const int rc = wubu_vk_matvec_locked(tensor_id, rows, ty, n_rows, n_in, x, y);
+    pthread_mutex_unlock(&g_vk_lane_mtx);
+    return rc;
 }
 
 int wubu_vk_q8_matvec(int64_t tensor_id, const void *rows, int n_rows, int n_in, const float *x, float *y) {
