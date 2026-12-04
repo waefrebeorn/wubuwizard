@@ -1044,3 +1044,36 @@ Three things this settles, each of which I had written down as an open question 
 
 `attn_q_norm`/`attn_k_norm` are 256 wide while a head is 128: they are not per-head scalars, so the norm layout needs its own check before the
 block is wired rather than being assumed per-head. Recorded as the next question, not a conclusion.
+
+### RESOLVED + CORRECTION: head width is 256 and the gate is INTERLEAVED PER HEAD, not in halves
+
+The 256-vs-128 question is answered by upstream's tensor declarations, which fix the arithmetic exactly:
+
+```cpp
+// full attention: wq holds [q|gate] interleaved per head          (qwen4exp.cpp:267)
+create_tensor_qkv(layer, il, n_embd, n_embd_head_k * n_head * 2, n_embd_k_gqa, n_embd_v_gqa, flags);
+layer.wo        = { n_embd_head_k * n_head, n_embd };
+layer.attn_q_norm = { n_embd_head_k };      layer.attn_k_norm = { n_embd_head_k };
+```
+
+With our measured `attn_q_norm = [256]` this pins every number, and each one checks against the file:
+
+```
+n_embd_head_k = 256                                     from attn_q_norm dims
+n_head        = 8192 / (256 * 2) = 16                    attn_q out = 2 x (16 x 256)
+kv heads      = 512 / 256        = 2                     attn_k / attn_v [2048, 512]
+wo in         = 256 * 16         = 4096                  attn_output [4096, 2048]  ✓
+```
+
+**Two corrections to what I wrote earlier:**
+
+1. **"32 heads x 128" is wrong; it is 16 heads x 256.** Both produce a 4096-wide `wo` input, so the output shape could not
+   distinguish them -- only the norm width and the `n_embd_head_k * n_head * 2` formula do. I had written "32 heads x 128" from
+   dividing 4096 by 128, which is exactly the kind of arithmetic that looks right and is not.
+2. **The gate is not "in the second half".** Upstream says *interleaved per head*: each head is `[Q(256) | gate(256)]`, so the
+   layout is `h0_q, h0_gate, h1_q, h1_gate, ...`. Taking the second 4096 as the gate -- which the qwen3next transcription
+   suggested and I carried over -- would pair every head's Q with a different head's gate.
+
+`attn_q_norm`/`attn_k_norm` at 256 are therefore **one per head, applied to the Q (or K) part only**, over the full 256-wide head.
+That is also why they are 256 and not 128: the head itself is 256 wide. My "recorded as the next question" from the previous entry is
+now closed with a source, not an inference.
