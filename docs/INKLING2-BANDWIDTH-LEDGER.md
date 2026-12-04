@@ -13859,3 +13859,36 @@ will say so.
 
 Method note for the next session: this is the first measurement in the ledger that separates work from waiting, and it should have been the first
 one taken. Seconds cannot distinguish them; instructions per element plus IPC can.
+
+## RETRACTION (again, and for the last time today): the kernel is NOT stalling, and the element volume is what costs
+
+Two measurements, taken properly this time:
+
+```
+isolated, rep=200 (not rep=20, which inflated cold-start into the count):
+  in2_dot_q6k_f32:  1,055,406,379 instructions / 471.9 M elements = 2.24 instructions/element
+                    359,857,835 cycles                    -> IPC 2.93
+  with two independent accumulators (IN2_Q6K_ILP2):
+                    1,068,353,788 instructions / 361,935,025 cycles -> IPC 2.95, 10.02 vs 9.60 G elem/s
+```
+
+**IPC 2.93 isolated.** The kernel is well-scheduled and the two-accumulator variant changes nothing, so last turn's "latency-bound, IPC 1.4" claim is
+retracted -- the 1.4 came from my own bad element count, not from the hardware. Same for the "4.4 instructions/element" figure: at `rep=20` the
+cold start was amortised into 20 iterations instead of 200.
+
+In situ, the counters close the case:
+
+```
+330 tokens: 303.3 G cycles, 863.9 G instructions (IPC 2.85)
+LLC-load-misses  63.999 M    dTLB-load-misses 30.955 M    page-faults 2.872 M
+buff/cache 56 GB -> weights are page-cache resident; 64 M LLC misses over ~200 cycles is ~13 G cycles = 4% of the run
+```
+
+Memory is not the wall either. At 0.45 cycles per element (10 G elem/s isolated) and 86% of 303 G cycles in this kernel, the run is processing on
+the order of **5.8e11 elements**, i.e. ~1.75 G per token -- twenty times the 0.082 G/token I had been assuming from a comment about one decode
+token. **The Q6_K work is simply enormous in volume, and the kernel already executes it at 2.24 instructions per element with IPC 2.9.**
+
+That reframes the whole day honestly: there is no clever inner-loop rewrite waiting to be found, because the inner loop is already near the
+hardware's limit. The remaining levers are volume (a property of the model, not the code) and **parallelism past 8 threads**, which is measured to
+saturate: 164.7 s at 1 thread, 22.4 s at 8, 23.3 s at 24. Eight threads with the Q6_K gemv is the ceiling today, and that ceiling -- not any kernel
+micro-optimisation -- is where the next multi-second win has to come from.
