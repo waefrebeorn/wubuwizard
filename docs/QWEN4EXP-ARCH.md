@@ -1246,3 +1246,28 @@ the tied 248,320-entry vocabulary. Two failures were found by running it, both o
 prediction. What it proves is that the arithmetic path runs end to end, stays finite, and produces a logit spread of realistic
 magnitude (max 8.83). The predictive claim needs a REAL trunk hidden state, which is the next step, followed by the self-consistency
 gate (draft argmax == trunk argmax on the token the trunk just consumed) and the acceptance measurement at DRAFT_N=2.
+
+### The block's INPUT: the hc-wide residual is narrowed twice, and the shapes prove the order
+
+The spec says `concat = [e_norm ; h_norm]` then `cur = eh_proj @ concat` with `eh_proj` `[4096, 2048]`, so `concat` must be **4096** wide.
+But our `nextn.hnorm` is **8192** floats, i.e. `hc * n_embd` -- it is the gamma for the **hc-wide residual**, not for a 2048-vector. Both
+facts cannot hold unless the hc-wide residual is collapsed **after** normalisation:
+
+```
+h_norm = mean_c( RMSNorm(hc_wide[n_embd*hc], nextn.hnorm) )      -- 8192 -> 2048
+e_norm = RMSNorm(tok_embd[2048], nextn.enorm)                    -- 2048
+cur    = eh_proj @ [e_norm ; h_norm]                             -- 4096 x 2048 -> 2048
+streams = broadcast(cur, hc)                                     -- the block then runs hc streams, as hc_init does
+```
+
+Every shape checks: `hnorm` 8192 = `hc*n_embd` for the residual-wide normalisation; the collapse gives 2048; `[e ; h]` = 4096 = `eh_proj`'s
+input; `eh_proj`'s output 2048 = `n_embd` = what the block wants. It also explains why there is **no** `nextn.shared_head_norm` in our
+GGUF: the head mixer's gamma is `nextn.hc_head_norm` (8192), which is the same hc-wide normalisation applied by the final mixer.
+
+**The synthetic path in `q4_layer_run` bypassed all of this** -- it fed a deterministic vector straight into the block's streams, so the
+block and head could be proven to *execute* (they do: finite, realistic logit spread) but not to *predict*. The remaining work is
+therefore exactly:
+
+1. `q4_model` dumps the trunk's post-mixer hidden `h_embd` (2048) **and** its hc-wide residual (8192) at the last position;
+2. the draft path computes `cur` as above, broadcasts, runs `blk.40`, runs the head, takes argmax;
+3. compare with the trunk's own argmax for that position -- the self-consistency gate -- and only then measure acceptance.
