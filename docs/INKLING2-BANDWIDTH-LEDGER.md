@@ -9153,3 +9153,15 @@ Steady-state token, now fully attributed (81 ms):
 Two levers, in order: **stop paying 208 us of latency per call** (51 -> ~24 by putting the activation and the down into
 the same submission as the gate_up), and **move the down off the CPU** (20.6 ms, the single largest CPU block left).
 Both are the same change, which is why the chain is the architecture to finish rather than an experiment to abandon.
+
+## Reading the rate: `TIMING` includes startup, the phase totals do not
+
+`./inkling_gen 48 ...` prints `5.62 tok/s` and `128` prints `9.36 tok/s` on a machine at 43 C with the AC plugged in and
+load 1.1 -- neither is a regression and neither is the rate. Both include roughly 4.2 s of startup before steady state:
+
+- 48 tokens: 4.2 s + 48 x 79.8 ms = 8.0 s (measured 8.5 s);
+- 128 tokens: 4.2 s + 128 x 79.8 ms = 14.4 s (measured 13.7 s).
+
+The steady-state figure comes from the phase totals, which start after load:
+**`PHASE moe` 62.2 ms + `PHASE_HEAD` 17.6 ms = 79.8 ms/token = 12.5 tok/s.** Quote that, and quote short runs only for
+token identity, never for rate.
