@@ -10148,3 +10148,32 @@ breaks every target):
 Status: compiles to SPIR-V, `make inkling_gen` green, IDS unchanged. **Not wired** -- no host code loads this pipeline yet,
 so it cannot affect any measurement. Next: load it beside `L.pipe`, dispatch `ceil(rows/64) x ceil(tokens/64)` with
 `{n_rows, nblk, nt, n_in}`, then gate on `IN2_KPARITY` against `in2_matvec_quant_impl` before any timing.
+
+## q8_gemm_tiled is wired, runs, and FAILS its parity gate: worst_rel 8.824e-03. Off by default, and here is the harness
+
+The pipeline is loaded (`pipe_tiled()`), the entry exists (`wubu_vk_matvec_tiled`, one dispatch for the whole tile grid),
+and `IN2_TILED` selects it. The gate I promised before any timing now exists and it says no:
+
+```
+IN2_GPU_NT=1 IN2_TILED=1 IN2_TILED_CHECK=1 ./inkling_gen 1 --text <44 tok>
+TILEDCHECK nn=8 rows=3072 worst_rel=8.824e-03
+```
+
+0.9% deterministic error against the **single-token entry**, which is the verified one (its IDS reproduces the documented
+card stream). The first comparison arm was `wubu_vk_matvec_multi`, never parity-checked -- swapping it for the verified
+per-token path changed the number not at all, which proves the error is in the NEW kernel, not in the batch entry.
+
+So the kernel is wrong and is left **opt-in and off** rather than deleted or "believed": it cannot affect the default path
+(the ISDS stream is unchanged), and `IN2_TILED_CHECK` is the instrument that will say when it is right. That is the honest
+state of a half-built kernel -- it exists, it compiles, it runs, it is not correct, and it is quarantined.
+
+Debug leads, in the order the evidence points:
+
+1. **Row stride.** The tiled shader indexes `w[rr*n_in + blk*32 + of]` (bytes). The existing kernel derives its uvec4 index
+   as `r*nblk*2`, i.e. `r*n_in` bytes -- consistent -- but `cache_upload` is the authority and must be read, not assumed.
+2. **`ab` pairing.** `ai = (r*nblk + blk)*4` with a0,b0 = the first 16-value sub-block and a1,b1 = the second, matching
+   `s0i=(blk*2+0)*2`, `s1i=(blk*2+1)*2` in the existing kernel. A 0.9% error is the size a wrong half-term makes.
+3. **Shared-memory staging vs compute overlap** (`sa` is 8 KB, staged 32 iterations per thread, two barriers).
+
+A 0.9% error is the signature of one wrong term, not of a race or an indexing catastrophe -- and `IN2_TILED_CHECK` reports it
+on the first call in 25 seconds, so the next session can iterate on this in minutes instead of re-deriving it.

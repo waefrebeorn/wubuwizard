@@ -83,6 +83,7 @@ extern int wubu_vk_q8_matvec(long long, const void *, int, int, const float *, f
 extern void wubu_vk_stats(long *, long *, long *, double *, double *) __attribute__((weak));
 extern int wubu_vk_matvec(long long, const void *, int, int, int, const float *, float *) __attribute__((weak));
 extern int wubu_vk_matvec_multi(long long, const void *, int, int, int, const float *, int, float *) __attribute__((weak));
+extern int wubu_vk_matvec_tiled(long long, const void *, int, int, int, const float *, int, float *) __attribute__((weak));
 /* The group/collect/Q2_0 entries had NO declaration here at all, so five call sites were implicit (warnings that C11
  * only tolerates by extension). Declared weak with the header's exact types: same reason as the three above. */
 extern int wubu_vk_iq_group_begin(int64_t, const void *, int, int, int, const int *, int, int, const float *) __attribute__((weak));
@@ -2012,8 +2013,34 @@ static int in2_q6nt_lane_adapt(long long off, const void *src, unsigned long lon
     (void) nbytes;
     if (nn <= 0 || !X || !Y || !src) return 1;
     /* ONE submission for the whole batch. The per-token loop measured 2.1 ms a dispatch (1680 per 44-token prompt) and
-     * landed exactly level with the scalar dot it replaced; the same kernel behind one fence per batch is the point. */
-    if (!wubu_vk_matvec_multi(off, src, 14, n_out, n_in, X, nn, Y)) {
+     * landed exactly level with the scalar dot it replaced; the same kernel behind one fence per batch is the point.
+     *
+     * IN2_TILED selects the BM=64 x BN=64 tiled kernel; IN2_TILED_CHECK runs both card paths on the same batch and
+     * prints their worst relative difference, which is the gate a re-tiled kernel has to pass before any timing. */
+    const int use_tiled = wubu_vk_matvec_tiled && getenv("IN2_TILED");
+    if (use_tiled && getenv("IN2_TILED_CHECK") && wubu_vk_matvec_multi) {
+        static int once;
+        float *Y2 = (float *) malloc((size_t) nn * (size_t) n_out * sizeof(float));
+        int ok2 = 0;
+        if (Y2) {
+            ok2 = 1;
+            for (int i = 0; i < nn; ++i)
+                if (!wubu_vk_matvec(off, src, 14, n_out, n_in,
+                                    X + (size_t) i * (size_t) n_in, Y2 + (size_t) i * (size_t) n_out)) { ok2 = 0; break; }
+        }
+        if (Y2 && ok2 && wubu_vk_matvec_tiled(off, src, 14, n_out, n_in, X, nn, Y)) {
+            double worst = 0.0;
+            for (size_t i = 0; i < (size_t) nn * (size_t) n_out; ++i) {
+                const double r = fabs((double) Y[i] - (double) Y2[i]) / (fabs((double) Y2[i]) > 1e-9 ? fabs((double) Y2[i]) : 1.0);
+                if (r > worst) worst = r;
+            }
+            if (!once++) fprintf(stderr, "TILEDCHECK nn=%d rows=%d worst_rel=%.3e\n", nn, n_out, worst);
+            free(Y2); g_q6nt_hit += nn; return 0;
+        }
+        free(Y2);
+    }
+    if (!(use_tiled ? wubu_vk_matvec_tiled(off, src, 14, n_out, n_in, X, nn, Y)
+                    : wubu_vk_matvec_multi(off, src, 14, n_out, n_in, X, nn, Y))) {
         ++g_q6nt_miss; if (getenv("IN2_Q6NT_DBG"))
             fprintf(stderr, "Q6NT miss nn=%d hit=%ld miss=%ld\n", nn, g_q6nt_hit, g_q6nt_miss); return 1;
     }

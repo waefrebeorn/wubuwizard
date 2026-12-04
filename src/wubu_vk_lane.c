@@ -639,6 +639,22 @@ static VkPipeline pipe_for(int slot) {
     return L.pipeg[slot];
 }
 
+/* ---- tiled GEMM pipeline: shaders/q8_gemm_tiled.comp, same descriptor layout as L.pipe ---- */
+static VkPipeline g_pipe_tiled;
+static VkPipeline pipe_tiled(void) {
+    if (g_pipe_tiled != VK_NULL_HANDLE) return g_pipe_tiled;
+    VkShaderModule sh = load_spv("shaders/q8_gemm_tiled.spv");
+    if (sh == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+    VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+    cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; cpi.stage.module = sh; cpi.stage.pName = "main";
+    cpi.layout = L.pl;
+    if (vkCreateComputePipelines(L.dev, VK_NULL_HANDLE, 1, &cpi, NULL, &g_pipe_tiled) != VK_SUCCESS)
+        g_pipe_tiled = VK_NULL_HANDLE;
+    vkDestroyShaderModule(L.dev, sh, NULL);
+    return g_pipe_tiled;
+}
+
 /* Upload one expert tensor as the file's own blocks: payload words plus one f32 d per 256-weight block. Nothing is
  * dequantised and nothing is re-quantised, so the card reads 3 % more bytes than the file and not 4x. */
 static entry *cache_upload_iq(int64_t id, const void *rows, int ty, int n_rows, int n_in) {
@@ -1182,6 +1198,53 @@ int wubu_vk_matvec_multi(int64_t tensor_id, const void *rows, int ty, int n_rows
     if (nn <= 1) return wubu_vk_matvec(tensor_id, rows, ty, n_rows, n_in, X, Y);
     pthread_mutex_lock(&g_vk_lane_mtx);
     const int rc = wubu_vk_matvec_locked(tensor_id, rows, ty, n_rows, n_in, X, nn, Y);
+    pthread_mutex_unlock(&g_vk_lane_mtx);
+    return rc;
+}
+
+
+/* Tiled dispatch: ONE submission for the whole (rows x tokens) tile grid. Nonzero = handled.
+ * This exists because the per-token entry measured 2.1 ms of round trip per token and landed level with the scalar
+ * CPU dot; a tile amortises the weight slab over 64 token columns instead of one. */
+int wubu_vk_matvec_tiled(int64_t tensor_id, const void *rows, int ty, int n_rows, int n_in,
+                         const float *X, int nn, float *Y) {
+    if (nn < 1 || nn > VK_MULTI_MAX || !wubu_vk_ready()) return 0;
+    VkPipeline pp = pipe_tiled();
+    if (pp == VK_NULL_HANDLE) return 0;
+    if (n_rows <= 0 || n_rows > VK_LANE_MAX_ROWS || n_in <= 0 || (n_in % 32)) return 0;
+    pthread_mutex_lock(&g_vk_lane_mtx);
+    int rc = 0;
+    do {
+        const int nblk = n_in / 32;
+        entry *e = cache_get(tensor_id);
+        if (!e) { e = cache_upload(tensor_id, rows, ty, n_rows, n_in, nblk); if (!e) break; }
+        else if (e->n_rows != n_rows || e->n_in != n_in || e->ty != ty) break;
+        for (int t = 0; t < nn; ++t) {
+            memcpy(L.act_map + (size_t) t * (size_t) n_in, X + (size_t) t * (size_t) n_in,
+                   (size_t) n_in * sizeof(float));
+            wubu_k_sumx(X + (size_t) t * (size_t) n_in, n_in, L.sx_map + (size_t) t * (size_t) (n_in / 16));
+        }
+        struct { uint32_t n_rows, nblk, nt, n_in; } pc = { (uint32_t) n_rows, (uint32_t) nblk, (uint32_t) nn, (uint32_t) n_in };
+        const uint32_t gx = (uint32_t) ((n_rows + 63) / 64), gy = (uint32_t) ((nn + 63) / 64);
+        VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+        vkBeginCommandBuffer(L.cb, &bi);
+        vkCmdBindPipeline(L.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pp);
+        vkCmdBindDescriptorSets(L.cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.pl, 0, 1, &e->ds, 0, NULL);
+        vkCmdPushConstants(L.cb, L.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &pc);
+        vkCmdDispatch(L.cb, gx, gy, 1);
+        vkEndCommandBuffer(L.cb);
+        VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+        si.commandBufferCount = 1; si.pCommandBuffers = &L.cb;
+        ++g_vk_subs;
+        if (vkQueueSubmit(L.q, 1, &si, L.fence) != VK_SUCCESS) break;
+        if (vk_counted_wait(L.dev, 1, &L.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) break;
+        vkResetFences(L.dev, 1, &L.fence);
+        VkMappedMemoryRange mr = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
+        mr.memory = L.outm; mr.offset = 0; mr.size = VK_WHOLE_SIZE;
+        vkInvalidateMappedMemoryRanges(L.dev, 1, &mr);
+        memcpy(Y, L.out_map, (size_t) nn * (size_t) n_rows * sizeof(float));
+        rc = 1;
+    } while (0);
     pthread_mutex_unlock(&g_vk_lane_mtx);
     return rc;
 }
