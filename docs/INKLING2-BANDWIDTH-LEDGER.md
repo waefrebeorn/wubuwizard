@@ -13268,3 +13268,33 @@ the down shape is a property of the design and not of this kernel's luck.
 3. Re-measure `PHASE_BYTES` after each: bytes/token approaching bytes/run is the only proof that a kernel actually batched.
 
 Default path re-verified after the guard: 330-token prefill **22.5 s**, unchanged; 8-token GU_GROUP path 5.1 s, no core dump.
+
+## gate_up's Vulkan route is blocked by a GENERATOR defect, not by a missing kernel shape
+
+The group kernel already carries the position mechanism, which the earlier reading missed: binding 5 packs `expo[ex]` as
+`(pos << 24) | row_base`, and the shader computes `gb = (expo[ex] >> 24) * (nblk * 8)` as the activation offset, so an
+`_np` ("position-batched") variant multiplies four activation rows against each decoded weight block -- the same idea as
+`q2_0_gemm_m`, already in the tree for xxS/XS. A single-position launch packs 0 and reduces to the retail kernel bit for bit.
+
+IQ1_S -- which is what gate_up is -- has **no** `_np` emission (`emit_np` is called for xs at :778 and xxS at :793, not for
+iq1s at :782), so `iq_spv_np[3]` is NULL and every batched gate_up launch falls back. Adding the emission was attempted and
+**does not work**, for two reasons that only compiling revealed:
+
+1. `POS_MAIN` is xxS-shaped. It decodes through `uvec2 aux` with `ssigns[scode >> 2]` and 8-bit grid codes. IQ1_S has no sign
+   table at all and decodes through `grid[]` with per-word deltas. Compiling the emitted file gives
+   `ERROR: shaders/iq1s_group_np.comp:264: 'ssigns' : undeclared identifier`. A position-batched IQ1_S gate_up needs its own
+   main -- four accumulators, grid decode hoisted out of the row loop -- not a template substitution.
+2. Regenerating iq1s at all is currently **unsafe**. The position refactor renamed `one_block` to `one_block_g(wb, b, gb)`,
+   and the retail (single-row) mains were not updated: the generator still holds 2 `one_block` definitions and 14 call sites
+   against 4 `one_block_g`. `python3 tools/gen_iq2_shader.py --type iq1s` writes an `iq1s_gemm.comp` that fails with
+   `ERROR: 'one_block' : no matching overloaded function found` at three call sites.
+
+So the committed `shaders/*.comp` are **ahead of the generator** and must not be regenerated until the retail mains are fixed.
+`glslangValidator` on the committed `iq1s_gemm.comp`: 0 errors, and the reference ids are unchanged
+(`34921 198 220 150644 220 16 13 220`).
+
+This also revises an earlier claim in this ledger that the IQ shaders being generated was itself the reason no M variant existed.
+The generation is not the obstacle; the template mismatch and the unfinished rename are. Both are one sitting of work, and the
+order is: fix the retail mains to call `one_block_g(..., 0u)` and prove regeneration reproduces the committed shaders, THEN write
+an IQ1_S position main and gate it the way `q2_0_gemm_m` was gated -- including the size sweep that caught that kernel's silent
+no-op, because `_np` only ever emitted four rows and nothing above four has been measured.
