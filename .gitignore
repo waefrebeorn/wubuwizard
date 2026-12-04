@@ -228,3 +228,4 @@ hc_test
 moe_test
 q4_layer_test
 gqa_test
+rope_test

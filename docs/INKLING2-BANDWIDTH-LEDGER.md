@@ -10711,3 +10711,32 @@ the head map -- a ratio error still produces a normalised softmax and a plausibl
 
 Remaining for a runnable attention layer: RoPE with Qwen4's partial sections `[11,11,10,0]` over 64 of the 256 dims, the
 QK RMS norms, and the KV pool construction that the indexer scores against. None of those are ambiguous any more.
+
+## Partial rotary embedding gated 6/6, and why M-RoPE is one position for a text model
+
+Qwen4 declares `rope.dimension_count 64` over `head_dim 256`, `freq_base 1e7`, and
+`rope.dimension_sections [11,11,10,0]`. Those sections are **M-RoPE** (multimodal, Qwen2-VL lineage): 11+11+10 = 32 pairs =
+64 dims, partitioned between temporal/height/width axes.
+
+**For text-only inference this collapses to ordinary rotary.** Every section carries the same position id, so the
+partition stops mattering -- which is why `wubu_rope_apply` takes ONE position and records the section layout rather than
+fanning out per axis. Implementing three position axes here would be dead code for a text model and a silent divergence
+for anyone who assumed the fan-out existed.
+
+```
+style=rotate_half matches double reference               PASS
+style=interleaved matches double reference               PASS
+pos 0 is exactly the identity                            PASS
+per-head L2 norm preserved                               PASS
+dims beyond n_rot copied through untouched               PASS
+rotate_half and interleaved produce different results    PASS
+ROPE GATE PASSED (0/6 checks)
+```
+
+Three of those checks exist because a rotary bug is invisible in the obvious test: **both rotation styles produce
+unit-norm vectors and plausible attention**, so a style error cannot be caught by norm or parity checks -- only by
+asserting the two styles actually DIFFER and by pinning the layout against the reference. Likewise `pos 0 == identity`
+pins the sign convention (a swapped sin sign passes every norm check and mirrors all positions).
+
+Rotating all 256 dims instead of 64 would also pass norms and destroy relative-position structure; the
+untouched-dims check is what stops that.

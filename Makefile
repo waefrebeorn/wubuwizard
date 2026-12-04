@@ -1662,3 +1662,7 @@ q4_layer_test: tools/q4_layer_test.c src/wubu_qwen4_layer.c src/wubu_hc.c src/wu
 # Gate for grouped-query attention over selected spans (Qwen4's attention layers).
 gqa_test: tools/gqa_test.c src/wubu_gqa.c
 	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS) -lm
+
+# Gate for partial rotary embedding (Qwen4: 64 of 256 dims, rotate_half).
+rope_test: tools/rope_test.c src/wubu_rope.c
+	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS) -lm
