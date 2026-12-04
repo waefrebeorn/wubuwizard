@@ -12140,3 +12140,32 @@ Add one entry: `in2_matvec_quant_rows(ctx, t, elem_off, const float *X, int nt, 
 implemented for IQ1_S (and the other types the MoE uses) by calling the existing `in2_gemv_rows(nt, ...)` that the dense path
 already uses at `:4012`/`:4088`. That is the whole kernel-side requirement, because `in2_gemv_rows` already carries the
 rows-outside/tokens-inside loop.
+
+## in2_matvec_quant_rows: the multi-token entry exists and is BIT-IDENTICAL on real weights
+
+Added `in2_matvec_quant_rows(ctx, t, elem_off, X, nt, n_out, n_in, Y, ystride)`. It dispatches to the same fused row dots as
+the single-token call (IQ1_S 19, IQ2_S 22, IQ2_XXS 16, IQ4_XS 23), maps the tensor slab the same way, and calls the existing
+`in2_gemv_rows(nt, ...)` -- whose rows-outside/tokens-inside loop already exists. No new arithmetic, so it must be exact, and it
+is:
+
+```
+ROWS GATE rc=0 nt=8 n_out=2304 max_abs=0.000e+00 scale=69991.9 identical=1
+```
+
+Eight tokens against expert 0's real gate_up slab, `max_abs` exactly zero against eight `in2_matvec_quant` calls, on values up to
+69992 in magnitude. Gated in-engine under `IN2_ROWS_GATE` (one report per process) so the claim is re-checkable rather than
+quoted.
+
+### Retraction, caught by the gate's own output
+
+The gate printed `n_out=2304`, i.e. **DFF = 1152 and 2*DFF = 2304**, not the 4608 I used in two committed notes. The lane
+arithmetic built on that number was wrong: `entries x n_out` for 12 tokens is `96 x 2304 = 221184`, which fits inside
+`VK_LANE_MAX_ROWS 327680` comfortably. So the 12-token union decline I attributed to the staging buffer was **only** the
+`VK_LANE_MAX_POS` cap -- the buffer was never the limit at these prompt lengths. The buffer would first bite at
+`327680 / 2304 = 142 entries`, about 17 tokens at got = 8, not 8.
+
+The corrective figure also changes the grouped-MoE staging estimate: a max group of 191 tokens needs `191 x 2304 x 4 B = 1.76 MB`
+per buffer, not the 3.5 MB stated earlier.
+
+What survives from that note: the union path was measured **slower** than the CPU at its maximum width (3.9-4.0 s vs 3.7 s for an
+8-token prefill), so reverting the cap raise was right for the measured reason, not for the retracted one.

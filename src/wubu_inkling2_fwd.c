@@ -6496,6 +6496,32 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
             for (int tt = 0; tt < n_tok; ++tt)
                 up_got[tt] = in2_router(x + (size_t) tt * d, Wr, cb, NE, d, TOPK, cfg->expert_weights_scale,
                                         up_idx + (size_t) tt * 256, up_w + (size_t) tt * 256);
+            /* Gate for in2_matvec_quant_rows on real weights: the batched call must be bit-identical to the per-token
+             * calls it replaces, because the only thing that changes is loop order (rows outside, tokens inside) and
+             * each (o,t) product is the same dot with the same operand order. */
+            if (getenv("IN2_ROWS_GATE") && il == 0 && n_tok >= 2 && !getenv("IN2_ROWS_GATE_DONE")) {
+                const int n = n_tok < 8 ? n_tok : 8;
+                const int no = 2 * DFF;
+                float *Yr = (float *) malloc(sizeof(float) * (size_t) n * (size_t) no);
+                float *Ys = (float *) malloc(sizeof(float) * (size_t) n * (size_t) no);
+                if (Yr && Ys) {
+                    const int rc = in2_matvec_quant_rows(ctx, &L->gate_up, 0, x, n, no, d, Yr, no);
+                    double mx = 0.0, scale = 0.0;
+                    for (int tt = 0; tt < n; ++tt) {
+                        if (in2_matvec_quant(ctx, &L->gate_up, 0, x + (size_t) tt * d, no, d, Ys + (size_t) tt * no) != WUBU_INKLING2_OK)
+                            { fprintf(stderr, "ROWS GATE: scalar call failed\n"); break; }
+                        for (int i = 0; i < no; ++i) {
+                            const double a = (double) Yr[(size_t) tt * no + i] - (double) Ys[(size_t) tt * no + i];
+                            if (fabs(a) > mx) mx = fabs(a);
+                            if (fabs((double) Ys[(size_t) tt * no + i]) > scale) scale = fabs((double) Ys[(size_t) tt * no + i]);
+                        }
+                    }
+                    fprintf(stderr, "ROWS GATE rc=%d nt=%d n_out=%d max_abs=%.3e scale=%.1f identical=%d\n",
+                            rc, n, no, mx, scale, mx == 0.0);
+                    setenv("IN2_ROWS_GATE_DONE", "1", 1);
+                }
+                free(Yr); free(Ys);
+            }
             /* Load balance of the real routing, once per process: this is the factor a grouped MoE GEMM divides weight
              * traffic by -- not the prompt length -- so it decides whether the fix is worth 10x or 330x. */
             if (getenv("IN2_GROUP_DBG") && !getenv("IN2_GROUP_DBG_DONE") && n_tok * TOPK <= 32768 && NE <= 1024) {
@@ -8014,4 +8040,45 @@ int in2_rows_q8_nt_pub(int ty, const void *w, int64_t rb, int n_in, int n_out,
                        const float *X, int nt, float *Y)
 {
     return in2_rows_q8_nt(ty, w, rb, n_in, n_out, X, nt, Y);
+}
+
+/* ---------------------------------------------------------------------------------------------------------------
+ * in2_matvec_quant_rows -- one expert (or any tensor slab) against SEVERAL tokens at once.
+ *
+ * Why this exists: prefill is measured bandwidth-bound at ~2.6-3.7 GB of expert weights per prompt token, because the
+ * MoE visits one token at a time and in2_matvec_quant always calls in2_gemv_rows with nt = 1. Routing on a 330-token
+ * prompt puts 2640 (token, expert) pairs into 117 experts (avg 22.56, max 191), so reading each expert once and
+ * applying it to its whole group cuts weight traffic 22.6x at that length. This is the entry that makes that call
+ * possible; in2_gemv_rows already carries the rows-outside/tokens-inside loop, so no new arithmetic is introduced and
+ * each (o,t) product keeps the same operand order as the nt = 1 call -- the result is bit-identical.
+ *
+ * Y is nt rows of n_out floats, token-major (Y[t*n_out + o]), which is the layout in2_gemv_rows writes. A different
+ * ystride is rejected rather than silently mis-strided.
+ * --------------------------------------------------------------------------------------------------------------- */
+int in2_matvec_quant_rows(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
+                          const float *X, int nt, int n_out, int n_in, float *Y, int ystride)
+{
+    if (!t || !t->info || !X || !Y || nt <= 0 || n_out <= 0 || n_in <= 0) return -1;
+    if (ystride != n_out) return -1;
+    if (nt == 1) return in2_matvec_quant(ctx, t, elem_off, X, n_out, n_in, Y);
+
+    const int ty = t->info->ggml_type;
+    in2_dot_row_fn dot = NULL;
+    switch (ty) {
+        case 19: dot = in2_dot_iq1s_f32;   break;   /* the expert gate_up/down format */
+        case 22: dot = in2_dot_iq2s_f32;   break;
+        case 16: dot = in2_dot_iq2_xxs_f32; break;
+        case 23: dot = in2_dot_iq4_xs_f32; break;
+        default: return -1;                         /* no multi-token dot for this type yet -- caller falls back */
+    }
+    const int64_t rb = gguf_raw_size(ty, n_in);
+    if (rb <= 0) return -1;
+    const int64_t bo = (elem_off == 0) ? 0 : gguf_raw_size(ty, elem_off);
+    if (bo < 0) return -1;
+    wubu_in2_tensor_t sh = *t;
+    sh.file_offset = t->file_offset + bo;
+    const unsigned char *src = wubu_inkling2_map_ptr(ctx, &sh);
+    if (!src) return -1;
+    in2_gemv_rows(nt, n_in, n_out, rb, src, X, Y, dot, ty);
+    return WUBU_INKLING2_OK;
 }
