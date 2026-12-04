@@ -668,3 +668,29 @@ That is the same trap as rope at position 0 and the conv at position 3: a featur
 verified. Any layer-3 attention test at fewer than four tokens cannot distinguish an implemented indexer from a missing one, and the
 first honest test needs at least `4*kpool` positions so that selection can actually drop something (`top_k/kpool = 512`, so real dropping
 needs > 2048 tokens -- at any shorter length selection keeps every complete pool and the indexer only adds the mask).
+
+## The model starts from a token id: embedding broadcast exact, layer 0 reproduced
+
+The reference's residual streams are initialised as `hc` *identical copies* of the token embedding (`ggml_repeat_4d` of `inpL` to
+`[n_embd, hc, n_tokens]`, dumped as `hc_init`), and PLE is applied before each PLE layer's attn mix, not at the end.
+
+```
+model: 1 layers, scratch 377.8 KB/layer, state 2144.0 KB/layer, embedding row 1152 B
+hc_init (embedding)    our_rms= 0.005753 ref_rms= 0.005753 max|d|= 0.000000 cos= 1.000000
+layer 0 (linear attention):
+  l_last               our_rms= 0.086884 ref_rms= 0.085001 max|d|= 0.071173 cos= 0.999272
+```
+
+The embedding is IQ4_NL, 2048 values per row = 64 blocks of 18 bytes = 1152 bytes, so the driver reads one 1152-byte row from the mmap
+and dequantises it rather than touching the 11.5 GB of embedding weights. cos exactly 1.0 means the row layout, the block layout and the
+k-values are all right for this row.
+
+`l_last cos 0.999272` is the same number measured earlier when the layer was driven from the reference's own `l_last_L-1`, which is the
+useful part: starting from our own embedding path introduces no drift, so the driver's binding and stream handling are right.
+
+**Refusals, deliberately loud rather than silent skips:**
+
+- more than 1 layer: stops at layer 1, which needs PLE. The table is 160,003,584 rows of IQ4_NL in shard 2 (11.5 GB); a token needs 16 of
+  those rows, so it must be a row reader, never a load.
+- 16 or more positions: the indexer stops being inert at `4*kpool` and is verified but not yet wired into attention, so a run that long
+  would report parity it has not earned.
