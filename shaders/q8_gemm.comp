@@ -89,9 +89,15 @@ void main() {
     const uint nblk = pc.nblk;
     const uint xb = pc.xbase;
     const uint sxb = pc.xbase / 16u;   /* sum(x) is per 16-value sub-block */
-    if (r >= pc.n_rows) { part[tid] = 0.0; barrier(); return; }
-    const int wrow = int(r * (nblk * 2u));   /* uvec4 units: 8 words per block = 2 */
-    const uint abbase = r * nblk * 4u;   /* 2 sub-blocks per block, 2 floats per sub-block */
+    /* NO EARLY RETURN. A workgroup barrier is only legal where every invocation of the workgroup reaches it, so an
+     * `if (r >= n_rows) { ...; barrier(); return; }` guard leaves the in-range invocations to meet a DIFFERENT barrier
+     * from the out-of-range ones -- undefined behaviour, and this driver faults on it (tools/block_iso.c at n_rows=1
+     * segfaulted for exactly this reason). Out-of-range invocations instead work on a clamped row and simply do not
+     * store: same control flow, same barriers, no special case. */
+    const bool live = (r < pc.n_rows);
+    const uint rr = live ? r : 0u;
+    const int wrow = int(rr * (nblk * 2u));   /* uvec4 units: 8 words per block = 2 */
+    const uint abbase = rr * nblk * 4u;   /* 2 sub-blocks per block, 2 floats per sub-block */
     /* CONTIGUOUS quarter of the block range -- not interleaved. */
     const uint q = nblk / uint(SPLIT);
     const uint b0 = lane * q;
@@ -110,7 +116,7 @@ void main() {
         acc0 += blockdot(wrow + int(b * 2u), b, abbase, sxb);
     part[tid] = (acc0 + acc1) + (acc2 + acc3);
     barrier();
-    if (lane == 0u) {
+    if (lane == 0u && live) {
         float t = 0.0;
         for (uint i = 0u; i < uint(SPLIT); ++i) t += part[tid + i];
         y[pc.ybase + r] = t;

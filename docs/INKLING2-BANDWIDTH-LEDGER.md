@@ -11170,3 +11170,41 @@ prefill tail, a head projection, or a one-token probe does -- can hit it.
 Fix, not applied yet: replace the early return with a clamped row index so every invocation reaches the same barriers, and
 guard only the final store on the in-range predicate. That is a two-line change in the shader plus a re-run of `block_iso`
 as its regression (it currently crashes, which makes it a real gate).
+
+## Barrier fix applied; the small-n_rows fault survives it, and the backtrace moves the blame
+
+`shaders/q8_gemm.comp` no longer returns early for out-of-range rows. The guard was
+
+```glsl
+if (r >= pc.n_rows) { part[tid] = 0.0; barrier(); return; }
+```
+
+and a workgroup barrier is only legal where EVERY invocation of the workgroup reaches it, so the out-of-range invocations
+were meeting one barrier while the in-range ones met a different one. Divergent barriers are undefined behaviour in Vulkan.
+The replacement keeps control flow uniform:
+
+```glsl
+const bool live = (r < pc.n_rows);
+const uint rr = live ? r : 0u;      /* out-of-range invocations work on row 0 and simply do not store */
+```
+
+Hot path regression-checked after the change: `1.97x` tile speedup, `case oraclexact 104/512`, `rel 1.202e-07` -- identical to
+before, so the fix costs nothing where every invocation is in range.
+
+**But `n_rows = 1` still segfaults**, so the barrier was not the whole cause. The backtrace:
+
+```
+#0 __memcpy_avx_unaligned_erms
+#1 wubu_vk_matvec_locked
+#2 wubu_vk_matvec
+#3 main
+```
+
+The fault is a host `memcpy` inside the lane AFTER the dispatch, not a shader fault, and not the barrier. Only two copies
+exist on that path: `memcpy(L.act_map + t*n_in, x + t*n_in, n_in*4)` before the dispatch, and
+`memcpy(y, L.out_map, nn*n_rows*4)` after it. Both sizes are tiny at n_rows = 1, so the size is not the problem -- a
+pointer is. The next session should print both pointers and `L.act_map`/`L.out_map` (and whether the mapping is still valid)
+at the moment of the crash, and compare against the 12,288-row call that works. Note vk_xover exercises only 12,288 rows,
+which is why a shape-dependent pointer bug has survived this long.
+
+That makes `tools/block_iso.c` a real gate rather than a diagnostic: it crashes today, and it must not.
