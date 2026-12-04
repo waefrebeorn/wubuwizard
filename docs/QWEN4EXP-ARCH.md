@@ -1271,3 +1271,30 @@ therefore exactly:
 1. `q4_model` dumps the trunk's post-mixer hidden `h_embd` (2048) **and** its hc-wide residual (8192) at the last position;
 2. the draft path computes `cur` as above, broadcasts, runs `blk.40`, runs the head, takes argmax;
 3. compare with the trunk's own argmax for that position -- the self-consistency gate -- and only then measure acceptance.
+
+### The self-consistency gate was WRONG: acceptance is a RATE (75-85%), not an equality
+
+I wrote that the draft's argmax "must equal the trunk's argmax on the token the trunk just consumed". Measured, four candidate readings of the
+block input all miss the trunk's `381`:
+
+| reading | block input | draft argmax | logit |
+|---|---|---|---|
+| A | `mean_c(RMSNorm(hc_wide, hnorm))` then `[e ; h]` then `eh_proj` | 79630 | 8.568 |
+| B | `RMSNorm(mixed, hnorm[0:2048])` then `[e ; h]` then `eh_proj` | 59386 | 9.362 |
+| C | same as A but `[h ; e]` | 9917 | 7.725 |
+| F | the raw trunk hc residual, no projection at all | 119505 | 6.789 |
+
+`cos(A,B) = 0.412`, so these are genuinely different inputs, not numerical noise -- and the trunk itself still prints `argmax 381 (15.989567)`.
+
+**Then I checked the premise instead of the implementation, and the premise was the broken part.** Acceptance *is* argmax agreement --
+"we accept the longest prefix of draft tokens where the verify logits' argmax agrees with the draft" (Atlas, MTP deep-dive) -- but the rate
+is **~75% at 3 drafts (Qwen3.6 27B/35B-A3B in llama.cpp), ~85% on short-prompt benchmarks (Qwen3.5 + NVFP4), 85-90% (DeepSeek-V3), ~90%
+first layer (MiMo-7B)**, and it "decreases monotonically with draft position" (NVIDIA, SPEED-Bench).
+
+So a *correct* draft misses about one position in four. Four readings on **one** position cannot separate "wrong wiring" from "unlucky
+token": at 75% acceptance, P(all four miss) = 0.4%, which is low but not zero, and none of the four is distinguished from the others by this
+test at all. **One position is not a measurement** -- the same rule this project already applies to timing A/B, applied to model quality.
+
+The gate to build is therefore an acceptance **rate over many positions**: for a real text prefix, at each position compare the draft
+argmax against the trunk's argmax and report the fraction. That number is comparable to the external 75-85% band and to the tree's own
+`gen_text_mtp.c` figure (83% at 2 drafts, 50% at 4). A single equality was never the test.

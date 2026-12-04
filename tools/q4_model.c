@@ -262,6 +262,18 @@ int main(int argc, char **argv)
         if (!wubu_hc_mix(streams, gamma, dinj, up, mixed, inj, hscr, NE, HC, 256, d.rms_eps)) {
             fprintf(stderr, "head mix failed\n"); return 1;
         }
+        /* IN2_DUMP_H=<prefix>: dump the two trunk states the MTP draft path needs -- the hc-wide residual
+         * (hc*n_embd, gamma of nextn.hnorm) and the collapsed hidden (n_embd, what eh_proj concatenates). */
+        { const char *dp = getenv("IN2_DUMP_H");
+          if (dp) {
+              char p1[512], p2[512];
+              snprintf(p1, sizeof p1, "%s.streams.f32", dp);
+              snprintf(p2, sizeof p2, "%s.mixed.f32", dp);
+              FILE *f1 = fopen(p1, "wb"), *f2 = fopen(p2, "wb");
+              if (f1) { fwrite(streams, sizeof(float), (size_t) NE * HC, f1); fclose(f1); }
+              if (f2) { fwrite(mixed,   sizeof(float), (size_t) NE,      f2); fclose(f2); }
+              printf("dumped %s.streams.f32 (%d floats) and .mixed.f32 (%d floats)\n", dp, NE * HC, NE);
+          } }
         char fh[128]; int64_t nr = 0;
         snprintf(fh, sizeof fh, "result_norm_Lg_0");
         float *rn = ldref(argv[2], fh, &nr);

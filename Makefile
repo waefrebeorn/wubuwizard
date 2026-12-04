@@ -1662,7 +1662,7 @@ q4_layer_test: tools/q4_layer_test.c src/wubu_q4_ffn.c src/wubu_q4_attn.c src/wu
 
 # Bind the published Qwen4-35B-A3B GGUF's blk.N tensors to the engine's layer geometry (no arithmetic).
 # Run ONE real Qwen4 recurrent layer on the published weights (dequantises blk.N, no oracle yet).
-q4_model: tools/q4_model.c src/dequant_iq4nl.c src/wubu_ple.c src/wubu_q4_attn.c src/wubu_qwen4_layer.c src/wubu_q4_ffn.c src/wubu_hc.c src/wubu_gdn.c src/wubu_gdn_prep.c src/wubu_moe.c src/wubu_topk.c src/gguf_reader.c src/wubu_iq_c11.c src/wubu_wall.c src/wubu_dequant_fp4.c src/quantized_dot_generic.c src/dequant_iq2_xxs.c
+q4_model: tools/q4_model.c src/dequant_iq4nl.c src/wubu_ple.c src/wubu_q4_attn.c src/wubu_qwen4_layer.c src/wubu_q4_ffn.c src/wubu_hc.c src/wubu_gdn.c src/wubu_gdn_prep.c src/wubu_moe.c src/wubu_topk.c src/gguf_reader.c src/wubu_iq_c11.c src/wubu_wall.c src/wubu_dequant_fp4.c src/quantized_dot_generic.c src/dequant_iq2_xxs.c src/wubu_ops.c src/wubu_dims.c src/wubu_dims_gpu_stub.c src/quantized_matmul.c src/wubu_vecdot_dispatch.c src/wubu_vecdot_iq2xs.c src/wubu_vecdot_iq3_xxs.c src/wubu_vecdot_iq4_xs.c src/wubu_vecdot_iq4xs.c src/wubu_vecdot_iq.c src/wubu_vecdot_q3_k.c src/wubu_vecdot_q4_0.c
 	$(CC) $(CFLAGS) -Werror=implicit-function-declaration -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -lm
 
 q4_attn_layer: tools/q4_attn_layer.c src/wubu_q4_attn.c src/wubu_qwen4_layer.c src/wubu_gdn.c src/wubu_gdn_prep.c src/wubu_q4_ffn.c src/wubu_hc.c src/wubu_moe.c src/wubu_topk.c src/gguf_reader.c src/wubu_iq_c11.c src/wubu_wall.c src/wubu_dequant_fp4.c src/quantized_dot_generic.c src/dequant_iq2_xxs.c
