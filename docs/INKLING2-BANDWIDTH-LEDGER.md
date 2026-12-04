@@ -9616,3 +9616,31 @@ is not a lucky sample. TIMING includes ~4.2 s of startup, so the marginal token:
 
 Full model, for scale: 1,000,000 tokens at 85.7 ms/token is **23.8 hours** of continuous load on this laptop (28.0 h on
 the CPU arm) -- which is what a literal million-token race would cost.
+
+## Drag race: the MoE down on the card is exactly break-even (-0.56%, 3 of 6 rounds)
+
+```
+round   CPU s   DNCARD s   delta
+  0     27.3      25.9     -5.1%
+  1     25.9      26.2     +1.2%
+  2     26.1      26.5     +1.5%
+  3     26.5      26.0     -1.9%
+  4     26.1      25.6     -1.9%
+  5     26.0      26.2     +0.8%
+median  26.10     26.10    -0.56%      3 of 6 rounds favour the card
+```
+
+Break-even, which is informative rather than disappointing: the card down replaces ~20.6 ms of CPU work with ~20.6 ms of
+dispatch and data movement. **This retires my own earlier hypothesis** that batching the down's submissions was worth
+~10 ms/token: the down is ONE submission per layer (24 per token), not 24 extra beyond a baseline. There is nothing to
+batch away -- the cost is the transfer, not the submit.
+
+Where that leaves the token (256-token drag race, steady state, startup removed): **85.7 ms/token = 11.66 tok/s**, after
+the projection win.
+
+Arithmetic on what a token must stream, from the layouts (not measured): projections ~331 MB (q 139 Q6_K, k+v 120 Q8_0,
+o 72 Q4_K), experts ~346 MB (IQ1_S/IQ2 gate_up + Q2_0 down, 8 of 128 a layer), head ~246 MB IQ4_XS -- about **923 MB a
+token**. At 85.7 ms that is **10.8 GB/s**, which is the same wall this ledger has recorded before (10.6 GB/s). The same
+machine's CPU streams the head at ~14 GB/s and single tensors at 26 GB/s, so the engine is bandwidth-bound well below
+what the hardware can do -- and no further kernel relocation will fix that. Only reading fewer bytes, or reading them
+faster, will.
