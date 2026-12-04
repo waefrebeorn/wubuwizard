@@ -9571,3 +9571,22 @@ conditions that favour it.
 Where the 60.6 ms of moe now goes: card compute 12.7, CPU down ~20.6, projections ~26.5 (was ~34), rest ~7. The largest
 single CPU item left is the MoE down, whose kernel already runs token-identically and loses only on its 24 extra
 submissions -- which makes the next lever the same one the projections just proved: fewer submissions, not better kernels.
+
+## The head lane is now a loser too (negative result, third of the same kind)
+
+Medians of 3, 128 tokens, same session, total wall time (the only metric that contains the head -- `moe` excludes it,
+and my first attempt at this A/B compared `moe`, which could not have measured a head change at all):
+
+```
+head on CPU (default)  8.69 / 8.68 / 8.76 tok/s -> 8.69
+head on card (IN2_VK_HEAD=1)  8.41 / 8.53 / 8.40 -> 8.41      -3.2%
+```
+
+This contradicts the ledger's earlier "the head is ONE 201024-row dispatch where the card wins 3.9x". That was true when
+the projections were cold and on the CPU; with the projections on the card the token is short enough that the head's
+upload/dispatch no longer amortises. `IN2_VK_HEAD` stays off.
+
+That is the third lane result of the same shape -- k/v -1.9%, head -3.2%, and the Q8_0 projection lane -0.9% before them
+-- while the one change that WON (the K projections, +15%) is the one that replaced a large block of CPU work in the
+same submission shape it already had. The pattern is now measured three times over: a lane dispatch pays when it deletes
+substantial CPU work, and loses when it merely relocates a small one.
