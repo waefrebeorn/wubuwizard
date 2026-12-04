@@ -9644,3 +9644,36 @@ token**. At 85.7 ms that is **10.8 GB/s**, which is the same wall this ledger ha
 machine's CPU streams the head at ~14 GB/s and single tensors at 26 GB/s, so the engine is bandwidth-bound well below
 what the hardware can do -- and no further kernel relocation will fix that. Only reading fewer bytes, or reading them
 faster, will.
+
+## Per-phase attribution: the MoE expert path is the bandwidth hole, not the projections
+
+One 256-token run with every timer on (`IN2_PHASE`, `PHASE8`, `PHASE_TYPE`, DQ):
+
+```
+TIMING                 27.5 s total
+PHASE moe=14.177       nt_impl=6.254   quant_wrap=1.848
+PHASE8 mlp_moe=11.964   gate_wo=2.456   q=2.184   attn=1.252   kv=1.195   resconv=0.105   mix=0.121
+DQ   copied 1947.4 MB   to_f32 calls 141391   borrow hit 130705
+PHASE_HEAD lm_head+logits = 0.000 s        (not timed on this path)
+PHASE_TYPE ty8=4.306/52036  ty14=1.060/12815  ty13=0.346/4614  ty12=0.292/3590  ty30=0.148/12304  ty18=0.159/768
+```
+
+Per token, with the byte counts from the layouts:
+
+| phase | ms/token | MB/token | GB/s |
+|---|---|---|---|
+| mlp_moe (experts) | 46.7 | ~346 | **7.4** |
+| nt_impl (projections) | 24.4 | ~331 | 13.6 |
+| ty8 alone | 16.8 | ~120 | 7.1 |
+
+**The MoE expert path is the hole**: 46.7 of the 55.4 ms moe, running at 7.4 GB/s where the projections now do 13.6 and
+the same CPU streams single tensors at 26. It is also the call-count monster -- `mlp_moe` is 203 ty8 calls a token
+(52,036 in this run at 82 us each), i.e. many small slabs rather than few large reads.
+
+Two things this retires:
+
+- The 1947 MB of DQ memcpy looks alarming but is only ~0.3 ms/token of the total; borrow hit 130705 of 141391, so the
+  f32 cache is working. It is not the problem.
+- The projections are no longer the target -- 13.6 GB/s and 24 ms is the *good* part of the engine now.
+
+So the next build is the expert path: 5.3 MB slabs read 203 times a token at roughly a third of the achievable bandwidth.
