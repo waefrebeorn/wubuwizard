@@ -13557,3 +13557,28 @@ reached in this path at 330 tokens: the down policy's card branch is not firing 
 Next step, in order: (1) instrument the down call count per path so "is the card down reached at 330 in the default lane" is a printed
 fact rather than an inference from a timer; (2) find why the CPU down runs at 1.8x parallelism when the expert loop is meant to fan out
 across 128 experts. Either one plausibly accounts for most of the 22.5 s.
+
+## RETRACTION: "down is 97.7% of the default path" was a counter artifact -- removing the down dot changes nothing
+
+I committed, one section above, that the default 22.5 s path is 97.7% down and that the down runs at 1.8x parallelism. Both claims came
+from thread-summed accumulators, and both are wrong. Measured directly:
+
+```
+OMP_NUM_THREADS=24   23.3 s
+OMP_NUM_THREADS=8    22.4 s
+OMP_NUM_THREADS=1   164.7 s      (7.1x slower -> the threading does work, and saturates by 8 threads)
+IN2_SKIP_DN=1        22.4 s      (the down dot removed -- SAME wall as with it)
+```
+
+`IN2_SKIP_DN=1` is the probe the ledger itself added for exactly this trap, and it answers plainly: **the down projection is not the wall
+cost of the default path.** `dn=21.519` was thread-time accumulated inside a parallel region, so dividing it by the wall tells you nothing
+about where the seconds are. The 97.7% share, and the "1.8x parallelism" inference I built on it, are retracted.
+
+What survives is the part that was measured on the clock: threading matters (164.7 s at one thread against 22.4 s at eight) and eight
+threads saturate this workload -- more threads buy nothing. And with the down arithmetic removed and the wall unchanged, the remaining
+22.4 s is not expert arithmetic at all: it is the traffic and the work *around* the dots (slab gather, activation, attention/head, KV),
+which `IN2_SKIP_DN` deliberately leaves in place. That is the same conclusion the grouped lane reached from the other direction, where
+cutting touched weight-elements 336.3 G -> 12.3 G moved the clock.
+
+The rule this re-teaches, now with a concrete instance: **before acting on a PARTS share, price the part by removing it and reading the
+clock.** A share of thread-time is a statement about where CPU seconds were spent, never about what the run waited for.
