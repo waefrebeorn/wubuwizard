@@ -14404,3 +14404,33 @@ CPU, default:            in2_dot_q6k_f32  90.56%
 Prefill is a **chain** of CPU quantised dots, not one hotspot. Moving Q6_K off simply exposes the next format. A prefill lane worth having
 must take the whole chain in one batched pass with one fence per tensor, and it must be gated on exact agreement with the CPU path at a
 fixed prompt -- ids alone are too weak a gate here, because all three variants produced id 220 and only the logits differed.
+
+### CORRECTION: the batched kernel is faithful (5.6e-07); the cost is the fence per dispatch
+
+The previous entry called the batched lane "not faithful" because its logit moved with chunk width (29.1787 at 8, 29.1503 at 64,
+29.2074 with the tiled kernel). That inference was wrong, and the dispatcher's own check says so:
+
+```
+IN2_Q6CHECK=1:  Q6CHECK rows=8 rel_max=5.629e-07 n_out=3072
+```
+
+The GPU Q6_K matvec agrees with the f32 reference to **5.6e-07** -- f32 summation order, not a wrong computation. What happens next is
+ordinary: forty layers amplify a 1e-7 association difference into a ~1% logit difference, and every variant still emitted **id 220**. The
+logit spread is evidence about *association*, not about correctness, and the "not faithful" verdict is withdrawn.
+
+The real numbers, from the lane's own counters at 330 tokens with `IN2_GPU_NT`:
+
+```
+Q14RATE calls=42 nt/call=330  65.2 GMAC in 1.062 s = 61.4 GMAC/s   (kernel-only, ty==14)
+VKLANE  dispatch=4620 resident_hits=20446 uploads=73 upload=1.130 s dispatch_time=0.189 s
+CPU reference for the same work: 65.2 GMAC in ~24 s = 2.7 GMAC/s
+```
+
+**The kernel is 23x faster than the CPU path it replaces.** Its arithmetic is not the problem and never was. With 4620 dispatches, a
+0.19 s total submission time and 1.06 s of kernel time, the missing 25 seconds can only be the wait after each dispatch: ~4 ms of round
+trip times 4620. That also explains why widening the ty14 chunk from 8 to 64 (dispatch 6384 -> 4620) moved nothing -- the ty8 loop, which
+is 85 tensors and still chunks at 8, dominates the dispatch count.
+
+**Next step is therefore not a new kernel.** It is to stop paying a fence per dispatch: submit the chunks of a tensor and wait once, or let
+the lane's multi dispatcher cover nn beyond the tile width. The gate stays id-only for behaviour plus rel_max against the f32 reference
+for the arithmetic -- the logit comparison is a diagnostic, not a pass/fail, exactly because association alone moves it by ~1%.
