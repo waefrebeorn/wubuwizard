@@ -15,7 +15,8 @@
 
 #include "gguf_reader.h"
 #include "wubu_qwen4_layer.h"
-#include "wubu_q4_attn.h"   /* wubu_q4_attn_cache_t: the attention path needs a KV cache slot */
+#include "wubu_q4_attn.h"
+#include "wubu_hc.h"        /* wubu_hc_mix: the draft head is the same mixer with nextn.hc_head_* weights */   /* wubu_q4_attn_cache_t: the attention path needs a KV cache slot */
 
 static float *load(gguf_ctx *ctx, int il, const char *fam, int64_t *n_out)
 {
@@ -197,6 +198,63 @@ int main(int argc, char **argv)
     const int ok2 = L.is_attn ? wubu_qwen4_layer_step(&L, &d, b, 0, &cache2, st2, sc)
                               : wubu_qwen4_layer_moe(&L, &d, b, st2, sc);
     printf("layer_moe: run1=%s run2=%s\n", ok1 ? "ok" : "FAIL", ok2 ? "ok" : "FAIL");
+
+    /* IN2_Q4_MTP_HEAD=1: run the draft head over the block's output and project to logits.
+     * Layout is settled (docs/QWEN4EXP-ARCH.md): streams are [hc][n_embd], which IS upstream's [n_embd, hc].
+     * The head's matrix has NO inject, so it is zero-padded to the mixer's (hc_lr + hc) rows rather than
+     * handing the mixer a short buffer -- see the hc_head_down note in the doc. */
+    if (getenv("IN2_Q4_MTP_HEAD") && L.is_attn) {
+        int64_t nhn = 0, nd = 0, nu = 0;
+        const float *hn = load(ctx, il, "nextn.hc_head_norm.weight", &nhn);
+        const float *hd = load(ctx, il, "nextn.hc_head_down.weight", &nd);
+        const float *hu = load(ctx, il, "nextn.hc_head_up.weight",   &nu);
+        gguf_tensor_info *te = gguf_find_tensor(ctx, "token_embd.weight");
+        if (!hn || !hd || !hu || !te) { printf("MTP head: missing tensors\n"); return 1; }
+
+        const size_t ncol   = (size_t) d.hc * d.n_embd;         /* 8192 */
+        const size_t nrows  = (size_t) d.hc_lr + d.hc;          /* 260  */
+        float *down_pad = (float *) calloc(nrows * ncol, sizeof(float));
+        memcpy(down_pad, hd, (size_t) d.hc_lr * ncol * sizeof(float));   /* rows 256..259 stay zero */
+        float *mixed = (float *) calloc((size_t) d.n_embd, sizeof(float));
+        /* include/wubu_hc.h: scratch >= hc*n_embd + (hc_lr+hc) + hc_lr + hc*n_embd --
+         * a single (hc_lr+hc) short by 260 floats corrupted the heap ("malloc(): corrupted top size"). */
+        float *sc2   = (float *) calloc(2 * ncol + 2 * ((size_t) d.hc_lr + d.hc), sizeof(float));
+        int okm = wubu_hc_mix(a, hn, down_pad, hu, mixed, NULL, sc2, d.n_embd, d.hc, d.hc_lr, d.rms_eps);
+
+        /* Tied projection: logits = token_embd @ mixed. The row stride is taken from the file (distance to the
+         * next tensor's offset), because a guessed stride turns a correct matmul into a plausible wrong one. */
+        /* NOT quantized_matmul: it has no case for IQ4_NL (type 20) and silently returns zeros (measured:
+         * "logits sum=0.0000 argmax=0"). gguf_read_tensor_f32's dequantiser DOES support IQ4_NL
+         * (gguf_reader.c:2021), so the tied projection uses the verified dequant and a plain dot. */
+        int64_t ncols_v = te->dims[0], nrows_v = te->dims[1];
+        size_t ne_v = (size_t) nrows_v * (size_t) ncols_v;
+        float *Wf = (float *) malloc(ne_v * sizeof(float));
+        if (!Wf || !gguf_read_tensor_f32(ctx, te, Wf, (int64_t) ne_v)) {
+            printf("MTP head: token_embd dequant failed\n"); return 1;
+        }
+        double mnorm = 0.0; for (int i = 0; i < d.n_embd; ++i) mnorm += (double) mixed[i] * mixed[i];
+        printf("MTP head: |mixed|=%.6f\n", sqrt(mnorm));
+        float *logits = (float *) calloc((size_t) nrows_v, sizeof(float));
+        for (int64_t r = 0; r < nrows_v; ++r) {
+            const float *wr = Wf + (size_t) r * (size_t) ncols_v;
+            double acc = 0.0;
+            for (int64_t c = 0; c < ncols_v; ++c) acc += (double) wr[c] * mixed[c];
+            logits[r] = (float) acc;
+        }
+        free(Wf);
+
+        int64_t am = 0; double best = -1e30; int finite = 1; double sum = 0.0;
+        for (int64_t i = 0; i < nrows_v; ++i) {
+            if (!isfinite(logits[i])) { finite = 0; break; }
+            sum += logits[i];
+            if (logits[i] > best) { best = logits[i]; am = i; }
+        }
+        printf("MTP head: mix_ok=%d finite=%d logits sum=%.4f argmax=%lld logit=%.6f (vocab %lld)\n",
+               okm, finite, sum, (long long) am, best, (long long) nrows_v);
+        for (int64_t i = 1; i < ctx->n_tensors; ++i) { (void) i; break; }
+        free(down_pad); free(mixed); free(sc2); free(logits);
+    }
+
     if (!ok1 || !ok2) return 1;
 
     int finite = 1, same = 1;

@@ -1219,3 +1219,30 @@ Two facts pinned for the same edit:
   logits = `token_embd @ mixed` with vocab **248,320**.
 - **Shard 2 is the PLE table**: its single tensor is `per_layer_token_embd.weight` `[128, 160003584]` -- the 11.5 GB table the
   doc already tracks, confirming it is a separate shard and not part of the trunk.
+
+### The draft head RUNS: mix -> tied projection -> 248,320 logits
+
+`IN2_Q4_MTP_HEAD=1 ./q4_layer_run <shard1> 40` on top of the block:
+
+```
+layer 40: rope_base=10000000.0
+layer 40: FULL ATTENTION  hd=256 n_head=16 n_kv=2 rope_dim=64
+MTP head: |mixed|=140.480560
+MTP head: mix_ok=1 finite=1 logits sum=-6369.6372 argmax=33310 logit=8.825561 (vocab 248320)
+Q4 LAYER RUN OK
+```
+
+So the whole draft path is now wired on real weights: block -> `wubu_hc_mix` with `nextn.hc_head_*` -> `token_embd @ mixed` -> logits over
+the tied 248,320-entry vocabulary. Two failures were found by running it, both of the silent kind:
+
+1. **`quantized_matmul` has no `case 20` (IQ4_NL) and returns zeros without complaint.** The first head run printed
+   `logits sum=0.0000 argmax=0 logit=0.000000` -- a uniform zero distribution, which is exactly what a *silently unsupported*
+   dispatch looks like. The tied projection now uses `gguf_read_tensor_f32`'s dequantiser, which does support IQ4_NL
+   (`gguf_reader.c:2021`), plus a plain dot.
+2. **My scratch allocation was one `(hc_lr+hc)` short** and the process died with `malloc(): corrupted top size`. `include/wubu_hc.h`
+   specifies `hc*n_embd + (hc_lr+hc) + hc_lr + hc*n_embd`; I had allocated `2*n_embd*hc + (hc_lr+hc)`, i.e. 260 floats missing.
+
+**Honest status of this number:** the input is the tool's synthetic deterministic vector, so `argmax 33310` is meaningless as a
+prediction. What it proves is that the arithmetic path runs end to end, stays finite, and produces a logit spread of realistic
+magnitude (max 8.83). The predictive claim needs a REAL trunk hidden state, which is the next step, followed by the self-consistency
+gate (draft argmax == trunk argmax on the token the trunk just consumed) and the acceptance measurement at DRAFT_N=2.
