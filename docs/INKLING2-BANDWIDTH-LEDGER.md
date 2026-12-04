@@ -12351,3 +12351,34 @@ the rows a token actually needs.
 
 Also confirms the null-kernel result exactly: null 300.97 ms vs readback 304.5 ms -- the "GEMM" benchmark was measuring the
 readback, and the null kernel was measuring the same readback with an empty dispatch.
+
+## HOST_CACHED memory: the readback goes from 0.27 GB/s to ~21 GB/s, and the GEMM call from 340 ms to 47 ms
+
+`mk_buf` selected the first `HOST_VISIBLE|HOST_COHERENT` memory type and stopped there. On this driver that type is
+write-combined: writes are fine, host READS are punished, and reading back the 81 MB accumulator ran at **0.27 GB/s**. That is
+why every GEMM number in this ledger looked like a hardware wall -- it was a memory-type choice made for correctness ("no
+invalidate dance") and never revisited.
+
+Two-pass selection, preferring `HOST_CACHED` and falling back to the old flags if a driver exposes no cached host-visible type:
+
+```
+NV2 i8, readback on, HOST_CACHED   : med  47.04 ms  best  41.38 ms   882.8 G MAC/s
+NV2 i8, readback on, old memtype   : med 337.07 ms  best 331.88 ms   123.2 G MAC/s
+NV2 i8, readback off               : med  43.21 ms  best  38.61 ms   960.9 G MAC/s
+```
+
+**7.2x on the production call**, with the kernel unchanged. And the readback is now ~3.8 ms for 81 MB = **21 GB/s**, which is the
+order it should always have been.
+
+Combined with the panel cache this makes the honest end-to-end figure for this projection **~880-960 G MAC/s including the
+return trip to host**, i.e. **~20x the CPU's 45 G MAC/s**, and the projection costs 47.04/1650 = **28.5 us per prefill token**
+instead of the 206 us this ledger has been quoting.
+
+Three lessons, all of them earnable only by measurement:
+
+1. **A memory property flag is a performance decision.** "Host-visible coherent" sounds sufficient for correctness and is, but
+   without `HOST_CACHED` every host read of a device-written buffer is a slow path.
+2. **The harness is part of the measurement** -- a null kernel caught this, and the same null experiment had been available for
+   sessions.
+3. **A number that is stable across every variation is a symptom.** Tile size, component type and chain count all "measured"
+   120 G MAC/s because a 300 ms constant swamped them.

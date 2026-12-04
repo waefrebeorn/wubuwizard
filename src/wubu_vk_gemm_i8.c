@@ -97,10 +97,21 @@ int wubu_vk_gemm_i8_init(VkPhysicalDevice phys, VkDevice dev, VkQueue q, uint32_
     {
         VkPhysicalDeviceMemoryProperties mp;
         vkGetPhysicalDeviceMemoryProperties(phys, &mp);
+        /* Prefer HOST_CACHED. Without it, reading back an 81 MB accumulator runs at 0.27 GB/s on this driver (measured),
+         * because a write-combined host-visible mapping punishes host READS even though it is fine for writes. Two passes:
+         * cached+coherent+visible first, then coherent+visible, so the code still works on a driver that exposes no cached
+         * host-visible type. GEMM_NO_CACHED_HOST=1 forces the old choice for comparison. */
         int found = 0;
+        const VkMemoryPropertyFlags base = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        if (!getenv("GEMM_NO_CACHED_HOST")) {
+            for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+                const VkMemoryPropertyFlags need = base | VK_MEMORY_PROPERTY_HOST_CACHED_BIT;
+                if ((mp.memoryTypes[i].propertyFlags & need) == need) { G.mt_host = i; found = 1; break; }
+            }
+        }
+        if (!found)
         for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
-            const VkMemoryPropertyFlags need = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-            if ((mp.memoryTypes[i].propertyFlags & need) == need) { G.mt_host = i; found = 1; break; }
+            if ((mp.memoryTypes[i].propertyFlags & base) == base) { G.mt_host = i; found = 1; break; }
         }
         if (!found) { fprintf(stderr, "[gemm-i8] no HOST_VISIBLE|HOST_COHERENT memory type\n"); return 0; }
     }
