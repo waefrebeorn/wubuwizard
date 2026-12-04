@@ -14239,3 +14239,45 @@ Still unverified and next: whether the GGUF's `general.architecture` string is a
 `general.architecture` gate at all, which could mean it is permissive or could mean the arch is assumed), and whether the 35B MoE's expert count and
 hidden dims fit the engine's compiled limits (`NE=128`, `TOPK=8`, `d=2304` for Inkling are literals in places). Those two checks come first once the
 shards land, before any attempt at a full forward pass.
+
+## A 2-byte desync in the GGUF reader made every tensor in a 911-tensor file nameless
+
+Adding a second architecture exposed a reader bug that had been invisible for as long as the only model was Inkling-2-Mini.
+
+Symptom: with `IN2_MODEL` pointed at `Qwen4-35B-A3B-UD-IQ2_XXS`, the loader printed `GGUF v3, 911 tensors, 70 KV pairs`, then
+`Tensor info end at offset 11876524136` (11.88 GB of a 12.9 GB file) and `probe failed`. `gguf_find_tensor(ctx, "token_embd.weight")` returned
+NULL although the file has that tensor, and dumping the table showed `t[0]='' t[last]=''` -- 911 tensors, every name empty.
+
+Ground truth came from gguf-py: the tensor-info section ends at **11,006,560**, not 11,876,524,136. So the reader was 11.8 GB off.
+
+Bisecting the metadata scan with per-key offsets found exactly one jump, at the last three keys:
+
+```
+kv[67] off=10948042 key=split.no
+kv[68] off=11876524128 key=lit.tensors.count (2 bytes late, imitating split.tensors.count)
+kv[69] off=11876524132 key=
+```
+
+`split.no` and `split.count` are **UINT16 (GGUF type 2)**. The skip loop in `gguf_open` handled only 4-byte (u32/i32/f32), 1-byte bool and 8-byte
+(u64/i64) scalars, and sent everything else -- including u8, i8, **u16**, i16 and f64 -- through `default: fseek(f, 4)`. Two bytes too many, then the
+next key length was read two bytes early, and the reader jumped to the end of the file.
+
+Fix: all thirteen GGUF scalar widths are now explicit (`0/1/7` -> 1 byte, `2/3` -> 2, `4/5/6` -> 4, `10/11/12` -> 8). The getter path
+(`gguf_kv_get_str` and friends, which build an index through `kv_find`) was already correct, so only the scan needed changing -- and that is
+why *lookups* of early keys had worked all along while the scan desynced: the probe read `general.architecture`, the expert counts and
+`layer_norm_rms_epsilon` successfully and still could not find `token_embd.weight`.
+
+Verified both directions:
+
+```
+Qwen4   Tensor info end at offset 11006548, aligned to 11006560   (gguf-py: 11006560)  exact
+        token_embd dims=2, n_tensors=911, vocab=248320, head_dim=256, n_head=16, kv=2, layers=41   probe OK
+Inkling 16-token ids cdf6982618330ed79e18c6d467e2da22             unchanged
+```
+
+`load failed` is now the next blocker, and it is the expected one: `wubu_inkling2_load` binds Inkling tensor families (`attn_q`, `ffn_gate_exps`,
+situ and relative-bias slots) while Qwen4's recurrent layers expose `attn_qkv_gate`, `ssm_*` and the `hc_*` hyper-connection tensors instead. That is
+step 2 of docs/QWEN4EXP-ARCH.md, not a bug.
+
+The general lesson is the one this session keeps relearning: a reader that works on the one file you have is not a reader that is correct. The
+second file is the test.

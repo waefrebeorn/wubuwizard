@@ -563,12 +563,18 @@ static float read_f32(FILE *f) {
 }
 
 static void read_str(FILE *f, char *buf, int max_len) {
+    /* A truncated string must still advance the stream by its REAL length. This used to clamp len and then skip
+     * only len - n, so any string longer than the buffer left the reader short by the discarded bytes and every
+     * subsequent field was read from the wrong offset. Qwen4-35B-A3B trips it (its tokenizer metadata carries long
+     * tokens): the tensor-info section, which truly ends at 11,006,560 bytes, was reported as ending at
+     * 11,876,524,136 and all 911 tensor names came back empty. Inkling-2-Mini never hit it because none of its
+     * strings exceed the buffer, so the bug was invisible until a second architecture arrived. */
     uint64_t len = read_u64(f);
-    if (len >= (uint64_t)max_len) len = max_len - 1;
-    size_t n = fread(buf, 1, len, f);
-    buf[n] = '\0';
-    // Skip remaining if truncated
-    if (len > (uint64_t)n) fseek(f, len - n, SEEK_CUR);
+    uint64_t keep = len;
+    if (max_len > 1 && keep > (uint64_t)(max_len - 1)) keep = (uint64_t)(max_len - 1);
+    size_t n = keep ? fread(buf, 1, (size_t)keep, f) : 0;
+    if (max_len > 0) buf[n] = '\0';
+    if (len > (uint64_t)n) fseek(f, (long)(len - (uint64_t)n), SEEK_CUR);
 }
 
 // Float16 → Float32 (exported: wubu_weight.c and dequant paths use it)
@@ -625,8 +631,15 @@ gguf_ctx* gguf_open(const char *path) {
     // Skip KV pairs
     for (int64_t i = 0; i < ctx->n_kv; i++) {
         uint64_t key_len = read_u64(f);
-        gguf_skip(f, key_len);
-        
+        if (getenv("IN2_KVDBG")) {
+            char kb[128] = {0};
+            size_t kn = key_len < sizeof(kb) - 1 ? (size_t)key_len : sizeof(kb) - 1;
+            if (kn) fread(kb, 1, kn, f);
+            if (key_len > kn) gguf_skip(f, key_len - kn);
+            fprintf(stderr, "kv[%lld] off=%ld key=%s\n", (long long)i, (long)ftell(f), kb);
+        } else {
+            gguf_skip(f, key_len);
+        }
         int32_t typ = read_i32(f);
         
         switch (typ) {
@@ -635,9 +648,14 @@ gguf_ctx* gguf_open(const char *path) {
                 gguf_skip(f, vlen);
                 break;
             }
-            case 4: case 5: case 6: fseek(f, 4, SEEK_CUR); break; // u32/i32/f32
-            case 7: fseek(f, 1, SEEK_CUR); break; // bool
-            case 10: case 11: fseek(f, 8, SEEK_CUR); break; // u64/i64
+            /* Every scalar width in the GGUF spec, explicitly. The narrowing types used to fall through to a
+             * 4-byte default: Qwen4-35B-A3B writes split.no and split.count as UINT16 (type 2), which left the
+             * reader 2 bytes short, made the following key length read as ~11.8 GB, and silently produced 911
+             * tensors with empty names. Inkling-2-Mini has no narrow scalars, so this was invisible. */
+            case 0: case 1: case 7: fseek(f, 1, SEEK_CUR); break;           // u8/i8/bool
+            case 2: case 3: fseek(f, 2, SEEK_CUR); break;                   // u16/i16
+            case 4: case 5: case 6: fseek(f, 4, SEEK_CUR); break;           // u32/i32/f32
+            case 10: case 11: case 12: fseek(f, 8, SEEK_CUR); break;        // u64/i64/f64
             case 9: { // array
                 int32_t arr_type = read_i32(f);
                 uint64_t arr_len = read_u64(f);

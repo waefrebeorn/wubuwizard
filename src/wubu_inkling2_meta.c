@@ -51,6 +51,82 @@ static int kv_f32(gguf_ctx *ctx, const char *key, float *out)
     return kv_alt(ctx, key, alt, sizeof alt) && gguf_kv_get_f32(ctx, alt, out) != 0;
 }
 
+/* Qwen4Exp ("qwen4exp"): a different architecture that shares this engine's quant kernels and llama-style tensor names but not its
+ * attention semantics. Two things make the Inkling probe unusable as-is: the key namespace is qwen4exp.*, and every Inkling-only
+ * knob (situ betas, relative bias, loop core, log-scale alpha, shortconv, attn_res) is absent while RoPE -- which Inkling rejects
+ * outright -- is present.
+ *
+ * The values filled in below for those absent knobs are INERT PLACEHOLDERS chosen so the loader can proceed to tensor binding and
+ * report the next real blocker. They are not numerically meaningful and nothing here should be used to run inference: the recurrent
+ * (gated delta net) layers, mRoPE, the shared expert, hyper-connections and the PLE tables have no implementation in this engine yet.
+ * See docs/QWEN4EXP-ARCH.md. */
+static int probe_qwen4exp(gguf_ctx *ctx, wubu_inkling2_cfg_t *cfg)
+{
+    int64_t nm = 0;
+    /* Each key reports itself when it cannot be read: a probe that only says "missing" costs a rebuild to diagnose. */
+#define Q4_I32(key, field) do { if (!kv_i32(ctx, key, &cfg->field)) { \
+        if (getenv("IN2_Q4_DBG")) fprintf(stderr, "q4probe: missing %s\n", key); \
+        return WUBU_INKLING2_ERR_MISSING; } } while (0)
+#define Q4_F32(key, field) do { if (!kv_f32(ctx, key, &cfg->field)) { \
+        if (getenv("IN2_Q4_DBG")) fprintf(stderr, "q4probe: missing %s\n", key); \
+        return WUBU_INKLING2_ERR_MISSING; } } while (0)
+    Q4_I32("qwen4exp.block_count", n_layer);
+    Q4_I32("qwen4exp.embedding_length", d_model);
+    Q4_I32("qwen4exp.expert_count", n_expert);
+    Q4_I32("qwen4exp.expert_used_count", n_expert_used);
+    Q4_I32("qwen4exp.expert_feed_forward_length", d_ff_expert);
+    Q4_I32("qwen4exp.attention.head_count", n_head);
+    Q4_I32("qwen4exp.attention.head_count_kv", n_kv_head);
+    Q4_I32("qwen4exp.attention.key_length", head_dim);
+    Q4_I32("qwen4exp.rope.dimension_count", rope_dim);
+    Q4_F32("qwen4exp.attention.layer_norm_rms_epsilon", rms_eps);
+
+    /* The shared expert is the only always-on FFN, and it is the same width as a routed expert. */
+    if (!kv_i32(ctx, "qwen4exp.expert_shared_feed_forward_length", &cfg->d_ff))
+        cfg->d_ff = cfg->d_ff_expert;
+
+    gguf_tensor_info *te = gguf_find_tensor(ctx, "token_embd.weight");
+    if (getenv("IN2_Q4_DBG")) {
+        fprintf(stderr, "q4probe: d_ff=%d token_embd=%p dims=%d n_tensors=%lld\n", cfg->d_ff, (void *)te,
+                te ? te->n_dims : -1, (long long)ctx->n_tensors);
+        if (!te && ctx->n_tensors > 0)
+            fprintf(stderr, "q4probe: t[0]='%s' t[last]='%s'\n", ctx->tensors[0].name,
+                    ctx->tensors[ctx->n_tensors - 1].name);
+    }
+    if (!te || te->n_dims != 2) return WUBU_INKLING2_ERR_SHAPE;
+    nm = te->dims[1];
+    if (getenv("IN2_Q4_DBG")) fprintf(stderr, "q4probe: vocab=%lld head_dim=%d n_head=%d nkv=%d layers=%d\n",
+                                       (long long)nm, cfg->head_dim, cfg->n_head, cfg->n_kv_head, cfg->n_layer);
+    if (nm <= 0 || nm > 0x7fffffff) return WUBU_INKLING2_ERR_SHAPE;
+    cfg->vocab_size = cfg->vocab_size_unpadded = (int)nm;
+
+    /* No loop structure: the 41 blocks are 41 distinct stored blocks. */
+    cfg->n_loops = 1;
+    cfg->loop_core_start = 0;
+    cfg->loop_core_end = cfg->n_layer;
+    cfg->loop_gate_rank = 0;
+
+    /* Inert placeholders for the Inkling-only knobs (see the comment above). */
+    cfg->log_scale_alpha = 1.0f;
+    cfg->log_scale_floor = 0;
+    cfg->qk_clip = 0.0f;
+    cfg->rel_clip = 0.0f;
+    cfg->rel_extent = 0;
+    cfg->rel_length = 0;
+    cfg->swa_window = 0;
+    cfg->conv_lcache = 0;
+    cfg->attn_res_block = 1;
+    cfg->expert_weights_scale = 1.0f;
+    cfg->situ_beta = 0.0f;
+    cfg->situ_linear_beta = 0.0f;
+    cfg->logit_softcap = 0.0f;
+
+    if (cfg->n_layer <= 0 || cfg->d_model <= 0 || cfg->head_dim <= 0) return WUBU_INKLING2_ERR_SHAPE;
+    if (cfg->n_head <= 0 || cfg->n_kv_head <= 0) return WUBU_INKLING2_ERR_SHAPE;
+    cfg->n_layer_phys = cfg->n_layer;   /* one stored block per logical layer */
+    return WUBU_INKLING2_OK;
+}
+
 int wubu_inkling2_probe(gguf_ctx *ctx, wubu_inkling2_cfg_t *cfg)
 {
     if (!ctx || !cfg) return WUBU_INKLING2_ERR_ARCH;
@@ -58,6 +134,8 @@ int wubu_inkling2_probe(gguf_ctx *ctx, wubu_inkling2_cfg_t *cfg)
 
     char arch[64] = {0};
     if (gguf_kv_get_str(ctx, "general.architecture", arch, sizeof(arch)) == 0) return WUBU_INKLING2_ERR_ARCH;
+    if (getenv("IN2_Q4_DBG")) fprintf(stderr, "probe: arch='%s'\n", arch);
+    if (strcmp(arch, "qwen4exp") == 0) return probe_qwen4exp(ctx, cfg);
     /* Both published spellings of this architecture; the rest of the probe reads either namespace. */
     if (strcmp(arch, "inkling2") != 0 && strcmp(arch, "inkling2_loop") != 0) return WUBU_INKLING2_ERR_ARCH;
 
