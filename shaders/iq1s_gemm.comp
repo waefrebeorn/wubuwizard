@@ -211,11 +211,16 @@ float grp(uint wb, uint g, uint ib) {
     return (float(r0.x) + delta * float(r0.y) + float(r1.x) + delta * float(r1.y)) * dl * as_[g + ib];
 }
 
-float one_block(uint wb, uint b) {
-    const uint g = b * 8u;
+float one_block_g(uint wb, uint b, uint gb) {
+    const uint g = gb + b * 8u;
     return grp(wb, g, 0u) + grp(wb, g, 1u) + grp(wb, g, 2u) + grp(wb, g, 3u)
          + grp(wb, g, 4u) + grp(wb, g, 5u) + grp(wb, g, 6u) + grp(wb, g, 7u);
 }
+
+/* Same forwarder BODY (xxS) already carries: the position refactor renamed the helper and left the retail
+ * single-row main calling the old name, so regenerating this format failed to compile. gb=0 reproduces the
+ * pre-refactor expression exactly -- an offset multiplied by zero, not a branch. */
+float one_block(uint wb, uint b) { return one_block_g(wb, b, 0u); }
 
 shared float part[SPLIT * ROWS_PER_WG];
 

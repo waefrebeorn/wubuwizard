@@ -511,6 +511,11 @@ float one_block_g(uint wb, uint b, uint gb) {
          + grp(wb, g, 4u) + grp(wb, g, 5u) + grp(wb, g, 6u) + grp(wb, g, 7u);
 }
 
+/* Same forwarder BODY (xxS) already carries: the position refactor renamed the helper and left the retail
+ * single-row main calling the old name, so regenerating this format failed to compile. gb=0 reproduces the
+ * pre-refactor expression exactly -- an offset multiplied by zero, not a branch. */
+float one_block(uint wb, uint b) { return one_block_g(wb, b, 0u); }
+
 shared float part[SPLIT * ROWS_PER_WG];
 
 void main() {

@@ -13298,3 +13298,32 @@ The generation is not the obstacle; the template mismatch and the unfinished ren
 order is: fix the retail mains to call `one_block_g(..., 0u)` and prove regeneration reproduces the committed shaders, THEN write
 an IQ1_S position main and gate it the way `q2_0_gemm_m` was gated -- including the size sweep that caught that kernel's silent
 no-op, because `_np` only ever emitted four rows and nothing above four has been measured.
+
+## The generator is repaired: IQ1_S regenerates and compiles, and the regenerated kernels are behaviour-identical
+
+`POS_MAIN` was not the only thing in the way. The position refactor renamed `one_block(wb, b)` to `one_block_g(wb, b, gb)` and updated
+the group mains, but the retail single-row main inside `IQ1S_BODY` still called the old name -- so `--type iq1s` emitted a file that
+failed with `'one_block' : no matching overloaded function found`. The xxS body had already solved this with a one-line forwarder;
+IQ1S simply never got one. Added the same forwarder, in the same form:
+
+```
+float one_block(uint wb, uint b) { return one_block_g(wb, b, 0u); }
+```
+
+`gb = 0` makes the regenerated expression reduce to the pre-refactor one exactly -- an offset multiplied by zero, not a branch -- which
+is why the verification below can be an equality rather than a tolerance.
+
+Both emissions now compile clean (`glslangValidator -V --target-env vulkan1.3`, 0 errors each), and with the regenerated SPIR-V in place:
+
+```
+IDS: 1000 1001 1002 1003 1004 1005 1006 1007 34921 198 220 150644 220 16 13 220   <- unchanged
+330-token prefill: 23.6 s                                                            <- in the observed 22.5-23.9 band
+```
+
+So the generator and the committed shaders are in sync again, and the position plumbing (`expo` top-8 bits, `gb`) is live in the
+group kernel without changing a single output token. The committed `shaders/*.comp` were ahead of the generator before this; they are
+now explained rather than stale.
+
+What this unblocks: an IQ1_S position main. `POS_MAIN` remains unusable for it -- `uvec2 aux` and `ssigns` are xxS concepts -- so the
+next kernel is a grid/delta-shaped four-accumulator main over this format's `grp()`/`one_block_g()`, and the gate must sweep position
+counts the way `q2_0_gemm_m`'s did, because `_np` has only ever been emitted for four rows.
