@@ -148,6 +148,8 @@ double in2_ty_macs[256];
  * to every token, so a kernel that decodes one block and multiplies four rows looks identical to four separate reads. This
  * counter is charged per CALL at the row rate times the number of times the weights are actually touched. */
 double in2_ph_bytes[256];
+int in2_matvec_quant_nt(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
+                        const float *X, int nt, int n_out, int n_in, float *Y);
 double in2_lay_sec, in2_moe_sec;
 long in2_lay_n;
 double in2_unacc_sec;   /* visit wall not attributed to any of the eight phase slots */   /* how many times the layer macro actually ran -- counted, so a doubled timer shows up as a count */
@@ -3322,7 +3324,15 @@ if (t && t->info && t->info->ggml_type == 19 && n_out > 0 && n_in > 0
         if (rowp) {
             {
                 {
-                    if (fast_ty == 42)     dot_row_q2_0(rowp, x, n_in, &y[o]);
+                    if (fast_ty == 42) {
+            /* IN2_DN_NT: route the down row through the batched entry (measured ~53 G MAC/s at nb=8) instead of
+             * dot_row_q2_0 (12.6 G MAC/s). The open question this answers is whether that advantage survives at nt=1,
+             * which is the shape the default lane presents, so it is gated and checked for identical ids first. */
+            if (getenv("IN2_DN_NT") &&
+                in2_matvec_quant_nt(ctx, t, elem_off + (int64_t) o * (int64_t) n_in, x, 1, 1, n_in, &y[o]) == WUBU_INKLING2_OK) {
+                /* taken */
+            } else dot_row_q2_0(rowp, x, n_in, &y[o]);
+        }
                     /* 32-wide is the default: bit-identical (bench: worst |d| = 0.000e+00 over 16 rows) and 1.59x
                      * on the kernel standalone, 446 -> 280 ns/row at 2304 elements. End-to-end it is inside this
                      * box's spread (ty17 0.550 -> 0.507 s, a ~17 % share), and the engine sees ~2.66 G weights/s

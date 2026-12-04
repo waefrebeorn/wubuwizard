@@ -13666,3 +13666,38 @@ default lane's per-token down presents) is **unverified**.
 So the next experiment is small and gated: an `IN2_DN_NT` switch that sends the default lane's down rows through `in2_matvec_quant_nt` at
 nb=1, checked for identical 16-token ids first and only then timed at 330 tokens. If nb=1 loses the advantage, the answer is not a kernel
 rewrite but a change in what the lane asks for -- positions batched -- which is where the 52-66 G was measured.
+
+## Two results that redirect the work: IN2_DN_NT is a measured no-op, and 85.77% of the run is one Q6K kernel
+
+**1. The down routing does not pay at nt=1.** The batched entry was measured at ~53 G MAC/s at nb=8 against `dot_row_q2_0`'s 12.6 G, so
+routing looked like a 4x. Wired behind `IN2_DN_NT` (identical ids at 16 tokens first, then interleaved A/B at 330):
+
+```
+r1  base 23.6 s   IN2_DN_NT 22.9 s
+r2  base 23.2 s   IN2_DN_NT 23.9 s
+```
+
+No effect, both rounds. The nt route's advantage lives in the batched positions it was measured with; called once per token it is the same
+work by a different door. The switch stays, off by default, and the number that justifies it is not available at nb=1 -- exactly the caveat
+recorded before the test.
+
+**2. `perf` at the real configuration names the wall, and it is not the experts.** Same run, 330 tokens:
+
+```
+85.77%  in2_dot_q6k_f32
+ 4.82%  [k] (kernel)
+ 3.38%  _IO_fread
+ 2.27%  _IO_file_xsgetn
+ 1.46%  __memmove_avx_unaligned_erms
+ 0.40%  in2_gemv_rows._omp_fn.0
+```
+
+**One Q6K dot kernel is 86% of the prefill.** Not gate_up (12% at 150 tokens, and the union path covers it), not the down (which the
+`IN2_SKIP_DN` ablation showed is not the wall), and not the expert gather. Every hour this session spent on expert batching -- the grouped
+lane, the position kernels, the residency budget -- was spent on at most a sixth of the run.
+
+There is also 5.6% in `fread`/`_IO_file_xsgetn`, which at 330 tokens means weights are being re-read through stdio rather than mapped.
+
+The next step is therefore unambiguous and cheap to start: price `in2_dot_q6k_f32` the way `dot_row_q2_0` was priced (`tools/q20_dot_bench.c`
+is the template), then compare it with the q8-activation Q6K dot the reference engines use, which is a well-trodden AVX2 shape. That single
+kernel is worth more than everything else in this ledger combined.
