@@ -14158,3 +14158,35 @@ Two things carry forward. First, the honest step for a candidate like this is on
 the env sweep cannot blind the ordering. Second, `clone3`'s 13% is most likely the one-time creation of 24 workers plus thread-pool growth, which a
 prefill with hundreds of small regions pays once and cannot amortise at all -- so the profile entry was real but not actionable, and the correct read of
 it is "threads exist", not "threads are being created repeatedly".
+
+## Decode is latency-bound on a serial chain, not bandwidth-bound: 74K-sample profile plus a thread sweep
+
+Decode (`./inkling_gen 32 1000`) at 9.82 tok/s, recorded at `-e cpu_core/cycles/`:
+
+```
+Samples: 74K
+16.07% wubu_iq_rows            (IQ types)
+11.29% dot_row_q2_0
+ 9.39% in2_dot_iq4_xs_f32
+ 9.11% dot_row_nvfp4_fast
+ 5.14% [unknown] kernel  1.37% kernel     (driver-side; the lane's dispatches)
+ 4.04% __memmove_avx_unaligned_erms
+```
+
+Four quant matvec kernels carry ~46% between them; there is no single hot spot, which is what a weight-streaming decode should look like. The
+interesting number is the rate: 918 MB of weights per token at 10 tok/s is **9.2 GB/s**, far below what DDR5 delivers, and a thread sweep shows why
+that is not the limit either:
+
+```
+OMP_NUM_THREADS=8    9.85 tok/s
+OMP_NUM_THREADS=24  10.04 tok/s
+```
+
+If decode were bandwidth-bound, more threads would raise it. It does not, so the token time is dominated by **serial latency**: each token walks the
+24 layers in order, and within each layer the expert gather, the attention projections and the dispatch of every small kernel must complete before the
+next can start. Nothing overlaps that chain, and its per-token cost (~100 ms) is roughly twice the prefill per-token cost (54 ms) precisely because
+prefill amortises each weight read across hundreds of positions while decode pays every latency once per token.
+
+That points at the only structural lever left for the long-term target: **overlap across layers** -- prefetch layer L+1's expert weights while layer L
+computes, or issue independent projections on separate lanes -- rather than any further per-kernel tuning, which this session has now exhausted from
+several directions (instructions per element, IPC, working-set size, thread count, cache residency, and numerical variants all measured flat or worse).
