@@ -14641,3 +14641,25 @@ pair, so one expert's 3.4 MB slab is walked once per token that selects it, at r
 equality this session established. The one semantic risk is summation order across a token's 8 experts changing from rank-major to
 expert-major; that is an association change of the same size as the double/float dot difference, which held ids for 128 tokens, so the gate is
 adequate -- and it is the first change in four attempts that targets traffic instead of arithmetic or scheduling.
+
+### MEASURED: MoE is 68% of prefill and it re-streams the Q8_0 weights once per token -- 303 GB per run
+
+The engine's own phase counters answer the traffic question without any estimate:
+
+```
+PHASE     moe=16.417  nt_impl=5.525  quant_wrap=0.009        (sum 24.090 s)
+PHASE8    mix=0.176 q=2.078 kv=1.121 relsink=0.353 attn=2.553 gate_wo=2.281 resconv=0.170 mlp_moe=13.684
+PHASE_BYTES   ty8=303076MB   TOTAL=303.1 GB over the run
+PHASE_RATE    ty8=91.3G/s
+```
+
+**A 330-token prefill reads 303 GB, not 26 GB.** 303 GB / 330 tokens = **918 MB of Q8_0 weights re-read for every single token**. At 91.3 GB/s aggregate that streaming alone is ~3.3 s, so raw bandwidth is not the wall -- but every one of those bytes is also **dequantised again for every token**, and that redundant dequantisation is what the 16.4 s of MoE actually is.
+
+This makes the fix precise rather than speculative: the weight row is the thing to process once, and the token is the dimension to amortise it over. The tree already contains both halves of that structure --
+
+- `in2_gemv_rows` has the exact loop order needed (`nt > 1`: rows outside, tokens inside, with a comment recording that the old token-outside order re-streamed the whole tensor per token),
+- the Vulkan lane already has a union launch that dispatches one entry per `(position, expert)` for a batched step.
+
+What is missing is the grouping: the MoE path calls the per-expert work with **one token's activation** (because each token routes to different experts), so the `nt > 1` amortisation never engages on the MoE tensors. Grouping tokens by expert -- a counting sort over the router's selections, expert-major -- lets each expert's rows be loaded and dequantised once and dotted against every token in its group, turning 918 MB/token into ~(model Q8_0 bytes)/(group size) per token.
+
+The arithmetic is unchanged; only the loop it is evaluated in. The single semantic risk is the order in which a token's 8 expert contributions are summed (rank-major -> expert-major), which the 128-token id equality gate measures directly.
