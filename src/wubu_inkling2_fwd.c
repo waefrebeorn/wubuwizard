@@ -6204,11 +6204,16 @@ extern const void *wubu_vecdot_iq2_xs_signs(void);
 
 static void *in2_cuda_mod(void)
 {
+    /* VULKAN IS THE BACKEND. Every CUDA entry point in this file -- the expert group, the multi-expert down, the lane
+     * submit/upload, the f32 gemm, the resident GEMMs -- is resolved through this one handle, and the direct externs are
+     * weak so they are NULL until it is loaded. Making the handle opt-in therefore removes CUDA from the path in exactly
+     * one place, with the CPU as the only fallback: a fallback that is deterministic and is the oracle the tokens follow,
+     * unlike the dlopen'd module, which silently answered for ty=40 layers and poisoned the run from layer 5.
+     * Only an explicit IN2_CUDA_DLL names a library, so CUDA is reachable only when someone asks for it by name. */
     if (g_wubu_cuda_mod) return g_wubu_cuda_mod;
     const char *nm = getenv("IN2_CUDA_DLL");
-    g_wubu_cuda_mod = dlopen((nm && nm[0]) ? nm : "lib/libwubu_cuda.so", RTLD_NOW);
-    if (!g_wubu_cuda_mod) g_wubu_cuda_mod = dlopen("libwubu_cuda.so", RTLD_NOW);
-    if (!g_wubu_cuda_mod) g_wubu_cuda_mod = dlopen("libwubu_cuda.so.1", RTLD_NOW);
+    if (!nm || !nm[0]) return NULL;
+    g_wubu_cuda_mod = dlopen(nm, RTLD_NOW);
     return g_wubu_cuda_mod;
 }
 

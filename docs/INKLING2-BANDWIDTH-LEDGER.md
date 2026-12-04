@@ -9241,3 +9241,29 @@ The divergence is float association compounding (~1e-6 per layer over 24 layers)
 with the host down still running: a dispatch only pays when it shares a submission, which is the chain's job.
 
 Both fixes are in the opt-in path only. Default verified untouched: IDS identical, moe 5.48 s / 64 tokens.
+
+## Aligned to Vulkan: CUDA was silently answering, and it was the one deviating from the oracle
+
+Every CUDA entry point in the engine -- the expert group, the multi-expert down, the lane submit/upload, the f32 gemm,
+the resident GEMMs -- is resolved through one `dlopen` handle (`in2_cuda_mod`), and the direct externs are weak and
+therefore NULL until it loads. Making that handle **opt-in** (`IN2_CUDA_DLL` only) removes CUDA from the path in one
+place, with the CPU as the only fallback.
+
+It was not idle. Three runs, same prompt, 64/128 tokens:
+
+| path | token stream | moe |
+|---|---|---|
+| CUDA-assisted (previous default) | `100 200 300 68014 68025 220 16 13 **155893** 68014 371 ...` | 7.96 s / 128 |
+| Vulkan + CPU (after the cut) | `100 200 300 68014 68025 220 16 13 **220** 6085 140133 2369 ...` | 9.13 s / 128 |
+| CPU only (`IN2_VK_EXPS=0`) | `100 200 300 68014 68025 220 16 13 **220** 6085 140133 2369 ...` | 6.14 s / 64 |
+
+**The Vulkan path and the CPU oracle agree token for token; the CUDA stream is the one that diverged.** So the alignment
+is not a fidelity trade -- the engine was running on a silent second backend whose answers did not match the f32 owners,
+and aligning to Vulkan restores the oracle's tokens. My earlier "reference IDS" were CUDA's, which is why every parity
+comparison in this ledger was against the wrong sequence.
+
+Cost, measured: the CUDA path was ~9 ms/token faster because it was doing the layer projections (`nt_impl` 2.56 -> 4.28 s
+per 128 tokens when it goes away). That is the work Vulkan now has to take back, and `matvec_impl = 0.000` says the
+Vulkan matvec entry point is not being used for projections at all -- the projections are CPU-resident.
+
+Vulkan is faster than CPU-only when it does answer: 71.3 ms/token against 95.8.
