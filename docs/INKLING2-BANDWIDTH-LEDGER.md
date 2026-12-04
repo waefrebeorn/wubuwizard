@@ -12382,3 +12382,30 @@ Three lessons, all of them earnable only by measurement:
    sessions.
 3. **A number that is stable across every variation is a symptom.** Tile size, component type and chain count all "measured"
    120 G MAC/s because a 300 ms constant swamped them.
+
+## Honest sizing of the GPU path: gate_up is 36% of prefill, so 20x on it is 14.2 -> ~21 tok/s, not 300
+
+With the kernel numbers finally honest (880-960 G MAC/s end-to-end, 20x the CPU's 45 G MAC/s), the question is how much of the
+23.8 s prefill a 20x GPU kernel can actually remove. Two measurements answer it:
+
+- **24 layers** (max `il` seen in `IN2_CALLT` is 23).
+- **layer 0's gate_up costs 0.358 s** for this prompt's 2640 (token, expert) pairs (`IN2_GROUP_BENCH`).
+
+```
+gate_up, all layers : 0.358 s x 24 = 8.6 s of 23.8 s prefill = 36%
+at 20x on gate_up   : 8.6 s -> 0.43 s  => prefill ~15.6 s = ~21 tok/s
+```
+
+So even a perfect 20x GPU gate_up moves the engine from **14.2 to ~21 tok/s**. The down projection is the same order as gate_up, so
+moving both might reach ~30 tok/s. The remaining ~40% of prefill (attention and the dense projections) is not addressed by any of
+this.
+
+What that means for the 70x target: it is **not** reachable by accelerating the MoE matvecs alone. Reaching ~1000 tok/s requires
+every phase on the card -- attention, dense, and MoE -- and the readback/latency discipline established here (HOST_CACHED,
+device-side accumulators, no per-token round trip) has to hold across all of them. The lane already proves the pattern works
+(`HOST_CACHED` was already in `wubu_vk_lane.c` with the same 0.3 GB/s finding documented at `:367`), so the remaining work is
+coverage, not discovery.
+
+Recording this because it is the number that decides whether the next unit of work is a rewrite of the forward pass or another
+kernel: at 36% coverage with 20x on the covered part, the engine gains 1.5x. Both are needed before the target is in sight, and
+claiming otherwise would be the kind of arithmetic this ledger has had to retract twice already.
