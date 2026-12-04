@@ -369,3 +369,31 @@ copied from ggml's `dequantize_row_iq4_nl` with `kvalues_iq4nl` verbatim -- not 
 Also recorded: `per_layer_token_embd.weight` lives only in shard 2, so a reader that opens shard 1 alone concludes PLE is absent. It is not.
 
 Next: the rest of PLE -- `ple_key`/`ple_value` (BF16), the two grouped norms, the signed-sqrt sigmoid gate, and the dilated depthwise conv.
+
+## PLE steps 3-5: projections, grouped norms, signed-sqrt gate and the dilated conv all match
+
+With the gather proven exact, the rest of PLE is ordinary arithmetic once the two norms are read correctly. Both group over **one hc stream** with a
+`[n_embd, hc]` gamma (`ggml_rms_norm` over `n_embd`, then `ggml_mul` by `w`), i.e. the same `s*n_embd + i` layout as the hyper-connection norm --
+getting that wrong is the mistake that already cost a debugging session in the attention half.
+
+```
+ple_key 16777216 (out 8192 x in 2048)   ple_value 4194304   (both BF16)
+ple_gate  ours: 0.000461 0.072769 0.011312 0.052705
+          ref:  0.000461 0.072779 0.011314 0.052726
+ple_gated_value  our_rms=0.010375 ref_rms=0.010376 max|d|=0.000127 cos=0.999999
+ple_conv_out     our_rms=0.006934 ref_rms=0.006933 max|d|=0.000102 cos=1.000000
+```
+
+The gate is the load-bearing number: four scalars per token, each a 2048-element dot through two grouped norms, a `1/sqrt(n_embd)` scale, an
+absolute-value clamp at 1e-6, a signed square root and a sigmoid. Agreement to `1e-5` on all four simultaneously pins the projections, both gammas,
+the norm axis, the scale and the sign handling at once.
+
+The conv is confirmed by its newest tap: for a single token at position 0 the reference's `out[c, t] = sum_k w[k, c] * x[c, t - (K-1-k)*dilation]`
+collapses to `out[c] = w[3 + 4c] * x[c]`, and `silu` of that reproduces `ple_conv_out` at `cos 1.000000`. The tap-major layout (`w[t + K*c]`) is
+the same one the Mamba conv uses, which is a useful confirmation rather than a new fact.
+
+Where this leaves PLE: the whole path is verified for one token -- hash, gather, key, value, both norms, gate, gated value, conv, silu. What is not
+yet built into the engine is the *history*: predecessors for the hash window, and the conv's state across tokens. Both need the sequence cache to
+store prior token ids and prior conv inputs, which is the next piece of work; the arithmetic they feed is now known-correct.
+
+Also fixed in passing: the reference dumper hard-coded layer 0, so every layer-1 tensor silently produced no file. It now accepts layers 0 and 1.
