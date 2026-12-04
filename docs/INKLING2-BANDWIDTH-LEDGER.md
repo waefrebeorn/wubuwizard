@@ -13998,3 +13998,31 @@ same conclusion -- that work should be on the card, where the type-14 slot alrea
 
 Next step, precise: trace the call sites feeding `in2_cpu_rows_ty[14]` (the `in2_gemv_rows(..., in2_dot_q6k_f32, 14)` path at `:4231` and the
 per-row loop at `:4189`) and route those tensors through `wubu_vk_matvec`, which Q5_K's 100% coverage proves works for this shape at this size.
+
+## RETRACTION: the Q6_K split is a deliberate choice, not a routing defect -- the nt lane costs 28.3 s against 23.4
+
+Last entry concluded "routing defect, not capability gap" from Q5_K's 100% coverage. Testing the switch that would route more of Q6_K through the
+lane:
+
+```
+IN2_GPU_NT=1, 330 tokens:   TIMING 28.3 s      (default split: 23.4-23.9 s)
+```
+
+**Slower by ~5 s.** So the 20.5% Q6_K coverage is not an oversight: the nt-aware lane path exists behind `IN2_GPU_NT`, it is off by default, and
+turning it on loses. That agrees with the existing in-tree note that *"the head is ONE 201024-row dispatch where the card wins 3.9x, the layer
+projections are 203 small dispatches where it loses"* -- per-dispatch economics, not a coverage accident. The claim that Q6_K's CPU share is a
+call-site defect is retracted.
+
+What is left standing is the anomaly, now the sharpest open question in the ledger:
+
+- Q6_K CPU row-positions at 330 tokens: **28.05 M**, i.e. ~64.6 G element-dots.
+- The same kernel isolated: **8.5-10 G elem/s single-thread** -> ~0.8 s at 8 threads.
+- Observed: Q6_K is ~86% of a 23 s run.
+
+A ~25x discrepancy that neither the instruction count (2.24/element, IPC 2.9) nor the memory counters (4% LLC misses, flat across working sets to
+756 MB) explains. The two candidate explanations are per-call overhead across tens of millions of calls -- each carrying a function pointer, a
+bounds check and a fresh activation pointer -- and a stride/access-pattern effect the probe's sequential rows do not reproduce. Distinguishing them
+needs one measurement, not a redesign: time `in2_gemv_rows` for a Q6_K tensor with real strides and count the calls, comparing ns per call against
+ns per call in the probe (~270 ns for 2,304 elements at 8.5 G elem/s).
+
+Everything else in this ledger says the same thing from a different direction: the cost is in how the work is *called*, not in what the kernel does.
