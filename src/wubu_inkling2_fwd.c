@@ -6343,13 +6343,13 @@ in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\
             int _gu_gpu = 0;
             if (gu_np && gubase_g && nb >= 2) {
                 const int n_og = 2 * DFF;
-                float *X4 = (float *) malloc(sizeof(float) * (size_t) 4 * (size_t) d);
-                float *Y4 = (float *) malloc(sizeof(float) * (size_t) 4 * (size_t) n_og);
+                float *X4 = (float *) malloc(sizeof(float) * (size_t) 32 * (size_t) d);
+                float *Y4 = (float *) malloc(sizeof(float) * (size_t) 32 * (size_t) n_og);
                 if (X4 && Y4) {
                     _gu_gpu = 1;
-                    for (int i0 = 0; i0 < nb && _gu_gpu; i0 += 4) {
-                        const int m = (nb - i0) < 4 ? (nb - i0) : 4;
-                        for (int i = 0; i < 4; ++i) {
+                    for (int i0 = 0; i0 < nb && _gu_gpu; i0 += 32) {
+                        const int m = (nb - i0) < 32 ? (nb - i0) : 32;
+                        for (int i = 0; i < m; ++i) {
                             const int src = i0 + (i < m ? i : m - 1);   /* the kernel always writes four rows */
                             memcpy(X4 + (size_t) i * d, Xe + (size_t) src * d, sizeof(float) * (size_t) d);
                         }
@@ -6359,7 +6359,7 @@ in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\
                         #pragma omp critical(in2_gu_np)
                         {
                             _gu_gpu = (wubu_vk_iq_group_np(gurid_g, gubase_g, gty_g, gur_g, d, &e1, 1, n_og,
-                                                           X4, 4, Y4) > 0);
+                                                           X4, m, Y4) > 0);
                         }
                         if (_gu_gpu)
                             for (int i = 0; i < m; ++i)

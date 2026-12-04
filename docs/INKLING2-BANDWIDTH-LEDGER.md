@@ -13445,3 +13445,32 @@ token, and gate_up is 2x the weights of down per pair (2*DFF rows against DFF). 
 would put total traffic near 4 G; to 1 read/32 tokens, near 1.5 G. The 4-row attempt already failed for a different reason (15,360
 submissions), so the shape that matters is the one the down kernel proved: **one submission per layer with a position chunk**, not one
 submission per expert-chunk.
+
+## The position-chunk kernel works in situ (tokens identical) and then exhausts 8 GB: gate_up residency is 2x down's
+
+The kernel now walks positions in chunks of four **inside** the launch (`for p0 = 0; p0 < n_pos; p0 += 4`), writing
+`y[p0*ystride + ordinal]` with per-chunk bounds checks, and `grp4`/`block_acc` take the chunk base so activation reads are
+`(p0+k)*astride` and scales `(p0+k)*asstride`. The lane entry accepts any `n_pos` in 1..32 (it was `n_pos != 4 -> decline`) and stages
+`n_pos` activations. Compiles clean, 23,137 bytes, 0 errors.
+
+In situ it is **numerically right**: 16 generated tokens with `IN2_GU_NP` are identical to the CPU-gate_up baseline, now with one
+submission per expert per 32 tokens instead of one per four (which was the 307 s failure).
+
+At 330 tokens it dies differently, and the message is unambiguous:
+
+```
+wubu_vk_lane: vkAllocateMemory failed (-1)      x3
+```
+
+Out of device memory. The lane keeps a whole tensor resident per layer -- the down lane's own comment records "128 slabs, 95 MB" per
+layer -- and gate_up is **twice** that per layer (2*DFF rows against DFF), so having both resident is roughly 190 MB + 95 MB per layer
+across 24 layers, which does not fit in 8151 MiB alongside the KV cache. The down graft fit because it was one projection; the second
+projection is what broke the budget, not the kernel.
+
+That makes residency policy, not arithmetic, the next question, and it is measurable without new kernels: per layer, does the visit
+want gate_up resident and down streamed, the reverse, or both streamed with a small LRU? The ledger already has the down side of that
+comparison (12.3 G weight-elements touched with the card down against 336.3 G with the CPU down), so the analogous gate_up number is the
+one to collect next -- after making the two projections share a budget instead of each assuming it owns the device.
+
+`IN2_GU_NP` remains opt-in and off. Default path untouched: 22.5 s / 330 tokens, 8.67 tok/s decode; `IN2_MOE_BATCH+IN2_DN_GROUP`
+still 27.5-28.2 s with 12.3 G touched.

@@ -620,7 +620,7 @@ float grp_at(uint qword, uint qhv, float delta, uint ab) {
 }
 
 /* One 32-group of this block, against all four positions at once. */
-vec4 grp4(uint wb, uint b, uint ib) {
+vec4 grp4(uint wb, uint b, uint ib, uint p0) {
     const uint base = wb * 3u;
     const uvec4 w = p4[base + (ib >> 2u)];
     const uint sel = ib & 3u;
@@ -634,16 +634,19 @@ vec4 grp4(uint wb, uint b, uint ib) {
     const uint g = b * 8u + ib;
     const uint ab = g * 8u;
     const uint st = pc4.astride, ss = pc4.asstride;
-    const vec4 v = vec4(grp_at(qword, qhv, delta, ab),
-                        grp_at(qword, qhv, delta, ab + st),
-                        grp_at(qword, qhv, delta, ab + 2u * st),
-                        grp_at(qword, qhv, delta, ab + 3u * st));
-    return v * dl * vec4(as_[g], as_[ss + g], as_[2u * ss + g], as_[3u * ss + g]);
+    /* p0 is the chunk base: positions p0..p0+3 read activations at (p0+k)*astride and scales at (p0+k)*asstride, which is
+     * what makes one launch able to cover an arbitrary n_pos instead of exactly four. */
+    const uint a0 = ab + p0 * st, s0 = g + p0 * ss;
+    const vec4 v = vec4(grp_at(qword, qhv, delta, a0),
+                        grp_at(qword, qhv, delta, a0 + st),
+                        grp_at(qword, qhv, delta, a0 + 2u * st),
+                        grp_at(qword, qhv, delta, a0 + 3u * st));
+    return v * dl * vec4(as_[s0], as_[ss + s0], as_[2u * ss + s0], as_[3u * ss + s0]);
 }
 
-void block_acc(uint wb, uint b, inout vec4 acc) {
-    acc += grp4(wb, b, 0u); acc += grp4(wb, b, 1u); acc += grp4(wb, b, 2u); acc += grp4(wb, b, 3u);
-    acc += grp4(wb, b, 4u); acc += grp4(wb, b, 5u); acc += grp4(wb, b, 6u); acc += grp4(wb, b, 7u);
+void block_acc(uint wb, uint b, uint p0, inout vec4 acc) {
+    acc += grp4(wb, b, 0u, p0); acc += grp4(wb, b, 1u, p0); acc += grp4(wb, b, 2u, p0); acc += grp4(wb, b, 3u, p0);
+    acc += grp4(wb, b, 4u, p0); acc += grp4(wb, b, 5u, p0); acc += grp4(wb, b, 6u, p0); acc += grp4(wb, b, 7u, p0);
 }
 
 void main() {
@@ -661,19 +664,25 @@ void main() {
     const uint q = nblk / uint(SPLIT);
     const uint b0 = lane * q;
     const uint b1 = (lane == uint(SPLIT) - 1u) ? nblk : (lane + 1u) * q;
-    vec4 acc = vec4(0.0);
-    for (uint b = b0; b < b1; ++b) block_acc(sbase + b, b, acc);
-    part0[tid] = acc.x; part1[tid] = acc.y; part2[tid] = acc.z; part3[tid] = acc.w;
-    barrier();
-    if (lane == 0u) {
-        vec4 t = vec4(0.0);
-        for (uint i = 0u; i < uint(SPLIT); ++i) {
-            t.x += part0[tid + i]; t.y += part1[tid + i]; t.z += part2[tid + i]; t.w += part3[tid + i];
+    /* Positions are walked in chunks of four INSIDE the launch, the same shape q2_0_gemm_m uses for its down slab. One
+     * submission therefore covers any n_pos, which is the whole point: the per-expert-chunk dispatch measured 307 s because
+     * it paid a full submit+fence round trip every four tokens. */
+    for (uint p0 = 0u; p0 < pc4.n_pos; p0 += 4u) {
+        vec4 acc = vec4(0.0);
+        for (uint b = b0; b < b1; ++b) block_acc(sbase + b, b, p0, acc);
+        part0[tid] = acc.x; part1[tid] = acc.y; part2[tid] = acc.z; part3[tid] = acc.w;
+        barrier();
+        if (lane == 0u) {
+            vec4 t = vec4(0.0);
+            for (uint i = 0u; i < uint(SPLIT); ++i) {
+                t.x += part0[tid + i]; t.y += part1[tid + i]; t.z += part2[tid + i]; t.w += part3[tid + i];
+            }
+            y[p0 * pc4.ystride + ordinal] = t.x;
+            if (p0 + 1u < pc4.n_pos) y[(p0 + 1u) * pc4.ystride + ordinal] = t.y;
+            if (p0 + 2u < pc4.n_pos) y[(p0 + 2u) * pc4.ystride + ordinal] = t.z;
+            if (p0 + 3u < pc4.n_pos) y[(p0 + 3u) * pc4.ystride + ordinal] = t.w;
         }
-        y[ordinal] = t.x;
-        if (pc4.n_pos > 1u) y[pc4.ystride + ordinal] = t.y;
-        if (pc4.n_pos > 2u) y[2u * pc4.ystride + ordinal] = t.z;
-        if (pc4.n_pos > 3u) y[3u * pc4.ystride + ordinal] = t.w;
+        barrier();
     }
 }
 """

@@ -1021,7 +1021,10 @@ int wubu_vk_iq_group_np(int64_t id, const void *rows, int ty, int n_rows_total, 
     /* IN2_GU_NP reaches this entry directly from the grouped gate_up; requiring IN2_VK_EXPS here coupled the kernel to
      * an unrelated experiment that also enables the union path, and the mixture produced garbage tokens at 32. */
     if (!wubu_vk_ready() || (!getenv("IN2_VK_EXPS") && !getenv("IN2_GU_NP"))) return 0;
-    if (n_pos != 4) return 0;                       /* the shader is generated for exactly four rows */
+    /* The kernel walks positions in chunks of four INSIDE the launch, so any n_pos is one submission. Four was the only
+     * value when the shader was a single unrolled vec4; the chunk loop is what makes a whole expert group fit in one. */
+    if (n_pos < 1 || n_pos > 32) return 0;
+    if ((size_t) n_pos * (size_t) (n_in / 4) > 65536u) return 0;
     const int slot = iq_slot(ty);
     if (slot < 0 || n_exps <= 0 || n_exps > VK_LANE_MAX_EXPS) return 0;
     if (n_in <= 0 || n_in > VK_LANE_MAX_IN / 4 || (n_in % 256)) return 0;
@@ -1038,18 +1041,18 @@ int wubu_vk_iq_group_np(int64_t id, const void *rows, int ty, int n_rows_total, 
     else { L.hits++; if (e->ty != ty || e->n_in != n_in || e->n_rows != n_rows_total) return 0; }
     const int ngroups = n_in / 32;      /* 32-element groups: one activation scale each */
     const int nblocks = n_in / 256;     /* 256-weight blocks: one f16 d each, what the kernel walks */
-    for (int p = 0; p < 4; ++p) quant_act_at(X + (size_t) p * (size_t) n_in, ngroups, p * ngroups * 8, p * ngroups);
+    for (int p = 0; p < n_pos; ++p) quant_act_at(X + (size_t) p * (size_t) n_in, ngroups, p * ngroups * 8, p * ngroups);
     for (int k = 0; k < n_exps; ++k) L.expo_map[k] = (uint32_t) ((size_t) idx[k] * (size_t) n_out);
     struct { uint32_t n_out, nblk, n_exps, n_pos, astride, asstride, ystride; } pc = {
-        (uint32_t) n_out, (uint32_t) nblocks, (uint32_t) n_exps, 4u,
+        (uint32_t) n_out, (uint32_t) nblocks, (uint32_t) n_exps, (uint32_t) n_pos,
         (uint32_t) (ngroups * 8), (uint32_t) ngroups, (uint32_t) (n_exps * n_out) };
     const uint32_t per = (uint32_t) ((n_out + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG);
     const uint32_t groups = (uint32_t) n_exps * per;
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     vkBeginCommandBuffer(L.cb, &bi);
     {
-        const VkDeviceSize ab = (VkDeviceSize) 4 * (VkDeviceSize) ngroups * 8u * 4u;
-        const VkDeviceSize sb = (VkDeviceSize) 4 * (VkDeviceSize) ngroups * 4u;
+        const VkDeviceSize ab = (VkDeviceSize) n_pos * (VkDeviceSize) ngroups * 8u * 4u;
+        const VkDeviceSize sb = (VkDeviceSize) n_pos * (VkDeviceSize) ngroups * 4u;
         VkBufferCopy ca = { 0, 0, ab }, cs = { 0, 0, sb };
         vkCmdCopyBuffer(L.cb, L.act, L.dact, 1, &ca);
         vkCmdCopyBuffer(L.cb, L.acts, L.dacts, 1, &cs);
@@ -1072,7 +1075,7 @@ int wubu_vk_iq_group_np(int64_t id, const void *rows, int ty, int n_rows_total, 
     si.commandBufferCount = 1; si.pCommandBuffers = &L.cb;
     ++g_vk_subs; if (vkQueueSubmit(L.q, 1, &si, L.fence) != VK_SUCCESS) return 0;
     L.iq_dispatches++;
-    L.iq_pending = 4 * n_exps * n_out;
+    L.iq_pending = n_pos * n_exps * n_out;
     return wubu_vk_iq_group_collect(Y);
 }
 
