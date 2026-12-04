@@ -1192,3 +1192,30 @@ Two further details this block fixes, both of which our code must match rather t
 
 So the head is ready to be written against a settled layout. The next edit is bounded: `flat = streams` -> `wubu_hc_mix(flat, nextn.hc_head_norm,
 nextn.hc_head_down, nextn.hc_head_up, mixed, NULL, scratch, n_embd, hc, hc_lr, eps)` -> `output.weight @ mixed` -> logits -> argmax.
+
+### The draft head's mixer has NO inject, but wubu_hc_mix always reads inject rows
+
+`wubu_hc_mix` step 2 is unconditional:
+
+```c
+float *lo_inj = scratch + (size_t) hc * n_embd;        /* hc_lr + hc */
+hc_matvec(w_down_inject, xn, hc_lr + hc, hc * n_embd, lo_inj);
+```
+
+It reads `hc_lr + hc` = **260** rows every time. The draft head's matrix is `blk.40.nextn.hc_head_down` = `dims [8192, 256]`
+-- **256 rows**: the head has no inject, which is exactly what upstream's `graph_mtp` says (it passes `nullptr` for both the
+inject output and the inject column). Handing that tensor straight to `wubu_hc_mix` reads **4 rows past the end of the buffer**:
+no crash guaranteed, no wrong answer guaranteed either -- the same class of defect as the `act` byte/float overrun, and it would
+have produced a draft head that is merely "a bit off", the hardest kind to notice.
+
+**The fix is not to weaken the mixer but to materialise the missing rows**: build a `[hc_lr + hc][hc*n_embd]` buffer whose first
+`hc_lr` rows are `hc_head_down` and whose last `hc` rows are **zeros**, then call `wubu_hc_mix` unchanged. `inject_out` is then
+zero and is ignored, which is precisely "no inject" in the mixer's own vocabulary. One owner, no second code path, and the
+existing tests for the mixer still cover the arithmetic.
+
+Two facts pinned for the same edit:
+
+- **The vocab projection is TIED**: there is no `output.weight`. `token_embd.weight` is `[2048, 248320]` type 20 (IQ4_NL), so
+  logits = `token_embd @ mixed` with vocab **248,320**.
+- **Shard 2 is the PLE table**: its single tensor is `per_layer_token_embd.weight` `[128, 160003584]` -- the 11.5 GB table the
+  doc already tracks, confirming it is a separate shard and not part of the trunk.
