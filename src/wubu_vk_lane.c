@@ -378,11 +378,11 @@ int wubu_vk_ready(void) {
     /* HOST_CACHED, not COHERENT: reading results straight out of write-combined host-visible memory measured 227 us for
      * 74 KB (0.3 GB/s) and was most of a layer-visit's cost. Cached system memory copies at RAM speed; the fence orders
      * the writes and vkInvalidateMappedMemoryRanges below makes them visible. */
-    if (!buf_make((VkDeviceSize) VK_LANE_MAX_ROWS * 4 * VK_MULTI_MAX,
+    if (!buf_make((VkDeviceSize) VK_LANE_MAX_ROWS * sizeof(float) * VK_MULTI_MAX,
                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 1,
                   &L.out, &L.outm, (void **) &L.out_map)) {
-        if (!buf_make((VkDeviceSize) VK_LANE_MAX_ROWS * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+        if (!buf_make((VkDeviceSize) VK_LANE_MAX_ROWS * sizeof(float) * VK_MULTI_MAX, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1,
                       &L.out, &L.outm, (void **) &L.out_map)) return 0;
     }

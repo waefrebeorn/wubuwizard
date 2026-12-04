@@ -15123,3 +15123,22 @@ landmine at 8 too: any tensor with `n_in > 8192` at nn=8 would overrun the same 
 Tooling lesson, now proven twice in one thread: a mapped driver allocation is invisible to ASAN (no redzones) and suppressed under gdb, so the
 core plus `info proc mappings` is the only thing that names it -- and the *unit* of an allocation has to be checked against the unit of its
 indexing, not against the name of the constant beside it.
+
+### Unit audit of the lane's mapped buffers: one live landmine fixed, one fallback fixed
+
+Following the `act` unit bug, every `buf_make` was checked against how its pointer is indexed:
+
+```
+act    (366) MAX_IN*2*MULTI bytes  -> written as floats   FIXED (* sizeof(float))
+out    (381) MAX_ROWS*4*MULTI      -> 2.6M floats, need nn*n_rows        ok
+out fb (385) MAX_ROWS*4            -> 327,680 floats = ONE token        FIXED to * sizeof(float) * VK_MULTI_MAX
+sx     (375) (MAX_IN/16)*4*MULTI   -> 8,192 floats,  need nn*(n_in/16)   ok
+acts   (369) (MAX_IN/16)*4         -> 1,024 floats,  need n_in/16 per token; 8 tokens = exactly 1,024 -- no headroom
+```
+
+The fallback (385) is taken only when the HOST_CACHED allocation fails, and in that state every batched call would have written 8x past the
+buffer -- a fault that would have looked random and been blamed on the driver. `n_in` in this model maxes at **2304**, so the `act` fix is
+latent here rather than live; it becomes live at `n_in > 8192` with the 8-token tile.
+
+`acts` at 369 is left alone deliberately: it is exactly sized for 8 tokens with no headroom, and the IQ group path is the only consumer, so
+changing it needs its own measurement rather than a guess.

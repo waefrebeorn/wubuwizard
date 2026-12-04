@@ -786,3 +786,34 @@ growth.
 rate (8.67 tok/s) and 16-token id hash were measured with `-ffast-math`; both need re-measuring, and if removing it costs real speed the
 correct resolution is a per-target flag -- precise math on the decoder path, fast math only where it has been proven not to change a
 result -- not a global flag that trades NaN for throughput.
+
+## Strata's Qwen4 levers (external, 2026-12-04) -- what another engine proves is reachable
+
+Source: x.com/mingzi206/status/2128825894823510509, and `Niko1221/Strata` `docs/DETAILS.md`. Hardware is a 48 GB RDNA3 (gfx1100), so the
+absolute tok/s do not transfer to an 8 GB RTX 5050; the **levers** do, and each is named with a measurement:
+
+| configuration | tok/s |
+| --- | ---: |
+| llama.cpp default, 32K context | 55-60 |
+| llama.cpp deeply tuned (rocWMMA + threads + MTP/DFlash2) | 85-107 ("basically the ceiling") |
+| Strata HIP, UD-IQ4_XS + native MTP (`--mtp-q4 head --spec 3`) | 127.7 mixed / 141.8 Python / 149+ math |
+
+Three levers, in the order Strata's own numbers rank them:
+
+1. **The MTP draft layer with 3-token speculative decoding.** This is the difference between "deeply tuned llama.cpp, basically the ceiling"
+   at 85-107 and Strata's 127-149 on the same class of weights -- i.e. the MTP head is worth roughly +40% on top of a well-tuned engine,
+   and it is the single largest item available to us. Our tree has the head (`qwen4exp.nextn_predict_layers = 1`) and does **not** implement
+   it; this document already sequences it last because "it only changes the output path" -- which is exactly why it is safe to add next
+   without touching the verified layer parity.
+2. **PLE handled as raw rows dequantised on the card, on its own stream.** Strata: `STRATA_PLE_COMPACT=1` + `STRATA_PLE_COPY_STREAM=1` --
+   "the PLE rows go up raw and are dequantized on the card, on their own stream", all bit-exact. This matters more for us than for them: our
+   PLE table is `160003584 x 72 B = 11.5 GB` and this laptop has 8 GB of VRAM, so the table must live in system memory regardless. Sending
+   **raw rows and dequantising on the card** avoids dequantising 11.5 GB through the CPU and cuts the bytes each dispatch needs.
+3. **Quantisation choice (UD-IQ4_XS)** -- they treat it as a given, and our PLE already uses IQ4_NL (`src/dequant_iq4nl.c`, "copied from
+   ggml, not guessed").
+
+Also recorded from their docs because it bounds expectations: output speed moves several percent with the *text*, because speculative decoding
+runs faster when drafted tokens are accepted; and prompt speed sets TTFT (about 4 s at 4K for Q2_0 on their hardware).
+
+**Consequence for this model's roadmap:** MTP first, then PLE raw-row streaming. Both are output-path work and neither disturbs the verified
+layer parity (`argmax 381`, `cos 0.997139`).
