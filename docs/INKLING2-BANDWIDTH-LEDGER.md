@@ -9296,3 +9296,35 @@ Verified after the cuts: tokens are exactly the CPU oracle's
 That is 1.9 ms/token slower than the CUDA-assisted path was (62.2), and the 1.9 ms is the price of not running a second
 backend whose answers did not match the f32 owners. Vulkan plus CPU is now 33 % faster than CPU alone (64.1 vs 95.8
 ms/token), so the lane is carrying its weight.
+
+## Where Vulkan speed actually is: two measured answers
+
+**1. The layer projections are K-quants the lane has no kernel for.** `IN2_TYSEEN` on the matvec path:
+
+```
+attn_q/o  n_in=2304 n_out=3072 : ty=14 (Q6_K), 13 (Q5_K), 12 (Q4_K), 18 (Q3_K)   <- per layer
+attn_k/v  n_in=2304 n_out=1024 : ty=8  (Q8_0)
+head      n_in=2304 n_out=8192 : ty=23
+```
+
+The lane serves IQ 16/17/19/22/42 and Q8_0/Q6_K-style 8/23 only, so three quarters of the projection work
+(`nt_impl` = 33 ms/token, measured at 4.47 s / 128 tokens) has no card kernel at all. That is why `matvec_impl` reads
+0.000 -- not a gate left unset, a missing kernel. A Q4_K/Q5_K/Q6_K GEMV is the single biggest piece of Vulkan speed
+available: ~300 MB/token of projection weights against ~33 ms of CPU work.
+
+**2. The Q8_0 lane is 11 % faster and deviates, and the deviation has one identifiable cause.**
+
+| run | moe (128 tok) | tokens |
+|---|---|---|
+| Vulkan-only, `IN2_VK` unset | 8.938 s | `... 16 13 **220 6085 140133** ...` (CPU oracle) |
+| Vulkan-only, `IN2_VK=1` | **7.944 s** | `... 16 13 **155893 68014 371** ...` |
+
+`IN2_VK=1` reproduces the *same* stream the CUDA path produced, which is the clue: both card paths quantise the
+activation, and the CPU does not. `src/wubu_q8_dot.c` dots the weight's int8 `q` against **f32 x** directly
+(`d * sum(q_i * x_i)`); the lane at `wubu_vk_lane.c:1074` first rounds x to int8 (`amax/127`, `lrintf`) and dp4a's that.
+The card is therefore answering a different question -- exactly the error already found and fixed once in the down
+("the int8 rounding of the activation was added to correct a 1 % error and *was* the 1 % error", `DNPARITY` 1e-2 -> 3.6e-7).
+
+So the 11 % is not free and not lost either: it needs the same fix in the other direction -- bind the **f32 activation**
+and cheaply multiply `float(q_i) * x_i` in the shader instead of dp4a over a quantised activation. Both card paths then
+answer the CPU's question, and the measured 11 % becomes bankable.
