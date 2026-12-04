@@ -1077,3 +1077,31 @@ wo in         = 256 * 16         = 4096                  attn_output [4096, 2048
 `attn_q_norm`/`attn_k_norm` at 256 are therefore **one per head, applied to the Q (or K) part only**, over the full 256-wide head.
 That is also why they are 256 and not 128: the head itself is 256 wide. My "recorded as the next question" from the previous entry is
 now closed with a source, not an inference.
+
+### The block's attention already has a measured owner -- and it knew the answer before I derived it
+
+`include/wubu_q4_attn.h` (production module `src/wubu_q4_attn.c`, **5 Makefile refs, builds clean**) documents each layout with the
+score its wrong alternative earns:
+
+```
+q projection   per head [q(hd) | gate(hd)] -- NOT [all q | all gate]; the half-and-half split is uncorrelated (cos 0.116)
+q/k norms      RMS over hd per head, one gamma of hd shared by every head
+rope           NeoX halves over the first rope_dim of each head (mRoPE section layout, not the rotation pairing)
+GQA            blocked: query head h reads KV head h / (n_head / n_kv), not h % n_kv (cos 0.526)
+attention      causal softmax scaled by 1/sqrt(hd); the no-scale control scores 0.975
+gate           applied AFTER attention, on the output, before the projection
+wq             [2*n_head*hd][n_embd], per-head interleaved [q|gate]
+```
+
+So `hd = 256`, `n_head = 16`, `n_kv = 2` -- the same numbers upstream's tensor equations give, reached independently here and already
+**measured**, with the wrong alternatives scored (0.116 for the half-and-half gate split, 0.526 for modulo GQA, 0.975 for no scale).
+
+Two things this changes about the plan:
+
+1. **The MTP block must CALL `wubu_q4_attn`, not re-derive attention.** It is the owner, it is wired, it is gated, and it already encodes
+   the interleaved gate and the blocked GQA. Writing a second attention path for the draft block would be a covenant violation and would
+   reintroduce exactly the errors that module exists to prevent.
+2. **My previous entry's two corrections were right but late.** The measured record sat in one header I had not opened: I derived the head
+   width from tensor shapes, got 256 by arithmetic, and called 32x128 an error of my own -- when the tree had already run the experiment and
+   scored the alternatives. The lesson is specific: **when a subsystem has an owner module, read its header before deriving anything from
+   shapes.** The header is the measured record; the shapes are only evidence.
