@@ -9842,3 +9842,36 @@ Order of work is now unambiguous and each item is independently measurable:
 - **Route Q6_K at n_tok>1 to `in2_matvec_quant_nt`** (the kernel exists and is already used elsewhere) -- targets 47.6%.
 - **Resident expert slabs**: read each expert once per layer, not once per token -- targets 28%.
 - **Hoist the `getenv` checks** out of the hot loops -- targets ~3.7% for near-zero risk.
+
+## ROOT CAUSE (structural): `g_q_fn[]` is never assigned -- five GPU fast paths are dead code
+
+`static void *g_q_fn[10];` is declared at fwd.c:2003 and **read at six sites, written at none**. Thirteen references in the
+whole file, zero assignments. It is a static array of ten NULL pointers, and every fast path guards on `if (g_q_fn[x])`:
+
+```
+g_q_fn[3]  IQ4_XS     THE LM HEAD on the card        guarded, never runs
+g_q_fn[6]  Q4_K       IN2_GPU_Q                      guarded, never runs
+g_q_fn[7]  Q5_K       IN2_GPU_Q                      guarded, never runs
+g_q_fn[8]  Q6_K       IN2_GPU_NT (nt-aware lane)      guarded, never runs
+g_q_fn[9]  Q8_0       IN2_GPU_NT                     guarded, never runs
+```
+
+Measured consequence, and the reason the prefill profile looks the way it does: setting `IN2_GPU_NT=1` produces **no
+`Q6NT` line at all**, because the guard fails before the call. The "nt-aware lane that reads this tensor's weights once
+for the whole batch, 5x less weight traffic at nt=5" -- the comment's own words -- has never executed. Every Q6_K
+projection in every prefill has therefore been running `in2_dot_q6k_f32`, the scalar per-row dot that perf measured at
+**47.61% of prefill**.
+
+This also re-explains two earlier findings that were measured against the wrong mechanism:
+
+- The head "wins 3.9x on the card" in the old ledger cannot have come from `g_q_fn[3]`. Whatever it measured was another
+  path (the IQ group lane), and today's clean A/B -- head on card 8.41 vs CPU 8.69 tok/s -- is the number to trust.
+- The int8 Q6_K kernel measured at "11.01 vs 11.48 tok/s, opt-in only" was compared through `in2_gemv_q6k_q8`, not the
+  nt lane, because the nt lane was unreachable.
+
+**The fix is not a new kernel -- it is wiring five existing entry points to the lane functions that already exist**
+(`wubu_vk_matvec`, `wubu_vk_q8_matvec`, `wubu_vk_iq_group*`), which need thin adapters because the slot signatures carry
+`file_offset`/`nbytes` for residency-style uploads. Until that is done, `IN2_GPU_Q`, `IN2_GPU_NT` and head-on-card are
+configuration that cannot take effect, and any measurement "with them on" measured nothing.
+
+Law of this tree, restated by the evidence: a path named in code that cannot execute is a build failure, not a TODO.
