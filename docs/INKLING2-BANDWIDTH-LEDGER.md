@@ -10124,3 +10124,27 @@ already support.
 
 Gate: parity against `in2_matvec_quant_impl` on a dispatched tile (the `IN2_KPARITY` harness already does this), then
 prefill by slope against 15.40 tok/s.
+
+## q8_gemm_tiled.comp: the tiled kernel exists and compiles (not yet wired)
+
+Written to the reference's shape: BM=64 rows x BN=64 tokens per workgroup, 64 threads (8x8), each thread owning TM=8
+rows x TN=8 tokens = 64 outputs, the weight slab staged in shared memory per 32-value K-step so one staged load feeds a
+whole column of tokens. Activations are deliberately NOT staged: a tile's activations are BN x n_in floats and stay in
+L2, which holds an entire 44-token prompt (405 KB), while the weight slab is the measured 13.6 GB/s stream that has to be
+reused.
+
+The block maths is untouched -- `a0*sum(q*x) + b0*sum(x)` per 16-value sub-block, with `a`,`b` from the repack and
+sum(x) per token. That identity is parity-proven at 4.048e-07 / 1.991e-06 / 1.754e-07, so it is re-tiled, never rewritten.
+
+Two GLSL facts learned by compiling rather than by assuming -- both broke the build until fixed, which is why the shader
+was compiled standalone BEFORE it was allowed near `make` (the Makefile compiles every `shaders/*.comp`, so an invalid one
+breaks every target):
+
+1. **`int8_t` is not a GLSL type.** The weight buffer is `uint w[]` with four packed int8 per word; staging sign-extends
+   each byte (`(b8 >= 128) ? b8 - 256 : b8`) into `shared int sa[BM*KSTEP]` (8 KB).
+2. **GLSL has no pointer types.** `const float *xp = xf + off;` is a syntax error ("unexpected STAR"); index expressions
+   have to be computed (`xb = t*n_in + blk*KSTEP; ... xf[xb + k]`).
+
+Status: compiles to SPIR-V, `make inkling_gen` green, IDS unchanged. **Not wired** -- no host code loads this pipeline yet,
+so it cannot affect any measurement. Next: load it beside `L.pipe`, dispatch `ceil(rows/64) x ceil(tokens/64)` with
+`{n_rows, nblk, nt, n_in}`, then gate on `IN2_KPARITY` against `in2_matvec_quant_impl` before any timing.

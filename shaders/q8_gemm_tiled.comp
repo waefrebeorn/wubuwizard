@@ -1,0 +1,114 @@
+#version 450
+/* Tiled int8-affine GEMM: BM output rows x BN tokens per workgroup.
+ *
+ * SHAPE TAKEN FROM THE REFERENCE, not invented: llama.cpp's ggml-vulkan `mul_mmq.comp` tiles
+ * output rows AND token columns (BM=64, BN=64, BK=32) so every staged weight byte serves a
+ * whole column of tokens. This lane's original kernel tiles ROWS ONLY and gives each workgroup
+ * ONE token, so a weight row is fetched and used once -- measured 3.5 G MAC/s on the card
+ * against 2.4 G MAC/s for the scalar CPU dot, i.e. the card was winning nothing.
+ *
+ * The block maths is UNCHANGED and must stay unchanged: a K-quant block is affine, so
+ *     dot(row, x) = sum over 16-value sub-blocks of ( a*sum(q*x) + b*sum(x) )
+ * with `a`,`b` from the repack (binding 1) and sum(x) per sub-block precomputed per token
+ * (binding 3). That identity is parity-proven at 4.048e-07 / 1.991e-06 / 1.754e-07 and this
+ * kernel re-tiles it rather than re-deriving it.
+ *
+ * THREADS: 64 = 8x8. Each thread owns TM=8 rows x TN=8 tokens = 64 outputs; 64 threads cover
+ * the 64x64 tile exactly.
+ *
+ * WEIGHTS ARE STAGED, ACTIVATIONS ARE NOT. A tile's weight slab is BM x 32 int8 = 2 KB per
+ * K-step and is the stream that matters (13.6 GB/s measured on this lane); a tile's
+ * activations are BN x n_in floats and stay in global/L2, which holds a whole 44-token prompt
+ * (405 KB). Staging the big stream and leaving the small one in cache is the whole trick.
+ */
+#define BM 64u
+#define BN 64u
+#define KSTEP 32u          /* one 32-value block per iteration */
+#define TM 8u
+#define TN 8u
+
+layout(local_size_x = 64) in;
+
+layout(set = 0, binding = 0) readonly buffer Wq   { uint    w[];    };   /* 4 packed int8 per word */
+layout(set = 0, binding = 1) readonly buffer Wab  { float   ab[];   };
+layout(set = 0, binding = 2) readonly buffer Xf   { float   xf[];   };
+layout(set = 0, binding = 3) readonly buffer Asum { float   sumx[]; };
+layout(set = 0, binding = 4) writeonly buffer Yout { float  y[];    };
+
+layout(push_constant) uniform PC {
+    uint n_rows;   /* output rows of this tensor      */
+    uint nblk;     /* 32-value blocks per row (n_in/32) */
+    uint nt;       /* tokens in this dispatch         */
+    uint n_in;     /* nblk * 32                       */
+} pc;
+
+shared int sa[BM * KSTEP];   /* 8 KB: the staged weight slab, sign-extended bytes */
+
+void main()
+{
+    const uint tid = gl_LocalInvocationID.x;
+    const uint tx  = tid % 8u;          /* token sub-tile index   */
+    const uint ty  = tid / 8u;          /* row sub-tile index     */
+    const uint row0 = gl_WorkGroupID.x * BM;
+    const uint tok0 = gl_WorkGroupID.y * BN;
+
+    float acc[TM][TN];
+    for (uint r = 0u; r < TM; ++r)
+        for (uint c = 0u; c < TN; ++c) acc[r][c] = 0.0;
+
+    const uint sxb = pc.n_in / 16u;     /* sub-blocks (16 values) per token */
+
+    for (uint blk = 0u; blk < pc.nblk; ++blk) {
+        /* Stage BM rows x 32 int8 for this K-step. Rows past the tensor are zero-filled so the
+         * barrier stays unguarded -- a divergent barrier is undefined behaviour in GLSL. */
+        for (uint i = tid; i < BM * KSTEP; i += 64u) {
+            const uint r  = i / KSTEP;
+            const uint of = i % KSTEP;
+            const uint rr = row0 + r;
+            if (rr < pc.n_rows) {
+                const uint byte_off = rr * pc.n_in + blk * KSTEP + of;
+                const uint word = w[byte_off >> 2];
+                int b8 = int((word >> ((byte_off & 3u) * 8u)) & 0xFFu);
+                sa[i] = (b8 >= 128) ? b8 - 256 : b8;
+            } else {
+                sa[i] = 0;
+            }
+        }
+        barrier();
+
+        for (uint tr = 0u; tr < TM; ++tr) {
+            const uint r = row0 + ty * TM + tr;
+            if (r >= pc.n_rows) continue;
+            const uint srow = (ty * TM + tr) * KSTEP;
+            const uint ai   = (r * pc.nblk + blk) * 4u;
+            const float a0 = ab[ai + 0u], b0 = ab[ai + 1u];
+            const float a1 = ab[ai + 2u], b1 = ab[ai + 3u];
+
+            for (uint tc = 0u; tc < TN; ++tc) {
+                const uint t = tok0 + tx * TN + tc;
+                if (t >= pc.nt) continue;
+                /* GLSL has no pointer types: index, never `const float *p = ...`. */
+                const uint xb = t * pc.n_in + blk * KSTEP;
+                const uint sb = t * sxb      + blk * 2u;
+
+                float s0 = 0.0, s1 = 0.0;
+                for (uint k = 0u; k < 16u; ++k) {
+                    s0 += float(sa[srow + k])       * xf[xb + k];
+                    s1 += float(sa[srow + 16u + k]) * xf[xb + 16u + k];
+                }
+                acc[tr][tc] += a0 * s0 + b0 * sumx[sb] + a1 * s1 + b1 * sumx[sb + 1u];
+            }
+        }
+        barrier();
+    }
+
+    for (uint tr = 0u; tr < TM; ++tr) {
+        const uint r = row0 + ty * TM + tr;
+        if (r >= pc.n_rows) continue;
+        for (uint tc = 0u; tc < TN; ++tc) {
+            const uint t = tok0 + tx * TN + tc;
+            if (t >= pc.nt) continue;
+            y[t * pc.n_rows + r] = acc[tr][tc];
+        }
+    }
+}
