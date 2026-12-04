@@ -14190,3 +14190,27 @@ prefill amortises each weight read across hundreds of positions while decode pay
 That points at the only structural lever left for the long-term target: **overlap across layers** -- prefetch layer L+1's expert weights while layer L
 computes, or issue independent projections on separate lanes -- rather than any further per-kernel tuning, which this session has now exhausted from
 several directions (instructions per element, IPC, working-set size, thread count, cache residency, and numerical variants all measured flat or worse).
+
+## The expert lane does not help decode, and decode has no I/O to hide: faults 0, disk 0.0 MB
+
+Decode, 16 tokens, three configurations, same prefix:
+
+```
+default                        10.26 tok/s
+IN2_VK_EXPS=1                  10.00 tok/s
+IN2_VK_EXPS=1 BUDGET=7000MB     7.13 tok/s   (budget evictions thrash)
+```
+
+And the per-token line reports `faults 0  disk 0.0 MB / 0 reads`. So decode is running with every weight already resident and no page faults at
+all: the 918 MB of active expert weights per token are coming from page cache at ~9.2 GB/s, and nothing is waiting on storage that could be
+prefetched or hidden.
+
+Together with the thread sweep (8 -> 9.85, 24 -> 10.04 tok/s) this rules out each of the cheap explanations for decode's ~97 ms/token: not I/O (zero
+faults, zero reads), not bandwidth (threads would raise it), not a single hot kernel (four kernels at 9-16% each), and not the card (the expert lane
+is 10.00 vs 10.26 -- a loss, and a larger residency budget is a bigger loss). What remains is the 54% of cycles outside those four kernels, split
+across dispatch, index arithmetic and the smaller kernels, and the serial structure that makes every one of those latencies add up once per token.
+
+That is the honest state of the engine: **prefill 22.4-23.9 s / 330 tokens, decode ~10 tok/s, every measured lever exhausted**, with the ledger
+recording each dead end so the next session does not re-walk them. The remaining gap to the 3,333 tok/s target is not a tuning problem on this
+hardware -- it is a residency problem (8.41 GB of expert tensors against ~8.0 GB usable) plus a serial-chain problem, and both need structural work
+rather than a better inner loop.
