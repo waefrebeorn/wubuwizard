@@ -32,6 +32,7 @@
  * expert's sigmoid came back as 1.8e9 on real weights and blew the layer output to 1e8. C11 has no implicit
  * declarations; the tree was compiling with the warning ignored. */
 #include "wubu_moe.h"
+#include "wubu_q4_ffn.h"
 #include "wubu_hc.h"
 #include "wubu_gdn.h"
 #include "wubu_gdn_prep.h"
@@ -72,15 +73,8 @@ static void q4_stage(const char *what, const float *v, size_t n)
 }
 
 /* y = W @ x, W row-major [out][in] -- matches GGUF ne0 = in, ne1 = out */
-static void q4_mv(const float *W, const float *x, int out, int in, float *y)
-{
-    for (int r = 0; r < out; ++r) {
-        const float *Wr = W + (size_t) r * in;
-        float acc = 0.0f;
-        for (int c = 0; c < in; ++c) acc += Wr[c] * x[c];
-        y[r] = acc;
-    }
-}
+/* q4_mv is wubu_q4_mv in wubu_q4_ffn.c -- one owner, shared with the parity tool. */
+#define q4_mv wubu_q4_mv
 
 static size_t q4_mv_scratch(const wubu_q4_dims_t *d)
 {
@@ -94,9 +88,8 @@ static size_t q4_mv_scratch(const wubu_q4_dims_t *d)
     n += (size_t) d->n_v_head * 2;                             /* beta, alpha                 */
     n += (size_t) d->n_v_head * d->d_v * 2;                    /* y, yout                     */
     n += (size_t) d->n_embd;                                   /* block_out                   */
-    n += (size_t) d->n_expert + (size_t) d->n_expert_use + 4;   /* router logits, idx, weights */
-    n += (size_t) d->n_ff_exp * 2 + (size_t) d->n_embd;         /* e_gate, e_up, e_down(NE)    */
-    n += (size_t) d->n_ff_shexp * 2;                           /* s_gate, s_up                */
+    n += (size_t) d->n_embd * 2 + 1;                            /* moe_tmp, shexp_tmp, gate    */
+    n += wubu_q4_ffn_scratch(d);                                /* routed + shared FFN         */
     n += 64;                                                   /* canary padding              */
     return n;
 }
@@ -131,14 +124,10 @@ int wubu_qwen4_layer_moe(const wubu_q4_layer_t *L, const wubu_q4_dims_t *d,
     float *y = p;                           p += d->n_v_head * d->d_v;
     float *yout = p;                        p += d->n_v_head * d->d_v;
     float *block = p;                       p += NE;
-    float *route = p;                       p += d->n_expert;
-    int *idx = (int *) p;                   p += (d->n_expert_use + 3) / 4 * 4;   /* int-aligned slot */
-    float *wsel = p;                        p += d->n_expert_use;
-    float *e_gate = p;                      p += d->n_ff_exp;
-    float *e_up = p;                        p += d->n_ff_exp;
-    float *e_dn = p;                        p += d->n_embd;
-    float *s_gate = p;                      p += d->n_ff_shexp;
-    float *s_up = p;                        p += d->n_ff_shexp;
+    float *moe_tmp = p;                     p += NE;      /* kept for the parity dump */
+    float *shexp_tmp = p;                   p += NE;
+    float *gate_tmp = p;                    p += 1;
+    float *ffnscr = p;                      p += wubu_q4_ffn_scratch(d);
 
     float *conv_state = state;
     float *delta_state = state + (size_t) (d->d_conv - 1) * d->conv_dim;
@@ -203,62 +192,11 @@ int wubu_qwen4_layer_moe(const wubu_q4_layer_t *L, const wubu_q4_dims_t *d,
                      NE, HC, HC_LR, d->rms_eps)) return 0;
 
     q4_stage("attn_comb", streams, (size_t) HC * NE);
-    q4_mv(L->ffn_gate_inp, mixed, d->n_expert, NE, route);
-    q4_stage("route_logits", route, (size_t) d->n_expert);
-    if (!wubu_moe_route(route, d->n_expert, d->n_expert_use, idx, wsel, hcscratch)) return 0;
-    if (getenv("IN2_Q4_STAGE")) {
-        fprintf(stderr, "  route:"); for (int t = 0; t < d->n_expert_use; ++t) fprintf(stderr, " %d(%.4f)", idx[t], wsel[t]);
-        fprintf(stderr, "\n");
-    }
-
-    for (int i = 0; i < NE; ++i) block[i] = 0.0f;
-    for (int s = 0; s < d->n_expert_use; ++s) {
-        const int e = idx[s];
-        const float *Wg = L->ffn_gate_exps + (size_t) e * d->n_ff_exp * NE;
-        const float *Wu = L->ffn_up_exps + (size_t) e * d->n_ff_exp * NE;
-        const float *Wd = L->ffn_down_exps + (size_t) e * NE * d->n_ff_exp;
-        q4_mv(Wg, mixed, d->n_ff_exp, NE, e_gate);
-        q4_mv(Wu, mixed, d->n_ff_exp, NE, e_up);
-        for (int i = 0; i < d->n_ff_exp; ++i) {
-            const float g = e_gate[i];
-            e_gate[i] = (g / (1.0f + expf(-g))) * e_up[i];       /* silu(gate) * up */
-        }
-        q4_mv(Wd, e_gate, NE, d->n_ff_exp, e_dn);
-        if (getenv("IN2_Q4_STAGE") && s == 0)
-            fprintf(stderr, "  expert[%d] gate/up/dn max = %.4f %.4f %.4f\n", e,
-                    (double)({ float m=0; for (int i=0;i<d->n_ff_exp;++i) if (fabsf(e_up[i])>m) m=fabsf(e_up[i]); m; }),
-                    (double)({ float m=0; for (int i=0;i<d->n_ff_exp;++i) if (fabsf(e_gate[i])>m) m=fabsf(e_gate[i]); m; }),
-                    (double)({ float m=0; for (int i=0;i<NE;++i) if (fabsf(e_dn[i])>m) m=fabsf(e_dn[i]); m; }));
-        for (int i = 0; i < NE; ++i) block[i] += wsel[s] * e_dn[i];
-    }
-
-    q4_stage("moe_block", block, (size_t) NE);
-    /* shared expert: a plain silu FFN scaled by ONE per-token sigmoid gate */
-    {
-        const float sg = wubu_moe_shexp_gate(L->ffn_gate_inp_shexp, mixed, NE);
-        if (getenv("IN2_Q4_STAGE")) {
-            double acc = 0.0; float wmx = 0.0f, xmx = 0.0f;
-            for (int i = 0; i < NE; ++i) {
-                acc += (double) L->ffn_gate_inp_shexp[i] * (double) mixed[i];
-                if (fabsf(L->ffn_gate_inp_shexp[i]) > wmx) wmx = fabsf(L->ffn_gate_inp_shexp[i]);
-                if (fabsf(mixed[i]) > xmx) xmx = fabsf(mixed[i]);
-            }
-            fprintf(stderr, "  shexp inline acc=%.6f sigma=%.6f func=%.6f  max|w|=%.6f max|mixed|=%.6f\n",
-                    acc, 1.0 / (1.0 + exp(-acc)), (double) sg, (double) wmx, (double) xmx);
-        }
-        q4_mv(L->ffn_gate_shexp, mixed, d->n_ff_shexp, NE, s_gate);
-        q4_mv(L->ffn_up_shexp, mixed, d->n_ff_shexp, NE, s_up);
-        for (int i = 0; i < d->n_ff_shexp; ++i) {
-            const float g = s_gate[i];
-            s_gate[i] = (g / (1.0f + expf(-g))) * s_up[i];
-        }
-        q4_stage("s_up", s_up, (size_t) d->n_ff_shexp);
-        q4_stage("s_gate_silu", s_gate, (size_t) d->n_ff_shexp);
-        if (getenv("IN2_Q4_STAGE")) fprintf(stderr, "  shexp sg=%.6f\n", (double) sg);
-        q4_mv(L->ffn_down_shexp, s_gate, NE, d->n_ff_shexp, e_dn);
-        q4_stage("s_down", e_dn, (size_t) NE);
-        for (int i = 0; i < NE; ++i) block[i] += sg * e_dn[i];
-    }
+    /* ---- routed experts + shared expert: one call into wubu_q4_ffn.c ---- */
+    if (!wubu_q4_ffn(d, L, mixed, block, ffnscr, moe_tmp, shexp_tmp, gate_tmp)) return 0;
+    q4_dump("ffn_moe_out", moe_tmp, (size_t) NE);
+    q4_dump("ffn_shexp_gated", shexp_tmp, (size_t) NE);
+    q4_dump("shared_expert_gate_sigmoid", gate_tmp, 1);
 
     q4_stage("block_all", block, (size_t) NE);
     q4_dump("ffn_out", block, (size_t) NE);

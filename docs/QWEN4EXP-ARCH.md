@@ -287,3 +287,28 @@ Regressions: `GDN GATE PASSED`, `Q4 LAYER GATE PASSED`, Inkling ids `cdf69826183
 
 Next: PLE (`build_ple` is added to the residual every layer, so layer 0's real input differs from the plain embedding), then MoE routing parity (`build_moe_ffn` with
 `norm_w=true`, softmax, `expert_weights_scale`), then the remaining layers and a full-model logit comparison against the reference's `argmax 381`.
+
+## The FFN half is now one module, and it matches the reference
+
+The layer's feed-forward block lived inline in `wubu_qwen4_layer.c`, which made it untestable on its own: any parity check would have had to
+reimplement it, and a copy verified against itself proves nothing. It is now `src/wubu_q4_ffn.c` (+ `include/wubu_q4_ffn.h`), with `wubu_q4_mv` moved there
+as the single owner and the layer including the header instead of defining its own. `tools/q4_ffn_parity.c` feeds that production code exactly the tensor
+llama.cpp fed its own `build_moe_ffn` -- `hc_mixed`, the ffn half of layer 0 -- and compares all three outputs:
+
+```
+ffn_moe_out              n=2048  our_rms= 0.058511 ref_rms= 0.058578 max|d|= 0.004089 cos=0.999814
+ffn_out (moe+shexp)      n=2048  our_rms= 0.091639 ref_rms= 0.091697 max|d|= 0.004264 cos=0.999920
+shared_expert_gate        ours=0.415130 ref=0.415130
+```
+
+The shared-expert gate is **identical**, which is the strongest single check available here: it is one scalar produced by a 2048-element dot product and a
+sigmoid, so a rounding difference or a swapped tensor would show immediately. The routed half agrees to 0.02% rms with cos 0.9998.
+
+What that settles, by measurement rather than by reading: top-k selection, softmax normalisation, the per-expert `silu(gate)*up -> down` order, the
+`wsel` weighting, the shared expert's own sigmoid gate and the final sum all match the reference on real weights. The remaining 0.02% is the same
+quantised-activation difference documented for the attention half, not a semantic error.
+
+Layer regression after the extraction: `Q4 LAYER RUN OK`, `Q4 LAYER GATE PASSED`, gates green.
+
+Next: PLE. `build_ple` is applied to the residual on every layer, so a full layer-0 parity run needs it; until then the parity tools take the reference's
+own intermediate tensors as inputs, which is enough to certify each subsystem independently.
