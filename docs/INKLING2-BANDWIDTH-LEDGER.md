@@ -11392,3 +11392,25 @@ So the prefill plan changes again, and this time for the better:
 
 Next step: a `mul_mm_i8.comp` using `coopmat<int8_t, subgroup, 16, 16, MatrixUseA/B>` + `coopmat<int32_t, ..., Accumulator>`
 with `OpCooperativeMatrixMulAddKHR`, gated against the CPU oracle on the same panel bytes at M = 330 and 1650.
+
+## shaders/mul_mm_i8.comp: the int8 cooperative-matrix prefill GEMM, compiling and validating
+
+Written from the device's own reported shape (16x16x32 int8 -> int32), not from a vendor table:
+
+- `A` = int8 weights `[n_rows][n_in]`, row-major -- the panel exactly as `wubu_k_repack` produces it;
+- `B` = int8 activations `[nn][n_in]` loaded **column-major**, which is what turns an N x K buffer into the K x N operand
+  the cooperative multiply wants: `(k, n) = x[t0+n][k]`;
+- `C` = int32 accumulator, stored **column-major** into `[nn][n_rows]` so `(row, tok)` lands at `out[tok][row]`;
+- `BK = 32` (`CK`), one 16x16 output tile per workgroup of 32 lanes;
+- ragged edges clamp the tile start instead of branching per lane, because a cooperative load cannot diverge.
+
+Two compile facts worth keeping:
+
+1. `GL_KHR_memory_scope_semantics` must ALSO be enabled -- `gl_ScopeSubgroup` is behind that extension in glslang, not
+   behind `GL_KHR_cooperative_matrix`. glslang's own `spv.coopmatKHR.comp` enables both, in that order.
+2. `glslangValidator -V --target-env vulkan1.3` then `spirv-val --target-env vulkan1.3`: **clean, no diagnostics**.
+
+**Status, precisely: compiles and validates, never yet dispatched.** Two things are still missing before it can produce a
+number: the lane must create its device with `VK_KHR_cooperative_matrix` enabled plus
+`VkPhysicalDeviceCooperativeMatrixFeaturesKHR::cooperativeMatrix = VK_TRUE` in the pNext chain, and a gate must compare it
+against a CPU reference on the same panel bytes. Until then this is a kernel on disk, not a faster prefill.

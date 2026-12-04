@@ -1,0 +1,72 @@
+/* mul_mm_i8.comp -- prefill GEMM on INT8 cooperative matrices, accumulating in INT32.
+ *
+ * WHY THIS SHAPE. tools/cm_probe.c reports the RTX 5050 exposes 16x16x32 INT8 x INT8 -> INT32 (and 16x16x16 f16 -> f32,
+ * and no f32 x f32). The weights are already int8 -- wubu_k_repack turns a K-quant row into int8 values plus a per-16-value
+ * (scale, offset) pair, and block_iso proved those int8 values equal the oracle's (q6 - 32) index for index. So the weight
+ * side needs no widening, and INT32 accumulation is EXACT: a sum of int8 products cannot round, while the CPU oracle sums
+ * in double and the current GEMV kernel in float.
+ *
+ * The affine panel decomposes cleanly:
+ *
+ *     w . x = sum((a*q_w + b) * x) = a * sum(q_w * x) + b * sum(x)
+ *
+ * `sum(q_w * q_x)` is what this kernel computes, exactly, in int32, with the activation quantised per 32-element block
+ * (x ~= s * q_x). `sum(x)` is the affine offset term and is the existing wubu_k_sumx, computed on the host. The host then
+ * forms  a*s*acc + b*sumx  per output element.
+ *
+ * LAYOUT. A = weights [n_rows][n_in] int8, row-major (the panel). B = activations [nn][n_in] int8, so B is N x K and is
+ * loaded as the K x N operand with COLUMN-MAJOR layout: element (k, n) sits at offset + k + n*n_in = x[tok0+n][k]. The
+ * accumulator stores COLUMN-MAJOR into [nn][n_rows] so its element (row, tok) lands at out[tok][row].
+ *
+ * This is the large-M kernel. The weight-stationary tile (q8_gemm_bt.comp) is the decode-regime kernel: it reuses a weight
+ * block across 8 activations, where prefill has M in the hundreds, so it is correctly neutral for prefill. Here the weight
+ * tile is reused across a 16-token cooperative tile with BK = 32, which is the reuse ggml-vulkan's mul_mm_cm2 gives with
+ * BM = 64 / BN = 64 / BK = 16.
+ */
+#version 450 core
+#extension GL_KHR_cooperative_matrix : require
+/* gl_ScopeSubgroup lives behind the memory-scope extension in glslang, not behind cooperative_matrix itself (glslang's
+ * own spv.coopmatKHR.comp enables both, in this order). */
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+layout (local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+
+/* 16x16x32 is the only int8 shape this card reports, so it is hard-coded rather than specced: a shape it does not support
+ * could not be dispatched anyway. */
+const int CM = 16;
+const int CN = 16;
+const int CK = 32;
+
+layout (set = 0, binding = 0) readonly buffer Wbuf { int8_t w[]; };   /* [n_rows][n_in] */
+layout (set = 0, binding = 1) readonly buffer Xbuf { int8_t xq[]; };  /* [nn][n_in]     */
+layout (set = 0, binding = 2) writeonly buffer Ybuf { int32_t y[]; }; /* [nn][n_rows]   */
+
+layout (push_constant) uniform PC { uint n_rows; uint n_in; uint nn; } pc;
+
+void main() {
+    const uint row0 = gl_WorkGroupID.x * uint(CM);
+    const uint tok0 = gl_WorkGroupID.y * uint(CN);
+    if (row0 >= pc.n_rows || tok0 >= pc.nn) return;
+
+    coopmat<int8_t, gl_ScopeSubgroup, CM, CK, gl_MatrixUseA> mA;
+    coopmat<int8_t, gl_ScopeSubgroup, CK, CN, gl_MatrixUseB> mB;
+    coopmat<int32_t, gl_ScopeSubgroup, CM, CN, gl_MatrixUseAccumulator> mC =
+        coopmat<int32_t, gl_ScopeSubgroup, CM, CN, gl_MatrixUseAccumulator>(0);
+
+    /* Ragged edges: clamp the tile start so the loads stay inside the buffers. The extra rows/columns are recomputed and
+     * then not stored, which is cheaper than a bounds check inside the cooperative load (which cannot diverge per lane). */
+    const uint r0 = (row0 + uint(CM) > pc.n_rows) ? (pc.n_rows - uint(CM)) : row0;
+    const uint t0 = (tok0 + uint(CN) > pc.nn) ? (pc.nn - uint(CN)) : tok0;
+
+    for (uint k = 0; k < pc.n_in; k += uint(CK)) {
+        coopMatLoad(mA, w, r0 * pc.n_in + k, pc.n_in, gl_CooperativeMatrixLayoutRowMajor);
+        /* B is [nn][n_in] and must act as K x N: column-major with row pitch n_in gives (k, n) = x[t0+n][k]. */
+        coopMatLoad(mB, xq, t0 * pc.n_in + k, pc.n_in, gl_CooperativeMatrixLayoutColumnMajor);
+        mC = coopMatMulAdd(mA, mB, mC);
+    }
+
+    /* Same clamping story on the way out; the column-major store lands element (row, tok) at y[tok*n_rows + row]. */
+    coopMatStore(mC, y, r0 + t0 * pc.n_rows, pc.n_rows, gl_CooperativeMatrixLayoutColumnMajor);
+}
