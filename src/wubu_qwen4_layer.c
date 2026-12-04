@@ -186,6 +186,7 @@ int wubu_qwen4_layer_moe(const wubu_q4_layer_t *L, const wubu_q4_dims_t *d,
     q4_stage("ssm_out", block, (size_t) NE);
 
     if (!wubu_hc_combine(streams, block, inject, streams, NE, HC)) return 0;
+    q4_dump("hc_combine_attn", streams, (size_t) HC * NE);   /* ref calls this the first hc_combine */
 
     /* ---- feed-forward half: mix -> router -> experts (+ shared expert) -> combine ---- */
     if (!wubu_hc_mix(streams, L->hc_ffn_norm, L->hc_ffn_down_inject, L->hc_ffn_up, mixed, inject, hcscratch,
@@ -202,6 +203,7 @@ int wubu_qwen4_layer_moe(const wubu_q4_layer_t *L, const wubu_q4_dims_t *d,
     q4_dump("ffn_out", block, (size_t) NE);
     q4_stage("inject", inject, (size_t) HC_LR);
     if (!wubu_hc_combine(streams, block, inject, streams, NE, HC)) return 0;
+    q4_dump("hc_combine", streams, (size_t) HC * NE);   /* the block's output residual */
     q4_stage("final_streams", streams, (size_t) HC * NE);
     return 1;
 }

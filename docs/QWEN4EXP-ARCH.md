@@ -312,3 +312,36 @@ Layer regression after the extraction: `Q4 LAYER RUN OK`, `Q4 LAYER GATE PASSED`
 
 Next: PLE. `build_ple` is applied to the residual on every layer, so a full layer-0 parity run needs it; until then the parity tools take the reference's
 own intermediate tensors as inputs, which is enough to certify each subsystem independently.
+
+## Layer 0 verified end to end: a whole Qwen4 recurrent block against the reference
+
+`qwen4exp.ple.layers = [1]` -- PLE is applied to **layer 1 only**, not to every layer as I had assumed from the placement of
+`build_ple` in the graph. The measurement said so first (feeding the plain embedding reproduced the reference's `hc_mixed` with
+`max|d| 0.000000`), and the metadata confirms it. Layer 0 therefore needs no PLE, and it is now complete:
+
+```
+tensor            ref_rms     our_rms     max|d|     cos
+hc_norm           1.287390    1.287390    0.000002   1.000000
+hc_mixed          0.795337    0.800472    1.198221   0.998527
+qkvz              2.603392    2.713313    2.683477   0.998773
+q_pre             0.088388    0.088388    0.114059   0.995030
+v_pre             0.067500    0.072727    0.196421   0.997370
+final_output      0.221471    0.209645    0.327118   0.998338
+ffn_moe_out       0.058578    0.060608    0.014512   0.999405
+ffn_out           0.091697    0.094640    0.048803   0.999654
+hc_combine (attn) 0.027841    0.026089    0.029778   0.998709
+l_last (block)    0.085001    0.086884    0.071173   0.999272
+```
+
+That is the whole block -- grouped-norm hyper-connection mix, conv, gated delta rule, gated norm, ssm_out, hyper-connection
+combine, routed experts, shared expert -- on the published weights, agreeing with llama.cpp at `cos 0.9993` on the output. The delta
+core, run on the reference's own inputs, is exact (`max|d| 0.000000`), and the shared-expert gate matches to the last digit
+(0.415130 both sides), so the residual everywhere else is the reference's quantised-activation matvec, which our exact-f32 path does
+not have.
+
+Two stage-naming traps worth recording, because both produced a false alarm before they produced a number: the reference emits
+`hc_combine` once per layer (the attention half only) while the block's output is `l_last`, and its callback naming means a duplicate
+name silently overwrites the previous dump unless the dumper keeps a per-name counter.
+
+Next: layer 1 -- the first layer that takes PLE -- then the remaining 39 layers and a whole-model logit comparison against the
+reference's `argmax 381 (logit 16.448112)`.
