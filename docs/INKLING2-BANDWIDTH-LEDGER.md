@@ -9452,3 +9452,25 @@ verified, and the crash site is identified but not yet fixed.
 
 Lesson, recorded because it cost a wrong commit: **a lane call returning 0 is not a slow call.** Count successes, not
 attempts, before attributing time to a dispatch.
+
+## The K upload succeeds and then the dispatch kills the process
+
+Narrowed with a counter at the cache, not a theory:
+
+```
+VNEW id=1801090752 ty=14 rows=3072 n_in=2304      <- cache_upload returned an entry
+Segmentation fault
+```
+
+So `cache_upload` is NOT the fault (my previous guess -- buffer sizing -- was wrong; `wpr = nblk*8` is `n_in/4`
+words for a K row too, and `sbytes = n_rows*nblk*16` covers `[a0,b0,a1,b1]` per block). The entry is built, the repack
+runs, the buffers are allocated, and the process dies in the DISPATCH or the output copy that follows.
+
+Two facts worth keeping from this run:
+
+- **The repack costs ~69 ms per tensor** (0.15 tok/s over 96 projections a token). That is a one-time cost per tensor
+  (48 tensors, ~3.3 s on the first token) *provided* the cache holds -- acceptable, and invisible after the first token.
+- **The token stream is exactly the oracle's** even through the affine path, at every point before the crash.
+
+Next: run the crashing configuration under the validation layer (`VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation`) and
+read the VUID, rather than guessing at the dispatch a fourth time.

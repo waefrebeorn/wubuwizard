@@ -1072,7 +1072,7 @@ int wubu_vk_matvec(int64_t tensor_id, const void *rows, int ty, int n_rows, int 
     /* Two independent opt-ins, because the two call sites have opposite economics: the head is ONE 201024-row dispatch
      * where the card wins 3.9x, the layer projections are 203 small dispatches where it loses. A single flag forced
      * both, and the loss swamped the win (measured 4.32 tok/s against 8.00). */
-    if (!getenv("IN2_VK") && !getenv("IN2_VK_HEAD")) return 0;
+    if (!getenv("IN2_VK") && !getenv("IN2_VK_HEAD") && !getenv("IN2_K_GPU")) return 0;
     if (n_rows <= 0 || n_rows > VK_LANE_MAX_ROWS || n_in <= 0 || n_in > VK_LANE_MAX_IN || (n_in % 32)) return 0;
     if (ty != 8 && ty != 23 && ty != 12 && ty != 13 && ty != 14) return 0;
 
@@ -1080,6 +1080,9 @@ int wubu_vk_matvec(int64_t tensor_id, const void *rows, int ty, int n_rows, int 
     entry *e = cache_get(tensor_id);
     if (!e) {
         e = cache_upload(tensor_id, rows, ty, n_rows, n_in, nblk);
+        if (getenv("IN2_KDBG")) { static long mc, hc;
+            if (!e) { if (mc++ < 4) fprintf(stderr, "VMISS id=%lld ty=%d rows=%d n_in=%d upload=NULL cache_n=%d\n", (long long) tensor_id, ty, n_rows, n_in, L.cache_n); }
+            else { if (hc++ < 3) fprintf(stderr, "VNEW id=%lld ty=%d rows=%d n_in=%d\n", (long long) tensor_id, ty, n_rows, n_in); } }
         if (!e) return 0;
     } else {
         L.hits++;
