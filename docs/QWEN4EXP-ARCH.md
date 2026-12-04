@@ -982,3 +982,32 @@ Three things the shape information alone did not reveal, and that would have pro
 
 **Process note, since this is the second time today:** an absence must be established by naming the thing that would exist if it existed, not by
 the first search that fails to mention it. `qwen4exp.cpp` was one fetch away the whole time.
+
+### RETRACTION: the MTP "owners" are ORPHANED SOURCE, not a working subsystem
+
+The earlier entry says "three owners already exist" and the port is a wiring job. Checking the build rather than the filenames says otherwise:
+
+```
+wubu_hc.c            Makefile refs: 0    src/wubu_hc.o: absent
+wubu_qwen4_layer.c   Makefile refs: 0    object: absent
+wubu_mtp.c           Makefile refs: 0    object: absent    (and nm finds no wubu_mtp_draft_forward in inkling_gen)
+```
+
+None of the three is compiled, and `include/wubu_model.h` -- the header `wubu_mtp.c` is written against -- **cannot compile at all**: it holds
+`moe_weights_t moe;` **by value**, while `moe_weights_t` exists in this tree only as a forward declaration in `wubu_model_fwd.h`
+(`grep 'struct moe_weights_t'` finds no definition anywhere). Adding the missing `#include "wubu_model_fwd.h"` makes it worse, not better: the
+type is then known but incomplete, so the by-value member is still illegal. A file listing in git is not a working subsystem, and I called these
+"owners" from a directory listing and a few `grep` hits -- the same error as concluding "no upstream MTP" from one search.
+
+What the live code actually uses: the MoE weights live in `include/wubu_qwen4_layer.h` as flat `const float *` bindings (`ffn_gate_shexp`,
+`ffn_up_shexp`, ...), not as a by-value struct. So `wubu_model.h` is a **stale generation** of the model layer, and the three orphan modules are
+written against it.
+
+**Consequence for the MTP work, honestly stated:** there is no compiled draft path to extend. The order of work is now
+1. decide the fate of `wubu_model.h` (repair its MoE member to match `wubu_qwen4_layer.h`, or retire the stale struct), because every orphan
+   module needs a header that compiles;
+2. wire `wubu_hc.c` and `wubu_qwen4_layer.c` into the build (the `wubu-module-registry` rule: wire orphaned modules, never delete them);
+3. only then the draft head, using the graph transcribed above.
+
+I reverted my own loader edit rather than leave unverified code in a file that does not build: `wubu_mtp.c` cannot be compiled today, so any change
+in it is unproven by construction. The transcription in the previous entry stands -- it came from a file that does compile, upstream's.
