@@ -485,3 +485,24 @@ is right too, and `theta_i = freq_base^(-i / (rope_dim/2))` with `freq_base = 1e
 Full-attention block status: q/gate split (per-head interleaved), GQA broadcast (blocked, h/8), gate placement (after attention), per-head
 norms, and now RoPE (NeoX halves over 64 of 256 dims) are all verified. What remains for that block is the attention itself beyond
 position 0 -- a softmax over more than one key -- and the indexer layers.
+
+## Attention over a real key set: softmax, scale and mask all exact
+
+Position 0 could not test attention (one key makes softmax 1 and the output v). Position 1 of a two-token prompt is the smallest case
+that exercises the score, the mask and the normalisation together, and it is checked against the reference's own post-rope `Qcur`,
+`Kcur` and `Vcur`, so the comparison is attention arithmetic and nothing else.
+
+```
+attn pos: scale 1/sqrt(256)    our_rms= 0.353472 ref_rms= 0.353469 max|d|= 0.000585 cos= 1.000000
+attn pos: scale 1 (control)    our_rms= 0.375091 ref_rms= 0.353469 max|d|= 1.096268 cos= 0.974958
+```
+
+The control matters: without the `1/sqrt(head_dim)` scale the output is only 2.5% wrong in rms and still correlates 0.975, which is
+exactly the kind of error that survives a casual look. With it, `max|d| 0.000585` on a 4096-wide tensor.
+
+The full-attention block is therefore verified end to end at the arithmetic level: q/gate split (per-head interleaved), per-head q/k
+norms, IMRoPE (NeoX halves over 64 of 256), blocked GQA (`h / 8`), causal softmax with the `1/sqrt(d)` scale, and the sigmoid gate
+applied to the attention output before the projection.
+
+Still open in that block: the `attn_output` projection is loaded but not yet compared, and the layers that carry an indexer
+(11, 15, ...: `indexer.q_proj`, `k_proj`, `q_norm`, `k_norm` plus a pooled top-k selection) are untouched.

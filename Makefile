@@ -1662,6 +1662,9 @@ q4_layer_test: tools/q4_layer_test.c src/wubu_q4_ffn.c src/wubu_qwen4_layer.c sr
 
 # Bind the published Qwen4-35B-A3B GGUF's blk.N tensors to the engine's layer geometry (no arithmetic).
 # Run ONE real Qwen4 recurrent layer on the published weights (dequantises blk.N, no oracle yet).
+q4_attn2_parity: tools/q4_attn2_parity.c
+	$(CC) $(CFLAGS) -Iinclude -Isrc -o $@ $^ $(LDFLAGS) -lm
+
 q4_rope_parity: tools/q4_rope_parity.c
 	$(CC) $(CFLAGS) -Iinclude -Isrc -o $@ $^ $(LDFLAGS) -lm
 
