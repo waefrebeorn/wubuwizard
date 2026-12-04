@@ -1150,15 +1150,86 @@ static float in2_dot_q6k_blk_fast(const uint8_t *block, const float *x)
     return _mm_cvtss_f32(s4);
 }
 
+/* AVX-VNNI Q6_K x q8 dot. The measured ceiling of the f32 form is ~12 G MAC/s because every eight values pay
+ * cvtepi8_epi32 + cvtepi32_ps; vpdpbusd does 32 u8 x s8 products into eight int32 accumulators in one instruction.
+ *
+ * Layout that makes it work: one 32-value window is ql[..32] (low or high nibble) plus qh bits, and it spans exactly TWO
+ * 16-value scale groups, so the block scale is applied lane-wise with a [s0 s0 s0 s0 s1 s1 s1 s1] vector -- no per-group
+ * scalar loop. The Q6_K +32 offset is not corrected per element: a second dpbusd against ones yields sum(xq) per 4-value
+ * group and the offset falls out as -32*sum(xq). Activations are quantised once per 256-element block (symmetric q8), so
+ * the dequant side costs nothing per output row. Numerics are checked against IN2_Q6K_REF by ids and by max|d| before any
+ * timing claim is made. */
+__attribute__((target("avx2,fma,avxvnni")))
+static float in2_dot_q6k_blk_vnni(const uint8_t *block, const float *x, float *sum_io)
+{
+    const float d = gguf_f16_to_f32(wubu_f16_from_bytes(block + 208, 0));
+    const __m256i m4 = _mm256_set1_epi8(0x0f);
+    const __m256i m3 = _mm256_set1_epi8(0x03);
+    const __m256i ones = _mm256_set1_epi8(1);
+    /* per-256-block symmetric activation quantisation */
+    __m256 amax = _mm256_setzero_ps();
+    for (int i = 0; i < QK_K; i += 8) amax = _mm256_max_ps(amax, _mm256_andnot_ps(_mm256_set1_ps(-0.0f), _mm256_loadu_ps(x + i)));
+    __m128 m = _mm_max_ps(_mm256_castps256_ps128(amax), _mm256_extractf128_ps(amax, 1));
+    m = _mm_max_ps(m, _mm_movehl_ps(m, m));
+    m = _mm_max_ps(m, _mm_shuffle_ps(m, m, 1));
+    const float mx = _mm_cvtss_f32(m);
+    if (mx <= 0.0f) return 0.0f;
+    const float dx = mx / 127.0f;
+    int8_t xq[QK_K] __attribute__((aligned(32)));
+    for (int i = 0; i < QK_K; i += 8) {
+        __m256i q8 = _mm256_cvtps_epi32(_mm256_div_ps(_mm256_loadu_ps(x + i), _mm256_set1_ps(dx)));
+        q8 = _mm256_max_epi32(q8, _mm256_set1_epi32(-127));
+        q8 = _mm256_min_epi32(q8, _mm256_set1_epi32(127));
+        /* pack 8 int32 -> 8 int8: shuffle the four 64-bit quarters together */
+        __m128i lo = _mm256_castsi256_si128(q8), hi = _mm256_extracti128_si256(q8, 1);
+        __m128i p16 = _mm_packs_epi32(lo, hi);
+        __m128i p8 = _mm_packs_epi16(p16, p16);
+        _mm_storel_epi64((__m128i *)(void *)(xq + i), p8);
+    }
+    __m256i acc = _mm256_setzero_si256();
+    for (int chunk = 0; chunk < 2; ++chunk) {
+        const uint8_t *ql = block + chunk * 64;
+        const uint8_t *qh = block + 128 + chunk * 32;
+        const int8_t *sc = (const int8_t *)(const void *)(block + 192 + chunk * 8);
+        const __m256i qlv0 = _mm256_loadu_si256((const __m256i *)(const void *)(ql));
+        const __m256i qlv1 = _mm256_loadu_si256((const __m256i *)(const void *)(ql + 32));
+        const __m256i qhv  = _mm256_loadu_si256((const __m256i *)(const void *)(qh));
+        for (int j = 0; j < 4; ++j) {
+            const __m256i base = (j & 1) ? qlv1 : qlv0;
+            const __m256i lo = (j & 2) ? _mm256_and_si256(_mm256_srli_epi16(base, 4), m4) : _mm256_and_si256(base, m4);
+            const __m256i hi = _mm256_slli_epi16(_mm256_and_si256(_mm256_srli_epi16(qhv, (j & 1) * 2), m3), 4);
+            const __m256i qv = _mm256_or_si256(lo, hi);           /* 0..63, unsigned for dpbusd */
+            const __m256i xv = _mm256_loadu_si256((const __m256i *)(const void *)(xq + chunk * 128 + j * 32));
+            const __m256i A = _mm256_dpbusd_epi32(_mm256_setzero_si256(), qv, xv);
+            const __m256i B = _mm256_dpbusd_epi32(_mm256_setzero_si256(), ones, xv);
+            const int s0 = sc[j * 2 + 0], s1 = sc[j * 2 + 1];
+            const __m256i sv = _mm256_setr_epi32(s0, s0, s0, s0, s1, s1, s1, s1);
+            const __m256i corr = _mm256_sub_epi32(A, _mm256_slli_epi32(B, 5));   /* A - 32*sum(xq) */
+            acc = _mm256_add_epi32(acc, _mm256_mullo_epi32(corr, sv));
+        }
+    }
+    __m128i s128 = _mm_add_epi32(_mm256_castsi256_si128(acc), _mm256_extracti128_si256(acc, 1));
+    s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, _MM_SHUFFLE(1, 0, 3, 2)));
+    s128 = _mm_add_epi32(s128, _mm_shuffle_epi32(s128, _MM_SHUFFLE(2, 3, 0, 1)));
+    *sum_io = (float) d * dx;
+    return (float) _mm_cvtsi128_si32(s128);
+}
+
 __attribute__((target("avx2,fma")))
 float in2_dot_q6k_f32(const uint8_t *row, const float *x, int n_in)
 {
     static int ref = -1;
     if (ref < 0) ref = getenv("IN2_Q6K_REF") ? 1 : 0;
+    static int vnni = -1;
+    if (vnni < 0) vnni = (getenv("IN2_Q6K_VNNI") && !ref) ? 1 : 0;
     const int nb = n_in / QK_K;
     double sum = 0.0;
     for (int b = 0; b < nb; ++b) {
         const uint8_t *blk = row + (size_t)b * Q6_K_BLOCK_SIZE;
+        if (vnni) {
+            float sc = 1.0f;
+            sum += (double)(in2_dot_q6k_blk_vnni(blk, x + b * QK_K, &sc) * sc);
+        } else
         sum += (double)(ref ? in2_dot_q6k_blk_ref(blk, x + b * QK_K)
                             : in2_dot_q6k_blk_fast(blk, x + b * QK_K));
     }

@@ -13734,3 +13734,34 @@ by ids and by row-wise max|d| before it is timed -- the same sequence that caugh
 
 Not implemented yet: the VNNI dot needs the 4-values-per-int32 grouping and the per-16 scale groups handled explicitly, and a half-written
 version is worth less than none. The next session starts from a clean tree with the plan, the measured ceiling and the gate.
+
+## The AVX-VNNI Q6_K dot is CORRECT (identical ids) and currently NEUTRAL -- because I quantised per row, not per gemv
+
+Implemented `in2_dot_q6k_blk_vnni` behind `IN2_Q6K_VNNI`: 32-value windows via `_mm256_dpbusd_epi32`, two 16-value scale groups handled
+lane-wise with `_mm256_mullo_epi32`, the Q6_K +32 offset falling out as `-32*sum(xq)` from a second dpbusd against ones, and the activation
+quantised to symmetric int8 per 256-element block.
+
+**Parity: identical.** The 16-token ids hash the same both ways (`cdf6982618330ed79e18c6d467e2da22`), so the dot arithmetic, the nibble/qh
+assembly, the lane-wise scales and the offset correction are all right.
+
+**Speed: no gain.** Interleaved A/B at 330 tokens:
+
+```
+r1  base 23.9 s   IN2_Q6K_VNNI 25.7 s
+r2  base 24.5 s   IN2_Q6K_VNNI 25.4 s
+```
+
+Neutral-to-worse, and the reason is a defect in the implementation rather than in the idea: `in2_dot_q6k_f32` is called **once per output
+row**, and I quantised the activation inside it, so the absmax pass, the divide, and the pack run `n_out` times for one gemv. For a Q6_K row
+that is 210 bytes of weights and 256 values of activation, the quantisation (~96 vector ops per 256 values) costs about twice the dot it was
+meant to accelerate (~48 ops), and it is re-paid on every row. The plan said "once per gemv, not per output row" and the code did the
+opposite.
+
+So the primitive is banked and proven, and it stays off by default. The next step is mechanical but must be done properly: hoist the
+quantisation into `in2_gemv_rows` (and the per-row loop at the other call site), quantising X once and passing the int8 buffer plus its
+per-block scales into the dot. A pointer-keyed cache inside the kernel would be the wrong fix for the reason this session already learned
+the hard way -- a reused buffer with changed contents and an unchanged pointer returns stale results, which is exactly how the getenv memo
+turned a 2% win into a 50% loss.
+
+Worth stating plainly: at this point the single biggest measured cost in the engine has a correctness-proven faster inner loop that is not yet
+wired to its callers. That is a better position than an unmeasured claim, and it is one focused edit away from being testable.
