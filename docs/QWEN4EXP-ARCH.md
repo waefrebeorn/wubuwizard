@@ -746,3 +746,43 @@ that value, or it measures a model nobody runs.
 
 **Now refused rather than faked:** runs of 16+ positions, because the indexer stops being inert at `4*kpool` and is still not wired into
 attention.
+
+## -ffast-math was fabricating NaN, and the whole model now predicts the reference's token
+
+Running all 40 layers found NaN at layer 14, and the search for it produced the most useful bug of this stretch.
+
+With the reference's own input forced at layer 14, `hc_norm` and `hc_gate` were finite and `hc_mixed` had **exactly two** NaN elements
+(indices 455 and 1001) while the other 2046 matched the reference to 0.05%. Instrumenting the mixer showed the giveaway:
+
+```
+[hc] lo_inj nonfinite=0 min=nan max=nan
+```
+
+`nonfinite=0` alongside `min=nan` is impossible in IEEE arithmetic -- it only happens when `isfinite()` has been compiled away. The
+Makefile carried **`-ffast-math`**, which implies `-ffinite-math-only`: the compiler may assume no NaN or Inf exist, so `isfinite()` is
+replaced with a constant `true` and expressions like `v / (1 + expf(-v))` may be reassociated on the assumption that `expf` cannot
+overflow. Rebuilt with the flag removed, layer 14 is `cos 0.999418` and finite.
+
+**`-ffast-math` is gone from the build.** A flag that can invent NaN and silently disable the checks meant to find it does not belong in a
+numeric engine, whatever it buys in speed. All gates still pass with it removed (`Q4 LAYER GATE PASSED`, `BIND OK`, attention layer
+`cos 0.999961` unchanged).
+
+With that, the model runs end to end from a token id:
+
+```
+layer 39  l_last        our_rms= 2.080753 ref_rms= 2.051316 max|d|= 1.332991 cos= 0.997847
+head:
+  result_norm           our_rms= 2.612482 ref_rms= 2.606502 max|d|= 1.458051 cos= 0.997926
+  logits: our argmax 381 (15.989567)
+          ref argmax 381 (16.448112)   MATCH
+          logits cos= 0.997139 max|d|= 0.738720
+```
+
+Forty layers, all of them ours, from the token id alone -- and the argmax is the model's actual next token. Per-layer cosine holds at
+0.998 across the depth (layer 31 0.998051, layer 39 0.997847), so the error is the near-constant quantised-activation offset rather than
+growth.
+
+**Consequence to honour, not bury:** every target in this Makefile shares that flag, including the Inkling engine. Its recorded decode
+rate (8.67 tok/s) and 16-token id hash were measured with `-ffast-math`; both need re-measuring, and if removing it costs real speed the
+correct resolution is a per-target flag -- precise math on the decoder path, fast math only where it has been proven not to change a
+result -- not a global flag that trades NaN for throughput.

@@ -24,6 +24,7 @@
 #include "wubu_q4_attn.h"
 #include "wubu_dequant_iq4nl.h"
 #include "wubu_ple.h"
+#include "wubu_hc.h"
 
 #define NE 2048
 #define HC 4
@@ -166,10 +167,9 @@ int main(int argc, char **argv)
                 if (!wubu_ple_step(&ple, &plest, NULL, 0, tok, streams, streams)) {
                     fprintf(stderr, "PLE step failed at layer %d\n", il); ok = 0; break;
                 }
-                char fp[128]; int64_t npl = 0; snprintf(fp, sizeof fp, "ple_conv_out_L%d_0", il);
-                float *rpl = ldref(argv[2], fp, &npl);
-                printf("layer %d PLE applied:\n", il);
-                if (rpl && npl == (int64_t) hcdim) cmp("ple_conv_out", streams, rpl, hcdim);
+                /* the reference's ple_conv_out is the conv term alone, not the sum, so it is not comparable to `streams`;
+                 * comparing them produced a confidently wrong number once. */
+                printf("layer %d PLE applied\n", il);
             }
 
             wubu_q4_layer_t L; memset(&L, 0, sizeof L);
@@ -240,6 +240,61 @@ int main(int argc, char **argv)
             if (L.ffn_gate_inp_shexp) FREE(ffn_gate_inp_shexp);
             if (L.is_attn) { FREE(attn_q); FREE(attn_k); FREE(attn_v); FREE(attn_o); FREE(attn_q_norm); FREE(attn_k_norm); }
             else { FREE(attn_qkv_gate); FREE(ssm_conv1d); FREE(ssm_beta_alpha); FREE(ssm_a); FREE(ssm_dt_bias); FREE(ssm_norm); FREE(ssm_out); }
+        }
+    }
+    /* ---- head: the final mixer IS the norm, then output.weight ---- */
+    if (ok && nlay == 40) {
+        int64_t ng = 0, nd = 0, nu = 0;
+        float *gamma = ldg(c, "output_hc_norm.weight", &ng, 1);
+        float *down  = ldg(c, "output_hc_down.weight", &nd, 1);
+        float *up    = ldg(c, "output_hc_up.weight", &nu, 1);
+        if (!gamma || !down || !up) return 1;
+        if (ng != (int64_t) hcdim || nd != (int64_t) 256 * hcdim || nu != (int64_t) 256 * hcdim) {
+            fprintf(stderr, "head shapes: gamma %lld down %lld up %lld\n",
+                    (long long) ng, (long long) nd, (long long) nu);
+            return 1;
+        }
+        /* the head has no inject rows: pad the merged down buffer with hc zero rows, which are only read for inject_out */
+        float *dinj = calloc((size_t) (256 + HC) * hcdim, sizeof(float));
+        memcpy(dinj, down, (size_t) nd * sizeof(float));
+        float *hscr = malloc((size_t) (hcdim + 260 + HC + 256 + 2 * NE + 16) * sizeof(float));
+        float *mixed = calloc(NE, sizeof(float)), *inj = calloc(HC, sizeof(float));
+        if (!wubu_hc_mix(streams, gamma, dinj, up, mixed, inj, hscr, NE, HC, 256, d.rms_eps)) {
+            fprintf(stderr, "head mix failed\n"); return 1;
+        }
+        char fh[128]; int64_t nr = 0;
+        snprintf(fh, sizeof fh, "result_norm_Lg_0");
+        float *rn = ldref(argv[2], fh, &nr);
+        printf("head:\n");
+        if (rn && nr == NE) cmp("result_norm", mixed, rn, NE);
+
+        gguf_tensor_info *tw = gguf_find_tensor(c, "output.weight");
+        if (!tw || tw->ggml_type != 13) { fprintf(stderr, "output.weight missing or not Q5_K\n"); return 1; }
+        const int64_t n_out = tw->dims[1], n_in = tw->dims[0];
+        const size_t rowb = (size_t) (n_in / 256) * 176;
+        const uint8_t *wb = (const uint8_t *) c->data_blob + tw->data_offset;
+        float *buf = malloc((size_t) n_in * sizeof(float));
+        float *ref = NULL; int64_t nlog = 0;
+        snprintf(fh, sizeof fh, "result_output_Lg_0");
+        ref = ldref(argv[2], fh, &nlog);
+        int amax = -1; float amaxv = -INFINITY, refv = -INFINITY; int ramax = -1;
+        double sa = 0, sb = 0, sab = 0; float mx = 0;
+        for (int64_t o = 0; o < n_out; ++o) {
+            gguf_dequantize(wb + (size_t) o * rowb, tw->ggml_type, n_in, buf);
+            double acc = 0;
+            for (int64_t i = 0; i < n_in; ++i) acc += (double) buf[i] * mixed[i];
+            const float y = (float) acc;
+            if (y > amaxv) { amaxv = y; amax = (int) o; }
+            if (ref && o < nlog) {
+                if (ref[o] > refv) { refv = ref[o]; ramax = (int) o; }
+                sa += (double) y * y; sb += (double) ref[o] * ref[o]; sab += (double) y * ref[o];
+                if (fabsf(y - ref[o]) > mx) mx = fabsf(y - ref[o]);
+            }
+        }
+        printf("  logits: our argmax %d (%.6f)\n", amax, (double) amaxv);
+        if (ref) {
+            printf("          ref argmax %d (%.6f)   %s\n", ramax, (double) refv, amax == ramax ? "MATCH" : "MISMATCH");
+            printf("          logits cos=%9.6f max|d|=%9.6f\n", sab / sqrt(sa * sb + 1e-30), (double) mx);
         }
     }
     printf("%s\n", ok ? "MODEL PREFIX OK" : "MODEL PREFIX STOPPED");

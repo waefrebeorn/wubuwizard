@@ -23,6 +23,8 @@
 #include "wubu_hc.h"
 
 #include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 
 /* y = W @ x for a [rows][cols] weight (row-major, cols contiguous) */
@@ -59,6 +61,18 @@ int wubu_hc_mix(const float *x, const float *gamma, const float *w_down_inject, 
     const float invhc = 1.0f / (float) hc;
     for (int r = 0; r < hc_lr + hc; ++r) lo_inj[r] *= invhc;
 
+    /* IN2_HC_DEBUG: locate a non-finite value by stage. A NaN in `mixed` with clean inputs means one intermediate
+     * overflowed, and the two candidates (the low-rank projection and the silu) are otherwise indistinguishable. */
+    if (getenv("IN2_HC_DEBUG")) {
+        int nf = 0; float lo_min = 0, lo_max = 0;
+        for (int r = 0; r < hc_lr + hc; ++r) {
+            if (!isfinite(lo_inj[r])) nf++;
+            if (lo_inj[r] < lo_min) lo_min = lo_inj[r];
+            if (lo_inj[r] > lo_max) lo_max = lo_inj[r];
+        }
+        fprintf(stderr, "[hc] lo_inj nonfinite=%d min=%.3f max=%.3f\n", nf, (double) lo_min, (double) lo_max);
+    }
+
     /* 3. silu on the low-rank part, then the up projection to hc_dim */
     float *lo = scratch + (size_t) hc * n_embd + hc_lr + hc;
     for (int r = 0; r < hc_lr; ++r) {
@@ -68,6 +82,15 @@ int wubu_hc_mix(const float *x, const float *gamma, const float *w_down_inject, 
     const int hc_dim = hc * n_embd;
     float *gate = scratch + (size_t) hc * n_embd + hc_lr + hc + hc_lr;   /* hc_dim */
     hc_matvec(w_up, lo, hc_dim, hc_lr, gate);
+    if (getenv("IN2_HC_DEBUG")) {
+        int nf = 0; float g_min = 0, g_max = 0;
+        for (int i = 0; i < hc_dim; ++i) {
+            if (!isfinite(gate[i])) nf++;
+            if (gate[i] < g_min) g_min = gate[i];
+            if (gate[i] > g_max) g_max = gate[i];
+        }
+        fprintf(stderr, "[hc] gate nonfinite=%d min=%.3f max=%.3f\n", nf, (double) g_min, (double) g_max);
+    }
 
     /* 4. gate each stream, then collapse by the mean */
     for (int i = 0; i < n_embd; ++i) mixed[i] = 0.0f;
