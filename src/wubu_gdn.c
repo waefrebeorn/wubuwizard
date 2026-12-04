@@ -49,7 +49,10 @@ int wubu_gdn_step(const float *q, const float *k, const float *v, const float *z
     const int ratio = n_v_head / n_k_head;
 
     for (int h = 0; h < n_v_head; ++h) {
-        const int kh = h / ratio;                    /* the k-head this v-head reads */
+        /* the k-head this v-head reads: h % n_k_head, NOT h / ratio. ggml_compute_forward_gated_delta_net_one_chunk
+         * does `ik1 = iv1 % nek1`, so v-heads 0..15 read k-heads 0..15 and 16..31 repeat them; h/ratio would pair
+         * v-head 0 and 1 onto k-head 0, which correlated 0.969 and 47% too large against the reference output. */
+        const int kh = h % n_k_head;
         const float *qh = q + (size_t) kh * d_k;
         const float *kk = k + (size_t) kh * d_k;
         const float *vh = v + (size_t) h * d_v;
@@ -101,7 +104,7 @@ int wubu_gdn_step_ref(const float *q, const float *k, const float *v, const floa
     if (!q || !k || !v || !beta_raw || !alpha_raw || !A_log || !dt_bias || !state || !y || !out) return 0;
     const int ratio = n_v_head / n_k_head;
     for (int h = 0; h < n_v_head; ++h) {
-        const int kh = h / ratio;
+        const int kh = h % n_k_head;
         const float *qh = q + (size_t) kh * d_k;
         const float *kk = k + (size_t) kh * d_k;
         const float *vh = v + (size_t) h * d_v;

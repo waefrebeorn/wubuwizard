@@ -50,7 +50,7 @@ int wubu_hc_mix(const float *x, const float *gamma, const float *w_down_inject, 
         double ss = 0.0;
         for (int i = 0; i < n_embd; ++i) ss += (double) xs[i] * xs[i];
         const float inv = 1.0f / sqrtf((float) (ss / (double) n_embd) + eps);
-        for (int i = 0; i < n_embd; ++i) xn[(size_t) s * n_embd + i] = xs[i] * inv * gamma[(size_t) i * hc + s];
+        for (int i = 0; i < n_embd; ++i) xn[(size_t) s * n_embd + i] = xs[i] * inv * gamma[(size_t) s * n_embd + i];
     }
 
     /* 2. the merged down+inject matvec, scaled by 1/hc */

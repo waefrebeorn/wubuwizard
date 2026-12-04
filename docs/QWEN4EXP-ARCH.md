@@ -226,3 +226,64 @@ Still not parity. What is established is that our two most load-bearing formulas
 what the earlier "runs but means nothing" state was missing. The remaining comparison needs per-stage tensors from the reference (llama.cpp's `cb()` callbacks
 name exactly the stages we instrument: `beta_alpha`, `a_softplus`, `gate`, `conv_output_silu`, `q_conv_predelta`, `state_predelta`, `final_output`), so the
 next step is to build llama.cpp and dump those, rather than to write a second implementation from the same reading.
+
+## Parity against llama.cpp: one oracle, three real bugs, and a bit-exact delta core
+
+The oracle for this architecture is on disk after all: `opt/llama-q4` (llama.cpp master, cloned because the vendored copy is from 2026-12-01 and rejects the model with
+`unknown pre-tokenizer type: 'qwen4'`; upstream added it afterwards). The tree has no `llama-eval-callback` tool, but the machinery it needs is there --
+`llama_context_params.cb_eval` plus `llm_graph_context::cb()`, which names every instrumented tensor `"<name>-<layer>"`. `tools/q4_ref_dump.cpp` supplies that callback,
+decodes one token, and writes the named tensors as f32.
+
+```
+model: n_layer=40 n_embd=2048 experts=256
+argmax next token: 381 (logit 16.448112)
+```
+
+`tools/q4_gdn_parity.c` then runs **our** `wubu_gdn_step` on llama.cpp's own dumped tensors, and `IN2_Q4_DUMP=<dir>` writes our stage tensors for elementwise diffing.
+That combination found three real bugs in one pass.
+
+**1. Grouped-norm gamma was read transposed** (`wubu_hc.c`). `w_norm` is `[n_embd, hc]` broadcast over an `[n_embd, hc, nt]` tensor, so the gamma for stream `s`,
+channel `i` is at `s*n_embd + i`; we read `i*hc + s`. Confirmed by reconstruction: layout A reproduces llama.cpp's `hc_mixed` with `max|d| 0.000000`, layout B gives
+`max|d| 4.94` and `cos 0.911`. After the fix our `hc_norm` matches the reference to `max|d| 2e-6`.
+
+**2. ssm_conv1d was indexed transposed** (`wubu_gdn_prep.c`). The tensor is `ne0 = d_conv, ne1 = conv_dim` (measured `[4, 8192]`), so the weight for (channel, tap) is
+`t + d_conv*c`; we used `t*conv_dim + c`, reading a different channel's tap. This is exactly the bug that survives an L2 norm: `q_pre` had the right norm (0.088388 ==
+1/sqrt(128)) with the wrong direction (rel err 20), while `v_pre` -- not normalised -- was 35% low. After the fix `v_pre cos 0.99737`, `q_pre cos 0.99503`.
+
+**3. The v-head to k-head map was wrong** (`wubu_gdn.c`). We used `kh = h / ratio` (v-heads 0,1 -> k-head 0). `ggml_compute_forward_gated_delta_net_one_chunk`
+does `ik1 = iv1 % nek1`, so v-heads 0..15 read k-heads 0..15 and 16..31 repeat. With the wrong map the delta output correlated 0.969 and was 47% too large; with the
+right one:
+
+```
+raw y          our_rms= 0.000944 ref_rms= 0.221471 cos=0.48349      (raw is pre-scale, not comparable)
+norm+gate      our_rms= 0.221471 ref_rms= 0.221471 max|d|=0.000000 cos=1.00000
+```
+
+The recurrence is **bit-exact** against llama.cpp given identical inputs. Also aligned: `ggml` applies `1/sqrt(S_v)` inside the op, so `qscale` is `1/sqrt(d_k)`.
+
+What the reference also settled, by reading rather than assuming: `conv_input = concat(state, x^T, 0)` so the newest token is the LAST tap (our order was right); decay is a
+uniform `exp(g_h)` per head applied BEFORE the delta; `delta[j] = (v[j] - sum_i S[i][j]k[i]) * beta`; `S[i][j] += k[i]*delta[j]`; `attn[j] = sum_i S[i][j]q[i] * scale`.
+
+### Where the layer stands
+
+```
+hc_norm      max|d| 2e-6                     (exact)
+hc_mixed     cos 0.998527  rms 0.800472 vs 0.795337
+qkvz         cos 0.998773  rms 2.713313 vs 2.603392
+q_pre        cos 0.995030
+v_pre        cos 0.997370
+final_output cos 0.998338  rms 0.209645 vs 0.221471
+```
+
+The residual is not our arithmetic. Rebuilding the whole hyper-connection path in numpy from gguf-py dequantisations reproduces **our** C numbers exactly
+(`mixed rms 0.800472`, `max|d| 1.198220`), and our Q4_K dequantiser is bit-exact against gguf-py on a 25M-element tensor (`max|d| 0.000000`, `cos 1.0`). Meanwhile
+`W @ hc_mixed_ref` reproduces llama.cpp's `qkvz` to `max|d| 0.083`. So both sides compute their own tensors consistently, and they differ because llama.cpp's quantised
+matvec quantises activations while ours is exact f32. Sub-1% per stage, which the nonlinear recurrence then amplifies to 5% at `final_output`.
+
+That makes "parity with llama.cpp" the wrong target for a quantised model: the honest oracle is an exact-f32 reconstruction from the same weights, which we now have and
+match. llama.cpp remains the authority on *semantics* -- and on that it just caught three bugs.
+
+Regressions: `GDN GATE PASSED`, `Q4 LAYER GATE PASSED`, Inkling ids `cdf6982618330ed79e18c6d467e2da22`.
+
+Next: PLE (`build_ple` is added to the residual every layer, so layer 0's real input differs from the plain embedding), then MoE routing parity (`build_moe_ffn` with
+`norm_w=true`, softmax, `expert_weights_scale`), then the remaining layers and a full-model logit comparison against the reference's `argmax 381`.

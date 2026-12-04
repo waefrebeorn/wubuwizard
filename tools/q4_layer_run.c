@@ -82,6 +82,24 @@ int main(int argc, char **argv)
     const size_t nstream = (size_t)d.hc * d.n_embd;
     const size_t nstate = wubu_qwen4_state_floats(&d);
     const size_t nscr = wubu_qwen4_scratch_floats(&d);
+    /* IN2_Q4_DUMPT=<out.f32>[.<name>]: dump one dequantised tensor so the dequantiser can be diffed against an
+     * independent implementation (gguf-py) instead of being trusted. */
+    if (getenv("IN2_Q4_DUMPT")) {
+        const char * spec = getenv("IN2_Q4_DUMPT");
+        char path[512], nm[128];
+        const char * dot = strchr(spec, ':');
+        snprintf(path, sizeof path, "%.*s", dot ? (int)(dot - spec) : (int) strlen(spec), spec);
+        snprintf(nm, sizeof nm, "%s", dot ? dot + 1 : "blk.0.attn_qkv_gate.weight");
+        gguf_tensor_info * ti = gguf_find_tensor(ctx, nm);
+        if (!ti) { fprintf(stderr, "DUMPT: no tensor %s\n", nm); return 2; }
+        int64_t n = 1; for (int dd = 0; dd < (int)ti->n_dims; ++dd) n *= ti->dims[dd];
+        size_t nn = (size_t) n; (void) nn;
+        float * t = malloc((size_t) n * sizeof(float));
+        if (!gguf_read_tensor_f32(ctx, ti, t, n)) { fprintf(stderr, "DUMPT: dequant failed\n"); return 2; }
+        FILE * o = fopen(path, "wb"); fwrite(t, sizeof(float), n, o); fclose(o);
+        printf("DUMPT %s n=%zu -> %s\n", nm, n, path);
+        free(t);
+    }
     printf("dims: embd=%d hc=%d lr=%d experts=%d/%d ff=%d  streams=%zu state=%zu scratch=%zu (%.1f MB)\n",
            d.n_embd, d.hc, d.hc_lr, d.n_expert_use, d.n_expert, d.n_ff_exp, nstream, nstate, nscr,
            (double)nscr * 4 / 1e6);
@@ -94,6 +112,28 @@ int main(int argc, char **argv)
     if (!a || !b || !st1 || !st2 || !sc) { fprintf(stderr, "alloc failed\n"); return 1; }
     /* Deterministic, non-trivial input: identical for both runs so a difference can only come from the layer. */
     for (size_t i = 0; i < nstream; ++i) { a[i] = b[i] = sinf((float)i * 0.017f) * 0.5f; }
+    /* IN2_Q4_IN=<file>: one f32 vector of n_embd floats -- layer 0's real input embedding, replicated across the hc
+     * streams. Parity against llama.cpp is only meaningful on the same input, so the synthetic vector has to be
+     * replaceable with the reference's own. */
+    const char * inf = getenv("IN2_Q4_IN");
+    if (inf) {
+        FILE * fi = fopen(inf, "rb");
+        if (!fi) { fprintf(stderr, "cannot open %s\n", inf); return 2; }
+        /* either one n_embd vector (replicated across the hc streams, as hc_init does) or an already hc-wide one */
+        fseek(fi, 0, SEEK_END); const long fsz = ftell(fi); fseek(fi, 0, SEEK_SET);
+        const int wide = (fsz == (long) (nstream * sizeof(float)));
+        float * emb = malloc((size_t) (wide ? nstream : d.n_embd) * sizeof(float));
+        const size_t want = wide ? nstream : (size_t) d.n_embd;
+        if (fread(emb, sizeof(float), want, fi) != want) { fprintf(stderr, "short read %s\n", inf); return 2; }
+        fclose(fi);
+        if (wide) { memcpy(a, emb, nstream * sizeof(float)); memcpy(b, emb, nstream * sizeof(float)); }
+        else for (int s = 0; s < d.hc; ++s)
+            for (int i = 0; i < d.n_embd; ++i) { a[(size_t) s * d.n_embd + i] = emb[i]; b[(size_t) s * d.n_embd + i] = emb[i]; }
+        double ss = 0; float mx = 0;
+        for (int i = 0; i < d.n_embd; ++i) { ss += (double) emb[i] * emb[i]; if (fabsf(emb[i]) > mx) mx = fabsf(emb[i]); }
+        printf("input: %s n=%zu wide=%d rms=%.6f max=%.6f first=%.6f\n", inf, want, wide, sqrt(ss / d.n_embd), mx, (double) emb[0]);
+        free(emb);
+    }
 
     memset(sc, 0, nscr * sizeof(float));
     const int ok1 = wubu_qwen4_layer_moe(&L, &d, a, st1, sc);

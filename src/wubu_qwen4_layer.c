@@ -42,6 +42,20 @@
 #include <stddef.h>
 #include <string.h>
 
+/* IN2_Q4_DUMP=<dir>: write the stage tensors as f32 so they can be diffed against llama.cpp's dump of the same names.
+ * Comparing summary statistics by eye is how a 9% error looks like agreement; an elementwise diff is not ambiguous. */
+static void q4_dump(const char *name, const float *v, size_t n)
+{
+    const char *dir = getenv("IN2_Q4_DUMP");
+    if (!dir) return;
+    char path[512];
+    snprintf(path, sizeof path, "%s/our_%s.f32", dir, name);
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    fwrite(v, sizeof(float), n, f);
+    fclose(f);
+}
+
 /* IN2_Q4_STAGE: per-stage magnitudes. A layer that is finite and deterministic can still be numerically meaningless, which is
  * exactly what blk.0 produced on the real weights (max|y| 1.4e8). These prints say WHICH stage leaves the sane range. */
 static void q4_stage(const char *what, const float *v, size_t n)
@@ -134,6 +148,11 @@ int wubu_qwen4_layer_moe(const wubu_q4_layer_t *L, const wubu_q4_dims_t *d,
                      NE, HC, HC_LR, d->rms_eps)) return 0;
 
     q4_stage("hc_mix", mixed, (size_t) NE);
+    q4_dump("hc_mixed", mixed, (size_t) NE);
+    /* scratch holds xn first and gate at hc*NE + 2*(hc_lr+hc); dumped so the norm and the gate can be diffed
+     * separately instead of only their product. */
+    q4_dump("hc_norm", hcscratch, (size_t) HC * NE);
+    q4_dump("hc_gate", hcscratch + (size_t) HC * NE + 2 * (size_t) (HC_LR + HC), (size_t) HC * NE);
     q4_mv(L->attn_qkv_gate, mixed, d->conv_dim + d->n_v_head * d->d_v, NE, qkvz);
     q4_stage("qkvz", qkvz, (size_t) d->conv_dim + (size_t) d->n_v_head * d->d_v);
 
@@ -145,11 +164,19 @@ int wubu_qwen4_layer_moe(const wubu_q4_layer_t *L, const wubu_q4_dims_t *d,
     q4_stage("q/k/v", v, (size_t) d->n_v_head * d->d_v);
     q4_mv(L->ssm_beta_alpha, mixed, 2 * d->n_v_head, NE, ba_out);
     q4_stage("beta/alpha", ba_out, (size_t) 2 * d->n_v_head);
+    q4_dump("qkvz", qkvz, (size_t) d->conv_dim + (size_t) d->n_v_head * d->d_v);
+    q4_dump("z", z, (size_t) d->n_v_head * d->d_v);
+    q4_dump("beta_alpha", ba_out, (size_t) 2 * d->n_v_head);
+    q4_dump("q_pre", q, (size_t) d->key_dim);
+    q4_dump("k_pre", k, (size_t) d->key_dim);
+    q4_dump("v_pre", v, (size_t) d->n_v_head * d->d_v);
 
     q4_stage("state_in", delta_state, (size_t) d->n_v_head * d->d_v * d->d_k);
     if (!wubu_gdn_step(q, k, v, z, beta, alpha, L->ssm_a, L->ssm_dt_bias, delta_state, y, yout,
-                       d->n_v_head, d->n_k_head, d->d_k, d->d_v, d->qscale)) return 0;
+                       d->n_v_head, d->n_k_head, d->d_k, d->d_v,
+                       d->qscale * 1.0f / sqrtf((float) d->d_k))) return 0;   /* ggml's gated_delta_net applies 1/sqrt(S_v) */
 
+    q4_dump("y_raw", y, (size_t) d->n_v_head * d->d_v);   /* raw delta output, before the gated norm */
     /* grouped RMS norm over head_v_dim, ONE gamma shared across heads, then ssm_out */
     /* Order matters: llama.cpp's build_norm_gated does RMSNorm(y, ssm_norm) and THEN multiplies by sigmoid(z)
      * ("the one numerical difference from Qwen3.5's GDN: sigmoid output gate, not silu"). Gating first changes the
@@ -163,7 +190,9 @@ int wubu_qwen4_layer_moe(const wubu_q4_layer_t *L, const wubu_q4_dims_t *d,
         const float *zg = z + (size_t) h * d->d_v;
         for (int i = 0; i < d->d_v; ++i) yh[i] *= 1.0f / (1.0f + expf(-zg[i]));
     }
+
     q4_stage("gdn_y", y, (size_t) d->n_v_head * d->d_v);
+    q4_dump("final_output", y, (size_t) d->n_v_head * d->d_v);
     q4_mv(L->ssm_out, y, NE, d->n_v_head * d->d_v, block);
     q4_stage("ssm_out", block, (size_t) NE);
 
@@ -232,6 +261,7 @@ int wubu_qwen4_layer_moe(const wubu_q4_layer_t *L, const wubu_q4_dims_t *d,
     }
 
     q4_stage("block_all", block, (size_t) NE);
+    q4_dump("ffn_out", block, (size_t) NE);
     q4_stage("inject", inject, (size_t) HC_LR);
     if (!wubu_hc_combine(streams, block, inject, streams, NE, HC)) return 0;
     q4_stage("final_streams", streams, (size_t) HC * NE);
