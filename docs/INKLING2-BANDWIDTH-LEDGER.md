@@ -12114,3 +12114,29 @@ without the budget to build, gate bit-exactness against the current token stream
 ledger keeps recording -- code that looks like it batches and does not. The next session should: (a) take the CPU-only branch
 first (`IN2_VK_SPLIT` unset, card paths skipped) so the graft has one code path, (b) gate on the token ids of an 8-token and a
 330-token prompt against today's output, and only then (c) measure.
+
+## Correction that saves the next attempt an hour: `in2_matvec_quant_mt` is multi-THREAD, not multi-TOKEN
+
+A grep for a multi-token matvec entry turns up `in2_matvec_quant_mt` in five places, which reads like the thing the grouped MoE
+needs. It is not. Its own comment says what it is (`:6815`): "rows split across the pool (in2_matvec_quant_mt), instead of one
+expert per thread". The `mt` is parallelism over output rows, and every call site passes a single activation vector
+(`:7373` gate_up, `:7383` down, `:3455`/`:5852` the `IN2_NT1_MT` experimental redirect).
+
+So the tree contains **no** call that takes several tokens and a per-token expert list. The graft therefore has to add one; it
+cannot be assembled from existing entries.
+
+Two more things found while looking, both worth knowing before touching this file:
+
+- `in2_matvec_quant_mt` appears to be **defined twice** (`:3542` and `:5764`). The build links, so at least one must be inside a
+  conditional or the second is never reached, but a duplicate non-static definition is exactly the kind of thing that breaks the
+  day a guard moves. Worth resolving before adding another entry point.
+- The generic per-type matvec path hardcodes `nt = 1` at five sites (`:2539` IQ1_S, `:2861`/`:2911` IQ2_S/IQ2_XXS, `:2944`
+  IQ1_S, `:3059` IQ4_XS). IQ1_S is the type holding most of the file, so the MoE's dominant format has no multi-token form at
+  all -- that is the mechanical reason prefill re-reads each expert per token, and the exact place a grouped entry must plug in.
+
+### Updated next step, narrowed again
+
+Add one entry: `in2_matvec_quant_rows(ctx, t, elem_off, const float *X, int nt, int n_out, int n_in, float *Y, int ystride)`,
+implemented for IQ1_S (and the other types the MoE uses) by calling the existing `in2_gemv_rows(nt, ...)` that the dense path
+already uses at `:4012`/`:4088`. That is the whole kernel-side requirement, because `in2_gemv_rows` already carries the
+rows-outside/tokens-inside loop.
