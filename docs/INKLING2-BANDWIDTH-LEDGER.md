@@ -10571,3 +10571,43 @@ layers, consistent with `indexer.head_count 4 / key_length 128 / top_k 2048`.
 
 Engine consequence: the trunk width for Qwen4 is **4 x 2048 = 8192**, not 2048. Every layer's residual, norm and projection
 shape follows from that, so it has to be settled before any layer loop is written.
+
+## Hyper-connections implemented and gated 4/4 (Qwen4's four-stream trunk)
+
+`src/wubu_hc.c` implements the whole hyper-connection block from llama.cpp's `qwen4exp.cpp`:
+
+```
+PRE-MIX
+  xn     = rmsnorm(x per stream) * gamma[n_embd][hc]          (converter folded gamma to 1+w)
+  lo|inj = (w_down_inject @ xn) / hc                          rows 0..255 = lo, rows 256..259 = inject
+  lo     = silu(lo)
+  gate   = w_up @ lo                                          [hc*n_embd]
+  mixed  = mean over hc of ( xn * sigmoid(gate) )
+
+COMBINE
+  w[s]   = 2 * sigmoid(inject[s])
+  out[s] = residual[s] + block_out * w[s]
+```
+
+**The `2*sigmoid` is the detail that would have been invisible:** it centres the scatter weights on 1, so a zero injection
+is a plain residual add. With plain `sigmoid(inject)` the model would *halve* its residual contribution at every layer --
+40 layers of that still produces fluent, plausible text, and no parity gate would catch it because every shape is right.
+
+```
+Qwen4 hyper-connection (2048 x 4 streams, rank 256)  mix_rel=1.722e-07 inj_abs=1.192e-07 combine=ok  PASS
+small 1.202e-07 | hc 2 1.472e-07 | hc 3 odd 1.164e-07   HC GATE PASSED (0/4 checks)
+```
+
+The combine is tested by **property**, not just against a reference: zero injection must equal `residual + block_out`
+exactly, and a nonzero injection must scale the block output per stream. A reference-vs-reference comparison would agree
+with a wrong centring as long as both sides were wrong the same way.
+
+Two bits of dead code were removed on the way in rather than left in: a no-op placeholder call in the reference and the
+helper it orphaned. A function that exists but is never called is a trap for the next reader.
+
+## Open defect noticed, not fixed
+
+`make hc_test` prints `Makefile:460: warning: overriding recipe for target 'src/qlearner.o'` (and `112: ignoring old
+recipe`). A target has two recipes; the second silently wins. Nothing here depends on it, but it means the qlearner build
+is governed by a rule nobody reading line 112 would expect. Left alone deliberately rather than risking the main build in
+the same commit as a new kernel.
