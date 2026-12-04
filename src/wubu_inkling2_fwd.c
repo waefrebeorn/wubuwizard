@@ -6941,7 +6941,12 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
              * call, and leaving the ty40 layers on the CUDA NVFP4 entry then costs more than the Q2_0 layers gain (its
              * thread mapping runs this shape at 6 GB/s and it synchronises per call -- 12 layers x ~1.1 ms). Measured:
              * with both on, the moe phase is 82.6 ms a token against 69.2 all-CPU; the CUDA half is the regression. */
-            const int nv4b = (ty_dn == 40) && getenv("IN2_DOWN_CARD") && !getenv("IN2_DN_VK");
+            /* ty=40 is NVFP4 and its multi-expert path is the CUDA one, so IN2_DOWN_CARD must not turn it on: the
+             * flag is documented as the Vulkan down, and on a machine where the dlopen'd CUDA module is the slow/broken
+             * one this silently handed every ty=40 layer to it. That is what poisoned the run from layer 5 onward --
+             * eo came back as -264860 for a row whose CPU answer is -7.31, and the NaN spread from there. The card path
+             * for ty=40 is CUDA's opt-in (IN2_DN_CUDA), not this flag's. */
+            const int nv4b = (ty_dn == 40) && getenv("IN2_DOWN_CARD") && getenv("IN2_DN_CUDA") && !getenv("IN2_DN_VK");
             const double _g0 = in2_now();
             in2_moe_card_n = 0;
             in2_moe_card_open = 0;
@@ -7397,6 +7402,11 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                 for (int i = 0; i < d; ++i) out[(size_t)t * d + i] += w[k] * ok[i] * dsc;
             }
             in2_tk_acc += in2_now() - _ac0;
+            if (getenv("IN2_MOE_OUT"))
+                fprintf(stderr, "MOEOUT il=%d q2b=%d out0=%.9g eo0=%.9g | dn_ty=%d dn_d0=%lld dn_d1=%lld dn_d2=%lld DFF=%d d=%d\n", il, q2b,
+                        (double) out[0], (double) eo[0], ty_dn, (long long) L->down.info->dims[0],
+                        (long long) L->down.info->dims[1],
+                        (long long) (L->down.info->n_dims > 2 ? L->down.info->dims[2] : 0), DFF, d);
             continue;
         }
         for (int k = 0; k < got; ++k) {

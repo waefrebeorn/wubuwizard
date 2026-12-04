@@ -9208,3 +9208,36 @@ actually follow.
 the tokens still degenerate, the defect is in the plumbing around it -- the same L.out buffer the gate_up lane writes is
 where this path deposits its result -- and `IN2_DOWN_CARD` stays opt-in and slower (moe 9.07 s against 7.96 s) until that
 is found. What is settled: do not rewrite the Q2_0 kernel, and do not trust `dot_row_q2_0` as the gate for the down.
+
+## Why `IN2_DOWN_CARD` zeroed the tokens: the flag was also switching on CUDA
+
+The zeros had nothing to do with the down kernel. Layer-by-layer dumps of the MoE output (`IN2_MOE_OUT`) show the card
+and default paths agreeing to **1e-7 through layer 4**, then layer 5 landing at `out0=-108.7` where the default has
+`-7.31`, with `eo0=-264860` against a CPU answer of `-7.31` -- and NaN from layer 6 on, once the poisoned residual is in.
+
+The per-layer geometry print named it: **layer 5's down is `ty=40`**, not 42. And `nv4b` at fwd.c:6944 was
+`(ty_dn == 40) && getenv("IN2_DOWN_CARD")` -- so a flag documented as *the Vulkan down* was also switching on the
+**CUDA NVFP4** multi-expert path for every ty=40 layer, on a machine where the dlopen'd CUDA module is the slow one. That
+path returned garbage into `eo` and the model never recovered.
+
+Scoping it to `&& getenv("IN2_DN_CUDA")` -- CUDA stays CUDA's opt-in -- takes the run from *all zeros* to **coherent
+tokens**:
+
+```
+default : 100 200 300 68014 68025 220 16 13 155893 68014 371 220 ...
+card    : 100 200 300 68014 68025 220 16 13     16 156530 267 152126 ...
+```
+
+Three separate gates, and the card down passes only the first two:
+
+| gate | result |
+|---|---|
+| numerically correct vs the engine's oracle | **pass** -- `DNPARITY` 3.6e-7 on every expert |
+| token-identical | **fail** -- diverges at position 9 |
+| faster | **fail** -- 116 ms/token against 85.6 |
+
+The divergence is float association compounding (~1e-6 per layer over 24 layers), which the project's rule does not accept:
+"float association fine, a different token sequence is not." The slowdown is the expected cost of 24 extra submissions
+with the host down still running: a dispatch only pays when it shares a submission, which is the chain's job.
+
+Both fixes are in the opt-in path only. Default verified untouched: IDS identical, moe 5.48 s / 64 tokens.
