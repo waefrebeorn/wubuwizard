@@ -1000,12 +1000,21 @@ static int in2_moe_gpu_group_u(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *i
                 const int r4 = wubu_vk_iq_group_np(vid, vbase, ty, (int) vrows, d, idx, got, n_out, X4, 4, Y4);
                 const double b2 = in2_now();
                 double maxd = 0.0, maxr = 0.0;
-                if (r1 && r4) for (size_t i = 0; i < (size_t) got * (size_t) n_out; ++i) {
-                    const double dd = fabs((double) G[i] - (double) Y4[i]);
-                    if (dd > maxd) maxd = dd;
-                    const double rr = fabs((double) G[i]);
+                /* All FOUR positions, not just the first: with the activation replicated they must all equal G, and the old
+                 * loop stopped at got*n_out -- i.e. it verified position 0 and called that a four-row parity check. */
+                size_t bad_at = (size_t) -1;
+                double pm[4] = { 0, 0, 0, 0 };
+                if (r1 && r4) for (size_t i = 0; i < (size_t) 4 * (size_t) got * (size_t) n_out; ++i) {
+                    const double dd = fabs((double) G[i % ((size_t) got * n_out)] - (double) Y4[i]);
+                    if (dd > pm[i / ((size_t) got * n_out)]) pm[i / ((size_t) got * n_out)] = dd;
+                    if (dd > maxd) { maxd = dd; bad_at = i; }
+                    const double rr = fabs((double) G[i % ((size_t) got * n_out)]);
                     if (rr > maxr) maxr = rr;
                 }
+                if (bad_at != (size_t) -1 && maxd > 1e-2)
+                    fprintf(stderr, "NPBENCH split: pos max|d| %.3e %.3e %.3e %.3e | worst i=%zu pos=%zu ex=%zu row=%zu\n",
+                            pm[0], pm[1], pm[2], pm[3], bad_at, bad_at / ((size_t) got * n_out),
+                            (bad_at % ((size_t) got * n_out)) / n_out, (bad_at % (size_t) n_out));
                 fprintf(stderr, "NPBENCH ty=%d exps=%d n_out=%d | 1row %.1f us | 4row %.1f us | ratio %.2f | per-row %.2f | "
                                 "max|d| %.3e rel %.3e | G0 %.4f Y0 %.4f rc=%d/%d\n",
                         ty, got, n_out, (b1 - b0) * 1e6, (b2 - b1) * 1e6,
@@ -1017,9 +1026,10 @@ static int in2_moe_gpu_group_u(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *i
                       if (dd < bd) { bd = dd; bestk = k; bestr = r; } }
                   fprintf(stderr, "NPBENCH Y4[0]=%.4f matches G[expert %d row %d]=%.4f (|d|=%.3e)\n",
                           (double) Y4[0], bestk, bestr, (double) G[(size_t) (bestk < 0 ? 0 : bestk) * n_out + (bestr < 0 ? 0 : bestr)], bd); }
-                fprintf(stderr, "NPBENCH d=%d n_out=%d | G[0..1]=%.4f %.4f | rows: %.4f %.4f %.4f %.4f\n", d, n_out,
-                        (double) G[0], (double) G[1], (double) Y4[0], (double) Y4[got * n_out],
-                        (double) Y4[2 * got * n_out], (double) Y4[3 * got * n_out]);
+                fprintf(stderr, "NPBENCH d=%d n_out=%d | G[0..1]=%.4f %.4f | pos0=%.4f pos1=%.4f pos2=%.4f pos3=%.4f\n",
+                        d, n_out, (double) G[0], (double) G[1],
+                        (double) Y4[0], (double) Y4[(size_t) got * n_out], (double) Y4[(size_t) 2 * got * n_out],
+                        (double) Y4[(size_t) 3 * got * n_out]);
                 free(X4); free(Y4);
             }
         }
@@ -6279,6 +6289,20 @@ static int in2_moe_batch(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wu
             }
             free(ents_g); free(eps_g);
         }
+        /* 4-row gate_up: the position kernel decodes a block once and multiplies it against four activation rows, so an
+         * expert with nb tokens costs ceil(nb/4) decodes of the weights instead of nb. Only formats with a position main
+         * qualify; IQ1_S is ty19 and slot 3. */
+        const int gu_np = (getenv("IN2_GU_NP") != NULL);
+        const unsigned char *gubase_g = NULL;
+        int64_t gurid_g = 0;
+        int gur_g = 0, gty_g = -1;
+        if (gu_np) {
+            gubase_g = wubu_inkling2_map_ptr(ctx, &L->gate_up);
+            gty_g = L->gate_up.info ? L->gate_up.info->ggml_type : -1;
+            gur_g = (int) ((L->gate_up.info->n_dims >= 3)
+                           ? (L->gate_up.info->dims[1] * L->gate_up.info->dims[2]) : L->gate_up.info->dims[1]);
+            gurid_g = (int64_t) 0x9A0000000000LL | (int64_t) (L->gate_up.info->data_offset >> 6);
+        }
         const size_t rb_dn_grp = (size_t) (DFF / 64) * 18u;
         const unsigned char *db_dn_grp = NULL;
         const int dn_grp = (getenv("IN2_DN_GROUP") != NULL);
@@ -6306,8 +6330,38 @@ static int in2_moe_batch(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wu
             in2_ms_gath += in2_now() - _mt; _mt = in2_now();
 in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\n", il);
             const int64_t _gu_off = (int64_t) e * 2 * DFF * d;
-            const int _gu_gpu = (in2_moe_gpu_gate_up(ctx, &L->gate_up, _gu_off, Xe, nb, 2 * DFF, d, Ge,
-                                                     L->gate_up.info ? L->gate_up.info->ggml_type : -1) == 0);
+            int _gu_gpu = 0;
+            if (gu_np && gubase_g && nb >= 2) {
+                const int n_og = 2 * DFF;
+                float *X4 = (float *) malloc(sizeof(float) * (size_t) 4 * (size_t) d);
+                float *Y4 = (float *) malloc(sizeof(float) * (size_t) 4 * (size_t) n_og);
+                if (X4 && Y4) {
+                    _gu_gpu = 1;
+                    for (int i0 = 0; i0 < nb && _gu_gpu; i0 += 4) {
+                        const int m = (nb - i0) < 4 ? (nb - i0) : 4;
+                        for (int i = 0; i < 4; ++i) {
+                            const int src = i0 + (i < m ? i : m - 1);   /* the kernel always writes four rows */
+                            memcpy(X4 + (size_t) i * d, Xe + (size_t) src * d, sizeof(float) * (size_t) d);
+                        }
+                        int e1 = e;
+                        _gu_gpu = 0;
+                        /* one command buffer, one fence: the expert loop is parallel */
+                        #pragma omp critical(in2_gu_np)
+                        {
+                            _gu_gpu = (wubu_vk_iq_group_np(gurid_g, gubase_g, gty_g, gur_g, d, &e1, 1, n_og,
+                                                           X4, 4, Y4) > 0);
+                        }
+                        if (_gu_gpu)
+                            for (int i = 0; i < m; ++i)
+                                memcpy(Ge + (size_t) (i0 + i) * n_og, Y4 + (size_t) i * n_og,
+                                       sizeof(float) * (size_t) n_og);
+                    }
+                }
+                free(X4); free(Y4);
+            }
+            if (!_gu_gpu)
+                _gu_gpu = (in2_moe_gpu_gate_up(ctx, &L->gate_up, _gu_off, Xe, nb, 2 * DFF, d, Ge,
+                                               L->gate_up.info ? L->gate_up.info->ggml_type : -1) == 0);
             if (_gu_gpu) in2_moe_gpu_calls++; else in2_moe_cpu_calls++;
             if (!_gu_gpu && up_ok_g) {
                 /* the layer-level union already produced every one of this expert's rows */

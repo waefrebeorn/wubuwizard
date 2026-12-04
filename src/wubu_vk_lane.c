@@ -1018,7 +1018,9 @@ static VkPipeline pipe_np(int slot) {
 
 int wubu_vk_iq_group_np(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
                         const int *idx, int n_exps, int n_out, const float *X, int n_pos, float *Y) {
-    if (!wubu_vk_ready() || !getenv("IN2_VK_EXPS")) return 0;
+    /* IN2_GU_NP reaches this entry directly from the grouped gate_up; requiring IN2_VK_EXPS here coupled the kernel to
+     * an unrelated experiment that also enables the union path, and the mixture produced garbage tokens at 32. */
+    if (!wubu_vk_ready() || (!getenv("IN2_VK_EXPS") && !getenv("IN2_GU_NP"))) return 0;
     if (n_pos != 4) return 0;                       /* the shader is generated for exactly four rows */
     const int slot = iq_slot(ty);
     if (slot < 0 || n_exps <= 0 || n_exps > VK_LANE_MAX_EXPS) return 0;

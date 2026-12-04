@@ -13378,3 +13378,45 @@ and it has to be an interleaved A/B on the grouped gate_up, exactly as the down 
 
 Still true and worth keeping in view: gate_up is 69-80% of expert work in every lane measured, so this kernel is where the remaining
 time is -- and it is still not called by the engine outside the bench.
+
+## RETRACTION and a measured negative: the 4-row IQ1_S gate_up is CORRECT at all four positions, and 10x SLOWER in situ
+
+**Retraction first.** The earlier entry claimed the four-row gate was proven by "rows: 1038.6069 x4" and rel 1.2e-7. That comparison was
+wrong twice over: the bench loop ran to `got*n_out`, so it verified **position 0 only**, and the four numbers it printed were four ROWS
+of position 0, not four positions. Extending the loop to `4*got*n_out` then read `G` past its `got*n_out` allocation and produced
+`max|d| 3.066e+37` -- garbage from my own indexing, not from the kernel. With the comparison index wrapped correctly
+(`G[i % (got*n_out)]`), the true result is:
+
+```
+NPBENCH split: pos max|d| 1.172e-02 1.172e-02 1.172e-02 1.172e-02 | worst i=11012 pos=0 ex=4 row=1796
+```
+
+All four positions agree to 1.17e-2 on values of order 1e4 (rel ~5e-7). **The kernel is right at every position.** The bench now
+prints per-position maxima and wraps the reference index, so a future reader cannot repeat the mistake.
+
+**Second finding, a real one:** the earlier in-situ garbage at 32 tokens was not the kernel either. `wubu_vk_iq_group_np` required
+`IN2_VK_EXPS`, which also enables the *union* path elsewhere in the engine -- an unrelated experiment -- and the mixture produced
+garbage tokens. The gate now accepts `IN2_GU_NP` on its own, and with that, 16 generated tokens are **identical** to the CPU-gate_up
+baseline (`... 110 68014 68025 220 16 13 220 27001`).
+
+**The measured negative.** 330-token prefill, interleaved, 2 rounds:
+
+```
+MOE_BATCH+DN_GROUP            27.9 s   gu=79.3%  dn=19.0%
+MOE_BATCH+DN_GROUP+GU_NP      (no timing: died)         <- first round, before the gate decoupling
+MOE_BATCH+DN_GROUP            28.2 s   gu=79.5%  dn=18.8%
+MOE_BATCH+DN_GROUP+GU_NP     307.5 s   gu=97.8%  dn=2.1% <- 10.9x SLOWER
+```
+
+Cause, from the shape of the call rather than a guess: the grouped lane hands gate_up one **expert** at a time with `nb` tokens, and
+the position kernel takes exactly four, so an expert with ~20 tokens costs `ceil(nb/4)` submissions -- roughly 640 per layer, 15,360
+per prefill -- every one of them serialised on the lane's single command buffer and fence. The 4-row arithmetic is cheap (1.4 ms
+warm); the launch round-trip is not, and 15,360 of them is the whole 280 s difference. Batching four rows does not help when the
+unit of work is one expert's twenty tokens and each group of four is its own submission.
+
+That is the design lesson: **the position dimension must be spent inside ONE submission per layer, not per expert-chunk.** The
+group shader already supports per-expert position selection (`expo[ex] >> 24` selects the activation/scale base), so the route that
+can work is a single launch whose `expo[]` names, for all 128 experts, the row base and the staged-activation base of each -- i.e. the
+down kernel's `n_pos`-per-expert shape, which is exactly what `q2_0_gemm_m` already does and what measured 5.2-6.0x.
+
+`IN2_GU_NP` stays opt-in and off; nothing in the default path changed (22.5 s / 330 tokens, 8.67 tok/s decode).
