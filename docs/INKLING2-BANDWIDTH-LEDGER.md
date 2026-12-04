@@ -9590,3 +9590,29 @@ That is the third lane result of the same shape -- k/v -1.9%, head -3.2%, and th
 -- while the one change that WON (the K projections, +15%) is the one that replaced a large block of CPU work in the
 same submission shape it already had. The pattern is now measured three times over: a lane dispatch pays when it deletes
 substantial CPU work, and loses when it merely relocates a small one.
+
+## The drag race: 8 alternating rounds, card vs CPU, 256 tokens each -- 14.9% on the marginal token
+
+Sequential medians were the weak design: each arm ran in its own block and thermal or background drift lived inside one
+arm. The interleaved race alternates both arms every round, so drift hits both equally. Eight rounds:
+
+```
+round   CARD s   CPU s    delta
+  0      26.4     30.3    -12.9%
+  1      26.0     30.4    -14.5%
+  2      26.2     29.9    -12.4%
+  3      25.8     30.1    -14.3%
+  4      26.1     29.9    -12.7%
+  5      26.2     29.7    -11.8%
+  6      25.9     29.4    -11.9%
+  7      26.2     30.1    -13.0%
+median   26.15    30.00   -12.79%      (range -11.8 to -14.5, no overlap in any round)
+```
+
+Both arms are tight (card spread 0.6 s, CPU spread 1.0 s) and **every one of the eight rounds favours the card**, so this
+is not a lucky sample. TIMING includes ~4.2 s of startup, so the marginal token:
+
+**card 85.7 ms/token = 11.66 tok/s, CPU 100.8 ms/token = 9.92 tok/s -> 14.9% faster**, 256 tokens a run.
+
+Full model, for scale: 1,000,000 tokens at 85.7 ms/token is **23.8 hours** of continuous load on this laptop (28.0 h on
+the CPU arm) -- which is what a literal million-token race would cost.
