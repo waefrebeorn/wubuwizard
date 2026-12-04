@@ -12695,3 +12695,35 @@ The candidate explanations that survive, in the order they can be tested cheaply
 None of these is established. What *is* established: the engine's MoE is lane-served at 12.2-12.7 s, `IN2_UNION=1` is the only MoE
 knob that helps (12.716 -> 12.181 s), and the CPU-grouped route has an unexplained 8x factor that must be profiled before a fourth
 attempt. Grouping is not refuted; the current implementation of it in this engine is.
+
+## The fill is fast now (0.257 s/layer) and the regression is in the CONSUMER of up_ok -- fourth loss, deleted
+
+Timers inside the fill, layer 0, 330-token prompt:
+
+```
+before the omp fix : group=0.000 gather=0.006 matvec=1.715 scatter=0.006 total=1.727   max_group=191
+after  the omp fix : group=0.000 gather=0.006 matvec=0.245 scatter=0.006 total=0.257   max_group=191
+```
+
+Two facts from that:
+
+1. **The 7.2x was my own parallel-for**, exactly the thread count. `in2_matvec_quant_rows` -> `in2_gemv_rows` parallelises
+   over *output rows* and only does so when it is not already inside a parallel region. Wrapping 117 experts in
+   `#pragma omp parallel for` handed each thread one expert and starved the rows entry of the pool: `matvec 1.715 -> 0.245 s`,
+   matching the in-situ bench's 0.239 s to within 3%. **Serial over experts, parallel inside**, is the right shape here.
+2. **It did not fix `mlp_moe`.** With the fill at 0.257 s/layer, 24 layers is ~6.2 s, and baseline gate_up alone is ~8.8 s
+   (0.366 s/layer), so the phase should have fallen to ~10 s. Measured: **26.504 s**.
+
+So the remaining ~16-20 s is **not in the fill**. It appears only when `up_ok = 1`, i.e. in the per-token path that *consumes*
+`up_G` -- the copy of `g` plus everything downstream of it. The fill is now measured fast and exact; the regression lives in the
+consumer, which is the same code that the union path (also `up_ok = 1`) drives at 12.2 s.
+
+That is a contradiction worth handing over precisely rather than guessing at: **the union fills `up_G` from the lane and the phase is
+12.2 s; my fill fills the same buffer from the CPU in 6.2 s of layer work, and the phase is 26.5 s.** Both set `up_ok = 1` and
+`up_stride = got * 2 * DFF`, so either the consumer behaves differently between them (different `up_stride`, different `got`, a
+stale `up_G` size) or something in the fill's own layer-to-layer bookkeeping (`T[]`, the `static` buffers, `up_G` reallocating as
+`n_tok * stride` while `stride` changes) costs the rest.
+
+Deleted rather than parked: four attempts, four losses, and the fourth one's failing component is now identified as *not* the thing
+being optimised. The next attempt should time the consumer (the `up_ok` branch in the per-token loop) the same way this entry timed
+the fill, because that is where the missing 16 s is.
