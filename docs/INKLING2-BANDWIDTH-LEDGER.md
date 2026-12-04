@@ -9034,3 +9034,39 @@ per token counted at the call sites**. The moe region does span essentially the 
 round-trip latency plus card execution inside it -- but the split between "waiting" and "computing" is NOT yet measured.
 
 Anyone (including me) quoting a per-phase millisecond budget from this tree before that split is measured is guessing.
+
+## CORRECTION to the retraction: the budget IS measurable -- I used the wrong flag
+
+`IN2_PERF` prints the `TKPH` tree, which covers 21.4 ms of an 81 ms token and is not a budget. **`IN2_PHASE`** prints the
+real one, and the numbers reconcile with the token:
+
+| 128 tokens | total | ms/token |
+|---|---|---|
+| `PHASE moe` | 8.134 s | **63.5** |
+| `PHASE_HEAD lm_head+logits` | 2.254 s | **17.6** |
+| `quant_wrap` | 0.486 s | 3.8 |
+| `nt_impl` (nested inside moe, not additive) | 2.575 s | 20.1 |
+
+So the original 63.5 / 17.6 split was right and the retraction was mine, caused by running the wrong instrumentation.
+`matvec_impl = 0.000` and `matvec_mt = 0.000`, and the head's own counter reads `PHASE_GPUQ calls=35440` for 128 tokens =
+**277 GPU queue calls per token at ~8 us each** (2.2 ms of its 17.6) -- the head does not go through `wubu_vk_matvec` at
+all.
+
+## `q8_gemm.spv` is dead code on this path -- four experiments proved nothing
+
+Installing a shader that writes **zeros** to every output leaves the token stream **byte-identical**. `shaders/q8_gemm.spv`
+is never loaded by any path this engine executes, which `matvec_impl=0.000` confirms.
+
+Everything measured against it is therefore void as evidence about the matvec, and is struck here rather than left to
+mislead a later session:
+
+- "+3% from uvec4 loads" -- no-op;
+- "dp4a bought nothing" -- no-op (dp4a is still available infrastructure, but it has never run here);
+- "SPLIT 1/2/4/8 all noise" -- no-op;
+- "warp-per-row coalesced is no faster" -- no-op;
+- "stream probe reads the same bytes in the same time" -- no-op, it swapped the same dead file.
+
+What actually runs: `iq_spv[] = {iq2_group, iq2xs_group, iq2s_group, iq1s_group, q2_0_gemm}` for the moe, `act.spv` for
+the activation, and the head through its own queue path (`PHASE_GPUQ`). The lesson is not "the kernels resist
+optimisation"; it is **verify the shader is loaded before measuring it** -- a zero-output shader and an unchanged token
+stream is the cheapest possible proof, and it should have been step one.

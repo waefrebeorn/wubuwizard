@@ -1,0 +1,32 @@
+#version 450
+/* Stream probe: reads exactly the bytes the matvec reads, does no dot product, writes a checksum. Same bindings, same
+ * dispatch shape. If this is also ~34 GB/s the pattern/driver is the ceiling; if it is far higher, the matvec's
+ * arithmetic/unpacking is what costs. */
+layout(local_size_x = 32, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer Wpack  { uvec4 w[]; };
+layout(set = 0, binding = 1) readonly buffer Wscale { float ws[]; };
+layout(set = 0, binding = 2) readonly buffer Apack  { uvec4 a[]; };
+layout(set = 0, binding = 3) readonly buffer Ascale { float as_[]; };
+layout(set = 0, binding = 4) writeonly buffer Yout  { float y[]; };
+layout(push_constant) uniform PC { uint n_rows; uint nblk; } pc;
+shared float part[32];
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint r = gl_WorkGroupID.x * 8u + tid / 4u;
+    const uint lane = tid % 4u;
+    if (r >= pc.n_rows) { part[tid] = 0.0; barrier(); return; }
+    const uint q = pc.nblk / 4u;
+    const uint b0 = lane * q, b1 = (lane == 3u) ? pc.nblk : (lane + 1u) * q;
+    const int wrow = int(r * (pc.nblk * 2u));
+    uint s = 0u;
+    for (uint b = b0; b < b1; ++b) {
+        uvec4 x0 = w[wrow + int(b * 2u)], x1 = w[wrow + int(b * 2u) + 1];
+        uvec4 a0 = a[b * 2u], a1 = a[b * 2u + 1u];
+        s += x0.x + x0.y + x0.z + x0.w + x1.x + x1.y + x1.z + x1.w
+           + a0.x + a0.y + a0.z + a0.w + a1.x + a1.y + a1.z + a1.w;
+        s += uint(ws[r * pc.nblk + b] * 1000.0) + uint(as_[b] * 1000.0);
+    }
+    part[tid] = float(s & 0xFFFFu);
+    barrier();
+    if (lane == 0u) { float t = 0.0; for (uint i = 0u; i < 4u; ++i) t += part[tid + i]; y[r] = t; }
+}

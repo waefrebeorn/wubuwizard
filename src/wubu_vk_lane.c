@@ -90,10 +90,24 @@ typedef struct {
 } entry;
 
 long g_vk_subs, g_vk_waits;
+/* Wall time genuinely blocked on a fence, accumulated at every wait site. The point is the split the phase tree cannot
+ * give: of an 81 ms token, how much is spent waiting for the GPU versus doing anything else. */
+static double g_vk_wait_us;
+static VkResult vk_counted_wait(VkDevice d, uint32_t n, const VkFence *f, VkBool32 all, uint64_t to) {
+    struct timespec t0, t1;
+    clock_gettime(CLOCK_MONOTONIC, &t0);
+    const VkResult r = vkWaitForFences(d, n, f, all, to);
+    clock_gettime(CLOCK_MONOTONIC, &t1);
+    g_vk_wait_us += (double) (t1.tv_sec - t0.tv_sec) * 1e6 + (double) (t1.tv_nsec - t0.tv_nsec) / 1e3;
+    ++g_vk_waits;
+    return r;
+}
+
+
 /* Submissions and fence waits, counted at every site in this file. The microsecond timers above reported 6.4 ms per iq
  * call, which x56 calls/token exceeds the whole token: too unreliable to plan from. These two integers are not. */
 __attribute__((destructor)) static void vk_count_report(void) {
-    if (getenv("IN2_VK_COUNT")) fprintf(stderr, "VKCOUNT subs=%ld waits=%ld\n", g_vk_subs, g_vk_waits);
+    if (getenv("IN2_VK_COUNT")) fprintf(stderr, "VKCOUNT subs=%ld waits=%ld blocked=%.1f ms (%.0f%% of the run)\n", g_vk_subs, g_vk_waits, g_vk_wait_us/1000.0, 100.0*g_vk_wait_us/1e6/ (getenv("IN2_VK_TOKS") ? atof(getenv("IN2_VK_TOKS"))*0.081 : 1.0));
 }
 
 static struct {
@@ -162,6 +176,7 @@ static int buf_make(VkDeviceSize bytes, VkBufferUsageFlags usage, VkMemoryProper
 }
 
 static VkShaderModule load_spv(const char *path) {
+    if (getenv("IN2_VK_SPV")) fprintf(stderr, "SPV loaded: %s\n", path);
     FILE *f = fopen(path, "rb");
     if (!f) { fprintf(stderr, "wubu_vk_lane: cannot open %s\n", path); return VK_NULL_HANDLE; }
     fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
@@ -426,7 +441,7 @@ static entry *stage_pack(int64_t id, int ty, int n_rows, int n_in, int nblk,
     si.commandBufferCount = 1; si.pCommandBuffers = &L.cb;
     double t0 = vk_now();
     ++g_vk_subs; if (vkQueueSubmit(L.q, 1, &si, L.fence) != VK_SUCCESS) { e = NULL; goto done; }
-    vkWaitForFences(L.dev, 1, &L.fence, VK_TRUE, UINT64_MAX);
+    vk_counted_wait(L.dev, 1, &L.fence, VK_TRUE, UINT64_MAX);
     vkResetFences(L.dev, 1, &L.fence);
     L.upload_s += vk_now() - t0;
     if (getenv("IN2_VK_STATS"))
@@ -824,7 +839,7 @@ int wubu_vk_iq_group_collect(float *y) {
     if (!L.iq_pending) return 0;
     const double t0 = vk_now();
     {   const double _w0 = vk_now();
-        ++g_vk_waits; const VkResult _wr = vkWaitForFences(L.dev, 1, &L.fence, VK_TRUE, UINT64_MAX);
+        const VkResult _wr = vk_counted_wait(L.dev, 1, &L.fence, VK_TRUE, UINT64_MAX);
         g_iq_wait += vk_now() - _w0;
         if (_wr != VK_SUCCESS) return 0; }
     vkResetFences(L.dev, 1, &L.fence);
@@ -984,7 +999,7 @@ int wubu_vk_q20_group(int64_t id, const void *rows, int n_rows_total, int n_in,
     si.commandBufferCount = 1; si.pCommandBuffers = &L.cb;
     const double tw = vk_now();
     ++g_vk_subs; if (vkQueueSubmit(L.q, 1, &si, L.fence) != VK_SUCCESS) return -10;
-    ++g_vk_waits; if (vkWaitForFences(L.dev, 1, &L.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return -11;
+    if (vk_counted_wait(L.dev, 1, &L.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return -11;
     vkResetFences(L.dev, 1, &L.fence);
     {   VkMappedMemoryRange mr = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
         mr.memory = L.outm; mr.offset = 0; mr.size = VK_WHOLE_SIZE;
@@ -1063,7 +1078,7 @@ int wubu_vk_matvec(int64_t tensor_id, const void *rows, int ty, int n_rows, int 
     si.commandBufferCount = 1; si.pCommandBuffers = &L.cb;
     double t0 = vk_now();
     ++g_vk_subs; if (vkQueueSubmit(L.q, 1, &si, L.fence) != VK_SUCCESS) return 0;
-    ++g_vk_waits; if (vkWaitForFences(L.dev, 1, &L.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return 0;
+    if (vk_counted_wait(L.dev, 1, &L.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return 0;
     vkResetFences(L.dev, 1, &L.fence);
     L.dispatch_s += vk_now() - t0;
     L.dispatches++;
@@ -1203,7 +1218,7 @@ int wubu_vk_act(const float *gu, const float *sc, int n, int n_exps, int stride,
     si.commandBufferCount = 1; si.pCommandBuffers = &A.cb;
     vkResetFences(L.dev, 1, &A.fence);
     ++g_vk_subs; if (vkQueueSubmit(L.q, 1, &si, A.fence) != VK_SUCCESS) return 0;
-    ++g_vk_waits; if (vkWaitForFences(L.dev, 1, &A.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return 0;
+    if (vk_counted_wait(L.dev, 1, &A.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return 0;
     memcpy(out, A.acp, sizeof(float) * (size_t) tot);
     return 1;
 }
@@ -1312,10 +1327,10 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
      * signalled, no error. The queue is in-order, so waiting on this fence also covers the gate_up that precedes it. */
     ++g_vk_subs; if (vkQueueSubmit(L.q, 1, &si, A.fence) != VK_SUCCESS) return -12;
     if (getenv("IN2_MOE_CHAIN_DBG")) fprintf(stderr, "CHAINDBG submitted, waiting\n");
-    ++g_vk_waits; if (vkWaitForFences(L.dev, 1, &A.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return -13;
+    if (vk_counted_wait(L.dev, 1, &A.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return -13;
     vkResetFences(L.dev, 1, &A.fence);
     {   /* the gate_up's fence is complete by now; drain and release it so the next visit finds it unsignalled */
-        ++g_vk_waits; vkWaitForFences(L.dev, 1, &L.fence, VK_TRUE, UINT64_MAX);
+        vk_counted_wait(L.dev, 1, &L.fence, VK_TRUE, UINT64_MAX);
         vkResetFences(L.dev, 1, &L.fence); }
     if (getenv("IN2_MOE_CHAIN_DBG")) fprintf(stderr, "CHAINDBG waited ok\n");
     {   VkMappedMemoryRange mr = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
