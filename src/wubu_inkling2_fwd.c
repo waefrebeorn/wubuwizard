@@ -6757,7 +6757,8 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
                     const double tB = in2_now() - tB0;
                     int touched = 0; for (int e = 0; e < NE; ++e) if (cn[e]) ++touched;
                     fprintf(stderr, "GROUP BENCH pairs=%d touched=%d slab_reads=%d->%d per_token=%.3fs grouped=%.3fs speedup=%.2fx gmac_s=%.1f->%.1f\n",
-                            placed, touched, placed, touched, tA, tB, tA > 0 ? (double) placed * (double) no * (double) d / tA / 1e9 : 0.0,
+                            placed, touched, placed, touched, tA, tB, (tA > 0.0 && tB > 0.0) ? tA / tB : 0.0,
+                            tA > 0 ? (double) placed * (double) no * (double) d / tA / 1e9 : 0.0,
                             tB > 0 ? (double) placed * (double) no * (double) d / tB / 1e9 : 0.0);
                     setenv("IN2_GROUP_BENCH_DONE", "1", 1);
                 }

@@ -14663,3 +14663,33 @@ This makes the fix precise rather than speculative: the weight row is the thing 
 What is missing is the grouping: the MoE path calls the per-expert work with **one token's activation** (because each token routes to different experts), so the `nt > 1` amortisation never engages on the MoE tensors. Grouping tokens by expert -- a counting sort over the router's selections, expert-major -- lets each expert's rows be loaded and dequantised once and dotted against every token in its group, turning 918 MB/token into ~(model Q8_0 bytes)/(group size) per token.
 
 The arithmetic is unchanged; only the loop it is evaluated in. The single semantic risk is the order in which a token's 8 expert contributions are summed (rank-major -> expert-major), which the 128-token id equality gate measures directly.
+
+### The GROUP BENCH reported a 38.71x speedup that was a printf argument shift; the real number is 1.46x
+
+Before designing an expert-major MoE rewrite, the bench that exists for exactly this premise was run (`IN2_GROUP_BENCH=1`), and it printed:
+
+```
+GROUP BENCH pairs=2640 touched=84 slab_reads=2640->84 per_token=0.362s grouped=0.247s speedup=38.71x gmac_s=56.8->0.0
+```
+
+`speedup=38.71x` next to `0.362 s -> 0.247 s` cannot both be true (those times are 1.47x apart), and `gmac_s=...->0.0` was a second
+giveaway. Cause: the `fprintf` carried **nine format specifiers against eight arguments** -- the missing value was the speedup itself, so
+`speedup=` printed path A's GMAC/s and the final field printed uninitialised stack. 2640 pairs x 2304 x 2048 / 0.362 s = 38.7 G MAC/s, which
+is exactly the number that appeared under the label `speedup`. Fixed the argument list; the bench now says:
+
+```
+GROUP BENCH pairs=2640 touched=84 slab_reads=2640->84 per_token=0.357s grouped=0.244s speedup=1.46x gmac_s=39.3->57.3
+```
+
+**The honest prize is 1.46x on the gate_up slab, not 38x.** That matches the focused probe recorded earlier (`tools/moe_grouped_probe.c`:
+0.98x at nt=4, 1.04x at nt=16) -- grouping is worth something only at real group sizes, and the live routing gives an average of 31.4 tokens
+per touched expert, so 1.46x is the number a rewrite would actually collect. Applied to the ~2/3 of MoE time carried by gate_up and down, that
+is roughly **3.4 s of the 27 s** (27 -> ~23.6 s): worth having, but not the 31x that "918 MB re-read per token" invites you to expect.
+
+**And that gap is the real lesson.** 31.4x fewer slab reads buys 1.46x, because the path is arithmetic-bound: grouped raises throughput from
+39.3 to 57.3 G MAC/s and that is the whole gain. The 303 GB was already being served at 91.3 GB/s (~3.3 s), so bytes were never the wall --
+**GMAC/s is**. The lever that follows is the dequant-dot kernel's own throughput, not the loop order around it: Q8_0 weights are already int8,
+so an int8 dot against int8-quantised activations (AVX-VNNI `vpdpbusd`) raises MACs per instruction instead of reducing bytes moved.
+
+A wrong metric in a bench is worse than no bench: this one was one copy-paste of its output away from justifying a large rewrite on a 25x
+overstatement. Instrumentation lies must be fixed the moment they are caught, even when the fix makes the result less exciting.
