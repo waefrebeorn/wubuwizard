@@ -1,0 +1,77 @@
+/* mul_mm_i8_nv2.comp -- prefill GEMM on VK_NV_cooperative_matrix2: WORKGROUP scope, tensor addressing.
+ *
+ * Why this exists next to mul_mm_i8.comp: NVIDIA's own Vulkanised talk (Jeff Bolz, "Machine Learning in Vulkan with
+ * Cooperative Matrix 2") puts subgroup-scope KHR cooperative matrices at ~8 TFLOPS on an RTX 4070 against ~116 TFLOPS of
+ * tensor peak, and workgroup-scope coopmat2 at ~98 TFLOPS on the same card. Measured here, the KHR kernel does 0.12 TOPS --
+ * ~4x SLOWER than the plain GEMV path -- so polishing it was the wrong investment. This is the fast path.
+ *
+ * Two differences that matter, both from the extension's own rationale ("optimize their loads by automatically staging them
+ * through shared memory"):
+ *
+ *   1. gl_ScopeWorkgroup, so the compiler stages tiles through shared memory instead of each lane fetching its own bytes.
+ *   2. tensor addressing (coopMatLoadTensorNV), so the tile shape is described once as dimensions + strides and the driver
+ *      generates the addressing, instead of a strided cooperative load whose layout it cannot see through.
+ *
+ * Buffers (all int8 unless stated):
+ *   binding 0: w  [n_rows][n_in]    weights, row-major -- the affine panel's int8 values
+ *   binding 1: xt [n_in][nn]        activations, K-MAJOR (transposed once per batch on the host)
+ *   binding 2: y  [nn][n_rows]      int32 accumulator, exact
+ *
+ * Index arithmetic, so the layouts are checkable rather than mysterious:
+ *   A: index = row*n_in + k     -> dims (n_rows, n_in) strides (n_in, 1)
+ *   B: index = k*nn    + tok    -> dims (n_in,   nn  ) strides (nn,   1)
+ *   C: index = row*1   + tok*n_rows -> dims (n_rows, nn) strides (1, n_rows)
+ * In every case dim 0 is the matrix's M axis (rows of the weight panel) and dim 1 is its N axis (tokens), which matches
+ * sliceTensorLayoutNV's (offsetM, spanM, offsetN, spanN) argument order.
+ */
+#version 450 core
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_NV_cooperative_matrix2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+layout (local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+const int TM = 64;   /* weight rows per tile */
+const int TN = 64;   /* tokens per tile      */
+const int TK = 32;   /* K step, the int8 MMA depth this card reports */
+
+layout (set = 0, binding = 0) readonly buffer Wbuf { int8_t w[]; };
+layout (set = 0, binding = 1) readonly buffer Xbuf { int8_t xt[]; };
+layout (set = 0, binding = 2) writeonly buffer Ybuf { int32_t y[]; };
+
+layout (push_constant) uniform PC { uint n_rows; uint n_in; uint nn; } pc;
+
+void main() {
+    const uint row0 = gl_WorkGroupID.x * uint(TM);
+    const uint tok0 = gl_WorkGroupID.y * uint(TN);
+    if (row0 >= pc.n_rows || tok0 >= pc.nn) return;
+
+    /* Clamp partial tiles so every load stays in bounds; the overlapping region is recomputed identically and written by
+     * two workgroups with the same value, which is benign for an int32 store. */
+    const uint r0 = (row0 + uint(TM) > pc.n_rows) ? (pc.n_rows - uint(TM)) : row0;
+    const uint t0 = (tok0 + uint(TN) > pc.nn) ? (pc.nn - uint(TN)) : tok0;
+
+    tensorLayoutNV<2> tA = createTensorLayoutNV(2);
+    tensorLayoutNV<2> tB = createTensorLayoutNV(2);
+    tensorLayoutNV<2> tC = createTensorLayoutNV(2);
+    tA = setTensorLayoutDimensionNV(tA, pc.n_rows, pc.n_in);
+    tA = setTensorLayoutStrideNV(tA, pc.n_in, 1u);
+    tB = setTensorLayoutDimensionNV(tB, pc.n_in, pc.nn);
+    tB = setTensorLayoutStrideNV(tB, pc.nn, 1u);
+    tC = setTensorLayoutDimensionNV(tC, pc.n_rows, pc.nn);
+    tC = setTensorLayoutStrideNV(tC, 1u, pc.n_rows);
+
+    coopmat<int8_t, gl_ScopeWorkgroup, TM, TK, gl_MatrixUseA> mA;
+    coopmat<int8_t, gl_ScopeWorkgroup, TK, TN, gl_MatrixUseB> mB;
+    coopmat<int32_t, gl_ScopeWorkgroup, TM, TN, gl_MatrixUseAccumulator> mC =
+        coopmat<int32_t, gl_ScopeWorkgroup, TM, TN, gl_MatrixUseAccumulator>(0);
+
+    for (uint k = 0; k < pc.n_in; k += uint(TK)) {
+        coopMatLoadTensorNV(mA, w, 0u, sliceTensorLayoutNV(tA, int(r0), uint(TM), int(k), uint(TK)));
+        coopMatLoadTensorNV(mB, xt, 0u, sliceTensorLayoutNV(tB, int(k), uint(TK), int(t0), uint(TN)));
+        mC = coopMatMulAdd(mA, mB, mC);
+    }
+
+    coopMatStoreTensorNV(mC, y, 0u, sliceTensorLayoutNV(tC, int(r0), uint(TM), int(t0), uint(TN)));
+}

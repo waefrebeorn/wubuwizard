@@ -11486,3 +11486,37 @@ kernel against an 8 TFLOPS ceiling that the vendor itself calls the slow path is
 **Decision:** the KHR int8 kernel stays as an exact, gated reference implementation (it proves the int8 tensor path is
 numerically sound on this card, which was worth knowing). The prefill work moves to `VK_NV_cooperative_matrix2`, workgroup
 scope with tensor layouts, where NVIDIA's own slide claims a 12x advantage on the same hardware.
+
+## shaders/mul_mm_i8_nv2.comp: the workgroup-scope fast path, compiling
+
+Written against `GL_NV_cooperative_matrix2` after reading the extension's own GLSL spec (not the overview prose), which gave
+the exact calls rather than approximations:
+
+```
+createTensorLayoutNV(Dim, Mode)                          -> OpCreateTensorLayoutNV
+setTensorLayoutDimensionNV(t, dim0, ..., dimN)           -> OpTensorLayoutSetDimensionNV
+setTensorLayoutStrideNV(t, s0, ..., sN)                  -> OpTensorLayoutSetStrideNV
+sliceTensorLayoutNV(t, offM, spanM, offN, spanN)         -> OpTensorLayoutSliceNV
+coopMatLoadTensorNV(mat, buf, elemOffset, layout)        -> OpCooperativeMatrixLoadTensorNV
+coopMatStoreTensorNV(mat, buf, elemOffset, layout)       -> OpCooperativeMatrixStoreTensorNV
+```
+
+The shader documents its own index arithmetic so the layouts are checkable:
+
+```
+A: index = row*n_in + k          dims (n_rows, n_in) strides (n_in, 1)
+B: index = k*nn    + tok         dims (n_in,   nn)   strides (nn,   1)
+C: index = row + tok*n_rows      dims (n_rows, nn)   strides (1, n_rows)
+```
+
+with dim 0 always the matrix's M axis (weight rows) and dim 1 its N axis (tokens), matching `sliceTensorLayoutNV`'s
+`(offsetM, spanM, offsetN, spanN)` order. Tiles are 64x64 with TK = 32, and the workgroup is 128 lanes (four subgroups) so
+the compiler has something to stage through shared memory.
+
+`glslangValidator -V --target-env vulkan1.3` + `spirv-val --target-env vulkan1.3`: **clean, no diagnostics**.
+
+**Status: compiles and validates, never dispatched.** To run it the device needs `VK_NV_cooperative_matrix2` in the extension
+list plus `VkPhysicalDeviceCooperativeMatrix2FeaturesNV` with at least `cooperativeMatrixWorkgroupScope`,
+`cooperativeMatrixTensorAddressingNV` and `cooperativeMatrixBlockLoadsNV` set true; the existing harness enables only the KHR
+extension, so it cannot dispatch this kernel yet. No performance claim is made for it -- the whole point of writing it was
+NVIDIA's ~8 TFLOPS (KHR) vs ~98 TFLOPS (NV2) comparison, and that has to be measured here, not borrowed from a slide.
