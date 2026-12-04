@@ -24,6 +24,7 @@ static long in2_resid_hits, in2_resid_miss;   /* Dl_info/dli_fname for the dladd
 #endif
 #include "wubu_vecdot_iq.h"   /* the AVX2 IQ2_S kernel this file can use instead of a private scalar copy */
 #include "wubu_f16_bits.h"   /* the single owner of f16 conversion; no private copy in this file */
+#include "wubu_moe_group.h"   /* wubu_moe_group_pairs: used far above its header's other users */
 typedef void *HMODULE;
 /* LoadLibraryA and GetModuleHandleA must name the SAME module. GetModuleHandleA used to return dlopen(NULL),
  * i.e. the main executable, so the scan-time lookup searched the wrong object and every dispatch pointer stayed
@@ -151,6 +152,15 @@ double in2_ph_bytes[256];
 extern long wubu_vk_rows_ty[64];
 long in2_cpu_rows_ty[64];
 double in2_cpu_sec[64], in2_cpu_elems[64];
+/* Defined in THIS file, but the prototypes sat ~300 lines BELOW their first calls (in2_expert_act at 865, in2_matvec_quant
+ * at 839, in2_matvec_quant_rows at 6709). An implicit declaration assumes `int` and default argument promotions -- the
+ * exact bug class that once produced a 1e8 error here. Declare them before any use. */
+void in2_expert_act(const float *gate, const float *up, int n, float *out);
+int  in2_matvec_quant(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
+                      const float *x, int n_out, int n_in, float *y);
+int  in2_matvec_quant_rows(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
+                           const float *x, int n_out, int n_in, int n_rows, float *y, int acc);
+
 int in2_matvec_quant_nt(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
                         const float *X, int nt, int n_out, int n_in, float *Y);
 double in2_lay_sec, in2_moe_sec;

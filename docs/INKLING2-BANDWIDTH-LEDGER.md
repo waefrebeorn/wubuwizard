@@ -14281,3 +14281,41 @@ step 2 of docs/QWEN4EXP-ARCH.md, not a bug.
 
 The general lesson is the one this session keeps relearning: a reader that works on the one file you have is not a reader that is correct. The
 second file is the test.
+
+## Removing `-ffast-math` costs ~6%, and inkling_gen's exit crash is an NVIDIA 615 regression
+
+The Qwen4 work forced `-ffast-math` out of this Makefile, and every Inkling number in this ledger was measured with it, so the flag was
+A/B'd properly: two binaries built from the same tree (one with the flag, one without), 12 runs interleaved fast/precise.
+
+```
+16 tokens from token 149879, 6 pairs interleaved:
+  fast    5.3 5.2 5.1 4.9 5.0 5.0  -> mean 5.083 s
+  precise 5.2 5.6 5.3 5.5 5.3 5.6  -> mean 5.417 s
+  ids: identical in all 12 runs (md5 b4072385f7d0)
+```
+
+**~6% is the price of correct arithmetic**, and it is worth paying: the flag can invent NaN. Decode itself is ~0.10 s/token at this prefix;
+the TIMING figure includes a ~3.4 s prefill.
+
+**The exit was crashing.** Before any flag work, `inkling_gen` printed TIMING and then, on the way out: 2 of 12 runs SIGSEGV, 3 of 12 hung
+past 45 s. gdb put the fault inside the driver, not in our code:
+
+```
+free(): invalid pointer
+  _int_free -> __libc_free
+  ... libnvidia-gpucomp.so.615.71.09 ... libnvidia-glvkspirv.so.615.71.09
+```
+
+That is NVIDIA's Vulkan shader compiler thread tearing itself down. It is a **known driver regression**: two forum threads with our exact
+version report `SIGSEGV (NULL + 0x44) in libnvidia-gpucomp on the [vkbgc] Compilation Thread` and crashes in `vkCreateComputePipelines`,
+and one reports it **fixed in 620.70.06** (we run 615.71.09). The same failure family explains the intermittent
+`NVVM compilation failed: 3` this binary has been printing.
+
+We cannot fix the driver from here, but we can refuse to run its broken teardown: `inkling_gen` now flushes and `_exit(0)` after the work
+is done (the OS reclaims the 26 B model's mappings). Measured: **6/6 runs exit 0** with the identical ids. When the driver moves to
+620.70.06+ the workaround can be removed, and it is commented as such.
+
+**Also fixed while the build was in front of me:** three functions used before their declarations (`in2_matvec_quant`,
+`in2_matvec_quant_rows`, `in2_expert_act`) -- implicit declarations assume `int` and default argument promotions, the exact bug class
+that once cost a 1e8 error in this file. The prototypes were already present, ~300 lines *below* their first calls; they now precede every
+use, and the build is warning-free on that front.
