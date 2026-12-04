@@ -10740,3 +10740,25 @@ pins the sign convention (a swapped sin sign passes every norm check and mirrors
 
 Rotating all 256 dims instead of 64 would also pass norms and destroy relative-position structure; the
 untouched-dims check is what stops that.
+
+## Per-head RMS norm and KV pooling gated 4/4 -- the last two blocks before the attention layer assembles
+
+```
+rmsnorm matches an independent evaluation                PASS
+scale invariance (x and 7.5x give the same output)       PASS
+kv pool is the mean over each group of 4                 PASS
+ragged tail drops the remainder (10/4 -> 2)              PASS
+ATTN PREP GATE PASSED (0/4 checks)
+```
+
+`attn_q_norm [256]` and `attn_k_norm [256]` are **one gamma of head_dim shared across heads**, the same shape logic as
+`ssm_norm [128]` in the recurrent layers -- a per-head table would be `[16][256]` = 4096. The norm is applied **before**
+rotary: normalising after rotary would re-scale an already-rotated vector and destroy the position encoding's unit-norm
+property.
+
+The **scale-invariance** check is the one that defines the operation rather than comparing implementations: `x` and `7.5x`
+must normalise to the same output. Two RMS implementations that disagree on `1/d` versus `1/(d-1)` both pass a
+ref-vs-ref comparison and both would be wrong here.
+
+Pooling drops the ragged tail (`n_pos / ratio`), matching the reference; a pool that averaged the remainder into a short
+final entry would shift every index the indexer then selects, and the selection would still look reasonable.

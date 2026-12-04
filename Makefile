@@ -1666,3 +1666,7 @@ gqa_test: tools/gqa_test.c src/wubu_gqa.c
 # Gate for partial rotary embedding (Qwen4: 64 of 256 dims, rotate_half).
 rope_test: tools/rope_test.c src/wubu_rope.c
 	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS) -lm
+
+# Gate for per-head RMS norm and KV pooling (Qwen4 attention layers).
+attn_prep_test: tools/attn_prep_test.c src/wubu_attn_prep.c
+	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS) -lm

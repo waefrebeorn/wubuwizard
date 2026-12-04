@@ -229,3 +229,4 @@ moe_test
 q4_layer_test
 gqa_test
 rope_test
+attn_prep_test
