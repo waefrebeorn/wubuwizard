@@ -612,3 +612,32 @@ softmax has two terms -- rather than at position 0 where both are no-ops.
 does for linear-attention layers. That is one owner per block, but the layer function itself still only knows the delta path; folding the
 attention path into `wubu_qwen4_layer_moe` (adding the attention weights and a KV cache to the layer struct) is the next step, so that
 the single owner of "a layer" is the layer.
+
+## One owner for "a layer": the attention path folded into wubu_qwen4_layer_step
+
+The previous commit left the composition of a full-attention layer living in a tool while `wubu_qwen4_layer_moe` only knew the delta path
+-- each block had one owner but "a layer" had two. Fixed by adding `wubu_qwen4_layer_step(L, d, streams, pos, kv_cache, state, scratch)`
+as the single implementation and making `wubu_qwen4_layer_moe` a one-line wrapper with `pos = 0, kv_cache = NULL`. The layer struct
+gained the attention weights plus `is_attn`; the dims gained `n_head_attn`/`n_kv_attn`/`attn_hd`/`rope_dim`/`rope_base`; the scratch
+calculation reserves the attention block's pool when those are non-zero.
+
+Same layer 3, now through the shipped function:
+
+```
+layer 3 through wubu_qwen4_layer_step: scratch 249.6 KB, 2 positions, KV len 2
+l_last (layer output)        our_rms= 0.053541 ref_rms= 0.053566 max|d|= 0.002904 cos= 0.999961
+```
+
+identical to the tool-composed number, which is the point of the refactor: the code that was measured is the code that runs.
+
+Regressions after the change, all green:
+
+```
+q4_layer_test   Q4 LAYER GATE PASSED (0/4 checks)
+q4_layer_run    Q4 LAYER RUN OK   (layer 0, delta path: gate finite/deterministic/bounded/changed)
+q4_bind         BIND OK (0 mismatches)
+q4_attn_layer   layer 3 attention, cos 0.999961
+```
+
+The layer function is now the only place that knows the order mix -> block -> combine -> mix -> FFN -> combine, and the only place that
+dispatches on layer type. A 40-layer driver can call it in a loop with a position and a KV cache, which is the next step.

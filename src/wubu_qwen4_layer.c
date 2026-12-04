@@ -36,6 +36,7 @@
 #include "wubu_hc.h"
 #include "wubu_gdn.h"
 #include "wubu_gdn_prep.h"
+#include "wubu_q4_attn.h"
 
 #include <math.h>
 #include <stdlib.h>
@@ -89,7 +90,12 @@ static size_t q4_mv_scratch(const wubu_q4_dims_t *d)
     n += (size_t) d->n_v_head * d->d_v * 2;                    /* y, yout                     */
     n += (size_t) d->n_embd;                                   /* block_out                   */
     n += (size_t) d->n_embd * 2 + 1;                            /* moe_tmp, shexp_tmp, gate    */
-    n += wubu_q4_ffn_scratch(d);                                /* routed + shared FFN         */
+    n += wubu_q4_ffn_scratch(d);                               /* routed + shared FFN         */
+    if (d->n_head_attn > 0) {                                  /* attention block, same pool  */
+        wubu_q4_attn_t a; memset(&a, 0, sizeof a);
+        a.n_embd = d->n_embd; a.n_head = d->n_head_attn; a.n_kv = d->n_kv_attn; a.hd = d->attn_hd;
+        n += wubu_q4_attn_scratch(&a);
+    }
     n += 64;                                                   /* canary padding              */
     return n;
 }
@@ -102,8 +108,8 @@ size_t wubu_qwen4_state_floats(const wubu_q4_dims_t *d)
     return (size_t) (d->d_conv - 1) * d->conv_dim + (size_t) d->n_v_head * d->d_v * d->d_k;
 }
 
-int wubu_qwen4_layer_moe(const wubu_q4_layer_t *L, const wubu_q4_dims_t *d,
-                         float *streams, float *state, float *scratch)
+int wubu_qwen4_layer_step(const wubu_q4_layer_t *L, const wubu_q4_dims_t *d, float *streams,
+                          int pos, void *kv_cache, float *state, float *scratch)
 {
     if (!L || !d || !streams || !state || !scratch) return 0;
     const int NE = d->n_embd, HC = d->hc, HC_LR = d->hc_lr;
@@ -142,6 +148,21 @@ int wubu_qwen4_layer_moe(const wubu_q4_layer_t *L, const wubu_q4_dims_t *d,
      * separately instead of only their product. */
     q4_dump("hc_norm", hcscratch, (size_t) HC * NE);
     q4_dump("hc_gate", hcscratch + (size_t) HC * NE + 2 * (size_t) (HC_LR + HC), (size_t) HC * NE);
+    if (L->is_attn) {
+        /* ---- full attention: same mix above, same combine below, different block in between ---- */
+        if (!kv_cache) return 0;
+        wubu_q4_attn_t a;
+        a.wq = L->attn_q; a.wk = L->attn_k; a.wv = L->attn_v; a.wo = L->attn_o;
+        a.gq = L->attn_q_norm; a.gk = L->attn_k_norm;
+        a.n_embd = NE; a.n_head = d->n_head_attn; a.n_kv = d->n_kv_attn;
+        a.hd = d->attn_hd; a.rope_dim = d->rope_dim; a.rope_base = d->rope_base;
+        if (!wubu_q4_attn_forward(&a, mixed, pos, (wubu_q4_attn_cache_t *) kv_cache, block,
+                                  p, NULL, NULL, NULL)) return 0;
+        q4_stage("attn_out", block, (size_t) NE);
+        q4_dump("attn_output", block, (size_t) NE);
+        if (!wubu_hc_combine(streams, block, inject, streams, NE, HC)) return 0;
+        q4_dump("hc_combine_attn", streams, (size_t) HC * NE);
+    } else {
     q4_mv(L->attn_qkv_gate, mixed, d->conv_dim + d->n_v_head * d->d_v, NE, qkvz);
     q4_stage("qkvz", qkvz, (size_t) d->conv_dim + (size_t) d->n_v_head * d->d_v);
 
@@ -187,6 +208,7 @@ int wubu_qwen4_layer_moe(const wubu_q4_layer_t *L, const wubu_q4_dims_t *d,
 
     if (!wubu_hc_combine(streams, block, inject, streams, NE, HC)) return 0;
     q4_dump("hc_combine_attn", streams, (size_t) HC * NE);   /* ref calls this the first hc_combine */
+    }   /* end linear-attention path */
 
     /* ---- feed-forward half: mix -> router -> experts (+ shared expert) -> combine ---- */
     if (!wubu_hc_mix(streams, L->hc_ffn_norm, L->hc_ffn_down_inject, L->hc_ffn_up, mixed, inject, hcscratch,
@@ -206,4 +228,11 @@ int wubu_qwen4_layer_moe(const wubu_q4_layer_t *L, const wubu_q4_dims_t *d,
     q4_dump("hc_combine", streams, (size_t) HC * NE);   /* the block's output residual */
     q4_stage("final_streams", streams, (size_t) HC * NE);
     return 1;
+}
+
+/* The linear-attention entry point: the same layer with no position and no cache. */
+int wubu_qwen4_layer_moe(const wubu_q4_layer_t *L, const wubu_q4_dims_t *d,
+                         float *streams, float *state, float *scratch)
+{
+    return wubu_qwen4_layer_step(L, d, streams, 0, NULL, state, scratch);
 }

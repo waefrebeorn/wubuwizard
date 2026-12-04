@@ -1657,12 +1657,12 @@ moe_test: tools/moe_test.c src/wubu_moe.c src/wubu_topk.c
 	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS) -lm
 
 # Structural gate for the composed Qwen4 recurrent layer (identity, determinism, canaries).
-q4_layer_test: tools/q4_layer_test.c src/wubu_q4_ffn.c src/wubu_qwen4_layer.c src/wubu_hc.c src/wubu_gdn.c src/wubu_gdn_prep.c src/wubu_moe.c src/wubu_topk.c
+q4_layer_test: tools/q4_layer_test.c src/wubu_q4_ffn.c src/wubu_q4_attn.c src/wubu_qwen4_layer.c src/wubu_hc.c src/wubu_gdn.c src/wubu_gdn_prep.c src/wubu_moe.c src/wubu_topk.c
 	$(CC) $(CFLAGS) -Werror=implicit-function-declaration -Iinclude -o $@ $^ $(LDFLAGS) -lm
 
 # Bind the published Qwen4-35B-A3B GGUF's blk.N tensors to the engine's layer geometry (no arithmetic).
 # Run ONE real Qwen4 recurrent layer on the published weights (dequantises blk.N, no oracle yet).
-q4_attn_layer: tools/q4_attn_layer.c src/wubu_q4_attn.c src/wubu_q4_ffn.c src/wubu_hc.c src/wubu_moe.c src/wubu_topk.c src/gguf_reader.c src/wubu_iq_c11.c src/wubu_wall.c src/wubu_dequant_fp4.c src/quantized_dot_generic.c src/dequant_iq2_xxs.c
+q4_attn_layer: tools/q4_attn_layer.c src/wubu_q4_attn.c src/wubu_qwen4_layer.c src/wubu_gdn.c src/wubu_gdn_prep.c src/wubu_q4_ffn.c src/wubu_hc.c src/wubu_moe.c src/wubu_topk.c src/gguf_reader.c src/wubu_iq_c11.c src/wubu_wall.c src/wubu_dequant_fp4.c src/quantized_dot_generic.c src/dequant_iq2_xxs.c
 	$(CC) $(CFLAGS) -Werror=implicit-function-declaration -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -lm
 
 q4_head_parity: tools/q4_head_parity.c src/wubu_hc.c src/gguf_reader.c src/wubu_iq_c11.c src/wubu_wall.c src/wubu_dequant_fp4.c src/quantized_dot_generic.c src/dequant_iq2_xxs.c
@@ -1698,10 +1698,10 @@ q4_ffn_parity: tools/q4_ffn_parity.c src/wubu_q4_ffn.c src/wubu_moe.c src/wubu_t
 q4_gdn_parity: tools/q4_gdn_parity.c src/wubu_gdn.c src/gguf_reader.c src/wubu_iq_c11.c src/wubu_wall.c src/wubu_dequant_fp4.c src/quantized_dot_generic.c src/dequant_iq2_xxs.c
 	$(CC) $(CFLAGS) -Werror=implicit-function-declaration -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -lm
 
-q4_layer_run: tools/q4_layer_run.c src/wubu_q4_ffn.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/wubu_dequant_fp4.c src/dequant_iq2_xxs.c src/wubu_iq_c11.c src/wubu_qwen4_layer.c src/wubu_hc.c src/wubu_gdn.c src/wubu_gdn_prep.c src/wubu_moe.c src/wubu_topk.c
+q4_layer_run: tools/q4_layer_run.c src/wubu_q4_ffn.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/wubu_dequant_fp4.c src/dequant_iq2_xxs.c src/wubu_iq_c11.c src/wubu_q4_attn.c src/wubu_qwen4_layer.c src/wubu_hc.c src/wubu_gdn.c src/wubu_gdn_prep.c src/wubu_moe.c src/wubu_topk.c
 	$(CC) $(CFLAGS) -Werror=implicit-function-declaration -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -lm -fopenmp
 
-q4_bind: tools/q4_bind.c src/wubu_q4_ffn.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/wubu_dequant_fp4.c src/dequant_iq2_xxs.c src/wubu_iq_c11.c
+q4_bind: tools/q4_bind.c src/wubu_q4_ffn.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/wubu_dequant_fp4.c src/dequant_iq2_xxs.c src/wubu_iq_c11.c src/wubu_moe.c src/wubu_topk.c src/wubu_gdn.c src/wubu_gdn_prep.c src/wubu_hc.c src/wubu_q4_attn.c src/wubu_qwen4_layer.c
 	$(CC) $(CFLAGS) -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -lm
 
 # Gate for grouped-query attention over selected spans (Qwen4's attention layers).
