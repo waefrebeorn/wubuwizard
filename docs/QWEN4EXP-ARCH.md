@@ -185,3 +185,44 @@ Regressions checked after the change: `q4_layer_test` PASS, `q4_bind` BIND OK 0 
 
 What this does NOT establish: any numerical agreement with a reference. There is still no oracle for this architecture, so "the layer runs, is stable and is
 bounded" is the whole claim. Parity is the next step, and it is the one that can actually be wrong.
+
+## Reference parity: llama.cpp's qwen4exp.cpp corrects two of our formulas
+
+The oracle for this architecture was on disk the whole time: `/home/wubu/opt/llama.cpp/src/models/qwen4exp.cpp` (1497 lines). Reading it directly,
+rather than reconstructed from documentation, produced two concrete defects in our recurrent layer.
+
+**1. The decay exponent was double-exponentiated.** The reference line is
+
+```cpp
+ggml_tensor * gate = ggml_mul(ctx0, alpha_softplus, model.layers[il].ssm_a);  // -A_log.exp() * softplus
+```
+
+so `ssm_a` in the file **already is** `-exp(A_log)` -- which is exactly what `q4_bind` measured (values -0.0048 ... -237, all negative). Our
+`wubu_gdn_step` computed `g = -exp(A_log[h]) * softplus(...)`, applying `exp` a second time: for `ssm_a = -126` that gives `1e-55` instead of `-126*softplus`,
+i.e. a decay of 1.0 -- a state that never decays, in a model whose whole point is maintaining a decaying recurrent state. Fixed in both the fast and the
+reference path: `g = A_log[h] * softplus(alpha_raw[h] + dt_bias[h])`.
+
+**2. The output gate was applied on the wrong side of the norm.** The reference:
+
+```cpp
+// the one numerical difference from Qwen3.5's GDN: sigmoid output gate, not silu
+normalized = build_norm(input, weights, nullptr, LLM_NORM_RMS, layer);
+gated      = ggml_sigmoid(ctx0, gate);
+return ggml_mul(ctx0, normalized, gated);
+```
+
+Our layer gated inside `wubu_gdn_step` (`out = y * sigmoid(z)`) and then RMS-normalised that product. `rms(y*s) != rms(y)`, so the order changes the
+result for every channel. Fixed: the layer now normalises **raw y** with `ssm_norm`, then multiplies by `sigmoid(z)`.
+
+Also confirmed against the reference, so left alone: `conv_channels = head_k_dim*n_k_heads*2 + head_v_dim*n_v_heads = 8192` and `z` is not convolved
+(12288 = 8192 + 4096 matches `attn_qkv_gate`); beta is `sigmoid(b)`; alpha is the second half of the `beta_alpha` projection plus `ssm_dt.bias`; the delta
+rule is `kv = S^T k; d = beta*(v - kv); S += d (x) k; y = S^T q`, which is what the module already did.
+
+After both fixes the layer still runs sanely -- `gdn_y rms 0.0875 max 1.033`, `ssm_out rms 0.136`, `final_streams rms 0.382 max 1.502`,
+`mean |out-in| 0.1086`, gate `finite=1 deterministic=1 bounded=1 changed=1` -- and every existing gate is unchanged: `GDN GATE PASSED`,
+`Q4 LAYER GATE PASSED`, Inkling ids `cdf6982618330ed79e18c6d467e2da22`.
+
+Still not parity. What is established is that our two most load-bearing formulas now match the reference text instead of my reconstruction of it, which is
+what the earlier "runs but means nothing" state was missing. The remaining comparison needs per-stage tensors from the reference (llama.cpp's `cb()` callbacks
+name exactly the stages we instrument: `beta_alpha`, `a_softplus`, `gate`, `conv_output_silu`, `q_conv_predelta`, `state_predelta`, `final_output`), so the
+next step is to build llama.cpp and dump those, rather than to write a second implementation from the same reading.

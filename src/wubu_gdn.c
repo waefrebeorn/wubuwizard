@@ -9,7 +9,7 @@
  * PIPELINE, from llama.cpp src/models/qwen3next.cpp (the qwen3next family):
  *   beta  = sigmoid(b)                      b = first half of beta_alpha projection
  *   alpha = a  + ssm_dt.bias                a = second half
- *   g     = -exp(ssm_a) * softplus(alpha)    <= 0, so exp(g) is a decay in (0,1]
+ *   g     = ssm_a * softplus(alpha + dt_bias)   ssm_a is stored as -exp(A_log) <= 0, so exp(g) is a decay in (0,1]
  *   conv over 8192 channels (q,k,v) then silu; L2-normalise q and k
  *   output gated by sigmoid(z)              NOT silu -- this is DeltaNet's gate, not Mamba's
  *
@@ -56,7 +56,10 @@ int wubu_gdn_step(const float *q, const float *k, const float *v, const float *z
         float *S = state + (size_t) h * d_v * d_k;   /* S[v_dim][k_dim] */
 
         const float beta = gd_sigmoid(beta_raw[h]);
-        const double g = -exp((double) A_log[h]) * gd_softplus((double) alpha_raw[h] + (double) dt_bias[h]);
+        /* ssm_a holds -exp(A_log) ALREADY (llama.cpp qwen4exp.cpp: "gate = alpha_softplus * ssm_a  // -A_log.exp() * softplus"),
+         * so the decay exponent is ssm_a * softplus(alpha + dt_bias). Exponentiating it again turned -126 into 1e-55, giving a
+         * state that never decays. */
+        const double g = (double) A_log[h] * gd_softplus((double) alpha_raw[h] + (double) dt_bias[h]);
         const float decay = (float) exp(g);
 
         /* 1. decay the state: S <- S * exp(g) */
@@ -104,7 +107,10 @@ int wubu_gdn_step_ref(const float *q, const float *k, const float *v, const floa
         const float *vh = v + (size_t) h * d_v;
         float *S = state + (size_t) h * d_v * d_k;
         const double beta = 1.0 / (1.0 + exp(-(double) beta_raw[h]));
-        const double g = -exp((double) A_log[h]) * gd_softplus((double) alpha_raw[h] + (double) dt_bias[h]);
+        /* ssm_a holds -exp(A_log) ALREADY (llama.cpp qwen4exp.cpp: "gate = alpha_softplus * ssm_a  // -A_log.exp() * softplus"),
+         * so the decay exponent is ssm_a * softplus(alpha + dt_bias). Exponentiating it again turned -126 into 1e-55, giving a
+         * state that never decays. */
+        const double g = (double) A_log[h] * gd_softplus((double) alpha_raw[h] + (double) dt_bias[h]);
         const double decay = exp(g);
         for (size_t i = 0; i < (size_t) d_v * d_k; ++i) S[i] = (float) ((double) S[i] * decay);
         float *delta = y + (size_t) h * d_v;

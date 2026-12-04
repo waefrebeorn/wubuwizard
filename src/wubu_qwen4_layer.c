@@ -151,15 +151,20 @@ int wubu_qwen4_layer_moe(const wubu_q4_layer_t *L, const wubu_q4_dims_t *d,
                        d->n_v_head, d->n_k_head, d->d_k, d->d_v, d->qscale)) return 0;
 
     /* grouped RMS norm over head_v_dim, ONE gamma shared across heads, then ssm_out */
+    /* Order matters: llama.cpp's build_norm_gated does RMSNorm(y, ssm_norm) and THEN multiplies by sigmoid(z)
+     * ("the one numerical difference from Qwen3.5's GDN: sigmoid output gate, not silu"). Gating first changes the
+     * norm, because rms(y*s) != rms(y). Raw y is what gets normalised; yout is left unused on purpose. */
     for (int h = 0; h < d->n_v_head; ++h) {
-        float *yh = yout + (size_t) h * d->d_v;
+        float *yh = y + (size_t) h * d->d_v;
         double ss = 0.0;
         for (int i = 0; i < d->d_v; ++i) ss += (double) yh[i] * yh[i];
         const float inv = 1.0f / sqrtf((float) (ss / (double) d->d_v) + d->rms_eps);
         for (int i = 0; i < d->d_v; ++i) yh[i] = yh[i] * inv * L->ssm_norm[i];
+        const float *zg = z + (size_t) h * d->d_v;
+        for (int i = 0; i < d->d_v; ++i) yh[i] *= 1.0f / (1.0f + expf(-zg[i]));
     }
-    q4_stage("gdn_y", yout, (size_t) d->n_v_head * d->d_v);
-    q4_mv(L->ssm_out, yout, NE, d->n_v_head * d->d_v, block);
+    q4_stage("gdn_y", y, (size_t) d->n_v_head * d->d_v);
+    q4_mv(L->ssm_out, y, NE, d->n_v_head * d->d_v, block);
     q4_stage("ssm_out", block, (size_t) NE);
 
     if (!wubu_hc_combine(streams, block, inject, streams, NE, HC)) return 0;
