@@ -590,3 +590,25 @@ rows, so the merged buffer is padded with four zero rows that are only ever read
 Assembly status: every arithmetic block is verified against the reference, and the head turns a real residual into the real prediction.
 What is left is a single program that walks 40 layers, keeps the recurrent state and the KV/pool cache, and reaches `argmax 828` from the
 token ids alone instead of from the reference's intermediate tensors.
+
+## A whole attention layer assembles: production modules, reference input streams
+
+The arithmetic had all been verified piece by piece; a composition with one misplaced `hc_combine` still produces plausible numbers, so the
+layer itself had to be measured. `wubu_q4_attn.c` is the new production block (layouts in the header, each with the score its wrong
+alternative earns), and the tool runs mix -> attention -> combine -> mix -> FFN -> combine over `wubu_hc_mix`, `wubu_q4_attn`,
+`wubu_q4_ffn` and `wubu_hc_combine`, starting from the reference's own `l_last_L2` and comparing to `l_last_L3`:
+
+```
+layer 3, position 1 of a 2-token prompt (2 live KV positions, causal):
+attn_pregate            our_rms= 0.352116 ref_rms= 0.353469 max|d|= 0.015982 cos= 0.999969
+attn_output             our_rms= 0.128049 ref_rms= 0.128175 max|d|= 0.011204 cos= 0.999769
+l_last (layer output)   our_rms= 0.053541 ref_rms= 0.053566 max|d|= 0.002904 cos= 0.999961
+```
+
+This is the first attention layer to run end to end in our code, and it runs at position 1 -- the position where rope is live and the
+softmax has two terms -- rather than at position 0 where both are no-ops.
+
+**Honest caveat**: the *composition* currently lives in the tool, which calls the same modules in the same order as the layer function
+does for linear-attention layers. That is one owner per block, but the layer function itself still only knows the delta path; folding the
+attention path into `wubu_qwen4_layer_moe` (adding the attention weights and a KV cache to the layer struct) is the next step, so that
+the single owner of "a layer" is the layer.
