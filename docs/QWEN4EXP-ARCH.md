@@ -873,3 +873,21 @@ state exists -- so it can be developed against a frozen trunk. The gates for it 
    just consumed (a self-consistency check, since no external reference exists for the draft path);
 2. acceptance rate measured, not assumed -- the AMD report is explicit that a bad config zeroes acceptance (60-79% is what a *good* gfx11 config
    gets), and acceptance below ~50% makes spec-3 slower than plain decode.
+
+### The Qwen4 MTP port is a WIRING job across three modules that already exist
+
+Checking the tree before writing anything new turns the MTP head from "implement" into "wire", because each piece already has an owner:
+
+| reference step | existing owner |
+| --- | --- |
+| `h_norm`/`e_norm`/concat/`eh_proj` (steps 1-4) | `src/wubu_mtp.c` -- `wubu_mtp_draft_forward`, loads `blk.40.nextn.{hnorm,enorm,eh_proj}` **from the main GGUF** |
+| the block itself (attn + MoE + hyper-connections) | `src/wubu_qwen4_layer.c` -- composes a Qwen4 layer end to end (`hc_mix -> attn -> hc_combine -> router/experts`) |
+| the output head (step 6-7) | `src/wubu_hc.c` -- `wubu_hc_mix(x, gamma, down_inject, up, ...)`, transcribed from llama.cpp's `build_hc_mix` |
+| accept/reject + spec loop | `tools/gen_text_mtp.c` -- `DRAFT_N=2`, with acceptance already measured at **83% for 2 drafts, 50% for 4** |
+
+What is missing is only the join, and there are exactly two gaps:
+
+1. **`wubu_mtp_load` hard-requires `blk.40.nextn.shared_head_norm.weight`** and fails without it. Qwen4 has `nextn.hc_head_norm` + `hc_head_down` + `hc_head_up` instead -- so step 6 must branch: `shared_head_norm` when present (the qwen3.6 shape it was written for), else the hc mixer with `nextn.hc_head_*`.
+2. **the MTP block must be run by `wubu_qwen4_layer.c`, not by `wubu_mtp.c`'s qwen3.6-shaped blk40 code.** Qwen4's `blk.40` carries `hc_attn_*`/`hc_ffn_*` tensors, so the existing blk40 sequence (plain gqa + post_attn_norm) does not describe it.
+
+Both are small, and neither is new math -- which is the point of checking first. The one number worth carrying into the wiring: 83% acceptance at `DRAFT_N=2` against 50% at 4, already measured in this tree, which is why 2 is the right default and why the AMD report's 60-79% band is consistent with it.
