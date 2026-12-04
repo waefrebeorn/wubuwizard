@@ -1149,18 +1149,72 @@ bool wubu_mtp_load(mtp_head_t *mtp, const char *mtp_gguf_path,
         fprintf(stderr, "MTP: no nextn tensors in model (not an MTP model?)\n");
         return false;
     }
-    mtp->nextn_hnorm = (float *)malloc(D_MODEL * sizeof(float));
-    gguf_read_tensor_f32(ctx, t, mtp->nextn_hnorm, D_MODEL);
-    
+    /* nextn.hnorm: flat [D_MODEL] on qwen3next, but [n_embd, hc] on qwen4exp -- ONE gamma per hc stream. The count
+     * comes from the tensor: reading D_MODEL floats there would keep stream 0 and silently drop the other three. */
+    {
+        /* MEASURED from our own GGUF (tools/gguf_nextn_shapes.c): nextn.hnorm is stored FLAT as dims=[8192]
+         * with n_dims == 1, not as a 2-D [2048,4]. Upstream declares {n_embd, hc}, so the hc count must be
+         * derived from the ELEMENT COUNT, not from a second dimension -- reading dims[1] here yields 1 and
+         * would silently keep stream 0 while refusing the hc head later. */
+        int64_t elems = (t->n_dims >= 2) ? (int64_t) t->dims[0] * (int64_t) t->dims[1] : (int64_t) t->dims[0];
+        int64_t nhc   = (elems % (int64_t) D_MODEL == 0 && elems / (int64_t) D_MODEL > 0)
+                        ? elems / (int64_t) D_MODEL : 1;
+        int64_t cnt = (int64_t) D_MODEL * nhc;
+        mtp->nextn_hnorm = (float *)malloc((size_t) cnt * sizeof(float));
+        if (!mtp->nextn_hnorm) goto fail;
+        gguf_read_tensor_f32(ctx, t, mtp->nextn_hnorm, cnt);
+        mtp->nextn_hc = (int) nhc;
+        if (nhc > 1) fprintf(stderr, "MTP: nextn.hnorm is per-stream (hc=%d)\n", (int) nhc);
+    }
+
     t = gguf_find_tensor(ctx, "blk.40.nextn.enorm.weight");
     if (!t) { fprintf(stderr, "MTP: missing enorm\n"); goto fail; }
     mtp->nextn_enorm = (float *)malloc(D_MODEL * sizeof(float));
     gguf_read_tensor_f32(ctx, t, mtp->nextn_enorm, D_MODEL);
-    
+
+    /* Draft output head. qwen3next: flat shared_head_norm. qwen4exp: an hc MIXER (norm/down/up, null injects).
+     * Exactly one of the two exists, so neither may be required unconditionally. */
     t = gguf_find_tensor(ctx, "blk.40.nextn.shared_head_norm.weight");
-    if (!t) { fprintf(stderr, "MTP: missing shared_head_norm\n"); goto fail; }
-    mtp->nextn_shared_head_norm = (float *)malloc(D_MODEL * sizeof(float));
-    gguf_read_tensor_f32(ctx, t, mtp->nextn_shared_head_norm, D_MODEL);
+    if (t) {
+        mtp->nextn_shared_head_norm = (float *)malloc(D_MODEL * sizeof(float));
+        gguf_read_tensor_f32(ctx, t, mtp->nextn_shared_head_norm, D_MODEL);
+    } else {
+        gguf_tensor_info *tn = gguf_find_tensor(ctx, "blk.40.nextn.hc_head_norm.weight");
+        gguf_tensor_info *td = gguf_find_tensor(ctx, "blk.40.nextn.hc_head_down.weight");
+        gguf_tensor_info *tu = gguf_find_tensor(ctx, "blk.40.nextn.hc_head_up.weight");
+        if (!tn || !td || !tu) {
+            fprintf(stderr, "MTP: neither shared_head_norm nor hc_head_{norm,down,up} present\n");
+            goto fail;
+        }
+        /* same flat-storage caveat: hc_head_norm is dims=[8192] with n_dims == 1 */
+        int64_t tn_elems = (tn->n_dims >= 2) ? (int64_t) tn->dims[0] * (int64_t) tn->dims[1] : (int64_t) tn->dims[0];
+        int64_t hc     = (tn_elems % (int64_t) D_MODEL == 0 && tn_elems / (int64_t) D_MODEL > 0)
+                         ? tn_elems / (int64_t) D_MODEL : mtp->nextn_hc;
+        int64_t hc_dim = td->dims[0];   /* hc_head_down {hc_dim, hc_lr} */
+        int64_t hc_lr  = td->dims[1];
+        if (hc <= 1 || hc != mtp->nextn_hc || hc_dim != (int64_t) D_MODEL * hc ||
+            tu->dims[0] != hc_lr || tu->dims[1] != hc_dim) {
+            fprintf(stderr, "MTP: hc head shape mismatch (hc=%lld/%d hc_dim=%lld hc_lr=%lld up=[%lld,%lld])\n",
+                    (long long) hc, mtp->nextn_hc, (long long) hc_dim, (long long) hc_lr,
+                    (long long) tu->dims[0], (long long) tu->dims[1]);
+            goto fail;
+        }
+        mtp->nextn_hc_lr        = hc_lr;
+        mtp->nextn_hc_head_norm = (float *)malloc((size_t) (D_MODEL * hc) * sizeof(float));
+        mtp->nextn_hc_head_down = (float *)malloc((size_t) (hc_dim * hc_lr) * sizeof(float));
+        mtp->nextn_hc_head_up   = (float *)malloc((size_t) (hc_dim * hc_lr) * sizeof(float));
+        if (!mtp->nextn_hc_head_norm || !mtp->nextn_hc_head_down || !mtp->nextn_hc_head_up) goto fail;
+        gguf_read_tensor_f32(ctx, tn, mtp->nextn_hc_head_norm, D_MODEL * hc);
+        gguf_read_tensor_f32(ctx, td, mtp->nextn_hc_head_down, hc_dim * hc_lr);
+        gguf_read_tensor_f32(ctx, tu, mtp->nextn_hc_head_up,   hc_dim * hc_lr);
+        fprintf(stderr, "MTP: qwen4exp hyper-connection head loaded (hc=%d hc_lr=%lld)\n",
+                (int) hc, (long long) hc_lr);
+    }
+
+    /* Head-only probe hook: the remainder of this function binds blk.40's full layer weight set, which needs the
+     * whole model path. tools/mtp_q4_probe sets this to assert the HEAD binding without pretending to test the block.
+     * Unset in every shipping path, so behaviour there is unchanged. */
+    if (getenv("IN2_MTP_HEAD_ONLY")) return true;
     
     // eh_proj weight — dequant Q8_0 to F32 during init for fast SGEMM
     t = gguf_find_tensor(ctx, "blk.40.nextn.eh_proj.weight");

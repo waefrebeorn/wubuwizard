@@ -244,7 +244,16 @@ typedef struct mtp_head_t {
     // Nextn norms (F32, all [D_MODEL])
     float *nextn_hnorm;             // [2048] — hidden state norm
     float *nextn_enorm;             // [2048] — token embedding norm
-    float *nextn_shared_head_norm;  // [2048] — output norm
+    float *nextn_shared_head_norm;  // [2048] — output norm (qwen3next flat head; NULL on qwen4exp)
+
+    /* Qwen4 (qwen4exp) hyper-connection output head. llama.cpp src/models/qwen4exp.cpp graph_mtp: the MTP block reads
+     * the hc-WIDE residual, nextn.hnorm carries ONE gamma per hc stream ([n_embd, hc]), and the draft's output head
+     * is an hc mixer with its own weights -- not a flat norm. nextn_hc == 0 means the flat qwen3next head. */
+    int      nextn_hc;              // hc streams (4 on qwen4exp)
+    int64_t  nextn_hc_lr;           // low-rank width of the draft head mixer (256)
+    float   *nextn_hc_head_norm;    // [d_model * hc]
+    float   *nextn_hc_head_down;    // [hc_lr][d_model * hc]
+    float   *nextn_hc_head_up;      // [d_model * hc][hc_lr]
     
     // eh_proj weight (F32 dequantized): concat([h_norm | e_norm], dim=4096) → [2048]
     float *nextn_eh_proj_f32;   // [4096, 2048] F32
