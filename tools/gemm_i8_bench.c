@@ -54,7 +54,15 @@ int main(int argc, char **argv) {
     nv2.cooperativeMatrixTensorAddressing = VK_TRUE;
     nv2.cooperativeMatrixBlockLoads = VK_TRUE;
     nv2.cooperativeMatrixFlexibleDimensions = VK_TRUE;
-    cmf.pNext = &nv2; v12f.pNext = &cmf;
+    /* fp16 in a storage buffer needs both the 16-bit-storage feature and shaderFloat16; without them the fp16 pipeline
+     * silently fails to create and the control experiment looks "unavailable" rather than broken. */
+    VkPhysicalDevice16BitStorageFeatures fs16 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_16BIT_STORAGE_FEATURES };
+    fs16.storageBuffer16BitAccess = VK_TRUE;
+    fs16.uniformAndStorageBuffer16BitAccess = VK_TRUE;
+    VkPhysicalDeviceShaderFloat16Int8Features f16i8 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT16_INT8_FEATURES };
+    f16i8.shaderFloat16 = VK_TRUE;
+    f16i8.pNext = &fs16;
+    cmf.pNext = &nv2; nv2.pNext = &f16i8; v12f.pNext = &cmf;
     static const char *exts[2] = { VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME, VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME };
     VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     dci.pNext = &v12f; dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
@@ -69,6 +77,28 @@ int main(int argc, char **argv) {
     for (size_t i = 0; i < (size_t) n_rows * n_in; ++i) w[i] = (int8_t) (rand() % 255 - 127);
     for (size_t i = 0; i < (size_t) nn * n_in; ++i) x[i] = (int8_t) (rand() % 255 - 127);
 
+    if (getenv("GEMM_F16")) {
+        /* The control experiment: identical geometry, fp16 A/B, fp32 accumulate. Values are ~1.0 (0x3C00 in fp16) with a
+         * random low mantissa so nothing is a constant the compiler could shortcut; only time is being measured here. */
+        uint16_t *w16 = malloc((size_t) n_rows * n_in * 2), *x16 = malloc((size_t) nn * n_in * 2);
+        float *of = malloc((size_t) nn * n_rows * 4);
+        for (size_t i = 0; i < (size_t) n_rows * n_in; ++i) w16[i] = (uint16_t) (0x3C00 | (rand() & 0x3FF));
+        for (size_t i = 0; i < (size_t) nn * n_in; ++i) x16[i] = (uint16_t) (0x3C00 | (rand() & 0x3FF));
+        if (!wubu_vk_gemm_f16_ready()) { printf("fp16 path unavailable\n"); return 1; }
+        if (!wubu_vk_gemm_f16(w16, x16, n_rows, n_in, nn, of)) { printf("fp16 declined\n"); return 1; }
+        double b2 = 1e9, s2 = 0; const int R2 = 5;
+        for (int r = 0; r < R2; ++r) {
+            double t0 = now();
+            if (!wubu_vk_gemm_f16(w16, x16, n_rows, n_in, nn, of)) { printf("fp16 declined run %d\n", r); return 1; }
+            double dt = now() - t0; s2 += dt; if (dt < b2) b2 = dt;
+        }
+        const double m2 = (double) n_rows * n_in * nn;
+        printf("FP16 %d x %d x %d : med %.2f ms  best %.2f ms  (%.1f G MAC/s)\n", n_rows, n_in, nn, s2 / R2 * 1e3,
+               b2 * 1e3, m2 / (s2 / R2) / 1e9);
+        printf("per prefill token: %.3f ms  (%.1f us)\n", s2 / R2 * 1e3 / nn, s2 / R2 * 1e6 / nn);
+        wubu_vk_gemm_i8_destroy(); vkDestroyDevice(dev, NULL); vkDestroyInstance(inst, NULL);
+        return 0;
+    }
     if (!wubu_vk_gemm_i8(w, x, n_rows, n_in, nn, o)) { printf("gemm declined\n"); return 1; }   /* stages the panel */
     double best = 1e9, sum = 0; const int R = 5;
     for (int r = 0; r < R; ++r) {

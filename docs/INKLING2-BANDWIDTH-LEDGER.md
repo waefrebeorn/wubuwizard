@@ -11593,3 +11593,45 @@ implements it, and an emulated int8 path would look exactly like this -- correct
 The experiment that answers it in one step: time an **FP16** cooperative-matrix GEMM on the same shape. If FP16 lands near
 tensor-core rates while INT8 does not, the int8 path is emulated and the right prefill design is fp16 with a hi/lo activation
 split (weights widen to f16 exactly; the split keeps x near f32; two GEMMs, f32 accumulate).
+
+## Control experiment: FP16 cooperative matrix is no faster than INT8 -- the component type is NOT the limit
+
+Same shape, same geometry, same tiles (64x64, TK=32), same 128-lane workgroup, same harness, panel staged once:
+
+```
+NV2 INT8 : med 390.09 ms  (106.4 G int8 MAC/s) = 236 us/prefill-token   [numerically gated, exact]
+NV2 FP16 : med 590.99 ms  ( 70.3 G MAC/s)      = 358 us/prefill-token   [speed probe]
+KHR INT8 : med 674.67 ms  ( 61.5 G int8 MAC/s) = 409 us/prefill-token   [numerically gated, exact]
+```
+
+**The hypothesis is refuted.** If the int8 path were emulated through fp16 tensor cores, fp16 would have run ~1.5x FASTER on the
+same geometry; it ran 1.5x SLOWER. So int8 cooperative matrix is not being emulated through the fp16 path, and the 450x gap to
+the vendor's claimed rates is not about component type at all.
+
+What that leaves, stated as the current best understanding rather than a conclusion:
+
+- FP16 at 140 GFLOPS and INT8 at 212 GOPS are both ~1-2 orders below what these units should do, and both are SLOWER than the
+  existing GEMV path (~97 us/activation = ~160 ms for this shape).
+- The remaining candidates are (a) the kernel structure -- 4096 outputs per 128-lane workgroup with a 64-deep dependent
+  accumulation chain and no multi-buffered staging, versus NVIDIA's reference design of 8 subgroups splitting a 256x256 tile
+  with K=32; (b) the per-call host traffic, since the output tile alone is nn*n_rows*4 = 81 MB written to HOST_VISIBLE memory
+  and then copied again on readback; (c) driver-side cooperative-matrix quality on this Ubuntu 615.71.09 install.
+
+Two harness bugs found and fixed on the way, both worth recording because each one silently masqueraded as "feature missing":
+
+1. `VkDevice` creation needeed `storageBuffer16BitAccess` + `shaderFloat16` before an fp16 storage-buffer kernel would create
+   at all -- without them the fp16 pipeline simply failed and the experiment reported "unavailable".
+2. The descriptor pool was created with `maxSets = 1`, so the second descriptor set could never be allocated and `ds2` stayed
+   NULL. The fp16 path never ran. Both are fixed; the fp16 kernel now dispatches.
+
+### Where this leaves the prefill goal
+
+The cooperative-matrix route has now cost a full investigation and produced nothing faster than what already existed. The
+honest position: **do not wire it into the engine**. Before spending more on it, measure the two candidates above -- a
+Nsight Systems timeline would show in one run whether the 81 MB readback dominates, and `best` vs `med` spread (582 vs 591 ms)
+says the variance is small, i.e. this is a steady cost, not noise.
+
+If the readback is the culprit, the fix is a device-local accumulator plus a single transfer of the decoded result, which is
+also what the GEMV path already does. If the kernel structure is the culprit, the reference to copy is NVIDIA's 256x256 tile
+with 8 subgroups. If neither closes the gap, the correct engineering answer is to keep improving the GEMV path, which is
+already faster than every cooperative-matrix variant measured here.

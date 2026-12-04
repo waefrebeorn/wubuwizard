@@ -36,6 +36,15 @@ static struct {
     VkDeviceSize wcap, xcap, ycap;
     int8_t *xt_tmp; VkDeviceSize xt_cap;   /* host staging for the K-major activation transpose */
     int k_major;   /* 1 = the shader wants xt[k][t]; 0 = it wants the natural x[t][k] */
+    /* fp16 control experiment: same geometry, fp16 A/B and fp32 accumulator, so the only difference from the int8 kernel
+     * is the component type. Its buffers and descriptor set are separate because their element sizes differ. */
+    VkPipeline pipe_f16;
+    VkDescriptorSet ds2;
+    VkBuffer wf, xf, yf;
+    VkDeviceMemory wfm, xfm, yfm;
+    void *wfmap, *xfmap, *yfmap;
+    VkDeviceSize wfcap, xfcap, yfcap;
+    const void *wf_last; int wf_last_rows, wf_last_in;
     uint32_t mt_host;   /* HOST_VISIBLE|HOST_COHERENT index, chosen once at init */
     int ready;
 } G;
@@ -117,9 +126,12 @@ int wubu_vk_gemm_i8_init(VkPhysicalDevice phys, VkDevice dev, VkQueue q, uint32_
     vkDestroyShaderModule(dev, sm, NULL);
     if (pr != VK_SUCCESS) { fprintf(stderr, "[gemm-i8] pipeline: vkCreateComputePipelines failed (%d)\n", (int) pr); return 0; }
 
-    VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 };
+    /* maxSets = 2: one set for the int8 buffers and one for the fp16 experiment's. With maxSets = 1 the second
+     * vkAllocateDescriptorSets fails, ds2 stays NULL, and the fp16 path reports "unavailable" while looking like a
+     * missing shader. */
+    VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6 };
     VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-    dpi.maxSets = 1; dpi.poolSizeCount = 1; dpi.pPoolSizes = &ps;
+    dpi.maxSets = 2; dpi.poolSizeCount = 1; dpi.pPoolSizes = &ps;
     if (vkCreateDescriptorPool(dev, &dpi, NULL, &G.dp) != VK_SUCCESS) return 0;
     VkDescriptorSetAllocateInfo dsa = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
     dsa.descriptorPool = G.dp; dsa.descriptorSetCount = 1; dsa.pSetLayouts = &G.dsl;
@@ -133,6 +145,25 @@ int wubu_vk_gemm_i8_init(VkPhysicalDevice phys, VkDevice dev, VkQueue q, uint32_
     if (vkAllocateCommandBuffers(dev, &cbai, &G.cmd) != VK_SUCCESS) return 0;
     VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     if (vkCreateFence(dev, &fci, NULL, &G.fence) != VK_SUCCESS) return 0;
+
+    /* second descriptor set for the fp16 buffers, from the same layout */
+    if (vkAllocateDescriptorSets(dev, &dsa, &G.ds2) != VK_SUCCESS) G.ds2 = VK_NULL_HANDLE;
+
+    /* fp16 pipeline, if the SPIR-V is present. A missing file simply leaves the experiment unavailable. */
+    {
+        const char *p16 = getenv("GEMM_SPV_F16");
+        VkShaderModule s16 = load(p16 && p16[0] ? p16 : "shaders/mul_mm_f16_nv2.spv");
+        if (s16 != VK_NULL_HANDLE) {
+            VkComputePipelineCreateInfo c16 = cpi;
+            c16.stage.module = s16;
+            const VkResult r16 = vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &c16, NULL, &G.pipe_f16);
+            if (r16 != VK_SUCCESS) {
+                fprintf(stderr, "[gemm-i8] fp16 pipeline: vkCreateComputePipelines failed (%d)\n", (int) r16);
+                G.pipe_f16 = VK_NULL_HANDLE;
+            }
+            vkDestroyShaderModule(dev, s16, NULL);
+        }
+    }
 
     G.ready = 1;
     return 1;
@@ -189,6 +220,59 @@ int wubu_vk_gemm_i8(const int8_t *wq, const int8_t *xq, int n_rows, int n_in, in
     if (vkWaitForFences(G.dev, 1, &G.fence, VK_TRUE, 30000000000ull) != VK_SUCCESS) return 0;
     vkResetFences(G.dev, 1, &G.fence);
     memcpy(out, G.ymap, (size_t) ysz);
+    return 1;
+}
+
+int wubu_vk_gemm_f16_ready(void) { return G.ready && G.pipe_f16 != VK_NULL_HANDLE && G.ds2 != VK_NULL_HANDLE; }
+
+int wubu_vk_gemm_f16(const uint16_t *w, const uint16_t *xt, int n_rows, int n_in, int nn, float *out) {
+    if (!wubu_vk_gemm_f16_ready() || n_rows < 64 || nn < 64 || (n_in % 32) != 0) return 0;
+    const VkDeviceSize wsz = (VkDeviceSize) n_rows * n_in * 2;
+    const VkDeviceSize xsz = (VkDeviceSize) nn * n_in * 2;
+    const VkDeviceSize ysz = (VkDeviceSize) nn * n_rows * 4;
+    VkDeviceSize *cw = &G.wfcap, *cx = &G.xfcap, *cy = &G.yfcap;
+    /* reuse mk_buf by swapping its target through locals */
+    {
+        VkBuffer b0 = G.wf, b1 = G.xf, b2 = G.yf;
+        VkDeviceMemory m0 = G.wfm, m1 = G.xfm, m2 = G.yfm;
+        void *p0 = G.wfmap, *p1 = G.xfmap, *p2 = G.yfmap;
+        if (!mk_buf(wsz, &b0, &m0, &p0, cw)) return 0;
+        if (!mk_buf(xsz, &b1, &m1, &p1, cx)) return 0;
+        if (!mk_buf(ysz, &b2, &m2, &p2, cy)) return 0;
+        G.wf = b0; G.xf = b1; G.yf = b2; G.wfm = m0; G.xfm = m1; G.yfm = m2;
+        G.wfmap = p0; G.xfmap = p1; G.yfmap = p2;
+    }
+    if (w != G.wf_last || n_rows != G.wf_last_rows || n_in != G.wf_last_in) {
+        memcpy(G.wfmap, w, (size_t) wsz);
+        G.wf_last = w; G.wf_last_rows = n_rows; G.wf_last_in = n_in;
+    }
+    memcpy(G.xfmap, xt, (size_t) xsz);
+
+    VkDescriptorBufferInfo bi[3] = { { G.wf, 0, VK_WHOLE_SIZE }, { G.xf, 0, VK_WHOLE_SIZE }, { G.yf, 0, VK_WHOLE_SIZE } };
+    VkWriteDescriptorSet wr[3];
+    for (int i = 0; i < 3; ++i) {
+        wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; wr[i].pNext = NULL;
+        wr[i].dstSet = G.ds2; wr[i].dstBinding = (uint32_t) i; wr[i].dstArrayElement = 0;
+        wr[i].descriptorCount = 1; wr[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        wr[i].pImageInfo = NULL; wr[i].pBufferInfo = &bi[i]; wr[i].pTexelBufferView = NULL;
+    }
+    vkUpdateDescriptorSets(G.dev, 3, wr, 0, NULL);
+
+    vkResetCommandBuffer(G.cmd, 0);
+    VkCommandBufferBeginInfo cbbi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    if (vkBeginCommandBuffer(G.cmd, &cbbi) != VK_SUCCESS) return 0;
+    vkCmdBindPipeline(G.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, G.pipe_f16);
+    vkCmdBindDescriptorSets(G.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, G.pl, 0, 1, &G.ds2, 0, NULL);
+    const uint32_t pc[3] = { (uint32_t) n_rows, (uint32_t) n_in, (uint32_t) nn };
+    vkCmdPushConstants(G.cmd, G.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 12, pc);
+    vkCmdDispatch(G.cmd, (uint32_t) ((n_rows + 63) / 64), (uint32_t) ((nn + 63) / 64), 1);
+    if (vkEndCommandBuffer(G.cmd) != VK_SUCCESS) return 0;
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1; si.pCommandBuffers = &G.cmd;
+    if (vkQueueSubmit(G.q, 1, &si, G.fence) != VK_SUCCESS) return 0;
+    if (vkWaitForFences(G.dev, 1, &G.fence, VK_TRUE, 30000000000ull) != VK_SUCCESS) return 0;
+    vkResetFences(G.dev, 1, &G.fence);
+    memcpy(out, G.yfmap, (size_t) ysz);
     return 1;
 }
 
