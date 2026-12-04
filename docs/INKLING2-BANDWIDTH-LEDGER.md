@@ -14758,3 +14758,31 @@ Q8_0, since Q8_0 is *already* int8 and is the exactest client a dp4a/cmat kernel
 The probe builds with:
 `gcc -O2 -march=native -fopenmp -Iinclude -Illama -o vkd tools/vk_dispatch_probe.c src/wubu_vk_lane.c src/wubu_k_repack.c src/dequant_iq2_xxs.c src/gguf_reader.c src/wubu_iq2_panel.c src/wubu_q8_dot.c src/wubu_dequant_fp4.c src/wubu_affinity.c src/wubu_act_quant.c src/quantized_dot_generic.c src/wubu_dims.c src/wubu_wall.c src/wubu_iq_c11.c src/wubu_dims_gpu_stub.c -lvulkan -lm -lpthread`
 and needs `IN2_VK=1` (the same gate that makes the engine send Q8_0 to the card); it exits 77 when the lane declines.
+
+### Q8_0 GEMV shader: SPLIT=8 and 8 accumulators both fail; it is bandwidth-bound at ~137 GB/s
+
+With the dispatch cost now known to be 23.4 us, the question moved to the kernel. Two variants tested against the shipped 4-accumulator,
+SPLIT=4 kernel using `tools/vk_dispatch_probe.c` (4096 rows x 2048 in, best of 3):
+
+```
+shipped   SPLIT=4, 4 accumulators   4096 rows: 64.4--64.8 us   129.4--130.3 GMAC/s
+variant   SPLIT=8 (64 inv/WG)       4096 rows: 85.1 us           98.6 GMAC/s      WORSE
+variant   SPLIT=4, 8 accumulators   4096 rows: 65.2 us          128.6 GMAC/s      no change
+```
+
+Both refuted and reverted (shipped kernel re-verified at 130.3 GMAC/s, no `acc4` left in the file). SPLIT=8 is the same dead end the shader's
+header already records for K-splitting ("17 GB/s -- interleaving blocks breaks the stream"); deeper per-thread pipelining buys nothing, so the
+loop is not short of outstanding loads.
+
+The numbers say what the limit actually is: a 4096-row dispatch moves 4096 x 2048 x 1.0625 B = **8.9 MB in 64.4 us = 138 GB/s** achieved.
+Against this laptop's memory subsystem that is respectable, and it is the same order as the CPU path's measured 91.3 GB/s. **So for
+GEMV-shaped work the card is worth about 1.5x the CPU on bytes, not the 10x the core count invites.**
+
+That reframes the "VULKAN ONLY" plan correctly: the lane cannot win prefill by making small dispatches cheaper -- at 64 rows it reaches
+5.8 GMAC/s because 23 us of dispatch carries only 0.13 MMAC. It wins only by putting a **group** behind each dispatch so the work becomes
+compute-bound rather than latency-bound, and the tree already has that shape: `wubu_vk_q20_group_m()` takes `n_pos` and its header says "one
+expert slab read serves n_pos tokens". The live routing gives an average group of 31.4 tokens per touched expert, which is 31 x the work per
+dispatch at the same 23 us.
+
+**Next step:** the grouped multi-position form for Q8_0/Q6_K (the q20_group_m pattern generalised), verified against the per-position path with
+the same `rel_max` discipline and gated on 128-token id equality.
