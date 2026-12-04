@@ -13794,3 +13794,41 @@ cancels the gain. The lever is amortising that setup -- batching output rows so 
 
 `IN2_Q6K_VNNI` stays in the tree, off, documented as correct-and-slower, next to the `IN2_Q6K_Q8` note that already said the same thing. The
 honest summary of this line of work: measured, retracted, and pointed at the structure rather than the arithmetic.
+
+## perf annotate found the overhead, hoisting it measured NEUTRAL, and the box's noise floor is ~2 s
+
+`perf annotate -s in2_dot_q6k_f32` on the 330-token profile put the cost somewhere my instruction count had missed:
+
+```
+14.21%  vhaddps   (the per-block horizontal reduce, done once per 256-element block)
+ 4.64%  vhaddps   (second one)
+ 3.45%  vhaddps
+ 4.39%  vcvtss2sd + 2.83% vaddsd   (float -> double, then a serial float64 add, per block)
+```
+
+So ~22% of the hottest kernel's samples sat on a reduction that runs nine times per row. Hoisting it is straightforward: return the block's
+8-lane vector, accumulate across blocks, reduce once per row. Two versions, because the first was wrong:
+
+- accumulate the lanes in **float32**: faster to write, and it **changed the token ids** (md5 1d094de0 vs cdf69826). Nine blocks of ~1e4
+  summed in float32 lose enough to flip an argmax. Recorded because it is the second time this session a numerically-plausible shortcut has
+  been caught by ids rather than by reasoning.
+- accumulate the lanes in **double** (two `__m256d`): ids match exactly on both the fast and the reference path (cdf69826), so the reordering
+  is harmless once the summation stays in double.
+
+Then the interleaved A/B, both binaries built and alternated, three rounds at 330 tokens:
+
+```
+r1  old 26.1 s   new 25.7 s
+r2  old 22.4 s   new 23.0 s
+r3  old 24.2 s   new 22.4 s
+    means 24.2 vs 23.7     paired: -0.4, +0.6, -1.8
+```
+
+**Neutral.** Reverted. The annotate percentages were real but they are *sample attribution*, not removable work: moving a reduction out of the
+inner loop did not move the clock, because the samples were landing on that instruction's latency, which the surrounding dependency structure
+still pays.
+
+The durable lesson is about measurement on this box: **the noise floor at 330 tokens is about +/-2 s** (base runs have ranged 22.4-24.5 s across
+this session, and 26.1 s appeared once under load). Any optimisation smaller than roughly 2 s cannot be resolved by a handful of runs at this
+prompt length, which is why every "win" claimed here had to be a ratio (5.2-6.0x, 336.3 -> 12.3 G) or a count (instructions, ids) rather than
+a wall-clock delta. The next lever has to be large enough to see, or has to be measured in instructions per element instead of seconds.
