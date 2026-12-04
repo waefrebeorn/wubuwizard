@@ -12783,3 +12783,39 @@ wrongly -- which would itself be worth knowing before another graft.
 Ledger of this thread, in order, all measured: CPU grouping 1.55x in a bench harness -> 0.73x when the batch is offered to the lane
 -> 2.2x slower in place of the union -> 2.3x slower in place of the baseline -> fill optimised to 0.257 s/layer while the phase rose
 to 26.5 s. The one thing that has actually improved prefill is the union promoted to default (23.6 vs 24.0 s, 3/3 rounds).
+
+## THE SPLIT: the down projection is 98.7% of MoE expert work. Every graft this session optimised 0.1%.
+
+`IN2_PARTS=1` was already in the engine and prints the per-part split this thread spent four attempts inferring. 330-token prefill,
+union on (now the default):
+
+```
+PARTS decode: region=15.646  gu=0.063  act=0.529  dn=48.916  acc=0.037
+PARTS share : gu=0.1%  act=1.1%  dn=98.7%   (of 49.545 s of expert work)
+PARTSWALL moe: thread-time 0.000s / region wall 15.646s
+PARTS macs  : ty8=285.25G
+PHASE8 mlp_moe=13.292
+```
+
+**The down projection is 48.9 s of thread-time; gate_up is 0.063 s.** Every single thing this session tried -- CPU grouped gate_up,
+eight-token lane batches for gate_up, the union, the four-phase gate_up graft -- targeted the **0.1%** part. The union helped a
+little because it also reduced overhead elsewhere, but the prize was never there.
+
+Why the asymmetry: gate_up (2640 pairs x 2,304 x 2,048 = 298 G MAC across 24 layers) is **lane-served** -- the union fills `up_G` from
+the Vulkan lane -- while the down projection (330 tokens x 8 experts x 2,304 x 1,152 = 168 G MAC) runs **per token per expert through
+`in2_matvec_quant` on the CPU**, in **ty8**, and `PARTS macs: ty8=285.25G` ties it directly to the 303.1 GB that `PHASE_BYTES`
+reported: Q8 weights at ~1.06 B/weight, 285 G MAC, ~300 GB of reads, at 3.4 G MAC/s per thread -- CPU speed, exactly.
+
+This also explains the contradiction in the previous entry. The CPU grouped fill was fast (0.257 s/layer) yet `mlp_moe` rose: it was
+optimising a part that is already 0.063 s and adding bookkeeping to a phase that is 98.7% something else. The "missing 16 s" was
+never missing -- it was the down projection doing what it always does, with my fill's overhead added on top.
+
+### What the next attempt is, with no ambiguity left
+
+**Union the DOWN projection.** Same (token, expert) mapping the gate_up union already uses, same one-submission idea, but the output
+must be **accumulated across a token's top-k experts in k order** (the ordering rule already recorded) into the residual rather than
+written per slot. The measured prize is 98.7% of expert work, 285 G of the model's MACs, and 303 GB of reads that would move at the
+card's ~270 GB/s instead of the CPU's per-thread 3.4 G MAC/s.
+
+Everything needed is already gated and in the tree: `wubu_moe_group_pairs` (200/200), `in2_matvec_quant_rows` (bit-exact at 51 expert
+offsets), the union's staging design, and the k-order scatter rule. What is NOT needed is another gate_up experiment.
