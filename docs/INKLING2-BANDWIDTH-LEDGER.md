@@ -10993,3 +10993,25 @@ Correct harness: read the tensor's bytes straight out of the GGUF file and compa
 - measured: CPU-only and every GPU configuration produce different token streams (18 diff lines at 24 tokens), including
   the shipped default which puts K-quants on the card;
 - NOT measured: the numeric size of that difference.
+
+## Ground truth on configuration, two interleaved rounds (supersedes the single-run figures above)
+
+```
+                     round 1   round 2     subs (128 tok)     per token
+CPU only              6.90      7.69        6,264              49
+K+Q8 on GPU           8.34      8.56       38,522             301
+K+Q8+head on GPU      8.61      8.83       38,651             302
+```
+
+Medians: **CPU 7.30, K+Q8 8.45, K+Q8+head 8.72 tok/s** -- the card is worth **+19% (+16% on the worse round, +21% on the
+better)**. Earlier single runs that said "neutral" (7.86 vs 7.87) and "CPU 6.81 vs GPU 8.95 (+31%)" were both noise at the
+edges of that spread; the spread here is 6.90-7.69 for the SAME CPU configuration, which is how much this laptop drifts.
+
+Two facts worth keeping:
+
+- **More round trips, faster.** Putting Q8 on the card multiplies the submit/wait count by SIX (49 -> 301 per token) and
+  still wins. So the round trips are not the limiter at this size -- 301 x 53 us = 16 ms of a ~115 ms token, about 14%.
+  Batching them away is worth at most that, which is consistent with the 4% measured earlier on the matvec path alone.
+- **The fastest configuration is the most GPU-aligned one.** K+Q8+head, the configuration that leaves the least work on the
+  CPU, is the fastest of the three in both rounds. That is the direction the standing directive points, and it is the
+  direction the measurements point too -- they agree, which is not always true and is worth saying when it is.
