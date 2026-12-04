@@ -2029,12 +2029,24 @@ static int in2_q6nt_lane_adapt(long long off, const void *src, unsigned long lon
                                     X + (size_t) i * (size_t) n_in, Y2 + (size_t) i * (size_t) n_out)) { ok2 = 0; break; }
         }
         if (Y2 && ok2 && wubu_vk_matvec_tiled(off, src, 14, n_out, n_in, X, nn, Y)) {
+            /* Scale by the vector's own magnitude, NOT per element: dividing by a near-zero element turns 7e-8 of
+             * float association into a 9e-3 "error" and sends you hunting a bug that is not there. */
+            double scale = 0.0;
+            for (size_t i = 0; i < (size_t) nn * (size_t) n_out; ++i)
+                if (fabs((double) Y2[i]) > scale) scale = fabs((double) Y2[i]);
+            if (scale <= 0.0) scale = 1.0;
             double worst = 0.0;
             for (size_t i = 0; i < (size_t) nn * (size_t) n_out; ++i) {
-                const double r = fabs((double) Y[i] - (double) Y2[i]) / (fabs((double) Y2[i]) > 1e-9 ? fabs((double) Y2[i]) : 1.0);
+                const double r = fabs((double) Y[i] - (double) Y2[i]) / scale;
                 if (r > worst) worst = r;
             }
-            if (!once++) fprintf(stderr, "TILEDCHECK nn=%d rows=%d worst_rel=%.3e\n", nn, n_out, worst);
+            size_t wi = 0; double wv = 0.0;
+            for (size_t i = 0; i < (size_t) nn * (size_t) n_out; ++i) {
+                const double r = fabs((double) Y[i] - (double) Y2[i]) / scale;
+                if (r > wv) { wv = r; wi = i; }
+            }
+            if (!once++) fprintf(stderr, "TILEDCHECK nn=%d rows=%d worst_rel=%.3e at tok=%zu row=%zu tiled=%.6f ref=%.6f\n",
+                                 nn, n_out, worst, wi / (size_t) n_out, wi % (size_t) n_out, Y[wi], Y2[wi]);
             free(Y2); g_q6nt_hit += nn; return 0;
         }
         free(Y2);

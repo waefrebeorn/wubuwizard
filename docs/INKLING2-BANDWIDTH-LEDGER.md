@@ -10177,3 +10177,34 @@ Debug leads, in the order the evidence points:
 
 A 0.9% error is the signature of one wrong term, not of a race or an indexing catastrophe -- and `IN2_TILED_CHECK` reports it
 on the first call in 25 seconds, so the next session can iterate on this in minutes instead of re-deriving it.
+
+## q8_gemm_tiled is CORRECT (2.295e-07) and still slower -- because an 8-token batch idles 7/8 of a 64-token tile
+
+The gate was wrong before the kernel was. `worst_rel` divided by each element's own magnitude, so an element at 8e-6 with
+7e-8 of float-association noise reported 8.824e-03. Scaling by the vector's magnitude instead:
+
+```
+TILEDCHECK nn=8 rows=3072 worst_rel=2.295e-07 at tok=0 row=520 tiled=-4.017571 ref=-4.017573
+```
+
+**2.295e-07 is correct** -- the same association level as the repack parity (4.048e-07). So the tiled kernel computes
+right, first try, and the "bug" I was about to hunt for four paragraphs was my own metric.
+
+And then it loses anyway, which is informative:
+
+```
+R1 DEF=6.49  TILED=10.04
+R2 DEF=6.53  TILED=8.13
+R3 DEF=6.63  TILED=7.58
+```
+
+Median 8.13 vs 6.53 = **24% slower**. The cause is in my own tiling choice, not in the card: the shader maps 64 threads as
+8 row-groups x 8 token-groups, so a 64x64 tile needs 64 tokens to fill. Prefill calls the slot with **nn=8**, so `tx=1..7`
+are entirely idle -- **7 of 8 token-threads, 87.5% of the tile wasted** -- and each dispatch computes 64 rows for 8 tokens
+using one eighth of the machine it was built for.
+
+The fix is a tile shape that follows the batch: for small nt the same 64 threads should cover 64 ROWS and one token each
+(ty flat), looping tokens serially, i.e. TM=1/TN=nt; for nt>=64 the 8x8 split is right. Choosing that mapping from
+`pc.nt` inside the shader -- or dispatching different pipeline specialisations -- is the next change, and it is the same
+lesson as the whole session in one line: **the kernel was never the problem; what it is pointed at, and how much of it is
+switched on, is.**
