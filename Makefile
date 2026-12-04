@@ -1121,7 +1121,7 @@ test_eg117_iq2xs: tools/test_eg117_iq2xs.c src/wubu_vecdot_iq2xs.c src/gguf_read
 test_eg118_inkling_meta: tools/test_eg118_inkling_meta.c src/wubu_inkling2_meta.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/wubu_dequant_fp4.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_eg119_fp4_upstream: tools/test_eg119_fp4_upstream.c src/wubu_dequant_fp4.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c
+test_eg119_fp4_upstream: tools/test_eg119_fp4_upstream.c src/wubu_dequant_fp4.c src/gguf_reader.c src/wubu_iq_c11.c src/quantized_dot_generic.c src/wubu_wall.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 test_eg120_iq3_xxs: tools/test_eg120_iq3_xxs.c src/wubu_vecdot_iq3_xxs.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/wubu_dequant_fp4.c
@@ -1676,5 +1676,7 @@ attn_qkv_test: tools/attn_qkv_test.c src/wubu_attn_qkv.c src/wubu_attn_prep.c sr
 	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS) -lm
 
 # Crossover probe: activations per dispatch at which the card beats the CPU (Q6_K, synthetic weights).
-vk_xover: tools/vk_xover.c src/wubu_vk_lane.c src/wubu_k_repack.c src/wubu_dequant_fp4.c
-	$(CC) $(CFLAGS) -Iinclude -Isrc -o $@ $^ $(LDFLAGS) -lm -lpthread -ldl -lvulkan
+# The oracle (in2_dot_q6k_f32) lives in gguf_reader.c, which pulls a dependency graph this probe does not use.
+# -ffunction-sections + --gc-sections drop the unreferenced functions instead of dragging in the whole engine.
+vk_xover: tools/vk_xover.c src/wubu_vk_lane.c src/wubu_k_repack.c src/wubu_dequant_fp4.c src/gguf_reader.c src/wubu_iq_c11.c
+	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan

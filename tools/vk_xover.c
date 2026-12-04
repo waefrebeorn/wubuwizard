@@ -20,6 +20,7 @@
 extern int wubu_vk_matvec(long long tensor_id, const void *rows, int ty, int n_rows, int n_in, const float *x, float *y);
 extern int wubu_vk_matvec_multi(long long tensor_id, const void *rows, int ty, int n_rows, int n_in,
                                 const float *X, int nn, float *Y);
+extern float in2_dot_q6k_f32(const unsigned char *row, const float *x, int n_in);
 extern int wubu_vk_matvec_bt(long long tensor_id, const void *rows, int ty, int n_rows, int n_in,
                              const float *X, int nn, float *Y);
 
@@ -45,7 +46,15 @@ int main(int argc, char **argv)
     for (size_t b = 0; b < (size_t) n_rows * nblk; ++b) {
         unsigned short h = 0x2000;                       /* ~0.0156 as fp16 */
         memcpy(w + b * 210 + 208, &h, 2);
-        memset(w + b * 210 + 200, 0, 8);                 /* dscales */
+        /* scales MUST be non-zero: with all-zero 6-bit scales every weight is zero and any comparison measures nothing.
+         * These are the real Q6_K 6-bit signed scales, range -32..31, one per 32 weights. */
+        for (int s = 0; s < 16; ++s) {
+            int sc = (int) (rand() % 63) - 31;
+            if (sc == 0) sc = 17;
+            /* Q6_K block = ql[128] + qh[64] + scales[16] + d[2]: scales live at 192..207, d at 208..209.
+             * Writing them at 200 (as this generator first did) clobbers d and the next block. */
+            w[b * 210 + 192 + s] = (unsigned char) (signed char) sc;
+        }
     }
 
     float *X = calloc((size_t) nn_max * n_in, 4), *Y = calloc((size_t) nn_max * n_rows, 4);
@@ -125,6 +134,25 @@ int main(int argc, char **argv)
             printf("8 separate dispatches : med %6.1f us/activation\n", ss[4] * 1e6 / nn);
             printf("one tiled dispatch    : med %6.1f us/activation   (%.2fx, wins %d/9)\n",
                    st[4] * 1e6 / nn, ss[4] / st[4], wins);
+        }
+        /* ---- AGAINST THE CPU ORACLE, on the same bytes ------------------------------------------------------
+         * Until now the probe only compared the card against ITSELF (tile vs eight dispatches), which cannot detect a
+         * systematic error. in2_dot_q6k_f32 is the exact function the CPU path calls, so this is a real oracle test --
+         * and gguf_reader.c links into the probe, so the oracle is the tree's own code, not a reimplementation. */
+        {
+            const int prows = n_rows < 512 ? n_rows : 512;
+            int exact = 0;
+            double worst = 0.0, scale = 0.0, sum_rel = 0.0;
+            for (int r = 0; r < prows; ++r) {
+                const float ref = in2_dot_q6k_f32(w + (size_t) r * nblk * 210, X, n_in);
+                const double d = fabs((double) ref - (double) Y1[r]);
+                if (ref == Y1[r]) ++exact;
+                if (d > worst) worst = d;
+                if (fabs((double) ref) > scale) scale = fabs((double) ref);
+                if (ref != 0.0f) sum_rel += d / fabs((double) ref);
+            }
+            printf("oracle vs card (Q6_K, %d rows): exact %d/%d  max_abs %.3e  scale %.3e  rel %.3e  mean_rel %.3e\n",
+                   prows, exact, prows, worst, scale, scale > 0 ? worst / scale : 0.0, sum_rel / prows);
         }
         free(Y1); free(Y2);
     }

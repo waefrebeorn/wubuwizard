@@ -11054,3 +11054,39 @@ it is a speed-for-exactness trade to be measured, not assumed.
 For Q4_K/Q5_K the same argument does NOT hold as written: `a = d*sc` is a float product and `b = -dmin*min` is a float
 product, so rounding enters during the repack itself. Exactness there needs the four scale terms carried separately
 (`d`, `sc`, `dmin`, `min`) as their native f16/int types rather than pre-multiplied into two floats.
+
+## The card is at 1 ULP of the oracle, and the remaining gap has a name
+
+New in `tools/vk_xover.c`: it now links the tree's own `gguf_reader.c` (via `-ffunction-sections` + `--gc-sections`, so the
+oracle comes in without dragging the whole engine) and compares the card's output against `in2_dot_q6k_f32` on the SAME
+bytes. Also fixed the generator, which had been setting the 16 six-bit scales at byte 200 -- clobbering `d` at 208 and the
+next block; Q6_K packs `ql[128] + qh[64] + scales[16] + d[2]`, so the scales belong at 192..207. With zeroed scales every
+weight had been zero, so the old "parity" figure was measuring an all-zero tensor.
+
+```
+oracle vs card (Q6_K, 512 rows): exact 104/512  max_abs 3.052e-05  scale 2.538e+02  rel 1.202e-07  mean_rel 2.194e-06
+```
+
+Reproducible run to run. So: **1.2e-7 worst case, 20% of rows bit-identical, the rest within an ULP.**
+
+### Why not zero, and what zero requires
+
+The oracle's block dot (`gguf_reader.c`, `in2_dot_q6k_blk_fast`) is:
+
+- ONE `__m256` accumulator across all 16 groups of 16 weights in a 256-block;
+- each group added with **its own scale**, `d * (float) sc[is]`, where the scale index advances per 16 weights;
+- FMA multiply-adds (`in2_q6k_acc16`), and a horizontal reduction at the end.
+
+The GPU panel cannot reproduce that from what it is given: `wubu_k_repack` hands the shader **two affine pairs per 32
+weights** (`a0,b0,a1,b1`), while the oracle applies **a scale per 16**. Sixteen different scale multiplies have been folded
+into two, so the products the shader forms are not the products the oracle forms. No amount of accumulation care fixes that;
+the information is gone by the time the kernel sees the row.
+
+So "no loss ever" is a specific, bounded change, and it is a REPACK change first and a shader change second:
+
+1. carry the scale per 16 weights (16 terms per 256-block) in the panel, as the exactly-widened `d * sc` the oracle uses;
+2. form each group's products in the oracle's order -- one accumulator over the 16 groups, FMA;
+3. reduce horizontally in the oracle's tree order, and carry the 64 block sums in double-float.
+
+That is the work. It costs panel size (16 scale terms instead of 4) and the SPLIT reduction. It is not blocked by anything
+except the decision to spend the bandwidth and the lanes on exactness instead of on 2x throughput.
