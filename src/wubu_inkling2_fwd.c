@@ -4349,6 +4349,43 @@ long in2_nt_calls;   /* how many dense projections have run in this process: the
 int in2_matvec_nt(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                   const float *X, int nt, int n_in, int n_out, float *Y)
 {
+    /* K-QUANT PROJECTIONS ON THE CARD. This is the entry the attention projections actually call
+     * (fwd.c:5086 L->wq, 5102 L->wq, 5158 L->wk, 5159 L->wv); hooks in in2_matvec_quant_impl, in2_matvec_quant and
+     * in2_matvec_nt_impl each counted 0 lane calls, and a type census at the impl saw only ty 23/40/42. The lane serves
+     * Q4_K/Q5_K/Q6_K through the affine int8 repack (src/wubu_k_repack.c, parity 4.0e-7/2.0e-6/1.8e-7). */
+    if (t && t->info && (t->info->ggml_type == 12 || t->info->ggml_type == 13 || t->info->ggml_type == 14) &&
+        nt == 1 && n_out > 0 && n_in > 0 && (n_in % 256) == 0 && wubu_vk_matvec) {
+        static int vk_k = -1;
+        if (vk_k < 0) { const char *ev = getenv("IN2_K_GPU"); vk_k = ev ? (atoi(ev) != 0) : 0; }
+        if (vk_k) {
+            const int tky = (int) t->info->ggml_type;
+            const long long rbK = gguf_raw_size(tky, n_in);
+            /* NOT mapped (map_ptr returns NULL here -- the engine reads), so read once per tensor id and keep it. The
+             * lane uploads once too, so after the first token these are pure dispatches. Same shape as llama.cpp,
+             * where weights reach device memory at load and are never re-read. */
+            static struct { int64_t id; uint8_t *buf; size_t bytes; } kslab[96];
+            static int kslab_n;
+            const unsigned char *mk = wubu_inkling2_map_ptr(ctx, t);
+            if (!mk && rbK > 0) {
+                const size_t want = (size_t) rbK * (size_t) n_out;
+                int slot = -1;
+                for (int q = 0; q < kslab_n; ++q) if (kslab[q].id == (int64_t) t->file_offset) { slot = q; break; }
+                if (slot < 0 && kslab_n < (int) (sizeof(kslab) / sizeof(kslab[0]))) {
+                    slot = kslab_n++;
+                    kslab[slot].id = (int64_t) t->file_offset;
+                    kslab[slot].buf = (uint8_t *) malloc(want);
+                    kslab[slot].bytes = kslab[slot].buf ? want : 0;
+                    if (kslab[slot].buf &&
+                        wubu_inkling2_read(ctx, t, kslab[slot].buf, (long) want) != WUBU_INKLING2_OK) {
+                        free(kslab[slot].buf); kslab[slot].buf = NULL; kslab[slot].bytes = 0;
+                    }
+                }
+                if (slot >= 0 && kslab[slot].buf && kslab[slot].bytes == want) mk = kslab[slot].buf;
+            }
+            if (mk && rbK > 0 && wubu_vk_matvec((long long) t->file_offset, mk, tky, n_out, n_in, X, Y))
+                return WUBU_INKLING2_OK;
+        }
+    }
     { static int once; if (!once && getenv("IN2_NESTCHK")) { once = 1;
         fprintf(stderr, "NESTCHK wubu_in2_threads=%d omp_in_parallel=%d omp_max=%d n_out=%d\n",
                 wubu_in2_threads(), omp_in_parallel(), omp_get_max_threads(), n_out); } }
