@@ -23,7 +23,7 @@
 #define SPLIT 4
 #endif
 #ifndef MAXPOS
-#define MAXPOS 32            /* shared-memory bound: ROWS_PER_WG * SPLIT * MAXPOS floats = 8*4*32*4 B = 4 KB */
+#define MAXPOS 32            /* positions held in registers per pass; ROWS_PER_WG*SPLIT*MAXPOS*4 B = 4 KB of shared */
 #endif
 #define ROWS_PER_WG 8
 layout(local_size_x = SPLIT * ROWS_PER_WG, local_size_y = 1, local_size_z = 1) in;
@@ -45,45 +45,50 @@ void main() {
     const uint lane      = gl_LocalInvocationID.x % SPLIT;
     const uint ordinal   = gl_WorkGroupID.x * ROWS_PER_WG + row_in_wg;
     if (ordinal >= pc.n_rows) { return; }
-    const uint npos = pc.n_pos;
-    if (npos > uint(MAXPOS)) { return; }
 
+    const uint npos   = pc.n_pos;
     const uint expert = ordinal / pc.n_out;
     const uint orow   = ordinal % pc.n_out;
     const uint row    = expo[expert] + orow;
     const uint base   = row * pc.nblk;
-    const uint xbase  = expert * npos * (pc.nblk << 6);
+    const uint stride = pc.nblk << 6;                 /* elements per activation vector */
 
-    float acc[MAXPOS];
-    for (uint m = 0u; m < npos; ++m) { acc[m] = 0.0; }
+    /* Positions are processed MAXPOS at a time. A single pass cannot cover an arbitrary group size: acc[] sits in registers, and
+     * an early "npos > MAXPOS: return" would make every call above the cap a silent no-op that still reports success -- measured
+     * exactly that way, M=64 and M=113 reading FASTER than M=22 because no workgroup did any work. Chunking keeps acc[] in
+     * registers and re-reads the slab once per chunk, so traffic is still n_pos/MAXPOS times lower than per-token. */
+    for (uint m0 = 0u; m0 < npos; m0 += uint(MAXPOS)) {
+        const uint nm = min(uint(MAXPOS), npos - m0);
+        float acc[MAXPOS];
+        for (uint m = 0u; m < nm; ++m) { acc[m] = 0.0; }
 
-    for (uint b = lane; b < pc.nblk; b += SPLIT) {
-        const uvec4 p = p4[base + b];
-        const float d = wd[base + b];
-        /* Dequantise the 64 weights of this block ONCE, into a small local array, then dot them with every position.
-         * q in {0,1,2,3} -> {-1, 0, +1, +2}; element j is quants[j >> 2] >> (2 * (j & 3)), i.e. one uvec4 word per 16 elements. */
-        float w[64];
-        for (uint j = 0u; j < 64u; ++j) {
-            const uint word = (j < 16u) ? p.x : ((j < 32u) ? p.y : ((j < 48u) ? p.z : p.w));
-            const uint q = (word >> (2u * (j & 15u))) & 3u;
-            w[j] = float(int(q) - 1) * d;
+        for (uint b = lane; b < pc.nblk; b += SPLIT) {
+            const uvec4 p = p4[base + b];
+            const float d = wd[base + b];
+            float w[64];
+            for (uint j = 0u; j < 64u; ++j) {
+                const uint word = (j < 16u) ? p.x : ((j < 32u) ? p.y : ((j < 48u) ? p.z : p.w));
+                const uint q = (word >> (2u * (j & 15u))) & 3u;
+                w[j] = float(int(q) - 1) * d;
+            }
+            const uint xb = (expert * npos + m0) * stride + (b << 6);
+            for (uint m = 0u; m < nm; ++m) {
+                const uint xm = xb + m * stride;
+                float a = acc[m];
+                for (uint j = 0u; j < 64u; ++j) { a = fma(w[j], xf[xm + j], a); }
+                acc[m] = a;
+            }
         }
-        const uint xb = xbase + (b << 6);
-        for (uint m = 0u; m < npos; ++m) {
-            const uint xm = xb + m * (pc.nblk << 6);
-            float a = acc[m];
-            for (uint j = 0u; j < 64u; ++j) { a = fma(w[j], xf[xm + j], a); }
-            acc[m] = a;
-        }
-    }
 
-    for (uint m = 0u; m < npos; ++m) { red[row_in_wg][lane][m] = acc[m]; }
-    barrier();
-    if (lane == 0u) {
-        for (uint m = 0u; m < npos; ++m) {
-            float s = 0.0;
-            for (uint i = 0u; i < SPLIT; ++i) { s += red[row_in_wg][i][m]; }
-            y[(expert * npos + m) * pc.n_out + orow] = s;
+        for (uint m = 0u; m < nm; ++m) { red[row_in_wg][lane][m] = acc[m]; }
+        barrier();
+        if (lane == 0u) {
+            for (uint m = 0u; m < nm; ++m) {
+                float s = 0.0;
+                for (uint i = 0u; i < SPLIT; ++i) { s += red[row_in_wg][i][m]; }
+                y[(expert * npos + m0 + m) * pc.n_out + orow] = s;
+            }
         }
+        barrier();
     }
 }

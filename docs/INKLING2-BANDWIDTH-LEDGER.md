@@ -13158,3 +13158,41 @@ steady-state rate is short of the CPU's ~45 G MAC/s, and only then the engine ca
 
 Default path verified unchanged by the new shader and the larger buffers: `IDS 34921 198 220 150644 220 16 13 220` identical, prefill
 330 tokens 23.3 s, decode 128 tokens 8.67 tok/s.
+
+## Warm-loop measurement of the multi-position down kernel: 5.2-6.0x the CPU on the exact shape, and a no-op bug caught by the gate
+
+The single-shot gate numbers were dominated by the cold 95 MB tensor upload, so they said nothing about the kernel. Added a warm loop
+(one warm call, then N timed in-process repeats) with the CPU reference timed over identical work, and a return-code check.
+
+First warm run, and its tell:
+
+```
+n_pos=8    lane=0.0006s  lane_G=307     ratio=6.87
+n_pos=22   lane=0.0014s  lane_G=333     ratio=5.93
+n_pos=64   lane=0.0005s  lane_G=2482    ratio=35.80     <-- FASTER than n_pos=22: impossible
+n_pos=113  lane=0.0008s  lane_G=2857    ratio=42.79
+```
+
+A 64-position call cannot be 3x faster than a 22-position one. Cause: the shader guarded `if (npos > MAXPOS) return;` with MAXPOS=32,
+so **every workgroup returned immediately above 32 positions and reported success** (`rc=0`). Those two rows were the cost of staging
+and nothing else. This is the silent no-op class the ledger keeps meeting, and it was one grep away from being committed as a 42x win.
+
+Fixed by chunking positions inside the kernel (`for m0 = 0; m0 < npos; m0 += MAXPOS`), keeping `acc[]` in registers and re-reading the
+slab once per chunk -- traffic is still n_pos/MAXPOS times below per-token. Correctness and timing from the same runs, 20 reps:
+
+```
+n_pos=8    max_abs=2.148e-02  lane=0.0005s  cpu=0.0032s  lane_G=314  cpu_G=52  ratio=6.00
+n_pos=22   max_abs=2.173e-02  lane=0.0014s  cpu=0.0080s  lane_G=337  cpu_G=59  ratio=5.76
+n_pos=64   max_abs=2.856e-02  lane=0.0040s  cpu=0.0208s  lane_G=339  cpu_G=65  ratio=5.20
+n_pos=113  max_abs=2.856e-02  lane=0.0070s  cpu=0.0365s  lane_G=345  cpu_G=66  ratio=5.25
+```
+
+Now monotonic, still 4.5e-7 relative, and the rate is **flat at ~340 G MAC/s** across group sizes -- which is the signature of a kernel
+no longer bound by slab traffic. Sustained advantage over the CPU's 52-66 G MAC/s: **5.2-6.0x**.
+
+Projection this supports, using measured numbers only: the down projection is 2,640 expert-rows per layer at 330 tokens = 7.0 G MAC, so
+at 340 G MAC/s a layer's down costs **~21 ms**, and 24 layers **~0.5 s**, against the ~12 s of wall time it currently accounts for
+inside a 23.3 s prefill. Prefill would land near 11-12 s (~28 tok/s) before the same treatment is applied to gate_up. That is a
+projection, not a measurement -- the wiring is the next step and it is the graft that must be re-earned, not inherited.
+
+RETRACTION: the 2,482 and 2,857 G MAC/s figures above are not kernel throughput. They are the no-op path and must not be quoted.

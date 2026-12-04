@@ -6616,6 +6616,33 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
                     }
                     fprintf(stderr, "Q20M GATE rc=%d n_pos=%d n_exps=%d n_in=%d n_out=%d lane=%.3fs cpu_bad=%d max_abs=%.3e scale=%.1f identical=%d\n",
                             rc, npos, nexp, DFF, d, tl, cpu_bad, mx, scale, (rc == 0 && cpu_bad == 0 && mx == 0.0));
+                    /* Warm loop. The single-shot numbers above are dominated by the cold 95 MB tensor upload, so they say
+                     * nothing about the kernel's steady-state rate. After one warm call the slab is resident and the only
+                     * cost left is per-call staging plus arithmetic; the CPU reference is timed over the same work, so the
+                     * ratio is like-for-like on this exact shape (8 experts x d x DFF x n_pos). */
+                    if (rc == 0) {
+                        const int rep = getenv("IN2_Q20M_REP") ? atoi(getenv("IN2_Q20M_REP")) : 20;
+                        const double t_w0 = in2_now();
+                        (void) wubu_vk_q20_group_m(L->down.file_offset, db, (int) dn_rows_tot, DFF, idx, nexp, d, npos, xs, yl);
+                        const double warm = in2_now() - t_w0;
+                        const double t_l0 = in2_now();
+                        int last_rc = 0;
+                        for (int r = 0; r < rep; ++r)
+                            last_rc = wubu_vk_q20_group_m(L->down.file_offset, db, (int) dn_rows_tot, DFF, idx, nexp, d, npos, xs, yl);
+                        const double lane_s = (in2_now() - t_l0) / (double) rep;
+                        (void) last_rc;
+                        const double t_c0 = in2_now();
+                        for (int e = 0; e < nexp; ++e)
+                            for (int m = 0; m < npos; ++m)
+                                (void) in2_matvec_quant(ctx, &L->down, (size_t) e * (size_t) d * (size_t) DFF,
+                                                        xs + ((size_t) e * npos + m) * (size_t) DFF, d, DFF,
+                                                        yc + ((size_t) e * npos + m) * (size_t) d);
+                        const double cpu_s = in2_now() - t_c0;
+                        const double gmacs = (double) nexp * (double) d * (double) DFF * (double) npos / 1e9;
+                        fprintf(stderr, "Q20M WARM n_pos=%d rep=%d rc=%d warm=%.3fs lane=%.4fs cpu=%.4fs gmac=%.3f lane_G=%.2f cpu_G=%.2f ratio=%.2f\n",
+                                npos, rep, last_rc, warm, lane_s, cpu_s, gmacs, gmacs / (lane_s > 0 ? lane_s : 1e-9),
+                                gmacs / (cpu_s > 0 ? cpu_s : 1e-9), cpu_s / (lane_s > 0 ? lane_s : 1e-9));
+                    }
                     setenv("IN2_Q20M_GATE_DONE", "1", 1);
                 }
                 free(xs); free(yl); free(yc);
