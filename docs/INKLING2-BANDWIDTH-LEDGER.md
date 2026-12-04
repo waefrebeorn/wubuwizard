@@ -13701,3 +13701,36 @@ There is also 5.6% in `fread`/`_IO_file_xsgetn`, which at 330 tokens means weigh
 The next step is therefore unambiguous and cheap to start: price `in2_dot_q6k_f32` the way `dot_row_q2_0` was priced (`tools/q20_dot_bench.c`
 is the template), then compare it with the q8-activation Q6K dot the reference engines use, which is a well-trodden AVX2 shape. That single
 kernel is worth more than everything else in this ledger combined.
+
+## Both hot kernels are conversion-bound at ~12-13 G MAC/s, and this CPU has AVX-VNNI -- the fix is integer dots on q8 activations
+
+Two kernels now measured the same way, and they land in the same place:
+
+```
+dot_row_q2_0        12.6 G MAC/s single-thread   (tools/q20_dot_bench.c, measured)
+in2_dot_q6k_f32    85.77% of the 330-token run   (perf, measured); its inner loop is the same shape
+```
+
+Both decode a quant block to int8, then do `_mm256_cvtepi8_epi32` -> `_mm256_cvtepi32_ps` -> multiply by scale -> fmadd against a float
+activation. That is two port-limited conversion ops per eight values, which is exactly the ~12 G MAC/s ceiling both kernels exhibit. The
+arithmetic is not the cost; **the type conversion is**. That also explains why the q2_0 four-accumulator unroll measured *worse* (10.8):
+the FMA units were never the limit.
+
+The CPU is an **Intel i7-14650HX with `avx_vnni`**, i.e. `_mm256_dpbusd_epi32` is available, which is precisely what the fast reference
+implementation uses (`ggml_vec_dot_q6_K_q8_K` upgraded to "native VNNI instructions (_mm256_dpbusd_epi32)"). The route is therefore:
+
+1. Quantise the activation row to signed int8 **once per gemv** (symmetric, one scale per 256-element block), not per output row;
+2. Q6_K dot as `_mm256_dpbusd_epi32(acc, q_u8, xq_s8)` accumulating int32, with the block's 32-offset applied as `-32 * sum(xq)` per group
+   and the f16 block scale folded at the end;
+3. Same shape for Q2_0, where `q8_0_act = (ty == 8 || ty == 40 || ty == 42)` already exists in the engine and simply is not taken by the
+   per-token path.
+
+Expected gain: conversion ops per 32 values drop from ~8 pairs to 1 `vpdpbusd`, so the ceiling moves from ~12 G to the 40-60 G MAC/s the
+same box already demonstrates on the batched path. On a kernel that is 86% of the prefill this is the only change in this ledger with a
+plausible multi-x attached to it.
+
+Correctness gate is already in the tree: `IN2_Q6K_REF` selects the reference block path, so a VNNI implementation can be checked against it
+by ids and by row-wise max|d| before it is timed -- the same sequence that caught the `MAXPOS 32` no-op and the getenv memo.
+
+Not implemented yet: the VNNI dot needs the 4-values-per-int32 grouping and the per-16 scale groups handled explicitly, and a half-written
+version is worth less than none. The next session starts from a clean tree with the plan, the measured ceiling and the gate.
