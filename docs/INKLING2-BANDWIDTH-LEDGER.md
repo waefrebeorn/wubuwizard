@@ -13974,3 +13974,27 @@ budget), or because the caller never offers those tensors to it.
 
 The distinction matters for what gets built next: a declined shape is a lane fix, an unoffered tensor is a call-site fix, and the second is the
 cheaper of the two by a wide margin given that the type-14 shader, slot and parity gate already exist and have been measured 14% faster.
+
+## Coverage, measured: Q6_K is 20.5% on the card and 79.5% on the CPU -- and it is the CALL SITE, not the shape
+
+New counters (`wubu_vk_rows_ty` in the lane, `in2_cpu_rows_ty` in the gemv), row-positions on both sides, 330 tokens:
+
+```
+COVERAGE ty=12 rows_gpu= 2,154,240  rows_cpu= 7,349,760  gpu_share= 22.7%
+COVERAGE ty=13 rows_gpu= 1,436,160  rows_cpu=         0  gpu_share=100.0%
+COVERAGE ty=14 rows_gpu= 7,223,040  rows_cpu=28,047,360  gpu_share= 20.5%
+```
+
+This settles the question the last entry posed, and the answer is the cheap one: **the lane accepts these shapes.** Q5_K is served at **100%** and Q4_K
+at 22.7% on the same `n_in=2304`, so `n_in % 32`, `VK_LANE_MAX_ROWS` and the residency budget are not what is stopping Q6_K -- the same shape
+passes for a neighbouring type in the same layer. Q6_K's 28.05 M CPU row-positions arrive through call sites that never offer them to the lane,
+which is a routing defect, not a capability gap.
+
+Arithmetic worth carrying: 28.05 M row-positions x 2,304 elements = 64.6 G element-dots on the CPU. The isolated kernel does 8.5-10 G elem/s
+single-threaded, so 8 threads should cover that in about a second -- yet Q6_K is ~86% of a 23 s run. The in-situ CPU path is therefore roughly an
+order of magnitude slower per element than the same kernel measured in isolation, and that gap is itself now the most valuable thing to explain:
+it is either per-call overhead across 28 M calls or a cache/stride effect the flat working-set probe did not reproduce. Either way it strengthens the
+same conclusion -- that work should be on the card, where the type-14 slot already exists and has been measured 14% faster.
+
+Next step, precise: trace the call sites feeding `in2_cpu_rows_ty[14]` (the `in2_gemv_rows(..., in2_dot_q6k_f32, 14)` path at `:4231` and the
+per-row loop at `:4189`) and route those tensors through `wubu_vk_matvec`, which Q5_K's 100% coverage proves works for this shape at this size.

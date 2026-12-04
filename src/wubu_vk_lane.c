@@ -487,6 +487,10 @@ int wubu_vk_ready(void) {
  * resident is 8.41 GB against an 8151 MiB card. The cache used to refuse the upload when its slot array filled, which
  * left the engine reading a stale result rather than streaming the layer it needed. Evicting the oldest keeps the
  * working set inside the budget and lets the kernel see real data. */
+/* Rows served per weight type. The point is coverage measurement: Q6_K is 86% of prefill CPU samples while the lane
+ * demonstrably serves only three of its tensors, so the question is whether the lane declines shapes or the caller
+ * never offers them. Counted in rows*positions so the two sides are directly comparable. */
+long wubu_vk_rows_ty[64];
 static size_t L_res_bytes;
 static void cache_evict_oldest(void) {
     if (L.cache_n <= 0) return;
@@ -1219,6 +1223,7 @@ static int wubu_vk_matvec_locked(int64_t tensor_id, const void *rows, int ty, in
         return 0;
     if (n_rows <= 0 || n_rows > VK_LANE_MAX_ROWS || n_in <= 0 || n_in > VK_LANE_MAX_IN || (n_in % 32)) return 0;
     if (ty != 8 && ty != 23 && ty != 12 && ty != 13 && ty != 14) return 0;
+    if (ty >= 0 && ty < 64) wubu_vk_rows_ty[ty] += (long) n_rows * (long) (nn > 0 ? nn : 1);
 
     const int nblk = n_in / 32;
     entry *e = cache_get(tensor_id);

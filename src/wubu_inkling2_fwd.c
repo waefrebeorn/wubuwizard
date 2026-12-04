@@ -148,6 +148,8 @@ double in2_ty_macs[256];
  * to every token, so a kernel that decodes one block and multiplies four rows looks identical to four separate reads. This
  * counter is charged per CALL at the row rate times the number of times the weights are actually touched. */
 double in2_ph_bytes[256];
+extern long wubu_vk_rows_ty[64];
+long in2_cpu_rows_ty[64];
 int in2_matvec_quant_nt(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
                         const float *X, int nt, int n_out, int n_in, float *Y);
 double in2_lay_sec, in2_moe_sec;
@@ -1913,6 +1915,16 @@ static void in2_parts_dump(void)
     { double _tb = 0.0;
       for (int q = 0; q < 256; ++q) _tb += in2_ph_bytes[q];
       if (_tb > 0.0) fprintf(stderr, "\n    EXPW: %.1f G weight-elements touched by the grouped lane\n", _tb / 1e9); }
+    if (getenv("IN2_COVERAGE")) {
+        static const int tys[5] = { 8, 12, 13, 14, 42 };
+        for (int k = 0; k < 5; ++k) {
+            const int y = tys[k];
+            const long v = wubu_vk_rows_ty[y], c = in2_cpu_rows_ty[y];
+            if (v || c) fprintf(stderr, "\n    COVERAGE ty=%d rows_gpu=%ld rows_cpu=%ld gpu_share=%.1f%%",
+                                y, v, c, 100.0 * (double) v / (double) (v + c));
+        }
+        fprintf(stderr, "\n");
+    }
     if (getenv("IN2_CARDN")) {
         extern long in2_cardn_card, in2_cardn_got, in2_cardn_zero, in2_cardn_calls;
         fprintf(stderr, "CARDN total: experts asked %ld, taken by card %ld (%.1f%%), cpu fallback %ld (%.1f%%), visits with none %ld/%ld\n",
@@ -2389,6 +2401,7 @@ int in2_matvec_nt3(gguf_ctx *ctx, const wubu_in2_tensor_t *ct0, const float *x0,
 static void in2_gemv_rows(int nt, int n_in, int n_out, int64_t rb,
                           const uint8_t *src, const float *X, float *Y, in2_dot_row_fn dot, int ty)
 {
+    if (ty >= 0 && ty < 64) in2_cpu_rows_ty[ty] += (long) n_out * (long) (nt > 0 ? nt : 1);
     const long macs = (long) n_out * (long) (n_in > 0 ? n_in : 1);
     const int par = !omp_in_parallel() && macs >= in2_gemv_min_macs();
     /* IN2_GEMVW: wall time of the row loop itself, reports every 4000 calls. The q phase has carried an unexplained
