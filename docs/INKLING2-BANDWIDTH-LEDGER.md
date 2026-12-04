@@ -13474,3 +13474,30 @@ one to collect next -- after making the two projections share a budget instead o
 
 `IN2_GU_NP` remains opt-in and off. Default path untouched: 22.5 s / 330 tokens, 8.67 tok/s decode; `IN2_MOE_BATCH+IN2_DN_GROUP`
 still 27.5-28.2 s with 12.3 G touched.
+
+## Full residency of both projections is ARITHMETICALLY impossible on this card: 8.41 GB of tensors in 8.15 GB
+
+The OOM was not a cache cap, and no cap fixes it. Sizes come from each format's own block layout, not from a guess:
+
+- IQ1_S (gate_up): `grp()` indexes 3 uvec4 per block (`base = wb * 3u`) = 48 B per 256 weights = **0.1875 B/weight**.
+  One layer of gate_up = 128 experts x 4,608 rows x 2,304 cols x 0.1875 B = **255 MB**, and 24 layers = **6.12 GB**.
+- Q2_0 (down): 18 B per 64 weights = 0.28125 B/weight. One layer = **96 MB**, 24 layers = **2.29 GB**.
+
+```
+both, one entry per layer:  8.41 GB   of 8151 MiB total  (+0.58 GB KV cache)
+gate_up alone, 24 layers:   6.12 GB   leaving 1.4 GB for KV + anything else
+```
+
+So `vkAllocateMemory failed (-1)` at 330 tokens was a budget overrun measured in tens of megabytes of headroom, and lowering
+`VK_LANE_CACHE` from 512 to 24 changed nothing because 24 whole-tensor entries is still ~4 GB and the allocation that fails is a single
+255 MB tensor request on top of whatever is already held. The cap counts ENTRIES; the resource is BYTES.
+
+**The conclusion this forces:** on 8 GB, neither "put everything on the card" nor "cache more" is available. Exactly one projection can
+be substantially resident. The down lane already streams by layer, so the only reachable policy is a byte budget with eviction that
+decides, per layer, which projection stays -- and it must be sized from tensors like the numbers above rather than from an entry count.
+That is also why the reference engines expose residency as a layer COUNT (`-ngl`): the knob people actually have is how much of the
+model lives on the card, not how many cache slots exist.
+
+Recorded plainly because it changes the target: the 8 GB card cannot hold Inkling-2's expert weights resident. The path to 1M tokens is
+streaming at the maximum rate the bus allows, with the position-batched kernels making each streamed byte serve as many tokens as
+possible -- which is exactly what the measured 336.3 G -> 12.3 G traffic reduction does.
