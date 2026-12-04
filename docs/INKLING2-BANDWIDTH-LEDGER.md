@@ -11131,3 +11131,42 @@ Where a systematic term can still hide, to be isolated next:
 The isolating test is one block, one row, three numbers: oracle block dot, panel-affine block dot in double, card's block
 dot. That splits a systematic difference from an ordering difference in a single run, and it does not need the 12288-row
 projection or the timing loop that has been hiding the answer inside an average.
+
+## Block-level isolation: no systematic term, the residual is the oracle's own rounding -- plus a lane bug found
+
+`tools/block_iso.c` compares, for ONE row of eight 256-weight blocks: the oracle's block dot, the panel's affine form
+evaluated in LONG DOUBLE on the CPU (no card involved), and the card's row value.
+
+```
+block 0: oracle -234.823944  panel -234.82395   delta 6.093e-06
+block 1: oracle  153.915405  panel  153.915411  delta 5.491e-06
+block 4: oracle -99.3299332  panel -99.3299427  delta 9.504e-06
+block 6: oracle -133.548111  panel -133.548101  delta 1.031e-05
+```
+
+Every block differs, and the panel is the more accurate of the two by construction (long double against the oracle's
+eight-lane float). The deltas are 1e-5 absolute on values of 100-230, i.e. **below one float ULP** (ULP at 200 is 1.53e-05).
+So the residual is the ORACLE's own rounding, not a defect in the panel: there is no systematic term to find, and my
+earlier framing ("somewhere a systematic term hides") was wrong in the direction of accusing the repack of a loss it does
+not have.
+
+The honest summary of the whole thread: **the card sits within about one ULP of the CPU oracle, the panel is faithful, and
+the two configurations differ in the last bits because both are float pipelines.** Whether that is acceptable is a policy
+question about what "correct" means, not a bug to hunt.
+
+### The bug this probe found: the lane faults when n_rows is small
+
+`block_iso` segfaults at `wubu_vk_matvec(..., n_rows = 1, n_in = 2048)`. Cause, from `shaders/q8_gemm.comp:92`:
+
+```glsl
+if (r >= pc.n_rows) { part[tid] = 0.0; barrier(); return; }
+```
+
+Only the OUT-OF-RANGE invocations execute that barrier, and the in-range ones later reach a different barrier. Divergent
+barriers are undefined behaviour in Vulkan; on this driver it faults. It has never shown up because every caller so far
+passed n_rows = 12288 and every invocation was in range. Any single-row or ragged dispatch -- which is exactly what a
+prefill tail, a head projection, or a one-token probe does -- can hit it.
+
+Fix, not applied yet: replace the early return with a clamped row index so every invocation reaches the same barriers, and
+guard only the final store on the in-range predicate. That is a two-line change in the shader plus a re-run of `block_iso`
+as its regression (it currently crashes, which makes it a real gate).
