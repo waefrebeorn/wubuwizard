@@ -17,6 +17,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <vulkan/vulkan.h>
+#include "wubu_vk_nv2_compat.h"
 
 static const char *tname(VkComponentTypeKHR t) {
     switch (t) {
@@ -75,6 +76,28 @@ int main(void) {
                 have_f16 = 1;
             if (props[k].AType == VK_COMPONENT_TYPE_FLOAT32_KHR && props[k].BType == VK_COMPONENT_TYPE_FLOAT32_KHR)
                 have_f32ab = 1;
+        }
+        {
+            uint32_t ec2 = 0; int have_nv2 = 0;
+            if (vkEnumerateDeviceExtensionProperties(pd[i], NULL, &ec2, NULL) == VK_SUCCESS && ec2) {
+                VkExtensionProperties *ep2 = calloc(ec2, sizeof(*ep2));
+                vkEnumerateDeviceExtensionProperties(pd[i], NULL, &ec2, ep2);
+                for (uint32_t k = 0; k < ec2; ++k) if (!strcmp(ep2[k].extensionName, "VK_NV_cooperative_matrix2")) have_nv2 = 1;
+                free(ep2);
+            }
+            printf("   VK_NV_cooperative_matrix2 advertised: %s\n", have_nv2 ? "YES" : "no");
+            if (have_nv2) {
+                VkPhysicalDeviceCooperativeMatrix2FeaturesNV f2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_2_FEATURES_NV };
+                VkPhysicalDeviceVulkan12Features v12q2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+                VkPhysicalDeviceFeatures2 ff = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+                v12q2.pNext = &f2; ff.pNext = &v12q2;
+                vkGetPhysicalDeviceFeatures2(pd[i], &ff);
+                printf("      workgroupScope=%d flexibleDims=%d tensorAddr=%d blockLoads=%d reductions=%d conversions=%d perElem=%d\n",
+                       (int) f2.cooperativeMatrixWorkgroupScope, (int) f2.cooperativeMatrixFlexibleDimensions,
+                       (int) f2.cooperativeMatrixTensorAddressing, (int) f2.cooperativeMatrixBlockLoads,
+                       (int) f2.cooperativeMatrixReductions, (int) f2.cooperativeMatrixConversions,
+                       (int) f2.cooperativeMatrixPerElementOperations);
+            }
         }
         printf("   -> verdict: int8xint8->int32 %s   f16->f32 %s   f32xf32 %s\n",
                have_i8 ? "YES" : "no", have_f16 ? "YES" : "no", have_f32ab ? "YES" : "no");

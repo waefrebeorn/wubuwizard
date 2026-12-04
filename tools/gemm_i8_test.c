@@ -12,11 +12,14 @@
 #include <stdlib.h>
 #include <string.h>
 #include <vulkan/vulkan.h>
+#include "wubu_vk_nv2_compat.h"
 #include "wubu_vk_gemm_i8.h"
 
 static int is_cm(const char *n) { return strcmp(n, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME) == 0; }
 
-int main(void) {
+int main(int argc, char **argv) {
+    const char *spv = argc > 1 ? argv[1] : "shaders/mul_mm_i8.spv";
+    const int MIN = argc > 2 ? atoi(argv[2]) : 16;   /* the kernel's tile floor: 16 for KHR, 64 for NV2 */
     setvbuf(stdout, NULL, _IONBF, 0);
     VkApplicationInfo ai = { VK_STRUCTURE_TYPE_APPLICATION_INFO };
     ai.apiVersion = VK_API_VERSION_1_3;
@@ -66,19 +69,22 @@ int main(void) {
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR cmf = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR };
     cmf.cooperativeMatrix = VK_TRUE;
     v12f.pNext = &cmf;
-    static const char *exts[1] = { VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME };
+    static const char *exts[2] = { VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME, VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME };
     VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     dci.pNext = &v12f;
     dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
-    dci.enabledExtensionCount = 1; dci.ppEnabledExtensionNames = exts;
+    dci.enabledExtensionCount = 2; dci.ppEnabledExtensionNames = exts;
     VkDevice dev;
     if (vkCreateDevice(phys, &dci, NULL, &dev) != VK_SUCCESS) { printf("device failed\n"); return 1; }
     VkQueue q; vkGetDeviceQueue(dev, qfam, 0, &q);
 
-    if (!wubu_vk_gemm_i8_init(phys, dev, q, qfam, "shaders/mul_mm_i8.spv")) { printf("init failed\n"); return 1; }
+    if (!wubu_vk_gemm_i8_init(phys, dev, q, qfam, spv)) { printf("init failed\n"); return 1; }
 
     int fails = 0, total = 0;
-    const int cases[3][3] = { {512, 2048, 16}, {40, 2048, 16}, {512, 2048, 37} };  /* ragged rows, ragged tokens */
+    /* ragged rows and ragged tokens, at or above the kernel's tile floor */
+    static const int c_khr[3][3] = { {512, 2048, 16}, {40, 2048, 16}, {512, 2048, 37} };
+    static const int c_nv2[3][3] = { {512, 2048, 64}, {128, 2048, 64}, {512, 2048, 127} };
+    const int (*cases)[3] = MIN >= 64 ? c_nv2 : c_khr;
     for (int ci = 0; ci < 3; ++ci) {
         const int n_rows = cases[ci][0], n_in = cases[ci][1], nn = cases[ci][2];
         int8_t *w = malloc((size_t) n_rows * n_in);

@@ -11520,3 +11520,41 @@ list plus `VkPhysicalDeviceCooperativeMatrix2FeaturesNV` with at least `cooperat
 `cooperativeMatrixTensorAddressingNV` and `cooperativeMatrixBlockLoadsNV` set true; the existing harness enables only the KHR
 extension, so it cannot dispatch this kernel yet. No performance claim is made for it -- the whole point of writing it was
 NVIDIA's ~8 TFLOPS (KHR) vs ~98 TFLOPS (NV2) comparison, and that has to be measured here, not borrowed from a slide.
+
+## NV2 is available, dispatches, and is WRONG -- axis mapping unverified
+
+Device facts, queried:
+
+```
+RTX 5050: VK_NV_cooperative_matrix2 advertised: YES
+   workgroupScope=1 flexibleDims=1 tensorAddr=1 blockLoads=1 reductions=1 conversions=1 perElem=1
+```
+
+So the fast path is genuinely available on this card, and every feature the kernel wants is reported true.
+
+The installed headers are `VK_HEADER_VERSION 275` and predate the extension, so `include/wubu_vk_nv2_compat.h` names the one
+structure needed, with the sType taken from the current Khronos header (`VK_HEADER_VERSION 370`):
+`VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_2_FEATURES_NV = 1000593000`, and the member order is the
+specification's, because pNext chaining requires the layout to match the driver's.
+
+### Gate: fails, and the failure is informative
+
+```
+MISMATCH 512 x 2048 x 64 : 32768/32768 differ, worst 1328994
+MISMATCH 128 x 2048 x 64 : 8192/8192 differ, worst -1381140
+MISMATCH 512 x 2048 x 127 : 65024/65024 differ, worst -1432627
+GEMM I8 GATE FAILED (3/3)
+```
+
+Every element differs, and the magnitudes (~1.3e6) are the size of a real 2048-term int8 dot -- so the kernel is computing
+plausible dot products of the WRONG pairing, not reading garbage. That points at the tensor-layout axis mapping: I assumed
+the layout's dim 0 maps to the matrix's M axis and dim 1 to N, with dim 0 outermost (which the spec's phrasing supports:
+"dimension 0 being the outermost dimension"), and that assumption is evidently wrong somewhere for A, B or C.
+
+**Not fixed, and not guessed at.** The next step is a diagnostic rather than another layout theory: a one-hot test
+(`n_in = 32`, weight `w[1][0] = 1`, activation `x[t][0] = t`) makes the mapping readable from the output -- which output
+element is non-zero, and what value it carries, says exactly which axis each layout dim landed on. Until that runs, the NV2
+kernel is unproven and must not be described as a fast path in anything but intent.
+
+Everything KHR-side remains green: `gemm_i8_test` with the original kernel still passes all three exact cases, and the
+engine still runs with cooperative matrix enabled.

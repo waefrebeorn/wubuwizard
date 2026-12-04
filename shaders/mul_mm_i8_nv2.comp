@@ -43,6 +43,9 @@ layout (set = 0, binding = 2) writeonly buffer Ybuf { int32_t y[]; };
 layout (push_constant) uniform PC { uint n_rows; uint n_in; uint nn; } pc;
 
 void main() {
+    /* A workgroup-scope tile cannot be clamped up to its own size: with fewer than TM rows or TN tokens there is no
+     * in-bounds tile to fall back to. The host must not dispatch below these sizes, so refuse rather than underflow. */
+    if (pc.n_rows < uint(TM) || pc.nn < uint(TN)) return;
     const uint row0 = gl_WorkGroupID.x * uint(TM);
     const uint tok0 = gl_WorkGroupID.y * uint(TN);
     if (row0 >= pc.n_rows || tok0 >= pc.nn) return;

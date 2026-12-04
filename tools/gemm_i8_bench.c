@@ -10,6 +10,7 @@
 #include <string.h>
 #include <time.h>
 #include <vulkan/vulkan.h>
+#include "wubu_vk_nv2_compat.h"
 #include "wubu_vk_gemm_i8.h"
 
 static double now(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
@@ -45,11 +46,19 @@ int main(int argc, char **argv) {
     qci.queueFamilyIndex = qfam; qci.queueCount = 1; qci.pQueuePriorities = &prio;
     VkPhysicalDeviceVulkan12Features v12f = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES }; v12f.vulkanMemoryModel = VK_TRUE;
     VkPhysicalDeviceCooperativeMatrixFeaturesKHR cmf = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR };
-    cmf.cooperativeMatrix = VK_TRUE; v12f.pNext = &cmf;
-    static const char *exts[1] = { VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME };
+    cmf.cooperativeMatrix = VK_TRUE;
+    /* NV cooperative matrix 2: workgroup scope, tensor addressing, block loads. All four were reported true by cm_probe on
+     * this card; they are requested together because the kernel uses workgroup scope AND tensor layouts. */
+    VkPhysicalDeviceCooperativeMatrix2FeaturesNV nv2 = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_2_FEATURES_NV };
+    nv2.cooperativeMatrixWorkgroupScope = VK_TRUE;
+    nv2.cooperativeMatrixTensorAddressing = VK_TRUE;
+    nv2.cooperativeMatrixBlockLoads = VK_TRUE;
+    nv2.cooperativeMatrixFlexibleDimensions = VK_TRUE;
+    cmf.pNext = &nv2; v12f.pNext = &cmf;
+    static const char *exts[2] = { VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME, VK_NV_COOPERATIVE_MATRIX_2_EXTENSION_NAME };
     VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
     dci.pNext = &v12f; dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
-    dci.enabledExtensionCount = 1; dci.ppEnabledExtensionNames = exts;
+    dci.enabledExtensionCount = 2; dci.ppEnabledExtensionNames = exts;
     VkDevice dev; if (vkCreateDevice(phys, &dci, NULL, &dev) != VK_SUCCESS) { printf("device failed\n"); return 1; }
     VkQueue q; vkGetDeviceQueue(dev, qfam, 0, &q);
 
