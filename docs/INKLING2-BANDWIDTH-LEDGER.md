@@ -11901,3 +11901,48 @@ the same direction: "57 GMAC/s of a ~380 GMAC/s AVX2 peak, ALU-bound on unpack" 
 
 A rate is only a rate if a timer produced it. Any figure that comes from dividing a spec-sheet peak into an elapsed time is a
 *utilisation*, and it must be labelled as one, with the peak it was divided by named.
+
+## External reference for prefill, and three more levers measured neutral
+
+Searched for what this model actually achieves elsewhere (llamaperf, 2026 reports):
+
+- **Inkling 2 Mini on an RTX 5080 Laptop: 1442 tok/s prefill**, 77.6 tok/s generation.
+- A 35B-A3B on an **RTX 5050 Laptop 8GB** (this machine's class): **970-1000 tok/s prefill**, 40-46 tok/s decode, with
+  `ubatch 4096`, an 800 MiB hybrid MoE expert cache and `n-cpu-moe` splitting.
+
+This engine: 330 tokens in 23.2 s = **14.2 tok/s prefill**. So the gap to a same-class machine is ~70x, which is the number to
+close and it dwarfs everything else measured in this ledger.
+
+Against that target, three things were tried this session and all three measured **neutral**:
+
+1. **Multi-token Q6_K dot** (`in2_dot_q6k_multi`: hoist the block unpack, reuse it across 8 tokens). First version reduced the
+   accumulator per 16-value group, 8 times a block, which spent the whole saving on horizontal adds: 23.1 s vs 23.4 s. Fixed to
+   one reduction per block (also restoring exact summation order): 23.9 s vs 23.4 s. **Still neutral, so it was deleted** -- a
+   neutral path does not get kept because it was hard to write.
+2. **The batched Q6_K path is not the hot one.** `in2_gemv_rows` only fuses when it is called with `nt > 1`, and the MoE expert
+   call sites (`:2539`, `:2861`, `:2911`, `:2944`, `:3059`) all pass **`nt = 1`** -- one token at a time. That is why hoisting the
+   unpack changed nothing: the path it optimised is not where the time is.
+3. **`IN2_GPU_EXPS=1`** (the resident Vulkan lane for IQ1_S, the type holding most of the file) on a 330-token prefill:
+   **23.4 s vs 23.2 s** -- neutral. The lane initialises (`cooperative matrix: ENABLED`) but does not move the phase.
+
+### What the measurement pattern now says
+
+Six levers tried, six neutrals, all in different subsystems (cooperative-matrix Gemm, component type, tile geometry, chain
+count, load strategy, unpack hoisting, expert GPU lane). When independent changes to different parts of a pipeline all move the
+number by ~0, the pipeline is not limited where any of them act -- and the profile agrees: 90.77% of samples land in one leaf
+kernel reached through a per-token call.
+
+The external comparison says the same thing from the other side. llama.cpp reaches ~1000 tok/s on this hardware class with
+`ubatch 4096`, a large expert cache and GPU-resident/CPU-split experts. This engine processes the prompt **one token at a time
+through the MoE**, and a 330-token prompt is therefore 330 sequential MoE passes where the reference does one batched pass of
+330 rows. That is the ~70x, and it is an architectural difference, not a kernel micro-optimisation.
+
+### The next real step, stated as work rather than a wish
+
+Batch the MoE across tokens: route all nt tokens, group them by expert, and run each expert's rows as one GEMM over its token
+group (the expert's token count is typically small, so this also needs the grouped-GEMM shape llama.cpp uses). That change is
+in the forward pass, not in any kernel measured here, and it is the only one of the seven candidates that the evidence still
+supports.
+
+Until that exists, the honest headline for this engine is: **14.2 tok/s prefill against ~1000 tok/s on the same hardware
+class**, and every kernel-level lever tried so far is neutral.
