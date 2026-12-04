@@ -12586,3 +12586,46 @@ one is the one I should have run before writing the scatter at all.
 
 The prize is still real and still measured independently: `per_token 0.360 s vs grouped 0.238 s = 1.55x` (GROUP BENCH), on the
 100%-CPU IQ1_S expert work that is 57% of prefill.
+
+## RETRACTION: the grouped CPU fill is 2.2x SLOWER in the engine, because the thing it replaces is the lane, not the CPU
+
+The graft was written correctly on the second attempt -- the first SIGSEGV was my own buffer sizing (`cnt[]` allocated `nents`
+while `wubu_moe_group_pairs` writes `NE` counts and `NE+1` offsets), fixed, and then it was exact:
+
+```
+GROUPED il=0 n_tok=8   got=8 ok=1 max_group=4   placed=64    IDS identical
+GROUPED il=0 n_tok=330 got=8 ok=1 max_group=191 placed=2640
+51 expert offsets probed through the rows gate (e = 0,1,7,63,127): max_abs = 0.000e+00 at every one
+```
+
+and **2.2x slower end to end**:
+
+```
+IN2_UNION=1              : 24.4 s   mlp_moe=12.923 s
+IN2_UNION=1 IN2_GROUPED=1: 41.9 s   mlp_moe=29.016 s
+```
+
+Adding `omp parallel for schedule(dynamic,1)` over experts with per-iteration staging buffers did not change it (29.0 s) -- which is
+the diagnostic: the threading was never the problem.
+
+**The error is the baseline.** The 1.55x GROUP BENCH compared *CPU per-token* (`in2_matvec_quant` x 2640) against *CPU grouped*
+(`in2_matvec_quant_rows`), and I carried that number into the engine as if it applied there. In the engine, with `IN2_UNION=1`, the
+per-token loop's gate_up is not CPU per-token work at all -- `in2_moe_gpu_group_u` has already filled `up_G` **from the lane**. So
+the graft replaced a GPU multi-token fill with a CPU multi-token fill and called the result an optimisation.
+
+### Retracted
+
+- **"CPU grouped 1.55x applied to the 57% phase gives 24.5 s -> ~20 s prefill, 14.2 -> ~17 tok/s."** Withdrawn. That projection
+  compared against the wrong baseline; against the real one it is a 2.2x regression, measured twice.
+- **"The MoE is CPU-only, so the CPU grouped path is the available win."** Half wrong. `EXPGPU try=0` is still true -- the IQ1_S
+  *expert* offload is never attempted -- but the union lane path (`in2_moe_gpu_group_u`) does serve the gate_up, which is why the
+  phase is only 12.9 s and not 25 s.
+
+Path reverted (a 2.2x regression behind a flag is still a regression), tree rebuilt green, token stream unchanged.
+
+### What the numbers now say the MoE needs
+
+The lane is already the fastest thing available for this phase: 12.9 s where CPU per-token would be ~25 s and CPU grouped ~29 s in
+situ. The remaining lever is making **the lane's own** staging cheaper (`wubu_k_sumx` per call, per-call upload of 0.6 s over 34
+uploads) or keeping one submission open across a layer's experts instead of fence-per-call -- `IN2_UNION` is the design that
+already attempts the latter, and it is the thing to tune. Not another CPU path.
