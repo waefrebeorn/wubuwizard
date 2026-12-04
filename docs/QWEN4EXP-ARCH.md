@@ -565,3 +565,28 @@ With this, every block type in the model has verified arithmetic: linear attenti
 (projections, norms, IMRoPE, GQA, softmax, gate, output), the MoE FFN, PLE, and now the indexer. What remains is not arithmetic but
 assembly: the output head (`output_hc_norm`/`down`/`up`, `output.weight`), the MTP/`nextn` tensors on `blk.40`, and a loader that binds
 all 40 layers.
+
+## The output head reproduces the model's actual prediction
+
+Qwen4 has no separate output norm -- the final mixer IS the norm: `h_nextn` (the hc-wide residual, 8192) goes through `build_hc_mix` with
+the model-level `hc_head_norm`/`down`/`up` and **no inject**, collapsing to 2048, and `output.weight` projects that to the 248320-wide
+vocabulary. The tool calls the production `wubu_hc_mix`, not a copy.
+
+```
+result_norm (head hc_mix)  our_rms= 2.893013 ref_rms= 2.890462 max|d|= 0.074420 cos= 0.999994
+logits: our argmax 828 (13.745425)
+        ref argmax 828 (13.700362)   MATCH
+        our_rms= 1.786102 ref_rms= 1.786497 max|d|= 0.249167 cos= 0.999628
+```
+
+The same mixer verified at layer 0 also holds at the head, where it runs on a 4x wider residual with different weights and a NULL inject
+path -- so it is not fitted to one call site. And the logits agree on the **argmax**, which is the only thing the model actually does:
+a high cosine with the wrong argmax would still be a different model.
+
+Two details the head needed that the layer path did not: `output_hc_down` is `[8192, 256]` (256 rows, not 260 -- the head has no inject
+rows, so the merged buffer is padded with four zero rows that are only ever read for `inject_out`), and `output.weight` is **Q5_K**
+(`176 bytes per 256 weights`), streamed one row at a time so the 248320 x 2048 projection is never materialised in f32.
+
+Assembly status: every arithmetic block is verified against the reference, and the head turns a real residual into the real prediction.
+What is left is a single program that walks 40 layers, keeps the recurrent state and the KV/pool cache, and reaches `argmax 828` from the
+token ids alone instead of from the reference's intermediate tensors.
