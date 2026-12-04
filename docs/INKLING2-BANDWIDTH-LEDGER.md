@@ -12485,3 +12485,38 @@ grouping        : wubu_moe_group_pairs (gated 200/200), called only by the debug
 The next unit of work is therefore one forward-pass change that supplies batches to entries that already accept them, not new
 kernels. That is a much better position than "write a GPU GEMM": every measurement this session has moved the problem from
 "the card is slow" to "the caller never batches".
+
+## The batching gap, closed and measured: the lane accepts 8-token IQ1_S batches, is BIT-EXACT, and is still slower than the CPU
+
+Added the offer to `in2_matvec_quant_rows`: when `nt > 1 && nt <= 8` and `IN2_ROWS_GPU` is set, the batch goes to
+`wubu_vk_matvec_multi` -- the same entry the ty==14 tiled path uses, whose resident variant already rejects `nn > VK_MULTI_MAX`
+(8). It works, and it is exact:
+
+```
+ROWS GPU lane rc=0 ty=19 nt=8 n_out=2304 n_in=2304
+ROWS GATE rc=0 nt=8 n_out=2304 max_abs=0.000e+00 scale=69991.9 identical=1
+```
+
+Eight tokens of **IQ1_S -- the MoE's own format --** through the lane, `max_abs` exactly zero against eight CPU calls on values
+up to 69,992. The batch-capable entry exists, accepts the batch, and reproduces the CPU bit for bit.
+
+And it is still the wrong choice here:
+
+```
+grouped on CPU          : per_token 0.360 s   grouped 0.238 s
+grouped offered to lane : per_token 0.368 s   grouped 0.327 s
+```
+
+**0.327 s against 0.238 s** -- the lane is 37% slower than the CPU at these group sizes (avg 22.56 tokens per expert, and only
+groups of 8 or fewer can be offered at all because `VK_MULTI_MAX` is 8). The reason is the same one this session has now found
+four times: **per-call staging dominates dispatch**. Each call copies the group's activations into `act_map`, computes a
+`wubu_k_sumx` per token, submits, and fences, for a batch that is often 2-8 tokens of work.
+
+So the conclusion is not "wire the lane in" and not "the lane is useless" -- it is that the lane's per-call overhead has to go
+before batching through it can pay: a resident panel that is not re-staged, the `sumx` affine term computed once for the whole
+prompt rather than per call, and a submission that stays open across a layer's experts (the `IN2_UNION` design) instead of
+fence-per-call.
+
+Both halves are now measured rather than assumed, which is what this thread needed:
+- **CPU grouped: 1.55x** (`0.360 -> 0.238 s`), exact by construction, no lane required.
+- **Lane batched: exact but 0.73x** -- blocked on staging, not on capability.

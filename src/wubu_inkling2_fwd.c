@@ -8124,6 +8124,15 @@ int in2_matvec_quant_rows(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
     sh.file_offset = t->file_offset + bo;
     const unsigned char *src = wubu_inkling2_map_ptr(ctx, &sh);
     if (!src) return -1;
+    /* The lane's resident matvec already accepts up to VK_MULTI_MAX (8) tokens per submission (wubu_vk_matvec_multi, the
+     * signature the ty==14 tiled path uses). Offering the batch to it is the whole "batching gap": the entry can take 8,
+     * the engine sends 1. Opt-in per call site so a declining or inexact lane can never silently replace the CPU path. */
+    if (nt > 1 && nt <= 8 && wubu_vk_matvec_multi && getenv("IN2_ROWS_GPU")) {
+        const int lane = wubu_vk_matvec_multi((long long) sh.file_offset, src, ty, n_out, n_in, X, nt, Y);
+        static int said = 0;
+        if (!said) { said = 1; fprintf(stderr, "ROWS GPU lane rc=%d ty=%d nt=%d n_out=%d n_in=%d\n", lane, ty, nt, n_out, n_in); }
+        if (lane) return WUBU_INKLING2_OK;
+    }
     in2_gemv_rows(nt, n_in, n_out, rb, src, X, Y, dot, ty);
     return WUBU_INKLING2_OK;
 }
