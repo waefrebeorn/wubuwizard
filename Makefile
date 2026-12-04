@@ -1658,3 +1658,7 @@ moe_test: tools/moe_test.c src/wubu_moe.c src/wubu_topk.c
 # Structural gate for the composed Qwen4 recurrent layer (identity, determinism, canaries).
 q4_layer_test: tools/q4_layer_test.c src/wubu_qwen4_layer.c src/wubu_hc.c src/wubu_gdn.c src/wubu_gdn_prep.c src/wubu_moe.c src/wubu_topk.c
 	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS) -lm
+
+# Gate for grouped-query attention over selected spans (Qwen4's attention layers).
+gqa_test: tools/gqa_test.c src/wubu_gqa.c
+	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS) -lm

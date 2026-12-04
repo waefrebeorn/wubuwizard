@@ -10681,3 +10681,33 @@ Two things this composition settles that reading alone did not:
   router does.
 - **The grouped norm sits after the delta step and before `ssm_out`**, with one gamma of `head_v_dim` shared across heads.
   That is what `ssm_norm [128]` means; a per-head table would have shape `[32][128]` = 4096.
+
+## Attention core gated 7/7 -- GQA over indexer-selected spans
+
+`src/wubu_gqa.c` is the numerically delicate part of Qwen4's ten attention layers: softmax over the **selected** positions
+with the GQA head map (16 query heads : 2 KV heads = ratio 8).
+
+```
+q   [16][256]   already RoPE'd and QK-normed by the caller
+k,v [n_pos][2][256]
+sel [n_sel]     token positions from the indexer; NULL = every position
+```
+
+**Selection stays outside this kernel on purpose.** A wrong head map and a wrong selection both present as "bad output"
+from outside; keeping them separable means each one can be tested on its own. The span indices are passed explicitly
+rather than as a range because Qwen4's indexer picks *pooled blocks* and every token inside a selected block is attended
+(compress_ratio 4) -- so the selected set is a union of runs, not a contiguous range.
+
+```
+gqa 16/2 heads d=256 dv=256 selected   PASS      gqa 16/2 heads d=256 dv=256 all   PASS
+gqa 4/1, 8/8, 2/2 structures           PASS
+single selection returns that value exactly   PASS
+GQA GATE PASSED (0/7 checks)
+```
+
+Beyond the reference comparison there is a property no pair of implementations can agree on while both being wrong:
+**selecting exactly one position must return that position's value for the mapped head**, bit for bit. That is what pins
+the head map -- a ratio error still produces a normalised softmax and a plausible output vector.
+
+Remaining for a runnable attention layer: RoPE with Qwen4's partial sections `[11,11,10,0]` over 64 of the 256 dims, the
+QK RMS norms, and the KV pool construction that the indexer scores against. None of those are ambiguous any more.
