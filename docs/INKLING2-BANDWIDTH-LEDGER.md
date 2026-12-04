@@ -9985,3 +9985,37 @@ card, no new kernel and no new dispatch -- it is a loop interchange in the path 
 interchange applies to the 1.9x-less-bad Q8_0/K paths behind it.
 
 That is the next change, and its gate is already written: same IDS, prefill tok/s before and after.
+
+## The loop interchange is ALREADY in the tree -- so prefill is arithmetic-bound, not traffic-bound
+
+Doing the interchange I proposed found it already done, with a comment that says it was done for exactly this reason:
+
+```c
+/* Rows outside, tokens inside: each weight row is loaded ONCE and multiplied against every token in the batch.
+ * The previous order (tokens outside) re-streamed the whole tensor per token -- for a 4096-token prompt that is
+ * 4096 passes over the same bytes, which is why prefill measured 17 tok/s. */
+if (nt > 1) {
+    #pragma omp parallel for schedule(static) if(par)
+    for (int o = 0; o < n_out; ++o) {
+        const uint8_t *w = src + o * rb;
+        for (int i = 0; i < nt; ++i)
+            Y[i * n_out + o] = dot(w, X + i * n_in, n_in);
+    }
+}
+```
+
+Prefill measured 17 tok/s then; it measures **15.4 tok/s now**. The interchange was already paid for and bought nothing that
+lasts, which means the traffic argument was never the binding constraint.
+
+**The arithmetic says what is.** `in2_dot_q6k_f32` is 47.61% of prefill = 3.1 s. The q projection per token is
+3072 x 2304 = 7.08 M MACs, x 44 tokens = 311 M per layer, x 24 layers = **7.47 G MACs in 3.1 s = 2.4 G MAC/s**. On a
+16-core AVX2 machine that is roughly **0.5 flop/cycle** -- about 20x under what a vectorised quantised dot reaches, and
+the same order as scalar code. The Q6_K dot is the bottleneck *as arithmetic*, not as memory: the rows are in cache now,
+which is precisely why the interchange stopped helping.
+
+Corroborating evidence already in the ledger: the engine has AVX2 row dots for Q2_0 and NVFP4 (`dot_row_q2_0_avx2`,
+`dot_row_nvfp4_fast`) and those appear in the profile at 19.52% and 15.76% for far fewer MACs. Q6_K has no such kernel --
+it has a scalar unpack-and-multiply.
+
+So the next change is not a loop, a buffer or a dispatch: **an AVX2/AVX-512 Q6_K row dot**, the same treatment Q2_0 and
+NVFP4 already got. At the 20x the arithmetic leaves on the table, 3.1 s of the 6.5 s prompt is the whole game.
