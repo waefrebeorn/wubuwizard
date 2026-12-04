@@ -15,6 +15,7 @@
 
 #include "gguf_reader.h"
 #include "wubu_qwen4_layer.h"
+#include "wubu_q4_attn.h"   /* wubu_q4_attn_cache_t: the attention path needs a KV cache slot */
 
 static float *load(gguf_ctx *ctx, int il, const char *fam, int64_t *n_out)
 {
@@ -72,9 +73,54 @@ int main(int argc, char **argv)
     L.ffn_up_shexp        = load(ctx, il, "ffn_up_shexp.weight", &n);
     L.ffn_down_shexp      = load(ctx, il, "ffn_down_shexp.weight", &n);
 
-    if (!L.hc_attn_norm || !L.attn_qkv_gate || !L.ssm_conv1d || !L.ssm_a || !L.ssm_dt_bias || !L.ssm_norm ||
-        !L.ssm_out || !L.ffn_gate_inp || !L.ffn_gate_exps || !L.ffn_up_exps || !L.ffn_down_exps ||
-        !L.hc_attn_down_inject || !L.hc_attn_up || !L.hc_ffn_norm || !L.hc_ffn_down_inject || !L.hc_ffn_up) {
+    /* Layer type is decided by what the file contains, not by a build-time assumption: a full-attention block
+     * (blk.40, the MTP block, and the trunk's attention layers) has attn_q/k/v/attn_output and no ssm_* set. */
+    {
+        char nm[128];
+        snprintf(nm, sizeof nm, "blk.%d.attn_q.weight", il);
+        if (gguf_find_tensor(ctx, nm)) {
+            L.is_attn        = 1;
+            L.attn_q         = load(ctx, il, "attn_q.weight", &n);
+            L.attn_k         = load(ctx, il, "attn_k.weight", &n);
+            L.attn_v         = load(ctx, il, "attn_v.weight", &n);
+            L.attn_o         = load(ctx, il, "attn_output.weight", &n);
+            L.attn_q_norm    = load(ctx, il, "attn_q_norm.weight", &n);
+            L.attn_k_norm    = load(ctx, il, "attn_k_norm.weight", &n);
+            /* dims from the file: hd = width of attn_q_norm; heads from attn_output rows / hd; kv from attn_k rows / hd */
+            gguf_tensor_info *tqn = gguf_find_tensor(ctx, "blk.0.attn_q_norm.weight");
+            char qn[128]; snprintf(qn, sizeof qn, "blk.%d.attn_q_norm.weight", il);
+            tqn = gguf_find_tensor(ctx, qn);
+            char ko[128]; snprintf(ko, sizeof ko, "blk.%d.attn_output.weight", il);
+            gguf_tensor_info *to = gguf_find_tensor(ctx, ko);
+            char kk[128]; snprintf(kk, sizeof kk, "blk.%d.attn_k.weight", il);
+            gguf_tensor_info *tk = gguf_find_tensor(ctx, kk);
+            if (tqn && to && tk) {
+                d.attn_hd = (int) tqn->dims[0];
+                d.n_head_attn = (int) (to->dims[0] / d.attn_hd);
+                d.n_kv_attn   = (int) (tk->dims[1] / d.attn_hd);
+            }
+            d.rope_dim = (int) gguf_read_kv_i64(ctx, "qwen4exp.rope.dimension_count", d.attn_hd);
+            /* rope_base MUST be set: it is zero-initialised above, and rope_head computes powf(base, ...) -> inf -> NaN
+             * in every rotated dimension. Take the model's own theta from the KV, else the 10k default. */
+            {
+                float fb = 0.0f;
+                if (!gguf_kv_get_f32(ctx, "qwen4exp.rope.freq_base", &fb) || fb <= 0.0f)
+                    fb = (float) gguf_read_kv_i64(ctx, "qwen4exp.rope.freq_base", 10000);
+                d.rope_base = (fb > 0.0f) ? fb : 10000.0f;
+                printf("layer %d: rope_base=%.1f\n", il, d.rope_base);
+            }
+            printf("layer %d: FULL ATTENTION  hd=%d n_head=%d n_kv=%d rope_dim=%d\n",
+                   il, d.attn_hd, d.n_head_attn, d.n_kv_attn, d.rope_dim);
+            if (!L.attn_q || !L.attn_k || !L.attn_v || !L.attn_o || !L.attn_q_norm || !L.attn_k_norm) {
+                fprintf(stderr, "attention tensor missing -- cannot run\n");
+                return 1;
+            }
+        }
+    }
+
+    if (!L.hc_attn_norm || !L.ffn_gate_inp || !L.ffn_gate_exps || !L.ffn_up_exps || !L.ffn_down_exps ||
+        !L.hc_attn_down_inject || !L.hc_attn_up || !L.hc_ffn_norm || !L.hc_ffn_down_inject || !L.hc_ffn_up ||
+        (!L.is_attn && (!L.ssm_conv1d || !L.ssm_a || !L.ssm_dt_bias || !L.ssm_norm || !L.ssm_out || !L.attn_qkv_gate))) {
         fprintf(stderr, "required tensor missing -- cannot run\n");
         return 1;
     }
@@ -136,9 +182,20 @@ int main(int argc, char **argv)
     }
 
     memset(sc, 0, nscr * sizeof(float));
-    const int ok1 = wubu_qwen4_layer_moe(&L, &d, a, st1, sc);
+    /* A full-attention layer needs a position and a KV cache, so it goes through layer_step; the linear-attention
+     * path keeps using layer_moe (which is layer_step with pos 0 and no cache). Cache: one slot, k and v each
+     * [n_kv*hd] (wubu_q4_attn_cache_t in include/wubu_q4_attn.h). */
+    wubu_q4_attn_cache_t cache1 = { 0 }, cache2 = { 0 };
+    if (L.is_attn) {
+        size_t kvn = (size_t) d.n_kv_attn * d.attn_hd;
+        cache1.k = calloc(kvn, sizeof(float)); cache1.v = calloc(kvn, sizeof(float)); cache1.cap = 1;
+        cache2.k = calloc(kvn, sizeof(float)); cache2.v = calloc(kvn, sizeof(float)); cache2.cap = 1;
+    }
+    const int ok1 = L.is_attn ? wubu_qwen4_layer_step(&L, &d, a, 0, &cache1, st1, sc)
+                              : wubu_qwen4_layer_moe(&L, &d, a, st1, sc);
     memset(sc, 0, nscr * sizeof(float));
-    const int ok2 = wubu_qwen4_layer_moe(&L, &d, b, st2, sc);
+    const int ok2 = L.is_attn ? wubu_qwen4_layer_step(&L, &d, b, 0, &cache2, st2, sc)
+                              : wubu_qwen4_layer_moe(&L, &d, b, st2, sc);
     printf("layer_moe: run1=%s run2=%s\n", ok1 ? "ok" : "FAIL", ok2 ? "ok" : "FAIL");
     if (!ok1 || !ok2) return 1;
 

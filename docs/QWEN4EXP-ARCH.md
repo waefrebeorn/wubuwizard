@@ -1132,3 +1132,34 @@ confirms the layer-type split is real in the engine, not just in my reading of t
 **Next step, now precise:** `q4_layer_run` needs a full-attention binding branch -- `attn_q/k/v/output`, `attn_q_norm`/`attn_k_norm`,
 `hc_attn_*`, plus the layer dims `n_head_attn=16, n_kv_attn=2, attn_hd=256` -- instead of the `ssm_*` set. `wubu_qwen4_layer.c:112` already
 executes the attention path when `n_head_attn > 0`, so the runner supports it; only the binding is missing.
+
+### MILESTONE: blk.40 (the MTP block) executes end to end on real weights
+
+`tools/q4_layer_run.c` now decides the layer type from the FILE and binds accordingly:
+
+```
+layer 40: FULL ATTENTION  hd=256 n_head=16 n_kv=2 rope_dim=64   (from attn_q_norm width, attn_output rows,
+                                                                 attn_k rows, and qwen4exp.rope.dimension_count)
+dims: embd=2048 hc=4 lr=256 experts=8/256 ff=512
+out: finite=yes bit-identical=yes  sum=-131.838876  max|y|=4.768041  state_identical=yes
+mean |out - in| = 0.477671
+gate: finite=1 deterministic=1 bounded=1 changed=1
+Q4 LAYER RUN OK
+```
+
+**The dims are read from the artifact, not assumed**: `hd` from the width of `attn_q_norm`, `n_head` from `attn_output` rows / hd,
+`n_kv` from `attn_k` rows / hd, `rope_dim` from the GGUF KV `qwen4exp.rope.dimension_count` = 64. This independently reproduces the
+256 / 16 / 2 that upstream's tensor equations and `wubu_q4_attn.h`'s measured header both give.
+
+**One real bug found and fixed on the way: `rope_base` was never set.** `wubu_q4_attn_t` is zero-initialised and `rope_head` computes
+`powf(base, ...)`, so with `base = 0` every rotated dimension became `inf` and the whole block returned **NaN**. The first run of the
+block proved it: `finite=NO  sum=nan  max|y|=0.000000` while still being *deterministic* -- NaN is perfectly reproducible, which is
+exactly why "deterministic" is not a correctness gate. Taking theta from the model's KV (falling back to 10k) turned it into
+`finite=yes ... max|y|=4.768041`.
+
+Two smaller repairs in the same pass: the tool's recipe was missing twelve providers (g_tensor_naming from `wubu_ops.c`, WUBU_DIMS,
+quantized_matmul, eight `wubu_vec_dot_*`), and `src/wubu_moe.c` called `wubu_topk` with no declaration.
+
+**What remains for speculative decode:** the block runs, so the next gates are (1) the draft head -- `nextn.hc_head_*` mixer over the
+block's hc-wide residual, to logits; (2) self-consistency: draft argmax must equal the trunk's argmax on the token the trunk just
+consumed; (3) acceptance rate at DRAFT_N=2, measured.
