@@ -220,3 +220,4 @@ in2_logits
 model_arch_probe
 mamba2_test
 topk_test
+indexer_test

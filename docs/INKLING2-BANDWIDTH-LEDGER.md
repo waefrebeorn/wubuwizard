@@ -10369,3 +10369,37 @@ The 200,000 x 2048 row is the real scale: a 1M-token context at 4:1 pooling is 2
 Still missing for the indexer: the scoring pass itself (queries against the pooled keys, 4 heads x 128 dims, with the
 per-head weights) and the pool construction. Both are dots and reductions the engine already has; the selection was the
 part whose exactness decides whether the layer attends to the same blocks twice in a row.
+
+## Lightning Indexer scoring + pooling, gated 8/8 -- and a gate bug that looked like a kernel bug
+
+The formula is quoted from DeepSeek-V3.2 (arXiv 2512.02556, eq. 1) rather than reconstructed:
+
+```
+I_{t,s} = SUM_{j=1..H^I} w^I_{t,j} * ReLU( q^I_{t,j} . k^I_s )
+```
+
+with the paper's own justification for the activation: *"We choose ReLU as the activation function for throughput
+consideration."* So ReLU is not an approximation to be upgraded into softmax -- changing it changes which blocks the
+model selects. Qwen4's `indexer.head_count 4` / `key_length 128` / `top_k 2048` map straight onto H^I, d^I and the
+selection budget, and its `compress_ratios 4` is DeepSeek's `compress_rate_csa` default.
+
+Pooling is parameterised `(window, stride)` instead of hardcoded: `stride == win` is the non-overlapping 4:1 pool Qwen4
+declares, `stride < win` expresses DeepSeek CSA's overlapping windows, which a hardcoded non-overlapping pool could not.
+
+```
+scores T=8  H=4 D=128 N=512  rel=1.740e-07 neg=1614  PASS   Qwen4 indexer 4x128 vs 512 pooled
+scores T=1  H=4 D=128 N=2048 rel=9.323e-08 neg=1144  PASS   Qwen4 top_k 2048
+pool   n=16 W=4 win=4 stride=4 -> 4 entries  PASS
+pool   n=16 W=4 win=4 stride=2 -> 7 entries  PASS      (overlapping)
+INDEXER GATE PASSED (0/8 checks)
+```
+
+**The gate failed the first time for a reason worth keeping.** I had asserted scores must be non-negative and counted
+negative ones as failures -- 1614 of them. They are legitimate: ReLU is applied **per head, before the weight**, and
+`w^I_{t,j}` is a learned per-query scalar that may be negative, so the head-sum can go below zero. The kernel already
+matched the double reference to 1.7e-07; the assertion was wrong, and it would have sent the next session hunting a
+non-existent sign bug in correct code. A test that encodes a false invariant is more dangerous than no test, because it
+fails loudly and points at innocent code.
+
+Qwen4 subsystem status: SSM scan gated, SSM conv gated, indexer selection gated, indexer scoring + pooling gated.
+Remaining: PLE per-layer embedding tables, the mmproj vision tower, and wiring the four kernels into a layer graph.

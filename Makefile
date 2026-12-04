@@ -1630,3 +1630,7 @@ mamba2_test: tools/mamba2_test.c src/wubu_mamba2.c
 # Gate for the sparse indexer's selection core: heap top-k vs brute force, dense ties included.
 topk_test: tools/topk_test.c src/wubu_topk.c
 	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS) -lm
+
+# Gate for the Lightning Indexer: scores vs a double reference, pooling vs a direct average.
+indexer_test: tools/indexer_test.c src/wubu_indexer.c
+	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS) -lm
