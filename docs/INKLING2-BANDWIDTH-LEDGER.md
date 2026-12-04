@@ -15083,3 +15083,43 @@ the result of a `vkMapMemory` fast path, and its size is where the 8-token assum
 
 Reverted to green (TOK 8). Tooling note for the next arm: ASAN cannot see device-mapped memory, so a clean ASAN run is not evidence about this
 class of bug -- the core plus `info proc mappings` is, because it names the mapping the write fell off.
+
+### ROOT CAUSE: the activation staging buffer was sized in BYTES and indexed in FLOATS
+
+The 24-wide and 32-wide tiles are now **stable and bit-identical**, and the bug is a unit error in the lane's own allocation:
+
+```
+wubu_vk_lane.c:366   act = buf_make(VK_LANE_MAX_IN * 2 * VK_MULTI_MAX)        = 262,144 BYTES = 65,536 floats
+wubu_vk_lane.c:1404  gate:  nn * n_in <= VK_LANE_MAX_IN * 8                    = 131,072 FLOATS allowed
+```
+
+The gate permits **twice** what the buffer can physically hold, because the allocation passes a float count into a byte-count parameter. At the
+shipping 8-wide tile the demand is 8 x 2048 = 16,384 floats against 65,536 available -- 4x headroom, so nothing ever noticed. The moment the
+tile widens, the demand crosses the real capacity and `memcpy(L.act_map + t*n_in, ...)` walks off the end of the mapping:
+
+```
+16 tok x 2304 in =  36,864 floats   fits   -> measured stable 3/3
+24 tok x 3072 in =  73,728 floats   OVER   -> measured crash 3/3
+```
+
+which is exactly the cliff the bisect found. The fault landed in a `/dev/nvidiactl` mapping of 0x40000 bytes because that IS the mapped act
+buffer (a host-visible Vulkan allocation), and the write ran to its last page boundary and off it.
+
+Fix: `buf_make(... * sizeof(float))`, so the allocation is 131,072 floats **twice over** and the gate's own limit is finally backed by memory.
+Verified after the fix, same prompt, three runs each:
+
+```
+TOK=24  3/3 rc=0  logit 29.2183   fwd 27.663 / 26.757 / 26.572 s
+TOK=32  3/3 rc=0  logit 29.2183   fwd 27.934 / 27.659 / 26.946 s   32-token ids 371845cc6fbe (== CPU)
+```
+
+**Bit-identical across tile widths** (16, 24 and 32 all give 29.2183, and the ids match the CPU path exactly), so widening the tile is
+numerically free -- the earlier "identical ids" reading was real, it was only the memory that was wrong.
+
+The shipping default stays at 8: even at 32 the wall is 26.9-27.9 s against a 25.8-27.1 s CPU path, so the wider tile is not yet a win -- the
+272 GMAC/s the kernel can do is still not what the engine's traffic asks of it. What ships is the **fix**, because the unit error is a live
+landmine at 8 too: any tensor with `n_in > 8192` at nn=8 would overrun the same buffer.
+
+Tooling lesson, now proven twice in one thread: a mapped driver allocation is invisible to ASAN (no redzones) and suppressed under gdb, so the
+core plus `info proc mappings` is the only thing that names it -- and the *unit* of an allocation has to be checked against the unit of its
+indexing, not against the name of the constant beside it.

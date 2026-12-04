@@ -20,7 +20,7 @@
 #define SPLIT 4
 #endif
 #define ROWS_PER_WG 8
-#define TOK 8            /* activations per weight load: the tile. Fixed at compile time. */
+#define TOK 8             /* activations per weight load: the tile. Fixed at compile time. */
 #define WG (SPLIT * ROWS_PER_WG)
 layout(local_size_x = WG, local_size_y = 1, local_size_z = 1) in;
 

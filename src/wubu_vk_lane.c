@@ -363,7 +363,7 @@ int wubu_vk_ready(void) {
      * because the driver does not enforce the usage bit; the spec does, and the layer says so. */
     /* x8: a batched dispatch stages every token's activation at once, so the windows are token-strided. Sizing this for
      * one token is what forces a round trip per token -- the 2.1 ms each that made the wired Q6_K slot a wash. */
-    if (!buf_make((VkDeviceSize) VK_LANE_MAX_IN * 2 * VK_MULTI_MAX, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+    if (!buf_make((VkDeviceSize) VK_LANE_MAX_IN * 2 * VK_MULTI_MAX * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1,
                   &L.act, &L.actm, (void **) &L.act_map)) return 0;
     if (!buf_make((VkDeviceSize) (VK_LANE_MAX_IN / 16) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
