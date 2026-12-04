@@ -14059,3 +14059,39 @@ test on the measurement's own cost (two clock_gettime calls x 28 M), not any dou
 Next step is therefore to fix the instrument, not the engine: time the gemv with `perf stat` around a single instrumented call, or count calls in a
 static counter incremented at the exact same point the timer starts, and require `calls x 2304` to equal the element total the run reports. Until
 calls and elements agree, no per-element rate from inside this function can be trusted.
+
+## THE PROFILE WAS INVALID: 69 samples on the E-core PMU. A real profile (268K samples) says something else entirely
+
+The "85.77% `in2_dot_q6k_f32`" that has driven this session's Q6_K campaign came from a `perf record` whose own header said:
+
+```
+Samples: 69  of event 'cpu_atom/cycles/P'
+Event count (approx.): 623,856,494
+```
+
+**Sixty-nine samples, on the atom (E-core) PMU.** A 94% entry in that profile is 65 samples. Every conclusion built on it -- "86% of prefill is one
+kernel", the Q6_K VNNI rewrite, the vector-accumulator hoist, the coverage investigation, the 25x anomaly -- was built on a profile with less
+statistical power than a coin toss, and the contradictions I kept hitting (2.24 instructions/element, flat working sets, a gemv that spends ~1 s)
+were the real signal, not noise to explain away.
+
+Re-recorded at `-e cpu_core/cycles/ -F 2999`: **268K samples**, and the ranking is different:
+
+```
+28.18% children   in2_matvec_quant_impl._omp_fn    (self 0.03% -- a parallel region, cost is in its callees)
+25.00% / 24.90%   dot_row_nvfp4_fast               <-- the single hottest function, and it is NVFP4
+16.49% children   in2_matvec_nt_impl._omp_fn
+16.45% / 15.96%   wubu_iq_rows                     <-- second, and it is the IQ kernels
+15.22% children   in2_gemv_rows._omp_fn.0
+13.06%            clone3 / start_thread            (thread start, 268K x 24 threads over the run)
+```
+
+Q6_K does not appear in the top self-time entries at all. The work is spread across three call paths, and the two real costs are **NVFP4**
+(`dot_row_nvfp4_fast`, the expert path) and **the IQ rows** (`wubu_iq_rows`) -- not Q6_K.
+
+Method rule this session should have started with, and did not: **`perf report` must print its sample count before any percentage is quoted**, and the
+PMU must be the core one. On this hybrid part `perf record` defaults to `cpu_atom/cycles/` unless `-e cpu_core/cycles/` is given, so an unpinned
+record can profile the E-cores almost exclusively while the P-cores do the work. Raising `-F` alone does not fix that; the event does.
+
+The Q6_K work is not wasted -- the coverage counters, the byte budget and the resnapshot arithmetic all stand, and the kernel's 2.24
+instructions/element with IPC 2.9 is a real ceiling. But it is not 86% of anything, and the next optimisation must be chosen from the 268K-sample
+ranking: NVFP4 first, IQ rows second.
