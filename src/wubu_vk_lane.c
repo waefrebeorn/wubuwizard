@@ -123,7 +123,6 @@ static VkResult vk_counted_wait(VkDevice d, uint32_t n, const VkFence *f, VkBool
     return r;
 }
 
-
 /* Submissions and fence waits, counted at every site in this file. The microsecond timers above reported 6.4 ms per iq
  * call, which x56 calls/token exceeds the whole token: too unreliable to plan from. These two integers are not. */
 __attribute__((destructor)) static void vk_count_report(void) {
@@ -602,7 +601,6 @@ done:
     return NULL;
 }
 
-
 /* Six-binding descriptor set write: the Q8 set plus the expert row bases. */
 /* Same six-binding layout as the group set, except binding 2 is the f32 activation (Q2_0's kernel reads floats, not the
  * q8_K ints the IQ kernels read) and binding 3 is a dummy: the shader has no per-32 scales. Declaring all six and
@@ -755,7 +753,6 @@ static void quant_act_at(const float *x, int nblk, int woff, int soff) {
     }
 }
 static void quant_act(const float *x, int nblk) { quant_act_at(x, nblk, 0, 0); }
-
 
 int wubu_vk_iq_group_begin(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
                            const int *idx, int n_exps, int n_out, const float *x);
@@ -1227,8 +1224,8 @@ int wubu_vk_matvec(int64_t tensor_id, const void *rows, int ty, int n_rows, int 
 #define VK_BT_TOK 8
 
 static int wubu_vk_matvec_bt_locked(int64_t tensor_id, const void *rows, int ty, int n_rows, int n_in,
-                                    const float *x, int nn, float *y) {
-    if (!wubu_vk_ready() || L.pipe_bt == VK_NULL_HANDLE) return 0;
+                                    const float *x, int nn, float *y, VkPipeline pipe) {
+    if (!wubu_vk_ready() || pipe == VK_NULL_HANDLE) return 0;
     if (nn != VK_BT_TOK) return 0;
     if ((ty == 12 || ty == 13 || ty == 14) ? getenv("IN2_K_GPU") != NULL && atoi(getenv("IN2_K_GPU")) == 0
                                            : (!getenv("IN2_VK") && !getenv("IN2_VK_HEAD")))
@@ -1252,7 +1249,7 @@ static int wubu_vk_matvec_bt_locked(int64_t tensor_id, const void *rows, int ty,
 
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     vkBeginCommandBuffer(L.cb, &bi);
-    vkCmdBindPipeline(L.cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.pipe_bt);
+    vkCmdBindPipeline(L.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     vkCmdBindDescriptorSets(L.cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.pl, 0, 1, &e->ds, 0, NULL);
     vkCmdPushConstants(L.cb, L.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &pc);
     vkCmdDispatch(L.cb, groups, 1, 1);
@@ -1273,7 +1270,7 @@ static int wubu_vk_matvec_bt_locked(int64_t tensor_id, const void *rows, int ty,
 int wubu_vk_matvec_bt(int64_t tensor_id, const void *rows, int ty, int n_rows, int n_in,
                       const float *x, int nn, float *y) {
     pthread_mutex_lock(&g_vk_lane_mtx);
-    const int rc = wubu_vk_matvec_bt_locked(tensor_id, rows, ty, n_rows, n_in, x, nn, y);
+    const int rc = wubu_vk_matvec_bt_locked(tensor_id, rows, ty, n_rows, n_in, x, nn, y, L.pipe_bt);
     pthread_mutex_unlock(&g_vk_lane_mtx);
     return rc;
 }
@@ -1288,7 +1285,6 @@ int wubu_vk_matvec_multi(int64_t tensor_id, const void *rows, int ty, int n_rows
     pthread_mutex_unlock(&g_vk_lane_mtx);
     return rc;
 }
-
 
 /* Tiled dispatch: ONE submission for the whole (rows x tokens) tile grid. Nonzero = handled.
  * This exists because the per-token entry measured 2.1 ms of round trip per token and landed level with the scalar
@@ -1374,7 +1370,6 @@ void wubu_vk_shutdown(void) {
                 L.iq_uploads, L.iq_upload_s);
     memset(&L, 0, sizeof L);
 }
-
 
 /* ---- softcapped SwiGLU on the card ----------------------------------------------------------------------------
  * The CPU activation (in2_expert_act_s) sits between the gate_up dispatch and the down dispatch, which is precisely

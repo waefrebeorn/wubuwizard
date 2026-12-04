@@ -105,16 +105,27 @@ int main(int argc, char **argv)
                    scale > 0 ? worst / scale : 0.0, worst == 0.0 ? "(bit-exact)" : "");
         } else printf("tile: declined (sep=%d tiled=%d)\n", ok1, ok2);
 
-        if (ok1) { double best = 1e9;
-            for (int r = 0; r < 6; ++r) { const double t0 = now_s();
-                for (int t = 0; t < nn; ++t) wubu_vk_matvec(0x5162, w, 14, n_rows, n_in, X + (size_t) t * n_in, Y1 + (size_t) t * n_rows);
-                const double dt = now_s() - t0; if (dt < best) best = dt; }
-            printf("8 separate dispatches : %8.3f ms  %7.1f us/activation\n", best * 1e3, best * 1e6 / nn); }
-        if (ok2) { double best = 1e9;
-            for (int r = 0; r < 6; ++r) { const double t0 = now_s();
+        /* INTERLEAVED, because sequential runs drift with card temperature: the SAME binary measured 83.5 us and then
+         * 100.9 us on back-to-back runs. Alternating the two shapes inside one loop gives a ratio that survives that. */
+        if (ok1 && ok2) {
+            double ss[9], st[9];
+            for (int r = 0; r < 9; ++r) {
+                const double t0 = now_s();
+                for (int t = 0; t < nn; ++t)
+                    wubu_vk_matvec(0x5162, w, 14, n_rows, n_in, X + (size_t) t * n_in, Y1 + (size_t) t * n_rows);
+                ss[r] = now_s() - t0;
+                const double t1 = now_s();
                 wubu_vk_matvec_bt(0x5162, w, 14, n_rows, n_in, X, nn, Y2);
-                const double dt = now_s() - t0; if (dt < best) best = dt; }
-            printf("one tiled dispatch    : %8.3f ms  %7.1f us/activation\n", best * 1e3, best * 1e6 / nn); }
+                st[r] = now_s() - t1;
+            }
+            int cmp(const void *a, const void *b) { double x = *(const double *) a, y = *(const double *) b; return (x > y) - (x < y); }
+            qsort(ss, 9, sizeof(double), cmp); qsort(st, 9, sizeof(double), cmp);
+            int wins = 0;
+            for (int r = 0; r < 9; ++r) if (st[r] < ss[r]) ++wins;
+            printf("8 separate dispatches : med %6.1f us/activation\n", ss[4] * 1e6 / nn);
+            printf("one tiled dispatch    : med %6.1f us/activation   (%.2fx, wins %d/9)\n",
+                   st[4] * 1e6 / nn, ss[4] / st[4], wins);
+        }
         free(Y1); free(Y2);
     }
     free(w); free(X); free(Y);

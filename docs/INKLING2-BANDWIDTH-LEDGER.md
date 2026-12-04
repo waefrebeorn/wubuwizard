@@ -10895,3 +10895,33 @@ the gain. The two are not in conflict; the next iteration carries four blocks in
 - measured against the same parity gate, so a variant that regresses is deleted rather than kept.
 
 That is a shader iteration with a number attached to both sides, not a hypothesis about why the card is slow.
+
+## Token tile, corrected: 1.9-2.0x interleaved (not the 2.07x a sequential run showed), and two variants deleted
+
+Sequential benchmarking on this card drifted badly -- the SAME binary measured 83.5 us and then 100.9 us on back-to-back
+runs as the GPU heated. Every number below is therefore from an interleaved A/B inside one loop, median of 9, so both
+shapes see the same clock state.
+
+```
+tile parity vs 8 dispatches: rel 1.279e-07
+8 separate dispatches : med 194.9 / 181.0 us/activation
+one tiled dispatch    : med  97.0 /  94.8 us/activation   (2.01x / 1.91x, wins 9/9 both runs)
+```
+
+**The speedup is 1.9-2.0x, not 2.07x.** The earlier figure came from sequential runs and is withdrawn.
+
+### Two variants measured, both deleted
+
+- **Activation tile in shared memory** (`q8_gemm_bt2.comp`, 8 KB of LDS holding 8 tokens x 256 values, so 12,288 rows stop
+  re-reading 800 MB of activation traffic from L2): interleaved medians 98.2 us against 97.6 us, bt winning 3/9. **Dead
+  heat.** At this shape the kernel is not L2-bound, so the tile buys nothing and the second copy was deleted rather than
+  kept as an "also-rans" file.
+- **Unpack the weight words once outside the token loop** (`qv[32]` before the token loop, so the shift/mask chain runs
+  once per block instead of eight times): 85.0-93.3 us against 83.5-83.8, i.e. slightly WORSE. The compiler was already
+  folding the unpack, and 32 extra live floats cost registers. Reverted.
+
+That leaves the honest picture: the weight re-stream was worth 2x, and the remaining gap to the ~23 us/activation a pure
+weight-stream would predict is not L2 traffic and not repeated unpacking. The next candidates are memory-level
+parallelism (the four-in-flight unrolling measured worse at 105.5 us for four and 97.7 for two, so more accumulators is not
+it either) and the int8-to-float conversion chain itself -- which is where a dp4a formulation would help, except the
+activation must stay f32 to match the oracle, so that door is closed by correctness, not by effort.
