@@ -75,6 +75,7 @@ static int in2_f16_dispatch_m(long long ident, const void *w, long long wbytes,
 
 #include "wubu_inkling2.h"
 #include "wubu_q8_dot.h"
+#include "wubu_k_repack.h"
 /* The card lane is optional at LINK time as well as at run time: the static build (tools/build_gen_fast.sh) cannot link
  * libvulkan, and it must not fail to build because a device it will never talk to is absent. Declared weak, and the
  * address is tested in the gate, so a build without the lane takes the CPU path and says nothing. */
@@ -3485,6 +3486,40 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                   const float *X, int nt, int n_in, int n_out, float *Y)
 {
     IN2_PH_SCOPE(_ph4, 4);
+    /* K-PARITY: check the affine repack (src/wubu_k_repack.c) against the engine's own K-quant dot, per type, with no
+     * GPU in the loop. rel ~1e-1 means the repack is wrong and nothing may be wired to it; rel ~1e-7 means the existing
+     * int8 kernel can serve these shapes (which is the only reason to build the repack at all). */
+    if (getenv("IN2_KPARITY") && t && t->info && nt == 1 && n_in > 0 && n_out >= 1 &&
+        (n_in % 256) == 0 && (t->info->ggml_type == 12 || t->info->ggml_type == 13 || t->info->ggml_type == 14)) {
+        const int ty = (int) t->info->ggml_type;
+        static int seen[256];
+        static int8_t *qbuf; static float *abbuf, *sxbuf; static uint8_t *rowbuf; static long rbsz;
+        const size_t nf = (size_t) (n_in / 16);
+        const long long rb = gguf_raw_size(ty, n_in);
+        if (!qbuf && rb > 0) {
+            qbuf = (int8_t *) malloc((size_t) n_in);
+            abbuf = (float *) malloc(nf * 2 * sizeof(float));
+            sxbuf = (float *) malloc(nf * sizeof(float));
+            rowbuf = (uint8_t *) malloc((size_t) rb);
+            rbsz = (long) rb;
+        }
+        if (qbuf && abbuf && sxbuf && rowbuf && !seen[ty & 255]) {
+            seen[ty & 255] = 1;
+            const unsigned char *mp = wubu_inkling2_map_ptr(ctx, t);
+            const uint8_t *rowp = mp ? mp : NULL;
+            if (!rowp && wubu_inkling2_read(ctx, t, rowbuf, rbsz) == WUBU_INKLING2_OK) rowp = rowbuf;
+            if (rowp && wubu_k_repack(rowp, ty, n_in, qbuf, abbuf)) {
+                wubu_k_sumx(X, n_in, sxbuf);
+                const float aff = wubu_k_affine_dot(qbuf, abbuf, X, sxbuf, n_in);
+                float ref = 0.0f;
+                if (in2_matvec_quant_impl(ctx, t, 0, X, 1, n_in, &ref) == WUBU_INKLING2_OK) {
+                    const double rel = fabs((double) ref - (double) aff) / (fabs((double) ref) + 1e-9);
+                    fprintf(stderr, "KPARITY ty=%d n_in=%d aff=%.9g cpu=%.9g rel=%.3e\n",
+                            ty, n_in, (double) aff, (double) ref, rel);
+                }
+            }
+        }
+    }
     /* Entry stamp for the ty==14 branch: everything between here and the branch (type trials, GPU lanes, NaN
      * guards) is real cost that the branch timer cannot see, and the q phase's wall time exceeded its kernel's by
      * 2x with no explanation. */
@@ -3669,12 +3704,10 @@ gpu_q_skip:;
                  * sweep that set it is in docs/INKLING2-BANDWIDTH-LEDGER.md. */
                 static long vk_min = -1;
                 if (vk_min < 0) { const char *e = getenv("IN2_VK_MIN"); vk_min = e ? atol(e) : 1000000L; }
-                /* DEFAULT ON, with a measured parity gate rather than a token gate. The card agrees with
-                 * wubu_q8_f32_dot4 -- the exported CPU dot, and therefore the oracle -- to rel 3.6e-6 / 1.2e-7 / 0 /
-                 * 9.1e-8 on the first four rows (IN2_Q8PARITY), i.e. float association only. Requiring the token
-                 * stream to match was never a real gate: 96 projection matvecs a token at 1e-7 is ample to move a
-                 * peaked argmax, and it would forbid every GPU projection path forever. IN2_VK=0 restores the
-                 * CPU-identical stream. */
+                /* Opt-in (IN2_VK=1) with a MEASURED parity gate rather than a token gate: the corrected f32-activation
+                 * kernel agrees with wubu_q8_f32_dot4 -- the exported CPU dot, the oracle -- to rel 3.6e-6 / 1.2e-7 / 0 /
+                 * 9.1e-8 (IN2_Q8PARITY), i.e. float association only. But it is also NOT FASTER with the rounding gone
+                 * (8.405 vs 8.333 s moe, median of 3), so the default keeps the CPU stream. */
                 static int vk_proj = -1;
                 if (vk_proj < 0) { const char *ev = getenv("IN2_VK"); vk_proj = ev ? (atoi(ev) != 0) : 0; }
                 if (msrc && nt == 1 && vk_proj && wubu_vk_q8_matvec &&

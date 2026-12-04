@@ -9360,3 +9360,40 @@ is ~29 ms of pure overhead -- more than the 33 ms of CPU work it competes with, 
 it. Only fusion does: the four projections of a layer in ONE submission (24 a token), and gate_up+act+down in one (the
 chain). Every per-dispatch optimisation in this ledger has now lost for the same reason, and the two fusions are the
 only two that have not been tried to completion.
+
+## K-quants become int8 once you notice they are affine (Q4_K/Q5_K/Q6_K, parity measured)
+
+The projections -- 33 ms of every token, half the moe -- are Q4_K/Q5_K/Q6_K, and the lane had no kernel for them. Rather
+than write three more shaders with three more bit layouts to get wrong, `src/wubu_k_repack.c` rewrites a K-quant row into
+the form the EXISTING int8 kernel can serve. The observation that makes it possible: a K-quant block is affine, not
+merely scaled.
+
+  Q4_K/Q5_K:  v = d*sc*q - dmin*m     Q6_K:  v = d*sc*(q - 32)
+
+so a row becomes int8 values plus a per-16-value (scale, offset) pair, and
+
+  dot(row, x) = sum_sub [ a*sum(q*x) + b*sum(x) ]
+
+The repack runs ONCE per tensor at upload and stays resident; the only per-token cost is `sum(x)` over 16-value halves,
+n_in/16 adds against ~16 MB of weights a layer.
+
+Layouts were read out of llama.cpp's own Vulkan dequant shaders (`~/opt/llama.cpp/ggml/src/ggml-vulkan/vulkan-shaders/
+dequant_q4_k.comp`, `dequant_q5_k.comp`, `dequant_q6_k.comp`), not recalled. Parity against the engine's own K-quant dot
+(`in2_matvec_quant_impl`, the oracle), measured with `IN2_KPARITY`, no GPU in the loop:
+
+```
+KPARITY ty=14 n_in=2304 aff=1.17782998  cpu=1.1778295  rel=4.048e-07
+KPARITY ty=12 n_in=2304 aff=0.164650828 cpu=0.1646505  rel=1.991e-06
+KPARITY ty=13 n_in=2304 aff=1.35966516  cpu=1.35966492 rel=1.754e-07
+```
+
+Two real bugs were caught by that probe before any of it reached a shader:
+
+- **Q4_K read rel 1.57** because I applied one scale/min pair to a 64-value group. The layout uses TWO:
+  `get_scale_min_k4(2j)` scales the low nibbles (values 0..31) and `get_scale_min_k4(2j+1)` the high nibbles
+  (values 32..63). Q5_K shared the bug (rel 0.15) and the fix.
+- The probe first sat inside the `ty == 8` block and could never see a K-quant; it now guards the top of
+  `in2_matvec_nt_impl`, where every type passes, and it reads row 0 itself because `msrc` is NULL on that path.
+
+So the int8 path can now serve all three K types. What is still missing is the affine term in the shader (binding for
+`ab` + `sumx`) and the fusion that makes the round trips worth it.
