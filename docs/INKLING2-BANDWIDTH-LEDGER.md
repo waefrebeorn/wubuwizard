@@ -14334,3 +14334,33 @@ The 330-token prefill in this ledger (22.4--23.9 s) was measured with the flag. 
 that is the honest cost of arithmetic that cannot fabricate NaN. The next speed work has to earn that 15% back by getting faster, not by
 re-enabling a flag that can invent values -- and note the GPU lane itself is driver-compiled, so a host `-ffast-math` was never buying
 anything on the shader side; it was buying the CPU-side paths, which are exactly the ones a port is trying to move off the CPU.
+
+### Where the 27 s prefill actually goes: 90.56% in one CPU Q6_K dot
+
+`perf record` over the 330-token prefill (full recompute, precise math):
+
+```
+    90.56%  inkling_gen  [.] in2_dot_q6k_f32
+     6.20%  [kernel]     ~6% spread over the rest
+```
+
+One function is the whole prefill. It is *not* a streaming mistake: `in2_gemv_rows` already puts rows outside and tokens inside, so each
+Q6_K weight row is loaded once and dotted against all 330 activations (that loop order was an earlier fix, when tokens-outside re-streamed
+the tensor per token). What remains is arithmetic -- 330 tokens' worth of Q6_K unpack-multiply-accumulate on the CPU, and Q6_K is the most
+expensive format per element we carry.
+
+That is the honest statement of the bottleneck, and it is a *format* cost, not a bandwidth or loop-order cost. The directive for this
+engine is Vulkan-only, so the fix is to move this multiply onto the GPU **with the batch intact** -- one weight window uploaded, N
+activations against it, arithmetic intensity N times higher than the decode case the lane was built for.
+
+**The lane cannot do that yet**, and this is the exact gap:
+
+```
+include/wubu_vk_lane.h:38:  int wubu_vk_matvec(int64_t tensor_id, const void *rows, int ty, int n_rows, int n_in,
+                                                const float *x, float *y);
+```
+
+`x` is a single vector and `y` a single vector -- no `n_tok`. So prefill falls back to CPU by construction, and the CPU is what the profile
+shows. Next step, with its own gate: add a batched entry (`const float *X, int n_tok, float *Y`) that keeps the existing single-token path
+as the `n_tok == 1` case, dispatch Q6_K tiles for `n_tok > 1`, and require **identical ids at the same prompt** against the CPU path before
+believing any speed number.
