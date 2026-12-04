@@ -9738,3 +9738,31 @@ decode. Ours has them nearly equal because they are the same computation.
 **The work is therefore not "more kernels" or "more Vulkan" -- it is ONE kernel shape the engine has never had: a real
 tiled GEMM over n_tok tokens.** That is also exactly the shape the GPU wins at, and the reason reference engines reach
 thousands of tok/s while their decode stays pinned at memory bandwidth.
+
+## The batched regression is NOT the matvecs -- they batch 19x better. It is the MoE plumbing (96 ms/token)
+
+Same model, same weights, `mlp_moe` decomposed into typed-matvec time vs everything else, at n_tok=1 (256-token run)
+and at n_tok=44 (one batched call):
+
+```
+                        n_tok=1            n_tok=44 batched
+ty8 calls/token         203                37.8
+ty8 us per call          82.7               190          <- 44x the rows for 2.3x the time
+typed matvec total      24.6 ms/token      16.3 ms/token
+mlp_moe                46.7 ms/token      112.7 ms/token
+=> plumbing (moe - typed)  22.1 ms/token    96.4 ms/token   <- 4.4x WORSE
+```
+
+So the matvecs themselves are already doing the right thing when batched: 44 rows cost 2.3x one row, i.e. **19x more
+efficient per token**, and their share of mlp_moe drops from 53% to 14%. Every millisecond of the regression, and then
+some, is in the MoE machinery around them -- **96.4 ms of the 112.7 is plumbing**, four times the per-token cost of the
+same plumbing unbatched.
+
+That inverts the plan I wrote an hour ago. The missing tiled GEMM is real and still needed (it is what turns that 190 us
+into ~90 us), but it is no longer the first target: **the expert plumbing scales worse than linearly with n_tok**, and at
+n_tok=44 it is 86% of the MoE. Fixing the GEMM first would optimise the 14%.
+
+Concretely, the plumbing is what sits between the router and the matvec: bucket formation over n_tok x 8 selected experts,
+the token permute into buckets, and the per-bucket 5.3 MB slab gather. Those are the things that must become
+`O(n_tok x experts_used)` with contiguous, prefetched reads -- which is exactly the "many small slabs" pattern this
+ledger already identified costing 7.4 GB/s on the decode side.
