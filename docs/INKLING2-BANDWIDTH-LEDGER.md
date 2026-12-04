@@ -11304,3 +11304,44 @@ unchanged, so the padding path does not disturb the full-tile case.
 lengths (330 and 1650, the pair the existing 15.40 tok/s figure came from) with `IN2_TILED_CHECK=1` so the batched path is
 reached at all. Until that runs, the honest claim is "the engine can now reach a kernel that measured 1.9-2.0x on projection
 shapes", not "prefill got faster".
+
+## Prefill measured by slope: the tile is NEUTRAL, and ggml-vulkan explains why
+
+Both configurations over the same two prompt lengths the 15.40 tok/s figure used:
+
+```
+                   330 tok    1650 tok    slope
+default            25.12 s    113.42 s    88.30 / 1320 = 66.9 ms/token  = 14.95 tok/s
+IN2_TILED_CHECK=1  24.37 s    113.65 s    89.28 / 1320 = 67.6 ms/token  = 14.79 tok/s
+```
+
+**Neutral, 1% apart inside this laptop's noise band.** So routing the batched entry onto the weight-stationary tile does not
+move prefill. The 15.40 tok/s recorded earlier reproduces as 14.95 -- same number, so the measurement rig is sound and the
+neutral result is real rather than a rig failure.
+
+### Why, from llama.cpp's own kernel design
+
+`ggml-vulkan/vulkan-shaders/mul_mm_cm2.comp` (llama.cpp, whisper.cpp and ollama all carry the same file) declares:
+
+```
+BLOCK_SIZE = 256     BM = 64     BN = 64     BK = 16
+coopmat<MAT_TYPE, gl_ScopeWorkgroup, BM, BK, gl_MatrixUseA> mat_a
+coopmat<MAT_TYPE, gl_ScopeWorkgroup, BK, BN/4, gl_MatrixUseB>
+```
+
+and it keeps a SEPARATE kernel for the small-M regime (the "decode-vector path" / `mul_mat_vec`), chosen by the host
+heuristic rather than by constants inside one kernel. It also reorders workgroups for "L2-friendly scheduling".
+
+That is the whole explanation. My tile is a **decode-regime** kernel: it reuses one weight block across `TOK = 8`
+activations. Prefill has `M = 1650`, and the CPU GEMM reuses each weight across all 1650. Eight is 200x less reuse than the
+CPU already gets, so the card cannot win -- the tile is correctly neutral here, not disappointingly so.
+
+The prefill kernel WuBu needs, if it is to beat the CPU GEMM, is a different animal:
+
+- `BM = 64` (or 128) tokens per weight tile, not 8 -- that is where ggml puts its reuse;
+- cooperative matrices, which this card exposes (`VK_KHR_cooperative_matrix` rev 2, `VK_NV_cooperative_matrix2`);
+- K-blocking at `BK = 16` with shared-memory staging rather than per-thread streaming;
+- a separate dispatch choice for small vs large M, instead of one kernel stretched across both regimes.
+
+The 8-token tile stays as the decode kernel it actually is, and prefill gets its own. That is a switch in the plan, driven
+by a measurement and by the reference implementation's structure, not by preference.
