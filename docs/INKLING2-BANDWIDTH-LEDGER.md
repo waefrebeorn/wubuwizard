@@ -10019,3 +10019,33 @@ it has a scalar unpack-and-multiply.
 
 So the next change is not a loop, a buffer or a dispatch: **an AVX2/AVX-512 Q6_K row dot**, the same treatment Q2_0 and
 NVFP4 already got. At the 20x the arithmetic leaves on the table, 3.1 s of the 6.5 s prompt is the whole game.
+
+## RETRACTION: the Q6_K dot is already AVX2. My "no vector kernel" claim was false, and it was made from a symbol name
+
+The previous entry said Q6_K "has no such kernel -- it is a scalar unpack-and-multiply". That is wrong. Reading the code it
+named:
+
+```c
+static float in2_dot_q6k_blk_fast(const uint8_t *block, const float *x)   /* gguf_reader.c:1115 */
+{
+    __m256 acc = _mm256_setzero_ps();
+    ... _mm_loadu_si128 ... _mm_and_si128 ... _mm_or_si128 ... _mm_slli_epi16 ...   /* 6-bit unpack, 128-bit */
+    acc = in2_q6k_acc16(acc, q1, xp + h*16 +  0, d * sc[is + 0]);
+    ...
+}
+__attribute__((target("avx2,fma"))) float in2_dot_q6k_f32(...)
+```
+
+It is vectorised, it unpacks four 6-bit streams per 128 values exactly as llama.cpp's vec_dot does, and it accumulates in
+float. I inferred "scalar" from a profiler symbol name instead of opening the function -- the same class of error as
+trusting `VKEXPS ready=inf` earlier in this ledger, and it deserves the same treatment: retracted, not argued.
+
+What survives, and it is the useful part: the **rate** is real and independent of the claim. 7.47 G MACs in 3.1 s is
+2.4 G MAC/s, which is low for vector code -- so the cost is inside the 128-bit unpack-plus-convert per 16 values, not in a
+missing kernel. The next step is therefore **not** "write the missing kernel" but "measure `in2_q6k_acc16` and widen it":
+it is the one function between the unpack and the accumulator, it runs 4x per 128 values, and both `_mm_cvtepi32_ps`
+(4-wide) and the 256-bit accumulator above it are candidates for a single-pass widening.
+
+Lesson, recorded because this is the second time in one session: **a symbol name is not a measurement.** `in2_dot_q6k_f32`
+reads like a scalar function and is AVX2; `dot_row_q2_0` reads like a kernel and dispatches to `..._avx2`; `VKEXPS
+ready=inf` looked like failure and was a stat. Open the code before naming its cost.
