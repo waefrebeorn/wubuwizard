@@ -13619,3 +13619,28 @@ only chasing 2%, and this ledger has spent enough on 2% while the top kernel is 
 **Next step is now unambiguous and is arithmetic, not archaeology:** `dot_row_q2_0` and `dot_row_nvfp4_fast` are 41% of the run between
 them and both are plain quant dots. That is where SIMD width, prefetch and block-decode work pays, and it is measurable directly against
 the CPU oracle's 45-52 G MAC/s rather than by inference.
+
+## The Q2_0 dot kernel is 12.6 G MAC/s single-thread, 4-5x below this same box on the same format
+
+`perf` put `dot_row_q2_0` at 22.83% of the prefill, so I priced the kernel itself instead of the path, with a reproducible probe now in
+`tools/q20_dot_bench.c` (gcc -O3 -mavx2 -mfma -DWUBU_X86_DISPATCH, 1,152 rows x 2,304 elements, rep 20):
+
+```
+dot_row_q2_0, 1 thread, warm:   12.6 G MAC/s
+```
+
+Against the 52-66 G MAC/s that the slot-5 CPU reference reaches on **the same format and nearly the same shape**, that is a 4-5x gap. The
+cause is in the inner loop's arithmetic, not its memory: each block of 64 weights does eight rounds of
+`broadcast 16-bit group -> _mm256_srlv_epi32 (variable shift) -> and 3 -> sub 1 -> cvtepi32_ps -> fmadd`, i.e. ~5 ops per 8 weights, and
+variable shifts and int-to-float conversions dominate. The block layout (16 bytes, 4 weights per byte, contiguous within each byte-pair
+group of 8) means the shift amounts genuinely differ per group, which is why the compiler cannot fold them.
+
+I tried the obvious fix -- four interleaved accumulators to break the FMA dependency chain -- and it measured **10.8 G MAC/s, worse than
+12.6**. Reverted. That refutes the latency-chain hypothesis: the chain is not the limit, so unrolling cannot help, and the remaining headroom
+has to come from reducing ops per weight (byte-shuffle expansion to int8 with `_mm256_shuffle_epi8`, then widening eight at a time) or by
+not decoding at all -- the activation path already knows `q8_0_act = (ty == 8 || ty == 40 || ty == 42)`, so the engine has an int8-activation
+Q2_0 route that the 52-66 G figure came from, and the default lane's down picks `dot_row_q2_0` instead of it.
+
+That is the concrete next step, and it is a routing question rather than a rewrite: at 330 tokens the default lane's down calls
+`dot_row_q2_0` (12.6 G MAC/s) where the batched `in2_matvec_quant_nt` Q2_0 route has measured 52-66 G MAC/s. Neither number is a guess --
+one is this probe, the other is the slot-5 gate.
