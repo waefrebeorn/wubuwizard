@@ -9766,3 +9766,44 @@ Concretely, the plumbing is what sits between the router and the matvec: bucket 
 the token permute into buckets, and the per-bucket 5.3 MB slab gather. Those are the things that must become
 `O(n_tok x experts_used)` with contiguous, prefetched reads -- which is exactly the "many small slabs" pattern this
 ledger already identified costing 7.4 GB/s on the decode side.
+
+## The reference design for the plumbing: grouped GEMM (llama.cpp #18369 / transformers `_grouped_mm`)
+
+Researched rather than invented. llama.cpp is refactoring `mul_mat_ids` into `grouped_gemm` and transformers has already
+done the same for eager MoE. Their stated reason is ours exactly: **`mul_mat_ids` requires CPU synchronisation to select
+the expert** -- one host decision per expert per token, which is precisely the 96.4 ms/token of plumbing measured here.
+
+The algorithm, copied from the reference (stable sort is essential -- it keeps token order inside a bucket):
+
+```
+perm     = argsort(expert_ids, stable=True)      # one pass over n_tok x top_k
+inv_perm = argsort(perm, stable=True)            # to restore token order afterwards
+states_g = states[perm]                          # contiguous, bucket-major
+counts   = histc(expert_ids_g, bins=n_experts)   # tokens per expert
+offsets  = cumsum(counts)                        # -> grouped_mm's offs
+gate_up  = grouped_mm(states_g, W.transpose, offs=offsets)   # ONE GEMM covers all experts
+... act ...
+down     = grouped_mm(h_g, W2.transpose, offs=offsets)
+out      = scatter(out_g, inv_perm)
+```
+
+Three things follow for this engine, and they are not optional:
+
+1. **Sort + histogram + offsets are O(n_tok x top_k) host work**, done once per layer, and they replace the per-expert host
+   decision loop. At n_tok=44 x 8 that is 352 entries -- microseconds, not 96 ms.
+2. **The gather must produce bucket-major contiguous activations** so each expert's GEMM reads a dense [bucket, n_in]
+   block. That is the "one slab read per expert for its whole bucket" the engine already wrote (line 6179) and then
+   measured at 0.60-0.66x -- on scalar CPU code, where the gather costs more than the re-read it saves. The shape is
+   right; the executor was wrong.
+3. **The GEMM per group is the card's job**, and it is the same tiled GEMM the projections need. One kernel shape, reused
+   for both -- which is Law 3 of this tree: if it exists, call it.
+
+So the plan, in order:
+
+- **A. Attribute the 96.4 ms** with bucket/permute/gather timers before touching it (measurement first, as ever).
+- **B. Host-side perm/histogram/offsets** (`wubu_moe_group.c`): stable counting sort over (expert, token) pairs.
+- **C. One contiguous activation buffer per bucket**, written by the permute, not gathered per expert.
+- **D. The tiled GEMM over n_tok**, then point both the projections and the expert groups at it.
+
+The 216x prefill gap is not closed by any one of these; it is closed by A-D together, and none of them is guesswork about
+what the reference engines do -- they are that design, ported to this tree's conventions.
