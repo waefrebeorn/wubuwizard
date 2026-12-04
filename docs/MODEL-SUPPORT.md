@@ -122,3 +122,24 @@ Kernel status against the corrected picture:
 | `wubu_mamba2_check_geometry` | no -- encodes Mamba-2's `d_in_proj` |
 
 Unaccounted subsystem: `hc_attn_*` / `hc_ffn_*` on every layer -- an 8192-wide block with a 260-dim injection.
+
+## `hc_*` decoded: hyper-connections, count 4, low rank 256
+
+The unexplained 8192-wide blocks are **hyper-connections** (parallel residual streams), and the GGUF states the two
+constants directly:
+
+```
+qwen4exp.hyper_connection.count     4
+qwen4exp.hyper_connection.low_rank  256
+qwen4exp.attention.compress_ratios  [0,0,0,4, 0,0,0,4, ...]   every 4th layer pools 4:1 == the 10 attention layers
+qwen4exp.attention.indexer.head_count 4 / key_length 128 / top_k 2048
+```
+
+`hc_dim = hc_mult * n_embd = 4 * 2048 = 8192`, which is why every `hc_*` tensor is 8192 wide, and llama.cpp's
+`qwen4exp.cpp` builds `hc_attn_down [8192,256]` and `hc_attn_inject [8192,4]` as a **merged** tensor -- `256 + 4 = 260`,
+which is exactly the `[8192, 260]` shape in the file. So the residual path is not
+`h = h + f(h)` but four parallel streams with a low-rank bottleneck mixing them and a per-stream injection.
+
+Consequence for our engine: the trunk is 4 streams x 2048, not 2048. A layer loop written for a single residual stream
+would be structurally wrong at every layer of all 40 -- and it would run, because every shape still lines up until the
+injection dimension.

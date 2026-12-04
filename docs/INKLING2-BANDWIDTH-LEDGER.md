@@ -10546,3 +10546,28 @@ were tried.
 Qwen4 recurrent layer now has its whole chain gated end to end: `attn_qkv_gate` -> prep (conv/silu/split/L2) -> gated delta
 step -> (sigmoid(z) gate inside the step) -> `ssm_out`. What remains for a runnable layer is the projections themselves
 over quantised weights, which is the engine's existing job.
+
+## `hc_*` identified: hyper-connections (count 4, low rank 256), and the trunk is not 2048 wide
+
+llama.cpp already ships `src/models/qwen4exp.cpp`, so the constants did not need inferring -- and the GGUF states them:
+
+```
+qwen4exp.hyper_connection.count     4
+qwen4exp.hyper_connection.low_rank  256
+qwen4exp.attention.compress_ratios  [0,0,0,4, 0,0,0,4, ...]
+```
+
+`hc_dim = hc_mult * n_embd = 8192`, and `hc_attn_down [8192,256]` + `hc_attn_inject [8192,4]` are **merged** into the
+`[8192,260]` tensor pair seen in the file -- 256 + 4 = 260, which resolves the odd dimension. So Qwen4 does not do
+`h = h + f(h)`; it keeps **four parallel residual streams**, mixes them through a rank-256 bottleneck and injects a
+per-stream vector.
+
+This is the third structural surprise in this model, after DeltaNet-not-Mamba and the 4:1 pooled indexer. What makes it
+dangerous is that a single-stream layer loop would still *run*: every shape lines up until the 260-wide injection, so the
+symptom would be a quietly wrong model rather than a crash or a parity failure.
+
+Also confirmed from metadata: `compress_ratios` is `[0,0,0,4]` repeating -- the 4:1 pool lands on exactly the ten attention
+layers, consistent with `indexer.head_count 4 / key_length 128 / top_k 2048`.
+
+Engine consequence: the trunk width for Qwen4 is **4 x 2048 = 8192**, not 2048. Every layer's residual, norm and projection
+shape follows from that, so it has to be settled before any layer loop is written.
