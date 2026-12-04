@@ -12857,3 +12857,41 @@ The probe that should open the next window, in order:
 
 Recorded because the session spent four attempts building gate_up machinery for the 0.1% while the 98.7% already had a
 half-working path sitting behind a flag.
+
+## Chain parity, first probe: the down weights are ty=42 (Q2_0) and ARE wired; the error is ~10-20x with mixed signs
+
+`IN2_CHAIN_PROBE=1`, 8 tokens, chain on, union off -- layer 0, all eight experts:
+
+```
+CHAINPROBE il=0 t=0 k=0 idx=63 maxrel=1.157e+01 at=1561 chain=-33.7345276 cpu=3.19259334
+CHAINPROBE il=0 t=0 k=1 idx=24 maxrel=3.145e+02 at=1646 chain=10.1323242  cpu=-0.0323214531
+CHAINPROBE il=0 t=0 k=2 idx=99 maxrel=4.009e+00 at=1133 chain=-60.5379639 cpu=-12.086978
+CHAINPROBE il=0 t=0 k=3 idx=22 maxrel=1.672e+02 at=1047 chain=-25.9689331 cpu=-0.154371142
+CHAINPROBE il=0 t=0 k=4 idx=69 maxrel=8.173e+00 at=1576 chain=-47.6646843 cpu=6.64469624
+CHAINPROBE il=0 t=0 k=5 idx=93 maxrel=2.744e+01 at=619  chain=31.6418457  cpu=1.11272025
+CHAINPROBE il=0 t=0 k=6 idx=29 maxrel=8.080e+01 at=1315 chain=48.0837708  cpu=0.587849855
+CHAINPROBE il=0 t=0 k=7 idx=4  maxrel=1.909e+01 at=1449 chain=65.8243408  cpu=3.2760334
+```
+
+Shape of the error, which is the useful part:
+
+- **Magnitude is ~10-20x too large** in every expert (chain -33.7 vs cpu 3.19; chain 65.8 vs cpu 3.28; chain -60.5 vs cpu -12.1).
+- **Sign is mostly preserved** (6 of 8), so the weights being read are the right expert's -- it is not an expert-addressing bug and not a
+  wrong-slab bug. Expert addressing being right is consistent with `CHAINDIM`:
+
+```
+CHAINDIM down ty=42 n_dims=3 dims=1152 2304 128    gate_up ty=19 n_dims=3 dims=2304 2304 128
+CHAINRC  rc=0 ty=19 grows=294912 d=2304 DFF=1152 dn_rows=294912
+```
+
+and with the lane's own code: `cache_upload_iq(dn_id, dn_rows, 42, dn_rows_total, n_act)` with a guard `ed->ty != 42` -- the chain **is**
+wired for Q2_0, so the earlier suspicion that the down type is never passed is wrong.
+
+A uniform ~10-20x magnitude with preserved sign is the signature of a **scale factor applied once where it should be applied per
+block** (or vice versa), or a Q2_0 block decode that reads the wrong scale/offset within the 18-byte block. Q2_0 is
+`18 bytes / 64 weights` with a 2-bit payload, so one wrong field in that decode moves every result by a constant factor rather than
+scrambling it.
+
+The discriminator that separates the two, and the first thing to run next: exercise the lane's **Q2_0 matvec alone** on the same expert
+and token (no activation, no chain) against `in2_matvec_quant(ctx, &L->down, e*d*DFF, ak, d, DFF, ok)`. If the bare matvec is already
+10-20x off, the Q2_0 decode in the lane is the bug. If it matches, the chain's activation or its `sc_slot` scale step is.
