@@ -74,3 +74,59 @@ Recommended order, each step independently testable against the CPU oracle:
 
 The engine's dimension fields are already struct members (`n_layer`, `n_expert`, `n_expert_used`, `d_ff_expert`), so step 1 is
 feasible; steps 2 and 3 are the real work.
+
+## Measured tensor geometry (from the file, via `make q4_bind`)
+
+`./q4_bind <shard1> 0` resolves all 21 blk.0 families and checks the relations the layer modules depend on. Result: **21/21 resolved,
+BIND OK, 0 mismatches.**
+
+```
+blk.0 (recurrent)                       type      shape [out][in]
+  hc_attn_norm.weight                   F32       [8192]
+  hc_attn_down_inject.weight            Q8_0      [260x8192]
+  hc_attn_up.weight                     Q4_K      [8192x256]
+  hc_ffn_norm.weight                    F32       [8192]
+  hc_ffn_down_inject.weight             Q8_0      [260x8192]
+  hc_ffn_up.weight                      Q4_K      [8192x256]
+  attn_qkv_gate.weight                  Q4_K      [12288x2048]
+  ssm_a                                 F32       [32]
+  ssm_beta_alpha.weight                 Q8_0      [64x2048]
+  ssm_conv1d.weight                     F32       [8192x4]
+  ssm_dt.bias                           F32       [32]
+  ssm_norm.weight                       F32       [128]
+  ssm_out.weight                        Q6_K      [2048x4096]
+  ffn_gate_inp.weight                   F32       [256x2048]
+  ffn_gate_inp_shexp.weight             F32       [2048]
+  ffn_gate_exps.weight                  IQ2_XXS   [256x512x2048]
+  ffn_up_exps.weight                    IQ2_XXS   [256x512x2048]
+  ffn_down_exps.weight                  IQ2_XS   [256x2048x512]
+  ffn_gate_shexp.weight                 Q8_0      [512x2048]
+  ffn_up_shexp.weight                   Q8_0      [512x2048]
+  ffn_down_shexp.weight                 Q8_0      [2048x512]
+```
+
+```
+blk.3 (full attention)                  type      shape
+  attn_q.weight                         Q6_K      [8192x2048]    32 heads x 256
+  attn_k.weight                         Q6_K      [512x2048]      2 kv heads x 256
+  attn_v.weight                         Q6_K      [512x2048]
+  attn_output.weight                    Q6_K      [2048x4096]    16 heads x 256 -> 2048
+  attn_q_norm.weight                    F32       [256]
+  attn_k_norm.weight                    F32       [256]
+```
+
+Two things this settled:
+
+1. **`conv_dim` is 8192, not 4096.** `ssm.inner_size` is 4096 (32 heads x 128), and the short conv covers **two** streams, so its
+   channel count is 2 x inner. `include/wubu_qwen4_layer.h` already said 8192; the first run of the probe compared against
+   `ssm.inner_size` and reported the mismatch against the file. The header was right and my derivation was wrong -- recorded because
+   the same trap (trusting a plausible derivation over the measured shape) is what produced the invalid perf profile earlier.
+2. **Two different head geometries coexist.** Delta-net layers are 32 heads x 128 (`ssm_a` has 32 entries, `ssm_out` is [2048x4096]).
+   Full-attention layers are 32 q heads / 2 kv heads / 16 output heads x **256**, which is what `attention.value_length = 256` and
+   `attention.key_length = 256` refer to -- so `d_v = 256` applies only to the 7 non-recurrent layers and must not be used for the
+   recurrent ones. The `qwen4exp` probe branch uses `key_length` as `head_dim`, which is correct for attention and wrong for the SSM
+   path; the SSM path takes its width from `ssm.inner_size`.
+
+Quantisation is entirely familiar: F32 for the small norms/scalars, Q8_0 for the hyper-connection injectors and shared-expert FFN,
+Q4_K for the attention fusion and hc_up, Q6_K for attention and ssm_out, IQ2_XXS for gate/up experts and IQ2_XS for down -- every
+one of those has a decoder and a parity gate in this tree already.

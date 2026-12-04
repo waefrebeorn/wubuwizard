@@ -1660,6 +1660,10 @@ moe_test: tools/moe_test.c src/wubu_moe.c src/wubu_topk.c
 q4_layer_test: tools/q4_layer_test.c src/wubu_qwen4_layer.c src/wubu_hc.c src/wubu_gdn.c src/wubu_gdn_prep.c src/wubu_moe.c src/wubu_topk.c
 	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS) -lm
 
+# Bind the published Qwen4-35B-A3B GGUF's blk.N tensors to the engine's layer geometry (no arithmetic).
+q4_bind: tools/q4_bind.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/wubu_dequant_fp4.c src/dequant_iq2_xxs.c src/wubu_iq_c11.c
+	$(CC) $(CFLAGS) -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -lm
+
 # Gate for grouped-query attention over selected spans (Qwen4's attention layers).
 gqa_test: tools/gqa_test.c src/wubu_gqa.c
 	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS) -lm
