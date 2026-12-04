@@ -12663,3 +12663,35 @@ What that leaves, in the order the measurements support it:
 
 The 1.55x CPU-grouping result stays in the ledger as a benchmark fact with its scope stated explicitly: it compares CPU
 formulations only, and the engine does not use a CPU formulation here.
+
+## Where the MoE prelude runs, and why the grouped result is still unexplained rather than refuted
+
+Probe on the MoE prelude (the block that routes the prompt and hoists `up_G`):
+
+```
+PRELUDE omp_in_parallel=0 max_threads=8 n_threads=1 OMP_NUM_THREADS=-
+```
+
+So the prelude runs serially with the whole pool available -- nested-omp serialisation was **not** why the grouped fill cost 29 s,
+which was the last remaining hypothesis with a cheap test. That closes the easy explanations and leaves an arithmetic contradiction
+worth writing down rather than papering over:
+
+- Grouped work for one layer: 2,640 (token, expert) pairs -> 2,640 x 2048 x 2304 MAC = **12.4 G MAC** (gate_up only).
+- Single-thread IQ1_S throughput measured on this box: ~10 G MAC/s (the VNNI probe); 8 threads -> ~80 G MAC/s.
+- Therefore a grouped layer should cost **~0.16 s**, and 24 layers **~3.7 s**.
+- Measured in situ, three times: **~29 s** for `mlp_moe` with the grouped fill enabled, against 12.2-12.7 s for the lane path.
+
+A 8x discrepancy between the arithmetic and the measurement is a **bug report about the grouped path**, not a verdict on grouping.
+The candidate explanations that survive, in the order they can be tested cheaply:
+
+1. `in2_gemv_rows(nt=191, ...)` orders rows outside and tokens inside, so each of 2,304 output rows walks 191 `x` vectors
+   strided by `d` floats. `x` is 1.76 MB for the largest group, so it should sit in L3 -- but the *weights* are re-walked per
+   token group only once, and the inner loop's access pattern has never been profiled for `nt` in the hundreds. `perf record` on a
+   single grouped layer is the first thing to run.
+2. The per-iteration `malloc` per expert (117 x 2 allocations per layer) inside the parallel loop.
+3. `in2_matvec_quant_rows` re-quantising the activation slab per expert call (the same `x` group is handed to several experts in
+   some configurations), which would multiply a per-call cost that is invisible at `nt = 1`.
+
+None of these is established. What *is* established: the engine's MoE is lane-served at 12.2-12.7 s, `IN2_UNION=1` is the only MoE
+knob that helps (12.716 -> 12.181 s), and the CPU-grouped route has an unexplained 8x factor that must be profiled before a fourth
+attempt. Grouping is not refuted; the current implementation of it in this engine is.
