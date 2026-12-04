@@ -1,4 +1,9 @@
 #version 450
+/* dp4a. glslang registers the extension as GL_EXT_integer_dot_product (the spec calls it
+ * GL_EXT_shader_integer_dot_product) and only from 15.2.0 onward -- 15.1.0 rejects it in every target env, which is why
+ * this sat unused. dotPacked4x8EXT lowers to OpSDot: four int8 MACs in one instruction, replacing the shift, mask, sign
+ * extend and multiply per weight. Integer sums are exact, so the result is unchanged. */
+#extension GL_EXT_integer_dot_product : require
 // q8_gemm.comp -- GEMV for Q8_0-shaped weights on Vulkan compute.
 //
 // Weights stay packed int8 in VRAM for the life of the process, never expanded to f32 (the CUDA lane this replaces
@@ -25,9 +30,12 @@
 #define ROWS_PER_WG 8
 layout(local_size_x = SPLIT * ROWS_PER_WG, local_size_y = 1, local_size_z = 1) in;
 
-layout(set = 0, binding = 0) readonly buffer Wpack  { int   w[];   };
+/* uvec4 views: 16 bytes per load. The first version issued 16 separate 4-byte loads per 32-weight block; the kernel was
+ * starvation-bound on outstanding loads (Nsight's "bytes in flight"), and llama.cpp's Vulkan mat-vec work moved the same
+ * way -- fewer, wider loads. The buffer contents and the arithmetic are unchanged, so tokens must not move. */
+layout(set = 0, binding = 0) readonly buffer Wpack  { uvec4 w[];   };
 layout(set = 0, binding = 1) readonly buffer Wscale { float ws[];  };
-layout(set = 0, binding = 2) readonly buffer Apack  { int   a[];   };
+layout(set = 0, binding = 2) readonly buffer Apack  { uvec4 a[];   };
 layout(set = 0, binding = 3) readonly buffer Ascale { float as_[]; };
 layout(set = 0, binding = 4) writeonly buffer Yout  { float y[];   };
 
@@ -36,20 +44,13 @@ layout(push_constant) uniform PC {
     uint nblk;
 } pc;
 
-int dot4(int x, int y) {
-    int s = 0;
-    for (int k = 0; k < 4; ++k) {
-        int xv = (x >> (8 * k)) & 0xFF; xv = (xv & 0x80) != 0 ? xv - 256 : xv;
-        int yv = (y >> (8 * k)) & 0xFF; yv = (yv & 0x80) != 0 ? yv - 256 : yv;
-        s += xv * yv;
-    }
-    return s;
-}
-
-int blockdot(int wbase, uint abase) {
-    int s = 0;
-    for (uint k = 0u; k < 8u; ++k) s += dot4(a[abase + k], w[wbase + int(k)]);
-    return s;
+int blockdot(int wv4, uint av4) {
+    uvec4 w0 = w[wv4], w1 = w[wv4 + 1];
+    uvec4 a0 = a[av4],  a1 = a[av4 + 1u];
+    return dotPacked4x8EXT(int(w0.x), int(a0.x)) + dotPacked4x8EXT(int(w0.y), int(a0.y))
+         + dotPacked4x8EXT(int(w0.z), int(a0.z)) + dotPacked4x8EXT(int(w0.w), int(a0.w))
+         + dotPacked4x8EXT(int(w1.x), int(a1.x)) + dotPacked4x8EXT(int(w1.y), int(a1.y))
+         + dotPacked4x8EXT(int(w1.z), int(a1.z)) + dotPacked4x8EXT(int(w1.w), int(a1.w));
 }
 
 shared float part[SPLIT * ROWS_PER_WG];
@@ -60,7 +61,7 @@ void main() {
     const uint r = gl_WorkGroupID.x * uint(ROWS_PER_WG) + tid / uint(SPLIT);
     const uint nblk = pc.nblk;
     if (r >= pc.n_rows) { part[tid] = 0.0; barrier(); return; }
-    const int wrow = int(r * (nblk * 8u));
+    const int wrow = int(r * (nblk * 2u));   /* uvec4 units: 8 words per block = 2 */
     const uint sbase = r * nblk;
     /* CONTIGUOUS quarter of the block range -- not interleaved. Four threads per row gives 9216 invocations
      * (one per SM instead of one per four SMs) while every thread still walks its own blocks sequentially. */
@@ -72,13 +73,13 @@ void main() {
     uint b = b0;
     for (; b + 4u <= b1; b += 4u) {
         /* four blocks per iteration, four separate accumulators: four independent load streams per thread */
-        acc0 += float(blockdot(wrow + int((b + 0u) * 8u), (b + 0u) * 8u)) * ws[sbase + b + 0u] * as_[b + 0u];
-        acc1 += float(blockdot(wrow + int((b + 1u) * 8u), (b + 1u) * 8u)) * ws[sbase + b + 1u] * as_[b + 1u];
-        acc2 += float(blockdot(wrow + int((b + 2u) * 8u), (b + 2u) * 8u)) * ws[sbase + b + 2u] * as_[b + 2u];
-        acc3 += float(blockdot(wrow + int((b + 3u) * 8u), (b + 3u) * 8u)) * ws[sbase + b + 3u] * as_[b + 3u];
+        acc0 += float(blockdot(wrow + int((b + 0u) * 2u), (b + 0u) * 2u)) * ws[sbase + b + 0u] * as_[b + 0u];
+        acc1 += float(blockdot(wrow + int((b + 1u) * 2u), (b + 1u) * 2u)) * ws[sbase + b + 1u] * as_[b + 1u];
+        acc2 += float(blockdot(wrow + int((b + 2u) * 2u), (b + 2u) * 2u)) * ws[sbase + b + 2u] * as_[b + 2u];
+        acc3 += float(blockdot(wrow + int((b + 3u) * 2u), (b + 3u) * 2u)) * ws[sbase + b + 3u] * as_[b + 3u];
     }
     for (; b < b1; ++b)
-        acc0 += float(blockdot(wrow + int(b * 8u), b * 8u)) * ws[sbase + b] * as_[b];
+        acc0 += float(blockdot(wrow + int(b * 2u), b * 2u)) * ws[sbase + b] * as_[b];
     part[tid] = (acc0 + acc1) + (acc2 + acc3);
     barrier();
     if (lane == 0u) {

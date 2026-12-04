@@ -8919,3 +8919,29 @@ then worry about bytes on disk. Quantisation was never the wall.
 at equal bits. Their KV scheme is Hadamard rotation of k, v and q (attention is unchanged by it) followed by a
 trellis/codebook quantiser, rows encoded independently so one token at a time and sixteen rows at once give identical
 bits. That is the design to copy for our 576 MB/visit KV: rotate, then a 16-level Gaussian codebook, per row.
+
+## The dp4a wall was a toolchain version, and it is down
+
+Recorded for two sessions as "DP4A unusable from GLSL: glslang 15.1.0 cannot emit OpSDot". Half right. Two things were
+wrong with that conclusion:
+
+1. **The extension name glslang registers is `GL_EXT_integer_dot_product`**, not the spec's
+   `GL_EXT_shader_integer_dot_product`. Requesting the spec name fails identically on every glslang that has the feature,
+   which is what made it look unsupported.
+2. **glslang 15.2.0 (2025-02-24) is the first release that supports it**; the distro ships 15.1.0, one release short, and
+   15.1.0 rejects it in every target env (checked 1.2, 1.3, 1.4).
+
+glslang 16.7.0 is now installed in `/usr/local/bin` (it takes precedence over the distro's). With it,
+`dotPacked4x8EXT(a, b)` lowers to `OpSDot` -- **8 dp4a per 32-weight block instead of 32 shift/mask/sign-extend/multiply
+sequences**. `shaders/q8_gemm.comp` uses it; the arithmetic is exact integer, so the token stream is unchanged.
+
+**And it bought nothing: 12.21-12.28 tok/s before, 12.23-12.30 after, tokens identical.** Along with the earlier uvec4
+(16-byte) loads, that is two instruction-side fixes in a row with no measurable gain, which settles the question for the
+Q8_0 matvec: **it is not instruction-bound**. Its 33.7 GB/s is a memory/latency result, and the remaining candidates are
+occupancy and bytes-in-flight, not ALU width.
+
+Also available in the same toolchain and unexercised: `unpackFloat8xfe2m1EXT` / `packFloat8xfe2m1EXT` (FP4, 8 values per
+u32), `unpackFloat4xfe4m3EXT` (FP8), and `packFloat2x16` / `unpackFloat2x16` (f16 pairs) -- the packed-register paths for
+the fp4/fp8/f16 formats the engine supports.
+
+Toolchain requirement: **glslang >= 15.2** to rebuild `shaders/q8_gemm.spv` from source.
