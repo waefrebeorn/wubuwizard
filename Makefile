@@ -1670,3 +1670,7 @@ rope_test: tools/rope_test.c src/wubu_rope.c
 # Gate for per-head RMS norm and KV pooling (Qwen4 attention layers).
 attn_prep_test: tools/attn_prep_test.c src/wubu_attn_prep.c
 	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS) -lm
+
+# Gate for the attention q|gate/k/v projection chain (interleaved q+gate, norms, IMROPE).
+attn_qkv_test: tools/attn_qkv_test.c src/wubu_attn_qkv.c src/wubu_attn_prep.c src/wubu_rope.c
+	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS) -lm

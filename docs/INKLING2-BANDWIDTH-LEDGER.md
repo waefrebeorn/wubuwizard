@@ -10762,3 +10762,34 @@ ref-vs-ref comparison and both would be wrong here.
 
 Pooling drops the ragged tail (`n_pos / ratio`), matching the reference; a pool that averaged the remainder into a short
 final entry would shift every index the indexer then selects, and the selection would still look reasonable.
+
+## Attention q/k/v chain gated 5/5, and Qwen4's rotary style settled by ggml's own dispatch
+
+The q|gate interleave is the trap here. `qwen4exp.cpp:268` says *"full attention: wq holds [q|gate] interleaved per head"*,
+so head h's query occupies the FIRST `d` values of that head's 2d slice and its gate the NEXT `d`. Taking the first 4096
+outputs as q and the last 4096 as gate gives correct shapes, correct norms, and a model that attends using half its own
+gate vector as queries -- fluent output, invented internally.
+
+```
+chain runs                                       PASS
+v is the raw projection (no norm, no rope)       PASS
+gate comes from the second d of each head (raw)  PASS
+rope changes q and k with position               PASS
+rope leaves gate and v untouched                 PASS
+ATTN QKV GATE PASSED (0/5 checks)
+```
+
+**Rotary style, resolved from source rather than assumed.** `qwen4exp.cpp` comments `// Apply IMRoPE`, and ggml's CPU
+dispatch shows:
+
+```
+case GGML_ROPE_TYPE_NEOX:  case GGML_ROPE_TYPE_MROPE:
+    rotate_pairs<T>(n_dims, n_dims/2, cache, src + n_offs, dst_data + n_offs);   // half-split
+```
+
+with a **separate** `GGML_ROPE_TYPE_IMROPE` for the adjacent-pair variant. So Qwen4 is interleaved (IMRoPE), not
+rotate_half -- and the existing `wubu_rope_apply` supports both, so the wiring is `interleaved = 1`. Had I defaulted to
+rotate_half because "Qwen uses rotate_half", every norm and parity check would still pass: both styles are orthonormal.
+
+Norm and rotary apply to **q and k only** -- `v` and `gate` stay raw, which the gate asserts directly by comparing `v`
+against its own projection and `gate` against the second half of the fused weight.
