@@ -14936,3 +14936,23 @@ both grow 4x) or an engine-side shape the wider chunk newly engages.
 
 Lesson recorded: I read `* VK_MULTI_MAX` and concluded a size, without checking the factor beside it. A buffer size must be read as the whole
 expression, and a claim of "overrun" must be backed by the two numbers compared explicitly -- capacity vs need -- not by the name of a constant.
+
+### The 32-tile crash is EARLY and layout-dependent -- so bisect the tile, do not reason about it
+
+The engine arm with `TOK 32`, `VK_BT_TOK 32` and 32-wide chunks crashes **18 s in**, immediately after
+`[vk-lane] cooperative matrix: ENABLED` -- i.e. during the first lane traffic, not after a long run. Under gdb the same arm completes with no
+SIGSEGV. A fault that moves with process layout is not a simple overrun, and the probe driving the SAME kernel at nn=32 and 2048 rows for 24
+calls did not crash either.
+
+So the discriminating variable is not "TOK=32" in isolation; it is TOK=32 **as the engine drives it**. The way to find it is a bisect, not
+another theory:
+
+1. make TOK a **specialization constant** in `q8_gemm_bt.comp` (it is a compile-time `#define` now, so every candidate tile needs a shader
+   rebuild and a lane rebuild -- which is why this has been expensive to explore);
+2. drive the engine at TOK = 8, 12, 16, 24, 32 against the same 330-token prompt and record the first size that faults;
+3. the first faulting size, not the largest working one, is the number that names the limit -- and if 12 faults too, the variable is not size at
+   all but something that only engages above an 8-wide tile.
+
+Everything reverted to green while that is done: shader `TOK 8`, lane `VK_BT_TOK 8`, 8-wide chunks, build clean, CPU **28.8056** and the GPU
+arm 6/6 rc=0. The 272 GMAC/s at a full 32-tile stands measured; it is the wiring that is unproven, and one crash-under-gdb-fine is not evidence
+of wiring being correct.
