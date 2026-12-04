@@ -9807,3 +9807,38 @@ So the plan, in order:
 
 The 216x prefill gap is not closed by any one of these; it is closed by A-D together, and none of them is guesswork about
 what the reference engines do -- they are that design, ported to this tree's conventions.
+
+## perf on the 44-token prefill: half of it is ONE scalar dot, and 28% is re-reading the weights from the file
+
+`perf record -g` on the real `--text` prefill (44 tokens, 7.6 s, paranoid=-1 so no root needed):
+
+```
+self%   symbol
+47.61   in2_dot_q6k_f32          <- the Q6_K projection, run as a SCALAR per-row dot
+12.73   _IO_file_xsgetn          \
+11.63   _IO_fread                 >  28.13% in FILE I/O reading weights
+ 3.77   _IO_sgetn                /
+ 7.74   __memmove_avx_unaligned_erms
+ 3.24   gguf_skip
+ 2.18   gguf_open
+inclusive: dot_row_q2_0 19.52, dot_row_nvfp4_fast 15.76, wubu_iq_rows 10.39, getenv 3.74
+```
+
+Three separate faults, all measured:
+
+1. **`in2_dot_q6k_f32` is 47.6% of the prefill.** The Q6_K projection — the biggest projection in the model -- is NOT
+   going through the batched/quantised row kernel at n_tok>1; it is running a scalar dot per row. On the decode path this
+   same projection goes through the card at 13.6 GB/s. This one function is the largest single item in prefill.
+2. **28% is `fread`.** The engine re-reads weight slabs from the GGUF *per expert per token*, so a 44-token prefill reads
+   the same 5.3 MB slab 44 times. That is the true shape of the "plumbing": it is not bucket arithmetic, it is I/O.
+3. **`getenv` at 3.74% inclusive** -- the debug env checks are being evaluated inside hot loops.
+
+So the 96.4 ms/token I attributed to "MoE plumbing" is, by direct measurement, mostly (a) a scalar Q6_K dot that should be
+the batched kernel, and (b) file reads that should be one resident slab per expert. My bucket/permute theory was wrong a
+fourth time; the profiler answered it in one run, which is the same lesson the validation layer taught earlier today.
+
+Order of work is now unambiguous and each item is independently measurable:
+
+- **Route Q6_K at n_tok>1 to `in2_matvec_quant_nt`** (the kernel exists and is already used elsewhere) -- targets 47.6%.
+- **Resident expert slabs**: read each expert once per layer, not once per token -- targets 28%.
+- **Hoist the `getenv` checks** out of the hot loops -- targets ~3.7% for near-zero risk.
