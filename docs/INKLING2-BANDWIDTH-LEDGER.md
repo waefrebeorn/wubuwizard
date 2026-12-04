@@ -8971,3 +8971,27 @@ through one scheduled pass while ours pays a fence round trip per expert group.
 
 Their stated thesis is the same one this ledger has arrived at from the other direction: *the hard part is memory, not
 math*.
+
+## 55.5 GPU round trips per token, counted
+
+The microsecond instrumentation in the lane reports 6.4 ms per iq call; at ~56 calls a token that exceeds the whole
+token, so it is not usable for planning. Replaced with two integers incremented at every submit and every wait site in
+`wubu_vk_lane.c` (printed at exit with `IN2_VK_COUNT=1`): **16 tokens -> 888 submissions, 864 fence waits, i.e. 55.5
+round trips per token.**
+
+Shape: ~24 gate_up submissions (one per layer, all 8 experts batched into the dispatch -- the group path already does
+that) + ~24 down submissions (one per layer, all 8 experts in one dispatch) + ~7 misc. At the ~300 us per-round-trip
+that was measured earlier, that is **~16 ms of the 82 ms token spent purely on submission latency, before any arithmetic
+happens**.
+
+Two separate walls, now separated:
+
+1. **Round trips: ~16 ms/token** (24 layers x 2). The one-submission chain removes 30 of the 55 and is the reason it
+   exists; it is correct per visit but still NaNs on later visits.
+2. **Kernel streaming: the remaining ~65 ms for 0.87 GB is 13 GB/s.** The head kernel is the best at 33.7 GB/s; the moe
+   kernels are at 7.6 GB/s, and the IQ2 gate_up is the suspect -- it does codebook dequantisation per weight and runs at
+   a fraction of the row count the head gets, so it is the one candidate for ALU-bound or occupancy-starved rather than
+   bandwidth-starved.
+
+So "one fence per dispatch" is worth ~20%, and the moe kernel's own throughput is worth the rest. Both are real; neither
+is the card.
