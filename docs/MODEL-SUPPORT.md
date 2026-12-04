@@ -94,3 +94,31 @@ independent devices and host memory as the meeting point. And llama.cpp's own mu
 activation handoff at each boundary -- is the default precisely because it "can tolerate slow interconnect speeds". Our
 interconnect measured 10.8 GB/s, so layer-split is the only shape that can pay: weights stay resident per device and only
 ~9 KB of activations cross per layer boundary.
+
+## CORRECTION (evidence: the 882 tensor shapes in the real file)
+
+Qwen4's 30 recurrent layers are **Gated DeltaNet**, not Mamba-2. What the header's `ssm.*` keys suggested was wrong; what
+the tensors show is decisive:
+
+```
+blk.0.attn_qkv_gate.weight  [2048, 12288]   fused q,k,v + gate (3 x 4096)
+blk.0.ssm_beta_alpha.weight [2048, 64]      per-head beta and alpha  -> 32 heads
+blk.0.ssm_a                 [32]             one decay per head
+blk.0.ssm_conv1d.weight     [4, 8192]       conv over 2 x 4096
+blk.0.ssm_norm.weight       [128]           norm over head_dim
+blk.0.ssm_out.weight        [4096, 2048]
+```
+
+No `ssm_in` exists. `head_count 16` describes the ten attention layers; the recurrent layers run **32 heads x 128**.
+
+Kernel status against the corrected picture:
+
+| kernel | on Qwen4's path? |
+| --- | --- |
+| `wubu_indexer_scores` (4 heads x 128) | **yes** -- matches `indexer.q_proj [2048, 512]` |
+| `wubu_topk` (top_k 2048) | **yes** |
+| `wubu_mamba2_scan` | no -- correct Mamba-2, wrong algorithm |
+| `wubu_mamba2_conv1d` | no -- same |
+| `wubu_mamba2_check_geometry` | no -- encodes Mamba-2's `d_in_proj` |
+
+Unaccounted subsystem: `hc_attn_*` / `hc_ffn_*` on every layer -- an 8192-wide block with a 260-dim injection.

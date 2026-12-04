@@ -10442,3 +10442,41 @@ MAMBA2 GEOM GATE PASSED (0/8 checks)
 
 The general lesson, now the fourth instance in this ledger: **read the reference implementation before writing the layer,
 not after it misbehaves.** The scan and conv kernels were right; the shape I was going to feed them was not.
+
+## RETRACTION: Qwen4's recurrent layers are Gated DeltaNet, not Mamba-2
+
+Read all 882 tensor shapes out of the real file (`blk.0` is recurrent, `blk.3` is attention). The recurrent layer:
+
+```
+blk.0.attn_qkv_gate.weight   [2048, 12288]     = d_model -> 3 x 4096 (q,k,v) fused with the gate
+blk.0.ssm_beta_alpha.weight  [2048, 64]        = per-head beta AND alpha from the hidden state
+blk.0.ssm_conv1d.weight      [4, 8192]         = conv over 2 x 4096
+blk.0.ssm_a                  [32]              = one decay per head
+blk.0.ssm_dt.bias            [32]
+blk.0.ssm_norm.weight        [128]             = norm over head_dim 128
+blk.0.ssm_out.weight         [4096, 2048]
+```
+
+`ssm_beta_alpha`, a per-head `ssm_a [32]`, a 128-wide norm, and **no `ssm_in` tensor at all**. That is the Gated DeltaNet
+signature -- the delta rule with beta/alpha gating, the same family as Qwen3-Next's linear attention -- not Mamba-2. The
+SSM section carries **32 heads x 128 = 4096**, so the `head_count 16` in the header describes the ten *attention* layers,
+not the recurrent ones. The `time_step_rank 32` is 32 heads, not a rank to project down from.
+
+**What this invalidates: the Mamba-2 work.** `wubu_mamba2_scan`, `wubu_mamba2_conv1d` and the geometry contract are
+correct Mamba-2 implementations -- gated at 1.8e-07, 1.3e-07, 8/8 -- and they are **not on Qwen4's path**. They were built
+on the header's `ssm.*` key names, which are shared vocabulary between Mamba and DeltaNet; only the tensor list
+distinguishes them. Every `ssm_*` key I read pointed at Mamba-2; the tensors say otherwise.
+
+**What survives: the indexer work.** `blk.3.indexer.q_proj [2048, 512]` is 4 heads x 128 dims, `q_norm`/`k_norm` are 128
+wide, and `top_k 2048` -- exactly the shape `wubu_indexer_scores` and `wubu_topk` were gated on. Those two kernels are
+still on the path; `src/wubu_indexer.c` and `src/wubu_topk.c` need no change.
+
+**Also found, and not accounted for anywhere yet:** every layer carries `hc_attn_{norm,up,down_inject}` and
+`hc_ffn_{norm,up,down_inject}` -- an 8192-wide block fed by a 260-dimensional injection
+(`hc_attn_down_inject [8192, 260]`, `hc_attn_up [256, 8192]`). That is a second structural subsystem nobody has named in
+this project; it is present on attention and recurrent layers alike.
+
+So the Qwen4 path is: Gated DeltaNet (chunked delta rule, beta/alpha gating) for 30 layers, GQA + Lightning Indexer for 10,
+MoE 256-expert top-8 with a shared expert on all 40, plus `hc_*` blocks. Two of the four kernels I have are on that path;
+the SSM ones are a correct implementation of the wrong algorithm, and they stay in the tree labelled as such rather than
+being quietly deleted.
