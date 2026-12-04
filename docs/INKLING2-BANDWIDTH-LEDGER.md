@@ -9875,3 +9875,31 @@ This also re-explains two earlier findings that were measured against the wrong 
 configuration that cannot take effect, and any measurement "with them on" measured nothing.
 
 Law of this tree, restated by the evidence: a path named in code that cannot execute is a build failure, not a TODO.
+
+## Tried wiring g_q_fn[8]: the slot now fires but the lane is not ready on that path, so it fell back -- reverted
+
+The first attempt at the five dead slots, on the biggest one (Q6_K nt, 47.6% of prefill). Written and built clean, and it
+did reach the call site -- but the run reported
+
+```
+VKEXPS  ready=inf getenv=inf
+TIMING: 1 tokens in 7.2s = 0.14 tok/s (full recompute)
+```
+
+`ready=inf` means the Vulkan lane was never initialised on this entry point, so `wubu_vk_matvec` returned 0 for every
+token, my adapter correctly returned "not handled" and the caller fell back to the scalar f32 dot. **The fallback path
+works and is safe** -- that part is proven. What is NOT proven is the wired path: the same configuration with
+`IN2_PHASE=1` produced no phase output at all, i.e. the process died, and an unexplained death is not shippable.
+
+So I reverted it rather than leave a path in the tree that is wired but unverified -- the same law that produced this
+finding ("a path named in code that cannot execute is a build failure") forbids replacing it with a path that executes
+and then vanishes.
+
+What the next session needs, in order, before any wiring:
+
+1. **Lane initialisation is a precondition, not a side effect.** `ready=inf` shows the Q6_K site can be reached before the
+   lane is up; the slot must either force init (exposing an explicit `wubu_vk_init()`) or the guard must test
+   `wubu_vk_ready()` as well as the pointer.
+2. **The crash under `IN2_PHASE` must be caught with gdb**, not guessed at -- that is precisely the lesson from the
+   segfault earlier in this ledger, where three of my hypotheses were wrong and the validation layer was right.
+3. Only then measure: `in2_dot_q6k_f32` is 47.61% of prefill, so a working lane is worth up to that much.

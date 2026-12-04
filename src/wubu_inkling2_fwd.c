@@ -2001,6 +2001,7 @@ static in2_ph_scope in2_ph_enter(int idx)
  * the CPU owners by tools/iq2_gpu_ab.c (Q8_0 4.799e-07, Q6_K 1.295e-06). Unlike the f16 lane this cannot perturb the
  * arithmetic, because it never widens a weight. */
 static void *g_q_fn[10];
+
 static int   g_q_tried = 0;
 static HMODULE g_q_h;
 /* Every one of these is defined in build/wubu_cuda_iq2.o and was ALREADY LINKED into the binary, but the only way the
