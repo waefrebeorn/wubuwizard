@@ -13832,3 +13832,30 @@ The durable lesson is about measurement on this box: **the noise floor at 330 to
 this session, and 26.1 s appeared once under load). Any optimisation smaller than roughly 2 s cannot be resolved by a handful of runs at this
 prompt length, which is why every "win" claimed here had to be a ratio (5.2-6.0x, 336.3 -> 12.3 G) or a count (instructions, ids) rather than
 a wall-clock delta. The next lever has to be large enough to see, or has to be measured in instructions per element instead of seconds.
+
+## Isolated, the hot kernel is 4.4 instructions/element at 10.07 G elem/s -- so it is LATENCY-bound in situ, not instruction-bound
+
+Probe (`gcc -O3 -mavx2 -mfma`, gguf_reader.c linked with unused symbols unresolved, 1,024 rows x 2,304 elements, rep 20):
+
+```
+in2_dot_q6k_f32 isolated:   10.07 G elem/s
+perf stat:                  207,668,155 instructions for 47.2 M elements = 4.4 instructions per element
+```
+
+Now reconcile with the in-situ run: 330 tokens, 82 G elements, 863.9 G total instructions, and **86% of the cycles** in this kernel. If the kernel
+were 4.4 instructions/element it accounts for ~361 G of those instructions -- about **42% of the instruction count but 86% of the cycles**, i.e.
+an IPC near 1.4 where the rest of the program runs at 2.9.
+
+**That is the answer to the whole day's string of neutral results.** The kernel is not doing too many instructions; it is stalling. Every change
+that moved work around inside it -- the four-accumulator q2_0 unroll (10.8 vs 12.6), the VNNI rewrite (more instructions, more cycles), the
+reduction hoist (neutral in an interleaved A/B) -- failed for the same reason: none of them broke the dependency chain that the stalls are
+waiting on. `in2_q6k_acc16` folds each of the eight groups per block into a **single** running `acc`, so every group waits on the previous add,
+and the conversion chain inside each (vpmovsxbd -> vcvtdq2ps -> mul -> fma) sits on the critical path with nothing to overlap.
+
+The next experiment is therefore specific and cheap: give the block **two independent accumulators** (even and odd groups) so the hardware can
+overlap two chains, and measure instructions *and* cycles per element rather than seconds. If IPC rises toward 2.5 with the same instruction
+count, the diagnosis is confirmed; if cycles do not move, the stall is elsewhere (the block-to-block `d*sc` broadcast dependency) and the probe
+will say so.
+
+Method note for the next session: this is the first measurement in the ledger that separates work from waiting, and it should have been the first
+one taken. Seconds cannot distinguish them; instructions per element plus IPC can.
