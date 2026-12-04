@@ -12250,3 +12250,46 @@ sweep shapes again.
 Practical note for the next session: to sweep tiles, edit the `const int TM/TN` lines and recompile, because the bench's
 `GEMM_TM`/`GEMM_TN` variables are decorative. Converting them to real `constant_id`s plus a `VkSpecializationInfo` in
 `wubu_vk_gemm_i8_init` would make the next sweep a loop instead of a code edit.
+
+## THE MEASUREMENT WAS THE HARNESS: a null kernel costs 300 ms of a 340 ms "GEMM"
+
+Same bench, same grid, same buffers, shader body replaced with `if (gl_GlobalInvocationID.x == 0u) y[0] = w[0] + x[0];` --
+i.e. no matrix work at all:
+
+```
+NULL kernel : med 300.53 ms  best 299.84 ms
+REAL kernel : med 340.45 ms  best 336.04 ms
+```
+
+**88% of every GEMM number in this ledger is harness overhead.** The difference is the actual kernel:
+
+```
+41.52 G MAC in ~39.9 ms  =  1040 G MAC/s  =  1.04 T MAC/s
+vs the CPU's measured 45 G MAC/s  =  23x
+```
+
+### What this retracts
+
+- **"122 G MAC/s, 0.25% of the card's INT8 capability"** -- wrong. That figure was the harness; the kernel is ~1 TMAC/s.
+- **"The coopMatMulAdd itself is the limit, 15.2 us per call"** (`32d45589`) -- wrong for the same reason. Of that 15.2 us,
+  roughly 13 us was the bench's surrounding work and ~1.9 us was the MMA.
+- **"Geometry is not the wall"** -- true but for the wrong reason. The 1.24x spread across six tiles was the SIGNAL showing
+  through 88% noise; a 24% difference in a 340 ms reading where 300 ms is fixed is a real 24% kernel difference.
+- **"A GPU GEMM that is not issue-latency bound is the lever"** -- the lever may already exist. What was missing was a
+  measurement that isolated it, and every conclusion drawn from the old numbers (including "cooperative matrix is not worth
+  wiring in") rests on a figure dominated by buffer work.
+
+### Why the harness costs 300 ms, and what to do
+
+The bench allocates w (25 MB), x (3.4 MB) and y (81 MB, `n_rows x nn` int32) and touches them around every timed iteration.
+110 MB of touched host memory per iteration at 300 ms is ~0.37 GB/s, which is what a HOST_CACHED or write-combined mapping does
+when it is read and written naively. The fix is not to make the kernel faster; it is to time only the dispatch (timestamp
+queries immediately before and after `vkCmdDispatch`, or subtract a null run of identical shape) and to stop re-initialising the
+buffers per iteration.
+
+**This is the most important correction in the ledger so far**, because it means the card has been ~23x the CPU all along while
+the numbers said 2.7x, and the reason it never showed up end-to-end is that the path it was measured on was mostly measuring
+memory traffic in the harness.
+
+Next: re-baseline the three kernels (KHR, NV2, NV2 2-chain, MMA-only) with null-subtracted timings, then decide which to wire
+into prefill using those numbers rather than the old ones.
