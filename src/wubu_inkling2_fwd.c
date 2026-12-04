@@ -7196,7 +7196,14 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                                 const float sc = in2_f16_to_f32(q0[b].d);
                                 for (int i = 0; i < 32; ++i) dst[(size_t) b * 32 + i] = sc * (float) q0[b].qs[i];
                             }
-                            xs42[k] = dst;
+                            /* NOT xs42[k] = dst. The comment above says the host Q2_0 dot wants int8-quantised
+                             * activations, but the host oracle this engine actually calls is in2_matvec_quant, and
+                             * that one reads the UNROUNDED activation: DNPARITY measured rel=1.0e-2 against it with the
+                             * rounded values and the token stream goes to zeros. dot_row_q2_0 is a different function
+                             * from the oracle, which is why comparing against it (card and reference both rounded, so
+                             * they agreed to 1e-6) hid this for a whole session. Gate on DNPARITY, not on dot_row_q2_0. */
+                            (void) dst;
+                            xs42[k] = (float *) (act + (size_t) k * DFF);
                         }
                         free(q0);
                     }
@@ -7244,6 +7251,9 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                                             wubu_inkling2_map_ptr_n(ctx, &L->down, (size_t) dn_rows * (size_t) rb_dn),
                                             dn_rows, DFF, idx, got, d, xs42, ys42)
                         : ((multi_sig)fnm)(got, ids42, ws42, wbs42, xs42, DFF, ys42, d);
+                    if (getenv("IN2_Q2_RC")) fprintf(stderr, "Q2RC rcb=%d dn_rows=%d DFF=%d got=%d d=%d rb_dn=%lld rows=%p\n",
+                                                      rcb, dn_rows, DFF, got, d, (long long) rb_dn,
+                                                      (void *) wubu_inkling2_map_ptr_n(ctx, &L->down, (size_t) dn_rows * (size_t) rb_dn));
                     if (getenv("IN2_DNCNT")) {
                         static double _sum = 0.0; static long _n = 0; static double _mx = 0.0;
                         #pragma omp atomic

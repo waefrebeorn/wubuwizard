@@ -9186,3 +9186,25 @@ The claim stands only as: *an incorrect card path is slower*, which is not a les
 So the remaining budget is: 17.6 ms head + 15.1 ms device execution (of which 12.7 ms is the IQ kernels) + **~47 ms host
 down and routing**. The host down is now the target, and the way to test it is to fix `IN2_DOWN_CARD` until its tokens
 are correct, not to pace around it.
+
+## The down kernel was never the problem: I was gating on the wrong oracle
+
+Chasing the all-zero tokens from `IN2_DOWN_CARD=1`, the card's Q2_0 down turned out to agree with `dot_row_q2_0` to
+**3e-7** on every expert -- and `dot_row_q2_0` is not the function this engine runs. The oracle at the call site is
+**`in2_matvec_quant`**, and `DNPARITY` (already coded at fwd.c:7356, never read) measures the card against *that*:
+
+| activation handed to the card | `DNPARITY` rel |
+|---|---|
+| int8-Q8_0-rounded and dequantised (`xq`) | **1.0e-2** |
+| the raw activation (`act`) | **3.6e-7** |
+
+So the rounding that was added to fix "raw f32 answers ~1% away" *created* the 1%: the round-trip through int8 moves the
+answer, and with it the tokens. Both sides of the earlier comparison were rounded, which is exactly why they agreed and
+why the error survived: **a parity check whose reference is the wrong function proves nothing.** The fix is one line --
+`xs42[k] = act + k*DFF`, not `xq + k*DFF` -- and it takes the down from 1e-2 to 3.6e-7 against the oracle the tokens
+actually follow.
+
+**It still emits all-zero tokens**, so the zeros were never the kernel's arithmetic. With the down now provably exact and
+the tokens still degenerate, the defect is in the plumbing around it -- the same L.out buffer the gate_up lane writes is
+where this path deposits its result -- and `IN2_DOWN_CARD` stays opt-in and slower (moe 9.07 s against 7.96 s) until that
+is found. What is settled: do not rewrite the Q2_0 kernel, and do not trust `dot_row_q2_0` as the gate for the down.

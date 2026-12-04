@@ -1034,6 +1034,14 @@ int wubu_vk_q20_group(int64_t id, const void *rows, int n_rows_total, int n_in,
         dot_row_q2_0(slab, xs[0], (long) n_in, &ref);
         fprintf(stderr, "Q2VK n=%d K=%d n_out=%d total=%d nblk=%d e0=%d y0=%.6f ref=%.6f\n",
                 n_exps, n_in, n_out, n_rows_total, nblk, idx[0], ys[0][0], ref);
+        for (int q = 0; q < n_exps && q < 8; ++q) {
+            const unsigned char *sl = (const unsigned char *) rows + (size_t) idx[q] * (size_t) n_out * (size_t) rb;
+            float rf0 = 0.0f, rf7 = 0.0f;
+            dot_row_q2_0(sl, xs[q], (long) n_in, &rf0);
+            dot_row_q2_0((const unsigned char *) sl + (size_t) 7 * (size_t) rb, xs[q], (long) n_in, &rf7);
+            fprintf(stderr, "Q2EXP q=%d e=%d expo=%u y0=%.6f ref=%.6f | y7=%.6f ref7=%.6f\n", q, idx[q],
+                    L.expo_dn_map[q], ys[q][0], rf0, ys[q][7], rf7);
+        }
     }
     return 0;
 }
