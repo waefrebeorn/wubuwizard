@@ -218,3 +218,4 @@ in2_logits
 /moe_bench
 /infer_text_gpu
 model_arch_probe
+mamba2_test

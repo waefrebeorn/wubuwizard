@@ -10280,3 +10280,36 @@ than filling the gap with a guess.
 And one process lesson, because it cost a build: the architecture-name case was added with `.replace()` and no assertion,
 and the real text is `"qwen-moe"` with a HYPHEN while the patch searched for `"qwen_moe"`. It silently did nothing, so the
 probe printed `id=unknown` for a row that had bound perfectly. **Assert `count()==1` on every replacement.**
+
+## The Mamba-2 scan core exists and is gated (Qwen4's 30-of-40 SSM layers)
+
+`src/wubu_mamba2.c` implements the selective scan for one layer, in the Mamba-2 discretisation taken from llama.cpp's
+`build_mamba_layer` and cross-checked against the Qwen4 GGUF keys:
+
+```
+dt = softplus(dt_raw + dt_bias)      dA = exp(dt * -exp(A_log))
+h  = dA*h + dt*B*x                   y  = sum_s C_s h_s + D*x        out = y * silu(z)
+```
+
+The distinction that matters and is easy to get wrong: **Mamba-2 uses this scalar per-head dA/dt product, not Mamba-1's
+per-channel delta/basis matrices.** Mixing the two produces a model that runs and outputs nonsense, which is worse than one
+that fails.
+
+`make mamba2_test` gates it against a double-precision reference that carries its own double state (a float state array
+would impose the very rounding being measured on the oracle):
+
+```
+T=32  H=4  HD=8   S=16   value_rel=1.503e-07  carry_rel=0.000e+00  PASS
+T=1   H=2  HD=4   S=8    value_rel=1.337e-08  carry=n/a            PASS
+T=17  H=3  HD=5   S=7    value_rel=1.203e-07  carry_rel=0.000e+00  PASS
+T=64  H=16 HD=256 S=128  value_rel=1.802e-07  carry_rel=0.000e+00  PASS
+MAMBA2 GATE PASSED (0/4 cases)
+```
+
+The last row is Qwen4's real geometry (inner_size 4096 = 16 heads x 256, state 128). The **carry** check is the one that
+catches layout errors: one call of T steps must equal two calls of T/2 starting from the state the first left, so a wrong
+state stride shows up even when a single call looks plausible.
+
+Still missing before a Qwen4 layer runs end to end: the `ssm_in` split into x/z, the depthwise causal conv over the
+(d_conv-1) state + silu, and the `ssm_x`/`ssm_dt` projections that produce dt, B and C. Those are dense matvecs and a
+4-tap conv -- the scan was the part with the numerics worth gating first.

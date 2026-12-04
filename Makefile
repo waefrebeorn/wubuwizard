@@ -1622,3 +1622,7 @@ model_arch_probe: tools/model_arch_probe.c src/wubu_model_arch.c src/wubu_wall.c
              src/wubu_vecdot_dispatch.c src/wubu_vecdot_iq.c src/wubu_vecdot_iq2xs.c src/wubu_vecdot_iq3_xxs.c src/wubu_vecdot_iq4_xs.c src/wubu_vecdot_iq4xs.c src/wubu_vecdot_q3_k.c src/wubu_vecdot_q4_0.c \
              src/wubu_dims.c src/wubu_dims_gpu_stub.c
 	$(CC) $(CFLAGS) -fopenmp -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -lm -lpthread
+
+# Gate for the Mamba-2 scan core: float path vs its double-precision reference, plus state carry across calls.
+mamba2_test: tools/mamba2_test.c src/wubu_mamba2.c
+	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS) -lm
