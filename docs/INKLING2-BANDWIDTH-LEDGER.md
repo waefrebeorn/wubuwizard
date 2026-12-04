@@ -12072,3 +12072,45 @@ Implementation is the grouped MoE GEMM and nothing else: route all tokens, bucke
 dimension inside, scatter-accumulate with the routing weights. The tree already contains every ingredient except the bucketing:
 `in2_gemv_rows` takes `nt` and keeps rows outside/tokens inside, `in2_router` produces per-token picks, and the union arrays are
 now prompt-sized.
+
+## Grouped MoE GEMM: the graft plan, with anchors
+
+The primitive is gated (`wubu_moe_group_pairs`, 200/200) and the win is sized (22.6x at 330 tokens, 40x at a 4096 ubatch).
+What is NOT done is the graft into the forward pass, and it is written down here rather than half-applied because the per-token
+MoE path at `wubu_inkling2_fwd.c:~6860-6980` is entangled with three other mechanisms -- `IN2_UNION`'s single-dispatch, the
+card split (`in2_moe_gpu_group` / `in2_moe_card_n`), and `in2_moe_chain_visit` -- and an edit that ignores them produces a
+build that fails to link and a run that silently drops tokens.
+
+### Where the work goes
+
+Enclosing structure (verified this session by `IN2_CALLT`): the layer is called once with `n_tok` = the prompt length and
+loops `for (t = 0; t < n_tok; ++t)` internally, so the whole prompt is already in hand inside one function -- no caller change
+is needed to batch.
+
+Four phases replace the body of that t-loop when `n_tok > 1 && TOPK > 0`:
+
+1. **Route** (already available): `up_idx[tt][k]` / `up_w[tt][k]` from `in2_router`, computed for every token today when
+   `IN2_UNION` is set. Flatten to `picks[n_tok*TOPK]` -- exactly what `IN2_GROUP_DBG` already does at `:~6910`.
+2. **Group**: `wubu_moe_group_pairs(n_tok, TOPK, picks, NE, cnt, off, ord, pr)`. Sizing is per MAX group, not average:
+   `max_group = 191` at 330 tokens, so buffers are `max_group * d` floats for the gathered activations and
+   `max_group * 2*DFF` for the up results (191 x 4608 x 4 B = 3.5 MB).
+3. **Gate-up per expert, tokens inside**: for each touched expert `e`, gather its group's activations into a contiguous
+   `Xg[max_group][d]`, then run the expert's rows against the whole group. `in2_gemv_rows` already implements rows-outside /
+   tokens-inside and takes `nt`, so this is a call with `nt = cnt[e]`, not new kernel work. Results go to
+   `Gp[slot][2*DFF]` indexed by group slot.
+4. **Activation + down per expert, then scatter**: activation is elementwise over `Gp`, then for each touched expert run its
+   down rows against the group's activations and accumulate `y[t] += w * out` using `pr[slot]` to recover the token.
+
+Ordering rule to preserve: per output token the accumulation order over its `TOPK` experts must stay the order the router
+produced, or the token stream changes. Since `wubu_moe_group_pairs` is stable, iterating experts and scattering in slot order
+reproduces it only if the per-token accumulate is done in router order -- so the scatter must either sort each token's
+contributions or accumulate into a per-(token, k) buffer and reduce afterwards in k order. The latter is cheap
+(`n_tok * TOPK * d` floats) and is what the plan should do.
+
+### Why it is not applied yet
+
+The remaining piece is not design, it is careful surgery in a function that already has three interacting paths, and doing it
+without the budget to build, gate bit-exactness against the current token stream, and measure would be exactly the failure this
+ledger keeps recording -- code that looks like it batches and does not. The next session should: (a) take the CPU-only branch
+first (`IN2_VK_SPLIT` unset, card paths skipped) so the graft has one code path, (b) gate on the token ids of an 8-token and a
+330-token prompt against today's output, and only then (c) measure.
