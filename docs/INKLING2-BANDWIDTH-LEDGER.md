@@ -9070,3 +9070,36 @@ What actually runs: `iq_spv[] = {iq2_group, iq2xs_group, iq2s_group, iq1s_group,
 the activation, and the head through its own queue path (`PHASE_GPUQ`). The lesson is not "the kernels resist
 optimisation"; it is **verify the shader is loaded before measuring it** -- a zero-output shader and an unchanged token
 stream is the cheapest possible proof, and it should have been step one.
+
+## THE BUDGET, measured with a liveness proof: 12.7 ms of compute inside a 62 ms moe phase
+
+Method that finally works, and should have been step one: replace the shader with one that takes the identical bindings
+and dispatch geometry but writes zeros, then diff the token stream. If the tokens change, the shader is live; if the
+`PHASE moe` time drops, the difference is what that kernel actually costs. Three runs per configuration, medians:
+
+| 128 tokens (`IN2_PHASE=1`) | `moe` | ms/token |
+|---|---|---|
+| all four live IQ shaders zeroed | **6.341 s** | 49.5 |
+| real | **7.964 s** | 62.2 |
+| difference = the card's compute | **1.623 s** | **12.7** |
+
+Per-shader liveness (tokens DO change, so each is on the output path): `iq2_group`, `iq2xs_group`, `iq2s_group`,
+`iq1s_group`. Not loaded at all: `q2_0_gemm`, `act`. Loaded but output-neutral: `q8_gemm` (a zero shader leaves the
+token stream byte-identical).
+
+So of an **81 ms token**:
+
+- **17.6 ms** lm_head + logits (its own queue path, 277 GPU queue calls/token at ~8 us);
+- **12.7 ms** all of the card's moe compute;
+- **~49.5 ms** the rest of the moe phase -- and the four kernels that are the only compute in it are absent from that
+  49.5 ms entirely.
+
+**The card is idle for roughly half the token.** Against 55.5 counted round trips at ~600 us each (~33 ms) plus CPU-side
+work, this is the same wall the round-trip count pointed at, now with the compute subtracted out from under it: at
+12.7 ms of kernel time the engine would run at ~30 tok/s with the kernels it already has, if the submissions did not
+cost 370 us of latency apiece on top of 229 us of work.
+
+Consequences, in order of size:
+1. the submission plumbing inside the moe (~49.5 ms) -- one submission per layer instead of a round trip per group;
+2. the head's 17.6 ms, which is already the most efficient part at 26 GB/s;
+3. the kernels themselves, 12.7 ms for 0.406 GB = 32 GB/s -- worth optimising only after 1 and 2 are gone.
