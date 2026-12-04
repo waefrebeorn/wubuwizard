@@ -14095,3 +14095,39 @@ record can profile the E-cores almost exclusively while the P-cores do the work.
 The Q6_K work is not wasted -- the coverage counters, the byte budget and the resnapshot arithmetic all stand, and the kernel's 2.24
 instructions/element with IPC 2.9 is a real ceiling. But it is not 86% of anything, and the next optimisation must be chosen from the 268K-sample
 ranking: NVFP4 first, IQ rows second.
+
+## NVFP4 is the real hot spot, its double accumulation is 23% of it, and that double is load-bearing
+
+The 268K-sample profile, ranked by self time:
+
+```
+25.00% self   dot_row_nvfp4_fast      (24.90% in the no-children view)
+15.96% self   wubu_iq_rows
+13.06%        clone3/start_thread     (24 threads starting/stopping over the run)
+28.18% children in2_matvec_quant_impl._omp_fn, 16.49% in2_matvec_nt_impl._omp_fn, 15.22% in2_gemv_rows._omp_fn.0
+```
+
+`perf annotate -s dot_row_nvfp4_fast` on that profile, top instructions:
+
+```
+4.56% vfmadd132pd   4.04% vfmadd132pd   2.68% vfmadd132pd   2.65% vfmadd132pd
+3.31% vcvtps2pd     3.16% vcvtps2pd     3.08% vcvtps2pd     2.62% vcvtps2pd    1.95% vextractf128
+```
+
+The hottest kernel in the model is doing **double-precision FMA on float data**: two `vcvtps2pd` per sub-step feed half-width `vfmadd132pd`s, for
+arithmetic whose terms are a float product times a float scale. Restructured to accumulate in `__m256` fp32 (two independent accumulators, one
+horizontal reduce per row, all parity-relevant ordering kept inside a block):
+
+```
+16-token ids:  8caad9e88b075cfca49e61c42388bbd2      reference: cdf6982618330ed79e18c6d467e2da22
+```
+
+**Diverged.** Reverted. So the double accumulation is not accidental -- FP4 values times fp32 activations summed across 36-element blocks need the wider
+accumulator to keep this model's argmaxes stable, exactly as the Q6_K lane-sum experiment showed in the other direction. That is now three times this
+session that the ids gate has caught a numerically-plausible speedup.
+
+What this leaves for NVFP4 is narrow but real: the **conversion chain** (`_mm_shuffle_epi8` LUT -> `_mm256_cvtepi8_epi32` -> `_mm256_cvtepi32_ps`)
+runs four instructions per 16 values, twice per sub-step, and the LUT values are small integers in units of 0.5. The research direction that matches
+this is what llama.cpp's non-Blackwell `mmq_nvfp4_w4a8.cu` does -- LUT-dequantise FP4 to **int8** at tile load and then use integer dot products
+(bit-exact by construction) -- rather than converting to float per sub-step. That keeps whatever integer accumulation the ids tolerate, which is the
+only kind of change that has survived the gate today.
