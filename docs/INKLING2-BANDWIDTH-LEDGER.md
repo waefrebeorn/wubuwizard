@@ -10313,3 +10313,31 @@ state stride shows up even when a single call looks plausible.
 Still missing before a Qwen4 layer runs end to end: the `ssm_in` split into x/z, the depthwise causal conv over the
 (d_conv-1) state + silu, and the `ssm_x`/`ssm_dt` projections that produce dt, B and C. Those are dense matvecs and a
 4-tap conv -- the scan was the part with the numerics worth gating first.
+
+## Mamba-2 layer: the conv is in and gated too (8/8 checks)
+
+`wubu_mamba2_conv1d` is the second stateful step: concatenate the `(d_conv-1)` carried columns with the new tokens, take
+`d_conv` depthwise taps, add bias, silu, then shift the window. Qwen4 has `ssm.conv_kernel = 4`, so three carried columns.
+Depthwise means no mixing across channels, which is why the loop is per channel and the tap weight is `w[k][c]`.
+
+```
+T=32  H=4  HD=8   S=16   value_rel=1.503e-07  carry_rel=0.000e+00  PASS
+T=1   H=2  HD=4   S=8    value_rel=1.337e-08  carry=n/a            PASS
+T=17  H=3  HD=5   S=7    value_rel=1.203e-07  carry_rel=0.000e+00  PASS
+T=64  H=16 HD=256 S=128  value_rel=1.802e-07  carry_rel=0.000e+00  PASS
+conv T=32  DI=8    conv=4   value_rel=6.549e-08  carry_rel=0.000e+00  PASS
+conv T=1   DI=5    conv=4   value_rel=2.592e-08  carry_rel=0.000e+00  PASS
+conv T=17  DI=7    conv=3   value_rel=8.062e-08  carry_rel=0.000e+00  PASS
+conv T=64  DI=4096 conv=4   value_rel=1.323e-07  carry_rel=0.000e+00  PASS
+MAMBA2 GATE PASSED (0/8 checks)
+```
+
+Note the last conv row is Qwen4's real `inner_size 4096`, and the `conv=3` case exercises a `d_conv` other than 4 -- a
+kernel hardcoded to 4 would pass the others and fail that one.
+
+The summary line originally read `(0/4 cases)` because the denominator was still `sizeof(cases)`, counting the scan table
+while the conv checks ran silently alongside. A gate that under-reports its own coverage is a gate that can hide a broken
+half, so the counter now tracks every check: **0/8**.
+
+Remaining for an end-to-end Qwen4 SSM layer: the `ssm_in` projection and (x,z) split, and the `ssm_x`/`ssm_dt` projections
+that produce dt, B and C -- all dense matvecs over quantised weights, i.e. the part this engine already does.

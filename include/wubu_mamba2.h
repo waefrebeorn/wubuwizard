@@ -4,6 +4,13 @@
 /* Mamba-2 selective scan core for hybrid models (Qwen4-35B-A3B: 30 of 40 layers are SSM).
  * See src/wubu_mamba2.c for the parameterisation and the discretisation used. */
 
+/* Depthwise causal conv with (d_conv-1) carried columns, then bias and silu.
+ *   w[d_conv][d_inner], b[d_inner], x/y[T][d_inner], state[d_conv-1][d_inner] (oldest first, in/out) */
+int wubu_mamba2_conv1d(const float *w, const float *b, const float *x,
+                       float *state, float *y, int T, int d_inner, int d_conv);
+int wubu_mamba2_conv1d_ref(const float *w, const float *b, const float *x,
+                           float *state, float *y, int T, int d_inner, int d_conv);
+
 #ifdef __cplusplus
 extern "C" {
 #endif

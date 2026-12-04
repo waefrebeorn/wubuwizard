@@ -146,3 +146,70 @@ int wubu_mamba2_scan_ref(const float *A_log, const float *D, const float *dt_bia
     free(dstate);
     return 1;
 }
+
+/* ---- depthwise causal conv, the other stateful step of a Mamba-2 layer ---------------------------------
+ *
+ * Llama.cpp builds this as: concat the (d_conv-1) cached columns with the new tokens, then ggml_ssm_conv over d_conv
+ * taps, add bias, silu -- and copies the last (d_conv-1) columns back into the conv state. Same here, with the layout
+ * written down so it cannot be guessed wrong:
+ *   w        [d_conv][d_inner]     per-channel taps (depthwise: no mixing across channels)
+ *   b        [d_inner]
+ *   x, y     [T][d_inner]
+ *   state    [d_conv-1][d_inner]   oldest first; updated in place
+ * Qwen4 has ssm.conv_kernel = 4, so three columns of state.
+ */
+int wubu_mamba2_conv1d(const float *w, const float *b, const float *x,
+                       float *state, float *y, int T, int d_inner, int d_conv)
+{
+    if (!w || !b || !x || !state || !y) return 0;
+    if (T <= 0 || d_inner <= 0 || d_conv < 1) return 0;
+    const int ns = d_conv - 1;
+
+    float *win = (float *) malloc((size_t) d_conv * sizeof(float));
+    if (!win) return 0;
+    for (int t = 0; t < T; ++t) {
+        for (int c = 0; c < d_inner; ++c) {
+            for (int k = 0; k < ns; ++k) win[k] = state[(size_t) k * d_inner + c];
+            win[ns] = x[(size_t) t * d_inner + c];
+            float acc = b[c];
+            for (int k = 0; k < d_conv; ++k) acc += w[(size_t) k * d_inner + c] * win[k];
+            y[(size_t) t * d_inner + c] = acc / (1.0f + expf(-acc));   /* silu */
+        }
+        /* shift the window: drop the oldest column, append this token */
+        for (int k = 0; k + 1 < ns; ++k)
+            memcpy(state + (size_t) k * d_inner, state + (size_t) (k + 1) * d_inner, (size_t) d_inner * sizeof(float));
+        if (ns > 0) memcpy(state + (size_t) (ns - 1) * d_inner, x + (size_t) t * d_inner, (size_t) d_inner * sizeof(float));
+    }
+    free(win);
+    return 1;
+}
+
+/* double-precision reference for the conv, same contract. */
+int wubu_mamba2_conv1d_ref(const float *w, const float *b, const float *x,
+                           float *state, float *y, int T, int d_inner, int d_conv)
+{
+    if (!w || !b || !x || !state || !y) return 0;
+    const int ns = d_conv - 1;
+    const size_t n_st = (size_t) ns * d_inner;
+    double *ds = (double *) malloc(n_st * sizeof(double));
+    if (!ds) return 0;
+    for (size_t i = 0; i < n_st; ++i) ds[i] = (double) state[i];
+    for (int t = 0; t < T; ++t) {
+        for (int c = 0; c < d_inner; ++c) {
+            double acc = (double) b[c];
+            for (int k = 0; k < ns; ++k)
+                acc += (double) w[(size_t) k * d_inner + c] * ds[(size_t) k * d_inner + c];
+            acc += (double) w[(size_t) ns * d_inner + c] * (double) x[(size_t) t * d_inner + c];
+            y[(size_t) t * d_inner + c] = (float) (acc / (1.0 + exp(-acc)));
+        }
+        for (int k = 0; k + 1 < ns; ++k)
+            for (int c = 0; c < d_inner; ++c)
+                ds[(size_t) k * d_inner + c] = ds[(size_t) (k + 1) * d_inner + c];
+        if (ns > 0)
+            for (int c = 0; c < d_inner; ++c)
+                ds[(size_t) (ns - 1) * d_inner + c] = (double) x[(size_t) t * d_inner + c];
+    }
+    for (size_t i = 0; i < n_st; ++i) state[i] = (float) ds[i];
+    free(ds);
+    return 1;
+}
