@@ -15021,3 +15021,33 @@ The instrument that answers it is already in the tree now (the `IN2_Q8NT_DBG` pr
 
 Reverted to green again (TOK 8). The print is intentionally NOT kept: it is a diagnostic that fires from the lane on every batched call, and a
 diagnostic left in a hot path is how the last several days of drift started. It goes back in when the buffer question is being answered.
+
+### Not the ragged tail: an exact multiple of the tile crashes too, so this is a heap overrun with a varying victim
+
+```
+nt=312  (13 * 24, NO ragged tail)   1/2 rc=139, one run completed logit 29.0624
+nt=330  (13 * 24 + 18, tail)        2/2 rc=139
+```
+
+So the tail is not the trigger and neither is a specific shape: **any tile wider than 16 faults with a probability that rises with nn**. That
+pattern -- same code, same input size, different victim -- is a heap overrun, not a bad index at one call site. It also explains why the core
+landed in `memcpy`: the memcpy is where the corruption finally breaks something, not necessarily where it was written.
+
+That reopens the earlier "the lane's buffers are fine" reading, and the arithmetic still says they are:
+
+```
+act  capacity MAX_IN*2*VK_MULTI_MAX = 262144 floats   need 24*2304  =  55296
+sx   capacity (MAX_IN/16)*4*8       =  32768 floats   need 24*144   =   3456
+out  capacity MAX_ROWS*4*8          = 10.5M floats    need 24*3072  =  73728
+```
+
+so the overrun is on the ENGINE side, in a buffer sized for something that 16 satisfies and 24 does not -- and `calloc(n_tok * qdim)` at the gate
+site is NOT it.
+
+**The tool for this is valgrind memcheck, not gdb and not a core dump.** A core shows where the corruption was noticed; memcheck shows the write
+that caused it, and it is the one tool not yet tried on this arm. Cost: the fault appears ~18 s in, and memcheck is roughly 10-20x slower, so
+budget a run of a few minutes rather than a few seconds -- and use the 312-token prompt, since it faults on the same code path with a smaller
+working set.
+
+Reverted to green (TOK 8). Standing state: 28.8056 on the CPU path, GPU arm rc=0, 16-tile measured bit-stable, 32-tile measured at 272 GMAC/s
+and still unwired.
