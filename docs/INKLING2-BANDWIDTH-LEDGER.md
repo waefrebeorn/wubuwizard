@@ -11708,3 +11708,42 @@ evidence supports.
 The pragmatic position for the engine: **keep the GEMV path as the prefill implementation**, keep both gated cooperative-
 matrix kernels in the tree as exact references (they prove the int8 tensor path is numerically sound here and give a
 regression target for any future pipelined kernel), and do not route prefill through them.
+
+## Two accumulator chains: NEUTRAL. And the sizing says this projection was never the lever.
+
+`mul_mm_i8_nv2b.comp` keeps the 128x256 output tile and the same accumulator bytes, split as 2 x (128x128) so one A load
+feeds two independent MMA chains. Gate exact 3/3. Timing:
+
+```
+NV2 int8, 1 chain  : med 344.61 ms  (120.5 G int8 MAC/s)
+NV2 int8, 2 chains : med 348.40 ms  (119.2 G int8 MAC/s)
+```
+
+Neutral within noise, so **accumulator dependency latency is refuted as the limit** -- the compiler was already overlapping
+what it could. That closes the last hypothesis this investigation had.
+
+### The arithmetic that should have come first
+
+```
+projection 12288 x 2048 x 1650 = 41.52 G MAC = 83.05 GFLOP
+coopmat nv2 : 344.61 ms total = 0.209 ms/token = 0.312% of a 66.9 ms/token prefill
+gemv path   : 160.0  ms total = 0.097 ms/token = 0.145% of a 66.9 ms/token prefill
+prefill 1650 tokens, total: 110.4 s
+```
+
+**This single projection is 0.3% of prefill.** Making it infinitely fast would save a third of one percent. The cooperative-
+matrix thread was optimising a rounding error -- 344 ms out of 110,400 ms -- and every measurement in it, however careful,
+was pointed at the wrong target.
+
+That is the lesson worth carrying: the investigation was methodologically sound and strategically wrong. Before optimising a
+kernel, price its share of the end-to-end number. A 2x win on 0.3% is invisible; a 10% win on 28% (`fread`, the measured
+per-expert re-read share) is 3 s of every 110.
+
+### Decisions
+
+- `mul_mm_i8.comp` (KHR) and `mul_mm_i8_nv2.comp` stay as gated exact references; they cost nothing at runtime.
+- `mul_mm_i8_nv2b.comp` stays too -- it is exact and it is the measured proof that two chains change nothing.
+- The fp16 control kernel stays, because it is what refuted the emulation hypothesis.
+- **Nothing is wired into the engine.** Prefill keeps the GEMV path.
+- Next target is the measured composition of prefill, not a kernel of my choosing: profile a 330-token prefill and attribute
+  the 66.9 ms/token to `fread`/`_IO_*` (~28% by the earlier decode profile), the quantised dot kernel, and attention.

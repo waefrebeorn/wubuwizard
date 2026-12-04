@@ -1,0 +1,78 @@
+/* mul_mm_i8_nv2b.comp -- same geometry as mul_mm_i8_nv2.comp, but TWO independent accumulation chains.
+ *
+ * WHY. Measured, this kernel family is issue/dependency bound, not bandwidth bound: per-token cost is flat as the output
+ * tile triples (212 vs 211 us at nn=512 and nn=1650), so the 81 MB readback is not the limit, and fp16 was SLOWER than int8
+ * on identical geometry, so emulation is not the limit. What is left is the chain itself: `mC = coopMatMulAdd(mA, mB, mC)`
+ * inside the K loop is a single dependency chain, so every step waits on the previous MMA's accumulator latency.
+ *
+ * NVIDIA's reference implementation hides that latency with software pipelining (fetch tile k+1 while the math loop runs).
+ * GLSL gives a shader no explicit register double-buffering for cooperative matrices, but it DOES let one workgroup hold
+ * several accumulators, which is the other standard way to fill the pipeline: with two independent chains the scheduler can
+ * issue tile B's MMA while tile A's result is still in flight, and the single A load is reused by both.
+ *
+ * So this kernel keeps the 128x256 output tile and the same register budget, split as 2 x (128x128) accumulators instead of
+ * 1 x (128x256): same bytes of accumulator, two chains, half the B loads per MMA, and one A load feeding both.
+ *
+ * Index arithmetic is unchanged from mul_mm_i8_nv2.comp:
+ *   A: index = row*n_in + k        dims (n_rows, n_in) strides (n_in, 1)
+ *   B: index = k*nn    + tok       dims (n_in,   nn)   strides (nn,   1)
+ *   C: index = row + tok*n_rows    dims (n_rows, nn)   strides (1, n_rows)
+ */
+#version 450 core
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_NV_cooperative_matrix2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+layout (local_size_x = 256, local_size_y = 1, local_size_z = 1) in;   /* 8 subgroups */
+
+const int TM = 128;   /* weight rows per workgroup tile */
+const int TN = 128;   /* tokens per ACCUMULATOR; two of them side by side = 256 columns */
+const int TK = 64;
+
+layout (set = 0, binding = 0) readonly buffer Wbuf { int8_t w[]; };
+layout (set = 0, binding = 1) readonly buffer Xbuf { int8_t xt[]; };
+layout (set = 0, binding = 2) writeonly buffer Ybuf { int32_t y[]; };
+
+layout (push_constant) uniform PC { uint n_rows; uint n_in; uint nn; } pc;
+
+void main() {
+    if (pc.n_rows < uint(TM) || pc.nn < uint(2 * TN)) return;
+    const uint row0 = gl_WorkGroupID.x * uint(TM);
+    const uint col0 = gl_WorkGroupID.y * uint(2 * TN);
+    if (row0 >= pc.n_rows || col0 >= pc.nn) return;
+
+    const uint r0 = (row0 + uint(TM) > pc.n_rows) ? (pc.n_rows - uint(TM)) : row0;
+    uint c0 = (col0 + uint(2 * TN) > pc.nn) ? (pc.nn - uint(2 * TN)) : col0;
+    const uint c1 = c0 + uint(TN);
+
+    tensorLayoutNV<2> tA = createTensorLayoutNV(2);
+    tensorLayoutNV<2> tB = createTensorLayoutNV(2);
+    tensorLayoutNV<2> tC = createTensorLayoutNV(2);
+    tA = setTensorLayoutDimensionNV(tA, pc.n_rows, pc.n_in);
+    tA = setTensorLayoutStrideNV(tA, pc.n_in, 1u);
+    tB = setTensorLayoutDimensionNV(tB, pc.n_in, pc.nn);
+    tB = setTensorLayoutStrideNV(tB, pc.nn, 1u);
+    tC = setTensorLayoutDimensionNV(tC, pc.n_rows, pc.nn);
+    tC = setTensorLayoutStrideNV(tC, 1u, pc.n_rows);
+
+    coopmat<int8_t, gl_ScopeWorkgroup, TM, TK, gl_MatrixUseA> mA;
+    coopmat<int8_t, gl_ScopeWorkgroup, TK, TN, gl_MatrixUseB> mB0;
+    coopmat<int8_t, gl_ScopeWorkgroup, TK, TN, gl_MatrixUseB> mB1;
+    coopmat<int32_t, gl_ScopeWorkgroup, TM, TN, gl_MatrixUseAccumulator> mC0 =
+        coopmat<int32_t, gl_ScopeWorkgroup, TM, TN, gl_MatrixUseAccumulator>(0);
+    coopmat<int32_t, gl_ScopeWorkgroup, TM, TN, gl_MatrixUseAccumulator> mC1 =
+        coopmat<int32_t, gl_ScopeWorkgroup, TM, TN, gl_MatrixUseAccumulator>(0);
+
+    for (uint k = 0; k < pc.n_in; k += uint(TK)) {
+        /* One A tile feeds both chains. */
+        coopMatLoadTensorNV(mA, w, 0u, sliceTensorLayoutNV(tA, int(r0), uint(TM), int(k), uint(TK)));
+        coopMatLoadTensorNV(mB0, xt, 0u, sliceTensorLayoutNV(tB, int(k), uint(TK), int(c0), uint(TN)));
+        coopMatLoadTensorNV(mB1, xt, 0u, sliceTensorLayoutNV(tB, int(k), uint(TK), int(c1), uint(TN)));
+        mC0 = coopMatMulAdd(mA, mB0, mC0);
+        mC1 = coopMatMulAdd(mA, mB1, mC1);
+    }
+
+    coopMatStoreTensorNV(mC0, y, 0u, sliceTensorLayoutNV(tC, int(r0), uint(TM), int(c0), uint(TN)));
+    coopMatStoreTensorNV(mC1, y, 0u, sliceTensorLayoutNV(tC, int(r0), uint(TM), int(c1), uint(TN)));
+}
