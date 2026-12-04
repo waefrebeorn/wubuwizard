@@ -14214,3 +14214,28 @@ That is the honest state of the engine: **prefill 22.4-23.9 s / 330 tokens, deco
 recording each dead end so the next session does not re-walk them. The remaining gap to the 3,333 tok/s target is not a tuning problem on this
 hardware -- it is a residency problem (8.41 GB of expert tensors against ~8.0 GB usable) plus a serial-chain problem, and both need structural work
 rather than a better inner loop.
+
+## Qwen4-35B-A3B: absent from this box, available upstream, download started
+
+The second standing commitment is that `qwen4exp` (Qwen4-35B-A3B) runs. Before reporting the model absent it was probed exhaustively, per the rule that
+an absence must be evidenced:
+
+```
+mounts             / 468G (263G free), /dev/shm 47G, no other data mount
+*.gguf >500M       /home/wubu/models/inkling-2-mini/Inkling-2-Mini-UD-IQ2_XXS.gguf      (the only one on the box)
+*.safetensors/.bin none over 500M
+hf cache           9.2G, holds models--tencent--Hunyuan3D-2 only
+* qwen * >100M     nothing
+```
+
+So no Qwen4 weights exist locally in any format. The upstream side is confirmed instead: `Qwen/Qwen4-35B-A3B` is public (apache-2.0, created
+2026-12-03), our converter already registers `Qwen4ExpForCausalLM` / `Qwen4ExpForConditionalGeneration`, and `unsloth/Qwen4-35B-A3B-GGUF` publishes
+UD quants including `UD-IQ2_XXS` -- the same format family the engine already runs for Inkling (IQ2_XXS kernels, 0.1875-0.28 B/weight block layouts).
+
+Chosen target: `UD-IQ2_XXS`, two shards, into `/home/wubu/models/qwen4-35b/`, downloading at ~9.5 MB/s (both shards in parallel, resumable with
+`curl -C -`). That keeps a 35B MoE near 23 GB on a box with 93 GB RAM and 263 GB free, in a format whose kernels already exist.
+
+Still unverified and next: whether the GGUF's `general.architecture` string is accepted by the loader (the metadata reader in this tree exposes no
+`general.architecture` gate at all, which could mean it is permissive or could mean the arch is assumed), and whether the 35B MoE's expert count and
+hidden dims fit the engine's compiled limits (`NE=128`, `TOPK=8`, `d=2304` for Inkling are literals in places). Those two checks come first once the
+shards land, before any attempt at a full forward pass.
