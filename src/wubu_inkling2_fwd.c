@@ -82,6 +82,7 @@ static int in2_f16_dispatch_m(long long ident, const void *w, long long wbytes,
 extern int wubu_vk_q8_matvec(long long, const void *, int, int, const float *, float *) __attribute__((weak));
 extern void wubu_vk_stats(long *, long *, long *, double *, double *) __attribute__((weak));
 extern int wubu_vk_matvec(long long, const void *, int, int, int, const float *, float *) __attribute__((weak));
+extern int wubu_vk_matvec_multi(long long, const void *, int, int, int, const float *, int, float *) __attribute__((weak));
 /* The group/collect/Q2_0 entries had NO declaration here at all, so five call sites were implicit (warnings that C11
  * only tolerates by extension). Declared weak with the header's exact types: same reason as the three above. */
 extern int wubu_vk_iq_group_begin(int64_t, const void *, int, int, int, const int *, int, int, const float *) __attribute__((weak));
@@ -2010,14 +2011,13 @@ static int in2_q6nt_lane_adapt(long long off, const void *src, unsigned long lon
 {
     (void) nbytes;
     if (nn <= 0 || !X || !Y || !src) return 1;
-    int all = 0;
-    for (int i = 0; i < nn; ++i) {
-        if (!wubu_vk_matvec(off, src, 14, n_out, n_in,
-                            X + (size_t) i * (size_t) n_in, Y + (size_t) i * (size_t) n_out)) { all = 1; break; }
-        ++g_q6nt_hit;
+    /* ONE submission for the whole batch. The per-token loop measured 2.1 ms a dispatch (1680 per 44-token prompt) and
+     * landed exactly level with the scalar dot it replaced; the same kernel behind one fence per batch is the point. */
+    if (!wubu_vk_matvec_multi(off, src, 14, n_out, n_in, X, nn, Y)) {
+        ++g_q6nt_miss; if (getenv("IN2_Q6NT_DBG"))
+            fprintf(stderr, "Q6NT miss nn=%d hit=%ld miss=%ld\n", nn, g_q6nt_hit, g_q6nt_miss); return 1;
     }
-    if (all) { ++g_q6nt_miss; if (getenv("IN2_Q6NT_DBG"))
-        fprintf(stderr, "Q6NT miss nn=%d hit=%ld miss=%ld\n", nn, g_q6nt_hit, g_q6nt_miss); return 1; }
+    g_q6nt_hit += nn;
     if (getenv("IN2_Q6NT_DBG") && ((g_q6nt_hit % 240) == 0))
         fprintf(stderr, "Q6NT ok hit=%ld miss=%ld\n", g_q6nt_hit, g_q6nt_miss);
     return 0;

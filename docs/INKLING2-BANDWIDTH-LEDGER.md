@@ -9957,3 +9957,31 @@ shader change that has already broken something.
 
 Next: the host side -- record nn dispatches into ONE command buffer with different windows, one submit, one fence, then
 copy out nn x n_rows. That turns 1680 round trips into 24 x tensors without touching the reduction or the geometry.
+
+## The batched lane entry is built and correct -- and still loses (9.4 vs 6.5 s). The CPU dot wins because of its loop order
+
+Second attempt, now with one submission per batch (`wubu_vk_matvec_multi`: nn dispatches recorded into one command
+buffer, one fence, one copy-out; x8 buffers so every token's activation window fits):
+
+```
+Q6NT ok hit=1680 miss=0                  all handled, no fallback, results identical
+DEF  6.50 / 6.87 s       (scalar CPU dot, in2_dot_q6k_f32)
+NT   9.40 / 9.57 s       (batched card dispatches)
+per-token version earlier: 7.7 s
+```
+
+So the card is *slower than the CPU*, and batching the submissions made it worse than per-token, which means the round
+trip was never the dominant cost at this size. The lane entry is correct and is kept (opt-in), but it is not the answer
+and I am not going to keep polishing a losing path.
+
+**The real answer is in the CPU dot's own shape, and the arithmetic is stark.** `in2_dot_q6k_f32` accounts for 47.61% of
+prefill = ~3.1 s of the 6.5 s prompt. The q projection is 3072 rows x 2304 values, Q6_K, re-read **once per token**:
+3072 x 44 x 1890 B = 255 MB per layer, 6.1 GB over 24 layers, in 3.1 s = **2 GB/s**. That is not a bandwidth wall, it is
+a loop-order mistake: the token loop is OUTSIDE the row loop, so every row is fetched 44 times for 44 different dots.
+
+**Row-outer, token-inner** fetches each row once and dots it against all nn activations: **44x less weight traffic for the
+same arithmetic**, which is precisely what a GEMM is and why reference engines get thousands of tokens/s. It needs no
+card, no new kernel and no new dispatch -- it is a loop interchange in the path that already exists, and the same
+interchange applies to the 1.9x-less-bad Q8_0/K paths behind it.
+
+That is the next change, and its gate is already written: same IDS, prefill tok/s before and after.

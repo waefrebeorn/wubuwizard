@@ -229,6 +229,10 @@ static void write_set(VkDescriptorSet ds, VkBuffer w, VkBuffer ws) {
     vkUpdateDescriptorSets(L.dev, 5, wr, 0, NULL);
 }
 
+#ifndef VK_MULTI_MAX
+#define VK_MULTI_MAX 8   /* tokens per batched submission */
+#endif
+
 long g_vk_inits;
 int wubu_vk_ready(void) {
     if (L.state) return L.state == 1;
@@ -302,7 +306,9 @@ int wubu_vk_ready(void) {
     /* TRANSFER_SRC is not decoration: the gate_up records vkCmdCopyBuffer(L.act -> L.dact) in every visit, and the
      * validation layer rejects that as VUID-vkCmdCopyBuffer-srcBuffer-00118. It has run for months on the NVIDIA driver
      * because the driver does not enforce the usage bit; the spec does, and the layer says so. */
-    if (!buf_make((VkDeviceSize) VK_LANE_MAX_IN * 2, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+    /* x8: a batched dispatch stages every token's activation at once, so the windows are token-strided. Sizing this for
+     * one token is what forces a round trip per token -- the 2.1 ms each that made the wired Q6_K slot a wash. */
+    if (!buf_make((VkDeviceSize) VK_LANE_MAX_IN * 2 * VK_MULTI_MAX, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1,
                   &L.act, &L.actm, (void **) &L.act_map)) return 0;
     if (!buf_make((VkDeviceSize) (VK_LANE_MAX_IN / 16) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
@@ -311,13 +317,13 @@ int wubu_vk_ready(void) {
     /* The affine offset term gets its OWN buffer. It shared L.acts_map with the IQ group path, which stages per-32
      * activation scales there (lane:708/806/834/959), so both kernels were handed the same bytes for the same dispatch
      * and whichever wrote last won -- which is why the card's stream diverged at position 8. */
-    if (!buf_make((VkDeviceSize) (VK_LANE_MAX_IN / 16) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+    if (!buf_make((VkDeviceSize) (VK_LANE_MAX_IN / 16) * 4 * VK_MULTI_MAX, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1,
                   &L.sx, &L.sxm, (void **) &L.sx_map)) return 0;
     /* HOST_CACHED, not COHERENT: reading results straight out of write-combined host-visible memory measured 227 us for
      * 74 KB (0.3 GB/s) and was most of a layer-visit's cost. Cached system memory copies at RAM speed; the fence orders
      * the writes and vkInvalidateMappedMemoryRanges below makes them visible. */
-    if (!buf_make((VkDeviceSize) VK_LANE_MAX_ROWS * 4,
+    if (!buf_make((VkDeviceSize) VK_LANE_MAX_ROWS * 4 * VK_MULTI_MAX,
                   VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 1,
                   &L.out, &L.outm, (void **) &L.out_map)) {
@@ -1077,7 +1083,7 @@ int wubu_vk_q20_group(int64_t id, const void *rows, int n_rows_total, int n_in,
     return 0;
 }
 
-static int wubu_vk_matvec_locked(int64_t tensor_id, const void *rows, int ty, int n_rows, int n_in, const float *x, float *y) {
+static int wubu_vk_matvec_locked(int64_t tensor_id, const void *rows, int ty, int n_rows, int n_in, const float *x, int nn, float *y) {
     if (!wubu_vk_ready()) return 0;
     /* Two independent opt-ins, because the two call sites have opposite economics: the head is ONE 201024-row dispatch
      * where the card wins 3.9x, the layer projections are 203 small dispatches where it loses. A single flag forced
@@ -1109,9 +1115,13 @@ static int wubu_vk_matvec_locked(int64_t tensor_id, const void *rows, int ty, in
      * with x untouched). The int8 rounding that used to happen here -- amax/127, lrintf -- is what made this kernel
      * 11 % faster than the CPU path and wrong: it produced a different token stream at position 8. Same error class as
      * the down projection's activation rounding, fixed the same way: stop rounding, multiply the float. */
-    memcpy(L.act_map, x, (size_t) n_in * sizeof(float));
+    if (nn < 1) return 0;
+    if (nn > VK_MULTI_MAX) return 0;
+    for (int t = 0; t < nn; ++t)
+        memcpy(L.act_map + (size_t) t * (size_t) n_in, x + (size_t) t * (size_t) n_in, (size_t) n_in * sizeof(float));
     /* The affine offset term: sum(x) over each 16-value sub-block, shared by every row of this dispatch. */
-    wubu_k_sumx(x, n_in, L.sx_map);
+    for (int t = 0; t < nn; ++t)
+        wubu_k_sumx(x + (size_t) t * (size_t) n_in, n_in, L.sx_map + (size_t) t * (size_t) (n_in / 16));
 
     struct { uint32_t n_rows, nblk, xbase, ybase; } pc = { (uint32_t) n_rows, (uint32_t) nblk, 0u, 0u };
     const uint32_t groups = (uint32_t) ((n_rows + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG);
@@ -1120,8 +1130,14 @@ static int wubu_vk_matvec_locked(int64_t tensor_id, const void *rows, int ty, in
     vkBeginCommandBuffer(L.cb, &bi);
     vkCmdBindPipeline(L.cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.pipe);
     vkCmdBindDescriptorSets(L.cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.pl, 0, 1, &e->ds, 0, NULL);
-    vkCmdPushConstants(L.cb, L.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 8, &pc);
-    vkCmdDispatch(L.cb, groups, 1, 1);
+    /* One recording, nn dispatches, ONE fence. The push-constant windows move per token, so the kernel costs the same
+     * per token while the round trip is paid once for the batch instead of once per token. */
+    for (int t = 0; t < nn; ++t) {
+        pc.xbase = (uint32_t) ((size_t) t * (size_t) n_in);
+        pc.ybase = (uint32_t) ((size_t) t * (size_t) n_rows);
+        vkCmdPushConstants(L.cb, L.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &pc);
+        vkCmdDispatch(L.cb, groups, 1, 1);
+    }
     vkEndCommandBuffer(L.cb);
 
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
@@ -1133,7 +1149,7 @@ static int wubu_vk_matvec_locked(int64_t tensor_id, const void *rows, int ty, in
     L.dispatch_s += vk_now() - t0;
     L.dispatches++;
 
-    memcpy(y, L.out_map, (size_t) n_rows * sizeof(float));
+    memcpy(y, L.out_map, (size_t) nn * (size_t) n_rows * sizeof(float));
     return 1;
 }
 
@@ -1154,7 +1170,18 @@ static pthread_mutex_t g_vk_lane_mtx = PTHREAD_MUTEX_INITIALIZER;
 
 int wubu_vk_matvec(int64_t tensor_id, const void *rows, int ty, int n_rows, int n_in, const float *x, float *y) {
     pthread_mutex_lock(&g_vk_lane_mtx);
-    const int rc = wubu_vk_matvec_locked(tensor_id, rows, ty, n_rows, n_in, x, y);
+    const int rc = wubu_vk_matvec_locked(tensor_id, rows, ty, n_rows, n_in, x, 1, y);
+    pthread_mutex_unlock(&g_vk_lane_mtx);
+    return rc;
+}
+
+/* Batched entry: nn activations against the SAME weights, one submission. Nonzero = handled (same convention as the
+ * single-token entry); 0 = decline, caller falls back. */
+int wubu_vk_matvec_multi(int64_t tensor_id, const void *rows, int ty, int n_rows, int n_in,
+                         const float *X, int nn, float *Y) {
+    if (nn <= 1) return wubu_vk_matvec(tensor_id, rows, ty, n_rows, n_in, X, Y);
+    pthread_mutex_lock(&g_vk_lane_mtx);
+    const int rc = wubu_vk_matvec_locked(tensor_id, rows, ty, n_rows, n_in, X, nn, Y);
     pthread_mutex_unlock(&g_vk_lane_mtx);
     return rc;
 }
