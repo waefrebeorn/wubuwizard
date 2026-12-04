@@ -535,3 +535,33 @@ attn_output               Wo @ (attn * sigmoid(gate))                cos 0.99987
 Only the indexer layers remain unverified in this block type. Layers 11, 15, ... add `indexer.q_proj`, `k_proj`, `q_norm`, `k_norm` and a
 pooled top-k key selection (`indexer_top_k`, with `indexer_kpool` a per-model compress ratio) -- a retrieval mechanism over the KV cache,
 not a change to the attention arithmetic that is now measured.
+
+## QSA indexer: verified, and it exposes a causal rule nobody wrote down
+
+The indexer is retrieval, not attention: it scores blocks of `compress_ratio` cache cells so only `top_k` survive. Layer 11 carries one
+(`compress_ratios[11] = 4`, `indexer.head_count 4`, `key_length 128`, `top_k 2048`). Every part is ordinary arithmetic once the order is
+known, and the order has one unusual step: **pooling happens before norm and rope**, so a pooled key is the mean of the raw keys, then
+normed and rotated at the block's FIRST member position. Norm-then-mean gives a different vector and raises no error.
+
+```
+layer 11: q_proj 512 out, k_proj 128 out, norms 128/128, 8 tokens, kpool 4
+indexer_k (pooled)  our_rms= 1.055097 ref_rms= 1.055103 max|d|= 0.001978 cos= 1.000000
+indexer_score       our_rms=10.256366 ref_rms=10.257286 max|d|= 0.004021 cos= 1.000000
+```
+
+The score is the lightning indexer with every head weight set to `1/sqrt(idx_dim)` and a rectified sum:
+`score[p][t] = sum_h (1/sqrt(128)) * relu(q[t,h] . k_pool[p])`.
+
+**The rule the dump revealed**: a pool is only visible once it is *complete*. With `kpool = 4`, tokens 0, 1 and 2 see no pools at all and
+token 3 is the first that can see pool 0 -- pool `p` covers cells `p*kpool .. (p+1)*kpool-1` and becomes visible at token
+`(p+1)*kpool - 1`. Nothing in the metadata or the struct names says this; it is visible only by printing which entries the reference
+leaves unmasked.
+
+**A trap worth recording**: the masked entries are not `-inf` but a huge negative finite value, so `isfinite()` passes them through. My first
+comparison reported `ref_rms = inf` and `cos = nan` purely because those values were squared into the sum -- the honest-looking way to
+write the check was the wrong one. The fix is to treat `ref < -1e30` as masked, which then also makes the visible-pool pattern printable.
+
+With this, every block type in the model has verified arithmetic: linear attention (delta rule, conv, gated norm), full attention
+(projections, norms, IMRoPE, GQA, softmax, gate, output), the MoE FFN, PLE, and now the indexer. What remains is not arithmetic but
+assembly: the output head (`output_hc_norm`/`down`/`up`, `output.weight`), the MTP/`nextn` tensors on `blk.40`, and a loader that binds
+all 40 layers.
