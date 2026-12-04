@@ -427,3 +427,34 @@ token only (`llama_batch_get_one(&t0, 1)`) and its context had `n_batch = 1`, so
 State of Qwen4 subsystem verification: layer 0 whole block `cos 0.999272`; delta core exact on the reference's inputs; shared-expert gate
 identical; PLE exact on the gather and the conv at every position tested. What remains for a whole model is the 7 full-attention layers
 (mRoPE plus the indexer/QSA path), the output head, and the loader that binds 40 layers instead of one.
+
+## Full attention: three layouts settled by measurement, not by reading the source
+
+Layer 3 is the first layer of type full attention and carries no indexer -- only layers 11, 15, ... do (`blk.%d.indexer.*` appears on
+8%4==3 layers above 8), so it is plain gated attention with 16 query heads and 2 KV heads at `key_length = 256`.
+
+At position 0 of a single-token sequence RoPE is the identity (`theta * 0`) and softmax over one key is 1, so the attention output **is**
+v. That makes the projections, the q/gate split and the head mapping directly checkable before any of the harder machinery exists.
+
+```
+Wv @ x                       our_rms= 0.352329 ref_rms= 0.352540 max|d|= 0.006796 cos= 0.999988
+split A  [all q | all gate]  rms_norm(Wq@x)[0:4096]      cos= 0.115896      <- wrong
+split B  per head [q|gate]   rms_norm(q per head)        cos= 0.999966
+split B                      sigmoid(gate per head)      cos= 1.000000
+rms_norm(Wk@x)               cos= 0.999987
+v repeated  h % 2            cos= 0.526311                                    <- wrong
+v repeated  h / 8            cos= 0.999988
+v(h/8) * sigmoid(gate)       our_rms= 0.158327 ref_rms= 0.352528              <- not pregate
+```
+
+1. **The q projection is per-head interleaved**, `[q(256) | gate(256)]` per head, not `[all q | all gate]`. Split A is not merely
+   noisier, it is uncorrelated (0.116); split B reproduces both the normed q and the gate, and the gate to 1.000000.
+2. **The GQA broadcast is blocked**: query head `h` reads KV head `h / (n_head/n_kv)` = `h / 8`. The interleaved form `h % 2` is
+   uncorrelated (0.526), which is the same class of mistake as the delta rule's `h / ratio` vs `h % n_k_head` -- and this time the
+   measurement caught it before it reached the engine rather than after.
+3. **The gate is applied after attention**, not before: `attn_pregate` has the same rms as `Vcur` (0.352528 vs 0.352540), while
+   `pregate * sigmoid(gate)` has rms 0.158. So `pregate` is the raw attention output and the sigmoid scales it on the way into the
+   output projection.
+
+Not yet done for attention: RoPE. At position 0 it is the identity, so none of the above tests it -- the mRoPE sections
+`[11, 11, 10, 0]` with `freq_base 1e7` need a position >= 1 to be exercised, exactly as the dilated conv needed position >= 3.
