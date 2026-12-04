@@ -12169,3 +12169,48 @@ per buffer, not the 3.5 MB stated earlier.
 
 What survives from that note: the union path was measured **slower** than the CPU at its maximum width (3.9-4.0 s vs 3.7 s for an
 8-token prefill), so reverting the cap raise was right for the measured reason, not for the retracted one.
+
+## RETRACTION: prefill is NOT bandwidth-bound. The grouped benchmark refutes it, and the arithmetic that said otherwise was circular
+
+Direct A/B on layer 0's real gate_up slab and this prompt's real routing (2640 pairs, `IN2_GROUP_BENCH`): every pair through the
+per-token entry versus each touched expert once against its whole token group.
+
+```
+pairs=2640  slab reads 2640 -> 117
+per_token = 0.358 s   grouped = 0.231 s   speedup = 1.55x
+throughput 34.7 -> 53.7 G MAC/s
+```
+
+**1.55x where 22.6x was predicted.** If weight reads were the limit, cutting slab reads 22.6-fold would have cut the time
+22.6-fold. It cut it 1.55-fold, so the reads are not the limit: the slab is ~1 MB, it stays in L2/L3 across the per-token calls,
+and what the time is actually spent on is the arithmetic -- 2640 x 2304 x 2048 = 12.4 G MAC, which at 34.7 G MAC/s is the
+measured 0.358 s.
+
+### What this does to the "2.6-3.7 GB per token" claim: it was never measured
+
+That figure came from multiplying the 8-thread wall time by an ASSUMED bandwidth (50/60/70 GB/s). Assuming a bandwidth to derive
+a byte count and then concluding the phase is bandwidth-bound is circular -- I chose the rate that made the number match
+59.8 ms/token, which is exactly the reasoning this ledger exists to prevent. There is no DRAM-traffic measurement behind it, and
+the `perf stat` counters that could have supplied one (LLC-load-misses 54.7 M, ~3.5 GB over the whole 24.8 s run) pointed the
+other way all along: 3.5 GB in 24.8 s is 141 MB/s, nowhere near any bandwidth ceiling.
+
+The thread-scaling curve that started this (9.09x at 8 threads, 8.79x at 16) has a duller explanation: **8 is the number of
+performance cores on this machine.** 16 threads adds the 8 efficiency cores, which are slower per thread, so there is no gain.
+Saturation at the P-core count is a compute signature, not a memory one.
+
+### The corrected picture
+
+Prefill is **compute-bound in the quantised dot kernels at ~35-54 G MAC/s**, and that rate matches the whole-model effective
+figure measured earlier (45.2 G MAC/s, `b22da897`). Three independent numbers agree:
+the grouped benchmark's 34.7-53.7 G MAC/s, the whole-model 45.2 G MAC/s, and the AVX-VNNI probe's 10-11 G MAC/s per kernel
+slot. A CPU at ~45 G MAC/s and ~3.4 G MAC/token cannot exceed ~13 tok/s, which is exactly what this engine delivers. The CPU
+side is at its practical ceiling; the unpack is what keeps it at ~12% of AVX2 peak.
+
+The reference's ~1000 tok/s implies ~3400 G MAC/s, which no AVX2 CPU can reach (peak ~380 G MAC/s). It is tensor cores on the
+GPU. Ours measured 120.5 G MAC/s in the cooperative-matrix kernel (`f13ff54b`) -- 2.7x the CPU, but still ~0.25% of this
+card's INT8 capability, because that kernel is bound by MMA issue latency (15.2 us per `coopMatMulAdd`, `32d45589`), not by
+its arithmetic.
+
+So the lever is not batching, and it is not bandwidth. It is **a GPU GEMM that is not issue-latency bound**, used for the
+expert matvecs. The grouped MoE path remains worth having -- 1.55x on the gate_up phase is real -- but it is a 1.5x step on a
+path to a 70x target, and it must not be sold as the fix.

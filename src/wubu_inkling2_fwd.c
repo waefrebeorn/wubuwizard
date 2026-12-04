@@ -6496,6 +6496,51 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
             for (int tt = 0; tt < n_tok; ++tt)
                 up_got[tt] = in2_router(x + (size_t) tt * d, Wr, cb, NE, d, TOPK, cfg->expert_weights_scale,
                                         up_idx + (size_t) tt * 256, up_w + (size_t) tt * 256);
+            /* GROUP BENCH: the premise of the whole grouped-MoE idea, measured before it is wired. For layer 0 on the real
+             * weights and the REAL routing of this prompt: (A) every (token, expert) pair through the per-token entry, as
+             * the engine does today; (B) each touched expert ONCE against its whole token group through
+             * in2_matvec_quant_rows. Same arithmetic, same pairs, different number of weight-slab reads. If (B) is not
+             * faster here, the graft is not worth writing. */
+            if (getenv("IN2_GROUP_BENCH") && il == 0 && n_tok >= 2 && !getenv("IN2_GROUP_BENCH_DONE")) {
+                const int no = 2 * DFF;
+                const int npk = n_tok * TOPK;
+                static int pk[32768], cn[1024], of[1025], orr[32768], pr[32768];
+                float *Yb = (float *) malloc(sizeof(float) * (size_t) npk * (size_t) no);
+                float *Yg = (float *) malloc(sizeof(float) * (size_t) npk * (size_t) no);
+                float *Xg = (float *) malloc(sizeof(float) * (size_t) n_tok * (size_t) d);
+                if (Yb && Yg && Xg && npk <= 32768 && NE <= 1024) {
+                    for (int tt = 0; tt < n_tok; ++tt)
+                        for (int k = 0; k < TOPK; ++k) pk[tt * TOPK + k] = up_idx[(size_t) tt * 256 + k];
+                    const int placed = wubu_moe_group_pairs(n_tok, TOPK, pk, NE, cn, of, orr, pr);
+                    /* A: per-token, exactly what the engine does */
+                    const double tA0 = in2_now();
+                    for (int i = 0; i < placed; ++i) {
+                        const int tt = pr[i], e = pk[orr[i]];
+                        if (in2_matvec_quant(ctx, &L->gate_up, (int64_t) e * no * d, x + (size_t) tt * d, no, d,
+                                             Yb + (size_t) i * no) != WUBU_INKLING2_OK) { placed; }
+                    }
+                    const double tA = in2_now() - tA0;
+                    /* B: grouped -- one slab read per expert, whole token group at once */
+                    const double tB0 = in2_now();
+                    for (int e = 0; e < NE; ++e) {
+                        const int n = cn[e];
+                        if (!n) continue;
+                        for (int j = 0; j < n; ++j) {
+                            const int tt = pr[of[e] + j];
+                            memcpy(Xg + (size_t) j * d, x + (size_t) tt * d, sizeof(float) * (size_t) d);
+                        }
+                        if (in2_matvec_quant_rows(ctx, &L->gate_up, (int64_t) e * no * d, Xg, n, no, d, Yg + (size_t) of[e] * no, no) != WUBU_INKLING2_OK)
+                            fprintf(stderr, "GROUP BENCH: rows call failed e=%d n=%d\n", e, n);
+                    }
+                    const double tB = in2_now() - tB0;
+                    int touched = 0; for (int e = 0; e < NE; ++e) if (cn[e]) ++touched;
+                    fprintf(stderr, "GROUP BENCH pairs=%d touched=%d slab_reads=%d->%d per_token=%.3fs grouped=%.3fs speedup=%.2fx gmac_s=%.1f->%.1f\n",
+                            placed, touched, placed, touched, tA, tB, tA > 0 ? (double) placed * (double) no * (double) d / tA / 1e9 : 0.0,
+                            tB > 0 ? (double) placed * (double) no * (double) d / tB / 1e9 : 0.0);
+                    setenv("IN2_GROUP_BENCH_DONE", "1", 1);
+                }
+                free(Yb); free(Yg); free(Xg);
+            }
             /* Gate for in2_matvec_quant_rows on real weights: the batched call must be bit-identical to the per-token
              * calls it replaces, because the only thing that changes is loop order (rows outside, tokens inside) and
              * each (o,t) product is the same dot with the same operand order. */
