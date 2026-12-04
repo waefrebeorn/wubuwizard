@@ -12751,3 +12751,35 @@ the code comment says. Decode is untouched: the union block requires `n_tok > 1`
 
 Standing rule for the next change of this kind: an opt-in path that measures better in a matched, interleaved A/B becomes the
 default, and the old path becomes the flag rather than the other way round.
+
+## Refuted: the fill's malloc churn is 0.19 s, not the missing 16 s
+
+`tools/malloc_churn_probe.c` (new, in the tree) replays the fill's allocation pattern -- 2,808 iterations, two multi-MB
+buffers each, every page touched, group sizes weighted like the real routing (most ~22 tokens, largest 191) -- and compares
+malloc/free-per-iteration against buffers allocated once and reused:
+
+```
+iters=2808 touched=2.10 GB
+A malloc/free per iter : 0.186 s      (0.190 / 0.192 / 0.195 on three more rounds)
+B reused buffers      : 0.001 s
+difference            : 0.185 s
+```
+
+**0.19 s, stable to 5%.** So the per-expert staging allocations, which were the most obvious candidate for a cost that hides from a
+timer wrapped around the matvec call, are three orders of magnitude too small to explain the 16 s. Hypothesis dead, and cheaply --
+this is what a probe costs, against four graft attempts that guessed.
+
+That leaves exactly one suspect standing, and it is the one the timers already excluded from the fill: **the consumer**. The fill's
+own four parts total 0.257 s/layer (group 0.000, gather 0.006, matvec 0.245, scatter 0.006) and the phase rose 16 s, so the cost
+appears after `up_ok = 1`, in the per-token loop that reads `up_G`. The union drives that same consumer at 12.2 s, so the difference
+must be in *what the consumer sees* rather than in the consumer itself -- `up_stride`, `up_got`, or a stale `up_G` size between
+layers.
+
+The probe that settles it is two lines and belongs at the top of the next attempt: timestamp the consumer's `up_ok` branch per
+layer and print `up_stride`, `up_got[0]`, and `up_Gn` alongside it, for union and for a CPU fill on the same prompt. If the
+consumer time is the same but the phase still moves, the cost is not in the MoE at all and the phase counters are being attributed
+wrongly -- which would itself be worth knowing before another graft.
+
+Ledger of this thread, in order, all measured: CPU grouping 1.55x in a bench harness -> 0.73x when the batch is offered to the lane
+-> 2.2x slower in place of the union -> 2.3x slower in place of the baseline -> fill optimised to 0.257 s/layer while the phase rose
+to 26.5 s. The one thing that has actually improved prefill is the union promoted to default (23.6 vs 24.0 s, 3/3 rounds).
