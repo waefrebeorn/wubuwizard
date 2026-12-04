@@ -817,3 +817,59 @@ runs faster when drafted tokens are accepted; and prompt speed sets TTFT (about 
 
 **Consequence for this model's roadmap:** MTP first, then PLE raw-row streaming. Both are output-path work and neither disturbs the verified
 layer parity (`argmax 381`, `cos 0.997139`).
+
+## MTP head: the reference graph, and what our GGUF actually contains
+
+Reference: llama.cpp PR #25589 ("model: MTP support for Qwen3-Next"), `src/models/qwen3next.cpp`, class `graph_mtp`. Qwen4's
+`qwen4exp.nextn_predict_layers = 1` is the same shape (one MTP block), so this is a direct spec rather than an inference.
+
+### The graph, op by op (transcribed from the reference, not paraphrased)
+
+```
+h_embd   = post-norm hidden of the trunk          (output_norm already applied; the reference calls it t_h_nextn)
+tok_embd = embedding of the LAST token            (nextn.embed_tokens if present, else the trunk table)
+h_norm   = RMSNorm(h_embd, nextn.hnorm)
+e_norm   = RMSNorm(tok_embd, nextn.enorm)
+concat   = [e_norm ; h_norm]                      -- e FIRST, then h, along dim 0
+cur      = eh_proj @ concat                       (2*n_embd -> n_embd)
+inpSA    = cur
+cur      = RMSNorm(cur, attn_norm)
+Qfull    = q_proj @ cur                           (2 * n_embd_head per head: Q and GATE interleaved by halves)
+Q        = first half of Qfull,  gate = second half
+Q        = RMSNorm(Q, attn_q_norm);  K = RMSNorm(K, attn_k_norm);  rope(Q, K)
+cur      = attn(Q, K, V) * sigmoid(gate)           -- GATED attention
+cur      = wo @ cur
+cur      = cur + inpSA
+res      = cur
+cur      = RMSNorm(cur, attn_post_norm)
+cur      = MoE(cur) + sigmoid_shared_gate(shared_expert(cur))    (same MoE as the trunk)
+cur      = cur + res
+cur      = RMSNorm(cur, nextn.shared_head_norm or output_norm)
+logits   = (nextn.shared_head_head or output) @ cur
+```
+
+Two details that are easy to get wrong and are load-bearing: **the concat order is `[embedding ; hidden]`, not `[hidden ; embedding]`**, and the
+**Q projection is 2x wide with the gate in the second half** -- the same gated-attention shape the trunk uses, which we already implement.
+
+### What our GGUF has (dumped from both shards, exact names)
+
+```
+blk.40.nextn.eh_proj.weight       (2*embd -> embd)
+blk.40.nextn.enorm.weight
+blk.40.nextn.hnorm.weight
+blk.40.nextn.hc_head_norm.weight  blk.40.nextn.hc_head_down.weight   >  replaces shared_head_norm: Qwen4's output path is a hyper-connection mix,
+blk.40.nextn.hc_head_up.weight    /   the same shape as the trunk's output_hc_norm/down/up
+```
+
+So the mapping is: `shared_head_norm` -> `nextn.hc_head_norm` + `hc_head_down`/`hc_head_up` (the mixer), `shared_head_head` -> the trunk's
+`output.weight`, and `nextn.embed_tokens` -> the trunk's `token_embd`. **All six tensors are present**; nothing is missing from the file, so MTP
+is an implementation task and not a download.
+
+### Sequencing, and why it does not disturb the parity gates
+
+The trunk already predicts `argmax 381` / `cos 0.997139` on token 1000, and the MTP head is only ever *read* after the trunk's final hidden
+state exists -- so it can be developed against a frozen trunk. The gates for it are:
+1. draft head logits must be finite and its argmax must equal the trunk's argmax when fed the trunk's own hidden state and the token the trunk
+   just consumed (a self-consistency check, since no external reference exists for the draft path);
+2. acceptance rate measured, not assumed -- the AMD report is explicit that a bad config zeroes acceptance (60-79% is what a *good* gfx11 config
+   gets), and acceptance below ~50% makes spec-3 slower than plain decode.
