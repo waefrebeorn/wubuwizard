@@ -12552,3 +12552,37 @@ gain: roughly `24.5 s -> ~20 s` of prefill, i.e. 14.2 -> ~17 tok/s, before any l
 The graft is the four phases already written down (`docs/INKLING2-BANDWIDTH-LEDGER.md`, "Grouped MoE GEMM: the graft plan"), and
 every piece it needs is now gated: bucketing 200/200, multi-token entry exact at `nt = 8`, grouping stable, and the ordering rule
 for the scatter documented.
+
+## Grouped MoE fill: first graft attempt SEGFAULTED (exit 139), reverted, and here is what it means
+
+Tried to fill the existing `up_G` buffer (already sized `n_tok * got * 2*DFF` and already consumed by the per-token copy at the
+union path) from a grouped CPU pass instead of the lane: bucket `ents[]` with `wubu_moe_group_pairs`, gather each expert's token
+slice into `gX`, call `in2_matvec_quant_rows` once per touched expert, scatter `gY` back into `up_G[tt][k]` multiplied by
+`up_w[tt][k]`.
+
+Result: **SIGSEGV** (`exit=139`), after the KV allocation line and before any token, on an 8-token prompt with
+`IN2_UNION=1 IN2_GROUPED=1`. Default behaviour was untouched (the path is behind its own flag), but a crashing opt-in path is not
+something to leave in the tree, so it was reverted rather than parked.
+
+What is already ruled out, from the gates that pass:
+
+- `in2_matvec_quant_rows` itself is exact and does not crash for ty=19, `n_out=2304`, `n_in=2304`, `nt=8` at **expert offset 0**
+  (`ROWS GATE max_abs=0.000e+00`).
+- `wubu_moe_group_pairs` is exact against brute force over 200 random routings (`make moe_group_gate`).
+
+So the defect is in the glue, and the two differences from the passing gates are both in that glue:
+
+1. **A non-zero expert offset.** The gate exercises `elem_off = 0`; the graft passes `e * 2*DFF * d` for `e` up to 127. That
+   offset goes through `gguf_raw_size(ty, elem_off)` inside `in2_matvec_quant_rows`, and nothing has ever validated that
+   conversion for a large `elem_off` in the new entry -- the per-token path computes it in `in2_matvec_quant_impl` with its own
+   guards.
+2. **Group sizes above 8.** `VK_MULTI_MAX` bounds only the lane; the graft calls `in2_matvec_quant_rows` with `n = cnt[e]` up to
+   the measured `max_group = 191`, and `in2_gemv_rows(nt, ...)` has only ever been driven with `nt` values from the dense path.
+
+The next attempt should, in this order: (a) call `in2_matvec_quant_rows` with a single non-zero expert offset and `nt = 1` and
+compare against `in2_matvec_quant` -- if that differs or crashes, the offset conversion is the bug; (b) then `nt = 2..8` at the
+same offset; (c) only then the full grouped scatter. Each of those is a two-line probe against the existing gate, and the first
+one is the one I should have run before writing the scatter at all.
+
+The prize is still real and still measured independently: `per_token 0.360 s vs grouped 0.238 s = 1.55x` (GROUP BENCH), on the
+100%-CPU IQ1_S expert work that is 57% of prefill.
