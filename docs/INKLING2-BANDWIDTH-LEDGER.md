@@ -13582,3 +13582,40 @@ cutting touched weight-elements 336.3 G -> 12.3 G moved the clock.
 
 The rule this re-teaches, now with a concrete instance: **before acting on a PARTS share, price the part by removing it and reading the
 clock.** A share of thread-time is a statement about where CPU seconds were spent, never about what the run waited for.
+
+## perf names the real cost, and a naive getenv memo makes it 50% WORSE (reverted)
+
+`perf record -F 199 -g` on a 150-token prefill (userspace symbols resolved, no root needed) finally gives an attribution that is not a
+counter artifact:
+
+```
+22.83%  dot_row_q2_0                 (the down projection)
+18.62%  dot_row_nvfp4_fast
+12.16%  wubu_iq_rows                 (IQ1_S gate_up)
+ 7.51%  in2_dot_q6k_f32
+ 3.52%  in2_dot_q4k_f32
+ 2.41%  __memmove_avx_unaligned_erms
+ 2.10%  getenv                       <- called from inside the kernels
+```
+
+So expert arithmetic is real and spread across four quant kernels, and it is **not** dominated by any one path -- which is why removing the
+down dot (`IN2_SKIP_DN`) changed nothing measurable at 330 tokens: down is 22.8% at 150 tokens, and a fifth of a fifth of the run is inside
+the noise of this box's clock.
+
+The 2.10% `getenv` looked like free money: 371 call sites in `wubu_inkling2_fwd.c`, several inside per-row loops, and glibc's getenv()
+walks `__environ` doing a strcmp per entry. I replaced every call with a memo keyed by **pointing identity of the literal** (O(1) after the
+first call) and measured:
+
+```
+before:  22.4 s / 22.4 s / 23.3 s     (330 tokens)
+after:   34.2 s / 34.2 s / 34.5 s     -> 50% WORSE, and the token path changed
+```
+
+Reverted. The memo was unsound, not merely slow: pointer identity is only a valid key if every argument is a distinct string literal, and
+the profile proved behaviour changed (the hot set moved from `dot_row_q2_0`/`nvfp4_fast` to `dot_row_iq2_xs`/`iq2_xxs`/`iq1s`), i.e. some
+lookups returned the wrong cached value and switched on expensive paths. A correct version would key on content with a hash table -- still
+only chasing 2%, and this ledger has spent enough on 2% while the top kernel is 22.8%.
+
+**Next step is now unambiguous and is arithmetic, not archaeology:** `dot_row_q2_0` and `dot_row_nvfp4_fast` are 41% of the run between
+them and both are plain quant dots. That is where SIMD width, prefetch and block-decode work pays, and it is measurable directly against
+the CPU oracle's 45-52 G MAC/s rather than by inference.
