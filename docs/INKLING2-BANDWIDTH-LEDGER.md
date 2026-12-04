@@ -14714,3 +14714,47 @@ which is consistent with VNNI having measured 0.66x and grouping 1.46x: the CPU 
 
 That closes the CPU-side kernel question for prefill. The remaining lever is the card, and the thing that has never been measured directly there
 is the per-dispatch cost -- every earlier estimate of it (~4 ms per fence) was inferred from wall minus kernel time, never fitted.
+
+### FITTED, not inferred: the lane costs 23.4 us per dispatch, and its kernel reaches only ~129 GMAC/s
+
+Every earlier claim about the lane's fixed overhead was inferred from wall-minus-kernel. `tools/vk_dispatch_probe.c` measures it: one fixed
+Q8_0 matvec on a resident slab, called N times, best-of-3, least-squares fit of `t = a + b*N`.
+
+```
+N      total_s     per_call_us   G_mac_s
+1      0.000024    23.7           5.5
+8      0.000182    22.8           5.8
+64     0.001409    22.0           6.0
+256    0.005671    22.2           5.9
+1024   0.023948    23.4           5.6
+
+FIT  t = a + b*N    a = -90.4 us (noise; no real fixed cost)   b = 23.4 us per dispatch
+fitted cost of a prefill's 4620 dispatches: 0.11 s
+```
+
+**The "~4 ms per fence" that shaped several earlier designs is wrong by ~170x.** Dispatch overhead is 23.4 us and a whole prefill's worth of
+dispatches is 0.11 s. The lane is not dispatch-bound, and any plan built on that premise was built on an artefact of subtracting a counter that
+excludes the waits.
+
+What the same probe then shows is the real limit -- throughput against work per dispatch (rows x 2048, 16 calls, best of 3):
+
+```
+rows   per_call_us   G_mac_s
+64     22.2           5.9
+256    23.0          22.8
+1024   26.3          79.8
+4096   64.8         129.4
+```
+
+Throughput rises with the work behind each dispatch and peaks at **129 GMAC/s** for an 8.4 MMAC dispatch. Against the CPU's 39-58 GMAC/s
+*per core*, the card is worth about one to two cores at best -- on a part that should be delivering thousands of GMAC/s in fp32 and far more in
+int8. **The shader is running at a few percent of the device, and that, not dispatch overhead, is what stands between "VULKAN ONLY" and a win.**
+
+So the ordering for the next pass is: (1) the Q8_0 kernel's achieved bandwidth -- if it is reading far below its ~8.4 MB per dispatch of
+weights, the loop is the problem; (2) the same int8 cooperative-matrix path the lane already reports as ENABLED for other slots, applied to
+Q8_0, since Q8_0 is *already* int8 and is the exactest client a dp4a/cmat kernel could have; (3) only then worry about queue depth, because
+23 us of dispatch is not the wall.
+
+The probe builds with:
+`gcc -O2 -march=native -fopenmp -Iinclude -Illama -o vkd tools/vk_dispatch_probe.c src/wubu_vk_lane.c src/wubu_k_repack.c src/dequant_iq2_xxs.c src/gguf_reader.c src/wubu_iq2_panel.c src/wubu_q8_dot.c src/wubu_dequant_fp4.c src/wubu_affinity.c src/wubu_act_quant.c src/quantized_dot_generic.c src/wubu_dims.c src/wubu_wall.c src/wubu_iq_c11.c src/wubu_dims_gpu_stub.c -lvulkan -lm -lpthread`
+and needs `IN2_VK=1` (the same gate that makes the engine send Q8_0 to the card); it exits 77 when the lane declines.
