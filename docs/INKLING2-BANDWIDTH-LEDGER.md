@@ -12327,3 +12327,27 @@ this hardware class, and both are 20-45x what the engine does today.
 Note on f16: `mul_mm_f16_nv2.spv` did not complete inside a 600 s wall for three bench configurations and was not measured here;
 the earlier f16 numbers (591 ms / 1118 ms) are wall-clock with the same 300 ms of harness, so they are not comparable to this
 table either.
+
+## The 300 ms was the 81 MB host readback. Panel cache + opt-out readback added.
+
+`wubu_vk_gemm_i8()` had no reuse of anything: every call copied the **25 MB weight panel** into host-visible memory,
+transposed the activations on the host for the k-major contract, copied those, dispatched, then copied **81 MB of int32
+accumulator** back to the caller. Three fixes, all of them real engine improvements rather than bench tricks:
+
+```
+NV2 i8, readback on  : med 340.40 ms  best 332.00 ms   122.0 G MAC/s
+NV2 i8, readback off : med  35.94 ms  best  31.71 ms  1155.3 G MAC/s
+```
+
+- **Panel cache**: the panel is identical bytes for every token of a prompt; the copy is skipped when (pointer, size) is
+  unchanged. `GEMM_NO_PANEL_CACHE=1` restores copy-per-call for anything that mutates the panel in place.
+- **`GEMM_NO_READBACK=1`**: skips the output copy, which is what isolation of the dispatch needs.
+- The readback itself is the finding: **81 MB in 304 ms is 0.27 GB/s**, which is host-visible memory being read naively. Any
+  design that brings a full int32 accumulator panel back to the host per token cannot be fast, however good the kernel is.
+
+So the honest kernel figure is **1.15 T MAC/s** (25.6x the CPU's 45 G MAC/s), and the number that was quoted as "GEMM time" for
+three sessions was a host-memory copy. The lesson generalises: this lane must keep accumulators device-side and bring back only
+the rows a token actually needs.
+
+Also confirms the null-kernel result exactly: null 300.97 ms vs readback 304.5 ms -- the "GEMM" benchmark was measuring the
+readback, and the null kernel was measuring the same readback with an empty dispatch.

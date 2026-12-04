@@ -184,7 +184,15 @@ int wubu_vk_gemm_i8(const int8_t *wq, const int8_t *xq, int n_rows, int n_in, in
     if (!mk_buf(wsz, &G.wb, &G.wm, &G.wmap, &G.wcap)) return 0;
     if (!mk_buf(xsz, &G.xb, &G.xm, &G.xmap, &G.xcap)) return 0;
     if (!mk_buf(ysz, &G.yb, &G.ym, &G.ymap, &G.ycap)) return 0;
-    memcpy(G.wmap, wq, (size_t) wsz);
+    /* Panel cache: the weight panel is the same bytes for every token of a prompt, and copying 25 MB of it into host-visible
+     * memory once per call was 25 MB of the 110 MB per-call traffic that the bench was measuring as "GEMM time". Cached on
+     * (pointer, size) -- the caller passes the same slab across tokens; GEMM_NO_PANEL_CACHE=1 restores the copy-per-call
+     * behaviour for any test that mutates the panel in place. */
+    static const int8_t *last_w = NULL; static VkDeviceSize last_wsz = 0;
+    if (getenv("GEMM_NO_PANEL_CACHE") || wq != last_w || wsz != last_wsz) {
+        memcpy(G.wmap, wq, (size_t) wsz);
+        last_w = wq; last_wsz = wsz;
+    }
     /* The activation layout is part of the kernel contract, not an optimisation detail: mul_mm_i8.comp indexes x[t][k]
      * (column-major cooperative load), mul_mm_i8_nv2.comp indexes xt[k][t] (row-major tensor load). Sending the wrong one
      * produces plausible dot products of the wrong pairing, which is exactly how the NV2 gate first failed. */
@@ -224,7 +232,7 @@ int wubu_vk_gemm_i8(const int8_t *wq, const int8_t *xq, int n_rows, int n_in, in
     if (vkQueueSubmit(G.q, 1, &si, G.fence) != VK_SUCCESS) return 0;
     if (vkWaitForFences(G.dev, 1, &G.fence, VK_TRUE, 30000000000ull) != VK_SUCCESS) return 0;
     vkResetFences(G.dev, 1, &G.fence);
-    memcpy(out, G.ymap, (size_t) ysz);
+    if (!getenv("GEMM_NO_READBACK") && out) memcpy(out, G.ymap, (size_t) ysz);
     return 1;
 }
 
