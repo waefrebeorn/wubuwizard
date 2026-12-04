@@ -13950,3 +13950,27 @@ is missing is that the prefill path does not call the entry that uses them. The 
 `wubu_vk_matvec` calls by type at 330 tokens (one counter and one print, the same `IN2_KDBG` shape the lane already has at `:1227`), then trace
 why the `in2_gemv_rows` site at `:4231` is preferred over the `in2_matvec_nt` route for the same tensor. Getting that dispatch right moves 86% of
 the prefill onto hardware that has already been measured to run it faster, without writing a line of GLSL.
+
+## Q6_K reaches the lane for exactly three tensors at 330 tokens; the rest of the type stays on the CPU dot
+
+`IN2_KDBG=1` at 330 tokens, no code change:
+
+```
+[vk-lane] cooperative matrix: ENABLED (khr, vulkan memory model)
+VNEW id=1801090752 ty=14 rows=3072 n_in=2304
+VNEW id=1806918336 ty=14 rows=384  n_in=2304
+VNEW id=5963646912 ty=14 rows=3072 n_in=2304
+```
+
+Three Q6_K tensors are uploaded to the lane -- two 3,072-row and one 384-row projection -- against a model where every one of 24 layers carries
+K-quant projections. So both earlier observations are true simultaneously and neither was wrong: the lane **is** serving Q6_K (`VNEW` proves the
+uploads and the type gate passes), and switching that path off changes nothing measurable (`IN2_K_GPU=0`: 23.8 / 24.7 s against 23.9 / 24.2 s),
+because the three tensors it serves are a small fraction of a type that is 86% of the prefill's samples.
+
+The remaining work is therefore a **coverage** question, and it is now countable rather than arguable: instrument rows served per type on both sides
+-- rows uploaded and dispatched in `wubu_vk_matvec_locked`, rows multiplied in `in2_gemv_rows` -- and print the two totals at 330 tokens. That one
+comparison answers the only question left: is the CPU doing that work because the lane declines the shape (n_in % 32, VK_LANE_MAX_ROWS, residency
+budget), or because the caller never offers those tensors to it.
+
+The distinction matters for what gets built next: a declined shape is a lane fix, an unoffered tensor is a call-site fix, and the second is the
+cheaper of the two by a wide margin given that the type-14 shader, slot and parity gate already exist and have been measured 14% faster.
