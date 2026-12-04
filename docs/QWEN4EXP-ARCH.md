@@ -1105,3 +1105,30 @@ Two things this changes about the plan:
    width from tensor shapes, got 256 by arithmetic, and called 32x128 an error of my own -- when the tree had already run the experiment and
    scored the alternatives. The lesson is specific: **when a subsystem has an owner module, read its header before deriving anything from
    shapes.** The header is the measured record; the shapes are only evidence.
+
+### q4_layer_run repaired (12 providers) and measured: it is GDN-only, so layer 40 refuses cleanly
+
+The tool that runs one real Qwen4 layer was a pre-existing red:
+```
+src/wubu_moe.c:692  implicit declaration of 'wubu_topk'           -> added #include "wubu_topk.h"
+link: g_tensor_naming, quantized_matmul{,_from_q8}, WUBU_DIMS     -> src/wubu_ops.c (owns g_tensor_naming),
+                                                                     src/quantized_matmul.c, src/wubu_dims.c +
+                                                                     src/wubu_dims_gpu_stub.c
+link: wubu_vec_dot_*_q8_k_vd (8 symbols)                          -> src/wubu_vecdot_{dispatch,iq2xs,iq3_xxs,
+                                                                     iq4_xs,iq4xs,iq,q3_k,q4_0}.c
+```
+All twelve are now on the recipe's prerequisite line, so `$^` feeds them to the link. Builds: 745,184 B, 0 errors.
+
+**Measured: `./q4_layer_run <shard1> 40` refuses, honestly and by name.**
+```
+missing blk.40.attn_qkv_gate.weight
+missing blk.40.ssm_{conv1d,beta_alpha,a,dt.bias,norm,out}.weight
+required tensor missing -- cannot run
+```
+The tool is written for the GDN/recurrent layers (blk.0's shape) and asks for `ssm_*`. Layer 40 is a **full-attention** block: no `ssm_*`,
+`attn_q/k/v/output` instead. This is the right kind of failure -- it names what is absent rather than running on garbage -- and it also
+confirms the layer-type split is real in the engine, not just in my reading of the header.
+
+**Next step, now precise:** `q4_layer_run` needs a full-attention binding branch -- `attn_q/k/v/output`, `attn_q_norm`/`attn_k_norm`,
+`hc_attn_*`, plus the layer dims `n_head_attn=16, n_kv_attn=2, attn_hd=256` -- instead of the `ssm_*` set. `wubu_qwen4_layer.c:112` already
+executes the attention path when `n_head_attn > 0`, so the runner supports it; only the binding is missing.

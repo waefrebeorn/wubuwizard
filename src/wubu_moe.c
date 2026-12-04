@@ -1,4 +1,5 @@
 #include "wubu_moe.h"
+#include "wubu_topk.h"     /* wubu_topk: the gated top-k the router path calls (was an implicit declaration) */
 #include "wubu_router.h"   /* the router slot: physics routing replaces the learned gate */
 #include "wubu_ssm.h"
 #include "mtp_q8_cache.h"
