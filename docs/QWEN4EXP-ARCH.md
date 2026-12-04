@@ -925,3 +925,60 @@ trunk's argmax on the token the trunk just consumed. The wrong reading will disa
 cannot reproduce the trunk's own next-token distribution.
 
 This is recorded so the next session does not spend its time looking for a reference that does not exist, and does not pick a reading by taste.
+
+### RETRACTION + AUTHORITATIVE SPEC: llama.cpp qwen4exp.cpp HAS a hyper-connection MTP graph
+
+The previous entry claims there is no upstream MTP for Qwen4's architecture and that the hyper-connection handling is underdetermined, with two
+readings to be tested. **Both claims are wrong.** `src/models/qwen4exp.cpp` exists upstream and contains `graph_mtp` written specifically for
+hyper-connections; the tensor declaration even states the design in a comment:
+
+```
+// the MTP block: one full-attention QSA layer fed by [enorm(e) ; hnorm(h)_s] -> eh_proj per hc stream
+nextn.eh_proj      { 2*n_embd, n_embd }
+nextn.enorm        { n_embd }
+nextn.hnorm        { n_embd, hc }      // RMS per hc stream, gammas shaped like the mixer norms
+nextn.hc_head_norm { n_embd, hc }
+nextn.hc_head_down { hc_dim, hc_lr }
+nextn.hc_head_up   { hc_lr, hc_dim }
+```
+
+I searched once, found only the qwen3next PR, and concluded "none" from an absence -- exactly the failure mode this project treats as skipped
+work. The file is not in the qwen3next model; it is a separate model file that a single targeted fetch named correctly. Retracted.
+
+### The real graph (transcribed, qwen4exp.cpp graph_mtp)
+
+```
+h        = hc-wide trunk residual, layer 39 output BEFORE the final mixer    [n_embd, hc, n_tokens]
+h_norm   = RMSNorm(h, nextn.hnorm)                 per hc stream, gammas [n_embd, hc]
+e_norm   = RMSNorm(tok_embd, nextn.enorm)          [n_embd, n_tokens]
+e_norm   = repeat(e_norm, hc)                      BROADCAST across the hc streams
+res_hc   = eh_proj @ concat(e_norm, h_norm, dim0)  SAME weights applied to every stream -> [n_embd, hc, n_tokens]
+attn_mix = hc_mix(res_hc, layer.hc_attn_norm, hc_attn_down, hc_attn_up, hc_attn_inject, hc_attn_down_inject)
+res_hc   = hc_combine(res_hc, attn(attn_mix.cur), attn_mix.inject)
+ffn_mix  = hc_mix(res_hc, layer.hc_ffn_norm,  hc_ffn_down,  hc_ffn_up,  hc_ffn_inject,  hc_ffn_down_inject)
+res_hc   = hc_combine(res_hc, ffn(ffn_mix.cur), ffn_mix.inject)
+flat     = reshape(res_hc, n_embd*hc, n_tokens)     -> t_h_nextn: the NEXT draft step's h
+head_mix = hc_mix(flat, nextn.hc_head_norm, nextn.hc_head_down, nextn.hc_head_up, nullptr, nullptr)
+logits   = output @ head_mix.cur
+```
+
+Three things the shape information alone did not reveal, and that would have produced a silently wrong draft head:
+
+1. **The embedding is broadcast, the hidden is per-stream.** `e_norm` is repeated `hc` times, `h_norm` is not -- so the concat differs per stream
+   only in its hidden half. Neither "replicate everything" nor "inject into one stream" is the design.
+2. **`eh_proj` is one matrix applied to all `hc` streams**, not `hc` different matrices.
+3. **The MTP block reuses blk.40's OWN hyper-connection mixers** (`hc_attn_*`, `hc_ffn_*` on layer 40) and the draft's output head reuses the
+   mixer machinery with `nextn.hc_head_*` and **null injects**. The trunk's `hc_head_*` and the draft's `nextn.hc_head_*` are different weights
+   doing the same job.
+
+### What this means for our wiring, concretely
+
+- `wubu_mtp.c`'s step 6 (`rms(cur, nextn_shared_head_norm)`) is the **qwen3next** head and must be replaced for Qwen4 by
+  `wubu_hc_mix(cur_hc, nextn.hc_head_norm, nextn.hc_head_down, nextn.hc_head_up, ..., nullptr, nullptr)`.
+- the block must run through `wubu_qwen4_layer.c` **with hc streams end to end** -- its input is `[e_norm ; h_norm_s]` per stream, so the layer
+  entry point has to accept hc-wide input rather than a flat n_embd vector.
+- `nextn.hnorm` loading must reshape to `[n_embd, hc]`; our loader reads it as a flat `[D_MODEL]` vector today.
+- the self-consistency gate stays, but it is no longer a way to choose between readings -- it is a check that the transcription above is right.
+
+**Process note, since this is the second time today:** an absence must be established by naming the thing that would exist if it existed, not by
+the first search that fails to mention it. `qwen4exp.cpp` was one fetch away the whole time.
