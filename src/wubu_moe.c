@@ -16,6 +16,7 @@
 #include "wubu_topk.h"
 
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
 
 int wubu_moe_route(const float *logits, int n_expert, int n_use, int *out_idx, float *out_w, float *scratch)

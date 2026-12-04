@@ -130,3 +130,58 @@ Two things this settled:
 Quantisation is entirely familiar: F32 for the small norms/scalars, Q8_0 for the hyper-connection injectors and shared-expert FFN,
 Q4_K for the attention fusion and hc_up, Q6_K for attention and ssm_out, IQ2_XXS for gate/up experts and IQ2_XS for down -- every
 one of those has a decoder and a parity gate in this tree already.
+
+## blk.0 runs on real weights -- and the reason it did not is a missing-include bug that cost two plausible-looking results
+
+`make q4_layer_run && ./q4_layer_run <shard1> 0` dequantises blk.0's 21 tensors and calls `wubu_qwen4_layer_moe` twice on a fixed input.
+
+First run, before any diagnosis:
+
+```
+layer_moe: run1=ok run2=ok
+out: finite=yes bit-identical=yes  sum1=-293782194.49  max|y|=141381584.0  state_identical=yes
+mean |out - in| = 6394995.34
+Q4 LAYER RUN OK
+```
+
+That "OK" was the gate's fault: it only required finite, deterministic and stable state, so a layer emitting 1.4e8 of garbage passed. Magnitude and change are now part of
+the gate (see the tool), which is why the same run now has to justify itself.
+
+Stage instrumentation (`IN2_Q4_STAGE=1`) localised it immediately:
+
+```
+stage hc_mix     rms 0.152    stage qkvz    rms 0.189    stage q/k/v   rms 0.003
+stage gdn_y      rms 0.000  <- the entire attention half was producing EXACTLY zero
+stage ssm_out    rms 0.000
+stage moe_block  rms 0.005
+stage block_all  rms 11512461.5  max 150702960   <- shared expert
+shexp sg = 1828292864.0
+```
+
+A sigmoid cannot return 1.8e9, so the function was not the function. `nm` showed a single `wubu_moe_shexp_gate`, and inline computation on the same pointers
+gave `acc = -0.042234, sigma = 0.489443` against the call's `1.83e9` -- the data was right and the call was wrong.
+
+**Cause: `src/wubu_qwen4_layer.c` included none of its own module headers** (`wubu_moe.h`, `wubu_hc.h`, `wubu_gdn.h`, `wubu_gdn_prep.h`). Every call was an implicit
+declaration, so `wubu_moe_shexp_gate` was assumed to return `int`: the sigmoid's float bits were read from EAX as an integer and converted to float. The same
+implicit-declaration hole silently broke the attention half, which is why `gdn_y` was exactly zero -- a zero output is not a fast path, it is an undefined call.
+
+After adding the four includes:
+
+```
+stage gdn_y      rms 0.092    max 1.142      (was 0.000)
+shexp func=0.471082  inline sigma=0.471082  (was 1.83e9)
+stage block_all  rms 0.0116   max 0.0573
+stage final_streams rms 0.386 max 1.557
+out: sum=26.505938  max|y|=1.557363  mean |out-in| = 0.114632
+gate: finite=1 deterministic=1 bounded(max|y|<1e3)=1 changed=1
+Q4 LAYER RUN OK
+```
+
+`-Werror=implicit-function-declaration` is now on the two Qwen4 targets so this cannot come back there. Applying it tree-wide is the right end state, but it
+immediately failed on `src/wubu_moe.c` itself (malloc/calloc/free with no `<stdlib.h>`) -- which is evidence that this class of bug is spread across the tree, not
+confined to Qwen4. That sweep is a separate, deliberate piece of work; the narrow flag keeps the new path honest without turning the build red for a day.
+
+Regressions checked after the change: `q4_layer_test` PASS, `q4_bind` BIND OK 0 mismatches, Inkling 16-token ids `cdf6982618330ed79e18c6d467e2da22` unchanged.
+
+What this does NOT establish: any numerical agreement with a reference. There is still no oracle for this architecture, so "the layer runs, is stable and is
+bounded" is the whole claim. Parity is the next step, and it is the one that can actually be wrong.
