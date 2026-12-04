@@ -47,30 +47,37 @@ layout(set = 0, binding = 4) writeonly buffer Yout  { float y[];   };
 layout(push_constant) uniform PC {
     uint n_rows;
     uint nblk;
+    /* Per-token offsets. A batched dispatch reuses this one shader for every token in the batch by moving the
+     * activation window (xbase, in f32 elements) and the output window (ybase, in rows), instead of compiling a
+     * per-token kernel or paying a round trip per token. Both are 0 for the single-token path. */
+    uint xbase;
+    uint ybase;
 } pc;
 
 /* One 32-value block = two 16-value sub-blocks, each with its own (a, b):
  *     contribution = a*sum(q*x) + b*sum(x)
  * which is exactly value = a*q + b dotted against x. Q8_0 has b = 0; Q4_K/Q5_K carry the block min here; Q6_K folds
  * its -32 into q so b = 0. One kernel, four quant types. */
-float blockdot(int wv4, uint blk, uint abbase) {
+float blockdot(int wv4, uint blk, uint abbase, uint sxb) {
+    /* xb == 16*sxb exactly: every activation window starts on a 16-value sub-block boundary (n_in % 256 == 0). */
+    const uint xb = sxb * 16u;
     uvec4 w0 = w[wv4], w1 = w[wv4 + 1];
     const uint base = blk * 32u;
     float s0 = 0.0, s1 = 0.0;
     for (int k = 0; k < 4; ++k) {
         const int sh = 24 - 8 * k;
-        s0 += float((int(w0.x) << sh) >> 24) * xf[base + 0u + uint(k)];
-        s0 += float((int(w0.y) << sh) >> 24) * xf[base + 4u + uint(k)];
-        s0 += float((int(w0.z) << sh) >> 24) * xf[base + 8u + uint(k)];
-        s0 += float((int(w0.w) << sh) >> 24) * xf[base + 12u + uint(k)];
-        s1 += float((int(w1.x) << sh) >> 24) * xf[base + 16u + uint(k)];
-        s1 += float((int(w1.y) << sh) >> 24) * xf[base + 20u + uint(k)];
-        s1 += float((int(w1.z) << sh) >> 24) * xf[base + 24u + uint(k)];
-        s1 += float((int(w1.w) << sh) >> 24) * xf[base + 28u + uint(k)];
+        s0 += float((int(w0.x) << sh) >> 24) * xf[xb + base + 0u + uint(k)];
+        s0 += float((int(w0.y) << sh) >> 24) * xf[xb + base + 4u + uint(k)];
+        s0 += float((int(w0.z) << sh) >> 24) * xf[xb + base + 8u + uint(k)];
+        s0 += float((int(w0.w) << sh) >> 24) * xf[xb + base + 12u + uint(k)];
+        s1 += float((int(w1.x) << sh) >> 24) * xf[xb + base + 16u + uint(k)];
+        s1 += float((int(w1.y) << sh) >> 24) * xf[xb + base + 20u + uint(k)];
+        s1 += float((int(w1.z) << sh) >> 24) * xf[xb + base + 24u + uint(k)];
+        s1 += float((int(w1.w) << sh) >> 24) * xf[xb + base + 28u + uint(k)];
     }
     const uint s0i = (blk * 2u + 0u) * 2u, s1i = (blk * 2u + 1u) * 2u;
-    return ab[abbase + s0i + 0u] * s0 + ab[abbase + s0i + 1u] * sumx[blk * 2u + 0u]
-         + ab[abbase + s1i + 0u] * s1 + ab[abbase + s1i + 1u] * sumx[blk * 2u + 1u];
+    return ab[abbase + s0i + 0u] * s0 + ab[abbase + s0i + 1u] * sumx[sxb + blk * 2u + 0u]
+         + ab[abbase + s1i + 0u] * s1 + ab[abbase + s1i + 1u] * sumx[sxb + blk * 2u + 1u];
 }
 
 shared float part[SPLIT * ROWS_PER_WG];
@@ -80,6 +87,8 @@ void main() {
     const uint lane = tid % SPLIT;
     const uint r = gl_WorkGroupID.x * uint(ROWS_PER_WG) + tid / uint(SPLIT);
     const uint nblk = pc.nblk;
+    const uint xb = pc.xbase;
+    const uint sxb = pc.xbase / 16u;   /* sum(x) is per 16-value sub-block */
     if (r >= pc.n_rows) { part[tid] = 0.0; barrier(); return; }
     const int wrow = int(r * (nblk * 2u));   /* uvec4 units: 8 words per block = 2 */
     const uint abbase = r * nblk * 4u;   /* 2 sub-blocks per block, 2 floats per sub-block */
@@ -92,18 +101,18 @@ void main() {
     uint b = b0;
     for (; b + 4u <= b1; b += 4u) {
         /* four blocks per iteration, four separate accumulators: four independent load streams per thread */
-        acc0 += blockdot(wrow + int((b + 0u) * 2u), b + 0u, abbase);
-        acc1 += blockdot(wrow + int((b + 1u) * 2u), b + 1u, abbase);
-        acc2 += blockdot(wrow + int((b + 2u) * 2u), b + 2u, abbase);
-        acc3 += blockdot(wrow + int((b + 3u) * 2u), b + 3u, abbase);
+        acc0 += blockdot(wrow + int((b + 0u) * 2u), b + 0u, abbase, sxb);
+        acc1 += blockdot(wrow + int((b + 1u) * 2u), b + 1u, abbase, sxb);
+        acc2 += blockdot(wrow + int((b + 2u) * 2u), b + 2u, abbase, sxb);
+        acc3 += blockdot(wrow + int((b + 3u) * 2u), b + 3u, abbase, sxb);
     }
     for (; b < b1; ++b)
-        acc0 += blockdot(wrow + int(b * 2u), b, abbase);
+        acc0 += blockdot(wrow + int(b * 2u), b, abbase, sxb);
     part[tid] = (acc0 + acc1) + (acc2 + acc3);
     barrier();
     if (lane == 0u) {
         float t = 0.0;
         for (uint i = 0u; i < uint(SPLIT); ++i) t += part[tid + i];
-        y[r] = t;
+        y[pc.ybase + r] = t;
     }
 }

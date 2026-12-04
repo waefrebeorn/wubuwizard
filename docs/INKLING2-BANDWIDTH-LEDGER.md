@@ -9932,3 +9932,28 @@ The wiring is kept (opt-in via IN2_GPU_NT, default off, counters under IN2_Q6NT_
 is the harness the real fix plugs into. **The real fix is a batched entry in the lane: one dispatch per tensor per layer
 covering all nn tokens**, which turns 1680 round trips into 24*layers. Nothing else in this engine can close a 216x
 prefill gap while every token pays its own fence.
+
+## Step 1 of the batched dispatch: the kernel now takes a per-token window (oneshot verified no-op)
+
+The 1680-dispatch measurement said the fix is one dispatch covering all nn tokens. That needs the kernel to know WHICH
+token it is working on, so the push constant gained two windows:
+
+```
+layout(push_constant) uniform PC {
+    uint n_rows; uint nblk;
+    uint xbase;   /* activation window, f32 elements     */
+    uint ybase;   /* output window, rows                 */
+} pc;
+```
+
+`blockdot` reads `xf[xb + base + k]` and `sumx[sxb + blk*2 + {0,1}]` with `sxb = xbase/16` (sum(x) is per 16-value
+sub-block), and the accumulator writes `y[ybase + r]`. `xb == 16*sxb` exactly because every activation window starts on a
+16-value boundary: `n_in % 256 == 0` and the token stride IS n_in.
+
+Verified as a no-op before anything depends on it: both offsets are passed as 0 by the single-token path, and the default
+run reproduces the IDS stream byte for byte
+`100 200 300 68014 68025 220 16 13 155893 68014 371 220 38579 149879`. A shader change that cannot be proven inert is a
+shader change that has already broken something.
+
+Next: the host side -- record nn dispatches into ONE command buffer with different windows, one submit, one fence, then
+copy out nn x n_rows. That turns 1680 round trips into 24 x tensors without touching the reduction or the geometry.

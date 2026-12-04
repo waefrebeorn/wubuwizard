@@ -1113,7 +1113,7 @@ static int wubu_vk_matvec_locked(int64_t tensor_id, const void *rows, int ty, in
     /* The affine offset term: sum(x) over each 16-value sub-block, shared by every row of this dispatch. */
     wubu_k_sumx(x, n_in, L.sx_map);
 
-    struct { uint32_t n_rows, nblk; } pc = { (uint32_t) n_rows, (uint32_t) nblk };
+    struct { uint32_t n_rows, nblk, xbase, ybase; } pc = { (uint32_t) n_rows, (uint32_t) nblk, 0u, 0u };
     const uint32_t groups = (uint32_t) ((n_rows + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG);
 
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
