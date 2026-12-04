@@ -10049,3 +10049,33 @@ it is the one function between the unpack and the accumulator, it runs 4x per 12
 Lesson, recorded because this is the second time in one session: **a symbol name is not a measurement.** `in2_dot_q6k_f32`
 reads like a scalar function and is AVX2; `dot_row_q2_0` reads like a kernel and dispatches to `..._avx2`; `VKEXPS
 ready=inf` looked like failure and was a stat. Open the code before naming its cost.
+
+## in2_q6k_acc16 is already 256-bit and already efficient -- the CPU dot is near its ceiling, and so is the shader
+
+```c
+static inline __m256 in2_q6k_acc16(__m256 acc, __m128i q, const float *x, float scale)   /* gguf_reader.c:1104 */
+{
+    const __m128i qz = _mm_sub_epi8(q, _mm_set1_epi8(32));
+    const __m256 vs = _mm256_set1_ps(scale);
+    const __m256 a = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(qz)), vs);
+    const __m256 b = _mm256_mul_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(_mm_srli_si128(qz, 8))), vs);
+    return _mm256_add_ps(acc, ...);
+}
+```
+
+Two 8-wide int8->int32->f32 conversions, scale and activation multiplies, 256-bit accumulate: **16 MACs for ~10 vector
+ops**, i.e. ~0.6 op/MAC. At 3 GHz and ~2 vector ops/cycle that predicts 5-8 G MAC/s, and the measured 2.4 G MAC/s sits
+within 2-3x of that once the 6-bit unpack above it is counted. There is no missing 20x to take here. Widening it further
+means int8 x int8 (maddubs), which this engine already tried and measured as a loss with a correctness caveat
+(`IN2_Q6K_Q8`, 11.01 vs 11.48 tok/s, opt-in only).
+
+**Which closes the argument the whole session has been circling.** The Vulkan shader, measured on its own dispatches, runs
+the same job at the same rate: ~2 ms per 3072-row dispatch is 7.07 M MACs = **3.5 G MAC/s**, the same order as the AVX2
+dot. So relocating this work cannot help -- the card and the CPU compute Q6_K at comparable speed, and every lane
+experiment today (k/v -1.9%, head -3.2%, Q8_0 -0.9%, Q6_K per-token 7.7 s, Q6_K batched 9.4 s) failed for the same
+reason: nothing to gain by moving it.
+
+The only remaining lever is a genuine tiled GEMM -- shared-memory tiles with reuse across rows AND tokens, the way cuBLAS
+and llama.cpp's mul_mat do it -- which is a new kernel written to a different shape, not a fix to any existing path. That
+is the honest state: 15.4 tok/s prefill against ~3333, understood end to end, with the remaining gap located in one
+missing thing rather than in a mystery.
