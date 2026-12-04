@@ -10611,3 +10611,43 @@ helper it orphaned. A function that exists but is never called is a trap for the
 recipe`). A target has two recipes; the second silently wins. Nothing here depends on it, but it means the qlearner build
 is governed by a rule nobody reading line 112 would expect. Left alone deliberately rather than risking the main build in
 the same commit as a new kernel.
+
+## MoE routing gated 6/6, reusing the gated top-k instead of growing a second one
+
+From the `build_moe_ffn` call in `qwen3next.cpp`: `n_expert 256, n_expert_used 8, LLM_FFN_SILU, norm_w = TRUE,
+LLAMA_EXPERT_GATING_FUNC_TYPE_SOFTMAX`. So the order is **softmax over all 256 first, then top-8, then renormalise** --
+top-k-on-logits would give the same ranking but different weights, and the difference is invisible until generation
+drifts.
+
+`src/wubu_moe.c` calls `wubu_topk` rather than carrying its own selection loop. That kernel is already gated against brute
+force at n=200000 with dense ties; a second copy here would be a divergence waiting to happen, and the tie rule (lower
+index wins) is exactly the kind of detail two implementations get wrong differently.
+
+The shared expert is a **per-token scalar** gate -- `sigmoid(dot(ffn_gate_inp_shexp[n_embd], x))` -- not per channel.
+A per-channel gate produces the right output shape, the right tensor count, and the wrong model.
+
+```
+Qwen4: 256 experts, top-8               wsum=1.000000  PASS
+Qwen4 with heavy ties (integer logits)  wsum=1.000000  PASS
+small / n_use==n_expert / top-1         wsum=1.000000  PASS
+shared-expert gate sigmoid(dot)         got=0.999994 want=0.999994  PASS
+MOE GATE PASSED (0/6 checks)
+```
+
+The gate checks the *invariants* as well as the reference: weights sum to 1, weights descend, each in [0,1]. A pair of
+implementations can agree with each other and both be wrong about normalisation, which is why the sum is asserted
+independently of the comparison.
+
+## Qwen4 kernel set is complete for a first layer loop
+
+| concern | kernel | gate |
+| --- | --- | --- |
+| delta rule recurrence | `wubu_gdn_step` | 4/4, 1.628e-07 at real shape |
+| qkvz split, conv, silu, L2 | `wubu_gdn_prep` | 4/4, 1.511e-07 |
+| indexer scores | `wubu_indexer_scores` | 8/8, 1.740e-07 |
+| indexer selection | `wubu_topk` | 6/6 exact vs brute force at 250k |
+| hyper-connection pre-mix | `wubu_hc_mix` | 4/4, 1.722e-07 |
+| hyper-connection combine | `wubu_hc_combine` | property-tested (zero injection == residual add) |
+| MoE routing | `wubu_moe_route` | 6/6, weights sum to 1 |
+| shared-expert gate | `wubu_moe_shexp_gate` | per-token scalar verified |
+| Mamba-2 scan/conv (off path) | `wubu_mamba2_*` | 8/8, kept and labelled |

@@ -1650,3 +1650,7 @@ gdn_prep_test: tools/gdn_prep_test.c src/wubu_gdn_prep.c
 # Gate for Qwen4 hyper-connections: pre-mix vs double ref, combine properties.
 hc_test: tools/hc_test.c src/wubu_hc.c
 	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS) -lm
+
+# Gate for Qwen4 MoE routing (softmax -> top-8 -> renorm) and the shared-expert scalar gate.
+moe_test: tools/moe_test.c src/wubu_moe.c src/wubu_topk.c
+	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS) -lm
