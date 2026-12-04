@@ -458,3 +458,30 @@ v(h/8) * sigmoid(gate)       our_rms= 0.158327 ref_rms= 0.352528              <-
 
 Not yet done for attention: RoPE. At position 0 it is the identity, so none of the above tests it -- the mRoPE sections
 `[11, 11, 10, 0]` with `freq_base 1e7` need a position >= 1 to be exercised, exactly as the dilated conv needed position >= 3.
+
+## IMRoPE: exact, but only with the pair layout its name argues against
+
+RoPE was the last unverified piece of the attention block, and it needed position >= 1 to be exercised at all (`theta * 0` is the
+identity). Isolating it is easy once the dumper keeps both of `Kcur`'s dumps: the reference emits `Qcur_normed` before the rotation and
+`Qcur` after it, so our rotation can be applied to **its** pre-rope tensor and compared to **its** post-rope tensor with nothing else in
+the way.
+
+The mode constant is `GGML_ROPE_TYPE_IMROPE`, "interleaved mRoPE", which reads like `(2i, 2i+1)` pairing. It is not:
+
+```
+interleaved (2i, 2i+1)     our_rms= 1.207831 ref_rms= 1.207831 max|d|= 3.651271 cos= 0.987264
+neox halves (i, i+32)      our_rms= 1.207831 ref_rms= 1.207831 max|d|= 0.000000 cos= 1.000000
+control: full-head rope    our_rms= 1.207831 ref_rms= 1.207831 max|d|= 3.698423 cos= 0.970589
+```
+
+**NeoX halves, `max|d| 0.000000`.** The rotation pairs `(i, i + rope_dim/2)` and leaves dims 64..255 of each 256-wide head alone. The
+"interleaved" in the name refers to how the mRoPE sections are laid out across the head, not to the rotation pairing -- a name that
+would have produced a wrong implementation had the numbers not been asked, and the same 0.987 that the interleaved variant scores here is
+close enough to 1.0 to pass a careless glance.
+
+Also confirmed by the control: rotating the full head (instead of `rope.dimension_count = 64`) scores 0.971, so the partial-rope extent
+is right too, and `theta_i = freq_base^(-i / (rope_dim/2))` with `freq_base = 1e7` is the frequency assignment.
+
+Full-attention block status: q/gate split (per-head interleaved), GQA broadcast (blocked, h/8), gate placement (after attention), per-head
+norms, and now RoPE (NeoX halves over 64 of 256 dims) are all verified. What remains for that block is the attention itself beyond
+position 0 -- a softmax over more than one key -- and the indexer layers.
