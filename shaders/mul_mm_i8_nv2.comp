@@ -30,11 +30,14 @@
 #extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
 #extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
 
-layout (local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+layout (local_size_x = 256, local_size_y = 1, local_size_z = 1) in;   /* 8 subgroups */
 
-const int TM = 64;   /* weight rows per tile */
-const int TN = 64;   /* tokens per tile      */
-const int TK = 32;   /* K step, the int8 MMA depth this card reports */
+/* NVIDIA's INT8 geometry, from the Cooperative Matrix deck's own examples: "8 subgroups split a 128x256 tile into 8
+ * 64x64 tiles (K=64)". The 64x64 tile this kernel shipped with is the SMALL-tile case the same deck identifies as the
+ * reason simple coopmat GEMMs underperform -- too little reuse of A and B per load, and a long dependent chain. */
+const int TM = 128;  /* weight rows per tile */
+const int TN = 256;  /* tokens per tile      */
+const int TK = 64;   /* K step (two 32-deep int8 MMAs per step) */
 
 layout (set = 0, binding = 0) readonly buffer Wbuf { int8_t w[]; };
 layout (set = 0, binding = 1) readonly buffer Xbuf { int8_t xt[]; };

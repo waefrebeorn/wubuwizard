@@ -45,6 +45,8 @@ static struct {
     void *wfmap, *xfmap, *yfmap;
     VkDeviceSize wfcap, xfcap, yfcap;
     const void *wf_last; int wf_last_rows, wf_last_in;
+    int tile_m, tile_n;        /* geometry of the int8 pipeline that was loaded */
+    int f16_tile_m, f16_tile_n;
     uint32_t mt_host;   /* HOST_VISIBLE|HOST_COHERENT index, chosen once at init */
     int ready;
 } G;
@@ -86,9 +88,12 @@ static VkShaderModule load(const char *path) {
 }
 
 int wubu_vk_gemm_i8_init(VkPhysicalDevice phys, VkDevice dev, VkQueue q, uint32_t qfam, const char *spv_path,
-                         int activation_k_major) {
+                         int activation_k_major, int tile_m, int tile_n) {
     memset(&G, 0, sizeof(G));
     G.k_major = activation_k_major;
+    G.tile_m = tile_m > 0 ? tile_m : 16;
+    G.tile_n = tile_n > 0 ? tile_n : 16;
+    G.f16_tile_m = 256; G.f16_tile_n = 256;   /* matches mul_mm_f16_nv2.comp */
     {
         VkPhysicalDeviceMemoryProperties mp;
         vkGetPhysicalDeviceMemoryProperties(phys, &mp);
@@ -172,7 +177,7 @@ int wubu_vk_gemm_i8_init(VkPhysicalDevice phys, VkDevice dev, VkQueue q, uint32_
 int wubu_vk_gemm_i8_ready(void) { return G.ready; }
 
 int wubu_vk_gemm_i8(const int8_t *wq, const int8_t *xq, int n_rows, int n_in, int nn, int32_t *out) {
-    if (!G.ready || n_rows < 16 || nn < 16 || (n_in % 32) != 0) return 0;
+    if (!G.ready || n_rows < G.tile_m || nn < G.tile_n || (n_in % 32) != 0) return 0;
     const VkDeviceSize wsz = (VkDeviceSize) n_rows * (VkDeviceSize) n_in;
     const VkDeviceSize xsz = (VkDeviceSize) nn * (VkDeviceSize) n_in;
     const VkDeviceSize ysz = (VkDeviceSize) nn * (VkDeviceSize) n_rows * 4;
@@ -211,7 +216,7 @@ int wubu_vk_gemm_i8(const int8_t *wq, const int8_t *xq, int n_rows, int n_in, in
     vkCmdBindDescriptorSets(G.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, G.pl, 0, 1, &G.ds, 0, NULL);
     const uint32_t pc[3] = { (uint32_t) n_rows, (uint32_t) n_in, (uint32_t) nn };
     vkCmdPushConstants(G.cmd, G.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 12, pc);
-    vkCmdDispatch(G.cmd, (uint32_t) ((n_rows + 15) / 16), (uint32_t) ((nn + 15) / 16), 1);
+    vkCmdDispatch(G.cmd, (uint32_t) ((n_rows + G.tile_m - 1) / G.tile_m), (uint32_t) ((nn + G.tile_n - 1) / G.tile_n), 1);
     if (vkEndCommandBuffer(G.cmd) != VK_SUCCESS) return 0;
 
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
@@ -265,7 +270,7 @@ int wubu_vk_gemm_f16(const uint16_t *w, const uint16_t *xt, int n_rows, int n_in
     vkCmdBindDescriptorSets(G.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, G.pl, 0, 1, &G.ds2, 0, NULL);
     const uint32_t pc[3] = { (uint32_t) n_rows, (uint32_t) n_in, (uint32_t) nn };
     vkCmdPushConstants(G.cmd, G.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 12, pc);
-    vkCmdDispatch(G.cmd, (uint32_t) ((n_rows + 63) / 64), (uint32_t) ((nn + 63) / 64), 1);
+    vkCmdDispatch(G.cmd, (uint32_t) ((n_rows + G.f16_tile_m - 1) / G.f16_tile_m), (uint32_t) ((nn + G.f16_tile_n - 1) / G.f16_tile_n), 1);
     if (vkEndCommandBuffer(G.cmd) != VK_SUCCESS) return 0;
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &G.cmd;

@@ -11635,3 +11635,39 @@ If the readback is the culprit, the fix is a device-local accumulator plus a sin
 also what the GEMV path already does. If the kernel structure is the culprit, the reference to copy is NVIDIA's 256x256 tile
 with 8 subgroups. If neither closes the gap, the correct engineering answer is to keep improving the GEMV path, which is
 already faster than every cooperative-matrix variant measured here.
+
+## Reference geometry applied: NV2 int8 improves to 120.5 G MAC/s -- still ~2x slower than the GEMV path
+
+NVIDIA's Cooperative Matrix deck gives the geometry that reaches their numbers, and it is not what I had written:
+
+- fp16: "8 subgroups split a **256x256** tile into 8 128x64 tiles (K=32)"
+- int8: "8 subgroups split a **128x256** tile into 8 64x64 tiles (**K=64**). Accumulator is INT32, requires 2x register file,
+  hurts latency hiding."
+- and the diagnosis of the small-tile case: "Memory bandwidth-limited, not designed to get good reuse of memory. Tiles are
+  too small!"
+
+My kernels were 64x64 with four subgroups. Rebuilt to the reference geometry (256 lanes = 8 subgroups), gates still exact
+including a ragged 511-token tile:
+
+```
+KHR  i8  64x64    : med 727.35 ms  ( 57.1 G int8 MAC/s)
+NV2  i8  128x256  : med 344.61 ms  (120.5 G int8 MAC/s)   <- 2.1x faster than KHR
+NV2  f16 256x256  : med 1118.38 ms ( 37.1 G MAC/s)        <- REGRESSED from 591 ms at 64x64
+```
+
+Two things worth stating plainly:
+
+1. **The geometry mattered**: int8 went 390 -> 344 ms and is now 2.1x KHR, matching the deck's claim that tile size is the
+   lever. It is still 120 G MAC/s = 0.24 TOPS, still ~2x SLOWER than the plain GEMV path's ~160 ms for this shape.
+2. **The fp16 256x256 result is a regression and the cause is structural, not mysterious**: a 256x256 fp32 accumulator is
+   256 KB per workgroup. Spread over 256 lanes that is 256 floats per lane, which cannot live in registers, so it spills --
+   exactly the "2x register file" pressure the deck warns about for INT32 accumulators. The deck's 256x256 figure evidently
+   does not transfer to this card at these sizes without the register-resident split their reference implementation uses.
+
+### Standing conclusion
+
+Cooperative matrix is now measured across three kernels, two component types and two tile geometries, and **none of them
+beats the GEMV path that already exists**. The next step is not another geometry: it is to measure the per-call host traffic,
+because the output tile is nn*n_rows*4 = 81 MB written to HOST_VISIBLE memory and copied again on readback, which at this
+scale could plausibly dominate the 344 ms. That is measurable without Nsight by comparing per-token cost at nn = 256 and
+nn = 1650: if cost per token rises with nn, the readback is the limit and no kernel change fixes it.

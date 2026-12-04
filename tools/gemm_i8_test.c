@@ -19,7 +19,7 @@ static int is_cm(const char *n) { return strcmp(n, VK_KHR_COOPERATIVE_MATRIX_EXT
 
 int main(int argc, char **argv) {
     const char *spv = argc > 1 ? argv[1] : "shaders/mul_mm_i8.spv";
-    const int MIN = argc > 2 ? atoi(argv[2]) : 16;   /* the kernel's tile floor: 16 for KHR, 64 for NV2 */
+    const int MIN = argc > 2 ? atoi(argv[2]) : 16;   /* tile floor: KHR 16, NV2-int8 256 tokens, NV2-fp16 256 */
     setvbuf(stdout, NULL, _IONBF, 0);
     VkApplicationInfo ai = { VK_STRUCTURE_TYPE_APPLICATION_INFO };
     ai.apiVersion = VK_API_VERSION_1_3;
@@ -78,12 +78,12 @@ int main(int argc, char **argv) {
     if (vkCreateDevice(phys, &dci, NULL, &dev) != VK_SUCCESS) { printf("device failed\n"); return 1; }
     VkQueue q; vkGetDeviceQueue(dev, qfam, 0, &q);
 
-    if (!wubu_vk_gemm_i8_init(phys, dev, q, qfam, spv, MIN >= 64)) { printf("init failed\n"); return 1; }
+    if (!wubu_vk_gemm_i8_init(phys, dev, q, qfam, spv, MIN >= 64, MIN >= 256 ? 128 : (MIN >= 64 ? 64 : 16), MIN)) { printf("init failed\n"); return 1; }
 
     int fails = 0, total = 0;
     /* ragged rows and ragged tokens, at or above the kernel's tile floor */
     static const int c_khr[3][3] = { {512, 2048, 16}, {40, 2048, 16}, {512, 2048, 37} };
-    static const int c_nv2[3][3] = { {512, 2048, 64}, {128, 2048, 64}, {512, 2048, 127} };
+    static const int c_nv2[3][3] = { {512, 2048, 256}, {256, 2048, 256}, {512, 2048, 511} };
     const int (*cases)[3] = MIN >= 64 ? c_nv2 : c_khr;
     for (int ci = 0; ci < 3; ++ci) {
         const int n_rows = cases[ci][0], n_in = cases[ci][1], nn = cases[ci][2];
