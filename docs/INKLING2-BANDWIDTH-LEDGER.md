@@ -14804,3 +14804,44 @@ moves with its own build is not an instrument: this one does not, once the box i
 
 `make vk_dispatch_probe` now reproduces it (source list pinned in `VKD_SRC`, binary gitignored, exits 77 when the lane declines, needs
 `IN2_VK=1`).
+
+### The multi-position lane is ACTIVATION-bound, and it declines above 8 tokens
+
+Priced the existing batched entry (`wubu_vk_matvec_multi`, which prefers the weight-stationary tile) with the probe, 64 rows x 2048 in,
+resident slab:
+
+```
+nn    per_call_us   G_mac_s   G_bytes_s
+1     24.2           5.4       5.7
+4     126.5          4.1       1.1
+8     127.8          8.2       1.1
+16    declined
+31    declined
+48    declined
+```
+
+Two facts, both decisive for the prefill plan:
+
+1. **The cap is 8 tokens, not the 64 the ledger assumed** (`VK_BT_TOK`). A live routing group averages 31.4 tokens per touched expert, so
+   the grouped prefill plan as written would be declined and silently fall through to the CPU. This is the same defect upstream documents as
+   llama.cpp issue #25356 -- "batched decode throughput cliff at n_tokens=9 on many-expert MoE (fixed 8-token thresholds in MMV dispatch)".
+   The threshold is a fixed constant in the dispatch, so everything above it takes a different and much worse path.
+2. **There is no amortisation at the sizes that do run**: `per_call = 24 + 13*(nn-1) us` is linear in tokens, so 8 tokens cost 8x one token
+   and buy 1.5x the GMAC/s.
+
+The shader is not the reason. `q8_gemm_bt.comp` genuinely loads each weight block once and dots it against every token in the tile
+(`for (b) blockdot_tok(wrow + b*2, b, abbase, xbase, n_in, sxb, acc)` with `acc[TOK]`). The imbalance is in the OTHER operand:
+
+```
+weights per dispatch     64 rows x 2176 B              = 139 KB   (read once)
+activation reads         64 rows x 8 tok x 2048 x 4 B  = 4.2 MB   (once per ROW)
+```
+
+The activation window is re-read once per output row, so it is ~30x the weight traffic at nn=8 and grows linearly with tokens while the weight
+bytes stay fixed. "Weight-stationary" optimised the operand that was never the bottleneck.
+
+**Next step, and it is the one that keeps parity:** stage the activation tile once per workgroup in shared memory instead of per row, so the
+`ROWS_PER_WG` rows share one read of it -- activation traffic drops 8x per dispatch at the same f32 semantics. The tempting alternative
+(quantise the activation to int8 for `dp4a`) is already refuted in that shader's own header: it changed the token stream at position 8
+(155893 against 220) while running 11% faster, and the same mistake had already been found and removed once in the down projection. Sharing
+the f32 tile costs nothing numerically; rounding the activation does.

@@ -23,6 +23,12 @@
 #define N_IN   2048
 #define NB     (N_IN / 32)
 
+
+/* Multi-position entries live in wubu_vk_lane.c but not in the public header. Declared here so the probe can price the
+ * one question that matters for prefill: does putting a GROUP behind one dispatch actually beat one dispatch per token? */
+extern int wubu_vk_matvec_multi(int64_t tensor_id, const void *rows, int ty, int n_rows, int n_in,
+                                const float *X, int nn, float *Y);
+
 static double now_s(void)
 {
     struct timespec t;
@@ -107,6 +113,36 @@ int main(void)
             printf("%-6d %-12.6f %-14.1f %-10.1f\n", nr, best, best * 1e6 / (double) n,
                    (double) n * (double) nr * (double) N_IN / best / 1e9);
             free(big); free(yb);
+        }
+    }
+    /* Multi-position: one submission, nn activations against the same resident slab. G MAC/s shows whether a group turns
+     * the lane compute-bound; G B/s shows whether it is simply reading the slab once per group instead of once per token. */
+    {
+        static const int nns[] = { 1, 4, 8, 16, 31, 48 };
+        printf("\n%-4s %-12s %-14s %-11s %-9s\n", "nn", "total_s", "per_call_us", "G_mac_s", "G_bytes_s");
+        for (int i = 0; i < 6; ++i) {
+            const int nn = nns[i];
+            float *Xb = (float *) malloc(sizeof(float) * (size_t) nn * (size_t) N_IN);
+            float *Yb = (float *) malloc(sizeof(float) * (size_t) nn * (size_t) N_ROWS);
+            if (!Xb || !Yb) { free(Xb); free(Yb); continue; }
+            for (int t = 0; t < nn; ++t)
+                for (int j = 0; j < N_IN; ++j) Xb[(size_t) t * N_IN + j] = x[j] * (float) ((t % 5) + 1) * 0.25f;
+            if (!wubu_vk_matvec_multi(99, slab, 8, N_ROWS, N_IN, Xb, nn, Yb)) {
+                printf("%-4d declined\n", nn); free(Xb); free(Yb); continue;
+            }
+            const int reps = 16;
+            double best = 1e30;
+            for (int rep = 0; rep < 3; ++rep) {
+                const double t0 = now_s();
+                for (int k = 0; k < reps; ++k) wubu_vk_matvec_multi(99, slab, 8, N_ROWS, N_IN, Xb, nn, Yb);
+                const double t = now_s() - t0;
+                if (t < best) best = t;
+            }
+            const double macs = (double) reps * (double) nn * (double) N_ROWS * (double) N_IN;
+            const double bytes = (double) reps * (double) N_ROWS * (double) N_IN * 1.0625;  /* slab read once per call */
+            printf("%-4d %-12.6f %-14.1f %-11.1f %-9.1f\n", nn, best, best * 1e6 / (double) reps,
+                   macs / best / 1e9, bytes / best / 1e9);
+            free(Xb); free(Yb);
         }
     }
     long d = 0, h = 0, u = 0; double us = 0.0, ds = 0.0;
