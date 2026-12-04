@@ -14880,3 +14880,33 @@ and the audit is the next step, not another measurement.
 
 Note also how the near-miss looked: 26.060 s with identical ids is exactly the shape of a reportable win. It was one run. The crash on repeat
 is the reason the loop exists.
+
+### The 32-tile audit: a real latent buffer bug found, and a race that keeps it out of the tree
+
+Auditing every consumer of the tile constant found the defect that made the first attempt unsafe, and it is worth recording because it is a
+latent bug in the SHIPPING tree, not just in the experiment:
+
+```
+wubu_vk_lane.c:375   sx  buffer = (VK_LANE_MAX_IN/16) * 4 * VK_MULTI_MAX
+wubu_vk_lane.c:381   out buffer =  VK_LANE_MAX_ROWS    * 4 * VK_MULTI_MAX
+```
+
+The weight-stationary shader writes and stages **TOK** token lanes, but both buffers were sized by `VK_MULTI_MAX` -- the cap of a DIFFERENT
+kernel. Today `TOK == VK_MULTI_MAX == 8`, so the two constants agree by coincidence and nothing overruns; raising the tile to 32 makes a
+32-wide shader write into an 8-token buffer, a 4x overrun. Fixed in the experiment by sizing both from `VK_BT_TOK` (and moving that define
+above its first use at line 375, which the compiler caught immediately).
+
+After that fix the arm still crashed **2 of 3 runs** (rc=139) while a single run completed in 27.3 s -- and under gdb it was clean **3 of 3**.
+A crash that disappears when the process is slowed down is a **race**, not an overrun, so the buffer fix was necessary but not sufficient:
+
+- the lane owns ONE command buffer, ONE fence and ONE set of staging maps, and its mutex covers the submissions;
+- the engine-side callers are the place to look next, and this ledger already records that a lane called from inside an omp region corrupts
+  it -- the 32-wide chunk changes which call sites engage the batched entry, so the concurrent-entry pattern changed too.
+
+Reverted to the shipping state and re-verified: shader `TOK 8`, lane `VK_BT_TOK 8`, no 32-chunks, build clean, CPU **28.8056 / 25.807 s**,
+GPU arm ids identical with rc=0.
+
+**So the 32-tile stands exactly where it was measured**: 272 GMAC/s in the probe (2.6x the shipping tile), one 26.060 s engine run with
+identical ids, and an unexplained race that keeps it out. Next step is a race hunt with `helgrind`/`-fsanitize=thread` on the GPU arm, not
+another timing -- and the buffer sizing should be renamed to the tile constant regardless, because two constants that "happen to be equal"
+are a defect waiting for the first person to change one of them.
