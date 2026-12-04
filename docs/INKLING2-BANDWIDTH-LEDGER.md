@@ -13644,3 +13644,25 @@ Q2_0 route that the 52-66 G figure came from, and the default lane's down picks 
 That is the concrete next step, and it is a routing question rather than a rewrite: at 330 tokens the default lane's down calls
 `dot_row_q2_0` (12.6 G MAC/s) where the batched `in2_matvec_quant_nt` Q2_0 route has measured 52-66 G MAC/s. Neither number is a guess --
 one is this probe, the other is the slot-5 gate.
+
+## NTBENCH's 1282x is a cold-cache artifact and is not evidence for the routing change
+
+Running the existing `IN2_NTBENCH` probe to price the batched `in2_matvec_quant_nt` Q2_0 route before routing the down through it:
+
+```
+NTBENCH three nt=1: 1,514,575.0 us   one nt=3: 1,180.7 us   speedup 1282.78x   max|d| last row 6.442e+09
+```
+
+1.5 seconds for the first configuration against 1.2 ms for the second is not a 1,282x algorithmic win -- it is the first call paying page-in and
+cold slab decode while the second runs warm, and `max|d| 6.4e+09` says the comparison is not even between equivalent quantities. This is the
+same shape of mistake as the `MAXPOS 32` early return that produced 2,482 G MAC/s, so it is recorded as an unusable probe rather than quoted.
+
+What **is** usable for the routing decision is the slot-5 gate, taken on the clock and already in this ledger: the CPU reference for the
+Q2_0 down shape (8 experts, M=8, d=2304, DFF=1152) ran 170 M MAC in 3.2 ms = **~53 G MAC/s**, against `dot_row_q2_0`'s **12.6 G MAC/s** in
+`tools/q20_dot_bench.c`. That is a 4x gap between two functions in the same tree on the same format, and it is the reason routing is worth
+doing -- with the caveat stated plainly: the 53 G figure was measured at nb=8, and whether the nt route keeps that rate at nb=1 (the shape the
+default lane's per-token down presents) is **unverified**.
+
+So the next experiment is small and gated: an `IN2_DN_NT` switch that sends the default lane's down rows through `in2_matvec_quant_nt` at
+nb=1, checked for identical 16-token ids first and only then timed at 330 tokens. If nb=1 loses the advantage, the answer is not a kernel
+rewrite but a change in what the lane asks for -- positions batched -- which is where the 52-66 G was measured.
