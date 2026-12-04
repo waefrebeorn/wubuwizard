@@ -14693,3 +14693,24 @@ so an int8 dot against int8-quantised activations (AVX-VNNI `vpdpbusd`) raises M
 
 A wrong metric in a bench is worse than no bench: this one was one copy-paste of its output away from justifying a large rewrite on a 25x
 overstatement. Instrumentation lies must be fixed the moment they are caught, even when the fix makes the result less exciting.
+
+### Q8_0 dot: hoisting the per-block scale out of the 32-value loop is numerically identical and speed-neutral
+
+The dot multiplied every 8-value group by a broadcast copy of the block scale (`d`), i.e. 4 vector muls per 32 values. Hoisted to one `mul+fma`
+per block:
+
+```
+before   per_token=0.357s grouped=0.244s gmac_s=39.3->57.3   logit 28.8056
+after    per_token=0.356s grouped=0.239s gmac_s=39.4->58.6   logit 28.8056
+```
+
+**The bench says +0.3%: nothing.** The output is *exactly* unchanged -- logit 28.8056 and the 32-token id hash `371845cc6fbe` are identical to
+the pre-change build. Whole-run wall measured 26.061 / 26.160 s against 27.06--27.9 s earlier in the same session, but that difference cannot
+be attributed to this edit: the bench that times the same instruction sequence moved by 0.3%, so the wall delta is the box, not the kernel.
+
+Kept because it is provably equivalent, removes one rounding per block, and costs nothing; recorded as neutral so no one later reads a 1 s wall
+delta into it. **The Q8_0 dot is at its AVX2 practical ceiling** for this shape (int8 -> int32 -> f32 conversion plus one FMA per 8 values),
+which is consistent with VNNI having measured 0.66x and grouping 1.46x: the CPU arithmetic has no large win left in it.
+
+That closes the CPU-side kernel question for prefill. The remaining lever is the card, and the thing that has never been measured directly there
+is the per-dispatch cost -- every earlier estimate of it (~4 ms per fence) was inferred from wall minus kernel time, never fitted.

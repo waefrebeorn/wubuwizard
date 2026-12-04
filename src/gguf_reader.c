@@ -891,11 +891,15 @@ float in2_dot_q8_0_f32(const uint8_t *row, const float *x, int n_in)
         const __m256 d = _mm256_set1_ps(gguf_f16_to_f32(wubu_f16_from_bytes(blk, 0)));
         const int8_t *q = (const int8_t *)(const void *)(blk + 2);
         const float *xp = x + (size_t)b * 32;
+        /* Scale hoisted out of the 32-value loop: accumulate the block's raw int8 dot, then fold in d once per
+         * block (1 mul + 1 fma) instead of multiplying every 8-value group by a broadcast copy of d. Same
+         * operands, one rounding per block instead of four, and 3 fewer vector ops per block. */
+        __m256 bs = _mm256_setzero_ps();
         for (int j = 0; j < 32; j += 8) {
             const __m128i qb = _mm_loadl_epi64((const __m128i *)(const void *)(q + j));
-            const __m256 qf = _mm256_mul_ps(d, _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(qb)));
-            acc = _mm256_fmadd_ps(qf, _mm256_loadu_ps(xp + j), acc);
+            bs = _mm256_fmadd_ps(_mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(qb)), _mm256_loadu_ps(xp + j), bs);
         }
+        acc = _mm256_fmadd_ps(d, bs, acc);
     }
     float lane[8];
     _mm256_storeu_ps(lane, acc);
