@@ -11015,3 +11015,42 @@ Two facts worth keeping:
 - **The fastest configuration is the most GPU-aligned one.** K+Q8+head, the configuration that leaves the least work on the
   CPU, is the fastest of the three in both rounds. That is the direction the standing directive points, and it is the
   direction the measurements point too -- they agree, which is not always true and is worth saying when it is.
+
+## The loss, actually measured (and it is not the packing)
+
+`IN2_KPARITY` -- which already existed in `wubu_inkling2_fwd.c:3554` and which I should have used instead of inferring
+anything from a token diff -- compares the repacked affine evaluation against the CPU dot on a dispatched row:
+
+```
+KPARITY ty=14 n_in=2304 aff=1.17782998 cpu=1.1778295  rel=4.048e-07    (Q6_K)
+KPARITY ty=12 n_in=2304 aff=0.164650828 cpu=0.1646505  rel=1.991e-06    (Q4_K)
+KPARITY ty=13 n_in=2304 aff=1.35966516 cpu=1.35966492 rel=1.754e-07    (Q5_K)
+```
+
+So the deviation between the card's representation and the oracle is **4.0e-7 (Q6_K), 1.8e-7 (Q5_K), 2.0e-6 (Q4_K)** -- six
+orders smaller than the 1.0-1.5 the broken probe printed, and nowhere near the thing I mistakenly called "impossible".
+
+### Where it comes from, precisely
+
+It is not the packing. Read the two formulas:
+
+- oracle: `d * (sc * q - min)`, block dot summed in float, blocks summed in `double`
+- repack: `a * (q . x) + b * sum(x)` with `a = d*sc`, `b = -dmin*min` stored as f32
+
+Those are algebraically the same expression, and **for Q6_K they are numerically the same too**: Q6_K has no min term, so
+`b = 0` and `a = d` is an f16 widened to f32 exactly. The entire Q6_K deviation is therefore the SUMMATION -- float
+accumulation over 64 blocks, split across four lanes, against the oracle's sequential `double` accumulation.
+
+That means "no loss ever" is reachable for Q6_K and it is a concrete, bounded piece of work, not a hope:
+
+1. sum each 32-product block in float in the oracle's own order (straight 0..31, not four interleaved accumulator lanes);
+2. carry block sums in double-float (two-float) form instead of float;
+3. reduce the lanes in block order rather than `(a0+a1)+(a2+a3)`.
+
+Step 1 makes the block product bit-identical (same operands, same rounded multiply, same order); steps 2-3 make the
+reduction bit-identical to a `double` sum that is rounded to float once at the end. The cost is the SPLIT parallelism, so
+it is a speed-for-exactness trade to be measured, not assumed.
+
+For Q4_K/Q5_K the same argument does NOT hold as written: `a = d*sc` is a float product and `b = -dmin*min` is a float
+product, so rounding enters during the repack itself. Exactness there needs the four scale terms carried separately
+(`d`, `sc`, `dmin`, `min`) as their native f16/int types rather than pre-multiplied into two floats.
