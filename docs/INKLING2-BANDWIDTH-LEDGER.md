@@ -14910,3 +14910,29 @@ GPU arm ids identical with rc=0.
 identical ids, and an unexplained race that keeps it out. Next step is a race hunt with `helgrind`/`-fsanitize=thread` on the GPU arm, not
 another timing -- and the buffer sizing should be renamed to the tile constant regardless, because two constants that "happen to be equal"
 are a defect waiting for the first person to change one of them.
+
+### RETRACTION: the "4x buffer overrun" was mine, not the tree's
+
+The previous entry claims the output and sum(x) buffers were sized for 8 tokens, so a 32-wide tile overran them 4x. That is **wrong**, and the
+arithmetic in the code itself refutes it:
+
+```
+out = VK_LANE_MAX_ROWS  * 4 * VK_MULTI_MAX = 4 * 8 * MAX_ROWS   = 32 * MAX_ROWS
+sx  = (VK_LANE_MAX_IN/16) * 4 * VK_MULTI_MAX = 4 * 8 * (MAX_IN/16) = 32 * MAX_IN/16
+```
+
+The `* 4` was invisible to me because I read `* VK_MULTI_MAX` and stopped. Capacity is already 32 tiles' worth, so a TOK=32 shader fits exactly
+-- which is also why the segfault survived my "fix": I raised the allocations to 41 MB (4x more VRAM, no change in behaviour) and the crash
+continued, exactly as it would if buffers were never the problem.
+
+What is real, and is a fragility rather than a bug: `out` and `sx` are sized from `VK_MULTI_MAX` (another kernel's cap) multiplied by a
+stray 4, and the two happen to land on the tile width. Anyone who raises `VK_BT_TOK` past 32, or lowers `VK_MULTI_MAX`, silently loses that
+coincidence. The gate at lane:1404 has the same shape (`nn * n_in > VK_LANE_MAX_IN * 8`) -- adequate today, meaningless as documentation.
+
+**So the crash cause is still unknown, and three explanations are now dead by reading the code, not by guessing:** not a fence race (the
+batched path submits, waits on the fence, resets, then copies back, all under the lane mutex), not concurrent entry (the mutex serialises it),
+and not a staging overrun (capacity is 32 tiles). What remains is the shader at TOK=32 (its `part[WG*TOK]` shared tile and 32-deep `acc[]`
+both grow 4x) or an engine-side shape the wider chunk newly engages.
+
+Lesson recorded: I read `* VK_MULTI_MAX` and concluded a size, without checking the factor beside it. A buffer size must be read as the whole
+expression, and a claim of "overrun" must be backed by the two numbers compared explicitly -- capacity vs need -- not by the name of a constant.
