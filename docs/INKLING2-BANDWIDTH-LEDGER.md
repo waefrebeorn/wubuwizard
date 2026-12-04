@@ -10839,3 +10839,28 @@ the activation, and the host also memcpys the activation into `L.act` before eve
 so `sx` must move into a device dispatch (or into the matvec kernel itself). Until that exists, every projection pays two
 host touches regardless of how the command buffer is organised. That is the next piece of work, and it is a shader change,
 not a plumbing change.
+
+## Dead end recorded and deleted: device-side sum(x)
+
+The hypothesis was that the host's `wubu_k_sumx` (one 128-float write per dispatch) was a CPU touch keeping every
+projection at CPU speed. Built as `shaders/q8_gemm_lsx.comp` -- each workgroup fills an 8 KB shared table from the
+activation already in VRAM, so the host writes nothing.
+
+```
+host sx    nn=1  165.8 us/call
+device sx  nn=1  222.9 us/call     (+34%)
+parity host-sx vs device-sx: max abs 1.323e+03  scale 9.542e+02  rel 1.386e+00
+```
+
+It was slower AND wrong, so it was deleted rather than tuned. Two lessons worth more than the kernel:
+
+- **The host touch was never the cost.** 128 floats is ~0.5 KB against a 19.7 MB weight stream. Removing it cannot matter,
+  and paying a barrier per dispatch to remove it is a net loss at these shapes. Future residency work must attack the
+  *weight stream*, not the activation hand-off.
+- **A sum over 16 values looks trivially portable and is not.** The shader's per-workgroup table and the host's per-window
+  table should be identical arithmetic; they were not, which means the disagreement is in indexing or in the ab
+  coefficients for ty=14, and a real difference was hiding behind an "obvious" refactor. Anything that recomputes a
+  quantity in a second place needs a parity gate before it needs a speed claim.
+
+The measured wall stands unchanged: the Q6_K GEMV is bandwidth-bound at 106 GB/s (~55% of this card), and it re-streams the
+full weight for every activation, which is why `nn=8` buys 3.6%. The win has to come from weight-stationary reuse.

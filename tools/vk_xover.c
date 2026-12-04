@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#include <math.h>
 
 extern int wubu_vk_matvec(long long tensor_id, const void *rows, int ty, int n_rows, int n_in, const float *x, float *y);
 extern int wubu_vk_matvec_multi(long long tensor_id, const void *rows, int ty, int n_rows, int n_in,
@@ -79,6 +80,9 @@ int main(int argc, char **argv)
         }
         printf("wubu_vk_matvec (nn=1 path) %8.1f us/call  = %8.1f tok/s equivalent\n", best * 1e6, 1.0 / best);
     }
+    /* NOTE: a device-side sum(x) variant (q8_gemm_lsx.comp) was built, measured and DELETED. It removed the host's
+     * 128-float write but added a shared-memory fill plus a barrier per dispatch: 222.9 us against 165.8 us for the same
+     * dispatch, and it did not even reproduce the host result. The host touch it removed was never the cost. */
     free(w); free(X); free(Y);
     return 0;
 }
