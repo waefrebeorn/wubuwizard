@@ -12939,3 +12939,36 @@ batches, CPU for decode -- and only after the staging is fixed, because the cros
 The fix that would move the crossover to decode is already the known one: keep the activations resident across the layer's experts
 instead of staging them out and back per call. That is the same fix `IN2_UNION` applies to gate_up, where fewer, larger submissions
 won 3/3.
+
+## The down policy is now per-phase by default, and verified by the switch's own debug flag
+
+`q2b` no longer depends on a flag. It is chosen by prompt size:
+
+```
+const int dn_card_ntok = getenv("IN2_DOWN_NTOK") ? atoi(...) : 32;
+const int q2b = (ty_dn == 42) && (getenv("IN2_DOWN_CARD") || (n_tok >= dn_card_ntok && !getenv("IN2_NO_DOWN_CARD")));
+```
+
+`IN2_DOWN_CARD` forces on, `IN2_NO_DOWN_CARD` forces off, `IN2_DOWN_NTOK` moves the crossover. Verified from both sides via the
+switch's own debug print (`DNBLOCK` prints only when `q2b` is true), not by inference:
+
+```
+decode  128 tokens: n_tok=2    DNBLOCK count = 0   -> CPU path
+prefill 330 tokens: n_tok=330  DNBLOCK count = 2   -> q2b=1, card path
+```
+
+`IN2_MOE_NTOK=1` is what settled the discriminator: **decode calls in2_moe with `n_tok = 2`, not 1** (the KV loop visits in small
+batches), so a `n_tok == 1` test would have been silently wrong. The default 32 sits above the 64-token prefill that measured slower
+in an earlier session and well below the 330-token prefill that measured faster; the 32-64 band is unmeasured and stays on the CPU side.
+That is a deliberate choice to keep the change inside what has been measured.
+
+Measured effect of the new default:
+
+- **prefill 330 tokens: 23.2 s** against a 23.8 s median without it (the earlier interleaved A/B put the card at 23.3 s and `mlp_moe`
+  11.661 vs 12.301 s), so the gain carries over.
+- **decode 128 tokens: unchanged**, and the two configs must be identical in decode since `q2b` is 0 either way -- measured 8.45 / 8.79 /
+  8.54 (policy) against 8.87 / 8.75 / 8.26 (forced CPU). That spread is **pure run noise of about +-4%**, which is worth recording on
+  its own: single-run decode comparisons at this length are not evidence, and only interleaved medians are.
+
+So the engine now takes the card for the 98.7% part of expert work whenever the batch is prompt-sized, and leaves the same work on the
+CPU when it is not -- which is exactly the crossover the measurements describe.

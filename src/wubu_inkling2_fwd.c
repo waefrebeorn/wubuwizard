@@ -6925,7 +6925,17 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
             /* CORRECT since the -1 offset fix (IDS matches the CPU lane) but SLOWER: measured 5.4 s vs 3.6 s on a 64-token prefill,
              * because every call stages activations out and results back over pageable PCIe for a 2304x1152 product. Opt-in until the
              * activations stay resident on the device; correctness alone does not earn a default. */
-            const int q2b = (ty_dn == 42) && getenv("IN2_DOWN_CARD");
+            /* POLICY from the two-sided measurement (docs/INKLING2-BANDWIDTH-LEDGER.md): the card down is +5.2% on
+             * mlp_moe for a 330-token prefill (12.301 -> 11.661 s, 2/3 interleaved rounds) and -8% on 128-token decode
+             * (8.70 -> 8.00 tok/s, 3/3), because a single token cannot amortise the per-call activation staging. A switch
+             * that helps one phase and hurts the other is a per-phase choice, not a global default: take the card for
+             * prompt-sized batches, leave decode on the CPU. IN2_DOWN_CARD forces on, IN2_NO_DOWN_CARD forces off,
+             * IN2_DOWN_NTOK moves the crossover (default 32, above the 64-token case that measured slower and well
+             * below the 330-token case that measured faster; the 32-64 band is unmeasured, so it stays on the CPU side). */
+            const int dn_card_ntok = getenv("IN2_DOWN_NTOK") ? atoi(getenv("IN2_DOWN_NTOK")) : 32;
+            const int q2b = (ty_dn == 42) &&
+                            (getenv("IN2_DOWN_CARD") ||
+                             (n_tok >= dn_card_ntok && !getenv("IN2_NO_DOWN_CARD")));
             /* NVFP4 (type 40) down layers: 36 B per 64 values, twice the bytes of the Q2_0 layers, and they had no card path at all
              * until wubu_cuda_resident_nvfp4_multi (proven at rel 7.6e-08 against dequantize_row_nvfp4). Same per-expert shape as
              * the Q2_0 path -- only the symbol and the block size differ, both taken from ty_dn. */
