@@ -44,10 +44,11 @@ static const char *const iq_spv[6] = {
     "shaders/iq2_group.spv", "shaders/iq2xs_group.spv", "shaders/iq2s_group.spv", "shaders/iq1s_group.spv",
     "shaders/q2_0_gemm.spv", "shaders/q2_0_gemm_m.spv"
 };
-/* Batched (4-row) variants, same slot order. Only the formats whose blocks carry a sign table have one: IQ1_S/IQ2_S
- * decode signs inside their grid words, so hoisting the grid read there would mean a second decoder per format. */
+/* Batched (4-row) variants, same slot order. IQ1_S and IQ2_S decode signs inside their grid words, so they cannot use the
+ * xxS-shaped POS_MAIN; IQ1_S has its own position main (IQ1S_POS_MAIN in the generator) which decodes the 12-word block
+ * once and multiplies it against four activation rows. IQ2_S still has none. */
 static const char *const iq_spv_np[5] = {
-    "shaders/iq2_group_np.spv", "shaders/iq2xs_group_np.spv", NULL, NULL, NULL
+    "shaders/iq2_group_np.spv", "shaders/iq2xs_group_np.spv", NULL, "shaders/iq1s_group_np.spv", NULL
 };
 static int iq_slot(int ty) {
     switch (ty) { case 16: return 0; case 17: return 1; case 22: return 2; case 19: return 3; case 42: return 4; }

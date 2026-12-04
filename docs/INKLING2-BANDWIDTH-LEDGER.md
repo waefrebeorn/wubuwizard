@@ -13350,3 +13350,31 @@ single-position output exactly before any of it is trusted.
 Regeneration is now byte-stable: `git status` after `python3 tools/gen_iq2_shader.py --type iq1s` shows only the new `_np` files, so
 the committed `iq1s_gemm.comp` / `iq1s_group.comp` reproduce exactly from the generator. Reference ids unchanged:
 `34921 198 220 150644 220 16 13 220`.
+
+## The IQ1_S position kernel is CORRECT in the 4-row parity gate (rel 1.2e-7); its speed number there is confounded
+
+`iq_spv_np[3]` is now `shaders/iq1s_group_np.spv`, so `wubu_vk_iq_group_np` -- which already existed, gated on `IN2_VK_EXPS` and
+`n_pos == 4`, staging four activations with `quant_act_at` at `astride`/`asstride` strides -- can dispatch it. The existing
+`IN2_NP_BENCH` path runs the shipped 1-row lane and the 4-row np lane on the SAME activation replicated four times, which is exactly
+the parity test this kernel needed:
+
+```
+NPBENCH ty=19 exps=8 n_out=2304 | max|d| 7.812e-03 rel 1.205e-07 | G0 1038.6069  Y0 1038.6069   rc=1/1
+NPBENCH ty=19 exps=8 n_out=2304 | max|d| 7.812e-03 rel 1.115e-07 | G0 -21445.2734 Y0 -21445.2754 rc=1/1
+NPBENCH ty=19 exps=8 n_out=2304 | max|d| 1.172e-02 rel 1.546e-07 | G0 -15068.6191 Y0 -15068.6191 rc=1/1
+NPBENCH Y4[0]=1038.6069 matches G[expert 0 row 0]=1038.6069 (|d|=0.000e+00)
+NPBENCH rows: 1038.6069 1038.6069 1038.6069 1038.6069      <- all four rows equal, as they must
+```
+
+`rel 1.1e-7` to `1.5e-7` on values of order 1e4, four identical rows, both lanes reporting success, and the 1-row lane shown
+DETERMINISTIC across repeat calls before the comparison -- so this is f32 rounding, not agreement by accident.
+
+**The timing in that same output must not be quoted as a win**: `1row 79603 us | 4row 1460 us | ratio 0.02` says a four-row call
+finished 50x faster than a one-row call, which is not a property of the arithmetic. The 1-row lane in that harness is dominated by
+per-call staging/upload (its 78-80 ms is roughly CPU rate for 42.5 M MAC, i.e. it is not demonstrating card throughput there), while
+the np call reuses one submission. The only honest reading is: **the 4-row kernel is numerically right and, at 1.46-1.56 ms warm,
+it is doing 4 x 42.5 M MAC in about the time a single submission costs.** Whether that is faster *in situ* is the next measurement
+and it has to be an interleaved A/B on the grouped gate_up, exactly as the down graft was judged.
+
+Still true and worth keeping in view: gate_up is 69-80% of expert work in every lane measured, so this kernel is where the remaining
+time is -- and it is still not called by the engine outside the bench.
