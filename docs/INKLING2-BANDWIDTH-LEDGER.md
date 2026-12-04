@@ -14487,3 +14487,35 @@ __expf_fma                         0.93%
 
 **The next target is the sliding-window attention block, not the projections.** It is 25% of a run whose dots are already off the CPU, and it is
 the natural companion to the KV head copies next to it -- both are per-layer attention work that the lane has no entry for at all.
+
+### Line-level attribution of the 25%: it is the QK dot loop, with double accumulation on purpose
+
+Profiling needed `-g` (the binary had no line info), and `perf annotate` then named the hot lines inside `in2_layer_sliding`:
+
+```
+5.96%  wubu_inkling2_fwd.c:4676   <- the AVX2 loop of in2_attn_dot
+2.93%  wubu_inkling2_fwd.c:4649   <- in2_saxpy_avx2 (the P*V accumulation)
+2.64%  wubu_inkling2_fwd.c:5534   <- logits = dot(qa,kb)*inv_sqrt_hd + bias[..]
+2.58%  wubu_inkling2_fwd.c:5529   <- in2_kv_k_head (the K gather)
+2.58%  wubu_inkling2_fwd.c:5529
+1.96%  wubu_inkling2_fwd.c:4693
+```
+
+The loop is `for t (query) { for hh (head) { for j (key in window) { dot(qa, kb, HD) } } }`, so every K vector is re-read once per query
+token. Two facts decide what can be done:
+
+1. **Double accumulation is deliberate and must stay.** `in2_attn_dot` accumulates in `double` because QK products reach ~1e5 before the
+   `1/sqrt(HD)` scale; the file records that switching it to float moved the final logit 27.1610 -> 25.0769. That is a parity break, not a
+   pessimisation, so the 4-wide `__m256d` shape is not a mistake to be "fixed" -- and it was already measured as no faster anyway
+   (8,021 vs 8,041 ms at a 5-token prefix). A conclusion about this dot has to name the context length: at 5 tokens it is invisible, at 330
+   it is a quarter of the run.
+
+2. **The K re-read is the real inefficiency.** Each of the 330 query tokens walks the whole window independently, so K traffic is O(n^2) in
+   the batch while the arithmetic is O(n * window). The standard answer, and what llama.cpp's `FLASH_ATTN_EXT` with a per-layer
+   `sliding_window` does, is to tile the query dimension and keep the K block resident while several queries consume it -- online softmax
+   per tile, one pass over K per tile instead of per query.
+
+So the plan for the next pass, in order: (a) tile queries by 4-8 and hold their K/Q in registers, running online softmax across the tile;
+(b) keep the double accumulation inside the dot and keep `in2_softmax_sink` as the single owner of the softmax semantics; (c) gate on the
+same thing the rest of the engine uses -- id and logit at a fixed prompt (28.8056 / 220 at 330 tokens), with `rel_max` against the f32 path
+for the dot itself. Nothing about the mask or the sink logic changes; this is a loop-order and data-reuse change inside the window.
