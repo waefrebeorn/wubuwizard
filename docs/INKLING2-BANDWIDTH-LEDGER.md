@@ -12214,3 +12214,39 @@ its arithmetic.
 So the lever is not batching, and it is not bandwidth. It is **a GPU GEMM that is not issue-latency bound**, used for the
 expert matvecs. The grouped MoE path remains worth having -- 1.55x on the gate_up phase is real -- but it is a 1.5x step on a
 path to a 70x target, and it must not be sold as the fix.
+
+## A real tile sweep at last, and it says geometry is not the wall
+
+Every previous "tile sweep" in this ledger was inert: `mul_mm_i8_nv2.comp` declares its tile as
+`const int TM = 128; const int TN = 256;` with **no `constant_id`**, and `tools/gemm_i8_bench.c` never sets
+`VkSpecializationInfo` -- it does not even mention `GEMM_TM`/`GEMM_TN` beyond a comment. So the five "TM/TN" runs that came
+out within 1.5% of each other were measuring the same shader five times. Recorded because a flat curve was briefly read as
+"tiling does not matter", which is not what those runs showed.
+
+A genuine sweep, compiled per variant (`glslangValidator` on edited copies) and benched on the same `12288x2048x1650` int8
+projection:
+
+```
+TM= 64 TN= 64 : 256.4 us/token
+TM= 64 TN=128 : 217.4
+TM=128 TN= 64 : 232.3
+TM=128 TN=128 : 207.0
+TM=128 TN=256 : 205.8   <- best, unchanged from the shipped tile
+TM=256 TN=128 : 210.9
+```
+
+Best 128x256 = **121.9 G MAC/s**, worst is 1.24x off. So the shipped tile was already the best of six and the whole range spans
+1.24x. Two hypotheses die here:
+
+- **Register spilling of the accumulator** would punish the LARGE tiles hardest and favour 64x64; 64x64 is the SLOWEST. Dead.
+- **Tiling** in general cannot be the wall when a 16x range of tile area moves the number by 24%.
+
+What is left is the cooperative-matrix path itself in this driver -- the cost scales with output elements x K almost
+independently of how they are arranged, which is what a fixed per-slab decomposition looks like from outside. At 120-122 G MAC/s
+the card is 2.7x the CPU's 45 G MAC/s and ~0.25% of its INT8 capability, so the remaining headroom is real but it is not in
+tile geometry, and the next attempt should measure per-iteration cost inside the kernel (K-loop instrumentation) rather than
+sweep shapes again.
+
+Practical note for the next session: to sweep tiles, edit the `const int TM/TN` lines and recompile, because the bench's
+`GEMM_TM`/`GEMM_TN` variables are decorative. Converting them to real `constant_id`s plus a `VkSpecializationInfo` in
+`wubu_vk_gemm_i8_init` would make the next sweep a loop instead of a code edit.
