@@ -1179,13 +1179,7 @@ static int wubu_vk_matvec_locked(int64_t tensor_id, const void *rows, int ty, in
     const double tc = vk_now();
     memcpy(y, L.out_map, (size_t) nn * (size_t) n_rows * sizeof(float));
     L.copy_s += vk_now() - tc;
-    if (getenv("IN2_VK_STATS")) {
-        static long _n;
-        if ((++_n % 256) == 0)
-            fprintf(stderr, "VKMV disp=%.1f us roundtrip copy=%.1f us n=%ld subs=%ld\n",
-                    L.dispatch_s / (double) (L.dispatches ? L.dispatches : 1) * 1e6,
-                    L.copy_s / (double) (L.dispatches ? L.dispatches : 1) * 1e6, _n, g_vk_subs);
-    }
+
     return 1;
 }
 

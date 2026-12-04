@@ -10962,3 +10962,34 @@ trade this ledger exists to refuse. Two honest paths forward, and they are not t
    to accumulate in the CPU's order (no SPLIT, or a final sequential reduction), and the win survives.
 2. Declare the CPU path no longer the oracle and make the GPU path self-consistent. That is a project-level decision about
    what "correct" means, not a benchmark result, so it is not taken here on the strength of a token-stream diff.
+
+## RETRACTION: "1e-6 drift" and "impossible by construction" were never measured
+
+I wrote that the GPU reproduces the CPU token stream to about 1e-6 and that bit-exact parity is "impossible by
+construction" because the oracle accumulates in `double`. Only the second half of that was read from code
+(`gguf_reader.c:1154` -- `double sum = 0.0; sum += (double)dot_block(...)`). **The 1e-6 figure was inferred from a token-stream
+diff, which is not a measurement of numeric error.** Withdrawn.
+
+The distinction matters, because packing is not a source of loss:
+
+- A Q6_K weight is unpacked from bits to an exact int8, then to a float that represents it exactly. No rounding.
+- Both paths multiply that exact value by the same f32 activation, and a float multiply is correctly rounded, so **both
+  produce the identical product**.
+- So the ONLY place a difference can enter is the REDUCTION: order and precision of summing 64 block dots. Different order
+  or lower precision is a fixable defect, not a law. "No loss ever" is a reachable target: accumulate in the oracle's
+  order, at double or double-float precision, and the float result is the same number.
+
+### The measurement attempt, and why its output was discarded
+
+An env-gated comparison (`IN2_VK_ERR`) was added to the lane: after readback, recompute the first 256 rows on the CPU with
+`in2_dot_q6k_f32` and print the relative error. It printed `rel = 1.5`, `1.0`, with scales of 8.6e8 -- nonsense, because the
+lane's `rows` pointer holds the **repacked int8 panel**, not the raw GGUF Q6_K row the oracle expects. The numbers were
+garbage and are not reported as error; the probe was deleted rather than left in the tree to mislead the next reader.
+
+Correct harness: read the tensor's bytes straight out of the GGUF file and compare the card's output against
+`in2_dot_q6k_f32` on those bytes. Until that exists, the honest statement is narrower:
+
+- measured: the engine is deterministic per configuration (same config, two runs, 0 diff lines);
+- measured: CPU-only and every GPU configuration produce different token streams (18 diff lines at 24 tokens), including
+  the shipped default which puts K-quants on the card;
+- NOT measured: the numeric size of that difference.
