@@ -2001,6 +2001,28 @@ static in2_ph_scope in2_ph_enter(int idx)
  * the CPU owners by tools/iq2_gpu_ab.c (Q8_0 4.799e-07, Q6_K 1.295e-06). Unlike the f16 lane this cannot perturb the
  * arithmetic, because it never widens a weight. */
 static void *g_q_fn[10];
+/* ADAPTER for the nt-aware Q6_K slot (g_q_fn[8]). Slot convention: 0 = all handled, 1 = fall back.
+ * Counters exist because "did it actually run on the card" is not visible from the outside: the lane's own gate can
+ * decline per call, and a silent fallback looks exactly like a slow card. */
+static long g_q6nt_hit, g_q6nt_miss;
+static int in2_q6nt_lane_adapt(long long off, const void *src, unsigned long long nbytes,
+                               const float *X, int nn, int n_in, float *Y, int n_out)
+{
+    (void) nbytes;
+    if (nn <= 0 || !X || !Y || !src) return 1;
+    int all = 0;
+    for (int i = 0; i < nn; ++i) {
+        if (!wubu_vk_matvec(off, src, 14, n_out, n_in,
+                            X + (size_t) i * (size_t) n_in, Y + (size_t) i * (size_t) n_out)) { all = 1; break; }
+        ++g_q6nt_hit;
+    }
+    if (all) { ++g_q6nt_miss; if (getenv("IN2_Q6NT_DBG"))
+        fprintf(stderr, "Q6NT miss nn=%d hit=%ld miss=%ld\n", nn, g_q6nt_hit, g_q6nt_miss); return 1; }
+    if (getenv("IN2_Q6NT_DBG") && ((g_q6nt_hit % 240) == 0))
+        fprintf(stderr, "Q6NT ok hit=%ld miss=%ld\n", g_q6nt_hit, g_q6nt_miss);
+    return 0;
+}
+
 
 static int   g_q_tried = 0;
 static HMODULE g_q_h;
@@ -4109,6 +4131,7 @@ gpu_q_skip:;
                     /* nt-aware lane: the per-token loop streams this tensor's weights once PER TOKEN. Reading them
                      * once for the whole batch is the only change in this session that moves the bytes rather than
                      * their shape, and at nt=5 it is 5x less weight traffic for the same arithmetic. */
+                    if (!g_q_fn[8] && wubu_vk_matvec) g_q_fn[8] = (void *) in2_q6nt_lane_adapt;
                     if (getenv("IN2_GPU_NT") && g_q_fn[8]) {
                         typedef int (*q6nt_sig)(long long, const void *, unsigned long long,
                                                 const float *, int, int, float *, int);

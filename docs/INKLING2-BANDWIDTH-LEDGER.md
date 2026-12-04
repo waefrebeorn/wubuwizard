@@ -9903,3 +9903,32 @@ What the next session needs, in order, before any wiring:
 2. **The crash under `IN2_PHASE` must be caught with gdb**, not guessed at -- that is precisely the lesson from the
    segfault earlier in this ledger, where three of my hypotheses were wrong and the validation layer was right.
 3. Only then measure: `in2_dot_q6k_f32` is 47.61% of prefill, so a working lane is worth up to that much.
+
+## g_q_fn[8] is WIRED and working (hit=1680, miss=0) -- and it lands as a wash, exactly as the economics predict
+
+The slot now fires for real. Two earlier readings were wrong and both came from ambiguous output, not measurement:
+
+- "the lane was never initialised" -- false. `wubu_vk_ready()` self-initialises lazily (L.state, lane:233); `VKEXPS
+  ready=inf` was a stat print, not a readiness signal.
+- "the process died under IN2_PHASE" -- false. With counters in place the same configuration runs to completion, rc=0.
+
+Measured, with the counters added because a silent fallback looks identical to a slow card:
+
+```
+Q6NT ok hit=1680 miss=0        <- every Q6_K matvec handled by the card, no fallback
+TIMING: 1 tokens in 7.7s       <- against 6.4-7.3 s for the scalar-dot default
+```
+
+So the card replaced `in2_dot_q6k_f32` (47.61% of prefill) and the total moved **nowhere, slightly backwards**. The
+arithmetic is unambiguous: 1680 dispatches in ~3.5 s is **2.1 ms per dispatch**, which is the same ~3.6 s the scalar dot
+was costing. One round trip per token per layer cancels the kernel win.
+
+That is now the fourth independent confirmation of the same law, and the first with a wired slot proving the kernel
+itself is fine:
+
+> A dispatch pays when it covers a whole tensor's work; it loses when it covers one token's slice.
+
+The wiring is kept (opt-in via IN2_GPU_NT, default off, counters under IN2_Q6NT_DBG) because it is proven correct and it
+is the harness the real fix plugs into. **The real fix is a batched entry in the lane: one dispatch per tensor per layer
+covering all nn tokens**, which turns 1680 round trips into 24*layers. Nothing else in this engine can close a 216x
+prefill gap while every token pays its own fence.
