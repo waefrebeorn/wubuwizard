@@ -891,3 +891,37 @@ What is missing is only the join, and there are exactly two gaps:
 2. **the MTP block must be run by `wubu_qwen4_layer.c`, not by `wubu_mtp.c`'s qwen3.6-shaped blk40 code.** Qwen4's `blk.40` carries `hc_attn_*`/`hc_ffn_*` tensors, so the existing blk40 sequence (plain gqa + post_attn_norm) does not describe it.
 
 Both are small, and neither is new math -- which is the point of checking first. The one number worth carrying into the wiring: 83% acceptance at `DRAFT_N=2` against 50% at 4, already measured in this tree, which is why 2 is the right default and why the AMD report's 60-79% band is consistent with it.
+
+### The reference does NOT cover Qwen4's MTP block: hyper-connections have no NextN precedent
+
+`wubu_hc_mix`'s signature fixes the shape of the problem:
+
+```
+int wubu_hc_mix(const float *x, const float *gamma, const float *w_down_inject, const float *w_up,
+                float *mixed, float *inject_out, float *scratch,
+                int n_embd, int hc, int hc_lr, float eps);      // Qwen4: n_embd 2048, hc 4, hc_lr 256
+```
+
+Qwen4's attention and FFN do not run on a single 2048-vector: they run on **`hc` parallel streams** (4 x 2048 = 8192), which `hc_mix`
+collapses for the block and `hc_combine` re-injects into. The trunk's own output path is the same idea (`output_hc_norm` is 8192 wide, and
+`h_nextn` in the reference's sense is that hc-wide residual).
+
+The MTP entry point, however, produces a **single** 2048-vector: `concat = [e_norm ; h_norm]` then `eh_proj` -> 2048. So before the block can run,
+that vector has to become 4 streams, and the writer of that expansion is not in any reference:
+
+- llama.cpp PR #25589 is **qwen3next**, which has no hyper-connections at all -- it applies `shared_head_norm` to a flat n_embd hidden and calls
+  `output`;
+- Qwen4 replaces both ends with `hc_head_*` and `output_hc_*`, and there is no upstream MTP code for that architecture (searched; none).
+
+**So the honest status of Qwen4 MTP is: the tensor inventory and the algorithmic skeleton are known, and the hyper-connection handling is
+underdetermined.** Two readings exist and they differ numerically:
+
+1. **replicate** -- every stream starts as the same `eh_proj` output, `streams[s] = cur`, then run the layer and mix with `nextn.hc_head_*`;
+2. **inject** -- one stream carries `eh_proj`, the others start at zero, and the layer's `hc_mix` is what blends them.
+
+Nothing in the file names or shapes distinguishes them, and no reference exists to break the tie. That makes it an **experiment with a
+falsifiable gate**, not an implementation task: run both readings against a frozen trunk and keep the one whose draft argmax agrees with the
+trunk's argmax on the token the trunk just consumed. The wrong reading will disagree, because a draft head that mis-handles the residual plumbing
+cannot reproduce the trunk's own next-token distribution.
+
+This is recorded so the next session does not spend its time looking for a reference that does not exist, and does not pick a reading by taste.
