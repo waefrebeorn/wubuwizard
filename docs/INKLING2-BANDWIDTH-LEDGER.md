@@ -13035,3 +13035,53 @@ The instrument lesson is the important one and it cost an hour: **an `inkling_ge
 subsequent timing by 3-10x, and it looks exactly like a code regression.** `pgrep -x inkling_gen` returning 1 is not "a benchmark is
 running", it is "this measurement is void". And `nvidia-smi --query-compute-apps` showed *no* apps while 2444 MiB was still held, so
 free-VRAM alone is not a sufficient check either.
+
+## Zero amortisation, proved at two lengths: prefill re-reads the whole active weight set once PER TOKEN
+
+`IN2_PHASE=1`, `PHASE_BYTES` reports the bytes the quant kernels touch:
+
+```
+165 tokens:  TOTAL=151.5 GB
+660 tokens:  TOTAL=606.2 GB
+```
+
+151.5/165 = 918.2 MB/token. 606.2/660 = 918.5 MB/token. **The same number to three digits across a 4x range of prompt length.**
+
+That is the whole prefill problem in one line: the engine reads its entire active weight set **once per token**, so prompt
+processing gets no amortisation at all. A batched prefill reads the same set **once for the whole prompt**:
+
+```
+today   660 tokens -> 606 GB of weight traffic
+batched 660 tokens -> ~0.92 GB          (the same set, read once)
+                                 ratio   ~660x
+```
+
+And the arithmetic of what that buys, using rates already measured on this box:
+
+- traffic at the DRAM's own ~50 GB/s: 0.92 GB = **18 ms** (currently 606 GB = 12 s at 50 GB/s, which is why the observed 127 G/s
+  effective rate is issue/latency-bound rather than bandwidth-bound)
+- compute: 660 tokens x ~2.4 G active MAC = ~1.6 T MAC at the measured 880-960 G MAC/s => **~1.8 s**
+- so batched prefill lands in the **1.8-2.0 s range for 660 tokens = 330-360 tok/s**, against 43.6 s / 15.1 tok/s today
+
+Even a 5x miss on that estimate beats the current 14.7 tok/s by an order of magnitude, and it is the same shape as the external
+reference: RTX 5050-class hardware runs a 35B-A3B at 970-1000 tok/s prefill, and the external 2x3090 Strata run shows prefill rising
+680 -> 3440 tok/s as the prompt grows (680 @2K, 2550 @16K, 3440 @64K, 3540 @128K). **Rising is the signature of amortisation; ours is
+flat, which is the signature of its absence.**
+
+### The change this implies, stated precisely
+
+The engine already owns every piece except the kernel:
+
+1. `wubu_moe_group_pairs` buckets the routed tokens per expert (already gates 200/200 trials, `make moe_group_gate`).
+2. `in2_matvec_quant_rows` already takes a multi-token row block on the CPU path, and the Vulkan lane's `matvec_multi` accepts
+   `nn <= VK_MULTI_MAX = 8`.
+3. What is missing is one tiled **GEMM with M = n_tok** (up to ~330-4096, llama.cpp uses ubatch 4096) that reads an expert's slab
+   once and multiplies every token routed to it, instead of M separate matvecs.
+
+`VK_MULTI_MAX = 8` is the specific reason the earlier lane batch lost: at 330 tokens the average group is **22.6 tokens per expert**,
+so only groups of 8 or fewer could be offered and the rest fell back. Raising that cap is not the fix on its own -- the fix is a
+GEMM whose M dimension is the group size, with the weight slab loaded once into a tile and reused across all M rows.
+
+Order of work: down first (98.7% of expert time), then gate_up. Gate on bit-exactness against the CPU per-expert path at M=8 (the
+existing `IN2_ROWS_GATE` already does exactly this and reports `max_abs=0.000e+00`), then at M=22 and M=330 against a CPU grouped
+reference, then wire `n_tok >= 200` to prefer it.
