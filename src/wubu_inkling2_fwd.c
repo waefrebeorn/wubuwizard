@@ -923,9 +923,9 @@ static int in2_moe_chain_visit(gguf_ctx *ctx, wubu_in2_layer_t *L, const int *id
         if (getenv("IN2_MOE_CHAIN_DBG")) {
             static long n0, n1, n2, n3;
             if (rc == -7) ++n0; else if (rc == -10) ++n1; else if (rc == -2) ++n2; else if (rc) ++n3;
-            fprintf(stderr, "CHAINDIM down n_dims=%d dims=", L->down.info->n_dims);
+            fprintf(stderr, "CHAINDIM down ty=%d n_dims=%d dims=", L->down.info ? L->down.info->ggml_type : -99, L->down.info->n_dims);
             for (int _i = 0; _i < L->down.info->n_dims; ++_i) fprintf(stderr, "%lld ", (long long) L->down.info->dims[_i]);
-            fprintf(stderr, " gate_up n_dims=%d dims=", L->gate_up.info->n_dims);
+            fprintf(stderr, " gate_up ty=%d n_dims=%d dims=", L->gate_up.info ? L->gate_up.info->ggml_type : -99, L->gate_up.info->n_dims);
             for (int _i = 0; _i < L->gate_up.info->n_dims; ++_i) fprintf(stderr, "%lld ", (long long) L->gate_up.info->dims[_i]);
             fprintf(stderr, "\n");
             fprintf(stderr, "CHAINRC rc=%d ty=%d grows=%lld d=%d DFF=%d dn_rows=%d |-7(pending)=%ld -10(dnentry)=%ld "

@@ -9103,3 +9103,24 @@ Consequences, in order of size:
 1. the submission plumbing inside the moe (~49.5 ms) -- one submission per layer instead of a round trip per group;
 2. the head's 17.6 ms, which is already the most efficient part at 26 GB/s;
 3. the kernels themselves, 12.7 ms for 0.406 GB = 32 GB/s -- worth optimising only after 1 and 2 are gone.
+
+## The down on the card, as it stands, is both wrong and slower -- and that is the useful finding
+
+`IN2_DOWN_CARD=1` (the `q2b` gate at fwd.c:6936, `ty_dn == 42` into the Q2_0 slot) is the existing "down on the card"
+path. Measured, 128 tokens, `IN2_PHASE=1`:
+
+| | moe | tokens |
+|---|---|---|
+| down on CPU (default) | **7.964 s** | correct |
+| `IN2_DOWN_CARD=1` | **10.474 s** | **all zeros** |
+
+So it is 31% *slower* and produces nothing. The two causes are in the source, both already commented there by earlier
+work: the card was handed **raw f32 activations** while the host oracle quantises them to int8 in 32-element Q8_0 blocks
+(hence the ~1% answer), and an expert at element offset 0 must add 0 rather than `gguf_raw_size(ty,0) == -1`, or every
+18-byte Q2_0 block is read one byte early and the f16 scale fields become random bits (2.46% of which are NaN).
+
+The lesson is structural, not a bug list: **moving a dispatch to the card does not pay unless it removes a round trip.**
+Adding the down to the card as its own submission adds ~24 submits/token to the 55.5 already there, and that cost is
+larger than the CPU work it replaces. The down only becomes a win when it goes into the *same* submission as the
+gate_up and the activation -- which is what the chain is for, and why the chain is the right architecture even though
+its current implementation is not yet token-correct.
