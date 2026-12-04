@@ -14364,3 +14364,43 @@ include/wubu_vk_lane.h:38:  int wubu_vk_matvec(int64_t tensor_id, const void *ro
 shows. Next step, with its own gate: add a batched entry (`const float *X, int n_tok, float *Y`) that keeps the existing single-token path
 as the `n_tok == 1` case, dispatch Q6_K tiles for `n_tok > 1`, and require **identical ids at the same prompt** against the CPU path before
 believing any speed number.
+
+### The batched prefill lane: measured, and it is NOT usable yet (negative result)
+
+The profile said 90.56% of the 27 s prefill was `in2_dot_q6k_f32`, and the lane already had a batched entry
+(`wubu_vk_matvec_multi`, weight-stationary tile, `IN2_GPU_NT`). So the first move was to switch it on rather than write code. Measured
+honestly, it does not work:
+
+```
+330-token prefill, full recompute:
+  CPU (default)                     27.04 s   logit 28.8056   id 220
+  IN2_GPU_NT=1                      29.26 / 31.55 s   logit 29.1787   id 220
+  IN2_GPU_NT=1, chunks of 64        28.78 / 29.52 s   logit 29.1503   id 220
+```
+
+Three separate defects, in increasing order of seriousness:
+
+1. **It is slower than the CPU path it replaces** -- 29 s against 27 s, reproducibly.
+2. **Its result changes with the chunk width** (logit 29.1787 at 8 tokens per dispatch, 29.1503 at 64). A correct batched matmul cannot
+   depend on how the batch is cut. This is the reason not to tune it: the kernel is not faithful, so any speed number it earns would be
+   speed for a different computation.
+3. **Q8_0 was dead code.** `g_q_fn[9]` -- the nt-aware Q8_0 kernel -- was *read* at the dispatch site and **never assigned anywhere**, so
+   that branch could never run. It was invisible because the CPU fallback is correct. Chunking the adapter by type fixed the plumbing
+   (`in2_nt_lane_adapt(ty, ...)` with thin ty=14 and ty=8 wrappers, slot 9 bound when the lane exists); the lane then declines ty=8, so
+   Q8_0 still runs on the CPU. Safe, but no faster.
+
+**What the GPU was actually spending:** `VKLANE dispatch=6384 resident_hits=22168 uploads=73 upload=0.728 s dispatch_time=0.554 s`.
+Dispatch time counts submissions only -- 0.55 s of submission against 28 s of wall means the cost was the per-dispatch round trip, roughly
+4 ms each. Widening the chunks (the change above) cut the dispatch count and did not move the wall time, which is the second piece of
+evidence that the time is not where the counters say.
+
+**Where the profile goes after Q6_K leaves the CPU** (this part is solid and is the map for the rewrite):
+
+```
+CPU, Q6_K on the card:   in2_dot_q8_0_f32 54.49% | in2_layer_sliding 8.14% | kv head copies ~1.4%
+CPU, default:            in2_dot_q6k_f32  90.56%
+```
+
+Prefill is a **chain** of CPU quantised dots, not one hotspot. Moving Q6_K off simply exposes the next format. A prefill lane worth having
+must take the whole chain in one batched pass with one fence per tensor, and it must be gated on exact agreement with the CPU path at a
+fixed prompt -- ids alone are too weak a gate here, because all three variants produced id 220 and only the logits differed.

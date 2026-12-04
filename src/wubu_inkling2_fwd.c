@@ -1961,6 +1961,10 @@ static void in2_parts_dump(void)
     fprintf(stderr, "\n");
 }
 
+/* Public hook: the tool exits with _exit() to dodge the NVIDIA 615 teardown crash, which also skips any atexit
+ * reporting. Anything that used to print at process exit must be callable explicitly before that. */
+void wubu_inkling2_report(void);
+
 static void in2_ph_dump(void)
 {
     if (g_ph_on != 1) return;
@@ -2051,8 +2055,11 @@ static void *g_q_fn[10];
  * Counters exist because "did it actually run on the card" is not visible from the outside: the lane's own gate can
  * decline per call, and a silent fallback looks exactly like a slow card. */
 static long g_q6nt_hit, g_q6nt_miss;
-static int in2_q6nt_lane_adapt(long long off, const void *src, unsigned long long nbytes,
-                               const float *X, int nn, int n_in, float *Y, int n_out)
+/* One core for every quantised type the batched lane can take; `ty` is the whole difference between the slots. It used to
+ * hardcode 14, which is why slot 9 (Q8_0 -- 54% of prefill in the profile) had no adapter at all and g_q_fn[9] was read
+ * but never assigned: the nt-aware Q8_0 path was dead code. */
+static int in2_nt_lane_adapt(int ty, long long off, const void *src, unsigned long long nbytes,
+                             const float *X, int nn, int n_in, float *Y, int n_out)
 {
     (void) nbytes;
     if (nn <= 0 || !X || !Y || !src) return 1;
@@ -2069,10 +2076,10 @@ static int in2_q6nt_lane_adapt(long long off, const void *src, unsigned long lon
         if (Y2) {
             ok2 = 1;
             for (int i = 0; i < nn; ++i)
-                if (!wubu_vk_matvec(off, src, 14, n_out, n_in,
+                if (!wubu_vk_matvec(off, src, ty, n_out, n_in,
                                     X + (size_t) i * (size_t) n_in, Y2 + (size_t) i * (size_t) n_out)) { ok2 = 0; break; }
         }
-        if (Y2 && ok2 && wubu_vk_matvec_tiled(off, src, 14, n_out, n_in, X, nn, Y)) {
+        if (Y2 && ok2 && wubu_vk_matvec_tiled(off, src, ty, n_out, n_in, X, nn, Y)) {
             /* Scale by the vector's own magnitude, NOT per element: dividing by a near-zero element turns 7e-8 of
              * float association into a 9e-3 "error" and sends you hunting a bug that is not there. */
             double scale = 0.0;
@@ -2095,8 +2102,8 @@ static int in2_q6nt_lane_adapt(long long off, const void *src, unsigned long lon
         }
         free(Y2);
     }
-    if (!(use_tiled ? wubu_vk_matvec_tiled(off, src, 14, n_out, n_in, X, nn, Y)
-                    : wubu_vk_matvec_multi(off, src, 14, n_out, n_in, X, nn, Y))) {
+    if (!(use_tiled ? wubu_vk_matvec_tiled(off, src, ty, n_out, n_in, X, nn, Y)
+                    : wubu_vk_matvec_multi(off, src, ty, n_out, n_in, X, nn, Y))) {
         ++g_q6nt_miss; if (getenv("IN2_Q6NT_DBG"))
             fprintf(stderr, "Q6NT miss nn=%d hit=%ld miss=%ld\n", nn, g_q6nt_hit, g_q6nt_miss); return 1;
     }
@@ -2106,6 +2113,13 @@ static int in2_q6nt_lane_adapt(long long off, const void *src, unsigned long lon
     return 0;
 }
 
+
+static int in2_q6nt_lane_adapt(long long off, const void *src, unsigned long long nb,
+                               const float *X, int nn, int n_in, float *Y, int n_out)
+{ return in2_nt_lane_adapt(14, off, src, nb, X, nn, n_in, Y, n_out); }
+static int in2_q8nt_lane_adapt(long long off, const void *src, unsigned long long nb,
+                               const float *X, int nn, int n_in, float *Y, int n_out)
+{ return in2_nt_lane_adapt(8, off, src, nb, X, nn, n_in, Y, n_out); }
 
 static int   g_q_tried = 0;
 static HMODULE g_q_h;
@@ -3955,8 +3969,11 @@ gpu_q_skip:;
                                                 const float *, int, int, float *, int);
                         const double _q0 = (g_ph_on == 1 && omp_get_thread_num() == 0) ? omp_get_wtime() : 0.0;
                         int all = 1;
-                        for (int g = 0; g < nt && all; g += 8) {
-                            const int nn = (nt - g < 8) ? (nt - g) : 8;
+                        /* Chunk at the lane's weight-stationary tile width, not 8. At 8 the run needed 6384 dispatches and
+                         * each costs ~4 ms of round trip, which WAS the whole prefill time (dispatch_time counted only the
+                         * submissions: 0.55 s). Wider chunks are the only way that cost falls. */
+                        for (int g = 0; g < nt && all; g += 64) {
+                            const int nn = (nt - g < 64) ? (nt - g) : 64;
                             const int rc = ((q8nt_sig)g_q_fn[9])((long long)sh.file_offset, src,
                                                                  (unsigned long long)rb8 * (unsigned long long)n_out,
                                                                  X + (size_t)g * n_in, nn, n_in,
@@ -4230,13 +4247,17 @@ gpu_q_skip:;
                      * once for the whole batch is the only change in this session that moves the bytes rather than
                      * their shape, and at nt=5 it is 5x less weight traffic for the same arithmetic. */
                     if (!g_q_fn[8] && wubu_vk_matvec) g_q_fn[8] = (void *) in2_q6nt_lane_adapt;
+                    if (!g_q_fn[9] && wubu_vk_matvec_multi) g_q_fn[9] = (void *) in2_q8nt_lane_adapt;
                     if (getenv("IN2_GPU_NT") && g_q_fn[8]) {
                         typedef int (*q6nt_sig)(long long, const void *, unsigned long long,
                                                 const float *, int, int, float *, int);
                         const double _q0 = (g_ph_on == 1 && omp_get_thread_num() == 0) ? omp_get_wtime() : 0.0;
                         int all = 1;
-                        for (int g = 0; g < nt && all; g += 8) {
-                            const int nn = (nt - g < 8) ? (nt - g) : 8;
+                        /* Chunk at the lane's weight-stationary tile width, not 8. At 8 the run needed 6384 dispatches and
+                         * each costs ~4 ms of round trip, which WAS the whole prefill time (dispatch_time counted only the
+                         * submissions: 0.55 s). Wider chunks are the only way that cost falls. */
+                        for (int g = 0; g < nt && all; g += 64) {
+                            const int nn = (nt - g < 64) ? (nt - g) : 64;
                             const int rc = ((q6nt_sig)g_q_fn[8])((long long)sh.file_offset, src,
                                                                  (unsigned long long)rb14 * (unsigned long long)n_out,
                                                                  X + (size_t)g * n_in, nn, n_in,
@@ -8410,3 +8431,5 @@ int in2_matvec_quant_rows(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
     in2_gemv_rows(nt, n_in, n_out, rb, src, X, Y, dot, ty);
     return WUBU_INKLING2_OK;
 }
+
+void wubu_inkling2_report(void) { in2_ph_dump(); }

@@ -946,6 +946,10 @@ int main(int argc, char **argv)
      * driver tears itself down at process exit -- measured here at 2/12 SIGSEGV and 3/12 hangs after TIMING had already
      * printed. The work is finished and the OS reclaims everything, so skipping atexit is the honest workaround until the
      * driver is 620.70.06+, where the same forum reports it fixed. Keep the flush: stdout is a pipe here. */
+    {   /* restore the phase report the _exit() above would otherwise suppress */
+        extern void wubu_inkling2_report(void) __attribute__((weak));
+        if (wubu_inkling2_report) wubu_inkling2_report();
+    }
     fflush(NULL);
     _exit(0);
 }
