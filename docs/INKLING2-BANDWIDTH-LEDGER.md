@@ -8995,3 +8995,22 @@ Two separate walls, now separated:
 
 So "one fence per dispatch" is worth ~20%, and the moe kernel's own throughput is worth the rest. Both are real; neither
 is the card.
+
+### Chain: third hazard found and fixed, still not token-correct
+
+The act dispatch wrote `A.ac` and the next two command-buffer operations copied `A.ac` -- no barrier between a
+compute write and a transfer read of the same buffer. Fixed (COMPUTE_SHADER/write -> TRANSFER/read). It did not change
+the outcome on its own: the chain still emits zeros, `logit=nan` from token 1. Three hazards in this chain have now been
+real (shared expo table, two copies chained without a barrier, act-write to copy-read), all found by reading the command
+order rather than by profiling, and none of them was the whole story.
+
+What is established about the chain, measured:
+
+- each visit's own output matches the CPU dot on its own activation to 1.4e-3 worst / 2e-4 typical;
+- the first visit of every layer is exact, later visits are not -- the shape of an ordering/aliasing fault, not arithmetic;
+- `eo` goes non-finite at some later visit (dump: 4589 non-finite floats in one segment), while G[0], act[0], y[0] stay
+  finite for 300 visits, so the corruption is localised, not global.
+
+Next time the chain is picked up: dump the full `eo` per visit for the first layer's visits 1..4 and diff element by
+element against the CPU, printing the first differing index. Sampling `y[0]` and a handful of rows hid this for a long
+time.

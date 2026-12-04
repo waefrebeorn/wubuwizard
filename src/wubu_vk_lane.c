@@ -1275,7 +1275,13 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
         vkCmdBindPipeline(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, A.pipe);
         vkCmdBindDescriptorSets(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, A.pl, 0, 1, &A.ds, 0, NULL);
         vkCmdPushConstants(A.cb, A.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc);
-        vkCmdDispatch(A.cb, (tot + 255u) / 256u, 1u, 1u); }
+        vkCmdDispatch(A.cb, (tot + 255u) / 256u, 1u, 1u);
+        /* The act just WROTE A.ac and the next commands READ it (two copies). Without this the copies race the
+         * dispatch: the first visit of a layer survives (a fresh upload drained the queue) and every later visit reads a
+         * partially written activation, which is exactly the shape of the failure -- layer 0 exact, layer 2+ NaN. */
+        VkMemoryBarrier mba = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+        mba.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; mba.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(A.cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mba, 0, NULL, 0, NULL); }
     {   const VkDeviceSize ab = (VkDeviceSize) n_exps * (VkDeviceSize) n_act * 4u;
         VkBufferCopy c1 = { 0, 0, ab }, c2 = { 0, 0, ab };
         /* BOTH copies read the act's output. Chaining them (A.ac -> L.xq -> L.dxq) put a write and a read of the same
