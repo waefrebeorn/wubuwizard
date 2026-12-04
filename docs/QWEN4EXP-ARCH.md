@@ -1163,3 +1163,32 @@ quantized_matmul, eight `wubu_vec_dot_*`), and `src/wubu_moe.c` called `wubu_top
 **What remains for speculative decode:** the block runs, so the next gates are (1) the draft head -- `nextn.hc_head_*` mixer over the
 block's hc-wide residual, to logits; (2) self-consistency: draft argmax must equal the trunk's argmax on the token the trunk just
 consumed; (3) acceptance rate at DRAFT_N=2, measured.
+
+### Layout settled: our streams [hc][n_embd] is upstream's [n_embd, hc] -- confirmed from the reference's view arithmetic
+
+The draft head must consume the block's residual, so the memory order has to be exact. Upstream reshapes to `[n_embd, hc, nt]`
+(ne0 = n_embd fastest) and then collapses the streams with strided views:
+
+```cpp
+ggml_tensor * mixed = ggml_view_2d(ctx0, gated, n_embd, nt, ggml_row_size(type, n_embd) * hc, 0);
+for (int64_t c = 1; c < hc; ++c) {                       // stride = one stream, offset = c streams
+    mixed = ggml_add(ctx0, mixed, ggml_view_2d(..., ggml_row_size(type, n_embd) * hc,
+                                                    ggml_row_size(type, n_embd) * c));
+}
+mixed = ggml_scale(ctx0, mixed, 1.0f / (float) hc);       // mean over streams
+```
+
+`ne0 = n_embd` with the next dimension striding by `n_embd` means **stream-major contiguous** — for one token the bytes are
+`[stream0's n_embd][stream1's n_embd]...`, which is exactly our `streams [hc][n_embd]`. No transpose is needed between
+`wubu_qwen4_layer`'s output and the head; a transpose there would have silently produced a plausible, wrong draft.
+
+Two further details this block fixes, both of which our code must match rather than approximate:
+
+1. **The gate is per-stream, not one scalar**: `gate = w_up @ silu(w_down @ xn / hc)`, so it has the same `[n_embd, hc]` shape as `xn`
+   and `mixed = mean_c(xn_c * sigmoid(gate_c))`. Our `hc_attn_down_inject` at `[8192, 260]` = `[hc*n_embd][hc_lr + hc]` is consistent with
+   that: `lo` is the 256-wide low-rank part and the 4-wide `inject` is one value per stream.
+2. **The collapse is a MEAN (divide by hc)**, not a sum. A sum would scale the block input by `hc` = 4 and no amount of later
+   normalisation would recover the same activations.
+
+So the head is ready to be written against a settled layout. The next edit is bounded: `flat = streams` -> `wubu_hc_mix(flat, nextn.hc_head_norm,
+nextn.hc_head_down, nextn.hc_head_up, mixed, NULL, scratch, n_embd, hc, hc_lr, eps)` -> `output.weight @ mixed` -> logits -> argmax.
