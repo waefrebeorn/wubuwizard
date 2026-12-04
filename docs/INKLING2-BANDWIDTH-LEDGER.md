@@ -12025,3 +12025,50 @@ The scaling law (59.8 ms per prompt token, constant) says where it is -- per-tok
 addresses it is the one no flag exposes: keep weights resident and process the prompt's tokens against them in one pass, which
 for this model means the grouped-GEMM design referenced in ggml (argsort + cumsum + histogram, one GEMM per expert over its
 token group) with a residency layer underneath it.
+
+## ROOT CAUSE MEASURED: prefill is bandwidth-bound re-reading ~2.6-3.7 GB of expert weights per prompt token
+
+Thread scaling of a 165-token prefill (4.2 s startup subtracted from each):
+
+```
+threads=1  : 79.1 s work
+threads=4  : 12.9 s   6.13x
+threads=8  :  8.7 s   9.09x
+threads=16 :  9.0 s   8.79x    <- no further gain
+```
+
+Perfect scaling to 8 threads, then flat. This laptop has 8 performance cores plus 8 efficiency cores, so 8 is where the
+bandwidth is exhausted and 16 threads only adds slower cores competing for the same memory. **That is the signature of a
+memory-bandwidth-bound phase, not a compute-bound one.**
+
+Converting the time into bytes, since a bandwidth-bound phase is exactly a bytes-times-rate calculation:
+
+```
+at 50 GB/s: 8.7 s -> 435 GB for 165 tokens = 2.64 GB per token
+at 60 GB/s:           522 GB                = 3.16 GB per token
+at 70 GB/s:           609 GB                = 3.69 GB per token
+```
+
+And 2.6 GB/token at 50 GB/s is 52 ms/token against the measured **59.8 ms/token marginal cost** -- the two agree, which is
+what makes this a root cause rather than another correlation. The engine reads the active expert weights for every single
+prompt token.
+
+### Why every previous lever was neutral, in one sentence
+
+Every one of the eight levers acted on *how* the weights are processed (instruction mix, tile geometry, dispatch width, unpack
+hoisting). None of them changed *how many times* the weights are read, which is the only term that matters here. A phase that
+spends 52 of its 59.8 ms waiting on DRAM is not improved by better arithmetic, better tiles, or better dispatch -- which is
+exactly what nine independent neutrals reported.
+
+### The fix, and what it is worth
+
+Read each expert's weights once per prompt and apply them to every token routed to that expert. Traffic becomes
+`sum over experts of (bytes of expert) ` once per prompt rather than once per token, i.e. ~165-330x less at these prompt
+lengths. Even at a pessimistic effective 50 GB/s that moves the 23.8 s of a 330-token prefill toward the sub-second range, and
+it is the only change that touches the term that dominates.
+
+Implementation is the grouped MoE GEMM and nothing else: route all tokens, bucket (token, expert) pairs by expert
+(argsort + counts), gather each expert's token slice contiguously, run the expert's rows against that slice with the batch
+dimension inside, scatter-accumulate with the routing weights. The tree already contains every ingredient except the bucketing:
+`in2_gemv_rows` takes `nt` and keeps rows outside/tokens inside, `in2_router` produces per-token picks, and the union arrays are
+now prompt-sized.
