@@ -6930,9 +6930,17 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
              * (8.70 -> 8.00 tok/s, 3/3), because a single token cannot amortise the per-call activation staging. A switch
              * that helps one phase and hurts the other is a per-phase choice, not a global default: take the card for
              * prompt-sized batches, leave decode on the CPU. IN2_DOWN_CARD forces on, IN2_NO_DOWN_CARD forces off,
-             * IN2_DOWN_NTOK moves the crossover (default 32, above the 64-token case that measured slower and well
-             * below the 330-token case that measured faster; the 32-64 band is unmeasured, so it stays on the CPU side). */
-            const int dn_card_ntok = getenv("IN2_DOWN_NTOK") ? atoi(getenv("IN2_DOWN_NTOK")) : 32;
+             * IN2_DOWN_NTOK moves the crossover.
+             *
+             * The crossover was then measured rather than assumed (interleaved, alternating, total wall time):
+             *   40 tok  card 6.6-7.8 s   cpu 5.7-6.0 s   -> CPU 3/3
+             *   64 tok  card 7.9-8.2 s   cpu 7.0-7.5 s   -> CPU 3/3
+             *  128 tok  card 11.6-11.8   cpu 11.3        -> CPU 2/2
+             *  192 tok  card 14.8-15.4   cpu 14.7-15.3   -> tie
+             *  330 tok  card 22.6-23.9   cpu 23.6-24.0   -> card 2/3
+             * So the default is 200: everything at or below the measured tie stays on the CPU, and only batches that
+             * measured a win take the card. */
+            const int dn_card_ntok = getenv("IN2_DOWN_NTOK") ? atoi(getenv("IN2_DOWN_NTOK")) : 200;
             const int q2b = (ty_dn == 42) &&
                             (getenv("IN2_DOWN_CARD") ||
                              (n_tok >= dn_card_ntok && !getenv("IN2_NO_DOWN_CARD")));

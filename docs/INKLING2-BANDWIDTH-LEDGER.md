@@ -12972,3 +12972,37 @@ Measured effect of the new default:
 
 So the engine now takes the card for the 98.7% part of expert work whenever the batch is prompt-sized, and leaves the same work on the
 CPU when it is not -- which is exactly the crossover the measurements describe.
+
+## The down crossover, measured instead of assumed: 200 tokens. My 32 was wrong and the data said so
+
+The policy shipped with a default of 32 chosen from two data points (64 = slower, 330 = faster) with the 32-64 band explicitly
+unmeasured. Filled that band in, interleaved, alternating, total wall time:
+
+```
+ 40 tok   card 7.8 / 6.6 / 6.5 s      cpu 5.8 / 6.0 / 5.7 s      -> CPU 3/3
+ 64 tok   card 8.0 / 7.9 / 8.2 s      cpu 7.5 / 7.2 / 7.0 s      -> CPU 3/3
+128 tok   card 11.8 / 11.6 s          cpu 11.3 / 11.3 s          -> CPU 2/2
+192 tok   card 14.8 / 15.4 s          cpu 15.3 / 14.7 s          -> tie
+330 tok   card 22.6 - 23.9 s          cpu 23.6 - 24.0 s          -> card 2/3
+```
+
+**32 was wrong**: at 40 and 64 tokens the card loses 3/3 and by a wide margin at 40 (6.6-7.8 s against 5.7-6.0 s). The crossover is
+between 192 (a wash) and 330 (a win), so the default is now **200**: everything at or below the measured tie stays on the CPU, and only
+batches that themselves measured a win take the card. `IN2_DOWN_NTOK=0` (or `IN2_DOWN_CARD`) still forces the card for the next
+measurement.
+
+Re-verified after the change, via the switch's own print rather than inference:
+
+```
+ 64-token prefill : DNBLOCK count = 0   -> CPU path
+330-token prefill : DNBLOCK count = 2   -> card path
+128-token decode  : 8.82 tok/s          -> unchanged
+```
+
+The general lesson, which has now bitten twice in one session: **a threshold picked from two points on either side of the effect is a
+guess wearing a number's clothes.** The band between them has to be sampled, and when it is sampled here it moved the threshold 6x.
+
+And the reason a crossover exists at all is the same staging cost measured everywhere else in this ledger: the card path stages
+activations out and results back per call, so it only pays when enough tokens share a round trip. The fix that would collapse the
+crossover to small batches is keeping activations resident across a layer's experts -- the `IN2_UNION` lesson applied to the down
+projection.
