@@ -14319,3 +14319,18 @@ is done (the OS reclaims the 26 B model's mappings). Measured: **6/6 runs exit 0
 `in2_matvec_quant_rows`, `in2_expert_act`) -- implicit declarations assume `int` and default argument promotions, the exact bug class
 that once cost a 1e8 error in this file. The prototypes were already present, ~300 lines *below* their first calls; they now precede every
 use, and the build is warning-free on that front.
+
+### The prefill figure of record, re-measured without `-ffast-math`
+
+The 330-token prefill in this ledger (22.4--23.9 s) was measured with the flag. Feeding the same 330 ids back as a prompt, two runs:
+
+```
+./inkling_gen 1 <330 ids>   (full recompute)
+  run 1: 27.046 s  (0.04 tok/s at prefix 330, logit 28.8056, id 220)
+  run 2: 27.041 s
+```
+
+**27.04 s = 12.2 tok/s prefill**, against 13.8--14.7 tok/s before. So the flag was worth ~13--20% on prefill and ~6% on decode, and
+that is the honest cost of arithmetic that cannot fabricate NaN. The next speed work has to earn that 15% back by getting faster, not by
+re-enabling a flag that can invent values -- and note the GPU lane itself is driver-compiled, so a host `-ffast-math` was never buying
+anything on the shader side; it was buying the CPU-side paths, which are exactly the ones a port is trying to move off the CPU.
