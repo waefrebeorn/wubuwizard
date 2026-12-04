@@ -11866,3 +11866,38 @@ and it does so for the float path as well as the int8 path, with no change to th
 - The Q6_K plane/nibble mapping is genuinely subtle: planes 1 and 3 read `ql + 32`, planes 2 and 3 use the high nibble, and the
   `qh` shift is 0/2/4/6 for planes 0/1/2/3 from the same 16 bytes. A decoded-weight comparison (`q decode: 0/256 differ`) is
   the cheapest way to prove a reimplementation of that layout is right, and it should be the first thing written, not the last.
+
+## RETRACTION: "the CPU dot runs at ~380 G MAC/s" was arithmetic I never measured, and it is wrong by 8x
+
+Earlier in this ledger I wrote that the CPU quantised dot sustains ~380 G MAC/s and is therefore 3x faster than the GPU's
+cooperative-matrix kernel. **That figure was not measured.** It came from dividing an assumed AVX2 peak into the run time, and
+then treating the result as a sustained rate. Recomputed from measured quantities:
+
+```
+prefill: 330 tokens, 24.8 s, ~3.4 GMAC/token (the tree's own figure, ledger line ~3856)
+       = 1.122 TMAC in 24.8 s
+       = 45.2 G MAC/s effective, whole model
+  of which the dot kernel is 90.77%  ->  ~41.1 G MAC/s
+GPU measured NV2 int8 kernel          -> 120.5 G MAC/s
+GPU / CPU effective = 2.7x FASTER, not 3x slower
+```
+
+So the comparison I published was inverted. The CPU is **not** 3x faster than the GPU path; it is ~2.7x slower per MAC, and the
+"380 G MAC/s" number appears nowhere in any measurement in this tree -- it was an assumption wearing a measurement's clothes,
+which is precisely the failure mode this ledger exists to catch. `docs` line 3922 records the tree's own earlier conclusion in
+the same direction: "57 GMAC/s of a ~380 GMAC/s AVX2 peak, ALU-bound on unpack" -- 380 was always a *peak*, never a rate.
+
+### What this changes
+
+- The decision "keep the CPU dot, the GPU loses" does not stand. Per MAC, the GPU kernel measured here is 2.7x faster than the
+  effective CPU rate.
+- The decision "cooperative matrix is not worth wiring in" **does** still stand for the narrower claim it was based on: it does
+  not beat the GPU's own GEMV path (160 ms vs 344 ms for that projection). Both can be true; they are different comparisons.
+- The honest open question is therefore: how much of prefill's 90.77% can be served by the formats a GPU kernel already handles
+  (Q6_K int8 is gated and exact), and what happens to the rest (IQ2_XXS / IQ1_S, which are unpack-heavy in a way that is
+  awkward on a SIMT machine but not impossible).
+
+### The rule this is a reminder of
+
+A rate is only a rate if a timer produced it. Any figure that comes from dividing a spec-sheet peak into an elapsed time is a
+*utilisation*, and it must be labelled as one, with the peak it was divided by named.
