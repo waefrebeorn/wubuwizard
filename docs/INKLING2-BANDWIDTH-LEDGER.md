@@ -12520,3 +12520,35 @@ fence-per-call.
 Both halves are now measured rather than assumed, which is what this thread needed:
 - **CPU grouped: 1.55x** (`0.360 -> 0.238 s`), exact by construction, no lane required.
 - **Lane batched: exact but 0.73x** -- blocked on staging, not on capability.
+
+## Attribution: the IQ1_S expert path never reaches the lane at all (`EXPGPU try=0`), so the 57% is CPU
+
+Two runs, 260-token prefill, phase counters on:
+
+```
+default        : mlp_moe=11.64 s   EXPGPU try=0 nosym=0 noraw=0 nomap=0 ok=0   VKLANE resident_hits=16086
+IN2_GPU_EXPS=1 : mlp_moe=10.75 s   EXPGPU try=0 nosym=0 noraw=0 nomap=0 ok=0   VKLANE resident_hits=16086
+```
+
+`EXPGPU try=0` means the IQ1_S expert offload is **never attempted**, with or without its flag: not declined after a symbol
+check, not declined for a missing mapping -- never entered. So the expert gate_up/down for the type that holds most of the file is
+**entirely on the CPU**, and the 57% phase this session has been aiming at is CPU work.
+
+That also clarifies the earlier lane A/B (lane on 24.5 s / moe 16.06 vs `IN2_NO_GPU=1` 35.8 s / moe 25.62): the 1.6x did not come
+from the IQ1_S experts, because they never touch the lane. It came from the other types the MoE phase touches (and from whatever
+else `IN2_NO_GPU` disables), which is worth its own attribution later.
+
+### What that makes the next unit
+
+Not the lane -- the **CPU grouped path**, which is already measured on this exact data:
+
+```
+per_token 0.360-0.368 s   grouped 0.238 s   = 1.55x, max_abs 0.000e+00 (exact by construction)
+```
+
+Applied to the IQ1_S expert work that is currently 100% CPU, 1.55x on the dominant part of a 57% phase is the honest near-term
+gain: roughly `24.5 s -> ~20 s` of prefill, i.e. 14.2 -> ~17 tok/s, before any lane work.
+
+The graft is the four phases already written down (`docs/INKLING2-BANDWIDTH-LEDGER.md`, "Grouped MoE GEMM: the graft plan"), and
+every piece it needs is now gated: bucketing 200/200, multi-token entry exact at `nt = 8`, grouping stable, and the ordering rule
+for the scatter documented.
