@@ -11449,3 +11449,40 @@ projection would be the activation quantisation to int8 per 32-value block, and 
 It does NOT establish that prefill is faster: the module currently copies the weight panel through host memory on every
 call, so its speed has not been measured and must not be quoted. Next step is the honest one: time the kernel on the panel
 it already holds, without the per-call upload, then compare against the CPU GEMM at M = 330 and 1650.
+
+## The int8 GEMM is exact but SLOW -- and NVIDIA's own numbers say why
+
+Measured with the panel staged once (the per-call upload skipped, so this is the kernel):
+
+```
+12288 x 2048 x 1650 : med 673.79 ms  best 654.19 ms  (61.6 G int8 MAC/s)
+per prefill token: 0.408 ms of this projection
+```
+
+For scale: the plain GEMV path already does 12288 x 2048 in ~97 us per activation, which is ~160 ms for 1650 -- so this
+cooperative-matrix kernel is **~4x SLOWER than the scalar path it was meant to replace**. It is exact (gate passes, bit-
+identical), and it is not an improvement.
+
+A hypothesis tested and REFUTED on the way: that the column-major B load (single bytes 2 KB apart) was the bottleneck. I
+transposed the batch to K-major and it got **worse** (987 ms vs 674 ms), so the load pattern was not the limit. Reverted; the
+gate stayed green through the revert.
+
+### What NVIDIA says, from their own Vulkanised talk
+
+Jeff Bolz, NVIDIA, "Machine Learning in Vulkan with Cooperative Matrix 2":
+
+- `KHR_coopmat` (subgroup scope): **~8 TFLOPS on an RTX 4070** -- against that card's ~116 TFLOPS peak tensor FP16.
+- `NV_coopmat2` (workspace scope, tensor layouts): **~98 TFLOPS on the same card**.
+- And, quotable: *"Memory bandwidth-limited, not designed to get good reuse of memory."*
+
+So the KHR subgroup path is a slow path by design, and the fast path on NVIDIA is `VK_NV_cooperative_matrix2`. That is
+consistent with this card exposing it: `cm_probe` reported `16x16x32` entries with `C=f32`/`C=f16` whose A/B types did not map
+to the plain component enums -- those are the NV coopmat2 tensor-layout entries.
+
+Our 0.12 TOPS is still ~60x below even the 8 TFLOPS KHR figure, so the kernel is ALSO structurally poor (16x16 output per
+workgroup, a 64-deep dependent accumulation chain, no K unrolling, no shared-memory staging). But polishing a subgroup-scope
+kernel against an 8 TFLOPS ceiling that the vendor itself calls the slow path is the wrong investment.
+
+**Decision:** the KHR int8 kernel stays as an exact, gated reference implementation (it proves the int8 tensor path is
+numerically sound on this card, which was worth knowing). The prefill work moves to `VK_NV_cooperative_matrix2`, workgroup
+scope with tensor layouts, where NVIDIA's own slide claims a 12x advantage on the same hardware.

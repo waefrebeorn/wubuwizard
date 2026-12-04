@@ -1692,3 +1692,6 @@ gemm_i8_test: tools/gemm_i8_test.c src/wubu_vk_gemm_i8.c shaders/mul_mm_i8.spv
 
 shaders/mul_mm_i8.spv: shaders/mul_mm_i8.comp
 	glslangValidator -V --target-env vulkan1.3 $< -o $@
+
+gemm_i8_bench: tools/gemm_i8_bench.c src/wubu_vk_gemm_i8.c shaders/mul_mm_i8.spv
+	$(CC) $(CFLAGS) -Iinclude -o $@ tools/gemm_i8_bench.c src/wubu_vk_gemm_i8.c $(LDFLAGS) -lvulkan
