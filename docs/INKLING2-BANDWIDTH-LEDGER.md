@@ -9014,3 +9014,23 @@ What is established about the chain, measured:
 Next time the chain is picked up: dump the full `eo` per visit for the first layer's visits 1..4 and diff element by
 element against the CPU, printing the first differing index. Sampling `y[0]` and a handful of rows hid this for a long
 time.
+
+## RETRACTION: the "mlp_moe 53.2 / lm_head 17.7 ms" budget was not measured by these instruments
+
+The budget quoted at the top of this ledger and in commit messages (mlp_moe 53.2 ms = 64%, lm_head 17.7 = 21%, q 8.8,
+kv 3.8, attn 5.0, gate_wo 6.0, relsink 1.7) does not reconcile with what the two live instruments report, and I do not
+have a per-phase wall budget I can defend. What they actually say, on a 64-token run:
+
+- **`PHASE[n]` tree**: sums to **21.4 ms/token** (mix+gate 0.91, q 2.25, kv+conv 1.41, attn 2.46, gate+wo 1.22,
+  mlp+moe 13.15, loads 0.02). The token is 81 ms. **59.6 ms is outside every bucket**, so the tree is not a budget.
+- **`PARTS`** (CPU-side, 64 tokens): `region wall 5.366 s` = **83.8 ms/token**, i.e. the moe region spans the whole
+  token; inside it, expert work is `dn 97.7%` of 10.566 s thread-summed = 165 ms/token before dividing by the 8 threads
+  (~20.6 ms/token); `gu` reads 0.36 ms/token for 0.29 GB, which is impossible, so the gu timing only covers its CPU-side
+  call and not the card's execution.
+
+So `PARTS` times CPU-side work, `PHASE` covers a fifth of the token, and neither measures card execution. The two hard
+numbers that survive, both of which I can defend: **81 ms/token wall**, **0.87 GB/token read**, **55.5 GPU round trips
+per token counted at the call sites**. The moe region does span essentially the whole token, which is consistent with
+round-trip latency plus card execution inside it -- but the split between "waiting" and "computing" is NOT yet measured.
+
+Anyone (including me) quoting a per-phase millisecond budget from this tree before that split is measured is guessing.
