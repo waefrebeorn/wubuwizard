@@ -96,6 +96,7 @@ typedef struct {
     VkDeviceMemory wm, wsm;
     VkDescriptorSet ds;
     VkDescriptorSet dsg;      /* the group layout: one extra binding for the expert row bases */
+    size_t bytes;             /* device bytes this entry holds, for the residency budget */
     int nb256;                /* 256-weight blocks per row; 0 for the Q8 tensors */
 } entry;
 
@@ -482,6 +483,32 @@ int wubu_vk_ready(void) {
     return 1;
 }
 
+/* Residency is a BYTE budget, not a slot count: one layer of gate_up is 255 MB and one of down 96 MB, so both fully
+ * resident is 8.41 GB against an 8151 MiB card. The cache used to refuse the upload when its slot array filled, which
+ * left the engine reading a stale result rather than streaming the layer it needed. Evicting the oldest keeps the
+ * working set inside the budget and lets the kernel see real data. */
+static size_t L_res_bytes;
+static void cache_evict_oldest(void) {
+    if (L.cache_n <= 0) return;
+    vkDeviceWaitIdle(L.dev);
+    entry *e = &L.cache[0];
+    if (e->w)  { vkDestroyBuffer(L.dev, e->w, NULL);  vkFreeMemory(L.dev, e->wm, NULL); }
+    if (e->ws) { vkDestroyBuffer(L.dev, e->ws, NULL); vkFreeMemory(L.dev, e->wsm, NULL); }
+    if (e->ds)  vkFreeDescriptorSets(L.dev, L.dp, 1, &e->ds);
+    if (e->dsg) vkFreeDescriptorSets(L.dev, L.dpg, 1, &e->dsg);
+    L_res_bytes -= (e->bytes < L_res_bytes ? e->bytes : L_res_bytes);
+    for (int i = 0; i + 1 < L.cache_n; ++i) L.cache[i] = L.cache[i + 1];
+    L.cache_n--;
+}
+static size_t cache_budget(void) {
+    static size_t b;
+    if (!b) {
+        const char *ev = getenv("WUBU_VK_BUDGET_MB");
+        b = (size_t) (ev ? atoll(ev) : 5500) * 1024u * 1024u;   /* leaves ~2.6 GB of 8.15 for KV, output and slack */
+    }
+    return b;
+}
+
 static entry *cache_get(int64_t id) {
     for (int i = 0; i < L.cache_n; ++i) if (L.cache[i].id == id) return &L.cache[i];
     return NULL;
@@ -493,6 +520,11 @@ static entry *cache_get(int64_t id) {
  * be a second thing to get wrong. */
 static entry *stage_pack(int64_t id, int ty, int n_rows, int n_in, int nblk,
                          const int32_t *pw, const float *ps, size_t wbytes, size_t sbytes) {
+    /* Every IQ tensor arrives here, not through cache_upload -- so this is where the budget has to be enforced.
+     * Without it the cache grew until a single 255 MB gate_up slab could not be allocated. */
+    while (L.cache_n > 0 && (L.cache_n >= VK_LANE_CACHE || L_res_bytes + wbytes + sbytes > cache_budget()))
+        cache_evict_oldest();
+    if (L.cache_n >= VK_LANE_CACHE || L_res_bytes + wbytes + sbytes > cache_budget()) return NULL;
     VkBuffer sw = VK_NULL_HANDLE, sws = VK_NULL_HANDLE;
     VkDeviceMemory swm = VK_NULL_HANDLE, swsm = VK_NULL_HANDLE;
     void *swm_map = NULL, *swsm_map = NULL;
@@ -520,6 +552,8 @@ static entry *stage_pack(int64_t id, int ty, int n_rows, int n_in, int nblk,
     e = &L.cache[L.cache_n];
     memset(e, 0, sizeof *e);
     e->id = id; e->ty = ty; e->n_rows = n_rows; e->n_in = n_in; e->nblk = nblk;
+    e->bytes = wbytes + sbytes;
+    L_res_bytes += e->bytes;
     if (!buf_make((VkDeviceSize) wbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &e->w, &e->wm, NULL)) { e = NULL; goto done; }
     if (!buf_make((VkDeviceSize) sbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -558,10 +592,14 @@ done:
 
 /* Pack one Q8_0 tensor and hand it to the card once. This is the whole DMA budget for a tensor's lifetime. */
 static entry *cache_upload(int64_t id, const void *rows, int ty, int n_rows, int n_in, int nblk) {
-    if (L.cache_n >= VK_LANE_CACHE) return NULL;
     const size_t wpr = (size_t) nblk * 8;                 /* words per row */
     const size_t wbytes = (size_t) n_rows * wpr * 4;
-    const size_t sbytes = (size_t) n_rows * (size_t) nblk * 16;   /* per block: [a0,b0,a1,b1] */
+    const size_t sbytes = (size_t) n_rows * (size_t) nblk * 16;
+    /* make room: drop the oldest entries until this tensor fits the byte budget and the slot array */
+    while (L.cache_n > 0 && (L.cache_n >= VK_LANE_CACHE || L_res_bytes + wbytes + sbytes > cache_budget()))
+        cache_evict_oldest();
+    if (L.cache_n >= VK_LANE_CACHE || L_res_bytes + wbytes + sbytes > cache_budget()) return NULL;
+   /* per block: [a0,b0,a1,b1] */
 
     int32_t *pw = malloc(wbytes);
     float *ps = malloc(sbytes);

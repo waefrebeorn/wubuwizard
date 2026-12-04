@@ -13501,3 +13501,31 @@ model lives on the card, not how many cache slots exist.
 Recorded plainly because it changes the target: the 8 GB card cannot hold Inkling-2's expert weights resident. The path to 1M tokens is
 streaming at the maximum rate the bus allows, with the position-batched kernels making each streamed byte serve as many tokens as
 possible -- which is exactly what the measured 336.3 G -> 12.3 G traffic reduction does.
+
+## Eviction makes the residency budget real: the crash is gone, and the cost is the bus, not the kernel
+
+The cache had no eviction at all, and -- the part that mattered -- the budget guard was put in `cache_upload` first, which IQ tensors
+never traverse: they arrive through `cache_upload_iq` -> `stage_pack`, which had **no** guard. So the eviction added in the wrong place
+changed nothing and the run still died with `vkAllocateMemory failed (-1)` even with the budget forced down to 1500 MB. Moving the guard
+into `stage_pack` fixed it.
+
+```
+WUBU_VK_BUDGET_MB=1500, MOE_BATCH+DN_GROUP+GU_NP, 330 tokens:
+  before the guard moved:  vkAllocateMemory failed (-1) x4
+  after:                   TIMING: 1 tokens in 171.2 s      (down-only baseline: 28.1 s)
+```
+
+171.2 s is not a regression to explain away, it is the bus asserting itself, and the arithmetic says so: one layer of gate_up is 255 MB
+and every token touches all 24 layers, so a cache below 6.1 GB must move **6.1 GB per token**. At the lane's observed re-upload rate that
+is ~0.5 s/token, and 330 tokens at 0.52 s/token is exactly what the run measured. Streaming both projections is bus-bound, and no amount
+of kernel work changes that number until each streamed byte is amortised over many tokens.
+
+That closes the residency question with a measured answer instead of a policy guess:
+
+- full residency of both: impossible (8.41 GB of tensors, 8.15 GB of card) -- arithmetic, not tuning;
+- residency of one (down): fits, and is what the 12.3 G / 27.5 s configuration does;
+- streaming both at any budget below full: ~6.1 GB per token, i.e. bus-bound at ~0.5 s/token.
+
+So the position-batched kernels are not an optimisation on top of the budget question -- they are the **only** lever, because they divide
+the bytes each token needs. The measured 336.3 G -> 12.3 G traffic reduction is what makes a streamed configuration feasible at all, and
+the next gate_up work should be judged by the same counter.
