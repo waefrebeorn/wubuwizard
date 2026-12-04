@@ -1319,3 +1319,30 @@ cur -> build_lora_mm(model.output, cur), and `model.output` is tied to token_emb
 `tools/mtp_input.c` now emits D (hc*n_embd floats); IN2_Q4_IN accepts a wide vector, so D needs no broadcast step.
 Measured at position 1: D argmax 59730 (logit 6.17) vs trunk 381 -- a single position, which by the retracted gate proves
 nothing; the sweep in tools/acc.sh now measures D.
+
+### The graded diagnostic: the draft distribution is NOISE, not an approximation
+
+Acceptance at n=2 is a coin flip, so I added a sharper measure -- **the rank of the trunk's own token in the draft's distribution**:
+
+```
+position 1: MTP top5: 59730(6.167) 20095(6.146) 106908(6.049) 116113(6.034) 162148(5.957)
+            MTP want 381: logit 0.2120 rank 86721 of 248320
+trunk:      argmax 381 (15.989567)
+```
+
+Rank **86,721 of 248,320** with a flat spread (top 6.17, mean logit -0.01) is not "a draft that is roughly right": a correctly wired
+MTP head puts the trunk's own next token at rank 1-5 and misses it rarely. Compare the trunk's own head on the same pipeline, which
+reaches logit **15.99**. The draft path produces a distribution indistinguishable from noise.
+
+That reclassifies the remaining work: the question is no longer "which concat order" but "what makes the block's output garbage".
+Ranked by likelihood, with the evidence for each:
+
+1. **The draft block attends over a fresh 1-slot cache instead of the trunk's KV.** `qwen4exp.cpp:653` passes the *draft* memory
+   context (`inp_hyb->get_attn()`, `mctx_hyb`) and the speculative loop keeps that cache aligned with the trunk's cell for cell
+   (`:633` asserts exactly that for the indexer). My `q4_layer_run` allocates a fresh `cap = 1` cache and runs at `pos 0`, so at
+   position 1 that happens to be right, but the harness never carries history -- every position is drafted from a 1-token cache.
+2. **`wubu_hc_mix` with `inject == nullptr` has never been gated.** The mixer is orphaned from the Makefile and its only validated
+   use is the layer path (which passes an inject matrix). The head calls it with no inject, via my zero-padded 260-row buffer; if the
+   collapse or the gate differs there, the head's input is wrong while every shape still checks.
+3. **The head weights may be fine but the input to them mad.** All six nextn tensors are present and type 12 (Q6_K), which the reader
+   dequantises (the trunk's identical Q6_K path reaches 15.99), so a dequant failure is the least likely of the three.

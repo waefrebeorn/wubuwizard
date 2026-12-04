@@ -251,6 +251,30 @@ int main(int argc, char **argv)
         }
         printf("MTP head: mix_ok=%d finite=%d logits sum=%.4f argmax=%lld logit=%.6f (vocab %lld)\n",
                okm, finite, sum, (long long) am, best, (long long) nrows_v);
+        /* Top-5 plus the rank of a nominated token (IN2_MTP_WANT). Acceptance at small n is a coin flip; the RANK of
+         * the trunk's own token in the draft's distribution is a graded signal that says whether the wiring is right
+         * and merely approximate (rank 2-5) or wrong (rank in the hundreds). */
+        if (finite) {
+            int64_t top[5] = { -1, -1, -1, -1, -1 };
+            for (int64_t i = 0; i < nrows_v; ++i) {
+                for (int s = 0; s < 5; ++s) {
+                    if (top[s] < 0 || logits[i] > logits[top[s]]) {
+                        for (int t = 4; t > s; --t) top[t] = top[t - 1];
+                        top[s] = i; break;
+                    }
+                }
+            }
+            printf("MTP top5:");
+            for (int s = 0; s < 5; ++s) printf(" %lld(%.3f)", (long long) top[s], (double) logits[top[s]]);
+            printf("\n");
+            const char *want = getenv("IN2_MTP_WANT");
+            if (want) {
+                int64_t w = atoll(want), rank = 0;
+                for (int64_t i = 0; i < nrows_v; ++i) if (logits[i] > logits[w]) rank++;
+                printf("MTP want %lld: logit %.4f rank %lld of %lld\n", (long long) w, (double) logits[w],
+                       (long long) rank + 1, (long long) nrows_v);
+            }
+        }
         for (int64_t i = 1; i < ctx->n_tensors; ++i) { (void) i; break; }
         free(down_pad); free(mixed); free(sc2); free(logits);
     }
