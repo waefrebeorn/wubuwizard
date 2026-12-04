@@ -12727,3 +12727,27 @@ stale `up_G` size) or something in the fill's own layer-to-layer bookkeeping (`T
 Deleted rather than parked: four attempts, four losses, and the fourth one's failing component is now identified as *not* the thing
 being optimised. The next attempt should time the consumer (the `up_ok` branch in the per-token loop) the same way this entry timed
 the fill, because that is where the missing 16 s is.
+
+## IN2_UNION promoted to DEFAULT: 3/3 interleaved rounds, 23.6 vs 24.0 s (330-token prefill)
+
+The union (one lane submission serving every position of the prompt) was opt-in and only ever measured once, at 8 tokens where
+4.2 s of startup swamps everything. Now the 1-million-drag-race design, 330-token prompt, alternating, three rounds:
+
+```
+        union-default            IN2_NO_UNION=1
+r1      23.6 s  mlp_moe 12.393    24.0 s  mlp_moe 12.574
+r2      23.8 s  mlp_moe 12.515    24.0 s  mlp_moe 12.368
+r3      23.6 s  mlp_moe 12.189    24.3 s  mlp_moe 12.586
+median  23.6 s  (12.393)          24.0 s  (12.574)
+```
+
+Union wins the total **3/3** (23.6-23.8 against 24.0-24.3) and the MoE phase 2/3 by median. Small -- 1.7% on the total -- but it is
+consistent across interleaved rounds, it is exact (8-token token ids identical: `34921 198 220 150644 220 16 13 220`), and the
+reason is the same lever this whole session keeps finding: **fewer, larger submissions** (one dispatch serving every position
+instead of one per position at ~180 us of fixed cost each).
+
+Promoted to default, with `IN2_NO_UNION=1` keeping the per-position path reachable -- it stays the definition of correct, exactly as
+the code comment says. Decode is untouched: the union block requires `n_tok > 1`.
+
+Standing rule for the next change of this kind: an opt-in path that measures better in a matched, interleaved A/B becomes the
+default, and the old path becomes the flag rather than the other way round.

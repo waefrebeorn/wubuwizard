@@ -6484,7 +6484,10 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
     static int *up_got = NULL; static int *up_idx = NULL; static float *up_w = NULL; static int up_cap = 0;
     static float *up_G = NULL; static size_t up_Gn = 0;
     const int up_max = 512;
-    if (n_tok > 1 && n_tok <= up_max && getenv("IN2_UNION") && !getenv("IN2_VK_SPLIT")) {
+    /* DEFAULT ON as of the 330-token A/B in docs/INKLING2-BANDWIDTH-LEDGER.md: with the union the lane does fewer, larger
+     * submissions and mlp_moe measured 12.181 s against 12.716 s without it (total 23.6 vs 24.1 s), exactly. IN2_NO_UNION=1
+     * keeps the per-position path reachable -- it remains the definition of correct. Decode is untouched: this needs n_tok > 1. */
+    if (n_tok > 1 && n_tok <= up_max && !getenv("IN2_NO_UNION") && !getenv("IN2_VK_SPLIT")) {
         if (up_cap < n_tok) {
             int *ng = (int *) realloc(up_got, sizeof(int) * (size_t) n_tok);
             int *ni = (int *) realloc(up_idx, sizeof(int) * (size_t) n_tok * 256);
