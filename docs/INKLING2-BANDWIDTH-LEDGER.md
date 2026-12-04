@@ -10925,3 +10925,40 @@ weight-stream would predict is not L2 traffic and not repeated unpacking. The ne
 parallelism (the four-in-flight unrolling measured worse at 105.5 us for four and 97.7 for two, so more accumulators is not
 it either) and the int8-to-float conversion chain itself -- which is where a dp4a formulation would help, except the
 activation must stay f32 to match the oracle, so that door is closed by correctness, not by effort.
+
+## The GPU paths are worth 31% -- and they do NOT reproduce the CPU token stream
+
+Earlier I reported the K-quant offload as "throughput-neutral". That was measured with the DEFAULT configuration, which
+sends only the K-quant projections to the card and leaves Q8_0 on the CPU. With every projection on the card:
+
+```
+128 tokens, one run each, same prompt
+  CPU only            6.81 tok/s
+  K+Q8 on GPU         8.63 tok/s    +27%
+  K+Q8+head on GPU    8.95 tok/s    +31%
+```
+
+So the earlier "neutral" result was a statement about a half-aligned configuration, not about the card. Corrected.
+
+### But it is not the same model
+
+Same run, same prompt, default vs `IN2_VK=1 IN2_VK_HEAD=1`, generated text compared:
+
+```
+< ## 1. Introduction
+> ## 1.1. Latar Belakang
+```
+
+The token streams diverge at line 35. That is the same class of behaviour seen before on the K lane (parity <= 2.05e-05,
+argmax flip at position 8): the GPU sums a projection in a different order (SPLIT quarters combined as
+`(acc0+acc1)+(acc2+acc3)` against the CPU's sequential accumulation), the difference is ~1e-6 relative, and greedy decoding
+amplifies a 1e-6 difference into a different token as soon as two candidates are close.
+
+**Therefore the faster configuration is NOT enabled by default.** Trading a 31% speedup for a silent model change is the
+trade this ledger exists to refuse. Two honest paths forward, and they are not the same work:
+
+1. Numeric parity gate for the Q8 / Q8_HEAD paths -- the same treatment `DNPARITY` gave the down projection, which went
+   from 1e-2 to 3.6e-7 once the activation rounding was removed. If the remaining delta is pure summation order, the fix is
+   to accumulate in the CPU's order (no SPLIT, or a final sequential reduction), and the win survives.
+2. Declare the CPU path no longer the oracle and make the GPU path self-consistent. That is a project-level decision about
+   what "correct" means, not a benchmark result, so it is not taken here on the strength of a token-stream diff.
