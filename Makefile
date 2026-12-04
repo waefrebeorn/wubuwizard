@@ -1654,3 +1654,7 @@ hc_test: tools/hc_test.c src/wubu_hc.c
 # Gate for Qwen4 MoE routing (softmax -> top-8 -> renorm) and the shared-expert scalar gate.
 moe_test: tools/moe_test.c src/wubu_moe.c src/wubu_topk.c
 	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS) -lm
+
+# Structural gate for the composed Qwen4 recurrent layer (identity, determinism, canaries).
+q4_layer_test: tools/q4_layer_test.c src/wubu_qwen4_layer.c src/wubu_hc.c src/wubu_gdn.c src/wubu_gdn_prep.c src/wubu_moe.c src/wubu_topk.c
+	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS) -lm

@@ -10651,3 +10651,33 @@ independently of the comparison.
 | MoE routing | `wubu_moe_route` | 6/6, weights sum to 1 |
 | shared-expert gate | `wubu_moe_shexp_gate` | per-token scalar verified |
 | Mamba-2 scan/conv (off path) | `wubu_mamba2_*` | 8/8, kept and labelled |
+
+## The Qwen4 recurrent layer is composed and structurally gated (4/4) -- NOT yet numerically proven against real weights
+
+`src/wubu_qwen4_layer.c` runs the whole layer: `hc_mix(attn)` -> `attn_qkv_gate` -> `gdn_prep` -> `gdn_step` ->
+grouped RMS norm -> `ssm_out` -> `hc_combine`, then the same shape for the FFN with the router, the top-8 experts and the
+shared expert. Every numeric step is a kernel already gated on its own; what the new file adds is order and plumbing.
+
+```
+identity: zero weights => streams unchanged    PASS
+scratch canaries intact                        PASS
+determinism: two runs bit-identical            PASS
+outputs finite                                 PASS
+Q4 LAYER GATE PASSED (0/4 checks)
+```
+
+**What that proves and what it does not.** It proves the residual path is wired correctly (zero block output returns the
+input streams bit-exactly), that the scratch pointer layout does not overrun, and that the layer is deterministic. It does
+**not** prove the layer produces the same numbers as the real model: that needs the actual quantised weights and an
+end-to-end logit comparison, which does not exist yet. Writing "the layer works" on the strength of four structural checks
+would be the exact overclaim this ledger exists to prevent.
+
+A real bug was caught while writing it: the first draft reused the 32-float `beta/alpha` buffer for 512-wide expert
+activations. The canary check would have caught it; reading the pointer layout caught it first. Scratch buffers are now
+sized by `wubu_qwen4_scratch_floats()` and each has its own slot, so the next person cannot alias two lifetimes by accident.
+
+Two things this composition settles that reading alone did not:
+- **`beta`/`alpha` come from the block input**, not from the convolved qkv -- `ssm_beta_alpha` reads `mixed` like the
+  router does.
+- **The grouped norm sits after the delta step and before `ssm_out`**, with one gamma of `head_v_dim` shared across heads.
+  That is what `ssm_norm [128]` means; a per-head table would have shape `[32][128]` = 4096.
