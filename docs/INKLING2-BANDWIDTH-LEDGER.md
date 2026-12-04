@@ -14606,3 +14606,38 @@ So the serial 20 s is elsewhere: the candidates left are the mmap weight streami
 through per-expert gathers) and per-visit serial work between the parallel regions. **The next measurement is a single-thread run** to get
 `P` directly instead of inferring it from two points, followed by `perf` on the serial segments -- the tiling rewrite is deferred until the
 serial section has a name, because the current evidence says it would optimise the part that is already parallel.
+
+### Refit: prefill is 185 s of parallel work and 3.7 s serial -- and it streams 26 GB at ~1 GB/s
+
+The two-point estimate from 4 and 8 threads said S = 20 s. The single-thread run says otherwise:
+
+```
+threads=1   fwd 189.120 s   (user 177.44 s)
+threads=8   fwd  26.872 s
+```
+
+Refitting `T = S + P/n` on `T(1) = 189.12` and `T(8) = 26.87`: **P = 185.3 s, S = 3.7 s**. The earlier S = 20 s was an artefact of the
+hybrid core layout -- 4 threads land on the P-cores, so the 4->8 step measured a core change rather than a thread count. The serial section
+is small; the engine parallelises ~7x on 8 threads and then stops, because 8 -> 16 adds hyper-threads and E-cores to a streaming workload
+that is already saturating.
+
+**So the wall is not parallelism and not a serial section: it is bytes.** A 330-token prefill touches essentially the whole 26 GB model once
+(330 tokens x 8 of 256 experts covers nearly every expert), and it does so in **27 s, i.e. ~1 GB/s effective**. At that rate the access
+pattern, not the bandwidth, is the problem: contiguous streaming on this box runs an order of magnitude faster.
+
+**The researched fix is expert-major access**, and it is the technique the mature engines use:
+
+- llama.cpp's `k_copy_src1_to_contiguous` keeps a precomputed mapping so that "all rows owned by an expert are in one slice with known start
+  and end", instead of each token gathering its own experts (PR noted in the search results).
+- Sorted-by-expert batching is reported as a free speedup for MoE batch inference, for the same reason: each expert's weights get read once,
+  contiguously, and serve every token that routes to it.
+
+Our MoE expert loop is OMP-parallel already (`IN2_THREADS=1` exists precisely to attribute it), but the unit of work is the (token, expert)
+pair, so one expert's 3.4 MB slab is walked once per token that selects it, at random offsets across a 26 GB arena. Grouping by expert turns
+~9 GB of scattered reads into ~0.9 GB of contiguous ones -- the same order of improvement the effective bandwidth suggests is available.
+
+**Next step:** invert the MoE loop nest to expert-major with a per-expert token list (a counting sort over `selected_experts`, which is what
+`k_copy_src1_to_contiguous` precomputes), accumulate each token's expert contributions in a per-token buffer, and gate on the 128-token id
+equality this session established. The one semantic risk is summation order across a token's 8 experts changing from rank-major to
+expert-major; that is an association change of the same size as the double/float dot difference, which held ids for 128 tokens, so the gate is
+adequate -- and it is the first change in four attempts that targets traffic instead of arithmetic or scheduling.
