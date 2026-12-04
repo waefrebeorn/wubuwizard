@@ -12895,3 +12895,47 @@ scrambling it.
 The discriminator that separates the two, and the first thing to run next: exercise the lane's **Q2_0 matvec alone** on the same expert
 and token (no activation, no chain) against `in2_matvec_quant(ctx, &L->down, e*d*DFF, ak, d, DFF, ok)`. If the bare matvec is already
 10-20x off, the Q2_0 decode in the lane is the bug. If it matches, the chain's activation or its `sc_slot` scale step is.
+
+## IN2_DOWN_CARD measured at both sizes: +5% on 330-token PREFILL, -8% on 128-token DECODE. Not a default; a crossover.
+
+The down projection is 98.7% of MoE expert work (`PARTS dn=49.7 s` of 50.3 s). `IN2_DOWN_CARD` moves it to the card, and its own code
+comment already recorded "CORRECT since the -1 offset fix (IDS matches the CPU lane) but SLOWER: measured 5.4 s vs 3.6 s on a
+64-token prefill ... every call stages activations out and results back over pageable PCIe for a 2304x1152 product". So it had one
+negative data point. It now has three, and they do not agree:
+
+**Prefill, 330 tokens, interleaved, three rounds:**
+
+```
+        cpu-down              IN2_DOWN_CARD=1
+r1      24.0 s  mlp_moe 12.554   23.9 s  mlp_moe 12.291
+r2      23.6 s  mlp_moe 12.207   22.6 s  mlp_moe 11.188
+r3      23.8 s  mlp_moe 12.301   23.3 s  mlp_moe 11.661
+median  23.8 s  (12.301)         23.3 s  (11.661)
+```
+
+Prefill: **2.1% on the total, 5.2% on mlp_moe, winning 2/3 rounds.** And it halves the CPU's expert thread-time exactly as predicted:
+`PARTS dn 49.689 -> 25.827 s`, expert work `50.335 -> 26.488 s`.
+
+**Decode, 128 tokens, interleaved, three rounds:**
+
+```
+        cpu-down          IN2_DOWN_CARD=1
+r1      8.63 tok/s        7.84 tok/s
+r2      8.79 tok/s        8.47 tok/s
+r3      8.70 tok/s        8.00 tok/s
+```
+
+Decode: **slower 3/3, -8%**, because at one token there is nothing to amortise the per-call staging over.
+
+So the honest reading, which reconciles with the earlier 64-token measurement (slower) rather than contradicting it: **this path has a
+crossover.** It wins on long prefills, loses on short prefills and on decode, and the variable is how many tokens share each staging
+round trip. That is the same "staging dominates dispatch" finding as everywhere else in this ledger, now visible as a *size-dependent
+sign flip*.
+
+Not enabled as a default: a switch that is +2% at 330 tokens, -8% at decode and negative at 64 would be a way to make the engine
+slower while appearing faster. The rule this earns is a policy one -- **choose the down path by `n_tok`**, card for prompt-sized
+batches, CPU for decode -- and only after the staging is fixed, because the crossover point is set by staging cost, not by arithmetic.
+
+The fix that would move the crossover to decode is already the known one: keep the activations resident across the layer's experts
+instead of staging them out and back per call. That is the same fix `IN2_UNION` applies to gate_up, where fewer, larger submissions
+won 3/3.
