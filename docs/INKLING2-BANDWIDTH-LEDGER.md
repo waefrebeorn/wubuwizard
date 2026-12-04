@@ -9553,3 +9553,21 @@ because the kernel was already correct.
 
 The lesson worth keeping: I proposed three causes for the crash (buffer sizing, dispatch geometry, shared buffer) and all
 three were wrong; the validation layer answered it in one run. Ask the tool that knows, first.
+
+## The k/v lane is still not worth it, re-tested warm (negative result, kept)
+
+With the K projections on by default the pipeline is warm and the earlier "neutral" verdict on the Q8_0 lane deserved a
+re-test. Medians of 3, 128 tokens, same session:
+
+```
+K only (default)   9.054 / 7.694 / 7.753 -> 7.753 s = 60.6 ms/token   nt_impl 3.396
++ k/v (IN2_VK=1)   7.912 / 7.787 / 7.903 -> 7.903 s = 61.7 ms/token   nt_impl 2.991
+```
+
+`nt_impl` falls 0.4 s and the moe still RISES 0.15 s: the k/v dispatches cost more than the CPU work they delete. 60.6
+vs 61.7 ms/token -- 1.9% slower. `IN2_VK` stays off, and this is the second independent measurement of that, now under
+conditions that favour it.
+
+Where the 60.6 ms of moe now goes: card compute 12.7, CPU down ~20.6, projections ~26.5 (was ~34), rest ~7. The largest
+single CPU item left is the MoE down, whose kernel already runs token-identically and loses only on its 24 extra
+submissions -- which makes the next lever the same one the projections just proved: fewer submissions, not better kernels.
