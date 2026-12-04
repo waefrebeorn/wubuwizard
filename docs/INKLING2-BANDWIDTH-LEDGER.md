@@ -11747,3 +11747,38 @@ per-expert re-read share) is 3 s of every 110.
 - **Nothing is wired into the engine.** Prefill keeps the GEMV path.
 - Next target is the measured composition of prefill, not a kernel of my choosing: profile a 330-token prefill and attribute
   the 66.9 ms/token to `fread`/`_IO_*` (~28% by the earlier decode profile), the quantised dot kernel, and attention.
+
+## Prefill profile: 90.77% of it is ONE quantised dot kernel -- and the GPU path is currently 3x slower than the CPU here
+
+`perf record -F 499 -g` over a 330-token prefill (`./inkling_gen 1 $(seq 1000 1329)`, `TIMING: 24.8s`):
+
+```
+100.00%  1.91%  [.] in2_gemv_rows._omp_fn.0        <- inclusive; the driver of the whole phase
+ 90.77% 90.77%  [.] in2_dot_q6k_f32                <- 90.77% SELF, essentially all of prefill
+ 23.80% 23.67%  [.] dot_row_q2_0
+ 23.79%  0.09%  [.] in2_matvec_quant_impl._omp_fn.0
+ 22.07%  0.10%  [.] in2_matvec_quant_impl._omp_fn.1
+```
+
+So prefill is **the quantised dot product and almost nothing else**. The earlier 28% `fread` share was a DECODE profile and does
+not transfer -- that is the sort of mistake the profile exists to prevent.
+
+### The uncomfortable comparison
+
+- CPU: 330 tokens of all layers in 24.8 s, of which ~22.5 s is `in2_dot_q6k_f32` => roughly **380 G MAC/s** of real quantised
+  work, sustained across the whole model.
+- GPU: our best measured int8 cooperative-matrix kernel does **120 G MAC/s** on one projection.
+
+**The CPU dot product is 3x faster than our GPU GEMM.** That is not a plausible state for a tensor-core GPU to remain in, and it
+says the 120 G MAC/s figure is a property of our kernel, not of the card: a 5050 should reach tens of TOPS of int8. The most
+likely mechanism is that the *loads* are the kernel: `coopMatLoadTensorNV` with arbitrary strides may be resolving to scalar
+gathers rather than vectorised block transfers, which would put the kernel at global-memory-instruction throughput no matter
+how good the MMA is. The extension provides exactly the tool for that -- `setTensorLayoutBlockSizeNV` plus block loads -- and
+it is not used yet.
+
+### Next step (specific, not a wish)
+
+Implement the block-load variant: declare the layout's block size so the driver knows the tile is contiguous in 2-D blocks, and
+load with `coopMatLoadTensorNV` in block mode. Then re-run the same exact gate and the same bench. If throughput jumps toward
+TOPS, the GPU becomes the prefill path; if it stays at 120 G MAC/s, the honest conclusion is that this driver's int8 coopmat is
+not usable and the CPU dot stays, with effort redirected to making the CPU kernel faster instead.
