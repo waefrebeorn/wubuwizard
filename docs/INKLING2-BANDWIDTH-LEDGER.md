@@ -8844,3 +8844,48 @@ card is the moe's down projection, and it is blocked by arithmetic shape, not by
 n_in = DFF = 1152, and every lane entry refuses n_in % 256 != 0 (lane lines 697/858) even though the kernel's real
 divisibility is the format block (64 for Q2_0). Next step is a down entry that accepts 1152 so a layer becomes one
 submission: gate_up -> act -> down, with the activation never leaving the card.
+
+## The down projection was never on the card, and the chain that fixes it is not finished
+
+**The call site was passing the wrong row count.** `L->down.info->dims` is `[1152, 2304, 128]` -- K, rows per expert,
+experts. The down call site passed `dims[1]` (2304) as `n_rows_total` while the lane's own guard requires
+`idx[i] < n_rows_total / n_out`, i.e. `< 1`. Every expert but 0 was rejected, the call returned non-zero, and the CPU did
+the entire down projection. The header comment claiming the down was on Vulkan by default was measuring a path that
+declined; "down stays on the CPU, slower and divergent" was right in effect and wrong in reason. Fixed to
+`dims[1] * dims[2]`. Default path after the fix: **11.8-12.2 tok/s** (unchanged from the 12.1 baseline) and the token
+stream unchanged, so the fix is neutral on this card at this size -- and it means the card dn kernel now actually runs
+for the first time.
+
+**The whole-visit chain.** `wubu_vk_moe_chain` runs gate_up -> activation -> down as ONE submission behind ONE fence: G is
+copied device-side into the activation's input, the activation's output is copied device-side into the down's
+activation, and the host sees only the final `n_exps x d` floats. It is off by default (`IN2_MOE_CHAIN=1`) because it
+does not yet produce the right tokens.
+
+Bugs found and fixed on the way, each one measured, each one silent in tok/s:
+
+- **expo[] was shared** between the gate_up and the down expert tables. Writing the down's table while a gate_up
+  dispatch was in flight is a data race. The down now gets the second half of that buffer (`write_set_q` binds the
+  offset, `expo_dn_map` = `expo_map + VK_LANE_MAX_ENTRIES`).
+- **`L.act`, `L.acts`, `L.out`, `L.xq`, `A.gu`, `A.ac` were missing their TRANSFER usage bits.** The gate_up records
+  `vkCmdCopyBuffer(L.act -> L.dact)` on every visit; the validation layer rejects that as
+  VUID-vkCmdCopyBuffer-srcBuffer-00118. It has run for months because the NVIDIA driver does not enforce the bit.
+- **The down's residency upload submitted on `L.fence` while the gate_up submission was still in flight** --
+  VUID-vkQueueSubmit-fence-00064. No error, no message: the fence then never signalled and the queue wedged. The upload
+  now happens before the gate_up is submitted.
+- **`gs` is indexed by EXPERT ID, not by slot** (`gsc = gs[e]` with `e = idx[k]`). Handing `gs` straight to the shader
+  scaled expert `idx[0]` by `gs[0]` -- a different expert's routing weight.
+- **`A.ac -> L.xq -> L.dxq` was two back-to-back copies with no barrier between them**, a read-after-write hazard. The
+  second copy intermittently read the PREVIOUS visit's activation, which looked like "every position but the first is
+  wrong". Both copies now read `A.ac`.
+- A parity probe reading `L.xq_map` (HOST_CACHED) without `vkInvalidateMappedMemoryRanges` reported the chain wrong on
+  every other visit when it was right. Invalidate before reading a cached mapping, or the measurement lies.
+
+**Where it stands, measured.** With those fixed, the chain's down output matches the CPU dot on its OWN activation to
+1.4e-3 worst / 2e-4 typical, for the first visit of every layer. The honest A/B -- engine's own path vs the chain, same
+binary, eight expert outputs dumped per layer and compared -- gives maxrel 2.7e-3 at layer 0 and 6.8e-3 at layer 1, then
+diverges from layer 2 and later returns zeros. So the handoff is right where it runs and something about repeat visits
+still breaks; `IN2_MOE_DUMP` is the repro (dump both ways, diff per 8 x 2304 segment).
+
+**Residency size.** The whole down tensor is ~106 MB per layer (294912 rows x 18 blocks x 16 B quants + 4 B scales),
+i.e. ~2.5 GB for 24 layers, on a card already holding ~5 GB of expert slabs and 0.5 GB of head. Whole-tensor residency
+of the down does not fit; a per-expert slab cache (0.75 MB per slab) is the direction that does.

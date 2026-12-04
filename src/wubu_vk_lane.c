@@ -104,6 +104,8 @@ static struct {
     long q_calls; double q_fill;
     VkDescriptorPool dpg;
     VkBuffer expo; VkDeviceMemory expom, expond; uint32_t *expo_map;
+    uint32_t *expo_dn_map;   /* second region of the same buffer: the down lane's expert table, so it can be written
+                              * while a gate_up dispatch is still in flight without disturbing it */
     long iq_dispatches, iq_uploads; double iq_upload_s, iq_dispatch_s;
     VkBuffer act, acts, out;
     VkDeviceMemory actm, actsm, outm;
@@ -252,16 +254,20 @@ int wubu_vk_ready(void) {
     if (vkCreateDevice(L.phys, &dci, NULL, &L.dev) != VK_SUCCESS) return vk_fail("vkCreateDevice", -1);
     vkGetDeviceQueue(L.dev, qfam, 0, &L.q);
 
-    if (!buf_make((VkDeviceSize) VK_LANE_MAX_IN * 2, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+    /* TRANSFER_SRC is not decoration: the gate_up records vkCmdCopyBuffer(L.act -> L.dact) in every visit, and the
+     * validation layer rejects that as VUID-vkCmdCopyBuffer-srcBuffer-00118. It has run for months on the NVIDIA driver
+     * because the driver does not enforce the usage bit; the spec does, and the layer says so. */
+    if (!buf_make((VkDeviceSize) VK_LANE_MAX_IN * 2, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1,
                   &L.act, &L.actm, (void **) &L.act_map)) return 0;
-    if (!buf_make((VkDeviceSize) (VK_LANE_MAX_IN / 32) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+    if (!buf_make((VkDeviceSize) (VK_LANE_MAX_IN / 32) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1,
                   &L.acts, &L.actsm, (void **) &L.acts_map)) return 0;
     /* HOST_CACHED, not COHERENT: reading results straight out of write-combined host-visible memory measured 227 us for
      * 74 KB (0.3 GB/s) and was most of a layer-visit's cost. Cached system memory copies at RAM speed; the fence orders
      * the writes and vkInvalidateMappedMemoryRanges below makes them visible. */
-    if (!buf_make((VkDeviceSize) VK_LANE_MAX_ROWS * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+    if (!buf_make((VkDeviceSize) VK_LANE_MAX_ROWS * 4,
+                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 1,
                   &L.out, &L.outm, (void **) &L.out_map)) {
         if (!buf_make((VkDeviceSize) VK_LANE_MAX_ROWS * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
@@ -313,9 +319,11 @@ int wubu_vk_ready(void) {
     if (vkCreateDescriptorPool(L.dev, &dpi, NULL, &L.dp) != VK_SUCCESS) return vk_fail("descriptor pool", -1);
 
     /* ---- the group layout: six storage buffers (the fifth is the expert row bases), 12 bytes of push constants ---- */
-    if (!buf_make((VkDeviceSize) VK_LANE_MAX_ENTRIES * 4   /* a union launch indexes positions x experts here */, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+    if (!buf_make((VkDeviceSize) 2 * VK_LANE_MAX_ENTRIES * 4   /* a union launch indexes positions x experts here, and
+                                                               * the down lane gets its own table past that */, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1,
                   &L.expo, &L.expom, (void **) &L.expo_map)) return 0;
+    L.expo_dn_map = L.expo_map + VK_LANE_MAX_ENTRIES;
     {
         VkDescriptorSetLayoutBinding gb[6];
         memset(gb, 0, sizeof gb);
@@ -339,7 +347,8 @@ int wubu_vk_ready(void) {
         if (vkCreateDescriptorPool(L.dev, &gdpi, NULL, &L.dpg) != VK_SUCCESS) return vk_fail("group pool", -1);
     }
 
-    if (!buf_make((VkDeviceSize) VK_LANE_MAX_EXPS * (VkDeviceSize) VK_LANE_MAX_IN * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+    if (!buf_make((VkDeviceSize) VK_LANE_MAX_EXPS * (VkDeviceSize) VK_LANE_MAX_IN * 4,
+                  VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT, 1,
                   &L.xq, &L.xqm, (void **) &L.xq_map)) return 0;
     if (!buf_make((VkDeviceSize) VK_LANE_MAX_EXPS * (VkDeviceSize) VK_LANE_MAX_IN * 4,
@@ -511,7 +520,7 @@ static void write_set_q(VkDescriptorSet ds, VkBuffer w, VkBuffer ws) {
     VkDescriptorBufferInfo dbi[6] = {
         { w, 0, VK_WHOLE_SIZE }, { ws, 0, VK_WHOLE_SIZE },
         { L.dxq, 0, VK_WHOLE_SIZE }, { L.acts, 0, VK_WHOLE_SIZE }, { L.out, 0, VK_WHOLE_SIZE },
-        { L.expo, 0, VK_WHOLE_SIZE }
+        { L.expo, (VkDeviceSize) VK_LANE_MAX_ENTRIES * 4, VK_WHOLE_SIZE }   /* the down lane's own table */
     };
     VkWriteDescriptorSet wr[6];
     memset(wr, 0, sizeof wr);
@@ -936,7 +945,7 @@ int wubu_vk_q20_group(int64_t id, const void *rows, int n_rows_total, int n_in,
     const double t0 = vk_now();
     for (int i = 0; i < n_exps; ++i) {
         if (!xs[i] || !ys[i] || idx[i] < 0 || idx[i] >= n_rows_total / n_out) return -7;
-        L.expo_map[i] = (uint32_t) (idx[i] * n_out);          /* expert e's slab starts here, in rows */
+        L.expo_dn_map[i] = (uint32_t) (idx[i] * n_out);       /* expert e's slab starts here, in rows */
         memcpy(L.xq_map + (size_t) i * (size_t) n_in, xs[i], (size_t) n_in * sizeof(float));
     }
     entry *e = cache_get(id);
@@ -1143,9 +1152,9 @@ static int act_ready(void)
     ai.descriptorPool = A.pool; ai.descriptorSetCount = 1; ai.pSetLayouts = &A.dsl;
     if (vkAllocateDescriptorSets(L.dev, &ai, &A.ds) != VK_SUCCESS) { A.failed = 1; return 0; }
     const VkMemoryPropertyFlags hp = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    if (!buf_make((VkDeviceSize) VK_LANE_MAX_ROWS * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hp, 1, &A.gu, &A.gum, (void **) &A.gup) ||
+    if (!buf_make((VkDeviceSize) VK_LANE_MAX_ROWS * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &A.gu, &A.gum, (void **) &A.gup) ||
         !buf_make((VkDeviceSize) VK_LANE_MAX_EXPS * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hp, 1, &A.sc, &A.scm, (void **) &A.scp) ||
-        !buf_make((VkDeviceSize) VK_LANE_MAX_ROWS * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT, hp, 1, &A.ac, &A.acm, (void **) &A.acp)) {
+        !buf_make((VkDeviceSize) VK_LANE_MAX_ROWS * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &A.ac, &A.acm, (void **) &A.acp)) {
         A.failed = 1; return 0;
     }
     VkDescriptorBufferInfo dbi[3] = { { A.gu, 0, VK_WHOLE_SIZE }, { A.sc, 0, VK_WHOLE_SIZE }, { A.ac, 0, VK_WHOLE_SIZE } };
@@ -1188,5 +1197,138 @@ int wubu_vk_act(const float *gu, const float *sc, int n, int n_exps, int stride,
     if (vkQueueSubmit(L.q, 1, &si, A.fence) != VK_SUCCESS) return 0;
     if (vkWaitForFences(L.dev, 1, &A.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return 0;
     memcpy(out, A.acp, sizeof(float) * (size_t) tot);
+    return 1;
+}
+
+/* ---- one submission for a whole expert visit: gate_up -> act -> down ------------------------------------------
+ * The three steps all existed; what they lacked was a command buffer in common. gate_up submitted and waited, the host
+ * read the answers to run the activation, then the down projected and waited again: two fences and a host round trip for
+ * every layer-visit, 24 of them a token. The queue is in-order and every intermediate already sits in memory the device
+ * can read, so all three fit in ONE submission behind ONE fence -- G is copied device-side into the act's input, the
+ * act's output is copied device-side into the down activation, and the host sees only the final n_exps x dn_out floats.
+ *
+ * The gate_up and the down carry DIFFERENT expert row tables. They used to share expo[]; here the down's lives in the
+ * second half of that buffer (write_set_q binds that offset), so writing it cannot disturb a gate_up dispatch that is
+ * still executing. The down's output lands on top of G in the shared host buffer, which is safe only because the act has
+ * already consumed G: the copy and the dispatch that reads it are both before the barrier that precedes the down.
+ *
+ * Returns 0 on success, negative on decline -- the convention of the down call site this replaces.
+ */
+int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_total, int n_in,
+                      const int *idx, int n_exps, int n_out, const float *x,
+                      const float *act_scale, int n_act, int act_stride,
+                      int64_t dn_id, const void *dn_rows, int dn_rows_total, int dn_out, float *y_out)
+{
+    if (!wubu_vk_ready() || !act_ready()) return -1;
+    if (!getenv("IN2_VK_EXPS")) return -2;
+    if (n_exps <= 0 || n_exps > VK_LANE_MAX_EXPS) return -3;
+    if (n_act <= 0 || n_act > VK_LANE_MAX_IN || (n_act % 64) || act_stride < 2 * n_act) return -4;
+    if ((size_t) n_exps * (size_t) n_out > (size_t) VK_LANE_MAX_ROWS) return -5;
+    if (dn_out <= 0 || (size_t) n_exps * (size_t) dn_out > (size_t) VK_LANE_MAX_ROWS) return -6;
+    if (L.iq_pending) return -7;                       /* another visit is still owed a wait */
+
+    for (int i = 0; i < n_exps; ++i) {
+        if (idx[i] < 0 || idx[i] >= dn_rows_total / dn_out) return -8;
+        L.expo_dn_map[i] = (uint32_t) (idx[i] * dn_out);
+    }
+    memcpy(A.scp, act_scale, (size_t) n_exps * sizeof(float));
+
+    /* The down tensor's residency FIRST. cache_upload_iq submits and waits on L.fence itself, and doing that while the
+     * gate_up submission is in flight is VUID-vkQueueSubmit-fence-00064 -- "fence is already in use by another
+     * submission". The driver tolerated it; the fence then never signalled and the queue wedged silently. */
+    entry *ed = cache_get(dn_id);
+    if (!ed) ed = cache_upload_iq(dn_id, dn_rows, 42, dn_rows_total, n_act);
+    if (!ed || ed->ty != 42 || ed->n_in != n_act || ed->n_rows != dn_rows_total) return -10;
+    VkPipeline dnp = pipe_for(4);
+    if (dnp == VK_NULL_HANDLE) return -11;
+
+    /* gate_up: the existing record path, submitted against the fence but deliberately NOT waited. */
+    if (!iq_begin_impl(gu_id, gu_rows, ty, gu_rows_total, n_in, idx, NULL, n_exps, 1, n_out, x)) return -9;
+    L.iq_pending = 0;                                  /* this entry does its own wait */
+
+    if (!ed || ed->ty != 42 || ed->n_in != n_act || ed->n_rows != dn_rows_total) return -10;
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    vkBeginCommandBuffer(A.cb, &bi);
+    {   /* The gate_up ran in the PREVIOUS submission. Queue order makes the two execute in order but does not, by
+         * itself, make one submission's writes visible to the next -- that needs a barrier. Without this the copy below
+         * intermittently read the PREVIOUS visit's G (measured: every other visit wrong, and the wrong ones used the
+         * previous visit's expert ids), which is silent in tok/s and fatal to the tokens. */
+        VkMemoryBarrier mb0 = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+        mb0.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; mb0.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
+        vkCmdPipelineBarrier(A.cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb0, 0, NULL, 0, NULL); }
+    {   /* G -> the act's input, device-side */
+        VkBufferCopy c = { 0, 0, (VkDeviceSize) n_exps * (VkDeviceSize) act_stride * 4u };
+        vkCmdCopyBuffer(A.cb, L.out, A.gu, 1, &c);
+        VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(A.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL); }
+    {   struct { uint32_t n, n_exps, stride; } pc = { (uint32_t) n_act, (uint32_t) n_exps, (uint32_t) act_stride };
+        const uint32_t tot = (uint32_t) n_act * (uint32_t) n_exps;
+        vkCmdBindPipeline(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, A.pipe);
+        vkCmdBindDescriptorSets(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, A.pl, 0, 1, &A.ds, 0, NULL);
+        vkCmdPushConstants(A.cb, A.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc);
+        vkCmdDispatch(A.cb, (tot + 255u) / 256u, 1u, 1u); }
+    {   const VkDeviceSize ab = (VkDeviceSize) n_exps * (VkDeviceSize) n_act * 4u;
+        VkBufferCopy c1 = { 0, 0, ab }, c2 = { 0, 0, ab };
+        /* BOTH copies read the act's output. Chaining them (A.ac -> L.xq -> L.dxq) put a write and a read of the same
+         * buffer back to back with no barrier between them, so the second copy intermittently read the PREVIOUS visit's
+         * activation -- measured as every position but the first answering with the wrong data while the first was
+         * exact. Two copies from one source have no ordering requirement at all. */
+        vkCmdCopyBuffer(A.cb, A.ac, L.dxq, 1, &c1);      /* the kernel's own device-local input */
+        vkCmdCopyBuffer(A.cb, A.ac, L.xq, 1, &c2);       /* host-readable mirror, for the parity gate only */
+        VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(A.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL); }
+    {   const uint32_t total_rows = (uint32_t) n_exps * (uint32_t) dn_out;
+        const uint32_t groups = (total_rows + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG;
+        struct { uint32_t n_rows, nblk_, n_out_, ybase; } pc = { total_rows, (uint32_t) (n_act / 64), (uint32_t) dn_out, 0u };
+        vkCmdBindPipeline(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, dnp);
+        vkCmdBindDescriptorSets(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.plg, 0, 1, &ed->dsg, 0, NULL);
+        vkCmdPushConstants(A.cb, L.plg, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &pc);
+        vkCmdDispatch(A.cb, groups, 1, 1); }
+    vkEndCommandBuffer(A.cb);
+    /* The fence already carries the gate_up submission. A fence signals once every submission it was handed has
+     * completed, so this one wait covers the gate_up, the act, both copies and the down. */
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1; si.pCommandBuffers = &A.cb;
+    if (getenv("IN2_MOE_CHAIN_DBG")) fprintf(stderr, "CHAINDBG recorded, submitting\n");
+    /* A fence of its own. Sharing L.fence with the gate_up submission looked legal -- a fence signals when every
+     * submission it was handed has completed -- but the residency upload in between submits AND waits on that same
+     * fence, so the chain's wait was armed against a fence the upload had already reset. Measured: submitted, never
+     * signalled, no error. The queue is in-order, so waiting on this fence also covers the gate_up that precedes it. */
+    if (vkQueueSubmit(L.q, 1, &si, A.fence) != VK_SUCCESS) return -12;
+    if (getenv("IN2_MOE_CHAIN_DBG")) fprintf(stderr, "CHAINDBG submitted, waiting\n");
+    if (vkWaitForFences(L.dev, 1, &A.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return -13;
+    vkResetFences(L.dev, 1, &A.fence);
+    {   /* the gate_up's fence is complete by now; drain and release it so the next visit finds it unsignalled */
+        vkWaitForFences(L.dev, 1, &L.fence, VK_TRUE, UINT64_MAX);
+        vkResetFences(L.dev, 1, &L.fence); }
+    if (getenv("IN2_MOE_CHAIN_DBG")) fprintf(stderr, "CHAINDBG waited ok\n");
+    {   VkMappedMemoryRange mr = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
+        mr.memory = L.outm; mr.offset = 0; mr.size = VK_WHOLE_SIZE;
+        vkInvalidateMappedMemoryRanges(L.dev, 1, &mr); }
+    memcpy(y_out, L.out_map, (size_t) n_exps * (size_t) dn_out * sizeof(float));
+    L.q_calls++;
+    return 0;
+}
+
+/* Debug accessor for the chain's parity gate: after wubu_vk_moe_chain has waited, hand out the two intermediates it
+ * produced on the card -- the gate_up answer the activation consumed (A.gup) and the activation the down consumed
+ * (L.xq_map). Both are host-readable and the submission is closed, so this is a copy, not a probe inside a submission. */
+int wubu_vk_chain_dump(float *g_out, float *a_out, int n_exps, int stride, int n_act)
+{
+    if (!wubu_vk_ready()) return 0;
+    if ((size_t) n_exps * (size_t) stride > (size_t) VK_LANE_MAX_ROWS) return 0;
+    if ((size_t) n_exps * (size_t) n_act > (size_t) VK_LANE_MAX_ROWS) return 0;
+    if (L.iq_pending) return 0;
+    if (g_out && A.gup) memcpy(g_out, A.gup, sizeof(float) * (size_t) n_exps * (size_t) stride);
+    if (a_out && L.xq_map) {
+        /* L.xq is HOST_CACHED: without this invalidate the host reads whatever it last saw, which made a probe report the
+         * chain wrong on every other visit when the chain was right. */
+        VkMappedMemoryRange mr = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
+        mr.memory = L.xqm; mr.offset = 0; mr.size = VK_WHOLE_SIZE;
+        vkInvalidateMappedMemoryRanges(L.dev, 1, &mr);
+        memcpy(a_out, L.xq_map, sizeof(float) * (size_t) n_exps * (size_t) n_act);
+    }
     return 1;
 }

@@ -877,6 +877,64 @@ static int in2_moe_gpu_group(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *idx
     return in2_moe_gpu_group_u(ctx, t, idx, got, x, G, d, n_out, ty, NULL, got, 1);
 }
 
+/* One submission for the whole expert visit: gate_up -> activation -> down, all three on the card, one fence.
+ * Fills eo (expert k's down result at k*d, exactly the layout in2_moe_expert_one writes) and returns 1 when the card
+ * answered every expert. Returns 0 for "let the existing path run" -- split visits, CPU fallback, formats the lane does
+ * not carry -- so this is an addition, never a replacement, until it is measured.
+ * The identities match the paths it stands in for: the gate_up id is the one in2_moe_gpu_group_u derives, and the down
+ * id is the one the down call site uses, so both tensors stay in the same residency cache they already occupy. */
+static int in2_moe_chain_visit(gguf_ctx *ctx, wubu_in2_layer_t *L, const int *idx, int got, const float *x,
+                               const float *gs, float *eo, int d, int DFF)
+{
+    extern int wubu_vk_moe_chain(int64_t, const void *, int, int, int, const int *, int, int, const float *,
+                                 const float *, int, int, int64_t, const void *, int, int, float *) __attribute__((weak));
+    if (!wubu_vk_moe_chain || !L || !L->gate_up.info || !L->down.info || !idx || !x || !eo) return 0;
+    const int ty = L->gate_up.info->ggml_type;
+    if (ty != 16 && ty != 17 && ty != 19 && ty != 22) return 0;
+    if (got <= 0 || got > 8 || d <= 0 || DFF <= 0) return 0;
+    const unsigned char *gbase = wubu_inkling2_map_ptr(ctx, &L->gate_up);
+    const int64_t grows = (L->gate_up.info->n_dims >= 3) ? (L->gate_up.info->dims[1] * L->gate_up.info->dims[2])
+                                                         : L->gate_up.info->dims[1];
+    if (!gbase || grows <= 0 || grows > 320 * 1024) return 0;
+    /* Rows = experts x rows-per-expert. dims[1] alone is the rows of ONE expert (2304), which made every expert
+     * index illegal in the lane's own bounds check and declined the call. */
+    const int dn_rows = (L->down.info->n_dims >= 3) ? (int) (L->down.info->dims[1] * L->down.info->dims[2])
+                     : ((L->down.info->n_dims >= 2) ? (int) L->down.info->dims[1] : 0);
+    const int rb_dn = (int) gguf_raw_size(42, DFF);
+    if (dn_rows <= 0 || rb_dn <= 0) return 0;
+    const unsigned char *dbase = wubu_inkling2_map_ptr_n(ctx, &L->down, (size_t) dn_rows * (size_t) rb_dn);
+    if (!dbase) return 0;
+    const int64_t gid = (int64_t) 0x9A0000000000LL | (int64_t) (L->gate_up.info->data_offset >> 6);
+    /* gs is indexed by EXPERT ID, not by slot: the engine's own activation line reads "gsc = gs ? gs[e] : 1.0f" with
+     * e = idx[k]. Handing gs straight to the shader scaled expert idx[0] by gs[0] -- a different expert's routing
+     * weight -- which is silent on tok/s and turns the token stream to garbage. The sliding layers pass gs == NULL,
+     * which the engine reads as a scale of 1.0. */
+    float sc_slot[8];
+    {
+        const float *sc = gs;
+        if (sc) { for (int i = 0; i < got; ++i) sc_slot[i] = sc[idx[i]]; }
+        else    { for (int i = 0; i < got; ++i) sc_slot[i] = 1.0f; }
+        sc = sc_slot;
+    }
+    const float *sc = sc_slot;
+    {
+        const int rc = wubu_vk_moe_chain(gid, gbase, ty, (int) grows, d, idx, got, 2 * DFF, x, sc, DFF, 2 * DFF,
+                                         (int64_t) L->down.file_offset, dbase, dn_rows, d, eo);
+        if (getenv("IN2_MOE_CHAIN_DBG")) {
+            static long n0, n1, n2, n3;
+            if (rc == -7) ++n0; else if (rc == -10) ++n1; else if (rc == -2) ++n2; else if (rc) ++n3;
+            fprintf(stderr, "CHAINDIM down n_dims=%d dims=", L->down.info->n_dims);
+            for (int _i = 0; _i < L->down.info->n_dims; ++_i) fprintf(stderr, "%lld ", (long long) L->down.info->dims[_i]);
+            fprintf(stderr, " gate_up n_dims=%d dims=", L->gate_up.info->n_dims);
+            for (int _i = 0; _i < L->gate_up.info->n_dims; ++_i) fprintf(stderr, "%lld ", (long long) L->gate_up.info->dims[_i]);
+            fprintf(stderr, "\n");
+            fprintf(stderr, "CHAINRC rc=%d ty=%d grows=%lld d=%d DFF=%d dn_rows=%d |-7(pending)=%ld -10(dnentry)=%ld "
+                            "-2(no env)=%ld other=%ld\n", rc, ty, (long long) grows, d, DFF, dn_rows, n0, n1, n2, n3);
+        }
+        return rc == 0;
+    }
+}
+
 static int in2_moe_gpu_group_u(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *idx, int got, const float *x, float *G,
                                int d, int n_out, int ty, const int *epos, int n_entries, int n_pos)
 {
@@ -6913,11 +6971,19 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                     if (getenv("IN2_UNION")) fprintf(stderr, "UNION il=%d entries=%d n_pos=%d ok=%d\n", il, n_tok * got, n_tok, up_ok);
                 }
             }
+            int chain_done = 0;
             if (up_ok && up_G)
                 { memcpy(g, up_G + (size_t) t * (size_t) up_stride, sizeof(float) * (size_t) up_stride); grp_ok = 1; }
             else
-                grp_ok = in2_moe_gpu_group(ctx, &L->gate_up, idx, got_eff, x + (size_t) t * d, g, d, 2 * DFF,
-                                           L->gate_up.info ? L->gate_up.info->ggml_type : -1);
+                {
+                if (getenv("IN2_MOE_CHAIN") && !getenv("IN2_VK_SPLIT") && got > 0 && got <= 8)
+                    chain_done = in2_moe_chain_visit(ctx, L, idx, got, x + (size_t) t * d, gs, eo, d, DFF);
+                if (getenv("IN2_MOE_CHAIN"))
+                    fprintf(stderr, "CHAIN il=%d t=%d got=%d done=%d\n", il, t, got, chain_done);
+                if (chain_done) { grp_ok = 1; in2_moe_card_n = 0; in2_moe_card_open = 0; }
+                else grp_ok = in2_moe_gpu_group(ctx, &L->gate_up, idx, got_eff, x + (size_t) t * d, g, d, 2 * DFF,
+                                               L->gate_up.info ? L->gate_up.info->ggml_type : -1);
+            }
             in2_w_card += in2_now() - _g0;   /* the visit itself, fence wait included */
             /* Two passes over one expert body. The card is already working (begin() left the submission open), so the CPU
              * takes the experts the card did NOT take; then collect, then finish the card's experts with their activation
@@ -6933,9 +6999,12 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
 #ifdef _OPENMP
             #pragma omp parallel for num_threads(wubu_in2_threads()) schedule(dynamic) reduction(|:bad)
 #endif
-            for (int k = card_n; k < got; ++k) in2_moe_expert_one(&xa, k, 0, &bad);
+            /* When the chain answered, every expert is finished: starting this loop at card_n (= 0) would recompute all
+             * eight on the CPU and overwrite the card's answers -- measured as a chain whose parity probe read exactly
+             * zero because it was comparing the CPU result with itself, and which bought no speed at all. */
+            for (int k = chain_done ? got : card_n; k < got; ++k) in2_moe_expert_one(&xa, k, 0, &bad);
             const int kn = card_n < got ? card_n : got;
-            if (card_n > 0) {
+            if (!chain_done && card_n > 0) {
                 /* Split only: the submission is still open, so wait here. In the plain case wubu_vk_iq_group() collected
                  * already and there is nothing owed -- but the experts still need their activation and down projection. */
                 if (in2_moe_card_open && !wubu_vk_iq_group_collect(g)) bad = 1;
@@ -6943,6 +7012,98 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                 #pragma omp parallel for num_threads(wubu_in2_threads()) schedule(dynamic) reduction(|:bad)
 #endif
                 for (int k = 0; k < kn; ++k) in2_moe_expert_one(&xa, k, 1, &bad);
+            }
+            /* Chain parity gate: the CPU path for the same expert/position/weights is the oracle. Walk every expert
+             * until the first visit that disagrees, so the report names WHERE the chain stops matching, not just that
+             * it eventually does. */
+            if (getenv("IN2_CHAIN_ACT") && chain_done && grp_ok) {
+                extern int wubu_vk_chain_dump(float *, float *, int, int, int) __attribute__((weak));
+                static int seen;
+                if (seen < 6 && wubu_vk_chain_dump) {
+                    ++seen;
+                    float *gb = (float *) malloc(sizeof(float) * (size_t) got * 2 * DFF);
+                    float *ab = (float *) malloc(sizeof(float) * (size_t) got * DFF);
+                    float *cb = (float *) malloc(sizeof(float) * (size_t) DFF);
+                    if (gb && ab && cb && wubu_vk_chain_dump(gb, ab, got, 2 * DFF, DFF)) {
+                        for (int k = 0; k < 2; ++k) {
+                            in2_expert_act_s(gb + (size_t) k * 2 * DFF, gb + (size_t) k * 2 * DFF + DFF, DFF, cb,
+                                             gs ? gs[k] : 1.0f);
+                            double mr = 0.0; long w2 = -1;
+                            for (int i2 = 0; i2 < DFF; ++i2) {
+                                const double a2 = ab[(size_t) k * DFF + i2], b2 = cb[i2];
+                                const double den = fabs(b2) > 1e-30 ? fabs(b2) : 1.0;
+                                const double r2 = fabs(a2 - b2) / den;
+                                if (r2 > mr) { mr = r2; w2 = i2; }
+                            }
+                            fprintf(stderr, "CHAINACT il=%d t=%d k=%d maxrel=%.3e at=%ld card=%.9g cpu=%.9g g0=%.9g\n",
+                                    il, t, k, mr, w2, w2 >= 0 ? ab[(size_t) k * DFF + w2] : 0.0,
+                                    w2 >= 0 ? cb[w2] : 0.0, gb[(size_t) k * 2 * DFF]);
+                        }
+                    }
+                    {   /* Which rows did the down kernel actually multiply? The chain's answer against CPU dots over the
+                         * rows the expert names (idx*n_out) and over the tensor's first rows. */
+                        extern void dot_row_q2_0(const unsigned char *, const float *, long, float *);
+                        const int dn_rows_tot = (int) (L->down.info->dims[1] * L->down.info->dims[2]);
+                        const int rb = (int) gguf_raw_size(42, DFF);
+                        const unsigned char *d0 = wubu_inkling2_map_ptr_n(ctx, &L->down, (size_t) dn_rows_tot * rb);
+                        if (d0) {
+                            for (int k = 0; k < 2; ++k) {
+                                const long rown = (long) idx[k] * d;
+                                const unsigned char *er = d0 + (size_t) rown * rb;
+                                double mr = 0.0; long wi = -1; int badr = 0;
+                                for (int r = 0; r < d; ++r) {
+                                    float v = 0;
+                                    dot_row_q2_0(er + (size_t) r * rb, ab + (size_t) k * DFF, DFF, &v);
+                                    const double a2 = eo[(size_t) k * d + r], b2 = v;
+                                    if (!isfinite(a2) || a2 == 0.0f) ++badr;
+                                    const double den = fabs(b2) > 1e-30 ? fabs(b2) : 1.0;
+                                    const double rr = fabs(a2 - b2) / den;
+                                    if (rr > mr) { mr = rr; wi = r; }
+                                }
+                                fprintf(stderr, "CHAINDNROW il=%d y=%d k=%d idx=%d maxrel=%.3e at=%ld chain=%.9g cpu=%.9g zeros=%d\n",
+                                        il, seen, k, idx[k], mr, wi, wi >= 0 ? eo[(size_t) k * d + wi] : 0.0,
+                                        wi >= 0 ? ({ float _v = 0; dot_row_q2_0(er + (size_t) wi * rb, ab + (size_t) k * DFF, DFF, &_v); _v; }) : 0.0, badr);
+                            }
+                        }
+                    }
+                    free(gb); free(ab); free(cb);
+                }
+            }
+            if (getenv("IN2_CHAIN_PROBE") && chain_done && grp_ok) {
+                static int visits, mism;
+                if (visits < 400 && mism < 4) {
+                    ++visits;
+                    float *eo2 = (float *) malloc(sizeof(float) * (size_t) got * (size_t) d);
+                    if (eo2) {
+                        for (int k = 0; k < got; ++k) {
+                            int bad2 = 0;
+                            const in2_moe_xargs xa2 = { ctx, L, idx, got, d, DFF, q2b, il, (int64_t) t, x, g, act, eo2, gs };
+                            in2_moe_expert_one(&xa2, k, 0, &bad2);
+                            double mr = 0.0; long worst = -1;
+                            for (long i2 = 0; i2 < (long) d; ++i2) {
+                                const double a = eo[(size_t) k * d + i2], b = eo2[(size_t) k * d + i2];
+                                const double den = fabs(b) > 1e-30 ? fabs(b) : 1.0;
+                                const double r = fabs(a - b) / den;
+                                if (r > mr) { mr = r; worst = i2; }
+                            }
+                            if (mr > 0.0) {
+                                ++mism;
+                                fprintf(stderr, "CHAINPROBE il=%d t=%d k=%d idx=%d maxrel=%.3e at=%ld chain=%.9g cpu=%.9g\n",
+                                        il, t, k, idx[k], mr, worst,
+                                        worst >= 0 ? eo[(size_t) k * d + worst] : 0.0,
+                                        worst >= 0 ? eo2[(size_t) k * d + worst] : 0.0);
+                            }
+                        }
+                        free(eo2);
+                    }
+                }
+            }
+            /* A/B dump: the visit's eight expert outputs, so the chain and the engine's own path can be compared on the
+             * same data instead of against the CPU int8 fallback (which is not an oracle for the IQ2 card path). */
+            if (getenv("IN2_MOE_DUMP") && t == 0) {
+                static FILE *_f; static int opened;
+                if (!opened) { opened = 1; _f = fopen(getenv("IN2_MOE_DUMP"), "wb"); }
+                if (_f) { fwrite(eo, sizeof(float), (size_t) got * (size_t) d, _f); fflush(_f); }
             }
             in2_tk_region += in2_now() - _rg0;
             /* Parity gate for the on-card activation: the very array the down projection is about to consume (act[])
@@ -7066,7 +7227,12 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                     /* The Vulkan path uploads the WHOLE down tensor once per layer and picks the eight experts out of it
                      * with expo[], so it wants the tensor base and its full row count rather than the per-expert views
                      * the CUDA entry takes. Same 0-on-success convention, so nothing below this line changes. */
-                    const int dn_rows = (L->down.info && L->down.info->n_dims >= 2) ? (int) L->down.info->dims[1] : 0;
+                    /* Experts x rows-per-expert, not dims[1]: see the note in in2_moe_chain_visit. With dims[1] the lane's
+                     * own guard (idx < n_rows_total / n_out) rejected every expert but 0, so this "default" path was
+                     * declining and the CPU was doing the whole down projection. */
+                    const int dn_rows = (L->down.info && L->down.info->n_dims >= 3)
+                                        ? (int) (L->down.info->dims[1] * L->down.info->dims[2])
+                                        : ((L->down.info && L->down.info->n_dims >= 2) ? (int) L->down.info->dims[1] : 0);
                     /* Vulkan is the project's GPU backend, so the down projection defaults to the Vulkan Q2_0 group
                      * kernel; IN2_DN_CUDA=1 restores the CUDA entry. Parity is measured, not assumed: the token IDS is
                      * identical on both, and the phase timing is neutral (ledger: 4.107 vs 4.120 s moe). */
