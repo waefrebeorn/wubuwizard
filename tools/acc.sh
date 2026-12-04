@@ -1,0 +1,48 @@
+#!/bin/bash
+# acc.sh -- draft-vs-trunk acceptance RATE over positions (the gate that replaced "argmax must equal").
+#
+# At each position k: run the trunk over ids[0..k-1] (it prints its argmax = the token it would emit), dump that
+# position's hc-wide residual, then build blk.40's input from the dump and run block 40 + the nextn head to get the
+# draft's argmax. Acceptance is the fraction of positions where the two agree.
+#
+# The token sequence is the trunk's own greedy continuation, so no tokenizer is needed and the prefix is always in
+# distribution. Note the trunk tool refuses n_pos > 15 (indexer stops being inert at 4*kpool=16).
+set -u
+B=/home/wubu/wubuos/src/brain
+S1=/home/wubu/models/qwen4-35b/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf
+S2=/home/wubu/models/qwen4-35b/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf
+REF=/home/wubu/opt/project-maya/ref
+N=${1:-6}
+W=${2:-/tmp/acc}
+rm -rf "$W"; mkdir -p "$W"
+
+python3 - "$W/ids.bin" <<'PY'
+import sys, struct
+open(sys.argv[1], 'wb').write(struct.pack('<i', 1000))
+PY
+
+acc=0; tot=0
+for k in $(seq 1 "$N"); do
+  ids=$(python3 -c "import struct,sys;d=open('$W/ids.bin','rb').read();print(len(d)//4)")
+  trunk=$(IN2_IDS="$W/ids.bin" IN2_DUMP_H="$W/p$k" \
+          timeout 280 "$B/q4_model" "$S1" "$REF" 1000 40 "$ids" "$S2" 2>/dev/null \
+          | grep -oE 'our argmax [0-9]+' | tail -1 | awk '{print $3}')
+  [ -z "$trunk" ] && { echo "k=$k trunk produced no argmax"; break; }
+  tok=$(( k - 1 ))
+  lastid=$(python3 -c "import struct;d=open('$W/ids.bin','rb').read();print(struct.unpack('<i',d[-4:])[0])")
+  /tmp/mtp_input "$S1" "$W/p$k" "$lastid" "$W/cur$k" >/dev/null 2>&1
+  draft=$(IN2_Q4_MTP_HEAD=1 IN2_Q4_IN="$W/cur$k.A.f32" timeout 280 "$B/q4_layer_run" "$S1" 40 2>/dev/null \
+          | grep -oE 'argmax=[0-9]+' | tail -1 | cut -d= -f2)
+  [ -z "$draft" ] && { echo "k=$k draft produced no argmax"; break; }
+  tot=$(( tot + 1 ))
+  if [ "$trunk" = "$draft" ]; then acc=$(( acc + 1 )); mark=ACCEPT; else mark=reject; fi
+  printf 'k=%2d trunk=%7s draft=%7s %s\n' "$k" "$trunk" "$draft" "$mark"
+  python3 - "$W/ids.bin" "$trunk" <<'PY'
+import sys, struct
+p, t = sys.argv[1], int(sys.argv[2])
+open(p, 'ab').write(struct.pack('<i', t))
+PY
+done
+if [ "$tot" -gt 0 ]; then
+  python3 -c "print('acceptance: $acc/$tot = %.1f%% (variant A, n=$tot positions)' % (100.0*$acc/$tot))"
+fi

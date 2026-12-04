@@ -148,11 +148,29 @@ int main(int argc, char **argv)
         if (!kvs[i].k || !kvs[i].v) { fprintf(stderr, "kv alloc failed\n"); return 2; }
     }
     float *streams = malloc(hcdim * sizeof(float));
+    const char *dumppfx = getenv("IN2_DUMP_H");   /* per-position capture, for the acceptance harness */
     float *emb = malloc(NE * sizeof(float));
+
+    /* IN2_IDS=<file>: int32 token ids, one per position. Without it every position repeats the single token --
+     * degenerate but NOT refused, which is what this comment used to claim. A real text prefix is required for any
+     * acceptance measurement, because acceptance is a rate over positions. */
+    int32_t *ids = NULL; int nids = 0;
+    { const char *idsf = getenv("IN2_IDS");
+      if (idsf) {
+          FILE *fi = fopen(idsf, "rb");
+          if (!fi) { fprintf(stderr, "cannot open %s\n", idsf); return 2; }
+          fseek(fi, 0, SEEK_END); long nb = ftell(fi); fseek(fi, 0, SEEK_SET);
+          nids = (int) (nb / (long) sizeof(int32_t));
+          ids = (int32_t *) malloc((size_t) nids * sizeof(int32_t));
+          if (!ids || fread(ids, sizeof(int32_t), (size_t) nids, fi) != (size_t) nids) {
+              fprintf(stderr, "short read %s\n", idsf); return 2; }
+          fclose(fi);
+          printf("ids: %d from %s (first %d, last %d)\n", nids, idsf, ids[0], ids[nids - 1]);
+      } }
 
     int ok = 1;
     for (int p = 0; p < npos && ok; ++p) {
-        const int t = tok;     /* one prompt: the same token repeated is not useful, so p>0 is refused earlier */
+        const int t = (ids && p < nids) ? ids[p] : tok;
         wubu_dequant_iq4nl_row(ebase + (size_t) t * emb_row, emb, NE);
         for (int s = 0; s < HC; ++s) memcpy(streams + (size_t) s * NE, emb, NE * sizeof(float));
         {   int64_t ni = 0; char f2[128]; snprintf(f2, sizeof f2, "hc_init_Lg_0");
@@ -257,7 +275,12 @@ int main(int argc, char **argv)
         /* the head has no inject rows: pad the merged down buffer with hc zero rows, which are only read for inject_out */
         float *dinj = calloc((size_t) (256 + HC) * hcdim, sizeof(float));
         memcpy(dinj, down, (size_t) nd * sizeof(float));
-        float *hscr = malloc((size_t) (hcdim + 260 + HC + 256 + 2 * NE + 16) * sizeof(float));
+        /* include/wubu_hc.h: scratch >= hc*n_embd + (hc_lr+hc) + hc_lr + hc*n_embd. The old size was
+         * hcdim + 260 + HC + 256 + 2*NE + 16 = 12824 floats, i.e. one whole hcdim (8192) short of the 16900 needed:
+         * an out-of-bounds WRITE inside hc_matvec (ASAN: wubu_hc.c:37 via wubu_hc_mix wubu_hc.c:84). It stayed
+         * invisible for as long as the heap layout happened to absorb it, and surfaced as "malloc(): corrupted top
+         * size" the moment a 16-byte allocation was added before it. */
+        float *hscr = malloc((size_t) (2 * hcdim + 2 * (256 + HC)) * sizeof(float));
         float *mixed = calloc(NE, sizeof(float)), *inj = calloc(HC, sizeof(float));
         if (!wubu_hc_mix(streams, gamma, dinj, up, mixed, inj, hscr, NE, HC, 256, d.rms_eps)) {
             fprintf(stderr, "head mix failed\n"); return 1;
