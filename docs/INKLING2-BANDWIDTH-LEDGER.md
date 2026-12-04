@@ -12409,3 +12409,48 @@ coverage, not discovery.
 Recording this because it is the number that decides whether the next unit of work is a rewrite of the forward pass or another
 kernel: at 36% coverage with 20x on the covered part, the engine gains 1.5x. Both are needed before the target is in sight, and
 claiming otherwise would be the kind of arithmetic this ledger has had to retract twice already.
+
+## Real phase split (IN2_PHASE) and the first non-circular byte count: 303 GB on the q8 path
+
+The engine has carried `IN2_PHASE` instrumentation all along; run on a 330-token prefill it gives the work list directly, no
+inference:
+
+```
+PHASE moe=16.287  nt_impl=4.335  matvec_impl=0.000  matvec_mt=0.000  quant_wrap=0.009   (sum 20.631 s)
+PHASE8 mix=0.128 q=1.831 kv=0.795 relsink=0.226 attn=1.453 gate_wo=1.759 resconv=0.168 mlp_moe=13.52
+PHASE_TYPE ty8=2.240/11389  ty12=0.641/1001  ty13=0.312/1005  ty14=1.168/2681
+PHASE_BYTES ty8=303076MB  TOTAL=303.1 GB over the run
+PHASE_RATE ty8=127.3G/s
+```
+
+Read as fractions of the 23.8 s prefill:
+
+```
+mlp_moe  13.52 s   57%     <- the MoE expert path, both projections
+q         1.83 s    8%     <- the q8 lane
+gate_wo   1.76 s    7%
+attn      1.45 s    6%
+kv        0.80 s    3%
+rest (mix, relsink, resconv, head, nt_impl tail) ~8 s
+```
+
+**And the first byte count that is measured rather than assumed**: the ty8 path reads **303.1 GB over this run** at a reported
+127.3 G/s, i.e. ~918 MB per prompt token. That is the "weights re-read per token" phenomenon -- but now it comes from the
+engine's own accounting of the bytes it asked for, not from multiplying a wall time by a guessed bandwidth. At 303 GB in 23.8 s
+the aggregate is ~12.7 GB/s, well under DRAM's ~50 GB/s, so the path is latency/issue-bound rather than saturated -- which is
+consistent with the 8-thread scaling ceiling being P-cores.
+
+The lane is not idle either: `VKLANE dispatch=4620 resident_hits=20426 uploads=34 upload=0.604 s dispatch_time=0.187 s`.
+`dispatch_time` 0.187 s against `upload` 0.604 s is the same lesson as the GEMM module: staging dominates, dispatch is cheap.
+
+### The work list this produces, in order of payoff
+
+1. **mlp_moe 57%** -- the grouped MoE work already prepared (bucketing gated 200/200, multi-token entry gated exact). At the
+   measured 880-960 G MAC/s end-to-end and 24 layers, gate_up alone is 8.6 s; both projections is most of the 13.5 s.
+2. **q8 lane 8% + attn 6% + gate_wo 7%** -- dense projections that move 303 GB. At the card's ~270 GB/s this traffic is ~1.1 s,
+   so these are the second target and they are bandwidth-shaped, which the card is good at.
+3. Everything else is small.
+
+A realistic, evidence-based projection: if the MoE and the ty8 path both move to the card at the rates measured this session
+(880-960 G MAC/s compute, ~270 GB/s for reads), prefill lands in the 6-9 s range, i.e. **~40-55 tok/s**. That is a 3-4x on
+today's 14.2 and still far from ~1000; the rest needs the whole forward pass on the card, not just the big two.
