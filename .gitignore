@@ -222,3 +222,4 @@ mamba2_test
 topk_test
 indexer_test
 mamba2_geom_test
+gdn_test

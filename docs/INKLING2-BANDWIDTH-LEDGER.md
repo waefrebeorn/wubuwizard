@@ -10480,3 +10480,39 @@ So the Qwen4 path is: Gated DeltaNet (chunked delta rule, beta/alpha gating) for
 MoE 256-expert top-8 with a shared expert on all 40, plus `hc_*` blocks. Two of the four kernels I have are on that path;
 the SSM ones are a correct implementation of the wrong algorithm, and they stay in the tree labelled as such rather than
 being quietly deleted.
+
+## Gated DeltaNet step implemented and gated 4/4 -- the right algorithm for Qwen4's 30 recurrent layers
+
+`src/wubu_gdn.c` implements the delta rule, built from llama.cpp's `qwen3next.cpp` (the family Qwen4's tensors name) and
+gated at Qwen4's real shape -- 32 v-heads, 16 k-heads, 128 x 128 state:
+
+```
+beta  = sigmoid(beta_raw)
+g     = -exp(A_log) * softplus(alpha_raw + dt_bias)        <= 0  =>  exp(g) is a decay in (0,1]
+S    <- S * exp(g)                     decay the state
+kv    = S^T k                          what the state already predicts for v
+d     = beta * (v - kv)                the delta
+S    <- S + d (x) k                    write it in
+y     = S^T q * qscale                 output, gated by sigmoid(z)
+```
+
+**The delta term is what makes this DeltaNet and not attention:** the state is *corrected toward* `v` rather than
+accumulated, and `exp(g)` decides how much history survives. And the output gate is **sigmoid(z), not silu(z)** -- Mamba's
+convention does not carry over, so a kernel copied from the Mamba work would run and be wrong.
+
+```
+Qwen4: 32 v-heads, 16 k-heads, 128x128   out_rel=1.628e-07  state_abs=5.960e-08  PASS
+small                                    out_rel=9.039e-08  state_abs=5.960e-08  PASS
+ratio 1                                  out_rel=1.016e-07  state_abs=5.960e-08  PASS
+single head                              out_rel=2.616e-08  state_abs=1.490e-08  PASS
+GDN GATE PASSED (0/4 checks)
+```
+
+**Two failures on the way, both instructive.** The kernel had a genuine per-head bug: `delta` reused `y` *without a head
+offset*, so every head overwrote head 0's scratch -- it produced 1.5 relative error on multi-head shapes and 2.6e-08 on the
+single-head shape, which is exactly the signature of a head-indexing bug rather than a numerics problem. And the "carry"
+check was nonsense: it re-ran the *same* step from the updated state and compared against the first output, which can never
+match because the second step applies the delta again. Both are now fixed; the carry check advances float and ref paths
+together and compares like with like.
+
+Lesson recorded: when a gate fails on multi-head cases and passes on single-head, suspect the head offset before the math.

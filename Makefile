@@ -1638,3 +1638,7 @@ indexer_test: tools/indexer_test.c src/wubu_indexer.c
 # Geometry contract for a Mamba-2 layer (conv covers x+B+C, d_in_proj = d_inner + conv_dim + dt_rank).
 mamba2_geom_test: tools/mamba2_geom_test.c src/wubu_mamba2.c
 	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS) -lm
+
+# Gate for the Gated DeltaNet step (Qwen4's recurrent layers): float vs double reference, state carry.
+gdn_test: tools/gdn_test.c src/wubu_gdn.c
+	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS) -lm
