@@ -10079,3 +10079,48 @@ The only remaining lever is a genuine tiled GEMM -- shared-memory tiles with reu
 and llama.cpp's mul_mat do it -- which is a new kernel written to a different shape, not a fix to any existing path. That
 is the honest state: 15.4 tok/s prefill against ~3333, understood end to end, with the remaining gap located in one
 missing thing rather than in a mystery.
+
+## The missing kernel, specified from the reference rather than invented (llama.cpp mul_mmq.comp, local copy)
+
+Read from `~/opt/llama.cpp/ggml/src/ggml-vulkan/vulkan-shaders/mul_mmq.comp` -- the tiled quantised GEMM the reference
+engine actually ships:
+
+```
+layout (constant_id = 1) const uint BM = 64;      // output rows per workgroup tile
+layout (constant_id = 2) const uint BN = 64;      // tokens (columns) per workgroup tile
+#define BK 32                                     // K (contraction) step
+#define BK_STEP 4
+shared block_a_cache buf_a[BM * BK_STEP];         // weights staged per K-step
+shared block_b_cache buf_b[BN * BK_STEP];         // activations staged per K-step
+shared int32_t buf_b_qsum[MMQ_SUDOT ? BN*BK_STEP*2 : 1];
+row_begin = tile_idx * BN;                        // the 64 tokens this tile owns
+WSUBM = WM/WMITER; WSUBN = WN/WNITER;             // warp tile, then TM/TN per thread
+```
+
+**Why this is the whole gap in one line:** our shader tiles *rows only* (`r = WorkGroupID.x * ROWS_PER_WG + ...`) and gives
+each workgroup ONE token, so a weight row is used once before the next row is fetched. The reference tiles **rows AND 64
+tokens**, so each weight byte staged into `buf_a` feeds 64 token columns, and each activation byte in `buf_b` feeds 64
+output rows. Arithmetic intensity per byte moved goes up by up to 64x, which is exactly the difference between our
+measured 3.5 G MAC/s and what a GPU sustains.
+
+Mapped onto this engine's geometry -- d=2304, DFF=1152, q 3072 rows, k/v 1024, o 2304, gate_up 2304x2, down 1152:
+
+| job | rows | tokens | tiles (BM=64, BN=64) |
+|---|---|---|---|
+| q  (Q6_K) | 3072 | 44 | 48 x 1 |
+| k/v (Q8_0) | 1024 | 44 | 16 x 1 |
+| gate_up (IQ1_S/IQ2) | 2304 | 44 | 36 x 1 |
+| down (Q2_0) | 1152 | 44 | 18 x 1 |
+
+At 44 tokens a single tile column covers the whole prompt, so a 44-token prefill becomes ~118 workgroup tiles for the
+entire layer instead of 118 per-token dispatches. For a 1500-token prompt it is 24 tile columns.
+
+**The work, stated exactly, so the next session does not have to re-derive it:** one new shader (`q8_gemm_tiled.comp`)
+with BM/BN/BK as spec constants, weights and activations staged in shared memory per K-step, an acc[TM][TN] per thread,
+and the existing affine `[a,b]` + `sumx` identity kept for the int8 block maths -- that part is already parity-proven
+(4.048e-07 / 1.991e-06 / 1.754e-07), so it must not be rewritten, only re-tiled. The host side needs one dispatch per
+tensor per layer with tile counts `ceil(rows/64) x ceil(tokens/64)`, which the batched entry and the per-token windows
+already support.
+
+Gate: parity against `in2_matvec_quant_impl` on a dispatched tile (the `IN2_KPARITY` harness already does this), then
+prefill by slope against 15.40 tok/s.
