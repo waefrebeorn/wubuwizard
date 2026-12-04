@@ -11250,3 +11250,36 @@ So the entire remaining difference between the Vulkan path and the CPU path is t
 that sum in different orders. Nothing is lost in packing, nothing is lost in the repack, and nothing is wrong in the
 kernel. Whether the project wants bit-identical token streams between backends is now a policy question -- and the honest
 way to get it, if it is wanted, is a double-float ROW accumulation, not more probing of the panel.
+
+## Prefill is already batched -- and that changes what the tile is for
+
+Two assumptions of mine, both wrong until I read the file:
+
+- "Prefill is strictly token-at-a-time." **No.** `wubu_inkling2_fwd.c:1562` -- "Batched f16 dense GEMM: the whole prompt in
+  one call"; `:2015` -- "ONE submission for the whole batch"; `:2169` -- a panel decoding 8 weight rows to int8 once and
+  dotting them against every token; `:3683` -- "One GEMM at M=nt (prefill passes the whole prompt)". Prefill is a real
+  batched GEMM with `M` = prompt length. The token-at-a-time picture came from the compaction summary, not from the code,
+  and it was wrong.
+- "There is no GPU batched path." **No.** `wubu_vk_matvec_multi` exists (`q8_gemm_tiled.comp`) and is reached at `:2021`
+  only when `IN2_TILED_CHECK` is set; otherwise prefill stays on the CPU GEMM.
+
+So the 8-token weight-stationary tile is not the prefill answer by itself: prefill's `M` is the whole prompt, and the kernel
+that serves it must block over `M`, `N` and `K`, not just hold 8 activations. The tile is the right *seed* for that kernel
+(its 1.9-2.0x is exactly the weight-reuse that a batched GEMM needs) but not the finished thing.
+
+### A/B attempted, and why it is not a result
+
+```
+./inkling_gen 8 512 512 512      default          tiled (IN2_TILED_CHECK=1)
+run 1                            1.40 tok/s       1.86 tok/s
+run 2                            1.86 tok/s       1.80 tok/s
+```
+
+**Inconclusive.** Eight tokens against a 512-token prompt is dominated by the ~4 s startup and by the prompt pass, so this
+timer cannot separate prefill from init -- the same trap the ledger already records for 32-token runs. Prefill needs the
+SLOPE method (two prompt lengths, per-token cost from the difference), which was last measured at 64.9 ms/token = 15.40
+tok/s. Nothing here justifies a claim either way, and the opt-in path stays opt-in.
+
+Next concrete step for whoever picks this up: route `wubu_vk_matvec_multi` (nn <= 8) onto the proven weight-stationary
+kernel, then measure prefill with the slope method at 330 and 1650 tokens -- the two lengths the existing 15.40 tok/s figure
+came from, so the numbers are comparable.
