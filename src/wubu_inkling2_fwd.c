@@ -3972,8 +3972,8 @@ gpu_q_skip:;
                         /* Chunk at the lane's weight-stationary tile width, not 8. At 8 the run needed 6384 dispatches and
                          * each costs ~4 ms of round trip, which WAS the whole prefill time (dispatch_time counted only the
                          * submissions: 0.55 s). Wider chunks are the only way that cost falls. */
-                        for (int g = 0; g < nt && all; g += 64) {
-                            const int nn = (nt - g < 64) ? (nt - g) : 64;
+                        for (int g = 0; g < nt && all; g += 8) {
+                            const int nn = (nt - g < 8) ? (nt - g) : 8;
                             const int rc = ((q8nt_sig)g_q_fn[9])((long long)sh.file_offset, src,
                                                                  (unsigned long long)rb8 * (unsigned long long)n_out,
                                                                  X + (size_t)g * n_in, nn, n_in,
@@ -4256,8 +4256,8 @@ gpu_q_skip:;
                         /* Chunk at the lane's weight-stationary tile width, not 8. At 8 the run needed 6384 dispatches and
                          * each costs ~4 ms of round trip, which WAS the whole prefill time (dispatch_time counted only the
                          * submissions: 0.55 s). Wider chunks are the only way that cost falls. */
-                        for (int g = 0; g < nt && all; g += 64) {
-                            const int nn = (nt - g < 64) ? (nt - g) : 64;
+                        for (int g = 0; g < nt && all; g += 8) {
+                            const int nn = (nt - g < 8) ? (nt - g) : 8;
                             const int rc = ((q6nt_sig)g_q_fn[8])((long long)sh.file_offset, src,
                                                                  (unsigned long long)rb14 * (unsigned long long)n_out,
                                                                  X + (size_t)g * n_in, nn, n_in,

@@ -14457,3 +14457,33 @@ So the ordered work is: write the Q8_0 batched kernel (block 32 values / 34 byte
 bound it to slot 9, gate it on `rel_max` against the f32 reference like Q6_K's `5.629e-07`, then re-measure the 330-token prefill. Only
 after that is it worth revisiting dispatch granularity, because with Q8_0 still on the CPU the fence cost is buried under real CPU work
 rather than exposed.
+
+### With every dot on the card, prefill is 25% CPU sliding-window attention
+
+The lane accepts `ty == 8` after all (line 1227) -- Q8_0 was only gated behind `IN2_VK`, not missing. That correction matters: the previous entry's
+"there is no Q8_0 path" was wrong, and no kernel needs writing.
+
+Turning everything on (`IN2_GPU_NT=1 IN2_VK=1`) at 330 tokens: 29.75--30.87 s, logit 29.0373, id 220. Still slower than the 26.95 s CPU path.
+
+The chunk-width experiment, measured properly this time by holding the tree consistent:
+
+```
+chunk 8   dispatch=24702  dispatch_time=2.297 s  upload=0.564 s
+chunk 64  dispatch= 4620  dispatch_time=0.189 s  upload=1.130 s
+wall      29.5 s vs 29.4 s   -> unchanging
+```
+
+So the 64-wide chunks DID work (5.4x fewer dispatches) and the wall did not move: **prefill is not dispatch-bound either.** My earlier reading
+of that experiment was backwards, and the tree is now consistent again at chunk 8, verified back to **26.953 s / logit 28.8056**.
+
+With every quantised dot on the card, the profile finally points at something that is not a matmul:
+
+```
+in2_layer_sliding (CPU, OpenMP)   25.41%
+in2_kv_v_head / in2_kv_k_head      3.73%
+[vkrt] driver threads              ~3%
+__expf_fma                         0.93%
+```
+
+**The next target is the sliding-window attention block, not the projections.** It is 25% of a run whose dots are already off the CPU, and it is
+the natural companion to the KV head copies next to it -- both are per-layer attention work that the lane has no entry for at all.
