@@ -10245,3 +10245,38 @@ side was a serial GEMV per output row and there was real work to hand over. For 
 trip eats the difference. That is the finding; the tiled kernel stays opt-in and parity-verified for the day a token tile
 actually fills, and the honest next lever is **arithmetic** (fewer MACs, e.g. int8 activations inside the same tile) not
 **placement**.
+
+## qwen4exp is now RECOGNISED by our own C reader, and honestly marked not-runnable
+
+`tools/model_arch_probe.c` had no build rule -- it existed and could not run, the same class of defect as `g_q_fn[]`
+having 13 references and 0 assignments. Added the Makefile target, deliberately minimal (gguf metadata + arch dispatch,
+no Vulkan lane) so it links fast and can be pointed at a HEADER-ONLY download:
+
+```
+curl -r 0-4000000 .../Qwen4-35B-A3B-Q4_K_M.gguf -o /tmp/qwen4hdr.gguf
+make model_arch_probe && ./model_arch_probe /tmp/qwen4hdr.gguf
+architecture=qwen4exp id=qwen4exp family=hybrid-ssm layout=blk.N runner=unknown supported=generic
+layers=40 d_model=2048 d_ff=0 heads=16 kv_heads=2 head_dim=256 rotary=64 vocab=248320 rope_base=10000000.0 swa=0
+```
+
+**4 MB of a 20 GB file is enough to answer "can we open this", in 9 seconds.** That is the cheap gate the support plan
+asked for, and it passes: the architecture string, family, layer count, model width, GQA shape, head_dim, rotary dim and
+vocab all come out of our own reader.
+
+Three deliberate decisions, each defensible:
+
+1. **`supported` now follows the runner.** It used to be set to 1 for any registered architecture, so adding a row would
+   have made qwen4exp print "yes" for a model with no SSM, no indexer and no PLE implementation. `supported` is now
+   `runner != UNKNOWN`, and qwen4exp has its runner forced to UNKNOWN. Recognised is not runnable, and the output says so.
+2. **Registered under the GGUF string, not the HF name.** The file says `qwen4exp`; HF says `qwen4_moe` and
+   `Qwen4MoeForConditionalGeneration`. Keying on either HF spelling misses the file entirely.
+3. **Family is HYBRID_SSM** because `recurrent_layers` says 3 SSM layers per 1 attention layer -- the tree already has that
+   family and an SSM runner, so the metadata lands in an existing concept instead of a new one.
+
+Known gaps this probe exposes honestly: `d_ff=0` because Qwen4 has no dense `feed_forward_length` (its FF width lives in
+`expert_feed_forward_length` = 512), and the metadata reads as `partial` -- the probe reports what it does not know rather
+than filling the gap with a guess.
+
+And one process lesson, because it cost a build: the architecture-name case was added with `.replace()` and no assertion,
+and the real text is `"qwen-moe"` with a HYPHEN while the patch searched for `"qwen_moe"`. It silently did nothing, so the
+probe printed `id=unknown` for a row that had bound perfectly. **Assert `count()==1` on every replacement.**

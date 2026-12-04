@@ -21,6 +21,13 @@ static const wubu_arch_entry_t g_arch_registry[] = {
     { "qwen3",       WUBU_ARCH_QWEN,      WUBU_FAMILY_TRANSFORMER, WUBU_LAYOUT_BLK,          true,  true,  false },
     { "qwen2moe",    WUBU_ARCH_QWEN_MOE,  WUBU_FAMILY_MOE,        WUBU_LAYOUT_BLK,          true,  true,  false },
     { "qwen3moe",    WUBU_ARCH_QWEN_MOE,  WUBU_FAMILY_MOE,        WUBU_LAYOUT_BLK,          true,  true,  false },
+    /* Qwen4-35B-A3B. Read from the ggml-org GGUF header: architecture string is `qwen4exp` (the HF model_type is
+     * `qwen4_moe` and the HF class `Qwen4MoeForConditionalGeneration`, so keying on either of those misses this file).
+     * recurrent_layers = [True,True,True,False,...] over 40 layers => 30 Mamba-2-shaped SSM layers and 10 full-attention
+     * layers carrying a 2048-entry sparse indexer and 4:1 compressed KV, plus ple.* per-layer embedding tables.
+     * RECOGNISED so the geometry can be read and printed; NOT runnable -- there is no SSM/indexer/PLE implementation yet,
+     * which is why the runner below is forced to UNKNOWN and `supported` reports honestly. */
+    { "qwen4exp",    WUBU_ARCH_QWEN4EXP, WUBU_FAMILY_HYBRID_SSM, WUBU_LAYOUT_BLK,         false, true,  false },
     { "deepseek2",   WUBU_ARCH_DEEPSEEK,  WUBU_FAMILY_MOE,        WUBU_LAYOUT_BLK,          true,  true,  false },
     { "phi2",        WUBU_ARCH_PHI,       WUBU_FAMILY_TRANSFORMER, WUBU_LAYOUT_BLK,          true,  true,  false },
     { "phi3",        WUBU_ARCH_PHI,       WUBU_FAMILY_TRANSFORMER, WUBU_LAYOUT_BLK,          true,  true,  false },
@@ -48,6 +55,7 @@ const char *wubu_arch_id_name(wubu_arch_id_t id)
     case WUBU_ARCH_GEMMA4: return "gemma4";
     case WUBU_ARCH_QWEN: return "qwen";
     case WUBU_ARCH_QWEN_MOE: return "qwen-moe";
+    case WUBU_ARCH_QWEN4EXP: return "qwen4exp";
     case WUBU_ARCH_DEEPSEEK: return "deepseek";
     case WUBU_ARCH_MISTRAL: return "mistral";
     case WUBU_ARCH_PHI: return "phi";
@@ -167,7 +175,7 @@ int wubu_arch_probe(gguf_ctx *ctx, wubu_arch_spec_t *out)
         out->id = entry->id;
         out->family = entry->family;
         out->layout = entry->layout;
-        out->supported = 1;
+        out->supported = 1;   /* corrected below to follow the runner */
     } else {
         out->id = WUBU_ARCH_UNKNOWN;
         out->layout = has_model_layers ? WUBU_LAYOUT_MODEL_LAYERS : WUBU_LAYOUT_BLK;
@@ -177,10 +185,13 @@ int wubu_arch_probe(gguf_ctx *ctx, wubu_arch_spec_t *out)
     if (has_model_layers) out->layout = WUBU_LAYOUT_MODEL_LAYERS;
     else if (has_blk) out->layout = WUBU_LAYOUT_BLK;
 
+    /* Recognised is not the same as runnable: qwen4exp has no SSM/indexer/PLE implementation, so claim no runner. */
+    if (out->id == WUBU_ARCH_QWEN4EXP) out->runner = WUBU_RUNNER_UNKNOWN; else
     out->runner = out->id == WUBU_ARCH_GEMMA4 ? WUBU_RUNNER_GEMMA4 :
                   (out->family == WUBU_FAMILY_HYBRID_SSM ? WUBU_RUNNER_SSM :
                    (out->family == WUBU_FAMILY_MOE ? WUBU_RUNNER_MOE :
                     (entry ? WUBU_RUNNER_GENERIC_TRANSFORMER : WUBU_RUNNER_UNKNOWN)));
+    out->supported = (out->runner != WUBU_RUNNER_UNKNOWN);
     if (have_arch) snprintf(out->arch_name, sizeof(out->arch_name), "%s", arch);
     else snprintf(out->arch_name, sizeof(out->arch_name), "unknown(%s)", wubu_family_name(out->family));
 

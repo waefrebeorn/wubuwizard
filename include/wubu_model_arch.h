@@ -19,6 +19,7 @@ typedef enum {
     WUBU_ARCH_GEMMA4,
     WUBU_ARCH_QWEN,
     WUBU_ARCH_QWEN_MOE,
+    WUBU_ARCH_QWEN4EXP,   /* qwen4exp: 3:1 hybrid SSM/full-attention MoE, recognised but NOT runnable */
     WUBU_ARCH_DEEPSEEK,
     WUBU_ARCH_MISTRAL,
     WUBU_ARCH_PHI,

@@ -1612,3 +1612,13 @@ bench_dot_iq2s_bin: tools/bench_dot_iq2s.c $(CORE_OBJ)
 build/wubu_cuda_iq2.o: src/wubu_cuda_iq2.cu
 	@mkdir -p build
 	$(NVCC) $(NVCC_FLAGS) -gencode arch=compute_86,code=compute_86 -c -o $@ $<
+
+# tools/model_arch_probe.c existed with no build rule -- a probe that cannot be run is the same class of bug as a code
+# path with no caller. Deliberately minimal: gguf metadata + arch dispatch only, no Vulkan lane, so it links fast and
+# can be pointed at a HEADER-ONLY download of a 20 GB model (curl -r 0-4000000) to answer "can we even open this".
+model_arch_probe: tools/model_arch_probe.c src/wubu_model_arch.c src/wubu_wall.c \
+             src/gguf_reader.c src/quantized_dot_generic.c src/quantized_matmul.c \
+             src/wubu_iq_c11.c src/dequant_iq2_xxs.c src/wubu_dequant_fp4.c src/wubu_q8_dot.c \
+             src/wubu_vecdot_dispatch.c src/wubu_vecdot_iq.c src/wubu_vecdot_iq2xs.c src/wubu_vecdot_iq3_xxs.c src/wubu_vecdot_iq4_xs.c src/wubu_vecdot_iq4xs.c src/wubu_vecdot_q3_k.c src/wubu_vecdot_q4_0.c \
+             src/wubu_dims.c src/wubu_dims_gpu_stub.c
+	$(CC) $(CFLAGS) -fopenmp -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -lm -lpthread
