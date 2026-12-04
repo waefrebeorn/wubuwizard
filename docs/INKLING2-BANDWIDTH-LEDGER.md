@@ -11782,3 +11782,47 @@ Implement the block-load variant: declare the layout's block size so the driver 
 load with `coopMatLoadTensorNV` in block mode. Then re-run the same exact gate and the same bench. If throughput jumps toward
 TOPS, the GPU becomes the prefill path; if it stays at 120 G MAC/s, the honest conclusion is that this driver's int8 coopmat is
 not usable and the CPU dot stays, with effort redirected to making the CPU kernel faster instead.
+
+## MMA-only control: the LOADS cost 6%. The cooperative-matmul instruction itself runs at 127 G MAC/s.
+
+`mul_mm_i8_mmabench.comp` is the same kernel with the two `coopMatLoadTensorNV` calls hoisted out of the K loop, so it issues
+exactly the same number of `coopMatMulAdd` operations and reads memory once instead of 32 times. It is numerically meaningless
+(its gate is expected to fail) -- its only job is to separate load cost from math cost:
+
+```
+with loads in the K loop : med 348.40 ms  (119.2 G int8 MAC/s)
+loads hoisted out        : med 326.28 ms  (127.3 G int8 MAC/s)   [nn=1650]
+loads hoisted out        : med  36.00 ms  (179.0 G int8 MAC/s)   [nn=256]
+```
+
+**Loads are 6% of the time.** The tensor-layout loads are NOT the problem, so the block-size/block-load theory is dead before
+being implemented -- another hypothesis eliminated by measurement instead of by writing the code.
+
+That leaves the arithmetic, and it is damning:
+
+```
+one coopMatMulAdd: 128 x 256 x 64 = 2.10 M MAC
+MMA calls in this shape: 96 x 7 x 32 = 21,504
+time 0.32628 s  =>  15.2 us per cooperative-matrix MMA
+```
+
+15 microseconds for a single 128x256x64 integer matrix multiply is roughly three orders of magnitude off what an integer
+tensor-core instruction should take, and it is squarely in the range of a **software-emulated** matrix multiply: 2.10 M MAC per
+call at 127 G MAC/s is exactly what a scalar shader-ALU dot-product loop delivers at this card's clock and ALU count.
+
+So the honest, measured conclusion of this entire thread: on this driver (615.71.09) and this part (RTX 5050 Laptop, sm_120),
+`VK_NV_cooperative_matrix2` int8 MMA is **not executing on tensor cores**. It is not a tuning problem, a tile-size problem, a
+layout problem, a pipelining problem or a readback problem -- all six of those were tested and eliminated. The instruction
+itself is emulated, which is why every variant landed in the same 57-127 G MAC/s band regardless of geometry, component type,
+chain count or load strategy.
+
+### Consequences, stated plainly
+
+- The CPU quantised dot product sustains **~380 G MAC/s** across the whole model (22.5 s of a 24.8 s 330-token prefill), which
+  is **3x faster than the GPU's cooperative-matrix emulation**. For prefill on this machine, the CPU is the faster engine, and
+  no arrangement of these Vulkan kernels changes that.
+- Prefill is 90.77% `in2_dot_q6k_f32`, and its arithmetic is the whole target. Its effective weight bandwidth is only
+  ~0.85 GB/s (21 GB of Q6_K weights over 24.8 s), so it is nowhere near memory-bound -- it is instruction-throughput bound at
+  ~25% of this CPU's AVX2 int8 ceiling. That is where a 2-4x lives.
+- The cooperative-matrix kernels stay in the tree as gated exact references, and every hypothesis eliminated here is written
+  down so it is not re-run.

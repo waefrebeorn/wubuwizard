@@ -1,0 +1,61 @@
+/* mul_mm_i8_mmabench.comp -- MMA-only control. See the comment at the loop. */
+#version 450 core
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_NV_cooperative_matrix2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+layout (local_size_x = 256, local_size_y = 1, local_size_z = 1) in;   /* 8 subgroups */
+
+/* NVIDIA's INT8 geometry, from the Cooperative Matrix deck's own examples: "8 subgroups split a 128x256 tile into 8
+ * 64x64 tiles (K=64)". The 64x64 tile this kernel shipped with is the SMALL-tile case the same deck identifies as the
+ * reason simple coopmat GEMMs underperform -- too little reuse of A and B per load, and a long dependent chain. */
+const int TM = 128;  /* weight rows per tile */
+const int TN = 256;  /* tokens per tile      */
+const int TK = 64;   /* K step (two 32-deep int8 MMAs per step) */
+
+layout (set = 0, binding = 0) readonly buffer Wbuf { int8_t w[]; };
+layout (set = 0, binding = 1) readonly buffer Xbuf { int8_t xt[]; };
+layout (set = 0, binding = 2) writeonly buffer Ybuf { int32_t y[]; };
+
+layout (push_constant) uniform PC { uint n_rows; uint n_in; uint nn; } pc;
+
+void main() {
+    /* A workgroup-scope tile cannot be clamped up to its own size: with fewer than TM rows or TN tokens there is no
+     * in-bounds tile to fall back to. The host must not dispatch below these sizes, so refuse rather than underflow. */
+    if (pc.n_rows < uint(TM) || pc.nn < uint(TN)) return;
+    const uint row0 = gl_WorkGroupID.x * uint(TM);
+    const uint tok0 = gl_WorkGroupID.y * uint(TN);
+    if (row0 >= pc.n_rows || tok0 >= pc.nn) return;
+
+    /* Clamp partial tiles so every load stays in bounds; the overlapping region is recomputed identically and written by
+     * two workgroups with the same value, which is benign for an int32 store. */
+    const uint r0 = (row0 + uint(TM) > pc.n_rows) ? (pc.n_rows - uint(TM)) : row0;
+    const uint t0 = (tok0 + uint(TN) > pc.nn) ? (pc.nn - uint(TN)) : tok0;
+
+    tensorLayoutNV<2> tA = createTensorLayoutNV(2);
+    tensorLayoutNV<2> tB = createTensorLayoutNV(2);
+    tensorLayoutNV<2> tC = createTensorLayoutNV(2);
+    tA = setTensorLayoutDimensionNV(tA, pc.n_rows, pc.n_in);
+    tA = setTensorLayoutStrideNV(tA, pc.n_in, 1u);
+    tB = setTensorLayoutDimensionNV(tB, pc.n_in, pc.nn);
+    tB = setTensorLayoutStrideNV(tB, pc.nn, 1u);
+    tC = setTensorLayoutDimensionNV(tC, pc.n_rows, pc.nn);
+    tC = setTensorLayoutStrideNV(tC, 1u, pc.n_rows);
+
+    coopmat<int8_t, gl_ScopeWorkgroup, TM, TK, gl_MatrixUseA> mA;
+    coopmat<int8_t, gl_ScopeWorkgroup, TK, TN, gl_MatrixUseB> mB;
+    coopmat<int32_t, gl_ScopeWorkgroup, TM, TN, gl_MatrixUseAccumulator> mC =
+        coopmat<int32_t, gl_ScopeWorkgroup, TM, TN, gl_MatrixUseAccumulator>(0);
+
+    /* DIAGNOSTIC: load one tile, then do the same NUMBER of MMAs the real kernel would. Numerically meaningless --
+     * the gate is expected to fail. The timing isolates MMA throughput from load throughput, which is the question
+     * this kernel exists to answer: is the 120 G MAC/s the math or the memory? */
+    coopMatLoadTensorNV(mA, w, 0u, sliceTensorLayoutNV(tA, int(r0), uint(TM), 0, uint(TK)));
+    coopMatLoadTensorNV(mB, xt, 0u, sliceTensorLayoutNV(tB, 0, uint(TK), int(t0), uint(TN)));
+    for (uint k = 0; k < pc.n_in; k += uint(TK)) {
+        mC = coopMatMulAdd(mA, mB, mC);
+    }
+
+    coopMatStoreTensorNV(mC, y, 0u, sliceTensorLayoutNV(tC, int(r0), uint(TM), int(t0), uint(TN)));
+}
