@@ -14956,3 +14956,40 @@ another theory:
 Everything reverted to green while that is done: shader `TOK 8`, lane `VK_BT_TOK 8`, 8-wide chunks, build clean, CPU **28.8056** and the GPU
 arm 6/6 rc=0. The 272 GMAC/s at a full 32-tile stands measured; it is the wiring that is unproven, and one crash-under-gdb-fine is not evidence
 of wiring being correct.
+
+### BISECT + CORE DUMP: the fault is the lane's copy-back memcpy, and the cliff is between 16 and 24
+
+The bisect ran with the chunk width matched to the tile at each point, three runs each, on the same 330-token prompt:
+
+```
+TOK=16   3/3 rc=0    logit 29.2183 identical every run
+TOK=24   3/3 rc=139  (deterministic)
+TOK=32   2/3 rc=139
+```
+
+So the cliff is between 16 and 24, and at 24 it is **deterministic** -- which made a core dump possible after gdb proved useless here (the same
+arm exits normally under gdb, so the crash is suppressed by the debugger, not absent). `kernel.core_pattern` was pointed at `/tmp/core.%p` and
+the core read directly:
+
+```
+Program terminated with signal SIGSEGV
+#0 __memcpy_avx_unaligned_erms ()
+#1 wubu_vk_matvec_bt_locked ()
+#2 wubu_vk_matvec_multi ()
+#3 in2_nt_lane_adapt.isra ()
+#4 in2_matvec_nt_impl ()
+#5 in2_matvec_nt ()
+#6 in2_layer_sliding ()
+```
+
+This is the **copy-back**, `memcpy(y, L.out_map, nn * n_rows * sizeof(float))` -- the lane writing `nn` tokens' worth of rows into a destination
+the engine sized for fewer. That also explains all the earlier confusion: it is not a shader defect (the probe drives the kernel at nn=32 with no
+crash), not the staging buffers (capacity is 32 tiles), and not a fence race. The engine's destination buffer is the short one, and it is short
+only once the chunk exceeds 8.
+
+**Next step is a single question with a known place to look:** which destination passed to `in2_matvec_nt` at the projection sites
+(`_y3`/`q`/`qn` and the KV sites) is allocated with a constant rather than `nt * n_out`. The two debug-branch allocations at 5291-5293 are
+correctly sized by `_nt`; the production path's `q` and the layer scratch buffers are the ones to read next.
+
+Method note, earned twice today: gdb is the wrong tool for a crash that the debugger suppresses, and a core dump is the right one. It cost three
+"clean under gdb" runs (and one wrong conclusion drawn from them) before the pattern was pointed at a file.
