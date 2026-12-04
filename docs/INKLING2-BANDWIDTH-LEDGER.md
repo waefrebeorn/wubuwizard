@@ -11414,3 +11414,38 @@ Two compile facts worth keeping:
 number: the lane must create its device with `VK_KHR_cooperative_matrix` enabled plus
 `VkPhysicalDeviceCooperativeMatrixFeaturesKHR::cooperativeMatrix = VK_TRUE` in the pNext chain, and a gate must compare it
 against a CPU reference on the same panel bytes. Until then this is a kernel on disk, not a faster prefill.
+
+## The int8 tensor-core GEMM is wired, enabled, and EXACT
+
+Three pieces, each in its own place:
+
+- `shaders/mul_mm_i8.comp` -- 16x16x32 int8 cooperative matrix, BK = 32, one tile per 32-lane workgroup, ragged edges
+  clamped rather than branched.
+- `src/wubu_vk_gemm_i8.c` + `include/wubu_vk_gemm_i8.h` -- its own descriptor set layout, pipeline layout (12-byte push
+  constants: n_rows, n_in, nn), pipeline, buffers, command pool and fence. Deliberately NOT appended to
+  `wubu_vk_lane.c`, which is 1,670 lines of GEMV plumbing; a new concern gets a new file.
+- `src/wubu_vk_lane.c` -- device creation now names `VK_KHR_cooperative_matrix` and chains
+  `VkPhysicalDeviceCooperativeMatrixFeaturesKHR::cooperativeMatrix` plus `VkPhysicalDeviceVulkan12Features::vulkanMemoryModel`
+  (cooperative matrices REQUIRE the Vulkan memory model in SPIR-V). Both are queried first; the lane logs
+  `cooperative matrix: ENABLED (khr, vulkan memory model)` and keeps running the GEMV paths if it is absent.
+
+### Gate: exact integer equality, no tolerance
+
+```
+device: NVIDIA GeForce RTX 5050 Laptop GPU
+  exact   512 x 2048 x 16 : 8192 values bit-identical
+  exact   40 x 2048 x 16 : 640 values bit-identical
+  exact   512 x 2048 x 37 : 18944 values bit-identical
+GEMM I8 GATE PASSED (0/3 exact)
+```
+
+The reference is a plain integer loop over the same bytes, so the comparison is `==` on int32 -- there is no epsilon to
+negotiate. Ragged rows (40, which is not a multiple of 16) and ragged tokens (37) both exercise the clamped-tile path and
+still match every value.
+
+**What this does and does not establish.** It establishes that `acc[t][r] = sum_k q_w[r][k] * q_x[t][k]` is computed
+exactly on the card, which removes accumulation rounding from the prefill GEMM entirely -- the remaining error in a prefill
+projection would be the activation quantisation to int8 per 32-value block, and that is a priced, deliberate choice.
+It does NOT establish that prefill is faster: the module currently copies the weight panel through host memory on every
+call, so its speed has not been measured and must not be quoted. Next step is the honest one: time the kernel on the panel
+it already holds, without the per-call upload, then compare against the CPU GEMM at M = 330 and 1650.

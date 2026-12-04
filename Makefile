@@ -1686,3 +1686,9 @@ vk_xover: tools/vk_xover.c src/wubu_vk_lane.c src/wubu_k_repack.c src/wubu_dequa
 
 cm_probe: tools/cm_probe.c
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS) -lvulkan
+
+gemm_i8_test: tools/gemm_i8_test.c src/wubu_vk_gemm_i8.c shaders/mul_mm_i8.spv
+	$(CC) $(CFLAGS) -Iinclude -o $@ tools/gemm_i8_test.c src/wubu_vk_gemm_i8.c $(LDFLAGS) -lvulkan
+
+shaders/mul_mm_i8.spv: shaders/mul_mm_i8.comp
+	glslangValidator -V --target-env vulkan1.3 $< -o $@

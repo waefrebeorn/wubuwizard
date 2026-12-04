@@ -138,7 +138,8 @@ static struct {
     /* IQ2/IQ1 expert lane: the original packed blocks, dispatched as one group per layer-visit */
     VkDescriptorSetLayout dslg; VkPipelineLayout plg; VkPipeline pipeg[5];
     VkPipelineLayout plg_np; VkPipeline pipeg_np[5];   /* 4-row batched expert lane, per format */
-    int dot4;   /* shaderIntegerDotProduct: packed 4x8 dot products are available */
+    int dot4;
+    int cmat;   /* VK_KHR_cooperative_matrix enabled on the device (prefill GEMM) */   /* shaderIntegerDotProduct: packed 4x8 dot products are available */
     /* Q2_0 down lane: f32 activation, one per expert, staged host-side then mirrored device-local in the same submission */
     VkBuffer xq, xqm, dxq, dxqm; float *xq_map;
     long q_calls; double q_fill;
@@ -297,8 +298,51 @@ int wubu_vk_ready(void) {
     L.dot4 = dotq.shaderIntegerDotProduct;
     VkPhysicalDeviceShaderIntegerDotProductFeatures dotf = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_INTEGER_DOT_PRODUCT_FEATURES };
     dotf.shaderIntegerDotProduct = L.dot4;
+
+    /* COOPERATIVE MATRICES, for the prefill GEMM (shaders/mul_mm_i8.comp). Two requirements, both queried rather than
+     * assumed: VkPhysicalDeviceCooperativeMatrixFeaturesKHR::cooperativeMatrix, and the Vulkan memory model, which
+     * cooperative matrices REQUIRE in SPIR-V (vulkanMemoryModel). The extension also has to be named in the device
+     * extension list -- this device was created with an EMPTY list, so nothing but core/Vulkan-1.3 features was ever
+     * available to a shader. Cooperative matrix support is advisory here: if it is missing, the lane keeps running the
+     * GEMV paths and the prefill GEMM simply is not offered. */
+    int has_cm = 0;
+    {
+        uint32_t ec = 0;
+        if (vkEnumerateDeviceExtensionProperties(L.phys, NULL, &ec, NULL) == VK_SUCCESS && ec) {
+            VkExtensionProperties *ep = calloc(ec, sizeof(*ep));
+            if (vkEnumerateDeviceExtensionProperties(L.phys, NULL, &ec, ep) == VK_SUCCESS)
+                for (uint32_t i = 0; i < ec; ++i)
+                    if (!strcmp(ep[i].extensionName, VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME)) has_cm = 1;
+            free(ep);
+        }
+        VkPhysicalDeviceVulkan12Features v12q = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+        VkPhysicalDeviceCooperativeMatrixFeaturesKHR cmq = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR };
+        v12q.pNext = &cmq;
+        cmq.pNext = &dotq;
+        VkPhysicalDeviceFeatures2 f2c = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_FEATURES_2 };
+        f2c.pNext = &v12q;
+        vkGetPhysicalDeviceFeatures2(L.phys, &f2c);
+        has_cm = has_cm && cmq.cooperativeMatrix && v12q.vulkanMemoryModel;
+    }
+    static const char *cm_exts[1] = { VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME };
+    VkPhysicalDeviceVulkan12Features v12f = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_VULKAN_1_2_FEATURES };
+    v12f.vulkanMemoryModel = VK_TRUE;
+    VkPhysicalDeviceCooperativeMatrixFeaturesKHR cmf = { VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_COOPERATIVE_MATRIX_FEATURES_KHR };
+    cmf.cooperativeMatrix = VK_TRUE;
+    cmf.pNext = L.dot4 ? &dotf : NULL;
+    v12f.pNext = &cmf;
+    L.cmat = has_cm;
+
     VkDeviceCreateInfo dci = { VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO };
-    if (L.dot4) dci.pNext = &dotf;
+    if (has_cm) {
+        dci.pNext = &v12f;
+        dci.enabledExtensionCount = 1;
+        dci.ppEnabledExtensionNames = cm_exts;
+        fprintf(stderr, "[vk-lane] cooperative matrix: ENABLED (khr, vulkan memory model)\n");
+    } else {
+        if (L.dot4) dci.pNext = &dotf;
+        fprintf(stderr, "[vk-lane] cooperative matrix: unavailable -- prefill GEMM not offered\n");
+    }
     dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
     if (vkCreateDevice(L.phys, &dci, NULL, &L.dev) != VK_SUCCESS) return vk_fail("vkCreateDevice", -1);
     vkGetDeviceQueue(L.dev, qfam, 0, &L.q);

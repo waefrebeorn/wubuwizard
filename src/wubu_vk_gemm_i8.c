@@ -1,0 +1,194 @@
+/* wubu_vk_gemm_i8.c -- integer tensor-core prefill GEMM, self-contained.
+ *
+ * Kept out of wubu_vk_lane.c on purpose: that file is already 1,670 lines of GEMV plumbing, and the covenant is that new
+ * concerns get their own file rather than another 150 lines bolted onto a monolith. This module owns only what an int8
+ * cooperative-matrix GEMM needs -- its own descriptor set layout, pipeline layout, pipeline, buffers, command pool and
+ * fence -- and asks the caller for nothing but the device handles it cannot create itself.
+ *
+ * It computes, exactly, in int32:
+ *
+ *     acc[t][r] = sum_k q_w[r][k] * q_x[t][k]
+ *
+ * with q_w the affine panel's int8 weights and q_x the per-32-block quantised activations. The host completes the affine
+ * form: w.x = a*s*acc + b*sum(x), where sum(x) is the existing wubu_k_sumx. Nothing here rounds: int8 products summed in
+ * int32 are exact, which is the whole reason to prefer this to f16 with an f32 accumulator.
+ */
+#include "wubu_vk_gemm_i8.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+
+static struct {
+    VkDevice dev;
+    VkQueue q;
+    uint32_t qfam;
+    VkDescriptorSetLayout dsl;
+    VkPipelineLayout pl;
+    VkPipeline pipe;
+    VkDescriptorPool dp;
+    VkDescriptorSet ds;
+    VkCommandPool cp;
+    VkCommandBuffer cmd;
+    VkFence fence;
+    VkBuffer wb, xb, yb;
+    VkDeviceMemory wm, xm, ym;
+    void *wmap, *xmap, *ymap;
+    VkDeviceSize wcap, xcap, ycap;
+    uint32_t mt_host;   /* HOST_VISIBLE|HOST_COHERENT index, chosen once at init */
+    int ready;
+} G;
+
+static int mk_buf(VkDeviceSize sz, VkBuffer *b, VkDeviceMemory *m, void **map, VkDeviceSize *cap) {
+    if (G.wcap && *cap >= sz) return 1;                     /* reuse when big enough */
+    if (*b) { vkDestroyBuffer(G.dev, *b, NULL); vkFreeMemory(G.dev, *m, NULL); }
+    VkBufferCreateInfo bci = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    bci.size = sz; bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    if (vkCreateBuffer(G.dev, &bci, NULL, b) != VK_SUCCESS) return 0;
+    VkMemoryRequirements mr; vkGetBufferMemoryRequirements(G.dev, *b, &mr);
+    VkMemoryAllocateInfo mai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+    mai.allocationSize = mr.size;
+    /* Host-visible + coherent: the gate is about correctness first, and a coherent mapping needs no invalidate dance.
+     * The index is resolved ONCE at init from real VkPhysicalDeviceMemoryProperties -- never hardcoded, because index 0 is
+     * not required to be host-visible and this driver's index 0 may be device-local. */
+    mai.memoryTypeIndex = G.mt_host;
+    if (vkAllocateMemory(G.dev, &mai, NULL, m) != VK_SUCCESS) return 0;
+    vkBindBufferMemory(G.dev, *b, *m, 0);
+    if (vkMapMemory(G.dev, *m, 0, VK_WHOLE_SIZE, 0, map) != VK_SUCCESS) return 0;
+    *cap = sz;
+    return 1;
+}
+
+static VkShaderModule load(const char *path) {
+    FILE *f = fopen(path, "rb");
+    if (!f) return VK_NULL_HANDLE;
+    fseek(f, 0, SEEK_END); long n = ftell(f); fseek(f, 0, SEEK_SET);
+    if (n <= 0) { fclose(f); return VK_NULL_HANDLE; }
+    uint32_t *code = malloc((size_t) n);
+    if (!code || fread(code, 1, (size_t) n, f) != (size_t) n) { fclose(f); free(code); return VK_NULL_HANDLE; }
+    fclose(f);
+    VkShaderModuleCreateInfo smci = { VK_STRUCTURE_TYPE_SHADER_MODULE_CREATE_INFO };
+    smci.codeSize = (size_t) n; smci.pCode = code;
+    VkShaderModule sm = VK_NULL_HANDLE;
+    vkCreateShaderModule(G.dev, &smci, NULL, &sm);
+    free(code);
+    return sm;
+}
+
+int wubu_vk_gemm_i8_init(VkPhysicalDevice phys, VkDevice dev, VkQueue q, uint32_t qfam, const char *spv_path) {
+    memset(&G, 0, sizeof(G));
+    {
+        VkPhysicalDeviceMemoryProperties mp;
+        vkGetPhysicalDeviceMemoryProperties(phys, &mp);
+        int found = 0;
+        for (uint32_t i = 0; i < mp.memoryTypeCount; ++i) {
+            const VkMemoryPropertyFlags need = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+            if ((mp.memoryTypes[i].propertyFlags & need) == need) { G.mt_host = i; found = 1; break; }
+        }
+        if (!found) { fprintf(stderr, "[gemm-i8] no HOST_VISIBLE|HOST_COHERENT memory type\n"); return 0; }
+    }
+    G.dev = dev; G.q = q; G.qfam = qfam;
+
+    VkShaderModule sm = load(spv_path);
+    if (sm == VK_NULL_HANDLE) return 0;
+
+    VkDescriptorSetLayoutBinding b[3];
+    for (int i = 0; i < 3; ++i) {
+        b[i].binding = (uint32_t) i; b[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        b[i].descriptorCount = 1; b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT; b[i].pImmutableSamplers = NULL;
+    }
+    VkDescriptorSetLayoutCreateInfo dli = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+    dli.bindingCount = 3; dli.pBindings = b;
+    if (vkCreateDescriptorSetLayout(dev, &dli, NULL, &G.dsl) != VK_SUCCESS) return 0;
+
+    VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 12 };   /* n_rows, n_in, nn */
+    VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+    pli.setLayoutCount = 1; pli.pSetLayouts = &G.dsl; pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &pcr;
+    if (vkCreatePipelineLayout(dev, &pli, NULL, &G.pl) != VK_SUCCESS) return 0;
+
+    VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+    cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; cpi.stage.module = sm; cpi.stage.pName = "main";
+    cpi.layout = G.pl;
+    const VkResult pr = vkCreateComputePipelines(dev, VK_NULL_HANDLE, 1, &cpi, NULL, &G.pipe);
+    vkDestroyShaderModule(dev, sm, NULL);
+    if (pr != VK_SUCCESS) { fprintf(stderr, "[gemm-i8] pipeline: vkCreateComputePipelines failed (%d)\n", (int) pr); return 0; }
+
+    VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 };
+    VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    dpi.maxSets = 1; dpi.poolSizeCount = 1; dpi.pPoolSizes = &ps;
+    if (vkCreateDescriptorPool(dev, &dpi, NULL, &G.dp) != VK_SUCCESS) return 0;
+    VkDescriptorSetAllocateInfo dsa = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    dsa.descriptorPool = G.dp; dsa.descriptorSetCount = 1; dsa.pSetLayouts = &G.dsl;
+    if (vkAllocateDescriptorSets(dev, &dsa, &G.ds) != VK_SUCCESS) return 0;
+
+    VkCommandPoolCreateInfo cpci = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+    cpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT; cpci.queueFamilyIndex = qfam;
+    if (vkCreateCommandPool(dev, &cpci, NULL, &G.cp) != VK_SUCCESS) return 0;
+    VkCommandBufferAllocateInfo cbai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+    cbai.commandPool = G.cp; cbai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbai.commandBufferCount = 1;
+    if (vkAllocateCommandBuffers(dev, &cbai, &G.cmd) != VK_SUCCESS) return 0;
+    VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    if (vkCreateFence(dev, &fci, NULL, &G.fence) != VK_SUCCESS) return 0;
+
+    G.ready = 1;
+    return 1;
+}
+
+int wubu_vk_gemm_i8_ready(void) { return G.ready; }
+
+int wubu_vk_gemm_i8(const int8_t *wq, const int8_t *xq, int n_rows, int n_in, int nn, int32_t *out) {
+    if (!G.ready || n_rows < 16 || nn < 16 || (n_in % 32) != 0) return 0;
+    const VkDeviceSize wsz = (VkDeviceSize) n_rows * (VkDeviceSize) n_in;
+    const VkDeviceSize xsz = (VkDeviceSize) nn * (VkDeviceSize) n_in;
+    const VkDeviceSize ysz = (VkDeviceSize) nn * (VkDeviceSize) n_rows * 4;
+    if (!mk_buf(wsz, &G.wb, &G.wm, &G.wmap, &G.wcap)) return 0;
+    if (!mk_buf(xsz, &G.xb, &G.xm, &G.xmap, &G.xcap)) return 0;
+    if (!mk_buf(ysz, &G.yb, &G.ym, &G.ymap, &G.ycap)) return 0;
+    memcpy(G.wmap, wq, (size_t) wsz);
+    memcpy(G.xmap, xq, (size_t) xsz);
+
+    VkDescriptorBufferInfo bi[3] = { { G.wb, 0, VK_WHOLE_SIZE }, { G.xb, 0, VK_WHOLE_SIZE }, { G.yb, 0, VK_WHOLE_SIZE } };
+    VkWriteDescriptorSet wr[3];
+    for (int i = 0; i < 3; ++i) {
+        wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; wr[i].pNext = NULL;
+        wr[i].dstSet = G.ds; wr[i].dstBinding = (uint32_t) i; wr[i].dstArrayElement = 0;
+        wr[i].descriptorCount = 1; wr[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        wr[i].pImageInfo = NULL; wr[i].pBufferInfo = &bi[i]; wr[i].pTexelBufferView = NULL;
+    }
+    vkUpdateDescriptorSets(G.dev, 3, wr, 0, NULL);
+
+    vkResetCommandBuffer(G.cmd, 0);
+    VkCommandBufferBeginInfo cbbi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    if (vkBeginCommandBuffer(G.cmd, &cbbi) != VK_SUCCESS) return 0;
+    vkCmdBindPipeline(G.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, G.pipe);
+    vkCmdBindDescriptorSets(G.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, G.pl, 0, 1, &G.ds, 0, NULL);
+    const uint32_t pc[3] = { (uint32_t) n_rows, (uint32_t) n_in, (uint32_t) nn };
+    vkCmdPushConstants(G.cmd, G.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 12, pc);
+    vkCmdDispatch(G.cmd, (uint32_t) ((n_rows + 15) / 16), (uint32_t) ((nn + 15) / 16), 1);
+    if (vkEndCommandBuffer(G.cmd) != VK_SUCCESS) return 0;
+
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1; si.pCommandBuffers = &G.cmd;
+    if (vkQueueSubmit(G.q, 1, &si, G.fence) != VK_SUCCESS) return 0;
+    if (vkWaitForFences(G.dev, 1, &G.fence, VK_TRUE, 30000000000ull) != VK_SUCCESS) return 0;
+    vkResetFences(G.dev, 1, &G.fence);
+    memcpy(out, G.ymap, (size_t) ysz);
+    return 1;
+}
+
+void wubu_vk_gemm_i8_destroy(void) {
+    if (!G.dev) return;
+    if (G.fence) vkDestroyFence(G.dev, G.fence, NULL);
+    if (G.cp) vkDestroyCommandPool(G.dev, G.cp, NULL);
+    if (G.wb) vkDestroyBuffer(G.dev, G.wb, NULL);
+    if (G.xb) vkDestroyBuffer(G.dev, G.xb, NULL);
+    if (G.yb) vkDestroyBuffer(G.dev, G.yb, NULL);
+    if (G.wm) vkFreeMemory(G.dev, G.wm, NULL);
+    if (G.xm) vkFreeMemory(G.dev, G.xm, NULL);
+    if (G.ym) vkFreeMemory(G.dev, G.ym, NULL);
+    if (G.dp) vkDestroyDescriptorPool(G.dev, G.dp, NULL);
+    if (G.dsl) vkDestroyDescriptorSetLayout(G.dev, G.dsl, NULL);
+    if (G.pl) vkDestroyPipelineLayout(G.dev, G.pl, NULL);
+    if (G.pipe) vkDestroyPipeline(G.dev, G.pipe, NULL);
+    memset(&G, 0, sizeof(G));
+}
