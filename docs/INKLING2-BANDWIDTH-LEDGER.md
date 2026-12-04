@@ -11986,3 +11986,42 @@ are then read once per prompt instead of once per token, which is precisely the 
 
 This is a forward-pass change plus one new shader entry point (grouped over tokens), not a tuning pass, and it is the only
 candidate left that the measurements support.
+
+## The union path, widened and measured: the lane's grouped dispatch is not faster than the CPU
+
+`IN2_UNION` was capped at **four** tokens by fixed `up_idx[4][256]` arrays in the forward pass and by
+`VK_LANE_MAX_POS 4` in the lane, so the one-submission-per-layer path could never fire on a real prompt (330 tokens). Both
+caps were lifted this session:
+
+- forward pass: prompt-sized heap arrays, verified by **identical token ids** with and without the union
+  (`34921 198 220 150644 220 16 13 220` for an 8-token prompt, both ways).
+- lane: `VK_LANE_MAX_POS 4 -> 8`, which is what `VK_LANE_MAX_ROWS 327680` allows at `n_out = 2*DFF = 4608`
+  (`8 tokens x 8 experts x 4608 = 294912 <= 327680`, while 12 tokens = 442368 > the buffer and is correctly declined).
+
+Measured result, 8-token prefill, two rounds each:
+
+```
+base  : 3.7 s, 3.7 s
+union : 3.9 s, 4.0 s
+```
+
+**The union path is slightly SLOWER than the CPU per-token path even at its maximum width.** So the lane's grouped dispatch is
+not the speedup it was built to be, and the cap raise was reverted rather than left in place as an unproven widening (a change
+that is not measured faster does not stay).
+
+The hard limit is worth recording because it defines the shape of any future attempt: the lane stages `entries x n_out` floats,
+capped at 327,680 rows, so at this model's `2*DFF = 4608` a single union launch can serve **at most 71 expert entries** -- eight
+tokens. Batching a 330-token prefill through that interface would need 2640 entries and ~48 MB of staging, i.e. 42 sequential
+launches, and each of those is measured slower than doing the work on the CPU.
+
+### Running total
+
+Eight levers tried against a measured 70x prefill gap, eight neutrals: cooperative-matrix GEMM (three geometries, two component
+types, two chain counts, load-hoisting), the Q6_K unpack hoist, the `IN2_GPU_EXPS` IQ1_S lane, and now the grouped union
+dispatch at its maximum width. Each was a different subsystem; none moved the number.
+
+That is no longer a run of bad luck, it is a result: **this engine's prefill cost is not in any of the places these levers act.**
+The scaling law (59.8 ms per prompt token, constant) says where it is -- per-token expert weight traffic -- and the only fix that
+addresses it is the one no flag exposes: keep weights resident and process the prompt's tokens against them in one pass, which
+for this model means the grouped-GEMM design referenced in ggml (argsort + cumsum + histogram, one GEMM per expert over its
+token group) with a residency layer underneath it.

@@ -6477,13 +6477,26 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
      * serve every (position, expert) entry, instead of one dispatch per position at ~180 us of fixed cost each. The
      * per-position path below stays as the fallback AND as the definition of correct. */
     int up_hoisted = 0, up_ok = 0, up_stride = 0;
-    int up_got[4]; int up_idx[4][256]; float up_w[4][256];
+    /* Was four positions in fixed arrays, which capped the whole union dispatch at a 4-token prefill -- and a prompt is
+     * 330+ tokens, so the one-submission path could never fire where it matters. Sized to the prompt instead, bounded by
+     * the staging buffer: entries = n_tok*got, stride = 2*DFF floats each. The 512 cap keeps up_G under ~200 MB for this
+     * model (330 x 8 x 2 x 2304 x 4 B = 49 MB) and the guard falls back to the per-position path above it. */
+    static int *up_got = NULL; static int *up_idx = NULL; static float *up_w = NULL; static int up_cap = 0;
     static float *up_G = NULL; static size_t up_Gn = 0;
-    if (n_tok > 1 && n_tok <= 4 && getenv("IN2_UNION") && !getenv("IN2_VK_SPLIT")) {
-        up_hoisted = 1;
-        for (int tt = 0; tt < n_tok; ++tt)
-            up_got[tt] = in2_router(x + (size_t) tt * d, Wr, cb, NE, d, TOPK, cfg->expert_weights_scale,
-                                    up_idx[tt], up_w[tt]);
+    const int up_max = 512;
+    if (n_tok > 1 && n_tok <= up_max && getenv("IN2_UNION") && !getenv("IN2_VK_SPLIT")) {
+        if (up_cap < n_tok) {
+            int *ng = (int *) realloc(up_got, sizeof(int) * (size_t) n_tok);
+            int *ni = (int *) realloc(up_idx, sizeof(int) * (size_t) n_tok * 256);
+            float *nw = (float *) realloc(up_w, sizeof(float) * (size_t) n_tok * 256);
+            if (ng && ni && nw) { up_got = ng; up_idx = ni; up_w = nw; up_cap = n_tok; }
+        }
+        if (up_cap >= n_tok) {
+            up_hoisted = 1;
+            for (int tt = 0; tt < n_tok; ++tt)
+                up_got[tt] = in2_router(x + (size_t) tt * d, Wr, cb, NE, d, TOPK, cfg->expert_weights_scale,
+                                        up_idx + (size_t) tt * 256, up_w + (size_t) tt * 256);
+        }
     }
     for (int t = 0; t < n_tok && rc == WUBU_INKLING2_OK; ++t) {
         int idx[256]; float w[256];
@@ -6491,8 +6504,8 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
         int got;
         if (up_hoisted) {
             got = up_got[t];
-            if (got > 0 && got <= 256) { memcpy(idx, up_idx[t], sizeof(int) * (size_t) got);
-                                         memcpy(w, up_w[t], sizeof(float) * (size_t) got); }
+            if (got > 0 && got <= 256) { memcpy(idx, up_idx + (size_t) t * 256, sizeof(int) * (size_t) got);
+                                         memcpy(w, up_w + (size_t) t * 256, sizeof(float) * (size_t) got); }
         } else
             got = in2_router(x + (size_t)t * d, Wr, cb, NE, d, TOPK, cfg->expert_weights_scale, idx, w);
         /* IN2_DUMP_PICKS=<dir>: the router's decision per visit, in the oracle's own vocabulary
@@ -6858,14 +6871,23 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                 const size_t need = sizeof(float) * (size_t) n_tok * (size_t) stride;
                 if (up_Gn < need) { free(up_G); up_G = (float *) malloc(need); up_Gn = up_G ? need : 0; }
                 if (up_G) {
-                    int ents[32], epos_u[32];
-                    for (int tt = 0; tt < n_tok; ++tt)
-                        for (int k = 0; k < got; ++k) { ents[tt * got + k] = up_idx[tt][k]; epos_u[tt * got + k] = tt; }
+                    /* sized to the prompt: n_tok*got entries, which is 2640 at 330 tokens */
+                    static int *ents = NULL, *epos_u = NULL; static int ent_cap = 0;
+                    if (ent_cap < n_tok * got) {
+                        int *ne = (int *) realloc(ents, sizeof(int) * (size_t) n_tok * (size_t) got);
+                        int *np = (int *) realloc(epos_u, sizeof(int) * (size_t) n_tok * (size_t) got);
+                        if (ne && np) { ents = ne; epos_u = np; ent_cap = n_tok * got; }
+                    }
+                    if (ent_cap < n_tok * got) { /* leave up_ok 0 and fall through */ }
+                    for (int tt = 0; tt < n_tok && ent_cap >= n_tok * got; ++tt)
+                        for (int k = 0; k < got; ++k) { ents[tt * got + k] = up_idx[(size_t) tt * 256 + k]; epos_u[tt * got + k] = tt; }
+                    if (ent_cap < n_tok * got) goto union_skip;
                     up_stride = stride;
                     up_ok = in2_moe_gpu_group_u(ctx, &L->gate_up, ents, got, x, up_G, d, 2 * DFF,
                                                 L->gate_up.info ? L->gate_up.info->ggml_type : -1,
                                                 epos_u, n_tok * got, n_tok);
                     if (getenv("IN2_UNION")) fprintf(stderr, "UNION il=%d entries=%d n_pos=%d ok=%d\n", il, n_tok * got, n_tok, up_ok);
+                    union_skip: ;
                 }
             }
             int chain_done = 0;
