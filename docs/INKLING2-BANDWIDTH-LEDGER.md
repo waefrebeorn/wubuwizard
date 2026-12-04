@@ -13085,3 +13085,37 @@ GEMM whose M dimension is the group size, with the weight slab loaded once into 
 Order of work: down first (98.7% of expert time), then gate_up. Gate on bit-exactness against the CPU per-expert path at M=8 (the
 existing `IN2_ROWS_GATE` already does exactly this and reports `max_abs=0.000e+00`), then at M=22 and M=330 against a CPU grouped
 reference, then wire `n_tok >= 200` to prefer it.
+
+## The per-token re-read is in the shader's own contract: `q2_0_gemm.comp` is a GEMV with ONE activation per expert
+
+Followed the byte count down to the kernel rather than inferring it. `shaders/q2_0_gemm.comp`:
+
+```
+// q2_0_gemm.comp -- GEMV for Q2_0 (ggml type 42) weights with the decode in-kernel, f32 activation.
+// One dispatch per expert, so ybase offsets that expert's rows in the shared output buffer
+/* One f32 activation PER EXPERT (the down projection is the one place the eight experts do not share an input), laid out
+ * as n_exps * n_in floats, expert e at e * n_in. */
+```
+
+So the down kernel's M dimension is **one**: eight experts, eight activation vectors, one token. Calling it once per token is what
+produces 918 MB/token, and no cache or residency work can change that -- the slab has to be read for each of the M tokens because the
+kernel has nowhere to put a second token's accumulator.
+
+The lane does group *dispatch* -- `VKLANE dispatch=4620 resident_hits=20426 uploads=51` for 63,360 expert-rows at 330 tokens, so
+~20k slab hits against 51 uploads: **resident solves PCIe, not VRAM traffic.** Each expert-row still reads its slab from VRAM.
+
+And the multi-row-with-ids form exists **only on the CUDA side**: `in2_moe_gpu_group_u` resolves a
+`grp_fn(int, const long long *ids, const void *const *weights, const unsigned long long *offsets, ...)` through a dlopen'd module.
+Under the Vulkan-only rule that is not a backend we have, which is exactly why prefill cannot amortise here.
+
+External confirmation that this is the known shape of the problem, not a local invention:
+
+- ggml PR **#32065** "CUDA: few-row MMQ for MUL_MAT_ID" -- `mul_mat_q_few` gains a `has_ids` flag so one block computes one expert
+  for **2-24 tokens**, which is precisely our group size (avg 22.6 at 330 tokens).
+- ggml PR **#29245** "sycl: grouped MoE XMX GEMM" -- replaces "one library GEMM per expert" with a single launch holding every expert
+  of a node, work-groups laid out from the row offsets.
+
+The concrete change is written up in the skill as `references/grouped-prefill-gemm.md`: push `n_pos` into `q2_0_gemm.comp`, make the
+activation buffer `[pos][expert][n_in]`, widen `red[][][M]`, and reuse one dequantised block across M accumulators inside the existing
+K-block loop. Gate order: down first (98.7% of expert time), bit-exact at M=1, then M=8, 22, 330, and the success criterion is
+`PHASE_BYTES` falling toward bytes-per-run -- if that counter does not move, the kernel did not batch, whatever the wall clock says.
