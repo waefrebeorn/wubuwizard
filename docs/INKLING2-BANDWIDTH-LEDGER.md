@@ -10208,3 +10208,40 @@ The fix is a tile shape that follows the batch: for small nt the same 64 threads
 `pc.nt` inside the shader -- or dispatching different pipeline specialisations -- is the next change, and it is the same
 lesson as the whole session in one line: **the kernel was never the problem; what it is pointed at, and how much of it is
 switched on, is.**
+
+## Row-per-thread path: parity-correct (2.295e-07) and still loses. The card has now lost eight ways on prefill
+
+Adding the small-batch mapping -- one thread per row, tokens inner, no shared memory, no barrier -- kept the output exactly
+right (`worst_rel=2.295e-07 at tok=0 row=520`, identical to the tiled path) and did not make it faster:
+
+```
+R1 DEF=6.71  TILED-1ROW=7.48
+R2 DEF=6.75  TILED-1ROW=9.66
+R3 DEF=6.68  TILED-1ROW=9.19
+```
+
+Slower than the shared-memory version (8.13 median) and noisier. Leading **unverified** hypothesis: `int q[KSTEP]` is a
+32-element local array indexed by a loop variable, which GLSL cannot fully register-allocate, so it lands in local memory
+and every one of the 32 reads becomes a spill. The fix would be to unpack inline from eight scalar words and never
+materialise the array -- but that trades one spill for 8x redundant byte extraction across tokens, and it is not worth
+another round when the eight measurements below already point the same way.
+
+**The tally on moving prefill work to this card, every number measured today:**
+
+| path | result |
+|---|---|
+| k/v Q8_0 lane | -1.9% |
+| head lane | -3.2% |
+| Q8_0 projection lane | -0.9% |
+| Q6_K per-token | 7.7 s vs 6.5-6.9 s default |
+| Q6_K batched (`matvec_multi`) | 9.40-9.57 s |
+| tiled BM=64xBN=64 | 8.13 s median |
+| tiled + row-per-thread | 7.48-9.66 s |
+| MoE down on card | break-even, -0.56%, 3/6 rounds |
+
+Eight configurations, one winner among them, and the winner is not a kernel: **decode projections, +14.9%** -- where the CPU
+side was a serial GEMV per output row and there was real work to hand over. For prefill the CPU's AVX2 Q6_K dot at
+~2.4 G MAC/s is simply not slow enough to beat by relocating, and the shader reaches ~3.5 G MAC/s at best, so the round
+trip eats the difference. That is the finding; the tiled kernel stays opt-in and parity-verified for the day a token tile
+actually fills, and the honest next lever is **arithmetic** (fewer MACs, e.g. int8 activations inside the same tile) not
+**placement**.

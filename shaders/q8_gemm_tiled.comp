@@ -42,11 +42,19 @@ layout(push_constant) uniform PC {
     uint n_in;     /* nblk * 32                       */
 } pc;
 
-shared int sa[BM * KSTEP];   /* 8 KB: the staged weight slab, sign-extended bytes */
+shared int sa[BM * KSTEP];   /* 8 KB, tiled path only */
+#define MAXN 8u
+int sext(uint word, uint byte_in_word)
+{
+    int b8 = int((word >> (byte_in_word * 8u)) & 0xFFu);
+    return (b8 >= 128) ? b8 - 256 : b8;
+}
+
 
 void main()
 {
     const uint tid = gl_LocalInvocationID.x;
+
     const uint tx  = tid % 8u;          /* token sub-tile index   */
     const uint ty  = tid / 8u;          /* row sub-tile index     */
     const uint row0 = gl_WorkGroupID.x * BM;
@@ -56,7 +64,41 @@ void main()
     for (uint r = 0u; r < TM; ++r)
         for (uint c = 0u; c < TN; ++c) acc[r][c] = 0.0;
 
-    const uint sxb = pc.n_in / 16u;     /* sub-blocks (16 values) per token */
+    const uint sxb = pc.n_in / 16u;
+    /* ---- ROW-PER-THREAD path: taken when the batch is smaller than one 64-token tile, because the
+     * 8x8 split would then leave tx=1..7 idle (measured: 87.5% of the tile wasted, 24% slower than
+     * the CPU dot). One thread per row, that row's 32 weight bytes in REGISTERS, tokens inner --
+     * the same reuse the CPU dot gets, 64 rows wide, no shared memory and no barrier. ---- */
+    if (pc.nt <= MAXN) {
+        const uint r = row0 + tid;
+        if (r >= pc.n_rows) return;
+        float acc[MAXN];
+        for (uint t = 0u; t < MAXN; ++t) acc[t] = 0.0;
+        for (uint blk = 0u; blk < pc.nblk; ++blk) {
+            const uint off = r * pc.n_in + blk * KSTEP;
+            const uint ai  = (r * pc.nblk + blk) * 4u;
+            const float a0 = ab[ai + 0u], b0 = ab[ai + 1u];
+            const float a1 = ab[ai + 2u], b1 = ab[ai + 3u];
+            int q[KSTEP];
+            for (uint i = 0u; i < KSTEP; ++i) {
+                const uint byte_off = off + i;
+                q[i] = sext(w[byte_off >> 2], byte_off & 3u);
+            }
+            for (uint t = 0u; t < pc.nt; ++t) {
+                const uint xb = t * pc.n_in + blk * KSTEP;
+                const uint sb = t * sxb + blk * 2u;
+                float s0 = 0.0, s1 = 0.0;
+                for (uint k = 0u; k < 16u; ++k) {
+                    s0 += float(q[k])       * xf[xb + k];
+                    s1 += float(q[16u + k]) * xf[xb + 16u + k];
+                }
+                acc[t] += a0 * s0 + b0 * sumx[sb] + a1 * s1 + b1 * sumx[sb + 1u];
+            }
+        }
+        for (uint t = 0u; t < pc.nt; ++t) y[t * pc.n_rows + r] = acc[t];
+        return;
+    }
+     /* sub-blocks (16 values) per token */
 
     for (uint blk = 0u; blk < pc.nblk; ++blk) {
         /* Stage BM rows x 32 int8 for this K-step. Rows past the tensor are zero-filled so the
