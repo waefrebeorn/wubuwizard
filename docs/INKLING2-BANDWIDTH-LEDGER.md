@@ -9699,3 +9699,42 @@ is that path inside the generation loop, and no card GEMM behind it.
 
 The 1M race is therefore a prefill benchmark, and the honest next step is to measure the batched path's tokens/second at
 a real batch size and compare it against the same model in a reference engine -- not against our decode number.
+
+## MEASURED: prefill is 15.4 tok/s (216x off the reference) and batching makes it WORSE per token
+
+Prefill measured by slope so startup cancels -- two prompts through the real `--text` path
+(`in2_forward_at(toks, n_prompt)`), one forward pass each:
+
+```
+ 330 tokens in 25.00 s -> 13.2 tok/s
+1650 tokens in 110.70 s -> 14.9 tok/s
+slope: 64.9 ms/token = 15.40 tok/s        reference engine ~3333 tok/s => 216x
+```
+
+A 44-token prompt confirms the mechanism: `PATH in2_forward_at n_tok=44` -- ONE call, all 44 tokens, so the batched
+path IS entered -- and it costs
+
+```
+moe=5.725 s for 44 tokens = 130 ms/token      (n_tok=1 decode: 55.4 ms/token)
+PHASE8 mlp_moe=4.955 s   = 112 ms/token       (n_tok=1 decode: 46.7 ms/token)
+```
+
+**Batching is 2.35x SLOWER per token than decoding one at a time.** 44 separate calls would cost 2.4 s; the single
+44-token call costs 5.7 s. That is not a batching path that needs tuning -- it is a path that multiplies the work instead
+of sharing it. There is no GEMM in this engine. Every projection is a GEMV rotated over tokens, so n_tok costs n_tok
+GEMVs plus per-token overhead.
+
+So the real scoreboard:
+
+| | tok/s | 1M tokens |
+|---|---|---|
+| reference engine (prefill) | ~3333 | ~5 min |
+| this engine (prefill, batched call) | 15.4 | 18 h |
+| this engine (decode) | 11.66 | 23.8 h |
+
+Decode and prefill are within 30% of each other here, which is the tell: a healthy engine has prefill 50-300x faster than
+decode. Ours has them nearly equal because they are the same computation.
+
+**The work is therefore not "more kernels" or "more Vulkan" -- it is ONE kernel shape the engine has never had: a real
+tiled GEMM over n_tok tokens.** That is also exactly the shape the GPU wins at, and the reason reference engines reach
+thousands of tok/s while their decode stays pinned at memory bandwidth.
