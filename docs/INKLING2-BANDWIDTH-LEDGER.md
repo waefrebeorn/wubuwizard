@@ -10516,3 +10516,33 @@ match because the second step applies the delta again. Both are now fixed; the c
 together and compares like with like.
 
 Lesson recorded: when a gate fails on multi-head cases and passes on single-head, suspect the head offset before the math.
+
+## Gated DeltaNet preprocessing gated 4/4 -- the chain into the delta step
+
+`src/wubu_gdn_prep.c` takes the fused `attn_qkv_gate` output and produces what the delta step consumes:
+
+```
+qkvz [12288] -> conv over the qkv slice ONLY (8192 channels, 4 taps, state of 3) -> silu
+             -> split q[2048] k[2048] v[4096]
+             -> L2-normalise q and k per k-head (16 heads x 128)
+             -> z[4096] passes through untouched: it is the output gate
+```
+
+**The conv deliberately stops at 8192.** `2*key_dim + value_dim` = 4096+4096, and `z` is not convolved -- convolving all
+12288 channels would produce plausible-looking numbers that are wrong, which is the failure mode this ledger keeps
+catching. Also: Qwen4's GGUF has **no `ssm_conv1d.bias` tensor**, only the weight, unlike llama.cpp's mamba2 which adds
+one. Adding a bias because the reference does would silently shift every channel.
+
+```
+Qwen4: 16 k-heads x128, 32 v-heads, conv 4 over 8192   rel=1.511e-07  PASS
+small 1.170e-07 PASS | conv 3 1.501e-07 PASS | conv 2 1.311e-07 PASS
+GDN PREP GATE PASSED (0/4 checks)
+```
+
+The gate runs **two sequential tokens** through both paths, so the conv-state carry is exercised, not just one token in
+isolation -- the same lesson as the delta step, where a single-call check hid a per-head offset bug until multi-head shapes
+were tried.
+
+Qwen4 recurrent layer now has its whole chain gated end to end: `attn_qkv_gate` -> prep (conv/silu/split/L2) -> gated delta
+step -> (sigmoid(z) gate inside the step) -> `ssm_out`. What remains for a runnable layer is the projections themselves
+over quantised weights, which is the engine's existing job.

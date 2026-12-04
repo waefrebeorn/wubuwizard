@@ -1642,3 +1642,7 @@ mamba2_geom_test: tools/mamba2_geom_test.c src/wubu_mamba2.c
 # Gate for the Gated DeltaNet step (Qwen4's recurrent layers): float vs double reference, state carry.
 gdn_test: tools/gdn_test.c src/wubu_gdn.c
 	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS) -lm
+
+# Gate for Gated DeltaNet preprocessing: qkvz split, 4-tap conv over qkv only, silu, L2 norms.
+gdn_prep_test: tools/gdn_prep_test.c src/wubu_gdn_prep.c
+	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS) -lm
