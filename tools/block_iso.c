@@ -21,8 +21,11 @@
 #include "wubu_k_repack.h"
 
 extern float in2_dot_q6k_f32(const unsigned char *row, const float *x, int n_in);
+/* SEVEN arguments, no nn: include/wubu_vk_lane.h:38. An eight-argument declaration here (with nn before y) silently
+ * passed 1 as the output pointer and the lane memcpy'd to address 0x1 -- the "lane segfaults at n_rows=1" report was this
+ * probe's bug, not the lane's. */
 extern int wubu_vk_matvec(int64_t tensor_id, const void *rows, int ty, int n_rows, int n_in,
-                          const float *x, int nn, float *y);
+                          const float *x, float *y);
 
 #define NB  8
 #define NIN (NB * 256)
@@ -98,7 +101,7 @@ int main(void) {
     }
 
     float y = 0.0f;
-    const int ok = wubu_vk_matvec(0x6002, blk, 14, 1, NIN, x, 1, &y);
+    const int ok = wubu_vk_matvec(0x6002, blk, 14, 1, NIN, x, &y);
 
     printf("\nrow totals\n");
     printf("  oracle (double sum of block dots) : %.9g\n", oracle_sum);

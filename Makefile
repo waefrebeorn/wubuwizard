@@ -1679,7 +1679,7 @@ attn_qkv_test: tools/attn_qkv_test.c src/wubu_attn_qkv.c src/wubu_attn_prep.c sr
 # The oracle (in2_dot_q6k_f32) lives in gguf_reader.c, which pulls a dependency graph this probe does not use.
 # -ffunction-sections + --gc-sections drop the unreferenced functions instead of dragging in the whole engine.
 block_iso: tools/block_iso.c src/wubu_vk_lane.c src/wubu_k_repack.c src/wubu_dequant_fp4.c src/gguf_reader.c src/wubu_iq_c11.c
-	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan
+	$(CC) $(CFLAGS) -g -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan
 
 vk_xover: tools/vk_xover.c src/wubu_vk_lane.c src/wubu_k_repack.c src/wubu_dequant_fp4.c src/gguf_reader.c src/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan

@@ -11208,3 +11208,45 @@ at the moment of the crash, and compare against the 12,288-row call that works. 
 which is why a shape-dependent pointer bug has survived this long.
 
 That makes `tools/block_iso.c` a real gate rather than a diagnostic: it crashes today, and it must not.
+
+## RETRACTION: the lane does not fault at small n_rows -- my probe passed a bogus pointer. And the panel is byte-exact.
+
+**Retracted:** "wubu_vk_matvec segfaults when n_rows is small." It does not. The real signature is seven arguments and has
+no `nn`:
+
+```c
+int wubu_vk_matvec(int64_t, const void *rows, int ty, int n_rows, int n_in, const float *x, float *y);   /* wubu_vk_lane.h:38 */
+```
+
+`tools/block_iso.c` had declared an eight-argument version with `int nn` before `y`, so the call passed `1` where the output
+pointer belonged. The lane then did `memcpy((float *) 1, ...)` -- gdb showed `__dest=0x1, __len=4`, which is the signature
+of a scrambled argument list, not a shape-dependent lane bug. Fixed by declaring the real prototype. That is the fourth
+time in this thread that my instrument, not the subject, was what failed; the lesson is to compile probes against the
+header instead of hand-declaring externs.
+
+The divergent-barrier fix in `q8_gemm.comp` stands on its own merits -- a workgroup barrier is only legal where every
+invocation reaches it, and the old guard broke that -- and it is regression-checked (`1.97x` tile, `rel 1.202e-07`
+unchanged). But it was not the cause of this crash.
+
+### What the isolation test actually proves
+
+```
+row totals
+  oracle (double sum of block dots) : -294.649525
+  panel  (long double)              : -294.649516
+  card  <-294.649536   vs oracle 1.144e-05   vs panel 2.029e-05
+  worst per-block |panel-oracle|    : 1.031e-05
+  panel q vs oracle q6-32           : 0/2048 mismatches   (panel is faithful)
+```
+
+Two results, both decisive:
+
+1. **The panel is byte-exact.** All 2048 panel int8 values equal the oracle's own `q6 - 32`, index for index, decoded with
+   the reference formula on the same bytes. The register packing loses nothing -- your claim, confirmed by measurement
+   rather than argument.
+2. **The card lands 0.3 ULP from the oracle** (1.144e-05 on a value of 294.65 = 3.9e-8 relative; ULP there is 3.05e-5).
+
+So the entire remaining difference between the Vulkan path and the CPU path is the last-bit rounding of float pipelines
+that sum in different orders. Nothing is lost in packing, nothing is lost in the repack, and nothing is wrong in the
+kernel. Whether the project wants bit-identical token streams between backends is now a policy question -- and the honest
+way to get it, if it is wanted, is a double-float ROW accumulation, not more probing of the panel.
