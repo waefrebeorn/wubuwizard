@@ -1298,3 +1298,24 @@ test at all. **One position is not a measurement** -- the same rule this project
 The gate to build is therefore an acceptance **rate over many positions**: for a real text prefix, at each position compare the draft
 argmax against the trunk's argmax and report the fraction. That number is comparable to the external 75-85% band and to the tree's own
 `gen_text_mtp.c` figure (83% at 2 drafts, 50% at 4). A single equality was never the test.
+### RETRACTION: block input is per-stream concat + eh_proj (variant D)
+RETRACTION: the block input is PER-STREAM concat + eh_proj (variant D), not a collapse-then-broadcast
+
+I derived the input from shape arithmetic and asserted "hnorm is 8192 so the residual must be normed then collapsed to
+2048, then broadcast". The reference code says otherwise, in three lines:
+
+  qwen4exp.cpp:641  h_norm = build_norm(reshape_3d(h, n_embd, hc, n), nextn.hnorm, ...)   // 8192-wide, PER-STREAM gamma
+  qwen4exp.cpp:645  e_norm = repeat_4d(reshape_3d(e_norm, n_embd, 1, n), n_embd, hc, n, 1) // e BROADCAST to streams
+  qwen4exp.cpp:648  res_hc = build_lora_mm(nextn.eh_proj, ggml_concat(e_norm, h_norm, 0))  // [4096, hc, n] -> [2048, hc, n]
+
+and qwen4exp.cpp:595 asserts n_embd_out() == n_embd*hc, i.e. the block's input IS hc*n_embd wide. So the concat is 4096
+PER STREAM, eh_proj is applied per stream, and nothing is collapsed or broadcast. Variants A/B/C were readings of the
+shapes; D is the code. (A conflated eh_proj's [4096,2048] with a single-vector input: 4096 is e(2048)+h(2048) for ONE
+stream.)
+
+Also confirmed from the same function: the draft head is build_hc_mix(flat_out, nextn.hc_head_*, nullptr, nullptr) with
+cur -> build_lora_mm(model.output, cur), and `model.output` is tied to token_embd for us -- both already implemented.
+
+`tools/mtp_input.c` now emits D (hc*n_embd floats); IN2_Q4_IN accepts a wide vector, so D needs no broadcast step.
+Measured at position 1: D argmax 59730 (logit 6.17) vs trunk 381 -- a single position, which by the retracted gate proves
+nothing; the sweep in tools/acc.sh now measures D.

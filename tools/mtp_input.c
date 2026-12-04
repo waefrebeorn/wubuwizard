@@ -155,6 +155,32 @@ int main(int argc, char **argv)
     char oc[512]; snprintf(oc, sizeof oc, "%s.C.f32", opfx);
     write_f32(oc, curC, NE);
 
+    /* D -- THE REFERENCE'S ACTUAL FORM (qwen4exp.cpp:641-648), and it is none of A/B/C:
+     *   h_norm  = RMSNorm per stream over the hc-wide residual, gamma = nextn.hnorm[c*n_embd ...]
+     *   e_norm  = RMSNorm(token_embd[t], nextn.enorm), REPEATED across streams
+     *   res_hc  = eh_proj @ [e_norm ; h_norm]  PER STREAM  -> [n_embd, hc]
+     * So the block's input is hc*n_embd wide (the assert at :595 is n_embd_out == n_embd*hc), the concat is 4096
+     * per stream, and there is no collapse and no broadcast. A/B/C were readings of the shapes; this is the code. */
+    float *curD = (float *) malloc((size_t) HCD * sizeof(float));
+    float *hstream = (float *) malloc((size_t) NE * sizeof(float));
+    float *wcat = (float *) malloc((size_t) IN * sizeof(float));
+    for (long c = 0; c < HC; ++c) {
+        memcpy(hstream, wide + (size_t) c * NE, (size_t) NE * sizeof(float));
+        rmsnorm(hstream, ghn + (size_t) c * NE, (int) NE, 1e-6f);       /* per-stream gamma */
+        memcpy(wcat, evec, (size_t) NE * sizeof(float));                /* e FIRST, repeated per stream */
+        memcpy(wcat + NE, hstream, (size_t) NE * sizeof(float));
+        for (long o = 0; o < OUT; ++o) {                                /* one eh_proj per stream */
+            const float *wr = ehp + (size_t) o * (size_t) IN;
+            double acc = 0.0;
+            for (long i = 0; i < IN; ++i) acc += (double) wr[i] * wcat[i];
+            curD[c * NE + o] = (float) acc;
+        }
+    }
+    char od[512]; snprintf(od, sizeof od, "%s.D.f32", opfx);
+    write_f32(od, curD, HCD);                                           /* hc*n_embd floats, as the graph wants */
+    double nd = 0.0; for (long i = 0; i < HCD; ++i) nd += (double) curD[i] * curD[i];
+    printf("cur D |.|=%.6f  (%ld floats = hc*n_embd, per-stream concat+eh_proj)\n", sqrt(nd), HCD);
+
     char oa[512], ob[512];
     snprintf(oa, sizeof oa, "%s.A.f32", opfx);
     snprintf(ob, sizeof ob, "%s.B.f32", opfx);
