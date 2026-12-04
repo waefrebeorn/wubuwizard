@@ -8945,3 +8945,29 @@ u32), `unpackFloat4xfe4m3EXT` (FP8), and `packFloat2x16` / `unpackFloat2x16` (f1
 the fp4/fp8/f16 formats the engine supports.
 
 Toolchain requirement: **glslang >= 15.2** to rebuild `shaders/q8_gemm.spv` from source.
+
+## Three knobs turned, no speed: the wall is per-dispatch, not per-kernel
+
+| change | measured | verdict |
+|---|---|---|
+| uvec4 (16-byte) weight+activation loads | 11.83-12.17 -> 12.21-12.28 tok/s | +3%, within noise |
+| dp4a (8 OpSDot per block, was 32 shift/mask/mul sequences) | 12.23-12.30 tok/s, tokens identical | nothing |
+| SPLIT sweep 1 / 2 / 4 / 8 threads per output row | 12.48 / 12.82 / 12.65 / 12.75 tok/s | noise |
+
+Instruction width, arithmetic width and occupancy shape are all neutral. Three independent negatives on the same kernel
+leave one explanation standing: **the cost is per dispatch, not per kernel** -- ~305 us of fence wait across 60 gate_up
+submissions (18 ms) and 24 down visits (19.6 ms) of a 53 ms moe phase. The kernels are not slow; they are waiting.
+
+## The comparison that settles it
+
+Axel Labs ran **748B DeepSeek-V4.1-Flash, 510 GB of unmodified FP8+MXFP4 weights, at 78.76 tok/s decode** on ONE 24 GB
+RTX 4090 with 22.7 GiB of VRAM in use and 468 GiB of host RAM (axel-labs.com/research/deepseek-v4-1-flash-on-one-rtx-4090;
+their 18-request general benchmark averages 42.81 tok/s, so the filmed run is the favourable case, not the median).
+
+They carry 60x our weights with a tenth of the per-byte bandwidth headroom and still decode 6.4x faster than our
+**8.5 GB** model that fits almost entirely in the card. Every hardware advantage in that comparison is ours. "The card is
+slower" is dead, and so is "quantisation is the wall": what is left is engine scheduling -- their whole model streams
+through one scheduled pass while ours pays a fence round trip per expert group.
+
+Their stated thesis is the same one this ledger has arrived at from the other direction: *the hard part is memory, not
+math*.
