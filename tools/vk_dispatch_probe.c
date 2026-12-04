@@ -115,6 +115,35 @@ int main(void)
             free(big); free(yb);
         }
     }
+    /* OCCUPANCY TEST: the same multi-position entry at a row count big enough to fill the device. If throughput at
+     * 2048 rows x 8 tokens approaches the 4096-row single-token rate (~130 GMAC/s), the limit is threads in flight --
+     * i.e. rows per dispatch -- and NOT the activation re-read the previous entry inferred. */
+    {
+        const int nr = 2048;
+        uint8_t *big = (uint8_t *) malloc(rb * (size_t) nr);
+        for (int r = 0; r < nr; ++r) memcpy(big + (size_t) r * rb, slab + (size_t) (r % N_ROWS) * rb, rb);
+        static const int tt[] = { 8, 16, 32 };
+        printf("\n%-6s %-4s %-12s %-14s %-11s\n", "rows", "nn", "total_s", "per_call_us", "G_mac_s");
+        for (int i = 0; i < 3; ++i) {
+            const int nn = tt[i];
+            float *Xb = (float *) malloc(sizeof(float) * (size_t) nn * (size_t) N_IN);
+            float *Yb = (float *) malloc(sizeof(float) * (size_t) nn * (size_t) nr);
+            for (int t = 0; t < nn; ++t)
+                for (int j = 0; j < N_IN; ++j) Xb[(size_t) t * N_IN + j] = x[j] * (float) ((t % 5) + 1) * 0.25f;
+            if (wubu_vk_matvec_multi(200 + i, big, 8, nr, N_IN, Xb, nn, Yb)) {
+                const int reps = 8; double best = 1e30;
+                for (int rep = 0; rep < 3; ++rep) {
+                    const double t0 = now_s();
+                    for (int k = 0; k < reps; ++k) wubu_vk_matvec_multi(200 + i, big, 8, nr, N_IN, Xb, nn, Yb);
+                    const double t = now_s() - t0; if (t < best) best = t;
+                }
+                const double macs = (double) reps * (double) nn * (double) nr * (double) N_IN;
+                printf("%-6d %-4d %-12.6f %-14.1f %-11.1f\n", nr, nn, best, best * 1e6 / (double) reps, macs / best / 1e9);
+            } else printf("%-6d %-4d declined\n", nr, nn);
+            free(Xb); free(Yb);
+        }
+        free(big);
+    }
     /* Multi-position: one submission, nn activations against the same resident slab. G MAC/s shows whether a group turns
      * the lane compute-bound; G B/s shows whether it is simply reading the slab once per group instead of once per token. */
     {

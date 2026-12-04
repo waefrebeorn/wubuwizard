@@ -14845,3 +14845,38 @@ bytes stay fixed. "Weight-stationary" optimised the operand that was never the b
 (quantise the activation to int8 for `dp4a`) is already refuted in that shader's own header: it changed the token stream at position 8
 (155893 against 220) while running 11% faster, and the same mistake had already been found and removed once in the down projection. Sharing
 the f32 tile costs nothing numerically; rounding the activation does.
+
+### A 32-wide weight-stationary tile measures 272 GMAC/s -- and crashes when wired. Both facts recorded.
+
+The multi-position entry was priced at a row count big enough to fill the device, which is what the earlier 64-row sweep could not show:
+
+```
+rows   nn   per_call_us   G_mac_s
+2048   1    39.9          105.1
+2048   8    170.9         196.3        (TOK=8 kernel)
+2048   8    480.2          69.9        (TOK=32 kernel, 24 of 32 lanes padding)
+2048   16   490.8         136.7        (TOK=32)
+2048   32   493.2         272.1        (TOK=32, full tile)
+```
+
+Two things follow, and one of them retracts a claim made two entries above:
+
+1. **The 64-row "activation-bound" reading was occupancy, not bandwidth.** The same entry at 2048 rows reaches 196 GMAC/s against 8.2 at 64
+   rows -- a 24x difference at the same tokens-per-dispatch. Threads-in-flight (rows) is the dominant term, and tokens only amortise once the
+   device is full (105 -> 196 GMAC/s from nn=1 to nn=8 at 2048 rows). The activation-re-read arithmetic was a plausible story that the row
+   sweep itself refutes.
+2. **A full 32-token tile is free:** the wall is flat at ~490 us for nn=8, 16 and 32, so 32 tokens cost what 8 cost -- 272 GMAC/s, and the cap
+   would then cover the live routing average of **31.4 tokens per touched expert**.
+
+Wiring it (shader `TOK 32`, lane `VK_BT_TOK 32`, the four chunk loops 8 -> 32, ids unchanged at `371845cc6fbe`) produced **26.060 s** on one
+run -- the first GPU prefill arm ever to match the CPU path, against 31.9 s at chunk 8. The repeat run then **segfaulted (rc=139)**, and a
+third hung past 120 s. Non-deterministic, so it is not a win to keep: reverted (shader, lane and the chunk loops all back to 8), shader rebuilt,
+and the shipping state re-verified -- CPU logit 28.8056 with ids `371845cc6fbe`, GPU arm ids identical with rc=0.
+
+**The cause is a mixed-constant bug of the kind this ledger already warns about:** `VK_BT_TOK` gates the lane's padding loops and its callers'
+staging, so raising the tile to 32 while any buffer, pad or copy-back count still assumes 8 turns a correct kernel into an overrun. The kernel
+is worth having (272 GMAC/s is 2.6x the shipping tile); the wiring is not done until every buffer sized by that constant is audited together,
+and the audit is the next step, not another measurement.
+
+Note also how the near-miss looked: 26.060 s with identical ids is exactly the shape of a reportable win. It was one run. The crash on repeat
+is the reason the loop exists.
