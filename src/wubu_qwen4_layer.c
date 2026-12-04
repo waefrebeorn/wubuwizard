@@ -43,6 +43,7 @@
 #include <stdio.h>
 #include <stddef.h>
 #include <string.h>
+#include <stdlib.h>
 
 /* IN2_Q4_DUMP=<dir>: write the stage tensors as f32 so they can be diffed against llama.cpp's dump of the same names.
  * Comparing summary statistics by eye is how a 9% error looks like agreement; an elementwise diff is not ambiguous. */
@@ -56,6 +57,23 @@ static void q4_dump(const char *name, const float *v, size_t n)
     if (!f) return;
     fwrite(v, sizeof(float), n, f);
     fclose(f);
+}
+
+/* IN2_Q4_REF_MIX=<dir>: replace the hyper-connection mix output with the reference's own hc_mixed for this layer, so the
+ * block downstream can be measured without the mix's error in the way. Debug hook; unset in normal runs. */
+static void q4_ref_mix(const char *name, float *v, size_t n, int il)
+{
+    const char *dir = getenv("IN2_Q4_REF_MIX");
+    if (!dir) return;
+    const char *ils = getenv("IN2_Q4_REF_IL");
+    if (ils) il = atoi(ils);
+    char path[512];
+    snprintf(path, sizeof path, "%s/%s_L%d_0.f32", dir, name, il);
+    FILE *f = fopen(path, "rb");
+    if (!f) return;
+    size_t got = fread(v, sizeof(float), n, f);
+    fclose(f);
+    if (got != n) fprintf(stderr, "q4_ref_mix: %s short\n", path);
 }
 
 /* IN2_Q4_STAGE: per-stage magnitudes. A layer that is finite and deterministic can still be numerically meaningless, which is
@@ -144,6 +162,7 @@ int wubu_qwen4_layer_step(const wubu_q4_layer_t *L, const wubu_q4_dims_t *d, flo
 
     q4_stage("hc_mix", mixed, (size_t) NE);
     q4_dump("hc_mixed", mixed, (size_t) NE);
+    q4_ref_mix("hc_mixed", mixed, (size_t) NE, 0);   /* layer index is not available here; hook is layer-agnostic */
     /* scratch holds xn first and gate at hc*NE + 2*(hc_lr+hc); dumped so the norm and the gate can be diffed
      * separately instead of only their product. */
     q4_dump("hc_norm", hcscratch, (size_t) HC * NE);

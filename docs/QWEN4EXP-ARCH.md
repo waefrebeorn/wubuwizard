@@ -694,3 +694,55 @@ useful part: starting from our own embedding path introduces no drift, so the dr
   those rows, so it must be a row reader, never a load.
 - 16 or more positions: the indexer stops being inert at `4*kpool` and is verified but not yet wired into attention, so a run that long
   would report parity it has not earned.
+
+## The driver shared one recurrent state across all 40 layers
+
+With PLE wired (the table is read 16 rows at a time from shard 2's mmap, 72 bytes each -- 11.5 GB never touched) the driver ran layers
+0..3, and the numbers fell apart in a pattern that pointed at the newest suspicion first: layer 0 fine, layer 1 worse, layer 2 worse
+still.
+
+```
+l_last cos by layer, shared state buffer:
+  layer 0  0.999272
+  layer 1  0.973232
+  layer 2  0.884924      (final_output alone: cos 0.643)
+  layer 3  0.863255
+```
+
+Measuring the stages with the mix forced to the reference's own `hc_mixed` on layer 2 made the diagnosis sharp, and it was not what the
+numbers first suggested -- the *kernel* looked guilty:
+
+```
+layer 2, reference mix injected:
+  hc_mixed      cos 0.999981  (forced)
+  qkvz          cos 0.999953   <- projection fine
+  beta_alpha    cos 0.999998   <- gate params fine
+  final_output  cos 0.642747   <- the delta block
+  ffn_out       cos 0.956085
+```
+
+`qkvz` and `beta_alpha` near-exact with a broken `final_output` says the delta block is wrong; but the block is the one piece already
+verified bit-exact against the reference at layer 0. The real cause was the driver: **one `state` buffer for every layer**, so layer 2's
+conv history and delta matrix were polluted by layers 0 and 1. The reference keeps a separate recurrent state per layer, and so must we.
+
+After giving each layer its own state (and each attention layer its own KV cache), the chain is stable instead of compounding:
+
+```
+l_last cos by layer, per-layer state:
+  layer 0  0.999272   max|d| 0.071173
+  layer 1  0.999308   max|d| 0.068778
+  layer 2  0.999386   max|d| 0.068210
+  layer 3  0.999103   max|d| 0.067338
+```
+
+The error is now a constant offset (~0.068) rather than a growing one, which is what the quantised-activation oracle difference looks
+like when nothing is structurally wrong.
+
+**Two lessons worth keeping.** First: state is per layer, and a shared buffer produces a bug that *looks* like a kernel bug three layers
+deep -- the diagnostic that found it was injecting the reference's mix to remove one suspect at a time, not reading the code harder.
+Second: my own diagnostic had a bug. `IN2_Q4_PER_LAYER_REF` replaced the layer input *after* PLE had already modified it, silently
+deleting the PLE contribution and making layer 1 look worse than it is. A hook that substitutes a value must sit before every consumer of
+that value, or it measures a model nobody runs.
+
+**Now refused rather than faked:** runs of 16+ positions, because the indexer stops being inert at `4*kpool` and is still not wired into
+attention.

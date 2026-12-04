@@ -23,6 +23,7 @@
 #include "wubu_qwen4_layer.h"
 #include "wubu_q4_attn.h"
 #include "wubu_dequant_iq4nl.h"
+#include "wubu_ple.h"
 
 #define NE 2048
 #define HC 4
@@ -65,11 +66,11 @@ static int is_ple_layer(int il) { return il == 1; }
 
 int main(int argc, char **argv)
 {
-    if (argc < 5) { fprintf(stderr, "usage: %s <shard1> <refdir> <token_id> <n_layers> [n_pos]\n", argv[0]); return 2; }
+    if (argc < 6) { fprintf(stderr, "usage: %s <shard1> <refdir> <token_id> <n_layers> <n_pos> [shard2]\n", argv[0]); return 2; }
     const int tok = atoi(argv[3]), nlay = atoi(argv[4]);
-    const int npos = argc > 5 ? atoi(argv[5]) : 1;
+    const int npos = atoi(argv[5]);
+    if (npos < 1) { fprintf(stderr, "n_pos must be >= 1\n"); return 2; }
     if (npos > 15) { fprintf(stderr, "refusing: %d positions; the indexer stops being inert at 4*kpool=16 and is not wired yet\n", npos); return 2; }
-    if (nlay > 1) { fprintf(stderr, "refusing: layers beyond 0 need PLE (layer 1) and the PLE table from shard 2\n"); return 2; }
 
     gguf_ctx *c = gguf_open(argv[1]);
     if (!c || !gguf_buffer_data(c)) { fprintf(stderr, "gguf open failed\n"); return 2; }
@@ -81,6 +82,42 @@ int main(int argc, char **argv)
     d.n_expert = 256; d.n_expert_use = 8; d.n_ff_exp = 512; d.n_ff_shexp = 512;
     d.n_head_attn = 16; d.n_kv_attn = 2; d.attn_hd = 256; d.rope_dim = 64; d.rope_base = 10000000.0f;
     d.rms_eps = 1e-6f; d.qscale = 1.0f;
+
+    /* ---- PLE (layer 1 only): weights in shard 1, the 160M-row table in shard 2 ---- */
+    wubu_ple_t ple; wubu_ple_state_t plest; memset(&ple, 0, sizeof ple); memset(&plest, 0, sizeof plest);
+    int ple_ready = 0;
+    gguf_ctx *c2 = NULL;
+    if (nlay > 1) {
+        static const uint64_t mult_src[3] = { 23703573157769ULL, 20109073645365ULL, 8052911324071ULL };
+        static const int64_t off_src[16] = { 0, 10000019, 20000098, 30000201, 40000322, 50000461, 60000602, 70000771,
+                                             80000960, 90001183, 100001412, 110001659, 120001912, 130002173, 140002444, 150002747 };
+        static const int64_t voc_src[16] = { 10000019, 10000079, 10000103, 10000121, 10000139, 10000141, 10000169, 10000189,
+                                             10000223, 10000229, 10000247, 10000253, 10000261, 10000271, 10000303, 10000339 };
+        ple.n_embd = NE; ple.hc = HC; ple.head_dim = 128; ple.n_heads = 16; ple.per_gram = 8;
+        ple.ngram = 3; ple.kern = 4; ple.dilation = 3; ple.eos_id = 248044;
+        ple.mult = mult_src; ple.vocab = voc_src; ple.offset = off_src;
+        int64_t z1 = 0;
+        #define PLEW(field, nm, must) do { ple.field = ldg(c, nm, &z1, must); if (must && !ple.field) { fprintf(stderr, "PLE weight %s missing\n", nm); return 2; } } while (0)
+        PLEW(w_key, "blk.1.ple_key.weight", 1);
+        PLEW(w_value, "blk.1.ple_value.weight", 1);
+        PLEW(w_norm_key, "blk.1.ple_norm_key.weight", 1);
+        PLEW(w_norm_query, "blk.1.ple_norm_query.weight", 1);
+        PLEW(w_norm_conv, "blk.1.ple_norm_conv.weight", 1);
+        PLEW(w_conv1d, "blk.1.ple_conv1d.weight", 1);
+        if (argc < 7) { fprintf(stderr, "layers > 1 need the shard-2 path as the last argument (the PLE table)\n"); return 2; }
+        c2 = gguf_open(argv[6]);
+        if (!c2 || !gguf_buffer_data(c2)) { fprintf(stderr, "shard 2 open failed\n"); return 2; }
+        gguf_tensor_info *tt = gguf_find_tensor(c2, "per_layer_token_embd.weight");
+        if (!tt) { fprintf(stderr, "per_layer_token_embd.weight not in shard 2\n"); return 2; }
+        if (tt->ggml_type != 20) { fprintf(stderr, "PLE table type %d, expected IQ4_NL\n", tt->ggml_type); return 2; }
+        ple.table = (const uint8_t *) c2->data_blob + tt->data_offset;
+        ple.row_bytes = (size_t) (tt->dims[0] / 32) * 18;
+        ple.n_rows = tt->dims[1];
+        if (!wubu_ple_state_init(&ple, &plest)) { fprintf(stderr, "PLE state init failed\n"); return 2; }
+        printf("PLE: table %lld rows x %zu B (%.1f GB), 16 rows/token\n",
+               (long long) ple.n_rows, ple.row_bytes, (double) ple.n_rows * ple.row_bytes / 1e9);
+        ple_ready = 1;
+    }
 
     /* embedding row: IQ4_NL, 2048 values per row = 64 blocks of 18 bytes */
     gguf_tensor_info *te = gguf_find_tensor(c, "token_embd.weight");
@@ -96,10 +133,19 @@ int main(int argc, char **argv)
            nlay, (double) nscr * 4 / 1024, (double) nstate * 4 / 1024, emb_row);
 
     float *scratch = malloc(nscr * sizeof(float));
-    float *state = calloc(nstate, sizeof(float));
-    wubu_q4_attn_cache_t kv; kv.cap = npos; kv.len = 0;
-    kv.k = calloc((size_t) npos * d.n_kv_attn * d.attn_hd, sizeof(float));
-    kv.v = calloc((size_t) npos * d.n_kv_attn * d.attn_hd, sizeof(float));
+    /* Recurrent state is PER LAYER. Sharing one buffer across layers is silently catastrophic: each layer's conv history
+     * and delta matrix are then polluted by the previous layer's, which reads as "the delta block is wrong at layer 2"
+     * when the block is fine. The reference keeps n_layer separate states and so must we. */
+    float *states = calloc((size_t) nlay * nstate, sizeof(float));
+    if (!states) { fprintf(stderr, "state alloc failed\n"); return 2; }
+    /* Likewise one KV cache per attention layer. */
+    wubu_q4_attn_cache_t *kvs = calloc((size_t) nlay, sizeof(*kvs));
+    for (int i = 0; i < nlay; ++i) {
+        kvs[i].cap = npos; kvs[i].len = 0;
+        kvs[i].k = calloc((size_t) npos * d.n_kv_attn * d.attn_hd, sizeof(float));
+        kvs[i].v = calloc((size_t) npos * d.n_kv_attn * d.attn_hd, sizeof(float));
+        if (!kvs[i].k || !kvs[i].v) { fprintf(stderr, "kv alloc failed\n"); return 2; }
+    }
     float *streams = malloc(hcdim * sizeof(float));
     float *emb = malloc(NE * sizeof(float));
 
@@ -114,7 +160,17 @@ int main(int argc, char **argv)
         }
 
         for (int il = 0; il < nlay; ++il) {
-            if (is_ple_layer(il)) { printf("STOP: layer %d needs PLE (table in shard 2) -- not wired yet\n", il); ok = 0; break; }
+            if (is_ple_layer(il)) {
+                if (!ple_ready) { printf("STOP: layer %d needs PLE and it was not initialised\n", il); ok = 0; break; }
+                /* predecessors of this token inside the sequence, oldest first; the table is read row by row */
+                if (!wubu_ple_step(&ple, &plest, NULL, 0, tok, streams, streams)) {
+                    fprintf(stderr, "PLE step failed at layer %d\n", il); ok = 0; break;
+                }
+                char fp[128]; int64_t npl = 0; snprintf(fp, sizeof fp, "ple_conv_out_L%d_0", il);
+                float *rpl = ldref(argv[2], fp, &npl);
+                printf("layer %d PLE applied:\n", il);
+                if (rpl && npl == (int64_t) hcdim) cmp("ple_conv_out", streams, rpl, hcdim);
+            }
 
             wubu_q4_layer_t L; memset(&L, 0, sizeof L);
             char nm[160]; int64_t z = 0;
@@ -157,7 +213,16 @@ int main(int argc, char **argv)
             }
             if (!ok) break;
 
-            if (!wubu_qwen4_layer_step(&L, &d, streams, p, L.is_attn ? &kv : NULL, state, scratch)) {
+            /* IN2_Q4_PER_LAYER_REF=1: start each layer from the reference's own input streams instead of our drifted
+             * ones. That separates "this layer's arithmetic is wrong" from "the previous layers' error propagated",
+             * which are indistinguishable in a chain but have opposite fixes. */
+            if (getenv("IN2_Q4_PER_LAYER_REF") && il > 0) {
+                char fi[128]; int64_t ni = 0;
+                snprintf(fi, sizeof fi, "l_last_L%d_0", il - 1);
+                float *ri = ldref(argv[2], fi, &ni);
+                if (ri && ni >= (int64_t) (p + 1) * hcdim) memcpy(streams, ri + (size_t) p * hcdim, hcdim * sizeof(float));
+            }
+            if (!wubu_qwen4_layer_step(&L, &d, streams, p, L.is_attn ? &kvs[il] : NULL, states + (size_t) il * nstate, scratch)) {
                 fprintf(stderr, "layer %d step failed\n", il); ok = 0;
             }
 
