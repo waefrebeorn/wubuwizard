@@ -1683,3 +1683,6 @@ block_iso: tools/block_iso.c src/wubu_vk_lane.c src/wubu_k_repack.c src/wubu_deq
 
 vk_xover: tools/vk_xover.c src/wubu_vk_lane.c src/wubu_k_repack.c src/wubu_dequant_fp4.c src/gguf_reader.c src/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan
+
+cm_probe: tools/cm_probe.c
+	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS) -lvulkan

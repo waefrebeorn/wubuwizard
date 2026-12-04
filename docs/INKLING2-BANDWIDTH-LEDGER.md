@@ -11345,3 +11345,50 @@ The prefill kernel WuBu needs, if it is to beat the CPU GEMM, is a different ani
 
 The 8-token tile stays as the decode kernel it actually is, and prefill gets its own. That is a switch in the plan, driven
 by a measurement and by the reference implementation's structure, not by preference.
+
+## This card exposes INT8 x INT8 -> INT32 cooperative matrices, which fits the panel exactly
+
+`tools/cm_probe.c` enumerates `VkCooperativeMatrixPropertiesKHR` on every non-CPU device. Measured:
+
+```
+Intel RPL-S iGPU : 8x8x16  f16->f32 ;  8x8x32  i8 x i8 -> i32
+RTX 5050 Laptop  : 16x16x16 f16->f32 ; 16x16x32 i8 x i8 -> i32 ; 16x16x32 u8 x u8 -> u32 ; NO f32 x f32
+```
+
+(The `A=?` rows are the NV cooperative-matrix-2 tensor-layout entries, whose component types are not the plain enums.)
+
+**This is the important one: 16x16x32 INT8 x INT8 -> INT32.** Our weights are already int8 -- that is what `wubu_k_repack`
+produces and what the panel holds, and `block_iso` proved those int8 values equal the oracle's `q6 - 32` for all 2048 of a
+row. So the weight side needs no f16 widening at all.
+
+And INT32 accumulation is **exact**: a sum of int8 products cannot round, whereas the CPU oracle accumulates in `double` and
+the current GPU kernel in `float`. The affine form
+
+```
+w . x = sum( (a*q_w + b) * x ) = a * sum(q_w * x) + b * sum(x)
+```
+
+needs `sum(q_w * x)` with `x` in f32, which int8 GEMM cannot do directly -- but with `x` quantised per 32-element block to
+int8 (`x = s*x_q`, the same block granularity the weights already use) it becomes
+
+```
+w . x = a*s * sum(q_w * q_x) + b * sum(x)
+```
+
+where `sum(q_w * q_x)` is an exact int32 tensor-core result and `sum(x)` is exactly the `wubu_k_sumx` the lane already
+computes for the affine offset. **Two exact integer quantities and two scale multiplies -- no float accumulation in the K
+dimension at all.**
+
+Accuracy implication, stated honestly: quantising `x` to int8 per block is the lossy step (the same step llama.cpp takes in
+Q8_0 activations), and it is a *different* error from the current f32 path, not a smaller one. If the project wants
+near-f32, the standard fix is the hi/lo split -- `x = s*q_hi + s2*q_lo`, two int8 GEMMs summed as int32 then scaled --
+which costs 2x tensor-core work but keeps the accumulation exact.
+
+So the prefill plan changes again, and this time for the better:
+
+- **not** f16 with a hi/lo activation split (that rounds x to 11 bits and accumulates in f32);
+- **yes** the int8 tensor-core path, because the weights are already int8 and int32 accumulation is exact;
+- BM = 16 (the cooperative M) tiled in blocks of 64 and up, BK = 32, which is exactly ggml's `BK` for legacy quants.
+
+Next step: a `mul_mm_i8.comp` using `coopmat<int8_t, subgroup, 16, 16, MatrixUseA/B>` + `coopmat<int32_t, ..., Accumulator>`
+with `OpCooperativeMatrixMulAddKHR`, gated against the CPU oracle on the same panel bytes at M = 330 and 1650.
