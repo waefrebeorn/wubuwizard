@@ -8889,3 +8889,33 @@ still breaks; `IN2_MOE_DUMP` is the repro (dump both ways, diff per 8 x 2304 seg
 **Residency size.** The whole down tensor is ~106 MB per layer (294912 rows x 18 blocks x 16 B quants + 4 B scales),
 i.e. ~2.5 GB for 24 layers, on a card already holding ~5 GB of expert slabs and 0.5 GB of head. Whole-tensor residency
 of the down does not fit; a per-expert slab cache (0.75 MB per slab) is the direction that does.
+
+## The number that matters: 10.6 GB/s
+
+Counted from the tensors' own geometry, one token reads **0.87 GB** and takes 82 ms: **10.6 GB/s effective**.
+
+| phase | bytes/token | ms/token | GB/s |
+|---|---|---|---|
+| mlp_moe (8 of 128 experts x 24 layers) | 0.406 GB | 53.2 | **7.6** |
+| lm_head (463 MB resident) | 0.463 GB | 17.7 | 26.2 |
+
+The card is GDDR7 on 128 bits: hundreds of GB/s, not tens. At 71% of 320 GB/s -- the fraction YASAKANI reports
+sustaining on the same class of hardware -- this work is **12 ms/token, ~85 tok/s**, not 82 ms. The engine is not
+card-bound and never was; it is latency-bound, and roughly 8x off a bandwidth-bound kernel.
+
+Where the latency goes, measured:
+
+- **60 gate_up submissions per token at ~305 us of fence wait each = ~18 ms of the 53 ms**, spent waiting for work to
+  come back, not doing it. This is what the one-submission chain exists to remove.
+- **24 down visits at 0.82 ms each = 19.6 ms** for 0.11 GB -- 5.6 GB/s, dominated by the same per-call cost.
+- The head matvec is the best kernel in the tree at 26-34 GB/s, which is still ~10% of the card.
+
+So the optimisation order is: (1) stop paying a fence per dispatch, (2) make each dispatch saturate the memory
+pipeline (more independent loads in flight per thread; YASAKANI's "16-warp zero-reload GEMM" is the same idea), (3) only
+then worry about bytes on disk. Quantisation was never the wall.
+
+**Reference point, same model.** YASAKANI ships an Inkling-2 Mini engine reporting 3,526 tok/s prefill at 2K on an RTX
+5090 (3.32x in 2-plane mode) with a zero-calibration 4-bit RotG4 KV cache whose quality drift is ~1/3.5 of uniform 4-bit
+at equal bits. Their KV scheme is Hadamard rotation of k, v and q (attention is unchanged by it) followed by a
+trellis/codebook quantiser, rows encoded independently so one token at a time and sixteen rows at once give identical
+bits. That is the design to copy for our 576 MB/visit KV: rotate, then a 16-level Gaussian codebook, per row.
