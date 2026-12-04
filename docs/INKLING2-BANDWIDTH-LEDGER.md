@@ -9474,3 +9474,30 @@ Two facts worth keeping from this run:
 
 Next: run the crashing configuration under the validation layer (`VK_INSTANCE_LAYERS=VK_LAYER_KHRONOS_validation`) and
 read the VUID, rather than guessing at the dispatch a fourth time.
+
+## ROOT CAUSE of the K segfault: the lane is not thread-safe, and the K hook runs in the parallel expert loop
+
+The validation layer answered it in one run, after three wrong guesses of mine:
+
+```
+UNASSIGNED-Threading-MultipleThreads-Write(ERROR / SPEC)
+VUID-vkBindBufferMemory-buffer-07459          <- a buffer bound to memory twice
+VUID-vkBeginCommandBuffer-commandBuffer-00049 <- CB begun while already recording
+VUID-vkQueueSubmit-fence-00064                <- fence resubmitted while in flight
+VUID-vkResetFences-pFences-01123
+```
+
+One cause behind all five: `wubu_vk_matvec` -- and with it `cache_upload`, `L.cache`, `L.cb` and the fence -- is entered by
+several threads concurrently. The hook lives in `in2_matvec_nt`, which runs inside the parallel expert loop (the phase
+timer comment in fwd.c already says so: "the expert loop runs in parallel, so a thread-0-only timer reported one eighth
+of the per-type cost"), so one lane user became 24. The shared state is corrupted, the heap goes with it, and the process
+dies -- which is exactly why the upload "succeeded" and then the process vanished.
+
+The lane was written for single-threaded use: the moe group path is entered from one thread. Nothing in it locks, and
+`VK_LANE_MAX_POS`/the union dispatch assume one caller at a time.
+
+Fix, not yet applied: serialise the lane with a mutex around the whole `wubu_vk_matvec` body (submissions are serialised
+anyway by the single fence), or make the per-entry state thread-local. A mutex is the smaller change and matches how the
+lane is already used; the cost is that concurrent projections queue, which is what the submission shape forces anyway.
+
+Note the layer also reports a 124 timeout in this configuration: the mutex-less path wedges rather than only crashing.
