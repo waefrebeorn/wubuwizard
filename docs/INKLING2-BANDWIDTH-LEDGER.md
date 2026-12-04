@@ -11946,3 +11946,43 @@ supports.
 
 Until that exists, the honest headline for this engine is: **14.2 tok/s prefill against ~1000 tok/s on the same hardware
 class**, and every kernel-level lever tried so far is neutral.
+
+## The measured scaling law: 59.8 ms per prompt token, constant -- there is no batching at all
+
+Three prompt lengths, same model, `n_gen=1` (prompt-only prefill), sequential runs:
+
+```
+prompt 165 : 14.0 s
+prompt 330 : 23.8 s
+prompt 660 : 43.6 s
+slope = (43.6 - 14.0) / (660 - 165) = 59.8 ms per prompt token
+intercept = 14.0 - 165 * 0.0598 = 4.1 s   (matches the known ~4.2 s startup)
+```
+
+Marginal cost per prompt token is **constant at 59.8 ms, i.e. 16.7 tok/s**, and the offset is exactly the startup time. A
+batched implementation shows the opposite signature: the marginal per-token cost falls as the batch grows, because weight
+traffic and unpack work are shared across the batch. This one does not fall at all, so a 660-token prompt costs 660 times one
+token's work.
+
+That is the 70x against the reference (1422 / 1000 tok/s on this hardware class), and it is now measured rather than inferred
+from call sites.
+
+### What is known about the shape of the fix, and what is not
+
+- A grouped expert path already exists: `in2_moe_chain_visit` submits gate_up -> activation -> down for one token's expert set
+  in a single fence (`wubu_vk_moe_chain(gid, gbase, ty, grows, d, idx, got, ...)`), and `in2_moe_gpu_group_u` takes an `idx[]`
+  list with `epos`/`n_pos` parameters that look like a token-position facility already in the signature.
+- What does not exist is a call that takes **n tokens** and a per-token expert list. Every call site passes one activation
+  vector: `idx` has `got <= 8` entries (the experts of ONE token) and `x` is a single vector.
+- The instrument that would have attributed the 59.8 ms (`IN2_GEMVW`) printed nothing at 240 tokens, so the 4000-call threshold
+  was never reached; per-token call counts are in the low tens, not thousands. Attribution therefore still rests on the
+  profiler (90.77% in `in2_dot_q6k_f32` through `in2_gemv_rows`), not on the wall-clock instrument.
+
+### The next change, concretely
+
+Batch the expert visit across tokens rather than by token: gather, for the whole prompt, the (token, expert) pairs from
+routing, sort them by expert, and issue one grouped submission per expert that carries its token subset. Each expert's weights
+are then read once per prompt instead of once per token, which is precisely the term that makes the cost constant today.
+
+This is a forward-pass change plus one new shader entry point (grouped over tokens), not a tuning pass, and it is the only
+candidate left that the measurements support.
