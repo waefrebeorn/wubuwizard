@@ -34,11 +34,14 @@ layout(local_size_x = SPLIT * ROWS_PER_WG, local_size_y = 1, local_size_z = 1) i
 
 /* uvec4 views: 16 bytes per load. */
 layout(set = 0, binding = 0) readonly buffer Wpack  { uvec4 w[];   };
-layout(set = 0, binding = 1) readonly buffer Wscale { float ws[];  };
+/* binding 1 is the affine pair, two floats per 16-value sub-block: [a, b] such that value = a*q + b.
+ * For Q8_0/IQ4_XS (re-quantised) b is 0; for Q4_K/Q5_K b is -dmin*m and for Q6_K b is 0 with the -32 folded into q. */
+layout(set = 0, binding = 1) readonly buffer Wab    { float ab[];  };
 /* The activation: one f32 per input element. Binding 3 is still declared because the lane's descriptor set layout
  * carries the old activation-scale buffer; nothing reads it now. */
 layout(set = 0, binding = 2) readonly buffer Xf      { float xf[];  };
-layout(set = 0, binding = 3) readonly buffer Aunused { float as_[]; };
+/* binding 3 is sum(x) over each 16-value sub-block: the offset term of the affine identity, shared by all rows. */
+layout(set = 0, binding = 3) readonly buffer Asumx  { float sumx[]; };
 layout(set = 0, binding = 4) writeonly buffer Yout  { float y[];   };
 
 layout(push_constant) uniform PC {
@@ -46,24 +49,28 @@ layout(push_constant) uniform PC {
     uint nblk;
 } pc;
 
-/* One 32-value block: sign-extend each packed byte and multiply it by the float activation. The integer dot used to
- * be exact here; now the products are the same products the CPU forms, in f32, which is what parity requires. */
-float blockdot(int wv4, uint blk) {
+/* One 32-value block = two 16-value sub-blocks, each with its own (a, b):
+ *     contribution = a*sum(q*x) + b*sum(x)
+ * which is exactly value = a*q + b dotted against x. Q8_0 has b = 0; Q4_K/Q5_K carry the block min here; Q6_K folds
+ * its -32 into q so b = 0. One kernel, four quant types. */
+float blockdot(int wv4, uint blk, uint abbase) {
     uvec4 w0 = w[wv4], w1 = w[wv4 + 1];
     const uint base = blk * 32u;
-    float s = 0.0;
+    float s0 = 0.0, s1 = 0.0;
     for (int k = 0; k < 4; ++k) {
         const int sh = 24 - 8 * k;
-        s += float((int(w0.x) << sh) >> 24) * xf[base + 0u + uint(k)];
-        s += float((int(w0.y) << sh) >> 24) * xf[base + 4u + uint(k)];
-        s += float((int(w0.z) << sh) >> 24) * xf[base + 8u + uint(k)];
-        s += float((int(w0.w) << sh) >> 24) * xf[base + 12u + uint(k)];
-        s += float((int(w1.x) << sh) >> 24) * xf[base + 16u + uint(k)];
-        s += float((int(w1.y) << sh) >> 24) * xf[base + 20u + uint(k)];
-        s += float((int(w1.z) << sh) >> 24) * xf[base + 24u + uint(k)];
-        s += float((int(w1.w) << sh) >> 24) * xf[base + 28u + uint(k)];
+        s0 += float((int(w0.x) << sh) >> 24) * xf[base + 0u + uint(k)];
+        s0 += float((int(w0.y) << sh) >> 24) * xf[base + 4u + uint(k)];
+        s0 += float((int(w0.z) << sh) >> 24) * xf[base + 8u + uint(k)];
+        s0 += float((int(w0.w) << sh) >> 24) * xf[base + 12u + uint(k)];
+        s1 += float((int(w1.x) << sh) >> 24) * xf[base + 16u + uint(k)];
+        s1 += float((int(w1.y) << sh) >> 24) * xf[base + 20u + uint(k)];
+        s1 += float((int(w1.z) << sh) >> 24) * xf[base + 24u + uint(k)];
+        s1 += float((int(w1.w) << sh) >> 24) * xf[base + 28u + uint(k)];
     }
-    return s;
+    const uint s0i = (blk * 2u + 0u) * 2u, s1i = (blk * 2u + 1u) * 2u;
+    return ab[abbase + s0i + 0u] * s0 + ab[abbase + s0i + 1u] * sumx[blk * 2u + 0u]
+         + ab[abbase + s1i + 0u] * s1 + ab[abbase + s1i + 1u] * sumx[blk * 2u + 1u];
 }
 
 shared float part[SPLIT * ROWS_PER_WG];
@@ -75,7 +82,7 @@ void main() {
     const uint nblk = pc.nblk;
     if (r >= pc.n_rows) { part[tid] = 0.0; barrier(); return; }
     const int wrow = int(r * (nblk * 2u));   /* uvec4 units: 8 words per block = 2 */
-    const uint sbase = r * nblk;
+    const uint abbase = r * nblk * 4u;   /* 2 sub-blocks per block, 2 floats per sub-block */
     /* CONTIGUOUS quarter of the block range -- not interleaved. */
     const uint q = nblk / uint(SPLIT);
     const uint b0 = lane * q;
@@ -85,13 +92,13 @@ void main() {
     uint b = b0;
     for (; b + 4u <= b1; b += 4u) {
         /* four blocks per iteration, four separate accumulators: four independent load streams per thread */
-        acc0 += blockdot(wrow + int((b + 0u) * 2u), b + 0u) * ws[sbase + b + 0u];
-        acc1 += blockdot(wrow + int((b + 1u) * 2u), b + 1u) * ws[sbase + b + 1u];
-        acc2 += blockdot(wrow + int((b + 2u) * 2u), b + 2u) * ws[sbase + b + 2u];
-        acc3 += blockdot(wrow + int((b + 3u) * 2u), b + 3u) * ws[sbase + b + 3u];
+        acc0 += blockdot(wrow + int((b + 0u) * 2u), b + 0u, abbase);
+        acc1 += blockdot(wrow + int((b + 1u) * 2u), b + 1u, abbase);
+        acc2 += blockdot(wrow + int((b + 2u) * 2u), b + 2u, abbase);
+        acc3 += blockdot(wrow + int((b + 3u) * 2u), b + 3u, abbase);
     }
     for (; b < b1; ++b)
-        acc0 += blockdot(wrow + int(b * 2u), b) * ws[sbase + b];
+        acc0 += blockdot(wrow + int(b * 2u), b, abbase);
     part[tid] = (acc0 + acc1) + (acc2 + acc3);
     barrier();
     if (lane == 0u) {

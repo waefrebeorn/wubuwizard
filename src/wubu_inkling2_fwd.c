@@ -3682,6 +3682,23 @@ gpu_q_skip:;
             }
         }
     }
+    /* K-QUANT PROJECTIONS ON THE CARD. Q4_K/Q5_K/Q6_K have no kernel of their own and used to be 33 ms of CPU work
+     * every token. The lane now serves them through the affine int8 repack (src/wubu_k_repack.c), so this is the same
+     * kernel and the same submission shape; the only new cost is the one-off repack at upload. */
+    if ((ty == 12 || ty == 13 || ty == 14) && nt == 1 && n_out > 0 && n_in > 0 && (n_in % 256) == 0 &&
+        wubu_vk_matvec) {
+        static int vk_k = -1;
+        /* OPT-IN (IN2_K_GPU=1) until the residency miss below is fixed: as wired it re-repacks every call and runs
+         * 0.13 tok/s (61 s for 8 tokens), so it must not be the default. */
+        if (vk_k < 0) { const char *ev = getenv("IN2_K_GPU"); vk_k = ev ? (atoi(ev) != 0) : 0; }
+        if (vk_k) {
+            const long long rbK = gguf_raw_size(ty, n_in);
+            const unsigned char *mk = wubu_inkling2_map_ptr(ctx, t);
+            if (mk && rbK > 0 &&
+                wubu_vk_matvec((long long) t->file_offset, mk, ty, (int) n_out, (int) n_in, X, Y))
+                return WUBU_INKLING2_OK;
+        }
+    }
     static int s_noqa8 = -1; if (s_noqa8 < 0) s_noqa8 = getenv("IN2_NO_QA8") == NULL;
     if (ty == 8 && (n_in % 32) == 0 && n_out > 0 && s_noqa8) {
         const int64_t rb8 = gguf_raw_size(8, n_in);

@@ -9,6 +9,7 @@
  * uses, which is what the engine's shipping CPU lane computes too -- so the two are parity partners.
  */
 #include "wubu_vk_lane.h"
+#include "wubu_k_repack.h"
 
 #include <vulkan/vulkan.h>
 #include <stdio.h>
@@ -300,7 +301,7 @@ int wubu_vk_ready(void) {
     if (!buf_make((VkDeviceSize) VK_LANE_MAX_IN * 2, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1,
                   &L.act, &L.actm, (void **) &L.act_map)) return 0;
-    if (!buf_make((VkDeviceSize) (VK_LANE_MAX_IN / 32) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+    if (!buf_make((VkDeviceSize) (VK_LANE_MAX_IN / 16) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1,
                   &L.acts, &L.actsm, (void **) &L.acts_map)) return 0;
     /* HOST_CACHED, not COHERENT: reading results straight out of write-combined host-visible memory measured 227 us for
@@ -316,7 +317,7 @@ int wubu_vk_ready(void) {
     }
     if (!buf_make((VkDeviceSize) VK_LANE_MAX_IN * 2, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &L.dact, &L.dactm, NULL)) return 0;
-    if (!buf_make((VkDeviceSize) (VK_LANE_MAX_IN / 32) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+    if (!buf_make((VkDeviceSize) (VK_LANE_MAX_IN / 16) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &L.dacts, &L.dactsm, NULL)) return 0;
 
     VkCommandPoolCreateInfo pci = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
@@ -479,7 +480,7 @@ static entry *cache_upload(int64_t id, const void *rows, int ty, int n_rows, int
     if (L.cache_n >= VK_LANE_CACHE) return NULL;
     const size_t wpr = (size_t) nblk * 8;                 /* words per row */
     const size_t wbytes = (size_t) n_rows * wpr * 4;
-    const size_t sbytes = (size_t) n_rows * (size_t) nblk * 4;
+    const size_t sbytes = (size_t) n_rows * (size_t) nblk * 16;   /* per block: [a0,b0,a1,b1] */
 
     int32_t *pw = malloc(wbytes);
     float *ps = malloc(sbytes);
@@ -499,13 +500,14 @@ static entry *cache_upload(int64_t id, const void *rows, int ty, int n_rows, int
             for (int r = 0; r < n_rows; ++r) {
                 dequantize_iq4_xs_row(base + (size_t) r * (size_t) rb23, tmp, (long long) n_in);
                 int32_t *dstw = pw + (size_t) r * wpr;
-                float *dstsc = ps + (size_t) r * (size_t) nblk;
+                float *dstsc = ps + (size_t) r * (size_t) nblk * 4;   /* four floats per block: [a0,b0,a1,b1] */
                 for (int b = 0; b < nblk; ++b) {
                     const float *t32 = tmp + (size_t) b * 32;
                     float amax = 1e-9f;
                     for (int i = 0; i < 32; ++i) { float v = fabsf(t32[i]); if (v > amax) amax = v; }
                     const float sc = amax / 127.0f;
-                    dstsc[b] = sc;
+                    dstsc[b * 4 + 0] = sc; dstsc[b * 4 + 1] = 0.0f;
+                    dstsc[b * 4 + 2] = sc; dstsc[b * 4 + 3] = 0.0f;
                     const float inv = 127.0f / amax;
                     for (int w = 0; w < 8; ++w) {
                         int32_t word = 0;
@@ -521,6 +523,23 @@ static entry *cache_upload(int64_t id, const void *rows, int ty, int n_rows, int
             }
         }
         free(tmp);
+    } else if (ty == 12 || ty == 13 || ty == 14) {
+        /* Q4_K / Q5_K / Q6_K: affine int8 via src/wubu_k_repack.c, whose layouts were checked against the engine's own
+         * K-quant dot at rel 4.0e-7 / 2.0e-6 / 1.8e-7 (IN2_KPARITY) before any of this was wired. */
+        const unsigned char *base = rows;
+        const int bb = (ty == 12) ? 144 : (ty == 13) ? 176 : 210;
+        const long rb = (long) (n_in / 256) * bb;
+        int8_t *qrow = malloc((size_t) n_in);
+        float *abrow = malloc((size_t) nblk * 4 * sizeof(float));
+        if (!qrow || !abrow) { free(qrow); free(abrow); goto done; }
+        for (int r = 0; r < n_rows; ++r) {
+            if (!wubu_k_repack(base + (size_t) r * (size_t) rb, ty, n_in, qrow, abrow)) {
+                free(qrow); free(abrow); goto done;
+            }
+            memcpy(pw + (size_t) r * wpr, qrow, (size_t) n_in);
+            memcpy(ps + (size_t) r * (size_t) nblk * 4, abrow, (size_t) nblk * 4 * sizeof(float));
+        }
+        free(qrow); free(abrow);
     } else {
         const unsigned char *base = rows;
         const int rb = (n_in / 32) * 34;                  /* bytes per row of Q8_0 blocks */
@@ -531,11 +550,13 @@ static entry *cache_upload(int64_t id, const void *rows, int ty, int n_rows, int
         for (int r = 0; r < n_rows; ++r) {
             const unsigned char *row = base + (size_t) r * (size_t) rb;
             int32_t *dstw = pw + (size_t) r * wpr;
-            float *dstsc = ps + (size_t) r * (size_t) nblk;
+            float *dstsc = ps + (size_t) r * (size_t) nblk * 4;   /* four floats per block: [a0,b0,a1,b1] */
             for (int b = 0; b < nblk; ++b) {
                 const unsigned char *blk = row + (size_t) b * 34;
                 uint16_t h; memcpy(&h, blk, 2);
-                dstsc[b] = vk_f16(h);
+                const float dsc = vk_f16(h);
+                dstsc[b * 4 + 0] = dsc; dstsc[b * 4 + 1] = 0.0f;    /* offset is 0: a pure scale */
+                dstsc[b * 4 + 2] = dsc; dstsc[b * 4 + 3] = 0.0f;
                 memcpy(dstw + (size_t) b * 8, blk + 2, 32);
             }
         }
@@ -1053,7 +1074,7 @@ int wubu_vk_matvec(int64_t tensor_id, const void *rows, int ty, int n_rows, int 
      * both, and the loss swamped the win (measured 4.32 tok/s against 8.00). */
     if (!getenv("IN2_VK") && !getenv("IN2_VK_HEAD")) return 0;
     if (n_rows <= 0 || n_rows > VK_LANE_MAX_ROWS || n_in <= 0 || n_in > VK_LANE_MAX_IN || (n_in % 32)) return 0;
-    if (ty != 8 && ty != 23) return 0;
+    if (ty != 8 && ty != 23 && ty != 12 && ty != 13 && ty != 14) return 0;
 
     const int nblk = n_in / 32;
     entry *e = cache_get(tensor_id);
@@ -1070,6 +1091,8 @@ int wubu_vk_matvec(int64_t tensor_id, const void *rows, int ty, int n_rows, int 
      * 11 % faster than the CPU path and wrong: it produced a different token stream at position 8. Same error class as
      * the down projection's activation rounding, fixed the same way: stop rounding, multiply the float. */
     memcpy(L.act_map, x, (size_t) n_in * sizeof(float));
+    /* The affine offset term: sum(x) over each 16-value sub-block, shared by every row of this dispatch. */
+    wubu_k_sumx(x, n_in, (float *) L.acts_map);
 
     struct { uint32_t n_rows, nblk; } pc = { (uint32_t) n_rows, (uint32_t) nblk };
     const uint32_t groups = (uint32_t) ((n_rows + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG);

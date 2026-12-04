@@ -9397,3 +9397,30 @@ Two real bugs were caught by that probe before any of it reached a shader:
 
 So the int8 path can now serve all three K types. What is still missing is the affine term in the shader (binding for
 `ab` + `sumx`) and the fusion that makes the round trips worth it.
+
+## One affine kernel for four quant types -- and the residency bug that stops it being a win yet
+
+`shaders/q8_gemm.comp` now serves Q8_0, IQ4_XS and Q4_K/Q5_K/Q6_K from the same five bindings, because a quantised
+value is `a*q + b`:
+
+- binding 1 is the pair `[a, b]` per 16-value sub-block (Q8_0/IQ4_XS: `b = 0`; Q4_K/Q5_K: `b = -dmin*m`; Q6_K: `b = 0`
+  with the -32 folded into q),
+- binding 3 is `sum(x)` per 16-value sub-block, the offset term, shared by every row of a dispatch,
+- contribution per 32-value block = `a0*sum(q*x) + b0*sumx + a1*sum(q*x) + b1*sumx`.
+
+No descriptor-layout surgery: the two float bindings that already existed were repurposed, so the descriptor set layout,
+pipeline layout and every cached entry keep their shape.
+
+Verified: `IN2_VK=1 IN2_Q8PARITY=1` -- **rel 2.605e-06 / 0.000e+00 / 0.000e+00**. The affine form reproduces the CPU dot
+exactly on Q8_0, which also proves the (a,b) indexing and the sumx staging.
+
+**One row-stride bug was caught by that probe**: `dstsc = ps + r * nblk` still strided by `nblk` while each block now
+carries four floats, so rows wrote over each other and parity read rel 2.97. Striding by `nblk * 4` fixed it.
+
+**The K types are wired but opt-in (`IN2_K_GPU`) because they are catastrophically slow as wired**: 61 s for 8 tokens,
+0.13 tok/s, i.e. the repack is running on every call instead of once at upload -- a residency miss, not a kernel
+problem. Two dozen tensors of ~5.8 MB being repacked 96 times a token will do that. That miss is the next thing to fix,
+and until it is fixed the default keeps the CPU projections (verified unchanged: oracle IDS, moe 8.738 s / 96 tok).
+
+So the kernel side of "everything gets a kernel" now covers the projections; the submission side still does not, and the
+measurements say that is where the speed is.
