@@ -9124,3 +9124,32 @@ Adding the down to the card as its own submission adds ~24 submits/token to the 
 larger than the CPU work it replaces. The down only becomes a win when it goes into the *same* submission as the
 gate_up and the activation -- which is what the chain is for, and why the chain is the right architecture even though
 its current implementation is not yet token-correct.
+
+## Where the 55 round trips actually come from: 51 IQ-group calls, and the down is none of them
+
+`IN2_VK_COUNT=1`, 32 tokens, counting submissions per shader slot in `iq_begin_impl`:
+
+```
+VKCOUNT iq16=578 iq17=544 iq22=238 iq19=272 iq42=0  subs=1656 waits=1656
+VKDONE  subs=1656 waits=1656 blocked=744.6 ms
+```
+
+- **51 gate_up-family calls per token**, one submission and one fence wait each (1656/32 = 51.75); split across four
+  formats because layers do not all use the same expert quant (IQ2_XXS, IQ2_XS, IQ2_S, IQ1_S).
+- **`iq42=0`: the Q2_0 down never dispatches on the card.** The down really is CPU-resident, which is why it shows up as
+  97.7% of expert *thread* time and 0 of the card's calls.
+- 744.6 ms blocked / 32 tokens = **23.3 ms/token of fence waiting**; 23.3/51 = 457 us per call against 12.7/51 = ~249 us
+  of compute inside it, so **~208 us per call is pure round-trip latency** -- 10.6 ms/token across the token.
+
+Steady-state token, now fully attributed (81 ms):
+| | ms |
+|---|---|
+| lm_head + logits (own queue path) | 17.6 |
+| fence wait on 51 IQ calls | 23.3 |
+| CPU down (97.7% of expert thread time) | ~20.6 |
+| card compute in those same calls | 12.7 |
+| CPU activation + routing + the rest | ~7 |
+
+Two levers, in order: **stop paying 208 us of latency per call** (51 -> ~24 by putting the activation and the down into
+the same submission as the gate_up), and **move the down off the CPU** (20.6 ms, the single largest CPU block left).
+Both are the same change, which is why the chain is the architecture to finish rather than an experiment to abandon.

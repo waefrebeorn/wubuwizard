@@ -90,6 +90,7 @@ typedef struct {
 } entry;
 
 long g_vk_subs, g_vk_waits;
+long g_iq_slot[5];
 /* Wall time genuinely blocked on a fence, accumulated at every wait site. The point is the split the phase tree cannot
  * give: of an 81 ms token, how much is spent waiting for the GPU versus doing anything else. */
 static double g_vk_wait_us;
@@ -107,7 +108,7 @@ static VkResult vk_counted_wait(VkDevice d, uint32_t n, const VkFence *f, VkBool
 /* Submissions and fence waits, counted at every site in this file. The microsecond timers above reported 6.4 ms per iq
  * call, which x56 calls/token exceeds the whole token: too unreliable to plan from. These two integers are not. */
 __attribute__((destructor)) static void vk_count_report(void) {
-    if (getenv("IN2_VK_COUNT")) fprintf(stderr, "VKCOUNT subs=%ld waits=%ld blocked=%.1f ms (%.0f%% of the run)\n", g_vk_subs, g_vk_waits, g_vk_wait_us/1000.0, 100.0*g_vk_wait_us/1e6/ (getenv("IN2_VK_TOKS") ? atof(getenv("IN2_VK_TOKS"))*0.081 : 1.0));
+    if (getenv("IN2_VK_COUNT")) fprintf(stderr, "VKCOUNT iq16=%ld iq17=%ld iq22=%ld iq19=%ld iq42=%ld subs=%ld waits=%ld\n", g_iq_slot[0],g_iq_slot[1],g_iq_slot[2],g_iq_slot[3],g_iq_slot[4], g_vk_subs, g_vk_waits, 0.0, 0.0), fprintf(stderr, "VKDONE subs=%ld waits=%ld blocked=%.1f ms\n", g_vk_subs, g_vk_waits, g_vk_wait_us/1000.0), fprintf(stderr, "VKX subs=%ld waits=%ld blocked=%.1f ms (%.0f%% of the run)\n", g_vk_subs, g_vk_waits, g_vk_wait_us/1000.0, 100.0*g_vk_wait_us/1e6/ (getenv("IN2_VK_TOKS") ? atof(getenv("IN2_VK_TOKS"))*0.081 : 1.0));
 }
 
 static struct {
@@ -716,6 +717,7 @@ int wubu_vk_iq_group(int64_t id, const void *rows, int ty, int n_rows_total, int
  * top 8 bits of expo, so the shader can index a different activation per entry without a seventh binding. */
 static int iq_begin_impl(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
                          const int *idx, const int *epos, int n_entries, int n_pos, int n_out, const float *x) {
+    { const int _sl = iq_slot(ty); if (_sl >= 0 && _sl < 5) ++g_iq_slot[_sl]; }
     float *y = NULL; (void) y;
     const double tr0 = vk_now();
     if (!wubu_vk_ready()) return 0;
