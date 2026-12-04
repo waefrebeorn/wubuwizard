@@ -150,6 +150,7 @@ double in2_ty_macs[256];
 double in2_ph_bytes[256];
 extern long wubu_vk_rows_ty[64];
 long in2_cpu_rows_ty[64];
+double in2_cpu_sec[64], in2_cpu_elems[64];
 int in2_matvec_quant_nt(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
                         const float *X, int nt, int n_out, int n_in, float *Y);
 double in2_lay_sec, in2_moe_sec;
@@ -1920,8 +1921,9 @@ static void in2_parts_dump(void)
         for (int k = 0; k < 5; ++k) {
             const int y = tys[k];
             const long v = wubu_vk_rows_ty[y], c = in2_cpu_rows_ty[y];
-            if (v || c) fprintf(stderr, "\n    COVERAGE ty=%d rows_gpu=%ld rows_cpu=%ld gpu_share=%.1f%%",
-                                y, v, c, 100.0 * (double) v / (double) (v + c));
+            if (v || c) fprintf(stderr, "\n    COVERAGE ty=%d rows_gpu=%ld rows_cpu=%ld gpu_share=%.1f%% cpu=%.2fs %.2f G elem/s",
+                                y, v, c, 100.0 * (double) v / (double) (v + c),
+                                in2_cpu_sec[y], in2_cpu_elems[y] / (in2_cpu_sec[y] > 0 ? in2_cpu_sec[y] : 1) / 1e9);
         }
         fprintf(stderr, "\n");
     }
@@ -2402,6 +2404,7 @@ static void in2_gemv_rows(int nt, int n_in, int n_out, int64_t rb,
                           const uint8_t *src, const float *X, float *Y, in2_dot_row_fn dot, int ty)
 {
     if (ty >= 0 && ty < 64) in2_cpu_rows_ty[ty] += (long) n_out * (long) (nt > 0 ? nt : 1);
+    struct timespec _g0; clock_gettime(CLOCK_MONOTONIC, &_g0);
     const long macs = (long) n_out * (long) (n_in > 0 ? n_in : 1);
     const int par = !omp_in_parallel() && macs >= in2_gemv_min_macs();
     /* IN2_GEMVW: wall time of the row loop itself, reports every 4000 calls. The q phase has carried an unexplained
@@ -2433,6 +2436,11 @@ static void in2_gemv_rows(int nt, int n_in, int n_out, int64_t rb,
         acc += in2_now() - _gw0; ++n;
         if (n % 4000 == 0) fprintf(stderr, "GEMVW %ld calls %.3f s = %.1f us/call (n_out=%d n_in=%d par=%d)\n",
                                    n, acc, acc * 1e6 / (double) n, n_out, n_in, par);
+    }
+    if (ty >= 0 && ty < 64) {
+        struct timespec _g1; clock_gettime(CLOCK_MONOTONIC, &_g1);
+        in2_cpu_sec[ty] += (_g1.tv_sec - _g0.tv_sec) + 1e-9 * (_g1.tv_nsec - _g0.tv_nsec);
+        in2_cpu_elems[ty] += (double) macs * (double) (nt > 0 ? nt : 1);
     }
 }
 

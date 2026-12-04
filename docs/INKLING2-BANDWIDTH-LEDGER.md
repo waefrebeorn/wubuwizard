@@ -14026,3 +14026,36 @@ needs one measurement, not a redesign: time `in2_gemv_rows` for a Q6_K tensor wi
 ns per call in the probe (~270 ns for 2,304 elements at 8.5 G elem/s).
 
 Everything else in this ledger says the same thing from a different direction: the cost is in how the work is *called*, not in what the kernel does.
+
+## RETRACTED within one turn: the "68 G elem/s, Q6_K CPU is only 0.96 s" reading was a broken instrument
+
+The counters said:
+
+```
+COVERAGE ty=12 rows_cpu=7,349,760 cpu=0.43s 39.29 G elem/s
+COVERAGE ty=14 rows_cpu=28,047,360 cpu=0.96s 68.03 G elem/s
+```
+
+That agreed beautifully with the isolated kernel and appeared to dissolve the 25x anomaly. It is wrong, and the tell was in the arithmetic: 28.05 M
+calls with a `clock_gettime` pair around each is ~2.8 s of syscall time on its own, so a *total* of 0.96 s means the accumulate block ran for only a
+small fraction of the calls. The block sits at a path most calls do not reach, so it measured the wrong thing.
+
+Then `perf record -g` was asked who actually calls the hot kernel:
+
+```
+94.00%  in2_dot_q6k_f32
+          ---in2_dot_q6k_f32
+             in2_gemv_rows._omp_fn.0
+```
+
+One definition of `in2_gemv_rows`, one caller, 94% of samples. So the kernel **is** reached through the gemv for most of the run, which contradicts
+0.96 s outright. **Withdraw the 68 G elem/s and 0.96 s figures.** The 25x gap stands unexplained; what changed is that I now know the instrument,
+not the kernel, was the questionable part.
+
+The lesson is the same shape as the getenv memo and the float32 lane sum: a number that agrees with what I expected is the one to distrust. The
+probe matched the prediction so well that I nearly wrote it into the ledger as the answer; the check that caught it was an order-of-magnitude sanity
+test on the measurement's own cost (two clock_gettime calls x 28 M), not any doubt about the kernel.
+
+Next step is therefore to fix the instrument, not the engine: time the gemv with `perf stat` around a single instrumented call, or count calls in a
+static counter incremented at the exact same point the timer starts, and require `calls x 2304` to equal the element total the run reports. Until
+calls and elements agree, no per-element rate from inside this function can be trusted.
