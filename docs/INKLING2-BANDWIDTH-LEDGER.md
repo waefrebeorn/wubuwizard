@@ -14544,3 +14544,32 @@ that without the reference's own logit for this prompt -- so:
   least as close to the oracle.
 
 That is the honest ordering: the speed is measured, the correctness claim is not, so the flag does not ship on.
+
+### RETRACTION: the "4% faster float dot" was noise. The durable result is 128-token id equality
+
+A single interleaved pair suggested float accumulation in the QK dot was ~4% faster (25.648 / 26.527 s against 26.607 / 27.282 s), and one
+later pair contradicted it (float 26.983 s against double 26.638 s). Three interleaved pairs settled it:
+
+```
+float   27.533  27.732  27.394   mean 27.553
+double  27.929  27.575  27.332   mean 27.612     (0.2% apart -- noise, and this box's own spread is ~1.5 s)
+```
+
+**The 4% claim is withdrawn.** There is no measurable speed difference between double and float accumulation in this dot at a 330-token
+prefix. The earlier "8,021 vs 8,041 ms" note in the source was right for the same reason: this arithmetic is not where the time goes on a
+16-core box, because the dot is memory-shaped once K is shared across threads.
+
+What *does* hold, and is the useful part:
+
+```
+same 330-token prompt, 128 decoded tokens (458 total):
+  double  ids ...  first_diff None   ndiff 0
+  float   ids ...  first_diff None   ndiff 0
+```
+
+The two accumulations produce **identical token streams for 128 tokens**, with the first logit 0.136 (0.47%) apart. So the choice is free
+behaviourally -- and with no speed gain there is no reason to move the default off the more exact accumulation. `IN2_ATTN_FLOAT` remains
+opt-in, and the default is verified back at logit 28.8056.
+
+The honest lesson: one A/B pair is not a measurement on this machine. Difference must be shown across interleaved repetitions, or the
+box's ~1.5 s of run-to-run spread will read as a speedup.

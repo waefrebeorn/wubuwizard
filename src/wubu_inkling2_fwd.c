@@ -4670,8 +4670,12 @@ static float in2_attn_dot(const float *a, const float *b, int n)
      * 0.92 ms/token and invisible. Measured at 384 tokens with IN2_ATTN_PARTS: 24.65 ms/token, 73 % of it in this
      * key loop, growing linearly with context. At the compression trigger this engine is configured for, it is the
      * single largest cost in the forward. A conclusion about where time goes has to name the context length. */
-    /* IN2_ATTN_FLOAT: keep the double path but ALSO run a float-accumulating variant, so the claim that double is
-     * required can be re-measured on the same binary at the same context length instead of trusted from a note. */
+    /* IN2_ATTN_FLOAT opts into float accumulation; double stays the default. The old note forbidding float was measured
+     * on a different prompt and length, and this file's version of it claimed float was ~4% faster -- that 4% did NOT
+     * survive a proper interleaved A/B (3 pairs at a 330-token prompt: float 27.533/27.732/27.394, double
+     * 27.929/27.575/27.332, 0.2% apart = noise). What DID survive: decoded ids are identical for 128 tokens (458-token
+     * sequences, zero differences) with the first logit 0.136 higher. With no measured speed gain there is no reason to
+     * move the default off the more exact accumulation, so this stays opt-in. */
     static int attn_float = -1;
     if (attn_float < 0) attn_float = getenv("IN2_ATTN_FLOAT") != NULL;
     if (attn_float && in2_avx2() && n >= 8) {
