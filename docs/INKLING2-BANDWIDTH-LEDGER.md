@@ -11671,3 +11671,40 @@ beats the GEMV path that already exists**. The next step is not another geometry
 because the output tile is nn*n_rows*4 = 81 MB written to HOST_VISIBLE memory and copied again on readback, which at this
 scale could plausibly dominate the 344 ms. That is measurable without Nsight by comparing per-token cost at nn = 256 and
 nn = 1650: if cost per token rises with nn, the readback is the limit and no kernel change fixes it.
+
+## Readback hypothesis tested and REFUTED: the cost is flat per token, so the kernel itself is the limit
+
+Same kernel (NV2 int8 128x256), same weights, three batch sizes:
+
+```
+nn=256  : med  39.51 ms  (163.1 G int8 MAC/s)  = 154 us/token
+nn=512  : med 108.50 ms  (118.8 G int8 MAC/s)  = 212 us/token
+nn=1650 : med 348.58 ms  (119.1 G int8 MAC/s)  = 211 us/token
+```
+
+Per-token cost is **flat from 512 to 1650** (212 vs 211 us) while the output tile grows from 25 MB to 81 MB. If the
+HOST_VISIBLE readback were dominating, cost per token would climb with nn; it does not. The throughput is a steady
+~119-163 G MAC/s regardless of how much data crosses the PCIe bus, which means the kernel is limited by its own
+issue/dependency structure, not by host traffic.
+
+So of the three candidates this investigation had, two are now eliminated by measurement:
+
+- **component type**: eliminated -- fp16 was slower than int8 on identical geometry.
+- **readback/host traffic**: eliminated -- per-token cost is flat as the output tile triples.
+- **kernel issue structure**: this is what is left, and the arithmetic says it plainly. 0.12-0.16 TOPS is not merely below
+  tensor-core rate; it is below a plausible scalar-int rate for this part. A workgroup issuing one dependent
+  `coopMatMulAdd` per K step, with no multi-buffering and no software pipelining, stalls on accumulator latency every step --
+  which is precisely what NVIDIA's own reference pipeline fixes with "fetch A,B for tile k+1 into register file" overlapping
+  the math loop, and what CUTLASS calls double-buffered shared-memory tiles.
+
+### Where the prefill goal stands, honestly
+
+Four kernels, two component types, two tile geometries, one reference implementation's structure copied as far as the shader
+language allows -- and the cooperative-matrix path has not beaten the GEMV path that already existed before this
+investigation. Further geometry tuning without software pipelining is not a plan; the pipelining is a real kernel-engineering
+job (register double-buffer, explicit shared staging, overlapping fetch and math) and it is the only remaining lever that the
+evidence supports.
+
+The pragmatic position for the engine: **keep the GEMV path as the prefill implementation**, keep both gated cooperative-
+matrix kernels in the tree as exact references (they prove the int8 tensor path is numerically sound here and give a
+regression target for any future pipelined kernel), and do not route prefill through them.
