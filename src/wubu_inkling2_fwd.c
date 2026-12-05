@@ -141,6 +141,11 @@ double in2_ms_setup, in2_ms_free, in2_ms_route;
 
 /* decode (per-token) expert split */
 double in2_tk_gu, in2_tk_act, in2_tk_dn, in2_tk_acc;
+/* Wall span of the down calls: first start and last end across the whole run. Thread-time alone cannot tell "slow" from
+ * "serialised behind a lock", which is how the down was read as 92 % of the runtime when it may be one thread working while
+ * twenty-three wait. thread_time / span IS the concurrency, and that is the number every decision here has needed. */
+double in2_dn_span0 = 1e300, in2_dn_span1 = -1e300;
+int in2_dn_now, in2_dn_max;   /* live and peak over the whole run, sampled around each down call */
 long in2_cardn_card, in2_cardn_got, in2_cardn_zero, in2_cardn_calls;
 double in2_dn_stage_s; long in2_dn_n;
 double in2_w_card, in2_w_tokbody;   /* wall clock: the card visit itself, and the whole per-token body */
@@ -1009,14 +1014,24 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                                 free(ref);
                             }
                         }
-                    } else if (in2_matvec_quant(ctx, &L->down, (int64_t) e * d * DFF, ak, d, DFF, ok) != WUBU_INKLING2_OK) {
+                    } else if (({ int _r = 1;
+                                   #pragma omp atomic
+                                   ++in2_dn_now;
+                                   if (in2_dn_now > in2_dn_max) in2_dn_max = in2_dn_now;
+                                   if (in2_matvec_quant(ctx, &L->down, (int64_t) e * d * DFF, ak, d, DFF, ok) != WUBU_INKLING2_OK) _r = 0;
+                                   #pragma omp atomic
+                                   --in2_dn_now;
+                                   _r ? 1 : 0; }) == 0) {
                         *bad = 1; return;
                     }
                     (void) on_card;
                 }
                 { const double _d3 = in2_now() - _kt;
                   #pragma omp atomic
-                  in2_tk_dn += _d3; }
+                  in2_tk_dn += _d3;
+                  { const double _e3 = in2_now();
+                    #pragma omp critical(in2_dn_span)
+                    { if (_kt < in2_dn_span0) in2_dn_span0 = _kt; if (_e3 > in2_dn_span1) in2_dn_span1 = _e3; } } }
 }
 
 static int in2_np_bench_ty(void) { const char *e = getenv("IN2_NP_BENCH_TY"); return e ? atoi(e) : 16; }
@@ -2142,6 +2157,11 @@ static void in2_parts_dump(void)
                 100.0 * (tk > ms ? in2_tk_act : in2_ms_act) / den,
                 100.0 * (tk > ms ? in2_tk_dn : in2_ms_dn) / den,
                 100.0 * (tk > ms ? in2_tk_acc : in2_ms_acc) / den, den);
+    { const double sp = in2_dn_span1 - in2_dn_span0;
+      if (sp > 1e-9)
+          fprintf(stderr, "PARTS wall  : down thread=%.3f s over a %.3f s span -> %.2f threads inside it; span is %.1f%% of the %.3f s region\n",
+                  in2_tk_dn, sp, in2_tk_dn / sp, in2_tk_region > 0 ? 100.0 * sp / in2_tk_region : 0.0, in2_tk_region);
+      fprintf(stderr, "PARTS conc  : peak threads inside one down call = %d (1 means the expert loop never ran them together)\n", in2_dn_max); }
     { double _tb = 0.0;
       for (int q = 0; q < 256; ++q) _tb += in2_ph_bytes[q];
       if (_tb > 0.0) fprintf(stderr, "\n    EXPW: %.1f G weight-elements touched by the grouped lane\n", _tb / 1e9); }

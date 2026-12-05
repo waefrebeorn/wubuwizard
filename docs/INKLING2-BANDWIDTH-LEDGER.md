@@ -18735,3 +18735,27 @@ Two findings, both negative:
 Reverted to the CPU path (logit 24.2218 restored, 6.737 s); the helper is gone rather than parked behind an env, because a path that
 both loses and changes the answer is not a switch worth keeping. The lesson is the one this project keeps re-teaching in new clothes:
 a kernel's warm microbenchmark does not predict its behaviour under this lane's single-lock, single-fence call model.
+### The down is 12 % of the wall, not 92 %. Instrument added; the 4.5 s is outside every timed region.
+
+I added a wall instrument rather than arguing from thread-time again:
+
+    PARTS wall  : down thread=5.114 s over a 5.003 s span -> 1.02 threads inside it; span is 94.5% of the 5.295 s region
+    PARTS conc  : peak threads inside one down call = 8
+
+The two lines together are the correction. Peak concurrency **8** means the expert loop DOES run its eight experts together, so the
+"span" I printed (first down call to last, across the whole run) is the run, not the down's occupancy -- and `thread_time / span`
+therefore reads 1.02 whether the work is parallel or not. The honest figure is `5.114 s of thread-time / 8 threads = 0.64 s of wall`,
+i.e. **12 % of the 5.295 s decode region**, not 92 %.
+
+That is the fourth time in this stretch that a counter has been read as wall when it was thread-time (0.13 GFLOPS, 51 MB/s, 92 %,
+and now this). The instrument is kept so the next reading cannot repeat it: `PARTS conc` prints the peak concurrency next to the
+thread-time, and a number without a concurrency beside it is no longer trusted here.
+
+**Which leaves 4.5 s of the 5.295 s outside every timed region** -- gu, act, dn and acc together account for 0.69 s of wall. The
+attention block is the prime suspect and the code says why: `src/wubu_inkling2_fwd.c:8905-8912` materialises `wgate` and `wo` with
+`in2_tensor_to_f32` and then runs a scalar `in2_matvec`, per layer, per token, and frees them. `wo` is 2304 x 2304 (~21 MB of f32).
+
+I checked the one place the tree already knew this was expensive and it does not apply: `DQTRACE` prints nothing, because the >1 MB
+copy line only exists on the dq CACHE-HIT branch, and these tensors take the fresh-dequantise branch at `:9029` where nothing is
+printed. So the suspicion is untested -- what is certain is only that the time is not in the MoE. Measuring the attention block is the
+next step, not rewriting it.
