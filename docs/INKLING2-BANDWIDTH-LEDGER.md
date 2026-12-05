@@ -15946,3 +15946,38 @@ where `ty == 40` and `ty == 42` have to be added -- not at the per-row call site
 
 This is the same lesson the whole arc keeps producing: the unit that gets offloaded has to be the unit the engine actually
 calls, and the engine's unit here is a row, not a matrix.
+### Grouped NVFP4 kernel: one launch per layer for every (position, expert) pair. Correct to 6.6e-06, 7.5x CPU.
+
+`shaders/nvfp4_group.comp` implements the SAME contract as `iq2_group.comp`: binding 0 payload, 1 weight scales, 2 q8_0
+activation (4 int8 per word), 3 activation scale per 32-group, 4 output, 5 expo = (position << 24) | (expert row base),
+push constants {n_out, nblk, n_exps}. That is the shape `wubu_vk_iq_group()` already drives, so `ty == 40` can join the
+one-launch-per-layer pack instead of needing 17.6 M per-row dispatches.
+
+Payload is bound as `uint` and read 9 words per 64-element block: a 36-byte block is not 16-byte aligned, and padding to
+48 bytes to get `uvec4` loads costs 33 % more bandwidth than the unaligned reads it would save. The UE4M3 scales are
+pre-converted to f32 (x0.5, exactly `ue4m3_to_f32`) once per tensor on upload, so the shader carries no E4M3 decode and the
+subnormal branch that broke `mul_mat_nvfp4.comp` cannot bite here.
+
+    [1 1 64 1]        PARITY maxrel=8.6e-08      gpu=709.24   cpu=709.24
+    [4 64 2304 2]     PARITY maxrel=6.6e-06      gpu=13787.3  cpu=13787.3     CPU/GPU = 4.99x
+    [8 64 2304 4]     PARITY maxrel=1.6e-05      gpu=13787.3  cpu=13787.3     CPU/GPU = 7.49x
+
+maxrel 1e-5 on values of order 1e4 is f32 accumulation order, not approximation: the same weights, the same activations.
+
+### Four bugs before it was right, three of them in the harness
+
+1. `gidx = gb + gg` dropped the block term. Correct is `gb + b*2 + gg`. Every block of a row then read the FIRST block's
+   activation scales -- finite, plausible, wrong.
+2. `act8()` shifted the low byte out and back, ignoring `(e & 3)`: the kernel used one quarter of the right activations.
+3. The unit-activation mode forced `as_[]` to 1.0 but left the CPU reference fed activations scaled by the real amax, so the
+   card and the CPU disagreed by ~86x and it looked like a kernel defect. The scale has to be forced before `xr` is built.
+4. The parity printout reported the LAST expert's CPU value for the worst row, so several "mismatches" were the instrument.
+
+The isolated test that ended the argument: feed one block and all-ones activations to `dot_row_nvfp4_fast` and to a hand
+dequantisation -- kernel 2507.9375, hand 2507.9375, LUT `0 1 2 3 4 6 8 12 0 -1 -2 -3 -4 -6 -8 -12`. The CPU kernel was
+never wrong; my bench was.
+
+### Still not wired
+
+Adding `ty == 40` to `wubu_vk_iq_group()` needs the lane-side cache for the two nvfp4 buffers (payload + converted scales)
+and the dispatch selection. The kernel and its contract are proven; the plumbing is the next step.

@@ -1,0 +1,94 @@
+#version 450
+/* nvfp4_group.comp -- NVFP4 expert rows through the GROUPED lane: one launch covers every (position, expert) pair.
+ *
+ * Same contract as iq2_group.comp: binding 0 payload, 1 weight scales, 2 q8_0 activation (4 int8 per word), 3 activation
+ * scale per 32-group, 4 output, 5 expo where expo[e] = (position << 24) | (expert_row_base). The payload is bound as uint
+ * and read 9 words per 64-element block rather than as uvec4: a 36-byte block is not 16-byte aligned, so uvec4 would need
+ * padding that costs 33% more bandwidth than the unaligned reads it saves.
+ *
+ * The UE4M3 scales are pre-converted to f32 (x0.5, exactly ue4m3_to_f32) on upload, once per tensor, so the shader holds
+ * no E4M3 decode at all -- the subnormal branch that broke parity in mul_mat_nvfp4.comp cannot bite here.
+ */
+#ifndef SPLIT
+#define SPLIT 4
+#endif
+#define ROWS_PER_WG 8
+#define WG (SPLIT * ROWS_PER_WG)
+layout(local_size_x = WG, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer W    { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer Wd   { vec4 wd[]; };
+layout(set = 0, binding = 2) readonly buffer A    { int  a[]; };
+layout(set = 0, binding = 3) readonly buffer As   { float as_[]; };
+layout(set = 0, binding = 4) writeonly buffer Y   { float y[]; };
+layout(set = 0, binding = 5) readonly buffer Expo { uint expo[]; };
+layout(push_constant) uniform PC { uint n_out; uint nblk; uint n_exps; } pc2;
+
+shared float gpart[WG];
+
+const float kv[16] = float[16](0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0,
+                               0.0, -1.0, -2.0, -3.0, -4.0, -6.0, -8.0, -12.0);
+
+int act8(uint gidx, uint e)
+{
+    /* Byte (e & 3) of the word, sign extended. Shifting the low byte in and back out ignores the other three, which still
+     * produces finite answers -- it is the quarter-sample-of-the-right-activation bug, not a crash. */
+    const uint word = uint(a[gidx * 8u + (e >> 2u)]);
+    return int(word << (24u - 8u * (e & 3u))) >> 24;
+}
+
+/* b is the block's index WITHIN the row: the activation group is gb + b*2 + gg, and dropping that term makes every
+ * block of a row read the first block's activation scales -- rows still come out finite, just wrong. */
+float one_block(uint blk, uint b, uint gb)
+{
+    const uint base = blk * 9u;
+    const vec4 d = wd[blk];
+    float tot = 0.0;
+    for (uint gg = 0u; gg < 2u; ++gg) {        /* two 32-element groups per 64-element block */
+        const uint gidx = gb + b * 2u + gg;
+        float acc = 0.0;
+        for (uint s2 = 0u; s2 < 2u; ++s2) {    /* each group spans two 16-element sub-blocks */
+            const uint s = gg * 2u + s2;
+            const uint e0 = s2 * 16u;
+            float part = 0.0;
+            for (uint j = 0u; j < 8u; ++j) {
+                const uint byteoff = 4u + s * 8u + j;
+                const uint u = w[base + (byteoff >> 2u)];
+                const uint byte = (u >> ((byteoff & 3u) * 8u)) & 0xFFu;
+                part += kv[byte & 0xFu] * float(act8(gidx, e0 + j))
+                      + kv[byte >> 4u]   * float(act8(gidx, e0 + 8u + j));
+            }
+            acc += part * d[s];
+        }
+        tot += acc * as_[gidx];
+    }
+    return tot;
+}
+
+void main()
+{
+    const uint tid = gl_LocalInvocationID.x;
+    const uint per = (pc2.n_out + uint(ROWS_PER_WG) - 1u) / uint(ROWS_PER_WG);
+    const uint ex = gl_WorkGroupID.x / per;
+    const uint row = (gl_WorkGroupID.x % per) * uint(ROWS_PER_WG) + tid / uint(SPLIT);
+    if (row >= pc2.n_out) return;
+    const uint lane = tid % uint(SPLIT);
+    const uint nblk = pc2.nblk;
+    const uint ordinal = ex * pc2.n_out + row;
+    const uint sbase = ((expo[ex] & 0xFFFFFFu) + row) * nblk;
+    const uint gb = (expo[ex] >> 24u) * (nblk * 2u);     /* 32-element groups per position */
+    const uint q = nblk / uint(SPLIT);
+    const uint b0 = lane * q;
+    const uint b1 = (lane == uint(SPLIT) - 1u) ? nblk : (lane + 1u) * q;
+    float acc0 = 0.0, acc1 = 0.0;
+    uint b = b0;
+    for (; b + 2u <= b1; b += 2u) { acc0 += one_block(sbase + b, b, gb); acc1 += one_block(sbase + b + 1u, b + 1u, gb); }
+    for (; b < b1; ++b) acc0 += one_block(sbase + b, b, gb);
+    gpart[tid] = acc0 + acc1;
+    barrier();
+    if (lane == 0u) {
+        float t = 0.0;
+        for (uint i = 0u; i < uint(SPLIT); ++i) t += gpart[tid + i];
+        y[ordinal] = t;
+    }
+}
