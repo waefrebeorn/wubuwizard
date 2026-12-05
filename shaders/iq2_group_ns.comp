@@ -230,7 +230,12 @@ void main() {
      * reduce to the original bit for bit -- an offset multiplied by zero, not a branch. */
     const uint sbase = ((expo[ex] & 0xFFFFFFu) + row) * nblk;
     const uint gb = (expo[ex] >> 24u) * (nblk * 8u);   /* position 0 of this visit; position qp is gb + qp*astride */
-    const uint astride = nblk * 8u;
+    /* pc2.nblk is BLOCKS PER ROW (n_in/256), not activation groups. One 256-block spans 8 groups of 32, and a group is 8
+     * int8 words, so a position occupies ngroups*8 = nblk*64 words and nblk*8 scale floats. Writing nblk*8 here (the first
+     * version) was 8x too small and read every position from the wrong offset -- the layer diff showed rel 1.2e+01 at layer 0
+     * with no NaNs, which is the signature of a stride error rather than of a broken dot product. n_in % 256 == 0 is guarded
+     * at the host, so ngroups == nblk*8 exactly. */
+    const uint astride = nblk * 64u;
     const uint qn = nblk / uint(SPLIT);
     const uint b0 = lane * qn;
     const uint b1 = (lane == uint(SPLIT) - 1u) ? nblk : (lane + 1u) * qn;

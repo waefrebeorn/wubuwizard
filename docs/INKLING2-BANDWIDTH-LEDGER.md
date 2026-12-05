@@ -17375,3 +17375,31 @@ performance claim until something explains the flat marginal that survived doubl
 
 Next: (1) layer-diff at n=8 to isolate the NaN, (2) instrument the union visit to split staging / dispatch / collect / CPU-quant
 time, since that split -- not reuse -- is now the only thing that can explain 81 ms/token.
+### _ns: control is clean, the kernel is engaged, the output is wrong at layer 0 -- and my stride fix changed nothing
+
+Evidence gathered this step, in the order it was gathered:
+
+1. **Control:** `_np` vs `_np`, both runs dumped at layer 0 -> `maxabs=0.000e+00 identical=True`. The union path is deterministic,
+   so any np-vs-ns difference is the kernel's, not noise.
+2. **Engagement:** `IN2_NS=1` prints `NS ok` 48 times (24 layers x gate_up + down). The entry point runs; it is not silently falling
+   back.
+3. **Divergence:** layer dumps, np vs ns, n=8 -- `l0 maxabs=1.052e+02 rel=1.246e+01`, `l1 1.478e+02 / 3.815e+00`,
+   `l2 1.961e+02 / 3.407e+00`, zero NaNs in the dumps. Large, immediate, and not a late cascade.
+4. **A real bug found and fixed:** the host stages `ngroups*8 = 576` words per position, but `pc2.nblk` is blocks-per-row (9), so
+   my `astride = nblk*8` was 72 -- **8x too small**, and `sstride = astride/8` inherited it. Corrected to `nblk*64`.
+5. **And the correction changed nothing:** the same three lines, to four significant figures, after a forced `rm -f *.spv` rebuild
+   (22180 bytes, new mtime) and with `grp_acc`-vs-`grp_n` now provably equivalent (`ab + q*st` words, `as_[q*ss + gidx]` scales,
+   `db` applied after -- all matching).
+
+**So the honest statement is: I do not know why the output is wrong, and I have eliminated the two explanations I could test.**
+Either the rebuilt SPIR-V is not the module being dispatched (`pipe_ns` may hold a stale `VkPipeline` from an earlier frame in the
+same process, or the loader path resolves elsewhere), or the defect is shared by both versions of the file and therefore predates
+the stride edit -- which the identical numbers across two different builds would also explain.
+
+**The next diagnostic is specific and cheap:** print the kernel's raw output for one (expert, row, position) alongside `_np`'s value
+for the same triple, inside the same process. That distinguishes "wrong values from a stale pipeline" (both sides would show the
+old arithmetic) from "wrong values from the arithmetic" (they differ, and the numbers name the offset). Reading more shader code
+will not settle it; one targeted number will.
+
+**Registry state unchanged and stated plainly:** `iq2_group_ns` is wired, runs on every layer under `IN2_NS`, computes an answer
+that is WRONG at every layer tested, and is opt-in only. It does not replace `_np` and must not be enabled by default.
