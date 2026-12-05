@@ -19771,3 +19771,31 @@ scalar-ish access. The coalescing arithmetic that points at the cause: one warp 
 32 loads land in 8 distinct expert slabs, each split 4 ways -- scattered by construction. llama.cpp's shape is one row per
 workgroup with consecutive lanes reading consecutive blocks. That is the structural shader the earlier entry called for, and this
 entry is the number that says it is the only thing left worth doing.
+### Why the kernel is stuck at 1.31x, in the code: nblk is 9, so a row cannot fill a warp
+
+`iq1s_group.comp` assigns work at BLOCK granularity -- `one_block_g(wb, b, gb)` computes a whole 256-value block, and everything
+inside it (the `wd[wb]` scale, the `qhv` high bits, the eight `grp` calls) belongs to that block. With n_in=2304 and a 256-value
+block, `pc2.nblk = 9`. Nine units of work per row.
+
+That number is the whole problem. The shader is compiled `SPLIT 4 x ROWS_PER_WG 8` = 32 threads, and each of the 8 rows gets 4
+lanes. A warp therefore touches 8 different expert slabs at once -- scattered by construction, which is the coalescing defect. But
+the obvious repair, "one row per warp, lanes stride the blocks", cannot work either: a row has only 9 blocks, so 23 of 32 lanes
+would idle. Splitting inside a block is not available without changing the arithmetic (the 8 `grp` calls share one `wd` scale and
+one `qhv` pair, and g8's grid lookups span the whole block).
+
+So the grid has to come from ROWS, and the warp has to hold several rows with FEW lanes each -- i.e. the opposite corner of the
+search space from the current 4x8. The sweep that produced 409.1 us covered SPLIT {1,2,4} x ROWS {8,16,32,64} (best S4/R8,
+every other worse), which means it explored *fewer* rows per warp and *fewer* lanes per row, never more rows with fewer lanes.
+The untested corner, and the arithmetic that recommends it: 9 blocks per row, so SPLIT 9 (or 16 with the tail) and ROWS_PER_WG 3
+gives 27 of 32 lanes busy, three rows per warp, and each row's 9 loads contiguous within its own slab -- which is exactly the
+shape llama.cpp describes in PR #10829 ("vec4 dequantization... K=8 per iteration... 16b loads") rather than a scheduling trick.
+
+Concretely the edit is two defines and one loop:
+- `#define SPLIT 9`, `#define ROWS_PER_WG 3` (local_size 27, allowed: GLSL does not require a power of two),
+- and the lane's `rows_wg` column for the iq slot set to 3, which is already data (`IQ_ROWS_WG`), so the grid follows automatically
+  (`per = ceil(n_out/3)`, `groups = n_entries * per`),
+- the block loop becomes `for (b = lane; b < nblk; b += SPLIT)` instead of the even `q = nblk/SPLIT` split, so a non-divisible
+  nblk (9 over 4 today) stops giving lane 3 only 2 blocks while lane 0 gets 3.
+
+Not yet run: this turn recorded the arithmetic and the design; the measurement is the next step and needs the spv regenerated.
+The number to beat is 409.1 us for 8x2304x1152, i.e. 10.14 GB/s, and the CPU it must beat streams 7.71 GB/s.
