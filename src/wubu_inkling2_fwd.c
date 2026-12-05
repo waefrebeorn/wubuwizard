@@ -6919,6 +6919,15 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
             }
         }
     }
+    /* IN2_MOE_BATCH_VK: layer-major MoE. One gate_up group call per token but ONE down launch for the whole batch,
+     * because the down weights are per LAYER, not per token: at 648 B/row x 2304 rows x 8 experts a per-token launch
+     * re-uploads 11.9 MB per token-layer, and 191 MB when the lane falls back to uploading the whole 256-expert tensor.
+     * The routing for every token is already hoisted into up_idx/up_w/up_got before this loop, so no lane needs to change. */
+    int mv_ok = 0, mv_ready = 0, mv_ne = 0;
+    int *mv_idx = NULL, *mv_pos = NULL;
+    float *mv_act = NULL, *mv_eo = NULL, *mv_gy = NULL;
+    const int mv_tyd = L->down.info ? (int) L->down.info->ggml_type : -1;
+    const int mv_tygu = L->gate_up.info ? (int) L->gate_up.info->ggml_type : -1;
     for (int t = 0; t < n_tok && rc == WUBU_INKLING2_OK; ++t) {
         int idx[256]; float w[256];
         const double _rt = in2_now();
@@ -6959,6 +6968,53 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
         }
         for (int i = 0; i < d; ++i) out[(size_t)t * d + i] = 0.0f;
         in2_tk_zero += in2_now() - _zt;
+        if (t == 0 && getenv("IN2_MOE_BATCH_VK") && up_hoisted && n_tok >= 2 && mv_tyd == 40 && wubu_vk_iq_group_union) {
+            const int TK = TOPK;
+            mv_idx = (int *) malloc(sizeof(int) * (size_t) n_tok * TK);
+            mv_pos = (int *) malloc(sizeof(int) * (size_t) n_tok * TK);
+            mv_act = (float *) malloc(sizeof(float) * (size_t) n_tok * TK * DFF);
+            mv_eo  = (float *) malloc(sizeof(float) * (size_t) n_tok * TK * d);
+            mv_gy  = (float *) malloc(sizeof(float) * (size_t) n_tok * TK * 2 * DFF);
+            mv_ok = (mv_idx && mv_pos && mv_act && mv_eo && mv_gy);
+            for (int tt = 0; tt < n_tok && mv_ok; ++tt) {
+                const int gt = up_got[tt];
+                if (gt != TK) { mv_ok = 0; break; }            /* uneven routing: leave it to the per-token lanes */
+                const int *it = up_idx + (size_t) tt * 256;
+                float *gyt = mv_gy + (size_t) tt * TK * 2 * DFF;
+                if (in2_moe_gpu_group_u(ctx, &L->gate_up, it, gt, x + (size_t) tt * d, gyt, d, 2 * DFF,
+                                        mv_tygu, NULL, gt, 1) <= 0) { mv_ok = 0; break; }
+                for (int k = 0; k < gt; ++k) {
+                    const float gsc = gs ? gs[it[k]] : 1.0f;
+                    in2_expert_act_s(gyt + (size_t) k * 2 * DFF, gyt + (size_t) k * 2 * DFF + DFF, DFF,
+                                     mv_act + ((size_t) tt * TK + k) * DFF, gsc);
+                    mv_idx[(size_t) tt * TK + k] = it[k];
+                    mv_pos[(size_t) tt * TK + k] = (int) ((size_t) tt * TK + k);
+                }
+            }
+            if (mv_ok) {
+                mv_ne = n_tok * TK;
+                const int dn_rows = (int) (L->down.info->dims[1] * L->down.info->dims[2]);
+                const int rb = (int) gguf_raw_size(40, DFF);
+                const int rc2 = wubu_vk_iq_group_union((int64_t) L->down.file_offset,
+                        wubu_inkling2_map_ptr_n(ctx, &L->down, (size_t) dn_rows * (size_t) rb), 40,
+                        dn_rows, DFF, mv_idx, mv_pos, mv_ne, mv_ne, d, mv_act, mv_eo);
+                if (rc2 == 0) mv_ready = 1; else mv_ok = 0;
+                if (getenv("IN2_MOE_BATCH_DBG"))
+                    fprintf(stderr, "MVB il=%d ne=%d rc=%d ready=%d\n", il, mv_ne, rc2, mv_ready);
+            }
+        }
+        if (mv_ready) {
+            const int gt = up_got[t];
+            const float *wt = up_w + (size_t) t * 256;
+            for (int k = 0; k < gt; ++k) {
+                const int e = up_idx[(size_t) t * 256 + k];
+                const float dsc = ds ? ds[e] : 1.0f;
+                const float *ok = mv_eo + ((size_t) t * TOPK + k) * d;
+                for (int i = 0; i < d; ++i) out[(size_t) t * d + i] += wt[k] * ok[i] * dsc;
+            }
+            if (t == n_tok - 1) { free(mv_idx); free(mv_pos); free(mv_act); free(mv_eo); free(mv_gy); }
+            continue;
+        }
         /* Experts are independent, so the k loop is the natural parallel axis: with n_tok == 1 it is the only one
          * that gives a thread a whole contiguous expert block to stream, which is what this phase is bound by.
          * Each k writes its own g/act/eo slice, so nothing races, and the weighted sum stays a SERIAL loop in k

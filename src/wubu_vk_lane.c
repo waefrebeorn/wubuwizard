@@ -29,7 +29,7 @@
  * 4 MB host-cached in, 4 MB device-local. The output buffer (VK_LANE_MAX_ROWS*4*VK_MULTI_MAX = 10.5 MB) already covers
  * 113 positions x 8 experts x 2304 outputs, so only the input pair needs the multiplier. */
 #define VK_LANE_POS_SHARE 8
-#define VK_LANE_MAX_POS   16             /* positions (tokens) one union launch may serve */
+#define VK_LANE_MAX_POS   512            /* positions (tokens) one union launch may serve */
 #define VK_LANE_MAX_ENTRIES (VK_LANE_MAX_EXPS * VK_LANE_MAX_POS)   /* expert entries in a union launch */
 /* Payload words and source bytes per 256-weight block, indexed by the format's slot. The card reads the block as it
  * sits in the file: no dequantise, no re-quantise, so the bytes moved are the bytes the file has. */

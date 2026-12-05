@@ -16199,3 +16199,26 @@ now default to 4 and the grid is derived from the same constant.
 
 The tiling lever alone moved the prize from 1.4x to ~1.8x, and it cost one shader edit -- cheaper than the restructure it
 feeds. Both are needed: the restructure supplies the traffic, the tiling supplies the rate.
+### Layer-major MoE probe: the CPU down projection is gone and wall fell 1.20x -- and it is WRONG
+
+`IN2_MOE_BATCH_VK=1` on a 64-token prefill:
+
+    CENSUS nvfp4 calls=0        <- the down projection left the CPU entirely (was 17.6 M)
+    MVB il=5 ne=512 rc=0 ready=1   (and il=8,9,11,17 ...)
+    wall 7.784 s vs 9.329 s = 1.20x
+    logit 22.6991 vs 23.2879   <- WRONG, token id still 68014
+
+So the shape of the win is real -- one union launch of 512 entries per layer, accepted by the card, CPU dots at zero -- and
+the arithmetic is not. Parity caught it, which is why the logit is printed next to the wall on every run.
+
+**The defect is mine and it is a control-flow bug, not a kernel bug:** the batch path ends its token body with `continue`,
+intending to skip the per-token MoE work. But the MoE block is not the whole token body -- `continue` skips everything after
+it as well, so each token loses the rest of the layer's work. A 2.5 % logit shift is exactly what that looks like.
+
+**Fix:** the batch combine must sit where the other MoE lanes end, not at the top of the body. Either hoist the combine to a
+label placed after the last MoE variant (the body has several: the card lane, the CPU lane, and the `IN2_MOE_SERIAL`
+arrangement at fwd.c:7282, all of which add into `out`), or gate each variant's entry condition on `!mv_ready`. The first is
+less error-prone: one insertion point, no conditions to forget.
+
+Kept, flag OFF by default: it is a probe until the logit matches. What it does establish is that `nvfp4 calls` going to zero
+is achievable with a single union launch per layer, and that the wall saving is in the range the projection predicted.
