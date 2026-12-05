@@ -903,8 +903,15 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                     if (g_mv_on) {   /* the layer-major launch already produced this (t,k) slice */
                         memcpy(ok, g_mv_eo + ((size_t) t * (size_t) got + k) * (size_t) d, sizeof(float) * (size_t) d);
                         on_card = 1;
-                    } else if (getenv("IN2_DN_LANE") && dty == 40 &&
-                               in2_moe_gpu_group(ctx, &L->down, &e, 1, ak, ok, DFF, d, dty) > 0) {
+                    } else if (getenv("IN2_DN_LANE") && dty == 40 && ({
+                                   /* The lane owns ONE command buffer and ONE fence, so it cannot be entered from two
+                                    * OpenMP workers at once: ASAN showed the driver double-freeing its own 176-byte
+                                    * allocation from two threads inside iq_begin_impl. Serialise the entry; the cost is
+                                    * per-expert and measurable, the alternative is undefined behaviour. */
+                                   int _r = 0;
+                                   #pragma omp critical(in2_dn_lane_gate)
+                                   { _r = in2_moe_gpu_group(ctx, &L->down, &e, 1, ak, ok, DFF, d, dty) > 0; }
+                                   _r; })) {
                         on_card = 1;
                         if (getenv("IN2_DN_PARITY")) {
                             static int once;
@@ -1030,6 +1037,8 @@ static int in2_moe_gpu_group_u(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *i
         n_out > 0 && d > 0 && t && t->info) {
         const unsigned char *vbase = wubu_inkling2_map_ptr(ctx, t);
         const int64_t vrows = (t->info->n_dims >= 3) ? (t->info->dims[1] * t->info->dims[2]) : t->info->dims[1];
+        if (getenv("IN2_DN_LANE") && ty == 40)
+            fprintf(stderr, "DNMAP vbase=%s vrows=%lld d=%d n_out=%d\n", vbase ? "ok" : "NULL", (long long) vrows, d, n_out);
         /* Split the visit when asked: the card takes the leading half and the submission stays open, so the CPU threads
          * work on the trailing half in the same wall time instead of eight of them idling through the wait. */
         const int split = (getenv("IN2_VK_SPLIT") != NULL) && got >= 4;

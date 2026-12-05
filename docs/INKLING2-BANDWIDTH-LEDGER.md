@@ -16405,3 +16405,25 @@ quantiser.
 
 Next, and only one thing: ASAN on `IN2_DN_LANE=1`. Two runs named the last two memory bugs; this one is already narrowed to a
 four-line region.
+### The down runs on the card: nvfp4_40 = 480, and the parity meter says the payload is wrong
+
+The lane is not thread-safe -- ASAN showed the NVIDIA driver double-freeing its own 176-byte allocation from two OpenMP
+threads inside `iq_begin_impl` (`in2_moe._omp_fn.1 -> in2_moe_expert_one`), because the lane owns ONE command buffer and ONE
+fence. The down call now goes through `#pragma omp critical(in2_dn_lane_gate)`. No crash.
+
+First census in this session with the down served:
+
+    CENSUS iq_slot 16=17 17=16 19=7 22=8 42=0 nvfp4_40=480
+    DNPAR il=5 e=0 maxabs=4.980e+04 maxrel=1.303e+00 at=2296 card=-16322.2441 cpu=33440.3164
+    logit 19.7704 (wrong; reference 23.5662)
+
+So the wiring works and the arithmetic does not. `maxrel 1.3` at index 2296 of 2304 is not a rounding difference -- it is the
+signature of the shader reading a different byte layout than the lane uploaded. That is the SAME defect the bench had and that
+was fixed there: `tools/nvfp4_group_bench.c` once uploaded raw 36-byte nvfp4 blocks after the shader was changed to the lane's
+32-byte code payload, and every large case disagreed while small ones passed.
+
+The bench was fixed; the lane's own upload path for ty40 has never been through this comparison, because until now nothing
+called it. That is the next thing to read: `cache_upload_iq`'s ty40 branch, checking whether it repacks 36 -> 32 bytes per
+block or forwards the file's raw blocks.
+
+Default path re-verified on the same build: **logit 23.5662 / 4.19 s** (4 tokens), unchanged.
