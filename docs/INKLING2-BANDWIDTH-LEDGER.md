@@ -19269,3 +19269,31 @@ each workgroup re-loads the 1024-entry grid table into shared before doing only 
 
 Where the time is NOT, measured this round: 384 gate_up group calls x 806 us (dispatch + fence) = 7 % of a 4.3 s run. The lane
 is not the engine's bottleneck at prefix 8, and neither is the down lane once wired.
+### Down wired to the group entry for BOTH formats: 18 G elements of CPU work gone, logits identical, wall unchanged
+
+The first wiring admitted only ty 42. The down is NVFP4 (ty 40) on the layers that mattered, so it kept falling through to the
+per-row path. `wubu_vk_q20_group_m` takes the type as its last argument -- the union path already noted this ("ONE contract for
+both types") -- so one entry serves both formats, once per visit instead of once per expert.
+
+    CENSUS nvfp4 calls=17661204 elems=20341101312     ->  calls=2206671 elems=2540850048
+    logit                                             ->  24.5231, unchanged (argmax 68014)
+    wall  n=8  3.97 vs 3.98 s (3 pairs, median)       n=64  8.49 vs 8.35 s (median, 2 of 3 pairs)
+
+Eighteen billion elements of CPU matvec removed and the wall does not move, which is itself the measurement: with eight OpenMP
+workers each doing one expert, that work was never on the critical path.
+
+### Where the time actually is at n=64, from the phase counters (not from inference)
+
+    PHASE8 mix=0.035 q=0.440 kv=0.214 relsink=0.066 attn=0.437 gate_wo=0.452 resconv=0.034 mlp_moe=5.061   (sum 6.741 s)
+    PHASE_TYPE ty8=0.612/2345 ty12=0.314/203 ty13=0.082/207 ty14=0.287/553 ty18=0.031/3 ty30=0.014/552
+
+`mlp_moe` is 75 % of the run. All CPU matvec by type sums to 1.34 s. The rest of moe is the gate_up group lane:
+48 layer-visits x 64 tokens = 3072 calls at 806 us (426 dispatch + ~380 host round trip) = 2.5 s.
+
+So at scale the group lane IS the bottleneck, and the number to beat is its own header's: `iq1s_group.comp` records "this shape
+measured 64.58 GB/s" with 4-byte loads; it is now moving 11.9 MB per call in 426 us = 28 GB/s, 2.3x off its own measurement and
+~7x off the part's bandwidth. Widening the workgroup was the wrong lever (measured 426 -> 591 -> 736 us), and the per-call host
+round trip is a second, separate 380 us to attack by submitting more work per fence.
+
+The `IN2_DN_LANE` per-expert path was also measured, because it proves the work can move: nvfp4 calls 16.7 M -> 0, logit 24.4649,
+wall 5.78 vs 4.43 s median -- one submission and one fence per expert behind an omp critical is the worst of both.

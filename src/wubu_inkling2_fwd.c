@@ -7816,8 +7816,12 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                          * and the engine never called it: the only caller below asks for a CUDA symbol BY NAME, so on a box with
                          * no CUDA the entire down projection stays on the CPU -- REACH lane=5 never fires once in a full run.
                          * Wired here, opt-in until the A/B says otherwise. */
-                        if (getenv("IN2_VK_DN") && ty_dn == GGML_TYPE_Q2_0 && got > 1 && got <= 64 && wubu_vk_iq_supports(ty_dn)) {
-                            const size_t rb_dn = (size_t) (DFF / 64) * 18u;
+                        if (getenv("IN2_VK_DN") && (ty_dn == GGML_TYPE_Q2_0 || ty_dn == GGML_TYPE_NVFP4) && got > 1 && got <= 64) {
+                            /* q20_group_m takes the TYPE, so one entry serves both down formats -- which is what the union path
+                             * already noted ("ONE contract for both types"). The per-expert path (IN2_DN_LANE) proves the work
+                             * can move (nvfp4 calls 16.7M -> 0) but pays a submission and a fence PER EXPERT behind an omp
+                             * critical, and measured 5.78 vs 4.43 s median. This is the same move, once per visit. */
+                            const size_t rb_dn = (size_t) gguf_raw_size(ty_dn, DFF);
                             const size_t dn_rows_tot = (size_t) NE * (size_t) d;
                             const unsigned char *db = wubu_inkling2_map_ptr_n(ctx, &L->down, dn_rows_tot * rb_dn);
                             if (db) {
@@ -7830,8 +7834,9 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                                     xs[k] = act + (size_t) k * DFF;
                                     ys[k] = eo + (size_t) k * d;
                                 }
-                                const int rcd = wubu_vk_q20_group(L->down.file_offset, db, (int) dn_rows_tot, DFF,
-                                                                  idx, got, d, xs, ys);
+                                const int rcd = wubu_vk_q20_group_m(L->down.file_offset, db, (int) dn_rows_tot, DFF,
+                                                                    idx, got, d, 1, act, eo, ty_dn);
+                                (void) xs; (void) ys;
                                 if (rcd == 0) { dn_card = 1; in2_dn_vk_hits++; }
                                 else if (getenv("IN2_DN_W")) fprintf(stderr, "VKDN declined rc=%d il=%d got=%d\n", rcd, il, got);
                             }
