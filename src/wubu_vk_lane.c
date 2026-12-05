@@ -570,13 +570,19 @@ static entry *stage_pack(int64_t id, int ty, int n_rows, int n_in, int nblk,
     e->bytes = wbytes + sbytes;
     L_res_bytes += e->bytes;
     if (!buf_make((VkDeviceSize) wbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &e->w, &e->wm, NULL)) { e = NULL; goto done; }
+                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &e->w, &e->wm, NULL)) {
+        if (getenv("IN2_UNION_WHY")) fprintf(stderr, "UPFAIL buf(w) %.1f MB ty=%d\n", (double) wbytes / 1e6, ty);
+        e = NULL; goto done; }
     if (!buf_make((VkDeviceSize) sbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
-                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &e->ws, &e->wsm, NULL)) { e = NULL; goto done; }
+                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &e->ws, &e->wsm, NULL)) {
+        if (getenv("IN2_UNION_WHY")) fprintf(stderr, "UPFAIL buf(scales) %.1f MB ty=%d\n", (double) sbytes / 1e6, ty);
+        e = NULL; goto done; }
 
     VkDescriptorSetAllocateInfo dsa = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
     dsa.descriptorPool = L.dp; dsa.descriptorSetCount = 1; dsa.pSetLayouts = &L.dsl;
-    if (vkAllocateDescriptorSets(L.dev, &dsa, &e->ds) != VK_SUCCESS) { e = NULL; goto done; }
+    if (vkAllocateDescriptorSets(L.dev, &dsa, &e->ds) != VK_SUCCESS) {
+        if (getenv("IN2_UNION_WHY")) fprintf(stderr, "UPFAIL descset ty=%d\n", ty);
+        e = NULL; goto done; }
     write_set(e->ds, e->w, e->ws);
 
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };

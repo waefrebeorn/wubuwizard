@@ -16340,3 +16340,23 @@ half right -- raising the budget silenced the *down* refusal, not this one.
 
 Next is a single question with a one-line probe: does `wubu_inkling2_map_ptr_n(ctx, &L->gate_up, 90 MB)` return NULL, or does
 vkAllocateMemory fail for a 90 MB buffer with 7.7 GB free? Both are visible at the call site.
+### The probe grew teeth and then the path segfaulted -- production untouched
+
+Added tags at the three ways `cache_upload_iq` can fail after the budget guard (`buf(w)`, `buf(scales)`, `descset`). Ran the
+batch path with `IN2_UNION_WHY`: **zero of those tags fire**, and the process instead dies with SIGSEGV (rc=139,
+reproducible twice, no backtrace under gdb).
+
+So the 392 line-949 refusals are not allocation of the weight/scales buffers and not the descriptor set. `cache_upload_iq` is
+returning NULL from somewhere before those three, or `e` is being nulled later in the function (a `goto done` path that zeroes
+it), and the new crash means the batch path is now failing *harder* than it did an hour ago.
+
+Production path re-verified on the same build, same machine, same tokens, flag OFF:
+
+    gen[0] id=68014 logit=24.1198  4.852s wall   nvfp4 calls 2,209,174
+
+so nothing here touches the engine's real output. Also spotted: an existing debug print formats ints with `%f` (`VKEXPS ready=inf
+getenv=inf`) -- cosmetic, but it is the kind of thing that makes a probe look like it says something it does not.
+
+Honest position: the batch path is OFF, it segfaults under instrumentation, and the last three entries have each corrected the
+previous one. What is now solid: the down union launch submits and collects correctly at 64 entries / 8 positions, the engine's
+own path is unchanged, and the gate_up upload is the only failure the tags do not explain.
