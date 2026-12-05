@@ -7045,11 +7045,16 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
             mv_eo  = (float *) malloc(sizeof(float) * (size_t) n_tok * TK * d);
             mv_gy  = (float *) malloc(sizeof(float) * (size_t) n_tok * TK * 2 * DFF);
             mv_ok = (mv_idx && mv_pos && mv_act && mv_eo && mv_gy);
+            int ne = 0;                                        /* entries packed contiguously, not n_tok x TK slots */
             for (int tt = 0; tt < n_tok && mv_ok; ++tt) {
                 const int gt = up_got[tt];
-                if (gt != TK) { mv_ok = 0; break; }            /* uneven routing: leave it to the per-token lanes */
+                if (getenv("IN2_MOE_BATCH_DBG")) fprintf(stderr, "MVGT il=%d tt=%d gt=%d TK=%d\n", il, tt, gt, TK);
+                /* Only "more experts than the slot allows" is a real reason to give up. Requiring gt == TK abandoned the
+                 * whole layer whenever one token's routing was uneven -- 47 of 48 layers bailed out on the first token and
+                 * the batch never ran, which read as "the lane declines" from the outside. */
+                if (gt <= 0 || gt > TK) { mv_ok = 0; break; }
                 const int *it = up_idx + (size_t) tt * 256;
-                float *gyt = mv_gy + (size_t) tt * TK * 2 * DFF;
+                float *gyt = mv_gy + (size_t) ne * 2 * DFF;
                 {
                     const int rg_ = in2_moe_gpu_group_u(ctx, &L->gate_up, it, gt, x + (size_t) tt * d, gyt, d, 2 * DFF,
                                                         mv_tygu, NULL, gt, 1);
@@ -7062,13 +7067,14 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
                 for (int k = 0; k < gt; ++k) {
                     const float gsc = gs ? gs[it[k]] : 1.0f;
                     in2_expert_act_s(gyt + (size_t) k * 2 * DFF, gyt + (size_t) k * 2 * DFF + DFF, DFF,
-                                     mv_act + ((size_t) tt * TK + k) * DFF, gsc);
-                    mv_idx[(size_t) tt * TK + k] = it[k];
-                    mv_pos[(size_t) tt * TK + k] = (int) ((size_t) tt * TK + k);
+                                     mv_act + (size_t) ne * DFF, gsc);
+                    mv_idx[ne] = it[k];
+                    mv_pos[ne] = ne;                        /* position = activation row for this (token, expert) */
+                    ++ne;
                 }
             }
             if (mv_ok) {
-                mv_ne = n_tok * TK;
+                mv_ne = ne;
                 const int dn_rows = (int) (L->down.info->dims[1] * L->down.info->dims[2]);
                 const int rb = (int) gguf_raw_size(40, DFF);
                 const int rc2 = wubu_vk_iq_group_union((int64_t) L->down.file_offset,

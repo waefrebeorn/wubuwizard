@@ -16469,3 +16469,23 @@ So the score is: the down now runs on the card, correctly enough to be within 3 
 configuration of it is yet both right and fast. The next honest step is not another flag -- it is to make the layer-major
 launch land on ALL 48 layers (why 47 decline is a countable question, and `IN2_UNION_WHY` names the line for each), because a
 single dispatch per layer is the only shape with a chance of beating the CPU.
+### The layer-major launch dies in the gate_up wrapper, and the wrapper has no instrumentation
+
+Counting rather than guessing, with `IN2_MOE_BATCH_DBG`:
+
+    MVGT tt=0 gt=8   x15 layers          <- 15 layers get as far as token 0
+    MVGT tt=1,2,3 gt=8  x1 each          <- only ONE layer survives all four tokens
+
+So of the layers that even reach the batch block, **14 die inside the tt=0 gate_up group call**. Two things this killed:
+
+1. My hypothesis that `gt != TK` abandoned the layers: refuted. `gt = 8 = TK` at every observed attempt. (The contiguous
+   packing change is still correct -- the old code wrote at `tt*TK+k` and assumed every token contributes exactly TK entries,
+   which is not true under uneven routing -- but it was not the limiter and the run is numerically identical, which is how we
+   know.)
+2. The budget hypothesis: refuted for this run. `BUDGETFAIL` never fires, and the only lane-level line is `IQWHY2 line 1073`
+   x4 (collect found nothing pending).
+
+What is left is the least satisfying answer and the one that names the next action: the gate_up call declines in
+`in2_moe_gpu_group_u`'s own guards, which print NOTHING. This is exactly the situation `iq_begin_impl` was in before it got a
+line print on every `return 0` -- the instrument with a coverage hole reports zero where the failure is. The guards at
+fwd.c:1029-1050 must get the same treatment before another experiment is worth running.
