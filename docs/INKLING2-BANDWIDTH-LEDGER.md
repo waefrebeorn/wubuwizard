@@ -19387,3 +19387,28 @@ Consequences for everything above:
 
 Benchmark hygiene, from here on: lock clocks with `nvidia-smi -lgc 2400` (and note it in the result) or the memory clock is a
 random variable between 810 and 9001 MHz. This is the same class of error as measuring a laptop on battery.
+### Prefill is not batched at all, and that -- not the shader -- is the 39x
+
+First prefill measurement of this session, clocks locked, logits as the identity check:
+
+    n=128   11.9 s   93.6 ms/token   10.68 tok/s   logit 23.0697
+    n=512   40.2 s   78.6 ms/token   12.72 tok/s   logit 22.9011
+
+78.6 ms/token at prefill against 76.5 ms/token on the decode edge means prefill does not amortise ANYTHING: 512 positions are run
+as 512 sequential single-token passes, each one dispatching the MoE per token. llama.cpp's pp512 is 495.89 tok/s, i.e. 2.02
+ms/token, and the mechanism is not a faster kernel -- it is that a batched MoE reads each selected expert's weights ONCE and
+applies them to every position that routed there. 512 positions x top-8 = 4096 selections over 256 experts is ~16 positions per
+expert, so the weights cross the bus once instead of 16 times. That reuse is the entire 39x.
+
+The engine's only batched path is IN2_UNION, and it is dead as written:
+
+    n=128  default  11.9 s  logit 23.0697
+    n=128  IN2_UNION 19.1 s  logit 22.6531     -- 60 % SLOWER and numerically different
+
+which matches its own comment ("the slower path and the wrong one above 14 tokens"). The q20m gate proves the kernel side works --
+n_pos=8 measured 5.26x n_pos=1 with 3.9e-07 relative error -- so the loss is in the host path that feeds it, not in the idea.
+
+The next piece of work is therefore not a shader and not a knob: it is to make the per-layer MoE expert-major -- route all
+positions for the layer, group them by expert, dispatch once per expert-group with n_pos = the group size, and write each
+position's partial back -- then fix whatever in the union path makes the same idea lose 60 %. That is what closes the gap to pp512,
+and it is the only thing in this ledger that can.
