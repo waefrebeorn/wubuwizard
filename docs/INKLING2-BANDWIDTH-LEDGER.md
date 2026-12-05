@@ -16888,3 +16888,30 @@ because it is the right gate for the down projection -- but it does not explain 
 Next: put the counters where the work is. `moe_gpu`/`moe_cpu` get incremented at the `in2_moe_gpu_*` call sites and at the CPU
 fallback, so "where do the experts run" stops being an opinion. Then force the MoE to CPU on one side and compare layer 5 --
 that is the last uninstrumented site in the layer, and it is where the 1.7e-3 is coming from.
+### Research: q8_K is the IQ contract, and the GPU reference splits decode from prefill
+
+**q8_K is not optional.** ggml declares `vec_dot_type = Q8_K` for every IQ type and the dots are
+`ggml_vec_dot_iq{2_xxs,2_xs,2_s,3_xxs,3_s}_q8_K` (ggml-cpu/quants.c:906-1148; ADR 0009). llama.cpp quantises the
+activation once per matmul by design. So the 1 % "divergence" measured at layer 5 was our host oracle computing a product
+the format never asks for, and `IN2_GRP_PARITY_Q8` (1.77e-7) is the only comparison of like with like.
+
+**The reference does not run prefill through the per-token matvec kernel at all.** ik_llama's Vulkan notes: decode uses a
+native `mul_mat_vec_id`; prompt processing dequantises to F16 and runs a tensor-core matmul, and the IQ types are kept off
+the coopmat2 `MUL_MAT_ID` mat-mat path entirely. Their documented failures on that boundary are multi-token `MUL_MAT_ID`
+(inf/nan at n=8) -- the same token count where layer 5 drifts here. And `mul_mat_id` falls back to CPU below 16 KB of
+shared memory (llama.cpp PR #10846). Fused gate+up is a single `[k, 2*n_ff, n_expert]` matmul with gate in the first half
+and up in the second, which is exactly our `gate_up` layout.
+
+**That maps onto our measured prefill gap.** n=256 prefill is 23 s (~11 tok/s) against a decode rate of 9.65 tok/s -- prompt
+processing barely beats generating, which is only possible if prefill is looping the decode kernel per token. llama.cpp does
+pp512 at 495.89 tok/s; that 39x is not a faster kernel, it is a batched one. The fix is the reference's split, not a
+micro-optimisation of the per-token path.
+
+**Correction, on the record:** last entry said `moe_gpu`/`moe_cpu` are "never incremented". Wrong -- fwd.c:6639 increments
+them (`if (_gu_gpu) in2_moe_gpu_calls++; else in2_moe_cpu_calls++;`). They read zero because that line lives in
+`in2_moe_batch`, which is not the active implementation; the live per-position MoE in `in2_moe` has no such counter. The
+instrument is wired into a function nobody runs, which reports zero forever and looks exactly like a measurement of zero.
+
+Next: the batched prefill path. One card mat-mat per expert covering all tokens of the prompt, q8_K activation quantised
+once per matmul (the format's contract), gated on bit-identity against the per-token path at n_tok=1 and worst_rel < 1e-6 at
+n_tok>1.
