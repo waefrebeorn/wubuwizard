@@ -105,6 +105,9 @@ long g_iq_slot[5];
 /* Wall time genuinely blocked on a fence, accumulated at every wait site. The point is the split the phase tree cannot
  * give: of an 81 ms token, how much is spent waiting for the GPU versus doing anything else. */
 static double g_vk_wait_us;
+/* Exposed so a report that actually runs can print it: the only place that read this accumulator was an exit path
+ * that never executes in this program. */
+double in2_vk_wait_us(void) { return g_vk_wait_us; }
 static VkResult vk_counted_wait(VkDevice d, uint32_t n, const VkFence *f, VkBool32 all, uint64_t to) {
     struct timespec t0, t1;
     clock_gettime(CLOCK_MONOTONIC, &t0);

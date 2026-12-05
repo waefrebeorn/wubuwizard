@@ -913,6 +913,8 @@ int main(int argc, char **argv)
      * `borrow` hands out the table's own pointer. Bytes/token from the GGUF say nothing about this traffic, so it has
      * to be counted where it happens (counters live in wubu_inkling2_fwd.c). */
     {
+        extern void in2_dump_counters(void);
+        in2_dump_counters();
         extern unsigned long long in2_dq_produced, in2_dq_copied, in2_dq_fast_calls, in2_dq_borrow_hit, in2_dq_borrow_miss;
         fprintf(stderr, "DQ    f32 produced %.1f MB, copied %.1f MB, borrow miss %llu hit %llu, to_f32 calls %llu\n",
                 (double) in2_dq_produced / 1048576.0, (double) in2_dq_copied / 1048576.0,

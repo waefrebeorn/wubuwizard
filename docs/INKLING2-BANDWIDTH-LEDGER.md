@@ -15757,3 +15757,41 @@ This is the first explanation that fits every earlier observation at once:
 "DQ f32 produced 157.3 MB per token" was wrong: it is **157.3 MB total**, identical at n=1, 64 and 330 (`copied` scales with
 tokens, `produced` does not). The dequantise is a startup cost, not per-token, and the profile's 0.13 % for `dequant` was telling
 the truth.
+### The engine is Vulkan-submission bound, not compute bound, and not our kernels
+
+A census that actually prints (the exit-path reports never run -- see below) on the 64-token prefill:
+
+    CENSUS cpu_rows_total=2,216,256   vk_subs=7,973   vk_waits=7,973
+           wait_wall=1.63 s  per_round_trip=205 us
+    CENSUS vk_rows  ty=8  3,473,408 rows | ty=12 417,792 | ty=13 278,528 | ty=14 1,425,408
+    CENSUS cpu_rows ty=12 1,425,408 rows cpu=0.14 s | ty=18 589,824 cpu=0.03 s | ty=23 201,024 cpu=0.07 s
+    CENSUS iq_slot  16=1105  17=1040  19=455  22=520
+
+Read straight:
+
+* **Our CPU dots are 0.25 s of an 8.6 s run.** All of them. That is 3 %.
+* The GPU does the arithmetic: 5.6 M weight rows against 64 tokens.
+* The engine submits and then **blocks on a fence 7,973 times** -- 125 round trips per token, 205 us each, 1.63 s of pure
+  wall spent in `vkWaitForFences`.
+* Wall is 8.6 s and total CPU is 19.8 s, of which perf's user-space report attributes ~50 % to `libnvidia-glcore` threads
+  named `[vkrt] Analysis` and `[vkps] Update`, spinning on rwlocks and futexes. 10 s of driver CPU for 7,973 dispatches is
+  **~1.25 ms of driver CPU per dispatch**, where a normal Vulkan compute dispatch costs 5-20 us.
+
+### This retracts the instruction-count conclusion I committed one step earlier
+
+I wrote that 3.52 G instructions/token proved our dot kernels were 10-100x inefficient. The census kills that: our dots
+execute in 0.25 s total, which cannot produce 225 G instructions. The instructions per token are **the Vulkan driver and the
+futex/rwlock spinning**, plus glue -- not the arithmetic. The dots are not the problem; there are simply far too many
+dispatches, each paying a driver round trip.
+
+Same correction applies to "the q8_K fast path is the fix": that path speeds up arithmetic that takes 3 % of the run. The fix
+is to **stop submitting 125 times per token**: batch the per-layer dispatches into one command buffer, submit once, wait once.
+At 205 us per round trip, going from 125 to ~8 per token removes ~1.5 s of the 8.6 s directly and a large share of the 10 s
+of driver CPU that currently runs on the same critical path.
+
+### Instrument defect that produced two false conclusions
+
+`IN2_COVERAGE`, `IN2_VK_COUNT` and the coverage loop all live in a shutdown path that never executes in `inkling_gen`
+(the `atexit` defect recorded earlier). I twice reported "the function is never called" when the truth was "the report is
+never printed". `in2_dump_counters()` is now called from the DQ report, which is inside the measured path and always runs.
+Any future census must be printed from a path that is demonstrably executed in the same run.

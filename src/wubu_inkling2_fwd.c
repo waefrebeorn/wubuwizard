@@ -151,6 +151,10 @@ double in2_ty_macs[256];
 double in2_ph_bytes[256];
 extern long wubu_vk_rows_ty[64];
 long in2_cpu_rows_ty[64];
+/* Prints from a path that actually runs (tools/inkling_gen.c calls this next to the DQ line). The exit-path
+ * IN2_COVERAGE/IN2_VK_COUNT reports never execute in this program, which made two earlier censuses look like
+ * "the function is never called" when it was the print that was never called. */
+void in2_dump_counters(void);
 double in2_cpu_sec[64], in2_cpu_elems[64];
 /* Defined in THIS file, but the prototypes sat ~300 lines BELOW their first calls (in2_expert_act at 865, in2_matvec_quant
  * at 839, in2_matvec_quant_rows at 6709). An implicit declaration assumes `int` and default argument promotions -- the
@@ -1927,8 +1931,10 @@ static void in2_parts_dump(void)
       for (int q = 0; q < 256; ++q) _tb += in2_ph_bytes[q];
       if (_tb > 0.0) fprintf(stderr, "\n    EXPW: %.1f G weight-elements touched by the grouped lane\n", _tb / 1e9); }
     if (getenv("IN2_COVERAGE")) {
-        static const int tys[5] = { 8, 12, 13, 14, 42 };
-        for (int k = 0; k < 5; ++k) {
+        /* Widened: the expert slabs are 16/17/19/22, and reporting only 8/12/13/14/42 meant every run said "no coverage"
+         * for the types that carry the whole MoE. */
+        static const int tys[9] = { 8, 12, 13, 14, 16, 17, 19, 22, 42 };
+        for (int k = 0; k < 9; ++k) {
             const int y = tys[k];
             const long v = wubu_vk_rows_ty[y], c = in2_cpu_rows_ty[y];
             if (v || c) fprintf(stderr, "\n    COVERAGE ty=%d rows_gpu=%ld rows_cpu=%ld gpu_share=%.1f%% cpu=%.2fs %.2f G elem/s",
@@ -8483,3 +8489,27 @@ int in2_matvec_quant_rows(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
 }
 
 void wubu_inkling2_report(void) { in2_ph_dump(); }
+
+/* Runs from the DQ report path, which is inside the measured loop and always executes. */
+void in2_dump_counters(void)
+{
+    extern long g_vk_subs, g_vk_waits;
+    extern double in2_cpu_sec[64];
+    long tot = 0;
+    for (int y = 0; y < 64; ++y) tot += in2_cpu_rows_ty[y];
+    {
+        extern double in2_vk_wait_us(void);
+        extern long g_iq_slot[5];
+        extern long wubu_vk_rows_ty[64];
+        const double w = in2_vk_wait_us();
+        fprintf(stderr, "CENSUS iq_slot 16=%ld 17=%ld 19=%ld 22=%ld 42=%ld\n",
+                g_iq_slot[0], g_iq_slot[1], g_iq_slot[2], g_iq_slot[3], g_iq_slot[4]);
+        for (int y = 0; y < 64; ++y)
+            if (wubu_vk_rows_ty[y]) fprintf(stderr, "    CENSUS vk_rows ty=%2d rows=%ld\n", y, wubu_vk_rows_ty[y]);
+        fprintf(stderr, "CENSUS cpu_rows_total=%ld vk_subs=%ld vk_waits=%ld wait_wall=%.2fs per_rt=%.0fus\n",
+                tot, g_vk_subs, g_vk_waits, w / 1e6, g_vk_waits ? w / (double) g_vk_waits : 0.0);
+    }
+    for (int y = 0; y < 64; ++y)
+        if (in2_cpu_rows_ty[y])
+            fprintf(stderr, "    CENSUS ty=%2d rows=%ld cpu=%.2fs\n", y, in2_cpu_rows_ty[y], in2_cpu_sec[y]);
+}
