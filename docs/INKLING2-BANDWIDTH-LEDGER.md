@@ -15637,3 +15637,25 @@ creations per 32-token prefill, ~6 per layer-token, is the largest identified st
 What survives unchanged: prefill batches correctly (`n_tok` reaches the projections), threading saturates at 4.38x on 8 threads
 with 24 logical cores available, and the fix direction is still to stop creating a team per small region. What is now known
 better is the size of the target: 9,600 -> ~48 (one per layer) is the available reduction, not 20,000 -> 48.
+### Root-team creators, named and counted (32-token prefill, setarch -R so `nm` resolves them)
+
+`tools/gomp_count.c` now histograms the *creating* return address of every root team (nested entries excluded by the global
+active-team flag):
+
+    n=3840   in2_layer_sliding     + 0xd21     <- 40 % of all root teams, 59 % of the named ones
+    n=1266   in2_layer_sliding     + 0x3210
+    n= 640   in2_forward_at        + 0x3ebc
+    n= 288   in2_layer_full_seq    + 0xe46
+    n= 288   in2_layer_full_seq    + 0xef4
+    n= 192   in2_layer_full_seq    + 0x3b3a
+    n=  13   in2_forward_at        + 0x2e63
+
+    total root teams 9,600 of 20,000 GOMP_parallel entries (10,392 nested)
+
+3,840 = 32 tokens x 48 layers x 2.5. The offset is early in `in2_layer_sliding` (0xd21, within the first 3.4 KB), i.e. the
+depth-mix / attention-input prologue rather than the MoE or the projections -- which is the part the function's own comment says
+runs on every layer above 0 and was previously skipped entirely.
+
+So the structural target is now a short list, not a theory: **six sites create 6,415 of the 9,600 root teams**, and three of them
+(4,384) are inside the sliding layer's own prologue and mid-section. Collapsing those to one team per layer is the change; the
+remaining 3,000 are spread thin and are not worth touching first.
