@@ -139,8 +139,8 @@ long   in2_gpu_gemm_calls;
 #define IN2_MAX_EXPERTS 256
 #endif
 
-double in2_ty_sec[256];
-long   in2_ty_calls[256];
+double in2_ty_sec[IN2_TYPE_SLOTS];
+long   in2_ty_calls[IN2_TYPE_SLOTS];
 int    in2_ty_par = 0;
 /* moe-phase split (run with IN2_THREADS=1 for exact attribution: the expert loop is OMP-parallel) */
 /* THREAD-TIME, not wall clock. These are accumulated inside the `omp parallel for` over experts (fwd.c
@@ -169,11 +169,11 @@ double in2_tk_gcall; double in2_tk_map; double in2_tk_coll; long in2_coll_n;   /
 double in2_w_card, in2_w_tokbody;   /* wall clock: the card visit itself, and the whole per-token body */
 double in2_tk_route, in2_tk_region, in2_tk_zero;            /* >0 while a parallel row region is running: leaf timers must not accumulate */
 double in2_hires_now(void);
-double in2_ty_macs[256];
+double in2_ty_macs[IN2_TYPE_SLOTS];
 /* Bytes of EXPERT WEIGHT actually read, per ggml type. in2_ty_macs * bpv cannot express this: it charges every expert row
  * to every token, so a kernel that decodes one block and multiplies four rows looks identical to four separate reads. This
  * counter is charged per CALL at the row rate times the number of times the weights are actually touched. */
-double in2_ph_bytes[256];
+double in2_ph_bytes[IN2_TYPE_SLOTS];
 extern long wubu_vk_rows_ty[64];
 long in2_cpu_rows_ty[64];
 /* Prints from a path that actually runs (tools/inkling_gen.c calls this next to the DQ line). The exit-path
@@ -1924,8 +1924,8 @@ long long in2_gpu_call_count(void) { return (long long) in2_gpu_calls; }
 static double g_stage_elems[3];
 static long   g_stage_calls[3];
 static int    g_stage_reg;
-static double g_ty_elems[256];   /* per ggml type: elements multiplied, so the next kernel is chosen by measurement */
-static long   g_ty_calls[256];
+static double g_ty_elems[IN2_TYPE_SLOTS];   /* per ggml type: elements multiplied, so the next kernel is chosen by measurement */
+static long   g_ty_calls[IN2_TYPE_SLOTS];
 static void in2_stage_report(void)
 {
     const double g = 1e9;
@@ -1994,8 +1994,8 @@ static long   g_ph_tyn[64];   /* calls per type: without it a type that is calle
 /* Per-type cost of the MoE path. g_ph_ty above only sees in2_matvec_nt, which the experts never reach -- they come
  * through here -- so 1.577 s of a 3.772 s token had no attribution at all and every expert-type optimisation was
  * blind. Separate arrays keep the two ledgers from double counting the same matvec. */
-static double g_ph_exty[256];
-static long   g_ph_extyn[256];
+static double g_ph_exty[IN2_TYPE_SLOTS];
+static long   g_ph_extyn[IN2_TYPE_SLOTS];
 
 
 /* Attention-core breakdown. The region total said 71% but not WHICH part, and vectorising the dot (the obvious suspect)
@@ -3900,9 +3900,9 @@ int in2_matvec_quant(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off
  * nt is grouped in eights because the kernels take an array of activation pointers. Falls back to the exact
  * per-position float path, materialising only when the kernels cannot take the type. */
 /* per-type cost accounting, filled when IN2_TIMETY is set */
-double in2_ty_sec[256];
-long   in2_ty_calls[256];
-double in2_ty_macs[256];
+double in2_ty_sec[IN2_TYPE_SLOTS];
+long   in2_ty_calls[IN2_TYPE_SLOTS];
+double in2_ty_macs[IN2_TYPE_SLOTS];
 
 int in2_matvec_quant_mt(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
                         const float *x, int n_out, int n_in, float *y);

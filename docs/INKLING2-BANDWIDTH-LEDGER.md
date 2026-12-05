@@ -19114,3 +19114,18 @@ the block size belongs to the type's traits table and to nothing else.
 Verified: n=8 `id=68014 logit=24.5231`, n=32 `id=68014 logit=24.2218`, both unchanged.
 
 Ratchet: `wubu_inkling2_fwd.c` 127 -> 110, total 178 -> 161 (202 when these two files entered the budget earlier this session).
+### The per-type counters now say what they are: the ggml type domain, not a model number
+
+Eleven arrays written `[256]` are indexed by GGML TYPE id (`in2_ty_sec`, `in2_ty_calls`, `in2_ty_macs`, `in2_ph_bytes`,
+`g_ty_elems`, `g_ty_calls`, `g_ph_exty`, `g_ph_extyn`, declared twice in two translation-unit scopes). They are now
+`[IN2_TYPE_SLOTS]`, defined once beside `IN2_MAX_EXPERTS` with a comment saying which fact each one is. Same number, but a
+reader (and a future sweep) can now tell a type-domain extent from an expert ceiling from a format's block size -- the three
+things that were all spelled 256 in one file and could not be audited precisely because they were indistinguishable.
+
+The `seen[256]` / `warned[256]` / `said[256]` diagnostics were deliberately NOT converted in this pass: their index is a
+variable I have not proven names a type, and renaming an extent to the wrong domain is the same lie in a new costume.
+
+Verified: n=8 `id=68014 logit=24.5231` unchanged; build green.
+
+Ratchet: `wubu_inkling2_fwd.c` 110 -> 99, total 161 -> 150. Session total so far: 202 -> 150 when these two files entered the
+budget, all of it verified by the same two logits.
