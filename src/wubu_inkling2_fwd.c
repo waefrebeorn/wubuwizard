@@ -1055,7 +1055,7 @@ static int in2_moe_chain_visit(gguf_ctx *ctx, wubu_in2_layer_t *L, const int *id
                                const float *gs, float *eo, int d, int DFF)
 {
     extern int wubu_vk_moe_chain(int64_t, const void *, int, int, int, const int *, int, int, const float *,
-                                 const float *, int, int, int64_t, const void *, int, int, float *) __attribute__((weak));
+                                 const float *, int, int, int, int64_t, const void *, int, int, float *) __attribute__((weak));
     if (!wubu_vk_moe_chain || !L || !L->gate_up.info || !L->down.info || !idx || !x || !eo) return 0;
     const int ty = L->gate_up.info->ggml_type;
     if (ty != 16 && ty != 17 && ty != 19 && ty != 22) return 0;
@@ -1087,6 +1087,7 @@ static int in2_moe_chain_visit(gguf_ctx *ctx, wubu_in2_layer_t *L, const int *id
     const float *sc = sc_slot;
     {
         const int rc = wubu_vk_moe_chain(gid, gbase, ty, (int) grows, d, idx, got, 2 * DFF, x, sc, DFF, 2 * DFF,
+                                         L->down.info ? L->down.info->ggml_type : 42,
                                          (int64_t) L->down.file_offset, dbase, dn_rows, d, eo);
         if (getenv("IN2_MOE_CHAIN_DBG")) {
             static long n0, n1, n2, n3;

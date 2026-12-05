@@ -18907,3 +18907,23 @@ same numbers as the CPU wherever it runs.
 
 Next: fix the chain's staging type to come from the tensor (`L->down.info->ggml_type`), then re-run the parity dumps to see whether the
 ty 40 layers come clean while ty 42 still NaNs -- that separates the two faults instead of fixing them at once.
+### The chain's staged-type bug is fixed (NaN -> finite), and the chain is still wrong for another reason: ty 16 diverges
+
+The fix: the chain now takes the down's type from the tensor instead of assuming 42, and picks its pipeline with `iq_slot(dn_ty)`.
+Effect on the parity dumps, one token, same prefixes:
+
+    before: L06..L22 all NaN
+    after : L06..L20 finite but wrong, maxrel 0.71 .. 7.08; L00..L04 still exact at 3e-07
+            and the run now HANGS at L21 (killed at 250 s, 18 of 20 dumps written)
+
+So assuming ty 42 for a ty 40 tensor was producing the NaN (staging 18 bytes per 64 where the block is 36 uploads half the bytes), and
+that is genuinely fixed -- `-10 (dnentry)` should stop counting for the ty 40 layers.
+
+The remaining fault is elsewhere, and the chain's own type trace localises it differently from my last guess. The gate_up type per chain
+call reads `19 19 19 19 19 16 19 16 16 17`, and the first diverging layer is a **ty 16** one, while every ty 19 layer is exact. That is
+not what either of us expected: in the standalone union ty 16 is the cleanest type of the four (407 buckets, 0 mismatches), so the
+chain is not mis-decoding ty 16 -- it is mis-using the result, most likely through the activation stage or the down's input stride for
+those layers.
+
+State: the chain remains opt-in, now finite, still wrong from L06, and hanging at L21. It is not a route to fewer submissions until a
+per-type parity sweep passes end to end, and this entry exists so that no one (including me) reads "NaN is gone" as "the chain works".

@@ -1942,7 +1942,7 @@ int wubu_vk_act(const float *gu, const float *sc, int n, int n_exps, int stride,
 int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_total, int n_in,
                       const int *idx, int n_exps, int n_out, const float *x,
                       const float *act_scale, int n_act, int act_stride,
-                      int64_t dn_id, const void *dn_rows, int dn_rows_total, int dn_out, float *y_out)
+                      int dn_ty, int64_t dn_id, const void *dn_rows, int dn_rows_total, int dn_out, float *y_out)
 {
     if (!wubu_vk_ready() || !act_ready()) return -1;
     if (!getenv("IN2_VK_EXPS")) return -2;
@@ -1962,22 +1962,24 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
      * gate_up submission is in flight is VUID-vkQueueSubmit-fence-00064 -- "fence is already in use by another
      * submission". The driver tolerated it; the fence then never signalled and the queue wedged silently. */
     entry *ed = cache_get(dn_id);
-    if (!ed) ed = cache_upload_iq(dn_id, dn_rows, 42, dn_rows_total, n_act);
-    if (!ed || ed->ty != 42 || ed->n_in != n_act || ed->n_rows != dn_rows_total) {
+    /* The staged type must be READ, not assumed: layers 5/8/9/11/17 carry a ty 40 (nvfp4) down, and staging those under ty 42's
+     * 18-bytes-per-64 block uploaded half the bytes -- which is what the -10 (dnentry) counter has been counting. */
+    if (!ed) ed = cache_upload_iq(dn_id, dn_rows, dn_ty, dn_rows_total, n_act);
+    if (!ed || ed->ty != dn_ty || ed->n_in != n_act || ed->n_rows != dn_rows_total) {
         if (getenv("IN2_MOE_CHAIN_DBG"))
             fprintf(stderr, "CHAINMISS dn_id=%lld have{ty=%d n_in=%d n_rows=%d} want{ty=42 n_in=%d n_rows=%d}\n",
                     (long long) dn_id, ed ? ed->ty : -1, ed ? ed->n_in : -1, ed ? (int) ed->n_rows : -1,
                     n_act, (int) dn_rows_total);
         return -10;
     }
-    VkPipeline dnp = pipe_for(4);
+    VkPipeline dnp = pipe_for(iq_slot(dn_ty));
     if (dnp == VK_NULL_HANDLE) return -11;
 
     /* gate_up: the existing record path, submitted against the fence but deliberately NOT waited. */
     if (!iq_begin_impl(gu_id, gu_rows, ty, gu_rows_total, n_in, idx, NULL, n_exps, 1, n_out, x)) return -9;
     L.iq_pending = 0;                                  /* this entry does its own wait */
 
-    if (!ed || ed->ty != 42 || ed->n_in != n_act || ed->n_rows != dn_rows_total) {
+    if (!ed || ed->ty != dn_ty || ed->n_in != n_act || ed->n_rows != dn_rows_total) {
         if (getenv("IN2_MOE_CHAIN_DBG"))
             fprintf(stderr, "CHAINMISS dn_id=%lld have{ty=%d n_in=%d n_rows=%d} want{ty=42 n_in=%d n_rows=%d}\n",
                     (long long) dn_id, ed ? ed->ty : -1, ed ? ed->n_in : -1, ed ? (int) ed->n_rows : -1,
