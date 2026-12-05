@@ -210,10 +210,19 @@ int main(int argc, char **argv)
      * handing the mixer a short buffer -- see the hc_head_down note in the doc. */
     if (getenv("IN2_Q4_MTP_HEAD") && L.is_attn) {
         int64_t nhn = 0, nd = 0, nu = 0;
-        const float *hn = load(ctx, il, "nextn.hc_head_norm.weight", &nhn);
-        const float *hd = load(ctx, il, "nextn.hc_head_down.weight", &nd);
-        const float *hu = load(ctx, il, "nextn.hc_head_up.weight",   &nu);
-        gguf_tensor_info *te = gguf_find_tensor(ctx, "token_embd.weight");
+        /* IN2_Q4_HEAD=trunk switches to the trunk's own head weights (output_hc_*). Applying the TRUNK's head to the
+         * dumped streams must reproduce the trunk's own argmax; if it does not, the dump is not the tensor q4_model
+         * feeds its head and every conclusion drawn from cur.D inherits that error. */
+        const int trunkhead = getenv("IN2_Q4_HEAD") && strcmp(getenv("IN2_Q4_HEAD"), "trunk") == 0;
+        const float *hn = load(ctx, il, trunkhead ? "output_hc_norm.weight" : "nextn.hc_head_norm.weight", &nhn);
+        const float *hd = load(ctx, il, trunkhead ? "output_hc_down.weight" : "nextn.hc_head_down.weight", &nd);
+        const float *hu = load(ctx, il, trunkhead ? "output_hc_up.weight"   : "nextn.hc_head_up.weight",   &nu);
+        /* The model is NOT tied: output.weight is its own Q5_K [2048 x 248320] matrix (tools/q4_model.c:306 uses
+         * exactly this tensor for the head that reproduces the reference argmax 381). I had earlier concluded "no
+         * output.weight, tied to token_embd" and projected the draft through the embedding table -- through the WRONG
+         * matrix, which is why the draft's logits were noise (top ~6.2, rank of the right token ~86,000). */
+        gguf_tensor_info *te = gguf_find_tensor(ctx, "output.weight");
+        if (!te) te = gguf_find_tensor(ctx, "token_embd.weight");
         if (!hn || !hd || !hu || !te) { printf("MTP head: missing tensors\n"); return 1; }
 
         const size_t ncol   = (size_t) d.hc * d.n_embd;         /* 8192 */
