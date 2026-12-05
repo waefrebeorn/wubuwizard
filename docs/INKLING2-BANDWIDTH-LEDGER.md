@@ -19489,3 +19489,32 @@ staging -- so the submission count is the term to attack in BOTH paths, which is
 
 Next attempt starts with a timer on each of those three stages, not another hypothesis. Two load-bearing facts are now settled:
 one submission costs ~779 us (measured), and the union path's regression is confined to the MoE phase (measured).
+### The prefill kernel already exists, is 3.91x, and has zero call sites
+
+`wubu_vk_gemm_f16` is a stationary f16 GEMM -- weights dequantised once into an f16 slab, then every token against it with the
+slab resident. Its own probe (IN2_GEMMF16) drag-races it against the per-token host product on one REAL expert slab at the real
+gate_up shape. n=256, ty 19, layer 1:
+
+    GEMMF16 ok=1 n_rows=2304 n_in=2304 nn=256 cmp=256 maxabs=1.442e+01 rel=2.612e-04 gpu=0.009s host=0.036s speedup=3.91x
+    PHASE_GPUGEMM calls=0 card=0.000 s
+
+3.91x on the phase that is 75 % of prefill, with a relative error of 2.6e-04 -- the f16 slab's 11-bit mantissa, which the probe
+documents as its gate ("same tokens, small recorded drift", not 1e-6). And the engine never calls it: `PHASE_GPUGEMM calls=0` on
+every run this session. The probe has been sitting in `in2_moe` at `:7190` the whole time, gated on `IN2_GEMMF16`.
+
+Arithmetic of what wiring it buys, from the measured rates rather than hope:
+- host per-token gate_up: 1.36 G MAC per expert slab at n=256 in 36 ms = 37.8 GMAC/s, matching the 39.5 GMAC/s the group bench
+  measured independently. Across 8 experts x 24 layers that is 261 G MAC = 6.9 s of a ~20 s prefill.
+- the GEMM does the same slab in 9 ms, so the same 261 G MAC becomes ~1.8 s: ~5.1 s off prefill at n=256, before counting the
+  f16 dequant, which is the real cost to control (2304 rows x 2304 in is 5.3 M weights per slab; cache the selected experts'
+  f16 slabs and it is paid once per expert, not once per visit).
+- it declines below nn=64 by design, so it is a prefill path and does not touch decode.
+
+This is the first mechanism found in this ledger that attacks the phase that dominates, using an entry point that exists, is
+already proven, and is simply not connected -- the registry's "compiled but not wired" case again, and the most valuable one.
+
+Also settled this round, by measurement: batching the gate_up into ONE union submission per layer (1024 entries, n_pos=128, epos =
+token row) is SLOWER than 128 per-token submissions -- 23.7 s against 21.7 s at n=128, both far behind the 12.4 s default. So the
+multi-position shader does not reuse the weight tile across positions; the submission count was not the whole story and
+ik_llama.cpp's "submit once, wait once" fix does not transfer while the np kernel re-reads the slab per position. Kept behind
+IN2_MOE_BATCH_VK, default path untouched at 12.4 s / logit 23.0697.

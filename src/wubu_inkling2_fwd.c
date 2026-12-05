@@ -7590,31 +7590,36 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
             mv_idx = s_mv_idx; mv_pos = s_mv_pos; mv_act = s_mv_act; mv_eo = s_mv_eo; mv_gy = s_mv_gy;
             mv_ok = (s_mv_cap >= n_tok && mv_idx && mv_pos && mv_act && mv_eo && mv_gy);
             int ne = 0;                                        /* entries packed contiguously, not n_tok x TK slots */
+            /* ONE submission for the whole layer's gate_up, not one per token. Every (token, expert) pair is an entry;
+             * `epos` names the ACTIVATION ROW for that entry, and all eight experts of a token read the same hidden row,
+             * so n_pos is n_tok while n_entries is n_tok*TOPK. The lane already takes that shape
+             * (wubu_vk_iq_group_union -> iq_begin_impl(idx, epos, n_entries, n_pos)), and it collapses n_tok fence round
+             * trips into one: measured cost of a round trip on this part is 779 us, so at n=128 the per-token form pays
+             * ~100 ms of pure waiting per layer. This is the fix ik_llama.cpp's Vulkan notes describe -- record the batch,
+             * submit once, wait once -- applied per layer, which is where the dependency actually is. */
             for (int tt = 0; tt < n_tok && mv_ok; ++tt) {
                 const int gt = up_got[tt];
                 if (getenv("IN2_MOE_BATCH_DBG")) fprintf(stderr, "MVGT il=%d tt=%d gt=%d TK=%d\n", il, tt, gt, TK);
-                /* Only "more experts than the slot allows" is a real reason to give up. Requiring gt == TK abandoned the
-                 * whole layer whenever one token's routing was uneven -- 47 of 48 layers bailed out on the first token and
-                 * the batch never ran, which read as "the lane declines" from the outside. */
                 if (gt <= 0 || gt > TK) { mv_ok = 0; break; }
                 const int *it = up_idx + (size_t) tt * NE;
-                float *gyt = mv_gy + (size_t) ne * 2 * DFF;
-                {
-                    const int rg_ = in2_moe_gpu_group_u(ctx, &L->gate_up, it, gt, x + (size_t) tt * d, gyt, d, 2 * DFF,
-                                                        mv_tygu, NULL, gt, 1);
-                    if (getenv("IN2_MOE_BATCH_DBG")) fprintf(stderr, "MVG tt=%d ty=%d gt=%d rc=%d\n", tt, mv_tygu, gt, rg_);
-                    if (rg_ <= 0) { mv_ok = 0; break; }
-                }
-                /* The lane writes into its own mapping and owes the copy: without collect() `gyt` holds nothing and the
-                 * submission stays in flight, which also makes the union launch below decline. */
-                if (wubu_vk_iq_group_collect) wubu_vk_iq_group_collect(gyt);
-                for (int k = 0; k < gt; ++k) {
-                    const float gsc = gs ? gs[it[k]] : 1.0f;
-                    in2_expert_act_s(gyt + (size_t) k * 2 * DFF, gyt + (size_t) k * 2 * DFF + DFF, DFF,
-                                     mv_act + (size_t) ne * DFF, gsc);
-                    mv_idx[ne] = it[k];
-                    mv_pos[ne] = ne;                        /* position = activation row for this (token, expert) */
-                    ++ne;
+                for (int k = 0; k < gt; ++k) { mv_idx[ne] = it[k]; mv_pos[ne] = tt; ++ne; }   /* epos = token row */
+            }
+            if (mv_ok && ne > 0) {
+                const int gu_rows = (int) (L->gate_up.info->dims[1] * L->gate_up.info->dims[2]);
+                const int rbg = (int) gguf_raw_size(mv_tygu, d);
+                const int rg_ = wubu_vk_iq_group_union((int64_t) L->gate_up.file_offset,
+                        wubu_inkling2_map_ptr_n(ctx, &L->gate_up, (size_t) gu_rows * (size_t) rbg), mv_tygu,
+                        gu_rows, d, mv_idx, mv_pos, ne, n_tok, 2 * DFF, x, mv_gy);
+                if (getenv("IN2_MOE_BATCH_DBG")) fprintf(stderr, "MVG il=%d ty=%d ne=%d npos=%d rc=%d\n", il, mv_tygu, ne, n_tok, rg_);
+                if (rg_ <= 0) mv_ok = 0;
+                else if (wubu_vk_iq_group_collect) wubu_vk_iq_group_collect(mv_gy);
+            }
+            if (mv_ok) {
+                for (int i = 0; i < ne; ++i) {
+                    const float gsc = gs ? gs[mv_idx[i]] : 1.0f;
+                    in2_expert_act_s(mv_gy + (size_t) i * 2 * DFF, mv_gy + (size_t) i * 2 * DFF + DFF, DFF,
+                                     mv_act + (size_t) i * DFF, gsc);
+                    mv_pos[i] = i;                          /* for the down, the activation row IS the pair index */
                 }
             }
             if (mv_ok) {
