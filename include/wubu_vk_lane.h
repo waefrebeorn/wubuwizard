@@ -65,6 +65,6 @@ void wubu_vk_shutdown(void);
  * xs is [expert][pos][n_in] and ys is [expert][pos][n_out], expert-major flat. Returns 0 or negative. */
 int wubu_vk_q20_group_m(int64_t id, const void *rows, int n_rows_total, int n_in,
                         const int *idx, int n_exps, int n_out, int n_pos,
-                        const float *xs, float *ys);
+                        const float *xs, float *ys, int ty);
 int wubu_vk_q20_group(int64_t id, const void *rows, int n_rows_total, int n_in,
                       const int *idx, int n_exps, int n_out, const float *const *xs, float **ys);

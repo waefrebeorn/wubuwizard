@@ -95,7 +95,7 @@ extern int wubu_vk_iq_group(int64_t, const void *, int, int, int, const int *, i
 extern int wubu_vk_iq_group_collect(float *) __attribute__((weak));
 extern int wubu_vk_q20_group(int64_t, const void *, int, int, const int *, int, int,
                              const float *const *, float **) __attribute__((weak));
-extern int wubu_vk_q20_group_m(int64_t, const void *, int, int, const int *, int, int, int, const float *, float *);
+extern int wubu_vk_q20_group_m(int64_t, const void *, int, int, const int *, int, int, int, const float *, float *, int);
 
 /* Debug dumps used to be written to "C:/Users/eman5/AppData/Local/Temp/", one Windows user's directory. On this box
  * every one of those fopen calls failed silently, so a dump appeared to run and produced nothing -- and a comparison
@@ -934,7 +934,10 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                     if (g_mv_on) {   /* the layer-major launch already produced this (t,k) slice */
                         memcpy(ok, g_mv_eo + ((size_t) t * (size_t) got + k) * (size_t) d, sizeof(float) * (size_t) d);
                         on_card = 1;
-                    } else if (getenv("IN2_DN_LANE") && dty == 40 && ({
+                    /* `dty == 40` was the whole reason the down projection ran on the CPU: the down tensor is q2_0 (ty 8), so
+                     * the hook could never fire and the census read nvfp4_40=0 on every run. Accept any type the lane has a
+                     * slot for -- the pipeline and layout are chosen from the type, not assumed. */
+                    } else if (getenv("IN2_DN_LANE") && (dty == 40 || dty == 8) && ({
                                    /* The lane owns ONE command buffer and ONE fence, so it cannot be entered from two
                                     * OpenMP workers at once: ASAN showed the driver double-freeing its own 176-byte
                                     * allocation from two threads inside iq_begin_impl. Serialise the entry; the cost is
@@ -6650,6 +6653,13 @@ static int in2_moe_batch(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wu
         const unsigned char *db_dn_grp = NULL;
         const int dn_grp = (getenv("IN2_DN_GROUP") != NULL);
         if (dn_grp) db_dn_grp = wubu_inkling2_map_ptr_n(ctx, &L->down, (size_t) NE * (size_t) d * rb_dn_grp);
+        if (getenv("IN2_DN_WHY")) { static int _o2; if (!_o2) { _o2 = 1;
+            fprintf(stderr, "DNWHY gate dn_grp=%d db=%p NE=%d d=%d DFF=%d\n", dn_grp, (const void *) db_dn_grp, NE, d, DFF); } }
+        if (dn_grp && !db_dn_grp && getenv("IN2_DN_WHY")) { static int _o; if (!_o) { _o = 1;
+            fprintf(stderr, "DNWHY map NULL want=%.1f MB ty=%d n_rows=%zu\n",
+                    (double) ((size_t) NE * (size_t) d * rb_dn_grp) / 1e6,
+                    L->down.info ? L->down.info->ggml_type : -1,
+                    (size_t) NE * (size_t) d); } }
 #ifdef _OPENMP
         #pragma omp parallel num_threads(wubu_in2_threads())
 #endif
@@ -6746,8 +6756,14 @@ in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\
                      * caller. A future version submits all experts in one recording instead of contending here. */
                     #pragma omp critical(in2_dn_lane)
                     {
-                        _dn_g = (wubu_vk_q20_group_m(L->down.file_offset, db_dn_grp, (int) ((size_t) NE * (size_t) d),
-                                                    DFF, &_e1, 1, d, nb, Ae, Oe) == 0);
+                    {   const int _rc = wubu_vk_q20_group_m(L->down.file_offset, db_dn_grp, (int) ((size_t) NE * (size_t) d),
+                                                          DFF, &_e1, 1, d, nb, Ae, Oe,
+                                                          L->down.info ? L->down.info->ggml_type : -1);
+                        if (getenv("IN2_DN_WHY")) { static int _once; if (!_once) { _once = 1;
+                            fprintf(stderr, "DNWHY rc=%d ty=%d DFF=%d d=%d rows_tot=%d e=%d nb=%d\n", _rc,
+                                    L->down.info ? L->down.info->ggml_type : -1, DFF, d,
+                                    (int) ((size_t) NE * (size_t) d), _e1, nb); } }
+                        _dn_g = (_rc == 0); }
                     }
                     if (_dn_g) {
                         #pragma omp atomic
@@ -7155,7 +7171,7 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
                     const unsigned char *db = wubu_inkling2_map_ptr_n(ctx, &L->down, dn_rows_tot * rb_dn);
                     const double t0 = in2_now();
                     const int rc = wubu_vk_q20_group_m(L->down.file_offset, db, (int) dn_rows_tot,
-                                                       DFF, idx, nexp, d, npos, xs, yl);
+                                                       DFF, idx, nexp, d, npos, xs, yl, L->down.info ? L->down.info->ggml_type : -1);
                     const double tl = in2_now() - t0;
                     int cpu_bad = 0;
                     double mx = 0.0, scale = 0.0;
@@ -7182,12 +7198,12 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
                     if (rc == 0) {
                         const int rep = getenv("IN2_Q20M_REP") ? atoi(getenv("IN2_Q20M_REP")) : 20;
                         const double t_w0 = in2_now();
-                        (void) wubu_vk_q20_group_m(L->down.file_offset, db, (int) dn_rows_tot, DFF, idx, nexp, d, npos, xs, yl);
+                        (void) wubu_vk_q20_group_m(L->down.file_offset, db, (int) dn_rows_tot, DFF, idx, nexp, d, npos, xs, yl, L->down.info ? L->down.info->ggml_type : -1);
                         const double warm = in2_now() - t_w0;
                         const double t_l0 = in2_now();
                         int last_rc = 0;
                         for (int r = 0; r < rep; ++r)
-                            last_rc = wubu_vk_q20_group_m(L->down.file_offset, db, (int) dn_rows_tot, DFF, idx, nexp, d, npos, xs, yl);
+                            last_rc = wubu_vk_q20_group_m(L->down.file_offset, db, (int) dn_rows_tot, DFF, idx, nexp, d, npos, xs, yl, L->down.info ? L->down.info->ggml_type : -1);
                         const double lane_s = (in2_now() - t_l0) / (double) rep;
                         (void) last_rc;
                         const double t_c0 = in2_now();

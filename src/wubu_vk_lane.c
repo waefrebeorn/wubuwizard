@@ -1534,7 +1534,7 @@ static pthread_mutex_t g_vk_lane_mtx = PTHREAD_MUTEX_INITIALIZER;
  *   -12 n_pos out of range or staging capacity, -13 a pointer that does not match the layout. */
 int wubu_vk_q20_group_m(int64_t id, const void *rows, int n_rows_total, int n_in,
                         const int *idx, int n_exps, int n_out, int n_pos,
-                        const float *xs, float *ys)
+                        const float *xs, float *ys, int ty)
 {
     if (!wubu_vk_ready()) return -1;
     if (n_exps <= 0 || n_exps > VK_LANE_MAX_EXPS || n_in <= 0 || (n_in % 64) != 0 || n_in > VK_LANE_MAX_IN) return -2;
@@ -1552,9 +1552,13 @@ int wubu_vk_q20_group_m(int64_t id, const void *rows, int n_rows_total, int n_in
     const int nblk = n_in / 64;
     const double t0 = vk_now();
     memcpy(L.xq_map, xs, (size_t) n_exps * (size_t) n_pos * (size_t) n_in * sizeof(float));
+    /* Was hardcoded to 42 (nvfp4) while the pipeline below is slot 5 (q2_0) and the down tensor IS q2_0: the upload used one
+     * format's layout, the check demanded 42, and EVERY call declined into the CPU fallback. That constant, not the kernel,
+     * is why the down projection was 93% of expert time on the CPU. */
+    if (ty <= 0 || iq_slot(ty) < 0) return -14;
     entry *e = cache_get(id);
-    if (!e) e = cache_upload_iq(id, rows, 42, n_rows_total, n_in);
-    if (!e || e->ty != 42 || e->n_in != n_in || e->n_rows != n_rows_total) return -8;
+    if (!e) e = cache_upload_iq(id, rows, ty, n_rows_total, n_in);
+    if (!e || e->ty != ty || e->n_in != n_in || e->n_rows != n_rows_total) return -8;
     L.q_fill += vk_now() - t0;
     VkPipeline pipe = pipe_for(5);
     if (pipe == VK_NULL_HANDLE) return -9;

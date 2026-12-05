@@ -17886,3 +17886,29 @@ question is which type the down tensor actually carries.
 1152 is legal and the decline is a different guard (rows, or `VK_LANE_MAX_*`); if it is a 256-bound format then the fix is either a
 block-remainder path in the kernel or a repack of the down tensor's rows to the format the GPU path requires. Either way the prize is
 20 s of 21.6 s.
+### The down projection was gated off by TWO hardcoded assumptions; now reachable, and its parity is unresolved
+
+The down projection is 93.1% of expert work because it has never run on the card. Three separate reasons, all now found:
+
+1. `wubu_vk_q20_group_m` uploaded with a literal type **42** (nvfp4) and then required `e->ty == 42`, while the pipeline directly
+   below it is `pipe_for(5)` -- the q2_0 slot -- and the down tensor is **q2_0 (ty 8)**. Every call returned -8 and the caller
+   read that as "use the CPU". Fixed: the entry now takes the caller's `ty` and requires the entry to match it.
+2. The prefill path's own hook (`IN2_DN_GROUP`) is an env var that is never set, and it lives in lane 1, which prefill/decode never
+   enter -- `IN2_REACH` says `REACH lane=3` on every line.
+3. The decode path's hook (lane 3, line 937) required `getenv("IN2_DN_LANE") && dty == 40`: an unset env var AND nvfp4, on a
+   tensor that is q2_0. Widened to `(dty == 40 || dty == 8)`.
+
+**With the hook finally firing, the parity is NOT there** (prefix 8, `IN2_DN_LANE=1 IN2_DN_PARITY=1`):
+
+    DNPAR il=5 e=0 maxabs=2.003e+03 maxrel=5.248e-02 at=1712 card=-15393.8135 cpu=-17397.082
+    DNPAR-3WAY at=1712 exact=-5782.96158 card=-15393.8135 cpu=-17397.082
+    DNPAR-TAILZERO maxabs=3.334e+04 maxrel=1.574e+00 (full was 5.248e-02)
+
+Three independent decoders disagree, and **the card is closer to the third opinion than the CPU oracle is** (`|card-exact| = 9.6e3`
+against `|cpu-exact| = 1.16e4`). Zeroing the 1152-1152 tail makes the match 30x worse, which rules out the obvious super-block-tail
+hypothesis and points instead at this specific shape: `DFF = 1152 = 18 x 64` blocks exactly, so the block count is exact and the fault
+is inside the q2_0 decode or its 18-block walk, not a partial block.
+
+**This is the highest-value open question in the engine** -- 20 s of 21.6 s of expert time is waiting on it -- and it now has a live
+instrument (`DNPAR`, `DNPAR-3WAY`, `DNPAR-TAILZERO`) rather than a dead hook. It must not be enabled by default until the three decoders
+agree; a 5% weight-level error would corrupt every token.
