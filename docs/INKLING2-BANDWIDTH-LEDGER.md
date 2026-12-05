@@ -17272,3 +17272,39 @@ this arc six times and the shader is now the seventh thing in the tree waiting o
 
 Next, in this order: (1) `pipe_ns` + `wubu_vk_iq_group_ns()` with the contract above, (2) parity: N=1 must be bit-identical to
 `iq2_group.spv`, then N=8 against eight single-position union launches on the same expert set, (3) only then the drag race.
+### CORRECTION: the reuse factor is 4, not 1 -- `iq2_group_np.comp` already IS the weight-stationary kernel
+
+Two commits ago I recorded "reuse factor = 1: the group shader is expert-correct and position-per-launch". **That was true of
+`iq2_group.comp` and false of the shader the union path actually dispatches.** `wubu_vk_iq_group_np` (lane.c:1173) dispatches
+`iq2_group_np.spv`, and that shader contains
+
+    void block_acc(uint wb, uint b, inout vec4 acc) {
+        const uvec4 q0 = p4[p4b+0u], ...;            // block payload loaded ONCE
+        grp_acc(q0.xy, d, g+0u, acc); ...            // eight groups, each dotting FOUR positions
+    }
+    vec4 acc = vec4(0.0);
+    for (uint b = b0; b < b1; ++b) block_acc(sbase + b, b, acc);
+    y[ordinal] = t.x; y[pc4.ystride + ordinal] = t.y; ...   // four positions out
+
+and its `expo[ex]` holds the row base with **no position packed in it** (`(expo[ex] + row) * nblk`). So the structure I "designed"
+in this arc -- load once, decode once, dot N positions, write N outputs -- is the structure that has been shipping, at N=4.
+
+**What that changes:**
+1. My "the 39x needs a weight-stationary kernel" framing is void as a discovery. It needs a weight-stationary kernel with a
+   LARGER N, which is a different and much smaller claim.
+2. `iq2_group_ns.comp` is not a new design, it is an N=4 -> N=8/16 extension of `_np`, and the covenant is explicit that a second
+   copy is the wrong answer: the honest version is to extend `_np` or to justify `_ns` by beating it. As it stands `_ns` is a
+   near-duplicate with a bigger accumulator, which is exactly what should be avoided.
+3. **The measured union slowness is now attributable to the kernel, not to missing reuse.** `_np` reuses 4 and still loses to the
+   per-token CPU path (n=64: 12.1 s vs 7.8 s; n=256: 39.2 s vs 22.6 s). So the question is no longer "where is the reuse" but
+   "why does a 4-wide stationary kernel lose to scalar CPU dots" -- candidates: decode cost per block (grid lookups + sign logic
+   dominate the 32 int8 MACs per position), register pressure from vec4 accumulators + the shared transpose, and the shared
+   `part0..part3` reduction barrier.
+
+**What survives from the last three commits:** the f16 GEMM parity (2.884e-04) and its 4.4x slab drag race are unaffected facts,
+with the fan-out caveat already recorded; the stride arithmetic for a multi-position kernel is verified against the host
+(`ab`/`sb`); the `_ns` shader compiles and is correctly unwired.
+
+**Next step, revised:** measure `_np`'s split between decode and dot on one block. If decode dominates, N=8 pays and `_ns` earns
+its place as an extension; if it does not, `_ns` is deleted and `_np` is re-examined instead of duplicated. That measurement
+decides whether the file I added last commit should exist.
