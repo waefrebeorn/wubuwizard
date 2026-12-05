@@ -18648,3 +18648,17 @@ move the wall: the down is 92 % of a 5.66 s run either way.
 The lever is now precisely located: **`dot_row_q2_0` runs at 0.36 GFLOPS**, ~100x off what one core can do with SIMD, and that single
 routine is 92 % of prefill. Neither threading it, batching it, nor moving it to the card has changed that, because all three preserve
 the inner loop.
+### The down already runs AVX2, and it is neither arithmetic- nor bandwidth-bound. That points at the caller.
+
+`dot_row_q2_0` (`src/wubu_dequant_fp4.c:286`) dispatches on `__builtin_cpu_supports("avx2")` with `WUBU_X86_DISPATCH` defined in-file
+at `:239`, so the scalar `_ref` is not what runs. The live kernel (`:248`) is a sane 64-element-block AVX2 FMA loop -- 8 iterations of
+shift/mask/cvt/FMA with one horizontal reduction per block.
+
+Arithmetic says it should be far faster than measured: per expert the down reads 2304 rows x 324 B = **746 KB** and does 2.65 MMAC. At
+prefix 32 that is 8 experts x 746 KB = 6 MB per token, 190 MB per pass -- and the measured `dn` of 3.739 s over that traffic is **51
+MB/s**. DRAM does 50 GB/s; one core does several GFLOPS. So the down is running ~1000x below memory bandwidth AND ~30x below what
+this ARITHMETIC INTENSITY allows (3.5 MAC/byte, i.e. a ~175 GFLOPS ceiling at 50 GB/s).
+
+Neither limit explains it, which leaves per-call and per-row overhead -- the shape of the caller, not the inner loop. That is where the
+next measurement goes: count rows visited versus wall time for ONE down call, rather than reasoning about the loop from its source.
+Every lever tried so far (threading it, batching it, moving it to the card) preserved the caller and therefore moved nothing.
