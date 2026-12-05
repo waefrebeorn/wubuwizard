@@ -6846,10 +6846,17 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
                         xt[(size_t) k * (size_t) n_tok + (size_t) tt] = in2_f32_to_f16(x[(size_t) tt * (size_t) d + (size_t) k]);
                 extern int wubu_vk_gemm_f16_ready(void);
                 const int gready = wubu_vk_gemm_f16_ready();
+                /* Interleaved drag race, both sides in the same process on the same slab: the GEMM includes its weight upload
+                 * (streaming slabs is the real prefill cost -- a visit is a new slab), the host side is the per-token product
+                 * the engine computes today, run the same number of times. */
+                const double _t_g0 = in2_now();
                 const int gok = wubu_vk_gemm_f16(wf, xt, n_rows, d, n_tok, yf);
+                const double _t_gpu = in2_now() - _t_g0;
+                double _t_host = 0.0;
                 fprintf(stderr, "GEMMF16GUARD ready=%d n_rows=%d nn=%d n_in=%d mod32=%d\n", gready, n_rows, n_tok, d, d % 32);
                 double mx = 0.0, sc = 0.0;
                 int ncmp = 0;
+                const double _t_h0 = in2_now();
                 for (int tt = 0; tt < n_tok; ++tt) {
                     if (in2_matvec_quant(ctx, &L->gate_up, 0, x + (size_t) tt * (size_t) d, n_rows, d, refr)
                             != WUBU_INKLING2_OK) continue;
@@ -6863,8 +6870,11 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
                         if (bb > sc) sc = bb;
                     }
                 }
-                fprintf(stderr, "GEMMF16 il=%d ok=%d ty=%d n_rows=%d n_in=%d nn=%d cmp=%d maxabs=%.3e rel=%.3e\n",
-                        il, gok, tyg, n_rows, d, n_tok, ncmp, mx, sc > 0.0 ? mx / sc : 0.0);
+                _t_host = in2_now() - _t_h0;
+                fprintf(stderr, "GEMMF16 il=%d ok=%d ty=%d n_rows=%d n_in=%d nn=%d cmp=%d maxabs=%.3e rel=%.3e "
+                        "gpu=%.3fs host=%.3fs speedup=%.2fx\n",
+                        il, gok, tyg, n_rows, d, n_tok, ncmp, mx, sc > 0.0 ? mx / sc : 0.0,
+                        _t_gpu, _t_host, _t_host > 0.0 ? _t_host / _t_gpu : 0.0);
             }
             free(scr); free(wf); free(xt); free(yf); free(row); free(refr);
         }

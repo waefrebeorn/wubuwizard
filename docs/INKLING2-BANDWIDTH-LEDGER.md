@@ -17126,3 +17126,24 @@ Both were invisible to the bench, which uses shapes that satisfy the shader.
 call it. What it does NOT yet establish is that it is FASTER end-to-end -- the probe pays 256 host matvecs for its reference.
 Next: time the two sides on the same slab (one GEMM vs 256 host products), which is the actual drag race for prefill, and only
 then move the gate_up call site onto it.
+### Drag race on one gate_up slab: the stationary GEMM is 4.4x the host products, upload included
+
+Three interleaved pairs, same process, same real slab, `nn=256`, GEMM timed WITH its 10.6 MB weight upload (a prefill visit streams
+a new slab, so including it is the honest cost), host side = the same 256 per-token products the engine computes today:
+
+    pair 1   gpu 0.009 s   host 0.036 s   3.88x
+    pair 2   gpu 0.008 s   host 0.035 s   4.37x
+    pair 3   gpu 0.008 s   host 0.035 s   4.51x      rel 2.884e-04 in all three, maxabs identical
+
+1.36 G MACs in 8 ms = **170 G MAC/s**, above the bench's 104.8 for the same reason batching exists: the upload amortises over 256
+tokens instead of 1650. The earlier bench number was a floor, not a ceiling.
+
+**Projection to end-to-end, stated as arithmetic rather than hope.** A layer-visit is 8 experts of gate_up: host 8 x 0.035 = 0.28 s
+vs 8 x 0.008 = 0.064 s, so ~0.22 s saved per visit, ~5.2 s over 24 layers, on a prefill that currently takes 22.6 s at n=256.
+Even with `down` added, that is ~1.5-2x end-to-end -- NOT 39x. The 39x is not reachable by moving MoE alone, because attention
+(`in2_layer_full_seq`, per-token matvecs) and the per-token loop shape are untouched by it. Saying this now, before wiring, so
+the wiring is judged against the right expectation: this buys a factor of 1.5-2 on prefill and removes the biggest single
+per-token map, and the remaining gap is attention's shape, not the experts'.
+
+Next: move the gate_up call site onto the GEMM for n_tok >= 256, keep the host path as the fallback below that (the kernel
+declines anyway), then measure end-to-end at 256 against 22.6 s and check id 68014 still comes out.
