@@ -213,13 +213,13 @@ float grp(uvec2 qw, float d, uint ls_lo, uint ls_hi, uint gidx) {
     return float(s0) * db0 * as_[gidx] + float(s1) * db1 * as_[gidx];
 }
 
-float one_block(uint wb, uint b) {
+float one_block(uint wb, uint b, uint gb) {
     const uint p4b = wb * 4u;
     const float d = wd[wb * 3u];
     /* scales is EIGHT bytes: two words, the second carrying groups 4..7. */
     const uint sc_lo = floatBitsToUint(wd[wb * 3u + 1u]);
     const uint sc_hi = floatBitsToUint(wd[wb * 3u + 2u]);
-    const uint g = b * 8u;
+    const uint g = gb + b * 8u;
     /* Every grp() reads its two words STRAIGHT FROM THE BUFFER. Holding four local uvec4 and passing uvec2(q0.x, q0.y)
      * out of them returned -0.070325 where the same eight terms written individually returned -0.265690 for the same
      * block; with no locals it agrees to 1.5e-07. Whatever the compiler does with four live uvec4 feeding eight two-word
@@ -251,17 +251,23 @@ void main() {
     const uint lane = tid % SPLIT;
     const uint nblk = pc2.nblk;
     const uint ordinal = ex * pc2.n_out + row;          /* where this row's answer goes */
-    const uint sbase = (expo[ex] + row) * nblk;
+    /* expo carries the expert's row base in the low 24 bits and, in a union launch, the POSITION its activation
+     * belongs to in the top 8 bits. Without the mask the position byte is added to the ROW BASE, which pushes sbase
+     * past the weights for every entry after the first -- the rows then read as zero (robust buffer access), which is
+     * exactly the maxrel = 1.0 signature this lane keeps producing. A single-position launch packs 0, so the
+     * expression reduces to the original bit for bit. */
+    const uint sbase = ((expo[ex] & 0xFFFFFFu) + row) * nblk;
+    const uint gb = (expo[ex] >> 24u) * (nblk * 8u);
     const uint q = nblk / uint(SPLIT);
     const uint b0 = lane * q;
     const uint b1 = (lane == uint(SPLIT) - 1u) ? nblk : (lane + 1u) * q;
     float acc0 = 0.0, acc1 = 0.0;
     uint b = b0;
     for (; b + 2u <= b1; b += 2u) {
-        acc0 += one_block(sbase + b, b);
-        acc1 += one_block(sbase + b + 1u, b + 1u);
+        acc0 += one_block(sbase + b, b, gb);
+        acc1 += one_block(sbase + b + 1u, b + 1u, gb);
     }
-    for (; b < b1; ++b) acc0 += one_block(sbase + b, b);
+    for (; b < b1; ++b) acc0 += one_block(sbase + b, b, gb);
     gpart[tid] = acc0 + acc1;
     barrier();
     if (lane == 0u) {

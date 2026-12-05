@@ -6761,6 +6761,14 @@ in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\
                         #pragma omp critical(in2_gu_np)
                         { _wok = in2_moe_gpu_group_u(ctx, &L->gate_up, _ix, nb, Xe, Wd, d, n_og3, gty_g, _ex, nb, nb) > 0; }
                         if (_wok) {
+                            { /* the INPUT itself: if a bucket row is all zero the card is right to answer zero */
+                              fprintf(stderr, "XROW ty=%d e=%d nb=%d", gty_g, e, nb);
+                              for (int _p = 0; _p < nb && _p < 4; ++_p) {
+                                  double mx = 0;
+                                  for (int i = 0; i < d; ++i) { const double v = fabs((double) Xe[(size_t) _p * d + i]); if (v > mx) mx = v; }
+                                  fprintf(stderr, " p%d=%.3e", _p, mx);
+                              }
+                              fprintf(stderr, "\n"); }
                             { extern float wubu_vk_out_probe(int);
                               fprintf(stderr, "CANARYW e=%d nb=%d", e, nb);
                               for (int _k = 0; _k < nb && _k < 8; ++_k)
@@ -6803,6 +6811,36 @@ in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\
                                 }
                                 free(_x2); free(_o2);
                             }
+                            /* DISCRIMINATOR 3: position 1 = NEGATION of position 0. Three outcomes with three meanings:
+                             * entry1 == -entry0 -> position 1's own activation AND scale are read correctly;
+                             * entry1 == +entry0 -> the kernel is reading position 0's data for entry 1;
+                             * entry1 == 0       -> a factor is zero (the scale hypothesis). */
+                            if (nb >= 2) {
+                                float *_x3 = (float *) malloc(sizeof(float) * 2u * (size_t) d);
+                                float *_o3 = (float *) malloc(sizeof(float) * 2u * (size_t) n_og3);
+                                int _p3[2] = { 0, 1 }, _e3[2] = { e, e };
+                                int _ok4 = 0;
+                                if (_x3 && _o3) {
+                                    memcpy(_x3, Xe, sizeof(float) * (size_t) d);
+                                    for (int i = 0; i < d; ++i) _x3[d + i] = -Xe[i];
+                                    #pragma omp critical(in2_gu_np)
+                                    { _ok4 = in2_moe_gpu_group_u(ctx, &L->gate_up, _e3, 2, _x3, _o3, d, n_og3,
+                                                                 gty_g, _p3, 2, 2) > 0; }
+                                    if (_ok4) {
+                                        double mneg = 0, mpos = 0, s3 = 0;
+                                        for (int i = 0; i < n_og3; ++i) {
+                                            const double a0 = (double) _o3[i], a1 = (double) _o3[(size_t) n_og3 + i];
+                                            if (fabs(a1 + a0) > mneg) mneg = fabs(a1 + a0);
+                                            if (fabs(a1 - a0) > mpos) mpos = fabs(a1 - a0);
+                                            if (fabs(a0) > s3) s3 = fabs(a0);
+                                        }
+                                        fprintf(stderr, "NEG e=%d |e1+e0|maxrel=%.3e |e1-e0|maxrel=%.3e e0=%.6g e1=%.6g\n",
+                                                e, s3 > 0 ? mneg / s3 : 0.0, s3 > 0 ? mpos / s3 : 0.0,
+                                                (double) _o3[0], (double) _o3[n_og3]);
+                                    }
+                                }
+                                free(_x3); free(_o3);
+                            }
                             /* DISCRIMINATOR: two entries that are the SAME expert at the SAME position. If entry 1 is
                              * still zero the kernel is not running for ex >= 1 at all; if it equals entry 0 the kernel
                              * runs and the fault is reading a non-zero activation position. Same weights, same
@@ -6838,8 +6876,8 @@ in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\
                                     if (dd > ma) ma = dd;
                                     if (fabs((double) Ge[(size_t) p * n_og3 + i]) > sc) sc = fabs((double) Ge[(size_t) p * n_og3 + i]);
                                 }
-                                fprintf(stderr, "WIDE e=%d nb=%d pos=%d maxabs=%.4e maxrel=%.3e wide0=%.6g tok0=%.6g\n",
-                                        e, nb, p, ma, sc > 0 ? ma / sc : 0.0, (double) Wd[(size_t) p * n_og3],
+                                fprintf(stderr, "WIDE ty=%d e=%d nb=%d pos=%d maxabs=%.4e maxrel=%.3e wide0=%.6g tok0=%.6g\n",
+                                        gty_g, e, nb, p, ma, sc > 0 ? ma / sc : 0.0, (double) Wd[(size_t) p * n_og3],
                                         (double) Ge[(size_t) p * n_og3]);
                             }
                         }

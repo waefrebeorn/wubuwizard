@@ -342,8 +342,8 @@ float grp(uint wb, uint g, uint ib) {
     return (float(s0) * db0 + float(s1) * db1) * as_[g + ib];
 }
 
-float one_block(uint wb, uint b) {
-    const uint g = b * 8u;
+float one_block(uint wb, uint b, uint gb) {
+    const uint g = gb + b * 8u;
     return grp(wb, g, 0u) + grp(wb, g, 1u) + grp(wb, g, 2u) + grp(wb, g, 3u)
          + grp(wb, g, 4u) + grp(wb, g, 5u) + grp(wb, g, 6u) + grp(wb, g, 7u);
 }
@@ -365,17 +365,23 @@ void main() {
     const uint lane = tid % SPLIT;
     const uint nblk = pc2.nblk;
     const uint ordinal = ex * pc2.n_out + row;          /* where this row's answer goes */
-    const uint sbase = (expo[ex] + row) * nblk;
+    /* expo carries the expert's row base in the low 24 bits and, in a union launch, the POSITION its activation
+     * belongs to in the top 8 bits. Without the mask the position byte is added to the ROW BASE, which pushes sbase
+     * past the weights for every entry after the first -- the rows then read as zero (robust buffer access), which is
+     * exactly the maxrel = 1.0 signature this lane keeps producing. A single-position launch packs 0, so the
+     * expression reduces to the original bit for bit. */
+    const uint sbase = ((expo[ex] & 0xFFFFFFu) + row) * nblk;
+    const uint gb = (expo[ex] >> 24u) * (nblk * 8u);
     const uint q = nblk / uint(SPLIT);
     const uint b0 = lane * q;
     const uint b1 = (lane == uint(SPLIT) - 1u) ? nblk : (lane + 1u) * q;
     float acc0 = 0.0, acc1 = 0.0;
     uint b = b0;
     for (; b + 2u <= b1; b += 2u) {
-        acc0 += one_block(sbase + b, b);
-        acc1 += one_block(sbase + b + 1u, b + 1u);
+        acc0 += one_block(sbase + b, b, gb);
+        acc1 += one_block(sbase + b + 1u, b + 1u, gb);
     }
-    for (; b < b1; ++b) acc0 += one_block(sbase + b, b);
+    for (; b < b1; ++b) acc0 += one_block(sbase + b, b, gb);
     gpart[tid] = acc0 + acc1;
     barrier();
     if (lane == 0u) {

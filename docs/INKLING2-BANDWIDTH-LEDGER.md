@@ -18537,3 +18537,38 @@ Note this is the same family as the earlier `maxrel = 1.0` findings: a value tha
 instrument is a dedicated debug binding (never a region of a shared buffer, per the lesson above) that reports, for row 0 of each
 entry, `gb`, `a[gb*8]`, `as_[gb]` and the per-entry block sum -- three floats and an index per entry, written where no other call can
 touch them.
+### ROOT CAUSE of the wide form: two of the four IQ shaders never implemented the position byte. Fixed. And batching is slower, not faster.
+
+**The defect.** `expo` packs the expert's row base in the low 24 bits and the position in the top 8. `iq2_group.comp` (ty 16) and
+`iq1s_group.comp` (ty 19) mask it: `sbase = ((expo & 0xFFFFFF) + row) * nblk; gb = (expo >> 24) * (nblk*8)`.
+`iq2xs_group.comp` (ty 17) and `iq2s_group.comp` (ty 22) had `sbase = (expo[ex] + row) * nblk` -- **no mask and no position base at
+all**. So for those two types the position byte was added to the ROW BASE, pushing `sbase` past the weights; the reads then hit
+nothing and robust buffer access returns zero. That is the exact `maxrel = 1.0`, "exactly zero, not a small error" signature.
+
+Proof, by typing every mismatching bucket:
+
+    WIDE ty=16  407 buckets    0 mismatches
+    WIDE ty=19  161 buckets    0 mismatches
+    WIDE ty=17  355 buckets  247 mismatches      <-- no position support
+    WIDE ty=22  148 buckets  104 mismatches      <-- no position support
+
+After giving both shaders the same masked `sbase`, a `gb` base, and `one_block(wb, b, gb)` with `g = gb + b*8`:
+**1071 buckets, 0 mismatches, all four types**, `both .spv` rebuilt clean. Default path unchanged: `id=68014 logit=24.5231`.
+
+This is the ledger's own rule in shader form: *two slots can share a block layout and still not be the same kernel.* The union lane was
+correct for half the model's layers and silently zero for the other half, and nothing in the host code could have shown that.
+
+**And the batching premise is refuted by measurement.** Prefix 128:
+
+    true default         23.0697   12.501 s
+    batch                23.0219   15.135 s
+    batch + gu per-token 22.8090   13.470 s
+    batch + gu wide      22.7624   18.655 s    <-- ONE submission per bucket, 5.2 s SLOWER
+
+The ledger entry before this one predicted ~10.8 s from turning 23,254 submissions into 2,907. It is 18.7 s instead. The reasoning was
+wrong in the same way as before: 183.6 us per call is not a toll that vanishes when you batch, because the batch is 8x the work -- and
+with `omp critical` held for the whole call, one big submission holds the device lock eight times longer, so the other 23 threads idle
+for eight times as long. Small submissions let the threads pipeline their work through the one device; big ones serialise it.
+
+So: the union is now CORRECT for every type, the push-constant violation is gone, and the prefill win is still not here. `IN2_GU_WIDE`
+stays off. Per-token union gate_up (13.470 s) remains the best card path, against the default's 12.501 s.
