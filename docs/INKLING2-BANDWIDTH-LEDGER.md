@@ -16297,3 +16297,25 @@ collect discipline.
 
 Tooling kept: `IN2_UNION_WHY=1` now names the exact line any lane launch declined at. That is the instrument this arc was
 missing; four separate wrong conclusions would have been one line of output.
+### The 191 MB upload was a BUDGET, not a size limit -- and what is left
+
+`WUBU_VK_BUDGET_MB=7000` (default 5500) and the line-948 refusal disappears: the 191 MB down tensor uploads. So the lane can
+hold a whole layer's down projection; the refusal was the cache budget, not VRAM (7783 MiB free) and not an entry cap.
+
+What remains, measured with the new `UNIONWHY` hook half-built:
+
+    budget 5500  ->  IQWHY2 line 948 x392      (cache_upload_iq NULL: budget)
+    budget 7000  ->  line 948 silent, wrapper still returns 0
+
+`wubu_vk_iq_group_union` is `(begin ? collect(y) : 0)`, so the next question is which half is 0. The instrument to answer it is
+half-written: the patch that would print `begin= collect= pending_after=` did not match the function body (it is at 1732, not
+1036), so that run told us nothing new.
+
+Two honest notes on the way here:
+  * a 30 s run at budget 7000 with `rc2 >= 0` produced logit 24.6853 -- that is my own relaxation reading a decline as
+    success and consuming an uninitialised buffer. Reverted immediately; the flag stays OFF and the check is `rc2 > 0`.
+  * the batch path is still not faster and still not correct. What is now known is exactly which wall it is at: the cache
+    budget for the whole-tensor upload, and the begin/collect split inside the union wrapper.
+
+Next: instrument the wrapper at its real location (1732), get `begin=` and `collect=` in one line, then either fix the collect
+contract or move to per-expert slice upload (1.49 MB) which sidesteps the budget entirely.

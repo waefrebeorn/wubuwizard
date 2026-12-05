@@ -7014,7 +7014,7 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
                 const int rc2 = wubu_vk_iq_group_union((int64_t) L->down.file_offset,
                         wubu_inkling2_map_ptr_n(ctx, &L->down, (size_t) dn_rows * (size_t) rb), 40,
                         dn_rows, DFF, mv_idx, mv_pos, mv_ne, mv_ne, d, mv_act, mv_eo);
-                if (rc2 > 0) mv_ready = 1; else mv_ok = 0;   /* 1 = submitted, 0 = declined (see iq_begin_impl) */
+                if (rc2 > 0) mv_ready = 1; else mv_ok = 0;   /* 1 = submitted, 0 = declined (IN2_UNION_WHY names the line) */
                 if (mv_ready && getenv("IN2_MV_PARITY")) {
                     /* Two-level parity on ONE entry: (1) is mv_act the same swiglu the CPU lane builds, and (2) does the
                      * card's down match a CPU dot over that same activation? That separates staging from kernel, which a
