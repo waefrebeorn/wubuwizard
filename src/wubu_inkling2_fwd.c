@@ -1397,7 +1397,9 @@ static int in2_ty_verified(int ty)
     const char *only = getenv("IN2_TY_ONLY");   /* isolate one type when a new kernel disagrees end to end */
     if (only) return ty == atoi(only);
     switch (ty) {
-        case 8: case 12: case 13: case 14: case 16: case 17: case 18: case 19: case 21: case 22:
+        case GGML_TYPE_Q8_0: case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_Q6_K:
+        case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ3_XXS: case GGML_TYPE_IQ1_S:
+        case GGML_TYPE_IQ3_S: case GGML_TYPE_IQ2_S:
         case 23: case 29: case 40: case 42: return 1;
         default: return 0;
     }
@@ -4428,8 +4430,8 @@ gpu_q_skip:;
             }
         }
     }
-    if (ty == 18 && (n_in % 256) == 0 && n_out > 0 && getenv("IN2_NO_I3KERN") == NULL) {
-        const int64_t rb18 = gguf_raw_size(18, n_in);
+    if (ty == GGML_TYPE_IQ3_XXS && (n_in % 256) == 0 && n_out > 0 && getenv("IN2_NO_I3KERN") == NULL) {
+        const int64_t rb18 = gguf_raw_size(GGML_TYPE_IQ3_XXS, n_in);
         if (rb18 > 0) {
             unsigned char *slab18 = (unsigned char *)malloc((size_t)rb18 * (size_t)n_out);
             if (slab18) {
@@ -4459,7 +4461,7 @@ gpu_q_skip:;
                             }
                         }
                     }
-                    in2_gemv_rows(nt, n_in, n_out, rb18, src, X, Y, in2_dot_iq3_xxs_row, 18);
+                    in2_gemv_rows(nt, n_in, n_out, rb18, src, X, Y, in2_dot_iq3_xxs_row, GGML_TYPE_IQ3_XXS);
                     free(slab18);
                     return WUBU_INKLING2_OK;
                 }

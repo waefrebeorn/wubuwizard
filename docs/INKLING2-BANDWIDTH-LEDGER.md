@@ -19174,3 +19174,17 @@ Verified: n=8 `id=68014 logit=24.5231`.
 This is the root of the whole hardcoding class in this engine, and it is now closed for the types the engine actually runs:
 adding a format means adding an enum member, and every switch that forgets it fails to compile instead of silently falling
 through to a default slot.
+### Type 18 was the one id the ratchet scored as geometry, because 18 is both IQ3_XXS and Q2_0's block size
+
+The checker's scored set and the ggml type space overlap at exactly one number: 18. `GEOMETRY` includes 18 because Q2_0 packs
+18 bytes per 64 weights, and `enum ggml_type` uses 18 for IQ3_XXS. So `case 18:` and `ty == 18` were scored as hardcoded
+geometry -- and they are not; they are type ids.
+
+Now written as `GGML_TYPE_IQ3_XXS`: the two guards, the `gguf_raw_size` call, the kernel-arg, and the `case` list, which used
+raw integers for ten types and now names all ten.
+
+Verified: n=8 `id=68014 logit=24.5231` unchanged.
+
+Ratchet: `wubu_inkling2_fwd.c` 89 -> 85, total 140 -> 136. Note what this does NOT claim: the enum work on NVFP4/Q2_0 moved the
+ratchet by zero, because 40 and 42 were never in the scored set. Naming them was still the correct fix -- the metric was blind
+to it, which is the honest way round: fix the tree, then let the gate catch up, never the reverse.
