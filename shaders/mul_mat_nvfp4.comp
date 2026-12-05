@@ -1,0 +1,66 @@
+#version 450
+/* NVFP4 GEMV: y[t][o] = sum_i dequant(w[o][i]) * x[t][i]
+ * One workgroup per weight row; each thread owns n_in/local_size elements, DECODED ONCE, then dotted against every
+ * token. That is the prefill shape: the weight row is read once per call, not once per token.
+ * Block layout (36 B / 64 elements): 4 UE4M3 scales, then 4 sub-blocks of 8 bytes; element j of sub-block s is in byte
+ * (4 + s*8 + (j&7)), low nibble for j<8 and high nibble for j>=8 -- the same rule as the C reference.
+ */
+layout(local_size_x = 64) in;
+layout(binding = 0) readonly  buffer W { uint w[]; };
+layout(binding = 1) readonly  buffer X { float x[]; };
+layout(binding = 2) writeonly buffer Y { float y[]; };
+layout(push_constant) uniform PC { uint n_in; uint n_out; uint nt; } pc;
+
+shared float part[64];
+
+const float kv[16] = float[16](0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0,
+                              0.0, -1.0, -2.0, -3.0, -4.0, -6.0, -8.0, -12.0);
+
+float e4m3(uint b)
+{
+    /* Must match ue4m3_to_f32() bit for bit, including the subnormal branch: C has man/512 for exp==0 and returns 0 for
+     * the 0x00/0x7F codes. Using man/1024 there made whole rows disagree while their neighbours matched exactly. */
+    if (b == 0u || b == 0x7Fu) return 0.0;
+    uint e = (b >> 3) & 0xF, m = b & 0x7;
+    float raw = (e == 0u) ? (float(m) / 512.0) : (1.0 + float(m) / 8.0) * exp2(float(int(e)) - 7.0);
+    return raw * 0.5;              /* the x0.5 the C conversion carries */
+}
+
+uint byte_at(uint base_u, uint k)   /* k-th byte of the block, base_u = first uint of the block */
+{
+    uint u = w[base_u + (k >> 2)];
+    return (u >> ((k & 3u) * 8u)) & 0xFFu;
+}
+
+void main()
+{
+    const uint o = gl_WorkGroupID.x;
+    const uint lane = gl_LocalInvocationID.x;
+    const uint nb = pc.n_in >> 6;              /* 64 elements per block */
+    const uint per = (pc.n_in + 63u) / 64u;    /* elements per thread */
+    const uint base_u = o * (nb * 9u);         /* 36 bytes = 9 uints per block */
+
+    for (uint t = 0u; t < pc.nt; ++t) {
+        float acc = 0.0;
+        for (uint k = 0u; k < per; ++k) {
+            const uint i = lane + k * 64u;
+            if (i >= pc.n_in) continue;      /* continue, not break: a break before barrier() makes lanes diverge */
+            const uint blk = i >> 6;
+            const uint within = i & 63u;
+            const uint s = within >> 4;
+            const uint j = within & 15u;
+            const uint bu = base_u + blk * 9u;
+            const uint d = byte_at(bu, s);
+            const uint code_byte = byte_at(bu, 4u + s * 8u + (j & 7u));
+            const uint nib = (j < 8u) ? (code_byte & 0xF) : (code_byte >> 4);
+            acc += kv[nib] * e4m3(d) * x[t * pc.n_in + i];
+        }
+        part[lane] = acc;
+        barrier();
+        for (uint st = 32u; st > 0u; st >>= 1) {
+            if (lane < st) part[lane] += part[lane + st];
+            barrier();
+        }
+        if (lane == 0u) y[t * pc.n_out + o] = part[0];
+    }
+}

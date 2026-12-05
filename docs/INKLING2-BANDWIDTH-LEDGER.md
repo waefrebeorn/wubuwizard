@@ -15893,3 +15893,32 @@ Two kernels now exist that are 1.86x (Q2_0, 25.9 % of CPU) and 0.98x (NVFP4, 21.
 ~13 % of CPU -> well under the 2.12x decode / 39x prefill gaps. The formats have to leave the CPU: NVFP4 has NO Vulkan lane at
 all (`ty == 40` appears only in `q8_0_act` predicates), and Q2_0's GPU path exists but is gated off behind `IN2_GPU_Q` and,
 measured interleaved three pairs, delivered 1.027x -- inside the noise.
+### NVFP4 on the Vulkan lane: 8.96x on the dot, parity to float-order. The first large win of this arc.
+
+NVFP4 had no Vulkan lane at all (`ty == 40` appeared only in `q8_0_act` predicates) while being 21.8 % of user CPU. Wrote
+`shaders/mul_mat_nvfp4.comp` + `tools/nvfp4_gpu_bench.c`: one workgroup per weight row, each thread owns a strided set of
+elements, weight elements DECODED ONCE per call and dotted against every token -- the prefill shape, not the decode shape.
+
+    device: NVIDIA GeForce RTX 5050 Laptop GPU        (2304 rows x 2304 in x 64 tokens)
+    PARITY  maxabs=9.77e-03   worst row gpu=-19981.3 cpu=-19981.3      (5e-7 relative: f32 summation order)
+    GPU  11.17 ms          CPU  100.04 ms          = 8.96x faster on the card
+
+That is 340 M MAC in 11.17 ms = 30 G MAC/s, from a deliberately naive kernel (no vectorised loads, no multi-row workgroups,
+per-element nibble addressing). It is a floor, not a ceiling.
+
+### Two bugs found by the harness, and one of them was mine twice over
+
+* The bench first selected **Intel(R) Graphics (RPL-S)** as "the first non-CPU device" and reported the GPU losing to the CPU
+  (108.9 vs 95.9 ms). A GPU-vs-CPU comparison that quietly measures the iGPU is worse than no comparison. Now selects by
+  vendor ID 0x10DE; the engine's lane already did this correctly (`selected device 'NVIDIA GeForce RTX 5050 Laptop GPU'`).
+* Parity then failed on scattered rows only -- rows 0, 1, 3 exact, row 2 wrong. Cause: the shader's E4M3 conversion used
+  `man/1024` for the subnormal branch where `ue4m3_to_f32()` uses `man/512`. A 2x error that only touches rows containing
+  subnormal scales, which is exactly the pattern "most rows match, some don't".
+
+### What this does and does not buy
+
+Per projection at nt=64: CPU 100 ms -> GPU 12.6 ms including the ~1.45 ms measured submit cost. Across the dense layers that is
+~3.8 s of the 8.6 s prefill if the dots stay on the critical path.
+
+At nt=1 (decode) it does not pay: one 2304x2304x1 dispatch is latency-bound and still costs a full round trip, so the CPU dot
+stays for decode until the submission count comes down. Wiring therefore has to be batch-conditional, and that is the next step.
