@@ -18368,3 +18368,35 @@ launch per token with `idx` = the token's top-8 experts and `epos` NULL (single 
 That is a restructure of where the down is called -- it must move out of `in2_moe_expert_one` (one pair at a time) up to the layer
 level where the eight experts of a token are known together. Staged that way it also stops fighting the mutex, because there is one
 launch per token instead of eight.
+### The down lane is latency-bound, not compute-bound: 29 GFLOPS means the card is idle 99.97% of the time
+
+`IN2_VK_STATS` over a full prefix-128 run with `IN2_DN_LANE`:
+
+    inits=1 hits=23254          <-- 23,254 down launches in one prefill
+    wait=183.6 us/call
+
+23,254 x 183.6 us = **4.27 s of fence wait** inside a 14.5 s run -- 29% of it. Each call is one expert's down projection:
+DFF x d = 1152 x 2304 = 2.65 M multiply-adds = 5.3 MFLOP. At 183.6 us that is **29 GFLOPS**, against a card rated for over a
+hundred *tera*flops. So the kernel is not the problem and neither is the arithmetic: the device finishes and then sits idle behind a
+fence, 23,254 times.
+
+**The reference does the opposite, and this is the citation:** `llama.cpp`'s Vulkan backend builds a *list* of submissions and issues
+`queue.submit(submits, fence)` **once per graph** (`ggml/src/ggml-vulkan/ggml-vulkan.cpp:18384`, with the whole graph's nodes
+recorded into the command buffer first), and it handles every expert of a MoE layer inside a single `GGML_OP_MUL_MAT_ID` dispatch
+(`ggml-vulkan.cpp:14526`). One fence per graph, not one per expert. It also keeps a `queue_submit_mutex` (`:1061`) precisely because
+submission is serialised at the *queue*, not per operation -- which is the same constraint our `omp critical` is working around, by
+paying a full round-trip each time instead of queueing a batch.
+
+So the fix is not a faster kernel and not a different batch shape: it is **one submission for all eight experts of a token**, the
+shape gate_up already uses (`in2_moe_gpu_group(..., got=TOPK, ...)` at line 7885, which is why gate_up is 0.1% of expert time while
+the down is 93.5%).
+
+Concretely, the down call at `wubu_inkling2_fwd.c:947` is `in2_moe_gpu_group(ctx, &L->down, &e, 1, ak, ok, DFF, d, dty)` -- one
+expert, one activation, one fence -- and it must become one call carrying the token's eight experts with their eight activations.
+The lane already has the machinery for this shape: `wubu_vk_iq_group` opens a submission and `wubu_vk_iq_group_collect` closes it
+(the `in2_moe_card_open` path), so the work is to drive the down through that same open/collect pair with `n_entries = got`, one
+`(expert, activation)` per entry.
+
+Expected arithmetic, stated before the attempt so it can be wrong out loud: 23,254 launches / 8 = 2,907 launches x 183.6 us = 0.53 s,
+saving ~3.7 s of the 14.5 s, which would put the card path at ~10.8 s against the CPU's 13.08 s. If the open/collect route does not
+deliver that, the per-call latency is not queue latency but device execution, and the answer changes.
