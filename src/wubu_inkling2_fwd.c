@@ -7527,6 +7527,7 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
      * The routing for every token is already hoisted into up_idx/up_w/up_got before this loop, so no lane needs to change. */
     int mv_ok = 0, mv_ready = 0, mv_ne = 0;
     int *mv_idx = NULL, *mv_pos = NULL;
+    static int *s_mv_idx, *s_mv_pos, s_mv_cap; static float *s_mv_act, *s_mv_eo, *s_mv_gy;
     float *mv_act = NULL, *mv_eo = NULL, *mv_gy = NULL;
     const int mv_tyd = L->down.info ? (int) L->down.info->ggml_type : -1;
     const int mv_tygu = L->gate_up.info ? (int) L->gate_up.info->ggml_type : -1;
@@ -7570,14 +7571,24 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
         }
         for (int i = 0; i < d; ++i) out[(size_t)t * d + i] = 0.0f;
         in2_tk_zero += in2_now() - _zt;
-        if (t == 0 && getenv("IN2_MOE_BATCH_VK") && up_hoisted && n_tok >= 2 && mv_tyd == 40 && wubu_vk_iq_group_union) {
+        if (t == 0 && getenv("IN2_MOE_BATCH_VK") && up_hoisted && n_tok >= 2
+            && (mv_tyd == GGML_TYPE_NVFP4 || mv_tyd == GGML_TYPE_Q2_0) && wubu_vk_iq_group_union) {
             const int TK = TOPK;
-            mv_idx = (int *) malloc(sizeof(int) * (size_t) n_tok * TK);
-            mv_pos = (int *) malloc(sizeof(int) * (size_t) n_tok * TK);
-            mv_act = (float *) malloc(sizeof(float) * (size_t) n_tok * TK * DFF);
-            mv_eo  = (float *) malloc(sizeof(float) * (size_t) n_tok * TK * d);
-            mv_gy  = (float *) malloc(sizeof(float) * (size_t) n_tok * TK * 2 * DFF);
-            mv_ok = (mv_idx && mv_pos && mv_act && mv_eo && mv_gy);
+            /* Grown once and kept: this block runs at t==0 of EVERY layer, so allocating here meant ~50 MB
+             * malloc'd and first-touched 24 times per prefill -- 1.2 GB of page-fault churn inside the hottest
+             * path in the model, which is most of why the batched path measured 60 % slower than the default. */
+            if (s_mv_cap < n_tok) {
+                int *ni2 = (int *) realloc(s_mv_idx, sizeof(int) * (size_t) n_tok * TK);
+                int *np2 = (int *) realloc(s_mv_pos, sizeof(int) * (size_t) n_tok * TK);
+                float *na2 = (float *) realloc(s_mv_act, sizeof(float) * (size_t) n_tok * TK * DFF);
+                float *ne2 = (float *) realloc(s_mv_eo, sizeof(float) * (size_t) n_tok * TK * d);
+                float *ng2 = (float *) realloc(s_mv_gy, sizeof(float) * (size_t) n_tok * TK * 2 * DFF);
+                if (ni2 && np2 && na2 && ne2 && ng2) {
+                    s_mv_idx = ni2; s_mv_pos = np2; s_mv_act = na2; s_mv_eo = ne2; s_mv_gy = ng2; s_mv_cap = n_tok;
+                }
+            }
+            mv_idx = s_mv_idx; mv_pos = s_mv_pos; mv_act = s_mv_act; mv_eo = s_mv_eo; mv_gy = s_mv_gy;
+            mv_ok = (s_mv_cap >= n_tok && mv_idx && mv_pos && mv_act && mv_eo && mv_gy);
             int ne = 0;                                        /* entries packed contiguously, not n_tok x TK slots */
             for (int tt = 0; tt < n_tok && mv_ok; ++tt) {
                 const int gt = up_got[tt];
@@ -7609,9 +7620,9 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
             if (mv_ok) {
                 mv_ne = ne;
                 const int dn_rows = (int) (L->down.info->dims[1] * L->down.info->dims[2]);
-                const int rb = (int) gguf_raw_size(40, DFF);
+                const int rb = (int) gguf_raw_size(mv_tyd, DFF);
                 const int rc2 = wubu_vk_iq_group_union((int64_t) L->down.file_offset,
-                        wubu_inkling2_map_ptr_n(ctx, &L->down, (size_t) dn_rows * (size_t) rb), 40,
+                        wubu_inkling2_map_ptr_n(ctx, &L->down, (size_t) dn_rows * (size_t) rb), mv_tyd,
                         dn_rows, DFF, mv_idx, mv_pos, mv_ne, mv_ne, d, mv_act, mv_eo);
                 if (rc2 > 0) mv_ready = 1; else mv_ok = 0;   /* 1 = submitted, 0 = declined (IN2_UNION_WHY names the line) */
                 if (mv_ready && getenv("IN2_MV_PARITY")) {
@@ -7662,7 +7673,7 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
          * so this path fills `eo` and skips only the dot. Ending the body with `continue` here (the first attempt) skipped
          * the rest of the layer's work for that token and moved the logit from 23.2879 to 22.6991. */
         g_mv_eo = mv_eo; g_mv_on = mv_ready;
-        if (mv_ready && t == n_tok - 1) { free(mv_idx); free(mv_pos); free(mv_act); free(mv_gy); }
+
         /* Experts are independent, so the k loop is the natural parallel axis: with n_tok == 1 it is the only one
          * that gives a thread a whole contiguous expert block to stream, which is what this phase is bound by.
          * Each k writes its own g/act/eo slice, so nothing races, and the weighted sum stays a SERIAL loop in k

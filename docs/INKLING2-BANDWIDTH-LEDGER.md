@@ -19466,3 +19466,26 @@ The design that follows from the measurements already in this ledger:
 Next, in this order: (a) hoist those buffers and make the down type the tensor's type, (b) gate the union path against the same
 logit the default produces before any further timing, (c) then replace the per-token gate_up dispatch with expert-major grouping
 and n_pos = group size.
+### CORRECTION, and the isolation that replaces my guess
+
+I wrote above that "layer 0's down is ty 42, so the hardcoded 40 sends the batched path down a different numeric route". That is
+WRONG. The gate `mv_tyd == 40` was satisfied at layer 0 -- the union line printed `ok=1` there before my change -- so layer 0's
+down IS NVFP4. Changing the hardcoded literal to `mv_tyd` (correct regardless: a tensor's type belongs to the tensor) moved the
+logit not at all: 22.6531 before and after. The numeric split has another cause and I do not have it.
+
+What the fixes DID establish, by phase isolation at n=128 with IN2_PHASE=1:
+
+    default    mlp_moe=5.883  nt_impl=2.094   (sum 9.075 s)   logit 23.0697
+    BATCH_VK   mlp_moe=13.992 nt_impl=2.142   (sum 17.247 s)  logit 22.6531
+    every other phase identical: q 0.793/0.835  kv 0.405/0.408  attn 0.898/0.902  gate_wo 0.840/0.851
+
+So the whole 8.1 s of regression is inside the MoE, and it is not the CPU matvec (unchanged at 2.1 s). Hoisting the per-layer
+50 MB allocations -- a real fix, kept -- did not move it either (21.7 s after against 19.8 before, i.e. noise).
+
+That leaves the three stages the batch path adds or changes, none of which is instrumented separately: the per-token
+`in2_moe_gpu_group_u` submit, the immediate `wubu_vk_iq_group_collect` after each one, and the union down dispatch. Note the
+default's own MoE is already 7.255 s of which only 2.09 s is CPU arithmetic, i.e. ~5.2 s (41 ms/token) is round trips and
+staging -- so the submission count is the term to attack in BOTH paths, which is what the expert-major design fixes.
+
+Next attempt starts with a timer on each of those three stages, not another hypothesis. Two load-bearing facts are now settled:
+one submission costs ~779 us (measured), and the union path's regression is confined to the MoE phase (measured).
