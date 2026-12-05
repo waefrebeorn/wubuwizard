@@ -1141,10 +1141,12 @@ static int in2_moe_gpu_group_u(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *i
                     /* Chunked in NS_N=8: each launch walks its OWN eight positions from a contiguous slice of x and writes
                      * the same slice of G (stride got*n_out per position, which is exactly the y layout the kernel writes).
                      * One slab read now serves eight positions instead of _np's four. */
+                    static int ns_n_c = 0;
+                    if (!ns_n_c) { const char *_e = getenv("IN2_NSN"); ns_n_c = _e ? atoi(_e) : 8; if (ns_n_c < 1 || ns_n_c > 64) ns_n_c = 8; }
                     int ns_ok = 1, ns_chunks = 0;
-                    for (int base = 0; base < n_pos && ns_ok; base += 8) {
-                        const int np8 = (n_pos - base < 8) ? (n_pos - base) : 8;
-                        if (np8 != 8) { ns_ok = 0; break; }      /* a partial tail falls back rather than half-writing */
+                    for (int base = 0; base < n_pos && ns_ok; base += ns_n_c) {
+                        const int np8 = (n_pos - base < ns_n_c) ? (n_pos - base) : ns_n_c;
+                        if (np8 != ns_n_c) { ns_ok = 0; break; }  /* a partial tail falls back rather than half-writing */
                         ns_ok = wubu_vk_iq_group_ns(vid, vbase, ty, vrows, d, idx, got, n_out,
                                                     x + (size_t) base * (size_t) d,
                                                     np8, G + (size_t) base * (size_t) got * (size_t) n_out) > 0;

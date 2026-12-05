@@ -17461,3 +17461,29 @@ model. Recorded as the standing method for this kernel: compare kernels against 
    the transpose and the position loop is innocent.
 2. Only when N=1 is exact, raise to 2, then 8. The first N that breaks names the loop/indexing fault.
 3. Then, and only then, the drag race -- which the earlier flat-marginal result says may well show nothing.
+### Correction: the "module is not dispatched" inference was wrong; the defect is position 0 alone, in the shared path
+
+I recorded that three shader edits (astride 72->576, a canary writing 7.0, NS_N 8->1) left NSCMP bit-identical and therefore the
+module must not be dispatched. **That inference was wrong, and the truth is more useful:**
+
+- `float acc[NS_N]` and `shared float gpart[SPLIT*ROWS_PER_WG*NS_N]` differ only in a literal, so the SPIR-V instruction count -- and
+  therefore the module size -- is all but unchanged (22164 vs 22180 bytes). Size equality never proved staleness; `glslangValidator`
+  exits 0 and does write the file.
+- `NSCMP` compares `G[0 .. got*n_out)`, which is **position 0 only**. `astride` and `NS_N` affect positions 1..7 exclusively, so
+  position 0 is *expected* to be invariant under both. The canary was reverted before that run, so it is not part of this.
+- Therefore all three results were exactly what a correctly working probe produces, and my conclusion from them was backwards.
+
+**What the probe does establish, with no confound left:** at NS_N=1, on the same slab, same experts, same process, position 0 alone is
+`ns=-466703.19` against `np=252.57` (rel 1.001). A single position with identical inputs cannot differ because of the position loop,
+the position stride, or the chunking -- so the fault is in the code that is *shared even at N=1*: the 32-group decode (`g8w`/`g8dot`
+versus `g8p`), the per-group `db`/scale application, or the SPLIT-way shared transpose and reduction.
+
+The magnitude is the remaining clue: ~1850x too large is what reading an INT8 quantisation word as a float, or summing the same
+partial four times through a broken transpose, produces. Both are consistent with the shared-transpose suspicion.
+
+**Next discriminator, one line:** set `SPLIT=1` so the workgroup has a single partial per row and the shared transpose disappears from
+the computation. Re-run NSCMP.
+- If position 0 then matches `_np` to 1e-6, the **transpose/reduction** is the bug and the decode is proven correct.
+- If it still differs by ~1850x, the **decode or the scale application** is the bug and the transpose is innocent.
+
+This is the right order because each outcome eliminates a different half of the file, and it needs no new instrument.

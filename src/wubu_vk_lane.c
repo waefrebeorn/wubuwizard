@@ -1263,9 +1263,13 @@ static VkPipeline pipe_ns(int slot) {
 int wubu_vk_iq_group_ns(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
                         const int *idx, int n_exps, int n_out, const float *X, int n_pos, float *Y) {
     if (!wubu_vk_ready() || !getenv("IN2_NS")) return 0;
-    /* NS_N is baked into the shader. Handing it any other count writes a different number of output rows than the caller
-     * expects, so the count is a contract, not a hint: decline rather than silently do partial work. */
-    if (n_pos != 8) return 0;
+    /* NS_N is baked into the shader at build time (-DNS_N=...). Handing it any other count writes a different number of output
+     * rows than the caller expects, so the count is a contract, not a hint: decline rather than silently do partial work. The
+     * value must be kept in step with whatever shaders/iq2_group_ns.spv was compiled from, which is what IN2_NSN exists for --
+     * it lets N=1, 2, 8 be tested against the same code path instead of against three different callers. */
+    static int ns_n = 0;
+    if (!ns_n) { const char *_e = getenv("IN2_NSN"); ns_n = _e ? atoi(_e) : 8; if (ns_n < 1 || ns_n > 64) ns_n = 8; }
+    if (n_pos != ns_n) return 0;
     if ((size_t) n_pos * (size_t) (n_in / 4) > 65536u) return 0;
     const int slot = iq_slot(ty);
     if (slot < 0 || n_exps <= 0 || n_exps > VK_LANE_MAX_EXPS) return 0;
