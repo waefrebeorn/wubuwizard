@@ -44,7 +44,7 @@ static struct {
     VkDeviceMemory wfm, xfm, yfm;
     void *wfmap, *xfmap, *yfmap;
     VkDeviceSize wfcap, xfcap, yfcap;
-    const void *wf_last; int wf_last_rows, wf_last_in;
+    const void *wf_last; int wf_last_rows, wf_last_in; uint64_t wf_sig;
     int tile_m, tile_n;        /* geometry of the int8 pipeline that was loaded */
     int f16_tile_m, f16_tile_n;
     uint32_t mt_host;   /* HOST_VISIBLE|HOST_COHERENT index, chosen once at init */
@@ -269,9 +269,20 @@ int wubu_vk_gemm_f16(const uint16_t *w, const uint16_t *xt, int n_rows, int n_in
         G.wf = b0; G.xf = b1; G.yf = b2; G.wfm = m0; G.xfm = m1; G.yfm = m2;
         G.wfmap = p0; G.xfmap = p1; G.yfmap = p2;
     }
-    if (w != G.wf_last || n_rows != G.wf_last_rows || n_in != G.wf_last_in) {
+    /* The upload skip used to key on POINTER IDENTITY alone, so a caller that reuses one slab buffer for different tensors
+     * got the previous tensor's weights and no error -- the shape of bug that produces "the GEMM is numerically wrong"
+     * reports against a kernel that is fine. A strided 40-sample signature costs ~40 loads and closes it. */
+    uint64_t sig = 1469598103934665603ULL;
+    {
+        const size_t nw = (size_t) n_rows * (size_t) n_in;
+        for (int i = 0; i < 40; ++i) {
+            const size_t idx = nw ? ((size_t) i * (nw - 1u)) / 39u : 0u;
+            sig = (sig ^ (uint64_t) w[idx]) * 1099511628211ULL;
+        }
+    }
+    if (w != G.wf_last || sig != G.wf_sig || n_rows != G.wf_last_rows || n_in != G.wf_last_in) {
         memcpy(G.wfmap, w, (size_t) wsz);
-        G.wf_last = w; G.wf_last_rows = n_rows; G.wf_last_in = n_in;
+        G.wf_last = w; G.wf_sig = sig; G.wf_last_rows = n_rows; G.wf_last_in = n_in;
     }
     memcpy(G.xfmap, xt, (size_t) xsz);
 

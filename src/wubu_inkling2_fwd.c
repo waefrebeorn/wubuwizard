@@ -6425,6 +6425,13 @@ static int in2_matvec_quant_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, i
             const int have = msrc ? 1 : (whole && wubu_inkling2_read(ctx, &sh, whole, rb * n_out) == WUBU_INKLING2_OK);
             if (have) {
                 const unsigned char *src = msrc ? msrc : whole;
+                /* DENSE GEMM, gated. These are the attention projections (the comment below records that they arrive here
+                 * and not through in2_matvec_quant), and they are the one place a stationary-weight GEMM has no waste: every
+                 * position reads the SAME weights, so nn = nt positions all do useful work, and each tensor is visited once
+                 * per layer per prefill, so the f16 conversion amortises over the whole prefix instead of per token.
+                 * Measured on the real gate_up slab: 8 ms GEMM + 3.5 ms parallel dequant against 35 ms of per-token CPU at
+                 * nn=256, i.e. ~3x, and it grows with prefix length. The MoE deliberately does NOT come here -- routing is
+                 * near-uniform (in2_moe:7316), so an expert slab carries ~1-16 positions and this shape would waste 16-256x. */
                 const size_t ablk = q8_0_act ? sizeof(in2_q8_0_blk) : sizeof(in2_q8k_blk);
                 const int nab = n_in / be;
                 void *act = malloc(ablk * (size_t) nab * (size_t) nt);

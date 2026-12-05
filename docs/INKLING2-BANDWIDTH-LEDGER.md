@@ -19619,3 +19619,35 @@ convenient one:
 So the corrected next piece is: bring up the f16 GEMM on the dense projections (q, kv, attn out, gate_wo) with a per-layer
 slab cache, gated and A/B'd against the current CPU matvec, at a varied prefix. Expected ceiling from the measurements: ~2.9 s
 dense at n=128 x up to 3x = ~2 s back, growing with prefix length; the MoE stays where it is until the whole graph moves.
+### The 39x, stated mechanically: there is no batched layer -- every matvec is one position
+
+The gap is not a kernel and not a dispatch mechanism. It is the call structure, and the phase counters prove it without a
+profiler: dispatch counts scale LINEARLY with token count.
+
+    n=128: PHASE_TYPE ty8=1.301/4521  ty12=0.371/395  ty13=0.120/399  ty14=0.490/1065  ty18=0.057/3   ty30=0.024/1064
+    n=256: PHASE_TYPE ty8=2.418/8873  ty12=1.308/779  ty13=0.242/783  ty14=0.947/2089  ty18=0.118/3   ty30=0.048/2088
+
+4521 -> 8873 for ty8, 1065 -> 2089 for ty14, 395 -> 779 for ty12: doubling the prefix doubles every matvec count. A batched layer
+would hold those counts FIXED and grow only the work inside each call. So prefill is n sequential single-token passes -- the layer
+body was written for decode and the prefix loop just runs it n times -- which is why weight traffic and dispatch count both scale
+with n. llama.cpp issues ~35 matmuls per LAYER for the whole prefix; this engine issues ~35 per token per layer.
+
+That single fact explains every failed batching experiment in this ledger, because they were all bolted onto a CALLER THAT NEVER
+BATCHES: IN2_UNION, IN2_MOE_BATCH_VK, and the one-union-submission gate_up all assumed a multi-token caller feeding them 128-512
+positions at once. There is no such caller. Batching has to start at the layer body, not at the kernel.
+
+Two measurements that close questions rather than open them:
+- `IN2_Q6K_Q8` (the integer Q6_K x Q8_K path that already exists at gguf_reader.c:3399) at PREFILL length, 256 varied tokens:
+  20.72 s against 21.95 s, i.e. 5.6 % -- and the argmax MOVED (id 6949 vs 10435, logit 24.3116 vs 24.2893), so it is not admissible
+  as a default at prefill. It was previously measured at decode (11.01 vs 11.48 tok/s) and recorded as correct-but-slower. Now both
+  regimes are measured and both say no, which retires the idea.
+- The profiler's "94.07 % in in2_dot_q6k_f32" was WRONG, and dangerously so: direct instrumentation puts ty14 (Q6_K) at 0.490 s of
+  10.050 s = 5 %, which is exactly the 5.6 % the integer path bought. perf's attribution in this binary is not usable -- OpenMP
+  worker frames and inlined dot kernels collapse into one symbol (and the run also shows ~5 % slices attributed to raw
+  `0xffffffff...` addresses). The phase counters instrument the same work directly and disagree with perf by 19x. When they
+  disagree, the counters win, and this entry exists so the next session does not spend a day optimising a 5 % function.
+
+Removed: a gated dense-GEMM attempt in in2_matvec_quant_nt_impl never fired (IN2_DENSE_DBG printed nothing at n=256) because that
+function is not on the dense path either -- the dense projections go per-token through the nt=1 call sites, so `nt >= 256` cannot
+hold there. Kept: the weight-signature fix in wubu_vk_gemm_f16, where the upload skip keyed on pointer identity alone and would
+have silently reused a previous tensor's weights once a caller started reusing a slab buffer.
