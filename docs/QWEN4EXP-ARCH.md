@@ -1392,3 +1392,30 @@ What survives, in order:
    whatever the block emits; the fast discriminator is to apply `nextn.hc_head_*` to the *trunk's* own final streams with the
    block skipped -- an out-of-distribution input should still give a PEAKED distribution (max logit ~10+). If it comes back
    flat at ~6.2 like the draft does, the fault is in the head's weights/dequant, not in the block.
+
+### THE DRAFT BLOCK IS MISSING ITS PER-LAYER EMBEDDING (PLE) INJECTION
+
+Bisection first: `IN2_Q4_SKIP_BLOCK=1` (head sees the trunk's streams unchanged) gives top logit **8.082**, with the block
+**6.789** -- so the block *subtracts* information, but neither is the trunk's 15.99. Shifting the (h, e) pairing to MaxText's
+`(h_t, e_{t+1}) -> t+2` convention was also tried and also lands at rank 87,133. Dequant is not the cause: Q6_K is handled
+(`gguf_reader.c:1984`), and all six nextn tensors are type 12.
+
+The cause is upstream of all of that. **`wubu_qwen4_layer_step` takes no PLE argument** -- the per-layer embedding is injected
+by the *trunk's* loop, not inside the layer:
+
+```c
+tools/q4_model.c:185   wubu_ple_step(&ple, &plest, NULL, 0, tok, streams, streams);
+```
+
+qwen4exp is a PLE model: `per_layer_token_embd.weight` is a `[128, 160003584]` table in shard 2 (11.5 GB, 72 B/token-row),
+and every layer the trunk runs receives its own row added into `streams` before the block executes. **`blk.40` is layer 40 of
+that same model, and `tools/q4_layer_run.c` never calls `wubu_ple_step` at all.** So the draft block is fed streams that are
+missing a term it was trained with -- a trained transformer layer given a systematically absent input produces exactly the
+observed signature: plausible magnitude, flat head, near-random rank.
+
+Note this also invalidates the block-skipped control as a test of the *head*: with the block skipped the head reads raw trunk
+streams, which is not what either head was trained on, so that run can only show "the weights are live", which it does.
+
+Next step, concrete: bind `per_layer_token_embd` from shard 2 in `q4_layer_run`, call `wubu_ple_step(&ple, &plest, NULL, 0,
+last_token_id, streams, streams)` with layer index 40 **before** `wubu_qwen4_layer_step`, and re-measure the rank. The rank is
+the gate: 1-5 is a working draft; ~86,000 is still broken.

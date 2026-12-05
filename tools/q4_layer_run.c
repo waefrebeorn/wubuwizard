@@ -192,11 +192,16 @@ int main(int argc, char **argv)
         cache1.k = calloc(kvn, sizeof(float)); cache1.v = calloc(kvn, sizeof(float)); cache1.cap = 1;
         cache2.k = calloc(kvn, sizeof(float)); cache2.v = calloc(kvn, sizeof(float)); cache2.cap = 1;
     }
-    const int ok1 = L.is_attn ? wubu_qwen4_layer_step(&L, &d, a, 0, &cache1, st1, sc)
-                              : wubu_qwen4_layer_moe(&L, &d, a, st1, sc);
+    /* IN2_Q4_SKIP_BLOCK=1: do NOT run blk.40 -- the head sees the input streams unchanged. This is the bisection
+     * between the block and the head: the nextn head applied to the TRUNK's own final streams is out of distribution,
+     * but a working LM head still returns a PEAKED distribution. If this comes back flat at ~6.2 like the draft path
+     * does, the head's weights/dequant are at fault; if it is peaked, the block's output is. */
+    const int skipblk = getenv("IN2_Q4_SKIP_BLOCK") != NULL;
+    const int ok1 = skipblk ? 1 : (L.is_attn ? wubu_qwen4_layer_step(&L, &d, a, 0, &cache1, st1, sc)
+                                             : wubu_qwen4_layer_moe(&L, &d, a, st1, sc));
     memset(sc, 0, nscr * sizeof(float));
-    const int ok2 = L.is_attn ? wubu_qwen4_layer_step(&L, &d, b, 0, &cache2, st2, sc)
-                              : wubu_qwen4_layer_moe(&L, &d, b, st2, sc);
+    const int ok2 = skipblk ? 1 : (L.is_attn ? wubu_qwen4_layer_step(&L, &d, b, 0, &cache2, st2, sc)
+                                             : wubu_qwen4_layer_moe(&L, &d, b, st2, sc));
     printf("layer_moe: run1=%s run2=%s\n", ok1 ? "ok" : "FAIL", ok2 ? "ok" : "FAIL");
 
     /* IN2_Q4_MTP_HEAD=1: run the draft head over the block's output and project to logits.
