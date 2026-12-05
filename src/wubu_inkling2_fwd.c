@@ -128,6 +128,17 @@ static FILE *in2_dumpf(const char *name)
 /* per-type cost accounting, read out by IN2_TIMETY. Defined at file scope because both matvec paths feed it. */
 double in2_gpu_gemm_sec;   /* card time only: what a GPU run is allowed to be quoted on */
 long   in2_gpu_gemm_calls;
+/* THREE different facts were all written as 256 in this file, so none of them could be audited:
+ *   IN2_TYPE_SLOTS  -- the ggml type domain: extent of the per-type counter tables below (indexed by type id);
+ *   IN2_MAX_EXPERTS -- CEILING for experts per layer: a compile-time array extent only. The live count is cfg->n_expert;
+ *   weights per 256-weight block -- belongs to gguf_block_elems() and is asked, never written. */
+#ifndef IN2_TYPE_SLOTS
+#define IN2_TYPE_SLOTS 256
+#endif
+#ifndef IN2_MAX_EXPERTS
+#define IN2_MAX_EXPERTS 256
+#endif
+
 double in2_ty_sec[256];
 long   in2_ty_calls[256];
 int    in2_ty_par = 0;
@@ -7321,8 +7332,8 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
     if (getenv("IN2_UNION") && n_tok > 1 && n_tok <= up_max && !getenv("IN2_NO_UNION") && !getenv("IN2_VK_SPLIT")) {
         if (up_cap < n_tok) {
             int *ng = (int *) realloc(up_got, sizeof(int) * (size_t) n_tok);
-            int *ni = (int *) realloc(up_idx, sizeof(int) * (size_t) n_tok * 256);
-            float *nw = (float *) realloc(up_w, sizeof(float) * (size_t) n_tok * 256);
+            int *ni = (int *) realloc(up_idx, sizeof(int) * (size_t) n_tok * NE);
+            float *nw = (float *) realloc(up_w, sizeof(float) * (size_t) n_tok * NE);
             if (ng && ni && nw) { up_got = ng; up_idx = ni; up_w = nw; up_cap = n_tok; }
         }
         if (getenv("IN2_UNI"))
@@ -7332,7 +7343,7 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
             { const double _r0 = in2_now();
             for (int tt = 0; tt < n_tok; ++tt)
                 up_got[tt] = in2_router(x + (size_t) tt * d, Wr, cb, NE, d, TOPK, cfg->expert_weights_scale,
-                                        up_idx + (size_t) tt * 256, up_w + (size_t) tt * 256);
+                                        up_idx + (size_t) tt * NE, up_w + (size_t) tt * NE);
             if (getenv("IN2_MOET")) fprintf(stderr, "MOET il=%d router=%.4f\n", il, in2_now() - _r0); }
             /* GROUP BENCH: the premise of the whole grouped-MoE idea, measured before it is wired. For layer 0 on the real
              * weights and the REAL routing of this prompt: (A) every (token, expert) pair through the per-token entry, as
@@ -7348,7 +7359,7 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
                 float *Xg = (float *) malloc(sizeof(float) * (size_t) n_tok * (size_t) d);
                 if (Yb && Yg && Xg && npk <= 32768 && NE <= 1024) {
                     for (int tt = 0; tt < n_tok; ++tt)
-                        for (int k = 0; k < TOPK; ++k) pk[tt * TOPK + k] = up_idx[(size_t) tt * 256 + k];
+                        for (int k = 0; k < TOPK; ++k) pk[tt * TOPK + k] = up_idx[(size_t) tt * NE + k];
                     const int placed = wubu_moe_group_pairs(n_tok, TOPK, pk, NE, cn, of, orr, pr);
                     /* A: per-token, exactly what the engine does */
                     const double tA0 = in2_now();
@@ -7488,7 +7499,7 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
             if (getenv("IN2_GROUP_DBG") && !getenv("IN2_GROUP_DBG_DONE") && n_tok * TOPK <= 32768 && NE <= 1024) {
                 static int pk[32768], cn[1024], of[1025], orr[32768], pr[32768];
                 for (int tt = 0; tt < n_tok; ++tt)
-                    for (int k = 0; k < TOPK; ++k) pk[tt * TOPK + k] = up_idx[(size_t) tt * 256 + k];
+                    for (int k = 0; k < TOPK; ++k) pk[tt * TOPK + k] = up_idx[(size_t) tt * NE + k];
                 const int placed = wubu_moe_group_pairs(n_tok, TOPK, pk, NE, cn, of, orr, pr);
                 int touched = 0, mx = 0;
                 for (int e = 0; e < NE; ++e) { if (cn[e]) ++touched; if (cn[e] > mx) mx = cn[e]; }
@@ -7508,13 +7519,13 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
     const int mv_tyd = L->down.info ? (int) L->down.info->ggml_type : -1;
     const int mv_tygu = L->gate_up.info ? (int) L->gate_up.info->ggml_type : -1;
     for (int t = 0; t < n_tok && rc == WUBU_INKLING2_OK; ++t) {
-        int idx[256]; float w[256];
+        int idx[IN2_MAX_EXPERTS]; float w[IN2_MAX_EXPERTS];
         const double _rt = in2_now();
         int got;
         if (up_hoisted) {
             got = up_got[t];
-            if (got > 0 && got <= 256) { memcpy(idx, up_idx + (size_t) t * 256, sizeof(int) * (size_t) got);
-                                         memcpy(w, up_w + (size_t) t * 256, sizeof(float) * (size_t) got); }
+            if (got > 0 && got <= IN2_MAX_EXPERTS) { memcpy(idx, up_idx + (size_t) t * NE, sizeof(int) * (size_t) got);
+                                         memcpy(w, up_w + (size_t) t * NE, sizeof(float) * (size_t) got); }
         } else
             got = in2_router(x + (size_t)t * d, Wr, cb, NE, d, TOPK, cfg->expert_weights_scale, idx, w);
         /* IN2_DUMP_PICKS=<dir>: the router's decision per visit, in the oracle's own vocabulary
@@ -7563,7 +7574,7 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
                  * whole layer whenever one token's routing was uneven -- 47 of 48 layers bailed out on the first token and
                  * the batch never ran, which read as "the lane declines" from the outside. */
                 if (gt <= 0 || gt > TK) { mv_ok = 0; break; }
-                const int *it = up_idx + (size_t) tt * 256;
+                const int *it = up_idx + (size_t) tt * NE;
                 float *gyt = mv_gy + (size_t) ne * 2 * DFF;
                 {
                     const int rg_ = in2_moe_gpu_group_u(ctx, &L->gate_up, it, gt, x + (size_t) tt * d, gyt, d, 2 * DFF,
@@ -8011,7 +8022,7 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                     }
                     if (ent_cap < n_tok * got) { /* leave up_ok 0 and fall through */ }
                     for (int tt = 0; tt < n_tok && ent_cap >= n_tok * got; ++tt)
-                        for (int k = 0; k < got; ++k) { ents[tt * got + k] = up_idx[(size_t) tt * 256 + k]; epos_u[tt * got + k] = tt; }
+                        for (int k = 0; k < got; ++k) { ents[tt * got + k] = up_idx[(size_t) tt * NE + k]; epos_u[tt * got + k] = tt; }
                     if (ent_cap < n_tok * got) goto union_skip;
                     /* ONE launch per <=VK_MULTI_MAX positions. `n_pos` is the number of rows quant_act_at walks, and the
                      * lane's staging buffers hold exactly VK_MULTI_MAX of them -- handing it a whole prompt is what
@@ -8027,7 +8038,7 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                         const int np = (n_tok - base < vk_multi) ? (n_tok - base) : vk_multi;
                         for (int tt = 0; tt < np; ++tt)
                             for (int k = 0; k < got; ++k) {
-                                ents[tt * got + k] = up_idx[(size_t) (base + tt) * 256 + k];
+                                ents[tt * got + k] = up_idx[(size_t) (base + tt) * NE + k];
                                 epos_u[tt * got + k] = tt;
                             }
                         up_ok = in2_moe_gpu_group_u(ctx, &L->gate_up, ents, got, x + (size_t) base * (size_t) d,
@@ -8043,7 +8054,7 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                         for (int i = 0; i < 1024; ++i) fcnt[i] = 0;
                         for (int tt = 0; tt < n_tok; ++tt)
                             for (int k = 0; k < got; ++k) {
-                                const int e = up_idx[(size_t) tt * 256 + k];
+                                const int e = up_idx[(size_t) tt * NE + k];
                                 if (e >= 0 && e < 1024) ++fcnt[e];
                             }
                         int dist = 0, mx = 0;
@@ -8062,7 +8073,7 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                         const int npk = n_tok * TOPK;
                         if (npk <= 4096 * 8 && NE <= 1024) {
                             for (int tt = 0; tt < n_tok; ++tt)
-                                for (int k = 0; k < TOPK; ++k) picks_buf[tt * TOPK + k] = up_idx[(size_t) tt * 256 + k];
+                                for (int k = 0; k < TOPK; ++k) picks_buf[tt * TOPK + k] = up_idx[(size_t) tt * NE + k];
                             const int placed = wubu_moe_group_pairs(n_tok, TOPK, picks_buf, NE, cnt, off, ord, pr);
                             int touched = 0, mx = 0; long long placed_ll = 0;
                             for (int e = 0; e < NE; ++e) { if (cnt[e]) ++touched; if (cnt[e] > mx) mx = cnt[e]; placed_ll += cnt[e]; }

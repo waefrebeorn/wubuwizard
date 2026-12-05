@@ -19067,3 +19067,29 @@ Verification, because a rewritten description of a kernel is guilty until it pro
 and the hardcoding ratchet now COVERS these two files instead of stopping at nine quant modules: baseline frozen at 202, then
 tightened to 192 by this pass (`wubu_vk_lane.c` 32 -> 22; `wubu_inkling2_fwd.c` 141, untouched so far). `make test_quant_literals`
 passes and still proves it can go red. The remaining 141 in the host path are the next ratchet, not a claim that they are fine.
+### The expert count already had an owner; thirteen sites were bypassing it with a bare 256
+
+The revolver skill's first rule for a tree like this is to ask the existing owner before adding a table, and it applies here:
+`in2_moe` ALREADY declares `NE = cfg->n_expert` (from `inkling2.expert_count` via `wubu_inkling2_meta.c:146`), and thirteen
+sites in that same function ignored it -- the router stride `up_idx[(size_t) tt * 256 + k]`, the `up_idx`/`up_w` windows, and
+`got <= 256`. The router writes one weight per expert, so the stride IS `cfg->n_expert`; written as 256 the reader and writer
+agree only for a 256-expert model, and any other model reads another token's experts without any error.
+
+Converted to `NE`. Two array extents became `IN2_MAX_EXPERTS` (the CEILING, kept as a compile-time bound because C arrays need
+one) while every bounds check keeps using the runtime NE -- the skill's split: arrays keep the ceiling, checks use the accessor.
+
+Along the way this file stopped lying about what 256 means. It was serving three different facts:
+
+    IN2_TYPE_SLOTS   256   the ggml type domain -- extent of the per-type counters (in2_ty_sec[], g_ty_elems[], ...)
+    IN2_MAX_EXPERTS  256   the expert-count ceiling for array extents
+    (asked of gguf_block_elems)  the weights per 256-weight block, which is a fact of the FORMAT, not of the model
+
+That distinction is why a blind `s/256/NE/` would have corrupted the tree: the per-type counter arrays are indexed by TYPE id,
+and rewriting them to the expert count would have silently truncated every type statistic past the expert count. The
+conversion was applied only inside `in2_moe`'s line range, which is the only place the 256 meant experts.
+
+Verification: n=8 `id=68014 logit=24.5231`, n=32 `id=68014 logit=24.2218` -- identical to before, on a model whose expert count
+happens to be 256, which is exactly the case where a wrong stride cannot show up in the output. The gate that would catch a
+different expert count is a model that has one; until then the property is correct by construction rather than by luck.
+
+Ratchet: `wubu_inkling2_fwd.c` 141 -> 127, total 178 (was 202 when these files entered the budget this session).
