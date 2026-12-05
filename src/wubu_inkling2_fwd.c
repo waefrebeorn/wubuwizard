@@ -138,6 +138,9 @@ long   in2_gpu_gemm_calls;
 #ifndef IN2_MAX_EXPERTS
 #define IN2_MAX_EXPERTS 256
 #endif
+/* Elements per block for a ggml type, ASKED of the format's owner (gguf_reader.c). A kernel that divides by 256 is right
+ * only for the 256-weight formats; anything else needs its own block size and would silently mis-index if it assumed 256. */
+static int in2_blk_elems(int ty) { const int e = gguf_block_elems(ty); return e > 0 ? e : 0; }
 
 double in2_ty_sec[IN2_TYPE_SLOTS];
 long   in2_ty_calls[IN2_TYPE_SLOTS];
@@ -690,7 +693,7 @@ static int in2_moe_gpu_gate_up(gguf_ctx *ctx, wubu_in2_tensor_t *t, int64_t elem
 {
     if (!wubu_cuda_resident_iq2_matvec) return -1;
     if (!getenv("IN2_MOE_GPU")) return -1;
-    if (ty != 16 || d <= 0 || (d % 256) || nb < 1) return -1;
+    if (ty != 16 || d <= 0 || in2_blk_elems(ty) <= 0 || (d % in2_blk_elems(ty)) || nb < 1) return -1;
     const int64_t rb = gguf_raw_size(ty, d);
     const unsigned char *base = wubu_inkling2_map_ptr(ctx, t);
     if (rb <= 0 || !base) return -1;
@@ -725,7 +728,7 @@ static int in2_moe_gpu_gate_up(gguf_ctx *ctx, wubu_in2_tensor_t *t, int64_t elem
          * layers -- a pointer-only cache would hand the card the previous layer's activation. */
         static const float *cX = NULL; static int cNb = 0, cD = 0; static double cSig = 0.0;
         static block_q8_K *cQb = NULL; static size_t cQbCap = 0;
-        const int nbk = d / 256;
+        const int nbk = d / in2_blk_elems(16);
         const size_t need = sizeof(block_q8_K) * (size_t) nbk * (size_t) nb;
         double sig = (double) X[0] + 3.0 * (double) X[d - 1] + 7.0 * (double) X[(size_t) (nb - 1) * d + d / 2];
         if (cQbCap < need) {
@@ -826,7 +829,7 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                          * q8_K blocks (8-bit), the card dots against the raw f32 activation. Round the f32 activation through
                          * q8_K here, hand that to the card, and see which one moves: if the card then matches the host, the
                          * card was never the inaccurate side. */
-                        const int nbk = d / 256;
+                        const int nbk = d / in2_blk_elems(16);
                         block_q8_K *qb = (block_q8_K *) malloc(sizeof(block_q8_K) * (size_t) nbk);
                         float *xd = (float *) malloc(sizeof(float) * (size_t) d);
                         float *yg = (float *) malloc(sizeof(float) * (size_t) (2 * DFF));
@@ -1336,7 +1339,7 @@ static void in2_moe_gpu_probe(gguf_ctx *ctx, wubu_in2_tensor_t *t, int64_t elem_
 {
     static long shown = 0;
     if (!wubu_cuda_resident_iq2_matvec || !getenv("IN2_MOE_GPU_PROBE")) return;
-    if (ty != 16 || nb != 1 || d <= 0 || (d % 256)) return;
+    if (ty != 16 || nb != 1 || d <= 0 || in2_blk_elems(ty) <= 0 || (d % in2_blk_elems(ty))) return;
     const int64_t rb = gguf_raw_size(ty, d);
     const unsigned char *base = wubu_inkling2_map_ptr(ctx, t);
     if (rb <= 0 || !base) return;
@@ -2500,7 +2503,7 @@ static int in2_rows_q8_nt(int ty, const void *w, int64_t rb, int n_in, int n_out
         if (ntc < 10) fprintf(stderr, "NTWHY #%d ty=%d nt=%d n_in=%d n_out=%d\n", ntc, ty, nt, n_in, n_out);
         ++ntc;
     }
-    if ((n_in % 256) != 0 || n_out <= 0 || !w || nt < 1) return 0;
+    if (in2_blk_elems(16) <= 0 || (n_in % in2_blk_elems(16)) != 0 || n_out <= 0 || !w || nt < 1) return 0;
     /* The card form has no per-token pointer arrays, so it takes the whole batch: the 16-token bound below belongs to the CPU
      * form's fixed arrays, and applying it here refused nt=1024 -- which is exactly the size where the card pays. */
     /* The panel: decode 8 weight rows into int8 ONCE, then dot them against every token. This is the dense prefill
@@ -2572,7 +2575,7 @@ static int in2_rows_q8_nt(int ty, const void *w, int64_t rb, int n_in, int n_out
         free(qb); free(ap0); free(op0);
         return 1;
     }
-    const int nblk = n_in / 256;
+    const int nblk = n_in / in2_blk_elems(16);
     block_q8_K *qa = (block_q8_K *) malloc(sizeof(block_q8_K) * (size_t) nblk * (size_t) nt);
     const void **ap = (const void **) malloc(sizeof(void *) * (size_t) nt);
     float **op = (float **) malloc(sizeof(float *) * (size_t) nt);
@@ -2589,7 +2592,7 @@ static int in2_rows_q8_nt(int ty, const void *w, int64_t rb, int n_in, int n_out
 
 static int in2_rows_q8(int ty, const void *w, int64_t rb, int n_in, int n_out, const float *X, float *Y)
 {
-    if ((n_in % 256) != 0 || n_out <= 0 || !w) return 0;
+    if (in2_blk_elems(16) <= 0 || (n_in % in2_blk_elems(16)) != 0 || n_out <= 0 || !w) return 0;
     /* Hundreds of output rows make a GEMM, not a GEMV: hand it to the card whole. Measured 0.20 ms against 0.86 ms on eight host
      * threads for the expert gate_up shape, and bit-identical (max|d| 0.0), so the parity gate is the referee and IN2_GPU_GEMM
      * only decides whether we use it. */
@@ -2601,7 +2604,7 @@ static int in2_rows_q8(int ty, const void *w, int64_t rb, int n_in, int n_out, c
                 if (ng % 128 == 0) fprintf(stderr, "Q8GEMM n=%ld avg=%.3f ms (n_out=%d n_in=%d)\n", ng, sg * 1e3 / (double) ng, n_out, n_in); } }
         if (_ok) return 1;
     }
-    const int nblk = n_in / 256;
+    const int nblk = n_in / in2_blk_elems(16);
     block_q8_K *qa = (block_q8_K *) malloc(sizeof(block_q8_K) * (size_t) nblk);
     if (!qa) return 0;
     static long q8_calls[64]; static double q8_sec[64];
@@ -2808,7 +2811,7 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
      * each 8192-row slice keeps its own slot and the offset cannot be silently dropped by a cache hit.
      * 240 MB a token at ~24 GB/s on the CPU is 10 ms of an 82 ms token (IN2_SKIP_HEAD), and the CPU-side fused dot was
      * measured to change nothing, so the only remaining lever is the card. */
-    if (t && t->info && t->info->ggml_type == 23 && n_out > 0 && n_in > 0 && (n_in % 256) == 0
+    if (t && t->info && t->info->ggml_type == 23 && n_out > 0 && n_in > 0 && in2_blk_elems(23) > 0 && (n_in % in2_blk_elems(23)) == 0
         && getenv("IN2_NO_IQ4_GPU") == NULL && getenv("IN2_NO_GPU") == NULL && getenv("IN2_GPU_Q")) {
         const int64_t rb23g = gguf_raw_size(23, n_in);
         if (rb23g > 0 && in2_qsym(23) && g_q_fn[3]) {
@@ -3103,7 +3106,7 @@ if (t && t->info && t->info->ggml_type == 19 && n_out > 0 && n_in > 0
     }
     /* IQ2_S (type 22): 25.64% of the forward in gprof, at 129024 calls, and it was DECOMPRESSING to a float row and
      * dotting that row. Fused now, with a self-check against its own dequantiser on real rows. */
-    if (t && t->info && t->info->ggml_type == 22 && (n_in % 256) == 0 && n_out > 0 &&
+    if (t && t->info && t->info->ggml_type == 22 && in2_blk_elems(22) > 0 && (n_in % in2_blk_elems(22)) == 0 && n_out > 0 &&
         getenv("IN2_NO_IQ2S_FUSED") == NULL) {
         const int64_t rb22 = gguf_raw_size(22, n_in);
         const int64_t bo22 = (elem_off == 0) ? 0 : gguf_raw_size(22, elem_off);

@@ -19129,3 +19129,28 @@ Verified: n=8 `id=68014 logit=24.5231` unchanged; build green.
 
 Ratchet: `wubu_inkling2_fwd.c` 110 -> 99, total 161 -> 150. Session total so far: 202 -> 150 when these two files entered the
 budget, all of it verified by the same two logits.
+### `% 256` guards now ask the format: a kernel that assumes 256 is right only for 256-weight formats
+
+Seven divisibility guards and four block counts in the host path divided by a literal 256 -- the block size of IQ2_XXS/IQ2_S/
+IQ3_S, which is NOT the block size of Q2_0 or NVFP4 (64) or the 32-weight formats. Each now calls
+`in2_blk_elems(ty)` = `gguf_block_elems(ty)`, with a `<= 0` guard so an unknown type declines instead of dividing by zero:
+
+    693, 1339   (d % 256)                     -> in2_blk_elems(ty) > 0 && (d % in2_blk_elems(ty))
+    731, 832    d / 256                       -> d / in2_blk_elems(16)          (both, same intent)
+    2506, 2592  (n_in % 256) != 0             -> in2_blk_elems(16) > 0 && ... % in2_blk_elems(16)
+    2578, 2607  n_in / 256                    -> n_in / in2_blk_elems(16)
+    2811        ty 23 && (n_in % 256) == 0    -> in2_blk_elems(23) > 0 && ...
+    3106        ty 22 && (n_in % 256) == 0    -> in2_blk_elems(22) > 0 && ...
+
+The tree already knew this: `wubu_inkling2_fwd.c:3316` carries the note "the divisibility check has to be the KERNEL's, not a
+blanket 256". The note was written and the blanket stayed. This pass removes the blanket where the intent was unambiguous.
+
+Verified: n=8 `id=68014 logit=24.5231`, n=32 `id=68014 logit=24.2218`, both unchanged; build green.
+
+Ratchet: `wubu_inkling2_fwd.c` 99 -> 89, total 150 -> 140.
+
+Still unaudited and honestly named: ~89 remain in this file, mostly `seen[256]`-style diagnostic tables whose index I have not
+proven is a type, one prefetch distance (`+ 256`, a tuning number that wants a name and a reason rather than a domain), and
+the `case 18:` family, which are TYPE IDS the checker scores as geometry because 18 is also a block size. That last one is a
+checker defect, not a code defect, and fixing it would lower the count without changing a line of engine code -- so it stays
+counted until the type ids themselves get names.
