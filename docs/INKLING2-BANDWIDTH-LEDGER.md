@@ -18423,3 +18423,26 @@ population before claiming a property. 893 buckets, and the ones that matter are
 Consequence: `IN2_GU_WIDE` stays off. The wide form *would* be the right batching primitive (one submission instead of nb), and its
 arithmetic is right wherever it writes, but a form that silently leaves 1 of every 2-3 output rows at zero is exactly the class of bug
 that turns "cannot do it" into "did it, here are your zeros". The per-token loop remains the correct path at 14.159 s.
+### Wide form localised: host side is exact, and the zeros look like robust-buffer zero-fill on the activation read
+
+Three instruments, in order, all pointing at the kernel rather than the contract:
+
+    IN2_UNION_DBG  staged words: p0 sum=692249776 p1 sum=4565033440 (distinct)   <-- staging DID write position 1
+    IN2_UNION_DBG  UNPB pc n_out=2304 nblk=9 n_ents=3 groups=864 | expo: 0000b400 0100b400 0200b400
+    IN2_WIDE_DBG   e=38 nb=3 pos=0 maxabs=0  /  pos=1 maxabs=5.8954e+04 maxrel=1.000e+00 wide0=0
+
+`expo` is exactly the design -- position k in the high byte, expert x n_out in the low 24 -- and `groups = n_ents * per` is exactly
+the grid. So the host hands over a correct call and the kernel returns zero for entry >= 1 on some experts.
+
+The mechanism the shader implies: the activation read is `ab = (g + ib) * 8` with `g = gb + b*8` and `gb = (expo >> 24) * (nblk * 8)`.
+For position 1 that is word 576 and up. If the activation buffer's bound covers only `n_in/4 = 576` words -- one position -- then every
+read at position >= 1 is **out of bounds, and Vulkan's robust buffer access returns zero for out-of-bounds loads rather than faulting**.
+A zero-filled read makes the whole dot zero, which is exactly `maxrel = 1.000e+00` with `wide = 0`: not a wrong number, an unwritten one.
+
+That also explains why the failure is expert-dependent and why my three-line sample looked clean: the bound is per-call, and only the
+calls whose bound is small enough to clip position 1 show it.
+
+The next probe is therefore a bound print, not a canary: log the activation buffer's word count and compare it against
+`n_pos * (n_in/4)`. If bound < n_pos*576 the fix is to size the activation staging buffer by `VK_MULTI_MAX * n_in/4` (or by the
+call's `n_pos`), and the wide form becomes usable as the down's batching primitive -- 23,254 submissions -> 2,907, the 4.27 s of
+fence wait in the ledger entry above.
