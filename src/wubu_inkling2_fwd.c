@@ -2283,7 +2283,11 @@ static void in2_ph_dump(void)
     fprintf(stderr, "\n");
     fprintf(stderr, "PHASE_TYPE");
     for (int i = 0; i < 64; ++i) if (g_ph_ty[i] > 0.005 || g_ph_tyn[i] > 0) fprintf(stderr, " ty%d=%.3f/%ld", i, g_ph_ty[i], g_ph_tyn[i]);
-    { double tb=0.0; static const double bpv[64]={[8]=34.0/32,[12]=144.0/256,[13]=176.0/256,[14]=210.0/256,[16]=66.0/256,[19]=50.0/256,[20]=50.0/256,[30]=34.0/32};
+    /* Bytes per value were a hand-written table (34/32, 66/256, 210/256, ...) -- a second statement of every block layout,
+     * which is how a wrong entry can survive while the kernel is right. Ask gguf_reader for both halves instead. */
+    double bpv[64]; for (int i = 0; i < 64; ++i) { const int e = gguf_block_elems(i);
+        const int64_t bb = e > 0 ? gguf_raw_size(i, e) : 0; bpv[i] = (e > 0 && bb > 0) ? (double) bb / (double) e : 0.0; }
+    { double tb=0.0;
       fprintf(stderr, "\n    PHASE_BYTES");
       for (int i = 0; i < 64; ++i) if (in2_ty_macs[i] > 0.0) { const double b=in2_ty_macs[i]*(bpv[i]>0?bpv[i]:1.06); tb+=b;
           fprintf(stderr, " ty%d=%.0fMB", i, b/1e6); }
@@ -6721,7 +6725,9 @@ static int in2_moe_batch(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wu
          * literal 18 sized the map at 5.97 MB against an 11.95 MB tensor, so wubu_inkling2_map_ptr_n returned NULL
          * and the multi-position down never ran -- which is why down sat on the CPU at 93% of expert time. */
         const int _dnty = L->down.info ? L->down.info->ggml_type : -1;
-        const size_t rb_dn_grp = (size_t) (DFF / 64) * (size_t) (_dnty == 40 ? 36 : (_dnty == 19 ? 66 : 18));
+        /* Asked of the owner, not spelled: this ternary was the literal that sized the map at 5.97 MB against an 11.95 MB
+         * tensor, so the multi-position down never ran. gguf_raw_size(type, elems) IS ggml_row_size. */
+        const size_t rb_dn_grp = (size_t) gguf_raw_size(_dnty, DFF);
         const unsigned char *db_dn_grp = NULL;
         const int dn_grp = (getenv("IN2_DN_GROUP") != NULL);
         if (dn_grp) db_dn_grp = wubu_inkling2_map_ptr_n(ctx, &L->down, (size_t) NE * (size_t) d * rb_dn_grp);
@@ -8447,9 +8453,12 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                                             int nbad_d = 0, nzero = 0;
                                             int byb[32]; memset(byb, 0, sizeof byb);
                                             int byrow[8]; memset(byrow, 0, sizeof byrow);
+                                            /* Bytes per block come from the row size, never from a literal: `* 18` was
+                                             * Q2_0's block size written into a loop that also runs for other types. */
+                                            const size_t bb_dn = rb_dn > 0 ? (size_t) rb_dn / (size_t) (DFF / 64) : 0;
                                             for (int r = 0; r < d; ++r)
                                                 for (int b = 0; b < DFF / 64; ++b) {
-                                                    const unsigned char *blk = sl + (size_t)r * (size_t)rb_dn + (size_t)b * 18;
+                                                    const unsigned char *blk = sl + (size_t)r * (size_t)rb_dn + (size_t)b * bb_dn;
                                                     const unsigned bh = (unsigned)(blk[0] | (blk[1] << 8));
                                                     if ((bh & 0x7c00u) == 0x7c00u) { ++nbad_d; if (b < 32) ++byb[b]; if (r < 8) ++byrow[r]; }
                                                     if ((bh & 0x7fffu) == 0) ++nzero;

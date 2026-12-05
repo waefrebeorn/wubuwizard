@@ -19093,3 +19093,24 @@ happens to be 256, which is exactly the case where a wrong stride cannot show up
 different expert count is a model that has one; until then the property is correct by construction rather than by luck.
 
 Ratchet: `wubu_inkling2_fwd.c` 141 -> 127, total 178 (was 202 when these files entered the budget this session).
+### Bytes-per-block is now asked of the owner in three more places, including the one that had already cost a kernel
+
+The three remaining hand-written geometry statements in the host path, all replaced with `gguf_raw_size()`/`gguf_block_elems()`:
+
+  - `rb_dn_grp = (DFF/64) * (_dnty == 40 ? 36 : (_dnty == 19 ? 66 : 18))` -- a type->bytes ternary sitting two comments above
+    the note describing what it broke: "This literal 18 sized the map at 5.97 MB against an 11.95 MB tensor, so
+    wubu_inkling2_map_ptr_n returned NULL and the multi-position down never ran -- which is why down sat on the CPU at 93 % of
+    expert time." The comment recorded the bug; the ternary that caused it stayed. Now `gguf_raw_size(_dnty, DFF)`.
+  - `blk = sl + r*rb_dn + b * 18` in the NaN scanner -- Q2_0's block size written into a loop that also runs for other types.
+    Bytes per block are now `rb_dn / (DFF/64)`, derived from the row size already in hand.
+  - `static const double bpv[64] = {[8]=34.0/32, [12]=144.0/256, ..., [20]=50.0/256, ...}` -- a hand-written bytes-per-value
+    table restating every block layout for the PHASE_BYTES report. It is now computed from `gguf_block_elems()` and
+    `gguf_raw_size()`, so a wrong entry cannot outlive the kernel it describes. (Worth noting what the table said: ty 19 and
+    ty 20 were both `50/256`, and IQ2_S is 82 bytes per 256 weights, so at least one of those entries was already wrong.)
+
+Upstream states the rule the fix follows: `ggml_row_size(type, ne) = ggml_type_size(type) * ne / ggml_blck_size(type)` --
+the block size belongs to the type's traits table and to nothing else.
+
+Verified: n=8 `id=68014 logit=24.5231`, n=32 `id=68014 logit=24.2218`, both unchanged.
+
+Ratchet: `wubu_inkling2_fwd.c` 127 -> 110, total 178 -> 161 (202 when these two files entered the budget earlier this session).
