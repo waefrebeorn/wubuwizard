@@ -16690,3 +16690,22 @@ inside the layer function (fwd.c:5900) but carries NO region ticks, so its cost 
 
 Next, mechanical: put ticks 10-12 inside `in2_moe` around its three parts (router, gate_up, down) and re-run 14 vs 17. Then the
 9x is a named fraction of a named phase instead of a boundary no one can see.
+### The cliff lives inside in2_moe: 14x per call, same branch at both sizes
+
+`in2_moe_call_sec` / `in2_moe_calls_ext` were already accumulated at the call site (fwd.c:5897) and never printed. Printed
+(`IN2_REGION=1`, alongside the phase table):
+
+    n = 14   MOECALL total=3.178 s   calls=40   avg=0.0794 s
+    n = 17   MOECALL total=44.483 s  calls=40   avg=1.1121 s
+
+The MoE is 40 calls at both sizes and **14x more expensive per call** for a 21 % token increase. It also explains the "0-entry"
+bucket exactly: 44.5 s of the 52.3 s at n=17 -- the whole cliff, in one function that no instrument covered.
+
+The obvious explanation -- a path switch at 15 -- is refuted: `IN2_UNI` shows the union branch taken by **48 of 48 layers at
+both 14 and 15 tokens**, with `up_cap >= n_tok` true in every case (`up_max` is 512, TOPK is 8, so 14x8 = 112 and 15x8 = 120
+expert-pairs; neither is near the 4096-entry limit). Same branch, same shape of work, 14x the cost.
+
+So it is not which code runs, it is what that code costs per unit of work at 15 tokens. That leaves data placement -- where the
+weight slabs land, and what gets re-read -- rather than control flow. Next: count the dequantisation and matvec calls per layer
+at 14 against 15 (`in2_dq_miss`, `in2_dq_n` and a matvec counter). If the CALLS jump, a route inside the union is being taken
+repeatedly; if the calls are equal and the time jumps, the working set stopped fitting wherever it used to fit.

@@ -6849,6 +6849,8 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
             float *nw = (float *) realloc(up_w, sizeof(float) * (size_t) n_tok * 256);
             if (ng && ni && nw) { up_got = ng; up_idx = ni; up_w = nw; up_cap = n_tok; }
         }
+        if (getenv("IN2_UNI"))
+            fprintf(stderr, "UNI il=%d n_tok=%d up_cap=%d hoist=%d\n", il, n_tok, up_cap, up_cap >= n_tok);
         if (up_cap >= n_tok) {
             up_hoisted = 1;
             for (int tt = 0; tt < n_tok; ++tt)
