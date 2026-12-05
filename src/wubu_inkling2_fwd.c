@@ -6776,6 +6776,33 @@ in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\
                                   fprintf(stderr, " %.6g", (double) wubu_vk_out_probe(nb * n_og3 + 3 * nb + _k));
                               fprintf(stderr, " | Wd[row0]: %.6g %.6g\n",
                                       (double) Wd[0], (double) Wd[(size_t) n_og3]); }
+                            /* DISCRIMINATOR 2: position 1 fed a byte-for-byte COPY of position 0. Same expert, same data,
+                             * only the position byte differs. entry1 == entry0 => the position path reads correctly and the
+                             * earlier zeros come from what position 1 holds. entry1 == 0 => the gb > 0 read itself is dead. */
+                            if (nb >= 2) {
+                                float *_x2 = (float *) malloc(sizeof(float) * 2u * (size_t) d);
+                                float *_o2 = (float *) malloc(sizeof(float) * 2u * (size_t) n_og3);
+                                int _p2[2] = { 0, 1 }, _e2[2] = { e, e };
+                                int _ok3 = 0;
+                                if (_x2 && _o2) {
+                                    memcpy(_x2, Xe, sizeof(float) * (size_t) d);
+                                    memcpy(_x2 + d, Xe, sizeof(float) * (size_t) d);
+                                    #pragma omp critical(in2_gu_np)
+                                    { _ok3 = in2_moe_gpu_group_u(ctx, &L->gate_up, _e2, 2, _x2, _o2, d, n_og3,
+                                                                 gty_g, _p2, 2, 2) > 0; }
+                                    if (_ok3) {
+                                        double m3 = 0, s3 = 0;
+                                        for (int i = 0; i < n_og3; ++i) {
+                                            const double dd = fabs((double) _o2[(size_t) n_og3 + i] - (double) _o2[i]);
+                                            if (dd > m3) m3 = dd;
+                                            if (fabs((double) _o2[i]) > s3) s3 = fabs((double) _o2[i]);
+                                        }
+                                        fprintf(stderr, "SAMEVAL e=%d dup_pos maxabs=%.4e maxrel=%.3e e0=%.6g e1=%.6g\n",
+                                                e, m3, s3 > 0 ? m3 / s3 : 0.0, (double) _o2[0], (double) _o2[n_og3]);
+                                    }
+                                }
+                                free(_x2); free(_o2);
+                            }
                             /* DISCRIMINATOR: two entries that are the SAME expert at the SAME position. If entry 1 is
                              * still zero the kernel is not running for ex >= 1 at all; if it equals entry 0 the kernel
                              * runs and the fault is reading a non-zero activation position. Same weights, same

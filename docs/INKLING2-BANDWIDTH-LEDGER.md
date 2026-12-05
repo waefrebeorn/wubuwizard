@@ -18517,3 +18517,23 @@ values. Anything the device must report has to land in a buffer no other call wr
 a shared one. The canary is gone from `iq1s_group.comp` (recompiled, 37,432 B) so no diagnostic remains in the output buffer.
 
 Default path re-verified after the revert: `id=68014 logit=24.5231`.
+### The position read path WORKS. Position 1 fed a copy of position 0 gives an exact answer -- so what fails is the data at a real position
+
+    SAMEVAL e=21  dup_pos maxabs=0.0000e+00 e0=-1854.71  e1=-1854.71
+    SAMEVAL e=20  dup_pos maxabs=0.0000e+00 e0=-18477.2  e1=-18477.2
+    SAMEVAL e=60  dup_pos maxabs=0.0000e+00 e0=9173.85  e1=9173.85
+
+`n_entries = 2, n_pos = 2, idx = {e, e}, epos = {0, 1}`, with the SECOND position holding a byte-for-byte copy of the first. Entry 1's
+answer is exact. So `gb = (expo >> 24) * (nblk * 8)` addresses correctly, the per-entry dispatch is right, and the output ordinal is
+right. Every mechanism the wide form relies on is proven to work.
+
+That leaves exactly one variable: with *distinct* data at position >= 1, the answer is zero. Zero with a working address means a
+**zero multiplicand** -- and the only factor that can zero an entire row regardless of the activations is `as_[g + ib]`, the per-32
+scale. With duplicated data the copied scales are also nearly equal, so a wrong-but-in-range scale index still produces the right
+answer: that is why SAMEVAL passes while the real call does not. Consistent hypothesis: the scale index for position >= 1 lands
+outside what was copied (robust buffer access -> 0.0 -> dead row), while the activation index happens to land inside.
+
+Note this is the same family as the earlier `maxrel = 1.0` findings: a value that is *exactly* zero, not a small error. The next
+instrument is a dedicated debug binding (never a region of a shared buffer, per the lesson above) that reports, for row 0 of each
+entry, `gb`, `a[gb*8]`, `as_[gb]` and the per-entry block sum -- three floats and an index per entry, written where no other call can
+touch them.
