@@ -16126,3 +16126,26 @@ it is also the 300k lever: at 330 tokens the same upload serves 5x the tokens.
 
 Projection: 6.7 GB traffic (~0.35 s) + 20.3 G element-dots at the measured 30 G MAC/s (0.7 s) = ~1.0 s against the CPU's
 4.4 s, i.e. prefill ~8.3 s -> ~5 s. The prize is 1.7x on prefill, and it needs the loop nesting changed, not a better kernel.
+### The batch context already exists -- `in2_moe` gets all n_tok tokens; the only blockers are two lane constants
+
+Call chain for prefill, traced end to end:
+
+    wubu_inkling2_model.c:275  ->  in2_layer_full_seq()      [src/wubu_inkling2_fullseq.c, layer-major over n_tok]
+    in2_layer_full_seq:468-470 ->  moein/moeout = calloc(ND = n_tok * d)   [the WHOLE BATCH, contiguous]
+    fullseq:470                ->  in2_moe(...)              [fwd.c -- the per-token loop at fwd.c:6922 lives INSIDE it]
+
+So the batch context a layer-major down projection needs is already there; `in2_moe` receives `n_tok * d` floats and then
+throws that structure away by looping token-major internally. Making the nvfp4 down layer-major is a change INSIDE in2_moe,
+not a new forward.
+
+Two lane constants are the only structural blockers, and both are just numbers:
+
+    VK_LANE_MAX_EXPS   8   x VK_LANE_MAX_POS 16  =>  VK_LANE_MAX_ENTRIES 128
+    one 64-token layer  = 64 x 8 = 512 entries, each with its own activation row => n_pos must reach 512
+
+Everything sized from those is allocated per call (the expo loop runs `for k < n_entries`, the activation staging is
+`n_pos * n_in`), so the buffers follow the constant: at n_pos=512 the activation staging is 512 x 1152 x 4 = 2.4 MB.
+
+The edit is then: swiglu all `n_tok x got` activations into one contiguous block inside in2_moe, one union dispatch with
+entries = n_tok*got and epos = the flat entry index, then scatter with the routing weights -- 6.7 GB of upload per prefill
+instead of 427 GB.
