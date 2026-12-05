@@ -19595,3 +19595,27 @@ Consequences, stated plainly so the next session does not rebuild this:
 
 Method note for every future measurement: vary the prompt. A repeated-token prefix measures the cache and the router in a state
 the product never runs in.
+### First prefill baseline on a VARIED prompt, and why the dense tensors are the right GEMM target
+
+Method fix applied to my own numbers. Same binary, same everything except the prefix:
+
+    same 9707 x128   12.4 s  96.7 ms/token   mlp_moe=6.752   q=0.796 kv=0.405 attn=0.896 gate_wo=0.841
+    varied     x128   11.7 s  91.7 ms/token   mlp_moe=5.612   q=0.817 kv=0.437 attn=0.896 gate_wo=0.881
+
+The repeated prefix is not just unrepresentative, it is 5 % SLOWER, and the whole difference is in `mlp_moe` (6.752 vs 5.612) --
+the degenerate router concentrates onto a few experts and gains nothing, because concentration only pays if something caches
+across tokens, and nothing does. The dense phases are stable across both (q 0.796/0.817, kv 0.405/0.437, attn 0.896/0.896,
+gate_wo 0.841/0.881), so ~2.9 s of the 8.9 s is dense and does not depend on routing at all.
+
+That is what makes the dense tensors the correct target for `wubu_vk_gemm_f16`, and for a structural reason rather than a
+convenient one:
+- every position reads the SAME weights, so there is no sparsity to waste -- nn = n_tok positions all do useful work, which is
+  exactly the shape the probe measured (one slab, all positions, real reuse, 3.04x including the dequant).
+- the dense weights are LAYER-STATIC, so the f16 slab is dequantised once per layer per process and reused for every token batch
+  after that: 3.5 ms amortised over a prefill, not per expert per token. That is the opposite of the MoE case, where each slab is
+  read for ~1-16 positions and the conversion never amortises.
+- `PHASE_GPUQ calls=0` and `PHASE_GPUGEMM calls=0` on every run: none of it is on the card today.
+
+So the corrected next piece is: bring up the f16 GEMM on the dense projections (q, kv, attn out, gate_wo) with a per-layer
+slab cache, gated and A/B'd against the current CPU matvec, at a varied prefix. Expected ceiling from the measurements: ~2.9 s
+dense at n=128 x up to 3x = ~2 s back, growing with prefix length; the MoE stays where it is until the whole graph moves.
