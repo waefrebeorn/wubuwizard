@@ -18858,3 +18858,26 @@ The fix that follows from the evidence is the one the Vulkan docs prescribe and 
 fences (`MAX_FRAMES_IN_FLIGHT`, docs.vulkan.org/guide/latest/profiling: "calling vkQueueSubmit frequently with small amounts of work is
 a major performance killer ... use a ring buffer of fences"), so the CPU never drains the queue per call. Fewer round trips, or none
 per expert, is the only lever that can move a runtime that is 98 % driver and wait.
+### The one-submission chain is broken wholesale, not just on the Q2_0 down -- and it is broken by RETURNING SUCCESS
+
+`IN2_MOE_CHAIN` was recorded as hanging. It does not hang; it runs, reports `done=1` for every layer, and produces `id=0 logit=-` on
+every prefix measured:
+
+    n=8   default  id=68014 logit=24.5231  3.752 s
+    n=8   chain    id=0     logit=-         5.158 s
+    n=32  default  id=68014 logit=24.2218  5.693 s
+    n=32  chain    id=0     logit=-         6.976 s
+
+Slower AND wrong. Its typed diagnostics read `CHAINDIM down ty=42 dims=1152 2304 128 | gate_up ty=19 dims=2304 2304 128` and
+`CHAINRC rc=0`, so the shapes are right and the chain claims success -- at which point the caller skips its CPU fallback and the layer
+produces zeros. This is the same failure this project has hit twice before: a guard that accepts work the kernel declines converts
+"cannot do it" into "did it, here are your zeros".
+
+The discriminating experiment localised it further. Gating the chain to DECLINE on the ty 42 down (so only the ty 40 layers at 5, 8,
+9, 11, 17 could chain) **still produced id=0**. So the break is not confined to the Q2_0 down: the gate_up/act half of the chain is
+wrong too, on types the standalone union handles correctly. The patch was reverted rather than left in, because a decline that changes
+nothing is dead code, and the real finding is that the whole chain path needs a numeric gate before it can be trusted at all.
+
+State: the chain stays opt-in and broken, which is the correct default. Before it can be re-enabled it needs a parity gate of its own --
+per-layer output compared against the CPU path, in the same style as the union's 1071-bucket check -- because right now it has no
+numeric oracle and reports success regardless.
