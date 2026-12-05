@@ -15694,3 +15694,32 @@ only if the parallel phase uses all 8. The right reading is "there is a serial p
 
 The first A/B said 12 %. Six interleaved runs said 1.3 %. Single pairs and monotone sequences on this box do not distinguish an
 effect from clock drift, and a monotone sequence in *run order* is exactly what warm-up looks like.
+### Where prefill's wall time goes, in time rather than in averages
+
+`tools/cpu_timeline.c` forks the target, polls `/proc/<pid>/stat` (utime+stime, which the kernel sums over all threads) every
+20 ms, and prints cores-busy as a bar map. 64-token prefill:
+
+    samples=424  wall=8.59 s
+    idle   (0 cores)      1.48 s   17 %
+    serial (<1.8 cores)   3.40 s   40 %
+    parallel (>=1.8)      3.71 s   43 %
+    mean cores 1.94   max 7.86        (24 logical available)
+
+The shape is not "everything is slow" -- it is alternating bursts of 4-8 cores separated by single-core stretches and brief stalls,
+and it never approaches the machine's capacity for more than one phase at a time.
+
+Attribution so far, with the caveats that matter:
+
+* The contiguous 1.48 s of zero CPU is a **cold-page-cache** artifact: the very first run after boot stalls ~1.4 s inside the first
+  two seconds, while a warm second run shows only scattered sub-100 ms zero windows (largest contiguous idle 0.31 s, at teardown).
+  So "17 % idle" is not a property of the engine's steady state.
+* It is **not Vulkan**: `IN2_VK=0` (2.03 s) has *more* idle than `IN2_VK=1` (1.70 s) on the same warm-cache conditions, so the stalls
+  are not GPU submission.
+* Mean 1.94 cores with `OMP_NUM_THREADS` at 8, 16 and 24 identical (229/225/225 %) is the stable fact, and it is the one to fix:
+  19.8 s of CPU work is being spread over 8.6 s of wall on a 24-core machine.
+
+### Method note
+
+An average core count hides the phase structure completely -- 227 % looked like "a serial fraction" and could have been read as
+"70 % of the code is sequential". The timeline shows it is 43 % genuinely parallel, 40 % single-core and 17 % stalled, which is a
+different repair: the single-core phases need parallelising and the stalls need naming, not the other way round.
