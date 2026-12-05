@@ -15487,3 +15487,58 @@ The per-layer clock from IN2_TIME on that 330-token prefill names the next suspe
 6.3 s of the 19.5 s MoE, against `gu=2 dn=0` -- but those same counters were shown unreliable in the decode profile (dn summed to
 280 % of the MoE block), so the first job is to make one of them trustworthy, not to optimise against it. The activation is a
 scalar `1.0f/(1.0f+expf(-g))` per element (fwd.c:4938/4951), and the bucket is n_tok x TOPK x DFF = 3.0 M elements per layer.
+### Profile first: prefill is futex-churn and one attention function, not the expert dots
+
+`perf record -F 199` on the real 330-token prefill (perf_event_paranoid = -1 on this box, so no sudo):
+
+    DSO split                        inkling_gen 27.3 % | [unknown/kernel] 46.9 % | libnvidia-glcore 10.4 %
+                                     libc 7.8 % | libvulkan_intel 2.1 %
+    top symbols                      in2_layer_sliding._omp_fn.0   21.94 %
+                                     in2_kv_v_head                  3.41 %
+                                     in2_kv_k_head                  1.97 %
+                                     pthread_cond_timedwait         2.11 %
+
+`strace -c -f` on the same path explains the 46.9 %:
+
+    % time  seconds  usecs/call   calls    errors  syscall
+     86.66  36.7578       89     409641   169286   futex
+     10.45   4.4343  2217127          2            wait4
+      0.06   0.0237       39        604            pread64
+      0.03   0.0116        1      10429            read
+
+**409,641 futex calls with 169,286 failures in an 8-second prefill**, and 604 pread64 -- so it is not I/O (disk 0.0 MB was
+honest) and it is not arithmetic: it is OpenMP regions entering and leaving faster than the threads can rendezvous. 36.8 s of
+blocked-in-futex thread time against 8 s wall on 8+ threads is ~57 % of thread-time parked.
+
+The knobs do not pay (64-token prefill, identical logits every time):
+
+    baseline 8.196 s | OMP_WAIT_POLICY=active 8.155 | OMP_NUM_THREADS=8 8.336 | 12 threads 8.286 | active+8 threads 7.848
+
+7.848 is inside the 2-10 % run-to-run spread. The barrier count is structural (many small `#pragma omp for` regions), not a
+scheduling policy.
+
+### The per-token model, from two measured points (startup measured separately at 3.898 s)
+
+    64 tokens   (8.196 - 3.898) / 64  = 67.2 ms/token
+    330 tokens  (31.669 - 3.898) / 330 = 84.2 ms/token
+
+Per-token cost **rises** with n, which is the superlinear term the profile shows. Fitting t(n) = a*n + b*n^2:
+
+    a = 63.11 ms/token      (linear: per-token work, MoE + dense)
+    b = 63.91 us/token^2   (quadratic: attention)
+    n = 330  -> 20.8 s linear + 7.0 s quadratic = 27.8 s   (measured 27.8 s)
+
+25 % of the 330-token prefill is the quadratic attention term, matching the 21.94 % sample share of `in2_layer_sliding`.
+
+### What this means for 300k
+
+The sliding window caps the quadratic term at 1024 keys, so extrapolating the same coefficients:
+
+    linear    5.26 h
+    quadratic 5.45 h   (window-capped, not n^2)
+    total     10.71 h     vs llama.cpp's 10 min at 495.89 tok/s
+
+Both terms are the same size at 300k, so neither can be ignored: the linear term is the CPU per-token work (MoE, at 47x
+llama.cpp) and the quadratic term is the sliding attention at ~35 G MAC/s. `in2_layer_sliding` being 22 % of samples at ctx 330
+-- where the quadratic term is only 25 % of the time -- says the attention function is the cheaper of the two to fix per unit
+of work, but the linear term is what fills the 300k hour.
