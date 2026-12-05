@@ -15723,3 +15723,37 @@ Attribution so far, with the caveats that matter:
 An average core count hides the phase structure completely -- 227 % looked like "a serial fraction" and could have been read as
 "70 % of the code is sequential". The timeline shows it is 43 % genuinely parallel, 40 % single-core and 17 % stalled, which is a
 different repair: the single-core phases need parallelising and the stalls need naming, not the other way round.
+### The number that explains everything else: 3.5 billion instructions per token
+
+`perf stat` on the 64-token prefill, all counters in one run:
+
+    task-clock            20,607.50 msec      (= the 19.8 s user+sys measured independently)
+    cpu_core/instructions  225,598,681,099
+    cpu_core/cycles        85,886,644,294     -> IPC 2.63
+    context-switches      262,866             -> 4,107 per token, 86 per layer-token
+    page-faults           1,632,228           all minor, zero major -> 25,500 per token
+
+Divided out:
+
+    3.52 G instructions per token
+    73 M instructions per layer-token
+    10.9 G instructions/second, at IPC 2.63 -- the cores are NOT stalled, they are issuing
+
+IPC 2.63 on ~10.9 G instr/s is a healthy pipeline doing far too much work. With ~3 G active parameters per token, that is
+**~1.2 instructions per parameter value**, where an int8 VNNI dot needs roughly 1/8 of an instruction per value (8 MACs per
+instruction). The engine is therefore spending 10-100x more issue slots than the arithmetic requires -- which is what an
+f32-reconstruct callback per element costs (`in2_dot_*_f32`: load quant, reconstruct to float, multiply, accumulate).
+
+This is the first explanation that fits every earlier observation at once:
+* Bandwidth was never the limit: 0.77 GB of expert weights per token is ~19 GB/s, the same 6.8 % MBU computed before.
+* The fast kernels barely moved the end-to-end number: they replace dots that are ~13 % of *time* but they do not change the
+  instruction count of the rest.
+* Mean 1.94 of 24 cores: 262,866 context switches and 86 per layer-token (one per small parallel region) plus 25,500 minor
+  faults per token are scheduling and page-touching, not compute.
+* 3.4a billion instructions is why removing 9,600 team creations (1.3 %) and skipping dequant (0.13 %) both did nothing.
+
+### Correction to an earlier note of mine
+
+"DQ f32 produced 157.3 MB per token" was wrong: it is **157.3 MB total**, identical at n=1, 64 and 330 (`copied` scales with
+tokens, `produced` does not). The dequantise is a startup cost, not per-token, and the profile's 0.13 % for `dequant` was telling
+the truth.
