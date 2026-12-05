@@ -7681,6 +7681,22 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                                                     L->gate_up.info ? L->gate_up.info->ggml_type : -1,
                                                     epos_u, np * got, np);
                     }
+                    if (getenv("IN2_FANOUT") && il < 3) {
+                        /* Tokens per expert is the number that decides whether a per-expert GEMM can be used at all: the f16
+                         * kernel declines below nn=256, so an expert seen by 16 tokens cannot be served by it no matter how
+                         * fast it is. Computed from up_idx over ALL tokens, not from `ents`, which the chunk loop rewrites. */
+                        static int fcnt[1024];
+                        for (int i = 0; i < 1024; ++i) fcnt[i] = 0;
+                        for (int tt = 0; tt < n_tok; ++tt)
+                            for (int k = 0; k < got; ++k) {
+                                const int e = up_idx[(size_t) tt * 256 + k];
+                                if (e >= 0 && e < 1024) ++fcnt[e];
+                            }
+                        int dist = 0, mx = 0;
+                        for (int i = 0; i < 1024; ++i) if (fcnt[i]) { ++dist; if (fcnt[i] > mx) mx = fcnt[i]; }
+                        fprintf(stderr, "FANOUT il=%d entries=%d distinct=%d max_per_expert=%d mean=%.2f\n",
+                                il, n_tok * got, dist, mx, dist ? (double) (n_tok * got) / (double) dist : 0.0);
+                    }
                     if (getenv("IN2_UNION")) fprintf(stderr, "UNION il=%d entries=%d n_pos=%d ok=%d chunks=%d\n",
                                                      il, n_tok * got, n_tok, up_ok, (n_tok + vk_multi - 1) / vk_multi);
                     /* Real-routing load balance: how many tokens each expert actually serves. This is the factor a grouped

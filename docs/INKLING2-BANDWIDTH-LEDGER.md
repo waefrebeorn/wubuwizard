@@ -17147,3 +17147,35 @@ per-token map, and the remaining gap is attention's shape, not the experts'.
 
 Next: move the gate_up call site onto the GEMM for n_tok >= 256, keep the host path as the fallback below that (the kernel
 declines anyway), then measure end-to-end at 256 against 22.6 s and check id 68014 still comes out.
+### Fan-out kills the per-expert GEMM: the stationary route must group by expert, not by token
+
+Measured tokens-per-expert on real routing, n=256, `IN2_FANOUT`:
+
+    FANOUT il=0 entries=2048 distinct=12 max_per_expert=256 mean=170.67
+    FANOUT il=1 entries=2048 distinct=13 max_per_expert=256 mean=157.54
+    FANOUT il=2 entries=2048 distinct=16 max_per_expert=256 mean=128.00
+
+**Read the prompt before reading the number:** these are `yes 9707` repetitions -- one distinct token, so routing is nearly the
+same at every position and 2048 entries collapse to 12-16 experts. That is the most favourable fan-out this model can ever
+present, and even here the mean is 170 tokens per expert, under `wubu_vk_gemm_f16`'s hard floor of `nn >= 256` (the shader's
+`pc.nn < TN` return). On real text `distinct` climbs toward `n_expert`, tokens-per-expert drops to single digits, and the
+per-expert GEMM stops being usable: 256 tokens in every expert needs a batch near `256 * n_expert / topk` -- ~4096 for 8-of-128,
+which matches the CUDA rule recorded earlier (`batch * n_active >= 32 * n_total`, batch >= 1366 for 6-of-256).
+
+**So the 4.4x drag race stands as a kernel fact and is void as a plan.** The kernel is fast and numerically sound (rel 2.884e-04);
+it simply cannot be fed in the general case, and my "1.5-2x end-to-end by moving gate_up" projection assumed it could. Retracted
+before it became a commit that measured worse than baseline and needed a second explanation.
+
+**The shape that DOES work at any fan-out** is the one this arc already argued for from the other direction: keep one workgroup
+per (expert, out-tile) -- exactly the existing union/group dispatch -- and let it loop over the tokens assigned to that expert
+with the weight rows resident in registers. Reuse then equals the fan-out (1, 2, 16, whatever), the group count stays bounded by
+(n_expert, out-tiles) rather than by entries, and there is no minimum batch. That is `ggml_mul_mat_id`'s structure, and it is the
+inverse of the union shader we have: today one entry per (position, expert) re-reads the slab per position; the fix is one entry
+per (expert, row-tile) with positions iterated INSIDE.
+
+Concretely that means a change to the grouped IQ kernel, not to the f16 GEMM: `iq2_group.comp`/the union variant take an entry
+list and a position stride already; what they lack is a loop over positions within the workgroup and a weight tile hoisted out of
+it. `VK_MULTI_MAX` is now 64 with correctly sized staging, so there is room to hold 64 positions per visit.
+
+Next: read the group shader's per-entry structure and measure how many times it re-reads the weight rows per entry -- that number
+is the reuse factor the stationary version would multiply by.
