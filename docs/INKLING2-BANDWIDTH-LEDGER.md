@@ -16664,3 +16664,29 @@ because it prints percentages.
 Next measurement, in order: (1) sample SM/CPU frequency and thread count during a 16-token run -- if the machine is throttling,
 the wall time is the machine, not the engine; (2) if it is not throttling, count per-token GEMM calls at 14 vs 16 tokens,
 because a shared fallback would show as a step change in CALLS, not in per-call cost.
+### The machine is innocent and the work really is 9x heavier per layer at 15+ tokens
+
+Four global explanations tested and killed this round:
+
+**Throttling: no.** P-cores boost to 3,244-3,700 MHz, package 42-45 C, `ADP1/online = 1`, governor `performance`. My earlier
+"CPU at 1.4 GHz" reading was the mean of 8 P-cores and 16 E-cores -- an aggregate that lies exactly like the parity meter did.
+Max, not mean.
+
+**Thread-pool collapse: no.** `max_threads = 14` at BOTH 14 tokens (6.568 s) and 17 tokens (55.010 s).
+
+**Page pressure / disk: no.** `faults 0`, `disk 0.0 MB` at both sizes.
+
+**Dequant cache: no.** `IN2_DQ_CACHE=1` at 17 tokens gives 57 s against the 55 s baseline -- no change.
+
+What is left is that the per-layer work genuinely grows ~9x at a boundary between 14 and 15 tokens, uniformly:
+
+    LAYERT   il=0..23 all between 1.1 s and 2.0 s at n=17, against ~0.14 s at n=14
+    PHASE    layers  6.514 s -> 55.010 s ,  gap 0.970 s -> 9.882 s
+    n=17 58 s   n=20 65 s   n=24 77 s        (a step at 15, then near-linear -- not a quadratic blow-up)
+
+And the phase table cannot name it, because the ticks inside a layer account for only ~0.5 s of a 1.3 s layer: `in2_moe` runs
+inside the layer function (fwd.c:5900) but carries NO region ticks, so its cost is invisible and lands in the next layer's
+"0-entry" bucket. That is the same coverage hole as `in2_layer_full_seq`, one level down.
+
+Next, mechanical: put ticks 10-12 inside `in2_moe` around its three parts (router, gate_up, down) and re-run 14 vs 17. Then the
+9x is a named fraction of a named phase instead of a boundary no one can see.
