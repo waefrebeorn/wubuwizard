@@ -18,6 +18,7 @@
 #include <string.h>
 #include <math.h>
 #include <time.h>
+#include "gguf_reader.h"   /* the enum that OWNS the type ids: this file must not carry its own copy of 16/17/22/19/40/42 */
 
 #define VK_LANE_MAX_ROWS  (320 * 1024)   /* the LM head is 201024 rows; also sizes the lane's staging, so keep it tight */
 #define VK_LANE_MAX_OUT   (4u * 1024u * 1024u)  /* output rows one launch may write: n_entries x n_out, 512 x 2304 = 1.18 M */
@@ -52,14 +53,14 @@ typedef struct {
  * with a NULL np entry and slot 5 (the q2_0 multi-position kernel) became unreachable from the np dispatch, whose bound was
  * a literal 4. A slot cannot be selected now without its shape and its shaders travelling with it. */
 static const iq_slot_t iq_slots[8] = {
-    { "iq2",    16, 16, "shaders/iq2_group.spv",     "shaders/iq2_group_np.spv"   },
-    { "iq2xs",  17, 16, "shaders/iq2xs_group.spv",   "shaders/iq2xs_group_np.spv" },
-    { "iq2s",   22, 20, "shaders/iq2s_group.spv",    NULL                         },
-    { "iq1s",   19, 12, "shaders/iq1s_group.spv",    "shaders/iq1s_gemm_m.spv"    },
-    { "q2_0",   42,  4, "shaders/q2_0_gemm.spv",     NULL                         },
-    { "q2_0m",  42,  4, "shaders/q2_0_gemm_m.spv",   NULL                         },
-    { "nvfp4",  40,  8, "shaders/nvfp4_group.spv",   NULL                         },
-    { "nvfp4m", 40,  8, "shaders/nvfp4_gemm_m.spv",  NULL                         },
+    { "iq2",    GGML_TYPE_IQ2_XXS, 16, "shaders/iq2_group.spv",     "shaders/iq2_group_np.spv"   },
+    { "iq2xs",  GGML_TYPE_IQ2_XS,  16, "shaders/iq2xs_group.spv",   "shaders/iq2xs_group_np.spv" },
+    { "iq2s",   GGML_TYPE_IQ2_S,   20, "shaders/iq2s_group.spv",    NULL                         },
+    { "iq1s",   GGML_TYPE_IQ1_S,   12, "shaders/iq1s_group.spv",    "shaders/iq1s_gemm_m.spv"    },
+    { "q2_0",   GGML_TYPE_Q2_0,     4, "shaders/q2_0_gemm.spv",     NULL                         },
+    { "q2_0m",  GGML_TYPE_Q2_0,     4, "shaders/q2_0_gemm_m.spv",   NULL                         },
+    { "nvfp4",  GGML_TYPE_NVFP4,    8, "shaders/nvfp4_group.spv",   NULL                         },
+    { "nvfp4m", GGML_TYPE_NVFP4,    8, "shaders/nvfp4_gemm_m.spv",  NULL                         },
 };
 /* Derived, never restated: the widest push-constant block any slot reads, as bytes. Every group layout must cover this or
  * a shader reads past the declared range -- undefined behaviour the driver has been papering over. */
@@ -82,8 +83,8 @@ static int iq_blk_of(int s)   { return (int) gguf_raw_size(iq_slots[s].ty, iq_el
 long g_iq_slot[IQ_SLOTS];
 float ue4m3_to_f32(unsigned char);   /* owner: wubu_dequant_fp4.c */
 static int iq_slot(int ty) {
-    switch (ty) { case 16: return 0; case 17: return 1; case 22: return 2; case 19: return 3; case 42: return 4;
-                  case 40: return 6; }
+    switch (ty) { case GGML_TYPE_IQ2_XXS: return 0; case GGML_TYPE_IQ2_XS: return 1; case GGML_TYPE_IQ2_S: return 2;
+                  case GGML_TYPE_IQ1_S: return 3; case GGML_TYPE_Q2_0: return 4; case GGML_TYPE_NVFP4: return 6; }
     return -1;
 }
 
@@ -95,7 +96,7 @@ static int iq_slot(int ty) {
 int wubu_vk_iq_supports(int ty) { return iq_slot(ty) >= 0; }
 
 static int iq_slot_m(int ty) {
-    switch (ty) { case 42: return 5; case 40: return 7; default: return iq_slot(ty); }
+    switch (ty) { case GGML_TYPE_Q2_0: return 5; case GGML_TYPE_NVFP4: return 7; default: return iq_slot(ty); }
 }
 
 static double vk_now(void) {
@@ -130,7 +131,9 @@ static float vk_f16(uint16_t h) {
 
 /* The tree's IQ4_XS decoder, reused rather than re-derived. Weak so this module still links into harnesses that do not
  * carry gguf_reader.c; a build without it simply declines type 23. */
-extern void dequantize_iq4_xs_row(const unsigned char *data, float *output, long long n_elems) __attribute__((weak));
+/* Types must match gguf_reader.h EXACTLY: `long long` against its `int64_t` is a conflicting declaration on LP64, and the
+ * include below is what made the mismatch visible -- two prototypes for one function, one of them wrong. */
+extern void dequantize_iq4_xs_row(const uint8_t *data, float *output, int64_t n_elems) __attribute__((weak));
 
 typedef struct {
     int64_t id;

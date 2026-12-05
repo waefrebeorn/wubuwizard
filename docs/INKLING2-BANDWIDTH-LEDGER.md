@@ -19154,3 +19154,23 @@ proven is a type, one prefetch distance (`+ 256`, a tuning number that wants a n
 the `case 18:` family, which are TYPE IDS the checker scores as geometry because 18 is also a block size. That last one is a
 checker defect, not a code defect, and fixing it would lower the count without changing a line of engine code -- so it stays
 counted until the type ids themselves get names.
+### The two types this engine lives on had no names in the enum: 40 and 42 were bare integers everywhere
+
+`include/gguf_reader.h` defines `enum ggml_type` up to `GGML_TYPE_BF16 = 30` -- and stops. NVFP4 (40) and Q2_0 (42) are this
+tree's own extensions, so they were never named, and every site that touches them wrote the integer: the lane's slot table,
+both slot switches, the down-type guards, the block-geometry switches. Because 40 and 42 were bare, nothing could distinguish
+a TYPE ID from a BLOCK SIZE from an EXPERT COUNT -- all three are small integers in the same expressions.
+
+Both are now in the enum with their geometry in the comment (36 B and 18 B per 64 weights), and the lane uses the names:
+the slot table, `iq_slot()` and `iq_slot_m()` read `GGML_TYPE_IQ2_XXS / IQ2_XS / IQ2_S / IQ1_S / Q2_0 / NVFP4`.
+
+Making the lane include the header then EXPOSED A REAL DEFECT, which is the reason to do this rather than rename in place: the
+lane carried its own prototype `dequantize_iq4_xs_row(const unsigned char *, float *, long long)` while the header owns
+`(const uint8_t *, float *, int64_t)`. On LP64 `long long` and `long` are distinct types, so those were two conflicting
+declarations of one function -- invisible only because the module never included the owner's header. Now the types match.
+
+Verified: n=8 `id=68014 logit=24.5231`.
+
+This is the root of the whole hardcoding class in this engine, and it is now closed for the types the engine actually runs:
+adding a format means adding an enum member, and every switch that forgets it fails to compile instead of silently falling
+through to a default slot.

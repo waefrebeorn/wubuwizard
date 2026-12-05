@@ -36,6 +36,11 @@ enum ggml_type {
     GGML_TYPE_IQ4_XS  = 23,
     GGML_TYPE_IQ1_M   = 29,
     GGML_TYPE_BF16    = 30,  // bfloat16 (IEEE)
+    /* WuBu extensions: these two exist in this tree's model and nowhere upstream. They were written as bare 40 and 42
+     * at every site that touches them -- the lane's slot table, the down-type guards, the block-geometry switches --
+     * so nothing could tell a type id from a block size from an expert count. */
+    GGML_TYPE_NVFP4   = 40,  // 36 B per 64 weights (d[4] UE4M3 + qs[32])
+    GGML_TYPE_Q2_0    = 42,  // 18 B per 64 weights
 };
 
 // GGUF tensor info
