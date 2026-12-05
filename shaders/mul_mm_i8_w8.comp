@@ -1,0 +1,89 @@
+/* mul_mm_i8_w8.comp -- prefill GEMM on INT8 cooperative matrices, 64x64 workgroup tile over 4 subgroups.
+ *
+ * WHY THIS SHAPE. The 16x16x32 int8 cooperative matrix is the only shape this card reports, and the previous kernel used
+ * exactly ONE of them per workgroup: a 32-thread group computing a 16x16 output tile. That re-reads every weight block once
+ * per 16 tokens and launches ~80k tiny workgroups for a 12288x1650x2048 product -- measured 104.7 G int8 MAC/s.
+ *
+ * Measured references for the same card say what the shape should be: WuBuTiling's GPU sweep (RTX 5050 Laptop, 20 SMs,
+ * gated 29/29 shapes) peaks at 4535 GFLOPS with a 128x128x16 block and an 8x8 register micro-tile, and ggml-vulkan's
+ * mul_mm_cm2 uses BM=64/BN=64/BK=16 for exactly this reason. This kernel takes the cheapest step in that direction:
+ *
+ *     workgroup tile  64 x 128     (BM x BN)
+ *     8 subgroups     2 x 4 , each one computing a 32 x 32 block as 2x2 cooperative matrices
+ *     k slice         32           (CK, the only int8 k the card reports)
+ *
+ * So each weight block is loaded once per 64 tokens instead of once per 16, and the same for activations -- 4x the reuse,
+ * with no shared-memory staging yet (the cooperative loads already come from the right place for the tile).
+ *
+ * The arithmetic is unchanged and still EXACT: w.x = a*sum(q_w*q_x) + b*sum(x); this kernel produces the int32 sum only.
+ *
+ * LAYOUT (unchanged from mul_mm_i8.comp): A = weights [n_rows][n_in] int8 row-major; B = activations [nn][n_in] int8 read as
+ * K x N column-major with row pitch n_in; accumulator stored column-major into [nn][n_rows] so (row, tok) lands at
+ * y[tok][row].
+ */
+#version 450 core
+#extension GL_KHR_cooperative_matrix : require
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+layout (local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+const int CM = 16;
+const int CN = 16;
+const int CK = 32;
+const int SG  = 32;      /* rows/cols covered by one subgroup */
+const int BM  = 64;      /* workgroup tile, 2 subgroups across x SG */
+const int BN  = 128;
+
+layout (set = 0, binding = 0) readonly buffer Wbuf { int8_t w[]; };   /* [n_rows][n_in] */
+layout (set = 0, binding = 1) readonly buffer Xbuf { int8_t xq[]; };  /* [nn][n_in]     */
+layout (set = 0, binding = 2) writeonly buffer Ybuf { int32_t y[]; }; /* [nn][n_rows]   */
+
+layout (push_constant) uniform PC { uint n_rows; uint n_in; uint nn; } pc;
+
+void main() {
+    if (pc.n_rows < uint(SG) || pc.nn < uint(SG)) return;
+
+    /* Subgroup id is uniform inside a subgroup, so the early-out below never diverges a cooperative op. */
+    const uint sg = gl_LocalInvocationID.x / 32u;
+    const uint si = sg & 1u;          /* which 32-row band   */
+    const uint sj = sg >> 1u;         /* which 32-token band */
+    const uint row0 = gl_WorkGroupID.x * uint(BM) + si * uint(SG);
+    const uint tok0 = gl_WorkGroupID.y * uint(BN) + sj * uint(SG);
+    if (row0 >= pc.n_rows || tok0 >= pc.nn) return;
+
+    /* Ragged edges: clamp so all four loads of the 32x32 block stay in the buffers. The recomputed rows are discarded on
+     * the store, which is cheaper than a bounds test inside a cooperative load (that cannot diverge per lane). */
+    const uint r0 = (row0 + uint(SG) > pc.n_rows) ? (pc.n_rows - uint(SG)) : row0;
+    const uint t0 = (tok0 + uint(SG) > pc.nn) ? (pc.nn - uint(SG)) : tok0;
+
+    coopmat<int8_t, gl_ScopeSubgroup, CM, CK, gl_MatrixUseA> mA0;
+    coopmat<int8_t, gl_ScopeSubgroup, CM, CK, gl_MatrixUseA> mA1;
+    coopmat<int8_t, gl_ScopeSubgroup, CK, CN, gl_MatrixUseB> mB0;
+    coopmat<int8_t, gl_ScopeSubgroup, CK, CN, gl_MatrixUseB> mB1;
+    coopmat<int32_t, gl_ScopeSubgroup, CM, CN, gl_MatrixUseAccumulator> mC00 =
+        coopmat<int32_t, gl_ScopeSubgroup, CM, CN, gl_MatrixUseAccumulator>(0);
+    coopmat<int32_t, gl_ScopeSubgroup, CM, CN, gl_MatrixUseAccumulator> mC01 =
+        coopmat<int32_t, gl_ScopeSubgroup, CM, CN, gl_MatrixUseAccumulator>(0);
+    coopmat<int32_t, gl_ScopeSubgroup, CM, CN, gl_MatrixUseAccumulator> mC10 =
+        coopmat<int32_t, gl_ScopeSubgroup, CM, CN, gl_MatrixUseAccumulator>(0);
+    coopmat<int32_t, gl_ScopeSubgroup, CM, CN, gl_MatrixUseAccumulator> mC11 =
+        coopmat<int32_t, gl_ScopeSubgroup, CM, CN, gl_MatrixUseAccumulator>(0);
+
+    for (uint k = 0; k < pc.n_in; k += uint(CK)) {
+        coopMatLoad(mA0, w,  r0 * pc.n_in + k,           pc.n_in, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(mA1, w,  (r0 + uint(CM)) * pc.n_in + k, pc.n_in, gl_CooperativeMatrixLayoutRowMajor);
+        coopMatLoad(mB0, xq, t0 * pc.n_in + k,            pc.n_in, gl_CooperativeMatrixLayoutColumnMajor);
+        coopMatLoad(mB1, xq, (t0 + uint(CN)) * pc.n_in + k, pc.n_in, gl_CooperativeMatrixLayoutColumnMajor);
+        mC00 = coopMatMulAdd(mA0, mB0, mC00);
+        mC01 = coopMatMulAdd(mA0, mB1, mC01);
+        mC10 = coopMatMulAdd(mA1, mB0, mC10);
+        mC11 = coopMatMulAdd(mA1, mB1, mC11);
+    }
+
+    coopMatStore(mC00, y, r0 + t0 * pc.n_rows,                                     pc.n_rows, gl_CooperativeMatrixLayoutColumnMajor);
+    coopMatStore(mC01, y, r0 + (t0 + uint(CN)) * pc.n_rows,                        pc.n_rows, gl_CooperativeMatrixLayoutColumnMajor);
+    coopMatStore(mC10, y, (r0 + uint(CM)) + t0 * pc.n_rows,                        pc.n_rows, gl_CooperativeMatrixLayoutColumnMajor);
+    coopMatStore(mC11, y, (r0 + uint(CM)) + (t0 + uint(CN)) * pc.n_rows,           pc.n_rows, gl_CooperativeMatrixLayoutColumnMajor);
+}

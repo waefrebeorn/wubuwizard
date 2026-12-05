@@ -15372,3 +15372,22 @@ random (row, tok) pairs on the CPU and requires bit equality: **verify: 256/256 
 
 Next step is the shape the sweep says is best rather than the cheapest step toward it: 64x128 or 128x128 with 8 subgroups. The
 2.28x here came from reuse alone, with no shared-memory staging.
+### Tile sweep on the int8 prefill GEMM: 64x128 wins, and the biggest tile loses
+
+Same shape every run (12288 x 2048 x 1650, int8 cooperative matrices, k slice 32, RTX 5050 Laptop), same exact-int32 gate
+(256 random pairs recomputed on the CPU, bit equality required):
+
+    shader                        tile      subgroups  threads   med ms   G int8 MAC/s   verify
+    mul_mm_i8.comp (original)     16x16     1          32        396.44    104.7          256/256
+    mul_mm_i8_w4.comp             64x64     4 (2x2)    128       174.23    238.3          256/256
+    mul_mm_i8_w8.comp             64x128    8 (2x4)    256        69.35    598.7          256/256   <-- best
+    mul_mm_i8_w16.comp            128x128   16 (4x4)   512        84.52    491.3          256/256
+
+**5.72x over the original, all shapes correct.** The interesting row is the last: the 128x128 tile that WuBuTiling's independent
+sweep found best for f32 on this card is **22 % slower here** than 64x128. Two differences, both plausible and not separated by
+this run: int8 cooperative matrices are 16x16x32 (so 4x4 of them per subgroup is 16 live int32 accumulators, which is register
+pressure rather than reuse), and 512 threads per workgroup costs occupancy on 20 SMs. The honest statement is: **on this kernel
+and this card, 64x128/8 subgroups is the measured optimum of the four shapes tried** -- not that the sweep's f32 answer is wrong.
+
+Without this the int8 GEMM was 4x slower than the CPU's own packed GEMM (802 GFLOPS in WuBuTiling's tables); at 598.7 G MAC/s
+(1197 GFLOPS) it is now ahead of the CPU by 1.5x, and there is still no shared-memory staging in it.
