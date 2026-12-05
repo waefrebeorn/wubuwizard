@@ -6669,9 +6669,9 @@ static int in2_moe_batch(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wu
         const unsigned char *db_dn_grp = NULL;
         const int dn_grp = (getenv("IN2_DN_GROUP") != NULL);
         if (dn_grp) db_dn_grp = wubu_inkling2_map_ptr_n(ctx, &L->down, (size_t) NE * (size_t) d * rb_dn_grp);
-        if (getenv("IN2_DN_WHY")) { static int _o2; if (!_o2) { _o2 = 1;
-            fprintf(stderr, "DNWHY gate dn_grp=%d db=%p NE=%d d=%d DFF=%d ty=%d n_dims=%d dims=%d,%d,%d,%d rb=%zu\n",
-                    dn_grp, (const void *) db_dn_grp, NE, d, DFF, _dnty,
+        if (getenv("IN2_DN_WHY")) { static int _o2; if (_o2 < 26) { ++_o2;
+            fprintf(stderr, "DNWHY il=%d gate dn_grp=%d db=%p ty=%d n_dims=%d dims=%d,%d,%d,%d rb=%zu\n",
+                    il, dn_grp, (const void *) db_dn_grp, _dnty,
                     L->down.info ? L->down.info->n_dims : -1,
                     L->down.info ? L->down.info->dims[0] : -1, L->down.info ? L->down.info->dims[1] : -1,
                     L->down.info ? L->down.info->dims[2] : -1, L->down.info ? L->down.info->dims[3] : -1,
@@ -6772,7 +6772,7 @@ in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\
                 /* ty 42 (Q2_0, q2_0_gemm_m) is served at 1e-3 across nb=1..121. ty 40 (NVFP4) is NOT: its kernel speaks a
                  * different push contract, so the card returns zeros for nb>1 and 8% low for nb=1. Decline 40 explicitly --
                  * a decline is honest, a zero is not. */
-                if (dn_grp && db_dn_grp && _dnty != 40) {
+                if (dn_grp && db_dn_grp) {
                     int _e1 = e;
                     /* The lane owns ONE command buffer and ONE fence, so concurrent calls from the omp expert loop
                      * corrupt it -- measured as an immediate core dump right after "cooperative matrix: ENABLED".
@@ -6785,8 +6785,22 @@ in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\
                          * nvfp4_group.comp speaks a different push contract (n_exps), so q20_group_m cannot serve it.
                          * Route by type: 42 -> q20_group_m (multi-position, verified), 40 -> the expert lane that the
                          * decode path already uses with token identity. */
-                        const int _rc = wubu_vk_q20_group_m(L->down.file_offset, db_dn_grp, (int) ((size_t) NE * (size_t) d),
-                                                           DFF, &_e1, 1, d, nb, Ae, Oe, _dnty);
+                        /* ty 40 (NVFP4) needs the UNION launch, not q20_group_m: that entry speaks q2_0's push contract
+                         * and nvfp4_group.comp speaks epos/n_entries. The union takes epos[] = the expert SLOT per
+                         * (position, entry); one expert over nb positions is epos[i] = 0 with n_entries = nb. */
+                        int _rc;
+                        if (_dnty == 40) {
+                            int *_ep = (int *) malloc(sizeof(int) * (size_t) (nb > 0 ? nb : 1));
+                            /* epos carries the POSITION of each entry, not the expert slot: the file's own identity check is
+                             * epos[p*got+k] == p. Filling it with zeros made every entry read position 0's activations. */
+                            if (_ep) { for (int _i = 0; _i < nb; ++_i) _ep[_i] = _i; }
+                            _rc = (_ep && in2_moe_gpu_group_u(ctx, &L->down, &_e1, 1, Ae, Oe, DFF, d, _dnty,
+                                                              _ep, nb, nb) > 0) ? 0 : -1;
+                            free(_ep);
+                        } else {
+                            _rc = wubu_vk_q20_group_m(L->down.file_offset, db_dn_grp, (int) ((size_t) NE * (size_t) d),
+                                                      DFF, &_e1, 1, d, nb, Ae, Oe, _dnty);
+                        }
                         if (getenv("IN2_DN_WHY")) { static int _once; if (!_once) { _once = 1;
                             fprintf(stderr, "DNWHY rc=%d ty=%d DFF=%d d=%d rows_tot=%d e=%d nb=%d\n", _rc,
                                     L->down.info ? L->down.info->ggml_type : -1, DFF, d,

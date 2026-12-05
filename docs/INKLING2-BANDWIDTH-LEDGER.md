@@ -18132,3 +18132,23 @@ explicitly (`if (dn_grp && db_dn_grp && _dnty != 40)`), because a decline is hon
 **It is still not a win at this shape.** Prefix 128: batch alone `23.0219 / 15.657 s`; batch + ty-42-only GPU down `22.7139 / 16.142 s`.
 The 1e-3 per-matmul drift compounds to ~0.3 in the logit over 24 layers, and ~30 bucket calls per layer at nb~4 do not repay their
 launch cost. It stays opt-in. What has changed is that the down kernel is *correct* now, which is the precondition for making it fast.
+### Layer map: the model mixes down types (42 everywhere except layers 5, 8, 9, 11, 17 = nvfp4). ty 42 works; ty 40 does not.
+
+Per-layer dump (`IN2_DN_WHY`, `il=0..17`):
+
+    il=0..4  ty=42   il=5  ty=40   il=6,7 ty=42   il=8,9 ty=40   il=10 ty=42   il=11 ty=40
+    il=12..16 ty=42  il=17 ty=40
+
+So it is a mixed-precision quant: five of eighteen layers keep NVFP4 down projections. Everything measured so far on "the down
+projection" was therefore measured on two different kernels and averaged together.
+
+- **ty 42 (Q2_0)**: correct. `q2_0_gemm_m` with `iq_slot_m`, parity 7.8e-3 absolute / ~5e-7 relative across nb=1..121.
+- **ty 40 (NVFP4)**: still wrong by two independent defects. Through the union launch: `nb=1` is ~8% low (same as the old defect 2),
+  `nb>=2` comes back with the wrong sign (`gpu=-13580` vs `cpu=21497`). Through `q20_group_m`: zeros.
+
+`epos` semantics corrected while chasing this: the union's `epos[p*got + k]` carries the POSITION of the entry, not the expert slot --
+the file's own identity check is `epos[p*got+k] == p`. Filling it with zeros (my first guess) made every entry read position 0's
+activations. Recorded in the skill reference, because it is not discoverable from the signature.
+
+**Consequence for the plan:** fixing NVFP4 unlocks 5 of 18 layers, not all of them, and the 8%-at-n_pos=1 gap is a scale problem, not a
+position problem -- the two must be fixed in that order.
