@@ -1110,6 +1110,12 @@ static int in2_moe_gpu_group_u(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *i
      * for the whole visit. It declines by returning 0, so the CPU path stays the fallback and never a guess. */
     /* ty 40 is here now: the grouped nvfp4 kernel speaks the same contract, and leaving it out kept 318 M elements per
      * token on the CPU -- 21.8 % of user CPU -- for no reason other than this predicate. */
+    /* 42 (Q2_0) is deliberately NOT in this list. The down projection is ty 42 (1152x2304x128, 18 B/block) and it must be,
+     * because it carries 93% of expert time -- but this lane's uploader speaks the 66/74/82-byte IQ super-blocks and nvfp4's
+     * 36-byte blocks, not Q2_0's 18-byte block (f16 d + 16 B of 2-bit quants). Adding 42 makes the lane ACCEPT the tensor and
+     * write zeros at every index (measured: maxrel = 1.0000 exactly, gpu=0 for nb=2,3,4, logit 26.5541), which is the same
+     * "accept work you cannot do" failure this file has been bitten by before. Serving ty 42 needs an upload path for 18-byte
+     * blocks plus a dispatch that limits rows to the experts in THIS visit -- until then it declines and the CPU answers. */
     if (getenv("IN2_VK_EXPS") && (ty == 16 || ty == 17 || ty == 22 || ty == 19 || ty == 40) && got > 0 && got <= 8 &&
         n_out > 0 && d > 0 && t && t->info) {
         const unsigned char *vbase = wubu_inkling2_map_ptr(ctx, t);

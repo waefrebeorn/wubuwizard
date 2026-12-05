@@ -18072,3 +18072,35 @@ Also settled this round: the down tensor is `ty=42` (Q2_0), 3-D `1152 x 2304 x 1
 `DOWN2 ty=40 rb=648` print was reading a different object and must not be quoted again.
 
 **Order:** defect 1 first (a kernel that answers zero for half the buckets makes every average meaningless), then defect 2's offset.
+### Defect 1 root-caused: the expert lane has no Q2_0 uploader, and accepting the type makes it write zeros
+
+`in2_moe_gpu_group_u` gates its Vulkan lane on a type list (`fwd.c:1113`): `16, 17, 22, 19, 40`. **42 -- which is what the down
+projection actually is -- was not in it.** So the lane declined for the one tensor carrying 93% of expert time, and the call fell
+through to something that reported success and produced zeros at every position above 0.
+
+Adding 42 to the list does not fix it; it makes it worse in a specific, measurable way:
+
+    DNPAR2 e=21  nb=2 maxrel=1.0000e+00 at=462   gpu=0.00000 cpu=-20545.46289
+    DNPAR2 e=95  nb=3 maxrel=1.0000e+00 at=2399  gpu=0.00000 cpu=8566.92188
+    DNPAR2 e=20  nb=3 maxrel=1.0000e+00 at=2847  gpu=0.00000 cpu=18559.92969
+    DNPAR2 e=100 nb=3 maxrel=1.0000e+00 at=228   gpu=0.00000 cpu=-23300.21875
+    DNPAR2 e=79  nb=4 maxrel=1.0000e+00 at=2136  gpu=0.00000 cpu=9052.64355
+    gen[0] id=220 logit=26.5541
+
+`maxrel` is **exactly 1.0000** -- not approximately -- because the card returns 0 where the CPU returns a number. Every index, every
+bucket size. The lane's uploader speaks the 66/74/82-byte IQ super-blocks and nvfp4's 36-byte block; Q2_0's block is 18 bytes
+(f16 `d` + 16 B of 2-bit quants). It has no code for that and writes nothing while reporting success.
+
+So the predicate is correct as written and 42 stays OUT of it, with the reason recorded in the code. This is the third instance in this
+arc of the same failure mode -- a guard that accepts work the kernel cannot do, and returns the zeros as if they were the answer.
+
+**What serving ty 42 actually needs, now that it is specific:**
+
+1. an upload path for 18-byte blocks. `cache_upload_iq` already has one (dstride 1, W = 4 words, payload from `blk + 2`, scale from
+   `vkf16(blk)`) and `wubu_vk_q20_group_m` uses it -- that path returns non-zero garbage (maxrel 8.7e3) rather than zeros, so its
+   upload is closer to right than the lane's;
+2. a dispatch limited to the experts in THIS visit. Both callers currently pass `rows = NE * d` (294912 = 128 experts x 2304), so the
+   shader's `expert = ordinal / n_out` walks 0..127 while the activation buffer holds only this visit's `n_pos` rows and `expo[]` has
+   one entry. That single mismatch explains a wrong row base for expert != 0 and the out-of-range writes.
+
+Both are small, and they are the whole of the remaining gap between the CPU doing 93% of expert work and the card doing it.
