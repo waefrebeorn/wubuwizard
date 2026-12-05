@@ -18400,3 +18400,26 @@ The lane already has the machinery for this shape: `wubu_vk_iq_group` opens a su
 Expected arithmetic, stated before the attempt so it can be wrong out loud: 23,254 launches / 8 = 2,907 launches x 183.6 us = 0.53 s,
 saving ~3.7 s of the 14.5 s, which would put the card path at ~10.8 s against the CPU's 13.08 s. If the open/collect route does not
 deliver that, the per-call latency is not queue latency but device execution, and the answer changes.
+### The wide union form is a silent coverage hole, not a wrong answer: position 0 right, positions >= 1 exactly zero
+
+`IN2_WIDE_DBG` compares the wide launch (one union call, `n_entries = nb`, entry k = position k) against the per-token loop for
+every bucket in a 32-token prefill -- 893 buckets. The signature is the same one that has bitten this lane before:
+
+    WIDE e=38 nb=3 pos=1 maxabs=5.8954e+04 maxrel=1.000e+00 wide0=0 tok0=29635.2
+    WIDE e=54 nb=2 pos=1 maxabs=3.3415e+04 maxrel=1.000e+00 wide0=0 tok0=-1505.36
+    WIDE e=13 nb=2 pos=1 maxabs=3.3864e+04 maxrel=1.000e+00 wide0=0 tok0=-6325.21
+
+**`maxrel = 1.000e+00` with `wide = 0` is a coverage signature, not a numeric error: that output row was never written.** Position 0
+is correct in every bucket; positions 1 and 2 are exactly zero for some experts and correct for others (e=21 nb=2 and e=20 nb=3 came
+back bit-identical). Since the weights are indexed identically for every entry of one expert, and only position 0 survives, what fails
+is the per-entry activation side -- `gb = (expo[ex] >> 24) * (nblk * 8)` reading the staging that `quant_act_at` wrote at
+`p * (n_in/4)` words.
+
+**Retracting my own last claim:** I wrote that the wide form was "bit-identical to per-token" on the strength of the first three
+probe lines. They were all `maxabs=0.0000e+00`, and the failure is expert-dependent, so the sample I read was the subset that works.
+That is the same mistake this ledger keeps recording -- reading a prefix and generalising -- and the fix is the same: count the whole
+population before claiming a property. 893 buckets, and the ones that matter are the ones that are not zero.
+
+Consequence: `IN2_GU_WIDE` stays off. The wide form *would* be the right batching primitive (one submission instead of nb), and its
+arithmetic is right wherever it writes, but a form that silently leaves 1 of every 2-3 output rows at zero is exactly the class of bug
+that turns "cannot do it" into "did it, here are your zeros". The per-token loop remains the correct path at 14.159 s.

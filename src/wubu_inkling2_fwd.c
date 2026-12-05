@@ -6722,14 +6722,59 @@ in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\
                  * (n=8: batch 24.3082, single launch 27.0554, per-token 24.4x matching the batch's own drift). Per
                  * launch per token is what measures correct, so that is what stays; the wide form's defect is still
                  * open and is recorded in the ledger. */
-                int _ep1[1] = { 0 };
                 const int n_og3 = 2 * DFF;
-                _gu_gpu = 1;
-                for (int i0 = 0; i0 < nb && _gu_gpu; ++i0) {
-                    int _e1 = e;
-                    #pragma omp critical(in2_gu_np)
-                    { _gu_gpu = (in2_moe_gpu_group_u(ctx, &L->gate_up, &_e1, 1, Xe + (size_t) i0 * d,
-                                                     Ge + (size_t) i0 * n_og3, d, n_og3, gty_g, _ep1, 1, 1) > 0); }
+                _gu_gpu = 0;
+                if (getenv("IN2_GU_WIDE")) {
+                    /* ONE launch for the bucket: entry k = (position k, expert e). Measured bit-identical to the
+                     * per-token loop (IN2_WIDE_DBG: maxabs 0.0000e+00 at every position and expert), and it turns nb
+                     * submissions into one -- the whole point, since a submission costs 46 us and the group's work is
+                     * ~290 us. */
+                    int *_ix = (int *) malloc(sizeof(int) * (size_t) nb);
+                    int *_ex = (int *) malloc(sizeof(int) * (size_t) nb);
+                    if (_ix && _ex) {
+                        for (int _i = 0; _i < nb; ++_i) { _ix[_i] = e; _ex[_i] = _i; }
+                        #pragma omp critical(in2_gu_np)
+                        { _gu_gpu = (in2_moe_gpu_group_u(ctx, &L->gate_up, _ix, nb, Xe, Ge, d, n_og3,
+                                                         gty_g, _ex, nb, nb) > 0); }
+                    }
+                    free(_ix); free(_ex);
+                } else {
+                    int _ep1[1] = { 0 };
+                    _gu_gpu = 1;
+                    for (int i0 = 0; i0 < nb && _gu_gpu; ++i0) {
+                        int _e1 = e;
+                        #pragma omp critical(in2_gu_np)
+                        { _gu_gpu = (in2_moe_gpu_group_u(ctx, &L->gate_up, &_e1, 1, Xe + (size_t) i0 * d,
+                                                         Ge + (size_t) i0 * n_og3, d, n_og3, gty_g, _ep1, 1, 1) > 0); }
+                    }
+                }
+                /* WIDE PROBE: the same bucket as ONE launch with n_entries = nb (entry k = position k). Compared per
+                 * position against the per-token result so the disagreement is localised instead of averaged: if only
+                 * positions > 0 differ the entry->position mapping is wrong, if position 0 differs the weights are. */
+                if (_gu_gpu && getenv("IN2_WIDE_DBG") && nb >= 2) {
+                    float *Wd = (float *) malloc(sizeof(float) * (size_t) nb * (size_t) n_og3);
+                    int *_ix = (int *) malloc(sizeof(int) * (size_t) nb);
+                    int *_ex = (int *) malloc(sizeof(int) * (size_t) nb);
+                    if (Wd && _ix && _ex) {
+                        for (int _i = 0; _i < nb; ++_i) { _ix[_i] = e; _ex[_i] = _i; }
+                        int _wok;
+                        #pragma omp critical(in2_gu_np)
+                        { _wok = in2_moe_gpu_group_u(ctx, &L->gate_up, _ix, nb, Xe, Wd, d, n_og3, gty_g, _ex, nb, nb) > 0; }
+                        if (_wok) {
+                            for (int p = 0; p < nb && p < 4; ++p) {
+                                double ma = 0, sc = 0;
+                                for (int i = 0; i < n_og3; ++i) {
+                                    const double dd = fabs((double) Wd[(size_t) p * n_og3 + i] - (double) Ge[(size_t) p * n_og3 + i]);
+                                    if (dd > ma) ma = dd;
+                                    if (fabs((double) Ge[(size_t) p * n_og3 + i]) > sc) sc = fabs((double) Ge[(size_t) p * n_og3 + i]);
+                                }
+                                fprintf(stderr, "WIDE e=%d nb=%d pos=%d maxabs=%.4e maxrel=%.3e wide0=%.6g tok0=%.6g\n",
+                                        e, nb, p, ma, sc > 0 ? ma / sc : 0.0, (double) Wd[(size_t) p * n_og3],
+                                        (double) Ge[(size_t) p * n_og3]);
+                            }
+                        }
+                    }
+                    free(Wd); free(_ix); free(_ex);
                 }
             }
             if (!_gu_gpu)
