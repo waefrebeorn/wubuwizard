@@ -21,7 +21,8 @@
 #include "wubu_f16_bits.h"
 
 /* E2M1 magnitudes doubled: exactly ggml's kvalues_fp4. Index by 4-bit code. */
-static const int8_t kvalues_fp4[16] = {
+/* Non-static so the quantised-dot kernel in wubu_nvfp4_q8.c maps codes through THE table, not a copy. */
+const int8_t kvalues_fp4[16] = {
     0, 1, 2, 3, 4, 6, 8, 12, 0, -1, -2, -3, -4, -6, -8, -12
 };
 
@@ -32,7 +33,9 @@ static float f16_to_f32(uint16_t h)
 { return wubu_f16_to_f32(h); }
 
 /* Unsigned E4M3 scale, identical to ggml_ue4m3_to_fp32(). */
-static float ue4m3_to_f32(uint8_t x)
+/* Non-static: the quantised-dot kernel calls THIS conversion. A hand-written copy of it was 2x off (missing
+ * the x0.5) and produced a kernel that was exactly twice the reference -- which looked like a summation bug. */
+float ue4m3_to_f32(uint8_t x)
 {
     if (x == 0 || x == 0x7F) return 0.0f;
     const int exp = (x >> 3) & 0xF;

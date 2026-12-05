@@ -15836,3 +15836,33 @@ The submission count is real but it is 17 % of wall, not the whole story, and fi
 to get `nvfp4` and `q2_0` dots onto the Vulkan lane (they are the dense weights), or at minimum to cut their instruction cost.
 A fp64-accumulate is visible in `dot_row_nvfp4_fast` (two `_mm256_fmadd_pd` per 16 elements, 4 doubles/instr) where a float
 accumulate would be 8 lanes/instr -- but that is a ~2x on one kernel, not the 5-10x the format move would give.
+### NVFP4 q8-activation dot: structurally correct, and NOT faster (0.98x). Not wired.
+
+Adapted from the reference (llama.cpp `ggml_vec_dot_nvfp4_q8_0`, ggml/src/ggml-cpu/arch/x86/quants.c:1086), which on paper is
+~0.47 instructions/element against our `dot_row_nvfp4_fast`'s ~1.06: quantise the ACTIVATION once to int8, map the 4-bit weight
+codes through the int8 table, multiply with `vpmaddubsw`/`vpmaddwd` (three instructions emulate signed x signed via
+`maddubs(|x|, sign(y,x))`), apply the per-16 UE4M3 scale in float at the end.
+
+Implemented as `src/wubu_nvfp4_q8.c` (36-byte block layout preserved: 4 UE4M3 scales, 4 sub-blocks of 8 bytes, low nibble =
+element j, high nibble = element j+8) with `tools/nvfp4_q8_probe.c` to measure it.
+
+    uniform scales (isolates the mapping)      rel err 6.8e-04
+    structural oracle: same activation values  maxrel 3.87e-05   <- kernel is CORRECT
+    vs true f32 activation, random data        rms rel 3.5e-01
+    speed, n=2304 x 4096 rows                  f32 3.64 G elem/s   q8 3.56 G elem/s   0.98x
+
+Three findings, all negative or limiting:
+
+1. **No speedup.** 0.98x. The instruction saving is eaten by what surrounds it in this layout: a `_mm_set1_ps` pair and a
+   `_mm256_set_m128` per 32 elements to build the per-sub-block scale vector, and a scalar UE4M3->f32 per sub-block, where the
+   reference amortises scale handling across a whole `block_q8_0` activation pair. My earlier estimate (logical instructions
+   counted by hand) said 2-3x; the machine says none. Hand-counted instruction budgets are not measurements.
+2. **The kernel is structurally right.** Against an oracle fed the same quantised activation values it agrees to 3.87e-05, so
+   any future speed work starts from a correct implementation rather than a broken one.
+3. **Activation quantisation is a numerics change, not an optimisation.** On random data the RMS relative error against the f32
+   dot is 35 %, because a 2304-term dot of sign-alternating terms has cancellation that per-16 int8 scales cannot resolve. That
+   number says nothing about real activations, which do not look like random noise -- but it does say the error must be measured
+   on REAL activations before this path is ever wired, and that "parity" would be a lie here.
+
+Decision: **not wired, not in the Makefile**. The file stays as the measured starting point for the real fix (move NVFP4 and Q2_0
+to the Vulkan lane, where the arithmetic does not compete with the CPU's issue bandwidth at all).
