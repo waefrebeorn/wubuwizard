@@ -17243,3 +17243,32 @@ The next three steps in order, because doing them out of order is how the last t
 1. host path: feed positions per expert (an entry list grouped by expert, positions packed in expo's top 8 bits as today),
 2. parity gate: N=1 vs the existing shader bit-for-bit, then N=8 vs 8 launches, both on the same-quantiser oracle,
 3. only then, the drag race N=1 vs N=8/16 at n=64/256.
+### N-stationary: strides verified against the working host, and the dispatch contract is now fully specified
+
+**Stride arithmetic VERIFIED, not reasoned.** The union wrapper stages with
+
+    ab = n_pos * ngroups * 8 * 4 bytes        -> nblk*8 uints per position   == astride in the new shader
+    sb = n_pos * ngroups * 4 bytes            -> nblk floats per position    == astride/8 for the scales
+
+which is precisely the `astride` / `astride/8` pair `grp_n` steps by (`as_[gidx + qp*(astride/8)]`). This was the single
+largest silent-wrong-answer risk in the kernel, and it now rests on the code that already produces correct union output rather
+than on my reading of it.
+
+**Dispatch contract, derived from `wubu_vk_iq_group_union` (lane.c:1186-1237):**
+
+    push constants : PC2 { n_out, nblk, n_exps } = 12 bytes  -> reuse the EXISTING L.plg layout (the 1-row pipeline's)
+    descriptors    : the same cache_get(id)->dsg, bindings 0..4 + expo(5)   -> no new descriptor machinery
+    staging        : the same quant_act_at loop, p*ngroups*8 words and p*ngroups scales
+    expo[k]        : (posbase << 24) | (idx[k] * n_out), posbase = 0 for the first visit
+    dispatch       : groups = n_exps * per, per = ceil(n_out / ROWS_PER_WG)
+    output         : y[i*n_exps*n_out + ordinal], which is exactly the ystride the host already allocates
+
+So the caller is ~40 lines plus one pipeline object (`pipe_ns(slot)` loading `shaders/iq2_group_ns.spv` with the same
+specialization constants as the 1-row pipeline, and NS_N left at its default of 8).
+
+**Honest registry state: `iq2_group_ns` is COMPILED AND UNWIRED.** It has no caller, so it cannot be measured and has NOT been
+shown to compute anything. That is recorded here rather than left implied, because "compiled is not wired" has already caught
+this arc six times and the shader is now the seventh thing in the tree waiting on an edge.
+
+Next, in this order: (1) `pipe_ns` + `wubu_vk_iq_group_ns()` with the contract above, (2) parity: N=1 must be bit-identical to
+`iq2_group.spv`, then N=8 against eight single-position union launches on the same expert set, (3) only then the drag race.
