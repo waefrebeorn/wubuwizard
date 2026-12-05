@@ -982,7 +982,9 @@ static int in2_moe_gpu_group_u(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *i
     /* Vulkan expert lane, before the CUDA one: it reads the file's own 66/74/82/50-byte blocks instead of dequantising
      * and re-quantising them to int8 (which moved 4x the bytes and is why the older lane lost to the CPU). One launch
      * for the whole visit. It declines by returning 0, so the CPU path stays the fallback and never a guess. */
-    if (getenv("IN2_VK_EXPS") && (ty == 16 || ty == 17 || ty == 22 || ty == 19) && got > 0 && got <= 8 &&
+    /* ty 40 is here now: the grouped nvfp4 kernel speaks the same contract, and leaving it out kept 318 M elements per
+     * token on the CPU -- 21.8 % of user CPU -- for no reason other than this predicate. */
+    if (getenv("IN2_VK_EXPS") && (ty == 16 || ty == 17 || ty == 22 || ty == 19 || ty == 40) && got > 0 && got <= 8 &&
         n_out > 0 && d > 0 && t && t->info) {
         const unsigned char *vbase = wubu_inkling2_map_ptr(ctx, t);
         const int64_t vrows = (t->info->n_dims >= 3) ? (t->info->dims[1] * t->info->dims[2]) : t->info->dims[1];
@@ -8507,8 +8509,8 @@ void in2_dump_counters(void)
             fprintf(stderr, "CENSUS nvfp4 calls=%ld elems=%ld avg_len=%.0f\n",
                     g_nvfp4_calls, g_nvfp4_elems, g_nvfp4_calls ? (double) g_nvfp4_elems / (double) g_nvfp4_calls : 0.0);
         }
-        fprintf(stderr, "CENSUS iq_slot 16=%ld 17=%ld 19=%ld 22=%ld 42=%ld\n",
-                g_iq_slot[0], g_iq_slot[1], g_iq_slot[2], g_iq_slot[3], g_iq_slot[4]);
+        fprintf(stderr, "CENSUS iq_slot 16=%ld 17=%ld 19=%ld 22=%ld 42=%ld nvfp4_40=%ld\n",
+                g_iq_slot[0], g_iq_slot[1], g_iq_slot[2], g_iq_slot[3], g_iq_slot[4], g_iq_slot[6]);
         for (int y = 0; y < 64; ++y)
             if (wubu_vk_rows_ty[y]) fprintf(stderr, "    CENSUS vk_rows ty=%2d rows=%ld\n", y, wubu_vk_rows_ty[y]);
         fprintf(stderr, "CENSUS cpu_rows_total=%ld vk_subs=%ld vk_waits=%ld wait_wall=%.2fs per_rt=%.0fus\n",

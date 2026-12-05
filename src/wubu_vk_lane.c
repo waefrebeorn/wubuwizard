@@ -37,12 +37,12 @@
  * only slot whose kernel takes an f32 activation (the CPU's dot_row_q2_0 does, and this must match it token for token). */
 /* slot 5 is the MULTI-POSITION Q2_0 down kernel (q2_0_gemm_m): same block layout as slot 4, same six-binding layout,
  * its 4th push word carries n_pos instead of the always-zero ybase. */
-static const int iq_words[6] = { 16, 16, 20, 12, 4, 4 };   /* iq2_xxs, iq2_xs, iq2_s, iq1_s, q2_0, q2_0 multi-pos */
-static const int iq_blk[6]   = { 66, 74, 82, 50, 18, 18 };
-static const int iq_elems[6] = { 256, 256, 256, 256, 64, 64 };
-static const char *const iq_spv[6] = {
+static const int iq_words[7] = { 16, 16, 20, 12, 4, 4, 8 };   /* iq2_xxs, iq2_xs, iq2_s, iq1_s, q2_0, q2_0 multi-pos, nvfp4 */
+static const int iq_blk[7]   = { 66, 74, 82, 50, 18, 18, 36 };
+static const int iq_elems[7] = { 256, 256, 256, 256, 64, 64, 64 };
+static const char *const iq_spv[7] = {
     "shaders/iq2_group.spv", "shaders/iq2xs_group.spv", "shaders/iq2s_group.spv", "shaders/iq1s_group.spv",
-    "shaders/q2_0_gemm.spv", "shaders/q2_0_gemm_m.spv"
+    "shaders/q2_0_gemm.spv", "shaders/q2_0_gemm_m.spv", "shaders/nvfp4_group.spv"
 };
 /* Batched (4-row) variants, same slot order. IQ1_S and IQ2_S decode signs inside their grid words, so they cannot use the
  * xxS-shaped POS_MAIN; IQ1_S has its own position main (IQ1S_POS_MAIN in the generator) which decodes the 12-word block
@@ -50,8 +50,10 @@ static const char *const iq_spv[6] = {
 static const char *const iq_spv_np[5] = {
     "shaders/iq2_group_np.spv", "shaders/iq2xs_group_np.spv", NULL, "shaders/iq1s_group_np.spv", NULL
 };
+float ue4m3_to_f32(unsigned char);   /* owner: wubu_dequant_fp4.c */
 static int iq_slot(int ty) {
-    switch (ty) { case 16: return 0; case 17: return 1; case 22: return 2; case 19: return 3; case 42: return 4; }
+    switch (ty) { case 16: return 0; case 17: return 1; case 22: return 2; case 19: return 3; case 42: return 4;
+                  case 40: return 6; }
     return -1;
 }
 
@@ -151,7 +153,7 @@ static struct {
     VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe;
     VkDescriptorPool dp;
     /* IQ2/IQ1 expert lane: the original packed blocks, dispatched as one group per layer-visit */
-    VkDescriptorSetLayout dslg; VkPipelineLayout plg; VkPipeline pipeg[6];
+    VkDescriptorSetLayout dslg; VkPipelineLayout plg; VkPipeline pipeg[7];
     VkPipelineLayout plg_np; VkPipeline pipeg_np[5];   /* 4-row batched expert lane, per format */
     int dot4;
     int cmat;   /* VK_KHR_cooperative_matrix enabled on the device (prefill GEMM) */   /* shaderIntegerDotProduct: packed 4x8 dot products are available */
@@ -778,7 +780,9 @@ static entry *cache_upload_iq(int64_t id, const void *rows, int ty, int n_rows, 
     /* IQ2_XS keeps its 8 sub-scale bytes out of the payload (they do not divide into 32-bit words evenly with qs), so
      * its kernel reads three float slots per block -- d, then the two words through floatBitsToUint. Every other format
      * carries its scales inside the payload and needs one. */
-    const int dstride = (ty == 17) ? 3 : 1;
+    /* NVFP4: the four UE4M3 scales are converted to f32 HERE, once per tensor, so the shader holds no E4M3 decode (and
+     * the subnormal branch that broke the first nvfp4 kernel cannot bite). Payload is the 32 code bytes, scales separate. */
+    const int dstride = (ty == 17) ? 3 : (ty == 40 ? 4 : 1);
     const size_t wbytes = (size_t) n_rows * (size_t) nb256 * (size_t) W * 4;
     const size_t sbytes = (size_t) n_rows * (size_t) nb256 * (size_t) dstride * 4;
     int32_t *pw = malloc(wbytes);
@@ -792,6 +796,11 @@ static entry *cache_upload_iq(int64_t id, const void *rows, int ty, int n_rows, 
         float *dstsc = ps + (size_t) r * (size_t) nb256 * (size_t) dstride;
         for (int b = 0; b < nb256; ++b) {
             const unsigned char *blk = row + (size_t) b * (size_t) BB;
+            if (ty == 40) {
+                for (int s = 0; s < 4; ++s) dstsc[(size_t) b * 4 + s] = ue4m3_to_f32(blk[s]);
+                memcpy(dstw + (size_t) b * (size_t) W, blk + 4, (size_t) (W * 4));   /* 32 code bytes */
+                continue;
+            }
             uint16_t h; memcpy(&h, blk, 2);
             dstsc[(size_t) b * (size_t) dstride] = vk_f16(h);
             if (dstride == 3) {
@@ -900,7 +909,7 @@ int wubu_vk_iq_group(int64_t id, const void *rows, int ty, int n_rows_total, int
  * top 8 bits of expo, so the shader can index a different activation per entry without a seventh binding. */
 static int iq_begin_impl(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
                          const int *idx, const int *epos, int n_entries, int n_pos, int n_out, const float *x) {
-    { const int _sl = iq_slot(ty); if (_sl >= 0 && _sl < 5) ++g_iq_slot[_sl]; }
+    { const int _sl = iq_slot(ty); if (_sl >= 0 && _sl < 7) ++g_iq_slot[_sl]; }
     float *y = NULL; (void) y;
     const double tr0 = vk_now();
     if (!wubu_vk_ready()) return 0;
@@ -957,7 +966,9 @@ static int iq_begin_impl(int64_t id, const void *rows, int ty, int n_rows_total,
     for (int k = 0; k < n_entries; ++k)
         L.expo_map[k] = (uint32_t) (((uint32_t) (epos ? epos[k] : 0) << 24) | ((uint32_t) idx[k] * (uint32_t) n_out));
 
-    struct { uint32_t n_out, nblk, n_exps; } pc = { (uint32_t) n_out, (uint32_t) (n_in / 256), (uint32_t) n_entries };
+    /* nblk is per-format: the iq formats count 256-element blocks, q2_0 and nvfp4 count 64-element ones. */
+    const int blk_elems = iq_elems[slot];
+    struct { uint32_t n_out, nblk, n_exps; } pc = { (uint32_t) n_out, (uint32_t) (n_in / blk_elems), (uint32_t) n_entries };
     const uint32_t per = (uint32_t) ((n_out + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG);
     const uint32_t groups = (uint32_t) n_entries * per;
 

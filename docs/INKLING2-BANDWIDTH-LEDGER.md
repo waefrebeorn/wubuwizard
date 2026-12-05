@@ -15981,3 +15981,22 @@ never wrong; my bench was.
 
 Adding `ty == 40` to `wubu_vk_iq_group()` needs the lane-side cache for the two nvfp4 buffers (payload + converted scales)
 and the dispatch selection. The kernel and its contract are proven; the plumbing is the next step.
+### ty40 joined the lane's slot table -- and the hot site turned out to be a different function
+
+Lane-side support is in: slot 6 = `nvfp4_group.spv` with `iq_words[6]=8`, `iq_blk[6]=36`, `iq_elems[6]=64`, `iq_slot(40)=6`,
+`pipeg[7]`, a `ty == 40` branch in `cache_upload_iq` that converts the four UE4M3 scales to f32 once per tensor and uploads
+the 32 code bytes as payload, and `nblk` made per-format (`n_in / iq_elems[slot]`, so 2304/64 = 36 blocks not 9). The caller
+gate in `in2_moe_gpu_group` was widened from `16|17|22|19` to include `40`.
+
+Measured with the gate open, 64-token prefill: `iq_slot 16=1105 17=1040 19=455 22=520 42=0 nvfp4_40=7973`, logit
+**23.2879 -- byte-identical to the baseline** that keeps NVFP4 on the CPU, and `nvfp4 calls` still 17.67 M.
+
+That last number is the finding. The 17.6 M calls do not come from `in2_moe_gpu_group` at all; they come from
+`in2_matvec_quant_impl` (fwd.c:2530), whose ty40 branch (fwd.c:2830) is a plain `#pragma omp parallel for` over rows, called
+once per (expert, position). It is a SINGLE-TENSOR, SINGLE-ACTIVATION matvec: there is no expert list and no position list to
+batch from inside it. Opening the gate on `in2_moe_gpu_group` therefore reached the lane 7,973 times without touching the hot
+loop, and the run got slower (9.42 s vs 8.3 s) because it did the card work AND the CPU work.
+
+So batching has to happen at the MoE caller that already batches `ty 16/17/22/19` through `in2_moe_gpu_group`, not inside
+`in2_matvec_quant_impl`. That is the next change, and it is a call-site substitution, not a kernel change: the kernel, its
+contract and its parity are already proven.

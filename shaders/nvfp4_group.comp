@@ -6,8 +6,9 @@
  * and read 9 words per 64-element block rather than as uvec4: a 36-byte block is not 16-byte aligned, so uvec4 would need
  * padding that costs 33% more bandwidth than the unaligned reads it saves.
  *
- * The UE4M3 scales are pre-converted to f32 (x0.5, exactly ue4m3_to_f32) on upload, once per tensor, so the shader holds
- * no E4M3 decode at all -- the subnormal branch that broke parity in mul_mat_nvfp4.comp cannot bite here.
+ * The lane uploads the 32 code bytes of each block as the payload and the four UE4M3 scales as a vec4 of f32 (converted
+ * with ue4m3_to_f32's x0.5 on upload, once per tensor), so the shader holds no E4M3 decode at all -- the subnormal branch
+ * that broke parity in mul_mat_nvfp4.comp cannot bite here.
  */
 #ifndef SPLIT
 #define SPLIT 4
@@ -41,7 +42,7 @@ int act8(uint gidx, uint e)
  * block of a row read the first block's activation scales -- rows still come out finite, just wrong. */
 float one_block(uint blk, uint b, uint gb)
 {
-    const uint base = blk * 9u;
+    const uint base = blk * 8u;            /* the lane uploads the 32 CODE bytes only; the four scales are in wd[] */
     const vec4 d = wd[blk];
     float tot = 0.0;
     for (uint gg = 0u; gg < 2u; ++gg) {        /* two 32-element groups per 64-element block */
@@ -52,7 +53,7 @@ float one_block(uint blk, uint b, uint gb)
             const uint e0 = s2 * 16u;
             float part = 0.0;
             for (uint j = 0u; j < 8u; ++j) {
-                const uint byteoff = 4u + s * 8u + j;
+                const uint byteoff = s * 8u + j;
                 const uint u = w[base + (byteoff >> 2u)];
                 const uint byte = (u >> ((byteoff & 3u) * 8u)) & 0xFFu;
                 part += kv[byte & 0xFu] * float(act8(gidx, e0 + j))
