@@ -652,6 +652,7 @@ int main(int argc, char **argv)
         const double dt = t_after - t_step;
         t_step = t_after;
         t_total += dt;
+        { extern void in2_region_report(void); if (getenv("IN2_REGION")) in2_region_report(); }
         printf("gen[%d] id=%d logit=%.4f  %.3fs wall (fwd %.3fs + %.3fs other)  (%.2f tok/s at prefix %d)"
                "  faults %llu  disk %.1f MB / %llu reads\n",
                step, best, bv, dt, t_f1 - t_f0, dt - (t_f1 - t_f0), dt > 0 ? 1.0 / dt : 0.0, n,

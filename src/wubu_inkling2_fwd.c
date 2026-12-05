@@ -1896,6 +1896,10 @@ static void in2_region_tick(int id)
     }
     if (id == 9) g_reg_last = 0.0;
 }
+/* Explicit reporter. The atexit registration below never fires in this binary -- the exit path does not run the handler --
+ * so IN2_REGION printed nothing at 14 or 16 tokens and read as "no time anywhere", the same blind spot as an untagged
+ * guard. Callers now print the table themselves. */
+void in2_region_report(void) { in2_region_dump(); }
 static void in2_region_dump(void)
 {
     if (!getenv("IN2_REGION")) return;

@@ -16623,3 +16623,22 @@ this binary. That is the same class of hole as the untagged guards: a timer that
 
 Next, in this order: make the phase report fire (explicit dump at the end of the run rather than at exit), then compare 14 vs
 16 with it. Guessing further without per-phase numbers at 16 tokens is what produced the last two dead theories.
+### The phase report fires: 99 % of the 10x cliff is in one segment, "0-entry"
+
+`in2_region_dump` was registered with `atexit`, and this binary's exit path never runs the handler, so `IN2_REGION=1` printed
+nothing at 14 or 16 tokens -- a timer that reads as "no time anywhere". It is now callable explicitly (`in2_region_report`)
+and `inkling_gen` calls it at the wall-time line.
+
+    n = 14   (6.2 s summed)              n = 16   (50.0 s summed)
+      0-entry      4.270 s  68.9 %         0-entry     49.478 s  99.0 %
+      1-attn-prep  0.100 s   1.6 %         1-attn-prep  0.118 s   0.2 %
+      3-attn-core  1.825 s  29.5 %         3-attn-core  0.402 s   0.8 %
+
+So the 10x is NOT attention (it went DOWN, 1.83 s -> 0.40 s, because the slower path changes the order of work), not the card,
+and not the MoE core. It is entirely in the interval between a layer's entry and its first phase tick -- 107 ms per layer at 14
+tokens against 1,237 ms per layer at 16.
+
+That interval is a single unsegmented stretch: `in2_region_tick(1)` is at fwd.c:5185 and there is no `tick(0)` at the layer's
+entry, so g_reg[0] absorbs everything from the previous layer's tail reset to step 1. Naming the phase inside it needs two or
+three ticks placed in that stretch (ids 10-12, with names extended), which is the next mechanical step -- and the first thing in
+this whole arc that is a matter of placing a marker rather than forming a hypothesis.
