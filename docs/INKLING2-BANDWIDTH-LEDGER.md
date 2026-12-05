@@ -17042,3 +17042,32 @@ both, so it is the one to wire first: cache the IQ->f16 dequant per expert slab 
 
 Next: wire `wubu_vk_gemm_f16` into the MoE prefill for n_tok > 1, gate on `worst_rel < 1e-6` against the same-quantiser host
 oracle, and measure end-to-end at n=64/256 against today's 7.8 s / 22.6 s.
+### The stationary GEMM was not merely unwired -- it was not compiled into the engine at all
+
+`src/wubu_vk_gemm_i8.c` appears in the `gemm_i8_bench` and `gemm_i8_test` rules and in **no** `inkling_gen` source list. So the
+engine could not have called it, and no amount of grepping for a call site would have found a way in: the object was never
+linked. That is the sixth form of this pattern in the arc, and the most complete one.
+
+Added to the `inkling_gen` rule, initialised on the lane's own device (same `VkPhysicalDevice`/`VkDevice`/`VkQueue`/family) right
+after the queue is fetched, with the contract named explicitly: `activation_k_major=1`, i.e. the `xt[k][t]` contraction that
+`mul_mm_f16_nv2.comp` indexes, paired with the `mul_mm_i8_nv2.spv` variant rather than the column-major one.
+
+**Verified:** `IN2_GEMM_INIT=1`, inside the real engine:
+
+    [vk-lane] gemm module init=1 f16_ready=1
+    gen[0] id=68014 logit=23.8603 6.954s
+
+Both pipelines exist. And the shader is the right kind: `coopmat<float16_t,...,MatrixUseA/B>` with
+`coopmat<float,...,MatrixUseAccumulator>` -- f16 operands, **f32 accumulate**, which is the requirement behind llama.cpp's GLM4
+incoherence fix (#13607). An f16 accumulator would have been a silent wrong-answer machine at n_tok=large.
+
+**What the research changed about the gate.** My earlier 1e-6 target was wrong for this route: dequantising IQ2_XXS weights to
+f16 gives an 11-bit mantissa, so the product cannot be bit-identical to the IQ reference no matter how good the kernel is.
+llama.cpp's own standard for exactly this switch is perplexity equality (9.2522 vs 9.2522, "lossless -- same dequant math,
+different path"). So the gate for the f16 prefill path is: token identity on the gate prompt, logit drift of the same order the
+quantised-vs-f16 dequant produces, and NO incoherence at large n_tok -- with `worst_rel < 1e-6` reserved for the IQ matvec path,
+where like-for-like quantisation makes it achievable.
+
+Next: the call site. Dequant the expert slab to f16 once per (layer-visit, expert) into a cached buffer, stage the activation
+k-major as `xt[k][t]`, one `wubu_vk_gemm_f16` per slab covering all `n_tok` tokens, then un-transpose into the existing `gk`
+layout the activation and down projection already consume. Gate: id 68014 at n=4/16/64 and logit drift recorded, not assumed.

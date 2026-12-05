@@ -586,6 +586,7 @@ inkling_gen: tools/inkling_gen.c src/wubu_iq2_panel.c src/wubu_q8_dot.c src/wubu
              src/wubu_affinity.c \
              src/wubu_dequant_fp4.c \
              src/wubu_gemm_tandem.c \
+             src/wubu_vk_gemm_i8.c \
              src/wubu_gguf_tokenizer.c \
              src/wubu_inkling2_fullseq.c \
              src/wubu_inkling2_fwd.c \
