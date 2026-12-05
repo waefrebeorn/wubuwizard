@@ -19246,3 +19246,26 @@ Per token the budget now splits roughly: 48 group calls x ~390 us device = 18.7 
 token (~0.7 ms per call). Both halves have headroom -- the kernel moves 12 MB per call at ~30 GB/s against a ~200 GB/s part, so
 it is ~6x off memory bound -- which makes the next two levers explicit and separate: fewer/cheaper submissions on the host,
 and a kernel that is not 6x off the bandwidth wall.
+### The Q2_0 down lane is now WIRED, and measured worse at both sizes -- two negatives, no shader tuning among them
+
+`wubu_vk_q20_group` was declared at `:102` and had ZERO call sites. The only code that could reach the card for the down
+projection asked for `wubu_cuda_resident_q2_0_group` BY NAME through a DLL handle, so on a box with no CUDA the entire down
+stayed on the CPU: `REACH lane=5` never fires once in a full run, while `lane=3` fires 3072 times. That is the registry's
+"compiled but not wired" case, and it is now wired (`IN2_VK_DN=1`), reusing the convention the q20 gate itself proved.
+
+Three interleaved pairs, same logit 24.5231 on both arms:
+
+    n=8    default  4.11 / 3.94 / 3.94 s      lane  4.44 / 4.30 / 4.39 s      (-10 %)
+    n=64   default  8.80 / 7.97 / 8.19 s      lane  8.51 / 8.47 / 8.12 s      (-3 %)
+
+Zero declines, so the lane is genuinely running. It loses because the down tensor is 95 MB per layer and must cross PCIe before
+any token can use it, while the CPU's AVX2 q8_0 kernel (7.49 G weights/s) starts at once. At 8 tokens there is nothing to
+amortise it over; at 64 there still is not.
+
+Also negative, same method: widening the group workgroup. `iq1s_group.comp` with ROWS_PER_WG 8 -> 32 -> 64 measured
+426 -> 591 -> 736 us of dispatch per call, monotone worse, and SPLIT=8 shifted the logit to 24.4736 for no gain. Upstream's
+"double the rows per workgroup" advice (PR #10665) is for wavefront-64 hardware; on this part it costs, and the reason is that
+each workgroup re-loads the 1024-entry grid table into shared before doing only ~1 block of work per thread.
+
+Where the time is NOT, measured this round: 384 gate_up group calls x 806 us (dispatch + fence) = 7 % of a 4.3 s run. The lane
+is not the engine's bottleneck at prefix 8, and neither is the down lane once wired.

@@ -1690,6 +1690,7 @@ static void *in2_gpu_res_fn;
 static void *in2_gpu_res_id_fn;
 static void *in2_gpu_batch_fn;
 static void *in2_gpu_batch_res_fn;
+static long in2_dn_vk_hits;
 static void *in2_gpu_q2_0_grp;   /* wubu_cuda_resident_q2_0_group: a layer's Q2_0 down projections in one submission */
 static void *in2_gpu_iq1s_fn;   /* wubu_cuda_resident_iq1s_matvec: ty19 is 6 expert tensors holding most of the file */  /* same, but gathers device-to-device from resident slots - the H2D gather cost
                                      * 250 MB/token and measured SLOWER than per-expert calls (5804 vs 5120 ms) */   /* batched expert matvec: one launch per layer instead of one per expert */
@@ -7811,6 +7812,30 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                     int dn_card = 0;
                     {
                         const int ty_dn = L->down.info ? L->down.info->ggml_type : -1;
+                        /* The Vulkan lane has carried a Q2_0 GROUP entry since the q20 gate proved it 5.26x the CPU at n_pos=8,
+                         * and the engine never called it: the only caller below asks for a CUDA symbol BY NAME, so on a box with
+                         * no CUDA the entire down projection stays on the CPU -- REACH lane=5 never fires once in a full run.
+                         * Wired here, opt-in until the A/B says otherwise. */
+                        if (getenv("IN2_VK_DN") && ty_dn == GGML_TYPE_Q2_0 && got > 1 && got <= 64 && wubu_vk_iq_supports(ty_dn)) {
+                            const size_t rb_dn = (size_t) (DFF / 64) * 18u;
+                            const size_t dn_rows_tot = (size_t) NE * (size_t) d;
+                            const unsigned char *db = wubu_inkling2_map_ptr_n(ctx, &L->down, dn_rows_tot * rb_dn);
+                            if (db) {
+                                const float *xs[64]; float *ys[64];
+                                for (int k = 0; k < got; ++k) {
+                                    const float *gsk = gy + (size_t) k * 2 * DFF;
+                                    const float gsc = gs ? gs[idx[k]] : 1.0f;
+                                    if (gsc == 1.0f) in2_expert_act(gsk, gsk + DFF, DFF, act + (size_t) k * DFF);
+                                    else in2_expert_act_s(gsk, gsk + DFF, DFF, act + (size_t) k * DFF, gsc);
+                                    xs[k] = act + (size_t) k * DFF;
+                                    ys[k] = eo + (size_t) k * d;
+                                }
+                                const int rcd = wubu_vk_q20_group(L->down.file_offset, db, (int) dn_rows_tot, DFF,
+                                                                  idx, got, d, xs, ys);
+                                if (rcd == 0) { dn_card = 1; in2_dn_vk_hits++; }
+                                else if (getenv("IN2_DN_W")) fprintf(stderr, "VKDN declined rc=%d il=%d got=%d\n", rcd, il, got);
+                            }
+                        }
                         if (getenv("IN2_GPU_DN") && ty_dn == 42 && got > 1) {
                             extern int wubu_cuda_resident_q2_0_group(const long long *, const void *const *, int,
                                                                      unsigned long long, const float *, int, float *, int,

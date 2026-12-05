@@ -18,7 +18,9 @@
 #ifndef SPLIT
 #define SPLIT 4
 #endif
+#ifndef ROWS_PER_WG
 #define ROWS_PER_WG 8
+#endif
 layout(local_size_x = SPLIT * ROWS_PER_WG, local_size_y = 1, local_size_z = 1) in;
 
 layout(set = 0, binding = 0) readonly buffer Wpack  { uvec4 p4[]; };   /* 4 uvec4 = 64 B of qs per 256-block */
