@@ -148,6 +148,7 @@ double in2_dn_span0 = 1e300, in2_dn_span1 = -1e300;
 int in2_dn_now, in2_dn_max;   /* live and peak over the whole run, sampled around each down call */
 long in2_cardn_card, in2_cardn_got, in2_cardn_zero, in2_cardn_calls;
 double in2_dn_stage_s; long in2_dn_n;
+double in2_tk_gcall; double in2_tk_map;   /* the lane call alone, so setup = w_card - gcall */
 double in2_w_card, in2_w_tokbody;   /* wall clock: the card visit itself, and the whole per-token body */
 double in2_tk_route, in2_tk_region, in2_tk_zero;            /* >0 while a parallel row region is running: leaf timers must not accumulate */
 double in2_hires_now(void);
@@ -1134,7 +1135,9 @@ static int in2_moe_gpu_group_u(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *i
      * blocks plus a dispatch that limits rows to the experts in THIS visit -- until then it declines and the CPU answers. */
     if (getenv("IN2_VK_EXPS") && (ty == 16 || ty == 17 || ty == 22 || ty == 19 || ty == 40) && got > 0 && got <= 8 &&
         n_out > 0 && d > 0 && t && t->info) {
+        const double _m0 = in2_now();
         const unsigned char *vbase = wubu_inkling2_map_ptr(ctx, t);
+        in2_tk_map += in2_now() - _m0;
         const int64_t vrows = (t->info->n_dims >= 3) ? (t->info->dims[1] * t->info->dims[2]) : t->info->dims[1];
         if (getenv("IN2_DN_LANE") && ty == 40)
             fprintf(stderr, "DNMAP vbase=%s vrows=%lld d=%d n_out=%d\n", vbase ? "ok" : "NULL", (long long) vrows, d, n_out);
@@ -1234,10 +1237,14 @@ static int in2_moe_gpu_group_u(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *i
                 float *Y4 = (float *) malloc(sizeof(float) * (size_t) 4 * (size_t) got * (size_t) n_out);
                 for (int q = 0; q < 4; ++q) memcpy(X4 + (size_t) q * d, x, sizeof(float) * (size_t) d);
                 const double b0 = in2_now();
+                const double _v0 = in2_now();
                 const int r1 = wubu_vk_iq_group(vid, vbase, ty, (int) vrows, d, idx, got, n_out, x, G);
+                { const double _dv = in2_now() - _v0; in2_tk_gcall += _dv; }
                 const double b1 = in2_now();
                 const double g0a = (double) G[0];
+                const double _v1 = in2_now();
                 const int r1b = wubu_vk_iq_group(vid, vbase, ty, (int) vrows, d, idx, got, n_out, x, G);
+                { const double _dv = in2_now() - _v1; in2_tk_gcall += _dv; }
                 const double g0b = (double) G[0];
                 fprintf(stderr, "NPBENCH repeat: call1 G0=%.6f call2 G0=%.6f %s rc=%d/%d\n",
                         g0a, g0b, (g0a == g0b ? "DETERMINISTIC" : "NONDETERMINISTIC"), r1, r1b);
@@ -2193,10 +2200,11 @@ static void in2_parts_dump(void)
                                in2_dn_stage_s, in2_dn_n, 1e6 * in2_dn_stage_s / (double) in2_dn_n);
         const double all = tail + in2_moe_setup_sec;
         fprintf(stderr, "MOEW wall: moe total %.3fs = setup %.3fs (%.0f%%) + tail %.3fs | card visits %.3fs (%.1f%% of total) | "
-                        "host-in-tail %.3fs (%.1f%%) | calls %ld\n",
+                        "host-in-tail %.3fs (%.1f%%) | calls %ld | lane call %.3fs, setup %.3fs | map_ptr %.3fs\n",
                 all, in2_moe_setup_sec, 100.0 * in2_moe_setup_sec / (all > 0 ? all : 1), tail,
                 in2_w_card, 100.0 * in2_w_card / (all > 0 ? all : 1),
-                tail - in2_w_card, 100.0 * (tail - in2_w_card) / (all > 0 ? all : 1), in2_moe_calls_all);
+                tail - in2_w_card, 100.0 * (tail - in2_w_card) / (all > 0 ? all : 1), in2_moe_calls_all,
+                in2_tk_gcall, in2_w_card - in2_tk_gcall, in2_tk_map);
     }
     fprintf(stderr, "PARTS macs  : ");
     for (int i = 0; i < 64; ++i) if (in2_ty_macs[i] > 0.0) fprintf(stderr, "ty%d=%.2fG ", i, in2_ty_macs[i] / 1e9);

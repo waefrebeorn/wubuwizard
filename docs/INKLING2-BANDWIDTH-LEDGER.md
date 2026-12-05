@@ -18927,3 +18927,24 @@ those layers.
 
 State: the chain remains opt-in, now finite, still wrong from L06, and hanging at L21. It is not a route to fewer submissions until a
 per-type parity sweep passes end to end, and this entry exists so that no one (including me) reads "NaN is gone" as "the chain works".
+### Both new timers read 0.000 s, and that is the finding: the default visit uses the SPLIT branch, so the obvious instruments measure a dead path
+
+    MOEW wall: moe total 5.655s | card visits 4.669s (82.6%) | calls 48
+               lane call 0.000s, setup 4.669s | map_ptr 0.000s
+
+`wubu_vk_iq_group()` is never called on the default path. The visit goes through the split API instead -- `iq_group_begin` at
+`wubu_inkling2_fwd.c:1284`, the CPU loop over the experts the card did not take, then `iq_group_collect` at `:8102` -- so timing the
+non-split entry point and `map_ptr` measures nothing. Two hours of this project's instrument work has now been lost to that exact
+mistake in different clothes: a counter on a branch that is not the branch that runs.
+
+Also worth recording so nobody re-derives it: `calls 48` for a 32-token run means the MoE visits once per layer over ALL 32 tokens, not
+once per (layer, token). 24 layers with layers 6-17 visited three times is 48 visits of 32 tokens each -- so the earlier "48 visits for one
+token" reading of `IN2_CARDN` was counting layer-visits, not token-visits, and the "2x duplicated MoE visit" lead is a layer-level
+count that this shape explains without any duplication.
+
+perf at n=32 puts the rest of the picture on the table: `in2_matvec_quant_impl` 15.84 % (nested inside its own `_omp_fn.0`), `in2_matvec_nt_impl` 8.74 %,
+`wubu_vk_iq_group_collect` 0.03 %, and the remainder in kernel and libnvidia-glcore frames. So the run is part CPU matvec and mostly
+driver, with the lane's dispatch so cheap it does not appear at all.
+
+Next instrument, precisely scoped: time `iq_group_begin` (:1284) plus `iq_group_collect` (:8102) as one pair, per visit. Those two are the
+only places the default path touches the device, and until they are timed the 82 % has no internal breakdown.
