@@ -15659,3 +15659,38 @@ runs on every layer above 0 and was previously skipped entirely.
 So the structural target is now a short list, not a theory: **six sites create 6,415 of the 9,600 root teams**, and three of them
 (4,384) are inside the sliding layer's own prologue and mid-section. Collapsing those to one team per layer is the change; the
 remaining 3,000 are spread thin and are not worth touching first.
+### The barrier hypothesis is REFUTED, and the real shape is: prefill uses 2.3 cores no matter how many you give it
+
+`in2_rows_parallel` (fwd.c:496) is the row kernel that created 3,840 of the 9,600 root teams, and it already has a size gate
+(`IN2_ROWMIN`, default 256 rows). Raising the gate to force those calls serial, INTERLEAVED three pairs against the default
+(64-token prefill, identical logits):
+
+    pair 1   8.434  vs  8.352
+    pair 2   8.297  vs  8.088
+    pair 3   8.143  vs  8.192
+    median   8.297  vs  8.192      = 1.013x
+
+**1.3 %, i.e. nothing.** The 12 % I measured first was warm-up drift: the first run of a sequence is consistently the slowest, and
+the four-point "dose-response" (9.182 / 8.343 / 8.100 / 8.069 as ROWMIN rose) was a monotone *in time*, not in the variable. So the
+9,600 team creations cost essentially nothing, and **the barrier storm is not the prefill lever** -- retracted before it was used
+to justify a refactor.
+
+What the failed experiment exposed instead:
+
+    OMP_NUM_THREADS=8    cpu=229 %   wall=8.62 s   user=16.72 s  sys=3.03 s
+    OMP_NUM_THREADS=16   cpu=225 %   wall=8.81 s   user=16.78 s  sys=3.11 s
+    OMP_NUM_THREADS=24   cpu=225 %   wall=8.92 s   user=16.80 s  sys=3.27 s
+
+**Prefill uses 2.3 of 24 cores, and the number does not move when you quadruple the thread budget.** Total CPU is 19.8 s for 8.7 s
+of wall, so if the work were spread the way threads allow the prefill would be ~2.5 s -- a 3.5x wall-clock win that is entirely in
+the serial fraction. This also explains why every kernel result so far showed no end-to-end gain (the 5.7x GEMM, the 19.9x panel:
+one fast kernel cannot move a phase that is 70 % sequential).
+
+Caveat, stated because it is easy to over-read: 227 % is an average, and an average of 2.3 busy threads is `0.28 x 8 + 0.72 x 1`
+only if the parallel phase uses all 8. The right reading is "there is a serial phase occupying most of the wall time", not "exactly
+70 % of the instructions are serial".
+
+### Measurement lesson recorded
+
+The first A/B said 12 %. Six interleaved runs said 1.3 %. Single pairs and monotone sequences on this box do not distinguish an
+effect from clock drift, and a monotone sequence in *run order* is exactly what warm-up looks like.
