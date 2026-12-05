@@ -4511,23 +4511,9 @@ static void in2_gpu_defaults(void)
 }
 
 long in2_nt_calls;   /* how many dense projections have run in this process: the ordering stamp for role calls */
-long in2_kc_matvec_nt, in2_kc_nt1, in2_kc_ntn;
-static void in2_kc_report(void) {
-    fprintf(stderr, "KCOUNTS matvec_nt=%ld nt1=%ld ntN=%ld\n", in2_kc_matvec_nt, in2_kc_nt1, in2_kc_ntn);
-}
 int in2_matvec_nt(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                   const float *X, int nt, int n_in, int n_out, float *Y)
 {
-    /* Call census: if projections arrive one token at a time, every call spawns its own team and the barrier count is
-     * 330 x 48 x (calls per layer-token) -- which is the size of the futex storm strace measured. */
-    if (getenv("IN2_KCOUNTS")) {
-        static long c1, cN;
-        if (!c1 && !cN && in2_kc_matvec_nt == 0) atexit(in2_kc_report);
-        ++in2_kc_matvec_nt; if (nt <= 1) ++c1; else ++cN;
-        if (getenv("IN2_KCOUNTS") && (in2_kc_matvec_nt & 0xFFFFF) == 0)
-            fprintf(stderr, "KCOUNTS matvec_nt=%ld nt1=%ld ntN=%ld\n", in2_kc_matvec_nt, c1, cN);
-        if (in2_kc_matvec_nt > 0) { extern long in2_kc_nt1, in2_kc_ntn; in2_kc_nt1 = c1; in2_kc_ntn = cN; }
-    }
     /* K-QUANT PROJECTIONS ON THE CARD. This is the entry the attention projections actually call
      * (fwd.c:5086 L->wq, 5102 L->wq, 5158 L->wk, 5159 L->wv); hooks in in2_matvec_quant_impl, in2_matvec_quant and
      * in2_matvec_nt_impl each counted 0 lane calls, and a type census at the impl saw only ty 23/40/42. The lane serves
@@ -5982,14 +5968,6 @@ int in2_matvec_quant_nt(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_
 static int in2_matvec_quant_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
                                     const float *X, int nt, int n_out, int n_in, float *Y)
 {
-    /* Census at the entry every quantized projection really goes through: the nt distribution here decides whether the
-     * engine batches a prefill or spawns one thread team per token (which is what the 416k futexes look like). */
-    if (getenv("IN2_KCOUNTS")) {
-        static long c1, cN, cn;
-        if (!cn++) atexit(in2_kc_report);
-        ++in2_kc_matvec_nt; if (nt <= 1) ++c1; else ++cN;
-        in2_kc_nt1 = c1; in2_kc_ntn = cN;
-    }
     if (n_in <= 0 || n_out <= 0 || nt <= 0) return WUBU_INKLING2_ERR_IO;
     in2_stage_note(t, (int64_t)nt * n_out, n_in);
     /* nt==1 is the decode path: one activation vector, n_out independent rows. That is exactly what the mt entry
