@@ -17763,3 +17763,28 @@ the accumulation then sums nine such reads per group and the garbage eventually 
 
 **Next run:** print the allocated size of the `wd` buffer (host side, in `cache_upload_iq`) beside `n_rows_total * nblocks`. One number
 settles whether the scale buffer is per-row or per-(row,block).
+### Root-cause candidate found in the upload layout: the scale buffer is strided by `dstride`, and `wd[sbase + b]` assumes dstride == 1
+
+`cache_upload_iq` allocates and fills the scale pack like this:
+
+    const size_t sbytes = (size_t) n_rows * (size_t) nb256 * (size_t) dstride * 4;
+    ...
+    for (int s = 0; s < 4; ++s) dstsc[(size_t) b * 4 + s] = ue4m3_to_f32(blk[s]);   /* IQ2: FOUR scales per 256-block */
+    ...
+    dstsc[(size_t) b * (size_t) dstride] = vk_f16(h);                               /* other types: one            */
+
+So the scale for block `b` of row `r` lives at `ps[(r*nb256 + b) * dstride]`, and `dstride` is **4 for the IQ2 path** (four UE4M3 scales
+unpacked from the 66-byte block) versus 1 for the f16 path.
+
+`iq2_group_ns.comp` indexes `wd[sbase + b]` with `sbase = (expo[ex] + row) * nblk` where `nblk` is blocks-per-row. That expression assumes
+**one** float per block. If `dstride == 4` for IQ2_XXS, every scale read is a quarter of its true byte offset and lands on unrelated payload
+bytes: the dot products keep a plausible shape, the magnitudes wander by orders of magnitude, and NaN appears wherever the garbage bits
+happen to be a NaN -- which is precisely the behaviour measured (finite single-value probes at block 0, NaN once the loop sums nine
+blocks of shifted reads).
+
+This also explains why `_np` works while `_ns` does not, without any difference in the decode: the two shaders may not compute the same
+`wd` index, and I read only the `wd[wb]` line of `_np` without following how `wb` itself is formed on that path.
+
+**Next test, one print:** `dstride` for `ty == 19` beside `sbytes / (n_rows*nb256*4)`, and the shader's `sbase` for a known row. If `dstride`
+is 4, the fix is `wd[(sbase + b) * 4 + s]` (or `wd[sbase*dstride + b*dstride]`) and the kernel will be correct; if it is 1, this candidate
+dies and the block loop's activation indexing is next.
