@@ -16247,3 +16247,26 @@ batch arithmetic (activation staging for 512 positions, or the gate scale) does 
 
 So: the decline/success convention is fixed and documented, the layer-major path stays OFF, and the two things it needs next are
 named rather than guessed -- per-expert slice upload for the traffic, and a parity probe on a single layer for the arithmetic.
+### The union gate, the collect, and an honest stop on the batch probe
+
+Three things the batch probe taught, all verified rather than inferred:
+
+1. `iq_begin_impl` returns **1 on success, 0 on any decline** (recorded last entry). `MVB il=5 ne=64 rc=0` therefore means
+   DECLINED, not accepted.
+2. The first guard is `if (!getenv("IN2_VK_EXPS")) return 0;` -- so every batch run so far was declined at the door. This also
+   explains the earlier "nvfp4 calls = 0": the CPU work vanished because the old `continue` skipped it, not because the card
+   won. Two different causes were being read as one result.
+3. The lane's group path writes into ITS OWN mapping and owes the copy: `wubu_vk_iq_group_collect(y)` waits and memcpys
+   `iq_pending` floats. Reading the output buffer directly after a group call reads nothing, and the submission stays in
+   flight. Added to phase 1.
+
+With `IN2_VK_EXPS=1` the batch print does not even reach `MVB`, so phase 1 is declining or failing before the union -- the
+probe is not yet a probe of the arithmetic, it is still a probe of the plumbing.
+
+**Cost evidence, independent of correctness:** each of these runs takes **28-30 s for 8 tokens** (baseline 4.8 s), because a
+layer-major launch still uploads the whole 294,912-row down tensor (191 MB) per call. The traffic fix (per-expert slices) has
+to land before any timing from this path means anything.
+
+Stop point, stated plainly: the batch path is OFF, it does not produce a correct logit, and the next hour of work is not another
+flag -- it is to make one layer's `(t,k)` entries comparable (the `IN2_MV_PARITY` probe exists for exactly that and has not
+fired yet) and then to slice the upload. Everything up to here is committed and green.

@@ -6992,6 +6992,9 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
                 float *gyt = mv_gy + (size_t) tt * TK * 2 * DFF;
                 if (in2_moe_gpu_group_u(ctx, &L->gate_up, it, gt, x + (size_t) tt * d, gyt, d, 2 * DFF,
                                         mv_tygu, NULL, gt, 1) <= 0) { mv_ok = 0; break; }
+                /* The lane writes into its own mapping and owes the copy: without collect() `gyt` holds nothing and the
+                 * submission stays in flight, which also makes the union launch below decline. */
+                if (wubu_vk_iq_group_collect) wubu_vk_iq_group_collect(gyt);
                 for (int k = 0; k < gt; ++k) {
                     const float gsc = gs ? gs[it[k]] : 1.0f;
                     in2_expert_act_s(gyt + (size_t) k * 2 * DFF, gyt + (size_t) k * 2 * DFF + DFF, DFF,
@@ -7008,6 +7011,46 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
                         wubu_inkling2_map_ptr_n(ctx, &L->down, (size_t) dn_rows * (size_t) rb), 40,
                         dn_rows, DFF, mv_idx, mv_pos, mv_ne, mv_ne, d, mv_act, mv_eo);
                 if (rc2 > 0) mv_ready = 1; else mv_ok = 0;   /* 1 = submitted, 0 = declined (see iq_begin_impl) */
+                if (mv_ready && getenv("IN2_MV_PARITY")) {
+                    /* Two-level parity on ONE entry: (1) is mv_act the same swiglu the CPU lane builds, and (2) does the
+                     * card's down match a CPU dot over that same activation? That separates staging from kernel, which a
+                     * logit delta cannot do. */
+                    static int once;
+                    if (!once) {
+                        once = 1;
+                        const int e0 = mv_idx[0];
+                        float *gr = (float *) malloc(sizeof(float) * (size_t) 2 * DFF);
+                        float *ar = (float *) malloc(sizeof(float) * (size_t) DFF);
+                        float *oy = (float *) malloc(sizeof(float) * (size_t) d);
+                        if (gr && ar && oy &&
+                            in2_matvec_quant(ctx, &L->gate_up, (int64_t) e0 * 2 * DFF * d, x, 2 * DFF, d, gr) == WUBU_INKLING2_OK) {
+                            const float gsc = gs ? gs[e0] : 1.0f;
+                            for (int i = 0; i < 2 * DFF; ++i) gr[i] *= gsc;      /* the CPU lane's own order */
+                            in2_expert_act(gr, gr + DFF, DFF, ar);
+                            double mr = 0, sc = 0; long wi = -1;
+                            for (int i = 0; i < DFF; ++i) {
+                                const double dd = fabs((double) ar[i] - (double) mv_act[i]);
+                                if (dd > mr) { mr = dd; wi = i; }
+                                if (fabs((double) ar[i]) > sc) sc = fabs((double) ar[i]);
+                            }
+                            fprintf(stderr, "MVPACT il=%d e=%d maxabs=%.3e maxrel=%.3e at=%ld card=%.9g cpu=%.9g\n",
+                                    il, e0, mr, sc > 0 ? mr / sc : 0.0, wi, wi >= 0 ? mv_act[wi] : 0.0,
+                                    wi >= 0 ? ar[wi] : 0.0);
+                            if (in2_matvec_quant(ctx, &L->down, (int64_t) e0 * d * DFF, ar, d, DFF, oy) == WUBU_INKLING2_OK) {
+                                mr = 0; sc = 0; wi = -1;
+                                for (int i = 0; i < d; ++i) {
+                                    const double dd = fabs((double) oy[i] - (double) mv_eo[i]);
+                                    if (dd > mr) { mr = dd; wi = i; }
+                                    if (fabs((double) oy[i]) > sc) sc = fabs((double) oy[i]);
+                                }
+                                fprintf(stderr, "MVDN il=%d e=%d maxabs=%.3e maxrel=%.3e at=%ld card=%.9g cpu=%.9g\n",
+                                        il, e0, mr, sc > 0 ? mr / sc : 0.0, wi, wi >= 0 ? mv_eo[wi] : 0.0,
+                                        wi >= 0 ? oy[wi] : 0.0);
+                            }
+                        }
+                        free(gr); free(ar); free(oy);
+                    }
+                }
                 if (getenv("IN2_MOE_BATCH_DBG"))
                     fprintf(stderr, "MVB il=%d ne=%d rc=%d ready=%d\n", il, mv_ne, rc2, mv_ready);
             }
