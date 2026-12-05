@@ -18759,3 +18759,28 @@ I checked the one place the tree already knew this was expensive and it does not
 copy line only exists on the dq CACHE-HIT branch, and these tensors take the fresh-dequantise branch at `:9029` where nothing is
 printed. So the suspicion is untested -- what is certain is only that the time is not in the MoE. Measuring the attention block is the
 next step, not rewriting it.
+### IT IS THE LANE'S WAIT, NOT ANY KERNEL: 82.4 % of the MoE wall is the card visit, and 80 % of the visit is a `ready` wait
+
+Two existing instruments, finally read in wall terms, close the question this stretch was chasing:
+
+    PHASE      : layers=6.909 s  sum=5.810 s  gap=1.100 s
+                 q 0.248 (4.3%)  attn 0.215 (3.7%)  resconv 0.019  mix 0.018   moe 4.936 s (85.0%)
+    MOEW wall  : moe total 5.657 s = setup 0.017 s + tail 5.640 s
+                 card visits 4.659 s (82.4 % of total) | host-in-tail 0.981 s (17.3 %) | calls 48
+    VKPH       : per visit wall 1315 us = ready 1048 + sub 422 + wait 45 + rec 38
+
+The attention hypothesis is dead before it cost a rewrite: q and attn together are 8 % of the layer. The MoE is 85 %, and inside the MoE
+the card visit is 82.4 % while all the CPU expert work -- gate_up, activation, down -- is 17.3 %. And the visit is not spent submitting
+work: `ready` is 1048 us of 1315, i.e. **80 % of every lane call is spent waiting**, with `wait` (the actual fence) at 45 us and the
+dispatch at 422 us.
+
+That is the same `ready` this project measured as "~150 us of fence" and tried to amortise by batching -- except batching made
+submissions bigger, not fewer waits. The lever is not a kernel, a quant type or a grid shape: it is that every one of these calls
+blocks on a readiness check before it is allowed to submit at all.
+
+Consistency check on the down, because two numbers seemed to disagree: 5.115 s of down thread-time over a 5.306 s span with peak
+concurrency 8 and an AVERAGE of 0.96 means the eight expert threads are mostly parked in the card visit and only occasionally all
+inside the down. So the down is ~0.64 s of wall (12 %) and the 5.1 s is thread-time the lanes are not using. The peak-concurrency
+number is what makes this readable; without it, 5.115 s looks like the whole runtime again.
+
+Still open: `calls 48` for one token in a 32-token run is the layers-6-17-three-times anomaly, unchanged by any of this.
