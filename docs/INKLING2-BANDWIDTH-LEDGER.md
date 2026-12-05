@@ -17554,3 +17554,34 @@ This is worth recording as a precondition rather than a footnote: the probe's re
 suppresses that gate silently degrades the oracle from "compare against the shipped kernel" to "compare against heap garbage" without
 failing. A probe that prints `r2` is what makes that visible, and the same pattern -- print the reference's return code beside the
 comparison -- belongs on every oracle of this kind.
+### Research: IQ2_XXS decode verified against an independent reference -- the 1848x is not the decode
+
+Source: SKaiNET "GGUF block layouts: IQ1, IQ2, IQ3 and MXFP4", which transcribes `ggml/src/ggml-common.h` and
+`ggml/src/ggml-quants.c` (`dequantize_row_*`) from llama.cpp commit `074f1f3f730c1d17f34645d62c1859c74bedbdd8` (2026-11-26), and
+holds its decoders to llama.cpp bit for bit via a generated fixture suite.
+
+IQ2_XXS, 66 bytes / 256 elements. Per 32-group `ib`, the 8 bytes are two uint32 `a0`, `a1`:
+
+    index of sub-group l = byte l of a0                        -> iq2xxs_grid[256], 8 UNSIGNED bytes per entry
+    signs of sub-group l = ksigns_iq2xs[(a1 >> 7*l) & 127]
+    s  = a1 >> 28
+    db = d * (0.5f + s) * 0.25f
+    y[j] = db * grid[j] * (sign bit j ? -1 : 1)
+
+Against the shipped shader (`g8p`, and identically `g8w`):
+
+| reference | our shader | |
+|---|---|---|
+| `byte l of a0` | `(aux.x >> 8*l) & 0xFF` | match |
+| `(a1 >> 7*l) & 127` | `(aux.y >> 7*l) & 0x7F` | match |
+| `s = a1 >> 28` | `aux.y >> 28` (uint, 0..15) | match |
+| `db = d*(0.5+s)*0.25` | `d * (0.5 + float(aux.y >> 28)) * 0.25` | match |
+| grid unsigned, 8 B/entry | `sgrid[gi*2]`, `sgrid[gi*2+1]` as uint | match |
+| sign bit j -> -1 | `(v ^ m) - m` with `m = -((s>>j)&1)` | match |
+
+**So the decode is correct in both kernels and is exonerated by an outside source, not by my reading of my own code.** That removes the
+largest remaining suspect and leaves the block/scale indexing and the uniform contract (`pc2.nblk`, `expo`, activations) as the only
+places a uniform 1848x factor can come from.
+
+Note for the record: `s = a1 >> 28` is a 4-bit field (0..15) and does not overlap the 7-bit sign fields for l=0..3 (bits 0..27) -- that
+overlap is the classic IQ2 sign bug and neither kernel has it.
