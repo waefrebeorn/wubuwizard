@@ -15316,3 +15316,33 @@ edge is a caller -- the attention path allocates and reads plain float KV and ne
   512 ubatch. So "MoE on CPU" is not by itself the explanation for our 10x gap; the expert cache and the batch shape are.
 * Their server command ends `--temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0` -- **min_p 0.0**, against the other post's
   "absolutely do not set to 0". Two credible sources disagree; ours stays at the panel's 0.15 default and neither is treated as law.
+
+### RETRACTION: the 300k KV figure in the previous entry is wrong by 8x. 300k is NOT KV-blocked.
+
+I extrapolated 576 KB/token linearly to 300k and published 164.8 GB. That is wrong. The 576 MB at ctx=1024 is the **whole cache**:
+`8 full x 1024` visits, which grow with context, plus `64 sliding x 1024` visits, which are **window-capped and do not grow**.
+The marginal cost per token is the 8 full visits only: 8 x 8 KB = **64 KB/token** at f32, plus a fixed 0.5 MiB sliding block.
+
+    f32    300k -> 18.3 GiB      1M ->  68.5 GiB
+    f16    300k ->  9.2 GiB      1M ->  34.5 GiB
+    q8     300k ->  4.6 GiB      1M ->  17.4 GiB
+
+The module's own comment already states the 1M numbers -- "The 1M cache is 69 GB at f32 and 17.5 GB at q8" -- and my computed 68.5 /
+17.4 GiB match them, which is the check I should have run before publishing. **300k at f32 needs ~18 GiB: it fits in this box's
+93 GB of RAM today, with no quantisation at all.** The blocker I named was arithmetic error, not memory.
+
+### The real question is q8's numerics, and the module has already answered it
+
+`src/wubu_inkling2_kv.c:37-40` records the measured verdict:
+
+    "The 1M cache is 69 GB at f32 and 17.5 GB at q8, and q8 loses the oracle at the fourth generated token. f16 rounds every
+     stored row through 11 bits of mantissa, kept the oracle 15/15 (IN2_KV_F16SIM), and halves the bytes"
+
+So both tiers exist and are wired behind `IN2_KV_Q8` / `IN2_KV_F16`, and **f16 is the tier that survives the gate** while q8 fails
+it at token 4. That contradicts llama.cpp's published result (q8_0 KV within 0.1% perplexity of f16), and the module also records
+the speed cost: "f_attn 1.51 s (f32) against 3.74 s (q8) at ctx 1088" -- quantised KV is 2.5x slower in attention here because of
+the dequant mirror.
+
+Two readings remain open and only measurement separates them: our q8 KV implementation is defective (a block-scale or rounding bug
+would look exactly like "loses the oracle at token 4"), or our oracle is stricter than perplexity. llama.cpp's q8_0 is 32-value
+blocks with an f16 scale; if ours differs, that is the bug.
