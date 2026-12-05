@@ -19875,3 +19875,38 @@ divides the submit cost away). Until that exists, every bandwidth figure in this
 statement about the lane is narrower than what the earlier entries claim: the ROUND TRIP is 1.31x the CPU's equivalent work, which
 is enough to explain the batching results, but where inside the round trip the time goes is not yet measured. That is the next
 instrument to build, before another shader.
+### The GPU-side instrument exists, and its first reading says the iq lane is 3 % of the run
+
+`IN2_TS=1` now brackets the iq dispatch with two `vkCmdWriteTimestamp` queries inside the command buffer (VK_QUERY_TYPE_TIMESTAMP
+pool of 2, created only when the env is set AND the queue family reports `timestampValidBits != 0`; at init it printed
+`TSINIT env=1 qfam=0 nqf=6 validbits=64`, so the probe reports honestly whether it can run at all). The read happens after the
+fence and the total is printed from the VKEXPS report rather than from a destructor, because destructors do not fire in this
+binary -- the same failure that made `moe_hist_at_exit` print nothing.
+
+First reading, n=8:
+
+    TSPROBE n=384 total=0.0881 s mean=229.40 us/dispatch
+    gen[0] id=68014 logit=24.5231  2.725s wall
+
+384 = 24 layers x 8 experts x 2 (gate_up + down) exactly, i.e. the per-token path, one dispatch per matvec, no batching. The
+kernels occupy the GPU for 88 ms of a 2,725 ms run: **3.2 %**. The card is idle 97 % of the time in decode, and the wall is not
+moving with the kernel. Enabling the probe does not distort the run (2.724 s with it, 2.724 s without).
+
+That retires the line of work this file spent several entries on. The "10.14 GB/s", "1.31x the CPU" and every thread-mapping
+variant measured the ROUND TRIP and, now that the kernel itself is visible, they were all measuring under 4 % of the wall. The
+batching experiments failed for the same reason the kernel work cannot help: at 100 tokens/s worth of dispatch per second, no
+change inside the kernel is visible on a 2.7 s run dominated by the host.
+
+Second reading, and a limitation that is itself informative: at n=64 and n=128 TSPROBE reports n=1 (208.9 and 211.8 us), so the
+engine takes a DIFFERENT submission path at those lengths -- the np/union lane, which submits at its own call sites
+(:1358, :1440, :1505, :1595, :1697, :1773, :1847) and is not instrumented yet. The per-token path's 384 dispatches at n=8 cannot
+be the whole story at n=64 (VKEXPS counts 3072 of them), so the prefill split is still UNMEASURED. What is measured, and what the
+next work must respect:
+
+- decode (n=8): iq kernels = 3.2 % of wall; the other 96.8 % is host work -- dense CPU matvecs, MoE on CPU, the per-token loop.
+- prefill: unknown split; the instrument must cover the np/union sites before any claim about it is made.
+- therefore the largest lever is the HOST path and the dense projections, which is where `wubu_vk_gemm_f16` already measures
+  3.04x including its dequant and where `PHASE_GPUGEMM calls=0` says nothing calls it yet.
+
+The probe stays in the tree, env-gated, no cost when off, because every future kernel claim needs the same black-and-white answer
+to "what fraction of the run is this kernel actually on the card".

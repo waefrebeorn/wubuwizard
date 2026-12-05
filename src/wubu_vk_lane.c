@@ -53,6 +53,19 @@ typedef struct {
  * lengths, so a format could be added to four of them and silently not the fifth -- which is how slot 2 (iq2_s) ended up
  * with a NULL np entry and slot 5 (the q2_0 multi-position kernel) became unreachable from the np dispatch, whose bound was
  * a literal 4. A slot cannot be selected now without its shape and its shaders travelling with it. */
+/* GPU-SIDE TIMING (IN2_TS). Every bandwidth figure in the ledger was submit-and-wait wall time: VKEXPS total includes the fence,
+ * dispatch= is the submit path, and IN2_VK_NOWAIT measured 2x SLOWER while also changing the logit, so it is not an instrument.
+ * These two queries bracket the iq dispatch inside the command buffer -- the only way to see the kernel, not the round trip. */
+static VkQueryPool g_ts_pool = VK_NULL_HANDLE;
+static int    g_ts_on = 0;
+static float  g_ts_period = 1.0f;
+static double g_ts_ns = 0.0;
+static long   g_ts_n = 0;
+__attribute__((destructor)) static void ts_at_exit(void) {
+    if (g_ts_n) fprintf(stderr, "TSPROBE n=%ld total=%.4f s mean=%.2f us/dispatch\n",
+                        g_ts_n, g_ts_ns / 1e9, g_ts_ns / 1e3 / (double) g_ts_n);
+}
+
 static const iq_slot_t iq_slots[8] = {
     { "iq2",    GGML_TYPE_IQ2_XXS, 16, 8, "shaders/iq2_group.spv",     "shaders/iq2_group_np.spv"   },
     { "iq2xs",  GGML_TYPE_IQ2_XS,  16, 8, "shaders/iq2xs_group.spv",   "shaders/iq2xs_group_np.spv" },
@@ -481,6 +494,26 @@ int wubu_vk_ready(void) {
     if (vkAllocateCommandBuffers(L.dev, &cbi, &L.cb) != VK_SUCCESS) return vk_fail("allocate cmd buffer", -1);
     VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     if (vkCreateFence(L.dev, &fci, NULL, &L.fence) != VK_SUCCESS) return vk_fail("vkCreateFence", -1);
+    {   /* timestamp pool for the iq dispatch probe; refuse silently if the queue family has no timestamp bits */
+        const char *tsenv = getenv("IN2_TS");
+        g_ts_on = (tsenv && tsenv[0] == '1') ? 1 : 0;
+        if (g_ts_on) {
+            uint32_t nqf = 0; vkGetPhysicalDeviceQueueFamilyProperties(L.phys, &nqf, NULL);
+            VkQueueFamilyProperties qfp[32];
+            if (nqf > 32u) nqf = 32u;
+            vkGetPhysicalDeviceQueueFamilyProperties(L.phys, &nqf, qfp);
+            fprintf(stderr, "TSINIT env=%s qfam=%u nqf=%u validbits=%u\n", tsenv,
+                    (unsigned) qfam, (unsigned) nqf, (unsigned) (qfam < nqf ? qfp[qfam].timestampValidBits : 0u));
+            if (qfam >= nqf || qfp[qfam].timestampValidBits == 0u) { g_ts_on = 0; }
+            else {
+                VkPhysicalDeviceProperties tprops; vkGetPhysicalDeviceProperties(L.phys, &tprops);
+                g_ts_period = tprops.limits.timestampPeriod;
+                VkQueryPoolCreateInfo qpci = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+                qpci.queryType = VK_QUERY_TYPE_TIMESTAMP; qpci.queryCount = 2;
+                if (vkCreateQueryPool(L.dev, &qpci, NULL, &g_ts_pool) != VK_SUCCESS) { g_ts_pool = VK_NULL_HANDLE; g_ts_on = 0; }
+            }
+        }
+    }
 
     VkDescriptorSetLayoutBinding bnd[5];
     memset(bnd, 0, sizeof bnd);
@@ -1051,6 +1084,8 @@ int wubu_vk_iq_group(int64_t id, const void *rows, int ty, int n_rows_total, int
         fprintf(stderr, "VKEXPS   wait=%.1f us/call  (device execution + queue latency: the part total loses)\n",
                 g_iq_wait / (double) g_iq_calls * 1e6);
         fprintf(stderr, "VKEXPS   inits=%ld hits=%ld\n", g_vk_inits, L.hits);
+        if (g_ts_n) fprintf(stderr, "TSPROBE n=%ld total=%.4f s mean=%.2f us/dispatch\n",
+                            g_ts_n, g_ts_ns / 1e9, g_ts_ns / 1e3 / (double) g_ts_n);
         fprintf(stderr, "VKEXPS   ready=%.1f getenv=%.1f\n",
                 g_iq_ready / (double) g_iq_calls * 1e6, g_iq_getenv / (double) g_iq_calls * 1e6);
         fprintf(stderr, "VKEXPS   ready_calls=%ld ready_inits=%ld state=%d  <-- if inits > 1, ready() is re-initialising per call\n",
@@ -1189,6 +1224,7 @@ static int iq_begin_impl(int64_t id, const void *rows, int ty, int n_rows_total,
             "scale[0..1]=%.4f %.4f ds=%p pipe=%p\n", (long long) id, slot, n_in, n_out, n_entries,
             L.act_map[0], L.act_map[1], L.act_map[2], L.act_map[3], (double) L.acts_map[0], (double) L.acts_map[1],
             (void *) e->dsg, (void *) pipe);
+    if (g_ts_on) { vkCmdResetQueryPool(L.cb, g_ts_pool, 0, 2); vkCmdWriteTimestamp(L.cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_ts_pool, 0); }
     vkCmdBindPipeline(L.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     vkCmdBindDescriptorSets(L.cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.plg, 0, 1, &e->dsg, 0, NULL);
     vkCmdPushConstants(L.cb, L.plg, VK_SHADER_STAGE_COMPUTE_BIT, 0, 12, &pc);
@@ -1196,6 +1232,7 @@ static int iq_begin_impl(int64_t id, const void *rows, int ty, int n_rows_total,
     /* TIMING ONLY (IN2_DOUBLE): record the same dispatch a second time into the SAME submission. If the per-call fixed
      * cost is per-submission, this costs ~nothing; if it is per-dispatch, it costs the full fixed cost again. */
     if (getenv("IN2_DOUBLE")) vkCmdDispatch(L.cb, groups, 1, 1);
+    if (g_ts_on) vkCmdWriteTimestamp(L.cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_ts_pool, 1);
     vkEndCommandBuffer(L.cb);   /* deleted by the probe removal that took three lines where it had inserted three minus one */
     g_iq_rec += vk_now() - trec;
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
@@ -1204,6 +1241,15 @@ static int iq_begin_impl(int64_t id, const void *rows, int ty, int n_rows_total,
     ++g_vk_subs; if (vkQueueSubmit(L.q, 1, &si, L.fence) != VK_SUCCESS) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY2 line %d\n", __LINE__); return 0; }
     L.iq_dispatch_s += vk_now() - t0;
     L.iq_dispatches++;
+    if (g_ts_on) {
+        if (vkWaitForFences(L.dev, 1, &L.fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS) {
+            uint64_t ts2[2] = { 0u, 0u };
+            if (vkGetQueryPoolResults(L.dev, g_ts_pool, 0, 2, sizeof ts2, ts2, sizeof(uint64_t),
+                                      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
+                g_ts_ns += (double) (ts2[1] - ts2[0]) * (double) g_ts_period; g_ts_n++;
+            }
+        }
+    }
     L.iq_pending = n_entries * n_out;   /* what collect() must copy, and that a wait is owed */
     return 1;
 }
