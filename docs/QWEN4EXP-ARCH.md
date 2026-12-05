@@ -1419,3 +1419,32 @@ streams, which is not what either head was trained on, so that run can only show
 Next step, concrete: bind `per_layer_token_embd` from shard 2 in `q4_layer_run`, call `wubu_ple_step(&ple, &plest, NULL, 0,
 last_token_id, streams, streams)` with layer index 40 **before** `wubu_qwen4_layer_step`, and re-measure the rank. The rank is
 the gate: 1-5 is a working draft; ~86,000 is still broken.
+
+### RETRACTION (same day): the PLE finding above is WRONG -- layer 40 is not a PLE layer
+
+`tools/q4_model.c:66` is the whole story:
+
+```c
+static int is_ple_layer(int il) { return il == 1; }
+```
+
+PLE is injected at **layer 1 only**. `blk.40` is not a PLE layer, so the draft block is not "missing a term it was trained
+with" and `wubu_ple_step` must NOT be called for it. I asserted the opposite from the mere existence of the 11.5 GB table and
+the `wubu_ple_step` call in the trunk loop, without reading the predicate that gates it -- the exact failure mode the standing
+order exists to prevent. **Do not add PLE to the draft block.**
+
+### What that leaves, and a lead that is worth more than the retracted one
+
+The trunk runs **attention** blocks too (layer 3 of every group of 4) through the *same* `wubu_qwen4_layer_step` ->
+`wubu_q4_attn_forward` path, and the trunk reproduces the reference argmax **381**. So the attention path, the hc mixes, the
+router/expert path and the shexp branch are all *validated by the trunk's own success* on this exact model. The bleed-through
+suspects are therefore no longer "is the layer code right" but:
+
+1. **the dumped state itself.** Everything downstream consumes `/tmp/trunk.streams.f32` from `IN2_DUMP_H`. Nothing has
+   verified that this file is the same tensor `q4_model` feeds its own head. The cheap check: apply the trunk's own head
+   (`output_hc_*`) to the dump and confirm it returns 381; if it does not, the dump is stale/misplaced and every conclusion
+   drawn from `cur.D` inherits the error.
+2. **`pos`.** The trunk runs layers at their real positions; `q4_layer_run` runs `blk.40` at `pos 0` always. At position 1 that
+   matches, later positions do not, and rope differences would show up as exactly this kind of no-signal.
+3. **the indexer.** Inert below 4*kpool = 16 positions per the tool's own refusal message, so it cannot be the cause at the
+   positions measured here.
