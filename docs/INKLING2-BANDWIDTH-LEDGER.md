@@ -16101,3 +16101,28 @@ loop nesting is. IN2_DN_UNION_VK stays OFF.
 This also explains why the Q2_0 down path reports rcb=0 while being no faster: its tensor is 18 B per 64 elements rather than
 32+16, i.e. 2.7x smaller, and it is 341 MB per layer for that format -- still 4.7 GB of cycling for 48 layers, under the
 budget often enough to hit more often.
+### Routing is tight, and it makes the traffic per LAYER, not per token -- the number that prices the restructure
+
+`IN2_GROUP_DBG` (via `wubu_moe_group_pairs`) on real routing:
+
+    repeated token, 64 tok : touched=12/128  max_group=64  avg=42.67 tok/expert   <- biased, discard
+    varied tokens,  64 tok : touched=93/128  max_group=42  avg=5.51  tok/expert
+    varied tokens, 256 tok : touched=116/128 max_group=188 avg=17.66 tok/expert
+
+The repeated-token case is a routing artefact and is discarded. On varied tokens, ~93 of 128 experts are live per layer at 64
+tokens, so the grouped GEMM divides weight traffic by only 5.5x -- NOT by the prompt length. Anyone quoting a 64x grouping win
+from the repeated-token run is measuring their own prompt.
+
+What that means for the down projection, using 648 B/row and 2304 rows/expert:
+
+    touched-only upload, 93 experts = 139 MB per layer   (whole tensor 191 MB)
+    per LAYER  : 139 MB x 48 = 6.7 GB per prefill        -> ~0.35 s at PCIe rates
+    per TOKEN  : 6.7 GB x 64 = 427 GB per prefill        -> the measured 12.36 s, and hopeless
+
+**The traffic is a property of the layer, not of n_tok.** Once a layer's experts are uploaded, every token in the batch uses
+them; going from 64 to 256 tokens leaves the 6.7 GB unchanged, which is exactly the reference's `-ub 32`/`-ub 512` effect
+(their attention buffer scales with ubatch, our weight traffic amortises with it). That is the case for the restructure, and
+it is also the 300k lever: at 330 tokens the same upload serves 5x the tokens.
+
+Projection: 6.7 GB traffic (~0.35 s) + 20.3 G element-dots at the measured 30 G MAC/s (0.7 s) = ~1.0 s against the CPU's
+4.4 s, i.e. prefill ~8.3 s -> ~5 s. The prize is 1.7x on prefill, and it needs the loop nesting changed, not a better kernel.
