@@ -6708,51 +6708,27 @@ in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\
              * one read per token when it does not. */
             double _pub = 0.0;
             int _gu_gpu = 0;
-            if (gu_np && gubase_g && nb >= 2) {
+            /* Vulkan gate_up for the whole bucket: the union launch with epos[i] = i and n_pos = nb -- the same shape that
+             * is now proven on the down (<5e-6 across nb = 1..128). Two other paths were tried and both failed by
+             * measurement: wubu_vk_iq_group_np is a FOUR-position vec4 kernel and mis-addresses rows for some experts
+             * (finite X in, Y = [-3.569e+19, nan, nan] out for experts 1 and 50 at row 0 col 1), and
+             * in2_moe_gpu_gate_up is CUDA plus ty-16-only while this tensor is ty 19 -- which is why this bucket path had
+             * gate_up, 67.7% of its expert time, on the CPU. */
+            if (gu_np && nb >= 2) {
+                /* FOUR positions per launch, because the union's np family is the vec4 kernels too (iq1s_group_np is the
+                 * slot-3 member) -- asking for n_pos = nb in one call writes 4 and leaves nb-4 rows of uninitialised
+                 * garbage, which is the -nan. Chunking here is the same discipline q20_group_m applies at MAXPOS = 32. */
+                int _ep[4] = { 0, 1, 2, 3 };
                 const int n_og = 2 * DFF;
-                /* Four rows, not 32: iq2_group_np.comp accumulates in a vec4 (astride, ss, 2*astride, 3*astride), so it
-                 * writes exactly four positions and leaves the rest untouched. The byte accounting below already knew this
-                 * ("one row-set per 4-token chunk", (nb+3)/4) while the loop stepped by 32 -- so positions 4..31 of Y4 were
-                 * malloc garbage, memcpy'd straight into the gate_up output: -nan at prefix 128, the reason gu_np was never
-                 * a default. */
-                float *X4 = (float *) malloc(sizeof(float) * (size_t) 4 * (size_t) d);
-                float *Y4 = (float *) malloc(sizeof(float) * (size_t) 4 * (size_t) n_og);
-                if (X4 && Y4) {
-                    _gu_gpu = 1;
-                    for (int i0 = 0; i0 < nb && _gu_gpu; i0 += 4) {
-                        const int m = (nb - i0) < 4 ? (nb - i0) : 4;
-                        for (int i = 0; i < m; ++i) {
-                            const int src = i0 + (i < m ? i : m - 1);   /* the kernel always writes four rows */
-                            memcpy(X4 + (size_t) i * d, Xe + (size_t) src * d, sizeof(float) * (size_t) d);
-                        }
-                        int e1 = e;
-                        _gu_gpu = 0;
-                        /* one command buffer, one fence: the expert loop is parallel */
-                        #pragma omp critical(in2_gu_np)
-                        {
-                            const int _gr = wubu_vk_iq_group_np(gurid_g, gubase_g, gty_g, gur_g, d, &e1, 1, n_og,
-                                                                X4, m, Y4);
-                            _gu_gpu = (_gr > 0);
-                            if (getenv("IN2_GU_NP_DBG")) { static int _gd; if (_gd < 3) { ++_gd;
-                                fprintf(stderr, "GU_NP e=%d m=%d ret=%d ty=%d Y=[%.4g %.4g %.4g %.4g] X0=%.4g\n",
-                                        e, m, _gr, gty_g, (double) Y4[0], (double) Y4[1],
-                                        (double) Y4[n_og], (double) Y4[n_og + 1], (double) X4[0]); } }
-                        }
-                        if (_gu_gpu)
-                            for (int i = 0; i < m; ++i)
-                                memcpy(Ge + (size_t) (i0 + i) * n_og, Y4 + (size_t) i * n_og,
-                                       sizeof(float) * (size_t) n_og);
-                        if (getenv("IN2_GU_NP_DBG")) {
-                            int _bad = -1;
-                            for (int _i = 0; _i < nb * n_og; ++_i) if (!isfinite((double) Ge[_i])) { _bad = _i; break; }
-                            if (_bad >= 0) { static int _b3; if (_b3 < 4) { ++_b3;
-                                fprintf(stderr, "GU_NP-NAN e=%d i0=%d m=%d row=%d col=%d X=[%.4g %.4g %.4g] Y=[%.4g %.4g %.4g]\n",
-                                        e, i0, m, _bad / n_og, _bad % n_og, (double) X4[0], (double) X4[1],
-                                        (double) X4[d - 1], (double) Y4[0], (double) Y4[1], (double) Y4[2]); } }
-                        }
-                    }
+                _gu_gpu = 1;
+                for (int i0 = 0; i0 < nb && _gu_gpu; i0 += 4) {
+                    const int m = (nb - i0) < 4 ? (nb - i0) : 4;
+                    int _e1 = e;
+                    /* one command buffer, one fence: the expert loop is parallel */
+                    #pragma omp critical(in2_gu_np)
+                    { _gu_gpu = (in2_moe_gpu_group_u(ctx, &L->gate_up, &_e1, 1, Xe + (size_t) i0 * d,
+                                                     Ge + (size_t) i0 * n_og, d, n_og, gty_g, _ep, m, m) > 0); }
                 }
-                free(X4); free(Y4);
             }
             if (!_gu_gpu)
                 _gu_gpu = (in2_moe_gpu_gate_up(ctx, &L->gate_up, _gu_off, Xe, nb, 2 * DFF, d, Ge,
@@ -6761,7 +6737,7 @@ in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\
             /* Exact count of weight ELEMENTS the gate_up touched: one row-set per 4-token chunk on the position kernel,
              * one per token on the CPU multi-token call. No bits-per-weight assumption, so the ratio is the measurement. */
             _pub = (_gu_gpu && gu_np && nb >= 2)
-                 ? (double) ((nb + 3) / 4) * (double) (2 * DFF) * (double) d
+                 ? (double) (2 * DFF) * (double) d          /* the union decodes each row once for all nb tokens */
                  : (double) nb * (double) (2 * DFF) * (double) d;
             if (gty_g >= 0) in2_ph_bytes[gty_g] += _pub;
             if (!_gu_gpu && up_ok_g) {

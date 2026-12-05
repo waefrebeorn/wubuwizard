@@ -18238,3 +18238,25 @@ Measured table, prefix 128 (`IN2_DN_PARITY2` silent for all of these down runs, 
     MOE_BATCH + DN_GROUP               22.7864   14.529 s
     MOE_BATCH + GU_NP                  -nan      12.687 s
     MOE_BATCH + GU_NP + DN_GROUP       23.1105   63.620 s
+### gate_up on the card: three attempts, one wall -- the four-position NP kernels for IQ1_S write NaN
+
+gate_up is 67.7% of the bucket path's expert work and it is IQ1_S in this tree (`iq_slot(19) = 3`, and `in2_dot_iq1s_f32` is the
+CPU reference for exactly this tensor). Three card paths were tried, all measured at prefix 128:
+
+1. `wubu_vk_iq_group_np` (the old `gu_np` block, chunked by 4): `-nan`, 12.481 s.
+2. `in2_moe_gpu_group_u` with `n_pos = nb` in one call: `-nan`, 12.309 s.
+3. `in2_moe_gpu_group_u` chunked by 4 (`epos = {0,1,2,3}`, `n_pos = m`): `-nan`, 12.481 s.
+4. `in2_moe_gpu_gate_up`: declines outright -- it is CUDA *and* `ty != 16` returns -1, so it never served ty 19 at all.
+
+The NaN is not a position-coverage bug: the per-expert probe reads `Y = [-3.569e+19, nan, nan]` for expert 1 and `Y = [-1855,
+-4659, 5581, 2742]` for expert 21 from equally finite, small activations (`X` in [-1.5, -0.9]). The NaN always lands at **output row 0,
+column 1**, and `-3.5e+19` immediately before a NaN is an overflow, i.e. a scale read as garbage -- not an uninitialised read, which
+would be arbitrary but stable. Since the same union launch is *correct* at `n_pos = 1` (it is what feeds gate_up in the per-token
+default), the defect is inside the four-position NP kernels themselves, in IQ1_S's `IQ1S_POS_MAIN` path.
+
+That makes the next step a **shader audit, not host plumbing**: the block is 12 words (`iq_words[3] = 12`, `iq_blk[3] = 50`,
+`iq_elems[3] = 256`) and the position main must decode the sign/scale nibble packing the same way `in2_dot_iq1s_f32` does, for all
+four activation rows. Worth noting the trap that hides this class of bug: for gate_up `d == 2*DFF == 2304`, so a swapped
+`(d, n_out)` argument looks harmless and passes every size check.
+
+`gu_np` stays opt-in and broken-by-measurement; the default remains 23.0697 / 12.961 s, verified at n=8 as `id=68014 logit=24.5231`.
