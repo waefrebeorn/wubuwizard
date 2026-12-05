@@ -15617,3 +15617,23 @@ None of the tuning knobs touch this (`OMP_WAIT_POLICY`, `OMP_NUM_THREADS`, `GOMP
 
 `tools/gomp_count.c` is kept as the probe that answered it -- it counts regions, sums requested threads, and prints the creating
 call chain for the first twelve.
+### Correction: ~200 root teams per layer, not 417 -- my own instrument was wrong first
+
+The previous entry read 20,000+ `GOMP_parallel` *entries* as 20,000+ teams (417 per layer). That count was taken with a per-thread
+depth counter, and a worker thread inside a team starts its own TLS depth at 0, so every nested call made by a worker was counted
+as a root team. Fixed to a **global active-team flag**:
+
+    GOMPCOUNT so far: entries=15000 real_teams=6697  nested=8299
+    GOMPCOUNT so far: entries=20000 real_teams=9616  nested=10377
+
+So a 32-token prefill makes ~9,600 root team creations and ~10,400 nested entries (which libgomp serialises on the encountering
+thread and which are cheap). Per layer: **~200 root teams**, per layer-token: **~6**, not 417 per layer.
+
+The retraction matters because the arithmetic changes: 9,600 teams x 8 threads is 76,800 thread starts, and at ~17 futex per team
+(wake seven workers, spin, join) that is ~165,000 futex -- about half the OMP-attributed 337,000 measured at 64 tokens. The other
+half is not yet attributed, so "the barrier storm is fully explained" is **not** a claim this evidence supports; "9,600 team
+creations per 32-token prefill, ~6 per layer-token, is the largest identified structural cost" is.
+
+What survives unchanged: prefill batches correctly (`n_tok` reaches the projections), threading saturates at 4.38x on 8 threads
+with 24 logical cores available, and the fix direction is still to stop creating a team per small region. What is now known
+better is the size of the target: 9,600 -> ~48 (one per layer) is the available reduction, not 20,000 -> 48.

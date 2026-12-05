@@ -4570,9 +4570,14 @@ int in2_matvec_nt(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
             }
         }
     }
-    { static int once; if (!once && getenv("IN2_NESTCHK")) { once = 1;
-        fprintf(stderr, "NESTCHK wubu_in2_threads=%d omp_in_parallel=%d omp_max=%d n_out=%d\n",
-                wubu_in2_threads(), omp_in_parallel(), omp_get_max_threads(), n_out); } }
+    if (getenv("IN2_NESTCHK")) {
+        /* A projection called from OUTSIDE a parallel region pays a team creation; one called INSIDE is nested and
+         * libgomp runs it on the encountering thread. The split decides whether the fix is "one team per layer" or
+         * nothing at all -- so count it rather than assume it from a comment. */
+        static long c_in, c_out, n;
+        if (omp_in_parallel()) ++c_in; else { if (c_out < 10) fprintf(stderr, "NESTCHK outside #%ld n_in=%d n_out=%d nt=%d\n", c_out, n_in, n_out, nt); ++c_out; } ++n;
+        if ((n % 2000) == 0) fprintf(stderr, "NESTCHK calls=%ld in_parallel=%ld outside=%ld n_out=%d\n", n, c_in, c_out, n_out);
+    }
     const double _t0 = in2_now();
     /* Every thread, not thread 0: the expert loop runs in parallel, so a thread-0-only timer reported one eighth of
      * the per-type cost and made a 192-call type look cheap. */
