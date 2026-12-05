@@ -16771,3 +16771,27 @@ generated id 68014 as the reference.
 **Open, and named:** the Vulkan lane agrees with itself but not with the CPU reference -- 24.1963 against 24.1815, a 1.5e-2 logit
 gap that is deterministic and therefore a real numeric difference, not noise. That is the next thread, and it is the one that
 matters for "VULKAN ONLY": the lane has to reproduce the reference bit-for-bit before it can be trusted to own the work.
+### The lane's numeric gap is localised to the four full-attention layers, and it depends on cache state
+
+Layer dumps (`IN2_DUMP_L`, `IN2_DUMPDIR`), CPU against `IN2_VK=1`, 17-token prompt:
+
+    l0  0.000e+00    l1  0.000e+00    l2  0.000e+00    l3  0.000e+00    l4  0.000e+00
+    l5  1.707e-02  <- first divergence
+    l6  5.056e-02    l7  2.561e-02    l8  2.161e-02    l16 5.830e-02
+
+Bit-identical through five layers and then a 1.7 % gap in the sixth is not rounding -- it is one code path. And layer 5 is the
+first of the four full-attention layers (5/11/17/23); the other twenty are sliding. The divergence is present at n=2 as well
+(rel 2.1e-3), so it is not about KV length.
+
+**The full-attention path does not use the function the lane is known to serve.** `in2_layer_full_seq` calls `in2_matvec_nt`
+(12x), `in2_matvec` (8x) and `in2_matvec_nt3` (QKV), none of which routes through `in2_matvec_quant` -- the one entry point the
+lane's dense path was written for. `in2_matvec_nt`'s lane branch additionally requires `nt == 1`, so in a multi-token prefill
+it cannot fire at all. None of the three shows a direct lane call. So the lane is reaching these layers *indirectly*, and the
+remaining shared surface is the tensor cache (`in2_tensor_to_f32` / `in2_tensor_borrow`) plus any global `IN2_VK` sets.
+
+**And the lane's answer is not a function of its inputs.** Running the same VK build with `WUBU_VK_BUDGET_MB=0` moves layer 5
+from rel 1.69e-3 to 1.65e-2 -- ten times worse, from a cache-size setting. A correct kernel cannot care how much of the weight
+was resident; that is a staging or packing defect, not precision.
+
+Next: dump layer 5's QKV and attention output (`IN2_DUMP_QDIR`) on both paths. That splits "the projection is wrong" from
+"the attention arithmetic is wrong" with one comparison, and the fix is different in each case.
