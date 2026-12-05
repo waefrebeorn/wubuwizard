@@ -19318,3 +19318,22 @@ loaded once and reused, with a subgroup-shuffle reduction instead of the shared 
 one, not a knob.
 
 Cost of the round: five compiler runs, twenty seconds each, four negatives recorded, zero speculative rewrites kept.
+### Rows-per-workgroup became a property of the shader, and the reuse variant lost
+
+`VK_LANE_ROWS_WG` was one compile-time 8 with a comment saying it "must match ROWS_PER_WG in every iq *_group.comp", and the one
+shader that differs was selected by asking `slot == 6` -- a slot NUMBER, in a lane whose whole table exists to stop that. Both are
+now a `rows_wg` column in `iq_slot_t` (nvfp4_group 4, everything else 8), read through `IQ_ROWS_WG(slot)`, which is what let the
+next shader declare its own grid instead of the lane guessing.
+
+With the width no longer pinned, the reuse variant was written and measured on the real shape:
+
+    row-per-thread (current)  409.1 us of dispatch   logit 24.5231
+    block-reuse, RPT=4        439.6 us of dispatch   logit 23.9105
+
+SLOWER, and not bit-equal. The hypothesis was that decoding each block's activation once per thread and applying it to four rows
+would cut the load count the shader's own header calls "the floor". It does not: this kernel's activation block is 64 words of a
+4.5 KB row and the row loop walks it in cache, so the 8x hoist that pays on K-quants (where the block is 84 B and re-decoded
+from a different buffer) buys nothing here. Source kept, header states the measurement; the lane points at the fast shader.
+
+What the round cost: two shader builds, one table column, one revert, and the elimination of the most plausible structural
+explanation for the bandwidth gap. The gap is now most likely the reduction, not the loads -- which is the next thing to test.

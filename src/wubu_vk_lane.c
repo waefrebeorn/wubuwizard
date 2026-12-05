@@ -44,6 +44,7 @@ typedef struct {
     const char *name;      /* for diagnostics: a mismatch names the format, not just a number */
     int ty;                /* the ggml type whose geometry this slot uses: bytes and elements come from gguf_reader */
     int words;             /* push-constant words the kernel reads: the layout MUST cover the max of these */
+    int rows_wg;           /* rows per workgroup: MUST match ROWS_PER_WG in this row's shader, and drives the dispatch grid */
     const char *spv;       /* single-position kernel */
     const char *spv_np;    /* multi-position kernel, NULL when the format has none yet */
 } iq_slot_t;
@@ -53,14 +54,14 @@ typedef struct {
  * with a NULL np entry and slot 5 (the q2_0 multi-position kernel) became unreachable from the np dispatch, whose bound was
  * a literal 4. A slot cannot be selected now without its shape and its shaders travelling with it. */
 static const iq_slot_t iq_slots[8] = {
-    { "iq2",    GGML_TYPE_IQ2_XXS, 16, "shaders/iq2_group.spv",     "shaders/iq2_group_np.spv"   },
-    { "iq2xs",  GGML_TYPE_IQ2_XS,  16, "shaders/iq2xs_group.spv",   "shaders/iq2xs_group_np.spv" },
-    { "iq2s",   GGML_TYPE_IQ2_S,   20, "shaders/iq2s_group.spv",    NULL                         },
-    { "iq1s",   GGML_TYPE_IQ1_S,   12, "shaders/iq1s_group.spv",    "shaders/iq1s_gemm_m.spv"    },
-    { "q2_0",   GGML_TYPE_Q2_0,     4, "shaders/q2_0_gemm.spv",     NULL                         },
-    { "q2_0m",  GGML_TYPE_Q2_0,     4, "shaders/q2_0_gemm_m.spv",   NULL                         },
-    { "nvfp4",  GGML_TYPE_NVFP4,    8, "shaders/nvfp4_group.spv",   NULL                         },
-    { "nvfp4m", GGML_TYPE_NVFP4,    8, "shaders/nvfp4_gemm_m.spv",  NULL                         },
+    { "iq2",    GGML_TYPE_IQ2_XXS, 16, 8, "shaders/iq2_group.spv",     "shaders/iq2_group_np.spv"   },
+    { "iq2xs",  GGML_TYPE_IQ2_XS,  16, 8, "shaders/iq2xs_group.spv",   "shaders/iq2xs_group_np.spv" },
+    { "iq2s",   GGML_TYPE_IQ2_S,   20, 8, "shaders/iq2s_group.spv",    NULL                         },
+    { "iq1s",   GGML_TYPE_IQ1_S,   12,  8, "shaders/iq1s_group.spv",    "shaders/iq1s_gemm_m.spv"    },
+    { "q2_0",   GGML_TYPE_Q2_0,     4, 8, "shaders/q2_0_gemm.spv",     NULL                         },
+    { "q2_0m",  GGML_TYPE_Q2_0,     4, 8, "shaders/q2_0_gemm_m.spv",   NULL                         },
+    { "nvfp4",  GGML_TYPE_NVFP4,    8, 4, "shaders/nvfp4_group.spv",   NULL                         },
+    { "nvfp4m", GGML_TYPE_NVFP4,    8, 8, "shaders/nvfp4_gemm_m.spv",  NULL                         },
 };
 /* Derived, never restated: the widest push-constant block any slot reads, as bytes. Every group layout must cover this or
  * a shader reads past the declared range -- undefined behaviour the driver has been papering over. */
@@ -75,6 +76,7 @@ static int iq_elems_of(int s) { return gguf_block_elems(iq_slots[s].ty); }
 static int iq_blk_of(int s)   { return (int) gguf_raw_size(iq_slots[s].ty, iq_elems_of(s)); }
 #define IQ_BLK(s)     iq_blk_of(s)
 #define IQ_ELEMS(s)   iq_elems_of(s)
+#define IQ_ROWS_WG(s) (iq_slots[(s)].rows_wg)
 #define IQ_SPV(s)     (iq_slots[(s)].spv)
 #define IQ_SPV_NP(s)  (iq_slots[(s)].spv_np)
 /* ONE owner for the slot count. It was a literal 7 in three places and 5 in the counter's declaration, so the counter
@@ -1154,7 +1156,7 @@ static int iq_begin_impl(int64_t id, const void *rows, int ty, int n_rows_total,
      * ROWS_PER_WG 4 while the older shaders use 8: dispatching with 8 here covered 288 x 4 = 1152 of 2304 rows and left the
      * other half untouched, which reads as a huge parity error ending at the last row instead of as the coverage hole it is.
      * (The bench had this same defect and it once printed a fake 10.9x.) */
-    const uint32_t rwg = (slot == 6) ? (uint32_t) VK_LANE_ROWS_WG_NV4 : (uint32_t) VK_LANE_ROWS_WG;
+    const uint32_t rwg = (uint32_t) IQ_ROWS_WG(slot);
     const uint32_t per = (uint32_t) ((n_out + rwg - 1) / rwg);
     const uint32_t groups = (uint32_t) n_entries * per;
 
