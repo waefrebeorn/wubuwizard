@@ -19518,3 +19518,29 @@ token row) is SLOWER than 128 per-token submissions -- 23.7 s against 21.7 s at 
 multi-position shader does not reuse the weight tile across positions; the submission count was not the whole story and
 ik_llama.cpp's "submit once, wait once" fix does not transfer while the np kernel re-reads the slab per position. Kept behind
 IN2_MOE_BATCH_VK, default path untouched at 12.4 s / logit 23.0697.
+### The GEMM's own number, corrected: 3.04x, not 3.91x -- and the exact seam for wiring it
+
+The probe timed the GEMM but not the f16 conversion that feeds it, which is the one cost that decides whether the whole idea
+pays. Timed, and parallel (rows are independent, 2304 rows x 2304 weights = 5.3 M conversions per slab):
+
+    GEMMF16DQ dequant=0.0035s rows=2304 in=2304
+    GEMMF16   gpu=0.008s host=0.035s rel=2.612e-04
+
+So per expert slab: 8 ms of GEMM + 3.5 ms of dequant = 11.5 ms against 35 ms of host per-token product, i.e. 3.04x. Still the
+largest single lever found in this ledger, and it GROWS with prefix length because the dequant is per slab while the host side is
+per token: at n=512 the host side is ~70 ms and the GEMM side ~19.5 ms, 3.6x.
+
+What the wiring has to respect, all now known from the code rather than guessed:
+- `wubu_vk_gemm_f16` guards `nn >= 256` because `mul_mm_f16_nv2.comp` opens with `if (pc.n_rows < TM || pc.nn < TN) return;` at
+  TM=TN=256. So this is a prefILL path only; decode and short prompts keep the current route.
+- it caches the weight upload on POINTER IDENTITY (`if (w != G.wf_last ...) memcpy`), so a caller that reuses one buffer for
+  different experts gets stale weights. Any wiring must give each cached slab its own buffer or the cache must gain a content
+  signature -- that is a latent bug in the probe's own idiom, not just a wiring detail.
+- it is synchronous (submit + waitForFences + memcpy out) on its own queue `G.q`, i.e. one round trip per expert slab.
+- it lives in `src/wubu_vk_gemm_i8.c` with its own device/queue/pipeline, so it does not contend with the lane's fence.
+
+The seam, located: `in2_moe` groups the layer's routing already (`up_got`/`up_idx` hoisted per token when `n_tok > 1`), and the
+per-token body consumes `gy` (2*DFF per expert) at `:7856`/`:7948` to build `act`. The pre-pass is therefore: transpose x once
+(n_tok rows of d, k-major as the GEMM wants), and for each TOUCHED expert dequant its slab once and run one GEMM over all n_tok
+positions, then scatter each routed token's row into `act`. Touched is small -- the group bench measured 12 experts of 256 carrying
+all 4096 selections at n=512 -- so a layer is ~12 slabs, not 8 per token x n_tok.

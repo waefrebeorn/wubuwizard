@@ -7209,10 +7209,20 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
             float *row = yf ? (float *) malloc(sizeof(float) * (size_t) d) : NULL;
             float *refr = row ? (float *) malloc(sizeof(float) * (size_t) n_rows) : NULL;
             if (refr) {
+                /* The dequant is PART of the GEMM's cost and the first version of this probe left it outside the timer,
+                 * which is how a 3.91x reads better than the thing it measures. Timed separately, and parallel: rows are
+                 * independent and 2304 of them at 2304 weights each is 5.3 M conversions per expert slab. */
+                const double _dq0 = in2_now();
+                #pragma omp parallel for schedule(static)
                 for (int r = 0; r < n_rows; ++r) {
-                    gguf_dequantize(sp + (size_t) r * rb, tyg, d, row);
-                    for (int k = 0; k < d; ++k) wf[(size_t) r * (size_t) d + (size_t) k] = in2_f32_to_f16(row[k]);
+                    float *rw = (float *) malloc(sizeof(float) * (size_t) d);
+                    if (!rw) continue;
+                    gguf_dequantize(sp + (size_t) r * rb, tyg, d, rw);
+                    for (int k = 0; k < d; ++k) wf[(size_t) r * (size_t) d + (size_t) k] = in2_f32_to_f16(rw[k]);
+                    free(rw);
                 }
+                const double _dq = in2_now() - _dq0;
+                fprintf(stderr, "GEMMF16DQ dequant=%.4fs rows=%d in=%d\n", _dq, n_rows, d);
                 for (int tt = 0; tt < n_tok; ++tt)
                     for (int k = 0; k < d; ++k)
                         xt[(size_t) k * (size_t) n_tok + (size_t) tt] = in2_f32_to_f16(x[(size_t) tt * (size_t) d + (size_t) k]);
