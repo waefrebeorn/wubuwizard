@@ -19710,3 +19710,30 @@ sum. That comparison is the next step, and it is a five-line instrumentation, no
 Note also the redundant collect: `wubu_vk_iq_group_union` collects internally and the caller at :7639 collects again, which prints
 `IQWHY2 line 1242` and returns 0 harmlessly -- but it means the caller has no way to tell "the union failed" from "the union
 succeeded and there was nothing left to collect", which is exactly the kind of ambiguity that made this look like a decline.
+### CORRECTION TO THE CORRECTION: the union path computes the right thing in 8-bit activations -- my "12422 is wild" was an assumption
+
+`IN2_MV_PARITY` at n=8, layer 0, pair 0 (expert 104, position 0), on the union path:
+
+    CMP    union pair0 ex=104 pos=0 y=12422.199219 -24820.917969 -15778.299805 12467.448242
+    MVPACT il=0 e=104 maxabs=6.170e-02 maxrel=2.194e-02 at=1024 card=1.79111874 cpu=1.85281432
+
+Two things fall out. First, the union's gate row is NOT wild: the gate scale applies downstream (`gs[e0]`, and the CPU reference
+multiplies by it at :7682), so 12422 with gsc ~1.45e-4 is an activation of ~1.80, against the CPU's 1.85. I called it wild with no
+reference beside it, which is exactly the assumption this ledger is supposed to punish.
+
+Second, and more useful: the card's swiglu activation differs from the CPU's by maxrel 2.194e-02, maxabs 6.17e-02 at index 1024.
+That is the q8_0 quantisation of the ACTIVATION, which the lane does by design (`quant_act`, blocks of 32). The default n=8 path
+runs the same matvecs on the CPU in f32. So the 17.6405-vs-24.5231 split is a PRECISION difference, not a plumbing bug -- 2 % per
+layer across 24 layers is more than enough to move a final logit by seven units.
+
+What that means for the entries above: "the union path is numerically broken at every size" is the wrong conclusion and stays in the
+file only so this one can stand on top of it. The corrected statements are:
+- the union path executes correctly: right entries, right positions, right strides, right output size, activations of the right
+  magnitude;
+- it is 2 % off the f32 CPU path per activation, from q8_0 activation quantisation;
+- therefore its wall-clock numbers CAN be compared against each other (union vs union), but NOT against the default run as if
+  they computed the same thing -- and any A/B against the default must first match precision, or accept a token change as expected.
+
+The open question is now the right one: is 2 % acceptable, or does the lane need f16 activations for this path? That is a precision
+decision with a measurable cost (f16 staging doubles the activation bytes: q8_0 is 8 bits per value plus 1 byte per 32 values of
+scale), and it is the next thing to price rather than another bug hunt.

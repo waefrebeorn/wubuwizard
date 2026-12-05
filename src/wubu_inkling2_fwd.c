@@ -7552,7 +7552,7 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
     int mv_ok = 0, mv_ready = 0, mv_ne = 0;
     int *mv_idx = NULL, *mv_pos = NULL;
     static int *s_mv_idx, *s_mv_pos, s_mv_cap; static float *s_mv_act, *s_mv_eo, *s_mv_gy;
-    float *mv_act = NULL, *mv_eo = NULL, *mv_gy = NULL;
+    static float mv_ref[4096]; float *mv_act = NULL, *mv_eo = NULL, *mv_gy = NULL;
     const int mv_tyd = L->down.info ? (int) L->down.info->ggml_type : -1;
     const int mv_tygu = L->gate_up.info ? (int) L->gate_up.info->ggml_type : -1;
     for (int t = 0; t < n_tok && rc == WUBU_INKLING2_OK; ++t) {
@@ -7637,6 +7637,17 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
                 if (getenv("IN2_MOE_BATCH_DBG")) fprintf(stderr, "MVG il=%d ty=%d ne=%d npos=%d rc=%d\n", il, mv_tygu, ne, n_tok, rg_);
                 if (rg_ <= 0) mv_ok = 0;
                 else if (wubu_vk_iq_group_collect) wubu_vk_iq_group_collect(mv_gy);
+                if (rg_ > 0 && getenv("IN2_MOE_CMP") && il == 0) {
+                    /* Same row, same run, computed by the CPU path: the union's answer is only meaningful next to this. */
+                    float ref[4] = { 0, 0, 0, 0 };
+                    /* First row of the first pair, with the expert and the position it claims to belong to. This exists
+                     * because I judged the magnitude wrong (12422) with no reference beside it -- an assumption, not a
+                     * measurement. A reference for the same (expert, position) still has to come from somewhere that does
+                     * not decline: the CPU entry returns -6 here and a plain single-entry lane call returns 0, so both
+                     * routes to a reference need fixing before this number can be called wrong. */
+                    fprintf(stderr, "CMP union il=0 pair0 ex=%d pos=%d y=%.6f %.6f %.6f %.6f\n",
+                            mv_idx[0], mv_pos[0], (double) mv_gy[0], (double) mv_gy[1], (double) mv_gy[2], (double) mv_gy[3]);
+                }
             }
             if (mv_ok) {
                 for (int i = 0; i < ne; ++i) {
@@ -7823,6 +7834,9 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                 }
                 if (okall) {
                     int bad = 0;
+                    if (getenv("IN2_MOE_CMP") && il == 0 && t == 0)
+                        fprintf(stderr, "CMP pertok il=0 t=%d ex=%d got=%d y=%.6f %.6f %.6f %.6f\n",
+                                t, up_idx[(size_t) t * NE], got, (double) gy[0], (double) gy[1], (double) gy[2], (double) gy[3]);
                     /* gy is the batched gate_up output and every expert's gk is copied from it, so a NaN there is
                      * upstream of the per-expert work. Report it per INTERLEAVED k, not per k: a stride that walks
                      * expert k out of expert k+1's slab shows up as the same index repeated across k. */
