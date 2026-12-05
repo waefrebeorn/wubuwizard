@@ -19439,3 +19439,30 @@ shape doing this at 5.26x for n_pos=8 with 3.9e-07 relative error.
 CPU grouping is still worth wiring as a cheap independent win (1.27-1.54x on the gate_up, no correctness risk, measured on the
 real routing) -- but it is a 9 % move, not a 39x one, and recording it as the fix would be the kind of lie this ledger exists to
 prevent.
+### The batched MoE path is half-built in two independent ways, and that is why it loses 60 %
+
+`IN2_MOE_BATCH_VK` measured at n=128: 19.8 s / logit 22.6531 against the default 12.4 s / 23.0697, while printing
+`UNION il=0 entries=1024 n_pos=128 ok=1 chunks=2` -- so it is running, not declining. Two causes, both structural:
+
+1. WRONG WHERE IT MATTERS. The union down is dispatched with a hardcoded type 40 (`wubu_vk_iq_group_union(..., 40, ...)`) and
+   the gate that selects it demands `mv_tyd == 40`, but layer 0's down is ty 42. So the one path that batches positions takes a
+   different numeric route from the one that produced 23.0697, and its own parity gate (`IN2_MV_PARITY`, which would have said so
+   directly) never fires because it sits behind `mv_ready` on a layer that does not qualify. A 0.4 logit delta with no gate to
+   attribute it is exactly the shape of bug that has been sitting in this file for a while.
+
+2. SLOW BY CONSTRUCTION. mv_idx/mv_pos/mv_act/mv_eo/mv_gy are malloc'd inside the per-layer token loop and freed after the last
+   token: ~50 MB allocated and first-touched PER LAYER, 24 layers, 1.2 GB of page-fault churn every prefill. And the gate_up is
+   still dispatched per token (`in2_moe_gpu_group_u(..., 1)` then an immediate `wubu_vk_iq_group_collect`), i.e. 128 blocking
+   round trips per layer at ~779 us each = 100 ms/layer, on a lane with ONE fence, so they cannot overlap.
+
+The design that follows from the measurements already in this ledger:
+- Routing at prefill concentrates: the group bench found 12 experts of 256 carrying all 4096 selections at n=512 (341 positions
+  each). Per-expert dispatch is therefore 12 submissions per layer with n_pos~341, not 4096 submissions with n_pos=1.
+- One fence per submission at 779 us means the submission COUNT, not the kernel, sets the floor: 12 x 779 us = 9 ms/layer
+  against today's ~100 ms/layer at n=128, and the gap widens with prefix length, which is the goal.
+- The kernel for that shape is already measured: q20_group_m at n_pos=8 was 5.26x n_pos=1 with 3.9e-07 relative error, and it
+  takes the type, so one entry serves ty 40 and ty 42 -- the hardcoded 40 above is a bug, not a limitation.
+
+Next, in this order: (a) hoist those buffers and make the down type the tensor's type, (b) gate the union path against the same
+logit the default produces before any further timing, (c) then replace the per-token gate_up dispatch with expert-major grouping
+and n_pos = group size.
