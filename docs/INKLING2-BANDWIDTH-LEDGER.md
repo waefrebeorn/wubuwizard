@@ -16817,3 +16817,28 @@ the "KV ctx=1024 rows/visit: 8 full x 1024 + 64 sliding" line is a diagnostic pr
 Next, mechanical: two dumps inside `in2_layer_full_seq`, one immediately after the QKV projection and one after the attention output,
 on both paths. That splits "the projection differs" from "the attention arithmetic differs", and it is the same move that localised
 everything else in this arc -- put the marker where the code is, not where the theory says it should be.
+### GRPPARITY was comparing across quantisers, not convicting the kernel
+
+`IN2_GRP_PARITY` prints, at n=4 and n=17 alike:
+
+    GRPPARITY max|d|=5.478e+02 rel=1.240e-02 refmax=4.418e+04
+    GRPPARITY max|d|=6.081e+02 rel=9.680e-03 refmax=6.282e+04
+    GRPPARITY max|d|=8.823e+02 rel=1.406e-02 refmax=6.275e+04
+
+Read the sites before believing them. The card's side is `in2_moe_gpu_gate_up`, which calls `quantize_row_q8_K` on the
+activation and then a resident IQ kernel -- q8_K, one scale per 256. The host's side is `in2_matvec_quant`, which dequantises
+the weights and dots them against the **f32 activation directly**. Those are not the same arithmetic, so 1-2 % is what the
+comparison produces by construction; it says nothing about the shader. The isolated bench already put the same kernel at
+1.7e-7 on identical inputs, and it stands.
+
+**The layer-5 divergence is the same measurement, seen from further away.** `VKEXPS` shows 48 expert-lane calls (6 layers x 8
+experts) while 24 layers exist, and layers 0-4 -- which do not take the lane -- are bit-identical. The first layer that takes
+it, layer 5, drifts by 1.7e-2, which is the magnitude GRPPARITY predicts. One cause, two observations.
+
+**Correction to my own previous entry:** I wrote that `in2_matvec_nt`'s lane branch "cannot fire in prefill" because it
+requires `nt == 1`. Wrong. fullseq.c:249 calls `in2_matvec_nt(ctx, &L->wq, xq, 1, d, qdim, q)` inside a per-token loop, so
+prefill takes the lane one row at a time and nt == 1 every time. That is why decode is bit-exact and prefill is not.
+
+Next, and it is a decision rather than a probe: the host oracle has to quantise its activation to q8_K exactly as the card (and
+ggml) does, otherwise the engine can never reach parity with itself and every future comparison inherits this 1 % floor. Then
+the gate becomes worst_rel < 1e-6 on real weights, which is a number the kernel can actually be held to.
