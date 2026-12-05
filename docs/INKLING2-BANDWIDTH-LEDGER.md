@@ -19337,3 +19337,24 @@ from a different buffer) buys nothing here. Source kept, header states the measu
 
 What the round cost: two shader builds, one table column, one revert, and the elimination of the most plausible structural
 explanation for the bandwidth gap. The gap is now most likely the reduction, not the loads -- which is the next thing to test.
+### THE UPLOAD WAS NEVER THE GPU: 71 ms of every 79 ms upload was a single-threaded CPU repack, untimed
+
+`cache_upload_iq` mallocs a packed buffer and walks every block header on the CPU -- 1.3 M blocks for one gate_up tensor, f16
+scale conversion and a memcpy per block -- and `L.iq_upload_s` wraps `stage_pack` ONLY. So the ledger has been showing 7-9 ms of
+"upload" (the device copy, 21 GB/s) next to an outer 79 ms that nobody could account for: the missing 71 ms is this loop, on the
+host, serial, and it runs once per layer, 24 times, on every process start. A MoE layer repacks all 256 experts to then run 8.
+
+Rows are independent and write disjoint slices, so it parallelises exactly. One pragma, no algorithmic change:
+
+    n=8   old 3.90 / 4.04 s        new 2.88 / 2.90 s     (1.37x, -1.08 s)   logit 24.5231 both arms
+    n=64  old 8.62 / 8.27 / 7.98 s new 7.28 / 7.06 / 6.96 s (1.17x, -1.21 s)
+
+Measured against a binary built from the same tree with the change stashed -- NOT with OMP_NUM_THREADS=1, which was the first
+attempt and is contaminated: it disables the MoE expert parallelism as well and reads 36 s at n=64, a 5x artefact that has
+nothing to do with this loop. The gain is flat across prefix sizes because it is a fixed per-process cost, which is exactly the
+signature that identifies it as the repack and not a kernel.
+
+The repack is still on the CPU. It should not be: this is a pure byte-layout transform of the weights, it is the single largest
+remaining host cost, and a compute shader that reads raw tensor bytes and writes the packed layout would delete it outright --
+"everything gets kernels" applies here more than anywhere else in the engine, because the work is already, by construction,
+exactly a kernel.

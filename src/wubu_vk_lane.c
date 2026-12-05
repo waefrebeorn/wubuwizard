@@ -879,6 +879,11 @@ static entry *cache_upload_iq(int64_t id, const void *rows, int ty, int n_rows, 
     if (!pw || !ps) { free(pw); free(ps); return NULL; }
     const unsigned char *base = rows;
     const size_t rb = (size_t) nb256 * (size_t) BB;
+    /* This loop is 1.3 M block headers on a gate_up tensor -- 71 ms of a 79 ms upload, single threaded, and it is OUTSIDE
+     * every timer in this file because iq_upload_s wraps stage_pack alone. Rows are independent and write disjoint slices, so
+     * it parallelises exactly. A MoE layer repacks all 256 experts to run 8 of them; the parallel form is what keeps that
+     * affordable until the repack itself moves to the card. */
+    #pragma omp parallel for schedule(static) if (n_rows > 512)
     for (int r = 0; r < n_rows; ++r) {
         const unsigned char *row = base + (size_t) r * rb;
         int32_t *dstw = pw + (size_t) r * (size_t) nb256 * (size_t) W;
