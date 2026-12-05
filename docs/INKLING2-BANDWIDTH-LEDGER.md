@@ -15866,3 +15866,30 @@ Three findings, all negative or limiting:
 
 Decision: **not wired, not in the Makefile**. The file stays as the measured starting point for the real fix (move NVFP4 and Q2_0
 to the Vulkan lane, where the arithmetic does not compete with the CPU's issue bandwidth at all).
+### Q2_0 via VNNI dpbusd: 1.86x on the kernel, structurally correct, still not enough to wire alone
+
+`dot_row_q2_0` is 25.9 % of user CPU. The reference (llama.cpp `ggml_vec_dot_q2_0_q8_0`, quants.c:752) is much cheaper per
+element than ours: it feeds the codes 0..3 UNSIGNED into `vpdpbusd` against int8 activations and applies the "-1" as a bias,
+`sum((q-1)*y) = sum(q*y) - sum(y)`, so one extra `dpbusd` against all-ones supplies `sum(y)`. Ours spends a variable shift
+(`vpsrlvd`) plus and/sub/convert per 8 elements.
+
+Implemented `src/wubu_q2_0_q8.c` (our 18-byte block: f16 scale + 16 bytes, element j = bits 2j of the little-endian word) with
+`tools/q2_q8_probe.c`:
+
+    STRUCTURAL maxabs=5.0e-01 maxrel=4.42e-05      <- matches the f32 kernel given the same activation values
+    SPEED      f32 12.15 G elem/s  ->  q8 22.55 G elem/s     1.86x       (n=2304, 4096 rows)
+
+1.86x, not the 5x the instruction count suggests: 8 instructions per 32 elements should reach ~50 G elem/s, and the kernel
+gets 22.5. The leftovers per 64-element block are two scalar f16->f32 conversions and two `set1_ps` broadcasts, plus whatever
+the scheduler does with the variable-length dependency chain. Not yet diagnosed further -- and worth saying plainly that the
+hand-counted estimate was wrong in the same direction again (predicted 5x, measured 1.86x).
+
+Also the same numerics caveat as NVFP4: this takes an int8 activation, so it is an approximation, not parity. Structural
+correctness is proven; accuracy against the f32 path on REAL activations is not.
+
+### Where this leaves the prefill goal
+
+Two kernels now exist that are 1.86x (Q2_0, 25.9 % of CPU) and 0.98x (NVFP4, 21.8 %). Even if both landed perfectly, that is
+~13 % of CPU -> well under the 2.12x decode / 39x prefill gaps. The formats have to leave the CPU: NVFP4 has NO Vulkan lane at
+all (`ty == 40` appears only in `q8_0_act` predicates), and Q2_0's GPU path exists but is gated off behind `IN2_GPU_Q` and,
+measured interleaved three pairs, delivered 1.027x -- inside the noise.
