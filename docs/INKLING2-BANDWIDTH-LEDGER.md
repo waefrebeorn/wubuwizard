@@ -19651,3 +19651,32 @@ Removed: a gated dense-GEMM attempt in in2_matvec_quant_nt_impl never fired (IN2
 function is not on the dense path either -- the dense projections go per-token through the nt=1 call sites, so `nt >= 256` cannot
 hold there. Kept: the weight-signature fix in wubu_vk_gemm_f16, where the upload skip keyed on pointer identity alone and would
 have silently reused a previous tensor's weights once a caller started reusing a slab buffer.
+### CORRECTION: the batched/union MoE path is NUMERICALLY BROKEN at every size -- so no earlier conclusion about batching may rest on it
+
+Tested directly, default against `IN2_UNION=1 IN2_MOE_BATCH_VK=1`, same binary, same prefix:
+
+    n=8    default logit 24.5231   union 17.6405
+    n=32   default logit 24.2218   union 18.4671
+    n=128  default logit 23.0697   union 22.6531 (recorded earlier)
+
+This is not a staging overflow at large n_pos, which is what I assumed: it is already wrong at eight tokens. Every timing this
+ledger recorded for IN2_UNION / IN2_MOE_BATCH_VK (19.1 s, 19.8 s, 21.7 s, 23.7 s) therefore timed work that computed the wrong
+thing, and the conclusion I drew from them -- "batching the MoE buys nothing" -- is NOT supported. The technique was never
+actually measured; the implementation is broken and the numbers were of garbage at the same cost.
+
+What the code says about where it breaks, read rather than guessed:
+- the sparse semantics DO exist. `iq_begin_impl:1155` packs the position per entry into the top 8 bits of expo
+  (`epos[k] << 24 | idx[k]*n_out`) and the plain `iq1s_group.comp:247` consumes it (`gb = (expo[ex] >> 24u) * (nblk * 8u)`),
+  computing each entry at its OWN position. The grid is `n_entries * per` and `iq_pending = n_entries * n_out`, so y layout,
+  output size and per-entry position all agree with the caller's [position][expert][row] reading. The design is right.
+- `iq_begin_impl:1141-1143` stages positions with `quant_act_at(x + p*n_in, n_in/32, p*(n_in/4), p*(n_in/32))`, and the device
+  twin `L.dact` carries a VK_MULTI_MAX factor, with the file itself warning at `:447` that the buffer was once "sized for one
+  position ... 1024 floats while the union path asked for 4608 at n_pos=" something. The staging buffers are the first suspect.
+- the np kernel (`iq1s_group_np.comp:290`) loops `p0 < n_pos` INSIDE each entry, i.e. a dense expert x position rectangle, so it is
+  the wrong shader for sparse routing -- that one wastes 16-256x and would lose on its own merits, separately from this bug.
+
+So the next step is a correctness hunt on the union staging (buffer bounds, the stride `nblk*8` versus the staged `p*(n_in/4)`), not
+another timing. Nothing about batching performance can be concluded until the union reproduces 24.5231 at n=8.
+
+Method note, again: three of the four timings I recorded for this path in this session were of numerically wrong work, and I did not
+check the logit against the default before writing down the wall time in two of them. Compare the numerics FIRST, then the clock.
