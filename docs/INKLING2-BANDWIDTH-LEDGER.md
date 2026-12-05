@@ -17738,3 +17738,28 @@ Cleanup: remove the stale BISECT-C comment left behind when the probe was delete
 
 The probe's computation was removed but its comment block survived, leaving a comment that described code no longer present -- the same
 "a comment can lie about the code" failure already on the earned list. Removed; shader rebuilt to the real accumulation path (22180 B).
+### Clean single-kernel runs: NS_N=1 alone and SPLIT=1 alone BOTH produce NaN -- transpose exoneration void, fault is the block loop
+
+Both tests run with `_ns` alone (no comparison kernel, so no shared-buffer confound), which is the only way these results count:
+
+    NS_N=1, SPLIT=4  -> gen[0] id=0 logit=-nan
+    NS_N=1, SPLIT=1  -> gen[0] id=0 logit=-nan
+
+`SPLIT=1` reduces the kernel to the simplest possible form: one lane per row, one partial, no reduction, no position axis. It still
+returns NaN. **So the shared transpose and the reduction are not the bug** -- and note that the earlier claim that SPLIT=1 exonerated the
+transpose was based on the NSCMP probe, which is void, so the transposition was never actually cleared until now. It is cleared now, by a
+clean run.
+
+Combined with the bisect (every single-value probe finite: `wd[sbase]`, `as_[sbase]`, `a[]+g8()`), the fault is now confined to **the
+block loop itself**: `for (b = b0; b < b1; ++b) one_block_n(sbase + b, b, gb, astride, acc)` -- the accumulation across the nine 256-blocks
+of a row.
+
+The sharpest remaining candidate, and it is testable in one run: **`wd` index range.** `sbase = (expo[ex] + row) * nblk`, so for expert
+104 at row 2303 the first block index is `(239616 + 2303) * 9 = 2,177,271`. That is only in range if the `wd` buffer holds
+`n_rows_total * nblocks = 2,654,208` floats. If it holds `n_rows_total = 294,912` floats -- one scale per ROW rather than per block -- then
+every index above 294,912 is out of bounds, the read returns whatever follows the buffer, and a NaN is exactly what that produces. The
+bisect-A probe read `wd[sbase]` and got a finite number, which is consistent with reading adjacent valid memory at that particular offset;
+the accumulation then sums nine such reads per group and the garbage eventually lands on NaN bits.
+
+**Next run:** print the allocated size of the `wd` buffer (host side, in `cache_upload_iq`) beside `n_rows_total * nblocks`. One number
+settles whether the scale buffer is per-row or per-(row,block).
