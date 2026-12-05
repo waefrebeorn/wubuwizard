@@ -242,6 +242,9 @@ void main() {
     float acc[NS_N];
     for (uint i = 0u; i < uint(NS_N); ++i) acc[i] = 0.0;
     for (uint b = b0; b < b1; ++b) one_block_n(sbase + b, b, gb, astride, acc);
+    /* BISECT-C: report the two halves of the product separately -- an activation word, and one full 8-wide dot. If the logits stay
+     * finite with both, the NaN is in the accumulation/transpose; if one of them is NaN, that input is the source. */
+
     /* Transpose through shared memory so each lane's partial for a position meets its SPLIT-1 siblings. The position is the
      * outer axis: y is position-major with stride n_exps*n_out, matching what the host already allocates for a union launch. */
     for (uint i = 0u; i < uint(NS_N); ++i) gpart[i * uint(SPLIT * ROWS_PER_WG) + tid] = acc[i];

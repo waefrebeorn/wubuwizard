@@ -17709,3 +17709,28 @@ since the kernel was wired.
 **Next instrument, chosen because it can only fail one way:** bisect the NaN by writing intermediate quantities instead of the final sum.
 With `t = db` (the per-block scale alone) the output is NaN iff `db`/`wd[wb]` is bad; with `t = sum of as_[gidx]` it is NaN iff the
 activation scales are bad. Two runs name the bad input. No shared-buffer comparison, no second kernel, no dump files.
+### NaN bisect: every individual input is FINITE -- the poison is in the accumulation/transpose, not in a value read
+
+Three probes, each replacing the final write with one input, run with `_ns` alone (no comparison probe, so no shared-buffer confound):
+
+    y = wd[sbase]                       -> gen[0] id=68014 logit=23.7667   FINITE
+    y = as_[sbase]                      -> gen[0] id=68014 logit=23.8341   FINITE
+    y = float(a[sbase*8]) + float(g8(0,0,sbase*8))  -> gen[0] id=68014 logit=23.8341  FINITE
+
+So the block scale (`wd`), the activation scale (`as_`), and a real 8-wide dot product over a real activation word are all finite and in
+range. **No value the kernel reads is NaN.** Note also that GLSL has no `getenv` -- the first attempt at gating this probe failed to
+compile (`'string literal' : required extension not requested`), which is a useful reminder that experiment flags in shaders have to be
+compile-time, and that a failed compile leaves the previous `.spv` in place and silently measures the old kernel (the build printed
+`spv=22220` after reporting two errors).
+
+**Therefore the NaN is manufactured by the kernel's own bookkeeping**, and the candidates narrow to: the loop over blocks `b0..b1`
+(an index escaping the row's `nblk` range for some lane), the `gpart` transpose addressing with `NS_N=8` (256 floats, write
+`i*32+tid`, read `i*32+tid+j` for `j<SPLIT`), or a row whose `acc` is never written because of the `row >= pc2.n_out` early return
+diverging past a barrier.
+
+Of these, the barrier-divergence candidate is the one that fits "produces NaN rather than wrong numbers": a lane that returns before
+`barrier()` leaves `gpart` entries unwritten, and lane 0 then sums uninitialised shared memory. With `n_out = 2304` and `ROWS_PER_WG = 8`
+the tile divides exactly, so this should not happen -- but the group count is `n_exps * per` and `per` is computed in the shader while the
+host computes its own `per`; if they disagree by one, the last workgroup has rows past `n_out` and the divergence is real. **Checking that
+the host's `per` and the shader's `per` are the same number is the next measurement** -- it is one print, and it is the only remaining
+difference between the two computations.
