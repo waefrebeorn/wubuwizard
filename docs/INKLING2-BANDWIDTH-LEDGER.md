@@ -16270,3 +16270,30 @@ to land before any timing from this path means anything.
 Stop point, stated plainly: the batch path is OFF, it does not produce a correct logit, and the next hour of work is not another
 flag -- it is to make one layer's `(t,k)` entries comparable (the `IN2_MV_PARITY` probe exists for exactly that and has not
 fired yet) and then to slice the upload. Everything up to here is committed and green.
+### Found it: the layer-major launch never gets weights -- cache_upload_iq fails, 392 times
+
+Instrumented every `return 0` inside `iq_begin_impl` with an env-gated `IN2_UNION_WHY` print (a tool now, not a guess), then
+ran the batch path:
+
+    IQWHY2 line 948  x392     <- cache_upload_iq(id, rows, ty, n_rows_total, n_in) returned NULL
+    IQWHY2 line 1017 x9       <- vkQueueSubmit failed
+    IQWHY2 line 1034 x43, 1041 x8, 1046 x1   <- collect() paths returning 0
+
+Line 948 is the answer to three turns of "it declines and I cannot see why": the lane never gets the down tensor uploaded. The
+tensor is 294,912 rows x 648 B = **191 MB per layer**, and `cache_upload_iq` refuses it -- every single call, 392 of them in
+an 8-token prefill. That is also where the 28 s went: failed upload attempts, not kernel time.
+
+So every previous reading of this path was measuring the CPU fallback plus a failed upload:
+  * "fast and wrong" was `continue` skipping the token body;
+  * "nvfp4 calls = 0" was the same skip, not the card winning;
+  * "slower" was the failed uploads;
+  * the guards, the return convention (1 = success, 0 = decline), the `collect()` requirement and the two position caps
+    (MAX_POS 4 -> 512, literal 32) are all real and now fixed, but none of them was the blocker.
+
+**The blocker is the upload granularity**, which is what the last three entries kept pointing at: 191 MB per layer will not go,
+and ~1.49 MB per expert slice (2304 rows x 648 B) is what the call actually needs. Until the lane uploads selected slices
+rather than the whole tensor, a layer-major MoE cannot work on an 8 GB card -- regardless of kernel speed, expo packing or
+collect discipline.
+
+Tooling kept: `IN2_UNION_WHY=1` now names the exact line any lane launch declined at. That is the instrument this arc was
+missing; four separate wrong conclusions would have been one line of output.

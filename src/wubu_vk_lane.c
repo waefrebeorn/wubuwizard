@@ -913,22 +913,22 @@ static int iq_begin_impl(int64_t id, const void *rows, int ty, int n_rows_total,
     { const int _sl = iq_slot(ty); if (_sl >= 0 && _sl < 7) ++g_iq_slot[_sl]; }
     float *y = NULL; (void) y;
     const double tr0 = vk_now();
-    if (!wubu_vk_ready()) return 0;
+    if (!wubu_vk_ready()) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY line %d\n", __LINE__); return 0; }
     g_iq_ready += vk_now() - tr0;
     const double tg0 = vk_now();
-    if (!getenv("IN2_VK_EXPS")) return 0;
+    if (!getenv("IN2_VK_EXPS")) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY line %d\n", __LINE__); return 0; }
     g_iq_getenv += vk_now() - tg0;
     const int slot = iq_slot(ty);
-    if (slot < 0 || n_entries <= 0 || n_entries > VK_LANE_MAX_ENTRIES) return 0;
-    if (n_pos <= 0 || n_pos > VK_LANE_MAX_POS) return 0;
+    if (slot < 0 || n_entries <= 0 || n_entries > VK_LANE_MAX_ENTRIES) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY line %d\n", __LINE__); return 0; }
+    if (n_pos <= 0 || n_pos > VK_LANE_MAX_POS) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY line %d\n", __LINE__); return 0; }
     /* Per-format block size, not a hard-coded 256: q2_0 and nvfp4 count 64-element blocks, so a legitimate 1152-wide
      * expert row (1152 % 256 == 128) was rejected here and every nvfp4 visit silently fell back to the CPU. */
-    if (n_in <= 0 || n_in > VK_LANE_MAX_IN || (n_in % iq_elems[slot])) return 0;
-    if (n_out <= 0 || n_rows_total <= 0 || n_rows_total > VK_LANE_MAX_ROWS) return 0;
+    if (n_in <= 0 || n_in > VK_LANE_MAX_IN || (n_in % iq_elems[slot])) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY line %d\n", __LINE__); return 0; }
+    if (n_out <= 0 || n_rows_total <= 0 || n_rows_total > VK_LANE_MAX_ROWS) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY line %d\n", __LINE__); return 0; }
     /* The output size, NOT the weight size: a layer-major launch writes n_entries x n_out rows (512 x 2304 = 1.18 M),
      * while each expert's weights are n_out rows. Conflating them declined every batch launch, and because this function
      * returns 1 on success and 0 on any decline, the caller read the decline as success. */
-    if ((size_t) n_entries * (size_t) n_out > (size_t) VK_LANE_MAX_OUT) return 0;
+    if ((size_t) n_entries * (size_t) n_out > (size_t) VK_LANE_MAX_OUT) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY line %d\n", __LINE__); return 0; }
     if (getenv("IN2_VK_CALLS")) {
         double _h = 0.0;
         for (int _i = 0; _i < n_in; ++_i) _h += (double) x[_i] * (double) (_i & 15);   /* cheap fingerprint of the input */
@@ -937,7 +937,7 @@ static int iq_begin_impl(int64_t id, const void *rows, int ty, int n_rows_total,
     }
     const double tp0 = vk_now();
     VkPipeline pipe = pipe_for(slot);
-    if (pipe == VK_NULL_HANDLE) return 0;
+    if (pipe == VK_NULL_HANDLE) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY line %d\n", __LINE__); return 0; }
     g_iq_pipe += vk_now() - tp0;
 
     const double tc0 = vk_now();
@@ -945,10 +945,10 @@ static int iq_begin_impl(int64_t id, const void *rows, int ty, int n_rows_total,
     g_iq_cache += vk_now() - tc0;
     if (!e) {
         e = cache_upload_iq(id, rows, ty, n_rows_total, n_in);
-        if (!e) return 0;
+        if (!e) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY2 line %d\n", __LINE__); return 0; }
     } else {
         L.hits++;
-        if (e->ty != ty || e->n_in != n_in || e->n_rows != n_rows_total) return 0;
+        if (e->ty != ty || e->n_in != n_in || e->n_rows != n_rows_total) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY2 line %d\n", __LINE__); return 0; }
     }
     g_iq_head += vk_now() - g_iq_entry;   /* device ready + residency lookup + upload check */
     const double tqa = vk_now();
@@ -1014,7 +1014,7 @@ static int iq_begin_impl(int64_t id, const void *rows, int ty, int n_rows_total,
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &L.cb;
     double t0 = vk_now();
-    ++g_vk_subs; if (vkQueueSubmit(L.q, 1, &si, L.fence) != VK_SUCCESS) return 0;
+    ++g_vk_subs; if (vkQueueSubmit(L.q, 1, &si, L.fence) != VK_SUCCESS) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY2 line %d\n", __LINE__); return 0; }
     L.iq_dispatch_s += vk_now() - t0;
     L.iq_dispatches++;
     L.iq_pending = n_entries * n_out;   /* what collect() must copy, and that a wait is owed */
@@ -1031,19 +1031,19 @@ int wubu_vk_iq_group_begin(int64_t id, const void *rows, int ty, int n_rows_tota
 int wubu_vk_iq_group_union(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
                            const int *idx, const int *epos, int n_entries, int n_pos, int n_out,
                            const float *x, float *y) {
-    if (!iq_begin_impl(id, rows, ty, n_rows_total, n_in, idx, epos, n_entries, n_pos, n_out, x)) return 0;
+    if (!iq_begin_impl(id, rows, ty, n_rows_total, n_in, idx, epos, n_entries, n_pos, n_out, x)) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY2 line %d\n", __LINE__); return 0; }
     return wubu_vk_iq_group_collect(y);
 }
 
 /* Waits for the submission begin() made and hands the caller the results. Splitting the two is the point: a layer visit
  * can put half its experts on the card and half on the CPU threads in the same wall time instead of taking turns. */
 int wubu_vk_iq_group_collect(float *y) {
-    if (!L.iq_pending) return 0;
+    if (!L.iq_pending) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY2 line %d\n", __LINE__); return 0; }
     const double t0 = vk_now();
     {   const double _w0 = vk_now();
         const VkResult _wr = vk_counted_wait(L.dev, 1, &L.fence, VK_TRUE, UINT64_MAX);
         g_iq_wait += vk_now() - _w0;
-        if (_wr != VK_SUCCESS) return 0; }
+        if (_wr != VK_SUCCESS) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY2 line %d\n", __LINE__); return 0; } }
     vkResetFences(L.dev, 1, &L.fence);
     L.iq_dispatch_s += vk_now() - t0;
     const double tcp = vk_now();
@@ -1090,7 +1090,7 @@ int wubu_vk_iq_group_np(int64_t id, const void *rows, int ty, int n_rows_total, 
     if (!wubu_vk_ready() || (!getenv("IN2_VK_EXPS") && !getenv("IN2_GU_NP"))) return 0;
     /* The kernel walks positions in chunks of four INSIDE the launch, so any n_pos is one submission. Four was the only
      * value when the shader was a single unrolled vec4; the chunk loop is what makes a whole expert group fit in one. */
-    if (n_pos < 1 || n_pos > 32) return 0;
+    if (n_pos < 1 || n_pos > VK_LANE_MAX_POS) return 0;   /* was a literal 32: a 64-token batch of 8 experts needs 512 */
     if ((size_t) n_pos * (size_t) (n_in / 4) > 65536u) return 0;
     const int slot = iq_slot(ty);
     if (slot < 0 || n_exps <= 0 || n_exps > VK_LANE_MAX_EXPS) return 0;

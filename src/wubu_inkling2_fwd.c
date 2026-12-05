@@ -6990,8 +6990,12 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
                 if (gt != TK) { mv_ok = 0; break; }            /* uneven routing: leave it to the per-token lanes */
                 const int *it = up_idx + (size_t) tt * 256;
                 float *gyt = mv_gy + (size_t) tt * TK * 2 * DFF;
-                if (in2_moe_gpu_group_u(ctx, &L->gate_up, it, gt, x + (size_t) tt * d, gyt, d, 2 * DFF,
-                                        mv_tygu, NULL, gt, 1) <= 0) { mv_ok = 0; break; }
+                {
+                    const int rg_ = in2_moe_gpu_group_u(ctx, &L->gate_up, it, gt, x + (size_t) tt * d, gyt, d, 2 * DFF,
+                                                        mv_tygu, NULL, gt, 1);
+                    if (getenv("IN2_MOE_BATCH_DBG")) fprintf(stderr, "MVG tt=%d ty=%d gt=%d rc=%d\n", tt, mv_tygu, gt, rg_);
+                    if (rg_ <= 0) { mv_ok = 0; break; }
+                }
                 /* The lane writes into its own mapping and owes the copy: without collect() `gyt` holds nothing and the
                  * submission stays in flight, which also makes the union launch below decline. */
                 if (wubu_vk_iq_group_collect) wubu_vk_iq_group_collect(gyt);
