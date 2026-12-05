@@ -18716,3 +18716,22 @@ fast path for ty 42**, which is 19 of the 24 layers.
 
 That is the next wiring step, and it is a CALLER: the default path's down at `:1012` goes straight to `in2_matvec_quant`, while
 `wubu_vk_q20_group_m` -- the entry that just measured 232 GFLOPS -- is only reachable from the union-gated code.
+### WIRED AND REVERTED IN THE SAME BREATH: the card's Q2_0 down per expert is 12 % SLOWER in situ, and moves the logit 0.39
+
+The gate said 232 GFLOPS against the CPU's 11.8, so wiring it looked like the win. It is not, and the reason is worth the entry:
+
+    n=32, cpu down    logit 24.2218   6.587 s
+    n=32, card down   logit 23.8256   7.360 s      (IN2_DN_VK2, one call per expert)
+
+Two findings, both negative:
+
+1. **Slower.** Per-expert card calls pay the lane's ~150 us fence 6,144 times per pass. The CPU's 848 us per expert sounds 6x worse,
+   but it is spread over 24 OpenMP workers -- 35 us of wall each -- while the lane serialises every call behind one global lock. The
+   card can only win here if it stops serialising, which is per-thread lane state, not a caller change.
+2. **Not the same answer.** 24.2218 -> 23.8256 is 0.39 on the logit, where the gate's own 1.56e-02 on a 5.15e+04 scale predicted
+   3e-07 relative. Something differs between the gate's call and this one (8 experts vs 1, and a different `dn_rows` source), and a
+   wired path that changes tokens is not acceptable regardless of speed.
+
+Reverted to the CPU path (logit 24.2218 restored, 6.737 s); the helper is gone rather than parked behind an env, because a path that
+both loses and changes the answer is not a switch worth keeping. The lesson is the one this project keeps re-teaching in new clothes:
+a kernel's warm microbenchmark does not predict its behaviour under this lane's single-lock, single-fence call model.
