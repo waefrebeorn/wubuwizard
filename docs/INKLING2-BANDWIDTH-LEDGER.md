@@ -19201,3 +19201,25 @@ enables is what the next round of work needs.
 
 Timing after the change (warm cache, same logit): 3.96 s vs 4.30 s median. Cold first run is 5.25 s, which is the known
 5.8 s shader JIT and not a property of this change.
+### Measured: the group lane is single-threaded, and 1.9 s of an 8-token run is PCIe weight staging
+
+Instruments added to `wubu_vk_lane.c`, each answering a question that had been answered by assumption:
+
+  ready_calls=496 ready_inits=1 state=1     -- `wubu_vk_ready()` initialises ONCE; its 3.9 ms/call is that one init
+                                                amortised over 384 calls, not a per-call cost. The stage is free.
+  threads_that_called=1                     -- ONE thread ever enters the lane. The earlier root cause ("24 threads queue
+                                                on one lane mutex, 2.94 ms per call") is WRONG and is withdrawn here.
+  uploads=24 calls=384                      -- the residency cache is not thrashing: one upload per layer, as designed.
+  checks=0.1 us/call                        -- the validation block (slot bounds, IQ_ELEMS, getenv) is free.
+  UPLOAD ty=19 rows=294912 n_in=2304 132.7 MB in 79.5 ms = 1670 MB/s
+
+The last line is the finding: **the gate_up expert tensor for ONE layer is 132.7 MB, and it crosses PCIe at 1.67 GB/s.**
+Twenty-four of those are 3.2 GB, ~1.9 s of a 5.0 s eight-token run. The router picks 8 of 256 experts per layer -- 3 % of the
+tensor -- and the lane uploads all 256 because residency is keyed by TENSOR, not by the slabs a visit names.
+
+For a long run this is a startup cost and irrelevant. For short prompts it is most of the wall time, and it is the difference
+between "prefill 8 tokens in 5 s" and "prefill 8 tokens in 0.3 s". The fix is to key residency by (tensor, expert slab) and
+upload only `idx[]`, which is already passed in and already used by the shader through `expo[]`.
+
+Method note for future rounds: `g_iq_total` was once compared against the wall of a DIFFERENT run and read as proof of
+concurrency. Two numbers from two processes are not a comparison.

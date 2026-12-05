@@ -303,8 +303,14 @@ static void write_set(VkDescriptorSet ds, VkBuffer w, VkBuffer ws) {
 #endif
 
 long g_vk_inits;
+static long g_ready_calls, g_ready_inits;   /* how many ready() calls actually entered initialisation */
+static unsigned long long g_lane_threads;   /* one bit per omp thread that entered the lane */
+static _Thread_local double g_iq_checks;    /* the validation block: slot lookup, bounds, IQ_ELEMS, getenv */
+static _Thread_local double g_up_s; static size_t g_up_b; static long g_up_n;   /* weight residency uploads */
 int wubu_vk_ready(void) {
+    __atomic_fetch_add(&g_ready_calls, 1, __ATOMIC_RELAXED);
     if (L.state) return L.state == 1;
+    __atomic_fetch_add(&g_ready_inits, 1, __ATOMIC_RELAXED);
     L.state = -1;
     __atomic_fetch_add(&g_vk_inits, 1, __ATOMIC_RELAXED);
 
@@ -967,6 +973,7 @@ int wubu_vk_iq_group_collect(float *y);
 /* One launch for a whole layer-visit: n_exps experts of n_out rows each, sharing one activation. Eight launches would
  * pay eight submissions (46 us each, measured) against about 290 us of work. */
 static _Thread_local double g_iq_pipe, g_iq_cache, g_iq_ready, g_iq_getenv;
+
 static _Thread_local double g_iq_entry;   /* wall clock at the wrapper's entry, so the inner function can charge the front of the call */
 static _Thread_local long g_iq_calls; static _Thread_local double g_iq_total, g_iq_upload_t, g_iq_quant, g_iq_rec, g_iq_copy, g_iq_head, g_iq_prep;
 /* The fence wait was never timed, so "dispatch" carried both the submission and the device's execution, and there was no
@@ -1039,6 +1046,14 @@ int wubu_vk_iq_group(int64_t id, const void *rows, int ty, int n_rows_total, int
         fprintf(stderr, "VKEXPS   inits=%ld hits=%ld\n", g_vk_inits, L.hits);
         fprintf(stderr, "VKEXPS   ready=%.1f getenv=%.1f\n",
                 g_iq_ready / (double) g_iq_calls * 1e6, g_iq_getenv / (double) g_iq_calls * 1e6);
+        fprintf(stderr, "VKEXPS   ready_calls=%ld ready_inits=%ld state=%d  <-- if inits > 1, ready() is re-initialising per call\n",
+                g_ready_calls, g_ready_inits, L.state);
+        fprintf(stderr, "VKEXPS   threads_that_called=%d\n", __builtin_popcountll((unsigned long long) g_lane_threads));
+        fprintf(stderr, "VKEXPS   uploads=%ld calls=%ld  <-- uploads ~ calls means the residency cache is thrashing, and each\n"
+                        "                 miss re-sends the whole tensor: that is where a 10 ms prologue comes from\n",
+                L.iq_uploads, g_iq_calls);
+        fprintf(stderr, "VKEXPS   checks=%.1f us/call  <-- slot bounds + IQ_ELEMS(gguf_block_elems) + getenv\n",
+                g_iq_checks / (double) g_iq_calls * 1e6);
     return rc;
 }
 
@@ -1050,6 +1065,9 @@ static int iq_begin_impl(int64_t id, const void *rows, int ty, int n_rows_total,
     /* ASAN caught this as a global-buffer-overflow: g_iq_slot was [5] while slots 5 and 6 (q2_0, nvfp4) exist, so every
      * nvfp4 down call wrote 8 bytes past the array -- in the DECODE path too, not just the probe. */
     { const int _sl = iq_slot(ty); if (_sl >= 0 && _sl < IQ_SLOTS) ++g_iq_slot[_sl]; }
+    /* Which threads reach this entry. The accumulated totals exceed the process wall time, which is only possible if more
+     * than one thread is inside this function at once -- one bitmask says whether that is true. */
+    if (omp_get_thread_num() < 64) __atomic_fetch_or(&g_lane_threads, 1ull << omp_get_thread_num(), __ATOMIC_RELAXED);
     /* Set here, not in the wrapper: iq_begin_impl is also entered from the position-batched path, where the wrapper's entry
      * stamp is stale, and `head` was then measuring the span BETWEEN calls (7.5 ms of "prologue" that no stage accounted for). */
     g_iq_entry = vk_now();
@@ -1065,6 +1083,7 @@ static int iq_begin_impl(int64_t id, const void *rows, int ty, int n_rows_total,
      * It sat behind an opt-in for want of a measurement nobody took. IN2_NO_VK_EXPS restores the old path. */
     if (getenv("IN2_NO_VK_EXPS")) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY line %d\n", __LINE__); return 0; }
     g_iq_getenv += vk_now() - tg0;
+    const double tchk0 = vk_now();
     const int slot = iq_slot(ty);
     if (slot < 0 || n_entries <= 0 || n_entries > VK_LANE_MAX_ENTRIES) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY line %d\n", __LINE__); return 0; }
     if (n_pos <= 0 || n_pos > VK_LANE_MAX_POS) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY line %d\n", __LINE__); return 0; }
@@ -1082,6 +1101,7 @@ static int iq_begin_impl(int64_t id, const void *rows, int ty, int n_rows_total,
         fprintf(stderr, "IQCALL id=%lld ty=%d rows=%d n_in=%d exps=%d n_out=%d xh=%.9f x0=%.6f\n",
                 (long long) id, ty, n_rows_total, n_in, n_entries, n_out, _h, (double) x[0]);
     }
+    g_iq_checks += vk_now() - tchk0;
     const double tp0 = vk_now();
     VkPipeline pipe = pipe_for(slot);
     if (pipe == VK_NULL_HANDLE) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY line %d\n", __LINE__); return 0; }
@@ -1091,7 +1111,13 @@ static int iq_begin_impl(int64_t id, const void *rows, int ty, int n_rows_total,
     entry *e = cache_get(id);
     g_iq_cache += vk_now() - tc0;
     if (!e) {
+        const double _up0 = vk_now();
         e = cache_upload_iq(id, rows, ty, n_rows_total, n_in);
+        {   const double _du = vk_now() - _up0;
+            const size_t _b = (size_t) gguf_raw_size(ty, n_in) * (size_t) n_rows_total;
+            g_up_s += _du; g_up_b += _b; ++g_up_n;
+            if (getenv("IN2_VK_STATS")) fprintf(stderr, "UPLOAD ty=%d rows=%d n_in=%d %.1f MB in %.1f ms = %.0f MB/s\n",
+                    ty, n_rows_total, n_in, (double) _b / 1e6, _du * 1e3, _du > 0 ? (double) _b / _du / 1e6 : 0.0); }
         if (!e) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY2 line %d upfail ty=%d rows=%d n_in=%d res=%.0f MB cache=%.0f MB budget=%.0f MB\n",
                         __LINE__, ty, n_rows_total, n_in, (double) L_res_bytes / 1e6, (double) L_res_bytes / 1e6,
                         (double) cache_budget() / 1e6); return 0; }
