@@ -380,7 +380,10 @@ int wubu_vk_ready(void) {
     if (!buf_make((VkDeviceSize) VK_LANE_MAX_IN * 2 * VK_MULTI_MAX * sizeof(float), VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1,
                   &L.act, &L.actm, (void **) &L.act_map)) return 0;
-    if (!buf_make((VkDeviceSize) (VK_LANE_MAX_IN / 16) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+    /* x VK_MULTI_MAX, like L.act directly below/above: a batched dispatch stages one scale per 32-group per POSITION, so
+     * n_pos * (n_in/32) floats. Sized for one position it held 1024 floats while the union path asked for 4608 at n_pos=64
+     * -- a 4.5x overrun, and the crash that had twice been dismissed as driver flakiness. */
+    if (!buf_make((VkDeviceSize) (VK_LANE_MAX_IN / 16) * 4 * VK_MULTI_MAX, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1,
                   &L.acts, &L.actsm, (void **) &L.acts_map)) return 0;
     /* The affine offset term gets its OWN buffer. It shared L.acts_map with the IQ group path, which stages per-32
@@ -400,9 +403,11 @@ int wubu_vk_ready(void) {
                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1,
                       &L.out, &L.outm, (void **) &L.out_map)) return 0;
     }
-    if (!buf_make((VkDeviceSize) VK_LANE_MAX_IN * 2, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+    /* The device twin of L.act carries the same VK_MULTI_MAX factor: the visit copies n_pos*n_in bytes into it, so a
+     * buffer sized for one position truncated 63 of 64 tokens silently on the card side. */
+    if (!buf_make((VkDeviceSize) VK_LANE_MAX_IN * 2 * VK_MULTI_MAX, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &L.dact, &L.dactm, NULL)) return 0;
-    if (!buf_make((VkDeviceSize) (VK_LANE_MAX_IN / 16) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+    if (!buf_make((VkDeviceSize) (VK_LANE_MAX_IN / 16) * 4 * VK_MULTI_MAX, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &L.dacts, &L.dactsm, NULL)) return 0;
 
     VkCommandPoolCreateInfo pci = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
@@ -1164,6 +1169,9 @@ int wubu_vk_iq_group_np(int64_t id, const void *rows, int ty, int n_rows_total, 
     if (n_in <= 0 || n_in > VK_LANE_MAX_IN / 4 || (n_in % 256)) return 0;
     if (n_out <= 0 || n_rows_total <= 0 || n_rows_total > VK_LANE_MAX_ROWS) return 0;
     if ((size_t) n_exps * (size_t) n_out > (size_t) VK_LANE_MAX_ROWS) return 0;
+    /* The staging buffers hold VK_MULTI_MAX positions. Declining is the honest answer beyond that: a clamp would drop
+     * tokens silently and produce a plausible wrong answer, which is worse than the CPU path. */
+    if (n_pos <= 0 || n_pos > VK_MULTI_MAX) return 0;
     /* HARNESS TEST: dispatch the shipped 1-row pipeline through this code path (same buffers, same push constants).
      * If that matches the reference, the harness is sound and the difference is the shader; if it does not, the
      * harness is the bug and no amount of shader reading will find it. */

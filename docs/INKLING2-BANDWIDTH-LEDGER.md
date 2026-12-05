@@ -16946,3 +16946,41 @@ is a multiple of 8, so only the down projection (1152) ever tripped it -- which 
 also handing `iq_begin_impl` an `n_pos` larger than the rows the pointer actually addresses -- `in2_moe_gpu_group_u` is called with
 `x + tt*d`, a single row, and the quantiser then walks `n_pos` rows from it. That is the next edit, and it is the reason the
 batched prefill path cannot simply be switched on: it is built on the union path's staging.
+### The 15-token cliff was a 1024-float buffer
+
+The lane's staging buffers were allocated per-position while the batched union path writes per (position, 32-group):
+
+    L.acts   (host scales)  (MAX_IN/16)*4            = 1024 floats, no VK_MULTI_MAX factor
+    L.dact   (device acts)  MAX_IN*2                 = 32 KB,       no VK_MULTI_MAX factor
+    L.dacts  (device scales)(MAX_IN/16)*4            = 4 KB,        no VK_MULTI_MAX factor
+    L.act    (host acts)    MAX_IN*2*VK_MULTI_MAX    = has the factor
+
+`quant_act_at` needs `n_pos * (n_in/32)` scale floats and `n_pos * n_in` activation bytes. With d = 2304, ngroups = 72:
+
+    n=14 -> 14*72 = 1008 floats   fits in 1024
+    n=15 -> 15*72 = 1080 floats   OVERRUN by 56      <-- the cliff
+    n=16 -> 1152, n=17 -> 1224    progressively worse
+
+**The prefill cliff was this.** Every symptom chased in this arc falls out of it in order: the discontinuity at
+n=15 that was not a slope, the 12-13x slowdown, the logits that drifted with prompt length, the union path's
+non-determinism (the overrun walks into the next token's scale region, so which position wins depends on order), and the
+"driver flakiness" segfaults. The perf counters, thread sweeps, affinity tests and MoE counter audits were all measuring a
+buffer overflow downstream.
+
+**Fix:** give the three undersized buffers the same `VK_MULTI_MAX` factor their siblings already had, and decline beyond it
+(`n_pos > VK_MULTI_MAX -> return 0`, CPU fallback) rather than clamping -- a clamp here produces a plausible wrong answer.
+
+**Verified:**
+
+    union n=64   4/4 survived, 0 crashes      (before: 0/2 survived)
+    union n=4    UNION il=22 entries=32 n_pos=4 ok=1, logit 23.4865, id 68014
+    union n=4 x3 23.4865, 23.4865, 23.4865    <- deterministic now
+    default n=17 logit 24.1963, id 68014      <- unmoved
+
+**The union path is not inherently non-deterministic.** That was my earlier conclusion and it was wrong: with the overrun
+removed it reproduces exactly. Its demotion to opt-in was justified by two findings, one of which (non-determinism) is now
+retired as a symptom of this defect; the other (slower at 14/17/24) was measured with the same corruption present and has
+to be re-measured before it means anything.
+
+`VK_MULTI_MAX` stays at 8. Its own comment says the chunking belongs at the call sites, so the batched prefill is a loop of
+<=8-position union launches at fwd.c:7588, not a bigger constant.
