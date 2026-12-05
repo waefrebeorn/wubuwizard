@@ -17734,3 +17734,7 @@ the tile divides exactly, so this should not happen -- but the group count is `n
 host computes its own `per`; if they disagree by one, the last workgroup has rows past `n_out` and the divergence is real. **Checking that
 the host's `per` and the shader's `per` are the same number is the next measurement** -- it is one print, and it is the only remaining
 difference between the two computations.
+Cleanup: remove the stale BISECT-C comment left behind when the probe was deleted
+
+The probe's computation was removed but its comment block survived, leaving a comment that described code no longer present -- the same
+"a comment can lie about the code" failure already on the earned list. Removed; shader rebuilt to the real accumulation path (22180 B).

@@ -30,7 +30,6 @@ layout(set = 0, binding = 2) readonly buffer Apack  { int   a[];  };   /* q8_0 a
 layout(set = 0, binding = 3) readonly buffer Ascale { float as_[]; };  /* one scale per 32-group */
 layout(set = 0, binding = 4) writeonly buffer Yout  { float y[];  };
 
-
 /* 256 grid entries, two 32-bit words each (little-endian halves of the uint64 in the C table). */
 const uint grid[512] = {
     0x08080808u, 0x08080808u, 0x0808082Bu, 0x08080808u, 0x08081919u, 0x08080808u, 0x08082B08u, 0x08080808u,
@@ -168,7 +167,6 @@ float one_block_g(uint wb, uint b, uint gb) {
  * position, so they keep the two-argument call and pay nothing for the union support. */
 float one_block(uint wb, uint b) { return one_block_g(wb, b, 0u); }
 
-
 /* ---- N-stationary core ----
  * The plain path runs one dispatch per (position, expert) entry, so a 256-block's payload, grid and sign lookups are all
  * repeated for every token that uses that expert. Reuse factor 1, measured. Here the workgroup keeps its (expert, row), decodes
@@ -242,8 +240,6 @@ void main() {
     float acc[NS_N];
     for (uint i = 0u; i < uint(NS_N); ++i) acc[i] = 0.0;
     for (uint b = b0; b < b1; ++b) one_block_n(sbase + b, b, gb, astride, acc);
-    /* BISECT-C: report the two halves of the product separately -- an activation word, and one full 8-wide dot. If the logits stay
-     * finite with both, the NaN is in the accumulation/transpose; if one of them is NaN, that input is the source. */
 
     /* Transpose through shared memory so each lane's partial for a position meets its SPLIT-1 siblings. The position is the
      * outer axis: y is position-major with stride n_exps*n_out, matching what the host already allocates for a union launch. */
