@@ -19412,3 +19412,30 @@ The next piece of work is therefore not a shader and not a knob: it is to make t
 positions for the layer, group them by expert, dispatch once per expert-group with n_pos = the group size, and write each
 position's partial back -- then fix whatever in the union path makes the same idea lose 60 %. That is what closes the gap to pp512,
 and it is the only thing in this ledger that can.
+### The GROUP BENCH answers the prefill question and the answer is not memory: 12 experts, 341x fewer slab reads, 1.27x faster
+
+The tree already shipped the experiment for its own premise (IN2_GROUP_BENCH), on real weights and the real routing of this
+prompt, comparing (A) every (token, expert) pair per-token against (B) one slab read per touched expert with the whole token
+group applied at once:
+
+    n=128  pairs=1024  touched=12  slab_reads 1024 -> 12  per_token 0.138 s  grouped 0.089 s  1.54x  39.5 -> 60.8 GMAC/s
+    n=512  pairs=4096  touched=12  slab_reads 4096 -> 12  per_token 0.551 s  grouped 0.433 s  1.27x  39.5 -> 50.2 GMAC/s
+
+Twelve experts of 256 carry all 4096 selections, so the slab goes from 4096 reads to 12 -- a 341x reduction in weight traffic --
+and the wall improves by 1.27x. That is the measurement that rules out bandwidth: the CPU side is COMPUTE-bound at 39.5 GMAC/s,
+and grouping cannot fix a compute limit by reading less.
+
+The arithmetic that follows, and it is the whole story of the 39x:
+- gate_up per token: 24 layers x 8 experts x 2 x 1152 x 2304 = 1.02 G MAC; down: 24 x 8 x 2304 x 1152 = 0.51 G MAC.
+- At the measured 39.5 GMAC/s the MACs alone are ~38 ms of the 78.6 ms/token. The rest is attention, submissions and uploads.
+- llama.cpp's pp512 at 2.02 ms/token is 507 GMAC/s -- 12.8x this CPU's rate, achieved by doing the same grouped work on the card,
+  where a 5050's fp16 pipe has ~15 TMAC/s and 507 GMAC/s is 3 % of it.
+
+So the gap is not an algorithm this engine lacks. It is that the grouped MoE runs on the CPU at 40 GMAC/s while the card it is
+sitting next to idles at 12-23 %. Expert-major grouping ON THE LANE is the path: 12 group dispatches per layer instead of 4096
+per-token calls, each reading its expert once for all ~341 positions that routed to it. The q20 gate already measured the kernel
+shape doing this at 5.26x for n_pos=8 with 3.9e-07 relative error.
+
+CPU grouping is still worth wiring as a cheap independent win (1.27-1.54x on the gate_up, no correctness risk, measured on the
+real routing) -- but it is a 9 % move, not a 39x one, and recording it as the fix would be the kind of lie this ledger exists to
+prevent.
