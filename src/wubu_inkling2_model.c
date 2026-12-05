@@ -271,10 +271,18 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
         }                                                                               \
         const float *_bs = blocks;                                                      \
         const int _bn = use_pass_bank ? pass_bank_n : n_blocks;                          \
+        /* in2_layer_full_seq carries no phase ticks, so every full-attention layer's whole cost was dumped into the
+         * timer's "0-entry" bucket -- which then read as 99 % of a 10x cliff and pointed at nothing. Time the call site
+         * instead: it cannot be invisible here. */                                     \
+        { const double _t0 = omp_get_wtime();                                           \
         if ((IL) % cfg->attn_res_block == cfg->attn_res_block - 1)                     \
             rc = in2_layer_full_seq(ctx, m, cfg, (IL), h, n_tok, pos0, _bs, _bn, (MSG), in2_pos_cur); \
         else                                                                            \
             rc = in2_layer_sliding(ctx, m, cfg, (IL), h, n_tok, pos0, _bs, _bn, (MSG), in2_pos_cur); \
+        const double _dt = omp_get_wtime() - _t0;                                       \
+        if (getenv("IN2_LAYER_T"))                                                      \
+            fprintf(stderr, "LAYERT il=%d kind=%d t=%.4f\n", (IL),                     \
+                    ((IL) % cfg->attn_res_block == cfg->attn_res_block - 1), _dt); }    \
         { const char *_dp = getenv("IN2_DUMP_L");                                       \
           if (_dp && atoi(_dp) == (IL)) {                                               \
               char _p[512]; snprintf(_p, sizeof _p,                                     \

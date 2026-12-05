@@ -16642,3 +16642,25 @@ That interval is a single unsegmented stretch: `in2_region_tick(1)` is at fwd.c:
 entry, so g_reg[0] absorbs everything from the previous layer's tail reset to step 1. Naming the phase inside it needs two or
 three ticks placed in that stretch (ids 10-12, with names extended), which is the next mechanical step -- and the first thing in
 this whole arc that is a matter of placing a marker rather than forming a hypothesis.
+### The cliff is global: every layer kind slows ~8-10x at the same boundary, with no I/O and no faults
+
+`in2_layer_full_seq` (layers 5/11/17/23 and every attn_res_block-th) carries no phase ticks, so its entire cost landed in the
+timer's "0-entry" bucket -- which is why that bucket read as 99 % of the cliff and pointed at nothing. Timing the call site
+(`IN2_LAYER_T`) instead:
+
+    n = 14    full-attn  8 layers   0.97 s     sliding  40 layers   5.59 s     wall  5.66 s
+    n = 16    full-attn  8 layers   9.36 s     sliding  40 layers  42.88 s     wall 52.28 s
+
+    faults 0   disk 0.0 MB   (both sizes)
+
+So it is not one implementation, not one layer type, not the card, and not page pressure or disk. A 14 % increase in tokens
+makes BOTH paths 8-10x slower per layer, in proportion. That is the signature of a global resource: thread-pool collapse,
+CPU frequency collapse, or a shared per-token fallback that both paths call into.
+
+This also retires the "0-entry" reading from the previous entry: 99 % there was never a phase, it was the un-instrumented
+majority of the model's work being attributed to whichever bucket came next. A timer with a coverage hole does not lie less
+because it prints percentages.
+
+Next measurement, in order: (1) sample SM/CPU frequency and thread count during a 16-token run -- if the machine is throttling,
+the wall time is the machine, not the engine; (2) if it is not throttling, count per-token GEMM calls at 14 vs 16 tokens,
+because a shared fallback would show as a step change in CALLS, not in per-call cost.
