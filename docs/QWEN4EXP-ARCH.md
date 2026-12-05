@@ -1374,3 +1374,21 @@ attention state therefore cannot be the primary cause. What remains, in the bloc
 
 Next discriminator: print `blk.40`'s router top-8 expert ids and gate values (and whether the shexp branch contributes)
 for the position-1 input. Garbage routers or a missing shexp add are visible immediately; both are one instrumented run.
+
+### blk.40 wiring audited by reading the owner module (not by a run)
+
+`src/wubu_qwen4_layer.c:170-184` is `if (L->is_attn) { attention + combine } else { GDN + combine }` -- one combine per
+path, so the attention block does NOT also apply the recurrent combine. The FFN at `:233-246` (hc_mix -> wubu_q4_ffn ->
+hc_combine) runs for **both** paths, and `wubu_q4_ffn.c` carries the shared-expert branch (11 `shexp` references). So the
+two things I ranked as most likely -- a missing shexp add and a double residual -- are **both eliminated**. `D_MODEL` is
+`WUBU_DIMS.d_model` (runtime, not a hardcoded 2048), and the layer header records the earlier shexp defect (an implicit
+declaration made `wubu_moe_shexp_gate`'s float return be read as int, giving a sigmoid of 1.8e9) as already fixed.
+
+What survives, in order:
+1. **`wubu_q4_attn_forward` on a single-token cache.** The block runs at `pos 0` with `cap = 1`, which is structurally right
+   for position 1 but exercises only the self-attention path; the indexer (`indexer.{q,k}_proj`, `q_norm`, `k_norm`) is bound
+   in `q4_layer_run` but nothing verifies it selects keys correctly, and at one token a wrong selection is invisible.
+2. **The nextn head's weights or scale.** `|mixed| = 140.48` (RMS 3.1) is a plausible magnitude, but the head is applied to
+   whatever the block emits; the fast discriminator is to apply `nextn.hc_head_*` to the *trunk's* own final streams with the
+   block skipped -- an out-of-distribution input should still give a PEAKED distribution (max logit ~10+). If it comes back
+   flat at ~6.2 like the draft does, the fault is in the head's weights/dequant, not in the block.
