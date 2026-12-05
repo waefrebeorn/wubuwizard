@@ -17012,3 +17012,33 @@ stays opt-in, and it is not the route to the prefill gap.
 Next: the weight-stationary kernel. Block over positions with the expert slab resident: each workgroup loads a weight tile
 once and multiplies it against all tokens in the batch, which is the shape ggml's mat-mat uses for prefill. That is a new
 shader, and the arithmetic contract is already settled -- q8_K activation per 256, gate in the first half of `gate_up`.
+### The weight-stationary GEMM already exists and has no callers
+
+`src/wubu_vk_gemm_i8.c` (318 lines) exposes:
+
+    wubu_vk_gemm_i8 (const int8_t *wq, const int8_t *xq, int n_rows, int n_in, int nn, int32_t *out)
+    wubu_vk_gemm_f16(const uint16_t *w, const uint16_t *xt, int n_rows, int n_in, int nn, float *out)
+
+`nn` is the token count -- this is the batched, weight-stationary shape. It has a bench and a test (`tools/gemm_i8_bench.c`,
+`tools/gemm_i8_test.c`), and `grep wubu_vk_gemm src/wubu_inkling2_fwd.c` returns nothing: the engine never calls it. Fifth
+"compiled is not wired" of this arc, after the grouped rows kernel, the MoE counters in `in2_moe_batch`, the batched prefill
+behind `up_hoisted`, and the atexit timer.
+
+Measured, same box, `./gemm_i8_bench`:
+
+    12288 x 2048 x 1650 : med 396.20 ms, best 386.96 ms   = 104.8 G int8 MAC/s
+    per prefill token   : 0.240 ms for this projection
+    verify              : 256/256 exact int32 MATCH
+
+For scale: the engine's counted prefill does ~12.8 G MAC/s (4.54e9 MACs over 22.6 s at n=256) -- and that counter excludes
+gate_up entirely, so it is a floor, not a fair comparison. Say it plainly: the unwired module is roughly an order of magnitude
+ahead of what our prefill reaches, on the same machine, with exact integer verification. That is the 39x's neighbourhood.
+
+**Two routes to wire it, and the research picks one.** ggml's Vulkan prefill dequantises to F16 and runs a tensor-core matmul,
+which is why `wubu_vk_gemm_f16` exists here too; the int8 route needs the IQ weights repacked to int8 per call or cached (the
+I2K_Q8 repack already verified 256/256). The f16 route is the reference's own choice and the module is already written for
+both, so it is the one to wire first: cache the IQ->f16 dequant per expert slab (freed under the existing budget), then one
+`wubu_vk_gemm_f16` per (slab, token-batch) instead of n_tok matvec launches.
+
+Next: wire `wubu_vk_gemm_f16` into the MoE prefill for n_tok > 1, gate on `worst_rel < 1e-6` against the same-quantiser host
+oracle, and measure end-to-end at n=64/256 against today's 7.8 s / 22.6 s.
