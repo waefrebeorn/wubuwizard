@@ -17071,3 +17071,30 @@ where like-for-like quantisation makes it achievable.
 Next: the call site. Dequant the expert slab to f16 once per (layer-visit, expert) into a cached buffer, stage the activation
 k-major as `xt[k][t]`, one `wubu_vk_gemm_f16` per slab covering all `n_tok` tokens, then un-transpose into the existing `gk`
 layout the activation and down projection already consume. Gate: id 68014 at n=4/16/64 and logit drift recorded, not assumed.
+### The f16 GEMM's contract, read rather than assumed -- and it has a 64-token floor
+
+    wubu_vk_gemm_f16(const uint16_t *w, const uint16_t *xt, int n_rows, int n_in, int nn, float *out)
+      declines when: !ready || n_rows < 64 || nn < 64 || (n_in % 32) != 0
+      w   : n_rows * n_in f16, row-major                       (w[row][k])
+      xt  : nn * n_in f16, k-major                             (xt[k][t]  -- transposed activation)
+      out : nn * n_rows floats                                 (out[t][row])
+      upload: cached on (pointer, rows, in) -- repeat calls with the same slab skip the copy
+      dispatch: (n_rows/256, nn/256) at f16_tile 256x256, f32 accumulate
+
+**`nn < 64` declines.** So this path exists only for prefill at 64+ tokens, which is exactly llama.cpp's split and exactly
+where our gap is: at n=256 prefill runs 22.6 s and the per-token matvec is what we have been measuring all along. Decode keeps
+the matvec, and it should -- the batched shape has nothing to amortise over one token.
+
+Absolute size of the problem, from these constants rather than an impression: one expert slab of `gate_up` is
+`2*DFF*d = 2304*2304 = 5.31 M` weights = 10.6 MB as f16. A layer-visit touches 8 experts = 85 MB, and a 24-layer pass stages
+~2 GB. That is the same wall ik_llama documents for streaming MoE experts ("~28 GB at ~12 GB/s per 512-token ubatch"), and it
+is why the win is amortisation: 85 MB of upload buys 64 tokens of that slab's arithmetic instead of one.
+
+**Seventh unwired module, same family:** `src/wubu_inkling2_w16.c` describes itself as the dequant cache owner that "f16 staging
+asks for the f32 copy once", it IS in the build, and its header exports exactly one symbol (`in2_w16_stats`). Nothing in fwd.c
+calls it. So there is no usable staging API to reach for -- the f16 staging has to be written at the call site, using
+`in2_f32_to_f16` (wubu_act_quant.c:22) for the conversion the engine already trusts.
+
+Next: the probe, before the wiring. Env-gated `IN2_GEMMF16` at the gate_up site for n_tok >= 64: dequant one real expert slab,
+stage the real activation k-major, run the GEMM, and compare against the per-token host result on the same slab. A parity number
+on real weights at the real shape, printed, before any token is allowed to depend on it.
