@@ -40,7 +40,11 @@
  * its 4th push word carries n_pos instead of the always-zero ybase. */
 static const int iq_words[7] = { 16, 16, 20, 12, 4, 4, 8 };   /* iq2_xxs, iq2_xs, iq2_s, iq1_s, q2_0, q2_0 multi-pos, nvfp4 */
 static const int iq_blk[7]   = { 66, 74, 82, 50, 18, 18, 36 };
-static const int iq_elems[7] = { 256, 256, 256, 256, 64, 64, 64 };
+/* ONE owner for the slot count. It was a literal 7 in three places and 5 in the counter's declaration, so the counter
+ * walked 8 bytes past its array on every nvfp4 (slot 6) call -- ASAN: global-buffer-overflow, wubu_vk_lane.c:919. */
+#define IQ_SLOTS 7
+long g_iq_slot[IQ_SLOTS];
+static const int iq_elems[IQ_SLOTS] = { 256, 256, 256, 256, 64, 64, 64 };
 static const char *const iq_spv[7] = {
     "shaders/iq2_group.spv", "shaders/iq2xs_group.spv", "shaders/iq2s_group.spv", "shaders/iq1s_group.spv",
     "shaders/q2_0_gemm.spv", "shaders/q2_0_gemm_m.spv", "shaders/nvfp4_group.spv"
@@ -104,7 +108,7 @@ typedef struct {
 } entry;
 
 long g_vk_subs, g_vk_waits;
-long g_iq_slot[5];
+long g_iq_slot[IQ_SLOTS];
 /* Wall time genuinely blocked on a fence, accumulated at every wait site. The point is the split the phase tree cannot
  * give: of an 81 ms token, how much is spent waiting for the GPU versus doing anything else. */
 static double g_vk_wait_us;
@@ -841,8 +845,12 @@ static void quant_act_at(const float *x, int nblk, int woff, int soff) {
         const float *xb = x + (size_t) b * 32;
         float d = 0.0f;
         if (b % 8 == 0) {
+            /* q8_K shares one scale per 256-element super-block, but n_in is not necessarily a multiple of 256 --
+             * DFF is 1152 = 4.5 super-blocks, so the tail used to read 128 floats past the activation row (ASAN:
+             * heap-buffer-overflow, quant_act_at). Read what exists, treat the rest as zero. */
+            const int avail = ((nblk - b) * 32 < 256) ? (nblk - b) * 32 : 256;
             float amax = 0.0f, max_val = 0.0f;
-            for (int j = 0; j < 256; ++j) {
+            for (int j = 0; j < avail; ++j) {
                 const float ax = fabsf(xb[j]);
                 if (ax > amax) { amax = ax; max_val = xb[j]; }
             }
@@ -852,7 +860,8 @@ static void quant_act_at(const float *x, int nblk, int woff, int soff) {
                     for (int w = 0; w < 8; ++w) {
                         int32_t word = 0;
                         for (int k = 0; k < 4; ++k) {
-                            const float xv = xb[g * 32 + w * 4 + k];
+                            const int ei = g * 32 + w * 4 + k;
+                            const float xv = (ei < avail) ? xb[ei] : 0.0f;
                             int v = (int) (iscale * xv + (xv >= 0 ? 0.5f : -0.5f));
                             if (v > 127) v = 127;
                             if (v < -128) v = -128;
@@ -916,7 +925,9 @@ int wubu_vk_iq_group(int64_t id, const void *rows, int ty, int n_rows_total, int
  * top 8 bits of expo, so the shader can index a different activation per entry without a seventh binding. */
 static int iq_begin_impl(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
                          const int *idx, const int *epos, int n_entries, int n_pos, int n_out, const float *x) {
-    { const int _sl = iq_slot(ty); if (_sl >= 0 && _sl < 7) ++g_iq_slot[_sl]; }
+    /* ASAN caught this as a global-buffer-overflow: g_iq_slot was [5] while slots 5 and 6 (q2_0, nvfp4) exist, so every
+     * nvfp4 down call wrote 8 bytes past the array -- in the DECODE path too, not just the probe. */
+    { const int _sl = iq_slot(ty); if (_sl >= 0 && _sl < IQ_SLOTS) ++g_iq_slot[_sl]; }
     float *y = NULL; (void) y;
     const double tr0 = vk_now();
     if (!wubu_vk_ready()) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY line %d\n", __LINE__); return 0; }

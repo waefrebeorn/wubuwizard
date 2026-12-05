@@ -16360,3 +16360,28 @@ getenv=inf`) -- cosmetic, but it is the kind of thing that makes a probe look li
 Honest position: the batch path is OFF, it segfaults under instrumentation, and the last three entries have each corrected the
 previous one. What is now solid: the down union launch submits and collects correctly at 64 entries / 8 positions, the engine's
 own path is unchanged, and the gate_up upload is the only failure the tags do not explain.
+### ASAN found two memory bugs the prints could never see
+
+Built the engine with `-fsanitize=address` (one unity gcc line, so an ASAN twin binary costs one compile). It named both faults
+in two runs:
+
+1. **global-buffer-overflow, `wubu_vk_lane.c:919`** -- `long g_iq_slot[5];` while the slot tables have SEVEN entries and the
+   counter's bound check is `_sl < 7`. Slots 5 (q2_0) and 6 (nvfp4) therefore wrote 8 bytes past the array on **every nvfp4
+   call**, in DECODE as well as prefill. Fixed by giving the slot count one owner (`IQ_SLOTS 7`) used by `iq_elems[]`,
+   `g_iq_slot[]` and the bound. Three literals 7 and one literal 5 had drifted apart.
+
+2. **heap-buffer-overflow, `quant_act_at`** -- the q8_K quantiser shares a scale per 256-element super-block and read a full
+   256 every time, but **DFF = 1152 = 4.5 super-blocks**, so the tail read 128 floats past the activation row. Fixed by
+   clamping the amax and quantise loops to `avail = min(256, remaining)` and treating the rest as zero.
+
+Both are real, both are in shared lane code, and neither was reachable by any amount of printf instrumentation -- which is the
+lesson: I had been adding prints to a path that was corrupting memory, and reading the corruption as a logic bug.
+
+Production path measured before and after both fixes, same tokens, flag OFF: **logit 24.1198 both times** (24.1198 / 4.852 s
+before, 24.1198 / 5.890 s after -- the wall difference is machine state, not the change).
+
+Batch path after the fixes, ASAN clean (0 errors, no crash):
+    BATCH (4 tok)  logit 23.6835   27.9 s
+    REF   (4 tok)  logit 23.5662    7.8 s
+Still wrong by 0.12 in the logit, and still slow. But the failure is now a *math* failure rather than a memory stomp, which is
+the first time that has been true.
