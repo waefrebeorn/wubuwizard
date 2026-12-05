@@ -15209,3 +15209,32 @@ Consequence for the plan: expert-only streaming is **already done**, so it is no
 what ForgeMegakernel is actually about -- **fewer, longer kernels with dependency counters instead of per-dispatch global sync**.
 One of the two numbers above (the 4620-dispatch count or the 23.9 us latency) must also be re-derived for this path before the
 0.11 s/pass figure is quoted again; they cannot both be right on a 78 ms/token engine.
+
+### Decode profile, measured (2026-12-05): 9.65 tok/s, MoE 47%, head 19%, and the Vulkan MoE chain HANGS
+
+Startup is not decode: `inkling_gen 1 220` reports 0.26 tok/s because 5.2 s of model load and pipeline setup sit in it. At
+prefix 8 the lane does **9.65 tok/s (104 ms/token)**; the earlier 3.830 s "first token" was startup, not a forward.
+
+    A/B on the same 8 tokens:  CPU only 7.47 tok/s   GPU lane 9.65 tok/s   -> only 1.21x
+
+"IF IT EVER TOUCHES CPU IT WILL BE AS SLOW AS CPU" is measured, not rhetoric: the Vulkan lane adds 21%, because the dominant
+work is not on the card.
+
+Where the 104 ms goes:
+    MoE          60 ms  (47% of the token; real clock delta across 48 layers)
+    head         15 ms  (19%: 9.65 -> 11.24 tok/s under IN2_SKIP_HEAD)
+    other        29 ms  (attention, hc mixes, router, dense)
+
+**The per-stage counters inside MoE are not usable.** IN2_TIME prints route/zero/gu/act/dn/acc, but summing them over 48 layers
+gives 168 ms of "dn" inside a 60 ms MoE block -- they are not per-layer deltas, and route/gu/acc report 0 because those stages
+are fused and never touch the counters. A wrong metric is worse than none: only the outer `moe L## ...s` clock is trustworthy.
+
+**`IN2_MOE_CHAIN=1` hangs.** The fused Vulkan MoE chain (`wubu_vk_moe_chain`, opt-in at fwd.c:7325, accepting expert types
+16/17/19/22 -- ours are 17 and 22, so it is type-eligible) never completes: the run stalls after
+`CHAIN il=20 t=0 got=8 done=1` / `CHAIN il=21 t=0 got=8 done=0` and is killed by the 290 s timeout. `done=0` means the chain
+declined to answer for layer 21 and the caller fell through, and the process then made no further progress. This is the same
+path my notes record as producing "eight zero tokens"; it is worse than that -- it hangs.
+
+That makes `wubu_vk_moe_chain` the single highest-value fix in the engine: 60 ms of every 104 ms token is MoE, the GPU chain for
+it exists, and it is currently unusable. Even a 3x MoE improvement takes the token to ~64 ms (15.6 tok/s), which is the
+difference between 8.6 h and 5.3 h for 300k tokens.
