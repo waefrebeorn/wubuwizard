@@ -17540,3 +17540,17 @@ uniforms and buffers actually contain, and the assumptions I have NOT verified a
 **Next step, and it is a read, not a guess:** print `pc2.nblk`, `expo[0]`, `astride` and the first four staged activation words at the top of `main`
 when `IN2_NSDBG` is set, and print the same four values from the np host call. Two lines of output settle which of the three is wrong. I have been
 assuming the contract for three commits; the equivalence proof above is what makes that assumption the only remaining explanation.
+### Oracle validity checked: the np call in NSCMP really runs, so the comparison stands
+
+`wubu_vk_iq_group_np` opens with `if (!wubu_vk_ready() || (!getenv("IN2_VK_EXPS") && !getenv("IN2_GU_NP"))) return 0;`. Had that gate
+been closed in the probe, `wubu_vk_iq_group_np` would have returned 0 and left `S` as malloc garbage -- and every number in the
+NSCMP comparison would have been a comparison against uninitialised memory, which would have invalidated the whole localisation.
+
+Checked: `wubu_inkling2_fwd.c:4732` does `if (!getenv("IN2_VK_EXPS")) setenv("IN2_VK_EXPS", "1", 1);` unconditionally. The gate is
+therefore open in every run, which agrees with the `r2=1` the probe printed. **The np reference is real, and the 1848x discrepancy at
+position 0 stands.**
+
+This is worth recording as a precondition rather than a footnote: the probe's reference call is env-gated, and a future run that
+suppresses that gate silently degrades the oracle from "compare against the shipped kernel" to "compare against heap garbage" without
+failing. A probe that prints `r2` is what makes that visible, and the same pattern -- print the reference's return code beside the
+comparison -- belongs on every oracle of this kind.
