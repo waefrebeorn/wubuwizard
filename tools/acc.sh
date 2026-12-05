@@ -21,19 +21,22 @@ import sys, struct
 open(sys.argv[1], 'wb').write(struct.pack('<i', 1000))
 PY
 
-acc=0; tot=0
+acc=0; timed_out=0; tot=0
 for k in $(seq 1 "$N"); do
   ids=$(python3 -c "import struct,sys;d=open('$W/ids.bin','rb').read();print(len(d)//4)")
   trunk=$(IN2_IDS="$W/ids.bin" IN2_DUMP_H="$W/p$k" \
           timeout 900 "$B/q4_model" "$S1" "$REF" 1000 40 "$ids" "$S2" 2>/dev/null \
           | grep -oE 'our argmax [0-9]+' | tail -1 | awk '{print $3}')
-  [ -z "$trunk" ] && { echo "k=$k trunk produced no argmax"; break; }
+  # A non-answer is NOT a rejection. The trunk run grows with prefix length and hits the inner timeout at the eighth
+  # position, which was being printed as "produced no argmax" and then silently dropped from the rate -- so the sweep's
+  # last row looked like a reject to a reader and like nothing at all to the arithmetic. Say TIMEOUT and stop counting.
+  [ -z "$trunk" ] && { echo "k=$k trunk TIMEOUT (no argmax, not a reject) -- excluded from the rate"; timed_out=1; break; }
   tok=$(( k - 1 ))
   lastid=$(python3 -c "import struct;d=open('$W/ids.bin','rb').read();print(struct.unpack('<i',d[-4:])[0])")
   /tmp/mtp_input "$S1" "$W/p$k" "$lastid" "$W/cur$k" >/dev/null 2>&1
   draft=$(IN2_Q4_MTP_HEAD=1 IN2_Q4_IN="$W/cur$k.D.f32" timeout 280 "$B/q4_layer_run" "$S1" 40 2>/dev/null \
           | grep -oE 'argmax=[0-9]+' | tail -1 | cut -d= -f2)
-  [ -z "$draft" ] && { echo "k=$k draft produced no argmax"; break; }
+  [ -z "$draft" ] && { echo "k=$k draft TIMEOUT (no argmax, not a reject) -- excluded from the rate"; timed_out=1; break; }
   tot=$(( tot + 1 ))
   if [ "$trunk" = "$draft" ]; then acc=$(( acc + 1 )); mark=ACCEPT; else mark=reject; fi
   printf 'k=%2d trunk=%7s draft=%7s %s\n' "$k" "$trunk" "$draft" "$mark"
@@ -44,5 +47,6 @@ open(p, 'ab').write(struct.pack('<i', t))
 PY
 done
 if [ "$tot" -gt 0 ]; then
-  python3 -c "print('acceptance: $acc/$tot = %.1f%% (variant D, n=$tot positions)' % (100.0*$acc/$tot))"
+  sufx=""; [ "${timed_out:-0}" = "1" ] && sufx=" [sweep stopped early on a timeout: positions beyond the break were NOT tested]"
+  python3 -c "print('acceptance: $acc/$tot = %.1f%% (variant D, n=$tot positions)$sufx' % (100.0*$acc/$tot))"
 fi
