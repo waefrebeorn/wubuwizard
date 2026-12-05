@@ -15586,3 +15586,34 @@ A 464x speedup whose parity check fails by 6.4e9 is not a measurement: the two p
 wrong and the ratio compares a correct result against garbage. It must be resolved before anyone quotes the number, and note the
 absolute figure it implies -- 114 ms for three rows of one `wq` projection means the `nt == 1` path is ~38 ms per GEMV, which a
 330-token layer cannot be doing (the whole layer costs 0.4 s).
+### The barrier storm localised: ~417 OpenMP teams per layer call
+
+Source-level counters kept lying about which entry the projections use (two functions counted zero calls while the work clearly
+ran). The answer came from outside the binary: `tools/gomp_count.c`, an `LD_PRELOAD` shim on `GOMP_parallel` that counts every
+team and resolves its creator by address. Run without ASLR (`setarch -R`) so the addresses map to `nm`:
+
+    GOMPCOUNT so far: regions=15000
+    GOMPCOUNT so far: regions=20000          (32-token prefill, >20,000 teams)
+
+    0x7a20c   in2_matvec_nt       + 0x3cc
+    0x951d2   in2_layer_sliding   + 0x8aa2
+    0xa8a2f   in2_forward_at      + 0x7ff
+
+and the layer census: **one** `in2_layer_sliding` call carries all **32 tokens** (`calls=1 il=0 n_tok=32`, and fewer than 500 calls
+total = the 48 layers). So:
+
+    20,000+ teams / 48 layer calls  =  ~417 OpenMP teams inside ONE layer
+    417 teams x 8 threads x 2 futex =  ~6,700 futex per layer  x 48 = ~320,000
+    strace measured                   337,000 (OMP) of 416,695 futex
+
+**The arithmetic closes.** Prefill batches correctly -- `n_tok` reaches the projections, and the earlier suspicion that projections
+ran one token at a time is REFUTED (fwd.c:5334 passes `n_tok` once for `wq`; `wk`/`wv` likewise). What it cannot do is use the batch:
+inside one batched layer it creates 417 thread teams, and each team creation plus barrier is where the 47 % kernel time and the
+4.38x threading ceiling live. At 8 threads and 400 us per team, ~8 s of prefill is 20,000 team handshakes.
+
+None of the tuning knobs touch this (`OMP_WAIT_POLICY`, `OMP_NUM_THREADS`, `GOMP_SPINCOUNT` all noise), because the cost is team
+*creation*, not waiting policy. The fix is structural and single: **one team per layer, `omp for` inside it**, instead of 417
+`omp parallel for` regions per layer.
+
+`tools/gomp_count.c` is kept as the probe that answered it -- it counts regions, sums requested threads, and prints the creating
+call chain for the first twelve.
