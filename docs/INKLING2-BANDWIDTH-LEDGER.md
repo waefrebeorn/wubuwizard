@@ -18621,3 +18621,30 @@ COMPILED IS NOT WIRED. Two host pieces remain, both named here so the next step 
 
 Until both land, the down stays on the CPU, which is measurably the faster of the two paths in use today (128/256/512 tok: 12.487 vs
 13.876, 22.105 vs 22.694, 41.480 vs 44.007).
+### CORRECTION + the shape of the wall: the down is 0.36 GFLOPS on ONE thread, MT is parity, and the batch path is 2.9x the default
+
+**Retracting my own number from two entries ago.** I wrote "0.13 GFLOPS on 24 cores" for the down. It is **0.36 GFLOPS on one thread**:
+at `OMP_NUM_THREADS=1`, prefix 32, `dn = 3.739 s` for 679 MMAC. The 24-core framing was wrong -- `dn` is *thread-time*, not wall, and I
+read it as if the whole machine were in it.
+
+**The batch path is 2.9x the default, and it is gate_up:**
+
+    default  n=32: 5.648 s expert work   gu=0.1%  act=7.5%  dn=92.2%   (dn 5.210)
+    batch    n=32: 16.248 s expert work  gu=69.8% act=1.7%  dn=27.9%   (gu 11.34, dn 4.535)
+
+So the card's *batched* down (4.535 s, one submission for all eight experts via `wubu_vk_q20_group_m`, which already takes `n_exps`
+and dispatches `n_exps * n_out` rows) does not beat the CPU's 5.21 s -- and the batch path's card gate_up costs 11.34 s for work the
+default path does in 8 ms. **Batching the down was never the missing win; the down is simply slow on the card too.**
+
+**MT is parity, not a win** (three interleaved pairs, prefix 128, identical logits 23.0697):
+
+    st 13.39 13.14 12.80   (mean 13.11)
+    mt 13.50 12.72 12.99   (mean 13.07)
+
+**And the down gets WORSE with more threads**: thread-time 3.739 s at `OMP_NUM_THREADS=1` versus 5.210 s at 24, i.e. the same work
+costs 39 % more thread-time when 24 threads share it. That is cache/false-sharing contention, and it is why adding threads does not
+move the wall: the down is 92 % of a 5.66 s run either way.
+
+The lever is now precisely located: **`dot_row_q2_0` runs at 0.36 GFLOPS**, ~100x off what one core can do with SIMD, and that single
+routine is 92 % of prefill. Neither threading it, batching it, nor moving it to the card has changed that, because all three preserve
+the inner loop.
