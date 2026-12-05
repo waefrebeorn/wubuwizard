@@ -6761,6 +6761,31 @@ in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\
                         #pragma omp critical(in2_gu_np)
                         { _wok = in2_moe_gpu_group_u(ctx, &L->gate_up, _ix, nb, Xe, Wd, d, n_og3, gty_g, _ex, nb, nb) > 0; }
                         if (_wok) {
+                            /* DISCRIMINATOR: two entries that are the SAME expert at the SAME position. If entry 1 is
+                             * still zero the kernel is not running for ex >= 1 at all; if it equals entry 0 the kernel
+                             * runs and the fault is reading a non-zero activation position. Same weights, same
+                             * activation, so any difference is geometry. */
+                            {
+                                int _z[2] = { 0, 0 };
+                                const float *W2 = Xe;
+                                float *_o = (float *) malloc(sizeof(float) * 2u * (size_t) n_og3);
+                                int _ok2 = 0;
+                                if (_o) {
+                                    #pragma omp critical(in2_gu_np)
+                                    { _ok2 = in2_moe_gpu_group_u(ctx, &L->gate_up, _ix, 2, W2, _o, d, n_og3, gty_g, _z, 2, 1) > 0; }
+                                    if (_ok2) {
+                                        double m2 = 0, s2 = 0;
+                                        for (int i = 0; i < n_og3; ++i) {
+                                            const double dd = fabs((double) _o[(size_t) n_og3 + i] - (double) _o[i]);
+                                            if (dd > m2) m2 = dd;
+                                            if (fabs((double) _o[i]) > s2) s2 = fabs((double) _o[i]);
+                                        }
+                                        fprintf(stderr, "SAME e=%d entry0_vs_entry1 maxabs=%.4e maxrel=%.3e e0=%.6g e1=%.6g\n",
+                                                e, m2, s2 > 0 ? m2 / s2 : 0.0, (double) _o[0], (double) _o[n_og3]);
+                                    }
+                                    free(_o);
+                                }
+                            }
                             for (int p = 0; p < nb && p < 4; ++p) {
                                 double ma = 0, sc = 0;
                                 for (int i = 0; i < n_og3; ++i) {

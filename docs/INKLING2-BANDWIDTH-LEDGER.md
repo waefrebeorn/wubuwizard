@@ -18455,3 +18455,40 @@ should start from, is the shape of the fault: **entry 0 always writes, entries >
 others, and everything the host sends is verifiably correct.** The probe that settles it prints, for one failing call, the activation
 buffer's word count, the maximum word index the call will read (`(gb + nblk*8 - 1)*8 + 7`), and the value at that index -- reading the
 same words the kernel reads rather than inferring them.
+### Real fix: the union's push-constant range was 8 bytes while the shaders declare 16 and we push 12 -- undefined per spec
+
+Vulkan validation on a 16-token run named it 672 times:
+
+    VUID-vkCmdPushConstants-offset-01795 ... VkPushConstantRange in VkPipelineLayout 0x1b000000001b[]
+        overlapping offset = 0 and size = 16, do not contain VK_SHADER_STAGE_COMPUTE_BIT
+    VUID-VkComputePipelineCreateInfo-layout-07987 ... push constant buffer Block with range [0, 16]
+        which outside the pipeline layout range of [0, 8]
+
+`wubu_vk_lane.c:458` created the main layout with `{ COMPUTE, 0, 8 }`. Every union dispatch pushes 12 bytes
+(`vkCmdPushConstants(..., 12, &pc)`) and every union shader declares a 16-byte block, so **every one of those pushes was outside its
+declared range -- undefined behaviour that this driver happened to paper over, non-deterministically**. Fixed to 16 (a layout range
+may legally exceed a shader's block, so the 8-byte single-position shaders are still covered). After the fix: **672 push VUIDs and both
+pipeline-creation VUIDs gone**, and the same wide call twice now returns bit-identical results (before the fix, two identical calls
+disagreed).
+
+This is a credential-free win independent of everything else: the whole lane had been pushing constants the spec says it may not.
+
+### What the fix did NOT do, and the sharpest reduction so far
+
+Wide vs per-token is still wrong (351 of 1071 bucket-rows, all at position >= 1, all exactly zero), so the push was a real bug and not
+*the* bug. Two new facts bound the remaining fault tightly:
+
+    SAME e=20 entry0_vs_entry1 maxabs=0.0000e+00    <-- two entries, SAME expert, SAME position: identical
+    SAME e=21 entry0_vs_entry1 maxabs=0.0000e+00
+    SAME e=100 entry0_vs_entry1 maxabs=0.0000e+00
+
+Two entries that differ only in their slot write the same answer, so **the kernel does execute and write for entry >= 1**. Combined with
+`n_pos = 1` working everywhere, the fault is confined to one axis: **the position**. Entry k with `epos[k] = k > 0` reads nothing.
+
+Everything on that axis has been checked by reading: staging is ascending with `woff = p*(n_in/4)` and `soff = p*(n_in/32)` (`:1067`),
+those words are provably distinct (`IN2_UNION_DBG` sums), the device copy covers `(n_in/32)*8*4*n_pos` bytes (`:1099`), the shader's
+`gb = (expo>>24)*(nblk*8)` is the same 576-word stride, `iq1s_group.spv` is newer than its `.comp` and does contain the `>> 24u`
+position term, and the grid is `n_entries * per` with `vkCmdDispatch(cb, groups, 1, 1)`.
+
+Status: `IN2_GU_WIDE` stays off; per-token loop is correct and remains the path (13.633 s at prefix 128 this run, 22.8090). The wide
+form measured 18.257 s and 22.6839 while it was still reading zeros, so its timing is not yet a valid measurement of the batched idea.

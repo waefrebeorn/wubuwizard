@@ -455,7 +455,12 @@ int wubu_vk_ready(void) {
     dli.bindingCount = 5; dli.pBindings = bnd;
     if (vkCreateDescriptorSetLayout(L.dev, &dli, NULL, &L.dsl) != VK_SUCCESS) return vk_fail("descriptor set layout", -1);
 
-    VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 8 };
+    /* 16, not 8: the union/group shaders declare a 16-byte push block ({n_out, nblk, n_exps} padded) and the union
+     * pushes 12. A range of 8 made every one of those pushes UNDEFINED per spec -- validation reported it as
+     * VUID-vkCmdPushConstants-offset-01795 on all 672 pushes of a 16-token run, and VUID-...-layout-07987 at pipeline
+     * creation (shader block [0,16] outside layout range [0,8]). A layout range may be larger than a shader's block, so
+     * 16 still admits the 8-byte single-position shaders. */
+    VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 16 };
     VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
     pli.setLayoutCount = 1; pli.pSetLayouts = &L.dsl; pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &pcr;
     if (vkCreatePipelineLayout(L.dev, &pli, NULL, &L.pl) != VK_SUCCESS) return vk_fail("pipeline layout", -1);
