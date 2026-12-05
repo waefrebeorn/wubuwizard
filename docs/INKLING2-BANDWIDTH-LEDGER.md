@@ -16076,3 +16076,28 @@ guards stay fixed because they were bugs either way.
 Next step is therefore the per-expert-slice upload: upload only `idx[]`'s rows, key the cache on the slice, and keep the same
 union dispatch. 11.9 MB per call is ~14x less traffic than the whole-tensor path, which is what the measured 2.47x kernel win
 needs to show up.
+### Why the nvfp4 down projection cannot work per-token on an 8 GB card -- the arithmetic, not an opinion
+
+Measured shapes: `dn_rows=294912`, `rb_dn=648` bytes/row, `DFF=1152`, `d=2304`, `got=8`.
+
+    down tensor per layer      = 294912 x 648 B = 191.1 MB
+    all 48 layers              = 9.17 GB          > 8 GB VRAM, so it cannot all be resident
+    lane cache                 = 512 entries, budget-based eviction (cache_evict_oldest)
+
+The down block sits inside `for (int t = 0; t < n_tok; ++t)` (fwd.c:6922), so the call is PER TOKEN. With the weights cycling
+through an ~6 GB budget and every layer evicted before its next use, each token re-uploads ~9.17 GB:
+
+    per token   9.17 GB   x 64 tokens = 587 GB per prefill   -> the measured 12.36 s
+    per LAYER   9.17 GB   once per batch, all tokens sharing the upload -> ~0.5 s at PCIe rates
+
+That factor of 64 is the whole story, and it is why the run was SLOWER (12.36 s vs 9.33 s) with `nvfp4 calls` doubling to
+35.0 M: the card pays eviction-and-reupload for every token while the CPU still does the fallback work.
+
+**Consequence:** the nvfp4 down projection is viable on this card ONLY as a layer-major pass -- all `n_tok x got` swiglu
+activations computed first, then ONE upload and ONE union dispatch per layer, results scattered back per token. Per-token
+dispatch is hopeless at 587 GB of traffic, and no kernel improvement changes that. The kernel is not the problem here; the
+loop nesting is. IN2_DN_UNION_VK stays OFF.
+
+This also explains why the Q2_0 down path reports rcb=0 while being no faster: its tensor is 18 B per 64 elements rather than
+32+16, i.e. 2.7x smaller, and it is 341 MB per layer for that format -- still 4.7 GB of cycling for 48 layers, under the
+budget often enough to hit more often.
