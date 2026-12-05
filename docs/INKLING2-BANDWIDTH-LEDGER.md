@@ -16520,3 +16520,28 @@ budget, the routing, the weight type, nor the row bound explains it. The next st
 bench measurement of the streamed layer (upload 380 MB + one dispatch + combine at the real shape), to price the design before
 any more engine surgery. If streaming a layer costs more than the CPU path it replaces, the whole layer-major direction is
 settled and the effort belongs elsewhere.
+### The kernel is innocent: 1.7e-7 relative at the real layer shape, 5.08x faster than its CPU dot
+
+Streamed-layer pricing at the actual gate_up shape (128 experts x 2304 rows x 2304 in), which is what the layer-major design
+would have to beat:
+
+    GPU 42.265 ms   CPU 214.659 ms   ratio 5.08x
+    => 48 layers ~ 2.0 s of GPU against ~10.3 s of CPU, plus ~0.3-0.7 s of PCIe upload
+
+So streaming is worth building, and a resident full-prefill batch (380 MB a layer, 18 GB for 48, against 8 GB) was never the
+right target.
+
+**Instrument bug found while quoting it.** The bench tracked the worst ABSOLUTE error and the worst RELATIVE error but printed
+only one location, so the line read `maxabs=7.812e-03 ... gpu=46546.1 cpu=46546.1` beside `maxrel=3.139e-02` -- two numbers
+from two different elements, contradicting each other. Now both sites print separately:
+
+    PARITY maxabs=7.812e-03 at (e=7 row=2288)    gpu=46546.1    cpu=46546.1     (1.7e-07 relative)
+    PARITY maxrel=3.139e-02 at (e=36 row=1763)   gpu=-0.0078125 cpu=-0.0080657  (2.5e-04 absolute)
+
+The 3.1e-02 is a percentage of a value near zero and means nothing. **The nvfp4 group kernel is correct at the real shape.**
+
+**Which moves the question.** The engine's down parity of ~5 % cannot be the kernel. Three candidates remain: the lane's
+activation quantiser, `in2_matvec_quant`'s convention, or my own DNPAR denominator (`maxabs / max|ref|` over the row, which
+the bench has now shown to be the misleading metric). The next measurement is a three-way on one row -- card, CPU dot, and an
+f32-exact dequantised dot -- because two of those three agreeing is what tells us which one is the deviant. Comparing the card
+to a single CPU oracle can only ever tell us they differ, never which is right.

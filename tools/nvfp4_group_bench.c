@@ -175,7 +175,7 @@ int main(int argc,char**argv)
     float *yg=malloc((size_t)n_exps*n_out*4); void *pm;
     vkMapMemory(dev,me[4],0,VK_WHOLE_SIZE,0,&pm); memcpy(yg,pm,(size_t)n_exps*n_out*4); vkUnmapMemory(dev,me[4]);
 
-    double mm=0,mx=0; int we=-1,wr2=-1; float *yc=malloc((size_t)n_exps*n_out*4);
+    double mm=0,mx=0; int we=-1,wr2=-1,we2=-1,wr2b=-1; float *yc=malloc((size_t)n_exps*n_out*4);
     double t2=now();
     for(int e=0;e<n_exps;e++){
         const int pos=(int)(expo[e]>>24), base=(int)(expo[e]&0xFFFFFFu);
@@ -185,7 +185,10 @@ int main(int argc,char**argv)
         for(int r=0;r<n_out;r++){
             const size_t k=(size_t)e*n_out+r;
             double d=fabs((double)yg[k]-(double)yc[k]); if(d>mm){mm=d;we=e;wr2=r;}
-            double rel=d/(fabs((double)yc[k])>1e-6?fabs((double)yc[k]):1.0); if(rel>mx)mx=rel;
+            /* The worst RELATIVE element is usually not the worst ABSOLUTE one. Printing maxabs' location beside maxrel's
+             * value made this line read as "gpu=46546.1 cpu=46546.1, maxrel=3.1e-2" -- two numbers that contradict each
+             * other because they come from different elements. Track both sites. */
+            double rel=d/(fabs((double)yc[k])>1e-6?fabs((double)yc[k]):1.0); if(rel>mx){mx=rel;we2=e;wr2b=r;}
         }
     }
     /* Hand dequantise, no shared code with either side: the whole point is a third opinion. */
@@ -203,8 +206,10 @@ int main(int argc,char**argv)
         printf("REF(hand) e0r0=%.6f   GPU=%.6f   CPU=%.6f\n",ref,(double)yg[0],(double)yc[0]);
     }
     double t3=now();
-    printf("PARITY maxabs=%.3e maxrel=%.3e (e=%d row=%d gpu=%.6g cpu=%.6g)\n",mm,mx,we,wr2,
+    printf("PARITY maxabs=%.3e at (e=%d row=%d) gpu=%.6g cpu=%.6g\n", mm, we, wr2,
            we>=0?yg[(size_t)we*n_out+wr2]:0.0, we>=0?yc[(size_t)we*n_out+wr2]:0.0);
+    printf("PARITY maxrel=%.3e at (e=%d row=%d) gpu=%.6g cpu=%.6g\n", mx, we2, wr2b,
+           we2>=0?yg[(size_t)we2*n_out+wr2b]:0.0, we2>=0?yc[(size_t)we2*n_out+wr2b]:0.0);
     printf("GPU %.3f ms for %d entries x %d rows x %d in  | CPU %.3f ms\n",
            best*1e3,n_exps,n_out,n_in,(t3-t2)*1e3);
     printf("ratio CPU/GPU = %.2fx\n",(t3-t2)/best);
