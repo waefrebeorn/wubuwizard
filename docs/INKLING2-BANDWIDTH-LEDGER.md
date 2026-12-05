@@ -18446,3 +18446,12 @@ The next probe is therefore a bound print, not a canary: log the activation buff
 `n_pos * (n_in/4)`. If bound < n_pos*576 the fix is to size the activation staging buffer by `VK_MULTI_MAX * n_in/4` (or by the
 call's `n_pos`), and the wide form becomes usable as the down's batching primitive -- 23,254 submissions -> 2,907, the 4.27 s of
 fence wait in the ledger entry above.
+
+**Counter-evidence, same turn:** that robust-buffer story is weak. `VK_LANE_MAX_POS` is 512 (`wubu_vk_lane.c:34`) and the activation
+buffer is sized from it, so a 2-6 position launch is nowhere near its bound, and the descriptor choice is by slot (`:869`,
+`slot == 4 ? write_set_q : write_set_g`) with gate_up's slot 3 taking the offset-0 table -- which is the correct one. So the zero-fill
+hypothesis does not survive contact with the sizing, and the mechanism is still open. What is *not* open, and is what the next session
+should start from, is the shape of the fault: **entry 0 always writes, entries >= 1 write for some calls and are exactly zero for
+others, and everything the host sends is verifiably correct.** The probe that settles it prints, for one failing call, the activation
+buffer's word count, the maximum word index the call will read (`(gb + nblk*8 - 1)*8 + 7`), and the value at that index -- reading the
+same words the kernel reads rather than inferring them.
