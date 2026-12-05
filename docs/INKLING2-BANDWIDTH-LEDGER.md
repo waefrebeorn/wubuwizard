@@ -16795,3 +16795,25 @@ was resident; that is a staging or packing defect, not precision.
 
 Next: dump layer 5's QKV and attention output (`IN2_DUMP_QDIR`) on both paths. That splits "the projection is wrong" from
 "the attention arithmetic is wrong" with one comparison, and the fix is different in each case.
+### Decode is exact and prefill is not: layer 5 splits cleanly on n_tok, and neither path is nondeterministic
+
+Controls, all at layer 5:
+
+    n_tok = 1 (decode)   d_fres 0.000e+00   d_fmoe 0.000e+00     CPU vs VK: bit-identical
+    n_tok = 4            our_l5 2.088e-01                          CPU vs VK: differs
+    CPU vs CPU  0.000e+00        VK vs VK  0.000e+00               both paths deterministic
+
+So this is not the union-style nondeterminism. Each path reproduces itself exactly and they disagree only when the forward call has
+more than one token. A single-token call through the same layer, the same lane and the same weights is exact, which puts the defect
+in the multi-token path of `in2_layer_full_seq` specifically.
+
+**The MoE lane is cleared by the same data.** `IN2_VK_STATS` shows 48 expert-lane calls at n=1 and at n=4 alike, and layers 0-4 --
+which run that lane on every visit -- are bit-identical to the CPU. A kernel that were wrong would have shown up in layer 0.
+
+**Two hypotheses retired in the same round.** The lane does not own the KV cache: there is no kv function in `wubu_vk_lane.c`, and
+the "KV ctx=1024 rows/visit: 8 full x 1024 + 64 sliding" line is a diagnostic printed by fwd.c:5376, not a lane allocation. And
+`in2_matvec_nt`'s lane branch cannot fire, because it requires `nt == 1` while the prefill call carries n_tok tokens.
+
+Next, mechanical: two dumps inside `in2_layer_full_seq`, one immediately after the QKV projection and one after the attention output,
+on both paths. That splits "the projection differs" from "the attention arithmetic differs", and it is the same move that localised
+everything else in this arc -- put the marker where the code is, not where the theory says it should be.
