@@ -17487,3 +17487,23 @@ the computation. Re-run NSCMP.
 - If it still differs by ~1850x, the **decode or the scale application** is the bug and the transpose is innocent.
 
 This is the right order because each outcome eliminates a different half of the file, and it needs no new instrument.
+### SPLIT=1 exonerates the transpose; the fault is the decode or the scale application
+
+The discriminator was run: `#define SPLIT 1` (one partial per row -- the shared transpose leaves the computation entirely), otherwise
+unchanged, NSCMP at position 0:
+
+    SPLIT=4 : ns=-466703.18750  np=252.57422
+    SPLIT=1 : ns=-466703.21875  np=252.57422     (difference between the two runs: 3e-4 relative)
+
+The value does not move. **The shared transpose and the four-way reduction are not the bug.** The defect is upstream of both: the
+32-group decode (`g8w`/`g8dot` versus the shipped `g8p`), the per-group `db`, or the activation-scale multiply.
+
+The magnitude is the remaining evidence and it is fairly specific: `466703 / 252.57 = 1848`. A factor of that size is not a scale
+index off by one position (which yields plausible numbers in the wrong slot) and not a sign error. It is what happens when values
+that are meant to be dequantised -- IQ2 grid entries, or int8 quantisation words -- are used raw. So the suspicion is now narrow:
+`g8w`/`g8dot` are applying the grid/sign tables or the 8-word packing differently from `g8p`, rather than the surrounding arithmetic
+being mis-indexed.
+
+**Method note, earned the hard way this arc:** three of my inferences in a row were wrong (reuse=1, "module not dispatched", "the
+dumps localise the fault"), and each was corrected by an instrument rather than by more reading. The kernel-vs-kernel comparison on
+shared input is the instrument that finally produced a stable, confound-free signal, and it now has one variable left to split.
