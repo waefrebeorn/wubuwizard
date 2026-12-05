@@ -20050,3 +20050,39 @@ What is measured and safe to build on:
 - the card down: loses in both paths by 2.2 s and 10 s respectively; leave it on the CPU until the per-call cost is understood.
 - the batch path's 0.215 logit delta: unattributed. The next instrument is a per-layer comparison of the two paths' layer outputs
   for the same input position -- layer 0 first, where no accumulation can hide a cause.
+### The 1.90x path's delta is IN THE FIRST MoE LAYER: 1.8 %, same as the measured multi-position activation parity
+
+`IN2_DUMP_MOE` takes a DIRECTORY (not "1") and writes `<dir>/L%02d.bin` with d floats of the MoE output per layer -- the file's own
+comment says it was built for exactly this ("run twice (chain on/off) and diff L00..L23"). Twenty of the twenty-four layers dump;
+the other four carry a dense FFN. Same binary, same shader, base vs `IN2_MOE_BATCH=1 IN2_MOE_BATCH_FORCE=1`, n=8:
+
+    L00 maxabs=7.173e-02 maxrel=1.786e-02     <- the first MoE layer already differs by 1.8 %
+    L01 3.057e-02  L02 9.249e-02  L03 5.475e-02  L04 6.429e-02
+    L15 9.815e-02  L19 8.282e-02  L20 6.654e-02
+    L21 3.759e-01  L22 2.322e-01
+    bit-identical: none
+
+So the delta is not accumulated from somewhere else, and it is not the down projection (both runs use the CPU down, `IN2_DN_GROUP`
+off). It is in the MoE computation itself, from layer 0.
+
+The magnitude is the tell: 1.786e-02 at L00 against the 2.194e-02 that `IN2_MV_PARITY` measured for the lane's card-vs-CPU swiglu
+activation. Both paths are the same kernel on the same weights; what differs is POSITION PACKING -- the region path runs one
+position per dispatch, the expert-major path stages eight positions (`quant_act_at(..., p*(n_in/4), p*(n_in/32))`, iq lane
+:1140-1143) and lets the kernel walk them. A 1.8 % per-layer error is what 8-bit activation quantisation looks like when the
+positions share blocks, and it compounds to the 0.215 final-logit delta while the argmax survives at this prefix.
+
+Research that says this gap is ours, not the format's: llama.cpp's `mul_mat_vec.comp` is compiled per ACTIVATION type
+(`DATA_A_F32/F16/BF16`) and never quantises the activation, and PR #13607 records that f16 accumulators had to become fp32 to fix
+GLM4-32B incoherence. Our lane stage quantises the activation to q8_0 with per-32 scales, which is why the same weights in the same
+kernel give a different answer depending on how many positions ride in the dispatch.
+
+What that means for the decision this file has been circling:
+
+- the 1.90x is real and reproducible, and it currently costs ~1.8 % per layer, 0.215 on the final logit, argmax intact;
+- making it the default needs the lane's activation staging to carry f16 (or f32) instead of q8_0 -- a change to `quant_act_at`
+  and to `g8()`'s activation read, not to the MoE structure;
+- that same change would close the 2 % delta this file already recorded between the union path and the CPU oracle, so it is one
+  fix serving two results: fidelity for the batched paths, and the 1.90x becomes admissible.
+
+Next: f16 activation staging in the lane (shield the q8_0 fields behind the same push contract so `nb=1` decode keeps working), then
+re-diff L00 with `IN2_DUMP_MOE` -- the gate for the fix is L00 maxrel below ~1e-4.
