@@ -19680,3 +19680,33 @@ another timing. Nothing about batching performance can be concluded until the un
 
 Method note, again: three of the four timings I recorded for this path in this session were of numerically wrong work, and I did not
 check the logit against the default before writing down the wall time in two of them. Compare the numerics FIRST, then the clock.
+### The union path does not DECLINE -- it succeeds with the right sizes and the wrong numbers
+
+At n=8 with IN2_MOE_BATCH_DBG and IN2_UNION_WHY, layer 0:
+
+    MVGT il=0 tt=0..7 gt=8 TK=8                      <- router gives 8 picks per token, fine
+    UNIONWHY begin=1 pending_before_collect=147456 collect=1 n_entries=64 n_pos=8  n_out=2304   <- gate_up
+    MVG il=0 ty=19 ne=64 npos=8 rc=1
+    IQWHY2 line 1242                                  <- the caller's own collect after the union already collected
+    UNIONWHY begin=1 pending_before_collect=147456 collect=1 n_entries=64 n_pos=64 n_out=2304   <- down
+    UNIONWHY begin=1 pending_before_collect=147456 collect=1 n_entries=64 n_pos=8  n_out=2304   <- layer 1 gate_up
+
+147456 = 64 entries x 2304 floats, which is exactly n_entries x n_out. So the staging size, the entry count, the position count
+and the output size are all correct, the kernel launches and returns data, and the answer is still 17.6405 instead of 24.5231.
+Every "it declines / it is not wired / the shape is unsupported" explanation is dead: the path runs.
+
+What is now ruled out, by arithmetic rather than argument:
+- the position stride. `iq1s_group.comp:247` uses `gb = (expo[ex] >> 24) * (nblk * 8)` and nblk*8 == n_in/32 == ngroups exactly,
+  which is the lane's own canonical `astride = ngroups * 8` words divided by 8. Correct by construction.
+- the 512-position cap. n_pos is 8 and 64 here.
+- the sparse semantics. `iq_begin_impl:1155` packs `epos[k] << 24 | idx[k]*n_out` and the shader consumes the top 8 bits.
+- the entry/output layout. y is [entry][n_out] and the caller reads it the same way.
+
+What remains, and the one probe that settles it: dump the union's first gate_up row for pair 0 (`mv_gy[0..7]`, one expert's first
+8 gate outputs) next to the per-token path's `gy[0..7]` for the same token and expert. If they differ, the fault is in the weight
+slab addressing or the activation staging; if they agree, the fault is downstream in the act/down composition or in the weighted
+sum. That comparison is the next step, and it is a five-line instrumentation, not a redesign.
+
+Note also the redundant collect: `wubu_vk_iq_group_union` collects internally and the caller at :7639 collects again, which prints
+`IQWHY2 line 1242` and returns 0 harmlessly -- but it means the caller has no way to tell "the union failed" from "the union
+succeeded and there was nothing left to collect", which is exactly the kind of ambiguity that made this look like a decline.
