@@ -17912,3 +17912,35 @@ is inside the q2_0 decode or its 18-block walk, not a partial block.
 **This is the highest-value open question in the engine** -- 20 s of 21.6 s of expert time is waiting on it -- and it now has a live
 instrument (`DNPAR`, `DNPAR-3WAY`, `DNPAR-TAILZERO`) rather than a dead hook. It must not be enabled by default until the three decoders
 agree; a 5% weight-level error would corrupt every token.
+### Scaling law of the GPU path: T(n) = 3.20 s + 76.46 ms/token, FLAT through n=1024 -- and my "quadratic" reading was a fit artifact
+
+Five prefix lengths, same build, `IN2_VK=1 IN2_VK_EXPS=1`, one run each:
+
+    n=  64   8.916 s
+    n= 128  12.722 s
+    n= 256  22.733 s
+    n= 512  42.881 s
+    n=1024  81.278 s
+
+Least squares on n >= 128:
+
+    T(n) = 3.201 s + 76.46 ms/token * n        residuals: -0.27, -0.04, +0.53, -0.22 s   (n=64 is +0.82 s, a small-n step)
+
+**Marginal 76.46 ms/token = 13.08 tok/s, flat.** Against llama.cpp `pp512 495.89 tok/s` (2.02 ms/token) that is a **37.9x**
+prefill gap -- the number this arc has been chasing, now with a validated line under it instead of a premise.
+
+**Retraction.** With only the first three points I fitted `T = 5.91 + 40.73 ms*n + 97.6 us*n^2`, got zero residuals, and
+projected 58.6 s/token at 300k context. A three-point fit has three parameters, so it cannot fail -- it is a description, not a
+model. The n=512 measurement came in 18% BELOW that curve (42.881 s vs 52.35 s predicted) and n=1024 confirmed the flat line
+(81.278 vs 81.499 predicted). **The engine has no quadratic term through n=1024**, and the 300k-context projection is 6.4 h of
+prefill, not 100 days.
+
+That is the second time in this arc that three points told a confident story (the first was the `2.338 + 0.0808n` MoE fit).
+**Rule earned: validate a scaling claim with an out-of-sample point before quoting any extrapolation; a fit whose parameter count
+equals its point count carries no information.**
+
+**What the law means for the goal:** the cost is per-token, context-independent up to 1024, so the 300k and 1M targets are bounded
+by the flat rate, not by a blowup. At the measured 76.46 ms/token a 1M prefill is 21.2 h. Reaching "1M in ~5 min" needs
+0.3 ms/token, i.e. **250x** -- and the measured composition says where 93% of the expert share sits: the down projection, on the
+CPU, behind three hardcoded guards that are now removed but whose parity is 5.2% off. The GPU work that IS on the card (gate_up)
+costs 0.1%.
