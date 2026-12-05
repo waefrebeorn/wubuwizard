@@ -16601,3 +16601,25 @@ which quantises the activation its own way. Any difference between the two numbe
 quantiser error, and no amount of running separates them. The oracle the card needs is a CPU dot that consumes **the lane's own
 quantised activation bytes** and the same weight blocks -- same inputs in, same arithmetic, only the instruction set different.
 That is the next instrument, and it is the only one that can convict or clear the kernel at DFF = 1152.
+### The prefill cliff: 14 tokens 5.6 s, 15-16 tokens 52-54 s -- 10x, reproducible, and not the GEMM guard
+
+The reference path is flat and sane up to 14 tokens and then falls off a cliff:
+
+     n=2   5.12 s        n=8   4.73 s        n=13  5.53 s
+     n=4   4.05 s        n=12  5.17 s        n=14  5.62 s
+     n=16  52.32 s and 52.10 s (two runs, same logit 24.0526)
+     n=15  > 280 s (timed out)
+
+So it is not the model growing, it is a boundary. `in2_rows_q8_nt` looked like the culprit -- it returns 0 for `nt > 16`,
+which is the dense prefill GEMM that decodes 8 rows to int8 once and dots every token against them, i.e. exactly the path
+whose absence forces per-token weight traffic.
+
+**Refuted by experiment:** raising that bound to 4096 (`IN2_NT_MAX`) left n=16 at 53.6 s -- no change at all -- and made n=32
+segfault in 0.34 s, so the arrays below really were sized for 16. Reverted; the guard is not what costs the 10x.
+
+**And the instrument that should name the phase is dead:** `IN2_REGION=1` (the g_reg[16] phase timer, "0-entry", "1-attn-prep",
+"2-qkv", "3-attn-core"...) printed nothing at either 14 or 16 tokens -- it reports at exit, and the exit path does not run in
+this binary. That is the same class of hole as the untagged guards: a timer that never prints reads as "no time anywhere".
+
+Next, in this order: make the phase report fire (explicit dump at the end of the run rather than at exit), then compare 14 vs
+16 with it. Guessing further without per-phase numbers at 16 tokens is what produced the last two dead theories.

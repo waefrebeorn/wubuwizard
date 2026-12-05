@@ -902,6 +902,36 @@ int wubu_vk_iq_group(int64_t id, const void *rows, int ty, int n_rows_total, int
     const long u0 = L.iq_uploads;
     int rc = wubu_vk_iq_group_begin(id, rows, ty, n_rows_total, n_in, idx, n_exps, n_out, x);
     if (rc) rc = wubu_vk_iq_group_collect(y);
+    /* The same-input oracle the parity meter needed all along. In2_matvec_quant quantises the activation its own way, so
+     * comparing the card against it measured the DISTANCE BETWEEN TWO QUANTISERS, never the kernel -- which is why four
+     * rounds of parity work kept moving the question. Here the CPU recomputes one output row from the lane's OWN staged
+     * activation bytes (L.act_map / L.acts_map) and the same raw weight blocks, mirroring nvfp4_group.comp exactly. Same
+     * inputs in, only the instruction set differs, so any disagreement is the kernel. */
+    if (rc && ty == 40 && getenv("IN2_LANE_SELFCHECK")) {
+        static const float KV[16] = { 0,1,2,3,4,6,8,12, 0,-1,-2,-3,-4,-6,-8,-12 };
+        const unsigned char *raw = (const unsigned char *) rows;
+        const size_t rbb = (size_t) (n_in / 64) * 36;
+        const int rq = 0;                                  /* one row is enough to convict or clear */
+        for (int e_ = 0; e_ < n_exps && e_ < 1; ++e_) {
+            const unsigned char *rw = raw + ((size_t) idx[e_] * (size_t) n_out + (size_t) rq) * rbb;
+            double acc = 0.0;
+            for (int j = 0; j < n_in; ++j) {
+                const int blk = j >> 6, wj = j & 63, sub = wj >> 4;
+                const unsigned char *blk_p = rw + (size_t) blk * 36;
+                const float dsc = ue4m3_to_f32(blk_p[sub]);
+                const unsigned char by = blk_p[4 + (wj >> 1)];
+                const int nib = (wj & 1) ? (by >> 4) : (by & 0xF);
+                const int gidx = blk * 2 + (wj >> 5);
+                const int ebyte = wj & 31;
+                const int32_t w32 = (int32_t) L.act_map[(size_t) gidx * 8 + (size_t) (ebyte >> 2)];
+                const int a8 = (int) ((w32 << (24 - 8 * (ebyte & 3))) >> 24);
+                acc += (double) KV[nib] * (double) dsc * (double) a8 * (double) L.acts_map[gidx];
+            }
+            fprintf(stderr, "SELFCHECK e=%d row=%d cpu_sameinput=%.9g card=%.9g rel=%.3e\n",
+                    e_, rq, acc, (double) y[rq],
+                    fabs(acc) > 1e-9 ? fabs(acc - (double) y[rq]) / fabs(acc) : 0.0);
+        }
+    }
     g_iq_total += vk_now() - e0;
     if (L.iq_uploads != u0) g_iq_upload_t += vk_now() - e0;
     if (getenv("IN2_VK_STATS") && (++g_iq_calls % 8) == 0)
