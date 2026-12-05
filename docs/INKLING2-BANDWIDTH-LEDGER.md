@@ -17858,3 +17858,31 @@ makes the next measurement a fixed-versus-marginal split across prefix lengths, 
 path the engine does not run, while the engine runs the 1-position kernel. The available win is the one already built and measured --
 **wire the 4-position kernel into the prefill path** (`wubu_vk_iq_group_np` at 4 rows exists at fwd.c:1219 but only inside the
 `IN2_NP_BENCH` probe).
+### FOUND IT: the down projection is 93.1% of expert work (20.1 s); gate_up is 0.1% (0.025 s) -- down is not reaching the GPU
+
+`IN2_PARTS` printed nothing for the whole arc because it was reachable only through `atexit()`, which does not fire in this binary. Wired
+to the driver's own stats line, at prefix 128, it says:
+
+    PARTS decode: region=8.585  gu=0.025  act=1.448  dn=20.098  acc=0.014 | route=0.145 zero=0.022
+    PARTS share : gu=0.1%  act=6.7%  dn=93.1%  acc=0.1%   (of 21.586 s of expert work)
+
+**The down projection is 93.1% of the expert time and gate_up is 0.1%.** Two orders of magnitude of asymmetry between two matmuls of similar
+size does not mean the arithmetic is expensive -- it means one of them is on the card and the other is not. `gate_up` goes through the
+lane (0.025 s); `dn` does not.
+
+This also explains the whole measurement set coherently, which no kernel hypothesis ever did:
+- The marginal cost is 59.5 ms/token (n=64: 8.916 s, n=128: 12.722 s -> +3.806 s for 64 tokens), and ~48 ms/token of it was "CPU work
+  outside the visit". It is not outside the visit -- it is the down projection, on the CPU, at 20 s per 128 tokens = 157 ms/token of
+  thread-time across 8 threads (~20 ms/token wall).
+- Reuse 1 vs reuse 4 vs reuse 8 changes *gate_up*, which is 0.1% of the time. That is why every kernel experiment measured within 2% of
+  every other: the quantity being varied was not the quantity that costs.
+
+**Why down falls back:** `n_in` for down is `DFF = 1152`, which is not a whole number of 256-element IQ2 blocks (1152 = 4.5 x 256). The
+lane rejects any `n_in` that is not a multiple of the format's block size, and a rejected visit returns 0, which the caller treats as
+"use the CPU". Whether 1152 is legal depends entirely on the *format's* block size -- 64 for q2_0/nvfp4, 256 for IQ2_XXS -- so the
+question is which type the down tensor actually carries.
+
+**Next measurement, one line:** print `ty`, `n_in` and the lane's verdict for the down calls. If `ty` is a 64-element-block format then
+1152 is legal and the decline is a different guard (rows, or `VK_LANE_MAX_*`); if it is a 256-bound format then the fix is either a
+block-remainder path in the kernel or a repack of the down tensor's rows to the format the GPU path requires. Either way the prize is
+20 s of 21.6 s.

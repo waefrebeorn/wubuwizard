@@ -2100,6 +2100,9 @@ static void in2_ph_finish(in2_ph_scope *s)
  * Every counter below was already being accrued by the engine and never printed, which is why "profile every part" had
  * no answer beyond "moe takes a third". IN2_PARTS=1 prints the split at exit. Run with IN2_THREADS=1 for attribution
  * that adds up: the expert loops are OMP-parallel, so on 8 threads the per-part sums exceed the wall time. */
+static void in2_parts_dump(void);
+/* The dump was reachable only through atexit(), which does not fire in this binary, so IN2_PARTS printed nothing at all. */
+void in2_parts_dump_pub(void) { in2_parts_dump(); }
 static void in2_parts_dump(void)
 {
     const double tk = in2_tk_gu + in2_tk_act + in2_tk_dn + in2_tk_acc;
