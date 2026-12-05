@@ -33,6 +33,12 @@ int main(int argc,char**argv)
     unsigned char *w=malloc(wbytes); srand(11);
     for(size_t i=0;i<wbytes;i++) w[i]=(unsigned char)(rand()&0xFF);
 
+    /* Payload = the 32 CODE bytes per block, scales separate: the same split the lane's cache_upload_iq() makes for ty40.
+     * Uploading raw 36-byte blocks here after that change made every large case disagree while the small ones had passed. */
+    uint32_t *wp=malloc((size_t)rows_tot*nblk*8*sizeof(uint32_t));
+    for(size_t r=0;r<(size_t)rows_tot;r++)
+        for(int b=0;b<nblk;b++)
+            memcpy(wp+(r*(size_t)nblk+b)*8, w+(r*(size_t)nblk+b)*36+4, 32);
     float *wd=malloc((size_t)rows_tot*nblk*4*sizeof(float));
     for(size_t b=0;b<(size_t)rows_tot*nblk;b++)
         for(int s=0;s<4;s++) wd[b*4+s]=ue4m3_to_f32(w[b*36+s]);
@@ -115,9 +121,9 @@ int main(int argc,char**argv)
     dsa.descriptorPool=dp; dsa.descriptorSetCount=1; dsa.pSetLayouts=&dsl;
     VkDescriptorSet ds; vkAllocateDescriptorSets(dev,&dsa,&ds);
 
-    const VkDeviceSize sz[6]={wbytes,(VkDeviceSize)rows_tot*nblk*16,(VkDeviceSize)n_pos*ngrp*32,
+    const VkDeviceSize sz[6]={(VkDeviceSize)rows_tot*nblk*32,(VkDeviceSize)rows_tot*nblk*16,(VkDeviceSize)n_pos*ngrp*32,
                               (VkDeviceSize)n_pos*ngrp*4,(VkDeviceSize)n_exps*n_out*4,(VkDeviceSize)n_exps*4};
-    void *srcbuf[6]={w,wd,aq,as,NULL,expo};
+    void *srcbuf[6]={wp,wd,aq,as,NULL,expo};
     VkBuffer bu[6]; VkDeviceMemory me[6];
     for(int i=0;i<6;i++){
         VkBufferCreateInfo bci={VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};

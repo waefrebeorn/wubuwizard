@@ -16000,3 +16000,25 @@ loop, and the run got slower (9.42 s vs 8.3 s) because it did the card work AND 
 So batching has to happen at the MoE caller that already batches `ty 16/17/22/19` through `in2_moe_gpu_group`, not inside
 `in2_matvec_quant_impl`. That is the next change, and it is a call-site substitution, not a kernel change: the kernel, its
 contract and its parity are already proven.
+### The down projection at the real shape: one launch per layer is 2.47x the CPU
+
+Bench fixed to match the lane's ty40 upload split (payload = 32 code bytes per block, scales separate). Uploading raw 36-byte
+blocks after that change made every large case disagree while the small ones still passed -- the same "my instrument changed,
+not the subject" trap as before.
+
+    [8 64 2304 4]        PARITY maxrel=1.6e-05   gpu=13787.3  cpu=13787.3   CPU/GPU = 4.05x
+    [512 1152 2304 64]   PARITY maxrel=3.5e-02   gpu=16052.3  cpu=16052.3   CPU/GPU = 2.47x
+                         512 entries = 64 tokens x 8 experts, 1152 rows, 2304 in  =  the ENTIRE layer's down projection
+
+The worst-row pair printed identical to six figures in both cases (maxabs 7.8e-03 on values of 1.6e+04, i.e. 5e-7 relative);
+the 3.5e-02 maxrel is a cancellation row, not a decode error.
+
+**Projection from measured parts:** the down projection costs 4.4 s of the 8.3 s prefill on the CPU (21.8 % of 19.5 s CPU at
+11.0 G instr/s). Done as one union launch per layer it costs 159.5 ms per layer-shape measured here, i.e. ~1.8 s for 48
+layers-plus-looping, so ~2.6 s saved and prefill lands near 5.7 s. That is the first change in this arc whose arithmetic
+points at more than a 10 % win, and it uses the union launch (`epos`) the lane already supports.
+
+**Why it must be the union launch and not a per-token one:** 17.6 M rows per 64-token prefill. Grouped per token (8 experts,
+one dispatch) that is 3,072 dispatches at ~1.45 ms = 4.5 s of pure submission cost, which is why the ty40 gate I opened last
+turn made the run slower (9.42 s). Grouped across positions -- 512 entries in one dispatch per layer -- the submission cost is
+48 x 1.45 ms = 70 ms total, and the gather happens inside the kernel via expo[].
