@@ -6853,9 +6853,11 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
             fprintf(stderr, "UNI il=%d n_tok=%d up_cap=%d hoist=%d\n", il, n_tok, up_cap, up_cap >= n_tok);
         if (up_cap >= n_tok) {
             up_hoisted = 1;
+            { const double _r0 = in2_now();
             for (int tt = 0; tt < n_tok; ++tt)
                 up_got[tt] = in2_router(x + (size_t) tt * d, Wr, cb, NE, d, TOPK, cfg->expert_weights_scale,
                                         up_idx + (size_t) tt * 256, up_w + (size_t) tt * 256);
+            if (getenv("IN2_MOET")) fprintf(stderr, "MOET il=%d router=%.4f\n", il, in2_now() - _r0); }
             /* GROUP BENCH: the premise of the whole grouped-MoE idea, measured before it is wired. For layer 0 on the real
              * weights and the REAL routing of this prompt: (A) every (token, expert) pair through the per-token entry, as
              * the engine does today; (B) each touched expert ONCE against its whole token group through

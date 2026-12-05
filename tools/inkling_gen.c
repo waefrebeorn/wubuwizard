@@ -653,6 +653,12 @@ int main(int argc, char **argv)
         t_step = t_after;
         t_total += dt;
         { extern void in2_region_report(void); if (getenv("IN2_REGION")) in2_region_report(); }
+        { extern long long in2_tot_calls, in2_tot_macs; extern long in2_moe_gpu_calls, in2_moe_cpu_calls;
+          extern long in2_dq_n, in2_dq_miss; extern long in2_nt_calls, in2_nt_unmapped;
+          if (getenv("IN2_REGION"))
+              fprintf(stderr, "COUNTS matvec=%lld macs=%lld moe_gpu=%ld moe_cpu=%ld dq_entries=%ld dq_miss=%ld nt_calls=%ld nt_unmapped=%ld\n",
+                      in2_tot_calls, in2_tot_macs, in2_moe_gpu_calls, in2_moe_cpu_calls, in2_dq_n, in2_dq_miss,
+                      in2_nt_calls, in2_nt_unmapped); }
         { extern double in2_moe_call_sec; extern long in2_moe_calls_ext;
           if (getenv("IN2_REGION"))
               fprintf(stderr, "MOECALL total=%.3f s calls=%ld avg=%.4f s\n", in2_moe_call_sec, in2_moe_calls_ext,

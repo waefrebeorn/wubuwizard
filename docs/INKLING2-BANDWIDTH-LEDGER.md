@@ -16709,3 +16709,32 @@ So it is not which code runs, it is what that code costs per unit of work at 15 
 weight slabs land, and what gets re-read -- rather than control flow. Next: count the dequantisation and matvec calls per layer
 at 14 against 15 (`in2_dq_miss`, `in2_dq_n` and a matvec counter). If the CALLS jump, a route inside the union is being taken
 repeatedly; if the calls are equal and the time jumps, the working set stopped fitting wherever it used to fit.
+### The 12.5x is a code-path change, not bandwidth: same work, 3.9x the instructions, half the cores
+
+Counters at n=14 and n=15 (identical prompts, `yes 9707`, so every token routes to the same 8 experts -- the union is 8 either
+way):
+
+    matvec calls   10393 -> 11545   (1.11x)
+    MACs          41.23e9 -> 46.33e9 (1.12x)
+    dq_miss           0 -> 0
+    nt_unmapped       0 -> 0
+    router (40 layers) 0.012 s -> 0.013 s
+    MOECALL        3.41 s -> 39.71 s  (12.5x)
+
+Hardware counters (`perf stat -e instructions,cycles`, cpu_core at 99.97 % sampling):
+
+    instructions  145.7e9 -> 570.3e9   (3.91x)
+    cycles         57.6e9 -> 277.6e9   (4.82x)
+    effective cores  2.53 -> 1.44
+
+So the wall clock is 3.9x more instructions times roughly half the parallelism. Per MAC the machine executes 3.5 instructions
+at 14 tokens and 12.3 at 15 -- the ratio of a vector kernel to a scalar one.
+
+**Instrument caveat, recorded because it nearly became a finding:** the first perf run asked for five events and multiplexed to
+0.03 % on some of them. Those counters are scaled estimates, not measurements: it reported 8.9 GHz of cpu_core cycles at n=14,
+which is impossible. Anything from a perf line whose "(% )" is far from 100 is discarded, including the cpu_atom numbers in the
+clean run (0.06 %), which is why no E-core claim appears above.
+
+Next: find the vector/scalar switch. Prime suspects are the activation quantiser chosen per row and the per-token staging fill in
+the union body; both are size-dependent and neither has a tick. Placing one timer either side of the gate_up and down calls in the
+union body names which half of the 3.91x it is.
