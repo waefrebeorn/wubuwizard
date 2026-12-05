@@ -18492,3 +18492,28 @@ position term, and the grid is `n_entries * per` with `vkCmdDispatch(cb, groups,
 
 Status: `IN2_GU_WIDE` stays off; per-token loop is correct and remains the path (13.633 s at prefix 128 this run, 22.8090). The wide
 form measured 18.257 s and 22.6839 while it was still reading zeros, so its timing is not yet a valid measurement of the batched idea.
+### Wide form: deterministic, the kernel runs every entry, and the defect survives one variable -- the position byte
+
+Three results that bound it, all measured this run:
+
+    threads = 1   351 of 1071 bucket-rows mismatch (pos >= 1, exactly zero)
+    threads = 24  351 of 1071 -- IDENTICAL
+
+Deterministic. Not a race between lanes sharing `L.out`, which was my leading theory (the locks are per-lane-family:
+`in2_gu_np` for gate_up, `in2_dn_lane` for the down, both writing one output buffer).
+
+    SAME e=20   entry0_vs_entry1 maxabs=0.0000e+00   (two entries, same expert, same position)
+    SAME e=100  entry0_vs_entry1 maxabs=0.0000e+00
+
+Two entries differing only in their slot produce identical answers, so the kernel executes and writes for `entry >= 1`. And with
+`n_pos = 1` every entry is correct, while with `n_pos > 1` every entry whose position byte is nonzero returns exactly zero. The one
+input that differs between a working entry and a zeroed one is `(epo >> 24)` in the shader's `gb` -- nothing else in the call changes.
+
+**Instrument lesson: the canary was invalid, and I removed it.** I wrote markers at `y[n_entries*n_out + ex]`, justified as "past the
+floats collect() copies back, so it cannot disturb an answer". That holds within one call and fails across calls: the output buffer is
+reused, so a later call with a larger `n_entries` writes its real answers straight over the marker region. The markers came back as
+`m0=-8454 m1=-18845` -- not dispatches that never ran, but slots already overwritten. So were the echoed `a[gb*8]` and `as_[gb]`
+values. Anything the device must report has to land in a buffer no other call writes: a dedicated binding, not a region carved out of
+a shared one. The canary is gone from `iq1s_group.comp` (recompiled, 37,432 B) so no diagnostic remains in the output buffer.
+
+Default path re-verified after the revert: `id=68014 logit=24.5231`.

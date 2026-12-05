@@ -6761,6 +6761,21 @@ in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\
                         #pragma omp critical(in2_gu_np)
                         { _wok = in2_moe_gpu_group_u(ctx, &L->gate_up, _ix, nb, Xe, Wd, d, n_og3, gty_g, _ex, nb, nb) > 0; }
                         if (_wok) {
+                            { extern float wubu_vk_out_probe(int);
+                              fprintf(stderr, "CANARYW e=%d nb=%d", e, nb);
+                              for (int _k = 0; _k < nb && _k < 8; ++_k)
+                                  fprintf(stderr, " m%d=%.0f", _k, (double) wubu_vk_out_probe(nb * n_og3 + _k));
+                              fprintf(stderr, "  | a[gb*8]:");
+                              for (int _k = 0; _k < nb && _k < 8; ++_k)
+                                  fprintf(stderr, " %.0f", (double) wubu_vk_out_probe(nb * n_og3 + nb + _k));
+                              fprintf(stderr, " | as_[gb]:");
+                              for (int _k = 0; _k < nb && _k < 8; ++_k)
+                                  fprintf(stderr, " %.4f", (double) wubu_vk_out_probe(nb * n_og3 + 2 * nb + _k));
+                              fprintf(stderr, " | t(row0):");
+                              for (int _k = 0; _k < nb && _k < 8; ++_k)
+                                  fprintf(stderr, " %.6g", (double) wubu_vk_out_probe(nb * n_og3 + 3 * nb + _k));
+                              fprintf(stderr, " | Wd[row0]: %.6g %.6g\n",
+                                      (double) Wd[0], (double) Wd[(size_t) n_og3]); }
                             /* DISCRIMINATOR: two entries that are the SAME expert at the SAME position. If entry 1 is
                              * still zero the kernel is not running for ex >= 1 at all; if it equals entry 0 the kernel
                              * runs and the fault is reading a non-zero activation position. Same weights, same
@@ -6782,6 +6797,9 @@ in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\
                                         }
                                         fprintf(stderr, "SAME e=%d entry0_vs_entry1 maxabs=%.4e maxrel=%.3e e0=%.6g e1=%.6g\n",
                                                 e, m2, s2 > 0 ? m2 / s2 : 0.0, (double) _o[0], (double) _o[n_og3]);
+                                        { extern float wubu_vk_out_probe(int);
+                                          fprintf(stderr, "CANARY e=%d n_ents=2 n_out=%d marker0=%.0f marker1=%.0f\n",
+                                                  e, n_og3, (double) wubu_vk_out_probe(2 * n_og3), (double) wubu_vk_out_probe(2 * n_og3 + 1)); }
                                     }
                                     free(_o);
                                 }

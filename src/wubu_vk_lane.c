@@ -1157,6 +1157,13 @@ int wubu_vk_iq_group_union(int64_t id, const void *rows, int ty, int n_rows_tota
 
 /* Waits for the submission begin() made and hands the caller the results. Splitting the two is the point: a layer visit
  * can put half its experts on the card and half on the CPU threads in the same wall time instead of taking turns. */
+/* Reads the output buffer PAST the floats collect() copies back -- the canary region. Returns -1 when unusable so a
+ * missing marker is distinguishable from a marker of value -1. */
+float wubu_vk_out_probe(int i) {
+    if (!L.out_map || i < 0 || i >= (int) (VK_LANE_MAX_ROWS)) return -1.0f;
+    return L.out_map[i];
+}
+
 int wubu_vk_iq_group_collect(float *y) {
     if (!L.iq_pending) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY2 line %d\n", __LINE__); return 0; }
     const double t0 = vk_now();
