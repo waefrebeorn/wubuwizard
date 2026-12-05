@@ -16576,3 +16576,28 @@ distribution -- enough to say the card down does not corrupt the stream today, n
 Where the work actually stands: the card down is correct-in-token-terms and 5.08x faster as a kernel, and it is still far too
 slow to use, because the only integration that works is per-expert dispatch (measured: > 240 s at 16 tokens against 51.9 s).
 The layer-major launch that would make it fast lands on 1 layer of 48 and has resisted three rounds of instrumentation.
+### The ~5 % is quantiser granularity, not the kernel -- and a cross-quantiser oracle cannot decide it
+
+Research first, as ordered. NVIDIA's own NVFP4 paper (arXiv **2509.25149**, "Pretraining Large Language Models with NVFP4")
+defines the format precisely: E2M1 elements, an **E4M3 scale per micro-block**, and a **two-level scheme with an FP32 scale at
+the tensor level**. Our 36-byte block -- 4 e4m3 scale bytes + 32 code bytes -- is the first level of exactly that, which is why
+the bench matches to 1.7e-07. It also explains why both hand decoders written this session disagreed with the file: a factor
+lives in the convention (`ggml`'s `kvalues_mxfp4` is 2x the e2m1 set), and neither decode may be used as an oracle until it is
+pinned against a reference implementation.
+
+The decisive experiment was to make the lane's activation scale per-32 instead of q8_K's per-256 super-block, since the
+engine's CPU dot quantises far finer (`nvfp4_quant_act16` uses 16-element blocks):
+
+    lane per-256 (committed)   DNPAR 5.100e-02   card logit 23.7672   CPU reference 23.5662
+    lane per-32   (experiment) DNPAR 2.927e-02   card logit 23.4048   CPU reference 23.3415
+
+Both numbers moved together, including the reference -- because the gate_up path shares that quantiser. **So the experiment
+cannot be judged against a moving reference, and 5 % was never a kernel defect: it is the distance between two quantisers
+applied to the same row.** The comment that has guarded this function since before this session ("quantising per 32 instead
+moved the logits by about a percent") was right, and reverting restores logit 23.5662 / 5.376 s exactly.
+
+What that leaves is a real methodological hole worth naming: `IN2_DN_PARITY` compares the card against `in2_matvec_quant`,
+which quantises the activation its own way. Any difference between the two numbers is then the sum of a kernel error and a
+quantiser error, and no amount of running separates them. The oracle the card needs is a CPU dot that consumes **the lane's own
+quantised activation bytes** and the same weight blocks -- same inputs in, same arithmetic, only the instruction set different.
+That is the next instrument, and it is the only one that can convict or clear the kernel at DFF = 1152.
