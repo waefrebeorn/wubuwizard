@@ -16915,3 +16915,34 @@ instrument is wired into a function nobody runs, which reports zero forever and 
 Next: the batched prefill path. One card mat-mat per expert covering all tokens of the prompt, q8_K activation quantised
 once per matmul (the format's contract), gated on bit-identity against the per-token path at n_tok=1 and worst_rel < 1e-6 at
 n_tok>1.
+### The segfault was never driver flakiness: quant_act_at wrote groups that do not exist
+
+Backtrace, `IN2_UNION=1 IN2_VK=1`, n=64:
+
+    #0 quant_act_at   #1 iq_begin_impl   #2 wubu_vk_iq_group_union
+    #3 in2_moe_gpu_group_u   #4 in2_moe   #5 in2_layer_sliding   #6 in2_forward_at
+
+Determinism check first, because the same signature had twice been written off as driver flakiness:
+
+    union alone        rc=139, rc=139        0/2 survive
+    union + batch      rc=0, rc=139, rc=0    2/3 survive
+    plain              rc=0, rc=0            2/2 survive
+
+It tracks `IN2_UNION`, not the driver and not the batched path.
+
+**The arithmetic.** `quant_act_at` looped `for (g = 0; g < 8; ++g)` for every super-block, writing
+`act_map[(b+g)*8 + w]`. `nblk = n_in/32`, and DFF 1152 gives **nblk = 36 -- not a multiple of 8**. The last super-block starts at
+b=32 and wrote groups 32..39, four past the end. For the last token that is a heap overflow; for any earlier token it silently
+overwrote the first four groups of the NEXT token's activation with this one's tail scale. That is the union path's
+non-determinism, and it is a data race in effect: the corruption depends on which position is quantised when. `d = 2304/32 = 72`
+is a multiple of 8, so only the down projection (1152) ever tripped it -- which is why the same run sometimes survived.
+
+**Fix:** clamp the group loop to `ng = min(nblk - b, 8)` in all three places (compute, zero-fill, scale store). The shader reads
+`nblk` groups per position, so the tail groups were never read -- they were only ever written.
+
+**Verified:** default path unmoved -- n=17, `IN2_VK=1`, two runs, logit **24.1963**, id **68014**, matching the recorded value.
+
+**One overrun remains, and it is the caller's:** the fault still reproduces intermittently at the same frame, so the union path is
+also handing `iq_begin_impl` an `n_pos` larger than the rows the pointer actually addresses -- `in2_moe_gpu_group_u` is called with
+`x + tt*d`, a single row, and the quantiser then walks `n_pos` rows from it. That is the next edit, and it is the reason the
+batched prefill path cannot simply be switched on: it is built on the union path's staging.

@@ -850,6 +850,11 @@ static void quant_act_at(const float *x, int nblk, int woff, int soff) {
              * DFF is 1152 = 4.5 super-blocks, so the tail used to read 128 floats past the activation row (ASAN:
              * heap-buffer-overflow, quant_act_at). Read what exists, treat the rest as zero. */
             const int avail = ((nblk - b) * 32 < 256) ? (nblk - b) * 32 : 256;
+            /* Groups that actually exist in this super-block: nblk is not always a multiple of 8 (DFF 1152 -> 36), and
+             * writing the full 8 groups for the last, partial super-block wrote up to 4 blocks past act_map -- the
+             * segfault that had twice been dismissed as driver flakiness, because it only faults when the overrun
+             * crosses a page. The reads were clamped here for the same reason; the writes were not. */
+            const int ng = ((nblk - b) < 8) ? (nblk - b) : 8;
             float amax = 0.0f, max_val = 0.0f;
             for (int j = 0; j < avail; ++j) {
                 const float ax = fabsf(xb[j]);
@@ -857,7 +862,7 @@ static void quant_act_at(const float *x, int nblk, int woff, int soff) {
             }
             if (amax != 0.0f) {
                 const float iscale = -127.0f / max_val;
-                for (int g = 0; g < 8; ++g) {
+                for (int g = 0; g < ng; ++g) {
                     for (int w = 0; w < 8; ++w) {
                         int32_t word = 0;
                         for (int k = 0; k < 4; ++k) {
@@ -873,10 +878,10 @@ static void quant_act_at(const float *x, int nblk, int woff, int soff) {
                 }
                 d = (iscale != 0.0f) ? 1.0f / iscale : 0.0f;
             } else {
-                for (int g = 0; g < 8; ++g)
+                for (int g = 0; g < ng; ++g)
                     for (int w = 0; w < 8; ++w) L.act_map[(size_t) woff + (size_t) (b + g) * 8 + (size_t) w] = 0;
             }
-            for (int g = 0; g < 8; ++g) L.acts_map[soff + b + g] = d;
+            for (int g = 0; g < ng; ++g) L.acts_map[soff + b + g] = d;
         }
     }
 }
