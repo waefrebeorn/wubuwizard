@@ -3677,7 +3677,20 @@ int in2_matvec_quant(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off
     const double _q0 = in2_now();
     if (getenv("IN2_EXP_OFF") && t && t->info && strstr(t->info->name, "ffn_gate_up"))
         fprintf(stderr, "EXPOFF off=%lld n_out=%d n_in=%d\n", (long long) elem_off, n_out, n_in);
-    const int rc = in2_matvec_quant_impl(ctx, t, elem_off, x, n_out, n_in, y);
+    /* IN2_CPU_Q8: give the HOST the card's activation quantisation. llama.cpp's IQ matvec takes q8_K activations
+     * (ggml_vec_dot_iq*_q8_K) and this model's weights are IQ*, so the f32 product this path computes by default is more
+     * precise than the format's own reference implementation. Measured: CPU and card disagreed by 1.24e-2 at layer 5 while
+     * agreeing to 1.77e-7 once the activation was round-tripped (IN2_GRP_PARITY_Q8). Off by default until the logit shift
+     * is measured -- a change to every dot in the engine does not become the default because it is tidier. */
+    const float *xa = x;
+    float xq8[4096];
+    if (getenv("IN2_CPU_Q8") && x && t && t->info && n_in > 0 && n_in <= 4096 && (n_in % 256) == 0) {
+        block_q8_K qb[16];
+        quantize_row_q8_K(x, qb, n_in);
+        for (int i = 0; i < n_in; ++i) xq8[i] = (float) qb[i / 256].qs[i % 256] * qb[i / 256].d;
+        xa = xq8;
+    }
+    const int rc = in2_matvec_quant_impl(ctx, t, elem_off, xa, n_out, n_in, y);
     /* IN2_XNAN: NTMAN only covers the nt dispatcher and the LM head does not go through it, so a NaN shows up as
      * all-NaN logits with no record of its origin. Test BITS, not isfinite(): this build is -ffast-math and
      * isfinite()/isnan() constant-fold to false, which is exactly how the first version of this probe missed 2304

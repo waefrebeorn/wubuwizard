@@ -16864,3 +16864,27 @@ can be held to a number instead of an impression.
 
 Next: give the CPU IQ path the same q8_K activation quantisation, so the engine stops measuring itself against a product nobody
 else computes -- and so CPU and card agree to 1e-7 everywhere, including the layers that diverge today.
+### VK's whole footprint on a 4-token run is three nt calls, and the MoE counters are dead
+
+Counters, `IN2_REGION=1`, n=4, same binary:
+
+    CPU   matvec=1561 macs=4540022784 moe_gpu=0 moe_cpu=0 nt_calls=501
+    VK    matvec=1561 macs=4540022784 moe_gpu=0 moe_cpu=0 nt_calls=504
+    MOECALL 40 calls, 2.581 s vs 2.482 s
+
+The work counters are identical to the digit and the card adds three `nt_calls`. Yet layer 5 moves by 1.7e-3 rel. So the
+divergence enters through something the counters do not see -- and they do not see the MoE at all: `moe_gpu` and `moe_cpu`
+are **zero in both modes**, because nothing increments them. Two counters that have never counted have been sitting in the
+summary line as if they measured where the experts run.
+
+`IN2_MVCNT` closes the other door: `gu(2304->2304)=0` in both modes, so the gate_up projection never goes through
+`in2_matvec_quant` either -- the down projection fires 1536 times identically either way. gate_up lives in
+`in2_moe_gpu_gate_up` / `in2_moe_gpu_group`, which is exactly the uninstrumented region.
+
+**And `IN2_CPU_Q8` is inert here**, measured rather than assumed: CPU plain vs CPU with the q8_K activation round-trip gives
+layer 5 maxabs **0.000e+00**, so `in2_matvec_quant` is not on this path at all. The switch stays, env-gated and documented,
+because it is the right gate for the down projection -- but it does not explain layer 5 and it does not become a default.
+
+Next: put the counters where the work is. `moe_gpu`/`moe_cpu` get incremented at the `in2_moe_gpu_*` call sites and at the CPU
+fallback, so "where do the experts run" stops being an opinion. Then force the MoE to CPU on one side and compare layer 5 --
+that is the last uninstrumented site in the layer, and it is where the 1.7e-3 is coming from.
