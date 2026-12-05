@@ -19980,3 +19980,37 @@ against 1.334 s -- a 100x part, and the single largest lever this session has fo
 Not done this turn: `NE` is not in scope at `:1042` (the enclosing function begins before line 800 and its signature must be read
 first), and a blind edit at the end of a long verification chain is how a green tree stops being green. The next action is that one
 read, then the call, then the logit gate -- the down is the last projection still on the CPU and it is 92 % of decode.
+### Wiring the down to the card, one expert at a time: HANGS without a lock, and loses by 8.5x with one
+
+Attempted the recipe recorded in the previous entry -- `in2_dn_card_one()` calling `wubu_vk_q20_group_m(..., &e, 1, d, nb=1, ak, ok, ty)`
+from the decode region's down site (`:1042`, inside `in2_moe_expert_one`), with the CPU line as fallback.
+
+Two failures, both informative:
+
+1. **First build hung.** The lane owns ONE command buffer and ONE fence per context; `in2_moe_expert_one` runs inside an
+   OMP-parallel expert loop, so eight threads entered `vkQueueSubmit`/`vkWaitForFences` on the same fence. The process had to be
+   killed after the cell's 300 s limit. The prefill path already guards its lane call with `#pragma omp critical(in2_dn_lane)`
+   (`:7005`) -- that guard is not decoration, it is required, and the same critical name serialises against the batch path too.
+2. **With the lock, it is wrong AND 8.5x slower:**
+
+        base (CPU)      dn=1.334 s   logit 24.5231   wall 2.95 s
+        one-expert card dn=11.313 s  logit 24.4290   wall 3.97 s
+
+   11.313 s across 192 calls is 59 ms per one-expert dispatch for a 2.65 M MAC matvec, against the 6.56 ms the CPU takes and the
+   51 us the card amortises when it does eight experts at once (409 us for the sweep shape). So the lane's per-call fixed cost --
+   map, upload decision, submit, fence -- is far larger than one expert's arithmetic, and at this granularity it is larger than
+   the CPU path as well. The wrong logit says the single-entry geometry is not producing the row the CPU produces, which is the
+   same geometry problem the union launch had at n_pos=1 (`:7015` records it returning "a different row, ratio 0.30..1.64").
+
+Reverted: `git checkout -- src/wubu_inkling2_fwd.c`, rebuilt, logit 24.5231, dirty 0.
+
+**What this corrects.** The recipe in the previous entry was right about the entry point and wrong about the granularity. The
+signature that matters is `wubu_vk_q20_group_m(file_off, db, rows_tot, n_in, idx, nexp, n_out, nb, A, O, ty)`: it takes `nexp`
+experts AND `nb` positions, so the shape decode needs is **nexp = 8, nb = 1 in ONE dispatch per layer** -- 24 submissions per
+token instead of 192 -- with the eight experts' activations stacked in A and their results in O. That is the same lesson this file
+keeps re-learning at every level: a per-expert call is the wrong unit, and the batching has to happen at the layer body.
+
+Not attempted yet, and the honest order for next time: (a) one dispatch with nexp=8, nb=1, verified against the CPU's down for the
+same eight experts; failing that (b) vectorise the CPU dequant -- 0.37 GMAC/s is ~7 cycles per weight, which says scalar bit
+unpacking, and the engine already reaches 39.5 GMAC/s elsewhere, so the CPU path alone has a 100x headroom that does not need the
+card at all.
