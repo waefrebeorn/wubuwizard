@@ -921,6 +921,18 @@ static _Thread_local long g_iq_calls; static _Thread_local double g_iq_total, g_
  * way to tell a kernel that is slow from a queue round trip that is slow. head is not it either: it reads 837 us because
  * the engine calls begin/collect directly, so the wrapper's entry stamp is stale when begin measures against it. */
 static _Thread_local double g_iq_wait;
+/* Per-visit phase report over the union path (IN2_VK_STATS). The existing VKEXPS block only prints from the exps probe, so the
+ * path the engine actually runs had counters but no reporter. */
+static _Thread_local long g_ph_calls; static _Thread_local double g_ph_wall, g_ph_t0;
+void wubu_vk_iq_phase_report(void) {
+    if (!getenv("IN2_VK_STATS") || !g_ph_calls) return;
+    const double n = (double) g_ph_calls;
+    fprintf(stderr, "VKPH calls=%ld wall=%.1f prep=%.1f rec=%.1f sub=%.1f wait=%.1f copy=%.1f quant=%.1f us/visit\n",
+            g_ph_calls, g_ph_wall / n * 1e6, g_iq_prep / n * 1e6, g_iq_rec / n * 1e6,
+            L.iq_dispatch_s / n * 1e6, g_iq_wait / n * 1e6, g_iq_copy / n * 1e6, g_iq_quant / n * 1e6);
+    fprintf(stderr, "VKPH   head=%.1f pipe=%.1f cache=%.1f ready=%.1f getenv=%.1f (us/visit, inside the visit)\n",
+            g_iq_head / n * 1e6, g_iq_pipe / n * 1e6, g_iq_cache / n * 1e6, g_iq_ready / n * 1e6, g_iq_getenv / n * 1e6);
+}
 int wubu_vk_iq_group(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
                      const int *idx, int n_exps, int n_out, const float *x, float *y) {
     const double e0 = vk_now();
@@ -985,6 +997,7 @@ static int iq_begin_impl(int64_t id, const void *rows, int ty, int n_rows_total,
     /* ASAN caught this as a global-buffer-overflow: g_iq_slot was [5] while slots 5 and 6 (q2_0, nvfp4) exist, so every
      * nvfp4 down call wrote 8 bytes past the array -- in the DECODE path too, not just the probe. */
     { const int _sl = iq_slot(ty); if (_sl >= 0 && _sl < IQ_SLOTS) ++g_iq_slot[_sl]; }
+    g_ph_t0 = vk_now();
     float *y = NULL; (void) y;
     const double tr0 = vk_now();
     if (!wubu_vk_ready()) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY line %d\n", __LINE__); return 0; }
@@ -1134,6 +1147,8 @@ int wubu_vk_iq_group_collect(float *y) {
         if (_wr != VK_SUCCESS) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY2 line %d\n", __LINE__); return 0; } }
     vkResetFences(L.dev, 1, &L.fence);
     L.iq_dispatch_s += vk_now() - t0;
+    g_ph_calls++; g_ph_wall += vk_now() - g_ph_t0;
+    if (getenv("IN2_VK_STATS") && (g_ph_calls % 8) == 0) wubu_vk_iq_phase_report();
     const double tcp = vk_now();
     {   /* HOST_CACHED memory needs the driver told the GPU stopped writing */
         VkMappedMemoryRange mr = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
@@ -1171,6 +1186,8 @@ static VkPipeline pipe_np(int slot) {
     return L.pipeg_np[slot];
 }
 
+/* The MoE visit has four separable costs -- CPU staging, command recording, submit, and the fence wait that contains the GPU
+ * work. Only the fence wait contains the kernel, and splitting them is the only way to tell a slow kernel from a slow hand-off. */
 int wubu_vk_iq_group_np(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
                         const int *idx, int n_exps, int n_out, const float *X, int n_pos, float *Y) {
     /* IN2_GU_NP reaches this entry directly from the grouped gate_up; requiring IN2_VK_EXPS here coupled the kernel to
@@ -1200,9 +1217,11 @@ int wubu_vk_iq_group_np(int64_t id, const void *rows, int ty, int n_rows_total, 
     entry *e = cache_get(id);
     if (!e) { e = cache_upload_iq(id, rows, ty, n_rows_total, n_in); if (!e) return 0; }
     else { L.hits++; if (e->ty != ty || e->n_in != n_in || e->n_rows != n_rows_total) return 0; }
+    const double _t0 = vk_now();
     const int ngroups = n_in / 32;      /* 32-element groups: one activation scale each */
     const int nblocks = n_in / 256;     /* 256-weight blocks: one f16 d each, what the kernel walks */
     for (int p = 0; p < n_pos; ++p) quant_act_at(X + (size_t) p * (size_t) n_in, ngroups, p * ngroups * 8, p * ngroups);
+    const double _t1 = vk_now();
     for (int k = 0; k < n_exps; ++k) L.expo_map[k] = (uint32_t) ((size_t) idx[k] * (size_t) n_out);
     struct { uint32_t n_out, nblk, n_exps, n_pos, astride, asstride, ystride; } pc = {
         (uint32_t) n_out, (uint32_t) nblocks, (uint32_t) n_exps, (uint32_t) n_pos,
@@ -1232,12 +1251,19 @@ int wubu_vk_iq_group_np(int64_t id, const void *rows, int ty, int n_rows_total, 
     vkCmdPushConstants(L.cb, lay, VK_SHADER_STAGE_COMPUTE_BIT, 0, old_pipe ? 12u : (uint32_t) sizeof pc, &pc);
     vkCmdDispatch(L.cb, groups, 1, 1);
     vkEndCommandBuffer(L.cb);
+    const double _t2 = vk_now();
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &L.cb;
+    const double _t3 = vk_now();
     ++g_vk_subs; if (vkQueueSubmit(L.q, 1, &si, L.fence) != VK_SUCCESS) return 0;
     L.iq_dispatches++;
     L.iq_pending = n_pos * n_exps * n_out;
-    return wubu_vk_iq_group_collect(Y);
+    { const int rc = wubu_vk_iq_group_collect(Y); const double _t4 = vk_now();
+      if (getenv("IN2_SPLIT"))
+          fprintf(stderr, "SPLIT np n_pos=%d exps=%d stage=%.4f rec=%.4f sub=%.4f fence=%.4f | gpu_share=%.2f\n",
+                  n_pos, n_exps, _t1 - _t0, _t2 - _t1, _t3 - _t2, _t4 - _t3,
+                  (_t4 - _t3) > 0.0 ? (_t4 - _t3) / ((_t4 - _t0) > 0.0 ? (_t4 - _t0) : 1.0) : 0.0);
+      return rc; }
 }
 
 /* ---- N-stationary expert lane ------------------------------------------------------------------------------------

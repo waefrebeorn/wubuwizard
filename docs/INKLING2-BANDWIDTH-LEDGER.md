@@ -17822,3 +17822,39 @@ even a correct `_ns` has no measured win to offer, and the 8-16x that motivated 
 2. The ~81 ms/token marginal is unexplained. The candidates the reuse experiment actually pointed at are the per-expert dispatch count and
    the per-position CPU activation quantisation -- both unaffected by kernel reuse, and both measurable by splitting the visit's time.
 3. Attention is still per-token matvec; it was never measured separately, and the 1.5-2x end-to-end ceiling rests on that gap.
+### The visit split, measured: GPU is 222 us and everything else is CPU -- and the biggest "per-visit" costs are one-time charges
+
+`IN2_VK_STATS` now prints a per-visit phase report over the union path, which previously had counters but no reporter (`VKPH`). Two
+runs at n=64, same machine, same build:
+
+    union (reuse 1, iq2_group.spv)   48 visits:
+      wall=96061  prep=0.5  rec=32  sub=10745  wait=10724  copy=430  quant=289  (us/visit)
+
+    per-position (iq2_group_np.spv)  3072 visits:
+      wall=1560  prep=0.2  rec=7.2  sub=226.6  wait=221.7  copy=5.5  quant=5.7
+      head=1320  pipe=0.9  cache=0.1  ready=475  getenv=0.0
+
+Three findings, in order of importance:
+
+1. **The union path spends its entire budget re-reading weights.** 512 entries x 10.6 MB of expert weights = ~5.4 GB per visit in
+   10.7 ms, i.e. ~500 GB/s -- the card's bandwidth ceiling, spent once per POSITION because `iq2_group.spv` packs the position into
+   `expo>>24` (reuse 1). The 4-position kernel reads the same weights once for four positions and lands at 8.055 s vs 11.508 s at
+   n=64, a measured **1.43x**, with `wait` falling from 10724 us to 222 us per visit.
+
+2. **`sub` equals `wait` almost exactly** (10745 vs 10724; 226.6 vs 221.7). `vkQueueSubmit` is not slow -- it is blocking on
+   back-pressure from the previous submission. The queue is saturated, so the submit call's duration is a second, independent
+   measurement of GPU execution time. That is a useful instrument and it agrees with `wait`.
+
+3. **`head`/`ready` are amortised one-time costs, not per-visit ones.** `wubu_vk_ready()` returns immediately once `L.state` is set
+   (line 268), so 475 us/visit over 3072 visits is a ~1.5 s Vulkan init spread across the run, and the remaining ~845 us/visit is the
+   cold weight upload. Reading them as per-visit costs would have sent the next optimisation at a function that does nothing after
+   the first call -- the instrument's per-call framing was the trap, not the number.
+
+**Steady state per visit is therefore ~245 us** (rec 7 + sub/wait 222 + copy 6 + quant 6), and the GPU is 222 us of it. At 3072 visits
+that is 0.68 s of GPU work in an 8.055 s run: **the remaining ~7.4 s is CPU work outside the visit plus the amortised upload**, which
+makes the next measurement a fixed-versus-marginal split across prefix lengths, not another kernel change.
+
+**The kernel-level conclusion from this arc is now unambiguous:** going from 4 positions per weight load to 8 (`_ns`) was targeting a
+path the engine does not run, while the engine runs the 1-position kernel. The available win is the one already built and measured --
+**wire the 4-position kernel into the prefill path** (`wubu_vk_iq_group_np` at 4 rows exists at fwd.c:1219 but only inside the
+`IN2_NP_BENCH` probe).
