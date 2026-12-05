@@ -18152,3 +18152,27 @@ activations. Recorded in the skill reference, because it is not discoverable fro
 
 **Consequence for the plan:** fixing NVFP4 unlocks 5 of 18 layers, not all of them, and the 8%-at-n_pos=1 gap is a scale problem, not a
 position problem -- the two must be fixed in that order.
+### NVFP4 gets the proven contract: `nvfp4_gemm_m.comp` (slot 7) -- and the missing piece is the expert table binding
+
+Both existing NVFP4 entries were geometrically wrong, not arithmetically wrong: through `q20_group_m` the card returned zeros, through
+the union launch it returned a different row (per-element ratio 0.30..1.64 at `n_pos=1`, -12.8..+14.0 at `n_pos=2`). Since our decode is
+bit-identical to llama.cpp's `dequant_nvfp4.comp`, the fault had to be the contract.
+
+So slot 7 is `shaders/nvfp4_gemm_m.comp`: **q2_0_gemm_m's contract, byte for byte** -- same six bindings, same 16-byte push, same
+`[expert][pos][n_in]`/`[expert][pos][n_out]` layout, same one-slab-per-n_pos structure, measured at 7.8e-3 absolute / 5e-7 relative on
+ty 42 across `n_pos = 1..121` -- with only the weight decode changed to NVFP4's 36-byte block (two `uvec4` of code, four f32 scales,
+`d*0.5*kvalues_mxfp4`). Wired as `iq_words/iq_blk/iq_elems` entry 7, `iq_spv[7]`, and `iq_slot_m(40) = 7`.
+
+**It still returns zeros, and the canary says why: `expo[]` is not reaching the dispatch.** The probe (ordinal 0, first block) reads
+`row = 0` and `base = 0` where the expert is 43, i.e. `expo[0] = 0` instead of `43 * 2304 = 99072`. With `base = 0` the kernel reads
+expert 0's slab for every call -- which is exactly the "correlated but wrong row" signature, and why the parity ratio looked like a
+slightly-lossy copy rather than noise. `w`/`ws` reach the device (`pw0=6a96e4b4`, scales 64/56/64/72 at upload), so the payload and
+scale bindings are fine and the expert table is the one binding that is not.
+
+The canary itself was a lesson in instrument design: it wrote diagnostics into `y[0..11]`, which is the *output row space*, so rows 1..11
+of the same workgroup overwrote the probes and only `y[0]` survived. **Never stage diagnostics inside an output buffer that other
+work-items also write.** The one value that survived (`y[0] = 1.0 = pc.n_pos`) is what proved the kernel was running at all.
+
+Next: bind the expert table for slot 7's dispatch. `cache_upload_iq` calls `write_set_q` for slot 4 and `write_set_g` for everything
+else, and `write_set_g(e->dsg, e->w, e->ws)` takes no expert argument -- so the table must be written by whatever per-dispatch call the
+slot-5 path uses, and slot 7 is not getting it.

@@ -1,0 +1,106 @@
+#version 450
+// nvfp4_gemm_m.comp -- NVFP4 (ggml type 40) down projection, MULTI-POSITION: one expert slab read serves n_pos tokens.
+//
+// Why this file exists. The two NVFP4 entries that already existed are both wrong by measurement, and neither is a decode
+// error: nvfp4_group.comp decodes bit-identically to llama.cpp's dequant_nvfp4.comp (d*0.5*kvalues_mxfp4[qs[8*sub+l] & 0xF]
+// low, >> 4 high, same four sub-blocks of 16, same doubled table, scale halved on upload). What is wrong is the CONTRACT --
+// push-constant meaning, row base, and how n_pos is spread -- so through q20_group_m it returns zeros and through the union
+// launch it returns a different row (measured ratio per element 0.30..1.64 at n_pos=1, -12.8..+14.0 at n_pos=2: wrong row,
+// not wrong arithmetic).
+//
+// So this kernel keeps the contract that is PROVEN -- q2_0_gemm_m's, measured at 7.8e-3 absolute / 5e-7 relative across
+// n_pos = 1..121 -- and changes only the weight decode. Same six bindings, same 16-byte push, same
+// [expert][pos][n_in] / [expert][pos][n_out] layout, same one-slab-per-n_pos structure.
+//
+// Block layout (ggml type 40): 36 B per 64 weights -- d[4] UE4M3 scales, one per 16-element sub-block, then qs[32] packed
+// E2M1. Byte qs[s*8 + m] holds element s*16 + m in the LOW nibble and s*16 + m + 8 in the HIGH nibble. cache_upload_iq
+// stores W = 8 words (32 code bytes) per block and dstride = 4 floats (the UE4M3 scales already converted to f32, halved
+// so the doubled kvalues table below lands on the true value).
+
+#ifndef SPLIT
+#define SPLIT 4
+#endif
+#ifndef MAXPOS
+#define MAXPOS 32            /* positions in registers per pass; ROWS_PER_WG*SPLIT*MAXPOS*4 B = 4 KB of shared */
+#endif
+#define ROWS_PER_WG 8
+layout(local_size_x = SPLIT * ROWS_PER_WG, local_size_y = 1, local_size_z = 1) in;
+
+/* 32 code bytes per 64-weight block = two uvec4, so block b starts at p4[(row*nblk + b) * 2]. */
+layout(set = 0, binding = 0) readonly buffer Wpack { uvec4 p4[]; };
+/* four f32 scales per block (converted UE4M3, halved) */
+layout(set = 0, binding = 1) readonly buffer Wd    { float wd[]; };
+/* [expert][pos][n_in]: expert e, position m at (e * n_pos + m) * n_in. */
+layout(set = 0, binding = 2) readonly buffer Xf    { float xf[]; };
+/* Bindings 4/5 rather than 3/4: the set layout is the IQ group's six, where 3 is the per-32 scale the IQ kernels need. */
+layout(set = 0, binding = 4) writeonly buffer Yout { float y[];  };   /* [expert][pos][n_out], same indexing as Xf */
+layout(set = 0, binding = 5) readonly buffer Expo  { uint expo[]; };
+
+layout(push_constant) uniform PC { uint n_rows; uint nblk; uint n_out; uint n_pos; } pc;
+
+shared float red[ROWS_PER_WG][SPLIT][MAXPOS];
+
+/* E2M1 code -> magnitude, DOUBLED (so the halved scale above yields the true value). */
+const float kv[16] = float[16](0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0,
+                               0.0, -1.0, -2.0, -3.0, -4.0, -6.0, -8.0, -12.0);
+
+void main() {
+    const uint row_in_wg = gl_LocalInvocationID.x / SPLIT;
+    const uint lane      = gl_LocalInvocationID.x % SPLIT;
+    const uint ordinal   = gl_WorkGroupID.x * ROWS_PER_WG + row_in_wg;
+    if (ordinal >= pc.n_rows) { return; }
+
+    const uint npos   = pc.n_pos;
+    const uint expert = ordinal / pc.n_out;
+    const uint orow   = ordinal % pc.n_out;
+    const uint row    = expo[expert] + orow;
+    const uint base   = row * pc.nblk;
+    const uint stride = pc.nblk << 6;                 /* elements per activation vector */
+
+    for (uint m0 = 0u; m0 < npos; m0 += uint(MAXPOS)) {
+        const uint nm = min(uint(MAXPOS), npos - m0);
+        float acc[MAXPOS];
+        for (uint m = 0u; m < nm; ++m) { acc[m] = 0.0; }
+
+        for (uint b = lane; b < pc.nblk; b += SPLIT) {
+            const uint bo = base + b;
+            const uvec4 pa = p4[bo * 2u];          /* code bytes  0..15 : sub-blocks 0 and 1 */
+            const uvec4 pb = p4[bo * 2u + 1u];     /* code bytes 16..31 : sub-blocks 2 and 3 */
+            const vec4  sd = vec4(wd[bo * 4u], wd[bo * 4u + 1u], wd[bo * 4u + 2u], wd[bo * 4u + 3u]);
+            float w[64];
+            for (uint j = 0u; j < 64u; ++j) {
+                const uint s  = j >> 4;            /* sub-block: 16 weights each */
+                const uint k  = j & 15u;           /* within the sub-block */
+                const uint m  = k & 7u;            /* byte within the sub-block's 8 bytes */
+                const uint hi = k >> 3;            /* 0 = low nibble, 1 = high nibble */
+                uint u0, u1;
+                if      (s == 0u) { u0 = pa.x; u1 = pa.y; }
+                else if (s == 1u) { u0 = pa.z; u1 = pa.w; }
+                else if (s == 2u) { u0 = pb.x; u1 = pb.y; }
+                else              { u0 = pb.z; u1 = pb.w; }
+                const uint word = (m < 4u) ? u0 : u1;
+                const uint sh   = (m & 3u) * 8u + (hi << 2);
+                const uint q    = (word >> sh) & 0xFu;
+                w[j] = kv[q] * sd[s];
+            }
+            const uint xb = (expert * npos + m0) * stride + (b << 6);
+            for (uint m = 0u; m < nm; ++m) {
+                const uint xm = xb + m * stride;
+                float a = acc[m];
+                for (uint j = 0u; j < 64u; ++j) { a = fma(w[j], xf[xm + j], a); }
+                acc[m] = a;
+            }
+        }
+
+        for (uint m = 0u; m < nm; ++m) { red[row_in_wg][lane][m] = acc[m]; }
+        barrier();
+        if (lane == 0u) {
+            for (uint m = 0u; m < nm; ++m) {
+                float s = 0.0;
+                for (uint i = 0u; i < SPLIT; ++i) { s += red[row_in_wg][i][m]; }
+                y[(expert * npos + m0 + m) * pc.n_out + orow] = s;
+            }
+        }
+        barrier();
+    }
+}

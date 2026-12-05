@@ -6788,19 +6788,16 @@ in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\
                         /* ty 40 (NVFP4) needs the UNION launch, not q20_group_m: that entry speaks q2_0's push contract
                          * and nvfp4_group.comp speaks epos/n_entries. The union takes epos[] = the expert SLOT per
                          * (position, entry); one expert over nb positions is epos[i] = 0 with n_entries = nb. */
-                        int _rc;
-                        if (_dnty == 40) {
-                            int *_ep = (int *) malloc(sizeof(int) * (size_t) (nb > 0 ? nb : 1));
-                            /* epos carries the POSITION of each entry, not the expert slot: the file's own identity check is
-                             * epos[p*got+k] == p. Filling it with zeros made every entry read position 0's activations. */
-                            if (_ep) { for (int _i = 0; _i < nb; ++_i) _ep[_i] = _i; }
-                            _rc = (_ep && in2_moe_gpu_group_u(ctx, &L->down, &_e1, 1, Ae, Oe, DFF, d, _dnty,
-                                                              _ep, nb, nb) > 0) ? 0 : -1;
-                            free(_ep);
-                        } else {
-                            _rc = wubu_vk_q20_group_m(L->down.file_offset, db_dn_grp, (int) ((size_t) NE * (size_t) d),
-                                                      DFF, &_e1, 1, d, nb, Ae, Oe, _dnty);
-                        }
+                        /* ONE contract for both types: q20_group_m's, proven at 5e-7 on ty 42. nvfp4_gemm_m.comp (slot 7)
+                         * is that same kernel with the 36-byte block decode, so ty 40 no longer goes through the union
+                         * launch, whose geometry returned a different row (ratio 0.30..1.64 at n_pos=1). */
+                        const int _rc = wubu_vk_q20_group_m(L->down.file_offset, db_dn_grp, (int) ((size_t) NE * (size_t) d),
+                                                           DFF, &_e1, 1, d, nb, Ae, Oe, _dnty);
+                        if (getenv("IN2_DN_PARITY2")) { static int _rcp; if (_dnty == 40 && _rcp < 5) { ++_rcp;
+                            fprintf(stderr, "DNRC rc=%d ty=%d nb=%d y=[%.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f %.1f]\n",
+                                    _rc, _dnty, nb, (double) Oe[0], (double) Oe[1], (double) Oe[2],
+                                    (double) Oe[3], (double) Oe[4], (double) Oe[5], (double) Oe[6],
+                                    (double) Oe[7], (double) Oe[8], (double) Oe[9], (double) Oe[10], (double) Oe[11]); } }
                         if (getenv("IN2_DN_WHY")) { static int _once; if (!_once) { _once = 1;
                             fprintf(stderr, "DNWHY rc=%d ty=%d DFF=%d d=%d rows_tot=%d e=%d nb=%d\n", _rc,
                                     L->down.info ? L->down.info->ggml_type : -1, DFF, d,
@@ -6818,18 +6815,24 @@ in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\
                         if (_ref && in2_matvec_quant_nt(ctx, &L->down, (int64_t) e * d * DFF, Ae, nb, d, DFF, _ref)
                                      == WUBU_INKLING2_OK) {
                             double _ma = 0.0, _mr = 0.0; int _at = -1;
+                            double _rs = 0.0, _rmin = 1e300, _rmax = -1e300; long _rn = 0;
                             for (int _i = 0; _i < nb * d; ++_i) {
                                 const double _df = fabs((double) Oe[_i] - (double) _ref[_i]);
                                 if (_df > _ma) { _ma = _df; _at = _i; }
                                 const double _r = _df / (fabs((double) _ref[_i]) + 1e-9);
                                 if (_r > _mr) _mr = _r;
+                                if (fabs((double) _ref[_i]) > 1e3) {
+                                    const double _q = (double) Oe[_i] / (double) _ref[_i];
+                                    _rs += _q; ++_rn;
+                                    if (_q < _rmin) _rmin = _q; if (_q > _rmax) _rmax = _q;
+                                }
                             }
                             #pragma omp critical(in2_dn_par2)
                             { static int _o3, _bad; ++_o3;
                               if (_ma > 0.05 && _bad < 8) { ++_bad;
-                                fprintf(stderr, "DNPAR2-ALARM call=%d e=%d nb=%d ty=%d maxabs=%.4e at=%d gpu=%.5f cpu=%.5f\n",
-                                        _o3, e, nb, _dnty, _ma, _at, (double) Oe[_at < 0 ? 0 : _at],
-                                        (double) _ref[_at < 0 ? 0 : _at]); } }
+                                fprintf(stderr, "DNPAR2-ALARM call=%d e=%d nb=%d ty=%d maxabs=%.4e ratio mean=%.5f min=%.5f max=%.5f n=%ld\n",
+                                        _o3, e, nb, _dnty, _ma, (_rn ? _rs / (double) _rn : 0.0),
+                                        (_rn ? _rmin : 0.0), (_rn ? _rmax : 0.0), _rn); } }
                         }
                         free(_ref);
                     }

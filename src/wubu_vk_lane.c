@@ -39,16 +39,16 @@
  * only slot whose kernel takes an f32 activation (the CPU's dot_row_q2_0 does, and this must match it token for token). */
 /* slot 5 is the MULTI-POSITION Q2_0 down kernel (q2_0_gemm_m): same block layout as slot 4, same six-binding layout,
  * its 4th push word carries n_pos instead of the always-zero ybase. */
-static const int iq_words[7] = { 16, 16, 20, 12, 4, 4, 8 };   /* iq2_xxs, iq2_xs, iq2_s, iq1_s, q2_0, q2_0 multi-pos, nvfp4 */
-static const int iq_blk[7]   = { 66, 74, 82, 50, 18, 18, 36 };
+static const int iq_words[8] = { 16, 16, 20, 12, 4, 4, 8, 8 };   /* .., q2_0, q2_0 multi-pos, nvfp4, nvfp4 multi-pos */
+static const int iq_blk[8]   = { 66, 74, 82, 50, 18, 18, 36, 36 };
 /* ONE owner for the slot count. It was a literal 7 in three places and 5 in the counter's declaration, so the counter
  * walked 8 bytes past its array on every nvfp4 (slot 6) call -- ASAN: global-buffer-overflow, wubu_vk_lane.c:919. */
-#define IQ_SLOTS 7
+#define IQ_SLOTS 8
 long g_iq_slot[IQ_SLOTS];
-static const int iq_elems[IQ_SLOTS] = { 256, 256, 256, 256, 64, 64, 64 };
-static const char *const iq_spv[7] = {
+static const int iq_elems[IQ_SLOTS] = { 256, 256, 256, 256, 64, 64, 64, 64 };
+static const char *const iq_spv[8] = {
     "shaders/iq2_group.spv", "shaders/iq2xs_group.spv", "shaders/iq2s_group.spv", "shaders/iq1s_group.spv",
-    "shaders/q2_0_gemm.spv", "shaders/q2_0_gemm_m.spv", "shaders/nvfp4_group.spv"
+    "shaders/q2_0_gemm.spv", "shaders/q2_0_gemm_m.spv", "shaders/nvfp4_group.spv", "shaders/nvfp4_gemm_m.spv"
 };
 /* Batched (4-row) variants, same slot order. IQ1_S and IQ2_S decode signs inside their grid words, so they cannot use the
  * xxS-shaped POS_MAIN; IQ1_S has its own position main (IQ1S_POS_MAIN in the generator) which decodes the 12-word block
@@ -67,7 +67,7 @@ static int iq_slot(int ty) {
  * slot 5 is q2_0_gemm_m.spv, the same block layout with the n_pos loop. Routing n_pos > 1 work through slot 4 is a silent
  * coverage hole -- position 0 correct, every later position zero -- so the choice has to be made on n_pos, not on type alone. */
 static int iq_slot_m(int ty) {
-    switch (ty) { case 42: return 5; case 40: return 6; default: return iq_slot(ty); }
+    switch (ty) { case 42: return 5; case 40: return 7; default: return iq_slot(ty); }
 }
 
 static double vk_now(void) {
@@ -850,6 +850,10 @@ static entry *cache_upload_iq(int64_t id, const void *rows, int ty, int n_rows, 
             memcpy(dstw + (size_t) b * (size_t) W, blk + 2, (size_t) (W * 4));   /* 64, 64, 80 or 48 bytes */
         }
     }
+    if (getenv("IN2_UP_DBG") && ty == 40) { static int _u; if (_u < 2) { ++_u;
+        fprintf(stderr, "UP40 slot=%d W=%d BB=%d nbblk=%d dstride=%d pw0=%08x pw1=%08x ps0=%g ps1=%g ps2=%g ps3=%g\n",
+                slot, W, BB, nb256, dstride, (unsigned) pw[0], (unsigned) pw[1],
+                (double) ps[0], (double) ps[1], (double) ps[2], (double) ps[3]); } }
     const double up0 = vk_now();
     entry *e = stage_pack(id, ty, n_rows, n_in, nb256, pw, ps, wbytes, sbytes);
     L.iq_upload_s += vk_now() - up0;
