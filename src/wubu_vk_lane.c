@@ -1697,7 +1697,13 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
      * submission". The driver tolerated it; the fence then never signalled and the queue wedged silently. */
     entry *ed = cache_get(dn_id);
     if (!ed) ed = cache_upload_iq(dn_id, dn_rows, 42, dn_rows_total, n_act);
-    if (!ed || ed->ty != 42 || ed->n_in != n_act || ed->n_rows != dn_rows_total) return -10;
+    if (!ed || ed->ty != 42 || ed->n_in != n_act || ed->n_rows != dn_rows_total) {
+        if (getenv("IN2_MOE_CHAIN_DBG"))
+            fprintf(stderr, "CHAINMISS dn_id=%lld have{ty=%d n_in=%d n_rows=%d} want{ty=42 n_in=%d n_rows=%d}\n",
+                    (long long) dn_id, ed ? ed->ty : -1, ed ? ed->n_in : -1, ed ? (int) ed->n_rows : -1,
+                    n_act, (int) dn_rows_total);
+        return -10;
+    }
     VkPipeline dnp = pipe_for(4);
     if (dnp == VK_NULL_HANDLE) return -11;
 
@@ -1705,7 +1711,13 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
     if (!iq_begin_impl(gu_id, gu_rows, ty, gu_rows_total, n_in, idx, NULL, n_exps, 1, n_out, x)) return -9;
     L.iq_pending = 0;                                  /* this entry does its own wait */
 
-    if (!ed || ed->ty != 42 || ed->n_in != n_act || ed->n_rows != dn_rows_total) return -10;
+    if (!ed || ed->ty != 42 || ed->n_in != n_act || ed->n_rows != dn_rows_total) {
+        if (getenv("IN2_MOE_CHAIN_DBG"))
+            fprintf(stderr, "CHAINMISS dn_id=%lld have{ty=%d n_in=%d n_rows=%d} want{ty=42 n_in=%d n_rows=%d}\n",
+                    (long long) dn_id, ed ? ed->ty : -1, ed ? ed->n_in : -1, ed ? (int) ed->n_rows : -1,
+                    n_act, (int) dn_rows_total);
+        return -10;
+    }
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     vkBeginCommandBuffer(A.cb, &bi);
     {   /* The gate_up ran in the PREVIOUS submission. Queue order makes the two execute in order but does not, by

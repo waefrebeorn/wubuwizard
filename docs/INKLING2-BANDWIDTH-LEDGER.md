@@ -15238,3 +15238,45 @@ path my notes record as producing "eight zero tokens"; it is worse than that -- 
 That makes `wubu_vk_moe_chain` the single highest-value fix in the engine: 60 ms of every 104 ms token is MoE, the GPU chain for
 it exists, and it is currently unusable. Even a 3x MoE improvement takes the token to ~64 ms (15.6 tok/s), which is the
 difference between 8.6 h and 5.3 h for 300k tokens.
+
+### Why the Vulkan MoE chain declines: `dn_id` collides, and a second latent defect sits on the same line
+
+Instrumented the -10 branch of `wubu_vk_moe_chain` (wubu_vk_lane.c:1700/1708 -- the same condition twice, the second check
+redundant because `ed` is unchanged between them). First run with `IN2_MOE_CHAIN_DBG=1`:
+
+    CHAINMISS dn_id=7531271616 have{ty=22 n_in=2304 n_rows=294912} want{ty=42 n_in=1152 n_rows=294912}
+
+`cache_get` is an exact `id ==` scan, so an entry really does exist under the down tensor's key -- **holding the gate_up slab**
+(ty=22, n_in=2304). The ids are built asymmetrically in fwd.c:
+
+    const int64_t gid = 0x9A0000000000LL | (L->gate_up.info->data_offset >> 6);   /* namespaced */
+    wubu_vk_moe_chain(gid, ..., (int64_t) L->down.file_offset, dbase, dn_rows, d, eo);  /* RAW */
+
+So the gate_up key lives in a private namespace and the down key lives in the raw-offset namespace where other entries already
+are. Layers 0-20 succeed, layer 21 finds the wrong entry and returns -10, the caller falls through to the per-expert path, and the
+process then stops making progress (rc=124 at 290 s). **This is why 60 ms of every 104 ms token is still on the CPU.**
+
+Second defect, same line, not yet triggered because `ed` was non-NULL:
+
+    if (!ed) ed = cache_upload_iq(dn_id, dn_rows, 42, dn_rows_total, n_act);
+
+`cache_upload_iq(int64_t id, const void *rows, ...)` -- `dn_rows` is an **int** (294912) passed where a row pointer belongs, and
+ty=42 has no cache slot, so the call would either read address 294912 or return NULL. Either the argument should be `dbase`, or
+the down slab is meant to arrive through a different path; as written it cannot work. **Fix the id namespace first, and this line
+becomes live.**
+
+### What the outside world is doing on the same model (x.com/lemonDefi1/status/2129015890247028917)
+
+SGLang + RadixArk NVFP4 + DFlash2 speculative decoding, Qwen4-35B-A3B (the same 35B total / ~3B active shape, with QSA + HC + PLE
+-- the architecture this tree implements), concurrency 1:
+
+    RTX 5090            512.1 tok/s
+    RTX PRO 6000        435.7 tok/s
+    DGX Spark           104.1 tok/s
+    16 GB Blackwell     ~102   tok/s   (via Paged Experts -- the 35B on a 16 GB card)
+
+**Ours: 9.65 tok/s on an 8 GB RTX 5050 Laptop.** DGX Spark is the honest comparator, not the 5090: same memory class, ~10.8x faster.
+No excuse-making: three of their four levers are already present here in some form -- NVFP4 has a dequantiser
+(wubu_dequant_fp4.c, type 40), the MTP draft is correct to rank 1 at 67% acceptance but is not wired into a verify loop, and
+expert streaming exists. What is missing is the Vulkan MoE chain that would stop 60% of the token landing on the CPU -- which is
+exactly the defect above.
