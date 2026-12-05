@@ -18206,3 +18206,35 @@ at prefix 128 -- 11.060 s and `logit=-nan`, which is why that flag has never bee
 
 **State of the goal:** the down projection -- 93% of expert time -- is correct on the card for both quant types at every batch size tried.
 It is not yet *faster*, and the remaining blocker is now the gate_up card path (NaN), not the down.
+### gate_up is 67.7% of the batch path's expert work and it is on the CPU; `gu_np` is broken in a third way
+
+With the down now correct on the card, `PARTS` for `IN2_MOE_BATCH IN2_DN_GROUP` at prefix 128 reads:
+
+    PARTS share : gu=67.7% act=1.5% dn=30.2% acc=0.0%   (of 63.851 s of expert work)
+    gen[0] id=68014 logit=22.7864  14.529s wall
+
+So the wall the down solved (93% under the per-token path) is *gate_up* under the batched path, and `in2_moe_gpu_gate_up` is not
+serving it.
+
+Two facts about `gu_np` (the 32-column kernel) found while chasing its NaN:
+
+1. **`iq2_group_np.comp` accumulates in a `vec4`** -- `acc + vec4(g8p(..ab), g8p(..ab+st), g8p(..ab+2st), g8p(..ab+3st))` -- so it
+   writes exactly FOUR positions, not 32. The host chunked by 32 (`i0 += 32`, `m = min(32, nb-i0)`) and copied all `m` rows out,
+   so positions 4..31 came from `malloc` garbage. The byte accounting two lines below already knew: `(nb + 3) / 4`, "one row-set per
+   4-token chunk". Chunk fixed to 4 (and buffers to 4 rows).
+2. **It still returns NaN**, and not because of the chunk: for a given expert the kernel returns `Y = [-3.569e+19, nan, nan]` from
+   finite, small inputs (`X = [-1.47, -1.221, -0.6694]`) while the very next expert returns plausible values. Huge-then-NaN from
+   finite inputs is an out-of-range read, so some experts address rows past the packed buffer. A NaN scan on the gate_up output names
+   it precisely: **row 0, column 1**, experts 1 and 50 here, repeated at `i0=0` and `i0=4`.
+
+The path that already works is one line below the broken block: `in2_moe_gpu_gate_up`, reached whenever `_gu_gpu` is false, which is the
+call the per-token default uses and which gives `23.0697`. **Next concrete step: route gate_up through `in2_moe_gpu_group_u` with
+`epos[i] = i` and `n_pos = nb`, exactly the shape that works for the down, instead of repairing the np kernel's row addressing.**
+
+Measured table, prefix 128 (`IN2_DN_PARITY2` silent for all of these down runs, i.e. <5e-6):
+
+    default                            23.0697   12.961 s
+    MOE_BATCH                          23.0219   15.782 s
+    MOE_BATCH + DN_GROUP               22.7864   14.529 s
+    MOE_BATCH + GU_NP                  -nan      12.687 s
+    MOE_BATCH + GU_NP + DN_GROUP       23.1105   63.620 s

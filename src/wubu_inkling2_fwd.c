@@ -6710,12 +6710,17 @@ in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\
             int _gu_gpu = 0;
             if (gu_np && gubase_g && nb >= 2) {
                 const int n_og = 2 * DFF;
-                float *X4 = (float *) malloc(sizeof(float) * (size_t) 32 * (size_t) d);
-                float *Y4 = (float *) malloc(sizeof(float) * (size_t) 32 * (size_t) n_og);
+                /* Four rows, not 32: iq2_group_np.comp accumulates in a vec4 (astride, ss, 2*astride, 3*astride), so it
+                 * writes exactly four positions and leaves the rest untouched. The byte accounting below already knew this
+                 * ("one row-set per 4-token chunk", (nb+3)/4) while the loop stepped by 32 -- so positions 4..31 of Y4 were
+                 * malloc garbage, memcpy'd straight into the gate_up output: -nan at prefix 128, the reason gu_np was never
+                 * a default. */
+                float *X4 = (float *) malloc(sizeof(float) * (size_t) 4 * (size_t) d);
+                float *Y4 = (float *) malloc(sizeof(float) * (size_t) 4 * (size_t) n_og);
                 if (X4 && Y4) {
                     _gu_gpu = 1;
-                    for (int i0 = 0; i0 < nb && _gu_gpu; i0 += 32) {
-                        const int m = (nb - i0) < 32 ? (nb - i0) : 32;
+                    for (int i0 = 0; i0 < nb && _gu_gpu; i0 += 4) {
+                        const int m = (nb - i0) < 4 ? (nb - i0) : 4;
                         for (int i = 0; i < m; ++i) {
                             const int src = i0 + (i < m ? i : m - 1);   /* the kernel always writes four rows */
                             memcpy(X4 + (size_t) i * d, Xe + (size_t) src * d, sizeof(float) * (size_t) d);
@@ -6725,13 +6730,26 @@ in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\
                         /* one command buffer, one fence: the expert loop is parallel */
                         #pragma omp critical(in2_gu_np)
                         {
-                            _gu_gpu = (wubu_vk_iq_group_np(gurid_g, gubase_g, gty_g, gur_g, d, &e1, 1, n_og,
-                                                           X4, m, Y4) > 0);
+                            const int _gr = wubu_vk_iq_group_np(gurid_g, gubase_g, gty_g, gur_g, d, &e1, 1, n_og,
+                                                                X4, m, Y4);
+                            _gu_gpu = (_gr > 0);
+                            if (getenv("IN2_GU_NP_DBG")) { static int _gd; if (_gd < 3) { ++_gd;
+                                fprintf(stderr, "GU_NP e=%d m=%d ret=%d ty=%d Y=[%.4g %.4g %.4g %.4g] X0=%.4g\n",
+                                        e, m, _gr, gty_g, (double) Y4[0], (double) Y4[1],
+                                        (double) Y4[n_og], (double) Y4[n_og + 1], (double) X4[0]); } }
                         }
                         if (_gu_gpu)
                             for (int i = 0; i < m; ++i)
                                 memcpy(Ge + (size_t) (i0 + i) * n_og, Y4 + (size_t) i * n_og,
                                        sizeof(float) * (size_t) n_og);
+                        if (getenv("IN2_GU_NP_DBG")) {
+                            int _bad = -1;
+                            for (int _i = 0; _i < nb * n_og; ++_i) if (!isfinite((double) Ge[_i])) { _bad = _i; break; }
+                            if (_bad >= 0) { static int _b3; if (_b3 < 4) { ++_b3;
+                                fprintf(stderr, "GU_NP-NAN e=%d i0=%d m=%d row=%d col=%d X=[%.4g %.4g %.4g] Y=[%.4g %.4g %.4g]\n",
+                                        e, i0, m, _bad / n_og, _bad % n_og, (double) X4[0], (double) X4[1],
+                                        (double) X4[d - 1], (double) Y4[0], (double) Y4[1], (double) Y4[2]); } }
+                        }
                     }
                 }
                 free(X4); free(Y4);
