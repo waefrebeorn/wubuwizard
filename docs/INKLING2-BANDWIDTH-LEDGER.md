@@ -17308,3 +17308,36 @@ with the fan-out caveat already recorded; the stride arithmetic for a multi-posi
 **Next step, revised:** measure `_np`'s split between decode and dot on one block. If decode dominates, N=8 pays and `_ns` earns
 its place as an extension; if it does not, `_ns` is deleted and `_np` is re-examined instead of duplicated. That measurement
 decides whether the file I added last commit should exist.
+### The deciding measurement: _np's marginal cost per token is FLAT in n, which is a per-chunk slab re-read
+
+MoE time only (`MOECALL`, 40 calls per run), union path, same expert set:
+
+    n=4    total 3.915 s   0.979 s/token
+    n=8    total 2.867 s   0.358 s/token
+    n=16   total 3.631 s   0.227 s/token
+    n=32   total 4.923 s   0.154 s/token
+
+Two-point fit on n=16/32: `total = 2.338 s + 0.0808 s * n`. It predicts n=8 at 2.98 s against 2.87 s measured, so the line holds
+from n=8 up; n=4 sits above it (fixed staging dominates).
+
+**The marginal term is what matters, and it is flat at ~81 ms/token.** If decode dominated, marginal would already be amortised
+and the batch would get cheaper per token; if reads dominated per 4-position chunk, marginal would be
+`slab / 4` per token -- constant in n. That is exactly what is measured. So the cost is **one slab read per four positions**, and
+that is the term an N=8 or N=16 kernel divides by 2 or 4.
+
+**Therefore `iq2_group_ns` earns its place -- as an extension, not a new design**, and the honest bar is now explicit: at the same
+n_tok, `_ns` at N=8 must halve the marginal term against `_np` at N=4, i.e. ~40 ms/token instead of ~81. If it does not, the
+marginal is not slab reads and both the shader and my model of it are wrong.
+
+**The fixed 2.34 s is its own problem and is not addressed by any of this.** It is upload/staging per run and it dominates small
+n -- at n=4 it is most of the 3.9 s. A 64-token prefill pays 2.34 s of it to save 5 s of marginal, which is why the union path
+only ever looked competitive at large n and why the CPU path wins at small n regardless of N.
+
+**Also note what the earlier in-shader experiment does and does not say.** The header records "4-byte loads measured 64.58 GB/s and
+a decode-skipped variant measured the same, i.e. the LOAD COUNT was the floor" -- that was measured on the 1-row shape and it is
+consistent with what is measured here: loads dominate, not decode. So N=8 helps by cutting LOADS (fewer passes over the slab),
+not by amortising the IQ decode. The distinction matters because it says where the ceiling is: with N=16 the marginal can fall
+by 4x at most, and never below the once-per-slab cost the whole layer's experts need.
+
+Next: wire `_ns` (pipe_ns + wubu_vk_iq_group_ns per the recorded contract), then the A/B at equal n_tok against `_np`, gated on
+the marginal falling toward 40 ms/token AND parity on the same expert set.
