@@ -15420,3 +15420,33 @@ Why not, from the code:
 So the prefill fix is not a new kernel -- it is the M>1 decomposition applied *inside* the expert bucket: one slab, 330
 tokens, one GEMM. WuBuTiling's own finding points the same way from the other side ("at M=1 the tiled kernel is the wrong
 decomposition", 3x on the table); our MoE is doing M=1 work 330 times inside a structure that already has the bucket.
+### The expert-major lane is not the prefill fix: measured 1.47x SLOWER at 330 tokens
+
+The bucketed MoE (`in2_moe_batch`, lane 1) is gated behind `getenv("IN2_MOE_BATCH")` **and** `n_tok >= 64`, and its comment records
+it as measured at 0.60-0.66x. That was measured at B = 4..32, where 8-of-256 routing leaves ~1 token per expert. At 330 tokens the
+average bucket is ~10 tokens, so it was worth re-testing:
+
+    baseline (lane 3, per-token)   30.951 s    logit 22.8112
+    IN2_MOE_BATCH=1                45.472 s    logit 22.8434   1.47x SLOWER
+    + IN2_MOE_BATCH_FORCE=1        46.120 s    logit 22.8434
+
+The verdict holds at long prompts, so the switch is not the fix and does not need trying again. Note the logit moves (22.8112 ->
+22.8434): different accumulation order, not a silent corruption, but it means the two lanes are not bit-comparable and any gate
+must fix which lane it expects.
+
+`IN2_REACH` states the path plainly: a 330-token prefill prints **126,720 x `REACH lane=3`** (exactly 330 x 48 layers x 8 slots)
+and **zero** `lane=1`. Prefill is per-(token, slot) work, 330 times.
+
+### What the prefill gap actually is
+
+    ours       per layer-token   1.23 ms     (prefill 330 tokens in 31 s)
+    ours       per layer-token   1.25 ms     (decode, prefix 8)
+    llama.cpp  per layer-token   0.042 ms    (pp512 495.89 t/s = 2.0 ms/token)
+
+Decode is only 1.2x behind per layer-token, which is the 2.1x overall decode gap. Prefill is **30x** behind per layer-token: llama.cpp
+exploits M = 330 and we do not, in either lane. The bucketed lane tries to and loses on overhead (allocator traffic, gather/scatter,
+and buckets of ~10 tokens), the panel GEMM that would do it properly (`in2_iq2_panel_gemm8`) only covers `ty == 16` while our
+experts are **17 and 22**, and the multi-token row kernel refuses `nt > 16`.
+
+So the fix is a real M>1 GEMM for expert types 17/22 -- the same decomposition our own int8 GEMM now does at 598.7 G MAC/s, blocked
+on the per-16 affine in `wubu_k_repack` (a single int32 accumulate over the row cannot carry a scale that changes every 16 values).
