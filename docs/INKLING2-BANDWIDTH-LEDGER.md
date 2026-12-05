@@ -18830,3 +18830,31 @@ as `VKPH creates=/fails=/spv_fails=`, so the next time a pipeline is suspected t
 Open and now precisely bounded: at n=32 the steady state is ~3 ms per visit against ~0.5 ms of device execution. The lane is single
 flight by construction -- one command buffer, one fence (`wubu_vk_lane.c:167`) -- so that gap is submit/wait serialisation, and it is
 the next target.
+### perf says the time is the driver and the waits, not a kernel: ~13 % in condition waits, ~26 % in glcore, ~45 % in kernel frames
+
+`perf record -g -F 400` over a one-token run, aggregated by dso+symbol:
+
+    9.07 %  pthread_cond_timedwait      (waiting)
+    4.02 %  __GI___lll_lock_wake        (waiting)
+    6.93 %  libnvidia-glcore  [vkps] Update      \
+    6.93 %  libnvidia-glcore  0xabc3c6            |  ~26 % driver, including gettimeofday polling at 4 %
+    4.02 %  libnvidia-glcore  gettimeofday@plt   /
+    ~45 %  kernel frames (the nvidia module: ioctl and GPU waits)
+    ~2  %  our own code
+
+Every kernel this project has spent its time tuning -- the AVX2 down, the union gate_up, the Q2_0 group -- is inside that last 2 %. The
+runtime is submission cost, fence waits and driver pipeline-state updates, which is exactly what a single-flight lane (one command
+buffer, one fence, `wubu_vk_lane.c:167`) is guaranteed to produce.
+
+This is also the honest answer to a question I have been circling for hours: the Vulkan Q2_0 down measures 232 GFLOPS in isolation and
+does not improve the engine, because at 100 us of device time per call the *call* is 1 ms and the kernel is 10 % of it. Optimising
+below the call boundary cannot show up end to end.
+
+Two instrument notes, because both misled me before the profiler settled it: `VKPH head` cannot be trusted when its own components sum
+to less than 1 % of it (it is charged from `g_iq_entry` at `:1064` and the only untimed block in between is `cache_upload_iq`), and the
+`[vkps]` frames are the driver re-doing pipeline state, not shader creation -- `creates=4 fails=0` proves creation is one-time.
+
+The fix that follows from the evidence is the one the Vulkan docs prescribe and forbid the opposite: a ring of command buffers and
+fences (`MAX_FRAMES_IN_FLIGHT`, docs.vulkan.org/guide/latest/profiling: "calling vkQueueSubmit frequently with small amounts of work is
+a major performance killer ... use a ring buffer of fences"), so the CPU never drains the queue per call. Fewer round trips, or none
+per expert, is the only lever that can move a runtime that is 98 % driver and wait.
