@@ -88,6 +88,12 @@ extern int wubu_vk_matvec_tiled(long long, const void *, int, int, int, const fl
 /* The group/collect/Q2_0 entries had NO declaration here at all, so five call sites were implicit (warnings that C11
  * only tolerates by extension). Declared weak with the header's exact types: same reason as the three above. */
 extern int wubu_vk_iq_group_begin(int64_t, const void *, int, int, int, const int *, int, int, const float *) __attribute__((weak));
+extern int wubu_vk_iq_supports(int) __attribute__((weak));
+static int in2_iq_supports(int ty)
+{
+    /* Weak: without the lane this must decline rather than claim support. */
+    return wubu_vk_iq_supports ? wubu_vk_iq_supports(ty) : 0;
+}
 extern int wubu_vk_iq_group_np(int64_t, const void *, int, int, int, const int *, int, int, const float *, int, float *);
 extern int wubu_vk_iq_group_union(int64_t, const void *, int, int, int, const int *, const int *, int, int, int,
                                   const float *, float *) __attribute__((weak));
@@ -1133,7 +1139,7 @@ static int in2_moe_gpu_group_u(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *i
      * write zeros at every index (measured: maxrel = 1.0000 exactly, gpu=0 for nb=2,3,4, logit 26.5541), which is the same
      * "accept work you cannot do" failure this file has been bitten by before. Serving ty 42 needs an upload path for 18-byte
      * blocks plus a dispatch that limits rows to the experts in THIS visit -- until then it declines and the CPU answers. */
-    if (getenv("IN2_VK_EXPS") && (ty == 16 || ty == 17 || ty == 22 || ty == 19 || ty == 40) && got > 0 && got <= 8 &&
+    if (getenv("IN2_VK_EXPS") && in2_iq_supports(ty) && got > 0 && got <= 8 &&
         n_out > 0 && d > 0 && t && t->info) {
         const double _m0 = in2_now();
         const unsigned char *vbase = wubu_inkling2_map_ptr(ctx, t);

@@ -19031,3 +19031,39 @@ Union numerics, for the record: `IN2_UNION` differs from the default at every si
 n=32 23.9543 vs 24.2218) but the argmax token is `68014` in all six runs, so the shift is activation-quantisation noise (~0.3 on a
 logit of 24), not a systematic error. It is also slower (8.372 s vs 5.542 s at n=32), which is consistent with the contention story:
 the union removes device calls but not the 24-thread lock queue around them.
+### De-hardcoding pass: the slot table became one owner, geometry is asked of gguf_reader, push sizes are derived
+
+The lane described each kernel format with FIVE parallel arrays -- `iq_words[8]`, `iq_blk[8]`, `iq_elems[8]`, `iq_spv[8]` and
+`iq_spv_np[5]` -- of two different lengths, plus two `switch` statements keyed on the type. That is the structure the revolver
+skill calls out: a shape restated in several places is worse than a magic number, because nothing notices when they disagree.
+They did disagree: slot 2 (iq2_s) had a NULL np shader while the array that would have noticed had five entries, and the np
+dispatch bounded itself with a literal `slot > 4`, so slot 5 -- the q2_0 MULTI-POSITION kernel -- was unreachable from the very
+path that exists to launch multi-position work.
+
+Now one table, one row per slot, carrying everything a slot needs:
+
+    typedef struct { const char *name; int ty; int words; const char *spv; const char *spv_np; } iq_slot_t;
+
+with the block geometry NOT stated in it: `iq_elems_of()` asks `gguf_block_elems(ty)` and `iq_blk_of()` asks
+`gguf_raw_size(ty, elems)` -- the owners in `gguf_reader.c` that already publish "82 bytes per 256 weights" and friends. The
+lane is no longer a second place that knows a block's size.
+
+Push-constant sizes: there were four hardcoded ranges (16, 16, 28, 12 bytes) against kernels that read 4 to 20 WORDS. The two
+16-byte group layouts were narrower than `iq2s`'s 20-word block -- the undefined behaviour this ledger logged once before as
+"a push-constant range smaller than the shader's block is UB the driver may paper over". The group layouts now take
+`iq_pc_bytes()`, computed as the widest word count in the table times four, so adding a format with a wider block cannot leave
+the layout too narrow. The 28- and 12-byte ranges are the np PC4 and the activation kernel, each exactly its own block, and were
+left alone.
+
+The caller's type list `(ty == 16 || ty == 17 || ty == 22 || ty == 19 || ty == 40)` was a second owner of "what this lane runs",
+and it omitted 42 -- the down. It now calls `wubu_vk_iq_supports(ty)`, which asks the slot table (weak-linked, declining when
+the lane is absent).
+
+Verification, because a rewritten description of a kernel is guilty until it produces the same numbers:
+
+    n=8  id=68014 logit=24.5231     (unchanged)
+    n=32 id=68014 logit=24.2218     (unchanged)
+
+and the hardcoding ratchet now COVERS these two files instead of stopping at nine quant modules: baseline frozen at 202, then
+tightened to 192 by this pass (`wubu_vk_lane.c` 32 -> 22; `wubu_inkling2_fwd.c` 141, untouched so far). `make test_quant_literals`
+passes and still proves it can go red. The remaining 141 in the host path are the next ratchet, not a claim that they are fine.

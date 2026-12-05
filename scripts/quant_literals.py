@@ -39,6 +39,10 @@ SCOPE = [
     "src/wubu_q4k_m.c",
     "src/safetensors_reader.c",
     "src/wubu_sd_ops.c",
+    # The Vulkan lane and the MoE host path carry block geometry too: slot tables, expert caps, position counts. They were
+    # outside this budget, so a literal added there was invisible to the only check that can see it.
+    "src/wubu_vk_lane.c",
+    "src/wubu_inkling2_fwd.c",
 ]
 
 

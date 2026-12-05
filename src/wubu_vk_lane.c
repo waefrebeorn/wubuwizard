@@ -39,26 +39,47 @@
  * only slot whose kernel takes an f32 activation (the CPU's dot_row_q2_0 does, and this must match it token for token). */
 /* slot 5 is the MULTI-POSITION Q2_0 down kernel (q2_0_gemm_m): same block layout as slot 4, same six-binding layout,
  * its 4th push word carries n_pos instead of the always-zero ybase. */
-static const int iq_words[8] = { 16, 16, 20, 12, 4, 4, 8, 8 };   /* .., q2_0, q2_0 multi-pos, nvfp4, nvfp4 multi-pos */
-static const int iq_blk[8]   = { 66, 74, 82, 50, 18, 18, 36, 36 };
+typedef struct {
+    const char *name;      /* for diagnostics: a mismatch names the format, not just a number */
+    int ty;                /* the ggml type whose geometry this slot uses: bytes and elements come from gguf_reader */
+    int words;             /* push-constant words the kernel reads: the layout MUST cover the max of these */
+    const char *spv;       /* single-position kernel */
+    const char *spv_np;    /* multi-position kernel, NULL when the format has none yet */
+} iq_slot_t;
+
+/* ONE row per slot. These were five parallel arrays (iq_words, iq_blk, iq_elems, iq_spv, iq_spv_np) of two different
+ * lengths, so a format could be added to four of them and silently not the fifth -- which is how slot 2 (iq2_s) ended up
+ * with a NULL np entry and slot 5 (the q2_0 multi-position kernel) became unreachable from the np dispatch, whose bound was
+ * a literal 4. A slot cannot be selected now without its shape and its shaders travelling with it. */
+static const iq_slot_t iq_slots[8] = {
+    { "iq2",    16, 16, "shaders/iq2_group.spv",     "shaders/iq2_group_np.spv"   },
+    { "iq2xs",  17, 16, "shaders/iq2xs_group.spv",   "shaders/iq2xs_group_np.spv" },
+    { "iq2s",   22, 20, "shaders/iq2s_group.spv",    NULL                         },
+    { "iq1s",   19, 12, "shaders/iq1s_group.spv",    "shaders/iq1s_gemm_m.spv"    },
+    { "q2_0",   42,  4, "shaders/q2_0_gemm.spv",     NULL                         },
+    { "q2_0m",  42,  4, "shaders/q2_0_gemm_m.spv",   NULL                         },
+    { "nvfp4",  40,  8, "shaders/nvfp4_group.spv",   NULL                         },
+    { "nvfp4m", 40,  8, "shaders/nvfp4_gemm_m.spv",  NULL                         },
+};
+/* Derived, never restated: the widest push-constant block any slot reads, as bytes. Every group layout must cover this or
+ * a shader reads past the declared range -- undefined behaviour the driver has been papering over. */
+static uint32_t iq_pc_bytes(void) {
+    static uint32_t sz;
+    if (!sz) { int m = 0; for (int i = 0; i < 8; ++i) if (iq_slots[i].words > m) m = iq_slots[i].words; sz = (uint32_t) m * 4u; }
+    return sz;
+}
+#define IQ_WORDS(s)   (iq_slots[(s)].words)
+/* Geometry is ASKED of its owner (gguf_reader.c), never restated here: bytes = gguf_raw_size() at one block. */
+static int iq_elems_of(int s) { return gguf_block_elems(iq_slots[s].ty); }
+static int iq_blk_of(int s)   { return (int) gguf_raw_size(iq_slots[s].ty, iq_elems_of(s)); }
+#define IQ_BLK(s)     iq_blk_of(s)
+#define IQ_ELEMS(s)   iq_elems_of(s)
+#define IQ_SPV(s)     (iq_slots[(s)].spv)
+#define IQ_SPV_NP(s)  (iq_slots[(s)].spv_np)
 /* ONE owner for the slot count. It was a literal 7 in three places and 5 in the counter's declaration, so the counter
  * walked 8 bytes past its array on every nvfp4 (slot 6) call -- ASAN: global-buffer-overflow, wubu_vk_lane.c:919. */
 #define IQ_SLOTS 8
 long g_iq_slot[IQ_SLOTS];
-static const int iq_elems[IQ_SLOTS] = { 256, 256, 256, 256, 64, 64, 64, 64 };
-static const char *const iq_spv[8] = {
-    "shaders/iq2_group.spv", "shaders/iq2xs_group.spv", "shaders/iq2s_group.spv", "shaders/iq1s_group.spv",
-    "shaders/q2_0_gemm.spv", "shaders/q2_0_gemm_m.spv", "shaders/nvfp4_group.spv", "shaders/nvfp4_gemm_m.spv"
-};
-/* Batched (4-row) variants, same slot order. IQ1_S and IQ2_S decode signs inside their grid words, so they cannot use the
- * xxS-shaped POS_MAIN; IQ1_S has its own position main (IQ1S_POS_MAIN in the generator) which decodes the 12-word block
- * once and multiplies it against four activation rows. IQ2_S still has none. */
-static const char *const iq_spv_np[5] = {
-    /* slot 3 was iq1s_group_np.spv, which returns -3.569e+19 then NaN for some experts at every position count tried.
-     * iq1s_gemm_m.spv is generated from iq1s_group.comp (one owner for the ternary grid) with the decode hoisted out
-     * of the position loop, so a 32-group is decoded once and applied to n_pos activation rows. */
-    "shaders/iq2_group_np.spv", "shaders/iq2xs_group_np.spv", NULL, "shaders/iq1s_gemm_m.spv", NULL
-};
 float ue4m3_to_f32(unsigned char);   /* owner: wubu_dequant_fp4.c */
 static int iq_slot(int ty) {
     switch (ty) { case 16: return 0; case 17: return 1; case 22: return 2; case 19: return 3; case 42: return 4;
@@ -69,6 +90,10 @@ static int iq_slot(int ty) {
 /* Slot for a MULTI-POSITION dispatch. iq_slot() maps 42 -> 4, which is q2_0_gemm.spv and only ever writes position 0;
  * slot 5 is q2_0_gemm_m.spv, the same block layout with the n_pos loop. Routing n_pos > 1 work through slot 4 is a silent
  * coverage hole -- position 0 correct, every later position zero -- so the choice has to be made on n_pos, not on type alone. */
+/* The caller used to restate the handled types as a literal list (16 || 17 || 22 || 19 || 40), which is a second owner:
+ * adding a format to the table left that list stale, and 42 was exactly the type it omitted. Ask the table. */
+int wubu_vk_iq_supports(int ty) { return iq_slot(ty) >= 0; }
+
 static int iq_slot_m(int ty) {
     switch (ty) { case 42: return 5; case 40: return 7; default: return iq_slot(ty); }
 }
@@ -461,7 +486,7 @@ int wubu_vk_ready(void) {
      * VUID-vkCmdPushConstants-offset-01795 on all 672 pushes of a 16-token run, and VUID-...-layout-07987 at pipeline
      * creation (shader block [0,16] outside layout range [0,8]). A layout range may be larger than a shader's block, so
      * 16 still admits the 8-byte single-position shaders. */
-    VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 16 };
+    VkPushConstantRange pcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, iq_pc_bytes() };
     VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
     pli.setLayoutCount = 1; pli.pSetLayouts = &L.dsl; pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &pcr;
     if (vkCreatePipelineLayout(L.dev, &pli, NULL, &L.pl) != VK_SUCCESS) return vk_fail("pipeline layout", -1);
@@ -512,7 +537,7 @@ int wubu_vk_ready(void) {
         if (vkCreateDescriptorSetLayout(L.dev, &gl, NULL, &L.dslg) != VK_SUCCESS) return vk_fail("group set layout", -1);
         /* 16, not 12: the Q2_0 kernel carries an output row offset in its fourth word. A 12-byte push inside a 16-byte
          * range is legal, so the four IQ group kernels keep their own 12-byte blocks and share this layout. */
-        VkPushConstantRange gpcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 16 };
+        VkPushConstantRange gpcr = { VK_SHADER_STAGE_COMPUTE_BIT, 0, iq_pc_bytes() };
         VkPipelineLayoutCreateInfo gpli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
         gpli.setLayoutCount = 1; gpli.pSetLayouts = &L.dslg;
         gpli.pushConstantRangeCount = 1; gpli.pPushConstantRanges = &gpcr;
@@ -794,7 +819,7 @@ static long g_pipe_creates, g_pipe_fails, g_spv_fails;
 static VkPipeline pipe_for(int slot) {
     if (L.pipeg[slot] != VK_NULL_HANDLE) return L.pipeg[slot];
     __atomic_fetch_add(&g_pipe_creates, 1, __ATOMIC_RELAXED);
-    VkShaderModule sh = load_spv(iq_spv[slot]);
+    VkShaderModule sh = load_spv(IQ_SPV(slot));
     if (sh == VK_NULL_HANDLE) { __atomic_fetch_add(&g_spv_fails, 1, __ATOMIC_RELAXED); return VK_NULL_HANDLE; }
     VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
     cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -829,7 +854,7 @@ static VkPipeline pipe_tiled(void) {
 static entry *cache_upload_iq(int64_t id, const void *rows, int ty, int n_rows, int n_in) {
     const int slot = iq_slot(ty);
     if (slot < 0 || L.cache_n >= VK_LANE_CACHE) return NULL;
-    const int W = iq_words[slot], BB = iq_blk[slot], nb256 = n_in / iq_elems[slot];
+    const int W = IQ_WORDS(slot), BB = IQ_BLK(slot), nb256 = n_in / IQ_ELEMS(slot);
     /* IQ2_XS keeps its 8 sub-scale bytes out of the payload (they do not divide into 32-bit words evenly with qs), so
      * its kernel reads three float slots per block -- d, then the two words through floatBitsToUint. Every other format
      * carries its scales inside the payload and needs one. */
@@ -1035,7 +1060,7 @@ static int iq_begin_impl(int64_t id, const void *rows, int ty, int n_rows_total,
     if (n_pos <= 0 || n_pos > VK_LANE_MAX_POS) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY line %d\n", __LINE__); return 0; }
     /* Per-format block size, not a hard-coded 256: q2_0 and nvfp4 count 64-element blocks, so a legitimate 1152-wide
      * expert row (1152 % 256 == 128) was rejected here and every nvfp4 visit silently fell back to the CPU. */
-    if (n_in <= 0 || n_in > VK_LANE_MAX_IN || (n_in % iq_elems[slot])) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY line %d\n", __LINE__); return 0; }
+    if (n_in <= 0 || n_in > VK_LANE_MAX_IN || (n_in % IQ_ELEMS(slot))) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY line %d\n", __LINE__); return 0; }
     if (n_out <= 0 || n_rows_total <= 0 || n_rows_total > VK_LANE_MAX_ROWS) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY line %d\n", __LINE__); return 0; }
     /* The output size, NOT the weight size: a layer-major launch writes n_entries x n_out rows (512 x 2304 = 1.18 M),
      * while each expert's weights are n_out rows. Conflating them declined every batch launch, and because this function
@@ -1087,7 +1112,7 @@ static int iq_begin_impl(int64_t id, const void *rows, int ty, int n_rows_total,
         L.expo_map[k] = (uint32_t) (((uint32_t) (epos ? epos[k] : 0) << 24) | ((uint32_t) idx[k] * (uint32_t) n_out));
 
     /* nblk is per-format: the iq formats count 256-element blocks, q2_0 and nvfp4 count 64-element ones. */
-    const int blk_elems = iq_elems[slot];
+    const int blk_elems = IQ_ELEMS(slot);
     struct { uint32_t n_out, nblk, n_exps; } pc = { (uint32_t) n_out, (uint32_t) (n_in / blk_elems), (uint32_t) n_entries };
     /* The grid must be derived from the SAME rows-per-workgroup the pipeline was compiled with. nvfp4_group.comp uses
      * ROWS_PER_WG 4 while the older shaders use 8: dispatching with 8 here covered 288 x 4 = 1152 of 2304 rows and left the
@@ -1197,7 +1222,7 @@ int wubu_vk_iq_group_collect(float *y) {
  * Same expert set, same submission, four activation rows. The stride fields are the only new state: astride words per
  * row in the q8_0 staging buffer, asstride scales per row, ystride floats per row in the output. */
 static VkPipeline pipe_np(int slot) {
-    if (slot < 0 || slot > 4 || !iq_spv_np[slot]) return VK_NULL_HANDLE;
+    if (slot < 0 || slot >= IQ_SLOTS || !IQ_SPV_NP(slot)) return VK_NULL_HANDLE;
     if (L.pipeg_np[slot] != VK_NULL_HANDLE) return L.pipeg_np[slot];
     if (L.plg_np == VK_NULL_HANDLE) {
         VkPushConstantRange r = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 28 };
@@ -1206,7 +1231,7 @@ static VkPipeline pipe_np(int slot) {
         pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &r;
         if (vkCreatePipelineLayout(L.dev, &pli, NULL, &L.plg_np) != VK_SUCCESS) { L.plg_np = VK_NULL_HANDLE; return VK_NULL_HANDLE; }
     }
-    VkShaderModule sh = load_spv(iq_spv_np[slot]);
+    VkShaderModule sh = load_spv(IQ_SPV_NP(slot));
     if (sh == VK_NULL_HANDLE) return VK_NULL_HANDLE;
     VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
     cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
