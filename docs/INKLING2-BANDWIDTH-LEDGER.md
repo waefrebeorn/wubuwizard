@@ -16427,3 +16427,21 @@ called it. That is the next thing to read: `cache_upload_iq`'s ty40 branch, chec
 block or forwards the file's raw blocks.
 
 Default path re-verified on the same build: **logit 23.5662 / 4.19 s** (4 tokens), unchanged.
+### Half the rows were never computed: the grid used the wrong rows-per-workgroup
+
+The lane derived its dispatch from `VK_LANE_ROWS_WG 8` while `shaders/nvfp4_group.comp` is compiled with `ROWS_PER_WG 4`:
+
+    per = (n_out + 8 - 1) / 8 = 288 groups, and each group covers 4 rows = 1152 of 2304
+
+So the nvfp4 group kernel wrote HALF the down rows and left the rest untouched -- which reads as a huge parity error whose worst
+element sits at the end (index 2296), not as the coverage hole it is. Same defect the bench had, where it once printed a fake
+10.9x because half the rows came back zero.
+
+     before   maxrel 1.303e+00   at 2296   logit 19.7704
+     after    maxrel 5.100e-02   at 1712   logit 23.7672   (reference 23.5662)
+
+25x closer, still not equal. 5 percent is far too large for q8 activation rounding (0.1-1 percent), so a second, smaller
+disagreement remains -- most likely the tail super-block: DFF = 1152 is 4.5 x 256, so the last scale covers only 128 of its
+256 elements and the lane and the CPU dot may not treat that partial block identically.
+
+Default path re-verified on the same build: logit 23.5662 / 4.24 s (4 tokens), unchanged.

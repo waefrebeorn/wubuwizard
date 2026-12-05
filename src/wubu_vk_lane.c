@@ -23,6 +23,7 @@
 #define VK_LANE_MAX_OUT   (4u * 1024u * 1024u)  /* output rows one launch may write: n_entries x n_out, 512 x 2304 = 1.18 M */
 #define VK_LANE_MAX_IN    (16 * 1024)
 #define VK_LANE_CACHE     512            /* distinct tensors held resident */
+#define VK_LANE_ROWS_WG_NV4 4            /* must match ROWS_PER_WG in shaders/nvfp4_group.comp (default 4) */
 #define VK_LANE_ROWS_WG   8              /* must match ROWS_PER_WG in q8_gemm.comp and in every iq *_group.comp */
 #define VK_LANE_MAX_EXPS  8              /* experts visited per layer-visit */
 /* Staging for the multi-position down GEMM (q2_0_gemm_m): the same expert set but n_pos tokens' activations and results.
@@ -994,7 +995,12 @@ static int iq_begin_impl(int64_t id, const void *rows, int ty, int n_rows_total,
     /* nblk is per-format: the iq formats count 256-element blocks, q2_0 and nvfp4 count 64-element ones. */
     const int blk_elems = iq_elems[slot];
     struct { uint32_t n_out, nblk, n_exps; } pc = { (uint32_t) n_out, (uint32_t) (n_in / blk_elems), (uint32_t) n_entries };
-    const uint32_t per = (uint32_t) ((n_out + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG);
+    /* The grid must be derived from the SAME rows-per-workgroup the pipeline was compiled with. nvfp4_group.comp uses
+     * ROWS_PER_WG 4 while the older shaders use 8: dispatching with 8 here covered 288 x 4 = 1152 of 2304 rows and left the
+     * other half untouched, which reads as a huge parity error ending at the last row instead of as the coverage hole it is.
+     * (The bench had this same defect and it once printed a fake 10.9x.) */
+    const uint32_t rwg = (slot == 6) ? (uint32_t) VK_LANE_ROWS_WG_NV4 : (uint32_t) VK_LANE_ROWS_WG;
+    const uint32_t per = (uint32_t) ((n_out + rwg - 1) / rwg);
     const uint32_t groups = (uint32_t) n_entries * per;
 
     if (getenv("IN2_UNION_DBG")) {
