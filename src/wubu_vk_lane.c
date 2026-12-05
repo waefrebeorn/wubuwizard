@@ -29,7 +29,7 @@
  * 4 MB host-cached in, 4 MB device-local. The output buffer (VK_LANE_MAX_ROWS*4*VK_MULTI_MAX = 10.5 MB) already covers
  * 113 positions x 8 experts x 2304 outputs, so only the input pair needs the multiplier. */
 #define VK_LANE_POS_SHARE 8
-#define VK_LANE_MAX_POS   4              /* positions (tokens) one union launch may serve */
+#define VK_LANE_MAX_POS   16             /* positions (tokens) one union launch may serve */
 #define VK_LANE_MAX_ENTRIES (VK_LANE_MAX_EXPS * VK_LANE_MAX_POS)   /* expert entries in a union launch */
 /* Payload words and source bytes per 256-weight block, indexed by the format's slot. The card reads the block as it
  * sits in the file: no dequantise, no re-quantise, so the bytes moved are the bytes the file has. */
@@ -920,7 +920,9 @@ static int iq_begin_impl(int64_t id, const void *rows, int ty, int n_rows_total,
     const int slot = iq_slot(ty);
     if (slot < 0 || n_entries <= 0 || n_entries > VK_LANE_MAX_ENTRIES) return 0;
     if (n_pos <= 0 || n_pos > VK_LANE_MAX_POS) return 0;
-    if (n_in <= 0 || n_in > VK_LANE_MAX_IN || (n_in % 256)) return 0;
+    /* Per-format block size, not a hard-coded 256: q2_0 and nvfp4 count 64-element blocks, so a legitimate 1152-wide
+     * expert row (1152 % 256 == 128) was rejected here and every nvfp4 visit silently fell back to the CPU. */
+    if (n_in <= 0 || n_in > VK_LANE_MAX_IN || (n_in % iq_elems[slot])) return 0;
     if (n_out <= 0 || n_rows_total <= 0 || n_rows_total > VK_LANE_MAX_ROWS) return 0;
     if ((size_t) n_entries * (size_t) n_out > (size_t) VK_LANE_MAX_ROWS) return 0;
     if (getenv("IN2_VK_CALLS")) {

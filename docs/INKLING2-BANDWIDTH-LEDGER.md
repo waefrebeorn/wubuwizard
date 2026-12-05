@@ -16051,3 +16051,28 @@ The 64-token prefill now reads 9.40-9.43 s where the interleaved baseline earlie
 CLOSED and an identical token/logit. That is machine drift, not a regression -- several runs today sit ~1.1 s above the
 interleaved pairs measured hours ago -- and it is why any A/B from here has to be interleaved in the same session, not compared
 against a number from earlier in the day.
+### Two real guards were blocking nvfp4 from the lane, and the card now reproduces the engine exactly -- but whole-tensor upload makes it slower
+
+Two hard-coded guards, both invisible because they fail silently as "declined":
+
+1. `VK_LANE_MAX_POS 4` against `got = 8` -- an 8-expert union launch could never fit. Raised to 16.
+2. `if (n_in % 256) return 0` in `iq_begin_impl`, i.e. the lane hard-coded the iq formats' 256-element block. NVFP4 blocks
+   are 64 elements, so a legitimate 1152-wide expert row (1152 % 256 == 128) was rejected and every nvfp4 visit fell back to
+   the CPU. Now `n_in % iq_elems[slot]`, which is 256 for the iq formats (identical behaviour) and 64 for q2_0/nvfp4.
+
+With both fixed the card ACCEPTS the down projection (`rcb == 0`) and the result is exactly right on real weights:
+
+    IN2_DN_UNION_VK=1   id=68014  logit=23.2879   -- identical to the CPU path, same token, same logit
+
+That is the first end-to-end correctness evidence for `nvfp4_group.comp` on the model's own weights with the engine's own
+quantised activations, not a synthetic bench.
+
+**And it is slower: 12.36 s vs 9.33 s**, with `nvfp4 calls` doubling 17.6 M -> 35.0 M. The cause is the upload, and the numbers
+say so plainly: the lane caches by tensor id and `cache_upload_iq` uploads `n_rows_total = 294,912` rows, i.e. ~170 MB of
+payload plus ~42 MB of scales PER LAYER for nvfp4 (the whole 256-expert down tensor), against ~11.9 MB for the eight experts
+actually used. Forty-eight layers of that does not fit in 8 GB, so it thrashes. IN2_DN_UNION_VK stays off by default; the
+guards stay fixed because they were bugs either way.
+
+Next step is therefore the per-expert-slice upload: upload only `idx[]`'s rows, key the cache on the slice, and keep the same
+union dispatch. 11.9 MB per call is ~14x less traffic than the whole-tensor path, which is what the measured 2.47x kernel win
+needs to show up.
