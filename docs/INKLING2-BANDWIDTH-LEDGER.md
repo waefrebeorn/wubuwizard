@@ -16545,3 +16545,34 @@ activation quantiser, `in2_matvec_quant`'s convention, or my own DNPAR denominat
 the bench has now shown to be the misleading metric). The next measurement is a three-way on one row -- card, CPU dot, and an
 f32-exact dequantised dot -- because two of those three agreeing is what tells us which one is the deviant. Comparing the card
 to a single CPU oracle can only ever tell us they differ, never which is right.
+### Three-way dot on one row: my own decoder is the untrustworthy one, and the card passes the token gate
+
+At the worst element (il=5, e=0, row 1712):
+
+    exact (hand-decoded e4m3 x e2m1, f64)   -5868.58402
+    card  (nvfp4 group kernel)             -15603.4668     |d| 9.735e+03
+    cpu   (in2_matvec_quant)               -17552.7969     |d| 1.168e+04
+
+Neither agrees with the hand decode, and the two hand decoders written this session (this one and the bench's) disagree with
+each other as well. Two independent decoders producing two different wrong answers is not evidence about the row -- it is
+evidence that the on-disk e4m3/e2m1 scale-and-nibble CONVENTION is unverified here. ggml's own table (`kvalues_mxfp4`) is
+{0,1,2,3,4,6,8,12}, exactly 2x the e2m1 set {0,0.5,1,1.5,2,3,4,6}, so a constant factor hides inside whichever convention a
+reader assumes, and the ledger should stop treating either hand decode as an oracle until the convention is pinned against a
+reference implementation.
+
+What the three-way does settle is negative and useful: the card is NOT the outlier by a factor, it sits between the hand decode
+and the CPU dot, and the bench has already shown the same kernel matching its own CPU dot to 1.7e-07 at this exact shape. So
+the kernel computes a correct q8 x nvfp4 dot and the engine's `in2_matvec_quant` is doing something else.
+
+**The token gate, which is the bar that matters:**
+
+    seed 9707   ref id=68014   card id=68014
+    seed 1234   ref id=1234    card id=1234
+    seed   55   ref id=68014   card id=68014
+
+3 of 3 identical. The logit still differs (23.7672 vs 23.5662), so this is agreement at the argmax, not equality of the
+distribution -- enough to say the card down does not corrupt the stream today, not enough to promise it never drifts.
+
+Where the work actually stands: the card down is correct-in-token-terms and 5.08x faster as a kernel, and it is still far too
+slow to use, because the only integration that works is per-expert dispatch (measured: > 240 s at 16 tokens against 51.9 s).
+The layer-major launch that would make it fast lands on 1 layer of 48 and has resisted three rounds of instrumentation.

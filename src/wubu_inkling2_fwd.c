@@ -931,6 +931,29 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                                     /* Is the same dot, but with the 128-element tail of the activation zeroed, closer to the
                                      * card? DFF = 1152 = 4.5 x 256, so the tail is exactly one partial super-block: if the
                                      * card ignores it, this comparison will fit far better than the full one. */
+                                    /* Third opinion: decode this row's e4m3 scales + e2m1 nibbles ourselves and dot in f64.
+                                     * Comparing the card to one CPU oracle can only show they differ; with three numbers,
+                                     * whichever pair agrees is the truth. No code shared with either side. */
+                                    {
+                                        extern float ue4m3_to_f32(unsigned char b);
+                                        static const float CB[16] = { 0,0.5f,1,1.5f,2,3,4,6, 0,-0.5f,-1,-1.5f,-2,-3,-4,-6 };
+                                        const unsigned char *dwb = (const unsigned char *) wubu_inkling2_map_ptr(ctx, &L->down);
+                                        if (dwb && wi >= 0 && wi < d) {
+                                            const size_t rbb = (size_t) (DFF / 64) * 36;
+                                            const unsigned char *rw = dwb + ((size_t) e * (size_t) d + (size_t) wi) * rbb;
+                                            double ex = 0;
+                                            for (int j = 0; j < DFF; ++j) {
+                                                const int bb = j >> 6, wj = j & 63;
+                                                const unsigned char *blk = rw + (size_t) bb * 36;
+                                                const float s_ = ue4m3_to_f32(blk[wj >> 4]);
+                                                const unsigned char by = blk[4 + (wj >> 1)];
+                                                const int nib = (wj & 1) ? (by >> 4) : (by & 0xF);
+                                                ex += (double) CB[nib] * (double) s_ * (double) ak[j];
+                                            }
+                                            fprintf(stderr, "DNPAR-3WAY at=%ld exact=%.9g card=%.9g cpu=%.9g | card-exact=%.3e cpu-exact=%.3e\n",
+                                                    wi, ex, ok[wi], ref[wi], fabs((double) ok[wi] - ex), fabs((double) ref[wi] - ex));
+                                        }
+                                    }
                                     float *akt = (float *) malloc(sizeof(float) * (size_t) DFF);
                                     float *ref2 = (float *) malloc(sizeof(float) * (size_t) d);
                                     if (akt && ref2) {
