@@ -19835,3 +19835,43 @@ Thread mapping is now exhausted as a lever: SPLIT {1,2,4,9} x ROWS {3,8,16,32,64
 left is the DATA LAYOUT, which is an upload-side change and not a shader edit: repack at `cache_upload_iq` so that consecutive
 threads read consecutive bytes (blocks of adjacent rows interleaved), instead of each thread walking one row with a 1728-byte
 stride. That is the only remaining explanation consistent with 10.14 GB/s on a card whose HBM is an order of magnitude faster.
+### Two more negatives, and one of them refutes my own explanation for the rows dimension
+
+**(a) Group-granular mapping -- one row per workgroup, 32 lanes over the 72 groups.** Reasoning: `grp()` covers 32 values, so a
+block is 8 groups and a row is nblk*8 = 72 units, enough to fill a warp; that is the shape llama.cpp's mul_mat_vec describes
+("one workgroup per row, consecutive lanes read consecutive blocks"), and it was the only corner the SWEEP never covered.
+Measured over three interleaved pairs, clocks locked, n=64:
+
+    base 857 / 922 / 942 us/call   wall 6.88 / 7.35 / 7.47 s   logit 23.3867 (three times)
+    g32  950 / 995 / 2452 us/call  wall 7.22 / 7.60 / 11.80 s  logit 23.3930 (three times)
+
+8 % slower in the median, 3 % in wall, and it moves the logit (lane 0 sums 32 partials instead of 4). Reverted.
+
+**(b) Drop the per-workgroup table copy -- read the 1024-entry grid straight from its SSBO.** Reasoning: `load_tables()` copies
+4 KB into shared memory in EVERY workgroup and then barriers, so at rows_wg 8 that is 2304 workgroups x 4 KB = 9.2 MB per call
+against 8.3 MB of weights, and at the group-granular variant's 18,432 workgroups it is 75 MB -- which I claimed explained why more
+workgroups kept losing. The variant changes NO arithmetic, so the logit was the correctness gate:
+
+    base     900 / 909 / 947  us/call   wall 7.29 / 6.98 / 7.58 s   logit 23.3867
+    no-sgrid 1266 / 1000 / 1025 us/call wall 8.41 / 7.71 / 7.79 s   logit 23.3867  <- identical, as required
+
+**13 % slower.** The shared-memory copy is not a cost, it is a win: 4 KB copied once per workgroup makes the 1.33 M grid lookups
+per call (72 groups x 2304 rows x 8 experts, one `sgrid` read each) cheap shared-memory reads instead of L1 loads. Theory refuted
+by its own clean experiment; the reason more workgroups lose is occupancy or arithmetic, not table traffic. Both `.comp` files stay
+in the tree as the record.
+
+So the search has now failed in every direction that can be reached by editing the shader: SPLIT {1,2,4,9,32} x ROWS {1,3,8,16,32,64}
+and table residency. S4/R8 with a shared copy remains the optimum of this structure.
+
+### The number 10.14 GB/s may not be a kernel measurement at all
+
+Worth stating before more shader work is spent against it. `VKEXPS total` is wall time per call and therefore includes the fence
+wait; `dispatch=` is the time spent inside the submit path, not the GPU's execution. The 409.1 us that produced "10.14 GB/s" came
+from the same submit-side timing. So "the card streams 10.14 GB/s" is really "a submit-and-wait round trip costs the equivalent of
+409.1 us for that shape", which is an upper bound on kernel time and may be several times the kernel's actual duration.
+
+The measurement that settles it is a `vkCmdWriteTimestamp` pair around the dispatch (or N submissions and a single fence, which
+divides the submit cost away). Until that exists, every bandwidth figure in this file is a round-trip figure, and the honest
+statement about the lane is narrower than what the earlier entries claim: the ROUND TRIP is 1.31x the CPU's equivalent work, which
+is enough to explain the batching results, but where inside the round trip the time goes is not yet measured. That is the next
+instrument to build, before another shader.
