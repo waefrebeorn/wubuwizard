@@ -1448,3 +1448,24 @@ suspects are therefore no longer "is the layer code right" but:
    matches, later positions do not, and rope differences would show up as exactly this kind of no-signal.
 3. **the indexer.** Inert below 4*kpool = 16 positions per the tool's own refusal message, so it cannot be the cause at the
    positions measured here.
+
+### Qwen4 35B sampling recipe, from the source's own config panel (x.com/aestherml/status/2128949047369298409)
+
+The post's prose and its screenshot DISAGREE, and the screenshot is the running configuration:
+
+    prose:   temperature 0.6-1.0, top_p 0.95, top_k 20, min_p 0.05-0.15 ("absolutely do not set to 0")
+    PANEL:   Temperature 0.60, Top K (blank), Top P 0.95, Min P 0.15, Repeat penalty 1.00, DRY 1, Draft Tokens Auto
+
+Two things in the panel that the prose never mentions: **DRY 1** and **Draft Tokens: Auto** -- the drafting count is adaptive, not
+a fixed 2 or 3. Our `gen_text_mtp.c` hardcodes DRAFT_N (83% at 2, 50% at 4); the panel's answer to that trade-off is to choose
+per request. Since acceptance is now measurable here (2/3 on the corrected projection), an adaptive count is a small change:
+draft N, accept the prefix, raise N while acceptance stays high.
+
+`tools/q4_sampler_gate.c` pins the panel's recipe against `wubu_sampler_chain` (which HAS the MIN_P stage, WIRED). Verified:
+min_p = 0 keeps all 12 of 12 candidates -- correct semantics and exactly the footgun the post names; min_p 0.15 keeps the exact
+probability prefix {i : p_i >= 0.15 * p_max}. **Limitation, stated plainly:** on the synthetic vector p_max = 0.948, so top_p
+0.95 alone already reduces to one candidate and min_p is not independently exercised -- the gate proves the prefix rule, not
+min_p's marginal behaviour on a flat distribution. A flat-logit vector is the next revision.
+
+Also learned the hard way: `wubu_sampler_chain_add` returns **0 on success**, not a boolean. Using it as `a && b && c` made the
+gate fail while the module was innocent.
