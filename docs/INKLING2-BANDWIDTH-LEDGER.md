@@ -19544,3 +19544,18 @@ per-token body consumes `gy` (2*DFF per expert) at `:7856`/`:7948` to build `act
 (n_tok rows of d, k-major as the GEMM wants), and for each TOUCHED expert dequant its slab once and run one GEMM over all n_tok
 positions, then scatter each routed token's row into `act`. Touched is small -- the group bench measured 12 experts of 256 carrying
 all 4096 selections at n=512 -- so a layer is ~12 slabs, not 8 per token x n_tok.
+### Two diagnostics that report nothing, and the limit they put on the prefill design
+
+`IN2_MOE_HIST` printed ZERO lines at n=512 (`grep -c MOEHIST` = 0), so the routing histogram is unreachable in this build -- its
+block sits at `:7557` inside a path the prefill run does not take, and its `atexit` dump returns immediately because
+`g_moe_hist` was never set. This is the same failure mode as the comment already in the file at `:2055` ("IN2_REGION printed
+nothing at 14 or 16 tokens and read as 'no time anywhere'"). A diagnostic that silently reports zero is worse than absent,
+because the zero looks like a measurement.
+
+Consequence, stated so it is not smuggled in as fact later: routing concentration is MEASURED AT LAYER 0 ONLY -- the group bench
+reports touched=12 of 256 at n=512, for layer 0, on this prompt. The per-layer counts that would size the prefill GEMM wiring
+(how many expert slabs a layer actually needs) are NOT measured, and the histogram that should produce them does not run.
+
+That matters for the plan: if every layer looks like layer 0, a prefill layer is ~12 GEMM dispatches and ~12 dequants; if some
+layers are diffuse it is up to 8*n_tok pairs capped at 256 experts. The difference is 12 vs 256 slabs per layer, i.e. an order of
+magnitude, so this is the first thing to fix before wiring -- not an optimisation, a prerequisite.
