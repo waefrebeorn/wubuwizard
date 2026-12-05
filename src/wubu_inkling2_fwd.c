@@ -1129,6 +1129,9 @@ static int in2_moe_gpu_group_u(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *i
                 free(X4); free(Y4);
             }
         }
+        if (getenv("IN2_MOE_BATCH_DBG"))
+            fprintf(stderr, "GRPCHK ty=%d vrows=%lld vbase=%d d=%d n_out=%d got=%d\n",
+                    ty, (long long) vrows, vbase ? 1 : 0, d, n_out, got);
         if (vbase && vrows > 0 && vrows <= 320 * 1024 &&
             (split ? wubu_vk_iq_group_begin(vid, vbase, ty, (int) vrows, d, idx, n_card, n_out, x)
                    : wubu_vk_iq_group(vid, vbase, ty, (int) vrows, d, idx, got, n_out, x, G))) {

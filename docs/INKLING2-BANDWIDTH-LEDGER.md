@@ -16489,3 +16489,34 @@ What is left is the least satisfying answer and the one that names the next acti
 `in2_moe_gpu_group_u`'s own guards, which print NOTHING. This is exactly the situation `iq_begin_impl` was in before it got a
 line print on every `return 0` -- the instrument with a coverage hole reports zero where the failure is. The guards at
 fwd.c:1029-1050 must get the same treatment before another experiment is worth running.
+### The layer-major batch cannot be resident: 380 MB a layer, 18 GB for 48, against 8 GB of VRAM
+
+Arithmetic first, because five turns of instrumentation did not settle it and this does:
+
+    gate_up per layer   294912 rows x d=2304 in, ~0.56 B/elem  ~ 380 MB
+    48 layers                                                  ~ 18 GB
+    RTX 5050 Laptop                                            8 GB
+
+So a prefill that keeps every layer's gate_up on the card is arithmetically impossible, and the only shape with a chance is
+streaming one layer at a time with eviction (~380 MB resident, 48 uploads per forward, ~18 GB of PCIe traffic at ~25 GB/s =
+about 0.7 s, which is affordable).
+
+Measured, and it does not solve it yet:
+
+    WUBU_VK_BUDGET_MB=2500   logit 23.6835   16.501 s   nvfp4_40=1
+    WUBU_VK_BUDGET_MB=4000   logit 23.6835   16.787 s   nvfp4_40=1
+
+Same count at both budgets, so the budget guard is not what limits the batch to one layer. And in one run with every
+diagnostic enabled at once, not even the MVGT line appeared, though the same binary printed it in the previous run -- the
+attempt count is not stable across identical commands, which is itself a finding: something upstream of the batch block is
+state-dependent (cache contents from the prior layer), and I have not isolated it.
+
+GRPCHK, added here, settles one thing: `vrows=294912, vbase=1, d=2304, n_out=2304` for ty 16, 17, 22 AND 19 -- identical for
+every weight type, so the per-type decline theory is dead too. The types differ, their shapes do not.
+
+Where this leaves it, stated without decoration: the down now runs on the card and its parity is measured (5.1e-02, and the
+tail is proven to be used). The layer-major batch that would make it FAST still lands on one layer out of 48, and neither the
+budget, the routing, the weight type, nor the row bound explains it. The next step is not another print in this path -- it is a
+bench measurement of the streamed layer (upload 380 MB + one dispatch + combine at the real shape), to price the design before
+any more engine surgery. If streaming a layer costs more than the CPU path it replaces, the whole layer-major direction is
+settled and the effort belongs elsewhere.
