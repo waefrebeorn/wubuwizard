@@ -790,16 +790,20 @@ static void write_set_g(VkDescriptorSet ds, VkBuffer w, VkBuffer ws) {
     vkUpdateDescriptorSets(L.dev, 6, wr, 0, NULL);
 }
 
+static long g_pipe_creates, g_pipe_fails, g_spv_fails;
 static VkPipeline pipe_for(int slot) {
     if (L.pipeg[slot] != VK_NULL_HANDLE) return L.pipeg[slot];
+    __atomic_fetch_add(&g_pipe_creates, 1, __ATOMIC_RELAXED);
     VkShaderModule sh = load_spv(iq_spv[slot]);
-    if (sh == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+    if (sh == VK_NULL_HANDLE) { __atomic_fetch_add(&g_spv_fails, 1, __ATOMIC_RELAXED); return VK_NULL_HANDLE; }
     VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
     cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
     cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; cpi.stage.module = sh; cpi.stage.pName = "main";
     cpi.layout = L.plg;
-    if (vkCreateComputePipelines(L.dev, VK_NULL_HANDLE, 1, &cpi, NULL, &L.pipeg[slot]) != VK_SUCCESS)
+    if (vkCreateComputePipelines(L.dev, VK_NULL_HANDLE, 1, &cpi, NULL, &L.pipeg[slot]) != VK_SUCCESS) {
+        __atomic_fetch_add(&g_pipe_fails, 1, __ATOMIC_RELAXED);
         L.pipeg[slot] = VK_NULL_HANDLE;
+    }
     vkDestroyShaderModule(L.dev, sh, NULL);
     return L.pipeg[slot];
 }
@@ -950,6 +954,7 @@ void wubu_vk_iq_phase_report(void) {
     fprintf(stderr, "VKPH calls=%ld wall=%.1f prep=%.1f rec=%.1f sub=%.1f wait=%.1f copy=%.1f quant=%.1f us/visit\n",
             g_ph_calls, g_ph_wall / n * 1e6, g_iq_prep / n * 1e6, g_iq_rec / n * 1e6,
             L.iq_dispatch_s / n * 1e6, g_iq_wait / n * 1e6, g_iq_copy / n * 1e6, g_iq_quant / n * 1e6);
+    fprintf(stderr, "VKPH   creates=%ld fails=%ld spv_fails=%ld\n", g_pipe_creates, g_pipe_fails, g_spv_fails);
     fprintf(stderr, "VKPH   head=%.1f pipe=%.1f cache=%.1f ready=%.1f getenv=%.1f (us/visit, inside the visit)\n",
             g_iq_head / n * 1e6, g_iq_pipe / n * 1e6, g_iq_cache / n * 1e6, g_iq_ready / n * 1e6, g_iq_getenv / n * 1e6);
 }

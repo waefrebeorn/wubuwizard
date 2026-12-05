@@ -18805,3 +18805,28 @@ my own runs -- i.e. I nearly recorded a win that was the machine, not the change
 identical work, and the difference is shader compilation, not the engine. The persisted-VkPipelineCache idea is still unclaimed -- it
 would make even the first launch fast -- but whoever takes it must first prove the cache object is actually created (the debug line
 above is the test), not that the wall time moved.
+### One token costs 9.214 s while eight cost 3.932 s, and the reason is residency upload, not compute
+
+    n=1 : 9.214 s   VKPH calls=48  head=54439 us/visit   pipe=59.5  sub=530.9  wait=520.9  copy=9.7  quant=6.1
+    n=8 : 3.932 s   (same logit, warm driver cache)
+
+Every timed stage inside the lane call sums to **1.15 ms**, while `head` -- measured from the wrapper's entry to `:1067`, i.e. before
+quantisation, dispatch or submit -- is **54.4 ms**. So 98 % of each call is spent before the lane does anything measurable.
+
+Reading the order of the statements finds it. `cache_upload_iq` is called at `:1059`, which is **after** `g_iq_cache += vk_now() - tc0`
+at `:1057`: the per-tensor weight upload is not inside ANY timer, and it runs while the lane mutex is held, so the other seven threads
+sit in the wrapper for its whole duration. A single-token run uploads every expert tensor it visits (24 layers of gate_up plus the
+downs, ~254 MB), pays ~50 ms per upload, and never gets the chance to amortise it. At n=32 the same uploads are spread over 1 536
+visits and the per-visit cost falls to ~3 ms.
+
+That resolves the shape that made no sense: a one-token decode is 2.3x the cost of an eight-token prefill on identical logit. Nothing
+in the model is quadratic -- the fixed cost is residency, and short runs simply cannot buy it back.
+
+Also settled in passing, because it was the prime suspect and had to be excluded: `pipe_for` caches correctly and creation is not
+retried. A counter on the creation path reports **creates=4 fails=0 spv_fails=0** across a 48-call run, and `pipe` fell from a
+49 ms/call average (which was pipeline creation amortised over few calls) to 59 us once the run got long enough. The counters stay in
+as `VKPH creates=/fails=/spv_fails=`, so the next time a pipeline is suspected the answer is one run away rather than a code read.
+
+Open and now precisely bounded: at n=32 the steady state is ~3 ms per visit against ~0.5 ms of device execution. The lane is single
+flight by construction -- one command buffer, one fence (`wubu_vk_lane.c:167`) -- so that gap is submit/wait serialisation, and it is
+the next target.
