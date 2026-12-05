@@ -945,7 +945,9 @@ static int iq_begin_impl(int64_t id, const void *rows, int ty, int n_rows_total,
     g_iq_cache += vk_now() - tc0;
     if (!e) {
         e = cache_upload_iq(id, rows, ty, n_rows_total, n_in);
-        if (!e) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY2 line %d\n", __LINE__); return 0; }
+        if (!e) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY2 line %d upfail ty=%d rows=%d n_in=%d res=%.0f MB cache=%.0f MB budget=%.0f MB\n",
+                        __LINE__, ty, n_rows_total, n_in, (double) L_res_bytes / 1e6, (double) L_res_bytes / 1e6,
+                        (double) cache_budget() / 1e6); return 0; }
     } else {
         L.hits++;
         if (e->ty != ty || e->n_in != n_in || e->n_rows != n_rows_total) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY2 line %d\n", __LINE__); return 0; }
@@ -1031,8 +1033,15 @@ int wubu_vk_iq_group_begin(int64_t id, const void *rows, int ty, int n_rows_tota
 int wubu_vk_iq_group_union(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
                            const int *idx, const int *epos, int n_entries, int n_pos, int n_out,
                            const float *x, float *y) {
-    if (!iq_begin_impl(id, rows, ty, n_rows_total, n_in, idx, epos, n_entries, n_pos, n_out, x)) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY2 line %d\n", __LINE__); return 0; }
-    return wubu_vk_iq_group_collect(y);
+    {
+        const int rb_ = iq_begin_impl(id, rows, ty, n_rows_total, n_in, idx, epos, n_entries, n_pos, n_out, x);
+        const long pend_ = L.iq_pending;
+        const int rc_ = rb_ ? wubu_vk_iq_group_collect(y) : 0;
+        if (getenv("IN2_UNION_WHY"))
+            fprintf(stderr, "UNIONWHY begin=%d pending_before_collect=%ld collect=%d n_entries=%d n_pos=%d n_out=%d\n",
+                    rb_, pend_, rc_, n_entries, n_pos, n_out);
+        return rc_;
+    }
 }
 
 /* Waits for the submission begin() made and hands the caller the results. Splitting the two is the point: a layer visit

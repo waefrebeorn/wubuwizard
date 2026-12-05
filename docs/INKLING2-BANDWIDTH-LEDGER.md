@@ -16319,3 +16319,24 @@ Two honest notes on the way here:
 
 Next: instrument the wrapper at its real location (1732), get `begin=` and `collect=` in one line, then either fix the collect
 contract or move to per-expert slice upload (1.49 MB) which sidesteps the budget entirely.
+### The union works; the GATE_UP upload is what fails (ty=19, 294,912 rows, n_in=2304)
+
+`UNIONWHY` now prints both halves of the wrapper, and the answer is not the one three entries predicted:
+
+    UNIONWHY begin=1 pending_before_collect=147456 collect=1 n_entries=64 n_pos=8 n_out=2304   (x6)
+    IQWHY2 line 949 upfail ty=19 rows=294912 n_in=2304 res=1575 MB budget=7340 MB             (x392)
+
+So:
+  * the **down** launch (ty=40, 1152 in, 2304 out, 64 entries) SUBMITS and COLLECTS fine -- begin=1, collect=1, 147,456
+    floats delivered. The whole-tensor upload for it fits. My earlier conclusion that the down upload could not fit was wrong;
+    what cannot fit is not the down tensor.
+  * the failure is the **gate_up** upload: 294,912 rows (128 experts x 2304) with n_in=2304 at ty=19, 90 MB, refused 392 times
+    = 48 layers x 8 tokens, i.e. once per token per layer, in phase 1. With `res` at 1,575 MB and budget 7,340 MB the guard is
+    not the reason, so it is the allocation or the map inside `cache_upload_iq` -- and the phase-1 output `gyt` is therefore
+    garbage, which is exactly why the logit is wrong while the down launch looks healthy.
+
+Two of my own readings corrected in this entry: the down upload is fine, and the "budget" story from the previous entry was only
+half right -- raising the budget silenced the *down* refusal, not this one.
+
+Next is a single question with a one-line probe: does `wubu_inkling2_map_ptr_n(ctx, &L->gate_up, 90 MB)` return NULL, or does
+vkAllocateMemory fail for a 90 MB buffer with 7.7 GB free? Both are visible at the call site.
