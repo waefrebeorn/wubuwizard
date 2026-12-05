@@ -20014,3 +20014,39 @@ Not attempted yet, and the honest order for next time: (a) one dispatch with nex
 same eight experts; failing that (b) vectorise the CPU dequant -- 0.37 GMAC/s is ~7 cycles per weight, which says scalar bit
 unpacking, and the engine already reaches 39.5 GMAC/s elsewhere, so the CPU path alone has a 100x headroom that does not need the
 card at all.
+### The expert-major path at eight tokens is 1.90x faster than the decode region -- and the card's down loses in BOTH paths
+
+The gate at `:7336` keeps the expert-major path off decode on the strength of measurements taken before `:7015` fixed the down
+contract. `IN2_MOE_BATCH=1 IN2_MOE_BATCH_FORCE=1` opens it to a batch of eight (`n_tok=8`, confirmed by `MOENT il=* n_tok=8`
+forty-eight times), and three interleaved pairs, same binary, same shader, n=8:
+
+    base   2.97 / 2.89 / 2.89 s   id 68014  logit 24.5231
+    force  1.53 / 1.51 / 1.52 s   id 68014  logit 24.3082      median speedup 1.90x
+
+Five runs, five identical logits per path, the same argmax in both. So the expert-major path at eight tokens is deterministic and
+1.90x faster, and the previous "bucketing loses (0.60-0.66x at B=4..32)" measurement is superseded for this size -- it predates
+the down-contract fix, and it was taken on the path whose down then went through the union launch that returned a different row.
+
+It is NOT admissible as the default yet, because the logit moves by 0.215 while the argmax holds, and a third configuration
+separates the two possible causes:
+
+    force + IN2_DN_GROUP=1 (down on the card)   3.70 s   logit 24.2656
+
+Three configurations, three logits. The batch path's own structure accounts for 24.5231 -> 24.3082 (0.215), and the card down
+accounts for a further 24.3082 -> 24.2656 (0.043) -- so the divergence is NOT one bug but two, stacked.
+
+And the important measurement for the down question: **the card's down is slower than the CPU's in both paths.**
+
+- decode region, one expert per call: 59 ms/call (dn 1.334 s CPU -> 11.313 s card)
+- expert-major, eight experts x eight positions per call: (3.70 - 1.52) s / 24 layers = **~91 ms per call**, i.e. 2.2 s of pure
+  lane cost added to a 1.52 s run.
+
+Both are consistent with a fixed per-call cost of tens of milliseconds -- far above the 51 us of arithmetic the card actually
+needs -- which puts the cost in the lane's per-call path (map/repack/upload of the slab, since `cache_upload_iq` repacks on
+demand) rather than in the kernel. The 409 us figure was one dispatch in a bench loop, not 24 dispatches inside a real forward.
+
+What is measured and safe to build on:
+- expert-major at 8 tokens: **1.90x**, same argmax, deterministic (this is the largest speed result in this file).
+- the card down: loses in both paths by 2.2 s and 10 s respectively; leave it on the CPU until the per-call cost is understood.
+- the batch path's 0.215 logit delta: unattributed. The next instrument is a per-layer comparison of the two paths' layer outputs
+  for the same input position -- layer 0 first, where no accumulation can hide a cause.
