@@ -19737,3 +19737,37 @@ file only so this one can stand on top of it. The corrected statements are:
 The open question is now the right one: is 2 % acceptable, or does the lane need f16 activations for this path? That is a precision
 decision with a measurable cost (f16 staging doubles the activation bytes: q8_0 is 8 bits per value plus 1 byte per 32 values of
 scale), and it is the next thing to price rather than another bug hunt.
+### The measurement that explains every failed batching experiment: the lane is 1.31x the CPU at its own op
+
+The sweep shape (8 experts x 2304 rows x 1152 in) is 21,233,664 weights. At IQ1_S's 1.5625 bits per weight that is 4.15 MB of
+weights, moved in the measured 409.1 us dispatch:
+
+    4.15 MB / 409.1 us = 10.14 GB/s
+
+The CPU engine's own measured rate is 39.5 GMAC/s (GROUP BENCH, twice, on two prefixes), which at the same 1.5625 bpw is
+7.71 GB/s of weight traffic. So the card streams 1.31x what the CPU streams, on the exact operation the card exists for.
+
+That single ratio explains this whole session's negative results without any further theory:
+- every batching experiment (IN2_UNION, IN2_MOE_BATCH_VK, one submission per layer) could at absolute best win 31 %, and the
+  measured fence is 779 us against 409 us of compute -- so the submission overhead alone exceeds the entire available headroom;
+- IN2_VK_DN moved 18 G elements off the CPU and moved the wall by nothing, because the element count was never the limit;
+- the group kernel's own configuration sweep found its optimum at 409.1 us and every knob worse (S2 559.2, S1 541.8, R32 590.8,
+  R64 735.5, reuse variant 439.6), which is what "at the optimum of a structure that is 1.31x the CPU" looks like;
+- and the do-not-quantise question is moot until this changes: an f16-activation variant would improve ACCURACY, not speed.
+
+Research that bounds the target, from the reference implementation's own shaders rather than inference:
+- `mul_mat_vec.comp` is compiled per activation type with `#if !defined(DATA_A_F32) && !defined(DATA_A_F16) &&
+  !defined(DATA_A_BF16)`, i.e. llama.cpp multiplies QUANTISED WEIGHTS against f32/f16 ACTIVATIONS. It never quantises the
+  activation, which is exactly why our q8_0 activation staging shows up as 2 % (previous entry) while theirs does not.
+- llama.cpp PR #13607 ("Vulkan: Support fp32 accumulator in quantized matmul to fix GLM4-32B incoherence") records that f16
+  ACCUMULATORS made a 32B model incoherent and fp32 accumulation was required. Our kernels already accumulate in float32, so that
+  particular trap is not ours.
+- PR #10829 describes their mul_mat_vec optimisation as "vec4 dequantization functions, and use them to do K=8 per iteration...
+  this uses 16b loads for the quant values" -- i.e. the gain came from load width and per-iteration K, not from scheduling.
+
+So the next thing to build is not another scheduler and not another precision. It is the kernel: 10.14 GB/s on a card whose HBM
+does an order of magnitude more, against a CPU already at 7.71 GB/s, means the inner loop is the bottleneck and it is losing to
+scalar-ish access. The coalescing arithmetic that points at the cause: one warp of 32 threads here covers 8 rows x 4 lanes, so its
+32 loads land in 8 distinct expert slabs, each split 4 ways -- scattered by construction. llama.cpp's shape is one row per
+workgroup with consecutive lanes reading consecutive blocks. That is the structural shader the earlier entry called for, and this
+entry is the number that says it is the only thing left worth doing.
