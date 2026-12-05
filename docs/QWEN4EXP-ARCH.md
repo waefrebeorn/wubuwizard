@@ -1346,3 +1346,31 @@ Ranked by likelihood, with the evidence for each:
    collapse or the gate differs there, the head's input is wrong while every shape still checks.
 3. **The head weights may be fine but the input to them mad.** All six nextn tensors are present and type 12 (Q6_K), which the reader
    dequantises (the trunk's identical Q6_K path reaches 15.99), so a dequant failure is the least likely of the three.
+
+### MaxText (AI-Hypercomputer/maxtext) as a third source on the MTP block input -- and a self-correction
+
+`src/maxtext/experimental/lineage/dsv3_mtp_block.py:183-185` documents the block input as "**final-norm output of the main
+decoder (the same normalized hidden state that feeds the main LM head)**, as in the Megatron-LM reference where
+`final_layernorm` precedes MTP's `hnorm`". That sentence would justify variant A over D -- for DeepSeek-style blocks whose
+`hnorm` is D-wide. It cannot decide qwen4exp, whose `hnorm` is **8192 = hc*n_embd** and whose `:595` asserts the block is
+hc*n_embd in and out: the state fed must be the one `hnorm` can consume, and for us that is the pre-mix residual. **The
+correct rule is "hnorm's width picks the state", not "always feed the normalised hidden".** D stands.
+
+MaxText's *decoder-side* handling was the thing worth stealing, and it is not there: `dsv3_mtp.py` is a training-side layer
+that hands off to the ordinary decoder layer (`:278` passes a config) and carries no speculation cache. So it cannot settle
+the KV question.
+
+**Self-correction -- the KV hypothesis is weaker than I recorded it.** Position 1 has exactly one token in context, so a
+fresh `cap=1` cache is not a defect at that position; yet position 1 already shows rank 86,721/248,320. The draft's
+attention state therefore cannot be the primary cause. What remains, in the block itself:
+
+1. **`blk.40`'s sparse-attention indexer** (`indexer.{q,k}_proj` BF16, `q_norm`/`k_norm`): it is bound but nothing has
+   verified it selects the right keys. At one token the selection is trivial, which argues *against* this being the cause at
+   position 1 but leaves it live for every later position.
+2. **`blk.40`'s shared-expert branch** (`ffn_gate_inp_shexp`, `ffn_{gate,up,down}_shexp`) and its router over 256 experts:
+   if the attention binding path in `q4_layer_run` skips the shexp add, the block output is systematically wrong at every
+   position -- which fits the evidence better than anything else now.
+3. `wubu_hc_mix`'s null-inject path: **eliminated**, now gated against a corrected oracle at rel 1.7e-07.
+
+Next discriminator: print `blk.40`'s router top-8 expert ids and gate values (and whether the shexp branch contributes)
+for the position-1 input. Garbage routers or a missing shexp add are visible immediately; both are one instrumented run.
