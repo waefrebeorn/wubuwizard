@@ -2221,6 +2221,13 @@ static void *in2_cuda_mod(void);   /* sole owner of the CUDA dlopen handle; defi
 static int in2_rows_q8_nt(int ty, const void *w, int64_t rb, int n_in, int n_out,
                           const float *X, int nt, float *Y)
 {
+    /* Reachability: IN2_PANEL was measured neutral on a 330-token prefill and IN2_PANEL_WHY printed nothing, so this
+     * function may not be on the prefill path at all. Name the calls before theorising about the guard. */
+    if (getenv("IN2_NT_WHY")) {
+        static int ntc = 0;
+        if (ntc < 10) fprintf(stderr, "NTWHY #%d ty=%d nt=%d n_in=%d n_out=%d\n", ntc, ty, nt, n_in, n_out);
+        ++ntc;
+    }
     if ((n_in % 256) != 0 || n_out <= 0 || !w || nt < 1) return 0;
     /* The card form has no per-token pointer arrays, so it takes the whole batch: the 16-token bound below belongs to the CPU
      * form's fixed arrays, and applying it here refused nt=1024 -- which is exactly the size where the card pays. */

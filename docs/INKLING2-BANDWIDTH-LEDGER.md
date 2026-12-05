@@ -15450,3 +15450,40 @@ experts are **17 and 22**, and the multi-token row kernel refuses `nt > 16`.
 
 So the fix is a real M>1 GEMM for expert types 17/22 -- the same decomposition our own int8 GEMM now does at 598.7 G MAC/s, blocked
 on the per-16 affine in `wubu_k_repack` (a single int32 accumulate over the row cannot carry a scale that changes every 16 values).
+### The IQ2 panel GEMM is 19.9x faster than the per-token dot and it is unreachable by default
+
+`tools/iq2_panel_gemm_probe` (built by hand from its own header comment; there is no make target for it):
+
+    PARITY panel vs tree float dequant+dot: max|d|=6.616e-06  worst rel=1.880e-06
+    nt= 1  per-token 0.032 ms   panel 0.008 ms    3.87x
+    nt= 2  per-token 0.049 ms   panel 0.006 ms    8.80x
+    nt= 4  per-token 0.064 ms   panel 0.006 ms   10.66x
+    nt= 8  per-token 0.127 ms   panel 0.009 ms   14.96x
+    nt=16  per-token 0.253 ms   panel 0.013 ms   19.91x
+
+And it never runs. `IN2_PANEL=1` on a 330-token prefill was neutral (31.353 s vs 31.131 s), `IN2_PANEL_WHY` printed nothing, and a
+print placed at the entry of `in2_rows_q8_nt` -- the function that owns the panel -- **never fired at all** on a 64- or 330-token
+prefill. The gate is two opt-ins deep, in `in2_matvec_quant_nt_impl` (fwd.c:6092):
+
+    if (getenv("IN2_I2K_Q8") != NULL && (nt == 1 ? in2_rows_q8(16, ...) : in2_rows_q8_nt(16, ...)))
+    in2_gemv_rows(nt, n_in, n_out, rb2, src, X, Y, in2_dot_iq2_xxs_f32, 2);   /* the default */
+
+So prefill's expert dot runs `in2_gemv_rows` with an f32-reconstructing dot callback, and the q8_K/panel path sits behind
+`IN2_I2K_Q8`. A comment right above it records the earlier version of the same defect: "The nt == 1 here made my own ternary dead
+code: the guard required nt == 1 and then tested nt == 1, so ty16 (the main expert type) never reached the nt kernel even with
+bucketing enabled."
+
+**Measured effect of turning it on:**
+
+    64-token prefill   baseline 9.144 s   IN2_I2K_Q8=1 8.099 s   (1.13x, logit bit-identical 23.2879)
+    330-token prefill  baseline 28.340 s  IN2_I2K_Q8=1 27.957 s  (1.4 % -- noise)
+    + IN2_PANEL=1      8.748 s at 64 tokens -- SLOWER than I2K_Q8 alone
+
+So the dot is not the prefill cost at long prompts, and the panel's host wrapper gives back what its kernel wins: it memsets
+`nt * n_out` floats per 8-row call, which at n_out = 2304 and nt = 330 is ~590 KB of memset per call and 288 calls per expert
+slab. The 19.9x is real on the kernel and absent end to end.
+
+The per-layer clock from IN2_TIME on that 330-token prefill names the next suspect instead: `act=132 ms` per layer, 48 layers =
+6.3 s of the 19.5 s MoE, against `gu=2 dn=0` -- but those same counters were shown unreliable in the decode profile (dn summed to
+280 % of the MoE block), so the first job is to make one of them trustworthy, not to optimise against it. The activation is a
+scalar `1.0f/(1.0f+expf(-g))` per element (fwd.c:4938/4951), and the bucket is n_tok x TOPK x DFF = 3.0 M elements per layer.
