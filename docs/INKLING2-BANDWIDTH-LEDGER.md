@@ -17610,3 +17610,34 @@ would differ by whatever those words contain -- and the block/weight path would 
 staging is byte-for-byte what `_np` itself would stage, so if the numbers agree, the eight-position staging is the bug and the kernel is
 sound; if they still differ by 1848x, the fault is in the block loop and the staging is fine. This distinguishes the last two candidates
 with one run and no new instrument.
+### NS_N=1 with a real rebuild: staging exonerated -- the fault is in the block indexing or the row->ordinal mapping
+
+The test was run properly this time (the earlier attempt silently kept the old 8-position module because `make`'s SPV rule at
+Makefile:576 failed while the shader itself compiles fine standalone):
+
+    NS_N=1 module (22164 B), IN2_NSN=1, IN2_NSCMP=1
+    NSCMP r2=1 n=18432 nan_ns=0 nan_np=0 maxabs=4.670e+05 scale=4.667e+05 rel=1.001e+00
+          at=5727  ns=-466703.18750  np=252.57422
+    gen[0] id=0 logit=-nan
+
+At NS_N=1 the `_ns` call stages exactly one activation row -- the same `quant_act_at(X, ngroups, 0, 0)` the `_np` reference performs --
+and the value still differs by 1848x. **The staging is not the bug.**
+
+That completes the elimination, each step by measurement or by an outside reference rather than by reading my own code:
+
+| candidate | how it was eliminated | status |
+|---|---|---|
+| decode (grid/sign/db) | verified field-by-field against the SKaiNET transcription of llama.cpp `074f1f3f` | correct |
+| shared transpose / reduction | `SPLIT=1` removed it; value did not move | innocent |
+| position stride `astride`, position loop, chunking | `NS_N=1` removes all three; value did not move | innocent |
+| activation staging | `NS_N=1` stages the identical single row `_np` stages | innocent |
+| reference oracle validity | `IN2_VK_EXPS` auto-set at fwd.c:4732; probe prints `r2=1` | valid |
+| `expo` packing, `pc2.nblk`, `astride` contract | read at lane.c:1049 / :1203 and compared; self-consistent | consistent |
+
+**What remains, and it is now a narrow pair:** `one_block_n`'s weight indexing -- `p4b = wb*4`, `d = wd[wb]`, `sbase = (expo+row)*nblk` --
+or the row->ordinal mapping that decides which output slot a computed row lands in. A 1848x magnitude with the input side proven
+identical points at `wd[wb]`: if `_ns` indexes `wd` into the packed weight region instead of the scale region, `d` becomes a
+raw-payload float and every dot product balloons by exactly that kind of factor while the sign and structure stay plausible.
+
+**Next:** print, in the kernel, `wb`, `wd[wb]`, and `p4[wb*4].x` for the first block of one (expert, row) under a debug flag, and compare
+with the same three values computed for that row from the host side. One block settles it.
