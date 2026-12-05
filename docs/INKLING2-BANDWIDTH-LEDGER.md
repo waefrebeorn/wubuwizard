@@ -17219,3 +17219,27 @@ inline GEMM showed and the same order as the widening the prefill needs, and unl
 
 Next: the N-wide variant of `iq2_group.comp` (split block decode from block dot so one decode serves N dots), a host path that
 feeds positions per expert, and the same-quantiser parity gate at N=1 vs N=16.
+### The N-stationary kernel exists and compiles. It is UNVERIFIED and UNMEASURED -- that is the honest state
+
+`shaders/iq2_group_ns.comp` is the plain group shader with the position axis moved INSIDE the workgroup:
+
+    g8w(gi, scode, out int wv[8])              decode 8 signed weights from grid/sign tables -- once per block
+    g8dot(wv, abase)                           dot those with 8 int8 activations -- once per position
+    grp_n(aux, d, gidx, astride, inout acc[])  per position: own scale, as_[gidx + qp*(astride/8)]
+    one_block_n(wb, b, gb, astride, acc)       8 groups per 256-block, the block payload loaded ONCE
+    main: acc[NS_N] zeroed, one pass over the lane's blocks, transpose via shared gpart[SPLIT*ROWS_PER_WG*NS_N],
+          y[i*n_exps*n_out + ordinal] per position
+
+`NS_N` defaults to 8 (register headroom), overridable at build time. Verified so far: **it compiles to SPIR-V and the tree
+builds it** -- `SPV_SRC := $(wildcard shaders/*.comp)` picks it up, so `make spv` produces it and `inkling_gen` depends on the
+set. Verified no further than that.
+
+**What is NOT established, stated plainly so it cannot be mistaken for a result:** parity (N=1 must be bit-identical to
+`iq2_group.spv`, and N=8 must equal eight separate launches), that the activation stride arithmetic is right (words step
+`astride`, scales step `astride/8` -- one wrong divisor there is a silent wrong-answer machine), that the register pressure with
+8 accumulators does not spill, and any speed at all. The kernel is a hypothesis with a compiler's blessing, nothing more.
+
+The next three steps in order, because doing them out of order is how the last three arcs produced measurements of corruption:
+1. host path: feed positions per expert (an entry list grouped by expert, positions packed in expo's top 8 bits as today),
+2. parity gate: N=1 vs the existing shader bit-for-bit, then N=8 vs 8 launches, both on the same-quantiser oracle,
+3. only then, the drag race N=1 vs N=8/16 at n=64/256.
