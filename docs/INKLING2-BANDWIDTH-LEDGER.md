@@ -15169,3 +15169,21 @@ Transferable techniques from the paper, in order of value to us: **dependency co
 (our lane pays 23.9-24.2 us per dispatch x 4620 dispatches = 0.11 s per pass, which a megakernel erases), a fine-grained
 instruction stream per SM, and a shared-memory buffer pool for load balance. Their independent mid-state oracle -- checking
 performance, error AND precision during generation -- is the same honest-gate discipline this tree already enforces.
+
+### MEASURED (2026-12-05): peak bandwidth 284.0 GB/s, MBU 36.0%, draft acceptance 2/3
+
+Peak bandwidth measured on this box, not quoted: 4 GiB read-only x2 passes = **284.0 GB/s** (CUDA probe used only as hardware
+characterisation; nvcc has no sm_120 here, so `-arch=compute_80` + driver JIT). The vendor figure of 384 GB/s was 35% optimistic.
+With the measured peak our shipping lane is at **MBU 36.0%** (102.3 GB/s achieved), not 26.6%.
+
+Draft acceptance with the corrected `output.weight` projection, variant D, trunk greedy continuation:
+
+    ids: 1000, 381, 2858, 310
+    k=1  trunk=381   draft=381   ACCEPT
+    k=2  trunk=2858  draft=895   reject
+    k=3  trunk=310   draft=310   ACCEPT
+    -> 2/3 = 67%  (n=3 pilot; the band is 75-85%)
+
+300k scope at the measured peak: streaming all 26.07B = 391 min at 36% MBU (164 min at 85.9%); streaming ~3B active experts =
+44 min at 36%, 18.4 min at 85.9%. 300k is reachable by active-expert streaming alone. 1M in 5 min still requires bytes/token to
+fall by ~2 orders of magnitude, i.e. active-expert streaming **and** speculative decoding.
