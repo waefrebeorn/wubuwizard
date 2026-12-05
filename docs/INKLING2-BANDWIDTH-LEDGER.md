@@ -19910,3 +19910,37 @@ next work must respect:
 
 The probe stays in the tree, env-gated, no cost when off, because every future kernel claim needs the same black-and-white answer
 to "what fraction of the run is this kernel actually on the card".
+### IN2_PARTS names the real cost: the DOWN projection is 92 % of expert work and runs at 0.37 GMAC/s
+
+The counters existed all along (`in2_tk_*`, `in2_ms_*`, exposed through `in2_parts_dump_pub()` because `atexit` does not fire in
+this binary). `IN2_PARTS=1`, n=8, one token:
+
+    PARTS decode: region=2.199  gu=0.003  act=0.114  dn=1.336  acc=0.001 | route=0.015 zero=0.001
+    PARTS share : gu=0.2%  act=7.8%  dn=91.9%  acc=0.1%   (of 1.453 s of expert work)
+    PARTS wall  : down thread=1.336 s over a 2.511 s span -> 0.53 threads inside it
+    PARTS conc  : peak threads inside one down call = 8 (1 means the expert loop never ran them together)
+    PARTS macs  : ty8=6.92G
+
+Read against the wall clock, which is 2.117 s in the PHASE8 split with mlp_moe at 1.834 s:
+
+- **gate_up is free** (gu 0.003 s, 0.2 %): it is on the card through the iq lane, and that is what the lane's 384 dispatches per
+  token are. The lane works. The GPU work was already 3 % of the run because the GPU work is already done.
+- **down is 91.9 %** of the expert time: 1.336 s of thread time across 192 calls (24 layers x 8 experts), i.e. 7.2 ms per call.
+  One down matvec is d x DFF = 2304 x 1152 = 2.65 M MAC, so 7.2 ms is **0.37 GMAC/s** -- against the 39.5 GMAC/s this engine
+  reaches on its own grouped kernels (GROUP BENCH). The same op is 100x off the engine's own demonstrated rate, and the source
+  says so twice: `in2_dot_q6k_f32` at `gguf_reader.c:3390` and the PARTSWALL note at fwd:2174 both quote "down_bench's 7.3 ms".
+- **it runs at 0.53 threads** although 8 threads were inside it at peak: `in2_matvec_quant` is itself an OMP-parallel matvec and
+  it is being called from inside the parallel expert loop (`:1042`, inside the `#pragma omp atomic` region that counts
+  `in2_dn_now`). Nesting is off by default, so the inner parallelism collapses to serial and the outer loop's 8 experts do not
+  overlap either. 1.336 s of thread time over a 2.199 s region is the arithmetic of that: the work is serial and it is most of
+  the run.
+
+So the honest ranking of what is left, all measured:
+
+1. down: 1.336 s of thread time per token, 0.37 GMAC/s, 0.53 threads. Both defects are in the host path. If it ran at the
+   engine's own 39.5 GMAC/s it would be 13 ms; if it also used 8 threads it would be under 2 ms. The prize is ~1.3 s of a
+   2.7 s decode.
+2. everything else combined: 0.34 s (act 0.114, route 0.015, acc 0.001, gu 0.003, plus the PHASE8 non-MoE 0.283 s).
+
+This supersedes the kernel/bandwidth line of the last several entries completely, and it does not contradict it: the lane that
+serves gate_up is 3 % of the run because gate_up is not the cost. The cost is the one projection the lane does NOT serve.
