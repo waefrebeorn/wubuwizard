@@ -17098,3 +17098,31 @@ calls it. So there is no usable staging API to reach for -- the f16 staging has 
 Next: the probe, before the wiring. Env-gated `IN2_GEMMF16` at the gate_up site for n_tok >= 64: dequant one real expert slab,
 stage the real activation k-major, run the GEMM, and compare against the per-token host result on the same slab. A parity number
 on real weights at the real shape, printed, before any token is allowed to depend on it.
+### The stationary GEMM on real weights: rel 2.884e-04, and a guard/kernel mismatch that handed back zeros
+
+`IN2_GEMMF16` probe, real IQ2_XXS expert slab, real gate_up shape, 256 tokens, vs the engine's own per-token host product:
+
+    GEMMF16GUARD ready=1 n_rows=2304 nn=256 n_in=2304 mod32=0
+    GEMMF16 il=1 ok=1 ty=19 n_rows=2304 n_in=2304 nn=256 cmp=256 maxabs=1.592e+01 rel=2.884e-04
+    gen[0] id=68014 logit=22.8726   (identical to the default path -- the probe changes nothing)
+
+2.884e-04 is the **f16 mantissa floor**, not a defect: 11 bits over a 2304-element dot, on weights whose f32 dequant is itself
+an approximation. This is the number the route has to be judged on, and it is small enough that token identity is plausible --
+which is exactly why it is measured before wiring, instead of discovered as drift afterwards.
+
+**Two bugs the probe found first, both in the module, both silent:**
+
+1. `wubu_vk_gemm_f16` accepted `nn >= 64` while `mul_mm_f16_nv2.comp` opens with
+   `if (pc.n_rows < TM || pc.nn < TN) return;` at TM=TN=256. For any `nn` in [64,256) **every workgroup returns** and the
+   function returned a zero buffer **with ok=1**. A guard that accepts work the kernel declines is worse than no guard: it
+   turns "cannot do this" into "did it, here are your zeros". Fixed to `nn < 256`.
+2. The module initialises on the **lazy** lane bring-up, which happens on the first kernel dispatch -- i.e. AFTER the start of
+   the first `in2_moe`. A probe (or a caller) placed before that reads `ready=0` and, in the old code, would have been
+   indistinguishable from a numerical failure. The probe now gates on `wubu_vk_gemm_f16_ready()` rather than probing early.
+
+Both were invisible to the bench, which uses shapes that satisfy the shader.
+
+**What this establishes:** the route is numerically sound on real weights and the engine already has everything it needs to
+call it. What it does NOT yet establish is that it is FASTER end-to-end -- the probe pays 256 host matvecs for its reference.
+Next: time the two sides on the same slab (one GEMM vs 256 host products), which is the actual drag race for prefill, and only
+then move the gate_up call site onto it.

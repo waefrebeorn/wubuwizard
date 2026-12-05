@@ -6804,6 +6804,71 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
     const double _moe_entry = in2_now();
     if (getenv("IN2_MOE_NTOK")) fprintf(stderr, "MOENT il=%d n_tok=%d%c", il, n_tok, 10);
     in2_moe_resident_fill(ctx, m, il);   /* first visit to this layer: put its experts in the arena */
+    /* IN2_GEMMF16 PROBE -- changes nothing the engine computes; it prints a parity number and returns.
+     *
+     * The stationary f16 GEMM (wubu_vk_gemm_f16) is the only shape that amortises a weight slab over tokens, and it declines
+     * below nn=64, so this runs at 64+ tokens on ONE real expert slab at the real gate_up shape. Expert 0 is used on purpose:
+     * the comparison needs the same slab on both sides, and taking it from the router would make the probe depend on routing
+     * state that is filled later in this function. Host side is the per-token product the engine actually computes today.
+     * The gate for this route is not 1e-6 -- dequantising IQ to f16 has an 11-bit mantissa -- it is "same tokens, small
+     * recorded drift", which is why the number is printed rather than asserted. */
+    /* Gate on READINESS, not on a one-shot: the lane is brought up lazily on the first kernel dispatch, so at this point in
+     * the first layer the GEMM module is not initialised yet. Skipping until it is costs nothing and keeps the probe honest --
+     * a probe that fires before the module exists reports ok=0 and looks like a numerical answer. */
+    { extern int wubu_vk_gemm_f16_ready(void);
+      if (getenv("IN2_GEMMF16") && n_tok >= 256 && wubu_vk_gemm_f16_ready()) {
+        /* Own scope with own names: the layer/dim declarations sit below this point in the function. */
+        const wubu_in2_layer_t *L = &m->layer[il];
+        const int d = cfg->d_model, DFF = cfg->d_ff_expert;
+        static int _g16_done = 0;
+        if (!_g16_done) {
+            _g16_done = 1;
+            extern int wubu_vk_gemm_f16(const uint16_t *, const uint16_t *, int, int, int, float *);
+            extern uint16_t in2_f32_to_f16(float);
+            const int n_rows = 2 * DFF;
+            const int tyg = L->gate_up.info ? L->gate_up.info->ggml_type : -1;
+            const size_t rb = (size_t) gguf_raw_size(tyg, (int64_t) d);
+            size_t wb = 0;
+            unsigned char *scr = rb ? (unsigned char *) malloc(rb * (size_t) n_rows) : NULL;
+            const unsigned char *sp = scr ? in2_expert_slab(ctx, &L->gate_up, 0, tyg, d, n_rows, scr, &wb) : NULL;
+            uint16_t *wf = sp ? (uint16_t *) malloc(sizeof(uint16_t) * (size_t) n_rows * (size_t) d) : NULL;
+            uint16_t *xt = wf ? (uint16_t *) malloc(sizeof(uint16_t) * (size_t) n_tok * (size_t) d) : NULL;
+            float *yf = xt ? (float *) malloc(sizeof(float) * (size_t) n_tok * (size_t) n_rows) : NULL;
+            float *row = yf ? (float *) malloc(sizeof(float) * (size_t) d) : NULL;
+            float *refr = row ? (float *) malloc(sizeof(float) * (size_t) n_rows) : NULL;
+            if (refr) {
+                for (int r = 0; r < n_rows; ++r) {
+                    gguf_dequantize(sp + (size_t) r * rb, tyg, d, row);
+                    for (int k = 0; k < d; ++k) wf[(size_t) r * (size_t) d + (size_t) k] = in2_f32_to_f16(row[k]);
+                }
+                for (int tt = 0; tt < n_tok; ++tt)
+                    for (int k = 0; k < d; ++k)
+                        xt[(size_t) k * (size_t) n_tok + (size_t) tt] = in2_f32_to_f16(x[(size_t) tt * (size_t) d + (size_t) k]);
+                extern int wubu_vk_gemm_f16_ready(void);
+                const int gready = wubu_vk_gemm_f16_ready();
+                const int gok = wubu_vk_gemm_f16(wf, xt, n_rows, d, n_tok, yf);
+                fprintf(stderr, "GEMMF16GUARD ready=%d n_rows=%d nn=%d n_in=%d mod32=%d\n", gready, n_rows, n_tok, d, d % 32);
+                double mx = 0.0, sc = 0.0;
+                int ncmp = 0;
+                for (int tt = 0; tt < n_tok; ++tt) {
+                    if (in2_matvec_quant(ctx, &L->gate_up, 0, x + (size_t) tt * (size_t) d, n_rows, d, refr)
+                            != WUBU_INKLING2_OK) continue;
+                    ++ncmp;
+                    for (int r = 0; r < n_rows; ++r) {
+                        const double a = (double) yf[(size_t) tt * (size_t) n_rows + (size_t) r];
+                        const double b = (double) refr[r];
+                        double dd = a - b; if (dd < 0.0) dd = -dd;
+                        if (dd > mx) mx = dd;
+                        double bb = b < 0.0 ? -b : b;
+                        if (bb > sc) sc = bb;
+                    }
+                }
+                fprintf(stderr, "GEMMF16 il=%d ok=%d ty=%d n_rows=%d n_in=%d nn=%d cmp=%d maxabs=%.3e rel=%.3e\n",
+                        il, gok, tyg, n_rows, d, n_tok, ncmp, mx, sc > 0.0 ? mx / sc : 0.0);
+            }
+            free(scr); free(wf); free(xt); free(yf); free(row); free(refr);
+        }
+    } }
     const wubu_in2_layer_t *L = &m->layer[il];
     const int d = cfg->d_model, NE = cfg->n_expert, TOPK = cfg->n_expert_used, DFF = cfg->d_ff_expert;
     /* Borrowed: the router matrix is a read-only matvec weight and was being copied (1.1 MB) and freed on every visit. */

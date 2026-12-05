@@ -230,18 +230,18 @@ int wubu_vk_gemm_i8(const int8_t *wq, const int8_t *xq, int n_rows, int n_in, in
 
     vkResetCommandBuffer(G.cmd, 0);
     VkCommandBufferBeginInfo cbbi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-    if (vkBeginCommandBuffer(G.cmd, &cbbi) != VK_SUCCESS) return 0;
+    if (vkBeginCommandBuffer(G.cmd, &cbbi) != VK_SUCCESS) { if (getenv("WUBU_GEMM_DBG")) fprintf(stderr, "GEMMDBG fail@%d\n", __LINE__); return 0; }
     vkCmdBindPipeline(G.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, G.pipe);
     vkCmdBindDescriptorSets(G.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, G.pl, 0, 1, &G.ds, 0, NULL);
     const uint32_t pc[3] = { (uint32_t) n_rows, (uint32_t) n_in, (uint32_t) nn };
     vkCmdPushConstants(G.cmd, G.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 12, pc);
     vkCmdDispatch(G.cmd, (uint32_t) ((n_rows + G.tile_m - 1) / G.tile_m), (uint32_t) ((nn + G.tile_n - 1) / G.tile_n), 1);
-    if (vkEndCommandBuffer(G.cmd) != VK_SUCCESS) return 0;
+    if (vkEndCommandBuffer(G.cmd) != VK_SUCCESS) { if (getenv("WUBU_GEMM_DBG")) fprintf(stderr, "GEMMDBG fail@%d\n", __LINE__); return 0; }
 
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &G.cmd;
-    if (vkQueueSubmit(G.q, 1, &si, G.fence) != VK_SUCCESS) return 0;
-    if (vkWaitForFences(G.dev, 1, &G.fence, VK_TRUE, 30000000000ull) != VK_SUCCESS) return 0;
+    if (vkQueueSubmit(G.q, 1, &si, G.fence) != VK_SUCCESS) { if (getenv("WUBU_GEMM_DBG")) fprintf(stderr, "GEMMDBG fail@%d\n", __LINE__); return 0; }
+    if (vkWaitForFences(G.dev, 1, &G.fence, VK_TRUE, 30000000000ull) != VK_SUCCESS) { if (getenv("WUBU_GEMM_DBG")) fprintf(stderr, "GEMMDBG fail@%d\n", __LINE__); return 0; }
     vkResetFences(G.dev, 1, &G.fence);
     if (!getenv("GEMM_NO_READBACK") && out) memcpy(out, G.ymap, (size_t) ysz);
     return 1;
@@ -250,7 +250,10 @@ int wubu_vk_gemm_i8(const int8_t *wq, const int8_t *xq, int n_rows, int n_in, in
 int wubu_vk_gemm_f16_ready(void) { return G.ready && G.pipe_f16 != VK_NULL_HANDLE && G.ds2 != VK_NULL_HANDLE; }
 
 int wubu_vk_gemm_f16(const uint16_t *w, const uint16_t *xt, int n_rows, int n_in, int nn, float *out) {
-    if (!wubu_vk_gemm_f16_ready() || n_rows < 64 || nn < 64 || (n_in % 32) != 0) return 0;
+    /* nn >= 256, not 64: mul_mm_f16_nv2.comp opens with `if (pc.n_rows < TM || pc.nn < TN) return;` at TM=TN=256, so every
+     * workgroup refuses and the function used to return a ZERO buffer with ok=1 for any nn in [64,256). A guard that accepts
+     * work the kernel declines is worse than no guard -- it turns "cannot do this" into "did it, here are your zeros". */
+    if (!wubu_vk_gemm_f16_ready() || n_rows < 64 || nn < 256 || (n_in % 32) != 0) return 0;
     const VkDeviceSize wsz = (VkDeviceSize) n_rows * n_in * 2;
     const VkDeviceSize xsz = (VkDeviceSize) nn * n_in * 2;
     const VkDeviceSize ysz = (VkDeviceSize) nn * n_rows * 4;
@@ -260,9 +263,9 @@ int wubu_vk_gemm_f16(const uint16_t *w, const uint16_t *xt, int n_rows, int n_in
         VkBuffer b0 = G.wf, b1 = G.xf, b2 = G.yf;
         VkDeviceMemory m0 = G.wfm, m1 = G.xfm, m2 = G.yfm;
         void *p0 = G.wfmap, *p1 = G.xfmap, *p2 = G.yfmap;
-        if (!mk_buf(wsz, &b0, &m0, &p0, cw)) return 0;
-        if (!mk_buf(xsz, &b1, &m1, &p1, cx)) return 0;
-        if (!mk_buf(ysz, &b2, &m2, &p2, cy)) return 0;
+        if (!mk_buf(wsz, &b0, &m0, &p0, cw)) { if (getenv("WUBU_GEMM_DBG")) fprintf(stderr, "GEMMDBG fail@%d\n", __LINE__); return 0; }
+        if (!mk_buf(xsz, &b1, &m1, &p1, cx)) { if (getenv("WUBU_GEMM_DBG")) fprintf(stderr, "GEMMDBG fail@%d\n", __LINE__); return 0; }
+        if (!mk_buf(ysz, &b2, &m2, &p2, cy)) { if (getenv("WUBU_GEMM_DBG")) fprintf(stderr, "GEMMDBG fail@%d\n", __LINE__); return 0; }
         G.wf = b0; G.xf = b1; G.yf = b2; G.wfm = m0; G.xfm = m1; G.yfm = m2;
         G.wfmap = p0; G.xfmap = p1; G.yfmap = p2;
     }
@@ -284,17 +287,17 @@ int wubu_vk_gemm_f16(const uint16_t *w, const uint16_t *xt, int n_rows, int n_in
 
     vkResetCommandBuffer(G.cmd, 0);
     VkCommandBufferBeginInfo cbbi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-    if (vkBeginCommandBuffer(G.cmd, &cbbi) != VK_SUCCESS) return 0;
+    if (vkBeginCommandBuffer(G.cmd, &cbbi) != VK_SUCCESS) { if (getenv("WUBU_GEMM_DBG")) fprintf(stderr, "GEMMDBG fail@%d\n", __LINE__); return 0; }
     vkCmdBindPipeline(G.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, G.pipe_f16);
     vkCmdBindDescriptorSets(G.cmd, VK_PIPELINE_BIND_POINT_COMPUTE, G.pl, 0, 1, &G.ds2, 0, NULL);
     const uint32_t pc[3] = { (uint32_t) n_rows, (uint32_t) n_in, (uint32_t) nn };
     vkCmdPushConstants(G.cmd, G.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 12, pc);
     vkCmdDispatch(G.cmd, (uint32_t) ((n_rows + G.f16_tile_m - 1) / G.f16_tile_m), (uint32_t) ((nn + G.f16_tile_n - 1) / G.f16_tile_n), 1);
-    if (vkEndCommandBuffer(G.cmd) != VK_SUCCESS) return 0;
+    if (vkEndCommandBuffer(G.cmd) != VK_SUCCESS) { if (getenv("WUBU_GEMM_DBG")) fprintf(stderr, "GEMMDBG fail@%d\n", __LINE__); return 0; }
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &G.cmd;
-    if (vkQueueSubmit(G.q, 1, &si, G.fence) != VK_SUCCESS) return 0;
-    if (vkWaitForFences(G.dev, 1, &G.fence, VK_TRUE, 30000000000ull) != VK_SUCCESS) return 0;
+    if (vkQueueSubmit(G.q, 1, &si, G.fence) != VK_SUCCESS) { if (getenv("WUBU_GEMM_DBG")) fprintf(stderr, "GEMMDBG fail@%d\n", __LINE__); return 0; }
+    if (vkWaitForFences(G.dev, 1, &G.fence, VK_TRUE, 30000000000ull) != VK_SUCCESS) { if (getenv("WUBU_GEMM_DBG")) fprintf(stderr, "GEMMDBG fail@%d\n", __LINE__); return 0; }
     vkResetFences(G.dev, 1, &G.fence);
     memcpy(out, G.yfmap, (size_t) ysz);
     return 1;

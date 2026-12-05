@@ -385,8 +385,7 @@ int wubu_vk_ready(void) {
         /* activation_k_major=1 selects the nv2 contraction (xt[k][t]) that mul_mm_f16_nv2.comp indexes; the i8 shader
          * named here is the matching nv2 variant, not the column-major one. */
         const int gi = wubu_vk_gemm_i8_init(L.phys, L.dev, L.q, qfam, "shaders/mul_mm_i8_nv2.spv", 1, 0, 0);
-        if (getenv("IN2_GEMM_INIT") || gi <= 0)
-            fprintf(stderr, "[vk-lane] gemm module init=%d f16_ready=%d\n", gi, wubu_vk_gemm_f16_ready());
+        fprintf(stderr, "[vk-lane] gemm module init=%d f16_ready=%d (lane device %p)\n", gi, wubu_vk_gemm_f16_ready(), (void *) (uintptr_t) L.dev);
     }
     /* TRANSFER_SRC is not decoration: the gate_up records vkCmdCopyBuffer(L.act -> L.dact) in every visit, and the
      * validation layer rejects that as VUID-vkCmdCopyBuffer-srcBuffer-00118. It has run for months on the NVIDIA driver
