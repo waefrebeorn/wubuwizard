@@ -17507,3 +17507,36 @@ being mis-indexed.
 **Method note, earned the hard way this arc:** three of my inferences in a row were wrong (reuse=1, "module not dispatched", "the
 dumps localise the fault"), and each was corrected by an instrument rather than by more reading. The kernel-vs-kernel comparison on
 shared input is the instrument that finally produced a stable, confound-free signal, and it now has one variable left to split.
+### The decode and main are equivalent to the reference by inspection -- so an assumption about the HOST contract is wrong
+
+Line-by-line against the shipped kernel:
+
+| element | `_np` (`g8p`/`grp_acc`) | `_ns` (`g8w`/`g8dot`/`grp_n`) | verdict |
+|---|---|---|---|
+| grid lookup | `sgrid[gi*2u], sgrid[gi*2u+1u]` | identical | same |
+| grid entry | `(aux.x >> 8l) & 0xFF` | identical | same |
+| scode | `(aux.y >> 7l) & 0x7F` | identical | same |
+| sign apply | `((wv ^ m) - m)` | identical | same |
+| act word | `gidx*8u + l*2u` | `gidx*8u + l*2u + qp*astride` (qp=0 -> same) | same at N=1 |
+| act decode | `(av & 0x80) ? av-256 : av` | identical | same |
+| per-group scale | `db * as_[gidx]` | `db * as_[gidx + qp*sstride]` (qp=0 -> same) | same at N=1 |
+| `db` | `d*(0.5+float(aux.y>>28))*0.25` | identical | same |
+| block split | `q = nblk/SPLIT; b0 = lane*q; b1 = lane==SPLIT-1 ? nblk : (lane+1)*q` | identical | same |
+| transpose | `part<lane>[tid+i]` read by lane 0 | `gpart[i*32 + tid + j]`, `tid` multiple of SPLIT for lane 0 | same |
+| output | `y[ordinal]` (+ i*ystride per position) | `y[i*n_exps*n_out + ordinal]` | same |
+
+Yet position 0 measures `-466703.19` against `252.57`. Two equivalent implementations cannot differ by 1848x, so the difference is in what the
+uniforms and buffers actually contain, and the assumptions I have NOT verified are:
+
+1. **`pc2.nblk` is `n_in/256` for this call.** `main` derives both `sbase` and `astride` from it (`nblk*64`). If the host passes something else
+   for the ns call than for the np call, every weight and activation index moves together -- which is exactly the kind of error that scales the
+   result uniformly rather than scrambling it.
+2. **`expo[ex]` is the expert's row base.** `_ns` reads `(expo[ex] & 0xFFFFFF) + row`. The union host packs a POSITION into the top 8 bits; if
+   the top bits are non-zero for the call being compared, `gb` shifts the activations while `sbase` stays put.
+3. **The activations the two kernels see are the same.** The probe stages 8 positions for `_ns`, then `_np` re-stages 1. If `quant_act_at`'s word
+   offset convention differs from what `_ns` assumes (`p*ngroups*8`), the comparison is between two different activation buffers and says nothing
+   about the weight decode.
+
+**Next step, and it is a read, not a guess:** print `pc2.nblk`, `expo[0]`, `astride` and the first four staged activation words at the top of `main`
+when `IN2_NSDBG` is set, and print the same four values from the np host call. Two lines of output settle which of the three is wrong. I have been
+assuming the contract for three commits; the equivalence proof above is what makes that assumption the only remaining explanation.
