@@ -18176,3 +18176,33 @@ work-items also write.** The one value that survived (`y[0] = 1.0 = pc.n_pos`) i
 Next: bind the expert table for slot 7's dispatch. `cache_upload_iq` calls `write_set_q` for slot 4 and `write_set_g` for everything
 else, and `write_set_g(e->dsg, e->w, e->ws)` takes no expert argument -- so the table must be written by whatever per-dispatch call the
 slot-5 path uses, and slot 7 is not getting it.
+### The expert table was bound at the wrong offset -- and with that fixed, BOTH down types run on the card at <5e-6
+
+The missing binding was two lines apart. `write_set_q` binds binding 5 to `L.expo` at `VK_LANE_MAX_ENTRIES * 4` (the down lane's
+own table); `write_set_g` binds the same binding to `L.expo` at offset 0 (the union path's table, which `wubu_vk_q20_group_m` never
+writes). `cache_upload_iq` chooses between them on `iq_slot(ty)`: ty 42 maps to slot 4 -> `write_set_q` (correct, hence 5e-7 all
+along), ty 40 maps to slot 6 -> `write_set_g` (expo[0] = 0, hence a row-0 read for expert 43 and the "correlated but wrong" ratio
+profile). The shader in this path is always the q-contract one, so the bindings must be the q-contract ones **whoever uploaded the
+entry** -- one `write_set_q(e->dsg, e->w, e->ws)` per dispatch fixes it.
+
+With that, `IN2_DN_PARITY2`'s alarm is **silent for the entire 128-token prefill**: no call exceeds 0.05 on values of order 1e4, i.e.
+<5e-6 relative, for BOTH Q2_0 and NVFP4 slabs. The down projection is now numerically correct on the card at every position count
+tested (nb = 1 .. 128).
+
+Speed, prefix 128, same prompt, no instruments:
+
+| path | logit | wall |
+|---|---|---|
+| default (per-token) | 23.0697 | **12.961 s** |
+| `IN2_MOE_BATCH` | 23.0219 | 15.782 s |
+| `IN2_MOE_BATCH IN2_DN_GROUP` (down on card) | 22.7864 | 14.592 s |
+| `IN2_MOE_BATCH IN2_GU_NP` | **-nan** | 11.060 s |
+| `IN2_MOE_BATCH IN2_GU_NP IN2_DN_GROUP` | 23.1105 | 63.620 s |
+
+Putting the down on the card recovers 1.19 s of the batch path's 2.82 s deficit, and the path still loses to the default. The reason is
+in the table's last rows: the batch path's gate_up is on the CPU, and its card path (`IN2_GU_NP`, the 32-column kernel) **produces NaN**
+at prefix 128 -- 11.060 s and `logit=-nan`, which is why that flag has never been a default. Combined with the down lane it degrades to
+63.6 s, so the two do not compose.
+
+**State of the goal:** the down projection -- 93% of expert time -- is correct on the card for both quant types at every batch size tried.
+It is not yet *faster*, and the remaining blocker is now the gate_up card path (NaN), not the down.

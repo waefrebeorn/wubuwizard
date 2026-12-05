@@ -1576,6 +1576,13 @@ int wubu_vk_q20_group_m(int64_t id, const void *rows, int n_rows_total, int n_in
      * the one with the position loop, and picking 4 for a multi-position call zeroes every position after the first. */
     VkPipeline pipe = pipe_for(iq_slot_m(ty));
     if (pipe == VK_NULL_HANDLE) return -9;
+    /* Re-bind the q-contract every dispatch. cache_upload_iq picks its descriptor writer from iq_slot(ty): ty 42 maps to
+     * slot 4 -> write_set_q (binding 2 = L.dxq f32 activations, binding 5 = L.expo at the DOWN-LANE offset), while ty 40
+     * maps to slot 6 -> write_set_g (binding 2 = L.dact int8, binding 5 = L.expo at offset 0, the union path's table that
+     * this function never writes). So an nvfp4 entry came back with expo[0] = 0 -- measured: the kernel read row 0 for
+     * expert 43, i.e. a correlated but wrong row. The shader here is always the q-contract one, so the bindings must be
+     * the q-contract ones, whoever uploaded the entry. */
+    write_set_q(e->dsg, e->w, e->ws);
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     vkBeginCommandBuffer(L.cb, &bi);
     {   const VkBufferCopy ca = { 0, 0, (VkDeviceSize) n_exps * (VkDeviceSize) n_pos * (VkDeviceSize) n_in * 4u };
