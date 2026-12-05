@@ -18321,3 +18321,25 @@ bucket path pays its dispatch twice over.
 That closes the batching avenue with working code on both sides rather than with a bug: **the batched MoE path cannot beat the
 per-token union at this routing shape** (256 experts, top-8), because the union's advantage is expert-sharing per token, which
 bucketing by expert destroys. The remaining lever for prefill is per-expert work, not batch shape.
+### RETRACTION: the bucket-wide single union launch is wrong by measurement. The per-token union loop is correct.
+
+The previous entry concluded that `idx[k] = e, epos[k] = k, n_entries = nb` was the correct way to serve a bucket in one launch,
+because it reads exactly right against the contract (entry k is position k; `expo`'s high byte shifts the activation groups by
+`n_in/4` words; the output is `y[ex*n_out + row]` with no position term). It is not correct:
+
+    n = 8    default 24.5231 | batch 24.3082 | batch + gu single-launch **27.0554** | batch + gu per-token 24.4252
+    n = 128  default 23.0697 | batch 23.0219 | batch + gu single-launch   22.6839 | batch + gu per-token 22.8090
+
+The single-launch form drifts 2.75 logits at n=8 -- far outside the batch path's own 0.10-0.21 ordering drift -- so the wide launch
+computes something that is not the bucket. Every clause of my contract reading is still true as a sentence; taken together they do
+not describe this call, and the measurement is what settles it.
+
+What stays, and what it costs:
+
+    per-token union gate_up, prefix 128    22.8090   14.159 s      (batch alone 15.782 s, default 12.961 s)
+    per-token union gate_up, n = 8         24.4252   3.770 s       (default 24.5231)
+
+So gate_up on the card is now correct for the bucket path and it still loses to the per-token default, by 1.2 s at prefix 128. The
+earlier structural conclusion survives the retraction -- the bucket path issues one launch per (expert, token) while the per-token
+default's layer union issues one launch for all top-8 experts of a token and shares one activation quantisation across them -- but it
+now rests on the correct numbers rather than on a broken fast path.

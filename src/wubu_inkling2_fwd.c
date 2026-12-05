@@ -6715,27 +6715,22 @@ in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\
              * in2_moe_gpu_gate_up is CUDA plus ty-16-only while this tensor is ty 19 -- which is why this bucket path had
              * gate_up, 67.7% of its expert time, on the CPU. */
             if (gu_np && nb >= 2) {
-                /* ONE launch for the whole bucket: iq1s_gemm_m.spv walks positions inside the launch (MAXPOS = 8 per
-                 * pass, generated from iq1s_group.comp so the ternary grid keeps a single owner). It replaces
-                 * iq1s_group_np.spv, which returned -3.569e+19 then NaN for some experts at every position count
-                 * tried, and it declines above VK_MULTI_MAX (64) positions -- the honest answer, since the CPU path
-                 * then serves that bucket instead of a clamp dropping tokens silently. */
-                /* ONE launch, n_entries = nb: in the union contract an ENTRY is a (position, expert) pair, not a token
-                 * inside a kernel loop. The push constant is only { n_out, nblk, n_exps } -- there is no n_pos field --
-                 * expo[k]'s low 24 bits pick the weight rows and its high byte offsets the activation groups by
-                 * (nblk*8) groups = n_in/4 words per position, which is exactly how quant_act_at staged them. The output
-                 * is y[ex*n_out + row] with no position term, so entry k must write Ge[k*n_out ...] -- which it does when
-                 * idx[k] = e for every k. Passing one entry with n_pos = nb covers position 0 only and leaves the rest
-                 * of Ge as malloc garbage: the -nan. */
-                int *_idx = (int *) malloc(sizeof(int) * (size_t) nb);
-                int *_ep = (int *) malloc(sizeof(int) * (size_t) nb);
-                if (_idx && _ep) {
-                    for (int _i = 0; _i < nb; ++_i) { _idx[_i] = e; _ep[_i] = _i; }
+                /* One union launch per (token, expert) -- the exact call shape the per-token default makes at line 6641,
+                 * there with got = TOPK. The bucket-wide single launch (idx[k] = e, epos[k] = k, n_entries = nb) reads
+                 * correctly against the contract -- entry k is position k, expo's high byte shifts the activation groups
+                 * by n_in/4 words, y[ex*n_out + row] has no position term -- and is still WRONG by measurement
+                 * (n=8: batch 24.3082, single launch 27.0554, per-token 24.4x matching the batch's own drift). Per
+                 * launch per token is what measures correct, so that is what stays; the wide form's defect is still
+                 * open and is recorded in the ledger. */
+                int _ep1[1] = { 0 };
+                const int n_og3 = 2 * DFF;
+                _gu_gpu = 1;
+                for (int i0 = 0; i0 < nb && _gu_gpu; ++i0) {
+                    int _e1 = e;
                     #pragma omp critical(in2_gu_np)
-                    { _gu_gpu = (in2_moe_gpu_group_u(ctx, &L->gate_up, _idx, nb, Xe, Ge, d, 2 * DFF,
-                                                     gty_g, _ep, nb, nb) > 0); }
+                    { _gu_gpu = (in2_moe_gpu_group_u(ctx, &L->gate_up, &_e1, 1, Xe + (size_t) i0 * d,
+                                                     Ge + (size_t) i0 * n_og3, d, n_og3, gty_g, _ep1, 1, 1) > 0); }
                 }
-                free(_idx); free(_ep);
             }
             if (!_gu_gpu)
                 _gu_gpu = (in2_moe_gpu_gate_up(ctx, &L->gate_up, _gu_off, Xe, nb, 2 * DFF, d, Ge,
