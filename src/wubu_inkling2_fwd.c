@@ -6842,7 +6842,15 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
     /* DEFAULT ON as of the 330-token A/B in docs/INKLING2-BANDWIDTH-LEDGER.md: with the union the lane does fewer, larger
      * submissions and mlp_moe measured 12.181 s against 12.716 s without it (total 23.6 vs 24.1 s), exactly. IN2_NO_UNION=1
      * keeps the per-position path reachable -- it remains the definition of correct. Decode is untouched: this needs n_tok > 1. */
-    if (n_tok > 1 && n_tok <= up_max && !getenv("IN2_NO_UNION") && !getenv("IN2_VK_SPLIT")) {
+    /* UNION IS OPT-IN. Measured 2026-12-05 on the 26.07B MoE, 40 layers, all tokens identical:
+     *   n=14  union  6 s / logit 24.0891      n=14  per-position  5 s / 24.3401
+     *   n=17  union 57 s / 24.1260            n=17  per-position  5 s / 24.1463
+     *   n=24  union 77 s / 23.6489            n=24  per-position  6 s / 23.9008
+     * and the union's answer is not reproducible: 24.1260, 24.2559, 24.0694 for the same command, while the per-position
+     * path -- the one the code below calls "the definition of correct" -- returns 24.1815 three times running. So the union
+     * is both the slower path and the wrong one above 14 tokens; it stays reachable behind IN2_UNION for the comparison to
+     * be re-run, but it is not what the engine does by default. */
+    if (getenv("IN2_UNION") && n_tok > 1 && n_tok <= up_max && !getenv("IN2_NO_UNION") && !getenv("IN2_VK_SPLIT")) {
         if (up_cap < n_tok) {
             int *ng = (int *) realloc(up_got, sizeof(int) * (size_t) n_tok);
             int *ni = (int *) realloc(up_idx, sizeof(int) * (size_t) n_tok * 256);
@@ -8681,6 +8689,9 @@ int in2_rows_q8_nt_pub(int ty, const void *w, int64_t rb, int n_in, int n_out,
  * Y is nt rows of n_out floats, token-major (Y[t*n_out + o]), which is the layout in2_gemv_rows writes. A different
  * ystride is rejected rather than silently mis-strided.
  * --------------------------------------------------------------------------------------------------------------- */
+/* The grouped kernel never called in2_tot_add, so every MAC routed through it was missing from the only MAC counter the
+ * engine had -- and a measurement of "identical work" that cannot see this path is not a measurement of the work. Counted. */
+long long in2_rows_calls, in2_rows_macs, in2_rows_nt_sum;
 int in2_matvec_quant_rows(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
                           const float *X, int nt, int n_out, int n_in, float *Y, int ystride)
 {
@@ -8688,6 +8699,13 @@ int in2_matvec_quant_rows(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
     if (ystride != n_out) return -1;
     if (nt == 1) return in2_matvec_quant(ctx, t, elem_off, X, n_out, n_in, Y);
 
+    { const long long m = (long long) nt * n_out * n_in;
+      #pragma omp atomic
+      ++in2_rows_calls;
+      #pragma omp atomic
+      in2_rows_macs += m;
+      #pragma omp atomic
+      in2_rows_nt_sum += nt; }
     const int ty = t->info->ggml_type;
     in2_dot_row_fn dot = NULL;
     switch (ty) {

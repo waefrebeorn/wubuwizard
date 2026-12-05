@@ -16738,3 +16738,36 @@ clean run (0.06 %), which is why no E-core claim appears above.
 Next: find the vector/scalar switch. Prime suspects are the activation quantiser chosen per row and the per-token staging fill in
 the union body; both are size-dependent and neither has a tick. Placing one timer either side of the gate_up and down calls in the
 union body names which half of the 3.91x it is.
+### The prefill cliff was a slow, wrong, default-on optimisation: union is now opt-in (9.5x at 17 tokens)
+
+Chasing "identical work, 12.5x the time" produced a set of results that only make sense together:
+
+**Compute was never the limit.** Running the 15-token prompt pinned to the 8 E-cores took 51 s; pinned to 16 P-thread CPUs
+took 51 s; on ONE thread it took 9 s. More cores made it slower, which no amount of arithmetic can explain.
+
+**The grouped kernel was innocent.** `in2_matvec_quant_rows` -- the only MAC path in the engine that never called `in2_tot_add`
+-- is used ZERO times at either size (`ROWSCALL calls=0`), so the "identical work" reading was not hiding a second GEMM.
+
+**The union MoE block was the cliff.** With it on:
+
+    n=14   6 s   logit 24.0891
+    n=17  57 s   logit 24.1260
+    n=24  77 s   logit 23.6489
+
+With `IN2_NO_UNION=1` (the per-position path the code itself calls "the definition of correct"):
+
+    n=14   5 s   24.3401
+    n=17   5 s   24.1463
+    n=24   6 s   23.9008
+    n=64   8 s   n=128  13 s   n=256  23 s      (~11 tok/s, linear)
+
+**So the union is faster at no measured size and is not reproducible.** Same command, three runs, three answers
+(24.1260 / 24.2559 / 24.0694). The per-position path on pure CPU returns 24.1815 three times in a row. A path that is both
+slower and wrong above 14 tokens was the engine's default.
+
+Union is now opt-in (`IN2_UNION=1`), and the default was verified: n=17 5 s, logit 24.1963 on three consecutive runs, same
+generated id 68014 as the reference.
+
+**Open, and named:** the Vulkan lane agrees with itself but not with the CPU reference -- 24.1963 against 24.1815, a 1.5e-2 logit
+gap that is deterministic and therefore a real numeric difference, not noise. That is the next thread, and it is the one that
+matters for "VULKAN ONLY": the lane has to reproduce the reference bit-for-bit before it can be trusted to own the work.

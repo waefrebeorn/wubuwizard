@@ -653,6 +653,9 @@ int main(int argc, char **argv)
         t_step = t_after;
         t_total += dt;
         { extern void in2_region_report(void); if (getenv("IN2_REGION")) in2_region_report(); }
+        { extern long long in2_rows_calls, in2_rows_macs, in2_rows_nt_sum;
+          if (getenv("IN2_REGION"))
+              fprintf(stderr, "ROWSCALL calls=%lld macs=%lld nt_sum=%lld\n", in2_rows_calls, in2_rows_macs, in2_rows_nt_sum); }
         { extern long long in2_tot_calls, in2_tot_macs; extern long in2_moe_gpu_calls, in2_moe_cpu_calls;
           extern long in2_dq_n, in2_dq_miss; extern long in2_nt_calls, in2_nt_unmapped;
           if (getenv("IN2_REGION"))
