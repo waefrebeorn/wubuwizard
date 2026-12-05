@@ -18018,3 +18018,30 @@ pays ~1 ms of launch overhead per expert to reuse a slab 2 times. Strata's MMQ t
 **Therefore the 5.2% down-kernel parity is the gate, not the batching.** A path that changes the logit cannot be enabled at any speed, so
 correctness of the nvfp4 down kernel has to close before launch geometry is worth touching. Committing the two fixes (both are correct
 on their own terms, both opt-in) and this verdict.
+### Expert-major batching: 5.2x faster at 4 tokens, 0.81x at 128 -- and the GPU down is proven wrong at any size
+
+Isolating the three variablies at the same prompt:
+
+| n | path | logit | wall |
+|---|---|---|---|
+| 4 | default (per-token) | 23.8630 | 4.752 s |
+| 4 | `IN2_MOE_BATCH` only | 23.8172 | **0.911 s** (5.2x) |
+| 4 | `IN2_MOE_BATCH` + `IN2_DN_GROUP` | 20.0509 | 3.223 s |
+| 128 | default (per-token) | 23.0697 | **12.665 s** |
+| 128 | `IN2_MOE_BATCH` only | 23.0219 | 15.675 s (0.81x) |
+
+Three things fall out, and the third is the important one:
+
+1. **The batch path is not fixed-cost-neutral.** At 4 tokens the per-token path spends 4.4 s that has nothing to do with 4 tokens
+   (1.19 s/token) while at 128 it is 0.099 s/token -- the ~3.2 s intercept already in the scaling law. Expert-major amortises that
+   intercept (0.911 s at n=4) and then loses at 128 where the arithmetic, not the setup, dominates. Useful for speculative verify
+   (k = 2..16), useless for prefill.
+2. **The batch path is not bit-identical** to the per-token path despite `fwd.c:6797` claiming "the same expression in the same order,
+   so the bits are unchanged": 23.8172 vs 23.8630 at n=4, 23.0219 vs 23.0697 at 128. Small, but the comment is wrong.
+3. **`IN2_DN_GROUP` -- our only multi-position GPU down -- is wrong, and now with a clean size**: logit 20.0509 against 23.8172 with
+   everything else held constant, at n=4, where buckets are one token each. That is not the 5.2% element drift any more; that is a
+   different answer after one layer pass. It also explains the earlier 19.0819 at 128. The parity bug is not a curiosity to be parked --
+   it is the single thing standing between the engine and a GPU down projection.
+
+So the ordering of work is settled by measurement: **fix the down kernel's parity first**; nothing else about launch geometry can be
+believed until a GPU down reproduces the CPU answer at n=1 and n>1.
