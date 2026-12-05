@@ -17179,3 +17179,43 @@ it. `VK_MULTI_MAX` is now 64 with correctly sized staging, so there is room to h
 
 Next: read the group shader's per-entry structure and measure how many times it re-reads the weight rows per entry -- that number
 is the reuse factor the stationary version would multiply by.
+### Reuse factor measured: 1. The group shader is expert-correct and position-per-launch, and that is the whole gap
+
+`shaders/iq2_group.comp`, the dispatch that does the MoE expert work:
+
+    const uint per = (pc2.n_out + ROWS_PER_WG - 1) / ROWS_PER_WG;
+    const uint ex  = gl_WorkGroupID.x / per;                                  // one expert per star of WGs  ✓
+    const uint sbase = ((expo[ex] & 0xFFFFFFu) + row) * nblk;                 // that expert's row base      ✓
+    const uint gb    = (expo[ex] >> 24u) * (nblk * 8u);                       // POSITION, packed in expo[ex]
+    for (; b + 2u <= b1; b += 2u) acc0 += one_block_g(sbase + b, b, gb);
+
+So the workgroup already owns (expert, row) exactly as ggml's `MUL_MAT_ID` does. What it does not own is a *set* of
+positions: the position rides inside `expo[ex]`, the dispatch repeats per entry, and every weight block is loaded and decoded
+again for each one. **Reuse factor = 1.** The union launch at `VK_MULTI_MAX=64` therefore batches submissions, not work -- which
+is measurable history now: union n=64 12.1 s vs default 7.8 s, union n=256 39.2 s vs 22.6 s.
+
+**ggml's structure, read rather than assumed** (`mul_mm.comp`, `#ifdef MUL_MAT_ID`; `mul_mmq.comp` likewise):
+
+    const uint expert_idx = gl_GlobalInvocationID.z;
+    for (uint ii1 = 0; ii1 < p.nei1; ii1++)
+      for (uint ii0 = 0; ii0 < p.nei0; ii0++)
+        if (data_ids[ii1*p.nbi1 + ii0] == expert_idx) row_ids[_ne1++] = u16vec2(ii0, ii1);
+
+i.e. per-expert gather of its token subset, then the matmul runs over those tokens as the N dimension. Their dispatch threshold
+is explicit too: `MUL_MAT_ID` takes the GEMV path **only when `src[2]->ne[1] == 1`** (one token); any N >= 2 goes to the tiled
+`matmul_id` GEMM. And the shape is named in the same source: *"weight-stationary, variable/segmented inner loop: stream each
+expert's weight tile once, accumulate the handful of assigned token columns, then evict -- effectively an N-wide GEMV that reuses
+each weight load across a small variable RHS."*
+
+**So the change is small and well-specified, and it is in the shader, not the host:** the WG keeps its (expert, row) ownership,
+loads its block once, decodes it once, and dots it against the N activations of the positions that routed to that expert,
+accumulating into N registers. Reuse = N on **both the load and the IQ decode**, so the win is larger than N-alone would suggest.
+N must be a shader-side chunk (8-16 accumulators per lane is the register-safe range), not the whole fan-out; the host feeds
+positions in chunks exactly as it already does with `VK_MULTI_MAX`.
+
+Expected ceiling, stated with its derivation: real-text fan-out puts ~`n_tok * topk / n_expert` tokens on an expert, so at n=256
+with 8-of-128 that is ~16 -- a reuse of 8-16x on decode+load for the expert slab work. That is the same order as the 4.4x the
+inline GEMM showed and the same order as the widening the prefill needs, and unlike the GEMM it has **no minimum batch**.
+
+Next: the N-wide variant of `iq2_group.comp` (split block decode from block dot so one decode serves N dots), a host path that
+feeds positions per expert, and the same-quantiser parity gate at N=1 vs N=16.
