@@ -19,7 +19,8 @@
 #include <math.h>
 #include <time.h>
 
-#define VK_LANE_MAX_ROWS  (320 * 1024)   /* the LM head is 201024 rows */
+#define VK_LANE_MAX_ROWS  (320 * 1024)   /* the LM head is 201024 rows; also sizes the lane's staging, so keep it tight */
+#define VK_LANE_MAX_OUT   (4u * 1024u * 1024u)  /* output rows one launch may write: n_entries x n_out, 512 x 2304 = 1.18 M */
 #define VK_LANE_MAX_IN    (16 * 1024)
 #define VK_LANE_CACHE     512            /* distinct tensors held resident */
 #define VK_LANE_ROWS_WG   8              /* must match ROWS_PER_WG in q8_gemm.comp and in every iq *_group.comp */
@@ -924,7 +925,10 @@ static int iq_begin_impl(int64_t id, const void *rows, int ty, int n_rows_total,
      * expert row (1152 % 256 == 128) was rejected here and every nvfp4 visit silently fell back to the CPU. */
     if (n_in <= 0 || n_in > VK_LANE_MAX_IN || (n_in % iq_elems[slot])) return 0;
     if (n_out <= 0 || n_rows_total <= 0 || n_rows_total > VK_LANE_MAX_ROWS) return 0;
-    if ((size_t) n_entries * (size_t) n_out > (size_t) VK_LANE_MAX_ROWS) return 0;
+    /* The output size, NOT the weight size: a layer-major launch writes n_entries x n_out rows (512 x 2304 = 1.18 M),
+     * while each expert's weights are n_out rows. Conflating them declined every batch launch, and because this function
+     * returns 1 on success and 0 on any decline, the caller read the decline as success. */
+    if ((size_t) n_entries * (size_t) n_out > (size_t) VK_LANE_MAX_OUT) return 0;
     if (getenv("IN2_VK_CALLS")) {
         double _h = 0.0;
         for (int _i = 0; _i < n_in; ++_i) _h += (double) x[_i] * (double) (_i & 15);   /* cheap fingerprint of the input */

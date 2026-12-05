@@ -16222,3 +16222,28 @@ less error-prone: one insertion point, no conditions to forget.
 
 Kept, flag OFF by default: it is a probe until the logit matches. What it does establish is that `nvfp4 calls` going to zero
 is achievable with a single union launch per layer, and that the wall saving is in the range the projection predicted.
+### The decline that read as success, and why the layer-major probe is still not right
+
+`iq_begin_impl` returns **1 on success and 0 on any declined guard**, and the caller in `in2_moe_gpu_group_u` tests
+`<= 0` for failure -- so 0 is a decline. My batch path tested `rc2 == 0` for success and printed `MVB rc=0 ready=1`,
+i.e. it read a DECLINE as success and copied uninitialised memory into `eo`. That is the whole reason the first batch run was
+"fast and wrong": it never ran on the card at all.
+
+The decline was real, and its cause was a conflated constant: `if (n_entries * n_out > VK_LANE_MAX_ROWS) return 0;` bounds the
+OUTPUT rows (512 entries x 2304 = 1.18 M) by a constant sized for the LM head's weight rows (320 K). It is now
+`VK_LANE_MAX_OUT` (4 M) and the launch proceeds.
+
+Raising `VK_LANE_MAX_ROWS` itself to 2 M was the wrong fix -- that constant also sizes the lane's staging buffers, and the run
+went from 10 s to **192 s** with nvfp4 calls unchanged. Reverted to 320 K.
+
+State after the correction, 8-token prefill:
+
+    BATCH  logit 24.0800   28.77 s   nvfp4 calls 2.21 M
+    BASE   logit 24.1198    4.82 s   nvfp4 calls (baseline)
+
+Two faults remain, and both are visible in one line: it is **slower** because a layer-major launch still uploads the whole
+294,912-row down tensor (191 MB) per call, not the eight experts it selects; and it is **wrong** by 1.6 % in the logit, so the
+batch arithmetic (activation staging for 512 positions, or the gate scale) does not yet match the per-token path.
+
+So: the decline/success convention is fixed and documented, the layer-major path stays OFF, and the two things it needs next are
+named rather than guessed -- per-expert slice upload for the traffic, and a parity probe on a single layer for the arithmetic.

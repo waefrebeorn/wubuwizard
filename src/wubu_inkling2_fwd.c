@@ -759,6 +759,12 @@ typedef struct {
     const float *gs;
 } in2_moe_xargs;
 
+/* PROBE (IN2_MOE_BATCH_VK): the layer-major down result, published to the expert worker. File-scope because
+ * in2_moe_expert_one takes a const positional initialiser that every lane builds; adding fields there would touch
+ * all of them. in2_moe is called once per layer-visit, so there is no concurrency between writers. */
+static const float *g_mv_eo = NULL;
+static int g_mv_on = 0;
+
 static void in2_moe_expert_one(const in2_moe_xargs *a, int k, int gu_done, int *bad) {
     gguf_ctx *ctx = a->ctx;
     const wubu_in2_layer_t *L = a->L;
@@ -886,9 +892,12 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                     fprintf(stderr, "DOWN2 ty=%d K=%d n_out=%d rb=%lld q2b=%d\n",
                             L->down.info ? L->down.info->ggml_type : -1, DFF, d,
                             (long long) gguf_raw_size(L->down.info ? L->down.info->ggml_type : 0, DFF), q2b);
-                if (!q2b &&
-                    in2_matvec_quant(ctx, &L->down, (int64_t)e * d * DFF, ak, d, DFF, ok) != WUBU_INKLING2_OK) {
-                    *bad = 1; return;
+                if (!q2b) {
+                    if (g_mv_on) {   /* the layer-major launch already produced this (t,k) slice */
+                        memcpy(ok, g_mv_eo + ((size_t) t * (size_t) got + k) * (size_t) d, sizeof(float) * (size_t) d);
+                    } else if (in2_matvec_quant(ctx, &L->down, (int64_t) e * d * DFF, ak, d, DFF, ok) != WUBU_INKLING2_OK) {
+                        *bad = 1; return;
+                    }
                 }
                 { const double _d3 = in2_now() - _kt;
                   #pragma omp atomic
@@ -6998,23 +7007,16 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
                 const int rc2 = wubu_vk_iq_group_union((int64_t) L->down.file_offset,
                         wubu_inkling2_map_ptr_n(ctx, &L->down, (size_t) dn_rows * (size_t) rb), 40,
                         dn_rows, DFF, mv_idx, mv_pos, mv_ne, mv_ne, d, mv_act, mv_eo);
-                if (rc2 == 0) mv_ready = 1; else mv_ok = 0;
+                if (rc2 > 0) mv_ready = 1; else mv_ok = 0;   /* 1 = submitted, 0 = declined (see iq_begin_impl) */
                 if (getenv("IN2_MOE_BATCH_DBG"))
                     fprintf(stderr, "MVB il=%d ne=%d rc=%d ready=%d\n", il, mv_ne, rc2, mv_ready);
             }
         }
-        if (mv_ready) {
-            const int gt = up_got[t];
-            const float *wt = up_w + (size_t) t * 256;
-            for (int k = 0; k < gt; ++k) {
-                const int e = up_idx[(size_t) t * 256 + k];
-                const float dsc = ds ? ds[e] : 1.0f;
-                const float *ok = mv_eo + ((size_t) t * TOPK + k) * d;
-                for (int i = 0; i < d; ++i) out[(size_t) t * d + i] += wt[k] * ok[i] * dsc;
-            }
-            if (t == n_tok - 1) { free(mv_idx); free(mv_pos); free(mv_act); free(mv_eo); free(mv_gy); }
-            continue;
-        }
+        /* The batch result is folded in where every other lane folds it: the token body's own combine loop reads `eo`,
+         * so this path fills `eo` and skips only the dot. Ending the body with `continue` here (the first attempt) skipped
+         * the rest of the layer's work for that token and moved the logit from 23.2879 to 22.6991. */
+        g_mv_eo = mv_eo; g_mv_on = mv_ready;
+        if (mv_ready && t == n_tok - 1) { free(mv_idx); free(mv_pos); free(mv_act); free(mv_gy); }
         /* Experts are independent, so the k loop is the natural parallel axis: with n_tok == 1 it is the only one
          * that gives a thread a whole contiguous expert block to stream, which is what this phase is bound by.
          * Each k writes its own g/act/eo slice, so nothing races, and the weighted sum stays a SERIAL loop in k
@@ -7260,6 +7262,9 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                          * thread-time sums and have now produced three wrong conclusions in this ledger. Tokens are
                          * meaningless when this is set. */
                         if (skip_dn) { (void) ak; (void) ok; }
+                        else if (mv_ready) {
+                            memcpy(ok, mv_eo + ((size_t) t * TOPK + k) * d, sizeof(float) * (size_t) d);
+                        }
                         else if (in2_matvec_quant(ctx, &L->down, (int64_t) e * d * DFF, ak, d, DFF, ok) != WUBU_INKLING2_OK) bad = 1;
                     }
                     free((void *) srcs); free(scr); free(gy);
@@ -7829,11 +7834,17 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                     }
                 }
                 if (!ok42)   /* fall back to the per-expert CPU projection, exactly as before */
-                    for (int k = 0; k < got; ++k)
-                        if (in2_matvec_quant(ctx, &L->down, (int64_t)idx[k] * d * DFF,
-                                             act + (size_t)k * DFF, d, DFF, eo + (size_t)k * d) != WUBU_INKLING2_OK) {
+                    for (int k = 0; k < got; ++k) {
+                        if (g_mv_on) {   /* the layer-major launch already produced this (t,k) slice */
+                            memcpy(eo + (size_t) k * d, g_mv_eo + ((size_t) t * (size_t) got + k) * (size_t) d,
+                                   sizeof(float) * (size_t) d);
+                            continue;
+                        }
+                        if (in2_matvec_quant(ctx, &L->down, (int64_t) idx[k] * d * DFF,
+                                             act + (size_t) k * DFF, d, DFF, eo + (size_t) k * d) != WUBU_INKLING2_OK) {
                             bad = 1; break;
                         }
+                    }
                 free(xq);
             }
             if (bad) { rc = WUBU_INKLING2_ERR_IO; break; }
