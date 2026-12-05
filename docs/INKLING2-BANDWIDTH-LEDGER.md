@@ -17666,3 +17666,19 @@ One candidate that the value dump will also settle, and which no amount of readi
 (`old_pipe ? 12u : sizeof pc`). If the reference is currently the 1-row kernel and `_ns` is the vec4-kernel arithmetic, the comparison is
 between two different kernels rather than between my kernel and its own reference -- and the 1848x may be a property of that pairing
 rather than of `_ns` at all. The probe prints `r2=1` either way, which is why this has stayed invisible.
+### Layout hypotheses eliminated: plg and plg_np share one descriptor set layout
+
+- `L.plg` is created with `pSetLayouts = &L.dslg` (lane.c:501); `L.plg_np` likewise (lane.c:1158). So binding `e->dsg` -- created from
+  `L.dslg` (lane.c:853) -- satisfies either pipeline layout. No descriptor-layout mismatch.
+- `plg` declares a 12-byte push range and `plg_np` a 28-byte one; `_ns` pushes 12 bytes (`PC2 {n_out, nblk, n_exps}`), which fits both.
+- `old_pipe` is only set by `IN2_NP_OLDPIPE`, never set by any run here, so the NSCMP reference really is the vec4 `_np` kernel and not the
+  1-row pipeline. The harness-branch caveat is closed: the pairing was valid all along.
+
+Every host-visible and every layout-visible suspect is now eliminated by reading or by measurement, and the two shader files agree
+element-for-element in decode, table load, block split, transpose and output addressing. The one thing that has never been observed is
+what the kernel computes *inside* a workgroup, and that is the next instrument: write `wb`, `wd[wb]`, `p4[wb*4].x`, `ordinal` and the
+post-reduction accumulator for (expert 2, row 1119) into a debug buffer and print it host-side.
+
+Note on method, for the next context: six rounds of reading code produced six wrong conclusions and one real fix (the 8x astride). Every
+correct conclusion in this arc came from a measurement. The value dump is the measurement this problem has been waiting for since the
+kernel was written.
