@@ -15142,3 +15142,30 @@ latent here rather than live; it becomes live at `n_in > 8192` with the 8-token 
 
 `acts` at 369 is left alone deliberately: it is exactly sized for 8 tokens with no headroom, and the IQ group path is the only consumer, so
 changing it needs its own measurement rather than a guess.
+
+### MBU is the metric we should have been using -- and it says the 1M-in-5-min goal is not reachable by speedups
+
+From ForgeMegakernel (arXiv:2609.12379, via x.com/YuvrajInfer/status/2128762815456629174): decode is bandwidth-bound, every
+weight and KV byte crosses HBM once per token, and their generated megakernels reach **50.5-85.9% MBU** (model bandwidth
+utilization). We have been quoting G MAC/s, which cannot say how far from the ceiling we are; MBU can.
+
+Our shipping lane, measured (330-token prefill, 25.807 s, 8.0 GB model, peak 384 GB/s = 128-bit GDDR7 @ 24 Gbps, vendor-derived
+and still to be measured on the box):
+
+    330 x 8.0 GB / 25.807 s = 102.3 GB/s  ->  MBU 26.6%
+
+So we sit at about half of ForgeMegakernel's *worst* configuration and a third of their best. Closing that gap alone is worth
+**1.90x at 50.5% MBU and 3.22x at 85.9%** -- 25.8 s becomes 8.0 s with no algorithmic change.
+
+**And the arithmetic that matters for the standing goal.** 1,000,000 tokens at 5 minutes = 300 s requires 26.7 TB/s of effective
+weight traffic, which is **69x this laptop's memory bandwidth**. At 85.9% MBU, streaming the full 8.0 GB per token takes
+**6.74 hours** for 1M tokens; at our current 26.6%, **21.8 hours**. Even streaming only ~3B active experts (0.9 GB/token) at
+85.9% MBU is **0.76 hours** -- 46 minutes, 9x short. **1M tokens in 5 minutes is therefore not a kernel-optimisation target on
+this hardware; it needs bytes-per-token to fall by ~2 orders of magnitude**, which means (a) streaming only the active MoE experts
+instead of all 26.07B parameters, and (b) speculative decoding so one model pass yields several accepted tokens. That is the
+real justification for the MTP work: not a 1.4x, but the only lever that divides bytes by tokens generated.
+
+Transferable techniques from the paper, in order of value to us: **dependency counters instead of global synchronisation**
+(our lane pays 23.9-24.2 us per dispatch x 4620 dispatches = 0.11 s per pass, which a megakernel erases), a fine-grained
+instruction stream per SM, and a shared-memory buffer pool for load balance. Their independent mid-state oracle -- checking
+performance, error AND precision during generation -- is the same honest-gate discipline this tree already enforces.
