@@ -112,6 +112,25 @@ int main(int argc, char **argv) {
            n_rows, n_in, nn, sum / R * 1e3, best * 1e3, macs / (sum / R) / 1e9,
            (double) n_rows * n_in / (sum / R) / 1e9);
     printf("per prefill token: %.3f ms of this projection  (%.1f us)\n", sum / R * 1e3 / nn, sum / R * 1e6 / nn);
+
+    /* CORRECTNESS, not just clock. This bench timed the kernel and checked nothing, which is the same shape of gate that let
+     * a half-product walk pass 4327 checks in WuBuTiling. The accumulator is int32 and the arithmetic is exact, so a sample of
+     * (row, tok) pairs can be recomputed on the CPU and compared bit-for-bit -- no tolerance is legitimate here. */
+    int bad = 0, checked = 0;
+    const int NV = 256;
+    srand(11);
+    for (int v = 0; v < NV; ++v) {
+        const int r = rand() % n_rows, t = rand() % nn;
+        int32_t ref = 0;
+        for (int k = 0; k < n_in; ++k) ref += (int32_t) w[(size_t) r * n_in + k] * (int32_t) x[(size_t) t * n_in + k];
+        const int32_t got = o[(size_t) t * n_rows + r];
+        ++checked;
+        if (got != ref) {
+            if (bad < 4) printf("  MISMATCH r=%d t=%d got=%d ref=%d\n", r, t, got, ref);
+            ++bad;
+        }
+    }
+    printf("verify: %d/%d exact int32 %s\n", checked - bad, checked, bad ? "MISMATCH" : "MATCH");
     wubu_vk_gemm_i8_destroy(); vkDestroyDevice(dev, NULL); vkDestroyInstance(inst, NULL);
     return 0;
 }

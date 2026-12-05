@@ -15346,3 +15346,29 @@ the dequant mirror.
 Two readings remain open and only measurement separates them: our q8 KV implementation is defective (a block-scale or rounding bug
 would look exactly like "loses the oracle at token 4"), or our oracle is stricter than perplexity. llama.cpp's q8_0 is 32-value
 blocks with an f16 scale; if ours differs, that is the bug.
+### The prefill GEMM was one cooperative matrix per workgroup: measured, then widened to 64x64 (2.28x, verified)
+
+`src/wubu_vk_gemm_i8.c` and `shaders/mul_mm_i8.comp` are the int8 tensor-core prefill GEMM -- and they were called by
+**nothing but their own benchmark** (COMPILED IS NOT WIRED, missing caller). Timed before wiring it anywhere, on the shape
+prefill actually uses (12288 x 2048 x 1650, RTX 5050 Laptop):
+
+    mul_mm_i8.comp    local_size 32x1, ONE 16x16x32 cooperative matrix per workgroup
+                      med 396.44 ms -> 104.7 G int8 MAC/s
+
+That is 4x slower than the CPU's own packed GEMM (802 GFLOPS measured in WuBuTiling on this CPU) and ~45x below the 4535 GFLOPS
+that WuBuTiling measures for this same card with a 128x128x16 block and an 8x8 register micro-tile. The cause is visible in one
+line: `layout (local_size_x = 32, ...)` -- a 32-thread group computing a 16x16 tile re-reads every weight block once per **16**
+tokens and launches ~80k tiny workgroups for one projection.
+
+`shaders/mul_mm_i8_w4.comp` is the same exact int32 arithmetic with a 64x64 workgroup tile over 4 subgroups (2x2), each subgroup
+computing 32x32 as 2x2 cooperative matrices, k slice 32 (the only int8 k this card reports). 4x the weight and activation reuse:
+
+    mul_mm_i8_w4.comp  local_size 128x1, 64x64 tile, 4 subgroups
+                       med 174.23 ms -> 238.3 G int8 MAC/s      **2.28x faster, same bytes**
+
+**Verified, not assumed.** The benchmark timed the kernel and checked nothing -- the exact gate shape that let WuBuTiling's
+half-product Z walk pass 4327 checks. The accumulator is int32 and the arithmetic is exact, so `gemm_i8_bench` now recomputes 256
+random (row, tok) pairs on the CPU and requires bit equality: **verify: 256/256 exact int32 MATCH**.
+
+Next step is the shape the sweep says is best rather than the cheapest step toward it: 64x128 or 128x128 with 8 subgroups. The
+2.28x here came from reuse alone, with no shared-memory staging.

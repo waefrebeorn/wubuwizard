@@ -4465,6 +4465,11 @@ gpu_q_skip:;
     }
 
     /* Exact fallback: materialise once, dot per position. */
+    /* Which tensors actually land here? Every one of them costs nt*n_out*n_in floats of CPU dequantisation, and the
+     * fused row path directly above (in2_rows_parallel / wubu_iq_rows) exists to avoid exactly that. Name them. */
+    if (getenv("IN2_DQTRACE"))
+        fprintf(stderr, "DQFALLBACK ty=%d n_in=%d n_out=%d nt=%d bytes=%.1fMB\n",
+                ty, n_in, n_out, nt, (double) nt * n_out * n_in * 4.0 / 1048576.0);
     float *W = in2_tensor_to_f32(ctx, t, NULL);
     if (!W) return WUBU_INKLING2_ERR_IO;
     for (int i = 0; i < nt; ++i) {
