@@ -20117,3 +20117,37 @@ not a build.
 
 The 1.90x stands as a speed result and stays inadmissible until this is resolved -- the gate is `IN2_DUMP_MOE` L00 maxrel below
 1e-4, and the delta to close is 1.8 %, which is 8.5x larger than 8-bit activations can explain.
+### Three theories ruled out by measurement: not packing, not the union entry, not activation quantisation
+
+Chasing the expert-major path's 1.786e-02 L00 delta, two probe runs closed two of the three candidates outright.
+
+**(1) Card against itself, position packing.** `IN2_UNION_POS0` forces every entry's `epos` to 0 and passes `n_pos=1` instead of
+`n_tok`, so the same (expert 104, position 0) is computed two ways in the same process:
+
+    n_pos=8   y = 12422.199219 -24820.917969 -15778.299805 12467.448242
+    n_pos=1   y = 12422.199219 -24820.917969 -15778.299805 12467.448242
+
+Bit-identical. The `epos<<24` packing, the per-position activation staging and the kernel's position stride are therefore SOUND:
+the answer for a given (expert, position) does not depend on how many positions ride in the dispatch.
+
+**(2) The union entry against the plain one.** Same expert, same position, same weights, the two lane entries -- the sparse
+`wubu_vk_iq_group_union` and the plain `wubu_vk_iq_group` with nexp=1:
+
+    CMP union il=0 ex=104 y = 12422.199219 -24820.917969 -15778.299805 12467.448242
+    CMP plain il=0 ex=104 y = 12422.199219 -24820.917969 -15778.299805 12467.448242
+
+Also bit-identical, so no entry has its own arithmetic defect and the disagreement is not between kernels.
+
+**(3) Activation quantisation.** Already refuted by the previous entry's arithmetic: 3.33 % observed against a 0.394 % q8_0
+rounding bound, 8.5x too large.
+
+What that leaves, stated as narrowly as the evidence allows: the card produces a well-defined, self-consistent gate_up row; two of
+its entry points agree exactly; how many positions ride along does not change it. The 1.786e-02 L00 delta between the region path
+and the expert-major path is therefore NOT in the lane's arithmetic, the packing, or the precision of the activations -- it must be
+in what the two paths FEED the lane or what they do with its output afterwards (the expert-major path's own staging, its
+`in2_expert_act_s` call, its weighted accumulate, or a different set of experts for the same position).
+
+Next probe, and it needs no new machinery: print the first four values of the gate_up row for (il=0, expert=104) from the REGION
+path -- `in2_moe_expert_one` at `:945` already has the buffer -- and compare it against the 12422.199219 the two card entries gave.
+If the region path's row differs, the difference is in its input staging; if it is identical, the delta is downstream (activation or
+accumulate) and the 1.90x path's error is in its own post-processing, not in the lane at all.
