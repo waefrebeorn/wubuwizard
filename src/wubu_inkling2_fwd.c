@@ -6720,10 +6720,22 @@ in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\
                  * iq1s_group_np.spv, which returned -3.569e+19 then NaN for some experts at every position count
                  * tried, and it declines above VK_MULTI_MAX (64) positions -- the honest answer, since the CPU path
                  * then serves that bucket instead of a clamp dropping tokens silently. */
-                int _e1 = e;
-                #pragma omp critical(in2_gu_np)
-                { _gu_gpu = (wubu_vk_iq_group_np(gurid_g, gubase_g, gty_g, gur_g, d, &_e1, 1, 2 * DFF,
-                                                 Xe, nb, Ge) > 0); }
+                /* ONE launch, n_entries = nb: in the union contract an ENTRY is a (position, expert) pair, not a token
+                 * inside a kernel loop. The push constant is only { n_out, nblk, n_exps } -- there is no n_pos field --
+                 * expo[k]'s low 24 bits pick the weight rows and its high byte offsets the activation groups by
+                 * (nblk*8) groups = n_in/4 words per position, which is exactly how quant_act_at staged them. The output
+                 * is y[ex*n_out + row] with no position term, so entry k must write Ge[k*n_out ...] -- which it does when
+                 * idx[k] = e for every k. Passing one entry with n_pos = nb covers position 0 only and leaves the rest
+                 * of Ge as malloc garbage: the -nan. */
+                int *_idx = (int *) malloc(sizeof(int) * (size_t) nb);
+                int *_ep = (int *) malloc(sizeof(int) * (size_t) nb);
+                if (_idx && _ep) {
+                    for (int _i = 0; _i < nb; ++_i) { _idx[_i] = e; _ep[_i] = _i; }
+                    #pragma omp critical(in2_gu_np)
+                    { _gu_gpu = (in2_moe_gpu_group_u(ctx, &L->gate_up, _idx, nb, Xe, Ge, d, 2 * DFF,
+                                                     gty_g, _ep, nb, nb) > 0); }
+                }
+                free(_idx); free(_ep);
             }
             if (!_gu_gpu)
                 _gu_gpu = (in2_moe_gpu_gate_up(ctx, &L->gate_up, _gu_off, Xe, nb, 2 * DFF, d, Ge,

@@ -18289,3 +18289,35 @@ right until the day it does not.
 Next concrete step, and it is a measurement not a guess: dump block 0 of the gate_up upload (its 12 words plus the f32 scale)
 and the CPU's decoded 256 weights for the same block with `in2_dot_iq1s_f32`, and diff them. The fault is on one side of that
 diff or the other.
+### The union has no `n_pos`: an entry IS a (position, expert) pair. gate_up is correct on the card for a whole bucket.
+
+The NaN across three shaders had one cause and it was the host: `wubu_vk_iq_group_union` pushes **`{ n_out, nblk, n_exps }`** -- three
+fields -- while the NP entry pushes `{ n_out, nblk, n_exps, n_pos, astride, asstride, ystride }`. There is no position loop in the
+single-position kernels and there cannot be: the kernel writes `y[ordinal]` with `ordinal = ex * n_out + row`, **no position term**,
+and derives its activation offset from `gb = (expo[ex] >> 24) * (nblk * 8)` groups = `n_in/4` words -- which is exactly the stride
+`quant_act_at` stages positions at. So `epos[k]` is not decoration: entry k *is* position k, and `idx[k]` is the expert it uses.
+
+Passing one entry with `n_pos = nb` therefore computes position 0 and leaves the rest of `Ge` as `malloc` garbage -- the `-nan`, and
+identical under every shader I tried because no shader could have fixed it.
+
+Correct call, one launch for the whole bucket:
+
+    idx[k] = e,  epos[k] = k,  n_entries = nb,  n_pos = nb
+    in2_moe_gpu_group_u(ctx, &L->gate_up, idx, nb, Xe, Ge, d, 2*DFF, ty, epos, nb, nb)
+
+Measured, prefix 128, `id=68014` (the reference id) on every row:
+
+    default (per-token union)                         23.0697   12.961 s
+    MOE_BATCH                                         23.0219   15.782 s
+    MOE_BATCH + GU_NP, entry-per-position (nb)        22.6839   **18.836 s**
+    MOE_BATCH + GU_NP, one union launch per token     22.8090   **14.159 s**
+    MOE_BATCH + DN_GROUP (down on card)               22.7864   14.529 s
+
+**So gate_up on the card is now correct and it still does not win**, and the numbers say why. The bucket path issues one launch per
+(expert, position) entry, while the per-token default's layer union issues **one launch for all top-8 experts of a token**, sharing a
+single activation quantisation across eight experts. At ~1 token per expert per bucket there is nothing left to amortise, and the
+bucket path pays its dispatch twice over.
+
+That closes the batching avenue with working code on both sides rather than with a bug: **the batched MoE path cannot beat the
+per-token union at this routing shape** (256 experts, top-8), because the union's advantage is expert-sharing per token, which
+bucketing by expert destroys. The remaining lever for prefill is per-expert work, not batch shape.
