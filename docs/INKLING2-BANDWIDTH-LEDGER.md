@@ -19944,3 +19944,39 @@ So the honest ranking of what is left, all measured:
 
 This supersedes the kernel/bandwidth line of the last several entries completely, and it does not contradict it: the lane that
 serves gate_up is 3 % of the run because gate_up is not the cost. The cost is the one projection the lane does NOT serve.
+### The down lane exists, is proven, and nothing reaches it from decode: three gates measured, and the wiring recipe
+
+Nothing already in the tree turns the decode path's down onto the card. Measured, two interleaved pairs each, n=8, logit held at
+24.5231 in every run:
+
+    IN2_VK_DN=1     dn 1.263 / 1.302 s   vs base 1.259 / 1.298   wall 2.94-2.96 both   -- no effect
+    IN2_DN_GROUP=1  dn 1.298 / 1.261 s   vs base 1.309 / 1.264   wall 2.96-3.06 both   -- no effect
+
+Why, from the source: `IN2_VK_DN` is gated on `got > 1` (`:7873`), so a one-token decode can never satisfy it, and every other
+gate lives in `in2_moe`/`in2_moe_batch` (`:6700-7900`) while the decode work runs in a different function whose down call is
+`:1042`. Two MoE implementations, and the gates are all in the one decode does not use.
+
+Also settled, because it made `gu` look impossible: `gu=0.002 s` for 192 gate_up calls is 10 us each, far below the 229 us/dispatch
+the GPU timestamp reported. The iq lane ENQUEUES in `iq_begin_impl` and returns; the fence is waited later in `collect()`. So `gu`
+is enqueue time and gate_up's execution is charged wherever the wait lands. `dn`, by contrast, is synchronous CPU work and its
+1.334 s is real. The two parts are not measured the same way, and the PARTS print does not say so.
+
+The recipe, with every piece already verified somewhere else in the file:
+
+- call site `:1042`: `in2_matvec_quant(ctx, &L->down, (int64_t) e * d * DFF, ak, d, DFF, ok)` -- replace with a card attempt that
+  falls back to exactly this line.
+- card entry `:7018`, the one contract for BOTH down types, proven at 5e-7 there:
+  `wubu_vk_q20_group_m(L->down.file_offset, db, (int)(NE*d), DFF, &e1, 1, d, /*nb=*/1, ak, ok, ty)`
+  (ty 40 NVFP4 uses `nvfp4_gemm_m.comp` slot 7 through the same entry, ty 42 Q2_0 uses `q2_0_gemm_m.comp`; the comment at
+  `:7015` records that this replaced the union launch precisely because that geometry returned a different row at n_pos=1).
+- the pointer `:6743-6746`: `rb = gguf_raw_size(ty, DFF)`, `db = wubu_inkling2_map_ptr_n(ctx, &L->down, (size_t)NE*(size_t)d*rb)`
+  -- a map, not a copy (`DN42 slab source: mmap=2101 copied=0` in the PARTS dump).
+- the type: `L->down.info ? L->down.info->ggml_type : -1` (as at `:7027`).
+
+Expected prize, from this file's own numbers: the card does 8 experts x 2304 x 1152 in 409.1 us (the sweep shape, exactly one
+layer's down); the CPU does 8 x 6.56 ms = 52 ms for the same. Even at the measured 409 us that is 24 layers x 409 us = 9.8 ms
+against 1.334 s -- a 100x part, and the single largest lever this session has found.
+
+Not done this turn: `NE` is not in scope at `:1042` (the enclosing function begins before line 800 and its signature must be read
+first), and a blind edit at the end of a long verification chain is how a green tree stops being green. The next action is that one
+read, then the call, then the logit gate -- the down is the last projection still on the CPU and it is 92 % of decode.
