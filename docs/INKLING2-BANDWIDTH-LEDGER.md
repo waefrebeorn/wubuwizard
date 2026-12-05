@@ -17788,3 +17788,37 @@ This also explains why `_np` works while `_ns` does not, without any difference 
 **Next test, one print:** `dstride` for `ty == 19` beside `sbytes / (n_rows*nb256*4)`, and the shader's `sbase` for a known row. If `dstride`
 is 4, the fix is `wd[(sbase + b) * 4 + s]` (or `wd[sbase*dstride + b*dstride]`) and the kernel will be correct; if it is 1, this candidate
 dies and the block loop's activation indexing is next.
+### DECISION: the N-stationary kernel is retired as a performance claim; `_ns` is parked BROKEN, opt-in only
+
+Seven rounds of measurement have produced exactly one real fix (the 8x `astride`), and the kernel still returns NaN with every structural
+hypothesis tested and killed:
+
+| hypothesis | test | outcome |
+|---|---|---|
+| reuse factor 1 | read `iq2_group_np.comp` | wrong -- `_np` already reuses 4 |
+| module not dispatched | canary writing 7.0 | wrong -- it runs and its output is consumed |
+| layer dumps localise the fault | canary vs dump | wrong -- the dump does not observe this path |
+| transpose / reduction | `SPLIT=1`, run ALONE | cleared -- still NaN |
+| position loop / stride | `NS_N=1`, run ALONE | cleared -- still NaN |
+| decode (grid, sign, `db`) | SKaiNET/llama.cpp spec | correct |
+| activation staging | `NS_N=1` stages what `_np` stages | cleared |
+| host contract (`nblk`, `expo`, `astride`, `per`, layouts) | printed on both entries | identical |
+| scale packing (`dstride`) | `dstride=1` for ty 19, `vk_f16` returns real floats | correct |
+| push-constant field order | shader block vs host struct | identical |
+
+**And the performance case is void independently of the bug.** `_np` already reuses four positions per weight load, and the measured
+marginal cost of the union path was FLAT at ~81 ms/token -- doubling that reuse to eight changed nothing (4.870 s vs 4.784 s at n=32). So
+even a correct `_ns` has no measured win to offer, and the 8-16x that motivated it was never anything but a hypothesis.
+
+**Retirement, per the registry rule (no code deleted):**
+- `shaders/iq2_group_ns.comp` and `wubu_vk_iq_group_ns` stay in the tree, marked **BROKEN**, opt-in behind `IN2_NS`, never default.
+- `_np` and the union path remain the supported configuration; the engine returns `68014` on the default path and always has.
+- The kernel is not to be re-attempted without a new explanation for the NaN. What is left unexplained is a number the kernel forms
+  inside `main` that the host does not: `sbase`, `gidx`, `abase` for one (expert, row, block). That is the only remaining measurement,
+  and it needs a debug buffer, not more reading.
+
+**Where the performance work goes next, from measurements already on record:**
+1. The union path's 2.34 s fixed cost per run is staging/upload and dominates small n. That is a real, unaddressed 2.34 s.
+2. The ~81 ms/token marginal is unexplained. The candidates the reuse experiment actually pointed at are the per-expert dispatch count and
+   the per-position CPU activation quantisation -- both unaffected by kernel reuse, and both measurable by splitting the visit's time.
+3. Attention is still per-token matvec; it was never measured separately, and the 1.5-2x end-to-end ceiling rests on that gap.
