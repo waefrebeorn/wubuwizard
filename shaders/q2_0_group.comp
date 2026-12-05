@@ -1,0 +1,92 @@
+#version 450
+/* WuBu Inkling-2 -- Q2_0 down projection in the UNION form: one launch for every (expert, position) pair in a bucket.
+ *
+ * Why this shader exists: the union lane (`wubu_vk_iq_group_union`) carries its position in the top 8 bits of `expo[]`, and
+ * until now only `iq2_group`, `iq1s_group` and `nvfp4_group` understood that byte. iq2xs/iq2s ignored it and added it to the
+ * row base, which pushed their reads past the weights and produced exactly-zero rows (fixed elsewhere). Q2_0 -- nineteen of
+ * this model's twenty-four down layers -- had no union form at all, because its single-position shader (`q2_0_gemm.comp`)
+ * takes f32 activations rather than the q8 staging the IQ family shares. That is why the down could not be batched, and why
+ * at prefix 128 it cost 24,576 fence round trips worth 4.5 s against a CPU that does the same work in 5.26 s.
+ *
+ * The activation is f32 on purpose, same as q2_0_gemm: the CPU down projector is dot_row_q2_0 (fused, f32), so quantising
+ * here would change the tokens, and q8_K was measured losing 0.01-8.54 % per row on these activations.
+ *
+ * Position addressing: position p's activations begin at p * (nblk << 6) floats, i.e. p * n_in. `nblk << 6` is n_in by
+ * construction (nblk = ceil(n_in / 64)), so the two forms agree; the shift form keeps the shader free of an extra push field.
+ */
+#ifndef SPLIT
+#define SPLIT 4
+#endif
+#define ROWS_PER_WG 8
+layout(local_size_x = SPLIT * ROWS_PER_WG, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Wpack { uvec4 p4[]; };   /* 16 B of 2-bit quants per 64-weight block */
+layout(set = 0, binding = 1) readonly buffer Wd    { float wd[]; };   /* one f32 scale per block */
+/* n_pos * n_in floats: position p at p * n_in. ONE activation per position, which is what makes an entry a
+ * (position, expert) pair rather than a (position) of one shared expert. */
+layout(set = 0, binding = 2) readonly buffer Xf    { float xf[]; };
+/* Unused, but declared: the union set layout has six bindings and leaving 3 out would change the interface for every kernel
+ * that shares it. The down lane binds its per-32 scale table here. */
+layout(set = 0, binding = 3) readonly buffer As    { float as_[]; };
+layout(set = 0, binding = 4) writeonly buffer Y    { float y[]; };
+/* Expert row base in the low 24 bits, POSITION in the top 8. */
+layout(set = 0, binding = 5) readonly buffer Expo  { uint expo[]; };
+
+layout(push_constant) uniform PC { uint n_out; uint nblk; uint n_exps; } pc;
+
+shared float red[SPLIT * ROWS_PER_WG];
+
+void main()
+{
+    const uint tid   = gl_LocalInvocationID.x;
+    const uint per   = (pc.n_out + uint(ROWS_PER_WG) - 1u) / uint(ROWS_PER_WG);
+    const uint ex    = gl_WorkGroupID.x / per;
+    const uint row   = (gl_WorkGroupID.x % per) * uint(ROWS_PER_WG) + tid / uint(SPLIT);
+    if (row >= pc.n_out) { return; }
+    const uint lane    = tid % uint(SPLIT);
+    const uint nblk    = pc.nblk;
+    const uint ordinal = ex * pc.n_out + row;
+    const uint ep      = expo[ex];
+    const uint sbase   = ((ep & 0xFFFFFFu) + row) * nblk;
+    const uint xbase   = (ep >> 24u) * (nblk << 6u);      /* position * n_in */
+
+    const uint q  = nblk / uint(SPLIT);
+    const uint b0 = lane * q;
+    const uint b1 = (lane == uint(SPLIT) - 1u) ? nblk : (lane + 1u) * q;
+
+    float acc = 0.0;
+    for (uint b = b0; b < b1; ++b) {
+        const uvec4 p = p4[sbase + b];
+        const float d = wd[sbase + b];
+        const uint xb = xbase + (b << 6u);
+        float part = 0.0;
+        for (uint j = 0u; j < 16u; ++j) {
+            const uint w = p.x;
+            const uint c = (w >> (2u * j)) & 3u;
+            part = fma(float(int(c) - 1) * d, xf[xb + j], part);
+        }
+        for (uint j = 0u; j < 16u; ++j) {
+            const uint w = p.y;
+            const uint c = (w >> (2u * j)) & 3u;
+            part = fma(float(int(c) - 1) * d, xf[xb + 16u + j], part);
+        }
+        for (uint j = 0u; j < 16u; ++j) {
+            const uint w = p.z;
+            const uint c = (w >> (2u * j)) & 3u;
+            part = fma(float(int(c) - 1) * d, xf[xb + 32u + j], part);
+        }
+        for (uint j = 0u; j < 16u; ++j) {
+            const uint w = p.w;
+            const uint c = (w >> (2u * j)) & 3u;
+            part = fma(float(int(c) - 1) * d, xf[xb + 48u + j], part);
+        }
+        acc += part;
+    }
+    red[tid] = acc;
+    barrier();
+    if (lane == 0u) {
+        float t = 0.0;
+        for (uint i = 0u; i < uint(SPLIT); ++i) { t += red[tid + i]; }
+        y[ordinal] = t;
+    }
+}

@@ -18597,3 +18597,27 @@ per 128-token prefill (24 layers x 8 experts x 128 tokens) = 4.5 s, which merely
 measured 18.655 s vs 13.470 s per-token: one submission of 8x the work holds `omp critical` 8x longer and the other 23 threads idle).
 **The remaining lever is not the kernel -- it is the submission model: one fence per graph (llama.cpp) or per-thread lane state instead
 of one global lock.**
+### q2_0_group.comp -- the union form of the Q2_0 down, which did not exist. Written and compiled; NOT wired.
+
+Nineteen of twenty-four layers take their down as Q2_0 (ty 42), and Q2_0 had no union shader, which is the mechanical reason the
+down cannot batch: the union carries the position in `expo[]`'s top byte, and `q2_0_gemm.comp` does not read that byte. Without a
+union form the down costs one fence round trip per (expert, token) -- 24,576 of them at prefix 128, 183.6 us each, 4.5 s, against a
+CPU that does the same work in 5.26 s.
+
+`shaders/q2_0_group.comp` is that form: the union contract (`per`/`ex`/`ordinal`/`sbase`, `gb` from `expo >> 24`) with Q2_0's
+64-weight blocks, 2-bit codes as `uvec4`, one f32 scale per block, and **f32 activations** -- the down is the one projection where the
+eight experts do not share an input, so the activation is addressed per position at `p * (nblk << 6)` floats. f32 is not laziness:
+`q2_0_gemm.comp` documents that quantising this activation to int8 changed the tokens, and q8_K lost 0.01-8.54 % per row here.
+
+It compiles clean (8,416 B, `glslangValidator -V --target-env vulkan1.3`). It is **not wired**, and the registry rule says so plainly:
+COMPILED IS NOT WIRED. Two host pieces remain, both named here so the next step is not a search:
+
+  1. a pipeline slot (index 8) and a union dispatch that selects `write_set_q` for it -- binding 2 must be the f32 activation
+     (`L.dxq`), binding 3 the scale table (`L.acts`), binding 5 `expo` at offset 0, which is exactly what `write_set_q` already does
+     for the Q2_0 non-union entry;
+  2. an uploader that stages Q2_0 rows into the union's binding-0/1 layout: 16 B of codes as `uvec4` plus one f32 scale per block,
+     where the IQ types stage 8-word blocks plus f16 scales. The union's bindings already have the right SHAPE -- 0 is weights, 1 is
+     scales -- but Q2_0's element sizes differ, so the current uploader cannot be reused unchanged.
+
+Until both land, the down stays on the CPU, which is measurably the faster of the two paths in use today (128/256/512 tok: 12.487 vs
+13.876, 22.105 vs 22.694, 41.480 vs 44.007).
