@@ -17403,3 +17403,35 @@ will not settle it; one targeted number will.
 
 **Registry state unchanged and stated plainly:** `iq2_group_ns` is wired, runs on every layer under `IN2_NS`, computes an answer
 that is WRONG at every layer tested, and is opt-in only. It does not replace `_np` and must not be enabled by default.
+### The layer-0 dump cannot see this path: the instrument is wrong, so the l0/l1/l2 diffs above prove nothing
+
+Two measurements that cannot both be true, taken on the same build:
+
+1. `IN2_NS=1` at n=8: `NS ok` 48/48, `DECLINED` 0, logit **NaN**, id 0. So the kernel runs on every layer and returns a value the
+   forward pass consumes badly enough to produce NaN.
+2. Canary: the same kernel temporarily rewritten to store the literal `7.0` into every output element. Layer-0 dump came back
+   **bit-identical to the `_np` run** (`max 8.449e+00 min -7.164e+00` both). A kernel writing 7.0 everywhere cannot leave the
+   layer output identical if that output is what the dump records.
+
+**Conclusion: the layer-0 dump does not reflect the MoE output this path produces** -- the dump is taken at a point where layer 0's
+MoE result is either not yet applied or not the one on the path I hijacked. Therefore the earlier `l0 1.052e+02 rel 1.2e+01`,
+`l1 3.815e+00`, `l2 3.407e+00` numbers compare two runs through whatever *else* differs (plausibly staging corruption from the ns
+call overwriting `L.act`/`L.acts` for later readers), and they say nothing about the kernel's arithmetic. I reported them as if they
+localised the defect; they do not. Retracted as evidence about the kernel.
+
+This is the same failure I already have written down -- an instrument with a coverage hole reports zero where the time is, and here
+it reported agreement/mismatch where the path is not observable. The canary is what exposed it, and a canary belongs in the
+standard kit: rewrite the kernel to emit a constant and confirm the observable moves. If it does not move, the observable is not
+downstream of the kernel and no number from it can be trusted.
+
+**What is actually established about `_ns`:**
+- It is dispatched on all 24 layers, twice per layer, with no declines (48/48) -- wiring is real, not a no-op.
+- Its astride/sstride were wrong by 8x and are now `nblk*64` / `nblk*8`; `grp_acc` vs `grp_n` are equivalent by inspection.
+- It still produces NaN in the final logits at n=8.
+- The side effect on shared staging (`quant_act_at` writing 8 positions into `L.act`/`L.acts`) is *not* proven harmless and is the
+  leading suspect for the divergence the layer dumps showed.
+
+**Next, and it is a different instrument:** find the first layer whose *logits* become NaN by running with the LM head on a
+per-layer hidden state, or by checking `h` for NaN immediately after each MoE call inside the process (a `fprintf` of isfinite
+counts per layer) rather than through the dump files. That observes the actual consumer. The layer-dump route is retired for this
+question.
