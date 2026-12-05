@@ -6769,7 +6769,10 @@ in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\
                  * [expert][pos][n_in] layout the multi-position kernel wants (n_exps=1, n_pos=nb), so the whole grouped
                  * down for the expert becomes one lane call and the CPU multi-token call stays as the fallback. */
                 int _dn_g = 0;
-                if (dn_grp && db_dn_grp) {
+                /* ty 42 (Q2_0, q2_0_gemm_m) is served at 1e-3 across nb=1..121. ty 40 (NVFP4) is NOT: its kernel speaks a
+                 * different push contract, so the card returns zeros for nb>1 and 8% low for nb=1. Decline 40 explicitly --
+                 * a decline is honest, a zero is not. */
+                if (dn_grp && db_dn_grp && _dnty != 40) {
                     int _e1 = e;
                     /* The lane owns ONE command buffer and ONE fence, so concurrent calls from the omp expert loop
                      * corrupt it -- measured as an immediate core dump right after "cooperative matrix: ENABLED".
@@ -6777,11 +6780,13 @@ in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\
                      * caller. A future version submits all experts in one recording instead of contending here. */
                     #pragma omp critical(in2_dn_lane)
                     {
-                    {   /* wubu_vk_q20_group_m is q2_0-specific and decodes this slab to garbage (measured maxrel 8.7e3,
-                         * gpu +10167 vs cpu -17954 on the same row). in2_moe_gpu_group_u routes by type and is the entry
-                         * the decode lane already uses, with token identity over 6 tokens. */
-                        const int _rc = (in2_moe_gpu_group_u(ctx, &L->down, &_e1, 1, Ae, Oe, DFF, d, _dnty, NULL, 1, nb) > 0)
-                                        ? 0 : -1;
+                    {   /* The model MIXES down types by layer: parity is 1e-3 for ty 42 (Q2_0, 18 B/block, q2_0_gemm_m
+                         * with its n_pos loop) and the alarm fires from the first ty 40 slab (NVFP4, 36 B/block) --
+                         * nvfp4_group.comp speaks a different push contract (n_exps), so q20_group_m cannot serve it.
+                         * Route by type: 42 -> q20_group_m (multi-position, verified), 40 -> the expert lane that the
+                         * decode path already uses with token identity. */
+                        const int _rc = wubu_vk_q20_group_m(L->down.file_offset, db_dn_grp, (int) ((size_t) NE * (size_t) d),
+                                                           DFF, &_e1, 1, d, nb, Ae, Oe, _dnty);
                         if (getenv("IN2_DN_WHY")) { static int _once; if (!_once) { _once = 1;
                             fprintf(stderr, "DNWHY rc=%d ty=%d DFF=%d d=%d rows_tot=%d e=%d nb=%d\n", _rc,
                                     L->down.info ? L->down.info->ggml_type : -1, DFF, d,
@@ -6806,9 +6811,10 @@ in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\
                                 if (_r > _mr) _mr = _r;
                             }
                             #pragma omp critical(in2_dn_par2)
-                            { static int _o3; if (_o3 < 5) { ++_o3;
-                                fprintf(stderr, "DNPAR2 e=%d nb=%d maxabs=%.4e maxrel=%.4e at=%d gpu=%.5f cpu=%.5f\n",
-                                        e, nb, _ma, _mr, _at, (double) Oe[_at < 0 ? 0 : _at],
+                            { static int _o3, _bad; ++_o3;
+                              if (_ma > 0.05 && _bad < 8) { ++_bad;
+                                fprintf(stderr, "DNPAR2-ALARM call=%d e=%d nb=%d ty=%d maxabs=%.4e at=%d gpu=%.5f cpu=%.5f\n",
+                                        _o3, e, nb, _dnty, _ma, _at, (double) Oe[_at < 0 ? 0 : _at],
                                         (double) _ref[_at < 0 ? 0 : _at]); } }
                         }
                         free(_ref);

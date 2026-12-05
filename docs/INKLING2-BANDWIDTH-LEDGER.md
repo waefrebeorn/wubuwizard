@@ -18104,3 +18104,31 @@ arc of the same failure mode -- a guard that accepts work the kernel cannot do, 
    one entry. That single mismatch explains a wrong row base for expert != 0 and the out-of-range writes.
 
 Both are small, and they are the whole of the remaining gap between the CPU doing 93% of expert work and the card doing it.
+### Multi-position down is CORRECT for ty 42 (1e-3) -- and the model secretly mixes two down types by layer
+
+The pipeline choice was the whole bug, twice over:
+
+    pipe_for(5)                 -> q2_0_gemm_m.sspv for EVERY type (nvfp4 decoded as q2_0)
+    pipe_for(iq_slot(ty))       -> 42 maps to slot 4 = q2_0_gemm.spv, the SINGLE-position kernel
+    pipe_for(iq_slot_m(ty))     -> 42 -> slot 5 (q2_0_gemm_m), 40 -> slot 6 (nvfp4_group)   <-- correct
+
+`iq_slot(42)` returning 4 is the trap: slot 4 and slot 5 share the block layout, so the upload, the cache entry and every type check
+pass, and the kernel simply never writes position 1. That is why `nb > 1` was exactly zero.
+
+With `iq_slot_m` the parity probe reports, for the SAME expert, activations and nb:
+
+    e=21  nb=2   maxabs=7.8125e-03  gpu=13893.94336  cpu=13893.95117
+    e=20  nb=3   maxabs=8.7891e-03  gpu=-10893.16016 cpu=-10893.16895
+    e=2   nb=121 maxabs=6.3477e-03  gpu=-2203.27856  cpu=-2203.27222
+
+Down from `maxabs 2.0e+04` and `maxrel 8.7e+03` to **7.8e-3 absolute, ~5e-7 relative**, and stable at a 121-token bucket (chunked by
+MAXPOS=32). The Q2_0 down projection now genuinely runs on the card and agrees with the CPU.
+
+**And it exposed something nobody had noticed: the model mixes down types across layers.** The parity alarm fires from call 86 with
+`ty=40`: the early layers' down is Q2_0 (18 B/block), later layers' is NVFP4 (36 B/block). `nvfp4_group.comp` speaks a different push
+contract (`n_exps`), so `q20_group_m` cannot serve it -- the card returns zeros for nb>1 and ~8% low at nb=1. ty 40 now declines
+explicitly (`if (dn_grp && db_dn_grp && _dnty != 40)`), because a decline is honest and a zero is not.
+
+**It is still not a win at this shape.** Prefix 128: batch alone `23.0219 / 15.657 s`; batch + ty-42-only GPU down `22.7139 / 16.142 s`.
+The 1e-3 per-matmul drift compounds to ~0.3 in the logit over 24 layers, and ~30 bucket calls per layer at nb~4 do not repay their
+launch cost. It stays opt-in. What has changed is that the down kernel is *correct* now, which is the precondition for making it fast.

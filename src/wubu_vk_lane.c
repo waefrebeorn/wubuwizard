@@ -63,6 +63,13 @@ static int iq_slot(int ty) {
     return -1;
 }
 
+/* Slot for a MULTI-POSITION dispatch. iq_slot() maps 42 -> 4, which is q2_0_gemm.spv and only ever writes position 0;
+ * slot 5 is q2_0_gemm_m.spv, the same block layout with the n_pos loop. Routing n_pos > 1 work through slot 4 is a silent
+ * coverage hole -- position 0 correct, every later position zero -- so the choice has to be made on n_pos, not on type alone. */
+static int iq_slot_m(int ty) {
+    switch (ty) { case 42: return 5; case 40: return 6; default: return iq_slot(ty); }
+}
+
 static double vk_now(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);
@@ -1560,9 +1567,10 @@ int wubu_vk_q20_group_m(int64_t id, const void *rows, int n_rows_total, int n_in
     if (!e) e = cache_upload_iq(id, rows, ty, n_rows_total, n_in);
     if (!e || e->ty != ty || e->n_in != n_in || e->n_rows != n_rows_total) return -8;
     L.q_fill += vk_now() - t0;
-    /* Was pipe_for(5) -- the q2_0 slot -- for every type. NVFP4 (40) is slot 6; dispatching an nvfp4 slab through
-     * the q2_0 shader is a decode mismatch that returns rc 0 with wrong numbers. Derive the slot from the type. */
-    VkPipeline pipe = pipe_for(iq_slot(ty));
+    /* Was pipe_for(5) -- the q2_0 MULTI-POSITION slot -- for every type, so nvfp4 (slot 6) was decoded by the q2_0 shader.
+     * Derive the slot from the type AND from n_pos: slot 4 (q2_0_gemm) computes position 0 only, slot 5 (q2_0_gemm_m) is
+     * the one with the position loop, and picking 4 for a multi-position call zeroes every position after the first. */
+    VkPipeline pipe = pipe_for(iq_slot_m(ty));
     if (pipe == VK_NULL_HANDLE) return -9;
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     vkBeginCommandBuffer(L.cb, &bi);
