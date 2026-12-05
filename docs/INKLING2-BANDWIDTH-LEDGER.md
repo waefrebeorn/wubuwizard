@@ -15922,3 +15922,27 @@ Per projection at nt=64: CPU 100 ms -> GPU 12.6 ms including the ~1.45 ms measur
 
 At nt=1 (decode) it does not pay: one 2304x2304x1 dispatch is latency-bound and still costs a full round trip, so the CPU dot
 stays for decode until the submission count comes down. Wiring therefore has to be batch-conditional, and that is the next step.
+### Why NVFP4 cannot simply be dispatched where it is called: 17.6 MILLION single-row calls
+
+Counting at the owner function (`dot_row_nvfp4_fast`, incremented inside itself) on the 64-token prefill:
+
+    CENSUS nvfp4 calls=17,657,645   elems=20,335,580,928   avg_len=1152
+
+17.6 M calls carrying 20.3 G element-dots, average row length 1152. That is 276,000 calls per token, and per token the volume
+is 318 M elements -- the same 0.319 G the source comment claims, now confirmed from the call counter rather than from a
+comment.
+
+Consequences for wiring, and they are not the ones I expected:
+
+* The call site is **per row, per token**. Dispatching each to the card costs the measured ~1.45 ms of submit cost for a
+  1152-element dot that takes microseconds -- a 1000x regression. The 8.96x the new shader shows is per *batch*, not per call.
+* MoE expert weights are also **not shareable across tokens**: with 256 experts and 64 tokens, roughly two tokens select the
+  same expert, so a per-(layer,expert) dispatch carries nt~2 and would cost 384 dispatches x 1.45 ms = 557 ms per token. Worse
+  than the entire current token budget.
+
+So the GPU win for NVFP4 is only reachable through the structure the lane already has for the other expert formats: **one
+launch per layer that packs every (position, expert) pair into a single submission** (`iq_pending` / the grouped lane). That is
+where `ty == 40` and `ty == 42` have to be added -- not at the per-row call site, and not as a new per-expert dispatch loop.
+
+This is the same lesson the whole arc keeps producing: the unit that gets offloaded has to be the unit the engine actually
+calls, and the engine's unit here is a row, not a matrix.

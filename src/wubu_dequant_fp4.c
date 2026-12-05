@@ -121,8 +121,12 @@ __attribute__((target("avx2,fma")))
  * products are unchanged, so this is a re-association, not an approximation.
  *
  * Measured on the real 2304x1152 down-experts: 1.74 G weights/s -> see the engine commit for the A/B and ids. */
+/* Counted at the owner so the wiring decision is grounded: a call carrying one token cannot be offloaded without a
+ * round trip that costs more than the dot, a call carrying a whole batch can. */
+long g_nvfp4_calls, g_nvfp4_elems;
 void dot_row_nvfp4_fast(const unsigned char *data, const float *x, long n_elems, float *out)
 {
+    ++g_nvfp4_calls; g_nvfp4_elems += n_elems;
     const long nb = (n_elems + 63) / 64;
     const __m128i lut = _mm_loadu_si128((const __m128i *)(const void *)kvalues_fp4);
     const __m128i m4 = _mm_set1_epi8(0x0f);

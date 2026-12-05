@@ -8502,6 +8502,11 @@ void in2_dump_counters(void)
         extern long g_iq_slot[5];
         extern long wubu_vk_rows_ty[64];
         const double w = in2_vk_wait_us();
+        {
+            extern long g_nvfp4_calls, g_nvfp4_elems;
+            fprintf(stderr, "CENSUS nvfp4 calls=%ld elems=%ld avg_len=%.0f\n",
+                    g_nvfp4_calls, g_nvfp4_elems, g_nvfp4_calls ? (double) g_nvfp4_elems / (double) g_nvfp4_calls : 0.0);
+        }
         fprintf(stderr, "CENSUS iq_slot 16=%ld 17=%ld 19=%ld 22=%ld 42=%ld\n",
                 g_iq_slot[0], g_iq_slot[1], g_iq_slot[2], g_iq_slot[3], g_iq_slot[4]);
         for (int y = 0; y < 64; ++y)
