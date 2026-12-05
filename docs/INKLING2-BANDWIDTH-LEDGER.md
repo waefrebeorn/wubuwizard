@@ -16842,3 +16842,25 @@ prefill takes the lane one row at a time and nt == 1 every time. That is why dec
 Next, and it is a decision rather than a probe: the host oracle has to quantise its activation to q8_K exactly as the card (and
 ggml) does, otherwise the engine can never reach parity with itself and every future comparison inherits this 1 % floor. Then
 the gate becomes worst_rel < 1e-6 on real weights, which is a number the kernel can actually be held to.
+### The gate: same-quantiser parity puts the kernel at 1.8e-7, and the 1 % floor was never the shader
+
+`IN2_GRP_PARITY_Q8` round-trips the activation through `quantize_row_q8_K` before the host reference dot, so both sides do the
+arithmetic the card does. Same prompt, same weights, same calls:
+
+    GRPPARITY     (host dots f32 activation)     rel 1.240e-02   9.680e-03   1.406e-02
+    GRPPARITY-Q8  (host dots q8_K activation)    rel 1.773e-07   1.246e-07   1.284e-07
+
+Three orders of magnitude. That is the kernel's real precision, it agrees with the isolated bench (1.7e-7), and it retires the
+1-2 % "divergence" in full: it was one side quantising the activation and the other not.
+
+**This leaves a design question that is not about the card.** llama.cpp's IQ matvec takes q8_K activations -- that is what
+`ggml_vec_dot_iq*_q8_K` is, and the model's weights are IQ*. So the reference implementation quantises the activation by
+construction, and our CPU path is the outlier that does not. The lane is therefore closer to llama.cpp than our own oracle is.
+That is worth stating plainly because it inverts the usual direction of blame: the card was "wrong" only relative to a host
+that computes a more precise product than the format's own reference does.
+
+**The gate this buys:** `worst_rel < 1e-6` on real weights, with `IN2_GRP_PARITY_Q8` as the instrument. Any future lane change
+can be held to a number instead of an impression.
+
+Next: give the CPU IQ path the same q8_K activation quantisation, so the engine stops measuring itself against a product nobody
+else computes -- and so CPU and card agree to 1e-7 everywhere, including the layers that diverge today.

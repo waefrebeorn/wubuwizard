@@ -873,6 +873,37 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                                     if (rr > sc) sc = rr;
                                 }
                                 fprintf(stderr, "GRPPARITY max|d|=%.3e rel=%.3e refmax=%.3e\n", mx, sc > 0 ? mx / sc : 0.0, sc);
+                                /* The card quantises the activation to q8_K before it dots (quant_act_at), while the host
+                                 * oracle above dots the f32 activation -- so that comparison is across quantisers and its
+                                 * ~1 % floor says nothing about the shader. Round-trip the activation through q8_K and
+                                 * compare again: this is the card's arithmetic, and the only number the kernel can be
+                                 * held to. */
+                                if (getenv("IN2_GRP_PARITY_Q8") && (d % 256) == 0) {
+                                    const int nbq = d / 256;
+                                    block_q8_K *qb = (block_q8_K *) malloc(sizeof(block_q8_K) * (size_t) nbq);
+                                    float *xr = (float *) malloc(sizeof(float) * (size_t) d);
+                                    float *ref2 = (float *) malloc(sizeof(float) * (size_t) (2 * DFF));
+                                    if (qb && xr && ref2) {
+                                        quantize_row_q8_K(x + (size_t) t * d, qb, d);
+                                        for (int i = 0; i < d; ++i)
+                                            xr[i] = (float) qb[i / 256].qs[i % 256] * qb[i / 256].d;
+                                        if (in2_matvec_quant(ctx, &L->gate_up, (int64_t) e * 2 * DFF * d, xr, 2 * DFF, d, ref2)
+                                                == WUBU_INKLING2_OK) {
+                                            double mx2 = 0, sc2 = 0;
+                                            for (int i = 0; i < 2 * DFF; ++i) {
+                                                double dd = (double) gk[i] - (double) ref2[i];
+                                                if (dd < 0) dd = -dd;
+                                                if (dd > mx2) mx2 = dd;
+                                                double rr = (double) ref2[i];
+                                                if (rr < 0) rr = -rr;
+                                                if (rr > sc2) sc2 = rr;
+                                            }
+                                            fprintf(stderr, "GRPPARITY-Q8 max|d|=%.3e rel=%.3e refmax=%.3e\n",
+                                                    mx2, sc2 > 0 ? mx2 / sc2 : 0.0, sc2);
+                                        }
+                                    }
+                                    free(qb); free(xr); free(ref2);
+                                }
                             }
                             free(ref);
                         }
