@@ -928,6 +928,26 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                                     fprintf(stderr, "DNPAR il=%d e=%d maxabs=%.3e maxrel=%.3e at=%ld card=%.9g cpu=%.9g\n",
                                             il, e, mr, sc > 0 ? mr / sc : 0.0, wi, wi >= 0 ? ok[wi] : 0.0,
                                             wi >= 0 ? ref[wi] : 0.0);
+                                    /* Is the same dot, but with the 128-element tail of the activation zeroed, closer to the
+                                     * card? DFF = 1152 = 4.5 x 256, so the tail is exactly one partial super-block: if the
+                                     * card ignores it, this comparison will fit far better than the full one. */
+                                    float *akt = (float *) malloc(sizeof(float) * (size_t) DFF);
+                                    float *ref2 = (float *) malloc(sizeof(float) * (size_t) d);
+                                    if (akt && ref2) {
+                                        memcpy(akt, ak, sizeof(float) * (size_t) DFF);
+                                        memset(akt + 1024, 0, sizeof(float) * (size_t) (DFF - 1024));
+                                        if (in2_matvec_quant(ctx, &L->down, (int64_t) e * d * DFF, akt, d, DFF, ref2) == WUBU_INKLING2_OK) {
+                                            double m2 = 0, s2 = 0;
+                                            for (int i = 0; i < d; ++i) {
+                                                const double dd = fabs((double) ref2[i] - (double) ok[i]);
+                                                if (dd > m2) m2 = dd;
+                                                if (fabs((double) ref2[i]) > s2) s2 = fabs((double) ref2[i]);
+                                            }
+                                            fprintf(stderr, "DNPAR-TAILZERO maxabs=%.3e maxrel=%.3e (full was %.3e)\n",
+                                                    m2, s2 > 0 ? m2 / s2 : 0.0, sc > 0 ? mr / sc : 0.0);
+                                        }
+                                    }
+                                    free(akt); free(ref2);
                                 }
                                 free(ref);
                             }

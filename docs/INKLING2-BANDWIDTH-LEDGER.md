@@ -16445,3 +16445,27 @@ disagreement remains -- most likely the tail super-block: DFF = 1152 is 4.5 x 25
 256 elements and the lane and the CPU dot may not treat that partial block identically.
 
 Default path re-verified on the same build: logit 23.5662 / 4.24 s (4 tokens), unchanged.
+### Two hypotheses tested and killed; the per-expert card down is a net loss
+
+**Tail hypothesis: refuted.** Zeroing the activation's 128-element tail makes the match WORSE, not better --
+`DNPAR-TAILZERO maxrel 5.361e-01` against `2.966e-02` for the full activation. So the card does use the tail and the partial
+super-block is not the disagreement. The residual ~3 % is quantisation-level (the lane's q8 with per-32 scales versus the CPU
+dot's own quantiser), which is a different question from a bug and needs a f32-exact dot to arbitrate.
+
+**Per-expert dispatch from inside the MoE loop: a net loss, measured.**
+
+    16 tokens   REF  logit 24.0526   51.9 s
+    16 tokens   CARD (IN2_DN_LANE)     > 240 s (timed out)
+
+That is not a surprise in hindsight -- it is the submission arithmetic from earlier in this ledger (3,072 per-token
+dispatches per prefill x ~1.45 ms) made worse by the critical section the lane now requires. The wiring stays as a probe and as
+the thing that proved the down CAN be computed on the card; it is not a path.
+
+**Layer-major with the coverage fix**, 4 tokens: `logit 23.6835 / 17.9 s / nvfp4_40=1`. Only ONE layer's batch launch landed
+(the rest declined), so the run is a mix of card and CPU down and its logit is neither. Still 4x slower than the 4.24 s
+reference.
+
+So the score is: the down now runs on the card, correctly enough to be within 3 % of the CPU dot on one row, and no
+configuration of it is yet both right and fast. The next honest step is not another flag -- it is to make the layer-major
+launch land on ALL 48 layers (why 47 decline is a countable question, and `IN2_UNION_WHY` names the line for each), because a
+single dispatch per layer is the only shape with a chance of beating the CPU.
