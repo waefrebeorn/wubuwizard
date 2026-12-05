@@ -19003,3 +19003,31 @@ saving. The engine's `IN2_UNION` path inherits it: at 32 tokens it gives `logit 
 Next, concretely: hoist the iq2 np body in `tools/gen_iq2_shader.py` the way `gen_iq1s_gemm_m.py` does it (decode to `w32[96]` per
 256-block, then loop positions), regenerate, and gate the new variants on the same 1071-bucket check the union passed -- then read the
 `n_pos=8` gate again and only believe a win if `q20m` and `n_pos=32` both move.
+### The 2.94 ms per call is lock contention: the card is called from INSIDE the OpenMP token loop
+
+    call@8082   else grp_ok = in2_moe_gpu_group(ctx, &L->gate_up, idx, got_eff, x + t*d, g, d, 2*DFF, ...)
+    ↑ enclosing #pragma omp parallel for num_threads(wubu_in2_threads()) at line 7853
+
+So the visit's card call is issued once per token, from up to 24 OpenMP threads, and every one of them takes the lane's single global
+mutex (`L`'s one command buffer, one fence). The 2.94 ms is a serialised queue with a lock handoff between 24 workers -- which is what
+the earlier perf had been saying and what I kept failing to hear: `pthread_cond_timedwait 9.07 %` and `__GI___lll_lock_wake 4.02 %`
+are not driver overhead, they are 1,536 lock acquisitions per run with 24 contenders each.
+
+That single fact explains the whole stretch of failures:
+
+  - no kernel tuning can show up end to end, because the kernel is ~10 % of a call that is mostly a queue;
+  - batching across positions has nothing to win, because the parallelism the engine relies on IS per-token -- one union launch per
+    layer would leave 24 threads with no device work to overlap;
+  - `IN2_MOE_CHAIN` was an attempt to move the calls out of that loop, which is why it was the right instinct, and why its breakage
+    mattered more than it seemed;
+  - a ring of command buffers would not fix this either: the contention is at the lock, above any submission strategy.
+
+The shape that does fix it: ONE launch per layer-visit covering all n_tok positions (the `n_pos` kernels), issued OUTSIDE the parallel
+region, with the parallel region left to do only what it is good at -- the CPU experts the card declined. That is a structural move of
+`in2_moe_gpu_group` out of line 7853's region, not a kernel change, and it is the first time in this ledger the fix is in the code's
+shape rather than in a shader.
+
+Union numerics, for the record: `IN2_UNION` differs from the default at every size (n=8 24.2272 vs 24.5231, n=16 24.1557 vs 24.1106,
+n=32 23.9543 vs 24.2218) but the argmax token is `68014` in all six runs, so the shift is activation-quantisation noise (~0.3 on a
+logit of 24), not a systematic error. It is also slower (8.372 s vs 5.542 s at n=32), which is consistent with the contention story:
+the union removes device calls but not the 24-thread lock queue around them.
