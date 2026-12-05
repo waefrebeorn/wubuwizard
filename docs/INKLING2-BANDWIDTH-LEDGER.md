@@ -15280,3 +15280,39 @@ No excuse-making: three of their four levers are already present here in some fo
 (wubu_dequant_fp4.c, type 40), the MTP draft is correct to rank 1 at 67% acceptance but is not wired into a verify loop, and
 expert streaming exists. What is missing is the Vulkan MoE chain that would stop 60% of the token landing on the CPU -- which is
 exactly the defect above.
+
+### The 300k wall is the KV cache, and it is priced by our own engine (x.com/analogalok/status/2128960663041314900)
+
+Our lane prints its own footprint: `KV ctx=1024 rows/visit: 8 full x 1024 + 64 sliding x 1024 = 576.0 MB` -- **576 KB per
+token**. Extrapolated (KV is linear in context):
+
+    f32              300k ->   164.8 GB     1M ->   576.0 GB
+    f16              300k ->    82.4 GB     1M ->   288.0 GB
+    q8_0             300k ->    41.2 GB     1M ->   144.0 GB
+    q4 (wubu_4kv)    300k ->    20.6 GB     1M ->    72.0 GB
+
+The box has 8 GB VRAM and 93 GB RAM. At f32, 300k context needs 173 GB -- twice the machine, and no kernel, no megakernel and no
+speculative decoder changes that. **This is the actual 300k blocker, and it was never bandwidth.**
+
+The reference point does the same thing on a 24 GB card: a 4090 running Qwen4-35B-A3B at **1,048,576 context, 829.8 tok/s prefill,
+65 tok/s decode**, with `-ctk q8_0 -ctv q8_0`. Quantising KV is not an optimisation there, it is the precondition.
+
+**`wubu_4kv` already exists and is NOT WIRED.** `src/wubu_4kv.c` implements quant/dequant for K and V (plus a V3 variant); the
+only callers in the whole tree are `tools/test_4kv.c`. This is the registry rule exactly: COMPILED IS NOT WIRED, and the missing
+edge is a caller -- the attention path allocates and reads plain float KV and never asks for the 4-bit form. Wiring it turns
+576 KB/token into ~72 KB/token, which is 21.6 GB at 300k: it fits in RAM with a hot sliding window in the 8 GB card.
+
+### Their four flags, and which ones we already have and do not use
+
+    --moe-cache-mib 2560 + -ncmoe 39   GPU hot-expert cache, 39 of 40 layers' MoE in RAM
+    --load-mode none                   no mmap bloat: RAM 24.3 -> 7.4 GiB at 256K, and 2x prefill
+    -b 2048 -ub 512  (not -ub 64)      8x-15x prefill
+    --parallel 1 -fit off -fa on -ctk q8_0 -ctv q8_0
+
+* `-ub 512` vs `-ub 64` is worth **8-15x prefill** on their data; our prefill runs a weight-stationary tile of `VK_BT_TOK 8`
+  (`src/wubu_vk_lane.c:1391`), and our prefill is 12.8 tok/s against their 830. Our tile was capped at 8 by correctness defects
+  earlier in this work (chunk-32 crash, the VK_MULTI_MAX revert), so raising it needs those fixed first, not just a bigger define.
+* Their MoE runs **mostly on the CPU** (39/40 layers) and still decodes at 65 tok/s -- 6.7x our 9.65, with a hot-expert cache and a
+  512 ubatch. So "MoE on CPU" is not by itself the explanation for our 10x gap; the expert cache and the batch shape are.
+* Their server command ends `--temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0` -- **min_p 0.0**, against the other post's
+  "absolutely do not set to 0". Two credible sources disagree; ours stays at the panel's 0.15 default and neither is treated as law.
