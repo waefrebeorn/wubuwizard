@@ -15542,3 +15542,47 @@ Both terms are the same size at 300k, so neither can be ignored: the linear term
 llama.cpp) and the quadratic term is the sliding attention at ~35 G MAC/s. `in2_layer_sliding` being 22 % of samples at ctx 330
 -- where the quadratic term is only 25 % of the time -- says the attention function is the cheaper of the two to fix per unit
 of work, but the linear term is what fills the 300k hour.
+### Threading saturates at 4.4x and stops: the barrier churn, measured from the other side
+
+Same 64-token prefill, varying only the thread count (identical logits every run):
+
+    OMP_NUM_THREADS=1    35.884 s     (1.00x)
+    OMP_NUM_THREADS=2    12.701 s     (2.83x)
+    OMP_NUM_THREADS=4     9.768 s     (3.67x)
+    OMP_NUM_THREADS=8     8.196 s     (4.38x)
+    OMP_NUM_THREADS=16    8.217 s     (4.36x)   <- no further gain, 24 logical cores available
+
+The machine has 16 physical cores and 24 logical. Prefill stops paying at **8 threads and 4.38x**, which is the same defect the
+409,641 futex calls describe from the syscall side: extra threads spend their time at barriers instead of working. This is the
+largest single lever in the engine today -- not a kernel, a scheduling structure -- and it bounds everything else, because the
+serial fraction that 4.38x implies (Amdahl: ~0.14) caps a 24-thread machine at 5.6x.
+
+### Symbol shares, so the work and the overhead are not confused
+
+`in2_layer_sliding._omp_fn.0` 21.94 %, `in2_dot_*` 8.78 + 3.00 + 1.66 %, `in2_kv_v_head` + `in2_kv_k_head` + 0.54 % = 5.9 %,
+`in2_matvec_*` 1.7 %, `in2_moe_*` 0.63 %. The expert dots and the MoE are **not** where prefill spends its samples; the sliding
+layer and the dots inside it are.
+
+### The activation: measured, and it is not the problem
+
+`tools/act_bench` links the real `in2_expert_act` (gc-sections, unresolved ignored) and runs it over exactly one layer's
+activation, 330 x 8 x 1152 = 3,041,280 elements:
+
+    in2_expert_act        37.22 ms   (12.24 ns/element, single thread)
+    pure transcendentals  36.24 ms   (97 % of it)
+
+Three transcendentals per element (`tanhf(g/4)`, `expf(-g)`, `tanhf(up/25)`) is 97 % of the function, so a fast-tanh would win
+~30 ms per layer single-threaded, i.e. ~1.8 s of a 330-token prefill before threading divides it by 4.4 -- about **4 %**. The
+instrumented counter that claimed `act = 132 ms` per layer was wrong by 3.5x in the other direction; it is the same counter whose
+`dn` summed to 280 % of its own MoE block. **Do not optimise the activation.**
+
+### NTBENCH is broken and its 464x must not be cited
+
+The tree's own batching bench prints:
+
+    NTBENCH three nt=1: 114175.8 us   one nt=3: 246.1 us   speedup 463.86x   max|d| last row 6.442e+09
+
+A 464x speedup whose parity check fails by 6.4e9 is not a measurement: the two paths disagree on the answer, so one of them is
+wrong and the ratio compares a correct result against garbage. It must be resolved before anyone quotes the number, and note the
+absolute figure it implies -- 114 ms for three rows of one `wq` projection means the `nt == 1` path is ~38 ms per GEMV, which a
+330-token layer cannot be doing (the whole layer costs 0.4 s).
