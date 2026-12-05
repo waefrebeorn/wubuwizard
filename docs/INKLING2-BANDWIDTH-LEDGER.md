@@ -18662,3 +18662,35 @@ this ARITHMETIC INTENSITY allows (3.5 MAC/byte, i.e. a ~175 GFLOPS ceiling at 50
 Neither limit explains it, which leaves per-call and per-row overhead -- the shape of the caller, not the inner loop. That is where the
 next measurement goes: count rows visited versus wall time for ONE down call, rather than reasoning about the loop from its source.
 Every lever tried so far (threading it, batching it, moving it to the card) preserved the caller and therefore moved nothing.
+### CORRECTION (second time, same mistake): the down is 3.1-4.4 GFLOPS, not 0.36; and 1.2 GB/s, not 51 MB/s. I omitted the 24 layers.
+
+Both of the numbers I published in the two entries above divided by the work of ONE layer:
+
+    down work for 32 tokens = 8 experts x d x DFF x 24 LAYERS = 16.3 GMAC   (I used 679 MMAC)
+    weight traffic          = 6144 expert-visits x 746 KB     = 4.58 GB   (I used 190 MB)
+
+Corrected: `dn = 3.739 s` at 1 thread over 16.3 GMAC = **4.4 GFLOPS**, and 4.58 GB / 3.739 s = **1.2 GB/s**. Same correction for the
+24-thread figure: 5.210 s thread-time for 16.3 GMAC = 3.1 GFLOPS. And the gate_up at 1 thread: 10.202 s for 32.6 GMAC = **3.2 GFLOPS**.
+So the CPU kernels run at 3-4 GFLOPS single-thread -- unimpressive but not the 1000x anomaly I claimed. The "neither compute- nor
+bandwidth-bound" conclusion is WITHDRAWN; at 4.4 GFLOPS and 1.2 GB/s both limits are simply being approached from far below by an
+ordinary scalar-ish kernel, and the honest gap is that llama.cpp's card kernels run ~2 orders of magnitude higher.
+
+Lesson, third time in this project: before dividing by work, count the population -- including the layer loop.
+
+### NEW lead, unconfirmed: the default path visits the MoE layer 48 times for ONE token where 24 layers exist
+
+`IN2_CARDN=1`, one prompt token, every line `t=0` (so this is not generation):
+
+    layers 0-5    : 1 visit each
+    layers 6-17   : 3 visits each
+    layers 18-23  : 1 visit each
+    total 48      : 2x the 24 layers
+
+And `IN2_MVCNT=1` at one token counts `dn(1152->2304)=384` = 24 layers x 16 = 24 x 8 experts x 2. So the extra visits are real MoE
+work, not bookkeeping: **a doubled down projection across the middle twelve layers would be ~1.6x the whole prefill.** Not yet called a
+bug -- three possible causes remain (a deliberate second pass, a retry, or a brace-scoped block reached twice) and the next step is a
+backtrace from one extra visit rather than a guess.
+
+Also found: the `IN2_ROWS_GATE` (:7341) and `IN2_Q20M_GATE` (:7369) gates never fire even at `il == 0` with three prompt tokens, while
+`IN2_CARDN` at :8056 fires 48 times -- all three inside `in2_moe` (:7104). Two instruments in the same function cannot disagree like
+that without a brace-scoped condition between them, so that read is the first thing next.
