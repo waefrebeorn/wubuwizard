@@ -7584,11 +7584,30 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                     for (int tt = 0; tt < n_tok && ent_cap >= n_tok * got; ++tt)
                         for (int k = 0; k < got; ++k) { ents[tt * got + k] = up_idx[(size_t) tt * 256 + k]; epos_u[tt * got + k] = tt; }
                     if (ent_cap < n_tok * got) goto union_skip;
+                    /* ONE launch per <=VK_MULTI_MAX positions. `n_pos` is the number of rows quant_act_at walks, and the
+                     * lane's staging buffers hold exactly VK_MULTI_MAX of them -- handing it a whole prompt is what
+                     * overran them at n_pos=15 and produced the prefill cliff. Chunk the visit instead: same entries, same
+                     * arithmetic, one submission per chunk of positions. The lane declines anything above its own limit
+                     * rather than clamping, so if this constant ever drifts from the lane's the path falls back to the CPU
+                     * instead of corrupting. llama.cpp's equivalent is n_ubatch (512 tokens per graph run), sliced and run
+                     * serially; ours is bounded by these buffers, which is why the constant is the thing to raise next. */
+                    const int vk_multi = 64;   /* mirrors the lane VK_MULTI_MAX; the lane declines above its own limit */
                     up_stride = stride;
-                    up_ok = in2_moe_gpu_group_u(ctx, &L->gate_up, ents, got, x, up_G, d, 2 * DFF,
-                                                L->gate_up.info ? L->gate_up.info->ggml_type : -1,
-                                                epos_u, n_tok * got, n_tok);
-                    if (getenv("IN2_UNION")) fprintf(stderr, "UNION il=%d entries=%d n_pos=%d ok=%d\n", il, n_tok * got, n_tok, up_ok);
+                    up_ok = 1;
+                    for (int base = 0; base < n_tok && up_ok; base += vk_multi) {
+                        const int np = (n_tok - base < vk_multi) ? (n_tok - base) : vk_multi;
+                        for (int tt = 0; tt < np; ++tt)
+                            for (int k = 0; k < got; ++k) {
+                                ents[tt * got + k] = up_idx[(size_t) (base + tt) * 256 + k];
+                                epos_u[tt * got + k] = tt;
+                            }
+                        up_ok = in2_moe_gpu_group_u(ctx, &L->gate_up, ents, got, x + (size_t) base * (size_t) d,
+                                                    up_G + (size_t) base * (size_t) stride, d, 2 * DFF,
+                                                    L->gate_up.info ? L->gate_up.info->ggml_type : -1,
+                                                    epos_u, np * got, np);
+                    }
+                    if (getenv("IN2_UNION")) fprintf(stderr, "UNION il=%d entries=%d n_pos=%d ok=%d chunks=%d\n",
+                                                     il, n_tok * got, n_tok, up_ok, (n_tok + vk_multi - 1) / vk_multi);
                     /* Real-routing load balance: how many tokens each expert actually serves. This is the factor a grouped
                      * MoE GEMM divides weight traffic by -- NOT the prompt length -- so it decides whether the fix is worth
                      * 10x or 330x. One report per process. */

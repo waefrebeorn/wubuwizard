@@ -254,9 +254,12 @@ static void write_set(VkDescriptorSet ds, VkBuffer w, VkBuffer ws) {
 }
 
 #ifndef VK_MULTI_MAX
-#define VK_MULTI_MAX 8   /* tokens per batched submission. Raising this to 64 was tried and REVERTED: it did not reduce
-                          * the dispatch count (4620 -> 4872) and it broke the Q14RATE kernel timer (0.000 s). The chunking
-                          * lives at the call sites, not here. */
+#define VK_MULTI_MAX 64  /* tokens per batched submission. Was 8, with a note that 64 had been "tried and REVERTED" because
+                          * it did not reduce the dispatch count -- but that comparison ran while the staging buffers were
+                          * sized for ONE position, so at n_pos>14 every batched visit overran them and the numbers measured
+                          * corruption, not chunk size. Now that acts/dact/dacts carry the same factor as act, this constant
+                          * is a pure memory/time trade: 64 positions costs ~18 MB of staging and turns eight submissions
+                          * per layer-visit into one. The chunking still lives at the call sites. */
 #endif
 
 long g_vk_inits;

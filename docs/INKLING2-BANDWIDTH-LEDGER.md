@@ -16984,3 +16984,31 @@ to be re-measured before it means anything.
 
 `VK_MULTI_MAX` stays at 8. Its own comment says the chunking belongs at the call sites, so the batched prefill is a loop of
 <=8-position union launches at fwd.c:7588, not a bigger constant.
+### Batching positions does not batch weights: union is slower at every size, and that is the answer to the 39x
+
+Chunked union, one launch per <=64 positions (VK_MULTI_MAX raised to 64 now that the staging buffers are sized correctly):
+
+    n=64     union 1 chunk   12.117 s    default  7.814 s    1.55x SLOWER
+    n=64     union 8 chunks  11.508 s    (same run family, MULTI_MAX=8) -- chunk count is not the cost
+    n=256    union 4 chunks  39.236 s    default 22.629 s    1.73x SLOWER
+
+All four runs: id 68014, logits within 2-3e-2 (the q8_K activation difference that is by design).
+
+**The union path amortises submissions, not bytes.** `quant_act_at` and the kernel walk (position, expert) entries; each entry
+reads that expert's `2*DFF*d` rows. If 64 tokens route to the same expert, its slab is read 64 times -- exactly as the
+per-token path reads it. One submission instead of 64 removes 64 fence waits and changes the weight traffic not at all, so the
+result is the same work plus staging, i.e. slower. The dispatch count was never the bottleneck; the slab reads are.
+
+**That is why the 39x is not reachable by wiring.** llama.cpp's prefill does not batch positions through a matvec either --
+it dequantises to F16 and runs a tensor-core mat-mat, which is weight-STATIONARY: a weight tile is loaded once and multiplied
+by all tokens in the tile. That reuses each weight byte `n_tokens_per_tile` times, which is where the 39x lives. No amount of
+chunking our matvec reaches it, because the matvec's inner dimension is one token.
+
+**Measured negative results, recorded so they are not re-run:** union at 8 positions (11.5 s @ n=64), union at 64 positions in
+one launch (12.1 s @ n=64), union chunked at n=256 (39.2 s). All slower than the per-position default. `VK_MULTI_MAX` stays at
+64 -- it costs ~18 MB of staging, it is correct now, and a weight-stationary kernel will want the batch -- but the union path
+stays opt-in, and it is not the route to the prefill gap.
+
+Next: the weight-stationary kernel. Block over positions with the expert slab resident: each workgroup loads a weight tile
+once and multiplies it against all tokens in the batch, which is the shape ggml's mat-mat uses for prefill. That is a new
+shader, and the arithmetic contract is already settled -- q8_K activation per 256, gate in the first half of `gate_up`.
