@@ -161,6 +161,7 @@ static struct {
     /* IQ2/IQ1 expert lane: the original packed blocks, dispatched as one group per layer-visit */
     VkDescriptorSetLayout dslg; VkPipelineLayout plg; VkPipeline pipeg[7];
     VkPipelineLayout plg_np; VkPipeline pipeg_np[5];   /* 4-row batched expert lane, per format */
+    VkPipeline pipeg_ns[5];                            /* N-stationary lane (NS_N positions per dispatch), per format */
     int dot4;
     int cmat;   /* VK_KHR_cooperative_matrix enabled on the device (prefill GEMM) */   /* shaderIntegerDotProduct: packed 4x8 dot products are available */
     /* Q2_0 down lane: f32 activation, one per expert, staged host-side then mirrored device-local in the same submission */
@@ -1227,6 +1228,76 @@ int wubu_vk_iq_group_np(int64_t id, const void *rows, int ty, int n_rows_total, 
     vkCmdBindDescriptorSets(L.cb, VK_PIPELINE_BIND_POINT_COMPUTE, lay, 0, 1, &e->dsg, 0, NULL);
     vkCmdPushConstants(L.cb, lay, VK_SHADER_STAGE_COMPUTE_BIT, 0, old_pipe ? 12u : (uint32_t) sizeof pc, &pc);
     vkCmdDispatch(L.cb, groups, 1, 1);
+    vkEndCommandBuffer(L.cb);
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1; si.pCommandBuffers = &L.cb;
+    ++g_vk_subs; if (vkQueueSubmit(L.q, 1, &si, L.fence) != VK_SUCCESS) return 0;
+    L.iq_dispatches++;
+    L.iq_pending = n_pos * n_exps * n_out;
+    return wubu_vk_iq_group_collect(Y);
+}
+
+/* ---- N-stationary expert lane ------------------------------------------------------------------------------------
+ * _np loads a 256-block once and dots FOUR positions (vec4). The measured marginal cost of the union path is flat at
+ * ~81 ms/token -- one slab read per four positions -- so the lever is positions-per-slab-read, not IQ decode (the earlier
+ * in-shader experiment found decode-skipped == same speed: loads were the floor). This dispatches the same work with NS_N
+ * positions per launch (shaders/iq2_group_ns.comp, NS_N=8), halving the passes over the slab. It reuses the 12-byte PC2
+ * layout and the same descriptor set as the 1-row pipeline: no new bindings, no new staging, no new buffers.
+ * Opt-in behind IN2_NS until it beats _np at equal n_tok on the marginal term. */
+static VkPipeline pipe_ns(int slot) {
+    if (slot < 0 || slot > 4) return VK_NULL_HANDLE;
+    if (L.pipeg_ns[slot] != VK_NULL_HANDLE) return L.pipeg_ns[slot];
+    if (L.plg == VK_NULL_HANDLE && pipe_for(slot) == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+    VkShaderModule sh = load_spv("shaders/iq2_group_ns.spv");
+    if (sh == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+    VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+    cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; cpi.stage.module = sh; cpi.stage.pName = "main";
+    cpi.layout = L.plg;
+    if (vkCreateComputePipelines(L.dev, VK_NULL_HANDLE, 1, &cpi, NULL, &L.pipeg_ns[slot]) != VK_SUCCESS)
+        L.pipeg_ns[slot] = VK_NULL_HANDLE;
+    vkDestroyShaderModule(L.dev, sh, NULL);
+    return L.pipeg_ns[slot];
+}
+
+int wubu_vk_iq_group_ns(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
+                        const int *idx, int n_exps, int n_out, const float *X, int n_pos, float *Y) {
+    if (!wubu_vk_ready() || !getenv("IN2_NS")) return 0;
+    /* NS_N is baked into the shader. Handing it any other count writes a different number of output rows than the caller
+     * expects, so the count is a contract, not a hint: decline rather than silently do partial work. */
+    if (n_pos != 8) return 0;
+    if ((size_t) n_pos * (size_t) (n_in / 4) > 65536u) return 0;
+    const int slot = iq_slot(ty);
+    if (slot < 0 || n_exps <= 0 || n_exps > VK_LANE_MAX_EXPS) return 0;
+    if (n_in <= 0 || n_in > VK_LANE_MAX_IN / 4 || (n_in % 256)) return 0;
+    if ((size_t) n_exps * (size_t) n_out > (size_t) VK_LANE_MAX_ROWS) return 0;
+    VkPipeline pipe = pipe_ns(slot);
+    if (pipe == VK_NULL_HANDLE) return 0;
+    entry *e = cache_get(id);
+    if (!e) { e = cache_upload_iq(id, rows, ty, n_rows_total, n_in); if (!e) return 0; }
+    else { L.hits++; if (e->ty != ty || e->n_in != n_in || e->n_rows != n_rows_total) return 0; }
+    const int ngroups = n_in / 32, nblocks = n_in / 256;
+    for (int p = 0; p < n_pos; ++p) quant_act_at(X + (size_t) p * (size_t) n_in, ngroups, p * ngroups * 8, p * ngroups);
+    for (int k = 0; k < n_exps; ++k) L.expo_map[k] = (uint32_t) ((size_t) idx[k] * (size_t) n_out);
+    struct { uint32_t n_out, nblk, n_exps; } pc = { (uint32_t) n_out, (uint32_t) nblocks, (uint32_t) n_exps };
+    const uint32_t per = (uint32_t) ((n_out + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG);
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    vkBeginCommandBuffer(L.cb, &bi);
+    {
+        const VkDeviceSize ab = (VkDeviceSize) n_pos * (VkDeviceSize) ngroups * 8u * 4u;
+        const VkDeviceSize sb = (VkDeviceSize) n_pos * (VkDeviceSize) ngroups * 4u;
+        VkBufferCopy ca = { 0, 0, ab }, cs = { 0, 0, sb };
+        vkCmdCopyBuffer(L.cb, L.act, L.dact, 1, &ca);
+        vkCmdCopyBuffer(L.cb, L.acts, L.dacts, 1, &cs);
+        VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(L.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 1, &mb, 0, NULL, 0, NULL);
+    }
+    vkCmdBindPipeline(L.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    vkCmdBindDescriptorSets(L.cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.plg, 0, 1, &e->dsg, 0, NULL);
+    vkCmdPushConstants(L.cb, L.plg, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc);
+    vkCmdDispatch(L.cb, (uint32_t) n_exps * per, 1, 1);
     vkEndCommandBuffer(L.cb);
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &L.cb;

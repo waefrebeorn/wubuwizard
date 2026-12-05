@@ -1123,6 +1123,41 @@ static int in2_moe_gpu_group_u(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *i
         /* Union launch: one dispatch for every (position, expert) entry of a batched step. Same lane, same weights, one
          * more parameter -- the shader reads a different activation per entry via the position packed into expo. */
         if (epos) {
+            /* IN2_NS: the N-stationary lane walks NS_N positions itself, so it is only correct when every position carries
+             * the SAME expert list in the SAME order -- then epos[p*got+k] == p is the identity and positions 0..7 are
+             * exactly the rows it will read. Anything else declines here and falls through to the union launch, which is
+             * built for arbitrary (position, expert) entries. */
+            if (getenv("IN2_NS") && n_pos == 8 && vbase && vrows > 0) {
+                int idn = 1;
+                for (int p = 1; p < n_pos && idn; ++p)
+                    for (int k = 0; k < got; ++k)
+                        if (epos[(size_t) p * (size_t) got + (size_t) k] != p) { idn = 0; break; }
+                if (idn) {
+                    /* Prototype MUST match lane.c exactly: (id, rows, ty, n_rows_total, n_in, idx, n_exps, n_out,
+                     * X, n_pos, Y). An earlier version had a third int here, which put X in an int slot, truncated the
+                     * pointer and segfaulted inside quant_act_at -- the caller compiled happily against the wrong type. */
+                    extern int wubu_vk_iq_group_ns(int64_t, const void *, int, int, int, const int *, int, int,
+                                                   const float *, int, float *);
+                    /* Chunked in NS_N=8: each launch walks its OWN eight positions from a contiguous slice of x and writes
+                     * the same slice of G (stride got*n_out per position, which is exactly the y layout the kernel writes).
+                     * One slab read now serves eight positions instead of _np's four. */
+                    int ns_ok = 1, ns_chunks = 0;
+                    for (int base = 0; base < n_pos && ns_ok; base += 8) {
+                        const int np8 = (n_pos - base < 8) ? (n_pos - base) : 8;
+                        if (np8 != 8) { ns_ok = 0; break; }      /* a partial tail falls back rather than half-writing */
+                        ns_ok = wubu_vk_iq_group_ns(vid, vbase, ty, vrows, d, idx, got, n_out,
+                                                    x + (size_t) base * (size_t) d,
+                                                    np8, G + (size_t) base * (size_t) got * (size_t) n_out) > 0;
+                        ++ns_chunks;
+                    }
+                    if (ns_ok) {
+                        in2_moe_card_n = n_entries;
+                        if (getenv("IN2_NS")) fprintf(stderr, "NS ok exps=%d n_pos=%d chunks=%d\n", got, n_pos, ns_chunks);
+                        return 1;
+                    }
+                    if (getenv("IN2_NS")) fprintf(stderr, "NS DECLINED exps=%d n_pos=%d ty=%d\n", got, n_pos, ty);
+                }
+            }
             extern int wubu_vk_iq_group_union(int64_t, const void *, int, int, int, const int *, const int *, int, int,
                                               int, const float *, float *);
             if (vbase && vrows > 0 &&

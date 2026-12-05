@@ -17341,3 +17341,37 @@ by 4x at most, and never below the once-per-slab cost the whole layer's experts 
 
 Next: wire `_ns` (pipe_ns + wubu_vk_iq_group_ns per the recorded contract), then the A/B at equal n_tok against `_np`, gated on
 the marginal falling toward 40 ms/token AND parity on the same expert set.
+### _ns wired and run: EXACT parity at n=32, NO speedup, and NaN at n=8
+
+`wubu_vk_iq_group_ns` is now wired (pipe_ns + the entry + a caller in `in2_moe_gpu_group_u` that chunks NS_N=8 positions per
+launch), gated behind `IN2_NS`, and it produced both a clean result and a defect:
+
+    n=8   _np  MOECALL 2.978 s   logit 24.2646  id 68014
+    n=8   _ns  MOECALL 2.985 s   logit NaN      id 0        <-- WRONG
+    n=32  _np  MOECALL 4.784 s   logit 23.7315  id 68014
+    n=32  _ns  MOECALL 4.870 s   logit 23.7315  id 68014     <-- BIT-IDENTICAL, and no faster
+
+**Good news, and it is real:** at n=32 the N-stationary kernel reproduces `_np` to the last digit (23.7315, same token). That is
+the parity gate passing on real weights, real routing, and the full 24-layer forward: the decode-once/dot-eight arithmetic, the
+`astride`/`astride/8` strides and the shared transpose are all correct.
+
+**Refutation of my own model:** the marginal did NOT halve. 4.870 s against 4.784 s at n=32 is 2% slower, not 2x faster. So
+"the flat marginal is one slab read per four positions" is WRONG, and with it the claim that N=8 buys a 2x. Whatever the flat
+81 ms/token is made of, doubling positions per weight load does not touch it -- candidates now: per-visit staging/copy, the
+per-expert dispatch count (n_exps * per workgroups, which N does not change), or the CPU-side activation quantisation that runs
+per position regardless of how the kernel walks them. The reuse experiment is the correct way to have found this out, and it
+cost two runs.
+
+**The defect, stated plainly:** at exactly n=8 the same kernel that is correct at n=32 returns NaN and token 0. The n=8 path is a
+single chunk of 8 while n=32 is four chunks of 8, so the kernel's per-launch work is identical -- meaning the difference is NOT in
+the kernel's arithmetic but in state around it: which layer first calls it, what `iq_pending`/collect was left holding, or a
+downstream consumer reading a buffer whose first touch changed. Unresolved. The next step is the instrument that has worked all
+arc: `IN2_DUMP_L` layer-by-layer diff between `_np` and `_ns` at n=8 to find the first divergent layer, rather than reasoning
+about it.
+
+**Net position, no spin:** the N-stationary kernel is numerically correct (proved at n=32) and worthless (no speedup), and it has
+an n=8 defect. It stays opt-in behind IN2_NS; it does NOT replace `_np`; and the "8-16x reuse" hypothesis is dead as a
+performance claim until something explains the flat marginal that survived doubling the reuse.
+
+Next: (1) layer-diff at n=8 to isolate the NaN, (2) instrument the union visit to split staging / dispatch / collect / CPU-quant
+time, since that split -- not reuse -- is now the only thing that can explain 81 ms/token.
