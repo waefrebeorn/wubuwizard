@@ -18343,3 +18343,28 @@ So gate_up on the card is now correct for the bucket path and it still loses to 
 earlier structural conclusion survives the retraction -- the bucket path issues one launch per (expert, token) while the per-token
 default's layer union issues one launch for all top-8 experts of a token and shares one activation quantisation across them -- but it
 now rests on the correct numbers rather than on a broken fast path.
+### Down lane re-measured after the slot and binding fixes: correct, still slower, and the cost is queueing not dispatch
+
+    default, prefix 128    id=68014  logit=23.0697   13.077 s
+    IN2_DN_LANE            id=68014  logit=22.9491   14.499 s     (drift 0.12, i.e. the batch ordering drift, not an error)
+
+So the down projection is now correct on the card in the per-token path too -- the slot-5/7 routing and the `write_set_q`
+re-bind fixed what the earlier 14.619 s measurement was getting wrong -- and it is still 1.4 s slower than the CPU.
+
+`IN2_VK_STATS` says why, and it is not the kernel:
+
+    VKPH calls=8  wall=28970.8 us  prep=0.2 rec=8.6 sub=269.3 wait=264.9 copy=5.6 quant=5.4
+    VKPH calls=16 wall=14580.6 us  prep=0.2 rec=5.6 sub=225.4 wait=222.0 copy=5.6 quant=5.5
+
+`sub` -- the actual submission -- is 225-269 us. The thread-visible wall is 14 580-28 971 us per visit, a 54-107x gap. The
+missing time is the `#pragma omp critical(in2_dn_lane)` that wraps every per-pair launch: 24 threads all want the one device, so
+they queue, and every millisecond spent waiting on that mutex is a millisecond of wall time with the CPU idle.
+
+**Therefore the lever is submissions per token, not kernel speed.** The per-token path issues one launch per (expert, token) pair;
+gate_up demonstrates the fix in the same tree -- line 6641 calls the union with `got = TOPK`, i.e. ONE launch for all eight experts
+of a token, sharing one activation quantisation, and gate_up costs 0.1% of expert time. The down needs the same shape: one union
+launch per token with `idx` = the token's top-8 experts and `epos` NULL (single position).
+
+That is a restructure of where the down is called -- it must move out of `in2_moe_expert_one` (one pair at a time) up to the layer
+level where the eight experts of a token are known together. Staged that way it also stops fighting the mutex, because there is one
+launch per token instead of eight.
