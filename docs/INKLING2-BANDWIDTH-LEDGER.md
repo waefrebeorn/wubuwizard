@@ -16022,3 +16022,32 @@ points at more than a 10 % win, and it uses the union launch (`epos`) the lane a
 one dispatch) that is 3,072 dispatches at ~1.45 ms = 4.5 s of pure submission cost, which is why the ty40 gate I opened last
 turn made the run slower (9.42 s). Grouped across positions -- 512 entries in one dispatch per layer -- the submission cost is
 48 x 1.45 ms = 70 ms total, and the gather happens inside the kernel via expo[].
+### The nvfp4 down path was gated behind a backend the project deleted -- and the right interface is q20_group's
+
+`nv4b` (the nvfp4 batched down flag) was defined as
+`ty_dn == 40 && IN2_DOWN_CARD && IN2_DN_CUDA && !IN2_DN_VK`. With CUDA deleted under VULKAN ONLY that conjunction can never
+be true, so the nvfp4 down projection could not reach any card and stayed on the CPU at 17.6 M single-row calls per 64-token
+prefill. Re-pointed at the Vulkan lane.
+
+Wired it to the lane's UNION entry first, with epos = 0..got-1 so each expert reads its own swiglu activation out of the
+contiguous `act` block. Result: **declines**, `rcb != 0`, nvfp4 calls unchanged at 17.68 M, token id and logit unchanged
+(68014 / 23.2879). The reason is a constant: `VK_LANE_MAX_POS = 4` and `got = 8`. `IN2_DN_UNION_VK` now gates it so the
+default path is untouched.
+
+**What the probe showed instead, and it is the more useful fact:** `wubu_vk_q20_group()` returns **rcb=0** on every call, i.e.
+the Q2_0 down projection is ALREADY running on the card. Its interface takes per-expert weight pointers and per-expert
+activations (`const float *const *xs, float **ys`) and uploads only the selected experts' slices -- not the whole tensor. That
+is the interface nvfp4 needs, and the union entry is the wrong shape for it: the down tensor is 294,912 rows (256 experts x
+1152), which as a whole-tensor upload is ~340 MB of payload per layer, against ~295 KB for the eight experts actually used.
+
+Shapes from the same probe: `dn_rows=294912 DFF=1152 got=8 d=2304 rb_dn=648`.
+
+So the next change is a sibling of `wubu_vk_q20_group` that selects slot 6 (nvfp4_group.spv) and stages per-expert activation
+rows, rather than a new call at the union entry.
+
+### A number that moved under me
+
+The 64-token prefill now reads 9.40-9.43 s where the interleaved baseline earlier in this arc was 8.3 s, with the nvfp4 gate
+CLOSED and an identical token/logit. That is machine drift, not a regression -- several runs today sit ~1.1 s above the
+interleaved pairs measured hours ago -- and it is why any A/B from here has to be interleaved in the same session, not compared
+against a number from earlier in the day.

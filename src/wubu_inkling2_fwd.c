@@ -89,6 +89,8 @@ extern int wubu_vk_matvec_tiled(long long, const void *, int, int, int, const fl
  * only tolerates by extension). Declared weak with the header's exact types: same reason as the three above. */
 extern int wubu_vk_iq_group_begin(int64_t, const void *, int, int, int, const int *, int, int, const float *) __attribute__((weak));
 extern int wubu_vk_iq_group_np(int64_t, const void *, int, int, int, const int *, int, int, const float *, int, float *);
+extern int wubu_vk_iq_group_union(int64_t, const void *, int, int, int, const int *, const int *, int, int, int,
+                                  const float *, float *) __attribute__((weak));
 extern int wubu_vk_iq_group(int64_t, const void *, int, int, int, const int *, int, int, const float *, float *) __attribute__((weak));
 extern int wubu_vk_iq_group_collect(float *) __attribute__((weak));
 extern int wubu_vk_q20_group(int64_t, const void *, int, int, const int *, int, int,
@@ -7288,7 +7290,10 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
              * one this silently handed every ty=40 layer to it. That is what poisoned the run from layer 5 onward --
              * eo came back as -264860 for a row whose CPU answer is -7.31, and the NaN spread from there. The card path
              * for ty=40 is CUDA's opt-in (IN2_DN_CUDA), not this flag's. */
-            const int nv4b = (ty_dn == 40) && getenv("IN2_DOWN_CARD") && getenv("IN2_DN_CUDA") && !getenv("IN2_DN_VK");
+            /* VULKAN ONLY: this used to require IN2_DN_CUDA, which does not exist any more, so the nvfp4 down projection
+             * could never reach a card and stayed on the CPU at 17.6 M single-row calls per 64-token prefill. The Vulkan
+             * union launch takes the same arguments the CUDA entry took. IN2_NO_DN_VK restores the CPU loop for an A/B. */
+            const int nv4b = (ty_dn == 40) && getenv("IN2_DN_UNION_VK");   /* opt-in: declines at VK_LANE_MAX_POS=4 */
             const double _g0 = in2_now();
             in2_moe_card_n = 0;
             in2_moe_card_open = 0;
@@ -7621,7 +7626,16 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                     /* VULKAN ONLY: this used to fall through to the CUDA multi-expert entry when the Vulkan kernel was
                      * unavailable. With CUDA deleted there is no second card answer, so an unavailable Vulkan kernel is a
                      * decline and the CPU runs -- visible as rcb=-1, never as a silent slower backend. */
-                    const int rcb = (wubu_vk_q20_group && dn_rows > 0)
+                    /* NVFP4 down: ONE union dispatch for all `got` experts. Each expert has its own activation (its own
+                     * swiglu output), so the position the lane reads is packed per entry via epos = 0..got-1 and the
+                     * activation buffer is the contiguous `act` block. epos must run over the entries, not over tokens. */
+                    int epos_k[32];
+                    for (int k = 0; k < got && k < 32; ++k) epos_k[k] = k;
+                    const int rcb = (nv4b && wubu_vk_iq_group_union && dn_rows > 0)
+                        ? wubu_vk_iq_group_union((int64_t) L->down.file_offset,
+                                                 wubu_inkling2_map_ptr_n(ctx, &L->down, (size_t) dn_rows * (size_t) rb_dn),
+                                                 ty_dn, dn_rows, DFF, idx, epos_k, got, got, d, act, eo)
+                        : (wubu_vk_q20_group && dn_rows > 0)
                         ? wubu_vk_q20_group((int64_t) L->down.file_offset,
                                             wubu_inkling2_map_ptr_n(ctx, &L->down, (size_t) dn_rows * (size_t) rb_dn),
                                             dn_rows, DFF, idx, got, d, xs42, ys42)
