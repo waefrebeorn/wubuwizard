@@ -17435,3 +17435,29 @@ downstream of the kernel and no number from it can be trusted.
 per-layer hidden state, or by checking `h` for NaN immediately after each MoE call inside the process (a `fprintf` of isfinite
 counts per layer) rather than through the dump files. That observes the actual consumer. The layer-dump route is retired for this
 question.
+### Ground truth: _ns vs _np on identical input in one process -- _ns is ~1850x too large at an interior element
+
+The probe `IN2_NSCMP` runs both kernels on the same slab, same routed experts, same activations, same process, same layer, and
+compares element by element. `_np` writes `y[pos*n_exps*n_out + expert*n_out + row]` and so does `_ns`, so with `n_pos=1` the two
+are directly comparable:
+
+    NSCMP r2=1 n=18432 nan_ns=0 nan_np=0 maxabs=4.670e+05 scale=4.667e+05 rel=1.001e+00
+          at=5727  ns=-466703.18750  np=252.57422
+
+`5727 = 2*2304 + 1119` -> position 2, expert 2, row 1119. An interior element, not a boundary, so this is not an off-by-one in the
+y index. The magnitude is the tell: **~1850x too large**, where a wrong stride or a wrong scale slot would give plausible-sized
+wrong numbers. A blow-up that size means partial sums from other lanes or other positions are landing in the same slot -- i.e. the
+accumulator array or the shared-memory transpose, not the decode and not the addressing of the weight slab.
+
+Also: `nan_ns=0` at this layer. The NaN in the final logits therefore appears downstream of a finite-but-wrong MoE output, which is
+what garbage feeding attention looks like.
+
+**This retires the layer-dump question entirely and replaces it with a reproducible one-line oracle.** The comparison is one process,
+one slab, both kernels, one number -- it is the instrument that should have been built before the shader was ever run through the
+model. Recorded as the standing method for this kernel: compare kernels against each other on shared input, not through the model.
+
+**Next, ordered so each step can only fail for one reason:**
+1. Set NS_N=1 and require `_ns` to reproduce `_np` **exactly** at one position. If N=1 does not match, the defect is in the decode or
+   the transpose and the position loop is innocent.
+2. Only when N=1 is exact, raise to 2, then 8. The first N that breaks names the loop/indexing fault.
+3. Then, and only then, the drag race -- which the earlier flat-marginal result says may well show nothing.

@@ -1150,6 +1150,38 @@ static int in2_moe_gpu_group_u(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *i
                                                     np8, G + (size_t) base * (size_t) got * (size_t) n_out) > 0;
                         ++ns_chunks;
                     }
+                    /* IN2_NSCMP: the two kernels produce the SAME layout -- y[pos*n_exps*n_out + expert*n_out + row] --
+                     * so with n_pos=1 _np's output is directly comparable to _ns's first position. Running both here, on
+                     * the same slab with the same routed experts in the same process, is the only comparison that removes
+                     * every confound the layer dumps had (dump timing, staging side effects, different runs). */
+                    if (ns_ok && getenv("IN2_NSCMP")) {
+                        static int _nscmp;
+                        if (!_nscmp && got > 0 && n_out > 0) {
+                            _nscmp = 1;
+                            float *S = (float *) malloc(sizeof(float) * (size_t) got * (size_t) n_out);
+                            if (S) {
+                                extern int wubu_vk_iq_group_np(int64_t, const void *, int, int, int, const int *,
+                                                               int, int, const float *, int, float *);
+                                const int r2 = wubu_vk_iq_group_np(vid, vbase, ty, vrows, d, idx, got, n_out, x, 1, S);
+                                const int nn = got * n_out;
+                                int ng = 0, nnp = 0, i0 = -1; double mx = 0.0, sc = 0.0;
+                                for (int i = 0; i < nn; ++i) {
+                                    const float a = G[i], b = S[i];
+                                    if (!isfinite(a)) ++ng;
+                                    if (!isfinite(b)) ++nnp;
+                                    if (isfinite(a) && isfinite(b)) {
+                                        const double dd = fabs((double) a - (double) b);
+                                        if (dd > mx) { mx = dd; i0 = i; }
+                                        if (fabs((double) a) > sc) sc = fabs((double) a);
+                                    }
+                                }
+                                fprintf(stderr, "NSCMP r2=%d n=%d nan_ns=%d nan_np=%d maxabs=%.3e scale=%.3e rel=%.3e"
+                                        " at=%d ns=%.5f np=%.5f\n", r2, nn, ng, nnp, mx, sc, (sc > 0.0 ? mx / sc : 0.0),
+                                        i0, (i0 >= 0 ? G[i0] : 0.0f), (i0 >= 0 ? S[i0] : 0.0f));
+                                free(S);
+                            }
+                        }
+                    }
                     if (ns_ok) {
                         in2_moe_card_n = n_entries;
                         if (getenv("IN2_NS")) fprintf(stderr, "NS ok exps=%d n_pos=%d chunks=%d\n", got, n_pos, ns_chunks);
