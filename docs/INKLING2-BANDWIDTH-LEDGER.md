@@ -17944,3 +17944,45 @@ by the flat rate, not by a blowup. At the measured 76.46 ms/token a 1M prefill i
 0.3 ms/token, i.e. **250x** -- and the measured composition says where 93% of the expert share sits: the down projection, on the
 CPU, behind three hardcoded guards that are now removed but whose parity is 5.2% off. The GPU work that IS on the card (gate_up)
 costs 0.1%.
+### Strata is real and it names the exact thing we are not doing: expert-sorted, column-tiled MMQ
+
+`strata` is `github.com/Niko1221/Strata` v0.2.19, harvested on 2026-11-22 (`docs/research/engine-sweeps/strata-v0.2.19.md`,
+EG-101..104) and vendored as a prefill MMQ in project-maya (`src/prefill/moe_mmq.cu`, `moe_mmq_strata.cu`,
+`third_party/ggml/mmq-fused-swiglu.patch`). Earlier in this session I said `strata` was not in the tree. That was wrong -- I had
+searched for a directory named strata and a repo by that name, not for the harvested artifacts. The sweep doc, the vendored kernel and
+`src/wubu_strata.c` are all present.
+
+**What their prefill actually does** (`moe_mmq.cu`, `moe_mmq_strata.cu`):
+
+- one `quantize_mmq_q8_1_cuda(x, ids, xq, ...)` of the batch's activations into a padded (`pad512`) Q8_1 layout;
+- `mmq_args` carry **ids and bounds** -- the (token, expert) pairs sorted by expert -- so ONE MMQ launch consumes every pair, and the
+  kernel finds expert `e` at `w + e * (expert_bytes / type_size)`;
+- tiles of **J = 8..128 COLUMNS** (`moe_mmq_strata.cu:53`, the config search over `J`), i.e. up to 128 tokens per weight load;
+- gate and up are two MMQ calls whose results are fused by `swiglu_kernel`, so the intermediate never round-trips.
+
+**What we do instead.** Our engine has the same vocabulary -- `CH = 512` tokens per MoE call (`fwd.c:6541`), `bt/start/cnt`, and a
+32-row kernel call gated on `nb >= 2` (`fwd.c:6690`) -- but the path that RUNS is lane 3 (`in2_moe_expert_one`, `fwd.c:771`), which
+processes ONE (expert, token) pair per worker: `nb = 1`, `n_pos = 1`, one lane call per pair, 3072 launches at prefix 64. That is the
+whole of "doing small": no column tiling, no expert-sorted launch, per-call overhead paid 3072 times.
+
+**Measured this round:**
+
+| what | wall at prefix 128 | logit | verdict |
+|---|---|---|---|
+| baseline | 13.08 s | 23.0697 | -- |
+| `IN2_GU_NP=1` (32-col gate_up) | 12.35 s | 23.0697 | within noise, see next row |
+| `IN2_GU_NP` as the DEFAULT | 13.06 s | 23.0697 | **slower** than opt-out (12.58 s) |
+| `IN2_DN_LANE=1` (down on card) | 14.62 s | 22.9491 | slower: per-pair call overhead |
+| `IN2_GU_NP=1 IN2_DN_GROUP=1` | 12.66 s | 23.0697 | dn unchanged at 92.8% |
+
+The gate_up flag changes sign between runs (+-0.7 s on 13 s), so it is **not** a default-on change and the flip was reverted rather than
+shipped. The down lane is correct in token terms (`68014 68025 220 16 13 220` identical over 6 tokens) but **slower**, because it is
+called once per pair: the fix is not a faster kernel, it is the expert-sorted batch Strata already describes.
+
+**Why our kernels are not the problem.** Our NVFP4 decode is bit-identical to llama.cpp's (`dequant_nvfp4.comp`: `d*0.5*kvalues_mxfp4[
+qs[8*sub+l] & 0xF]` low, `>> 4` high, same 4 sub-blocks of 16, same doubled table, scale halved on upload). The format work is done.
+What is missing is the launch geometry: `J` columns per weight read, one launch per expert over all its tokens.
+
+**Next change, and it is host-side:** in the running lane, iterate EXPERTS and put the tokens inside (as lane 1 already does with
+`nb`), so the down projection becomes one `wubu_vk_q20_group_m`/`in2_moe_gpu_group` call per expert with `n_pos = cnt[e]` -- exactly
+Strata's `ids`/`bounds` model -- instead of one per pair. That is the change that can move the 92.8%.

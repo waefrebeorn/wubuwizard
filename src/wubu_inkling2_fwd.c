@@ -6638,6 +6638,9 @@ static int in2_moe_batch(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wu
         /* 4-row gate_up: the position kernel decodes a block once and multiplies it against four activation rows, so an
          * expert with nb tokens costs ceil(nb/4) decodes of the weights instead of nb. Only formats with a position main
          * qualify; IQ1_S is ty19 and slot 3. */
+        /* 32-token-per-weight-load gate_up, behind an env var nothing sets. Measured both ways at prefix 128 and the
+         * difference changes SIGN between runs (12.351 vs 13.081, then 13.062 vs 12.579): it is +-0.7 s of noise on a
+         * 13 s run, so it is NOT a default-on change. Left opt-in until the down projection stops dominating. */
         const int gu_np = (getenv("IN2_GU_NP") != NULL);
         const unsigned char *gubase_g = NULL;
         int64_t gurid_g = 0;
