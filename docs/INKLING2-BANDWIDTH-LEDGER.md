@@ -16171,3 +16171,31 @@ engine actually runs (8.5 G/s). Per-format kernel choice matters: the same kerne
 wide than at 1152.
 
 Still worth doing, and still the largest single lever found in this arc, but the honest band is ~1.4x on prefill.
+### Kernel tiling: 1.72x on the real shape, and a fake 10.9x that parity caught
+
+Two changes to `shaders/nvfp4_group.comp`, both parity-exact (worst-row gpu == cpu to six figures on every shape):
+
+1. The inner loop pulled ONE BYTE out of a 4-byte word and shift-masked it, per element pair -- 32 word loads per 32-byte
+   block where 8 suffice. Now two `uint` loads serve 8 code bytes. 159.5 -> 134.6 ms at the real shape.
+2. Workgroup shape. Swept with the grid MATCHED to the shader (see the trap below):
+
+       SPLIT=4 ROWS=8   134.55 ms   2.98x
+       SPLIT=8 ROWS=8   197.60 ms   2.02x
+       SPLIT=4 ROWS=4    91.89 ms   4.38x
+       SPLIT=8 ROWS=4    75.28 ms   5.31x     <- baked in as the default
+       (re-measured through the default build: 78.36 ms, parity worst rows equal)
+
+**The trap:** `tools/nvfp4_group_bench.c` dispatched `per = (n_out + 7) / 8` -- a hard-coded 8 rows per workgroup. Compiling
+the shader with ROWS_PER_WG=4 while the C side still dispatched on 8 made the grid cover half the rows, so the kernel returned
+**zeros for half the output** and the harness reported `ratio CPU/GPU = 10.93x`. A 3.6x "win" that was the kernel not doing the
+work. It was caught only because the bench prints parity alongside speed, which is the whole reason that rule exists. Both sides
+now default to 4 and the grid is derived from the same constant.
+
+**Corrected projection for the layer-major down** (kernel now 17.4 G element-ops/s at the engine's shape, not 8.5):
+
+    20.3 G element-dots / 17.4 G/s = 1.17 s card time + 0.35 s upload = ~1.5 s
+    against 4.4-5.8 s on the CPU today
+    => saves 3.0-4.3 s, prefill ~8.3 s -> ~4.0-5.3 s (1.6-2.1x)
+
+The tiling lever alone moved the prize from 1.4x to ~1.8x, and it cost one shader edit -- cheaper than the restructure it
+feeds. Both are needed: the restructure supplies the traffic, the tiling supplies the rate.

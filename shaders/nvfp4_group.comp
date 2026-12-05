@@ -11,9 +11,11 @@
  * that broke parity in mul_mat_nvfp4.comp cannot bite here.
  */
 #ifndef SPLIT
-#define SPLIT 4
+#define SPLIT 8
 #endif
-#define ROWS_PER_WG 8
+#ifndef ROWS_PER_WG
+#define ROWS_PER_WG 4
+#endif
 #define WG (SPLIT * ROWS_PER_WG)
 layout(local_size_x = WG, local_size_y = 1, local_size_z = 1) in;
 
@@ -51,13 +53,18 @@ float one_block(uint blk, uint b, uint gb)
         for (uint s2 = 0u; s2 < 2u; ++s2) {    /* each group spans two 16-element sub-blocks */
             const uint s = gg * 2u + s2;
             const uint e0 = s2 * 16u;
+            /* Two uint loads per 8 code bytes, not eight byte-extractions from 4-byte words: the old form issued one
+             * gather plus a shift-and-mask PER ELEMENT pair, i.e. 32 word loads per 32-byte block where 8 suffice. */
+            const uint off = base + s * 2u;          /* 8 bytes = 2 uints, and base is 8-uint aligned */
+            const uint u0 = w[off], u1 = w[off + 1u];
             float part = 0.0;
-            for (uint j = 0u; j < 8u; ++j) {
-                const uint byteoff = s * 8u + j;
-                const uint u = w[base + (byteoff >> 2u)];
-                const uint byte = (u >> ((byteoff & 3u) * 8u)) & 0xFFu;
-                part += kv[byte & 0xFu] * float(act8(gidx, e0 + j))
-                      + kv[byte >> 4u]   * float(act8(gidx, e0 + 8u + j));
+            for (uint j = 0u; j < 4u; ++j) {
+                const uint b0 = (u0 >> (j * 8u)) & 0xFFu;
+                const uint b1 = (u1 >> (j * 8u)) & 0xFFu;
+                part += kv[b0 & 0xFu] * float(act8(gidx, e0 + j))
+                      + kv[b0 >> 4u]   * float(act8(gidx, e0 + 8u + j))
+                      + kv[b1 & 0xFu] * float(act8(gidx, e0 + 4u + j))
+                      + kv[b1 >> 4u]   * float(act8(gidx, e0 + 12u + j));
             }
             acc += part * d[s];
         }

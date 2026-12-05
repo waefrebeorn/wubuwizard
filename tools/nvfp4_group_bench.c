@@ -6,6 +6,9 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifndef ROWS_PER_WG
+#define ROWS_PER_WG 4          /* must match shaders/nvfp4_group.comp's default or the grid covers half the rows */
+#endif
 #include <math.h>
 #include <time.h>
 #include <vulkan/vulkan.h>
@@ -152,7 +155,9 @@ int main(int argc,char**argv)
     VkFenceCreateInfo fci={VK_STRUCTURE_TYPE_FENCE_CREATE_INFO}; VkFence fen; vkCreateFence(dev,&fci,NULL,&fen);
 
     const uint32_t pcv[3]={(uint32_t)n_out,(uint32_t)nblk,(uint32_t)n_exps};
-    const uint32_t per=(uint32_t)((n_out+7)/8), groups=(uint32_t)n_exps*per;
+    /* The grid MUST agree with the shader's ROWS_PER_WG. Hard-coding 8 here while compiling the shader with 4 made every
+     * row outside the covered range come back 0 and reported a 10.9x "win" -- a fake speedup caught only by the parity. */
+    const uint32_t per=(uint32_t)((n_out+ROWS_PER_WG-1)/ROWS_PER_WG), groups=(uint32_t)n_exps*per;
     double best=1e9;
     for(int rep=0;rep<5;rep++){
         vkResetFences(dev,1,&fen);
