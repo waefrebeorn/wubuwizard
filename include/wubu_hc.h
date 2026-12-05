@@ -6,7 +6,9 @@ extern "C" {
 #endif
 
 /* Qwen4 hyper-connection pre-mix: four parallel residual streams -> one [n_embd] view.
- *   x [hc][n_embd], gamma [n_embd][hc], w_down_inject [hc_lr+hc][hc*n_embd], w_up [hc*n_embd][hc_lr]
+ *   x [hc][n_embd], gamma [hc][n_embd] (stream-major: gamma[c*n_embd + i] -- what a GGUF {n_embd,hc} tensor
+ *                                  stores; NOT [n_embd][hc], which is stream-minor and reads as a different model),
+ *   w_down_inject [hc_lr+hc][hc*n_embd], w_up [hc*n_embd][hc_lr]
  *   mixed [n_embd], inject_out [hc], scratch >= hc*n_embd + hc_lr + hc + hc_lr + hc*n_embd floats
  * Qwen4: n_embd 2048, hc 4, hc_lr 256. */
 int wubu_hc_mix(const float *x, const float *gamma, const float *w_down_inject, const float *w_up,

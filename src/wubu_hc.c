@@ -112,24 +112,35 @@ int wubu_hc_mix_ref(const float *x, const float *gamma, const float *w_down_inje
                     int n_embd, int hc, int hc_lr, float eps)
 {
     const int hc_dim = hc * n_embd;
-    double *xn = (double *) scratch;
+    /* The ref keeps DOUBLE intermediates. Casting the caller's scratch (documented in FLOATS) to double* asks for
+     * twice the bytes and silently writes past the end -- ASAN: heap-buffer-overflow, WRITE of size 8, wubu_hc.c:131.
+     * Every caller that sized by the header contract (q4_model, tools/hc_null_probe.c) was corrupting memory. The
+     * oracle now owns its own buffer, so the documented contract is true for both implementations. */
+    const size_t ndbl = (size_t) 2 * hc_dim + 2 * hc_lr + hc;
+    double *own = (double *) malloc(ndbl * sizeof(double));
+    if (!own) return 0;
+    double *xn = own;
     for (int s = 0; s < hc; ++s) {
         const float *xs = x + (size_t) s * n_embd;
         double ss = 0.0;
         for (int i = 0; i < n_embd; ++i) ss += (double) xs[i] * (double) xs[i];
         const double inv = 1.0 / sqrt(ss / (double) n_embd + (double) eps);
-        for (int i = 0; i < n_embd; ++i) xn[(size_t) s * n_embd + i] = (double) xs[i] * inv * (double) gamma[(size_t) i * hc + s];
+        /* gamma is [hc][n_embd], NOT [n_embd][hc]: a GGUF {n_embd, hc} tensor has ne0 = n_embd contiguous, i.e.
+         * one stream's gammas are contiguous. The old gamma[i*hc+s] read the interleaved layout the header's
+         * "[n_embd][hc]" notation implied, which disagreed with wubu_hc_mix (:55) by 62% relative -- and mix is the
+         * implementation the trunk actually runs (it produces the logits of record), so the REFERENCE was wrong. */
+        for (int i = 0; i < n_embd; ++i) xn[(size_t) s * n_embd + i] = (double) xs[i] * inv * (double) gamma[(size_t) s * n_embd + i];
     }
-    double *lo_inj = (double *) scratch + (size_t) hc * n_embd;
+    double *lo_inj = own + (size_t) hc * n_embd;
     for (int r = 0; r < hc_lr + hc; ++r) {
         const float *Wr = w_down_inject + (size_t) r * hc * n_embd;
         double acc = 0.0;
         for (int c = 0; c < hc * n_embd; ++c) acc += (double) Wr[c] * xn[c];
         lo_inj[r] = acc / (double) hc;
     }
-    double *lo = (double *) scratch + (size_t) hc * n_embd + hc_lr + hc;
+    double *lo = own + (size_t) hc * n_embd + hc_lr + hc;
     for (int r = 0; r < hc_lr; ++r) lo[r] = lo_inj[r] / (1.0 + exp(-lo_inj[r]));
-    double *gate = (double *) scratch + (size_t) hc * n_embd + hc_lr + hc + hc_lr;
+    double *gate = own + (size_t) hc * n_embd + hc_lr + hc + hc_lr;
     for (int r = 0; r < hc_dim; ++r) {
         const float *Wr = w_up + (size_t) r * hc_lr;
         double acc = 0.0;
@@ -145,6 +156,7 @@ int wubu_hc_mix_ref(const float *x, const float *gamma, const float *w_down_inje
         mixed[i] = (float) (acc / (double) hc);
     }
     if (inject_out) for (int s = 0; s < hc; ++s) inject_out[s] = (float) lo_inj[hc_lr + s];
+    free(own);
     return 1;
 }
 

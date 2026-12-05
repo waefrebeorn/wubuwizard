@@ -44,5 +44,5 @@ open(p, 'ab').write(struct.pack('<i', t))
 PY
 done
 if [ "$tot" -gt 0 ]; then
-  python3 -c "print('acceptance: $acc/$tot = %.1f%% (variant A, n=$tot positions)' % (100.0*$acc/$tot))"
+  python3 -c "print('acceptance: $acc/$tot = %.1f%% (variant D, n=$tot positions)' % (100.0*$acc/$tot))"
 fi
