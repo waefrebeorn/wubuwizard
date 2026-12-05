@@ -19799,3 +19799,39 @@ Concretely the edit is two defines and one loop:
 
 Not yet run: this turn recorded the arithmetic and the design; the measurement is the next step and needs the spv regenerated.
 The number to beat is 409.1 us for 8x2304x1152, i.e. 10.14 GB/s, and the CPU it must beat streams 7.71 GB/s.
+### Coalesced variant SPLIT 9 x ROWS 3: NEGATIVE, and the measurement that first said otherwise was noise
+
+Built `shaders/iq1s_group_c9.comp` -- three rows per workgroup, nine lanes per row, strided block loop instead of the even
+`nblk/SPLIT` split, `rows_wg` 3 in the slot table -- reasoning that nblk=9 caps intra-row parallelism and that nine lanes on one
+row would keep 27 of 32 lanes busy with each row contiguous in its own slab.
+
+Single pair, first reading: 1324.2 us/call against a baseline of 1236.3 -> "7 % slower". Then the REVERTED baseline printed
+885.3 us/call for the same binary, same kernel. A 40 % swing. The first comparison was noise, and it would have been recorded as a
+result if I had not re-run the baseline.
+
+Proper measurement: two binaries (`/tmp/ink_base` rows_wg 8 with the reference spv, `/tmp/ink_c9` rows_wg 3 with the new one),
+clocks locked with `nvidia-smi -lgc 2400`, three interleaved pairs, spv swapped with each binary because it is a runtime file:
+
+    base pair1 2578 us/call 12.44 s | c9 pair1 2424 12.04 s
+    base pair2  903 us/call  7.22 s | c9 pair2  956  7.55 s
+    base pair3  917 us/call  7.41 s | c9 pair3  917  7.36 s
+    median      base 917 us/call, 7.41 s  |  c9 956 us/call, 7.55 s   -> +4 % us, +2 % wall
+
+Negative: the coalesced mapping is not faster. It also moves the logit (n=64: 23.3867 base vs 23.2973 c9; n=8: 24.5231 vs 24.5279)
+because lane 0 now sums 9 single-block partials instead of 4 partials of 2-3 blocks -- f32 addition is not associative. A path that
+changes the default logit for no speed has no case. Reverted: `shaders/iq1s_group.spv` restored from `/tmp/iq1s_group.spv.orig`,
+`rows_wg` back to 8, logit confirmed 24.5231, token rebuilt green. The .comp stays in the tree as the record, with the header
+saying why it lost -- same convention as `iq1s_group_r.comp`.
+
+Methodology this establishes for any future kernel work here:
+- the FIRST run after a binary or spv change costs ~70 % more (12.4 s against 7.2-7.5 s at n=64): cold pages and a cold card.
+  Discard it or warm up; never pair it against a warm run.
+- `VKEXPS total` is a running average and swings 903-2578 us/call across runs of the SAME binary when the memory clock moves
+  between 810 and 9001 MHz. Lock clocks (`-lgc 2400`) before comparing, and compare medians of three interleaved pairs.
+- a 7 % claim from one pair is not a measurement; the same rule already in this ledger for the down lane and the repack A/B
+  applies to kernel configs, where it is easier to violate because the counter looks precise.
+
+Thread mapping is now exhausted as a lever: SPLIT {1,2,4,9} x ROWS {3,8,16,32,64} have all been measured and S4/R8 wins. What is
+left is the DATA LAYOUT, which is an upload-side change and not a shader edit: repack at `cache_upload_iq` so that consecutive
+threads read consecutive bytes (blocks of adjacent rows interleaved), instead of each thread walking one row with a 1728-byte
+stride. That is the only remaining explanation consistent with 10.14 GB/s on a card whose HBM is an order of magnitude faster.
