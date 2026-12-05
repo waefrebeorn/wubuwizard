@@ -17641,3 +17641,28 @@ raw-payload float and every dot product balloons by exactly that kind of factor 
 
 **Next:** print, in the kernel, `wb`, `wd[wb]`, and `p4[wb*4].x` for the first block of one (expert, row) under a debug flag, and compare
 with the same three values computed for that row from the host side. One block settles it.
+### Host contract definitively eliminated: ns and np receive identical values, and load_tables is the same function
+
+Both entries now print the contract they actually push (`IN2_NSDBG`):
+
+    NSDBG ns n_in=2304 n_out=2304 n_rows=294912 nblocks=9 astride=576 expo0=239616
+    NSDBG np n_in=2304 n_out=2304 n_rows=294912 nblocks=9 astride=576 expo0=239616
+
+Byte-identical on the first call, and the exponent of the whole thing: `n_rows = 294912 = 128 experts * 2304 rows`, `expo0 = 239616 =
+104 * 2304` -- the expert id times rows-per-expert, exactly as both shaders assume. `load_tables()` is character-for-character the same
+function in both shader files (512 grid words, 32 sign words, `i += n`).
+
+So the difference is not the host, not the packing, not the table load, not the decode (verified against llama.cpp via SKaiNET), not the
+transpose, not the position stride, not the staging. It is in the arithmetic path of `main` between reading `sbase` and writing
+`y[ordinal]`, where a line-by-line comparison against `iq2_group_np.comp` finds **no difference**.
+
+**When inspection finds no difference and measurement finds a 1848x difference, inspection has stopped being the instrument.** The next
+step must read values out of the kernel: write `wb`, `wd[wb]`, `p4[wb*4].x`, `ordinal` and the final accumulator for one
+(expert=2, row=1119) into a debug buffer and print it host-side. That is the only remaining way to see which quantity disagrees, and it
+is what should have been built instead of the last two rounds of code reading.
+
+One candidate that the value dump will also settle, and which no amount of reading has excluded: the reference `S` in NSCMP is produced by
+`wubu_vk_iq_group_np`, whose entry contains a harness branch that can dispatch the **1-row** pipeline through the same code path
+(`old_pipe ? 12u : sizeof pc`). If the reference is currently the 1-row kernel and `_ns` is the vec4-kernel arithmetic, the comparison is
+between two different kernels rather than between my kernel and its own reference -- and the 1848x may be a property of that pairing
+rather than of `_ns` at all. The probe prints `r2=1` either way, which is why this has stayed invisible.

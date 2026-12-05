@@ -1184,6 +1184,9 @@ int wubu_vk_iq_group_np(int64_t id, const void *rows, int ty, int n_rows_total, 
     if (slot < 0 || n_exps <= 0 || n_exps > VK_LANE_MAX_EXPS) return 0;
     if (n_in <= 0 || n_in > VK_LANE_MAX_IN / 4 || (n_in % 256)) return 0;
     if (n_out <= 0 || n_rows_total <= 0 || n_rows_total > VK_LANE_MAX_ROWS) return 0;
+    if (getenv("IN2_NSDBG")) fprintf(stderr, "NSDBG np n_in=%d n_out=%d n_rows=%d nblocks=%d astride=%d expo0=%u\n",
+                                     n_in, n_out, n_rows_total, n_in / 256, (n_in / 32) * 8,
+                                     (unsigned) ((size_t) idx[0] * (size_t) n_out));
     if ((size_t) n_exps * (size_t) n_out > (size_t) VK_LANE_MAX_ROWS) return 0;
     /* The staging buffers hold VK_MULTI_MAX positions. Declining is the honest answer beyond that: a clamp would drop
      * tokens silently and produce a plausible wrong answer, which is worse than the CPU path. */
@@ -1275,6 +1278,9 @@ int wubu_vk_iq_group_ns(int64_t id, const void *rows, int ty, int n_rows_total, 
     if (slot < 0 || n_exps <= 0 || n_exps > VK_LANE_MAX_EXPS) return 0;
     if (n_in <= 0 || n_in > VK_LANE_MAX_IN / 4 || (n_in % 256)) return 0;
     if ((size_t) n_exps * (size_t) n_out > (size_t) VK_LANE_MAX_ROWS) return 0;
+    if (getenv("IN2_NSDBG")) fprintf(stderr, "NSDBG ns n_in=%d n_out=%d n_rows=%d nblocks=%d astride=%d expo0=%u\n",
+                                     n_in, n_out, n_rows_total, n_in / 256, (n_in / 256) * 64,
+                                     (unsigned) ((size_t) idx[0] * (size_t) n_out));
     VkPipeline pipe = pipe_ns(slot);
     if (pipe == VK_NULL_HANDLE) return 0;
     entry *e = cache_get(id);
