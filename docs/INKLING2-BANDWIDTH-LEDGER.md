@@ -19223,3 +19223,26 @@ upload only `idx[]`, which is already passed in and already used by the shader t
 
 Method note for future rounds: `g_iq_total` was once compared against the wall of a DIFFERENT run and read as proof of
 concurrency. Two numbers from two processes are not a comparison.
+### The scaling law after turning the lane on: 53.4 ms/token marginal, 18.7 tok/s (was 76.46 ms/token, 13.08 tok/s)
+
+Three runs each, medians, same box, same logits:
+
+    n=32   6.51 / 6.16 / 6.49 s  -> median 6.49
+    n=64   8.20 / 7.99 / 8.36 s  -> median 8.20
+
+    slope     = (8.20 - 6.49) / 32 = 53.4 ms/token      (18.7 tok/s marginal)
+    intercept = 6.49 - 32 x 0.0534 = 4.78 s             (weight staging + shader JIT)
+
+Previous law, same method: T = 3.201 s + 76.46 ms/token. The marginal rate improved 1.43x, and the intercept grew by 1.6 s
+because the group lane is now actually resident and paying its one-time upload -- a cost the old default never paid because it
+was doing those projections on the CPU.
+
+Long-context projection, from the measured slope only:
+
+    300k tokens   4.78 s + 300000 x 0.0534 = 4.45 hours   (was 6.4 h)
+    1M tokens     4.78 s + 1000000 x 0.0534 = 14.8 hours  (was 21.2 h)
+
+Per token the budget now splits roughly: 48 group calls x ~390 us device = 18.7 ms of kernel, leaving ~34 ms of host time per
+token (~0.7 ms per call). Both halves have headroom -- the kernel moves 12 MB per call at ~30 GB/s against a ~200 GB/s part, so
+it is ~6x off memory bound -- which makes the next two levers explicit and separate: fewer/cheaper submissions on the host,
+and a kernel that is not 6x off the bandwidth wall.
