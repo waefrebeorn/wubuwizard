@@ -18260,3 +18260,32 @@ four activation rows. Worth noting the trap that hides this class of bug: for ga
 `(d, n_out)` argument looks harmless and passes every size check.
 
 `gu_np` stays opt-in and broken-by-measurement; the default remains 23.0697 / 12.961 s, verified at n=8 as `id=68014 logit=24.5231`.
+### gate_up: the decode is now exact, the positions are now free -- and the NaN survives both, so it is the weight data
+
+IQ1_S mapped out of `iq1s_group.comp` line by line, because a second hand-copied ternary grid would drift silently (a drifted
+grid does not fail loudly, it produces plausible weights):
+
+    block           12 words per 256 weights (8 qs + 4 qh), 50 B raw, scale stripped into wd[] as one f32
+    32-group        qword = qs word for ib, qhv = 16 bits of qh
+                    gi_k = byte_k(qword) | (((qhv >> 3k) & 7) << 8)     k = 0..3, 11-bit grid index
+                    dl   = wd[wb] * (2 * ((qhv >> 12) & 7) + 1)         delta = (qhv & 0x8000) ? -0.125 : +0.125
+                    w_j  = dl * (t_j + delta),  t in {0, +1, -1}          <-- so dot + delta*sum, exactly as g8() returns
+
+`tools/gen_iq1s_gemm_m.py` emits `shaders/iq1s_gemm_m.comp` from that file: everything up to `layout(set = 0, binding = 5)` is
+copied verbatim (so the grid has ONE owner) and only the tail changes -- SPLIT lanes each keep `acc[MAXPOS]`, and each decoded
+32-group is applied to `n_pos` activation rows before moving on, so the decode is paid once per block instead of once per token.
+Its push-constant block is byte-identical to `iq2_group_np.comp`'s `PC4`, so the existing host entry dispatches it; `astride =
+ngroups*8`, `asstride = ngroups`, `ystride = n_exps*n_out` were read out of `wubu_vk_iq_group_np` and match.
+
+**It still returns NaN -- and so does the same entry called one position at a time.** That is the finding: three different
+kernels (`iq1s_group_np`, the union launch, this generated one) all produce `-nan`, and the position count is not the variable,
+because `n_pos = 1` NaNs too. Three independent decoders cannot share a decode bug, so the defect is in what they are handed:
+the uploaded weight data for this tensor, or the buffers bound for it.
+
+Also fixed on the way: the output index must be `((expo>>24) + m0 + m) * ystride + ex*n_out + row`. Without the `ex*n_out`
+term a multi-expert launch collapses every expert onto expert 0's rows -- and because `n_exps == 1` for these calls it looks
+right until the day it does not.
+
+Next concrete step, and it is a measurement not a guess: dump block 0 of the gate_up upload (its 12 words plus the f32 scale)
+and the CPU's decoded 256 weights for the same block with `in2_dot_iq1s_f32`, and diff them. The fault is on one side of that
+diff or the other.

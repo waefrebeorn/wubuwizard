@@ -6715,20 +6715,15 @@ in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\
              * in2_moe_gpu_gate_up is CUDA plus ty-16-only while this tensor is ty 19 -- which is why this bucket path had
              * gate_up, 67.7% of its expert time, on the CPU. */
             if (gu_np && nb >= 2) {
-                /* FOUR positions per launch, because the union's np family is the vec4 kernels too (iq1s_group_np is the
-                 * slot-3 member) -- asking for n_pos = nb in one call writes 4 and leaves nb-4 rows of uninitialised
-                 * garbage, which is the -nan. Chunking here is the same discipline q20_group_m applies at MAXPOS = 32. */
-                int _ep[4] = { 0, 1, 2, 3 };
-                const int n_og = 2 * DFF;
-                _gu_gpu = 1;
-                for (int i0 = 0; i0 < nb && _gu_gpu; i0 += 4) {
-                    const int m = (nb - i0) < 4 ? (nb - i0) : 4;
-                    int _e1 = e;
-                    /* one command buffer, one fence: the expert loop is parallel */
-                    #pragma omp critical(in2_gu_np)
-                    { _gu_gpu = (in2_moe_gpu_group_u(ctx, &L->gate_up, &_e1, 1, Xe + (size_t) i0 * d,
-                                                     Ge + (size_t) i0 * n_og, d, n_og, gty_g, _ep, m, m) > 0); }
-                }
+                /* ONE launch for the whole bucket: iq1s_gemm_m.spv walks positions inside the launch (MAXPOS = 8 per
+                 * pass, generated from iq1s_group.comp so the ternary grid keeps a single owner). It replaces
+                 * iq1s_group_np.spv, which returned -3.569e+19 then NaN for some experts at every position count
+                 * tried, and it declines above VK_MULTI_MAX (64) positions -- the honest answer, since the CPU path
+                 * then serves that bucket instead of a clamp dropping tokens silently. */
+                int _e1 = e;
+                #pragma omp critical(in2_gu_np)
+                { _gu_gpu = (wubu_vk_iq_group_np(gurid_g, gubase_g, gty_g, gur_g, d, &_e1, 1, 2 * DFF,
+                                                 Xe, nb, Ge) > 0); }
             }
             if (!_gu_gpu)
                 _gu_gpu = (in2_moe_gpu_gate_up(ctx, &L->gate_up, _gu_off, Xe, nb, 2 * DFF, d, Ge,

@@ -54,7 +54,10 @@ static const char *const iq_spv[8] = {
  * xxS-shaped POS_MAIN; IQ1_S has its own position main (IQ1S_POS_MAIN in the generator) which decodes the 12-word block
  * once and multiplies it against four activation rows. IQ2_S still has none. */
 static const char *const iq_spv_np[5] = {
-    "shaders/iq2_group_np.spv", "shaders/iq2xs_group_np.spv", NULL, "shaders/iq1s_group_np.spv", NULL
+    /* slot 3 was iq1s_group_np.spv, which returns -3.569e+19 then NaN for some experts at every position count tried.
+     * iq1s_gemm_m.spv is generated from iq1s_group.comp (one owner for the ternary grid) with the decode hoisted out
+     * of the position loop, so a 32-group is decoded once and applied to n_pos activation rows. */
+    "shaders/iq2_group_np.spv", "shaders/iq2xs_group_np.spv", NULL, "shaders/iq1s_gemm_m.spv", NULL
 };
 float ue4m3_to_f32(unsigned char);   /* owner: wubu_dequant_fp4.c */
 static int iq_slot(int ty) {
