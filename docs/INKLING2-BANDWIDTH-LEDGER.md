@@ -17585,3 +17585,28 @@ places a uniform 1848x factor can come from.
 
 Note for the record: `s = a1 >> 28` is a 4-bit field (0..15) and does not overlap the 7-bit sign fields for l=0..3 (bits 0..27) -- that
 overlap is the classic IQ2 sign bug and neither kernel has it.
+### All three contract candidates now read, not assumed: expo packing differs between the two hosts and both are self-consistent
+
+Read at the source rather than inferred:
+
+- **union host (lane.c:1049):** `L.expo_map[k] = ((uint32_t)(epos ? epos[k] : 0) << 24) | (uint32_t) idx[k]*n_out` -- it packs
+  the POSITION in the top byte, which is exactly what makes the 1-row kernel position-per-launch (reuse 1) and what `iq2_group.comp`
+  decodes as `gb = (expo[ex] >> 24) * (nblk*8)`.
+- **np host (lane.c:1203):** `L.expo_map[k] = idx[k]*n_out` -- no position, because `_np` walks four positions itself with
+  `pc4.astride`.
+- **my ns call:** `L.expo_map[k] = idx[k]*n_out`, same as np, and the shader derives every position from `astride`. Consistent with its
+  own design and with `_np`'s, not with the union's -- which is correct, since `_ns` replaces the union launch and walks positions itself.
+
+`L.expo` is host-visible mapped memory (`L.expo_map` written directly, lane.c:485), so those writes reach the device without a copy step --
+there is no stale-expo window to blame.
+
+**So of the three candidates -- `pc2.nblk`, `expo`, staged activations -- the first two are now verified consistent by reading the code on
+both sides.** That leaves the staged activations as the only untested candidate, which is also the one with a known sharp edge:
+`quant_act_at` is documented in its own comments as having had write-overrun and read-clamp bugs, and the ns call stages EIGHT positions
+where the np comparison stages one. If `_ns` and `_np` are reading different activation words for position 0, every reported element
+would differ by whatever those words contain -- and the block/weight path would be entirely correct.
+
+**Next test, and it is decisive:** call `_ns` with `ns_n` = 1 (which the env hook already supports) and run NSCMP. With one position the
+staging is byte-for-byte what `_np` itself would stage, so if the numbers agree, the eight-position staging is the bug and the kernel is
+sound; if they still differ by 1848x, the fault is in the block loop and the staging is fine. This distinguishes the last two candidates
+with one run and no new instrument.
