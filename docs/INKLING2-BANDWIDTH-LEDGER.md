@@ -19297,3 +19297,24 @@ round trip is a second, separate 380 us to attack by submitting more work per fe
 
 The `IN2_DN_LANE` per-expert path was also measured, because it proves the work can move: nvfp4 calls 16.7 M -> 0, logit 24.4649,
 wall 5.78 vs 4.43 s median -- one submission and one fence per expert behind an omp critical is the worst of both.
+### The group kernel is at its configuration optimum: every axis swept, all of them worse
+
+Same source, same shape (8 experts x 2304 rows x 1152 weights, ty 19), dispatch microseconds per call, logit as the gate:
+
+    SPLIT=4 ROWS=8   (current)   409 us    logit 24.5231   <- the tree's validated configuration
+    SPLIT=2 ROWS=8               559 us    logit 24.4000
+    SPLIT=1 ROWS=8               542 us    logit 24.4662
+    SPLIT=2 ROWS=16              454 us    logit 24.4000
+    ROWS=32 / ROWS=64            591 / 736 us (previous round)
+
+Both directions of parallelism are worse: more rows per workgroup costs, fewer K-splits cost. The logit moves with SPLIT because
+the K-chunk boundaries change the summation order -- expected, and the reason 24.5231 is the reference: it is the configuration
+every earlier parity result and every CPU oracle in this tree was measured against.
+
+What this means for the next round, stated as a testable claim rather than a hope: the remaining gap (28 GB/s in the engine
+against the 64.58 GB/s this shader's own header records for the same shape) is not reachable by tuning constants. It needs the
+structural change upstream made in PR #10296: compute MULTIPLE result rows per workgroup so the activation and addressing are
+loaded once and reused, with a subgroup-shuffle reduction instead of the shared array. That is a new shader gated against this
+one, not a knob.
+
+Cost of the round: five compiler runs, twenty seconds each, four negatives recorded, zero speculative rewrites kept.
