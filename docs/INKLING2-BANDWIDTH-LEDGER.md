@@ -18045,3 +18045,30 @@ Three things fall out, and the third is the important one:
 
 So the ordering of work is settled by measurement: **fix the down kernel's parity first**; nothing else about launch geometry can be
 believed until a GPU down reproduces the CPU answer at n=1 and n>1.
+### In-situ down parity: nb>1 returns ZEROS, nb=1 is ~10% off -- two separate defects, both now measured
+
+`IN2_DN_PARITY2` compares the card against `in2_matvec_quant_nt` for the SAME expert, SAME activations, SAME nb, inside
+`in2_moe_batch`. First five buckets at prefix 4 (prompt 9707 x4):
+
+    DNPAR2 e=35 nb=1 maxabs=9.1321e+02 maxrel=1.5382e+02 at=710   gpu=5510.33789  cpu=6423.54443
+    DNPAR2 e=41 nb=1 maxabs=7.1105e+02 maxrel=6.5047e+02 at=1190  gpu=-8591.29883 cpu=-9302.34668
+    DNPAR2 e=13 nb=2 maxabs=1.4318e+04 maxrel=2.7281e+01 at=3327  gpu=0.00000     cpu=14318.34766
+    DNPAR2 e=39 nb=2 maxabs=1.1105e+04 maxrel=1.0202e+02 at=4316  gpu=0.00000     cpu=11105.27832
+    DNPAR2 e=46 nb=2 maxabs=1.4230e+04 maxrel=2.2147e+01 at=4283  gpu=0.00000     cpu=14229.87500
+
+**Defect 1 -- every nb > 1 bucket is exactly zero.** The failing index is 3327 = 2304 + 1023, i.e. position 1. Position 0 is
+computed, position 1 is never written, and the call still returns success. This is the same shape of failure as the earlier
+"guard that accepts work the kernel declines": the multi-position loop is not reaching `m > 0`. The shader's chunk loop
+(`for m0 < npos, nm = min(MAXPOS, npos - m0)`) is correct on the face of it, so the pushed `n_pos` is the suspect -- the host entry
+is called with `epos = NULL, n_entries = 1`, and it may be deriving the position count from the entry count rather than from `n_pos`.
+
+**Defect 2 -- nb = 1 is ~10-14% low, with the right sign.** 5510 vs 6423 and -8591 vs -9302. Since the Q2_0 weight decode is
+bit-identical on both sides (byte `j>>2`, shift `(j&3)*2`, `(q-1)*d`, f16 scale, 16 data bytes -- verified line by line against
+`dequantize_row_q2_0` at `wubu_dequant_fp4.c:297`), and the activation read is plain f32 (`xf[xm + j]`, no q8 staging), a 10% error on a
+single row is an indexing error of a small offset, not a rounding one -- most likely the expert's row base (`row = expo[expert] +
+orow`, `base = row * pc.nblk`), which would pick up neighbouring weights from the same slab.
+
+Also settled this round: the down tensor is `ty=42` (Q2_0), 3-D `1152 x 2304 x 128`, `rb = 324` = 18 blocks x 18 B. The earlier
+`DOWN2 ty=40 rb=648` print was reading a different object and must not be quoted again.
+
+**Order:** defect 1 first (a kernel that answers zero for half the buckets makes every average meaningless), then defect 2's offset.

@@ -6664,7 +6664,12 @@ static int in2_moe_batch(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wu
         const int dn_grp = (getenv("IN2_DN_GROUP") != NULL);
         if (dn_grp) db_dn_grp = wubu_inkling2_map_ptr_n(ctx, &L->down, (size_t) NE * (size_t) d * rb_dn_grp);
         if (getenv("IN2_DN_WHY")) { static int _o2; if (!_o2) { _o2 = 1;
-            fprintf(stderr, "DNWHY gate dn_grp=%d db=%p NE=%d d=%d DFF=%d\n", dn_grp, (const void *) db_dn_grp, NE, d, DFF); } }
+            fprintf(stderr, "DNWHY gate dn_grp=%d db=%p NE=%d d=%d DFF=%d ty=%d n_dims=%d dims=%d,%d,%d,%d rb=%zu\n",
+                    dn_grp, (const void *) db_dn_grp, NE, d, DFF, _dnty,
+                    L->down.info ? L->down.info->n_dims : -1,
+                    L->down.info ? L->down.info->dims[0] : -1, L->down.info ? L->down.info->dims[1] : -1,
+                    L->down.info ? L->down.info->dims[2] : -1, L->down.info ? L->down.info->dims[3] : -1,
+                    rb_dn_grp); } }
         if (dn_grp && !db_dn_grp && getenv("IN2_DN_WHY")) { static int _o; if (!_o) { _o = 1;
             fprintf(stderr, "DNWHY map NULL want=%.1f MB ty=%d n_rows=%zu\n",
                     (double) ((size_t) NE * (size_t) d * rb_dn_grp) / 1e6,
@@ -6766,9 +6771,11 @@ in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\
                      * caller. A future version submits all experts in one recording instead of contending here. */
                     #pragma omp critical(in2_dn_lane)
                     {
-                    {   const int _rc = wubu_vk_q20_group_m(L->down.file_offset, db_dn_grp, (int) ((size_t) NE * (size_t) d),
-                                                          DFF, &_e1, 1, d, nb, Ae, Oe,
-                                                          L->down.info ? L->down.info->ggml_type : -1);
+                    {   /* wubu_vk_q20_group_m is q2_0-specific and decodes this slab to garbage (measured maxrel 8.7e3,
+                         * gpu +10167 vs cpu -17954 on the same row). in2_moe_gpu_group_u routes by type and is the entry
+                         * the decode lane already uses, with token identity over 6 tokens. */
+                        const int _rc = (in2_moe_gpu_group_u(ctx, &L->down, &_e1, 1, Ae, Oe, DFF, d, _dnty, NULL, 1, nb) > 0)
+                                        ? 0 : -1;
                         if (getenv("IN2_DN_WHY")) { static int _once; if (!_once) { _once = 1;
                             fprintf(stderr, "DNWHY rc=%d ty=%d DFF=%d d=%d rows_tot=%d e=%d nb=%d\n", _rc,
                                     L->down.info ? L->down.info->ggml_type : -1, DFF, d,
@@ -6778,6 +6785,27 @@ in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\
                     if (_dn_g) {
                         #pragma omp atomic
                         ++in2_dn_grp_calls;
+                    }
+                    /* In-situ parity for THIS call: same expert, same activations, same nb, CPU reference beside the card's
+                     * answer. The old DNPAR probe lived in the decode lane and compared a different shape. */
+                    if (_dn_g && getenv("IN2_DN_PARITY2")) {
+                        float *_ref = (float *) malloc(sizeof(float) * (size_t) nb * (size_t) d);
+                        if (_ref && in2_matvec_quant_nt(ctx, &L->down, (int64_t) e * d * DFF, Ae, nb, d, DFF, _ref)
+                                     == WUBU_INKLING2_OK) {
+                            double _ma = 0.0, _mr = 0.0; int _at = -1;
+                            for (int _i = 0; _i < nb * d; ++_i) {
+                                const double _df = fabs((double) Oe[_i] - (double) _ref[_i]);
+                                if (_df > _ma) { _ma = _df; _at = _i; }
+                                const double _r = _df / (fabs((double) _ref[_i]) + 1e-9);
+                                if (_r > _mr) _mr = _r;
+                            }
+                            #pragma omp critical(in2_dn_par2)
+                            { static int _o3; if (_o3 < 5) { ++_o3;
+                                fprintf(stderr, "DNPAR2 e=%d nb=%d maxabs=%.4e maxrel=%.4e at=%d gpu=%.5f cpu=%.5f\n",
+                                        e, nb, _ma, _mr, _at, (double) Oe[_at < 0 ? 0 : _at],
+                                        (double) _ref[_at < 0 ? 0 : _at]); } }
+                        }
+                        free(_ref);
                     }
                 }
                 /* the position kernel walks 32 positions per slab read (MAXPOS), the CPU call one per token */
