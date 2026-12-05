@@ -15187,3 +15187,25 @@ Draft acceptance with the corrected `output.weight` projection, variant D, trunk
 300k scope at the measured peak: streaming all 26.07B = 391 min at 36% MBU (164 min at 85.9%); streaming ~3B active experts =
 44 min at 36%, 18.4 min at 85.9%. 300k is reachable by active-expert streaming alone. 1M in 5 min still requires bytes/token to
 fall by ~2 orders of magnitude, i.e. active-expert streaming **and** speculative decoding.
+
+### RETRACTION: MBU 36% was computed on a wrong bytes/token. The lane is NOT bandwidth-bound -- it is overhead-bound.
+
+`src/wubu_inkling2_fwd.c:6674-6688` states the measured cost in-source: the per-token MoE path "streams each selected expert's
+slab once per token, so prefill re-reads **~1.5 GB** of weights for every position". It also records that expert-major bucketing
+*loses* at every batch size this engine can run (47-50 ms/token against 28-30) because the router spreads 8 picks over 256
+experts near-uniformly, so a batch of 32 still lands ~1 token per expert and no slab is shared.
+
+So 8.0 GB/token -- the number I used for MBU -- is wrong: the MoE reads only its selected experts. Redone with the source's
+figure and the measured 78.2 ms/token (330 tokens in 25.807 s):
+
+    1.5 GB/token -> 19.2 GB/s overall -> MBU 6.8%   (against the measured 284 GB/s ceiling)
+    ~3B active params -> 0.08 TFLOP/s
+
+That is 7.6x below even our earlier 36%, and 0.08 TFLOP/s is nothing against the GPU. **Neither bandwidth nor FLOPs is the
+limit.** The dispatch budget says what is: 4620 dispatches x 23.9 us = 110 ms, which EXCEEDS the 78.2 ms/token measured -- i.e.
+kernel-launch and synchronisation overhead is the same order as the entire forward and probably dominant.
+
+Consequence for the plan: expert-only streaming is **already done**, so it is not the lever I claimed for 300k. The lever is
+what ForgeMegakernel is actually about -- **fewer, longer kernels with dependency counters instead of per-dispatch global sync**.
+One of the two numbers above (the 4620-dispatch count or the 23.9 us latency) must also be re-derived for this path before the
+0.11 s/pass figure is quoted again; they cannot both be right on a 78 ms/token engine.
