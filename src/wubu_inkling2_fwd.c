@@ -148,7 +148,7 @@ double in2_dn_span0 = 1e300, in2_dn_span1 = -1e300;
 int in2_dn_now, in2_dn_max;   /* live and peak over the whole run, sampled around each down call */
 long in2_cardn_card, in2_cardn_got, in2_cardn_zero, in2_cardn_calls;
 double in2_dn_stage_s; long in2_dn_n;
-double in2_tk_gcall; double in2_tk_map;   /* the lane call alone, so setup = w_card - gcall */
+double in2_tk_gcall; double in2_tk_map; double in2_tk_coll; long in2_coll_n;   /* the lane call alone, so setup = w_card - gcall */
 double in2_w_card, in2_w_tokbody;   /* wall clock: the card visit itself, and the whole per-token body */
 double in2_tk_route, in2_tk_region, in2_tk_zero;            /* >0 while a parallel row region is running: leaf timers must not accumulate */
 double in2_hires_now(void);
@@ -2200,11 +2200,12 @@ static void in2_parts_dump(void)
                                in2_dn_stage_s, in2_dn_n, 1e6 * in2_dn_stage_s / (double) in2_dn_n);
         const double all = tail + in2_moe_setup_sec;
         fprintf(stderr, "MOEW wall: moe total %.3fs = setup %.3fs (%.0f%%) + tail %.3fs | card visits %.3fs (%.1f%% of total) | "
-                        "host-in-tail %.3fs (%.1f%%) | calls %ld | lane call %.3fs, setup %.3fs | map_ptr %.3fs\n",
+                        "host-in-tail %.3fs (%.1f%%) | calls %ld | collect %.3fs over %ld (%.0f us each) | visit-minus-collect %.3fs\n",
                 all, in2_moe_setup_sec, 100.0 * in2_moe_setup_sec / (all > 0 ? all : 1), tail,
                 in2_w_card, 100.0 * in2_w_card / (all > 0 ? all : 1),
                 tail - in2_w_card, 100.0 * (tail - in2_w_card) / (all > 0 ? all : 1), in2_moe_calls_all,
-                in2_tk_gcall, in2_w_card - in2_tk_gcall, in2_tk_map);
+                in2_tk_coll, in2_coll_n, in2_coll_n ? 1e6 * in2_tk_coll / (double) in2_coll_n : 0.0,
+                in2_w_card - in2_tk_coll);
     }
     fprintf(stderr, "PARTS macs  : ");
     for (int i = 0; i < 64; ++i) if (in2_ty_macs[i] > 0.0) fprintf(stderr, "ty%d=%.2fG ", i, in2_ty_macs[i] / 1e9);
@@ -8107,7 +8108,9 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
             if (!chain_done && card_n > 0) {
                 /* Split only: the submission is still open, so wait here. In the plain case wubu_vk_iq_group() collected
                  * already and there is nothing owed -- but the experts still need their activation and down projection. */
-                if (in2_moe_card_open && !wubu_vk_iq_group_collect(g)) bad = 1;
+                { const double _k0 = in2_now();
+                  if (in2_moe_card_open && !wubu_vk_iq_group_collect(g)) bad = 1;
+                  in2_tk_coll += in2_now() - _k0; ++in2_coll_n; }
 #ifdef _OPENMP
                 #pragma omp parallel for num_threads(wubu_in2_threads()) schedule(dynamic) reduction(|:bad)
 #endif

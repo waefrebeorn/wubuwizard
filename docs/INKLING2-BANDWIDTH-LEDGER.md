@@ -18948,3 +18948,33 @@ driver, with the lane's dispatch so cheap it does not appear at all.
 
 Next instrument, precisely scoped: time `iq_group_begin` (:1284) plus `iq_group_collect` (:8102) as one pair, per visit. Those two are the
 only places the default path touches the device, and until they are timed the 82 % has no internal breakdown.
+### The cost is 1 536 calls at 2.94 ms, `collect` is free, and neither existing batching knob reduces the count
+
+    MOEW: card visits 4.509 s (82.0%) | calls 48 | collect 0.000 s over 1536 (0 us each) | visit-minus-collect 4.509 s
+    n=32 total 5.542 s
+
+`collect` is called **1 536 times** (once per token inside each of the 48 layer-visits) and costs **zero**: the wait is not in collect, it
+is paid inside the NEXT `iq_begin`. So the 82 % is 4.509 s / 1 536 = **2.94 ms per `in2_moe_gpu_group` call** against roughly 0.5 ms of
+device execution. The overhead is the call, not the kernel -- for the fourth time in this session, and this time with the count and the
+denominator both measured.
+
+Neither existing knob moves it:
+
+    default        5.542 s   calls 48, collects 1536
+    IN2_GU_NP=1    5.814 s   calls 48, collects 1536
+    IN2_MOE_BATCH=1 5.689 s  calls 48, collects 1536
+
+So the per-token call shape is structural on the default path, and collapsing 1 536 into 48 needs one union launch per layer over all 32
+positions. That path exists (`in2_moe_gpu_group_u` with `epos`/`n_pos`, verified 1071/1071 buckets), but the engine's own note at
+`wubu_inkling2_fwd.c:7276` says it is "slower and non-reproducible above 14 tokens" -- and that is the same shape of result as every
+batching attempt in this ledger.
+
+The reason is worth stating plainly, because it decides what to build next: a multi-position kernel only wins if it decodes the weight
+block ONCE and applies it to N activation rows. `iq1s_gemm_m.spv` does exactly that (its comment: "the decode is hoisted out of the
+position loop, so a 32-group is decoded once and applied to n_pos activation rows"), while the naive np variants re-read the block per
+position -- 32x the weight traffic, which is why batching measured slower instead of faster. And **slot 2 (ty 22, iq2s) has no np
+shader at all** (`iq_spv_np[2] == NULL`): the position-hoisted family is missing exactly the type that appears in the layers this engine
+spends most of its time in.
+
+Next: an np kernel for the IQ2_S/IQ2_XS family with the decode hoisted out of the position loop -- one owner, generated from the same
+source as the single-position shader, then gated by the same 1071-bucket parity check the union passed.
