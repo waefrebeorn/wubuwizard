@@ -19188,3 +19188,16 @@ Verified: n=8 `id=68014 logit=24.5231` unchanged.
 Ratchet: `wubu_inkling2_fwd.c` 89 -> 85, total 140 -> 136. Note what this does NOT claim: the enum work on NVFP4/Q2_0 moved the
 ratchet by zero, because 40 and 42 were never in the scored set. Naming them was still the correct fix -- the metric was blind
 to it, which is the honest way round: fix the tree, then let the gate catch up, never the reverse.
+### The group lane was opt-in for want of a measurement, and the measurement says 8 %
+
+`iq_begin_impl` refused to run unless `IN2_VK_EXPS` was set. So the engine's default path declined the lane and did the
+multi-expert projection on the CPU, with the card idle for every gate_up in the MoE. A single A/B suggested 5.542 -> 3.877 s
+(1.43x), which was cold-vs-warm; **three interleaved pairs on the same box, same logit, said 4.30 / 4.23 / 4.50 -> 3.94 / 3.95 /
+3.83 s**, so the honest number is ~8 % and it is now the default, with `IN2_NO_VK_EXPS` as the kill switch.
+
+This is the fourth instrumentation lesson of the same shape this session: one run is not a measurement. It is also the first
+time the lane has been on by default in this engine at all, so 8 % is a floor, not the ceiling -- the per-call breakdown it
+enables is what the next round of work needs.
+
+Timing after the change (warm cache, same logit): 3.96 s vs 4.30 s median. Cold first run is 5.25 s, which is the known
+5.8 s shader JIT and not a property of this change.

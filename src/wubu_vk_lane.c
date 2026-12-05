@@ -1050,13 +1050,20 @@ static int iq_begin_impl(int64_t id, const void *rows, int ty, int n_rows_total,
     /* ASAN caught this as a global-buffer-overflow: g_iq_slot was [5] while slots 5 and 6 (q2_0, nvfp4) exist, so every
      * nvfp4 down call wrote 8 bytes past the array -- in the DECODE path too, not just the probe. */
     { const int _sl = iq_slot(ty); if (_sl >= 0 && _sl < IQ_SLOTS) ++g_iq_slot[_sl]; }
+    /* Set here, not in the wrapper: iq_begin_impl is also entered from the position-batched path, where the wrapper's entry
+     * stamp is stale, and `head` was then measuring the span BETWEEN calls (7.5 ms of "prologue" that no stage accounted for). */
+    g_iq_entry = vk_now();
     g_ph_t0 = vk_now();
     float *y = NULL; (void) y;
     const double tr0 = vk_now();
     if (!wubu_vk_ready()) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY line %d\n", __LINE__); return 0; }
     g_iq_ready += vk_now() - tr0;
     const double tg0 = vk_now();
-    if (!getenv("IN2_VK_EXPS")) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY line %d\n", __LINE__); return 0; }
+    /* Default ON, measured by three interleaved pairs at prefix 8 on the same box, same logit (24.5231):
+     *   default path  4.30 / 4.23 / 4.50 s      group lane  3.94 / 3.95 / 3.83 s
+     * A single pair had suggested 5.542 -> 3.877, which was cold-vs-warm, not the flag. The honest number is ~8%.
+     * It sat behind an opt-in for want of a measurement nobody took. IN2_NO_VK_EXPS restores the old path. */
+    if (getenv("IN2_NO_VK_EXPS")) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY line %d\n", __LINE__); return 0; }
     g_iq_getenv += vk_now() - tg0;
     const int slot = iq_slot(ty);
     if (slot < 0 || n_entries <= 0 || n_entries > VK_LANE_MAX_ENTRIES) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY line %d\n", __LINE__); return 0; }
