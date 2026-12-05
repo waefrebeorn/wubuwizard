@@ -765,6 +765,9 @@ typedef struct {
 static const float *g_mv_eo = NULL;
 static int g_mv_on = 0;
 
+/* Declared here because the down call site inside expert_one needs the one-expert lane entry, defined below it. */
+static int in2_moe_gpu_group(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *idx, int got, const float *x, float *G,
+                             int d, int n_out, int ty);
 static void in2_moe_expert_one(const in2_moe_xargs *a, int k, int gu_done, int *bad) {
     gguf_ctx *ctx = a->ctx;
     const wubu_in2_layer_t *L = a->L;
@@ -893,11 +896,39 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                             L->down.info ? L->down.info->ggml_type : -1, DFF, d,
                             (long long) gguf_raw_size(L->down.info ? L->down.info->ggml_type : 0, DFF), q2b);
                 if (!q2b) {
+                    const int dty = L->down.info ? L->down.info->ggml_type : -1;
+                    int on_card = 0;
+                    /* One expert, one position: the interface the lane already exposes. nvfp4 (ty40) never reached the card
+                     * because this call site only ever had the CPU dot -- the census has said nvfp4_40=0 on every run. */
                     if (g_mv_on) {   /* the layer-major launch already produced this (t,k) slice */
                         memcpy(ok, g_mv_eo + ((size_t) t * (size_t) got + k) * (size_t) d, sizeof(float) * (size_t) d);
+                        on_card = 1;
+                    } else if (getenv("IN2_DN_LANE") && dty == 40 &&
+                               in2_moe_gpu_group(ctx, &L->down, &e, 1, ak, ok, DFF, d, dty) > 0) {
+                        on_card = 1;
+                        if (getenv("IN2_DN_PARITY")) {
+                            static int once;
+                            if (!once) {
+                                once = 1;
+                                float *ref = (float *) malloc(sizeof(float) * (size_t) d);
+                                if (ref && in2_matvec_quant(ctx, &L->down, (int64_t) e * d * DFF, ak, d, DFF, ref) == WUBU_INKLING2_OK) {
+                                    double mr = 0, sc = 0; long wi = -1;
+                                    for (int i = 0; i < d; ++i) {
+                                        const double dd = fabs((double) ref[i] - (double) ok[i]);
+                                        if (dd > mr) { mr = dd; wi = i; }
+                                        if (fabs((double) ref[i]) > sc) sc = fabs((double) ref[i]);
+                                    }
+                                    fprintf(stderr, "DNPAR il=%d e=%d maxabs=%.3e maxrel=%.3e at=%ld card=%.9g cpu=%.9g\n",
+                                            il, e, mr, sc > 0 ? mr / sc : 0.0, wi, wi >= 0 ? ok[wi] : 0.0,
+                                            wi >= 0 ? ref[wi] : 0.0);
+                                }
+                                free(ref);
+                            }
+                        }
                     } else if (in2_matvec_quant(ctx, &L->down, (int64_t) e * d * DFF, ak, d, DFF, ok) != WUBU_INKLING2_OK) {
                         *bad = 1; return;
                     }
+                    (void) on_card;
                 }
                 { const double _d3 = in2_now() - _kt;
                   #pragma omp atomic

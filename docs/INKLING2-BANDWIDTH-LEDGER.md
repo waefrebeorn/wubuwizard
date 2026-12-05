@@ -16385,3 +16385,23 @@ Batch path after the fixes, ASAN clean (0 errors, no crash):
     REF   (4 tok)  logit 23.5662    7.8 s
 Still wrong by 0.12 in the logit, and still slow. But the failure is now a *math* failure rather than a memory stomp, which is
 the first time that has been true.
+### The down is WIRED to the lane for the first time -- and the flag segfaults, which is progress over never running
+
+`nvfp4_40=0` on every census this session meant the down projection had never been offered to the card: `in2_moe_expert_one`
+only ever had the CPU dot. It now has the one-expert lane entry (`in2_moe_gpu_group`, n_entries=1, n_pos=1, the same call the
+q2_0 path already uses), gated behind `IN2_DN_LANE`, with a one-shot `IN2_DN_PARITY` comparison against the CPU dot on the same
+activation.
+
+Measured:
+
+    default (flag off)   logit 24.1198   4.45 s   (8 tokens)   -- unchanged
+    IN2_DN_LANE=1        SIGSEGV
+
+So the wiring is in and the engine is untouched, but the flagged path crashes before it can print a parity number. That the
+crash exists at all is the useful part: it is the first time the down has reached lane code with `n_in = DFF = 1152`, which is
+exactly the partial-superblock case (`1152 = 4.5 x 256`) ASAN flagged in `quant_act_at` -- the clamp there is in place, so the
+fault is in the ty40 lane path itself (pipeline lookup, payload sizing, or the descriptor write), not in the activation
+quantiser.
+
+Next, and only one thing: ASAN on `IN2_DN_LANE=1`. Two runs named the last two memory bugs; this one is already narrowed to a
+four-line region.
