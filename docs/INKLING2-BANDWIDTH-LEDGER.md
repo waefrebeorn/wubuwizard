@@ -18881,3 +18881,29 @@ nothing is dead code, and the real finding is that the whole chain path needs a 
 State: the chain stays opt-in and broken, which is the correct default. Before it can be re-enabled it needs a parity gate of its own --
 per-layer output compared against the CPU path, in the same style as the union's 1071-bucket check -- because right now it has no
 numeric oracle and reports success regardless.
+### The chain now has a numeric oracle, and it says: gate_up ty 17/22 is the break, the down is sound
+
+Added `IN2_DUMP_MOE=<dir>` at the single MoE call site (`wubu_inkling2_fwd.c:6048`): it writes the layer's MoE output (d floats, first
+token) as `L%02d.bin`. Run twice -- chain on and off -- and diff. That is the parity gate this path has never had; until now it returned
+`rc=0` and nothing checked what came out.
+
+    L00..L04   maxrel 2.6e-07 .. 4.2e-07    chain EXACT
+    L06..L22   NaN                          chain emits NaN
+    L05/11/17/23 not dumped (full-attention layers use another path)
+
+Identical at n=1 (one position) and n=8 (eight), so this is NOT the multi-position kernels and NOT a batching artefact. Layers 0-4 run
+gate_up ty 16/19 and come out exact; every layer from 6 on runs gate_up ty 17/22, i.e. slots 1 and 2 (`iq2xs_group`, `iq2s_group`) --
+the same pair that silently returned zeros in the union before the position byte was masked. The chain's down is fine: it produces the
+same numbers as the CPU wherever it runs.
+
+**A real bug found on the way:** the chain stages the down with a hard-coded type --
+
+    ed = cache_upload_iq(dn_id, dn_rows, 42, dn_rows_total, n_act);
+    if (!ed || ed->ty != 42 || ed->n_in != n_act || ed->n_rows != dn_rows_total) return -10;
+
+-- while layers 5, 8, 9, 11 and 17 carry a ty 40 (nvfp4) down. A ty-40 tensor staged under ty 42's block size (18 B per 64 against
+36 B per 64) uploads half the bytes, and this check firing is exactly what the `-10 (dnentry)` counter has been counting. Same shape as
+`iq_slot(ty)` binding the right binding to the wrong offset: the type was assumed instead of read.
+
+Next: fix the chain's staging type to come from the tensor (`L->down.info->ggml_type`), then re-run the parity dumps to see whether the
+ty 40 layers come clean while ty 42 still NaNs -- that separates the two faults instead of fixing them at once.

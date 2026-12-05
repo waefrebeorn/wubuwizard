@@ -6046,6 +6046,15 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
         { extern double in2_moe_prep_sec; in2_moe_prep_sec += in2_now() - _p0; }
         { const double _p1 = in2_now();
           rc = in2_moe(ctx, m, cfg, il, moein, n_tok, moeout);
+          /* Per-layer MoE output dump, the numeric oracle the chain path has never had: run twice (chain on/off) and diff L00..L23.
+           * Without it a path can return success and emit zeros, which is exactly what IN2_MOE_CHAIN does today. */
+          { const char *dp = getenv("IN2_DUMP_MOE");
+            if (dp && *dp && moeout) {
+                char _p[600];
+                snprintf(_p, sizeof _p, "%s/L%02d.bin", dp, il);
+                FILE *_f = fopen(_p, "wb");
+                if (_f) { if (fwrite(moeout, sizeof(float), (size_t) d, _f) != (size_t) d) {} fclose(_f); }
+            } }
           extern double in2_moe_call_sec; extern long in2_moe_calls_ext;
           in2_moe_call_sec += in2_now() - _p1; ++in2_moe_calls_ext; }
         /* The MoE is the one block in layer 0's post-attention half that no instrument has covered: MVNAN watches the
