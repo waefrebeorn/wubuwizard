@@ -15391,3 +15391,32 @@ and this card, 64x128/8 subgroups is the measured optimum of the four shapes tri
 
 Without this the int8 GEMM was 4x slower than the CPU's own packed GEMM (802 GFLOPS in WuBuTiling's tables); at 598.7 G MAC/s
 (1197 GFLOPS) it is now ahead of the CPU by 1.5x, and there is still no shared-memory staging in it.
+### Prefill, measured: 31.1 s for 330 tokens (10.6 tok/s), and the batch buys nothing
+
+Same prompt, same flags (`IN2_GPU_NT=1 IN2_VK=1`), verified identical output (id=68014, logit=22.8112) across every variant:
+
+    baseline                        31.131 s    <- 10.6 tok/s prefill
+    IN2_PANEL=1                     31.353 s    neutral
+    IN2_PANEL=1 IN2_MOE_CH=64       31.476 s    neutral
+    IN2_PANEL=1 IN2_MOE_CH=256      31.126 s    neutral
+    llama.cpp, same model, this box  0.002 s/token (pp512 495.89)     -> 47x gap
+
+IN2_TIME decomposes the 31.1 s: **MoE = 19.50 s across 48 layers (63 %)**. Per layer per token that is 1.23 ms --
+and decode measures 1.25 ms for the same quantity. **Batching 330 tokens through one forward produces exactly the
+per-token cost: the batch is not being exploited anywhere in the MoE.**
+
+Why not, from the code:
+* `in2_rows_q8_nt` (fwd.c:2221) is the multi-token row kernel. Its panel path is gated by `getenv("IN2_PANEL")` **and
+  `ty == 16`**, and it refuses `nt > 16` outright (`if (nt > 16) return 0;`). Our experts are types 17 and 22, so the panel
+  never engages for them, and a 330-token batch is 21 chunks of at most 16 anyway.
+* Expert-major bucketing IS on by default (`CH_max = 512`, so all 330 tokens are one chunk) and each slab is read once per
+  chunk -- the read side is already right. The compute inside it is not: 8 experts x ~42.5 M MAC per token per layer in
+  1.23 ms is **34.5 G MAC/s**, against ~401 G MAC/s for a packed CPU GEMM. It is a matrix-*vector* per token inside a bucket
+  that contains 330 tokens.
+* The grouped lane that would fix exactly that (all `n_tok*TOPK` pairs through one union dispatch) is **capped at 8
+  positions** (`VK_MULTI_MAX`, fwd.c:6374 comment) because that is what its buffers hold. Raising it is the
+  previously-reverted path (`VK_MULTI_MAX` revert a93281e0, after overruns).
+
+So the prefill fix is not a new kernel -- it is the M>1 decomposition applied *inside* the expert bucket: one slab, 330
+tokens, one GEMM. WuBuTiling's own finding points the same way from the other side ("at M=1 the tiled kernel is the wrong
+decomposition", 3x on the table); our MoE is doing M=1 work 330 times inside a structure that already has the bucket.
