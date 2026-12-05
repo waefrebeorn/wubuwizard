@@ -20151,3 +20151,37 @@ Next probe, and it needs no new machinery: print the first four values of the ga
 path -- `in2_moe_expert_one` at `:945` already has the buffer -- and compare it against the 12422.199219 the two card entries gave.
 If the region path's row differs, the difference is in its input staging; if it is identical, the delta is downstream (activation or
 accumulate) and the 1.90x path's error is in its own post-processing, not in the lane at all.
+### The gate_up source changes NOTHING: the L00 delta is bit-identical with the CPU and with the card
+
+The region path's default gate_up is `in2_matvec_quant` -- the CPU -- at `:941`, with the card available at `:937` behind
+`IN2_MOE_GPU`. Forcing the region path onto the card keeps its logit at 24.5231, and `IN2_DUMP_MOE` then gives:
+
+    region path, CARD gate_up    logit 24.5231
+    expert-major path            logit 24.3082
+    L00   maxabs=7.173e-02  maxrel=1.786e-02      <- the same to the digit as with the CPU gate_up
+    worst maxrel over 20 MoE layers = 3.759e-01, no layer bit-identical
+
+So the 1.8 % at L00 is IDENTICAL whether the gate_up ran on the CPU or on the card. That is a strong statement on both sides: the
+card's gate_up and the CPU's agree closely enough to leave a dump unchanged, and the delta between the two MoE STRUCTURES does not
+involve the gate_up at all.
+
+Four candidates eliminated by measurement, none by argument:
+
+1. position packing -- n_pos=1 and n_pos=8 gave the same row, bit for bit;
+2. entry-point arithmetic -- union and plain lane entries gave the same row, bit for bit;
+3. activation quantisation -- 3.33 % observed against a 0.394 % q8_0 bound, 8.5x too large to be rounding;
+4. the gate_up source -- changing it (CPU -> card) leaves the L00 delta identical to the digit.
+
+Two remain, and they are the only two steps between the gate_up and the layer's MoE output:
+
+- the DOWN projection, called in the region path as `in2_matvec_quant(ctx, &L->down, e*d*DFF, ak, d, DFF, ok)` and in the
+  expert-major path through its own loop -- same weights, possibly a different activation argument or a different but
+  equally-scaled one;
+- the weighted ACCUMULATE over experts (`out += w * ok` with the router weight and `gs`).
+
+The probe that separates them: dump the per-expert down output (`ok`, d floats) for layer 0 in both paths. If the per-expert
+down results match and only the sum differs, it is the accumulate; if the down results differ, it is that call -- and since the
+down's own parity is documented at 5e-7 for the card entry, a difference there would point at the ACTIVATION handed to it, i.e.
+at `in2_expert_act` versus the expert-major path's equivalent.
+
+That is the next instrument, and it is two fprintf lines in an existing probe rather than a build.
