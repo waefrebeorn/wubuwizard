@@ -17986,3 +17986,35 @@ What is missing is the launch geometry: `J` columns per weight read, one launch 
 **Next change, and it is host-side:** in the running lane, iterate EXPERTS and put the tokens inside (as lane 1 already does with
 `nb`), so the down projection becomes one `wubu_vk_q20_group_m`/`in2_moe_gpu_group` call per expert with `n_pos = cnt[e]` -- exactly
 Strata's `ids`/`bounds` model -- instead of one per pair. That is the change that can move the 92.8%.
+### The batched multi-position down finally runs on the card -- and it is slower AND wrong at this batch size
+
+Two real defects stopped `in2_moe_batch`'s down from ever executing, both found by instrumenting the gate rather than reasoning
+about the kernel:
+
+1. `rb_dn_grp = (DFF/64)*18u` (`fwd.c:6655`) hardcoded 18 B per 64-weight block. NVFP4 stores **36 B** per block (`d[4]` UE4M3 +
+   `qs[32]`), so the map was sized at half the tensor and `wubu_inkling2_map_ptr_n` returned NULL -- silently, in a path that had an
+   env gate in front of it, which is why `DNWHY` had printed nothing for an entire arc. Now derived from the type (40 -> 36, 19 -> 66,
+   else 18).
+2. `wubu_vk_q20_group_m` dispatched `pipe_for(5)` -- the q2_0 pipeline -- for every type. Slot 6 is NVFP4. Now `pipe_for(iq_slot(ty))`.
+
+With both fixed the gate opens and the call executes: `DNWHY gate dn_grp=1 db=0x7f81236f12c0 NE=128 d=2304 DFF=1152`,
+`DNWHY rc=0 ty=42 ... e=21 nb=2`. The expert-time shares move for the first time: `dn` 93% -> **28.2%**, and `gu` takes the slack at
+69.7% (the batched path leaves gate_up on the CPU).
+
+**And it is not a win, on either axis.** Same prompt, same prefix 128:
+
+| path | logit | wall |
+|---|---|---|
+| default (per-token) | **23.0697** | **12.576 s** |
+| `IN2_MOE_BATCH=1 IN2_DN_GROUP=1` | **19.0819** | 14.464 s |
+
+The logit differs, so the batched path is **not numerically equivalent**, and it is 15% slower. It stays off (it already was).
+
+**Why batching does not rescue us here, which the code already said and I had to re-measure to believe:** this model routes top-8 over
+**128** experts, so a 128-token prefill averages ~8 tokens per expert and the observed buckets are `nb=2`. The `n_pos=nb` lane call then
+pays ~1 ms of launch overhead per expert to reuse a slab 2 times. Strata's MMQ tiles `J = 8..128` columns, but it gets there with
+512+-token batches AND a vectorised MMA GEMM; neither condition holds in a 128-token prefill on 128 experts.
+
+**Therefore the 5.2% down-kernel parity is the gate, not the batching.** A path that changes the logit cannot be enabled at any speed, so
+correctness of the nvfp4 down kernel has to close before launch geometry is worth touching. Committing the two fixes (both are correct
+on their own terms, both opt-in) and this verdict.

@@ -1560,7 +1560,9 @@ int wubu_vk_q20_group_m(int64_t id, const void *rows, int n_rows_total, int n_in
     if (!e) e = cache_upload_iq(id, rows, ty, n_rows_total, n_in);
     if (!e || e->ty != ty || e->n_in != n_in || e->n_rows != n_rows_total) return -8;
     L.q_fill += vk_now() - t0;
-    VkPipeline pipe = pipe_for(5);
+    /* Was pipe_for(5) -- the q2_0 slot -- for every type. NVFP4 (40) is slot 6; dispatching an nvfp4 slab through
+     * the q2_0 shader is a decode mismatch that returns rc 0 with wrong numbers. Derive the slot from the type. */
+    VkPipeline pipe = pipe_for(iq_slot(ty));
     if (pipe == VK_NULL_HANDLE) return -9;
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     vkBeginCommandBuffer(L.cb, &bi);

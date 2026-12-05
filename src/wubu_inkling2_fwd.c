@@ -5988,6 +5988,9 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
         FILE *nf = fopen(pn, "ab");
         if (nf) { fwrite(moein, sizeof(float), (size_t)n_tok * d, nf); fclose(nf); }
     }
+    if (getenv("IN2_WHY_MOE")) { static int _o; if (!_o) { _o = 1;
+        fprintf(stderr, "MOEPATH fn=%p moein=%p moeout=%p rc=%d n_tok=%d\n",
+                (const void *) fn, (void *) moein, (void *) moeout, rc, n_tok); } }
     if (fn && moein && moeout && rc == WUBU_INKLING2_OK) {
         const double _p0 = in2_now();
         for (int t = 0; t < n_tok; ++t) {
@@ -6652,7 +6655,11 @@ static int in2_moe_batch(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wu
                            ? (L->gate_up.info->dims[1] * L->gate_up.info->dims[2]) : L->gate_up.info->dims[1]);
             gurid_g = (int64_t) 0x9A0000000000LL | (int64_t) (L->gate_up.info->data_offset >> 6);
         }
-        const size_t rb_dn_grp = (size_t) (DFF / 64) * 18u;
+        /* Bytes per 64-weight block BY TYPE. NVFP4 (40) is 36 B (d[4] UE4M3 + qs[32]); Q2_0 (42) is 18 B. This
+         * literal 18 sized the map at 5.97 MB against an 11.95 MB tensor, so wubu_inkling2_map_ptr_n returned NULL
+         * and the multi-position down never ran -- which is why down sat on the CPU at 93% of expert time. */
+        const int _dnty = L->down.info ? L->down.info->ggml_type : -1;
+        const size_t rb_dn_grp = (size_t) (DFF / 64) * (size_t) (_dnty == 40 ? 36 : (_dnty == 19 ? 66 : 18));
         const unsigned char *db_dn_grp = NULL;
         const int dn_grp = (getenv("IN2_DN_GROUP") != NULL);
         if (dn_grp) db_dn_grp = wubu_inkling2_map_ptr_n(ctx, &L->down, (size_t) NE * (size_t) d * rb_dn_grp);
