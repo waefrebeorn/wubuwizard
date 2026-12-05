@@ -18694,3 +18694,25 @@ backtrace from one extra visit rather than a guess.
 Also found: the `IN2_ROWS_GATE` (:7341) and `IN2_Q20M_GATE` (:7369) gates never fire even at `il == 0` with three prompt tokens, while
 `IN2_CARDN` at :8056 fires 48 times -- all three inside `in2_moe` (:7104). Two instruments in the same function cannot disagree like
 that without a brace-scoped condition between them, so that read is the first thing next.
+### THE MISSING WIN, MEASURED: the Vulkan Q2_0 down does 232 GFLOPS against the CPU's 11.8. The engine never calls it.
+
+The `IN2_Q20M_GATE` numbers were unreachable for a reason worth recording: the gate lives inside the hoisted block at
+`src/wubu_inkling2_fwd.c:7285`, which is itself inside `if (getenv("IN2_UNION"))` at `:7276`. So every run I did testing
+`IN2_Q20M_GATE` silently did nothing. With `IN2_UNION=1` it fires, and it answers the question this stretch of work has been
+circling:
+
+    n_pos=1, n_exps=8, n_in=1152, n_out=2304   cold 0.211 s (includes the 95 MB upload)
+      WARM  lane 0.0001 s = 100 us/call   gmac 0.021   lane_G = 232.14 GFLOPS   cpu_G = 11.80   ratio 19.68x
+    n_pos=8
+      WARM  lane 0.0005 s = 500 us/call   gmac 0.170   lane_G = 343.62 GFLOPS   cpu_G = 57.74   ratio  5.95x
+
+`max_abs` 1.56e-02 against `scale` 5.15e+04 is 3e-07 relative -- the same dot to within f32 reassociation. So the card kernel is
+fast AND right, and the earlier "the card only ties the CPU" conclusion was measuring the wrong thing: `IN2_DOWN_NTOK` routes to
+`wubu_cuda_resident_*` (CUDA, which is not a backend here), not to `wubu_vk_q20_group_m`.
+
+At 100 us per 8-expert call, a 32-token pass of 24 layers needs 768 calls = 0.077 s of card down against the CPU's 5.21 s. Even
+serialised behind the lane's global lock at 150 us of fence each, that is 0.12 s. The down is not slow; **nothing was calling the
+fast path for ty 42**, which is 19 of the 24 layers.
+
+That is the next wiring step, and it is a CALLER: the default path's down at `:1012` goes straight to `in2_matvec_quant`, while
+`wubu_vk_q20_group_m` -- the entry that just measured 232 GFLOPS -- is only reachable from the union-gated code.
