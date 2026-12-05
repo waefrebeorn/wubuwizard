@@ -7110,9 +7110,16 @@ done:
 /* MoE over n_tok tokens: route, then accumulate the selected experts. */
 static long *g_moe_hist = NULL;
 static void moe_hist_set(long *h) { g_moe_hist = h; }
+static void moe_hist_dump(void);
+/* The lane's __attribute__((destructor)) hooks print reliably (VKDONE, VKCOUNT); this file's histogram was registered with
+ * atexit() and printed NOTHING at any prefix length -- 0 MOEHIST lines at n=4 and at n=512, while a print at the top of the
+ * same function fired 48 times. Registering both ways costs one duplicate guard and removes the question. */
+__attribute__((destructor)) static void moe_hist_at_exit(void) { moe_hist_dump(); }
 static void moe_hist_dump(void)
 {
-    if (!g_moe_hist) return;
+    static int dumped;
+    if (!g_moe_hist || dumped) return;
+    dumped = 1;
     for (int L = 0; L < 64; ++L) {
         long tot = 0;
         for (int e = 0; e < 512; ++e) tot += g_moe_hist[(size_t)L * 512 + e];

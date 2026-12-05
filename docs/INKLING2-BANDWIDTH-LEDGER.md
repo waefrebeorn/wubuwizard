@@ -19559,3 +19559,39 @@ reports touched=12 of 256 at n=512, for layer 0, on this prompt. The per-layer c
 That matters for the plan: if every layer looks like layer 0, a prefill layer is ~12 GEMM dispatches and ~12 dequants; if some
 layers are diffuse it is up to 8*n_tok pairs capped at 256 experts. The difference is 12 vs 256 slabs per layer, i.e. an order of
 magnitude, so this is the first thing to fix before wiring -- not an optimisation, a prerequisite.
+### RETRACTION: expert-major grouping does not pay on this router, and my group-bench number was measured on a degenerate prompt
+
+Two entries above lean on `GROUP BENCH touched=12 of 256` and conclude that a prefill layer is ~12 expert slabs with 341 positions
+each, and that expert-major batching on the lane is the path to pp512. Both are WRONG, and the evidence was already in this file.
+
+`in2_moe:7316-7326`, written by earlier work with end-to-end numbers attached:
+
+    "at B=4, 8, 16 and 32 the bucketed MoE is 47-50 ms/token against 28-30 for the per-token path (0.60-0.66x), because the
+     router spreads 8 picks over 256 experts near-uniformly, so a batch of 32 tokens still lands ~1 token per expert and no
+     slab is shared"
+    "Re-measured today at 256 tokens: 0.976 ms/token/layer bucketed against 0.745 with IN2_MOE_1T"
+
+8 picks x 32 tokens = 256 picks over 256 experts IS one token per expert. There is nothing to reuse, so bucketing adds the
+gather and the sort and buys nothing -- measured four times, at four batch sizes, plus once at prefill length.
+
+Why my bench disagreed: the prefix used all session is `9707` repeated 128-512 times. Identical tokens give near-identical
+routing, so 4096 picks landed on 12 experts and the bench reported a 341x reduction in slab reads. On a real prompt the same
+bench would report ~256 touched and a speedup of ~1.0. A routing-concentration measurement on a degenerate prompt is not a
+measurement of routing concentration -- and every timing in this ledger inherits that caveat, because every timing used the same
+degenerate prefix.
+
+Consequences, stated plainly so the next session does not rebuild this:
+- The f16-GEMM-into-MoE plan is RETRACTED. `wubu_vk_gemm_f16` needs nn >= 256 and computes ALL positions for a slab; a MoE expert
+  holds ~1-16 of them, so wiring it there would compute 16-256x the needed MACs. It would lose, and the loss would be blamed on
+  the kernel.
+- Where the same GEMM does pay is the DENSE tensors, where every position reads the same weights and there is no sparsity to
+  waste: at n=64 the phase line already shows q=0.440, kv=0.214, attn=0.437, gate_wo=0.452 -- ~1.5 s of 7.0 s -- and those grow
+  with prefix length. That is the honest target for `wubu_vk_gemm_f16`, and it is the shape the probe actually tested (one slab,
+  all nn positions, real reuse).
+- The 39x prefill gap is therefore a whole-graph difference, not a missing kernel: llama.cpp runs one batched graph on the card
+  including batched attention and a grouped-MoE MUL_MAT_ID over (token,expert) pairs; this engine runs the MoE per token on a
+  single-fence lane and attention on the CPU. Closing it means porting attention and the dense matvecs into one submission
+  stream, not tuning what is dispatched today.
+
+Method note for every future measurement: vary the prompt. A repeated-token prefix measures the cache and the router in a state
+the product never runs in.
