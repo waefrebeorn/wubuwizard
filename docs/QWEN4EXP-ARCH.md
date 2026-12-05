@@ -1469,3 +1469,33 @@ min_p's marginal behaviour on a flat distribution. A flat-logit vector is the ne
 
 Also learned the hard way: `wubu_sampler_chain_add` returns **0 on success**, not a boolean. Using it as `a && b && c` made the
 gate fail while the module was innocent.
+
+### MTP acceptance, finished sweep: 3/7 = 42.9 % over seven positions (variant D, corrected output.weight)
+
+`tools/acc.sh 8 /tmp/accW` completed after the projection fix, per position (trunk greedy continuation vs draft argmax):
+
+    k=1  trunk    381   draft    381   ACCEPT
+    k=2  trunk   2858   draft    895   reject
+    k=3  trunk    310   draft    310   ACCEPT
+    k=4  trunk    279   draft    279   ACCEPT
+    k=5  trunk     64   draft     82   reject
+    k=6  trunk     13   draft     25   reject
+    k=7  trunk    353   draft     19   reject
+    k=8  trunk produced no argmax
+
+    acceptance: 3/7 = 42.9 %
+
+Read against the 75-85 % band this is low, but the sample cannot carry that conclusion: the 95 % Wilson interval is **15.8 % to
+75.0 %**, and P(3/7 | p = 0.75) = **7.1 %** -- unlikely, not excluded. What the numbers do show is shape: acceptance holds for the
+first four positions (3 of 4) and then fails four in a row, which is the decay a correct-but-imperfect draft produces and not the
+flat-zero signature of a wrong matrix (that was rank 86,721 of 248,320 before the fix).
+
+**k=8 still produced no argmax.** That is the harness, not the model: the trunk run grows with prefix length and the inner
+`timeout 900` is being reached at the eighth position, so the sweep's last row is a timeout dressed as a rejection. Either raise
+the cap or mark the row `timeout` explicitly -- a silent non-answer must not be counted as a reject.
+
+### Prefill baseline re-confirmed
+
+A background run of the same 330-token prefill returned 31.669 s wall (fwd 31.669 s), against 31.131 / 30.951 / 28.340 s in
+separate runs this session. That is a **2-10 % spread across runs of an identical command**, which is the number any future
+prefill claim has to clear before it is called an improvement.
