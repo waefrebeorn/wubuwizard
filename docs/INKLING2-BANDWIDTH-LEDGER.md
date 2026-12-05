@@ -18784,3 +18784,24 @@ inside the down. So the down is ~0.64 s of wall (12 %) and the 5.1 s is thread-t
 number is what makes this readable; without it, 5.115 s looks like the whole runtime again.
 
 Still open: `calls 48` for one token in a 32-token run is the layers-6-17-three-times anomaly, unchanged by any of this.
+### THE COLD-LAUNCH TAX: 5.8 s of the first run is shader compilation the driver caches for you, and every benchmark in this file has been
+### quoting whichever state it happened to run in
+
+    rm -rf ~/.cache/nvidia/GLCache  ->  9.732 s   (n=8, logit 24.5231)
+    second run, cache warm          ->  3.932 s   (same logit)
+
+That is 2.5x the entire warm runtime, spent once. The mechanism is not the engine: `vkCreateComputePipelines` is called seven times with
+`VK_NULL_HANDLE` in `src/wubu_vk_lane.c`, so the driver JITs every shader from SPIR-V on first use, and NVIDIA then keeps the result in
+`~/.cache/nvidia/GLCache` for subsequent launches. VKPH made this visible without explaining it: `ready` totals **exactly 1 459 696 us
+whether it is divided over 8 calls or 16**, which is the signature of a one-time cost being amortised over a small denominator -- a
+per-visit number that changes with the number of calls is measuring initialisation, not work.
+
+I tried the standard fix (a `VkPipelineCache` loaded from `~/.cache/wubu_vk_pipe.bin` and written back at exit, passed to all seven
+creation sites) and **it delivered nothing**: the file was never written, and an `IN2_VK_PCACHE_DBG` line at the creation point never
+printed, so `vkCreatePipelineCache` was never reached at all. The 1.30 s I first attributed to it was the driver's cache warming between
+my own runs -- i.e. I nearly recorded a win that was the machine, not the change. Reverted rather than left in as dead code.
+
+**Rule from here on:** every timing in this ledger names its driver-cache state. A number taken on a cold GLCache is 2.5x a warm one on
+identical work, and the difference is shader compilation, not the engine. The persisted-VkPipelineCache idea is still unclaimed -- it
+would make even the first launch fast -- but whoever takes it must first prove the cache object is actually created (the debug line
+above is the test), not that the wall time moved.

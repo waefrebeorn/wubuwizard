@@ -201,6 +201,7 @@ static struct {
     char devname[256];
 } L;
 
+
 static int vk_fail(const char *what, VkResult r) {
     fprintf(stderr, "wubu_vk_lane: %s failed (%d)\n", what, (int) r);
     return 0;
