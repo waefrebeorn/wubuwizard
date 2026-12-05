@@ -16149,3 +16149,25 @@ Everything sized from those is allocated per call (the expo loop runs `for k < n
 The edit is then: swiglu all `n_tok x got` activations into one contiguous block inside in2_moe, one union dispatch with
 entries = n_tok*got and epos = the flat entry index, then scatter with the routing weights -- 6.7 GB of upload per prefill
 instead of 427 GB.
+### My 2.47x excluded the upload -- corrected projection
+
+`tools/nvfp4_group_bench.c` uploads the weights ONCE, before `for(rep=0;rep<5;rep++)`, and times only
+`vkQueueSubmit` + `vkWaitForFences` (lines 157-168). So "2.47x" is compute plus dispatch and says nothing about traffic. A
+benchmark that times the kernel and not the transfer is not an end-to-end number, and I quoted it as one.
+
+Corrected with the real volume counted from the census (`17.6 M calls x avg 1152 elements = 20.3 G element-dots` per 64-token
+prefill) and the real-shape measurement (512 entries x 1152 rows x 2304 in = 1.36 G element-ops in 159.5 ms, i.e. ~8.5 G
+element-ops/s on the card at that shape):
+
+    cards needed   20.3 G / 1.36 G            = 15 layer-equivalents
+    GPU compute    15 x 159.5 ms              = 2.4 s
+    GPU upload     6.7 GB at PCIe rates       = 0.35 s    (layer-major only)
+    GPU total                                 = ~2.75 s
+    CPU today      20.3 G at 3.5-4.6 G/s      = 4.4-5.8 s
+
+So the layer-major down saves **~1.7-3 s and takes prefill from ~8.3 s to ~5.3-6.6 s, i.e. ~1.3-1.5x** -- not the 1.7x I
+stated, which came from pricing the card at the better-shaped 2304x2304x64 case (30 G element-ops/s) instead of the shape the
+engine actually runs (8.5 G/s). Per-format kernel choice matters: the same kernel is 3.5x faster when the row block is 2304
+wide than at 1152.
+
+Still worth doing, and still the largest single lever found in this arc, but the honest band is ~1.4x on prefill.
