@@ -19358,3 +19358,32 @@ The repack is still on the CPU. It should not be: this is a pure byte-layout tra
 remaining host cost, and a compute shader that reads raw tensor bytes and writes the packed layout would delete it outright --
 "everything gets kernels" applies here more than anywhere else in the engine, because the work is already, by construction,
 exactly a kernel.
+### The GPU was idling its memory clock mid-run. Every bandwidth comparison in this ledger before this entry was measured against a card at 1/11 speed -- and the engine still never used it
+
+Sampled from another shell while a run was in flight:
+
+    P4, 2445 MHz SM, 9001 MHz MEM, 12 % util
+    P4, 2430 MHz SM, 9001 MHz MEM,  9 % util
+    P5, 1462 MHz SM,  810 MHz MEM, 15 % util      <- memory clock collapses between submissions
+    P5, 1777 MHz SM,  810 MHz MEM,  8 % util
+
+810 of 12001 MHz is a factor of 11. `nvidia-smi -lgc 2400` holds SM at 2392 and memory at 9001 for the whole run (five samples,
+zero drops). Interleaved pairs, correct argv, logits equal on both arms:
+
+    n=8   free 2.97 / 2.98 / 3.04   locked 2.95 / 2.95 / 3.05   median 2.98 -> 2.95   (1 %)
+    n=64  free 7.89 / 7.35 / 7.23   locked 7.44 / 7.07 / 6.98   median 7.35 -> 7.07   (3.8 %)
+
+So the lock is real and worth 3.8 % at n=64, but it is not the missing 2.3x, and the reason is in the same samples: utilization
+never left the low twenties. The lane's dispatch fell 399 -> 328 us with clocks held, and the wall barely moved, which is the
+signature of a host-bound engine: the GPU is idle between submissions while the host packs buffers, repacks tensors and waits.
+
+Consequences for everything above:
+- The 28 GB/s against the shader's own 64.58 GB/s was measured against an 810 MHz memory clock. At 9001 MHz the same kernel would
+  be reading ~4-7x more, i.e. it was never bandwidth-starved -- which is exactly why five configuration sweeps and a full
+  block-reuse rewrite all came back flat or worse. Those negatives stand as measurements of the kernel's configuration space; they
+  were not measurements of bandwidth.
+- The lever is the host. 530 submissions for 8 tokens at 779 us of round trip is 0.41 s of 2.95 s, and at n=64 it is ~2.4 s of 7.07 s.
+  Next: fewer submissions, not faster shaders.
+
+Benchmark hygiene, from here on: lock clocks with `nvidia-smi -lgc 2400` (and note it in the result) or the memory clock is a
+random variable between 810 and 9001 MHz. This is the same class of error as measuring a laptop on battery.
