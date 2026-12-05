@@ -17682,3 +17682,30 @@ post-reduction accumulator for (expert 2, row 1119) into a debug buffer and prin
 Note on method, for the next context: six rounds of reading code produced six wrong conclusions and one real fix (the 8x astride). Every
 correct conclusion in this arc came from a measurement. The value dump is the measurement this problem has been waiting for since the
 kernel was written.
+### CANARY PROVES THE KERNEL RUNS; THE NSCMP PROBE IS POLLUTED BY SHARED BUFFERS -- every NSCMP number is void
+
+The canary was finally run with the module-size check that proves it rebuilt, and it produced two results that overturn the last several
+rounds:
+
+    y[...] = 7.0 everywhere   ->   NSCMP: ns=7.00000 at=5650, np=68681.80469
+                                   gen[0] id=68014 logit=23.7469   (FINITE)
+
+1. **The kernel executes and its output is consumed.** Writing a constant changed the model's answer from NaN to a finite token. My
+   "the dispatch does not run" conclusion was wrong, and so was every inference built on the invariance of the astride / NS_N / g8-swap
+   edits -- those substitutions were *supposed* to produce identical position-0 output (they only touch positions >= 1, or swap one correct
+   decoder for another). Only the canary was ever real evidence.
+
+2. **The probe is invalid.** `np` returned 68681.80 at the same index where a correct reference should return ~252. Both kernels write
+   into the SAME device `y` buffer, and `wubu_vk_iq_group_collect` is called twice without isolation, so each collect can copy the
+   other's leftovers. Every NSCMP figure reported since the probe was written -- including the `rel 1.001` / `-466703` pairs that drove
+   the last six rounds of elimination -- is a comparison between two kernels sharing a buffer, not a reference value. **Void as
+   evidence.** The eliminations that used *independent* instruments still stand (external spec for the decode, `SPLIT=1` and `NS_N=1`
+   for structure, the contract prints for the host); the ones resting on NSCMP do not.
+
+**What is solid now:** with `_ns` enabled and nothing else, `gen[0] id=0 logit=-nan` at n=8, reproducibly. The kernel runs, its output is
+used, and it produces NaN. That is a real defect with a real instrument behind it, and it is the first honest statement of the problem
+since the kernel was wired.
+
+**Next instrument, chosen because it can only fail one way:** bisect the NaN by writing intermediate quantities instead of the final sum.
+With `t = db` (the per-block scale alone) the output is NaN iff `db`/`wd[wb]` is bad; with `t = sum of as_[gidx]` it is NaN iff the
+activation scales are bad. Two runs name the bad input. No shared-buffer comparison, no second kernel, no dump files.
