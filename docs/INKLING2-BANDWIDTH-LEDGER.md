@@ -20086,3 +20086,34 @@ What that means for the decision this file has been circling:
 
 Next: f16 activation staging in the lane (shield the q8_0 fields behind the same push contract so `nb=1` decode keeps working), then
 re-diff L00 with `IN2_DUMP_MOE` -- the gate for the fix is L00 maxrel below ~1e-4.
+### CORRECTION: the ~2 % multi-position delta is NOT activation quantisation -- it is 8.5x too large for that
+
+The previous entry attributed the 1.786e-02 L00 delta (and the union path's 2.194e-02 `MVPACT` reading) to the lane's q8_0
+activation staging, and proposed f16 staging as the fix. The arithmetic refutes it:
+
+    observed 0.0617 on a 1.8528 value            = 3.33 %
+    q8_0 block scale = max/127 = 0.014589
+    worst rounding   = scale/2 = 0.007295        = 0.394 %
+    0.0617 / 0.007295                            = 8.5x the bound
+
+An 8-bit block with a per-32 scale cannot be 3.3 % wrong on a value of that size. The 8.5x factor says the multi-position path is
+computing something different, not something rounder, and that f16 activation staging would change the answer by well under 1 % --
+so it would NOT close this delta and it is not the fix. Recording that before building the kernel, because "quantisation" was a
+convenient explanation for a number I had not bounded.
+
+What survives, and is now the narrow target:
+
+- the region path (one position per dispatch) and the expert-major path (eight positions staged at p*(n_in/4), p*(n_in/32)) differ
+  by 1.8 % at the FIRST MoE layer, with the same kernel, the same weights and the CPU down on both sides;
+- both card paths that stage several positions -- the union (`IN2_UNION`, logit 17.6405) and expert-major -- show the same order
+  of error, and `MVPACT` puts it on the activation the kernel produced (card 1.7911 against cpu 1.8528 for expert 104, position 0);
+- position 0 is affected, not just positions > 0, so it is not simply a per-position scale-index offset.
+
+The next instrument does not need a CPU reference at all -- the card can be its own oracle: dispatch the SAME expert and the SAME
+position with n_pos = 1 and with n_pos = 8 and compare the two results. If they differ, the packing or the kernel's position loop
+is wrong and the fix is in there; if they agree, the packing is sound and the discrepancy is in the single-position comparison
+itself, which would point at the CPU reference instead. `IN2_MOE_CMP` and `UNPB` already print the pair-0 row, so this is a probe,
+not a build.
+
+The 1.90x stands as a speed result and stays inadmissible until this is resolved -- the gate is `IN2_DUMP_MOE` L00 maxrel below
+1e-4, and the delta to close is 1.8 %, which is 8.5x larger than 8-bit activations can explain.
