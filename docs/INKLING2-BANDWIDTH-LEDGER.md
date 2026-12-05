@@ -15795,3 +15795,44 @@ of driver CPU that currently runs on the same critical path.
 (the `atexit` defect recorded earlier). I twice reported "the function is never called" when the truth was "the report is
 never printed". `in2_dump_counters()` is now called from the DQ report, which is inside the measured path and always runs.
 Any future census must be printed from a path that is demonstrably executed in the same run.
+### Correcting the last entry: the engine is DOT bound, and two kernels carry half of it
+
+User-space self time (`perf report -g none`, driver symbols excluded), 64-token prefill:
+
+    25.90 %  dot_row_q2_0            (src/wubu_dequant_fp4.c:279 -> _avx2 at :241)
+    21.79 %  dot_row_nvfp4_fast      (src/wubu_dequant_fp4.c:121)
+     6.62 %  in2_dot_q4k_f32
+     3.91 %  __expm1f                (activation, libm)
+     2.44 %  in2_dot_f32_avx2
+     2.31 %  __tanhf
+     2.26 %  in2_layer_sliding
+     1.35 %  in2_dot_iq3_xxs_f32
+     0.95 %  cache_upload_iq
+
+**47.7 % of user CPU is two functions: `dot_row_q2_0` and `dot_row_nvfp4_fast`.** With the other dots that is ~62 % of all
+user time in quantised dots -- the engine really is dot bound, and the earlier "3.5 G instructions/token" reading was right for
+the wrong reason: those instructions are these kernels, not the driver.
+
+### Why the census said 0.25 s and this says 12 s
+
+`in2_cpu_rows_ty` is only incremented inside `in2_gemv_rows` (fwd.c:2437). The hot dense dots run through a different
+function, so the census measured a subset (2.2 M rows, 0.25 s) and missed the 12 s. A counter is only as good as its
+coverage; this one has a hole exactly where the time is.
+
+### Where the time actually goes, reconciled
+
+    wall 8.6-9.4 s      cpu 19.5 s (mean 1.94 cores of 24)
+      ~12 s   our dot kernels (q2_0 + nvfp4 + q4k + iq3 + f32)        <- 62 %
+      ~10 s   libnvidia-glcore threads ([vkrt]/[vkps]), overlapped     <- the 47 % "kernel" I could not name before
+      1.5 s   main thread inside vkWaitForFences (7,973 round trips)
+      0.25 s  the gemv_rows census path
+
+The submission count is real but it is 17 % of wall, not the whole story, and fixing it alone cannot make prefill fast while
+62 % of CPU is spent decoding 2-bit and fp4 weights with scalar-ish SIMD on the CPU.
+
+### Consequence for the plan
+
+"VULKAN ONLY" is not a slogan here, it is the measurement: the two hottest formats are running on the CPU. The next step is
+to get `nvfp4` and `q2_0` dots onto the Vulkan lane (they are the dense weights), or at minimum to cut their instruction cost.
+A fp64-accumulate is visible in `dot_row_nvfp4_fast` (two `_mm256_fmadd_pd` per 16 elements, 4 doubles/instr) where a float
+accumulate would be 8 lanes/instr -- but that is a ~2x on one kernel, not the 5-10x the format move would give.

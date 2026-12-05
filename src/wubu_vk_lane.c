@@ -110,6 +110,9 @@ static double g_vk_wait_us;
 double in2_vk_wait_us(void) { return g_vk_wait_us; }
 static VkResult vk_counted_wait(VkDevice d, uint32_t n, const VkFence *f, VkBool32 all, uint64_t to) {
     struct timespec t0, t1;
+    /* ABLATION, timing only: not waiting is numerically invalid (the caller reads the buffer while the GPU may still be
+     * writing it). It exists to price the round-trip stall, i.e. the ceiling for batching submissions. */
+    if (getenv("IN2_VK_NOWAIT")) return VK_SUCCESS;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     /* Poll before blocking. A blocking vkWaitForFences goes through the driver's wait queue, so the thread is put to
      * sleep and woken when the fence signals -- that wakeup costs scheduler latency, which is where the ~208 us per
