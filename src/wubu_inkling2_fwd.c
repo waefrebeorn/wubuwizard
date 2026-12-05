@@ -7913,7 +7913,12 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
              *  330 tok  card 22.6-23.9   cpu 23.6-24.0   -> card 2/3
              * So the default is 200: everything at or below the measured tie stays on the CPU, and only batches that
              * measured a win take the card. */
-            const int dn_card_ntok = getenv("IN2_DOWN_NTOK") ? atoi(getenv("IN2_DOWN_NTOK")) : 200;
+            /* RE-MEASURED 2026-12-05 with the shader fixes in place, same logits, one pair each: 128 tok cpu 12.487 vs card
+             * 13.876; 256 tok cpu 22.105 vs card 22.694; 512 tok cpu 41.480 vs card 44.007. The CPU wins at every size --
+             * the 200-token gate was taking a path that is 2.6-6% SLOWER than the one it gated out, so it is disabled by
+             * default. IN2_DOWN_NTOK / IN2_DOWN_CARD still force it for measurement. It also routes to
+             * wubu_cuda_resident_*, and CUDA is not a backend here. */
+            const int dn_card_ntok = getenv("IN2_DOWN_NTOK") ? atoi(getenv("IN2_DOWN_NTOK")) : (1 << 28);
             const int q2b = (ty_dn == 42) &&
                             (getenv("IN2_DOWN_CARD") ||
                              (n_tok >= dn_card_ntok && !getenv("IN2_NO_DOWN_CARD")));

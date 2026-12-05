@@ -18572,3 +18572,28 @@ for eight times as long. Small submissions let the threads pipeline their work t
 
 So: the union is now CORRECT for every type, the push-constant violation is gone, and the prefill win is still not here. `IN2_GU_WIDE`
 stays off. Per-token union gate_up (13.470 s) remains the best card path, against the default's 12.501 s.
+### The down is 91.4% of expert time running at 0.13 GFLOPS on 24 cores, and the card path was a pessimisation. Disabled.
+
+`IN2_PARTS` at prefix 32, current tree:
+
+    PARTS decode: gu=0.009 act=0.481 dn=5.258 acc=0.004   |  share: gu=0.2% act=8.4% dn=91.4%
+    down work: 32 tok x 8 experts x 1152x2304 = 679 MMAC in 5.258 s  =>  0.13 GFLOPS
+
+24 cores doing 0.13 GFLOPS is ~1000x below what the hardware can do, so the down is the whole game and it is not close. The card path
+that exists for it (`wubu_cuda_resident_*`, gated at `n_tok >= 200`) was measured head to head, same logits, one pair each:
+
+    128 tok   cpu 12.487   card 13.876
+    256 tok   cpu 22.105   card 22.694
+    512 tok   cpu 22.105 -> 41.480   card 44.007
+
+**The CPU wins at every size**, so the 200-token gate was taking a path 2.6-6% slower than the one it gated out. It is now disabled by
+default (`dn_card_ntok = 1<<28`, overridable with `IN2_DOWN_NTOK`/`IN2_DOWN_CARD`), which also removes a CUDA symbol from the default
+path -- CUDA is not a backend here. Measured after the change: 256 tok 23.453 -> **22.578 s**, 128 tok unchanged at 12.694, logit
+22.7399 (the CPU path's value).
+
+**Why the card cannot win yet, in one line:** the Vulkan down lane costs 183.6 us per call and the per-token path issues 24,576 calls
+per 128-token prefill (24 layers x 8 experts x 128 tokens) = 4.5 s, which merely ties the CPU's 5.26 s. At 5.3 MFLOP per call that is
+29 GFLOPS on a card rated in the hundreds of teraflops: the device is idle behind a fence. Batching does not fix it (wide gate_up
+measured 18.655 s vs 13.470 s per-token: one submission of 8x the work holds `omp critical` 8x longer and the other 23 threads idle).
+**The remaining lever is not the kernel -- it is the submission model: one fence per graph (llama.cpp) or per-thread lane state instead
+of one global lock.**
