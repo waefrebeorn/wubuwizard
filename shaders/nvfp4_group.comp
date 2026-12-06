@@ -104,7 +104,7 @@ void main()
     const uint b1 = (lane == uint(SPLIT) - 1u) ? nblk : (lane + 1u) * q;
     float acc0 = 0.0, acc1 = 0.0;
     {   /* one pass for the whole workgroup: 8 words per 64-element block */
-        const uint nw = min(nblk * 8u, SACT_WORDS);
+        const uint nw = min(nblk * 16u, SACT_WORDS);   /* 2 activation groups per 64-block x 8 words: staging nblk*8 left the back half of every row reading unstaged shared memory (nondeterministic garbage) */
         for (uint i = tid; i < nw; i += WG) sact[i] = a[i];
         barrier();
     }

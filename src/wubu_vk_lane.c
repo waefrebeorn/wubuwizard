@@ -1097,8 +1097,9 @@ int wubu_vk_iq_group(int64_t id, const void *rows, int ty, int n_rows_total, int
                 const int blk = j >> 6, wj = j & 63, sub = wj >> 4;
                 const unsigned char *blk_p = rw + (size_t) blk * 36;
                 const float dsc = ue4m3_to_f32(blk_p[sub]);
-                const unsigned char by = blk_p[4 + (wj >> 1)];
-                const int nib = (wj & 1) ? (by >> 4) : (by & 0xF);
+                const int t16 = wj & 15;
+                const unsigned char by = blk_p[4 + sub * 8 + (t16 & 7)];
+                const int nib = (t16 < 8) ? (by & 0xF) : (by >> 4);
                 const int gidx = blk * 2 + (wj >> 5);
                 const int ebyte = wj & 31;
                 const int32_t w32 = (int32_t) L.act_map[(size_t) gidx * 8 + (size_t) (ebyte >> 2)];

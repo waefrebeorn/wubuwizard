@@ -823,15 +823,25 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                             if (!once) {
                                 once = 1;
                                 float *ref = (float *) malloc(sizeof(float) * (size_t) d);
-                                if (ref && in2_matvec_quant(ctx, &L->down, (int64_t) e * d * DFF, ak, d, DFF, ref) == WUBU_INKLING2_OK) {
+                                /* Snapshot BOTH buffers before the oracle call: in2_matvec_quant resets the mv
+                                 * arena (in2_mv_reset in in2_matvec_quant_impl), and ak/ok for this visit live in
+                                 * caller buffers the arena may back. The old probe read ak live across its own
+                                 * oracle call and perturbed every later expert (IDS collapsed to a repeating
+                                 * 16 13 220 with IN2_DN_PARITY=1 while the same run without it diverged only at
+                                 * token 14). A probe that moves the answer measures itself. */
+                                float *aks = (float *) malloc(sizeof(float) * (size_t) DFF);
+                                float *oks = (float *) malloc(sizeof(float) * (size_t) d);
+                                if (aks) memcpy(aks, ak, sizeof(float) * (size_t) DFF);
+                                if (oks) memcpy(oks, ok, sizeof(float) * (size_t) d);
+                                if (ref && aks && oks && in2_matvec_quant(ctx, &L->down, (int64_t) e * d * DFF, aks, d, DFF, ref) == WUBU_INKLING2_OK) {
                                     double mr = 0, sc = 0; long wi = -1;
                                     for (int i = 0; i < d; ++i) {
-                                        const double dd = fabs((double) ref[i] - (double) ok[i]);
+                                        const double dd = fabs((double) ref[i] - (double) oks[i]);
                                         if (dd > mr) { mr = dd; wi = i; }
                                         if (fabs((double) ref[i]) > sc) sc = fabs((double) ref[i]);
                                     }
-                                    fprintf(stderr, "DNPAR il=%d e=%d maxabs=%.3e maxrel=%.3e at=%ld card=%.9g cpu=%.9g\n",
-                                            il, e, mr, sc > 0 ? mr / sc : 0.0, wi, wi >= 0 ? ok[wi] : 0.0,
+                                    fprintf(stderr, "DNPAR il=%d e=%d dty=%d maxabs=%.3e maxrel=%.3e at=%ld card=%.9g cpu=%.9g\n",
+                                            il, e, dty, mr, sc > 0 ? mr / sc : 0.0, wi, wi >= 0 ? oks[wi] : 0.0,
                                             wi >= 0 ? ref[wi] : 0.0);
                                     /* Is the same dot, but with the 128-element tail of the activation zeroed, closer to the
                                      * card? DFF = 1152 = 4.5 x 256, so the tail is exactly one partial super-block: if the
@@ -843,7 +853,7 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                                         extern float ue4m3_to_f32(unsigned char b);
                                         static const float CB[16] = { 0,0.5f,1,1.5f,2,3,4,6, 0,-0.5f,-1,-1.5f,-2,-3,-4,-6 };
                                         const unsigned char *dwb = (const unsigned char *) wubu_inkling2_map_ptr(ctx, &L->down);
-                                        if (dwb && wi >= 0 && wi < d) {
+                                        if (dwb && dty == 40 && wi >= 0 && wi < d) {   /* hand-decode below is the nvfp4 layout; on any other type it would be a wrong-format third opinion */
                                             const size_t rbb = (size_t) (DFF / 64) * 36;
                                             const unsigned char *rw = dwb + ((size_t) e * (size_t) d + (size_t) wi) * rbb;
                                             double ex = 0;
@@ -853,21 +863,21 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                                                 const float s_ = ue4m3_to_f32(blk[wj >> 4]);
                                                 const unsigned char by = blk[4 + (wj >> 1)];
                                                 const int nib = (wj & 1) ? (by >> 4) : (by & 0xF);
-                                                ex += (double) CB[nib] * (double) s_ * (double) ak[j];
+                                                ex += (double) CB[nib] * (double) s_ * (double) aks[j];
                                             }
                                             fprintf(stderr, "DNPAR-3WAY at=%ld exact=%.9g card=%.9g cpu=%.9g | card-exact=%.3e cpu-exact=%.3e\n",
-                                                    wi, ex, ok[wi], ref[wi], fabs((double) ok[wi] - ex), fabs((double) ref[wi] - ex));
+                                                    wi, ex, oks[wi], ref[wi], fabs((double) oks[wi] - ex), fabs((double) ref[wi] - ex));
                                         }
                                     }
                                     float *akt = (float *) malloc(sizeof(float) * (size_t) DFF);
                                     float *ref2 = (float *) malloc(sizeof(float) * (size_t) d);
                                     if (akt && ref2) {
-                                        memcpy(akt, ak, sizeof(float) * (size_t) DFF);
+                                        memcpy(akt, aks, sizeof(float) * (size_t) DFF);
                                         memset(akt + 1024, 0, sizeof(float) * (size_t) (DFF - 1024));
                                         if (in2_matvec_quant(ctx, &L->down, (int64_t) e * d * DFF, akt, d, DFF, ref2) == WUBU_INKLING2_OK) {
                                             double m2 = 0, s2 = 0;
                                             for (int i = 0; i < d; ++i) {
-                                                const double dd = fabs((double) ref2[i] - (double) ok[i]);
+                                                const double dd = fabs((double) ref2[i] - (double) oks[i]);
                                                 if (dd > m2) m2 = dd;
                                                 if (fabs((double) ref2[i]) > s2) s2 = fabs((double) ref2[i]);
                                             }
@@ -877,7 +887,7 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                                     }
                                     free(akt); free(ref2);
                                 }
-                                free(ref);
+                                free(ref); free(aks); free(oks);
                             }
                         }
                     } else if (({ int _r = 1;
