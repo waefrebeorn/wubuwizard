@@ -21331,3 +21331,50 @@ large gain is usually **wiring, not writing**.
 Two defects noted for the next pass: the gate's own summary line prints `HC GATE PASSED (0/4 checks)` while all four
 checks passed -- a counting bug in the message, which is exactly the kind of lie an honest gate exists to prevent; and the
 head mixer's three tensors (`hc_head_norm`, `hc_head_down`, `hc_head_up`) are not yet registered as roles.
+### SonicBoom v0.1.0: the peer engine's 657 tok/s is a drafter that prices itself, not a faster kernel
+
+hardenedlinux/NalaGinrut's **SonicBoom** (released 2026-12-04, `90cb820`) is a native C++/CUDA tensor runtime -- "No Python.
+One `.so`." -- that runs llama.cpp's *own* quantized kernels and beats it by compiling the graph instead of dispatching it.
+Its release numbers, which are the reason this entry exists:
+
+    desktop RTX 3050, code-edit workload, decode to decode:
+      Gemma 4 E4B    657.3 tok/s   = 1.39x llama.cpp's fastest speculative mode
+      Qwen2.5-7B     518.6 tok/s   = 1.38x
+      output bit for bit identical with speculation on or off; llama.cpp differs from its own plain output on 2 of 10 turns
+    Qwen3.6-35B-A3B (35B / 3B active, 20.5 GB of weights) on the SAME 8 GB card:
+      18.9 tok/s vs llama.cpp 22.0 on the 512-token chat set -- i.e. BEHIND
+
+Four mechanisms, in the order they matter to us:
+
+1. **A speculative gate that prices itself.** "Auto prices each verify against the plain step it replaces and learns the
+   cost curve from the requests it sees. Verify rows tile past 16 tokens, routed-expert verify rows run grouped and
+   bit-identically, and a verify that cannot allocate falls back to the plain step." So the decision is per-request,
+   measured, not a compile-time constant -- the opposite of a hardcoded draft length.
+2. **A long-match drafter, on by default, zero extra model.** That is prompt/context n-gram matching, the same family as
+   the prompt-lookup work already in this ledger.
+3. **Expert offload by DMA, not by cache guesswork.** Experts stream from **pinned host memory through a bounded device
+   pool, with prefetch of predicted experts, least-used eviction and a device-memory ledger**. Note "least-used", not
+   "oldest-first" -- which is what our `cache_get` does, and the eviction policy I suspected in the residency work I later
+   refuted. Their design does not depend on the card holding a layer at all.
+4. **Gated-delta-net on scan kernels with per-sequence state, checkpointed at prefill segment boundaries** -- the
+   architecture Qwen4's 30 recurrent layers need, and the same checkpointing problem our chunked recurrence has.
+
+Their honesty is the useful part: a well-executed expert-streaming implementation of a 35B on an 8 GB card is *still 14 %
+behind* llama.cpp on chat, and their roadmap concedes prefill is behind on the d128 families at 8K+. Expert streaming is
+not a free win; it buys a model that otherwise does not fit.
+
+**What we already own, verified by reading our own tree today:** `src/wubu_spec_cascade.c` is exactly their drafter --
+"N-gram cascade: prompt n-gram statistics as drafter (zero extra model)" -- with `wubu_ngram_cascade_create/propose` and
+`wubu_ngram*.c` underneath. Its only callers are `tools/test_spec_cascade.c` and `tools/test_self_cascade.c`. **This is the
+fourth built-not-wired module found in two days**, after `hedged_spec.h`, `wubu_gguf_names.c` and `wubu_hc.c`. Alongside it
+we have `hedged_spec.h` (lossless rejection sampling) and a measured **2.96x / 2.31x / 1.96x** batched-versus-sequential
+ratio at B = 2 / 4 / 8 -- the headroom that makes a verify batch worth paying for.
+
+**The plan this sets, with its one open risk named:** wire the n-gram cascade into the Inkling decode loop as a drafter,
+verify k+1 positions in ONE `in2_forward_at(..., n_tok = k+1, ...)` call, sample the target token at each verified position
+from the SAME RNG stream the plain loop would use, accept the longest matching prefix, and fall back to the plain step when
+the drafter proposes nothing. That rule is bit-identical *by construction* -- the emitted token at every position is the one
+the plain loop would have sampled -- **provided the batched forward returns the same logits as the sequential one**. That
+proviso is the whole risk: if n_tok > 1 changes the last bits anywhere in the MoE or the norms, an occasional sampled token
+would differ and the "bit-identical" claim becomes false. So the first measurement is not a speedup, it is
+**batched logits versus sequential logits, bitwise**, before a single line of the gate is written.
