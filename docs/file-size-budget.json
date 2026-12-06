@@ -1428,6 +1428,7 @@
   "tools/gpu_call_overhead.c": 70,
   "tools/gpu_h2d_wall.c": 68,
   "tools/gpu_iq1s_parity.c": 96,
+  "tools/gpu_iq3xxs_parity.c": 62,
   "tools/gpu_iq_wall.c": 73,
   "tools/gpu_layer_wall.c": 128,
   "tools/gpu_matmul_check.c": 38,
@@ -2288,5 +2289,5 @@
   "tools/wubu_tokenc.c": 106,
   "tools/wubu_train_cli.c": 613
  },
- "total": 279530
+ "total": 279695
 }
