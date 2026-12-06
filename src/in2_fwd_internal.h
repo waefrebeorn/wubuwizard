@@ -72,4 +72,17 @@ void *mv_alloc(size_t n);
 void mv_release(void *q);
 void in2_mv_reset(void);
 
+
+/* --- in2_tensor.c: whole-tensor dequantise, the dq once-cache, embed --- */
+extern int g_force_cache;
+int in2_dq_force_begin(void);
+void in2_dq_force_end(int saved);
+extern int in2_dq_n;
+extern size_t in2_dq_bytes;
+extern long in2_dq_miss;
+extern unsigned long long in2_dq_produced, in2_dq_copied, in2_dq_fast_calls, in2_dq_borrow_hit, in2_dq_borrow_miss;
+float *in2_tensor_to_f32(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t *n_out);
+const float *in2_tensor_borrow(gguf_ctx *ctx, const wubu_in2_tensor_t *t);
+int in2_embed(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg, int token, float *out);
+
 #endif
