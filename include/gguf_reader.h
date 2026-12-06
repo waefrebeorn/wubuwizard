@@ -10,38 +10,8 @@
 extern "C" {
 #endif
 
-// GGML type enum (relevant subset)
-enum ggml_type {
-    GGML_TYPE_F32    = 0,
-    GGML_TYPE_F16    = 1,
-    GGML_TYPE_Q4_0   = 2,
-    GGML_TYPE_Q4_1   = 3,
-    GGML_TYPE_Q5_0   = 6,
-    GGML_TYPE_Q5_1   = 7,
-    GGML_TYPE_Q8_0   = 8,
-    GGML_TYPE_Q8_1   = 9,
-    GGML_TYPE_Q2_K   = 10,
-    GGML_TYPE_Q3_K   = 11,
-    GGML_TYPE_Q4_K   = 12,
-    GGML_TYPE_Q5_K   = 13,
-    GGML_TYPE_Q6_K   = 14,
-    GGML_TYPE_Q8_K   = 15,
-    GGML_TYPE_IQ2_XXS = 16,
-    GGML_TYPE_IQ2_XS  = 17,
-    GGML_TYPE_IQ3_XXS = 18,
-    GGML_TYPE_IQ1_S   = 19,
-    GGML_TYPE_IQ4_NL  = 20,
-    GGML_TYPE_IQ3_S   = 21,
-    GGML_TYPE_IQ2_S   = 22,
-    GGML_TYPE_IQ4_XS  = 23,
-    GGML_TYPE_IQ1_M   = 29,
-    GGML_TYPE_BF16    = 30,  // bfloat16 (IEEE)
-    /* WuBu extensions: these two exist in this tree's model and nowhere upstream. They were written as bare 40 and 42
-     * at every site that touches them -- the lane's slot table, the down-type guards, the block-geometry switches --
-     * so nothing could tell a type id from a block size from an expert count. */
-    GGML_TYPE_NVFP4   = 40,  // 36 B per 64 weights (d[4] UE4M3 + qs[32])
-    GGML_TYPE_Q2_0    = 42,  // 18 B per 64 weights
-};
+#include "wubu_quant_geom.h"   /* GGML_TYPE_* enum + block sizes: moved here 2026-12-06 so ggml-common.h consumers (wubu_iq_c11.c) can ask without pulling this header's block types */
+
 
 // GGUF tensor info
 typedef struct {
@@ -159,19 +129,10 @@ void wubu_log_map(const float *input, int dim, float R, float *output);
 float wubu_norm(const float *v, int dim);
 float wubu_dot(const float *a, const float *b, int dim);
 
-// Block sizes in bytes, one owner (ggml layouts; TQ = type ids in the enum above).
-#define IQ2_XXS_BLOCK_SIZE 66     // d(2) + qs[32]*u16(64)
-#define IQ2_XS_BLOCK_SIZE  74     // d(2) + qs[32]*u16(64) + scales[8]
-#define IQ3_XXS_BLOCK_SIZE 98
-#define IQ4_XS_BLOCK_SIZE  136
-#define Q4_K_BLOCK_SIZE    144    // d(2) + dmin(2) + scales[12] + qs[128] (modern, no qh)
-#define Q5_K_BLOCK_SIZE    176    // d(2) + dmin(2) + scales[12] + qh[32] + qs[128]
-#define NGRID_IQ1S         2048   // IQ1_S grid entries (from ggml-common.h)
-#define IQ1S_DELTA         0.125f
-#define IQ2_S_BLOCK_SIZE   82     // d(2) + qs[64] + qh[8] + scales[8]
-#define IQ3_S_BLOCK_SIZE   110    // d(2) + qs[64] + qh[8] + signs[32] + scales[4]
-#define IQ1_M_BLOCK_SIZE   56     // qs[32] + qh[16] + scales[8]
-#define Q6_K_BLOCK_SIZE    210    // sizeof(block_q6_K): 128+64+16+2
+/* Block sizes in bytes live in wubu_quant_geom.h (included above). */
+extern const uint64_t iq2xxs_grid[WUBU_GRID_ENTRIES];   /* the one IQ2_XXS codebook (gguf_reader.c) */
+#define WUBU_GGUF_NAME_MAX 256    /* tensor/key name buffers in gguf_reader.c */
+#define WUBU_GGUF_PREFETCH_WINDOW (256u << 20)   /* read-ahead window (256 MiB) */
 
 // Block struct for Q8_K (256 elements)
 typedef struct {

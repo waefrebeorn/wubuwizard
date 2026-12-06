@@ -38,6 +38,8 @@
 #define GGML_COMMON_IMPL_C
 #include <assert.h>        /* C11 static_assert, which ggml-common.h's layouts use */
 #include "ggml-common.h"
+/* GGML_TYPE_* + block sizes come from wubu_quant_geom.h below (gguf_reader.h's block types collide with ggml-common.h's here). */
+#include "wubu_quant_geom.h"   /* WUBU_GRID_ENTRIES / WUBU_TYPE_DOMAIN */
 
 #include <immintrin.h>
 #if defined(_MSC_VER) && !defined(__clang__)
@@ -170,15 +172,15 @@ IQ_AVX2 static inline float hsum8(__m256 v)
  * per-format constants (bytes, K) follow as macros so the row loops below can be
  * generated per format exactly as the C++ templates were instantiated. */
 
-#define FMT_BYTES_16 66
+#define FMT_BYTES_16 IQ2_XXS_BLOCK_SIZE
 #define FMT_K_16 0.125f
-#define FMT_BYTES_18 98
+#define FMT_BYTES_18 IQ3_XXS_BLOCK_SIZE
 #define FMT_K_18 0.25f
-#define FMT_BYTES_21 110
+#define FMT_BYTES_21 IQ3_S_BLOCK_SIZE
 #define FMT_K_21 1.0f
-#define FMT_BYTES_22 82
+#define FMT_BYTES_22 IQ2_S_BLOCK_SIZE
 #define FMT_K_22 0.125f
-#define FMT_BYTES_23 136
+#define FMT_BYTES_23 IQ4_XS_BLOCK_SIZE
 #define FMT_K_23 1.0f
 
 /* IQ2_XXS: d, qs[32] u16 */
@@ -205,7 +207,7 @@ IQ_AVX2 static inline void fmt_decode_17(const uint8_t *b, int j, int half,
     uint32_t s = 0;
     for (int l = 0; l < 4; ++l) s |= (uint32_t) ksigns_iq2xs[v[o + l] >> 9] << (8 * l);
     *sgnp = sgn_vec(s);
-    const uint8_t sb = b[66 + 2 * j + half];
+    const uint8_t sb = b[(2 + 64) + 2 * j + half];
     *scp = sc16(2 * (sb & 15) + 1, 2 * (sb >> 4) + 1);
 }
 
@@ -214,7 +216,7 @@ IQ_AVX2 static inline void fmt_decode_22(const uint8_t *b, int j, int half,
                                         __m256i *gp, __m256i *sgnp, __m256i *scp)
 {
     const uint8_t *qs = b + 2 + 8 * j;
-    const uint8_t h = b[66 + 2 * j + half];
+    const uint8_t h = b[(2 + 64) + 2 * j + half];
     const int o = 4 * half;
     *gp = _mm256_set_epi64x((long long) iq2s_grid[qs[o + 3] | ((h << 2) & 0x300)],
                             (long long) iq2s_grid[qs[o + 2] | ((h << 4) & 0x300)],
@@ -222,7 +224,7 @@ IQ_AVX2 static inline void fmt_decode_22(const uint8_t *b, int j, int half,
                             (long long) iq2s_grid[qs[o] | ((h << 8) & 0x300)]);
     const uint64_t m = u64(b + 2 + 32 + 8 * j);
     *sgnp = sgn_vec(half ? (uint32_t) (m >> 32) : (uint32_t) m);
-    const uint8_t sb = b[74 + 2 * j + half];
+    const uint8_t sb = b[(2 + 64 + 8) + 2 * j + half];
     *scp = sc16(2 * (sb & 15) + 1, 2 * (sb >> 4) + 1);
 }
 
@@ -243,13 +245,13 @@ IQ_AVX2 static inline void fmt_decode_21(const uint8_t *b, int j, int half,
                                         __m256i *gp, __m256i *sgnp, __m256i *scp)
 {
     const uint8_t *q = b + 2 + 16 * j + 8 * half;
-    const uint32_t h = b[66 + 2 * j + half];
+    const uint32_t h = b[(2 + 64) + 2 * j + half];
 #define IQ_G3(k) (int) iq3s_grid[q[k] | (((h >> k) & 1u) << 8)]
     *gp = _mm256_set_epi32(IQ_G3(7), IQ_G3(6), IQ_G3(5), IQ_G3(4), IQ_G3(3), IQ_G3(2), IQ_G3(1), IQ_G3(0));
 #undef IQ_G3
-    const uint64_t m = u64(b + 74 + 8 * j);
+    const uint64_t m = u64(b + (2 + 64 + 8) + 8 * j);
     *sgnp = sgn_vec(half ? (uint32_t) (m >> 32) : (uint32_t) m);
-    const uint8_t s = b[106 + j];
+    const uint8_t s = b[(2 + 64 + 8 + 32) + j];
     *scp = sc32(half ? 2 * (s >> 4) + 1 : 2 * (s & 15) + 1);
 }
 
@@ -277,7 +279,7 @@ IQ_AVX2 static inline void fmt_decode_23(const uint8_t *b, int j, int half,
 
 /* sc16_4[k] = sc16(2 (k & 15) + 1, 2 (k >> 4) + 1) (IQ2_XS's scale byte k) as a
  * table: one load instead of sc16's broadcasts and insert. */
-static _Alignas(32) const int16_t sc16_4[256][16] = {
+static _Alignas(32) const int16_t sc16_4[WUBU_GRID_ENTRIES][16] = {
     { 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 },
     { 3, 3, 3, 3, 3, 3, 3, 3, 1, 1, 1, 1, 1, 1, 1, 1 },
     { 5, 5, 5, 5, 5, 5, 5, 5, 1, 1, 1, 1, 1, 1, 1, 1 },
@@ -682,7 +684,7 @@ IQ_AVX2 static void row_dot_iq2xs_##NT(const uint8_t *row, int nblocks,         
     __m256 accf[NT];                                                                                \
     for (int t = 0; t < NT; ++t) accf[t] = _mm256_setzero_ps();                                     \
     for (int i = 0; i < nblocks; ++i) {                                                             \
-        const uint8_t *blk = row + (size_t) i * 74;                                                 \
+        const uint8_t *blk = row + (size_t) i * IQ2_XS_BLOCK_SIZE;                                                 \
         __m256i acc[NT][2];                                                                         \
         for (int t = 0; t < NT; ++t) acc[t][0] = acc[t][1] = _mm256_setzero_si256();                \
         for (int jj = 0; jj < 2; ++jj) {   /* 128 values (16 u16) per step */                       \
@@ -700,7 +702,7 @@ IQ_AVX2 static void row_dot_iq2xs_##NT(const uint8_t *row, int nblocks,         
                 const __m256i sb = _mm256_shuffle_epi8(h < 2 ? s01 : s23, (h & 1) ? shod : shev);   \
                 const __m256i sgn = _mm256_or_si256(                                                \
                     _mm256_cmpeq_epi8(_mm256_and_si256(sb, bsel), bsel), one8);                     \
-                const __m256i sc = _mm256_load_si256((const __m256i *) sc16_4[blk[66 + H]]);       \
+                const __m256i sc = _mm256_load_si256((const __m256i *) sc16_4[blk[(2 + 64) + H]]);       \
                 const int off = 128 * jj + 32 * h;                                                  \
                 for (int t = 0; t < NT; ++t) {                                                      \
                     const __m256i yv = _mm256_loadu_si256((const __m256i *) (y[t][i].qs + off));     \
@@ -741,7 +743,7 @@ static inline void k_scales(const uint8_t *s12, uint32_t utmp[4])
 IQ_AVX2 static void row_dot_k_##TY##_##NT(const uint8_t *row, int nblocks,                         \
                                          const block_q8_K *const *y, float *res)                   \
 {                                                                                                  \
-    const int bytes = (TY) == 12 ? 144 : 176, qs_off = (TY) == 12 ? 16 : 48;                        \
+    const int bytes = (TY) == 12 ? Q4_K_BLOCK_SIZE : Q5_K_BLOCK_SIZE, qs_off = (TY) == 12 ? 16 : 48;                        \
     __m256 accf[NT];                                                                               \
     __m128 accm[NT];                                                                               \
     float summs[NT];                                                                               \
@@ -1299,7 +1301,7 @@ IQ_AVX2 static float dot1_iq3_s(const uint8_t *row, int nb, const block_q8_K *y)
             const __m256i q8_1 = _mm256_loadu_si256((const __m256i *) q8); q8 += 32;
             const __m256i q8_2 = _mm256_loadu_si256((const __m256i *) q8); q8 += 32;
             const uint32_t h0 = qh[ib32], h1 = qh[ib32 + 1];
-#define IQ_G3S(k, h) (int) iq3s_grid[qs[k] | ((h << (8 - (k & 7))) & 256)]
+#define IQ_G3S(k, h) (int) iq3s_grid[qs[k] | ((h << (8 - (k & 7))) & (1 << 8))]
             const __m256i q2_1 = _mm256_set_epi32(IQ_G3S(7, h0), IQ_G3S(6, h0), IQ_G3S(5, h0), IQ_G3S(4, h0),
                                                   IQ_G3S(3, h0), IQ_G3S(2, h0), IQ_G3S(1, h0), IQ_G3S(0, h0));
             const __m256i q2_2 = _mm256_set_epi32(IQ_G3S(15, h1), IQ_G3S(14, h1), IQ_G3S(13, h1), IQ_G3S(12, h1),
@@ -1557,12 +1559,12 @@ IQ_AVX2 static inline __m256 iq_mul_sum_i8_pairs_float(__m256i x, __m256i y)
  * 1.59 GOPS where every other quant type in this file runs at 19-49, and it alone was half the kernel time on a
  * decode step while being one of twelve formats. The table is filled by the SAME expression, once, so every value
  * is bit-identical to what the function returned; the 144/144 bit-identical sweep is the check. */
-static float iq_ue4m3_lut[256];
+static float iq_ue4m3_lut[WUBU_GRID_ENTRIES];
 static int   iq_ue4m3_ready = 0;
 
 static void iq_ue4m3_init(void)
 {
-    for (int i = 0; i < 256; ++i) {
+    for (int i = 0; i < WUBU_GRID_ENTRIES; ++i) {
         float v = 0.0f;
         if (i != 0 && i != 0x7f) {
             const int   e   = (i >> 3) & 0xf;
@@ -1869,15 +1871,15 @@ static int iq_cpu_ok(void)
 
 static int iq_type_ok(int t)
 {
-    return t == 16 || t == 17 || t == 18 || t == 21 || t == 22 || t == 23 || t == 29 || t == 12 || t == 13 ||
-           t == 19 || t == 14 || t == 40 || t == 42 || t == 8;
+    return t == GGML_TYPE_IQ2_XXS || t == GGML_TYPE_IQ2_XS || t == GGML_TYPE_IQ3_XXS || t == GGML_TYPE_IQ3_S || t == GGML_TYPE_IQ2_S || t == GGML_TYPE_IQ4_XS || t == GGML_TYPE_IQ1_M || t == GGML_TYPE_Q4_K || t == GGML_TYPE_Q5_K ||
+           t == GGML_TYPE_IQ1_S || t == GGML_TYPE_Q6_K || t == GGML_TYPE_NVFP4 || t == GGML_TYPE_Q2_0 || t == GGML_TYPE_Q8_0;
 }
 
 /* The activation block each format's dot consumes (see wubu_iq_c11.h). */
 int wubu_iq_block_elems(int ggml_type)
 {
     switch (ggml_type) {
-        case 12: case 13: case 16: case 17: case 18:
+        case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ3_XXS:
         case 21: case 22: case 23: case 29:
         case 19: case 14:
             return QK_K;
@@ -1891,7 +1893,7 @@ int wubu_iq_block_elems(int ggml_type)
 const char * wubu_iq_act_kind(int ggml_type)
 {
     switch (ggml_type) {
-        case 12: case 13: case 16: case 17: case 18:
+        case GGML_TYPE_Q4_K: case GGML_TYPE_Q5_K: case GGML_TYPE_IQ2_XXS: case GGML_TYPE_IQ2_XS: case GGML_TYPE_IQ3_XXS:
         case 21: case 22: case 23: case 29:
         case 19: case 14:
             return "q8_K";
@@ -1921,7 +1923,7 @@ int wubu_iq_rows1_supported(int ggml_type)
      * and SMT sibling busy no faster (4 streams, 10,21,33 split: 19.5-19.8 tok/s a
      * stream with it, 20.2-20.8 with ggml's) - MAYA_IQ2XXS_1T=1 tries it */
     const int iq2xxs = iq_env_iq2xxs_1t();
-    const int ok = ggml_type == 17 || ggml_type == 18 || ggml_type == 21 || ggml_type == 29 ||
+    const int ok = ggml_type == GGML_TYPE_IQ2_XS || ggml_type == GGML_TYPE_IQ3_XXS || ggml_type == GGML_TYPE_IQ3_S || ggml_type == GGML_TYPE_IQ1_M ||
                    (ggml_type == 16 && iq2xxs);
     return ok && iq_cpu_ok();
 }
@@ -1954,8 +1956,8 @@ __attribute__((weak)) double in2_hires_now(void)
 {
     struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); return (double) ts.tv_sec + 1e-9 * (double) ts.tv_nsec;
 }
-__attribute__((weak)) double in2_ty_sec[256];
-__attribute__((weak)) long   in2_ty_calls[256];
+__attribute__((weak)) double in2_ty_sec[WUBU_TYPE_DOMAIN];
+__attribute__((weak)) long   in2_ty_calls[WUBU_TYPE_DOMAIN];
 __attribute__((weak)) int    in2_ty_depth;
 
 static void iq_time_begin(int t, double *t0, int *leaf)
@@ -1963,7 +1965,7 @@ static void iq_time_begin(int t, double *t0, int *leaf)
     extern int in2_ty_par __attribute__((weak));
     *leaf = 0; *t0 = 0.0;
     if (&in2_ty_par && in2_ty_par > 0) return;  /* the parallel region is timed as one span; workers must not add */
-    if (t >= 0 && t < 256 && (!&in2_ty_depth || in2_ty_depth == 0)) { *t0 = in2_hires_now(); *leaf = 1; }
+    if (t >= 0 && t < WUBU_TYPE_DOMAIN && (!&in2_ty_depth || in2_ty_depth == 0)) { *t0 = in2_hires_now(); *leaf = 1; }
     if (&in2_ty_depth) in2_ty_depth++;
 }
 static void iq_time_end(int t, double t0, int leaf)
@@ -1976,14 +1978,14 @@ static void iq_time_end(int t, double t0, int leaf)
 
 /* MAC totals per type, weak so the tree's standalone tools still link: a rate must be counted here, in the worker that owns
  * (ty, rows, width, nt), not inferred downstream from assumed tensor shapes. */
-__attribute__((weak)) double in2_ty_macs[256];
+__attribute__((weak)) double in2_ty_macs[WUBU_TYPE_DOMAIN];
 
 void wubu_iq_rows(int ggml_type, const void *w, size_t row_bytes, int n,
                   const void *const *act, int nt, float *const *out, int r0, int r1)
 {
     double t0; int leaf;
     iq_time_begin(ggml_type, &t0, &leaf);
-    if (ggml_type >= 0 && ggml_type < 256 && r1 > r0)
+    if (ggml_type >= 0 && ggml_type < WUBU_TYPE_DOMAIN && r1 > r0)
         #pragma omp atomic
         in2_ty_macs[ggml_type] += (double) (r1 - r0) * (double) n * (double) nt;
     wubu_iq_rows_impl(ggml_type, w, row_bytes, n, act, nt, out, r0, r1);
@@ -2051,7 +2053,7 @@ static void wubu_iq_rows1_impl(int ggml_type, const void *w, size_t row_bytes, i
     if (!iq_cpu_ok()) { iq_zero_out(nt, out, r0, r1); return; }
     const uint8_t *wp = (const uint8_t *) w;
     if (ggml_type == 16) rows1_16(wp, row_bytes, n, act, nt, out, r0, r1);
-    else if (ggml_type == 18) rows1_18(wp, row_bytes, n, act, nt, out, r0, r1);
+    else if (ggml_type == GGML_TYPE_IQ3_XXS) rows1_18(wp, row_bytes, n, act, nt, out, r0, r1);
     else if (ggml_type == 21) rows1_21(wp, row_bytes, n, act, nt, out, r0, r1);
     else if (ggml_type == 29) dot_rows_nt_29(nt, wp, row_bytes, n, act, out, r0, r1);
     else if (ggml_type == 17) dot_rows_nt_17(nt, wp, row_bytes, n, act, out, r0, r1);

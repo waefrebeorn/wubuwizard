@@ -10,6 +10,7 @@
  * dpbusd pair can reach 2*43*128 = 11008, far inside int16, unlike the q8_0 case where the +128 bias saturated.
  */
 #include "wubu_iq2_panel.h"
+#include "gguf_reader.h"   /* IQ2_XXS geometry owner */
 
 #include <string.h>
 
@@ -19,7 +20,7 @@
 
 void iq2_xxs_decode_int8(const uint8_t *block, int8_t *w256, int8_t *isc8, float *dfac);
 
-#define PANEL_BLOCK_BYTES 66
+#define PANEL_BLOCK_BYTES IQ2_XXS_BLOCK_SIZE   /* literal owned by gguf_reader.h */
 
 void in2_iq2_panel_build(const uint8_t *w8, size_t row_stride, int blk, in2_iq2_panel *p)
 {
@@ -52,15 +53,16 @@ int in2_iq2_panel_gemm8(const uint8_t *w8, size_t row_stride, int n_in,
                         float *out, int out_stride)
 {
 #if defined(__AVXVNNI__)
-    if (!w8 || !act || !out || nt <= 0 || n_in <= 0 || (n_in % 256) != 0) return -1;
-    const int nblk = n_in / 256;
+    const int BE = gguf_block_elems(GGML_TYPE_IQ2_XXS);
+    if (!w8 || !act || !out || nt <= 0 || n_in <= 0 || (n_in % BE) != 0) return -1;
+    const int nblk = n_in / BE;
     const __m256i flip = _mm256_set1_epi8((char) 0x80);
     in2_iq2_panel p;
 
     for (int blk = 0; blk < nblk; ++blk) {
         in2_iq2_panel_build(w8, row_stride, blk, &p);
         for (int t = 0; t < nt; ++t) {
-            const int8_t *a = act + (size_t) t * (size_t) act_stride + (size_t) blk * 256;
+            const int8_t *a = act + (size_t) t * (size_t) act_stride + (size_t) blk * (size_t) BE;
             for (int r = 0; r < IN2_PANEL_ROWS; ++r) {
                 int32_t acc = 0;
                 for (int sb = 0; sb < 8; ++sb) {

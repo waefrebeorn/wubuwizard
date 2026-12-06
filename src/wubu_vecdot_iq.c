@@ -41,12 +41,12 @@ static const uint8_t ksign_mask[8] = {1, 2, 4, 8, 16, 32, 64, 128};
 /* +/-1 expansion of a sign byte, for the dpbusd path: it negates the ACTIVATION (the weight must stay the unsigned
  * operand), and negating an int8 is exact only off -128 -- which the quantiser already excludes by clamping to
  * [-127,127] (wubu_act_quant.c:73-74). That clamp is load-bearing for this kernel. */
-static int8_t g_sign_pm1[256][8];
+static int8_t g_sign_pm1[WUBU_GRID_ENTRIES][8];
 static void in2_sign_pm1_init(void)
 {
     static int done = 0;
     if (done) return;
-    for (int v = 0; v < 256; ++v)
+    for (int v = 0; v < WUBU_GRID_ENTRIES; ++v)
         for (int j = 0; j < 8; ++j) g_sign_pm1[v][j] = (int8_t)((v & (1 << j)) ? -1 : 1);
     done = 1;
 }
@@ -233,9 +233,9 @@ int wubu_vec_dot_iq3_s_q8_k_scalar(int n, float *s, const void *w, const void *q
             int sumi = 0;
             for (int l = 0; l < 4; ++l) {
                 const uint8_t *grid1 = (const uint8_t *)(iq3s_grid +
-                    (qs[2 * l + 0] | ((qh[ib32 + 0] << (8 - 2 * l)) & 256)));
+                    (qs[2 * l + 0] | ((qh[ib32 + 0] << (8 - 2 * l)) & (1 << 8))));
                 const uint8_t *grid2 = (const uint8_t *)(iq3s_grid +
-                    (qs[2 * l + 1] | ((qh[ib32 + 0] << (7 - 2 * l)) & 256)));
+                    (qs[2 * l + 1] | ((qh[ib32 + 0] << (7 - 2 * l)) & (1 << 8))));
                 for (int j = 0; j < 4; ++j) {
                     sumi += grid1[j] * q8v[j + 0] * ((signs[l] & ksign_mask[j + 0]) ? -1 : 1);
                     sumi += grid2[j] * q8v[j + 4] * ((signs[l] & ksign_mask[j + 4]) ? -1 : 1);
@@ -249,9 +249,9 @@ int wubu_vec_dot_iq3_s_q8_k_scalar(int n, float *s, const void *w, const void *q
             sumi = 0;
             for (int l = 0; l < 4; ++l) {
                 const uint8_t *grid1 = (const uint8_t *)(iq3s_grid +
-                    (qs[2 * l + 0] | ((qh[ib32 + 1] << (8 - 2 * l)) & 256)));
+                    (qs[2 * l + 0] | ((qh[ib32 + 1] << (8 - 2 * l)) & (1 << 8))));
                 const uint8_t *grid2 = (const uint8_t *)(iq3s_grid +
-                    (qs[2 * l + 1] | ((qh[ib32 + 1] << (7 - 2 * l)) & 256)));
+                    (qs[2 * l + 1] | ((qh[ib32 + 1] << (7 - 2 * l)) & (1 << 8))));
                 for (int j = 0; j < 4; ++j) {
                     sumi += grid1[j] * q8v[j + 0] * ((signs[l] & ksign_mask[j + 0]) ? -1 : 1);
                     sumi += grid2[j] * q8v[j + 4] * ((signs[l] & ksign_mask[j + 4]) ? -1 : 1);
@@ -284,7 +284,7 @@ static inline float iq_hsum_float_8(const __m256 x)
 /* Byte shuffle that broadcasts one 16-bit scale per 32-element group. */
 static inline __m256i iq_get_scale_shuffle_k4(int i)
 {
-    static const uint8_t k_shuffle[256] = {
+    static const uint8_t k_shuffle[WUBU_GRID_ENTRIES] = {
          0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1, 0, 1,
          2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3, 2, 3,
          4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5, 4, 5,
@@ -408,7 +408,7 @@ int wubu_vec_dot_iq3_s_q8_k_avx2(int n, float *s, const void *w, const void *q8v
     const __m256i mask1 = _mm256_loadu_si256((const __m256i *)k_mask1);
     const __m256i mask2 = _mm256_loadu_si256((const __m256i *)k_mask2);
     const __m256i idx_shift = _mm256_set_epi32(1, 2, 3, 4, 5, 6, 7, 8);
-    const __m256i idx_mask = _mm256_set1_epi32(256);
+    const __m256i idx_mask = _mm256_set1_epi32(1 << 8);
 
     typedef union {
         __m256i  vec[2];

@@ -39,12 +39,14 @@
  */
 
 #include "wubu_k_repack.h"
+#include "gguf_reader.h"   /* Q4_K/Q5_K/Q6_K block sizes: one owner */
 
 #include <stdint.h>
 #include <string.h>
 #include <math.h>
 
-#define K_QK 256   /* values per K-quant super-block */
+#include "wubu_quant_geom.h"
+#define K_QK WUBU_QK_K   /* values per K-quant super-block: literal owned by wubu_quant_geom.h */
 
 static float k_half(const uint8_t *p)
 {
@@ -85,7 +87,7 @@ size_t wubu_k_repack(const uint8_t *row, int ty, int n_in, int8_t *q, float *ab)
     switch (ty) {
     case 12: {  /* Q4_K: 144 B */
         for (int b = 0; b < nblk; ++b) {
-            const uint8_t *blk = row + (size_t) b * 144;
+            const uint8_t *blk = row + (size_t) b * Q4_K_BLOCK_SIZE;
             const float d = k_half(blk), dmin = k_half(blk + 2);
             const uint8_t *scales = blk + 4;
             const uint8_t *qs = blk + 16;
@@ -114,7 +116,7 @@ size_t wubu_k_repack(const uint8_t *row, int ty, int n_in, int8_t *q, float *ab)
     }
     case 13: {  /* Q5_K: 176 B */
         for (int b = 0; b < nblk; ++b) {
-            const uint8_t *blk = row + (size_t) b * 176;
+            const uint8_t *blk = row + (size_t) b * Q5_K_BLOCK_SIZE;
             const float d = k_half(blk), dmin = k_half(blk + 2);
             const uint8_t *scales = blk + 4;
             const uint8_t *qh = blk + 16;
@@ -142,7 +144,7 @@ size_t wubu_k_repack(const uint8_t *row, int ty, int n_in, int8_t *q, float *ab)
     }
     case 14: {  /* Q6_K: 210 B */
         for (int b = 0; b < nblk; ++b) {
-            const uint8_t *blk = row + (size_t) b * 210;
+            const uint8_t *blk = row + (size_t) b * Q6_K_BLOCK_SIZE;
             const uint8_t *ql = blk;
             const uint8_t *qh = blk + 128;
             const int8_t *scales = (const int8_t *) (const void *) (blk + 192);

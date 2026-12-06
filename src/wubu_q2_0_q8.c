@@ -14,6 +14,7 @@
 #include <math.h>
 #include <immintrin.h>
 #include <stdint.h>
+#include "gguf_reader.h"   /* Q2_0 geometry owner */
 
 __attribute__((target("avx2")))
 static inline __m256i q2_0_unpack_32(const uint8_t *qs)
@@ -59,7 +60,7 @@ float q2_0_dot_q8(const unsigned char *data, const signed char *xq, const float 
     const __m256i ones = _mm256_set1_epi8(1);
     __m256 acc = _mm256_setzero_ps();
     for (long b = 0; b < nb; ++b) {
-        const unsigned char *blk = data + b * 18;
+        const unsigned char *blk = data + b * (size_t) gguf_block_bytes(GGML_TYPE_Q2_0);
         const float dw = f16_to_f32_local((uint16_t) (blk[0] | (blk[1] << 8)));
         for (int half = 0; half < 2; ++half) {
             const __m256i v = q2_0_unpack_32(blk + 2 + half * 8);

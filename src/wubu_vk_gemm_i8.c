@@ -14,6 +14,7 @@
  * int32 are exact, which is the whole reason to prefer this to f16 with an f32 accumulator.
  */
 #include "wubu_vk_gemm_i8.h"
+#include "wubu_vk_lane.h"   /* WUBU_VK_F16_TILE: tile geometry owned with the other launch constants */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -93,7 +94,7 @@ int wubu_vk_gemm_i8_init(VkPhysicalDevice phys, VkDevice dev, VkQueue q, uint32_
     G.k_major = activation_k_major;
     G.tile_m = tile_m > 0 ? tile_m : 16;
     G.tile_n = tile_n > 0 ? tile_n : 16;
-    G.f16_tile_m = 256; G.f16_tile_n = 256;   /* matches mul_mm_f16_nv2.comp */
+    G.f16_tile_m = WUBU_VK_F16_TILE; G.f16_tile_n = WUBU_VK_F16_TILE;   /* matches mul_mm_f16_nv2.comp */
     {
         VkPhysicalDeviceMemoryProperties mp;
         vkGetPhysicalDeviceMemoryProperties(phys, &mp);
@@ -253,7 +254,7 @@ int wubu_vk_gemm_f16(const uint16_t *w, const uint16_t *xt, int n_rows, int n_in
     /* nn >= 256, not 64: mul_mm_f16_nv2.comp opens with `if (pc.n_rows < TM || pc.nn < TN) return;` at TM=TN=256, so every
      * workgroup refuses and the function used to return a ZERO buffer with ok=1 for any nn in [64,256). A guard that accepts
      * work the kernel declines is worse than no guard -- it turns "cannot do this" into "did it, here are your zeros". */
-    if (!wubu_vk_gemm_f16_ready() || n_rows < 64 || nn < 256 || (n_in % 32) != 0) return 0;
+    if (!wubu_vk_gemm_f16_ready() || n_rows < 64 || nn < WUBU_VK_F16_TILE || (n_in % 32) != 0) return 0;
     const VkDeviceSize wsz = (VkDeviceSize) n_rows * n_in * 2;
     const VkDeviceSize xsz = (VkDeviceSize) nn * n_in * 2;
     const VkDeviceSize ysz = (VkDeviceSize) nn * n_rows * 4;

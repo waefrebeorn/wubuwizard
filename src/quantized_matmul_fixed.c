@@ -31,8 +31,8 @@ void quantized_matmul_from_q8(const void *q8_x,
             float sum = 0.0f;
             for (int64_t qb = 0; qb < (n_rows + WUBU_QK_K - 1) / WUBU_QK_K; qb++) {
                 float dq = q8[qb].d;
-                for (int l = 0; l < 256 && qb * 256 + l < n_rows; l++) {
-                    sum += dq * (float)q8[qb].qs[l] * f32_w[qb * 256 + l + j * n_rows];
+                for (int l = 0; l < WUBU_QK_K && qb * WUBU_QK_K + l < n_rows; l++) {
+                    sum += dq * (float)q8[qb].qs[l] * f32_w[qb * WUBU_QK_K + l + j * n_rows];
                 }
             }
             y[j] = sum;
@@ -50,8 +50,8 @@ void quantized_matmul_from_q8(const void *q8_x,
             float sum = 0.0f;
             for (int64_t qb = 0; qb < (n_rows + WUBU_QK_K - 1) / WUBU_QK_K; qb++) {
                 float dq = q8[qb].d;
-                for (int l = 0; l < 256 && qb * 256 + l < n_rows; l++) {
-                    sum += dq * (float)q8[qb].qs[l] * w_col[qb * 256 + l];
+                for (int l = 0; l < WUBU_QK_K && qb * WUBU_QK_K + l < n_rows; l++) {
+                    sum += dq * (float)q8[qb].qs[l] * w_col[qb * WUBU_QK_K + l];
                 }
             }
             y[j] = sum;

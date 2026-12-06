@@ -28,6 +28,7 @@
 enum {
     WUBU_VK_DEVNAME_MAX = 256,  /* device-name buffer, sized once here */
     WUBU_VK_WG_X = 256,         /* workgroup size: MUST match local_size_x in shaders/act.comp */
+    WUBU_VK_F16_TILE = 256,     /* f16 GEMM tile: MUST match TM/TN in shaders/mul_mm_f16_nv2.comp */
 };
 
 /* Lazily creates the device on first use. Returns 1 when a discrete compute device is usable. */

@@ -857,10 +857,10 @@ float in2_dot_iq4_xs_f32(const uint8_t *row, const float *x, int n_in)
      * one block (rel 0.003 at 512 elements, 5.1 at 768) while each block on its own matched to 1e-7 -- so the loop,
      * not the arithmetic, was wrong. Summing per-block results is simpler to reason about and costs one horizontal
      * reduction per 256 values. */
-    const int nb = n_in / 256;
+    const int nb = n_in / gguf_block_elems(GGML_TYPE_IQ4_XS);
     double sum = 0.0;
     for (int b = 0; b < nb; ++b)
-        sum += (double)in2_dot_iq4_blk(row + (size_t)b * 136, x + (size_t)b * 256);
+        sum += (double)in2_dot_iq4_blk(row + (size_t)b * IQ4_XS_BLOCK_SIZE, x + (size_t)b * gguf_block_elems(GGML_TYPE_IQ4_XS));
     return (float)sum;
 }
 #else
@@ -883,7 +883,7 @@ float in2_dot_q8_0_f32(const uint8_t *row, const float *x, int n_in)
     const int nb = (n_in + 31) / 32;
     __m256 acc = _mm256_setzero_ps();
     for (int b = 0; b < nb; ++b) {
-        const uint8_t *blk = row + (size_t)b * 34;
+        const uint8_t *blk = row + (size_t)b * Q8_0_BLOCK_SIZE;
         const __m256 d = _mm256_set1_ps(gguf_f16_to_f32(wubu_f16_from_bytes(blk, 0)));
         const int8_t *q = (const int8_t *)(const void *)(blk + 2);
         const float *xp = x + (size_t)b * 32;
@@ -919,7 +919,7 @@ static float in2_dot_iq1s_blk(const uint8_t *blk, const float *x)
 {
     const float d = gguf_f16_to_f32(wubu_f16_from_bytes(blk, 0));
     const uint8_t *qs = blk + 2;
-    const uint8_t *qhp = blk + 34;
+    const uint8_t *qhp = blk + (2 + 32);   /* d + qs precedes qh in the IQ1_S block */
     __m256 acc = _mm256_setzero_ps();
     for (int ib = 0; ib < 8; ++ib) {
         const uint16_t qh = (uint16_t)(qhp[2 * ib] | (qhp[2 * ib + 1] << 8));
@@ -946,10 +946,10 @@ static float in2_dot_iq1s_blk(const uint8_t *blk, const float *x)
 __attribute__((target("avx2,fma")))
 float in2_dot_iq1s_f32(const uint8_t *row, const float *x, int n_in)
 {
-    const int nb = n_in / 256;
+    const int nb = n_in / gguf_block_elems(GGML_TYPE_IQ1_S);
     double sum = 0.0;
     for (int b = 0; b < nb; ++b)
-        sum += (double)in2_dot_iq1s_blk(row + (size_t)b * 50, x + (size_t)b * 256);
+        sum += (double)in2_dot_iq1s_blk(row + (size_t)b * IQ1_S_BLOCK_SIZE, x + (size_t)b * gguf_block_elems(GGML_TYPE_IQ1_S));
     return (float)sum;
 }
 
@@ -960,7 +960,7 @@ void dequantize_iq4_xs_row(const uint8_t *data, float *output, int64_t n_elems) 
     // block layout: d(fp16,2) + scales_h(uint16,2) + scales_l[4] + qs[128] = 136 bytes
     int64_t n_blocks = (n_elems + WUBU_QK_K - 1) / WUBU_QK_K;
     for (int64_t b = 0; b < n_blocks; b++) {
-        const uint8_t *block = data + b * 136;
+        const uint8_t *block = data + b * IQ4_XS_BLOCK_SIZE;
         uint16_t d_bits;
         d_bits = wubu_f16_from_bytes((const uint8_t *)(block), 0);
         float d = gguf_f16_to_f32(d_bits);
@@ -989,7 +989,7 @@ void dequantize_iq4_xs_row(const uint8_t *data, float *output, int64_t n_elems) 
 void dequantize_iq4_nl_row(const uint8_t *data, float *output, int64_t n_elems) {
     int64_t n_blocks = (n_elems + 31) / 32;
     for (int64_t b = 0; b < n_blocks; b++) {
-        const uint8_t *block = data + b * 18;
+        const uint8_t *block = data + b * IQ4_NL_BLOCK_SIZE;
         uint16_t d_bits;
         d_bits = wubu_f16_from_bytes((const uint8_t *)(block), 0);
         float d = gguf_f16_to_f32(d_bits);
@@ -1379,7 +1379,7 @@ float gguf_read_kv_f32(const char *path, const char *key, float default_val) {
     
     for (int64_t i = 0; i < n_kv; i++) {
         uint64_t key_len = read_u64(f);
-        char kbuf[256];
+        char kbuf[WUBU_GGUF_NAME_MAX];
         size_t read_len = key_len < 255 ? key_len : 255;
         if (fread(kbuf, 1, read_len, f) != read_len) { fclose(f); return default_val; }
         kbuf[read_len] = '\0';
@@ -1454,7 +1454,7 @@ int64_t gguf_tokenizer_token_count(gguf_ctx *ctx) {
     for (int64_t ki = 0; ki < n_kv; ki++) {
         uint64_t klen = 0;
         if (fread(&klen, 8, 1, ctx->file) != 1) return -1;
-        char key[256];
+        char key[WUBU_GGUF_NAME_MAX];
         if (klen >= sizeof(key)) { fseek(ctx->file, (long)klen, SEEK_CUR); continue; }
         if (fread(key, 1, (size_t)klen, ctx->file) != klen) return -1;
         key[klen] = 0;
@@ -1531,7 +1531,7 @@ int64_t gguf_read_kv_i64(gguf_ctx *ctx, const char *want, int64_t def) {
     for (int64_t ki = 0; ki < n_kv; ki++) {
         uint64_t klen = 0;
         if (fread(&klen, 8, 1, ctx->file) != 1) return def;
-        char key[256];
+        char key[WUBU_GGUF_NAME_MAX];
         if (klen >= sizeof(key)) { fseek(ctx->file, (long)klen, SEEK_CUR); continue; }
         if (fread(key, 1, (size_t)klen, ctx->file) != klen) return def;
         key[klen] = 0;
@@ -1705,7 +1705,7 @@ int gguf_kv_get_str(gguf_ctx *ctx, const char *key, char *out, size_t out_cap)
     for (int64_t ki = 0; ki < n_kv; ki++) {
         uint64_t klen = 0;
         if (fread(&klen, 8, 1, ctx->file) != 1) return 0;
-        char cur[256];
+        char cur[WUBU_GGUF_NAME_MAX];
         if (klen >= sizeof(cur)) {
             if (gguf_fskip64(ctx->file, klen) != 0) return 0;
             int32_t vt = 0;
@@ -1801,7 +1801,7 @@ int gguf_kv_get_f32(gguf_ctx *ctx, const char *key, float *out) {
     for (int64_t ki = 0; ki < n_kv; ki++) {
         uint64_t klen = 0;
         if (fread(&klen, 8, 1, ctx->file) != 1) return 0;
-        char cur[256];
+        char cur[WUBU_GGUF_NAME_MAX];
         if (klen >= sizeof(cur)) { if (gguf_fskip64(ctx->file, klen) != 0) return 0;
                                    int32_t vt = 0; if (fread(&vt, 4, 1, ctx->file) != 1) return 0;
                                    continue; }
@@ -1847,7 +1847,7 @@ int gguf_kv_get_i32_arr(gguf_ctx *ctx, const char *key, int *out, int max) {
     for (int64_t ki = 0; ki < n_kv; ki++) {
         uint64_t klen = 0;
         if (fread(&klen, 8, 1, ctx->file) != 1) return 0;
-        char k[256];
+        char k[WUBU_GGUF_NAME_MAX];
         if (klen >= sizeof(k)) { fseek(ctx->file, (long)klen, SEEK_CUR); continue; }
         if (fread(k, 1, (size_t)klen, ctx->file) != klen) return 0;
         k[klen] = 0;
@@ -1883,15 +1883,15 @@ int gguf_kv_get_i32_arr(gguf_ctx *ctx, const char *key, int *out, int max) {
 // ========== Q2_K Dequant (84 bytes/block, 256 elems/block) ==========
 // Block layout: scales[16] + qs[64] + d[2](fp16) + dmin[2](fp16)
 static void dequantize_q2_K_row(const uint8_t *data, float *output, int64_t n_elems) {
-    int nb = (int)((n_elems + 255) / 256);
+    int nb = (int)((n_elems + WUBU_QK_K - 1) / WUBU_QK_K);
     for (int i = 0; i < nb; i++) {
-        const uint8_t *b = data + i * 84;
+        const uint8_t *b = data + i * Q2_K_BLOCK_SIZE;
         float d = gguf_f16_to_f32(*(const uint16_t*)(b + 80));
-        float min = gguf_f16_to_f32(*(const uint16_t*)(b + 82));
+        float min = gguf_f16_to_f32(*(const uint16_t*)(b + Q2_K_BLOCK_SIZE - 2));
         const uint8_t *sc = b;
         const uint8_t *q = b + 16;
         int is = 0;
-        for (int n = 0; n < 256; n += 128) {
+        for (int n = 0; n < WUBU_QK_K; n += 128) {
             int shift = 0;
             for (int j = 0; j < 4; j++) {
                 uint8_t sc_byte = sc[is++];
@@ -1912,12 +1912,12 @@ static void dequantize_q2_K_row(const uint8_t *data, float *output, int64_t n_el
 // ========== Q3_K Dequant (110 bytes/block, 256 elems/block) ==========
 // Block layout: hmask[32] + qs[64] + scales[12] + d[2](fp16)
 static void dequantize_q3_K_row(const uint8_t *data, float *output, int64_t n_elems) {
-    int nb = (int)((n_elems + 255) / 256);
+    int nb = (int)((n_elems + WUBU_QK_K - 1) / WUBU_QK_K);
     const uint32_t kmask1 = 0x03030303;
     const uint32_t kmask2 = 0x0f0f0f0f;
     
     for (int i = 0; i < nb; i++) {
-        const uint8_t *b = data + i * 110;
+        const uint8_t *b = data + i * Q3_K_BLOCK_SIZE;
         float d_all = gguf_f16_to_f32(*(const uint16_t*)(b + 108));
         const uint8_t *q = b + 32;
         const uint8_t *hm = b;
@@ -1934,7 +1934,7 @@ static void dequantize_q3_K_row(const uint8_t *data, float *output, int64_t n_el
         const int8_t *scales = (const int8_t *)aux;
         int is = 0;
         uint8_t m = 1;
-        for (int n = 0; n < 256; n += 128) {
+        for (int n = 0; n < WUBU_QK_K; n += 128) {
             int shift = 0;
             for (int j = 0; j < 4; j++) {
                 float dl = d_all * (scales[is++] - 32);
@@ -1976,9 +1976,9 @@ void gguf_dequantize(const uint8_t *data, int ggml_type, int64_t n_elems, float 
             int64_t n_blocks = (n_elems + 31) / 32;
             for (int64_t b = 0; b < n_blocks; b++) {
                 uint16_t d_bits;
-                d_bits = wubu_f16_from_bytes((const uint8_t *)(data + b * 34), 0);
+                d_bits = wubu_f16_from_bytes((const uint8_t *)(data + b * Q8_0_BLOCK_SIZE), 0);
                 float d = gguf_f16_to_f32(d_bits);
-                const int8_t *qs = (const int8_t *)(data + b * 34 + 2);
+                const int8_t *qs = (const int8_t *)(data + b * Q8_0_BLOCK_SIZE + 2);
                 for (int j = 0; j < 32 && b * 32 + j < n_elems; j++)
                     output[b * 32 + j] = d * (float)qs[j];
             }
@@ -1988,9 +1988,9 @@ void gguf_dequantize(const uint8_t *data, int ggml_type, int64_t n_elems, float 
             int64_t n_blocks = (n_elems + 31) / 32;
             for (int64_t b = 0; b < n_blocks; b++) {
                 uint16_t d_bits;
-                d_bits = wubu_f16_from_bytes((const uint8_t *)(data + b * 18), 0);
+                d_bits = wubu_f16_from_bytes((const uint8_t *)(data + b * Q4_0_BLOCK_SIZE), 0);
                 float d = gguf_f16_to_f32(d_bits);
-                const uint8_t *qs = data + b * 18 + 2;
+                const uint8_t *qs = data + b * Q4_0_BLOCK_SIZE + 2;
                 for (int j = 0; j < 32 && b * 32 + j < n_elems; j++) {
                     /* ggml layout: elems 0-15 = LOW nibbles, 16-31 = HIGH */
                     int8_t q = (j < 16) ? (int8_t)(qs[j] & 0x0F) - 8
@@ -2034,30 +2034,30 @@ void gguf_dequantize(const uint8_t *data, int ggml_type, int64_t n_elems, float 
 // Calculate raw (quantized) byte size for a tensor type with n_elems
 int64_t gguf_raw_size(int ggml_type, int64_t n_elems) {
     // All supported quant types use WUBU_QK_K=256 block size
-    int64_t n_blocks = (n_elems + 255) / 256;
+    int64_t n_blocks = (n_elems + WUBU_QK_K - 1) / WUBU_QK_K;
     switch (ggml_type) {
         case GGML_TYPE_F32:   return n_elems * 4;
         case GGML_TYPE_F16:   return n_elems * 2;
-        case GGML_TYPE_Q6_K:  return n_blocks * 210;  // d[2] + ql[128] + qh[64] + scales[16]
-        case GGML_TYPE_Q5_K:  return n_blocks * 176;  // d[2] + dmin[2] + scales[12] + qh[32] + qs[128] (verified from model file)
-        case GGML_TYPE_Q8_0:  return ((n_elems + 31) / 32) * 34;  // d[2] + qs[32]
-        case GGML_TYPE_Q4_0:  return ((n_elems + 31) / 32) * 18;  // d[2] + qs[16] nibbles
+        case GGML_TYPE_Q6_K:  return n_blocks * Q6_K_BLOCK_SIZE;  // d[2] + ql[128] + qh[64] + scales[16]
+        case GGML_TYPE_Q5_K:  return n_blocks * Q5_K_BLOCK_SIZE;  // d[2] + dmin[2] + scales[12] + qh[32] + qs[128] (verified from model file)
+        case GGML_TYPE_Q8_0:  return ((n_elems + 31) / 32) * Q8_0_BLOCK_SIZE;  // d[2] + qs[32]
+        case GGML_TYPE_Q4_0:  return ((n_elems + 31) / 32) * Q4_0_BLOCK_SIZE;  // d[2] + qs[16] nibbles
         /* 50, not 42: qh is uint16_t qh[8] = 16 bytes, so 2 + 32 + 16 = 50. The 42 came from counting
          * qh as 8 bytes, which under-allocates 8 bytes per block. It stayed invisible on 256-element
          * probes (the overrun lands inside a padded buffer) and segfaulted the first time a 5.3M-element
          * expert slice was read. ggml's block_iq1_s agrees with 50. */
-        case GGML_TYPE_IQ1_S: return n_blocks * 50;   // d[2] + qs[32] + qh[16]
-        case GGML_TYPE_IQ1_M: return n_blocks * 56;   // d[2] + qs[32] + qh[16] + scales[6]
-        case GGML_TYPE_IQ2_XXS: return n_blocks * 66; // d[2] + qs[64] = 66 (NOT 72 — verified empirically)
-        case GGML_TYPE_IQ2_XS: return n_blocks * 74;  // d[2] + qs[32]*u16 + scales[8] (canonical; dequantize_iq2_xs_row implements this layout)
-        case GGML_TYPE_IQ2_S: return n_blocks * 82;    // d[2] + qs[64] + qh[8] + scales[8]
-        case GGML_TYPE_IQ3_S: return n_blocks * 110;   // d[2] + qs[64] + qh[8] + signs[32] + scales[4]
-        case GGML_TYPE_IQ3_XXS: return n_blocks * 98;   // d[2] + qs[96] = 98 bytes (verified vs llama.cpp struct)
-        case GGML_TYPE_IQ4_NL: return ((n_elems + 31) / 32) * 18;  // d[2] + qs[16], block=32 (same as Q4_0)
-        case GGML_TYPE_IQ4_XS: return n_blocks * 136;  // d[2] + scales_h[2] + scales_l[4] + qs[128]
-        case GGML_TYPE_Q4_K:  return n_blocks * 144;  // d[2] + dmin[2] + scales[12] + qs[128]
-        case GGML_TYPE_Q2_K:  return n_blocks * 84;   // scales[16] + qs[64] + d[2] + dmin[2]
-        case GGML_TYPE_Q3_K:  return n_blocks * 110;  // hmask[32] + qs[64] + scales[12] + d[2]
+        case GGML_TYPE_IQ1_S: return n_blocks * IQ1_S_BLOCK_SIZE;   // d[2] + qs[32] + qh[16]
+        case GGML_TYPE_IQ1_M: return n_blocks * IQ1_M_BLOCK_SIZE;   // d[2] + qs[32] + qh[16] + scales[6]
+        case GGML_TYPE_IQ2_XXS: return n_blocks * IQ2_XXS_BLOCK_SIZE; // d[2] + qs[64] = 66 (NOT 72 — verified empirically)
+        case GGML_TYPE_IQ2_XS: return n_blocks * IQ2_XS_BLOCK_SIZE;  // d[2] + qs[32]*u16 + scales[8] (canonical; dequantize_iq2_xs_row implements this layout)
+        case GGML_TYPE_IQ2_S: return n_blocks * IQ2_S_BLOCK_SIZE;    // d[2] + qs[64] + qh[8] + scales[8]
+        case GGML_TYPE_IQ3_S: return n_blocks * IQ3_S_BLOCK_SIZE;   // d[2] + qs[64] + qh[8] + signs[32] + scales[4]
+        case GGML_TYPE_IQ3_XXS: return n_blocks * IQ3_XXS_BLOCK_SIZE;   // d[2] + qs[96] = 98 bytes (verified vs llama.cpp struct)
+        case GGML_TYPE_IQ4_NL: return ((n_elems + 31) / 32) * IQ4_NL_BLOCK_SIZE;  // d[2] + qs[16], block=32 (same as Q4_0)
+        case GGML_TYPE_IQ4_XS: return n_blocks * IQ4_XS_BLOCK_SIZE;  // d[2] + scales_h[2] + scales_l[4] + qs[128]
+        case GGML_TYPE_Q4_K:  return n_blocks * Q4_K_BLOCK_SIZE;  // d[2] + dmin[2] + scales[12] + qs[128]
+        case GGML_TYPE_Q2_K:  return n_blocks * Q2_K_BLOCK_SIZE;   // scales[16] + qs[64] + d[2] + dmin[2]
+        case GGML_TYPE_Q3_K:  return n_blocks * Q3_K_BLOCK_SIZE;  // hmask[32] + qs[64] + scales[12] + d[2]
         case 39:              return wubu_fp4_raw_size(39, (long)n_elems);  // MXFP4 17/32
         case 40:              return wubu_fp4_raw_size(40, (long)n_elems);  // NVFP4 36/64
         case 42:              return wubu_fp4_raw_size(42, (long)n_elems);  // Q2_0  18/64
@@ -2081,7 +2081,7 @@ int gguf_block_elems(int ggml_type)
         case GGML_TYPE_F32:
         case GGML_TYPE_F16:
         case 30: return 1;    /* flat types have no block */
-        default: return 256;  /* every WUBU_QK_K layout */
+        default: return WUBU_QK_K;  /* every K-superblock layout */
     }
 }
 
@@ -2138,7 +2138,7 @@ int wubu_try_lock(void *addr, size_t len)
             s_swss = k ? (wubu_swss_t) (void *) GetProcAddress(k, "SetProcessWorkingSetSizeEx") : NULL;
             s_tried = 1;
         }
-        if (s_swss) s_swss((void *) -1, (size_t) (256u << 20), (size_t) ((size_t) len + (512u << 20)), 0);
+        if (s_swss) s_swss((void *) -1, (size_t) WUBU_GGUF_PREFETCH_WINDOW, (size_t) ((size_t) len + (512u << 20)), 0);
         return VirtualLock(addr, len) ? 1 : 0;
     }
 #else
@@ -2278,7 +2278,7 @@ void dequantize_q4_K_row(const uint8_t *data, float *output, int64_t n_elems) {
 
 // IQ2_XXS grid from llama.cpp's ggml-common.h (256 entries, each uint64_t holding 8 uint8_t values)
 // Grid values are stored as uint8_t where the actual signed value = stored_byte - 8
-static const uint64_t iq2xxs_grid[256] = {
+const uint64_t iq2xxs_grid[WUBU_GRID_ENTRIES] = {   /* external: dequant_iq2_xxs.c + wubu_tensor_store.c share this one copy */
     0x0808080808080808, 0x080808080808082b, 0x0808080808081919, 0x0808080808082b08,
     0x0808080808082b2b, 0x0808080808190819, 0x0808080808191908, 0x08080808082b0808,
     0x08080808082b082b, 0x08080808082b2b08, 0x08080808082b2b2b, 0x0808080819080819,
@@ -2875,8 +2875,8 @@ void dequantize_iq2_s_row(const uint8_t *data, float *output, int64_t n_elems) {
         float d = gguf_f16_to_f32(d_bits);
         
         const uint8_t *qs = block + 2;        // 64 bytes
-        const uint8_t *qh = block + 66;       // 8 bytes
-        const uint8_t *scales = block + 74;   // 8 bytes
+        const uint8_t *qh = block + (2 + 64);       // 8 bytes, after d+qs
+        const uint8_t *scales = block + (2 + 64 + 8);   // 8 bytes, after qh
         const uint8_t *signs = qs + 32;       // last 32 bytes of qs
         
         float *y = output + b * WUBU_QK_K;
@@ -2916,8 +2916,8 @@ static float in2_dot_iq2s_blk(const uint8_t *block, const float *x)
 {
     const float d = gguf_f16_to_f32(wubu_f16_from_bytes(block, 0));
     const uint8_t *qs = block + 2;
-    const uint8_t *qh = block + 66;
-    const uint8_t *scales = block + 74;
+    const uint8_t *qh = block + (2 + 64);
+    const uint8_t *scales = block + (2 + 64 + 8);
     const uint8_t *signs = qs + 32;
     const __m256i bitv = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
     const __m256i sgnb = _mm256_set1_epi32((int)0x80000000u);
@@ -2958,7 +2958,7 @@ float in2_dot_iq2s_f32(const uint8_t *row, const float *x, int n_in)
 // ========== IQ3_XXS Dequantization (3.0625 bpw, reference llama.cpp) ==========
 
 // iq3xxs_grid: 256 entries, each uint32 packs 4 int8 values
-static const uint32_t iq3xxs_grid[256] = {
+static const uint32_t iq3xxs_grid[WUBU_GRID_ENTRIES] = {
 #include "iq3xxs_grid.inc"
 };
 
@@ -3138,8 +3138,8 @@ void dequantize_iq3_s_row(const uint8_t *data, float *output, int64_t n_elems) {
         float d = gguf_f16_to_f32(d_bits);
         
         const uint8_t *qs = block + 2;              // 64 bytes
-        const uint8_t *qh = block + 66;              // 8 bytes
-        const uint8_t *signs = block + 74;           // 32 bytes
+        const uint8_t *qh = block + (2 + 64);              // 8 bytes
+        const uint8_t *signs = block + (2 + 64 + 8);           // 32 bytes, after qh
         const uint8_t *scales = block + 106;         // 4 bytes
         
         float *y = output + b * WUBU_QK_K;
@@ -3195,7 +3195,7 @@ void dequantize_iq3_s_row(const uint8_t *data, float *output, int64_t n_elems) {
 // ========== IQ1_S Dequantization ==========
 
 // block_iq1_s: 2 (fp16 scale) + 32 (qs) + 16 (qh) = 50 bytes per 256 elements = 1.5625 bpw
-#define IQ1_S_BLOCK_SIZE 50
+/* IQ1_S_BLOCK_SIZE lives in gguf_reader.h (one owner). */
 
 void dequantize_iq1_s_row(const uint8_t *data, float *output, int64_t n_elems) {
     int64_t n_blocks = (n_elems + WUBU_QK_K - 1) / WUBU_QK_K;
@@ -3207,7 +3207,7 @@ void dequantize_iq1_s_row(const uint8_t *data, float *output, int64_t n_elems) {
         float d = gguf_f16_to_f32(d_bits);
         
         const uint8_t *qs = block + 2;
-        const uint16_t *qh = (const uint16_t *)(block + 34);
+        const uint16_t *qh = (const uint16_t *)(block + (2 + 32));
         
         for (int ib = 0; ib < WUBU_QK_K/32; ++ib) {
             float dl = d * (float)(2 * ((qh[ib] >> 12) & 7) + 1);
@@ -3386,8 +3386,8 @@ extern float wubu_iq_dot_q6_K_q8K(const unsigned char *row, int nb, const void *
 int in2_gemv_q6k_q8(int nt, int n_in, int n_out, int64_t rb, const unsigned char *src,
                     const float *X, float *Y)
 {
-    if (nt <= 0 || n_in <= 0 || n_out <= 0 || (n_in % 256) != 0) return -1;
-    const int nb = n_in / 256;
+    if (nt <= 0 || n_in <= 0 || n_out <= 0 || (n_in % gguf_block_elems(GGML_TYPE_Q8_K)) != 0) return -1;
+    const int nb = n_in / gguf_block_elems(GGML_TYPE_Q8_K);
     block_q8_K *q8a = (block_q8_K *) malloc(sizeof(block_q8_K) * (size_t) nb * (size_t) nt);
     if (!q8a) return -2;
     for (int t = 0; t < nt; ++t)

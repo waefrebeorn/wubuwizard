@@ -77,7 +77,7 @@ wubu_ts_fmt wubu_ts_sniff(const char *path)
      * between 8 bytes and 256 MB */
     uint64_t hlen;
     memcpy(&hlen, b, 8);
-    if (hlen > 8 && hlen < (256ULL << 20)) return WUBU_TS_SAFETENSORS;
+    if (hlen > 8 && hlen < WUBU_TS_HEADER_MAX_BYTES) return WUBU_TS_SAFETENSORS;
     return WUBU_TS_UNKNOWN;
 }
 
@@ -359,7 +359,7 @@ static int ts_export_stdump(const wubu_tensor_store_t *ts, const char *out)
 static int ts_export_safetensors(const wubu_tensor_store_t *ts, const char *out)
 {
     /* build the JSON header: {"name":{"dtype":"F32","shape":[...],"data_offsets":[b,e]},...} */
-    size_t hcap = 4096 + (size_t)ts->n * 256;
+    size_t hcap = 4096 + (size_t)ts->n * WUBU_TS_HEADER_GROWTH;
     char *json = (char *)malloc(hcap);
     if (!json) return -1;
     size_t p = 0;
@@ -367,7 +367,7 @@ static int ts_export_safetensors(const wubu_tensor_store_t *ts, const char *out)
     int64_t blob = 0;
     for (int i = 0; i < ts->n; i++) {
         const wubu_ts_entry *e = &ts->entries[i];
-        char shape[256]; shape[0] = 0;
+        char shape[WUBU_ST_NAME_MAX]; shape[0] = 0;
         int nd = e->n_dims ? e->n_dims : 1;
         size_t sp = 0;
         for (int d = 0; d < nd; d++) {
@@ -484,7 +484,7 @@ static int ts_export_gguf_typed(const wubu_tensor_store_t *ts,
         fwrite(&gtype, 4, 1, w);
         uint64_t off = (uint64_t)data_off;
         fwrite(&off, 8, 1, w);
-        int64_t bytes = q8 ? ((e->n_elems + 31) / 32) * 34
+        int64_t bytes = q8 ? ((e->n_elems + 31) / 32) * Q8_0_BLOCK_SIZE
                            : e->n_elems * 4;
         data_off += bytes;
         if (data_off % alignment) data_off += alignment - data_off % alignment;
@@ -528,13 +528,13 @@ static int ts_export_gguf_typed(const wubu_tensor_store_t *ts,
             }
             /* INTERLEAVED: [d16][32 x int8] per block (34 B) */
             {
-                uint8_t *blk = (uint8_t *)malloc((size_t)nb * 34);
+                uint8_t *blk = (uint8_t *)malloc((size_t)nb * Q8_0_BLOCK_SIZE);
                 if (!blk) { free(buf); free(dbuf); free(qbuf); fclose(w); return -1; }
                 for (int64_t b = 0; b < nb; b++) {
-                    memcpy(blk + b * 34, &dbuf[b], 2);
-                    memcpy(blk + b * 34 + 2, qbuf + b * 32, 32);
+                    memcpy(blk + b * Q8_0_BLOCK_SIZE, &dbuf[b], 2);
+                    memcpy(blk + b * Q8_0_BLOCK_SIZE + 2, qbuf + b * 32, 32);
                 }
-                fwrite(blk, 1, (size_t)nb * 34, w);
+                fwrite(blk, 1, (size_t)nb * Q8_0_BLOCK_SIZE, w);
                 free(blk);
             }
             free(dbuf); free(qbuf);
@@ -542,7 +542,7 @@ static int ts_export_gguf_typed(const wubu_tensor_store_t *ts,
             fwrite(buf, sizeof(float), (size_t)e->n_elems, w);
         }
         free(buf);
-        long rem = (long)((q8 ? ((e->n_elems + 31) / 32) * 34 : e->n_elems * 4)) % alignment;
+        long rem = (long)((q8 ? ((e->n_elems + 31) / 32) * Q8_0_BLOCK_SIZE : e->n_elems * 4)) % alignment;
         if (rem) { long need = alignment - rem; while (need--) fputc(0, w); }
     }
     fclose(w);
@@ -616,11 +616,8 @@ static int quant_for_role(wubu_ts_role r)
 
 static int64_t q_bytes(int type, int64_t n_elems)
 {
-    if (type == 0) return n_elems * 4;
-    if (type == GGML_TYPE_Q8_0) return ((n_elems + 31) / 32) * 34;
-    if (type == GGML_TYPE_Q4_0) return ((n_elems + 31) / 32) * 18;
-    if (type == GGML_TYPE_IQ2_XXS) return ((n_elems + 255) / 256) * 66;
-    return -1;
+    /* gguf_raw_size is the one owner of type->bytes (unknown types return -1 there too). */
+    return gguf_raw_size(type, n_elems);
 }
 
 static int write_quant_block(FILE *w, int type, const float *buf, int64_t n_elems)
@@ -632,7 +629,7 @@ static int write_quant_block(FILE *w, int type, const float *buf, int64_t n_elem
     if (type == GGML_TYPE_Q8_0) {
         uint16_t *d16 = (uint16_t *)malloc((size_t)nb * 2);
         int8_t *qs = (int8_t *)malloc((size_t)nb * 32);
-        uint8_t *blk = (uint8_t *)malloc((size_t)nb * 34);
+        uint8_t *blk = (uint8_t *)malloc((size_t)nb * Q8_0_BLOCK_SIZE);
         if (!d16 || !qs || !blk) { free(d16); free(qs); free(blk); return -1; }
         for (int64_t b = 0; b < nb; b++) {
             float amax = 0.0f;
@@ -651,31 +648,31 @@ static int write_quant_block(FILE *w, int type, const float *buf, int64_t n_elem
         /* INTERLEAVED blocks: [d16][32 x int8] per block -- writing all
          * d16s then all qs as two chunks drifts every block after 0. */
         for (int64_t b = 0; b < nb; b++) {
-            memcpy(blk + b * 34, &d16[b], 2);
-            memcpy(blk + b * 34 + 2, qs + b * 32, 32);
+            memcpy(blk + b * Q8_0_BLOCK_SIZE, &d16[b], 2);
+            memcpy(blk + b * Q8_0_BLOCK_SIZE + 2, qs + b * 32, 32);
         }
-        int rc = (fwrite(blk, 1, (size_t)nb * 34, w) == (size_t)nb * 34) ? 0 : -1;
+        int rc = (fwrite(blk, 1, (size_t)nb * Q8_0_BLOCK_SIZE, w) == (size_t)nb * Q8_0_BLOCK_SIZE) ? 0 : -1;
         free(d16); free(qs); free(blk);
         return rc;
     }
     if (type == GGML_TYPE_IQ2_XXS) {
-        int64_t nb = (n_elems + 255) / 256;
-        uint8_t *blk = (uint8_t *)malloc((size_t)nb * 66);
+        int64_t nb = (n_elems + WUBU_QK_K - 1) / WUBU_QK_K;
+        uint8_t *blk = (uint8_t *)malloc((size_t)nb * IQ2_XXS_BLOCK_SIZE);
         if (!blk) return -1;
         for (int64_t b = 0; b < nb; b++) {
-            float tmp[256];
-            for (int j = 0; j < 256; j++)
-                tmp[j] = (b * 256 + j < n_elems) ? buf[b * 256 + j] : 0.0f;
-            iq2xxs_encode_block(tmp, blk + b * 66);
+            float tmp[WUBU_QK_K];
+            for (int j = 0; j < WUBU_QK_K; j++)
+                tmp[j] = (b * WUBU_QK_K + j < n_elems) ? buf[b * WUBU_QK_K + j] : 0.0f;
+            iq2xxs_encode_block(tmp, blk + b * IQ2_XXS_BLOCK_SIZE);
         }
-        int rc = (fwrite(blk, 1, (size_t)nb * 66, w) == (size_t)nb * 66) ? 0 : -1;
+        int rc = (fwrite(blk, 1, (size_t)nb * IQ2_XXS_BLOCK_SIZE, w) == (size_t)nb * IQ2_XXS_BLOCK_SIZE) ? 0 : -1;
         free(blk);
         return rc;
     }
     if (type == GGML_TYPE_Q4_0) {
         uint16_t *d16 = (uint16_t *)malloc((size_t)nb * 2);
         uint8_t *q4 = (uint8_t *)malloc((size_t)nb * 16);
-        uint8_t *blk = (uint8_t *)malloc((size_t)nb * 18);
+        uint8_t *blk = (uint8_t *)malloc((size_t)nb * Q4_0_BLOCK_SIZE);
         if (!d16 || !q4 || !blk) { free(d16); free(q4); free(blk); return -1; }
         for (int64_t b = 0; b < nb; b++) {
             float amax = 0.0f;
@@ -699,10 +696,10 @@ static int write_quant_block(FILE *w, int type, const float *buf, int64_t n_elem
         }
         /* INTERLEAVED: [d16][16 nibbles] per block (18 bytes) */
         for (int64_t b = 0; b < nb; b++) {
-            memcpy(blk + b * 18, &d16[b], 2);
-            memcpy(blk + b * 18 + 2, q4 + b * 16, 16);
+            memcpy(blk + b * Q4_0_BLOCK_SIZE, &d16[b], 2);
+            memcpy(blk + b * Q4_0_BLOCK_SIZE + 2, q4 + b * 16, 16);
         }
-        int rc = (fwrite(blk, 1, (size_t)nb * 18, w) == (size_t)nb * 18) ? 0 : -1;
+        int rc = (fwrite(blk, 1, (size_t)nb * Q4_0_BLOCK_SIZE, w) == (size_t)nb * Q4_0_BLOCK_SIZE) ? 0 : -1;
         free(d16); free(q4); free(blk);
         return rc;
     }
@@ -776,74 +773,8 @@ int wubu_ts_export_mixed(const wubu_tensor_store_t *ts, const char *out_path)
     return 0;
 }
 
-/* iq2xxs_grid[256] -- the IQ2_XXS 8-dim codebook (copied from
- * src/dequant_iq2_xxs.c; each uint64 packs 8 small-int magnitudes). */
-static const uint64_t IQ2XXS_GRID[256] = {
-    0x0808080808080808, 0x080808080808082b, 0x0808080808081919, 0x0808080808082b08,
-    0x0808080808082b2b, 0x0808080808190819, 0x0808080808191908, 0x08080808082b0808,
-    0x08080808082b082b, 0x08080808082b2b08, 0x08080808082b2b2b, 0x0808080819080819,
-    0x0808080819081908, 0x0808080819190808, 0x0808080819192b08, 0x08080808192b0819,
-    0x08080808192b1908, 0x080808082b080808, 0x080808082b08082b, 0x080808082b082b2b,
-    0x080808082b2b082b, 0x0808081908080819, 0x0808081908081908, 0x0808081908190808,
-    0x0808081908191919, 0x0808081919080808, 0x080808192b081908, 0x080808192b192b08,
-    0x0808082b08080808, 0x0808082b0808082b, 0x0808082b082b082b, 0x0808082b2b08082b,
-    0x0808190808080819, 0x0808190808081908, 0x0808190808190808, 0x08081908082b0819,
-    0x08081908082b1908, 0x0808190819080808, 0x080819081908082b, 0x0808190819082b08,
-    0x08081908192b0808, 0x080819082b080819, 0x080819082b081908, 0x080819082b190808,
-    0x080819082b2b1908, 0x0808191908080808, 0x080819190808082b, 0x0808191908082b08,
-    0x08081919082b0808, 0x080819191908192b, 0x08081919192b2b19, 0x080819192b080808,
-    0x080819192b190819, 0x0808192b08082b19, 0x0808192b08190808, 0x0808192b19080808,
-    0x0808192b2b081908, 0x0808192b2b2b1908, 0x08082b0808080808, 0x08082b0808081919,
-    0x08082b0808082b08, 0x08082b0808191908, 0x08082b08082b2b08, 0x08082b0819080819,
-    0x08082b0819081908, 0x08082b0819190808, 0x08082b081919082b, 0x08082b082b082b08,
-    0x08082b1908081908, 0x08082b1919080808, 0x08082b2b0808082b, 0x08082b2b08191908,
-    0x0819080808080819, 0x0819080808081908, 0x0819080808190808, 0x08190808082b0819,
-    0x0819080819080808, 0x08190808192b0808, 0x081908082b081908, 0x081908082b190808,
-    0x081908082b191919, 0x0819081908080808, 0x0819081908082b08, 0x08190819082b0808,
-    0x0819081919190808, 0x0819081919192b2b, 0x081908192b080808, 0x0819082b082b1908,
-    0x0819082b19081919, 0x0819190808080808, 0x0819190808082b08, 0x08191908082b0808,
-    0x08191908082b1919, 0x0819190819082b19, 0x081919082b080808, 0x0819191908192b08,
-    0x08191919192b082b, 0x0819192b08080808, 0x0819192b0819192b, 0x08192b0808080819,
-    0x08192b0808081908, 0x08192b0808190808, 0x08192b0819080808, 0x08192b082b080819,
-    0x08192b1908080808, 0x08192b1908081919, 0x08192b192b2b0808, 0x08192b2b19190819,
-    0x082b080808080808, 0x082b08080808082b, 0x082b080808082b2b, 0x082b080819081908,
-    0x082b0808192b0819, 0x082b08082b080808, 0x082b08082b08082b, 0x082b0819082b2b19,
-    0x082b081919082b08, 0x082b082b08080808, 0x082b082b0808082b, 0x082b190808080819,
-    0x082b190808081908, 0x082b190808190808, 0x082b190819080808, 0x082b19081919192b,
-    0x082b191908080808, 0x082b191919080819, 0x082b1919192b1908, 0x082b192b2b190808,
-    0x082b2b0808082b08, 0x082b2b08082b0808, 0x082b2b082b191908, 0x082b2b2b19081908,
-    0x1908080808080819, 0x1908080808081908, 0x1908080808190808, 0x1908080808192b08,
-    0x19080808082b0819, 0x19080808082b1908, 0x1908080819080808, 0x1908080819082b08,
-    0x190808081919192b, 0x19080808192b0808, 0x190808082b080819, 0x190808082b081908,
-    0x190808082b190808, 0x1908081908080808, 0x19080819082b0808, 0x19080819192b0819,
-    0x190808192b080808, 0x190808192b081919, 0x1908082b08080819, 0x1908082b08190808,
-    0x1908082b19082b08, 0x1908082b1919192b, 0x1908082b192b2b08, 0x1908190808080808,
-    0x1908190808082b08, 0x19081908082b0808, 0x190819082b080808, 0x190819082b192b19,
-    0x190819190819082b, 0x19081919082b1908, 0x1908192b08080808, 0x19082b0808080819,
-    0x19082b0808081908, 0x19082b0808190808, 0x19082b0819080808, 0x19082b0819081919,
-    0x19082b1908080808, 0x19082b1919192b08, 0x19082b19192b0819, 0x19082b192b08082b,
-    0x19082b2b19081919, 0x19082b2b2b190808, 0x1919080808080808, 0x1919080808082b08,
-    0x1919080808190819, 0x1919080808192b19, 0x19190808082b0808, 0x191908082b080808,
-    0x191908082b082b08, 0x1919081908081908, 0x191908191908082b, 0x191908192b2b1908,
-    0x1919082b2b190819, 0x191919082b190808, 0x191919082b19082b, 0x1919191908082b2b,
-    0x1919192b08080819, 0x1919192b19191908, 0x19192b0808080808, 0x19192b0808190819,
-    0x19192b0808192b19, 0x19192b08192b1908, 0x19192b1919080808, 0x19192b2b08082b08,
-    0x192b080808081908, 0x192b080808190808, 0x192b080819080808, 0x192b0808192b2b08,
-    0x192b081908080808, 0x192b081919191919, 0x192b082b08192b08, 0x192b082b192b0808,
-    0x192b190808080808, 0x192b190808081919, 0x192b191908190808, 0x192b19190819082b,
-    0x192b19192b081908, 0x192b2b081908082b, 0x2b08080808080808, 0x2b0808080808082b,
-    0x2b08080808082b2b, 0x2b08080819080819, 0x2b0808082b08082b, 0x2b08081908081908,
-    0x2b08081908192b08, 0x2b08081919080808, 0x2b08082b08190819, 0x2b08190808080819,
-    0x2b08190808081908, 0x2b08190808190808, 0x2b08190808191919, 0x2b08190819080808,
-    0x2b081908192b0808, 0x2b08191908080808, 0x2b0819191908192b, 0x2b0819192b191908,
-    0x2b08192b08082b19, 0x2b08192b19080808, 0x2b08192b192b0808, 0x2b082b080808082b,
-    0x2b082b1908081908, 0x2b082b2b08190819, 0x2b19080808081908, 0x2b19080808190808,
-    0x2b190808082b1908, 0x2b19080819080808, 0x2b1908082b2b0819, 0x2b1908190819192b,
-    0x2b1908192b080808, 0x2b19082b19081919, 0x2b19190808080808, 0x2b191908082b082b,
-    0x2b19190819081908, 0x2b19191919190819, 0x2b192b082b080819, 0x2b192b19082b0808,
-    0x2b2b08080808082b, 0x2b2b080819190808, 0x2b2b08082b081919, 0x2b2b081908082b19,
-    0x2b2b082b08080808, 0x2b2b190808192b08, 0x2b2b2b0819190808, 0x2b2b2b1908081908,
-};
+/* The IQ2_XXS codebook (iq2xxs_grid) is owned by gguf_reader.c and declared in
+ * gguf_reader.h -- this file used to carry a third copy of the 256-entry table. */
 
 
 
@@ -864,7 +795,7 @@ static void iq2xxs_encode_block(const float *v, uint8_t *blk)
 {
     /* d = amax / (max grid 43 * max scale 3.875) */
     float amax = 0.0f;
-    for (int i = 0; i < 256; i++) { float a = fabsf(v[i]); if (a > amax) amax = a; }
+    for (int i = 0; i < WUBU_QK_K; i++) { float a = fabsf(v[i]); if (a > amax) amax = a; }
     float d = (amax > 0.0f) ? amax / (43.0f * 3.875f) : 0.0f;
     uint16_t d16 = f32_to_f16(d);
     memcpy(blk, &d16, 2);
@@ -882,8 +813,8 @@ static void iq2xxs_encode_block(const float *v, uint8_t *blk)
                 for (int l = 0; l < 4; l++) {
                     /* sign-folded magnitude search over the 256 codebook */
                     float bg = 1e30f; int bg_idx = 0; uint32_t sg = 0;
-                    for (int g = 0; g < 256; g++) {
-                        const uint8_t *cv = (const uint8_t *)(&IQ2XXS_GRID[g]);
+                    for (int g = 0; g < WUBU_GRID_ENTRIES; g++) {
+                        const uint8_t *cv = (const uint8_t *)(&iq2xxs_grid[g]);
                         float e = 0.0f;
                         for (int j = 0; j < 8; j++) {
                             float diff = mags[l * 8 + j] - db * (float)cv[j];
@@ -895,7 +826,7 @@ static void iq2xxs_encode_block(const float *v, uint8_t *blk)
                     for (int j = 0; j < 8; j++)
                         if (s[l * 8 + j] < 0.0f) sg |= (1u << j);
                     /* re-encode error with the chosen codebook + signs */
-                    const uint8_t *cv = (const uint8_t *)(&IQ2XXS_GRID[bg_idx]);
+                    const uint8_t *cv = (const uint8_t *)(&iq2xxs_grid[bg_idx]);
                     for (int j = 0; j < 8; j++) {
                         float rec = db * (float)cv[j];
                         if (sg & (1u << j)) rec = -rec;

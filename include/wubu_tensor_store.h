@@ -23,6 +23,9 @@
 #include <stdint.h>
 #include <stddef.h>
 
+#define WUBU_TS_HEADER_MAX_BYTES (256ull << 20)  /* safetensors header sanity cap (256 MiB) */
+#define WUBU_TS_HEADER_GROWTH 256              /* JSON header growth quantum per tensor */
+
 #ifdef __cplusplus
 extern "C" {
 #endif

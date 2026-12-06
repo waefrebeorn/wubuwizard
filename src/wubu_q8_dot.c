@@ -5,6 +5,7 @@
  * which is one rounding instead of one per element -- the same value to within float64, and marginally closer to it.
  */
 #include "wubu_q8_dot.h"
+#include "gguf_reader.h"   /* Q8_0_BLOCK_SIZE owner */
 #include "wubu_f16_bits.h"
 
 #include <string.h>
@@ -13,7 +14,7 @@
 #include <immintrin.h>
 #endif
 
-#define Q8_0_BLOCK_BYTES 34
+#define Q8_0_BLOCK_BYTES Q8_0_BLOCK_SIZE   /* literal owned by gguf_reader.h */
 #define Q8_0_BLOCK_ELEMS 32
 
 /* The scalar form, used for the tail of a 4-row block and by any build without AVX2. Kept beside the vector form so

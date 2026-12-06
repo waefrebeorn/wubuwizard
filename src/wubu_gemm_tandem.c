@@ -56,13 +56,13 @@ int wubu_gemm_tandem_q8_nt(int ty, const void *w, size_t rb, int n_in, int n_out
 {
     if (st) memset(st, 0, sizeof(*st));
     if (!w || !X || !Y || n_in <= 0 || n_out <= 0 || nt < 1 || nt > 16) return 0;
-    if (ty != 8 || (n_in % 256) != 0) return 0;                 /* proven for Q8_0 activations on 256-wide blocks */
+    if (ty != 8 || (n_in % gguf_block_elems(GGML_TYPE_Q8_K)) != 0) return 0;                 /* proven for Q8_0 activations on 256-wide blocks */
     if (!wubu_cuda_resident_q8_nt) return 0;                    /* CPU-only build: the caller keeps its own path */
 
     const double t_all = now_s();
 
     /* Activations are quantised once and shared: quantising them twice would hand the host a job the card already did. */
-    const int nblk = n_in / 256;
+    const int nblk = n_in / gguf_block_elems(GGML_TYPE_Q8_K);
     block_q8_K *qa = (block_q8_K *) malloc(sizeof(block_q8_K) * (size_t) nblk * (size_t) nt);
     if (!qa) return 0;
     for (int t = 0; t < nt; ++t) quantize_row_q8_K(X + (size_t) t * n_in, qa + (size_t) t * nblk, n_in);
@@ -153,14 +153,14 @@ int wubu_gemm_q8_0_rows(const void *w, int64_t rb, int n_in, int n_out,
     if (!w || !X || !Y || n_in <= 0 || n_out <= 0 || nt <= 0 || nt > 64) return 0;
     if ((n_in % 32) != 0) return 0;
     const int nb = n_in / 32;
-    if ((int64_t) nb * 34 > rb + 1) return 0;
+    if ((int64_t) nb * Q8_0_BLOCK_SIZE > rb + 1) return 0;
     float acc[64];
     const unsigned char *base = (const unsigned char *) w;
     for (int r = 0; r < n_out; ++r) {
         const unsigned char *row = base + (int64_t) r * rb;
         for (int t = 0; t < nt; ++t) acc[t] = 0.0f;
         for (int b = 0; b < nb; ++b) {
-            const unsigned char *blk = row + (int64_t) b * 34;
+            const unsigned char *blk = row + (int64_t) b * Q8_0_BLOCK_SIZE;
             const float d = wgt_q8_0_scale(blk);
             const signed char *q = (const signed char *) (blk + 2);
             float qf[32];

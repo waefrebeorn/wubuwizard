@@ -43,6 +43,22 @@ SCOPE = [
     # outside this budget, so a literal added there was invisible to the only check that can see it.
     "src/wubu_vk_lane.c",
     "src/wubu_inkling2_fwd.c",
+    # Wave 2 (2026-12-06): the remaining quant-adjacent modules. Their literals were
+    # invisible to this budget until the tree-wide scan found 454 scored hits outside
+    # the original scope; the quant-geometry ones are fixed here, the rest (name
+    # buffers, model dims) are triaged in docs/HARDCODING-CENSUS.md.
+    "src/gguf_reader.c",
+    "src/dequant_iq2_xxs.c",
+    "src/wubu_k_repack.c",
+    "src/wubu_iq2_panel.c",
+    "src/wubu_q8_dot.c",
+    "src/wubu_q2_0_q8.c",
+    "src/wubu_gemm_tandem.c",
+    "src/wubu_vecdot_iq.c",
+    "src/quantized_matmul_fixed.c",
+    "src/wubu_iq_c11.c",
+    "src/wubu_tensor_store.c",
+    "src/wubu_vk_gemm_i8.c",
 ]
 
 

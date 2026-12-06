@@ -29,6 +29,31 @@ Measured with wubuos `tools/hardcode_census.py --root src/brain`; baseline in
 Totals at baseline: dup_conflicts=79, dup_mirrors=41, paths=506, env=1131,
 alloc=20, sleep=3 (files=2324).
 
+## Wave 2 (2026-12-06, same day): budget scope widened, 81 -> 9
+
+The tree-wide scan found 454 scored literals in 104 files outside the original
+budget scope. Most are NOT quant geometry (name buffers `char x[256]`, model
+dims in research files, image sizes) -- widening the budget to them would flood
+the gate with false positives, which teaches people to ignore it. The
+quant-adjacent files joined the scope instead (`gguf_reader.c`, `dequant_iq2_xxs.c`,
+`wubu_k_repack.c`, `wubu_iq2_panel.c`, `wubu_q8_dot.c`, `wubu_q2_0_q8.c`,
+`wubu_gemm_tandem.c`, `wubu_vecdot_iq.c`, `quantized_matmul_fixed.c`,
+`wubu_iq_c11.c`, `wubu_tensor_store.c`, `wubu_vk_gemm_i8.c`): 81 -> 9.
+
+- The GGML type enum and all block-size defines moved from `gguf_reader.h` to
+  `wubu_quant_geom.h` (gguf_reader.h includes it back): `wubu_iq_c11.c` includes
+  ggml-common.h, whose `block_q8_K` collides with gguf_reader.h's, so the format
+  facts both files ask for now live in the header neither conflicts with.
+- The IQ2_XXS codebook existed FOUR times (gguf_reader, dequant_iq2_xxs,
+  quantized_dot_generic, tensor_store; all byte-identical, verified before
+  dedupe). One copy remains in gguf_reader.c, declared extern in gguf_reader.h.
+- `wubu_tensor_store.c`'s private `q_bytes` table deleted: forwards to
+  `gguf_raw_size`.
+- Residual 9, all in `wubu_iq_c11.c`: numeric type ids pasted into identifiers
+  by the DEFINE_ROW_DOT/IQ_CASE macro families (`rows1_##TY`). The paste operand
+  cannot be an enum name; removing these means splitting every macro family
+  into (enum, number) pairs. Tracked here, budgeted honestly at 9.
+
 - `WUBU_*` dims (wubu.h vs wubu_runtime_dims.h): DESIGNED. wubu.h includes the
   runtime-dims revolver first; its literals are the `#ifndef` fallback defaults
   for the un-probed seed geometry. Values differ because they are different
