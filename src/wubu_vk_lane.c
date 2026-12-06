@@ -716,23 +716,26 @@ static void stage_abort(VkBuffer sw, VkDeviceMemory swm, VkBuffer sws, VkDeviceM
     if (sw) { vkDestroyBuffer(L.dev, sw, NULL); vkFreeMemory(L.dev, swm, NULL); }
     if (sws) { vkDestroyBuffer(L.dev, sws, NULL); vkFreeMemory(L.dev, swsm, NULL); }
 }
-/* Device buffers + DMA + residency bookkeeping for an already-staged tensor. Room must already have been made
- * with evict_make_room(wbytes + sbytes); the slot at L.cache_n is ours. */
+/* Device buffers + DMA for an already-staged tensor. Resident mode (scratch == NULL): room must already
+ * have been made with evict_make_room(wbytes + sbytes) and the slot at L.cache_n is ours. Streaming mode
+ * (scratch != NULL, prefill): buffers live in the caller's entry, no residency accounting, nothing enters
+ * the cache -- one-shot weights must not evict the decode working set (measured: resident prefill uploads
+ * under DN_LANE thrashed both sets, 49 s vs 5.4 s). The caller destroys scratch buffers after the wait. */
 static entry *stage_finish(int64_t id, int ty, int n_rows, int n_in, int nblk,
                            VkBuffer sw, VkDeviceMemory swm, VkBuffer sws, VkDeviceMemory swsm,
-                           size_t wbytes, size_t sbytes) {
+                           size_t wbytes, size_t sbytes, entry *scratch) {
     entry *e = NULL;
     if (getenv("IN2_VK_DEBUG")) fprintf(stderr, "stage_pack: id=%lld ty=%d rows=%d nblk=%d wb=%zu sb=%zu dev=%p\n",
                                        (long long) id, ty, n_rows, nblk, wbytes, sbytes, (void *) L.dev);
 
     /* The entry has to exist before the device-local buffers: the refactor that split this out of cache_upload lost these
      * five lines and kept the descriptor write, which handed Vulkan null buffers and faulted inside the driver. */
-    e = &L.cache[L.cache_n];
+    e = scratch ? scratch : &L.cache[L.cache_n];
     memset(e, 0, sizeof *e);
     e->id = id; e->ty = ty; e->n_rows = n_rows; e->n_in = n_in; e->nblk = nblk;
-    e->lru_tick = ++g_lru_tick;
+    if (!scratch) e->lru_tick = ++g_lru_tick;
     e->bytes = wbytes + sbytes;
-    L_res_bytes += e->bytes;
+    if (!scratch) L_res_bytes += e->bytes;
     if (!buf_make((VkDeviceSize) wbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &e->w, &e->wm, NULL)) {
         if (getenv("IN2_UNION_WHY")) fprintf(stderr, "UPFAIL buf(w) %.1f MB ty=%d\n", (double) wbytes / 1e6, ty);
@@ -767,7 +770,7 @@ static entry *stage_finish(int64_t id, int ty, int n_rows, int n_in, int nblk,
         fprintf(stderr, "VKUPLOAD ty=%d %.1f MB in %.0f ms (%.2f GB/s)\n", ty, (double) (wbytes + sbytes) / 1e6,
                 (vk_now() - t0) * 1e3, (double) (wbytes + sbytes) / (vk_now() - t0 + 1e-9) / 1e9);
     L.uploads++;
-    L.cache_n++;
+    if (!scratch) L.cache_n++;
 
 done:
     stage_abort(sw, swm, sws, swsm);
@@ -775,12 +778,13 @@ done:
 }
 
 /* Pack one Q8_0 tensor and hand it to the card once. This is the whole DMA budget for a tensor's lifetime. */
-static entry *cache_upload(int64_t id, const void *rows, int ty, int n_rows, int n_in, int nblk) {
+static entry *cache_upload_ex(int64_t id, const void *rows, int ty, int n_rows, int n_in, int nblk, entry *scratch) {
     const size_t wpr = (size_t) nblk * 8;                 /* words per row */
     const size_t wbytes = (size_t) n_rows * wpr * 4;
     const size_t sbytes = (size_t) n_rows * (size_t) nblk * 16;
-    /* make room first (coldest-out), then repack straight into the mapped staging buffers */
-    if (!evict_make_room(wbytes + sbytes)) return NULL;
+    /* make room first (coldest-out), then repack straight into the mapped staging buffers.
+     * Streaming (scratch != NULL) skips residency entirely: no eviction, no insertion. */
+    if (!scratch && !evict_make_room(wbytes + sbytes)) return NULL;
    /* per block: [a0,b0,a1,b1] */
 
     VkBuffer sw = VK_NULL_HANDLE, sws = VK_NULL_HANDLE;
@@ -880,12 +884,16 @@ static entry *cache_upload(int64_t id, const void *rows, int ty, int n_rows, int
             }
         }
     }
-    e = stage_finish(id, ty, n_rows, n_in, nblk, sw, swm, sws, swsm, wbytes, sbytes);
+    e = stage_finish(id, ty, n_rows, n_in, nblk, sw, swm, sws, swsm, wbytes, sbytes, scratch);
     return e;
 
 done:
     stage_abort(sw, swm, sws, swsm);
     return NULL;
+}
+
+static entry *cache_upload(int64_t id, const void *rows, int ty, int n_rows, int n_in, int nblk) {
+    return cache_upload_ex(id, rows, ty, n_rows, n_in, nblk, NULL);
 }
 
 /* Six-binding descriptor set write: the Q8 set plus the expert row bases. */
@@ -1012,7 +1020,7 @@ static entry *cache_upload_iq(int64_t id, const void *rows, int ty, int n_rows, 
                 slot, W, BB, nb256, dstride, (unsigned) pw[0], (unsigned) pw[1],
                 (double) ps[0], (double) ps[1], (double) ps[2], (double) ps[3]); } }
     const double up0 = vk_now();
-    entry *e = stage_finish(id, ty, n_rows, n_in, nb256, sw, swm, sws, swsm, wbytes, sbytes);
+    entry *e = stage_finish(id, ty, n_rows, n_in, nb256, sw, swm, sws, swsm, wbytes, sbytes, NULL);
     L.iq_upload_s += vk_now() - up0;
     if (!e) return NULL;
     e->nb256 = nb256;
@@ -1912,6 +1920,8 @@ int wubu_vk_matvec(int64_t tensor_id, const void *rows, int ty, int n_rows, int 
  */
 #define VK_BT_TOK 8
 
+static int bt_dispatch(entry *e, VkPipeline pipe, const float *x, int nn, int n_in, int n_rows, float *y);
+
 static int wubu_vk_matvec_bt_locked(int64_t tensor_id, const void *rows, int ty, int n_rows, int n_in,
                                     const float *x, int nn, float *y, VkPipeline pipe) {
     if (!wubu_vk_ready() || pipe == VK_NULL_HANDLE) return 0;
@@ -1929,7 +1939,11 @@ static int wubu_vk_matvec_bt_locked(int64_t tensor_id, const void *rows, int ty,
     entry *e = cache_get(tensor_id);
     if (!e) { e = cache_upload(tensor_id, rows, ty, n_rows, n_in, nblk); if (!e) return 0; }
     else { L.hits++; if (e->n_rows != n_rows || e->n_in != n_in || e->ty != ty) return 0; }
+    return bt_dispatch(e, pipe, x, nn, n_in, n_rows, y);
+}
 
+static int bt_dispatch(entry *e, VkPipeline pipe, const float *x, int nn, int n_in, int n_rows, float *y) {
+    const int nblk = n_in / 32;
     for (int t = 0; t < VK_BT_TOK; ++t) {
         float *act = L.act_map + (size_t) t * (size_t) n_in;
         float *sx = L.sx_map + (size_t) t * (size_t) (n_in / 16);
@@ -1977,6 +1991,38 @@ int wubu_vk_matvec_bt(int64_t tensor_id, const void *rows, int ty, int n_rows, i
 
 /* Weight-stationary tile, ragged M: pads to VK_BT_TOK and copies back only the live tokens. This is what lets the
  * prefill batch (any M) use the kernel that measured 1.9-2.0x on projection shapes. */
+/* Streaming prefill entry: weights are repacked + DMA'd ONCE for this batch into ephemeral device buffers,
+ * NOTE (2026-12-06): the forward ingests prompts per-position (nt=1 decode-style), so this entry fires only
+ * for genuine batched callers (MoE expert batches, speculative tools). True GPU prefill needs batched dense
+ * ingest in layer_full -- measured prompt=512 here is 512 sequential steps, weights re-read per position.
+ * dispatched weight-stationary over nn<=8 positions, then freed -- nothing enters the residency cache, so
+ * prefill cannot evict the decode working set (the failure mode that made resident nt under DN_LANE measure
+ * 49 s vs 5.4 s). One streaming buffer set at a time under the lane mutex; the fence wait inside bt_dispatch
+ * makes the frees safe. */
+int wubu_vk_matvec_bt_stream(const void *rows, int ty, int n_rows, int n_in, const float *x, int nn, float *y) {
+    if (nn < 1) return 0;   /* the whole batch: ONE upload, tile loop below (per-chunk calls re-uploaded per chunk) */
+    if (ty != 8 && ty != 23 && ty != 12 && ty != 13 && ty != 14) return 0;
+    if (n_rows <= 0 || n_rows > VK_LANE_MAX_ROWS || n_in <= 0 || n_in > VK_LANE_MAX_IN || (n_in % 32)) return 0;
+    if ((size_t) nn * (size_t) n_in > (size_t) VK_LANE_MAX_IN * 8u) return 0;
+    if (!wubu_vk_ready() || L.pipe_bt == VK_NULL_HANDLE) return 0;
+    pthread_mutex_lock(&g_vk_lane_mtx);
+    entry scratch;
+    entry *e = cache_upload_ex(0, rows, ty, n_rows, n_in, n_in / 32, &scratch);
+    int rc = 0;
+    if (e) {
+        rc = 1;
+        for (int g = 0; g < nn && rc; g += VK_BT_TOK) {
+            const int tn = (nn - g < VK_BT_TOK) ? (nn - g) : VK_BT_TOK;
+            rc = bt_dispatch(e, L.pipe_bt, x + (size_t) g * n_in, tn, n_in, n_rows, y + (size_t) g * n_rows);
+        }
+        if (scratch.w)  { vkDestroyBuffer(L.dev, scratch.w, NULL);  vkFreeMemory(L.dev, scratch.wm, NULL); }
+        if (scratch.ws) { vkDestroyBuffer(L.dev, scratch.ws, NULL); vkFreeMemory(L.dev, scratch.wsm, NULL); }
+        if (scratch.ds) vkFreeDescriptorSets(L.dev, L.dp, 1, &scratch.ds);
+    }
+    pthread_mutex_unlock(&g_vk_lane_mtx);
+    return rc;
+}
+
 int wubu_vk_matvec_bt_any(int64_t tensor_id, const void *rows, int ty, int n_rows, int n_in, const float *X, int nn, float *Y) {
     if (nn < 1 || nn > VK_BT_TOK) return 0;
     pthread_mutex_lock(&g_vk_lane_mtx);

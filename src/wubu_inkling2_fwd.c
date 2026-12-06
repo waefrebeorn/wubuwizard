@@ -77,6 +77,7 @@ extern void wubu_vk_stats(long *, long *, long *, double *, double *) __attribut
 extern int wubu_vk_matvec(long long, const void *, int, int, int, const float *, float *) __attribute__((weak));
 extern int wubu_vk_matvec_multi(long long, const void *, int, int, int, const float *, int, float *) __attribute__((weak));
 extern int wubu_vk_matvec_tiled(long long, const void *, int, int, int, const float *, int, float *) __attribute__((weak));
+extern int wubu_vk_matvec_bt_stream(const void *, int, int, int, const float *, int, float *) __attribute__((weak));
 /* The group/collect/Q2_0 entries had NO declaration here at all, so five call sites were implicit (warnings that C11
  * only tolerates by extension). Declared weak with the header's exact types: same reason as the three above. */
 extern int wubu_vk_iq_group_begin(int64_t, const void *, int, int, int, const int *, int, int, const float *) __attribute__((weak));
@@ -1953,6 +1954,17 @@ static int in2_q4knt_lane_adapt(long long off, const void *src, unsigned long lo
  * partitioned budgets or a streaming (non-resident) upload path. */
 static int in2_gpu_nt_on(void) { return getenv("IN2_NO_GPU_NT") == NULL && getenv("IN2_GPU_NT") != NULL; }
 
+/* Streaming GPU prefill (nt > 1) for the DN lane: weights are repacked + DMA'd once per tensor into
+ * ephemeral device buffers and dispatched weight-stationary over <=8-token tiles -- nothing enters the
+ * residency cache, so prefill cannot evict the decode working set (the resident nt path measured 49 s
+ * vs 5.4 s under DN_LANE from exactly that thrash). Chunked here; decline = CPU rows. */
+static int in2_stream_prefill(int ty, const void *src, int n_out, int n_in, const float *X, int nt, float *Y)
+{
+    if (nt <= 1 || !src || !X || !Y || getenv("IN2_NO_STREAM_PREFILL") || !getenv("IN2_DN_LANE")
+        || !wubu_vk_matvec_bt_stream) return 0;
+    return wubu_vk_matvec_bt_stream(src, ty, n_out, n_in, X, nt, Y);   /* one upload, lane tiles internally */
+}
+
 static int   g_q_tried = 0;
 static HMODULE g_q_h;
 /* Every one of these is defined in build/wubu_cuda_iq2.o and was ALREADY LINKED into the binary, but the only way the
@@ -3501,6 +3513,7 @@ gpu_q_skip:;
                                                   (int) n_in, (int) n_out, X, nt, Y))
                         return WUBU_INKLING2_OK;
                     const unsigned char *src = msrc ? msrc : slab8;
+                    if (in2_stream_prefill(8, src, n_out, n_in, X, nt, Y)) { free(slab8); return WUBU_INKLING2_OK; }
                     /* ROWS8: the same owner the experts moved to. wubu_iq_rows(8) is rows_q8_0 -- the integer maddubs
                      * kernel over a q8_0 activation, 32 values per instruction -- where the loop below calls
                      * in2_dot_q8_0_f32 once per row and rebuilds f32 values from the block. Tested opt-in first
@@ -3686,6 +3699,7 @@ gpu_q_skip:;
                         }
                         if (all) { free(slab12); return WUBU_INKLING2_OK; }
                     }
+                    if (in2_stream_prefill(12, src, n_out, n_in, X, nt, Y)) { free(slab12); return WUBU_INKLING2_OK; }
                     in2_gemv_rows(nt, n_in, n_out, rb12, src, X, Y, in2_dot_q4k_f32, 12);
                     free(slab12);
                     return WUBU_INKLING2_OK;
@@ -3887,6 +3901,7 @@ gpu_q_skip:;
                         }
                         if (all) { free(slab14); return WUBU_INKLING2_OK; }
                     }
+                    if (in2_stream_prefill(14, src, n_out, n_in, X, nt, Y)) { free(slab14); return WUBU_INKLING2_OK; }
                     { const double _t14 = in2_now();
                       /* Integer Q6_K path, OPT-IN ONLY: measured 11.01 tok/s against 11.48 for the f32 dot, so Q6_K is not
                        * limited by the float multiply and shipping this as default would be a regression. Kept because the
