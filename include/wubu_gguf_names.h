@@ -75,6 +75,14 @@ typedef enum {
     WUBU_T_OUTPUT,             /* logit head (output.weight / lm_head.weight) */
     WUBU_T_OUTPUT_NORM,        /* final norm (output_norm.weight / final_norm.weight /
                                   model.norm.weight) */
+    WUBU_T_HC_ATTN_NORM,       /* hyper-connections (qwen4exp hc_attn_norm): the pre-attention norm lives
+                                  inside the fold and its width is streams*d_model (8192 = 4 x 2048), so a
+                                  single-stream runner cannot stand in for it */
+    WUBU_T_HC_FFN_NORM,        /* hyper-connection: pre-FFN norm over the HC residual */
+    WUBU_T_HC_ATTN_UP,         /* [low_rank, streams*d_model] -- up-projection into the fold */
+    WUBU_T_HC_ATTN_DOWN_INJECT,/* [streams*d_model, low_rank + streams] -- down-injection back into it */
+    WUBU_T_HC_FFN_UP,
+    WUBU_T_HC_FFN_DOWN_INJECT,
     WUBU_T_COUNT
 } wubu_gguf_role_t;
 

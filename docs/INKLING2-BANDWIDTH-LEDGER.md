@@ -21271,3 +21271,63 @@ build-order dependency nobody documented, and it was the only thing standing bet
 (exit 139)** inside `wubu_gguf_tokenizer_extract` on this file -- the last line before the crash is the fallback notice,
 and nothing from the extractor prints. 248,320 tokens is the largest vocab the tree has ever fed it. Next: that crash,
 then `output_norm.weight not found` (Qwen4 names its final norm differently, so that role needs a candidate).
+### The Qwen4 segfault was a missing norm, and wubu_hc.c already implements the architecture it needs
+
+**The backtrace corrected my first guess.** After the tokenizer fallback went live the process died with exit 139, and I
+wrote in the previous entry that the crash was probably inside `wubu_gguf_tokenizer_extract` -- 248,320 tokens being the
+largest vocab this tree has ever fed it. gdb says otherwise:
+
+    Program received signal SIGSEGV
+    #0  wubu_rms_norm._omp_fn ()
+    #1  GOMP_parallel ()
+    #2  wubu_rms_norm ()
+    #3  wubu_model_forward_from_embd ()
+    #4  main ()
+
+The tokenizer finished. The forward crashed on a NULL norm weight, because `qwen4exp` **has no `attn_norm`**: its
+pre-attention norm is `hc_attn_norm`, shape `[n_embd, hc]` = [2048, 4] -- one gamma per residual stream. The loader's
+idiom was `if (t) { load }`, so the pointer stayed NULL and `wubu_rms_norm` dereferenced it. A segfault dressed as a
+warning, and my own note about which subsystem crashed was wrong until the debugger said so.
+
+**Fixed by failing closed.** Six hyper-connection roles are now registered (`HC_ATTN_NORM`, `HC_FFN_NORM`, `HC_ATTN_UP`,
+`HC_ATTN_DOWN_INJECT`, `HC_FFN_UP`, `HC_FFN_DOWN_INJECT`), and a missing pre-norm is fatal with the reason attached:
+
+    Missing role ATTN_NORM at layer 0 -- this file has hc_attn_norm, i.e. hyper-connections with a residual wider
+    than d_model; this runner is single-stream and does not implement them
+
+Exit 139 -> exit 1, and the message names the architecture feature rather than the symptom.
+
+**The reference is now in hand: `llama.cpp/src/models/qwen4exp.cpp`.** The whole trunk is four-stream, and the graph is:
+
+    res_hc = embed -> reshape [n_embd, hc, T]
+    per layer:
+      attn_mix = build_hc_mix(res_hc, hc_attn_norm, hc_attn_down, hc_attn_up, hc_attn_inject, hc_attn_down_inject)
+      cur      = attn(attn_mix.cur)                                  -- a single-stream view for the block
+      res_hc   = build_hc_combine(res_hc, cur, attn_mix.inject)      -- back to [n_embd, hc]
+      ffn_mix  = build_hc_mix(res_hc, hc_ffn_*);  cur = ffn(ffn_mix.cur)
+      res_hc   = build_hc_combine(res_hc, cur, ffn_mix.inject)
+    result_norm = build_hc_mix(res_hc, hc_head_norm, hc_head_down, hc_head_up)   -- the HEAD mixer IS the final norm
+    logits = output @ result_norm
+
+with `hc = hyper_connection.count = 4`, `hc_lr = low_rank = 256`, `hc_dim = hc*n_embd = 8192`, and the merged tensor
+confirming yesterday's split rule exactly: `hc_*_down_inject` is `hc_*_down` [hc_dim, hc_lr] concatenated with
+`hc_*_inject` [hc_dim, hc] = **[8192, 256+4=260]**. The comment in the reference is explicit that *"there is no
+output_norm: the final hyper-connection mixer carries it"* -- which is why this loader printed `output_norm.weight not
+found` and carried on.
+
+**And `wubu_hc.c` already IS that, verified.** 174 lines implementing the pre-mix (per-stream RMS norm with the
+[n_embd][hc] gamma, merged down+inject matvec scaled by 1/hc, silu on the low-rank half, up-projection, sigmoid gate per
+stream, mean collapse) and the combine (`w[s] = 2*sigmoid(inject[s])`, so a zero injection is a plain residual add -- as
+the file says, `sigmoid` alone would halve the residual every layer and still look plausible). Its gate runs at Qwen4's
+real geometry:
+
+    Qwen4 hyper-connection (2048 x 4 streams, rank 256)  mix_rel=1.673e-07  inj_abs=2.623e-06  combine=ok  PASS
+    small / hc 2 / hc 3 odd                             mix_rel~1e-07                           combine=ok  PASS
+
+That is the **third** built-not-wired module of this session, after `hedged_spec.h` and `wubu_gguf_names.c`. The pattern is
+now unmistakable and worth naming: this tree contains more finished machinery than the runners call, so the cheapest
+large gain is usually **wiring, not writing**.
+
+Two defects noted for the next pass: the gate's own summary line prints `HC GATE PASSED (0/4 checks)` while all four
+checks passed -- a counting bug in the message, which is exactly the kind of lie an honest gate exists to prevent; and the
+head mixer's three tensors (`hc_head_norm`, `hc_head_down`, `hc_head_up`) are not yet registered as roles.

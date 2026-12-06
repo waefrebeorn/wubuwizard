@@ -146,12 +146,21 @@ bool wubu_model_init(wubu_model_t *model, const char *gguf_path) {
         gguf_tensor_info *t;
         
         // attn_norm.weight (pre-attention RMSNorm)
-        t = gguf_find_tensor(ctx, tensor_name_attn_norm(l));
-        if (t) {
-            layer->attn_norm_weight = (float *)malloc(model->d_model * sizeof(float));
-            if (!gguf_read_tensor_f32(ctx, t, layer->attn_norm_weight, model->d_model))
-                { fprintf(stderr, "Failed to load attn_norm[%d]\n", l); goto fail; }
+        t = wubu_gguf_find(ctx, l, WUBU_T_ATTN_NORM);
+        if (!t) {
+            /* Fail closed, and say why. The old code left the pointer NULL and the forward dereferenced it inside
+             * wubu_rms_norm: a segfault (exit 139) dressed as a warning. When the file HAS hyper-connections the norm
+             * is not missing, it is folded -- qwen4exp's hc_attn_norm is [8192] = 4 x d_model because its residual
+             * stream is four wide, and a single-stream runner cannot stand in for that. */
+            gguf_tensor_info *hc = wubu_gguf_find(ctx, l, WUBU_T_HC_ATTN_NORM);
+            fprintf(stderr, "Missing role ATTN_NORM at layer %d%s\n", l,
+                    hc ? " -- this file has hc_attn_norm, i.e. hyper-connections with a residual wider than"
+                         " d_model; this runner is single-stream and does not implement them" : "");
+            goto fail;
         }
+        layer->attn_norm_weight = (float *)malloc(model->d_model * sizeof(float));
+        if (!gguf_read_tensor_f32(ctx, t, layer->attn_norm_weight, model->d_model))
+            { fprintf(stderr, "Failed to load attn_norm[%d]\n", l); goto fail; }
         
         // post_attention_norm.weight
         t = gguf_find_tensor(ctx, tensor_name_post_attn_norm(l));

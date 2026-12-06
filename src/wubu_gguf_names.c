@@ -285,6 +285,14 @@ static const wubu_gguf_tmpl_t g_role_templates[WUBU_T_COUNT][12] = {
       { "", "model.language_model.final_norm.weight" },
       { "", "token_embd_norm.weight" },   /* LFM2.5: embed_norm applied after all layers */
       { "", "" } },
+    /* --- hyper-connections (qwen4exp). Six per layer; registered so that a missing norm can name its reason. --- */
+    /* WUBU_T_HC_ATTN_NORM */        { { QWEN, "hc_attn_norm.weight" },          { "", "" } },
+    /* WUBU_T_HC_FFN_NORM */         { { QWEN, "hc_ffn_norm.weight" },           { "", "" } },
+    /* WUBU_T_HC_ATTN_UP */          { { QWEN, "hc_attn_up.weight" },            { "", "" } },
+    /* WUBU_T_HC_ATTN_DOWN_INJECT */ { { QWEN, "hc_attn_down_inject.weight" },   { "", "" } },
+    /* WUBU_T_HC_FFN_UP */           { { QWEN, "hc_ffn_up.weight" },             { "", "" } },
+    /* WUBU_T_HC_FFN_DOWN_INJECT */  { { QWEN, "hc_ffn_down_inject.weight" },    { "", "" } },
+
 };
 
 /* ---------------------------------------------------------------- */
