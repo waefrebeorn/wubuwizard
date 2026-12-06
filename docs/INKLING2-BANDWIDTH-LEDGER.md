@@ -20436,3 +20436,49 @@ That is the instrument the previous entry specified and the keying rule it estab
 four ways), so the first stage that differs is the answer, and 0.034 is small enough that only a keyed comparison will find it.
 
 The default is unchanged and verified at 24.5231; the aligned reference lives behind `IN2_CPU_Q8`.
+### The stage instrument found something about the instrument, not the model -- and it is the useful thing
+
+Built the (layer, token, expert)-keyed stage probe (in / gate_up / act for both paths, dn for the batch), unde the keying rule
+the previous entry established. Result:
+
+    path    files written    logit
+    region       0            24.1573   <- and this is NOT the clean-build value (24.3417)
+    batch       32            24.3082
+
+Two facts, and they agree:
+
+1. **The region path at n=8 does not execute `in2_moe_expert_one`.** The probe sits inside that function immediately after its
+   activation call; it wrote nothing, on any layer, for any expert. But `in2_moe_expert_one` has only three call sites
+   (`:8272`, `:8283`, `:8350`) and all of them are in `in2_moe`'s region branch -- so the code that runs at n=8 without
+   `IN2_MOE_BATCH_FORCE` is **not that function**. It is a third implementation: `in2_moe_chain_visit` (`:1091`), which takes
+   `il` as a parameter and is therefore the correct place for this instrument.
+
+2. **The probe build perturbs the region path.** With `IN2_STAGE` set, region+`IN2_CPU_Q8` printed 24.1573; the clean build
+   prints 24.3417. A build whose only additions are guarded dump calls changed a logit by 0.18, so the region path is sensitive
+   to something the probe build changed and the staged numbers from it cannot be used.
+
+Before that, the repeatability test that should have come before any of it (four runs per configuration, same binary):
+
+    base             24.5231 24.5231 24.5231 24.5231     deterministic
+    CPU_Q8 aligned   24.3417 24.3417 24.3417 24.3417     deterministic
+    expert-major     24.3082 24.3082 24.3082 24.3082     deterministic
+
+So the three clean configurations are stable to the digit and the aligned-reference result of the previous entry stands; what
+does not stand is any number produced by a probe build on the region path.
+
+What this file should carry:
+
+- **"region path" was never one thing.** At n=8 with no flags it is `in2_moe_chain_visit`, not `in2_moe_expert_one`; the entry
+  above and several earlier ones say "the region path" as though the name identified code. Instrument the function that runs,
+  verified by a file appearing, not by a name in the source.
+- **A probe must prove it ran.** A dump that writes no file is not a null result -- it is an instrument that never fired, and
+  this one silently mis-attributed an entire comparison. Every probe from here writes a "probe alive" file at first call.
+- **Guard the baseline in the probe build.** Setting `IN2_STAGE` on the clean build and re-reading the logit (24.3417 -> must
+  still be 24.3417) is now part of the protocol: a probe that moves the baseline is a broken probe, whatever it measures.
+
+Next concrete step: put the four stage dumps inside `in2_moe_chain_visit` (il is a parameter there), gate everything on a single
+`IN2_STAGE`, verify the baseline logit is unchanged with the probe compiled in but no path taken, confirm files appear for
+(layer 0, token 0), then compare the three stages against the batch's 32 files. The remaining 0.034 is small enough that only a
+comparison which proves it ran is worth anything.
+
+Default unchanged, verified 24.5231 in clean builds.
