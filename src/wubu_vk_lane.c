@@ -168,6 +168,7 @@ typedef struct {
     size_t bytes;             /* device bytes this entry holds, for the residency budget */
     int nb256;                /* 256-weight blocks per row; 0 for the Q8 tensors */
     unsigned long long lru_tick;   /* last-use stamp: eviction takes the coldest, not the oldest inserted */
+    int pool;                      /* residency pool: 0 = expert/DN unions, 1 = dense (partitioned budgets) */
 } entry;
 
 long g_vk_subs, g_vk_waits;
@@ -623,21 +624,63 @@ int wubu_vk_ready(void) {
  * never offers them. Counted in rows*positions so the two sides are directly comparable. */
 long wubu_vk_rows_ty[64];
 static size_t L_res_bytes;
+static size_t L_pool_bytes[2];
+static long g_evict_pool[2];   /* evictions per pool (cyclic-thrash detector) */
 static unsigned long long g_lru_tick;
+static size_t cache_budget(void);
+/* Two-pool residency (llama.cpp MoE-cache lesson: dense weights resident FIRST, experts spill).
+ * IMPLEMENTED BUT DEFAULT OFF -- measured verdict on this box/model (2026-12-06): total device
+ * working set (DN unions ~6.5 GB + dense ty8/12/13/14 ~0.63 GB + ty23 head ~0.5 GB) exceeds the
+ * 7523 MB budget, so any split starves one pool into the cyclic-eviction cliff (pool1=640MB:
+ * 1057 evictions, 28.5s; pool1=768MB with head in pool0: 789 pool-0 evictions, 48s; single-pool
+ * legacy: 34 uploads, 5.3s -- all same 15-token DN input, IDS identical). The plumbing stays for
+ * experimentation (WUBU_VK_DENSE_MB>0; WUBU_VK_NO_DENSE_POOL=1 forces legacy): on a larger card
+ * the upstream layout (dense resident + expert LRU) is the right shape and this is its on-ramp. */
+static size_t dense_pool_bytes(void) {
+    static size_t d; static int init;
+    if (!init) {
+        init = 1;
+        const char *ev = getenv("WUBU_VK_DENSE_MB");
+        d = (ev && !getenv("WUBU_VK_NO_DENSE_POOL")) ? (size_t) atoll(ev) * 1024u * 1024u : 0;   /* default OFF: see verdict above */
+    }
+    return d;
+}
+static size_t pool_budget(int pool) {
+    const size_t total = cache_budget();
+    const size_t dense = dense_pool_bytes();
+    if (pool == 1) return dense < total ? dense : total;
+    return total > dense ? total - dense : 0;
+}
+static int pool_of_ty(int ty) {
+    if (!dense_pool_bytes()) return 0;
+    /* ty23 (IQ4_XS) stays pool 0: the LM-head entry alone is ~500MB device bytes, which thrashes a
+     * 640MB dense pool cyclically against ty8/12/13/14 (measured: 1057 pool-1 evictions, 28.5 s run).
+     * Pool 1 is the small dense projections reused every token; pool 0 keeps head + expert unions. */
+    return (ty == 8 || ty == 12 || ty == 13 || ty == 14) ? 1 : 0;
+}
 /* FIFO eviction was the residency cache's worst policy for this workload: the visit order is layer-major and cyclic
  * (every token walks layers 0..39), so the oldest-inserted entries are exactly the ones the next token needs first.
  * Hits stamp a tick; eviction takes the coldest. Pointer-safe (no struct moves -- callers hold entry pointers). */
-static void cache_evict_oldest(void) {
+static void cache_evict_oldest(int pool) {
     if (L.cache_n <= 0) return;
     vkDeviceWaitIdle(L.dev);
-    int victim = 0;
-    for (int i = 1; i < L.cache_n; ++i) if (L.cache[i].lru_tick < L.cache[victim].lru_tick) victim = i;
+    int victim = -1;
+    for (int i = 0; i < L.cache_n; ++i) {
+        if (L.cache[i].pool != pool) continue;
+        if (victim < 0 || L.cache[i].lru_tick < L.cache[victim].lru_tick) victim = i;
+    }
+    if (victim < 0) {   /* pool empty (slot-count pressure): fall back to the global coldest */
+        victim = 0;
+        for (int i = 1; i < L.cache_n; ++i) if (L.cache[i].lru_tick < L.cache[victim].lru_tick) victim = i;
+    }
     entry *e = &L.cache[victim];
     if (e->w)  { vkDestroyBuffer(L.dev, e->w, NULL);  vkFreeMemory(L.dev, e->wm, NULL); }
     if (e->ws) { vkDestroyBuffer(L.dev, e->ws, NULL); vkFreeMemory(L.dev, e->wsm, NULL); }
     if (e->ds)  vkFreeDescriptorSets(L.dev, L.dp, 1, &e->ds);
     if (e->dsg) vkFreeDescriptorSets(L.dev, L.dpg, 1, &e->dsg);
     L_res_bytes -= (e->bytes < L_res_bytes ? e->bytes : L_res_bytes);
+    L_pool_bytes[e->pool] -= (e->bytes < L_pool_bytes[e->pool] ? e->bytes : L_pool_bytes[e->pool]);
+    ++g_evict_pool[e->pool];
     for (int i = victim; i + 1 < L.cache_n; ++i) L.cache[i] = L.cache[i + 1];
     L.cache_n--;
 }
@@ -676,10 +719,13 @@ static size_t cache_budget(void) {
 
 /* Evict until a tensor of `need` bytes fits the budget and the slot array. Returns whether it fits after eviction.
  * Callers ask BEFORE repacking, so a declined upload costs nothing. */
-static int evict_make_room(size_t need) {
-    while (L.cache_n > 0 && (L.cache_n >= VK_LANE_CACHE || L_res_bytes + need > cache_budget()))
-        cache_evict_oldest();
-    return L.cache_n < VK_LANE_CACHE && L_res_bytes + need <= cache_budget();
+static int evict_make_room(size_t need, int pool) {
+    while (L.cache_n > 0 && (L.cache_n >= VK_LANE_CACHE
+           || L_pool_bytes[pool] + need > pool_budget(pool)
+           || L_res_bytes + need > cache_budget()))
+        cache_evict_oldest(pool);
+    return L.cache_n < VK_LANE_CACHE && L_pool_bytes[pool] + need <= pool_budget(pool)
+           && L_res_bytes + need <= cache_budget();
 }
 
 static entry *cache_get(int64_t id) {
@@ -723,7 +769,7 @@ static void stage_abort(VkBuffer sw, VkDeviceMemory swm, VkBuffer sws, VkDeviceM
  * under DN_LANE thrashed both sets, 49 s vs 5.4 s). The caller destroys scratch buffers after the wait. */
 static entry *stage_finish(int64_t id, int ty, int n_rows, int n_in, int nblk,
                            VkBuffer sw, VkDeviceMemory swm, VkBuffer sws, VkDeviceMemory swsm,
-                           size_t wbytes, size_t sbytes, entry *scratch) {
+                           size_t wbytes, size_t sbytes, entry *scratch, int pool) {
     entry *e = NULL;
     if (getenv("IN2_VK_DEBUG")) fprintf(stderr, "stage_pack: id=%lld ty=%d rows=%d nblk=%d wb=%zu sb=%zu dev=%p\n",
                                        (long long) id, ty, n_rows, nblk, wbytes, sbytes, (void *) L.dev);
@@ -735,7 +781,8 @@ static entry *stage_finish(int64_t id, int ty, int n_rows, int n_in, int nblk,
     e->id = id; e->ty = ty; e->n_rows = n_rows; e->n_in = n_in; e->nblk = nblk;
     if (!scratch) e->lru_tick = ++g_lru_tick;
     e->bytes = wbytes + sbytes;
-    if (!scratch) L_res_bytes += e->bytes;
+    e->pool = scratch ? 0 : pool;
+    if (!scratch) { L_res_bytes += e->bytes; L_pool_bytes[pool] += e->bytes; }
     if (!buf_make((VkDeviceSize) wbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &e->w, &e->wm, NULL)) {
         if (getenv("IN2_UNION_WHY")) fprintf(stderr, "UPFAIL buf(w) %.1f MB ty=%d\n", (double) wbytes / 1e6, ty);
@@ -778,13 +825,13 @@ done:
 }
 
 /* Pack one Q8_0 tensor and hand it to the card once. This is the whole DMA budget for a tensor's lifetime. */
-static entry *cache_upload_ex(int64_t id, const void *rows, int ty, int n_rows, int n_in, int nblk, entry *scratch) {
+static entry *cache_upload_ex(int64_t id, const void *rows, int ty, int n_rows, int n_in, int nblk, entry *scratch, int pool) {
     const size_t wpr = (size_t) nblk * 8;                 /* words per row */
     const size_t wbytes = (size_t) n_rows * wpr * 4;
     const size_t sbytes = (size_t) n_rows * (size_t) nblk * 16;
     /* make room first (coldest-out), then repack straight into the mapped staging buffers.
      * Streaming (scratch != NULL) skips residency entirely: no eviction, no insertion. */
-    if (!scratch && !evict_make_room(wbytes + sbytes)) return NULL;
+    if (!scratch && !evict_make_room(wbytes + sbytes, pool)) return NULL;
    /* per block: [a0,b0,a1,b1] */
 
     VkBuffer sw = VK_NULL_HANDLE, sws = VK_NULL_HANDLE;
@@ -884,7 +931,7 @@ static entry *cache_upload_ex(int64_t id, const void *rows, int ty, int n_rows, 
             }
         }
     }
-    e = stage_finish(id, ty, n_rows, n_in, nblk, sw, swm, sws, swsm, wbytes, sbytes, scratch);
+    e = stage_finish(id, ty, n_rows, n_in, nblk, sw, swm, sws, swsm, wbytes, sbytes, scratch, pool);
     return e;
 
 done:
@@ -893,7 +940,7 @@ done:
 }
 
 static entry *cache_upload(int64_t id, const void *rows, int ty, int n_rows, int n_in, int nblk) {
-    return cache_upload_ex(id, rows, ty, n_rows, n_in, nblk, NULL);
+    return cache_upload_ex(id, rows, ty, n_rows, n_in, nblk, NULL, pool_of_ty(ty));
 }
 
 /* Six-binding descriptor set write: the Q8 set plus the expert row bases. */
@@ -981,7 +1028,7 @@ static entry *cache_upload_iq(int64_t id, const void *rows, int ty, int n_rows, 
     const int dstride = (ty == 17) ? 3 : (ty == 40 ? 4 : 1);
     const size_t wbytes = (size_t) n_rows * (size_t) nb256 * (size_t) W * 4;
     const size_t sbytes = (size_t) n_rows * (size_t) nb256 * (size_t) dstride * 4;
-    if (!evict_make_room(wbytes + sbytes)) return NULL;
+    if (!evict_make_room(wbytes + sbytes, 0)) return NULL;   /* iq uploads: pool 0 */
     VkBuffer sw = VK_NULL_HANDLE, sws = VK_NULL_HANDLE;
     VkDeviceMemory swm = VK_NULL_HANDLE, swsm = VK_NULL_HANDLE;
     void *swmap = NULL, *swsmap = NULL;
@@ -1020,7 +1067,7 @@ static entry *cache_upload_iq(int64_t id, const void *rows, int ty, int n_rows, 
                 slot, W, BB, nb256, dstride, (unsigned) pw[0], (unsigned) pw[1],
                 (double) ps[0], (double) ps[1], (double) ps[2], (double) ps[3]); } }
     const double up0 = vk_now();
-    entry *e = stage_finish(id, ty, n_rows, n_in, nb256, sw, swm, sws, swsm, wbytes, sbytes, NULL);
+    entry *e = stage_finish(id, ty, n_rows, n_in, nb256, sw, swm, sws, swsm, wbytes, sbytes, NULL, 0);   /* iq uploads: pool 0 */
     L.iq_upload_s += vk_now() - up0;
     if (!e) return NULL;
     e->nb256 = nb256;
@@ -1231,6 +1278,7 @@ int wubu_vk_iq_group(int64_t id, const void *rows, int ty, int n_rows_total, int
         fprintf(stderr, "VKEXPS   ready_calls=%ld ready_inits=%ld state=%d  <-- if inits > 1, ready() is re-initialising per call\n",
                 g_ready_calls, g_ready_inits, L.state);
         fprintf(stderr, "VKEXPS   threads_that_called=%d\n", __builtin_popcountll((unsigned long long) g_lane_threads));
+        fprintf(stderr, "VKEXPS   pools: p0=%.0fMB evict=%ld | p1=%.0fMB evict=%ld (budgets %.0f/%.0f MB)\n", (double) L_pool_bytes[0] / 1e6, g_evict_pool[0], (double) L_pool_bytes[1] / 1e6, g_evict_pool[1], (double) pool_budget(0) / 1e6, (double) pool_budget(1) / 1e6);
         fprintf(stderr, "VKEXPS   uploads=%ld calls=%ld  <-- uploads ~ calls means the residency cache is thrashing, and each\n"
                         "                 miss re-sends the whole tensor: that is where a 10 ms prologue comes from\n",
                 L.iq_uploads, g_iq_calls);
@@ -2007,7 +2055,7 @@ int wubu_vk_matvec_bt_stream(const void *rows, int ty, int n_rows, int n_in, con
     if (!wubu_vk_ready() || L.pipe_bt == VK_NULL_HANDLE) return 0;
     pthread_mutex_lock(&g_vk_lane_mtx);
     entry scratch;
-    entry *e = cache_upload_ex(0, rows, ty, n_rows, n_in, n_in / 32, &scratch);
+    entry *e = cache_upload_ex(0, rows, ty, n_rows, n_in, n_in / 32, &scratch, 0);   /* streaming: pool ignored */
     int rc = 0;
     if (e) {
         rc = 1;
