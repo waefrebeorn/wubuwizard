@@ -21779,3 +21779,33 @@ fallback.
 First resident: `wubu_numerical_audit.c` (round-trip / drift / cosine, used only by `tools/test_numerical_audit.c`).
 `make cpu_stinky_audit` builds and runs it from the new home -- **ALL NUMERICAL-AUDIT TESTS PASSED** -- and
 `make cpu_stinky_gate` fails if an audit symbol ever reaches the shipping engine (measured: 0 in `inkling_gen`).
+### REVERT: enabling lane 2 on Vulkan made it compute nothing at all
+
+The entry above claims lane 2 became reachable and "computes the wrong answer". The second half is true and the cause is
+mine, not the lane's: `in2_moe_path[2]` is the **CUDA lane-submit** branch, and all of its work sits behind
+`if (getenv("IN2_LANE_SUB") && ls_fn && lj_fn)` where both pointers come from `GetProcAddress` on the CUDA module. My gate
+change let the Vulkan lane *enter* the branch, and inside it nothing ran -- `gy` was never written, so the MoE output was
+whatever the buffer held. That is why the tokens went `17 13 220 18 13 220 ...`: not a different numerical answer, an
+unwritten buffer.
+
+The branch also carries a warning from an earlier session, which I should have read before touching its gate:
+
+    [LANE_SUB] UNVALIDATED: the lane runs and returns, but its tokens diverge from the CPU path at token 3
+    (220 41876 30911 -> 149876 220 36838). Numbers below are from a path that computes something else.
+
+So even on CUDA, lane 2 was known to compute something else and had never been validated. It was the wrong target.
+
+Reverted `src/wubu_inkling2_fwd.c` to `7892318b`; default and `IN2_MOE_BATCH=1` now produce identical ids
+(`6085 140133 2369 68014 18035 24749`), `make cpu_stinky_gate` reports 0 audit symbols in `inkling_gen`, `zombies=0`.
+
+**What survives as knowledge from that attempt:**
+
+- `in2_gpu_state = 1` is set **only** by the CUDA init, which early-returns when `wubu_cuda.dll` is absent. Every
+  `in2_gpu_state == 1` branch in the file is therefore dark on this box -- and switching that flag on globally is not the
+  way to light them, because six of them assume CUDA function pointers that are NULL here. A Vulkan path needs its own
+  branch and its own flag, never a shared "a GPU exists" boolean.
+- `wubu_vk_matvec` covers **ty 8/23/12/13/14 only** and returns **0 to mean declined**, which a naive caller reads as
+  success -- the same zeros-with-rc=0 trap the file documents for IQ1_S. Our gate_up is **ty19**, so the plain matvec
+  cannot serve MoE at all; only the chain (which stages ty19 entries) can.
+- Therefore the Vulkan MoE work must be a new branch that calls a **parity-checked** per-expert path and falls back on any
+  refusal, with the CPU result kept as the reference for the comparison -- not a gate change on a CUDA branch.
