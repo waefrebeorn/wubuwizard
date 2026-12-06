@@ -1943,6 +1943,15 @@ static int in2_q6nt_lane_adapt(long long off, const void *src, unsigned long lon
 static int in2_q8nt_lane_adapt(long long off, const void *src, unsigned long long nb,
                                const float *X, int nn, int n_in, float *Y, int n_out)
 { return in2_nt_lane_adapt(8, off, src, nb, X, nn, n_in, Y, n_out); }
+static int in2_q4knt_lane_adapt(long long off, const void *src, unsigned long long nb,
+                               const float *X, int nn, int n_in, float *Y, int n_out)
+{ return in2_nt_lane_adapt(12, off, src, nb, X, nn, n_in, Y, n_out); }
+/* The nt (prefill) lane offer, IN2_GPU_NT only. DN_LANE deliberately does NOT imply it (measured 2026-12-06:
+ * DN+NT = 49.2 s vs DN-only 5.4 s interleaved median -- the dense nt tensors and the DN union set jointly
+ * exceed the one residency budget, so both thrash: 2926 uploads vs 1259. CPU prefill streams dense weights
+ * from RAM at ~50 GB/s, faster than PCIe repack+upload for one-shot tensors. Revisit when the lane gets
+ * partitioned budgets or a streaming (non-resident) upload path. */
+static int in2_gpu_nt_on(void) { return getenv("IN2_NO_GPU_NT") == NULL && getenv("IN2_GPU_NT") != NULL; }
 
 static int   g_q_tried = 0;
 static HMODULE g_q_h;
@@ -2022,6 +2031,12 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
 {
     in2_mv_reset();   /* per-call bump: everything allocated below dies with this call */
     IN2_PH_SCOPE(_ph, 2);
+    /* Bind the nt lane adapters at entry, not lazily inside the ty14 block: g_q_fn[9] (Q8_0 nt) was only bound
+     * once the ty14 branch had run, so early ty8 nt calls silently took the CPU; g_q_fn[6] (Q4_K nt) was never
+     * bound at all and its offer below was dead code since the CUDA quarantine. */
+    if (!g_q_fn[6] && wubu_vk_matvec_multi) g_q_fn[6] = (void *) in2_q4knt_lane_adapt;
+    if (!g_q_fn[8] && wubu_vk_matvec) g_q_fn[8] = (void *) in2_q6nt_lane_adapt;
+    if (!g_q_fn[9] && wubu_vk_matvec_multi) g_q_fn[9] = (void *) in2_q8nt_lane_adapt;
     /* IQ1_S (type 19) -- THE EXPERT GATE_UP. ggml's enum puts IQ1_S at 19 (IQ2_S is 22; this tree's own gguf_reader.h
      * agrees), and this dispatcher had no branch for it, so the largest kernel in the forward dequantised every row to
      * f32 before dotting: tools/moe_bench measured 8 experts x (2304x2304) at 1.661 ms / 5 GB/s / 10.0x the 50 GB/s
@@ -3486,7 +3501,7 @@ gpu_q_skip:;
                      * kernel over a q8_0 activation, 32 values per instruction -- where the loop below calls
                      * in2_dot_q8_0_f32 once per row and rebuilds f32 values from the block. Tested opt-in first
                      * because the row loop, once parallelised, is already 7.4 tok/s. */
-                    if (getenv("IN2_NO_ROWS8") == NULL && (n_in % 32) == 0 && !getenv("IN2_GPU_NT")) {
+                    if (getenv("IN2_NO_ROWS8") == NULL && (n_in % 32) == 0 && !in2_gpu_nt_on()) {
                         /* !IN2_GPU_NT is load-bearing: this block returns WUBU_INKLING2_OK at its end, so with the
                          * maddubs path enabled the ty8 nt-aware GPU branch 40 lines below is unreachable — measured
                          * 17.4 s vs 18.0 s for a 255-token prefill with and without the switch, i.e. noise, because
@@ -3539,7 +3554,7 @@ gpu_q_skip:;
                     /* ty8 nt-aware: 85 tensors, the largest residue in this dispatcher, and the per-token loop was
                      * streaming each weight once per token. Same block, float activations, so no new activation
                      * format is needed. */
-                    if (getenv("IN2_GPU_NT") && g_q_fn[9]) {
+                    if (in2_gpu_nt_on() && g_q_fn[9]) {
                         typedef int (*q8nt_sig)(long long, const void *, unsigned long long,
                                                 const float *, int, int, float *, int);
                         const double _q0 = (g_ph_on == 1 && omp_get_thread_num() == 0) ? omp_get_wtime() : 0.0;
@@ -3640,19 +3655,23 @@ gpu_q_skip:;
                     /* Q4_K on the lane. ty12 is 14 dense attention tensors -- the biggest type the lane did not serve
                      * (0.065 s of 1.100 s). 156 tensors 1:1 before this went in, and the counter proves the branch
                      * runs rather than silently falling through as the ty22 hook did for two builds. */
-                    if (getenv("IN2_GPU_Q") && g_q_fn[6]) {
-                        typedef int (*q4k_sig)(long long, const void *, unsigned long long,
-                                               const float *, int, float *, int);
+                    if (in2_gpu_nt_on() && g_q_fn[6]) {
+                        /* Chunked nt form, mirroring the ty14 block below: one batched submission per 8 tokens
+                         * instead of one dispatch per token. (The old per-token loop also used a 7-arg signature
+                         * that never matched the adapt -- g_q_fn[6] was unbound, so none of this ever ran.) */
+                        typedef int (*q4knt_sig)(long long, const void *, unsigned long long,
+                                               const float *, int, int, float *, int);
                         int all = 1;
                         const double _q0 = (g_ph_on == 1 && omp_get_thread_num() == 0) ? omp_get_wtime() : 0.0;
-                        for (int i = 0; i < nt && all; ++i) {
-                            const int rc = ((q4k_sig)g_q_fn[6])((long long)sh.file_offset, src,
+                        for (int g = 0; g < nt && all; g += 8) {
+                            const int nn = (nt - g < 8) ? (nt - g) : 8;
+                            const int rc = ((q4knt_sig)g_q_fn[6])((long long)sh.file_offset, src,
                                                                 (unsigned long long)rb12 * (unsigned long long)n_out,
-                                                                X + (size_t)i * n_in, n_in,
-                                                                Y + (size_t)i * n_out, n_out);
+                                                                X + (size_t)g * n_in, nn, n_in,
+                                                                Y + (size_t)g * n_out, n_out);
                             if (rc != 0) {
                                 all = 0;
-                                if (getenv("IN2_Q4K_DBG")) fprintf(stderr, "Q4K rc=%d n_in=%d n_out=%d\n", rc, n_in, n_out);
+                                if (getenv("IN2_Q4K_DBG")) fprintf(stderr, "Q4K rc=%d nn=%d n_in=%d n_out=%d\n", rc, nn, n_in, n_out);
                             }
                         }
                         if (_q0 > 0.0 && all) {
@@ -3824,9 +3843,7 @@ gpu_q_skip:;
                     /* nt-aware lane: the per-token loop streams this tensor's weights once PER TOKEN. Reading them
                      * once for the whole batch is the only change in this session that moves the bytes rather than
                      * their shape, and at nt=5 it is 5x less weight traffic for the same arithmetic. */
-                    if (!g_q_fn[8] && wubu_vk_matvec) g_q_fn[8] = (void *) in2_q6nt_lane_adapt;
-                    if (!g_q_fn[9] && wubu_vk_matvec_multi) g_q_fn[9] = (void *) in2_q8nt_lane_adapt;
-                    if (getenv("IN2_GPU_NT") && g_q_fn[8]) {
+                    if (in2_gpu_nt_on() && g_q_fn[8]) {
                         typedef int (*q6nt_sig)(long long, const void *, unsigned long long,
                                                 const float *, int, int, float *, int);
                         const double _q0 = (g_ph_on == 1 && omp_get_thread_num() == 0) ? omp_get_wtime() : 0.0;
