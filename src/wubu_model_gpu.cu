@@ -18,6 +18,7 @@
 #include "gpu_moe_kernel.h"
 #include "gpu_ssm_recurrence.h"
 #include "wubu_moe.h"
+#include "wubu_expert_residency.h"
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 // FP16 conversion kernels (defined in cuda_kernels.cu)
@@ -142,10 +143,16 @@ typedef struct {
     float **d_ssm_state;        // [n_layers][V_HEADS][D_STATE][D_STATE]
     // SSM conv state on GPU (per layer, updated in-place)
     float **d_conv_state;       // [n_layers][CONV_KERNEL-1][CONV_DIM]
-    // MoE expert cache (per layer, last-used 8 experts, avoids H2D on routing stability)
-    int **moe_cache_eid;        // [n_layers][8] expert IDs
-    uint8_t ***moe_cache_w;     // [n_layers][3][8] GPU ptrs for gate/up/down weight blobs
-    // Each cache slot: 8 * expert_raw_size bytes per weight type
+    // Per-expert VRAM residency pool (Magnitude-style tiering): bounded
+    // slots keyed by (layer, expert), device buffers allocated lazily
+    // per slot. Policy lives in wubu_expert_residency.
+    wubu_expert_residency_t *moe_residency;
+    uint8_t **resid_gate;   // [slots] one expert's weights each
+    uint8_t **resid_up;
+    uint8_t **resid_down;
+    int resid_slots;
+    int64_t resid_gate_bytes, resid_up_bytes, resid_down_bytes; // uniform sizes, 0 = unset
+    cudaStream_t prefetch_stream;
     // SSM recurrence temp buffers
     float *d_ssm_q_all;         // [V_HEADS][D_STATE]
     float *d_ssm_k_all;         // [V_HEADS][D_STATE]
@@ -670,27 +677,38 @@ int wubu_model_gpu_init(wubu_model_t *model, int max_ctx, int chunk_sz) {
     wubu_gpu_moe_init();
     printf("GPU: MoE lookup tables initialized\n");
 
-    // Allocate MoE expert cache (n_layers × 8 experts × 3 weights)
-    // Each expert weight: gate_bytes/up_bytes/down_bytes for IQ2_XXS/IQ3_XXS/IQ4_XS
-    // The exact sizes vary by layer (down_exps type: IQ3_XXS or IQ4_XS)
-    // We allocate the maximum possible to ensure uniform sizing
-    // Max per-expert: ceil(d_model*d_ff/256) * IQ4_XS_BLOCK_SIZE = 4096 * 136 = 557056
-    const int64_t moe_max_per_expert = 557056;  // max across all layers
-    gpu->moe_cache_eid = (int**)calloc(model->n_layers, sizeof(int*));
-    gpu->moe_cache_w = (uint8_t***)calloc(model->n_layers, sizeof(uint8_t**));
-    int n_cached = 0;
-    for (int l = 0; l < model->n_layers; l++) {
-        moe_weights_t *moe = &model->layers[l].moe;
-        if (!moe->loaded) continue;
-        gpu->moe_cache_eid[l] = (int*)calloc(8, sizeof(int));
-        for (int k = 0; k < 8; k++) gpu->moe_cache_eid[l][k] = -1;
-        gpu->moe_cache_w[l] = (uint8_t**)calloc(3, sizeof(uint8_t*));
-        gpu->moe_cache_w[l][0] = (uint8_t*)wubu_cuda_alloc((size_t)(8 * moe_max_per_expert));
-        gpu->moe_cache_w[l][1] = (uint8_t*)wubu_cuda_alloc((size_t)(8 * moe_max_per_expert));
-        gpu->moe_cache_w[l][2] = (uint8_t*)wubu_cuda_alloc((size_t)(8 * moe_max_per_expert));
-        n_cached++;
+    // Per-expert VRAM residency pool (policy in wubu_expert_residency;
+    // device buffers allocated lazily per slot on first use).
+    {
+        int n_experts = DEF_N_EXPERTS;
+        for (int l = 0; l < model->n_layers; l++) {
+            if (model->layers[l].moe.n_experts_loaded > 0) {
+                n_experts = model->layers[l].moe.n_experts_loaded;
+                break;
+            }
+        }
+        int resid_slots = 1024;
+        if (const char *env = getenv("WUBU_RESIDENCY_SLOTS")) {
+            int v = atoi(env);
+            if (v > 0) resid_slots = v;
+        }
+        gpu->moe_residency = (wubu_expert_residency_t *)calloc(1, sizeof(wubu_expert_residency_t));
+        if (gpu->moe_residency &&
+            wubu_expert_residency_init(gpu->moe_residency, resid_slots,
+                                       model->n_layers, n_experts) == 0) {
+            gpu->resid_slots = resid_slots;
+            gpu->resid_gate = (uint8_t **)calloc((size_t)resid_slots, sizeof(uint8_t *));
+            gpu->resid_up = (uint8_t **)calloc((size_t)resid_slots, sizeof(uint8_t *));
+            gpu->resid_down = (uint8_t **)calloc((size_t)resid_slots, sizeof(uint8_t *));
+            cudaStreamCreateWithFlags(&gpu->prefetch_stream, cudaStreamNonBlocking);
+            printf("GPU: MoE expert residency: %d slots, %d layers x %d experts\n",
+                   resid_slots, model->n_layers, n_experts);
+        } else {
+            free(gpu->moe_residency);
+            gpu->moe_residency = NULL;
+            fprintf(stderr, "GPU: MoE residency init failed; host-upload path\n");
+        }
     }
-    printf("GPU: MoE expert cache allocated: %d layers × 8 experts × 3 weights\n", n_cached);
 
     // Allocate MoE persistent buffers (for 8 active experts)
     // 557056 = max per-expert raw size (IQ4_XS at 136 bytes/block × 4096 blocks)
@@ -972,6 +990,29 @@ int wubu_model_gpu_ssm_project(wubu_model_t *model, int layer_idx,
 // (no H2D transfer). On cache miss, uploads and updates cache.
 // Shared expert and router remain on CPU.
 extern "C"
+static int gpu_residency_disabled(void) {
+    static int disabled = -1;
+    if (disabled < 0) disabled = getenv("WUBU_NO_RESIDENCY") ? 1 : 0;
+    return disabled;
+}
+
+static int gpu_residency_ensure_slot(gpu_ctx_t *gpu, int slot) {
+    if (gpu->resid_gate[slot]) return 0;
+    if (cudaMalloc(&gpu->resid_gate[slot], (size_t)gpu->resid_gate_bytes) != cudaSuccess)
+        return -1;
+    if (cudaMalloc(&gpu->resid_up[slot], (size_t)gpu->resid_up_bytes) != cudaSuccess)
+        return -1;
+    if (cudaMalloc(&gpu->resid_down[slot], (size_t)gpu->resid_down_bytes) != cudaSuccess)
+        return -1;
+    return 0;
+}
+
+static int gpu_residency_ensure_slots(gpu_ctx_t *gpu, const int *slots, int n) {
+    for (int i = 0; i < n; i++)
+        if (gpu_residency_ensure_slot(gpu, slots[i]) != 0) return -1;
+    return 0;
+}
+
 void wubu_model_gpu_moe_experts(
     const moe_weights_t *w,
     const float *x_s,
@@ -1017,23 +1058,12 @@ void wubu_model_gpu_moe_experts(
         if (&model->layers[l].moe == w) { layer_idx = l; break; }
     }
 
-    // Prepare 8 expert weight data pointers (GPU if cached, host if not)
+    // Collect active experts (zero-weight/invalid slots zeroed, as before).
     const uint8_t *gate_q_ptrs[8], *up_q_ptrs[8], *down_q_ptrs[8];
     float wgts[8];
+    int act_ids[8];
     int n_active = 0;
     bool use_gpu_ptrs = false;
-
-    // Check if this layer has a cache entry
-    if (layer_idx >= 0 && gpu->moe_cache_eid && gpu->moe_cache_eid[layer_idx]) {
-        int *cached = gpu->moe_cache_eid[layer_idx];
-        bool all_match = true;
-        for (int k = 0; k < 8; k++) {
-            if (cached[k] != indices_s[k]) { all_match = false; break; }
-        }
-        if (all_match && cached[0] != -1) {
-            use_gpu_ptrs = true;  // cache hit: data already on GPU
-        }
-    }
 
     for (int k = 0; k < 8; k++) {
         int e = indices_s[k];
@@ -1041,20 +1071,117 @@ void wubu_model_gpu_moe_experts(
             memset(expert_contribs + (size_t)k * D_MODEL, 0, D_MODEL * sizeof(float));
             continue;
         }
-        if (use_gpu_ptrs && layer_idx >= 0) {
-            // Cache hit: use GPU pointers directly (no H2D)
-            uint8_t **cache_layer = gpu->moe_cache_w[layer_idx];
-            gate_q_ptrs[n_active] = cache_layer[0] + (size_t)k * gate_bytes;
-            up_q_ptrs[n_active]   = cache_layer[1] + (size_t)k * up_bytes;
-            down_q_ptrs[n_active] = cache_layer[2] + (size_t)k * down_bytes;
-        } else {
-            // Cache miss: use host pointers (will be uploaded by kernel func)
-            gate_q_ptrs[n_active] = w->ffn_gate_exps_q + (int64_t)e * gate_bytes;
-            up_q_ptrs[n_active]   = w->ffn_up_exps_q   + (int64_t)e * up_bytes;
-            down_q_ptrs[n_active] = w->ffn_down_exps_q + (int64_t)e * down_bytes;
-        }
+        act_ids[n_active] = e;
         wgts[n_active] = weights_s[k];
         n_active++;
+    }
+    if (n_active == 0) return;
+
+    // Per-expert VRAM residency: any subset may hit. Misses upload into
+    // their reserved slots on this stream (ordered before the kernel);
+    // pending prefetches are fenced by one prefetch-stream sync.
+    int prefetch_ids[16], n_prefetch = 0;
+    bool resident_ok = false;
+    if (layer_idx >= 0 && gpu->moe_residency && !gpu_residency_disabled()) {
+        if (gpu->resid_gate_bytes == 0) {
+            gpu->resid_gate_bytes = gate_bytes;
+            gpu->resid_up_bytes = up_bytes;
+            gpu->resid_down_bytes = down_bytes;
+        }
+        if (gate_bytes == gpu->resid_gate_bytes &&
+            up_bytes == gpu->resid_up_bytes &&
+            down_bytes == gpu->resid_down_bytes) {
+            int rslots[8], rmiss[8];
+            bool routed = wubu_expert_residency_route(
+                              gpu->moe_residency, layer_idx, act_ids, n_active,
+                              rslots, rmiss, prefetch_ids, 16, &n_prefetch) == 0;
+            if (routed && gpu_residency_ensure_slots(gpu, rslots, n_active) == 0) {
+                bool waited = false;
+                resident_ok = true;
+                for (int i = 0; i < n_active; i++) {
+                    int slot = rslots[i];
+                    int e = act_ids[i];
+                    if (rmiss[i] == 2 && !waited) {
+                        cudaStreamSynchronize(gpu->prefetch_stream);
+                        waited = true;
+                    }
+                    if (rmiss[i] == 1) {
+                        cudaMemcpyAsync(gpu->resid_gate[slot],
+                                        w->ffn_gate_exps_q + (int64_t)e * gate_bytes,
+                                        (size_t)gate_bytes,
+                                        cudaMemcpyHostToDevice, stream);
+                        cudaMemcpyAsync(gpu->resid_up[slot],
+                                        w->ffn_up_exps_q + (int64_t)e * up_bytes,
+                                        (size_t)up_bytes,
+                                        cudaMemcpyHostToDevice, stream);
+                        cudaMemcpyAsync(gpu->resid_down[slot],
+                                        w->ffn_down_exps_q + (int64_t)e * down_bytes,
+                                        (size_t)down_bytes,
+                                        cudaMemcpyHostToDevice, stream);
+                    }
+                    if (rmiss[i] != 0)
+                        wubu_expert_residency_slot_ready(gpu->moe_residency, slot);
+                    gate_q_ptrs[i] = gpu->resid_gate[slot];
+                    up_q_ptrs[i] = gpu->resid_up[slot];
+                    down_q_ptrs[i] = gpu->resid_down[slot];
+                }
+                use_gpu_ptrs = true;
+                // Prefetch next layer's likely experts (async side stream).
+                int next = (layer_idx + 1 < model->n_layers) ? layer_idx + 1 : 0;
+                moe_weights_t *nw = &model->layers[next].moe;
+                if (nw->ffn_gate_exps_q && n_prefetch > 0) {
+                    int64_t ng = gguf_raw_size(nw->ffn_gate_exps_q_type,
+                                               (int64_t)D_MODEL * D_FF);
+                    int64_t nu = gguf_raw_size(nw->ffn_up_exps_q_type,
+                                               (int64_t)D_MODEL * D_FF);
+                    int64_t nd = gguf_raw_size(nw->ffn_down_exps_q_type,
+                                               (int64_t)D_FF * D_MODEL);
+                    if (ng == gate_bytes && nu == up_bytes && nd == down_bytes) {
+                        for (int p = 0; p < n_prefetch; p++) {
+                            int pe = prefetch_ids[p];
+                            int slot = wubu_expert_residency_prefetch_reserve(
+                                           gpu->moe_residency, next, pe);
+                            if (slot < 0) break;
+                            if (wubu_expert_residency_slot_state(
+                                    gpu->moe_residency, slot) != WUBU_RESIDENCY_PENDING)
+                                continue;
+                            if (gpu_residency_ensure_slot(gpu, slot) == 0) {
+                                cudaMemcpyAsync(gpu->resid_gate[slot],
+                                                nw->ffn_gate_exps_q + (int64_t)pe * gate_bytes,
+                                                (size_t)gate_bytes,
+                                                cudaMemcpyHostToDevice,
+                                                gpu->prefetch_stream);
+                                cudaMemcpyAsync(gpu->resid_up[slot],
+                                                nw->ffn_up_exps_q + (int64_t)pe * up_bytes,
+                                                (size_t)up_bytes,
+                                                cudaMemcpyHostToDevice,
+                                                gpu->prefetch_stream);
+                                cudaMemcpyAsync(gpu->resid_down[slot],
+                                                nw->ffn_down_exps_q + (int64_t)pe * down_bytes,
+                                                (size_t)down_bytes,
+                                                cudaMemcpyHostToDevice,
+                                                gpu->prefetch_stream);
+                            } else {
+                                wubu_expert_residency_abandon(gpu->moe_residency, slot);
+                            }
+                        }
+                    }
+                }
+            } else if (routed) {
+                for (int i = 0; i < n_active; i++)
+                    if (rmiss[i] == 1)
+                        wubu_expert_residency_abandon(gpu->moe_residency, rslots[i]);
+            }
+        }
+    }
+    if (!resident_ok) {
+        for (int i = 0; i < n_active; i++) {
+            int e = act_ids[i];
+            gate_q_ptrs[i] = w->ffn_gate_exps_q + (int64_t)e * gate_bytes;
+            up_q_ptrs[i] = w->ffn_up_exps_q + (int64_t)e * up_bytes;
+            down_q_ptrs[i] = w->ffn_down_exps_q + (int64_t)e * down_bytes;
+        }
+        use_gpu_ptrs = false;
     }
 
     if (n_active == 0) return;
@@ -1074,23 +1201,6 @@ void wubu_model_gpu_moe_experts(
         gpu->d_moe_gate, gpu->d_moe_up, gpu->d_moe_down,
         gpu->d_moe_x, gpu->d_moe_out, gpu->d_moe_weights,
         use_gpu_ptrs);  // TRUE = pointers are GPU, skip H2D
-
-    // On cache miss: update cache from the scratch buffers we just uploaded
-    if (!use_gpu_ptrs && layer_idx >= 0 && gpu->moe_cache_w && gpu->moe_cache_w[layer_idx]) {
-        int *cached = gpu->moe_cache_eid[layer_idx];
-        uint8_t **cache_layer = gpu->moe_cache_w[layer_idx];
-        for (int k = 0; k < 8; k++) {
-            cached[k] = indices_s[k];
-        }
-        // The scratch buffers (d_moe_gate/d_moe_up/d_moe_down) now have the
-        // uploaded data. D2D copy to cache buffers for persistence.
-        cudaMemcpyAsync(cache_layer[0], gpu->d_moe_gate, (size_t)8 * gate_bytes,
-                        cudaMemcpyDeviceToDevice, stream);
-        cudaMemcpyAsync(cache_layer[1], gpu->d_moe_up, (size_t)8 * up_bytes,
-                        cudaMemcpyDeviceToDevice, stream);
-        cudaMemcpyAsync(cache_layer[2], gpu->d_moe_down, (size_t)8 * down_bytes,
-                        cudaMemcpyDeviceToDevice, stream);
-    }
 
     // Distribute output across per-expert contribution buffers
     int active_idx = 0;
@@ -1512,21 +1622,19 @@ void wubu_model_gpu_free(wubu_model_t *model) {
     wubu_cuda_free(gpu->d_moe_out);
     wubu_cuda_free(gpu->d_moe_weights);
 
-    // Free MoE expert cache
-    if (gpu->moe_cache_w) {
-        for (int l = 0; l < gpu->n_layers; l++) {
-            if (gpu->moe_cache_w[l]) {
-                wubu_cuda_free((float*)gpu->moe_cache_w[l][0]);
-                wubu_cuda_free((float*)gpu->moe_cache_w[l][1]);
-                wubu_cuda_free((float*)gpu->moe_cache_w[l][2]);
-                free(gpu->moe_cache_w[l]);
-            }
+    // Free MoE residency pool
+    if (gpu->moe_residency) {
+        if (gpu->prefetch_stream) cudaStreamDestroy(gpu->prefetch_stream);
+        for (int i = 0; i < gpu->resid_slots; i++) {
+            wubu_cuda_free((float*)gpu->resid_gate[i]);
+            wubu_cuda_free((float*)gpu->resid_up[i]);
+            wubu_cuda_free((float*)gpu->resid_down[i]);
         }
-        free(gpu->moe_cache_w);
-    }
-    if (gpu->moe_cache_eid) {
-        for (int l = 0; l < gpu->n_layers; l++) free(gpu->moe_cache_eid[l]);
-        free(gpu->moe_cache_eid);
+        free(gpu->resid_gate);
+        free(gpu->resid_up);
+        free(gpu->resid_down);
+        wubu_expert_residency_free(gpu->moe_residency);
+        free(gpu->moe_residency);
     }
 
     // Free SSM recurrence state and temp buffers
