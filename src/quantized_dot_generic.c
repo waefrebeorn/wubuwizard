@@ -12,12 +12,12 @@
 #endif
 
 #include "gguf_reader.h"
+#include "wubu_quant_geom.h"   /* WUBU_WUBU_QK_K: compile-time superblock size, owned there */
 
 #define GGML_RESTRICT restrict
 #define GGML_CPU_FP16_TO_FP32(x) fp16_to_fp32(x)
 #define UNUSED(x) (void)(x)
 
-#define QK_K 256
 #define K_SCALE_SIZE 12
 
 /* One owner: include/wubu_f16_bits.h. This body was a hand-rolled copy of the same integer rules; keeping
@@ -25,45 +25,45 @@
 static float fp16_to_fp32(uint16_t v) { return wubu_f16_to_f32(v); }
 
 #pragma pack(push, 1)
-typedef struct { uint16_t d; uint16_t dmin; uint8_t scales[K_SCALE_SIZE]; uint8_t qs[QK_K/2]; } block_q4_K;
-typedef struct { uint16_t d; uint16_t dmin; uint8_t scales[K_SCALE_SIZE]; uint8_t qh[QK_K/8]; uint8_t qs[QK_K/2]; } block_q5_K;
-typedef struct { uint8_t ql[QK_K/2]; uint8_t qh[QK_K/4]; int8_t scales[QK_K/16]; uint16_t d; } block_q6_K;
+typedef struct { uint16_t d; uint16_t dmin; uint8_t scales[K_SCALE_SIZE]; uint8_t qs[WUBU_QK_K/2]; } block_q4_K;
+typedef struct { uint16_t d; uint16_t dmin; uint8_t scales[K_SCALE_SIZE]; uint8_t qh[WUBU_QK_K/8]; uint8_t qs[WUBU_QK_K/2]; } block_q5_K;
+typedef struct { uint8_t ql[WUBU_QK_K/2]; uint8_t qh[WUBU_QK_K/4]; int8_t scales[WUBU_QK_K/16]; uint16_t d; } block_q6_K;
 #pragma pack(pop)
 
 void quantize_row_q8_K(const float *x, block_q8_K *y, int64_t k) {
-    if (k % QK_K != 0) {
+    if (k % WUBU_QK_K != 0) {
         /* Non-256-divisible activation dim (e.g. WuBu-35M d_model=448).
          * Q8_K block layout can't represent a partial block — the caller
          * must not use the Q8_K dot path for this row. Zero the buffer so
          * a misrouted dot degrades to zeros instead of reading garbage. */
-        memset(y, 0, (size_t)((k + QK_K - 1) / QK_K) * sizeof(block_q8_K));
+        memset(y, 0, (size_t)((k + WUBU_QK_K - 1) / WUBU_QK_K) * sizeof(block_q8_K));
         return;
     }
-    const int64_t nb = k / QK_K;
+    const int64_t nb = k / WUBU_QK_K;
     for (int64_t i = 0; i < nb; i++) {
         float amax = 0.0f, max_val = 0.0f;
-        for (int j = 0; j < QK_K; j++) {
+        for (int j = 0; j < WUBU_QK_K; j++) {
             float ax = fabsf(x[j]);
             if (ax > amax) { amax = ax; max_val = x[j]; }
         }
         if (amax == 0.0f) {
             y[i].d = 0.0f;
-            memset(y[i].qs, 0, QK_K);
-            memset(y[i].bsums, 0, QK_K/16 * sizeof(int16_t));
-            x += QK_K; continue;
+            memset(y[i].qs, 0, WUBU_QK_K);
+            memset(y[i].bsums, 0, WUBU_QK_K/16 * sizeof(int16_t));
+            x += WUBU_QK_K; continue;
         }
         const float iscale = -127.0f / max_val;
-        for (int j = 0; j < QK_K; j++) {
+        for (int j = 0; j < WUBU_QK_K; j++) {
             int v = (int)(iscale * x[j] + (x[j] >= 0 ? 0.5f : -0.5f));
             y[i].qs[j] = v > 127 ? 127 : (v < -128 ? -128 : v);
         }
-        for (int j = 0; j < QK_K/16; j++) {
+        for (int j = 0; j < WUBU_QK_K/16; j++) {
             int sum = 0;
             for (int ii = 0; ii < 16; ii++) sum += y[i].qs[j*16 + ii];
             y[i].bsums[j] = (int16_t)sum;
         }
         y[i].d = -max_val / 127.0f;
-        x += QK_K;
+        x += WUBU_QK_K;
     }
 }
 
@@ -90,19 +90,19 @@ static void decode_scales(const uint8_t scales[12], uint32_t utmp[4]) {
 void ggml_vec_dot_q4_K_q8_K_sse(int n, float * GGML_RESTRICT s, size_t bs,
     const void * GGML_RESTRICT vx, size_t bx,
     const void * GGML_RESTRICT vy, size_t by, int nrc) {
-    assert(n % QK_K == 0); assert(nrc == 1); UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
+    assert(n % WUBU_QK_K == 0); assert(nrc == 1); UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
     const block_q4_K * GGML_RESTRICT x = vx;
     const block_q8_K * GGML_RESTRICT y = vy;
-    const int nb = n / QK_K;
+    const int nb = n / WUBU_QK_K;
     uint32_t utmp[4];
-    int8_t  aux8[QK_K];
+    int8_t  aux8[WUBU_QK_K];
     float sumf = 0;
     for (int i = 0; i < nb; ++i) {
         const uint8_t * GGML_RESTRICT q4 = x[i].qs;
         const  int8_t * GGML_RESTRICT q8 = y[i].qs;
         // Dequant Q4_K to int8 aux8 (values 0-15 unsigned)
         int8_t * GGML_RESTRICT a = aux8;
-        for (int j = 0; j < QK_K/64; ++j) {
+        for (int j = 0; j < WUBU_QK_K/64; ++j) {
             for (int l = 0; l < 32; ++l) a[l] = (int8_t)(q4[l] & 0xF);
             a += 32;
             for (int l = 0; l < 32; ++l) a[l] = (int8_t)(q4[l]  >> 4);
@@ -114,12 +114,12 @@ void ggml_vec_dot_q4_K_q8_K_sse(int n, float * GGML_RESTRICT s, size_t bs,
         const uint8_t * scales = (const uint8_t*)&utmp[0];
         const uint8_t * mins   = (const uint8_t*)&utmp[2];
         int sumi = 0;
-        for (int j = 0; j < QK_K/16; ++j) sumi += y[i].bsums[j] * mins[j/2];
+        for (int j = 0; j < WUBU_QK_K/16; ++j) sumi += y[i].bsums[j] * mins[j/2];
         // SSE dot product
         a = aux8;
         int is = 0;
         __m128i acc4 = _mm_setzero_si128();  // 4×int32 accumulator
-        for (int j = 0; j < QK_K/32; ++j) {
+        for (int j = 0; j < WUBU_QK_K/32; ++j) {
             const int32_t scale = scales[is++];
             // Broadcast scale as 16-bit values for pmaddwd
             const __m128i scale16 = _mm_set1_epi16(scale);
@@ -156,12 +156,12 @@ void ggml_vec_dot_q4_K_q8_K_sse(int n, float * GGML_RESTRICT s, size_t bs,
 void ggml_vec_dot_q4_K_q8_K_avx2(int n, float * GGML_RESTRICT s, size_t bs,
     const void * GGML_RESTRICT vx, size_t bx,
     const void * GGML_RESTRICT vy, size_t by, int nrc) {
-    assert(n % QK_K == 0); assert(nrc == 1); UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
+    assert(n % WUBU_QK_K == 0); assert(nrc == 1); UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
     const block_q4_K * GGML_RESTRICT x = vx;
     const block_q8_K * GGML_RESTRICT y = vy;
-    const int nb = n / QK_K;
+    const int nb = n / WUBU_QK_K;
     uint32_t utmp[4];
-    int8_t  aux8[QK_K];
+    int8_t  aux8[WUBU_QK_K];
     float sumf = 0;
     for (int i = 0; i < nb; ++i) {
         // Prefetch next blocks into L2 while processing current
@@ -172,7 +172,7 @@ void ggml_vec_dot_q4_K_q8_K_avx2(int n, float * GGML_RESTRICT s, size_t bs,
         const uint8_t * GGML_RESTRICT q4 = x[i].qs;
         const  int8_t * GGML_RESTRICT q8 = y[i].qs;
         int8_t * GGML_RESTRICT a = aux8;
-        for (int j = 0; j < QK_K/64; ++j) {
+        for (int j = 0; j < WUBU_QK_K/64; ++j) {
             for (int l = 0; l < 32; ++l) a[l] = (int8_t)(q4[l] & 0xF);
             a += 32;
             for (int l = 0; l < 32; ++l) a[l] = (int8_t)(q4[l]  >> 4);
@@ -183,11 +183,11 @@ void ggml_vec_dot_q4_K_q8_K_avx2(int n, float * GGML_RESTRICT s, size_t bs,
         const uint8_t * scales = (const uint8_t*)&utmp[0];
         const uint8_t * mins   = (const uint8_t*)&utmp[2];
         int sumi = 0;
-        for (int j = 0; j < QK_K/16; ++j) sumi += y[i].bsums[j] * mins[j/2];
+        for (int j = 0; j < WUBU_QK_K/16; ++j) sumi += y[i].bsums[j] * mins[j/2];
         a = aux8;
         int is = 0;
         __m256i acc8 = _mm256_setzero_si256();
-        for (int j = 0; j < QK_K/64; ++j) {
+        for (int j = 0; j < WUBU_QK_K/64; ++j) {
             const int32_t scale0 = scales[is++];
             const int32_t scale1 = scales[is++];
             __m256i a0 = _mm256_loadu_si256((const __m256i*)(a));
@@ -220,17 +220,17 @@ void ggml_vec_dot_q4_K_q8_K_avx2(int n, float * GGML_RESTRICT s, size_t bs,
 void ggml_vec_dot_q5_K_q8_K_avx2(int n, float * GGML_RESTRICT s, size_t bs,
     const void * GGML_RESTRICT vx, size_t bx,
     const void * GGML_RESTRICT vy, size_t by, int nrc) {
-    assert(n % QK_K == 0); assert(nrc == 1); UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
+    assert(n % WUBU_QK_K == 0); assert(nrc == 1); UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
     const block_q5_K * GGML_RESTRICT x = vx;
     const block_q8_K * GGML_RESTRICT y = vy;
-    const int nb = n / QK_K;
+    const int nb = n / WUBU_QK_K;
     static const uint32_t kmask1 = 0x3f3f3f3f;
     static const uint32_t kmask2 = 0x0f0f0f0f;
     static const uint32_t kmask3 = 0x03030303;
     uint32_t utmp[4];
     const uint8_t * scales = (const uint8_t*)&utmp[0];
     const uint8_t * mins   = (const uint8_t*)&utmp[2];
-    int8_t  aux8[QK_K];
+    int8_t  aux8[WUBU_QK_K];
     float sumf = 0;
     for (int i = 0; i < nb; ++i) {
         const uint8_t * GGML_RESTRICT q4 = x[i].qs;
@@ -238,7 +238,7 @@ void ggml_vec_dot_q5_K_q8_K_avx2(int n, float * GGML_RESTRICT s, size_t bs,
         const  int8_t * GGML_RESTRICT q8 = y[i].qs;
         int8_t * GGML_RESTRICT a = aux8;
         uint8_t m = 1;
-        for (int j = 0; j < QK_K/64; ++j) {
+        for (int j = 0; j < WUBU_QK_K/64; ++j) {
             for (int l = 0; l < 32; ++l) a[l] = (int8_t)(q4[l] & 0xF);
             for (int l = 0; l < 32; ++l) a[l] += (hm[l] & m ? 16 : 0);
             a += 32; m <<= 1;
@@ -254,11 +254,11 @@ void ggml_vec_dot_q5_K_q8_K_avx2(int n, float * GGML_RESTRICT s, size_t bs,
         utmp[2] = uaux;
         utmp[0] &= kmask1;
         int sumi = 0;
-        for (int j = 0; j < QK_K/16; ++j) sumi += y[i].bsums[j] * mins[j/2];
+        for (int j = 0; j < WUBU_QK_K/16; ++j) sumi += y[i].bsums[j] * mins[j/2];
         a = aux8;
         int is = 0;
         __m256i acc8 = _mm256_setzero_si256();
-        for (int j = 0; j < QK_K/64; ++j) {
+        for (int j = 0; j < WUBU_QK_K/64; ++j) {
             const int32_t scale0 = scales[is++];
             const int32_t scale1 = scales[is++];
             __m256i a0 = _mm256_loadu_si256((const __m256i*)(a));
@@ -291,18 +291,18 @@ void ggml_vec_dot_q5_K_q8_K_avx2(int n, float * GGML_RESTRICT s, size_t bs,
 void ggml_vec_dot_q6_K_q8_K_avx2(int n, float * GGML_RESTRICT s, size_t bs,
     const void * GGML_RESTRICT vx, size_t bx,
     const void * GGML_RESTRICT vy, size_t by, int nrc) {
-    assert(n % QK_K == 0); assert(nrc == 1); UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
+    assert(n % WUBU_QK_K == 0); assert(nrc == 1); UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
     const block_q6_K * GGML_RESTRICT x = vx;
     const block_q8_K * GGML_RESTRICT y = vy;
-    const int nb = n / QK_K;
-    int8_t aux8[QK_K];
+    const int nb = n / WUBU_QK_K;
+    int8_t aux8[WUBU_QK_K];
     float sumf = 0;
     for (int i = 0; i < nb; ++i) {
         const uint8_t * GGML_RESTRICT q4 = x[i].ql;
         const uint8_t * GGML_RESTRICT qh = x[i].qh;
         const  int8_t * GGML_RESTRICT q8 = y[i].qs;
         int8_t * GGML_RESTRICT a = aux8;
-        for (int j = 0; j < QK_K; j += 128) {
+        for (int j = 0; j < WUBU_QK_K; j += 128) {
             for (int l = 0; l < 32; ++l) {
                 a[l+  0] = (int8_t)((q4[l+ 0] & 0xF) | (((qh[l]>>0)&3)<<4)) - 32;
                 a[l+ 32] = (int8_t)((q4[l+32] & 0xF) | (((qh[l]>>2)&3)<<4)) - 32;
@@ -314,7 +314,7 @@ void ggml_vec_dot_q6_K_q8_K_avx2(int n, float * GGML_RESTRICT s, size_t bs,
         a = aux8;
         __m256i acc8 = _mm256_setzero_si256();
         int is = 0;
-        for (int j = 0; j < QK_K/16; ++j) {
+        for (int j = 0; j < WUBU_QK_K/16; ++j) {
             const int32_t scale = x[i].scales[is++];
             __m256i a8_0 = _mm256_cvtepi8_epi16(_mm_loadl_epi64((const __m128i*)(a)));
             __m256i q8_0 = _mm256_cvtepi8_epi16(_mm_loadl_epi64((const __m128i*)(q8)));
@@ -347,17 +347,17 @@ void ggml_vec_dot_q6_K_q8_K_avx2(int n, float * GGML_RESTRICT s, size_t bs,
 void ggml_vec_dot_q5_K_q8_K_sse(int n, float * GGML_RESTRICT s, size_t bs,
     const void * GGML_RESTRICT vx, size_t bx,
     const void * GGML_RESTRICT vy, size_t by, int nrc) {
-    assert(n % QK_K == 0); assert(nrc == 1); UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
+    assert(n % WUBU_QK_K == 0); assert(nrc == 1); UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
     const block_q5_K * GGML_RESTRICT x = vx;
     const block_q8_K * GGML_RESTRICT y = vy;
-    const int nb = n / QK_K;
+    const int nb = n / WUBU_QK_K;
     static const uint32_t kmask1 = 0x3f3f3f3f;
     static const uint32_t kmask2 = 0x0f0f0f0f;
     static const uint32_t kmask3 = 0x03030303;
     uint32_t utmp[4];
     const uint8_t * scales = (const uint8_t*)&utmp[0];
     const uint8_t * mins   = (const uint8_t*)&utmp[2];
-    int8_t  aux8[QK_K];
+    int8_t  aux8[WUBU_QK_K];
     float sumf = 0;
     for (int i = 0; i < nb; ++i) {
         const uint8_t * GGML_RESTRICT q4 = x[i].qs;
@@ -366,7 +366,7 @@ void ggml_vec_dot_q5_K_q8_K_sse(int n, float * GGML_RESTRICT s, size_t bs,
         // Dequant Q5_K to int8 aux8 (values 0-31 unsigned)
         int8_t * GGML_RESTRICT a = aux8;
         uint8_t m = 1;
-        for (int j = 0; j < QK_K/64; ++j) {
+        for (int j = 0; j < WUBU_QK_K/64; ++j) {
             for (int l = 0; l < 32; ++l) a[l] = (int8_t)(q4[l] & 0xF);
             for (int l = 0; l < 32; ++l) a[l] += (hm[l] & m ? 16 : 0);
             a += 32; m <<= 1;
@@ -382,12 +382,12 @@ void ggml_vec_dot_q5_K_q8_K_sse(int n, float * GGML_RESTRICT s, size_t bs,
         utmp[2] = uaux;
         utmp[0] &= kmask1;
         int sumi = 0;
-        for (int j = 0; j < QK_K/16; ++j) sumi += y[i].bsums[j] * mins[j/2];
+        for (int j = 0; j < WUBU_QK_K/16; ++j) sumi += y[i].bsums[j] * mins[j/2];
         // SSE dot product (same as Q4_K)
         a = aux8;
         int is = 0;
         __m128i acc4 = _mm_setzero_si128();
-        for (int j = 0; j < QK_K/32; ++j) {
+        for (int j = 0; j < WUBU_QK_K/32; ++j) {
             const int32_t scale = scales[is++];
             const __m128i scale16 = _mm_set1_epi16(scale);
             const __m128i a0 = _mm_loadu_si128((const __m128i*)(a));
@@ -416,14 +416,14 @@ void ggml_vec_dot_q5_K_q8_K_sse(int n, float * GGML_RESTRICT s, size_t bs,
 // Q4_K × Q8_K generic vec_dot (fallback)
 // ========================================================================
 void ggml_vec_dot_q4_K_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
-    assert(n % QK_K == 0); assert(nrc == 1); UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
+    assert(n % WUBU_QK_K == 0); assert(nrc == 1); UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
     const block_q4_K * GGML_RESTRICT x = vx;
     const block_q8_K * GGML_RESTRICT y = vy;
-    const int nb = n / QK_K;
+    const int nb = n / WUBU_QK_K;
     uint32_t utmp[4];
     const uint8_t * scales = (const uint8_t*)&utmp[0];
     const uint8_t * mins   = (const uint8_t*)&utmp[2];
-    int8_t  aux8[QK_K];
+    int8_t  aux8[WUBU_QK_K];
     int16_t aux16[8];
     float   sums [8]; memset(sums, 0, 8*sizeof(float));
     int32_t aux32[8];
@@ -433,7 +433,7 @@ void ggml_vec_dot_q4_K_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, c
         const  int8_t * GGML_RESTRICT q8 = y[i].qs;
         memset(aux32, 0, 8*sizeof(int32_t));
         int8_t * GGML_RESTRICT a = aux8;
-        for (int j = 0; j < QK_K/64; ++j) {
+        for (int j = 0; j < WUBU_QK_K/64; ++j) {
             for (int l = 0; l < 32; ++l) a[l] = (int8_t)(q4[l] & 0xF);
             a += 32;
             for (int l = 0; l < 32; ++l) a[l] = (int8_t)(q4[l]  >> 4);
@@ -447,10 +447,10 @@ void ggml_vec_dot_q4_K_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, c
         utmp[2] = uaux;
         utmp[0] &= 0x3f3f3f3f;
         int sumi = 0;
-        for (int j = 0; j < QK_K/16; ++j) sumi += y[i].bsums[j] * mins[j/2];
+        for (int j = 0; j < WUBU_QK_K/16; ++j) sumi += y[i].bsums[j] * mins[j/2];
         a = aux8;
         int is = 0;
-        for (int j = 0; j < QK_K/32; ++j) {
+        for (int j = 0; j < WUBU_QK_K/32; ++j) {
             int32_t scale = scales[is++];
             for (int l = 0; l < 8; ++l) aux16[l] = q8[l] * a[l];
             for (int l = 0; l < 8; ++l) aux32[l] += scale * aux16[l];
@@ -478,17 +478,17 @@ void ggml_vec_dot_q4_K_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, c
 // Q5_K × Q8_K generic vec_dot
 // ========================================================================
 void ggml_vec_dot_q5_K_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
-    assert(n % QK_K == 0); assert(nrc == 1); UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
+    assert(n % WUBU_QK_K == 0); assert(nrc == 1); UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
     const block_q5_K * GGML_RESTRICT x = vx;
     const block_q8_K * GGML_RESTRICT y = vy;
-    const int nb = n / QK_K;
+    const int nb = n / WUBU_QK_K;
     static const uint32_t kmask1 = 0x3f3f3f3f;
     static const uint32_t kmask2 = 0x0f0f0f0f;
     static const uint32_t kmask3 = 0x03030303;
     uint32_t utmp[4];
     const uint8_t * scales = (const uint8_t*)&utmp[0];
     const uint8_t * mins   = (const uint8_t*)&utmp[2];
-    int8_t  aux8[QK_K];
+    int8_t  aux8[WUBU_QK_K];
     int16_t aux16[8];
     float   sums [8]; memset(sums, 0, 8*sizeof(float));
     int32_t aux32[8];
@@ -500,7 +500,7 @@ void ggml_vec_dot_q5_K_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, c
         memset(aux32, 0, 8*sizeof(int32_t));
         int8_t * GGML_RESTRICT a = aux8;
         uint8_t m = 1;
-        for (int j = 0; j < QK_K/64; ++j) {
+        for (int j = 0; j < WUBU_QK_K/64; ++j) {
             for (int l = 0; l < 32; ++l) a[l] = (int8_t)(q4[l] & 0xF);
             for (int l = 0; l < 32; ++l) a[l] += (hm[l] & m ? 16 : 0);
             a += 32; m <<= 1;
@@ -516,10 +516,10 @@ void ggml_vec_dot_q5_K_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, c
         utmp[2] = uaux;
         utmp[0] &= kmask1;
         int sumi = 0;
-        for (int j = 0; j < QK_K/16; ++j) sumi += y[i].bsums[j] * mins[j/2];
+        for (int j = 0; j < WUBU_QK_K/16; ++j) sumi += y[i].bsums[j] * mins[j/2];
         a = aux8;
         int is = 0;
-        for (int j = 0; j < QK_K/32; ++j) {
+        for (int j = 0; j < WUBU_QK_K/32; ++j) {
             int32_t scale = scales[is++];
             for (int l = 0; l < 8; ++l) aux16[l] = q8[l] * a[l];
             for (int l = 0; l < 8; ++l) aux32[l] += scale * aux16[l];
@@ -547,11 +547,11 @@ void ggml_vec_dot_q5_K_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, c
 // Q6_K × Q8_K generic vec_dot
 // ========================================================================
 void ggml_vec_dot_q6_K_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
-    assert(n % QK_K == 0); assert(nrc == 1); UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
+    assert(n % WUBU_QK_K == 0); assert(nrc == 1); UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
     const block_q6_K * GGML_RESTRICT x = vx;
     const block_q8_K * GGML_RESTRICT y = vy;
-    const int nb = n / QK_K;
-    int8_t  aux8[QK_K];
+    const int nb = n / WUBU_QK_K;
+    int8_t  aux8[WUBU_QK_K];
     int16_t aux16[8];
     float   sums [8]; memset(sums, 0, 8*sizeof(float));
     int32_t aux32[8];
@@ -562,7 +562,7 @@ void ggml_vec_dot_q6_K_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, c
         const  int8_t * GGML_RESTRICT q8 = y[i].qs;
         memset(aux32, 0, 8*sizeof(int32_t));
         int8_t * GGML_RESTRICT a = aux8;
-        for (int j = 0; j < QK_K; j += 128) {
+        for (int j = 0; j < WUBU_QK_K; j += 128) {
             for (int l = 0; l < 32; ++l) {
                 a[l +  0] = (int8_t)((q4[l +  0] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
                 a[l + 32] = (int8_t)((q4[l + 32] & 0xF) | (((qh[l] >> 2) & 3) << 4)) - 32;
@@ -575,7 +575,7 @@ void ggml_vec_dot_q6_K_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, c
         }
         a = aux8;
         int is = 0;
-        for (int j = 0; j < QK_K/16; ++j) {
+        for (int j = 0; j < WUBU_QK_K/16; ++j) {
             int scale = x[i].scales[is++];
             for (int l = 0; l < 8; ++l) aux16[l] = q8[l] * a[l];
             for (int l = 0; l < 8; ++l) aux32[l] += scale * aux16[l];
@@ -600,7 +600,7 @@ static void ggml_vec_dot_q4_K_q8_K_neon(int n, float *s, size_t bs, const void *
     (void)bs; (void)bx; (void)by; (void)nrc;
     const block_q4_K *x = (const block_q4_K *)vx;
     const block_q8_K *y = (const block_q8_K *)vy;
-    const int nb = n / QK_K;
+    const int nb = n / WUBU_QK_K;
     float sumf = 0;
     for (int i = 0; i < nb; ++i) {
         uint32_t utmp[4];
@@ -613,7 +613,7 @@ static void ggml_vec_dot_q4_K_q8_K_neon(int n, float *s, size_t bs, const void *
         const uint8_t *scales = (const uint8_t *)&utmp[0];
         const uint8_t *mins   = (const uint8_t *)&utmp[2];
         int sumi = 0;
-        for (int j = 0; j < QK_K/16; ++j) sumi += y[i].bsums[j] * mins[j/2];
+        for (int j = 0; j < WUBU_QK_K/16; ++j) sumi += y[i].bsums[j] * mins[j/2];
         int32x4_t acc0 = vdupq_n_s32(0), acc1 = vdupq_n_s32(0);
         const uint8_t *q4 = x[i].qs;
         const int8_t *q8 = y[i].qs;
@@ -735,9 +735,9 @@ void q6_K_vec_dot(int n, float *s, size_t bs, const void *vx, size_t bx, const v
 
 // IQ block structs (uint16_t = ggml_half replacement)
 #pragma pack(push, 1)
-typedef struct { uint16_t d; uint16_t qs[QK_K/8]; } block_iq2_xxs;
-typedef struct { uint16_t d; uint8_t qs[3*QK_K/8]; } block_iq3_xxs;
-typedef struct { uint16_t d; uint16_t scales_h; uint8_t scales_l[QK_K/64]; uint8_t qs[QK_K/2]; } block_iq4_xs;
+typedef struct { uint16_t d; uint16_t qs[WUBU_QK_K/8]; } block_iq2_xxs;
+typedef struct { uint16_t d; uint8_t qs[3*WUBU_QK_K/8]; } block_iq3_xxs;
+typedef struct { uint16_t d; uint16_t scales_h; uint8_t scales_l[WUBU_QK_K/64]; uint8_t qs[WUBU_QK_K/2]; } block_iq4_xs;
 #pragma pack(pop)
 // GGML_TABLE_BEGIN macro creates static const arrays
 #undef GGML_TABLE_BEGIN
@@ -760,7 +760,7 @@ GGML_TABLE_BEGIN(uint8_t, ksigns_iq2xs, 128)
     240, 113, 114, 243, 116, 245, 246, 119, 120, 249, 250, 123, 252, 125, 126, 255,
 GGML_TABLE_END()
 
-GGML_TABLE_BEGIN(uint64_t, iq2xxs_grid, 256)
+GGML_TABLE_BEGIN(uint64_t, iq2xxs_grid, WUBU_GRID_ENTRIES)
     0x0808080808080808, 0x080808080808082b, 0x0808080808081919, 0x0808080808082b08,
     0x0808080808082b2b, 0x0808080808190819, 0x0808080808191908, 0x08080808082b0808,
     0x08080808082b082b, 0x08080808082b2b08, 0x08080808082b2b2b, 0x0808080819080819,
@@ -827,7 +827,7 @@ GGML_TABLE_BEGIN(uint64_t, iq2xxs_grid, 256)
     0x2b2b082b08080808, 0x2b2b190808192b08, 0x2b2b2b0819190808, 0x2b2b2b1908081908,
 GGML_TABLE_END()
 
-GGML_TABLE_BEGIN(uint32_t, iq3xxs_grid, 256)
+GGML_TABLE_BEGIN(uint32_t, iq3xxs_grid, WUBU_GRID_ENTRIES)
     0x04040404, 0x04040414, 0x04040424, 0x04040c0c, 0x04040c1c, 0x04040c3e, 0x04041404, 0x04041414,
     0x04041c0c, 0x04042414, 0x04043e1c, 0x04043e2c, 0x040c040c, 0x040c041c, 0x040c0c04, 0x040c0c14,
     0x040c140c, 0x040c142c, 0x040c1c04, 0x040c1c14, 0x040c240c, 0x040c2c24, 0x040c3e04, 0x04140404,
@@ -918,10 +918,10 @@ static const int8_t keven_signs_q2xs[1024] = {
 void ggml_vec_dot_iq2_xxs_q8_K_avx2(int n, float * GGML_RESTRICT s, size_t bs,
     const void * GGML_RESTRICT vx, size_t bx,
     const void * GGML_RESTRICT vy, size_t by, int nrc) {
-    assert(n % QK_K == 0); assert(nrc == 1); UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
+    assert(n % WUBU_QK_K == 0); assert(nrc == 1); UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
     const block_iq2_xxs * GGML_RESTRICT x = vx;
     const block_q8_K    * GGML_RESTRICT y = vy;
-    const int nb = n / QK_K;
+    const int nb = n / WUBU_QK_K;
     const uint64_t * signs64 = (const uint64_t *)keven_signs_q2xs;
     uint32_t aux32[4];
     const uint8_t * aux8 = (const uint8_t *)aux32;
@@ -932,7 +932,7 @@ void ggml_vec_dot_iq2_xxs_q8_K_avx2(int n, float * GGML_RESTRICT s, size_t bs,
         const int8_t   * GGML_RESTRICT q8 = y[i].qs;
         __m256i sumi1 = _mm256_setzero_si256();
         __m256i sumi2 = _mm256_setzero_si256();
-        for (int ib32 = 0; ib32 < QK_K/32; ib32 += 2) {
+        for (int ib32 = 0; ib32 < WUBU_QK_K/32; ib32 += 2) {
             const __m256i q8_1 = _mm256_loadu_si256((const __m256i *)q8); q8 += 32;
             const __m256i q8_2 = _mm256_loadu_si256((const __m256i *)q8); q8 += 32;
             memcpy(aux32, q2, 4*sizeof(uint32_t)); q2 += 8;
@@ -967,21 +967,21 @@ void ggml_vec_dot_iq2_xxs_q8_K_avx2(int n, float * GGML_RESTRICT s, size_t bs,
 void ggml_vec_dot_iq3_xxs_q8_K_avx2(int n, float * GGML_RESTRICT s, size_t bs,
     const void * GGML_RESTRICT vx, size_t bx,
     const void * GGML_RESTRICT vy, size_t by, int nrc) {
-    assert(n % QK_K == 0); assert(nrc == 1); UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
+    assert(n % WUBU_QK_K == 0); assert(nrc == 1); UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
     const block_iq3_xxs * GGML_RESTRICT x = vx;
     const block_q8_K    * GGML_RESTRICT y = vy;
-    const int nb = n / QK_K;
+    const int nb = n / WUBU_QK_K;
     const uint64_t * signs64 = (const uint64_t *)keven_signs_q2xs;
     uint32_t aux32[2];
     __m256 accumf = _mm256_setzero_ps();
     for (int i = 0; i < nb; ++i) {
         const float d = GGML_CPU_FP16_TO_FP32(x[i].d) * y[i].d;
         const uint8_t * GGML_RESTRICT q3 = x[i].qs;
-        const uint8_t * GGML_RESTRICT gas = x[i].qs + QK_K/4;
+        const uint8_t * GGML_RESTRICT gas = x[i].qs + WUBU_QK_K/4;
         const int8_t  * GGML_RESTRICT q8 = y[i].qs;
         __m256i sumi1 = _mm256_setzero_si256();
         __m256i sumi2 = _mm256_setzero_si256();
-        for (int ib32 = 0; ib32 < QK_K/32; ib32 += 2) {
+        for (int ib32 = 0; ib32 < WUBU_QK_K/32; ib32 += 2) {
             const __m256i q8_1 = _mm256_loadu_si256((const __m256i *)q8); q8 += 32;
             const __m256i q8_2 = _mm256_loadu_si256((const __m256i *)q8); q8 += 32;
             const __m256i q2_1 = _mm256_set_epi32(iq3xxs_grid[q3[7]], iq3xxs_grid[q3[6]], iq3xxs_grid[q3[5]], iq3xxs_grid[q3[4]],
@@ -1014,7 +1014,7 @@ void ggml_vec_dot_iq3_xxs_q8_K_avx2(int n, float * GGML_RESTRICT s, size_t bs,
 
 // ========== IQ Vec-dot Functions ==========
 void ggml_vec_dot_iq2_xxs_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
-    assert(n % QK_K == 0);
+    assert(n % WUBU_QK_K == 0);
     assert(nrc == 1);
     UNUSED(nrc);
     UNUSED(bx);
@@ -1024,7 +1024,7 @@ void ggml_vec_dot_iq2_xxs_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs
     const block_iq2_xxs * GGML_RESTRICT x = vx;
     const block_q8_K    * GGML_RESTRICT y = vy;
 
-    const int nb = n / QK_K;
+    const int nb = n / WUBU_QK_K;
 
     uint32_t aux32[2];
     const uint8_t * aux8 = (const uint8_t *)aux32;
@@ -1035,7 +1035,7 @@ void ggml_vec_dot_iq2_xxs_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs
         const uint16_t * GGML_RESTRICT q2 = x[i].qs;
         const int8_t   * GGML_RESTRICT q8 = y[i].qs;
         int32_t bsum = 0;
-        for (int ib32 = 0; ib32 < QK_K/32; ++ib32) {
+        for (int ib32 = 0; ib32 < WUBU_QK_K/32; ++ib32) {
             memcpy(aux32, q2, 2*sizeof(uint32_t));
             q2 += 4;
             const uint32_t ls = 2*(aux32[1] >> 28) + 1;
@@ -1056,7 +1056,7 @@ void ggml_vec_dot_iq2_xxs_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs
 }
 
 void ggml_vec_dot_iq3_xxs_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
-    assert(n % QK_K == 0);
+    assert(n % WUBU_QK_K == 0);
     assert(nrc == 1);
     UNUSED(nrc);
     UNUSED(bx);
@@ -1066,7 +1066,7 @@ void ggml_vec_dot_iq3_xxs_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs
     const block_iq3_xxs * GGML_RESTRICT x = vx;
     const block_q8_K    * GGML_RESTRICT y = vy;
 
-    const int nb = n / QK_K;
+    const int nb = n / WUBU_QK_K;
 
     uint32_t aux32;
 
@@ -1074,10 +1074,10 @@ void ggml_vec_dot_iq3_xxs_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs
     for (int i = 0; i < nb; ++i) {
         const float d = GGML_CPU_FP16_TO_FP32(x[i].d) * y[i].d;
         const uint8_t * GGML_RESTRICT q3 = x[i].qs;
-        const uint8_t * GGML_RESTRICT gas = x[i].qs + QK_K/4;
+        const uint8_t * GGML_RESTRICT gas = x[i].qs + WUBU_QK_K/4;
         const int8_t  * GGML_RESTRICT q8 = y[i].qs;
         int32_t bsum = 0;
-        for (int ib32 = 0; ib32 < QK_K/32; ++ib32) {
+        for (int ib32 = 0; ib32 < WUBU_QK_K/32; ++ib32) {
             memcpy(&aux32, gas, sizeof(uint32_t)); gas += sizeof(uint32_t);
             const uint32_t ls = 2*(aux32 >> 28) + 1;
             int32_t sumi = 0;
@@ -1106,12 +1106,12 @@ void ggml_vec_dot_iq4_xs_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs,
     UNUSED(bx);
     UNUSED(by);
     UNUSED(bs);
-    assert(n % QK_K == 0);
+    assert(n % WUBU_QK_K == 0);
 
     const block_iq4_xs * GGML_RESTRICT x = vx;
     const block_q8_K   * GGML_RESTRICT y = vy;
 
-    const int nb = n / QK_K;
+    const int nb = n / WUBU_QK_K;
 
     float sumf = 0;
     for (int ibl = 0; ibl < nb; ++ibl) {
@@ -1119,7 +1119,7 @@ void ggml_vec_dot_iq4_xs_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs,
         uint16_t h = x[ibl].scales_h;
         const uint8_t * qs = x[ibl].qs;
         const int8_t  * q8 = y[ibl].qs;
-        for (int ib = 0; ib < QK_K/32; ib += 2) {
+        for (int ib = 0; ib < WUBU_QK_K/32; ib += 2) {
             const uint8_t ls1 = (x[ibl].scales_l[ib/2] & 0xf) | ((h << 4) & 0x30);
             const uint8_t ls2 = (x[ibl].scales_l[ib/2] >>  4) | ((h << 2) & 0x30);
             h >>= 4;
@@ -1181,18 +1181,18 @@ void iq4_xs_vec_dot(int n, float *s, size_t bs, const void *vx, size_t bx, const
 void ggml_vec_dot_q6_K_q8_K_sse(int n, float * GGML_RESTRICT s, size_t bs,
     const void * GGML_RESTRICT vx, size_t bx,
     const void * GGML_RESTRICT vy, size_t by, int nrc) {
-    assert(n % QK_K == 0); assert(nrc == 1); UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
+    assert(n % WUBU_QK_K == 0); assert(nrc == 1); UNUSED(nrc); UNUSED(bx); UNUSED(by); UNUSED(bs);
     const block_q6_K * GGML_RESTRICT x = vx;
     const block_q8_K * GGML_RESTRICT y = vy;
-    const int nb = n / QK_K;
-    int8_t aux8[QK_K];
+    const int nb = n / WUBU_QK_K;
+    int8_t aux8[WUBU_QK_K];
     float sumf = 0;
     for (int i = 0; i < nb; ++i) {
         const uint8_t * GGML_RESTRICT q4 = x[i].ql;
         const uint8_t * GGML_RESTRICT qh = x[i].qh;
         const  int8_t * GGML_RESTRICT q8 = y[i].qs;
         int8_t * GGML_RESTRICT a = aux8;
-        for (int j = 0; j < QK_K; j += 128) {
+        for (int j = 0; j < WUBU_QK_K; j += 128) {
             for (int l = 0; l < 32; ++l) {
                 a[l+  0] = (int8_t)((q4[l+ 0] & 0xF) | (((qh[l]>>0)&3)<<4)) - 32;
                 a[l+ 32] = (int8_t)((q4[l+32] & 0xF) | (((qh[l]>>2)&3)<<4)) - 32;
@@ -1204,7 +1204,7 @@ void ggml_vec_dot_q6_K_q8_K_sse(int n, float * GGML_RESTRICT s, size_t bs,
         a = aux8;
         __m128i acc4 = _mm_setzero_si128();
         int is = 0;
-        for (int j = 0; j < QK_K/16; ++j) {
+        for (int j = 0; j < WUBU_QK_K/16; ++j) {
             const int32_t scale = x[i].scales[is++];
             __m128i a8 = _mm_cvtepi8_epi16(_mm_loadl_epi64((const __m128i*)(a)));
             __m128i q8v = _mm_cvtepi8_epi16(_mm_loadl_epi64((const __m128i*)(q8)));

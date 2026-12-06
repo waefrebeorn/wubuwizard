@@ -1,7 +1,7 @@
 {
   "files": {
-    "src/quantized_dot_generic.c": 3,
-    "src/quantized_matmul.c": 11,
+    "src/quantized_dot_generic.c": 0,
+    "src/quantized_matmul.c": 0,
     "src/safetensors_reader.c": 1,
     "src/wubu_act_quant.c": 0,
     "src/wubu_dequant_fp4.c": 0,
@@ -12,5 +12,5 @@
     "src/wubu_vecdot_iq4_xs.c": 0,
     "src/wubu_vk_lane.c": 13
   },
-  "total": 36
+  "total": 22
 }

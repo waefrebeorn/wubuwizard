@@ -622,7 +622,7 @@
   "src/mtp_q8_cache.h": 113,
   "src/qlearner.c": 74,
   "src/quantized_dot_generic.c": 1282,
-  "src/quantized_matmul.c": 637,
+  "src/quantized_matmul.c": 638,
   "src/quantized_matmul_fixed.c": 96,
   "src/rsgd.c": 105,
   "src/safetensors_reader.c": 481,
@@ -634,7 +634,7 @@
   "src/wubu_4kv.c": 300,
   "src/wubu_accept_table.c": 76,
   "src/wubu_acq.c": 44,
-  "src/wubu_act_quant.c": 104,
+  "src/wubu_act_quant.c": 106,
   "src/wubu_active.c": 42,
   "src/wubu_actor_critic.c": 41,
   "src/wubu_adapt_len.c": 57,
@@ -726,7 +726,7 @@
   "src/wubu_deltanet.c": 95,
   "src/wubu_dense_ffn.c": 74,
   "src/wubu_density_planner.c": 182,
-  "src/wubu_dequant_fp4.c": 312,
+  "src/wubu_dequant_fp4.c": 315,
   "src/wubu_dequant_nf4.c": 61,
   "src/wubu_der.c": 60,
   "src/wubu_dflash.c": 32,
@@ -1184,7 +1184,7 @@
   "src/wubu_vecdot_dispatch.c": 80,
   "src/wubu_vecdot_iq.c": 526,
   "src/wubu_vecdot_iq2xs.c": 94,
-  "src/wubu_vecdot_iq3_xxs.c": 121,
+  "src/wubu_vecdot_iq3_xxs.c": 122,
   "src/wubu_vecdot_iq4_xs.c": 74,
   "src/wubu_vecdot_iq4xs.c": 156,
   "src/wubu_vecdot_q3_k.c": 212,
@@ -2288,5 +2288,5 @@
   "tools/wubu_tokenc.c": 106,
   "tools/wubu_train_cli.c": 613
  },
- "total": 279643
+ "total": 279650
 }

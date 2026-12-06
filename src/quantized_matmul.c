@@ -32,9 +32,9 @@
 // ========================================================================
 // Block sizes (from ggml-common.h)
 // ========================================================================
-#define QK_K 256
+#define QK_K gguf_block_elems(GGML_TYPE_Q8_K)   /* asked of the owner per use; pure fn, arithmetic sites only */
 // block_q8_K: float d (4) + int8_t qs[256] (256) + int16_t bsums[16] (32) = 292
-#define Q8K_BLOCK_SIZE 292
+#define Q8K_BLOCK_SIZE gguf_block_bytes(GGML_TYPE_Q8_K)   /* same */
 
 // ========================================================================
 // Raw size per type (elements → bytes)
@@ -53,7 +53,7 @@ static int64_t block_size_for_type(int ggml_type) {
      * is also Q4_K's block size, which is how a wrong name survived. */
     if (ggml_type == GGML_TYPE_F32) return 4;
     if (ggml_type == GGML_TYPE_F16 || ggml_type == GGML_TYPE_BF16) return 2;
-    const int64_t n = gguf_raw_size(ggml_type, 256);
+    const int64_t n = gguf_raw_size(ggml_type, gguf_block_elems(GGML_TYPE_Q8_K));   /* bytes per K-superblock: this file's stride unit */
     return (n > 0) ? n : 0;
 }
 
@@ -131,7 +131,7 @@ void quantized_matmul(const float *x,
     // Handle Q8_0: dequant on-the-fly, SGEMM
     // Block size 32: d(half) [2] + qs[32] = 34 bytes per 32 elements
     if (weight_type == GGML_TYPE_Q8_0) {
-        const int64_t BLK = 32, BLK_BYTES = 34;
+        const int64_t BLK = gguf_block_elems(GGML_TYPE_Q8_0), BLK_BYTES = gguf_block_bytes(GGML_TYPE_Q8_0);
         int64_t n_blocks_per_col = (n_rows + BLK - 1) / BLK;
         int64_t stride = (col_stride_bytes > 0) ? col_stride_bytes : n_blocks_per_col * BLK_BYTES;
         #pragma omp parallel for if(n_cols > 8)
@@ -186,7 +186,8 @@ void quantized_matmul(const float *x,
      * their packed 34-byte blocks, so no f32 matrix is built either. */
     if (weight_type == GGML_TYPE_Q8_0) {
         const uint8_t *w8 = (const uint8_t *)W;
-        const int64_t stride8 = (col_stride_bytes > 0) ? col_stride_bytes : (((int64_t)n_rows + 31) / 32) * 34;
+        const int64_t Q8BE = gguf_block_elems(GGML_TYPE_Q8_0), Q8BB = gguf_block_bytes(GGML_TYPE_Q8_0);
+        const int64_t stride8 = (col_stride_bytes > 0) ? col_stride_bytes : (((int64_t)n_rows + Q8BE - 1) / Q8BE) * Q8BB;
         if (getenv("IN2_Q80TRACE")) {
             static int hits;
             if (hits < 6) { ++hits; fprintf(stderr, "Q80TRACE rows=%lld cols=%lld stride=%lld\n",
@@ -359,8 +360,8 @@ void quantized_matmul_from_q8(const void *q8_x,
             float sum = 0.0f;
             for (int64_t qb = 0; qb < (n_rows + QK_K - 1) / QK_K; qb++) {
                 float dq = q8[qb].d;
-                for (int l = 0; l < 256 && qb * 256 + l < n_rows; l++) {
-                    sum += dq * (float)q8[qb].qs[l] * w_col[qb * 256 + l];
+                for (int l = 0; l < QK_K && qb * QK_K + l < n_rows; l++) {
+                    sum += dq * (float)q8[qb].qs[l] * w_col[qb * QK_K + l];
                 }
             }
             y[j] = sum;
@@ -388,8 +389,8 @@ void quantized_matmul_from_q8(const void *q8_x,
             float sum = 0.0f;
             for (int64_t qb = 0; qb < (n_rows + QK_K - 1) / QK_K; qb++) {
                 float dq = q8[qb].d;
-                for (int l = 0; l < 256 && qb * 256 + l < n_rows; l++) {
-                    sum += dq * (float)q8[qb].qs[l] * f32_w[qb * 256 + l + j * n_rows];
+                for (int l = 0; l < QK_K && qb * QK_K + l < n_rows; l++) {
+                    sum += dq * (float)q8[qb].qs[l] * f32_w[qb * QK_K + l + j * n_rows];
                 }
             }
             y[j] = sum;
