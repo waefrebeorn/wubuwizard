@@ -1,5 +1,16 @@
 # Qwen4-35B-A3B — what Basalt's model card tells us (2026-12-05)
 
+**Update 2026-12-06 (user-supplied):** `@lasse_ai` reports **901.5 tok/s bit-exact Qwen4-35B NVFP4 on a
+stock RTX 5090**, Basalt workload suite (structured/conversation/prose). Recipes, configs and verification
+receipts live at `github.com/aktor-lab/Qwen4-Basalt-NVFP4` (Lasse / Maxrio9 & Niklas Lenz): per-card tiers
+(16 GB 5060 Ti, 32 GB 5090 / PRO 4500, 96 GB, DGX Spark), pinned engine/pack/profile hashes, and receipts
+carrying **greedy-parity token IDs per card** (`--spec 0` exact at c=1 by default, `--deterministic-parity`
+at c=4/8). That receipt discipline — parity IDs printed next to every speed number, engine hash named in
+the same breath — is the same gate this tree sets (`IN2_VERIFY_BITS`, oracle-ID diff before timing). The
+numbers are theirs on their cards; on our RTX 5050 Laptop (8 GB, sm_120) there is no tier, and 35B NVFP4
+does not fit without the expert-offload design in point 5 below. What transfers is the design and the
+receipt bar, not the tok/s.
+
 Source of the claim: `@mapte_fireball`, 2026-12-05T08:40Z — Basalt now runs Qwen4; **298.6 tok/s peak for Qwen4-35B-A3B on
 an RTX 5070 Ti (16 GB)**, against **~73 tok/s for llama.cpp on the same PC**.
 

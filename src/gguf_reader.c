@@ -718,7 +718,7 @@ gguf_tensor_info* gguf_find_tensor(gguf_ctx *ctx, const char *name) {
 
 // ========== Q5_K Dequantization ==========
 
-#define QK_K 256
+#include "wubu_quant_geom.h"   /* WUBU_WUBU_QK_K: compile-time superblock size, one owner */
 // block_q4_K: d(2) + dmin(2) + scales(12) + qs(128) = 144 bytes (NO qh field in modern format)
 #define Q4_K_BLOCK_SIZE 144
 // block_q5_K: d(2) + dmin(2) + scales(12) + qh(32) + qs(128) = 176 bytes
@@ -733,7 +733,7 @@ static void dequantize_q5_K_row(const uint8_t *data, float *output, int64_t n_el
     // scales use 6-bit encoding via get_scale_min_k4 (same as Q4_K)
     // qh provides 256 high bits packed linearly: bit i = value for element i
     // qs stores 256 low 4-bit nibbles
-    int64_t n_blocks = (n_elems + QK_K - 1) / QK_K;
+    int64_t n_blocks = (n_elems + WUBU_QK_K - 1) / WUBU_QK_K;
     
     for (int64_t b = 0; b < n_blocks; b++) {
         const uint8_t *block = data + b * Q5_K_BLOCK_SIZE;
@@ -749,15 +749,15 @@ static void dequantize_q5_K_row(const uint8_t *data, float *output, int64_t n_el
         const uint8_t *qh = block + 16;     // 32 bytes — 256 high bits, 1 per element
         const uint8_t *qs = block + 48;     // 128 bytes — low 4-bit nibbles
         
-        int64_t out_offset = b * QK_K;
+        int64_t out_offset = b * WUBU_QK_K;
         int64_t remaining = n_elems - out_offset;
-        if (remaining > QK_K) remaining = QK_K;
+        if (remaining > WUBU_QK_K) remaining = WUBU_QK_K;
         
         int is = 0;
         uint8_t sc, m;
         
         // 4 groups of 64 elements each
-        for (int j = 0; j < QK_K && j < remaining; j += 64) {
+        for (int j = 0; j < WUBU_QK_K && j < remaining; j += 64) {
             // Get 6-bit scale/min packed in scales (same as Q4_K)
             get_scale_min_k4(is + 0, scales, &sc, &m);
             float d1 = d * sc; float m1 = dmin * m;
@@ -811,7 +811,7 @@ static const int8_t kvalues_iq4nl[16] = {
  * That is the whole point: the activation is NOT quantised (no Q8_K), so the 0.2-nat int8 error cannot arise, and the
  * 5 MB f32 matrix never exists, so the cost that made the exact lane slow cannot arise either.
  *
- * Layout (ggml): d f16, scales_h u16, scales_l[QK_K/64], qs[QK_K/2]. Per 32 values:
+ * Layout (ggml): d f16, scales_h u16, scales_l[WUBU_QK_K/64], qs[WUBU_QK_K/2]. Per 32 values:
  *   ls = (scales_l[ib/2] >> 4*(ib&1)) & 0xf | (((scales_h >> 2*ib) & 3) << 4),  dl = d*(ls-32)
  *   y[j] = dl*LUT[qs[j]&0xf] for j<16,  y[j+16] = dl*LUT[qs[j]>>4]
  */
@@ -962,7 +962,7 @@ float in2_dot_iq1s_f32(const uint8_t *row, const float *x, int n_in)
 void dequantize_iq4_xs_row(const uint8_t *data, float *output, int64_t n_elems) {
     // Reference: llama.cpp ggml-quants.c dequantize_row_iq4_xs()
     // block layout: d(fp16,2) + scales_h(uint16,2) + scales_l[4] + qs[128] = 136 bytes
-    int64_t n_blocks = (n_elems + QK_K - 1) / QK_K;
+    int64_t n_blocks = (n_elems + WUBU_QK_K - 1) / WUBU_QK_K;
     for (int64_t b = 0; b < n_blocks; b++) {
         const uint8_t *block = data + b * 136;
         uint16_t d_bits;
@@ -974,8 +974,8 @@ void dequantize_iq4_xs_row(const uint8_t *data, float *output, int64_t n_elems) 
         const uint8_t *scales_l = block + 4;
         const uint8_t *qs = block + 8;  // qs starts after d+scales_h+scales_l
         
-        float *y = output + b * QK_K;
-        for (int ib = 0; ib < QK_K/32; ib++) {
+        float *y = output + b * WUBU_QK_K;
+        for (int ib = 0; ib < WUBU_QK_K/32; ib++) {
             int ls = ((scales_l[ib/2] >> 4*(ib%2)) & 0xf) | (((scales_h >> 2*ib) & 3) << 4);
             float dl = d * (ls - 32);
             for (int j = 0; j < 16; j++) {
@@ -1024,7 +1024,7 @@ void dequantize_iq1_m_row(const uint8_t *data, float *output, int64_t n_elems);
 void dequantize_iq2_xs_row(const uint8_t *data, float *output, int64_t n_elems);
 
 void dequantize_q6_K_row(const uint8_t *data, float *output, int64_t n_elems) {
-    int64_t n_blocks = (n_elems + QK_K - 1) / QK_K;
+    int64_t n_blocks = (n_elems + WUBU_QK_K - 1) / WUBU_QK_K;
     
     for (int64_t b = 0; b < n_blocks; b++) {
         const uint8_t *block = data + b * Q6_K_BLOCK_SIZE;
@@ -1038,7 +1038,7 @@ void dequantize_q6_K_row(const uint8_t *data, float *output, int64_t n_elems) {
         const uint8_t *qh = block + 128;   // 64 bytes: high 2 bits
         const int8_t *sc = (const int8_t *)(block + 192);  // 16 bytes: scales
         
-        for (int n = 0; n < QK_K; n += 128) {
+        for (int n = 0; n < WUBU_QK_K; n += 128) {
             for (int l = 0; l < 32; ++l) {
                 int is = l/16;
                 int8_t q1 = (int8_t)((ql[l +  0] & 0xF) | (((qh[l] >> 0) & 3) << 4)) - 32;
@@ -1046,7 +1046,7 @@ void dequantize_q6_K_row(const uint8_t *data, float *output, int64_t n_elems) {
                 int8_t q3 = (int8_t)((ql[l +  0] >> 4)   | (((qh[l] >> 4) & 3) << 4)) - 32;
                 int8_t q4 = (int8_t)((ql[l + 32] >> 4)   | (((qh[l] >> 6) & 3) << 4)) - 32;
                 
-                int64_t base = b * QK_K + n;
+                int64_t base = b * WUBU_QK_K + n;
                 output[base + l +  0] = d * sc[is + 0] * q1;
                 output[base + l + 32] = d * sc[is + 2] * q2;
                 output[base + l + 64] = d * sc[is + 4] * q3;
@@ -1090,7 +1090,7 @@ static float in2_dot_q6k_blk_ref(const uint8_t *block, const float *x)
     const __m128i m4 = _mm_set1_epi8(0x0f);
     const __m128i m3 = _mm_set1_epi8(0x03);
     double total = 0.0;
-    for (int n = 0; n < QK_K; n += 128) {
+    for (int n = 0; n < WUBU_QK_K; n += 128) {
         const int chunk = n / 128;
         const uint8_t *ql = block + chunk * 64;
         const uint8_t *qh = block + 128 + chunk * 32;
@@ -1140,7 +1140,7 @@ static float in2_dot_q6k_blk_fast(const uint8_t *block, const float *x)
     const __m128i m4 = _mm_set1_epi8(0x0f);
     const __m128i m3 = _mm_set1_epi8(0x03);
     __m256 acc = _mm256_setzero_ps();
-    for (int n = 0; n < QK_K; n += 128) {
+    for (int n = 0; n < WUBU_QK_K; n += 128) {
         const int chunk = n / 128;
         const uint8_t *ql = block + chunk * 64;
         const uint8_t *qh = block + 128 + chunk * 32;
@@ -1190,15 +1190,15 @@ static float in2_dot_q6k_blk_vnni(const uint8_t *block, const float *x, float *s
     const __m256i ones = _mm256_set1_epi8(1);
     /* per-256-block symmetric activation quantisation */
     __m256 amax = _mm256_setzero_ps();
-    for (int i = 0; i < QK_K; i += 8) amax = _mm256_max_ps(amax, _mm256_andnot_ps(_mm256_set1_ps(-0.0f), _mm256_loadu_ps(x + i)));
+    for (int i = 0; i < WUBU_QK_K; i += 8) amax = _mm256_max_ps(amax, _mm256_andnot_ps(_mm256_set1_ps(-0.0f), _mm256_loadu_ps(x + i)));
     __m128 m = _mm_max_ps(_mm256_castps256_ps128(amax), _mm256_extractf128_ps(amax, 1));
     m = _mm_max_ps(m, _mm_movehl_ps(m, m));
     m = _mm_max_ps(m, _mm_shuffle_ps(m, m, 1));
     const float mx = _mm_cvtss_f32(m);
     if (mx <= 0.0f) return 0.0f;
     const float dx = mx / 127.0f;
-    int8_t xq[QK_K] __attribute__((aligned(32)));
-    for (int i = 0; i < QK_K; i += 8) {
+    int8_t xq[WUBU_QK_K] __attribute__((aligned(32)));
+    for (int i = 0; i < WUBU_QK_K; i += 8) {
         __m256i q8 = _mm256_cvtps_epi32(_mm256_div_ps(_mm256_loadu_ps(x + i), _mm256_set1_ps(dx)));
         q8 = _mm256_max_epi32(q8, _mm256_set1_epi32(-127));
         q8 = _mm256_min_epi32(q8, _mm256_set1_epi32(127));
@@ -1244,16 +1244,16 @@ float in2_dot_q6k_f32(const uint8_t *row, const float *x, int n_in)
     if (ref < 0) ref = getenv("IN2_Q6K_REF") ? 1 : 0;
     static int vnni = -1;
     if (vnni < 0) vnni = (getenv("IN2_Q6K_VNNI") && !ref) ? 1 : 0;
-    const int nb = n_in / QK_K;
+    const int nb = n_in / WUBU_QK_K;
     double sum = 0.0;
     for (int b = 0; b < nb; ++b) {
         const uint8_t *blk = row + (size_t)b * Q6_K_BLOCK_SIZE;
         if (vnni) {
             float sc = 1.0f;
-            sum += (double)(in2_dot_q6k_blk_vnni(blk, x + b * QK_K, &sc) * sc);
+            sum += (double)(in2_dot_q6k_blk_vnni(blk, x + b * WUBU_QK_K, &sc) * sc);
         } else
-        sum += (double)(ref ? in2_dot_q6k_blk_ref(blk, x + b * QK_K)
-                            : in2_dot_q6k_blk_fast(blk, x + b * QK_K));
+        sum += (double)(ref ? in2_dot_q6k_blk_ref(blk, x + b * WUBU_QK_K)
+                            : in2_dot_q6k_blk_fast(blk, x + b * WUBU_QK_K));
     }
     return (float)sum;
 }
@@ -2044,7 +2044,7 @@ void gguf_dequantize(const uint8_t *data, int ggml_type, int64_t n_elems, float 
 
 // Calculate raw (quantized) byte size for a tensor type with n_elems
 int64_t gguf_raw_size(int ggml_type, int64_t n_elems) {
-    // All supported quant types use QK_K=256 block size
+    // All supported quant types use WUBU_QK_K=256 block size
     int64_t n_blocks = (n_elems + 255) / 256;
     switch (ggml_type) {
         case GGML_TYPE_F32:   return n_elems * 4;
@@ -2092,7 +2092,7 @@ int gguf_block_elems(int ggml_type)
         case GGML_TYPE_F32:
         case GGML_TYPE_F16:
         case 30: return 1;    /* flat types have no block */
-        default: return 256;  /* every QK_K layout */
+        default: return 256;  /* every WUBU_QK_K layout */
     }
 }
 
@@ -2250,7 +2250,7 @@ void dequantize_q4_K_row(const uint8_t *data, float *output, int64_t n_elems) {
     // Modern Q4_K has NO qh field — scales use 6-bit encoding via get_scale_min_k4
     // qs stores 256 4-bit values: qs[l] = 2 nibbles, each 0..15
     // Output: d * sc * q - min * m  (UNSIGNED q, NOT signed q-8!)
-    int64_t n_blocks = (n_elems + QK_K - 1) / QK_K;
+    int64_t n_blocks = (n_elems + WUBU_QK_K - 1) / WUBU_QK_K;
     for (int64_t b = 0; b < n_blocks; b++) {
         const uint8_t *block = data + b * Q4_K_BLOCK_SIZE;
         uint16_t d_bits, dmin_bits;
@@ -2263,7 +2263,7 @@ void dequantize_q4_K_row(const uint8_t *data, float *output, int64_t n_elems) {
         const uint8_t *qs = block + 16;     // qs starts after d+dmin+scales (no qh in Q4_K)
         
         int is = 0;
-        for (int j = 0; j < QK_K; j += 64) {
+        for (int j = 0; j < WUBU_QK_K; j += 64) {
             uint8_t sc, m;
             get_scale_min_k4(is + 0, scales, &sc, &m);
             float d1 = d * sc; float m1 = dmin * m;
@@ -2272,7 +2272,7 @@ void dequantize_q4_K_row(const uint8_t *data, float *output, int64_t n_elems) {
             
             // qs offset by j/2 bytes per 64-element chunk
             const uint8_t *bq = qs + j/2;
-            int base = b * QK_K + j;
+            int base = b * WUBU_QK_K + j;
             for (int l = 0; l < 32 && (base + l) < n_elems; l++)
                 output[base + l] = d1 * (bq[l] & 0xF) - m1;
             for (int l = 0; l < 32 && (base + 32 + l) < n_elems; l++)
@@ -2396,7 +2396,7 @@ void dequantize_iq2_xxs_row(const uint8_t *data, float *output, int64_t n_elems)
          96, 225, 226,  99, 228, 101, 102, 231, 232, 105, 106, 235, 108, 237, 238, 111,
         240, 113, 114, 243, 116, 245, 246, 119, 120, 249, 250, 123, 252, 125, 126, 255,
     };
-    int64_t n_blocks = (n_elems + QK_K - 1) / QK_K;
+    int64_t n_blocks = (n_elems + WUBU_QK_K - 1) / WUBU_QK_K;
     uint32_t aux32[2];
     const uint8_t *aux8 = (const uint8_t *)aux32;
     for (int64_t b = 0; b < n_blocks; b++) {
@@ -2405,13 +2405,13 @@ void dequantize_iq2_xxs_row(const uint8_t *data, float *output, int64_t n_elems)
         d_bits = wubu_f16_from_bytes((const uint8_t *)(block), 0);
         float d = gguf_f16_to_f32(d_bits);
         const uint16_t *qs16 = (const uint16_t *)(block + 2);
-        for (int ib32 = 0; ib32 < QK_K/32; ib32++) {
+        for (int ib32 = 0; ib32 < WUBU_QK_K/32; ib32++) {
             memcpy(aux32, qs16 + 4*ib32, 2*sizeof(uint32_t));
             float db = d * (0.5f + (float)(aux32[1] >> 28)) * 0.25f;
             for (int l = 0; l < 4; l++) {
                 const uint8_t *grid = (const uint8_t *)(&iq2xxs_grid[aux8[l]]);
                 uint8_t signs = ksigns_iq2xs[(aux32[1] >> (7*l)) & 127];
-                int64_t base = b * QK_K + ib32 * 32 + l * 8;
+                int64_t base = b * WUBU_QK_K + ib32 * 32 + l * 8;
                 for (int j = 0; j < 8; j++) {
                     if (base + j >= n_elems) break;
                     // FIXED: grid[j] is absolute magnitude, NOT offset from 8
@@ -2444,7 +2444,7 @@ static float in2_dot_iq2_xxs_blk(const uint8_t *block, const float *x)
     const __m256i bitv = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
     const __m256i sgnb = _mm256_set1_epi32((int)0x80000000u);
     double total = 0.0;
-    for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+    for (int ib32 = 0; ib32 < WUBU_QK_K / 32; ++ib32) {
         uint32_t aux32[2];
         memcpy(aux32, qs16 + 4 * ib32, 2 * sizeof(uint32_t));
         const uint8_t *aux8 = (const uint8_t *)aux32;
@@ -2484,7 +2484,7 @@ static float in2_dot_iq2_xxs_blk_fast(const uint8_t *block, const float *x)
     const __m256i bitv = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
     const __m256i sgnb = _mm256_set1_epi32((int)0x80000000u);
     __m256 acc = _mm256_setzero_ps();
-    for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+    for (int ib32 = 0; ib32 < WUBU_QK_K / 32; ++ib32) {
         uint32_t aux32[2];
         memcpy(aux32, qs16 + 4 * ib32, 2 * sizeof(uint32_t));
         const uint8_t *aux8 = (const uint8_t *)aux32;
@@ -2510,7 +2510,7 @@ static float in2_dot_iq2_xxs_blk_fast(const uint8_t *block, const float *x)
 
 float in2_dot_iq2_xxs_f32(const uint8_t *row, const float *x, int n_in)
 {
-    const int nb = n_in / QK_K;
+    const int nb = n_in / WUBU_QK_K;
     /* The AVX2 block dot is the default. Measured on the 2304x2304 IQ2_XXS down/gate_up experts (12 tokens, 8
      * threads): PHASE_EXPTYPE ty16 0.592 s -> 0.380 s (-36 %) and generated ids byte-identical, so the scalar block
      * was simply the slower of two exact paths. IN2_SLOW_IQ2XXS restores it for a parity A/B. */
@@ -2519,7 +2519,7 @@ float in2_dot_iq2_xxs_f32(const uint8_t *row, const float *x, int n_in)
     double sum = 0.0;
     for (int b = 0; b < nb; ++b) {
         const uint8_t *blk = row + (size_t)b * IQ2_XXS_BLOCK_SIZE;
-        const float *xp = x + b * QK_K;
+        const float *xp = x + b * WUBU_QK_K;
         sum += (double)(fast ? in2_dot_iq2_xxs_blk_fast(blk, xp) : in2_dot_iq2_xxs_blk(blk, xp));
     }
     return (float)sum;
@@ -2563,7 +2563,7 @@ static float in2_dot_q4k_blk(const uint8_t *block, const float *x)
     const __m128i m4 = _mm_set1_epi8(0x0f);
     double total = 0.0;
     int is = 0;
-    for (int j = 0; j < QK_K; j += 64) {
+    for (int j = 0; j < WUBU_QK_K; j += 64) {
         uint8_t sc, m;
         get_scale_min_k4(is + 0, scales, &sc, &m);
         const float d1 = d * (float)sc, m1 = dmin * (float)m;
@@ -2585,9 +2585,9 @@ static float in2_dot_q4k_blk(const uint8_t *block, const float *x)
 __attribute__((target("avx2,fma")))
 float in2_dot_q4k_f32(const uint8_t *row, const float *x, int n_in)
 {
-    const int nb = n_in / QK_K;
+    const int nb = n_in / WUBU_QK_K;
     double sum = 0.0;
-    for (int b = 0; b < nb; ++b) sum += (double)in2_dot_q4k_blk(row + (size_t)b * Q4_K_BLOCK_SIZE, x + b * QK_K);
+    for (int b = 0; b < nb; ++b) sum += (double)in2_dot_q4k_blk(row + (size_t)b * Q4_K_BLOCK_SIZE, x + b * WUBU_QK_K);
     return (float)sum;
 }
 
@@ -2602,7 +2602,7 @@ void dequantize_iq2_xs_row(const uint8_t *data, float *output, int64_t n_elems) 
      * = sign-pattern index into ksigns_iq2xs[128]. Per ib32 group the scale
      * byte gives two 4-bit sub-scales: db = d * (0.5 + ls) * 0.25.
      * Replaces the old placeholder (wrong 108B layout, linear idx mapping). */
-    int64_t n_blocks = (n_elems + QK_K - 1) / QK_K;
+    int64_t n_blocks = (n_elems + WUBU_QK_K - 1) / WUBU_QK_K;
     for (int64_t b = 0; b < n_blocks; b++) {
         const uint8_t *block = data + b * IQ2_XS_BLOCK_SIZE;
         uint16_t d_bits;
@@ -2610,8 +2610,8 @@ void dequantize_iq2_xs_row(const uint8_t *data, float *output, int64_t n_elems) 
         float d = gguf_f16_to_f32(d_bits);
         const uint16_t *qs = (const uint16_t *)(block + 2);
         const uint8_t *scales = block + 2 + 64;
-        float *y = output + b * QK_K;
-        for (int ib32 = 0; ib32 < QK_K / 32; ib32++) {
+        float *y = output + b * WUBU_QK_K;
+        for (int ib32 = 0; ib32 < WUBU_QK_K / 32; ib32++) {
             float db[2];
             db[0] = d * (0.5f + (scales[ib32] & 0xf)) * 0.25f;
             db[1] = d * (0.5f + (scales[ib32] >> 4)) * 0.25f;
@@ -2642,7 +2642,7 @@ static float in2_dot_iq2xs_blk(const uint8_t *block, const float *x)
     const __m256i bitv = _mm256_setr_epi32(1, 2, 4, 8, 16, 32, 64, 128);
     const __m256i sgnb = _mm256_set1_epi32((int)0x80000000u);
     __m256 acc = _mm256_setzero_ps();
-    for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+    for (int ib32 = 0; ib32 < WUBU_QK_K / 32; ++ib32) {
         const float db0 = d * (0.5f + (scales[ib32] & 0xf)) * 0.25f;
         const float db1 = d * (0.5f + (scales[ib32] >> 4)) * 0.25f;
         for (int l = 0; l < 4; ++l) {
@@ -2674,7 +2674,7 @@ void dot_row_iq2_xs(const uint8_t *data, const float *x, int64_t n_elems, float 
      * grid magnitudes out of iq2xs_grid, the ksigns byte applied as a float SIGN FLIP (never as grid-8), the per-half
      * scale db[0]/db[1] folded in before the multiply, and one horizontal reduction per 32 values instead of per
      * element. IN2_NO_IQ2XS_SIMD restores the scalar path for A/B. */
-    const int64_t n_blocks = (n_elems + QK_K - 1) / QK_K;
+    const int64_t n_blocks = (n_elems + WUBU_QK_K - 1) / WUBU_QK_K;
     if (!__builtin_cpu_supports("avx2") || getenv("IN2_NO_IQ2XS_SIMD")) {
         double acc0 = 0.0;
         for (int64_t b = 0; b < n_blocks; b++) {
@@ -2682,8 +2682,8 @@ void dot_row_iq2_xs(const uint8_t *data, const float *x, int64_t n_elems, float 
             const float d = gguf_f16_to_f32(wubu_f16_from_bytes(block, 0));
             const uint16_t *qs = (const uint16_t *)(const void *)(block + 2);
             const uint8_t *scales = block + 2 + 64;
-            const float *xb = x + b * QK_K;
-            for (int ib32 = 0; ib32 < QK_K / 32; ib32++) {
+            const float *xb = x + b * WUBU_QK_K;
+            for (int ib32 = 0; ib32 < WUBU_QK_K / 32; ib32++) {
                 const float db0 = d * (0.5f + (scales[ib32] & 0xf)) * 0.25f;
                 const float db1 = d * (0.5f + (scales[ib32] >> 4)) * 0.25f;
                 for (int l = 0; l < 4; l++) {
@@ -2704,7 +2704,7 @@ void dot_row_iq2_xs(const uint8_t *data, const float *x, int64_t n_elems, float 
     }
     double acc = 0.0;
     for (int64_t b = 0; b < n_blocks; b++)
-        acc += (double)in2_dot_iq2xs_blk(data + b * IQ2_XS_BLOCK_SIZE, x + b * QK_K);
+        acc += (double)in2_dot_iq2xs_blk(data + b * IQ2_XS_BLOCK_SIZE, x + b * WUBU_QK_K);
     *out = (float)acc;
 }
 
@@ -2878,7 +2878,7 @@ void dequantize_iq2_s_row(const uint8_t *data, float *output, int64_t n_elems) {
     // Total: 2 + 64 + 8 + 8 = 82 bytes
     
     static const uint8_t kmask_iq2xs[8] = {1, 2, 4, 8, 16, 32, 64, 128};
-    int64_t n_blocks = (n_elems + QK_K - 1) / QK_K;
+    int64_t n_blocks = (n_elems + WUBU_QK_K - 1) / WUBU_QK_K;
     
     for (int64_t b = 0; b < n_blocks; b++) {
         const uint8_t *block = data + b * IQ2_S_BLOCK_SIZE;
@@ -2892,9 +2892,9 @@ void dequantize_iq2_s_row(const uint8_t *data, float *output, int64_t n_elems) {
         const uint8_t *scales = block + 74;   // 8 bytes
         const uint8_t *signs = qs + 32;       // last 32 bytes of qs
         
-        float *y = output + b * QK_K;
+        float *y = output + b * WUBU_QK_K;
         
-        for (int ib32 = 0; ib32 < QK_K/32; ib32++) {
+        for (int ib32 = 0; ib32 < WUBU_QK_K/32; ib32++) {
             float db[2];
             db[0] = d * (0.5f + (float)(scales[ib32] & 0x0F)) * 0.25f;
             db[1] = d * (0.5f + (float)(scales[ib32] >>   4)) * 0.25f;
@@ -2936,7 +2936,7 @@ static float in2_dot_iq2s_blk(const uint8_t *block, const float *x)
     const __m256i sgnb = _mm256_set1_epi32((int)0x80000000u);
     __m256 acc = _mm256_setzero_ps();
     const float *xp = x;
-    for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+    for (int ib32 = 0; ib32 < WUBU_QK_K / 32; ++ib32) {
         const float db0 = d * (0.5f + (float)(scales[ib32] & 0x0f)) * 0.25f;
         const float db1 = d * (0.5f + (float)(scales[ib32] >> 4)) * 0.25f;
         for (int l = 0; l < 4; ++l) {
@@ -2962,9 +2962,9 @@ static float in2_dot_iq2s_blk(const uint8_t *block, const float *x)
 __attribute__((target("avx2,fma")))
 float in2_dot_iq2s_f32(const uint8_t *row, const float *x, int n_in)
 {
-    const int nb = n_in / QK_K;
+    const int nb = n_in / WUBU_QK_K;
     double sum = 0.0;
-    for (int b = 0; b < nb; ++b) sum += (double)in2_dot_iq2s_blk(row + (size_t)b * IQ2_S_BLOCK_SIZE, x + b * QK_K);
+    for (int b = 0; b < nb; ++b) sum += (double)in2_dot_iq2s_blk(row + (size_t)b * IQ2_S_BLOCK_SIZE, x + b * WUBU_QK_K);
     return (float)sum;
 }
 
@@ -2985,7 +2985,7 @@ void dequantize_iq3_xxs_row(const uint8_t *data, float *output, int64_t n_elems)
     
     static const uint8_t kmask_iq2xs[8] = {1, 2, 4, 8, 16, 32, 64, 128};
     
-    int64_t n_blocks = (n_elems + QK_K - 1) / QK_K;
+    int64_t n_blocks = (n_elems + WUBU_QK_K - 1) / WUBU_QK_K;
     
     for (int64_t b = 0; b < n_blocks; b++) {
         const uint8_t *block = data + b * IQ3_XXS_BLOCK_SIZE;
@@ -2997,9 +2997,9 @@ void dequantize_iq3_xxs_row(const uint8_t *data, float *output, int64_t n_elems)
         const uint8_t *qs = block + 2;              // 64 bytes grid indices
         const uint8_t *scales_and_signs = qs + 64;  // 32 bytes
         
-        float *y = output + b * QK_K;
+        float *y = output + b * WUBU_QK_K;
         
-        for (int ib32 = 0; ib32 < QK_K/32; ib32++) {
+        for (int ib32 = 0; ib32 < WUBU_QK_K/32; ib32++) {
             uint32_t aux32;
             memcpy(&aux32, scales_and_signs + 4*ib32, 4);
             float db = d * (0.5f + (float)(aux32 >> 28)) * 0.5f;
@@ -3040,7 +3040,7 @@ void dequantize_iq3_xxs_row(const uint8_t *data, float *output, int64_t n_elems)
  */
 __attribute__((target("avx2,fma")))
 static double in2_dot_iq3_xxs_avx2(const uint8_t *data, const float *x, int64_t n_elems) {
-    const int64_t n_blocks = (n_elems + QK_K - 1) / QK_K;
+    const int64_t n_blocks = (n_elems + WUBU_QK_K - 1) / WUBU_QK_K;
     const __m256i vshift = _mm256_setr_epi32(0, 1, 2, 3, 4, 5, 6, 7);
     const __m256i vone   = _mm256_set1_epi32(1);
     __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
@@ -3052,7 +3052,7 @@ static double in2_dot_iq3_xxs_avx2(const uint8_t *data, const float *x, int64_t 
         const uint8_t *qs = block + 2;
         const uint8_t *ss = qs + 64;
 
-        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+        for (int ib32 = 0; ib32 < WUBU_QK_K / 32; ++ib32) {
             uint32_t aux32;
             memcpy(&aux32, ss + 4 * ib32, 4);
             const __m256 vdb = _mm256_set1_ps(d * (0.5f + (float)(aux32 >> 28)) * 0.5f);
@@ -3077,7 +3077,7 @@ static double in2_dot_iq3_xxs_avx2(const uint8_t *data, const float *x, int64_t 
                 else              s1 = _mm256_fmadd_ps(sv, _mm256_loadu_ps(xp8), s1);
             }
         }
-        xp += QK_K;
+        xp += WUBU_QK_K;
     }
 
     const __m256 s = _mm256_add_ps(s0, s1);
@@ -3093,7 +3093,7 @@ double in2_dot_iq3_xxs_f32(const uint8_t *data, const float *x, int64_t n_elems)
         return in2_dot_iq3_xxs_avx2(data, x, n_elems);
 
     static const uint8_t kmask[8] = {1, 2, 4, 8, 16, 32, 64, 128};
-    const int64_t n_blocks = (n_elems + QK_K - 1) / QK_K;
+    const int64_t n_blocks = (n_elems + WUBU_QK_K - 1) / WUBU_QK_K;
     double total = 0.0;
     const float *xp = x;
     for (int64_t b = 0; b < n_blocks; b++) {
@@ -3101,7 +3101,7 @@ double in2_dot_iq3_xxs_f32(const uint8_t *data, const float *x, int64_t n_elems)
         const float d = gguf_f16_to_f32(wubu_f16_from_bytes(block, 0));
         const uint8_t *qs = block + 2;
         const uint8_t *ss = qs + 64;
-        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+        for (int ib32 = 0; ib32 < WUBU_QK_K / 32; ++ib32) {
             uint32_t aux32; memcpy(&aux32, ss + 4 * ib32, 4);
             const float db = d * (0.5f + (float)(aux32 >> 28)) * 0.5f;
             const uint8_t *qsp = qs + 8 * ib32;
@@ -3118,7 +3118,7 @@ double in2_dot_iq3_xxs_f32(const uint8_t *data, const float *x, int64_t n_elems)
                 }
             }
         }
-        xp += QK_K;
+        xp += WUBU_QK_K;
     }
     return total;
 }
@@ -3141,7 +3141,7 @@ void dequantize_iq3_s_row(const uint8_t *data, float *output, int64_t n_elems) {
     
     static const uint8_t kmask_iq2xs[8] = {1, 2, 4, 8, 16, 32, 64, 128};
     
-    int64_t n_blocks = (n_elems + QK_K - 1) / QK_K;
+    int64_t n_blocks = (n_elems + WUBU_QK_K - 1) / WUBU_QK_K;
     
     for (int64_t b = 0; b < n_blocks; b++) {
         const uint8_t *block = data + b * IQ3_S_BLOCK_SIZE;
@@ -3155,10 +3155,10 @@ void dequantize_iq3_s_row(const uint8_t *data, float *output, int64_t n_elems) {
         const uint8_t *signs = block + 74;           // 32 bytes
         const uint8_t *scales = block + 106;         // 4 bytes
         
-        float *y = output + b * QK_K;
+        float *y = output + b * WUBU_QK_K;
         
         // Process in pairs: ib32 = 0,2,4,6 (4 pairs × 2 groups = 8 groups)
-        for (int ib32 = 0; ib32 < QK_K/32; ib32 += 2) {
+        for (int ib32 = 0; ib32 < WUBU_QK_K/32; ib32 += 2) {
             int sc_idx = ib32 / 2;
             float db1 = d * (1.0f + 2.0f * (float)(scales[sc_idx] & 0x0F));
             float db2 = d * (1.0f + 2.0f * (float)(scales[sc_idx] >>   4));
@@ -3211,7 +3211,7 @@ void dequantize_iq3_s_row(const uint8_t *data, float *output, int64_t n_elems) {
 #define IQ1_S_BLOCK_SIZE 50
 
 void dequantize_iq1_s_row(const uint8_t *data, float *output, int64_t n_elems) {
-    int64_t n_blocks = (n_elems + QK_K - 1) / QK_K;
+    int64_t n_blocks = (n_elems + WUBU_QK_K - 1) / WUBU_QK_K;
     
     for (int64_t b = 0; b < n_blocks; b++) {
         const uint8_t *block = data + b * IQ1_S_BLOCK_SIZE;
@@ -3222,7 +3222,7 @@ void dequantize_iq1_s_row(const uint8_t *data, float *output, int64_t n_elems) {
         const uint8_t *qs = block + 2;
         const uint16_t *qh = (const uint16_t *)(block + 34);
         
-        for (int ib = 0; ib < QK_K/32; ++ib) {
+        for (int ib = 0; ib < WUBU_QK_K/32; ++ib) {
             float dl = d * (float)(2 * ((qh[ib] >> 12) & 7) + 1);
             float delta = (qh[ib] & 0x8000) ? -IQ1S_DELTA : IQ1S_DELTA;
             
@@ -3231,7 +3231,7 @@ void dequantize_iq1_s_row(const uint8_t *data, float *output, int64_t n_elems) {
                 uint64_t grid_packed = iq1s_grid[idx];
                 int8_t *grid = (int8_t *)&grid_packed;
                 
-                int64_t base = b * QK_K + ib * 32 + l * 8;
+                int64_t base = b * WUBU_QK_K + ib * 32 + l * 8;
                 for (int j = 0; j < 8 && (base + j) < n_elems; j++) {
                     output[base + j] = dl * ((float)grid[j] + delta);
                 }
@@ -3250,7 +3250,7 @@ void dequantize_iq1_m_row(const uint8_t *data, float *output, int64_t n_elems) {
     //   qh[16] — grid index high 3 bits + delta sign bits
     //   scales[8] — two 3-bit sub-scales per ib, packed as 4 uint16_t
     // Global fp16 scale in high 4 bits of each scale uint16_t
-    int64_t n_blocks = (n_elems + QK_K - 1) / QK_K;
+    int64_t n_blocks = (n_elems + WUBU_QK_K - 1) / WUBU_QK_K;
     for (int64_t b = 0; b < n_blocks; b++) {
         const uint8_t *block = data + b * IQ1_M_BLOCK_SIZE;
         const uint8_t *qs = block;                 // 32 bytes
@@ -3262,7 +3262,7 @@ void dequantize_iq1_m_row(const uint8_t *data, float *output, int64_t n_elems) {
                               ((sc[2] >> 4) & 0x0f00) | (sc[3] & 0xf000);
         float d = gguf_f16_to_f32(scale_bits);
         
-        float *y = output + b * QK_K;
+        float *y = output + b * WUBU_QK_K;
         
         for (int ib = 0; ib < 8; ib++) {  // 8 sub-blocks of 32 elements each
             // Two 3-bit sub-scales per ib: dl1 for first 16 elems, dl2 for last 16

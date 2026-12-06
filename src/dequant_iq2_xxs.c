@@ -18,7 +18,7 @@
 
 // IQ2 block constants
 #define IQ2_XXS_BLOCK_SIZE 66
-#define QK_K 256
+#include "wubu_quant_geom.h"   /* WUBU_WUBU_QK_K */
 #include "wubu_f16_bits.h"
 
 /* The float16 decode is not a local copy any more: three copies of these rules existed (this one, gguf_reader.c
@@ -127,7 +127,7 @@ void dequantize_iq2_xxs_block(const uint8_t *block, float *output) {
     uint32_t aux32[2];
     const uint8_t *aux8 = (const uint8_t *)aux32;
 
-    for (int ib32 = 0; ib32 < QK_K/32; ib32++) {
+    for (int ib32 = 0; ib32 < WUBU_QK_K/32; ib32++) {
         // Read 8 bytes: 2 uint32_t
         memcpy(aux32, qs16 + 4*ib32, 2*sizeof(uint32_t));
         // db = d * (0.5f + scale_factor) * 0.25f, where scale_factor = aux32[1] >> 28
@@ -167,7 +167,7 @@ void iq2_xxs_decode_int8(const uint8_t *block, int8_t *w256, int8_t *isc8, float
     uint32_t aux32[2];
     const uint8_t *aux8 = (const uint8_t *)aux32;
     if (dfac) *dfac = d * 0.125f;
-    for (int ib32 = 0; ib32 < QK_K/32; ib32++) {
+    for (int ib32 = 0; ib32 < WUBU_QK_K/32; ib32++) {
         memcpy(aux32, qs16 + 4*ib32, 2*sizeof(uint32_t));
         const int l4 = (int)(aux32[1] >> 28);
         if (isc8) isc8[ib32] = (int8_t)(1 + 2*l4);
@@ -198,7 +198,7 @@ float iq2_xxs_dot_block(const uint8_t *block, const float *x) {
 
     float total = 0.0f;
 
-    for (int ib32 = 0; ib32 < QK_K/32; ib32++) {
+    for (int ib32 = 0; ib32 < WUBU_QK_K/32; ib32++) {
         memcpy(aux32, qs16 + 4*ib32, 2*sizeof(uint32_t));
         float db = d * (0.5f + (float)(aux32[1] >> 28)) * 0.25f;
         for (int l = 0; l < 4; l++) {

@@ -10,10 +10,7 @@
 extern int g_tensor_naming;  /* defined in wubu_ops.c */
 #include <omp.h>
 #include "wubu_portable_simd.h"  // AVX2/FMA intrinsics for GQA attention
-// GQA_MAX_CTX from wubu_model.h — max KV cache positions (also used for attn stack buf)
-#ifndef GQA_MAX_CTX
-#define GQA_MAX_CTX 4096
-#endif
+// GQA_MAX_CTX comes from wubu_model.h (included above): one owner, no per-file fallback value.
 #include <stdlib.h>
 #include <math.h>
 #include <string.h>
