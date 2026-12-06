@@ -3455,6 +3455,10 @@ gpu_q_skip:;
                  * 9.1e-8 (IN2_Q8PARITY), i.e. float association only. But it is also NOT FASTER with the rounding gone
                  * (8.405 vs 8.333 s moe, median of 3), so the default keeps the CPU stream. */
                 static int vk_proj = -1;
+                /* DN_LANE implying this was tried and REVERTED on measurement (15-token DN run 49.3 s vs
+                 * 5.4 s): the dense ty8 set and the DN union working set jointly exceed the one residency
+                 * budget, so both thrash (same failure as nt-under-DN, 209ad678). CPU streams dense weights
+                 * from RAM at ~50 GB/s; PCIe repack+upload under thrash is 10x slower. IN2_VK=1 opts in. */
                 if (vk_proj < 0) { const char *ev = getenv("IN2_VK"); vk_proj = ev ? (atoi(ev) != 0) : 0; }
                 if (msrc && nt == 1 && vk_proj && wubu_vk_q8_matvec &&
                     (long long) n_out * (long long) n_in >= (long long) vk_min &&
