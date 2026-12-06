@@ -20663,3 +20663,44 @@ not a precision trade to be accepted or refused -- it is putting back the precis
 Until that lands, `IN2_NO_GPU=1` is the only oracle-exact configuration and the lane is known-wrong at decode length. The
 engine's headline 9.65 tok/s was measured with a lane that emits the wrong token stream; the honest speed number for the
 correct engine is whatever `IN2_NO_GPU=1` measures, and no speed claim may be made from a configuration that fails the gate.
+### The f32 activation kernel exists and compiles -- and this engine has already fixed this exact bug once
+
+Wrote `shaders/iq1s_group_f32.comp` (+ `.spv`, compiles clean with `glslangValidator -V --target-env vulkan1.3`): the same
+family as `iq1s_group.comp` -- same grid, same `dl`/`delta`, same split/row tiling, same `main()` -- with one difference: the
+activation arrives as f32 and is multiplied directly instead of unpacked from int8 against a per-32 block scale. Status:
+**BUILT NOT WIRED** (compiled is not wired, and this file does not pretend otherwise).
+
+The interesting find is that the engine has already solved this precise defect somewhere else. `wubu_vk_lane.c` around the other
+group lane says:
+
+    The activation goes to the card as f32, exactly as the CPU dot consumes it (src/wubu_q8_dot.c: d * sum(q*x) with x
+    untouched). The int8 rounding that used to happen here -- amax/127, lrintf -- is what made this kernel 11 % faster than
+    the CPU path and wrong: it produced a different token stream at position 8. Same error class as the down projection's
+    activation rounding, fixed the same way: stop rounding, multiply the float.
+
+That is tonight's finding, measured independently months apart and in a different lane: int8 activation rounding makes a kernel
+faster and wrong, and the fix is to stop rounding. The iq1s group lane is the one that never got the fix, and it is the lane
+that carries the gate_up -- which is why the oracle gate fails there and not in the down.
+
+So there is no design question left. The remaining work is wiring, and it is three coordinated edits, all in `wubu_vk_lane.c`:
+
+1. `quant_act_at` needs an f32 branch for iq1s: write `n_in` floats per position to `L.act_map` at float offset `p * n_in`
+   instead of packing words at `p * (n_in / 4)` with scales at `p * (n_in / 32)`. The block scale array (`L.acts_map` /
+   binding 3) is then unused by that kernel, which is fine -- the binding stays, the shader ignores it.
+2. the staging copy that pushes `L.act` to `L.dact` must be `4 * n_in * n_pos` bytes in that mode instead of `n_in * n_pos`.
+3. the iq1s slot must load `shaders/iq1s_group_f32.spv` instead of `shaders/iq1s_group.spv` when the flag is set.
+
+**The buffer is already big enough**, which is why this is wiring and not surgery: `L.act` is allocated
+`VK_LANE_MAX_IN * 2 * VK_MULTI_MAX * sizeof(float)` -- eight bytes per element for `VK_MULTI_MAX` positions -- so the f32
+expansion (four bytes per element) fits without a single allocation change. Had it been sized for int8 there would be a
+reallocation decision here; there is not.
+
+Verification order, and none of it is optional:
+
+1. `IN2_GRP_PARITY` on one expert against the CPU f32 row -- target is the 1.77e-7 this file already achieved with a SHARED
+   quantiser, now without sharing one. Anything at 1e-2 means the float indexing is wrong, not that the idea is.
+2. the oracle gate WITHOUT `IN2_NO_GPU`: this is the number that decides the whole segment. It built from this tree for the
+   first time in the previous entry, so it can be trusted now.
+3. only then a speed measurement, because a lane that fails the gate has no speed worth reporting.
+
+Until 1 and 2 pass, `IN2_NO_GPU=1` remains the only oracle-exact configuration and the shader is an artifact, not a backend.
