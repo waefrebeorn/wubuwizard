@@ -710,8 +710,12 @@ test_full_moe: tools/test_full_moe.c $(MODEL_OBJ)
 test_rope_t2: tools/test_rope_t2.c $(MODEL_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-gen_text: tools/gen_text.c $(MODEL_OBJ) src/wubu_tokenizer.o
-	$(CC) $(CFLAGS) -o $@ tools/gen_text.c $(MODEL_OBJ) src/wubu_tokenizer.o $(LDFLAGS)
+# The tokenizer path needs the GGUF tokenizer extractor, the sampler needs wubu_topk, and the tokenizer's detokenise
+# path shells out through wubu_spawn -- none of the three were in this target, so `make gen_text` (the generic engine's
+# entry point, the one that runs ANY architecture) had not linked for as long as those calls have existed.
+GEN_TEXT_EXTRA = src/wubu_tokenizer.o src/wubu_gguf_tokenizer.o src/wubu_topk.o src/wubu_spawn.o
+gen_text: tools/gen_text.c $(MODEL_OBJ) $(GEN_TEXT_EXTRA)
+	$(CC) $(CFLAGS) -o $@ tools/gen_text.c $(MODEL_OBJ) $(GEN_TEXT_EXTRA) $(LDFLAGS)
 
 # CPU-only gen_text (recompiles wubu_model + wubu_moe without GPU_SUPPORT)
 gen_text_cpu: CFLAGS_FILTERED = $(filter-out -I/usr/local/cuda-13.1/include,$(CFLAGS))

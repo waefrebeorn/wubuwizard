@@ -98,6 +98,22 @@ int main(int argc, char **argv)
         if (k & K_LOOP) n_kinds[5]++;
     }
 
+    /* --dims <substr>: every tensor whose name contains <substr>, with its true shape. Loader work needs this before
+     * any binding is written: a FUSED tensor (qwen4's ssm_beta_alpha, attn_qkv_gate) answers two roles from one shape,
+     * and resolving it twice without knowing that reads half a weight as the whole of one. */
+    if (argc > 2 && !strcmp(argv[2], "--dims")) {
+        const char *want = argc > 3 ? argv[3] : "";
+        for (int i = 0; i < ctx->n_tensors; ++i) {
+            const gguf_tensor_info *t = &ctx->tensors[i];
+            if (want[0] && !strstr(t->name, want)) continue;
+            printf("%-44s ty=%-3d dims=[", t->name, (int) t->ggml_type);
+            for (int k = 0; k < t->n_dims; ++k) printf("%s%lld", k ? "," : "", (long long) t->dims[k]);
+            printf("]\n");
+        }
+        gguf_close(ctx);
+        return 0;
+    }
+
     if (json) {
         printf("{\"file\":\"%s\",\"arch\":\"%s\",\"tensors\":%lld,\"n_layer\":%lld,\"d_model\":%lld,"
                "\"n_head\":%lld,\"n_head_kv\":%lld,\"n_ff\":%lld,\"n_expert\":%lld,\"n_expert_used\":%lld,"

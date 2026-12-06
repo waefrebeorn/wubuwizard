@@ -252,8 +252,15 @@ static int persist_main(wubu_model_t *mdl, wubu_tokenizer_t *tok) {
 
 //=== Normal mode ===
 int main(int argc, char **argv) {
+    /* No default. The old one was "/models/Qwen3.6-35B-A3B-UD-IQ2_M.gguf" -- a path that does not exist on this box
+     * (the zoo lives under /home/wubu/models/) and names a model that was replaced by Escha. A hardcoded default is a
+     * lie about the machine it runs on; say what is missing instead of failing to open a path nobody wrote. */
     const char *model_path = getenv("MODEL");
-    if (!model_path) model_path = "/models/Qwen3.6-35B-A3B-UD-IQ2_M.gguf";
+    if (!model_path || !model_path[0]) {
+        fprintf(stderr, "gen_text: set MODEL=<path to .gguf>. There is no default; run `make gguf_census <file>`\n"
+                        "          to see what a model is before running it.\n");
+        return 2;
+    }
     const char *prompt = "The meaning of life is";
     int max_tokens = 32;
     int top_k = 40;

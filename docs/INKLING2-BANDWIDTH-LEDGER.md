@@ -21129,3 +21129,61 @@ forward vs the same tokens sequentially:
 So a verified W-token batch really does amortise the work 2-3x, which is the mechanism behind the 5.46x peer result.
 Note the MoE sub-timer barely moves (1.06-1.16x): the amortisation is in the rest of the forward, not in the expert read,
 which is worth knowing before anyone optimises the wrong half of a speculative step.
+### Supporting more than Inkling, concretely: the generic engine now builds, runs, and names the Qwen4 gap
+
+Three defects stood between "we support more than inkling" and a measurement of it, and all three were in the way of
+looking rather than in the model.
+
+**1. `make gen_text` had not linked for as long as its own calls have existed.** The generic engine's entry point -- the
+one that runs ANY architecture -- was missing three objects from its link line: `src/wubu_topk.o` (the sampler),
+`src/wubu_gguf_tokenizer.o` (the extractor the tokenizer calls) and `src/wubu_spawn.o` (the tokenizer shells out through
+it). Nineteen undefined references at link. Fixed in the target, and the fix is a variable (`GEN_TEXT_EXTRA`) so the
+CPU-only variant can share it instead of drifting.
+
+**2. Its model path default was a lie.** `"/models/Qwen3.6-35B-A3B-UD-IQ2_M.gguf"` -- a path that does not exist on this
+box (the zoo is under `/home/wubu/models/`) naming a model the zoo has replaced. It now has no default and says so:
+*"set MODEL=<path to .gguf>. There is no default; run `make gguf_census <file>` to see what a model is before running
+it."* A hardcoded default is a claim about the machine, and this one was wrong twice.
+
+**3. With those fixed, the engine reads Qwen4 and says exactly where it stops:**
+
+    GGUF v3, 911 tensors, 70 KV pairs
+    [wubu] model: qwen4exp family=hybrid-ssm layout=blk.N supported=generic
+    Missing blk.0.attn_qkv.weight
+    Allocating 41 layers...
+      Model dims: d_model=2048, head_dim=256
+      Architecture: qwen4exp (qwen4exp, hybrid-ssm)
+      Naming: Qwen (blk.N.*)
+    EXIT=1
+
+So the architecture registry is right, the family is right, the geometry is right (41 layers, 2048, 256), and it dies on
+one missing name. **The seam is the role resolver, and it is already the right shape**: `wubu_gguf_names.c` resolves every
+weight by ROLE with a candidate list per role across naming conventions -- its own header calls this *"better than
+llama.cpp's per-architecture tensor maps"*. Qwen4 support is candidates in those lists plus the roles that do not exist
+yet, not `if (arch == qwen4)` anywhere.
+
+**The gap, enumerated with measured shapes** (`./gguf_census <file> --dims blk.0.`, a new probe added to the census):
+
+    blk.0.attn_qkv_gate.weight      ty=12  [2048,12288]   fused QKV + gate (roles ATTN_QKV/ATTN_GATE exist)
+    blk.0.ssm_beta_alpha.weight     ty=8   [2048,64]      FUSED beta + alpha, 32 value heads each
+    blk.0.ssm_conv1d.weight         ty=0   [4,8192]       depthwise causal conv, kernel 4
+    blk.0.ssm_out.weight            ty=14  [4096,2048]
+    blk.0.ssm_norm.weight           ty=0   [128]
+    blk.0.ssm_a                     ty=0   [32]            one per value head
+    blk.0.ssm_dt.bias               ty=0   [32]
+    blk.0.hc_attn_norm.weight       ty=0   [8192]          hyper-connections, 8 tensors a layer:
+    blk.0.hc_ffn_norm.weight        ty=0   [8192]            *_norm [8192], *_up [256,8192],
+    blk.0.hc_attn_up.weight         ty=12  [256,8192]        *_down_inject [8192,260]
+    blk.0.hc_attn_down_inject.weight ty=8  [8192,260]
+    blk.0.ffn_gate_shexp.weight     ty=8   [2048,512]     shared expert -- ALREADY RESOLVES
+    blk.0.ffn_gate_inp.weight       ty=0   [2048,256]     router, 256 experts, top-8
+
+The `ssm_beta_alpha` shape is the trap worth recording: the registry has separate `SSM_BETA` and `SSM_ALPHA` roles keyed on
+`ssm_beta.weight` / `ssm_alpha.weight`, so a naive alias that points both at `ssm_beta_alpha.weight` would read ONE tensor
+as two roles, each half the width it declares -- a silent corruption of the shape the foreign code never saw, which is the
+class of bug the revolver doctrine's "no casts on negotiated buffers" rule exists for. It needs a fused role, or a split
+that is explicit at the binding. Hyper-connections have no role at all yet (`wubu_hc.c` implements them; the registry has
+never heard of them), so eight tensors a layer are currently invisible.
+
+None of this is new machine learning. It is naming, one fused shape, and one missing role set -- and now every one of them
+is written down with the numbers the file actually carries.
