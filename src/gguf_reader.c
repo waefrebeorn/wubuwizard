@@ -2056,6 +2056,7 @@ int64_t gguf_raw_size(int ggml_type, int64_t n_elems) {
         case GGML_TYPE_IQ4_NL: return ((n_elems + 31) / 32) * IQ4_NL_BLOCK_SIZE;  // d[2] + qs[16], block=32 (same as Q4_0)
         case GGML_TYPE_IQ4_XS: return n_blocks * IQ4_XS_BLOCK_SIZE;  // d[2] + scales_h[2] + scales_l[4] + qs[128]
         case GGML_TYPE_Q4_K:  return n_blocks * Q4_K_BLOCK_SIZE;  // d[2] + dmin[2] + scales[12] + qs[128]
+        case GGML_TYPE_Q8_K:  return n_blocks * (int64_t) sizeof(block_q8_K);  // activation block (d + bsums[16] + qs[256]); missing here made gguf_block_bytes(Q8_K) return 0
         case GGML_TYPE_Q2_K:  return n_blocks * Q2_K_BLOCK_SIZE;   // scales[16] + qs[64] + d[2] + dmin[2]
         case GGML_TYPE_Q3_K:  return n_blocks * Q3_K_BLOCK_SIZE;  // hmask[32] + qs[64] + scales[12] + d[2]
         case 39:              return wubu_fp4_raw_size(39, (long)n_elems);  // MXFP4 17/32

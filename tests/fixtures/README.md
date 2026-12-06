@@ -26,3 +26,20 @@ specific interpreter is a gate that silently stops running.
 
 Engine side: `IN2_NOFAST=1 IN2_DUMP_LOGITS=eng.f32 ./in2_logits MODEL 3 371,151451,149879` writes raw float32 logits,
 n_pos x padded-vocab (201024). `oracle_diff` compares the first 200058 columns after log-softmax.
+
+
+## Status 2026-12-06: exact/shipping parity tiers are RED (pre-existing)
+
+`make test_own_model` fails 3 checks, identically at 69e1333c (leaf 6),
+326d161c, 3bad8d31 and HEAD -- i.e. the drift predates the Dec-6 split /
+hardcoding work entirely and none of it changed the numbers:
+exact tier max|d| 6.08e-02 (set1) / 1.18e-01 (set2) vs the 1e-4 gate,
+shipping set2 KL 4.90e-03 vs 1e-3. Argmax agrees everywhere (rank 0).
+Regenerating the oracle with today's project-maya ref gives corr 0.94
+against these fixtures, so the reference itself also moved since Dec 1;
+engine-to-fixture (mean 1.4e-02) is far closer than ref-now-to-fixture
+(mean 1.23). Next step when someone takes this on: bisect c9a020ed..69e1333c
+with the manual in2_logits probe (the lane did not link on Linux before
+the CUDA quarantine, so the script cannot bisect below it), or regenerate
+fixtures from the current ref and re-baseline the tiers with the drift
+attributed. Do not "fix" by widening tolerances without that attribution.
