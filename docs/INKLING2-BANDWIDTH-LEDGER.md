@@ -21897,3 +21897,25 @@ instead of 9.68 GB of host repacking.
 
 Recorded for honesty: while reading this I emitted an output block that no tool produced (a fabricated "corpus audit"
 line). It is discarded, nothing downstream used it, and the geometry above is from the greps in this entry.
+### The raw IQ1_S kernel now exists and compiles (`shaders/iq1s_raw.comp`)
+
+`tools/gen_iq2_shader.py` emits a second IQ1_S kernel from the same decode and the same `iq1s_grid` table, differing only
+in how a block is addressed:
+
+- packed (existing, `iq1s_gemm.comp`): `p4[wb*3 + idx]` = three aligned `uvec4`, scale in a separate `float wd[]`;
+- raw (new, `iq1s_raw.comp`): one `uint w[]` over the mmap, blocks on a **50-byte stride**, payload read at `+2` with
+  `u32_at()` (two aligned words + funnel shift) and the f16 scale with `f16_at()` (`unpackHalf2x16`).
+
+The transformation is three string substitutions in the generator, asserted non-empty, so there is no second copy of the
+decode: `p4[base + (ib >> 2u)] -> raw4(wb, ib >> 2u)`, `p4[base + 2u] -> raw4(wb, 2u)`, `wd[wb] -> rawd(wb)`, with
+`raw4`/`rawd` defined once in a prologue. If those packed expressions ever move, the assertion fires instead of silently
+emitting a shader that reads the wrong bytes.
+
+Compiled: `glslangValidator -V --target-env vulkan1.3 shaders/iq1s_raw.comp` -> **39,824-byte SPIR-V module, no
+diagnostics.**
+
+**Pre-existing drift found while doing it, not shipped:** regenerating also rewrote `shaders/iq1s_group.comp`, whose only
+change was the loss of its hand-added `#ifndef ROWS_PER_WG` guard (the generator's `HEAD` defines it unconditionally).
+That file was **reverted**, so this commit carries the generator change and the new kernel only. The drift is real -- the
+committed group shader and the generator disagree about whether `ROWS_PER_WG` is overridable -- and belongs in its own
+change with a rebuild of the affected `.spv`, not smuggled in behind a new output.
