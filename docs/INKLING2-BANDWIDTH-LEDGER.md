@@ -20747,3 +20747,41 @@ to a different lane ("11 % faster and wrong ... stop rounding, multiply the floa
 formats that carry most of the gate_up.
 
 Default unchanged: int8 lane, logit 24.5231, f32 available behind `IN2_GRP_A32`, gate failing and honestly recorded as failing.
+### The f32 lane agrees with the CPU to 2e-7 -- five orders of magnitude better than int8, on the precise instrument
+
+Token ids were the wrong instrument: across int8, ty19-f32 and ty16+ty19-f32 the gate's twelve wrong tokens never moved, which
+says the wrong token has a robust lead and greedy decoding cannot resolve a 0.1 logit change. `IN2_GRP_PARITY` (the lane's
+grouped row against the CPU's f32 row, same input) resolves it immediately:
+
+    int8 lane              rel = 1.240e-02  9.680e-03  1.406e-02  1.343e-02  9.782e-03  9.121e-03
+    f32 lane (ty16+ty19)   rel = 1.990e-07  1.866e-07  1.401e-07  1.538e-07  1.224e-07  1.600e-07
+
+**Five orders of magnitude**: 1.2e-2 -> 2.0e-7. That is the target this file set two entries ago -- the 1.77e-7 it achieved when
+both sides shared a quantiser -- reached now WITHOUT sharing one, by handing the kernel f32 activations instead of int8. The f32
+kernels are correct; the transformation is right for both formats, including the sub-group element mapping (sub-group l owns
+elements l*8..l*8+7, which is 2 packed words in the int8 layout and 8 floats in this one -- the same 32 elements per group
+addressed in both units).
+
+Progress by call share, which is now the only number that matters:
+
+    ty16 IQ2_XXS   85 calls   f32   (done this entry)
+    ty17 IQ2_XS    80 calls   int8  (next)
+    ty19 IQ1_S     40 calls   f32   (done)
+    ty22           35 calls   int8  (no lane slot -- path unidentified)
+
+**52 % of the gate_up lane's calls now run at 2e-7.** The gate still fails on token ids, and that is expected rather than
+contradictory: the remaining 48 % still quantises, and the ids are too coarse to show partial progress at all.
+
+Two methodological notes worth keeping:
+
+- **the ids were never going to show this.** A parity figure of 1.2e-2 and 2e-7 can produce identical greedy token streams when
+  the top-1 margin is wide, so "the gate still fails" does NOT mean "the fix did nothing" -- the parity probe is the instrument,
+  and it moved by five orders of magnitude while the ids did not move at all. Any future claim about this lane must quote
+  `GRPPARITY`, not tokens.
+- **the f32 path is opt-in and the default is untouched**: base logit 24.5231, A32 24.4158, and the int8 lane remains what runs
+  unless `IN2_GRP_A32=1`. The default stays on the configuration whose error is bounded and known until the last 48 % is
+  converted.
+
+Next, in order: `iq2xs_group_f32.comp` for ty17 (80 calls, the same transformation on the IQ2_XS layout), then identify ty22's
+path (35 calls -- it has no slot in `iq_slots`, so it is not one of these kernels), then the gate. When all four types are f32,
+`GRPPARITY` should be ~2e-7 across every call and the gate becomes a fair test of the whole engine.

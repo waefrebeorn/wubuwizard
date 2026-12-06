@@ -1017,11 +1017,18 @@ static void quant_act(const float *x, int nblk) { quant_act_at(x, nblk, 0, 0); }
  * rounding, multiply the float"). The cost is 4 bytes per activation element instead of 1, which L.act already covers:
  * it is allocated VK_LANE_MAX_IN * 2 * VK_MULTI_MAX * sizeof(float). The block-scale buffer the int8 kernel uses is
  * simply left unwritten -- the f32 shader does not declare it. */
-static int iq_a32_ty(int ty) { return ty == GGML_TYPE_IQ1_S && getenv("IN2_GRP_A32") != NULL; }
-static int iq_a32_slot(int slot) { return slot == 3 && getenv("IN2_GRP_A32") != NULL; }  /* slot 3 = iq1s */
+static int iq_a32_ty(int ty)
+{
+    return getenv("IN2_GRP_A32") != NULL && (ty == GGML_TYPE_IQ1_S || ty == GGML_TYPE_IQ2_XXS);
+}
+static int iq_a32_slot(int slot)
+{
+    return getenv("IN2_GRP_A32") != NULL && (slot == 3 || slot == 0);   /* 3 = iq1s, 0 = iq2 (IQ2_XXS) */
+}
 static const char *iq_spv_a32(int slot)
 {
-    return iq_a32_slot(slot) ? "shaders/iq1s_group_f32.spv" : IQ_SPV(slot);
+    if (!iq_a32_slot(slot)) return IQ_SPV(slot);
+    return slot == 3 ? "shaders/iq1s_group_f32.spv" : "shaders/iq2_group_f32.spv";
 }
 static void act_f32_at(const float *x, int n, int foff)
 {
