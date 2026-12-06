@@ -255,4 +255,11 @@ extern double _tkh;
 int in2_kv_enabled(void);
 void in2_ap_report(void);
 extern void *in2_gpu_batch_res_fn;
+
+/* --- in2_layer.c state (leaf 11): definitions in the leaf, read by in2_dump_counters --- */
+extern double in2_mix_t[3];
+extern long in2_mix_n, in2_mix_blk;
+extern double in2_gate_sec;
+extern long in2_gate_n;
+extern long long in2_rows_macs;
 #endif
