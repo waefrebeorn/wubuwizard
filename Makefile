@@ -22,7 +22,7 @@ CUDA_INC = -I$(CUDA_HOME)/targets/x86_64-linux/include
 # A file target whose recipe is "build then run" stops running the moment the file exists -- `make test_sd_ops` then
 # prints "is up to date" and exits 0 without executing anything, which is the exact failure this session keeps finding.
 # Everything named test_* must be phony: the run is the gate, not the artefact.
-.PHONY: test test_wubu_wall test_sd_ops test_own_model test_f16_oracle test_quant_literals \
+.PHONY: test test_wubu_wall test_sd_ops test_own_model test_f16_oracle test_quant_literals test_file_sizes \
         test_vec_dot_types test_quantized_matmul test_oracle_diff oracle_diff_bin
 
 # GPU targets are optional: hosts without nvcc get a full CPU build.
@@ -912,6 +912,11 @@ test_own_model:
 
 # Hardcoding budget: fails if a quant module gains a new block-geometry literal.
 # "Wubu does not hardcode" is auditable only as a number that can go down and cannot go up.
+# A monolith may shrink, never grow. Ceilings live in docs/file-size-budget.json and --write only lowers them, so a split is
+# banked for good. A file that needs more lines must become two files instead.
+test_file_sizes:
+	@python3 scripts/file_size_budget.py || { echo "FAIL: a source file grew past its budget"; exit 1; }
+
 test_quant_literals:
 	@python3 scripts/quant_literals.py --check
 
@@ -928,7 +933,7 @@ test_sd_ops_bin: tools/test_sd_ops_q40.c $(CORE_OBJ)
 test_sd_ops: test_sd_ops_bin
 	@./test_sd_ops_bin
 
-test: test_wubu_wall test_sd_ops test_own_model test_f16_oracle test_quant_literals test_iq2s_q8
+test: test_wubu_wall test_sd_ops test_own_model test_f16_oracle test_quant_literals test_file_sizes test_iq2s_q8
 	@echo "brain test aggregate: wubu_wall + sd_ops + own_model + f16_oracle + quant_literals"
 
 test_nested_ssm_run: test_nested_ssm
@@ -1113,6 +1118,12 @@ test_eg43_draftkv: tools/test_eg43_draftkv.c src/wubu_draft_kv.c
 bench-iq2xs:
 	$(CC) $(CFLAGS) -I include -o /tmp/iq2xs_wall tools/iq2xs_wall.c src/gguf_reader.c src/wubu_wall.c src/wubu_dequant_fp4.c src/wubu_fp8.c -lm
 	@/tmp/iq2xs_wall
+
+# Role anatomy of a GGUF: every tensor grouped by the part after "blk.N." so a file for an architecture this tree has never
+# seen prints ~40 lines instead of 2,000, and a role nobody implemented is visible before a runner fails on it. Grouping,
+# not listing, is the point: a 41-layer file is one line per role.
+gguf_roles: tools/gguf_roles.c src/gguf_reader.c src/wubu_wall.c src/quantized_dot_generic.c src/wubu_iq_c11.c src/wubu_dequant_fp4.c
+	$(CC) $(CFLAGS) -I include -I src -I llama -o $@ tools/gguf_roles.c src/gguf_reader.c src/wubu_wall.c src/quantized_dot_generic.c src/wubu_iq_c11.c src/wubu_dequant_fp4.c -lm
 
 bench_f16_converters: tools/bench_f16_converters.c include/wubu_f16_bits.h
 	$(CC) $(CFLAGS) -o $@ tools/bench_f16_converters.c -lm
