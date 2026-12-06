@@ -20825,3 +20825,36 @@ f32 weights and cannot dual-issue an int8 dot; the GPU can do neither of those t
 buys ~4x activation traffic savings on a tensor that is 0.4 % of the weight traffic -- and costs the oracle. Upstream Vulkan
 never quantises the activation for these formats (`mul_mat_vec_iq1_s.comp` and its IQ2 siblings read `data_b` as f32 vec4); only
 the newer `mul_mat_vecq` path quantises, and to q8_1 with 16-value blocks, finer than the q8_0/32 copied here.
+### Correctness costs 1.1 % -- the f32 activation lane is free, and the 9.65 headline does not reproduce
+
+Three interleaved pairs, clocks locked with `nvidia-smi -lgc 2100,2100` (measured 2392 MHz, 28 C, 6.63 W), 8-token prompt,
+48 generated:
+
+    pair1   f32 184.2 ms/tok   |  q8 174.7 ms/tok
+    pair2   f32 169.4 ms/tok   |  q8 169.2 ms/tok
+    pair3   f32 171.1 ms/tok   |  q8 169.2 ms/tok
+
+    median  f32 171.1 ms/tok = 5.84 tok/s    (default, oracle-exact 15/15)
+    median  q8  169.2 ms/tok = 5.91 tok/s    (int8, fails at the fourth token)
+    ratio   1.011
+
+**Correctness costs 1.1 %.** The 4x activation traffic that justified keeping the int8 lane as an option does not matter at this
+shape, and the arithmetic says why: the activation is about 4 KB per token against 1.26 GB of weight traffic. Four times four
+kilobytes is noise. That is a calculation available before any of this work, and the fact that it was not done -- that a kernel
+was made 11 % faster and wrong on the theory that activation bandwidth mattered -- is the real lesson here. It is worth keeping
+the int8 lane for the GPU class where activation traffic genuinely dominates, but not for this one.
+
+**Second finding: 5.84 tok/s, not 9.65.** Under this protocol the engine is 5.84 tok/s. The 9.65 headline does not reproduce
+here, so it is not a number with a caveat attached -- it is unverified, and it must be re-characterised (prompt length,
+generation length, clock state, whether it was the batch path) before it appears in any comparison again. It is worth noting the
+one thing that IS confirmed: the engine's fixed cost structure from the profile (`T = 3.201 s + 76.46 ms/token`, 76 ms/token)
+does not match 171 ms/token either, which means at least one of the two was measured on a different path or a different
+definition of a token. Both figures now need the same protocol before either is quoted.
+
+Against llama.cpp's `tg128 20.44 +- 0.30`, the honest gap is **3.5x**, not 2.1x. The dominant cost is unchanged and measured: the
+down projection at 0.37 GMAC/s, 91.9 % of expert time (`PARTS dn=1.336 s` of 1.453 s). At 5.84 tok/s the engine spends roughly
+156 ms per token in the down, which is 0.37 GMAC/s against a 12 GFLOP-class operation -- three orders of magnitude off what the
+arithmetic needs, and consistent with a scalar unpack rather than anything memory-bound.
+
+So the speed target has not moved, it has clarified: the engine is correct now, it costs 1.1 % to be correct, and the remaining
+3.5x is in one kernel that is running three orders of magnitude below its arithmetic limit.
