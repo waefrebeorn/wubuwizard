@@ -21701,3 +21701,40 @@ configured entry count decide it.
 
 Lesson, again the same one: **`head` on a diagnostic stream is not a measurement.** Two entries in a row were wrong because
 a truncated view of a repeated line pattern was read as a property of the system.
+### The chain stages the whole model every token: 9.68 GB moved to use 424 MB of it
+
+Instrumented `stage_pack` on a single-token run with the chain on:
+
+    stage_pack calls: 88        total weight bytes staged: 9.68 GB
+    ty=19 rows=294912 nblk=9  wb=127401984 sb=10616832   <- gate_up, all 128 experts
+    ty=42 rows=294912 nblk=18 wb= 84934656 sb=21233664   <- down,    all 128 experts
+
+212 MB per layer (127 + 85) x 24 layers = ~5.1 GB per pass, twice over = **9.68 GB per token** -- the whole 8.49 GB
+model, repacked into host memory and uploaded, in order to use **424 MB** of it (top-8 of 128 experts). That is 23x the
+bytes the problem needs.
+
+**Where the time goes, now measured rather than assumed:** the Vulkan DMA for those uploads is only **0.467 s**, and
+dispatch is **0.008 s**. The remaining ~3.5 s is `stage_pack` itself -- host-side repacking of 9.68 GB into the shader's
+word layout at ~2.8 GB/s. So the chain is not slow because of PCIe or the GPU; it is slow because it **re-packs the entire
+model on every token**, and 40x slower than the CPU path follows directly (3.6-4.0 s/token against 0.093).
+
+**A correction to my own last correction.** The "~500x" and "50 s/token" figures came from runs with
+`IN2_MOE_CHAIN_DBG=1`. Clean wall times, same binary:
+
+    chain ON, dbg OFF:  n=1 4.03 s   n=2 12.70 s   n=4 14.96 s
+    chain ON, dbg ON :  n=2 204 s (killed at the cap)      <- 16x the same run
+
+One token with the debug on emits 1,391 lines / 79 KB and costs nothing (4.3 s), so the flag is not merely verbose -- at
+n=2 it hits something pathological and 204 s is 16x the identical run without it. That is a defect in the debug path and it
+has been poisoning every timing I took with it enabled.
+
+**The fix is now unambiguous: per-expert staging.** Stage the 8 routed slabs (2.2 MB each: 1.36 MB gate_up + 0.66 MB
+down), not the tensor. Per layer that is 17.6 MB instead of 212 MB, per token 424 MB instead of 9.68 GB -- and with the
+lane's existing cache (512 entries, 5500 MB budget) the 6,144 expert slabs of the whole model are ~80 % resident, so repeats
+become free instead of a repack. The machinery for this already exists in the lane: `wubu_vk_iq_group_union` and
+`iq_group_np` take **per-expert ids** (`file_offset + gguf_raw_size(ty, expert_off)`), which is exactly the granularity the
+chain is missing -- it calls `cache_upload_iq(..., gu_rows_total=294912, ...)` and gets one 127 MB entry instead of 128
+small ones.
+
+Until that lands, the honest status of the Vulkan chain is: **correct 476/481, and 40x too slow purely because of staging
+granularity**, not because of the GPU, the shader or the driver.
