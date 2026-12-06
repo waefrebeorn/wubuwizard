@@ -21231,3 +21231,43 @@ Dec 4 -- unrun.
 Consequence for the loader, recorded so it is not discovered the hard way: 41 is not the trunk layer count. Anything that
 loops `for (l = 0; l < block_count; ++l)` over this file must exclude the MTP block from the trunk, or it will run a
 41st layer that expects draft-time inputs.
+### Qwen4-35B-A3B initialises in our engine: 40 layers, 30 SSM + 10 GQA
+
+    [wubu] model: qwen4exp family=hybrid-ssm layout=blk.N supported=generic
+    GGUF data blob mmap'd: 11315 MB
+    Large vocab (248320 tokens): using mmap'd GGUF blob for embedding
+    token_embd: quantized type=20, 508559360 elements
+    Model initialized: 40 layers (30 SSM, 10 GQA), 248320 vocab
+
+That is the model both linked threads are about, loading in our C11 engine from its own file. Three fixes took it from
+"Missing blk.0.attn_qkv.weight" to that line, and each one was a generality bug rather than a Qwen4 special case.
+
+**1. The fused beta/alpha split, done once at the binding.** New role `WUBU_T_SSM_BETA_ALPHA` with
+`ssm_beta_alpha.weight` as its candidate. When the separate BETA tensor is absent, the loader reads the fused
+[2048,64] once and copies 32 rows to beta and the next 32 to alpha. The two roles never point at the fused tensor at
+full width -- that would hand each role twice the shape it declares, which is the silent corruption the revolver
+doctrine's no-casts-on-negotiated-buffers rule exists to prevent.
+
+**2. `nextn_predict_layers` is not a trunk layer.** The arch probe read `block_count` (41) and stopped, so the loader
+walked into `blk.40` -- the MTP draft block, which carries separate `attn_q`/`attn_k`/`attn_v` instead of a fused QKV --
+and died on "Missing role ATTN_QKV at layer 40". The probe now reads `nextn_predict_layers` and subtracts it, storing the
+count in `n_mtp` so the draft head stays addressable rather than being denied. Result: **40 layers, 30 SSM, 10 GQA**,
+which is exactly the 3:1 recurrent/full-attention pattern the architecture declares.
+
+**3. A stale object, not a field-order bug -- and I nearly "fixed" a non-bug.** Adding `n_mtp` to the arch struct
+produced `d_model=1, head_dim=2`. My first read was that the registry's positional initialisers had shifted; they had
+not. `wubu_model.o` was rebuilt and `wubu_model_arch.o` was not, so two translation units disagreed about the struct's
+layout. `rm -f src/wubu_model_arch.o src/wubu_model.o` fixed it. This is the same class as the `inkling_gen`/`wubu_vk_lane.c`
+trap already in this ledger: **this Makefile does not track header dependencies, so a header edit means deleting every
+object that includes it.** The wrong fix would have been to reorder a struct to match a stale binary.
+
+**4. The tokenizer no longer needs an external file.** `gen_text` called `wubu_tokenizer_init`, which wants
+`data/vocab_<N>.bin` and fails with "run python/extract_tokenizer.py first". `wubu_tokenizer_init_from_gguf` already
+existed -- the file's own comment says *"self-contained, no data/*.bin extraction step needed"* -- and nothing called it
+from that path. The cache-miss branch now falls through to it. A GGUF carries its own tokenizer; the python step was a
+build-order dependency nobody documented, and it was the only thing standing between a new model file and a run.
+
+**New blocker, and it is a real defect rather than a missing piece:** with the fallback live, the process **segfaults
+(exit 139)** inside `wubu_gguf_tokenizer_extract` on this file -- the last line before the crash is the fallback notice,
+and nothing from the extractor prints. 248,320 tokens is the largest vocab the tree has ever fed it. Next: that crash,
+then `output_norm.weight not found` (Qwen4 names its final norm differently, so that role needs a candidate).

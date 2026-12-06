@@ -110,6 +110,10 @@ static int find_token_by_string(const wubu_tokenizer_t *tok, const uint8_t *byte
 static void build_byte_token_ids(wubu_tokenizer_t *tok);
 static void build_vocab_hash(wubu_tokenizer_t *tok);
 
+/* Defined below: the cache-free path that reads the tokenizer out of the GGUF. Declared here because the fallback in
+ * wubu_tokenizer_init reaches it before its definition. */
+bool wubu_tokenizer_init_from_gguf(wubu_tokenizer_t *tok, const char *gguf_path);
+
 bool wubu_tokenizer_init(wubu_tokenizer_t *tok, const char *gguf_path) {
     // Load pre-extracted tokenizer data. The cache files are vocab-keyed
     // (data/vocab_<N>.bin — each model family has its own vocab: Qwen3.5 =
@@ -144,7 +148,14 @@ bool wubu_tokenizer_init(wubu_tokenizer_t *tok, const char *gguf_path) {
         snprintf(vpath, sizeof(vpath), "data/vocab.bin");
         f = fopen(vpath, "rb");
     }
-    if (!f) { fprintf(stderr, "Can't open %s (run python/extract_tokenizer.py first)\n", vpath); return false; }
+    if (!f) {
+        /* No pre-extracted cache. A GGUF carries its own tokenizer, and wubu_tokenizer_init_from_gguf reads it straight
+         * out of the file -- the data/*.bin step was a build-order dependency, never a requirement of the format. Every
+         * model in the zoo ships its tokenizer in the file, so falling back here is what makes a new GGUF runnable
+         * without a python step nobody documents. */
+        fprintf(stderr, "  (no %s; reading the tokenizer from the GGUF itself)\n", vpath);
+        return wubu_tokenizer_init_from_gguf(tok, gguf_path);
+    }
     
     uint32_t vs;
     if (fread(&vs, 4, 1, f) != 1 || vs == 0) { fclose(f); return false; }

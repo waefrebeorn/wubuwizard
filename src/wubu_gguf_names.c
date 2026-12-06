@@ -8,6 +8,7 @@
  * C11, no third-party, single pass over the tensor table at detect.
  */
 
+#include <stdlib.h>
 #include "wubu_gguf_names.h"
 
 #include <stdio.h>
@@ -147,6 +148,10 @@ static const wubu_gguf_tmpl_t g_role_templates[WUBU_T_COUNT][12] = {
       { HFBARE, "ssm_alpha.weight" },
       { HFBARE, "linear_attn.alpha.weight" },
       { HFFULL, "linear_attn.alpha.weight" },
+      { "", "" } },
+    /* WUBU_T_SSM_BETA_ALPHA (fused: beta rows then alpha rows, llama.cpp #31028) */
+    { { QWEN,   "ssm_beta_alpha.weight" },
+      { HFBARE, "linear_attn.beta_alpha.weight" },
       { "", "" } },
     /* WUBU_T_SSM_DT */
     { { QWEN,   "ssm_dt.bias" },

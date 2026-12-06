@@ -47,6 +47,10 @@ typedef enum {
     WUBU_T_SSM_GATE,           /* SSM gate (attn_gate.weight) */
     WUBU_T_SSM_BETA,           /* SSM beta */
     WUBU_T_SSM_ALPHA,          /* SSM alpha */
+    WUBU_T_SSM_BETA_ALPHA,     /* FUSED beta+alpha, rows concatenated (qwen4exp ssm_beta_alpha.weight):
+                                  beta's rows first, then alpha's. Answers BOTH roles, so a consumer MUST
+                                  split it at the binding -- pointing BETA and ALPHA at it separately reads
+                                  one tensor twice at the wrong width. */
     WUBU_T_SSM_DT,             /* SSM dt bias (ssm_dt.bias) */
     WUBU_T_SSM_A,              /* SSM a matrix (ssm_a / ssm_a.weight) */
     WUBU_T_SSM_CONV1D,         /* SSM conv1d */

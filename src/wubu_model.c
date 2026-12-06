@@ -185,19 +185,33 @@ bool wubu_model_init(wubu_model_t *model, const char *gguf_path) {
             if (!t && getenv("WUBU_TRACE_MISSING"))
                 fprintf(stderr, "note: no ATTN_GATE at layer %d (optional)\n", l);
             
-            // Small: ssm_beta.weight [2048, 32] F32
-            snprintf(name, sizeof(name), "blk.%d.ssm_beta.weight", l);
-            t = gguf_find_tensor(ctx, name);
-            if (!t) { fprintf(stderr, "Missing %s\n", name); goto fail; }
-            layer->ssm.ssm_beta_weight = (float *)malloc(D_MODEL * DT_RANK * sizeof(float));
-            ok = ok && (gguf_read_tensor_f32(ctx, t, layer->ssm.ssm_beta_weight, D_MODEL * DT_RANK) > 0);
-            
-            // Small: ssm_alpha.weight [2048, 32] F32
-            snprintf(name, sizeof(name), "blk.%d.ssm_alpha.weight", l);
-            t = gguf_find_tensor(ctx, name);
-            if (!t) { fprintf(stderr, "Missing %s\n", name); goto fail; }
-            layer->ssm.ssm_alpha_weight = (float *)malloc(D_MODEL * DT_RANK * sizeof(float));
-            ok = ok && (gguf_read_tensor_f32(ctx, t, layer->ssm.ssm_alpha_weight, D_MODEL * DT_RANK) > 0);
+            /* beta and alpha, either as two tensors or as the FUSED one. qwen4exp ships ssm_beta_alpha.weight
+             * [2048, 64] = 32 beta rows then 32 alpha rows (llama.cpp #31028 concatenates the parts' rows on
+             * convert), so the split happens HERE, once, at the binding: the two roles never point at the fused
+             * tensor at full width, which would hand each of them double the shape it declares. */
+            layer->ssm.ssm_beta_weight  = (float *)malloc((size_t) D_MODEL * DT_RANK * sizeof(float));
+            layer->ssm.ssm_alpha_weight = (float *)malloc((size_t) D_MODEL * DT_RANK * sizeof(float));
+            if (!layer->ssm.ssm_beta_weight || !layer->ssm.ssm_alpha_weight) goto fail;
+            t = wubu_gguf_find(ctx, l, WUBU_T_SSM_BETA);
+            if (t) {
+                ok = ok && (gguf_read_tensor_f32(ctx, t, layer->ssm.ssm_beta_weight, D_MODEL * DT_RANK) > 0);
+                t = wubu_gguf_find(ctx, l, WUBU_T_SSM_ALPHA);
+                if (!t) { fprintf(stderr, "Missing role SSM_ALPHA at layer %d\n", l); goto fail; }
+                ok = ok && (gguf_read_tensor_f32(ctx, t, layer->ssm.ssm_alpha_weight, D_MODEL * DT_RANK) > 0);
+            } else if ((t = wubu_gguf_find(ctx, l, WUBU_T_SSM_BETA_ALPHA)) != NULL) {
+                const int64_t nb = (int64_t) D_MODEL * DT_RANK;
+                float *both = (float *)malloc((size_t) nb * 2 * sizeof(float));
+                if (!both) goto fail;
+                const int rc2 = gguf_read_tensor_f32(ctx, t, both, nb * 2);
+                if (rc2 > 0) {
+                    memcpy(layer->ssm.ssm_beta_weight,  both,        (size_t) nb * sizeof(float));
+                    memcpy(layer->ssm.ssm_alpha_weight, both + nb,   (size_t) nb * sizeof(float));
+                } else ok = 0;
+                free(both);
+            } else {
+                fprintf(stderr, "Missing role SSM_BETA (or fused SSM_BETA_ALPHA) at layer %d\n", l);
+                goto fail;
+            }
             
             // Small: ssm_dt.bias [32] F32
             snprintf(name, sizeof(name), "blk.%d.ssm_dt.bias", l);

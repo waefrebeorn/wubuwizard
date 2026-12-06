@@ -197,6 +197,17 @@ int wubu_arch_probe(gguf_ctx *ctx, wubu_arch_spec_t *out)
 
     int have = 1;
     have &= kv_arch_i32(ctx, arch, "block_count", &out->n_layers);
+    /* NextN / MTP draft blocks are counted in block_count but are NOT trunk layers: qwen4exp reports 41 with one
+     * nextn_predict_layers, and blk.40 is the draft block (separate attn_q/k/v, twice-width attn_q). Walking the
+     * trunk to 41 crashed the loader on "Missing ATTN_QKV at layer 40" -- the block is real, it just is not a trunk
+     * layer. Keep the count so the draft head stays addressable instead of silently pretending it is not there. */
+    {
+        int mtp = 0;
+        if (kv_arch_i32(ctx, arch, "nextn_predict_layers", &mtp) && mtp > 0 && mtp < out->n_layers) {
+            out->n_mtp = mtp;
+            out->n_layers -= mtp;
+        }
+    }
     have &= kv_arch_i32(ctx, arch, "embedding_length", &out->d_model);
     have &= kv_arch_i32(ctx, arch, "feed_forward_length", &out->d_ff);
     have &= kv_arch_i32(ctx, arch, "attention.head_count", &out->n_heads);

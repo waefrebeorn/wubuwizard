@@ -65,7 +65,8 @@ typedef struct {
     wubu_family_t family;
     wubu_tensor_layout_t layout;
     wubu_runner_t runner;
-    int n_layers;
+    int n_layers;               /* TRUNK layers, not counting any NextN/MTP draft block */
+    int n_mtp;                  /* NextN/MTP draft blocks present in the file (qwen4exp: 1, blk.40) */
     int d_model;
     int d_ff;
     int n_heads;
