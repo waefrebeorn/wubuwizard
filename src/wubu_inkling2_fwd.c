@@ -1017,8 +1017,11 @@ static int in2_moe_gpu_group_u(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *i
         const unsigned char *vbase = wubu_inkling2_map_ptr(ctx, t);
         in2_tk_map += in2_now() - _m0;
         const int64_t vrows = (t->info->n_dims >= 3) ? (t->info->dims[1] * t->info->dims[2]) : t->info->dims[1];
-        if (getenv("IN2_DN_LANE") && ty == 40)
-            fprintf(stderr, "DNMAP vbase=%s vrows=%lld d=%d n_out=%d\n", vbase ? "ok" : "NULL", (long long) vrows, d, n_out);
+        if (getenv("IN2_DN_LANE") && ty == 40) {
+            static int dnmap_once;   /* once: this fired per expert per layer per token and cost more than the lane */
+            if (!dnmap_once) { dnmap_once = 1;
+                fprintf(stderr, "DNMAP vbase=%s vrows=%lld d=%d n_out=%d\n", vbase ? "ok" : "NULL", (long long) vrows, d, n_out); }
+        }
         /* Split the visit when asked: the card takes the leading half and the submission stays open, so the CPU threads
          * work on the trailing half in the same wall time instead of eight of them idling through the wait. */
         const int split = (getenv("IN2_VK_SPLIT") != NULL) && got >= 4;

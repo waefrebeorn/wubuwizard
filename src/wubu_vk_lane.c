@@ -1141,7 +1141,7 @@ int wubu_vk_iq_group(int64_t id, const void *rows, int ty, int n_rows_total, int
     }
     g_iq_total += vk_now() - e0;
     if (L.iq_uploads != u0) g_iq_upload_t += vk_now() - e0;
-    if (getenv("IN2_VK_STATS") && (++g_iq_calls % 8) == 0)
+    if (getenv("IN2_VK_STATS") && (++g_iq_calls % 8) == 0) {
         fprintf(stderr, "VKEXPS total=%.1f us/call dispatch=%.1f quant=%.1f rec=%.1f copy=%.1f calls=%ld\n",
                 g_iq_total / (double) g_iq_calls * 1e6,
                 L.iq_dispatches ? L.iq_dispatch_s / (double) L.iq_dispatches * 1e6 : 0.0,
@@ -1165,6 +1165,7 @@ int wubu_vk_iq_group(int64_t id, const void *rows, int ty, int n_rows_total, int
                 L.iq_uploads, g_iq_calls);
         fprintf(stderr, "VKEXPS   checks=%.1f us/call  <-- slot bounds + IQ_ELEMS(gguf_block_elems) + getenv\n",
                 g_iq_checks / (double) g_iq_calls * 1e6);
+    }
     return rc;
 }
 
