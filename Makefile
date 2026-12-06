@@ -588,7 +588,7 @@ gguf_census: tools/gguf_census.c src/gguf_reader.c src/wubu_wall.c src/wubu_dequ
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections $^ -Wl,--gc-sections -o $@ $(LDFLAGS)
 
 inkling_gen: | $(SPV_BIN)
-inkling_gen: tools/inkling_gen.c src/wubu_iq2_panel.c src/wubu_q8_dot.c src/wubu_vk_lane.c src/in2_cuda_sidecar.c src/in2_probe.c src/in2_attn.c src/in2_quant.c src/in2_tensor.c src/in2_state.c src/wubu_k_repack.c src/dequant_iq2_xxs.c src/gguf_reader.c \
+inkling_gen: tools/inkling_gen.c src/wubu_iq2_panel.c src/wubu_q8_dot.c src/wubu_vk_lane.c src/in2_probe.c src/in2_attn.c src/in2_quant.c src/in2_tensor.c src/in2_state.c src/wubu_k_repack.c src/dequant_iq2_xxs.c src/gguf_reader.c \
              src/quantized_dot_generic.c \
              src/quantized_matmul.c src/wubu_dims.c src/wubu_dims_gpu_stub.c \
              src/wubu_act_quant.c \
@@ -1796,6 +1796,11 @@ cpu_stinky_audit: tools/test_numerical_audit.c $(CPU_STINKY_DIR)/wubu_numerical_
 	/tmp/cpu_stinky_audit
 
 # Fails if an audit symbol reached the shipping engine: the folder is a reference, never a dependency.
+cuda_stinky_gate: inkling_gen
+	@n=$$(nm inkling_gen 2>/dev/null | grep -cE ' [Tt] wubu_cuda'); \
+	echo "cuda_stinky_gate: defined CUDA symbols in inkling_gen = $$n"; \
+	[ "$$n" -eq 0 ] || { echo "FAIL: CUDA code linked into the shipping binary (Vulkan is the lane)"; exit 1; }
+
 cpu_stinky_gate: inkling_gen
 	@n=$$(nm -a inkling_gen 2>/dev/null | grep -c 'wubu_audit_'); \
 	echo "cpu_stinky_gate: audit symbols in inkling_gen = $$n"; \

@@ -28,11 +28,20 @@ static long in2_resid_hits, in2_resid_miss;   /* Dl_info/dli_fname for the dladd
 #include "wubu_f16_bits.h"   /* the single owner of f16 conversion; no private copy in this file */
 #include "wubu_moe_group.h"   /* wubu_moe_group_pairs: used far above its header's other users */
 typedef void *HMODULE;
-/* The handle and the dlopen/dlsym calls live in in2_cuda_sidecar.c. These wrappers keep every call site in this file
- * unchanged while the state has exactly one owner. */
-static inline HMODULE LoadLibraryA(const char *p) { return (HMODULE) wubu_cuda_mod(p); }
-static inline void *GetProcAddress(HMODULE h, const char *n) { return wubu_cuda_proc((void *) h, n); }
-static inline HMODULE GetModuleHandleA(const char *n) { return (HMODULE) wubu_cuda_mod_handle(n); }
+/* CUDA-STINKY (2026-12-06): the sidecar moved to src/CUDA_STINKY_NOT_VULKAN/ and is no longer
+ * linked. These decline-only shims keep every call site's shape: LoadLibrary/GetProcAddress and the
+ * f16 dispatch always decline, exactly as they did whenever no IN2_CUDA_DLL library was named. */
+static void *in2_dlopen_decline(const char *p) { (void) p; return NULL; }   /* was wubu_cuda_mod (sidecar) */
+static void *in2_dlsym_decline(void *h, const char *n) { (void) h; (void) n; return NULL; }   /* was wubu_cuda_proc */
+static void *in2_dlopen_handle_decline(const char *n) { (void) n; return NULL; }   /* was wubu_cuda_mod_handle */
+static int in2_f16_sidecar_lookup(const char *n, void **b, long long *l) { (void) n; (void) b; (void) l; return -1; }
+static int in2_f16_sidecar_dispatch(long long i, const void *w, long long wb, const float *x, int K, float *y, int n_out)
+{ (void) i; (void) w; (void) wb; (void) x; (void) K; (void) y; (void) n_out; return -1; }
+static int in2_f16_sidecar_dispatch_m(long long i, const void *w, long long wb, const float *x, int M, int K, float *y, int n_out)
+{ (void) i; (void) w; (void) wb; (void) x; (void) M; (void) K; (void) y; (void) n_out; return -1; }
+static inline HMODULE LoadLibraryA(const char *p) { return (HMODULE) in2_dlopen_decline(p); }
+static inline void *GetProcAddress(HMODULE h, const char *n) { return in2_dlsym_decline((void *) h, n); }
+static inline HMODULE GetModuleHandleA(const char *n) { return (HMODULE) in2_dlopen_handle_decline(n); }
 #endif
 
 /* wubu_inkling2_fwd.c -- EG-118 step 3: numeric primitives and the embedding path.
@@ -295,7 +304,7 @@ static int in2_try_f16(const wubu_in2_tensor_t *t, int64_t elem_off, const float
     }
 #endif
     void *fb; long long fby;
-    if (in2_f16_lookup(t->info->name, &fb, &fby) != 0) {
+    if (in2_f16_sidecar_lookup(t->info->name, &fb, &fby) != 0) {
         g_f16_stat[5]++;
         if (g_f16_stat[5] <= 6) fprintf(stderr, "F16STAT lookup fail #%lld for [%s]\n",
                                         g_f16_stat[5], t->info->name);
@@ -321,7 +330,7 @@ static int in2_try_f16(const wubu_in2_tensor_t *t, int64_t elem_off, const float
         if (getenv("IN2_GPU_TRACE")) fprintf(stderr, "F16 size mismatch %s need=%lld got=%lld\n", t->info->name, need, fby);
         return 0;
     }
-    int rc = in2_f16_dispatch((long long) t->file_offset, fb, fby, x, n_in, y, n_out);
+    int rc = in2_f16_sidecar_dispatch((long long) t->file_offset, fb, fby, x, n_in, y, n_out);
     { static long long hits = 0;
       if (rc == 0) { hits++; if (hits == 1) fprintf(stderr, "F16 HIT first: %s K=%d n_out=%d\n", t->info->name, n_in, n_out); }
       else { g_f16_stat[7]++; if (getenv("IN2_GPU_TRACE")) fprintf(stderr, "F16 miss %s rc=%d\n", t->info->name, rc); } }
@@ -337,13 +346,13 @@ static int in2_try_f16_m(const wubu_in2_tensor_t *t, const float *x, int nt, int
     if (omp_in_parallel()) return 0;
 #endif
     void *fb; long long fby;
-    if (in2_f16_lookup(t->info->name, &fb, &fby) != 0) return 0;
+    if (in2_f16_sidecar_lookup(t->info->name, &fb, &fby) != 0) return 0;
     long long need = (long long) n_in * (long long) n_out * 2;
     if (fby != need) {
         if (getenv("IN2_GPU_TRACE")) fprintf(stderr, "F16M size mismatch %s need=%lld got=%lld\n", t->info->name, need, fby);
         return 0;
     }
-    int rc = in2_f16_dispatch_m((long long) t->file_offset, fb, fby, x, nt, n_in, y, n_out);
+    int rc = in2_f16_sidecar_dispatch_m((long long) t->file_offset, fb, fby, x, nt, n_in, y, n_out);
     { static long long mhits = 0;
       if (rc == 0) { mhits++; if (mhits == 1) fprintf(stderr, "F16 GEMM-M first: %s M=%d K=%d n_out=%d\n", t->info->name, nt, n_in, n_out); }
       else if (getenv("IN2_GPU_TRACE")) fprintf(stderr, "F16 GEMM-M miss %s rc=%d\n", t->info->name, rc); }
@@ -5419,9 +5428,9 @@ static void in2_moe_resident_fill(gguf_ctx *ctx, const wubu_inkling2_model_t *m,
     static pinit_f pinit; static pput_f pput; static pstat_f pstat;
     if (!pinit) {
         in2_cuda_mod();
-        pinit = (pinit_f) (void *) GetProcAddress((HMODULE) wubu_cuda_mod(NULL), "wubu_cuda_res_pool_init");
-        pput  = (pput_f)  (void *) GetProcAddress((HMODULE) wubu_cuda_mod(NULL), "wubu_cuda_res_pool_put");
-        pstat = (pstat_f) (void *) GetProcAddress((HMODULE) wubu_cuda_mod(NULL), "wubu_cuda_res_pool_stats");
+        pinit = (pinit_f) (void *) GetProcAddress((HMODULE) in2_dlopen_decline(NULL), "wubu_cuda_res_pool_init");
+        pput  = (pput_f)  (void *) GetProcAddress((HMODULE) in2_dlopen_decline(NULL), "wubu_cuda_res_pool_put");
+        pstat = (pstat_f) (void *) GetProcAddress((HMODULE) in2_dlopen_decline(NULL), "wubu_cuda_res_pool_stats");
     }
     if (!pinit || !pput) { fprintf(stderr, "[RESIDENT] pool entry points not exported by the loaded library\n"); dead = 1; return; }
     if (!ready) {

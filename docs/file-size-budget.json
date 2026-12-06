@@ -599,6 +599,7 @@
   "include/wubu_zero_logits.h": 37,
   "include/wubu_zip.h": 59,
   "src/CPU_STINKY_DO_NOT_USE_ONLY_FOR_COSINE_MARH/wubu_numerical_audit.c": 146,
+  "src/CUDA_STINKY_NOT_VULKAN/in2_cuda_sidecar.c": 185,
   "src/bench.c": 1097,
   "src/dequant_iq2_xxs.c": 239,
   "src/dequant_iq4nl.c": 51,
@@ -606,8 +607,7 @@
   "src/gaad_nesting_llm.c": 123,
   "src/gguf_reader.c": 3410,
   "src/in2_attn.c": 434,
-  "src/in2_cuda_sidecar.c": 185,
-  "src/in2_fwd_internal.h": 113,
+  "src/in2_fwd_internal.h": 107,
   "src/in2_probe.c": 176,
   "src/in2_quant.c": 363,
   "src/in2_state.c": 215,
@@ -846,7 +846,7 @@
   "src/wubu_index_reuse.c": 77,
   "src/wubu_indexer.c": 97,
   "src/wubu_inkling2_fullseq.c": 523,
-  "src/wubu_inkling2_fwd.c": 8086,
+  "src/wubu_inkling2_fwd.c": 8095,
   "src/wubu_inkling2_kv.c": 695,
   "src/wubu_inkling2_kv_half.c": 109,
   "src/wubu_inkling2_load.c": 540,
@@ -2288,5 +2288,5 @@
   "tools/wubu_tokenc.c": 106,
   "tools/wubu_train_cli.c": 613
  },
- "total": 279671
+ "total": 279689
 }
