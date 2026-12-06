@@ -605,7 +605,8 @@
   "src/gaad_nesting_llm.c": 123,
   "src/gguf_reader.c": 3423,
   "src/in2_cuda_sidecar.c": 185,
-  "src/in2_fwd_internal.h": 16,
+  "src/in2_fwd_internal.h": 29,
+  "src/in2_probe.c": 176,
   "src/kv_paged_attention.c": 616,
   "src/lfm2_attn.c": 116,
   "src/lfm2_conv.c": 98,
@@ -840,7 +841,7 @@
   "src/wubu_index_reuse.c": 77,
   "src/wubu_indexer.c": 97,
   "src/wubu_inkling2_fullseq.c": 523,
-  "src/wubu_inkling2_fwd.c": 9296,
+  "src/wubu_inkling2_fwd.c": 9167,
   "src/wubu_inkling2_kv.c": 695,
   "src/wubu_inkling2_kv_half.c": 109,
   "src/wubu_inkling2_load.c": 540,
@@ -2282,5 +2283,5 @@
   "tools/wubu_tokenc.c": 106,
   "tools/wubu_train_cli.c": 613
  },
- "total": 279377
+ "total": 279437
 }
