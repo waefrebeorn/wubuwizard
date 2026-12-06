@@ -66,6 +66,32 @@ runs per visit, over all 128 experts, on the host, under a global mutex.
    well under the 12 ms a token costs the CPU at 8x. The
    existing `IN2_LOOKUP` already drafts K=8-16; it currently loses only because the verify step is slow.
 
+## Verified raw block reader (compiles to SPIR-V)
+
+The only obstacle to reading a 50-byte block in place is that the 48-byte payload starts 2 bytes past a word boundary.
+Vulkan forbids a 32-bit SSBO read there; two aligned words and a funnel shift are legal and cheap. Stride 50 means
+`bo & 3` is 0 or 2, so the f16 load is always within one word:
+
+```glsl
+float f16_at(uint byte_off) {
+    const uint word = w[byte_off >> 2u];
+    const uint half_bits = ((byte_off & 2u) != 0u) ? (word >> 16u) : (word & 0xFFFFu);
+    return unpackHalf2x16(half_bits).x;
+}
+uint u32_at(uint byte_off) {
+    const uint i = byte_off >> 2u, sh = (byte_off & 3u) * 8u;
+    return sh == 0u ? w[i] : ((w[i] >> sh) | (w[i + 1u] << (32u - sh)));
+}
+```
+
+Then per block `nb`: `bo = nb * 50`, `d = f16_at(bo)`, `qs[i] = u32_at(bo + 2 + 4*i)` for i in 0..7, and
+`qh0/qh1 = u32_at(bo + 34/38)` -- exactly the split the packed kernel reads from `p4[base+0..1]` and `p4[base+2]`.
+
+Verified: written to `/tmp/iq1s_raw_probe.comp` and compiled with `glslangValidator -V --target-env vulkan1.3`,
+which produced a 3,888-byte SPIR-V module with no diagnostics. The remaining work is mechanical: emit this reader in place
+of `grp()`'s packed version from `tools/gen_iq2_shader.py`, and add a lane entry that uploads the gathered slab with no
+transform.
+
 ## What is explicitly NOT the plan
 
 - Raising the lane budget (measured: 7000 MB staged *more*, 19.08 GB, and never finished).
