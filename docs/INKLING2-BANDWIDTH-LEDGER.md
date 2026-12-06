@@ -20933,3 +20933,39 @@ kernel cuts, and it is why the win is 8 % and not 3x -- the per-row call overhea
 Progress against llama.cpp's `tg128 20.44`: 9.41 -> 10.76 tok/s, a gap of 1.90x. The gate_up region lane (3.472 s of thread-time
 per 40 tokens, versus 1.330 s for the down) is now the biggest single item, and `per_rt=378us` per dispatch over ~76 dispatches
 per token is where most of it goes.
+### The remaining cost is submission latency, not bandwidth and not arithmetic
+
+`per_rt=378us` over 152 dispatches per token is 57 ms of a 93 ms token -- 61 %. Three arithmetic checks say none of the usual
+suspects is responsible:
+
+- **not bandwidth**: 8 experts x 1152 x 2304 weights = 21 MB per gate_up dispatch, at 378 us that is **55 GB/s**, 21 % of the
+  card's ~256 GB/s. A bandwidth-bound kernel would be at 250+.
+- **not arithmetic**: the f32 kernel does ~4 instructions per weight (grid shift, mask, select, fma). 21 M weights at 4 instr is
+  84 M instructions; even at a fifth of this GPU's issue rate that is tens of microseconds, not 378.
+- **not re-upload**: weights are bound device-local and persistent. A per-call 21 MB PCIe copy would cost ~1.5 ms, which is four
+  times the observed per-dispatch time, so it cannot be happening.
+
+What is left is per-submission cost: this engine submits **and waits on a fence** for every dispatch -- `vk_subs=3046` equals
+`vk_waits=3046` exactly over 20 tokens. Upstream does not do that. Two researched facts, both from this session:
+
+1. ik_llama.cpp's Vulkan notes state the single biggest performance trap in their stack and its fix: ik_llama fuses the FFN
+   `up`+`gate` matmuls into `GGML_OP_FUSED_UP_GATE` (and MoE models into `MOE_FUSED_UP_GATE`) by default, and the Vulkan backend
+   implements them as *"two matmuls into the destination and a temporary buffer, followed by the fused activation combine"* -- so
+   a layer's gate and up cost one submission, not two, and the activation combine never returns to the CPU.
+2. The same docs' synchronisation note (and the llama.cpp changelog entry `b9781`, "allow reducing graph submission batches to
+   avoid device timeouts") describe moving from a fence wait per submitted batch to **one wait per graph**.
+
+Applied here, in order of expected value:
+
+- **fuse gate+up into one submission** (two dispatches recorded into one command buffer, one fence wait): 48 of the 152
+  dispatches per token become 24 submissions, saving ~9 ms/token = **~10 %**. This is upstream's own documented lever and it is
+  the smaller half of the win.
+- **one wait per layer instead of one per dispatch**: the down and the attention dispatches in the same layer do not depend on
+  each other's results, so they can be recorded together. Done fully this attacks all 152, and the ceiling is the GPU's actual
+  execution time (~30 ms/token at the bandwidth figure above), i.e. **2-3x** rather than 10 %.
+
+Neither is a numerics change: same kernels, same order of arithmetic within each, only fewer round trips. The gate must be re-run
+after each, because "same arithmetic" is an assumption about the driver until the oracle says otherwise -- and this session has
+already been wrong about that once.
+
+State before this work: gate 15/15 by default, steady 10.76 tok/s (93.0 ms/token), gap to llama.cpp's `tg128 20.44` of 1.90x.
