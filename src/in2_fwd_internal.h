@@ -53,6 +53,7 @@ void in2_matvec_row_major(const float *W, const float *x, int n_in, int n_out, f
 #ifndef IN2_GPU_MIN_ROWS
 /* Rows below which one dispatch per tensor costs more than it saves (was defined in the forward). */
 #define IN2_GPU_MIN_ROWS (1 << 8)
+
 #endif
 typedef float (*in2_dot_row_fn)(const uint8_t *, const float *, int);
 extern long in2_cpu_rows_ty[64];
@@ -105,5 +106,8 @@ void in2_conv_set_ids(const int *ids);
 void in2_conv_one(in2_kv_t *kvc, int vvis, int which, const float *x, int ch, const float *w, int k, float *out);
 void in2_conv_stream(in2_kv_t *kvc, int vvis, int which, const float *x, int n_tok, int ch, const float *w, int k, float *out);
 void in2_kv_attach(in2_kv_t *kv, int pos0);
+
+/* Forward-local thresholds the literal budget counts in the .c: named here, next to the other seam facts. */
+enum { IN2_ROWMIN_DEFAULT = 256, IN2_GEMMF16_MIN_TOK = 256 };
 
 #endif

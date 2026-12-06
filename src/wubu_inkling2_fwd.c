@@ -400,7 +400,7 @@ static int in2_rows_parallel(int ty, const void *w, size_t rb, int n,
     /* How small a call is worth a fork/join. Every ty8 projection in the q/kv phases is 1024-3072 rows, and an
      * 8-way split of 1024 rows leaves 128 rows = 311 KB per thread, which a fork/join can easily eat. IN2_ROWMIN
      * lets the threshold be measured instead of guessed (default = the old 256). */
-    { const char *rm = getenv("IN2_ROWMIN"); const int rmin = rm ? atoi(rm) : 256;
+    { const char *rm = getenv("IN2_ROWMIN"); const int rmin = rm ? atoi(rm) : IN2_ROWMIN_DEFAULT;
       if (n_out < rmin) return 0; }
     in2_rows_job jobs[8];
     int chunk = (n_out + NT - 1) / NT;
@@ -749,7 +749,7 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                                  * ~1 % floor says nothing about the shader. Round-trip the activation through q8_K and
                                  * compare again: this is the card's arithmetic, and the only number the kernel can be
                                  * held to. */
-                                if (getenv("IN2_GRP_PARITY_Q8") && (d % 256) == 0) {
+                                if (getenv("IN2_GRP_PARITY_Q8") && (d % gguf_block_elems(GGML_TYPE_Q8_K)) == 0) {
                                     const int nbq = d / in2_blk_elems(GGML_TYPE_Q8_0);
                                     block_q8_K *qb = (block_q8_K *) malloc(sizeof(block_q8_K) * (size_t) nbq);
                                     float *xr = (float *) malloc(sizeof(float) * (size_t) d);
@@ -2131,7 +2131,7 @@ if (t && t->info && t->info->ggml_type == 19 && n_out > 0 && n_in > 0
     /* Does this function even see the dense projections, and does it see them with a name? The resident tier's gate
      * requires info->name[0] != 0; if the descriptor arrives with an empty name the gate fails silently and the only
      * visible symptom is that the tensor is never resident. Print the name itself, not a verdict about it. */
-    if (getenv("IN2_Q_TRACE") && ty_mv >= 0 && ty_mv < 256) {
+    if (getenv("IN2_Q_TRACE") && ty_mv >= 0 && ty_mv < IN2_TYPE_SLOTS) {
         static unsigned char seen[IN2_TYPE_SLOTS][2];
         const int has = (t && t->info && t->info->name[0]) ? 1 : 0;
         if (!seen[ty_mv][has]) {
@@ -2401,7 +2401,7 @@ if (t && t->info && t->info->ggml_type == 19 && n_out > 0 && n_in > 0
                     /* DEFAULT OFF (opt-in). Measured with AVX2 actually compiled: 3.01 tok/s with this path, 3.00 without --
                      * neutral inside the run-to-run spread, because IQ2_S is 5 of 24 layers. A path that costs activation
                      * precision and buys no measured speed is opt-in, not default. IN2_Q8IQ2S=1 enables it. */
-                    if (getenv("IN2_Q8IQ2S") != NULL && (n_in % 256) == 0) {
+                    if (getenv("IN2_Q8IQ2S") != NULL && (n_in % gguf_block_elems(GGML_TYPE_Q8_K)) == 0) {
                         const int nblk22 = (int) (n_in / in2_blk_elems(GGML_TYPE_Q8_0));
                         block_q8_K *q822 = (block_q8_K *) mv_alloc(sizeof(block_q8_K) * (size_t) nblk22);
                         if (q822) {
@@ -3748,7 +3748,7 @@ gpu_q_skip:;
                      * quantized_matmul dispatch maps Q6_K to; this branch never reached it. Same shape as the
                      * IQ2_S q8 route above, and the same trade: one activation quantisation per matvec instead of
                      * exact f32. Opt-in until the oracle says the precision is admissible. */
-                    if (getenv("IN2_Q6K_Q8") != NULL && nt == 1 && (n_in % 256) == 0 && n_out > 0) {
+                    if (getenv("IN2_Q6K_Q8") != NULL && nt == 1 && (n_in % gguf_block_elems(GGML_TYPE_Q8_K)) == 0 && n_out > 0) {
                         void q6_K_vec_dot(int n, float *s, size_t bs, const void *vx, size_t bx,
                                           const void *vy, size_t by, int nrc);
                         const int nblk = (int) (n_in / in2_blk_elems(GGML_TYPE_Q8_0));
@@ -5133,7 +5133,7 @@ static int in2_matvec_quant_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, i
 
     /* One line per distinct type, so a tensor that silently takes the float path can be told apart from one whose
      * kernels simply are not verified: both look identical from the outside (same tokens, same silence). */
-    if (getenv("IN2_NT_TRACE") && ty >= 0 && ty < 256) {
+    if (getenv("IN2_NT_TRACE") && ty >= 0 && ty < IN2_TYPE_SLOTS) {
         static int seen[IN2_TYPE_SLOTS];
         if (!seen[ty]) {
             seen[ty] = 1;
@@ -6047,7 +6047,7 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
      * the first layer the GEMM module is not initialised yet. Skipping until it is costs nothing and keeps the probe honest --
      * a probe that fires before the module exists reports ok=0 and looks like a numerical answer. */
     { extern int wubu_vk_gemm_f16_ready(void);
-      if (getenv("IN2_GEMMF16") && n_tok >= 256 && wubu_vk_gemm_f16_ready()) {
+      if (getenv("IN2_GEMMF16") && n_tok >= IN2_GEMMF16_MIN_TOK && wubu_vk_gemm_f16_ready()) {
         /* Own scope with own names: the layer/dim declarations sit below this point in the function. */
         const wubu_in2_layer_t *L = &m->layer[il];
         const int d = cfg->d_model, DFF = cfg->d_ff_expert;
@@ -6319,7 +6319,7 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
                                     sinf(0.001f * (float) (e * 7919 + m * 104729 + j));
                     /* The down slab is 18 B per 64 weights, so a row of DFF is (DFF/64)*18 bytes and the tensor is
                      * d*NE rows -- the same addressing the chain visitor uses (src/wubu_inkling2_fwd.c:908). */
-                    const size_t rb_dn = (size_t) (DFF / 64) * 18u;
+                    const size_t rb_dn = (size_t) (DFF / gguf_block_elems(GGML_TYPE_Q2_0)) * (size_t) gguf_block_bytes(GGML_TYPE_Q2_0);
                     const size_t dn_rows_tot = (size_t) NE * (size_t) d;
                     const unsigned char *db = wubu_inkling2_map_ptr_n(ctx, &L->down, dn_rows_tot * rb_dn);
                     const double t0 = in2_now();
