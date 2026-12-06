@@ -20536,3 +20536,31 @@ identify it with a counter that prints, not with a name in the source.** Four wr
 omission.
 
 Default unchanged and verified at 24.5231 in a clean build.
+### A comment that said "Default now" for a switch that was never on -- in both format branches
+
+The ty40 and ty42 branches each ended their fast-path comment with: *"Default now; IN2_NO_EXPERT_Q8 restores the f32 row dot."*
+The gate under each is `if (getenv("IN2_EXPERT_Q8") != NULL)` -- opt-in. Neither has ever been on by default, and both comments
+claimed otherwise, in the one file whose own rule is that a doc naming behaviour the code does not have is a build failure.
+
+Measured end to end on the current tree (interleaved, same binary, clocks untouched):
+
+    n=8, three pairs    base 2.89 / 2.98 / 2.99 s     EXPERT_Q8 2.88 / 2.90 / 2.87 s     no change
+                        logit 24.5231                  logit 24.4701                      argmax 68014 both
+    n=128, two pairs    base 11.70 / 11.55 s           EXPERT_Q8 10.16 / 9.94 s           1.15x, 1.16x
+                        logit 23.0697                  logit 22.6624                      argmax unchanged
+
+The "2.9x" both comments record is real but is a COMPONENT figure for the down alone; end to end it is 1.15x at n=128 and nothing
+at n=8. That is exactly what a 91.9 %-of-expert-time component improving 2.9x should look like once the rest of the step sits in
+front of it: the arithmetic is consistent and the prose was not.
+
+Both comments now state the measurement and the opt-in reality, and name what enabling requires: the oracle gate re-run on THIS
+tree, because the 15/15 they cite predates the lane work. The default stays the f32 row dot; the logit stays 24.5231.
+
+This is the ninth doc-vs-code divergence found in this file -- dead probes, dead flags, a switch described as default that is
+opt-in in two places, a function described as the region path that the region path never calls. The pattern is consistent:
+comments record the INTENT at the time of writing and nothing re-derives them when a gate changes. A gate on
+`getenv(...) != NULL` is opt-in, full stop, and a comment saying otherwise is wrong by construction.
+
+The 1.15x at n=128 is worth having and is the honest size of the available win on the down: the remaining 0.41 logit is the q8_0
+activation price, the same price the expert-major path pays, and the gate that decides whether the engine may pay it is the oracle
+-- not a comment.
