@@ -23,7 +23,7 @@
 
 #include "wubu_quant_geom.h"   /* WUBU_QK_K: superblock elems, one owner */
 #define Q4_0_BLOCK_ELEMS 32
-#define Q4_0_BLOCK_SIZE  18
+/* Q4_0_BLOCK_SIZE: wubu_quant_geom.h owns it (via gguf_reader.h) */
 
 typedef struct {
     uint16_t d;
