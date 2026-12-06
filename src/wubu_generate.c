@@ -3,6 +3,7 @@
  * (doc 018 / K01). Self-contained C11. See header.
  */
 #include "wubu_generate.h"
+#include "wubu_std.h"
 #include "wubu_ngram.h"
 #include "wubu_integrate.h"
 #include "wubu_safekern.h"
@@ -397,7 +398,7 @@ int wubu_generate(wubu_model_t *model, const int *prompt, int n_prompt,
                 size_t span = (size_t)model->gqa_max_ctx * kv_dim;
                 float *k_ptr = (float *)model->gqa_k_cache +
                     (size_t)gl * model->gqa_max_ctx * kv_dim;
-                char kpath[256];
+                char kpath[WUBU_PATH_CAP];
                 snprintf(kpath, sizeof(kpath), "/kv/L/layer_%02d", l);
                 wubu_kv_styx_register(kpath, k_ptr, span);
                 gl++;

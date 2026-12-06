@@ -1,4 +1,5 @@
 #include "wubu_tokenizer.h"
+#include "wubu_std.h"
 #include "wubu_spawn.h"
 #include "gguf_reader.h"
 #include <stdio.h>
@@ -124,7 +125,7 @@ bool wubu_tokenizer_init(wubu_tokenizer_t *tok, const char *gguf_path) {
     init_byte_encoder();
     tok->bos_id = -1; tok->eos_id = -1; tok->pad_id = -1;
     
-    char vpath[256], mpath[256];
+    char vpath[WUBU_PATH_CAP], mpath[WUBU_PATH_CAP];
     int64_t model_vocab = -1;
     if (gguf_path) {
         gguf_ctx *g = gguf_open(gguf_path);

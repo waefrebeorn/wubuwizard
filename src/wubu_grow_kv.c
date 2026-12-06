@@ -10,6 +10,7 @@
  * WaefreBeorn Umbrella License v3.0
  */
 #include "wubu_grow_kv.h"
+#include "wubu_std.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -21,7 +22,7 @@ struct wubu_grow_kv {
     wubu_grow_kv_cfg_t    cfg;
     /* ranked list of under-coherent files */
     struct {
-        char   path[256];
+        char   path[WUBU_PATH_CAP];
         float  score;
     } under[MAX_UNDERCOHERENT];
     int n_under;
@@ -81,7 +82,7 @@ int wubu_grow_kv_diagnose(wubu_grow_kv_t *g,
     for (int i = 1; i < g->n_under; i++) {
         /* Use memcpy since g->under elements are not assignable as a whole
          * to a local of anonymous type. Manual swap via memcpy. */
-        char   tmp_path[256];
+        char   tmp_path[WUBU_PATH_CAP];
         float  tmp_score;
         strcpy(tmp_path, g->under[i].path);
         tmp_score = g->under[i].score;

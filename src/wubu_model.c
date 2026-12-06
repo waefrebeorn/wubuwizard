@@ -174,7 +174,7 @@ bool wubu_model_init(wubu_model_t *model, const char *gguf_path) {
             // Load SSM weights — QUANTIZED-ONLY PATH for large weight matrices.
             // attn_qkv, attn_gate, ssm_out use quantized blob pointers (set later).
             // Small tensors (norms, a, dt, conv1d) loaded as F32.
-            char name[256];
+            char name[WUBU_GGUF_NAME_MAX];
             int ok = 1;
             
             // LARGE: attn_qkv_weight — quantized-only (blob pointer)
@@ -259,7 +259,7 @@ bool wubu_model_init(wubu_model_t *model, const char *gguf_path) {
         } else {
             // Load GQA weights — QUANTIZED-ONLY PATH for large weight matrices.
             // attn_q, attn_k, attn_v, attn_output use quantized blob pointers (set later).
-            char name[256];
+            char name[WUBU_GGUF_NAME_MAX];
             int ok = 1;
             
             // LARGE: attn_q.weight — quantized-only (blob pointer)
@@ -454,7 +454,7 @@ bool wubu_model_init(wubu_model_t *model, const char *gguf_path) {
         for (int l = 0; l < model->n_layers; l++) {
             wubu_layer_t *layer = &model->layers[l];
             gguf_tensor_info *t;
-            char name[256];
+            char name[WUBU_GGUF_NAME_MAX];
             if (layer->is_ssm) {
                 snprintf(name, sizeof(name), "blk.%d.attn_qkv.weight", l);
                 t = gguf_find_tensor(ctx, name);
@@ -531,7 +531,7 @@ bool wubu_model_init(wubu_model_t *model, const char *gguf_path) {
         for (int l = 0; l < model->n_layers; l++) {
             wubu_layer_t *layer = &model->layers[l];
             gguf_tensor_info *t;
-            char name[256];
+            char name[WUBU_GGUF_NAME_MAX];
             moe_weights_t *moe = &layer->moe;
 
             // Router is F32 — direct pointer from blob

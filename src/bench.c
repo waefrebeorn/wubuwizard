@@ -1,5 +1,6 @@
 #ifdef WUBU_HAVE_CUDA
 #include "bench.h"
+#include "gguf_reader.h"
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 
@@ -460,7 +461,7 @@ void gpu_gqa_forward_save(cublasHandle_t cublas_h, cudaStream_t stream,
 // ================================================================
 int gpu_load_ssm_layer(gguf_ctx *ctx, int layer_idx,
                        gpu_ssm_weights *w, cudaStream_t stream) {
-    char name[256];
+    char name[WUBU_GGUF_NAME_MAX];
     int qkv_dim = KEY_DIM * 2 + VALUE_DIM; // 8192
     gguf_tensor_info *t;
 
@@ -580,7 +581,7 @@ void gpu_free_ssm_weights(gpu_ssm_weights *w) {
 // ================================================================
 int gpu_load_gqa_layer(gguf_ctx *ctx, int layer_idx,
                        gpu_gqa_weights *w, cudaStream_t stream) {
-    char name[256];
+    char name[WUBU_GGUF_NAME_MAX];
     int q_dim_x2 = GQA_Q_HEADS * GQA_HEAD_DIM * 2; // 8192
     int kv_dim = GQA_KV_HEADS * GQA_HEAD_DIM;       // 512
     int q_dim = GQA_Q_HEADS * GQA_HEAD_DIM;          // 4096

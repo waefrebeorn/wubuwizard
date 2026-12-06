@@ -10,6 +10,7 @@
  * at link time -- the planner core is pure math on the hw struct).
  */
 #include "wubu_scale.h"
+#include "wubu_std.h"
 #include "wubu_hwcaps.h"    /* SIMD ladder probe (minimal header) */
 
 #include <stdlib.h>
@@ -84,7 +85,7 @@ int wubu_scale_probe_hw(wubu_scale_hw_t *hw) {
     if (hw->ram_bytes == 0) {
         FILE *f = fopen("/proc/meminfo", "r");
         if (f) {
-            char line[256];
+            char line[WUBU_LINE_CAP];
             size_t avail = 0;
             while (fgets(line, sizeof(line), f))
                 if (strncmp(line, "MemAvailable:", 13) == 0) {

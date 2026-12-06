@@ -5,6 +5,7 @@
  * the safe KV cache size and forward buffer budget, never OOMs.
  */
 #include "wubu_mem_budget.h"
+#include "wubu_std.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -25,7 +26,7 @@ size_t wubu_mem_detect_available_ram(void) {
 size_t wubu_mem_detect_available_ram(void) {
     FILE *f = fopen("/proc/meminfo", "r");
     if (!f) return 0;
-    char line[256];
+    char line[WUBU_LINE_CAP];
     size_t mem_available = 0;
     size_t mem_total = 0;
     while (fgets(line, sizeof(line), f)) {

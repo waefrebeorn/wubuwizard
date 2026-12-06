@@ -34,6 +34,10 @@
 #define M_E 2.71828182845904523536028747135266250
 #endif
 
+/* Scratch-buffer capacities, stated once (were bare 256s in dozens of .c files). */
+#define WUBU_PATH_CAP 256   /* hosted filesystem-path scratch buffers */
+#define WUBU_LINE_CAP 256   /* line/text scratch buffers (procfs parsing, formatted status strings) */
+
 /* strdup without _GNU_SOURCE (POSIX strdup is behind feature macros;
  * this is 4 lines and dependency-free). */
 static inline char *wubu_strdup(const char *s)

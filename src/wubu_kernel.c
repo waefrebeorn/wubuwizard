@@ -12,6 +12,7 @@
  * reports unsupported.
  */
 #include "wubu_kernel.h"
+#include "wubu_std.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -623,7 +624,7 @@ static float estimate_mem_bw_gbs(void) {
      * Single-channel WSL2: ~25 GB/s practical. */
     FILE *f = fopen("/proc/meminfo", "r");
     if (!f) return 25.0f;
-    char buf[256];
+    char buf[WUBU_LINE_CAP];
     long total_kb = 0;
     while (fgets(buf, sizeof(buf), f)) {
         if (strncmp(buf, "MemTotal:", 9) == 0) {

@@ -8,6 +8,7 @@
  * WaefreBeorn Umbrella License v3.0
  */
 #include "wubu_kv_embedding.h"
+#include "wubu_std.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -18,7 +19,7 @@
  * is written to the KV tensor by the executor at runtime; this module
  * owns the namespace bookkeeping and the coherence computation. */
 typedef struct {
-    char    path[256];
+    char    path[WUBU_PATH_CAP];
     int64_t n_tokens;     /* tokens this file occupies in the namespace */
     int64_t kv_offset;    /* float offset in the flat KV tensor */
 } kv_path_record_t;

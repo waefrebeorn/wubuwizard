@@ -9,6 +9,7 @@
  */
 #define _POSIX_C_SOURCE 200809L
 #include "wubu_pond_streamer.h"
+#include "gguf_reader.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -27,7 +28,7 @@ typedef struct {
 /* One pond root. */
 typedef struct {
     char  root[4096];    /* absolute disk root */
-    char  name[256];     /* basename -> pond name in namespace */
+    char  name[WUBU_GGUF_NAME_MAX];     /* basename -> pond name in namespace */
 } ps_pond_t;
 
 struct wubu_pond_streamer {

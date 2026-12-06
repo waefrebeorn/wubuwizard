@@ -73,7 +73,7 @@ struct wubu_ssd_moe {
  * to F32 into `out` (elems = d_ff*d_model). Returns 0 on ok, -1 on miss. */
 static int read_expert_mat(wubu_ssd_moe_t *m, int layer, int expert,
                            const char *proj, float *out) {
-    char nm[256];
+    char nm[WUBU_ST_NAME_MAX];
     snprintf(nm, sizeof(nm),
              "model.language_model.layers.%d.mlp.experts.%d.%s_proj.weight",
              layer, expert, proj);
@@ -116,7 +116,7 @@ wubu_ssd_moe_t *wubu_ssd_moe_open_from_shards(wubu_shard_ctx_t *sc, int slot_ban
 
     int nE = 0;
     for (int e = 0; e < 512; e++) {
-        char nm[256];
+        char nm[WUBU_ST_NAME_MAX];
         snprintf(nm, sizeof(nm),
                  "model.language_model.layers.0.mlp.experts.%d.gate_proj.weight", e);
         if (!wubu_shard_has(sc, nm)) break;
@@ -124,7 +124,7 @@ wubu_ssd_moe_t *wubu_ssd_moe_open_from_shards(wubu_shard_ctx_t *sc, int slot_ban
     }
     int nL = 0;
     for (int l = 0; l < 256; l++) {
-        char nm[256];
+        char nm[WUBU_ST_NAME_MAX];
         snprintf(nm, sizeof(nm),
                  "model.language_model.layers.%d.mlp.experts.0.gate_proj.weight", l);
         if (!wubu_shard_has(sc, nm)) break;

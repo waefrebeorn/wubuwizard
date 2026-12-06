@@ -92,7 +92,7 @@ static void vae_gn(float *x, int C, int HW, const float *g, const float *b) {
  * prefix = "first_stage_model.decoder.up.N.block.M" or "...mid.block_N" */
 static int vae_resnet(wubu_sd_vae_t *v, const char *prefix,
                       float *x, int C, int Cout, int H, int W, float *out) {
-    char nm[256];
+    char nm[WUBU_GGUF_NAME_MAX];
     int HW_ = H * W;
     /* conv2d is NOT in-place safe (writes channel co clobber input channels
      * still needed by co+1) — always distinct in/out buffers. h holds the
@@ -110,9 +110,9 @@ static int vae_resnet(wubu_sd_vae_t *v, const char *prefix,
     snprintf(nm, sizeof(nm), "%s.norm1.bias", prefix);
     float *n1b = vae_get_f32(v, nm);
     snprintf(nm, sizeof(nm), "%s.conv1.weight", prefix);
-    char c1_nm[256]; snprintf(c1_nm, sizeof(c1_nm), "%s", nm);
+    char c1_nm[WUBU_GGUF_NAME_MAX]; snprintf(c1_nm, sizeof(c1_nm), "%s", nm);
     snprintf(nm, sizeof(nm), "%s.conv1.bias", prefix);
-    char c1_bn[256]; snprintf(c1_bn, sizeof(c1_bn), "%s", nm);
+    char c1_bn[WUBU_GGUF_NAME_MAX]; snprintf(c1_bn, sizeof(c1_bn), "%s", nm);
     if (!n1w) return -1;
     memcpy(h, x, (size_t)C * HW_ * sizeof(float));
     vae_gn(h, C, HW_, n1w, n1b);
@@ -124,9 +124,9 @@ static int vae_resnet(wubu_sd_vae_t *v, const char *prefix,
     snprintf(nm, sizeof(nm), "%s.norm2.bias", prefix);
     float *n2b = vae_get_f32(v, nm);
     snprintf(nm, sizeof(nm), "%s.conv2.weight", prefix);
-    char c2_nm[256]; snprintf(c2_nm, sizeof(c2_nm), "%s", nm);
+    char c2_nm[WUBU_GGUF_NAME_MAX]; snprintf(c2_nm, sizeof(c2_nm), "%s", nm);
     snprintf(nm, sizeof(nm), "%s.conv2.bias", prefix);
-    char c2_bn[256]; snprintf(c2_bn, sizeof(c2_bn), "%s", nm);
+    char c2_bn[WUBU_GGUF_NAME_MAX]; snprintf(c2_bn, sizeof(c2_bn), "%s", nm);
     if (!n2w) return -1;
     vae_gn(h2, Cout, HW_, n2w, n2b);
     wubu_sd_silu(h2, Cout * HW_);
@@ -134,9 +134,9 @@ static int vae_resnet(wubu_sd_vae_t *v, const char *prefix,
     /* shortcut */
     if (C != Cout) {
         snprintf(nm, sizeof(nm), "%s.nin_shortcut.weight", prefix);
-        char sw_nm[256]; snprintf(sw_nm, sizeof(sw_nm), "%s", nm);
+        char sw_nm[WUBU_GGUF_NAME_MAX]; snprintf(sw_nm, sizeof(sw_nm), "%s", nm);
         snprintf(nm, sizeof(nm), "%s.nin_shortcut.bias", prefix);
-        char sw_bn[256]; snprintf(sw_bn, sizeof(sw_bn), "%s", nm);
+        char sw_bn[WUBU_GGUF_NAME_MAX]; snprintf(sw_bn, sizeof(sw_bn), "%s", nm);
         if (vae_conv_q(v, sw_nm, sw_bn, x, C, H, W, Cout, 1, 1, 1, 0, 0, sx) != 0) return -1;
     } else {
         memcpy(sx, x, (size_t)Cout * HW_ * sizeof(float));
@@ -153,7 +153,7 @@ static int vae_resnet(wubu_sd_vae_t *v, const char *prefix,
  * prefix = "...mid.attn_1" (or up.N.attn if present). */
 static int vae_attn(wubu_sd_vae_t *v, const char *prefix,
                     float *x, int C, int H, int W) {
-    char nm[256];
+    char nm[WUBU_GGUF_NAME_MAX];
     int n = H * W;
     float *h = (float *)malloc((size_t)C * n * sizeof(float));
     float *q = (float *)malloc((size_t)C * n * sizeof(float));
@@ -171,17 +171,17 @@ static int vae_attn(wubu_sd_vae_t *v, const char *prefix,
     vae_gn(h, C, n, nw, nb);
     /* q,k,v 1x1 convs */
     snprintf(nm, sizeof(nm), "%s.q.weight", prefix);
-    char q_nm[256]; snprintf(q_nm, sizeof(q_nm), "%s", nm);
+    char q_nm[WUBU_GGUF_NAME_MAX]; snprintf(q_nm, sizeof(q_nm), "%s", nm);
     snprintf(nm, sizeof(nm), "%s.q.bias", prefix);
-    char q_bn[256]; snprintf(q_bn, sizeof(q_bn), "%s", nm);
+    char q_bn[WUBU_GGUF_NAME_MAX]; snprintf(q_bn, sizeof(q_bn), "%s", nm);
     snprintf(nm, sizeof(nm), "%s.k.weight", prefix);
-    char k_nm[256]; snprintf(k_nm, sizeof(k_nm), "%s", nm);
+    char k_nm[WUBU_GGUF_NAME_MAX]; snprintf(k_nm, sizeof(k_nm), "%s", nm);
     snprintf(nm, sizeof(nm), "%s.k.bias", prefix);
-    char k_bn[256]; snprintf(k_bn, sizeof(k_bn), "%s", nm);
+    char k_bn[WUBU_GGUF_NAME_MAX]; snprintf(k_bn, sizeof(k_bn), "%s", nm);
     snprintf(nm, sizeof(nm), "%s.v.weight", prefix);
-    char v_nm[256]; snprintf(v_nm, sizeof(v_nm), "%s", nm);
+    char v_nm[WUBU_GGUF_NAME_MAX]; snprintf(v_nm, sizeof(v_nm), "%s", nm);
     snprintf(nm, sizeof(nm), "%s.v.bias", prefix);
-    char v_bn[256]; snprintf(v_bn, sizeof(v_bn), "%s", nm);
+    char v_bn[WUBU_GGUF_NAME_MAX]; snprintf(v_bn, sizeof(v_bn), "%s", nm);
     if (vae_conv_q(v, q_nm, q_bn, h, C, H, W, C, 1, 1, 1, 0, 0, q) != 0) return -1;
     if (vae_conv_q(v, k_nm, k_bn, h, C, H, W, C, 1, 1, 1, 0, 0, k) != 0) return -1;
     if (vae_conv_q(v, v_nm, v_bn, h, C, H, W, C, 1, 1, 1, 0, 0, v_) != 0) return -1;
@@ -215,9 +215,9 @@ static int vae_attn(wubu_sd_vae_t *v, const char *prefix,
     free(att);
     /* proj_out 1x1, then residual */
     snprintf(nm, sizeof(nm), "%s.proj_out.weight", prefix);
-    char po_nm[256]; snprintf(po_nm, sizeof(po_nm), "%s", nm);
+    char po_nm[WUBU_GGUF_NAME_MAX]; snprintf(po_nm, sizeof(po_nm), "%s", nm);
     snprintf(nm, sizeof(nm), "%s.proj_out.bias", prefix);
-    char po_bn[256]; snprintf(po_bn, sizeof(po_bn), "%s", nm);
+    char po_bn[WUBU_GGUF_NAME_MAX]; snprintf(po_bn, sizeof(po_bn), "%s", nm);
     if (vae_conv_q(v, po_nm, po_bn, out, C, H, W, C, 1, 1, 1, 0, 0, h) != 0) return -1;
     #pragma omp parallel for
     for (int i = 0; i < C * n; i++) x[i] += h[i];
@@ -229,11 +229,11 @@ static int vae_attn(wubu_sd_vae_t *v, const char *prefix,
 /* upsample: nearest 2x + 3x3 conv. prefix = "...up.N.upsample" */
 static int vae_upsample(wubu_sd_vae_t *v, const char *prefix,
                         float *x, int C, int H, int W, float *out) {
-    char nm[256];
+    char nm[WUBU_GGUF_NAME_MAX];
     snprintf(nm, sizeof(nm), "%s.conv.weight", prefix);
-    char up_nm[256]; snprintf(up_nm, sizeof(up_nm), "%s", nm);
+    char up_nm[WUBU_GGUF_NAME_MAX]; snprintf(up_nm, sizeof(up_nm), "%s", nm);
     snprintf(nm, sizeof(nm), "%s.conv.bias", prefix);
-    char up_bn[256]; snprintf(up_bn, sizeof(up_bn), "%s", nm);
+    char up_bn[WUBU_GGUF_NAME_MAX]; snprintf(up_bn, sizeof(up_bn), "%s", nm);
     float *up = (float *)malloc((size_t)C * (2 * H) * (2 * W) * sizeof(float));
     if (!up) return -1;
     wubu_sd_upsample2x(x, 1, C, H, W, up);
@@ -267,7 +267,7 @@ void wubu_sd_vae_clear_cache(wubu_sd_vae_t *v) {
 int wubu_sd_vae_decode(wubu_sd_vae_t *v, const float *latent, int H, int W,
                        float *out) {
     /* conv_in 4 -> 512 */
-    char nm[256];
+    char nm[WUBU_GGUF_NAME_MAX];
     float *cur = (float *)malloc((size_t)512 * H * W * sizeof(float));
     if (!cur) return -1;
     if (vae_conv_q(v, VAE_PREFIX ".conv_in.weight", VAE_PREFIX ".conv_in.bias",

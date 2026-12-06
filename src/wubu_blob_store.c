@@ -2,6 +2,7 @@
  * wubu_blob_store.c -- EG-29 content-addressed store. Pure C11.
  */
 #include "wubu_blob_store.h"
+#include "wubu_std.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -121,13 +122,13 @@ int wubu_sha256(const void *data, size_t len, wubu_digest_t *out) {
 }
 
 typedef struct {
-    char path[256];
+    char path[WUBU_PATH_CAP];
     char hex[65];
     size_t bytes;
 } entry_t;
 
 struct wubu_blob_store {
-    char dir[256];
+    char dir[WUBU_PATH_CAP];
     entry_t entries[64];
     int n_entries;
 };

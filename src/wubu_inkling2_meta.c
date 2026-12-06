@@ -5,6 +5,7 @@
  * validated against the file instead of assumed.
  */
 #include "wubu_inkling2.h"
+#include "gguf_reader.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -302,7 +303,7 @@ int wubu_inkling2_tensor_f32(gguf_ctx *ctx, const char *name, float *out,
 static int check2(gguf_ctx *ctx, int il, const char *family, int64_t d0, int64_t d1,
                   int *problems, int *shown)
 {
-    char name[256];
+    char name[WUBU_GGUF_NAME_MAX];
     if (!wubu_inkling2_layer_tensor(ctx, il, family, name, sizeof(name))) {
         if (*problems < 8 && shown) { fprintf(stderr, "[INKLING2] missing %s\n", name); ++*shown; }
         ++*problems;
@@ -338,7 +339,7 @@ static void check2_either(gguf_ctx *ctx, int il, const char *a, const char *b,
 static int check3(gguf_ctx *ctx, int il, const char *family,
                   int64_t d0, int64_t d1, int64_t d2, int *problems, int *shown)
 {
-    char name[256];
+    char name[WUBU_GGUF_NAME_MAX];
     if (!wubu_inkling2_layer_tensor(ctx, il, family, name, sizeof(name))) {
         if (*problems < 8 && shown) { fprintf(stderr, "[INKLING2] missing %s\n", name); ++*shown; }
         ++*problems;

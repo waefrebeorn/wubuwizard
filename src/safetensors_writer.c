@@ -7,6 +7,7 @@
  * data_offsets are relative to the raw blob start.
  */
 #include "safetensors_writer.h"
+#include "safetensors_reader.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -45,7 +46,7 @@ int st_write_f32(const char *path, const st_writer_tensor_t *tensors,
     uint64_t blob_off = 0;
     for (int i = 0; i < n_tensors; i++) {
         const st_writer_tensor_t *t = &tensors[i];
-        char name_esc[256];
+        char name_esc[WUBU_ST_NAME_MAX];
         json_escape(name_esc, sizeof(name_esc), t->name);
         if (i > 0) k += (size_t)snprintf(hdr + k, hcap - k, ",");
         k += (size_t)snprintf(hdr + k, hcap - k,

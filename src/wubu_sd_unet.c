@@ -188,7 +188,7 @@ static void unet_time_embed(wubu_sd_unet_t *u, int t, float *out /*[1280]*/) {
 static int unet_resblock(wubu_sd_unet_t *u, const char *prefix,
                          float *x, int C, int Cout, int H, int W,
                          const float *temb, float *out) {
-    char nm[256];
+    char nm[WUBU_GGUF_NAME_MAX];
     float *scratch = (float *)malloc((size_t)Cout * H * W * sizeof(float));
     if (!scratch) return -1;
     int HW = H * W;
@@ -206,9 +206,9 @@ static int unet_resblock(wubu_sd_unet_t *u, const char *prefix,
     snprintf(nm, sizeof(nm), "%s.in_layers.0.bias", prefix);
     float *gn_b = unet_get_f32(u, nm);
     snprintf(nm, sizeof(nm), "%s.in_layers.2.weight", prefix);
-    char conv_nm[256]; snprintf(conv_nm, sizeof(conv_nm), "%s", nm);
+    char conv_nm[WUBU_GGUF_NAME_MAX]; snprintf(conv_nm, sizeof(conv_nm), "%s", nm);
     snprintf(nm, sizeof(nm), "%s.in_layers.2.bias", prefix);
-    char conv_bn[256]; snprintf(conv_bn, sizeof(conv_bn), "%s", nm);
+    char conv_bn[WUBU_GGUF_NAME_MAX]; snprintf(conv_bn, sizeof(conv_bn), "%s", nm);
     if (!gn_w) { free(scratch); free(xn); return -1; }
 
     unet_gn(xn, C, HW, gn_w, gn_b);
@@ -243,9 +243,9 @@ static int unet_resblock(wubu_sd_unet_t *u, const char *prefix,
     snprintf(nm, sizeof(nm), "%s.out_layers.0.bias", prefix);
     float *gn2_b = unet_get_f32(u, nm);
     snprintf(nm, sizeof(nm), "%s.out_layers.3.weight", prefix);
-    char conv2_nm[256]; snprintf(conv2_nm, sizeof(conv2_nm), "%s", nm);
+    char conv2_nm[WUBU_GGUF_NAME_MAX]; snprintf(conv2_nm, sizeof(conv2_nm), "%s", nm);
     snprintf(nm, sizeof(nm), "%s.out_layers.3.bias", prefix);
-    char conv2_bn[256]; snprintf(conv2_bn, sizeof(conv2_bn), "%s", nm);
+    char conv2_bn[WUBU_GGUF_NAME_MAX]; snprintf(conv2_bn, sizeof(conv2_bn), "%s", nm);
     if (!gn2_w) { free(scratch); return -1; }
     unet_gn(scratch, Cout, HW, gn2_w, gn2_b);
     unet_silu(scratch, Cout * HW);
@@ -255,9 +255,9 @@ static int unet_resblock(wubu_sd_unet_t *u, const char *prefix,
     /* skip_connection: 1x1 conv C->Cout (only present when C != Cout) */
     if (C != Cout) {
         snprintf(nm, sizeof(nm), "%s.skip_connection.weight", prefix);
-        char skip_nm[256]; snprintf(skip_nm, sizeof(skip_nm), "%s", nm);
+        char skip_nm[WUBU_GGUF_NAME_MAX]; snprintf(skip_nm, sizeof(skip_nm), "%s", nm);
         snprintf(nm, sizeof(nm), "%s.skip_connection.bias", prefix);
-        char skip_bn[256]; snprintf(skip_bn, sizeof(skip_bn), "%s", nm);
+        char skip_bn[WUBU_GGUF_NAME_MAX]; snprintf(skip_bn, sizeof(skip_bn), "%s", nm);
         float *sx = (float *)malloc((size_t)Cout * HW * sizeof(float));
         if (!sx) { free(scratch); return -1; }
         if (unet_conv_q(u, skip_nm, skip_bn, x, C, H, W, Cout, 1, 1, 1, 0, 0,
@@ -297,7 +297,7 @@ static int unet_attn(wubu_sd_unet_t *u, const char *prefix,
                      float *x, int C, int H, int W,
                      const float *ctx /*[77][768]*/, int is_cross) {
     double t0 = g_timing ? t_now() : 0;
-    char nm[256];
+    char nm[WUBU_GGUF_NAME_MAX];
     const int n = H * W;
     const int hd = C / U_HEADS;
     const int dim = C;
@@ -454,7 +454,7 @@ static inline float fast_tanhf(float z) {
 /* GEGLU FFN: Linear C->8C (half = 4C for gelu) -> Linear 4C->C */
 static int unet_ffn(wubu_sd_unet_t *u, const char *prefix, float *x, int C, int n) {
     double t0 = g_timing ? t_now() : 0;
-    char nm[256];
+    char nm[WUBU_GGUF_NAME_MAX];
     const int hidden = C * 8;
     snprintf(nm, sizeof(nm), "%s.net.0.proj.weight", prefix);
     unet_raw_t p_w = unet_get_raw(u, nm);
@@ -492,7 +492,7 @@ static int unet_ffn(wubu_sd_unet_t *u, const char *prefix, float *x, int C, int 
  * cross -> ffn -> proj_out 1x1 -> residual. prefix = ...1.transformer_blocks.0 */
 static int unet_transformer(wubu_sd_unet_t *u, const char *prefix,
                             float *x, int C, int H, int W, const float *ctx) {
-    char nm[256];
+    char nm[WUBU_GGUF_NAME_MAX];
     int HW = H * W;
     /* outer norm: GroupNorm(32, C) — SD1.5 SpatialTransformer norm is
      * GROUPnorm (unlike CLIP). The inner norm1/2/3 are LayerNorm. */
@@ -502,9 +502,9 @@ static int unet_transformer(wubu_sd_unet_t *u, const char *prefix,
     float *ln_b = unet_get_f32(u, nm);
     /* proj_in 1x1 */
     snprintf(nm, sizeof(nm), "%s.proj_in.weight", prefix);
-    char pi_nm[256]; snprintf(pi_nm, sizeof(pi_nm), "%s", nm);
+    char pi_nm[WUBU_GGUF_NAME_MAX]; snprintf(pi_nm, sizeof(pi_nm), "%s", nm);
     snprintf(nm, sizeof(nm), "%s.proj_in.bias", prefix);
-    char pi_bn[256]; snprintf(pi_bn, sizeof(pi_bn), "%s", nm);
+    char pi_bn[WUBU_GGUF_NAME_MAX]; snprintf(pi_bn, sizeof(pi_bn), "%s", nm);
     if (!ln_w) return -1;
     /* groupnorm over C (per spatial position) */
     float *ln = (float *)malloc((size_t)C * HW * sizeof(float));
@@ -600,9 +600,9 @@ static int unet_transformer(wubu_sd_unet_t *u, const char *prefix,
     free(ln4);
     /* proj_out 1x1 -> residual: out = xorig + proj_out(blocks_out) */
     snprintf(nm, sizeof(nm), "%s.proj_out.weight", prefix);
-    char po_nm[256]; snprintf(po_nm, sizeof(po_nm), "%s", nm);
+    char po_nm[WUBU_GGUF_NAME_MAX]; snprintf(po_nm, sizeof(po_nm), "%s", nm);
     snprintf(nm, sizeof(nm), "%s.proj_out.bias", prefix);
-    char po_bn[256]; snprintf(po_bn, sizeof(po_bn), "%s", nm);
+    char po_bn[WUBU_GGUF_NAME_MAX]; snprintf(po_bn, sizeof(po_bn), "%s", nm);
     float *po = (float *)malloc((size_t)C * HW * sizeof(float));
     memcpy(po, x, (size_t)C * HW * sizeof(float));
     if (unet_conv_q(u, po_nm, po_bn, po, C, H, W, C, 1, 1, 1, 0, 0, x) != 0) { free(po); free(xorig); return -1; }
@@ -617,11 +617,11 @@ static int unet_transformer(wubu_sd_unet_t *u, const char *prefix,
 /* downsample: conv 3x3 s2 (prefix.0.op) */
 static int unet_downsample(wubu_sd_unet_t *u, const char *prefix,
                            float *x, int C, int H, int W, float *out) {
-    char nm[256];
+    char nm[WUBU_GGUF_NAME_MAX];
     snprintf(nm, sizeof(nm), "%s.op.weight", prefix);
-    char op_nm[256]; snprintf(op_nm, sizeof(op_nm), "%s", nm);
+    char op_nm[WUBU_GGUF_NAME_MAX]; snprintf(op_nm, sizeof(op_nm), "%s", nm);
     snprintf(nm, sizeof(nm), "%s.op.bias", prefix);
-    char op_bn[256]; snprintf(op_bn, sizeof(op_bn), "%s", nm);
+    char op_bn[WUBU_GGUF_NAME_MAX]; snprintf(op_bn, sizeof(op_bn), "%s", nm);
     return unet_conv_q(u, op_nm, op_bn, x, C, H, W, C, 3, 3, 2, 1, 1, out);
 }
 
@@ -629,11 +629,11 @@ static int unet_downsample(wubu_sd_unet_t *u, const char *prefix,
  * index varies by block (1 for out.2, 2 for out.5/out.8). */
 static int unet_upsample(wubu_sd_unet_t *u, const char *prefix, int up_sub,
                          float *x, int C, int H, int W, float *out) {
-    char nm[256];
+    char nm[WUBU_GGUF_NAME_MAX];
     snprintf(nm, sizeof(nm), "%s.%d.conv.weight", prefix, up_sub);
-    char up_nm[256]; snprintf(up_nm, sizeof(up_nm), "%s", nm);
+    char up_nm[WUBU_GGUF_NAME_MAX]; snprintf(up_nm, sizeof(up_nm), "%s", nm);
     snprintf(nm, sizeof(nm), "%s.%d.conv.bias", prefix, up_sub);
-    char up_bn[256]; snprintf(up_bn, sizeof(up_bn), "%s", nm);
+    char up_bn[WUBU_GGUF_NAME_MAX]; snprintf(up_bn, sizeof(up_bn), "%s", nm);
     float *up = (float *)malloc((size_t)C * (2 * H) * (2 * W) * sizeof(float));
     if (!up) return -1;
     wubu_sd_upsample2x(x, 1, C, H, W, up);

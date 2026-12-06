@@ -7,6 +7,7 @@
  *     it, and verifies the binary exists + passes a smoke test.
  */
 #include "wubu_synth.h"
+#include "wubu_std.h"
 #include "wubu_spawn.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -70,7 +71,7 @@ int wubu_synth_compile_verify(const char *source, const char *func_name) {
     int rc = wubu_spawn_wait("gcc", (char *const *)argv, true);
     if (rc != 0) { unlink(path); unlink("/tmp/wubu_synth_tmp"); return 0; }
 
-    char out_buf[256];
+    char out_buf[WUBU_LINE_CAP];
     int exit_code = -1;
     int n = wubu_spawn_capture("/tmp/wubu_synth_tmp",
                                (char *const[]){(char *)"/tmp/wubu_synth_tmp", NULL},

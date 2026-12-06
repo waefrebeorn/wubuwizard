@@ -5,6 +5,7 @@
 #define _POSIX_C_SOURCE 199309L   /* before ANY include: CLOCK_MONOTONIC */
 
 #include "wubu_resources.h"
+#include "wubu_std.h"
 
 #include <stdio.h>
 #include <string.h>
@@ -16,7 +17,7 @@ static uint64_t read_rss_kb(void)
 {
     FILE *f = fopen("/proc/self/status", "r");
     if (!f) return 0;
-    char line[256];
+    char line[WUBU_LINE_CAP];
     uint64_t rss = 0;
     while (fgets(line, sizeof(line), f)) {
         if (strncmp(line, "VmRSS:", 6) == 0) {

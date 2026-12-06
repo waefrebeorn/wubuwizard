@@ -1,4 +1,5 @@
 #include "wubu_moe.h"
+#include "gguf_reader.h"
 #include "wubu_topk.h"     /* wubu_topk: the gated top-k the router path calls (was an implicit declaration) */
 #include "wubu_router.h"   /* the router slot: physics routing replaces the learned gate */
 #include "wubu_ssm.h"
@@ -30,7 +31,7 @@ void wubu_gpu_ssm_recurrence(
 #endif
 
 int wubu_moe_load_layer(gguf_ctx *ctx, int layer, moe_weights_t *moe, int d_model, int d_ff, int n_experts) {
-    char name[256];
+    char name[WUBU_GGUF_NAME_MAX];
     memset(moe, 0, sizeof(*moe));
 
     // Use global naming convention
@@ -244,7 +245,7 @@ int wubu_moe_load_layer_quant(gguf_ctx *ctx, int layer,
                               uint8_t *gate_q, uint8_t *up_q, uint8_t *down_q,
                               int64_t *gate_raw_size, int64_t *up_raw_size, int64_t *down_raw_size,
                               int d_model, int d_ff) {
-    char name[256];
+    char name[WUBU_GGUF_NAME_MAX];
     extern int g_tensor_naming;
     const char *prefix = (g_tensor_naming == 1) ? "model.layers" : "blk";
 

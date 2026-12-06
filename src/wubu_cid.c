@@ -5,6 +5,7 @@
  * without padding, and base58btc.  Base16 is trivial enough to inline.
  */
 #include "wubu_cid.h"
+#include "wubu_std.h"
 
 #include <string.h>
 #include <stdio.h>
@@ -130,7 +131,7 @@ static long base58_encode(const uint8_t *in, size_t len, char *out)
     while (zeros < len && in[zeros] == 0) zeros++;
 
     /* Worst case log(256)/log(58) ~= 1.37 bytes per input byte. */
-    char tmp[256];
+    char tmp[WUBU_LINE_CAP];
     size_t o = 0;
     for (size_t i = zeros; i < len; i++) {
         unsigned carry = in[i];

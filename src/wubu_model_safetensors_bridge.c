@@ -188,7 +188,7 @@ int wubu_model_init_safetensors_ssd(wubu_model_t *m, const char *path,
      * instead, which every layer has. */
     int nL = 0;
     for (int l = 0; l < 512; l++) {
-        char qn[256];
+        char qn[WUBU_ST_NAME_MAX];
         tn(qn, sizeof(qn), "model.language_model.layers.%d.input_layernorm.weight", l);
         if (!wubu_shard_has(sc, qn)) break;
         nL = l + 1;
@@ -221,7 +221,7 @@ int wubu_model_init_safetensors_ssd(wubu_model_t *m, const char *path,
     m->layers = (wubu_layer_t *)calloc((size_t)nL, sizeof(wubu_layer_t));
     if (!m->layers) { st_close(st); return -1; }
 
-    char nm[256];
+    char nm[WUBU_ST_NAME_MAX];
     for (int l = 0; l < nL; l++) {
         wubu_layer_t *ly = &m->layers[l];
         /* Hybrid: layer_types[l]==0 -> linear_attention (SSM+GQA),
@@ -231,7 +231,7 @@ int wubu_model_init_safetensors_ssd(wubu_model_t *m, const char *path,
         if (ad->is_hybrid && l < 256)
             ssm_layer = (ad->layer_types[l] == 0);
         else if (!ad->is_hybrid) {
-            char qn[256];
+            char qn[WUBU_ST_NAME_MAX];
             snprintf(qn, sizeof(qn),
                      "model.language_model.layers.%d.self_attn.q_proj.weight", l);
             ssm_layer = !wubu_shard_has(sc, qn);
@@ -616,7 +616,7 @@ int wubu_model_apply_lora(wubu_model_t *m, const char *adapter_path,
 
     for (int l = 0; l < m->n_layers; l++) {
         wubu_layer_t *ly = &m->layers[l];
-        char an[256], bn[256];
+        char an[WUBU_ST_NAME_MAX], bn[WUBU_ST_NAME_MAX];
         /* q_proj */
         tn(an, sizeof(an), "model.language_model.layers.%d.self_attn.q_proj.lora_A.weight", l);
         tn(bn, sizeof(bn), "model.language_model.layers.%d.self_attn.q_proj.lora_B.weight", l);

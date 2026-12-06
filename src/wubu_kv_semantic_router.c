@@ -8,12 +8,13 @@
  * WaefreBeorn Umbrella License v3.0
  */
 #include "wubu_kv_semantic_router.h"
+#include "wubu_std.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
 
 struct wubu_kv_router {
-    char                   root[256];
+    char                   root[WUBU_PATH_CAP];
     const char            **paths;
     int                     n_paths;
     wubu_kv_hyperbolic_cfg_t cfg;

@@ -11,6 +11,7 @@
  */
 #define _POSIX_C_SOURCE 200809L
 #include "wubu_kv_styx.h"
+#include "wubu_std.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -18,7 +19,7 @@
 
 /* ---- tiny slab allocator for metadata handles ------------------- */
 typedef struct kv_meta_slab {
-    char path[256];
+    char path[WUBU_PATH_CAP];
     void  *kv_ptr;
     size_t kv_bytes;
     struct kv_meta_slab *next;

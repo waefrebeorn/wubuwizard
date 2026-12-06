@@ -21,6 +21,7 @@
  */
 #define _POSIX_C_SOURCE 200809L
 #include "wubu_kvfs.h"
+#include "wubu_std.h"
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
@@ -242,7 +243,7 @@ int wubu_kvfs_unmount(wubu_kvfs_t *fs, const char *path) {
 static const wubu_kvfs_mount_t *find_mount(const wubu_kvfs_t *fs,
                                                const char *path) {
     if (!fs || !path || !*path) return NULL;
-    char buf[256];
+    char buf[WUBU_PATH_CAP];
     size_t plen = strlen(path);
     if (plen >= sizeof(buf)) return NULL;
     memcpy(buf, path, plen + 1);

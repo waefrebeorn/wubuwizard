@@ -27,7 +27,7 @@
 #endif
 
 /* ============ Tensor name helper ============ */
-static char tn_buf[256];
+static char tn_buf[WUBU_GGUF_NAME_MAX];
 #define TN(fmt, i) (snprintf(tn_buf, sizeof(tn_buf), fmt, i), tn_buf)
 
 /* ============ Layer initialization ============ */

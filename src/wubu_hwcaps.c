@@ -3,6 +3,7 @@
  * See header. Self-contained C11. Raw CPUID, no third-party deps.
  */
 #include "wubu_hwcaps.h"
+#include "wubu_std.h"
 #include <string.h>
 #include <stdio.h>
 
@@ -85,7 +86,7 @@ int wubu_hwcaps_has(uint32_t flag) {
 }
 
 const char *wubu_hwcaps_str(const wubu_hwcaps_t *h) {
-    static char buf[256];
+    static char buf[WUBU_LINE_CAP];
     snprintf(buf, sizeof(buf),
         "SIMD=%dbit lanes=%d L1=%dB L2=%dB L3=%dB cl=%d [%s]",
         h->simd_bits, h->simd_lanes, h->l1_bytes, h->l2_bytes,
