@@ -21635,3 +21635,43 @@ chunk counter, `chunk_size` 16 rows (64 when either side is 1), and `nchunk0*nch
 dynamically and none waits on the slowest chunk. Our `in2_moe_expert_one` is instead called from a plain serial loop at
 `fwd.c:8262`; its inner GEMM threads statically. That difference is what to test next, but the bandwidth measurement above
 says the expected gain is bounded -- the ceiling is the codec, not the schedule.
+### The Vulkan MoE chain runs, and then declines every ty19 layer on a stale cache entry
+
+Turned the chain on to see whether the card can carry the expert matmul (`IN2_MOE_CHAIN=1 IN2_MOE_CHAIN_DBG=1`):
+
+    CHAINRC rc=0  ty=22 ... dn_rows=294912      <- a layer whose gate_up is ty22: the chain SUCCEEDS
+    CHAINRC rc=-10 ty=19 ... dn_rows=294912     <- every ty19 layer: declined, counter "dnentry"
+
+`-10` is `wubu_vk_lane.c:2130/2144`: the down tensor's resident entry does not match the request. The `CHAINMISS` line
+names it, and it is not the ty40 case the code comment blames:
+
+    CHAINMISS dn_id=5973300672 have{ty=17 n_in=2304 n_rows=294912} want{ty=42 n_in=1152 n_rows=294912}
+    CHAINMISS dn_id=6776181696 have{ty=22 n_in=2304 n_rows=294912} want{ty=42 n_in=1152 n_rows=294912}
+    CHAINMISS dn_id=7531271616 have{ty=22 n_in=2304 n_rows=294912} want{ty=42 n_in=1152 n_rows=294912}
+    CHAINMISS dn_id=8171363776 have{ty=22 n_in=2304 n_rows=294912} want{ty=42 n_in=1152 n_rows=294912}
+
+The entry already cached under that id holds **another tensor's type and width** -- ty17/ty22 at `n_in=2304` where the down
+wants ty42 at `n_in=1152`. So the id space is colliding (or a previous visit staged the same id from a different tensor) and
+the lane's own consistency check is correctly refusing to run with it. The fix is the cache key, not the shader: include the
+type and `n_in` in the key so two tensors cannot share a slot, and let the check stay as the last line of defence.
+
+With the chain forced on, 4 tokens took **~50 s** against ~1 s with it off, and one attempt ran past 300 s until killed, so
+the path is currently 10-50x slower than the CPU it is meant to replace. It is wired and partly correct -- not usable.
+
+### The peers' 1,200 tok/s, and what it actually implies for this laptop
+
+Two posts, twelve hours apart, on the same model:
+
+- **YASAKANI v0.6.3**: Qwen4-35B-A3B, prefill 12,285 tok/s, **decode 1,209 tok/s**, input reads ~3x faster, generation
+  +47 %, and it fixes "prefetch not firing" and 16 GB-RAM load failures.
+- **satellitedown**: "Qwen 4 35B at **1193 tokens per second single stream**", plus an abliterated variant.
+
+1,200 tok/s on a 35B MoE means ~0.83 ms/token, and a top-8 of 256-expert token still touches several hundred MB of expert
+weights, so those figures require ~1 TB/s of memory -- i.e. HBM (B200/MI300 class), not a laptop. They are not a target
+for an 8 GB RTX 5050; they are a demonstration of what the same design does when the weights are **on the card**.
+
+What they do tell us is the shape of our own gap. This engine reads ~424 MB per token and achieves 4.6-5.2 GB/s from the
+page cache. A measured VRAM bandwidth number for this GPU is the next instrument to add -- until then the honest statement
+is that the card's memory path is the only one that can plausibly close a 50x gap, which matches every earlier entry and
+the standing "VULKAN GPU WINS ALWAYS". The order of work follows: fix the chain's cache key (-10), then measure the chain
+against the CPU path on equal footing, then take the VRAM bandwidth number the ceiling argument needs.
