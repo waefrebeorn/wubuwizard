@@ -4,19 +4,21 @@ Written 2026-12-05 after the staging measurements. Everything here has a measure
 
 ## The problem in one line
 
-A token needs **424 MB** of expert weights (24 layers x top-8 of 128 experts, ~2.2 MB each). The lane moves **9.68 GB**
-to deliver it, because it repacks every tensor in full -- and repacking runs on the host, at ~2.8 GB/s, inside the lane's
-global mutex.
+A token needs **319 MB** of expert weights -- measured, not estimated: 24 layers x 8 experts x (995,328 B gate_up +
+663,552 B down), the sizes `stage_pack` itself reports. The lane moves **9.68 GB** to deliver it, because it repacks every
+tensor in full, and repacking runs on the host at ~2.8 GB/s inside the lane's global mutex.
 
 ## The numbers we have
 
 | quantity | value | how |
 |---|---|---|
-| weight bytes a token needs | 424 MB | 24 x 8 x 2.2 MB |
+| weight bytes a token needs | **319 MB** | `tools/gguf_gather`: 24x8x(995,328+663,552) |
 | weight bytes the chain stages | 9.68 GB | `stage_pack` sum, one token |
 | host repack throughput | ~2.8 GB/s | 9.68 GB in ~3.5 s |
 | device upload throughput | ~20 GB/s | lane counter: 0.467 s for 9.68 GB |
 | mmap streaming (1 thread) | 19.59 GB/s | `tools/gguf_randbw` SEQ, whole 8.49 GB |
+| **gather, full memcpy, warm** | **13.4 GB/s = 23.7 ms/token** | `tools/gguf_gather`, reps 1-4 |
+| gather, cold (first touch) | 8.0 GB/s = 39.8 ms/token | same, rep 0 |
 | CPU decode | 93 ms/token | oracle-exact default, 10.76 tok/s |
 | chain, 1 thread | ~2.3 s/token | OMP=1, 2 tokens in 4.7 s |
 | chain, 24 threads | 104 s (2 tokens) | lock convoy, 22x worse than 1 |
@@ -53,13 +55,15 @@ runs per visit, over all 128 experts, on the host, under a global mutex.
 ## The plan
 
 1. **Raw upload path for the routed set.** Gather the 8 expert slabs (11 MB gate_up + 5 MB down per layer) from the mmap
-   into a host-cached staging buffer with `memcpy` -- no transform -- and upload. Measured primitives: gather 19.6 GB/s,
-   upload 20 GB/s, so 424 MB/token is **~21 ms + ~21 ms**, against 93 ms on the CPU.
+   into a host-cached staging buffer with `memcpy` -- no transform -- and upload. Measured primitives: **gather 13.4 GB/s
+   = 23.7 ms** (`tools/gguf_gather`, warm; 39.8 ms cold) and upload ~20 GB/s = ~16 ms, so **~40 ms/token against 93 ms on
+   the CPU** -- 2.3x single-stream before any GPU compute is counted.
 2. **A `DATA_A_IQ1_S`-style shader variant** that reads the raw 34-byte block, transcribed from the llama.cpp fragment
    above (grid lookup + bitfieldExtract + 3-bit scale). This is the piece that makes step 1 possible.
 3. **Keep the CPU as the parity reference.** Every step is gated on the oracle sequence
    (`... 6085 140133 2369 68014 18035 24749 ...`), not on "it ran".
-4. **Batch is where the win multiplies.** One 424 MB read serves a verify batch of 8: ~5.6 ms/token amortised. The
+4. **Batch is where the win multiplies.** One 319 MB read serves a verify batch of 8: **~3 ms/token** amortised (24 ms / 8),
+   well under the 12 ms a token costs the CPU at 8x. The
    existing `IN2_LOOKUP` already drafts K=8-16; it currently loses only because the verify step is slow.
 
 ## What is explicitly NOT the plan
