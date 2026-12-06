@@ -21004,3 +21004,40 @@ What that means for the plan, corrected:
 
 Recorded because the previous entry's own arithmetic ("not arithmetic, not bandwidth") was refuted by a probe that already existed
 in the lane and was not run first. The probe was one environment variable away, and the conclusion was written before it.
+### The Vulkan NVFP4 down is correct and 34x slower -- and the kernel is not why
+
+The user's directive is that the GPU wins always, so the down projection belongs on the card. It has a Vulkan lane (`nv4b = (ty_dn
+== 40) && getenv("IN2_DN_UNION_VK")`, added when CUDA was removed from the tree) and it is **numerically right**: the oracle gate
+passes 15/15 with it on. The problem is speed.
+
+    cpu down   88.9 ms/token
+    vk down  2972.7 ms/token     (0.030x -- thirty-four times slower)
+
+Before touching the shader, two pathologies in its inner loop were identified by inspection and both are real:
+
+1. `kv[16]` -- the FP4 E2M1 table -- was a private array indexed dynamically (`kv[b0 & 0xF]`). On desktop GPUs that is local
+   memory, i.e. a load per weight.
+2. `act8()` read the int8 activation from **global** memory once per element, even though every row in a workgroup dots the same
+   activation words.
+
+Both were fixed: the table is now computed (`fp4v()`, four selects), and the activation is staged once per workgroup into shared
+memory. Measured result:
+
+    before  3127.6 ms/token   per_rt 2802 us
+    after   2972.7 ms/token   per_rt 2595 us     (5 %)
+
+**Five per cent.** So the diagnosis was wrong in the same way the previous entry's was: the inner loop is not the cost. The
+arithmetic says so loudly -- 8 selects over 2.65 M weights is about 4 us of ALU, and a 12 MB weight stream at 250 GB/s is 48 us,
+against a measured ~23 ms per dispatch (24 NVFP4 dispatches a token at a 630 ms/token wait total, the other 218 dispatches at 378 us
+account for only 82 ms of it). Twenty-three milliseconds for work whose arithmetic is microseconds is not a kernel problem; it is
+the host path around that lane.
+
+The two shader fixes are kept -- they are strictly better and they compile -- but they are not the answer and the default is
+untouched: the NVFP4 down lane stays **opt-in** (`IN2_DN_UNION_VK`), because a lane that turns 88 ms into 2972 ms must not be
+anyone's default, however correct it is. The gate passes 15/15 without it, as before.
+
+Next, and it is a host-path question rather than a shader one: what does `wubu_vk_iq_group_union` do per call for NVFP4 that costs
+23 ms -- a weight-slab copy, an allocation, a dequant fallback that runs alongside the GPU path, or a synchronisation that
+serialises with the rest of the queue. `per_rt` rising from 378 us to 2595 us for **every** dispatch in the run, not just the
+NVFP4 ones, says the queue is being stalled by something that lane does -- which is a different and more tractable suspect than
+the kernel.

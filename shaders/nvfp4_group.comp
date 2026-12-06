@@ -29,14 +29,28 @@ layout(push_constant) uniform PC { uint n_out; uint nblk; uint n_exps; } pc2;
 
 shared float gpart[WG];
 
-const float kv[16] = float[16](0.0, 1.0, 2.0, 3.0, 4.0, 6.0, 8.0, 12.0,
-                               0.0, -1.0, -2.0, -3.0, -4.0, -6.0, -8.0, -12.0);
+/* FP4 E2M1 magnitudes COMPUTED, not looked up. A 16-entry array indexed dynamically is a private array with dynamic
+ * indexing on every desktop GPU, i.e. local memory: one load per weight. The observable is throughput -- 1.5 MB per
+ * expert taking 2.8 ms, 0.53 GB/s, is what local-memory traffic looks like. The table is 0,1,2,3,4,6,8,12 and its
+ * negatives, which is four selects. */
+float fp4v(uint idx)
+{
+    const uint m = idx & 7u;
+    const float mag = (m == 0u) ? 0.0 : (m == 1u ? 1.0 : (m == 2u ? 2.0 : (m == 3u ? 3.0 : (m == 4u ? 4.0
+                    : (m == 5u ? 6.0 : (m == 6u ? 8.0 : 12.0))))));
+    return (idx < 8u) ? mag : -mag;
+}
+
+/* The int8 activation, staged once per workgroup: every row here dots the SAME activation words, so a global load per
+ * element was the second load per weight in the inner loop. */
+#define SACT_WORDS 1024u
+shared int sact[SACT_WORDS];
 
 int act8(uint gidx, uint e)
 {
     /* Byte (e & 3) of the word, sign extended. Shifting the low byte in and back out ignores the other three, which still
      * produces finite answers -- it is the quarter-sample-of-the-right-activation bug, not a crash. */
-    const uint word = uint(a[gidx * 8u + (e >> 2u)]);
+    const uint word = uint(sact[gidx * 8u + (e >> 2u)]);
     return int(word << (24u - 8u * (e & 3u))) >> 24;
 }
 
@@ -61,10 +75,10 @@ float one_block(uint blk, uint b, uint gb)
             for (uint j = 0u; j < 4u; ++j) {
                 const uint b0 = (u0 >> (j * 8u)) & 0xFFu;
                 const uint b1 = (u1 >> (j * 8u)) & 0xFFu;
-                part += kv[b0 & 0xFu] * float(act8(gidx, e0 + j))
-                      + kv[b0 >> 4u]   * float(act8(gidx, e0 + 8u + j))
-                      + kv[b1 & 0xFu] * float(act8(gidx, e0 + 4u + j))
-                      + kv[b1 >> 4u]   * float(act8(gidx, e0 + 12u + j));
+                part += fp4v(b0 & 0xFu) * float(act8(gidx, e0 + j))
+                      + fp4v(b0 >> 4u)   * float(act8(gidx, e0 + 8u + j))
+                      + fp4v(b1 & 0xFu) * float(act8(gidx, e0 + 4u + j))
+                      + fp4v(b1 >> 4u)   * float(act8(gidx, e0 + 12u + j));
             }
             acc += part * d[s];
         }
@@ -89,6 +103,11 @@ void main()
     const uint b0 = lane * q;
     const uint b1 = (lane == uint(SPLIT) - 1u) ? nblk : (lane + 1u) * q;
     float acc0 = 0.0, acc1 = 0.0;
+    {   /* one pass for the whole workgroup: 8 words per 64-element block */
+        const uint nw = min(nblk * 8u, SACT_WORDS);
+        for (uint i = tid; i < nw; i += WG) sact[i] = a[i];
+        barrier();
+    }
     uint b = b0;
     for (; b + 2u <= b1; b += 2u) { acc0 += one_block(sbase + b, b, gb); acc1 += one_block(sbase + b + 1u, b + 1u, gb); }
     for (; b < b1; ++b) acc0 += one_block(sbase + b, b, gb);
