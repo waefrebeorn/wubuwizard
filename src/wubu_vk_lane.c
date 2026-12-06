@@ -794,11 +794,16 @@ static entry *cache_upload(int64_t id, const void *rows, int ty, int n_rows, int
          * so the error it adds is small next to the IQ4_XS error already in the model -- and it is measured against the
          * engine's own logits gate, not asserted. */
         if (!dequantize_iq4_xs_row) goto done;
-        float *tmp = malloc((size_t) n_in * sizeof(float));
-        if (!tmp) goto done;
         {
             const unsigned char *base = rows;
             const int rb23 = (n_in / gguf_block_elems(GGML_TYPE_IQ4_XS)) * gguf_block_bytes(GGML_TYPE_IQ4_XS);
+            /* Rows are independent and write disjoint slices; the old serial loop made the first head call cost
+             * ~1 s of dequant+requant on one core (measured: DN+VK_HEAD was 1.0 s SLOWER than DN-only despite
+             * removing 1.0 s of CPU head matvec). Per-thread scratch, same pattern as the IQ repack. */
+            #pragma omp parallel if (n_rows > 512)
+            {
+            float tmp[n_in];   /* per-thread scratch (n_in <= VK_LANE_MAX_IN); no allocation failure path */
+            #pragma omp for schedule(static)
             for (int r = 0; r < n_rows; ++r) {
                 dequantize_iq4_xs_row(base + (size_t) r * (size_t) rb23, tmp, (long long) n_in);
                 int32_t *dstw = pw + (size_t) r * wpr;
@@ -823,25 +828,33 @@ static entry *cache_upload(int64_t id, const void *rows, int ty, int n_rows, int
                     }
                 }
             }
+            }
         }
-        free(tmp);
     } else if (ty == 12 || ty == 13 || ty == 14) {
         /* Q4_K / Q5_K / Q6_K: affine int8 via src/wubu_k_repack.c, whose layouts were checked against the engine's own
          * K-quant dot at rel 4.0e-7 / 2.0e-6 / 1.8e-7 (IN2_KPARITY) before any of this was wired. */
         const unsigned char *base = rows;
         const int bb = gguf_block_bytes(ty);   /* Q4_K/Q5_K/Q6_K bytes belong to gguf_reader.c, not to a ladder here */
         const long rb = (long) (n_in / gguf_block_elems(ty)) * bb;
-        int8_t *qrow = malloc((size_t) n_in);
-        float *abrow = malloc((size_t) nblk * 4 * sizeof(float));
-        if (!qrow || !abrow) { free(qrow); free(abrow); goto done; }
+        /* Rows independent, disjoint writes: parallel with per-thread VLA scratch (the serial loop charged the
+         * first call full price; same defect class as the ty23 repack above). */
+        int fail23 = 0;
+        #pragma omp parallel if (n_rows > 512)
+        {
+        int8_t qrow[n_in];
+        float abrow[nblk * 4];
+        #pragma omp for schedule(static)
         for (int r = 0; r < n_rows; ++r) {
             if (!wubu_k_repack(base + (size_t) r * (size_t) rb, ty, n_in, qrow, abrow)) {
-                free(qrow); free(abrow); goto done;
+                #pragma omp atomic write
+                fail23 = 1;
+                continue;
             }
             memcpy(pw + (size_t) r * wpr, qrow, (size_t) n_in);
             memcpy(ps + (size_t) r * (size_t) nblk * 4, abrow, (size_t) nblk * 4 * sizeof(float));
         }
-        free(qrow); free(abrow);
+        }
+        if (fail23) goto done;
     } else {
         const unsigned char *base = rows;
         const int rb = (n_in / gguf_block_elems(GGML_TYPE_Q8_0)) * gguf_block_bytes(GGML_TYPE_Q8_0);
@@ -850,6 +863,7 @@ static entry *cache_upload(int64_t id, const void *rows, int ty, int n_rows, int
          * assembled each 4-byte word from four int8 loads and paid ~1.5 s for the 85 dense tensors (476 MB), which
          * landed inside the kv phase timer on the first token. A Q8_0 block is [f16][32 int8], i.e. exactly eight
          * 32-bit words after the scale, so the payload is eight dword copies and the scale is one f16 widening. */
+        #pragma omp parallel for schedule(static) if (n_rows > 512)
         for (int r = 0; r < n_rows; ++r) {
             const unsigned char *row = base + (size_t) r * (size_t) rb;
             int32_t *dstw = pw + (size_t) r * wpr;
