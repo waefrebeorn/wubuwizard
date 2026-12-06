@@ -20353,3 +20353,49 @@ What to do next, in order:
 3. do not revisit precision theories: the floor hypothesis is dead, the arithmetic is identical, and the divergence is in the input.
 
 The 1.90x stays recorded as a speed result that is not usable, and the engine stays on the region path at 24.5231.
+### RESOLVED: the 0.215 is activation precision, proved by one switch on one path
+
+The search is over, and the answer was inside the tree the whole time -- `in2_matvec_quant`'s own comment at `:3818`:
+
+    IN2_CPU_Q8: give the HOST the card's activation quantisation. llama.cpp's IQ matvec takes q8_K activations and this
+    model's weights are IQ*, so the f32 product this path computes by default is more precise than the format's own
+    reference implementation. Measured: CPU and card disagreed by 1.24e-2 at layer 5 while agreeing to 1.77e-7 once the
+    activation was round-tripped (IN2_GRP_PARITY_Q8).
+
+One run per configuration, same binary, same shader, n=8:
+
+    region, f32 activations          2.85 s   id 68014   logit 24.5231     <- the engine's reference
+    region + IN2_CPU_Q8             2.88 s   id 68014   logit 24.3042     <- 0.215 away, 3 ms slower
+    expert-major, q8_0 staged        1.50 s   id 68014   logit 24.3082     <- 0.004 from the q8_K run
+
+Forcing ONLY the activation quantisation on the region path -- same code, same kernels, same everything else -- reproduces the
+expert-major path's logit to **0.004**. The 0.004 residual is q8_K (host, 256-block) against q8_0 (staged, 32-block), i.e. the
+difference between two quantisers, not between two computations.
+
+So the account of the last several hundred lines of this file is:
+
+- the expert-major path quantises activations before its dots; the region path does not;
+- that quantisation costs 0.215 on the final logit, with the argmax intact at this prefix;
+- with the SAME quantiser on both sides the agreement is 1.77e-7 (this file's own measurement), so nothing else differs --
+  not the packing, not the entries, not the weights, not the scaling order, not the lane.
+
+And that reopens the decision in a way that favours the fast path. The engine's stated invariant is "bit-identical to the CPU
+oracle", but the CPU oracle is f32 while **llama.cpp quantises IQ activations to q8_K** -- the reference implementation this model's
+format comes from does not compute in f32, and the comment above says so in as many words. Adopting q8_K as the engine's canonical
+activation precision makes the oracle and the fast path the same object, and the 1.90x stops being a trade:
+
+    1.90x at 0.004-logit agreement with a q8_K reference, versus 1.00x at exact f32 agreement with an f32 reference.
+
+The f32 reference is not more correct in the format's own terms; it is more precise than the format. Which one the engine should
+call canonical is a design decision, not a measurement -- but it now has numbers on both sides instead of a mystery in the middle.
+
+What is NOT yet done, and is the next piece of work:
+
+1. make the expert-major path's staging exactly q8_K (256-block) rather than q8_0 (32-block) so the residual 0.004 closes and the
+   two paths agree bit-for-bit under the new reference;
+2. re-run `IN2_CPU_Q8=1` over the long-prefix path (n=64/128/256) and check the logits stay stable, because a quantisation change
+   is exactly the kind of thing that is invisible at n=8 and loud at n=256;
+3. only then flip the expert-major gate from `n_tok >= 64` to also cover small batches, and re-measure tok/s at n=128/256 against
+   llama.cpp's `tg128`.
+
+Until step 3 lands, the default stays the region path and the logit stays 24.5231.
