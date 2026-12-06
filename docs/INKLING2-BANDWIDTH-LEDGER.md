@@ -20617,3 +20617,49 @@ the binary, not only on `--rebuild`. A gate that can silently test a binary from
 
 Next: bisect the grouped gate_up lane against the CPU oracle at one expert, one token -- now with a gate that proves the tree it
 built, and with the knowledge that the CPU side is correct, which makes the CPU the oracle rather than a comparison subject.
+### PROOF: the lane's wrong tokens are its quantised gate_up activation -- reproduced bit-for-bit on the CPU
+
+The previous entry showed the Vulkan lane is the sole source of divergence and the CPU is oracle-exact. This entry identifies the
+mechanism with a causal match rather than an inference.
+
+`IN2_CPU_Q8` makes the CPU quantise its activations before its dots (q8_K for ty 19, q8_0 for ty 40/42, mirroring the staged
+paths). With the GPU disabled there is no lane, no shader and no Vulkan call in the picture -- just the CPU dotting quantised
+activations instead of f32 ones. Gate:
+
+    IN2_NO_GPU=1                        GATE PASS 15/15
+    IN2_NO_GPU=1 IN2_CPU_Q8=1           GATE FAIL  371 151451 149879 149876 220 36838 182189 149933 220 50843 11 149984 149933 151534 149919
+    IN2_NO_GPU=1 IN2_EXPERT_Q8=1        GATE PASS 15/15
+    IN2_NO_GPU=1 IN2_CPU_Q8=1 EXPERT_Q8  GATE FAIL  371 151451 149879 149876 220 36838 182189 149933 220 50843 11 149984 149933 151534 149919
+
+and the lane's own failing stream, from the previous entry:
+
+    as-built (lane active)              FAIL  371 151451 149879 149876 220 36838 182189 149933 220 50843 11 149984 149933 151534 149919
+
+**The two streams are identical.** The CPU, with exact arithmetic and no GPU involvement whatsoever, produces the same twelve
+wrong tokens the Vulkan lane produces, as soon as its activation is quantised. So:
+
+- the lane's arithmetic is fine -- this file already knew that (`IN2_GRP_PARITY_Q8` agrees to 1.77e-7 once both sides share a
+  quantiser);
+- the lane's shader, indexing, packing and scaling are all fine, because quantising the activation on a different machine with
+  different code reproduces the failure exactly;
+- the defect is **the int8 activation quantisation on the gate_up**, and nothing else.
+
+`IN2_EXPERT_Q8` passes on its own, which tells us the DOWN's q8_0 activation is not sensitive at this length -- the gate_up is,
+because it is the larger tensor feeding an activation, so its relative error compounds into the gate/silu product.
+
+This is also the answer to what to build. Upstream Vulkan compiles its matvec per activation type (`DATA_A_F32/F16/BF16`) and
+never quantises activations; the CPU IQ kernels take q8_K because a CPU cannot afford f32 weight traffic. This engine put the
+CPU's compromise on the GPU, which has the bandwidth for f32 activations and does not need the compromise. The fix is therefore
+not a precision trade to be accepted or refused -- it is putting back the precision the GPU can afford:
+
+1. give `shaders/iq1s_group.comp` a float activation binding and drop the `as_[g+ib]` int8 path for it (`grp()` becomes
+   `(float_dot + delta * float_sum) * dl` with the activation read directly);
+2. stage the raw activation in `wubu_vk_lane.c` instead of packing it to int8;
+3. verify with `IN2_GRP_PARITY` against the CPU f32 row -- the target is the 1.77e-7 the file already achieved with a shared
+   quantiser, now without sharing one;
+4. then the oracle gate, which is the only number that matters and which now, for the first time in this segment, builds from
+   the tree it is testing.
+
+Until that lands, `IN2_NO_GPU=1` is the only oracle-exact configuration and the lane is known-wrong at decode length. The
+engine's headline 9.65 tok/s was measured with a lane that emits the wrong token stream; the honest speed number for the
+correct engine is whatever `IN2_NO_GPU=1` measures, and no speed claim may be made from a configuration that fails the gate.
