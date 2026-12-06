@@ -82,6 +82,7 @@ static int in2_f16_dispatch_m(long long ident, const void *w, long long wbytes,
  * address is tested in the gate, so a build without the lane takes the CPU path and says nothing. */
 extern int wubu_vk_q8_matvec(long long, const void *, int, int, const float *, float *) __attribute__((weak));
 extern void wubu_vk_stats(long *, long *, long *, double *, double *) __attribute__((weak));
+extern int wubu_vk_ready(void) __attribute__((weak));
 extern int wubu_vk_matvec(long long, const void *, int, int, int, const float *, float *) __attribute__((weak));
 extern int wubu_vk_matvec_multi(long long, const void *, int, int, int, const float *, int, float *) __attribute__((weak));
 extern int wubu_vk_matvec_tiled(long long, const void *, int, int, int, const float *, int, float *) __attribute__((weak));
@@ -1852,13 +1853,48 @@ static int in2_f16_dispatch_m(long long ident, const void *w, long long wbytes,
 
 /* Batched f16 dense GEMM: the whole prompt in one call. Returns 1 if it computed Y[nt][n_out]. */
 
+/* Vulkan twin of wubu_cuda_moe_batch. The CUDA init below is the only thing that ever set in2_gpu_state = 1, so on a
+ * box with no CUDA DLL every `in2_gpu_state == 1` branch stayed dark -- lane 2, the resident expert path and the q2_0
+ * group all gated on a backend that is not present here, while the Vulkan lane was up and dispatching. The lane takes a
+ * host pointer plus explicit geometry, so it can serve the same contract: one submit per expert, and because the id is
+ * the slab's own address each expert lands in the lane's cache under its own key instead of the whole tensor being
+ * re-packed every visit. */
+static int in2_vk_moe_batch(int type, const void *const *w, int n_exp, size_t wbytes_each,
+                            const void *act, int act_bytes, float *y, int K, int n_rows)
+{
+    (void) wbytes_each;
+    if (act_bytes != K * (int) sizeof(float)) return -1;   /* q8-block activations stay on the CPU path */
+    const float *x = (const float *) act;
+    for (int k = 0; k < n_exp; ++k) {
+        const int64_t id = (int64_t) 0xAB0000000000LL | (int64_t) (((uintptr_t) w[k] >> 6) & 0xFFFFFFFFFFFFLL);
+        if (wubu_vk_matvec(id, w[k], type, n_rows, K, x, y + (size_t) k * (size_t) n_rows) != 0) return -1;
+    }
+    return 0;
+}
+
+static void in2_gpu_init_vk(void)
+{
+    if (!wubu_vk_ready()) return;
+    in2_gpu_state = 1;
+    in2_gpu_batch_fn = (void *) in2_vk_moe_batch;
+    if (getenv("IN2_REACH")) fprintf(stderr, "GPUBACKEND vulkan lane ready -> in2_gpu_state=1\n");
+}
+
+/* The lane comes up on first matvec, long after this init runs, so readiness has to be sampled at the point of use --
+ * at load time wubu_vk_ready() is still 0 and the fallback above would never fire. */
+static int in2_gpu_ready(void)
+{
+    if (in2_gpu_state != 1 && wubu_vk_ready && wubu_vk_ready()) in2_gpu_init_vk();
+    return in2_gpu_state == 1;
+}
+
 static void in2_gpu_init(void)
 {
     if (in2_gpu_state) return;
     in2_gpu_state = -1;
     const char *nm = getenv("IN2_CUDA_DLL");
     HMODULE h = LoadLibraryA(nm && nm[0] ? nm : "wubu_cuda.dll");
-    if (!h) return;
+    if (!h) { in2_gpu_init_vk(); return; }
     in2_gpu_res_fn = (void *) (size_t) GetProcAddress(h, "wubu_cuda_resident_matvec");
     in2_gpu_res_id_fn = (void *) (size_t) GetProcAddress(h, "wubu_cuda_resident_matvec_id");
     in2_gpu_batch_fn = (void *) (size_t) GetProcAddress(h, "wubu_cuda_moe_batch");
@@ -7768,6 +7804,7 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
         /* Batched expert gate_up: gather the layer's active slabs and issue ONE matvec for all of them. Opt-in because
          * it changes the hottest loop in the model; the per-expert path below stays the default and the fallback. */
         if (getenv("IN2_MOE_BATCH") && got > 1) {
+
             const int ty_b = (L->gate_up.info) ? L->gate_up.info->ggml_type : -1;
             in2_gpu_init();
             /* ty19 (IQ1_S) added: six of the 88 expert tensors and the biggest ones. Its kernel dots floats, so the
@@ -7775,7 +7812,11 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
             const int ty19_b = (ty_b == 19);
             /* IN2_LANE_SUB must be testable without the batch entry: this build's in2_gpu_init() is the no-CUDA stub, so
              * in2_gpu_state is -1 and every line below was unreachable -- the lane could not be measured at all. */
-            if (getenv("IN2_LANE_SUB") || ((ty_b == 16 || ty_b == 22 || ty19_b) && in2_gpu_state == 1 && in2_gpu_batch_fn)) {
+            if (getenv("IN2_REACH")) { static int _l2d = 0; if (_l2d++ == 0)
+                fprintf(stderr, "LANE2GATE il=%d got=%d ty_b=%d ty19_b=%d gpu_state=%d batch_fn=%p lane_sub=%d\n",
+                        il, got, ty_b, ty19_b, in2_gpu_state, (void *) in2_gpu_batch_fn,
+                        getenv("IN2_LANE_SUB") != NULL); }
+            if (getenv("IN2_LANE_SUB") || ((ty_b == 16 || ty_b == 22 || ty19_b) && in2_gpu_ready() && in2_gpu_batch_fn)) {
                 const size_t rb_b = (size_t) gguf_raw_size(ty_b, d);
                 const size_t wb_b = rb_b * (size_t) (2 * DFF);
                 const void **srcs = (const void **) calloc((size_t) got, sizeof(void *));

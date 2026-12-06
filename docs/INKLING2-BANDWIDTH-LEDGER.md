@@ -21738,3 +21738,44 @@ small ones.
 
 Until that lands, the honest status of the Vulkan chain is: **correct 476/481, and 40x too slow purely because of staging
 granularity**, not because of the GPU, the shader or the driver.
+### Lane 2 is reachable at last -- and computes the wrong answer
+
+Every MoE visit in the default build went to lane 3 (the CPU per-expert loop): 4,224 of 4,224 for eight tokens. The gate
+that selects lane 2 reads
+
+    ((ty_b == 16 || ty_b == 22 || ty19_b) && in2_gpu_state == 1 && in2_gpu_batch_fn)
+
+and `in2_gpu_state = 1` was set in exactly one place: the **CUDA** init, which returns early when `wubu_cuda.dll` cannot be
+loaded. On this box it never can, so the flag stayed -1 forever and every `in2_gpu_state == 1` branch in the file (lane 2,
+the resident-expert path, the q2_0 group) was dark **while the Vulkan lane was up and dispatching**. That is the myopia in
+code form: the question "is a GPU present" was answered by asking a backend that is not the one we ship.
+
+Two changes: a Vulkan twin of the batched-MoE contract (`wubu_vk_matvec` takes a host pointer plus geometry, so each
+expert slab goes up under its own id), and lazy readiness, because the lane comes up on first matvec long after init runs.
+
+    GPUBACKEND vulkan lane ready -> in2_gpu_state=1
+    LANE2GATE il=0 got=8 ty_b=19 ty19_b=1 gpu_state=1 batch_fn=0x61fe01c4ccd0 lane_sub=0
+    REACH lane=2: 128 visits per token   (lane 3: 1280)
+
+**And it is wrong.** Same prompt, 15 tokens:
+
+    default (CPU):  9707 9707 9707 9707 68014 68025 220 16 13 220 6085 140133 2369 68014 18035 24749
+    lane 2 (Vulkan): 9707 ... 17 13 220 18 13 220 19 13 220 20 13 220 21 13 220
+
+The default path is unchanged by this work (ids identical before and after), so nothing regressed -- but the Vulkan MoE
+adapter is producing a different function, not a rounding difference, and it stays behind `IN2_MOE_BATCH=1` until it is
+right. Next suspects, in order: the id (my synthetic `0xAB..|addr>>6` can collide with a staged tensor), the `y` layout
+(`y + k*n_rows` assumes the caller wants eight independent slabs), and whether `wubu_vk_matvec` with ty19 expects the
+slab in the form `in2_expert_slab` produced.
+
+### CPU STINKY: the folder exists, and the law is written down
+
+`src/CPU_STINKY_DO_NOT_USE_ONLY_FOR_COSINE_MARH/` -- named by WaefreBeorn, verbatim: *"move all cpu code to a folder
+marked 'CPU STINKY DO NOT USE ONLY FOR COSINE MARH'"*. Its README records the rule (nothing in a shipping path may call
+anything in it) and says plainly why it does not yet hold all the CPU code: the Vulkan lane computes wrong tokens as of
+today, so the scalar path is still the only correct computation and moving it would delete the oracle along with the
+fallback.
+
+First resident: `wubu_numerical_audit.c` (round-trip / drift / cosine, used only by `tools/test_numerical_audit.c`).
+`make cpu_stinky_audit` builds and runs it from the new home -- **ALL NUMERICAL-AUDIT TESTS PASSED** -- and
+`make cpu_stinky_gate` fails if an audit symbol ever reaches the shipping engine (measured: 0 in `inkling_gen`).

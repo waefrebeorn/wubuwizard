@@ -1776,3 +1776,16 @@ VKD_SRC = tools/vk_dispatch_probe.c src/wubu_vk_lane.c src/wubu_k_repack.c src/d
           src/quantized_dot_generic.c src/wubu_dims.c src/wubu_wall.c src/wubu_iq_c11.c src/wubu_dims_gpu_stub.c
 vk_dispatch_probe: $(VKD_SRC) include/wubu_vk_lane.h
 	$(CC) $(CFLAGS) -Iinclude -Illama -o $@ $(VKD_SRC) $(LDFLAGS) -lpthread -lvulkan
+
+# CPU STINKY: reference-side numerics only -- see src/CPU_STINKY_DO_NOT_USE_ONLY_FOR_COSINE_MARH/README.md.
+# The audit is built from this folder and exists to be the reference side of a parity/cosine comparison.
+CPU_STINKY_DIR := src/CPU_STINKY_DO_NOT_USE_ONLY_FOR_COSINE_MARH
+cpu_stinky_audit: tools/test_numerical_audit.c $(CPU_STINKY_DIR)/wubu_numerical_audit.c src/wubu_kv_adaptive.c
+	$(CC) $(CFLAGS) -Iinclude -o /tmp/cpu_stinky_audit $^ $(LDFLAGS)
+	/tmp/cpu_stinky_audit
+
+# Fails if an audit symbol reached the shipping engine: the folder is a reference, never a dependency.
+cpu_stinky_gate: inkling_gen
+	@n=$$(nm -a inkling_gen 2>/dev/null | grep -c 'wubu_audit_'); \
+	echo "cpu_stinky_gate: audit symbols in inkling_gen = $$n"; \
+	[ "$$n" -eq 0 ] || { echo "FAIL: CPU STINKY code linked into the shipping binary"; exit 1; }
