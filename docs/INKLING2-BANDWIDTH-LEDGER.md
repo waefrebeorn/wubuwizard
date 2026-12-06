@@ -21939,3 +21939,20 @@ reused."* So a raw slot needs **no new descriptor set layout and no new pipeline
 3. an oracle gate -- the sequence `... 6085 140133 2369 68014 18035 24749 ...` -- before the slot is reachable by default.
 
 That is the whole remaining change, and every part of it reuses machinery that exists.
+### The raw kernel holds no block-size literal -- the lane supplies it
+
+`IQ1S_BLOCK_SIZE` does **not** exist in `gguf_reader.c`; my earlier statement that it did was wrong. The owner is
+`int gguf_block_bytes(int ggml_type)` (`include/gguf_reader.h:108`, "bytes per block, from gguf_raw_size itself"), with the
+layout documented at `gguf_reader.c:3210`: 2 (f16 d) + 32 (qs) + 16 (qh) = 50 bytes per 256 elements = 1.5625 bpw.
+
+A Python generator cannot call that function, so it must not invent the number either. Instead the stride travels:
+
+    lane: IQ_BLK(slot) = gguf_raw_size(ty, gguf_block_elems(ty))     [derived, never restated]
+      -> push constant pc.bb                                          [8 of the 64 reserved bytes were in use]
+      -> raw4()/rawd(): base = wb * pc.bb + (pc.bb - 48)
+
+The push-constant block reserves `iq_pc_bytes()` = 64 B while the packed kernels consume 8, so appending `uint bb;`
+changes no pipeline layout and no existing shader -- asserted in the generator rather than assumed. The only literal left
+in the raw kernel is `48`, and that is shader structure (3 `uvec4`), not a file-format fact.
+
+Recompiled after the change: **40,008-byte SPIR-V module, no diagnostics.**

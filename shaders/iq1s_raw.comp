@@ -26,7 +26,7 @@ layout(set = 0, binding = 2) readonly buffer Apack  { int   a[];  };   /* q8_0 a
 layout(set = 0, binding = 3) readonly buffer Ascale { float as_[]; };  /* one scale per 32-group */
 layout(set = 0, binding = 4) writeonly buffer Yout  { float y[];  };
 
-layout(push_constant) uniform PC { uint n_rows; uint nblk; } pc;
+layout(push_constant) uniform PC { uint n_rows; uint nblk; uint bb; } pc;
 
 /* 2048 grid entries packed as four 2-bit codes per byte (0 = 0, 1 = +1, 2 = -1). */
 const uint grid[1024] = {
@@ -160,7 +160,11 @@ const uint grid[1024] = {
     0x5599559Au, 0x55955596u, 0x55025508u, 0x556A5501u, 0x55665569u, 0x55405565u, 0x5559555Au, 0x55555556u,
 };
 
-/* Raw 50-byte IQ1_S block access: no repack, no scale array, the block is read where it lives. */
+/* Raw IQ1_S block access: no repack, no scale array, the block is read where it lives.
+ * The block stride is NOT a literal: it arrives as pc.bb, which the lane fills from IQ_BLK(slot), which is
+ * gguf_raw_size()/gguf_block_bytes() in gguf_reader.c -- the one place a format's byte size may live. */
+const uint IQ1S_OFF = 48u;   /* payload bytes: 3 uvec4 (qs 32 + qh 16). Shader structure, not a file format fact. */
+
 float f16_at(uint byte_off) {
     const uint word = w[byte_off >> 2u];
     const uint halves = ((byte_off & 2u) != 0u) ? (word >> 16u) : (word & 0xFFFFu);
@@ -175,13 +179,13 @@ uint u32_at(uint byte_off) {
 
 /* The same three-uvec4 split the packed kernel gets from p4[wb*3 + 0..2]: qs words 0..3, qs 4..7, then 16 bytes of qh. */
 uvec4 raw4(uint wb, uint idx) {
-    const uint base = wb * 50u + 2u;
+    const uint base = wb * pc.bb + (pc.bb - IQ1S_OFF);
     return idx == 0u ? uvec4(u32_at(base +  0u), u32_at(base +  4u), u32_at(base +  8u), u32_at(base + 12u))
          : idx == 1u ? uvec4(u32_at(base + 16u), u32_at(base + 20u), u32_at(base + 24u), u32_at(base + 28u))
                      : uvec4(u32_at(base + 32u), u32_at(base + 36u), u32_at(base + 40u), u32_at(base + 44u));
 }
 
-float rawd(uint wb) { return f16_at(wb * 50u); }
+float rawd(uint wb) { return f16_at(wb * pc.bb); }
 
 shared uint sgrid[1024];
 
