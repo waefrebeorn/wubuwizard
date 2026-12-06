@@ -143,6 +143,8 @@ extern long in2_cardn_card, in2_cardn_got, in2_cardn_zero, in2_cardn_calls, in2_
 extern long in2_moe_calls_all, in2_nt_calls;
 extern long long g_ph_qcalls;
 extern double in2_dn_stage_s, in2_tk_coll, in2_w_card;
+extern double in2_dn_span0, in2_dn_span1, in2_tk_map, in2_tk_gcall;
+extern int in2_dn_now, in2_dn_max;
 extern double in2_ms_setup, in2_ms_free, in2_ms_route, in2_ms_gath, in2_ms_gu, in2_ms_act, in2_ms_dn, in2_ms_scat, in2_ms_acc;
 extern double in2_tk_gu, in2_tk_act, in2_tk_dn, in2_tk_acc, in2_tk_route, in2_tk_region, in2_tk_zero;
 extern double in2_moe_setup_sec, in2_moe_tail_sec;
