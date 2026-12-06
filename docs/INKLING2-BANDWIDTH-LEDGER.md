@@ -20482,3 +20482,57 @@ Next concrete step: put the four stage dumps inside `in2_moe_chain_visit` (il is
 comparison which proves it ran is worth anything.
 
 Default unchanged, verified 24.5231 in clean builds.
+### The n=8 default path is the VULKAN LANE, not any CPU function -- which invalidates every "region" dump in this file
+
+Instrumented the function that runs, then identified it by evidence rather than by name. At n=8, no flags, with the engine's own
+counters:
+
+    CALLCOMP   384    ty=19 got=8 n_out=2304 d=2304      in2_moe_gpu_group fires on every expert
+    VKEXPS    3072    24 layers x 8 experts x 16         the Vulkan expert lane does the work
+    MOENT        0    in2_moe_expert_one NEVER runs
+    CHAINRC      0    in2_moe_chain_visit NEVER runs
+    logit   24.5231
+
+So the default MoE at n=8 is computed by the grouped Vulkan lane. `in2_moe_expert_one` -- the function this file has called "the
+region path" for several hundred lines, and the site of the per-expert down/activation dumps, the `gsx_dump`, and the stage probe
+-- **never executes at n=8 at all.** `in2_moe_chain_visit` does not run either.
+
+That single fact accounts for the whole forensic mess of the preceding entries:
+
+- the "region" dumps that disagreed with the batch were not a second opinion on the same computation, they were files written by
+  a CPU path that is not on the default route -- which is why their expert sets never lined up and why every comparison drawn
+  from them had to be retracted;
+- the stage probe wrote zero region files because there was nothing to write: the guard was never the problem;
+- `IN2_MOE_GPU=1` "left the logit at 24.5231" not because the card's gate_up matched the CPU's, but because the card was already
+  computing it by default -- that experiment had no control;
+- the probe build appearing to move the baseline (24.3417 -> 24.1573) is the same story from the other side: the build changed
+  which lane ran, and the logit followed.
+
+What stands, because it was measured on single-run-deterministic configurations four times each:
+
+    base (Vulkan lane)         24.5231     deterministic
+    CPU + IN2_CPU_Q8 (q8_K)    24.3042     deterministic
+    CPU + aligned q8_0/q8_K    24.3417     deterministic
+    CPU expert-major batch     24.3082     deterministic
+
+and the ordering claim from the previous entry survives, because it only ever compared three CPU configurations with each other.
+The comparison that does NOT survive is "the card's grouped row is 0.97-1.41 % from the CPU's" as an explanation of the batch
+delta -- `GRPPARITY` compares the lane against the CPU, which is a CARD-vs-CPU number and cannot speak to a CPU-vs-CPU delta.
+
+The map, as it now stands, with every claim tied to the code that runs:
+
+    n=8 default   Vulkan grouped lane (CALLCOMP/VKEXPS)          logit 24.5231
+    n>=64         expert-major CPU batch (verified separately)     logit 24.3082 at n=8 under FORCE
+    n=8 FORCE     expert-major CPU batch                           logit 24.3082
+
+So the real question is no longer "why does the batch differ from the region" -- it is **"why does the Vulkan lane differ from the
+CPU", which is exactly the `GRPPARITY` 0.97-1.41 % floor this file already measured**, and which the lane's int8 activation
+packing explains. The next instrument goes in `in2_moe_gpu_group` and the union call site (`:7622-7656`), keyed by
+(layer, token, expert), comparing a lane row against the same expert's CPU row for the same token -- with a probe-alive file, and
+with the baseline logit re-read to prove the probe did not move it.
+
+This is the entry that should have come first. The lesson, stated once: **identify the code that runs before instrumenting it, and
+identify it with a counter that prints, not with a name in the source.** Four wrong theories in this file came from that one
+omission.
+
+Default unchanged and verified at 24.5231 in a clean build.
