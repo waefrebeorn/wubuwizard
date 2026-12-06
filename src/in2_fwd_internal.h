@@ -85,4 +85,25 @@ float *in2_tensor_to_f32(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t *n_o
 const float *in2_tensor_borrow(gguf_ctx *ctx, const wubu_in2_tensor_t *t);
 int in2_embed(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg, int token, float *out);
 
+
+/* --- in2_state.c: KV/stream/state/conv helpers and the state they own --- */
+#include "wubu_inkling2_kv.h"
+#define IN2_MAX_STREAMS 8
+typedef struct { in2_kv_t *kv; in2_kv_t *kv2; int base; } in2_stream_t;
+extern in2_kv_t *g_kv, *g_kv2;
+extern int g_visit, g_kv_pos, g_kv_window, g_stream_cur;
+extern in2_kv_t g_boot2[IN2_MAX_STREAMS];
+extern in2_stream_t g_streams[IN2_MAX_STREAMS];
+extern const int *g_conv_ids;
+int in2_stream_attach(int i, in2_kv_t *kv, in2_kv_t *kv2, int base);
+int in2_stream_use(int i);
+int in2_stream_current(void);
+int in2_stream_new(int base);
+int in2_stream_base(void);
+int in2_probe_rows(int pos, float *out, int stride, int *out_dim);
+void in2_conv_set_ids(const int *ids);
+void in2_conv_one(in2_kv_t *kvc, int vvis, int which, const float *x, int ch, const float *w, int k, float *out);
+void in2_conv_stream(in2_kv_t *kvc, int vvis, int which, const float *x, int n_tok, int ch, const float *w, int k, float *out);
+void in2_kv_attach(in2_kv_t *kv, int pos0);
+
 #endif
