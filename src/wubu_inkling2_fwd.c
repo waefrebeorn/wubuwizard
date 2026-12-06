@@ -635,6 +635,11 @@ typedef struct {
  * all of them. in2_moe is called once per layer-visit, so there is no concurrency between writers. */
 static const float *g_mv_eo = NULL;
 static int g_mv_on = 0;
+/* DN visit batching (IN2_DN_LANE): when set, in2_moe_expert_one stops after the activation and
+ * in2_moe issues ONE grouped down launch for the whole visit (all experts' ak in act[], one
+ * submission+fence) instead of one submit+fence per expert behind the omp critical. Same
+ * file-scope pattern as g_mv_on: in2_moe is called once per layer-visit, no concurrent writers. */
+static int g_dn_defer = 0;
 
 /* Declared here because the down call site inside expert_one needs the one-expert lane entry, defined below it. */
 static int in2_moe_gpu_group(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *idx, int got, const float *x, float *G,
@@ -802,7 +807,8 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                     int on_card = 0;
                     /* One expert, one position: the interface the lane already exposes. nvfp4 (ty40) never reached the card
                      * because this call site only ever had the CPU dot -- the census has said nvfp4_40=0 on every run. */
-                    if (g_mv_on) {   /* the layer-major launch already produced this (t,k) slice */
+                    if (g_dn_defer) {   /* visit batch owns this down: act[] is filled, eo[] comes from the grouped launch */
+                    } else if (g_mv_on) {   /* the layer-major launch already produced this (t,k) slice */
                         memcpy(ok, g_mv_eo + ((size_t) t * (size_t) got + k) * (size_t) d, sizeof(float) * (size_t) d);
                         on_card = 1;
                     /* `dty == 40` was the whole reason the down projection ran on the CPU: the down tensor is q2_0 (ty 8), so
@@ -7055,6 +7061,9 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
              * takes the experts the card did NOT take; then collect, then finish the card's experts with their activation
              * and down projection. Splitting the visit in half is what makes the card's latency invisible instead of eight
              * idle threads -- with IN2_VK_SPLIT unset this is exactly one pass over all `got` experts, as before. */
+            const int dn_defer = !chain_done && !g_mv_on && !q2b && getenv("IN2_DN_LANE") != NULL &&
+                                   L->down.info && L->down.info->ggml_type == 40 && got >= 1 && got <= 64;
+            g_dn_defer = dn_defer;
             const in2_moe_xargs xa = { ctx, L, idx, got, d, DFF, q2b, il, (int64_t) t, x, g, act, eo, gs };
             const int card_n = grp_ok ? in2_moe_card_n : 0;
             if (getenv("IN2_CARDN")) { in2_cardn_card += card_n; in2_cardn_got += got; ++in2_cardn_calls; if (!card_n) ++in2_cardn_zero;
@@ -7080,6 +7089,21 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                 #pragma omp parallel for num_threads(wubu_in2_threads()) schedule(dynamic) reduction(|:bad)
 #endif
                 for (int k = 0; k < kn; ++k) in2_moe_expert_one(&xa, k, 1, &bad);
+            }
+            if (dn_defer) {
+                /* One grouped down for the whole visit: position k = expert k's activation bank.
+                 * Declines fall back to the CPU dot per expert (the pre-batch behaviour). */
+                g_dn_defer = 0;
+                const unsigned char *vbase = wubu_inkling2_map_ptr(ctx, &L->down);
+                const int64_t vrows = (L->down.info->n_dims >= 3) ? (L->down.info->dims[1] * L->down.info->dims[2]) : L->down.info->dims[1];
+                int epos[64];
+                for (int k = 0; k < got; ++k) epos[k] = k;
+                int okb = 0;
+                if (vbase && wubu_vk_iq_group_union(L->down.file_offset, vbase, 40, (int) vrows, DFF, idx, epos, got, got, d, act, eo)) okb = 1;
+                if (!okb) {
+                    for (int k = 0; k < got; ++k)
+                        if (in2_matvec_quant(ctx, &L->down, (int64_t) idx[k] * d * DFF, act + (size_t) k * DFF, d, DFF, eo + (size_t) k * d) != WUBU_INKLING2_OK) bad = 1;
+                }
             }
             /* Chain parity gate: the CPU path for the same expert/position/weights is the oracle. Walk every expert
              * until the first visit that disagrees, so the report names WHERE the chain stops matching, not just that

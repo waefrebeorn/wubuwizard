@@ -75,10 +75,10 @@ float one_block(uint blk, uint b, uint gb)
             for (uint j = 0u; j < 4u; ++j) {
                 const uint b0 = (u0 >> (j * 8u)) & 0xFFu;
                 const uint b1 = (u1 >> (j * 8u)) & 0xFFu;
-                part += fp4v(b0 & 0xFu) * float(act8(gidx, e0 + j))
-                      + fp4v(b0 >> 4u)   * float(act8(gidx, e0 + 8u + j))
-                      + fp4v(b1 & 0xFu) * float(act8(gidx, e0 + 4u + j))
-                      + fp4v(b1 >> 4u)   * float(act8(gidx, e0 + 12u + j));
+                part += fp4v(b0 & 0xFu) * float(act8(b * 2u + gg, e0 + j))
+                      + fp4v(b0 >> 4u)   * float(act8(b * 2u + gg, e0 + 8u + j))
+                      + fp4v(b1 & 0xFu) * float(act8(b * 2u + gg, e0 + 4u + j))
+                      + fp4v(b1 >> 4u)   * float(act8(b * 2u + gg, e0 + 12u + j));
             }
             acc += part * d[s];
         }
@@ -105,7 +105,8 @@ void main()
     float acc0 = 0.0, acc1 = 0.0;
     {   /* one pass for the whole workgroup: 8 words per 64-element block */
         const uint nw = min(nblk * 16u, SACT_WORDS);   /* 2 activation groups per 64-block x 8 words: staging nblk*8 left the back half of every row reading unstaged shared memory (nondeterministic garbage) */
-        for (uint i = tid; i < nw; i += WG) sact[i] = a[i];
+        const uint pos = expo[ex] >> 24u;   /* this entry's activation bank: stage its slice, not position 0's */
+        for (uint i = tid; i < nw; i += WG) sact[i] = a[pos * (nblk * 16u) + i];
         barrier();
     }
     uint b = b0;
