@@ -262,4 +262,11 @@ extern long in2_mix_n, in2_mix_blk;
 extern double in2_gate_sec;
 extern long in2_gate_n;
 extern long long in2_rows_macs;
+
+/* --- in2_phase.c (leaf 12) --- */
+void in2_ph_dump(void);
+extern long wubu_vk_rows_ty[64];
+extern long in2_resid_hits, in2_resid_miss;
+extern double in2_gpu_gemm_sec;
+extern long in2_gpu_gemm_calls;
 #endif

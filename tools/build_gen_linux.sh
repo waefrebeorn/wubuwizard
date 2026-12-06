@@ -36,6 +36,7 @@ SRCS=(
   src/in2_dn.c             # split leaf 9 of the forward: DN group-lane cluster (expert_one, groups, probe)
   src/in2_sliding.c        # split leaf 10 of the forward: sliding-attention layer body
   src/in2_layer.c          # split leaf 11 of the forward: mix/message/shortconv + layer_full
+  src/in2_phase.c          # split leaf 12 of the forward: phase/region reporting cluster
   src/in2_tensor.c         # split leaf 5 of the forward: tensor dequantise + dq cache + embed
   src/in2_state.c          # split leaf 6 of the forward: KV/stream/state/conv helpers + their globals
   src/wubu_q8_dot.c
