@@ -45,6 +45,12 @@ typedef struct wubu_layer_t {
     
     // Post-attention norm
     float *post_attn_norm_weight; // [D_MODEL], RMSNorm
+
+    // Hyper-connection tensors (qwen4exp, hc>1; NULL on single-stream models).
+    // hf_norm: [hc*D_MODEL] gamma; down_inject: [(hc_lr+hc)][hc*D_MODEL] merged
+    // lo+inject rows; up: [hc*D_MODEL][hc_lr]. F32 (dequantized at load).
+    float *hc_attn_norm, *hc_attn_down_inject, *hc_attn_up;
+    float *hc_ffn_norm, *hc_ffn_down_inject, *hc_ffn_up;
     
     // MoE (FFN) weights
     moe_weights_t moe;
@@ -288,6 +294,9 @@ typedef struct wubu_model_t {
     
     // Norms
     float *norm_weight;  // final RMSNorm [D_MODEL]
+    int hc_count;        // hyper-connection streams (1 = single-stream)
+    int hc_low_rank;     // HC low-rank bottleneck (qwen4exp KV)
+    float *hc_head_norm, *hc_head_down, *hc_head_up; // output_hc_* (down merged with zero inject rows)
     
     // State buffers (reused across calls)
     float *ssm_states;    // [max_layers, SSM_V_HEADS, SSM_D_STATE, SSM_D_STATE]

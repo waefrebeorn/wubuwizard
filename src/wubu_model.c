@@ -10,6 +10,34 @@
 #include <math.h>
 #include <time.h>
 #include "wubu_portable_simd.h"  // _mm_prefetch for expert prefetch
+#include "wubu_hc.h"             // hyper-connection mix/combine (qwen4exp)
+
+/* Load one HC tensor (gguf role) as an F32 flat buffer of exactly
+ * expect_elems elements. Returns 0 on success, -1 on any mismatch. */
+static int wubu_model_load_hc_role(gguf_ctx *ctx, int layer_idx, int role,
+                                   float **dst, int64_t expect_elems,
+                                   const char *what) {
+    gguf_tensor_info *t = wubu_gguf_find(ctx, layer_idx, role);
+    if (!t) {
+        fprintf(stderr, "HC load: missing %s at layer %d\n", what, layer_idx);
+        return -1;
+    }
+    int64_t n = 1;
+    for (int d = 0; d < t->n_dims; d++) n *= t->dims[d];
+    if (n != expect_elems) {
+        fprintf(stderr, "HC load: %s layer %d has %lld elems, want %lld\n",
+                what, layer_idx, (long long)n, (long long)expect_elems);
+        return -1;
+    }
+    *dst = (float *)malloc((size_t)expect_elems * sizeof(float));
+    if (!*dst) return -1;
+    if (!gguf_read_tensor_f32(ctx, t, *dst, expect_elems)) {
+        free(*dst);
+        *dst = NULL;
+        return -1;
+    }
+    return 0;
+}
 
 // Global tensor naming convention (set during model init)
 extern int g_tensor_naming;  // defined in wubu_ssm.c, 0=blk.Qwen 1=model.layers.Gemma 2=pure-GQA
@@ -131,6 +159,12 @@ bool wubu_model_init(wubu_model_t *model, const char *gguf_path) {
     model->d_ff = arch.d_ff > 0 ? arch.d_ff : D_FF;
     model->n_experts = N_EXPERTS;
     model->n_active_experts = N_ACTIVE_EXPTS;
+    model->hc_count = (int)gguf_read_kv_i64(ctx, "qwen4exp.hyper_connection.count", 1);
+    model->hc_low_rank = (int)gguf_read_kv_i64(ctx, "qwen4exp.hyper_connection.low_rank", 0);
+    if (model->hc_count < 1) model->hc_count = 1;
+    if (model->hc_count > 1)
+        printf("  Hyper-connections: %d streams, low_rank=%d\n",
+               model->hc_count, model->hc_low_rank);
 
     printf("  Model dims: d_model=%d, head_dim=%d\n", d_model, gqa_head_dim);
     printf("  Architecture: %s (%s, %s)\n", arch.arch_name,
@@ -145,22 +179,38 @@ bool wubu_model_init(wubu_model_t *model, const char *gguf_path) {
         
         gguf_tensor_info *t;
         
-        // attn_norm.weight (pre-attention RMSNorm)
+        // attn_norm.weight (pre-attention RMSNorm), or HC tensors when the
+        // file carries hyper-connections instead (norm folded into hc mix).
         t = wubu_gguf_find(ctx, l, WUBU_T_ATTN_NORM);
-        if (!t) {
+        if (!t && model->hc_count > 1) {
+            const int64_t hd = (int64_t)model->hc_count * model->d_model;
+            const int64_t di = (int64_t)(model->hc_low_rank + model->hc_count) * hd;
+            const int64_t up = hd * model->hc_low_rank;
+            if (wubu_model_load_hc_role(ctx, l, WUBU_T_HC_ATTN_NORM,
+                                        &layer->hc_attn_norm, hd, "hc_attn_norm") != 0 ||
+                wubu_model_load_hc_role(ctx, l, WUBU_T_HC_ATTN_DOWN_INJECT,
+                                        &layer->hc_attn_down_inject, di, "hc_attn_down_inject") != 0 ||
+                wubu_model_load_hc_role(ctx, l, WUBU_T_HC_ATTN_UP,
+                                        &layer->hc_attn_up, up, "hc_attn_up") != 0 ||
+                wubu_model_load_hc_role(ctx, l, WUBU_T_HC_FFN_NORM,
+                                        &layer->hc_ffn_norm, hd, "hc_ffn_norm") != 0 ||
+                wubu_model_load_hc_role(ctx, l, WUBU_T_HC_FFN_DOWN_INJECT,
+                                        &layer->hc_ffn_down_inject, di, "hc_ffn_down_inject") != 0 ||
+                wubu_model_load_hc_role(ctx, l, WUBU_T_HC_FFN_UP,
+                                        &layer->hc_ffn_up, up, "hc_ffn_up") != 0) {
+                fprintf(stderr, "Failed to load HC tensors at layer %d\n", l);
+                goto fail;
+            }
+        } else if (!t) {
             /* Fail closed, and say why. The old code left the pointer NULL and the forward dereferenced it inside
-             * wubu_rms_norm: a segfault (exit 139) dressed as a warning. When the file HAS hyper-connections the norm
-             * is not missing, it is folded -- qwen4exp's hc_attn_norm is [8192] = 4 x d_model because its residual
-             * stream is four wide, and a single-stream runner cannot stand in for that. */
-            gguf_tensor_info *hc = wubu_gguf_find(ctx, l, WUBU_T_HC_ATTN_NORM);
-            fprintf(stderr, "Missing role ATTN_NORM at layer %d%s\n", l,
-                    hc ? " -- this file has hc_attn_norm, i.e. hyper-connections with a residual wider than"
-                         " d_model; this runner is single-stream and does not implement them" : "");
+             * wubu_rms_norm: a segfault (exit 139) dressed as a warning. */
+            fprintf(stderr, "Missing role ATTN_NORM at layer %d\n", l);
             goto fail;
+        } else {
+            layer->attn_norm_weight = (float *)malloc(model->d_model * sizeof(float));
+            if (!gguf_read_tensor_f32(ctx, t, layer->attn_norm_weight, model->d_model))
+                { fprintf(stderr, "Failed to load attn_norm[%d]\n", l); goto fail; }
         }
-        layer->attn_norm_weight = (float *)malloc(model->d_model * sizeof(float));
-        if (!gguf_read_tensor_f32(ctx, t, layer->attn_norm_weight, model->d_model))
-            { fprintf(stderr, "Failed to load attn_norm[%d]\n", l); goto fail; }
         
         // post_attention_norm.weight
         t = gguf_find_tensor(ctx, tensor_name_post_attn_norm(l));
@@ -344,6 +394,38 @@ bool wubu_model_init(wubu_model_t *model, const char *gguf_path) {
         printf("  Final norm loaded\n");
     } else {
         printf("  WARNING: output_norm.weight not found\n");
+    }
+    if (model->hc_count > 1) {
+        // Final HC mixer (llama: "there is no output_norm: the final
+        // hyper-connection mixer carries it"). output_hc_down on disk is
+        // [low_rank][hc*d]; merge into [(hc_lr+hc)][hc*d] with zero inject
+        // rows because the head never combines (inject unused).
+        const int64_t hd = (int64_t)model->hc_count * model->d_model;
+        const int64_t di = (int64_t)(model->hc_low_rank + model->hc_count) * hd;
+        const int64_t up = hd * model->hc_low_rank;
+        gguf_tensor_info *tn = gguf_find_tensor(ctx, "output_hc_norm.weight");
+        gguf_tensor_info *td = gguf_find_tensor(ctx, "output_hc_down.weight");
+        gguf_tensor_info *tu = gguf_find_tensor(ctx, "output_hc_up.weight");
+        int64_t nn = 1, nd = 1, nu = 1;
+        if (tn) for (int d = 0; d < tn->n_dims; d++) nn *= tn->dims[d];
+        if (td) for (int d = 0; d < td->n_dims; d++) nd *= td->dims[d];
+        if (tu) for (int d = 0; d < tu->n_dims; d++) nu *= tu->dims[d];
+        if (!tn || !td || !tu || nn != hd || nd != (int64_t)model->hc_low_rank * hd || nu != up) {
+            fprintf(stderr, "HC head tensors missing/shape mismatch (norm=%lld down=%lld up=%lld)\n",
+                    (long long)nn, (long long)nd, (long long)nu);
+            goto fail;
+        }
+        model->hc_head_norm = (float *)calloc((size_t)hd, sizeof(float));
+        model->hc_head_down = (float *)calloc((size_t)di, sizeof(float));
+        model->hc_head_up = (float *)calloc((size_t)up, sizeof(float));
+        if (!model->hc_head_norm || !model->hc_head_down || !model->hc_head_up ||
+            !gguf_read_tensor_f32(ctx, tn, model->hc_head_norm, hd) ||
+            !gguf_read_tensor_f32(ctx, td, model->hc_head_down, (int64_t)model->hc_low_rank * hd) ||
+            !gguf_read_tensor_f32(ctx, tu, model->hc_head_up, up)) {
+            fprintf(stderr, "Failed to load HC head tensors\n");
+            goto fail;
+        }
+        printf("  HC head mixer loaded\n");
     }
     
     // Embeddings: auto-extract from GGUF if not available, else load from file
@@ -642,6 +724,12 @@ void wubu_model_free(wubu_model_t *model) {
         wubu_layer_t *layer = &model->layers[l];
         free(layer->attn_norm_weight);
         free(layer->post_attn_norm_weight);
+        free(layer->hc_attn_norm);
+        free(layer->hc_attn_down_inject);
+        free(layer->hc_attn_up);
+        free(layer->hc_ffn_norm);
+        free(layer->hc_ffn_down_inject);
+        free(layer->hc_ffn_up);
         wubu_dense_ffn_free(layer->dense_ffn);
         // Free MoE weights (skip if blob-backed)
         if (!layer->moe.load_from_blob) {
@@ -676,6 +764,9 @@ void wubu_model_free(wubu_model_t *model) {
     }
     free(model->layers);
     free(model->norm_weight);
+    free(model->hc_head_norm);
+    free(model->hc_head_down);
+    free(model->hc_head_up);
     free(model->token_embd);
     free(model->output_weight);
     free(model->ssm_states);
@@ -736,6 +827,33 @@ void wubu_model_forward_from_embd(wubu_model_t *model,
     float *ffn_out = (float *)malloc(N * model->d_model * sizeof(float));
     int *prev_experts = (int *)malloc(N * N_ACTIVE_EXPTS * sizeof(int));
     int have_prev_experts = 0;
+
+    /* Hyper-connections (qwen4exp): residual state is [N][hc][d_model],
+     * initialized as hc identical copies of the embedding (llama
+     * repeat_4d). Sublayer input = hc_mix(streams), output folded back
+     * by hc_combine. PLE n-gram injection is not implemented here. */
+    int use_hc = model->hc_count > 1;
+    const int HCn = model->hc_count;
+    const int HClr = model->hc_low_rank;
+    float *xs = NULL, *hc_scratch = NULL, *inject_attn = NULL, *inject_ffn = NULL;
+    if (use_hc) {
+        xs = (float *)malloc((size_t)N * HCn * model->d_model * sizeof(float));
+        inject_attn = (float *)malloc((size_t)N * HCn * sizeof(float));
+        inject_ffn = (float *)malloc((size_t)N * HCn * sizeof(float));
+        hc_scratch = (float *)malloc((size_t)(2 * HCn * model->d_model + 2 * HClr + HCn) * sizeof(float));
+        if (!xs || !inject_attn || !inject_ffn || !hc_scratch) {
+            fprintf(stderr, "HC forward: allocation failed\n");
+            free(xs); free(inject_attn); free(inject_ffn); free(hc_scratch);
+            free(x); free(normed); free(attn_out); free(normed2); free(ffn_out);
+            free(prev_experts);
+            return;
+        }
+        for (int n = 0; n < N; n++)
+            for (int s = 0; s < HCn; s++)
+                memcpy(xs + ((size_t)n * HCn + s) * model->d_model,
+                       embeddings + (size_t)n * model->d_model,
+                       model->d_model * sizeof(float));
+    }
     
     // Per-layer GQA debug counter (env var filters which GQA layer to dump)
     int gqa_debug_layer = -1;
@@ -756,8 +874,25 @@ void wubu_model_forward_from_embd(wubu_model_t *model,
             if (f) { fwrite(x, sizeof(float), N * model->d_model, f); fclose(f); }
         }
         
-        // Pre-attention RMSNorm
-        wubu_rms_norm(B, T, model->d_model, x, layer->attn_norm_weight, 1e-6f, normed);
+        // Pre-attention norm (or HC pre-mix in hyper-connection mode)
+        if (use_hc) {
+            for (int n = 0; n < N; n++) {
+                if (!wubu_hc_mix(xs + (size_t)n * HCn * model->d_model,
+                                 layer->hc_attn_norm, layer->hc_attn_down_inject,
+                                 layer->hc_attn_up,
+                                 normed + (size_t)n * model->d_model,
+                                 inject_attn + (size_t)n * HCn, hc_scratch,
+                                 model->d_model, HCn, HClr, 1e-6f)) {
+                    fprintf(stderr, "HC attn mix failed at layer %d\n", l);
+                    free(xs); free(hc_scratch); free(inject_attn); free(inject_ffn);
+                    free(x); free(normed); free(attn_out); free(normed2); free(ffn_out);
+                    free(prev_experts);
+                    return;
+                }
+            }
+        } else {
+            wubu_rms_norm(B, T, model->d_model, x, layer->attn_norm_weight, 1e-6f, normed);
+        }
         
         // Expert prefetch: if previous layer had MoE, prefetch this layer's expert weights
         // Uses the previous layer's selected expert indices (experts tend to persist across layers)
@@ -947,12 +1082,38 @@ void wubu_model_forward_from_embd(wubu_model_t *model,
                    nan_idx+1 < N*model->d_model ? (double)attn_out[nan_idx+1] : 0.0);
         }
         
-        // Residual: x = x + attn_out
-        #pragma omp parallel for if(N * model->d_model > 500000)
-        for (int i = 0; i < N * model->d_model; i++) x[i] += attn_out[i];
+        // Residual: x = x + attn_out (or HC combine into the streams)
+        if (use_hc) {
+            for (int n = 0; n < N; n++)
+                wubu_hc_combine(xs + (size_t)n * HCn * model->d_model,
+                                attn_out + (size_t)n * model->d_model,
+                                inject_attn + (size_t)n * HCn,
+                                xs + (size_t)n * HCn * model->d_model,
+                                model->d_model, HCn);
+        } else {
+            #pragma omp parallel for if(N * model->d_model > 500000)
+            for (int i = 0; i < N * model->d_model; i++) x[i] += attn_out[i];
+        }
         
-        // Post-attention RMSNorm
-        wubu_rms_norm(B, T, model->d_model, x, layer->post_attn_norm_weight, 1e-6f, normed2);
+        // Post-attention RMSNorm (or HC FFN pre-mix)
+        if (use_hc) {
+            for (int n = 0; n < N; n++) {
+                if (!wubu_hc_mix(xs + (size_t)n * HCn * model->d_model,
+                                 layer->hc_ffn_norm, layer->hc_ffn_down_inject,
+                                 layer->hc_ffn_up,
+                                 normed2 + (size_t)n * model->d_model,
+                                 inject_ffn + (size_t)n * HCn, hc_scratch,
+                                 model->d_model, HCn, HClr, 1e-6f)) {
+                    fprintf(stderr, "HC ffn mix failed at layer %d\n", l);
+                    free(xs); free(hc_scratch); free(inject_attn); free(inject_ffn);
+                    free(x); free(normed); free(attn_out); free(normed2); free(ffn_out);
+                    free(prev_experts);
+                    return;
+                }
+            }
+        } else {
+            wubu_rms_norm(B, T, model->d_model, x, layer->post_attn_norm_weight, 1e-6f, normed2);
+        }
         
         // MoE (FFN) forward — use quantized path when available
         double t_moe0 = wall_time();
@@ -998,9 +1159,18 @@ void wubu_model_forward_from_embd(wubu_model_t *model,
             fprintf(stderr, "  L%d MoE: %.3fms\n", l, (t_moe1 - t_moe0) * 1000.0);
         }
         
-        // Residual: x = x + ffn_out
-        #pragma omp parallel for if(N * model->d_model > 500000)
-        for (int i = 0; i < N * model->d_model; i++) x[i] += ffn_out[i];
+        // Residual: x = x + ffn_out (or HC combine into the streams)
+        if (use_hc) {
+            for (int n = 0; n < N; n++)
+                wubu_hc_combine(xs + (size_t)n * HCn * model->d_model,
+                                ffn_out + (size_t)n * model->d_model,
+                                inject_ffn + (size_t)n * HCn,
+                                xs + (size_t)n * HCn * model->d_model,
+                                model->d_model, HCn);
+        } else {
+            #pragma omp parallel for if(N * model->d_model > 500000)
+            for (int i = 0; i < N * model->d_model; i++) x[i] += ffn_out[i];
+        }
         
         // Dump per-layer hidden state (post-MoE residual = next layer's input)
         const char *dump_dir = getenv("DUMP_LAYER_DIR");
@@ -1009,7 +1179,10 @@ void wubu_model_forward_from_embd(wubu_model_t *model,
             snprintf(fname, sizeof(fname), "%s/our_layer_%d.bin", dump_dir, l);
             FILE *df = fopen(fname, "wb");
             if (df) {
-                fwrite(x, sizeof(float), N * model->d_model, df);
+                if (use_hc)
+                    fwrite(xs, sizeof(float), (size_t)N * HCn * model->d_model, df);
+                else
+                    fwrite(x, sizeof(float), N * model->d_model, df);
                 fclose(df);
             }
         }
@@ -1021,12 +1194,31 @@ void wubu_model_forward_from_embd(wubu_model_t *model,
     // Save last hidden state for MTP speculative decode (if requested)
     // Captures BEFORE final RMSNorm — MTP head receives raw layer 39 output
     float *save_h = model->save_last_hidden;
-    if (save_h && N > 0) {
+    if (save_h && N > 0 && !use_hc) { /* HC mode: MTP expects hc-wide state, not saved in v1 */
         memcpy(save_h, x + (N - 1) * model->d_model, model->d_model * sizeof(float));
     }
 
-    // Final RMSNorm
-    if (model->norm_weight) {
+    // Final norm (HC head mixer replaces output_norm in HC mode)
+    if (use_hc) {
+        float *final_normed = (float *)malloc(N * model->d_model * sizeof(float));
+        for (int n = 0; n < N; n++) {
+            if (!wubu_hc_mix(xs + (size_t)n * HCn * model->d_model,
+                             model->hc_head_norm, model->hc_head_down,
+                             model->hc_head_up,
+                             final_normed + (size_t)n * model->d_model,
+                             inject_attn + (size_t)n * HCn, hc_scratch,
+                             model->d_model, HCn, HClr, 1e-6f)) {
+                fprintf(stderr, "HC head mix failed\n");
+                free(final_normed);
+                free(xs); free(hc_scratch); free(inject_attn); free(inject_ffn);
+                free(x); free(normed); free(attn_out); free(normed2); free(ffn_out);
+                free(prev_experts);
+                return;
+            }
+        }
+        memcpy(x, final_normed, N * model->d_model * sizeof(float));
+        free(final_normed);
+    } else if (model->norm_weight) {
         float *final_normed = (float *)malloc(N * model->d_model * sizeof(float));
         wubu_rms_norm(B, T, model->d_model, x, model->norm_weight, 1e-6f, final_normed);
         memcpy(x, final_normed, N * model->d_model * sizeof(float));
@@ -1097,6 +1289,10 @@ void wubu_model_forward_from_embd(wubu_model_t *model,
     free(normed2);
     free(ffn_out);
     free(prev_experts);
+    free(xs);
+    free(hc_scratch);
+    free(inject_attn);
+    free(inject_ffn);
 }
 
 // ========== Forward Pass from Token IDs ==========
