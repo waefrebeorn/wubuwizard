@@ -395,11 +395,23 @@ int main(int argc, char **argv)
              * did, and why the control kept disagreeing with itself. */
             in2_state_save();
             in2_state_restore(); in2_state_rewind(p0);  VB_SEQ(seqA);
+            /* KV rows for every visit, dumped IMMEDIATELY: the next restore/rewind invalidates them. */
+            enum { VSTR = 1024, VMAXV = 8 };
+            static float rowsA[64][VMAXV][VSTR], rowsC[64][VMAXV][VSTR];
+            int vdim = 0, vnv = 0, kv_ok = 1;
+            for (int _i = 0; _i < K && _i < 64; _i++) {
+                int _n = in2_probe_rows(p0 + _i, &rowsA[_i][0][0], VSTR, &vdim);
+                if (_n < 0) { kv_ok = 0; break; }
+                if (_i == 0) vnv = _n;
+            }
             in2_state_restore(); in2_state_rewind(p0);  VB_SEQ(seqB);
             in2_state_restore(); in2_state_rewind(p0);
             in2_set_logits_all(bat);
             int vrc = in2_forward_at(ctx, &m, &cfg, vt, K, p0, h, logits);
             in2_set_logits_all(NULL);
+            if (kv_ok)
+                for (int _i = 0; _i < K && _i < 64; _i++)
+                    if (in2_probe_rows(p0 + _i, &rowsC[_i][0][0], VSTR, &vdim) < 0) { kv_ok = 0; break; }
             if (vrc != WUBU_INKLING2_OK) { fprintf(stderr, "verify-bits batched rc=%d\n", vrc); return vrc; }
 
             /* cmp(A,B) = determinism control; cmp(A,C) = the question */
@@ -436,6 +448,26 @@ int main(int argc, char **argv)
                 printf("VERIFYBITS %s K=%d compared=%zu mismatched>1ulp=%zu (first pos %d) 1ulp=%zu max|d|=%.3e -> %s\n",
                        arm ? "seq-vs-BATCHED" : "seq-vs-seq CONTROL", K, ncmp, bad, first, ulp1, mx,
                        bad ? "DIFFERENT" : (ulp1 ? "same up to 1 ulp" : "BIT-IDENTICAL"));
+            }
+            if (kv_ok && vnv > 0 && vdim > 0) {
+                printf("KVROWS vdim=%d visits=%d\n", vdim, vnv);
+                int firstpos = -1, firstvis = -1;
+                for (int i = 0; i < K; i++) {
+                    for (int v = 0; v < vnv; v++) {
+                        size_t bad = 0; double mx = 0.0;
+                        for (int e = 0; e < vdim; e++) {
+                            float a = rowsA[i][v][e], c = rowsC[i][v][e];
+                            if (memcmp(&a, &c, 4) != 0) bad++;
+                            double dd = fabs((double) a - (double) c); if (dd > mx) mx = dd;
+                        }
+                        if (bad) {
+                            printf("KVROWS pos %d visit %d: %zu/%d rows differ (max|d|=%.3e)\n", i, v, bad, vdim, mx);
+                            if (firstpos < 0) { firstpos = i; firstvis = v; }
+                        }
+                    }
+                }
+                if (firstpos < 0) printf("KVROWS all visits identical -> divergence is downstream of the K cache\n");
+                else printf("KVROWS first divergence: pos %d visit %d\n", firstpos, firstvis);
             }
             /* Cause test: the SAME batch, but with per-token conv stream ids -- the path this file's own comment calls
              * "correctness first", where the batch is walked token by token so each token appends to the stream's real

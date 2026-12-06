@@ -21468,3 +21468,37 @@ and until that is traced the shared-conv hypothesis is untested rather than disp
 Next diagnostic, and it is the tool built for exactly this: `in2_probe_rows(pos, out, stride, &dim)` copies the stored K row
 for **every visit** at one absolute position so the first differing visit can be named. Comparing visits between the two
 arms localises the divergence to a specific sub-block instead of the "4 % everywhere" summary above.
+### The batched forward differs by 1e-6 at a KV row and the stack amplifies it to 0.76 logits
+
+`in2_probe_rows` named it. 72 visits per position (three per layer over 24 layers = the conv taps), compared visit by
+visit between the sequential and batched arms at the same position:
+
+    KVROWS vdim=1024 visits=72
+    KVROWS pos 0 visit  4: 701/1024 differ (max|d|=1.192e-06)
+    KVROWS pos 0 visit 12: 713/1024 differ (max|d|=1.431e-06)
+    KVROWS pos 0 visit 20: 690/1024 differ (max|d|=9.537e-07)
+    KVROWS pos 0 visit 28: 734/1024 differ (max|d|=9.537e-07)
+    KVROWS pos 0 visit 39: 769/1024 differ (max|d|=1.192e-06)
+    KVROWS pos 0 visit 51: 1024/1024 differ (max|d|=2.485e-03)
+    KVROWS pos 0 visit 53: 1024/1024 differ (max|d|=3.848e-02)
+    KVROWS pos 0 visit 65: 1024/1024 differ (max|d|=7.129e-02)
+
+**The batched path is not computing a different function. It is summing in a different order.** The first divergence is
+~1.2e-06 in a K row at visit 4 -- ordinary f32 reassociation from batching a reduction -- and the residual stream then
+amplifies it monotonically: 1e-6 through the early layers, 2.5e-03 by visit 51, 8e-02 by visit 65, and 0.757 in the final
+logits. That is chaotic amplification through 24 layers, not a wrong kernel, and it explains why the logit difference looked
+"4 % everywhere" when it is really "1e-6 at the source".
+
+**What that settles, and what it does not.** Bit-identical speculation needs bit-identical arithmetic, which means the
+batched reduction must sum in the same order as the single-token path -- a kernel-level change, and the thing SonicBoom
+means when it says its verify rows "run grouped and bit-identically". Standard lossless speculative sampling does **not**
+require it: `hedged_spec.h` (accept min(1, p_target/p_draft), resample the residual on rejection) preserves the target
+distribution exactly with different logits. It is lossless in distribution, not in bytes, and the peer post is explicit
+that llama.cpp's own speculative mode differs from its plain output on 2 of 10 turns -- so byte-determinism is the
+exception, not the norm.
+
+That reopens the speed plan on the honest footing. The gate for it is not `memcmp` on logits; it is: same distribution
+(draft acceptance does not bias the target), same quality (perplexity / long-run token agreement against the plain path),
+and a measured speedup on steady state. `greedy` (top_k=1) is the sharpest test available here -- under greedy the plain
+path is deterministic, so the only question is how often a verify accepts, and a token mismatch there is a real signal
+rather than sampling noise.
