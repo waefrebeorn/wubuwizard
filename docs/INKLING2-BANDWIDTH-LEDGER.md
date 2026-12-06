@@ -21839,3 +21839,32 @@ That fixes the shape of the work here:
 3. **The win is batch x residency.** The same 424 MB serves 8 tokens in a verify batch: ~53 MB/token, ~19 ms, plus GPU
    compute. That is why the two threads of this work belong together: per-expert staging only pays once the verify batch
    is wide (`IN2_LOOKUP` with K=8-16 already drafts that many and currently misses because the CPU verify is slow).
+### The repack, measured from the outside: nested parallelism is catastrophic and capping it is not the fix
+
+The lane's own comment already said where the time is ("this loop is 1.3 M block headers on a gate_up tensor -- 71 ms of
+a 79 ms upload"; "a MoE layer repacks all 256 experts to run 8 of them"). Measuring it from the outside with the chain
+enabled, two tokens, varying the thread count:
+
+    OMP=1   4.7 s
+    OMP=2  12.9 s
+    OMP=4   9.6 s
+    OMP=8  64.2 s (killed at 60 s)
+    OMP=24 104.2 s (killed at 100 s)
+
+**22x worse at 24 threads than at 1.** That is a lock convoy: `stage_pack` runs under the lane's global mutex, so exactly
+one repack is ever in flight, while every other worker queues on that mutex holding its own state. Adding threads adds
+nothing but queueing.
+
+I capped the repack's OpenMP width at four (`omp_get_max_threads()`, clamped, `num_threads(_nt)`) and re-measured: **94.2 s
+against 104.2 s** -- inside the noise. The cap fixes the *inner* region; the convoy is the *outer* one, 24 engine workers
+each calling the lane in turn and each paying a 212 MB repack. **The change was reverted** (`wubu_vk_lane.c` restored),
+because a clamp whose headline effect is 10 % is not the fix its comment would claim, and leaving it would hide the real
+one.
+
+The real fix is unchanged and now has a number against it: **stop repacking the whole tensor.** Either stage the routed
+eight experts (424 MB/token instead of 9.68 GB) or move the byte-to-word transform onto the card as a compute shader, so
+the host loop disappears entirely. Both are larger than a clamp; neither is a tuning parameter.
+
+Also worth recording for anyone reading the ladder: `OMP_NUM_THREADS` governs **both** the engine's expert parallelism and
+the lane's repack, so a single-threaded run is not a "slow baseline" -- it is the only configuration where the convoy does
+not exist, which is why 4.7 s is the honest per-configuration floor for this path and not a measurement artefact.
