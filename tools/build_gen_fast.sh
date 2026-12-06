@@ -30,6 +30,7 @@ gcc -O3 -std=c11 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -fopenmp $EXTRA \
   src/in2_cuda_sidecar.c \
   src/in2_probe.c \
   src/in2_attn.c \
+  src/in2_quant.c \
   src/wubu_q8_dot.c \
   src/wubu_inkling2_fullseq.c \
   src/wubu_inkling2_model.c \

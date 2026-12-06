@@ -48,4 +48,28 @@ int in2_router(const float *x, const float *W, const float *corr_bias, int n_exp
 void in2_softmax_sink(const float *logits, int n_key, float sink, float *alpha);
 void in2_matvec_row_major(const float *W, const float *x, int n_in, int n_out, float *y);
 
+
+/* --- in2_quant.c: quantised row kernels, block geometry forwarder, and the mv arena --- */
+#ifndef IN2_GPU_MIN_ROWS
+/* Rows below which one dispatch per tensor costs more than it saves (was defined in the forward). */
+#define IN2_GPU_MIN_ROWS (1 << 8)
+#endif
+typedef float (*in2_dot_row_fn)(const uint8_t *, const float *, int);
+extern long in2_cpu_rows_ty[64];
+extern double in2_cpu_sec[64], in2_cpu_elems[64];
+int in2_blk_elems(int ty);
+long in2_gemv_min_macs(void);
+int wubu_in2_threads(void);
+const unsigned char *wubu_inkling2_map_ptr(gguf_ctx *, const wubu_in2_tensor_t *);
+const unsigned char *wubu_inkling2_map_ptr_n(gguf_ctx *, const wubu_in2_tensor_t *, size_t);
+int in2_rows_q8_nt(int ty, const void *w, int64_t rb, int n_in, int n_out, const float *X, int nt, float *Y);
+int in2_rows_q8(int ty, const void *w, int64_t rb, int n_in, int n_out, const float *X, float *Y);
+int in2_matvec_nt3(gguf_ctx *ctx, const wubu_in2_tensor_t *ct0, const float *x0, int n0, float *y0,
+                   const wubu_in2_tensor_t *ct1, const float *x1, int n1, float *y1,
+                   const wubu_in2_tensor_t *ct2, const float *x2, int n2, float *y2, int n_in);
+void in2_gemv_rows(int nt, int n_in, int n_out, int64_t rb, const uint8_t *src, const float *X, float *Y, in2_dot_row_fn dot, int ty);
+void *mv_alloc(size_t n);
+void mv_release(void *q);
+void in2_mv_reset(void);
+
 #endif
