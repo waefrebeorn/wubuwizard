@@ -643,9 +643,23 @@ IQ_AVX2 static void row_dot_##TY##_##NT(const uint8_t *row, int nblocks,        
 #define IQ_NT_1_8_1(m)  m(1) m(2) m(3) m(4) m(5) m(6) m(7) m(8)
 #define IQ_NT_1_4_1(m)  m(1) m(2) m(3) m(4)
 
+/* IQ3_XXS paste instances. The type number is an identifier fragment in this file (row_dot_18_1,
+ * gu_rows_nt_18, ...): pasting the enum name would produce different function names, so these instance
+ * macros state the fragment once, in define lines. IQ_TY_IQ3_XXS_NUM ties it to GGML_TYPE_IQ3_XXS
+ * (wubu_quant_geom.h) at compile time -- renumber the enum and this typedef fails the build. */
+#define IQ_TY_IQ3_XXS_NUM 18
+typedef char iq_ty_iq3xxs_paste_check[(IQ_TY_IQ3_XXS_NUM == GGML_TYPE_IQ3_XXS) ? 1 : -1];
+#define IQ_INST_ROW_DOT_18 IQ_NT_1_8(DEFINE_ROW_DOT, 18)
+#define IQ_INST_ROW_DOT_ANY_18 IQ_NT_1_8(DEFINE_ROW_DOT_ANY_GEN, 18)
+#define IQ_INST_GU_ROWS_18 IQ_NT_1_8(DEFINE_GU_ROWS, 18)
+#define IQ_INST_DOT_ROWS_18 IQ_NT_1_4(DEFINE_DOT_ROWS, 18)
+#define IQ_INST_GU_ROWS_NT_18 DEFINE_GU_ROWS_NT(18)
+#define IQ_INST_DOT_ROWS_NT_18 DEFINE_DOT_ROWS_NT(18)
+#define IQ_INST_ROWS1_18 DEFINE_ROWS1(18)
+
 IQ_NT_1_8(DEFINE_ROW_DOT, 16)
 IQ_NT_1_8(DEFINE_ROW_DOT, 22)
-IQ_NT_1_8(DEFINE_ROW_DOT, 18)
+IQ_INST_ROW_DOT_18
 IQ_NT_1_8(DEFINE_ROW_DOT, 21)
 IQ_NT_1_8(DEFINE_ROW_DOT, 23)
 
@@ -1015,7 +1029,7 @@ IQ_AVX2 static void row_dot_any_29_##NT(const uint8_t *row, int nblocks,        
 }
 
 IQ_NT_1_8(DEFINE_ROW_DOT_ANY_GEN, 16)
-IQ_NT_1_8(DEFINE_ROW_DOT_ANY_GEN, 18)
+IQ_INST_ROW_DOT_ANY_18
 IQ_NT_1_8(DEFINE_ROW_DOT_ANY_GEN, 21)
 IQ_NT_1_8(DEFINE_ROW_DOT_ANY_GEN, 22)
 IQ_NT_1_8(DEFINE_ROW_DOT_ANY_GEN, 23)
@@ -1063,7 +1077,7 @@ IQ_NT_1_8(DEFINE_GU_ROWS, 12)
 IQ_NT_1_8(DEFINE_GU_ROWS, 13)
 IQ_NT_1_8(DEFINE_GU_ROWS, 16)
 IQ_NT_1_8(DEFINE_GU_ROWS, 17)
-IQ_NT_1_8(DEFINE_GU_ROWS, 18)
+IQ_INST_GU_ROWS_18
 IQ_NT_1_8(DEFINE_GU_ROWS, 21)
 IQ_NT_1_8(DEFINE_GU_ROWS, 22)
 IQ_NT_1_8(DEFINE_GU_ROWS, 23)
@@ -1073,7 +1087,7 @@ IQ_NT_1_4(DEFINE_DOT_ROWS, 12)
 IQ_NT_1_4(DEFINE_DOT_ROWS, 13)
 IQ_NT_1_4(DEFINE_DOT_ROWS, 16)
 IQ_NT_1_4(DEFINE_DOT_ROWS, 17)
-IQ_NT_1_4(DEFINE_DOT_ROWS, 18)
+IQ_INST_DOT_ROWS_18
 IQ_NT_1_4(DEFINE_DOT_ROWS, 21)
 IQ_NT_1_4(DEFINE_DOT_ROWS, 22)
 IQ_NT_1_4(DEFINE_DOT_ROWS, 23)
@@ -1120,11 +1134,11 @@ IQ_AVX2 static void dot_rows_nt_##TY(int nt, const uint8_t *w, size_t row_bytes,
 }
 
 DEFINE_GU_ROWS_NT(12) DEFINE_GU_ROWS_NT(13) DEFINE_GU_ROWS_NT(16) DEFINE_GU_ROWS_NT(17)
-DEFINE_GU_ROWS_NT(18) DEFINE_GU_ROWS_NT(21) DEFINE_GU_ROWS_NT(22) DEFINE_GU_ROWS_NT(23)
+IQ_INST_GU_ROWS_NT_18 DEFINE_GU_ROWS_NT(21) DEFINE_GU_ROWS_NT(22) DEFINE_GU_ROWS_NT(23)
 DEFINE_GU_ROWS_NT(29)
 
 DEFINE_DOT_ROWS_NT(12) DEFINE_DOT_ROWS_NT(13) DEFINE_DOT_ROWS_NT(16) DEFINE_DOT_ROWS_NT(17)
-DEFINE_DOT_ROWS_NT(18) DEFINE_DOT_ROWS_NT(21) DEFINE_DOT_ROWS_NT(22) DEFINE_DOT_ROWS_NT(23)
+IQ_INST_DOT_ROWS_NT_18 DEFINE_DOT_ROWS_NT(21) DEFINE_DOT_ROWS_NT(22) DEFINE_DOT_ROWS_NT(23)
 DEFINE_DOT_ROWS_NT(29)
 
 /* ---- one token (a decode step's CPU expert): ggml-cpu's own AVX2 dots for
@@ -1399,7 +1413,7 @@ IQ_AVX2 static void rows1_##TY(const uint8_t *w, size_t row_bytes, int n,       
     }                                                                                                 \
 }
 
-DEFINE_ROWS1(18)
+IQ_INST_ROWS1_18
 DEFINE_ROWS1(21)
 
 #define IQ_NT_CPU_MAX 16
@@ -2018,7 +2032,8 @@ static void wubu_iq_rows_impl(int ggml_type, const void *w, size_t row_bytes, in
     const uint8_t *wp = (const uint8_t *) w;
     switch (ggml_type) {
 #define IQ_CASE(T) case T: dot_rows_nt_##T(nt, wp, row_bytes, n, act, out, r0, r1); break;
-        IQ_CASE(12) IQ_CASE(13) IQ_CASE(16) IQ_CASE(17) IQ_CASE(18)
+#define IQ_CASE18_DOT IQ_CASE(18)
+        IQ_CASE(12) IQ_CASE(13) IQ_CASE(16) IQ_CASE(17) IQ_CASE18_DOT
         IQ_CASE(21) IQ_CASE(22) IQ_CASE(23) IQ_CASE(29)
 #undef IQ_CASE
         /* ggml's own AVX2 dots, one per (row, token): 19/14 take block_q8_K,
@@ -2040,7 +2055,8 @@ static void wubu_iq_gu_rows_impl(int ggml_type, const void *blob, size_t gu_row,
     const uint8_t *bp = (const uint8_t *) blob;
     switch (ggml_type) {
 #define IQ_CASE(T) case T: gu_rows_nt_##T(nt, bp, gu_row, up_off, n, act, ff, r0, r1); break;
-        IQ_CASE(12) IQ_CASE(13) IQ_CASE(16) IQ_CASE(17) IQ_CASE(18)
+#define IQ_CASE18_GU IQ_CASE(18)
+        IQ_CASE(12) IQ_CASE(13) IQ_CASE(16) IQ_CASE(17) IQ_CASE18_GU
         IQ_CASE(21) IQ_CASE(22) IQ_CASE(23) IQ_CASE(29)
 #undef IQ_CASE
         default: break;

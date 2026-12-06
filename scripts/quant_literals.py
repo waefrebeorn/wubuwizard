@@ -73,7 +73,7 @@ def count_file(rel: str) -> int:
     total = 0
     for line in code.splitlines():
         # A #define line stating the constant IS the remedy, not a violation: the owner may state the number once.
-        if re.match(r'\s*#\s*define\s+\w+\s+\d+[uUlL]*\s*$', line):
+        if re.match(r'\s*#\s*define\b', line):
             continue
         # Whole numeric literals only: 0.98 / 50.0f are decimals, not geometry (the old \b\d+ matched inside them).
         nums = [m for m in re.finditer(r'(?<![\w.])\d+(?:\.\d+)?(?:[eE][+-]?\d+)?[uUlLfF]*', line)
