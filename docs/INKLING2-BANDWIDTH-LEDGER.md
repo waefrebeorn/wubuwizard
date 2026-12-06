@@ -20969,3 +20969,38 @@ after each, because "same arithmetic" is an assumption about the driver until th
 already been wrong about that once.
 
 State before this work: gate 15/15 by default, steady 10.76 tok/s (93.0 ms/token), gap to llama.cpp's `tg128 20.44` of 1.90x.
+### CORRECTION: 239 us of the 378 us dispatch is real GPU time -- the kernel is load-bound on its own f32 activation
+
+The previous entry concluded the remaining cost was submission latency rather than bandwidth or arithmetic. The lane's own timestamp
+probe says otherwise:
+
+    TSINIT env=1 qfam=0 nqf=6 validbits=64
+    TSPROBE n=1 total=0.0002 s mean=239.10 us/dispatch
+    TSPROBE n=7 total=0.0016 s mean=225.39 us/dispatch
+
+The timestamps bracket the dispatch (reset and written inside the same command buffer as the dispatch, `IN2_TS=1`). So **239 us of
+the 378 us is the kernel running**, and only ~139 us is submit/wait latency. The claim that this was latency was wrong; it was
+one-seventh latency and six-sevenths work.
+
+That changes the diagnosis, and it also explains itself once the format is put next to the code:
+
+- IQ1_S stores **2.06 bits per weight = 0.26 bytes**
+- the f32 activation is read **4 bytes per weight** -- one float load per multiply
+- so the activation traffic is **15x the weight traffic per element**
+
+The kernel is not bandwidth-bound on DRAM (the activation block is 4.6 KB and stays in cache) -- it is bound on **loads**: one
+float load per weight, where the int8 layout needed one load per four weights plus shifts. The f32 fix bought exactness and paid
+for it in instruction throughput, which is exactly the 8.5 % that was measured end to end and is now explained at the level of the
+inner loop.
+
+What that means for the plan, corrected:
+
+- **fusing gate+up** still helps, but on the smaller term (~139 us of latency per avoided submission, not 378).
+- **the bigger lever is the kernel's load count.** The activation for a 32-weight group is 32 floats shared by 8 rows per
+  workgroup. Staged once into shared memory it would be 1 load per 8 weights instead of 1 per weight -- the same integer-style
+  reuse the int8 layout got for free by packing four activations per word. That is a shader change to the four f32 variants, with
+  the same numerics (same values, fewer reads) and the gate re-run afterwards.
+- **reducing dispatch count** remains worth doing for the ~139 us term: 152 dispatches per token is 21 ms of pure latency.
+
+Recorded because the previous entry's own arithmetic ("not arithmetic, not bandwidth") was refuted by a probe that already existed
+in the lane and was not run first. The probe was one environment variable away, and the conclusion was written before it.
