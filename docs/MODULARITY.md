@@ -20,7 +20,7 @@ future. This document is the rule and the measured state, so the next session ca
 
 | file | lines | concern it claims | verdict |
 |---|---:|---|---|
-| `wubu_inkling2_fwd.c` | 9,167 (was 9,444) | the whole Inkling forward: attention, SSM, MoE, quantised dots, probes, timers, lane staging | **monolith — splitting: leaf 1 `in2_cuda_sidecar.c` (CUDA handle + f16 lane), leaf 2 `in2_probe.c` (clock, census, dumps) landed** |
+| `wubu_inkling2_fwd.c` | 8,756 (was 9,444) | the whole Inkling forward: attention, SSM, MoE, quantised dots, probes, timers, lane staging | **monolith — splitting: leaf 1 `in2_cuda_sidecar.c`, leaf 2 `in2_probe.c`, leaf 3 `in2_attn.c` landed** |
 | `gguf_reader.c` | 3,423 | container + every dequantiser + a GEMV + kv reader | container and numerics are two concerns |
 | `wubu_ssm.c` | 3,003 | SSM forward + backward + state | forward/backward are separable |
 | `wubu_gemma4_model.c` | 2,275 | one architecture as one file | the pattern to generalise, not to copy |

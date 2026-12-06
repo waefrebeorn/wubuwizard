@@ -26,4 +26,26 @@ void in2_shp_add(int ni, int no, int ty, double sec);
 void in2_cs_add2(int entry, const wubu_in2_tensor_t *t, int ni, int no, double sec);
 void in2_cs_report(void);
 
+
+/* --- in2_attn.c: attention-side numeric helpers (stateless; the statics that were here are gone) --- */
+float in2_dot_f32_avx2(const float *a, const float *b, int n);
+void in2_saxpy_avx2(float *y, const float *x, float a, int n);
+int in2_avx2(void);
+float in2_attn_dot(const float *a, const float *b, int n);
+void in2_attn_accum(float *y, const float *x, float a, int n);
+void in2_matvec_avx2(const float *W, const float *x, int n_in, int n_out, float *y);
+int in2_have_avx2(void);
+void in2_matvec(const float *W, const float *x, int n_in, int n_out, float *y);
+void in2_shortconv(const float *x, int n_tok, int channels, const float *w, int k, float *out);
+void in2_l2_clip(float *x, const float *scale, int n_head, int dim, float threshold);
+void in2_rel_bias_table(const float *rel_states, const float *P, int n_head, int d_rel, int extent, float *bias);
+int in2_dequant_slice(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off, int64_t n_elems, float *dst);
+float in2_softcap(float x, float c);
+void in2_expert_act(const float *gate, const float *up, int n, float *out);
+void in2_expert_act_s(const float *gate, const float *up, int n, float *out, float s);
+int in2_router(const float *x, const float *W, const float *corr_bias, int n_expert, int d_model,
+               int top_k, float scale, int *idx, float *w);
+void in2_softmax_sink(const float *logits, int n_key, float sink, float *alpha);
+void in2_matvec_row_major(const float *W, const float *x, int n_in, int n_out, float *y);
+
 #endif

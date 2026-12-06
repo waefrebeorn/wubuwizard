@@ -30,6 +30,7 @@ SRCS=(
   src/wubu_inkling2_fwd.c
   src/in2_cuda_sidecar.c   # split leaf 1 of the forward: CUDA handle + f16 sidecar lane
   src/in2_probe.c          # split leaf 2 of the forward: clock, matvec census, dump helper
+  src/in2_attn.c           # split leaf 3 of the forward: attention helpers (attn_dot, matvec, shortconv, router)
   src/wubu_q8_dot.c
   src/wubu_inkling2_fullseq.c
   src/wubu_inkling2_model.c
