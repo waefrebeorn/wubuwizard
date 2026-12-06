@@ -56,6 +56,7 @@ int in2_moe_gpu_gate_up(gguf_ctx *ctx, wubu_in2_tensor_t *t, int64_t elem_off, c
      * never saw them because the CPU matvec had already touched the same pages. IN2_MOE_GPU_PREFAULT=0
      * turns it off so the two are comparable. */
     {
+#if defined(__linux__) && defined(MADV_WILLNEED)
         const char *pf = getenv("IN2_MOE_GPU_PREFAULT");
         if (!pf || atoi(pf) != 0) {
             long pg = sysconf(_SC_PAGESIZE);
@@ -66,6 +67,7 @@ int in2_moe_gpu_gate_up(gguf_ctx *ctx, wubu_in2_tensor_t *t, int64_t elem_off, c
                 madvise((void *)a, (size_t)(b - a), MADV_WILLNEED);
             }
         }
+#endif  /* __linux__ + MADV_WILLNEED (the win32 fast lane has neither; prefault is Linux-only) */
     }
     /* Batched tokens: the nt kernel decodes each weight block ONCE and folds nb activations against it -- measured
      * 324 -> 768 GFLOPS at nb=16 with the answer bit-identical to nb=1 (max|d| 0.000e+00). This is the prefill shape,
