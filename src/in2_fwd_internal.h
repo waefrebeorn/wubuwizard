@@ -1,6 +1,7 @@
 #ifndef IN2_FWD_INTERNAL_H
 #define IN2_FWD_INTERNAL_H
 #include <stdio.h>
+#include <time.h>
 #include "wubu_inkling2.h"
 /* Seams between wubu_inkling2_fwd.c and its leaves. A leaf may only see what is declared here. */
 
@@ -232,4 +233,26 @@ extern int wubu_vk_iq_group(int64_t, const void *, int, int, int, const int *, i
 extern int wubu_vk_iq_group_collect(float *) __attribute__((weak));
 extern int wubu_vk_q20_group(int64_t, const void *, int, int, const int *, int, int,
                              const float *const *, float **) __attribute__((weak));
+
+/* --- in2_sliding.c callees that stay in the forward (leaf 10) --- */
+void in2_rmsnorm(const float *x, const float *w, int n, float eps, float *out);
+void in2_rmsnorm_unweighted(const float *x, int n, float eps, float *out);
+void in2_mix(const float *blocks, int n_blocks, int block_stride, int pos_off, const float *partial, const float *queries, int n_q, int d, float eps, float *out);
+void in2_message_gate(const float *h, const float *message, const float *down, const float *forget, const float *msgp, int d, int rank, float eps, float *out);
+void in2_region_tick(int id);
+extern double in2_arq_sec, in2_alloc_sec, in2_moe_prep_sec, in2_kvproj_sec;
+extern long in2_moe_calls_ext;
+extern double g_q_norm, g_q_mm, g_q_clip, g_q_gate, g_q_rms;
+extern long g_q_calls;
+extern int g_q_rank;
+extern double g_ap[3];
+extern int g_ap_on, g_ap_armed;
+extern double in2_kvconv_sec, in2_mixfn_sec, in2_tail_sec;
+extern long in2_arq_calls;
+extern double in2_phase[8];
+extern clock_t _tk;
+extern double _tkh;
+int in2_kv_enabled(void);
+void in2_ap_report(void);
+extern void *in2_gpu_batch_res_fn;
 #endif

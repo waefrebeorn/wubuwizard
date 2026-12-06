@@ -34,6 +34,7 @@ SRCS=(
   src/in2_moe.c            # split leaf 7 of the forward: MoE dispatch bodies (batch, in2_moe)
   src/in2_lane.c           # split leaf 8 of the forward: quantised matvec dispatch (impl, nt, mt)
   src/in2_dn.c             # split leaf 9 of the forward: DN group-lane cluster (expert_one, groups, probe)
+  src/in2_sliding.c        # split leaf 10 of the forward: sliding-attention layer body
   src/in2_tensor.c         # split leaf 5 of the forward: tensor dequantise + dq cache + embed
   src/in2_state.c          # split leaf 6 of the forward: KV/stream/state/conv helpers + their globals
   src/wubu_q8_dot.c

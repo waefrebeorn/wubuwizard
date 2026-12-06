@@ -1,0 +1,915 @@
+/* in2_sliding.c -- the sliding-attention layer body (one function, in2_layer_sliding).
+ *
+ * Split leaf 10 of wubu_inkling2_fwd.c, same method as leaves 1-9: body moved whole, same name.
+ * Its callees stay where they were (matvec dispatch in in2_lane.c, KV in in2_state.c, MoE in
+ * in2_moe.c, norms/mix/message_gate/region counters in the forward, de-staticed via the seam).
+ */
+#define _GNU_SOURCE 1
+#include "in2_fwd_internal.h"
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <math.h>
+#include <omp.h>
+#include "wubu_wall.h"
+
+int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
+                      int il, float *h, int n_tok, int pos0, const float *blocks, int n_blocks,
+                      const float *msgs, const int *pos)
+{
+    const wubu_in2_layer_t *L = &m->layer[il];
+    if (getenv("IN2_LAYERWHY")) {
+        static long c;
+        if ((c++ % 500) == 0) fprintf(stderr, "LAYERWHY sliding calls=%ld il=%d n_tok=%d\n", c, il, n_tok);
+    }
+    /* Same contract as the full-attention path: pos == NULL means the contiguous batch (pos0 + t) that every
+     * existing caller produces; a non-NULL array is one absolute position per token, for several sequences
+     * sharing one cache. The non-cache recompute path indexes the batch buffer as (j - pos0), which only makes
+     * sense contiguously, so a disjoint batch is served from the cache. */
+    #define POS(t) (pos ? (pos)[(size_t)(t)] : (pos0 + (t)))
+    int _maxp = pos0 + (n_tok > 0 ? n_tok - 1 : 0);
+    if (pos) { for (int _t = 0; _t < n_tok; ++_t) if (pos[_t] > _maxp) _maxp = pos[_t]; }
+    const int d = cfg->d_model, NH = cfg->n_head, NKV = cfg->n_kv_head, HD = cfg->head_dim;
+    const float eps = cfg->rms_eps;
+
+    const int DBG = getenv("IN2_DEBUG") != NULL;
+    /* Timer origin for the phase split. It MUST be set at function entry: it was previously set further down,
+     * after the first TKPH had already fired, so the "mix" phase was timing the PREVIOUS layer's uninstrumented
+     * tail and reporting 81% of layer time for code that measured 0.000 s when instrumented directly. */
+    _tk = clock(); _tkh = in2_now();
+    float *an = in2_tensor_to_f32(ctx, &L->attn_norm, NULL);
+    if (!an) { if (DBG) fprintf(stderr, "[L%d] attn_norm failed\n", il); return WUBU_INKLING2_ERR_IO; }
+    in2_region_tick(1); if (DBG) fprintf(stderr, "[L%d] step1 ok\n", il);
+
+    /* 0. attention_input: the depth mix that runs on every layer above 0 (blk.0 has no attn_res_query).
+     *    The layer was previously norming the raw hidden state and skipping this entirely, which is why
+     *    the sliding and full layers disagreed about what they were looking at. */
+    const double _al0 = in2_now();
+    float *mixh = (float *)calloc((size_t)n_tok * d, sizeof(float));
+    in2_alloc_sec += (in2_now() - _al0);
+    if (!mixh) { free(an); return WUBU_INKLING2_ERR_IO; }
+    const double _a0 = in2_now();
+    /* Borrowed rather than copied: in2_mix takes const float*, so the dequant cache's own buffer is usable
+     * directly and the pointer must not be freed here. MEASURED SIZE: this tensor is 2304 floats (9 KB), not
+     * the 2304x2304 matrix an earlier comment claimed - reading the GGUF header shows dims=[2304] type=0 for
+     * blk.N.attn_res_query.weight. The change is therefore neutral in time (~3.00 vs 3.03 tok/s); it is kept
+     * only because it removes the per-visit allocation. */
+    const float *arq = in2_tensor_borrow(ctx, &L->attn_res_q);
+    in2_arq_sec += (in2_now() - _a0); in2_arq_calls++;
+    if (arq && il > 0) {
+        /* At a boundary the reference banks this layer's input between the two mixes, so the
+         * attention_input mix must exclude the entry the caller has already appended, while the
+         * mlp_input mix below must include it. */
+        const int n_attn = (cfg->attn_res_block > 0 && il % cfg->attn_res_block == 0)
+                         ? n_blocks - 1 : n_blocks;
+        for (int t = 0; t < n_tok; ++t) {
+            const double _m0 = in2_now();
+            in2_mix(blocks, n_attn, n_tok * d, t * d, h + (size_t)t * d, arq, 1, d, eps,
+                    mixh + (size_t)t * d);
+            in2_mixfn_sec += (in2_now() - _m0);
+        }
+    } else {
+        memcpy(mixh, h, sizeof(float) * (size_t)n_tok * d);
+    }
+    if ((il == 1 || il == 5) && getenv("IN2_DUMP_FULLMIX")) {
+        /* blk.5 is the first full layer: its mix takes THREE queries, a path blk.1 never exercises */
+        char mp[512]; snprintf(mp, sizeof mp, "%s/L%02d_mix.bin", getenv("IN2_DUMP_FULLMIX"), il);
+        FILE *mf = fopen(mp, "wb");
+        if (mf) { fwrite(mixh, sizeof(float), (size_t)n_tok * d * 3, mf); fclose(mf); }
+    }
+    if (il == 1 && getenv("IN2_DUMP_MIX")) {
+        FILE *mf = fopen(getenv("IN2_DUMP_MIX"), "wb");
+        if (mf) { fwrite(mixh, sizeof(float), (size_t)n_tok * d, mf); fclose(mf); }
+    }
+    if (il == cfg->loop_core_start && getenv("IN2_DUMP_CTRL")) {
+        /* blk.6's four ctrl triples, so the gate formula can be solved against the reference numerically */
+        static const char *_nm[4] = { "attn", "k", "v", "mlp" };
+        (void)_nm;
+        char _p[512];
+        for (int s = 0; s < 4; ++s) {
+            static const char *part[3] = { "down", "forget", "gain" };
+            for (int q = 0; q < 3; ++q) {
+                wubu_in2_tensor_t *tt = (q == 0) ? &((wubu_in2_layer_t *)L)->loop_down[s]
+                                      : (q == 1) ? &((wubu_in2_layer_t *)L)->loop_forget[s]
+                                                 : &((wubu_in2_layer_t *)L)->loop_gain[s];
+                int64_t nn = 0;
+                float *vv = in2_tensor_to_f32(ctx, tt, &nn);
+                if (!vv) continue;
+                snprintf(_p, sizeof _p, "%s/ctrl_%d_%s.bin", getenv("IN2_DUMP_CTRL"), s, part[q]);
+                FILE *_f = fopen(_p, "wb");
+                if (_f) { fwrite(vv, sizeof(float), (size_t)nn, _f); fclose(_f); }
+                free(vv);
+            }
+        }
+        /* the k/v short-conv kernels, to test whether the conv state is zeroed per pass */
+        {
+            float *kc = in2_tensor_to_f32(ctx, &((wubu_in2_layer_t *)L)->k_conv, NULL);
+            float *vc = in2_tensor_to_f32(ctx, &((wubu_in2_layer_t *)L)->v_conv, NULL);
+            if (kc) { FILE *_f = in2_dumpf("ctrl_kconv.bin");
+                      if (_f) { fwrite(kc, sizeof(float), 4u * 1024u, _f); fclose(_f); } free(kc); }
+            if (vc) { FILE *_f = in2_dumpf("ctrl_vconv.bin");
+                      if (_f) { fwrite(vc, sizeof(float), 4u * 1024u, _f); fclose(_f); } free(vc); }
+        }
+    }
+
+    if (il == cfg->loop_core_start && getenv("IN2_DUMP_MSG2")) {
+        /* the true depth-mix output, before any gate overwrites mixh (slot 3 reuses the buffer) */
+        static int _vm = 0;
+        char _p[512];
+        snprintf(_p, sizeof _p, "%s/mix_v%d.bin", getenv("IN2_DUMP_MSG2"), _vm++);
+        FILE *_f = fopen(_p, "wb");
+        if (_f) { fwrite(mixh, sizeof(float), (size_t)n_tok * d, _f); fclose(_f); }
+    }
+
+    TKPH(0);
+    const double _qn0 = in2_now();
+    /* 1. attn_norm applied to the mixed state. In passes after the first, q/k/v each get their own
+     *    message-gated input and the same norm is applied to all three (the reference uses one
+     *    input_layernorm for sliding layers, unlike the full layers' three). */
+    float *xn = (float *)calloc((size_t)n_tok * d, sizeof(float));
+    float *xkk = (float *)calloc((size_t)n_tok * d, sizeof(float));
+    float *xvv = (float *)calloc((size_t)n_tok * d, sizeof(float));
+    if (msgs) {
+        float *g_k = getenv("IN2_DUMP_MSG2") ? (float *)calloc((size_t)n_tok * d, sizeof(float)) : NULL;
+        /* One scratch buffer for the whole block. This used to calloc and free d floats per slot per token --
+         * three alloc/free pairs on every visit, in the same loop where the weights above were already made
+         * borrowed because copying them was waste. in2_message_gate and the memcpy path both write all of d. */
+        g_q_rank = cfg->loop_gate_rank;
+        float *gated_scratch = (float *)calloc((size_t)d, sizeof(float));
+        if (!gated_scratch) { free(xn); free(xkk); free(xvv); return WUBU_INKLING2_ERR_IO; }
+        for (int s = 0; s < 3; ++s) {   /* slot 3 (mlp) is gated later, on the MLP depth mix, not on mixh */
+            /* Borrowed: read-only message-gate weights, previously copied and freed per visit. */
+            const float *dw = in2_tensor_borrow(ctx, &L->loop_down[s]);
+            const float *fw = in2_tensor_borrow(ctx, &L->loop_forget[s]);
+            const float *gw = in2_tensor_borrow(ctx, &L->loop_gain[s]);
+            if (s == 0 && getenv("IN2_GATE_DUMP")) { static int _sd; if (!_sd) { _sd = 1;
+                const wubu_in2_tensor_t *_t[3] = { &L->loop_down[0], &L->loop_forget[0], &L->loop_gain[0] };
+                fprintf(stderr, "GATE_TY down=%d forget=%d gain=%d (f32 dequant = 1.12 MB each at rank 64)\n",
+                        _t[0]->info ? (int)_t[0]->info->ggml_type : -1,
+                        _t[1]->info ? (int)_t[1]->info->ggml_type : -1,
+                        _t[2]->info ? (int)_t[2]->info->ggml_type : -1); } }
+            float *dst = (s == 0) ? xn : (s == 1 ? xkk : xvv);
+            for (int t = 0; t < n_tok; ++t) {
+                float *gated = gated_scratch;
+                const double _gm0 = in2_now();
+                if (dw && fw && gw) in2_message_gate(mixh + (size_t)t * d, msgs + ((size_t)t * 4 + s) * d, dw, fw, gw,
+                                                     d, cfg->loop_gate_rank, eps, gated);
+                else                memcpy(gated, mixh + (size_t)t * d, sizeof(float) * d);
+                if (g_k && s == 1) memcpy(g_k + (size_t)t * d, gated, sizeof(float) * d);
+                /* IN2_DUMP_QDIR: the oracle's `loop_q_in` is exactly this -- the control() output for slot 0 BEFORE
+                 * the input norm. Passes 2 and 3 are the wrong ones, and this seam exists on both sides only for them,
+                 * which is the reference saying where to look. */
+                if (s == 0 && getenv("IN2_DUMP_QDIR")) {
+                    char pl[600];
+                    snprintf(pl, sizeof pl, "%s/blk.%d.v%d.loop_q_in.bin", getenv("IN2_DUMP_QDIR"), il, g_visit);  /* vvis is declared below; g_visit is its source */
+                    FILE *lf = fopen(pl, "ab");
+                    if (lf) { fwrite(gated, sizeof(float), (size_t)d, lf); fclose(lf); }
+                }
+                if (omp_get_thread_num() == 0) g_q_gate += in2_now() - _gm0;
+                const double _gr0 = in2_now();
+                in2_rmsnorm(gated, an, d, eps, dst + (size_t)t * d);
+                if (omp_get_thread_num() == 0) g_q_rms += in2_now() - _gr0;
+            }
+            
+        }
+        free(gated_scratch);
+        if (g_k && il == cfg->loop_core_start) {
+            static int _vg = 0;
+            char _p[512];
+            snprintf(_p, sizeof _p, "%s/gate_k_v%d.bin", getenv("IN2_DUMP_MSG2"), _vg++);
+            FILE *_f = fopen(_p, "wb");
+            if (_f) { fwrite(g_k, sizeof(float), (size_t)n_tok * d, _f); fclose(_f); }
+        }
+        free(g_k);
+    } else {
+        for (int t = 0; t < n_tok; ++t) {
+            in2_rmsnorm(mixh + (size_t)t * d, an, d, eps, xn + (size_t)t * d);
+            memcpy(xkk + (size_t)t * d, xn + (size_t)t * d, sizeof(float) * d);
+            memcpy(xvv + (size_t)t * d, xn + (size_t)t * d, sizeof(float) * d);
+        }
+    }
+
+    if (omp_get_thread_num() == 0) g_q_norm += in2_now() - _qn0;
+    /* 2. q: project, scale+clip per head. */
+    const int qdim = NH * HD, kdim = NKV * HD;
+    if (il == cfg->loop_core_start && getenv("IN2_DUMP_MSG2")) {
+        /* one file per visit of the first core layer: visit 2 is loop pass 2 (the first pass with messages) */
+        static int _v6 = 0;
+        char _p[512];
+        snprintf(_p, sizeof _p, "%s/il6_v%d.bin", getenv("IN2_DUMP_MSG2"), _v6++);
+        FILE *_f = fopen(_p, "wb");
+        if (_f) {
+            fwrite(mixh, sizeof(float), (size_t)n_tok * d, _f);                 /* the 1-query depth mix */
+            if (msgs) fwrite(msgs, sizeof(float), (size_t)n_tok * 4 * d, _f);   /* 4 role messages per token */
+            fwrite(xn, sizeof(float), (size_t)n_tok * d, _f);                   /* gated+normed q input */
+            fwrite(xkk, sizeof(float), (size_t)n_tok * d, _f);                  /* gated+normed k input */
+            fwrite(xvv, sizeof(float), (size_t)n_tok * d, _f);                  /* gated+normed v input */
+            fclose(_f);
+        }
+    }
+    if (!g_kv && in2_kv_enabled()) {
+        /* Real sizing. Sliding layers never look past EXT keys, so the ring holds EXT rows per visit:
+         * 72 x 1024 x 1024 x 4 B x 2 = 604 MB, which is the honest cost of a 1024-token window on this model.
+         * IN2_KV_POS lowers it for short-context work. */
+        static in2_kv_t boot;
+        const char *pz = getenv("IN2_KV_POS");
+        const int ctx  = pz ? atoi(pz) : 1024;
+        /* PER-VISIT CAPACITY. IN2_KV_TRACE puts full attention at visits 5,11,17,23,29,35,41,47 only - every other
+         * visit is sliding and can never read past cfg->swa_window (1024 in this model). Allocating `ctx` rows for all
+         * 72 visits, as this line used to, is what made a long context unaffordable: 72 x 1M x 1024 x 4 B x 2 = 603 GB
+         * for a 1M context. Sized per visit the same context is 8 x 1M x 1024 x 8 B = 68.7 GB in f32, and the 64
+         * sliding visits stay at 1024 rows forever (0.5 GB). The layer rule is the same one is_full_attn_layer uses,
+         * restated here because the cache is built before the model is loaded. */
+        const int swa = cfg->swa_window > 0 ? cfg->swa_window : 1024;
+        const int rb  = cfg->attn_res_block > 1 ? cfg->attn_res_block : 6;
+        int *rows = (int *)malloc(72 * sizeof(int));
+        if (rows) {
+            for (int v = 0; v < 72; ++v)
+                rows[v] = (v < 48 && (v % rb) == (rb - 1)) ? ctx : (swa < ctx ? swa : ctx);
+            if (in2_kv_init_pervisit(&boot, 72, kdim, swa, rows) == 0) {
+                g_kv = &boot; g_kv_window = swa;
+                g_streams[g_stream_cur].kv  = &boot;
+                g_streams[g_stream_cur].base = 0;
+                fprintf(stderr, "KV    ctx=%d rows/visit: %d full x %d + %d sliding x %d = %.1f MB\n",
+                        ctx, 8, ctx, 64, swa, (double) in2_kv_bytes(&boot) / 1048576.0);
+            }
+            free(rows);
+        }
+    }
+    if (!g_streams[g_stream_cur].kv2 && in2_kv_enabled()) {   /* per stream, not per process */
+        /* The residual and MoE convs only ever need the last three rows, so this record is a 3-row window per
+         * visit rather than a position ring: 72 x 3 x 2304 x 4 B x 2 = 4 MB, against 1.36 GB if it were sized
+         * like the K/V cache. */
+        in2_kv_t *boot2 = &g_boot2[g_stream_cur];
+        if (in2_kv_init(boot2, 72, d, 3, 3) == 0) { g_kv2 = boot2; g_streams[g_stream_cur].kv2 = boot2; }
+    }
+    /* pinned for the whole layer: the store advances g_visit at the end, so attention must not re-read it or it
+     * would attend to the next visit's empty rows */
+    const int vvis = g_visit;
+    if (il == 6 && getenv("IN2_VTRACE")) fprintf(stderr, "VISIT il=6 vvis=%d pos0=%d ntok=%d\n", vvis, pos0, n_tok);
+    if (il == 6) in2_pool_stats("visit");   /* per-visit allocator growth: names the phase, not the theory */
+    float *qcl = in2_tensor_to_f32(ctx, &L->q_clip, NULL);
+    float *q = (float *)calloc((size_t)n_tok * qdim, sizeof(float));
+    if (!q) { if (DBG) fprintf(stderr, "[L%d] q alloc failed\n", il);
+        free(an); free(xn); free(qcl); free(q); return WUBU_INKLING2_ERR_IO; }
+    in2_region_tick(2); if (DBG) fprintf(stderr, "[L%d] step2 ok (qcl=%p)\n", il, (void*)qcl);
+    const double _qm0 = in2_now();
+    g_q_calls++;
+    if (getenv("IN2_Q_DUMP")) { static int said;
+        if (!said) { said = 1;
+            fprintf(stderr, "Q_WQ ty=%d n_in=%d n_out=%d n_tok=%d il=%d thr=%d in_par=%d maxthr=%d\n",
+                    L->wq.info ? (int) L->wq.info->ggml_type : -1,
+                    d, qdim, n_tok, il, omp_get_thread_num(), omp_in_parallel(), omp_get_max_threads()); } }
+    /* NTBENCH: does one n_tok=3 pass cost less than three n_tok=1 passes on the same weights? The dense path reads
+     * every weight 2.99 times a token (2079 MB against 696 MB), so this is the measurement that decides whether batching
+     * the three slots is worth a layer-loop refactor. Same tensor, same shapes, same kernel. */
+    if (getenv("IN2_NTBENCH")) {
+        static int _ntb_done;
+        if (!_ntb_done) {
+            _ntb_done = 1;
+            const int _nt = 3;
+            float *_x3 = malloc(sizeof(float) * (size_t) _nt * (size_t) d);
+            float *_y1 = malloc(sizeof(float) * (size_t) qdim);
+            float *_y3 = malloc(sizeof(float) * (size_t) _nt * (size_t) qdim);
+            if (_x3 && _y1 && _y3) {
+                for (size_t _i = 0; _i < (size_t) _nt * (size_t) d; ++_i)
+                    _x3[_i] = (float) (((_i * 2654435761u) % 1000u) - 500) / 1000.0f;
+                const double _a0 = in2_now();
+                for (int _r = 0; _r < _nt; ++_r) in2_matvec_nt(ctx, &L->wq, _x3 + (size_t) _r * d, 1, d, qdim, _y1);
+                const double _a1 = in2_now();
+                in2_matvec_nt(ctx, &L->wq, _x3, _nt, d, qdim, _y3);
+                const double _a2 = in2_now();
+                double _er = 0.0;
+                for (int _j = 0; _j < qdim; ++_j) {
+                    const double _dv = fabs((double) _y3[(size_t) (_nt - 1) * qdim + _j] - (double) _y1[_j]);
+                    if (_dv > _er) _er = _dv;
+                }
+                fprintf(stderr, "NTBENCH three nt=1: %.1f us   one nt=3: %.1f us   speedup %.2fx   max|d| last row %.3e\n",
+                        (_a1 - _a0) * 1e6, (_a2 - _a1) * 1e6, (_a1 - _a0) / (_a2 - _a1), _er);
+            }
+            free(_x3); free(_y1); free(_y3);
+        }
+    }
+
+    if (in2_matvec_nt(ctx, &L->wq, xn, n_tok, d, qdim, q) != WUBU_INKLING2_OK) {
+        free(an); free(xn); free(qcl); free(q); return WUBU_INKLING2_ERR_IO;
+    }
+    if (omp_get_thread_num() == 0) g_q_mm += in2_now() - _qm0;
+    /* Before the scale+clip, on request. The reference records its q seam at some point around here and the
+     * post-clip dump cannot say WHICH: the two candidate vectors have similar norms (32.61 vs 32.62), so a
+     * mismatch of 1.6% looks identical to a mispaired seam. Writing both lets the seam be validated instead of
+     * assumed -- if the pre-clip vector is the one that matches, every divergence measured post-clip is suspect. */
+    if (il == (getenv("IN2_DUMP_QLAYER") ? atoi(getenv("IN2_DUMP_QLAYER")) : 1) && getenv("IN2_DUMP_Q_PRE")) {
+        FILE *pf = fopen(getenv("IN2_DUMP_Q_PRE"), "wb");
+        if (pf) { fwrite(q, sizeof(float), (size_t)n_tok * qdim, pf); fclose(pf); }
+    }
+    const double _qc0 = in2_now();
+    for (int t = 0; t < n_tok; ++t)
+        in2_l2_clip(q + (size_t)t * qdim, qcl, NH, HD, 22.6274166f);
+    if (omp_get_thread_num() == 0) g_q_clip += in2_now() - _qc0;
+    /* The layer used to be hardcoded to 1, which made the q seam unmeasurable at the one layer that matters:
+     * layer 0 is where the layer-wise comparison says the 1% gap is born. IN2_DUMP_QLAYER picks it; the
+     * default stays 1 so every recorded run keeps meaning what it meant. */
+    /* IN2_DUMP_QDIR=<dir>: post-clip q per (layer, visit), appended across calls, in the oracle's own vocabulary
+     * (`blk.<V>.q`, shape [tokens, heads, head_dim]). IN2_DUMP_Q above overwrites a single file, so it only ever
+     * kept the last forward -- unusable for a per-pass, per-token comparison, which is exactly what the layer-6
+     * decode question needs. */
+    if (getenv("IN2_DUMP_QDIR")) {
+        char pq[600];
+        snprintf(pq, sizeof pq, "%s/blk.%d.v%d.q.bin", getenv("IN2_DUMP_QDIR"), il, vvis);
+        FILE *qf = fopen(pq, "ab");
+        if (qf) { fwrite(q, sizeof(float), (size_t)n_tok * qdim, qf); fclose(qf); }
+    }
+    if (il == (getenv("IN2_DUMP_QLAYER") ? atoi(getenv("IN2_DUMP_QLAYER")) : 1) && getenv("IN2_DUMP_Q")) {
+        FILE *qf = fopen(getenv("IN2_DUMP_Q"), "wb");
+        if (qf) {
+            fwrite(xn, sizeof(float), (size_t)n_tok * d, qf);        /* attn-normed input */
+            fwrite(q,  sizeof(float), (size_t)n_tok * qdim, qf);     /* post-clip q */
+            fclose(qf);
+        }
+    }
+
+    TKPH(1);
+    /* 3. k, v: project, static short conv, then bare L2 clip (k) / unweighted rms (v). */
+    /* Wk/Wv used to be materialised here as full float matrices and then never read - the projections call
+     * in2_matvec_nt on the tensors directly. At 1024x2304 that is 9.4 MB x 2 per layer visit, ~750 MB of dead
+     * memcpy per decode token (and, since neither was in the free list, a leak of the same size). */
+    float *kc = in2_tensor_to_f32(ctx, &L->k_conv, NULL);
+    float *vc = in2_tensor_to_f32(ctx, &L->v_conv, NULL);
+    float *kraw = (float *)calloc((size_t)n_tok * kdim, sizeof(float));
+    float *vraw = (float *)calloc((size_t)n_tok * kdim, sizeof(float));
+    float *kt = (float *)calloc((size_t)n_tok * kdim, sizeof(float));
+    float *vt = (float *)calloc((size_t)n_tok * kdim, sizeof(float));
+    float *k = (float *)calloc((size_t)n_tok * kdim, sizeof(float));
+    float *v = (float *)calloc((size_t)n_tok * kdim, sizeof(float));
+    int rc = WUBU_INKLING2_OK;
+    if (!kc || !vc || !kraw || !vraw || !kt || !vt || !k || !v) rc = WUBU_INKLING2_ERR_IO;
+    extern double in2_wall_now(void);
+    const double _kp0 = in2_wall_now();
+    if (rc == WUBU_INKLING2_OK) {
+        if (in2_matvec_nt(ctx, &L->wk, xkk, n_tok, d, kdim, kraw) != WUBU_INKLING2_OK) rc = WUBU_INKLING2_ERR_IO;
+        else if (in2_matvec_nt(ctx, &L->wv, xvv, n_tok, d, kdim, vraw) != WUBU_INKLING2_OK) rc = WUBU_INKLING2_ERR_IO;
+    }
+    in2_kvproj_sec += in2_wall_now() - _kp0;
+    const double _kc0 = in2_wall_now();
+    if (rc == WUBU_INKLING2_OK) {
+        if (g_kv) {
+            /* Cache mode: conv each row against the cached raw neighbours and push the raw row immediately, so
+             * the next row in this same batch sees it. The batch conv cannot do this - it only knows the rows it
+             * was handed, so a single new position would pad the first taps with zeros. */
+            for (int t = 0; t < n_tok; ++t) {
+                in2_kv_conv_row(in2_kv_hist_k(g_kv, vvis, 3), kraw + (size_t)t * kdim, kdim, kc, 4, kt + (size_t)t * kdim);
+                in2_kv_conv_row(in2_kv_hist_v(g_kv, vvis, 3), vraw + (size_t)t * kdim, kdim, vc, 4, vt + (size_t)t * kdim);
+                in2_kv_store_raw(g_kv, vvis, kraw + (size_t)t * kdim, vraw + (size_t)t * kdim);
+            }
+        } else {
+            in2_shortconv(kraw, n_tok, kdim, kc, 4, kt);
+        }
+        if (il == 1 && getenv("IN2_DUMP_KV")) {
+            /* kraw then post-conv k, so the conv formula can be checked in isolation from the matvec */
+            FILE *kf = fopen(getenv("IN2_DUMP_KV"), "wb");
+            if (kf) {
+                fwrite(kraw, sizeof(float), (size_t)n_tok * kdim, kf);
+                fwrite(kt,   sizeof(float), (size_t)n_tok * kdim, kf);
+                fwrite(kc,   sizeof(float), 4 * (size_t)kdim, kf);
+                fclose(kf);
+            }
+        }
+        if (!g_kv) in2_shortconv(vraw, n_tok, kdim, vc, 4, vt);
+        if (il == 1 && getenv("IN2_DUMP_V")) {
+            FILE *vf = fopen(getenv("IN2_DUMP_V"), "wb");
+            if (vf) { fwrite(vraw, sizeof(float), (size_t)n_tok*kdim, vf);
+                      fwrite(vt,   sizeof(float), (size_t)n_tok*kdim, vf);
+                      fwrite(vc,   sizeof(float), 4*(size_t)kdim, vf);
+                      fclose(vf); }
+        }
+        for (int t = 0; t < n_tok; ++t) {
+            memcpy(k + (size_t)t * kdim, kt + (size_t)t * kdim, sizeof(float) * kdim);
+            in2_l2_clip(k + (size_t)t * kdim, NULL, NKV, HD, 22.6274166f);
+            if (g_kv) {
+                const int gp = g_kv_pos + t, vis = vvis;
+                in2_kv_store_post_k(g_kv, vis, gp, k + (size_t)t * kdim);
+            }
+            memcpy(v + (size_t)t * kdim, vt + (size_t)t * kdim, sizeof(float) * kdim);
+            float *row = v + (size_t)t * kdim;
+            for (int hh = 0; hh < NKV; ++hh) in2_rmsnorm_unweighted(row + hh * HD, HD, eps, row + hh * HD);
+            if (g_kv) {
+                in2_kv_store_post_v(g_kv, vvis, g_kv_pos + t, row);
+            }
+        }
+        /* IN2_DUMP_QDIR also receives k and v (post-clip / post-rms, the oracle's `blk.<V>.k` and `.v`). The point of
+         * dumping them: q matched the reference to 2.4e-07 on the very rows where the layer's output is wrong, so the
+         * divergence is k, v, attention or ffn -- and k/v are the pair computed by two different code paths depending
+         * on whether the cache is on (row-by-row shortconv with a per-visit history vs one whole-block conv). */
+        if (getenv("IN2_DUMP_QDIR")) {
+            char pk[600];
+            snprintf(pk, sizeof pk, "%s/blk.%d.v%d.k.bin", getenv("IN2_DUMP_QDIR"), il, vvis);
+            FILE *kf = fopen(pk, "ab");
+            if (kf) { fwrite(k, sizeof(float), (size_t)n_tok * kdim, kf); fclose(kf); }
+            snprintf(pk, sizeof pk, "%s/blk.%d.v%d.v.bin", getenv("IN2_DUMP_QDIR"), il, vvis);
+            FILE *vf = fopen(pk, "ab");
+            if (vf) { fwrite(v, sizeof(float), (size_t)n_tok * kdim, vf); fclose(vf); }
+        }
+        if (g_kv && getenv("IN2_KV_VERIFY")) {
+            /* read back what was just stored and compare with the live rows: this is an index test, not a numerics
+             * test - the cache is written from these same bytes, so anything nonzero here means the slot mapping
+             * or the visit identity is wrong, which is the failure a later read path would silently inherit. */
+            float worst = 0.0f;
+            for (int t = 0; t < n_tok; ++t) {
+                const float *ck = in2_kv_k(g_kv, vvis, g_kv_pos + t);
+                const float *cv = in2_kv_v(g_kv, vvis, g_kv_pos + t);
+                if (!ck || !cv) { worst = 1e30f; break; }
+                for (int e = 0; e < kdim; ++e) {
+                    float e1 = fabsf(ck[e] - k[(size_t)t * kdim + e]);
+                    float e2 = fabsf(cv[e] - v[(size_t)t * kdim + e]);
+                    if (e1 > worst) worst = e1;
+                    if (e2 > worst) worst = e2;
+                }
+            }
+            if (worst > 1e-6f) fprintf(stderr, "KV STORE MISMATCH L%d visit=%d worst=%.3e\n", il, vvis, worst);
+            else if (il == 0 && n_tok > 0) fprintf(stderr, "KV store ok L%d visit=%d n_tok=%d worst=%.3e\n", il, vvis, n_tok, worst);
+        }
+        if (g_kv) {
+            if (g_kv->n_stored < g_kv_pos + n_tok) g_kv->n_stored = g_kv_pos + n_tok;
+            ++g_visit;
+        }
+    }
+
+    in2_kvconv_sec += in2_wall_now() - _kc0;
+    TKPH(2);
+    /* 4. relative bias table from the normed input, plus sinks. */
+    /* Borrow, do not copy: in2_tensor_to_f32 returns a copy the caller owns, so this pair memcpy'd on every layer
+     * visit even on a cache hit. Both callees take const, and the borrow's own comment puts the waste at ~448 MB per
+     * decode token when the same mistake was made on the big matrices. */
+    const float *rcl = in2_tensor_borrow(ctx, &L->rel_clip);
+    const float *P = in2_tensor_borrow(ctx, &L->rel_bias);
+    /* The relative-projection width is 3*head_dim (the tensor is stored [d, 3*head_dim]), so DREL is
+     * 3*HD/NH. The old constant 16 produced NH*16, which equals 3*head_dim ONLY on the real model
+     * (24*16 = 384 = 3*128). The authored model stores 48 against 64, so the call read 1024 floats past the
+     * end of a 3072-float buffer: garbage, every hidden value non-finite, then the router crash. Deriving the
+     * width keeps both models exact instead of one lucky. */
+    const int RELW = 3 * HD;
+    const int DREL = (NH > 0 && RELW >= NH) ? RELW / NH : 16;
+    const int EXT = cfg->swa_window;
+    /* Relative-position vectors are kept for every token instead of being recomputed inside the query loop:
+     * the old code called this same projection once in the pre-pass and AGAIN for each query, n_tok times over,
+     * on weights that do not depend on the query. */
+    if (DREL * NH != RELW)
+        fprintf(stderr, "[L%d] relative width %d does not split evenly over %d heads (DREL=%d)\n", il, RELW, NH, DREL);
+    float *rs_all = (float *)calloc((size_t)n_tok * NH * DREL, sizeof(float));
+    float *bias = (float *)calloc((size_t)NH * EXT, sizeof(float));
+    float *sink = (float *)calloc((size_t)n_tok * NH, sizeof(float));
+    if (rcl && P && rs_all && bias && sink && rc == WUBU_INKLING2_OK) {
+        if (in2_matvec_nt(ctx, &L->wrel, xn, n_tok, d, NH * DREL, rs_all) != WUBU_INKLING2_OK) rc = WUBU_INKLING2_ERR_IO;
+        else if (in2_matvec_nt(ctx, &L->sink, xn, n_tok, d, NH, sink) != WUBU_INKLING2_OK) rc = WUBU_INKLING2_ERR_IO;
+        for (int t = 0; t < n_tok; ++t) in2_l2_clip(rs_all + (size_t)t * NH * DREL, rcl, NH, DREL, 8.0f);
+    } else { rc = WUBU_INKLING2_ERR_IO; if (DBG) fprintf(stderr, "[L%d] rel/sink failed rcl=%p P=%p\n", il, (void*)rcl, (void*)P); }
+
+/* Ordered scan of layer-0's non-matvec intermediates. MVNAN proved the matrix products are finite in and finite
+ * out up to blk.1, so the NaN is produced by one of these buffers; the FIRST tag to report bad elements is the
+ * operation responsible, in execution order. */
+#define IN2_NAST(tag, ptr, n) do {                                                   \
+    if (getenv("IN2_NANSTEP") && (ptr)) {                                            \
+        int64_t _b = 0, _f = -1;                                                     \
+        for (int64_t _i = 0; _i < (int64_t)(n); ++_i)                                \
+            if (!isfinite((ptr)[_i])) { if (_f < 0) _f = _i; ++_b; }                 \
+        if (_b) fprintf(stderr, "NANSTEP %-10s bad=%lld first=%lld\n", (tag),         \
+                        (long long)_b, (long long)_f);                               \
+    } } while (0)
+    in2_region_tick(4); if (DBG) fprintf(stderr, "[L%d] step4 rc=%d\n", il, rc);
+    IN2_NAST("rs_all", rs_all, (int64_t)n_tok * NH * DREL);
+    IN2_NAST("sink",   sink,   (int64_t)n_tok * NH);
+
+    TKPH(3);
+    /* 5. attention per head. The bias table is token-dependent, so it is recomputed per token; the
+     *    loop below therefore walks queries and rebuilds only the distances it needs. */
+    float *attn_out = (float *)calloc((size_t)n_tok * qdim, sizeof(float));
+    /* sized for the visible window, not the batch: with a cache n_key = min(pos0+t+1, EXT) and a 1-token step at
+     * pos0 = 3 writes four entries into a one-element buffer (that is the silent death on step 1). */
+    /* One slice per thread: the head loop is parallel now (heads write disjoint attn_out slices), so the logits/alpha
+     * workspaces can no longer be shared. Capacity is unchanged -- only multiplied by the thread count. */
+    const int nthreads_attn = omp_get_max_threads();
+    /* Sized by the WINDOW, not by the position. The key loop reads at most EXT keys (j0 clamps to gp+1-EXT), so
+     * allocating n_tok + pos0 + 1 grew this scratch linearly with context and re-touched a bigger block every token.
+     * Freed each visit, but glibc keeps the arena: measured 4.5 MB/token of RssAnon growth, dozens of 64 MB arena
+     * chunks, heading for OOM a few thousand tokens in. The window is the real bound. */
+    const size_t key_cap = ((size_t)(EXT > 0 ? EXT : (_maxp + 1)) + (size_t)n_tok + 1u);
+    float *lg_all, *al_all;   /* aliases so the parallel body can shadow 'logits'/'alpha' with its own slice */
+    float *alpha = (float *)calloc(key_cap * (size_t)nthreads_attn, sizeof(float));
+    float *logits = (float *)calloc(key_cap * (size_t)nthreads_attn, sizeof(float));
+    lg_all = logits; al_all = alpha;
+    if (attn_out && alpha && logits && rc == WUBU_INKLING2_OK) {
+        if (g_ap_on < 0) {
+            g_ap_on = getenv("IN2_ATTN_PARTS") ? 1 : 0;
+            if (g_ap_on && !g_ap_armed) { g_ap_armed = 1; atexit(in2_ap_report); }
+        }
+        for (int t = 0; t < n_tok; ++t) {
+            const int kvh_stride = NH / NKV;
+            /* bias table from the already-clipped per-token relative vector */
+            in2_rel_bias_table(rs_all + (size_t)t * NH * DREL, P, NH, DREL, EXT, bias);
+            IN2_NAST("bias", bias, (int64_t)NH * EXT);
+            /* Heads are independent: each writes attn_out[t][hh], reads only the bias/sink tables and the KV. Parallel
+             * over heads therefore changes no arithmetic -- every head computes exactly what it computed serially --
+             * which is why the reference ids stay identical rather than merely close. The head loop was the remaining
+             * single-threaded region in the forward; at 192 tokens of context the attention core was 20 % of the wall
+             * and all of it ran on one core. */
+            #pragma omp parallel for schedule(static)
+            for (int hh = 0; hh < NH; ++hh) {
+                float *logits = lg_all + (size_t)omp_get_thread_num() * key_cap;
+                float *alpha  = al_all + (size_t)omp_get_thread_num() * key_cap;
+                double _a0 = 0.0, _a1 = 0.0;
+                if (g_ap_on) _a0 = omp_get_wtime();
+                const int kvh = hh / kvh_stride;
+                /* Positions are addressed globally so the same loop serves a full recompute (pos0 = 0, every key
+                 * local) and an incremental step (pos0 = already-cached prefix, keys read from the cache). With no
+                 * cache attached the lookup is the local array and the arithmetic is bit-identical to before. */
+                const int gp = POS(t);
+                if (il == 6 && getenv("IN2_KROW") && t == 0 && hh == 0) {
+                    const float *sk = g_kv ? in2_kv_k(g_kv, vvis, 0) : k;
+                    const float *sv = g_kv ? in2_kv_v(g_kv, vvis, 0) : v;
+                    fprintf(stderr, "ATT row0 mode=%s pos0=%d nkey=%d k=[%.8g %.8g] v=[%.8g %.8g]\n",
+                            g_kv ? "cache" : "local", pos0, gp + 1,
+                            sk ? sk[0] : 0.f, sk ? sk[1] : 0.f, sv ? sv[0] : 0.f, sv ? sv[1] : 0.f);
+                }
+                /* 1/sqrt(HD) was recomputed per (head, key): 9216 sqrt+div per token at 384 keys. Loop-invariant. */
+                const float inv_sqrt_hd = 1.0f / sqrtf((float)HD);
+                const int j0 = (gp + 1 > EXT) ? (gp + 1 - EXT) : 0;
+                int n_key = 0;
+                const int jlo = j0 > in2_stream_base() ? j0 : in2_stream_base();
+                for (int j = jlo; j <= gp; ++j) {
+                    const int dist = gp - j;
+                    const float *qa = q + (size_t)t * qdim + hh * HD;
+                    const float *kb;
+                    if (g_kv) {
+                        kb = in2_kv_k_head(g_kv, vvis, j, kvh * HD, HD);
+                        if (!kb) continue;
+                    } else {
+                        kb = k + (size_t)(j - pos0) * kdim + kvh * HD;
+                    }
+                    logits[n_key] = in2_attn_dot(qa, kb, HD) * inv_sqrt_hd + bias[hh * EXT + dist];
+                    ++n_key;
+                }
+                if (g_ap_on) { _a1 = omp_get_wtime(); 
+                    #pragma omp atomic
+                    g_ap[0] += _a1 - _a0; _a0 = _a1; }
+                in2_softmax_sink(logits, n_key, sink[(size_t)t * NH + hh], alpha);
+                if (g_ap_on) { _a1 = omp_get_wtime(); 
+                    #pragma omp atomic
+                    g_ap[1] += _a1 - _a0; _a0 = _a1; }
+                /* Layer index in the tag this time: a scan that prints only failures cannot say where the first
+                 * one is, which is exactly how the previous NANSTEP line got misread as layer 0. */
+                if (getenv("IN2_ATTNTRACE")) {
+                    long bl = 0, ba = 0; float lmx = -1e30f;
+                    for (int j = 0; j < n_key; ++j) { if (!isfinite(logits[j])) ++bl; if (logits[j] > lmx) lmx = logits[j]; }
+                    for (int j = 0; j < n_key; ++j) if (!isfinite(alpha[j])) ++ba;
+                    if (bl || ba) fprintf(stderr, "ATTNTRACE il=%d t=%d h=%d n_key=%d bad_logits=%ld bad_alpha=%ld maxlogit=%g\n",
+                                          il, t, hh, n_key, bl, ba, (double)lmx);
+                }
+                float *o = attn_out + (size_t)t * qdim + hh * HD;
+                for (int j = 0; j < n_key; ++j) {
+                    const float a = alpha[j];
+                    const float *vb;
+                    if (g_kv) {
+                        vb = in2_kv_v_head(g_kv, vvis, j0 + j, kvh * HD, HD);
+                        if (!vb) continue;
+                    } else {
+                        vb = v + (size_t)(j0 + j - pos0) * kdim + kvh * HD;
+                    }
+                    in2_attn_accum(o, vb, a, HD);
+                }
+                if (g_ap_on) g_ap[2] += omp_get_wtime() - _a0;
+            }
+        }
+        if (getenv("IN2_ATTNTRACE")) {
+            long bad = 0;
+            for (int64_t i = 0; i < (int64_t)n_tok * qdim; ++i) if (!isfinite(attn_out[i])) ++bad;
+            if (bad) fprintf(stderr, "ATTNTRACE il=%d attn_out bad=%ld of %lld\n", il, bad, (long long)n_tok * qdim);
+        }
+    } else { rc = WUBU_INKLING2_ERR_IO; in2_region_tick(5); if (DBG) fprintf(stderr, "[L%d] step5 failed attn_out=%p alpha=%p logits=%p\n", il, (void*)attn_out, (void*)alpha, (void*)logits); }
+    if (DBG) fprintf(stderr, "[L%d] step5 rc=%d\n", il, rc);
+    if (il == 1 && getenv("IN2_DUMP_ATTN")) {
+        FILE *af = fopen(getenv("IN2_DUMP_ATTN"), "wb");
+        if (af) {
+            fwrite(sink, sizeof(float), (size_t)n_tok * NH, af);
+            for (int hh2 = 0; hh2 < NH; ++hh2) fwrite(&bias[hh2 * EXT], sizeof(float), 1, af);
+            fwrite(attn_out, sizeof(float), (size_t)n_tok * qdim, af);
+            fclose(af);
+        }
+    }
+
+    TKPH(4);
+    /* 6. gated output projection into its own buffer: h still holds the layer input, which the
+     *    residual needs. sigmoid(attn_gate(xn)) * attn_out, then attn_output. */
+    float *gate = (float *)calloc((size_t)n_tok * qdim, sizeof(float));
+    float *ao = (float *)calloc((size_t)n_tok * d, sizeof(float));
+    if (gate && ao && rc == WUBU_INKLING2_OK) {
+        /* gated output projection: batch the gate across positions, apply sigmoid*attn_out elementwise, then batch
+         * attn_output over the gated buffer. attn_output is (qdim, d), so out[o] = sum_u W[o*qdim+u] * gate[u]. */
+        if (in2_matvec_nt(ctx, &L->wgate, xn, n_tok, d, qdim, gate) != WUBU_INKLING2_OK) rc = WUBU_INKLING2_ERR_IO;
+        else {
+            for (int t = 0; t < n_tok; ++t)
+                for (int i = 0; i < qdim; ++i) {
+                    const float gv = 1.0f / (1.0f + expf(-gate[(size_t)t * qdim + i]));
+                    gate[(size_t)t * qdim + i] = attn_out[(size_t)t * qdim + i] * gv;
+                }
+            /* IN2_DUMP_QDIR: `gate` is now the oracle's `attn_gated` (raw attention output times sigmoid(gate)),
+             * dumped before the output projection so it matches seam for seam. q, k and v were already exact here
+             * on the decode rows that fail, which puts the error inside attention itself or in this gate. */
+            if (getenv("IN2_DUMP_QDIR")) {
+                char pg[600];
+                snprintf(pg, sizeof pg, "%s/blk.%d.v%d.attn_gated.bin", getenv("IN2_DUMP_QDIR"), il, vvis);
+                FILE *gf = fopen(pg, "ab");
+                if (gf) { fwrite(gate, sizeof(float), (size_t)n_tok * qdim, gf); fclose(gf); }
+            }
+            if (in2_matvec_nt(ctx, &L->wo, gate, n_tok, qdim, d, ao) != WUBU_INKLING2_OK) rc = WUBU_INKLING2_ERR_IO;
+        }
+    } else { rc = WUBU_INKLING2_ERR_IO; in2_region_tick(6); if (DBG) fprintf(stderr, "[L%d] step6 failed gate=%p ao=%p\n", il, (void*)gate, (void*)ao); }
+    if (DBG) fprintf(stderr, "[L%d] step6 rc=%d\n", il, rc);
+
+    if (getenv("IN2_DUMPX")) {
+        static int _visits[64];
+        const int _visit = (il >= 0 && il < 64) ? _visits[il]++ : 0;
+        /* Layer-scoped: this site is inside the per-layer function, so an unscoped fixed path
+         * silently keeps the LAST layer's buffers (the instrument lied once already). */
+        const char *_dl = getenv("IN2_DUMPX_L");
+        const int _want = _dl ? atoi(_dl) : -1;
+        if (_want < 0 || _want == il) {
+            char p[512];
+            #define IN2_DX(NAME, PTR, N) do {                                       \
+                snprintf(p, sizeof p, "%s/d_%s_l%d_v%d.bin", in2_dumpdir(), (NAME), il, _visit); \
+                FILE *_f = fopen(p, "wb");                                          \
+                if (_f) { fwrite((PTR), sizeof(float), (size_t)(N), _f); fclose(_f); } \
+            } while (0)
+            IN2_DX("xn", xn, n_tok * d);
+            IN2_DX("q", q, n_tok * qdim);
+            IN2_DX("k", k, n_tok * kdim);
+            IN2_DX("v", v, n_tok * kdim);
+            IN2_DX("attn", attn_out, n_tok * qdim);
+            IN2_DX("ao", ao, n_tok * d);
+            IN2_DX("gate", gate, n_tok * qdim);
+            IN2_DX("bias", bias, NH * EXT);
+            IN2_DX("rs", rs_all, n_tok * NH * DREL);
+            IN2_DX("sink", sink, n_tok * NH);
+            IN2_DX("alpha", alpha, n_tok + pos0 + 1);
+            IN2_DX("logits", logits, n_tok + pos0 + 1);
+            IN2_DX("kraw", kraw, n_tok * kdim);
+            IN2_DX("kt", kt, n_tok * kdim);
+            IN2_DX("vraw", vraw, n_tok * kdim);
+            IN2_DX("vt", vt, n_tok * kdim);
+            IN2_DX("kc", kc, 4 * kdim);
+            IN2_DX("vc", vc, 4 * kdim);
+            #undef IN2_DX
+            if (_want == 0 && getenv("IN2_DUMP_W")) {
+                float *W = in2_tensor_to_f32(ctx, &L->wo, NULL);
+                FILE *_f = in2_dumpf("d_wo_l0.bin");
+                if (W && _f) {
+                    fwrite(W, sizeof(float), (size_t)d * qdim, _f);
+                    fprintf(stderr, "dumped wo layer0 %d x %d\n", d, qdim);
+                }
+                if (_f) fclose(_f);
+                free(W);
+            }
+            fprintf(stderr, "dumped layer %d vectors (xn/q/k/v/attn/ao/gate)\n", il);
+        }
+    }
+
+    TKPH(5);
+    /* 7. post-attention short conv, then the residual rule:
+     *    boundary (il % block_size == 0): the attention output becomes the residual and block_residual
+     *    is banked into block_states (a no-op here, single block);
+     *    otherwise: residual = block_residual + attention output. */
+    float *pc = in2_tensor_to_f32(ctx, &L->attn_post_conv, NULL);
+    float *res = (float *)calloc((size_t)n_tok * d, sizeof(float));
+    if (pc && res && rc == WUBU_INKLING2_OK) {
+        /* ao is the attention output after the wo projection; the conv below is the 4-tap stream conv. Dump the two
+         * separately: attn_gated (pre-wo) is exact on the decode rows while r (= out - ffn_out) is not, so the fault is
+         * in one of these two steps and nothing else. */
+        if (getenv("IN2_DUMP_QDIR")) {
+            char pw[600];
+            snprintf(pw, sizeof pw, "%s/blk.%d.v%d.ao.bin", getenv("IN2_DUMP_QDIR"), il, vvis);
+            FILE *wf = fopen(pw, "ab");
+            if (wf) { fwrite(ao, sizeof(float), (size_t)n_tok * (size_t)d, wf); fclose(wf); }
+        }
+        in2_conv_stream(g_kv2, vvis, 0, ao, n_tok, d, pc, 4, res);
+        if (getenv("IN2_DUMP_QDIR")) {
+            char pa[600];
+            snprintf(pa, sizeof pa, "%s/blk.%d.v%d.attn_out.bin", getenv("IN2_DUMP_QDIR"), il, vvis);
+            FILE *af = fopen(pa, "ab");
+            if (af) { fwrite(res, sizeof(float), (size_t)n_tok * (size_t)d, af); fclose(af); }
+        }
+        const int boundary = (cfg->attn_res_block > 0) && (il % cfg->attn_res_block == 0);
+        for (int t = 0; t < n_tok; ++t)
+            for (int i = 0; i < d; ++i) {
+                const size_t idx = (size_t)t * d + i;
+                if (!boundary) res[idx] = h[idx] + res[idx];
+            }
+    } else { rc = WUBU_INKLING2_ERR_IO; in2_region_tick(7); if (DBG) fprintf(stderr, "[L%d] step7 failed pc=%p res=%p\n", il, (void*)pc, (void*)res); }
+    if (DBG) fprintf(stderr, "[L%d] step7 rc=%d\n", il, rc);
+    if (il == 1 && getenv("IN2_DUMP_AO")) {
+        FILE *of = fopen(getenv("IN2_DUMP_AO"), "wb");
+        if (of) { fwrite(ao,  sizeof(float), (size_t)n_tok * d, of);
+                  fwrite(res, sizeof(float), (size_t)n_tok * d, of); fclose(of); }
+    }
+
+    TKPH(6);
+    /* 8. mlp_input: the same depth mix, one query, over [block_states; residual]. With no banked blocks
+     *    it degenerates to an unweighted RMS norm. */
+    float *fn = in2_tensor_to_f32(ctx, &L->ffn_norm, NULL);
+    float *moein = (float *)calloc((size_t)n_tok * d, sizeof(float));
+    float *moeout = (float *)calloc((size_t)n_tok * d, sizeof(float));
+    /* IN2_DUMP_QDIR: the FFN input, i.e. the oracle's `loop_ffn_in` (its control() output feeding the mlp/moe). The
+     * q/k/v/attn_gated chain is exact on the decode rows, so if this differs the error is in the mlp message path
+     * (msgs[3] / loop_ffn control) rather than in attention -- and routing is decided from exactly this tensor. */
+    if (getenv("IN2_DUMP_QDIR")) {
+        char pn[600];
+        snprintf(pn, sizeof pn, "%s/blk.%d.v%d.ffn_in.bin", getenv("IN2_DUMP_QDIR"), il, vvis);
+        FILE *nf = fopen(pn, "ab");
+        if (nf) { fwrite(moein, sizeof(float), (size_t)n_tok * d, nf); fclose(nf); }
+    }
+    if (getenv("IN2_WHY_MOE")) { static int _o; if (!_o) { _o = 1;
+        fprintf(stderr, "MOEPATH fn=%p moein=%p moeout=%p rc=%d n_tok=%d\n",
+                (const void *) fn, (void *) moein, (void *) moeout, rc, n_tok); } }
+    if (fn && moein && moeout && rc == WUBU_INKLING2_OK) {
+        const double _p0 = in2_now();
+        for (int t = 0; t < n_tok; ++t) {
+            float *tmp = (float *)calloc((size_t)d, sizeof(float));
+            float *g2 = (float *)calloc((size_t)d, sizeof(float));
+            float *frq = in2_tensor_to_f32(ctx, &L->ffn_res_q, NULL);
+            if (frq) in2_mix(blocks, n_blocks, n_tok * d, t * d, res + (size_t)t * d, frq, 1, d, eps, tmp);
+            else      in2_rmsnorm_unweighted(res + (size_t)t * d, d, eps, tmp);
+            free(frq);
+            /* the mlp slot's message gate acts on THIS mix (the reference's node_3652 = [mlp mix, msg]),
+             * and its output is normalised with ffn_norm - not attn_norm. */
+            if (msgs && g2) {
+                const float *dw = in2_tensor_borrow(ctx, &L->loop_down[3]);
+                const float *fw = in2_tensor_borrow(ctx, &L->loop_forget[3]);
+                const float *gw = in2_tensor_borrow(ctx, &L->loop_gain[3]);
+                if (dw && fw && gw) in2_message_gate(tmp, msgs + ((size_t)t * 4 + 3) * d, dw, fw, gw,
+                                                     d, cfg->loop_gate_rank, eps, g2);
+                else                memcpy(g2, tmp, sizeof(float) * d);
+                
+                in2_rmsnorm(g2, fn, d, eps, moein + (size_t)t * d);
+            } else {
+                in2_rmsnorm(tmp, fn, d, eps, moein + (size_t)t * d);
+            }
+            free(g2);
+            free(tmp);
+        }
+        { extern double in2_moe_prep_sec; in2_moe_prep_sec += in2_now() - _p0; }
+        { const double _p1 = in2_now();
+          rc = in2_moe(ctx, m, cfg, il, moein, n_tok, moeout);
+          /* Per-layer MoE output dump, the numeric oracle the chain path has never had: run twice (chain on/off) and diff L00..L23.
+           * Without it a path can return success and emit zeros, which is exactly what IN2_MOE_CHAIN does today. */
+          { const char *dp = getenv("IN2_DUMP_MOE");
+            if (dp && *dp && moeout) {
+                char _p[600];
+                snprintf(_p, sizeof _p, "%s/L%02d.bin", dp, il);
+                FILE *_f = fopen(_p, "wb");
+                if (_f) { if (fwrite(moeout, sizeof(float), (size_t) d, _f) != (size_t) d) {} fclose(_f); }
+            } }
+          extern double in2_moe_call_sec; extern long in2_moe_calls_ext;
+          in2_moe_call_sec += in2_now() - _p1; ++in2_moe_calls_ext; }
+        /* The MoE is the one block in layer 0's post-attention half that no instrument has covered: MVNAN watches the
+         * fallback's in2_matvec, while experts go through in2_dequant_slice. Scan its output here, with the layer. */
+        if (getenv("IN2_MOENAN")) {
+            long bad = 0, badexp = 0;
+            for (int64_t i = 0; i < (int64_t)n_tok * d; ++i) {
+                if (!isfinite(moeout[i])) ++bad;
+                if (!isfinite(moein[i])) ++badexp;
+            }
+            /* Which lane produced it: the file counts five MoE implementations in in2_moe_path[1..5], and the fused
+             * one at :2656 DOES check its dequant return -- so a NaN with rc=0 means a different lane ran. */
+            /* Addresses too: a scan of a buffer the engine never wrote is indistinguishable from a clean buffer. */
+            if (bad || badexp || getenv("IN2_PTRID"))
+                fprintf(stderr, "MOENANPTR il=%d moein=%p moeout=%p\n", il, (void *)moein, (void *)moeout);
+            if (bad || badexp) fprintf(stderr, "MOENAN il=%d rc=%d bad_out=%ld bad_in=%ld of %lld paths=%lld/%lld/%lld/%lld/%lld\n",
+                                       il, rc, bad, badexp, (long long)n_tok * d,
+                                       in2_moe_path[1], in2_moe_path[2], in2_moe_path[3],
+                                       in2_moe_path[4], in2_moe_path[5]);
+        }
+        TKPH(7);
+        if (il == cfg->loop_core_start && getenv("IN2_DUMP_MSG2")) {
+            static int _vr = 0;
+            char _p[512];
+            const char *_dn = getenv("IN2_DUMP_MSG2");
+            snprintf(_p, sizeof _p, "%s/res_v%d.bin", _dn, _vr);
+            FILE *_f = fopen(_p, "wb"); if (_f) { fwrite(res, sizeof(float), (size_t)n_tok * d, _f); fclose(_f); }
+            snprintf(_p, sizeof _p, "%s/moein_v%d.bin", _dn, _vr);
+            _f = fopen(_p, "wb"); if (_f) { fwrite(moein, sizeof(float), (size_t)n_tok * d, _f); fclose(_f); }
+            snprintf(_p, sizeof _p, "%s/moeout_v%d.bin", _dn, _vr);
+            _f = fopen(_p, "wb"); if (_f) { fwrite(moeout, sizeof(float), (size_t)n_tok * d, _f); fclose(_f); }
+            ++_vr;
+        }
+    } else {
+        /* The old line assigned ERR_IO and then printed that same variable as "(moe rc=%d)", so it reported
+         * -6 no matter what had actually failed -- a diagnostic that could only ever name itself. Keep the
+         * original cause and say which buffer was missing. */
+        const int _mrc = rc;
+        if (_mrc == WUBU_INKLING2_OK) rc = WUBU_INKLING2_ERR_IO;
+        in2_region_tick(8); if (DBG) fprintf(stderr, "[L%d] step8 failed fn=%p moein=%p moeout=%p real rc=%d\n",
+                         il, (void*)fn, (void*)moein, (void*)moeout, _mrc);
+    }
+    if (DBG) fprintf(stderr, "[L%d] step8 rc=%d\n", il, rc);
+
+    /* IN2_DUMPX_LAYER selects one layer; without it every layer overwrites the same files and only the
+     * last survives - which is why the MoE had only ever been checked on blk.22, the one layer with no
+     * expert .scale. Layers 0..19 carry one and had never been verified. */
+    const char *dl = getenv("IN2_DUMPX_LAYER");
+    if (getenv("IN2_DUMPX") && n_tok == 1 && (!dl || atoi(dl) == il)) {
+        FILE *r1 = fopen("d_res.bin","wb"); if (r1) { fwrite(res,sizeof(float),(size_t)n_tok*d,r1); fclose(r1); }
+        FILE *r2 = fopen("d_moein.bin","wb"); if (r2) { fwrite(moein,sizeof(float),(size_t)n_tok*d,r2); fclose(r2); }
+        FILE *r3 = fopen("d_moe.bin","wb"); if (r3) { fwrite(moeout,sizeof(float),(size_t)n_tok*d,r3); fclose(r3); }
+    }
+
+    /* 9. post-mlp conv, then residual + h. */
+    float *pm = in2_tensor_to_f32(ctx, &L->ffn_post_conv, NULL);
+    float *mo = (float *)calloc((size_t)n_tok * d, sizeof(float));
+    if (pm && mo && rc == WUBU_INKLING2_OK) {
+        const double _tl0 = in2_now();
+        in2_conv_stream(g_kv2, vvis, 1, moeout, n_tok, d, pm, 4, mo);
+        for (size_t i = 0; i < (size_t)n_tok * d; ++i) h[i] = res[i] + mo[i];
+        /* IN2_DUMP_OUT=<dir>: this (sliding) block's output, same vocabulary as the oracle's `blk.<V>.out` and the
+         * same dump as in2_layer_full_seq. Only layers 5/11/17/23 go through the full-attention function, so without
+         * this the 20 sliding layers had no value seam at all -- which is how layer 6 turned out to be undumpable. */
+        if (getenv("IN2_DUMP_QDIR")) {
+            char pf[600];
+            snprintf(pf, sizeof pf, "%s/blk.%d.v%d.ffn_out.bin", getenv("IN2_DUMP_QDIR"), il, vvis);
+            FILE *ff = fopen(pf, "ab");
+            if (ff) { fwrite(mo, sizeof(float), (size_t)n_tok * (size_t)d, ff); fclose(ff); }
+        }
+        /* Per VISIT, not per layer: each forward call runs all three loop passes, so a per-layer file interleaves them
+         * and its row 3 is pass 2's first token, not token 3. That cost two wrong conclusions in INKLING2-PARITY.md. */
+        if (getenv("IN2_DUMP_OUT")) {
+            char po[640];
+            snprintf(po, sizeof po, "%s/blk.%d.v%d.out.bin", getenv("IN2_DUMP_OUT"), il, vvis);
+            FILE *of = fopen(po, "ab");
+            if (of) { fwrite(h, sizeof(float), (size_t)n_tok * (size_t)d, of); fclose(of); }
+        }
+        in2_tail_sec += (in2_now() - _tl0);
+    } else rc = WUBU_INKLING2_ERR_IO;
+
+    free(an); free(xn); free(qcl); free(q);
+    free(kc); free(vc); free(kraw); free(vraw); free(kt); free(vt); free(k); free(v);
+    /* rcl and P are BORROWED views of the dequant cache now -- freeing them aborts the process (free(): invalid
+     * size), which is exactly the contract in2_tensor_borrow documents. Only the buffers this function allocated are
+     * freed here. */
+    free(rs_all); free(bias); free(sink);
+    free(attn_out); free(alpha); free(logits); free(gate); free(ao);
+    free(pc); free(res); free(fn); free(moein); free(moeout); free(pm); free(mo); free(mixh);
+    free(xkk); free(xvv);
+    return rc;
+}
+
+/* Parallel row-split of the quant matvec.
+ *
+ * Splitting the OUTPUT ROWS is race-free by construction (each row of y is written by exactly one chunk) and needs
+ * no per-thread scratch beyond what the kernel already allocates locally. Row granularity keeps the weight walk
+ * contiguous: chunk r reads elements [off + r*n_in, off + (r+chunk)*n_in), so the split is a partition of the same
+ * byte range the serial call would have read.
+ *
+ * IN2_THREADS overrides the count; 1 restores the serial call exactly (same code path, bit-identical output). */
+
+int in2_gpu_moe_batch_res(int type, const int64_t *ids, const void *const *w, int n_exp, size_t wbytes_each,
+                                 const void *act, int act_bytes, float *y, int K, int n_rows)
+{
+    if (!in2_gpu_batch_res_fn) return -1;
+    typedef int (*sig_t)(int, const int64_t *, const void *const *, int, size_t, const void *, int, float *, int, int);
+    return ((sig_t) in2_gpu_batch_res_fn)(type, ids, w, n_exp, wbytes_each, act, act_bytes, y, K, n_rows);
+}
+
+int in2_gpu_moe_batch(int type, const void *const *w, int n_exp, size_t wbytes_each,
+                             const void *act, int act_bytes, float *y, int K, int n_rows)
+{
+    if (!in2_gpu_batch_fn) return -1;
+    /* Time the card's batched MoE call for what it is, so a 6 % loss cannot be argued about: the engine's own phase lines
+     * only cover the CPU path. */
+    {   typedef int (*in2gpu_fn_t)(int, const void *const *, int, size_t, const void *, int, float *, int, int);
+        static long nc = 0; static double sc = 0; const double _t0 = in2_now();
+        in2gpu_fn_t _f = (in2gpu_fn_t) in2_gpu_batch_fn;
+        const int _r = _f(type, w, n_exp, wbytes_each, act, act_bytes, y, K, n_rows);
+        sc += in2_now() - _t0;
+        if (++nc % 128 == 0)
+            fprintf(stderr, "GPUMOE ty=%d n=%ld avg=%.3f ms (n_exp=%d K=%d rows=%d rc=%d)\n",
+                    type, nc, sc * 1e3 / (double) nc, n_exp, K, n_rows, _r);
+        return _r;
+    }
+    typedef int (*sig_t)(int, const void *const *, int, size_t, const void *, int, float *, int, int);
+    return ((sig_t) in2_gpu_batch_fn)(type, w, n_exp, wbytes_each, act, act_bytes, y, K, n_rows);
+}
+
+/* The slab for one expert: mapped when the file is mapped, else read into the caller's scratch. NULL means "let the
+ * caller take the existing per-expert path", never a silent zero. */
+const unsigned char *in2_expert_slab(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
+                                            int ty, int n_in, int n_out, unsigned char *scratch, size_t *wbytes)
+{
+    const int64_t rb = gguf_raw_size(ty, n_in);
+    const int64_t boff = (elem_off == 0) ? 0 : gguf_raw_size(ty, elem_off);
+    if (rb <= 0 || boff < 0) return NULL;
+    wubu_in2_tensor_t sh = *t;
+    sh.file_offset = t->file_offset + boff;
+    const unsigned char *msrc = wubu_inkling2_map_ptr(ctx, &sh);
+    *wbytes = (size_t) rb * (size_t) n_out;
+    if (msrc) return msrc;
+    if (wubu_inkling2_read(ctx, &sh, scratch, (int64_t) *wbytes) != WUBU_INKLING2_OK) return NULL;
+    return scratch;
+}

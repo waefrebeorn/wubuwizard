@@ -608,11 +608,12 @@
   "src/gguf_reader.c": 3410,
   "src/in2_attn.c": 434,
   "src/in2_dn.c": 755,
-  "src/in2_fwd_internal.h": 235,
+  "src/in2_fwd_internal.h": 258,
   "src/in2_lane.c": 2741,
   "src/in2_moe.c": 2170,
   "src/in2_probe.c": 176,
   "src/in2_quant.c": 364,
+  "src/in2_sliding.c": 915,
   "src/in2_state.c": 215,
   "src/in2_tensor.c": 201,
   "src/kv_paged_attention.c": 617,
@@ -849,7 +850,7 @@
   "src/wubu_index_reuse.c": 77,
   "src/wubu_indexer.c": 97,
   "src/wubu_inkling2_fullseq.c": 523,
-  "src/wubu_inkling2_fwd.c": 2520,
+  "src/wubu_inkling2_fwd.c": 1620,
   "src/wubu_inkling2_kv.c": 695,
   "src/wubu_inkling2_kv_half.c": 109,
   "src/wubu_inkling2_load.c": 540,
@@ -2292,5 +2293,5 @@
   "tools/wubu_tokenc.c": 106,
   "tools/wubu_train_cli.c": 613
  },
- "total": 280057
+ "total": 280095
 }

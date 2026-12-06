@@ -71,7 +71,7 @@ static float *global_f32(gguf_ctx *ctx, const char *name)
 
 /* Depth mix: one learned query over [block_states; partial] after an unweighted RMS norm. With one state
  * and one query it degenerates to a bare norm - which is why layer 0's mlp_input is a norm in disguise. */
-static void in2_mix(const float *blocks, int n_blocks, int block_stride, int pos_off,
+static void in2_model_mix(const float *blocks, int n_blocks, int block_stride, int pos_off,
                     const float *partial, const float *query, int d, float eps, float *out)
 {
     const int n = n_blocks + 1;
@@ -427,7 +427,7 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
             float *tmp  = (float *)malloc(sizeof(float) * (size_t)d);
             if (mixt && tmp) {
                 for (int p = 0; p < n_tok; ++p) {
-                    in2_mix(blocks, n_blocks, n_tok * d, p * d, h + (size_t)p * d, qm, d, eps, tmp);
+                    in2_model_mix(blocks, n_blocks, n_tok * d, p * d, h + (size_t)p * d, qm, d, eps, tmp);
                     memcpy(mixt + (size_t)p * d, tmp, sizeof(float) * (size_t)d);
                 }
                 char fp2[600];
@@ -462,7 +462,7 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
     /* logits are only meaningful for the last position */
     const double _fw1 = in2_wall_now();
     const float *last = h + (size_t)pos * d;
-    if (fq) in2_mix(blocks, n_blocks, n_tok * d, pos * d, last, fq, d, eps, fin);
+    if (fq) in2_model_mix(blocks, n_blocks, n_tok * d, pos * d, last, fq, d, eps, fin);
     else    memcpy(fin, last, sizeof(float) * d);
 
     float *on = global_f32(ctx, "output_norm.weight");
@@ -626,7 +626,7 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
                     extern double in2_mixfn_sec, in2_alloc_sec;
                     fprintf(stderr, "  arq load   %.3f s  %ld calls\n", in2_arq_sec, in2_arq_calls);
                     extern double in2_tail_sec;
-                    fprintf(stderr, "  in2_mix    %.3f s   mixh calloc %.3f s\n", in2_mixfn_sec, in2_alloc_sec);
+                    fprintf(stderr, "  in2_model_mix    %.3f s   mixh calloc %.3f s\n", in2_mixfn_sec, in2_alloc_sec);
                     fprintf(stderr, "  tailconv   %.3f s\n", in2_tail_sec);
                     in2_tail_sec = 0;
                     in2_arq_sec = 0; in2_arq_calls = 0; in2_mixfn_sec = 0; in2_alloc_sec = 0; }
