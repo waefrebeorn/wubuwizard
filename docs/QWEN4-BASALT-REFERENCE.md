@@ -11,6 +11,16 @@ numbers are theirs on their cards; on our RTX 5050 Laptop (8 GB, sm_120) there i
 does not fit without the expert-offload design in point 5 below. What transfers is the design and the
 receipt bar, not the tok/s.
 
+**Related (2026-12-06, user-supplied): looped/recurrent depth for Qwen4.** Two independent reports of the
+same idea: (a) `sliderforthewin/Looped-Qwen4-35B-A3B` (github `jasontitus/loopedqwen`, MIT) — a 22.8 MB
+adapter, no base-weight changes, middle 16 layers processed 3×; claims +18.3pp coding / +6.7pp maths;
+(b) the Strata framework (`Niko1221/Strata`) ships Qwen4-35B-A3B with Loop (2 steps) as an optional
+推理策略, separable from MTP speculation (speed vs quality as a runtime dial). For us this lands on old
+ground: recurrent depth is our SSM heritage, and a layer-range loop is a forward-loop shape, not a kernel
+shape. It stays behind the loader work below (hc_* roles first) — looping layers we cannot yet load
+buys nothing — but it is recorded here so the role/architecture design leaves room for a loop range
+rather than baking single-pass layer order into the runner.
+
 Source of the claim: `@mapte_fireball`, 2026-12-05T08:40Z — Basalt now runs Qwen4; **298.6 tok/s peak for Qwen4-35B-A3B on
 an RTX 5070 Ti (16 GB)**, against **~73 tok/s for llama.cpp on the same PC**.
 

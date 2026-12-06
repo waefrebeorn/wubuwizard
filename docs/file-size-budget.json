@@ -852,7 +852,7 @@
   "src/wubu_inkling2_load.c": 540,
   "src/wubu_inkling2_mem.c": 138,
   "src/wubu_inkling2_meta.c": 413,
-  "src/wubu_inkling2_model.c": 868,
+  "src/wubu_inkling2_model.c": 851,
   "src/wubu_inkling2_w16.c": 142,
   "src/wubu_integrate.c": 115,
   "src/wubu_invalid_kv.c": 20,
@@ -1196,7 +1196,7 @@
   "src/wubu_vision.c": 199,
   "src/wubu_vision_moondream.c": 534,
   "src/wubu_vk_gemm_i8.c": 332,
-  "src/wubu_vk_lane.c": 2243,
+  "src/wubu_vk_lane.c": 2271,
   "src/wubu_vram_plan.c": 83,
   "src/wubu_wall.c": 12,
   "src/wubu_weight.c": 103,
@@ -2288,5 +2288,5 @@
   "tools/wubu_tokenc.c": 106,
   "tools/wubu_train_cli.c": 613
  },
- "total": 279637
+ "total": 279639
 }

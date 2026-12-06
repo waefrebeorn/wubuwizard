@@ -19,6 +19,7 @@
 #include <math.h>
 #include <time.h>
 #include "gguf_reader.h"   /* the enum that OWNS the type ids: this file must not carry its own copy of 16/17/22/19/40/42 */
+#include "wubu_iq2q8.h"    /* in2_q8_0_quantise: the Q8_0 activation owner (nvfp4 staging below) */
 
 #define VK_LANE_MAX_ROWS  (320 * 1024)   /* the LM head is 201024 rows; also sizes the lane's staging, so keep it tight */
 #define VK_LANE_MAX_OUT   (4u * 1024u * 1024u)  /* output rows one launch may write: n_entries x n_out, 512 x 2304 = 1.18 M */
@@ -1014,6 +1015,32 @@ static void quant_act_at(const float *x, int nblk, int woff, int soff) {
         }
     }
 }
+/* Q8_0 staging for the nvfp4 slot, mirroring quant_act_at's contract at a different quantisation:
+ * the CPU oracle for ty40 (in2_matvec_quant) dots a Q8_0-quantised activation -- per-32 groups, f16
+ * scale amax/127 -- while quant_act_at stages Q8_K (one signed scale per 256 super-block). Same int8
+ * packing, different values: feeding the wrong one yields plausible numbers and flipped tokens
+ * (wubu_iq2q8.h's own warning), which is exactly the DN lane's token-21 divergence. Ask the owner's
+ * quantiser so the staged bytes match the oracle's by construction. */
+static void quant_act_q80_at(const float *x, int ngroups, int woff, int soff) {
+    in2_q8_0_blk *blk = (in2_q8_0_blk *) malloc(sizeof(in2_q8_0_blk) * (size_t) ngroups);
+    if (!blk) {
+        memset(L.act_map + woff, 0, sizeof(int32_t) * (size_t) ngroups * 8);
+        memset(L.acts_map + soff, 0, sizeof(float) * (size_t) ngroups);
+        return;
+    }
+    in2_q8_0_quantise(x, ngroups, blk);
+    for (int g = 0; g < ngroups; ++g) {
+        L.acts_map[soff + g] = in2_f16_to_f32(blk[g].d);
+        for (int w = 0; w < 8; ++w) {
+            uint32_t word = 0;
+            for (int k = 0; k < 4; ++k)
+                word |= (uint32_t) (uint8_t) blk[g].qs[w * 4 + k] << (8 * k);
+            L.act_map[woff + g * 8 + w] = (int32_t) word;
+        }
+    }
+    free(blk);
+}
+
 static void quant_act(const float *x, int nblk) { quant_act_at(x, nblk, 0, 0); }
 
 /* F32-ACTIVATION MODE (IN2_GRP_A32), iq1s only. The kernel that carries the gate_up is the one lane still rounding its
@@ -1218,9 +1245,10 @@ static int iq_begin_impl(int64_t id, const void *rows, int ty, int n_rows_total,
     if (a32) {
         /* raw activation, one float block per position: float offset p * n_in, exactly what the f32 shader indexes */
         for (int p = 0; p < (epos ? n_pos : 1); ++p) act_f32_at(x + (size_t) p * (size_t) n_in, n_in, p * n_in);
-    } else if (!epos) quant_act(x, n_in / 32);   /* blocks of 32; the quantiser handles eight at a time */
+    } else if (!epos) { if (ty == 40) quant_act_q80_at(x, n_in / 32, 0, 0); else quant_act(x, n_in / 32); }   /* blocks of 32; the quantiser handles eight at a time */
     else for (int p = 0; p < n_pos; ++p) {  /* one contiguous activation block per position */
-             quant_act_at(x + (size_t) p * (size_t) n_in, n_in / 32, p * (n_in / 4), p * (n_in / 32));
+             if (ty == 40) quant_act_q80_at(x + (size_t) p * (size_t) n_in, n_in / 32, p * (n_in / 4), p * (n_in / 32));
+             else quant_act_at(x + (size_t) p * (size_t) n_in, n_in / 32, p * (n_in / 4), p * (n_in / 32));
          }
     if (getenv("IN2_UNION_DBG") && n_pos > 1) {
         long h0 = 0, h1 = 0; float s0 = 0, s1 = 0;
