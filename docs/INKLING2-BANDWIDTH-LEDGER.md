@@ -21588,3 +21588,50 @@ column reads **0.99x**, i.e. no measurable amortisation. (2) I added a `BATCHPHA
 reported 212 ms/tok of phases against an 85 ms/tok wall, because those counters double-count on the n_tok>1 path (they are
 ~1:1 at n_tok=1). The gauge was removed and `tools/inkling_gen.c` is byte-identical to its committed state; a per-phase
 batch split needs a different instrument, and until one exists the honest per-phase statement is only about n_tok=1.
+### Decode is not bandwidth-bound: the box streams the same 424 MB in ~20 ms and we spend 81
+
+Thread scaling first, 29-token prompt + 24 generated, wall including load:
+
+    NT=1  30.51 s    NT=2  11.39    NT=4  8.11    NT=8  6.93    NT=16  6.60    NT=24  6.53
+
+1 -> 8 threads is 4.4x; **8 -> 24 is 1.06x**. More cores past eight buy nothing, which is either a bandwidth wall
+or a serialisation. It is neither of those as usually assumed -- it is the dequant.
+
+**The bytes.** `ffn_gate_up_exps.weight` is `[2304,2304,128]` ty19, `ffn_down_exps.weight` is `[1152,2304,128]` ty42, so
+one expert is ~2.2 MB and a token with top-8 over 24 layers touches **~424 MB** (6.25 % of the 8.49 GB file). At the
+measured ~81 ms that is **5.2 GB/s**.
+
+**The ceiling.** New probe `tools/gguf_randbw.c` mmaps the same file and measures it:
+
+    SEQ    0.433 s  19.59 GB/s   (one byte per cache line across all 8.49 GB, single thread)
+    RANDOM rep 0..2  ~15 ms for the 424 MB decode-shaped pattern (28 / 56 / 85 GB/s -- see caveat)
+
+The sequential figure is the trustworthy one: a single thread streams this file at **19.6 GB/s**, i.e. the 424 MB a token
+needs arrives in ~21 ms. (The RANDOM reps climb above any single-thread rate this machine can do, so they are optimised or
+cache-affected and must not be quoted as a ceiling; the SEQ number stands on its own.) The loader already gets what the OS
+offers -- THP is `[madvise]` here and `gguf_reader.c:2198` already calls `MADV_WILLNEED` + `MADV_HUGEPAGE`, with
+`FilePmdMapped` non-zero, so there is no page-size lever left to pull.
+
+**Conclusion: the engine gets 5.2 GB/s where the memory path gives 19.6 GB/s, therefore decode is bound by the dequant
+work, not by bytes.** That also explains why threads stop helping at 8: the IQ2/IQ4 codecs are latency-bound on their
+lookup tables and past eight threads the L2/L3 path is saturated, so extra threads wait rather than stream. It fits the
+ledger's older note that gate_up runs at ~1.7 GB/s *per thread*.
+
+**So the levers are quantities of work, not more bandwidth:**
+
+1. **Pre-dequantise the hot experts.** `in2_moe_resident_fill` already exists; f16 for all experts is ~33-52 GB, which this
+   93 GB box could hold, but a 300k-token KV cache competes for the same memory. A hot-set (the experts that actually fire
+   for the workload) is the affordable version.
+2. **Change the codec for the experts.** IQ2_XXS buys size at decode cost; a Q4_K/Q8_0 expert set costs more VRAM/RAM and
+   far less ALU per byte. For a 128-expert top-8 shape the byte count per token is what moves most, and going from IQ2 to
+   Q4 halves the dequant work per byte while doubling bytes -- the two curves have to be measured, not argued.
+3. **The card.** 6.8 GB of expert weights against 8 GB of VRAM is nearly a perfect fit, and every earlier entry says the
+   Vulkan lane is the only path that scales here. `VKLANE dispatch=2278 resident_hits=4646 uploads=80 upload=0.276 s` shows
+   the lane is barely carrying anything today.
+
+For reference on how the expert matmul should be shaped, read from source rather than searched:
+`ggml-cpu.c:1693 ggml_compute_forward_mul_mat_id` is **expert-outer, chunk-inner**, with `atomic_fetch_add` on a per-expert
+chunk counter, `chunk_size` 16 rows (64 when either side is 1), and `nchunk0*nchunk1 >= nth*4` so every thread claims work
+dynamically and none waits on the slowest chunk. Our `in2_moe_expert_one` is instead called from a plain serial loop at
+`fwd.c:8262`; its inner GEMM threads statically. That difference is what to test next, but the bandwidth measurement above
+says the expected gain is bounded -- the ceiling is the codec, not the schedule.
