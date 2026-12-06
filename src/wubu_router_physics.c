@@ -69,8 +69,8 @@ typedef struct {
 static void poincare_scores_to_topk(const float *scores, int n_experts,
                                     int k, int *out_idx, float *out_w) {
     /* reuse the shared selection primitive */
-    int idx[256];
-    float val[256];
+    int idx[N_EXPERTS];
+    float val[N_EXPERTS];
     topk_from_array(scores, n_experts, k, idx, val);
     float sum = 0.0f;
     for (int t = 0; t < k; t++) sum += val[t];

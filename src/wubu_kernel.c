@@ -19,6 +19,7 @@
 #include <math.h>
 #include <stdint.h>
 #include <stdarg.h>
+#define WUBU_KERNEL_DEFAULT_L2_KB 256   /* L2 fallback when sysfs size is unreadable */
 
 /* ------------------------------------------------------------------ */
 /* Global state                                                     */
@@ -585,17 +586,17 @@ static int detect_l1d_kb(void) {
 static int detect_l2_kb(void) {
 #if defined(__linux__)
     FILE *f = fopen("/sys/devices/system/cpu/cpu0/cache/index1/size", "r");
-    if (!f) return 256;
+    if (!f) return WUBU_KERNEL_DEFAULT_L2_KB;
     char buf[64];
-    if (!fgets(buf, sizeof(buf), f)) { fclose(f); return 256; }
+    if (!fgets(buf, sizeof(buf), f)) { fclose(f); return WUBU_KERNEL_DEFAULT_L2_KB; }
     fclose(f);
     int val = 0;
     for (char *p = buf; *p && *p != 'K'; p++) {
         if (*p >= '0' && *p <= '9') val = val * 10 + (*p - '0');
     }
-    return val > 0 ? val : 256;
+    return val > 0 ? val : WUBU_KERNEL_DEFAULT_L2_KB;
 #else
-    return 256;
+    return WUBU_KERNEL_DEFAULT_L2_KB;
 #endif
 }
 

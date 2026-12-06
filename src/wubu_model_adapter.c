@@ -15,9 +15,6 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <stdio.h>
-#define WUBU_ADAPTER_MAX_LAYERS 256
-#define WUBU_ADAPTER_DEFAULT_HEAD_DIM 256   /* fallback when GGUF metadata omits head_dim */
-#define WUBU_ADAPTER_DEFAULT_EXPERTS 256    /* fallback when GGUF metadata omits expert count */
 
 /* memmem() is provided by wubu_win.h (force-included on Win32 builds)
  * or by glibc <string.h> (Linux builds). No fallback needed here. */

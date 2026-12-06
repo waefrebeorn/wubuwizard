@@ -19,6 +19,8 @@
 #include <math.h>
 #include <omp.h>
 #include <time.h>
+#define WUBU_SD_VAE_UP0_OUT_CH 256   /* SD1.5 VAE up.0 output channels */
+#define WUBU_SD_VAE_UP0_IN_CH 256    /* SD1.5 VAE up.0 input channels */
 
 #define VAE_PREFIX "first_stage_model.decoder"
 
@@ -284,8 +286,8 @@ int wubu_sd_vae_decode(wubu_sd_vae_t *v, const float *latent, int H, int W,
 
     /* up blocks: execution order 3,2,1,0 (sd.cpp: i = num_res-1 .. 0).
      * Tables indexed by block number (UP_CH[3] = up.3's channels). */
-    static const int UP_CH[4] = { 128, 256, 512, 512 }; /* up.0..up.3 out */
-    static const int UP_IN[4]  = { 256, 512, 512, 512 }; /* up.0..up.3 first resnet in */
+    static const int UP_CH[4] = { 128, WUBU_SD_VAE_UP0_OUT_CH, 512, 512 }; /* up.0..up.3 out */
+    static const int UP_IN[4]  = { WUBU_SD_VAE_UP0_IN_CH, 512, 512, 512 }; /* up.0..up.3 first resnet in */
     double t0 = omp_get_wtime();
     for (int i = 3; i >= 0; i--) {
         char prefix[128];

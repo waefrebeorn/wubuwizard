@@ -1,6 +1,8 @@
 #ifndef WUBU_LATENTMOE_H
 #define WUBU_LATENTMOE_H
 
+#define WUBU_LATENTMOE_MAX_EXPERTS 256   /* expert-score scratch capacity */
+
 #include <stdint.h>
 
 #ifdef __cplusplus

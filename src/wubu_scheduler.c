@@ -18,6 +18,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#define WUBU_SCHEDULER_GROW 256   /* token-buffer growth quantum */
 
 wubu_sched_t *wubu_sched_create(int max_batch) {
     wubu_sched_t *s = (wubu_sched_t *)calloc(1, sizeof(*s));
@@ -109,7 +110,7 @@ wubu_req_t *wubu_req_create(int id, const int *tokens, int n_prompt,
     r->prefix_len = prefix_len;
     r->n_max_gen = 4; /* default: matches test expectation */
     r->state = WUBU_REQ_PREFILL;
-    r->tokens = (int *)malloc(sizeof(int) * (n_prompt + 256));
+    r->tokens = (int *)malloc(sizeof(int) * (n_prompt + WUBU_SCHEDULER_GROW));
     if (!r->tokens) { free(r); return NULL; }
     if (tokens && n_prompt > 0)
         memcpy(r->tokens, tokens, sizeof(int) * n_prompt);
@@ -126,13 +127,13 @@ void wubu_req_free(wubu_req_t *r) {
 
 void wubu_req_emit(wubu_req_t *r, int token_id) {
     if (!r) return;
-    int cap = (int)(sizeof(int) * (r->n_prompt + 256) / sizeof(int));
+    int cap = (int)(sizeof(int) * (r->n_prompt + WUBU_SCHEDULER_GROW) / sizeof(int));
     if (r->seq_len >= cap) {
         /* grow */
-        int *nt = (int *)realloc(r->tokens, sizeof(int) * (cap + 256));
+        int *nt = (int *)realloc(r->tokens, sizeof(int) * (cap + WUBU_SCHEDULER_GROW));
         if (!nt) return;
         r->tokens = nt;
-        cap += 256;
+        cap += WUBU_SCHEDULER_GROW;
     }
     r->tokens[r->seq_len++] = token_id;
     r->n_gen++;

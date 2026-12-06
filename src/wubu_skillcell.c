@@ -171,7 +171,7 @@ void wubu_skill_stats(const wubu_skill_tracker_t *sk, char *buf, size_t cap)
 
 /* the collect context for the save (the accepted skills) */
 typedef struct {
-    wubu_skill_t list[256];
+    wubu_skill_t list[WUBU_SKILLCELL_MAX_CELLS];
     int n;
 } skill_save_ctx_t;
 
@@ -180,7 +180,7 @@ static int skill_save_cb(void *ptr, void *user)
     skill_save_ctx_t *ctx = (skill_save_ctx_t *)user;
     wubu_skill_t *cell = (wubu_skill_t *)ptr;
     if (cell->draft) return 0;   /* only the accepted skills persist */
-    if (ctx->n < 256) ctx->list[ctx->n++] = *cell;
+    if (ctx->n < WUBU_SKILLCELL_MAX_CELLS) ctx->list[ctx->n++] = *cell;
     return 0;
 }
 
@@ -219,8 +219,8 @@ int wubu_skill_load(wubu_skill_tracker_t *sk, const char *path)
     if (fread(&magic, sizeof(magic), 1, f) != 1 || magic != 0x5A4B4C31u) {
         fclose(f); return -1;
     }
-    if (fread(&n, sizeof(n), 1, f) != 1 || n > 256) { fclose(f); return -1; }
-    wubu_skill_t list[256];
+    if (fread(&n, sizeof(n), 1, f) != 1 || n > WUBU_SKILLCELL_MAX_CELLS) { fclose(f); return -1; }
+    wubu_skill_t list[WUBU_SKILLCELL_MAX_CELLS];
     if (n > 0 && fread(list, sizeof(wubu_skill_t), n, f) != (size_t)n) {
         fclose(f); return -1;   /* truncated — refuse */
     }

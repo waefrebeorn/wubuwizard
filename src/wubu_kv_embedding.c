@@ -8,6 +8,7 @@
  * WaefreBeorn Umbrella License v3.0
  */
 #include "wubu_kv_embedding.h"
+#include "wubu_tokenizer.h"
 #include "wubu_std.h"
 #include <stdlib.h>
 #include <string.h>
@@ -38,7 +39,7 @@ struct wubu_kv_embedding {
  * We use vocab_base = 16384 - 256 so the 256 byte-tokens land at the
  * top of the 16384 vocab (they won't collide with BPE merges).
  * Each byte is one uint16_t token. */
-#define BYTE_VOCAB_BASE  (16384 - 256)
+#define BYTE_VOCAB_BASE  (16384 - WUBU_BYTE_COUNT)
 
 /* Grow the path registry */
 static int kv_emb_ensure_cap(wubu_kv_embedding_t *kv) {

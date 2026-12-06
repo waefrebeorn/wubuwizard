@@ -1,6 +1,8 @@
 #ifndef WUBU_TREE_VERIFY_H
 #define WUBU_TREE_VERIFY_H
 
+#define WUBU_TREEV_MAX_NODES 256   /* verification chain capacity */
+
 /*
  * wubu_tree_verify.h -- EG-21: tree attention + longest-prefix speculative
  * verification (Medusa / EAGLE tree lineage), reimplemented in C11.

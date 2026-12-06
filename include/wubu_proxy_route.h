@@ -1,6 +1,8 @@
 #ifndef WUBU_PROXY_ROUTE_H
 #define WUBU_PROXY_ROUTE_H
 
+#define WUBU_PROXY_ROUTE_MAX_BLOCKS 256   /* block-score scratch capacity */
+
 /*
  * wubu_proxy_route.h -- EG-54: block-sparse proxy routes. Unselected KV blocks
  * contribute a precomputed mean-key summary instead of being dropped entirely,

@@ -6,6 +6,7 @@
  * past the end or past the message.
  */
 #include "wubu_bitswap.h"
+#include "wubu_tokenizer.h"
 
 #include <string.h>
 #include <stdio.h>
@@ -287,7 +288,7 @@ long wubu_bitswap_encode_message(const wubu_bitswap_wantlist_t *wl,
 
     /* Message.blockPresences = field 3 */
     for (int i = 0; i < presence_count; i++) {
-        uint8_t sub[256];
+        uint8_t sub[WUBU_BYTE_COUNT];
         long sn = wubu_bitswap_encode_presence(&presences[i],
                                                sub, sizeof(sub));
         if (sn < 0) return -1;

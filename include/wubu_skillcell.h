@@ -17,6 +17,8 @@
 #ifndef WUBU_SKILLCELL_H
 #define WUBU_SKILLCELL_H
 
+#define WUBU_SKILLCELL_MAX_CELLS 256   /* stored-cell capacity */
+
 #include <stdint.h>
 #include <stddef.h>
 

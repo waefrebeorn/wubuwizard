@@ -1,4 +1,5 @@
 #include "wubu_moe_hyperbolic.h"
+#include "wubu_moe.h"
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
@@ -57,8 +58,8 @@ static void softmax_inplace(float *vals, int n) {
 void topk_from_array(const float *vals, int n, int k,
                      int *out_indices, float *out_vals) {
     // Simple repeated max search (n is small: 16 or 256)
-    int used[256]; // max 256 experts
-    if (n > 256) n = 256;
+    int used[N_EXPERTS]; // max N_EXPERTS experts
+    if (n > N_EXPERTS) n = N_EXPERTS;
     memset(used, 0, n * sizeof(int));
 
     for (int t = 0; t < k; t++) {

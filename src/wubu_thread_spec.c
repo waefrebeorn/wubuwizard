@@ -4,6 +4,7 @@
  */
 #define _GNU_SOURCE
 #include "wubu_thread_spec.h"
+#include "wubu_affinity.h"
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
@@ -104,9 +105,9 @@ static void pin_core(int core) {
 
 wubu_thread_spec_t *wubu_thread_spec_create(const char *prefill_cores,
                                             const char *decode_cores) {
-    int pcores[256], dcores[256];
-    int np = parse_cores(prefill_cores, pcores, 256);
-    int nd = parse_cores(decode_cores, dcores, 256);
+    int pcores[WUBU_AFFINITY_MAX_CORES], dcores[WUBU_AFFINITY_MAX_CORES];
+    int np = parse_cores(prefill_cores, pcores, WUBU_AFFINITY_MAX_CORES);
+    int nd = parse_cores(decode_cores, dcores, WUBU_AFFINITY_MAX_CORES);
     if (np == 0 && nd == 0) { np = 1; pcores[0] = -1; nd = 1; dcores[0] = -1; }
     if (np == 0) { np = 1; pcores[0] = -1; }
     if (nd == 0) { nd = 1; dcores[0] = -1; }

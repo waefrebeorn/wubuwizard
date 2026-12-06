@@ -55,6 +55,8 @@ static uint64_t prec_bytes(wubu_scale_prec_t p) {
     }
 }
 
+#define WUBU_SCALE_MID_BALLS 256   /* MID tier colony size (n_balls) */
+
 /* The per-tier defaults (the ratio lever + the cascade). */
 typedef struct {
     int    core_layers;    /* boot-core depth */
@@ -68,7 +70,7 @@ typedef struct {
 static const tier_defaults_t k_tiers[WUBU_SCALE_COUNT] = {
     /* TINY  */ { 4,  16,   2, 0, WUBU_SCALE_Q8, 0.125 },
     /* SMALL */ { 6,  64,   4, 1, WUBU_SCALE_Q8, 0.0625 },
-    /* MID   */ { 8, 256,   8, 2, WUBU_SCALE_F16, 0.03125 },
+    /* MID   */ { 8, WUBU_SCALE_MID_BALLS, 8, 2, WUBU_SCALE_F16, 0.03125 },
     /* BIG   */ { 10, 1024, 16, 3, WUBU_SCALE_F16, 0.015625 },
     /* HUGE  */ { 12, 4096, 32, 4, WUBU_SCALE_F32, 0.0078125 },
 };

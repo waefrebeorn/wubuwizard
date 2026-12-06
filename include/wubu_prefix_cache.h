@@ -23,6 +23,8 @@
 #ifndef WUBU_PREFIX_CACHE_H
 #define WUBU_PREFIX_CACHE_H
 
+#define WUBU_PREFIX_MAX_CHILDREN 256   /* per-node token fanout */
+
 #include <stdint.h>
 #include <stddef.h>
 #include <stdbool.h>
@@ -41,7 +43,7 @@ typedef uint64_t wubu_prefix_hash_t;
 typedef struct wubu_prefix_node {
     wubu_prefix_hash_t hash;
     int parent;              /* index in nodes array, -1 for root */
-    int children[256];       /* token -> child node index (-1 if none) */
+    int children[WUBU_PREFIX_MAX_CHILDREN];       /* token -> child node index (-1 if none) */
     int ref_count;           /* number of sequences using this prefix */
     int kv_blocks[WUBU_PREFIX_MAX_LEN / 16];  /* physical block IDs */
     int n_kv_blocks;

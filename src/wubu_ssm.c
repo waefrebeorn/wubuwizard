@@ -341,7 +341,7 @@ void wubu_ssm_forward(const float *x, int B, int T,
         } else {
             // Decode (N=1): quantize once, reuse for both projections
             const int n_q8_blocks = (D_MODEL + WUBU_QK_K - 1) / WUBU_QK_K;
-            const int q8_buf_size = n_q8_blocks * 292;
+            const int q8_buf_size = (int) (n_q8_blocks * (size_t) gguf_block_bytes(GGML_TYPE_Q8_K));
             uint8_t *ssm_q8_buf = (uint8_t *)malloc(q8_buf_size);
             if (!ssm_q8_buf) { fprintf(stderr, "SSM forward: q8 alloc failed\n"); goto cleanup; }
             quantize_row_q8_K(x, (block_q8_K *)ssm_q8_buf, D_MODEL);
@@ -728,7 +728,7 @@ void wubu_ssm_forward_save(const float *x, int B, int T,
     
     // Step 1+2: Fused QKV + gate projection via single Q8_K quantization
     const int n_q8_blocks = (D_MODEL + WUBU_QK_K - 1) / WUBU_QK_K;
-    const int q8_buf_size = n_q8_blocks * 292;
+    const int q8_buf_size = (int) (n_q8_blocks * (size_t) gguf_block_bytes(GGML_TYPE_Q8_K));
     uint8_t *ssm_q8_buf = (uint8_t *)malloc(q8_buf_size);
     if (!ssm_q8_buf) { fprintf(stderr, "SSM save: q8 alloc failed\n"); goto cleanup_save; }
     for (int s = 0; s < N; s++) {
@@ -966,7 +966,7 @@ void wubu_poincare_ssm_forward(const float *x, int B, int T,
     // Step 1+2: Fused QKV + gate projection via single Q8_K quantization
     // Both projections use the same input x[s], so quantize once and reuse
     const int n_q8_blocks = (D_MODEL + WUBU_QK_K - 1) / WUBU_QK_K;
-    const int q8_buf_size = n_q8_blocks * 292;  // Q8K_BLOCK_SIZE
+    const int q8_buf_size = (int) (n_q8_blocks * (size_t) gguf_block_bytes(GGML_TYPE_Q8_K));  // Q8K_BLOCK_SIZE
     uint8_t *ssm_q8_buf = (uint8_t *)malloc(q8_buf_size);
     block_q8_K *ssm_q8 = (block_q8_K *)ssm_q8_buf;
     if (!ssm_q8_buf) { fprintf(stderr, "SSM forward: q8 alloc failed\n"); goto cleanup_p; }

@@ -1,5 +1,6 @@
 #ifndef WUBU_MODEL_H
 #define WUBU_MODEL_H
+#define WUBU_MODEL_PREFETCH_STRIDE 256   /* prefetch stride (4 cache lines) */
 
 #include "wubu_ssm.h"
 #include "wubu_moe.h"

@@ -5,6 +5,7 @@
  */
 #define _GNU_SOURCE
 #include "wubu_tandem.h"
+#include "wubu_affinity.h"
 #include "wubu_hwcaps.h"
 #include <stdlib.h>
 #include <string.h>
@@ -151,9 +152,9 @@ wubu_tandem_t *wubu_tandem_create(int n_a, int n_b,
     pthread_cond_init(&t->cv_b, NULL);
 
     /* core buffers */
-    int ac[256], bc[256];
-    t->n_a_t = parse_cores(a_cores, ac, 256);
-    t->n_b_t = parse_cores(b_cores, bc, 256);
+    int ac[WUBU_AFFINITY_MAX_CORES], bc[WUBU_AFFINITY_MAX_CORES];
+    t->n_a_t = parse_cores(a_cores, ac, WUBU_AFFINITY_MAX_CORES);
+    t->n_b_t = parse_cores(b_cores, bc, WUBU_AFFINITY_MAX_CORES);
     if (t->n_a_t > 0) { t->a_cores_buf = malloc(t->n_a_t * sizeof(int)); memcpy(t->a_cores_buf, ac, t->n_a_t*sizeof(int)); }
     if (t->n_b_t > 0) { t->b_cores_buf = malloc(t->n_b_t * sizeof(int)); memcpy(t->b_cores_buf, bc, t->n_b_t*sizeof(int)); }
     t->a_idx = 0; t->b_idx = 0;

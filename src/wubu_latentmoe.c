@@ -55,7 +55,7 @@ float wubu_latentmoe_entropy(const wubu_latentmoe_t *m, const float *scores) {
     float mx = -INFINITY;
     for (int e = 0; e < n; e++) if (scores[e] > mx) mx = scores[e];
     float sum = 0;
-    float exps[256];
+    float exps[WUBU_LATENTMOE_MAX_EXPERTS];
     for (int e = 0; e < n; e++) { exps[e] = expf(scores[e] - mx); sum += exps[e]; }
     float H = 0;
     for (int e = 0; e < n; e++) {

@@ -11,6 +11,7 @@
 #include "wubu_sindy.h"
 #include <math.h>
 #include <string.h>
+#define WUBU_SINDY_MAX_ITER 50   /* SINDy regression iteration cap */
 
 int wubu_sindy_build_library(const wubu_sindy_data_t *d, int *n_lib_out) {
     if (!d || !n_lib_out || d->dim <= 0) return -1;
@@ -78,7 +79,7 @@ int wubu_sindy_fit(const wubu_sindy_data_t *d, double threshold,
         /* One more solve with active set */
         double x2[WUBU_SINDY_MAX_LIB];
         memset(x2, 0, sizeof(x2));
-        for (int iter = 0; iter < 50; iter++) {
+        for (int iter = 0; iter < WUBU_SINDY_MAX_ITER; iter++) {
             for (int i = 0; i < lib; i++) {
                 if (fabs(x[i]) < 1e-12) continue;  /* inactive */
                 double s = b[i];

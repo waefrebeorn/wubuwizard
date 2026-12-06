@@ -16,6 +16,7 @@
 #include <string.h>
 #include <stdio.h>
 #include <errno.h>
+#define WUBU_KVSTYX_GROW 256   /* per-entry capacity growth */
 
 /* ---- tiny slab allocator for metadata handles ------------------- */
 typedef struct kv_meta_slab {
@@ -90,7 +91,7 @@ char *wubu_kv_styx_snapshot_json(size_t *out_len) {
     (void)out_len;
     /* Caller frees. Return a minimal JSON summary; the caller mounts this
      * at /n/kv/ and serves it with their styxfs callback. */
-    size_t cap = 4096 + (size_t)g_kvroot.count * 256;
+    size_t cap = 4096 + (size_t)g_kvroot.count * WUBU_KVSTYX_GROW;
     char *buf = (char *)malloc(cap);
     if (!buf) return NULL;
     size_t pos = (size_t)snprintf(buf, cap,

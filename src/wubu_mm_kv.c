@@ -11,6 +11,7 @@
  */
 #include "wubu_mm_kv.h"
 #include <string.h>
+#define WUBU_MMKV_CHUNK 256   /* token chunk guard for prefix reuse */
 
 int wubu_mm_kv_assemble(const wubu_mm_adapter_result_t *res,
                         const int *audio_ids, int n_audio,
@@ -35,6 +36,6 @@ int wubu_mm_kv_assemble(const wubu_mm_adapter_result_t *res,
 int wubu_mm_kv_safe(const wubu_mm_kv_prefix_t *prefix, int ctx_size) {
     if (!prefix) return 0;
     /* No EAMM: prefix must leave room for at least 256 text tokens */
-    if (prefix->n_tokens + 256 > ctx_size) return 0;
+    if (prefix->n_tokens + WUBU_MMKV_CHUNK > ctx_size) return 0;
     return 1;
 }

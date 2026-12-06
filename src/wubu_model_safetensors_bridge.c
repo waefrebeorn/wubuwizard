@@ -9,6 +9,7 @@
  * No third-party deps. C11, self-contained.
  */
 #include "wubu_model_safetensors_bridge.h"
+#include "wubu_model_adapter.h"
 #include "wubu_alloc.h"
 #include "wubu_dims.h"
 #include "wubu_safetensors_shard.h"
@@ -174,7 +175,7 @@ int wubu_model_init_safetensors_ssd(wubu_model_t *m, const char *path,
     if (SSMDS < 0) SSMDS = 128;
     int qdim  = dimof_sc(sc, "model.language_model.layers.0.self_attn.q_proj.weight", 0);
     int kvdim = dimof_sc(sc, "model.language_model.layers.0.self_attn.k_proj.weight", 0);
-    int hd    = ad->gqa_head_dim > 0 ? (int)ad->gqa_head_dim : 256;
+    int hd    = ad->gqa_head_dim > 0 ? (int)ad->gqa_head_dim : WUBU_ADAPTER_DEFAULT_HEAD_DIM;
     int qh = (qdim > 0 && hd > 0) ? qdim / hd : (ad->gqa_q_heads > 0 ? (int)ad->gqa_q_heads : 32);
     int kvh = (kvdim > 0 && hd > 0) ? kvdim / hd : (ad->gqa_kv_heads > 0 ? (int)ad->gqa_kv_heads : 4);
     int dff   = dimof_sc(sc, "model.language_model.layers.0.mlp.experts.0.gate_proj.weight", 0);
@@ -228,7 +229,7 @@ int wubu_model_init_safetensors_ssd(wubu_model_t *m, const char *path,
          *                    ==1 -> full_attention (GQA only, no SSM).
          * If is_hybrid is unset, probe for self_attn.q_proj to detect GQA. */
         bool ssm_layer;
-        if (ad->is_hybrid && l < 256)
+        if (ad->is_hybrid && l < WUBU_ADAPTER_MAX_LAYERS)
             ssm_layer = (ad->layer_types[l] == 0);
         else if (!ad->is_hybrid) {
             char qn[WUBU_ST_NAME_MAX];

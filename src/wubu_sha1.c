@@ -11,6 +11,7 @@
 #include "wubu_sha1.h"
 
 #include <string.h>
+#define WUBU_SHA1_PAD_TAIL 56   /* SHA-1 padding threshold: 64-byte block minus 8-byte length */
 
 /* The real layout.  Never exposed: callers hold WUBU_SHA1_CTX_SZ bytes. */
 struct wubu_sha1_ctx_impl {
@@ -100,7 +101,7 @@ void wubu_sha1_final(wubu_sha1_ctx *c, uint8_t out[WUBU_SHA1_SZ])
     uint8_t pad[128];
     size_t plen = 0;
     pad[plen++] = 0x80;
-    while ((s->total + plen) % 64 != 56) pad[plen++] = 0x00;
+    while ((s->total + plen) % 64 != WUBU_SHA1_PAD_TAIL) pad[plen++] = 0x00;
     for (int i = 7; i >= 0; i--) pad[plen++] = (uint8_t)(bits >> (i * 8));
 
     wubu_sha1_update(c, pad, plen);

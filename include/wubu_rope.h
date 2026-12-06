@@ -1,6 +1,8 @@
 #ifndef WUBU_ROPE_H
 #define WUBU_ROPE_H
 
+#define WUBU_ROPE_MAX_HALF 256   /* rotary half-dimension guard */
+
 #ifdef __cplusplus
 extern "C" {
 #endif

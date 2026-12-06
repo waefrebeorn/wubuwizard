@@ -33,13 +33,13 @@ int wubu_tree_verify(const wubu_tree_node_t *nodes, int n_nodes,
                      const float *uniforms, int n_uniforms,
                      int *out, int cap) {
     int best_len = 0, best_bonus = -1, i, used = 0;
-    int best_acc[256];
+    int best_acc[WUBU_TREEV_MAX_NODES];
     if (!valid_tree(nodes, n_nodes) || !uniforms || n_uniforms < 0 ||
-        !out || cap < 1 || n_nodes > 256) return -1;
+        !out || cap < 1 || n_nodes > WUBU_TREEV_MAX_NODES) return -1;
 
     /* Enumerate root-to-leaf chains by walking back from each leaf. */
     for (i = 1; i < n_nodes; i++) {
-        int chain[256], acc[256], len = 0, accepted = 0, bonus = -1;
+        int chain[WUBU_TREEV_MAX_NODES], acc[WUBU_TREEV_MAX_NODES], len = 0, accepted = 0, bonus = -1;
         int cur = i, child_of_i = 0, j;
         for (j = 1; j < n_nodes; j++)
             if (nodes[j].parent == i) { child_of_i = 1; break; }

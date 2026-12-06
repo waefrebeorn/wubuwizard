@@ -60,7 +60,7 @@ int wubu_rope_apply_ref(float *x, int n_head, int head_dim, int n_rot, int pos, 
     for (int h = 0; h < n_head; ++h) {
         float *xh = x + (size_t) h * head_dim;
         float tmp[512];
-        if (half > 256) return 0;
+        if (half > WUBU_ROPE_MAX_HALF) return 0;
         memcpy(tmp, xh, (size_t) n_rot * sizeof(float));
         for (int i = 0; i < half; ++i) {
             const double theta = pow((double) freq_base, -2.0 * (double) i / (double) n_rot);

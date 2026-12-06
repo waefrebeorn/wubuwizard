@@ -12,6 +12,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#define WUBU_JPEG_HUFFVALS 256   /* Huffman code values per table (2^8 symbols) */
 
 #define MAX_COMP 4
 
@@ -22,7 +23,7 @@ typedef struct {
 
 typedef struct {
     uint8_t bits[17];
-    uint16_t huffval[256];
+    uint16_t huffval[WUBU_JPEG_HUFFVALS];
     int nvals;
     /* fast lookup: max code length 16 -> build canonical tree walk */
     int mincode[17], maxcode[17], valptr[17];

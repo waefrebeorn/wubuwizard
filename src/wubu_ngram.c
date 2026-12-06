@@ -8,13 +8,14 @@
 #include "wubu_ngram.h"
 #include <stdlib.h>
 #include <string.h>
+#define WUBU_NGRAM_CAP_SLACK 256   /* capacity slack beyond context length */
 
 wubu_ngram_draft_t *wubu_ngram_create(const int *ctx, int ctx_len, int order) {
     if (order < 2) order = 2;
     if (!ctx || ctx_len <= 0) return NULL;
     wubu_ngram_draft_t *d = (wubu_ngram_draft_t *)calloc(1, sizeof(*d));
     if (!d) return NULL;
-    d->cap = ctx_len + 256;
+    d->cap = ctx_len + WUBU_NGRAM_CAP_SLACK;
     d->ctx = (int *)malloc(sizeof(int) * d->cap);
     if (!d->ctx) { free(d); return NULL; }
     memcpy(d->ctx, ctx, sizeof(int) * ctx_len);

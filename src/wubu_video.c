@@ -14,6 +14,7 @@
 
 #include <stdlib.h>
 #include <string.h>
+#define WUBU_VIDEO_AVI_MIN_HDR 56   /* AVI main-header minimum size (avih chunk) */
 
 static uint32_t rd_le32(const unsigned char *p) {
     return (uint32_t)p[0] | ((uint32_t)p[1] << 8) |
@@ -61,7 +62,7 @@ int wubu_video_decode(const unsigned char *data, size_t n,
                     uint32_t hc = rd_be32(data + p);
                     uint32_t hs = rd_le32(data + p + 4);
                     if (p + 8 + hs > n) break;
-                    if (hc == 0x61766968u && hs >= 56) {        /* avih */
+                    if (hc == 0x61766968u && hs >= WUBU_VIDEO_AVI_MIN_HDR) {        /* avih */
                         uint32_t f = rd_le32(data + p + 8 + 20); /* dwRate */
                         uint32_t d = rd_le32(data + p + 8 + 24); /* dwScale */
                         if (d > 0) { fps_num = (int)f; fps_den = (int)d; }

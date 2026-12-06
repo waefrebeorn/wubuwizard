@@ -10,6 +10,7 @@
  * C11.
  */
 #include "wubu_ooxml.h"
+#include "wubu_tokenizer.h"
 #include "wubu_zip.h"
 
 #include <stdlib.h>
@@ -55,7 +56,7 @@ static void collect_tag_text(const unsigned char *xml, size_t n,
                             code = code * 10 + (xml[k] - '0');
                             k++;
                         }
-                        if (k < n && xml[k] == ';' && code > 0 && code < 256)
+                        if (k < n && xml[k] == ';' && code > 0 && code < WUBU_BYTE_COUNT)
                             out[(*outlen)++] = (char)code;
                         j = k + 1;
                     } else {

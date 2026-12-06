@@ -14,6 +14,7 @@
 // contract: any checkpoint, any storage, one path.
 
 #include "wubu_weight.h"
+#include "wubu_quant_geom.h"
 #include <string.h>
 
 int64_t wubu_weight_nbytes(int type, int64_t n_elems) {
@@ -50,7 +51,7 @@ int wubu_weight_direct_ok(int type, int64_t n_rows) {
             break;
     }
     /* K-quants + IQ + TQ: 256-element blocks. */
-    return (n_rows % 256 == 0);
+    return (n_rows % WUBU_QK_K == 0);
 }
 
 int wubu_weight_to_f32(const wubu_weight_t *w, float *out) {

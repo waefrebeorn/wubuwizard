@@ -319,7 +319,7 @@ void wubu_moe_backward(const float *d_output, int B, int T,
             for (int k = 0; k < n_active_experts; k++)
                 if (ind_s[k] >= 0) sum_dw_s += d_wgt[k] * scores_s[ind_s[k]];
 
-            float d_softmax[256]; // max N_EXPERTS
+            float d_softmax[N_EXPERTS]; // max N_EXPERTS
             memset(d_softmax, 0, sizeof(d_softmax));
             for (int k = 0; k < n_active_experts; k++) {
                 int e = ind_s[k];
@@ -330,7 +330,7 @@ void wubu_moe_backward(const float *d_output, int B, int T,
             for (int e = 0; e < n_experts; e++)
                 s_dot_ds += scores_s[e] * d_softmax[e];
 
-            float d_score[256];
+            float d_score[N_EXPERTS];
             for (int e = 0; e < n_experts; e++)
                 d_score[e] = scores_s[e] * (d_softmax[e] - s_dot_ds);
 

@@ -33,7 +33,7 @@ wubu_prefix_cache_t *wubu_prefix_cache_create(void) {
         cache->free_list[i - 1] = WUBU_PREFIX_MAX_NODES - i;
     }
     /* Root node (0): all children = -1 */
-    for (int t = 0; t < 256; t++) {
+    for (int t = 0; t < WUBU_PREFIX_MAX_CHILDREN; t++) {
         cache->nodes[0].children[t] = -1;
     }
     cache->nodes[0].parent = -1;
@@ -68,7 +68,7 @@ wubu_prefix_hash_t wubu_prefix_cache_register(wubu_prefix_cache_t *cache,
             int new_node = cache->free_list[--cache->free_top];
             memset(&cache->nodes[new_node], 0, sizeof(wubu_prefix_node_t));
             cache->nodes[new_node].parent = node;
-            for (int t = 0; t < 256; t++)
+            for (int t = 0; t < WUBU_PREFIX_MAX_CHILDREN; t++)
                 cache->nodes[new_node].children[t] = -1;
             cache->nodes[node].children[tok] = new_node;
             cache->n_nodes++;
@@ -163,7 +163,7 @@ void wubu_prefix_cache_evict_lru(wubu_prefix_cache_t *cache, int count) {
         /* Remove from parent's children */
         int parent = cache->nodes[victim].parent;
         if (parent >= 0) {
-            for (int t = 0; t < 256; t++) {
+            for (int t = 0; t < WUBU_PREFIX_MAX_CHILDREN; t++) {
                 if (cache->nodes[parent].children[t] == victim) {
                     cache->nodes[parent].children[t] = -1;
                     break;

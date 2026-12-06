@@ -24,6 +24,7 @@
 #include <stdint.h>
 #include <stddef.h>
 #include <pthread.h>
+#define WUBU_SSDMOE_MAX_LAYERS 256   /* layer-scan bound for the SSD-MoE walker */
 
 #define SSD_MOE_MAX_LAYERS 256
 #define SSD_MOE_MAX_SLOTS  256
@@ -123,7 +124,7 @@ wubu_ssd_moe_t *wubu_ssd_moe_open_from_shards(wubu_shard_ctx_t *sc, int slot_ban
         nE = e + 1;
     }
     int nL = 0;
-    for (int l = 0; l < 256; l++) {
+    for (int l = 0; l < WUBU_SSDMOE_MAX_LAYERS; l++) {
         char nm[WUBU_ST_NAME_MAX];
         snprintf(nm, sizeof(nm),
                  "model.language_model.layers.%d.mlp.experts.0.gate_proj.weight", l);

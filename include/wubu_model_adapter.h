@@ -1,6 +1,10 @@
 #ifndef WUBU_MODEL_ADAPTER_H
 #define WUBU_MODEL_ADAPTER_H
 
+#define WUBU_ADAPTER_MAX_LAYERS 256
+#define WUBU_ADAPTER_DEFAULT_HEAD_DIM 256   /* fallback when GGUF metadata omits head_dim */
+#define WUBU_ADAPTER_DEFAULT_EXPERTS 256    /* fallback when GGUF metadata omits expert count */
+
 #include <stdint.h>
 #include <stdbool.h>
 #include <stddef.h>

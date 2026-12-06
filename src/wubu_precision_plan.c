@@ -10,9 +10,11 @@
  * (RAM/GPU probe) -- both degrade to defaults when not linked.
  */
 #include "wubu_precision_plan.h"
+#include "wubu_hwcaps.h"
 
 #include <stdlib.h>
 #include <string.h>
+#define WUBU_PRECISION_DOWN_PCT 18   /* down-projection share of the precision budget (percent) */
 
 /* ---- the three ladder profiles ---- */
 
@@ -55,8 +57,7 @@ int wubu_hw_profile_probe(wubu_hw_profile_t *prof) {
 
     /* SIMD: wubu_hwcaps (degrades to 128 if not linked). */
     {
-        extern const void *wubu_hwcaps_get(void);
-        const void *h = wubu_hwcaps_get();
+        const wubu_hwcaps_t *h = wubu_hwcaps_get();
         if (h) {
             /* read simd_bits via a tiny offset-free accessor: the
              * struct's first ints are flags then simd_bits; instead of
@@ -79,7 +80,7 @@ int wubu_hw_profile_probe(wubu_hw_profile_t *prof) {
             prof->ram_bytes = shw.ram;
             prof->cores = shw.cores;
             prof->has_gpu = shw.accel;
-            if (shw.simd >= 256) prof->simd_bits = shw.simd;
+            if (shw.simd >= WUBU_HW_AVX2_BITS) prof->simd_bits = shw.simd;
         }
     }
     return 0;
@@ -98,7 +99,7 @@ int wubu_precision_plan_for_profile(const wubu_hw_profile_t *prof,
      * starting point — the runtime tightens it). */
     uint64_t total = 56376832ull;
     uint64_t gate_up = total * 55 / 100;      /* MoE/expert bulk */
-    uint64_t down    = total * 18 / 100;
+    uint64_t down    = total * WUBU_PRECISION_DOWN_PCT / 100;
     uint64_t dense   = total * 15 / 100;
     uint64_t emb     = total * 10 / 100;
     uint64_t norm    = total - gate_up - down - dense - emb;

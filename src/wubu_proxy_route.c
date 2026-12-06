@@ -24,10 +24,10 @@ int wubu_proxy_route(const float *keys, const float *summary,
                      int n_blocks, int block_size, int dim,
                      const float *q, int topk, float proxy_weight,
                      float *out, int *selected) {
-    float score[256], mx = -INFINITY, denom = 0.0f;
-    int sel[256], nsel;
+    float score[WUBU_PROXY_ROUTE_MAX_BLOCKS], mx = -INFINITY, denom = 0.0f;
+    int sel[WUBU_PROXY_ROUTE_MAX_BLOCKS], nsel;
     if (!keys || !summary || !q || !out || !selected ||
-        n_blocks <= 0 || n_blocks > 256 || block_size <= 0 || dim <= 0 ||
+        n_blocks <= 0 || n_blocks > WUBU_PROXY_ROUTE_MAX_BLOCKS || block_size <= 0 || dim <= 0 ||
         topk <= 0 || topk >= n_blocks || !(proxy_weight >= 0.0f)) return -1;
 
     for (int b = 0; b < n_blocks; b++) {

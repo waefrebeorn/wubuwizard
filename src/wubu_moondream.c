@@ -10,7 +10,7 @@
 #include <stdlib.h>
 #include <stdio.h>
 
-enum { MD_CAPTION_CHARS = 256 };   /* caption text buffer, sized once */
+#define MD_CAPTION_CHARS 256   /* caption text buffer */   /* caption text buffer, sized once */
 
 /* --- MD01: image preprocessing --- */
 int wubu_md3_preprocess(const uint8_t *raw, int w, int h, int c, wubu_image_t *out)

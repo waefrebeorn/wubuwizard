@@ -16,6 +16,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#define WUBU_SCALABLE_RAM_MB 256   /* default RAM budget (MB) when no config is given */
+#define WUBU_SCALABLE_FFN_PCT 50   /* default FFN fraction numerator (percent) */
 
 /* Parameter count per fractal layer.
  * Layer 0 (trunk): trunk_params. Layer N: trunk_params × 3^N.
@@ -87,7 +89,7 @@ wubu_scalable_cfg_t wubu_scalable_default_cfg(void) {
     cfg.trunk_params = 12000000;       /* 12M */
     cfg.branch_factor = 3;            /* 3× per layer */
     cfg.max_layers = 6;              /* 6 layers → 4.37B total */
-    cfg.ram_budget = 256 * 1024 * 1024; /* 256MB */
+    cfg.ram_budget = (size_t) WUBU_SCALABLE_RAM_MB * 1024 * 1024; /* WUBU_SCALABLE_RAM_MB MB */
     cfg.kv_cache_bytes = 64 * 1024 * 1024; /* 64MB KV cache */
     cfg.min_precision = WUBU_WT_F16;
     return cfg;
@@ -118,7 +120,7 @@ wubu_scalable_model_t *wubu_scalable_model_create(const char *param_path,
      * Rough split: embed 20%, attn 25%, ffn 50%, norms 5% */
     int emb_frac_num = 20, emb_frac_den = 100;
     int attn_frac_num = 25, attn_frac_den = 100;
-    int ffn_frac_num = 50, ffn_frac_den = 100;
+    int ffn_frac_num = WUBU_SCALABLE_FFN_PCT, ffn_frac_den = 100;
     int norm_frac_num = 5, norm_frac_den = 100;
 
     uint64_t offset = 0;

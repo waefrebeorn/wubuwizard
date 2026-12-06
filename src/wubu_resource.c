@@ -36,7 +36,7 @@ double wubu_est_toks(double bandwidth_gbs, int billions, int quant_bits) {
  * largest tier that fits (stepping 70B->34B->14B->7B). Returns billions of
  * the chosen tier (0 = none fit). */
 int wubu_degrade_tier(double vram_gb, int desired_b) {
-    int tiers[] = { 70, 34, 14, 7 };
+    int tiers[] = { WUBU_TIER_70B, WUBU_TIER_34B, WUBU_TIER_14B, WUBU_TIER_7B };
     /* try from largest down; return first that fits. Never OOM. */
     for (int i = 0; i < 4; i++) {
         if (wubu_pick_tier(vram_gb, tiers[i]) != WUBU_TIER_NOFIT) return tiers[i];

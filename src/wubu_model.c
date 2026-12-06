@@ -768,7 +768,7 @@ void wubu_model_forward_from_embd(wubu_model_t *model,
                 int64_t gate_bytes = gguf_raw_size(layer->moe.ffn_gate_exps_q_type, (int64_t)model->d_model * D_FF);
                 int64_t up_bytes   = gguf_raw_size(layer->moe.ffn_up_exps_q_type,   (int64_t)model->d_model * D_FF);
                 int64_t down_bytes = gguf_raw_size(layer->moe.ffn_down_exps_q_type, (int64_t)D_FF * model->d_model);
-                const int64_t P_STRIDE = 256;  // 4 cache lines per prefetch
+                const int64_t P_STRIDE = WUBU_MODEL_PREFETCH_STRIDE;  /* 4 cache lines per prefetch */
                 for (int k = 0; k < N_ACTIVE_EXPTS; k++) {
                     int e = prev_experts[k];
                     if (e < 0 || e >= N_EXPERTS) continue;

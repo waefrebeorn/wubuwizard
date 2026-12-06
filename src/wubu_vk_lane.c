@@ -1992,9 +1992,9 @@ int wubu_vk_matvec_bt(int64_t tensor_id, const void *rows, int ty, int n_rows, i
 /* Weight-stationary tile, ragged M: pads to VK_BT_TOK and copies back only the live tokens. This is what lets the
  * prefill batch (any M) use the kernel that measured 1.9-2.0x on projection shapes. */
 /* Streaming prefill entry: weights are repacked + DMA'd ONCE for this batch into ephemeral device buffers,
- * NOTE (2026-12-06): the forward ingests prompts per-position (nt=1 decode-style), so this entry fires only
- * for genuine batched callers (MoE expert batches, speculative tools). True GPU prefill needs batched dense
- * ingest in layer_full -- measured prompt=512 here is 512 sequential steps, weights re-read per position.
+ * NOTE (2026-12-06): layer_full already batches dense projections (nt=n_tok into the nt dispatcher);
+ * the per-position loops are norms/attention/SSM between them. This entry fires from those nt branches
+ * at nt>=512 (fb549524). It does NOT help decode (nt=1) -- that remains the resident group/matvec paths.
  * dispatched weight-stationary over nn<=8 positions, then freed -- nothing enters the residency cache, so
  * prefill cannot evict the decode working set (the failure mode that made resident nt under DN_LANE measure
  * 49 s vs 5.4 s). One streaming buffer set at a time under the lane mutex; the fence wait inside bt_dispatch
