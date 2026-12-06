@@ -1960,7 +1960,11 @@ static int in2_gpu_nt_on(void) { return getenv("IN2_NO_GPU_NT") == NULL && geten
  * vs 5.4 s under DN_LANE from exactly that thrash). Chunked here; decline = CPU rows. */
 static int in2_stream_prefill(int ty, const void *src, int n_out, int n_in, const float *X, int nt, float *Y)
 {
-    if (nt <= 1 || !src || !X || !Y || getenv("IN2_NO_STREAM_PREFILL") || !getenv("IN2_DN_LANE")
+    /* nt>=512 only: measured crossover -- at prompt=10 the per-tensor repack+DMA fixed cost loses ~1.4 s,
+     * at 512 it washes, at 1024 it wins ~6% (76.6 vs 81.7 s). Long-context token streams may diverge from
+     * the CPU oracle at near-tie argmaxes (first diff at generated token ~8 of 527 at prompt=512) -- the
+     * same float-association class as the K-quant lane, accepted for batched prefill. */
+    if (nt < 512 || !src || !X || !Y || getenv("IN2_NO_STREAM_PREFILL") || !getenv("IN2_DN_LANE")
         || !wubu_vk_matvec_bt_stream) return 0;
     return wubu_vk_matvec_bt_stream(src, ty, n_out, n_in, X, nt, Y);   /* one upload, lane tiles internally */
 }

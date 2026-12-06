@@ -846,7 +846,7 @@
   "src/wubu_index_reuse.c": 77,
   "src/wubu_indexer.c": 97,
   "src/wubu_inkling2_fullseq.c": 523,
-  "src/wubu_inkling2_fwd.c": 8154,
+  "src/wubu_inkling2_fwd.c": 8158,
   "src/wubu_inkling2_kv.c": 695,
   "src/wubu_inkling2_kv_half.c": 109,
   "src/wubu_inkling2_load.c": 540,

@@ -2003,7 +2003,7 @@ int wubu_vk_matvec_bt_stream(const void *rows, int ty, int n_rows, int n_in, con
     if (nn < 1) return 0;   /* the whole batch: ONE upload, tile loop below (per-chunk calls re-uploaded per chunk) */
     if (ty != 8 && ty != 23 && ty != 12 && ty != 13 && ty != 14) return 0;
     if (n_rows <= 0 || n_rows > VK_LANE_MAX_ROWS || n_in <= 0 || n_in > VK_LANE_MAX_IN || (n_in % 32)) return 0;
-    if ((size_t) nn * (size_t) n_in > (size_t) VK_LANE_MAX_IN * 8u) return 0;
+    /* no nn*n_in cap here (unlike the single-tile entry): staging is per-tile inside the loop */
     if (!wubu_vk_ready() || L.pipe_bt == VK_NULL_HANDLE) return 0;
     pthread_mutex_lock(&g_vk_lane_mtx);
     entry scratch;
