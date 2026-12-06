@@ -54,6 +54,15 @@ SRCS=(
   src/wubu_dims.c           # WUBU_DIMS
   src/wubu_dims_gpu_stub.c  # wubu_dims_sync_gpu (no-GPU build: stub owner)
   src/wubu_gemm_tandem.c    # wubu_gemm_tandem_q8_nt: the IN2_GPU_GEMM split in2_rows_q8 calls (weak CUDA hooks)
+  # The Vulkan lane is part of the engine now, and wubu_inkling2_fwd.c references it unconditionally: without these three
+  # objects the gate does not LINK, and a gate that cannot build silently reuses a stale ./gen_fast and reports GATE PASS
+  # from a tree it never compiled. That is what it was doing. Keep this list equal to the Makefile's inkling_gen rule.
+  src/wubu_vk_lane.c        # wubu_vk_act, wubu_vk_rows_ty, wubu_vk_q20_group_m, g_iq_slot, in2_vk_wait_us
+  src/wubu_vk_gemm_i8.c     # wubu_vk_gemm_f16, wubu_vk_gemm_f16_ready
+  src/wubu_moe_group.c      # wubu_moe_group_pairs
+  src/wubu_iq2_panel.c    # synced from the Makefile inkling_gen rule: the builder had drifted and the gate could not link
+  src/wubu_k_repack.c    # synced from the Makefile inkling_gen rule: the builder had drifted and the gate could not link
+  src/dequant_iq2_xxs.c    # synced from the Makefile inkling_gen rule: the builder had drifted and the gate could not link
 )
 
 # $EXTRA lets a caller add flags. -march=native matches the Makefile's CFLAGS so the lane binary exercises the same
@@ -62,14 +71,14 @@ SRCS=(
 # no AVX2 to call. -ffast-math is deliberately NOT added: it can move parity digits and this binary is the token gate.
 CFLAGS_LANE="-O3 -std=c11 -march=native -funroll-loops -ftree-vectorize -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -fopenmp $EXTRA -I include -I llama"
 
-gcc $CFLAGS_LANE -o "$OUT" tools/inkling_gen.c "${SRCS[@]}" -lm
+gcc $CFLAGS_LANE -o "$OUT" tools/inkling_gen.c "${SRCS[@]}" -lvulkan -ldl -lm
 # head_bench: the LM head alone, ms/call and MAC/s. End-to-end tok/s cannot resolve a 28 %-of-time component on a
 # laptop that drifts 20 % between runs; a fixed-input bench with min-of-N can.
-gcc $CFLAGS_LANE -o "$(dirname "$OUT")/head_bench" tools/head_bench.c "${SRCS[@]}" -lm
-gcc $CFLAGS_LANE -o "$(dirname "$OUT")/moe_bench" tools/moe_bench.c "${SRCS[@]}" -lm
+gcc $CFLAGS_LANE -o "$(dirname "$OUT")/head_bench" tools/head_bench.c "${SRCS[@]}" -lvulkan -ldl -lm
+gcc $CFLAGS_LANE -o "$(dirname "$OUT")/moe_bench" tools/moe_bench.c "${SRCS[@]}" -lvulkan -ldl -lm
 echo "built $OUT (linux lane)"
 
 # The parity tool: prints the engine's own top-k logits, so a token divergence can be told apart from a
 # near-tie instead of being argued about.
-gcc $CFLAGS_LANE -o "$LOGOUT" tools/in2_logits.c "${SRCS[@]}" -lm
+gcc $CFLAGS_LANE -o "$LOGOUT" tools/in2_logits.c "${SRCS[@]}" -lvulkan -ldl -lm
 echo "built $LOGOUT (linux lane)"

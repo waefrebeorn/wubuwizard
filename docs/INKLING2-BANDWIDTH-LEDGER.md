@@ -20564,3 +20564,56 @@ comments record the INTENT at the time of writing and nothing re-derives them wh
 The 1.15x at n=128 is worth having and is the honest size of the available win on the down: the remaining 0.41 logit is the q8_0
 activation price, the same price the expert-major path pays, and the gate that decides whether the engine may pay it is the oracle
 -- not a comment.
+### The oracle gate did not build -- and had been passing from a stale binary
+
+`tools/oracle_gate.sh` is the file that decides whether this engine is admissible ("must print GATE PASS (15/15 tokens)"). It
+printed GATE PASS in the runs at the start of this segment. It was lying.
+
+`bash tools/oracle_gate.sh --rebuild` fails to LINK:
+
+    undefined reference to `wubu_vk_act', `wubu_vk_q20_group_m', `wubu_moe_group_pairs',
+                          `wubu_vk_gemm_f16', `wubu_vk_gemm_f16_ready', `g_iq_slot', `in2_vk_wait_us', `wubu_k_sumx'
+
+`tools/build_gen_linux.sh` -- the gate's builder -- had drifted from the Makefile's `inkling_gen` rule and omitted
+`src/wubu_vk_lane.c`, `src/wubu_vk_gemm_i8.c`, `src/wubu_moe_group.c` and then `src/wubu_iq2_panel.c`,
+`src/wubu_k_repack.c`, `src/dequant_iq2_xxs.c`. `wubu_inkling2_fwd.c` references all of them unconditionally now, so the
+CPU-only gate this script was designed around can no longer link at all. Without `--rebuild` the script reused an older
+`./gen_fast` and reported PASS from a tree it never compiled -- which is why it passed.
+
+Synced the builder to the Makefile's list and added `-lvulkan -ldl`. The gate now builds from this tree and **FAILS**:
+
+    want: IDS: 371 151451 149879 220 41876 30911 11 220 57101 11 149884 149878 152652 149879 155035
+    got : IDS: 371 151451 149879 149876 220 36838 182189 149933 220 50843 11 149984 149933 151534 149919
+
+Divergence at the fourth generated token (want 220, got 149876), and identical across `IN2_VK_SPLIT`, `IN2_LANE_SUB`,
+`IN2_NO_UNION`, `IN2_MOE_1T` -- so it is not the union, the chain or the 1-token expert path.
+
+**Then the isolating run, and it is the answer this file has been looking for:**
+
+    IN2_NO_GPU=1                GATE PASS: 15/15 oracle tokens identical
+    IN2_NO_GPU=1 + EXPERT_Q8=1  GATE PASS: 15/15 oracle tokens identical
+    IN2_NO_GPU_HEAD=1           FAIL (identical wrong ids)
+    IN2_NO_DN_VK=1              FAIL (identical wrong ids)
+    IN2_NO_DOWN_CARD=1          FAIL (identical wrong ids)
+    as-built                    FAIL (identical wrong ids)
+
+Three conclusions:
+
+1. **The CPU path is oracle-exact.** 15/15 with the GPU disabled, on a gate that now builds from this tree.
+2. **The Vulkan lane is the sole source of divergence.** Turning the GPU off is the only flag that fixes it; the head, the
+   down lane and the down card are all innocent, so the remaining GPU consumer -- the grouped gate_up lane -- is the fault.
+   That is exactly the `GRPPARITY` 0.97-1.41 % floor measured earlier, now shown to be a WRONG-TOKEN bug rather than a floor.
+3. **`IN2_EXPERT_Q8` is admissible.** 15/15 with it on, on an honest gate. The 1.15x at n=128 the previous entry recorded
+   costs nothing the oracle can see, so the objection to it was wrong and the "needs the oracle gate re-run" condition is now
+   discharged.
+
+And it reverses the interpretation of this segment's logit work. The canonical `logit=24.5231` is the LANE's output -- the
+one that produces the wrong token stream. The CPU numbers (`24.3042` with q8_K, `24.3417` aligned, `24.3082` expert-major)
+are on the oracle-exact side of the fence. Every comparison in the preceding entries treated 24.5231 as the reference and the
+CPU values as deviations, and the truth is the other way round: the engine's most precise-looking number was the wrong one.
+
+The gate is now hardened so this cannot recur: it rebuilds whenever any `src/`, `include/` or `tools/` `.c`/`.h` is newer than
+the binary, not only on `--rebuild`. A gate that can silently test a binary from an older tree is not a gate.
+
+Next: bisect the grouped gate_up lane against the CPU oracle at one expert, one token -- now with a gate that proves the tree it
+built, and with the knowledge that the CPU side is correct, which makes the CPU the oracle rather than a comparison subject.

@@ -42,7 +42,12 @@ if [ "$(uname -s)" = "Linux" ]; then
     BUILDER=tools/build_gen_linux.sh
 fi
 
-if [ "${1:-}" = "--rebuild" ] || [ ! -x "$BIN" ]; then
+# A stale binary is a lie: this gate reported PASS for the whole period in which it could not even LINK, because the
+# missing ./gen_fast was reused from an older tree. Rebuild when any source is newer than the binary, not only on --rebuild.
+if [ -n "$(find src include tools -newer "$BIN" \( -name '*.c' -o -name '*.h' \) -print -quit 2>/dev/null)" ] && [ -x "$BIN" ]; then
+    echo "GATE: sources newer than $BIN -- rebuilding so the gate tests this tree, not an older one"
+fi
+if [ "${1:-}" = "--rebuild" ] || [ ! -x "$BIN" ] || [ -n "$(find src include tools -newer "$BIN" \( -name '*.c' -o -name '*.h' \) -print -quit 2>/dev/null)" ]; then
     rm -f "$BIN"
     if ! bash "$BUILDER" > /tmp/oracle_build.log 2>&1; then
         echo "GATE FAIL(2): build failed - see /tmp/oracle_build.log"
