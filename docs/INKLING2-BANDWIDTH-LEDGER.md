@@ -21809,3 +21809,33 @@ Reverted `src/wubu_inkling2_fwd.c` to `7892318b`; default and `IN2_MOE_BATCH=1` 
   cannot serve MoE at all; only the chain (which stages ty19 entries) can.
 - Therefore the Vulkan MoE work must be a new branch that calls a **parity-checked** per-expert path and falls back on any
   refusal, with the CPU result kept as the reference for the comparison -- not a gate change on a CUDA branch.
+### Residency is impossible at tensor granularity on an 8 GB card -- measured, and what llama.cpp does instead
+
+Raised the lane budget and watched the staging counter:
+
+    budget 5500 MB:  88 stage_pack,  9.68 GB staged (1 token), 4.03 s
+    budget 7000 MB: 166 stage_pack, 19.08 GB staged (8 tokens, killed at 120 s, rc=124)
+
+Raising the budget made it **worse**, not better. The arithmetic says why: one layer's experts are 305 MB (gate_up 127 +
+down 85 staged as whole tensors), so 24 layers need **7.3 GB** -- more than the card has once the driver and a KV cache
+are in it. The lane cannot hold the set, so every visit re-stages, and a 7000 MB request that cannot be satisfied simply
+evicts more aggressively. Residency at whole-tensor granularity is not a tuning problem on this hardware; it is
+impossible, and no budget value fixes it.
+
+**What llama.cpp does** (fetched `ggml/src/ggml-vulkan/ggml-vulkan.cpp`, `ggml_vk_mul_mat_id_q_f16` at `:8706`): the
+weights live in a persistent device buffer (`src0->buffer`), the expert index arrives as an **i32 tensor** (`ids->type ==
+GGML_TYPE_I32`), the expert count is `n_as = ne02` (experts on dim 2), and the shader addresses `expert * nb[2]` inside
+that one resident allocation. There is a separate `count_experts` pipeline to schedule work per expert. **Nothing is
+re-uploaded per token** -- the model buffer is uploaded when it fits, and when it does not fit the answer is partial
+offload (per-layer expert offload), not per-visit restaging.
+
+That fixes the shape of the work here:
+
+1. **Granularity must be the expert, not the tensor** -- 2.2 MB slabs (gate_up 1.36 + down 0.66), 6,144 of them, with the
+   routed eight gathered into a 16 MB per-visit buffer. Then a lane whose budget cannot hold 7.3 GB still holds the
+   working set, because a token touches 192 slabs (424 MB), not 24 tensors.
+2. **Single-stream will still lose** -- packing measured at ~2.8 GB/s means 424 MB/token costs ~150 ms against a 93 ms CPU
+   token. Even perfect per-expert staging does not beat the CPU at n_tok=1.
+3. **The win is batch x residency.** The same 424 MB serves 8 tokens in a verify batch: ~53 MB/token, ~19 ms, plus GPU
+   compute. That is why the two threads of this work belong together: per-expert staging only pays once the verify batch
+   is wide (`IN2_LOOKUP` with K=8-16 already drafts that many and currently misses because the CPU verify is slow).
