@@ -21087,3 +21087,45 @@ draft-KV rollback and the verification scaffolds. Prompt-lookup drafting is the 
 file, and it is where the next work goes. The kernel-level items (load-bound f32 activation staging, dispatch fusion) stay on the
 list but they are worth single-digit percentages, and this ledger now has three measurements saying the big number is not in the
 kernel.
+### "We support more than inkling": the mechanisms were never model-shaped, the loader was
+
+The user's correction, verbatim: *"we support more than inkling stop being myopic reread the learning"*. Reread the zoo
+doctrine and it is unambiguous -- *"Ingest is always b -> a: normalise the shipped file into our layout once, then stop
+branching on the source format. 'We support all' is a requirement on the loader, so drive the slot table from
+elements-per-block, never from the format name."* Every hour spent inside `inkling_gen`'s type branches was fitting the
+loader to one architecture. Qwen4-35B-A3B -- the model both linked threads are about -- has been on this disk the whole
+time (22 GB, split 00001/00002 of 22 GB, `/home/wubu/models/qwen4-35b/`).
+
+**What our reader already does.** `gguf_open` reads the Qwen4 shard without complaint: v3, **911 tensors, 70 KV pairs**.
+It even carries the Qwen4-specific fix for `split.no`/`split.count` being UINT16 (`src/gguf_reader.c:652`). What fails is
+`wubu_inkling2_load`, i.e. the model layer, not the file layer.
+
+**One census, two architectures.** New `tools/gguf_census.c` (+ `make gguf_census`), which reads the architecture, the
+geometry, each layer's KIND from the tensor families it actually carries, and the type table by block layout:
+
+    inkling2_loop  911?-no: 744 tensors, 24 layers, d=2304, 24 heads / 8 kv, ffn=1152,
+                   128 experts (top-8), ctx 1,048,576, vocab 200,058
+                   attn 24/24, moe 24/24, looped 12/24, ssm 0, shared-expert 0, hyperconn 0
+
+    qwen4exp       911 tensors, 41 layers, d=2048, 16 heads / 2 kv, ffn=0 (per-expert), 256 experts (top-8),
+                   ctx 1,048,576, vocab 248,320
+                   attn 41/41, ssm 30/41, moe 41/41, shared-expert 41/41, hyperconn 41/41, looped 0
+
+Two things fall out of that. First, **a fact I had recorded wrong**: Inkling-2-Mini carries **128** experts, not 256 --
+the 256 in my working notes was Qwen4's number. The file is the authority; the note was not. Second, **Qwen4's
+architecture is made of modules this tree already owns**: `ssm_conv1d` + `ssm_beta_alpha` + `ssm_out` on 30 of 41 layers
+is Gated DeltaNet (`wubu_ssm.c`, `wubu_ssm_chunked.c`, `wubu_nested_ssm.c`), `hc_*_inject` on all 41 is hyper-connections
+(`wubu_mhc`, doctrine: "signal -> residual stream"), `ffn_*_exps` + `ffn_*_shexp` + `ffn_gate_inp_shexp` is MoE with a
+shared expert (the group kernels already run that shape). So "support more than inkling" is not new machine learning. It
+is the loader descriptor plus a forward for the layer kinds the census names -- and the descriptor now exists.
+
+**The speculation premise is measured, and it holds.** `IN2_BATCH_PROBE=1 IN2_BATCH_SPEED=1` after a prefill, batched
+forward vs the same tokens sequentially:
+
+    B=2   batched 85.94 ms/tok   seq 253.99   ratio 2.96x
+    B=4   batched 81.13          seq 187.21   ratio 2.31x
+    B=8   batched 69.62          seq 136.25   ratio 1.96x
+
+So a verified W-token batch really does amortise the work 2-3x, which is the mechanism behind the 5.46x peer result.
+Note the MoE sub-timer barely moves (1.06-1.16x): the amortisation is in the rest of the forward, not in the expert read,
+which is worth knowing before anyone optimises the wrong half of a speculative step.

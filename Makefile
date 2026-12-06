@@ -578,6 +578,13 @@ shaders/%.spv: shaders/%.comp
 spv: $(SPV_BIN)
 .PHONY: spv
 
+# One descriptor for ANY GGUF. Reads the architecture, the geometry, each layer's KIND from the tensor families it
+# actually carries, and the type table by BLOCK LAYOUT (elements-per-block, never the format's name). Run it on a new
+# model before writing a line of loader code: it is the census the generic loader consumes, and it proves the tree
+# describes more than one architecture from the file instead of from a hardcoded config.
+gguf_census: tools/gguf_census.c src/gguf_reader.c src/wubu_wall.c src/wubu_dequant_fp4.c
+	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections $^ -Wl,--gc-sections -o $@ $(LDFLAGS)
+
 inkling_gen: | $(SPV_BIN)
 inkling_gen: tools/inkling_gen.c src/wubu_iq2_panel.c src/wubu_q8_dot.c src/wubu_vk_lane.c src/wubu_k_repack.c src/dequant_iq2_xxs.c src/gguf_reader.c \
              src/quantized_dot_generic.c \
