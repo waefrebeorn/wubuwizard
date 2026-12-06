@@ -362,6 +362,70 @@ int main(int argc, char **argv)
                     B, bat_ms, seq_ms, seq_ms / bat_ms, bat_moe, seq_moe, seq_moe / (bat_moe > 1e-9 ? bat_moe : 1e-9));
             return 0;
         }
+        if (getenv("IN2_VERIFY_BITS")) {
+            /* The gate for speculative verify: does a k-token forward return the SAME logits as k one-token forwards?
+             * Accept-on-match speculation stays bit-identical to the plain loop only if it does.
+             *
+             * Both arms start from the SAME saved state, and a seq-vs-seq control runs first: if two identical
+             * sequential arms disagree, the engine (or the state restore) is non-deterministic and no batched
+             * comparison means anything. This is the "one pair is not a measurement" rule made executable. */
+            const int K = getenv("IN2_VERIFY_K") ? atoi(getenv("IN2_VERIFY_K")) : 4;
+            const size_t V = (size_t) cfg.vocab_size;
+            float *bat = (float *) malloc(V * (size_t) K * sizeof(float));
+            float *seqA = (float *) malloc(V * (size_t) K * sizeof(float));
+            float *seqB = (float *) malloc(V * (size_t) K * sizeof(float));
+            int vt[64];
+            if (!bat || !seqA || !seqB) { fprintf(stderr, "verify-bits oom\n"); return 2; }
+            for (int i = 0; i < K && i < 64; i++) vt[i] = toks[i % n_prompt];
+
+            /* returns 0 on success; fills rows into dst via the one-token path */
+            #define VB_SEQ(dst) do { \
+                for (int _i = 0; _i < K; _i++) { \
+                    int _rc = in2_forward_at(ctx, &m, &cfg, &vt[_i], 1, p0 + _i, h, logits); \
+                    if (_rc != WUBU_INKLING2_OK) { fprintf(stderr, "verify-bits seq rc=%d\n", _rc); return _rc; } \
+                    memcpy((dst) + (size_t) _i * V, logits, V * sizeof(float)); \
+                } } while (0)
+
+            /* save + REWIND before every arm: in2_state_save snapshots only the conv history, and the position bound
+             * lives in the cache, so without the rewind arm B attends arm A's rows. The control caught this in my own
+             * probe before it could be blamed on the engine. */
+            /* Save ONCE at p0, then RESTORE + rewind before every arm. Calling save() again between arms overwrites the
+             * good snapshot with the state the previous arm left behind -- which is exactly what my first two attempts
+             * did, and why the control kept disagreeing with itself. */
+            in2_state_save();
+            in2_state_restore(); in2_state_rewind(p0);  VB_SEQ(seqA);
+            in2_state_restore(); in2_state_rewind(p0);  VB_SEQ(seqB);
+            in2_state_restore(); in2_state_rewind(p0);
+            in2_set_logits_all(bat);
+            int vrc = in2_forward_at(ctx, &m, &cfg, vt, K, p0, h, logits);
+            in2_set_logits_all(NULL);
+            if (vrc != WUBU_INKLING2_OK) { fprintf(stderr, "verify-bits batched rc=%d\n", vrc); return vrc; }
+
+            /* cmp(A,B) = determinism control; cmp(A,C) = the question */
+            for (int arm = 0; arm < 2; arm++) {
+                const float *lhs = seqA;
+                const float *rhs = arm ? bat : seqB;
+                size_t bad = 0, ulp1 = 0, ncmp = 0; double mx = 0.0; int first = -1;
+                for (int i = 0; i < K; i++) {
+                    for (size_t v = 0; v < V; v++, ncmp++) {
+                        float a = lhs[(size_t) i * V + v], b = rhs[(size_t) i * V + v];
+                        if (memcmp(&a, &b, sizeof(float)) != 0) {
+                            unsigned ua = 0, ub = 0;
+                            memcpy(&ua, &a, 4); memcpy(&ub, &b, 4);
+                            if (ua > ub) { unsigned t2 = ua; ua = ub; ub = t2; }
+                            if (ub - ua <= 1) ulp1++;
+                            else { bad++; if (first < 0) first = i; }
+                            double dd = fabs((double) a - (double) b); if (dd > mx) mx = dd;
+                        }
+                    }
+                }
+                printf("VERIFYBITS %s K=%d compared=%zu mismatched>1ulp=%zu (first pos %d) 1ulp=%zu max|d|=%.3e -> %s\n",
+                       arm ? "seq-vs-BATCHED" : "seq-vs-seq CONTROL", K, ncmp, bad, first, ulp1, mx,
+                       bad ? "DIFFERENT" : (ulp1 ? "same up to 1 ulp" : "BIT-IDENTICAL"));
+            }
+            free(bat); free(seqA); free(seqB);
+            return 0;
+        }
         if (getenv("IN2_DISJOINT_PROBE")) {
             extern void in2_set_pos(const int *);
             const int gap = getenv("IN2_DISJOINT_GAP") ? atoi(getenv("IN2_DISJOINT_GAP")) : 64;

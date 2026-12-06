@@ -21378,3 +21378,54 @@ the plain loop would have sampled -- **provided the batched forward returns the 
 proviso is the whole risk: if n_tok > 1 changes the last bits anywhere in the MoE or the norms, an occasional sampled token
 would differ and the "bit-identical" claim becomes false. So the first measurement is not a speedup, it is
 **batched logits versus sequential logits, bitwise**, before a single line of the gate is written.
+### Two measurements: batched logits are not bit-identical to sequential, and this card's memory clock has no
+### headroom to unlock
+
+**(a) The verify gate was built, and the answer is no.** `in2_set_logits_all()` and per-position logits already existed in
+the forward ("Per-position logits for speculative verification"), so the whole question is one probe. Added `IN2_VERIFY_BITS`
+to the existing `inkling_gen` probe rather than a second tool, and it runs **two comparisons**: a seq-vs-seq control and
+seq-vs-batched, both from the same saved state at `p0`.
+
+    VERIFYBITS seq-vs-seq CONTROL  K=4 compared=804096 mismatched>1ulp=0       max|d|=0.000e+00 -> BIT-IDENTICAL
+    VERIFYBITS seq-vs-BATCHED      K=4 compared=804096 mismatched>1ulp=683629  max|d|=1.000e+30 -> DIFFERENT
+
+The control is the part that matters, because **it caught my probe twice before it could slander the engine**:
+
+1. First attempt: `in2_state_save(); VB_SEQ(A); in2_state_save(); VB_SEQ(B);` -- the control differed from itself by
+   2.099. Saving twice does not restore anything; `in2_state_save` snapshots only the conv history and the position bound
+   lives in the cache, so arm B attended arm A's rows.
+2. Second attempt: added `in2_state_rewind(p0)` but *still* saved again before each arm -- which overwrote the good
+   snapshot with the state the previous arm left behind. Same failure, same number.
+3. Third attempt: `in2_state_save()` ONCE, then `in2_state_restore(); in2_state_rewind(p0);` before every arm. Control
+   BIT-IDENTICAL, `max|d| = 0.000e+00`.
+
+That is the "one pair is not a measurement" rule doing real work: without the control, the 2.099 divergence would have been
+written down as an engine defect, and the batched number would have been meaningless anyway.
+
+**The result stands: a 4-token forward does NOT return the same logits as four 1-token forwards** -- 683,629 of 804,096
+differ by more than 1 ULP (47,951 at exactly 1 ULP, which is ordinary reassociation; the majority is more than rounding).
+So bit-identical accept-on-match speculation is **not buildable on this path as it stands**. The engine already has
+`in2_probe_rows(pos, out, stride, &dim)` -- "copy the stored K row for every visit at one absolute position, so a batched
+forward and a sequential one can be compared row by row and the first differing visit identified" -- which is the tool for
+finding where they part, and it has never been called from a gate.
+
+**(b) The GTX 1080 Ti memory-clock story does not transfer to this laptop, and my first measurement of it was an artefact.**
+The linked post (cha0tik, with data from QuixiAI's clean-room Rust `nvidia_rs.ko`) runs Qwen4-35B-A3B on a 1080 Ti under
+NVIDIA 580.178.04 and under the open driver: generation 36.1 -> 38.7 tok/s at 32k (+7 %), 35.4 -> 36.4 at 128k (+3 %),
+42.9 -> 44.2 with speculative decoding (+3 %); prompt reading is 1-2 % *slower*, and the author's stated cause is that
+NVIDIA holds the memory at 5,005 MHz during compute while the open driver runs 5,508 MHz. The author concedes overclocking
+tools could match it, and hwbusters makes the same point more bluntly: the win leans on a memory clock.
+
+Measured here (RTX 5050 Laptop, driver 615.71.09), during decode: **memory 9001 MHz, SM ~1924 MHz, 14.0 W mean / 20.9 W max,
+35 C** -- the card is nowhere near a power limit, which fits the earlier findings (0.53 GB/s on the lane, TSPROBE 239 us of
+378 us): this engine is dispatch/latency-bound, not power- or bandwidth-starved.
+
+`nvidia-smi -lmc 12001` is **accepted** (rc=0, "Memory clocks set to (memClkMin 12001, memClkMax 12001)") and the hardware
+still reports **9001 MHz under load**. `clocks.max.mem = 12001` is a nominal figure this part will not reach. The lever the
+post describes does not exist here.
+
+And the self-correction: my first A/B of the lock read unlocked 224 ms/tok vs locked 89 ms/tok, a 2.5x. That was not the
+clock. `nvidia-smi -lmc 0` sets `memClkMin 0, memClkMax 0` -- it does not restore the governor -- and left the card in a
+degraded state that persisted through the first arm. Re-running with a proper `-lmc 405,12001` range and the memory clock
+sampled *inside* each arm gave 113.7 / 116.3 / 90.5 / 89.4 ms/tok with 9001 MHz in **every** arm. The 2.5x was my
+instrument, and the honest number for locking is **~1.00x**. Card left in the default range.
