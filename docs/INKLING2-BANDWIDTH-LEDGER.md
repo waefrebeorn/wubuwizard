@@ -20858,3 +20858,41 @@ arithmetic needs, and consistent with a scalar unpack rather than anything memor
 
 So the speed target has not moved, it has clarified: the engine is correct now, it costs 1.1 % to be correct, and the remaining
 3.5x is in one kernel that is running three orders of magnitude below its arithmetic limit.
+### CORRECTION: the engine runs 9.41 tok/s, not 5.84, and correctness costs 8.5 %, not 1.1 %
+
+Two numbers from the previous entry are wrong, and they are wrong in opposite directions. Recounted honestly.
+
+**The 5.84 tok/s was an artefact of dividing a fixed cost across the run.** The binary prints per-token wall time, and the first
+token costs 4.011 s (model load plus first forward) while every token after it costs ~0.12 s. Measuring 48 tokens and dividing
+the total made a 4 s constant look like a per-token cost:
+
+    gen[0]  4.011 s   load + first token
+    gen[1]  0.449 s   ramp
+    gen[2]  0.121 s   8.24 tok/s
+    gen[3]  0.119 s   8.43
+    gen[13] 0.119 s   8.43
+
+Steady state, three pairs, first token excluded:
+
+    f32  106.2 ms/tok = 9.41 tok/s    (default, oracle-exact 15/15)
+    q8    97.9 ms/tok = 10.21 tok/s   (int8, fails at the fourth token)
+    ratio 1.085
+
+So **the 9.65 tok/s headline DOES reproduce** -- it was always a steady-state per-token figure, and this engine at these clocks does
+9.41 tok/s correctly. The previous entry's claim that it "does not reproduce" was my measurement error, not the engine's.
+
+**And the cost of correctness is 8.5 %, not 1.1 %.** The previous pair test included the same 4 s load in every run, which squeezed
+both configurations toward each other and produced a 1.1 % difference that was mostly the constant cancelling. On steady-state
+tokens only, f32 activations cost 8.3 ms per token -- 8.5 %. That is a real cost, it is affordable, and it is worth stating
+plainly rather than minimising: four shaders' worth of f32 activation traffic buys oracle exactness for 8.5 % of decode speed.
+
+**Against llama.cpp's `tg128 20.44 +- 0.30`, the gap is 2.17x**, which is where this started. The 3.5x in the previous entry came
+from the bad 5.84.
+
+The lesson, recorded because this session keeps teaching it: a fixed cost divided by a run length is not a rate. Any decode figure
+in this ledger must name whether it is steady state, what was excluded, and over how many tokens -- and the first token plus the
+load must be excluded, not amortised. The earlier profile figure (`T = 3.201 s + 76.46 ms/token`) now looks like a different
+configuration again, and stays unverified for the same reason.
+
+Nothing about correctness changes: the gate still passes 15/15 on the f32 lane by default, and the int8 lane still fails it. What
+changes is the price tag on the correctness, and the size of the gap that remains to be closed.
