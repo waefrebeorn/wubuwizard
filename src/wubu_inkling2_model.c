@@ -21,7 +21,7 @@
 
 /* The Vulkan lane, optional at link time exactly as in fwd.c: a build without libvulkan must still link, and the
  * address test is what keeps it honest. */
-extern int wubu_vk_matvec(long long, const void *, int, int, int, const float *, float *) __attribute__((weak));
+extern int wubu_vk_matvec(int64_t, const void *, int, int, int, const float *, float *) __attribute__((weak));   /* int64_t: header-exact (seam owns the canonical decl) */
 
 #include <time.h>
 #include "wubu_inkling2.h"

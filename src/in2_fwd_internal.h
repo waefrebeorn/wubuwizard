@@ -174,8 +174,60 @@ static inline HMODULE GetModuleHandleA(const char *n) { return (HMODULE) in2_dlo
 
 /* --- leaf 7 callees that stay in the forward --- */
 void in2_gpu_init(void);
+float *in2_tensor_to_f32(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t *n_out);   /* leaf 5 (in2_tensor.c) */
 void *in2_cuda_mod(void);
 int in2_nonfinite(float v);
 const unsigned char *in2_expert_slab(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
                                      int ty, int n_in, int n_out, unsigned char *scratch, size_t *wbytes);
+
+/* --- in2_lane.c callees/counters that stay in the forward + weak lane externs (leaf 8) --- */
+int in2_iq_supports(int ty);
+int in2_try_f16(const wubu_in2_tensor_t *t, int64_t elem_off, const float *x, int n_out, int n_in, float *y);
+int in2_try_f16_m(const wubu_in2_tensor_t *t, const float *x, int nt, int n_out, int n_in, float *y);
+int in2_rows_parallel(int ty, const void *w, size_t rb, int n, const void *const *act, int nt, float *const *out, int n_out);
+int in2_ty_verified(int ty);
+int in2_gpu_resident(int type, const void *w, size_t wbytes, const void *act, int act_bytes, float *y, int K, int n_cols, int64_t stride);
+int in2_gpu_resident_id(int type, int64_t ident, const void *w, size_t wbytes, const void *act, int act_bytes, float *y, int K, int n_cols, int64_t stride);
+void in2_stage_note(const wubu_in2_tensor_t *t, int64_t n_out, int64_t n_in);
+int in2_kernels_enabled(void);
+extern double in2_ty_sec[IN2_TYPE_SLOTS];
+extern long in2_ty_calls[IN2_TYPE_SLOTS];
+extern long in2_dn42_map, in2_dn42_copy;
+extern double in2_ty_macs[IN2_TYPE_SLOTS];
+extern long g_q14_hit, g_q14_miss, g_q14_calls, g_q14_ntsum, g_q14_nested, g_q14_q8;
+extern double g_q14_macs, g_q14_sec, g_q14_map_sec, g_q14_pre;
+extern long g_head_calls;
+extern double g_head_sec;
+extern double in2_nt_read_sec, in2_nt_kern_sec, in2_nt_act_sec;
+extern long in2_nt_unmapped;
+extern long in2_ent_calls[8];
+extern double in2_ent_sec[8];
+extern long g_t22_calls, g_t22_mmap;
+extern double g_t22_fetch, g_t22_dot;
+extern double g_ph_ty[64];
+extern long g_ph_tyn[64];
+extern double g_ph_exty[IN2_TYPE_SLOTS];
+extern long g_ph_extyn[IN2_TYPE_SLOTS];
+extern long long g_eg_try, g_eg_nosym, g_eg_noraw, g_eg_nomap, g_eg_ok;
+extern double in2_gpu_sec;
+extern long in2_gpu_calls;
+extern void *in2_gpu_iq1s_fn;
+extern long g_q8_map_hit, g_q8_map_miss;
+extern int wubu_vk_q8_matvec(int64_t, const void *, int, int, const float *, float *) __attribute__((weak));
+extern void wubu_vk_stats(long *, long *, long *, double *, double *) __attribute__((weak));
+extern int wubu_vk_matvec(int64_t, const void *, int, int, int, const float *, float *) __attribute__((weak));
+extern int wubu_vk_matvec_multi(int64_t, const void *, int, int, int, const float *, int, float *) __attribute__((weak));
+extern int wubu_vk_matvec_tiled(int64_t, const void *, int, int, int, const float *, int, float *) __attribute__((weak));
+extern int wubu_vk_matvec_bt_stream(const void *, int, int, int, const float *, int, float *) __attribute__((weak));
+/* The group/collect/Q2_0 entries had NO declaration here at all, so five call sites were implicit (warnings that C11
+ * only tolerates by extension). Declared weak with the header's exact types: same reason as the three above. */
+extern int wubu_vk_iq_group_begin(int64_t, const void *, int, int, int, const int *, int, int, const float *) __attribute__((weak));
+extern int wubu_vk_iq_supports(int) __attribute__((weak));
+extern int wubu_vk_iq_group_np(int64_t, const void *, int, int, int, const int *, int, int, const float *, int, float *);
+extern int wubu_vk_iq_group_union(int64_t, const void *, int, int, int, const int *, const int *, int, int, int,
+                                  const float *, float *) __attribute__((weak));
+extern int wubu_vk_iq_group(int64_t, const void *, int, int, int, const int *, int, int, const float *, float *) __attribute__((weak));
+extern int wubu_vk_iq_group_collect(float *) __attribute__((weak));
+extern int wubu_vk_q20_group(int64_t, const void *, int, int, const int *, int, int,
+                             const float *const *, float **) __attribute__((weak));
 #endif

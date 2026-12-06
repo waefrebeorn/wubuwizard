@@ -32,6 +32,7 @@ SRCS=(
   src/in2_attn.c           # split leaf 3 of the forward: attention helpers (attn_dot, matvec, shortconv, router)
   src/in2_quant.c          # split leaf 4 of the forward: quantised row kernels + mv arena
   src/in2_moe.c            # split leaf 7 of the forward: MoE dispatch bodies (batch, in2_moe)
+  src/in2_lane.c           # split leaf 8 of the forward: quantised matvec dispatch (impl, nt, mt)
   src/in2_tensor.c         # split leaf 5 of the forward: tensor dequantise + dq cache + embed
   src/in2_state.c          # split leaf 6 of the forward: KV/stream/state/conv helpers + their globals
   src/wubu_q8_dot.c
