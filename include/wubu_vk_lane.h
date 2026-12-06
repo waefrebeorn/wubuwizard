@@ -25,6 +25,11 @@
 
 #include <stdint.h>
 
+enum {
+    WUBU_VK_DEVNAME_MAX = 256,  /* device-name buffer, sized once here */
+    WUBU_VK_WG_X = 256,         /* workgroup size: MUST match local_size_x in shaders/act.comp */
+};
+
 /* Lazily creates the device on first use. Returns 1 when a discrete compute device is usable. */
 int wubu_vk_ready(void);
 

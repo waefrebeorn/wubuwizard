@@ -246,7 +246,7 @@ static struct {
     VkPipeline pipe_bt;    /* q8_gemm_bt: weight-stationary over an 8-token tile */
     long dispatches, hits, uploads;
     double upload_s, dispatch_s, copy_s;
-    char devname[256];
+    char devname[WUBU_VK_DEVNAME_MAX];
 } L;
 
 
@@ -784,7 +784,7 @@ static entry *cache_upload(int64_t id, const void *rows, int ty, int n_rows, int
          * K-quant dot at rel 4.0e-7 / 2.0e-6 / 1.8e-7 (IN2_KPARITY) before any of this was wired. */
         const unsigned char *base = rows;
         const int bb = gguf_block_bytes(ty);   /* Q4_K/Q5_K/Q6_K bytes belong to gguf_reader.c, not to a ladder here */
-        const long rb = (long) (n_in / 256) * bb;
+        const long rb = (long) (n_in / gguf_block_elems(ty)) * bb;
         int8_t *qrow = malloc((size_t) n_in);
         float *abrow = malloc((size_t) nblk * 4 * sizeof(float));
         if (!qrow || !abrow) { free(qrow); free(abrow); goto done; }
@@ -799,6 +799,7 @@ static entry *cache_upload(int64_t id, const void *rows, int ty, int n_rows, int
     } else {
         const unsigned char *base = rows;
         const int rb = (n_in / gguf_block_elems(GGML_TYPE_Q8_0)) * gguf_block_bytes(GGML_TYPE_Q8_0);
+        const int blk8 = gguf_block_bytes(GGML_TYPE_Q8_0);
         /* Packing is byte-identical to the engine's block layout but must not cost a byte loop: the first version
          * assembled each 4-byte word from four int8 loads and paid ~1.5 s for the 85 dense tensors (476 MB), which
          * landed inside the kv phase timer on the first token. A Q8_0 block is [f16][32 int8], i.e. exactly eight
@@ -808,7 +809,7 @@ static entry *cache_upload(int64_t id, const void *rows, int ty, int n_rows, int
             int32_t *dstw = pw + (size_t) r * wpr;
             float *dstsc = ps + (size_t) r * (size_t) nblk * 4;   /* four floats per block: [a0,b0,a1,b1] */
             for (int b = 0; b < nblk; ++b) {
-                const unsigned char *blk = row + (size_t) b * 34;
+                const unsigned char *blk = row + (size_t) b * (size_t) blk8;
                 uint16_t h; memcpy(&h, blk, 2);
                 const float dsc = vk_f16(h);
                 dstsc[b * 4 + 0] = dsc; dstsc[b * 4 + 1] = 0.0f;    /* offset is 0: a pure scale */
@@ -1392,10 +1393,11 @@ int wubu_vk_iq_group_np(int64_t id, const void *rows, int ty, int n_rows_total, 
     if ((size_t) n_pos * (size_t) (n_in / 4) > 65536u) return 0;
     const int slot = iq_slot(ty);
     if (slot < 0 || n_exps <= 0 || n_exps > VK_LANE_MAX_EXPS) return 0;
-    if (n_in <= 0 || n_in > VK_LANE_MAX_IN / 4 || (n_in % 256)) return 0;
+    const int be = gguf_block_elems(ty);   /* elements per block for this type: ask the owner */
+    if (n_in <= 0 || n_in > VK_LANE_MAX_IN / 4 || (n_in % be)) return 0;
     if (n_out <= 0 || n_rows_total <= 0 || n_rows_total > VK_LANE_MAX_ROWS) return 0;
     if (getenv("IN2_NSDBG")) fprintf(stderr, "NSDBG np n_in=%d n_out=%d n_rows=%d nblocks=%d astride=%d expo0=%u\n",
-                                     n_in, n_out, n_rows_total, n_in / 256, (n_in / 32) * 8,
+                                     n_in, n_out, n_rows_total, n_in / be, (n_in / 32) * 8,
                                      (unsigned) ((size_t) idx[0] * (size_t) n_out));
     if ((size_t) n_exps * (size_t) n_out > (size_t) VK_LANE_MAX_ROWS) return 0;
     /* The staging buffers hold VK_MULTI_MAX positions. Declining is the honest answer beyond that: a clamp would drop
@@ -1412,7 +1414,7 @@ int wubu_vk_iq_group_np(int64_t id, const void *rows, int ty, int n_rows_total, 
     else { L.hits++; if (e->ty != ty || e->n_in != n_in || e->n_rows != n_rows_total) return 0; }
     const double _t0 = vk_now();
     const int ngroups = n_in / 32;      /* 32-element groups: one activation scale each */
-    const int nblocks = n_in / 256;     /* 256-weight blocks: one f16 d each, what the kernel walks */
+    const int nblocks = n_in / be;     /* one block per be weights: one f16 d each, what the kernel walks */
     for (int p = 0; p < n_pos; ++p) quant_act_at(X + (size_t) p * (size_t) n_in, ngroups, p * ngroups * 8, p * ngroups);
     const double _t1 = vk_now();
     for (int k = 0; k < n_exps; ++k) L.expo_map[k] = (uint32_t) ((size_t) idx[k] * (size_t) n_out);
@@ -1495,17 +1497,18 @@ int wubu_vk_iq_group_ns(int64_t id, const void *rows, int ty, int n_rows_total, 
     if ((size_t) n_pos * (size_t) (n_in / 4) > 65536u) return 0;
     const int slot = iq_slot(ty);
     if (slot < 0 || n_exps <= 0 || n_exps > VK_LANE_MAX_EXPS) return 0;
-    if (n_in <= 0 || n_in > VK_LANE_MAX_IN / 4 || (n_in % 256)) return 0;
+    const int be = gguf_block_elems(ty);   /* elements per block for this type: ask the owner */
+    if (n_in <= 0 || n_in > VK_LANE_MAX_IN / 4 || (n_in % be)) return 0;
     if ((size_t) n_exps * (size_t) n_out > (size_t) VK_LANE_MAX_ROWS) return 0;
     if (getenv("IN2_NSDBG")) fprintf(stderr, "NSDBG ns n_in=%d n_out=%d n_rows=%d nblocks=%d astride=%d expo0=%u\n",
-                                     n_in, n_out, n_rows_total, n_in / 256, (n_in / 256) * 64,
+                                     n_in, n_out, n_rows_total, n_in / be, (n_in / be) * 64,
                                      (unsigned) ((size_t) idx[0] * (size_t) n_out));
     VkPipeline pipe = pipe_ns(slot);
     if (pipe == VK_NULL_HANDLE) return 0;
     entry *e = cache_get(id);
     if (!e) { e = cache_upload_iq(id, rows, ty, n_rows_total, n_in); if (!e) return 0; }
     else { L.hits++; if (e->ty != ty || e->n_in != n_in || e->n_rows != n_rows_total) return 0; }
-    const int ngroups = n_in / 32, nblocks = n_in / 256;
+    const int ngroups = n_in / 32, nblocks = n_in / be;
     for (int p = 0; p < n_pos; ++p) quant_act_at(X + (size_t) p * (size_t) n_in, ngroups, p * ngroups * 8, p * ngroups);
     for (int k = 0; k < n_exps; ++k) L.expo_map[k] = (uint32_t) ((size_t) idx[k] * (size_t) n_out);
     struct { uint32_t n_out, nblk, n_exps; } pc = { (uint32_t) n_out, (uint32_t) nblocks, (uint32_t) n_exps };
@@ -1560,7 +1563,7 @@ int wubu_vk_q20_group(int64_t id, const void *rows, int n_rows_total, int n_in,
     if (L.iq_pending) return -5;                     /* one submission in flight, as the group lane keeps it */
     if (getenv("IN2_DN_W")) { static int once; if (!once) { once = 1; fprintf(stderr, "VKQ20 fired: the down projection is on Vulkan\n"); } }
     const int nblk = n_in / 64;
-    const unsigned long long rb = (unsigned long long) nblk * 18ull;
+    const unsigned long long rb = (unsigned long long) nblk * (unsigned long long) gguf_block_bytes(GGML_TYPE_Q2_0);
     if (!rows || (unsigned long long) n_rows_total * rb > (unsigned long long) VK_LANE_MAX_ROWS * rb) return -6;
     const double t0 = vk_now();
     for (int i = 0; i < n_exps; ++i) {
@@ -2075,7 +2078,7 @@ int wubu_vk_act(const float *gu, const float *sc, int n, int n_exps, int stride,
     vkCmdBindDescriptorSets(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, A.pl, 0, 1, &A.ds, 0, NULL);
     vkCmdPushConstants(A.cb, A.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc);
     const uint32_t tot = (uint32_t) n * (uint32_t) n_exps;
-    vkCmdDispatch(A.cb, (tot + 255u) / 256u, 1u, 1u);
+    vkCmdDispatch(A.cb, (tot + WUBU_VK_WG_X - 1u) / WUBU_VK_WG_X, 1u, 1u);
     vkEndCommandBuffer(A.cb);
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &A.cb;
@@ -2167,7 +2170,7 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
         vkCmdBindPipeline(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, A.pipe);
         vkCmdBindDescriptorSets(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, A.pl, 0, 1, &A.ds, 0, NULL);
         vkCmdPushConstants(A.cb, A.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc);
-        vkCmdDispatch(A.cb, (tot + 255u) / 256u, 1u, 1u);
+        vkCmdDispatch(A.cb, (tot + WUBU_VK_WG_X - 1u) / WUBU_VK_WG_X, 1u, 1u);
         /* The act just WROTE A.ac and the next commands READ it (two copies). Without this the copies race the
          * dispatch: the first visit of a layer survives (a fresh upload drained the queue) and every later visit reads a
          * partially written activation, which is exactly the shape of the failure -- layer 0 exact, layer 2+ NaN. */

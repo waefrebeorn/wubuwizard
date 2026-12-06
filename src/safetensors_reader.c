@@ -402,7 +402,7 @@ int st_read_tensor_f32(const st_ctx *ctx, const st_tensor_info *info,
             {
                 const uint8_t *src = ctx->raw + info->data_begin;
                 float scale = 1.0f;
-                char scale_name[256];
+                char scale_name[WUBU_ST_NAME_MAX];
                 snprintf(scale_name, sizeof(scale_name), "%s.scaling_factor", info->name);
                 const st_tensor_info *st = st_find_tensor(ctx, scale_name);
                 if (st && st->dtype == ST_DTYPE_F32 && st->n_elems >= 1) {

@@ -6,6 +6,8 @@
 #include <stddef.h>
 #include <stdio.h>
 
+enum { WUBU_ST_NAME_MAX = 256 };   /* companion-tensor name buffer ("<name>.scaling_factor") */
+
 #ifdef __cplusplus
 extern "C" {
 #endif
