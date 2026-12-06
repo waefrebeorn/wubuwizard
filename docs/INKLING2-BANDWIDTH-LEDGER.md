@@ -21502,3 +21502,49 @@ That reopens the speed plan on the honest footing. The gate for it is not `memcm
 and a measured speedup on steady state. `greedy` (top_k=1) is the sharpest test available here -- under greedy the plain
 path is deterministic, so the only question is how often a verify accepts, and a token mismatch there is a real signal
 rather than sampling noise.
+### The speculative loop was already wired (IN2_LOOKUP) -- it is correct, it is not bit-identical, and on
+### open-ended text it loses 1.24x
+
+Before writing a drafter I grepped instead, and found one: `IN2_LOOKUP` at `tools/inkling_gen.c:649` already implements the
+whole thing -- 8-to-1-token suffix match over the history, a `draft[64]`, a `feed[65]` of `[last_emitted, drafts...]`, a
+verify batch through `in2_set_logits_all` where **row q predicts draft q**, greedy accept, `in2_state_restore()` +
+`in2_state_rewind(n)` on partial accept, and then a **replay** of the accepted drafts so both conv histories sit at the true
+prefix. `IN2_LOOKUP_K` and `IN2_LOOKUP_RAMP` tune K (ramp starts at 2, +2 per fully-accepted draft, back to 2 on a miss).
+A fifth module that was built and wired after all -- the search cost nothing and a hand-written second drafter would have
+been duplication.
+
+Two defects fixed on the way in:
+
+- The mode printed its banner claiming *"batched n_tok>1 verify verified bit-identical to sequential at warm=13"*. The probe
+  disproved that (max|d| = 0.757 logits, 679,765/804,096 beyond 1 ULP). The banner now states the measurement and its
+  consequence: the accept rule compares greedy argmax against the **batched** rows, so under greedy a draft the sequential
+  path would have taken can still be rejected.
+- The mode printed **no tokens at all**, only LOOKUP/RACE summaries, so its output could not be compared with the plain path.
+  It now emits one `LOOKUPTOKS:` line.
+
+Realistic 29-token prompt, 48 generated tokens, greedy:
+
+    IN2_LOOKUP_K=4              40 fwd / 48 tok (0.83 fwd/token)  drafted 36 accepted 10 = 27.8%   4.34 tok/s
+    IN2_LOOKUP_K=8              38 fwd / 48 tok (0.79 fwd/token)  drafted 56 accepted 12 = 21.4%   3.89 tok/s
+    IN2_LOOKUP_K=16             36 fwd / 48 tok (0.75 fwd/token)  drafted 79 accepted 14 = 17.7%   3.21 tok/s
+    K=16 + RAMP                 40 fwd / 48 tok (0.83 fwd/token)  drafted 26 accepted 10 = 38.5%   4.70 tok/s
+    K=32 + RAMP                 same forwards, same accepts                                4.33 tok/s
+
+and the plain path on the same prompt: **9.93 s wall**, lookup best case **11.13 s** -- 1.12x slower end to end, 1.24x slower
+on the generation portion alone (both include ~5 s of model load, which the in-process RACE number also includes; reading
+RACE as pure generation is what made my first pass look like a 2.5x loss, and that was my error, not the engine's).
+
+**Why it loses, in one line:** a 5-position verify costs ~3x a single 93 ms step, i.e. ~55-60 ms per position, so batching is
+worth only ~1.6x here; the accept rule then needs better than ~1.7 tokens per verify to come out ahead, and the drafter
+delivers **0.83 fwd/token = 1.2 tokens per verify**. Prompt-lookup is a win on input-grounded work (quoting, summarising,
+editing: the draft is nearly always right) and a loss on open-ended prose, which is exactly what a 29-token prompt followed
+by 48 generated tokens is.
+
+**Correctness, measured:** 47 of 48 greedy tokens identical to the plain path; one token differs at position 43 (plain 21,
+lookup 20). That is the batched-vs-sequential divergence surfacing as an accept decision, exactly as predicted, and it means
+the mode is *distribution*-lossless at best, never byte-identical.
+
+**So the lever is not the drafter, it is the verify batch.** At 55 ms/position the batch is barely better than 93 ms/token;
+the expert gather and the serial conv dominate and neither gets cheaper by adding positions. Two ways forward, both
+measurable: make the batched step cheaper (the real prize -- it helps prefill too), or make the drafter right often enough
+that ~1 verify yields 2+ tokens, which needs input-grounded prompts rather than a suffix match on a 76-token history.

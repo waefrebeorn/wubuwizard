@@ -658,7 +658,7 @@ int main(int argc, char **argv)
         int K = ramp ? 2 : Kcap;
         if (K > 64) K = 64;                       /* draft[64] / feed[65] bound the gear */
         if (Kcap > 64) fprintf(stderr, "LOOKUP: K capped at 64 (draft array bound)\n");
-        if (K > 0) fprintf(stderr, "LOOKUP: spec loop enabled; batched n_tok>1 verify verified bit-identical to sequential at warm=13 (see IN2_BATCH_PROBE). Accept stats below.\n");
+        if (K > 0) fprintf(stderr, "LOOKUP: spec loop enabled. NOTE: a batched n_tok>1 verify is NOT bit-identical to sequential -- measured max|d|=0.757 logits over the real vocab, 679765/804096 elements beyond 1 ULP, whose source is a 1.2e-06 K-row reassociation amplified across 24 layers (IN2_VERIFY_BITS / KVROWS). The accept rule below compares greedy argmax against the BATCHED rows, so under greedy a draft the sequential path would have taken can still be rejected, and vice versa. Accept stats below.\n");
         /* Sized to the CAP, not to the current gear: with the ramp the gear grows after this point, and a buffer sized for
          * the first gear lets a later verification write (K+1) rows into 3 -- silent corruption, and the first ramp run did
          * exactly that: exit 0, no generation, no error. */
@@ -759,6 +759,11 @@ int main(int argc, char **argv)
                 n_drafted, n_accepted, n_drafted ? 100.0 * (double)n_accepted / (double)n_drafted : 0.0, n_replay);
         fprintf(stderr, "RACE: %d tokens in %.2f s = %.2f tok/s, context depth %d\n",
                 produced, wall_now() - t_start_lookup, produced / (wall_now() - t_start_lookup), n);
+        /* The lookup path never printed its tokens, so its output could not be compared with the plain path at all --
+         * a spec mode whose text is uninspectable is a spec mode nobody can trust. One machine-readable line. */
+        printf("LOOKUPTOKS:");
+        for (int _i = n_prompt; _i < n; ++_i) printf(" %d", toks[_i]);
+        printf("\n");
         t_total = wall_now() - t_start_lookup;
     } else {
     /* Both sides of the FWDMEAS reconciliation must start at the same instant. g_fwd_meas lives here and starts
