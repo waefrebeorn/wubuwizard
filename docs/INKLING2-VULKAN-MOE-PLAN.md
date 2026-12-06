@@ -92,6 +92,50 @@ which produced a 3,888-byte SPIR-V module with no diagnostics. The remaining wor
 of `grp()`'s packed version from `tools/gen_iq2_shader.py`, and add a lane entry that uploads the gathered slab with no
 transform.
 
+## The pivot: per-expert residency, not a raw kernel
+
+Research, before more code (the numbers below are arithmetic on measured slab sizes, the hit rates are cited):
+
+- **MoE-CORE** (arXiv 2610.01950) -- the standard architecture is a decode cache "organizing its capacity into
+  **per-layer caches with K_l resident expert slots**", and its measured mean exact hit rate rises 89.05% -> 92.43% ->
+  93.81% -> 94.05% with prefetch depth 1/2/3.
+- **CECAR** (arXiv 2611.20119) -- 86.87% hit rate on one model and **96.6% with 12.5 tok/s on Qwen3-30B-A3B**, the same
+  family as the Qwen4-35B-A3B we already initialise.
+- **FlashMoE** (arXiv 2601.17063) -- expert loading is **>70% of decode time**, LRU reaches 73% against Belady's 86%,
+  and evicted experts were reused 34.2% of the time within 5 steps (so plain LRU leaves real hits on the floor).
+- **"Not All Models Suit Expert Offloading"** (arXiv 2505.16056) -- local routing consistency across consecutive tokens is
+  the property that decides whether offloading pays, and it varies by model: measurable, not assumed.
+- **ReMoE** (arXiv 2605.27081) -- "within a decode step, an expert weight tensor (if missing) needs to be loaded at most
+  once even if selected multiple times across batch items" -- exactly the batch case, where one fetch serves B tokens.
+
+### Why this reframes our problem
+
+The chain already visits per expert: we measured **24 distinct `(gu_off, dn_off)` pairs**, one per layer. But it calls
+`stage_pack` with `n_rows = 294912` -- all 128 experts of the tensor -- so every visit repacks the whole tensor and the
+routed 8 are a rounding error inside it.
+
+Slab sizes are measured, from `stage_pack`'s own counters: gate_up **995,328 B/expert**, down **663,552 B/expert** =
+**1.66 MB per expert** per layer, and the packed kernel already accepts any row range. Therefore:
+
+| design | bytes/token | at 2.8 GB/s repack | at 5.5 GB budget |
+|---|---|---|---|
+| whole tensor, today | 9.68 GB | ~3.5 s | 7.3 GB needed -- does not fit |
+| per-expert, no cache | 318 MB | ~116 ms | fits |
+| per-expert, 32 slots/layer resident | ~32 MB of misses at 90% hit | ~13 ms | **1.27 GB resident** |
+| CPU path (for comparison) | 319 MB gathered | -- | 93 ms/token |
+
+24 layers x 32 slots x 1.66 MB = **1.27 GB**, which fits the 5.5 GB budget with room for the dense weights. That is the
+configuration the cited systems run at 90-96% hit rate, and it needs **no new shader**: the raw kernel was solving the
+repack cost, but per-expert staging removes the repack volume first, and a resident expert is never repacked at all.
+
+### The order of work this implies
+
+1. **Per-expert cache entries** in the chain: id encodes `(tensor, expert)`, rows = `n_in`, pointer = expert slab. 318 MB
+   per token, and a whole routed set fits the cache array.
+2. **Measure the hit rate on our model**, not on the cited ones -- our Inkling 24-layer 8-of-128 routing may be more or
+   less consistent than Qwen3-30B-A3B.
+3. **Only then** the raw kernel, which by then is an optimisation of the residual 10% of traffic, not the main event.
+
 ## What is explicitly NOT the plan
 
 - Raising the lane budget (measured: 7000 MB staged *more*, 19.08 GB, and never finished).
