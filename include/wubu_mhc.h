@@ -1,6 +1,8 @@
 #ifndef WUBU_MHC_H
 #define WUBU_MHC_H
 
+#define WUBU_MHC_CLAMP_BOUND 50.0f   /* hyper-connection logit clamp (tuning bound, was a bare 50.0f x8) */
+
 #include <stdint.h>
 
 #ifdef __cplusplus

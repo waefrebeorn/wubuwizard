@@ -88,8 +88,8 @@ void wubu_mhc_forward(const wubu_mhc_t *m, const float *x, float *r_out, float *
         float acc = 0;
         for (int j = 0; j < dim; j++) {
             float a = m->pre[i*dim + j];
-            if (a >  50.0f) a =  50.0f;
-            if (a < -50.0f) a = -50.0f;
+            if (a >  WUBU_MHC_CLAMP_BOUND) a =  WUBU_MHC_CLAMP_BOUND;
+            if (a < -WUBU_MHC_CLAMP_BOUND) a = -WUBU_MHC_CLAMP_BOUND;
             acc += (1.0f / (1.0f + expf(-a))) * x[j];
         }
         r[i] = acc;
@@ -101,8 +101,8 @@ void wubu_mhc_forward(const wubu_mhc_t *m, const float *x, float *r_out, float *
         float acc = 0;
         for (int j = 0; j < w; j++) {
             float a = m->post[i*w + j];
-            if (a >  50.0f) a =  50.0f;
-            if (a < -50.0f) a = -50.0f;
+            if (a >  WUBU_MHC_CLAMP_BOUND) a =  WUBU_MHC_CLAMP_BOUND;
+            if (a < -WUBU_MHC_CLAMP_BOUND) a = -WUBU_MHC_CLAMP_BOUND;
             acc += (1.0f / (1.0f + expf(-a))) * r2[j];
         }
         y_out[i] = acc;

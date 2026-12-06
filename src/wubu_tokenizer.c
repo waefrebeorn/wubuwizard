@@ -11,7 +11,7 @@
 // ========== Byte-level encoding helpers ==========
 
 // Qwen3.6 exact byte-to-token mapping from original tokenizer.json
-static const int byte_encoder_qwen36[256] = {
+static const int byte_encoder_qwen36[WUBU_BYTE_COUNT] = {
      -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,
      -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,   -1,
      -1,    0,    1,    2,    3,    4,    5,    6,    7,    8,    9,   10,   11,   12,   13,   14,
@@ -30,13 +30,13 @@ static const int byte_encoder_qwen36[256] = {
     172,  173,  174,  175,  176,  177,  178,  179,  180,  181,  182,  183,  184,  185,  186,  187
 };
 
-static int gpt2_byte_encoder[256] = {0};
+static int gpt2_byte_encoder[WUBU_BYTE_COUNT] = {0};
 
 static void init_byte_encoder(void) {
     static int initialized = 0;
     if (initialized) return;
     initialized = 1;
-    for (int i = 0; i < 256; i++)
+    for (int i = 0; i < WUBU_BYTE_COUNT; i++)
         gpt2_byte_encoder[i] = byte_encoder_qwen36[i];
     int highest = 187;
     int remap_idxs[] = {
@@ -401,7 +401,7 @@ static void build_byte_token_ids(wubu_tokenizer_t *tok) {
     int gemma = find_token_by_string(tok, (const uint8_t *)gemma_space, 3) >= 0 &&
                 find_token_by_string(tok, (const uint8_t *)"<0x00>", 6) >= 0;
     if (gemma) {
-        for (int i = 0; i < 256; i++) {
+        for (int i = 0; i < WUBU_BYTE_COUNT; i++) {
             int tid = -1;
             if (i == 0x20) {
                 tid = find_token_by_string(tok, (const uint8_t *)gemma_space, 3);
@@ -416,7 +416,7 @@ static void build_byte_token_ids(wubu_tokenizer_t *tok) {
             tok->byte_token_ids[i] = tid;
         }
         tok->is_byte_token = (bool *)calloc((size_t)tok->vocab_size, sizeof(bool));
-        for (int i = 0; i < 256; i++) {
+        for (int i = 0; i < WUBU_BYTE_COUNT; i++) {
             int tid = tok->byte_token_ids[i];
             if (tid >= 0 && tid < tok->vocab_size) {
                 tok->is_byte_token[tid] = true;
@@ -437,7 +437,7 @@ static void build_byte_token_ids(wubu_tokenizer_t *tok) {
     //   tokens are the U+0100-U+01FF chars (LFM2.5, etc.).
     // Fallback: the Qwen3.6 byte-token ids for tokenizers with no byte tokens
     //   in the vocab at all.
-    for (int i = 0; i < 256; i++) {
+    for (int i = 0; i < WUBU_BYTE_COUNT; i++) {
         uint8_t utf8[4];
         int ulen;
         int tid = -1;
@@ -476,7 +476,7 @@ static void build_byte_token_ids(wubu_tokenizer_t *tok) {
     }
     // Build decode lookup table and is_byte_token
     tok->is_byte_token = (bool *)calloc((size_t)tok->vocab_size, sizeof(bool));
-    for (int i = 0; i < 256; i++) {
+    for (int i = 0; i < WUBU_BYTE_COUNT; i++) {
         int tid = tok->byte_token_ids[i];
         if (tid >= 0 && tid < tok->vocab_size) {
             tok->is_byte_token[tid] = true;
@@ -771,7 +771,7 @@ int wubu_tokenizer_decode(wubu_tokenizer_t *tok,
             if (tok->is_byte_token && tok->is_byte_token[id]) {
                 int byte_val = -1;
                 int blen = tok->vocab[id].byte_len;
-                for (int b = 0; b < 256; b++) {
+                for (int b = 0; b < WUBU_BYTE_COUNT; b++) {
                     if (tok->byte_token_ids[b] == id &&
                         tok->byte_text_len[b] == blen &&
                         memcmp(tok->byte_text_bytes[b], tok->vocab[id].bytes, blen) == 0) {
@@ -791,7 +791,7 @@ int wubu_tokenizer_decode(wubu_tokenizer_t *tok,
             for (int j = 0; j < blen && total < max_output_chars - 1; ) {
                 // Find the LONGEST matching byte-level token text at this position
                 int best_bv = -1, best_len = 0;
-                for (int bv = 0; bv < 256; bv++) {
+                for (int bv = 0; bv < WUBU_BYTE_COUNT; bv++) {
                     int tlen = tok->byte_text_len[bv];
                     if (tlen > best_len && j + tlen <= blen) {
                         if (memcmp(&bytes[j], tok->byte_text_bytes[bv], tlen) == 0) {

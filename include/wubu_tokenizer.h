@@ -14,6 +14,7 @@ extern "C" {
 #define WUBU_TOKENIZER_MAX_MERGES 248320
 #define WUBU_TOKENIZER_MAX_SPECIAL 32
 #define WUBU_TOKENIZER_MAX_TOKEN_BYTES 256
+#define WUBU_BYTE_COUNT 256   /* the byte alphabet: GPT-2-style byte<->unicode maps are indexed by byte value */
 #define WUBU_TOKENIZER_MAX_INPUT_CHARS 65536
 #define WUBU_TOKENIZER_MAX_PIECES 65536
 

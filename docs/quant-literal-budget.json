@@ -200,7 +200,7 @@
     "src/wubu_gdn_prep.c": 0,
     "src/wubu_gemm.c": 2,
     "src/wubu_gemm_tandem.c": 0,
-    "src/wubu_gemma4_model.c": 12,
+    "src/wubu_gemma4_model.c": 0,
     "src/wubu_gemv_dispatch.c": 0,
     "src/wubu_gemv_tune.c": 1,
     "src/wubu_generate.c": 1,
@@ -229,7 +229,7 @@
     "src/wubu_hicache.c": 1,
     "src/wubu_hive.c": 0,
     "src/wubu_hive_merge.c": 0,
-    "src/wubu_hopfield.c": 11,
+    "src/wubu_hopfield.c": 0,
     "src/wubu_hopfield2.c": 3,
     "src/wubu_hopfield3.c": 2,
     "src/wubu_hopfield4.c": 0,
@@ -334,7 +334,7 @@
     "src/wubu_metadiag.c": 0,
     "src/wubu_metagame.c": 0,
     "src/wubu_metagame2.c": 0,
-    "src/wubu_mhc.c": 8,
+    "src/wubu_mhc.c": 0,
     "src/wubu_mhc_mh.c": 0,
     "src/wubu_misc_gaps.c": 0,
     "src/wubu_mix.c": 0,
@@ -412,7 +412,7 @@
     "src/wubu_png.c": 0,
     "src/wubu_pod_plan.c": 0,
     "src/wubu_poincare_gqa.c": 0,
-    "src/wubu_poincare_gqa_backward.c": 10,
+    "src/wubu_poincare_gqa_backward.c": 0,
     "src/wubu_poincare_kv.c": 0,
     "src/wubu_poincare_ssm_backward.c": 0,
     "src/wubu_polar_pso.c": 0,
@@ -548,8 +548,8 @@
     "src/wubu_token.c": 0,
     "src/wubu_token2.c": 0,
     "src/wubu_token_recycle.c": 0,
-    "src/wubu_tokenizer.c": 9,
-    "src/wubu_tokenizer_hf.c": 12,
+    "src/wubu_tokenizer.c": 0,
+    "src/wubu_tokenizer_hf.c": 0,
     "src/wubu_toolreg.c": 0,
     "src/wubu_tooluse.c": 0,
     "src/wubu_topk.c": 0,
@@ -605,5 +605,5 @@
     "src/wubu_zero_logits.c": 0,
     "src/wubu_zip.c": 0
   },
-  "total": 218
+  "total": 156
 }

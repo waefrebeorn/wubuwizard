@@ -11,8 +11,8 @@ int wubu_hopfield_retrieve(const float *X, int n_pat, int dim,
 {
     if (!X || !xi || !out || n_pat <= 0 || dim <= 0) return -1;
     /* softmax scores over the patterns: s_i = softmax(beta * X_i . xi) */
-    float s[256];
-    if (n_pat > 256) n_pat = 256;
+    float s[WUBU_HOPFIELD_MAX_PATTERNS];
+    if (n_pat > WUBU_HOPFIELD_MAX_PATTERNS) n_pat = WUBU_HOPFIELD_MAX_PATTERNS;
     float m = -1e30f;
     for (int i = 0; i < n_pat; i++) {
         float dot = 0;
@@ -54,12 +54,12 @@ int wubu_hopfield_denoise(const float *X, int n_pat, int dim,
     if (!X || !xi || !out || n_pat <= 0 || dim <= 0) return -1;
     if (tol <= 0) tol = 1e-6f;
     if (max_iter <= 0) max_iter = 32;
-    float cur[256];
-    if (dim > 256) dim = 256;
+    float cur[WUBU_HOPFIELD_MAX_DIM];
+    if (dim > WUBU_HOPFIELD_MAX_DIM) dim = WUBU_HOPFIELD_MAX_DIM;
     memcpy(cur, xi, (size_t)dim * sizeof(float));
     int it = 0;
     for (; it < max_iter; it++) {
-        float next[256];
+        float next[WUBU_HOPFIELD_MAX_DIM];
         if (wubu_hopfield_retrieve(X, n_pat, dim, cur, beta, next) != 0)
             return -1;
         float delta = 0;
@@ -90,9 +90,9 @@ int wubu_hopfield_topk(const float *X, int n_pat, int dim,
 {
     if (!X || !xi || !out_idx || n_pat <= 0 || k <= 0) return -1;
     if (k > n_pat) k = n_pat;
-    float scores[256];
-    int idx[256];
-    if (n_pat > 256) n_pat = 256;
+    float scores[WUBU_HOPFIELD_MAX_PATTERNS];
+    int idx[WUBU_HOPFIELD_MAX_PATTERNS];
+    if (n_pat > WUBU_HOPFIELD_MAX_PATTERNS) n_pat = WUBU_HOPFIELD_MAX_PATTERNS;
     for (int i = 0; i < n_pat; i++) {
         float dot = 0;
         for (int d = 0; d < dim; d++) dot += X[i * dim + d] * xi[d];

@@ -1,6 +1,8 @@
 #ifndef WUBU_POINCARE_GQA_H
 #define WUBU_POINCARE_GQA_H
 
+#define WUBU_POINCARE_MAX_DIM 256   /* backward-pass stack scratch bound (head dim) */
+
 /**
  * Poincaré GQA (hyperbolic distance attention) forward + backward.
  *

@@ -727,7 +727,7 @@ void g4_batched_qmatmul(const float *x, const g4_qweight_t *w,
     if (M == 1 && w->ggml_type >= 0 && w->ggml_type < 64) ++G4_DEC_TYPE_CALLS[w->ggml_type];
     const double t_cpu0 = g4_now_ms();
     /* Device-resident weights: decode (M == 1) runs entirely on the GPU. */
-    if (w->dev && M == 1 && (K % 256) == 0 &&
+    if (w->dev && M == 1 && (K % WUBU_QK_K) == 0 &&
         (w->ggml_type == GGML_TYPE_IQ2_S || w->ggml_type == GGML_TYPE_IQ3_S ||
          w->ggml_type == GGML_TYPE_Q3_K || w->ggml_type == GGML_TYPE_Q4_0 ||
          w->ggml_type == GGML_TYPE_IQ3_XXS ||     /* 282 MB of the 12B file */
@@ -748,7 +748,7 @@ void g4_batched_qmatmul(const float *x, const g4_qweight_t *w,
         fprintf(stderr, "[MM] dev=%d M=%d N=%d K=%d type=%d\n", w->dev ? 1 : 0, M, N, K, w->ggml_type);
     if (w->dev && M > 1 && !getenv("G4_PREFILL_CPU") &&
         (w->ggml_type == GGML_TYPE_IQ2_S || w->ggml_type == GGML_TYPE_IQ3_S) &&
-        (K % 256) == 0) {
+        (K % WUBU_QK_K) == 0) {
         extern int wubu_gpu_matvec_iq2s_mrow(const void *d_w, const float *x, int K,
                                              int n_cols, long long col_stride, int M,
                                              float *y);
@@ -804,13 +804,13 @@ void g4_batched_qmatmul(const float *x, const g4_qweight_t *w,
         memset(c, 0, (size_t)M * N * sizeof(float));
         return;
     }
-    if (w->ggml_type == GGML_TYPE_Q4_0 && (K % 256) != 0) {
+    if (w->ggml_type == GGML_TYPE_Q4_0 && (K % WUBU_QK_K) != 0) {
         /* Q4_0 with a K that is not a Q8_K multiple: scalar per-column fallback.
          * The normal path (K % 256 == 0) uses the fused AVX2 Q4_0 x Q8_K dot in
          * quantized_matmul_batched — that is the LM head, 262144 columns.
          * Here: 18 bytes/32 elems per column, dequant to register, dot with x. */
         int row_bytes = (int)(w->raw_bytes / N);
-        #pragma omp parallel for if(N > 256)
+        #pragma omp parallel for if(N > G4_OMP_MIN_ROWS)
         for (int n = 0; n < N; n++) {
             for (int m = 0; m < M; m++) {
                 const uint8_t *col_data = w->data + (size_t)n * row_bytes;
@@ -818,8 +818,8 @@ void g4_batched_qmatmul(const float *x, const g4_qweight_t *w,
                 float sum = 0.0f;
                 for (int64_t b = 0; b < n_blocks; b++) {
                     /* One owner: include/wubu_f16_bits.h -- this was the same conversion written out again, correctly. */
-                    const float d = wubu_f16_to_f32(wubu_f16_from_bytes(col_data + b * 18, 0));
-                    const uint8_t *qs = col_data + b * 18 + 2;
+                    const float d = wubu_f16_to_f32(wubu_f16_from_bytes(col_data + b * Q4_0_BLOCK_SIZE, 0));
+                    const uint8_t *qs = col_data + b * Q4_0_BLOCK_SIZE + 2;
                     int64_t base = b * 32;
                     for (int j = 0; j < 32 && base + j < K; j++) {
                         /* ggml Q4_0 layout: elems 0-15 = LOW nibbles of
@@ -1675,7 +1675,7 @@ void g4_layer_forward_cpu(g4_model_t *model, int il, float *x,
     const int qkv_all_dev = layer->attn_q.dev && layer->attn_k.dev &&
                             !layer->share_kv && !layer->kv_eq && layer->attn_v.dev;
     const int qkv_kv_eq = layer->attn_q.dev && layer->attn_k.dev && layer->kv_eq;
-    if (N == 1 && (G4_HIDDEN % 256) == 0 && (qkv_all_dev || qkv_kv_eq) && !layer->share_kv) {
+    if (N == 1 && (G4_HIDDEN % WUBU_QK_K) == 0 && (qkv_all_dev || qkv_kv_eq) && !layer->share_kv) {
         const int tq = layer->attn_q.ggml_type;
         const int tk = layer->attn_k.ggml_type;
         const int tv = layer->attn_v.ggml_type;
@@ -1945,12 +1945,12 @@ void g4_layer_forward_cpu(g4_model_t *model, int il, float *x,
      * on everything else, both runs compute upstream layers identically, so a dump of the first XXS
      * layer is a valid comparison - unlike the earlier cross-run dumps, whose inputs had diverged. */
     const int fuse_only_xxs = getenv("G4_FUSE_ONLY_XXS") != NULL;
-    const int is_xxs_layer = (layer->ffn_gate.ggml_type == 18 || layer->ffn_gate.ggml_type == 23);
+    const int is_xxs_layer = (layer->ffn_gate.ggml_type == GGML_TYPE_IQ3_XXS || layer->ffn_gate.ggml_type == GGML_TYPE_IQ4_XS);
     const char *fuse_one = getenv("G4_FUSE_LAYER");
     const int fuse_this_one = fuse_one && atoi(fuse_one) == il;
     if (N > 1 && (!getenv("G4_FFN_NO_FUSE") || (fuse_only_xxs && is_xxs_layer) || fuse_this_one) &&
         layer->ffn_gate.dev && layer->ffn_up.dev && layer->ffn_down.dev &&
-        (G4_HIDDEN % 256) == 0 && (G4_FFN % 256) == 0) {
+        (G4_HIDDEN % WUBU_QK_K) == 0 && (G4_FFN % WUBU_QK_K) == 0) {
         extern int wubu_gpu_ffn_mrow(const float *, const void *, int, const void *, int,
                                      const void *, int, int, int, int,
                                      long long, long long, long long, float *);
@@ -1964,7 +1964,7 @@ void g4_layer_forward_cpu(g4_model_t *model, int il, float *x,
     }
     if (N == 1 && !getenv("G4_FFN_CPU") &&
         layer->ffn_gate.dev && layer->ffn_up.dev && layer->ffn_down.dev &&
-        (G4_HIDDEN % 256) == 0 && (G4_FFN % 256) == 0) {
+        (G4_HIDDEN % WUBU_QK_K) == 0 && (G4_FFN % WUBU_QK_K) == 0) {
         const long long sg = (long long)(layer->ffn_gate.raw_bytes / G4_FFN);
         const long long su = (long long)(layer->ffn_up.raw_bytes / G4_FFN);
         const long long sd = (long long)(layer->ffn_down.raw_bytes / G4_HIDDEN);

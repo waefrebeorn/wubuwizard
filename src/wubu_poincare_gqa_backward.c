@@ -231,7 +231,7 @@ static void wubu_poincare_gqa_backward_attention(
 
                 // Stack arrays for attention weights and distances
                 float dists[4096], scores[4096];
-                float neg_q[256], z_vec[256];
+                float neg_q[WUBU_POINCARE_MAX_DIM], z_vec[WUBU_POINCARE_MAX_DIM];
 
                 // Step a: compute distances
                 for (int t_k = 0; t_k < max_t; t_k++) {
@@ -272,17 +272,17 @@ static void wubu_poincare_gqa_backward_attention(
                 //          out_vec = log_map(out_ball)
                 // Backward: d_tangent_sum = exp_map_backward(tangent_sum,
                 //                                 log_map_backward(out_ball, d_out))
-                float d_tangent_sum[256];
+                float d_tangent_sum[WUBU_POINCARE_MAX_DIM];
                 {
-                    float tangent_sum[256] = {0};
+                    float tangent_sum[WUBU_POINCARE_MAX_DIM] = {0};
                     for (int t_k = 0; t_k < max_t; t_k++) {
                         const float *lv = logV + ((b*T + t_k) * n_kv + h_kv) * hd;
                         for (int i = 0; i < hd; i++)
                             tangent_sum[i] += attn_w[t_k] * lv[i];
                     }
-                    float out_ball[256];
+                    float out_ball[WUBU_POINCARE_MAX_DIM];
                     wubu_exp_map(tangent_sum, hd, R, out_ball);
-                    float d_out_ball[256];
+                    float d_out_ball[WUBU_POINCARE_MAX_DIM];
                     log_map_backward(out_ball, hd, R, d_out, d_out_ball);
                     exp_map_backward(tangent_sum, hd, R, d_out_ball, d_tangent_sum);
                 }
@@ -300,7 +300,7 @@ static void wubu_poincare_gqa_backward_attention(
 
                     // Also backprop to V_ball: d_V_ball from log_map backward
                     float *dv = d_V_ball + ((b*T + t_k) * n_kv + h_kv) * hd;
-                    float d_log_v[256];
+                    float d_log_v[WUBU_POINCARE_MAX_DIM];
                     for (int i = 0; i < hd; i++)
                         d_log_v[i] = attn_w[t_k] * d_tangent_sum[i];
 
@@ -335,15 +335,15 @@ static void wubu_poincare_gqa_backward_attention(
                     float R2 = R * R;
                     float denom = nz * (R2 - nz * nz);
                     if (denom < 1e-15f) denom = 1e-15f;
-                    float d_z[256];
+                    float d_z[WUBU_POINCARE_MAX_DIM];
                     for (int i = 0; i < hd; i++)
                         d_z[i] = d_dist * R2 * z_vec[i] / denom;
 
                     // Backprop through mobius_add(x=neg_q, y=k)
                     // x = -q, y = k
                     // d_q = -d_x (since x = -q), d_k = d_y
-                    float d_neg_q[256] = {0};
-                    float d_k_temp[256] = {0};
+                    float d_neg_q[WUBU_POINCARE_MAX_DIM] = {0};
+                    float d_k_temp[WUBU_POINCARE_MAX_DIM] = {0};
                     mobius_add_gradient(neg_q, k_vec, hd, R, z_vec, d_z,
                                         d_neg_q, d_k_temp);
 

@@ -10,6 +10,7 @@
  *   _free(t) / _bos_id / _eos_id / _vocab_size / _id_to_str
  */
 #include "wubu_tokenizer_hf.h"
+#include "wubu_tokenizer.h"   /* WUBU_BYTE_COUNT owner */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -212,34 +213,34 @@ static int pair_lookup(const wubu_tok_hf_t *t, const char *a, const char *b)
 }
 
 /* byte-level BPE helpers (HuggingFace ByteLevel, exact bytes_to_unicode) */
-static char *BYTE_TO_BL[256];    /* byte -> UTF-8 string (owned) */
+static char *BYTE_TO_BL[WUBU_BYTE_COUNT];    /* byte -> UTF-8 string (owned) */
 static int   BL_TO_BYTE[258];    /* byte-level codepoint (0..257) -> original byte */
 static int bl_ready = 0;
 
 /* codepoint (>=256, the remapped control/space bytes) -> original byte */
 static int bl_cp_to_byte(int cp) {
-    if (cp >= 256 && cp < 256 + 256) return BL_TO_BYTE[cp - 256];
+    if (cp >= WUBU_BYTE_COUNT && cp < WUBU_BYTE_COUNT + WUBU_BYTE_COUNT) return BL_TO_BYTE[cp - WUBU_BYTE_COUNT];
     return -1;
 }
 
 static void ensure_bl(void) {
     if (bl_ready) return;
     /* Step 1: build bytes_to_unicode exactly like HF tokenizers. */
-    int bs[256]; int nbs = 0;
+    int bs[WUBU_BYTE_COUNT]; int nbs = 0;
     for (int c = '!'; c <= '~'; c++) bs[nbs++] = c;
     for (int c = 0xA1; c <= 0xAC; c++) bs[nbs++] = c;
     for (int c = 0xAE; c <= 0xFF; c++) bs[nbs++] = c;
-    int in_bs[256]; for (int i = 0; i < 256; i++) in_bs[i] = 0;
+    int in_bs[WUBU_BYTE_COUNT]; for (int i = 0; i < WUBU_BYTE_COUNT; i++) in_bs[i] = 0;
     for (int i = 0; i < nbs; i++) in_bs[bs[i]] = 1;
     /* cs[i] = unicode codepoint for byte i */
-    int cs[256];
+    int cs[WUBU_BYTE_COUNT];
     for (int i = 0; i < nbs; i++) cs[bs[i]] = bs[i];   /* identity for printable */
     int n = 0;
-    for (int b = 0; b < 256; b++) {
-        if (!in_bs[b]) { cs[b] = 256 + n; BL_TO_BYTE[n] = b; n++; }
+    for (int b = 0; b < WUBU_BYTE_COUNT; b++) {
+        if (!in_bs[b]) { cs[b] = WUBU_BYTE_COUNT + n; BL_TO_BYTE[n] = b; n++; }
     }
     /* Step 2: build BYTE_TO_BL[i] = UTF-8 encoding of cs[i] */
-    for (int i = 0; i < 256; i++) {
+    for (int i = 0; i < WUBU_BYTE_COUNT; i++) {
         int cp = cs[i];
         char buf[5]; int k = 0;
         if (cp < 0x80) { buf[k++] = (char)cp; }

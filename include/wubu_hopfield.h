@@ -24,6 +24,9 @@
 #ifndef WUBU_HOPFIELD_H
 #define WUBU_HOPFIELD_H
 
+#define WUBU_HOPFIELD_MAX_PATTERNS 256   /* stored-pattern scratch capacity */
+#define WUBU_HOPFIELD_MAX_DIM 256        /* pattern-dimension scratch capacity */
+
 /* IL01: one Hopfield retrieval step.
  * X = n_pat x dim row-major stored patterns; xi = the cue (dim);
  * out receives X^T softmax(beta * X * xi). Returns 0. */

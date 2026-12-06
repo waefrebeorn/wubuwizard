@@ -20,6 +20,7 @@ extern "C" {
 
 /* ---- Global constants (same for all layers) ---- */
 #define G4_HIDDEN       3840
+#define G4_OMP_MIN_ROWS 256   /* CPU row-loop parallelization threshold (was a bare 256 in a pragma) */
 #define G4_HEADS        16
 #define G4_N_LAYERS     48
 #define G4_VOCAB        262144
