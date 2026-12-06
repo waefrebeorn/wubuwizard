@@ -21675,3 +21675,29 @@ page cache. A measured VRAM bandwidth number for this GPU is the next instrument
 is that the card's memory path is the only one that can plausibly close a 50x gap, which matches every earlier entry and
 the standing "VULKAN GPU WINS ALWAYS". The order of work follows: fix the chain's cache key (-10), then measure the chain
 against the CPU path on equal footing, then take the VRAM bandwidth number the ceiling argument needs.
+### CORRECTION: the chain does not decline every ty19 layer -- it succeeds 476 times and is 500x too slow
+
+The entry above ("The Vulkan MoE chain runs, and then declines every ty19 layer on a stale cache entry") is wrong in its
+main claim, and the way it went wrong is worth recording: I read the first six `CHAINOFF` lines through `head -6`, they were
+all the same tensor, and I concluded the offsets were constant across layers. They are not.
+
+    distinct (gu_off,dn_off) pairs: 24      <- one per layer, all different, all correct
+    CHAINRC tally, default budget:     476 rc=0     5 rc=-10
+    CHAINRC tally, WUBU_VK_BUDGET_MB=7000:  479 rc=0     2 rc=-10
+
+So the chain **executes and returns ok 476-479 times out of ~481**, and the type/width mismatches are 2-5 specific tensors,
+not a systematic rejection. The cache-id-collision explanation in the previous entry is withdrawn.
+
+**What is actually wrong is the speed.** Two tokens did not finish inside a 100 s cap, at either budget -- so the chain runs
+at roughly **50 s/token against 0.09 s/token on the CPU**, a factor of ~500. 476 visits over ~100 s is ~210 ms per visit,
+which is the signature of re-staging rather than reading: one down slab is ~700 MB and the lane's upload path moves a few
+GB/s, so a per-visit upload costs exactly this order of magnitude.
+
+Residency is therefore the thing to fix first, and the budget was not the limit: raising it from the default to 7000 MB
+changed nothing measurable (104.2 s either way, both hitting the cap). The suspect is `VK_LANE_CACHE` -- `stage_pack`
+evicts whenever `L.cache_n >= VK_LANE_CACHE`, and 24 layers x 2 tensors = 48 entries will not fit a small fixed count, so
+every visit can evict the entry the next visit needs. That is checked next, not assumed: the eviction counter and the
+configured entry count decide it.
+
+Lesson, again the same one: **`head` on a diagnostic stream is not a measurement.** Two entries in a row were wrong because
+a truncated view of a repeated line pattern was read as a property of the system.

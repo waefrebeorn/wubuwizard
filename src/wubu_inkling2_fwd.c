@@ -1118,6 +1118,9 @@ static int in2_moe_chain_visit(gguf_ctx *ctx, wubu_in2_layer_t *L, const int *id
             fprintf(stderr, " gate_up ty=%d n_dims=%d dims=", L->gate_up.info ? L->gate_up.info->ggml_type : -99, L->gate_up.info->n_dims);
             for (int _i = 0; _i < L->gate_up.info->n_dims; ++_i) fprintf(stderr, "%lld ", (long long) L->gate_up.info->dims[_i]);
             fprintf(stderr, "\n");
+            fprintf(stderr, "CHAINOFF gu_off=%lld dn_off=%lld gu_id=%lld dn_id=%lld\n",
+                    (long long) L->gate_up.file_offset, (long long) L->down.file_offset, (long long) gid,
+                    (long long) L->down.file_offset);
             fprintf(stderr, "CHAINRC rc=%d ty=%d grows=%lld d=%d DFF=%d dn_rows=%d |-7(pending)=%ld -10(dnentry)=%ld "
                             "-2(no env)=%ld other=%ld\n", rc, ty, (long long) grows, d, DFF, dn_rows, n0, n1, n2, n3);
         }
