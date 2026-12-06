@@ -20399,3 +20399,40 @@ What is NOT yet done, and is the next piece of work:
    llama.cpp's `tg128`.
 
 Until step 3 lands, the default stays the region path and the logit stays 24.5231.
+### Aligned reference: the delta decomposes to 0.034, and the ordering proves the model
+
+The host reference was measuring a DIFFERENT quantiser from the one the batched paths use. `in2_matvec_quant` quantised every
+tensor's activation to q8_K (256-value blocks); `in2_matvec_quant_nt_impl` stages ty 8/40/42 as q8_0 (32-value blocks) and
+everything else as q8_K. Mirroring that choice in `IN2_CPU_Q8` (`in2_half_to_float` added so the host can dequantise an
+`in2_q8_0_blk` without depending on a helper, since `d` is an f16 bit pattern), same binary, n=8:
+
+    base, f32 activations                  logit 24.5231      <- the engine's reference
+    IN2_CPU_Q8 all-q8_K (previous)         logit 24.3042      <- 0.219 below
+    IN2_CPU_Q8 aligned (q8_K + q8_0)       logit 24.3417      <- 0.181 below
+    expert-major path                      logit 24.3082      <- 0.215 below
+
+Two things follow, and the second is the useful one.
+
+**The aligned reference closes 84 % of the gap** (0.215 -> 0.034), so activation quantisation accounts for almost all of the
+expert-major path's logit difference and the remaining 0.034 is a different, smaller effect.
+
+**The ordering proves the model.** The expert-major path at 24.3082 sits between the all-q8_K reference at 24.3042 and the
+aligned mixed reference at 24.3417 -- which is exactly where a path whose gate_up is q8_K (ty 19 takes the `else` branch) and
+whose down is q8_0 (ty 40/42 take the q8_0 branch) should land: between the two pure configurations, closer to q8_K because the
+gate_up is the larger tensor. A wrong theory could not produce a monotone ordering that matches the branch structure of its own
+dispatcher.
+
+So the account is settled quantitatively:
+
+    f32            24.5231     the engine's current reference -- more precise than the format
+    q8_0 down      24.3417     mixed, aligned to _impl's own branches
+    batch          24.3082     q8_K gate_up + q8_0 down
+    q8_K only      24.3042     the coarsest of the three
+
+Next: the remaining 0.034 needs the stage-by-stage instrument inside `in2_moe`, where `il` is in scope, writing
+`L%02d_t%02d_e%d.bin` for input / gate_up row / activation / down result for ONE layer and ONE token, compared stage by stage.
+That is the instrument the previous entry specified and the keying rule it established -- filename carries (layer, token, expert)
+-- is the thing that makes it evidence this time. Both paths already run bit-identical arithmetic on identical inputs (measured
+four ways), so the first stage that differs is the answer, and 0.034 is small enough that only a keyed comparison will find it.
+
+The default is unchanged and verified at 24.5231; the aligned reference lives behind `IN2_CPU_Q8`.

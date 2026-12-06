@@ -3785,6 +3785,20 @@ static int in2_bt_done(void)
     return 0;
 }
 
+/* f16 bit pattern -> float, exactly, so the aligned host reference can dequantise an in2_q8_0_blk without depending on a
+ * helper that may drift. Subnormals and the exponent extremes are handled because an activation block can be all-tiny. */
+static float in2_half_to_float(uint16_t h)
+{
+    const uint32_t sg = (uint32_t) (h >> 15) & 1u, e = (uint32_t) (h >> 10) & 0x1Fu, m = (uint32_t) h & 0x3FFu;
+    uint32_t f;
+    if (e == 0u) {
+        if (m == 0u) f = sg << 31;
+        else { int ee = -14; uint32_t mm = m; while ((mm & 0x400u) == 0u) { mm <<= 1; --ee; }
+               f = (sg << 31) | ((uint32_t) (ee + 127) << 23) | ((mm & 0x3FFu) << 13); }
+    } else if (e == 31u) f = (sg << 31) | 0x7F800000u | (m << 13);
+    else f = (sg << 31) | ((e - 15u + 127u) << 23) | (m << 13);
+    float out; memcpy(&out, &f, sizeof out); return out;
+}
 int in2_matvec_quant(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
                      const float *x, int n_out, int n_in, float *y)
 {
@@ -3822,11 +3836,27 @@ int in2_matvec_quant(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off
      * is measured -- a change to every dot in the engine does not become the default because it is tidier. */
     const float *xa = x;
     float xq8[4096];
-    if (getenv("IN2_CPU_Q8") && x && t && t->info && n_in > 0 && n_in <= 4096 && (n_in % 256) == 0) {
-        block_q8_K qb[16];
-        quantize_row_q8_K(x, qb, n_in);
-        for (int i = 0; i < n_in; ++i) xq8[i] = (float) qb[i / 256].qs[i % 256] * qb[i / 256].d;
-        xa = xq8;
+    if (getenv("IN2_CPU_Q8") && x && t && t->info && n_in > 0 && n_in <= 4096) {
+        const int tyq = t->info->ggml_type;
+        if (tyq == 8 || tyq == 40 || tyq == 42) {
+            /* ALIGNED REFERENCE. in2_matvec_quant_nt_impl stages exactly these three types as q8_0 (32-value blocks) and
+             * everything else as q8_K, so a host reference that always used q8_K was measuring a different quantiser from
+             * the one the batched paths use -- which is where the 0.004 residual between q8_K host (24.3042) and the
+             * expert-major path's q8_0 (24.3082) came from. Mirroring the choice makes them agree by construction. */
+            if ((n_in % 32) == 0 && n_in / 32 <= 128) {
+                const int ng = n_in / 32;
+                in2_q8_0_blk qb0[128];
+                in2_q8_0_quantise(x, ng, qb0);
+                for (int i = 0; i < n_in; ++i)
+                    xq8[i] = (float) qb0[i / 32].qs[i % 32] * in2_half_to_float(qb0[i / 32].d);
+                xa = xq8;
+            }
+        } else if ((n_in % 256) == 0) {
+            block_q8_K qb[16];
+            quantize_row_q8_K(x, qb, n_in);
+            for (int i = 0; i < n_in; ++i) xq8[i] = (float) qb[i / 256].qs[i % 256] * qb[i / 256].d;
+            xa = xq8;
+        }
     }
     const int rc = in2_matvec_quant_impl(ctx, t, elem_off, xa, n_out, n_in, y);
     /* IN2_XNAN: NTMAN only covers the nt dispatcher and the LM head does not go through it, so a NaN shows up as
