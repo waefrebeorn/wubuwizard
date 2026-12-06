@@ -20185,3 +20185,49 @@ down's own parity is documented at 5e-7 for the card entry, a difference there w
 at `in2_expert_act` versus the expert-major path's equivalent.
 
 That is the next instrument, and it is two fprintf lines in an existing probe rather than a build.
+### ROOT CAUSE: the card's grouped gate_up row is 0.97-1.41 % from the CPU's, and that IS the whole delta
+
+The chain, every link measured, in order:
+
+1. expert-major at n_tok=8: 1.90x (2.89 -> 1.52 s), argmax 68014 both, logit 24.5231 vs 24.3082;
+2. `IN2_DUMP_MOE`: first MoE layer already 1.786e-02, growing to 3.759e-01, no layer identical;
+3. per-expert DOWN dumps (`r_e*` vs `b_e*`): same expert differs 1.20-1.71 %;
+4. per-expert ACTIVATION dumps (`ak` vs `Ae`): same expert differs 1.05-1.62 %;
+5. `in2_expert_act` is the SAME function in both paths, so the divergence is in `Ge`, the gate_up row handed to it;
+6. `in2_matvec_quant` vs `in2_matvec_quant_mt` on the down: **bit-identical**, maxabs 0.0000e+00 on five experts;
+7. routing each position through `_mt` (`IN2_NT_LOOPMT`) reproduces the batch logit to the digit (24.3082) and costs 0.02 s --
+   so the down kernel is not the difference, the row it is fed is;
+8. the tree's own `IN2_GRP_PARITY` probe finally priced the row: the card's grouped gate_up against the CPU's f32 row on real
+   weights, same expert, same token:
+
+       GRPPARITY max|d|=5.478e+02 rel=1.240e-02 refmax=4.418e+04
+       GRPPARITY max|d|=6.081e+02 rel=9.680e-03 refmax=6.282e+04
+       GRPPARITY max|d|=8.823e+02 rel=1.406e-02 refmax=6.275e+04
+       GRPPARITY max|d|=8.523e+02 rel=1.343e-02 refmax=6.348e+04
+       GRPPARITY max|d|=6.241e+02 rel=9.782e-03 refmax=6.380e+04
+
+**0.97-1.41 % on the gate_up row, which is the size of every downstream number above.** The probe's own comment names the cause:
+the card quantises the activation to q8_K and the host dots f32, so there is a "~1 % floor". This is that floor, and it is the
+whole 0.215-logit delta.
+
+Which vindicates the earlier entry's hypothesis and my later "refutation" of it was wrong in the other direction: I compared the
+per-VALUE rounding bound (0.394 %) against the DOT PRODUCT's relative error (3.33 %) and called it 8.5x too large. In a 2304-term
+dot the quantisation error does not cancel the way the signal does, so the output's relative error is larger than the per-value
+bound. The arithmetic I used to refute activation quantisation was itself invalid.
+
+So the account of this file's last few hundred lines closes:
+
+- the region path's gate_up is the CPU at `:941` -- f32 activation, f32 accumulation, the oracle;
+- the expert-major path's gate_up is `in2_matvec_quant_nt`, which stages every position as q8_K on the card;
+- 0.97-1.41 % per row, over 24 layers, is 0.215 on the final logit with the argmax intact;
+- the 1.90x is real, and its price is the group kernel's activation-precision floor, not a bug in the MoE structure.
+
+**The fix is now unambiguous and was already named correctly two entries ago before I talked myself out of it:** the group
+kernel's activation staging must carry f16 (or f32) instead of q8_K. Upstream does exactly this by compiling `mul_mat_vec` once
+per activation type (#13607 established that f32 accumulation is mandatory; #10829 is the vec4/K=8 shape). The change is in
+`in2_q8k_quantise`'s call site for the lane path and the shader's activation read -- and the gate for it is `GRPPARITY rel`
+below 1e-3 at every layer, then `IN2_DUMP_MOE` L00 below 1e-4, then force-versus-base logits matching to four decimals.
+
+Until that lands, the honest statement of the 1.90x is: **1.90x, with a measured 0.97-1.41 % activation-precision floor that the
+unbatched path does not pay** -- so it is a speed/precision trade, not a free win, and the trade is only worth taking once the
+activation carries more bits.
