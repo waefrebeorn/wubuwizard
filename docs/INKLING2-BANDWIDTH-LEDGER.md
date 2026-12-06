@@ -21103,7 +21103,7 @@ It even carries the Qwen4-specific fix for `split.no`/`split.count` being UINT16
 **One census, two architectures.** New `tools/gguf_census.c` (+ `make gguf_census`), which reads the architecture, the
 geometry, each layer's KIND from the tensor families it actually carries, and the type table by block layout:
 
-    inkling2_loop  911?-no: 744 tensors, 24 layers, d=2304, 24 heads / 8 kv, ffn=1152,
+    inkling2_loop   744 tensors, 24 layers, d=2304, 24 heads / 8 kv, ffn=1152,
                    128 experts (top-8), ctx 1,048,576, vocab 200,058
                    attn 24/24, moe 24/24, looped 12/24, ssm 0, shared-expert 0, hyperconn 0
 
