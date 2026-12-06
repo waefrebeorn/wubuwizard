@@ -165,6 +165,7 @@ typedef struct {
     VkDescriptorSet dsg;      /* the group layout: one extra binding for the expert row bases */
     size_t bytes;             /* device bytes this entry holds, for the residency budget */
     int nb256;                /* 256-weight blocks per row; 0 for the Q8 tensors */
+    unsigned long long lru_tick;   /* last-use stamp: eviction takes the coldest, not the oldest inserted */
 } entry;
 
 long g_vk_subs, g_vk_waits;
@@ -620,29 +621,67 @@ int wubu_vk_ready(void) {
  * never offers them. Counted in rows*positions so the two sides are directly comparable. */
 long wubu_vk_rows_ty[64];
 static size_t L_res_bytes;
+static unsigned long long g_lru_tick;
+/* FIFO eviction was the residency cache's worst policy for this workload: the visit order is layer-major and cyclic
+ * (every token walks layers 0..39), so the oldest-inserted entries are exactly the ones the next token needs first.
+ * Hits stamp a tick; eviction takes the coldest. Pointer-safe (no struct moves -- callers hold entry pointers). */
 static void cache_evict_oldest(void) {
     if (L.cache_n <= 0) return;
     vkDeviceWaitIdle(L.dev);
-    entry *e = &L.cache[0];
+    int victim = 0;
+    for (int i = 1; i < L.cache_n; ++i) if (L.cache[i].lru_tick < L.cache[victim].lru_tick) victim = i;
+    entry *e = &L.cache[victim];
     if (e->w)  { vkDestroyBuffer(L.dev, e->w, NULL);  vkFreeMemory(L.dev, e->wm, NULL); }
     if (e->ws) { vkDestroyBuffer(L.dev, e->ws, NULL); vkFreeMemory(L.dev, e->wsm, NULL); }
     if (e->ds)  vkFreeDescriptorSets(L.dev, L.dp, 1, &e->ds);
     if (e->dsg) vkFreeDescriptorSets(L.dev, L.dpg, 1, &e->dsg);
     L_res_bytes -= (e->bytes < L_res_bytes ? e->bytes : L_res_bytes);
-    for (int i = 0; i + 1 < L.cache_n; ++i) L.cache[i] = L.cache[i + 1];
+    for (int i = victim; i + 1 < L.cache_n; ++i) L.cache[i] = L.cache[i + 1];
     L.cache_n--;
 }
 static size_t cache_budget(void) {
     static size_t b;
     if (!b) {
         const char *ev = getenv("WUBU_VK_BUDGET_MB");
-        b = (size_t) (ev ? atoll(ev) : 5500) * 1024u * 1024u;   /* leaves ~2.6 GB of 8.15 for KV, output and slack */
+        if (ev) {
+            b = (size_t) atoll(ev) * 1024u * 1024u;
+        } else {
+            /* Ask the device instead of guessing: the largest device-local heap, minus a reserve for KV, output
+             * and slack. The old flat 5500 MB sat below this model's per-token working set (~6.5 GB of down-proj
+             * unions on the DN lane), so the residency cache thrashed -- 465 uploads / 84 GB re-sent in one
+             * 15-token run, 38.6 s of a 48.4 s wall. At 6800 MB the same run uploads 31 tensors in 5.6 s (measured
+             * both, DN lane, same input). WUBU_VK_RESERVE_MB resizes the reserve; WUBU_VK_BUDGET_MB overrides all. */
+            const char *rv = getenv("WUBU_VK_RESERVE_MB");
+            const size_t reserve = (size_t) (rv ? atoll(rv) : 1024) * 1024u * 1024u;
+            size_t heap = 0;
+            if (L.phys) {
+                VkPhysicalDeviceMemoryProperties mp;
+                vkGetPhysicalDeviceMemoryProperties(L.phys, &mp);
+                for (uint32_t t = 0; t < mp.memoryTypeCount; ++t) {
+                    if (!(mp.memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) continue;
+                    const size_t hs = (size_t) mp.memoryHeaps[mp.memoryTypes[t].heapIndex].size;
+                    if (hs > heap) heap = hs;
+                }
+            }
+            b = heap > reserve ? heap - reserve : (size_t) 5500 * 1024u * 1024u;
+            if (getenv("IN2_VK_DEBUG"))
+                fprintf(stderr, "cache_budget: heap=%.0f MB reserve=%.0f MB budget=%.0f MB\n",
+                        (double) heap / 1e6, (double) reserve / 1e6, (double) b / 1e6);
+        }
     }
     return b;
 }
 
+/* Evict until a tensor of `need` bytes fits the budget and the slot array. Returns whether it fits after eviction.
+ * Callers ask BEFORE repacking, so a declined upload costs nothing. */
+static int evict_make_room(size_t need) {
+    while (L.cache_n > 0 && (L.cache_n >= VK_LANE_CACHE || L_res_bytes + need > cache_budget()))
+        cache_evict_oldest();
+    return L.cache_n < VK_LANE_CACHE && L_res_bytes + need <= cache_budget();
+}
+
 static entry *cache_get(int64_t id) {
-    for (int i = 0; i < L.cache_n; ++i) if (L.cache[i].id == id) return &L.cache[i];
+    for (int i = 0; i < L.cache_n; ++i) if (L.cache[i].id == id) { L.cache[i].lru_tick = ++g_lru_tick; return &L.cache[i]; }
     return NULL;
 }
 
@@ -650,40 +689,46 @@ static entry *cache_get(int64_t id) {
  * cache_upload when the IQ2/IQ1 formats arrived: they pack differently (the file's own blocks, 16 to 20 words each)
  * but the DMA, the descriptor set and the residency bookkeeping are identical, and a second copy of this tail would
  * be a second thing to get wrong. */
-static entry *stage_pack(int64_t id, int ty, int n_rows, int n_in, int nblk,
-                         const int32_t *pw, const float *ps, size_t wbytes, size_t sbytes) {
-    /* Every IQ tensor arrives here, not through cache_upload -- so this is where the budget has to be enforced.
-     * Without it the cache grew until a single 255 MB gate_up slab could not be allocated. */
-    while (L.cache_n > 0 && (L.cache_n >= VK_LANE_CACHE || L_res_bytes + wbytes + sbytes > cache_budget()))
-        cache_evict_oldest();
-    if (L.cache_n >= VK_LANE_CACHE || L_res_bytes + wbytes + sbytes > cache_budget()) return NULL;
-    VkBuffer sw = VK_NULL_HANDLE, sws = VK_NULL_HANDLE;
-    VkDeviceMemory swm = VK_NULL_HANDLE, swsm = VK_NULL_HANDLE;
-    void *swm_map = NULL, *swsm_map = NULL;
-    entry *e = NULL;
-    if (getenv("IN2_VK_DEBUG")) fprintf(stderr, "stage_pack: id=%lld ty=%d rows=%d nblk=%d wb=%zu sb=%zu dev=%p\n",
-                                       (long long) id, ty, n_rows, nblk, wbytes, sbytes, (void *) L.dev);
+/* Staging allocation, split from the finish so callers repack STRAIGHT into the mapped staging buffers.
+ * The old flow malloc'd pw/ps, repacked, then memcpy'd the whole tensor again into staging -- an extra full pass
+ * (84 GB of memcpy traffic on a 15-token DN run) plus two 100+ MB malloc/free cycles per upload. */
+static int stage_begin(size_t wbytes, size_t sbytes,
+                       VkBuffer *sw, VkDeviceMemory *swm, void **swm_map,
+                       VkBuffer *sws, VkDeviceMemory *swsm, void **swsm_map) {
+    *sw = VK_NULL_HANDLE; *sws = VK_NULL_HANDLE; *swm = VK_NULL_HANDLE; *swsm = VK_NULL_HANDLE;
+    *swm_map = NULL; *swsm_map = NULL;
     /* HOST_CACHED for the staging copy as well: a plain memcpy into write-combined memory ran at 1.07 GB/s and turned the
      * one-off 4.3 GB upload into 4.3 s, which is a third of a hundred-token run. Cached system memory copies at RAM
      * speed and the device still reads it across PCIe. */
     if (!buf_make((VkDeviceSize) wbytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
-                  1, &sw, &swm, &swm_map) &&
+                  1, sw, swm, swm_map) &&
         !buf_make((VkDeviceSize) wbytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1, &sw, &swm, &swm_map)) goto done;
+                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1, sw, swm, swm_map)) return 0;
     if (!buf_make((VkDeviceSize) sbytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
-                  1, &sws, &swsm, &swsm_map)) goto done;
-    if (getenv("IN2_VK_DEBUG")) fprintf(stderr, "  staging ok, copying %zu + %zu\n", wbytes, sbytes);
-    memcpy(swm_map, pw, wbytes);
-    memcpy(swsm_map, ps, sbytes);
-    if (getenv("IN2_VK_DEBUG")) fprintf(stderr, "  copied\n");
+                  1, sws, swsm, swsm_map)) return 0;
+    return 1;
+}
+static void stage_abort(VkBuffer sw, VkDeviceMemory swm, VkBuffer sws, VkDeviceMemory swsm) {
+    if (sw) { vkDestroyBuffer(L.dev, sw, NULL); vkFreeMemory(L.dev, swm, NULL); }
+    if (sws) { vkDestroyBuffer(L.dev, sws, NULL); vkFreeMemory(L.dev, swsm, NULL); }
+}
+/* Device buffers + DMA + residency bookkeeping for an already-staged tensor. Room must already have been made
+ * with evict_make_room(wbytes + sbytes); the slot at L.cache_n is ours. */
+static entry *stage_finish(int64_t id, int ty, int n_rows, int n_in, int nblk,
+                           VkBuffer sw, VkDeviceMemory swm, VkBuffer sws, VkDeviceMemory swsm,
+                           size_t wbytes, size_t sbytes) {
+    entry *e = NULL;
+    if (getenv("IN2_VK_DEBUG")) fprintf(stderr, "stage_pack: id=%lld ty=%d rows=%d nblk=%d wb=%zu sb=%zu dev=%p\n",
+                                       (long long) id, ty, n_rows, nblk, wbytes, sbytes, (void *) L.dev);
 
     /* The entry has to exist before the device-local buffers: the refactor that split this out of cache_upload lost these
      * five lines and kept the descriptor write, which handed Vulkan null buffers and faulted inside the driver. */
     e = &L.cache[L.cache_n];
     memset(e, 0, sizeof *e);
     e->id = id; e->ty = ty; e->n_rows = n_rows; e->n_in = n_in; e->nblk = nblk;
+    e->lru_tick = ++g_lru_tick;
     e->bytes = wbytes + sbytes;
     L_res_bytes += e->bytes;
     if (!buf_make((VkDeviceSize) wbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
@@ -723,8 +768,7 @@ static entry *stage_pack(int64_t id, int ty, int n_rows, int n_in, int nblk,
     L.cache_n++;
 
 done:
-    if (sw) { vkDestroyBuffer(L.dev, sw, NULL); vkFreeMemory(L.dev, swm, NULL); }
-    if (sws) { vkDestroyBuffer(L.dev, sws, NULL); vkFreeMemory(L.dev, swsm, NULL); }
+    stage_abort(sw, swm, sws, swsm);
     return e;
 }
 
@@ -733,16 +777,17 @@ static entry *cache_upload(int64_t id, const void *rows, int ty, int n_rows, int
     const size_t wpr = (size_t) nblk * 8;                 /* words per row */
     const size_t wbytes = (size_t) n_rows * wpr * 4;
     const size_t sbytes = (size_t) n_rows * (size_t) nblk * 16;
-    /* make room: drop the oldest entries until this tensor fits the byte budget and the slot array */
-    while (L.cache_n > 0 && (L.cache_n >= VK_LANE_CACHE || L_res_bytes + wbytes + sbytes > cache_budget()))
-        cache_evict_oldest();
-    if (L.cache_n >= VK_LANE_CACHE || L_res_bytes + wbytes + sbytes > cache_budget()) return NULL;
+    /* make room first (coldest-out), then repack straight into the mapped staging buffers */
+    if (!evict_make_room(wbytes + sbytes)) return NULL;
    /* per block: [a0,b0,a1,b1] */
 
-    int32_t *pw = malloc(wbytes);
-    float *ps = malloc(sbytes);
+    VkBuffer sw = VK_NULL_HANDLE, sws = VK_NULL_HANDLE;
+    VkDeviceMemory swm = VK_NULL_HANDLE, swsm = VK_NULL_HANDLE;
+    void *swmap = NULL, *swsmap = NULL;
+    if (!stage_begin(wbytes, sbytes, &sw, &swm, &swmap, &sws, &swsm, &swsmap)) return NULL;
+    int32_t *pw = swmap;
+    float *ps = swsmap;
     entry *e = NULL;
-    if (!pw || !ps) goto done;
     if (ty == 23) {
         /* IQ4_XS: 256 weights per 136-byte block. Dequantise once to f32 with the tree's own decoder, then re-quantise
          * to the 32-element int8 blocks this kernel reads. The second quantisation is far finer (8.5 bpw against 4.25),
@@ -819,14 +864,11 @@ static entry *cache_upload(int64_t id, const void *rows, int ty, int n_rows, int
             }
         }
     }
-    e = stage_pack(id, ty, n_rows, n_in, nblk, pw, ps, wbytes, sbytes);
-    free(pw);
-    free(ps);
+    e = stage_finish(id, ty, n_rows, n_in, nblk, sw, swm, sws, swsm, wbytes, sbytes);
     return e;
 
 done:
-    free(pw);
-    free(ps);
+    stage_abort(sw, swm, sws, swsm);
     return NULL;
 }
 
@@ -905,7 +947,7 @@ static VkPipeline pipe_tiled(void) {
  * dequantised and nothing is re-quantised, so the card reads 3 % more bytes than the file and not 4x. */
 static entry *cache_upload_iq(int64_t id, const void *rows, int ty, int n_rows, int n_in) {
     const int slot = iq_slot(ty);
-    if (slot < 0 || L.cache_n >= VK_LANE_CACHE) return NULL;
+    if (slot < 0) return NULL;
     const int W = IQ_WORDS(slot), BB = IQ_BLK(slot), nb256 = n_in / IQ_ELEMS(slot);
     /* IQ2_XS keeps its 8 sub-scale bytes out of the payload (they do not divide into 32-bit words evenly with qs), so
      * its kernel reads three float slots per block -- d, then the two words through floatBitsToUint. Every other format
@@ -915,13 +957,17 @@ static entry *cache_upload_iq(int64_t id, const void *rows, int ty, int n_rows, 
     const int dstride = (ty == 17) ? 3 : (ty == 40 ? 4 : 1);
     const size_t wbytes = (size_t) n_rows * (size_t) nb256 * (size_t) W * 4;
     const size_t sbytes = (size_t) n_rows * (size_t) nb256 * (size_t) dstride * 4;
-    int32_t *pw = malloc(wbytes);
-    float *ps = malloc(sbytes);
-    if (!pw || !ps) { free(pw); free(ps); return NULL; }
+    if (!evict_make_room(wbytes + sbytes)) return NULL;
+    VkBuffer sw = VK_NULL_HANDLE, sws = VK_NULL_HANDLE;
+    VkDeviceMemory swm = VK_NULL_HANDLE, swsm = VK_NULL_HANDLE;
+    void *swmap = NULL, *swsmap = NULL;
+    if (!stage_begin(wbytes, sbytes, &sw, &swm, &swmap, &sws, &swsm, &swsmap)) return NULL;
+    int32_t *pw = swmap;   /* repack writes straight into staging: no malloc, no extra memcpy pass */
+    float *ps = swsmap;
     const unsigned char *base = rows;
     const size_t rb = (size_t) nb256 * (size_t) BB;
     /* This loop is 1.3 M block headers on a gate_up tensor -- 71 ms of a 79 ms upload, single threaded, and it is OUTSIDE
-     * every timer in this file because iq_upload_s wraps stage_pack alone. Rows are independent and write disjoint slices, so
+     * every timer in this file because iq_upload_s wraps stage_finish alone. Rows are independent and write disjoint slices, so
      * it parallelises exactly. A MoE layer repacks all 256 experts to run 8 of them; the parallel form is what keeps that
      * affordable until the repack itself moves to the card. */
     #pragma omp parallel for schedule(static) if (n_rows > 512)
@@ -950,9 +996,8 @@ static entry *cache_upload_iq(int64_t id, const void *rows, int ty, int n_rows, 
                 slot, W, BB, nb256, dstride, (unsigned) pw[0], (unsigned) pw[1],
                 (double) ps[0], (double) ps[1], (double) ps[2], (double) ps[3]); } }
     const double up0 = vk_now();
-    entry *e = stage_pack(id, ty, n_rows, n_in, nb256, pw, ps, wbytes, sbytes);
+    entry *e = stage_finish(id, ty, n_rows, n_in, nb256, sw, swm, sws, swsm, wbytes, sbytes);
     L.iq_upload_s += vk_now() - up0;
-    free(pw); free(ps);
     if (!e) return NULL;
     e->nb256 = nb256;
     VkDescriptorSetAllocateInfo dsa = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
