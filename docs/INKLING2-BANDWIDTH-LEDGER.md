@@ -21919,3 +21919,23 @@ change was the loss of its hand-added `#ifndef ROWS_PER_WG` guard (the generator
 That file was **reverted**, so this commit carries the generator change and the new kernel only. The drift is real -- the
 committed group shader and the generator disagree about whether `ROWS_PER_WG` is overridable -- and belongs in its own
 change with a rebuild of the affected `.spv`, not smuggled in behind a new output.
+### The lane plumbing is two anchors, not a rewrite
+
+The Vulkan lane is already slot-driven, and the IQ1_S slot states exactly the geometry this work turned on:
+
+    src/wubu_vk_lane.c:73
+    { "iq1s",   GGML_TYPE_IQ1_S,   12,  8, "shaders/iq1s_group.spv",    "shaders/iq1s_gemm_m.spv"    },
+
+`12` is words per 256-block = **48 bytes**, which is the payload I measured inside the 50-byte GGUF block. The slot table is
+the single place a type's kernel is chosen (`load_spv` at `:285`, group pipeline at `:593`/`:871`).
+
+The raw kernel binds 0/2/3/4 and leaves binding 1 (the f32 scale array) unused -- and the lane already documents the answer
+at `:834`: *"pointing the unused one at an existing buffer lets the SAME descriptor set layout and pipeline layout be
+reused."* So a raw slot needs **no new descriptor set layout and no new pipeline layout**, only:
+
+1. a slot entry for the raw kernel with the 50-byte block geometry;
+2. an upload path that takes the gathered slab as-is (`stage_pack` without the transform, or a plain `vkCmdCopy` from a
+   host-cached staging buffer) and points binding 1 at an existing buffer;
+3. an oracle gate -- the sequence `... 6085 140133 2369 68014 18035 24749 ...` -- before the slot is reachable by default.
+
+That is the whole remaining change, and every part of it reuses machinery that exists.
