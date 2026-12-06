@@ -20311,3 +20311,45 @@ by EXPERT ID, not by slot ... which is silent on tok/s and turns the token strea
 
 The next instrument is therefore a `gs[]` dump -- 256 floats indexed by expert id, at layer 0, from both paths. That comparison is
 same-index by construction and cannot repeat the mistake above.
+### The token-0 comparison is valid and it DIFFERS: this is not a precision floor
+
+The comparison that avoided every previous mistake: key the batch dump on the TOKEN, not on the visit order. Sampling inside the
+bucket scatter (`ok[(t*TOPK + k)*d]`, only where `t == 0`) and the region's per-expert down for its token-0 visits gives the same
+eight experts on both sides, and:
+
+    e= 18 maxabs=2.1893e+02 maxrel=1.705e-02   region0= 2830.075195  batch0= 2812.617676
+    e= 21 maxabs=2.9671e+02 maxrel=1.439e-02   region0= -301.326477  batch0= -390.668457
+    e= 57 maxabs=2.5674e+02 maxrel=1.201e-02   region0=-5293.947754  batch0=-5409.692871
+    e= 79 maxabs=1.5962e+02 maxrel=1.774e-02   region0=-2684.471924  batch0=-2636.836914
+    e=100 maxabs=2.9351e+02 maxrel=1.265e-02   region0=-2286.125488  batch0=-2300.315674
+    e=104 maxabs=3.2558e+02 maxrel=1.512e-02   region0= 2301.368896  batch0= 2240.856445
+    e=125 maxabs=2.7647e+02 maxrel=1.468e-02   region0= 2486.558594  batch0= 2499.559570
+    e=126 maxabs=2.8372e+02 maxrel=1.476e-02   region0=-5937.355469  batch0=-5917.327148
+
+Same token, same expert, same weights, and every same-input A/B in this file has come back bit-identical (`quant` vs `mt` on the
+down; `nt` vs `quant` on the gate_up at nb = 1..8; `LOOPQ` and `LOOPMT` leave the logit untouched; `gs[e]` matches to six decimals
+on all ten common experts). A computation whose arithmetic is identical cannot produce a different answer from identical input --
+so the INPUT is not identical, and the remaining difference is upstream of the MoE in the expert-major path.
+
+That changes the character of the finding, and it is the reason the 1.90x must stay off:
+
+- it is NOT a q8_K activation floor (the lane is disabled in both runs -- `gu_np` is opt-in, `IN2_MOE_GPU` unset);
+- it is NOT the kernels, the weights, the scaling order or the lane;
+- it is a per-token input difference that reaches 1.7 % at the first MoE layer.
+
+**And it invalidates the last probe, for the third time, in a new way.** The MoE-input dump I ran keyed on the first visits rather
+than on a layer: the region produced seven files (layers 0-6, each one token-0 visit) and the expert-major produced four (buckets in
+one layer that contain token 0), so the two sets cannot be paired. Every dump in this session had a keying defect -- by expert
+alone, then by visit order, now by layer -- and each defect produced numbers that looked like findings. The rule this file should
+carry from now on: **a dump is only evidence when its filename carries (layer, token, expert)**, and the layer index is available
+for free because `in2_moe(ctx, m, cfg, il, moein, n_tok, moeout)` takes `il` as a parameter.
+
+What to do next, in order:
+
+1. instrument inside `in2_moe` itself, where `il` is in scope, writing `L%02d_t%02d_e%d.bin` for the MoE input, the gate_up row,
+   the activation and the down result -- four files per (layer, token, expert) -- for ONE layer and ONE token;
+2. compare those four stages between the two paths; the first stage that differs is the answer, and with the keying fixed there is
+   no way for a wrong pair to be compared;
+3. do not revisit precision theories: the floor hypothesis is dead, the arithmetic is identical, and the divergence is in the input.
+
+The 1.90x stays recorded as a speed result that is not usable, and the engine stays on the region path at 24.5231.
