@@ -470,6 +470,8 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
      * loop runs exactly once with pos = n_tok-1 and logits_out = logits - the same instructions as before.
      * Set it with in2_set_logits_all(buf) where buf is n_tok * vocab_size floats. */
     const int _n_hp = g_logits_all ? n_tok : 1;
+    if (getenv("IN2_HP_TRACE"))
+        fprintf(stderr, "[hp] n_tok=%d n_hp=%d g_logits_all=%p\n", n_tok, _n_hp, (void *) g_logits_all);
     for (int _hp = 0; _hp < _n_hp; ++_hp) {
     const int pos = g_logits_all ? _hp : (n_tok - 1);
     float *logits_out = g_logits_all ? g_logits_all + (size_t)pos * (size_t)cfg->vocab_size : logits;

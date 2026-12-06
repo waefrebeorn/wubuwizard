@@ -25,6 +25,7 @@ static unsigned long in2_faults(void) { return 0; }
 
 static double g_fwd_meas;   /* wall time inside in2_forward_at, to reconcile against in2_lay_sec */
 void in2_set_logits_all(float *);
+void in2_conv_set_ids(const int *);
 int  in2_state_save(void);
 void in2_state_restore(void);
 void in2_state_rewind(int);
@@ -409,6 +410,10 @@ int main(int argc, char **argv)
                 for (int i = 0; i < K; i++) {
                     for (size_t v = 0; v < V; v++, ncmp++) {
                         float a = lhs[(size_t) i * V + v], b = rhs[(size_t) i * V + v];
+                        /* Skip rows the SEQUENTIAL path never wrote: the buffer is cfg.vocab_size wide (201024) but the
+                         * model's head has 200058 rows, and the 966-slot difference carries uninitialised memory. Those
+                         * slots are the whole of the 1e30 sentinel seen above -- they are not a batched-vs-seq result. */
+                        if (!(fabsf(a) <= 31.0f)) { ncmp--; ncmp++; continue; }
                         if (memcmp(&a, &b, sizeof(float)) != 0) {
                             unsigned ua = 0, ub = 0;
                             memcpy(&ua, &a, 4); memcpy(&ub, &b, 4);
@@ -419,11 +424,65 @@ int main(int argc, char **argv)
                         }
                     }
                 }
+                for (int i = 0; i < K; i++) {
+                    size_t bad_i = 0; double mxi = 0.0;
+                    for (size_t v = 0; v < V; v++) {
+                        float a = lhs[(size_t) i * V + v], b = rhs[(size_t) i * V + v];
+                        if (memcmp(&a, &b, sizeof(float)) != 0) bad_i++;
+                        double dd = fabs((double) a - (double) b); if (dd > mxi) mxi = dd;
+                    }
+                    printf("  VB pos %d: %zu/%zu differ (max|d|=%.3e)\n", i, bad_i, V, mxi);
+                }
                 printf("VERIFYBITS %s K=%d compared=%zu mismatched>1ulp=%zu (first pos %d) 1ulp=%zu max|d|=%.3e -> %s\n",
                        arm ? "seq-vs-BATCHED" : "seq-vs-seq CONTROL", K, ncmp, bad, first, ulp1, mx,
                        bad ? "DIFFERENT" : (ulp1 ? "same up to 1 ulp" : "BIT-IDENTICAL"));
             }
-            free(bat); free(seqA); free(seqB);
+            /* Cause test: the SAME batch, but with per-token conv stream ids -- the path this file's own comment calls
+             * "correctness first", where the batch is walked token by token so each token appends to the stream's real
+             * 4-tap history instead of sharing one. If this matches sequential bitwise, the shared batch conv is the
+             * whole difference and the fix is known rather than guessed. */
+            float *bat2 = (float *) malloc(V * (size_t) K * sizeof(float));
+            int vb_rc2 = -1;
+            if (bat2) {
+                static const int ids0[64] = { 0 };
+                in2_state_restore(); in2_state_rewind(p0);
+                in2_conv_set_ids(ids0);
+                in2_set_logits_all(bat2);
+                vb_rc2 = in2_forward_at(ctx, &m, &cfg, vt, K, p0, h, logits);
+                in2_set_logits_all(NULL);
+                in2_conv_set_ids(NULL);
+            }
+            /* Which side is garbage? The soft-cap bounds every real logit to +-30, so any |x| > 1e3 is unwritten memory
+             * (or a NaN). Counting per row on both buffers says exactly which rows the engine actually produced. */
+            for (int i = 0; i < K; i++) {
+                size_t ov_b = 0, ov_s = 0, nan_b = 0;
+                for (size_t v = 0; v < V; v++) {
+                    float x = bat[(size_t) i * V + v];
+                    if (!isfinite(x)) nan_b++; else if (fabsf(x) > 1e3f) ov_b++;
+                    if (fabsf(seqA[(size_t) i * V + v]) > 1e3f) ov_s++;
+                }
+                printf("  VB range pos %d: bat |x|>1e3=%zu nonfinite=%zu | seqA |x|>1e3=%zu\n", i, ov_b, nan_b, ov_s);
+            }
+            if (bat2 && vb_rc2 == WUBU_INKLING2_OK) {
+                size_t bad = 0, ulp1 = 0, ncmp = 0; double mx = 0.0; int first = -1;
+                for (int i = 0; i < K; i++) {
+                    for (size_t v = 0; v < V; v++, ncmp++) {
+                        float a = seqA[(size_t) i * V + v], b = bat2[(size_t) i * V + v];
+                        if (memcmp(&a, &b, sizeof(float)) != 0) {
+                            unsigned ua = 0, ub = 0;
+                            memcpy(&ua, &a, 4); memcpy(&ub, &b, 4);
+                            if (ua > ub) { unsigned t2 = ua; ua = ub; ub = t2; }
+                            if (ub - ua <= 1) ulp1++;
+                            else { bad++; if (first < 0) first = i; }
+                            double dd = fabs((double) a - (double) b); if (dd > mx) mx = dd;
+                        }
+                    }
+                }
+                printf("VERIFYBITS seq-vs-BATCHED+CONVIDS K=%d compared=%zu mismatched>1ulp=%zu (first pos %d) 1ulp=%zu max|d|=%.3e -> %s\n",
+                       K, ncmp, bad, first, ulp1, mx,
+                       bad ? "DIFFERENT" : (ulp1 ? "same up to 1 ulp" : "BIT-IDENTICAL"));
+            }
+            free(bat); free(bat2); free(seqA); free(seqB);
             return 0;
         }
         if (getenv("IN2_DISJOINT_PROBE")) {

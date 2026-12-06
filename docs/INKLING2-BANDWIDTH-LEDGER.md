@@ -21429,3 +21429,42 @@ clock. `nvidia-smi -lmc 0` sets `memClkMin 0, memClkMax 0` -- it does not restor
 degraded state that persisted through the first arm. Re-running with a proper `-lmc 405,12001` range and the memory clock
 sampled *inside* each arm gave 113.7 / 116.3 / 90.5 / 89.4 ms/tok with 9001 MHz in **every** arm. The 2.5x was my
 instrument, and the honest number for locking is **~1.00x**. Card left in the default range.
+### The batched forward is not merely un-bit-identical, it is a different computation -- and 966 logits are
+### uninitialised in the plain path
+
+Follow-up to the "batched logits are not bit-identical" entry, using the two diagnostics the engine already had
+(`in2_set_logits_all`, and the head-loop counter added to find out whether the per-position path was even taken).
+
+**The per-position path is wired.** `IN2_HP_TRACE` at the head loop shows the batched arm running `n_tok=4 n_hp=4
+g_logits_all=0x...` -- four rows requested, four rows attempted. So the difference is not a missing loop; it is upstream of
+the head, in the layers.
+
+**The 1e30 sentinel was not the batched arm.** Counting out-of-range elements per row on both buffers:
+
+    pos 0..3: bat |x|>1e3 = 0, nonfinite = 0   |   seqA |x|>1e3 = 966 at EVERY position
+
+The soft-cap bounds every real logit to +-30, so 966 values beyond 1e3 are memory that was never written. `201024 -
+200058 = 966`: the logits buffer is `cfg.vocab_size` wide (201024) while the model's head has **200058** rows, so the last
+966 slots of the **sequential** path are uninitialised. That is a latent correctness bug independent of batching -- it is
+survivable today only because the garbage happens to sit far below every real logit, and it would bite the moment anything
+samples over `vocab_size` instead of the real vocab width. It also polluted the first comparison: every `max|d|=1.000e+30`
+in the previous entry came from those 966 slots, not from the batch.
+
+**With the padding excluded, the real answer:** `max|d| = 0.757` logits over the real vocab, 679,765 of 804,096 elements
+beyond 1 ULP. On logits of magnitude ~17-20 that is a **4 % different computation**, not reassociation. The batched forward
+does not compute the same function as four sequential forwards, at any position -- position 0 differs in 128,512 of 201,024
+elements (64 %) even though it sees exactly the same prefix.
+
+**What that means for the plan, stated plainly:** the 2.96x / 2.31x / 1.96x batched-versus-sequential ratios in this ledger
+were measured on a path that had never been checked numerically, and the numbers it produces are wrong at the 4 % level.
+A verify batch built on it would accept drafts against logits the model never produced. Bit-identical speculation is
+therefore blocked on **fixing the batched forward**, not on writing the gate.
+
+One honest loose end: the "correctness first" conv-ids path (`in2_conv_set_ids`, which walks a batch token by token so each
+token appends to the real 4-tap history) produced results **bit-identical to the plain batched arm**, which means my call
+did not switch that path on. Its trigger is a `g_conv_ids && n_tok > 1` test one function away from the call site I patched,
+and until that is traced the shared-conv hypothesis is untested rather than disproved.
+
+Next diagnostic, and it is the tool built for exactly this: `in2_probe_rows(pos, out, stride, &dim)` copies the stored K row
+for **every visit** at one absolute position so the first differing visit can be named. Comparing visits between the two
+arms localises the divergence to a specific sub-block instead of the "4 % everywhere" summary above.
