@@ -20896,3 +20896,40 @@ configuration again, and stays unverified for the same reason.
 
 Nothing about correctness changes: the gate still passes 15/15 on the f32 lane by default, and the int8 lane still fails it. What
 changes is the price tag on the correctness, and the size of the gap that remains to be closed.
+### The down's fused kernel is on by default now, and it is worth 1.08x
+
+The ty40 down branch has carried a q8-activation fused kernel (`wubu_iq_rows(40, ...)`, AVX2 `dot1_nvfp4`) since before this
+work, behind `IN2_EXPERT_Q8`, and its own comment said what was missing: *"Enabling by default needs the oracle gate re-run on THIS
+tree (the 15/15 cited predates the lane work)."* That re-run is now possible because the lane is fixed, and it passes:
+
+    GATE default f32 lane                    PASS 15/15
+    GATE f32 lane + IN2_EXPERT_Q8            PASS 15/15
+    GATE new default (both kernels on)       PASS 15/15   (twice)
+    GATE IN2_NO_EXPERT_Q8 (f32 row dot)      PASS 15/15
+
+Steady state, same run, alternating:
+
+    new default (fused down + f32 lane)   93.0 ms/tok = 10.76 tok/s
+    IN2_NO_EXPERT_Q8 (f32 row dot)       100.6 ms/tok =  9.94 tok/s
+
+**1.08x**, consistent with the 1.125x the interleaved pair gave a few minutes earlier. The default is flipped to the fused kernel
+with `IN2_NO_EXPERT_Q8` as the opt-out -- the name the file's own comment always claimed existed.
+
+Why this was safe to flip and the earlier 2.9x component figure was not the question: the line that matters is not the component
+speedup but whether the oracle still passes, and it does, twice, on this tree. The activation quantisation inside that kernel is
+int8 per 32 elements, which is the class of change that broke the gate_up lane -- but the down tolerates it (`IN2_NO_GPU=1
+IN2_EXPERT_Q8=1` passed 15/15 long before this) because it feeds a residual sum rather than a non-linearity.
+
+**Registry note:** `src/wubu_nvfp4_q8.c` (`nvfp4_quant_act16` + `nvfp4_dot_q8`, a faithful port of ggml's
+`ggml_vec_dot_nvfp4_q8_0`, `quants.c:1086`) solves the same problem as the `dot1_nvfp4` kernel that is now wired through
+`wubu_iq_rows(40, ...)`. Two owners for one concern: it is marked SUPERSEDED rather than deleted, and it is not wired. If the
+wired kernel ever needs replacing, that file is the port with the instruction-count argument written out.
+
+**Census, for the record**, over 20 tokens on the f32-lane build: `nvfp4 calls=7447403 elems=8574265728 avg_len=1151`,
+`cpu_rows_total=5119232`, `vk_subs=3046 vk_waits=3046 wait_wall=1.15s per_rt=378us`, and `iq_slot 42=0 nvfp4_40=0` -- the GPU
+lanes for ty40/ty42 have still never run. The down is entirely CPU work at 372k per-row calls per token; that is what the fused
+kernel cuts, and it is why the win is 8 % and not 3x -- the per-row call overhead is shared with the row loop that remains.
+
+Progress against llama.cpp's `tg128 20.44`: 9.41 -> 10.76 tok/s, a gap of 1.90x. The gate_up region lane (3.472 s of thread-time
+per 40 tokens, versus 1.330 s for the down) is now the biggest single item, and `per_rt=378us` per dispatch over ~76 dispatches
+per token is where most of it goes.

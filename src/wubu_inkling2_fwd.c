@@ -3015,7 +3015,7 @@ if (t && t->info && t->info->ggml_type == 19 && n_out > 0 && n_in > 0
                      * to end-to-end, which is what a 91.9%-of-expert-time component at 2.9x should look like once the rest of the step
                      * sits in front of it. Logit moves 24.5231 -> 24.4701 at n=8 and 23.0697 -> 22.6624 at n=128, argmax unchanged at
                      * both. Enabling by default needs the oracle gate re-run on THIS tree (the 15/15 cited predates the lane work). */
-                    if (getenv("IN2_EXPERT_Q8") != NULL) {
+                    if (getenv("IN2_NO_EXPERT_Q8") == NULL) {   /* DEFAULT ON: re-gated on this tree, see the note above */
                         const int nab = (int)(n_in / 32);
                         in2_q8_0_blk *actq = (in2_q8_0_blk *)mv_alloc((size_t)nab * sizeof(in2_q8_0_blk));
                         if (actq) {
@@ -3092,7 +3092,7 @@ if (t && t->info && t->info->ggml_type == 19 && n_out > 0 && n_in > 0
                      * to end-to-end, which is what a 91.9%-of-expert-time component at 2.9x should look like once the rest of the step
                      * sits in front of it. Logit moves 24.5231 -> 24.4701 at n=8 and 23.0697 -> 22.6624 at n=128, argmax unchanged at
                      * both. Enabling by default needs the oracle gate re-run on THIS tree (the 15/15 cited predates the lane work). */
-                    if (getenv("IN2_EXPERT_Q8") != NULL) {
+                    if (getenv("IN2_NO_EXPERT_Q8") == NULL) {   /* DEFAULT ON: re-gated on this tree, see the note above */
                         const int nab = (int)(n_in / 32);
                         in2_q8_0_blk *actq = (in2_q8_0_blk *)mv_alloc((size_t)nab * sizeof(in2_q8_0_blk));
                         if (actq) {
