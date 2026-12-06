@@ -29,37 +29,12 @@ BUDGET = ROOT / "docs" / "quant-literal-budget.json"
 # numbers are scored: a bare 2 or 4 is arithmetic, not geometry.
 GEOMETRY = {18, 34, 50, 56, 66, 74, 82, 84, 98, 110, 136, 144, 176, 210, 256, 292}
 
-SCOPE = [
-    "src/quantized_dot_generic.c",
-    "src/quantized_matmul.c",
-    "src/wubu_vecdot_iq3_xxs.c",
-    "src/wubu_vecdot_iq4_xs.c",
-    "src/wubu_dequant_fp4.c",
-    "src/wubu_act_quant.c",
-    "src/wubu_q4k_m.c",
-    "src/safetensors_reader.c",
-    "src/wubu_sd_ops.c",
-    # The Vulkan lane and the MoE host path carry block geometry too: slot tables, expert caps, position counts. They were
-    # outside this budget, so a literal added there was invisible to the only check that can see it.
-    "src/wubu_vk_lane.c",
-    "src/wubu_inkling2_fwd.c",
-    # Wave 2 (2026-12-06): the remaining quant-adjacent modules. Their literals were
-    # invisible to this budget until the tree-wide scan found 454 scored hits outside
-    # the original scope; the quant-geometry ones are fixed here, the rest (name
-    # buffers, model dims) are triaged in docs/HARDCODING-CENSUS.md.
-    "src/gguf_reader.c",
-    "src/dequant_iq2_xxs.c",
-    "src/wubu_k_repack.c",
-    "src/wubu_iq2_panel.c",
-    "src/wubu_q8_dot.c",
-    "src/wubu_q2_0_q8.c",
-    "src/wubu_gemm_tandem.c",
-    "src/wubu_vecdot_iq.c",
-    "src/quantized_matmul_fixed.c",
-    "src/wubu_iq_c11.c",
-    "src/wubu_tensor_store.c",
-    "src/wubu_vk_gemm_i8.c",
-]
+# Wave 3 (2026-12-06): scope is now every top-level src/*.c. The hand list below
+# (waves 1-2) missed files that carry the same literals -- 297 scored hits in 92
+# files sat outside it. Top-level glob excludes the quarantine subdirs by
+# construction. New files enter the budget at their current count and the
+# ratchet only moves down from there.
+SCOPE = sorted("src/" + p.name for p in (ROOT / "src").glob("*.c"))
 
 
 def strip_comments_and_strings(text: str) -> str:
