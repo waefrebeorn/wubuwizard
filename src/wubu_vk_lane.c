@@ -1019,16 +1019,23 @@ static void quant_act(const float *x, int nblk) { quant_act_at(x, nblk, 0, 0); }
  * simply left unwritten -- the f32 shader does not declare it. */
 static int iq_a32_ty(int ty)
 {
-    return getenv("IN2_GRP_A32") != NULL && (ty == GGML_TYPE_IQ1_S || ty == GGML_TYPE_IQ2_XXS);
+    /* DEFAULT ON. The f32 activation is the oracle-exact configuration: with all four gate_up types on it the gate passes
+     * 15/15 and GRPPARITY sits at 2e-7, where the int8 lane sat at 1.2e-2 and failed from the fourth token. The int8 lane
+     * is kept, not deleted, behind IN2_GRP_Q8 for measurement and for the bandwidth case on a GPU that cannot afford the
+     * 4x activation traffic. */
+    return getenv("IN2_GRP_Q8") == NULL
+        && (ty == GGML_TYPE_IQ1_S || ty == GGML_TYPE_IQ2_XXS || ty == GGML_TYPE_IQ2_XS || ty == GGML_TYPE_IQ2_S);
 }
 static int iq_a32_slot(int slot)
 {
-    return getenv("IN2_GRP_A32") != NULL && (slot == 3 || slot == 0);   /* 3 = iq1s, 0 = iq2 (IQ2_XXS) */
+    return getenv("IN2_GRP_Q8") == NULL && (slot == 3 || slot == 0 || slot == 1 || slot == 2);   /* 3=iq1s, 0=iq2, 1=iq2xs, 2=iq2s */
 }
 static const char *iq_spv_a32(int slot)
 {
     if (!iq_a32_slot(slot)) return IQ_SPV(slot);
-    return slot == 3 ? "shaders/iq1s_group_f32.spv" : "shaders/iq2_group_f32.spv";
+    if (slot == 3) return "shaders/iq1s_group_f32.spv";
+    if (slot == 0) return "shaders/iq2_group_f32.spv";
+    return slot == 1 ? "shaders/iq2xs_group_f32.spv" : "shaders/iq2s_group_f32.spv";
 }
 static void act_f32_at(const float *x, int n, int foff)
 {

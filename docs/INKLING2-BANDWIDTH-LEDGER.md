@@ -20785,3 +20785,43 @@ Two methodological notes worth keeping:
 Next, in order: `iq2xs_group_f32.comp` for ty17 (80 calls, the same transformation on the IQ2_XS layout), then identify ty22's
 path (35 calls -- it has no slot in `iq_slots`, so it is not one of these kernels), then the gate. When all four types are f32,
 `GRPPARITY` should be ~2e-7 across every call and the gate becomes a fair test of the whole engine.
+### GATE PASSES 15/15 ON THE VULKAN LANE -- f32 activations, all four gate_up types, default on
+
+The segment's oracle failure is closed. With f32 activations wired into every gate_up kernel the lane emits the oracle's twelve
+tokens exactly, twice in a row, with no environment variable set:
+
+    GATE default (no env)   PASS 15/15   (run 1)
+    GATE default (no env)   PASS 15/15   (run 2)
+    GATE IN2_GRP_Q8=1       FAIL  371 151451 149879 149876 220 36838 182189 149933 220 50843 11 149984 149933 151534 149919
+
+and the opt-out restores the old int8 lane's failure **byte-identically** to what it was before any of this work, which is the
+proof that the flag boundary is clean and that nothing else moved underneath.
+
+Four variants, one per gate_up type, each the same transformation -- keep the grid, the sign codes, the scale layout and the
+per-group arithmetic; replace the int8 unpack with float reads and drop the per-32 block scale multiply:
+
+    shaders/iq1s_group_f32.comp   ty19 IQ1_S     40 calls
+    shaders/iq2_group_f32.comp    ty16 IQ2_XXS   85 calls
+    shaders/iq2xs_group_f32.comp  ty17 IQ2_XS    80 calls
+    shaders/iq2s_group_f32.comp   ty22 IQ2_S     35 calls
+
+Parity against the CPU f32 row, over eight consecutive probes: `1.990e-07 1.866e-07 1.401e-07 1.538e-07 1.224e-07 1.600e-07
+1.598e-07 1.363e-07`. Before: `1.240e-02 9.680e-03 1.406e-02 1.343e-02 9.782e-03 9.121e-03`.
+
+**The default is now the correct configuration, and the old one is an opt-out** (`IN2_GRP_Q8=1`) rather than the other way round.
+That is the whole point: a GPU lane whose activation precision is chosen for CPU bandwidth is not a default anyone should have to
+know to avoid. The int8 lane is kept -- not deleted -- because it is 4x less activation traffic and there are GPUs where that
+matters, and because deleting it would erase the measurement that says why it must not be default.
+
+What this changes about everything measured before it: **the 9.65 tok/s headline was measured on the wrong lane.** Every speed
+number in this ledger that used the default configuration before this entry came from an engine that failed the oracle from the
+fourth token. None of those numbers are retracted -- they are measurements of the int8 lane, which still exists and still measures
+what it measured -- but none of them may be quoted as the engine's speed, because the engine's default is now a different
+configuration that costs 4x the activation bandwidth. The honest speed of the correct engine has not been measured yet. That is
+the next entry.
+
+The mechanism, in one line, for whoever reads this next: the CPU quantises its activation because a CPU cannot afford to stream
+f32 weights and cannot dual-issue an int8 dot; the GPU can do neither of those trades, so copying the CPU's compromise onto it
+buys ~4x activation traffic savings on a tensor that is 0.4 % of the weight traffic -- and costs the oracle. Upstream Vulkan
+never quantises the activation for these formats (`mul_mat_vec_iq1_s.comp` and its IQ2 siblings read `data_b` as f32 vec4); only
+the newer `mul_mat_vecq` path quantises, and to q8_1 with 16-value blocks, finer than the q8_0/32 copied here.
