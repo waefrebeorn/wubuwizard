@@ -14,6 +14,7 @@
  * is where the speedup comes from, not the kernel alone.
  */
 #include "wubu_iq2q8.h"
+#include "gguf_reader.h"   /* gguf_block_elems: Q8_K geometry is the reader's to state */
 #include "wubu_f16_bits.h"
 #include <math.h>
 #include <string.h>
@@ -55,19 +56,20 @@ float in2_f16_to_f32(uint16_t h)
  * extreme maps to negative quants and a negative scale; the product is unchanged but the bit pattern matches. */
 void in2_q8k_quantise(const float *x, int64_t n_groups, in2_q8k_blk *out)
 {
+    const int QK = gguf_block_elems(GGML_TYPE_Q8_K);
     for (int64_t b = 0; b < n_groups; ++b) {
-        const float *xb = x + b * 256;
+        const float *xb = x + b * QK;
         in2_q8k_blk *y = &out[b];
         float amax = 0.0f, maxv = 0.0f;
-        for (int j = 0; j < 256; ++j) {
+        for (int j = 0; j < QK; ++j) {
             const float a = fabsf(xb[j]);
             if (a > amax) { amax = a; maxv = xb[j]; }
         }
-        if (amax == 0.0f) { y->d = 0.0f; memset(y->qs, 0, 256); memset(y->bsums, 0, 32); continue; }
+        if (amax == 0.0f) { y->d = 0.0f; memset(y->qs, 0, (size_t) QK); memset(y->bsums, 0, 32); continue; }
         const float iscale = -127.0f / maxv;   /* ggml uses 127, not 128: at 128 every |q| runs 128/127 too small
                                                 * and d comes out 0.8% off, which the parity test caught */
         y->d = 1.0f / iscale;
-        for (int j = 0; j < 256; ++j) {
+        for (int j = 0; j < QK; ++j) {
             const float v = iscale * xb[j];
             int q = (int)(v < 0.0f ? v - 0.5f : v + 0.5f);
             if (q > 127) q = 127;

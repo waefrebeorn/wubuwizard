@@ -9,6 +9,7 @@
 #include "wubu_vecdot_iq3_xxs.h"
 #include "wubu_f16_bits.h"
 #include "gguf_reader.h"
+#include "wubu_quant_geom.h"   /* grid cardinality: compile-time, owned there */
 
 #include <stdint.h>
 #include <string.h>
@@ -36,7 +37,7 @@ static const uint8_t ksigns_iq2xs[128] = {
     120, 249, 250, 123, 252, 125, 126, 255,
 };
 
-static const uint32_t iq3xxs_grid[256] = {
+static const uint32_t iq3xxs_grid[WUBU_GRID_ENTRIES] = {
     0x04040404, 0x04040414, 0x04040424, 0x04040c0c, 0x04040c1c, 0x04040c3e, 0x04041404, 0x04041414,
     0x04041c0c, 0x04042414, 0x04043e1c, 0x04043e2c, 0x040c040c, 0x040c041c, 0x040c0c04, 0x040c0c14,
     0x040c140c, 0x040c142c, 0x040c1c04, 0x040c1c14, 0x040c240c, 0x040c2c24, 0x040c3e04, 0x04140404,
@@ -80,12 +81,12 @@ float wubu_vec_dot_iq3_xxs_q8_K(const void *vx, const void *vy, int n)
 {
     const uint8_t *x = (const uint8_t *)vx;
     const uint8_t *y = (const uint8_t *)vy;
-    const int nb = n / 256;
+    const int nb = n / gguf_block_elems(GGML_TYPE_IQ3_XXS);
     float sumf = 0.0f;
 
     for (int i = 0; i < nb; ++i) {
-        const uint8_t *xb = x + (size_t)i * 98;
-        const uint8_t *yb = y + (size_t)i * 292;
+        const uint8_t *xb = x + (size_t)i * (size_t) gguf_block_bytes(GGML_TYPE_IQ3_XXS);
+        const uint8_t *yb = y + (size_t)i * (size_t) gguf_block_bytes(GGML_TYPE_Q8_K);
 
         const float dx = wubu_f16_to_f32(wubu_f16_from_bytes(xb, 0));
         float dy;

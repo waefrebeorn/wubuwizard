@@ -36,7 +36,7 @@ float wubu_vec_dot_iq4_xs_q8_K(const void *vx, const void *vy, int n)
 
     for (int ibl = 0; ibl < nb; ++ibl) {
         const uint8_t *xb = x + (size_t)ibl * gguf_block_bytes(GGML_TYPE_IQ4_XS);
-        const uint8_t *yb = y + (size_t)ibl * 292;
+        const uint8_t *yb = y + (size_t)ibl * (size_t) gguf_block_bytes(GGML_TYPE_Q8_K);
 
         const float d4d8 = wubu_f16_to_f32(wubu_f16_from_bytes(xb, 0)) * *(const float *)yb;
 

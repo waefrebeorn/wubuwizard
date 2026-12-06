@@ -429,6 +429,7 @@
   "include/wubu_q4k_m.h": 69,
   "include/wubu_q8.h": 19,
   "include/wubu_q8_dot.h": 40,
+  "include/wubu_quant_geom.h": 20,
   "include/wubu_quant_selector.h": 18,
   "include/wubu_quantkv.h": 26,
   "include/wubu_qwen35.h": 107,
@@ -2287,5 +2288,5 @@
   "tools/wubu_tokenc.c": 106,
   "tools/wubu_train_cli.c": 613
  },
- "total": 279623
+ "total": 279643
 }

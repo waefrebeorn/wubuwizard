@@ -59,13 +59,16 @@ static float e8m0_to_f32(uint8_t e)
     return 1.0f / (float)(1u << (ex < -30 ? 30 : -ex));
 }
 
+/* Block bytes composed from their layout parts (scales + code); gguf_raw_size forwards 39/40/42 here. */
+enum { FP4_MX_BLOCK_BYTES = 1 + 16, FP4_NV_BLOCK_BYTES = 4 + 32, FP4_Q2_BLOCK_BYTES = 2 + 16 };
+
 long wubu_fp4_raw_size(int ggml_type, long n_elems)
 {
     if (n_elems <= 0) return -1;
     switch (ggml_type) {
-    case 39: return ((n_elems + 31) / 32) * 17;   /* MXFP4: 1 scale + 16 data   */
-    case 40: return ((n_elems + 63) / 64) * 36;   /* NVFP4: 4 scales + 32 data  */
-    case 42: return ((n_elems + 63) / 64) * 18;   /* Q2_0:  fp16 d + 16 data    */
+    case 39: return ((n_elems + 31) / 32) * FP4_MX_BLOCK_BYTES;   /* MXFP4: 1 scale + 16 data   */
+    case 40: return ((n_elems + 63) / 64) * FP4_NV_BLOCK_BYTES;   /* NVFP4: 4 scales + 32 data  */
+    case 42: return ((n_elems + 63) / 64) * FP4_Q2_BLOCK_BYTES;   /* Q2_0:  fp16 d + 16 data    */
     default: return -1;
     }
 }
@@ -218,7 +221,7 @@ static void dot_row_q2_0_ref(const unsigned char *data, const float *x, long n_e
     const long nb = (n_elems + 63) / 64;
     double acc = 0.0;
     for (long b = 0; b < nb; ++b) {
-        const unsigned char *blk = data + b * 18;
+        const unsigned char *blk = data + b * FP4_Q2_BLOCK_BYTES;
         uint16_t d_bits = 0;
         d_bits = wubu_f16_from_bytes((const uint8_t *)(blk), 0);
         const float d = f16_to_f32(d_bits);
@@ -253,7 +256,7 @@ static void dot_row_q2_0_avx2(const unsigned char *data, const float *x, long n_
     const long nb = n_elems / 64;
     float total = 0.0f;
     for (long b = 0; b < nb; ++b) {
-        const unsigned char *blk = data + b * 18;
+        const unsigned char *blk = data + b * FP4_Q2_BLOCK_BYTES;
         uint16_t d_bits = 0;
         d_bits = wubu_f16_from_bytes((const uint8_t *)(blk), 0);
         const float d = f16_to_f32(d_bits);
@@ -273,7 +276,7 @@ static void dot_row_q2_0_avx2(const unsigned char *data, const float *x, long n_
     }
     /* tail that does not fill a whole 64-element block */
     for (long i = nb * 64; i < n_elems; ++i) {
-        const unsigned char *blk = data + (i / 64) * 18;
+        const unsigned char *blk = data + (i / 64) * FP4_Q2_BLOCK_BYTES;
         uint16_t d_bits = 0;
         d_bits = wubu_f16_from_bytes((const uint8_t *)(blk), 0);
         const unsigned char q = (unsigned char)((blk[2 + ((i % 64) >> 2)] >> (((i % 64) & 3) * 2)) & 0x03u);
@@ -298,7 +301,7 @@ void dequantize_row_q2_0(const unsigned char *data, float *output, long n_elems)
 {
     const long nb = (n_elems + 63) / 64;
     for (long b = 0; b < nb; ++b) {
-        const unsigned char *blk = data + b * 18;
+        const unsigned char *blk = data + b * FP4_Q2_BLOCK_BYTES;
         uint16_t d_bits = 0;
         d_bits = wubu_f16_from_bytes((const uint8_t *)(blk), 0);
         const float d = f16_to_f32(d_bits);
