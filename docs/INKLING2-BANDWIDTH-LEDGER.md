@@ -21956,3 +21956,30 @@ changes no pipeline layout and no existing shader -- asserted in the generator r
 in the raw kernel is `48`, and that is shader structure (3 `uvec4`), not a file-format fact.
 
 Recompiled after the change: **40,008-byte SPIR-V module, no diagnostics.**
+### Why the raw kernel is not wired yet: pc field 3 is already spoken for, per dispatch site
+
+The kernel compiles and holds no format literal, but wiring it needs a dispatch entry, and the push-constant blocks are
+**not** uniform. Every site declares its own 16-byte struct:
+
+    :1587  { uint32_t n_rows, nblk_, n_out_,  ybase; }
+    :1664  { uint32_t n_rows, nblk,  xbase,   ybase; }
+    :1779  { uint32_t n_rows, nblk_, n_out_,  n_pos_; }
+    :1848  { uint32_t n_rows, nblk,  xbase,   ybase; }
+    :1924  { uint32_t n_rows, nblk,  nt,      n_in;  }
+    :2186  { uint32_t n_rows, nblk_, n_out_,  ybase; }
+
+The packed IQ shaders read only the first two, so the last 8 bytes are free *at the layout level* (`iq_pc_bytes()` = 64)
+but **already occupied with different meanings** at each site. So `pc.bb` cannot ride along: on one path field 3 is `n_out`,
+on another `xbase`, on another `n_in`. Reusing it would hand the raw kernel a row count as a block stride -- the same class
+of mistake as flipping `in2_gpu_state` and entering a CUDA branch: it would run, and produce garbage.
+
+That leaves three honest options, none of them a five-minute edit:
+
+1. **Give the raw kernel its own dispatch entry** -- correct, and the only option if it stays a distinct kernel.
+2. **Append a 5th field** to every pc struct (20 B, still inside 64) so `bb` is unambiguous -- touches six sites, all of
+   which must be rebuilt and re-gated.
+3. **Drop `pc.bb`** and let the kernel derive the stride from a bound buffer size, which Vulkan does not expose to a
+   shader -- not possible.
+
+The kernel is therefore banked as a compiled leaf, not as a live path. The next change is option 1, and it is a
+dispatch-entry change, not a parameter tweak -- which is worth knowing before starting it.
