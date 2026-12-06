@@ -20231,3 +20231,38 @@ below 1e-3 at every layer, then `IN2_DUMP_MOE` L00 below 1e-4, then force-versus
 Until that lands, the honest statement of the 1.90x is: **1.90x, with a measured 0.97-1.41 % activation-precision floor that the
 unbatched path does not pay** -- so it is a speed/precision trade, not a free win, and the trade is only worth taking once the
 activation carries more bits.
+### What the probes pin down, and the one thing they do not
+
+Two more experiments, both of which came back empty, and both are worth recording so the next attempt does not repeat them.
+
+**`IN2_NT_LOOPQ` -- route every position through `in2_matvec_quant` itself instead of the staged `_nt` vector path.**
+
+    force           1.52 s  logit 24.3082
+    force + LOOPQ   1.53 s  logit 24.3082      (two pairs, identical)
+
+No change. Together with `IN2_NT_LOOPMT` (also no change) this says the expert-major path's gate_up at layer 0 is NOT coming
+through `in2_matvec_quant_nt` at all -- otherwise replacing that call wholesale with the single-position kernel would have moved
+something. The `_nt` call at `:6982` is therefore a fallback on this path, and the live gate_up is somewhere else (the lane).
+
+**The gathered-activation dump.** Comparing `Xe` against the region's `x` gave maxrel 7.3e-01, but the comparison is invalid: the
+region dumps 8 x 2304 floats (all eight prefix tokens) while the expert-major dump holds 2304 (one gathered bucket, nb = 1 for
+that expert). It is the wrong token, not a wrong number. Recorded so nobody reads that 0.73 as a defect.
+
+What the measurements DO pin down, unchanged:
+
+- the delta is 1.786e-02 at the first MoE layer and grows to 3.759e-01;
+- the DOWN output for the same expert differs 1.20-1.71 %, and the ACTIVATION 1.05-1.62 %;
+- `in2_expert_act` is shared, so the divergence is upstream of it, in the gate_up row;
+- `in2_matvec_quant` and `in2_matvec_quant_mt` are bit-identical on the down (maxabs 0.0, five experts);
+- the tree's own `IN2_GRP_PARITY` puts the LANE's grouped gate_up row 0.97-1.41 % from the CPU's f32 row, and the probe's own
+  comment attributes that to q8_K activation staging on the card against f32 on the host.
+
+The delta and the lane's measured row error are the same number, and the batch path's gate_up is the lane's. That is the account:
+one floor, inherited. The fix remains what it was -- **carry f16/f32 activations in the lane's group kernel** -- and the reason
+`IN2_NT_LOOPQ` did not change the logit is that the path it patched is not the one that runs.
+
+Next concrete step is the kernel change itself rather than another probe: the lane's activation stage writes q8_K
+(`in2_q8k_quantise` at the call site) and `iq1s_group.comp` reads it as int8 with per-32 block scales. f16 changes both ends and
+the arithmetic in `g8()` from integer madd to float FMA, and it is the one change that simultaneously closes `GRPPARITY` (gate:
+rel below 1e-3), closes `IN2_DUMP_MOE` L00 (gate: below 1e-4), and makes the 1.90x admissible (gate: force == base to four
+decimals). It is also what upstream does structurally, by compiling `mul_mat_vec` once per `DATA_A` activation type.
