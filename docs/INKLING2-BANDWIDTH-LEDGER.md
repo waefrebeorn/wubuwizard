@@ -21041,3 +21041,49 @@ Next, and it is a host-path question rather than a shader one: what does `wubu_v
 serialises with the rest of the queue. `per_rt` rising from 378 us to 2595 us for **every** dispatch in the run, not just the
 NVFP4 ones, says the queue is being stalled by something that lane does -- which is a different and more tractable suspect than
 the kernel.
+### The peer result is speculative decoding, our model has no draft head, and the VRAM-budget theory is refuted
+
+Two pointers from the user, both dated 2026-12-05, and one refuted hypothesis of my own. Recorded in the order they matter.
+
+**1. A peer is at 1,083 tok/s on one GPU, and the multiplier is speculative decoding.** selzer25: *"We made Qwen 4 35B run at
+1,083 tok/s on a single RTX 5090. Day one: 198 tok/s. 24 versions later: 1,083 tok/s end-to-end for one user, 5.46x faster.
+It's a 35B MoE (3B active per token), and lossless speculative decoding keeps full-model quality."* That is a 5.46x from
+speculation on a MoE, i.e. the same class of win as everything left in this ledger's speed plan combined -- and it is not a
+kernel change at all.
+
+**2. Inkling-2 Mini cannot self-draft.** Parsed the GGUF header directly (v3, 744 tensors, 63 kv): layer indices run 0..23 and
+there are **no** `mtp` / `nextn` / `eh_proj` / `shared_head` / `draft` tensors. So the model ships no multi-token-prediction head,
+and the "use the model's own MTP head" route that makes speculation nearly free on Qwen4-style checkpoints is closed here. That
+leaves two draft sources: a small separate draft model, or **prompt-lookup (n-gram) self-drafting**, which needs no second set of
+weights and is lossless under the same rejection rule.
+
+**3. The tree already owns the machinery and the engine does not call it.** `include/hedged_spec.h` implements precisely the
+lossless scheme the thread describes -- draft proposes N candidates, accept with `min(1, p_target/p_draft)`, sample a bonus from
+the residual when p_target > p_draft. Alongside it: `src/wubu_draft_kv.c`, Makefile `EG-25a` (Sequoia-style draft-length sizing),
+`EG-38` (page-owning radix with draft-state rollback), `EG-40` (invalidated-KV draft verification). The only caller of
+`hedged_spec.h` in the tree is `tools/test_cpu_timing.c`. **The engine sits on top of a speculative-decoding stack it never uses**,
+which is the registry rule's exact failure mode: built, not wired.
+
+**4. My VRAM-residency theory is refuted by its own test.** The NVFP4 down lane and the general cache suggested a byte-budget
+thrash (5500 MB default, `WUBU_VK_BUDGET_MB`, FIFO eviction over a 24-layer cycle). Raised it and measured:
+
+    budget 5500 (default)  84.7 ms/tok
+    budget 6800            87.5 ms/tok
+    budget 7400            91.3 ms/tok
+    budget 5500 (again)    87.0 ms/tok
+
+No gain, and the trend is slightly negative. The cache budget is **not** what limits decode, so the PCIe-streaming story I was
+building does not hold. Good to have tested it before writing it down as a cause -- this is the second time this session a
+plausible mechanism (activation bandwidth, then submission latency, then residency) was refuted by the measurement that should
+have come first.
+
+**5. The second pointer is a quality technique, not a speed one:** 0xBakeer's *Looped Qwen4-35B-A3B* -- a 35 MB plug-in that loops
+the middle layers three times, claimed +7.1 % on hard science/math and up to 26 % fewer thinking tokens with no weights changed.
+Not an engine speed lever; it belongs to the model side (wubuwizard), and "26 % fewer thinking tokens" is a real end-to-end win
+if it transfers. Filed there, not here.
+
+**Priority, restated by the evidence:** speculation is the 5.46x class of win and the tree already has the acceptance rule, the
+draft-KV rollback and the verification scaffolds. Prompt-lookup drafting is the path that needs no new weights and no new model
+file, and it is where the next work goes. The kernel-level items (load-bound f32 activation staging, dispatch fusion) stay on the
+list but they are worth single-digit percentages, and this ledger now has three measurements saying the big number is not in the
+kernel.
