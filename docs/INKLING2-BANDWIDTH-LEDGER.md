@@ -21548,3 +21548,43 @@ the mode is *distribution*-lossless at best, never byte-identical.
 the expert gather and the serial conv dominate and neither gets cheaper by adding positions. Two ways forward, both
 measurable: make the batched step cheaper (the real prize -- it helps prefill too), or make the drafter right often enough
 that ~1 verify yields 2+ tokens, which needs input-grounded prompts rather than a suffix match on a 76-token history.
+### Correction: the batch buys ~1.1x at B=4, not 2.5x -- BATCHSPEED's own sequential arm is contaminated
+
+Where the 93 ms actually goes (`IN2_PHASE=1`, 29-token prompt + 24 generated, 53 position-forwards):
+
+    PHASE8 mix=0.029 q=0.518 kv=0.261 relsink=0.098 attn=0.354 gate_wo=0.583 resconv=0.028 mlp_moe=4.295  (sum 6.164 s)
+    VKLANE dispatch=2278 resident_hits=4646 uploads=80 upload=0.276 s dispatch_time=0.111 s
+
+mlp_moe is **70 %** of the compute, then gate_wo 9.5 %, q 8.4 %, attn 5.7 %, kv 4.2 %. At n_tok=1 these counters track
+wall time ~1:1, so this split is usable. Decode is MoE-bound, exactly as the ledger said.
+
+**The batching ratio in this ledger was wrong.** `BATCHSPEED` prints `batched`, `seq` and their ratio, and the ratio is what
+earlier entries quoted (2.96x / 2.31x / 1.96x). Measured again across B:
+
+    B=2   batched 100.44 ms/tok    seq arm 262.75   probe ratio 2.62x
+    B=4   batched  84.35           seq arm 210.37   probe ratio 2.49x
+    B=8   batched  73.76           seq arm 132.02   probe ratio 1.79x
+    B=16  batched  62.71           seq arm 115.54   probe ratio 1.84x
+
+The `seq` column is not the baseline: it runs **after** the batched arm has already written rows at `p0..p0+B-1`, so it
+re-forwards positions the batch just touched, at 115-263 ms/tok against the independently measured **93 ms/token**. Against
+93 the batched column is:
+
+    B=2  0.93x      B=4  1.10x      B=8  1.26x      B=16  1.48x
+
+So a batch of four buys **1.1x**, and even sixteen only 1.5x. The 2.5-3x figures were the instrument dividing by its own
+damaged arm. (`IN2_ROWS_GPU=1`, the multi-token lane submission at `:9392`, was also tried and is *slightly worse*:
+77.7 vs 75.0 ms/tok at B=4.)
+
+**What that does to speculation, in arithmetic.** A 5-position verify at ~85 ms/token costs ~425 ms and advances 1.2 tokens
+at the acceptance measured last entry, i.e. ~354 ms/token against 93 -- a 3.8x loss, which is why `IN2_LOOKUP` loses. To
+break even at K=4 the accept rule needs **>4.6 tokens per verify**, i.e. ~92 % of drafts correct. Suffix n-grams on
+open-ended prose cannot do that; input-grounded copy work or a real draft model can. The lever is therefore **not** the
+drafter, and **not** batching as it stands: it is making one position cheaper, and 70 % of it is MoE.
+
+**Two of my own errors, recorded.** (1) I claimed "MoE amortises 2.8x at B=4" by comparing `in2_phase[7]` from a plain run
+against the probe's `moe` column -- two instruments, two conditions, no shared baseline. Re-measured inside one run the MoE
+column reads **0.99x**, i.e. no measurable amortisation. (2) I added a `BATCHPHASE` gauge to split the batch by phase; it
+reported 212 ms/tok of phases against an 85 ms/tok wall, because those counters double-count on the n_tok>1 path (they are
+~1:1 at n_tok=1). The gauge was removed and `tools/inkling_gen.c` is byte-identical to its committed state; a per-phase
+batch split needs a different instrument, and until one exists the honest per-phase statement is only about n_tok=1.
