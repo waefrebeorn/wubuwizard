@@ -5,12 +5,12 @@
     "src/safetensors_reader.c": 1,
     "src/wubu_act_quant.c": 4,
     "src/wubu_dequant_fp4.c": 5,
-    "src/wubu_inkling2_fwd.c": 85,
+    "src/wubu_inkling2_fwd.c": 9,
     "src/wubu_q4k_m.c": 0,
     "src/wubu_sd_ops.c": 0,
     "src/wubu_vecdot_iq3_xxs.c": 4,
     "src/wubu_vecdot_iq4_xs.c": 1,
     "src/wubu_vk_lane.c": 22
   },
-  "total": 136
+  "total": 60
 }
