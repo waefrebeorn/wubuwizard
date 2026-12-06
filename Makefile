@@ -519,6 +519,9 @@ src/gpu_output_proj.o: src/gpu_output_proj.cu include/gpu_output_proj.h
 src/wubu_model_gpu.o: src/wubu_model_gpu.cu include/wubu_model.h include/cuda_kernels.h include/bench.h
 	$(NVCC) $(NVCC_FLAGS) -c -o $@ $<
 
+src/wubu_cuda_gemm.o: src/wubu_cuda_gemm.cu
+	$(NVCC) $(NVCC_FLAGS) -c -o $@ $<
+
 src/gpu_quant_matmul.o: src/gpu_quant_matmul.cu include/gpu_quant_matmul.h include/gguf_reader.h
 	$(NVCC) $(NVCC_FLAGS) -c -o $@ $<
 
@@ -804,7 +807,7 @@ train_integrated: tools/train_integrated.c $(MODEL_OBJ) src/wubu_tokenizer.o $(C
 infer_text: tools/infer_text.c $(MODEL_OBJ) src/wubu_tokenizer.o src/bench.o $(CUDA_OBJ)
 	$(CC) $(CFLAGS) $(CUDA_INC) -o $@ $^ $(LDFLAGS) $(CUDA_LIBS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lstdc++
 
-infer_text_gpu: tools/infer_text_gpu.c $(MODEL_OBJ) src/wubu_tokenizer.o src/bench.o $(CUDA_OBJ) $(GPU_OBJ)
+infer_text_gpu: tools/infer_text_gpu.c $(MODEL_OBJ) src/wubu_tokenizer.o src/bench.o $(CUDA_OBJ) $(GPU_OBJ) src/wubu_backend.o src/wubu_backend_cuda.o src/wubu_cuda_gemm.o src/wubu_kernel_backends.o
 	$(CC) $(CFLAGS) $(CUDA_INC) -o $@ $^ $(LDFLAGS) $(CUDA_LIBS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lstdc++
 
 test_cuda_kernels: tools/test_cuda_kernels.c $(CORE_OBJ) $(CUDA_OBJ)

@@ -125,7 +125,7 @@ static void moe_exp_fwd(const float*x,const float*gw,const float*uw,const float*
     for(int j=0;j<D_MODEL;j++){float s=0;for(int k=0;k<D_FF;k++)s+=ao[k]*dw[k+j*D_FF];out[j]=s;}
 }
 static void moe_fwd_1tok(const float*x,lm_t*mc,float*out){
-    float scores[256]; wubu_moe_router(x,1,1,mc->router,scores);
+    float scores[256]; wubu_moe_router(x,1,1,mc->router,scores,N_EXPERTS,D_MODEL);
     float sv[256]; for(int e=0;e<N_EXPERTS;e++)sv[e]=1.0f/(1.0f+expf(-scores[e]));
     int tki[8]; float tkw[8];
     for(int k=0;k<N_ACTIVE_EXPTS;k++){int bi=-1;float bv=-1e30f;
@@ -546,7 +546,7 @@ int main(int argc,char**argv){
                 float *gw_ptrs[8], *uw_ptrs[8], *dw_ptrs[8];
                 int eids[8]; float ewgts[8];
                 // Use existing routing logic — re-run moe_fwd_1tok's routing section
-                float scores[256]; wubu_moe_router(h_n,1,1,lm[l].router,scores);
+                float scores[256]; wubu_moe_router(h_n,1,1,lm[l].router,scores,N_EXPERTS,D_MODEL);
                 float sv[256]; for(int e=0;e<N_EXPERTS;e++)sv[e]=1.0f/(1.0f+expf(-scores[e]));
                 int n_active=0;
                 for(int k=0;k<N_ACTIVE_EXPTS;k++){
