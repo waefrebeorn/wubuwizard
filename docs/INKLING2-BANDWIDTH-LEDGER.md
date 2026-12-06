@@ -20266,3 +20266,48 @@ Next concrete step is the kernel change itself rather than another probe: the la
 the arithmetic in `g8()` from integer madd to float FMA, and it is the one change that simultaneously closes `GRPPARITY` (gate:
 rel below 1e-3), closes `IN2_DUMP_MOE` L00 (gate: below 1e-4), and makes the 1.90x admissible (gate: force == base to four
 decimals). It is also what upstream does structurally, by compiling `mul_mat_vec` once per `DATA_A` activation type.
+### CORRECTION: my per-expert dumps compared DIFFERENT TOKENS, so those two numbers are retracted
+
+The expert-major A/B that finally ran clean -- `in2_matvec_quant_nt` against `in2_matvec_quant` on the SAME `Xe`, same expert,
+nb = 1..8:
+
+    GUA e=2  nb=1 maxabs=0.0000e+00  Ge0=-1029.238281  q0=-1029.238281
+    GUA e=21 nb=2 maxabs=0.0000e+00  Ge0=-1634.517090  q0=-1634.517090
+    GUA e=20 nb=3 maxabs=0.0000e+00  Ge0=-18423.679688 q0=-18423.679688
+    GUA e=81 nb=4 maxabs=0.0000e+00  Ge0=21387.025391  q0=21387.025391
+    GUA e=57 nb=8 maxabs=0.0000e+00  Ge0=18703.707031  q0=18703.707031
+    GUA e=18 nb=8 maxabs=0.0000e+00  Ge0=26654.271484  q0=26654.271484
+
+Bit-identical, every bucket size. And the dump sets say why my earlier per-expert comparisons were worthless:
+
+    REGION first-8 experts: 18 21 57 79 100 104 125 126      (token 0's top-8)
+    BATCH  first-8 experts:  2 18 20 21  79  81  95 126      (the layer's token-union)
+
+Different expert sets. The region path visits one token's eight experts; the expert-major path visits the union of all eight
+tokens' experts, so "the first eight visits" are different (token, expert) pairs in the two paths. Keying a dump by expert id
+alone was the error, and it makes these two claims WRONG:
+
+- "the DOWN output for the same expert differs 1.20-1.71 %" -- retracted;
+- "the ACTIVATION differs 1.05-1.62 % for the same expert" -- retracted.
+
+Those differences are between different tokens' hidden states, i.e. ordinary token-to-token variation, not a defect. Both were
+recorded as findings two entries ago; they are not findings.
+
+What remains VALID, and it is a much smaller set:
+
+- `IN2_DUMP_MOE` L00: maxrel 1.786e-02, growing to 3.759e-01 -- the dump writes one output vector per layer at the same index in
+  both runs, so this comparison is sound;
+- `IN2_GRP_PARITY` 0.97-1.41 % -- sound, because the probe builds its reference from the SAME `x + t*d` and the SAME expert;
+  but it only speaks about the LANE's grouped row, and the lane is off in both runs (`gu_np` is opt-in, `IN2_MOE_GPU` unset);
+- every same-input A/B run so far: `quant` vs `mt` on the down -- identical; `nt` vs `quant` on the gate_up -- identical;
+  `LOOPQ` and `LOOPMT` -- no logit change. **All the arithmetic agrees.**
+
+So the 1.786e-02 at L00 is real, and it is NOT in the gate_up row, NOT in the down matvec, NOT in the activation function and NOT
+in the lane (which is disabled). What is left between two bit-identical per-(token,expert) computations is how the eight experts
+are combined: the routing weights themselves (`gs[]`), and the weighted accumulate. Floating-point summation ORDER cannot produce
+1.8 % -- that is ~1e-6 territory -- so the prime suspect is the WEIGHTS: a `gs[]` built differently in the two paths, e.g. one
+indexed by slot and one by expert id. `in2_moe_chain_visit` carries a comment warning about exactly that confusion ("gs is indexed
+by EXPERT ID, not by slot ... which is silent on tok/s and turns the token stream to garbage").
+
+The next instrument is therefore a `gs[]` dump -- 256 floats indexed by expert id, at layer 0, from both paths. That comparison is
+same-index by construction and cannot repeat the mistake above.
