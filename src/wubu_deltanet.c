@@ -45,7 +45,7 @@ void wubu_deltanet_step(wubu_deltanet_state_t *st, int head,
     int hd = st->head_dim;
     float *S = st->S + (size_t)head * hd * hd;
     /* Sk = S · k^T  (the current readout) */
-    float Sk[256];
+    float Sk[WUBU_DELTANET_MAX_DIM];
     for (int i = 0; i < hd; i++) {
         float acc = 0;
         for (int j = 0; j < hd; j++) acc += S[i * hd + j] * k[j];

@@ -6,6 +6,7 @@
 #include "wubu_goal.h"
 
 #define WUBU_GOAL_TEXT_MAX 512
+#define WUBU_GOAL_PROMPT_SLACK 256   /* continuation-prompt boilerplate allowance */
 #define WUBU_GOAL_NOTE_MAX 128
 #define WUBU_GOAL_MAGIC    "WGOAL1\0"
 #define WUBU_GOAL_VERSION  1
@@ -130,7 +131,7 @@ int wubu_goal_should_continue(const wubu_goal_t *g)
 
 const char *wubu_goal_continuation_prompt(const wubu_goal_t *g)
 {
-    static char buf[WUBU_GOAL_TEXT_MAX + 256];
+    static char buf[WUBU_GOAL_TEXT_MAX + WUBU_GOAL_PROMPT_SLACK];
     if (!g) return "";
     snprintf(buf, sizeof(buf),
              "Continue working toward the standing goal: %s\n"

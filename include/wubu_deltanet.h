@@ -21,6 +21,8 @@
 #ifndef WUBU_DELTANET_H
 #define WUBU_DELTANET_H
 
+#define WUBU_DELTANET_MAX_DIM 256   /* delta-rule state scratch capacity */
+
 #include <stdint.h>
 
 /* the fixed state: S is [head_dim, head_dim] per head. */

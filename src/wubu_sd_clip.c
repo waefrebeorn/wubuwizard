@@ -18,6 +18,8 @@
  * uses the whole sequence as K/V, no pooling/projection needed).
  */
 #include "wubu_sd_clip.h"
+#include "wubu_quant_geom.h"
+#include "wubu_tokenizer.h"
 #include "wubu_sd_ops.h"
 #include "gguf_reader.h"
 #include <stdio.h>
@@ -42,7 +44,7 @@ typedef struct {
     char **merges;      /* "a b" strings, sorted by rank (rank = index) */
     int n_merges;
     char **vocab;       /* token string -> id (id = index, 49408 entries) */
-    char byte_to_char[256][5]; /* utf-8 encoded */
+    char byte_to_char[WUBU_BYTE_COUNT][5]; /* utf-8 encoded */
 } clip_bpe_t;
 
 static void bpe_bytes_to_unicode(char (*out)[5]) {
@@ -55,10 +57,10 @@ static void bpe_bytes_to_unicode(char (*out)[5]) {
     for (b = 161; b <= 172; b++) { out[b][0] = (char)b; out[b][1] = 0; bs++; }
     for (b = 174; b <= 255; b++) { out[b][0] = (char)b; out[b][1] = 0; bs++; }
     int n = 0;
-    for (b = 0; b < 256; b++) {
+    for (b = 0; b < WUBU_BYTE_COUNT; b++) {
         if (out[b][0]) continue;
         /* unicode 256+n */
-        unsigned cp = 256 + n++;
+        unsigned cp = WUBU_BYTE_COUNT + n++;
         out[b][0] = (char)(0xC0 | (cp >> 6));
         out[b][1] = (char)(0x80 | (cp & 0x3F));
         out[b][2] = 0;
@@ -514,9 +516,9 @@ int wubu_sd_clip_encode(wubu_sd_clip_t *c, const char *prompt,
         float *hr = hidden + (size_t)t * CLIP_DMODEL;
         /* token embedding row for ids[t] (K=768 per column) */
         if (tok.type == 2) { /* Q4_0: 24 blocks x 18B */
-            const uint8_t *col = (const uint8_t *)tok.ptr + (size_t)ids[t] * 24 * 18;
+            const uint8_t *col = (const uint8_t *)tok.ptr + (size_t) ids[t] * (CLIP_DMODEL / 32) * Q4_0_BLOCK_SIZE;
             for (int b = 0; b < 24; b++) {
-                const uint8_t *blk = col + (size_t)b * 18;
+                const uint8_t *blk = col + (size_t) b * Q4_0_BLOCK_SIZE;
                 float d = wubu_sd_f16_to_f32(*(const uint16_t *)blk);
                 const uint8_t *qs = blk + 2;
                 for (int l = 0; l < 32; l++) {
@@ -530,9 +532,9 @@ int wubu_sd_clip_encode(wubu_sd_clip_t *c, const char *prompt,
         } else { fprintf(stderr, "CLIP: token emb type %d unsupported\n", tok.type); return -1; }
         /* position embedding row t */
         if (pos.type == 2) {
-            const uint8_t *col = (const uint8_t *)pos.ptr + (size_t)t * 24 * 18;
+            const uint8_t *col = (const uint8_t *)pos.ptr + (size_t) t * (CLIP_DMODEL / 32) * Q4_0_BLOCK_SIZE;
             for (int b = 0; b < 24; b++) {
-                const uint8_t *blk = col + (size_t)b * 18;
+                const uint8_t *blk = col + (size_t) b * Q4_0_BLOCK_SIZE;
                 float d = wubu_sd_f16_to_f32(*(const uint16_t *)blk);
                 const uint8_t *qs = blk + 2;
                 for (int l = 0; l < 32; l++) {

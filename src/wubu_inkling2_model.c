@@ -9,6 +9,7 @@
  * model. A partial graph that answers anyway is worse than one that says what it cannot do.
  */
 #include <stdio.h>
+#include "wubu_quant_geom.h"
 #include "wubu_inkling2_mem.h"
 #include <stdlib.h>
 #ifdef _OPENMP
@@ -612,10 +613,10 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
                 if (_hbad) head_done = 0;
             }
             if (!_hp && getenv("IN2_TIMETY")) {
-                extern double in2_ty_sec[256]; extern long in2_ty_calls[256]; extern double in2_ty_macs[256];
+                extern double in2_ty_sec[WUBU_TYPE_DOMAIN]; extern long in2_ty_calls[WUBU_TYPE_DOMAIN]; extern double in2_ty_macs[WUBU_TYPE_DOMAIN];
                 double tot = 0.0;
-                for (int _t = 0; _t < 256; ++_t) tot += in2_ty_sec[_t];
-                for (int _t = 0; _t < 256; ++_t) if (in2_ty_sec[_t] > 0.0)
+                for (int _t = 0; _t < WUBU_TYPE_DOMAIN; ++_t) tot += in2_ty_sec[_t];
+                for (int _t = 0; _t < WUBU_TYPE_DOMAIN; ++_t) if (in2_ty_sec[_t] > 0.0)
                     fprintf(stderr, "TY %3d calls=%5ld  %.3f s  %5.1f%%  %6.2f GOPS\n", _t, in2_ty_calls[_t],
                             in2_ty_sec[_t], 100.0 * in2_ty_sec[_t] / (tot > 0 ? tot : 1.0),
                             in2_ty_macs[_t] / (in2_ty_sec[_t] > 0 ? in2_ty_sec[_t] : 1.0) / 1e9);
@@ -685,7 +686,7 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
             static int _hvk_off = 0;    /* declined, or the one read failed: stop trying */
             static int _hvk_up = 0;     /* bytes read and resident in VRAM: dispatch every token from now on */
             if (!_hvk_off && wubu_vk_matvec && getenv("IN2_VK_HEAD") &&
-                oinfo->ggml_type == 23 && d > 0 && (d % 256) == 0) {
+                oinfo->ggml_type == GGML_TYPE_IQ4_XS && d > 0 && (d % WUBU_QK_K) == 0) {
                 const int64_t _rb = gguf_raw_size(23, d);
                 const int64_t _nb = _rb * (int64_t) cfg->vocab_size;
                 /* Read ONCE for the life of the process, and keep the buffer: the lane answers later calls from VRAM

@@ -5,6 +5,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#define WUBU_HOPFIELD3_BETA_MAX 50.0f   /* inverse-temperature clamp bound */
 
 static float dot(const float *a, const float *b, int d)
 {
@@ -214,5 +215,5 @@ float wubu_mem_beta_tune(float beta, float recall_err, float lr)
     /* higher error -> sharper (raise beta); the gradient step */
     float g = recall_err > 0 ? 1.0f : -1.0f;
     beta += lr * g;
-    return beta < 0.1f ? 0.1f : (beta > 50.0f ? 50.0f : beta);
+    return beta < 0.1f ? 0.1f : (beta > WUBU_HOPFIELD3_BETA_MAX ? WUBU_HOPFIELD3_BETA_MAX : beta);
 }

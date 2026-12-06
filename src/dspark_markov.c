@@ -15,6 +15,7 @@
  */
 #include <math.h>
 #include <string.h>
+#define WUBU_DSPARK_MAX_RANK 256   /* stack-scratch rank guard (guard dims below) */
 
 /* col = base_i + b2 + W2 . markov, then softcap tanh(col/c)*c when c>0.
  * W2 is (V,R) row-major, markov is (R). base_i/b2 are (V). */
@@ -97,7 +98,7 @@ void dspark_markov_step(const float *Jw, const float *b, const float *w1_prev,
                         size_t R, size_t E, float *state, float *markov_out) {
     static float *x_buf = NULL;   /* caller should preallocate via dspark_markov_alloc */
     (void)x_buf;
-    float stackbuf[2*256 + 2*2304];   /* enough for Inkling-2; guard dims below */
+    float stackbuf[2*WUBU_DSPARK_MAX_RANK + 2*2304];   /* enough for Inkling-2; guard dims below */
     if (2*R + 2*E > sizeof(stackbuf)/sizeof(float)) return;
     float *x = stackbuf;
     memcpy(x,      state,      R*sizeof(float));
@@ -105,7 +106,7 @@ void dspark_markov_step(const float *Jw, const float *b, const float *w1_prev,
     memcpy(x+2*R,  hidden,     E*sizeof(float));
     memcpy(x+2*R+E,f_rnn,      E*sizeof(float));
 
-    float out[3*256];
+    float out[3*WUBU_DSPARK_MAX_RANK];
     if (3*R > sizeof(out)/sizeof(float)) return;
     dspark_joint_proj(Jw, b, x, R, E, out);
 

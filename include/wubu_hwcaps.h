@@ -13,6 +13,8 @@
 #ifndef WUBU_HWCAPS_H
 #define WUBU_HWCAPS_H
 
+#define WUBU_HW_AVX2_BITS 256   /* AVX2 register width (hardware fact) */
+
 #include <stddef.h>
 #include <stdint.h>
 

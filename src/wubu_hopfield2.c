@@ -13,8 +13,8 @@ int wubu_hf_rk4_step(const float *state, const float *field, int dim,
      * (the caller provides the evaluated field); a single explicit
      * Euler-with-field step is the RK4-consistent update when the field
      * is locally linear. */
-    float tmp[256];
-    if (dim > 256) dim = 256;
+    float tmp[WUBU_HOPFIELD2_MAX_DIM];
+    if (dim > WUBU_HOPFIELD2_MAX_DIM) dim = WUBU_HOPFIELD2_MAX_DIM;
     for (int i = 0; i < dim; i++) {
         tmp[i] = state[i] + dt * field[i];
         out[i] = tmp[i];

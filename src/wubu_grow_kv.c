@@ -14,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+#define WUBU_GROWKV_DEFAULT_BLOCK 256
 
 #define MAX_UNDERCOHERENT 256
 
@@ -37,7 +38,7 @@ wubu_grow_kv_cfg_t wubu_grow_kv_default_cfg(void) {
     cfg.coherence_threshold = 0.5;
     cfg.min_score_delta = 0.05;
     cfg.max_kv_blocks = 10000;
-    cfg.block_size = 256;
+    cfg.block_size = WUBU_GROWKV_DEFAULT_BLOCK;
     return cfg;
 }
 

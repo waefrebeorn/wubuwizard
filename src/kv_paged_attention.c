@@ -16,6 +16,7 @@
 #include <stdio.h>
 #include <stdint.h>
 #include <assert.h>
+#define WUBU_KVPAGE_HEAD_DIM 256   /* assumed head dimension for the paged pool sizing */
 
 // Hash table for prefix cache (simple open addressing)
 #define PREFIX_HASH_TABLE_SIZE 8192
@@ -158,7 +159,7 @@ kv_cache_manager_t* kv_paged_manager_init(int max_ctx, int block_size, int n_lay
     // Q4_0: 32 elements per block_q4_0_t = 18 bytes
     const int kv_cache_init = 4096;
     int initial_blocks_per_layer = (kv_cache_init + KV_BLOCK_SIZE - 1) / KV_BLOCK_SIZE;
-    int elements_per_head = KV_BLOCK_SIZE * 256; // block_size * head_dim
+    int elements_per_head = KV_BLOCK_SIZE * WUBU_KVPAGE_HEAD_DIM; // block_size * head_dim
     int n_q4_blocks_per_layer_per_head = (elements_per_head + 31) / 32;
     
     int n_q4_blocks_total = n_q4_blocks_per_layer_per_head * initial_blocks_per_layer * n_layers * n_kv_heads;

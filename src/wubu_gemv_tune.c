@@ -6,6 +6,7 @@
 #include "wubu_roofline.h"
 #include <stdio.h>
 #include <math.h>
+#define WUBU_GEMV_INT8_MIN_M 256   /* int8 activation path kicks in at this many rows */
 
 static int cpu_has_avx512(void) {
 #if defined(__x86_64__) || defined(_M_X64)
@@ -56,7 +57,7 @@ wubu_gemv_tile_t wubu_gemv_autotune(int M, int K, double beta_eff_tb_s) {
      * then packs to nybbles -- so only enable it when M is large enough
      * that the extra packing/depacking cost is dwarfed by the 2x traffic
      * win vs int8). Precedence handled in quantized_matmul: int4 > int8 > fp32. */
-    t.use_int8 = (M >= 256);
+    t.use_int8 = (M >= WUBU_GEMV_INT8_MIN_M);
     t.use_int4 = (M >= 4096) && (K >= 1024);  /* big projections only */
     return t;
 }

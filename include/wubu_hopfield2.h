@@ -18,6 +18,8 @@
 #ifndef WUBU_HOPFIELD2_H
 #define WUBU_HOPFIELD2_H
 
+#define WUBU_HOPFIELD2_MAX_DIM 256   /* pattern-dimension scratch capacity */
+
 #include <stdint.h>
 
 /* IP21/IP01: one RK4 step of the continuous-time memory dynamics.

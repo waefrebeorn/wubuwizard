@@ -14,6 +14,8 @@
 #include <string.h>
 #include <stdio.h>
 #include <assert.h>
+#define WUBU_TILE_HEAD_DIM 256      /* assumed head dimension for tile sizing */
+#define WUBU_TILE_Q4_0_ELEMS 32   /* Q4_0 block elements (gguf_block_elems(GGML_TYPE_Q4_0)) */
 
 // ================================================================
 // Tile Manager Implementation
@@ -47,8 +49,8 @@ tile_manager_t* tile_manager_init(int max_ctx, int block_size, int n_layers, int
     int tiles_per_layer = n_tiles / n_layers;
     int tiles_per_kv_head = tiles_per_layer / n_kv_heads;
     
-    size_t k_tile_bytes = (size_t)TILE_SIZE * 256 / 32 * sizeof(block_q4_0_t);
-    size_t v_tile_bytes = (size_t)TILE_SIZE * 256 / 32 * sizeof(block_q2_0_t);
+    size_t k_tile_bytes = (size_t)TILE_SIZE * WUBU_TILE_HEAD_DIM / WUBU_TILE_Q4_0_ELEMS * sizeof(block_q4_0_t);
+    size_t v_tile_bytes = (size_t)TILE_SIZE * WUBU_TILE_HEAD_DIM / WUBU_TILE_Q4_0_ELEMS * sizeof(block_q2_0_t);
     size_t total_k = (size_t)n_layers * 2 * tiles_per_kv_head * k_tile_bytes;
     size_t total_v = (size_t)n_layers * 2 * tiles_per_kv_head * v_tile_bytes;
     

@@ -9,6 +9,7 @@
 
 #include <string.h>
 #include <stdio.h>
+#define WUBU_CID_BYTE_BASE 256u   /* byte radix of the decimal accumulation below */
 
 /* ---- varint ---------------------------------------------------- */
 
@@ -136,7 +137,7 @@ static long base58_encode(const uint8_t *in, size_t len, char *out)
     for (size_t i = zeros; i < len; i++) {
         unsigned carry = in[i];
         for (size_t k = 0; k < o; k++) {
-            unsigned v = (unsigned)((tmp[k] - '0') * 256 + carry);
+            unsigned v = (unsigned)((tmp[k] - '0') * WUBU_CID_BYTE_BASE + carry);
             tmp[k] = (char)('0' + (v % 58));
             carry = v / 58;
         }

@@ -7,6 +7,16 @@
 #include <stdlib.h>
 #include <string.h>
 #include <stdio.h>
+/* SHA-256 round constants (FIPS 180-4): sigma0/sigma1 rotations and shifts, and the
+ * 56-byte padding threshold (64-byte block minus the 8-byte length field). Named once here;
+ * this file's transform is spelled three times below (pre-existing duplication). */
+#define WUBU_SHA256_SIG0_R1 7
+#define WUBU_SHA256_SIG0_R2 18
+#define WUBU_SHA256_SIG0_SHR 3
+#define WUBU_SHA256_SIG1_R1 17
+#define WUBU_SHA256_SIG1_R2 19
+#define WUBU_SHA256_SIG1_SHR 10
+#define WUBU_SHA256_PAD_TAIL 56
 
 static const unsigned K[64] = {
 0x428a2f98u,0x71374491u,0xb5c0fbcfu,0xe9b5dba5u,0x3956c25bu,0x59f111f1u,0x923f82a4u,0xab1c5ed5u,
@@ -35,8 +45,8 @@ int wubu_sha256(const void *data, size_t len, wubu_digest_t *out) {
             w[i] = ((unsigned)p[i*4] << 24) | ((unsigned)p[i*4+1] << 16) |
                    ((unsigned)p[i*4+2] << 8) | (unsigned)p[i*4+3];
         for (i = 16; i < 64; i++) {
-            unsigned s0 = rotr(w[i-15],7) ^ rotr(w[i-15],18) ^ (w[i-15] >> 3);
-            unsigned s1 = rotr(w[i-2],17) ^ rotr(w[i-2],19) ^ (w[i-2] >> 10);
+            unsigned s0 = rotr(w[i-15],WUBU_SHA256_SIG0_R1) ^ rotr(w[i-15],WUBU_SHA256_SIG0_R2) ^ (w[i-15] >> WUBU_SHA256_SIG0_SHR);
+            unsigned s1 = rotr(w[i-2],WUBU_SHA256_SIG1_R1) ^ rotr(w[i-2],WUBU_SHA256_SIG1_R2) ^ (w[i-2] >> WUBU_SHA256_SIG1_SHR);
             w[i] = w[i-16] + s0 + w[i-7] + s1;
         }
         a=h[0]; b=h[1]; c=h[2]; d=h[3]; e=h[4]; f=h[5]; g=h[6]; hh=h[7];
@@ -57,15 +67,15 @@ int wubu_sha256(const void *data, size_t len, wubu_digest_t *out) {
     memset(buf, 0, sizeof(buf));
     memcpy(buf, p, remain);
     buf[remain] = 0x80;
-    if (remain >= 56) {
+    if (remain >= WUBU_SHA256_PAD_TAIL) {
         unsigned w[64], a,b,c,d,e,f,g,hh;
         int j;
         for (i = 0; i < 16; i++)
             w[i] = ((unsigned)buf[i*4] << 24) | ((unsigned)buf[i*4+1] << 16) |
                    ((unsigned)buf[i*4+2] << 8) | (unsigned)buf[i*4+3];
         for (i = 16; i < 64; i++) {
-            unsigned s0 = rotr(w[i-15],7) ^ rotr(w[i-15],18) ^ (w[i-15] >> 3);
-            unsigned s1 = rotr(w[i-2],17) ^ rotr(w[i-2],19) ^ (w[i-2] >> 10);
+            unsigned s0 = rotr(w[i-15],WUBU_SHA256_SIG0_R1) ^ rotr(w[i-15],WUBU_SHA256_SIG0_R2) ^ (w[i-15] >> WUBU_SHA256_SIG0_SHR);
+            unsigned s1 = rotr(w[i-2],WUBU_SHA256_SIG1_R1) ^ rotr(w[i-2],WUBU_SHA256_SIG1_R2) ^ (w[i-2] >> WUBU_SHA256_SIG1_SHR);
             w[i] = w[i-16] + s0 + w[i-7] + s1;
         }
         a=h[0]; b=h[1]; c=h[2]; d=h[3]; e=h[4]; f=h[5]; g=h[6]; hh=h[7];
@@ -93,8 +103,8 @@ int wubu_sha256(const void *data, size_t len, wubu_digest_t *out) {
             w[i] = ((unsigned)buf[i*4] << 24) | ((unsigned)buf[i*4+1] << 16) |
                    ((unsigned)buf[i*4+2] << 8) | (unsigned)buf[i*4+3];
         for (i = 16; i < 64; i++) {
-            unsigned s0 = rotr(w[i-15],7) ^ rotr(w[i-15],18) ^ (w[i-15] >> 3);
-            unsigned s1 = rotr(w[i-2],17) ^ rotr(w[i-2],19) ^ (w[i-2] >> 10);
+            unsigned s0 = rotr(w[i-15],WUBU_SHA256_SIG0_R1) ^ rotr(w[i-15],WUBU_SHA256_SIG0_R2) ^ (w[i-15] >> WUBU_SHA256_SIG0_SHR);
+            unsigned s1 = rotr(w[i-2],WUBU_SHA256_SIG1_R1) ^ rotr(w[i-2],WUBU_SHA256_SIG1_R2) ^ (w[i-2] >> WUBU_SHA256_SIG1_SHR);
             w[i] = w[i-16] + s0 + w[i-7] + s1;
         }
         a=h[0]; b=h[1]; c=h[2]; d=h[3]; e=h[4]; f=h[5]; g=h[6]; hh=h[7];

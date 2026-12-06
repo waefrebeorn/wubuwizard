@@ -18,6 +18,7 @@
  */
 #define _GNU_SOURCE 1
 #include "in2_fwd_internal.h"
+#include "wubu_quant_geom.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -227,7 +228,7 @@ int in2_matvec_nt3(gguf_ctx *ctx, const wubu_in2_tensor_t *ct0, const float *x0,
     const unsigned char *src[3];
     in2_q8_0_blk *aq[3];
     const int nab = n_in / 32;
-    const size_t rb = (size_t) nab * 34u;   /* block_q8_0 on the wire: fp16 scale + 32 int8 */
+    const size_t rb = (size_t) nab * Q8_0_BLOCK_SIZE;   /* block_q8_0 on the wire: fp16 scale + 32 int8 */
 
     for (int i = 0; i < 3; ++i) {
         if (!t[i] || !t[i]->info || t[i]->info->ggml_type != 8 || nr[i] <= 0) return 0;

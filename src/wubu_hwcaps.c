@@ -73,7 +73,7 @@ const wubu_hwcaps_t *wubu_hwcaps_get(void) {
 #endif
 
     if (g_caps.flags & WUBU_HW_AVX512F) { g_caps.simd_bits = 512; g_caps.simd_lanes = 16; }
-    else if (g_caps.flags & WUBU_HW_AVX2) { g_caps.simd_bits = 256; g_caps.simd_lanes = 8; }
+    else if (g_caps.flags & WUBU_HW_AVX2) { g_caps.simd_bits = WUBU_HW_AVX2_BITS; g_caps.simd_lanes = 8; }
     else if (g_caps.flags & WUBU_HW_AVX)  { g_caps.simd_bits = 128; g_caps.simd_lanes = 4; }
     else if (g_caps.flags & WUBU_HW_SSE4_2) { g_caps.simd_bits = 128; g_caps.simd_lanes = 4; }
 

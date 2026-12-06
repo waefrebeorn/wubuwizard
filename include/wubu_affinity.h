@@ -1,6 +1,8 @@
 #ifndef WUBU_AFFINITY_H
 #define WUBU_AFFINITY_H
 
+#define WUBU_AFFINITY_MAX_CORES 256   /* core-list scratch capacity */
+
 #include <stddef.h>
 
 #ifdef __cplusplus

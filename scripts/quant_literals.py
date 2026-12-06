@@ -72,7 +72,11 @@ def count_file(rel: str) -> int:
     code = strip_comments_and_strings(p.read_text(errors='replace'))
     total = 0
     for line in code.splitlines():
-        nums = [m for m in re.finditer(r'\b\d+[uUlL]*\b', line)]
+        # A #define line stating the constant IS the remedy, not a violation: the owner may state the number once.
+        if re.match(r'\s*#\s*define\s+\w+\s+\d+[uUlL]*\s*$', line):
+            continue
+        # Whole numeric literals only: 0.98 / 50.0f are decimals, not geometry (the old \b\d+ matched inside them).
+        nums = [m for m in re.finditer(r'(?<![\w.])\d+[uUlL]*\b(?!\.)', line)]
         words = re.findall(r'[A-Za-z_]\w{2,}', line)
         # A ROW OF BARE NUMBERS IS DATA, NOT GEOMETRY. The iq2xxs/iq3xxs grids and the dequant tables are literal byte
         # values; charging them makes the budget track how large a lookup table happens to be instead of how many places

@@ -19,6 +19,8 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#define WUBU_FT_DEFAULT_SEQ_LEN 256
+#define WUBU_FT_DEFAULT_BLOCK 256
 
 struct wubu_fs_trainer {
     wubu_model_t        *m;
@@ -50,7 +52,7 @@ wubu_fs_trainer_t *wubu_fs_trainer_create(
     if (cfg) ft->cfg = *cfg;
     else {
         ft->cfg.batch_size = 8;
-        ft->cfg.seq_len = 256;
+        ft->cfg.seq_len = WUBU_FT_DEFAULT_SEQ_LEN;
         ft->cfg.max_steps = 64;
         ft->cfg.grow_threshold = 0.5f;
         ft->cfg.lr = 1e-4f;
@@ -59,7 +61,7 @@ wubu_fs_trainer_t *wubu_fs_trainer_create(
     if (ft->cfg.batch_size < 1) ft->cfg.batch_size = 1;
     if (ft->cfg.seq_len < 8) ft->cfg.seq_len = 8;
     if (ft->cfg.max_steps < 1) ft->cfg.max_steps = 1;
-    if (block_size == 0) block_size = 256;
+    if (block_size == 0) block_size = WUBU_FT_DEFAULT_BLOCK;
 
     /* the dataset: walks root_dir, encodes files into /kv/in/ */
     ft->ds = wubu_fs_dataset_create(root_dir, tok, kv, block_size);

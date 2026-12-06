@@ -16,6 +16,7 @@
 #include <string.h>
 #include <math.h>
 #include <fcntl.h>
+#define WUBU_DIAGNOSIS_DEFAULT_LEDGER 256
 
 static void *calloc_f(size_t n)
 {
@@ -31,7 +32,7 @@ int wubu_diag_loop_init(wubu_diag_loop_t *loop, wubu_hive_t *tissue,
     loop->tissue = tissue;
     loop->amoeba = amoeba;
     loop->agents = agents;
-    loop->ledger_cap = ledger_cap > 0 ? ledger_cap : 256;
+    loop->ledger_cap = ledger_cap > 0 ? ledger_cap : WUBU_DIAGNOSIS_DEFAULT_LEDGER;
     loop->grave_cap  = graveyard_cap > 0 ? graveyard_cap : 128;
     loop->ledger   = (wubu_fitness_cell_t *)calloc_f((size_t)loop->ledger_cap * sizeof(wubu_fitness_cell_t));
     loop->graveyard = (wubu_fitness_cell_t *)calloc_f((size_t)loop->grave_cap * sizeof(wubu_fitness_cell_t));

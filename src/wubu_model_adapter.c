@@ -15,6 +15,9 @@
 #include <string.h>
 #include <sys/stat.h>
 #include <stdio.h>
+#define WUBU_ADAPTER_MAX_LAYERS 256
+#define WUBU_ADAPTER_DEFAULT_HEAD_DIM 256   /* fallback when GGUF metadata omits head_dim */
+#define WUBU_ADAPTER_DEFAULT_EXPERTS 256    /* fallback when GGUF metadata omits expert count */
 
 /* memmem() is provided by wubu_win.h (force-included on Win32 builds)
  * or by glibc <string.h> (Linux builds). No fallback needed here. */
@@ -76,7 +79,7 @@ static int parse_layer_types(wubu_adapter_t *out, const char *buf, const char *e
     p = strchr(p, '[');
     if (!p) return 0;
     int n = 0;
-    while (++p < end && *p != ']' && n < 256) {
+    while (++p < end && *p != ']' && n < WUBU_ADAPTER_MAX_LAYERS) {
         if (*p == '"') {
             if (strncmp(p + 1, "full_attention", 14) == 0) out->layer_types[n++] = 1;
             else if (strncmp(p + 1, "linear_attention", 15) == 0) out->layer_types[n++] = 0;
@@ -279,7 +282,7 @@ bool wubu_adapter_resolve_name(wubu_adapter_t *out, const char *name) {
         out->lora_alpha = 64;     // BTL-3 LoRA alpha
         out->d_model = 5120;       // Qwen3.6-27B hidden
         out->n_layers = 64;
-        out->gqa_head_dim = 256;
+        out->gqa_head_dim = WUBU_ADAPTER_DEFAULT_HEAD_DIM;
         out->gqa_kv_heads = 4;       // Qwen3.6-27B KV heads
         out->gqa_q_heads = 24;
         out->ssm_v_heads = 48;       // Qwen3.6-27B ssm_v
@@ -291,13 +294,13 @@ bool wubu_adapter_resolve_name(wubu_adapter_t *out, const char *name) {
         out->arch = WUBU_ARCH_KAT_MOE;
         out->is_moe = true;
         out->d_model = 2048;
-        out->n_experts = 256;        // real KAT-Coder: 256 routed experts
+        out->n_experts = WUBU_ADAPTER_DEFAULT_EXPERTS;        // real KAT-Coder: 256 routed experts
         out->n_active_experts = 8;   // num_experts_per_tok
         out->n_layers = 40;          // num_hidden_layers
         out->d_ff = 512;             // moe_intermediate_size
         out->gqa_q_heads = 16;
         out->gqa_kv_heads = 2;
-        out->gqa_head_dim = 256;
+        out->gqa_head_dim = WUBU_ADAPTER_DEFAULT_HEAD_DIM;
         out->ssm_k_heads = 16;
         out->ssm_v_heads = 32;
         out->ssm_value_head_dim = 128;
@@ -314,7 +317,7 @@ bool wubu_adapter_resolve_name(wubu_adapter_t *out, const char *name) {
         out->arch = WUBU_ARCH_QWEN_FAMILY;
         out->d_model = 5120;       // ~5B dense Qwen-family
         out->n_layers = 40;        // heuristic
-        out->gqa_head_dim = 256;
+        out->gqa_head_dim = WUBU_ADAPTER_DEFAULT_HEAD_DIM;
         out->ok = true;
         return true;
     }
@@ -322,7 +325,7 @@ bool wubu_adapter_resolve_name(wubu_adapter_t *out, const char *name) {
         out->arch = WUBU_ARCH_QWEN36_HYBRID;
         out->d_model = 5120;
         out->n_layers = 64;
-        out->gqa_head_dim = 256;
+        out->gqa_head_dim = WUBU_ADAPTER_DEFAULT_HEAD_DIM;
         out->gqa_kv_heads = 4;
         out->gqa_q_heads = 24;
         out->ssm_v_heads = 48;
@@ -334,7 +337,7 @@ bool wubu_adapter_resolve_name(wubu_adapter_t *out, const char *name) {
     if (strstr(n, "DeepSeek-V4") || strstr(n, "deepseek") || strstr(n, "ds4")) {
         out->arch = WUBU_ARCH_DEEPSEEK_V4_MOE;
         out->is_moe = true;
-        out->n_experts = 256;
+        out->n_experts = WUBU_ADAPTER_DEFAULT_EXPERTS;
         out->n_active_experts = 6;
         out->n_layers = 43;
         out->d_model = 7168;

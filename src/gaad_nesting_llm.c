@@ -4,6 +4,7 @@
 #include <stdio.h>
 #include <math.h>
 #include <string.h>
+#define WUBU_GAAD_EXAMPLE_LEAVES 256   /* example nesting width in the demo context */
 
 static int64_t golden_split_pos(int64_t length) {
     return (int64_t)(length * PHI_INV + 0.5);
@@ -109,7 +110,7 @@ void build_tree(Context* ctx, int max_depth) {
 void build_mask(Context* ctx, float threshold) {
     // Collect leaf segments
     // Scaffold: treat leaf segments as blocks
-    ctx->mask_n = 256; // example number of leaves
+    ctx->mask_n = WUBU_GAAD_EXAMPLE_LEAVES; // example number of leaves
     ctx->mask = calloc(ctx->mask_n * ctx->mask_n, sizeof(uint8_t));
 
     for (size_t i = 0; i < ctx->mask_n; ++i) {

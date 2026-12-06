@@ -4,6 +4,7 @@
  * the forward passes read it via the macro aliases.
  */
 #include "wubu_dims.h"
+#define WUBU_DIMS_DEFAULT_HEAD_DIM 256   /* fallback when metadata omits head_dim */
 
 wubu_dims_t WUBU_DIMS = {0};
 
@@ -46,7 +47,7 @@ void wubu_dims_default(void) {
     d.dt_rank     = 32;
     d.gqa_q_heads  = 16;
     d.gqa_kv_heads = 2;
-    d.gqa_head_dim = 256;
+    d.gqa_head_dim = WUBU_DIMS_DEFAULT_HEAD_DIM;
     /* conv_dim / key_dim / gqa_kv_dim derived: */
     d.key_dim = d.ssm_d_state * d.ssm_k_heads;            /* 2048 */
     d.conv_dim = d.key_dim * 2 + (d.ssm_d_state * d.ssm_v_heads); /* 8192 */

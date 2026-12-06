@@ -18,6 +18,7 @@
 #include <sched.h>
 #include <unistd.h>
 #include <sys/sysinfo.h>
+#include "wubu_std.h"   /* WUBU_LINE_CAP owner */
 #ifndef CPU_SETSIZE
 #define CPU_SETSIZE 1024
 #endif
@@ -53,10 +54,10 @@ int wubu_affinity_core_list(int *out, int cap) {
     if (!out || cap <= 0) return 0;
     int n = wubu_affinity_n_cpus();
     if (n <= 0) n = 8;
-    if (n > 256) n = 256;
+    if (n > WUBU_AFFINITY_MAX_CORES) n = WUBU_AFFINITY_MAX_CORES;
     int k = 0;
     for (int cpu = 0; cpu < n && k < cap; cpu++) {
-        char path[96], buf[256];
+        char path[96], buf[WUBU_LINE_CAP];
         snprintf(path, sizeof path,
                  "/sys/devices/system/cpu/cpu%d/topology/thread_siblings_list", cpu);
         int first = cpu;
@@ -98,8 +99,8 @@ void wubu_affinity_bind_pool(int nthreads) {
     done = 1;
     if (nthreads < 1) nthreads = omp_get_max_threads();   /* 0 = whatever the pool already has */
     if (nthreads < 1) nthreads = 1;
-    int cores[256];
-    int ncores = wubu_affinity_core_list(cores, 256);
+    int cores[WUBU_AFFINITY_MAX_CORES];
+    int ncores = wubu_affinity_core_list(cores, WUBU_AFFINITY_MAX_CORES);
     if (ncores <= 0) return;
 #pragma omp parallel num_threads(nthreads)
     {

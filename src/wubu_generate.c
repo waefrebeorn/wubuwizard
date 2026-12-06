@@ -15,6 +15,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>
+#define WUBU_GEN_KV_META_BLOCK 256   /* /kv/meta mount block offset in the namespace partition */
 
 static int argmaxf(const float *a, int n) {
     int best = 0; float bv = a[0];
@@ -112,7 +113,7 @@ int wubu_generate(wubu_model_t *model, const int *prompt, int n_prompt,
                 wubu_kvfs_mount(kvfs, "/kv/in",    0,        64);
                 wubu_kvfs_mount(kvfs, "/kv/synth", 64,       64);
                 wubu_kvfs_mount(kvfs, "/kv/mem",   128,     128);
-                wubu_kvfs_mount(kvfs, "/kv/meta",  256,       8);
+                wubu_kvfs_mount(kvfs, "/kv/meta",  WUBU_GEN_KV_META_BLOCK, 8);
             }
         }
     }

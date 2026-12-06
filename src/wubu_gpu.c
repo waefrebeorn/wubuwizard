@@ -10,6 +10,7 @@
  * the caller and freed with wubu_gpu_free().
  */
 #include "wubu_gpu.h"
+#include "wubu_quant_geom.h"
 
 #include <stddef.h>
 #include <stdio.h>
@@ -336,7 +337,7 @@ static int gpu_ensure_buffers(int K, int n_cols)
         if (d_x) G.free_dev(d_x);
         if (d_q8) G.free_dev(d_q8);
         d_x = (float *)G.alloc((unsigned long long)((size_t)K * sizeof(float)));
-        d_q8 = G.alloc((unsigned long long)(((size_t)(K / 256) + 1) * 292));
+        d_q8 = G.alloc((unsigned long long)(((size_t)(K / WUBU_QK_K) + 1) * (size_t) gguf_block_bytes(GGML_TYPE_Q8_K)));
         if (!d_x || !d_q8) { cap_x = 0; g_staged_K = 0; return -2; }
         cap_x = K;
         cap_q8 = K;
@@ -357,7 +358,7 @@ static int gpu_launch_and_download(const void *d_w, int ggml_type,
 {
     if (ggml_type == 22 && G.mv2) {
         if (G.mv2(d_w, d_q8, d_y, K, n_cols, col_stride) != 0) return -6;
-    } else if (ggml_type == 18 && G.mv3) {
+    } else if (ggml_type == GGML_TYPE_IQ3_XXS && G.mv3) {
         if (G.mv3(d_w, d_q8, d_y, K, n_cols, col_stride) != 0) return -6;
     } else if (ggml_type == 23 && G.mv4) {
         if (G.mv4(d_w, d_q8, d_y, K, n_cols, col_stride) != 0) return -6;
@@ -375,7 +376,7 @@ static int gpu_launch_and_download(const void *d_w, int ggml_type,
  * owns the "x is still this buffer" invariant - the engine only uses it for q/k/v. */
 int wubu_gpu_stage_input(const float *x, int K)
 {
-    if (!wubu_gpu_init() || !x || K <= 0 || (K % 256) != 0) return -1;
+    if (!wubu_gpu_init() || !x || K <= 0 || (K % WUBU_QK_K) != 0) return -1;
     if (gpu_ensure_buffers(K, 1) != 0) return -2;
     if (G.upload(d_x, x, (unsigned long long)((size_t)K * sizeof(float))) != 0) return -3;
     if (G.q8k(d_x, d_q8, K) != 0) return -4;

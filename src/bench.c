@@ -3,6 +3,7 @@
 #include "gguf_reader.h"
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
+#define BENCH_CUDA_BLOCK 256   /* CUDA launch block size for the copy bench */
 
 // ================================================================
 // GPU Output Projection — hidden @ output_weight^T via cuBLAS
@@ -400,7 +401,7 @@ void gpu_gqa_forward_save(cublasHandle_t cublas_h, cudaStream_t stream,
                        cudaMemcpyDeviceToDevice, stream);
 
     // Step 3: Copy Q from d_Q_full first half to d_scratch
-    int block = 256;
+    int block = BENCH_CUDA_BLOCK;
     int grid_copy = (N * q_dim + block - 1) / block;
     // Use a simple cudaMemcpy for the Q portion: first q_dim floats of d_Q_full
     cudaMemcpyAsync(d_scratch, d_Q_full, N * q_dim * sizeof(float),
