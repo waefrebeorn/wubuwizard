@@ -20704,3 +20704,46 @@ Verification order, and none of it is optional:
 3. only then a speed measurement, because a lane that fails the gate has no speed worth reporting.
 
 Until 1 and 2 pass, `IN2_NO_GPU=1` remains the only oracle-exact configuration and the shader is an artifact, not a backend.
+### The f32 lane is WIRED and works -- and it is 17 % of the gate_up, which is why the gate still fails
+
+Wired `shaders/iq1s_group_f32.spv` into `wubu_vk_lane.c` and verified end to end:
+
+    base (int8 activation lane)   logit 24.5231        unchanged by the wiring
+    IN2_GRP_A32=1 (f32 lane)      logit 24.4634        the kernel is live and it moves the answer
+    SPVLOAD single slot=3 path=shaders/iq1s_group_f32.spv     the gate binary loads the f32 kernel, not the old one
+
+Four edits, all as specified: `act_f32_at()` staging raw floats, the branch in `in2_begin_impl`, the staging copy
+(`n_in * 4 * n_pos` bytes), and `iq_spv_a32(slot)` at the pipeline loader. Forward declarations were needed because the
+loader reads the slot table above the helpers; `iq_spv_sel` collided with an existing name and became `iq_spv_a32`. No
+allocation changed -- `L.act` already had the 8 bytes per element the f32 expansion needs, as predicted.
+
+**And the oracle gate still fails, with the same twelve wrong tokens.** The measurement that explains it, from the engine's own
+call counter over the whole 12-token gate:
+
+    ty16 IQ2_XXS   85 lane calls
+    ty17 IQ2_XS    80
+    ty19 IQ1_S     40      <- fixed this entry
+    ty22           35
+
+The gate_up is not one type. `in2_moe_chain_visit`'s guard says as much (`ty != 16 && ty != 17 && ty != 19 && ty != 22`), and
+ty19 -- the only type whose lane now takes f32 activations -- is **17 % of the lane's calls**. Two thirds of the gate_up still
+rounds its activation to int8, so the compounding error survives and the fourth token still differs. The f32 work is correct and
+insufficient, in exactly the proportion the histogram predicts.
+
+Only slots 0-3 load at n=1 (iq2, iq2xs, iq2s, iq1s); the q2_0 and nvfp4 lanes never load during the gate, so the down is not
+in this picture at all and `IN2_EXPERT_Q8` (which passes) stays safe.
+
+The remaining work is now a list, not a question:
+
+1. `shaders/iq2_group_f32.comp` for ty16 (85 calls) -- same transformation as iq1s: the IQ2_XXS dequant's grid + 7-bit sign
+   codes stay, the int8 activation unpack becomes float reads and the per-32 scale multiply drops;
+2. `shaders/iq2xs_group_f32.comp` for ty17 (80 calls), same again for the IQ2_XS layout;
+3. identify ty22's path (35 calls) -- it has no slot in `iq_slots`, so it is not one of these kernels;
+4. then the gate without `IN2_NO_GPU`, which is the only number that decides this.
+
+The pattern is mechanical now, and the mechanism is proven twice over: once by tonight's CPU reproduction (the wrong ids appear
+whenever the CPU quantises the gate_up activation, exact arithmetic, no GPU involved) and once by this engine's own earlier fix
+to a different lane ("11 % faster and wrong ... stop rounding, multiply the float"). What remains is applying it to the two
+formats that carry most of the gate_up.
+
+Default unchanged: int8 lane, logit 24.5231, f32 available behind `IN2_GRP_A32`, gate failing and honestly recorded as failing.

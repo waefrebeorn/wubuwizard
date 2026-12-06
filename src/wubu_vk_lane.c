@@ -90,6 +90,11 @@ static int iq_blk_of(int s)   { return (int) gguf_raw_size(iq_slots[s].ty, iq_el
 #define IQ_BLK(s)     iq_blk_of(s)
 #define IQ_ELEMS(s)   iq_elems_of(s)
 #define IQ_ROWS_WG(s) (iq_slots[(s)].rows_wg)
+/* Declared here because the pipeline loader reads the slot table long before the helpers below are defined: without a
+ * prototype the call is an implicit declaration and the later definition then conflicts with it. */
+static const char *iq_spv_a32(int slot);
+static int iq_a32_ty(int ty);
+static int iq_a32_slot(int slot);
 #define IQ_SPV(s)     (iq_slots[(s)].spv)
 #define IQ_SPV_NP(s)  (iq_slots[(s)].spv_np)
 /* ONE owner for the slot count. It was a literal 7 in three places and 5 in the counter's declaration, so the counter
@@ -863,7 +868,8 @@ static long g_pipe_creates, g_pipe_fails, g_spv_fails;
 static VkPipeline pipe_for(int slot) {
     if (L.pipeg[slot] != VK_NULL_HANDLE) return L.pipeg[slot];
     __atomic_fetch_add(&g_pipe_creates, 1, __ATOMIC_RELAXED);
-    VkShaderModule sh = load_spv(IQ_SPV(slot));
+    VkShaderModule sh = load_spv(iq_spv_a32(slot));
+    if (getenv("IN2_SPV_DBG")) fprintf(stderr, "SPVLOAD single slot=%d path=%s\n", slot, iq_spv_a32(slot));
     if (sh == VK_NULL_HANDLE) { __atomic_fetch_add(&g_spv_fails, 1, __ATOMIC_RELAXED); return VK_NULL_HANDLE; }
     VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
     cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -1005,6 +1011,23 @@ static void quant_act_at(const float *x, int nblk, int woff, int soff) {
     }
 }
 static void quant_act(const float *x, int nblk) { quant_act_at(x, nblk, 0, 0); }
+
+/* F32-ACTIVATION MODE (IN2_GRP_A32), iq1s only. The kernel that carries the gate_up is the one lane still rounding its
+ * activation to int8; this hands it the raw activation instead, the way the !iq group lane was already fixed ("stop
+ * rounding, multiply the float"). The cost is 4 bytes per activation element instead of 1, which L.act already covers:
+ * it is allocated VK_LANE_MAX_IN * 2 * VK_MULTI_MAX * sizeof(float). The block-scale buffer the int8 kernel uses is
+ * simply left unwritten -- the f32 shader does not declare it. */
+static int iq_a32_ty(int ty) { return ty == GGML_TYPE_IQ1_S && getenv("IN2_GRP_A32") != NULL; }
+static int iq_a32_slot(int slot) { return slot == 3 && getenv("IN2_GRP_A32") != NULL; }  /* slot 3 = iq1s */
+static const char *iq_spv_a32(int slot)
+{
+    return iq_a32_slot(slot) ? "shaders/iq1s_group_f32.spv" : IQ_SPV(slot);
+}
+static void act_f32_at(const float *x, int n, int foff)
+{
+    if (!L.act_map || !x || n <= 0) return;
+    memcpy((float *) L.act_map + (size_t) foff, x, (size_t) n * sizeof(float));
+}
 
 int wubu_vk_iq_group_begin(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
                            const int *idx, int n_exps, int n_out, const float *x);
@@ -1172,7 +1195,11 @@ static int iq_begin_impl(int64_t id, const void *rows, int ty, int n_rows_total,
     if (getenv("IN2_UNION_DBG"))
         fprintf(stderr, "UNPB epos=%s n_entries=%d n_pos=%d n_in=%d n_out=%d\n",
                 epos ? "set" : "NULL", n_entries, n_pos, n_in, n_out);
-    if (!epos) quant_act(x, n_in / 32);   /* blocks of 32; the quantiser handles eight at a time */
+    const int a32 = iq_a32_ty(ty);
+    if (a32) {
+        /* raw activation, one float block per position: float offset p * n_in, exactly what the f32 shader indexes */
+        for (int p = 0; p < (epos ? n_pos : 1); ++p) act_f32_at(x + (size_t) p * (size_t) n_in, n_in, p * n_in);
+    } else if (!epos) quant_act(x, n_in / 32);   /* blocks of 32; the quantiser handles eight at a time */
     else for (int p = 0; p < n_pos; ++p) {  /* one contiguous activation block per position */
              quant_act_at(x + (size_t) p * (size_t) n_in, n_in / 32, p * (n_in / 4), p * (n_in / 32));
          }
@@ -1210,7 +1237,8 @@ static int iq_begin_impl(int64_t id, const void *rows, int ty, int n_rows_total,
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     vkBeginCommandBuffer(L.cb, &bi);
     {   /* the activation the kernel will read: 32 KB and 2 KB, staged in the same submission as the compute */
-        const VkDeviceSize ab = (VkDeviceSize) (n_in / 32) * 8u * 4u * (VkDeviceSize) n_pos;
+        const VkDeviceSize ab = a32 ? (VkDeviceSize) n_in * 4u * (VkDeviceSize) n_pos
+                                    : (VkDeviceSize) (n_in / 32) * 8u * 4u * (VkDeviceSize) n_pos;
         const VkDeviceSize sb = (VkDeviceSize) (n_in / 32) * 4u * (VkDeviceSize) n_pos;
         VkBufferCopy ca = { 0, 0, ab }, cs = { 0, 0, sb };
         vkCmdCopyBuffer(L.cb, L.act, L.dact, 1, &ca);
@@ -1321,6 +1349,7 @@ static VkPipeline pipe_np(int slot) {
         if (vkCreatePipelineLayout(L.dev, &pli, NULL, &L.plg_np) != VK_SUCCESS) { L.plg_np = VK_NULL_HANDLE; return VK_NULL_HANDLE; }
     }
     VkShaderModule sh = load_spv(IQ_SPV_NP(slot));
+    if (getenv("IN2_SPV_DBG")) fprintf(stderr, "SPVLOAD np slot=%d path=%s\n", slot, IQ_SPV_NP(slot));
     if (sh == VK_NULL_HANDLE) return VK_NULL_HANDLE;
     VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
     cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
