@@ -3008,13 +3008,14 @@ if (t && t->info && t->info->ggml_type == 19 && n_out > 0 && n_in > 0
                      * IN2_EXPERT_Q8, off by default out of respect for the f32 parity choice for Q2_0. Measured again
                      * with the rest of the expert lane fixed: ty40 0.245 -> 0.085 s per 16 tokens (2.9x), ty42 0.231 ->
                      * 0.139 s, 5.41 -> 5.82 tok/s over three interleaved pairs, and the oracle gate 15/15 with it on.
-                     * OPT-IN, and this comment used to say "Default now" -- which was false: the gate is `getenv("IN2_EXPERT_Q8") !=
-                     * NULL`, so it has never been on unless asked for. Re-measured end to end on the current tree (ty40 branch, three
+                     * DEFAULT ON, re-gated on this tree after the activation-lane fix: PASS 15/15 twice, and the f32 row dot is now the
+                     * opt-out (`IN2_NO_EXPERT_Q8`). This paragraph has now been wrong in both directions and is written from the gate: the Re-measured end to end on the current tree (ty40 branch, three
                      * interleaved pairs at n=8, two at n=128): n=8 no change at all (2.89/2.98/2.99 -> 2.88/2.90/2.87 s), n=128
                      * 1.15-1.16x (11.70/11.55 -> 10.16/9.94 s). The component figures above are for the down alone and do not survive
                      * to end-to-end, which is what a 91.9%-of-expert-time component at 2.9x should look like once the rest of the step
                      * sits in front of it. Logit moves 24.5231 -> 24.4701 at n=8 and 23.0697 -> 22.6624 at n=128, argmax unchanged at
-                     * both. Enabling by default needs the oracle gate re-run on THIS tree (the 15/15 cited predates the lane work). */
+                     * both. Enabling by default needs the oracle gate re-run on THIS tree (the 15/15 cited predated the lane work; it has been re-run since: 15/15 on the default, 15/15 with the fused kernel, 15/15
+                     * with it disabled, and 93.0 vs 100.6 ms/tok = 1.08x). Steady state is 10.76 tok/s. */
                     if (getenv("IN2_NO_EXPERT_Q8") == NULL) {   /* DEFAULT ON: re-gated on this tree, see the note above */
                         const int nab = (int)(n_in / 32);
                         in2_q8_0_blk *actq = (in2_q8_0_blk *)mv_alloc((size_t)nab * sizeof(in2_q8_0_blk));
@@ -3085,13 +3086,14 @@ if (t && t->info && t->info->ggml_type == 19 && n_out > 0 && n_in > 0
                      * IN2_EXPERT_Q8, off by default out of respect for the f32 parity choice for Q2_0. Measured again
                      * with the rest of the expert lane fixed: ty40 0.245 -> 0.085 s per 16 tokens (2.9x), ty42 0.231 ->
                      * 0.139 s, 5.41 -> 5.82 tok/s over three interleaved pairs, and the oracle gate 15/15 with it on.
-                     * OPT-IN, and this comment used to say "Default now" -- which was false: the gate is `getenv("IN2_EXPERT_Q8") !=
-                     * NULL`, so it has never been on unless asked for. Re-measured end to end on the current tree (ty40 branch, three
+                     * DEFAULT ON, re-gated on this tree after the activation-lane fix: PASS 15/15 twice, and the f32 row dot is now the
+                     * opt-out (`IN2_NO_EXPERT_Q8`). This paragraph has now been wrong in both directions and is written from the gate: the Re-measured end to end on the current tree (ty40 branch, three
                      * interleaved pairs at n=8, two at n=128): n=8 no change at all (2.89/2.98/2.99 -> 2.88/2.90/2.87 s), n=128
                      * 1.15-1.16x (11.70/11.55 -> 10.16/9.94 s). The component figures above are for the down alone and do not survive
                      * to end-to-end, which is what a 91.9%-of-expert-time component at 2.9x should look like once the rest of the step
                      * sits in front of it. Logit moves 24.5231 -> 24.4701 at n=8 and 23.0697 -> 22.6624 at n=128, argmax unchanged at
-                     * both. Enabling by default needs the oracle gate re-run on THIS tree (the 15/15 cited predates the lane work). */
+                     * both. Enabling by default needs the oracle gate re-run on THIS tree (the 15/15 cited predated the lane work; it has been re-run since: 15/15 on the default, 15/15 with the fused kernel, 15/15
+                     * with it disabled, and 93.0 vs 100.6 ms/tok = 1.08x). Steady state is 10.76 tok/s. */
                     if (getenv("IN2_NO_EXPERT_Q8") == NULL) {   /* DEFAULT ON: re-gated on this tree, see the note above */
                         const int nab = (int)(n_in / 32);
                         in2_q8_0_blk *actq = (in2_q8_0_blk *)mv_alloc((size_t)nab * sizeof(in2_q8_0_blk));
