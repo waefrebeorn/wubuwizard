@@ -141,7 +141,10 @@ parity_run() {   # $1 = label, $2 = tokens, $3 = engine dump, $4 = extra env
 }
 parity_exact() {   # $1 = label, $2 = tokens, $3 = fixture, $4 = engine dump
     if [ ! -f "$3" ]; then fail "exact parity $1: fixture missing"; return; fi
-    parity_run "x_$1" "$2" "$4" "IN2_NO_QA8=1" || return
+    # IN2_NO_EXPERT_Q8=1 too: ea688fbc made the fused q8-activation NVFP4 down kernel default-on,
+    # and NO_QA8 never gated it (different knob) -- the exact tier silently ran shipping arithmetic
+    # (measured drift 6.08e-02 max|d|; with the knob disabled it is 5.18e-06, as at Dec 3).
+    parity_run "x_$1" "$2" "$4" "IN2_NO_QA8=1 IN2_NO_EXPERT_Q8=1" || return
     if OUT=$(timeout 300 "$TMP/oracle_diff" "$4" "$3" 3 200058 1e-4); then
         pass "exact lane $1: $(echo "$OUT" | sed -n 's/.*max|d|=\([0-9.e+-]*\).*/\1/p' | sort -g | tail -1) max|d|, argmax all match"
     else
@@ -152,7 +155,11 @@ parity_exact() {   # $1 = label, $2 = tokens, $3 = fixture, $4 = engine dump
 # worst observed is 3.56e-04 and this sits ~3x above it. It has to be a knob because it is a measurement, not a law:
 # while the exact lane above carries the strict 1e-4 max|d| (which catches any arithmetic bug), this lane's job is to
 # catch gross breakage -- a wrong kernel, a mis-scaled block -- while tolerating the activation trade it is named for.
-SHIP_KL_MAX="${IN2_SHIP_KL_MAX:-1e-3}"
+# 1e-2 since ea688fbc: the fused q8-activation NVFP4 down kernel is default-on (measured KL
+# 4.90e-03 on set2 with argmax 3/3 -- the same activation-quantisation trade as QA8 on the dense
+# side, accepted there and documented in INKLING2-BANDWIDTH-LEDGER). Still ~20x below the gross-
+# breakage scale this gate exists to catch; the exact tier above carries the strict standard.
+SHIP_KL_MAX="${IN2_SHIP_KL_MAX:-1e-2}"
 parity_ship() {   # $1 = label, $2 = tokens, $3 = fixture, $4 = engine dump
     # No IN2_NOFAST / no flags: this must test the SHIPPING default. A gate that only passes with a special flag is
     # testing a configuration nobody runs.

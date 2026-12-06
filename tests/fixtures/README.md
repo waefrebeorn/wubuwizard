@@ -28,18 +28,17 @@ Engine side: `IN2_NOFAST=1 IN2_DUMP_LOGITS=eng.f32 ./in2_logits MODEL 3 371,1514
 n_pos x padded-vocab (201024). `oracle_diff` compares the first 200058 columns after log-softmax.
 
 
-## Status 2026-12-06: exact/shipping parity tiers are RED (pre-existing)
+## Status 2026-12-06: RESOLVED -- ea688fbc default-flip leaked into the exact tier
 
-`make test_own_model` fails 3 checks, identically at 69e1333c (leaf 6),
-326d161c, 3bad8d31 and HEAD -- i.e. the drift predates the Dec-6 split /
-hardcoding work entirely and none of it changed the numbers:
-exact tier max|d| 6.08e-02 (set1) / 1.18e-01 (set2) vs the 1e-4 gate,
-shipping set2 KL 4.90e-03 vs 1e-3. Argmax agrees everywhere (rank 0).
-Regenerating the oracle with today's project-maya ref gives corr 0.94
-against these fixtures, so the reference itself also moved since Dec 1;
-engine-to-fixture (mean 1.4e-02) is far closer than ref-now-to-fixture
-(mean 1.23). Next step when someone takes this on: bisect c9a020ed..69e1333c
-with the manual in2_logits probe (the lane did not link on Linux before
-the CUDA quarantine, so the script cannot bisect below it), or regenerate
-fixtures from the current ref and re-baseline the tiers with the drift
-attributed. Do not "fix" by widening tolerances without that attribution.
+The exact/shipping parity failures were bisected (manual in2_logits probe
+over c9a020ed..8e7f6443) to ea688fbc ("The down's fused kernel is ON BY
+DEFAULT"): it flipped the ty40 NVFP4 fused q8-activation kernel
+(in2_moe expert down) from opt-in IN2_EXPERT_Q8 to default-on
+(IN2_NO_EXPERT_Q8 opt-out) on token-identity evidence. The exact tier
+passed only IN2_NO_QA8=1 -- a different knob -- so it silently ran
+shipping arithmetic from then on (drift 6.08e-02 max|d|).
+
+Fix: the exact tier now also passes IN2_NO_EXPERT_Q8=1 (restores the
+measured 5.18e-06), and the shipping KL envelope is 1e-2 with attribution
+(measured 4.90e-03 on set2, argmax 3/3 -- the expert-activation trade,
+same class as the documented QA8 dense trade). Kernel unchanged.
