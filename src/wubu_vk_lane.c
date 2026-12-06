@@ -67,7 +67,8 @@ __attribute__((destructor)) static void ts_at_exit(void) {
                         g_ts_n, g_ts_ns / 1e9, g_ts_ns / 1e3 / (double) g_ts_n);
 }
 
-static const iq_slot_t iq_slots[8] = {
+#define IQ_SLOTS 9   /* one owner for the slot count (table below; g_iq_slot counter sizes from it) */
+static const iq_slot_t iq_slots[IQ_SLOTS] = {
     { "iq2",    GGML_TYPE_IQ2_XXS, 16, 8, "shaders/iq2_group.spv",     "shaders/iq2_group_np.spv"   },
     { "iq2xs",  GGML_TYPE_IQ2_XS,  16, 8, "shaders/iq2xs_group.spv",   "shaders/iq2xs_group_np.spv" },
     { "iq2s",   GGML_TYPE_IQ2_S,   20, 8, "shaders/iq2s_group.spv",    NULL                         },
@@ -76,12 +77,13 @@ static const iq_slot_t iq_slots[8] = {
     { "q2_0m",  GGML_TYPE_Q2_0,     4, 8, "shaders/q2_0_gemm_m.spv",   NULL                         },
     { "nvfp4",  GGML_TYPE_NVFP4,    8, 4, "shaders/nvfp4_group.spv",   NULL                         },
     { "nvfp4m", GGML_TYPE_NVFP4,    8, 8, "shaders/nvfp4_gemm_m.spv",  NULL                         },
+    { "iq3xxs", GGML_TYPE_IQ3_XXS, 24, 8, "shaders/iq3xxs_group.spv", NULL },   /* 96 B payload: qs[64] + aux[8] */
 };
 /* Derived, never restated: the widest push-constant block any slot reads, as bytes. Every group layout must cover this or
  * a shader reads past the declared range -- undefined behaviour the driver has been papering over. */
 static uint32_t iq_pc_bytes(void) {
     static uint32_t sz;
-    if (!sz) { int m = 0; for (int i = 0; i < 8; ++i) if (iq_slots[i].words > m) m = iq_slots[i].words; sz = (uint32_t) m * 4u; }
+    if (!sz) { int m = 0; for (int i = 0; i < IQ_SLOTS; ++i) if (iq_slots[i].words > m) m = iq_slots[i].words; sz = (uint32_t) m * 4u; }
     return sz;
 }
 #define IQ_WORDS(s)   (iq_slots[(s)].words)
@@ -100,12 +102,12 @@ static int iq_a32_slot(int slot);
 #define IQ_SPV_NP(s)  (iq_slots[(s)].spv_np)
 /* ONE owner for the slot count. It was a literal 7 in three places and 5 in the counter's declaration, so the counter
  * walked 8 bytes past its array on every nvfp4 (slot 6) call -- ASAN: global-buffer-overflow, wubu_vk_lane.c:919. */
-#define IQ_SLOTS 8
 long g_iq_slot[IQ_SLOTS];
 float ue4m3_to_f32(unsigned char);   /* owner: wubu_dequant_fp4.c */
 static int iq_slot(int ty) {
     switch (ty) { case GGML_TYPE_IQ2_XXS: return 0; case GGML_TYPE_IQ2_XS: return 1; case GGML_TYPE_IQ2_S: return 2;
-                  case GGML_TYPE_IQ1_S: return 3; case GGML_TYPE_Q2_0: return 4; case GGML_TYPE_NVFP4: return 6; }
+                  case GGML_TYPE_IQ1_S: return 3; case GGML_TYPE_Q2_0: return 4; case GGML_TYPE_NVFP4: return 6;
+                  case GGML_TYPE_IQ3_XXS: return 8; }
     return -1;
 }
 
@@ -1114,15 +1116,17 @@ static int iq_a32_ty(int ty)
      * is kept, not deleted, behind IN2_GRP_Q8 for measurement and for the bandwidth case on a GPU that cannot afford the
      * 4x activation traffic. */
     return getenv("IN2_GRP_Q8") == NULL
-        && (ty == GGML_TYPE_IQ1_S || ty == GGML_TYPE_IQ2_XXS || ty == GGML_TYPE_IQ2_XS || ty == GGML_TYPE_IQ2_S);
+        && (ty == GGML_TYPE_IQ1_S || ty == GGML_TYPE_IQ2_XXS || ty == GGML_TYPE_IQ2_XS || ty == GGML_TYPE_IQ2_S
+            || ty == GGML_TYPE_IQ3_XXS);
 }
 static int iq_a32_slot(int slot)
 {
-    return getenv("IN2_GRP_Q8") == NULL && (slot == 3 || slot == 0 || slot == 1 || slot == 2);   /* 3=iq1s, 0=iq2, 1=iq2xs, 2=iq2s */
+    return getenv("IN2_GRP_Q8") == NULL && (slot == 3 || slot == 0 || slot == 1 || slot == 2 || slot == 8);   /* 3=iq1s, 0=iq2, 1=iq2xs, 2=iq2s, 8=iq3xxs */
 }
 static const char *iq_spv_a32(int slot)
 {
     if (!iq_a32_slot(slot)) return IQ_SPV(slot);
+    if (slot == 8) return "shaders/iq3xxs_group_f32.spv";
     if (slot == 3) return "shaders/iq1s_group_f32.spv";
     if (slot == 0) return "shaders/iq2_group_f32.spv";
     return slot == 1 ? "shaders/iq2xs_group_f32.spv" : "shaders/iq2s_group_f32.spv";

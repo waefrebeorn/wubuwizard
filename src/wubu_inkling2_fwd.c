@@ -3758,6 +3758,16 @@ gpu_q_skip:;
                             }
                         }
                     }
+                    /* GPU group lane (slot 8, generated iq3xxs kernel, parity-probed at 1.4e-8 vs this decoder):
+                     * decode-position calls only -- prefill keeps the fused CPU dot (0.02 s of wall; per-position
+                     * submissions would cost more than the kernel). Decline falls through to the CPU rows. */
+                    if (nt == 1 && getenv("IN2_NO_I3GPU") == NULL && in2_iq_supports(GGML_TYPE_IQ3_XXS)) {
+                        const int idx0 = 0;
+                        if (wubu_vk_iq_group(sh.file_offset, src, GGML_TYPE_IQ3_XXS, n_out, n_in, &idx0, 1, n_out, X, Y)) {
+                            free(slab18);
+                            return WUBU_INKLING2_OK;
+                        }
+                    }
                     in2_gemv_rows(nt, n_in, n_out, rb18, src, X, Y, in2_dot_iq3_xxs_row, GGML_TYPE_IQ3_XXS);
                     free(slab18);
                     return WUBU_INKLING2_OK;
