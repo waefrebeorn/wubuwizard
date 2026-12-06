@@ -104,4 +104,78 @@ void in2_kv_attach(in2_kv_t *kv, int pos0);
 /* Forward-local thresholds the literal budget counts in the .c: named here, next to the other seam facts. */
 enum { IN2_ROWMIN_DEFAULT = 256, IN2_GEMMF16_MIN_TOK = 256 };
 
+
+/* --- in2_moe.c: MoE dispatch bodies (leaf 7) + the DN helpers/globals they share with the forward --- */
+typedef struct {
+    gguf_ctx *ctx;
+    const wubu_in2_layer_t *L;
+    const int *idx;
+    int got, d, DFF, q2b, il;
+    int64_t t;
+    const float *x;
+    float *g, *act, *eo;
+    const float *gs;
+} in2_moe_xargs;
+int in2_moe_gpu_gate_up(gguf_ctx *ctx, wubu_in2_tensor_t *t, int64_t elem_off, const float *X, int nb, int n_out, int d, float *G, int ty);
+void in2_moe_expert_one(const in2_moe_xargs *a, int k, int gu_done, int *bad);
+int in2_moe_gpu_group(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *idx, int got, const float *x, float *G, int d, int n_out, int ty);
+int in2_moe_gpu_group_u(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *idx, int got, const float *x, float *G, int d, int n_out, int ty, const int *epos, int n_entries, int n_pos);
+int in2_moe_chain_visit(gguf_ctx *ctx, wubu_in2_layer_t *L, const int *idx, int got, const float *x, const float *gs, float *eo, int d, int DFF);
+void in2_moe_gpu_probe(gguf_ctx *ctx, wubu_in2_tensor_t *t, int64_t elem_off, const float *X, int nb, int n_out, int d, const float *G_cpu, int layer, int expert, int ty);
+int in2_gpu_moe_batch_res(int type, const int64_t *ids, const void *const *w, int n_exp, size_t wbytes_each, const void *act, int act_bytes, float *y, int K, int n_rows);
+int in2_gpu_moe_batch(int type, const void *const *w, int n_exp, size_t wbytes_each, const void *act, int act_bytes, float *y, int K, int n_rows);
+#define IN2_MAX_EXPERTS (1 << 8)   /* moved to the seam with leaf 7: batch scratch + router caps share it */
+extern int in2_gpu_state;
+extern long long in2_moe_path[8];
+void moe_hist_dump(void);
+extern const float *g_mv_eo;
+extern int g_mv_on;
+extern int g_dn_defer;
+extern void *in2_gpu_batch_fn;
+extern long in2_dn_vk_hits;
+extern double g_ph[6];
+extern int g_ph_on;
+extern long in2_dn_grp_calls;
+
+/* --- leaf 7 shared counters + phase-scope plumbing (definitions stay in the forward) --- */
+#define IN2_TYPE_SLOTS (1 << 8)
+extern long in2_cardn_card, in2_cardn_got, in2_cardn_zero, in2_cardn_calls, in2_dn_n, in2_coll_n;
+extern long in2_moe_calls_all, in2_nt_calls;
+extern long long g_ph_qcalls;
+extern double in2_dn_stage_s, in2_tk_coll, in2_w_card;
+extern double in2_ms_setup, in2_ms_free, in2_ms_route, in2_ms_gath, in2_ms_gu, in2_ms_act, in2_ms_dn, in2_ms_scat, in2_ms_acc;
+extern double in2_tk_gu, in2_tk_act, in2_tk_dn, in2_tk_acc, in2_tk_route, in2_tk_region, in2_tk_zero;
+extern double in2_moe_setup_sec, in2_moe_tail_sec;
+extern double in2_ph_bytes[IN2_TYPE_SLOTS];
+extern int wubu_vk_iq_group_union(int64_t, const void *, int, int, int, const int *, const int *, int, int, int,
+                                  const float *, float *) __attribute__((weak));
+typedef struct { double t0; int idx; } in2_ph_scope;
+in2_ph_scope in2_ph_enter(int idx);
+void in2_ph_finish(in2_ph_scope *s);
+#define TKPH(i) do { const double _n = in2_now(); \
+    if (omp_get_thread_num() == 0) in2_phase[i] += _n - _tkh; \
+    _tkh = _n; } while (0)
+#define IN2_PH_SCOPE(var, idx) in2_ph_scope var __attribute__((cleanup(in2_ph_finish))) = in2_ph_enter(idx)
+
+/* --- leaf 7 remainder: card-open state, q2_0 group handle, moe call counters, dlopen shims --- */
+extern int in2_moe_card_n;
+extern int in2_moe_card_open;
+extern void *in2_gpu_q2_0_grp;
+extern long in2_moe_gpu_calls, in2_moe_cpu_calls;
+typedef void *HMODULE;
+/* CUDA-STINKY decline shims: definitions stay in the forward (one owner); the leaf's in2_cuda_mod
+ * calls through these wrappers exactly as the forward's init cluster does. */
+void *in2_dlopen_decline(const char *p);
+void *in2_dlsym_decline(void *h, const char *n);
+void *in2_dlopen_handle_decline(const char *n);
+static inline HMODULE LoadLibraryA(const char *p) { return (HMODULE) in2_dlopen_decline(p); }
+static inline void *GetProcAddress(HMODULE h, const char *n) { return in2_dlsym_decline((void *) h, n); }
+static inline HMODULE GetModuleHandleA(const char *n) { return (HMODULE) in2_dlopen_handle_decline(n); }
+
+/* --- leaf 7 callees that stay in the forward --- */
+void in2_gpu_init(void);
+void *in2_cuda_mod(void);
+int in2_nonfinite(float v);
+const unsigned char *in2_expert_slab(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
+                                     int ty, int n_in, int n_out, unsigned char *scratch, size_t *wbytes);
 #endif
