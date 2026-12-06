@@ -752,7 +752,7 @@ static entry *cache_upload(int64_t id, const void *rows, int ty, int n_rows, int
         if (!tmp) goto done;
         {
             const unsigned char *base = rows;
-            const int rb23 = (n_in / 256) * 136;
+            const int rb23 = (n_in / gguf_block_elems(GGML_TYPE_IQ4_XS)) * gguf_block_bytes(GGML_TYPE_IQ4_XS);
             for (int r = 0; r < n_rows; ++r) {
                 dequantize_iq4_xs_row(base + (size_t) r * (size_t) rb23, tmp, (long long) n_in);
                 int32_t *dstw = pw + (size_t) r * wpr;
@@ -783,7 +783,7 @@ static entry *cache_upload(int64_t id, const void *rows, int ty, int n_rows, int
         /* Q4_K / Q5_K / Q6_K: affine int8 via src/wubu_k_repack.c, whose layouts were checked against the engine's own
          * K-quant dot at rel 4.0e-7 / 2.0e-6 / 1.8e-7 (IN2_KPARITY) before any of this was wired. */
         const unsigned char *base = rows;
-        const int bb = (ty == 12) ? 144 : (ty == 13) ? 176 : 210;
+        const int bb = gguf_block_bytes(ty);   /* Q4_K/Q5_K/Q6_K bytes belong to gguf_reader.c, not to a ladder here */
         const long rb = (long) (n_in / 256) * bb;
         int8_t *qrow = malloc((size_t) n_in);
         float *abrow = malloc((size_t) nblk * 4 * sizeof(float));
@@ -798,7 +798,7 @@ static entry *cache_upload(int64_t id, const void *rows, int ty, int n_rows, int
         free(qrow); free(abrow);
     } else {
         const unsigned char *base = rows;
-        const int rb = (n_in / 32) * 34;                  /* bytes per row of Q8_0 blocks */
+        const int rb = (n_in / gguf_block_elems(GGML_TYPE_Q8_0)) * gguf_block_bytes(GGML_TYPE_Q8_0);
         /* Packing is byte-identical to the engine's block layout but must not cost a byte loop: the first version
          * assembled each 4-byte word from four int8 loads and paid ~1.5 s for the 85 dense tensors (476 MB), which
          * landed inside the kv phase timer on the first token. A Q8_0 block is [f16][32 int8], i.e. exactly eight
@@ -937,8 +937,8 @@ static entry *cache_upload_iq(int64_t id, const void *rows, int ty, int n_rows, 
             uint16_t h; memcpy(&h, blk, 2);
             dstsc[(size_t) b * (size_t) dstride] = vk_f16(h);
             if (dstride == 3) {
-                memcpy(&dstsc[(size_t) b * 3 + 1], blk + 66, 4);   /* scales[0..3], bit pattern kept */
-                memcpy(&dstsc[(size_t) b * 3 + 2], blk + 70, 4);   /* scales[4..7] */
+                memcpy(&dstsc[(size_t) b * 3 + 1], blk + gguf_block_bytes(GGML_TYPE_IQ2_XS) - 8, 4);   /* scales[0..3], bit pattern kept */
+                memcpy(&dstsc[(size_t) b * 3 + 2], blk + gguf_block_bytes(GGML_TYPE_IQ2_XS) - 4, 4);   /* scales[4..7] */
             }
             memcpy(dstw + (size_t) b * (size_t) W, blk + 2, (size_t) (W * 4));   /* 64, 64, 80 or 48 bytes */
         }
@@ -967,6 +967,9 @@ static entry *cache_upload_iq(int64_t id, const void *rows, int ty, int n_rows, 
  * multiplies through to the same answer. Matching this matters: quantising per 32 instead moved the logits by about a
  * percent, which is invisible in a dot product and fatal to a token. */
 static void quant_act_at(const float *x, int nblk, int woff, int soff) {
+    /* Block shapes asked of their owner: 32 = Q8_0's block, 256 = q8_K's super-block. */
+    const int q8e = gguf_block_elems(GGML_TYPE_Q8_0);
+    const int q8k = gguf_block_elems(GGML_TYPE_Q8_K);
     for (int b = 0; b < nblk; ++b) {
         const float *xb = x + (size_t) b * 32;
         float d = 0.0f;
@@ -974,7 +977,7 @@ static void quant_act_at(const float *x, int nblk, int woff, int soff) {
             /* q8_K shares one scale per 256-element super-block, but n_in is not necessarily a multiple of 256 --
              * DFF is 1152 = 4.5 super-blocks, so the tail used to read 128 floats past the activation row (ASAN:
              * heap-buffer-overflow, quant_act_at). Read what exists, treat the rest as zero. */
-            const int avail = ((nblk - b) * 32 < 256) ? (nblk - b) * 32 : 256;
+            const int avail = ((nblk - b) * q8e < q8k) ? (nblk - b) * q8e : q8k;
             /* Groups that actually exist in this super-block: nblk is not always a multiple of 8 (DFF 1152 -> 36), and
              * writing the full 8 groups for the last, partial super-block wrote up to 4 blocks past act_map -- the
              * segfault that had twice been dismissed as driver flakiness, because it only faults when the overrun

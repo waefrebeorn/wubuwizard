@@ -10,7 +10,7 @@
     "src/wubu_sd_ops.c": 0,
     "src/wubu_vecdot_iq3_xxs.c": 4,
     "src/wubu_vecdot_iq4_xs.c": 1,
-    "src/wubu_vk_lane.c": 22
+    "src/wubu_vk_lane.c": 13
   },
-  "total": 60
+  "total": 51
 }
