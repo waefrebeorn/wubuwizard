@@ -17,7 +17,8 @@
 #include <cuda_runtime.h>
 #include <stdint.h>
 
-#define QK_K 256
+#include "wubu_quant_geom.h"
+#define QK_K WUBU_QK_K   /* literal owned by wubu_quant_geom.h */
 
 #ifdef _WIN32
 #define WUBU_EXPORT extern "C" __declspec(dllexport)

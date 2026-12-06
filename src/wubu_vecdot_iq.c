@@ -19,21 +19,21 @@
 #include <immintrin.h>
 #endif
 
-#define QK_K 256
+#include "wubu_quant_geom.h"   /* WUBU_QK_K: superblock elems, one owner */
 
 typedef struct {
     uint16_t d;
-    uint8_t  qs[QK_K / 4];      /* 64 */
-    uint8_t  qh[QK_K / 32];     /* 8  */
-    uint8_t  scales[QK_K / 32]; /* 8  */
+    uint8_t  qs[WUBU_QK_K / 4];      /* 64 */
+    uint8_t  qh[WUBU_QK_K / 32];     /* 8  */
+    uint8_t  scales[WUBU_QK_K / 32]; /* 8  */
 } wubu_block_iq2_s;
 
 typedef struct {
     uint16_t d;
-    uint8_t  qs[QK_K / 4];      /* 64 */
-    uint8_t  qh[QK_K / 32];     /* 8  */
-    uint8_t  signs[QK_K / 8];   /* 32 */
-    uint8_t  scales[QK_K / 64]; /* 4  */
+    uint8_t  qs[WUBU_QK_K / 4];      /* 64 */
+    uint8_t  qh[WUBU_QK_K / 32];     /* 8  */
+    uint8_t  signs[WUBU_QK_K / 8];   /* 32 */
+    uint8_t  scales[WUBU_QK_K / 64]; /* 4  */
 } wubu_block_iq3_s;
 
 static const uint8_t ksign_mask[8] = {1, 2, 4, 8, 16, 32, 64, 128};
@@ -75,7 +75,7 @@ static inline void dpbusd_row_iq2s(float *out, int ostride, const void *w, const
         const unsigned char *blk = x + (size_t) i * (int) sizeof(wubu_block_iq2_s);
         const float dx = gguf_f16_to_f32(*(const uint16_t *)(const void *) blk);
         const unsigned char *qs = blk + 2, *qh = blk + 2 + 64, *sc = blk + 2 + 72;
-        const unsigned char *signs = qs + QK_K / 8;
+        const unsigned char *signs = qs + WUBU_QK_K / 8;
         for (int ib32 = 0; ib32 < 8; ++ib32) {
             const uint64_t *G = wubu_iq2s_grid_ptr();
             const __m256i W = _mm256_set_epi64x(
@@ -108,7 +108,7 @@ static inline void dpbusd_row_iq2s(float *out, int ostride, const void *w, const
 void wubu_vec_dot_iq2_s_q8_k_dpbusd_nt(int n, float *out, int nt, const void *w, const void *const *q8p)
 {
     in2_sign_pm1_init();
-    dpbusd_row_iq2s(out, 1, w, q8p, nt, n / QK_K);
+    dpbusd_row_iq2s(out, 1, w, q8p, nt, n / WUBU_QK_K);
 }
 
 /* Matvec shape: the engine needs n_out rows x nt tokens per expert, 65k such products per layer. Calling the row
@@ -118,7 +118,7 @@ void wubu_vec_dot_iq2_s_q8_k_dpbusd_nt(int n, float *out, int nt, const void *w,
 void wubu_matvec_iq2_s_q8k_dpbusd(float *y, int n_out, int64_t rb, const void *w, int nt, const void *const *q8p, int d)
 {
     in2_sign_pm1_init();
-    const int nb = d / QK_K;
+    const int nb = d / WUBU_QK_K;
     const unsigned char *wp = (const unsigned char *) w;
     /* Token-major store: y[t * n_out + r], the layout the engine consumes (G + t*n_out), so no transpose is needed
      * downstream. The stride argument keeps the arithmetic body shared with the vec-dot, which passes stride 1. */
@@ -130,7 +130,7 @@ int wubu_vec_dot_iq2_s_q8_k_scalar(int n, float *s, const void *w, const void *q
 {
     const wubu_block_iq2_s *x = (const wubu_block_iq2_s *)w;
     const block_q8_K       *y = (const block_q8_K *)q8;
-    const int nb = n / QK_K;
+    const int nb = n / WUBU_QK_K;
 
     float sumf = 0.0f;
     for (int i = 0; i < nb; ++i) {
@@ -138,10 +138,10 @@ int wubu_vec_dot_iq2_s_q8_k_scalar(int n, float *s, const void *w, const void *q
         const int8_t  *q8v = y[i].qs;
         const uint8_t *qs = x[i].qs;
         const uint8_t *qh = x[i].qh;
-        const uint8_t *signs = qs + QK_K / 8;
+        const uint8_t *signs = qs + WUBU_QK_K / 8;
 
         int bsum = 0;
-        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+        for (int ib32 = 0; ib32 < WUBU_QK_K / 32; ++ib32) {
             const int ls1 = 1 + 2 * (x[i].scales[ib32] & 0xf);
             const int ls2 = 1 + 2 * (x[i].scales[ib32] >> 4);
             int sumi1 = 0, sumi2 = 0;
@@ -178,14 +178,14 @@ int wubu_vec_dot_iq2_s_q8_k_scalar(int n, float *s, const void *w, const void *q
 int wubu_vec_dot_iq2_s_q8_k_nt(int n, float *out, int nt, const void *w, const void *const *q8p)
 {
     const wubu_block_iq2_s *x = (const wubu_block_iq2_s *)w;
-    const int nb = n / QK_K;
+    const int nb = n / WUBU_QK_K;
     for (int t = 0; t < nt; ++t) out[t] = 0.0f;
     for (int i = 0; i < nb; ++i) {
         const float dx = gguf_f16_to_f32(x[i].d);
         const uint8_t *qs = x[i].qs;
         const uint8_t *qh = x[i].qh;
-        const uint8_t *signs = qs + QK_K / 8;
-        for (int ib32 = 0; ib32 < QK_K / 32; ++ib32) {
+        const uint8_t *signs = qs + WUBU_QK_K / 8;
+        for (int ib32 = 0; ib32 < WUBU_QK_K / 32; ++ib32) {
             const int ls1 = 1 + 2 * (x[i].scales[ib32] & 0xf);
             const int ls2 = 1 + 2 * (x[i].scales[ib32] >> 4);
             /* decode the four grid rows for this 32-weight group once */
@@ -215,7 +215,7 @@ int wubu_vec_dot_iq3_s_q8_k_scalar(int n, float *s, const void *w, const void *q
 {
     const wubu_block_iq3_s *x = (const wubu_block_iq3_s *)w;
     const block_q8_K       *y = (const block_q8_K *)q8;
-    const int nb = n / QK_K;
+    const int nb = n / WUBU_QK_K;
 
     float sumf = 0.0f;
     for (int i = 0; i < nb; ++i) {
@@ -226,7 +226,7 @@ int wubu_vec_dot_iq3_s_q8_k_scalar(int n, float *s, const void *w, const void *q
         const int8_t  *q8v = y[i].qs;
 
         int bsum = 0;
-        for (int ib32 = 0; ib32 < QK_K / 32; ib32 += 2) {
+        for (int ib32 = 0; ib32 < WUBU_QK_K / 32; ib32 += 2) {
             const int ls1 = 2 * (x[i].scales[ib32 / 2] & 0xf) + 1;
             const int ls2 = 2 * (x[i].scales[ib32 / 2] >> 4) + 1;
 
@@ -301,7 +301,7 @@ int wubu_vec_dot_iq2_s_q8_k_avx2(int n, float *s, const void *w, const void *q8v
 {
     const wubu_block_iq2_s *x = (const wubu_block_iq2_s *)w;
     const block_q8_K       *y = (const block_q8_K *)q8v;
-    const int nb = n / QK_K;
+    const int nb = n / WUBU_QK_K;
 
     static const uint8_t k_mask1[32] = {
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -328,7 +328,7 @@ int wubu_vec_dot_iq2_s_q8_k_avx2(int n, float *s, const void *w, const void *q8v
         const float d = gguf_f16_to_f32(x[i].d) * y[i].d;
         const uint8_t  *qs = x[i].qs;
         const uint8_t  *qh = x[i].qh;
-        const uint16_t *signs = (const uint16_t *)(x[i].qs + QK_K / 8);
+        const uint16_t *signs = (const uint16_t *)(x[i].qs + WUBU_QK_K / 8);
         const int8_t   *q8 = y[i].qs;
 
         memcpy(&aux64, x[i].scales, 8);
@@ -339,7 +339,7 @@ int wubu_vec_dot_iq2_s_q8_k_avx2(int n, float *s, const void *w, const void *q8v
 
         __m256i sumi1 = _mm256_setzero_si256();
         __m256i sumi2 = _mm256_setzero_si256();
-        for (int ib32 = 0; ib32 < QK_K / 32; ib32 += 2) {
+        for (int ib32 = 0; ib32 < WUBU_QK_K / 32; ib32 += 2) {
             const __m256i q8_1 = _mm256_loadu_si256((const __m256i *)q8); q8 += 32;
             const __m256i q8_2 = _mm256_loadu_si256((const __m256i *)q8); q8 += 32;
             const __m256i q2_1 = _mm256_set_epi64x(
@@ -390,7 +390,7 @@ int wubu_vec_dot_iq3_s_q8_k_avx2(int n, float *s, const void *w, const void *q8v
 {
     const wubu_block_iq3_s *x = (const wubu_block_iq3_s *)w;
     const block_q8_K       *y = (const block_q8_K *)q8v;
-    const int nb = n / QK_K;
+    const int nb = n / WUBU_QK_K;
 
     static const uint8_t k_mask1[32] = {
         0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
@@ -427,7 +427,7 @@ int wubu_vec_dot_iq3_s_q8_k_avx2(int n, float *s, const void *w, const void *q8v
 
         __m256i sumi1 = _mm256_setzero_si256();
         __m256i sumi2 = _mm256_setzero_si256();
-        for (int ib32 = 0; ib32 < QK_K / 32; ib32 += 2) {
+        for (int ib32 = 0; ib32 < WUBU_QK_K / 32; ib32 += 2) {
             const __m256i q8_1 = _mm256_loadu_si256((const __m256i *)q8); q8 += 32;
             const __m256i q8_2 = _mm256_loadu_si256((const __m256i *)q8); q8 += 32;
             const __m256i idx_l = _mm256_cvtepu8_epi16(_mm_loadu_si128((const __m128i *)qs)); qs += 16;
@@ -491,7 +491,7 @@ const void *wubu_vecdot_iq3s_grid(void) { return (const void *)iq3s_grid; }
 
 int wubu_vec_dot_iq2_s_q8_k(int n, float *s, const void *w, const void *q8)
 {
-    if (!s || !w || !q8 || n <= 0 || (n % QK_K) != 0) return -1;
+    if (!s || !w || !q8 || n <= 0 || (n % WUBU_QK_K) != 0) return -1;
 #if defined(__AVX2__)
     return wubu_vec_dot_iq2_s_q8_k_avx2(n, s, w, q8);
 #else
@@ -501,7 +501,7 @@ int wubu_vec_dot_iq2_s_q8_k(int n, float *s, const void *w, const void *q8)
 
 int wubu_vec_dot_iq3_s_q8_k(int n, float *s, const void *w, const void *q8)
 {
-    if (!s || !w || !q8 || n <= 0 || (n % QK_K) != 0) return -1;
+    if (!s || !w || !q8 || n <= 0 || (n % WUBU_QK_K) != 0) return -1;
 #if defined(__AVX2__)
     return wubu_vec_dot_iq3_s_q8_k_avx2(n, s, w, q8);
 #else

@@ -10,6 +10,8 @@
 #include <stdlib.h>
 #include <stdio.h>
 
+enum { MD_CAPTION_CHARS = 256 };   /* caption text buffer, sized once */
+
 /* --- MD01: image preprocessing --- */
 int wubu_md3_preprocess(const uint8_t *raw, int w, int h, int c, wubu_image_t *out)
 {
@@ -177,8 +179,8 @@ int wubu_md3_infer(const uint8_t *raw, int w, int h, int c, const char *prompt,
     if (strstr(prompt, "detect") || strstr(prompt, "object")) {
         wubu_md3_detect(encoded, n_tokens, prompt, &out->detections, 10);
     } else {
-        out->caption = (char *)malloc(256);
-        if (out->caption) wubu_md3_caption(encoded, n_tokens, out->caption, 256);
+        out->caption = (char *)malloc(MD_CAPTION_CHARS);
+        if (out->caption) wubu_md3_caption(encoded, n_tokens, out->caption, MD_CAPTION_CHARS);
     }
     /* extract tool calls based on the prompt */
     out->tools = (wubu_md3_tool_t *)malloc(sizeof(wubu_md3_tool_t));

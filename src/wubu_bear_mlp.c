@@ -1,7 +1,5 @@
 #include <stddef.h>
-#ifndef M_PI
-#define M_PI 3.14159265358979323846
-#endif
+#include "wubu_std.h"   /* M_PI owner */
 
 /*
  * wubu_bear_mlp.c  --  BearRL MLP Policy Forward (CPU, C11 fallback).
@@ -18,7 +16,6 @@
 #include "wubu_bear_mlp.h"
 #include <math.h>
 
-#define WUBU_M_PI 3.14159265358979323846f
 
 int wubu_bear_mlp_forward(const float *obs,
                           const float *h_in,

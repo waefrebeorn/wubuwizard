@@ -14,7 +14,6 @@
 #include <string.h>
 #include <time.h>
 
-#define WUBU_DGM_MAX_NODES 1024
 #define WUBU_DGM_MAX_LINE 1024
 
 /* ---- AX01: DGM empirical gate ---- */

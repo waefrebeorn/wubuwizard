@@ -15,6 +15,7 @@
 enum {
     WUBU_QK_K = 256,         /* elements in a K-superblock: gguf_block_elems(any QK_K type) */
     WUBU_GRID_ENTRIES = 256, /* iq2xxs/iq3xxs grid tables: one entry per byte value */
+    WUBU_K_SCALE_SIZE = 12,  /* scale bytes in a K-superblock (block_q4_K/q5_K scales[]) */
 };
 
 #endif

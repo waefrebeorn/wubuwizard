@@ -19,7 +19,7 @@
 #include <immintrin.h>
 #endif
 
-#define QK_K 256
+#include "wubu_quant_geom.h"   /* WUBU_QK_K: superblock elems, one owner */
 
 typedef struct {
     uint16_t d;
@@ -36,7 +36,7 @@ int wubu_vec_dot_iq4_xs_q8_k_scalar(int n, float *s, const void *w, const void *
 {
     const wubu_block_iq4_xs *x = (const wubu_block_iq4_xs *)w;
     const block_q8_K         *y = (const block_q8_K *)q8v;
-    const int nb = n / QK_K;
+    const int nb = n / WUBU_QK_K;
 
     float sumf = 0.0f;
     for (int ibl = 0; ibl < nb; ++ibl) {
@@ -44,7 +44,7 @@ int wubu_vec_dot_iq4_xs_q8_k_scalar(int n, float *s, const void *w, const void *
         uint16_t h = x[ibl].scales_h;
         const uint8_t *qs = x[ibl].qs;
         const int8_t  *q8 = y[ibl].qs;
-        for (int ib = 0; ib < QK_K / 32; ib += 2) {
+        for (int ib = 0; ib < WUBU_QK_K / 32; ib += 2) {
             const uint8_t ls1 = (uint8_t)((x[ibl].scales_l[ib / 2] & 0xf) | ((h << 4) & 0x30));
             const uint8_t ls2 = (uint8_t)((x[ibl].scales_l[ib / 2] >> 4) | ((h << 2) & 0x30));
             h >>= 4;
@@ -95,7 +95,7 @@ int wubu_vec_dot_iq4_xs_q8_k_avx2(int n, float *s, const void *w, const void *q8
 {
     const wubu_block_iq4_xs *x = (const wubu_block_iq4_xs *)w;
     const block_q8_K         *y = (const block_q8_K *)q8v;
-    const int nb = n / QK_K;
+    const int nb = n / WUBU_QK_K;
 
     const __m128i values128 = _mm_loadu_si128((const __m128i *)kvalues_iq4nl);
     const __m128i m4b = _mm_set1_epi8(0x0f);
@@ -107,7 +107,7 @@ int wubu_vec_dot_iq4_xs_q8_k_avx2(int n, float *s, const void *w, const void *q8
         uint16_t sh = x[ibl].scales_h;
         __m256i sumi1 = _mm256_setzero_si256();
         __m256i sumi2 = _mm256_setzero_si256();
-        for (int ib = 0; ib < QK_K / 32; ib += 2) {
+        for (int ib = 0; ib < WUBU_QK_K / 32; ib += 2) {
             const __m128i q4bits_1 = _mm_loadu_si128((const __m128i *)qs); qs += 16;
             const __m128i q4bits_2 = _mm_loadu_si128((const __m128i *)qs); qs += 16;
             const __m256i q8b_1 = _mm256_loadu_si256((const __m256i *)q8); q8 += 32;
@@ -139,7 +139,7 @@ int wubu_vec_dot_iq4_xs_q8_k_avx2(int n, float *s, const void *w, const void *q8
 
 int wubu_vec_dot_iq4_xs_q8_k(int n, float *s, const void *w, const void *q8)
 {
-    if (!s || !w || !q8 || n <= 0 || (n % QK_K) != 0) return -1;
+    if (!s || !w || !q8 || n <= 0 || (n % WUBU_QK_K) != 0) return -1;
 #if defined(__AVX2__)
     return wubu_vec_dot_iq4_xs_q8_k_avx2(n, s, w, q8);
 #else

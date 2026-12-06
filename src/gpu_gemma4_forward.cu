@@ -23,7 +23,8 @@
 
 #define Q4K_BLOCK_SIZE 144
 #define Q4K_N_ELEMS   256
-#define QK_K          256
+#include "wubu_quant_geom.h"
+#define QK_K WUBU_QK_K   /* literal owned by wubu_quant_geom.h */
 
 /* ============= GPU kernels (unchanged from previous version) ============= */
 

@@ -48,7 +48,7 @@ typedef struct {
  *   [4*L+1+i] = selectors[i]                        (i in 0..S-1)
  */
 #define WUBU_NORM_SLOTS (4 * WUBU_LAYERS + 1 + WUBU_SELECTORS)
-#define WUBU_MAX_LAYERS 64    /* struct pointer-array cap (runtime L <= 64) */
+/* WUBU_MAX_LAYERS comes from wubu.h (included above): one owner for the struct-array cap. */
 #define WUBU_MAX_NORM_SLOTS (4 * WUBU_MAX_LAYERS + 1 + 8)
 
 /* Gradient accumulators: one float per weight, only for the Muon-updated

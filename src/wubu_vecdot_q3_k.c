@@ -19,13 +19,13 @@
 #include <immintrin.h>
 #endif
 
-#define QK_K 256
+#include "wubu_quant_geom.h"   /* WUBU_QK_K: superblock elems, one owner */
 
 /* ggml's block_q3_K puts the fp16 scale LAST (unlike Q4_K/Q5_K, where it is
  * first): hmask[32] + qs[64] + scales[12] + d(2) = 110 bytes. */
 typedef struct {
-    uint8_t  hmask[QK_K / 8];   /* 32 */
-    uint8_t  qs[QK_K / 4];      /* 64 */
+    uint8_t  hmask[WUBU_QK_K / 8];   /* 32 */
+    uint8_t  qs[WUBU_QK_K / 4];      /* 64 */
     uint8_t  scales[12];
     uint16_t d;
 } wubu_block_q3_k;
@@ -34,12 +34,12 @@ int wubu_vec_dot_q3_k_q8_k_scalar(int n, float *s, const void *w, const void *q8
 {
     const wubu_block_q3_k *x = (const wubu_block_q3_k *)w;
     const block_q8_K      *y = (const block_q8_K *)q8v;
-    const int nb = n / QK_K;
+    const int nb = n / WUBU_QK_K;
 
     const uint32_t kmask1 = 0x03030303u;
     const uint32_t kmask2 = 0x0f0f0f0fu;
 
-    int8_t  aux8[QK_K];
+    int8_t  aux8[WUBU_QK_K];
     int16_t aux16[8];
     int32_t aux32[8];
     float   sums[8];
@@ -54,7 +54,7 @@ int wubu_vec_dot_q3_k_q8_k_scalar(int n, float *s, const void *w, const void *q8
 
         int8_t *a = aux8;
         uint8_t m = 1;
-        for (int j = 0; j < QK_K; j += 128) {
+        for (int j = 0; j < WUBU_QK_K; j += 128) {
             for (int l = 0; l < 32; ++l) a[l] = (int8_t)(q3[l] & 3);
             for (int l = 0; l < 32; ++l) a[l] -= (hm[l] & m) ? 0 : 4;
             a += 32; m <<= 1;
@@ -79,7 +79,7 @@ int wubu_vec_dot_q3_k_q8_k_scalar(int n, float *s, const void *w, const void *q8
         auxs[1] = (auxs[1] & kmask2) | (((tmp >> 2) & kmask1) << 4);
         const int8_t *scales = (const int8_t *)auxs;
 
-        for (int j = 0; j < QK_K / 16; ++j) {
+        for (int j = 0; j < WUBU_QK_K / 16; ++j) {
             for (int l = 0; l < 8; ++l) aux16[l] = (int16_t)(q8[l] * a[l]);
             for (int l = 0; l < 8; ++l) aux32[l] += (scales[j] - 32) * aux16[l];
             q8 += 8; a += 8;
@@ -130,12 +130,12 @@ int wubu_vec_dot_q3_k_q8_k_avx2(int n, float *s, const void *w, const void *q8v)
 {
     const wubu_block_q3_k *x = (const wubu_block_q3_k *)w;
     const block_q8_K      *y = (const block_q8_K *)q8v;
-    const int nb = n / QK_K;
+    const int nb = n / WUBU_QK_K;
 
     const uint32_t kmask1 = 0x03030303u;
     const uint32_t kmask2 = 0x0f0f0f0fu;
 
-    int8_t  aux8[QK_K];
+    int8_t  aux8[WUBU_QK_K];
     int32_t acc32[8];
     uint32_t auxs[4];
     __m256 accf = _mm256_setzero_ps();
@@ -148,7 +148,7 @@ int wubu_vec_dot_q3_k_q8_k_avx2(int n, float *s, const void *w, const void *q8v)
 
         int8_t *a = aux8;
         uint8_t m = 1;
-        for (int j = 0; j < QK_K; j += 128) {
+        for (int j = 0; j < WUBU_QK_K; j += 128) {
             for (int l = 0; l < 32; ++l) a[l] = (int8_t)(q3[l] & 3);
             for (int l = 0; l < 32; ++l) a[l] -= (hm[l] & m) ? 0 : 4;
             a += 32; m <<= 1;
@@ -173,7 +173,7 @@ int wubu_vec_dot_q3_k_q8_k_avx2(int n, float *s, const void *w, const void *q8v)
         const int8_t *scales = (const int8_t *)auxs;
 
         __m256i sumi = _mm256_setzero_si256();
-        for (int j = 0; j < QK_K / 16; ++j) {
+        for (int j = 0; j < WUBU_QK_K / 16; ++j) {
             const __m256i av = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(aux8 + j * 16)));
             const __m256i qv = _mm256_cvtepi8_epi16(_mm_loadu_si128((const __m128i *)(y[i].qs + j * 16)));
             const __m256i prod = _mm256_madd_epi16(av, qv);
@@ -195,7 +195,7 @@ int wubu_vec_dot_q3_k_q8_k_avx2(int n, float *s, const void *w, const void *q8v)
 
 int wubu_vec_dot_q3_k_q8_k(int n, float *s, const void *w, const void *q8)
 {
-    if (!s || !w || !q8 || n <= 0 || (n % QK_K) != 0) return -1;
+    if (!s || !w || !q8 || n <= 0 || (n % WUBU_QK_K) != 0) return -1;
 #if defined(__AVX2__)
     return wubu_vec_dot_q3_k_q8_k_avx2(n, s, w, q8);
 #else

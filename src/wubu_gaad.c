@@ -15,7 +15,7 @@
 #include <stdlib.h>
 #include <math.h>
 
-#define WUBU_M_PI 3.14159265358979323846
+#include "wubu_std.h"   /* M_PI owner */
 
 /* -- Pure C Math Helpers -- */
 
@@ -349,11 +349,11 @@ void wubu_gaad_add_spirals(WubuGaadDecomp *decomp,
     double max_r = min_dim * 0.45;
 
     /* b = ln(φ) / (π/2) -- ensures φ growth per 90° */
-    double b = log(WUBU_PHI) / (WUBU_M_PI / 2.0);
+    double b = log(WUBU_PHI) / (M_PI / 2.0);
 
     for (int arm = 0; arm < num_arms; arm++) {
-        double angle_offset = (2.0 * WUBU_M_PI / num_arms) * arm;
-        double theta_max = 4.0 * WUBU_M_PI;  /* 2 full revolutions */
+        double angle_offset = (2.0 * M_PI / num_arms) * arm;
+        double theta_max = 4.0 * M_PI;  /* 2 full revolutions */
 
         if (initial_r > 0 && max_r > initial_r && b > 1e-6) {
             double tmax = log(max_r / initial_r) / b;

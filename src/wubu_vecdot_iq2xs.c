@@ -19,12 +19,12 @@
 #include <stdint.h>
 #include <string.h>
 
-#define QK_K 256
+#include "wubu_quant_geom.h"   /* WUBU_QK_K: superblock elems, one owner */
 
 typedef struct {
     uint16_t d;
-    uint16_t qs[QK_K / 8];      /* 32 */
-    uint8_t  scales[QK_K / 32]; /* 8  */
+    uint16_t qs[WUBU_QK_K / 8];      /* 32 */
+    uint8_t  scales[WUBU_QK_K / 32]; /* 8  */
 } wubu_block_iq2_xs;
 
 static const uint64_t iq2xs_grid[512] = {
@@ -50,7 +50,7 @@ int wubu_vec_dot_iq2_xs_q8_k_scalar(int n, float *s, const void *w, const void *
 {
     const wubu_block_iq2_xs *x = (const wubu_block_iq2_xs *)w;
     const block_q8_K        *y = (const block_q8_K *)q8v;
-    const int nb = n / QK_K;
+    const int nb = n / WUBU_QK_K;
 
     float sumf = 0.0f;
     for (int i = 0; i < nb; ++i) {
@@ -60,7 +60,7 @@ int wubu_vec_dot_iq2_xs_q8_k_scalar(int n, float *s, const void *w, const void *
          * low nibble of scales[g] covers entries 0-1, the high nibble 2-3, and
          * the dequant carries the IQ2 family's 0.125 * (1 + 2*scale) factor. */
         int bsum = 0;
-        for (int g = 0; g < QK_K / 32; ++g) {
+        for (int g = 0; g < WUBU_QK_K / 32; ++g) {
             const int ls_lo = 1 + 2 * (x[i].scales[g] & 0x0f);
             const int ls_hi = 1 + 2 * (x[i].scales[g] >> 4);
             for (int l = 0; l < 4; ++l) {
@@ -81,7 +81,7 @@ int wubu_vec_dot_iq2_xs_q8_k_scalar(int n, float *s, const void *w, const void *
 
 int wubu_vec_dot_iq2_xs_q8_k(int n, float *s, const void *w, const void *q8)
 {
-    if (!s || !w || !q8 || n <= 0 || (n % QK_K) != 0) return -1;
+    if (!s || !w || !q8 || n <= 0 || (n % WUBU_QK_K) != 0) return -1;
     return wubu_vec_dot_iq2_xs_q8_k_scalar(n, s, w, q8);
 }
 

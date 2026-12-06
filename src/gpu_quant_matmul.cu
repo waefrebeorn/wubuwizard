@@ -16,7 +16,8 @@
 #define __builtin_memcpy memcpy
 #endif
 
-#define QK_K 256
+#include "wubu_quant_geom.h"
+#define QK_K WUBU_QK_K   /* literal owned by wubu_quant_geom.h */
 
 // IQ1_S grid table (2048 × uint64) — needed for IQ1_M dequant
 // Matches gguf_reader.c iq1s_grid exactly

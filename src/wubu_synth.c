@@ -14,7 +14,6 @@
 #include <unistd.h>
 
 #define WUBU_SYNTH_MAX_TEMPLATES 32
-#define WUBU_SYNTH_MAX_OUTPUT 8192
 
 static const char *synth_templates[] = {
     /* 0: scalar_add -- generates a C function that adds two ints */

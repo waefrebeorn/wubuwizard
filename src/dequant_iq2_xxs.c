@@ -17,8 +17,8 @@
 #include <string.h>
 
 // IQ2 block constants
-#define IQ2_XXS_BLOCK_SIZE 66
-#include "wubu_quant_geom.h"   /* WUBU_WUBU_QK_K */
+#include "gguf_reader.h"   /* IQ2_XXS_BLOCK_SIZE + geom owners */
+#include "wubu_quant_geom.h"   /* WUBU_QK_K */
 #include "wubu_f16_bits.h"
 
 /* The float16 decode is not a local copy any more: three copies of these rules existed (this one, gguf_reader.c

@@ -11,8 +11,6 @@
 #include <string.h>
 
 #define WUBU_TOOL_MAX_TOOLS 64
-#define WUBU_TOOL_MAX_NAME 64
-#define WUBU_TOOL_MAX_SCHEMA 512
 
 int wubu_tool_register(wubu_tool_registry_t *reg, const char *name,
                                    const char *description,

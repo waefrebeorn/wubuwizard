@@ -181,26 +181,28 @@ int wubu_dsv4_layer_forward(const wubu_dsv4_layer_t *dl,
     return 0;
 }
 
+enum { DSV4_TENSOR_NAME_MAX = 128 };   /* "blk.%d.attn_<role>" buffer, sized once */
+
 char *wubu_dsv4_tensor_name(int layer, const char *tensor_type) {
     if (!tensor_type) return NULL;
-    char *name = (char *)malloc(128);
+    char *name = (char *)malloc(DSV4_TENSOR_NAME_MAX);
     if (!name) return NULL;
     if (strcmp(tensor_type, "q_a") == 0)
-        snprintf(name, 128, "blk.%d.attn_q_a", layer);
+        snprintf(name, DSV4_TENSOR_NAME_MAX, "blk.%d.attn_q_a", layer);
     else if (strcmp(tensor_type, "q_b") == 0)
-        snprintf(name, 128, "blk.%d.attn_q_b", layer);
+        snprintf(name, DSV4_TENSOR_NAME_MAX, "blk.%d.attn_q_b", layer);
     else if (strcmp(tensor_type, "kv") == 0)
-        snprintf(name, 128, "blk.%d.attn_kv", layer);
+        snprintf(name, DSV4_TENSOR_NAME_MAX, "blk.%d.attn_kv", layer);
     else if (strcmp(tensor_type, "k_up") == 0)
-        snprintf(name, 128, "blk.%d.attn_k", layer);
+        snprintf(name, DSV4_TENSOR_NAME_MAX, "blk.%d.attn_k", layer);
     else if (strcmp(tensor_type, "v_up") == 0)
-        snprintf(name, 128, "blk.%d.attn_v", layer);
+        snprintf(name, DSV4_TENSOR_NAME_MAX, "blk.%d.attn_v", layer);
     else if (strcmp(tensor_type, "o_a") == 0)
-        snprintf(name, 128, "blk.%d.attn_out_a", layer);
+        snprintf(name, DSV4_TENSOR_NAME_MAX, "blk.%d.attn_out_a", layer);
     else if (strcmp(tensor_type, "o_b") == 0)
-        snprintf(name, 128, "blk.%d.attn_out_b", layer);
+        snprintf(name, DSV4_TENSOR_NAME_MAX, "blk.%d.attn_out_b", layer);
     else if (strcmp(tensor_type, "norm") == 0)
-        snprintf(name, 128, "blk.%d.attn_norm", layer);
+        snprintf(name, DSV4_TENSOR_NAME_MAX, "blk.%d.attn_norm", layer);
     else { free(name); return NULL; }
     return name;
 }

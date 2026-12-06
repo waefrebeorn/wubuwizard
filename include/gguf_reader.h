@@ -159,10 +159,19 @@ void wubu_log_map(const float *input, int dim, float R, float *output);
 float wubu_norm(const float *v, int dim);
 float wubu_dot(const float *a, const float *b, int dim);
 
-// IQ block block sizes (256 elements per block)
-#define IQ2_XXS_BLOCK_SIZE 66
+// Block sizes in bytes, one owner (ggml layouts; TQ = type ids in the enum above).
+#define IQ2_XXS_BLOCK_SIZE 66     // d(2) + qs[32]*u16(64)
+#define IQ2_XS_BLOCK_SIZE  74     // d(2) + qs[32]*u16(64) + scales[8]
 #define IQ3_XXS_BLOCK_SIZE 98
 #define IQ4_XS_BLOCK_SIZE  136
+#define Q4_K_BLOCK_SIZE    144    // d(2) + dmin(2) + scales[12] + qs[128] (modern, no qh)
+#define Q5_K_BLOCK_SIZE    176    // d(2) + dmin(2) + scales[12] + qh[32] + qs[128]
+#define NGRID_IQ1S         2048   // IQ1_S grid entries (from ggml-common.h)
+#define IQ1S_DELTA         0.125f
+#define IQ2_S_BLOCK_SIZE   82     // d(2) + qs[64] + qh[8] + scales[8]
+#define IQ3_S_BLOCK_SIZE   110    // d(2) + qs[64] + qh[8] + signs[32] + scales[4]
+#define IQ1_M_BLOCK_SIZE   56     // qs[32] + qh[16] + scales[8]
+#define Q6_K_BLOCK_SIZE    210    // sizeof(block_q6_K): 128+64+16+2
 
 // Block struct for Q8_K (256 elements)
 typedef struct {

@@ -12,13 +12,13 @@
 #endif
 
 #include "gguf_reader.h"
-#include "wubu_quant_geom.h"   /* WUBU_WUBU_QK_K: compile-time superblock size, owned there */
+#include "wubu_quant_geom.h"   /* WUBU_QK_K: compile-time superblock size, owned there */
 
 #define GGML_RESTRICT restrict
 #define GGML_CPU_FP16_TO_FP32(x) fp16_to_fp32(x)
 #define UNUSED(x) (void)(x)
 
-#define K_SCALE_SIZE 12
+#define K_SCALE_SIZE WUBU_K_SCALE_SIZE   /* literal owned by wubu_quant_geom.h (included above) */
 
 /* One owner: include/wubu_f16_bits.h. This body was a hand-rolled copy of the same integer rules; keeping
  * several copies is how the subnormal handling drifted apart between files in the first place. */

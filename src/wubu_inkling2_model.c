@@ -30,27 +30,10 @@ void in2_fwd_mark(int i);
 void in2_ph3_end(void);
 #include "wubu_inkling2_kv.h"
 
-/* Debug dumps used to be written to "C:/Users/eman5/AppData/Local/Temp/", one Windows user's directory. On this box
- * every one of those fopen calls failed silently, so a dump appeared to run and produced nothing -- and a comparison
- * against the missing file then looked like "no difference". One helper, one place, overridable. IN2_DUMPDIR picks
- * the directory; the default is created on first use. */
-#include <sys/stat.h>
-static const char *in2_dumpdir(void)
-{
-    static char d[400];
-    if (!d[0]) {
-        const char *e = getenv("IN2_DUMPDIR");
-        snprintf(d, sizeof d, "%s", e && *e ? e : "/tmp/inkling-dumps");
-        mkdir(d, 0777);
-    }
-    return d;
-}
-static FILE *in2_dumpf(const char *name)
-{
-    char p[600];
-    snprintf(p, sizeof p, "%s/%s", in2_dumpdir(), name);
-    return fopen(p, "wb");
-}
+/* Debug dumps: in2_dumpdir/in2_dumpf live in in2_probe.c (seam header) -- one helper, one place,
+ * IN2_DUMPDIR-overridable. This file carried an identical static copy; a second owner is how the
+ * two drift (they had not yet, which is luck, not design). */
+#include "in2_fwd_internal.h"
 int in2_matvec_quant(gguf_ctx *, const wubu_in2_tensor_t *, int64_t, const float *, int, int, float *);
 
 void in2_rmsnorm_unweighted(const float *x, int n, float eps, float *out);

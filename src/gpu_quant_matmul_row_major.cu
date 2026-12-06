@@ -13,7 +13,8 @@
 #include <cuda_runtime.h>
 #include <stdio.h>
 
-#define QK_K 256
+#include "wubu_quant_geom.h"
+#define QK_K WUBU_QK_K   /* literal owned by wubu_quant_geom.h */
 
 // Shared helpers
 static __device__ float fp16_to_fp32_dev(uint16_t h) {

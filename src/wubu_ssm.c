@@ -86,9 +86,9 @@ void wubu_gpu_ssm_recurrence(
 #endif
 #include <stdio.h>
 
-// QK_K = 256 for all K-quant types (must match quantized_matmul.c)
-#ifndef QK_K
-#define QK_K 256
+// WUBU_QK_K = 256 for all K-quant types (must match quantized_matmul.c)
+#ifndef WUBU_QK_K
+#include "wubu_quant_geom.h"   /* WUBU_QK_K: superblock elems, one owner */
 #endif
 
 // SSM_D_STATE = 128 = 16 × 8 (nice for AVX2 which processes 8 floats at a time)
@@ -340,7 +340,7 @@ void wubu_ssm_forward(const float *x, int B, int T,
                 D_MODEL, VALUE_DIM, 0, N, z_all);
         } else {
             // Decode (N=1): quantize once, reuse for both projections
-            const int n_q8_blocks = (D_MODEL + QK_K - 1) / QK_K;
+            const int n_q8_blocks = (D_MODEL + WUBU_QK_K - 1) / WUBU_QK_K;
             const int q8_buf_size = n_q8_blocks * 292;
             uint8_t *ssm_q8_buf = (uint8_t *)malloc(q8_buf_size);
             if (!ssm_q8_buf) { fprintf(stderr, "SSM forward: q8 alloc failed\n"); goto cleanup; }
@@ -727,7 +727,7 @@ void wubu_ssm_forward_save(const float *x, int B, int T,
     // (Steps 1-10 are identical, just compute)
     
     // Step 1+2: Fused QKV + gate projection via single Q8_K quantization
-    const int n_q8_blocks = (D_MODEL + QK_K - 1) / QK_K;
+    const int n_q8_blocks = (D_MODEL + WUBU_QK_K - 1) / WUBU_QK_K;
     const int q8_buf_size = n_q8_blocks * 292;
     uint8_t *ssm_q8_buf = (uint8_t *)malloc(q8_buf_size);
     if (!ssm_q8_buf) { fprintf(stderr, "SSM save: q8 alloc failed\n"); goto cleanup_save; }
@@ -965,7 +965,7 @@ void wubu_poincare_ssm_forward(const float *x, int B, int T,
     
     // Step 1+2: Fused QKV + gate projection via single Q8_K quantization
     // Both projections use the same input x[s], so quantize once and reuse
-    const int n_q8_blocks = (D_MODEL + QK_K - 1) / QK_K;
+    const int n_q8_blocks = (D_MODEL + WUBU_QK_K - 1) / WUBU_QK_K;
     const int q8_buf_size = n_q8_blocks * 292;  // Q8K_BLOCK_SIZE
     uint8_t *ssm_q8_buf = (uint8_t *)malloc(q8_buf_size);
     block_q8_K *ssm_q8 = (block_q8_K *)ssm_q8_buf;

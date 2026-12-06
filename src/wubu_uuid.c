@@ -17,6 +17,9 @@
  * SPDX-License-Identifier: WaefreBeorn-UMV3
  */
 #include "wubu_uuid.h"
+
+/* UUIDv7 text form is 36 chars + NUL; every buffer/length derives from that one fact. */
+enum { WUBU_UUID7_CHARS = 36, WUBU_UUID7_CAP = WUBU_UUID7_CHARS + 1 };
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -98,12 +101,12 @@ static void format_uuid(char *buf, uint64_t ts_ms, uint32_t counter, uint64_t ra
     uint16_t rand_mid = (uint16_t)((rand_seed >> 14) & 0xFFFF);
     uint32_t rand_lo = (uint32_t)((rand_seed >> 30) & 0xFFFFFFFF);
 
-    snprintf(buf, 37, "%08x-%04x-%04x-%04x-%04x%08x",
+    snprintf(buf, WUBU_UUID7_CAP, "%08x-%04x-%04x-%04x-%04x%08x",
              t_hi, t_lo, mid, var_hi, rand_mid, rand_lo);
 }
 
 char *wubu_uuid_v7(char *buf, size_t len) {
-    if (len < 37) return NULL;
+    if (len < (size_t) WUBU_UUID7_CAP) return NULL;
 
     uint64_t ts_ms = current_ts_ms();
 
@@ -129,9 +132,9 @@ char *wubu_uuid_v7(char *buf, size_t len) {
 }
 
 char *wubu_uuid_v7_alloc(void) {
-    char *buf = (char *)malloc(37);
+    char *buf = (char *)malloc(WUBU_UUID7_CAP);
     if (!buf) return NULL;
-    return wubu_uuid_v7(buf, 37);
+    return wubu_uuid_v7(buf, WUBU_UUID7_CAP);
 }
 
 int64_t wubu_uuid_v7_timestamp(const char *uuid) {

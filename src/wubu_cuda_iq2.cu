@@ -23,7 +23,8 @@
 #include <mutex>
 
 #define IQ2_XXS_BLOCK_SIZE 66
-#define QK_K 256
+#include "wubu_quant_geom.h"
+#define QK_K WUBU_QK_K   /* literal owned by wubu_quant_geom.h */
 
 #include "wubu_iq2_tables.h"
 

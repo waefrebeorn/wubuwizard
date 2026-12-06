@@ -161,13 +161,14 @@ int wubu_fs_trainer_step(wubu_fs_trainer_t *ft, int trainable,
     /* 4. grow diagnosis: under-coherent files -> the amoeba grows
      * toward them (more KV blocks = more capacity to understand) */
     if (n_files > 0 && entries) {
+        enum { FS_PATH_CHARS = 512 };   /* relpath buffer, sized once */
         char **paths = (char **)calloc((size_t)n_files, sizeof(char *));
         float *scores = (float *)calloc((size_t)n_files, sizeof(float));
         if (paths && scores) {
             for (int i = 0; i < n_files; i++) {
-                paths[i] = malloc(512);
+                paths[i] = malloc(FS_PATH_CHARS);
                 if (paths[i])
-                    snprintf(paths[i], 512, "%s", entries[i].relpath);
+                    snprintf(paths[i], FS_PATH_CHARS, "%s", entries[i].relpath);
                 scores[i] = 0.0f;   /* per-file scores come from the
                                      * embedding bridge in grow_kv */
             }

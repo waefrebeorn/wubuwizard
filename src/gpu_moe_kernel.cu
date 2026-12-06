@@ -11,7 +11,8 @@
 #include <cuda_runtime.h>
 #include <stdio.h>
 
-#define QK_K 256
+#include "wubu_quant_geom.h"
+#define QK_K WUBU_QK_K   /* literal owned by wubu_quant_geom.h */
 #define D_FF 512
 #define D_MODEL 2048
 #define WARP_SIZE 32

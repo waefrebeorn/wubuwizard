@@ -2,8 +2,8 @@
 #include <stddef.h>
 #include "gguf_reader.h"
 #include "wubu_portable_simd.h"
-#ifndef QK_K
-#define QK_K 256
+#ifndef WUBU_QK_K
+#include "wubu_quant_geom.h"   /* WUBU_QK_K: superblock elems, one owner */
 #endif
 // weight_type: GGML_TYPE for W
 // n_rows, n_cols: dimensions
@@ -29,7 +29,7 @@ void quantized_matmul_from_q8(const void *q8_x,
         for (int64_t j = 0; j < n_cols; j++) {
             const block_q8_K *q8 = (const block_q8_K *)q8_x;
             float sum = 0.0f;
-            for (int64_t qb = 0; qb < (n_rows + QK_K - 1) / QK_K; qb++) {
+            for (int64_t qb = 0; qb < (n_rows + WUBU_QK_K - 1) / WUBU_QK_K; qb++) {
                 float dq = q8[qb].d;
                 for (int l = 0; l < 256 && qb * 256 + l < n_rows; l++) {
                     sum += dq * (float)q8[qb].qs[l] * f32_w[qb * 256 + l + j * n_rows];
@@ -48,7 +48,7 @@ void quantized_matmul_from_q8(const void *q8_x,
             const float *w_col = (const float *)W + j * n_rows;
             const block_q8_K *q8 = (const block_q8_K *)q8_x;
             float sum = 0.0f;
-            for (int64_t qb = 0; qb < (n_rows + QK_K - 1) / QK_K; qb++) {
+            for (int64_t qb = 0; qb < (n_rows + WUBU_QK_K - 1) / WUBU_QK_K; qb++) {
                 float dq = q8[qb].d;
                 for (int l = 0; l < 256 && qb * 256 + l < n_rows; l++) {
                     sum += dq * (float)q8[qb].qs[l] * w_col[qb * 256 + l];
@@ -82,7 +82,7 @@ void quantized_matmul_from_q8(const void *q8_x,
     }
 
     int64_t blk_sz = block_size_for_type(weight_type);
-    int64_t n_blocks_per_col = (n_rows + QK_K - 1) / QK_K;
+    int64_t n_blocks_per_col = (n_rows + WUBU_QK_K - 1) / WUBU_QK_K;
     int64_t col_stride = (col_stride_bytes > 0) ? col_stride_bytes : (n_blocks_per_col * blk_sz);
 
     #pragma omp parallel for if(n_cols > 8)

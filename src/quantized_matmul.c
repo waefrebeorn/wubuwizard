@@ -32,7 +32,7 @@
 // ========================================================================
 // Block sizes (from ggml-common.h)
 // ========================================================================
-#define QK_K gguf_block_elems(GGML_TYPE_Q8_K)   /* asked of the owner per use; pure fn, arithmetic sites only */
+#define QK8K_ELEMS gguf_block_elems(GGML_TYPE_Q8_K)   /* asked of the owner per use; pure fn, arithmetic sites only */
 // block_q8_K: float d (4) + int8_t qs[256] (256) + int16_t bsums[16] (32) = 292
 #define Q8K_BLOCK_SIZE gguf_block_bytes(GGML_TYPE_Q8_K)   /* same */
 
@@ -200,7 +200,7 @@ void quantized_matmul(const float *x,
     }
 
     // Quantized types: use Q8_K activation quantization + ggml_vec_dot
-    int64_t n_q8_blocks = (n_rows + QK_K - 1) / QK_K;
+    int64_t n_q8_blocks = (n_rows + QK8K_ELEMS - 1) / QK8K_ELEMS;
     int64_t q8_size = n_q8_blocks * Q8K_BLOCK_SIZE;
     
     // Stack-allocate Q8_K buffer for small sizes, heap for large
@@ -219,7 +219,7 @@ void quantized_matmul(const float *x,
     // Quantize input to Q8_K
     quantize_row_q8_K(x, q8_buf, n_rows);
     int64_t blk_sz = block_size_for_type(weight_type);
-    int64_t n_blocks_per_col = (n_rows + QK_K - 1) / QK_K;
+    int64_t n_blocks_per_col = (n_rows + QK8K_ELEMS - 1) / QK8K_ELEMS;
     int64_t col_stride = (col_stride_bytes > 0) ? col_stride_bytes : (n_blocks_per_col * blk_sz);
     
     // Select the right vec_dot function
@@ -358,10 +358,10 @@ void quantized_matmul_from_q8(const void *q8_x,
             const float *w_col = (const float *)W + j * n_rows;
             const block_q8_K *q8 = (const block_q8_K *)q8_x;
             float sum = 0.0f;
-            for (int64_t qb = 0; qb < (n_rows + QK_K - 1) / QK_K; qb++) {
+            for (int64_t qb = 0; qb < (n_rows + QK8K_ELEMS - 1) / QK8K_ELEMS; qb++) {
                 float dq = q8[qb].d;
-                for (int l = 0; l < QK_K && qb * QK_K + l < n_rows; l++) {
-                    sum += dq * (float)q8[qb].qs[l] * w_col[qb * QK_K + l];
+                for (int l = 0; l < QK8K_ELEMS && qb * QK8K_ELEMS + l < n_rows; l++) {
+                    sum += dq * (float)q8[qb].qs[l] * w_col[qb * QK8K_ELEMS + l];
                 }
             }
             y[j] = sum;
@@ -387,10 +387,10 @@ void quantized_matmul_from_q8(const void *q8_x,
         for (int64_t j = 0; j < n_cols; j++) {
             const block_q8_K *q8 = (const block_q8_K *)q8_x;
             float sum = 0.0f;
-            for (int64_t qb = 0; qb < (n_rows + QK_K - 1) / QK_K; qb++) {
+            for (int64_t qb = 0; qb < (n_rows + QK8K_ELEMS - 1) / QK8K_ELEMS; qb++) {
                 float dq = q8[qb].d;
-                for (int l = 0; l < QK_K && qb * QK_K + l < n_rows; l++) {
-                    sum += dq * (float)q8[qb].qs[l] * f32_w[qb * QK_K + l + j * n_rows];
+                for (int l = 0; l < QK8K_ELEMS && qb * QK8K_ELEMS + l < n_rows; l++) {
+                    sum += dq * (float)q8[qb].qs[l] * f32_w[qb * QK8K_ELEMS + l + j * n_rows];
                 }
             }
             y[j] = sum;
@@ -437,7 +437,7 @@ void quantized_matmul_from_q8(const void *q8_x,
     }
 
     int64_t blk_sz = block_size_for_type(weight_type);
-    int64_t n_blocks_per_col = (n_rows + QK_K - 1) / QK_K;
+    int64_t n_blocks_per_col = (n_rows + QK8K_ELEMS - 1) / QK8K_ELEMS;
     int64_t col_stride = (col_stride_bytes > 0) ? col_stride_bytes : (n_blocks_per_col * blk_sz);
 
     #pragma omp parallel for if(n_cols > 8)
@@ -494,7 +494,7 @@ void quantized_matmul_batched(const float *x,
         return;
     }
 
-    int64_t n_q8_blocks = (n_rows + QK_K - 1) / QK_K;
+    int64_t n_q8_blocks = (n_rows + QK8K_ELEMS - 1) / QK8K_ELEMS;
     int64_t q8_tok_bytes = n_q8_blocks * Q8K_BLOCK_SIZE;
     int64_t q8_total = N * q8_tok_bytes;
 
@@ -549,7 +549,7 @@ void quantized_matmul_batched(const float *x,
     }
 
     int64_t blk_sz = block_size_for_type(weight_type);
-    int64_t n_blocks_per_col = (n_rows + QK_K - 1) / QK_K;
+    int64_t n_blocks_per_col = (n_rows + QK8K_ELEMS - 1) / QK8K_ELEMS;
     int64_t col_stride = (col_stride_bytes > 0) ? col_stride_bytes : (n_blocks_per_col * blk_sz);
 
     #pragma omp parallel for if(n_cols > 32)
@@ -583,7 +583,7 @@ void quantized_matmul_subset(const float *x,
         weight_type == GGML_TYPE_Q2_K || weight_type == GGML_TYPE_Q3_K) {
         // For these types, just compute each column individually
         int64_t blk_sz = block_size_for_type(weight_type);
-        int64_t n_blocks = (n_rows + QK_K - 1) / QK_K;
+        int64_t n_blocks = (n_rows + QK8K_ELEMS - 1) / QK8K_ELEMS;
         int64_t stride = (col_stride_bytes > 0) ? col_stride_bytes : (n_blocks * blk_sz);
         #pragma omp parallel for if(n_cols > 4)
         for (int i = 0; i < n_cols; i++) {
@@ -626,7 +626,7 @@ void quantized_matmul_subset(const float *x,
     }
     
     int64_t blk_sz = block_size_for_type(weight_type);
-    int64_t n_blocks = (n_rows + QK_K - 1) / QK_K;
+    int64_t n_blocks = (n_rows + QK8K_ELEMS - 1) / QK8K_ELEMS;
     int64_t stride = (col_stride_bytes > 0) ? col_stride_bytes : (n_blocks * blk_sz);
     
     #pragma omp parallel for if(n_cols > 8)

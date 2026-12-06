@@ -13,8 +13,6 @@
 
 // ========== IQ1_S Grid Table (2048 × uint64) ==========
 // From ggml-common.h — lookup table for 1.5625 bpw dequantization
-#define NGRID_IQ1S 2048
-#define IQ1S_DELTA 0.125f
 
 static uint64_t iq1s_grid[NGRID_IQ1S] = {
     0xffffffffffffffff, 0xffffffffffffff01, 0xffffffffffff0000, 0xffffffffffff01ff,
@@ -718,11 +716,9 @@ gguf_tensor_info* gguf_find_tensor(gguf_ctx *ctx, const char *name) {
 
 // ========== Q5_K Dequantization ==========
 
-#include "wubu_quant_geom.h"   /* WUBU_WUBU_QK_K: compile-time superblock size, one owner */
+#include "wubu_quant_geom.h"   /* WUBU_QK_K: compile-time superblock size, one owner */
 // block_q4_K: d(2) + dmin(2) + scales(12) + qs(128) = 144 bytes (NO qh field in modern format)
-#define Q4_K_BLOCK_SIZE 144
 // block_q5_K: d(2) + dmin(2) + scales(12) + qh(32) + qs(128) = 176 bytes
-#define Q5_K_BLOCK_SIZE 176
 
 // Forward declaration for 6-bit scale extraction (defined after Q5_K)
 static inline void get_scale_min_k4(int j, const uint8_t *q, uint8_t *d, uint8_t *m);
@@ -1006,16 +1002,9 @@ void dequantize_iq4_nl_row(const uint8_t *data, float *output, int64_t n_elems) 
     }
 }
 
-#define Q6_K_BLOCK_SIZE 210  // sizeof(block_q6_K): 128+64+16+2
 
 // IQ2_XXS block sizes (used in gguf_read_tensor_f32) — verified from GGUF data offsets
 // block_iq2_xxs: 66 bytes per 256 elements = 2.0625 bpw
-#define IQ2_XXS_BLOCK_SIZE 66
-#define IQ2_XS_BLOCK_SIZE 74   // d(2) + qs[32]*u16(64) + scales[8] = 74 bytes (2.3125 bpw, canonical)
-#define IQ2_S_BLOCK_SIZE 82
-#define IQ3_XXS_BLOCK_SIZE 98  // d(fp16,2) + qs[96] = 98 bytes
-#define IQ3_S_BLOCK_SIZE 110   // d(2) + qs[64] + qh[8] + signs[32] + scales[4] = 110
-#define IQ1_M_BLOCK_SIZE 56    // qs[32] + qh[16] + scales[8] = 56
 
 // Forward declarations for dequant functions defined after gguf_read_tensor_f32
 void dequantize_iq3_xxs_row(const uint8_t *data, float *output, int64_t n_elems);
@@ -2232,7 +2221,6 @@ int gguf_buffer_data(gguf_ctx *ctx) {
 }
 
 // Q4_K block: d(fp16,2) + dmin(fp16,2) + scales[12] + qs[128] = 144 bytes per 256 elements (modern, NO qh field)
-#define Q4_K_BLOCK_SIZE 144
 
 static inline void get_scale_min_k4(int j, const uint8_t *q, uint8_t *d, uint8_t *m) {
     // From llama.cpp ggml-quants.c
@@ -2378,7 +2366,6 @@ static const uint8_t ksigns_iq2xs[128] = {
 // qs layout: for each of 8 groups of 32 elements, read 2 uint32_t (8 bytes):
 //   aux32[0] (4 bytes) = 4 grid indices (1 byte each, 0-255)
 //   aux32[1] (4 bytes) = sign info packed in bits 7*l (7 bits per l) + scale in top 4 bits
-#define IQ2_XXS_BLOCK_SIZE 66
 
 void dequantize_iq2_xxs_row(const uint8_t *data, float *output, int64_t n_elems) {
     // Reference: llama.cpp ggml-quants.c dequantize_row_iq2_xxs()
