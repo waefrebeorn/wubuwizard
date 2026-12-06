@@ -234,7 +234,7 @@ static float in2_dot_f16_cpu(const uint16_t *w, const float *x, int n)
     __m256 acc = _mm256_setzero_ps();
     int i = 0;
     for (; i + 8 <= n; i += 8) {
-        if ((i & 63) == 0 && i + in2_blk_elems(GGML_TYPE_Q8_0) < n) __builtin_prefetch(w + i + in2_blk_elems(GGML_TYPE_Q8_0), 0, 3);
+        if ((i & 63) == 0 && i + in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */ < n) __builtin_prefetch(w + i + in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */, 0, 3);
         acc = _mm256_fmadd_ps(_mm256_cvtph_ps(_mm_loadu_si128((const __m128i *) (w + i))),
                               _mm256_loadu_ps(x + i), acc);
     }

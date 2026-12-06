@@ -185,7 +185,7 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                         if (qb && xd && yg) {
                             quantize_row_q8_K(x + (size_t) t * d, qb, d);
                             for (int b = 0; b < nbk; ++b)
-                                for (int i = 0; i < in2_blk_elems(GGML_TYPE_Q8_0); ++i) xd[b * in2_blk_elems(GGML_TYPE_Q8_0) + i] = (float) qb[b].qs[i] * qb[b].d;
+                                for (int i = 0; i < in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */; ++i) xd[b * in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */ + i] = (float) qb[b].qs[i] * qb[b].d;
                             const int64_t rb_gu = gguf_raw_size(16, d);
                             const unsigned char *bgu = wubu_inkling2_map_ptr(ctx, &L->gate_up);
                             if (rb_gu > 0 && bgu && wubu_cuda_resident_iq2_matvec) {
@@ -254,14 +254,14 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                                  * compare again: this is the card's arithmetic, and the only number the kernel can be
                                  * held to. */
                                 if (getenv("IN2_GRP_PARITY_Q8") && (d % gguf_block_elems(GGML_TYPE_Q8_K)) == 0) {
-                                    const int nbq = d / in2_blk_elems(GGML_TYPE_Q8_0);
+                                    const int nbq = d / in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */;
                                     block_q8_K *qb = (block_q8_K *) malloc(sizeof(block_q8_K) * (size_t) nbq);
                                     float *xr = (float *) malloc(sizeof(float) * (size_t) d);
                                     float *ref2 = (float *) malloc(sizeof(float) * (size_t) (2 * DFF));
                                     if (qb && xr && ref2) {
                                         quantize_row_q8_K(x + (size_t) t * d, qb, d);
                                         for (int i = 0; i < d; ++i)
-                                            xr[i] = (float) qb[i / in2_blk_elems(GGML_TYPE_Q8_0)].qs[i % in2_blk_elems(GGML_TYPE_Q8_0)] * qb[i / in2_blk_elems(GGML_TYPE_Q8_0)].d;
+                                            xr[i] = (float) qb[i / in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */].qs[i % in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */] * qb[i / in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */].d;
                                         if (in2_matvec_quant(ctx, &L->gate_up, (int64_t) e * 2 * DFF * d, xr, 2 * DFF, d, ref2)
                                                 == WUBU_INKLING2_OK) {
                                             double mx2 = 0, sc2 = 0;

@@ -1191,11 +1191,11 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
                     if (!sp || wbk != wb_b) okall = 0; else srcs[k] = sp;
                 }
                 if (okall) {
-                    void *aq = ty19_b ? NULL : malloc(((size_t) d / in2_blk_elems(GGML_TYPE_Q8_0)) * sizeof(in2_q8k_blk));
-                    const int ab = ty19_b ? d * (int) sizeof(float) : (d / in2_blk_elems(GGML_TYPE_Q8_0)) * (int) sizeof(in2_q8k_blk);
+                    void *aq = ty19_b ? NULL : malloc(((size_t) d / in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */) * sizeof(in2_q8k_blk));
+                    const int ab = ty19_b ? d * (int) sizeof(float) : (d / in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */) * (int) sizeof(in2_q8k_blk);
                     const void *act_b = ty19_b ? (const void *) (x + (size_t) t * d) : (const void *) aq;
                     if (aq || ty19_b) {
-                        if (aq) in2_q8k_quantise(x + (size_t) t * d, d / in2_blk_elems(GGML_TYPE_Q8_0), (in2_q8k_blk *) aq);
+                        if (aq) in2_q8k_quantise(x + (size_t) t * d, d / in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */, (in2_q8k_blk *) aq);
                         int64_t ids[64];
                         if (got > 64) okall = 0;
                         for (int k = 0; okall && k < got; ++k) {

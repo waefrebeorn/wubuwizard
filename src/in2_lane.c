@@ -611,7 +611,7 @@ if (t && t->info && t->info->ggml_type == 19 && n_out > 0 && n_in > 0
                      * neutral inside the run-to-run spread, because IQ2_S is 5 of 24 layers. A path that costs activation
                      * precision and buys no measured speed is opt-in, not default. IN2_Q8IQ2S=1 enables it. */
                     if (getenv("IN2_Q8IQ2S") != NULL && (n_in % gguf_block_elems(GGML_TYPE_Q8_K)) == 0) {
-                        const int nblk22 = (int) (n_in / in2_blk_elems(GGML_TYPE_Q8_0));
+                        const int nblk22 = (int) (n_in / in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */);
                         block_q8_K *q822 = (block_q8_K *) mv_alloc(sizeof(block_q8_K) * (size_t) nblk22);
                         if (q822) {
                             quantize_row_q8_K(x, q822, n_in);
@@ -647,7 +647,7 @@ if (t && t->info && t->info->ggml_type == 19 && n_out > 0 && n_in > 0
      * scalar dequant. The MoE does NOT reach in2_matvec_quant_nt (it goes quant_mt -> quant -> here), which is why the
      * first wiring of this kernel never ran: IN2_I2CHECK printed nothing at all.
      * IN2_I2CHECK compares against dequantize_iq2_xxs_row on real rows of this tensor. */
-    if (t && t->info && t->info->ggml_type == 16 && (n_in % in2_blk_elems(GGML_TYPE_Q8_0)) == 0 && n_out > 0 &&
+    if (t && t->info && t->info->ggml_type == 16 && (n_in % in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */) == 0 && n_out > 0 &&
         getenv("IN2_NO_I2KERN") == NULL) {
         const int64_t rb16 = gguf_raw_size(16, n_in);
         const int64_t bo16 = (elem_off == 0) ? 0 : gguf_raw_size(16, elem_off);
@@ -693,7 +693,7 @@ if (t && t->info && t->info->ggml_type == 19 && n_out > 0 && n_in > 0
     }
     /* IQ1_S: the 6 expert tensors that hold most of the file, and one of the two types measured to own the fast
      * lane's error. Fused f32-activation dot, so the activation is never quantised. */
-    if (t && t->info && t->info->ggml_type == 19 && (n_in % in2_blk_elems(GGML_TYPE_Q8_0)) == 0 && n_out > 0 &&
+    if (t && t->info && t->info->ggml_type == 19 && (n_in % in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */) == 0 && n_out > 0 &&
         getenv("IN2_NO_I1KERN") == NULL) {
         const int64_t rb19 = gguf_raw_size(19, n_in);
         if (rb19 > 0) {
@@ -766,7 +766,7 @@ if (t && t->info && t->info->ggml_type == 19 && n_out > 0 && n_in > 0
     if (getenv("IN2_GPU_Q") && t && t->info && n_in > 0 && n_out > 0 &&
         ((t->info->ggml_type == 42 && (n_in % 64) == 0) ||
          ((t->info->ggml_type == 8 || t->info->ggml_type == 14 || t->info->ggml_type == 16) &&
-          (n_in % in2_blk_elems(GGML_TYPE_Q8_0)) == 0))) {
+          (n_in % in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */) == 0))) {
         ++g_eg_try;
         void *efn = in2_qsym((int)t->info->ggml_type);
         const long long erb = gguf_raw_size((int)t->info->ggml_type, n_in);
@@ -796,7 +796,7 @@ if (t && t->info && t->info->ggml_type == 19 && n_out > 0 && n_in > 0
         }
     }
 
-    if (t && t->info && t->info->ggml_type == 23 && (n_in % in2_blk_elems(GGML_TYPE_Q8_0)) == 0 && n_out > 0 &&
+    if (t && t->info && t->info->ggml_type == 23 && (n_in % in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */) == 0 && n_out > 0 &&
         getenv("IN2_NO_I4KERN") == NULL) {
         const int64_t rb23 = gguf_raw_size(23, n_in);
         if (rb23 > 0) {
@@ -869,13 +869,13 @@ if (t && t->info && t->info->ggml_type == 19 && n_out > 0 && n_in > 0
     if (in2_kernels_enabled() && !exact_this_ty && t && t->info &&
         wubu_iq_supported(ty_mv) && in2_ty_verified(ty_mv)) {
         const int q8_0_act = (ty_mv == 8 || ty_mv == 40 || ty_mv == 42);
-        const int be = q8_0_act ? 32 : in2_blk_elems(GGML_TYPE_Q8_0);
+        const int be = q8_0_act ? 32 : in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */;
         const int64_t rb = (n_in % be == 0) ? gguf_raw_size(ty_mv, n_in) : -1;
         if (rb > 0) {
             unsigned char *whole = (unsigned char *)mv_alloc((size_t)rb * (size_t)n_out);
             void *actbuf = q8_0_act
                 ? mv_alloc(((size_t)n_in / 32) * sizeof(in2_q8_0_blk))
-                : mv_alloc(((size_t)n_in / in2_blk_elems(GGML_TYPE_Q8_0)) * sizeof(in2_q8k_blk));
+                : mv_alloc(((size_t)n_in / in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */) * sizeof(in2_q8k_blk));
             const int64_t boff = (elem_off == 0) ? 0 : gguf_raw_size(ty_mv, elem_off);
             if (whole && actbuf && boff >= 0) {
                 wubu_in2_tensor_t sh = *t;
@@ -886,7 +886,7 @@ if (t && t->info && t->info->ggml_type == 19 && n_out > 0 && n_in > 0
                 if (msrc || wubu_inkling2_read(ctx, &sh, whole, rb * n_out) == WUBU_INKLING2_OK) {
                     const unsigned char *src = msrc ? msrc : whole;
                     if (q8_0_act) in2_q8_0_quantise(x, n_in / 32, (in2_q8_0_blk *)actbuf);
-                    else          in2_q8k_quantise(x, n_in / in2_blk_elems(GGML_TYPE_Q8_0), (in2_q8k_blk *)actbuf);
+                    else          in2_q8k_quantise(x, n_in / in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */, (in2_q8k_blk *)actbuf);
                     const void *ap[1] = { actbuf };
                     float *op[1] = { y };
                     int gpu_done = 0;
@@ -900,7 +900,7 @@ if (t && t->info && t->info->ggml_type == 19 && n_out > 0 && n_in > 0
                         if (in2_gpu_state == 1) {
                             const int act_bytes = q8_0_act
                                 ? (n_in / 32) * (int) sizeof(in2_q8_0_blk)
-                                : (n_in / in2_blk_elems(GGML_TYPE_Q8_0)) * (int) sizeof(in2_q8k_blk);
+                                : (n_in / in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */) * (int) sizeof(in2_q8k_blk);
                             const double _g0 = in2_now();
                             const int g_rc = in2_gpu_resident_id(ty_mv, t->file_offset + boff, src,
                                                                  (size_t) rb * (size_t) n_out, actbuf,
@@ -932,7 +932,7 @@ if (t && t->info && t->info->ggml_type == 19 && n_out > 0 && n_in > 0
                                         if (fabs((double) ref[vi]) > mag) mag = fabs((double) ref[vi]);
                                     }
                                     fprintf(stderr, "MOECHECK ty=%d n_in=%d n_out=%d blk256=%d src=%p (%s) max_abs=%.3e max|ref|=%.3e rel=%.3e%c",
-                                            ty_mv, n_in, n_out, n_in % in2_blk_elems(GGML_TYPE_Q8_0) == 0, (const void *) src, t->info->name, mx, mag,
+                                            ty_mv, n_in, n_out, n_in % in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */ == 0, (const void *) src, t->info->name, mx, mag,
                                             mag > 0.0 ? mx / mag : 0.0, 10);
                                     mv_release(ref);
                                 }
@@ -979,10 +979,10 @@ if (t && t->info && t->info->ggml_type == 19 && n_out > 0 && n_in > 0
      * the kernel. */
     int bq_exact = 0;
     { const char *e = getenv("IN2_EXACT_TY"); if (e && atoi(e) == (int)ty_mv) bq_exact = 1; }
-    if (in2_kernels_enabled() && !bq_exact && (n_in % in2_blk_elems(GGML_TYPE_Q8_0)) == 0 &&
+    if (in2_kernels_enabled() && !bq_exact && (n_in % in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */) == 0 &&
         (ty_mv == 16 || ty_mv == 17 || ty_mv == 22) && wubu_iq_supported(ty_mv)) {
         const int64_t rb = gguf_raw_size(ty_mv, n_in);
-        in2_q8k_blk *act = (in2_q8k_blk *)mv_alloc(((size_t)n_in / in2_blk_elems(GGML_TYPE_Q8_0)) * sizeof(in2_q8k_blk));
+        in2_q8k_blk *act = (in2_q8k_blk *)mv_alloc(((size_t)n_in / in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */) * sizeof(in2_q8k_blk));
         if (act) {
             const int64_t eo   = elem_off;
             const int64_t boff = (eo == 0) ? 0 : gguf_raw_size(ty_mv, eo);
@@ -1001,7 +1001,7 @@ if (t && t->info && t->info->ggml_type == 19 && n_out > 0 && n_in > 0
                 if (whole && wubu_inkling2_read(ctx, &sh, whole, rb * n_out) == WUBU_INKLING2_OK) srcp = whole;
             }
             if (msrc || srcp) {
-                in2_q8k_quantise(x, n_in / in2_blk_elems(GGML_TYPE_Q8_0), act);   /* groups, not elements: 9 blocks for a 2304 row */
+                in2_q8k_quantise(x, n_in / in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */, act);   /* groups, not elements: 9 blocks for a 2304 row */
                 const void *ap[1] = { (const void *)act };
                 float *op[1] = { y };
                 wubu_iq_rows(ty_mv, (const void *)srcp, (size_t)rb, n_in, ap, 1, op, 0, n_out);
@@ -1033,7 +1033,7 @@ if (t && t->info && t->info->ggml_type == 19 && n_out > 0 && n_in > 0
      * bytes -- the per-row call and its repeated index setup is the difference. The branch below keeps the row lane
      * as the fallback, and IN2_NO_IQ2_Q8 leaves this function exactly as it was. Exact f32 (IN2_EXACT_TY=17) costs
      * 24x: 6.282 s of ty17 per 16 tokens against 0.507 s, and 1.88 tok/s against 4.76. */
-    if ((ty_mv == 17 || ty_mv == 22) && (n_in % in2_blk_elems(GGML_TYPE_Q8_0)) == 0 && n_out > 0 && getenv("IN2_IQ2_Q8") != NULL) {
+    if ((ty_mv == 17 || ty_mv == 22) && (n_in % in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */) == 0 && n_out > 0 && getenv("IN2_IQ2_Q8") != NULL) {
         const int tq = (int) ty_mv;
         const int64_t rbq = gguf_raw_size(tq, n_in);
         const int64_t boq = (elem_off == 0) ? 0 : gguf_raw_size(tq, elem_off);
@@ -1276,10 +1276,10 @@ int in2_matvec_quant(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off
                     xq8[i] = (float) qb0[i / 32].qs[i % 32] * in2_half_to_float(qb0[i / 32].d);
                 xa = xq8;
             }
-        } else if ((n_in % in2_blk_elems(GGML_TYPE_Q8_0)) == 0) {
+        } else if ((n_in % in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */) == 0) {
             block_q8_K qb[16];
             quantize_row_q8_K(x, qb, n_in);
-            for (int i = 0; i < n_in; ++i) xq8[i] = (float) qb[i / in2_blk_elems(GGML_TYPE_Q8_0)].qs[i % in2_blk_elems(GGML_TYPE_Q8_0)] * qb[i / in2_blk_elems(GGML_TYPE_Q8_0)].d;
+            for (int i = 0; i < n_in; ++i) xq8[i] = (float) qb[i / in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */].qs[i % in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */] * qb[i / in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */].d;
             xa = xq8;
         }
     }
@@ -1376,7 +1376,7 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
      * GPU in the loop. rel ~1e-1 means the repack is wrong and nothing may be wired to it; rel ~1e-7 means the existing
      * int8 kernel can serve these shapes (which is the only reason to build the repack at all). */
     if (getenv("IN2_KPARITY") && t && t->info && nt == 1 && n_in > 0 && n_out >= 1 &&
-        (n_in % in2_blk_elems(GGML_TYPE_Q8_0)) == 0 && (t->info->ggml_type == 12 || t->info->ggml_type == 13 || t->info->ggml_type == 14)) {
+        (n_in % in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */) == 0 && (t->info->ggml_type == 12 || t->info->ggml_type == 13 || t->info->ggml_type == 14)) {
         const int ty = (int) t->info->ggml_type;
         static int seen[IN2_TYPE_SLOTS];
         static int8_t *qbuf; static float *abbuf, *sxbuf; static uint8_t *rowbuf; static long rbsz;
@@ -1571,7 +1571,7 @@ gpu_q_skip:;
     /* K-QUANT PROJECTIONS ON THE CARD. Q4_K/Q5_K/Q6_K have no kernel of their own and used to be 33 ms of CPU work
      * every token. The lane now serves them through the affine int8 repack (src/wubu_k_repack.c), so this is the same
      * kernel and the same submission shape; the only new cost is the one-off repack at upload. */
-    if ((ty == 12 || ty == 13 || ty == 14) && nt == 1 && n_out > 0 && n_in > 0 && (n_in % in2_blk_elems(GGML_TYPE_Q8_0)) == 0 &&
+    if ((ty == 12 || ty == 13 || ty == 14) && nt == 1 && n_out > 0 && n_in > 0 && (n_in % in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */) == 0 &&
         wubu_vk_matvec) {
         static int vk_k = -1;
         /* OPT-IN (IN2_K_GPU=1) until the residency miss below is fixed: as wired it re-repacks every call and runs
@@ -1788,7 +1788,7 @@ gpu_q_skip:;
     }
     /* Q4_K (type 12): 6.82% of the forward, previously decompressed to floats. UNSIGNED nibbles with per-half scale
      * and min (value = d1*q - m1, not q-8); scale follows nibble order, x window follows byte half. */
-    if (ty == 12 && (n_in % in2_blk_elems(GGML_TYPE_Q8_0)) == 0 && n_out > 0 && getenv("IN2_NO_Q4K_FUSED") == NULL) {
+    if (ty == 12 && (n_in % in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */) == 0 && n_out > 0 && getenv("IN2_NO_Q4K_FUSED") == NULL) {
         const int64_t rb12 = gguf_raw_size(12, n_in);
         if (rb12 > 0) {
             unsigned char *slab12 = (unsigned char *)malloc((size_t)rb12 * (size_t)n_out);
@@ -1865,7 +1865,7 @@ gpu_q_skip:;
      * partition, which is what the earlier one-accumulator versions could not match. */
     /* Q5_K (type 13): 16 tensors, 0.049 s, and the only dense type with no fused CPU dot at all -- it reached this
      * dispatcher through the generic rows driver, which is why the probe's reference had to be dequantise-then-dot. */
-    if (ty == 13 && (n_in % in2_blk_elems(GGML_TYPE_Q8_0)) == 0 && n_out > 0 && getenv("IN2_GPU_Q") && g_q_fn[7]) {
+    if (ty == 13 && (n_in % in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */) == 0 && n_out > 0 && getenv("IN2_GPU_Q") && g_q_fn[7]) {
         typedef int (*q5k_sig)(long long, const void *, unsigned long long, const float *, int, float *, int);
         const int64_t rb13 = gguf_raw_size(13, n_in);
         if (rb13 > 0) {
@@ -1894,7 +1894,7 @@ gpu_q_skip:;
             }
         }
     }
-    if (ty == GGML_TYPE_IQ3_XXS && (n_in % in2_blk_elems(GGML_TYPE_Q8_0)) == 0 && n_out > 0 && getenv("IN2_NO_I3KERN") == NULL) {
+    if (ty == GGML_TYPE_IQ3_XXS && (n_in % in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */) == 0 && n_out > 0 && getenv("IN2_NO_I3KERN") == NULL) {
         const int64_t rb18 = gguf_raw_size(GGML_TYPE_IQ3_XXS, n_in);
         if (rb18 > 0) {
             unsigned char *slab18 = (unsigned char *)malloc((size_t)rb18 * (size_t)n_out);
@@ -1943,7 +1943,7 @@ gpu_q_skip:;
             }
         }
     }
-    if (ty == 14 && (n_in % in2_blk_elems(GGML_TYPE_Q8_0)) == 0 && n_out > 0 && getenv("IN2_NO_Q6KERN") == NULL) {
+    if (ty == 14 && (n_in % in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */) == 0 && n_out > 0 && getenv("IN2_NO_Q6KERN") == NULL) {
         g_q14_pre += in2_now() - _impl0;
         const int64_t rb14 = gguf_raw_size(14, n_in);
         if (rb14 > 0) {
@@ -1978,7 +1978,7 @@ gpu_q_skip:;
                     if (getenv("IN2_Q6K_Q8") != NULL && nt == 1 && (n_in % gguf_block_elems(GGML_TYPE_Q8_K)) == 0 && n_out > 0) {
                         void q6_K_vec_dot(int n, float *s, size_t bs, const void *vx, size_t bx,
                                           const void *vy, size_t by, int nrc);
-                        const int nblk = (int) (n_in / in2_blk_elems(GGML_TYPE_Q8_0));
+                        const int nblk = (int) (n_in / in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */);
                         block_q8_K *q8k = (block_q8_K *) malloc(sizeof(block_q8_K) * (size_t) nblk);
                         if (q8k) {
                             ++g_q14_q8;
@@ -2075,7 +2075,7 @@ gpu_q_skip:;
      *
      * IN2_NT_KERNELS restores the int8 kernels for A/B. */
     if (t && t->info && n_out > 0 && nt > 0 && getenv("IN2_NT_KERNELS") == NULL) {
-        const int be_nt = (ty == 8 || ty == 40 || ty == 42) ? 32 : in2_blk_elems(GGML_TYPE_Q8_0);
+        const int be_nt = (ty == 8 || ty == 40 || ty == 42) ? 32 : in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */;
         const int64_t rb_nt = (ty >= 0 && (n_in % be_nt) == 0) ? gguf_raw_size(ty, n_in) : -1;
         if (rb_nt > 0) {
             unsigned char *slab = (unsigned char *)malloc((size_t)rb_nt * (size_t)n_out);
@@ -2114,7 +2114,7 @@ gpu_q_skip:;
         }
     }
     const int q8_0_act = (ty == 8 || ty == 40 || ty == 42);
-    const int be = q8_0_act ? 32 : in2_blk_elems(GGML_TYPE_Q8_0);
+    const int be = q8_0_act ? 32 : in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */;
     const int64_t rb = (ty >= 0 && (n_in % be) == 0) ? gguf_raw_size(ty, n_in) : -1;
 
     const int rb_ok = (ty >= 0 && (n_in % be) == 0);
@@ -2282,7 +2282,7 @@ int in2_matvec_nt(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
      * in2_matvec_nt_impl each counted 0 lane calls, and a type census at the impl saw only ty 23/40/42. The lane serves
      * Q4_K/Q5_K/Q6_K through the affine int8 repack (src/wubu_k_repack.c, parity 4.0e-7/2.0e-6/1.8e-7). */
     if (t && t->info && (t->info->ggml_type == 12 || t->info->ggml_type == 13 || t->info->ggml_type == 14) &&
-        nt == 1 && n_out > 0 && n_in > 0 && (n_in % in2_blk_elems(GGML_TYPE_Q8_0)) == 0 && wubu_vk_matvec) {
+        nt == 1 && n_out > 0 && n_in > 0 && (n_in % in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */) == 0 && wubu_vk_matvec) {
         static int vk_k = -1;
         if (vk_k < 0) { const char *ev = getenv("IN2_K_GPU"); vk_k = ev ? (atoi(ev) != 0) : 0; }
         if (vk_k) {
@@ -2418,7 +2418,7 @@ int in2_matvec_quant_mt(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_
      * only reaches that bandwidth at this size (5.6 MB dispatches stall at 57 GB/s on launch overhead).
      * Restricted to elem_off == 0 so the residency key is the tensor's own file offset, not a sub-range. */
     if (wubu_vk_matvec && elem_off == 0 && getenv("IN2_VK") && getenv("IN2_VK_HEAD") && t && t->info &&
-        (n_in % in2_blk_elems(GGML_TYPE_Q8_0)) == 0 && n_out > 0 && n_out <= 320 * 1024) {
+        (n_in % in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */) == 0 && n_out > 0 && n_out <= 320 * 1024) {
         const int ty = t->info->ggml_type;
         if (ty == 23 || ty == 8) {
             const unsigned char *msrc = wubu_inkling2_map_ptr(ctx, t);
@@ -2496,7 +2496,7 @@ static int in2_matvec_quant_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, i
     if (nt == 1 && getenv("IN2_NT1_MT")) return in2_matvec_quant_mt(ctx, t, elem_off, X, n_out, n_in, Y);
     const int ty = (t && t->info) ? t->info->ggml_type : -1;
     const int q8_0_act = (ty == 8 || ty == 40 || ty == 42);
-    const int be = q8_0_act ? 32 : in2_blk_elems(GGML_TYPE_Q8_0);
+    const int be = q8_0_act ? 32 : in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */;
 
     /* One line per distinct type, so a tensor that silently takes the float path can be told apart from one whose
      * kernels simply are not verified: both look identical from the outside (same tokens, same silence). */
@@ -2573,7 +2573,7 @@ static int in2_matvec_quant_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, i
             }
         }
     }
-    if (ty == 16 && (n_in % in2_blk_elems(GGML_TYPE_Q8_0)) == 0 && n_out > 0 && getenv("IN2_NO_I2KERN") == NULL) {
+    if (ty == 16 && (n_in % in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */) == 0 && n_out > 0 && getenv("IN2_NO_I2KERN") == NULL) {
         const int64_t rb2 = gguf_raw_size(16, n_in);
         if (rb2 > 0) {
             unsigned char *slab2 = (unsigned char *)malloc((size_t)rb2 * (size_t)n_out);
