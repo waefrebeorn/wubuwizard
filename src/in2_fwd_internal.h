@@ -269,4 +269,9 @@ extern long wubu_vk_rows_ty[64];
 extern long in2_resid_hits, in2_resid_miss;
 extern double in2_gpu_gemm_sec;
 extern long in2_gpu_gemm_calls;
+
+/* --- in2_init.c (leaf 13) --- */
+extern void *in2_gpu_res_fn;
+extern void *in2_gpu_res_id_fn;
+extern void *in2_gpu_batch_res_fn;
 #endif
