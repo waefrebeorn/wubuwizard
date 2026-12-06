@@ -21187,3 +21187,47 @@ never heard of them), so eight tensors a layer are currently invisible.
 
 None of this is new machine learning. It is naming, one fused shape, and one missing role set -- and now every one of them
 is written down with the numbers the file actually carries.
+### The resolver was built and unwired; Qwen4 carries its own draft head; the fused tensors split by rows
+
+Three findings, in the order they unblock each other.
+
+**1. `wubu_model.c` never adopted the role resolver: 0 references, 31 hardcoded name sites.** `wubu_gguf_names.c` exists
+because -- its own header says it -- *"wubu_model.c historically hardcoded Qwen-style tensor names (blk.%d.attn_q.weight)
+in 160+ places, which silently broke every other GGUF naming convention"*, and it resolves every weight by ROLE with a
+candidate list per role across conventions. Its only callers were `lfm2_load.c` and two test tools. So the fix for
+"we support more than inkling" has been sitting in the tree, unused by the loader it was written for -- the same
+built-not-wired failure as `hedged_spec.h`. It is now in `MODEL_OBJ` (a resolver only some binaries link is a resolver
+that drifts) and the first three sites are converted:
+
+    ATTN_QKV   -> wubu_gguf_find(ctx, l, WUBU_T_ATTN_QKV)     fused attn_qkv_gate added as a candidate
+    ATTN_GATE  -> optional: absence means "no gate", not "corrupt file" (qwen4exp fuses it; gate branch tests the pointer)
+    result     -> the loader walks past both and stops at ssm_beta, one barrier further than before
+
+**2. Upstream states how the fused tensors are laid out.** llama.cpp **#31028** ("qwen: merge tensors on convert") writes
+`hc_{attn,ffn}_down_inject`, `attn_qkv_gate` and `ssm_beta_alpha` **as one tensor each, with the two parts' rows
+concatenated** (quoted in FreeToken PR #983). That settles the trap recorded yesterday: `blk.0.ssm_beta_alpha.weight`
+[2048,64] is **32 beta rows then 32 alpha rows**, one row per value head -- so it answers the SSM_BETA and SSM_ALPHA roles
+together and must be split at the binding, never aliased to both roles at full width. Same rule for `attn_qkv_gate`
+[2048,12288] and each `hc_*_down_inject` [8192,260].
+
+**3. Qwen4-35B-A3B ships an MTP block inside the file.** `block_count=41` is *40 trunk layers plus the draft block*; the
+Strata recipe says so and the shapes confirm it -- `blk.40` is a full-attention layer with its own router and shared
+expert, and an `attn_q` of [2048,8192] (twice the trunk width, the MTP query):
+
+    blk.40.attn_q.weight        ty=12  [2048,8192]
+    blk.40.attn_k.weight        ty=12  [2048,512]
+    blk.40.attn_v.weight        ty=12  [2048,512]
+    blk.40.attn_output.weight   ty=12  [4096,2048]
+    blk.40.attn_q_norm.weight   ty=0   [256]
+    blk.40.attn_k_norm.weight   ty=0   [256]
+    blk.40.ffn_gate_inp.weight  ty=0   [2048,256]   (MoE, 256 experts, plus shexp)
+
+That changes the speculation plan for the better. Inkling-2-Mini has no draft head at all (census: zero mtp/nextn tensors),
+so its only draft source is prompt lookup or a second model. **Qwen4 carries the draft head in the same file**, which is
+the cheap route the peer thread's 5.46x rides on, and llama.cpp b12973 exposes it as `--spec-type draft-mtp` (alongside
+`ngram-mod`). The model the linked threads are about is the better speculation target, and it has been on this disk since
+Dec 4 -- unrun.
+
+Consequence for the loader, recorded so it is not discovered the hard way: 41 is not the trunk layer count. Anything that
+loops `for (l = 0; l < block_count; ++l)` over this file must exclude the MTP block from the trunk, or it will run a
+41st layer that expects draft-time inputs.

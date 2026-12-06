@@ -1,3 +1,4 @@
+#include "wubu_gguf_names.h"
 #include "wubu_model.h"
 #include "wubu_alloc.h"
 #include "gguf_reader.h"
@@ -169,15 +170,20 @@ bool wubu_model_init(wubu_model_t *model, const char *gguf_path) {
             
             // LARGE: attn_qkv_weight — quantized-only (blob pointer)
             layer->ssm.attn_qkv_weight = NULL;
-            snprintf(name, sizeof(name), "blk.%d.attn_qkv.weight", l);
-            t = gguf_find_tensor(ctx, name);
-            if (!t) { fprintf(stderr, "Missing %s\n", name); goto fail; }
+            /* By ROLE, not by name. wubu_gguf_names.c resolves every weight across naming conventions -- it exists
+             * precisely because this file hardcoded Qwen names in 31 places -- and this is the first site adopted. The
+             * failure now names the role and the layer, because the concrete name depends on the file. */
+            t = wubu_gguf_find(ctx, l, WUBU_T_ATTN_QKV);
+            if (!t) { fprintf(stderr, "Missing role ATTN_QKV at layer %d (no candidate name matched)\n", l); goto fail; }
             
             // LARGE: attn_gate_weight — quantized-only (blob pointer)
             layer->ssm.attn_gate_weight = NULL;
-            snprintf(name, sizeof(name), "blk.%d.attn_gate.weight", l);
-            t = gguf_find_tensor(ctx, name);
-            if (!t) { fprintf(stderr, "Missing %s\n", name); goto fail; }
+            /* Optional, and that is a property of the architecture rather than of this file: qwen4exp fuses the gate
+             * into attn_qkv_gate and ships no separate tensor, and a model with no gate at all is legal. Absence means
+             * "no gate", not "corrupt file" -- the gate branch already tests the pointer. */
+            t = wubu_gguf_find(ctx, l, WUBU_T_ATTN_GATE);
+            if (!t && getenv("WUBU_TRACE_MISSING"))
+                fprintf(stderr, "note: no ATTN_GATE at layer %d (optional)\n", l);
             
             // Small: ssm_beta.weight [2048, 32] F32
             snprintf(name, sizeof(name), "blk.%d.ssm_beta.weight", l);

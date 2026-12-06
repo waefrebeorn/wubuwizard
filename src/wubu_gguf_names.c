@@ -91,7 +91,10 @@ static const wubu_gguf_tmpl_t g_role_templates[WUBU_T_COUNT][12] = {
       { HFBARE, "self_attn.o_proj.weight" },
       { "", "" } },
     /* WUBU_T_ATTN_QKV (fused) */
-    { { QWEN,   "attn_qkv.weight" },
+    { { QWEN,   "attn_qkv_gate.weight" },     /* qwen4exp: fused QKV, width 3*n_head*head_dim exactly
+                                               * (blk.0 = [2048,12288] = 3 x 16 x 256), so the trailing
+                                               * "gate" in the name is not a fourth section here */
+      { QWEN,   "attn_qkv.weight" },
       { GEMMA,  "attn_qkv.weight" },
       { HFBARE, "attn_qkv.weight" },
       { HFBARE, "attn.qkv_proj.weight" },
