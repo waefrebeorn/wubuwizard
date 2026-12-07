@@ -694,6 +694,13 @@ Slermable pieces, in dependency order:
      8192 slots; descriptor pools resized to match). No more memmove
      compaction or 512-slot cap. Default/split/chain-slab all
      token-identical post-hive; chain-slab 2.68 tok/s.
+     PER-EXPERT SLABS 2026-12-07: chain dn now per-expert slab
+     residency (file-offset keys, upload-on-miss, per-expert dispatch
+     with descriptor-offset dxq/out rows, scratch sets). Chain
+     token-identical @128 (8.64 tok/s) and prefill-identical @2586
+     (gen0 deadband only). Default flip TRIED AND REVERTED same day:
+     back-to-back @128 chain-default 8.66 vs group-path 9.67 tok/s --
+     chain stays env-engaged (IN2_MOE_CHAIN+FORCE), not default.
      PREFILL PROFILE 2026-12-07: 124128 visits/2586tok, wall 314us,
      wait 274us (87%), sub 4.5us, uploads=59 (resident hits) --
      prefill is GPU-exec-bound on small dispatches, not upload-bound;
