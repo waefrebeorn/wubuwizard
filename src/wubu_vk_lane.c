@@ -23,7 +23,9 @@
 
 #define VK_LANE_MAX_OUT   (4u * 1024u * 1024u)  /* output rows one launch may write: n_entries x n_out, 512 x 2304 = 1.18 M */
 #define VK_LANE_MAX_IN    (16 * 1024)
-#define VK_LANE_CACHE     512            /* distinct tensors held resident */
+#define VK_LANE_CACHE     512            /* distinct tensors held resident (legacy bound, pools) */
+#define WUBU_VK_HIVE_MAX 8192            /* hive cap: entry slots (grown in 64-entry chunks) */
+#define WUBU_VK_HIVE_CHUNK 64
 #define VK_LANE_ROWS_WG_NV4 4            /* must match ROWS_PER_WG in shaders/nvfp4_group.comp (default 4) */
 #define VK_LANE_ROWS_WG   8              /* must match ROWS_PER_WG in q8_gemm.comp and in every iq *_group.comp */
 #define VK_LANE_MAX_EXPS  8              /* experts visited per layer-visit */
@@ -174,6 +176,7 @@ typedef struct {
     int pins;                      /* >0 while a submission between begin and collect reads e->w/e->ws:
                                       eviction must not destroy buffers mid-record (dispatch fault wedge) */
     int uploading;                 /* async DMA in flight: eviction skips, cache_get_pinned waits */
+    int hive_idx;                  /* stable slot index in the entry hive (-1 for scratch entries) */
 } entry;
 
 long g_vk_subs, g_vk_waits;
@@ -252,8 +255,13 @@ static struct {
     long iq_pending;             /* floats owed to the caller by collect() */
     int32_t *act_map; float *acts_map; float *out_map;
     float *sx_map;
-    entry cache[VK_LANE_CACHE];
-    int cache_n;
+    /* Entry hive (wubu hive memory): chunked stable slots + free-list. Entry addresses never move
+     * (no memmove compaction), storage grows on demand -- the fixed 512-entry array + slide-down
+     * eviction wasted memory and capped residency at 512 tensors regardless of budget. */
+    entry **cache_chunks; int cache_chunks_n, cache_cap;
+    uint8_t *cache_alive;
+    uint32_t cache_free[WUBU_VK_HIVE_MAX]; int cache_free_n;
+    int cache_n;   /* live entries */
     VkPipeline pipe_bt;    /* q8_gemm_bt: weight-stationary over an 8-token tile */
     long dispatches, hits, uploads;
     double upload_s, dispatch_s, copy_s;
@@ -577,9 +585,9 @@ int wubu_vk_ready(void) {
         }
     }
 
-    VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5 * VK_LANE_CACHE };
+    VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5 * WUBU_VK_HIVE_MAX };
     VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-    dpi.maxSets = VK_LANE_CACHE; dpi.poolSizeCount = 1; dpi.pPoolSizes = &ps;
+    dpi.maxSets = WUBU_VK_HIVE_MAX; dpi.poolSizeCount = 1; dpi.pPoolSizes = &ps;
     dpi.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;   /* eviction frees e->ds individually (VUID-00312 otherwise) */
     if (vkCreateDescriptorPool(L.dev, &dpi, NULL, &L.dp) != VK_SUCCESS) return vk_fail("descriptor pool", -1);
 
@@ -606,9 +614,9 @@ int wubu_vk_ready(void) {
         gpli.setLayoutCount = 1; gpli.pSetLayouts = &L.dslg;
         gpli.pushConstantRangeCount = 1; gpli.pPushConstantRanges = &gpcr;
         if (vkCreatePipelineLayout(L.dev, &gpli, NULL, &L.plg) != VK_SUCCESS) return vk_fail("group pipeline layout", -1);
-        VkDescriptorPoolSize gps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6 * VK_LANE_CACHE };
+        VkDescriptorPoolSize gps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6 * WUBU_VK_HIVE_MAX };
         VkDescriptorPoolCreateInfo gdpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-        gdpi.maxSets = VK_LANE_CACHE; gdpi.poolSizeCount = 1; gdpi.pPoolSizes = &gps;
+        gdpi.maxSets = WUBU_VK_HIVE_MAX; gdpi.poolSizeCount = 1; gdpi.pPoolSizes = &gps;
         gdpi.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
         if (vkCreateDescriptorPool(L.dev, &gdpi, NULL, &L.dpg) != VK_SUCCESS) return vk_fail("group pool", -1);
     }
@@ -673,23 +681,57 @@ static int pool_of_ty(int ty) {
  * (every token walks layers 0..39), so the oldest-inserted entries are exactly the ones the next token needs first.
  * Hits stamp a tick; eviction takes the coldest. Pointer-safe (no struct moves -- callers hold entry pointers). */
 static pthread_mutex_t g_cache_mtx = PTHREAD_MUTEX_INITIALIZER;   /* residency cache: lookup + upload + descriptor alloc */
+static entry *hive_entry(int idx) { return &L.cache_chunks[idx >> 6][idx & 63]; }
+static entry *hive_alloc_entry(void)
+{
+    if (L.cache_free_n == 0) {
+        if (L.cache_cap >= WUBU_VK_HIVE_MAX) return NULL;
+        entry *chunk = (entry *) calloc(WUBU_VK_HIVE_CHUNK, sizeof(entry));
+        uint8_t *nalive = (uint8_t *) realloc(L.cache_alive, (size_t) L.cache_cap + WUBU_VK_HIVE_CHUNK);
+        entry **nch = (entry **) realloc(L.cache_chunks, sizeof(entry *) * (size_t) (L.cache_chunks_n + 1));
+        if (!chunk || !nalive || !nch) { free(chunk); free(nalive ? NULL : NULL); return NULL; }
+        L.cache_alive = nalive; L.cache_chunks = nch;
+        memset(L.cache_alive + L.cache_cap, 0, WUBU_VK_HIVE_CHUNK);
+        L.cache_chunks[L.cache_chunks_n++] = chunk;
+        for (int i = WUBU_VK_HIVE_CHUNK - 1; i >= 0; --i) L.cache_free[L.cache_free_n++] = (uint32_t) (L.cache_cap + i);
+        L.cache_cap += WUBU_VK_HIVE_CHUNK;
+    }
+    const int idx = (int) L.cache_free[--L.cache_free_n];
+    entry *e = hive_entry(idx);
+    memset(e, 0, sizeof *e); e->hive_idx = idx;
+    L.cache_alive[idx] = 1; L.cache_n++;
+    return e;
+}
+static void hive_free_entry(entry *e)
+{
+    if (!e || e->hive_idx < 0) return;
+    const int idx = e->hive_idx;
+    memset(e, 0, sizeof *e); e->hive_idx = idx;
+    L.cache_alive[idx] = 0; L.cache_n--;
+    L.cache_free[L.cache_free_n++] = (uint32_t) idx;
+}
 static int cache_evict_oldest(int pool) {
     if (L.cache_n <= 0) return 0;
     int victim = -1;
-    for (int i = 0; i < L.cache_n; ++i) {
-        if (L.cache[i].pool != pool || L.cache[i].pins > 0 || L.cache[i].uploading) continue;
-        if (victim < 0 || L.cache[i].lru_tick < L.cache[victim].lru_tick) victim = i;
+    unsigned long long vtick = 0;
+    for (int i = 0; i < L.cache_cap; ++i) {
+        if (!L.cache_alive[i]) continue;
+        const entry *ce = hive_entry(i);
+        if (ce->pool != pool || ce->pins > 0 || ce->uploading) continue;
+        if (victim < 0 || ce->lru_tick < vtick) { victim = i; vtick = ce->lru_tick; }
     }
     if (victim < 0) {   /* pool empty (slot-count pressure): fall back to the global coldest UNPINNED */
-        victim = -1;
-        for (int i = 0; i < L.cache_n; ++i) {
-            if (L.cache[i].pins > 0 || L.cache[i].uploading) continue;
-            if (victim < 0 || L.cache[i].lru_tick < L.cache[victim].lru_tick) victim = i;
+        victim = -1; vtick = 0;
+        for (int i = 0; i < L.cache_cap; ++i) {
+            if (!L.cache_alive[i]) continue;
+            const entry *ce = hive_entry(i);
+            if (ce->pins > 0 || ce->uploading) continue;
+            if (victim < 0 || ce->lru_tick < vtick) { victim = i; vtick = ce->lru_tick; }
         }
     }
     if (victim < 0) return 0;   /* everything pinned: caller declines the upload (CPU fallback) */
     /* no vkDeviceWaitIdle here: evict_make_room idles ONCE before the whole batch (below) */
-    entry *e = &L.cache[victim];
+    entry *e = hive_entry(victim);
     if (getenv("IN2_VK_EVICT")) fprintf(stderr, "EVICT id=%lld ty=%d bytes=%zu res=%zu cache_n=%d pins=%d\n",
         (long long) e->id, e->ty, e->bytes, L_res_bytes, L.cache_n, e->pins);
     if (e->w)  { vkDestroyBuffer(L.dev, e->w, NULL);  vkFreeMemory(L.dev, e->wm, NULL); }
@@ -699,8 +741,7 @@ static int cache_evict_oldest(int pool) {
     L_res_bytes -= (e->bytes < L_res_bytes ? e->bytes : L_res_bytes);
     L_pool_bytes[e->pool] -= (e->bytes < L_pool_bytes[e->pool] ? e->bytes : L_pool_bytes[e->pool]);
     ++g_evict_pool[e->pool];
-    for (int i = victim; i + 1 < L.cache_n; ++i) L.cache[i] = L.cache[i + 1];
-    L.cache_n--;
+    hive_free_entry(e);   /* stable slots: no compaction slide */
     return 1;
 }
 static void entry_pin(entry *e) {
@@ -750,16 +791,16 @@ static size_t cache_budget(void) {
 /* Evict until a tensor of `need` bytes fits the budget and the slot array. Returns whether it fits after eviction.
  * Callers ask BEFORE repacking, so a declined upload costs nothing. */
 static int evict_make_room(size_t need, int pool) {
-    if (L.cache_n > 0 && (L.cache_n >= VK_LANE_CACHE
+    if (L.cache_n > 0 && (L.cache_n >= WUBU_VK_HIVE_MAX
            || L_pool_bytes[pool] + need > pool_budget(pool)
            || L_res_bytes + need > cache_budget()))
         vkDeviceWaitIdle(L.dev);   /* once per batch, not per eviction: destroys below are then safe */
-    while (L.cache_n > 0 && (L.cache_n >= VK_LANE_CACHE
+    while (L.cache_n > 0 && (L.cache_n >= WUBU_VK_HIVE_MAX
            || L_pool_bytes[pool] + need > pool_budget(pool)
            || L_res_bytes + need > cache_budget())) {
         if (!cache_evict_oldest(pool)) break;   /* all pinned: decline rather than destroy live buffers */
     }
-    return L.cache_n < VK_LANE_CACHE && L_pool_bytes[pool] + need <= pool_budget(pool)
+    return L.cache_n < WUBU_VK_HIVE_MAX && L_pool_bytes[pool] + need <= pool_budget(pool)
            && L_res_bytes + need <= cache_budget();
 }
 
@@ -908,7 +949,11 @@ static VkDescriptorSet iq_ctx_ds(const entry *e, iq_ctx_t *cx) {
 }
 
 static entry *cache_get_inner(int64_t id) {
-    for (int i = 0; i < L.cache_n; ++i) if (L.cache[i].id == id) { L.cache[i].lru_tick = ++g_lru_tick; return &L.cache[i]; }
+    for (int i = 0; i < L.cache_cap; ++i) {
+        if (!L.cache_alive[i]) continue;
+        entry *ce = hive_entry(i);
+        if (ce->id == id) { ce->lru_tick = ++g_lru_tick; return ce; }
+    }
     return NULL;
 }
 /* Lookup AND pin under one lock hold: eviction cannot destroy the entry between
@@ -945,7 +990,7 @@ static void up_drain_locked(void)
     vk_counted_wait(L.dev, 1, &L.up_fence, VK_TRUE, UINT64_MAX);
     vkResetFences(L.dev, 1, &L.up_fence);
     g_up_pending = 0;
-    for (int i = 0; i < L.cache_n; ++i) L.cache[i].uploading = 0;
+    for (int i = 0; i < L.cache_cap; ++i) if (L.cache_alive[i]) hive_entry(i)->uploading = 0;
     for (int i = 0; i < g_up_stage_n; ++i) {
         if (g_up_stage[i].sw)  { vkDestroyBuffer(L.dev, g_up_stage[i].sw, NULL);  vkFreeMemory(L.dev, g_up_stage[i].swm, NULL); }
         if (g_up_stage[i].sws) { vkDestroyBuffer(L.dev, g_up_stage[i].sws, NULL); vkFreeMemory(L.dev, g_up_stage[i].wsm, NULL); }
@@ -1010,12 +1055,16 @@ static entry *stage_finish(int64_t id, int ty, int n_rows, int n_in, int nblk,
 
     /* The entry has to exist before the device-local buffers: the refactor that split this out of cache_upload lost these
      * five lines and kept the descriptor write, which handed Vulkan null buffers and faulted inside the driver. */
-    e = scratch ? scratch : &L.cache[L.cache_n];
+    e = scratch ? scratch : hive_alloc_entry();
+    entry *he = scratch ? NULL : e;   /* hive-owned slot to release on failure paths */
+    if (!e) goto done;
     /* GLOBAL monotonic gen: per-slot counters collide across eviction compaction
      * (a tensor re-uploaded into a different slot can cold-hit a stale (id,gen) set
      * whose buffers were destroyed -- VUID-08114 at dispatch). */
     static uint64_t g_entry_gen;
-    memset(e, 0, sizeof *e);
+    { const int hidx = he ? he->hive_idx : -1;
+      memset(e, 0, sizeof *e);
+      if (he) e->hive_idx = hidx; }
     e->gen = ++g_entry_gen;
     e->id = id; e->ty = ty; e->n_rows = n_rows; e->n_in = n_in; e->nblk = nblk;
     if (!scratch) e->lru_tick = ++g_lru_tick;
@@ -1062,7 +1111,7 @@ static entry *stage_finish(int64_t id, int ty, int n_rows, int n_in, int nblk,
         ++g_up_stage_n;
         sw = sws = VK_NULL_HANDLE; swm = swsm = NULL;   /* ownership moved to the pending list */
         L.uploads++;
-        if (!scratch) L.cache_n++;
+        /* hive_alloc_entry already counted this slot */
         pthread_mutex_unlock(&g_up_mtx);
         goto done;
     }
@@ -1073,9 +1122,10 @@ static entry *stage_finish(int64_t id, int ty, int n_rows, int n_in, int nblk,
         fprintf(stderr, "VKUPLOAD ty=%d %.1f MB in %.0f ms (%.2f GB/s)\n", ty, (double) (wbytes + sbytes) / 1e6,
                 (vk_now() - t0) * 1e3, (double) (wbytes + sbytes) / (vk_now() - t0 + 1e-9) / 1e9);
     L.uploads++;
-    if (!scratch) L.cache_n++;
+    /* hive_alloc_entry already counted this slot */
 
 done:
+    if (!e && he) hive_free_entry(he);   /* failed upload: release the hive slot */
     stage_abort(sw, swm, sws, swsm);
     return e;
 }
@@ -1355,7 +1405,7 @@ int wubu_vk_iq_prefetch(int64_t id, const void *rows, int ty, int n_rows, int n_
          * the 7523MB budget (working set ~8.9GB) -- 17 re-packs/token erased the overlap win.
          * Prefetch only when it costs no eviction: conservative 3x file-size estimate. */
         const size_t need = (size_t) n_rows * (size_t) gguf_raw_size(ty, n_in) * 3u;
-        if (L.cache_n >= VK_LANE_CACHE - 4 || L_pool_bytes[0] + need > pool_budget(0)
+        if (L.cache_n >= WUBU_VK_HIVE_MAX - 4 || L_pool_bytes[0] + need > pool_budget(0)
             || L_res_bytes + need > cache_budget()) {
             pthread_mutex_unlock(&g_cache_mtx);
             return 0;
@@ -2720,9 +2770,11 @@ void wubu_vk_stats(long *dispatches, long *resident_hits, long *uploads, double 
 void wubu_vk_shutdown(void) {
     if (L.state != 1) { L.state = 0; return; }
     vkDeviceWaitIdle(L.dev);
-    for (int i = 0; i < L.cache_n; ++i) {
-        if (L.cache[i].w) { vkDestroyBuffer(L.dev, L.cache[i].w, NULL); vkFreeMemory(L.dev, L.cache[i].wm, NULL); }
-        if (L.cache[i].ws) { vkDestroyBuffer(L.dev, L.cache[i].ws, NULL); vkFreeMemory(L.dev, L.cache[i].wsm, NULL); }
+    for (int i = 0; i < L.cache_cap; ++i) {
+        if (!L.cache_alive[i]) continue;
+        entry *ce = hive_entry(i);
+        if (ce->w) { vkDestroyBuffer(L.dev, ce->w, NULL); vkFreeMemory(L.dev, ce->wm, NULL); }
+        if (ce->ws) { vkDestroyBuffer(L.dev, ce->ws, NULL); vkFreeMemory(L.dev, ce->wsm, NULL); }
     }
     L.cache_n = 0;
     if (L.act) { vkDestroyBuffer(L.dev, L.act, NULL); vkFreeMemory(L.dev, L.actm, NULL); }

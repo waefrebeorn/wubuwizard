@@ -689,6 +689,11 @@ Slermable pieces, in dependency order:
      slab ids (gen<<40 collided with 0x9A gate vids at gen 154).
      Result: chain token-identical @32 at 2.41 tok/s (was 0.66).
      Next: per-expert slab residency + hive entry storage.
+     HIVE 2026-12-07: residency entries moved to a chunked hive
+     (64-entry chunks, free-list, stable pointers, grow-on-demand to
+     8192 slots; descriptor pools resized to match). No more memmove
+     compaction or 512-slot cap. Default/split/chain-slab all
+     token-identical post-hive; chain-slab 2.68 tok/s.
      PREFILL PROFILE 2026-12-07: 124128 visits/2586tok, wall 314us,
      wait 274us (87%), sub 4.5us, uploads=59 (resident hits) --
      prefill is GPU-exec-bound on small dispatches, not upload-bound;
