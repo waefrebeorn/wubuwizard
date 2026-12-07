@@ -72,7 +72,13 @@ handles Q4_K/IQ2/IQ3 etc. (census types 12/14/16/17/20/22 seen);
 NVFP4 ggml type presence in `gguf_reader`/dot dispatch not yet
 audited. Fix shape: census an NVFP4 file (types by block layout),
 add dot dispatch + dequant parity gate if absent.
-Status: OPEN (audit first).
+Status: AUDITED 2026-12-06 — CPU path VERIFIED: type 40 in
+geom table (36B/64), gguf_dequantize dispatch, scalar+AVX fused
+dots. New gate `make test_nvfp4`: dequantize_row_nvfp4 BITWISE
+identical to llama.cpp's dequantize_row_nvfp4 on 4096 random +
+edge-scale (0x00/0x7F/0xFF) elems; dots agree to float rounding
+(rel 6e-8). GPU kernel declines type 40 to CPU (honest); Vulkan
+lane ty40 selfcheck exists but unproven here (see G10).
 
 ### G5 — Small-VRAM planner convergence (Magnitude engine itself)
 Evidence: Magnitude binary builds here (release 1.25 GB,
@@ -209,7 +215,11 @@ not FP4 tensor-core GEMM. Batch-2 engines get their decode speed
 from FP4 GEMM (flashinfer_cutlass W4A4) + speculation. Fix shape:
 audit existing FP4 GEMM coverage (wubu_cuda_gemm/wubu_fp4_*
 kernels), parity-gate vs dequant path on sm_120.
-Status: OPEN (audit first).
+Status: OPEN (audited 2026-12-06: CPU dequant+dots verified
+bitwise vs llama, see G4. No FP4 tensor-core GEMM in the CUDA
+MoE kernel — dot_q8 declines type 40 to CPU. Vulkan lane has a
+ty40 selfcheck path (IN2_LANE_SELFCHECK) but parity unproven
+on this box; treat as G7-lane work.)
 
 ### G11 — int8 KV cache for GQA layers
 Evidence: brain KV is fp16 (GPU path has Q4_0 KV option in
