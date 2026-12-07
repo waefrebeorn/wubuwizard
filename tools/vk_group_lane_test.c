@@ -1,8 +1,11 @@
 /* Does wubu_vk_iq_group hand back what the tree's own decoder says it should?
  *
  * The engine can only tell you "the tokens are wrong", which is four subsystems away from the fault. This asks the lane
- * the same question the bench asks the shader -- one tensor of n_exps slabs, a random activation through the same q8
- * quantisation the lane uses, and a float64 reference built from dequantize_<fmt>_row. Build:
+ * the same question the bench asks the shader -- one tensor of n_exps slabs, a random activation, and a float64
+ * reference built from dequantize_<fmt>_row against the RAW f32 activation. The lane's shipping default for the iq
+ * group types is the F32-activation shader (iq_a32_ty: IN2_GRP_Q8 unset), so the F32 reference is the same-input
+ * oracle (cf. IN2_GRP_PARITY in in2_dn.c). The old Q8_0-staged reference measured the distance between two
+ * activation quantisers and reported false FAILs (~3e-3 relRMS) against a lane that is token-identical to CPU. Build:
  *
  *   gcc -O2 -std=c11 -D_POSIX_C_SOURCE=200809L -Iinclude tools/vk_group_lane_test.c src/wubu_vk_lane.c \
  *       src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/wubu_dequant_fp4.c src/dequant_iq2_xxs.c \
@@ -26,6 +29,17 @@ typedef void (*deq_fn)(const uint8_t *, float *, long long);
 
 static uint64_t rs = 0x243f6a8885a308d3ULL;
 static double rnd(void) { rs ^= rs << 13; rs ^= rs >> 7; rs ^= rs << 17; return (double) (rs >> 11) / 9007199254740992.0; }
+
+/* Same-input F32 reference for one output row: dequantized weights (float64) dotted with the raw activation. */
+static double ref_row_f32(const uint8_t *tensor, size_t rb, int trow, int nb, int blk,
+                          const float *x, float *row, deq_fn deq) {
+    double acc = 0.0;
+    for (int b = 0; b < nb; ++b) {
+        deq(tensor + (size_t) trow * rb + (size_t) b * (size_t) blk, row, 256);
+        for (int i = 0; i < 256; ++i) acc += (double) row[i] * (double) x[b * 256 + i];
+    }
+    return acc;
+}
 
 int main(int argc, char **argv) {
     const int ty = argc > 1 ? atoi(argv[1]) : 16;
@@ -70,7 +84,7 @@ int main(int argc, char **argv) {
      * hand-rolled replica used one scale per 256, which is NOT what
      * the lane stages, and produced false failures.) */
     in2_q8_0_blk *q8b = malloc((size_t) (K / 32) * sizeof(in2_q8_0_blk));
-    in2_q8_0_quantise(x, K / 32, q8b);
+    in2_q8_0_quantise(x, K / 32, q8b); (void) q8b;  /* staged for shape parity with lane int8 mode; F32 ref does not use it */
 
     int idx[64];
     for (int e = 0; e < n_exps; ++e) idx[e] = (total == n_exps) ? e : (int) ((long long) e * total / n_exps);
@@ -93,20 +107,7 @@ int main(int argc, char **argv) {
     for (int r = 0; r < n_rows; ++r) {
         const int slab = idx[r / n_out];             /* which expert this row came from */
         const int trow = slab * n_out + (r % n_out);
-        double acc = 0.0;
-        for (int b = 0; b < nb; ++b) {
-            deq(tensor + (size_t) trow * rb + (size_t) b * (size_t) blk, row, 256);   /* one 256-block, not the row */
-            /* the reference sums the whole row in one go; per-block scales are per-32 so do it per 32 */
-            (void) 0;
-            for (int g = 0; g < 256 / 32; ++g) {
-                const int base = b * 256 + g * 32;
-                double s = 0.0;
-                const in2_q8_0_blk *qb = &q8b[base / 32];
-                for (int i = 0; i < 32; ++i) s += (double) row[g * 32 + i] * (double) qb->qs[i];
-                acc += s * (double) in2_f16_to_f32(qb->d);
-            }
-        }
-        const double ref = acc;
+        const double ref = ref_row_f32(tensor, rb, trow, nb, blk, x, row, deq);
         const double d = fabs((double) y[r] - ref);
         const double rel = d / (fabs(ref) > 1e-30 ? fabs(ref) : 1.0);
         if (rel > worst) worst = rel;
@@ -126,17 +127,7 @@ int main(int argc, char **argv) {
     for (int r = 0; r < n_rows; ++r) {
         const int slab = idx[r / n_out];
         const int trow = slab * n_out + (r % n_out);
-        double acc = 0.0;
-        for (int b = 0; b < nb; ++b) {
-            deq(tensor + (size_t) trow * rb + (size_t) b * (size_t) blk, row, 256);
-            for (int g = 0; g < 256 / 32; ++g) {
-                const int base = b * 256 + g * 32;
-                double s = 0.0;
-                const in2_q8_0_blk *qb = &q8b[base / 32];
-                for (int i = 0; i < 32; ++i) s += (double) row[g * 32 + i] * (double) qb->qs[i];
-                acc += s * (double) in2_f16_to_f32(qb->d);
-            }
-        }
+        double acc = ref_row_f32(tensor, rb, trow, nb, blk, x, row, deq);
         if (fabs(acc) >= 0.01 * maxref) {
             const double rel = fabs((double) y[r] - acc) / fabs(acc);
             if (rel > worst_sig) { worst_sig = rel; worst_row = r; }
