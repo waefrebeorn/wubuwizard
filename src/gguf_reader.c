@@ -994,10 +994,14 @@ void dequantize_iq4_nl_row(const uint8_t *data, float *output, int64_t n_elems) 
         d_bits = wubu_f16_from_bytes((const uint8_t *)(block), 0);
         float d = gguf_f16_to_f32(d_bits);
         const uint8_t *qs = block + 2;
-        for (int j = 0; j < 32 && b * 32 + j < n_elems; j++) {
-            int shift = (j & 1) ? 0 : 4;
-            int val = (qs[j / 2] >> shift) & 0xF;
-            output[b * 32 + j] = d * kvalues_iq4nl[val];
+        /* ggml order: first half = low nibbles, second half = high nibbles.
+         * (Was adjacent-pair interleaved — same multiset, scrambled positions;
+         * every IQ4_NL tensor read wrong.) */
+        for (int j = 0; j < 16; j++) {
+            if (b * 32 + j < n_elems)
+                output[b * 32 + j] = d * kvalues_iq4nl[qs[j] & 0xF];
+            if (b * 32 + 16 + j < n_elems)
+                output[b * 32 + 16 + j] = d * kvalues_iq4nl[qs[j] >> 4];
         }
     }
 }
@@ -1866,6 +1870,53 @@ int gguf_kv_get_i32_arr(gguf_ctx *ctx, const char *key, int *out, int max) {
             return 0;
         }
         /* skip */
+        if (vt == 8) { uint64_t sl; if (fread(&sl, 8, 1, ctx->file) == 1) fseek(ctx->file, (long)sl, SEEK_CUR); }
+        else if (vt == 9) {
+            int32_t at; uint64_t al;
+            if (fread(&at, 4, 1, ctx->file) != 1 || fread(&al, 8, 1, ctx->file) != 1) return 0;
+            if (at == 8) { for (uint64_t j = 0; j < al; j++) { uint64_t sl; if (fread(&sl, 8, 1, ctx->file) == 1) fseek(ctx->file, (long)sl, SEEK_CUR); } }
+            else { int esz = 4; if (at == 0 || at == 1 || at == 7) esz = 1; else if (at == 2 || at == 3) esz = 2; else if (at == 10 || at == 11 || at == 12) esz = 8; fseek(ctx->file, (long)(al * (uint64_t)esz), SEEK_CUR); }
+        } else {
+            int esz = 4; if (vt == 0 || vt == 1 || vt == 7) esz = 1; else if (vt == 2 || vt == 3) esz = 2; else if (vt == 10 || vt == 11 || vt == 12) esz = 8;
+            fseek(ctx->file, esz, SEEK_CUR);
+        }
+    }
+    return 0;
+}
+
+int gguf_kv_get_i64_arr(gguf_ctx *ctx, const char *key, int64_t *out, int max) {
+    /* i64 sibling of gguf_kv_get_i32_arr (PLE multipliers/head ranges exceed i32). */
+    if (!ctx || !ctx->file || !out || max <= 0) return 0;
+    fseek(ctx->file, 16, SEEK_SET);
+    int64_t n_kv = 0;
+    if (fread(&n_kv, 8, 1, ctx->file) != 1) return 0;
+    for (int64_t ki = 0; ki < n_kv; ki++) {
+        uint64_t klen = 0;
+        if (fread(&klen, 8, 1, ctx->file) != 1) return 0;
+        char k[WUBU_GGUF_NAME_MAX];
+        if (klen >= sizeof(k)) { fseek(ctx->file, (long)klen, SEEK_CUR); continue; }
+        if (fread(k, 1, (size_t)klen, ctx->file) != klen) return 0;
+        k[klen] = 0;
+        int32_t vt = 0;
+        if (fread(&vt, 4, 1, ctx->file) != 1) return 0;
+        if (strcmp(k, key) == 0 && vt == 9) {
+            int32_t at = 0; uint64_t al = 0;
+            if (fread(&at, 4, 1, ctx->file) != 1) return 0;
+            if (fread(&al, 8, 1, ctx->file) != 1) return 0;
+            int n = (int)(al < (uint64_t)max ? al : (uint64_t)max);
+            for (int i = 0; i < n; i++) {
+                switch (at) {
+                    case 2: { uint16_t v; if (fread(&v, 2, 1, ctx->file) != 1) return 0; out[i] = v; break; }
+                    case 3: { int16_t v; if (fread(&v, 2, 1, ctx->file) != 1) return 0; out[i] = v; break; }
+                    case 4: { uint32_t v; if (fread(&v, 4, 1, ctx->file) != 1) return 0; out[i] = v; break; }
+                    case 5: { int32_t v; if (fread(&v, 4, 1, ctx->file) != 1) return 0; out[i] = v; break; }
+                    case 10: { uint64_t v; if (fread(&v, 8, 1, ctx->file) != 1) return 0; out[i] = (int64_t)v; break; }
+                    case 11: { int64_t v; if (fread(&v, 8, 1, ctx->file) != 1) return 0; out[i] = v; break; }
+                    default: return 0;
+                }
+            }
+            return n;
+        }
         if (vt == 8) { uint64_t sl; if (fread(&sl, 8, 1, ctx->file) == 1) fseek(ctx->file, (long)sl, SEEK_CUR); }
         else if (vt == 9) {
             int32_t at; uint64_t al;

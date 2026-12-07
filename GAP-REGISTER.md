@@ -1,0 +1,119 @@
+# GAP REGISTER — external-engine linked work (wizard realm)
+
+Origin: user-sent links, re-fetched 2026-12-06. Directive: support
+everything, entirely on GPU, entirely on Vulkan. Every gap below is
+verified by reading code or running it; "evidence" cites the command
+or file. Status moves only on measured results.
+
+## Links (source of truth)
+
+1. **YASAKANI v0.7.0** (@yasakani_dev, x status 2129597557986984199):
+   4 models unified on one engine; engine 102.9 MB → 55.7 MB (−45.8%),
+   package 57.3 → 34.6 MB; cuBLAS-free; Qwen4-35B ~1,020 tok/s on
+   RTX 5090 (dev claim); Apache-2.0.
+2. **Magnitude / Tom Greenwald** (x status 2129388286355660860):
+   Qwen4-35B-A3B 44 GB NVFP4 at 11 tok/s on GTX 1650 4 GB VRAM via
+   expert tiering (hot VRAM / warm RAM / cold SSD) + predictive
+   prefetch; works macOS/NVIDIA/AMD/Intel/CPU. Code:
+   github.com/magnitudedev/magnitude (Rust + Seismic, inference/).
+3. Status IDs 2122086812403585024, 1722455229143166976: syndication
+   and extract both fail (HTML error / no record) — treated as
+   media IDs from posts 1–2, not separate posts. If the user meant
+   distinct posts, re-send with author handle.
+
+## Gaps
+
+### G1 — Inkling-2 native runner absent (YASAKANI ink2)
+Evidence: `/tmp/yasakani-recon` builds `libyskn_inkling2.so` (14 MB,
+ABI 4, caps 0xfff, no cuBLAS in ldd) and live-loads via ctypes on
+RTX 5050. Brain has NO ink2-family runner; the only Inkling-2 pack
+is 15.05 GB weights vs 8 GB VRAM here.
+Fix shape: brain-side ink2 decode must tier through the residency
+policy (G3) or CPU-offload path; until then ink2 stays an external
+oracle (project-maya `inkling2.py` parity lane already exists).
+Status: OPEN (blocked on G3 for a fitting path).
+
+### G2 — Qwen4 generation is token salad in the generic runner
+Evidence: `gen_text` (CPU, greedy, top-k=1) on Qwen4-35B-A3B
+UD-IQ2_XXS shard 1 prints fragment salad
+("lentoku…illa**Argent vis…agate stickingorateInstanceState…")
+while llama.cpp CPU on the same file/prompt is coherent.
+Forward completes, logits finite, per-layer hidden stats grow
+smoothly (std 0.26→26.9, no NaN) — distributed numeric divergence,
+not a crash. HC mix matches llama's build_hc_mix; fused
+attn_qkv_gate split (qkv rows then gate) matches create_merged.
+Fix shape: trace generated token IDs (GEN_TRACE) vs llama.cpp;
+bisect block type (SSM vs MoE vs HC vs tokenizer encode/decode).
+Status: **FIXED 2026-12-06** — root cause was IQ4_NL dequant
+nibble order in gguf_reader.c (adjacent-pair vs ggml split-half;
+token embeddings scrambled, every downstream layer poisoned).
+Also fixed en route: SSM output gate sigmoid for qwen4exp
+(was Qwen3.5 silu), PLE injection implemented (G8 partial).
+Verified vs llama.cpp tensor oracle (cb_eval dumper): every
+layer cos ≥ 0.991; greedy generation coherent, first token 310
+matches oracle TOP1 exactly.
+
+### G3 — Expert tiering stops at VRAM (Magnitude technique)
+Evidence: brain residency (`wubu_expert_residency`, gate 48/48
+bitwise) keeps hot experts resident in VRAM only. Missing:
+warm-RAM tier, cold-SSD tier, cross-layer predictive prefetch
+(Magnitude: order-2 Markov capped 64 experts — infeasible at
+Qwen4's 256; brain uses frequency-ordered prefetch instead).
+Fix shape: extend residency policy with RAM/SSD tiers behind the
+same slot interface; prefetch from router history of past tokens.
+Status: OPEN (VRAM tier landed 2026-12-06, wubuwizard 40dd8963).
+
+### G4 — NVFP4 (44 GB full quant) loader support unverified
+Evidence: Magnitude's headline runs NVFP4. Brain GGUF type table
+handles Q4_K/IQ2/IQ3 etc. (census types 12/14/16/17/20/22 seen);
+NVFP4 ggml type presence in `gguf_reader`/dot dispatch not yet
+audited. Fix shape: census an NVFP4 file (types by block layout),
+add dot dispatch + dequant parity gate if absent.
+Status: OPEN (audit first).
+
+### G5 — Small-VRAM planner convergence (Magnitude engine itself)
+Evidence: Magnitude binary builds here (release 1.25 GB,
+`cargo build -p magnitude-engine-cli`); with CUDA 12.8 NVRTC in
+`target/runtime/` tuning measures and caches, sm_120 compiles —
+but placement planning (`settle_bank` cycles) did not converge to
+serving within ~10 min for the 22 GB model on 8 GB VRAM.
+Brain-side requirement (not fixing their planner): residency must
+degrade gracefully at any VRAM size (bounded slots — already true).
+Status: OPEN (evidence recorded in wubu-model-zoo skill).
+
+### G6 — Full-model GPU generation unproven (Qwen4)
+Evidence: kernel-level residency gate passes (48/48 bitwise);
+`gen_text` GPU path (`GPU=1`, wubu_model_gpu) never smoke-run on
+Qwen4. CPU path has G2; GPU shares loader/SSM code, so G2 fix is
+prerequisite evidence. Fix shape: after G2, `GPU=1 ./gen_text`
+greedy smoke + token-ID parity vs CPU output.
+Status: OPEN (blocked on G2).
+
+### G7 — Vulkan generation lane unproven
+Evidence: brain has `src/wubu_vk_lane.c` + `wubu_vk_gemm_i8.c`
+(Vulkan GEMM lane exists). No Qwen4 generation smoke on Vulkan
+recorded; host note: NVIDIA Vulkan ICD segfaults headless on this
+box (Intel iGPU is the working Vulkan device historically).
+Fix shape: inventory vk_lane API + its test target; smoke the
+smallest end-to-end Vulkan matmul generation step; document device
+selection. Directive requires Vulkan-first: CPU is fallback only.
+Status: OPEN (inventory first).
+
+### G8 — PLE n-gram injection unimplemented; KV codecs fp16-only
+Evidence: Qwen4 file carries ple_key/ple_value/ple_conv1d roles
+(gguf_roles census); generic runner forward has no PLE step
+(documented in wubu_model.c HC branch). Strata (earlier link)
+reads PLE table SSD-direct and offers KV fp16/int8/q4_0/fp8/k8v4;
+brain KV state is fp16. Fix shape: PLE sublayer in HC forward
+(block input += ple contribution at ple layers per llama
+build_ple); KV codec audit after G2 closes (PLE affects logits).
+Status: OPEN (PLE implemented 2026-12-06 in the same fix batch as
+G2 — layer-1 injection verified vs oracle at cos ≥ 0.999; KV
+codec audit still queued).
+
+## Order of attack
+
+G2 (numerics — everything depends on correct output) → G6 (GPU
+generation parity) → G7 (Vulkan lane smoke, then Vulkan-first
+generation) → G3 (RAM/SSD tiers + prefetch) → G4 (NVFP4 audit) →
+G8 (PLE, KV codecs) → G1 (ink2 via G3 tiers). G5 is evidence-only.

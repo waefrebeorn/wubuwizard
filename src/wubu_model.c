@@ -299,6 +299,7 @@ bool wubu_model_init(wubu_model_t *model, const char *gguf_path) {
             if (!t) { fprintf(stderr, "Missing %s\n", name); goto fail; }
             layer->ssm.ssm_norm_weight = (float *)malloc(SSM_D_STATE * sizeof(float));
             ok = ok && (gguf_read_tensor_f32(ctx, t, layer->ssm.ssm_norm_weight, SSM_D_STATE) > 0);
+            layer->ssm.gate_sigmoid = (model->hc_count > 1); // qwen4exp: sigmoid(z); qwen3.5: silu(z)
             
             // LARGE: ssm_out.weight — quantized-only (blob pointer)
             layer->ssm.ssm_out_weight = NULL;
@@ -426,6 +427,92 @@ bool wubu_model_init(wubu_model_t *model, const char *gguf_path) {
             goto fail;
         }
         printf("  HC head mixer loaded\n");
+    }
+    /* PLE (qwen4exp.ple.*): per-layer n-gram embedding injection. The
+     * shared table (per_layer_token_embd) may live alone in a sibling
+     * shard of a split file — open shards until it is found. */
+    {
+        int64_t ple_layers64[16];
+        int npl = gguf_kv_get_i64_arr(ctx, "qwen4exp.ple.layers", ple_layers64, 16);
+        if (npl > 0) {
+            model->n_ple_layers = npl < 16 ? npl : 16;
+            for (int i = 0; i < model->n_ple_layers; i++)
+                model->ple_layers[i] = (int)ple_layers64[i];
+            model->ple_ngram = (int)gguf_read_kv_i64(ctx, "qwen4exp.ple.ngram_size", 3);
+            model->ple_heads_per_gram = (int)gguf_read_kv_i64(ctx, "qwen4exp.ple.heads_per_ngram", 8);
+            model->ple_conv_kernel = (int)gguf_read_kv_i64(ctx, "qwen4exp.ple.conv_kernel", 4);
+            model->ple_eos = gguf_read_kv_i64(ctx, "qwen4exp.ple.eos_token_id", 248044);
+            model->ple_n_heads = (model->ple_ngram - 1) * model->ple_heads_per_gram;
+            int64_t mult[4] = {0, 0, 0, 0};
+            gguf_kv_get_i64_arr(ctx, "qwen4exp.ple.layer_multipliers", mult, 4);
+            for (int i = 0; i < 4; i++) model->ple_mult[i] = (uint64_t)mult[i];
+            gguf_kv_get_i64_arr(ctx, "qwen4exp.ple.head_offsets", model->ple_head_offsets, 64);
+            gguf_kv_get_i64_arr(ctx, "qwen4exp.ple.head_vocab_sizes", model->ple_head_vocab, 64);
+            gguf_ctx *tctx = ctx;
+            gguf_tensor_info *tt = gguf_find_tensor(tctx, "per_layer_token_embd.weight");
+            if (!tt) {
+                int64_t nshard = gguf_read_kv_i64(ctx, "split.count", 1);
+                const char *ofpos = strstr(gguf_path, "-of-");
+                if (ofpos) {
+                    const char *p = ofpos;
+                    int ndig = 0;
+                    while (p > gguf_path && isdigit((unsigned char)p[-1])) { p--; ndig++; }
+                    for (int64_t s = 1; s <= nshard && !tt; s++) {
+                        char sib[1024];
+                        snprintf(sib, sizeof(sib), "%.*s%0*lld%s",
+                                 (int)(p - gguf_path), gguf_path, ndig, (long long)s, ofpos);
+                        gguf_ctx *c2 = gguf_open(sib);
+                        if (!c2) continue;
+                        gguf_tensor_info *t2 = gguf_find_tensor(c2, "per_layer_token_embd.weight");
+                        if (t2) { tt = t2; tctx = c2; } else gguf_close(c2);
+                    }
+                }
+            }
+            if (!tt) { fprintf(stderr, "PLE table per_layer_token_embd.weight not found\n"); goto fail; }
+            if (!gguf_buffer_data(tctx)) { fprintf(stderr, "PLE table buffer failed\n"); goto fail; }
+            model->ple_ctx = (tctx == ctx) ? NULL : tctx;
+            model->ple_table = (const uint8_t *)tctx->data_blob + tt->data_offset;
+            model->ple_table_type = tt->ggml_type;
+            model->ple_head_dim = tt->n_dims >= 1 ? (int)tt->dims[0] : 0;
+            model->ple_table_stride = gguf_raw_size(tt->ggml_type, model->ple_head_dim);
+            const int64_t hd = (int64_t)model->hc_count * model->d_model;
+            for (int pi = 0; pi < model->n_ple_layers; pi++) {
+                int l = model->ple_layers[pi];
+                if (l < 0 || l >= model->n_layers) continue;
+                wubu_layer_t *layer = &model->layers[l];
+                char nm[WUBU_GGUF_NAME_MAX];
+                struct { const char *suf; float **dst; int64_t n; } loads[6] = {
+                    {"ple_key.weight", &layer->ple_key, (int64_t)model->d_model * hd},
+                    {"ple_value.weight", &layer->ple_value, (int64_t)model->d_model * model->d_model},
+                    {"ple_norm_key.weight", &layer->ple_norm_key, hd},
+                    {"ple_norm_query.weight", &layer->ple_norm_query, hd},
+                    {"ple_norm_conv.weight", &layer->ple_norm_conv, hd},
+                    {"ple_conv1d.weight", &layer->ple_conv1d, (int64_t)model->ple_conv_kernel * hd},
+                };
+                for (int j = 0; j < 6; j++) {
+                    snprintf(nm, sizeof(nm), "blk.%d.%s", l, loads[j].suf);
+                    gguf_tensor_info *t = gguf_find_tensor(ctx, nm);
+                    int64_t n = 1;
+                    if (t) for (int d = 0; d < t->n_dims; d++) n *= t->dims[d];
+                    if (!t || n != loads[j].n) {
+                        fprintf(stderr, "PLE tensor %s missing/shape mismatch (want %lld)\n", nm, (long long)loads[j].n);
+                        goto fail;
+                    }
+                    *loads[j].dst = (float *)malloc((size_t)n * sizeof(float));
+                    if (!*loads[j].dst || !gguf_read_tensor_f32(ctx, t, *loads[j].dst, n)) {
+                        fprintf(stderr, "PLE load failed: %s\n", nm);
+                        goto fail;
+                    }
+                }
+            }
+            const int hist = (model->ple_conv_kernel - 1) * model->ple_ngram;
+            model->ple_conv_state = (float *)calloc((size_t)hist * hd, sizeof(float));
+            model->ple_prev[0] = model->ple_prev[1] = model->ple_eos;
+            if (!model->ple_conv_state) goto fail;
+            printf("  PLE loaded: %d layer(s), ngram=%d heads=%d head_dim=%d table_rows_stride=%lld\n",
+                   model->n_ple_layers, model->ple_ngram, model->ple_n_heads,
+                   model->ple_head_dim, (long long)model->ple_table_stride);
+        }
     }
     
     // Embeddings: auto-extract from GGUF if not available, else load from file
@@ -745,6 +832,12 @@ void wubu_model_free(wubu_model_t *model) {
         free(layer->hc_ffn_norm);
         free(layer->hc_ffn_down_inject);
         free(layer->hc_ffn_up);
+        free(layer->ple_key);
+        free(layer->ple_value);
+        free(layer->ple_norm_key);
+        free(layer->ple_norm_query);
+        free(layer->ple_norm_conv);
+        free(layer->ple_conv1d);
         wubu_dense_ffn_free(layer->dense_ffn);
         // Free MoE weights (skip if blob-backed)
         if (!layer->moe.load_from_blob) {
@@ -782,6 +875,8 @@ void wubu_model_free(wubu_model_t *model) {
     free(model->hc_head_norm);
     free(model->hc_head_down);
     free(model->hc_head_up);
+    free(model->ple_conv_state);
+    if (model->ple_ctx) gguf_close(model->ple_ctx);
     free(model->token_embd);
     free(model->output_weight);
     free(model->ssm_states);
@@ -828,6 +923,123 @@ int wubu_model_embed_token(const wubu_model_t *model, int token_id, float *out)
     return 0;
 }
 
+/* PLE (per-layer n-gram embedding): adds gated+conv n-gram embedding into
+ * the HC streams at ple layers, mirroring llama qwen4exp build_ple:
+ * emb = gathered table rows (ngram-hashed); gate per stream from
+ * key·query signed-sqrt sigmoid; value broadcast; grouped norm; dilated
+ * depthwise conv over time with persistent history. Token ids come from
+ * model->ple_tokens (set by wubu_model_forward / generation loops). */
+static void wubu_grouped_norm_hc(const float *x, const float *gamma, float *out,
+                                 int n_embd, int hc) {
+    for (int s = 0; s < hc; s++) {
+        const float *xs_ = x + (size_t)s * n_embd;
+        double ss = 0.0;
+        for (int i = 0; i < n_embd; i++) ss += (double)xs_[i] * xs_[i];
+        const float inv = 1.0f / sqrtf((float)(ss / (double)n_embd) + 1e-6f);
+        for (int i = 0; i < n_embd; i++)
+            out[(size_t)s * n_embd + i] = xs_[i] * inv * gamma[(size_t)s * n_embd + i];
+    }
+}
+
+static void wubu_model_apply_ple(wubu_model_t *model, wubu_layer_t *layer,
+                                 float *xs, int N) {
+    if (!model->ple_tokens || !model->ple_table || !model->ple_conv_state) return;
+    const int D = model->d_model, HC = model->hc_count, HD = HC * D;
+    const int NG = model->ple_ngram, NH = model->ple_n_heads, PG = model->ple_heads_per_gram;
+    const int KERN = model->ple_conv_kernel, HIST = (KERN - 1) * NG;
+    const int ED = NH * model->ple_head_dim;
+    float *emb = (float *)malloc((size_t)ED * sizeof(float));
+    float *key = (float *)malloc((size_t)HD * sizeof(float));
+    float *keyn = (float *)malloc((size_t)HD * sizeof(float));
+    float *query = (float *)malloc((size_t)HD * sizeof(float));
+    float *value = (float *)malloc((size_t)D * sizeof(float));
+    float *gated = (float *)malloc((size_t)HD * sizeof(float));
+    float *normed = (float *)malloc((size_t)HD * sizeof(float));
+    float *histbuf = (float *)malloc((size_t)(HIST + N) * HD * sizeof(float));
+    if (!emb || !key || !keyn || !query || !value || !gated || !normed || !histbuf) {
+        free(emb); free(key); free(keyn); free(query); free(value);
+        free(gated); free(normed); free(histbuf);
+        fprintf(stderr, "PLE forward: allocation failed\n");
+        return;
+    }
+    memcpy(histbuf, model->ple_conv_state, (size_t)HIST * HD * sizeof(float));
+    for (int n = 0; n < N; n++) {
+        int64_t ctx_tok[4] = {0, 0, 0, 0};
+        ctx_tok[0] = model->ple_tokens[n];
+        int cut = 0;
+        for (int s = 1; s < NG && s < 4; s++) {
+            int64_t t;
+            if (n - s >= 0) t = model->ple_tokens[n - s];
+            else if (2 + (n - s) >= 0 && 2 + (n - s) < 2) t = model->ple_prev[2 + (n - s)];
+            else t = model->ple_eos;
+            cut = cut || t < 0 || t == model->ple_eos;
+            ctx_tok[s] = cut ? model->ple_eos : t;
+        }
+        for (int nn = 2; nn <= NG; nn++) {
+            uint64_t mixed = (uint64_t)ctx_tok[0] * model->ple_mult[0];
+            for (int j = 1; j < nn; j++)
+                mixed ^= (uint64_t)ctx_tok[j] * model->ple_mult[j];
+            const int base = (nn - 2) * PG;
+            for (int g = 0; g < PG; g++) {
+                const int h = base + g;
+                if (h < 0 || h >= NH || model->ple_head_vocab[h] <= 0) continue;
+                int64_t row = (int64_t)(mixed % (uint64_t)model->ple_head_vocab[h]) +
+                              model->ple_head_offsets[h];
+                gguf_dequantize(model->ple_table + (size_t)row * model->ple_table_stride,
+                                model->ple_table_type, model->ple_head_dim,
+                                emb + (size_t)h * model->ple_head_dim);
+            }
+        }
+        for (int c = 0; c < HD; c++) {
+            const float *wrow = layer->ple_key + (size_t)c * D;
+            float acc = 0.0f;
+            for (int j = 0; j < ED; j++) acc += wrow[j] * emb[j];
+            key[c] = acc;
+        }
+        wubu_grouped_norm_hc(key, layer->ple_norm_key, keyn, D, HC);
+        wubu_grouped_norm_hc(xs + (size_t)n * HD, layer->ple_norm_query, query, D, HC);
+        for (int v = 0; v < D; v++) {
+            const float *wrow = layer->ple_value + (size_t)v * D;
+            float acc = 0.0f;
+            for (int j = 0; j < ED; j++) acc += wrow[j] * emb[j];
+            value[v] = acc;
+        }
+        const float inv_sqrt_d = 1.0f / sqrtf((float)D);
+        for (int s = 0; s < HC; s++) {
+            float dot = 0.0f;
+            for (int i = 0; i < D; i++)
+                dot += keyn[(size_t)s * D + i] * query[(size_t)s * D + i];
+            float sv = dot * inv_sqrt_d;
+            float mag = sqrtf(fabsf(sv) < 1e-6f ? 1e-6f : fabsf(sv));
+            float gate = 1.0f / (1.0f + expf(-(sv < 0 ? -mag : mag)));
+            for (int i = 0; i < D; i++)
+                gated[(size_t)s * D + i] = value[i] * gate;
+        }
+        wubu_grouped_norm_hc(gated, layer->ple_norm_conv, normed, D, HC);
+        memcpy(histbuf + (size_t)(HIST + n) * HD, normed, (size_t)HD * sizeof(float));
+        float *xst = xs + (size_t)n * HD;
+        for (int c = 0; c < HD; c++) {
+            float acc = 0.0f;
+            for (int k = 0; k < KERN; k++) {
+                int src = (HIST + n) - (KERN - 1 - k) * NG;
+                acc += layer->ple_conv1d[(size_t)c * KERN + k] * histbuf[(size_t)src * HD + c];
+            }
+            float silu_v = acc / (1.0f + expf(-acc));
+            xst[c] += gated[c] + silu_v;
+        }
+    }
+    memcpy(model->ple_conv_state, histbuf + (size_t)N * HD, (size_t)HIST * HD * sizeof(float));
+    if (N >= 2) {
+        model->ple_prev[0] = model->ple_tokens[N - 2];
+        model->ple_prev[1] = model->ple_tokens[N - 1];
+    } else if (N == 1) {
+        model->ple_prev[0] = model->ple_prev[1];
+        model->ple_prev[1] = model->ple_tokens[0];
+    }
+    free(emb); free(key); free(keyn); free(query); free(value);
+    free(gated); free(normed); free(histbuf);
+}
+
 void wubu_model_forward_from_embd(wubu_model_t *model,
                                   const float *embeddings, int B, int T,
                                   float *logits) {
@@ -846,7 +1058,7 @@ void wubu_model_forward_from_embd(wubu_model_t *model,
     /* Hyper-connections (qwen4exp): residual state is [N][hc][d_model],
      * initialized as hc identical copies of the embedding (llama
      * repeat_4d). Sublayer input = hc_mix(streams), output folded back
-     * by hc_combine. PLE n-gram injection is not implemented here. */
+     * by hc_combine. PLE injection at ple layers via wubu_model_apply_ple. */
     int use_hc = model->hc_count > 1;
     const int HCn = model->hc_count;
     const int HClr = model->hc_low_rank;
@@ -868,6 +1080,12 @@ void wubu_model_forward_from_embd(wubu_model_t *model,
                 memcpy(xs + ((size_t)n * HCn + s) * model->d_model,
                        embeddings + (size_t)n * model->d_model,
                        model->d_model * sizeof(float));
+        if (getenv("DUMP_HC_DIR")) {
+            char fname[512];
+            snprintf(fname, sizeof(fname), "%s/hc_init.bin", getenv("DUMP_HC_DIR"));
+            FILE *df = fopen(fname, "wb");
+            if (df) { fwrite(xs, sizeof(float), (size_t)N * HCn * model->d_model, df); fclose(df); }
+        }
     }
     
     // Per-layer GQA debug counter (env var filters which GQA layer to dump)
@@ -891,6 +1109,14 @@ void wubu_model_forward_from_embd(wubu_model_t *model,
         
         // Pre-attention norm (or HC pre-mix in hyper-connection mode)
         if (use_hc) {
+            /* PLE injection at ple layers, before the attn pre-mix (llama:
+             * res_hc = build_ple(...); then build_hc_mix). */
+            for (int pi = 0; pi < model->n_ple_layers; pi++) {
+                if (model->ple_layers[pi] == l) {
+                    wubu_model_apply_ple(model, layer, xs, N);
+                    break;
+                }
+            }
             for (int n = 0; n < N; n++) {
                 if (!wubu_hc_mix(xs + (size_t)n * HCn * model->d_model,
                                  layer->hc_attn_norm, layer->hc_attn_down_inject,
@@ -907,6 +1133,12 @@ void wubu_model_forward_from_embd(wubu_model_t *model,
             }
         } else {
             wubu_rms_norm(B, T, model->d_model, x, layer->attn_norm_weight, 1e-6f, normed);
+        }
+        if (use_hc && getenv("DUMP_HC_DIR")) {
+            char fname[512];
+            snprintf(fname, sizeof(fname), "%s/mixed_attn_%d.bin", getenv("DUMP_HC_DIR"), l);
+            FILE *df = fopen(fname, "wb");
+            if (df) { fwrite(normed, sizeof(float), N * model->d_model, df); fclose(df); }
         }
         
         // Expert prefetch: if previous layer had MoE, prefetch this layer's expert weights
@@ -1128,6 +1360,12 @@ void wubu_model_forward_from_embd(wubu_model_t *model,
             }
         } else {
             wubu_rms_norm(B, T, model->d_model, x, layer->post_attn_norm_weight, 1e-6f, normed2);
+        }
+        if (use_hc && getenv("DUMP_HC_DIR")) {
+            char fname[512];
+            snprintf(fname, sizeof(fname), "%s/mixed_ffn_%d.bin", getenv("DUMP_HC_DIR"), l);
+            FILE *df = fopen(fname, "wb");
+            if (df) { fwrite(normed2, sizeof(float), N * model->d_model, df); fclose(df); }
         }
         
         // MoE (FFN) forward — use quantized path when available
@@ -1364,6 +1602,7 @@ void wubu_model_forward(wubu_model_t *model,
         memset(embd, 0, N * model->d_model * sizeof(float));
     }
 
+    model->ple_tokens = token_ids;
     wubu_model_forward_from_embd(model, embd, B, T, logits);
     free(embd);
 }

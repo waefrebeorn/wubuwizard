@@ -51,6 +51,8 @@ typedef struct wubu_layer_t {
     // lo+inject rows; up: [hc*D_MODEL][hc_lr]. F32 (dequantized at load).
     float *hc_attn_norm, *hc_attn_down_inject, *hc_attn_up;
     float *hc_ffn_norm, *hc_ffn_down_inject, *hc_ffn_up;
+    // PLE (per-layer n-gram embedding, qwen4exp ple.layers only; else NULL)
+    float *ple_key, *ple_value, *ple_norm_key, *ple_norm_query, *ple_norm_conv, *ple_conv1d;
     
     // MoE (FFN) weights
     moe_weights_t moe;
@@ -297,6 +299,20 @@ typedef struct wubu_model_t {
     int hc_count;        // hyper-connection streams (1 = single-stream)
     int hc_low_rank;     // HC low-rank bottleneck (qwen4exp KV)
     float *hc_head_norm, *hc_head_down, *hc_head_up; // output_hc_* (down merged with zero inject rows)
+    // PLE (qwen4exp.ple.*): per-layer n-gram embedding table + hash params
+    int ple_ngram, ple_heads_per_gram, ple_conv_kernel, ple_n_heads, ple_head_dim;
+    int64_t ple_eos;
+    int ple_layers[16];
+    int n_ple_layers;
+    uint64_t ple_mult[4];
+    int64_t ple_head_offsets[64], ple_head_vocab[64];
+    gguf_ctx *ple_ctx;
+    const uint8_t *ple_table;
+    int ple_table_type;
+    int64_t ple_table_stride;
+    float *ple_conv_state;      // [hist][hc_dim] depthwise-conv history
+    int64_t ple_prev[2];        // last two tokens (oldest first) for the n-gram hash
+    const int *ple_tokens;      // token ids for the in-flight forward (set by callers)
     
     // State buffers (reused across calls)
     float *ssm_states;    // [max_layers, SSM_V_HEADS, SSM_D_STATE, SSM_D_STATE]

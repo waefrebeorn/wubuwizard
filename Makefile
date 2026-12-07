@@ -730,7 +730,7 @@ test_rope_t2: tools/test_rope_t2.c $(MODEL_OBJ)
 # entry point, the one that runs ANY architecture) had not linked for as long as those calls have existed.
 GEN_TEXT_EXTRA = src/wubu_tokenizer.o src/wubu_gguf_tokenizer.o src/wubu_topk.o src/wubu_spawn.o
 gen_text: tools/gen_text.c $(MODEL_OBJ) $(GEN_TEXT_EXTRA)
-	$(CC) $(CFLAGS) -o $@ tools/gen_text.c $(MODEL_OBJ) $(GEN_TEXT_EXTRA) $(LDFLAGS)
+	$(CC) $(CFLAGS) -o $@ tools/gen_text.c $(sort $(MODEL_OBJ) $(GEN_TEXT_EXTRA)) $(LDFLAGS)
 
 # CPU-only gen_text (recompiles wubu_model + wubu_moe without GPU_SUPPORT)
 gen_text_cpu: CFLAGS_FILTERED = $(filter-out -I/usr/local/cuda-13.1/include,$(CFLAGS))

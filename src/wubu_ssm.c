@@ -637,8 +637,12 @@ void wubu_ssm_forward(const float *x, int B, int T,
     
     // delta_out: [N, SSM_V_HEADS, SSM_D_STATE] = [N, 32, 128]
     // ssm_norm: [SSM_D_STATE] = [128]
-    // z_silu: silu(z_all[VALUE_DIM])
-    wubu_silu(N * VALUE_DIM, z_all, z_silu);
+    // z gate activation: qwen4exp uses sigmoid(z) (llama build_norm_gated:
+    // "the one numerical difference from Qwen3.5's GDN"), qwen3.5 uses silu(z).
+    if (w->gate_sigmoid)
+        wubu_sigmoid(N * VALUE_DIM, z_all, z_silu);
+    else
+        wubu_silu(N * VALUE_DIM, z_all, z_silu);
     
     // RMSNorm along SSM_D_STATE per head
     for (int s = 0; s < N; s++) {

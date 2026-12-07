@@ -128,6 +128,7 @@ static int decode_loop(wubu_model_t *mdl, wubu_tokenizer_t *tok,
 
         char piece_buf[256];
         int n_chars = wubu_tokenizer_decode(tok, &next_token, 1, piece_buf, 256);
+        if (getenv("GEN_TRACE")) fprintf(stderr, "[gen] tok=%d piece=%.*s\n", next_token, n_chars > 0 ? n_chars : 0, piece_buf);
         if (n_chars > 0 && result_pos + n_chars < buf_size) {
             memcpy(result_buf + result_pos, piece_buf, n_chars);
             result_pos += n_chars;
@@ -137,6 +138,7 @@ static int decode_loop(wubu_model_t *mdl, wubu_tokenizer_t *tok,
         float x_next[D_MODEL];
         if (!read_embedding(mdl, next_token, x_next, emb_file))
             memset(x_next, 0, D_MODEL * sizeof(float));
+        mdl->ple_tokens = &next_token;
 
         if (use_gpu) {
             mdl->skip_output_proj = true;
@@ -192,6 +194,7 @@ static int persist_main(wubu_model_t *mdl, wubu_tokenizer_t *tok) {
                                           prompt_tokens, 1024);
         } else {
             n_prompt = wubu_tokenizer_encode(tok, text, prompt_tokens, 1024);
+            if (getenv("GEN_TRACE")) { fprintf(stderr, "[prompt]"); for (int pi = 0; pi < n_prompt; pi++) fprintf(stderr, " %d", prompt_tokens[pi]); fprintf(stderr, "\n"); }
             if (n_prompt <= 0) {
                 prompt_tokens[0] = tok->bos_id >= 0 ? tok->bos_id : 248044;
                 n_prompt = 1;
@@ -218,6 +221,7 @@ static int persist_main(wubu_model_t *mdl, wubu_tokenizer_t *tok) {
         float *logits = (float *)malloc((size_t)n_prompt * vs * sizeof(float));
         double t0 = clock_seconds();
         mdl->skip_output_proj = false;
+        mdl->ple_tokens = prompt_tokens;
         wubu_model_forward_from_embd(mdl, embd, 1, n_prompt, logits);
 
         // Decode
@@ -314,6 +318,7 @@ int main(int argc, char **argv) {
         n_prompt = build_chat_prompt(&tok, prompt, 0, prompt_tokens, 1024);
     } else {
         n_prompt = wubu_tokenizer_encode(&tok, prompt, prompt_tokens, 1024);
+        if (getenv("GEN_TRACE")) { fprintf(stderr, "[prompt]"); for (int pi = 0; pi < n_prompt; pi++) fprintf(stderr, " %d", prompt_tokens[pi]); fprintf(stderr, "\n"); }
         if (n_prompt <= 0) { prompt_tokens[0] = tok.bos_id >= 0 ? tok.bos_id : 248044; n_prompt = 1; }
     }
     printf("Prompt: %d tokens\n", n_prompt);
@@ -340,6 +345,7 @@ int main(int argc, char **argv) {
     if (use_gpu) {
         mdl.skip_output_proj = true;
         mdl.enable_moe = true;
+        mdl.ple_tokens = prompt_tokens;
         wubu_model_forward_from_embd(&mdl, embd, 1, n_prompt, logits);
         float *hidden_batch = (float *)malloc((size_t)n_prompt * D * sizeof(float));
         for (int i = 0; i < n_prompt; i++)
@@ -349,6 +355,7 @@ int main(int argc, char **argv) {
         free(hidden_batch);
     } else {
         mdl.skip_output_proj = false;
+        mdl.ple_tokens = prompt_tokens;
         wubu_model_forward_from_embd(&mdl, embd, 1, n_prompt, logits);
     }
 

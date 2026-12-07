@@ -53,6 +53,7 @@ typedef struct ssm_layer_weights {
     
     // Gated normalization
     float *ssm_norm_weight;   // [SSM_D_STATE] = [128]
+    int gate_sigmoid;         // qwen4exp: sigmoid(z) output gate; qwen3.5: silu(z)
     
     // Output projection
     float *ssm_out_weight;    // [VALUE_DIM, D_MODEL] = [4096, 2048]
