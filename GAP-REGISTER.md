@@ -488,6 +488,11 @@ Slermable pieces, in dependency order:
      child relative-phase slots (mass-weighted center, R(delta) shifts of
      k_rel, 2D-rotated Psi); compose(children) == compress(all tokens)
      via dots at 4 query positions (test_kv_dc_compose 539/539).
+     HIERARCHY HARNESS 2026-12-07: tools/test_kv_hierarchy_attn.c --
+     8192-token synthetic: parent-only attention cos 0.184 vs full
+     (mass dilution on random data, expected); leaf promotion (mask
+     parent, read leaf raw) retrieves the needle at cos 1.000000 and
+     matches full attention exactly. 9019 checks pass.
   3. Water-filling VRAM tier allocator (KKT): extend wubu_vram_plan
      with per-(layer,block) tier assignment {Raw,1/4,1/16,1/64} under
      budget (Sched A: depth 0.55-0.90 -> G=16 else G=32).

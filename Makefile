@@ -1835,6 +1835,9 @@ test_kv_spans: tools/test_kv_spans.c src/wubu_kv_spans.c include/wubu_kv_spans.h
 test_kv_deltanet: tools/test_kv_deltanet.c src/wubu_kv_deltanet.c include/wubu_kv_deltanet.h
 	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_deltanet.c src/wubu_kv_deltanet.c -lm
 
+test_kv_hierarchy_attn: tools/test_kv_hierarchy_attn.c src/wubu_kv_dc.c src/wubu_kv_dualslot.c include/wubu_kv_dc.h include/wubu_kv_dualslot.h
+	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_hierarchy_attn.c src/wubu_kv_dc.c src/wubu_kv_dualslot.c -lm
+
 gemm_i8_bench: tools/gemm_i8_bench.c src/wubu_vk_gemm_i8.c shaders/mul_mm_i8.spv
 	$(CC) $(CFLAGS) -Iinclude -o $@ tools/gemm_i8_bench.c src/wubu_vk_gemm_i8.c $(LDFLAGS) -lvulkan
 
