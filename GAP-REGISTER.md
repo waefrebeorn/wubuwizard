@@ -87,7 +87,13 @@ Evidence: kernel-level residency gate passes (48/48 bitwise);
 Qwen4. CPU path has G2; GPU shares loader/SSM code, so G2 fix is
 prerequisite evidence. Fix shape: after G2, `GPU=1 ./gen_text`
 greedy smoke + token-ID parity vs CPU output.
-Status: OPEN (blocked on G2).
+Status: OPEN (GPU init + weight upload FIXED 2026-12-06: host-dims
+getter for .cu host code, fused attn_qkv_gate split in GPU upload,
+gen_text_gpu link completed with backend/gemm owners. GPU=1 run
+produces byte-identical tokens to CPU. Remaining: decode still
+runs CPU projections (hybrid recurrence only) — full-GPU forward
+(wubu_model_gpu_ssm_forward_full) not yet engaged in the gen loop;
+measured decode ≈ CPU until that lands).
 
 ### G7 — Vulkan generation lane unproven
 Evidence: brain has `src/wubu_vk_lane.c` + `wubu_vk_gemm_i8.c`
@@ -117,3 +123,51 @@ G2 (numerics — everything depends on correct output) → G6 (GPU
 generation parity) → G7 (Vulkan lane smoke, then Vulkan-first
 generation) → G3 (RAM/SSD tiers + prefetch) → G4 (NVFP4 audit) →
 G8 (PLE, KV codecs) → G1 (ink2 via G3 tiers). G5 is evidence-only.
+
+## Links batch 2 (2026-12-06, added same day)
+
+4. **Machinedelusion / filliptm/qwen4-35b-a3b-fast-inference**:
+   launcher+autotuner over SGLang/vLLM/llama.cpp; RTX PRO 6000 96 GB
+   SM120: 334 tok/s decode (from 92), 512K ctx, MTP + DFlash2 draft,
+   NVFP4/FP4 GEMM (flashinfer_cutlass), 17/17 deterministic quality
+   gate. Repo cloned to /tmp/fastinf-recon; its detect_hardware.py
+   runs here and misroutes this 8 GB card to a 14 GB-VRAM profile
+   (see G12).
+5. **Hiwise AIGC** (x status 2129563531372818567): RTX 5060 8 GB runs
+   Qwen4-35B at 70–93 tok/s, NVFP4 quant, 128K ctx, int8 KV, no
+   vision (video demo; harness "DeepSeek Harness+magpie").
+
+### G9 — MTP speculative verify loop missing in generic runner
+Evidence: `wubu_mtp.c` head + `wubu_mtp_load` exist; gen loop has no
+draft-verify/accept step; HC mode disables save_last_hidden
+("MTP expects hc-wide state, not saved in v1", wubu_model.c).
+Both batch-2 engines lean on MTP/DFlash speculation for decode
+speed. Fix shape: hc-wide hidden save, draft step in decode_loop,
+verify via main forward batch + accept logic, gate vs CPU greedy.
+Status: OPEN.
+
+### G10 — FP4/NVFP4 tensor-core GEMM path for expert weights
+Evidence: type-40 NVFP4 dequant exists in gguf_reader (wubu_fp4);
+expert compute uses dequant+dot kernels (residency gate parity),
+not FP4 tensor-core GEMM. Batch-2 engines get their decode speed
+from FP4 GEMM (flashinfer_cutlass W4A4) + speculation. Fix shape:
+audit existing FP4 GEMM coverage (wubu_cuda_gemm/wubu_fp4_*
+kernels), parity-gate vs dequant path on sm_120.
+Status: OPEN (audit first).
+
+### G11 — int8 KV cache for GQA layers
+Evidence: brain KV is fp16 (GPU path has Q4_0 KV option in
+wubu_model_gpu; CPU KV fp16). Hiwise (int8 KV) and fastinf
+(fp8_e5m2 KV) both ship reduced KV for bandwidth + capacity.
+Fix shape: int8 KV codec for CPU GQA cache behind the same
+interface; measure tok/s + quality (argmax stability) at 8 GB.
+Status: OPEN.
+
+### G12 — Small-VRAM routing truth (their router misroutes 8 GB)
+Evidence: fastinf detect_hardware.py on this box (7.6 GB free)
+recommends tier vram_16gb_gguf / IQ2_S "14.0 GB VRAM" — would not
+fit; tier label and VRAM estimate disagree with the card.
+Brain-side requirement (already met by residency bounds): any
+profile this runner picks must fit measured free VRAM, tiers
+degrade to RAM/SSD (G3) instead of OOM.
+Status: OPEN (evidence-only for their router; G3 is the fix).

@@ -19,6 +19,7 @@
 #include "gpu_ssm_recurrence.h"
 #include "wubu_moe.h"
 #include "wubu_expert_residency.h"
+#include "wubu_gguf_names.h"
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 // FP16 conversion kernels (defined in cuda_kernels.cu)
@@ -226,20 +227,23 @@ int wubu_model_gpu_init(wubu_model_t *model, int max_ctx, int chunk_sz) {
     gpu_ctx_t *gpu = (gpu_ctx_t *)calloc(1, sizeof(gpu_ctx_t));
     if (!gpu) return 0;
 
-    // Copy model dimensions to GPU context
-    gpu->d_model = WUBU_DIMS.d_model;
-    gpu->d_inner = WUBU_DIMS.value_dim;
-    gpu->key_dim = WUBU_DIMS.key_dim;
-    gpu->conv_dim = WUBU_DIMS.conv_dim;
-    gpu->conv_kernel = WUBU_DIMS.conv_kernel;
-    gpu->dt_rank = WUBU_DIMS.dt_rank;
-    gpu->ssm_k_heads = WUBU_DIMS.ssm_k_heads;
-    gpu->ssm_v_heads = WUBU_DIMS.ssm_v_heads;
-    gpu->ssm_d_state = WUBU_DIMS.ssm_d_state;
-    gpu->gqa_q_heads = WUBU_DIMS.gqa_q_heads;
-    gpu->gqa_kv_heads = WUBU_DIMS.gqa_kv_heads;
-    gpu->gqa_head_dim = WUBU_DIMS.gqa_head_dim;
-    gpu->rotary_dim = WUBU_DIMS.rope_head_dim;
+    // Copy model dimensions to GPU context. Host code in a .cu TU must
+    // read the HOST dims (the WUBU_DIMS macro expands to the __constant__
+    // mirror here, which is zeros on host).
+    wubu_dims_t hd = wubu_dims_get_host();
+    gpu->d_model = hd.d_model;
+    gpu->d_inner = hd.value_dim;
+    gpu->key_dim = hd.key_dim;
+    gpu->conv_dim = hd.conv_dim;
+    gpu->conv_kernel = hd.conv_kernel;
+    gpu->dt_rank = hd.dt_rank;
+    gpu->ssm_k_heads = hd.ssm_k_heads;
+    gpu->ssm_v_heads = hd.ssm_v_heads;
+    gpu->ssm_d_state = hd.ssm_d_state;
+    gpu->gqa_q_heads = hd.gqa_q_heads;
+    gpu->gqa_kv_heads = hd.gqa_kv_heads;
+    gpu->gqa_head_dim = hd.gqa_head_dim;
+    gpu->rotary_dim = hd.rope_head_dim;
     gpu->vocab_size = model->vocab_size;
 
     // CUDA context
@@ -494,14 +498,22 @@ int wubu_model_gpu_init(wubu_model_t *model, int max_ctx, int chunk_sz) {
             gpu->d_gate_f32[l] = NULL;
             gpu->d_out_f32[l] = NULL;
 
-            // attn_qkv.weight (Q5_K)
-            snprintf(name, sizeof(name), "blk.%d.attn_qkv.weight", l);
-            t = gguf_find_tensor(ctx, name);
-            if (!t) { fprintf(stderr, "SSM GPU: missing %s\n", name); continue; }
-            int64_t qkv_n_elems = t->dims[0] * (t->n_dims > 1 ? t->dims[1] : 1);
-            int64_t qkv_raw = gguf_raw_size(t->ggml_type, qkv_n_elems);
+            // attn_qkv: by role (qwen4exp ships fused attn_qkv_gate; the
+            // hardcoded blk.N.attn_qkv.weight name found nothing on GPU).
+            t = wubu_gguf_find(ctx, l, WUBU_T_ATTN_QKV);
+            if (!t) { fprintf(stderr, "SSM GPU: missing attn_qkv role at layer %d\n", l); continue; }
+            gguf_tensor_info *tg = wubu_gguf_find(ctx, l, WUBU_T_ATTN_GATE);
+            const int fused = (!tg && t->n_dims >= 2 &&
+                               t->dims[1] == (int64_t)hd.conv_dim + hd.value_dim);
+            const int64_t row_bytes = gguf_raw_size(t->ggml_type, t->dims[0]);
+            const int64_t qkv_rows = fused ? (int64_t)hd.conv_dim
+                                           : t->dims[0] * (t->n_dims > 1 ? t->dims[1] : 1) / t->dims[0];
+            const int64_t qkv_n_elems = fused ? (int64_t)hd.conv_dim * t->dims[0]
+                                              : t->dims[0] * (t->n_dims > 1 ? t->dims[1] : 1);
+            const int64_t qkv_raw = fused ? (int64_t)hd.conv_dim * row_bytes
+                                          : gguf_raw_size(t->ggml_type, qkv_n_elems);
             gpu->ssm_qkv_type[l] = t->ggml_type;
-            gpu->ssm_qkv_col_stride[l] = gguf_raw_size(t->ggml_type, t->dims[1] > 0 ? t->dims[1] : t->dims[0]);
+            gpu->ssm_qkv_col_stride[l] = gguf_raw_size(t->ggml_type, fused ? (int64_t)hd.conv_dim : t->dims[1]);
             gpu->d_attn_qkv_q[l] = (uint8_t*)wubu_cuda_alloc((size_t)qkv_raw);
             cudaMemcpyAsync(gpu->d_attn_qkv_q[l], (const uint8_t*)ctx->data_blob + t->data_offset,
                            (size_t)qkv_raw, cudaMemcpyHostToDevice, gpu->stream);
@@ -521,7 +533,17 @@ int wubu_model_gpu_init(wubu_model_t *model, int max_ctx, int chunk_sz) {
             }
 #endif
 
-            // attn_gate.weight (Q5_K)
+            // attn_gate: separate tensor, or the fused tensor's tail rows.
+            if (fused) {
+                const int64_t gate_raw = (int64_t)hd.value_dim * row_bytes;
+                gpu->ssm_gate_type[l] = gpu->ssm_qkv_type[l];
+                gpu->ssm_gate_col_stride[l] = gguf_raw_size(gpu->ssm_qkv_type[l], (int64_t)hd.value_dim);
+                gpu->d_attn_gate_q[l] = (uint8_t*)wubu_cuda_alloc((size_t)gate_raw);
+                cudaMemcpyAsync(gpu->d_attn_gate_q[l],
+                                (const uint8_t*)ctx->data_blob + t->data_offset + (int64_t)hd.conv_dim * row_bytes,
+                                (size_t)gate_raw, cudaMemcpyHostToDevice, gpu->stream);
+                total_mb += gate_raw / (1024.0 * 1024.0);
+            } else {
             snprintf(name, sizeof(name), "blk.%d.attn_gate.weight", l);
             t = gguf_find_tensor(ctx, name);
             if (!t) { fprintf(stderr, "SSM GPU: missing %s\n", name); continue; }
@@ -545,6 +567,7 @@ int wubu_model_gpu_init(wubu_model_t *model, int max_ctx, int chunk_sz) {
                 free(hf);
             }
 #endif
+            }  // else (separate attn_gate tensor)
 
             // ssm_out.weight (Q6_K)
             snprintf(name, sizeof(name), "blk.%d.ssm_out.weight", l);

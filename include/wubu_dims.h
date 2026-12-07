@@ -65,6 +65,11 @@ extern __constant__ wubu_dims_t WUBU_DIMS_DEV;
 /* Set dims explicitly (loader computes them from real tensor shapes). */
 void wubu_dims_set(const wubu_dims_t *d);
 
+/* Host-side read of the active dims. Host code inside .cu translation
+ * units cannot use the WUBU_DIMS macro (it expands to the __constant__
+ * mirror, which reads as zeros on host) — use this instead. */
+wubu_dims_t wubu_dims_get_host(void);
+
 /* Recompute derived fields (conv_dim, key_dim, gqa_kv_dim) from the
  * primary fields already present in *d. Safe to call after a partial set. */
 void wubu_dims_finalize(wubu_dims_t *d);

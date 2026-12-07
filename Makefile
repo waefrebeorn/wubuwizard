@@ -751,8 +751,8 @@ run_bos: tools/run_bos.c $(MODEL_OBJ)
 gen_text_mtp: tools/gen_text_mtp.c $(MODEL_OBJ) src/wubu_tokenizer.o
 	$(CC) $(CFLAGS) -o $@ $(filter %.c %.o,$^) $(LDFLAGS)
 
-gen_text_gpu: tools/gen_text.c $(MODEL_OBJ) src/wubu_tokenizer.o $(CUDA_OBJ) $(GPU_OBJ)
-	$(CXX) $(CFLAGS) -DGPU_SUPPORT -o $@ tools/gen_text.c $(MODEL_OBJ) src/wubu_tokenizer.o $(CUDA_OBJ) $(GPU_OBJ) $(LDFLAGS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lcublas -lcudart
+gen_text_gpu: tools/gen_text.c $(MODEL_OBJ) $(GEN_TEXT_EXTRA) src/wubu_backend.o src/wubu_backend_cuda.o src/wubu_cuda_gemm.o src/wubu_kernel_backends.o $(CUDA_OBJ) $(GPU_OBJ)
+	$(CXX) $(CFLAGS) $(CUDA_INC) -DGPU_SUPPORT -o $@ tools/gen_text.c $(sort $(MODEL_OBJ) $(GEN_TEXT_EXTRA) src/wubu_backend.o src/wubu_backend_cuda.o src/wubu_cuda_gemm.o src/wubu_kernel_backends.o) $(CUDA_OBJ) $(GPU_OBJ) $(LDFLAGS) $(CUDA_LIBS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lstdc++
 
 test_tok_debug: tools/test_tok_debug.c src/wubu_tokenizer.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)

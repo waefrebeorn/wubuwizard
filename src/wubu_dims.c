@@ -15,6 +15,10 @@ void wubu_dims_set(const wubu_dims_t *d) {
     wubu_dims_sync_gpu();   /* mirror to CUDA __constant__ for device kernels */
 }
 
+wubu_dims_t wubu_dims_get_host(void) {
+    return WUBU_DIMS;
+}
+
 void wubu_dims_finalize(wubu_dims_t *d) {
     if (!d) return;
     /* Derive the cross-products the forward expects. */
