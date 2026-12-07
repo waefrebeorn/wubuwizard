@@ -538,12 +538,27 @@ bool wubu_model_init(wubu_model_t *model, const char *gguf_path) {
             gguf_tensor_info *t;
             char name[WUBU_GGUF_NAME_MAX];
             if (layer->is_ssm) {
-                snprintf(name, sizeof(name), "blk.%d.attn_qkv.weight", l);
-                t = gguf_find_tensor(ctx, name);
-                if (t && blob) { layer->ssm.attn_qkv_weight_q = blob + t->data_offset; layer->ssm.attn_qkv_weight_type = t->ggml_type; }
-                snprintf(name, sizeof(name), "blk.%d.attn_gate.weight", l);
-                t = gguf_find_tensor(ctx, name);
-                if (t && blob) { layer->ssm.attn_gate_weight_q = blob + t->data_offset; layer->ssm.attn_gate_weight_type = t->ggml_type; }
+                /* By role, like the load check above: qwen4exp ships the
+                 * fused attn_qkv_gate, so the hardcoded blk.N.attn_qkv.weight
+                 * name found nothing and left W=NULL (matmul segfault). */
+                t = wubu_gguf_find(ctx, l, WUBU_T_ATTN_QKV);
+                if (t && blob) {
+                    layer->ssm.attn_qkv_weight_q = blob + t->data_offset;
+                    layer->ssm.attn_qkv_weight_type = t->ggml_type;
+                    gguf_tensor_info *tg = wubu_gguf_find(ctx, l, WUBU_T_ATTN_GATE);
+                    if (!tg && t->n_dims >= 2 &&
+                        t->dims[1] == (int64_t)CONV_DIM + VALUE_DIM) {
+                        /* Fused: rows [0,CONV_DIM) qkv, [CONV_DIM,...) gate. */
+                        int64_t row_bytes = gguf_raw_size(t->ggml_type, t->dims[0]);
+                        layer->ssm.attn_gate_weight_q =
+                            layer->ssm.attn_qkv_weight_q + (int64_t)CONV_DIM * row_bytes;
+                        layer->ssm.attn_gate_weight_type = t->ggml_type;
+                    }
+                }
+                if (!layer->ssm.attn_gate_weight_q) {
+                    t = wubu_gguf_find(ctx, l, WUBU_T_ATTN_GATE);
+                    if (t && blob) { layer->ssm.attn_gate_weight_q = blob + t->data_offset; layer->ssm.attn_gate_weight_type = t->ggml_type; }
+                }
                 snprintf(name, sizeof(name), "blk.%d.ssm_out.weight", l);
                 t = gguf_find_tensor(ctx, name);
                 if (t && blob) { layer->ssm.ssm_out_weight_q = blob + t->data_offset; layer->ssm.ssm_out_weight_type = t->ggml_type; }
