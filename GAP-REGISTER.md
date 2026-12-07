@@ -283,6 +283,15 @@ consumes exact f32 activations -- two valid roundings; flips occur
 at near-tie argmaxes only. GRPPARITY rel 1e-7 vs exact-math
 reference stands. Not a lane bug; the F32 lane is the more
 accurate side.
+UPDATE 2026-12-07 (11): prefill profile at 1201 tok: 57,648 iq
+visits (~48/token -- union batching does NOT engage in prefill),
+wait 290.6 us/visit = 87% of lane wall (weight-stream bound, not
+latency). IN2_GU_GROUP=1 measured 83.3s vs 85.4s baseline (no-op
+at scale; stopgap capped at 8 positions, core-dumped at 64 on the
+CUDA-shaped entry). The named lever stands: a multi-position
+gate_up kernel like q2_0_gemm_m (shaders/iq1s_group_m.comp, not
+yet written) + raising dn group_u buffers to VK_LANE_MAX_POS.
+Decode steady ~10.8 tok/s unaffected.
 
 ### G8 — PLE n-gram injection unimplemented; KV codecs fp16-only
 Evidence: Qwen4 file carries ple_key/ple_value/ple_conv1d roles
