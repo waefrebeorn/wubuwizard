@@ -1606,6 +1606,7 @@ static int iq_begin_inner(int64_t id, const void *rows, int ty, int n_rows_total
     const double trec = vk_now();
     VkDescriptorSet _ds = iq_ctx_ds(e, cx);
     if (_ds == VK_NULL_HANDLE) return 0;
+    vkResetCommandBuffer(cx->cb, 0);   /* spec-clean re-begin (was relying on driver tolerance) */
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     vkBeginCommandBuffer(cx->cb, &bi);
     {   /* the activation the kernel will read: 32 KB and 2 KB, staged in the same submission as the compute */

@@ -211,6 +211,14 @@ wubu_vk_act serialized under g_vk_lane_mtx (its A.cb sharing with
 chain/matvec was lock-free -- a real race regardless of chain).
 A correct chain needs gate_up+act+down recorded natively on one
 iq_ctx; until then IN2_MOE_CHAIN declines (-14) to the split visit.
+UPDATE 2026-12-07 (5): native ctx chain TRIED and reverted -- even
+recorded onto one iq_ctx (record-only gate_up leg via defer_submit,
+ctx activation/down descriptors, CB reset + pool-reset ads guard),
+IN2_MOE_CHAIN=1 wedges the queue at ~2 tokens (Thread 1 in the
+chain's own fence wait; gdb). Diff saved /tmp/chain_native.diff.
+Kept from the attempt: spec-clean vkResetCommandBuffer before CB
+re-begin in iq_begin_inner. Next attempt needs a validation-layer
+session (VUIDs) before any recording change -- no more blind wedges.
 
 ### G8 — PLE n-gram injection unimplemented; KV codecs fp16-only
 Evidence: Qwen4 file carries ple_key/ple_value/ple_conv1d roles
