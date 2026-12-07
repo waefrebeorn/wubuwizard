@@ -9,6 +9,7 @@
     "src/in2_attn.c": 0,
     "src/in2_dn.c": 0,
     "src/in2_init.c": 0,
+    "src/in2_kv_hier_shadow.c": 0,
     "src/in2_lane.c": 0,
     "src/in2_layer.c": 0,
     "src/in2_moe.c": 0,
