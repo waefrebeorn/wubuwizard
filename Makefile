@@ -1814,6 +1814,9 @@ test_kv_dualslot: tools/test_kv_dualslot.c src/wubu_kv_dualslot.c include/wubu_k
 test_kv_tiers: tools/test_kv_tiers.c src/wubu_kv_tiers.c include/wubu_kv_tiers.h
 	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_tiers.c src/wubu_kv_tiers.c -lm
 
+test_kv_ssd: tools/test_kv_ssd.c src/wubu_kv_ssd.c include/wubu_kv_ssd.h
+	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_ssd.c src/wubu_kv_ssd.c -lpthread
+
 gemm_i8_bench: tools/gemm_i8_bench.c src/wubu_vk_gemm_i8.c shaders/mul_mm_i8.spv
 	$(CC) $(CFLAGS) -Iinclude -o $@ tools/gemm_i8_bench.c src/wubu_vk_gemm_i8.c $(LDFLAGS) -lvulkan
 

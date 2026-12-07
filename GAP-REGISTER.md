@@ -497,3 +497,8 @@ Slerm shape for THIS box (Vulkan lane, 8 GB VRAM, laptop NVMe):
 Status: OPEN (research registered 2026-12-07; no code yet). Their
 headline numbers need MSA2 sparse attention + SSD pool -- not ours;
 the transferable part is block alignment + lookahead prefetch.
+UPDATE 2026-12-07: piece 1 landed -- src/wubu_kv_ssd.c file-backed
+fixed-block store (sync pread/pwrite posix engine, sparse-zero reads,
+test_kv_ssd 20/20). io_uring fixed buffers + O_DIRECT 4KiB alignment
+are the documented v2 (registered buffers charge RLIMIT_MEMLOCK);
+engine block-table wiring waits on G16 piece 2.
