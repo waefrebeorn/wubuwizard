@@ -256,6 +256,11 @@ Eviction idle-wait batched once per make-room. Measured:
 was wedge), validation 08114 12->0, default parity exact. Remaining
 open: validation+churn segfault (invalid-pipeline VUID, once) --
 untriaged, default-budget unaffected.
+UPDATE 2026-12-07 (8b): validation+churn segfault CLOSED -- both
+crashes were on pre-global-gen binaries (same destroyed-buffer
+class); current binary: 4500MB+validation completes clean (08114=0,
+gdb + bare). np/ns sync paths pinned identically (c0fd295d).
+Remaining pinning: q20_group_inner + matvec_locked resolves.
 UPDATE 2026-12-07 (9): chain revival measured and RE-DECLINED.
 With churn hardening the wedge class is gone: chain engaged
 (321 visits @32 tok) but 0.40 tok/s + wrong tokens -- it holds
