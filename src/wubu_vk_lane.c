@@ -171,6 +171,8 @@ typedef struct {
     int pool;                      /* residency pool: 0 = expert/DN unions, 1 = dense (partitioned budgets) */
     uint64_t gen;                  /* bumped on every (re)upload into this slot: ctx descriptor sets key on it,
                                       because eviction destroys e->w/e->ws while cached sets may still bind them */
+    int pins;                      /* >0 while a submission between begin and collect reads e->w/e->ws:
+                                      eviction must not destroy buffers mid-record (dispatch fault wedge) */
 } entry;
 
 long g_vk_subs, g_vk_waits;
@@ -221,6 +223,7 @@ static struct {
     int state;                 /* 0 = untried, 1 = ready, -1 = unavailable */
     VkInstance inst; VkPhysicalDevice phys; VkDevice dev; VkQueue q; uint32_t qfam;
     VkCommandPool pool; VkCommandBuffer cb; VkFence fence;
+    VkCommandBuffer up_cb; VkFence up_fence;   /* upload DMA: own CB/fence -- recording L.cb here raced np/ns/matvec recorders (cross-mutex) */
     VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe;
     VkDescriptorPool dp;
     /* IQ2/IQ1 expert lane: the original packed blocks, dispatched as one group per layer-visit */
@@ -507,6 +510,8 @@ int wubu_vk_ready(void) {
     if (vkAllocateCommandBuffers(L.dev, &cbi, &L.cb) != VK_SUCCESS) return vk_fail("allocate cmd buffer", -1);
     VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     if (vkCreateFence(L.dev, &fci, NULL, &L.fence) != VK_SUCCESS) return vk_fail("vkCreateFence", -1);
+    if (vkAllocateCommandBuffers(L.dev, &cbi, &L.up_cb) != VK_SUCCESS) return vk_fail("allocate upload cmd buffer", -1);
+    if (vkCreateFence(L.dev, &fci, NULL, &L.up_fence) != VK_SUCCESS) return vk_fail("vkCreateFence upload", -1);
     {   /* timestamp pool for the iq dispatch probe; refuse silently if the queue family has no timestamp bits */
         const char *tsenv = getenv("IN2_TS");
         g_ts_on = (tsenv && tsenv[0] == '1') ? 1 : 0;
@@ -666,18 +671,23 @@ static int pool_of_ty(int ty) {
 /* FIFO eviction was the residency cache's worst policy for this workload: the visit order is layer-major and cyclic
  * (every token walks layers 0..39), so the oldest-inserted entries are exactly the ones the next token needs first.
  * Hits stamp a tick; eviction takes the coldest. Pointer-safe (no struct moves -- callers hold entry pointers). */
-static void cache_evict_oldest(int pool) {
-    if (L.cache_n <= 0) return;
-    vkDeviceWaitIdle(L.dev);
+static pthread_mutex_t g_cache_mtx = PTHREAD_MUTEX_INITIALIZER;   /* residency cache: lookup + upload + descriptor alloc */
+static int cache_evict_oldest(int pool) {
+    if (L.cache_n <= 0) return 0;
     int victim = -1;
     for (int i = 0; i < L.cache_n; ++i) {
-        if (L.cache[i].pool != pool) continue;
+        if (L.cache[i].pool != pool || L.cache[i].pins > 0) continue;
         if (victim < 0 || L.cache[i].lru_tick < L.cache[victim].lru_tick) victim = i;
     }
-    if (victim < 0) {   /* pool empty (slot-count pressure): fall back to the global coldest */
-        victim = 0;
-        for (int i = 1; i < L.cache_n; ++i) if (L.cache[i].lru_tick < L.cache[victim].lru_tick) victim = i;
+    if (victim < 0) {   /* pool empty (slot-count pressure): fall back to the global coldest UNPINNED */
+        victim = -1;
+        for (int i = 0; i < L.cache_n; ++i) {
+            if (L.cache[i].pins > 0) continue;
+            if (victim < 0 || L.cache[i].lru_tick < L.cache[victim].lru_tick) victim = i;
+        }
     }
+    if (victim < 0) return 0;   /* everything pinned: caller declines the upload (CPU fallback) */
+    vkDeviceWaitIdle(L.dev);
     entry *e = &L.cache[victim];
     if (e->w)  { vkDestroyBuffer(L.dev, e->w, NULL);  vkFreeMemory(L.dev, e->wm, NULL); }
     if (e->ws) { vkDestroyBuffer(L.dev, e->ws, NULL); vkFreeMemory(L.dev, e->wsm, NULL); }
@@ -688,6 +698,18 @@ static void cache_evict_oldest(int pool) {
     ++g_evict_pool[e->pool];
     for (int i = victim; i + 1 < L.cache_n; ++i) L.cache[i] = L.cache[i + 1];
     L.cache_n--;
+    return 1;
+}
+static void entry_pin(entry *e) {
+    pthread_mutex_lock(&g_cache_mtx);
+    e->pins++;
+    pthread_mutex_unlock(&g_cache_mtx);
+}
+static void entry_unpin(entry *e) {
+    if (!e) return;
+    pthread_mutex_lock(&g_cache_mtx);
+    if (e->pins > 0) e->pins--;
+    pthread_mutex_unlock(&g_cache_mtx);
 }
 static size_t cache_budget(void) {
     static size_t b;
@@ -727,8 +749,9 @@ static size_t cache_budget(void) {
 static int evict_make_room(size_t need, int pool) {
     while (L.cache_n > 0 && (L.cache_n >= VK_LANE_CACHE
            || L_pool_bytes[pool] + need > pool_budget(pool)
-           || L_res_bytes + need > cache_budget()))
-        cache_evict_oldest(pool);
+           || L_res_bytes + need > cache_budget())) {
+        if (!cache_evict_oldest(pool)) break;   /* all pinned: decline rather than destroy live buffers */
+    }
     return L.cache_n < VK_LANE_CACHE && L_pool_bytes[pool] + need <= pool_budget(pool)
            && L_res_bytes + need <= cache_budget();
 }
@@ -747,7 +770,8 @@ typedef struct iq_ctx {
     VkDeviceMemory actm, actsm, dactm, dactsm, outm, expom;
     int32_t *act_map; float *acts_map; float *out_map; uint32_t *expo_map;
     long pending;
-    struct { const void *entry; VkDescriptorSet ds; uint64_t gen; } sets[512];
+    entry *pinned;   /* residency entry pinned for the in-flight submission (NULL when none) */
+    struct { int64_t id; VkDescriptorSet ds; uint64_t gen; } sets[512];   /* keyed by tensor id+gen: entry ADDRESSES move under eviction compaction */
     int nsets;
 } iq_ctx_t;
 static _Thread_local iq_ctx_t *g_iq_ctx;
@@ -848,7 +872,7 @@ static void write_set_g_ctx(VkDescriptorSet ds, VkBuffer w, VkBuffer ws, const i
  * because the owning thread has no submission in flight when begin runs (t_iq_hold declines otherwise),
  * so every live set in the pool belongs to a completed submission. */
 static VkDescriptorSet iq_ctx_ds(const entry *e, iq_ctx_t *cx) {
-    for (int i = 0; i < cx->nsets; ++i) if (cx->sets[i].entry == (const void *) e && cx->sets[i].gen == e->gen) return cx->sets[i].ds;
+    for (int i = 0; i < cx->nsets; ++i) if (cx->sets[i].id == e->id && cx->sets[i].gen == e->gen) return cx->sets[i].ds;
     if (cx->nsets >= 512) {
         vkResetDescriptorPool(L.dev, cx->dpool, 0);
         cx->nsets = 0;
@@ -858,14 +882,13 @@ static VkDescriptorSet iq_ctx_ds(const entry *e, iq_ctx_t *cx) {
     dsa.descriptorPool = cx->dpool; dsa.descriptorSetCount = 1; dsa.pSetLayouts = &L.dslg;
     if (vkAllocateDescriptorSets(L.dev, &dsa, &ds) != VK_SUCCESS) return VK_NULL_HANDLE;
     write_set_g_ctx(ds, e->w, e->ws, cx);
-    cx->sets[cx->nsets].entry = (const void *) e;
+    cx->sets[cx->nsets].id = e->id;
     cx->sets[cx->nsets].ds = ds;
     cx->nsets++;
     cx->sets[cx->nsets - 1].gen = e->gen;
     return ds;
 }
 
-static pthread_mutex_t g_cache_mtx = PTHREAD_MUTEX_INITIALIZER;   /* residency cache: lookup + upload + descriptor alloc */
 static entry *cache_get_inner(int64_t id) {
     for (int i = 0; i < L.cache_n; ++i) if (L.cache[i].id == id) { L.cache[i].lru_tick = ++g_lru_tick; return &L.cache[i]; }
     return NULL;
@@ -944,18 +967,19 @@ static entry *stage_finish(int64_t id, int ty, int n_rows, int n_in, int nblk,
     write_set(e->ds, e->w, e->ws);
 
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-    vkBeginCommandBuffer(L.cb, &bi);
+    vkResetCommandBuffer(L.up_cb, 0);
+    vkBeginCommandBuffer(L.up_cb, &bi);
     VkBufferCopy c1 = { 0, 0, (VkDeviceSize) wbytes };
-    vkCmdCopyBuffer(L.cb, sw, e->w, 1, &c1);
+    vkCmdCopyBuffer(L.up_cb, sw, e->w, 1, &c1);
     VkBufferCopy c2 = { 0, 0, (VkDeviceSize) sbytes };
-    vkCmdCopyBuffer(L.cb, sws, e->ws, 1, &c2);
-    vkEndCommandBuffer(L.cb);
+    vkCmdCopyBuffer(L.up_cb, sws, e->ws, 1, &c2);
+    vkEndCommandBuffer(L.up_cb);
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
-    si.commandBufferCount = 1; si.pCommandBuffers = &L.cb;
+    si.commandBufferCount = 1; si.pCommandBuffers = &L.up_cb;
     double t0 = vk_now();
-    ++g_vk_subs; if (vk_submit_locked(&si, L.fence) != VK_SUCCESS) { e = NULL; goto done; }
-    vk_counted_wait(L.dev, 1, &L.fence, VK_TRUE, UINT64_MAX);
-    vkResetFences(L.dev, 1, &L.fence);
+    ++g_vk_subs; if (vk_submit_locked(&si, L.up_fence) != VK_SUCCESS) { e = NULL; goto done; }
+    vk_counted_wait(L.dev, 1, &L.up_fence, VK_TRUE, UINT64_MAX);
+    vkResetFences(L.dev, 1, &L.up_fence);
     L.upload_s += vk_now() - t0;
     if (getenv("IN2_VK_STATS"))
         fprintf(stderr, "VKUPLOAD ty=%d %.1f MB in %.0f ms (%.2f GB/s)\n", ty, (double) (wbytes + sbytes) / 1e6,
@@ -1556,13 +1580,15 @@ static int iq_begin_inner(int64_t id, const void *rows, int ty, int n_rows_total
         if (e->ty != ty || e->n_in != n_in || e->n_rows != n_rows_total) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY2 line %d\n", __LINE__); return 0; }
     }
     g_iq_head += vk_now() - g_iq_entry;   /* device ready + residency lookup + upload check */
+    entry_pin(e);   /* from resolve to collect: eviction must not destroy e->w/e->ws mid-visit */
     const double tqa = vk_now();
     if (getenv("IN2_UNION_DBG"))
         fprintf(stderr, "UNPB epos=%s n_entries=%d n_pos=%d n_in=%d n_out=%d\n",
                 epos ? "set" : "NULL", n_entries, n_pos, n_in, n_out);
     const int a32 = iq_a32_ty(ty);
     iq_ctx_t *cx = iq_ctx_get();
-    if (!cx) return 0;
+    if (!cx) { entry_unpin(e); return 0; }
+    cx->pinned = e;
     tl_act_map = cx->act_map; tl_acts_map = cx->acts_map;
     if (a32 && (epos ? n_pos : 1) > 64) return 0;   /* ctx act staging holds 64 f32 positions (q8 staging covers all MAX_POS) */
     if (a32) {
@@ -1610,7 +1636,7 @@ static int iq_begin_inner(int64_t id, const void *rows, int ty, int n_rows_total
     g_iq_prep += vk_now() - tqa2;
     const double trec = vk_now();
     VkDescriptorSet _ds = iq_ctx_ds(e, cx);
-    if (_ds == VK_NULL_HANDLE) return 0;
+    if (_ds == VK_NULL_HANDLE) { entry_unpin(e); cx->pinned = NULL; return 0; }
     vkResetCommandBuffer(cx->cb, 0);   /* spec-clean re-begin (was relying on driver tolerance) */
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     vkBeginCommandBuffer(cx->cb, &bi);
@@ -1649,7 +1675,7 @@ static int iq_begin_inner(int64_t id, const void *rows, int ty, int n_rows_total
     { pthread_mutex_lock(&g_iq_submit_mtx);   /* queue submits serialize (Khronos guide); record/wait stay parallel */
       const VkResult _sr = vkQueueSubmit(L.q, 1, &si, cx->fence);
       pthread_mutex_unlock(&g_iq_submit_mtx);
-      if (_sr != VK_SUCCESS) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY2 line %d\n", __LINE__); return 0; } }
+      if (_sr != VK_SUCCESS) { entry_unpin(cx->pinned); cx->pinned = NULL; if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY2 line %d\n", __LINE__); return 0; } }
     L.iq_dispatch_s += vk_now() - t0;
     L.iq_dispatches++;
     if (g_ts_on) {
@@ -1724,6 +1750,7 @@ static int iq_collect_inner(float *y) {
     memcpy(y, cx->out_map, (size_t) cx->pending * sizeof(float));
     g_iq_copy += vk_now() - tcp;
     cx->pending = 0;
+    entry_unpin(cx->pinned); cx->pinned = NULL;
     return 1;
 }
 
@@ -2427,6 +2454,8 @@ void wubu_vk_shutdown(void) {
     vkDestroyPipelineLayout(L.dev, L.pl, NULL);
     vkDestroyDescriptorSetLayout(L.dev, L.dsl, NULL);
     vkDestroyFence(L.dev, L.fence, NULL);
+    if (L.up_cb) vkFreeCommandBuffers(L.dev, L.pool, 1, &L.up_cb);
+    if (L.up_fence) vkDestroyFence(L.dev, L.up_fence, NULL);
     vkDestroyCommandPool(L.dev, L.pool, NULL);
     vkDestroyDevice(L.dev, NULL);
     vkDestroyInstance(L.inst, NULL);

@@ -231,6 +231,19 @@ With those, the native chain completes but is still not shippable:
 intermittent NaN (eviction can free entry buffers mid-submission --
 needs entry pinning), logit drift 0.05-0.24. Chain DECLINED again;
 revisit only with pinning + a GPU-bound engine profile.
+UPDATE 2026-12-07 (7): low-budget churn hardening. Found and fixed:
+sets keyed by (tensor id, gen) -- eviction memmove-compaction makes
+entry addresses unstable, so address keying aliased a different
+tensor's destroyed buffers; entry pinning resolve->collect (eviction
+skips pinned, uploads decline honestly when all pinned); upload DMA
+on its OWN command buffer+fence (recording shared L.cb under the
+cache mutex raced np/ns/matvec recorders under the lane mutex);
+spec-clean CB resets. Measured: VUID-08114 12->0 and 00312 282->0
+under WUBU_VK_BUDGET_MB=3000+validation; default budget parity exact.
+OPEN: at <=3GB budgets the cache thrashes (vkDeviceWaitIdle per
+eviction is the cost driver -- progress, not deadlock; verified by
+upload-trace log growth) and validation+churn segfaults once with an
+invalid-pipeline VUID (untriaged: ours vs validation-layer/driver).
 
 ### G8 — PLE n-gram injection unimplemented; KV codecs fp16-only
 Evidence: Qwen4 file carries ple_key/ple_value/ple_conv1d roles
