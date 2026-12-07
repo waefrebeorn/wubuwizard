@@ -2026,12 +2026,12 @@ int wubu_vk_q20_group_inner(int64_t id, const void *rows, int n_rows_total, int 
         L.expo_dn_map[i] = (uint32_t) (idx[i] * n_out);       /* expert e's slab starts here, in rows */
         memcpy(L.xq_map + (size_t) i * (size_t) n_in, xs[i], (size_t) n_in * sizeof(float));
     }
-    entry *e = cache_get(id);
-    if (!e) e = cache_upload_iq(id, rows, 42, n_rows_total, n_in);
-    if (!e || e->ty != 42 || e->n_in != n_in || e->n_rows != n_rows_total) return -8;
+    entry *e = cache_get_pinned(id);
+    if (!e) { e = cache_upload_iq(id, rows, 42, n_rows_total, n_in); if (e) entry_pin(e); }
+    if (!e || e->ty != 42 || e->n_in != n_in || e->n_rows != n_rows_total) { if (e) entry_unpin(e); return -8; }
     L.q_fill += vk_now() - t0;
     VkPipeline pipe = pipe_for(4);
-    if (pipe == VK_NULL_HANDLE) return -9;
+    if (pipe == VK_NULL_HANDLE) { entry_unpin(e); return -9; }
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     vkBeginCommandBuffer(L.cb, &bi);
     {   /* the per-expert f32 activation, staged device-local so no workgroup fetches it over PCIe */
@@ -2053,8 +2053,8 @@ int wubu_vk_q20_group_inner(int64_t id, const void *rows, int n_rows_total, int 
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &L.cb;
     const double tw = vk_now();
-    ++g_vk_subs; if (vk_submit_locked(&si, L.fence) != VK_SUCCESS) return -10;
-    if (vk_counted_wait(L.dev, 1, &L.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return -11;
+    ++g_vk_subs; if (vk_submit_locked(&si, L.fence) != VK_SUCCESS) { entry_unpin(e); return -10; }
+    if (vk_counted_wait(L.dev, 1, &L.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) { entry_unpin(e); return -11; }
     vkResetFences(L.dev, 1, &L.fence);
     {   VkMappedMemoryRange mr = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
         mr.memory = L.outm; mr.offset = 0; mr.size = VK_WHOLE_SIZE;
@@ -2079,7 +2079,7 @@ int wubu_vk_q20_group_inner(int64_t id, const void *rows, int n_rows_total, int 
                     L.expo_dn_map[q], ys[q][0], rf0, ys[q][7], rf7);
         }
     }
-    return 0;
+    entry_unpin(e); return 0;
 }
 
 static int wubu_vk_matvec_locked(int64_t tensor_id, const void *rows, int ty, int n_rows, int n_in, const float *x, int nn, float *y) {
@@ -2099,24 +2099,25 @@ static int wubu_vk_matvec_locked(int64_t tensor_id, const void *rows, int ty, in
     if (ty >= 0 && ty < 64) wubu_vk_rows_ty[ty] += (long) n_rows * (long) (nn > 0 ? nn : 1);
 
     const int nblk = n_in / 32;
-    entry *e = cache_get(tensor_id);
+    entry *e = cache_get_pinned(tensor_id);
     if (!e) {
         e = cache_upload(tensor_id, rows, ty, n_rows, n_in, nblk);
         if (getenv("IN2_KDBG")) { static long mc, hc;
             if (!e) { if (mc++ < 4) fprintf(stderr, "VMISS id=%lld ty=%d rows=%d n_in=%d upload=NULL cache_n=%d\n", (long long) tensor_id, ty, n_rows, n_in, L.cache_n); }
             else { if (hc++ < 3) fprintf(stderr, "VNEW id=%lld ty=%d rows=%d n_in=%d\n", (long long) tensor_id, ty, n_rows, n_in); } }
         if (!e) return 0;
+        entry_pin(e);   /* upload path: pin like the hit path (cache_get_pinned) */
     } else {
         L.hits++;
-        if (e->n_rows != n_rows || e->n_in != n_in || e->ty != ty) return 0;   /* same id, different shape: refuse */
+        if (e->n_rows != n_rows || e->n_in != n_in || e->ty != ty) { entry_unpin(e); return 0; }   /* same id, different shape: refuse */
     }
 
     /* The activation goes to the card as f32, exactly as the CPU dot consumes it (src/wubu_q8_dot.c: d * sum(q*x)
      * with x untouched). The int8 rounding that used to happen here -- amax/127, lrintf -- is what made this kernel
      * 11 % faster than the CPU path and wrong: it produced a different token stream at position 8. Same error class as
      * the down projection's activation rounding, fixed the same way: stop rounding, multiply the float. */
-    if (nn < 1) return 0;
-    if (nn > VK_MULTI_MAX) return 0;
+    if (nn < 1) { entry_unpin(e); return 0; }
+    if (nn > VK_MULTI_MAX) { entry_unpin(e); return 0; }
     for (int t = 0; t < nn; ++t)
         memcpy(L.act_map + (size_t) t * (size_t) n_in, x + (size_t) t * (size_t) n_in, (size_t) n_in * sizeof(float));
     /* The affine offset term: sum(x) over each 16-value sub-block, shared by every row of this dispatch. */
@@ -2143,8 +2144,8 @@ static int wubu_vk_matvec_locked(int64_t tensor_id, const void *rows, int ty, in
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &L.cb;
     double t0 = vk_now();
-    ++g_vk_subs; if (vk_submit_locked(&si, L.fence) != VK_SUCCESS) return 0;
-    if (vk_counted_wait(L.dev, 1, &L.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return 0;
+    ++g_vk_subs; if (vk_submit_locked(&si, L.fence) != VK_SUCCESS) { entry_unpin(e); return 0; }
+    if (vk_counted_wait(L.dev, 1, &L.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) { entry_unpin(e); return 0; }
     vkResetFences(L.dev, 1, &L.fence);
     L.dispatch_s += vk_now() - t0;
     L.dispatches++;
@@ -2153,7 +2154,7 @@ static int wubu_vk_matvec_locked(int64_t tensor_id, const void *rows, int ty, in
     memcpy(y, L.out_map, (size_t) nn * (size_t) n_rows * sizeof(float));
     L.copy_s += vk_now() - tc;
 
-    return 1;
+    entry_unpin(e); return 1;
 }
 
 /* EXTERNAL SYNCHRONISATION. The lane owns one command buffer, one fence and one residency cache, and Vulkan requires
@@ -2206,15 +2207,15 @@ int wubu_vk_q20_group_m(int64_t id, const void *rows, int n_rows_total, int n_in
      * format's layout, the check demanded 42, and EVERY call declined into the CPU fallback. That constant, not the kernel,
      * is why the down projection was 93% of expert time on the CPU. */
     if (ty <= 0 || iq_slot(ty) < 0) return -14;
-    entry *e = cache_get(id);
-    if (!e) e = cache_upload_iq(id, rows, ty, n_rows_total, n_in);
-    if (!e || e->ty != ty || e->n_in != n_in || e->n_rows != n_rows_total) return -8;
+    entry *e = cache_get_pinned(id);
+    if (!e) { e = cache_upload_iq(id, rows, ty, n_rows_total, n_in); if (e) entry_pin(e); }
+    if (!e || e->ty != ty || e->n_in != n_in || e->n_rows != n_rows_total) { if (e) entry_unpin(e); return -8; }
     L.q_fill += vk_now() - t0;
     /* Was pipe_for(5) -- the q2_0 MULTI-POSITION slot -- for every type, so nvfp4 (slot 6) was decoded by the q2_0 shader.
      * Derive the slot from the type AND from n_pos: slot 4 (q2_0_gemm) computes position 0 only, slot 5 (q2_0_gemm_m) is
      * the one with the position loop, and picking 4 for a multi-position call zeroes every position after the first. */
     VkPipeline pipe = pipe_for(iq_slot_m(ty));
-    if (pipe == VK_NULL_HANDLE) return -9;
+    if (pipe == VK_NULL_HANDLE) { entry_unpin(e); return -9; }
     /* Re-bind the q-contract every dispatch. cache_upload_iq picks its descriptor writer from iq_slot(ty): ty 42 maps to
      * slot 4 -> write_set_q (binding 2 = L.dxq f32 activations, binding 5 = L.expo at the DOWN-LANE offset), while ty 40
      * maps to slot 6 -> write_set_g (binding 2 = L.dact int8, binding 5 = L.expo at offset 0, the union path's table that
@@ -2244,15 +2245,15 @@ int wubu_vk_q20_group_m(int64_t id, const void *rows, int n_rows_total, int n_in
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &L.cb;
     const double tw = vk_now();
-    ++g_vk_subs; if (vk_submit_locked(&si, L.fence) != VK_SUCCESS) return -10;
-    if (vk_counted_wait(L.dev, 1, &L.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return -11;
+    ++g_vk_subs; if (vk_submit_locked(&si, L.fence) != VK_SUCCESS) { entry_unpin(e); return -10; }
+    if (vk_counted_wait(L.dev, 1, &L.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) { entry_unpin(e); return -11; }
     vkResetFences(L.dev, 1, &L.fence);
     {   VkMappedMemoryRange mr = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
         mr.memory = L.outm; mr.offset = 0; mr.size = VK_WHOLE_SIZE;
         vkInvalidateMappedMemoryRanges(L.dev, 1, &mr); }
     L.iq_dispatch_s += vk_now() - tw;
     memcpy(ys, L.out_map, (size_t) n_exps * (size_t) n_pos * (size_t) n_out * sizeof(float));
-    return 0;
+    entry_unpin(e); return 0;
 }
 
 int wubu_vk_matvec(int64_t tensor_id, const void *rows, int ty, int n_rows, int n_in, const float *x, float *y) {
@@ -2290,10 +2291,10 @@ static int wubu_vk_matvec_bt_locked(int64_t tensor_id, const void *rows, int ty,
     if ((size_t) nn * (size_t) n_in > (size_t) VK_LANE_MAX_IN * 8u) return 0;
 
     const int nblk = n_in / 32;
-    entry *e = cache_get(tensor_id);
-    if (!e) { e = cache_upload(tensor_id, rows, ty, n_rows, n_in, nblk); if (!e) return 0; }
-    else { L.hits++; if (e->n_rows != n_rows || e->n_in != n_in || e->ty != ty) return 0; }
-    return bt_dispatch(e, pipe, x, nn, n_in, n_rows, y);
+    entry *e = cache_get_pinned(tensor_id);
+    if (!e) { e = cache_upload(tensor_id, rows, ty, n_rows, n_in, nblk); if (!e) return 0; entry_pin(e); }
+    else { L.hits++; if (e->n_rows != n_rows || e->n_in != n_in || e->ty != ty) { entry_unpin(e); return 0; } }
+    { const int _rc = bt_dispatch(e, pipe, x, nn, n_in, n_rows, y); entry_unpin(e); return _rc; }
 }
 
 static int bt_dispatch(entry *e, VkPipeline pipe, const float *x, int nn, int n_in, int n_rows, float *y) {
@@ -2412,9 +2413,9 @@ int wubu_vk_matvec_tiled(int64_t tensor_id, const void *rows, int ty, int n_rows
     int rc = 0;
     do {
         const int nblk = n_in / 32;
-        entry *e = cache_get(tensor_id);
-        if (!e) { e = cache_upload(tensor_id, rows, ty, n_rows, n_in, nblk); if (!e) break; }
-        else if (e->n_rows != n_rows || e->n_in != n_in || e->ty != ty) break;
+        entry *e = cache_get_pinned(tensor_id);
+        if (!e) { e = cache_upload(tensor_id, rows, ty, n_rows, n_in, nblk); if (!e) break; entry_pin(e); }
+        else if (e->n_rows != n_rows || e->n_in != n_in || e->ty != ty) { entry_unpin(e); break; }
         for (int t = 0; t < nn; ++t) {
             memcpy(L.act_map + (size_t) t * (size_t) n_in, X + (size_t) t * (size_t) n_in,
                    (size_t) n_in * sizeof(float));
@@ -2432,13 +2433,14 @@ int wubu_vk_matvec_tiled(int64_t tensor_id, const void *rows, int ty, int n_rows
         VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
         si.commandBufferCount = 1; si.pCommandBuffers = &L.cb;
         ++g_vk_subs;
-        if (vk_submit_locked(&si, L.fence) != VK_SUCCESS) break;
-        if (vk_counted_wait(L.dev, 1, &L.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) break;
+        if (vk_submit_locked(&si, L.fence) != VK_SUCCESS) { entry_unpin(e); break; }
+        if (vk_counted_wait(L.dev, 1, &L.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) { entry_unpin(e); break; }
         vkResetFences(L.dev, 1, &L.fence);
         VkMappedMemoryRange mr = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
         mr.memory = L.outm; mr.offset = 0; mr.size = VK_WHOLE_SIZE;
         vkInvalidateMappedMemoryRanges(L.dev, 1, &mr);
         memcpy(Y, L.out_map, (size_t) nn * (size_t) n_rows * sizeof(float));
+        entry_unpin(e);
         rc = 1;
     } while (0);
     pthread_mutex_unlock(&g_vk_lane_mtx);

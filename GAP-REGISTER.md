@@ -260,7 +260,11 @@ UPDATE 2026-12-07 (8b): validation+churn segfault CLOSED -- both
 crashes were on pre-global-gen binaries (same destroyed-buffer
 class); current binary: 4500MB+validation completes clean (08114=0,
 gdb + bare). np/ns sync paths pinned identically (c0fd295d).
-Remaining pinning: q20_group_inner + matvec_locked resolves.
+UPDATE 2026-12-07 (8c): pinning COMPLETE -- q20, group_m,
+matvec_locked, matvec_bt, matvec_mt all resolve->collect pinned;
+zero unpinned cache_get resolves remain on live paths (chain's
+dead-code ed pins right after resolve). Eviction can no longer
+destroy buffers under any in-flight submission.
 UPDATE 2026-12-07 (9): chain revival measured and RE-DECLINED.
 With churn hardening the wedge class is gone: chain engaged
 (321 visits @32 tok) but 0.40 tok/s + wrong tokens -- it holds
