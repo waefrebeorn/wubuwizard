@@ -334,6 +334,16 @@ accounting vs measured bandwidth (our decode ~1 tok/s class vs
 ceiling math for IQ2_XXS active bytes); (c) CPU attention at
 long ctx reads KV at low effective bandwidth (their kernel
 target; ours is wubu_gqa_forward + GPU chunked paths).
-Status: OPEN. First action: OMP thread sweep on gen_text decode
-(4/6/8/12/16/24) + STREAM bandwidth on this box; then pin the
-winner as default in gen tools.
+Status: OPEN. MEASURED 2026-12-07: thread sweep (gen_text CPU,
+16 decode tok, affinity 0..t-1): 4t=0.69, 6t=0.70, 8t=0.99,
+12t=0.99, 16t=0.98, 24t=0.95 tok/s — plateau 8-16 threads on THIS
+box (16 phys: 8P+HT+8E), unlike Isaiah's 4-6 optimum. STREAM
+triad here: 71.0 GB/s @8t, 65.6 @12t. Bytes/token (tensor-size
+estimate): SSM projections ~28MB/layer x30 (Q4_K qkv/gate/out
+[2048x8192]) + MoE ~0.84MB/expert x8 x40 ≈ 1.1 GB/token streamed
+=> ceiling ~60 tok/s at 71 GB/s; achieved 0.99 tok/s ≈ 1.6% of
+ceiling. CONCLUSION: our CPU decode is COMPUTE-bound in the
+quantized dequant-dots (gguf_reader/quantized_dot_generic), not
+bandwidth-bound like llama.cpp. Next: profile IQ2_XXS/IQ2_XS dot
+kernels (dequant-to-temp vs fused dot, AVX2/512 coverage,
+per-token OpenMP fork/join overhead over 40 layers).
