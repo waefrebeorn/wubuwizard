@@ -654,6 +654,15 @@ Slermable pieces, in dependency order:
      deterministic but drifts from CPU experts at token 13 (act-path
      numerics deadband, same class as update (10); default path
      stays token-identical to CPU).
+     PACK RESTRUCTURE 2026-12-07: iq pack moved outside g_cache_mtx
+     (hit-check/evict + finish locked; race losers discard staging),
+     g_up_mtx serializes up_cb record vs get-path flush/drain, and
+     prefetch packs on a detached worker thread. Result: default
+     5.40 tok/s (was 5.26), split identical; prefetch+worker 8.2s
+     vs split-only 6.7s -- still net-negative at decode (worker pack
+     contends with OMP experts; steady-state is resident-hit bound).
+     Prefetch machinery complete and safe; value case narrowed to
+     cold-start/thrash regimes. Hook stays env-gated off.
      LINK RECON 2026-12-07: kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver
      @8fa8263 (post 2129828658454085659, Linux CUDA alpha 1.1.1):
      TRAINED hierarchy (sidecar weights, encoder+decoder share base

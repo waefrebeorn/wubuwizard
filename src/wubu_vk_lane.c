@@ -915,15 +915,16 @@ static entry *cache_get_inner(int64_t id) {
  * cache_get_pinned that finds an uploading entry drains the batch. Same-queue submission ordering
  * plus pin-held-to-collect makes this safe; staging buffers of async entries live until drain. */
 static int g_up_recording, g_up_pending;
+static pthread_mutex_t g_up_mtx = PTHREAD_MUTEX_INITIALIZER;   /* serializes up_cb recording vs get-path flush/drain */
 static struct { VkBuffer sw, sws; VkDeviceMemory swm, wsm; } g_up_stage[512];
 static int g_up_stage_n;
-static void up_drain(void);
-static void up_flush(void)
+static void up_drain_locked(void);
+static void up_flush_locked(void)
 {
     if (!g_up_recording) return;
     vkEndCommandBuffer(L.up_cb);
     g_up_recording = 0;
-    if (g_up_pending) up_drain();   /* previous batch must finish before the fence is reused */
+    if (g_up_pending) up_drain_locked();   /* previous batch must finish before the fence is reused */
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &L.up_cb;
     ++g_vk_subs;
@@ -933,7 +934,8 @@ static void up_flush(void)
     }
     g_up_pending = 1;
 }
-static void up_drain(void)
+static void up_flush(void) { pthread_mutex_lock(&g_up_mtx); up_flush_locked(); pthread_mutex_unlock(&g_up_mtx); }
+static void up_drain_locked(void)
 {
     if (!g_up_pending) return;
     vk_counted_wait(L.dev, 1, &L.up_fence, VK_TRUE, UINT64_MAX);
@@ -946,6 +948,7 @@ static void up_drain(void)
     }
     g_up_stage_n = 0;
 }
+static void up_drain(void) { pthread_mutex_lock(&g_up_mtx); up_drain_locked(); pthread_mutex_unlock(&g_up_mtx); }
 static entry *cache_get_pinned(int64_t id) {
     pthread_mutex_lock(&g_cache_mtx);
     entry *e = cache_get_inner(id);
@@ -1031,6 +1034,7 @@ static entry *stage_finish(int64_t id, int ty, int n_rows, int n_in, int nblk,
         e = NULL; goto done; }
     write_set(e->ds, e->w, e->ws);
 
+    pthread_mutex_lock(&g_up_mtx);
     if (!g_up_recording) {
         VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
         vkResetCommandBuffer(L.up_cb, 0);
@@ -1052,9 +1056,11 @@ static entry *stage_finish(int64_t id, int ty, int n_rows, int n_in, int nblk,
         sw = sws = VK_NULL_HANDLE; swm = swsm = NULL;   /* ownership moved to the pending list */
         L.uploads++;
         if (!scratch) L.cache_n++;
+        pthread_mutex_unlock(&g_up_mtx);
         goto done;
     }
-    up_flush(); up_drain();
+    up_flush_locked(); up_drain_locked();
+    pthread_mutex_unlock(&g_up_mtx);
     L.upload_s += vk_now() - t0;
     if (getenv("IN2_VK_STATS"))
         fprintf(stderr, "VKUPLOAD ty=%d %.1f MB in %.0f ms (%.2f GB/s)\n", ty, (double) (wbytes + sbytes) / 1e6,
@@ -1286,13 +1292,51 @@ static VkPipeline pipe_tiled(void) {
  * dequantised and nothing is re-quantised, so the card reads 3 % more bytes than the file and not 4x. */
 static entry *cache_upload_iq_inner(int64_t id, const void *rows, int ty, int n_rows, int n_in, int async);
 static entry *cache_upload_iq_async(int64_t id, const void *rows, int ty, int n_rows, int n_in, int async) {
-    pthread_mutex_lock(&g_cache_mtx);
-    entry *e = cache_upload_iq_inner(id, rows, ty, n_rows, n_in, async);
-    pthread_mutex_unlock(&g_cache_mtx);
-    return e;
+    /* No lock here: the pack (the expensive part) runs unlocked inside the inner;
+     * only evict-check and stage_finish take g_cache_mtx (see cache_upload_iq_inner). */
+    return cache_upload_iq_inner(id, rows, ty, n_rows, n_in, async);
 }
 static entry *cache_upload_iq(int64_t id, const void *rows, int ty, int n_rows, int n_in) {
     return cache_upload_iq_async(id, rows, ty, n_rows, n_in, 0);
+}
+/* Prefetch worker: pack+record off the calling thread (the pack is ~75ms/tensor of CPU work --
+ * measured 2026-12-07: on-thread prefetch lost 43s vs 6.5s split-only). One process-lifetime
+ * detached thread drains a 64-deep ring; rows pointers are mmap-stable. Drops when full. */
+typedef struct { int64_t id; const void *rows; int ty, n_rows, n_in; } pf_job_t;
+static pf_job_t g_pfq[64];
+static int g_pf_head, g_pf_tail, g_pf_count, g_pf_started;
+static pthread_mutex_t g_pf_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t g_pf_cv = PTHREAD_COND_INITIALIZER;
+static void *pf_worker(void *arg)
+{
+    (void) arg;
+    for (;;) {
+        pthread_mutex_lock(&g_pf_mtx);
+        while (!g_pf_count) pthread_cond_wait(&g_pf_cv, &g_pf_mtx);
+        pf_job_t job = g_pfq[g_pf_head];
+        g_pf_head = (g_pf_head + 1) & 63; --g_pf_count;
+        pthread_mutex_unlock(&g_pf_mtx);
+        cache_upload_iq_async(job.id, job.rows, job.ty, job.n_rows, job.n_in, 1);
+    }
+    return NULL;
+}
+static int prefetch_enqueue(int64_t id, const void *rows, int ty, int n_rows, int n_in)
+{
+    pthread_mutex_lock(&g_pf_mtx);
+    if (!g_pf_started) {
+        pthread_t th; pthread_attr_t at;
+        pthread_attr_init(&at); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
+        if (pthread_create(&th, &at, pf_worker, NULL) != 0) { pthread_mutex_unlock(&g_pf_mtx); return 0; }
+        pthread_attr_destroy(&at);
+        g_pf_started = 1;
+    }
+    if (g_pf_count >= 64) { pthread_mutex_unlock(&g_pf_mtx); return 0; }
+    g_pfq[g_pf_tail].id = id; g_pfq[g_pf_tail].rows = rows; g_pfq[g_pf_tail].ty = ty;
+    g_pfq[g_pf_tail].n_rows = n_rows; g_pfq[g_pf_tail].n_in = n_in;
+    g_pf_tail = (g_pf_tail + 1) & 63; ++g_pf_count;
+    pthread_cond_signal(&g_pf_cv);
+    pthread_mutex_unlock(&g_pf_mtx);
+    return 1;
 }
 /* Prefetch (MFlashKV pattern): record the DMA now, drain at first use. 1 = resident-or-recording. */
 int wubu_vk_iq_prefetch(int64_t id, const void *rows, int ty, int n_rows, int n_in)
@@ -1312,7 +1356,7 @@ int wubu_vk_iq_prefetch(int64_t id, const void *rows, int ty, int n_rows, int n_
     }
     pthread_mutex_unlock(&g_cache_mtx);
     if (hit) return 1;
-    return cache_upload_iq_async(id, rows, ty, n_rows, n_in, 1) != NULL;
+    return prefetch_enqueue(id, rows, ty, n_rows, n_in);
 }
 static entry *cache_upload_iq_inner(int64_t id, const void *rows, int ty, int n_rows, int n_in, int async) {
     const int slot = iq_slot(ty);
@@ -1326,7 +1370,13 @@ static entry *cache_upload_iq_inner(int64_t id, const void *rows, int ty, int n_
     const int dstride = (ty == 17) ? 3 : (ty == 40 ? 4 : (ty == 23 ? 8 : 1));   /* ty23: dl per 32-group, precomputed host-side */
     const size_t wbytes = (size_t) n_rows * (size_t) nb256 * (size_t) W * 4;
     const size_t sbytes = (size_t) n_rows * (size_t) nb256 * (size_t) dstride * 4;
-    if (!evict_make_room(wbytes + sbytes, 0)) return NULL;   /* iq uploads: pool 0 */
+    /* Lock segment 1: hit-check + room. The pack below runs UNLOCKED (71ms-class CPU work must not
+     * stall every other thread's cache_get_pinned); race losers discard their staging at segment 2. */
+    pthread_mutex_lock(&g_cache_mtx);
+    {   entry *hit = cache_get_inner(id);
+        if (hit) { hit->lru_tick = ++g_lru_tick; pthread_mutex_unlock(&g_cache_mtx); return hit; } }
+    if (!evict_make_room(wbytes + sbytes, 0)) { pthread_mutex_unlock(&g_cache_mtx); return NULL; }
+    pthread_mutex_unlock(&g_cache_mtx);
     VkBuffer sw = VK_NULL_HANDLE, sws = VK_NULL_HANDLE;
     VkDeviceMemory swm = VK_NULL_HANDLE, swsm = VK_NULL_HANDLE;
     void *swmap = NULL, *swsmap = NULL;
@@ -1377,16 +1427,27 @@ static entry *cache_upload_iq_inner(int64_t id, const void *rows, int ty, int n_
         fprintf(stderr, "UP40 slot=%d W=%d BB=%d nbblk=%d dstride=%d pw0=%08x pw1=%08x ps0=%g ps1=%g ps2=%g ps3=%g\n",
                 slot, W, BB, nb256, dstride, (unsigned) pw[0], (unsigned) pw[1],
                 (double) ps[0], (double) ps[1], (double) ps[2], (double) ps[3]); } }
+    /* Lock segment 2: re-check (a racing thread may have uploaded this id while we packed),
+     * then finish under the lock exactly as before. */
+    pthread_mutex_lock(&g_cache_mtx);
+    {   entry *hit = cache_get_inner(id);
+        if (hit) {
+            hit->lru_tick = ++g_lru_tick;
+            pthread_mutex_unlock(&g_cache_mtx);
+            stage_abort(sw, swm, sws, swsm);
+            return hit;
+        } }
     const double up0 = vk_now();
     entry *e = stage_finish(id, ty, n_rows, n_in, nb256, sw, swm, sws, swsm, wbytes, sbytes, NULL, 0, async);   /* iq uploads: pool 0 */
     L.iq_upload_s += vk_now() - up0;
-    if (!e) return NULL;
+    if (!e) { pthread_mutex_unlock(&g_cache_mtx); return NULL; }
     e->nb256 = nb256;
     VkDescriptorSetAllocateInfo dsa = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
     dsa.descriptorPool = L.dpg; dsa.descriptorSetCount = 1; dsa.pSetLayouts = &L.dslg;
-    if (vkAllocateDescriptorSets(L.dev, &dsa, &e->dsg) != VK_SUCCESS) return NULL;
+    if (vkAllocateDescriptorSets(L.dev, &dsa, &e->dsg) != VK_SUCCESS) { pthread_mutex_unlock(&g_cache_mtx); return NULL; }
     if (slot == 4) write_set_q(e->dsg, e->w, e->ws); else write_set_g(e->dsg, e->w, e->ws);
     L.iq_uploads++;
+    pthread_mutex_unlock(&g_cache_mtx);
     return e;
 }
 
