@@ -166,6 +166,22 @@ consistent with repack scale rounding vs exact dequant, NOT
 quantizer mismatch (test now stages activations with the lane's
 own in2_q8_0_quantise). Generic runner does not use iq_group
 yet; integration waits on repack-parity work in the lane.
+UPDATE 2026-12-07: G7 CLOSED for generation parity. The iq_group
+lane defaults to F32 activation (iq_a32_ty slot>=0 types) and is
+token-identical to the CPU engine: GRPPARITY rel ~1e-7 in-engine;
+vk_group_lane_test PASS all types (16/17/22/19 relRMS ~8e-8) once
+its oracle was corrected to the same-input F32 reference (the old
+Q8_0 reference measured quantiser distance, hence the "~4e-3
+disagrees" above); inkling_gen IDS byte-identical CPU-vs-Vulkan
+at 32, 96 (code prompt) and 128 tokens. Also fixed en route:
+(1) thread race -- concurrent iq_begin/collect on the shared
+command buffer segfaulted in the NVIDIA driver at 128 tokens;
+lane entries now serialize on g_vk_lane_mtx (3/3 clean after).
+(2) native IQ4_XS LM-head lane (slot 9, iq4xs_group_f32.comp):
+token-identical, env-gated (short runs lose ~1 s first-touch).
+Remaining (speed, not correctness): ~160 submissions/token at
+~165 us fence round-trip; CPU-engine remainder (SSM scan etc.)
+is the larger share and is oracle-side work by the stinky rules.
 
 ### G8 — PLE n-gram injection unimplemented; KV codecs fp16-only
 Evidence: Qwen4 file carries ple_key/ple_value/ple_conv1d roles
