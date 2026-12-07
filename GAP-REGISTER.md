@@ -431,3 +431,25 @@ oracle-side (prefill 2.6 -> 6.0 tok/s, token-exact) -- framed
 as parity-gate speedup per the CPU-stinky rule (CPU = oracle,
 not product direction). Brain tree otherwise clean 2026-12-07;
 gitignore now covers lane test binaries.
+
+### G16 — Hierarchical KV compression (Lux/PHOTON slerm, long-context)
+Source: @4ltena post 2129838178899206555 (2026-12-07) -> Altena-Works/Lux
+v0.4.0 (PHOTON-R), itself built on Ichikawa et al. arXiv:2512.20687
+(PHOTON hierarchical autoregressive modeling). Lux is NONCOMMERCIAL
+licensed: equations/math reimplemented ground-up in C11 (slerm), no
+code copied. Claimed (their RTX 5070 Ti numbers, unverified here):
+283x KV compression @512K, 313x @1M, ~97% of full-KV LongBench.
+Slermable pieces, in dependency order:
+  1. Dual-slot mass-preserving split (DONE 2026-12-07):
+     src/wubu_kv_dualslot.c -- m2 = clip(1/max(pi),1,Cb-1),
+     alpha = clip(m2*pi,0,1), exact post-clip masses m1+m2 == Cb,
+     test_kv_dualslot 633/633 (uniform/peak/random invariants, apply).
+  2. Semigroup parent compaction: merge G=16..32 cold leaf blocks into
+     2 parent slots (256x), exact mass + convex-hull transitivity +
+     separated RoPE DC; O(1) parent mask on leaf promotion. Needs the
+     in2 engine KV block table (page_table analog) -- engine work.
+  3. Water-filling VRAM tier allocator (KKT): extend wubu_vram_plan
+     with per-(layer,block) tier assignment {Raw,1/4,1/16,1/64} under
+     budget (Sched A: depth 0.55-0.90 -> G=16 else G=32).
+  4. Post-sink DeltaNet restore + RoPE co-refresh (SSM layers).
+Status: OPEN. Piece 1 landed; engine integration waits on (2)+(3).
