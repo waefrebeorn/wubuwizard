@@ -111,8 +111,10 @@ WUBU_GPU_SSM). (4) GPU SSM hybrid recurrence likewise gated
 opt-in (faults + diverges; needs compute-sanitizer, absent in
 this compiler-only CUDA 13.5 toolkit).
 Remainders: GPU SSM recurrence fault hunt; decode speed (~1
-tok/s — serialized MoE + CPU SSM; per-thread scratch is the
-parallelization path); Q8-activation kernel numerics (expert
+tok/s: MoE wrapper profiled — kern segment 1.8ms/call is
+kernel-bound (grid-table gathers), upload staging via pinned
+bounce buffers measured neutral; CPU SSM ~66ms/token is the
+other half); Q8-activation kernel numerics (expert
 cos 0.9974 vs CPU — argmax flips possible on close logits).
 
 ### G7 — Vulkan generation lane unproven

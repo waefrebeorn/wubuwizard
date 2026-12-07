@@ -153,6 +153,8 @@ typedef struct {
     uint8_t **resid_gate;   // [slots] one expert's weights each
     uint8_t **resid_up;
     uint8_t **resid_down;
+    uint8_t *pin_gate[8], *pin_up[8], *pin_down[8];           // pinned bounce, main-stream uploads
+    uint8_t *pin_gate_pf[8], *pin_up_pf[8], *pin_down_pf[8];  // pinned bounce, prefetch uploads
     int resid_slots;
     int64_t resid_gate_bytes, resid_up_bytes, resid_down_bytes; // uniform sizes, 0 = unset
     cudaStream_t prefetch_stream;
@@ -1102,6 +1104,17 @@ static int gpu_residency_ensure_slots(gpu_ctx_t *gpu, const int *slots, int n) {
     return 0;
 }
 
+/* Upload one expert tensor: via pinned bounce when available (host
+ * memcpy is fast, pinned H2D runs at PCIe rate), else direct pageable. */
+static inline cudaError_t resid_upload(uint8_t *dst, uint8_t *pin, const uint8_t *src,
+                                       size_t n, cudaStream_t st) {
+    if (pin) {
+        memcpy(pin, src, n);
+        return cudaMemcpyAsync(dst, pin, n, cudaMemcpyHostToDevice, st);
+    }
+    return cudaMemcpyAsync(dst, src, n, cudaMemcpyHostToDevice, st);
+}
+
 static int wubu_model_gpu_moe_experts_locked(
     const moe_weights_t *w,
     const float *x_s,
@@ -1141,6 +1154,9 @@ static int wubu_model_gpu_moe_experts_locked(
     void *model_ptr)             // wubu_model_t* for CUDA stream access
 {
     if (!w->ffn_gate_exps_q) return 0;
+    struct timespec _ts0, _ts1;
+    const int _prof = getenv("WUBU_MOE_PROFILE") != NULL;
+    if (_prof) clock_gettime(CLOCK_MONOTONIC, &_ts0);
     // Get CUDA stream from model's GPU context
     wubu_model_t *model = (wubu_model_t *)model_ptr;
     gpu_ctx_t *gpu = (gpu_ctx_t *)model->gpu_ctx;
@@ -1220,6 +1236,17 @@ static int wubu_model_gpu_moe_experts_locked(
             gpu->resid_gate_bytes = gate_bytes;
             gpu->resid_up_bytes = up_bytes;
             gpu->resid_down_bytes = down_bytes;
+            /* Pinned bounce buffers: pageable async H2D from the mmap'd
+             * blob stages through the driver at ~6 GB/s and dominated
+             * every miss; pinned staging runs at host-memcpy + PCIe. */
+            for (int i = 0; i < 8; i++) {
+                cudaHostAlloc(&gpu->pin_gate[i], (size_t)gate_bytes, cudaHostAllocDefault);
+                cudaHostAlloc(&gpu->pin_up[i], (size_t)up_bytes, cudaHostAllocDefault);
+                cudaHostAlloc(&gpu->pin_down[i], (size_t)down_bytes, cudaHostAllocDefault);
+                cudaHostAlloc(&gpu->pin_gate_pf[i], (size_t)gate_bytes, cudaHostAllocDefault);
+                cudaHostAlloc(&gpu->pin_up_pf[i], (size_t)up_bytes, cudaHostAllocDefault);
+                cudaHostAlloc(&gpu->pin_down_pf[i], (size_t)down_bytes, cudaHostAllocDefault);
+            }
         }
         if (gate_bytes == gpu->resid_gate_bytes &&
             up_bytes == gpu->resid_up_bytes &&
@@ -1241,10 +1268,9 @@ static int wubu_model_gpu_moe_experts_locked(
                         waited = true;
                     }
                     if (rmiss[i] == 1 || rmiss[i] == 3) {
-                        cudaError_t uperr = cudaMemcpyAsync(gpu->resid_gate[slot],
+                        cudaError_t uperr = resid_upload(gpu->resid_gate[slot], gpu->pin_gate[i],
                                         w->ffn_gate_exps_q + (int64_t)e * gate_bytes,
-                                        (size_t)gate_bytes,
-                                        cudaMemcpyHostToDevice, stream);
+                                        (size_t)gate_bytes, stream);
                         if (getenv("WUBU_RESIDENCY_TRACE") && uperr != cudaSuccess)
                             fprintf(stderr, "RESID UPLOAD-FAIL L%d e=%d slot=%d dst=%p err=%s\n",
                                     layer_idx, e, slot, (void*)gpu->resid_gate[slot], cudaGetErrorString(uperr));
@@ -1290,14 +1316,12 @@ static int wubu_model_gpu_moe_experts_locked(
                                 }
                             }
                         }
-                        cudaMemcpyAsync(gpu->resid_up[slot],
+                        resid_upload(gpu->resid_up[slot], gpu->pin_up[i],
                                         w->ffn_up_exps_q + (int64_t)e * up_bytes,
-                                        (size_t)up_bytes,
-                                        cudaMemcpyHostToDevice, stream);
-                        cudaMemcpyAsync(gpu->resid_down[slot],
+                                        (size_t)up_bytes, stream);
+                        resid_upload(gpu->resid_down[slot], gpu->pin_down[i],
                                         w->ffn_down_exps_q + (int64_t)e * down_bytes,
-                                        (size_t)down_bytes,
-                                        cudaMemcpyHostToDevice, stream);
+                                        (size_t)down_bytes, stream);
                     }
                     if (rmiss[i] == 0 && getenv("WUBU_RESIDENCY_TRACE")) {
                         static int hit_count = 0;
@@ -1343,21 +1367,15 @@ static int wubu_model_gpu_moe_experts_locked(
                                     gpu->moe_residency, slot) != WUBU_RESIDENCY_PENDING)
                                 continue;
                             if (gpu_residency_ensure_slot(gpu, slot) == 0) {
-                                cudaMemcpyAsync(gpu->resid_gate[slot],
+                                resid_upload(gpu->resid_gate[slot], gpu->pin_gate_pf[p & 7],
                                                 nw->ffn_gate_exps_q + (int64_t)pe * gate_bytes,
-                                                (size_t)gate_bytes,
-                                                cudaMemcpyHostToDevice,
-                                                gpu->prefetch_stream);
-                                cudaMemcpyAsync(gpu->resid_up[slot],
+                                                (size_t)gate_bytes, gpu->prefetch_stream);
+                                resid_upload(gpu->resid_up[slot], gpu->pin_up_pf[p & 7],
                                                 nw->ffn_up_exps_q + (int64_t)pe * up_bytes,
-                                                (size_t)up_bytes,
-                                                cudaMemcpyHostToDevice,
-                                                gpu->prefetch_stream);
-                                cudaMemcpyAsync(gpu->resid_down[slot],
+                                                (size_t)up_bytes, gpu->prefetch_stream);
+                                resid_upload(gpu->resid_down[slot], gpu->pin_down_pf[p & 7],
                                                 nw->ffn_down_exps_q + (int64_t)pe * down_bytes,
-                                                (size_t)down_bytes,
-                                                cudaMemcpyHostToDevice,
-                                                gpu->prefetch_stream);
+                                                (size_t)down_bytes, gpu->prefetch_stream);
                             } else {
                                 wubu_expert_residency_abandon(gpu->moe_residency, slot);
                             }
@@ -1387,6 +1405,7 @@ static int wubu_model_gpu_moe_experts_locked(
     float *gpu_out = (float*)calloc(8 * D_MODEL, sizeof(float));
     if (!gpu_out) return 0;
 
+    if (_prof) clock_gettime(CLOCK_MONOTONIC, &_ts1);
     // Run GPU MoE — either with cached GPU pointers or uploaded host pointers
     wubu_gpu_moe_forward_experts(
         x_s,
@@ -1399,6 +1418,15 @@ static int wubu_model_gpu_moe_experts_locked(
         gpu->d_moe_x, gpu->d_moe_out, gpu->d_moe_weights,
         use_gpu_ptrs);  // TRUE = pointers are GPU, skip H2D
     if (gpu->moe_kernel_event) cudaEventRecord(gpu->moe_kernel_event, stream);
+    if (_prof) {
+        struct timespec _ts2; clock_gettime(CLOCK_MONOTONIC, &_ts2);
+        static double acc_pre = 0, acc_kern = 0; static long ncall = 0;
+        acc_pre += (_ts1.tv_sec - _ts0.tv_sec) + 1e-9 * (_ts1.tv_nsec - _ts0.tv_nsec);
+        acc_kern += (_ts2.tv_sec - _ts1.tv_sec) + 1e-9 * (_ts2.tv_nsec - _ts1.tv_nsec);
+        if (++ncall % 200 == 0)
+            fprintf(stderr, "MOEPROF calls=%ld pre=%.1fus/call kern=%.1fus/call\n",
+                    ncall, acc_pre / ncall * 1e6, acc_kern / ncall * 1e6);
+    }
 
     // Distribute output across per-expert contribution buffers
     int active_idx = 0;
