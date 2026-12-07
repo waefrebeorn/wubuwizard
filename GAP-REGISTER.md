@@ -561,8 +561,12 @@ Slermable pieces, in dependency order:
      full-layer recompute path, not just g_kv reads. QCMP probe
      (IN2_KV_HIER_QCMP, per-visit query snapshots, written-visit gated,
      ring-window reads) is in place but cannot measure until that
-     wiring exists. Shadow tier histogram includes zero-row full
-     visits -- read with that caveat.
+     wiring exists. Shadow solve now skips zero-energy visits
+     (skipv=24 of 72 at 1201 tok -- the never-written full/loop
+     visits); entries=1536 written-only. Full-layer history path
+     (in2_layer_full attends a single current k + sink per its
+     snippet; history source unresolved) is not a contained store --
+     do not wire blind.
      ENCODING FINDING 2026-12-07: this model's GQA layers use a learned
      RELATIVE BIAS table (in2_sliding rel_bias/rel_clip + sink), not
      RoPE -- stored keys carry no rotation. So the DC layer does not

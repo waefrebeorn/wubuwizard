@@ -53,20 +53,33 @@ void in2_kv_hier_shadow(void)
     enum { CB = 32 };
     wubu_kv_table_t t;
     if (wubu_kv_table_init(&t, CB) != 0) { fprintf(stderr, "KVHIER shadow: table init failed\n"); return; }
+    int skipped_visits = 0;
     for (int v = 0; v < kv->n_visit; ++v) {
         const int rows_cap = kv->cap ? kv->cap[v] : kv->n_pos_cap;
         const int filled = kv->n_stored < rows_cap ? kv->n_stored : rows_cap;
-        for (int b0 = 0; b0 < filled; b0 += CB) {
+        /* two-pass: never-written visits (full layers bypass g_kv) read as zero rows;
+         * entering them pollutes the tier histogram -- skip zero-energy visits entirely */
+        double be[512];
+        const int nb = filled / CB + 1;
+        if (nb > 512) continue;
+        double venergy = 0.0;
+        for (int b0 = 0, bi = 0; b0 < filled; b0 += CB, ++bi) {
             const int bn = filled - b0 < CB ? filled - b0 : CB;
             double e = 0.0;
             for (int p = b0; p < b0 + bn; ++p) {
                 const float *row = in2_kv_k(kv, v, p);
                 if (!row) continue;
-                double s = 0.0;
-                for (int d = 0; d < kv->dim; ++d) s += (double) row[d] * row[d];
-                e += s;
+                double s2 = 0.0;
+                for (int d = 0; d < kv->dim; ++d) s2 += (double) row[d] * row[d];
+                e += s2;
             }
-            const int idx = wubu_kv_table_add(&t, v, b0 / CB, bn ? e / bn : 0.0);
+            be[bi] = bn ? e / bn : 0.0;
+            venergy += e;
+        }
+        if (venergy <= 0.0) { ++skipped_visits; continue; }
+        for (int b0 = 0, bi = 0; b0 < filled; b0 += CB, ++bi) {
+            const int bn = filled - b0 < CB ? filled - b0 : CB;
+            const int idx = wubu_kv_table_add(&t, v, b0 / CB, be[bi]);
             if (idx >= 0) t.e[idx].filled = bn;
         }
     }
@@ -89,8 +102,8 @@ void in2_kv_hier_shadow(void)
                 if (t.e[i].layer == v && t.e[i].tier >= 2) ++cold;
             parents += cold / wubu_kv_sched_a_group(v, kv->n_visit);
         }
-        fprintf(stderr, "KVHIER shadow: entries=%d budget=%.1f tiers raw=%d q=%d s16=%d s64=%d parents~%d pos0=%d n_stored=%d\n",
-                t.n, budget, hist[0], hist[1], hist[2], hist[3], parents, pos0, kv->n_stored);
+        fprintf(stderr, "KVHIER shadow: entries=%d budget=%.1f tiers raw=%d q=%d s16=%d s64=%d parents~%d pos0=%d n_stored=%d skipv=%d\n",
+                t.n, budget, hist[0], hist[1], hist[2], hist[3], parents, pos0, kv->n_stored, skipped_visits);
         /* IN2_KV_HIER_COMPOSE: actually compose Sched-A parents from live f32 rows
          * (mass/convex core; DC layer stays unit-tested -- engine keys here are
          * post-conv rows whose RoPE stage is the attention read path's concern). */
