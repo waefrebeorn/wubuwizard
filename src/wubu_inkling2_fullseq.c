@@ -365,9 +365,15 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
              * (several sequences in one cache) pos0 + n_tok under-allocates and the very first attention loop
              * writes past the end (ASan: heap-buffer-overflow at fullseq.c:374, 24-byte region from :339). */
             const size_t npos = (size_t) _maxp + 1u;
-            float *logit_t = (float *) malloc(sizeof(float) * npos);
-            float *alpha_t = (float *) malloc(sizeof(float) * npos);
-            int *jpos_t = (int *) malloc(sizeof(int) * npos);   /* logit index -> absolute position (V reads must use it) */
+            float *logit_t = (float *) malloc(sizeof(float) * (npos + 64));
+            float *alpha_t = (float *) malloc(sizeof(float) * (npos + 64));
+            int *jpos_t = (int *) malloc(sizeof(int) * (npos + 64));   /* logit index -> absolute position (V reads must use it); <0: parent slot */
+            extern int in2_kv_hier_parents(int, const float **, const float **, const float **, int *, const unsigned char **, int *, int);
+            /* G16 wired read (IN2_KV_HIER_WIRE): parent slots for this visit, if built */
+            const float *hpK = NULL, *hpV = NULL, *hpCtr = NULL; const unsigned char *hpCold = NULL;
+            int hpN = 0, hpCap = 0;
+            const int hp_on = getenv("IN2_KV_HIER_WIRE") && kv &&
+                in2_kv_hier_parents(vvis, &hpK, &hpV, &hpCtr, &hpN, &hpCold, &hpCap, kdim);
             if (rs_t && bias_t && logit_t && alpha_t && jpos_t) {
             #pragma omp for schedule(dynamic)
             for (int t = 0; t < n_tok; ++t) {
@@ -400,6 +406,7 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
                     const int jstart = (g_kv_window > 0 && gp + 1 > g_kv_window) ? gp + 1 - g_kv_window : 0;
                     const int jlo = jstart > in2_stream_base() ? jstart : in2_stream_base();
                     for (int j = jlo; j <= gp; ++j) {      /* causal, global positions */
+                        if (hp_on && j < hpCap && hpCold[j]) continue;   /* cold token: its parent slot covers it (below) */
                         const int dist = gp - j;
                         const float *kbp;
                         if (kv) { kbp = in2_kv_k_head(kv, vvis, j, kvh * HD, HD); if (!kbp) continue; }
@@ -411,6 +418,19 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
                         jpos_t[n_key] = j;
                         ++n_key;
                     }
+                    if (hp_on) {   /* parent slots: logit at center-distance bias, V from slot rows */
+                        for (int s2 = 0; s2 < hpN; ++s2) {
+                            const float *kbp = hpK + (size_t) s2 * kdim + kvh * HD;
+                            double acc = 0.0;
+                            for (int e = 0; e < HD; ++e) acc += (double)q[(size_t)t * qdim + hh * HD + e] * (double)kbp[e];
+                            int dist = gp - (int) (hpCtr[s2] + 0.5f);
+                            if (dist < 0) dist = 0;
+                            logit_t[n_key] = (float)acc * (1.0f / sqrtf((float)HD))
+                                         + (dist < EXT ? bias_t[hh * EXT + dist] : 0.0f);
+                            jpos_t[n_key] = -1 - s2;
+                            ++n_key;
+                        }
+                    }
                     /* sink-aware softmax: the weights sum to less than 1 by the sink's share */
                     float mx = sink[(size_t)t * NH + hh];
                     for (int i = 0; i < n_key; ++i) if (logit_t[i] > mx) mx = logit_t[i];
@@ -421,7 +441,8 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
                     float *o = attn_out + (size_t)t * qdim + hh * HD;
                     for (int j = 0; j < n_key; ++j) {
                         const float *vbp;
-                        if (kv) { vbp = in2_kv_v_head(kv, vvis, jpos_t[j], kvh * HD, HD); if (!vbp) continue; }
+                        if (jpos_t[j] < 0) vbp = hpV + (size_t) (-1 - jpos_t[j]) * kdim + kvh * HD;
+                        else if (kv) { vbp = in2_kv_v_head(kv, vvis, jpos_t[j], kvh * HD, HD); if (!vbp) continue; }
                         else    { vbp = v + (size_t)(j - kv_pos0) * kdim + kvh * HD; }
                         for (int e = 0; e < HD; ++e) o[e] += alpha_t[j] * vbp[e];
                     }

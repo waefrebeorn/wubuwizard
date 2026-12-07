@@ -627,6 +627,17 @@ Slermable pieces, in dependency order:
      2080 cold tokens into 4-8 slots with 8-29% heads promoted.
      A production policy promotes per-head below threshold and
      keeps parents only where cos holds -- visit-depth-dependent.
+     WIRED READ 2026-12-07 (IN2_KV_HIER_WIRE=1): fullseq attention
+     skips cold positions, appends parent slots (center bias);
+     token-identical through 8 generated @2586tok/8192win, +2% time
+     (compose overhead; prefill unaffected -- store builds at
+     forward ends). MFlashKV RECON (post 2130057112781025505,
+     MiniMax-AI/MFlashKV MIT): accelerator-issued NVMe 4KiB block
+     reads + MSA2 two-layer-ahead block prediction/prefetch,
+     99.3% all-HBM throughput claimed, +39% gen throughput in M4
+     replay. Transferable pattern for us: predict-ahead prefetch
+     (residency uploads 2 layers out -- the chain serialization
+     fix) and SSD as the cold KV tier (wubu_kv_ssd already gated).
      LINK RECON 2026-12-07: kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver
      @8fa8263 (post 2129828658454085659, Linux CUDA alpha 1.1.1):
      TRAINED hierarchy (sidecar weights, encoder+decoder share base

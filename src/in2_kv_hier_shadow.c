@@ -70,6 +70,18 @@ static void hier_par_clear_all(void)
     }
 }
 
+/* Wired-read accessor: 1 if parent slots exist for this visit (built by the last compose). */
+int in2_kv_hier_parents(int visit, const float **K, const float **V, const float **ctr,
+                        int *nslots, const unsigned char **cold, int *cap_pos, int dim)
+{
+    if (visit < 0 || visit >= WUBU_QSNAP_MAXVISIT) return 0;
+    hier_par_t *hp = &g_par[visit];
+    if (!hp->K || !hp->V || !hp->cold || hp->nslots <= 0) return 0;
+    (void) dim;   /* stride is the solve-time kv dim; caller verified kdim matches */
+    *K = hp->K; *V = hp->V; *ctr = hp->ctr; *nslots = hp->nslots; *cold = hp->cold; *cap_pos = hp->cap_pos;
+    return 1;
+}
+
 void in2_kv_hier_shadow(void)
 {
     if (!getenv("IN2_KV_HIER")) return;
@@ -140,7 +152,7 @@ void in2_kv_hier_shadow(void)
         /* IN2_KV_HIER_COMPOSE: actually compose Sched-A parents from live f32 rows
          * (mass/convex core; DC layer stays unit-tested -- engine keys here are
          * post-conv rows whose RoPE stage is the attention read path's concern). */
-        if (getenv("IN2_KV_HIER_COMPOSE")) {
+        if (getenv("IN2_KV_HIER_COMPOSE") || getenv("IN2_KV_HIER_WIRE")) {
             hier_par_clear_all();   /* store rebuilt per solve */
             int npar = 0, linked = 0;
             double maxerr = 0.0;
