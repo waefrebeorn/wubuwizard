@@ -107,6 +107,8 @@ typedef struct {
     float *d_ktmp;      // [chunk_sz, kv_dim] K projection
     float *d_vtmp;      // [chunk_sz, kv_dim] V projection
     float *d_gout;      // [chunk_sz, D_MODEL] GQA output
+    float *h_kv_stage;        // host staging for Q4_0 quantize (chunk_sz*kv_dim F32)
+    uint8_t *h_q4_stage;      // host staging for Q4_0 blocks
     float *d_score_scr; // chunked attn score scratch
     float *d_qtmp;      // [chunk_sz, q_dim] Q-contiguous buffer
 
@@ -547,6 +549,11 @@ int wubu_model_gpu_init(wubu_model_t *model, int max_ctx, int chunk_sz) {
     // Score scratch for chunked attention
     size_t score_bytes = wubu_cuda_chunked_attn_query_scratch(chunk_sz, max_ctx);
     gpu->d_score_scr = wubu_cuda_alloc(score_bytes);
+    {
+        const int64_t kvd = (int64_t)gpu->gqa_kv_heads * gpu->gqa_head_dim;
+        gpu->h_kv_stage = (float *)malloc((size_t)chunk_sz * kvd * sizeof(float));
+        gpu->h_q4_stage = (uint8_t *)malloc((size_t)(chunk_sz * kvd / QK4_CACHE + 1) * 18);
+    }
 
     // FP16 scratch for chunked attention (Q + score tile)
     // Q4_0 mode needs extra space: 2 * ATTEN_TILE * kv_dim for dequantized K/V tiles
@@ -887,6 +894,32 @@ int wubu_model_gpu_init(wubu_model_t *model, int max_ctx, int chunk_sz) {
     return 1;
 }
 
+/* Host-side Q4_0 quantize for KV cache blocks (32 elems/block: f16 scale
+ * amax/7 + 4-bit codes offset by 8). The GPU quantize kernel never
+ * launched reliably across modules ("invalid device symbol", proven
+ * 2026-12-06: cache stayed zeroed while tokens still matched — the
+ * prefill attention was running on a zero K tile). Host cost per chunk
+ * is microseconds; correctness first. */
+static void quant_q4_0_host(const float *in, int64_t n_elems, uint8_t *blocks) {
+    const int64_t nb = (n_elems + QK4_CACHE - 1) / QK4_CACHE;
+    for (int64_t b = 0; b < nb; b++) {
+        const float *xb = in + b * QK4_CACHE;
+        float amax = 0.0f;
+        for (int i = 0; i < QK4_CACHE; i++) { float a = fabsf(xb[i]); if (a > amax) amax = a; }
+        uint16_t *ds = (uint16_t *)(blocks + b * 18);
+        uint8_t *qs = blocks + b * 18 + 2;
+        memset(qs, 0, 16);
+        if (amax == 0.0f) { *ds = 0; continue; }
+        float d = amax / 7.0f, id = 1.0f / d;
+        { __half hd = __float2half(d); memcpy(ds, &hd, 2); }
+        for (int i = 0; i < QK4_CACHE; i++) {
+            int q = (int)(xb[i] * id + 8.0f);
+            if (q < 0) q = 0; if (q > 15) q = 15;
+            qs[i / 2] |= (uint8_t)(q << (4 * (i % 2)));
+        }
+    }
+}
+
 // ================================================================
 // GPU GQA Forward: process one GQA layer on GPU
 // Input:  h_norm [C, D_MODEL] — already RMSNorm'd on CPU
@@ -983,41 +1016,36 @@ int wubu_model_gpu_gqa_forward(wubu_model_t *model, int layer_idx,
     int block = 256;
 
     if (gpu->use_q4_0_kv_cache) {
-        // Q4_0 path: convert F32 K/V to Q4_0 blocks
-        int n_q4_blocks = (n_elems_k + 256 - 1) / 256;
-        int grid_f32 = (n_elems_k + block - 1) / block;
+        // Q4_0 path: host-quantize F32 K/V (download, quantize, upload).
+        const int n_q4_blocks = (n_elems_k + QK4_CACHE - 1) / QK4_CACHE;
+        const size_t q4_bytes = (size_t)n_q4_blocks * 18;
+        const size_t cache_off = (size_t)cache_start * kv_dim / QK4_CACHE * 18;
 
-        // Convert F32 K to FP16 temp, then quantize to Q4_0 blocks
-        f32_to_f16_kernel<<<grid_f32, block, 0, st>>>(
-            gpu->d_ktmp, (__half*)gpu->d_score_scr, n_elems_k);
-        quant_q4_0_cache_kernel<<<n_q4_blocks, block, sizeof(float) * 256, st>>>(
-            n_elems_k, (__half*)gpu->d_score_scr,
-            (uint8_t*)gpu->d_k_cache[layer_idx] + (size_t)cache_start * kv_dim / 256 * 18);
+        cudaMemcpyAsync(gpu->h_kv_stage, gpu->d_ktmp, (size_t)n_elems_k * sizeof(float),
+                        cudaMemcpyDeviceToHost, st);
+        cudaStreamSynchronize(st);
+        quant_q4_0_host(gpu->h_kv_stage, n_elems_k, gpu->h_q4_stage);
+        cudaMemcpyAsync((uint8_t*)gpu->d_k_cache[layer_idx] + cache_off, gpu->h_q4_stage,
+                        q4_bytes, cudaMemcpyHostToDevice, st);
 
-        // Convert F32 V to FP16 temp, then quantize to Q4_0 blocks
-        f32_to_f16_kernel<<<grid_f32, block, 0, st>>>(
-            gpu->d_vtmp, (__half*)gpu->d_score_scr, n_elems_k);
-        quant_q4_0_cache_kernel<<<n_q4_blocks, block, sizeof(float) * 256, st>>>(
-            n_elems_k, (__half*)gpu->d_score_scr,
-            (uint8_t*)gpu->d_v_cache[layer_idx] + (size_t)cache_start * kv_dim / 256 * 18);
+        cudaMemcpyAsync(gpu->h_kv_stage, gpu->d_vtmp, (size_t)n_elems_k * sizeof(float),
+                        cudaMemcpyDeviceToHost, st);
+        cudaStreamSynchronize(st);
+        quant_q4_0_host(gpu->h_kv_stage, n_elems_k, gpu->h_q4_stage);
+        cudaMemcpyAsync((uint8_t*)gpu->d_v_cache[layer_idx] + cache_off, gpu->h_q4_stage,
+                        q4_bytes, cudaMemcpyHostToDevice, st);
 
         // Update cache length
         gpu->cache_len[layer_idx] = cache_start + C;
 
         // === Chunked attention (Q4_0 KV cache) ===
-        if (C == 1) {
-            // Fused decode kernel: Q4_0 K→scores directly, no FP16 scratch
-            wubu_cuda_attn_q4_0_decode(ch, st, gpu->d_qtmp,
-                gpu->d_k_cache[layer_idx], gpu->d_v_cache[layer_idx],
-                gpu->d_scr, gw->d_attn_out_w,
-                gpu->d_gout, gpu->d_score_scr, gpu->d_hp_scratch,
-                cache_start + C, gpu->attn_window);
-        } else {
-            wubu_cuda_chunked_attn_q4_0(ch, st, C, cache_start + C,
+        /* C==1 also goes through the chunked path: the fused decode
+         * wrapper's kernels live in the same TU region whose launches
+         * fail ("invalid device symbol" — proven 2026-12-06). */
+        wubu_cuda_chunked_attn_q4_0(ch, st, C, cache_start + C,
             gpu->d_qtmp, gpu->d_k_cache[layer_idx], gpu->d_v_cache[layer_idx],
             gpu->d_scr, gw->d_attn_out_w, gpu->d_gout, gpu->d_score_scr,
             gpu->d_hp_scratch, gpu->attn_window);
-        }
     } else {
         // FP16 path: convert F32 K→FP16, write to cache
         int grid = (n_elems_k + block - 1) / block;

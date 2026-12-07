@@ -2162,11 +2162,25 @@ __global__ void normalize_attn_kernel(float *O, const float *L, int n_rows, int 
 
 size_t wubu_cuda_chunked_attn_query_scratch(int C, int T_max) {
     (void)T_max;
-    // Much smaller: only need per-tile scores [C, ATTEN_TILE]
-    size_t s = (size_t)C * ATTEN_TILE * sizeof(float);
+    // Scores for ALL heads: [n_q][C][ATTEN_TILE] (per-head loops write
+    // n_q*T*C floats; the old C-only sizing underallocated by n_q and
+    // the Q4/FP16 partitions then overwrote the M/L softmax state).
+    size_t s = (size_t)C * ATTEN_TILE * GQA_Q_HEADS * sizeof(float);
     // Plus M, L arrays [C * n_q]
     s += (size_t)C * GQA_Q_HEADS * 2 * sizeof(float);
     return s;
+}
+
+/* Causal mask for prefill scores laid out [n_q][C][tt]: query absolute
+ * position = q_base + c, key absolute position = t_base + t. Keys in the
+ * future of the query become -inf. (Decode C=1 needs no mask.) */
+__global__ void attn_causal_mask_kernel(float *scores, int C, int tt, int n_q,
+                                        int q_base, int t_base) {
+    int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n_q * C * tt) return;
+    int t = idx % tt;
+    int c = (idx / tt) % C;
+    if (t_base + t > q_base + c) scores[idx] = -INFINITY;
 }
 
 void wubu_cuda_chunked_attn(cublasHandle_t handle, cudaStream_t stream,
@@ -2190,9 +2204,9 @@ void wubu_cuda_chunked_attn(cublasHandle_t handle, cudaStream_t stream,
 
     float *d_attn_out = (float*)d_Q_chunk; // reuse Q buffer for attention output
 
-    // Partition scratch: [scores_tile(C, ATT_TILE), M(C*n_q), L(C*n_q)]
+    // Partition scratch: [scores(n_q*C*ATTEN_TILE), M(C*n_q), L(C*n_q)]
     float *d_scores_tile = d_score_scratch;
-    float *d_M = d_scores_tile + (size_t)C * ATTEN_TILE;
+    float *d_M = d_scores_tile + (size_t)n_q * ATTEN_TILE * C;
     float *d_L = d_M + (size_t)C * n_q;
 
     if (T_cache <= ATTEN_TILE) {
@@ -2368,8 +2382,8 @@ void wubu_cuda_chunked_attn_fp16(cublasHandle_t handle, cudaStream_t stream,
     __half *d_Q_h = (__half *)d_scratch_hp;  // [n_q * hd] — FP16 Q
     __half *d_score_h = d_Q_h + n_q * hd;    // [ATTEN_TILE * C] — FP16 scores tile
 
-    float *d_scores_tile = d_score_scratch;  // [C, ATTEN_TILE] F32 scores (from softmax)
-    float *d_M = d_scores_tile + (size_t)C * ATTEN_TILE;
+    float *d_scores_tile = d_score_scratch;  // [n_q, C, ATTEN_TILE] scores
+    float *d_M = d_scores_tile + (size_t)n_q * ATTEN_TILE * C;
     float *d_L = d_M + (size_t)C * n_q;
 
     int block = 256;
@@ -2391,6 +2405,11 @@ void wubu_cuda_chunked_attn_fp16(cublasHandle_t handle, cudaStream_t stream,
                 d_Q_h + h * hd, CUDA_R_16F, q_dim,
                 &beta, score_base, CUDA_R_32F, T_cache,
                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+        }
+        {   /* causal mask over [n_q][C][T_cache] */
+            int tot = n_q * C * T_cache;
+            attn_causal_mask_kernel<<<(tot + block - 1) / block, block, 0, stream>>>(
+                d_scores_tile, C, T_cache, n_q, T_cache - C, 0);
         }
 
         // Softmax in F32 via batched GPU kernel
@@ -2447,6 +2466,11 @@ void wubu_cuda_chunked_attn_fp16(cublasHandle_t handle, cudaStream_t stream,
                     d_Q_h + h * hd, CUDA_R_16F, q_dim,
                     &beta, score_base, CUDA_R_32F, t_tile,
                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
+            }
+            {   /* causal mask over [n_q][C][t_tile] */
+                int tot = n_q * C * t_tile;
+                attn_causal_mask_kernel<<<(tot + block - 1) / block, block, 0, stream>>>(
+                    d_scores_tile, C, t_tile, n_q, T_cache - C, t_start);
             }
 
             // Online softmax via GPU kernel (one thread per row)
@@ -2539,6 +2563,34 @@ __global__ void quant_q4_0_cache_kernel(int n, const __half *in, uint8_t *blocks
     }
 }
 
+/* Host dequantize one Q4_0 KV tile into FP16. The device dequant kernel
+ * launches fail with "invalid device symbol" in this region of the TU
+ * (proven 2026-12-06 — same failure class as the quantizer; kernels
+ * defined before ~line 2100 launch fine). Host cost per tile is sub-ms. */
+static void dequant_q4_0_tile_host(const uint8_t *d_blocks, int n_blocks,
+                                   __half *d_out, cudaStream_t stream) {
+    static uint8_t *h_blk = NULL;
+    static __half *h_out = NULL;
+    static size_t cap_b = 0, cap_o = 0;
+    const size_t bytes = (size_t)n_blocks * 18;
+    const size_t elems = (size_t)n_blocks * 32;
+    if (bytes > cap_b) { free(h_blk); h_blk = (uint8_t *)malloc(bytes); cap_b = bytes; }
+    if (elems > cap_o) { free(h_out); h_out = (__half *)malloc(elems * sizeof(__half)); cap_o = elems; }
+    cudaMemcpy(h_blk, d_blocks, bytes, cudaMemcpyDeviceToHost);
+    for (int b = 0; b < n_blocks; b++) {
+        const uint8_t *blk = h_blk + (size_t)b * 18;
+        const float d = __half2float(*(const __half *)blk);
+        const uint8_t *qs = blk + 2;
+        for (int i = 0; i < 16; i++) {
+            const int q0 = (qs[i] & 0xF) - 8;
+            const int q1 = ((qs[i] >> 4) & 0xF) - 8;
+            h_out[(size_t)b * 32 + 2 * i]     = __float2half((float)q0 * d);
+            h_out[(size_t)b * 32 + 2 * i + 1] = __float2half((float)q1 * d);
+        }
+    }
+    cudaMemcpyAsync(d_out, h_out, elems * sizeof(__half), cudaMemcpyHostToDevice, stream);
+}
+
 // Chunked attention with Q4_0 KV cache (dequant per tile → FP16 attention)
 void wubu_cuda_chunked_attn_q4_0(cublasHandle_t handle, cudaStream_t stream,
     int C, int T_cache,
@@ -2549,37 +2601,51 @@ void wubu_cuda_chunked_attn_q4_0(cublasHandle_t handle, cudaStream_t stream,
 {
     const int n_q = GQA_Q_HEADS, n_kv = GQA_KV_HEADS, gs = n_q/n_kv;
     const int hd = GQA_HEAD_DIM, q_dim = n_q*hd, kv_dim = n_kv*hd;
-    const int QK = QK4_CACHE, ATTEN = 16384, block = 256;
+    const int QK = QK4_CACHE, ATTEN = 4096, block = 256;
     const float ss = 1.0f/sqrtf((float)hd), alpha=1.0f, beta=0.0f;
     float *d_O = (float*)d_Q_chunk;
     const uint8_t *d_Kb = (const uint8_t*)d_K_q4, *d_Vb = (const uint8_t*)d_V_q4;
     int hp=0;
-    __half *d_Qh=(__half*)d_scratch_hp+hp; hp+=n_q*hd;
+    /* Qh holds ALL C tokens ([C][q_dim] FP16) — it used to hold one token
+     * and GemmEx B read token>0 rows out of the K tile (benign only while
+     * the K tile was zeros from the never-launched quantizer). */
+    __half *d_Qh=(__half*)d_scratch_hp+hp; hp+=(size_t)C*q_dim;
     __half *d_Kh=(__half*)d_scratch_hp+hp; hp+=ATTEN*kv_dim;
     __half *d_Vh=(__half*)d_scratch_hp+hp; hp+=ATTEN*kv_dim;
     __half *d_Sh=(__half*)d_scratch_hp+hp;
-    f32_to_f16_kernel<<<(q_dim+block-1)/block,block,0,stream>>>(d_Q_chunk,d_Qh,q_dim);
+    f32_to_f16_kernel<<<(C*q_dim+block-1)/block,block,0,stream>>>(d_Q_chunk,d_Qh,(size_t)C*q_dim);
     int n_tiles=(T_cache+ATTEN-1)/ATTEN, ti_start=0;
     if(attn_window>0&&T_cache>attn_window) ti_start=(T_cache-attn_window)/ATTEN;
-    float *d_M=d_score_scratch, *d_L=d_M+(size_t)C*n_q;
+    /* Partition: [scores n_q*ATTEN*C][M C*n_q][L C*n_q] — scores FIRST
+     * (M/L used to sit at offset 0 and get overwritten by GemmEx). */
+    float *d_M = d_score_scratch + (size_t)n_q * ATTEN * C, *d_L = d_M + (size_t)C * n_q;
     init_neg_inf<<<(C*n_q+block-1)/block,block,0,stream>>>(d_M,C*n_q);
     init_zero_kernel<<<(C*n_q+block-1)/block,block,0,stream>>>(d_L,C*n_q);
     init_zero_kernel<<<(C*q_dim+block-1)/block,block,0,stream>>>(d_O,C*q_dim);
     for(int ti=ti_start;ti<n_tiles;ti++){
         int t0=ti*ATTEN, tt=T_cache-t0; if(tt>ATTEN)tt=ATTEN;
-        int te=tt*kv_dim, nq=(te+QK-1)/QK, gdq=(nq+block-1)/block;
+        int te=tt*kv_dim, nq=(te+QK-1)/QK;
         if(t0>0){int se=t0*kv_dim,nqr=(te+se%QK+QK-1)/QK;
-            dequant_q4_0_cache_kernel<<<gdq,block,0,stream>>>(nqr,d_Kb+(se/QK)*18,d_Kh);
-            dequant_q4_0_cache_kernel<<<gdq,block,0,stream>>>(nqr,d_Vb+(se/QK)*18,d_Vh);
+            dequant_q4_0_tile_host(d_Kb+(se/QK)*18,nqr,d_Kh,stream);
+            dequant_q4_0_tile_host(d_Vb+(se/QK)*18,nqr,d_Vh,stream);
         }else{
-            dequant_q4_0_cache_kernel<<<gdq,block,0,stream>>>(nq,d_Kb,d_Kh);
-            dequant_q4_0_cache_kernel<<<gdq,block,0,stream>>>(nq,d_Vb,d_Vh);
+            dequant_q4_0_tile_host(d_Kb,nq,d_Kh,stream);
+            dequant_q4_0_tile_host(d_Vb,nq,d_Vh,stream);
         }
-        for(int hk=0;hk<n_kv;hk++){
-            float *sb=d_score_scratch+(size_t)hk*gs*tt*C;
+        /* Per FULL head h: scores layout [h][c][t] contiguous per head
+         * (the old per-hk loop computed only the group's first head and
+         * wrote LDC-strided columns the softmax then misread). */
+        for(int h=0;h<n_q;h++){
+            const int hk=h/gs;
+            float *sb=d_score_scratch+(size_t)h*tt*C;
             cublasGemmEx(handle,CUBLAS_OP_T,CUBLAS_OP_N,tt,C,hd,&ss,
-                d_Kh+hk*hd,CUDA_R_16F,kv_dim,d_Qh+hk*gs*hd,CUDA_R_16F,q_dim,
-                &beta,sb,CUDA_R_32F,n_q*tt,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT);
+                d_Kh+hk*hd,CUDA_R_16F,kv_dim,d_Qh+h*hd,CUDA_R_16F,q_dim,
+                &beta,sb,CUDA_R_32F,tt,CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT);
+        }
+        {   /* causal mask: queries are the last C positions of T_cache */
+            int tot = n_q * C * tt;
+            attn_causal_mask_kernel<<<(tot + block - 1) / block, block, 0, stream>>>(
+                d_score_scratch, C, tt, n_q, T_cache - C, t0);
         }
         for(int hq=0;hq<n_q;hq++)for(int c=0;c<C;c++)
             online_softmax_row_kernel<<<1,1,0,stream>>>(
@@ -2587,12 +2653,13 @@ void wubu_cuda_chunked_attn_q4_0(cublasHandle_t handle, cudaStream_t stream,
                 d_M+(size_t)hq*C+c,d_L+(size_t)hq*C+c,
                 d_O+(size_t)hq*hd+(size_t)c*q_dim,hd);
         int gs2=(tt*C+block-1)/block;
-        for(int hk=0;hk<n_kv;hk++){
-            float *sb=d_score_scratch+(size_t)hk*gs*tt*C;
+        for(int h=0;h<n_q;h++){
+            const int hk=h/gs;
+            float *sb=d_score_scratch+(size_t)h*tt*C;
             f32_to_f16_kernel<<<gs2,block,0,stream>>>(sb,d_Sh,tt*C);
             cublasGemmEx(handle,CUBLAS_OP_N,CUBLAS_OP_N,hd,C,tt,&alpha,
-                d_Vh+hk*hd,CUDA_R_16F,kv_dim,d_Sh,CUDA_R_16F,tt*C,
-                &beta,d_O+hk*gs*hd,CUDA_R_32F,q_dim,
+                d_Vh+hk*hd,CUDA_R_16F,kv_dim,d_Sh,CUDA_R_16F,tt,
+                &beta,d_O+h*hd,CUDA_R_32F,q_dim,
                 CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT);
         }
     }

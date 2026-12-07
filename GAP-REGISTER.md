@@ -124,6 +124,22 @@ UPDATE 2026-12-06: SSM GPU recurrence FIXED + DEFAULT ON —
 kernel used standard outer product; model convention is
 transposed (delta⊗k). Fixed kernel + SSM-only state mirror-back
 (CPU conv stays CPU-owned). Token-exact 16/16 vs CPU, no faults.
+CORRECTION 2026-12-06 (same day, deeper audit): the 16/16 match
+above ran with the Q4_0 KV cache NEVER POPULATED — the quantize
+kernel launch failed silently ("invalid device symbol": whole-
+program CUDA build without -rdc; cross-TU __constant__ WUBU_DIMS_DEV
+never registers — NVIDIA docs: separate compilation required) and
+the dequantizer likewise; attention ran on a zero K tile and still
+argmax-matched at T=5 (SSM/residual carry). Fixed properly:
+host-side Q4_0 quantize + host tile dequantize (GPU kernel versions
+dead in this build mode), causal mask added to chunked prefill,
+per-head GemmEx loops (was: one head per KV group, scores layout
+misread), M/L softmax state moved after scores, Qh holds all C
+tokens (was 1 token + spill into K tile), scratch sized ×heads.
+Short-prompt GPU tokens STILL bit-match CPU (310,1423,678,7932,13,
+561,7193,314...) — now with real K/V. Long prefill still broken
+(see G13). Proper fix for the launch class: build CUDA with
+-rdc=true + device link, or pass dims as kernel args.
 Remaining CPU in GPU mode: conv1d/norms/gate glue + state mirror
 copies. Long-prefill bug found same day (see G13).
 
@@ -183,6 +199,18 @@ PREFILL BUG found 2026-12-06 while probing: prompt capped at
 hidden states from L3 (t=112) onward across 10 layers and heap
 corruption at exit (free(): invalid next size). KV growth path
 (>4096) never reached. Bisect long-prefill chunking next.
+UPDATE 2026-12-06 (NaN + corruption at exit RESOLVED as separate
+causes): NaN chain was (a) M/L softmax state overwritten by scores
+GemmEx, (b) per-hk GemmEx computing only group-first head with
+strided layout softmax misread, (c) NO causal mask in prefill
+attention, (d) Qh holding 1 token (spill into K tile), (e) quantize
++ dequantize kernels never launching ("invalid device symbol",
+whole-program build without -rdc) leaving zero/garbage KV tiles.
+All fixed (host quantize/dequantize; see G6 correction). Remaining:
+heap corruption in SHARED batched prefill (CPU gen_text aborts too)
+at T in (601, 901] — 601 clean, 901+"double free or corruption"
+during layer-0 prefill, 1024 same. ASan bisect in flight
+(/tmp/gen_text_asan). GPU long first-token wrong until this lands.
 
 ### G14 — Multi-vendor Qwen4MoE parity (Maya v1.2.4 link)
 Evidence: post 2129650173135429742 (2026-12-06): Project Maya
