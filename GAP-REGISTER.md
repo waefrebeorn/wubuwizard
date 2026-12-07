@@ -665,6 +665,15 @@ Slermable pieces, in dependency order:
      contends with OMP experts; steady-state is resident-hit bound).
      Prefetch machinery complete and safe; value case narrowed to
      cold-start/thrash regimes. Hook stays env-gated off.
+     CHAIN REVIVAL 2026-12-07: with dn worker-prefetch + drain-before-
+     reset fix (vkResetCommandBuffer on a pending submission was the
+     async-batch race aborting under debug timing), the ctx-native
+     chain (IN2_MOE_CHAIN_FORCE) is TOKEN-IDENTICAL to CPU @32 -- the
+     old ~1% drift was the upload-interleave class, now gone. Speed
+     still 0.66 tok/s: residency churn (423 packs/4tok; dense ty12/13/
+     14/23 cycled by chain insertions under the 7523MB budget vs 8.9GB
+     working set). Chain stays default-declined; revival complete
+     pending a bigger-card budget or dense-pool pinning.
      WIRE_MINVISIT 2026-12-07: IN2_KV_HIER_WIRE_MINVISIT promotion
      policy v1 (wire only visits >= N; measured cos v11 0.67 ->
      v47 0.99). At 29: token-identical through gen8 @2586tok/8192win,

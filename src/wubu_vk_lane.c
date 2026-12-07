@@ -1036,6 +1036,7 @@ static entry *stage_finish(int64_t id, int ty, int n_rows, int n_in, int nblk,
 
     pthread_mutex_lock(&g_up_mtx);
     if (!g_up_recording) {
+        if (g_up_pending) up_drain_locked();   /* never reset a CB whose submission is still pending */
         VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
         vkResetCommandBuffer(L.up_cb, 0);
         vkBeginCommandBuffer(L.up_cb, &bi);
@@ -2930,12 +2931,11 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
     { pthread_mutex_lock(&g_vk_lane_mtx); const int _ar = act_ready(); pthread_mutex_unlock(&g_vk_lane_mtx);
       if (!_ar) return -1; }   /* A.scp/A.gu exist before the staging memcpy below; init under the lane lock */
     if (!getenv("IN2_VK_EXPS")) return -2;
-    /* DECLINED (measured 2026-12-07): ctx-native body below engages cleanly (no wedge,
-     * no lane mutex) but measures 0.50 tok/s with ~1% logit drift -- the down tensor's
-     * synchronous upload at visit start serializes what the split visit overlaps with
-     * CPU expert work, and the act leg still diverges slightly. Code stays for the next
-     * attempt (pre-upload dn during the previous layer); decline is the shipped state. */
-    return -14;
+    /* DECLINED by default (measured 2026-12-07): ctx-native body below engages cleanly (no wedge,
+     * no lane mutex) but measured 0.50 tok/s with ~1% logit drift -- the down tensor's
+     * synchronous upload at visit start serialized. Revival attempt: dn prefetch on the worker
+     * (below) removes that serialization; IN2_MOE_CHAIN_FORCE engages for measurement. */
+    if (!getenv("IN2_MOE_CHAIN_FORCE")) return -14;
     /* CTX-NATIVE chain (2026-12-07): gate_up records DEFERRED on this thread's iq_ctx,
      * then act + down append on the SAME command buffer -- one submission, no lane mutex,
      * no host round-trip between legs. Replaces the bolt-on (collect to the host mirror +
@@ -2949,6 +2949,9 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
     if (!cx) return -16;
     if (cx->pending) return -7;      /* another visit on this thread is still owed a wait */
     if (!iq_ctx_chain_ensure(cx)) return -17;
+    /* Prefetch dn on the worker NOW: pack+record overlap the gate_up recording below;
+     * the resolve point drains only if the worker is still busy. */
+    wubu_vk_iq_prefetch(dn_id, dn_rows, dn_ty, dn_rows_total, n_act);
     /* The down tensor's residency FIRST (its upload submits+waits on the upload fence,
      * which must not interleave with the deferred gate_up recording below). */
     entry *ed = cache_get_pinned(dn_id);
