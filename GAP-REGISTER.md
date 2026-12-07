@@ -638,6 +638,19 @@ Slermable pieces, in dependency order:
      replay. Transferable pattern for us: predict-ahead prefetch
      (residency uploads 2 layers out -- the chain serialization
      fix) and SSD as the cold KV tier (wubu_kv_ssd already gated).
+     PREFETCH MEASURED-NEGATIVE 2026-12-07: engine hook (down tensor
+     after split gate_up begin, IN2_VK_PREFETCH) runs 0.74 tok/s vs
+     4.93 split-only -- the CPU repack inside cache_upload_iq_inner
+     (~75ms/85MB tensor, 17 misses/token under budget thrash) is
+     synchronous on the calling thread; only the DMA wait was
+     deferred. MFlashKV kernels read SSD directly (no repack) --
+     our repack-on-upload architecture needs pack moved outside
+     g_cache_mtx + a worker thread before prefetch can win. Lane
+     async batches + wubu_vk_iq_prefetch stay (demand path verified
+     identical); hook remains env-gated off. Also: SPLIT path is
+     deterministic but drifts from CPU experts at token 13 (act-path
+     numerics deadband, same class as update (10); default path
+     stays token-identical to CPU).
      LINK RECON 2026-12-07: kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver
      @8fa8263 (post 2129828658454085659, Linux CUDA alpha 1.1.1):
      TRAINED hierarchy (sidecar weights, encoder+decoder share base

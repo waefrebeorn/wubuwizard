@@ -678,6 +678,20 @@ int in2_moe_gpu_group_u(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *idx, int
                    : wubu_vk_iq_group(vid, vbase, ty, (int) vrows, d, idx, got, n_out, x, G))) {
             in2_moe_card_n = n_card;
             in2_moe_card_open = split;
+            if (split && getenv("IN2_VK_PREFETCH")) {
+                /* MFlashKV-pattern prefetch: record this layer's down-tensor DMA now so it overlaps
+                 * the CPU experts phase; cache_get_pinned drains it at first real use. */
+                wubu_in2_layer_t *L = (wubu_in2_layer_t *) ((char *) t - offsetof(wubu_in2_layer_t, gate_up));
+                if (t == &L->gate_up && L->down.info && in2_iq_supports(L->down.info->ggml_type)) {
+                    const int dnty = L->down.info->ggml_type;
+                    const int64_t dnrows = (L->down.info->n_dims >= 3)
+                        ? (int64_t) (L->down.info->dims[1] * L->down.info->dims[2]) : L->down.info->dims[1];
+                    const unsigned char *dnbase = wubu_inkling2_map_ptr(ctx, &L->down);
+                    if (dnbase && dnrows > 0 && dnrows <= VK_LANE_MAX_ROWS)
+                        wubu_vk_iq_prefetch(L->down.file_offset,   /* q20_group_m keys its cache entry by file_offset */
+                                            dnbase, dnty, (int) dnrows, (int) L->down.info->dims[0]);
+                }
+            }
             return 1;
         }
     }
