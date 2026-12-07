@@ -459,5 +459,29 @@ Slermable pieces, in dependency order:
   3. Water-filling VRAM tier allocator (KKT): extend wubu_vram_plan
      with per-(layer,block) tier assignment {Raw,1/4,1/16,1/64} under
      budget (Sched A: depth 0.55-0.90 -> G=16 else G=32).
+     DONE 2026-12-07: src/wubu_kv_tiers.c exact discrete solver
+     (3n upgrades sorted by S*ratio, stable tie order, skip-fit greedy,
+     lambda* = last accepted ratio), test_kv_tiers 285/285 incl. the
+     hand-computed two-entry case. Engine wiring (feeding scores from
+     the block table) waits on piece 2.
   4. Post-sink DeltaNet restore + RoPE co-refresh (SSM layers).
 Status: OPEN. Piece 1 landed; engine integration waits on (2)+(3).
+
+### G17 — SSD-tier KV cache (MFlashKV slerm, file-backed blocks)
+Source: @crazymlguy post 2129829394193723636 (2026-12-07) -> MiniMax-AI/
+MFlashKV (MIT, Dec 2026) + 35pp paper. Their design: accelerator kernels
+issue 4 KiB NVMe block R/W directly (IoLink per queue pair, custom
+target kernel module, RDMA-NVMe), 16-token blocks page-aligned, hot
+blocks + compressed indices stay in HBM, 2-layer lookahead hides fetch
+latency (14.2 ms TPOT tying all-HBM @768 sessions on their MSA2 arch).
+Slerm shape for THIS box (Vulkan lane, 8 GB VRAM, laptop NVMe):
+  - Block table: KV in 16-token blocks, cold blocks on an NVMe-backed
+    file (mmap-free: io_uring reads into pinned staging; no kernel
+    module, no RDMA -- laptop PCIe/NVMe cannot do their datacenter path).
+  - Prefetch: block demand predicted from the block table (attention
+    locality), async refill into lane host staging behind compute.
+  - Sits UNDER G16: dual-slot/semigroup compression shrinks what the
+    SSD tier must hold; water-filling allocator assigns tiers.
+Status: OPEN (research registered 2026-12-07; no code yet). Their
+headline numbers need MSA2 sparse attention + SSD pool -- not ours;
+the transferable part is block alignment + lookahead prefetch.
