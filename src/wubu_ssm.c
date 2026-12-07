@@ -1505,7 +1505,11 @@ void wubu_gqa_forward(const float *x, int B, int T,
     // Each tile processes KV head 0 (Q heads 0-7) or KV head 1 (Q heads 8-15).
     
     // Pre-allocate attention weight buffer once (removes per-position malloc/free at 512k)
-    int max_attend = use_sparse ? max_sparse : (total_kv < sparse_min_len ? total_kv : max_sparse);
+    /* Rows are indexed [h_q * sparse_count + tk] with sparse_count = attend_len
+     * in full mode, so the buffer must hold total_kv scores per head — sizing
+     * by max_sparse (641) overflowed for any ctx >= sparse_min_len (512):
+     * heap-buffer-overflow at the score store, proven by ASan 2026-12-06. */
+    int max_attend = use_sparse ? max_sparse : total_kv;
     float *all_attn_w = NULL;
     if (max_attend > 0) {
         all_attn_w = (float *)malloc((size_t)n_q_heads * max_attend * sizeof(float));

@@ -960,20 +960,23 @@ void wubu_cuda_precompute_rotary(int T, float *d_sincos, cudaStream_t stream) {
 // Only first ROTARY_DIM dimensions of each head are rotated.
 __global__ void apply_rotary_qk_kernel(float *Q, float *K,
     int B, int T, int n_q_heads, int n_kv_heads, int head_dim,
-    const float *sincos) {
+    int rotary_dim, const float *sincos) {
+    /* rotary_dim is a PARAMETER: the ROTARY_DIM macro expands via the
+     * device __constant__ mirror (zeros in this build — RoPE silently
+     * no-opped, proven by K divergence growing with position). */
     int idx = blockIdx.x * blockDim.x + threadIdx.x;
     int total = B * T;
     if (idx >= total) return;
     int b = idx / T;
     int t = idx % T;
-    const float *sp = sincos + t * ROTARY_DIM;
+    const float *sp = sincos + t * rotary_dim;
 
     // Apply to Q: each (b,t) has n_q_heads heads of head_dim
     float *q_base = Q + ((b * T + t) * n_q_heads) * head_dim;
     for (int h = 0; h < n_q_heads; h++) {
         float *qv = q_base + h * head_dim;
         // Adjacent-pair rotation (Qwen3 MRoPE): pair dim[d*2] with dim[d*2+1]
-        for (int d = 0; d < ROTARY_DIM / 2; d++) {
+        for (int d = 0; d < rotary_dim / 2; d++) {
             float x0 = qv[d * 2];
             float x1 = qv[d * 2 + 1];
             float sin_val = sp[d * 2];      // even → sin
@@ -988,7 +991,7 @@ __global__ void apply_rotary_qk_kernel(float *Q, float *K,
     float *k_base = K + ((b * T + t) * n_kv_heads) * head_dim;
     for (int h = 0; h < n_kv_heads; h++) {
         float *kv = k_base + h * head_dim;
-        for (int d = 0; d < ROTARY_DIM / 2; d++) {
+        for (int d = 0; d < rotary_dim / 2; d++) {
             float x0 = kv[d * 2];
             float x1 = kv[d * 2 + 1];
             float sin_val = sp[d * 2];
@@ -1001,12 +1004,12 @@ __global__ void apply_rotary_qk_kernel(float *Q, float *K,
 
 void wubu_cuda_apply_rotary_to_qk(float *d_Q, float *d_K,
     int B, int T, int n_q_heads, int n_kv_heads, int head_dim,
-    const float *d_sincos, cudaStream_t stream) {
+    int rotary_dim, const float *d_sincos, cudaStream_t stream) {
     int total = B * T;
     int block = 128;
     int grid = (total + block - 1) / block;
     apply_rotary_qk_kernel<<<grid, block, 0, stream>>>(
-        d_Q, d_K, B, T, n_q_heads, n_kv_heads, head_dim, d_sincos);
+        d_Q, d_K, B, T, n_q_heads, n_kv_heads, head_dim, rotary_dim, d_sincos);
 }
 
 // ================================================================
@@ -1104,28 +1107,31 @@ __global__ void gate_mul_kernel(float *x, const float *gate, int n) {
 // src = [Q_h0(256)] [gate_h0(256)] [Q_h1(256)] [gate_h1(256)] ...
 // dest = [Q_h0(256)] [Q_h1(256)] ... [Q_h15(256)]
 __global__ void copy_q_from_fused_kernel(float *dst, const float *src,
-                                          int N, int qdim) {
+                                          int N, int qdim, int head_dim) {
+    /* head_dim is a PARAMETER: the GQA_HEAD_DIM macro reads the device
+     * __constant__ mirror, which is zeros in this build (proven
+     * 2026-12-06: HD=0 in-device corrupted heads >= 1 here). */
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= N * qdim) return;
     int s = i / qdim;
     int j = i % qdim;
-    int h = j / GQA_HEAD_DIM;
-    int d = j % GQA_HEAD_DIM;
-    dst[i] = src[s * qdim * 2 + h * (2 * GQA_HEAD_DIM) + d];
+    int h = j / head_dim;
+    int d = j % head_dim;
+    dst[i] = src[s * qdim * 2 + h * (2 * head_dim) + d];
 }
 
 // Copy gate from fused Q+gate buffer (INTERLEAVED per-head layout):
 // src = [Q_h0(256)] [gate_h0(256)] [Q_h1(256)] [gate_h1(256)] ...
 // dest = [gate_h0(256)] [gate_h1(256)] ... [gate_h15(256)]
 __global__ void copy_gate_from_fused_kernel(float *dst, const float *src,
-                                             int N, int qdim) {
+                                             int N, int qdim, int head_dim) {
     int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= N * qdim) return;
     int s = i / qdim;
     int j = i % qdim;
-    int h = j / GQA_HEAD_DIM;
-    int d = j % GQA_HEAD_DIM;
-    dst[i] = src[s * qdim * 2 + h * (2 * GQA_HEAD_DIM) + GQA_HEAD_DIM + d];
+    int h = j / head_dim;
+    int d = j % head_dim;
+    dst[i] = src[s * qdim * 2 + h * (2 * head_dim) + head_dim + d];
 }
 
 // Gate multiply: x[s*qdim + j] *= sigmoid(gate[s*qdim + j])
@@ -1163,7 +1169,7 @@ void wubu_cuda_gqa_forward(cublasHandle_t handle, cudaStream_t stream,
     int block = 256;
     int grid_copy = (N * q_dim + block - 1) / block;
     copy_q_from_fused_kernel<<<grid_copy, block, 0, stream>>>(
-        d_scratch, d_Q_full, N, q_dim);
+        d_scratch, d_Q_full, N, q_dim, head_dim);
     
     // RMSNorm Q: d_scratch now has [N, q_dim] = [N, Q_HEADS * HEAD_DIM]
     int grid_norm_q = (B * T * GQA_Q_HEADS + block - 1) / block;
@@ -1178,7 +1184,7 @@ void wubu_cuda_gqa_forward(cublasHandle_t handle, cudaStream_t stream,
     // Step 2.5: Apply RoPE to Q and K (if sin/cos table provided)
     if (d_sincos != NULL) {
         wubu_cuda_apply_rotary_to_qk((float*)d_scratch, (float*)d_K,
-            B, T, GQA_Q_HEADS, GQA_KV_HEADS, head_dim, d_sincos, stream);
+            B, T, GQA_Q_HEADS, GQA_KV_HEADS, head_dim, ROTARY_DIM, d_sincos, stream);
     }
 
     // Step 3: Causal attention (1 thread per head)
@@ -1231,17 +1237,17 @@ void wubu_cuda_gqa_gate(float *d_x, const float *d_Q_full,
 // Fused Q+gate buffer helpers
 // ================================================================
 void wubu_cuda_copy_q_from_fused(float *dst, const float *src,
-    int N, int qdim, cudaStream_t stream) {
+    int N, int qdim, int head_dim, cudaStream_t stream) {
     int block = 256;
     int grid = (N * qdim + block - 1) / block;
-    copy_q_from_fused_kernel<<<grid, block, 0, stream>>>(dst, src, N, qdim);
+    copy_q_from_fused_kernel<<<grid, block, 0, stream>>>(dst, src, N, qdim, head_dim);
 }
 
 void wubu_cuda_copy_gate_from_fused(float *dst, const float *src,
-    int N, int qdim, cudaStream_t stream) {
+    int N, int qdim, int head_dim, cudaStream_t stream) {
     int block = 256;
     int grid = (N * qdim + block - 1) / block;
-    copy_gate_from_fused_kernel<<<grid, block, 0, stream>>>(dst, src, N, qdim);
+    copy_gate_from_fused_kernel<<<grid, block, 0, stream>>>(dst, src, N, qdim, head_dim);
 }
 
 // ================================================================
@@ -2142,6 +2148,17 @@ __global__ void normalize_attn_kernel(float *O, const float *L, int n_rows, int 
     for (int j = 0; j < hd; j++) o[j] *= inv;
 }
 
+/* Normalize for O laid out [C][n_q*hd] (slice row = c*n_q+hq) while L is
+ * stored [hq][c] (online_softmax call order): L_index = hq*C + c. */
+__global__ void normalize_attn_hq_kernel(float *O, const float *L, int C, int n_q, int hd) {
+    int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= C * n_q) return;
+    const int hq = row % n_q, c = row / n_q;
+    float inv = 1.0f / (L[(size_t)hq * C + c] + 1e-30f);
+    float *o = O + (size_t)row * hd;
+    for (int j = 0; j < hd; j++) o[j] *= inv;
+}
+
 // ================================================================
 // Chunked attention — tiled version supporting T_cache up to 256K.
 //
@@ -2379,19 +2396,21 @@ void wubu_cuda_chunked_attn_fp16(cublasHandle_t handle, cudaStream_t stream,
     float *d_attn_out = (float*)d_Q_chunk; // reuse Q buffer for attention output
 
     // Scratch partitioning
-    __half *d_Q_h = (__half *)d_scratch_hp;  // [n_q * hd] — FP16 Q
-    __half *d_score_h = d_Q_h + n_q * hd;    // [ATTEN_TILE * C] — FP16 scores tile
+    /* Qh holds ALL C tokens ([C][q_dim] FP16) — it used to hold one token
+     * and GemmEx B read token>0 rows out of the score scratch. */
+    __half *d_Q_h = (__half *)d_scratch_hp;  // [C * q_dim] — FP16 Q
+    __half *d_score_h = d_Q_h + (size_t)C * q_dim;    // [ATTEN_TILE * C] — FP16 scores tile
 
     float *d_scores_tile = d_score_scratch;  // [n_q, C, ATTEN_TILE] scores
     float *d_M = d_scores_tile + (size_t)n_q * ATTEN_TILE * C;
     float *d_L = d_M + (size_t)C * n_q;
 
     int block = 256;
-    int grid_q = (n_q * hd + block - 1) / block;
+    int grid_q = ((size_t)C * q_dim + block - 1) / block;
 
     if (T_cache <= ATTEN_TILE) {
         // DIRECT: convert Q→FP16, use batched GemmEx for scores and V
-        f32_to_f16_kernel<<<grid_q, block, 0, stream>>>(d_Q_chunk, d_Q_h, n_q * hd);
+        f32_to_f16_kernel<<<grid_q, block, 0, stream>>>(d_Q_chunk, d_Q_h, (size_t)C * q_dim);
 
         // Scores per FULL head h (the old per-h_kv loop computed only the
         // first head of each group — garbage for the other gs-1 heads).
@@ -2439,7 +2458,7 @@ void wubu_cuda_chunked_attn_fp16(cublasHandle_t handle, cudaStream_t stream,
         }
 
         // Convert Q to FP16 once
-        f32_to_f16_kernel<<<grid_q, block, 0, stream>>>(d_Q_chunk, d_Q_h, n_q * hd);
+        f32_to_f16_kernel<<<grid_q, block, 0, stream>>>(d_Q_chunk, d_Q_h, (size_t)C * q_dim);
 
         int n_tiles = (T_cache + ATTEN_TILE - 1) / ATTEN_TILE;
         // Sliding window: skip tiles before the window
@@ -2504,8 +2523,9 @@ void wubu_cuda_chunked_attn_fp16(cublasHandle_t handle, cudaStream_t stream,
         }  // end tile loop
 
         // Final rescale: attn_out *= 1/L via GPU kernel
+        /* M/L stored [hq][c] (M_hq above) — use the hq-layout normalize */
         {   int grid = (n_ml + block - 1) / block;
-            normalize_attn_kernel<<<grid, block, 0, stream>>>(d_attn_out_f32, d_L, n_ml, hd);
+            normalize_attn_hq_kernel<<<grid, block, 0, stream>>>(d_attn_out_f32, d_L, C, n_q, hd);
         }
     }
 
@@ -2588,7 +2608,11 @@ static void dequant_q4_0_tile_host(const uint8_t *d_blocks, int n_blocks,
             h_out[(size_t)b * 32 + 2 * i + 1] = __float2half((float)q1 * d);
         }
     }
-    cudaMemcpyAsync(d_out, h_out, elems * sizeof(__half), cudaMemcpyHostToDevice, stream);
+    /* Synchronous upload: h_out is a static buffer reused by the next
+     * tile call — an async copy would race the overwrite (corrupted
+     * K/V tiles, proven 2026-12-06: tile readback showed neighbor
+     * codes; CPU cos stuck at 0.958 for any C>~16). */
+    cudaMemcpy(d_out, h_out, elems * sizeof(__half), cudaMemcpyHostToDevice);
 }
 
 // Chunked attention with Q4_0 KV cache (dequant per tile → FP16 attention)
@@ -2663,7 +2687,7 @@ void wubu_cuda_chunked_attn_q4_0(cublasHandle_t handle, cudaStream_t stream,
                 CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT);
         }
     }
-    normalize_attn_kernel<<<(C*n_q+block-1)/block,block,0,stream>>>(d_O,d_L,C*n_q,hd);
+    normalize_attn_hq_kernel<<<(C*n_q+block-1)/block,block,0,stream>>>(d_O,d_L,C,n_q,hd);
     wubu_cuda_gqa_gate(d_O,d_gate_full,C,q_dim,stream);
     wubu_cuda_matmul(handle,d_O,C,q_dim,d_output_w,D_MODEL,d_out,1.0f,0.0f);
     cudaStreamSynchronize(stream);

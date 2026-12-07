@@ -1187,17 +1187,25 @@ void wubu_model_forward_from_embd(wubu_model_t *model,
                     float *gpu_z = (float*)malloc(sizeof(float) * N * VALUE_DIM);
                     int alloc_ok = (gpu_qkv && gpu_z);
                     if (alloc_ok) {
-                        // Batched SSM projection: all N tokens at once (avoids N*H2D/D2H overhead)
-                        wubu_model_gpu_ssm_project(model, l,
+                        // Batched SSM projection in chunk_sz sub-batches
+                        // (device scratch is one chunk; see ssm_project).
+                        // On failure fall back to full CPU projections —
+                        // never feed zero/garbage qkv/z to the recurrence.
+                        int proj_ok = wubu_model_gpu_ssm_project(model, l,
                             normed, N,
                             gpu_qkv, gpu_z, NULL);
-                        // Set GPU recurrence pointers so wubu_ssm_forward uses GPU
-                        wubu_gpu_set_ssm_hybrid(model->gpu_ctx, l, &layer->ssm);
-                        wubu_ssm_forward(normed, B, T, &layer->ssm,
-                            ssm_state, conv_state, attn_out, gpu_qkv, gpu_z, NULL);
-                        // Clear GPU pointers to avoid stale state
-                        layer->ssm.gpu_ssm_state = NULL;
-                        layer->ssm.gpu_stream    = NULL;
+                        if (proj_ok) {
+                            // Set GPU recurrence pointers so wubu_ssm_forward uses GPU
+                            wubu_gpu_set_ssm_hybrid(model->gpu_ctx, l, &layer->ssm);
+                            wubu_ssm_forward(normed, B, T, &layer->ssm,
+                                ssm_state, conv_state, attn_out, gpu_qkv, gpu_z, NULL);
+                            // Clear GPU pointers to avoid stale state
+                            layer->ssm.gpu_ssm_state = NULL;
+                            layer->ssm.gpu_stream    = NULL;
+                        } else {
+                            wubu_ssm_forward(normed, B, T, &layer->ssm,
+                                ssm_state, conv_state, attn_out, NULL, NULL, NULL);
+                        }
                     } else {
                         // Allocation failed, fall back to CPU
                         wubu_ssm_forward(normed, B, T, &layer->ssm,
@@ -1241,7 +1249,10 @@ void wubu_model_forward_from_embd(wubu_model_t *model,
             if (model->gpu_ctx) {
                 // Use cached GQA layer index to check if GPU attention is beneficial
                 int gqa_use_gpu = 0;
-                if (N > 1) gqa_use_gpu = 1;
+                /* GPU for ALL N incl. decode: prefill writes KV to the GPU
+                 * cache; CPU GQA decode would attend over its own empty
+                 * CPU cache (proven 2026-12-06: decode repeated token 561). */
+                gqa_use_gpu = 1;
                 if (gqa_use_gpu) {
                     // Batched GQA: process all tokens at once (avoids N*H2D/D2H overhead)
                     int chunk_sz = wubu_model_gpu_chunk_sz(model);

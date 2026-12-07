@@ -9,8 +9,11 @@
 #include <stdio.h>
 
 // The device-side constant the kernels read (via the WUBU_DIMS macro under
-// __CUDA_ARCH__). Defined exactly once, here: in CUDA, `extern __constant__`
-// at file scope IS the external-linkage definition.
+// __CUDA_ARCH__). Defined exactly once, here. NOTE: in this whole-program
+// (no -rdc) build the cross-TU __constant__ mirror does NOT reliably
+// register (cudaMemcpyToSymbol: "invalid device symbol"; device reads
+// see zeros — proven 2026-12-06). Kernels must take dims as PARAMETERS;
+// this mirror is retained only for TUs that already work with it.
 extern __constant__ wubu_dims_t WUBU_DIMS_DEV;
 
 /* This TU has no real kernels, so nvcc may emit no fatbin registration at

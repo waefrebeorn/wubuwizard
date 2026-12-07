@@ -211,6 +211,22 @@ heap corruption in SHARED batched prefill (CPU gen_text aborts too)
 at T in (601, 901] — 601 clean, 901+"double free or corruption"
 during layer-0 prefill, 1024 same. ASan bisect in flight
 (/tmp/gen_text_asan). GPU long first-token wrong until this lands.
+UPDATE 2026-12-07: LONG PREFILL CLOSED at 1024 tokens.
+(1) Heap bug: all_attn_w sized max_sparse=641 but written to
+attend_len — ASan pinpointed wubu_ssm.c:1597; fixed to total_kv.
+(2) SSM hybrid projections silently zero for C>chunk: ssm_project
+uploaded/matmul'ed all N tokens into chunk-sized device scratch;
+cudaMemcpy failed "invalid argument" (transfer > allocation).
+Now chunked sub-batches + failure propagates to CPU fallback.
+(3) RoPE called with (B=C,T=C): kernel enumerated C*C slots past
+chunk buffers — illegal access at C=256. Now (1,C).
+(4) Decode routed to CPU GQA (N>1 gate) while prefill KV lived in
+GPU cache — decode attended over empty CPU cache and repeated the
+last token. GPU GQA now serves all N incl. decode.
+Verified: FP16 x120 (1024 tok) token-exact vs CPU (369,310,1423,
+678,7932,13,561,7063); Q4_0 x35 exact; short exact both modes.
+Remaining for G13: prompts >1024 (gen_text cap), >4096 tiles,
+1M-context serving (DogukanUrker claim still unproven here).
 
 ### G14 — Multi-vendor Qwen4MoE parity (Maya v1.2.4 link)
 Evidence: post 2129650173135429742 (2026-12-06): Project Maya
@@ -295,8 +311,10 @@ fit; tier label and VRAM estimate disagree with the card.
 Brain-side requirement (already met by residency bounds): any
 profile this runner picks must fit measured free VRAM, tiers
 degrade to RAM/SSD (G3) instead of OOM.
-Status: OPEN (evidence-only for their router; brain-side gate
-WIRED 2026-12-06: wubu_vram_plan_make now consulted in
+Status: CLOSED brain-side 2026-12-06 (external router evidence
+stands as recorded). wubu_vram_plan_make consulted in
 wubu_model_gpu_init from cudaMemGetInfo — REFUSE declines GPU
-honestly to CPU, SHRINK clamps ctx. Measured FIT here: free
-7.26 GiB, resident weights est 2.04 GiB, Q4_0 KV 5.6 KiB/tok.)
+honestly to CPU, SHRINK clamps ctx, leftover budget sizes the
+residency pool (measured: FIT, free 7.26 GiB, weights 2.04 GiB,
+Q4_0 KV 5.6 KiB/tok, residency slots=3316). Verified live in
+gen_text_gpu init logs.

@@ -174,7 +174,7 @@ void wubu_cuda_precompute_rotary(int T, float *d_sincos, cudaStream_t stream);
 // Applies rotary to first ROTARY_DIM dimensions of each head.
 void wubu_cuda_apply_rotary_to_qk(float *d_Q, float *d_K,
     int B, int T, int n_q_heads, int n_kv_heads, int head_dim,
-    const float *d_sincos, cudaStream_t stream);
+    int rotary_dim, const float *d_sincos, cudaStream_t stream);
 
 // GQA attention only (assumes Q/K already RMSNorm'd)
 void wubu_cuda_gqa_attention_only(cublasHandle_t handle, cudaStream_t stream,
@@ -191,10 +191,10 @@ void wubu_cuda_gqa_gate(float *d_x, const float *d_Q_full,
 // ================================================================
 // Copy Q from fused [N, qdim*2] buffer to contiguous [N, qdim]
 void wubu_cuda_copy_q_from_fused(float *dst, const float *src,
-    int N, int qdim, cudaStream_t stream);
+    int N, int qdim, int head_dim, cudaStream_t stream);
 // Copy gate from fused [N, qdim*2] buffer to contiguous [N, qdim]
 void wubu_cuda_copy_gate_from_fused(float *dst, const float *src,
-    int N, int qdim, cudaStream_t stream);
+    int N, int qdim, int head_dim, cudaStream_t stream);
 
 // ================================================================
 // Chunked attention with persistent KV cache (256K-capable)

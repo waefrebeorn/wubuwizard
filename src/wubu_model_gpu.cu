@@ -104,6 +104,7 @@ typedef struct {
     // Scratch buffers (reusable, sized for one chunk)
     float *d_x;         // [chunk_sz, D_MODEL] input
     float *d_scr;       // [chunk_sz, q_dim*2] fused Q+gate
+    float *d_gate_scr;  // [chunk_sz, q_dim] extracted gate (must not alias d_scr)
     float *d_ktmp;      // [chunk_sz, kv_dim] K projection
     float *d_vtmp;      // [chunk_sz, kv_dim] V projection
     float *d_gout;      // [chunk_sz, D_MODEL] GQA output
@@ -201,17 +202,13 @@ static int gqa_layer_idx(const wubu_model_t *model, int l) {
 static void precompute_rotary_host(float *h_sc, int maxT) {
     for (int p = 0; p < maxT; p++) {
         for (int i = 0; i < ROTARY_DIM / 2; i++) {
-            // MRoPE sections: [11, 11, 10, 0] — each section restarts freq
-            int pair = i;
-            int offset_in_section;
-            if (pair < 11) {
-                offset_in_section = pair;                    // section 0: pairs 0..10
-            } else if (pair < 22) {
-                offset_in_section = pair - 11;               // section 1: pairs 11..21
-            } else {
-                offset_in_section = pair - 22;               // section 2: pairs 22..31
-            }
-            double freq = pow(ROPE_THETA, -2.0 * offset_in_section / ROTARY_DIM);
+            /* Standard RoPE frequencies (pair index i): freq = base^{-2i/N}.
+             * The CPU oracle (wubu_ssm.c IMRoPE block) uses exactly this and
+             * matches llama.cpp qwen4exp dumps (G2, layer cos >= 0.991); the
+             * previous MRoPE section-restart frequencies here diverged for
+             * pairs >= 11, growing with position (proven by dump bisect:
+             * token0 cos 0.987 decaying to 0.33 by token ~30 at C=61). */
+            double freq = pow(ROPE_THETA, -2.0 * i / ROTARY_DIM);
             double angle = (double)p * freq;
             h_sc[p * ROTARY_DIM + i * 2]     = (float)sin(angle);
             h_sc[p * ROTARY_DIM + i * 2 + 1] = (float)cos(angle);
@@ -542,6 +539,7 @@ int wubu_model_gpu_init(wubu_model_t *model, int max_ctx, int chunk_sz) {
     // Scratch buffers
     gpu->d_x = wubu_cuda_alloc((size_t)chunk_sz * gpu->d_model * sizeof(float));
     gpu->d_scr = wubu_cuda_alloc((size_t)chunk_sz * q_dim_x2 * sizeof(float));
+    gpu->d_gate_scr = wubu_cuda_alloc((size_t)chunk_sz * q_dim_x2 / 2 * sizeof(float));
     gpu->d_ktmp = wubu_cuda_alloc((size_t)chunk_sz * kv_dim * sizeof(float));
     gpu->d_vtmp = wubu_cuda_alloc((size_t)chunk_sz * kv_dim * sizeof(float));
     gpu->d_gout = wubu_cuda_alloc((size_t)chunk_sz * gpu->d_model * sizeof(float));
@@ -913,7 +911,11 @@ static void quant_q4_0_host(const float *in, int64_t n_elems, uint8_t *blocks) {
         float d = amax / 7.0f, id = 1.0f / d;
         { __half hd = __float2half(d); memcpy(ds, &hd, 2); }
         for (int i = 0; i < QK4_CACHE; i++) {
-            int q = (int)(xb[i] * id + 8.0f);
+            /* Round-to-nearest (llama.cpp Q4_0 semantics). Truncation here
+             * gave one-sided error (mean -d/2 per block): attention output
+             * cos stuck at 0.958 vs CPU for any C — proven 2026-12-06 by
+             * exact float32 replication of quantize+dequantize. */
+            int q = (int)lrintf(xb[i] * id) + 8;
             if (q < 0) q = 0; if (q > 15) q = 15;
             qs[i / 2] |= (uint8_t)(q << (4 * (i % 2)));
         }
@@ -958,8 +960,11 @@ int wubu_model_gpu_gqa_forward(wubu_model_t *model, int layer_idx,
     wubu_cuda_matmul(ch, gpu->d_x, C, gpu->d_model, gw->d_attn_v, kv_dim, gpu->d_vtmp, 1.0f, 0.0f);
 
     // === Extract Q and gate from fused ===
-    wubu_cuda_copy_q_from_fused(gpu->d_qtmp, gpu->d_scr, C, q_dim, st);
-    wubu_cuda_copy_gate_from_fused(gpu->d_scr, gpu->d_scr, C, q_dim, st);
+    wubu_cuda_copy_q_from_fused(gpu->d_qtmp, gpu->d_scr, C, q_dim, gpu->gqa_head_dim, st);
+    /* Gate extraction MUST NOT be in-place: dst[i] reads src[i+delta] with
+     * delta>0 — parallel threads clobber unread gate halves (proven by
+     * dump divergence at C>=61; argmax luck had hidden it at C=5). */
+    wubu_cuda_copy_gate_from_fused(gpu->d_gate_scr, gpu->d_scr, C, q_dim, gpu->gqa_head_dim, st);
 
     // === RMSNorm Q and K ===
     wubu_cuda_rms_norm_heads(C * gpu->gqa_q_heads, gpu->gqa_head_dim,
@@ -970,7 +975,11 @@ int wubu_model_gpu_gqa_forward(wubu_model_t *model, int layer_idx,
     // === Apply RoPE to Q and K ===
     int cache_start = gpu->cache_len[layer_idx];
     wubu_cuda_apply_rotary_to_qk(gpu->d_qtmp, gpu->d_ktmp,
-        C, C, gpu->gqa_q_heads, gpu->gqa_kv_heads, gpu->gqa_head_dim,
+        /* B=1, T=C: passing (C,C) made the kernel enumerate C*C token
+         * slots and write C^2*q_dim floats into chunk-sized buffers —
+         * illegal memory access at C=256 (proven 2026-12-06). */
+        1, C, gpu->gqa_q_heads, gpu->gqa_kv_heads, gpu->gqa_head_dim,
+        gpu->rotary_dim,
         gpu->d_sincos + (size_t)cache_start * gpu->rotary_dim, st);
 
     // === Append K, V to persistent cache (F32→Q4_0 or F32→FP16) ===
@@ -1025,15 +1034,17 @@ int wubu_model_gpu_gqa_forward(wubu_model_t *model, int layer_idx,
                         cudaMemcpyDeviceToHost, st);
         cudaStreamSynchronize(st);
         quant_q4_0_host(gpu->h_kv_stage, n_elems_k, gpu->h_q4_stage);
-        cudaMemcpyAsync((uint8_t*)gpu->d_k_cache[layer_idx] + cache_off, gpu->h_q4_stage,
-                        q4_bytes, cudaMemcpyHostToDevice, st);
+        /* Sync upload: h_q4_stage is reused for V next — async would race
+         * (K cache blocks overwritten by V quantize output). */
+        cudaMemcpy((uint8_t*)gpu->d_k_cache[layer_idx] + cache_off, gpu->h_q4_stage,
+                        q4_bytes, cudaMemcpyHostToDevice);
 
         cudaMemcpyAsync(gpu->h_kv_stage, gpu->d_vtmp, (size_t)n_elems_k * sizeof(float),
                         cudaMemcpyDeviceToHost, st);
         cudaStreamSynchronize(st);
         quant_q4_0_host(gpu->h_kv_stage, n_elems_k, gpu->h_q4_stage);
-        cudaMemcpyAsync((uint8_t*)gpu->d_v_cache[layer_idx] + cache_off, gpu->h_q4_stage,
-                        q4_bytes, cudaMemcpyHostToDevice, st);
+        cudaMemcpy((uint8_t*)gpu->d_v_cache[layer_idx] + cache_off, gpu->h_q4_stage,
+                        q4_bytes, cudaMemcpyHostToDevice);
 
         // Update cache length
         gpu->cache_len[layer_idx] = cache_start + C;
@@ -1044,7 +1055,7 @@ int wubu_model_gpu_gqa_forward(wubu_model_t *model, int layer_idx,
          * fail ("invalid device symbol" — proven 2026-12-06). */
         wubu_cuda_chunked_attn_q4_0(ch, st, C, cache_start + C,
             gpu->d_qtmp, gpu->d_k_cache[layer_idx], gpu->d_v_cache[layer_idx],
-            gpu->d_scr, gw->d_attn_out_w, gpu->d_gout, gpu->d_score_scr,
+            gpu->d_gate_scr, gw->d_attn_out_w, gpu->d_gout, gpu->d_score_scr,
             gpu->d_hp_scratch, gpu->attn_window);
     } else {
         // FP16 path: convert F32 K→FP16, write to cache
@@ -1068,7 +1079,7 @@ int wubu_model_gpu_gqa_forward(wubu_model_t *model, int layer_idx,
         // === Chunked attention (FP16 KV cache) with optional sliding window ===
         wubu_cuda_chunked_attn_fp16(ch, st, C, cache_start + C,
             gpu->d_qtmp, gpu->d_k_cache[layer_idx], gpu->d_v_cache[layer_idx],
-            gpu->d_scr, gw->d_attn_out_w, gpu->d_gout, gpu->d_score_scr,
+            gpu->d_gate_scr, gw->d_attn_out_w, gpu->d_gout, gpu->d_score_scr,
             gpu->d_hp_scratch, gpu->attn_window);
     }
 
@@ -1094,38 +1105,48 @@ int wubu_model_gpu_ssm_project(wubu_model_t *model, int layer_idx,
     if (!gpu || !gpu->initialized) return 0;
     if (!model->layers[layer_idx].is_ssm) return 0;
     if (model->layers[layer_idx].ssm.attn_qkv_weight_q == NULL) return 0;
+    if (!gpu->d_attn_qkv_q[layer_idx] || !gpu->d_attn_gate_q[layer_idx]) return 0;
 
     cudaStream_t st = gpu->stream;
+    const int chunk = gpu->chunk_sz > 0 ? gpu->chunk_sz : 256;
 
-    // Upload input to GPU
-    cudaMemcpyAsync(gpu->d_x, h_norm, (size_t)C * D_MODEL * sizeof(float),
-                    cudaMemcpyHostToDevice, st);
-
-    // === attn_qkv: quantized matmul (batched) ===
-    // x [C, D_MODEL] @ W_qkv [D_MODEL, CONV_DIM] → d_qkv [C, CONV_DIM]
-    wubu_cuda_quant_matmul_batched(gpu->d_x, C,
-        gpu->d_attn_qkv_q[layer_idx], gpu->ssm_qkv_type[layer_idx],
-        D_MODEL, CONV_DIM, gpu->d_ssm_qkv_out, st);
-
-    // === attn_gate: quantized matmul (batched) ===
-    // x [C, D_MODEL] @ W_gate [D_MODEL, VALUE_DIM] → d_z [C, VALUE_DIM]
-    wubu_cuda_quant_matmul_batched(gpu->d_x, C,
-        gpu->d_attn_gate_q[layer_idx], gpu->ssm_gate_type[layer_idx],
-        D_MODEL, VALUE_DIM, gpu->d_ssm_z_out, st);
-
-    // Both matmuls are enqueued on the same stream, so they run sequentially.
-    // One sync, then download both results.
+    /* Device scratch (d_x, d_ssm_qkv_out, d_ssm_z_out) is sized for ONE
+     * chunk, but the caller passes all N prefill tokens at once. Process
+     * in chunk_sz sub-batches: a single C-token upload exceeded the
+     * allocations and cudaMemcpy failed "invalid argument" (transfer
+     * size > allocation), silently leaving zero projections (proven
+     * 2026-12-06 at C=351 with chunk=256). */
+    for (int off = 0; off < C; off += chunk) {
+        int cc = C - off < chunk ? C - off : chunk;
+        if (cudaMemcpyAsync(gpu->d_x, h_norm + (size_t)off * D_MODEL,
+                            (size_t)cc * D_MODEL * sizeof(float),
+                            cudaMemcpyHostToDevice, st) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return 0;
+        }
+        if (!wubu_cuda_quant_matmul_batched(gpu->d_x, cc,
+                gpu->d_attn_qkv_q[layer_idx], gpu->ssm_qkv_type[layer_idx],
+                D_MODEL, CONV_DIM, gpu->d_ssm_qkv_out, st)) return 0;
+        if (!wubu_cuda_quant_matmul_batched(gpu->d_x, cc,
+                gpu->d_attn_gate_q[layer_idx], gpu->ssm_gate_type[layer_idx],
+                D_MODEL, VALUE_DIM, gpu->d_ssm_z_out, st)) return 0;
+        if (cudaMemcpyAsync(qkv_out + (size_t)off * CONV_DIM, gpu->d_ssm_qkv_out,
+                            (size_t)cc * CONV_DIM * sizeof(float),
+                            cudaMemcpyDeviceToHost, st) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return 0;
+        }
+        if (cudaMemcpyAsync(z_out + (size_t)off * VALUE_DIM, gpu->d_ssm_z_out,
+                            (size_t)cc * VALUE_DIM * sizeof(float),
+                            cudaMemcpyDeviceToHost, st) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return 0;
+        }
+    }
     cudaStreamSynchronize(st);
-
-    cudaMemcpyAsync(qkv_out, gpu->d_ssm_qkv_out, (size_t)C * CONV_DIM * sizeof(float),
-                    cudaMemcpyDeviceToHost, st);
-    cudaMemcpyAsync(z_out, gpu->d_ssm_z_out, (size_t)C * VALUE_DIM * sizeof(float),
-                    cudaMemcpyDeviceToHost, st);
-
-    // ssm_out projection not yet implemented on GPU (handled on CPU for now)
+    if (cudaGetLastError() != cudaSuccess) return 0;
+    /* ssm_out projection is CPU-handled (ssm_out_out unused), as before. */
     (void)ssm_out_out;
-
-    cudaStreamSynchronize(st);
     return 1;
 }
 
