@@ -300,6 +300,13 @@ on this part even post-race-fix (Dec nondeterminism gone; speed
 verdict unchanged). GU_GROUP chunking in in2_moe_batch likewise
 measured no-op (83.1s). Default path untouched; multi-position
 gate_up kernel remains the lever, union entry is not it.
+UPDATE 2026-12-07 (12): multi-position IQ2_XXS gate_up kernel
+LANDED (shaders/iq2_gemm_m.comp, slot 10, wubu_vk_iq2_group_m):
+decode-once-per-group w32 tile over MAXPOS=8 positions, F32 acts.
+Parity gate tools/test_iq2_gemm_m.c: relRMS ~1.2e-7 at n_pos
+1/3/8/9/17/64 vs float64 dequant reference. NOT yet wired into
+engine prefill (grouped path calling it per expert bucket is the
+next step); default path untouched, stinky+ratchet gates green.
 
 ### G8 — PLE n-gram injection unimplemented; KV codecs fp16-only
 Evidence: Qwen4 file carries ple_key/ple_value/ple_conv1d roles

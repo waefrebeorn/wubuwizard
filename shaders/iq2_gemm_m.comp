@@ -1,0 +1,195 @@
+#version 450
+// iq2_gemm_m.comp -- multi-position IQ2_XXS gate_up (F32 activations).
+// Position-tile adaptation of iq2_group_f32.comp after iq1s_gemm_m.comp:
+// decode each 32-group once into w32[32], dot against MAXPOS positions.
+#ifndef SPLIT
+#define SPLIT 4
+#endif
+#define ROWS_PER_WG 8
+layout(local_size_x = SPLIT * ROWS_PER_WG, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer Wpack  { uvec4 p4[]; };   /* 4 uvec4 = 64 B of qs per 256-block */
+layout(set = 0, binding = 1) readonly buffer Wd     { float wd[]; };   /* one f32 d per 256-block */
+layout(set = 0, binding = 2) readonly buffer A32    { float a32[]; };  /* F32 activations, positions contiguous */
+layout(set = 0, binding = 3) readonly buffer Ascale { float as_[]; };  /* bound for layout parity; F32 math ignores it */
+layout(set = 0, binding = 4) writeonly buffer Yout  { float y[]; };
+/* 256 grid entries, two 32-bit words each (little-endian halves of the uint64 in the C table). */
+const uint grid[512] = {
+    0x08080808u, 0x08080808u, 0x0808082Bu, 0x08080808u, 0x08081919u, 0x08080808u, 0x08082B08u, 0x08080808u,
+    0x08082B2Bu, 0x08080808u, 0x08190819u, 0x08080808u, 0x08191908u, 0x08080808u, 0x082B0808u, 0x08080808u,
+    0x082B082Bu, 0x08080808u, 0x082B2B08u, 0x08080808u, 0x082B2B2Bu, 0x08080808u, 0x19080819u, 0x08080808u,
+    0x19081908u, 0x08080808u, 0x19190808u, 0x08080808u, 0x19192B08u, 0x08080808u, 0x192B0819u, 0x08080808u,
+    0x192B1908u, 0x08080808u, 0x2B080808u, 0x08080808u, 0x2B08082Bu, 0x08080808u, 0x2B082B2Bu, 0x08080808u,
+    0x2B2B082Bu, 0x08080808u, 0x08080819u, 0x08080819u, 0x08081908u, 0x08080819u, 0x08190808u, 0x08080819u,
+    0x08191919u, 0x08080819u, 0x19080808u, 0x08080819u, 0x2B081908u, 0x08080819u, 0x2B192B08u, 0x08080819u,
+    0x08080808u, 0x0808082Bu, 0x0808082Bu, 0x0808082Bu, 0x082B082Bu, 0x0808082Bu, 0x2B08082Bu, 0x0808082Bu,
+    0x08080819u, 0x08081908u, 0x08081908u, 0x08081908u, 0x08190808u, 0x08081908u, 0x082B0819u, 0x08081908u,
+    0x082B1908u, 0x08081908u, 0x19080808u, 0x08081908u, 0x1908082Bu, 0x08081908u, 0x19082B08u, 0x08081908u,
+    0x192B0808u, 0x08081908u, 0x2B080819u, 0x08081908u, 0x2B081908u, 0x08081908u, 0x2B190808u, 0x08081908u,
+    0x2B2B1908u, 0x08081908u, 0x08080808u, 0x08081919u, 0x0808082Bu, 0x08081919u, 0x08082B08u, 0x08081919u,
+    0x082B0808u, 0x08081919u, 0x1908192Bu, 0x08081919u, 0x192B2B19u, 0x08081919u, 0x2B080808u, 0x08081919u,
+    0x2B190819u, 0x08081919u, 0x08082B19u, 0x0808192Bu, 0x08190808u, 0x0808192Bu, 0x19080808u, 0x0808192Bu,
+    0x2B081908u, 0x0808192Bu, 0x2B2B1908u, 0x0808192Bu, 0x08080808u, 0x08082B08u, 0x08081919u, 0x08082B08u,
+    0x08082B08u, 0x08082B08u, 0x08191908u, 0x08082B08u, 0x082B2B08u, 0x08082B08u, 0x19080819u, 0x08082B08u,
+    0x19081908u, 0x08082B08u, 0x19190808u, 0x08082B08u, 0x1919082Bu, 0x08082B08u, 0x2B082B08u, 0x08082B08u,
+    0x08081908u, 0x08082B19u, 0x19080808u, 0x08082B19u, 0x0808082Bu, 0x08082B2Bu, 0x08191908u, 0x08082B2Bu,
+    0x08080819u, 0x08190808u, 0x08081908u, 0x08190808u, 0x08190808u, 0x08190808u, 0x082B0819u, 0x08190808u,
+    0x19080808u, 0x08190808u, 0x192B0808u, 0x08190808u, 0x2B081908u, 0x08190808u, 0x2B190808u, 0x08190808u,
+    0x2B191919u, 0x08190808u, 0x08080808u, 0x08190819u, 0x08082B08u, 0x08190819u, 0x082B0808u, 0x08190819u,
+    0x19190808u, 0x08190819u, 0x19192B2Bu, 0x08190819u, 0x2B080808u, 0x08190819u, 0x082B1908u, 0x0819082Bu,
+    0x19081919u, 0x0819082Bu, 0x08080808u, 0x08191908u, 0x08082B08u, 0x08191908u, 0x082B0808u, 0x08191908u,
+    0x082B1919u, 0x08191908u, 0x19082B19u, 0x08191908u, 0x2B080808u, 0x08191908u, 0x08192B08u, 0x08191919u,
+    0x192B082Bu, 0x08191919u, 0x08080808u, 0x0819192Bu, 0x0819192Bu, 0x0819192Bu, 0x08080819u, 0x08192B08u,
+    0x08081908u, 0x08192B08u, 0x08190808u, 0x08192B08u, 0x19080808u, 0x08192B08u, 0x2B080819u, 0x08192B08u,
+    0x08080808u, 0x08192B19u, 0x08081919u, 0x08192B19u, 0x2B2B0808u, 0x08192B19u, 0x19190819u, 0x08192B2Bu,
+    0x08080808u, 0x082B0808u, 0x0808082Bu, 0x082B0808u, 0x08082B2Bu, 0x082B0808u, 0x19081908u, 0x082B0808u,
+    0x192B0819u, 0x082B0808u, 0x2B080808u, 0x082B0808u, 0x2B08082Bu, 0x082B0808u, 0x082B2B19u, 0x082B0819u,
+    0x19082B08u, 0x082B0819u, 0x08080808u, 0x082B082Bu, 0x0808082Bu, 0x082B082Bu, 0x08080819u, 0x082B1908u,
+    0x08081908u, 0x082B1908u, 0x08190808u, 0x082B1908u, 0x19080808u, 0x082B1908u, 0x1919192Bu, 0x082B1908u,
+    0x08080808u, 0x082B1919u, 0x19080819u, 0x082B1919u, 0x192B1908u, 0x082B1919u, 0x2B190808u, 0x082B192Bu,
+    0x08082B08u, 0x082B2B08u, 0x082B0808u, 0x082B2B08u, 0x2B191908u, 0x082B2B08u, 0x19081908u, 0x082B2B2Bu,
+    0x08080819u, 0x19080808u, 0x08081908u, 0x19080808u, 0x08190808u, 0x19080808u, 0x08192B08u, 0x19080808u,
+    0x082B0819u, 0x19080808u, 0x082B1908u, 0x19080808u, 0x19080808u, 0x19080808u, 0x19082B08u, 0x19080808u,
+    0x1919192Bu, 0x19080808u, 0x192B0808u, 0x19080808u, 0x2B080819u, 0x19080808u, 0x2B081908u, 0x19080808u,
+    0x2B190808u, 0x19080808u, 0x08080808u, 0x19080819u, 0x082B0808u, 0x19080819u, 0x192B0819u, 0x19080819u,
+    0x2B080808u, 0x19080819u, 0x2B081919u, 0x19080819u, 0x08080819u, 0x1908082Bu, 0x08190808u, 0x1908082Bu,
+    0x19082B08u, 0x1908082Bu, 0x1919192Bu, 0x1908082Bu, 0x192B2B08u, 0x1908082Bu, 0x08080808u, 0x19081908u,
+    0x08082B08u, 0x19081908u, 0x082B0808u, 0x19081908u, 0x2B080808u, 0x19081908u, 0x2B192B19u, 0x19081908u,
+    0x0819082Bu, 0x19081919u, 0x082B1908u, 0x19081919u, 0x08080808u, 0x1908192Bu, 0x08080819u, 0x19082B08u,
+    0x08081908u, 0x19082B08u, 0x08190808u, 0x19082B08u, 0x19080808u, 0x19082B08u, 0x19081919u, 0x19082B08u,
+    0x08080808u, 0x19082B19u, 0x19192B08u, 0x19082B19u, 0x192B0819u, 0x19082B19u, 0x2B08082Bu, 0x19082B19u,
+    0x19081919u, 0x19082B2Bu, 0x2B190808u, 0x19082B2Bu, 0x08080808u, 0x19190808u, 0x08082B08u, 0x19190808u,
+    0x08190819u, 0x19190808u, 0x08192B19u, 0x19190808u, 0x082B0808u, 0x19190808u, 0x2B080808u, 0x19190808u,
+    0x2B082B08u, 0x19190808u, 0x08081908u, 0x19190819u, 0x1908082Bu, 0x19190819u, 0x2B2B1908u, 0x19190819u,
+    0x2B190819u, 0x1919082Bu, 0x2B190808u, 0x19191908u, 0x2B19082Bu, 0x19191908u, 0x08082B2Bu, 0x19191919u,
+    0x08080819u, 0x1919192Bu, 0x19191908u, 0x1919192Bu, 0x08080808u, 0x19192B08u, 0x08190819u, 0x19192B08u,
+    0x08192B19u, 0x19192B08u, 0x192B1908u, 0x19192B08u, 0x19080808u, 0x19192B19u, 0x08082B08u, 0x19192B2Bu,
+    0x08081908u, 0x192B0808u, 0x08190808u, 0x192B0808u, 0x19080808u, 0x192B0808u, 0x192B2B08u, 0x192B0808u,
+    0x08080808u, 0x192B0819u, 0x19191919u, 0x192B0819u, 0x08192B08u, 0x192B082Bu, 0x192B0808u, 0x192B082Bu,
+    0x08080808u, 0x192B1908u, 0x08081919u, 0x192B1908u, 0x08190808u, 0x192B1919u, 0x0819082Bu, 0x192B1919u,
+    0x2B081908u, 0x192B1919u, 0x1908082Bu, 0x192B2B08u, 0x08080808u, 0x2B080808u, 0x0808082Bu, 0x2B080808u,
+    0x08082B2Bu, 0x2B080808u, 0x19080819u, 0x2B080808u, 0x2B08082Bu, 0x2B080808u, 0x08081908u, 0x2B080819u,
+    0x08192B08u, 0x2B080819u, 0x19080808u, 0x2B080819u, 0x08190819u, 0x2B08082Bu, 0x08080819u, 0x2B081908u,
+    0x08081908u, 0x2B081908u, 0x08190808u, 0x2B081908u, 0x08191919u, 0x2B081908u, 0x19080808u, 0x2B081908u,
+    0x192B0808u, 0x2B081908u, 0x08080808u, 0x2B081919u, 0x1908192Bu, 0x2B081919u, 0x2B191908u, 0x2B081919u,
+    0x08082B19u, 0x2B08192Bu, 0x19080808u, 0x2B08192Bu, 0x192B0808u, 0x2B08192Bu, 0x0808082Bu, 0x2B082B08u,
+    0x08081908u, 0x2B082B19u, 0x08190819u, 0x2B082B2Bu, 0x08081908u, 0x2B190808u, 0x08190808u, 0x2B190808u,
+    0x082B1908u, 0x2B190808u, 0x19080808u, 0x2B190808u, 0x2B2B0819u, 0x2B190808u, 0x0819192Bu, 0x2B190819u,
+    0x2B080808u, 0x2B190819u, 0x19081919u, 0x2B19082Bu, 0x08080808u, 0x2B191908u, 0x082B082Bu, 0x2B191908u,
+    0x19081908u, 0x2B191908u, 0x19190819u, 0x2B191919u, 0x2B080819u, 0x2B192B08u, 0x082B0808u, 0x2B192B19u,
+    0x0808082Bu, 0x2B2B0808u, 0x19190808u, 0x2B2B0808u, 0x2B081919u, 0x2B2B0808u, 0x08082B19u, 0x2B2B0819u,
+    0x08080808u, 0x2B2B082Bu, 0x08192B08u, 0x2B2B1908u, 0x19190808u, 0x2B2B2B08u, 0x08081908u, 0x2B2B2B19u,
+};
+
+/* 128 packed sign codes, four per word; byte c of the set is ksigns_iq2xs[c]. */
+const uint signs[32] = {
+    0x03828100u, 0x87060584u, 0x8B0A0988u, 0x0F8E8D0Cu, 0x93121190u, 0x17969514u, 0x1B9A9918u, 0x9F1E1D9Cu,
+    0xA32221A0u, 0x27A6A524u, 0x2BAAA928u, 0xAF2E2DACu, 0x33B2B130u, 0xB73635B4u, 0xBB3A39B8u, 0x3FBEBD3Cu,
+    0xC34241C0u, 0x47C6C544u, 0x4BCAC948u, 0xCF4E4DCCu, 0x53D2D150u, 0xD75655D4u, 0xDB5A59D8u, 0x5FDEDD5Cu,
+    0x63E2E160u, 0xE76665E4u, 0xEB6A69E8u, 0x6FEEED6Cu, 0xF37271F0u, 0x77F6F574u, 0x7BFAF978u, 0xFF7E7DFCu,
+};
+
+shared uint sgrid[512];
+shared uint ssigns[32];
+
+/* Load the tables once per workgroup. Dynamic indexing into a `const` array is not a constant-memory access: the first
+ * version did that and measured 9.52 GB/s. */
+void load_tables(uint tid, uint n) {
+    for (uint i = tid; i < 512u; i += n) sgrid[i] = grid[i];
+    for (uint i = tid; i < 32u; i += n) ssigns[i] = signs[i];
+}
+/* iq2_gemm_m.comp -- MULTI-POSITION IQ2_XXS gate_up kernel (F32 activations).
+ * Adapted from iq2_group_f32.comp (per-entry) with the position-tile structure of
+ * iq1s_gemm_m.comp: each 32-weight group is decoded ONCE into w32[32] floats and
+ * dotted against MAXPOS positions' activations, so one slab read serves every
+ * position in the tile. Bindings match iq2_group_f32 (0 w, 1 wd, 2 a32, 3 ascale
+ * [bound, unused by the F32 math], 4 y, 5 expo row-bases). PC4 contract mirrors
+ * iq1s_gemm_m: {n_out, nblk, n_exps, n_pos, astride, asstride, ystride}; astride is
+ * in FLOATS between positions (n_in), ystride = n_pos*n_out, expo top byte must be 0
+ * (position base comes from the tile loop, unlike np's packed chunk offset). */
+#ifndef SPLIT
+#define SPLIT 4
+#endif
+#define ROWS_PER_WG 8
+#ifndef MAXPOS
+#define MAXPOS 8
+#endif
+layout(local_size_x = SPLIT * ROWS_PER_WG, local_size_y = 1, local_size_z = 1) in;
+
+/* bindings 0..4 + expo/pc declared with the shared header above (body follows) */
+layout(set = 0, binding = 5) readonly buffer Expo   { uint expo[]; };
+
+layout(push_constant) uniform PC4 { uint n_out; uint nblk; uint n_exps; uint n_pos; uint astride; uint asstride; uint ystride; } pc4;
+
+shared float red[ROWS_PER_WG][SPLIT][MAXPOS];
+
+/* One 8-weight sub-group contribution for position m: weights w32 (already decoded,
+ * db folded) dotted with a32[l*8 .. l*8+7] of that position. */
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    load_tables(tid, SPLIT * ROWS_PER_WG);
+    barrier();
+    const uint per = (pc4.n_out + uint(ROWS_PER_WG) - 1u) / uint(ROWS_PER_WG);
+    const uint ex  = gl_WorkGroupID.x / per;
+    const uint row = (gl_WorkGroupID.x % per) * uint(ROWS_PER_WG) + tid / uint(SPLIT);
+    if (row >= pc4.n_out) { return; }
+    const uint lane = tid % uint(SPLIT);
+    const uint nblk = pc4.nblk;
+    const uint npos = pc4.n_pos;
+    const uint sbase = ((expo[ex] & 0xFFFFFFu) + row) * nblk;
+    const uint q = nblk / uint(SPLIT);
+    const uint b0 = lane * q;
+    const uint b1 = (lane == uint(SPLIT) - 1u) ? nblk : (lane + 1u) * q;
+
+    for (uint m0 = 0u; m0 < npos; m0 += uint(MAXPOS)) {
+        const uint nm = min(uint(MAXPOS), npos - m0);
+        float acc[MAXPOS];
+        for (uint m = 0u; m < nm; ++m) acc[m] = 0.0;
+        for (uint b = b0; b < b1; ++b) {
+            const uint wb = sbase + b;
+            const uint p4b = wb * 4u;
+            const uvec4 q0 = p4[p4b + 0u], q1 = p4[p4b + 1u], q2 = p4[p4b + 2u], q3 = p4[p4b + 3u];
+            const float d = wd[wb];
+            const uint g = b * 8u;   /* first 32-group index of this block */
+            for (uint ib = 0u; ib < 8u; ++ib) {
+                const uvec2 aux = (ib == 0u) ? q0.xy : (ib == 1u) ? q0.zw : (ib == 2u) ? q1.xy : (ib == 3u) ? q1.zw
+                                  : (ib == 4u) ? q2.xy : (ib == 5u) ? q2.zw : (ib == 6u) ? q3.xy : q3.zw;
+                const float db = d * (0.5 + float(aux.y >> 28u)) * 0.25;
+                /* decode the 32 weights of this group once: 4 sub-groups of 8 */
+                float w32[32];
+                for (uint l = 0u; l < 4u; ++l) {
+                    const uint gi = (aux.x >> (8u * l)) & 0xFFu;
+                    const uint scode = (aux.y >> (7u * l)) & 0x7Fu;
+                    const uint g0 = sgrid[gi * 2u];
+                    const uint g1 = sgrid[gi * 2u + 1u];
+                    const uint s = (ssigns[scode >> 2u] >> ((scode & 3u) * 8u)) & 0xFFu;
+                    for (uint j = 0u; j < 4u; ++j) {
+                        const int m0s = -int((s >> j) & 1u);
+                        const int wv0 = int((g0 >> (8u * j)) & 0xFFu);
+                        w32[l * 8u + j] = float((wv0 ^ m0s) - m0s) * db;
+                        const int m1s = -int((s >> (j + 4u)) & 1u);
+                        const int wv1 = int((g1 >> (8u * j)) & 0xFFu);
+                        w32[l * 8u + 4u + j] = float((wv1 ^ m1s) - m1s) * db;
+                    }
+                }
+                const uint ab = (g + ib) * 32u;   /* first activation float of this group */
+                const uint ebase = ex * npos * pc4.astride;   /* xs layout is [expert][pos][n_in] */
+                for (uint m = 0u; m < nm; ++m) {
+                    const uint base = ab + ebase + (m0 + m) * pc4.astride;
+                    float t = 0.0;
+                    for (uint j = 0u; j < 32u; ++j) t = fma(w32[j], a32[base + j], t);
+                    acc[m] += t;
+                }
+            }
+        }
+        for (uint m = 0u; m < nm; ++m) red[tid / uint(SPLIT)][lane][m] = acc[m];
+        barrier();
+        if (lane == 0u) {
+            for (uint m = 0u; m < nm; ++m) {
+                float s = 0.0;
+                for (uint i = 0u; i < uint(SPLIT); ++i) s += red[tid / uint(SPLIT)][i][m];
+                y[(m0 + m) * pc4.ystride + ex * pc4.n_out + row] = s;
+            }
+        }
+        barrier();
+    }
+}

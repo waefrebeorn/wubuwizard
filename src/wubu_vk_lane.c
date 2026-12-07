@@ -32,7 +32,6 @@
  * 4 MB host-cached in, 4 MB device-local. The output buffer (VK_LANE_MAX_ROWS*4*VK_MULTI_MAX = 10.5 MB) already covers
  * 113 positions x 8 experts x 2304 outputs, so only the input pair needs the multiplier. */
 #define VK_LANE_POS_SHARE 8
-#define VK_LANE_MAX_POS   256            /* positions (tokens) one union launch may serve; the expo word packs the position into its top 8 bits (<< 24), so 256 is the encoding's limit, not a tuning knob */
 #define VK_LANE_MAX_ENTRIES (VK_LANE_MAX_EXPS * VK_LANE_MAX_POS)   /* expert entries in a union launch */
 /* Payload words and source bytes per 256-weight block, indexed by the format's slot. The card reads the block as it
  * sits in the file: no dequantise, no re-quantise, so the bytes moved are the bytes the file has. */
@@ -66,7 +65,7 @@ __attribute__((destructor)) static void ts_at_exit(void) {
                         g_ts_n, g_ts_ns / 1e9, g_ts_ns / 1e3 / (double) g_ts_n);
 }
 
-#define IQ_SLOTS 10   /* one owner for the slot count (table below; g_iq_slot counter sizes from it) */
+#define IQ_SLOTS 11   /* +1: iq2m multi-position IQ2_XXS gate_up (iq2_gemm_m) */   /* one owner for the slot count (table below; g_iq_slot counter sizes from it) */
 static const iq_slot_t iq_slots[IQ_SLOTS] = {
     { "iq2",    GGML_TYPE_IQ2_XXS, 16, 8, "shaders/iq2_group.spv",     "shaders/iq2_group_np.spv"   },
     { "iq2xs",  GGML_TYPE_IQ2_XS,  16, 8, "shaders/iq2xs_group.spv",   "shaders/iq2xs_group_np.spv" },
@@ -78,6 +77,7 @@ static const iq_slot_t iq_slots[IQ_SLOTS] = {
     { "nvfp4m", GGML_TYPE_NVFP4,    8, 8, "shaders/nvfp4_gemm_m.spv",  NULL                         },
     { "iq3xxs", GGML_TYPE_IQ3_XXS, 24, 8, "shaders/iq3xxs_group.spv", NULL },   /* 96 B payload: qs[64] + aux[8] */
     { "iq4xs",  GGML_TYPE_IQ4_XS,  32, 8, "shaders/iq4xs_group_f32.spv", "shaders/iq4xs_group_f32.spv" },   /* LM head: qs[128] words; dl in ws (dstride 8) */
+    { "iq2m",   GGML_TYPE_IQ2_XXS, 16, 8, "shaders/iq2_gemm_m.spv",    NULL                         },   /* multi-position gate_up: decode once, MAXPOS positions per tile */
 };
 /* Derived, never restated: the widest push-constant block any slot reads, as bytes. Every group layout must cover this or
  * a shader reads past the declared range -- undefined behaviour the driver has been papering over. */
@@ -119,7 +119,7 @@ static int iq_slot(int ty) {
 int wubu_vk_iq_supports(int ty) { return iq_slot(ty) >= 0; }
 
 static int iq_slot_m(int ty) {
-    switch (ty) { case GGML_TYPE_Q2_0: return 5; case GGML_TYPE_NVFP4: return 7; default: return iq_slot(ty); }
+    switch (ty) { case GGML_TYPE_Q2_0: return 5; case GGML_TYPE_NVFP4: return 7; case GGML_TYPE_IQ2_XXS: return 10; default: return iq_slot(ty); }
 }
 
 static double vk_now(void) {
@@ -1160,6 +1160,24 @@ static void write_set_g(VkDescriptorSet ds, VkBuffer w, VkBuffer ws) {
     VkDescriptorBufferInfo dbi[6] = {
         { w, 0, VK_WHOLE_SIZE }, { ws, 0, VK_WHOLE_SIZE },
         { L.dact, 0, VK_WHOLE_SIZE }, { L.dacts, 0, VK_WHOLE_SIZE }, { L.out, 0, VK_WHOLE_SIZE },
+        { L.expo, 0, VK_WHOLE_SIZE }
+    };
+    VkWriteDescriptorSet wr[6];
+    memset(wr, 0, sizeof wr);
+    for (int i = 0; i < 6; ++i) {
+        wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        wr[i].dstSet = ds; wr[i].dstBinding = (uint32_t) i; wr[i].descriptorCount = 1;
+        wr[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wr[i].pBufferInfo = &dbi[i];
+    }
+    vkUpdateDescriptorSets(L.dev, 6, wr, 0, NULL);
+}
+
+/* write_set_g twin with the STAGED dxq activation buffer at binding 2 (iq2_gemm_m stages
+ * per-expert position tiles into L.dxq; L.dact is sized for the union's int8/f32 staging). */
+static void write_set_g_dxq(VkDescriptorSet ds, VkBuffer w, VkBuffer ws) {
+    VkDescriptorBufferInfo dbi[6] = {
+        { w, 0, VK_WHOLE_SIZE }, { ws, 0, VK_WHOLE_SIZE },
+        { L.dxq, 0, VK_WHOLE_SIZE }, { L.dacts, 0, VK_WHOLE_SIZE }, { L.out, 0, VK_WHOLE_SIZE },
         { L.expo, 0, VK_WHOLE_SIZE }
     };
     VkWriteDescriptorSet wr[6];
@@ -2254,6 +2272,82 @@ int wubu_vk_q20_group_m(int64_t id, const void *rows, int n_rows_total, int n_in
     L.iq_dispatch_s += vk_now() - tw;
     memcpy(ys, L.out_map, (size_t) n_exps * (size_t) n_pos * (size_t) n_out * sizeof(float));
     entry_unpin(e); return 0;
+}
+
+/* Multi-position IQ2_XXS gate_up (shaders/iq2_gemm_m.spv, slot 10): xs is [n_exps][n_pos][n_in]
+ * f32 (each expert's tokens gathered), ys is [n_pos][n_exps][n_out]. One slab read serves all
+ * positions in a tile. Caller holds NO lock; the wrapper serializes on the lane mutex. */
+static int wubu_vk_iq2_group_m_inner(int64_t id, const void *rows, int n_rows_total, int n_in,
+                                     const int *idx, int n_exps, int n_out, int n_pos,
+                                     const float *xs, float *ys)
+{
+    if (!wubu_vk_ready()) return -1;
+    if (n_exps <= 0 || n_exps > VK_LANE_MAX_EXPS || n_in <= 0 || (n_in % gguf_block_elems(GGML_TYPE_IQ2_XXS)) != 0 || n_in > VK_LANE_MAX_IN) return -2;
+    if (n_out <= 0 || n_rows_total < n_out) return -3;
+    if (n_pos <= 0 || n_pos > 4096) return -12;
+    if ((size_t) n_exps * (size_t) n_out > (size_t) VK_LANE_MAX_ROWS) return -4;
+    if ((size_t) n_exps * (size_t) n_pos * (size_t) n_in > (size_t) VK_LANE_MAX_EXPS * (size_t) VK_LANE_MAX_IN * VK_LANE_POS_SHARE) return -12;
+    if ((size_t) n_exps * (size_t) n_pos * (size_t) n_out > (size_t) VK_LANE_MAX_ROWS * VK_MULTI_MAX) return -12;
+    if (L.iq_pending) return -5;
+    if (!xs || !ys) return -13;
+    for (int i = 0; i < n_exps; ++i) {
+        if (idx[i] < 0 || idx[i] >= n_rows_total / n_out) return -7;
+        L.expo_map[i] = (uint32_t) (idx[i] * n_out);   /* row base; top byte (position) stays 0 in this contract */
+    }
+    const int nblk = n_in / gguf_block_elems(GGML_TYPE_IQ2_XXS);
+    const double t0 = vk_now();
+    memcpy(L.xq_map, xs, (size_t) n_exps * (size_t) n_pos * (size_t) n_in * sizeof(float));
+    entry *e = cache_get_pinned(id);
+    if (!e) { e = cache_upload_iq(id, rows, GGML_TYPE_IQ2_XXS, n_rows_total, n_in); if (e) entry_pin(e); }
+    if (!e || e->ty != GGML_TYPE_IQ2_XXS || e->n_in != n_in || e->n_rows != n_rows_total) { if (e) entry_unpin(e); return -8; }
+    L.q_fill += vk_now() - t0;
+    VkPipeline pipe = pipe_for(iq_slot_m(GGML_TYPE_IQ2_XXS));
+    if (pipe == VK_NULL_HANDLE) { entry_unpin(e); return -9; }
+    write_set_g_dxq(e->dsg, e->w, e->ws);   /* dxq activations for THIS kernel, whatever uploaded the entry */
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    vkBeginCommandBuffer(L.cb, &bi);
+    {   const VkBufferCopy ca = { 0, 0, (VkDeviceSize) n_exps * (VkDeviceSize) n_pos * (VkDeviceSize) n_in * 4u };
+        vkCmdCopyBuffer(L.cb, L.xq, L.dxq, 1, &ca);
+        VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(L.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 1, &mb, 0, NULL, 0, NULL);
+    }
+    const uint32_t per = (uint32_t) ((n_out + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG);
+    const uint32_t groups = (uint32_t) n_exps * per;
+    vkCmdBindPipeline(L.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    vkCmdBindDescriptorSets(L.cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.plg, 0, 1, &e->dsg, 0, NULL);
+    {   struct { uint32_t n_out, nblk_, n_exps, n_pos_, astride, asstride, ystride; } pc =
+            { (uint32_t) n_out, (uint32_t) nblk, (uint32_t) n_exps, (uint32_t) n_pos,
+              (uint32_t) n_in, 0u, (uint32_t) (n_exps * n_out) };
+        vkCmdPushConstants(L.cb, L.plg, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
+    vkCmdDispatch(L.cb, groups, 1, 1);
+    vkEndCommandBuffer(L.cb);
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1; si.pCommandBuffers = &L.cb;
+    const double tw = vk_now();
+    ++g_vk_subs; if (vk_submit_locked(&si, L.fence) != VK_SUCCESS) { entry_unpin(e); return -10; }
+    if (vk_counted_wait(L.dev, 1, &L.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) { entry_unpin(e); return -11; }
+    vkResetFences(L.dev, 1, &L.fence);
+    {   VkMappedMemoryRange mr = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
+        mr.memory = L.outm; mr.offset = 0; mr.size = VK_WHOLE_SIZE;
+        vkInvalidateMappedMemoryRanges(L.dev, 1, &mr); }
+    L.iq_dispatch_s += vk_now() - tw;
+    memcpy(ys, L.out_map, (size_t) n_exps * (size_t) n_pos * (size_t) n_out * sizeof(float));
+    entry_unpin(e); return 0;
+}
+
+int wubu_vk_iq2_group_m(int64_t id, const void *rows, int n_rows_total, int n_in,
+                        const int *idx, int n_exps, int n_out, int n_pos,
+                        const float *xs, float *ys)
+{
+    if (t_iq_hold) return 0;   /* caller thread already owns an iq submission; decline to CPU */
+    pthread_mutex_lock(&g_vk_lane_mtx);
+    t_iq_hold = 1;
+    const int rc = wubu_vk_iq2_group_m_inner(id, rows, n_rows_total, n_in, idx, n_exps, n_out, n_pos, xs, ys);
+    t_iq_hold = 0;
+    pthread_mutex_unlock(&g_vk_lane_mtx);
+    return rc;
 }
 
 int wubu_vk_matvec(int64_t tensor_id, const void *rows, int ty, int n_rows, int n_in, const float *x, float *y) {

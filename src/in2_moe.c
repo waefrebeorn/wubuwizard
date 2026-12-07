@@ -1089,8 +1089,8 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
                     static int *s_ep = NULL; static int s_ep_cap = 0;
                     if (s_ep_cap < ne) { free(s_ep); s_ep = (int *) malloc(sizeof(int) * (size_t) ne); s_ep_cap = s_ep ? ne : 0; }
                     int ebase = 0;
-                    for (int tb = 0; tb < n_tok && rg_ > 0; tb += 256) {
-                        const int np = (n_tok - tb < 256) ? (n_tok - tb) : 256;
+                    for (int tb = 0; tb < n_tok && rg_ > 0; tb += VK_LANE_MAX_POS) {
+                        const int np = (n_tok - tb < VK_LANE_MAX_POS) ? (n_tok - tb) : VK_LANE_MAX_POS;
                         int eend = ebase;
                         while (eend < ne && mv_pos[eend] < tb + np) { s_ep[eend - ebase] = mv_pos[eend] - tb; ++eend; }
                         rg_ = wubu_vk_iq_group_union((int64_t) L->gate_up.file_offset,
@@ -1130,8 +1130,8 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
                 {   /* chunked at 256 entries (epos byte limit); mv_pos[i]==i here, so locals are chunk-relative */
                     static int *s_epd = NULL; static int s_epd_cap = 0;
                     if (s_epd_cap < mv_ne) { free(s_epd); s_epd = (int *) malloc(sizeof(int) * (size_t) mv_ne); s_epd_cap = s_epd ? mv_ne : 0; }
-                    for (int eb = 0; eb < mv_ne && rc2 > 0; eb += 256) {
-                        const int np = (mv_ne - eb < 256) ? (mv_ne - eb) : 256;
+                    for (int eb = 0; eb < mv_ne && rc2 > 0; eb += VK_LANE_MAX_POS) {
+                        const int np = (mv_ne - eb < VK_LANE_MAX_POS) ? (mv_ne - eb) : VK_LANE_MAX_POS;
                         for (int i2 = 0; i2 < np; ++i2) s_epd[i2] = i2;
                         rc2 = wubu_vk_iq_group_union((int64_t) L->down.file_offset,
                                 wubu_inkling2_map_ptr_n(ctx, &L->down, (size_t) dn_rows * (size_t) rb), mv_tyd,

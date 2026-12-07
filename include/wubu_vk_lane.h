@@ -35,6 +35,7 @@ enum {
 /* Lane row ceiling (the LM head is 201024 rows; also sizes lane staging). Owner: wubu_vk_lane.c;
  * engine dispatchers ask this fact instead of restating 320*1024. */
 #define VK_LANE_MAX_ROWS (320 * 1024)
+#define VK_LANE_MAX_POS 256   /* positions per union launch: expo packs position in its top byte */
 
 int wubu_vk_ready(void);
 
@@ -78,3 +79,8 @@ int wubu_vk_q20_group_m(int64_t id, const void *rows, int n_rows_total, int n_in
                         const float *xs, float *ys, int ty);
 int wubu_vk_q20_group(int64_t id, const void *rows, int n_rows_total, int n_in,
                       const int *idx, int n_exps, int n_out, const float *const *xs, float **ys);
+/* Multi-position IQ2_XXS gate_up (slot 10, shaders/iq2_gemm_m.comp): xs is [expert][pos][n_in] f32,
+ * ys is [pos][expert][n_out]. Returns 0 or negative. */
+int wubu_vk_iq2_group_m(int64_t id, const void *rows, int n_rows_total, int n_in,
+                        const int *idx, int n_exps, int n_out, int n_pos,
+                        const float *xs, float *ys);
