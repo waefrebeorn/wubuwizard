@@ -242,4 +242,8 @@ fit; tier label and VRAM estimate disagree with the card.
 Brain-side requirement (already met by residency bounds): any
 profile this runner picks must fit measured free VRAM, tiers
 degrade to RAM/SSD (G3) instead of OOM.
-Status: OPEN (evidence-only for their router; G3 is the fix).
+Status: OPEN (evidence-only for their router; brain-side gate
+WIRED 2026-12-06: wubu_vram_plan_make now consulted in
+wubu_model_gpu_init from cudaMemGetInfo — REFUSE declines GPU
+honestly to CPU, SHRINK clamps ctx. Measured FIT here: free
+7.26 GiB, resident weights est 2.04 GiB, Q4_0 KV 5.6 KiB/tok.)

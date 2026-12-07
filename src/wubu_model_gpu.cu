@@ -10,6 +10,7 @@
  */
 #include "wubu_model.h"
 #include <pthread.h>
+#include "wubu_vram_plan.h"
 #include "wubu_backend.h"
 #include "wubu_dims.h"
 #include "cuda_kernels.h"
@@ -274,6 +275,54 @@ int wubu_model_gpu_init(wubu_model_t *model, int max_ctx, int chunk_sz) {
     gpu->use_q4_0_kv_cache = (use_q4_0 != 0);
     printf("GPU: KV cache mode: %s (4:1 compression vs FP16)\n",
            gpu->use_q4_0_kv_cache ? "Q4_0" : "FP16");
+
+    /* VRAM gate (G12): plan from MEASURED free VRAM before any upload.
+     * Weights that must reside = SSM quantized uploads + GQA F32 uploads
+     * + 512 MiB slack (scratch/residency). REFUSE declines GPU honestly
+     * (caller falls back to CPU); SHRINK clamps max_ctx. */
+    {
+        size_t free_b = 0, total_b = 0;
+        if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b > 0) {
+            const int64_t kv_dim = (int64_t)gpu->gqa_kv_heads * gpu->gqa_head_dim;
+            const int64_t q_dim = (int64_t)gpu->gqa_q_heads * gpu->gqa_head_dim;
+            uint64_t weight_bytes = 512ull << 20;  /* slack: scratch + residency slots */
+            for (int l = 0; l < model->n_layers; l++) {
+                if (model->layers[l].is_ssm) {
+                    int ty = model->layers[l].ssm.attn_qkv_weight_type;
+                    weight_bytes += (uint64_t)gguf_raw_size(ty, (int64_t)gpu->conv_dim * gpu->d_model);
+                    weight_bytes += (uint64_t)gguf_raw_size(ty, (int64_t)gpu->d_inner * gpu->d_model);
+                    weight_bytes += (uint64_t)gguf_raw_size(ty, (int64_t)gpu->d_model * gpu->d_inner);
+                } else {
+                    weight_bytes += (uint64_t)(gpu->d_model * (2 * q_dim + 2 * kv_dim) + q_dim * gpu->d_model) * sizeof(float);
+                }
+            }
+            const uint64_t BPE_NUM = gpu->use_q4_0_kv_cache ? 18 : 64;  /* per 32 elems: Q4_0 18B, FP16 64B */
+            const uint64_t kv_per_token = (uint64_t)gpu->n_gqa_layers * (uint64_t)kv_dim * 2 * BPE_NUM / 32;
+            wubu_vram_plan_t plan;
+            if (wubu_vram_plan_make(total_b, free_b, weight_bytes, kv_per_token,
+                                    max_ctx, 0, &plan) == 0) {
+                printf("GPU: VRAM plan %s (free %.2f GiB, weights %.2f GiB, kv %.1f KiB/tok, ctx %d)\n",
+                       wubu_vram_plan_name(plan.decision),
+                       plan.measured_free_bytes / 1073741824.0,
+                       plan.weight_bytes / 1073741824.0,
+                       plan.kv_bytes_per_token / 1024.0, plan.allowed_ctx);
+                if (plan.wait_ms > 0)
+                    printf("GPU: VRAM nearly full — planner recommends waiting %d ms for recovery\n", plan.wait_ms);
+                if (plan.decision == WUBU_VRAM_PLAN_REFUSE) {
+                    fprintf(stderr, "GPU: VRAM plan REFUSE — declining GPU init (CPU path)\n");
+                    cublasDestroy(gpu->handle);
+                    cudaStreamDestroy(gpu->stream);
+                    free(gpu);
+                    return 0;
+                }
+                if (plan.decision == WUBU_VRAM_PLAN_SHRINK && plan.allowed_ctx > 0 && plan.allowed_ctx < max_ctx) {
+                    printf("GPU: VRAM plan SHRINK ctx %d -> %d\n", max_ctx, plan.allowed_ctx);
+                    max_ctx = plan.allowed_ctx;
+                    gpu->max_ctx = max_ctx;
+                }
+            }
+        }
+    }
 
     printf("GPU: model dims: D_MODEL=%d D_INNER=%d KEY_DIM=%d CONV_DIM=%d CONV_KERNEL=%d DT_RANK=%d\n",
            gpu->d_model, gpu->d_inner, gpu->key_dim, gpu->conv_dim, gpu->conv_kernel, gpu->dt_rank);
