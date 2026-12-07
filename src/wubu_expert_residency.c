@@ -6,8 +6,11 @@
 
 #include "wubu_expert_residency.h"
 
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#include <sys/syscall.h>
 
 int wubu_expert_residency_init(wubu_expert_residency_t *r, int slots,
                                int n_layers, int n_experts) {
@@ -63,22 +66,45 @@ static double residency_score(const wubu_expert_residency_t *r,
 }
 
 /* Pick a slot to (re)use for a new expert: a free slot if any, else the
- * lowest-score occupied slot not routed in the current call. On eviction
- * the victim's state is cleared (caller overwrites its device buffers
- * only after any in-flight use is fenced by stream ordering). */
-static int residency_pick_slot(wubu_expert_residency_t *r) {
+ * lowest-score occupied slot not routed in the current call. PENDING
+ * slots (prefetch memcpy in flight on another stream) are evicted only
+ * as a last resort and flagged via *was_pending: the caller MUST fence
+ * the prefetch stream before overwriting that slot's buffers. */
+static int residency_pick_slot(wubu_expert_residency_t *r, int *was_pending) {
     int victim = -1;
     double worst = 0.0;
+    if (was_pending) *was_pending = 0;
     for (int i = 0; i < r->n_slots; i++) {
         wubu_residency_slot_t *s = &r->slots[i];
-        if (s->state == WUBU_RESIDENCY_EMPTY) return i;
-        if (s->last_tick == r->tick) continue; /* routed this call: protected */
-        double sc = residency_score(r, s);
-        if (victim < 0 || sc < worst) {
-            victim = i;
-            worst = sc;
+        if (s->state == WUBU_RESIDENCY_EMPTY) {
+            if (getenv("WUBU_RESIDENCY_TRACE"))
+                fprintf(stderr, "PICK empty -> slot=%d (tick=%llu) tid=%ld slots=%p stride=%zu s0state=%d s1state=%d\n",
+                        i, (unsigned long long)r->tick, (long)syscall(SYS_gettid), (void*)r->slots,
+                        sizeof(wubu_residency_slot_t), r->slots[0].state, r->slots[1].state);
+            return i;
         }
     }
+    if (getenv("WUBU_RESIDENCY_TRACE"))
+        fprintf(stderr, "PICK empty-loop exhausted tick=%llu nslots=%d\n",
+                (unsigned long long)r->tick, r->n_slots);
+    for (int pass = 0; pass < 2; pass++) {
+        for (int i = 0; i < r->n_slots; i++) {
+            wubu_residency_slot_t *s = &r->slots[i];
+            int pending = (s->state == WUBU_RESIDENCY_PENDING);
+            if (pass == 0 && pending) continue;   /* prefer non-pending victims */
+            if (s->last_tick == r->tick) continue; /* routed this call: protected */
+            double sc = residency_score(r, s);
+            if (victim < 0 || sc < worst) {
+                victim = i;
+                worst = sc;
+                if (was_pending) *was_pending = pending;
+            }
+        }
+        if (victim >= 0) break;
+    }
+    if (getenv("WUBU_RESIDENCY_TRACE"))
+        fprintf(stderr, "PICK score -> victim=%d was_pending=%d tick=%llu\n",
+                victim, was_pending ? *was_pending : -1, (unsigned long long)r->tick);
     if (victim >= 0) r->evictions++;
     return victim;
 }
@@ -109,15 +135,26 @@ int wubu_expert_residency_route(wubu_expert_residency_t *r, int layer,
                 r->prefetch_hits++;
             }
         } else {
-            slot = residency_pick_slot(r);
+            int was_pending = 0;
+            slot = residency_pick_slot(r, &was_pending);
             if (slot < 0) return -1;
             wubu_residency_slot_t *s = &r->slots[slot];
+            if (getenv("WUBU_RESIDENCY_TRACE") && s->state != WUBU_RESIDENCY_EMPTY) {
+                int nempty = 0;
+                for (int q = 0; q < r->n_slots; q++)
+                    if (r->slots[q].state == WUBU_RESIDENCY_EMPTY) nempty++;
+                fprintf(stderr, "ROUTE EVICT slot=%d was L%d e%d state=%d -> L%d e%d tick=%llu nslots=%d nempty=%d\n",
+                        slot, s->layer, s->expert, (int)s->state, layer, e,
+                        (unsigned long long)r->tick, r->n_slots, nempty);
+            }
             s->layer = layer;
             s->expert = e;
             s->state = WUBU_RESIDENCY_PENDING;
             s->freq = 1;
             s->last_tick = r->tick;
-            miss = 1;
+            /* 3 = evicted an in-flight prefetch: caller fences the
+             * prefetch stream before uploading into this slot. */
+            miss = was_pending ? 3 : 1;
             r->misses++;
         }
         if (out_slot) out_slot[i] = slot;
@@ -156,7 +193,7 @@ int wubu_expert_residency_prefetch_reserve(wubu_expert_residency_t *r,
         return -1;
     slot = wubu_expert_residency_find(r, layer, expert);
     if (slot >= 0) return slot;
-    slot = residency_pick_slot(r);
+    slot = residency_pick_slot(r, NULL);
     if (slot < 0) return -1;
     wubu_residency_slot_t *s = &r->slots[slot];
     s->layer = layer;

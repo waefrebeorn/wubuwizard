@@ -68,7 +68,7 @@ void wubu_gpu_sync_ssm_state_to_cpu(void *gpu_ctx, int layer_idx,
 /* Run MoE experts via GPU kernel, replacing CPU quantized matmul loop.
  * Shared expert and router remain on CPU. Called per-token from
  * wubu_moe_forward's expert loop. */
-void wubu_model_gpu_moe_experts(const moe_weights_t *w,
+int wubu_model_gpu_moe_experts(const moe_weights_t *w,
     const float *x_s,
     const int *indices_s, const float *weights_s,
     float *expert_contribs,

@@ -33,11 +33,13 @@ extern "C" int wubu_gpu_moe_supports(int d_model, int d_ff) {
  * for future A/Bs. */
 #ifndef WUBU_MOE_GRID_CONSTANT
 static __device__ uint64_t d_iq2xxs_grid[256];
+static __device__ uint64_t d_iq2xs_grid[512];
 static __device__ uint8_t  d_ksigns_iq2xs[128];
 static __device__ uint8_t  d_kmask_iq2xs[8];
 static __device__ uint32_t d_iq3xxs_grid[256];
 #else
 static __constant__ uint64_t d_iq2xxs_grid[256];
+static __constant__ uint64_t d_iq2xs_grid[512];
 static __constant__ uint8_t  d_ksigns_iq2xs[128];
 static __constant__ uint8_t  d_kmask_iq2xs[8];
 static __constant__ uint32_t d_iq3xxs_grid[256];
@@ -45,6 +47,10 @@ static __constant__ uint32_t d_iq3xxs_grid[256];
 static const uint8_t h_kmask_iq2xs[8] = {1, 2, 4, 8, 16, 32, 64, 128};
 
 #include "iq2xxs_grid_data.inc"
+
+static const uint64_t h_iq2xs_grid[512] = {
+#include "iq2xs_grid.inc"
+};
 
 static const uint32_t h_iq3xxs_grid[256] = {
 #include "iq3xxs_grid.inc"
@@ -116,14 +122,44 @@ static __device__ float iq3_xxs_dot_q8(const uint8_t *iq, const int8_t *q8) {
     return d_iq * (float)bsum * 0.125f;
 }
 
+static __device__ float iq2_xs_dot_q8(const uint8_t *blk, const int8_t *q8) {
+    /* Mirrors CPU dequantize_iq2_xs_row (gguf_reader.c): 74B blocks,
+     * qs[32] uint16 (low 9 bits grid idx, top 7 sign-pattern idx),
+     * scales[8] two 4-bit sub-scales per 32-group. */
+    float d = d_f16_f32(*(const uint16_t *)blk);
+    const uint16_t *qs = (const uint16_t *)(blk + 2);
+    const uint8_t *scales = blk + 2 + 64;
+    float acc = 0.0f;
+    for (int ib32 = 0; ib32 < QK_K/32; ib32++) {
+        float db0 = d * (0.5f + (float)(scales[ib32] & 0xf)) * 0.25f;
+        float db1 = d * (0.5f + (float)(scales[ib32] >> 4)) * 0.25f;
+        for (int l = 0; l < 4; l++) {
+            uint16_t q = qs[4 * ib32 + l];
+            const uint8_t *grid = (const uint8_t *)(&d_iq2xs_grid[q & 511]);
+            uint8_t signs = d_ksigns_iq2xs[q >> 9];
+            float db = (l < 2) ? db0 : db1;
+            int32_t s = 0;
+            for (int j = 0; j < 8; j++) {
+                int32_t gv = (int32_t)(int8_t)grid[j];
+                if (signs & d_kmask_iq2xs[j]) gv = -gv;
+                s += gv * (int32_t)q8[ib32 * 32 + l * 8 + j];
+            }
+            acc += db * (float)s;
+        }
+    }
+    return acc;  // caller multiplies by d_q8 (same convention as iq2_xxs_dot_q8)
+}
+
 static __device__ float dot_q8(const uint8_t *blk, const int8_t *q8, int type) {
     if (type == GGML_TYPE_IQ2_XXS) return iq2_xxs_dot_q8(blk, q8);
+    if (type == GGML_TYPE_IQ2_XS)  return iq2_xs_dot_q8(blk, q8);
     if (type == GGML_TYPE_IQ3_XXS) return iq3_xxs_dot_q8(blk, q8);
     return 0.0f;
 }
 
 static __host__ __device__ int blk_sz_for_type(int type) {
     if (type == GGML_TYPE_IQ2_XXS) return 66;
+    if (type == GGML_TYPE_IQ2_XS)  return 74;
     if (type == GGML_TYPE_IQ3_XXS) return 98;
     if (type == GGML_TYPE_IQ4_XS)  return 136;
     return 66;
@@ -134,6 +170,7 @@ static __host__ __device__ int blk_sz_for_type(int type) {
 // ============================================================
 void wubu_gpu_moe_init(void) {
     cudaMemcpyToSymbol(d_iq2xxs_grid, h_iq2xxs_grid, sizeof(h_iq2xxs_grid));
+    cudaMemcpyToSymbol(d_iq2xs_grid, h_iq2xs_grid, sizeof(h_iq2xs_grid));
     cudaMemcpyToSymbol(d_ksigns_iq2xs, h_ksigns_iq2xs, sizeof(h_ksigns_iq2xs));
     cudaMemcpyToSymbol(d_kmask_iq2xs, h_kmask_iq2xs, sizeof(h_kmask_iq2xs));
     cudaMemcpyToSymbol(d_iq3xxs_grid, h_iq3xxs_grid, sizeof(h_iq3xxs_grid));

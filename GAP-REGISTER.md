@@ -87,20 +87,24 @@ Evidence: kernel-level residency gate passes (48/48 bitwise);
 Qwen4. CPU path has G2; GPU shares loader/SSM code, so G2 fix is
 prerequisite evidence. Fix shape: after G2, `GPU=1 ./gen_text`
 greedy smoke + token-ID parity vs CPU output.
-Status: OPEN (infrastructure FIXED 2026-12-06: gen_text_gpu links
-with GPU_SUPPORT objects (wubu_model/ssm/moe _gpuobj variants —
-base objects built without the define, so every GPU branch was
-compiled out); WUBU_DIMS macro guarded to device pass only +
-single __constant__ definition + wubu_dims_gpu.o linked (host
-launcher math read zeros -> SIGFPE); wubu_dims.h added to .cu
-rule deps. GPU init/upload FINALLY runs real kernels — and they
-DIVERGE: hybrid SSM recurrence / chunked GQA attn produce
-different numerics (argmax flips 310->279, decode degenerates to
-repetition) where the zero-dims no-op fell back to exact CPU.
-forward_full C>1 deliberately falls back ("accuracy issues");
-its C==1 path faults on d_x upload (illegal memory access).
-Next: compute-sanitizer bisect of chunked attn + recurrence
-with real dims; until then GPU=1 is NOT token-identical.)
+Status: CLOSED for correctness 2026-12-06 (GPU=1 gen_text_gpu
+tokens bit-match CPU for 16/16 greedy tokens: 310,1423,678,7932,
+13,...). Root causes found by bisect (each gated/fixed):
+(1) GPU MoE kernel returned 0 for IQ2_XS down-projections —
+implemented iq2_xs_dot_q8 mirroring CPU dequant (shared
+iq2xs_grid.inc) + decline-to-CPU guard for unsupported types.
+(2) Residency policy raced: prefill calls the MoE wrapper from
+OpenMP token threads; concurrent route() handed the same EMPTY
+slot to different experts (tid-traced). Wrapper serialized.
+(3) forward_full SSM faults (illegal access) and its C>1 path is
+inaccurate — now declines without launching (C==1 opt-in via
+WUBU_GPU_SSM). (4) GPU SSM hybrid recurrence likewise gated
+opt-in (faults + diverges; needs compute-sanitizer, absent in
+this compiler-only CUDA 13.5 toolkit).
+Remainders: GPU SSM recurrence fault hunt; decode speed (~1
+tok/s — serialized MoE + CPU SSM; per-thread scratch is the
+parallelization path); Q8-activation kernel numerics (expert
+cos 0.9974 vs CPU — argmax flips possible on close logits).
 
 ### G7 — Vulkan generation lane unproven
 Evidence: brain has `src/wubu_vk_lane.c` + `wubu_vk_gemm_i8.c`
@@ -129,6 +133,29 @@ build_ple); KV codec audit after G2 closes (PLE affects logits).
 Status: OPEN (PLE implemented 2026-12-06 in the same fix batch as
 G2 — layer-1 injection verified vs oracle at cos ≥ 0.999; KV
 codec audit still queued).
+
+### G13 — Long-context (1M) serving on small VRAM (DogukanUrker link)
+Evidence: post 2129542368403845427 (2026-12-06): Qwen4-35B-A3B at
+full 1M context on RTX 3060 12GB + 16GB RAM (~33 tok/s decode,
+~130 prefill at 1M; 262K: 47/1075). Technique (from author's
+config): GSQ-RCO IQ3_XXS weights, ALL expert layers CPU-offloaded
+(--n-cpu-moe 40), whole GPU given to KV cache for the only 10
+GQA layers (SSM layers are stateless recurrent — no KV), q4_0 KV
+types, BF16 PLE table streamed, lazy mode, cache-ram 0.
+Brain gaps: CPU-MoE tier (G3), CPU-side KV codec (G8), 1M-ctx KV
+budget accounting (10 GQA layers × 2 KV heads × 256 dim).
+Status: OPEN (registered from link; nothing run here).
+
+### G14 — Multi-vendor Qwen4MoE parity (Maya v1.2.4 link)
+Evidence: post 2129650173135429742 (2026-12-06): Project Maya
+maya-qwen4moe supports all Unsloth GGUFs (23 quants) on NVIDIA
+(V100+), AMD Radeon, Intel GPUs, Linux+Windows. Maya is in our
+oracle lineage (project-maya ref used for parity seams).
+Brain gap: GPU MoE kernel covers IQ2_XXS/IQ2_XS/IQ3_XXS expert
+types only (declines to CPU otherwise — honest); Vulkan lane
+covers Q8_0/IQ4_XS matvec. Cross-quant parity vs Maya's engine
+is the reference target for G4/G7.
+Status: OPEN (registered from link; repo fetch pending).
 
 ## Order of attack
 

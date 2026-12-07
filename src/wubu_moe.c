@@ -13,7 +13,7 @@
 
 // GPU MoE expert forward (declared in wubu_model_gpu.cu, C linkage)
 #ifdef GPU_SUPPORT
-void wubu_model_gpu_moe_experts(const moe_weights_t *w,
+int wubu_model_gpu_moe_experts(const moe_weights_t *w,
     const float *x_s,
     const int *indices_s, const float *weights_s,
     float *expert_contribs,
@@ -540,15 +540,16 @@ void wubu_moe_forward(const float *x, int B, int T,
             float expert_contribs[N_ACTIVE_EXPTS][D_MODEL];
             memset(expert_contribs, 0, sizeof(expert_contribs));
             
+            int gpu_done = 0;
             if (w->gpu_ctx) {
 #ifdef GPU_SUPPORT
-                // GPU accelerated: all 8 experts in one kernel call
-                wubu_model_gpu_moe_experts(w, x_s, indices_s, weights_s,
+                // GPU accelerated: all 8 experts in one kernel call.
+                // Returns 0 (declined: unsupported types/shape) -> CPU below.
+                gpu_done = wubu_model_gpu_moe_experts(w, x_s, indices_s, weights_s,
                     expert_contribs, w->gpu_ctx);
-#else
-                (void)expert_contribs;
 #endif
-            } else {
+            }
+            if (!gpu_done) {
             #pragma omp taskgroup
             {
                 for (int k = 0; k < N_ACTIVE_EXPTS; k++) {

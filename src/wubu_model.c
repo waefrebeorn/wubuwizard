@@ -1409,6 +1409,12 @@ void wubu_model_forward_from_embd(wubu_model_t *model,
         }
         
         double t_moe1 = wall_time();
+        if (getenv("DUMP_HC_DIR")) {
+            char fname[512];
+            snprintf(fname, sizeof(fname), "%s/ffnout_%d.bin", getenv("DUMP_HC_DIR"), l);
+            FILE *df = fopen(fname, "wb");
+            if (df) { fwrite(ffn_out, sizeof(float), N * model->d_model, df); fclose(df); }
+        }
         if (getenv("PROFILE") && l < 3) {
             fprintf(stderr, "  L%d MoE: %.3fms\n", l, (t_moe1 - t_moe0) * 1000.0);
         }

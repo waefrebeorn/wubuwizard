@@ -9,6 +9,7 @@
  *   Quantized mode (future): keep Q5_K on GPU, dequant-on-fly kernel
  */
 #include "wubu_model.h"
+#include <pthread.h>
 #include "wubu_backend.h"
 #include "wubu_dims.h"
 #include "cuda_kernels.h"
@@ -154,6 +155,7 @@ typedef struct {
     int resid_slots;
     int64_t resid_gate_bytes, resid_up_bytes, resid_down_bytes; // uniform sizes, 0 = unset
     cudaStream_t prefetch_stream;
+    cudaEvent_t moe_kernel_event;  /* recorded after each MoE kernel; prefetch waits it */
     // SSM recurrence temp buffers
     float *d_ssm_q_all;         // [V_HEADS][D_STATE]
     float *d_ssm_k_all;         // [V_HEADS][D_STATE]
@@ -724,6 +726,8 @@ int wubu_model_gpu_init(wubu_model_t *model, int max_ctx, int chunk_sz) {
             gpu->resid_up = (uint8_t **)calloc((size_t)resid_slots, sizeof(uint8_t *));
             gpu->resid_down = (uint8_t **)calloc((size_t)resid_slots, sizeof(uint8_t *));
             cudaStreamCreateWithFlags(&gpu->prefetch_stream, cudaStreamNonBlocking);
+            cudaEventCreateWithFlags(&gpu->moe_kernel_event, cudaEventDisableTiming);
+            cudaEventRecord(gpu->moe_kernel_event, gpu->stream);
             printf("GPU: MoE expert residency: %d slots, %d layers x %d experts\n",
                    resid_slots, model->n_layers, n_experts);
         } else {
@@ -1021,12 +1025,24 @@ static int gpu_residency_disabled(void) {
 
 static int gpu_residency_ensure_slot(gpu_ctx_t *gpu, int slot) {
     if (gpu->resid_gate[slot]) return 0;
-    if (cudaMalloc(&gpu->resid_gate[slot], (size_t)gpu->resid_gate_bytes) != cudaSuccess)
+    cudaError_t e1 = cudaMalloc(&gpu->resid_gate[slot], (size_t)gpu->resid_gate_bytes);
+    if (e1 != cudaSuccess) {
+        if (getenv("WUBU_RESIDENCY_TRACE"))
+            fprintf(stderr, "ENSURE FAIL slot=%d gate err=%s\n", slot, cudaGetErrorString(e1));
         return -1;
-    if (cudaMalloc(&gpu->resid_up[slot], (size_t)gpu->resid_up_bytes) != cudaSuccess)
+    }
+    cudaError_t e2 = cudaMalloc(&gpu->resid_up[slot], (size_t)gpu->resid_up_bytes);
+    if (e2 != cudaSuccess) {
+        if (getenv("WUBU_RESIDENCY_TRACE"))
+            fprintf(stderr, "ENSURE FAIL slot=%d up err=%s (gate ptr now set!)\n", slot, cudaGetErrorString(e2));
         return -1;
-    if (cudaMalloc(&gpu->resid_down[slot], (size_t)gpu->resid_down_bytes) != cudaSuccess)
+    }
+    cudaError_t e3 = cudaMalloc(&gpu->resid_down[slot], (size_t)gpu->resid_down_bytes);
+    if (e3 != cudaSuccess) {
+        if (getenv("WUBU_RESIDENCY_TRACE"))
+            fprintf(stderr, "ENSURE FAIL slot=%d down err=%s\n", slot, cudaGetErrorString(e3));
         return -1;
+    }
     return 0;
 }
 
@@ -1036,7 +1052,37 @@ static int gpu_residency_ensure_slots(gpu_ctx_t *gpu, const int *slots, int n) {
     return 0;
 }
 
-void wubu_model_gpu_moe_experts(
+static int wubu_model_gpu_moe_experts_locked(
+    const moe_weights_t *w,
+    const float *x_s,
+    const int *indices_s,        // [8] expert indices
+    const float *weights_s,      // [8] routing weights
+    float *expert_contribs,
+    void *model_ptr);            // wubu_model_t* for CUDA stream access
+
+int wubu_model_gpu_moe_experts(
+    const moe_weights_t *w,
+    const float *x_s,
+    const int *indices_s,
+    const float *weights_s,
+    float *expert_contribs,
+    void *model_ptr)
+{
+    /* SERIALIZE: prefill calls this concurrently from OpenMP token
+     * threads. The residency policy, slot buffers and MoE scratch all
+     * assume one caller; concurrent route() calls pick the same EMPTY
+     * slot for different experts (proven by tid tracing 2026-12-06).
+     * Kernel launches serialize on gpu->stream anyway, so the lock
+     * costs ~nothing. */
+    static pthread_mutex_t moe_lock = PTHREAD_MUTEX_INITIALIZER;
+    pthread_mutex_lock(&moe_lock);
+    int r = wubu_model_gpu_moe_experts_locked(w, x_s, indices_s, weights_s,
+                                              expert_contribs, model_ptr);
+    pthread_mutex_unlock(&moe_lock);
+    return r;
+}
+
+static int wubu_model_gpu_moe_experts_locked(
     const moe_weights_t *w,
     const float *x_s,
     const int *indices_s,        // [8] expert indices
@@ -1044,11 +1090,11 @@ void wubu_model_gpu_moe_experts(
     float *expert_contribs,
     void *model_ptr)             // wubu_model_t* for CUDA stream access
 {
-    if (!w->ffn_gate_exps_q) return;
+    if (!w->ffn_gate_exps_q) return 0;
     // Get CUDA stream from model's GPU context
     wubu_model_t *model = (wubu_model_t *)model_ptr;
     gpu_ctx_t *gpu = (gpu_ctx_t *)model->gpu_ctx;
-    if (!gpu || !gpu->initialized) return;
+    if (!gpu || !gpu->initialized) return 0;
     cudaStream_t stream = gpu->stream;
 
     /* Refuse the shape this kernel build was not made for. Without this, the byte counts computed
@@ -1061,7 +1107,21 @@ void wubu_model_gpu_moe_experts(
             fprintf(stderr, "GPU MoE SKIPPED: kernel build does not support d_model=%d d_ff=%d "
                             "(CPU path stays authoritative)\n", D_MODEL, D_FF);
     }
-    if (!shape_ok) return;
+    if (!shape_ok) return 0;
+    /* Decline (caller falls back to CPU) on expert types dot_q8 cannot
+     * compute — returning zeros here silently produced garbage. */
+    {
+        int gt = w->ffn_gate_exps_q_type, ut = w->ffn_up_exps_q_type, dt = w->ffn_down_exps_q_type;
+        int ok_gt = (gt == GGML_TYPE_IQ2_XXS || gt == GGML_TYPE_IQ2_XS || gt == GGML_TYPE_IQ3_XXS);
+        int ok_ut = (ut == GGML_TYPE_IQ2_XXS || ut == GGML_TYPE_IQ2_XS || ut == GGML_TYPE_IQ3_XXS);
+        int ok_dt = (dt == GGML_TYPE_IQ2_XXS || dt == GGML_TYPE_IQ2_XS || dt == GGML_TYPE_IQ3_XXS);
+        if (!ok_gt || !ok_ut || !ok_dt) {
+            static int type_skip_once = 0;
+            if (!type_skip_once++)
+                fprintf(stderr, "GPU MoE DECLINED: unsupported expert types gate=%d up=%d down=%d (CPU path)\n", gt, ut, dt);
+            return 0;
+        }
+    }
 
     static int printed_types = 0;
     if (!printed_types) { printed_types = 1;
@@ -1098,7 +1158,7 @@ void wubu_model_gpu_moe_experts(
         wgts[n_active] = weights_s[k];
         n_active++;
     }
-    if (n_active == 0) return;
+    if (n_active == 0) return 1;
 
     // Per-expert VRAM residency: any subset may hit. Misses upload into
     // their reserved slots on this stream (ordered before the kernel);
@@ -1124,15 +1184,62 @@ void wubu_model_gpu_moe_experts(
                 for (int i = 0; i < n_active; i++) {
                     int slot = rslots[i];
                     int e = act_ids[i];
-                    if (rmiss[i] == 2 && !waited) {
+                    if ((rmiss[i] == 2 || rmiss[i] == 3) && !waited) {
+                        /* 2: prefetch landing in THIS slot; 3: evicted an
+                         * in-flight prefetch — fence before overwriting. */
                         cudaStreamSynchronize(gpu->prefetch_stream);
                         waited = true;
                     }
-                    if (rmiss[i] == 1) {
-                        cudaMemcpyAsync(gpu->resid_gate[slot],
+                    if (rmiss[i] == 1 || rmiss[i] == 3) {
+                        cudaError_t uperr = cudaMemcpyAsync(gpu->resid_gate[slot],
                                         w->ffn_gate_exps_q + (int64_t)e * gate_bytes,
                                         (size_t)gate_bytes,
                                         cudaMemcpyHostToDevice, stream);
+                        if (getenv("WUBU_RESIDENCY_TRACE") && uperr != cudaSuccess)
+                            fprintf(stderr, "RESID UPLOAD-FAIL L%d e=%d slot=%d dst=%p err=%s\n",
+                                    layer_idx, e, slot, (void*)gpu->resid_gate[slot], cudaGetErrorString(uperr));
+                        if (getenv("WUBU_RESIDENCY_TRACE")) {
+                            static int tr_count = 0;
+                            if (tr_count < 4000) {
+                                tr_count++;
+                                /* decisive experiment: synchronous copy of the SAME
+                                 * src->dst, then readback. If this matches, the
+                                 * async pageable staging path is the culprit. */
+                                cudaError_t cerr = cudaMemcpy(gpu->resid_gate[slot],
+                                    w->ffn_gate_exps_q + (int64_t)e * gate_bytes,
+                                    (size_t)gate_bytes, cudaMemcpyHostToDevice);
+                                if (cerr != cudaSuccess)
+                                    fprintf(stderr, "RESID SYNCCOPY-FAIL L%d e=%d slot=%d dst=%p src=%p err=%s\n",
+                                            layer_idx, e, slot, (void*)gpu->resid_gate[slot],
+                                            (const void*)(w->ffn_gate_exps_q + (int64_t)e * gate_bytes),
+                                            cudaGetErrorString(cerr));
+                                cudaError_t serr = cudaStreamSynchronize(stream);
+                                uint8_t *back = (uint8_t *)malloc((size_t)gate_bytes);
+                                cudaMemcpy(back, gpu->resid_gate[slot], (size_t)gate_bytes, cudaMemcpyDeviceToHost);
+                                int bad = memcmp(back, w->ffn_gate_exps_q + (int64_t)e * gate_bytes, (size_t)gate_bytes) != 0;
+                                if (bad) {
+                                    const uint8_t *src = w->ffn_gate_exps_q + (int64_t)e * gate_bytes;
+                                    int64_t fo = -1;
+                                    for (int64_t o = 0; o < gate_bytes; o++) if (back[o] != src[o]) { fo = o; break; }
+                                    int nb_match = -1;
+                                    for (int de = -2; de <= 2; de++) {
+                                        if (de == 0 || e + de < 0) continue;
+                                        if (memcmp(back, w->ffn_gate_exps_q + (int64_t)(e + de) * gate_bytes, (size_t)gate_bytes) == 0) nb_match = e + de;
+                                    }
+                                    fprintf(stderr, "RESID MISMATCH L%d e=%d slot=%d miss=%d (call #%d) syncerr=%s firstdiff=%lld host=%02x dev=%02x neighbor_match=%d dev16=%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x host16=%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x%02x\n",
+                                            layer_idx, e, slot, rmiss[i], tr_count, cudaGetErrorString(serr), (long long)fo,
+                                            fo >= 0 ? src[fo] : 0, fo >= 0 ? back[fo] : 0, nb_match,
+                                            back[0],back[1],back[2],back[3],back[4],back[5],back[6],back[7],back[8],back[9],back[10],back[11],back[12],back[13],back[14],back[15],
+                                            src[0],src[1],src[2],src[3],src[4],src[5],src[6],src[7],src[8],src[9],src[10],src[11],src[12],src[13],src[14],src[15]);
+                                    free(back);
+                                    // keep going: first mismatch is the story
+                                    static int reported = 0;
+                                    if (++reported >= 3) { /* continue silently */ }
+                                } else {
+                                    free(back);
+                                }
+                            }
+                        }
                         cudaMemcpyAsync(gpu->resid_up[slot],
                                         w->ffn_up_exps_q + (int64_t)e * up_bytes,
                                         (size_t)up_bytes,
@@ -1142,6 +1249,19 @@ void wubu_model_gpu_moe_experts(
                                         (size_t)down_bytes,
                                         cudaMemcpyHostToDevice, stream);
                     }
+                    if (rmiss[i] == 0 && getenv("WUBU_RESIDENCY_TRACE")) {
+                        static int hit_count = 0;
+                        if (hit_count < 4000) {
+                            hit_count++;
+                            cudaStreamSynchronize(stream);
+                            uint8_t *back = (uint8_t *)malloc((size_t)gate_bytes);
+                            cudaMemcpy(back, gpu->resid_gate[slot], (size_t)gate_bytes, cudaMemcpyDeviceToHost);
+                            if (memcmp(back, w->ffn_gate_exps_q + (int64_t)e * gate_bytes, (size_t)gate_bytes) != 0)
+                                fprintf(stderr, "RESID HIT-MISMATCH L%d e=%d slot=%d (hit #%d)\n",
+                                        layer_idx, e, slot, hit_count);
+                            free(back);
+                        }
+                    }
                     if (rmiss[i] != 0)
                         wubu_expert_residency_slot_ready(gpu->moe_residency, slot);
                     gate_q_ptrs[i] = gpu->resid_gate[slot];
@@ -1150,9 +1270,13 @@ void wubu_model_gpu_moe_experts(
                 }
                 use_gpu_ptrs = true;
                 // Prefetch next layer's likely experts (async side stream).
+                // Fence: prefetch may evict a slot the PREVIOUS kernel is
+                // still reading on the main stream — wait for that kernel.
+                if (n_prefetch > 0 && !getenv("WUBU_NO_PREFETCH"))
+                    cudaStreamWaitEvent(gpu->prefetch_stream, gpu->moe_kernel_event, 0);
                 int next = (layer_idx + 1 < model->n_layers) ? layer_idx + 1 : 0;
                 moe_weights_t *nw = &model->layers[next].moe;
-                if (nw->ffn_gate_exps_q && n_prefetch > 0) {
+                if (nw->ffn_gate_exps_q && n_prefetch > 0 && !getenv("WUBU_NO_PREFETCH")) {
                     int64_t ng = gguf_raw_size(nw->ffn_gate_exps_q_type,
                                                (int64_t)D_MODEL * D_FF);
                     int64_t nu = gguf_raw_size(nw->ffn_up_exps_q_type,
@@ -1207,11 +1331,11 @@ void wubu_model_gpu_moe_experts(
         use_gpu_ptrs = false;
     }
 
-    if (n_active == 0) return;
+    if (n_active == 0) return 1;
 
     // Allocate temp output buffer on host (8 experts × D_MODEL)
     float *gpu_out = (float*)calloc(8 * D_MODEL, sizeof(float));
-    if (!gpu_out) return;
+    if (!gpu_out) return 0;
 
     // Run GPU MoE — either with cached GPU pointers or uploaded host pointers
     wubu_gpu_moe_forward_experts(
@@ -1224,6 +1348,7 @@ void wubu_model_gpu_moe_experts(
         gpu->d_moe_gate, gpu->d_moe_up, gpu->d_moe_down,
         gpu->d_moe_x, gpu->d_moe_out, gpu->d_moe_weights,
         use_gpu_ptrs);  // TRUE = pointers are GPU, skip H2D
+    if (gpu->moe_kernel_event) cudaEventRecord(gpu->moe_kernel_event, stream);
 
     // Distribute output across per-expert contribution buffers
     int active_idx = 0;
@@ -1236,6 +1361,7 @@ void wubu_model_gpu_moe_experts(
     }
 
     free(gpu_out);
+    return 1;
 }
 // ================================================================
 // GPU SSM full forward: ALL steps on GPU, only final output downloaded.
@@ -1261,6 +1387,12 @@ int wubu_model_gpu_ssm_forward_full(wubu_model_t *model, int layer_idx,
     if (!gpu || !gpu->initialized) return 0;
     if (!model->layers[layer_idx].is_ssm) return 0;
     if (model->layers[layer_idx].ssm.attn_qkv_weight_q == NULL) return 0;
+    /* C>1: declared inaccurate (caller falls back to hybrid) — and the
+     * attempt faults (illegal access surfacing at d_x upload), poisoning
+     * the context for everything after. Decline WITHOUT launching.
+     * C==1: same fault class observed; opt in with WUBU_GPU_SSM=1. */
+    if (C > 1) return 0;
+    if (!getenv("WUBU_GPU_SSM")) return 0;
 
     cudaStream_t st = gpu->stream;
     cublasHandle_t ch = gpu->handle;

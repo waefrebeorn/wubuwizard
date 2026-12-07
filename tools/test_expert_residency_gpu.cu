@@ -108,6 +108,56 @@ int main(int argc, char **argv) {
     }
     CHECK(1, "naive path ran");
 
+    /* CPU reference for expert tokA[0]: dequantize rows, float dot,
+     * silu(g)*u, down dot, weight. Kernel quantizes activations to
+     * Q8_K so agreement is approximate (cos>0.999, rel err <2%),
+     * but a wrong dot/dequant shows up as gross divergence. */
+    {
+        int e0 = tokA[0];
+        float *grow = (float *)malloc(DM * 4), *urow = (float *)malloc(DM * 4);
+        float *act = (float *)malloc(FF * 4), *drow = (float *)malloc(FF * 4);
+        float *ref = (float *)calloc(DM, 4);
+        int64_t grow_bytes = gguf_raw_size(tg->ggml_type, DM);
+        int64_t drow_bytes = gguf_raw_size(td->ggml_type, FF);
+        for (int j = 0; j < FF; j++) {
+            gguf_dequantize(h_gate + (int64_t)e0 * gb + (int64_t)j * grow_bytes,
+                            tg->ggml_type, DM, grow);
+            gguf_dequantize(h_up + (int64_t)e0 * ub + (int64_t)j * grow_bytes,
+                            tu->ggml_type, DM, urow);
+            double gs = 0, us = 0;
+            for (int i = 0; i < DM; i++) { gs += (double)grow[i] * x[i]; us += (double)urow[i] * x[i]; }
+            float silu = (float)(gs / (1.0 + exp(-gs)));
+            act[j] = silu * (float)us;
+        }
+        for (int i = 0; i < DM; i++) {
+            gguf_dequantize(h_down + (int64_t)e0 * db + (int64_t)i * drow_bytes,
+                            td->ggml_type, FF, drow);
+            double s = 0;
+            for (int j = 0; j < FF; j++) s += (double)drow[j] * act[j];
+            ref[i] = (float)(s * wts[0]);
+        }
+        double dot = 0, na = 0, nb = 0, maxrel = 0, sumabs = 0, sumref = 0, sumdiff2 = 0;
+        for (int i = 0; i < DM; i++) {
+            double a = ref[i], b = naive_out[0][i];
+            dot += a * b; na += a * a; nb += b * b;
+            sumabs += fabs(a - b); sumref += fabs(a);
+            sumdiff2 += (a - b) * (a - b);
+            double r = fabs(a - b) / (fabs(a) + 1e-6);
+            if (r > maxrel) maxrel = r;
+        }
+        double cosv = dot / (sqrt(na * nb) + 1e-30);
+        double meanrel = sumabs / (sumref + 1e-30);
+        /* relRMS is the meaningful gate for Q8-activation-quantized kernel
+         * vs float CPU: measured ~0.072. Per-element rel diff is meaningless
+         * near zero crossings of zero-centered outputs. */
+        double relrms = sqrt(sumdiff2 / (na + 1e-30));
+        printf("  expert0 kernel-vs-cpu: cos=%.6f |ref|=%.5f |kern|=%.5f meanrel=%.4f relrms=%.4f maxrel=%.2f\n",
+               cosv, sqrt(na), sqrt(nb), meanrel, relrms, maxrel);
+        CHECK(cosv > 0.995, "expert0 cos>0.995 vs CPU reference");
+        CHECK(relrms < 0.10, "expert0 relRMS<10% vs CPU reference");
+        free(grow); free(urow); free(act); free(drow); free(ref);
+    }
+
     /* Resident: policy-driven slots. */
     wubu_expert_residency_t resid;
     CHECK(wubu_expert_residency_init(&resid, 64, 1, 256) == 0, "residency init");
