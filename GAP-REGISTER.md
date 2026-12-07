@@ -110,7 +110,13 @@ box (Intel iGPU is the working Vulkan device historically).
 Fix shape: inventory vk_lane API + its test target; smoke the
 smallest end-to-end Vulkan matmul generation step; document device
 selection. Directive requires Vulkan-first: CPU is fallback only.
-Status: OPEN (inventory first).
+Status: OPEN — lane VERIFIED LIVE 2026-12-06 (gemm_i8 gate
+bit-identical on RTX 5050; vk_q8_bench target added, parity
+max|d|=0, upload 6.15 GB/s once-resident) and weak-linked into
+quantized_matmul for Q8_0/IQ4_XS (WUBU_NO_VK disables; tokens
+identical either way). Qwen4's projection types are mostly
+Q6_K/IQ*, so engagement on this model is rare; remaining step is
+the expert-group lane (wubu_vk_iq_group) in MoE decode.
 
 ### G8 — PLE n-gram injection unimplemented; KV codecs fp16-only
 Evidence: Qwen4 file carries ple_key/ple_value/ple_conv1d roles

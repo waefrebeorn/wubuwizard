@@ -76,7 +76,19 @@ void quantized_matmul(const float *x,
                       int64_t col_stride_bytes,
                       float *y) {
     if (n_rows <= 0 || n_cols <= 0) return;
-    
+
+    /* Vulkan lane (weak-linked, optional): resident Q8_0/IQ4_XS matvec.
+     * Declines cleanly (no device/shader/type) -> CPU path below. */
+    if (!getenv("WUBU_NO_VK") && col_stride_bytes == 0 &&
+        (weight_type == GGML_TYPE_Q8_0 || weight_type == GGML_TYPE_IQ4_XS)) {
+        extern int wubu_vk_ready(void) __attribute__((weak));
+        extern int wubu_vk_matvec(int64_t, const void *, int, int64_t, int64_t,
+                                  const float *, float *) __attribute__((weak));
+        if (wubu_vk_matvec && wubu_vk_ready && wubu_vk_ready() &&
+            wubu_vk_matvec((int64_t)(uintptr_t)W, W, weight_type, n_cols, n_rows, x, y))
+            return;
+    }
+
     // Handle F32 directly (no quantization needed)
     if (weight_type == GGML_TYPE_F32) {
         const float *w = (const float *)W;

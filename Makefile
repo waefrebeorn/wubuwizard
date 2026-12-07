@@ -729,8 +729,8 @@ test_rope_t2: tools/test_rope_t2.c $(MODEL_OBJ)
 # path shells out through wubu_spawn -- none of the three were in this target, so `make gen_text` (the generic engine's
 # entry point, the one that runs ANY architecture) had not linked for as long as those calls have existed.
 GEN_TEXT_EXTRA = src/wubu_tokenizer.o src/wubu_gguf_tokenizer.o src/wubu_topk.o src/wubu_spawn.o
-gen_text: tools/gen_text.c $(MODEL_OBJ) $(GEN_TEXT_EXTRA)
-	$(CC) $(CFLAGS) -o $@ tools/gen_text.c $(sort $(MODEL_OBJ) $(GEN_TEXT_EXTRA)) $(LDFLAGS)
+gen_text: tools/gen_text.c $(MODEL_OBJ) $(GEN_TEXT_EXTRA) src/wubu_vk_lane.o src/wubu_k_repack.o src/wubu_vk_gemm_i8.o src/wubu_act_quant.o
+	$(CC) $(CFLAGS) -o $@ tools/gen_text.c $(sort $(MODEL_OBJ) $(GEN_TEXT_EXTRA) src/wubu_vk_lane.o src/wubu_k_repack.o src/wubu_vk_gemm_i8.o src/wubu_act_quant.o) $(LDFLAGS) -lvulkan
 
 # CPU-only gen_text (recompiles wubu_model + wubu_moe without GPU_SUPPORT)
 gen_text_cpu: CFLAGS_FILTERED = $(filter-out -I/usr/local/cuda-13.1/include,$(CFLAGS))
@@ -762,8 +762,8 @@ run_bos: tools/run_bos.c $(MODEL_OBJ)
 gen_text_mtp: tools/gen_text_mtp.c $(MODEL_OBJ) src/wubu_tokenizer.o
 	$(CC) $(CFLAGS) -o $@ $(filter %.c %.o,$^) $(LDFLAGS)
 
-gen_text_gpu: tools/gen_text.c $(MODEL_OBJ) $(GEN_TEXT_EXTRA) src/wubu_backend.o src/wubu_backend_cuda.o src/wubu_cuda_gemm.o src/wubu_kernel_backends.o src/wubu_model_gpuobj.o src/wubu_ssm_gpuobj.o src/wubu_moe_gpuobj.o src/wubu_dims_gpu.o $(CUDA_OBJ) $(GPU_OBJ)
-	$(CXX) $(CFLAGS) $(CUDA_INC) -DGPU_SUPPORT -o $@ tools/gen_text.c $(filter-out src/wubu_model.o src/wubu_ssm.o src/wubu_moe.o src/wubu_dims_gpu_stub.o,$(sort $(MODEL_OBJ) $(GEN_TEXT_EXTRA) src/wubu_backend.o src/wubu_backend_cuda.o src/wubu_cuda_gemm.o src/wubu_kernel_backends.o)) src/wubu_model_gpuobj.o src/wubu_ssm_gpuobj.o src/wubu_moe_gpuobj.o src/wubu_dims_gpu.o $(CUDA_OBJ) $(GPU_OBJ) $(LDFLAGS) $(CUDA_LIBS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lstdc++
+gen_text_gpu: tools/gen_text.c $(MODEL_OBJ) $(GEN_TEXT_EXTRA) src/wubu_backend.o src/wubu_backend_cuda.o src/wubu_cuda_gemm.o src/wubu_kernel_backends.o src/wubu_model_gpuobj.o src/wubu_ssm_gpuobj.o src/wubu_moe_gpuobj.o src/wubu_dims_gpu.o src/wubu_vk_lane.o src/wubu_k_repack.o src/wubu_vk_gemm_i8.o src/wubu_act_quant.o $(CUDA_OBJ) $(GPU_OBJ)
+	$(CXX) $(CFLAGS) $(CUDA_INC) -DGPU_SUPPORT -o $@ tools/gen_text.c $(filter-out src/wubu_model.o src/wubu_ssm.o src/wubu_moe.o src/wubu_dims_gpu_stub.o,$(sort $(MODEL_OBJ) $(GEN_TEXT_EXTRA) src/wubu_backend.o src/wubu_backend_cuda.o src/wubu_cuda_gemm.o src/wubu_kernel_backends.o src/wubu_vk_lane.o src/wubu_k_repack.o src/wubu_vk_gemm_i8.o src/wubu_act_quant.o)) src/wubu_model_gpuobj.o src/wubu_ssm_gpuobj.o src/wubu_moe_gpuobj.o src/wubu_dims_gpu.o $(CUDA_OBJ) $(GPU_OBJ) $(LDFLAGS) $(CUDA_LIBS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lstdc++ -lvulkan
 
 test_tok_debug: tools/test_tok_debug.c src/wubu_tokenizer.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
@@ -1782,6 +1782,9 @@ block_iso: tools/block_iso.c src/wubu_vk_lane.c src/wubu_k_repack.c src/wubu_deq
 	$(CC) $(CFLAGS) -g -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan
 
 vk_xover: tools/vk_xover.c src/wubu_vk_lane.c src/wubu_k_repack.c src/wubu_dequant_fp4.c src/gguf_reader.c src/wubu_iq_c11.c
+	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan
+
+vk_q8_bench: tools/vk_q8_bench.c src/wubu_vk_lane.c src/wubu_k_repack.c src/wubu_dequant_fp4.c src/gguf_reader.c src/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan
 
 cm_probe: tools/cm_probe.c
