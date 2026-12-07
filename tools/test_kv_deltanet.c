@@ -67,6 +67,39 @@ int main(void)
         CHECK(wubu_gdn_scan_chunkwise(q, k, v, beta, gate, 1, 2, 2, 64, NULL, o2, NULL) == 0, "zero-state chunk");
         CHECK(fabsf(o1[0] - o2[0]) < 1e-6 && fabsf(o1[1] - o2[1]) < 1e-6, "zero-state equal (%g,%g vs %g,%g)", o1[0], o1[1], o2[0], o2[1]);
     }
+    /* engine-form equivalence: wubu_ssm.c steps 8a-8e with h = S^T, zero init.
+     * h[v][k]: decay, hk = h@k, delta=(v-hk)*beta, h[v][k] += k * delta[v],
+     * out = h@q (no scale on either side here). */
+    {
+        enum { D = 4, T = 17 };
+        float q[T * D], k[T * D], v[T * D], beta[T], gate[T];
+        float o1[T * D], o2[T * D], h0[D * D];
+        for (int i = 0; i < T * D; ++i) { q[i] = frand(-1, 1); k[i] = frand(-1, 1); v[i] = frand(-1, 1); }
+        for (int i = 0; i < T; ++i) { beta[i] = frand(0.05f, 1.0f); gate[i] = frand(-0.1f, 0.0f); }
+        memset(h0, 0, sizeof h0);
+        for (int t = 0; t < T; ++t) {
+            const float gg = expf(gate[t]);
+            for (int i = 0; i < D * D; ++i) h0[i] *= gg;
+            float hk[D], delta[D];
+            for (int i2 = 0; i2 < D; ++i2) {
+                float s = 0.0f;
+                for (int j = 0; j < D; ++j) s += h0[i2 * D + j] * k[t * D + j];
+                hk[i2] = s;
+            }
+            for (int i2 = 0; i2 < D; ++i2) delta[i2] = (v[t * D + i2] - hk[i2]) * beta[t];
+            for (int i2 = 0; i2 < D; ++i2)
+                for (int j = 0; j < D; ++j) h0[i2 * D + j] += k[t * D + j] * delta[i2];
+            for (int i2 = 0; i2 < D; ++i2) {
+                float s = 0.0f;
+                for (int j = 0; j < D; ++j) s += h0[i2 * D + j] * q[t * D + j];
+                o2[t * D + i2] = s;
+            }
+        }
+        CHECK(wubu_gdn_scan_sequential(q, k, v, beta, gate, T, D, D, NULL, o1, NULL) == 0, "engine-form module seq");
+        double maxd = 0.0;
+        for (int i = 0; i < T * D; ++i) { const double d = fabs((double) o1[i] - o2[i]); if (d > maxd) maxd = d; }
+        CHECK(maxd < 1e-5, "engine-form (h=S^T) maxdiff %g", maxd);
+    }
     /* bad args */
     {
         float x[4] = {0};

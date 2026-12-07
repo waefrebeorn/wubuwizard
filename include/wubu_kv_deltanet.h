@@ -14,9 +14,13 @@
  * identical to the sequential scan (proven by test_kv_deltanet to f32
  * storage precision) and is the form a GPU prefill kernel takes.
  *
- * Engine wiring note: wubu_ssm.c's scan convention must be reconciled to
- * decay-then-delta when these are wired in (its AVX helpers are currently
- * uncalled; the live scan order lives in the engine's scalar path).
+ * Engine wiring note (reconciled 2026-12-07 against wubu_ssm.c's live
+ * sequential scan, steps 8a-8e): the engine decays first, predicts from the
+ * decayed state, and writes h[i][j] += k[j]*delta[i] with h laid out
+ * [dv][dk] -- i.e. h = S^T of this module's convention, output h@q (times
+ * its 1/sqrt(D) scale, left to the caller here). Snapshot/restore across
+ * evidence refresh is then a plain state copy (S0/S_out below) once the
+ * engine refresh path exists; test_kv_deltanet gates the transpose mapping.
  */
 #ifndef WUBU_KV_DELTANET_H
 #define WUBU_KV_DELTANET_H

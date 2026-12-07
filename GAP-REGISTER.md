@@ -507,6 +507,11 @@ Slermable pieces, in dependency order:
      50/50, chunk sizes 1..whole-seq, strong/no decay, nonzero S0).
      Remaining piece 4: post-sink snapshot/restore wiring into the
      engine SSM state (wubu_ssm.c convention reconciliation first).
+     CONVENTION RECONCILED 2026-12-07: engine live scan (wubu_ssm.c
+     steps 8a-8e) decays first and predicts from the decayed state --
+     same as this module; its h layout is [dv][dk] = S^T here, write
+     h += k (x) delta. Transpose equivalence gated in test_kv_deltanet
+     (52/52). Snapshot/restore is then a plain state copy at wiring time.
 Status: OPEN. Piece 1 landed; engine integration waits on (2)+(3).
 
 ### G17 — SSD-tier KV cache (MFlashKV slerm, file-backed blocks)
