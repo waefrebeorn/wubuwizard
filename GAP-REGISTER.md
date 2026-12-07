@@ -500,6 +500,13 @@ Slermable pieces, in dependency order:
      a token halo, lo/hi-limit fallthrough) -- test_kv_spans 32/32.
      Remaining piece 4: chunkwise gated-delta scan equivalence +
      post-sink state snapshot/restore (engine SSM state object).
+     SCAN DONE 2026-12-07: src/wubu_kv_deltanet.c -- sequential
+     decay-then-delta reference + chunkwise WY/TRSM form (unitriangular
+     solve over [beta*v | beta*k*exp(cum)], intra-chunk couplings,
+     decayed state carry); identical outputs/state (test_kv_deltanet
+     50/50, chunk sizes 1..whole-seq, strong/no decay, nonzero S0).
+     Remaining piece 4: post-sink snapshot/restore wiring into the
+     engine SSM state (wubu_ssm.c convention reconciliation first).
 Status: OPEN. Piece 1 landed; engine integration waits on (2)+(3).
 
 ### G17 — SSD-tier KV cache (MFlashKV slerm, file-backed blocks)
