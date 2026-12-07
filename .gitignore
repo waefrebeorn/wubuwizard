@@ -236,3 +236,5 @@ attn_qkv_test
 vk_xover
 vk_dispatch_probe
 inkling_asan
+vk_group_lane_test
+gemm_i8_test

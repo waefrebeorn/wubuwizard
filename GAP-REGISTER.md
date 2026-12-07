@@ -397,3 +397,8 @@ FP16-convert call overhead eliminated via F16C). All token-
 exact. Remaining: Q5_K SSM projections dominate (~55% self,
 kernel now upstream-parity; lever is AVX-512 if the silicon
 has it), clone/start_thread wakeup ~14% (GOMP_SPINCOUNT test).
+UPDATE 2026-12-07 (3): grouped-expert batched prefill landed
+oracle-side (prefill 2.6 -> 6.0 tok/s, token-exact) -- framed
+as parity-gate speedup per the CPU-stinky rule (CPU = oracle,
+not product direction). Brain tree otherwise clean 2026-12-07;
+gitignore now covers lane test binaries.
