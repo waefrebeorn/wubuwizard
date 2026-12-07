@@ -1826,6 +1826,9 @@ test_kv_table: tools/test_kv_table.c src/wubu_kv_table.c src/wubu_kv_tiers.c inc
 test_kv_dc: tools/test_kv_dc.c src/wubu_kv_dc.c include/wubu_kv_dc.h
 	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_dc.c src/wubu_kv_dc.c -lm
 
+test_kv_spans: tools/test_kv_spans.c src/wubu_kv_spans.c include/wubu_kv_spans.h
+	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_spans.c src/wubu_kv_spans.c -lm
+
 gemm_i8_bench: tools/gemm_i8_bench.c src/wubu_vk_gemm_i8.c shaders/mul_mm_i8.spv
 	$(CC) $(CFLAGS) -Iinclude -o $@ tools/gemm_i8_bench.c src/wubu_vk_gemm_i8.c $(LDFLAGS) -lvulkan
 

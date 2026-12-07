@@ -493,6 +493,13 @@ Slermable pieces, in dependency order:
      hand-computed two-entry case. Engine wiring (feeding scores from
      the block table) waits on piece 2.
   4. Post-sink DeltaNet restore + RoPE co-refresh (SSM layers).
+     SPANS DONE 2026-12-07: src/wubu_kv_spans.c -- block-id grouping
+     (bridge gaps <=5 blocks under a 12-block cap; contiguous runs merge
+     unconditionally, the cap gates only bridged gaps) + byte-text
+     boundary snapping (newline/sentence-end incl. U+3002/U+FF0E within
+     a token halo, lo/hi-limit fallthrough) -- test_kv_spans 32/32.
+     Remaining piece 4: chunkwise gated-delta scan equivalence +
+     post-sink state snapshot/restore (engine SSM state object).
 Status: OPEN. Piece 1 landed; engine integration waits on (2)+(3).
 
 ### G17 — SSD-tier KV cache (MFlashKV slerm, file-backed blocks)
