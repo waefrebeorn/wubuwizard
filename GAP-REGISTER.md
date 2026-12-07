@@ -701,6 +701,10 @@ Slermable pieces, in dependency order:
      (gen0 deadband only). Default flip TRIED AND REVERTED same day:
      back-to-back @128 chain-default 8.66 vs group-path 9.67 tok/s --
      chain stays env-engaged (IN2_MOE_CHAIN+FORCE), not default.
+     GATHER-DISPATCH 2026-12-07: device-gather of resident slabs +
+     single dispatch (IN2_CHAIN_GATHERDISP) token-identical @128 but
+     7.69 tok/s vs per-expert 8.64 -- 16 copies/visit cost more than
+     8 small dispatches save. Per-expert dispatch stands.
      PREFILL PROFILE 2026-12-07: 124128 visits/2586tok, wall 314us,
      wait 274us (87%), sub 4.5us, uploads=59 (resident hits) --
      prefill is GPU-exec-bound on small dispatches, not upload-bound;

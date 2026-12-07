@@ -819,6 +819,7 @@ typedef struct iq_ctx {
     VkBuffer gu_stage, dxq;      /* chain-only: gate_up output staging + act output/down input (f32) */
     unsigned char *dn_gather; size_t dn_gather_cap;   /* chain dn slab staging (host) */
     VkBuffer expo_dn; VkDeviceMemory expo_dnm; uint32_t *expo_dn_map;   /* down-only expo table (gate expo lives in cx->expo) */
+    VkBuffer dng_w, dng_ws; VkDeviceMemory dng_wm, dng_wsm; size_t dng_cap;   /* device gather of resident dn slabs */
     VkDeviceMemory gusm, dxqm;
     VkDescriptorSet act_ds;      /* act kernel set over THIS ctx's buffers (from the arena pool: never reset) */
     struct { int64_t id; VkDescriptorSet ds; uint64_t gen; } qsets[64];   /* down-contract sets, keyed like sets[] */
@@ -2966,6 +2967,7 @@ static int iq_ctx_chain_ensure(iq_ctx_t *cx) {
                       VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
                       VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT,
                       1, &cx->expo_dn, &cx->expo_dnm, (void **) &cx->expo_dn_map)) return 0;
+        /* device gather buffers sized by need at first use (packed row bytes are type-dependent) */
     }
     if (cx->act_ds == VK_NULL_HANDLE) {
         VkDescriptorSetAllocateInfo dsa = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
@@ -3036,14 +3038,38 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
     }
     VkPipeline dnp = dn_bad ? VK_NULL_HANDLE : pipe_for(iq_slot_m(dn_ty));
     if (!dn_bad && dnp == VK_NULL_HANDLE) dn_bad = -11;
+    /* Gathered dispatch (IN2_CHAIN_GATHERDISP): device-copy resident slabs into one visit buffer
+     * and dispatch ONCE (vs per-expert dispatches). Packed row sizes follow the upload packing. */
+    const int dn_slot = iq_slot(dn_ty);
+    const int dn_dstride = (dn_ty == 17) ? 3 : (dn_ty == 40 ? 4 : (dn_ty == 23 ? 8 : 1));
+    const size_t slab_w = (size_t) dn_out * (size_t) (n_act / IQ_ELEMS(dn_slot)) * (size_t) IQ_WORDS(dn_slot) * 4u;
+    const size_t slab_s = (size_t) dn_out * (size_t) (n_act / IQ_ELEMS(dn_slot)) * (size_t) dn_dstride * 4u;
+    int use_gather = 0;
+    if (!dn_bad && getenv("IN2_CHAIN_GATHERDISP") && dn_slot >= 0) {
+        const size_t need_w = slab_w * (size_t) ned, need_s = slab_s * (size_t) ned;
+        if (need_w > cx->dng_cap) {
+            if (cx->dng_w) { vkDestroyBuffer(L.dev, cx->dng_w, NULL); vkFreeMemory(L.dev, cx->dng_wm, NULL); cx->dng_w = VK_NULL_HANDLE; }
+            if (cx->dng_ws) { vkDestroyBuffer(L.dev, cx->dng_ws, NULL); vkFreeMemory(L.dev, cx->dng_wsm, NULL); cx->dng_ws = VK_NULL_HANDLE; }
+            if (buf_make(need_w, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &cx->dng_w, &cx->dng_wm, NULL) &&
+                buf_make(need_s, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                         VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &cx->dng_ws, &cx->dng_wsm, NULL)) {
+                cx->dng_cap = need_w;   /* capacity tracked on the words buffer (scales sized alongside) */
+                use_gather = 1;
+            }
+        } else use_gather = cx->dng_w != VK_NULL_HANDLE;
+    }
     for (int i = 0; i < ned && !dn_bad; ++i) {
+        if (use_gather && i > 0) break;   /* gathered: one set over the visit buffer */
         VkDescriptorSetAllocateInfo dsa = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
         dsa.descriptorPool = L.dp; dsa.descriptorSetCount = 1; dsa.pSetLayouts = &L.dslg;
         if (vkAllocateDescriptorSets(L.dev, &dsa, &qds_arr[i]) != VK_SUCCESS) { dn_bad = -11; break; }
-        write_set_q_ctx(qds_arr[i], eds[i]->w, eds[i]->ws, cx,
+        if (use_gather) write_set_q_ctx(qds_arr[i], cx->dng_w, cx->dng_ws, cx, 0, 0);
+        else write_set_q_ctx(qds_arr[i], eds[i]->w, eds[i]->ws, cx,
                         (VkDeviceSize) i * (VkDeviceSize) n_act * 4u,
                         (VkDeviceSize) i * (VkDeviceSize) dn_out * 4u);
     }
+    if (use_gather) for (int i = 0; i < ned; ++i) cx->expo_dn_map[i] = (uint32_t) (i * dn_out);
     if (dn_bad) {
         for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); if (qds_arr[i]) vkFreeDescriptorSets(L.dev, L.dp, 1, &qds_arr[i]); }
         return dn_bad;
@@ -3064,6 +3090,12 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
         vkCmdCopyBuffer(cb, cx->acts, cx->dacts, 1, &cs);
         VkBufferCopy cg = { 0, 0, (VkDeviceSize) n_exps * (VkDeviceSize) act_stride * 4u };
         vkCmdCopyBuffer(cb, cx->out, cx->gu_stage, 1, &cg);
+        if (use_gather) for (int i = 0; i < ned; ++i) {   /* resident slabs -> visit buffer (packed slices) */
+            VkBufferCopy cw = { 0, (VkDeviceSize) i * slab_w, (VkDeviceSize) slab_w };
+            VkBufferCopy cs2 = { 0, (VkDeviceSize) i * slab_s, (VkDeviceSize) slab_s };
+            vkCmdCopyBuffer(cb, eds[i]->w, cx->dng_w, 1, &cw);
+            vkCmdCopyBuffer(cb, eds[i]->ws, cx->dng_ws, 1, &cs2);
+        }
         VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
         mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
@@ -3078,12 +3110,21 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
         mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL); }
     {   struct { uint32_t n_rows, nblk_, n_out_, n_pos_; } pc = { (uint32_t) dn_out, (uint32_t) (n_act / 64), (uint32_t) dn_out, 1u };
-        const uint32_t groups = ((uint32_t) dn_out + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG;
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, dnp);
-        for (int i = 0; i < ned; ++i) {   /* per-expert dispatch: same CB, one submission */
-            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.plg, 0, 1, &qds_arr[i], 0, NULL);
+        if (use_gather) {   /* single dispatch over the gathered visit buffer */
+            const uint32_t total_rows = (uint32_t) ned * (uint32_t) dn_out;
+            pc.n_rows = total_rows;
+            const uint32_t groups = (total_rows + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG;
+            vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.plg, 0, 1, &qds_arr[0], 0, NULL);
             vkCmdPushConstants(cb, L.plg, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &pc);
             vkCmdDispatch(cb, groups, 1, 1);
+        } else {
+            const uint32_t groups = ((uint32_t) dn_out + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG;
+            for (int i = 0; i < ned; ++i) {   /* per-expert dispatch: same CB, one submission */
+                vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.plg, 0, 1, &qds_arr[i], 0, NULL);
+                vkCmdPushConstants(cb, L.plg, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &pc);
+                vkCmdDispatch(cb, groups, 1, 1);
+            }
         } }
     vkEndCommandBuffer(cb);
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
