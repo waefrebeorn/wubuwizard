@@ -473,6 +473,11 @@ Slermable pieces, in dependency order:
      test_kv_semigroup 588/588 incl. parent-from-raw == merge-of-children
      and the G=1 identity). The RoPE DC-filter/re-rotation layer is
      piece 2b with the engine block table (our KV is post-RoPE).
+     TABLE DONE 2026-12-07: src/wubu_kv_table.c metadata block table
+     (PagedAttention-pattern logical entries + RAW/LEAF/PARENTED/MASKED
+     state machine, O(1) parent mask on promote, water-filling tiers
+     stored per entry; test_kv_table 26/26). Remaining 2b: DC filter
+     math + engine wiring (attention reading parents/leaves).
   3. Water-filling VRAM tier allocator (KKT): extend wubu_vram_plan
      with per-(layer,block) tier assignment {Raw,1/4,1/16,1/64} under
      budget (Sched A: depth 0.55-0.90 -> G=16 else G=32).
