@@ -46,6 +46,14 @@ inline void wubu_model_gpu_free(wubu_model_t *m){(void)m;}
 #endif
 
 static volatile int g_stop = 0;
+/* Prompt token cap: heap buffer sized by GEN_PROMPT_MAX (default 64K).
+ * Was a fixed stack int[1024] — silently truncated every prompt past
+ * 1024 tokens (G13). Buffer must outlive mdl->ple_tokens borrows. */
+static int gen_prompt_cap(void) {
+    const char *e = getenv("GEN_PROMPT_MAX");
+    int v = e ? atoi(e) : 65536;
+    return v > 0 ? v : 65536;
+}
 static void handle_sigint(int sig) { (void)sig; g_stop = 1; }
 
 static double clock_seconds(void) {
@@ -187,13 +195,14 @@ static int persist_main(wubu_model_t *mdl, wubu_tokenizer_t *tok) {
         if (p_top_k == 0 || p_top_k > 256) p_top_k = 40;
 
         // Tokenize
-        int prompt_tokens[1024];
+        int gen_cap = gen_prompt_cap();
+        int *prompt_tokens = (int *)malloc((size_t)gen_cap * sizeof(int));
         int n_prompt;
         if (chat_mode) {
             n_prompt = build_chat_prompt(tok, text, mdl->gqa_cache_len,
-                                          prompt_tokens, 1024);
+                                          prompt_tokens, gen_cap);
         } else {
-            n_prompt = wubu_tokenizer_encode(tok, text, prompt_tokens, 1024);
+            n_prompt = wubu_tokenizer_encode(tok, text, prompt_tokens, gen_cap);
             if (getenv("GEN_TRACE")) { fprintf(stderr, "[prompt]"); for (int pi = 0; pi < n_prompt; pi++) fprintf(stderr, " %d", prompt_tokens[pi]); fprintf(stderr, "\n"); }
             if (n_prompt <= 0) {
                 prompt_tokens[0] = tok->bos_id >= 0 ? tok->bos_id : 248044;
@@ -312,12 +321,13 @@ int main(int argc, char **argv) {
     }
 
     // Tokenize
-    int prompt_tokens[1024];
+    int gen_cap = gen_prompt_cap();
+    int *prompt_tokens = (int *)malloc((size_t)gen_cap * sizeof(int));
     int n_prompt;
     if (chat_mode) {
-        n_prompt = build_chat_prompt(&tok, prompt, 0, prompt_tokens, 1024);
+        n_prompt = build_chat_prompt(&tok, prompt, 0, prompt_tokens, gen_cap);
     } else {
-        n_prompt = wubu_tokenizer_encode(&tok, prompt, prompt_tokens, 1024);
+        n_prompt = wubu_tokenizer_encode(&tok, prompt, prompt_tokens, gen_cap);
         if (getenv("GEN_TRACE")) { fprintf(stderr, "[prompt]"); for (int pi = 0; pi < n_prompt; pi++) fprintf(stderr, " %d", prompt_tokens[pi]); fprintf(stderr, "\n"); }
         if (n_prompt <= 0) { prompt_tokens[0] = tok.bos_id >= 0 ? tok.bos_id : 248044; n_prompt = 1; }
     }
