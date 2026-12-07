@@ -1537,7 +1537,8 @@ static int iq_collect_inner(float *y) {
         g_iq_wait += vk_now() - _w0;
         if (_wr != VK_SUCCESS) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY2 line %d\n", __LINE__); return 0; } }
     vkResetFences(L.dev, 1, &L.fence);
-    L.iq_dispatch_s += vk_now() - t0;
+    /* no iq_dispatch_s here: this span is the fence WAIT (already in g_iq_wait above), not dispatch.
+     * Booking it as dispatch made VKPH report sub=7.7 ms/visit for what is really wait time. */
     g_ph_calls++; g_ph_wall += vk_now() - g_ph_t0;
     if (getenv("IN2_VK_STATS") && (g_ph_calls % 8) == 0) wubu_vk_iq_phase_report();
     const double tcp = vk_now();
