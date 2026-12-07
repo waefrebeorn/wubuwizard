@@ -273,6 +273,16 @@ expert visit (workers idle behind it), and still diverges
 (act output is packed [exp][n] per act.comp, so the copy layout is
 not the bug; divergence untriaged in dead code). Split visit stands.
 A viable chain must record natively on the per-thread iq_ctx.
+UPDATE 2026-12-07 (10): 1024+ token "divergence" CLOSED as benign.
+Bisect: flips at gen14 (1201-tok prompt) and gen0 (2586-tok) but
+606/903/1024/1541-token prompts are token-identical -- non-monotonic
+in length, persists at 20GB budget (no eviction), logit drift at
+flip ~0.1 (activation-quantizer scale). Cause: CPU vec_dot uses
+Q8_K activation quantization (~0.4% err) while the Vulkan F32 lane
+consumes exact f32 activations -- two valid roundings; flips occur
+at near-tie argmaxes only. GRPPARITY rel 1e-7 vs exact-math
+reference stands. Not a lane bug; the F32 lane is the more
+accurate side.
 
 ### G8 — PLE n-gram injection unimplemented; KV codecs fp16-only
 Evidence: Qwen4 file carries ple_key/ple_value/ple_conv1d roles
