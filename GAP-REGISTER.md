@@ -497,6 +497,10 @@ Slermable pieces, in dependency order:
      solves tiers read-only at forward end (re-solves per +32 stored
      tokens): 72 entries @5 tok, 2304 @1201 tok, Sched-A parent counts
      printed; output-neutral verified. Attention still reads raw KV.
+     SHADOW COMPOSE 2026-12-07: IN2_KV_HIER_COMPOSE=1 additionally
+     composes Sched-A parents from live f32 rows (40/40 linked, mass
+     error 0) and exercises promote (parent MASKED, siblings LEAF).
+     Attention read path unchanged -- wiring decision pending.
      CROSS-CHECK 2026-12-07 (@naritaasah1 post 2129794870185459919):
      kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver is an independent C++
      implementation of the trained PHOTON hierarchy (.photon container =
