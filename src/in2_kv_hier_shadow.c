@@ -14,11 +14,11 @@
 void in2_kv_hier_shadow(void)
 {
     if (!getenv("IN2_KV_HIER")) return;
-    static int done = 0;
-    if (done) return;
-    done = 1;
+    static int last_solved = -32;   /* n_stored at last solve; re-solve each time KV grows a block (sentinel: first solve always runs) */
     int visit = -1, pos0 = 0;
     in2_kv_t *kv = in2_kv_current(&visit, &pos0);
+    if (kv && kv->n_stored < last_solved + 32) return;   /* CB=32 below: no new block since last solve */
+    last_solved = kv ? kv->n_stored : last_solved;
     if (!kv || !kv->k || kv->q8 || kv->f16) {
         fprintf(stderr, "KVHIER shadow: cache not f32 (q8=%d f16=%d k=%p) -- skipped\n",
                 kv ? kv->q8 : -1, kv ? kv->f16 : -1, kv ? (void *) kv->k : NULL);
@@ -53,8 +53,17 @@ void in2_kv_hier_shadow(void)
     } else {
         int hist[4] = { 0, 0, 0, 0 };
         for (int i = 0; i < t.n; ++i) hist[t.e[i].tier]++;
-        fprintf(stderr, "KVHIER shadow: entries=%d budget=%.1f tiers raw=%d q=%d s16=%d s64=%d pos0=%d n_stored=%d\n",
-                t.n, budget, hist[0], hist[1], hist[2], hist[3], pos0, kv->n_stored);
+        /* Sched-A parent estimate: cold (tier>=2) entries per visit group into
+         * G-sized parents (G by normalized visit depth: 16 in [0.55,0.90], else 32). */
+        int parents = 0;
+        for (int v = 0; v < kv->n_visit; ++v) {
+            int cold = 0;
+            for (int i = 0; i < t.n; ++i)
+                if (t.e[i].layer == v && t.e[i].tier >= 2) ++cold;
+            parents += cold / wubu_kv_sched_a_group(v, kv->n_visit);
+        }
+        fprintf(stderr, "KVHIER shadow: entries=%d budget=%.1f tiers raw=%d q=%d s16=%d s64=%d parents~%d pos0=%d n_stored=%d\n",
+                t.n, budget, hist[0], hist[1], hist[2], hist[3], parents, pos0, kv->n_stored);
     }
     wubu_kv_table_free(&t);
 }

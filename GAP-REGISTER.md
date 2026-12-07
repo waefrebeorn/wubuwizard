@@ -493,6 +493,10 @@ Slermable pieces, in dependency order:
      (mass dilution on random data, expected); leaf promotion (mask
      parent, read leaf raw) retrieves the needle at cos 1.000000 and
      matches full attention exactly. 9019 checks pass.
+     SHADOW LIVE 2026-12-07: in2_kv_hier_shadow.c -- env IN2_KV_HIER=1
+     solves tiers read-only at forward end (re-solves per +32 stored
+     tokens): 72 entries @5 tok, 2304 @1201 tok, Sched-A parent counts
+     printed; output-neutral verified. Attention still reads raw KV.
      CROSS-CHECK 2026-12-07 (@naritaasah1 post 2129794870185459919):
      kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver is an independent C++
      implementation of the trained PHOTON hierarchy (.photon container =
