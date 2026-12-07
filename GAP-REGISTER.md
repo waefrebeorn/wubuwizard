@@ -621,6 +621,19 @@ Slermable pieces, in dependency order:
      2080 cold tokens into 4-8 slots with 8-29% heads promoted.
      A production policy promotes per-head below threshold and
      keeps parents only where cos holds -- visit-depth-dependent.
+     LINK RECON 2026-12-07: kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver
+     @8fa8263 (post 2129828658454085659, Linux CUDA alpha 1.1.1):
+     TRAINED hierarchy (sidecar weights, encoder+decoder share base
+     weights, independent KV spans) on llama.cpp@527b671 CUDA sm_120;
+     .photon container = PHOTON1\\n + u64 JSON meta + 4KiB-aligned dual
+     GGUF (base+hierarchy, sha256-verified). Bounded supports:
+     retrieval<=64, tool<=768, active-turn<=512 tokens; chunk<=2048,
+     prefix 2..32, rank<=256. Lessons for us: reserve 1 output row per
+     batched prefill (26MB vs 213MB scheduler buffers measured there);
+     bounded-support knobs mirror our tier budgets. Their impl is
+     noncommercial-licensed -- semantics only, no code import. Model
+     Inkling2-mini-unlock-PHOTON (17.6GB) exists as a possible oracle
+     but solves the trained-hierarchy problem, not KV compression.
      ENCODING FINDING 2026-12-07: this model's GQA layers use a learned
      RELATIVE BIAS table (in2_sliding rel_bias/rel_clip + sink), not
      RoPE -- stored keys carry no rotation. So the DC layer does not
