@@ -595,20 +595,18 @@ Slermable pieces, in dependency order:
      composes Sched-A parents from live f32 rows (40/40 linked, mass
      error 0) and exercises promote (parent MASKED, siblings LEAF).
      Attention read path unchanged -- wiring decision pending.
-     STRUCTURAL FINDING 2026-12-07: in2_layer_full does NOT store into
-     g_kv (recomputes attention from the blocks history), so shadow
-     full-visit entries read never-written (zero) rows; sliding visits
-     hold only 32 blocks (1024-ring) so >=16-cold parent groups cannot
-     form there either. G16 wiring therefore requires touching the
-     full-layer recompute path, not just g_kv reads. QCMP probe
-     (IN2_KV_HIER_QCMP, per-visit query snapshots, written-visit gated,
-     ring-window reads) is in place but cannot measure until that
-     wiring exists. Shadow solve now skips zero-energy visits
-     (skipv=24 of 72 at 1201 tok -- the never-written full/loop
-     visits); entries=1536 written-only. Full-layer history path
-     (in2_layer_full attends a single current k + sink per its
-     snippet; history source unresolved) is not a contained store --
-     do not wire blind.
+     STRUCTURAL FINDING 2026-12-07 CORRECTED: in2_layer_full is legacy
+     single-token reference; the shipping full path in2_layer_full_seq
+     DOES store to g_kv (in2_kv_store_post_k/v, visit=vvis). Unwritten
+     visits are 48-71 only (allocated slots, no writer; loop passes use
+     the 3-row g_kv2). Shadow solve skips them (skipv=24). QCMP probe
+     (per-visit query snapshots incl. full_seq hooks, written-visit
+     gated, ring-window reads) at 2586 tok, budget forced to 100:
+     parent-attention cos_mean 0.86-0.98 across visits 38-47 (2-4 slots,
+     keys-only, no rel-bias), cos_min 0.59-0.80 -- wiring is viable but
+     needs a leaf-promotion policy for weak heads. NOTE: default budget
+     (entries/4) degenerates to all-tier-q (no parents ever form);
+     hierarchy is inert unless IN2_KV_HIER_BUDGET is tightened.
      ENCODING FINDING 2026-12-07: this model's GQA layers use a learned
      RELATIVE BIAS table (in2_sliding rel_bias/rel_clip + sink), not
      RoPE -- stored keys carry no rotation. So the DC layer does not

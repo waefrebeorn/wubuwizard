@@ -76,7 +76,7 @@ void in2_kv_hier_shadow(void)
             be[bi] = bn ? e / bn : 0.0;
             venergy += e;
         }
-        if (venergy <= 0.0) { ++skipped_visits; continue; }
+        if (venergy <= 0.0) { ++skipped_visits; if (getenv("IN2_KV_HIER_DBG")) fprintf(stderr, "KVHIER skipv visit=%d cap=%d filled=%d\n", v, rows_cap, filled); continue; }
         for (int b0 = 0, bi = 0; b0 < filled; b0 += CB, ++bi) {
             const int bn = filled - b0 < CB ? filled - b0 : CB;
             const int idx = wubu_kv_table_add(&t, v, b0 / CB, be[bi]);

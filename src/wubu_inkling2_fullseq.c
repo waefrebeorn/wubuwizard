@@ -193,6 +193,10 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
             logf(fmaxf(((float)(POS(t)) + 1.0f) / (float)cfg->log_scale_floor, 1.0f));
         for (int i = 0; i < qdim; ++i) qt[i] *= tau;
     }
+    if (!fuse3 && omp_get_thread_num() == 0 && getenv("IN2_KV_HIER_QCMP")) {
+        extern void in2_kv_hier_set_query(const float *, int, int, int, int);
+        in2_kv_hier_set_query(q + (size_t) (n_tok - 1) * (size_t) qdim, qdim, HD, NH, vvis);
+    }
     /* FP2(2) closes at the end of the q loop. It used to sit 45 lines lower, past the k/v borrows and six callocs,
      * so the "q" label measured a 0.40 ms projection plus ~2.1 ms of buffer churn per visit -- eight visits a token,
      * 17 ms of a 120 ms token wearing the wrong name. The borrow/calloc block now has its own bracket, [7]. */
@@ -254,6 +258,10 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
             const float tau3 = 1.0f + cfg->log_scale_alpha *
                 logf(fmaxf(((float)(POS(0)) + 1.0f) / (float)cfg->log_scale_floor, 1.0f));
             for (int i = 0; i < qdim; ++i) q[i] *= tau3;
+            if (omp_get_thread_num() == 0 && getenv("IN2_KV_HIER_QCMP")) {
+                extern void in2_kv_hier_set_query(const float *, int, int, int, int);
+                in2_kv_hier_set_query(q, qdim, HD, NH, vvis);
+            }
         }
         if (kv) {
             /* Prepend the three cached raw rows as if they were part of this batch, run the tested conv over
