@@ -67,7 +67,7 @@ __attribute__((destructor)) static void ts_at_exit(void) {
                         g_ts_n, g_ts_ns / 1e9, g_ts_ns / 1e3 / (double) g_ts_n);
 }
 
-#define IQ_SLOTS 9   /* one owner for the slot count (table below; g_iq_slot counter sizes from it) */
+#define IQ_SLOTS 10   /* one owner for the slot count (table below; g_iq_slot counter sizes from it) */
 static const iq_slot_t iq_slots[IQ_SLOTS] = {
     { "iq2",    GGML_TYPE_IQ2_XXS, 16, 8, "shaders/iq2_group.spv",     "shaders/iq2_group_np.spv"   },
     { "iq2xs",  GGML_TYPE_IQ2_XS,  16, 8, "shaders/iq2xs_group.spv",   "shaders/iq2xs_group_np.spv" },
@@ -78,6 +78,7 @@ static const iq_slot_t iq_slots[IQ_SLOTS] = {
     { "nvfp4",  GGML_TYPE_NVFP4,    8, 4, "shaders/nvfp4_group.spv",   NULL                         },
     { "nvfp4m", GGML_TYPE_NVFP4,    8, 8, "shaders/nvfp4_gemm_m.spv",  NULL                         },
     { "iq3xxs", GGML_TYPE_IQ3_XXS, 24, 8, "shaders/iq3xxs_group.spv", NULL },   /* 96 B payload: qs[64] + aux[8] */
+    { "iq4xs",  GGML_TYPE_IQ4_XS,  32, 8, "shaders/iq4xs_group_f32.spv", "shaders/iq4xs_group_f32.spv" },   /* LM head: qs[128] words; dl in ws (dstride 8) */
 };
 /* Derived, never restated: the widest push-constant block any slot reads, as bytes. Every group layout must cover this or
  * a shader reads past the declared range -- undefined behaviour the driver has been papering over. */
@@ -107,7 +108,7 @@ float ue4m3_to_f32(unsigned char);   /* owner: wubu_dequant_fp4.c */
 static int iq_slot(int ty) {
     switch (ty) { case GGML_TYPE_IQ2_XXS: return 0; case GGML_TYPE_IQ2_XS: return 1; case GGML_TYPE_IQ2_S: return 2;
                   case GGML_TYPE_IQ1_S: return 3; case GGML_TYPE_Q2_0: return 4; case GGML_TYPE_NVFP4: return 6;
-                  case GGML_TYPE_IQ3_XXS: return 8; }
+                  case GGML_TYPE_IQ3_XXS: return 8; case GGML_TYPE_IQ4_XS: return 9; }
     return -1;
 }
 
@@ -222,7 +223,7 @@ static struct {
     VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe;
     VkDescriptorPool dp;
     /* IQ2/IQ1 expert lane: the original packed blocks, dispatched as one group per layer-visit */
-    VkDescriptorSetLayout dslg; VkPipelineLayout plg; VkPipeline pipeg[7];
+    VkDescriptorSetLayout dslg; VkPipelineLayout plg; VkPipeline pipeg[IQ_SLOTS];
     VkPipelineLayout plg_np; VkPipeline pipeg_np[5];   /* 4-row batched expert lane, per format */
     VkPipeline pipeg_ns[5];                            /* N-stationary lane (NS_N positions per dispatch), per format */
     int dot4;
@@ -1025,7 +1026,7 @@ static entry *cache_upload_iq(int64_t id, const void *rows, int ty, int n_rows, 
      * carries its scales inside the payload and needs one. */
     /* NVFP4: the four UE4M3 scales are converted to f32 HERE, once per tensor, so the shader holds no E4M3 decode (and
      * the subnormal branch that broke the first nvfp4 kernel cannot bite). Payload is the 32 code bytes, scales separate. */
-    const int dstride = (ty == 17) ? 3 : (ty == 40 ? 4 : 1);
+    const int dstride = (ty == 17) ? 3 : (ty == 40 ? 4 : (ty == 23 ? 8 : 1));   /* ty23: dl per 32-group, precomputed host-side */
     const size_t wbytes = (size_t) n_rows * (size_t) nb256 * (size_t) W * 4;
     const size_t sbytes = (size_t) n_rows * (size_t) nb256 * (size_t) dstride * 4;
     if (!evict_make_room(wbytes + sbytes, 0)) return NULL;   /* iq uploads: pool 0 */
@@ -1051,6 +1052,19 @@ static entry *cache_upload_iq(int64_t id, const void *rows, int ty, int n_rows, 
             if (ty == 40) {
                 for (int s = 0; s < 4; ++s) dstsc[(size_t) b * 4 + s] = ue4m3_to_f32(blk[s]);
                 memcpy(dstw + (size_t) b * (size_t) W, blk + 4, (size_t) (W * 4));   /* 32 code bytes */
+                continue;
+            }
+            if (ty == 23) {
+                /* IQ4_XS: precompute dl[8] per block here, once per tensor (the shader reads
+                 * qs nibbles x kvalues x dl -- mirrors dequantize_iq4_xs_row exactly). */
+                uint16_t h23; memcpy(&h23, blk, 2);
+                uint16_t sh23; memcpy(&sh23, blk + 2, 2);
+                const float d23 = vk_f16(h23);
+                for (int ib = 0; ib < 8; ++ib) {
+                    const int ls = ((blk[4 + ib/2] >> 4*(ib%2)) & 0xf) | (((sh23 >> 2*ib) & 3) << 4);
+                    dstsc[(size_t) b * 8 + ib] = d23 * (float) (ls - 32);
+                }
+                memcpy(dstw + (size_t) b * (size_t) W, blk + 8, (size_t) (W * 4));   /* qs[128] */
                 continue;
             }
             uint16_t h; memcpy(&h, blk, 2);
@@ -1172,11 +1186,11 @@ static int iq_a32_ty(int ty)
      * 4x activation traffic. */
     return getenv("IN2_GRP_Q8") == NULL
         && (ty == GGML_TYPE_IQ1_S || ty == GGML_TYPE_IQ2_XXS || ty == GGML_TYPE_IQ2_XS || ty == GGML_TYPE_IQ2_S
-            || ty == GGML_TYPE_IQ3_XXS);
+            || ty == GGML_TYPE_IQ3_XXS || ty == GGML_TYPE_IQ4_XS);
 }
 static int iq_a32_slot(int slot)
 {
-    return getenv("IN2_GRP_Q8") == NULL && (slot == 3 || slot == 0 || slot == 1 || slot == 2 || slot == 8);   /* 3=iq1s, 0=iq2, 1=iq2xs, 2=iq2s, 8=iq3xxs */
+    return slot == 9 || (getenv("IN2_GRP_Q8") == NULL && (slot == 3 || slot == 0 || slot == 1 || slot == 2 || slot == 8));   /* 3=iq1s, 0=iq2, 1=iq2xs, 2=iq2s, 8=iq3xxs, 9=iq4xs (f32 only) */
 }
 static const char *iq_spv_a32(int slot)
 {
@@ -1184,6 +1198,7 @@ static const char *iq_spv_a32(int slot)
     if (slot == 8) return "shaders/iq3xxs_group_f32.spv";
     if (slot == 3) return "shaders/iq1s_group_f32.spv";
     if (slot == 0) return "shaders/iq2_group_f32.spv";
+    if (slot == 9) return "shaders/iq4xs_group_f32.spv";
     return slot == 1 ? "shaders/iq2xs_group_f32.spv" : "shaders/iq2s_group_f32.spv";
 }
 static void act_f32_at(const float *x, int n, int foff)
@@ -1288,10 +1303,33 @@ int wubu_vk_iq_group(int64_t id, const void *rows, int ty, int n_rows_total, int
     return rc;
 }
 
+/* One lane mutex for every submission on the shared command buffer/fence (the matvec paths at the
+ * file's tail already take it). iq_begin_impl records into L.cb and submits with L.fence, then collect()
+ * waits and copies out -- from OpenMP expert threads that pair MUST be atomic: two threads recording
+ * into one command buffer corrupted the driver's state and segfaulted in libnvidia-glcore (default
+ * route, 128-token generation, 2026-12-07). The mutex is therefore held from begin until collect
+ * completes; a second begin on the holding thread declines instead of deadlocking. */
+static pthread_mutex_t g_vk_lane_mtx = PTHREAD_MUTEX_INITIALIZER;
+static _Thread_local int t_iq_hold;
+
 /* One implementation, two entry points: the plain visit passes epos = NULL, n_pos = 1 and packs position 0, which is
  * the pre-union behaviour exactly. A union launch passes one entry per (position, expert) and packs the position into the
  * top 8 bits of expo, so the shader can index a different activation per entry without a seventh binding. */
+static int iq_begin_inner(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
+                         const int *idx, const int *epos, int n_entries, int n_pos, int n_out, const float *x);
+static int iq_collect_inner(float *y);
+
 static int iq_begin_impl(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
+                         const int *idx, const int *epos, int n_entries, int n_pos, int n_out, const float *x) {
+    if (t_iq_hold) return 0;   /* this thread already has a submission in flight; decline, caller falls back */
+    pthread_mutex_lock(&g_vk_lane_mtx);
+    t_iq_hold = 1;
+    const int rc = iq_begin_inner(id, rows, ty, n_rows_total, n_in, idx, epos, n_entries, n_pos, n_out, x);
+    if (!rc) { t_iq_hold = 0; pthread_mutex_unlock(&g_vk_lane_mtx); }   /* declined: collect will not run */
+    return rc;
+}
+
+static int iq_begin_inner(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
                          const int *idx, const int *epos, int n_entries, int n_pos, int n_out, const float *x) {
     /* ASAN caught this as a global-buffer-overflow: g_iq_slot was [5] while slots 5 and 6 (q2_0, nvfp4) exist, so every
      * nvfp4 down call wrote 8 bytes past the array -- in the DECODE path too, not just the probe. */
@@ -1480,6 +1518,14 @@ float wubu_vk_out_probe(int i) {
 }
 
 int wubu_vk_iq_group_collect(float *y) {
+    if (!t_iq_hold || !L.iq_pending) return 0;   /* only the thread that began may collect */
+    const int rc = iq_collect_inner(y);
+    t_iq_hold = 0;
+    pthread_mutex_unlock(&g_vk_lane_mtx);
+    return rc;
+}
+
+static int iq_collect_inner(float *y) {
     if (!L.iq_pending) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY2 line %d\n", __LINE__); return 0; }
     const double t0 = vk_now();
     {   const double _w0 = vk_now();
@@ -1531,6 +1577,17 @@ static VkPipeline pipe_np(int slot) {
 /* The MoE visit has four separable costs -- CPU staging, command recording, submit, and the fence wait that contains the GPU
  * work. Only the fence wait contains the kernel, and splitting them is the only way to tell a slow kernel from a slow hand-off. */
 int wubu_vk_iq_group_np(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
+                        const int *idx, int n_exps, int n_out, const float *X, int n_pos, float *Y){
+    if (t_iq_hold) return 0;   /* caller thread already owns an iq submission; decline to CPU */
+    pthread_mutex_lock(&g_vk_lane_mtx);
+    t_iq_hold = 1;
+    const int rc = wubu_vk_iq_group_np_inner(id, rows, ty, n_rows_total, n_in, idx, n_exps, n_out, X, n_pos, Y);
+    t_iq_hold = 0;
+    pthread_mutex_unlock(&g_vk_lane_mtx);
+    return rc;
+}
+
+int wubu_vk_iq_group_np_inner(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
                         const int *idx, int n_exps, int n_out, const float *X, int n_pos, float *Y) {
     /* IN2_GU_NP reaches this entry directly from the grouped gate_up; requiring IN2_VK_EXPS here coupled the kernel to
      * an unrelated experiment that also enables the union path, and the mixture produced garbage tokens at 32. */
@@ -1633,6 +1690,17 @@ static VkPipeline pipe_ns(int slot) {
 }
 
 int wubu_vk_iq_group_ns(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
+                        const int *idx, int n_exps, int n_out, const float *X, int n_pos, float *Y){
+    if (t_iq_hold) return 0;   /* caller thread already owns an iq submission; decline to CPU */
+    pthread_mutex_lock(&g_vk_lane_mtx);
+    t_iq_hold = 1;
+    const int rc = wubu_vk_iq_group_ns_inner(id, rows, ty, n_rows_total, n_in, idx, n_exps, n_out, X, n_pos, Y);
+    t_iq_hold = 0;
+    pthread_mutex_unlock(&g_vk_lane_mtx);
+    return rc;
+}
+
+int wubu_vk_iq_group_ns_inner(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
                         const int *idx, int n_exps, int n_out, const float *X, int n_pos, float *Y) {
     if (!wubu_vk_ready() || !getenv("IN2_NS")) return 0;
     /* NS_N is baked into the shader at build time (-DNS_N=...). Handing it any other count writes a different number of output
@@ -1702,6 +1770,17 @@ int wubu_vk_iq_group_ns(int64_t id, const void *rows, int ty, int n_rows_total, 
  *
  * Returns 0 on success (the convention the engine's multi-expert call site uses), negative on decline. */
 int wubu_vk_q20_group(int64_t id, const void *rows, int n_rows_total, int n_in,
+                      const int *idx, int n_exps, int n_out, const float *const *xs, float **ys){
+    if (t_iq_hold) return 0;   /* caller thread already owns an iq submission; decline to CPU */
+    pthread_mutex_lock(&g_vk_lane_mtx);
+    t_iq_hold = 1;
+    const int rc = wubu_vk_q20_group_inner(id, rows, n_rows_total, n_in, idx, n_exps, n_out, xs, ys);
+    t_iq_hold = 0;
+    pthread_mutex_unlock(&g_vk_lane_mtx);
+    return rc;
+}
+
+int wubu_vk_q20_group_inner(int64_t id, const void *rows, int n_rows_total, int n_in,
                       const int *idx, int n_exps, int n_out, const float *const *xs, float **ys)
 {
     if (!wubu_vk_ready()) return -1;
@@ -1862,7 +1941,6 @@ static int wubu_vk_matvec_locked(int64_t tensor_id, const void *rows, int ty, in
  * i.e. 24 threads corrupting the shared state and the heap, which is why the upload "succeeded" and then the process
  * vanished. A mutex is the fix that matches the single-fence submission model: concurrent projections queue, and they
  * would be serialised by that one fence anyway. */
-static pthread_mutex_t g_vk_lane_mtx = PTHREAD_MUTEX_INITIALIZER;
 
 /* Multi-position Q2_0 down projection: one expert slab read serves n_pos tokens (shaders/q2_0_gemm_m.spv, slot 5).
  *

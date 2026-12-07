@@ -24,6 +24,7 @@ void dequantize_iq2_xxs_row(const uint8_t *data, float *output, long long n_elem
 void dequantize_iq2_xs_row(const uint8_t *data, float *output, long long n_elems);
 void dequantize_iq2_s_row(const uint8_t *data, float *output, int64_t n_elems);
 void dequantize_iq1_s_row(const uint8_t *data, float *output, int64_t n_elems);
+void dequantize_iq4_xs_row(const uint8_t *data, float *output, int64_t n_elems);
 
 typedef void (*deq_fn)(const uint8_t *, float *, long long);
 
@@ -56,6 +57,7 @@ int main(int argc, char **argv) {
         case 17: blk = 74; nm = "iq2_xs";  deq = (deq_fn) dequantize_iq2_xs_row;  break;
         case 22: blk = 82; nm = "iq2_s";   deq = (deq_fn) dequantize_iq2_s_row;   break;
         case 19: blk = 50; nm = "iq1_s";   deq = (deq_fn) dequantize_iq1_s_row;   break;
+        case 23: blk = 136; nm = "iq4_xs"; deq = (deq_fn) dequantize_iq4_xs_row; break;
         default: fprintf(stderr, "type %d has no lane\n", ty); return 2;
     }
     if (K % 256) { fprintf(stderr, "K must be a multiple of 256\n"); return 2; }

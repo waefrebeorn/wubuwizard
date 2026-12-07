@@ -1,0 +1,91 @@
+// iq4xs_group_f32.comp -- IQ4_XS (ty23) group GEMV, F32 activation. The LM head lane.
+//
+// Same skeleton as iq2_group_f32.comp (split-K over 256-blocks, expo row bases, gpart reduction);
+// only the block decode differs. IQ4_XS block (256 elems, 136 B): d f16 + scales_h u16 +
+// scales_l[4] + qs[128]. The host staging (cache_upload_iq, ty==23) precomputes the per-32-group
+// scale dl = d*(ls-32) into binding 1 (eight floats per block, in block order) and packs the raw
+// qs bytes as words in binding 0, so the shader never unpacks fp16 or the scale nibbles:
+//   y[ib*32 + j]    = dl[ib] * kvalues[qs[ib*16+j] & 0xf]
+//   y[ib*32 + j+16] = dl[ib] * kvalues[qs[ib*16+j] >> 4]
+// mirroring dequantize_iq4_xs_row (gguf_reader.c) exactly. The kvalues table is the IQ4_NL
+// codebook (-127..113); weights are signed ints, activation is raw f32 (the oracle-exact
+// configuration the iq2 group lane proved out -- no activation quantisation anywhere).
+#version 450
+
+#ifndef SPLIT
+#define SPLIT 4
+#endif
+#define ROWS_PER_WG 8
+layout(local_size_x = SPLIT * ROWS_PER_WG, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Wpack  { uint wp[]; };    /* qs words: 32 per 256-block */
+layout(set = 0, binding = 1) readonly buffer Wd     { float wd[]; };   /* dl per 32-group: 8 per block */
+layout(set = 0, binding = 2) readonly buffer A32    { float a32[]; };  /* raw f32 activation */
+layout(set = 0, binding = 3) readonly buffer Ascale { float as_[]; };  /* unused in f32 mode (layout parity) */
+layout(set = 0, binding = 4) writeonly buffer Yout  { float y[];  };
+
+const float kv[16] = {
+    -127.0, -104.0, -83.0, -65.0, -49.0, -35.0, -22.0, -10.0,
+       1.0,   13.0,  25.0,  38.0,  53.0,  69.0,  89.0, 113.0
+};
+shared float skv[16];
+
+void load_tables(uint tid, uint n) {
+    for (uint i = tid; i < 16u; i += n) skv[i] = kv[i];
+}
+
+/* One 256-block: eight 32-groups; group ib reads qs bytes ib*16..ib*16+15 (four words) and
+ * activation elements (gb+b*8+ib)*32 .. +31. */
+float one_block_g(uint wb, uint b, uint gb) {
+    float acc = 0.0;
+    const uint wbase = wb * 32u;
+    const uint abase = (gb + b * 8u) * 32u;
+    for (uint ib = 0u; ib < 8u; ++ib) {
+        const float dl = wd[wb * 8u + ib];
+        const uint ab = abase + ib * 32u;
+        for (uint j = 0u; j < 16u; ++j) {
+            const uint byte = (wp[wbase + ib * 4u + (j >> 2u)] >> (8u * (j & 3u))) & 0xFFu;
+            acc += dl * (skv[byte & 15u] * a32[ab + j] + skv[byte >> 4u] * a32[ab + 16u + j]);
+        }
+    }
+    return acc;
+}
+
+float one_block(uint wb, uint b) { return one_block_g(wb, b, 0u); }
+
+layout(set = 0, binding = 5) readonly buffer Expo { uint expo[]; };   /* row base of each expert in this launch */
+layout(push_constant) uniform PC2 { uint n_out; uint nblk; uint n_exps; } pc2;
+
+shared float gpart[SPLIT * ROWS_PER_WG];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    load_tables(tid, SPLIT * ROWS_PER_WG);
+    barrier();
+    const uint per = (pc2.n_out + uint(ROWS_PER_WG) - 1u) / uint(ROWS_PER_WG);
+    const uint ex = gl_WorkGroupID.x / per;
+    const uint row = (gl_WorkGroupID.x % per) * uint(ROWS_PER_WG) + tid / uint(SPLIT);
+    if (row >= pc2.n_out) return;
+    const uint lane = tid % SPLIT;
+    const uint nblk = pc2.nblk;
+    const uint ordinal = ex * pc2.n_out + row;          /* where this row's answer goes */
+    const uint sbase = ((expo[ex] & 0xFFFFFFu) + row) * nblk;
+    const uint gb = (expo[ex] >> 24u) * (nblk * 8u);
+    const uint q = nblk / uint(SPLIT);
+    const uint b0 = lane * q;
+    const uint b1 = (lane == uint(SPLIT) - 1u) ? nblk : (lane + 1u) * q;
+    float acc0 = 0.0, acc1 = 0.0;
+    uint b = b0;
+    for (; b + 2u <= b1; b += 2u) {
+        acc0 += one_block_g(sbase + b, b, gb);
+        acc1 += one_block_g(sbase + b + 1u, b + 1u, gb);
+    }
+    for (; b < b1; ++b) acc0 += one_block_g(sbase + b, b, gb);
+    gpart[tid] = acc0 + acc1;
+    barrier();
+    if (lane == 0u) {
+        float t = 0.0;
+        for (uint i = 0u; i < uint(SPLIT); ++i) t += gpart[tid + i];
+        y[ordinal] = t;
+    }
+}

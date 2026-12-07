@@ -215,17 +215,21 @@ int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t ele
     if (t && t->info && t->info->ggml_type == 23 && n_out > 0 && n_in > 0 && in2_blk_elems(23) > 0 && (n_in % in2_blk_elems(23)) == 0
         && getenv("IN2_NO_IQ4_GPU") == NULL && getenv("IN2_NO_GPU") == NULL && getenv("IN2_NO_VK_HEAD") == NULL
         && (getenv("IN2_GPU_Q") || getenv("IN2_VK_HEAD") || getenv("IN2_DN_LANE"))) {
+        /* Env-gated (measured 2026-12-07: native head token-identical; @128 tok/s inside noise
+         * of the CPU head, @32 loses ~1 s to first-touch upload -- so opt-in, not default). */
         const int64_t rb23g = gguf_raw_size(23, n_in);
         /* Vulkan head (the CUDA resident kernel below is quarantined -- in2_qsym always returns NULL now):
-         * wubu_vk_matvec requantises IQ4_XS to Q8_0 once per chunk and holds it resident, keyed on the same
-         * chunk-offset ident. The lane gates itself on IN2_VK_HEAD; a decline falls through to the CPU dot. */
+         * native IQ4_XS group lane (slot 9, F32 activation, packed qs streamed resident -- no requantise
+         * round-trip, so the arithmetic is the CPU oracle's own). The lane gates itself on IN2_VK_HEAD;
+         * a decline falls through to the CPU dot. */
         if (rb23g > 0 && !in2_qsym(23)) {
             wubu_in2_tensor_t sh23 = *t;
             const int64_t bo23 = (elem_off == 0) ? 0 : gguf_raw_size(23, elem_off);
             if (bo23 >= 0) {
                 sh23.file_offset = t->file_offset + bo23;
                 const unsigned char *m23 = wubu_inkling2_map_ptr(ctx, &sh23);
-                if (m23 && wubu_vk_matvec(sh23.file_offset, m23, 23, n_out, n_in, x, y)) return WUBU_INKLING2_OK;
+                if (m23) { const int idx0[1] = {0};
+                    if (wubu_vk_iq_group(sh23.file_offset, m23, 23, n_out, n_in, idx0, 1, n_out, x, y)) return WUBU_INKLING2_OK; }
             }
         }
         if (rb23g > 0 && in2_qsym(23) && g_q_fn[3]) {
