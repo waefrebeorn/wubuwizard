@@ -281,21 +281,27 @@ int wubu_model_gpu_init(wubu_model_t *model, int max_ctx, int chunk_sz) {
     /* VRAM gate (G12): plan from MEASURED free VRAM before any upload.
      * Weights that must reside = SSM quantized uploads + GQA F32 uploads
      * + 512 MiB slack (scratch/residency). REFUSE declines GPU honestly
-     * (caller falls back to CPU); SHRINK clamps max_ctx. */
+     * (caller falls back to CPU); SHRINK clamps max_ctx. The planner's
+     * leftover budget also sizes the residency pool (G3): slots are
+     * bought from measured-free VRAM, not a flat constant. */
+    int resid_slots_from_plan = -1;  /* -1 = no plan (default), 0 = disable */
     {
         size_t free_b = 0, total_b = 0;
         if (cudaMemGetInfo(&free_b, &total_b) == cudaSuccess && total_b > 0) {
             const int64_t kv_dim = (int64_t)gpu->gqa_kv_heads * gpu->gqa_head_dim;
             const int64_t q_dim = (int64_t)gpu->gqa_q_heads * gpu->gqa_head_dim;
             uint64_t weight_bytes = 512ull << 20;  /* slack: scratch + residency slots */
+            uint64_t weight_core = 0;
             for (int l = 0; l < model->n_layers; l++) {
                 if (model->layers[l].is_ssm) {
                     int ty = model->layers[l].ssm.attn_qkv_weight_type;
-                    weight_bytes += (uint64_t)gguf_raw_size(ty, (int64_t)gpu->conv_dim * gpu->d_model);
-                    weight_bytes += (uint64_t)gguf_raw_size(ty, (int64_t)gpu->d_inner * gpu->d_model);
-                    weight_bytes += (uint64_t)gguf_raw_size(ty, (int64_t)gpu->d_model * gpu->d_inner);
+                    uint64_t s = (uint64_t)gguf_raw_size(ty, (int64_t)gpu->conv_dim * gpu->d_model)
+                               + (uint64_t)gguf_raw_size(ty, (int64_t)gpu->d_inner * gpu->d_model)
+                               + (uint64_t)gguf_raw_size(ty, (int64_t)gpu->d_model * gpu->d_inner);
+                    weight_bytes += s; weight_core += s;
                 } else {
-                    weight_bytes += (uint64_t)(gpu->d_model * (2 * q_dim + 2 * kv_dim) + q_dim * gpu->d_model) * sizeof(float);
+                    uint64_t s = (uint64_t)(gpu->d_model * (2 * q_dim + 2 * kv_dim) + q_dim * gpu->d_model) * sizeof(float);
+                    weight_bytes += s; weight_core += s;
                 }
             }
             const uint64_t BPE_NUM = gpu->use_q4_0_kv_cache ? 18 : 64;  /* per 32 elems: Q4_0 18B, FP16 64B */
@@ -321,6 +327,31 @@ int wubu_model_gpu_init(wubu_model_t *model, int max_ctx, int chunk_sz) {
                     printf("GPU: VRAM plan SHRINK ctx %d -> %d\n", max_ctx, plan.allowed_ctx);
                     max_ctx = plan.allowed_ctx;
                     gpu->max_ctx = max_ctx;
+                }
+                /* Slot budget from planner leftover (256 MiB scratch reserve). */
+                {
+                    uint64_t slot_bytes = 0;
+                    for (int l = 0; l < model->n_layers && slot_bytes == 0; l++) {
+                        const moe_weights_t *mw = &model->layers[l].moe;
+                        if (mw->ffn_gate_exps_q_type > 0) {
+                            /* D_MODEL/D_FF macros read host dims on host pass */
+                            slot_bytes = (uint64_t)gguf_raw_size(mw->ffn_gate_exps_q_type, (int64_t)D_MODEL * D_FF)
+                                       + (uint64_t)gguf_raw_size(mw->ffn_up_exps_q_type, (int64_t)D_MODEL * D_FF)
+                                       + (uint64_t)gguf_raw_size(mw->ffn_down_exps_q_type, (int64_t)D_FF * D_MODEL);
+                        }
+                    }
+                    uint64_t kv_total = kv_per_token * (uint64_t)plan.allowed_ctx;
+                    int64_t budget = (int64_t)plan.usable_bytes - (int64_t)weight_core
+                                   - (int64_t)kv_total - (256ll << 20);
+                    if (slot_bytes > 0 && budget >= 64 * (int64_t)slot_bytes) {
+                        int64_t ns = budget / (int64_t)slot_bytes;
+                        if (ns > 8192) ns = 8192;
+                        resid_slots_from_plan = (int)ns;
+                    } else {
+                        resid_slots_from_plan = 0;
+                    }
+                    printf("GPU: VRAM plan residency slots=%d (budget %.0f MiB, slot %.0f KiB)\n",
+                           resid_slots_from_plan, budget / 1048576.0, slot_bytes / 1024.0);
                 }
             }
         }
@@ -768,9 +799,16 @@ int wubu_model_gpu_init(wubu_model_t *model, int max_ctx, int chunk_sz) {
         if (const char *env = getenv("WUBU_RESIDENCY_SLOTS")) {
             int v = atoi(env);
             if (v > 0) resid_slots = v;
+        } else if (resid_slots_from_plan == 0) {
+            resid_slots = 0;  /* planner budget too small: naive path */
+        } else if (resid_slots_from_plan > 0) {
+            resid_slots = resid_slots_from_plan;
         }
-        gpu->moe_residency = (wubu_expert_residency_t *)calloc(1, sizeof(wubu_expert_residency_t));
-        if (gpu->moe_residency &&
+        gpu->moe_residency = (resid_slots > 0)
+            ? (wubu_expert_residency_t *)calloc(1, sizeof(wubu_expert_residency_t)) : NULL;
+        if (resid_slots == 0) {
+            printf("GPU: MoE residency disabled by VRAM plan (host-upload path)\n");
+        } else if (gpu->moe_residency &&
             wubu_expert_residency_init(gpu->moe_residency, resid_slots,
                                        model->n_layers, n_experts) == 0) {
             gpu->resid_slots = resid_slots;

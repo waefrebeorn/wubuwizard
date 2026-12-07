@@ -64,7 +64,11 @@ warm-RAM tier, cold-SSD tier, cross-layer predictive prefetch
 Qwen4's 256; brain uses frequency-ordered prefetch instead).
 Fix shape: extend residency policy with RAM/SSD tiers behind the
 same slot interface; prefetch from router history of past tokens.
-Status: OPEN (VRAM tier landed 2026-12-06, wubuwizard 40dd8963).
+Status: OPEN (VRAM tier landed 2026-12-06, wubuwizard 40dd8963;
+slot count now sized from measured-free VRAM via the planner
+gate — 3316 slots on this 8 GB card vs fixed 1024 — RAM tier is
+the mmap naive path, SSD tier is page-cache; predictive
+prefetch remains frequency-based, not Markov).
 
 ### G4 — NVFP4 (44 GB full quant) loader support unverified
 Evidence: Magnitude's headline runs NVFP4. Brain GGUF type table
