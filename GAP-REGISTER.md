@@ -227,6 +227,22 @@ Verified: FP16 x120 (1024 tok) token-exact vs CPU (369,310,1423,
 678,7932,13,561,7063); Q4_0 x35 exact; short exact both modes.
 Remaining for G13: prompts >1024 (gen_text cap), >4096 tiles,
 1M-context serving (DogukanUrker claim still unproven here).
+UPDATE 2026-12-07 (crazyMLguy link -> vLLM PR #72244): RTX 5090
+(32GB) serves Qwen4-35B-A3B RadixArk NVFP4 checkpoint at 498,304
+ctx (500,177 NVFP4-KV tokens in 3.63 GiB); needle/key retrieval
+PASSES at 58,972 / 197,870 / 476,581 tokens (29.3s, 16.3K tok/s
+prefill); GSM8K 0.951; MTP acceptance 2.90. Recipe-only PR (YAML
+flags: --max-num-seqs 16, --kv-cache-memory 3900006400, image cap).
+Our Q4_0 KV at 5.6 KiB/tok is the same class (500K tok ≈ 2.8 GiB).
+Brain blockers to parity: gen_text 1024 cap, multi-tile paths
+(T>4096 Q4 / T>16384 FP16) unproven, NVFP4 codec audit (G4).
+Multi-tile harness parity is the next concrete step.
+UPDATE 2026-12-07: multi-tile paths PROVEN + fixed.
+tools/test_chunked_tiled.cu (make test_chunked_tiled): FP16
+T=17000 cos 0.996 vs F64 ref; Q4_0 T=6000 cos 1.00000.
+Bug found by harness: V-accumulation GemmEx used beta=0 in both
+tiled loops (each tile overwrote the previous) — now beta=1
+(O zero-init once, online-softmax rescales per tile).
 
 ### G14 — Multi-vendor Qwen4MoE parity (Maya v1.2.4 link)
 Evidence: post 2129650173135429742 (2026-12-06): Project Maya

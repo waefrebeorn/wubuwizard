@@ -719,6 +719,12 @@ test_expert_residency_gpu: tools/test_expert_residency_gpu.cu src/gpu_moe_kernel
 	$(NVCC) $(NVCC_FLAGS) -o $@ tools/test_expert_residency_gpu.cu src/gpu_moe_kernel.o src/wubu_expert_residency.o src/gguf_reader.o src/wubu_dequant_fp4.o src/quantized_dot_generic.o src/wubu_fp8.o src/wubu_iq_c11.o src/wubu_wall.o -lcudart -lm -lgomp
 	./$@
 
+# Multi-tile chunked-attention parity (FP16 T>16384, Q4_0 T>4096):
+# exercises tiled branches normal prompts never reach.
+test_chunked_tiled: tools/test_chunked_tiled.cu src/cuda_kernels.o src/wubu_cuda_gemm.o src/wubu_dims.o src/wubu_dims_gpu.o src/flash_attn_q4_0_opt.o src/flash_attn_q4_0_prefill_opt.o src/gpu_output_proj.o
+	$(NVCC) $(NVCC_FLAGS) -o $@ tools/test_chunked_tiled.cu src/cuda_kernels.o src/wubu_cuda_gemm.o src/wubu_dims.o src/wubu_dims_gpu.o src/flash_attn_q4_0_opt.o src/flash_attn_q4_0_prefill_opt.o src/gpu_output_proj.o -L/usr/local/cuda-13.5/targets/x86_64-linux/lib -Wl,-rpath,/usr/local/cuda-13.5/targets/x86_64-linux/lib -lcudart -lcublas -lm -lpthread -ldl
+	LD_LIBRARY_PATH=/usr/local/cuda-13.5/targets/x86_64-linux/lib ./$@
+
 test_full_moe: tools/test_full_moe.c $(MODEL_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 

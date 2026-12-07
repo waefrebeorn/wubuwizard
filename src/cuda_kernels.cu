@@ -2513,11 +2513,14 @@ void wubu_cuda_chunked_attn_fp16(cublasHandle_t handle, cudaStream_t stream,
                 const int h_kv = h / gs;
                 float *score_base = d_scores_tile + (size_t)h * t_tile * C;
                 f32_to_f16_kernel<<<grid_sc, block, 0, stream>>>(score_base, d_score_h, t_tile * C);
+                /* beta=alpha=1: ACCUMULATE across tiles (O is zero-init
+                 * once; online_softmax rescales it per tile). beta=0 here
+                 * silently kept only the last tile (harness-proven). */
                 cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N,
                     hd, C, t_tile, &alpha,
                     d_V_h + (size_t)h_kv * hd + (size_t)t_start * kv_dim, CUDA_R_16F, kv_dim,
                     d_score_h, CUDA_R_16F, t_tile,
-                    &beta, d_attn_out_f32 + h * hd, CUDA_R_32F, q_dim,
+                    &alpha, d_attn_out_f32 + h * hd, CUDA_R_32F, q_dim,
                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
             }
         }  // end tile loop
@@ -2681,9 +2684,12 @@ void wubu_cuda_chunked_attn_q4_0(cublasHandle_t handle, cudaStream_t stream,
             const int hk=h/gs;
             float *sb=d_score_scratch+(size_t)h*tt*C;
             f32_to_f16_kernel<<<gs2,block,0,stream>>>(sb,d_Sh,tt*C);
+            /* beta=alpha=1: ACCUMULATE across tiles (d_O zero-init once;
+             * online_softmax rescales per tile). beta=0 kept only the
+             * last tile — multi-tile (>4096 ctx) was silently wrong. */
             cublasGemmEx(handle,CUBLAS_OP_N,CUBLAS_OP_N,hd,C,tt,&alpha,
                 d_Vh+hk*hd,CUDA_R_16F,kv_dim,d_Sh,CUDA_R_16F,tt,
-                &beta,d_O+h*hd,CUDA_R_32F,q_dim,
+                &alpha,d_O+h*hd,CUDA_R_32F,q_dim,
                 CUBLAS_COMPUTE_32F,CUBLAS_GEMM_DEFAULT);
         }
     }
