@@ -256,6 +256,14 @@ Eviction idle-wait batched once per make-room. Measured:
 was wedge), validation 08114 12->0, default parity exact. Remaining
 open: validation+churn segfault (invalid-pipeline VUID, once) --
 untriaged, default-budget unaffected.
+UPDATE 2026-12-07 (9): chain revival measured and RE-DECLINED.
+With churn hardening the wedge class is gone: chain engaged
+(321 visits @32 tok) but 0.40 tok/s + wrong tokens -- it holds
+g_vk_lane_mtx across gate_up-collect+act+down, serializing every
+expert visit (workers idle behind it), and still diverges
+(act output is packed [exp][n] per act.comp, so the copy layout is
+not the bug; divergence untriaged in dead code). Split visit stands.
+A viable chain must record natively on the per-thread iq_ctx.
 
 ### G8 — PLE n-gram injection unimplemented; KV codecs fp16-only
 Evidence: Qwen4 file carries ple_key/ple_value/ple_conv1d roles

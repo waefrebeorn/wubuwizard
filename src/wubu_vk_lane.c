@@ -2615,12 +2615,12 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
     { pthread_mutex_lock(&g_vk_lane_mtx); const int _ar = act_ready(); pthread_mutex_unlock(&g_vk_lane_mtx);
       if (!_ar) return -1; }   /* A.scp/A.gu exist before the staging memcpy below; init under the lane lock */
     if (!getenv("IN2_VK_EXPS")) return -2;
-    /* DECLINED: the bolt-on ctx wiring (collect gate_up into the host mirror, then the legacy A.cb
-     * leg under the lane mutex) wedges the queue after ~287 visits -- Thread 1 found stuck in an
-     * unrelated group collect behind it (gdb, 2026-12-07). The A.cb leg reads the shared L.out/L.dact
-     * staging by design; making it safe means recording gate_up+act+down natively on an iq_ctx.
-     * Until then: decline, caller falls back to the split visit. (wubu_vk_act's own serialization
-     * under the lane mutex stays -- it is independently correct.) */
+    /* DECLINED (measured twice): revived 2026-12-07 after churn hardening -- the wedge
+     * class (08114) is closed, but engaged chain measured 0.40 tok/s with wrong tokens:
+     * this wiring holds g_vk_lane_mtx across gate_up collect + act + down, serializing
+     * ALL expert visits globally (workers idle behind it) and still diverges. The split
+     * visit (CPU experts overlap GPU gate_up) is the architecture; a viable chain must
+     * record gate_up+act+down natively on the per-thread iq_ctx with no lane mutex. */
     return -14;
     /* Ctx-era wiring: the gate_up leg runs on this thread's iq_ctx (begin+collect into the shared
      * host mirror L.out_map); the activation+down leg records into A.cb under g_vk_lane_mtx like every
@@ -2653,21 +2653,24 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
     }
     VkPipeline dnp = pipe_for(iq_slot(dn_ty));
     if (dnp == VK_NULL_HANDLE) return -11;
+    entry_pin(ed);   /* ed->w/e->ws must survive until the down dispatch below completes */
 
     pthread_mutex_lock(&g_vk_lane_mtx);   /* A.cb/A.fence/A.* are shared with the matvec arena; serialize */
     /* gate_up on this thread's iq_ctx, collected into the shared host mirror the A.cb copy below reads. */
     if (!iq_begin_impl(gu_id, gu_rows, ty, gu_rows_total, n_in, idx, NULL, n_exps, 1, n_out, x)
-        || !wubu_vk_iq_group_collect(L.out_map)) { pthread_mutex_unlock(&g_vk_lane_mtx); return -9; }
+        || !wubu_vk_iq_group_collect(L.out_map)) { entry_unpin(ed); pthread_mutex_unlock(&g_vk_lane_mtx); return -9; }
 
     if (!ed || ed->ty != dn_ty || ed->n_in != n_act || ed->n_rows != dn_rows_total) {
         if (getenv("IN2_MOE_CHAIN_DBG"))
             fprintf(stderr, "CHAINMISS dn_id=%lld have{ty=%d n_in=%d n_rows=%d} want{ty=42 n_in=%d n_rows=%d}\n",
                     (long long) dn_id, ed ? ed->ty : -1, ed ? ed->n_in : -1, ed ? (int) ed->n_rows : -1,
                     n_act, (int) dn_rows_total);
+        entry_unpin(ed);
         pthread_mutex_unlock(&g_vk_lane_mtx);
         return -10;
     }
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    vkResetCommandBuffer(A.cb, 0);
     vkBeginCommandBuffer(A.cb, &bi);
     {   /* The gate_up now COMPLETED before this recording (collect above), and its result reached host memory;
          * the copy below still needs the transfer barrier for the device-side L.out buffer it reads. */
@@ -2720,9 +2723,9 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
      * submission it was handed has completed -- but the residency upload in between submits AND waits on that same
      * fence, so the chain's wait was armed against a fence the upload had already reset. Measured: submitted, never
      * signalled, no error. The queue is in-order, so waiting on this fence also covers the gate_up that precedes it. */
-    ++g_vk_subs; if (vk_submit_locked(&si, A.fence) != VK_SUCCESS) { pthread_mutex_unlock(&g_vk_lane_mtx); return -12; }
+    ++g_vk_subs; if (vk_submit_locked(&si, A.fence) != VK_SUCCESS) { entry_unpin(ed); pthread_mutex_unlock(&g_vk_lane_mtx); return -12; }
     if (getenv("IN2_MOE_CHAIN_DBG")) fprintf(stderr, "CHAINDBG submitted, waiting\n");
-    if (vk_counted_wait(L.dev, 1, &A.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) { pthread_mutex_unlock(&g_vk_lane_mtx); return -13; }
+    if (vk_counted_wait(L.dev, 1, &A.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) { entry_unpin(ed); pthread_mutex_unlock(&g_vk_lane_mtx); return -13; }
     vkResetFences(L.dev, 1, &A.fence);
     /* no L.fence drain: gate_up ran on the ctx fence and was collected above */
     if (getenv("IN2_MOE_CHAIN_DBG")) fprintf(stderr, "CHAINDBG waited ok\n");
@@ -2731,6 +2734,7 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
         vkInvalidateMappedMemoryRanges(L.dev, 1, &mr); }
     memcpy(y_out, L.out_map, (size_t) n_exps * (size_t) dn_out * sizeof(float));
     L.q_calls++;
+    entry_unpin(ed);
     pthread_mutex_unlock(&g_vk_lane_mtx);
     return 0;
 }
