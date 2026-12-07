@@ -149,7 +149,11 @@ brain KV state is fp16. Fix shape: PLE sublayer in HC forward
 build_ple); KV codec audit after G2 closes (PLE affects logits).
 Status: OPEN (PLE implemented 2026-12-06 in the same fix batch as
 G2 — layer-1 injection verified vs oracle at cos ≥ 0.999; KV
-codec audit still queued).
+codec audit DONE 2026-12-06: GPU Q4_0 KV (default) token-exact;
+FP16 KV path FIXED (per-h_kv GemmEx computed only first head per
+group + wrong LDCs in cuda_kernels.cu chunked_attn_fp16 DIRECT+
+TILED — now per-head loops; coherent, argmax flips vs F32 CPU
+from FP16 rounding remain). CPU KV still F16/F32 (see G11).)
 
 ### G13 — Long-context (1M) serving on small VRAM (DogukanUrker link)
 Evidence: post 2129542368403845427 (2026-12-06): Qwen4-35B-A3B at

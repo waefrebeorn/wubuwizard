@@ -2379,29 +2379,34 @@ void wubu_cuda_chunked_attn_fp16(cublasHandle_t handle, cudaStream_t stream,
         // DIRECT: convert Q→FP16, use batched GemmEx for scores and V
         f32_to_f16_kernel<<<grid_q, block, 0, stream>>>(d_Q_chunk, d_Q_h, n_q * hd);
 
-        for (int h_kv = 0; h_kv < n_kv; h_kv++) {
-            float *score_base = d_scores_tile + (size_t)h_kv * gs * T_cache * C;
+        // Scores per FULL head h (the old per-h_kv loop computed only the
+        // first head of each group — garbage for the other gs-1 heads).
+        // Layout: [h][c][t] contiguous per head; GemmEx C LDC = T_cache.
+        for (int h = 0; h < n_q; h++) {
+            const int h_kv = h / gs;
+            float *score_base = d_scores_tile + (size_t)h * T_cache * C;
             cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N,
                 T_cache, C, hd, &s_scale,
                 d_K_h + h_kv * hd, CUDA_R_16F, kv_dim,
-                d_Q_h + h_kv * gs * hd, CUDA_R_16F, q_dim,
-                &beta, score_base, CUDA_R_32F, n_q * T_cache,
+                d_Q_h + h * hd, CUDA_R_16F, q_dim,
+                &beta, score_base, CUDA_R_32F, T_cache,
                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
         }
 
         // Softmax in F32 via batched GPU kernel
         softmax_kernel<<<C * n_q, 1, 0, stream>>>(d_scores_tile, C * n_q, T_cache);
 
-        // V-weighted sum: convert scores tile to FP16, then GemmEx
-        for (int h_kv = 0; h_kv < n_kv; h_kv++) {
-            float *score_base = d_scores_tile + (size_t)h_kv * gs * T_cache * C;
+        // V-weighted sum per head: scores [T_cache x C] (LDB=T_cache)
+        for (int h = 0; h < n_q; h++) {
+            const int h_kv = h / gs;
+            float *score_base = d_scores_tile + (size_t)h * T_cache * C;
             int grid_sc = (T_cache * C + block - 1) / block;
             f32_to_f16_kernel<<<grid_sc, block, 0, stream>>>(score_base, d_score_h, T_cache * C);
             cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N,
                 hd, C, T_cache, &alpha,
                 d_V_h + h_kv * hd, CUDA_R_16F, kv_dim,
-                d_score_h, CUDA_R_16F, T_cache * C,
-                &beta, d_attn_out + h_kv * gs * hd, CUDA_R_32F, q_dim,
+                d_score_h, CUDA_R_16F, T_cache,
+                &beta, d_attn_out + h * hd, CUDA_R_32F, q_dim,
                 CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
         }
     } else {
@@ -2432,14 +2437,15 @@ void wubu_cuda_chunked_attn_fp16(cublasHandle_t handle, cudaStream_t stream,
             int t_tile = T_cache - t_start;
             if (t_tile > ATTEN_TILE) t_tile = ATTEN_TILE;
 
-            // scores tile: Q @ K_tile^T
-            for (int h_kv = 0; h_kv < n_kv; h_kv++) {
-                float *score_base = d_scores_tile + (size_t)h_kv * gs * t_tile * C;
+            // scores tile per FULL head h: Q @ K_tile^T, layout [h][c][t]
+            for (int h = 0; h < n_q; h++) {
+                const int h_kv = h / gs;
+                float *score_base = d_scores_tile + (size_t)h * t_tile * C;
                 cublasGemmEx(handle, CUBLAS_OP_T, CUBLAS_OP_N,
                     t_tile, C, hd, &s_scale,
                     d_K_h + (size_t)h_kv * hd + (size_t)t_start * kv_dim, CUDA_R_16F, kv_dim,
-                    d_Q_h + h_kv * gs * hd, CUDA_R_16F, q_dim,
-                    &beta, score_base, CUDA_R_32F, n_q * t_tile,
+                    d_Q_h + h * hd, CUDA_R_16F, q_dim,
+                    &beta, score_base, CUDA_R_32F, t_tile,
                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
             }
 
@@ -2458,16 +2464,17 @@ void wubu_cuda_chunked_attn_fp16(cublasHandle_t handle, cudaStream_t stream,
                 }
             }
 
-            // V-weighted sum via FP16: convert score tile to FP16, then GemmEx
+            // V-weighted sum per head via FP16: convert score tile, GemmEx
             int grid_sc = (t_tile * C + block - 1) / block;
-            for (int h_kv = 0; h_kv < n_kv; h_kv++) {
-                float *score_base = d_scores_tile + (size_t)h_kv * gs * t_tile * C;
+            for (int h = 0; h < n_q; h++) {
+                const int h_kv = h / gs;
+                float *score_base = d_scores_tile + (size_t)h * t_tile * C;
                 f32_to_f16_kernel<<<grid_sc, block, 0, stream>>>(score_base, d_score_h, t_tile * C);
                 cublasGemmEx(handle, CUBLAS_OP_N, CUBLAS_OP_N,
                     hd, C, t_tile, &alpha,
                     d_V_h + (size_t)h_kv * hd + (size_t)t_start * kv_dim, CUDA_R_16F, kv_dim,
-                    d_score_h, CUDA_R_16F, t_tile * C,
-                    &beta, d_attn_out_f32 + h_kv * gs * hd, CUDA_R_32F, q_dim,
+                    d_score_h, CUDA_R_16F, t_tile,
+                    &beta, d_attn_out_f32 + h * hd, CUDA_R_32F, q_dim,
                     CUBLAS_COMPUTE_32F, CUBLAS_GEMM_DEFAULT);
             }
         }  // end tile loop

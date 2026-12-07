@@ -441,11 +441,12 @@ int wubu_model_gpu_init(wubu_model_t *model, int max_ctx, int chunk_sz) {
     }
     int64_t fp16_full_bytes = (int64_t)max_ctx * kv_dim * sizeof(__half) * 2 * gpu->n_gqa_layers;
     int64_t q4_0_full_bytes = ((int64_t)max_ctx * kv_dim + QK4_CACHE - 1) / QK4_CACHE * sizeof(block_q4_0_cache) * 2 * gpu->n_gqa_layers;
-    printf("GPU: KV cache allocated (%d layers x %d init, max %d ctx, %s: %.0f MB vs %.0f MB FP16 full)\n",
+    printf("GPU: KV cache allocated (%d layers x %d init, max %d ctx, %s: %.0f MB used vs %.0f MB %s full)\n",
            gpu->n_gqa_layers, kv_cache_init, max_ctx,
            gpu->use_q4_0_kv_cache ? "Q4_0" : "FP16",
-           (double)q4_0_full_bytes / (1024*1024),
-           (double)fp16_full_bytes / (1024*1024));
+           (double)(gpu->use_q4_0_kv_cache ? q4_0_full_bytes : fp16_full_bytes) / (1024*1024),
+           (double)fp16_full_bytes / (1024*1024),
+           gpu->use_q4_0_kv_cache ? "FP16" : "FP16");
 
     // RoPE sin/cos table (host computed, device stored)
     float *h_sc = (float *)malloc((size_t)max_ctx * gpu->rotary_dim * sizeof(float));
