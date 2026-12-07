@@ -493,6 +493,14 @@ Slermable pieces, in dependency order:
      (mass dilution on random data, expected); leaf promotion (mask
      parent, read leaf raw) retrieves the needle at cos 1.000000 and
      matches full attention exactly. 9019 checks pass.
+     CROSS-CHECK 2026-12-07 (@naritaasah1 post 2129794870185459919):
+     kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver is an independent C++
+     implementation of the trained PHOTON hierarchy (.photon container =
+     base GGUF + hierarchy-weight GGUF, Shino Engine runtime, Vulkan
+     backend in alpha1.1.1). Different route from Lux (trained hierarchy
+     weights vs frozen-weight KV retrofit); ours follows the Lux route
+     (no training/calibration data needed -- equations only). Their
+     Vulkan backend independently validates the lane choice here.
   3. Water-filling VRAM tier allocator (KKT): extend wubu_vram_plan
      with per-(layer,block) tier assignment {Raw,1/4,1/16,1/64} under
      budget (Sched A: depth 0.55-0.90 -> G=16 else G=32).
