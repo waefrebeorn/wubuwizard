@@ -615,6 +615,12 @@ Slermable pieces, in dependency order:
      are the weak ones. Default 1024-token window makes parents
      negligible (slots carry ~0 mass); hierarchy only pays when
      the KV window is raised.
+     BUGFIX 2026-12-07: fullseq V-accumulation indexed in2_kv_v_head
+     by LOGIT index instead of absolute position -- misaligned V
+     whenever the window/stream base trims the key loop (long
+     contexts). Short prompts unaffected (jlo=0). Fixed via a
+     positions array; first generated token at 2586 tok changes.
+     (Found while scoping the G16 wired read.)
      PROMOTION stats (same run): heads with cos<0.99 -- v11 19/24,
      v17 17/24, v29 10/24, v41 7/24, v47 2/24. Early full visits
      gain ~nothing after promotion; late visits (41/47) compress

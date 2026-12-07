@@ -367,7 +367,8 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
             const size_t npos = (size_t) _maxp + 1u;
             float *logit_t = (float *) malloc(sizeof(float) * npos);
             float *alpha_t = (float *) malloc(sizeof(float) * npos);
-            if (rs_t && bias_t && logit_t && alpha_t) {
+            int *jpos_t = (int *) malloc(sizeof(int) * npos);   /* logit index -> absolute position (V reads must use it) */
+            if (rs_t && bias_t && logit_t && alpha_t && jpos_t) {
             #pragma omp for schedule(dynamic)
             for (int t = 0; t < n_tok; ++t) {
                 /* IN2_FULL_KERNEL: the int8 kernel path the sliding layers already use, instead of the fp32 float path.
@@ -407,6 +408,7 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
                         for (int e = 0; e < HD; ++e) acc += (double)q[(size_t)t * qdim + hh * HD + e] * (double)kbp[e];
                         logit_t[n_key] = (float)acc * (1.0f / sqrtf((float)HD))
                                      + (dist < EXT ? bias_t[hh * EXT + dist] : 0.0f);
+                        jpos_t[n_key] = j;
                         ++n_key;
                     }
                     /* sink-aware softmax: the weights sum to less than 1 by the sink's share */
@@ -419,14 +421,14 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
                     float *o = attn_out + (size_t)t * qdim + hh * HD;
                     for (int j = 0; j < n_key; ++j) {
                         const float *vbp;
-                        if (kv) { vbp = in2_kv_v_head(kv, vvis, j, kvh * HD, HD); if (!vbp) continue; }
+                        if (kv) { vbp = in2_kv_v_head(kv, vvis, jpos_t[j], kvh * HD, HD); if (!vbp) continue; }
                         else    { vbp = v + (size_t)(j - kv_pos0) * kdim + kvh * HD; }
                         for (int e = 0; e < HD; ++e) o[e] += alpha_t[j] * vbp[e];
                     }
                 }
             }
             }
-            free(rs_t); free(bias_t); free(logit_t); free(alpha_t);
+            free(rs_t); free(bias_t); free(logit_t); free(alpha_t); free(jpos_t);
         }
     }
 
