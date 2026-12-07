@@ -647,7 +647,10 @@ Slermable pieces, in dependency order:
      our repack-on-upload architecture needs pack moved outside
      g_cache_mtx + a worker thread before prefetch can win. Lane
      async batches + wubu_vk_iq_prefetch stay (demand path verified
-     identical); hook remains env-gated off. Also: SPLIT path is
+     identical); hook remains env-gated off. Headroom gate added
+     2026-12-07 (skip prefetch if it would evict; working set
+     8.9GB > 7523MB budget): 43.4s -> 8.8s, still behind split-only
+     6.5s -- pack time (~75ms) still exceeds the 2.3ms layer window. Also: SPLIT path is
      deterministic but drifts from CPU experts at token 13 (act-path
      numerics deadband, same class as update (10); default path
      stays token-identical to CPU).

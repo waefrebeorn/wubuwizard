@@ -1299,6 +1299,17 @@ int wubu_vk_iq_prefetch(int64_t id, const void *rows, int ty, int n_rows, int n_
 {
     pthread_mutex_lock(&g_cache_mtx);
     entry *hit = cache_get_inner(id);
+    if (!hit) {
+        /* Headroom gate (measured 2026-12-07): unconditional prefetch insertions cycle-evict under
+         * the 7523MB budget (working set ~8.9GB) -- 17 re-packs/token erased the overlap win.
+         * Prefetch only when it costs no eviction: conservative 3x file-size estimate. */
+        const size_t need = (size_t) n_rows * (size_t) gguf_raw_size(ty, n_in) * 3u;
+        if (L.cache_n >= VK_LANE_CACHE - 4 || L_pool_bytes[0] + need > pool_budget(0)
+            || L_res_bytes + need > cache_budget()) {
+            pthread_mutex_unlock(&g_cache_mtx);
+            return 0;
+        }
+    }
     pthread_mutex_unlock(&g_cache_mtx);
     if (hit) return 1;
     return cache_upload_iq_async(id, rows, ty, n_rows, n_in, 1) != NULL;
