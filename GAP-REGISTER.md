@@ -231,7 +231,9 @@ wubu_model_gpu; CPU KV fp16). Hiwise (int8 KV) and fastinf
 (fp8_e5m2 KV) both ship reduced KV for bandwidth + capacity.
 Fix shape: int8 KV codec for CPU GQA cache behind the same
 interface; measure tok/s + quality (argmax stability) at 8 GB.
-Status: OPEN.
+Status: OPEN (GPU Q4_0 KV exists + default + token-exact, see
+G8; CPU-side int8 KV codec still not implemented — CPU GQA
+cache is F16/F32 via kv_cache_alloc_size.)
 
 ### G12 — Small-VRAM routing truth (their router misroutes 8 GB)
 Evidence: fastinf detect_hardware.py on this box (7.6 GB free)
