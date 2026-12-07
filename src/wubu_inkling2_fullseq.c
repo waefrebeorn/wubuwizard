@@ -372,7 +372,11 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
             /* G16 wired read (IN2_KV_HIER_WIRE): parent slots for this visit, if built */
             const float *hpK = NULL, *hpV = NULL, *hpCtr = NULL; const unsigned char *hpCold = NULL;
             int hpN = 0, hpCap = 0;
-            const int hp_on = getenv("IN2_KV_HIER_WIRE") && kv &&
+            /* Promotion policy v1 (measured cos by visit: v11 0.67 -> v47 0.99): wire only visits
+             * at/above IN2_KV_HIER_WIRE_MINVISIT (default 0 = all); early visits read raw. */
+            static int wire_minvisit = -1;
+            if (wire_minvisit < 0) { const char *e = getenv("IN2_KV_HIER_WIRE_MINVISIT"); wire_minvisit = e ? atoi(e) : 0; }
+            const int hp_on = getenv("IN2_KV_HIER_WIRE") && kv && vvis >= wire_minvisit &&
                 in2_kv_hier_parents(vvis, &hpK, &hpV, &hpCtr, &hpN, &hpCold, &hpCap, kdim);
             if (rs_t && bias_t && logit_t && alpha_t && jpos_t) {
             #pragma omp for schedule(dynamic)

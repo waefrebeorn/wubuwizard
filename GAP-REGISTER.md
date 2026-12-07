@@ -663,6 +663,9 @@ Slermable pieces, in dependency order:
      contends with OMP experts; steady-state is resident-hit bound).
      Prefetch machinery complete and safe; value case narrowed to
      cold-start/thrash regimes. Hook stays env-gated off.
+     WIRE_MINVISIT 2026-12-07: IN2_KV_HIER_WIRE_MINVISIT promotion
+     policy v1 (wire only visits >= N; measured cos v11 0.67 ->
+     v47 0.99). At 29: token-identical through gen8 @2586tok/8192win.
      LINK RECON 2026-12-07: kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver
      @8fa8263 (post 2129828658454085659, Linux CUDA alpha 1.1.1):
      TRAINED hierarchy (sidecar weights, encoder+decoder share base
