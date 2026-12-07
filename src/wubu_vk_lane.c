@@ -687,7 +687,7 @@ static int cache_evict_oldest(int pool) {
         }
     }
     if (victim < 0) return 0;   /* everything pinned: caller declines the upload (CPU fallback) */
-    vkDeviceWaitIdle(L.dev);
+    /* no vkDeviceWaitIdle here: evict_make_room idles ONCE before the whole batch (below) */
     entry *e = &L.cache[victim];
     if (e->w)  { vkDestroyBuffer(L.dev, e->w, NULL);  vkFreeMemory(L.dev, e->wm, NULL); }
     if (e->ws) { vkDestroyBuffer(L.dev, e->ws, NULL); vkFreeMemory(L.dev, e->wsm, NULL); }
@@ -747,6 +747,10 @@ static size_t cache_budget(void) {
 /* Evict until a tensor of `need` bytes fits the budget and the slot array. Returns whether it fits after eviction.
  * Callers ask BEFORE repacking, so a declined upload costs nothing. */
 static int evict_make_room(size_t need, int pool) {
+    if (L.cache_n > 0 && (L.cache_n >= VK_LANE_CACHE
+           || L_pool_bytes[pool] + need > pool_budget(pool)
+           || L_res_bytes + need > cache_budget()))
+        vkDeviceWaitIdle(L.dev);   /* once per batch, not per eviction: destroys below are then safe */
     while (L.cache_n > 0 && (L.cache_n >= VK_LANE_CACHE
            || L_pool_bytes[pool] + need > pool_budget(pool)
            || L_res_bytes + need > cache_budget())) {
@@ -899,6 +903,15 @@ static entry *cache_get(int64_t id) {
     pthread_mutex_unlock(&g_cache_mtx);
     return e;
 }
+/* Lookup AND pin under one lock hold: eviction cannot destroy the entry between
+ * resolve and pin (the iq begin window). Pair with entry_unpin at collect. */
+static entry *cache_get_pinned(int64_t id) {
+    pthread_mutex_lock(&g_cache_mtx);
+    entry *e = cache_get_inner(id);
+    if (e) e->pins++;
+    pthread_mutex_unlock(&g_cache_mtx);
+    return e;
+}
 
 /* Stage one tensor's packed words and scales into device-local memory and hand back a cache entry. Split out of
  * cache_upload when the IQ2/IQ1 formats arrived: they pack differently (the file's own blocks, 16 to 20 words each)
@@ -944,7 +957,12 @@ static entry *stage_finish(int64_t id, int ty, int n_rows, int n_in, int nblk,
     /* The entry has to exist before the device-local buffers: the refactor that split this out of cache_upload lost these
      * five lines and kept the descriptor write, which handed Vulkan null buffers and faulted inside the driver. */
     e = scratch ? scratch : &L.cache[L.cache_n];
-    { const uint64_t gen = e->gen + 1; memset(e, 0, sizeof *e); e->gen = gen; }   /* gen survives the memset */
+    /* GLOBAL monotonic gen: per-slot counters collide across eviction compaction
+     * (a tensor re-uploaded into a different slot can cold-hit a stale (id,gen) set
+     * whose buffers were destroyed -- VUID-08114 at dispatch). */
+    static uint64_t g_entry_gen;
+    memset(e, 0, sizeof *e);
+    e->gen = ++g_entry_gen;
     e->id = id; e->ty = ty; e->n_rows = n_rows; e->n_in = n_in; e->nblk = nblk;
     if (!scratch) e->lru_tick = ++g_lru_tick;
     e->bytes = wbytes + sbytes;
@@ -1562,7 +1580,7 @@ static int iq_begin_inner(int64_t id, const void *rows, int ty, int n_rows_total
     g_iq_pipe += vk_now() - tp0;
 
     const double tc0 = vk_now();
-    entry *e = cache_get(id);
+    entry *e = cache_get_pinned(id);
     g_iq_cache += vk_now() - tc0;
     if (!e) {
         const double _up0 = vk_now();
@@ -1575,12 +1593,14 @@ static int iq_begin_inner(int64_t id, const void *rows, int ty, int n_rows_total
         if (!e) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY2 line %d upfail ty=%d rows=%d n_in=%d res=%.0f MB cache=%.0f MB budget=%.0f MB\n",
                         __LINE__, ty, n_rows_total, n_in, (double) L_res_bytes / 1e6, (double) L_res_bytes / 1e6,
                         (double) cache_budget() / 1e6); return 0; }
+        entry_pin(e);
     } else {
         L.hits++;
-        if (e->ty != ty || e->n_in != n_in || e->n_rows != n_rows_total) { if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY2 line %d\n", __LINE__); return 0; }
+        if (e->ty != ty || e->n_in != n_in || e->n_rows != n_rows_total) { entry_unpin(e); if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY2 line %d\n", __LINE__); return 0; }
     }
     g_iq_head += vk_now() - g_iq_entry;   /* device ready + residency lookup + upload check */
-    entry_pin(e);   /* from resolve to collect: eviction must not destroy e->w/e->ws mid-visit */
+    /* pin held from resolve to collect on both paths (hit: cache_get_pinned above;
+       miss: entry_pin in the upload branch) -- eviction cannot destroy e mid-visit */
     const double tqa = vk_now();
     if (getenv("IN2_UNION_DBG"))
         fprintf(stderr, "UNPB epos=%s n_entries=%d n_pos=%d n_in=%d n_out=%d\n",
@@ -1590,7 +1610,7 @@ static int iq_begin_inner(int64_t id, const void *rows, int ty, int n_rows_total
     if (!cx) { entry_unpin(e); return 0; }
     cx->pinned = e;
     tl_act_map = cx->act_map; tl_acts_map = cx->acts_map;
-    if (a32 && (epos ? n_pos : 1) > 64) return 0;   /* ctx act staging holds 64 f32 positions (q8 staging covers all MAX_POS) */
+    if (a32 && (epos ? n_pos : 1) > 64) { entry_unpin(e); cx->pinned = NULL; return 0; }   /* ctx act staging holds 64 f32 positions (q8 staging covers all MAX_POS) */
     if (a32) {
         /* raw activation, one float block per position: float offset p * n_in, exactly what the f32 shader indexes */
         for (int p = 0; p < (epos ? n_pos : 1); ++p) act_f32_at(x + (size_t) p * (size_t) n_in, n_in, p * n_in);

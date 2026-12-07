@@ -244,6 +244,18 @@ OPEN: at <=3GB budgets the cache thrashes (vkDeviceWaitIdle per
 eviction is the cost driver -- progress, not deadlock; verified by
 upload-trace log growth) and validation+churn segfaults once with an
 invalid-pipeline VUID (untriaged: ours vs validation-layer/driver).
+UPDATE 2026-12-07 (8) RESOLVED: the token-2 wedge at low budget was
+destroyed-buffer bindings through THREE holes, all fixed: (a) sets
+keyed (tensor id, GLOBAL monotonic gen) -- per-slot gens collide
+after eviction memmove-compaction + slot reuse; (b) entry pinning
+resolve->collect (atomic on hit via cache_get_pinned; eviction skips
+pinned, uploads decline when all pinned); (c) upload DMA on its own
+CB+fence (shared L.cb recording raced across cache/lane mutexes).
+Eviction idle-wait batched once per make-room. Measured:
+900MB budget now completes (16 tok/43.9s, thrash-slow but progressing;
+was wedge), validation 08114 12->0, default parity exact. Remaining
+open: validation+churn segfault (invalid-pipeline VUID, once) --
+untriaged, default-budget unaffected.
 
 ### G8 — PLE n-gram injection unimplemented; KV codecs fp16-only
 Evidence: Qwen4 file carries ple_key/ple_value/ple_conv1d roles
