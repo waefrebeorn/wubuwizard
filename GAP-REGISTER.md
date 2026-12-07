@@ -187,7 +187,15 @@ v1.2.4 tag 5baf9f1; src/qwen4moe has cpu+gpu backends, PLE, MTP,
 calibration; parity tests tools/test_qwen4_parity.py +
 test_qwen4moe_quants.py exist; engine under Project Maya
 Attribution License 1.0 — reference/parity only, no copying.
-Building/running their engine here is the next evidence step.)
+CPU standalone build VERIFIED 2026-12-06 (tests/qwen4moe,
+ctest 71/114 pass — failures are GPU-backend tests in a
+CPU-only configure + golden fixtures; CPU tests all pass).
+Cross-engine parity: maya-qwen4moe CPU on our UD-IQ2_XXS file,
+prompt ids 760,7063,314,2199,369 → greedy
+310,1423,678,7932,13,561,7193,314,2199,369,310,2873,424,3023,13
+— identical to brain CPU/GPU output for 15/16 tokens (16th:
+198 vs our 271, both newline-class). Their type census also
+confirms iq4_nl dominance (11.81 GiB) matching our G2 finding.
 
 ## Order of attack
 
