@@ -607,6 +607,8 @@ Slermable pieces, in dependency order:
      needs a leaf-promotion policy for weak heads. NOTE: default budget
      (entries/4) degenerates to all-tier-q (no parents ever form);
      hierarchy is inert unless IN2_KV_HIER_BUDGET is tightened.
+     RETUNED 2026-12-07: default budget now entries/16 (was /4 =
+     exactly tier-q cost); shadow at 1201tok: parents~53 by default.
      QBIAS measure 2026-12-07 (IN2_KV_POS=8192, budget=100): full
      visits only (sliding rings wrap-null in shadow reads, skipped):
      v11 cos 0.67, v17 0.89, v29 0.96, v41 0.98, v47 0.99 (2-8 slots,

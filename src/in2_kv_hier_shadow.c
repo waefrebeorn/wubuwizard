@@ -128,7 +128,10 @@ void in2_kv_hier_shadow(void)
             if (idx >= 0) t.e[idx].filled = bn;
         }
     }
-    double budget = 0.25 * (double) t.n;
+    /* Default budget entries/16 (was /4: exactly tier-q cost, so the solve degenerated to
+     * all-q and no parents ever formed -- hierarchy invisible by default). /16 forces an
+     * s16/s64 mix so parents exist for the probe/wire; IN2_KV_HIER_BUDGET overrides. */
+    double budget = (double) t.n / 16.0;
     { const char *b = getenv("IN2_KV_HIER_BUDGET"); if (b) budget = atof(b); }
     static const double costs[4] = { 1.0, 0.25, 1.0 / 16.0, 1.0 / 64.0 };
     static const double utils[4] = { 1.0, 0.85, 0.50, 0.20 };
