@@ -615,6 +615,12 @@ Slermable pieces, in dependency order:
      are the weak ones. Default 1024-token window makes parents
      negligible (slots carry ~0 mass); hierarchy only pays when
      the KV window is raised.
+     PROMOTION stats (same run): heads with cos<0.99 -- v11 19/24,
+     v17 17/24, v29 10/24, v41 7/24, v47 2/24. Early full visits
+     gain ~nothing after promotion; late visits (41/47) compress
+     2080 cold tokens into 4-8 slots with 8-29% heads promoted.
+     A production policy promotes per-head below threshold and
+     keeps parents only where cos holds -- visit-depth-dependent.
      ENCODING FINDING 2026-12-07: this model's GQA layers use a learned
      RELATIVE BIAS table (in2_sliding rel_bias/rel_clip + sink), not
      RoPE -- stored keys carry no rotation. So the DC layer does not

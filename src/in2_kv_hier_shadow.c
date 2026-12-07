@@ -261,7 +261,9 @@ void in2_kv_hier_shadow(void)
                         }
                     }
                     /* per-query-head cosine(full, parented) -- softmax over raw tokens (+) parent slots */
-                    double csum = 0.0, cmin = 1e9, dbg_nf0 = -1, dbg_np0 = -1, dbg_mx = 0; int dbg_nk = 0, dbg_nv = 0; double dbg_qn = 0; int cn = 0;
+                    double csum = 0.0, cmin = 1e9, dbg_nf0 = -1, dbg_np0 = -1, dbg_mx = 0; int dbg_nk = 0, dbg_nv = 0; double dbg_qn = 0; int cn = 0, nprom = 0;
+                    int cold_tok = 0, raw_tok = 0;
+                    for (int tt = 0; tt < P; ++tt) { if (israw[tt]) ++raw_tok; else ++cold_tok; }
                     float *scores = (float *) malloc(sizeof(float) * (size_t) (P + nslots_max + 1));
                     if (scores) {
                         const double sc = 1.0 / sqrt((double) HD);
@@ -330,11 +332,11 @@ void in2_kv_hier_shadow(void)
                             for (int d = 0; d < HD; ++d) { dot += (double) of[d] * op[d]; nf += (double) of[d] * of[d]; np2 += (double) op[d] * op[d]; }
                             if (qh == 0) { dbg_nf0 = nf; dbg_np0 = np2; dbg_mx = mx; for (int d = 0; d < HD; ++d) dbg_qn += (double) qq[d] * qq[d]; }
                             const double cs = (nf > 0 && np2 > 0) ? dot / sqrt(nf * np2) : 0.0;
-                            csum += cs; if (cs < cmin) cmin = cs; ++cn;
+                            csum += cs; if (cs < cmin) cmin = cs; ++cn; if (cs < 0.99) ++nprom;
                         }
                         if (nslots > 0)
-                            fprintf(stderr, "KVHIER qcmp%s: visit=%d P=%d parents=%d cos_mean=%.4f cos_min=%.4f (%d heads) nf0=%.3g np0=%.3g mx=%.3g nk=%d nv=%d qn=%.3g\n", use_bias ? "b" : "",
-                                    v, P, nslots, cn ? csum / cn : 0.0, cn ? cmin : 0.0, cn, dbg_nf0, dbg_np0, dbg_mx, dbg_nk, dbg_nv, dbg_qn);
+                            fprintf(stderr, "KVHIER qcmp%s: visit=%d P=%d parents=%d cos_mean=%.4f cos_min=%.4f (%d heads) prom99=%d/%d raw=%d cold=%d nf0=%.3g np0=%.3g mx=%.3g nk=%d nv=%d qn=%.3g\n", use_bias ? "b" : "",
+                                    v, P, nslots, cn ? csum / cn : 0.0, cn ? cmin : 0.0, cn, nprom, cn, raw_tok, cold_tok, dbg_nf0, dbg_np0, dbg_mx, dbg_nk, dbg_nv, dbg_qn);
                     }
                     free(scores); free(PK); free(PV); free(israw); free(slot_ctr);
                 }
