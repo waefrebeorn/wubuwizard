@@ -292,6 +292,14 @@ CUDA-shaped entry). The named lever stands: a multi-position
 gate_up kernel like q2_0_gemm_m (shaders/iq1s_group_m.comp, not
 yet written) + raising dn group_u buffers to VK_LANE_MAX_POS.
 Decode steady ~10.8 tok/s unaffected.
+UPDATE 2026-12-07 (11b): union hoist chunked (gate_up+down at 256
+positions, up_max 512->8192; both env-gated IN2_UNION +
+IN2_MOE_BATCH_VK): token-identical prefix at 1201 tok but 155s vs
+85s baseline -- union shader slab reuse loses to per-token visits
+on this part even post-race-fix (Dec nondeterminism gone; speed
+verdict unchanged). GU_GROUP chunking in in2_moe_batch likewise
+measured no-op (83.1s). Default path untouched; multi-position
+gate_up kernel remains the lever, union entry is not it.
 
 ### G8 — PLE n-gram injection unimplemented; KV codecs fp16-only
 Evidence: Qwen4 file carries ple_key/ple_value/ple_conv1d roles

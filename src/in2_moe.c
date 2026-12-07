@@ -189,7 +189,7 @@ static int in2_moe_batch(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wu
         /* CAPPED at 8 positions: group_u is the CUDA-shaped entry and its buffers hold VK_MULTI_MAX tokens; measured a
          * CORE DUMP at 64 positions and clean behaviour at 8. It is a stopgap, not the Vulkan answer -- the real one is a
          * multi-position gate_up kernel built like q2_0_gemm_m (shaders/iq1s_group_m.comp, not yet written). */
-        if (getenv("IN2_GU_GROUP") && n_tok <= 8) {
+        if (getenv("IN2_GU_GROUP")) {   /* chunked below into <=64-position union calls (VK_MULTI_MAX staging) */
             const size_t ne_g = (size_t) n_tok * (size_t) TOPK;
             int *ents_g = (int *) malloc(sizeof(int) * ne_g);
             int *eps_g  = (int *) malloc(sizeof(int) * ne_g);
@@ -200,9 +200,16 @@ static int in2_moe_batch(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wu
                         ents_g[(size_t) t * TOPK + k] = idx[(size_t) t * TOPK + k];
                         eps_g[(size_t) t * TOPK + k]  = t;
                     }
-                up_ok_g = in2_moe_gpu_group_u(ctx, &L->gate_up, ents_g, TOPK, x + (size_t) t0 * d, upG, d, 2 * DFF,
-                                              L->gate_up.info ? L->gate_up.info->ggml_type : -1,
-                                              eps_g, (int) ne_g, n_tok);
+                up_ok_g = 1;
+                for (int base = 0; base < n_tok && up_ok_g; base += 64) {
+                    const int np8 = (n_tok - base < 64) ? (n_tok - base) : 64;
+                    up_ok_g = in2_moe_gpu_group_u(ctx, &L->gate_up,
+                                                  ents_g + (size_t) base * TOPK, TOPK,
+                                                  x + ((size_t) t0 + (size_t) base) * (size_t) d,
+                                                  upG + (size_t) base * TOPK * (size_t) (2 * DFF), d, 2 * DFF,
+                                                  L->gate_up.info ? L->gate_up.info->ggml_type : -1,
+                                                  eps_g + (size_t) base * TOPK, np8 * TOPK, np8) > 0;
+                }
             }
             free(ents_g); free(eps_g);
         }
@@ -799,7 +806,7 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
      * model (330 x 8 x 2 x 2304 x 4 B = 49 MB) and the guard falls back to the per-position path above it. */
     static int *up_got = NULL; static int *up_idx = NULL; static float *up_w = NULL; static int up_cap = 0;
     static float *up_G = NULL; static size_t up_Gn = 0;
-    const int up_max = 512;
+    const int up_max = 8192;   /* union calls chunk at 256 positions (lane epos byte); buffers grow dynamically */
     /* DEFAULT ON as of the 330-token A/B in docs/INKLING2-BANDWIDTH-LEDGER.md: with the union the lane does fewer, larger
      * submissions and mlp_moe measured 12.181 s against 12.716 s without it (total 23.6 vs 24.1 s), exactly. IN2_NO_UNION=1
      * keeps the per-position path reachable -- it remains the definition of correct. Decode is untouched: this needs n_tok > 1. */
@@ -1077,12 +1084,24 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
             if (mv_ok && ne > 0) {
                 const int gu_rows = (int) (L->gate_up.info->dims[1] * L->gate_up.info->dims[2]);
                 const int rbg = (int) gguf_raw_size(mv_tygu, d);
-                const int rg_ = wubu_vk_iq_group_union((int64_t) L->gate_up.file_offset,
-                        wubu_inkling2_map_ptr_n(ctx, &L->gate_up, (size_t) gu_rows * (size_t) rbg), mv_tygu,
-                        gu_rows, d, mv_idx, mv_pos, ne, n_tok, 2 * DFF, x, mv_gy);
+                int rg_ = 1;
+                {   /* chunked at 256 positions: lane epos packs position in one byte (declines >255) */
+                    static int *s_ep = NULL; static int s_ep_cap = 0;
+                    if (s_ep_cap < ne) { free(s_ep); s_ep = (int *) malloc(sizeof(int) * (size_t) ne); s_ep_cap = s_ep ? ne : 0; }
+                    int ebase = 0;
+                    for (int tb = 0; tb < n_tok && rg_ > 0; tb += 256) {
+                        const int np = (n_tok - tb < 256) ? (n_tok - tb) : 256;
+                        int eend = ebase;
+                        while (eend < ne && mv_pos[eend] < tb + np) { s_ep[eend - ebase] = mv_pos[eend] - tb; ++eend; }
+                        rg_ = wubu_vk_iq_group_union((int64_t) L->gate_up.file_offset,
+                                wubu_inkling2_map_ptr_n(ctx, &L->gate_up, (size_t) gu_rows * (size_t) rbg), mv_tygu,
+                                gu_rows, d, mv_idx + ebase, s_ep, eend - ebase, np, 2 * DFF,
+                                x + (size_t) tb * (size_t) d, mv_gy + (size_t) ebase * (size_t) (2 * DFF));
+                        ebase = eend;
+                    }
+                }
                 if (getenv("IN2_MOE_BATCH_DBG")) fprintf(stderr, "MVG il=%d ty=%d ne=%d npos=%d rc=%d\n", il, mv_tygu, ne, n_tok, rg_);
                 if (rg_ <= 0) mv_ok = 0;
-                else if (wubu_vk_iq_group_collect) wubu_vk_iq_group_collect(mv_gy);
                 if (rg_ > 0 && getenv("IN2_MOE_CMP") && il == 0) {
                     /* Same row, same run, computed by the CPU path: the union's answer is only meaningful next to this. */
                     float ref[4] = { 0, 0, 0, 0 };
@@ -1107,9 +1126,19 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
                 mv_ne = ne;
                 const int dn_rows = (int) (L->down.info->dims[1] * L->down.info->dims[2]);
                 const int rb = (int) gguf_raw_size(mv_tyd, DFF);
-                const int rc2 = wubu_vk_iq_group_union((int64_t) L->down.file_offset,
-                        wubu_inkling2_map_ptr_n(ctx, &L->down, (size_t) dn_rows * (size_t) rb), mv_tyd,
-                        dn_rows, DFF, mv_idx, mv_pos, mv_ne, mv_ne, d, mv_act, mv_eo);
+                int rc2 = 1;
+                {   /* chunked at 256 entries (epos byte limit); mv_pos[i]==i here, so locals are chunk-relative */
+                    static int *s_epd = NULL; static int s_epd_cap = 0;
+                    if (s_epd_cap < mv_ne) { free(s_epd); s_epd = (int *) malloc(sizeof(int) * (size_t) mv_ne); s_epd_cap = s_epd ? mv_ne : 0; }
+                    for (int eb = 0; eb < mv_ne && rc2 > 0; eb += 256) {
+                        const int np = (mv_ne - eb < 256) ? (mv_ne - eb) : 256;
+                        for (int i2 = 0; i2 < np; ++i2) s_epd[i2] = i2;
+                        rc2 = wubu_vk_iq_group_union((int64_t) L->down.file_offset,
+                                wubu_inkling2_map_ptr_n(ctx, &L->down, (size_t) dn_rows * (size_t) rb), mv_tyd,
+                                dn_rows, DFF, mv_idx + eb, s_epd, np, np, d,
+                                mv_act + (size_t) eb * (size_t) DFF, mv_eo + (size_t) eb * (size_t) d);
+                    }
+                }
                 if (rc2 > 0) mv_ready = 1; else mv_ok = 0;   /* 1 = submitted, 0 = declined (IN2_UNION_WHY names the line) */
                 if (mv_ready && getenv("IN2_MV_PARITY")) {
                     /* Two-level parity on ONE entry: (1) is mv_act the same swiglu the CPU lane builds, and (2) does the
