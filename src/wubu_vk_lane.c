@@ -1759,6 +1759,20 @@ float wubu_vk_out_probe(int i) {
     return L.out_map[i];
 }
 
+/* Legacy shared-CB collect for the np/ns lanes: they submit on L.cb/L.fence with L.iq_pending
+ * (not a per-thread ctx), so the ctx collect above declines instantly (pending==0 there).
+ * Restored inline here: wait the shared fence, copy the pending rows out of L.out. */
+static int iq_collect_shared(float *y) {
+    if (vk_counted_wait(L.dev, 1, &L.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return 0;
+    vkResetFences(L.dev, 1, &L.fence);
+    {   VkMappedMemoryRange mr = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
+        mr.memory = L.outm; mr.offset = 0; mr.size = VK_WHOLE_SIZE;
+        vkInvalidateMappedMemoryRanges(L.dev, 1, &mr); }
+    memcpy(y, L.out_map, (size_t) L.iq_pending * sizeof(float));
+    L.iq_pending = 0;
+    return 1;
+}
+
 int wubu_vk_iq_group_collect(float *y) {
     if (!t_iq_hold) return 0;   /* only the thread that began may collect */
     const int rc = iq_collect_inner(y);
@@ -1835,32 +1849,32 @@ int wubu_vk_iq_group_np_inner(int64_t id, const void *rows, int ty, int n_rows_t
                         const int *idx, int n_exps, int n_out, const float *X, int n_pos, float *Y) {
     /* IN2_GU_NP reaches this entry directly from the grouped gate_up; requiring IN2_VK_EXPS here coupled the kernel to
      * an unrelated experiment that also enables the union path, and the mixture produced garbage tokens at 32. */
-    if (!wubu_vk_ready() || (!getenv("IN2_VK_EXPS") && !getenv("IN2_GU_NP"))) return 0;
+    if (!wubu_vk_ready() || (!getenv("IN2_VK_EXPS") && !getenv("IN2_GU_NP") && !getenv("IN2_IQ2M"))) return 0;
     /* The kernel walks positions in chunks of four INSIDE the launch, so any n_pos is one submission. Four was the only
      * value when the shader was a single unrolled vec4; the chunk loop is what makes a whole expert group fit in one. */
-    if (n_pos < 1 || n_pos > VK_LANE_MAX_POS) return 0;   /* was a literal 32: a 64-token batch of 8 experts needs 512 */
-    if ((size_t) n_pos * (size_t) (n_in / 4) > 65536u) return 0;
+    if (n_pos < 1 || n_pos > VK_LANE_MAX_POS) { if (getenv("IN2_IQ2M_DBG")) fprintf(stderr, "NPDECLINE npos ty=%d npos=%d nin=%d nout=%d rows=%d\n", ty, n_pos, n_in, n_out, n_rows_total); return 0; }   /* was a literal 32: a 64-token batch of 8 experts needs 512 */
+    if ((size_t) n_pos * (size_t) (n_in / 4) > 65536u) { if (getenv("IN2_IQ2M_DBG")) fprintf(stderr, "NPDECLINE pos4 ty=%d npos=%d nin=%d nout=%d rows=%d\n", ty, n_pos, n_in, n_out, n_rows_total); return 0; }
     const int slot = iq_slot(ty);
-    if (slot < 0 || n_exps <= 0 || n_exps > VK_LANE_MAX_EXPS) return 0;
+    if (slot < 0 || n_exps <= 0 || n_exps > VK_LANE_MAX_EXPS) { if (getenv("IN2_IQ2M_DBG")) fprintf(stderr, "NPDECLINE slot ty=%d npos=%d nin=%d nout=%d rows=%d\n", ty, n_pos, n_in, n_out, n_rows_total); return 0; }
     const int be = gguf_block_elems(ty);   /* elements per block for this type: ask the owner */
-    if (n_in <= 0 || n_in > VK_LANE_MAX_IN / 4 || (n_in % be)) return 0;
-    if (n_out <= 0 || n_rows_total <= 0 || n_rows_total > VK_LANE_MAX_ROWS) return 0;
+    if (n_in <= 0 || n_in > VK_LANE_MAX_IN / 4 || (n_in % be)) { if (getenv("IN2_IQ2M_DBG")) fprintf(stderr, "NPDECLINE nin ty=%d npos=%d nin=%d nout=%d rows=%d\n", ty, n_pos, n_in, n_out, n_rows_total); return 0; }
+    if (n_out <= 0 || n_rows_total <= 0 || n_rows_total > VK_LANE_MAX_ROWS) { if (getenv("IN2_IQ2M_DBG")) fprintf(stderr, "NPDECLINE nout ty=%d npos=%d nin=%d nout=%d rows=%d\n", ty, n_pos, n_in, n_out, n_rows_total); return 0; }
     if (getenv("IN2_NSDBG")) fprintf(stderr, "NSDBG np n_in=%d n_out=%d n_rows=%d nblocks=%d astride=%d expo0=%u\n",
                                      n_in, n_out, n_rows_total, n_in / be, (n_in / 32) * 8,
                                      (unsigned) ((size_t) idx[0] * (size_t) n_out));
-    if ((size_t) n_exps * (size_t) n_out > (size_t) VK_LANE_MAX_ROWS) return 0;
+    if ((size_t) n_exps * (size_t) n_out > (size_t) VK_LANE_MAX_ROWS) { if (getenv("IN2_IQ2M_DBG")) fprintf(stderr, "NPDECLINE rows ty=%d npos=%d nin=%d nout=%d rows=%d\n", ty, n_pos, n_in, n_out, n_rows_total); return 0; }
     /* The staging buffers hold VK_MULTI_MAX positions. Declining is the honest answer beyond that: a clamp would drop
      * tokens silently and produce a plausible wrong answer, which is worse than the CPU path. */
-    if (n_pos <= 0 || n_pos > VK_MULTI_MAX) return 0;
+    if (n_pos <= 0 || n_pos > VK_MULTI_MAX) { if (getenv("IN2_IQ2M_DBG")) fprintf(stderr, "NPDECLINE multi ty=%d npos=%d nin=%d nout=%d rows=%d\n", ty, n_pos, n_in, n_out, n_rows_total); return 0; }
     /* HARNESS TEST: dispatch the shipped 1-row pipeline through this code path (same buffers, same push constants).
      * If that matches the reference, the harness is sound and the difference is the shader; if it does not, the
      * harness is the bug and no amount of shader reading will find it. */
     const int old_pipe = getenv("IN2_NP_OLDPIPE") != NULL;
     VkPipeline pipe = old_pipe ? pipe_for(slot) : pipe_np(slot);
-    if (pipe == VK_NULL_HANDLE) return 0;
+    if (pipe == VK_NULL_HANDLE) { if (getenv("IN2_IQ2M_DBG")) fprintf(stderr, "NPDECLINE pipe ty=%d npos=%d nin=%d nout=%d rows=%d\n", ty, n_pos, n_in, n_out, n_rows_total); return 0; }
     entry *e = cache_get_pinned(id);
-    if (!e) { e = cache_upload_iq(id, rows, ty, n_rows_total, n_in); if (!e) return 0; entry_pin(e); }
-    else { L.hits++; if (e->ty != ty || e->n_in != n_in || e->n_rows != n_rows_total) { entry_unpin(e); return 0; } }
+    if (!e) { e = cache_upload_iq(id, rows, ty, n_rows_total, n_in); if (!e) { if (getenv("IN2_IQ2M_DBG")) fprintf(stderr, "NPDECLINE uploadnull ty=%d npos=%d nin=%d nout=%d rows=%d\n", ty, n_pos, n_in, n_out, n_rows_total); return 0; } entry_pin(e); }
+    else { L.hits++; if (e->ty != ty || e->n_in != n_in || e->n_rows != n_rows_total) { entry_unpin(e); { if (getenv("IN2_IQ2M_DBG")) fprintf(stderr, "NPDECLINE mismatch ty=%d npos=%d nin=%d nout=%d rows=%d\n", ty, n_pos, n_in, n_out, n_rows_total); return 0; } } }
     const double _t0 = vk_now();
     const int ngroups = n_in / 32;      /* 32-element groups: one activation scale each */
     const int nblocks = n_in / be;     /* one block per be weights: one f16 d each, what the kernel walks */
@@ -1900,10 +1914,10 @@ int wubu_vk_iq_group_np_inner(int64_t id, const void *rows, int ty, int n_rows_t
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &L.cb;
     const double _t3 = vk_now();
-    ++g_vk_subs; if (vk_submit_locked(&si, L.fence) != VK_SUCCESS) { entry_unpin(e); return 0; }
+    ++g_vk_subs; if (vk_submit_locked(&si, L.fence) != VK_SUCCESS) { entry_unpin(e); { if (getenv("IN2_IQ2M_DBG")) fprintf(stderr, "NPDECLINE submit ty=%d npos=%d nin=%d nout=%d rows=%d\n", ty, n_pos, n_in, n_out, n_rows_total); return 0; } }
     L.iq_dispatches++;
     L.iq_pending = n_pos * n_exps * n_out;
-    { const int rc = wubu_vk_iq_group_collect(Y); const double _t4 = vk_now();
+    { const int rc = iq_collect_shared(Y); const double _t4 = vk_now();
       if (getenv("IN2_SPLIT"))
           fprintf(stderr, "SPLIT np n_pos=%d exps=%d stage=%.4f rec=%.4f sub=%.4f fence=%.4f | gpu_share=%.2f\n",
                   n_pos, n_exps, _t1 - _t0, _t2 - _t1, _t3 - _t2, _t4 - _t3,
@@ -1998,7 +2012,7 @@ int wubu_vk_iq_group_ns_inner(int64_t id, const void *rows, int ty, int n_rows_t
     ++g_vk_subs; if (vk_submit_locked(&si, L.fence) != VK_SUCCESS) { entry_unpin(e); return 0; }
     L.iq_dispatches++;
     L.iq_pending = n_pos * n_exps * n_out;
-    const int _rc = wubu_vk_iq_group_collect(Y); entry_unpin(e); return _rc;
+    const int _rc = iq_collect_shared(Y); entry_unpin(e); return _rc;
 }
 
 /* ---- Q2_0 down projection: the whole tensor, once per layer, indexed by expert -------------------------------

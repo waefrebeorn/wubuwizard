@@ -307,6 +307,16 @@ Parity gate tools/test_iq2_gemm_m.c: relRMS ~1.2e-7 at n_pos
 1/3/8/9/17/64 vs float64 dequant reference. NOT yet wired into
 engine prefill (grouped path calling it per expert bucket is the
 next step); default path untouched, stinky+ratchet gates green.
+UPDATE 2026-12-07 (13): iq2m wired into in2_moe_batch grouped
+gate_up (IN2_IQ2M=1; IQ1_S tensors route to the existing np
+multi-pos kernel). Measured @606 tok: batch+iq2m+dn_group 50.0s
+vs batch plain 66.9s vs default per-token 41.6s -- grouping helps
+inside batch but batch still loses (bucketing overheads, serial
+lane-mutex expert calls). Stays env-gated. Two real bugs fixed
+along the way: free(upG) sat inside the OMP expert loop (double-
+free per thread when GU_GROUP allocated it), and np/ns collect
+silently declined since the ctx migration (restored shared-fence
+collect iq_collect_shared).
 
 ### G8 — PLE n-gram injection unimplemented; KV codecs fp16-only
 Evidence: Qwen4 file carries ple_key/ple_value/ple_conv1d roles

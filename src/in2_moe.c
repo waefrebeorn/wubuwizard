@@ -189,12 +189,54 @@ static int in2_moe_batch(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wu
         /* CAPPED at 8 positions: group_u is the CUDA-shaped entry and its buffers hold VK_MULTI_MAX tokens; measured a
          * CORE DUMP at 64 positions and clean behaviour at 8. It is a stopgap, not the Vulkan answer -- the real one is a
          * multi-position gate_up kernel built like q2_0_gemm_m (shaders/iq1s_group_m.comp, not yet written). */
-        if (getenv("IN2_GU_GROUP")) {   /* chunked below into <=64-position union calls (VK_MULTI_MAX staging) */
+        if (getenv("IN2_GU_GROUP") || getenv("IN2_IQ2M")) {   /* union chunked <=64, or iq2_gemm_m per expert bucket */
             const size_t ne_g = (size_t) n_tok * (size_t) TOPK;
             int *ents_g = (int *) malloc(sizeof(int) * ne_g);
             int *eps_g  = (int *) malloc(sizeof(int) * ne_g);
             upG = (float *) malloc(sizeof(float) * ne_g * (size_t) (2 * DFF));
-            if (ents_g && eps_g && upG) {
+            {   /* iq2_gemm_m path: per expert bucket, one multi-position launch per expert.
+                 * upG slots are chunk-local ((bt*TOPK+bk) rows), matching the consumer at the
+                 * expert loop; the union branch below indexes the whole batch (pre-existing). */
+                const int gty = L->gate_up.info ? (int) L->gate_up.info->ggml_type : -1;
+                if (getenv("IN2_IQ2M_DBG")) fprintf(stderr, "IQ2MTRY il=%d gty=%d want=%d upG=%p nt=%d\n", il, gty, GGML_TYPE_IQ2_XXS, (void*)upG, nt_);
+                if (upG && getenv("IN2_IQ2M") && ((gty == GGML_TYPE_IQ2_XXS && wubu_vk_iq2_group_m) ||
+                                                  (gty == GGML_TYPE_IQ1_S && wubu_vk_iq_group_np))) {
+                    const int gu_rows = (int) (L->gate_up.info->dims[1] * L->gate_up.info->dims[2]);
+                    const int rbg = (int) gguf_raw_size(gty, d);
+                    const unsigned char *gub = wubu_inkling2_map_ptr_n(ctx, &L->gate_up, (size_t) gu_rows * (size_t) rbg);
+                    float *xs_e = (float *) malloc(sizeof(float) * (size_t) nt_ * (size_t) d);
+                    float *ys_e = (float *) malloc(sizeof(float) * (size_t) nt_ * (size_t) (2 * DFF));
+                    up_ok_g = (gub && xs_e && ys_e) ? 1 : 0;
+                    for (int e = 0; e < NE && up_ok_g; ++e) {
+                        if (cnt[e] <= 0) continue;
+                        for (int j = 0; j < cnt[e]; ++j)
+                            memcpy(xs_e + (size_t) j * d, x + ((size_t) t0 + (size_t) bt[start[e] + j]) * (size_t) d,
+                                   sizeof(float) * (size_t) d);
+                        int rc = 1;
+                        for (int cb = 0; cb < cnt[e] && rc; cb += 64) {   /* lane staging caps positions per launch */
+                            const int np = (cnt[e] - cb < 64) ? (cnt[e] - cb) : 64;
+                            rc = (gty == GGML_TYPE_IQ1_S)
+                                ? wubu_vk_iq_group_np((int64_t) 0x9A0000000000LL | (int64_t) (L->gate_up.info->data_offset >> 6), gub, gty, gu_rows, d,
+                                                      &e, 1, 2 * DFF, xs_e + (size_t) cb * d, np,
+                                                      ys_e + (size_t) cb * (size_t) (2 * DFF))
+                                : wubu_vk_iq2_group_m((int64_t) 0x9A0000000000LL | (int64_t) (L->gate_up.info->data_offset >> 6), gub, gu_rows, d,
+                                                      &e, 1, 2 * DFF, np, xs_e + (size_t) cb * d,
+                                                      ys_e + (size_t) cb * (size_t) (2 * DFF));
+                            if ((gty == GGML_TYPE_IQ1_S) ? (rc <= 0) : (rc != 0)) { rc = 0; break; }
+                            rc = 1;
+                        }
+                        if (!rc) { if (getenv("IN2_IQ2M_DBG")) fprintf(stderr, "IQ2MFAIL il=%d e=%d cnt=%d rc=%d gty=%d\n", il, e, cnt[e], rc, gty); up_ok_g = 0; break; }
+                        for (int j = 0; j < cnt[e]; ++j) {
+                            const int at = start[e] + j;
+                            memcpy(upG + ((size_t) bt[at] * TOPK + (size_t) bk[at]) * (size_t) (2 * DFF),
+                                   ys_e + (size_t) j * (size_t) (2 * DFF), sizeof(float) * (size_t) (2 * DFF));
+                        }
+                    }
+                    free(xs_e); free(ys_e);
+                    if (getenv("IN2_IQ2M_DBG")) fprintf(stderr, "IQ2M il=%d nt=%d ok=%d\n", il, nt_, up_ok_g);
+                }
+            }
+            if (!up_ok_g && ents_g && eps_g && upG && n_tok == nt_) {   /* union branch indexes idx by whole batch: only valid single-chunk */
                 for (int t = 0; t < n_tok; ++t)
                     for (int k = 0; k < TOPK; ++k) {
                         ents_g[(size_t) t * TOPK + k] = idx[(size_t) t * TOPK + k];
@@ -573,9 +615,9 @@ in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\
             in2_ms_scat += in2_now() - _mt; _mt = in2_now();
             in2_ms_free += in2_now() - _mt;
         }
-        free(upG);
         free(Xe); free(Ge); free(Ae); free(Oe);
         }
+        free(upG);   /* outside the parallel expert loop: freeing inside double-freed per thread */
         if (bad) { rc = WUBU_INKLING2_ERR_IO; break; }
 
         /* Serial k-order accumulation - the same expression in the same order as the per-token path, so the bits
