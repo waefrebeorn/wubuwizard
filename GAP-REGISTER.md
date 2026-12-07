@@ -696,6 +696,10 @@ Slermable pieces, in dependency order:
      via bias[dist] + log-scale tau; wubu_rope_apply lives only in
      the Qwen4/gen_text engine). Parent fidelity lever here is
      bias-at-center (measured, QBIAS) + AC smearing is irreducible.
+     ECOSYSTEM 2026-12-07: crazymlguy post 2129819877599027656 --
+     vLLM NVFP4 Qwen4 476K context on RTX 5090 (43GiB host RAM,
+     hidden-key retrieval PR). Context-only signal; our window
+     tests top out at 8192 on this 8GB card, no action.
      WIRE_MINVISIT 2026-12-07: IN2_KV_HIER_WIRE_MINVISIT promotion
      policy v1 (wire only visits >= N; measured cos v11 0.67 ->
      v47 0.99). At 29: token-identical through gen8 @2586tok/8192win,
