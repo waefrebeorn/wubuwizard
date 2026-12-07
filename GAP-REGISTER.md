@@ -478,6 +478,12 @@ Slermable pieces, in dependency order:
      state machine, O(1) parent mask on promote, water-filling tiers
      stored per entry; test_kv_table 26/26). Remaining 2b: DC filter
      math + engine wiring (attention reading parents/leaves).
+     DC DONE 2026-12-07: src/wubu_kv_dc.c exact separated-DC synthesis
+     (k_rel = sum w R(p-p_bar)(k-mu), filter Psi_b per pair, dot identity
+     Delta_DC == 0 to float precision; plain-geometric omega, NeoX
+     half-split pairs; test_kv_dc 154/154 incl. Dirichlet identities
+     and partial/full/NoPE cases vs direct summation). Remaining 2b:
+     engine wiring only (attention reading parents/leaves).
   3. Water-filling VRAM tier allocator (KKT): extend wubu_vram_plan
      with per-(layer,block) tier assignment {Raw,1/4,1/16,1/64} under
      budget (Sched A: depth 0.55-0.90 -> G=16 else G=32).
