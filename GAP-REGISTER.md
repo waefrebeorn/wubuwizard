@@ -690,6 +690,12 @@ Slermable pieces, in dependency order:
      VK vs CPU-experts (all 3251 prompt tokens match; first
      generated token flips 122577 vs 196975 -- update-(10) deadband
      class at gen0). Long-context correctness holds post-V-fix.
+     DC N/A 2026-12-07: separated-DC RoPE compression (wubu_kv_dc)
+     does not apply to inkling2 -- fullseq/sliding attention use
+     rel_bias tables with ZERO rotary calls (position enters only
+     via bias[dist] + log-scale tau; wubu_rope_apply lives only in
+     the Qwen4/gen_text engine). Parent fidelity lever here is
+     bias-at-center (measured, QBIAS) + AC smearing is irreducible.
      WIRE_MINVISIT 2026-12-07: IN2_KV_HIER_WIRE_MINVISIT promotion
      policy v1 (wire only visits >= N; measured cos v11 0.67 ->
      v47 0.99). At 29: token-identical through gen8 @2586tok/8192win,
