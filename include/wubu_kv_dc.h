@@ -51,4 +51,22 @@ double wubu_kv_dc_dot(const wubu_rope_spec_t *spec, const double *omega,
                       const float *k_rel, double p_bar, const float *mu_k,
                       const double *psi_cos, const double *psi_sin);
 
+/* Semigroup composition of G child relative-phase slots into one parent
+ * (per slot channel, Lux _compose_single_slot_channel):
+ *   parent_center = sum_c m_c * p_c / M,  M = sum_c m_c
+ *   parent_k_rel  = sum_c (m_c/M) * R(p_c - parent_center) k_rel_c
+ *   parent_psi    = sum_c (m_c/M) * R2d((p_c - parent_center)*omega) psi_c
+ *                   (per-pair 2D rotation of (cos,sin) by the center delta)
+ * child_k_rel: [G][head_dim]; child_psi_cos/sin: [G][num_pairs];
+ * centers/masses: [G]. Outputs parent_k_rel, parent psi arrays, *parent_center,
+ * *parent_mass. Guarantees compose(children) == compress(all raw tokens)
+ * to float precision (gated in test_kv_dc_compose). Returns 0/-1. */
+int wubu_kv_dc_compose(const wubu_rope_spec_t *spec, const double *omega,
+                       const float *child_k_rel, const double *centers,
+                       const double *masses, int G,
+                       const double *child_psi_cos, const double *child_psi_sin,
+                       float *parent_k_rel, double *parent_psi_cos,
+                       double *parent_psi_sin, double *parent_center,
+                       double *parent_mass);
+
 #endif /* WUBU_KV_DC_H */

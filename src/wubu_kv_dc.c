@@ -133,3 +133,57 @@ double wubu_kv_dc_dot(const wubu_rope_spec_t *spec, const double *omega,
     free(qr); free(kr); free(qr2); free(mu); free(qt); free(kp); free(mf);
     return dot;
 }
+
+int wubu_kv_dc_compose(const wubu_rope_spec_t *spec, const double *omega,
+                       const float *child_k_rel, const double *centers,
+                       const double *masses, int G,
+                       const double *child_psi_cos, const double *child_psi_sin,
+                       float *parent_k_rel, double *parent_psi_cos,
+                       double *parent_psi_sin, double *parent_center,
+                       double *parent_mass)
+{
+    if (!spec_ok(spec) || !child_k_rel || !centers || !masses || G < 1
+        || !parent_k_rel || !parent_center || !parent_mass) return -1;
+    const int np = spec->rotary_dim / 2;
+    if (np > 0 && (!omega || !child_psi_cos || !child_psi_sin || !parent_psi_cos || !parent_psi_sin)) return -1;
+    const int D = spec->head_dim;
+    double M = 0.0;
+    for (int c = 0; c < G; ++c) {
+        if (!(masses[c] > 0.0)) return -1;
+        M += masses[c];
+    }
+    if (!(M > 0.0)) return -1;
+    double pc = 0.0;
+    for (int c = 0; c < G; ++c) pc += masses[c] * centers[c];
+    pc /= M;
+    double *acc = (double *) calloc((size_t) D, sizeof(double));
+    if (!acc) return -1;
+    if (np > 0) {
+        memset(parent_psi_cos, 0, sizeof(double) * (size_t) np);
+        memset(parent_psi_sin, 0, sizeof(double) * (size_t) np);
+    }
+    double *tmp = (double *) malloc(sizeof(double) * (size_t) D);
+    double *cen = (double *) malloc(sizeof(double) * (size_t) D);
+    if (!tmp || !cen) { free(acc); free(tmp); free(cen); return -1; }
+    for (int c = 0; c < G; ++c) {
+        const double w = masses[c] / M;
+        const double dp = centers[c] - pc;
+        const float *kc = child_k_rel + (size_t) c * (size_t) D;
+        for (int d = 0; d < D; ++d) cen[d] = kc[d];
+        rotate_partial_d(spec, omega, cen, dp, tmp);
+        for (int d = 0; d < D; ++d) acc[d] += w * tmp[d];
+        for (int m = 0; m < np; ++m) {
+            const double a = dp * omega[m];
+            const double ca = cos(a), sa = sin(a);
+            const double pcc = child_psi_cos[(size_t) c * np + m];
+            const double pss = child_psi_sin[(size_t) c * np + m];
+            parent_psi_cos[m] += w * (ca * pcc - sa * pss);
+            parent_psi_sin[m] += w * (sa * pcc + ca * pss);
+        }
+    }
+    for (int d = 0; d < D; ++d) parent_k_rel[d] = (float) acc[d];
+    *parent_center = pc;
+    *parent_mass = M;
+    free(acc); free(tmp); free(cen);
+    return 0;
+}
