@@ -124,6 +124,14 @@ quantized_matmul for Q8_0/IQ4_XS (WUBU_NO_VK disables; tokens
 identical either way). Qwen4's projection types are mostly
 Q6_K/IQ*, so engagement on this model is rare; remaining step is
 the expert-group lane (wubu_vk_iq_group) in MoE decode.
+Expert-group parity measured 2026-12-06 (vk_group_lane_test,
+new Makefile target): lane runs ~35 GB/s but disagrees with the
+CPU float64 reference at relRMS ~4e-3 with individual rows to
+22% (worst_sig) even at minimal shapes (1 expert, 32 rows) —
+consistent with repack scale rounding vs exact dequant, NOT
+quantizer mismatch (test now stages activations with the lane's
+own in2_q8_0_quantise). Generic runner does not use iq_group
+yet; integration waits on repack-parity work in the lane.
 
 ### G8 — PLE n-gram injection unimplemented; KV codecs fp16-only
 Evidence: Qwen4 file carries ple_key/ple_value/ple_conv1d roles
