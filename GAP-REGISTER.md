@@ -318,3 +318,22 @@ honestly to CPU, SHRINK clamps ctx, leftover budget sizes the
 residency pool (measured: FIT, free 7.26 GiB, weights 2.04 GiB,
 Q4_0 KV 5.6 KiB/tok, residency slots=3316). Verified live in
 gen_text_gpu init logs.
+
+### G15 — CPU-fast lane (IsaiahSrc link, CPU-only inference research)
+Evidence: post 2129788851094765586 (2026-12-07) -> github.com/
+isaiahagi/cpu (Apache-2.0 research repo, cloned /tmp/isaiah-recon).
+Findings: decode is memory-bandwidth-bound (speed ceiling =
+bandwidth / bytes-per-token; measured 41.7 GB/s best on Ryzen 7
+5700G); optimal thread counts are LOW (4-6 beat 16 threads);
+their llama.cpp attention patch: +34% @2048 ctx, +73% @8192;
+Qwen4-35B-A3B IQ1_S CPU-only = 8.1 tok/s on that box (file >
+RAM). User steer: CPU-fast for AGI, less focus on GPU lane.
+Brain gaps: (a) no thread-count discipline (OpenMP default = all
+24 threads here — sweep in flight 2026-12-07); (b) no bytes/token
+accounting vs measured bandwidth (our decode ~1 tok/s class vs
+ceiling math for IQ2_XXS active bytes); (c) CPU attention at
+long ctx reads KV at low effective bandwidth (their kernel
+target; ours is wubu_gqa_forward + GPU chunked paths).
+Status: OPEN. First action: OMP thread sweep on gen_text decode
+(4/6/8/12/16/24) + STREAM bandwidth on this box; then pin the
+winner as default in gen tools.
