@@ -1811,6 +1811,23 @@ void wubu_gpu_sync_ssm_state_to_gpu(void *gpu_ctx_ptr, int layer_idx,
 }
 
 // ================================================================
+// Sync ONLY the SSM recurrence state GPU->CPU (conv state stays CPU-owned:
+// the hybrid path updates conv on CPU every token, so copying the GPU's
+// synced conv copy back would rewind it by one token).
+// ================================================================
+extern "C"
+void wubu_gpu_sync_ssm_only_to_cpu(void *gpu_ctx_ptr, int layer_idx,
+                                     float *cpu_ssm_state) {
+    gpu_ctx_t *gpu = (gpu_ctx_t *)gpu_ctx_ptr;
+    if (!gpu || !gpu->initialized) return;
+    cudaStream_t st = gpu->stream;
+    cudaMemcpyAsync(cpu_ssm_state, gpu->d_ssm_state[layer_idx],
+        (size_t)gpu->ssm_v_heads * gpu->ssm_d_state * gpu->ssm_d_state * sizeof(float),
+        cudaMemcpyDeviceToHost, st);
+    cudaStreamSynchronize(st);
+}
+
+// ================================================================
 // Sync GPU SSM state + conv state back to CPU (after forward_full decode)
 // ================================================================
 extern "C"

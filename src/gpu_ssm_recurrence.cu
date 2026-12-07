@@ -97,9 +97,12 @@ __global__ void ssm_recurrence_kernel(
     s_diff[i] = s_v[i] - s_hk[i];
     __syncthreads();
 
-    float k_i = s_k[i];
+    /* Transposed outer product (delta (row) x k (col)) — the model's
+     * trained convention, matching the CPU recurrence in wubu_ssm.c.
+     * The standard k (row) x diff (col) form diverges immediately. */
+    float di = bg * s_diff[i];
     for (int j = 0; j < D_STATE; j++)
-        row_i[j] += bg * k_i * s_diff[j];
+        row_i[j] += di * s_k[j];
     __syncthreads();
 
     float delta_i = 0.0f;

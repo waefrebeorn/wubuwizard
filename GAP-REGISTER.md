@@ -120,6 +120,12 @@ kernel-bound (grid-table gathers), upload staging via pinned
 bounce buffers measured neutral; CPU SSM ~66ms/token is the
 other half); Q8-activation kernel numerics (expert
 cos 0.9974 vs CPU — argmax flips possible on close logits).
+UPDATE 2026-12-06: SSM GPU recurrence FIXED + DEFAULT ON —
+kernel used standard outer product; model convention is
+transposed (delta⊗k). Fixed kernel + SSM-only state mirror-back
+(CPU conv stays CPU-owned). Token-exact 16/16 vs CPU, no faults.
+Remaining CPU in GPU mode: conv1d/norms/gate glue + state mirror
+copies. Long-prefill bug found same day (see G13).
 
 ### G7 — Vulkan generation lane unproven
 Evidence: brain has `src/wubu_vk_lane.c` + `wubu_vk_gemm_i8.c`
@@ -172,6 +178,11 @@ types, BF16 PLE table streamed, lazy mode, cache-ram 0.
 Brain gaps: CPU-MoE tier (G3), CPU-side KV codec (G8), 1M-ctx KV
 budget accounting (10 GQA layers × 2 KV heads × 256 dim).
 Status: OPEN (registered from link; nothing run here).
+PREFILL BUG found 2026-12-06 while probing: prompt capped at
+1024 tokens in gen_text; at T=1024 batched prefill produces NaN
+hidden states from L3 (t=112) onward across 10 layers and heap
+corruption at exit (free(): invalid next size). KV growth path
+(>4096) never reached. Bisect long-prefill chunking next.
 
 ### G14 — Multi-vendor Qwen4MoE parity (Maya v1.2.4 link)
 Evidence: post 2129650173135429742 (2026-12-06): Project Maya

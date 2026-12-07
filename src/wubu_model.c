@@ -1223,6 +1223,11 @@ void wubu_model_forward_from_embd(wubu_model_t *model,
                 wubu_gpu_set_ssm_hybrid(model->gpu_ctx, l, &layer->ssm);
                 wubu_ssm_forward(normed, B, T, &layer->ssm,
                     ssm_state, conv_state, attn_out, NULL, NULL, NULL);
+                if (!getenv("FORCE_CPU_SSM")) {
+                    /* GPU recurrence updated GPU state only; mirror it back
+                     * or next token's CPU->GPU sync rewinds the state. */
+                    wubu_gpu_sync_ssm_only_to_cpu(model->gpu_ctx, l, ssm_state);
+                }
                 layer->ssm.gpu_ssm_state = NULL;
                 layer->ssm.gpu_stream    = NULL;
             } else

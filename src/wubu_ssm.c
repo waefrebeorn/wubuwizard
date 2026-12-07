@@ -472,11 +472,11 @@ void wubu_ssm_forward(const float *x, int B, int T,
     int repeat_factor = SSM_V_HEADS / SSM_K_HEADS;  // 2
     
     // GPU recurrence path: skip CPU recurrence, set delta_out via GPU kernel.
-    // DISABLED by default (2026-12-06): the recurrence kernel faults
-    // (illegal memory access) with real dims and diverges numerically —
-    //bisect evidence in GAP-REGISTER.md G6. Opt in with WUBU_GPU_SSM=1.
+    // DEFAULT on (2026-12-06): transposed outer-product convention fixed
+    // in the kernel + state mirrored back to CPU after each step —
+    // token-exact vs CPU recurrence. Opt out with FORCE_CPU_SSM=1.
 #ifdef GPU_SUPPORT
-    if (w->gpu_ssm_state && N == 1 && getenv("WUBU_GPU_SSM") && !getenv("FORCE_CPU_SSM")) {
+    if (w->gpu_ssm_state && N == 1 && !getenv("FORCE_CPU_SSM")) {
         float *d_state = (float*)w->gpu_ssm_state;
         float *d_q     = (float*)w->gpu_q_buf;
         float *d_k     = (float*)w->gpu_k_buf;
