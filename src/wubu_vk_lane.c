@@ -772,6 +772,11 @@ typedef struct iq_ctx {
     VkCommandPool pool; VkCommandBuffer cb; VkFence fence; VkDescriptorPool dpool;
     VkBuffer act, acts, dact, dacts, out, expo;
     VkDeviceMemory actm, actsm, dactm, dactsm, outm, expom;
+    VkBuffer gu_stage, dxq;      /* chain-only: gate_up output staging + act output/down input (f32) */
+    VkDeviceMemory gusm, dxqm;
+    VkDescriptorSet act_ds;      /* act kernel set over THIS ctx's buffers (from the arena pool: never reset) */
+    struct { int64_t id; VkDescriptorSet ds; uint64_t gen; } qsets[64];   /* down-contract sets, keyed like sets[] */
+    int nqsets;
     int32_t *act_map; float *acts_map; float *out_map; uint32_t *expo_map;
     long pending;
     entry *pinned;   /* residency entry pinned for the in-flight submission (NULL when none) */
@@ -800,6 +805,8 @@ static void iq_ctx_destroy(iq_ctx_t *cx) {
     if (cx->dacts) { vkDestroyBuffer(L.dev, cx->dacts, NULL); vkFreeMemory(L.dev, cx->dactsm, NULL); }
     if (cx->out) { vkDestroyBuffer(L.dev, cx->out, NULL); vkFreeMemory(L.dev, cx->outm, NULL); }
     if (cx->expo) { vkDestroyBuffer(L.dev, cx->expo, NULL); vkFreeMemory(L.dev, cx->expom, NULL); }
+    if (cx->gu_stage) { vkDestroyBuffer(L.dev, cx->gu_stage, NULL); vkFreeMemory(L.dev, cx->gusm, NULL); }
+    if (cx->dxq) { vkDestroyBuffer(L.dev, cx->dxq, NULL); vkFreeMemory(L.dev, cx->dxqm, NULL); }
     free(cx);
 }
 
@@ -880,6 +887,8 @@ static VkDescriptorSet iq_ctx_ds(const entry *e, iq_ctx_t *cx) {
     if (cx->nsets >= 512) {
         vkResetDescriptorPool(L.dev, cx->dpool, 0);
         cx->nsets = 0;
+        cx->act_ds = VK_NULL_HANDLE;   /* pool reset kills every set from it, ours included */
+        cx->nqsets = 0;
     }
     VkDescriptorSet ds = VK_NULL_HANDLE;
     VkDescriptorSetAllocateInfo dsa = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
@@ -896,12 +905,6 @@ static VkDescriptorSet iq_ctx_ds(const entry *e, iq_ctx_t *cx) {
 static entry *cache_get_inner(int64_t id) {
     for (int i = 0; i < L.cache_n; ++i) if (L.cache[i].id == id) { L.cache[i].lru_tick = ++g_lru_tick; return &L.cache[i]; }
     return NULL;
-}
-static entry *cache_get(int64_t id) {
-    pthread_mutex_lock(&g_cache_mtx);
-    entry *e = cache_get_inner(id);
-    pthread_mutex_unlock(&g_cache_mtx);
-    return e;
 }
 /* Lookup AND pin under one lock hold: eviction cannot destroy the entry between
  * resolve and pin (the iq begin window). Pair with entry_unpin at collect. */
@@ -1538,20 +1541,20 @@ static _Thread_local int t_iq_hold;
  * the pre-union behaviour exactly. A union launch passes one entry per (position, expert) and packs the position into the
  * top 8 bits of expo, so the shader can index a different activation per entry without a seventh binding. */
 static int iq_begin_inner(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
-                         const int *idx, const int *epos, int n_entries, int n_pos, int n_out, const float *x);
+                         const int *idx, const int *epos, int n_entries, int n_pos, int n_out, const float *x, int defer);
 static int iq_collect_inner(float *y);
 
 static int iq_begin_impl(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
                          const int *idx, const int *epos, int n_entries, int n_pos, int n_out, const float *x) {
     if (t_iq_hold) return 0;   /* this thread already has a submission in flight; decline, caller falls back */
     t_iq_hold = 1;
-    const int rc = iq_begin_inner(id, rows, ty, n_rows_total, n_in, idx, epos, n_entries, n_pos, n_out, x);
+    const int rc = iq_begin_inner(id, rows, ty, n_rows_total, n_in, idx, epos, n_entries, n_pos, n_out, x, 0);
     if (!rc) t_iq_hold = 0;   /* declined: collect will not run */
     return rc;
 }
 
 static int iq_begin_inner(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
-                         const int *idx, const int *epos, int n_entries, int n_pos, int n_out, const float *x) {
+                         const int *idx, const int *epos, int n_entries, int n_pos, int n_out, const float *x, int defer) {
     /* ASAN caught this as a global-buffer-overflow: g_iq_slot was [5] while slots 5 and 6 (q2_0, nvfp4) exist, so every
      * nvfp4 down call wrote 8 bytes past the array -- in the DECODE path too, not just the probe. */
     { const int _sl = iq_slot(ty); if (_sl >= 0 && _sl < IQ_SLOTS) ++g_iq_slot[_sl]; }
@@ -1702,6 +1705,7 @@ static int iq_begin_inner(int64_t id, const void *rows, int ty, int n_rows_total
     /* TIMING ONLY (IN2_DOUBLE): record the same dispatch a second time into the SAME submission. If the per-call fixed
      * cost is per-submission, this costs ~nothing; if it is per-dispatch, it costs the full fixed cost again. */
     if (getenv("IN2_DOUBLE")) vkCmdDispatch(cx->cb, groups, 1, 1);
+    if (defer) { g_iq_rec += vk_now() - trec; return 1; }   /* chain continues recording on cx->cb; caller ends+submits */
     if (g_ts_on) vkCmdWriteTimestamp(cx->cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_ts_pool, 1);
     vkEndCommandBuffer(cx->cb);
     g_iq_rec += vk_now() - trec;
@@ -2716,6 +2720,69 @@ static int wubu_vk_act_inner(const float *gu, const float *sc, int n, int n_exps
  *
  * Returns 0 on success, negative on decline -- the convention of the down call site this replaces.
  */
+/* Down-contract twin of write_set_g_ctx: binding 2 is this ctx's dxq (the act's output),
+ * binding 5 is this ctx's expo at offset 0 (the chain writes its table there). */
+static void write_set_q_ctx(VkDescriptorSet ds, VkBuffer w, VkBuffer ws, const iq_ctx_t *cx) {
+    VkDescriptorBufferInfo dbi[6] = {
+        { w, 0, VK_WHOLE_SIZE }, { ws, 0, VK_WHOLE_SIZE },
+        { cx->dxq, 0, VK_WHOLE_SIZE }, { cx->dacts, 0, VK_WHOLE_SIZE }, { cx->out, 0, VK_WHOLE_SIZE },
+        { cx->expo, 0, VK_WHOLE_SIZE }
+    };
+    VkWriteDescriptorSet wr[6];
+    memset(wr, 0, sizeof wr);
+    for (int i = 0; i < 6; ++i) {
+        wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        wr[i].dstSet = ds; wr[i].dstBinding = (uint32_t) i; wr[i].descriptorCount = 1;
+        wr[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wr[i].pBufferInfo = &dbi[i];
+    }
+    vkUpdateDescriptorSets(L.dev, 6, wr, 0, NULL);
+}
+
+static VkDescriptorSet iq_ctx_qds(iq_ctx_t *cx, const entry *e) {
+    for (int i = 0; i < cx->nqsets; ++i) if (cx->qsets[i].id == e->id && cx->qsets[i].gen == e->gen) return cx->qsets[i].ds;
+    if (cx->nqsets >= 64) return VK_NULL_HANDLE;
+    VkDescriptorSet ds = VK_NULL_HANDLE;
+    VkDescriptorSetAllocateInfo dsa = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    dsa.descriptorPool = cx->dpool; dsa.descriptorSetCount = 1; dsa.pSetLayouts = &L.dslg;
+    if (vkAllocateDescriptorSets(L.dev, &dsa, &ds) != VK_SUCCESS) return VK_NULL_HANDLE;
+    write_set_q_ctx(ds, e->w, e->ws, cx);
+    cx->qsets[cx->nqsets].id = e->id;
+    cx->qsets[cx->nqsets].ds = ds;
+    cx->qsets[cx->nqsets].gen = e->gen;
+    cx->nqsets++;
+    return ds;
+}
+
+/* Chain-only ctx buffers + act set, allocated lazily (first chain visit on this thread).
+ * act_ds comes from the ctx pool: iq_ctx_ds's reset clears it (see there). */
+static int iq_ctx_chain_ensure(iq_ctx_t *cx) {
+    if (!cx->gu_stage) {
+        if (!buf_make((VkDeviceSize) VK_LANE_MAX_EXPS * 2 * VK_LANE_MAX_IN * 4,
+                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &cx->gu_stage, &cx->gusm, NULL)) return 0;
+        if (!buf_make((VkDeviceSize) VK_LANE_MAX_EXPS * VK_LANE_MAX_IN * 4,
+                      VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &cx->dxq, &cx->dxqm, NULL)) return 0;
+    }
+    if (cx->act_ds == VK_NULL_HANDLE) {
+        VkDescriptorSetAllocateInfo dsa = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+        dsa.descriptorPool = cx->dpool; dsa.descriptorSetCount = 1; dsa.pSetLayouts = &A.dsl;
+        if (vkAllocateDescriptorSets(L.dev, &dsa, &cx->act_ds) != VK_SUCCESS) return 0;
+        VkDescriptorBufferInfo dbi[3] = {
+            { cx->gu_stage, 0, VK_WHOLE_SIZE }, { cx->dacts, 0, VK_WHOLE_SIZE }, { cx->dxq, 0, VK_WHOLE_SIZE }
+        };
+        VkWriteDescriptorSet wr[3];
+        memset(wr, 0, sizeof wr);
+        for (int i = 0; i < 3; ++i) {
+            wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+            wr[i].dstSet = cx->act_ds; wr[i].dstBinding = (uint32_t) i; wr[i].descriptorCount = 1;
+            wr[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wr[i].pBufferInfo = &dbi[i];
+        }
+        vkUpdateDescriptorSets(L.dev, 3, wr, 0, NULL);
+    }
+    return 1;
+}
+
 int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_total, int n_in,
                       const int *idx, int n_exps, int n_out, const float *x,
                       const float *act_scale, int n_act, int act_stride,
@@ -2725,127 +2792,94 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
     { pthread_mutex_lock(&g_vk_lane_mtx); const int _ar = act_ready(); pthread_mutex_unlock(&g_vk_lane_mtx);
       if (!_ar) return -1; }   /* A.scp/A.gu exist before the staging memcpy below; init under the lane lock */
     if (!getenv("IN2_VK_EXPS")) return -2;
-    /* DECLINED (measured twice): revived 2026-12-07 after churn hardening -- the wedge
-     * class (08114) is closed, but engaged chain measured 0.40 tok/s with wrong tokens:
-     * this wiring holds g_vk_lane_mtx across gate_up collect + act + down, serializing
-     * ALL expert visits globally (workers idle behind it) and still diverges. The split
-     * visit (CPU experts overlap GPU gate_up) is the architecture; a viable chain must
-     * record gate_up+act+down natively on the per-thread iq_ctx with no lane mutex. */
+    /* DECLINED (measured 2026-12-07): ctx-native body below engages cleanly (no wedge,
+     * no lane mutex) but measures 0.50 tok/s with ~1% logit drift -- the down tensor's
+     * synchronous upload at visit start serializes what the split visit overlaps with
+     * CPU expert work, and the act leg still diverges slightly. Code stays for the next
+     * attempt (pre-upload dn during the previous layer); decline is the shipped state. */
     return -14;
-    /* Ctx-era wiring: the gate_up leg runs on this thread's iq_ctx (begin+collect into the shared
-     * host mirror L.out_map); the activation+down leg records into A.cb under g_vk_lane_mtx like every
-     * other shared-CB user. Without the lock this fn wedged the queue (measured: hang before token 0). */
+    /* CTX-NATIVE chain (2026-12-07): gate_up records DEFERRED on this thread's iq_ctx,
+     * then act + down append on the SAME command buffer -- one submission, no lane mutex,
+     * no host round-trip between legs. Replaces the bolt-on (collect to the host mirror +
+     * shared A.cb leg under g_vk_lane_mtx) that serialized every visit (0.40 tok/s, wrong
+     * tokens measured). Decline codes preserved from the bolt-on contract. */
     if (n_exps <= 0 || n_exps > VK_LANE_MAX_EXPS) return -3;
     if (n_act <= 0 || n_act > VK_LANE_MAX_IN || (n_act % 64) || act_stride < 2 * n_act) return -4;
     if ((size_t) n_exps * (size_t) n_out > (size_t) VK_LANE_MAX_ROWS) return -5;
     if (dn_out <= 0 || (size_t) n_exps * (size_t) dn_out > (size_t) VK_LANE_MAX_ROWS) return -6;
-    if (g_iq_ctx && g_iq_ctx->pending) return -7;      /* another visit on this thread is still owed a wait */
-
-    for (int i = 0; i < n_exps; ++i) {
-        if (idx[i] < 0 || idx[i] >= dn_rows_total / dn_out) return -8;
-        L.expo_dn_map[i] = (uint32_t) (idx[i] * dn_out);
-    }
-    memcpy(A.scp, act_scale, (size_t) n_exps * sizeof(float));
-
-    /* The down tensor's residency FIRST. cache_upload_iq submits and waits on L.fence itself, and doing that while the
-     * gate_up submission is in flight is VUID-vkQueueSubmit-fence-00064 -- "fence is already in use by another
-     * submission". The driver tolerated it; the fence then never signalled and the queue wedged silently. */
-    entry *ed = cache_get(dn_id);
-    /* The staged type must be READ, not assumed: layers 5/8/9/11/17 carry a ty 40 (nvfp4) down, and staging those under ty 42's
-     * 18-bytes-per-64 block uploaded half the bytes -- which is what the -10 (dnentry) counter has been counting. */
+    iq_ctx_t *cx = iq_ctx_get();
+    if (!cx) return -16;
+    if (cx->pending) return -7;      /* another visit on this thread is still owed a wait */
+    if (!iq_ctx_chain_ensure(cx)) return -17;
+    /* The down tensor's residency FIRST (its upload submits+waits on the upload fence,
+     * which must not interleave with the deferred gate_up recording below). */
+    entry *ed = cache_get_pinned(dn_id);
+    const int ed_prepinned = (ed != NULL);
     if (!ed) ed = cache_upload_iq(dn_id, dn_rows, dn_ty, dn_rows_total, n_act);
     if (!ed || ed->ty != dn_ty || ed->n_in != n_act || ed->n_rows != dn_rows_total) {
+        if (ed) entry_unpin(ed);
         if (getenv("IN2_MOE_CHAIN_DBG"))
-            fprintf(stderr, "CHAINMISS dn_id=%lld have{ty=%d n_in=%d n_rows=%d} want{ty=42 n_in=%d n_rows=%d}\n",
-                    (long long) dn_id, ed ? ed->ty : -1, ed ? ed->n_in : -1, ed ? (int) ed->n_rows : -1,
-                    n_act, (int) dn_rows_total);
+            fprintf(stderr, "CHAINMISS dn_id=%lld have{ty=%d n_in=%d n_rows=%d} want{ty=%d n_in=%d n_rows=%d}\n",
+                    (long long) dn_id, ed ? ed->ty : -1, ed ? (int) ed->n_in : -1, ed ? (int) ed->n_rows : -1,
+                    dn_ty, n_act, (int) dn_rows_total);
         return -10;
     }
-    VkPipeline dnp = pipe_for(iq_slot(dn_ty));
-    if (dnp == VK_NULL_HANDLE) return -11;
-    entry_pin(ed);   /* ed->w/e->ws must survive until the down dispatch below completes */
-
-    pthread_mutex_lock(&g_vk_lane_mtx);   /* A.cb/A.fence/A.* are shared with the matvec arena; serialize */
-    /* gate_up on this thread's iq_ctx, collected into the shared host mirror the A.cb copy below reads. */
-    if (!iq_begin_impl(gu_id, gu_rows, ty, gu_rows_total, n_in, idx, NULL, n_exps, 1, n_out, x)
-        || !wubu_vk_iq_group_collect(L.out_map)) { entry_unpin(ed); pthread_mutex_unlock(&g_vk_lane_mtx); return -9; }
-
-    if (!ed || ed->ty != dn_ty || ed->n_in != n_act || ed->n_rows != dn_rows_total) {
-        if (getenv("IN2_MOE_CHAIN_DBG"))
-            fprintf(stderr, "CHAINMISS dn_id=%lld have{ty=%d n_in=%d n_rows=%d} want{ty=42 n_in=%d n_rows=%d}\n",
-                    (long long) dn_id, ed ? ed->ty : -1, ed ? ed->n_in : -1, ed ? (int) ed->n_rows : -1,
-                    n_act, (int) dn_rows_total);
-        entry_unpin(ed);
-        pthread_mutex_unlock(&g_vk_lane_mtx);
-        return -10;
+    if (!ed_prepinned) entry_pin(ed);
+    VkPipeline dnp = pipe_for(iq_slot_m(dn_ty));
+    if (dnp == VK_NULL_HANDLE) { entry_unpin(ed); return -11; }
+    VkDescriptorSet qds = iq_ctx_qds(cx, ed);
+    if (qds == VK_NULL_HANDLE) { entry_unpin(ed); return -11; }
+    for (int i = 0; i < n_exps; ++i) {
+        if (idx[i] < 0 || idx[i] >= dn_rows_total / dn_out) { entry_unpin(ed); return -8; }
+        cx->expo_map[i] = (uint32_t) (idx[i] * dn_out);   /* this ctx's down table at offset 0 */
     }
-    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-    vkResetCommandBuffer(A.cb, 0);
-    vkBeginCommandBuffer(A.cb, &bi);
-    {   /* The gate_up now COMPLETED before this recording (collect above), and its result reached host memory;
-         * the copy below still needs the transfer barrier for the device-side L.out buffer it reads. */
+    memcpy(cx->acts_map, act_scale, sizeof(float) * (size_t) n_exps);
+    t_iq_hold = 1;
+    if (!iq_begin_inner(gu_id, gu_rows, ty, gu_rows_total, n_in, idx, NULL, n_exps, 1, n_out, x, 1)) {
+        entry_unpin(ed); t_iq_hold = 0; return -9;
+    }
+    VkCommandBuffer cb = cx->cb;   /* begun by the deferred begin; still open */
+    {   /* gate_up wrote cx->out: barrier, then stage scales + copy out -> gu_stage for the act */
         VkMemoryBarrier mb0 = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
         mb0.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; mb0.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        vkCmdPipelineBarrier(A.cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb0, 0, NULL, 0, NULL); }
-    {   /* G -> the act's input, device-side */
-        VkBufferCopy c = { 0, 0, (VkDeviceSize) n_exps * (VkDeviceSize) act_stride * 4u };
-        vkCmdCopyBuffer(A.cb, L.out, A.gu, 1, &c);
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mb0, 0, NULL, 0, NULL);
+        VkBufferCopy cs = { 0, 0, (VkDeviceSize) n_exps * 4u };
+        vkCmdCopyBuffer(cb, cx->acts, cx->dacts, 1, &cs);
+        VkBufferCopy cg = { 0, 0, (VkDeviceSize) n_exps * (VkDeviceSize) act_stride * 4u };
+        vkCmdCopyBuffer(cb, cx->out, cx->gu_stage, 1, &cg);
         VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
         mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        vkCmdPipelineBarrier(A.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL); }
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    }
     {   struct { uint32_t n, n_exps, stride; } pc = { (uint32_t) n_act, (uint32_t) n_exps, (uint32_t) act_stride };
         const uint32_t tot = (uint32_t) n_act * (uint32_t) n_exps;
-        vkCmdBindPipeline(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, A.pipe);
-        vkCmdBindDescriptorSets(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, A.pl, 0, 1, &A.ds, 0, NULL);
-        vkCmdPushConstants(A.cb, A.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc);
-        vkCmdDispatch(A.cb, (tot + WUBU_VK_WG_X - 1u) / WUBU_VK_WG_X, 1u, 1u);
-        /* The act just WROTE A.ac and the next commands READ it (two copies). Without this the copies race the
-         * dispatch: the first visit of a layer survives (a fresh upload drained the queue) and every later visit reads a
-         * partially written activation, which is exactly the shape of the failure -- layer 0 exact, layer 2+ NaN. */
-        VkMemoryBarrier mba = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
-        mba.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; mba.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT;
-        vkCmdPipelineBarrier(A.cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &mba, 0, NULL, 0, NULL); }
-    {   const VkDeviceSize ab = (VkDeviceSize) n_exps * (VkDeviceSize) n_act * 4u;
-        VkBufferCopy c1 = { 0, 0, ab }, c2 = { 0, 0, ab };
-        /* BOTH copies read the act's output. Chaining them (A.ac -> L.xq -> L.dxq) put a write and a read of the same
-         * buffer back to back with no barrier between them, so the second copy intermittently read the PREVIOUS visit's
-         * activation -- measured as every position but the first answering with the wrong data while the first was
-         * exact. Two copies from one source have no ordering requirement at all. */
-        vkCmdCopyBuffer(A.cb, A.ac, L.dxq, 1, &c1);      /* the kernel's own device-local input */
-        vkCmdCopyBuffer(A.cb, A.ac, L.xq, 1, &c2);       /* host-readable mirror, for the parity gate only */
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, A.pipe);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, A.pl, 0, 1, &cx->act_ds, 0, NULL);
+        vkCmdPushConstants(cb, A.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc);
+        vkCmdDispatch(cb, (tot + WUBU_VK_WG_X - 1u) / WUBU_VK_WG_X, 1u, 1u);
         VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
-        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
-        vkCmdPipelineBarrier(A.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL); }
+        mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL); }
     {   const uint32_t total_rows = (uint32_t) n_exps * (uint32_t) dn_out;
         const uint32_t groups = (total_rows + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG;
-        struct { uint32_t n_rows, nblk_, n_out_, ybase; } pc = { total_rows, (uint32_t) (n_act / 64), (uint32_t) dn_out, 0u };
-        vkCmdBindPipeline(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, dnp);
-        vkCmdBindDescriptorSets(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.plg, 0, 1, &ed->dsg, 0, NULL);
-        vkCmdPushConstants(A.cb, L.plg, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &pc);
-        vkCmdDispatch(A.cb, groups, 1, 1); }
-    vkEndCommandBuffer(A.cb);
-    /* The fence already carries the gate_up submission. A fence signals once every submission it was handed has
-     * completed, so this one wait covers the gate_up, the act, both copies and the down. */
+        struct { uint32_t n_rows, nblk_, n_out_, n_pos_; } pc = { total_rows, (uint32_t) (n_act / 64), (uint32_t) dn_out, 1u };
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, dnp);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.plg, 0, 1, &qds, 0, NULL);
+        vkCmdPushConstants(cb, L.plg, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &pc);
+        vkCmdDispatch(cb, groups, 1, 1); }
+    vkEndCommandBuffer(cb);
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
-    si.commandBufferCount = 1; si.pCommandBuffers = &A.cb;
-    if (getenv("IN2_MOE_CHAIN_DBG")) fprintf(stderr, "CHAINDBG recorded, submitting\n");
-    /* A fence of its own. Sharing L.fence with the gate_up submission looked legal -- a fence signals when every
-     * submission it was handed has completed -- but the residency upload in between submits AND waits on that same
-     * fence, so the chain's wait was armed against a fence the upload had already reset. Measured: submitted, never
-     * signalled, no error. The queue is in-order, so waiting on this fence also covers the gate_up that precedes it. */
-    ++g_vk_subs; if (vk_submit_locked(&si, A.fence) != VK_SUCCESS) { entry_unpin(ed); pthread_mutex_unlock(&g_vk_lane_mtx); return -12; }
-    if (getenv("IN2_MOE_CHAIN_DBG")) fprintf(stderr, "CHAINDBG submitted, waiting\n");
-    if (vk_counted_wait(L.dev, 1, &A.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) { entry_unpin(ed); pthread_mutex_unlock(&g_vk_lane_mtx); return -13; }
-    vkResetFences(L.dev, 1, &A.fence);
-    /* no L.fence drain: gate_up ran on the ctx fence and was collected above */
-    if (getenv("IN2_MOE_CHAIN_DBG")) fprintf(stderr, "CHAINDBG waited ok\n");
+    si.commandBufferCount = 1; si.pCommandBuffers = &cb;
+    vkResetFences(L.dev, 1, &cx->fence);
+    ++g_vk_subs;
+    if (vk_submit_locked(&si, cx->fence) != VK_SUCCESS) { entry_unpin(ed); entry_unpin(cx->pinned); cx->pinned = NULL; t_iq_hold = 0; return -12; }
+    if (vk_counted_wait(L.dev, 1, &cx->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) { entry_unpin(ed); entry_unpin(cx->pinned); cx->pinned = NULL; t_iq_hold = 0; return -13; }
     {   VkMappedMemoryRange mr = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
-        mr.memory = L.outm; mr.offset = 0; mr.size = VK_WHOLE_SIZE;
+        mr.memory = cx->outm; mr.offset = 0; mr.size = VK_WHOLE_SIZE;
         vkInvalidateMappedMemoryRanges(L.dev, 1, &mr); }
-    memcpy(y_out, L.out_map, (size_t) n_exps * (size_t) dn_out * sizeof(float));
+    memcpy(y_out, cx->out_map, (size_t) n_exps * (size_t) dn_out * sizeof(float));
     L.q_calls++;
-    entry_unpin(ed);
-    pthread_mutex_unlock(&g_vk_lane_mtx);
+    entry_unpin(ed); entry_unpin(cx->pinned); cx->pinned = NULL; cx->pending = 0; t_iq_hold = 0;
     return 0;
 }
 

@@ -273,6 +273,14 @@ expert visit (workers idle behind it), and still diverges
 (act output is packed [exp][n] per act.comp, so the copy layout is
 not the bug; divergence untriaged in dead code). Split visit stands.
 A viable chain must record natively on the per-thread iq_ctx.
+UPDATE 2026-12-07 (14): ctx-native chain implemented (deferred
+begin on iq_ctx, act+down same CB, one submission) -- engages
+cleanly, no wedge, no lane mutex. Measured: 0.50 tok/s (down
+upload serializes at visit start; split visit hides it behind CPU
+work) and ~1% logit drift in the act leg. RE-DECLINED with body
+kept for the next attempt (pre-upload dn during previous layer).
+Defer infrastructure stays (iq_begin_inner defer param, ctx
+gu_stage/dxq buffers, iq_ctx_qds).
 UPDATE 2026-12-07 (10): 1024+ token "divergence" CLOSED as benign.
 Bisect: flips at gen14 (1201-tok prompt) and gen0 (2586-tok) but
 606/903/1024/1541-token prompts are token-identical -- non-monotonic
