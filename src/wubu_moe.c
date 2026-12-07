@@ -466,6 +466,119 @@ void wubu_moe_forward(const float *x, int B, int T,
     if (selected_experts) {
         memcpy(selected_experts, topk_indices, (size_t)N * n_active_experts * sizeof(int));
     }
+
+    /* Grouped batched prefill (N>1, CPU quantized experts): tokens routed
+     * to the same expert share ONE weight stream via
+     * quantized_matmul_batched. The per-token path below re-streamed every
+     * expert's weights for every token (prefill ran at decode speed,
+     * ~2.6 tok/s). Same per-row math (Q8_K quantize + vec_dot) -> same
+     * results; only the weight-traffic order changes. */
+    if (N > 1 && w->ffn_gate_exps_q && !w->gpu_ctx && !w->q8_cache) {
+        float *xg = (float *)malloc((size_t)N * D_MODEL * sizeof(float));
+        float *gg = (float *)malloc((size_t)N * D_FF * sizeof(float));
+        float *uu = (float *)malloc((size_t)N * D_FF * sizeof(float));
+        float *og = (float *)malloc((size_t)N * D_MODEL * sizeof(float));
+        int   *toks = (int *)malloc((size_t)N * N_ACTIVE_EXPTS * sizeof(int));
+        float *wts  = (float *)malloc((size_t)N * N_ACTIVE_EXPTS * sizeof(float));
+        if (xg && gg && uu && og && toks && wts) {
+            /* Shared expert over all tokens (batched). */
+            if (w->ffn_gate_shexp_q) {
+                float *sg = (float *)malloc((size_t)N * SHARED_D_FF * sizeof(float));
+                float *su = (float *)malloc((size_t)N * SHARED_D_FF * sizeof(float));
+                quantized_matmul_batched(x, w->ffn_gate_shexp_q, w->ffn_gate_shexp_q_type,
+                                         D_MODEL, SHARED_D_FF, 0, N, sg);
+                quantized_matmul_batched(x, w->ffn_up_shexp_q, w->ffn_up_shexp_q_type,
+                                         D_MODEL, SHARED_D_FF, 0, N, su);
+                for (int s = 0; s < N; s++)
+                    for (int j = 0; j < SHARED_D_FF; j++) {
+                        float g = sg[s * SHARED_D_FF + j];
+                        sg[s * SHARED_D_FF + j] = (g < -80.0f ? 0.0f : g / (1.0f + expf(-g))) * su[s * SHARED_D_FF + j];
+                    }
+                quantized_matmul_batched(sg, w->ffn_down_shexp_q, w->ffn_down_shexp_q_type,
+                                         SHARED_D_FF, D_MODEL, 0, N, output);
+                free(sg); free(su);
+            } else if (w->ffn_gate_shexp) {
+                float *sg = (float *)malloc((size_t)N * SHARED_D_FF * sizeof(float));
+                float *su = (float *)malloc((size_t)N * SHARED_D_FF * sizeof(float));
+                quantized_matmul_batched(x, w->ffn_gate_shexp, GGML_TYPE_F32,
+                                         D_MODEL, SHARED_D_FF, 0, N, sg);
+                quantized_matmul_batched(x, w->ffn_up_shexp, GGML_TYPE_F32,
+                                         D_MODEL, SHARED_D_FF, 0, N, su);
+                for (int s = 0; s < N; s++)
+                    for (int j = 0; j < SHARED_D_FF; j++) {
+                        float g = sg[s * SHARED_D_FF + j];
+                        sg[s * SHARED_D_FF + j] = (g < -80.0f ? 0.0f : g / (1.0f + expf(-g))) * su[s * SHARED_D_FF + j];
+                    }
+                quantized_matmul_batched(sg, w->ffn_down_shexp, GGML_TYPE_F32,
+                                         SHARED_D_FF, D_MODEL, 0, N, output);
+                free(sg); free(su);
+            } else {
+                memset(output, 0, (size_t)N * D_MODEL * sizeof(float));
+            }
+            /* Shared-expert output gate (per token), before routed adds. */
+            if (w->ffn_gate_inp_shexp) {
+                for (int s = 0; s < N; s++) {
+                    const float *x_s = x + s * D_MODEL;
+                    float gate_val = 0.0f;
+                    for (int k = 0; k < D_MODEL; k++)
+                        gate_val += x_s[k] * w->ffn_gate_inp_shexp[k];
+                    float gate_sig = 1.0f / (1.0f + expf(-gate_val));
+                    float *out_s = output + s * D_MODEL;
+                    for (int j = 0; j < D_MODEL; j++) out_s[j] *= gate_sig;
+                }
+            }
+            /* Routed experts, grouped by expert id. */
+            {
+                int64_t gate_bytes = gguf_raw_size(w->ffn_gate_exps_q_type, (int64_t)D_MODEL * D_FF);
+                int64_t up_bytes   = gguf_raw_size(w->ffn_up_exps_q_type,   (int64_t)D_MODEL * D_FF);
+                int64_t down_bytes = gguf_raw_size(w->ffn_down_exps_q_type, (int64_t)D_FF * D_MODEL);
+                int e_hi = n_experts;
+                if (w->n_experts_loaded > 0 && w->n_experts_loaded < e_hi)
+                    e_hi = w->n_experts_loaded;
+                for (int e = 0; e < e_hi; e++) {
+                    int cnt = 0;
+                    for (int s = 0; s < N; s++) {
+                        const int *idx_s = topk_indices + s * N_ACTIVE_EXPTS;
+                        const float *w_s = topk_weights + s * N_ACTIVE_EXPTS;
+                        for (int k = 0; k < N_ACTIVE_EXPTS; k++)
+                            if (idx_s[k] == e && w_s[k] >= 1e-30f) {
+                                toks[cnt] = s; wts[cnt] = w_s[k]; cnt++;
+                            }
+                    }
+                    if (cnt == 0) continue;
+                    for (int c = 0; c < cnt; c++)
+                        memcpy(xg + c * D_MODEL, x + toks[c] * D_MODEL,
+                               D_MODEL * sizeof(float));
+                    const uint8_t *gate_q = w->ffn_gate_exps_q + (int64_t)e * gate_bytes;
+                    const uint8_t *up_q   = w->ffn_up_exps_q   + (int64_t)e * up_bytes;
+                    const uint8_t *down_q = w->ffn_down_exps_q + (int64_t)e * down_bytes;
+                    quantized_matmul_batched(xg, gate_q, w->ffn_gate_exps_q_type,
+                                             D_MODEL, D_FF, 0, cnt, gg);
+                    quantized_matmul_batched(xg, up_q, w->ffn_up_exps_q_type,
+                                             D_MODEL, D_FF, 0, cnt, uu);
+                    for (int c = 0; c < cnt; c++)
+                        for (int j = 0; j < D_FF; j++) {
+                            float g = gg[c * D_FF + j];
+                            gg[c * D_FF + j] = (g < -80.0f ? 0.0f : g / (1.0f + expf(-g))) * uu[c * D_FF + j];
+                        }
+                    quantized_matmul_batched(gg, down_q, w->ffn_down_exps_q_type,
+                                             D_FF, D_MODEL, 0, cnt, og);
+                    for (int c = 0; c < cnt; c++) {
+                        float *out_s = output + toks[c] * D_MODEL;
+                        const float *og_s = og + c * D_MODEL;
+                        float wgt = wts[c];
+                        for (int j = 0; j < D_MODEL; j++) out_s[j] += wgt * og_s[j];
+                    }
+                }
+            }
+            free(xg); free(gg); free(uu); free(og); free(toks); free(wts);
+            free(scores); free(topk_indices); free(topk_weights);
+            free(shared_gate_all); free(shared_up_all); free(shared_act_all);
+            free(expert_temp_all);
+            return;
+        }
+        free(xg); free(gg); free(uu); free(og); free(toks); free(wts);
+    }
     
     // Step 3: Process each token through selected experts + shared expert
     // Single parallel region: uses tasks for expert dispatch (no nested teams)
