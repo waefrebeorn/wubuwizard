@@ -607,6 +607,14 @@ Slermable pieces, in dependency order:
      needs a leaf-promotion policy for weak heads. NOTE: default budget
      (entries/4) degenerates to all-tier-q (no parents ever form);
      hierarchy is inert unless IN2_KV_HIER_BUDGET is tightened.
+     QBIAS measure 2026-12-07 (IN2_KV_POS=8192, budget=100): full
+     visits only (sliding rings wrap-null in shadow reads, skipped):
+     v11 cos 0.67, v17 0.89, v29 0.96, v41 0.98, v47 0.99 (2-8 slots,
+     rel-bias at parent center). Fidelity is visit-dependent --
+     wiring needs a per-visit promotion policy; early full visits
+     are the weak ones. Default 1024-token window makes parents
+     negligible (slots carry ~0 mass); hierarchy only pays when
+     the KV window is raised.
      ENCODING FINDING 2026-12-07: this model's GQA layers use a learned
      RELATIVE BIAS table (in2_sliding rel_bias/rel_clip + sink), not
      RoPE -- stored keys carry no rotation. So the DC layer does not

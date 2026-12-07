@@ -511,6 +511,10 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
             const int kvh_stride = NH / NKV;
             /* bias table from the already-clipped per-token relative vector */
             in2_rel_bias_table(rs_all + (size_t)t * NH * DREL, P, NH, DREL, EXT, bias);
+            if (t == n_tok - 1 && omp_get_thread_num() == 0 && getenv("IN2_KV_HIER_QCMP")) {
+                extern void in2_kv_hier_set_bias(const float *, int, int, int);
+                in2_kv_hier_set_bias(bias, NH, EXT, vvis);
+            }
             IN2_NAST("bias", bias, (int64_t)NH * EXT);
             /* Heads are independent: each writes attn_out[t][hh], reads only the bias/sink tables and the KV. Parallel
              * over heads therefore changes no arithmetic -- every head computes exactly what it computed serially --

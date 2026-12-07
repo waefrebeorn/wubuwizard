@@ -385,6 +385,10 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
                     if (tau != 1.0f) for (int i = 0; i < NH * DREL; ++i) rs_t[i] *= tau;
                 }
                 in2_rel_bias_table(rs_t, P, NH, DREL, EXT, bias_t);
+                if (t == n_tok - 1 && omp_get_thread_num() == 0 && getenv("IN2_KV_HIER_QCMP")) {
+                    extern void in2_kv_hier_set_bias(const float *, int, int, int);
+                    in2_kv_hier_set_bias(bias_t, NH, EXT, vvis);
+                }
                 if (!getenv("IN2_NO_FULL_KERNEL")) in2_matvec_nt(ctx, &L->sink, xq + (size_t)t * d, 1, d, NH, sink + (size_t)t * NH);
                 else                          in2_matvec(Wsk, xq + (size_t)t * d, d, NH, sink + (size_t)t * NH);
                 for (int hh = 0; hh < NH; ++hh) {

@@ -37,6 +37,26 @@ void in2_kv_hier_set_query(const float *q, int qdim, int hd, int nh, int visit)
     pthread_mutex_unlock(&qsnap_mtx);
 }
 
+/* Relative-bias snapshots (per visit, [NH][EXT]) for the QBIAS probe terms. */
+static float *g_bias[WUBU_QSNAP_MAXVISIT];
+static int g_bias_cap, g_bias_nh, g_bias_ext;
+void in2_kv_hier_set_bias(const float *bias, int nh, int ext, int visit)
+{
+    static pthread_mutex_t bias_mtx = PTHREAD_MUTEX_INITIALIZER;
+    if (visit < 0 || visit >= WUBU_QSNAP_MAXVISIT) return;
+    const int need = nh * ext;
+    pthread_mutex_lock(&bias_mtx);
+    if (need > g_bias_cap) {
+        for (int i = 0; i < WUBU_QSNAP_MAXVISIT; ++i) free(g_bias[i]);
+        for (int i = 0; i < WUBU_QSNAP_MAXVISIT; ++i) g_bias[i] = (float *) malloc(sizeof(float) * (size_t) need);
+        if (!g_bias[0]) { pthread_mutex_unlock(&bias_mtx); return; }
+        g_bias_cap = need;
+    }
+    if (g_bias[visit]) memcpy(g_bias[visit], bias, sizeof(float) * (size_t) need);
+    g_bias_nh = nh; g_bias_ext = ext;
+    pthread_mutex_unlock(&bias_mtx);
+}
+
 void in2_kv_hier_shadow(void)
 {
     if (!getenv("IN2_KV_HIER")) return;
@@ -188,6 +208,8 @@ void in2_kv_hier_shadow(void)
                                 if (tt >= p0 && tt - p0 < P) israw[tt - p0] = 0;
                         }
                     const int nslots_max = nc2 / (Gv > 0 ? Gv : 1) * 2 + 2;
+                    float *slot_ctr = (float *) calloc((size_t) nslots_max, sizeof(float));   /* mass-weighted centers */
+                    const int use_bias = getenv("IN2_KV_HIER_QBIAS") && g_bias[v] && g_bias_nh == NHq;
                     float *PK = (float *) calloc((size_t) nslots_max * (size_t) kv->dim, sizeof(float));
                     float *PV = (float *) calloc((size_t) nslots_max * (size_t) kv->dim, sizeof(float));
                     int nslots = 0;
@@ -223,6 +245,8 @@ void in2_kv_hier_shadow(void)
                                             if (!kr || !vr) continue;
                                             const float w1 = (float) (ws[0][(size_t) c * CB + i2] / Ms[0]);
                                             const float w2 = (float) (ws[1][(size_t) c * CB + i2] / Ms[1]);
+                                            slot_ctr[nslots] += w1 * (float) (bi * CB + i2);
+                                            slot_ctr[nslots + 1] += w2 * (float) (bi * CB + i2);
                                             for (int d = 0; d < kv->dim; ++d) {
                                                 tgtK[0][d] += w1 * kr[d]; tgtK[1][d] += w2 * kr[d];
                                                 tgtV[0][d] += w1 * vr[d]; tgtV[1][d] += w2 * vr[d];
@@ -247,6 +271,7 @@ void in2_kv_hier_shadow(void)
                             float of[512], op[512];
                             for (int d = 0; d < HD; ++d) { of[d] = 0.0f; op[d] = 0.0f; }
                             /* full */
+                            const int pos_q = p0 + P - 1;
                             double mx = -1e30;
                             for (int tt = p0; tt < p0 + P; ++tt) {
                                 const float *kr = in2_kv_k(kv, v, tt);
@@ -254,6 +279,7 @@ void in2_kv_hier_shadow(void)
                                 if (qh == 0) ++dbg_nk;
                                 double dt = 0.0;
                                 for (int d = 0; d < HD; ++d) dt += (double) qq[d] * kr[h * HD + d];
+                                if (use_bias) { int dist = pos_q - tt; if (dist >= g_bias_ext) dist = g_bias_ext - 1; if (dist < 0) dist = 0; dt += g_bias[v][(size_t) qh * g_bias_ext + dist] / sc; }
                                 scores[tt - p0] = (float) (dt * sc);
                                 if (scores[tt - p0] > mx) mx = scores[tt - p0];
                             }
@@ -274,12 +300,14 @@ void in2_kv_hier_shadow(void)
                                 if (!kr) continue;
                                 double dt = 0.0;
                                 for (int d = 0; d < HD; ++d) dt += (double) qq[d] * kr[h * HD + d];
+                                if (use_bias) { int dist = pos_q - tt; if (dist >= g_bias_ext) dist = g_bias_ext - 1; if (dist < 0) dist = 0; dt += g_bias[v][(size_t) qh * g_bias_ext + dist] / sc; }
                                 scores[ns2++] = (float) (dt * sc);
                             }
                             const int raw_n = ns2;
                             for (int s2 = 0; s2 < nslots; ++s2) {
                                 double dt = 0.0;
                                 for (int d = 0; d < HD; ++d) dt += (double) qq[d] * PK[(size_t) s2 * kv->dim + h * HD + d];
+                                if (use_bias) { int dist = pos_q - (int) (slot_ctr[s2] + 0.5f); if (dist >= g_bias_ext) dist = g_bias_ext - 1; if (dist < 0) dist = 0; dt += g_bias[v][(size_t) qh * g_bias_ext + dist] / sc; }
                                 scores[ns2++] = (float) (dt * sc);
                             }
                             mx = -1e30;
@@ -305,10 +333,10 @@ void in2_kv_hier_shadow(void)
                             csum += cs; if (cs < cmin) cmin = cs; ++cn;
                         }
                         if (nslots > 0)
-                            fprintf(stderr, "KVHIER qcmp: visit=%d P=%d parents=%d cos_mean=%.4f cos_min=%.4f (%d heads) nf0=%.3g np0=%.3g mx=%.3g nk=%d nv=%d qn=%.3g\n",
+                            fprintf(stderr, "KVHIER qcmp%s: visit=%d P=%d parents=%d cos_mean=%.4f cos_min=%.4f (%d heads) nf0=%.3g np0=%.3g mx=%.3g nk=%d nv=%d qn=%.3g\n", use_bias ? "b" : "",
                                     v, P, nslots, cn ? csum / cn : 0.0, cn ? cmin : 0.0, cn, dbg_nf0, dbg_np0, dbg_mx, dbg_nk, dbg_nv, dbg_qn);
                     }
-                    free(scores); free(PK); free(PV); free(israw);
+                    free(scores); free(PK); free(PV); free(israw); free(slot_ctr);
                 }
                 }   /* for full visits */
             }
