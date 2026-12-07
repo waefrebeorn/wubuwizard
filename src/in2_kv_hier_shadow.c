@@ -57,6 +57,19 @@ void in2_kv_hier_set_bias(const float *bias, int nh, int ext, int visit)
     pthread_mutex_unlock(&bias_mtx);
 }
 
+/* Persistent parent-slot store (rebuilt each solve): per visit, the composed K/V slot
+ * rows + mass-weighted centers + a per-position cold bitmap. The experiment wiring
+ * (IN2_KV_HIER_WIRE) reads this; the shadow solve itself never mutates engine state. */
+typedef struct { float *K, *V, *ctr; unsigned char *cold; int nslots, cap_pos; } hier_par_t;
+static hier_par_t g_par[WUBU_QSNAP_MAXVISIT];
+static void hier_par_clear_all(void)
+{
+    for (int i = 0; i < WUBU_QSNAP_MAXVISIT; ++i) {
+        free(g_par[i].K); free(g_par[i].V); free(g_par[i].ctr); free(g_par[i].cold);
+        memset(&g_par[i], 0, sizeof g_par[i]);
+    }
+}
+
 void in2_kv_hier_shadow(void)
 {
     if (!getenv("IN2_KV_HIER")) return;
@@ -128,6 +141,7 @@ void in2_kv_hier_shadow(void)
          * (mass/convex core; DC layer stays unit-tested -- engine keys here are
          * post-conv rows whose RoPE stage is the attention read path's concern). */
         if (getenv("IN2_KV_HIER_COMPOSE")) {
+            hier_par_clear_all();   /* store rebuilt per solve */
             int npar = 0, linked = 0;
             double maxerr = 0.0;
             for (int v = 0; v < kv->n_visit; ++v) {
@@ -158,6 +172,47 @@ void in2_kv_hier_shadow(void)
                             const double err = fabs(M1 + M2 - (double) Gv * CB);
                             if (err > maxerr) maxerr = err;
                             ++npar;
+                            /* persist slot rows for the wired read path */
+                            {   hier_par_t *hp = &g_par[v];
+                                const int need_pos = kv->n_stored + CB;
+                                if (!hp->cold) { hp->cold = (unsigned char *) calloc((size_t) need_pos, 1); hp->cap_pos = hp->cold ? need_pos : 0; }
+                                else if (need_pos > hp->cap_pos) {
+                                    unsigned char *nc2 = (unsigned char *) realloc(hp->cold, (size_t) need_pos);
+                                    if (nc2) { memset(nc2 + hp->cap_pos, 0, (size_t) (need_pos - hp->cap_pos)); hp->cold = nc2; hp->cap_pos = need_pos; }
+                                }
+                                float *nK = (float *) realloc(hp->K, sizeof(float) * (size_t) (hp->nslots + 2) * (size_t) kv->dim);
+                                float *nV = (float *) realloc(hp->V, sizeof(float) * (size_t) (hp->nslots + 2) * (size_t) kv->dim);
+                                float *nC = (float *) realloc(hp->ctr, sizeof(float) * (size_t) (hp->nslots + 2));
+                                if (nK && nV && nC) {
+                                    hp->K = nK; hp->V = nV; hp->ctr = nC;
+                                    float *tgtK[2] = { hp->K + (size_t) hp->nslots * kv->dim, hp->K + (size_t) (hp->nslots + 1) * kv->dim };
+                                    float *tgtV[2] = { hp->V + (size_t) hp->nslots * kv->dim, hp->V + (size_t) (hp->nslots + 1) * kv->dim };
+                                    const float *ws2[2] = { pp1, pp2 };
+                                    const double Ms2[2] = { M1, M2 };
+                                    memset(tgtK[0], 0, sizeof(float) * (size_t) kv->dim); memset(tgtK[1], 0, sizeof(float) * (size_t) kv->dim);
+                                    memset(tgtV[0], 0, sizeof(float) * (size_t) kv->dim); memset(tgtV[1], 0, sizeof(float) * (size_t) kv->dim);
+                                    hp->ctr[hp->nslots] = 0.0f; hp->ctr[hp->nslots + 1] = 0.0f;
+                                    for (int c = 0; c < Gv; ++c) {
+                                        const int bi2 = t.e[cold[base + c]].block_idx;
+                                        for (int i2 = 0; i2 < CB; ++i2) {
+                                            const int pos = bi2 * CB + i2;
+                                            if (pos < hp->cap_pos) hp->cold[pos] = 1;
+                                            const float *kr = in2_kv_k(kv, v, pos);
+                                            const float *vr = in2_kv_v(kv, v, pos);
+                                            if (!kr || !vr) continue;
+                                            const float w1 = (float) (ws2[0][(size_t) c * CB + i2] / Ms2[0]);
+                                            const float w2 = (float) (ws2[1][(size_t) c * CB + i2] / Ms2[1]);
+                                            hp->ctr[hp->nslots] += w1 * (float) pos;
+                                            hp->ctr[hp->nslots + 1] += w2 * (float) pos;
+                                            for (int d2 = 0; d2 < kv->dim; ++d2) {
+                                                tgtK[0][d2] += w1 * kr[d2]; tgtK[1][d2] += w2 * kr[d2];
+                                                tgtV[0][d2] += w1 * vr[d2]; tgtV[1][d2] += w2 * vr[d2];
+                                            }
+                                        }
+                                    }
+                                    hp->nslots += 2;
+                                }
+                            }
                             /* drive the table state machine: parent entry + PARENTED links */
                             const int pe = wubu_kv_table_add(&t, v, -1, 0.0);
                             if (pe >= 0) {
