@@ -682,6 +682,10 @@ Slermable pieces, in dependency order:
      wait 274us (87%), sub 4.5us, uploads=59 (resident hits) --
      prefill is GPU-exec-bound on small dispatches, not upload-bound;
      grouped kernel (iq2_gemm_m) already measured slower. No lever.
+     STEADY-STATE 2026-12-07 @128tok: default 9.04 tok/s, split
+     6.71, split+prefetch 6.17 (deterministic x2, no aborts -- the
+     drain-before-reset fix holds under the concurrent pattern).
+     Default path is the right shipping config on every axis.
      WIRE_MINVISIT 2026-12-07: IN2_KV_HIER_WIRE_MINVISIT promotion
      policy v1 (wire only visits >= N; measured cos v11 0.67 ->
      v47 0.99). At 29: token-identical through gen8 @2586tok/8192win,
