@@ -23,15 +23,18 @@ or file. Status moves only on measured results.
 
 ## Gaps
 
-### G1 — Inkling-2 native runner absent (YASAKANI ink2)
+### G1 — Inkling-2 native runner parity/speed (YASAKANI ink2)
 Evidence: `/tmp/yasakani-recon` builds `libyskn_inkling2.so` (14 MB,
 ABI 4, caps 0xfff, no cuBLAS in ldd) and live-loads via ctypes on
-RTX 5050. Brain has NO ink2-family runner; the only Inkling-2 pack
-is 15.05 GB weights vs 8 GB VRAM here.
-Fix shape: brain-side ink2 decode must tier through the residency
-policy (G3) or CPU-offload path; until then ink2 stays an external
-oracle (project-maya `inkling2.py` parity lane already exists).
-Status: OPEN (blocked on G3 for a fitting path).
+RTX 5050. Brain's own in2 lane (`tools/inkling_gen.c`, Vulkan
+coopmat) was misregistered as absent — corrected 2026-12-06.
+Fix shape: parity vs YASAKANI/Maya ink2 (same prompt -> same
+greedy ids); tiering for models > VRAM via G3.
+Status: OPEN (smoke PASS 2026-12-06: inkling_gen on
+Inkling-2-Mini IQ2_XXS, greedy "The meaning of life is to find
+your own way.\n\nLife is a journey,..." coherent, ~9.8 tok/s
+steady on RTX 5050 Vulkan. Remaining: cross-engine parity
+check, larger-model tiering, speed vs ink2 claims.)
 
 ### G2 — Qwen4 generation is token salad in the generic runner
 Evidence: `gen_text` (CPU, greedy, top-k=1) on Qwen4-35B-A3B
@@ -155,7 +158,12 @@ Brain gap: GPU MoE kernel covers IQ2_XXS/IQ2_XS/IQ3_XXS expert
 types only (declines to CPU otherwise — honest); Vulkan lane
 covers Q8_0/IQ4_XS matvec. Cross-quant parity vs Maya's engine
 is the reference target for G4/G7.
-Status: OPEN (registered from link; repo fetch pending).
+Status: OPEN (repo FETCHED 2026-12-06: local clone updated to
+v1.2.4 tag 5baf9f1; src/qwen4moe has cpu+gpu backends, PLE, MTP,
+calibration; parity tests tools/test_qwen4_parity.py +
+test_qwen4moe_quants.py exist; engine under Project Maya
+Attribution License 1.0 — reference/parity only, no copying.
+Building/running their engine here is the next evidence step.)
 
 ## Order of attack
 
