@@ -674,6 +674,10 @@ Slermable pieces, in dependency order:
      14/23 cycled by chain insertions under the 7523MB budget vs 8.9GB
      working set). Chain stays default-declined; revival complete
      pending a bigger-card budget or dense-pool pinning.
+     DENSE-POOL TEST 2026-12-07: WUBU_VK_DENSE_MB=1150 + chain times
+     out (>300s/32tok): reserving pool1 starves pool0 below the 6.5GB
+     expert working set into the cyclic-eviction cliff. Chain speed
+     is physically infeasible on this 8GB card; stays FORCE-gated.
      WIRE_MINVISIT 2026-12-07: IN2_KV_HIER_WIRE_MINVISIT promotion
      policy v1 (wire only visits >= N; measured cos v11 0.67 ->
      v47 0.99). At 29: token-identical through gen8 @2586tok/8192win,
