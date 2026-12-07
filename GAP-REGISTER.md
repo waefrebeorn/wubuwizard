@@ -373,3 +373,11 @@ fallback lists; dispatch already routed to wubu_vecdot_*.c.
 Tokens unchanged (exact). Remaining sinks (perf): ggml q5_K
 AVX2 dot 53% (SSM projections), iq2_xs dot is SCALAR-only
 (10.4%) — AVX2 iq2_xs kernel is the next G15 step.
+UPDATE 2026-12-07 (2): decode 1.66 -> 1.77 tok/s. AVX2 IQ2_XS
+vec_dot ported from llama.cpp x86 quants (scalar 10.4%->3.1%).
+Q5_K/Q6_K/Q4_K vec_dots replaced scalar aux8-unpack versions
+with upstream in-register AVX2 bodies (Q6_K 13.3%->6.0% self,
+FP16-convert call overhead eliminated via F16C). All token-
+exact. Remaining: Q5_K SSM projections dominate (~55% self,
+kernel now upstream-parity; lever is AVX-512 if the silicon
+has it), clone/start_thread wakeup ~14% (GOMP_SPINCOUNT test).
