@@ -511,34 +511,34 @@ src/gguf_reader.o: src/gguf_reader.c include/gguf_reader.h
 src/wubu_model.o: src/wubu_model.c include/wubu_model.h include/wubu_ssm.h include/wubu_moe.h include/gguf_reader.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-src/cuda_kernels.o: src/cuda_kernels.cu include/cuda_kernels.h
+src/cuda_kernels.o: src/cuda_kernels.cu include/cuda_kernels.h include/wubu_dims.h
 	$(NVCC) $(NVCC_FLAGS) -c -o $@ $<
 
-src/gpu_output_proj.o: src/gpu_output_proj.cu include/gpu_output_proj.h
+src/gpu_output_proj.o: src/gpu_output_proj.cu include/gpu_output_proj.h include/wubu_dims.h
 	$(NVCC) $(NVCC_FLAGS) -c -o $@ $<
 
-src/wubu_model_gpu.o: src/wubu_model_gpu.cu include/wubu_model.h include/cuda_kernels.h include/bench.h
+src/wubu_model_gpu.o: src/wubu_model_gpu.cu include/wubu_model.h include/cuda_kernels.h include/bench.h include/wubu_dims.h
 	$(NVCC) $(NVCC_FLAGS) -c -o $@ $<
 
 src/wubu_cuda_gemm.o: src/wubu_cuda_gemm.cu
 	$(NVCC) $(NVCC_FLAGS) -c -o $@ $<
 
-src/gpu_quant_matmul.o: src/gpu_quant_matmul.cu include/gpu_quant_matmul.h include/gguf_reader.h
+src/gpu_quant_matmul.o: src/gpu_quant_matmul.cu include/gpu_quant_matmul.h include/gguf_reader.h include/wubu_dims.h
 	$(NVCC) $(NVCC_FLAGS) -c -o $@ $<
 
-src/gpu_quant_matmul_row_major.o: src/gpu_quant_matmul_row_major.cu include/gpu_quant_matmul.h include/gguf_reader.h
+src/gpu_quant_matmul_row_major.o: src/gpu_quant_matmul_row_major.cu include/gpu_quant_matmul.h include/gguf_reader.h include/wubu_dims.h
 	$(NVCC) $(NVCC_FLAGS) -c -o $@ $<
 
-src/gpu_moe_kernel.o: src/gpu_moe_kernel.cu include/gpu_moe_kernel.h include/gguf_reader.h src/iq2xxs_grid_data.inc src/iq3xxs_grid.inc
+src/gpu_moe_kernel.o: src/gpu_moe_kernel.cu include/gpu_moe_kernel.h include/gguf_reader.h src/iq2xxs_grid_data.inc src/iq3xxs_grid.inc include/wubu_dims.h
 	$(NVCC) $(NVCC_FLAGS) -c -o $@ $<
 
-src/gpu_ssm_recurrence.o: src/gpu_ssm_recurrence.cu include/gpu_ssm_recurrence.h
+src/gpu_ssm_recurrence.o: src/gpu_ssm_recurrence.cu include/gpu_ssm_recurrence.h include/wubu_dims.h
 	$(NVCC) $(NVCC_FLAGS) -c -o $@ $<
 
-src/flash_attn_q4_0_opt.o: src/flash_attn_q4_0_opt.cu include/cuda_kernels.h
+src/flash_attn_q4_0_opt.o: src/flash_attn_q4_0_opt.cu include/cuda_kernels.h include/wubu_dims.h
 	$(NVCC) $(NVCC_FLAGS) -c -o $@ $<
 
-src/flash_attn_q4_0_prefill_opt.o: src/flash_attn_q4_0_prefill_opt.cu include/cuda_kernels.h
+src/flash_attn_q4_0_prefill_opt.o: src/flash_attn_q4_0_prefill_opt.cu include/cuda_kernels.h include/wubu_dims.h
 	$(NVCC) $(NVCC_FLAGS) -c -o $@ $<
 
 src/gpu_gemma4.o: src/gpu_gemma4.cu include/gpu_gemma4.h include/wubu_gemma4.h
@@ -745,14 +745,25 @@ src/wubu_model_cpu.o: src/wubu_model.c include/wubu_model.h include/wubu_ssm.h i
 src/wubu_moe_cpu.o: src/wubu_moe.c include/wubu_moe.h include/wubu_ssm.h
 	$(CC) $(CFLAGS) -o $@ -c $<
 
+# GPU-support variants: the base objects build without -DGPU_SUPPORT, which
+# compiled every GPU branch in the forward loop out of every binary.
+src/wubu_model_gpuobj.o: src/wubu_model.c include/wubu_model.h include/wubu_ssm.h include/wubu_moe.h include/gguf_reader.h
+	$(CC) $(CFLAGS) -DGPU_SUPPORT -c -o $@ $<
+src/wubu_ssm_gpuobj.o: src/wubu_ssm.c include/wubu_ssm.h include/wubu_mobius.h
+	$(CC) $(CFLAGS) -DGPU_SUPPORT -c -o $@ $<
+src/wubu_moe_gpuobj.o: src/wubu_moe.c include/wubu_moe.h include/wubu_ssm.h
+	$(CC) $(CFLAGS) -DGPU_SUPPORT -c -o $@ $<
+src/wubu_dims_gpu.o: src/wubu_dims_gpu.cu include/wubu_dims.h
+	$(NVCC) $(NVCC_FLAGS) -c -o $@ $<
+
 run_bos: tools/run_bos.c $(MODEL_OBJ)
 	$(CC) $(CFLAGS) -o $@ tools/run_bos.c $(MODEL_OBJ) $(LDFLAGS)
 
 gen_text_mtp: tools/gen_text_mtp.c $(MODEL_OBJ) src/wubu_tokenizer.o
 	$(CC) $(CFLAGS) -o $@ $(filter %.c %.o,$^) $(LDFLAGS)
 
-gen_text_gpu: tools/gen_text.c $(MODEL_OBJ) $(GEN_TEXT_EXTRA) src/wubu_backend.o src/wubu_backend_cuda.o src/wubu_cuda_gemm.o src/wubu_kernel_backends.o $(CUDA_OBJ) $(GPU_OBJ)
-	$(CXX) $(CFLAGS) $(CUDA_INC) -DGPU_SUPPORT -o $@ tools/gen_text.c $(sort $(MODEL_OBJ) $(GEN_TEXT_EXTRA) src/wubu_backend.o src/wubu_backend_cuda.o src/wubu_cuda_gemm.o src/wubu_kernel_backends.o) $(CUDA_OBJ) $(GPU_OBJ) $(LDFLAGS) $(CUDA_LIBS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lstdc++
+gen_text_gpu: tools/gen_text.c $(MODEL_OBJ) $(GEN_TEXT_EXTRA) src/wubu_backend.o src/wubu_backend_cuda.o src/wubu_cuda_gemm.o src/wubu_kernel_backends.o src/wubu_model_gpuobj.o src/wubu_ssm_gpuobj.o src/wubu_moe_gpuobj.o src/wubu_dims_gpu.o $(CUDA_OBJ) $(GPU_OBJ)
+	$(CXX) $(CFLAGS) $(CUDA_INC) -DGPU_SUPPORT -o $@ tools/gen_text.c $(filter-out src/wubu_model.o src/wubu_ssm.o src/wubu_moe.o src/wubu_dims_gpu_stub.o,$(sort $(MODEL_OBJ) $(GEN_TEXT_EXTRA) src/wubu_backend.o src/wubu_backend_cuda.o src/wubu_cuda_gemm.o src/wubu_kernel_backends.o)) src/wubu_model_gpuobj.o src/wubu_ssm_gpuobj.o src/wubu_moe_gpuobj.o src/wubu_dims_gpu.o $(CUDA_OBJ) $(GPU_OBJ) $(LDFLAGS) $(CUDA_LIBS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lstdc++
 
 test_tok_debug: tools/test_tok_debug.c src/wubu_tokenizer.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)

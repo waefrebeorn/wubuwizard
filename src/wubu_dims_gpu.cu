@@ -8,7 +8,8 @@
 #include "wubu_dims.h"
 
 // The device-side constant the kernels read (via the WUBU_DIMS macro under
-// __CUDACC__). Defined exactly once, here. Matches the extern decl in the header.
+// __CUDA_ARCH__). Defined exactly once, here: in CUDA, `extern __constant__`
+// at file scope IS the external-linkage definition.
 extern __constant__ wubu_dims_t WUBU_DIMS_DEV;
 
 // Host-callable: push the current host WUBU_DIMS into device constant memory.

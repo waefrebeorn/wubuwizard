@@ -87,13 +87,20 @@ Evidence: kernel-level residency gate passes (48/48 bitwise);
 Qwen4. CPU path has G2; GPU shares loader/SSM code, so G2 fix is
 prerequisite evidence. Fix shape: after G2, `GPU=1 ./gen_text`
 greedy smoke + token-ID parity vs CPU output.
-Status: OPEN (GPU init + weight upload FIXED 2026-12-06: host-dims
-getter for .cu host code, fused attn_qkv_gate split in GPU upload,
-gen_text_gpu link completed with backend/gemm owners. GPU=1 run
-produces byte-identical tokens to CPU. Remaining: decode still
-runs CPU projections (hybrid recurrence only) — full-GPU forward
-(wubu_model_gpu_ssm_forward_full) not yet engaged in the gen loop;
-measured decode ≈ CPU until that lands).
+Status: OPEN (infrastructure FIXED 2026-12-06: gen_text_gpu links
+with GPU_SUPPORT objects (wubu_model/ssm/moe _gpuobj variants —
+base objects built without the define, so every GPU branch was
+compiled out); WUBU_DIMS macro guarded to device pass only +
+single __constant__ definition + wubu_dims_gpu.o linked (host
+launcher math read zeros -> SIGFPE); wubu_dims.h added to .cu
+rule deps. GPU init/upload FINALLY runs real kernels — and they
+DIVERGE: hybrid SSM recurrence / chunked GQA attn produce
+different numerics (argmax flips 310->279, decode degenerates to
+repetition) where the zero-dims no-op fell back to exact CPU.
+forward_full C>1 deliberately falls back ("accuracy issues");
+its C==1 path faults on d_x upload (illegal memory access).
+Next: compute-sanitizer bisect of chunked attn + recurrence
+with real dims; until then GPU=1 is NOT token-identical.)
 
 ### G7 — Vulkan generation lane unproven
 Evidence: brain has `src/wubu_vk_lane.c` + `wubu_vk_gemm_i8.c`

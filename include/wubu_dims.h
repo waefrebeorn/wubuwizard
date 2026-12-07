@@ -56,10 +56,16 @@ void wubu_dims_sync_gpu(void);
 
 /* CUDA device code cannot read the host 'extern WUBU_DIMS' global. For
  * device kernels we mirror it into a __constant__ symbol and redefine the
- * macro so the 330+ existing device references compile unchanged. */
+ * macro so the 330+ existing device references compile unchanged.
+ * The macro is guarded by __CUDA_ARCH__: in the host pass of a .cu TU
+ * WUBU_DIMS must keep naming the HOST global -- host launcher math
+ * (grid dims, strides) reading the __constant__ copy got zeros
+ * (SIGFPE on n_q/n_kv in chunked attn). Device pass only. */
 #ifdef __CUDACC__
 extern __constant__ wubu_dims_t WUBU_DIMS_DEV;
+#if defined(__CUDA_ARCH__)
 #define WUBU_DIMS WUBU_DIMS_DEV
+#endif
 #endif
 
 /* Set dims explicitly (loader computes them from real tensor shapes). */

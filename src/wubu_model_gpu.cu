@@ -1249,6 +1249,15 @@ int wubu_model_gpu_ssm_forward_full(wubu_model_t *model, int layer_idx,
                                      const float *h_norm, int C,
                                      float *h_attn_out) {
     gpu_ctx_t *gpu = (gpu_ctx_t *)model->gpu_ctx;
+    if (getenv("GPU_TRACE")) {
+        static int fwd_trace_once = 0;
+        if (!fwd_trace_once++)
+            fprintf(stderr, "[fwd_full] gpu=%p init=%d is_ssm=%d qkvq=%p type=%d C=%d\n",
+                    (void*)gpu, gpu ? (int)gpu->initialized : -1,
+                    (int)model->layers[layer_idx].is_ssm,
+                    model->layers[layer_idx].ssm.attn_qkv_weight_q,
+                    model->layers[layer_idx].ssm.attn_qkv_weight_type, C);
+    }
     if (!gpu || !gpu->initialized) return 0;
     if (!model->layers[layer_idx].is_ssm) return 0;
     if (model->layers[layer_idx].ssm.attn_qkv_weight_q == NULL) return 0;

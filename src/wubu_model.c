@@ -1215,8 +1215,9 @@ void wubu_model_forward_from_embd(wubu_model_t *model,
                         ssm_state, conv_state);
                 }
             } else if (model->gpu_ctx) {
-                // N==1 decode path: use HYBRID ONLY (GPU quant matmuls + CPU SSM)
-                // Sync CPU state to GPU for hybrid recurrence
+                // N==1 decode: hybrid only. forward_full's C==1 path faults
+                // on d_x upload (illegal memory access, poisons context) —
+                // registered in GAP-REGISTER.md G6 remainder.
                 wubu_gpu_sync_ssm_state_to_gpu(model->gpu_ctx, l,
                     ssm_state, conv_state);
                 wubu_gpu_set_ssm_hybrid(model->gpu_ctx, l, &layer->ssm);
