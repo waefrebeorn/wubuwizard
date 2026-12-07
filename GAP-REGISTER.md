@@ -202,6 +202,15 @@ chained visit (IN2_MOE_CHAIN) records into the shared CB and now
 DECLINES (-14) instead of wedging the queue; migrating it onto an
 iq_ctx is the remaining MoE-section lever (one submission per
 expert-token). Phase census @64: mlp_moe 4.34s of 8.9s.
+UPDATE 2026-12-07 (4): chain bolt-on ctx wiring FAILED and was
+reverted to decline: collect-into-host-mirror + legacy A.cb leg
+under the lane mutex wedges the queue after ~287 visits (Thread 1
+gdb: stuck in an unrelated group collect behind it); a NULL A.scp
+ordering segfault was also found and fixed en route. Kept:
+wubu_vk_act serialized under g_vk_lane_mtx (its A.cb sharing with
+chain/matvec was lock-free -- a real race regardless of chain).
+A correct chain needs gate_up+act+down recorded natively on one
+iq_ctx; until then IN2_MOE_CHAIN declines (-14) to the split visit.
 
 ### G8 — PLE n-gram injection unimplemented; KV codecs fp16-only
 Evidence: Qwen4 file carries ple_key/ple_value/ple_conv1d roles
