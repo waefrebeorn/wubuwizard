@@ -169,6 +169,8 @@ typedef struct {
     int nb256;                /* 256-weight blocks per row; 0 for the Q8 tensors */
     unsigned long long lru_tick;   /* last-use stamp: eviction takes the coldest, not the oldest inserted */
     int pool;                      /* residency pool: 0 = expert/DN unions, 1 = dense (partitioned budgets) */
+    uint64_t gen;                  /* bumped on every (re)upload into this slot: ctx descriptor sets key on it,
+                                      because eviction destroys e->w/e->ws while cached sets may still bind them */
 } entry;
 
 long g_vk_subs, g_vk_waits;
@@ -572,6 +574,7 @@ int wubu_vk_ready(void) {
     VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 5 * VK_LANE_CACHE };
     VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
     dpi.maxSets = VK_LANE_CACHE; dpi.poolSizeCount = 1; dpi.pPoolSizes = &ps;
+    dpi.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;   /* eviction frees e->ds individually (VUID-00312 otherwise) */
     if (vkCreateDescriptorPool(L.dev, &dpi, NULL, &L.dp) != VK_SUCCESS) return vk_fail("descriptor pool", -1);
 
     /* ---- the group layout: six storage buffers (the fifth is the expert row bases), 12 bytes of push constants ---- */
@@ -600,6 +603,7 @@ int wubu_vk_ready(void) {
         VkDescriptorPoolSize gps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6 * VK_LANE_CACHE };
         VkDescriptorPoolCreateInfo gdpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
         gdpi.maxSets = VK_LANE_CACHE; gdpi.poolSizeCount = 1; gdpi.pPoolSizes = &gps;
+        gdpi.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
         if (vkCreateDescriptorPool(L.dev, &gdpi, NULL, &L.dpg) != VK_SUCCESS) return vk_fail("group pool", -1);
     }
 
@@ -743,7 +747,7 @@ typedef struct iq_ctx {
     VkDeviceMemory actm, actsm, dactm, dactsm, outm, expom;
     int32_t *act_map; float *acts_map; float *out_map; uint32_t *expo_map;
     long pending;
-    struct { const void *entry; VkDescriptorSet ds; } sets[512];
+    struct { const void *entry; VkDescriptorSet ds; uint64_t gen; } sets[512];
     int nsets;
 } iq_ctx_t;
 static _Thread_local iq_ctx_t *g_iq_ctx;
@@ -844,7 +848,7 @@ static void write_set_g_ctx(VkDescriptorSet ds, VkBuffer w, VkBuffer ws, const i
  * because the owning thread has no submission in flight when begin runs (t_iq_hold declines otherwise),
  * so every live set in the pool belongs to a completed submission. */
 static VkDescriptorSet iq_ctx_ds(const entry *e, iq_ctx_t *cx) {
-    for (int i = 0; i < cx->nsets; ++i) if (cx->sets[i].entry == (const void *) e) return cx->sets[i].ds;
+    for (int i = 0; i < cx->nsets; ++i) if (cx->sets[i].entry == (const void *) e && cx->sets[i].gen == e->gen) return cx->sets[i].ds;
     if (cx->nsets >= 512) {
         vkResetDescriptorPool(L.dev, cx->dpool, 0);
         cx->nsets = 0;
@@ -857,6 +861,7 @@ static VkDescriptorSet iq_ctx_ds(const entry *e, iq_ctx_t *cx) {
     cx->sets[cx->nsets].entry = (const void *) e;
     cx->sets[cx->nsets].ds = ds;
     cx->nsets++;
+    cx->sets[cx->nsets - 1].gen = e->gen;
     return ds;
 }
 
@@ -916,7 +921,7 @@ static entry *stage_finish(int64_t id, int ty, int n_rows, int n_in, int nblk,
     /* The entry has to exist before the device-local buffers: the refactor that split this out of cache_upload lost these
      * five lines and kept the descriptor write, which handed Vulkan null buffers and faulted inside the driver. */
     e = scratch ? scratch : &L.cache[L.cache_n];
-    memset(e, 0, sizeof *e);
+    { const uint64_t gen = e->gen + 1; memset(e, 0, sizeof *e); e->gen = gen; }   /* gen survives the memset */
     e->id = id; e->ty = ty; e->n_rows = n_rows; e->n_in = n_in; e->nblk = nblk;
     if (!scratch) e->lru_tick = ++g_lru_tick;
     e->bytes = wbytes + sbytes;

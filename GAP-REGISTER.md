@@ -219,6 +219,18 @@ chain's own fence wait; gdb). Diff saved /tmp/chain_native.diff.
 Kept from the attempt: spec-clean vkResetCommandBuffer before CB
 re-begin in iq_begin_inner. Next attempt needs a validation-layer
 session (VUIDs) before any recording change -- no more blind wedges.
+UPDATE 2026-12-07 (6): validation session ran. Default path VUID-clean
+except shader-feature noise. Chain wedge root-caused:
+VUID-vkCmdDispatch-None-08114 -- ctx descriptor sets cached bindings
+to entry buffers that residency eviction DESTROYS (slot reuse), plus
+282x VUID-00312 (eviction frees sets from pools lacking
+FREE_DESCRIPTOR_SET_BIT). Fixes KEPT for the main path: entry.gen
+bumped per (re)upload, ctx sets keyed (entry,gen), pool FREE flags.
+With those, the native chain completes but is still not shippable:
+6.9 vs 9.6 tok/s steady (loses the split visit's CPU overlap),
+intermittent NaN (eviction can free entry buffers mid-submission --
+needs entry pinning), logit drift 0.05-0.24. Chain DECLINED again;
+revisit only with pinning + a GPU-bound engine profile.
 
 ### G8 — PLE n-gram injection unimplemented; KV codecs fp16-only
 Evidence: Qwen4 file carries ple_key/ple_value/ple_conv1d roles
