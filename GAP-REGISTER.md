@@ -678,6 +678,17 @@ Slermable pieces, in dependency order:
      out (>300s/32tok): reserving pool1 starves pool0 below the 6.5GB
      expert working set into the cyclic-eviction cliff. Chain speed
      is physically infeasible on this 8GB card; stays FORCE-gated.
+     TILING FIX 2026-12-07 (user direction: register+tiling+hive):
+     root cause was chain-only dn residency -- default mode never
+     uploads ty42/40 dn (CPU down) so its 5.1GB working set fits;
+     chain added 3.6GB of dn tensors (8.7GB unique) thrashing the
+     7473MB budget. Fix: per-visit GATHERED dn slabs (~10MB entry,
+     slot-relative expo in a SEPARATE down-expo buffer -- gate expo
+     owns cx->expo at execution; the old shared-buffer coincidence
+     dn_out==gate_rows masked it), scratch qds per visit, negative
+     slab ids (gen<<40 collided with 0x9A gate vids at gen 154).
+     Result: chain token-identical @32 at 2.41 tok/s (was 0.66).
+     Next: per-expert slab residency + hive entry storage.
      PREFILL PROFILE 2026-12-07: 124128 visits/2586tok, wall 314us,
      wait 274us (87%), sub 4.5us, uploads=59 (resident hits) --
      prefill is GPU-exec-bound on small dispatches, not upload-bound;
