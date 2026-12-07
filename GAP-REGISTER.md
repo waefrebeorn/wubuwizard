@@ -193,6 +193,15 @@ documents as accepted for batched prefill. NOT position
 aliasing (253 < 256 still drifts). Latent bug fixed anyway:
 VK_LANE_MAX_POS was 512 while the expo word packs position
 into 8 bits -- now 256 + an epos range decline in iq_begin_impl.
+UPDATE 2026-12-07 (3): per-thread iq contexts landed (own
+pool/CB/fence/staging/descriptor pool; submit-only serialization;
+cache under g_cache_mtx) -- perf-neutral measured (9.5-9.6 vs
+9.65-9.74 tok/s @128: the wait is GPU execution, not convoy), race
+class removed structurally. Side effect, handled: the env-gated
+chained visit (IN2_MOE_CHAIN) records into the shared CB and now
+DECLINES (-14) instead of wedging the queue; migrating it onto an
+iq_ctx is the remaining MoE-section lever (one submission per
+expert-token). Phase census @64: mlp_moe 4.34s of 8.9s.
 
 ### G8 — PLE n-gram injection unimplemented; KV codecs fp16-only
 Evidence: Qwen4 file carries ple_key/ple_value/ple_conv1d roles

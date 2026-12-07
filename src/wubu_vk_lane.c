@@ -2549,6 +2549,11 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
 {
     if (!wubu_vk_ready() || !act_ready()) return -1;
     if (!getenv("IN2_VK_EXPS")) return -2;
+    /* DECLINED pending ctx migration: this fn records gate_up+activation+down into the SHARED L.cb
+     * behind no lock, but iq_begin_impl now submits on per-thread contexts -- mixing the two wedges
+     * the queue (measured: IN2_MOE_CHAIN=1 hangs before token 0). Decline honestly (caller falls back
+     * to the split visit) until the chain records onto an iq_ctx like iq_begin does. */
+    return -14;
     if (n_exps <= 0 || n_exps > VK_LANE_MAX_EXPS) return -3;
     if (n_act <= 0 || n_act > VK_LANE_MAX_IN || (n_act % 64) || act_stride < 2 * n_act) return -4;
     if ((size_t) n_exps * (size_t) n_out > (size_t) VK_LANE_MAX_ROWS) return -5;
