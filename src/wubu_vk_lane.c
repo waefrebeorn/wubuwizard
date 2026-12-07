@@ -817,7 +817,6 @@ typedef struct iq_ctx {
     VkBuffer act, acts, dact, dacts, out, expo;
     VkDeviceMemory actm, actsm, dactm, dactsm, outm, expom;
     VkBuffer gu_stage, dxq;      /* chain-only: gate_up output staging + act output/down input (f32) */
-    unsigned char *dn_gather; size_t dn_gather_cap;   /* chain dn slab staging (host) */
     VkBuffer expo_dn; VkDeviceMemory expo_dnm; uint32_t *expo_dn_map;   /* down-only expo table (gate expo lives in cx->expo) */
     VkBuffer dng_w, dng_ws; VkDeviceMemory dng_wm, dng_wsm; size_t dng_cap;   /* device gather of resident dn slabs */
     VkDeviceMemory gusm, dxqm;
