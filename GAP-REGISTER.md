@@ -182,6 +182,17 @@ token-identical, env-gated (short runs lose ~1 s first-touch).
 Remaining (speed, not correctness): ~160 submissions/token at
 ~165 us fence round-trip; CPU-engine remainder (SSM scan etc.)
 is the larger share and is oracle-side work by the stinky rules.
+UPDATE 2026-12-07 (2): long-context drift characterised. At
+1024-token prefill the lane's gen[0] logit differs from CPU by
+0.23 (351 tok: 0.045; 253 tok: 0.16) and argmax flips by
+generated token ~14; IN2_NO_VK_EXPS matches CPU exactly, and
+all 16848 in-prefill GRPPARITY probes measure <=2.6e-7 rel --
+the kernels are exact; the drift is reassociation accumulated
+through sequential state, the class in2_lane.c already
+documents as accepted for batched prefill. NOT position
+aliasing (253 < 256 still drifts). Latent bug fixed anyway:
+VK_LANE_MAX_POS was 512 while the expo word packs position
+into 8 bits -- now 256 + an epos range decline in iq_begin_impl.
 
 ### G8 — PLE n-gram injection unimplemented; KV codecs fp16-only
 Evidence: Qwen4 file carries ple_key/ple_value/ple_conv1d roles

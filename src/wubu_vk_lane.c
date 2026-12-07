@@ -32,7 +32,7 @@
  * 4 MB host-cached in, 4 MB device-local. The output buffer (VK_LANE_MAX_ROWS*4*VK_MULTI_MAX = 10.5 MB) already covers
  * 113 positions x 8 experts x 2304 outputs, so only the input pair needs the multiplier. */
 #define VK_LANE_POS_SHARE 8
-#define VK_LANE_MAX_POS   512            /* positions (tokens) one union launch may serve */
+#define VK_LANE_MAX_POS   256            /* positions (tokens) one union launch may serve; the expo word packs the position into its top 8 bits (<< 24), so 256 is the encoding's limit, not a tuning knob */
 #define VK_LANE_MAX_ENTRIES (VK_LANE_MAX_EXPS * VK_LANE_MAX_POS)   /* expert entries in a union launch */
 /* Payload words and source bytes per 256-weight block, indexed by the format's slot. The card reads the block as it
  * sits in the file: no dequantise, no re-quantise, so the bytes moved are the bytes the file has. */
@@ -1417,6 +1417,11 @@ static int iq_begin_inner(int64_t id, const void *rows, int ty, int n_rows_total
     }
     g_iq_quant += vk_now() - tqa;
     const double tqa2 = vk_now();
+    if (epos) for (int k = 0; k < n_entries; ++k)
+        if (epos[k] < 0 || epos[k] > 255) {   /* top byte only: a global position >= 256 would alias silently */
+            if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY epos range line %d\n", __LINE__);
+            return 0;
+        }
     for (int k = 0; k < n_entries; ++k)
         L.expo_map[k] = (uint32_t) (((uint32_t) (epos ? epos[k] : 0) << 24) | ((uint32_t) idx[k] * (uint32_t) n_out));
 
