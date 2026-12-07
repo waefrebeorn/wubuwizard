@@ -501,6 +501,13 @@ Slermable pieces, in dependency order:
      composes Sched-A parents from live f32 rows (40/40 linked, mass
      error 0) and exercises promote (parent MASKED, siblings LEAF).
      Attention read path unchanged -- wiring decision pending.
+     ENCODING FINDING 2026-12-07: this model's GQA layers use a learned
+     RELATIVE BIAS table (in2_sliding rel_bias/rel_clip + sink), not
+     RoPE -- stored keys carry no rotation. So the DC layer does not
+     apply to live KV; the wireable path is the convex dual-slot/
+     semigroup merge (already live in shadow) with parent bias taken
+     at the parent center distance. DC module stays valid for RoPE
+     models; do not wire it here.
      CROSS-CHECK 2026-12-07 (@naritaasah1 post 2129794870185459919):
      kiyo2010/Fujitsu-Kozuchi-PHOTON-Rebuilt-Ver is an independent C++
      implementation of the trained PHOTON hierarchy (.photon container =
