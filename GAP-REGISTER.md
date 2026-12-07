@@ -363,3 +363,13 @@ quantized dequant-dots (gguf_reader/quantized_dot_generic), not
 bandwidth-bound like llama.cpp. Next: profile IQ2_XXS/IQ2_XS dot
 kernels (dequant-to-temp vs fused dot, AVX2/512 coverage,
 per-token OpenMP fork/join overhead over 40 layers).
+UPDATE 2026-12-07 (perf-proven): decode 0.99 -> 1.66 tok/s.
+Root cause: quantized_matmul{,_from_q8} early dequant-fallback
+lists shadowed EXISTING vec_dot kernels for IQ2_S/IQ2_XS/IQ3_S/
+Q3_K (whole-matrix F32 dequant per call; down-experts IQ2_XS
+hit it every token — 19% dequantize_iq2_xs_row + 12%
+gguf_block_elems in perf). Removed those types from both
+fallback lists; dispatch already routed to wubu_vecdot_*.c.
+Tokens unchanged (exact). Remaining sinks (perf): ggml q5_K
+AVX2 dot 53% (SSM projections), iq2_xs dot is SCALAR-only
+(10.4%) — AVX2 iq2_xs kernel is the next G15 step.

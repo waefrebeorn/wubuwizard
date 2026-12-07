@@ -169,11 +169,11 @@ void quantized_matmul(const float *x,
         return;
     }
     
-    // Handle IQ2_S: dequant via gguf_dequantize helper, then SGEMM
-    if (weight_type == GGML_TYPE_IQ2_S || weight_type == GGML_TYPE_IQ2_XS ||
-        weight_type == GGML_TYPE_IQ1_S || weight_type == GGML_TYPE_IQ1_M ||
-        weight_type == GGML_TYPE_IQ3_S ||
-        weight_type == GGML_TYPE_Q2_K || weight_type == GGML_TYPE_Q3_K) {
+    // Handle IQ1_M/IQ1_S/Q2_K (no vec_dot): dequant entire weight to F32 then SGEMM.
+    // IQ2_S/IQ2_XS/IQ3_S/Q3_K have vec_dot kernels below (wubu_vecdot_*.c) and were
+    // previously shadowed by this fallback — perf-proven dequant sink (2026-12-07).
+    if (weight_type == GGML_TYPE_IQ1_S || weight_type == GGML_TYPE_IQ1_M ||
+        weight_type == GGML_TYPE_Q2_K) {
         // These are rare types — dequant entire weight to F32 then SGEMM
         int64_t total_elems = n_rows * n_cols;
         float *f32_w = (float *)malloc(total_elems * sizeof(float));
@@ -381,15 +381,14 @@ void quantized_matmul_from_q8(const void *q8_x,
         return;
     }
 
-    // Handle IQ1_M and other rare types without vec_dot: dequant then SGEMM
+    // Handle IQ1_M/IQ1_S/Q2_K (no vec_dot): dequant then SGEMM.
+    // IQ2_S/IQ2_XS/IQ3_S/Q3_K route to vec_dot below (were shadowed here).
     // Q8_0 also goes here: q8_0_vec_dot expects Q8_0-format activations
     // (34-byte blocks), but callers pass a Q8_K buffer (292-byte blocks) —
     // feeding it to q8_0_vec_dot reads garbage scales. Dequant-SGEMM is
     // correct for any weight type against the Q8_K-dequantized activation.
     if (weight_type == GGML_TYPE_IQ1_M || weight_type == GGML_TYPE_IQ1_S ||
-        weight_type == GGML_TYPE_IQ2_S || weight_type == GGML_TYPE_IQ2_XS ||
-        weight_type == GGML_TYPE_IQ3_S ||
-        weight_type == GGML_TYPE_Q2_K || weight_type == GGML_TYPE_Q3_K ||
+        weight_type == GGML_TYPE_Q2_K ||
         weight_type == GGML_TYPE_Q8_0) {
         int64_t total_elems = n_rows * n_cols;
         float *f32_w = (float *)malloc(total_elems * sizeof(float));
