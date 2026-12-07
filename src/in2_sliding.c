@@ -307,6 +307,10 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
     for (int t = 0; t < n_tok; ++t)
         in2_l2_clip(q + (size_t)t * qdim, qcl, NH, HD, 22.6274166f);
     if (omp_get_thread_num() == 0) g_q_clip += in2_now() - _qc0;
+    if (omp_get_thread_num() == 0 && getenv("IN2_KV_HIER_QCMP")) {   /* G16 probe: hand the shadow this visit's last-token query */
+        extern void in2_kv_hier_set_query(const float *, int, int, int, int);
+        in2_kv_hier_set_query(q + (size_t) (n_tok - 1) * (size_t) qdim, qdim, HD, NH, vvis);
+    }
     /* The layer used to be hardcoded to 1, which made the q seam unmeasurable at the one layer that matters:
      * layer 0 is where the layer-wise comparison says the 1% gap is born. IN2_DUMP_QLAYER picks it; the
      * default stays 1 so every recorded run keeps meaning what it meant. */

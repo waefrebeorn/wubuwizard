@@ -553,6 +553,16 @@ Slermable pieces, in dependency order:
      composes Sched-A parents from live f32 rows (40/40 linked, mass
      error 0) and exercises promote (parent MASKED, siblings LEAF).
      Attention read path unchanged -- wiring decision pending.
+     STRUCTURAL FINDING 2026-12-07: in2_layer_full does NOT store into
+     g_kv (recomputes attention from the blocks history), so shadow
+     full-visit entries read never-written (zero) rows; sliding visits
+     hold only 32 blocks (1024-ring) so >=16-cold parent groups cannot
+     form there either. G16 wiring therefore requires touching the
+     full-layer recompute path, not just g_kv reads. QCMP probe
+     (IN2_KV_HIER_QCMP, per-visit query snapshots, written-visit gated,
+     ring-window reads) is in place but cannot measure until that
+     wiring exists. Shadow tier histogram includes zero-row full
+     visits -- read with that caveat.
      ENCODING FINDING 2026-12-07: this model's GQA layers use a learned
      RELATIVE BIAS table (in2_sliding rel_bias/rel_clip + sink), not
      RoPE -- stored keys carry no rotation. So the DC layer does not

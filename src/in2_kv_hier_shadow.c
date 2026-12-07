@@ -10,8 +10,32 @@
 #include "wubu_kv_semigroup.h"
 
 #include <math.h>
+#include <pthread.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <string.h>
+
+/* Query snapshots for the IN2_KV_HIER_QCMP equivalence probe (set from in2_sliding.c),
+ * one slot per visit: the probe needs each full-attention visit's OWN query. */
+#define WUBU_QSNAP_MAXVISIT 128
+static float *g_qsnap[WUBU_QSNAP_MAXVISIT];
+static int g_qsnap_ok[WUBU_QSNAP_MAXVISIT];   /* visits whose layer fn snapshots (sliding only today) */
+static int g_qsnap_cap, g_qsnap_hd, g_qsnap_nh;
+void in2_kv_hier_set_query(const float *q, int qdim, int hd, int nh, int visit)
+{
+    static pthread_mutex_t qsnap_mtx = PTHREAD_MUTEX_INITIALIZER;
+    if (visit < 0 || visit >= WUBU_QSNAP_MAXVISIT) return;
+    pthread_mutex_lock(&qsnap_mtx);   /* layer bodies run under OMP: serialize snapshot stores */
+    if (!g_qsnap[0] || qdim > g_qsnap_cap) {
+        for (int i = 0; i < WUBU_QSNAP_MAXVISIT; ++i) free(g_qsnap[i]);
+        for (int i = 0; i < WUBU_QSNAP_MAXVISIT; ++i) g_qsnap[i] = (float *) malloc(sizeof(float) * (size_t) qdim);
+        if (!g_qsnap[0]) { pthread_mutex_unlock(&qsnap_mtx); return; }
+        g_qsnap_cap = qdim;
+    }
+    if (g_qsnap[visit]) { memcpy(g_qsnap[visit], q, sizeof(float) * (size_t) qdim); g_qsnap_ok[visit] = 1; }
+    g_qsnap_hd = hd; g_qsnap_nh = nh;
+    pthread_mutex_unlock(&qsnap_mtx);
+}
 
 void in2_kv_hier_shadow(void)
 {
@@ -118,6 +142,163 @@ void in2_kv_hier_shadow(void)
             int best = -1;
             for (int i = 0; i < t.n; ++i)
                 if (t.e[i].state == WUBU_KV_PARENTED && (best < 0 || t.e[i].score > t.e[best].score)) best = i;
+            /* IN2_KV_HIER_QCMP: parent-attention vs full-attention cosine on the live query
+             * (keys only -- rel-bias excluded on BOTH sides; full-attn visits only, v%6==5). */
+            if (getenv("IN2_KV_HIER_QCMP")) {
+                for (int v = 0; v < kv->n_visit; ++v) {
+                const float *qsnap_v = g_qsnap_ok[v] ? g_qsnap[v] : NULL;
+                if (!qsnap_v) continue;
+                const int HD = g_qsnap_hd, NHq = g_qsnap_nh;
+                const int NKV = HD > 0 ? kv->dim / HD : 0;
+                const int GQA = NKV > 0 ? NHq / NKV : 0;
+                const int Pcap = (v < 48) ? 8192 : 1024;   /* full visits monotonic; sliding are 1024-rings */
+                const int P = kv->n_stored < Pcap ? kv->n_stored : Pcap;
+                const int p0 = kv->n_stored - P;   /* absolute window: ring slots older than this fail the pos-tag check (NULL reads) */
+                if (v < kv->n_visit && NKV > 0 && GQA > 0 && P >= 64) {
+                    /* parent slots from cold groups (same grouping as compose above) */
+                    const int Gv = wubu_kv_sched_a_group(v, kv->n_visit);
+                    int coldid[512]; int nc2 = 0;
+                    for (int i = 0; i < t.n && nc2 < 512; ++i)
+                        if (t.e[i].layer == v && t.e[i].tier >= 2 && t.e[i].filled == CB) coldid[nc2++] = i;
+                    /* raw token set: blocks NOT cold-parented (tier<2) */
+                    char *israw = (char *) calloc((size_t) P, 1);
+                    for (int i = 0; i < t.n; ++i) {
+                        if (t.e[i].layer != v) continue;
+                        if (t.e[i].tier < 2)
+                            for (int tt = t.e[i].block_idx * CB; tt < t.e[i].block_idx * CB + t.e[i].filled; ++tt)
+                                if (tt >= p0 && tt - p0 < P) israw[tt - p0] = 1;
+                    }
+                    for (int i = 0; i + Gv <= nc2; i += Gv)
+                        for (int c = 0; c < Gv; ++c) {
+                            const int bi = t.e[coldid[i + c]].block_idx;
+                            for (int tt = bi * CB; tt < bi * CB + CB; ++tt)
+                                if (tt >= p0 && tt - p0 < P) israw[tt - p0] = 0;
+                        }
+                    const int nslots_max = nc2 / (Gv > 0 ? Gv : 1) * 2 + 2;
+                    float *PK = (float *) calloc((size_t) nslots_max * (size_t) kv->dim, sizeof(float));
+                    float *PV = (float *) calloc((size_t) nslots_max * (size_t) kv->dim, sizeof(float));
+                    int nslots = 0;
+                    if (PK && PV) {
+                        for (int base = 0; base + Gv <= nc2; base += Gv) {
+                            wubu_dualslot_t ch[32]; int okc = 1;
+                            for (int c = 0; c < Gv && okc; ++c) {
+                                const int bi = t.e[coldid[base + c]].block_idx;
+                                float lg[CB];
+                                for (int i2 = 0; i2 < CB; ++i2) {
+                                    const float *row = in2_kv_k(kv, v, bi * CB + i2);
+                                    double e = 0.0;
+                                    if (row) for (int d = 0; d < kv->dim; ++d) e += (double) row[d] * row[d];
+                                    lg[i2] = (float) (0.05 * e);
+                                }
+                                if (wubu_dualslot_compute(lg, CB, 1.0, &ch[c]) != 0) okc = 0;
+                            }
+                            if (okc) {
+                                float *pw1 = (float *) malloc(sizeof(float) * (size_t) Gv * CB);
+                                float *pw2 = (float *) malloc(sizeof(float) * (size_t) Gv * CB);
+                                double M1, M2;
+                                if (pw1 && pw2 && wubu_kv_semigroup_compose(ch, Gv, pw1, pw2, &M1, &M2) == 0 && M1 > 0 && M2 > 0) {
+                                    float *tgtK[2] = { PK + (size_t) nslots * kv->dim, PK + (size_t) (nslots + 1) * kv->dim };
+                                    float *tgtV[2] = { PV + (size_t) nslots * kv->dim, PV + (size_t) (nslots + 1) * kv->dim };
+                                    const float *ws[2] = { pw1, pw2 };
+                                    const double Ms[2] = { M1, M2 };
+                                    for (int c = 0; c < Gv; ++c) {
+                                        const int bi = t.e[coldid[base + c]].block_idx;
+                                        for (int i2 = 0; i2 < CB; ++i2) {
+                                            if (bi * CB + i2 < p0 || bi * CB + i2 >= p0 + P) continue;   /* wrapped-out rows read NULL */
+                                            const float *kr = in2_kv_k(kv, v, bi * CB + i2);
+                                            const float *vr = in2_kv_v(kv, v, bi * CB + i2);
+                                            if (!kr || !vr) continue;
+                                            const float w1 = (float) (ws[0][(size_t) c * CB + i2] / Ms[0]);
+                                            const float w2 = (float) (ws[1][(size_t) c * CB + i2] / Ms[1]);
+                                            for (int d = 0; d < kv->dim; ++d) {
+                                                tgtK[0][d] += w1 * kr[d]; tgtK[1][d] += w2 * kr[d];
+                                                tgtV[0][d] += w1 * vr[d]; tgtV[1][d] += w2 * vr[d];
+                                            }
+                                        }
+                                    }
+                                    nslots += 2;
+                                }
+                                free(pw1); free(pw2);
+                            }
+                            for (int c = 0; c < Gv; ++c) wubu_dualslot_free(&ch[c]);
+                        }
+                    }
+                    /* per-query-head cosine(full, parented) -- softmax over raw tokens (+) parent slots */
+                    double csum = 0.0, cmin = 1e9, dbg_nf0 = -1, dbg_np0 = -1, dbg_mx = 0; int dbg_nk = 0, dbg_nv = 0; double dbg_qn = 0; int cn = 0;
+                    float *scores = (float *) malloc(sizeof(float) * (size_t) (P + nslots_max + 1));
+                    if (scores) {
+                        const double sc = 1.0 / sqrt((double) HD);
+                        for (int qh = 0; qh < NHq; ++qh) {
+                            const int h = qh / GQA;
+                            const float *qq = qsnap_v + (size_t) qh * HD;
+                            float of[512], op[512];
+                            for (int d = 0; d < HD; ++d) { of[d] = 0.0f; op[d] = 0.0f; }
+                            /* full */
+                            double mx = -1e30;
+                            for (int tt = p0; tt < p0 + P; ++tt) {
+                                const float *kr = in2_kv_k(kv, v, tt);
+                                if (!kr) continue;
+                                if (qh == 0) ++dbg_nk;
+                                double dt = 0.0;
+                                for (int d = 0; d < HD; ++d) dt += (double) qq[d] * kr[h * HD + d];
+                                scores[tt - p0] = (float) (dt * sc);
+                                if (scores[tt - p0] > mx) mx = scores[tt - p0];
+                            }
+                            double sum = 0.0;
+                            for (int tt = p0; tt < p0 + P; ++tt) {
+                                const float *vr = in2_kv_v(kv, v, tt);
+                                if (!vr) continue;
+                                if (qh == 0) ++dbg_nv;
+                                const double w = exp((double) scores[tt - p0] - mx);
+                                sum += w;
+                                for (int d = 0; d < HD; ++d) of[d] += (float) (w * vr[h * HD + d]);
+                            }
+                            if (sum > 0) for (int d = 0; d < HD; ++d) of[d] = (float) (of[d] / sum);
+                            /* parented: raw tokens + slots, one softmax */
+                            int ns2 = 0;
+                            for (int tt = p0; tt < p0 + P; ++tt) if (israw[tt - p0]) {
+                                const float *kr = in2_kv_k(kv, v, tt);
+                                if (!kr) continue;
+                                double dt = 0.0;
+                                for (int d = 0; d < HD; ++d) dt += (double) qq[d] * kr[h * HD + d];
+                                scores[ns2++] = (float) (dt * sc);
+                            }
+                            const int raw_n = ns2;
+                            for (int s2 = 0; s2 < nslots; ++s2) {
+                                double dt = 0.0;
+                                for (int d = 0; d < HD; ++d) dt += (double) qq[d] * PK[(size_t) s2 * kv->dim + h * HD + d];
+                                scores[ns2++] = (float) (dt * sc);
+                            }
+                            mx = -1e30;
+                            for (int i3 = 0; i3 < ns2; ++i3) if (scores[i3] > mx) mx = scores[i3];
+                            sum = 0.0;
+                            for (int tt = p0, ri = 0; tt < p0 + P; ++tt) if (israw[tt - p0]) {
+                                const float *vr = in2_kv_v(kv, v, tt);
+                                if (!vr) { ++ri; continue; }
+                                const double w = exp((double) scores[ri++] - mx);
+                                sum += w;
+                                for (int d = 0; d < HD; ++d) op[d] += (float) (w * vr[h * HD + d]);
+                            }
+                            for (int s2 = 0; s2 < nslots; ++s2) {
+                                const double w = exp((double) scores[raw_n + s2] - mx);
+                                sum += w;
+                                for (int d = 0; d < HD; ++d) op[d] += (float) (w * PV[(size_t) s2 * kv->dim + h * HD + d]);
+                            }
+                            if (sum > 0) for (int d = 0; d < HD; ++d) op[d] = (float) (op[d] / sum);
+                            double dot = 0.0, nf = 0.0, np2 = 0.0;
+                            for (int d = 0; d < HD; ++d) { dot += (double) of[d] * op[d]; nf += (double) of[d] * of[d]; np2 += (double) op[d] * op[d]; }
+                            if (qh == 0) { dbg_nf0 = nf; dbg_np0 = np2; dbg_mx = mx; for (int d = 0; d < HD; ++d) dbg_qn += (double) qq[d] * qq[d]; }
+                            const double cs = (nf > 0 && np2 > 0) ? dot / sqrt(nf * np2) : 0.0;
+                            csum += cs; if (cs < cmin) cmin = cs; ++cn;
+                        }
+                        if (nslots > 0)
+                            fprintf(stderr, "KVHIER qcmp: visit=%d P=%d parents=%d cos_mean=%.4f cos_min=%.4f (%d heads) nf0=%.3g np0=%.3g mx=%.3g nk=%d nv=%d qn=%.3g\n",
+                                    v, P, nslots, cn ? csum / cn : 0.0, cn ? cmin : 0.0, cn, dbg_nf0, dbg_np0, dbg_mx, dbg_nk, dbg_nv, dbg_qn);
+                    }
+                    free(scores); free(PK); free(PV); free(israw);
+                }
+                }   /* for full visits */
+            }
             if (best >= 0 && wubu_kv_table_promote(&t, best) == 0) {
                 int masked = 0, leaves = 0;
                 for (int i = 0; i < t.n; ++i) {
