@@ -605,6 +605,7 @@ inkling_gen: tools/inkling_gen.c src/wubu_iq2_panel.c src/wubu_q8_dot.c src/wubu
              src/wubu_inkling2_fullseq.c \
              src/wubu_inkling2_fwd.c \
              src/wubu_inkling2_kv.c \
+             src/in2_kv_hier_shadow.c src/wubu_kv_table.c src/wubu_kv_tiers.c \
              src/wubu_inkling2_kv_half.c \
              src/wubu_inkling2_load.c \
              src/wubu_moe_group.c \

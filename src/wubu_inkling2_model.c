@@ -832,6 +832,7 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
         for (int i = cfg->vocab_size_unpadded; i < cfg->vocab_size; ++i) logits[i] = -1e30f;
 
     free(blocks); free(fin); free(fq);
+    { extern void in2_kv_hier_shadow(void); in2_kv_hier_shadow(); }   /* G16 shadow: read-only tier solve, env-gated inside */
     /* src_cur/src_next are the two 4*ND ping-pong buffers this forward cycles layer state through, allocated at the
      * top of the function and never released. Measured with tools/heaptrack-lite.c: two sites at one block per token,
      * 35.4 KB each, so ~71 KB per token -- 21 GB over a 300k context, after the 4.2 MB/token leak in the expert
