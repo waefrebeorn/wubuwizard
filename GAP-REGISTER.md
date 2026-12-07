@@ -678,6 +678,10 @@ Slermable pieces, in dependency order:
      out (>300s/32tok): reserving pool1 starves pool0 below the 6.5GB
      expert working set into the cyclic-eviction cliff. Chain speed
      is physically infeasible on this 8GB card; stays FORCE-gated.
+     PREFILL PROFILE 2026-12-07: 124128 visits/2586tok, wall 314us,
+     wait 274us (87%), sub 4.5us, uploads=59 (resident hits) --
+     prefill is GPU-exec-bound on small dispatches, not upload-bound;
+     grouped kernel (iq2_gemm_m) already measured slower. No lever.
      WIRE_MINVISIT 2026-12-07: IN2_KV_HIER_WIRE_MINVISIT promotion
      policy v1 (wire only visits >= N; measured cos v11 0.67 ->
      v47 0.99). At 29: token-identical through gen8 @2586tok/8192win,
