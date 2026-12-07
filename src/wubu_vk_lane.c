@@ -1840,9 +1840,9 @@ int wubu_vk_iq_group_np_inner(int64_t id, const void *rows, int ty, int n_rows_t
     const int old_pipe = getenv("IN2_NP_OLDPIPE") != NULL;
     VkPipeline pipe = old_pipe ? pipe_for(slot) : pipe_np(slot);
     if (pipe == VK_NULL_HANDLE) return 0;
-    entry *e = cache_get(id);
-    if (!e) { e = cache_upload_iq(id, rows, ty, n_rows_total, n_in); if (!e) return 0; }
-    else { L.hits++; if (e->ty != ty || e->n_in != n_in || e->n_rows != n_rows_total) return 0; }
+    entry *e = cache_get_pinned(id);
+    if (!e) { e = cache_upload_iq(id, rows, ty, n_rows_total, n_in); if (!e) return 0; entry_pin(e); }
+    else { L.hits++; if (e->ty != ty || e->n_in != n_in || e->n_rows != n_rows_total) { entry_unpin(e); return 0; } }
     const double _t0 = vk_now();
     const int ngroups = n_in / 32;      /* 32-element groups: one activation scale each */
     const int nblocks = n_in / be;     /* one block per be weights: one f16 d each, what the kernel walks */
@@ -1882,7 +1882,7 @@ int wubu_vk_iq_group_np_inner(int64_t id, const void *rows, int ty, int n_rows_t
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &L.cb;
     const double _t3 = vk_now();
-    ++g_vk_subs; if (vk_submit_locked(&si, L.fence) != VK_SUCCESS) return 0;
+    ++g_vk_subs; if (vk_submit_locked(&si, L.fence) != VK_SUCCESS) { entry_unpin(e); return 0; }
     L.iq_dispatches++;
     L.iq_pending = n_pos * n_exps * n_out;
     { const int rc = wubu_vk_iq_group_collect(Y); const double _t4 = vk_now();
@@ -1890,7 +1890,7 @@ int wubu_vk_iq_group_np_inner(int64_t id, const void *rows, int ty, int n_rows_t
           fprintf(stderr, "SPLIT np n_pos=%d exps=%d stage=%.4f rec=%.4f sub=%.4f fence=%.4f | gpu_share=%.2f\n",
                   n_pos, n_exps, _t1 - _t0, _t2 - _t1, _t3 - _t2, _t4 - _t3,
                   (_t4 - _t3) > 0.0 ? (_t4 - _t3) / ((_t4 - _t0) > 0.0 ? (_t4 - _t0) : 1.0) : 0.0);
-      return rc; }
+      entry_unpin(e); return rc; }
 }
 
 /* ---- N-stationary expert lane ------------------------------------------------------------------------------------
@@ -1948,9 +1948,9 @@ int wubu_vk_iq_group_ns_inner(int64_t id, const void *rows, int ty, int n_rows_t
                                      (unsigned) ((size_t) idx[0] * (size_t) n_out));
     VkPipeline pipe = pipe_ns(slot);
     if (pipe == VK_NULL_HANDLE) return 0;
-    entry *e = cache_get(id);
-    if (!e) { e = cache_upload_iq(id, rows, ty, n_rows_total, n_in); if (!e) return 0; }
-    else { L.hits++; if (e->ty != ty || e->n_in != n_in || e->n_rows != n_rows_total) return 0; }
+    entry *e = cache_get_pinned(id);
+    if (!e) { e = cache_upload_iq(id, rows, ty, n_rows_total, n_in); if (!e) return 0; entry_pin(e); }
+    else { L.hits++; if (e->ty != ty || e->n_in != n_in || e->n_rows != n_rows_total) { entry_unpin(e); return 0; } }
     const int ngroups = n_in / 32, nblocks = n_in / be;
     tl_act_map = L.act_map; tl_acts_map = L.acts_map;   /* shared staging (lane mutex held by caller) */
     for (int p = 0; p < n_pos; ++p) quant_act_at(X + (size_t) p * (size_t) n_in, ngroups, p * ngroups * 8, p * ngroups);
@@ -1977,10 +1977,10 @@ int wubu_vk_iq_group_ns_inner(int64_t id, const void *rows, int ty, int n_rows_t
     vkEndCommandBuffer(L.cb);
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &L.cb;
-    ++g_vk_subs; if (vk_submit_locked(&si, L.fence) != VK_SUCCESS) return 0;
+    ++g_vk_subs; if (vk_submit_locked(&si, L.fence) != VK_SUCCESS) { entry_unpin(e); return 0; }
     L.iq_dispatches++;
     L.iq_pending = n_pos * n_exps * n_out;
-    return wubu_vk_iq_group_collect(Y);
+    const int _rc = wubu_vk_iq_group_collect(Y); entry_unpin(e); return _rc;
 }
 
 /* ---- Q2_0 down projection: the whole tensor, once per layer, indexed by expert -------------------------------
