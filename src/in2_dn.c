@@ -444,7 +444,7 @@ int in2_moe_chain_visit(gguf_ctx *ctx, wubu_in2_layer_t *L, const int *idx, int 
     const unsigned char *gbase = wubu_inkling2_map_ptr(ctx, &L->gate_up);
     const int64_t grows = (L->gate_up.info->n_dims >= 3) ? (L->gate_up.info->dims[1] * L->gate_up.info->dims[2])
                                                          : L->gate_up.info->dims[1];
-    if (!gbase || grows <= 0 || grows > 320 * 1024) return 0;
+    if (!gbase || grows <= 0 || grows > VK_LANE_MAX_ROWS) return 0;
     /* Rows = experts x rows-per-expert. dims[1] alone is the rows of ONE expert (2304), which made every expert
      * index illegal in the lane's own bounds check and declined the call. */
     const int dn_rows = (L->down.info->n_dims >= 3) ? (int) (L->down.info->dims[1] * L->down.info->dims[2])
@@ -673,7 +673,7 @@ int in2_moe_gpu_group_u(gguf_ctx *ctx, wubu_in2_tensor_t *t, const int *idx, int
         if (getenv("IN2_MOE_BATCH_DBG"))
             fprintf(stderr, "GRPCHK ty=%d vrows=%lld vbase=%d d=%d n_out=%d got=%d\n",
                     ty, (long long) vrows, vbase ? 1 : 0, d, n_out, got);
-        if (vbase && vrows > 0 && vrows <= 320 * 1024 &&
+        if (vbase && vrows > 0 && vrows <= VK_LANE_MAX_ROWS &&
             (split ? wubu_vk_iq_group_begin(vid, vbase, ty, (int) vrows, d, idx, n_card, n_out, x)
                    : wubu_vk_iq_group(vid, vbase, ty, (int) vrows, d, idx, got, n_out, x, G))) {
             in2_moe_card_n = n_card;

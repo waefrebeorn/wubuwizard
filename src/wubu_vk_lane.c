@@ -21,7 +21,6 @@
 #include "gguf_reader.h"   /* the enum that OWNS the type ids: this file must not carry its own copy of 16/17/22/19/40/42 */
 #include "wubu_iq2q8.h"    /* in2_q8_0_quantise: the Q8_0 activation owner (nvfp4 staging below) */
 
-#define VK_LANE_MAX_ROWS  (320 * 1024)   /* the LM head is 201024 rows; also sizes the lane's staging, so keep it tight */
 #define VK_LANE_MAX_OUT   (4u * 1024u * 1024u)  /* output rows one launch may write: n_entries x n_out, 512 x 2304 = 1.18 M */
 #define VK_LANE_MAX_IN    (16 * 1024)
 #define VK_LANE_CACHE     512            /* distinct tensors held resident */
@@ -224,8 +223,8 @@ static struct {
     VkDescriptorPool dp;
     /* IQ2/IQ1 expert lane: the original packed blocks, dispatched as one group per layer-visit */
     VkDescriptorSetLayout dslg; VkPipelineLayout plg; VkPipeline pipeg[IQ_SLOTS];
-    VkPipelineLayout plg_np; VkPipeline pipeg_np[5];   /* 4-row batched expert lane, per format */
-    VkPipeline pipeg_ns[5];                            /* N-stationary lane (NS_N positions per dispatch), per format */
+    VkPipelineLayout plg_np; VkPipeline pipeg_np[IQ_SLOTS];   /* 4-row batched expert lane, per format */
+    VkPipeline pipeg_ns[IQ_SLOTS];                            /* N-stationary lane (NS_N positions per dispatch), per format */
     int dot4;
     int cmat;   /* VK_KHR_cooperative_matrix enabled on the device (prefill GEMM) */   /* shaderIntegerDotProduct: packed 4x8 dot products are available */
     /* Q2_0 down lane: f32 activation, one per expert, staged host-side then mirrored device-local in the same submission */

@@ -181,6 +181,7 @@
     "src/wubu_expert_allreduce.c": 0,
     "src/wubu_expert_cache.c": 0,
     "src/wubu_expert_choice.c": 0,
+    "src/wubu_expert_residency.c": 0,
     "src/wubu_expert_stage.c": 0,
     "src/wubu_expert_sub.c": 0,
     "src/wubu_expert_trace.c": 0,

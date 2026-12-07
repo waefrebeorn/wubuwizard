@@ -9,6 +9,7 @@
  */
 #define _GNU_SOURCE 1
 #include "in2_fwd_internal.h"
+#include "wubu_vk_lane.h"   /* VK_LANE_MAX_ROWS owner */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2422,7 +2423,7 @@ int in2_matvec_quant_mt(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_
      * only reaches that bandwidth at this size (5.6 MB dispatches stall at 57 GB/s on launch overhead).
      * Restricted to elem_off == 0 so the residency key is the tensor's own file offset, not a sub-range. */
     if (wubu_vk_matvec && elem_off == 0 && getenv("IN2_VK") && getenv("IN2_VK_HEAD") && t && t->info &&
-        (n_in % in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */) == 0 && n_out > 0 && n_out <= 320 * 1024) {
+        (n_in % in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */) == 0 && n_out > 0 && n_out <= VK_LANE_MAX_ROWS) {
         const int ty = t->info->ggml_type;
         if (ty == 23 || ty == 8) {
             const unsigned char *msrc = wubu_inkling2_map_ptr(ctx, t);

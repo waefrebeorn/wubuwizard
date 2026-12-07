@@ -32,6 +32,10 @@ enum {
 };
 
 /* Lazily creates the device on first use. Returns 1 when a discrete compute device is usable. */
+/* Lane row ceiling (the LM head is 201024 rows; also sizes lane staging). Owner: wubu_vk_lane.c;
+ * engine dispatchers ask this fact instead of restating 320*1024. */
+#define VK_LANE_MAX_ROWS (320 * 1024)
+
 int wubu_vk_ready(void);
 
 /* y[n_rows] = rows [n_rows][n_in] . x[n_in] on the card, where `ty` is the ggml type of `rows`:
