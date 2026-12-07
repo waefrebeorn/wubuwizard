@@ -468,6 +468,11 @@ Slermable pieces, in dependency order:
      2 parent slots (256x), exact mass + convex-hull transitivity +
      separated RoPE DC; O(1) parent mask on leaf promotion. Needs the
      in2 engine KV block table (page_table analog) -- engine work.
+     CORE DONE 2026-12-07: src/wubu_kv_semigroup.c mass/convex merge
+     (parent weights (m_c/M)*p_c, exact M1+M2 == G*Cb, associative --
+     test_kv_semigroup 588/588 incl. parent-from-raw == merge-of-children
+     and the G=1 identity). The RoPE DC-filter/re-rotation layer is
+     piece 2b with the engine block table (our KV is post-RoPE).
   3. Water-filling VRAM tier allocator (KKT): extend wubu_vram_plan
      with per-(layer,block) tier assignment {Raw,1/4,1/16,1/64} under
      budget (Sched A: depth 0.55-0.90 -> G=16 else G=32).
