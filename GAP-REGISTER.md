@@ -713,6 +713,12 @@ Slermable pieces, in dependency order:
      abort(): uploads decline to CPU fallback, faulted entries reap
      on touch/eviction. Next ownables: NVFP4 KV module, SSD-tier
      wiring into the shadow store, wave pipelining (2nd upload CB).
+     NVFP4 MODULE 2026-12-07: own C11 implementation of the NVIDIA
+     recipe (E2M1 codes, E4M3 block scales per 16, FP32 global scale;
+     cuDNN batch-invariant rounding) in wubu_kv_nvfp4.{h,c} + gate
+     test_kv_nvfp4 (896 checks vs independent double reference,
+     worst rel err 0.164 vs row amax on log-uniform random rows).
+     Linear row layout (codes then scales); engine tier wiring next.
      PREFILL PROFILE 2026-12-07: 124128 visits/2586tok, wall 314us,
      wait 274us (87%), sub 4.5us, uploads=59 (resident hits) --
      prefill is GPU-exec-bound on small dispatches, not upload-bound;

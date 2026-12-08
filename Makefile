@@ -1821,6 +1821,9 @@ test_kv_tiers: tools/test_kv_tiers.c src/wubu_kv_tiers.c include/wubu_kv_tiers.h
 test_kv_ssd: tools/test_kv_ssd.c src/wubu_kv_ssd.c include/wubu_kv_ssd.h
 	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_ssd.c src/wubu_kv_ssd.c -lpthread
 
+test_kv_nvfp4: tools/test_kv_nvfp4.c src/wubu_kv_nvfp4.c include/wubu_kv_nvfp4.h
+	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_nvfp4.c src/wubu_kv_nvfp4.c -lm
+
 test_kv_semigroup: tools/test_kv_semigroup.c src/wubu_kv_semigroup.c src/wubu_kv_dualslot.c include/wubu_kv_semigroup.h include/wubu_kv_dualslot.h
 	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_semigroup.c src/wubu_kv_semigroup.c src/wubu_kv_dualslot.c -lm
 
