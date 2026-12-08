@@ -611,7 +611,7 @@
     "src/wubu_vision.c": 0,
     "src/wubu_vision_moondream.c": 0,
     "src/wubu_vk_gemm_i8.c": 0,
-    "src/wubu_vk_lane.c": 22,
+    "src/wubu_vk_lane.c": 24,
     "src/wubu_vram_plan.c": 0,
     "src/wubu_wall.c": 0,
     "src/wubu_weight.c": 0,

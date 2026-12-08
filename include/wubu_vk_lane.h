@@ -141,6 +141,9 @@ uint64_t wubu_vk_graph_buf(vk_graph_t *g, size_t bytes, int mapped, float **out_
 /* Graph MoE gate_up (IQ1_S fused guact) record; expo buffer rewritten per replay by caller. */
 int wubu_vk_graph_rec_guact(vk_graph_t *g, int64_t tid, const void *rows, int n_rows_total, int n_in,
                             int n_exps, int dff, uint64_t xb, uint64_t escb, uint64_t dxqb, uint64_t expob);
+/* Graph MoE down (q20 group) record; expo_dn buffer rewritten per replay by caller. */
+int wubu_vk_graph_rec_dn(vk_graph_t *g, int64_t tid, const void *rows, int ty, int n_rows_total,
+                         int n_in, int n_out, int n_exps, uint64_t xq, uint64_t dxq, uint64_t outb, uint64_t expo);
 #endif /* WUBU_VK_LANE_H */
 
 /* Q2_0 (ggml type 42) down projection: n experts, one f32 activation each, results written into ys[i]. Returns 0 on

@@ -4025,6 +4025,7 @@ typedef struct vk_graph_s {
     entry *e;
     float *io_in_map, *io_out_map;      /* generic replay IO (slice 5c rec-op graphs) */
     VkBuffer gbufs[64]; VkDeviceMemory gmems[64]; int gnbufs;   /* graph-owned rec-op buffers */
+    entry *pins[256]; int npins;                                /* whole-token entry pins (slice 6b) */
     VkBuffer gtmpb; VkDeviceMemory gtmpm; float *gtmpp;        /* set_io staging if caller passes none */
     size_t io_in_bytes, io_out_bytes;
     /* attn-chain slice: q/k/v projections + window K/V + bias/sink + proj-out entries */
@@ -4123,6 +4124,7 @@ void wubu_vk_graph_free(vk_graph_t *g)
 {
     if (!g) return;
     for (int i = 0; i < g->gnbufs; ++i) { if (g->gbufs[i]) vkDestroyBuffer(L.dev, g->gbufs[i], NULL); if (g->gmems[i]) vkFreeMemory(L.dev, g->gmems[i], NULL); }
+    for (int i = 0; i < g->npins; ++i) entry_unpin(g->pins[i]);
     if (g->e) { entry_unpin(g->e); g->e = NULL; }
     if (g->e_q) entry_unpin(g->e_q);
     if (g->e_k) entry_unpin(g->e_k);
@@ -5020,6 +5022,48 @@ int wubu_vk_graph_rec_guact(vk_graph_t *g, int64_t tid, const void *rows, int n_
     vkCmdDispatch(g->cb, (uint32_t) n_exps * per, 1, 1);
     return 1;
 }
+static int graph_pin(vk_graph_t *g, entry *e)
+{
+    if (g->npins >= 256) return 0;
+    g->pins[g->npins++] = e;
+    return 1;
+}
+/* Graph MoE down record (slice 6b): q20 group_m dispatch. Input f32 stage buffer is
+ * copied into the dxq activation buffer inside the graph; expo_dn rewritten per replay. */
+int wubu_vk_graph_rec_dn(vk_graph_t *g, int64_t tid, const void *rows, int ty, int n_rows_total,
+                         int n_in, int n_out, int n_exps, uint64_t xq_, uint64_t dxq_, uint64_t outb_,
+                         uint64_t expo_)
+{
+    if (!g || !g->cb || !wubu_vk_ready() || !act_ready()) return 0;
+    if (n_exps <= 0 || n_exps > VK_LANE_MAX_EXPS || n_in <= 0 || (n_in % 64) != 0 || n_in > VK_LANE_MAX_IN ||
+        n_out <= 0 || n_rows_total < n_out) return 0;
+    if (ty <= 0 || iq_slot(ty) < 0) return 0;
+    VkPipeline pipe = pipe_for(iq_slot_m(ty));
+    if (pipe == VK_NULL_HANDLE) return 0;
+    entry *e = cache_get_pinned(tid);
+    if (!e) { e = cache_upload_iq(tid, rows, ty, n_rows_total, n_in); if (!e) return 0; entry_pin(e); }
+    else { L.hits++; if (e->ty != ty || e->n_in != n_in || e->n_rows != n_rows_total) { entry_unpin(e); return 0; } }
+    if (!graph_pin(g, e)) { entry_unpin(e); return 0; }
+    VkDescriptorSet ds;
+    if (!graph_ds_alloc(g, L.dslg, &ds)) return 0;
+    /* write_set_q bindings: [w, ws, dxq, (unused staging), out, expo] -- check exact layout in write_set_q */
+    { VkBuffer bufs[6] = { e->w, e->ws, (VkBuffer)(uintptr_t) dxq_, L.acts, (VkBuffer)(uintptr_t) outb_, (VkBuffer)(uintptr_t) expo_ };
+      graph_ds_write(ds, bufs, 6); }
+    { VkBufferCopy ca = { 0, 0, (VkDeviceSize) n_exps * (VkDeviceSize) n_in * 4u };
+      vkCmdCopyBuffer(g->cb, (VkBuffer)(uintptr_t) xq_, (VkBuffer)(uintptr_t) dxq_, 1, &ca);
+      VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+      mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+      vkCmdPipelineBarrier(g->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL); }
+    const uint32_t total_rows = (uint32_t) n_exps * (uint32_t) n_out;
+    const uint32_t groups = (total_rows + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG;
+    vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.plg, 0, 1, &ds, 0, NULL);
+    { struct { uint32_t n_rows, nblk_, n_out_, n_pos_; } pc = { total_rows, (uint32_t) (n_in / 64), (uint32_t) n_out, 1u };
+      vkCmdPushConstants(g->cb, L.plg, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &pc); }
+    vkCmdDispatch(g->cb, groups, 1, 1);
+    return 1;
+}
+
 void wubu_vk_graph_rec_barrier(vk_graph_t *g)
 {
     if (g) graph_barrier(g->cb);
