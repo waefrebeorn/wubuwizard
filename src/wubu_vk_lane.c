@@ -9,6 +9,7 @@
  * uses, which is what the engine's shipping CPU lane computes too -- so the two are parity partners.
  */
 #include "wubu_vk_lane.h"
+#include "wb_hive.h"   /* WuBuHIVE library: the entry hive below is the real wb_hive, not a hand-rolled copy */
 #include "wubu_k_repack.h"
 #include <pthread.h>
 
@@ -262,13 +263,10 @@ static struct {
     long iq_pending;             /* floats owed to the caller by collect() */
     int32_t *act_map; float *acts_map; float *out_map;
     float *sx_map;
-    /* Entry hive (wubu hive memory): chunked stable slots + free-list. Entry addresses never move
-     * (no memmove compaction), storage grows on demand -- the fixed 512-entry array + slide-down
-     * eviction wasted memory and capped residency at 512 tensors regardless of budget. */
-    entry **cache_chunks; int cache_chunks_n, cache_cap;
-    uint8_t *cache_alive;
-    uint32_t cache_free[WUBU_VK_HIVE_MAX]; int cache_free_n;
-    int cache_n;   /* live entries */
+    /* Entry hive: WuBuHIVE wb_hive (stable slots, O(1) drop, grows on demand). Entry addresses never
+     * move (no compaction slide), so pinned entry* stay valid across uploads/evictions. */
+    wb_hive cache_hive;
+    int cache_n;   /* live entries (mirrors wb_hive_live; kept for the existing counters/prints) */
     VkPipeline pipe_bt;    /* q8_gemm_bt: weight-stationary over an 8-token tile */
     long dispatches, hits, uploads;
     double upload_s, dispatch_s, copy_s;
@@ -688,69 +686,48 @@ static int pool_of_ty(int ty) {
  * (every token walks layers 0..39), so the oldest-inserted entries are exactly the ones the next token needs first.
  * Hits stamp a tick; eviction takes the coldest. Pointer-safe (no struct moves -- callers hold entry pointers). */
 static pthread_mutex_t g_cache_mtx = PTHREAD_MUTEX_INITIALIZER;   /* residency cache: lookup + upload + descriptor alloc */
-static entry *hive_entry(int idx) { return &L.cache_chunks[idx >> 6][idx & 63]; }
 static entry *hive_alloc_entry(void)
 {
-    if (L.cache_free_n == 0) {
-        if (L.cache_cap >= WUBU_VK_HIVE_MAX) return NULL;
-        entry *chunk = (entry *) calloc(WUBU_VK_HIVE_CHUNK, sizeof(entry));
-        uint8_t *nalive = (uint8_t *) realloc(L.cache_alive, (size_t) L.cache_cap + WUBU_VK_HIVE_CHUNK);
-        entry **nch = (entry **) realloc(L.cache_chunks, sizeof(entry *) * (size_t) (L.cache_chunks_n + 1));
-        if (!chunk || !nalive || !nch) { free(chunk); free(nalive ? NULL : NULL); return NULL; }
-        L.cache_alive = nalive; L.cache_chunks = nch;
-        memset(L.cache_alive + L.cache_cap, 0, WUBU_VK_HIVE_CHUNK);
-        L.cache_chunks[L.cache_chunks_n++] = chunk;
-        for (int i = WUBU_VK_HIVE_CHUNK - 1; i >= 0; --i) L.cache_free[L.cache_free_n++] = (uint32_t) (L.cache_cap + i);
-        L.cache_cap += WUBU_VK_HIVE_CHUNK;
-    }
-    const int idx = (int) L.cache_free[--L.cache_free_n];
-    entry *e = hive_entry(idx);
-    memset(e, 0, sizeof *e); e->hive_idx = idx;
-    L.cache_alive[idx] = 1; L.cache_n++;
+    if (L.cache_hive.elem_size == 0 &&
+        wb_hive_init(&L.cache_hive, sizeof(entry), WUBU_VK_HIVE_CHUNK) != 0) return NULL;
+    if (wb_hive_live(&L.cache_hive) >= WUBU_VK_HIVE_MAX) return NULL;
+    entry *e = wb_hive_emit(&L.cache_hive);
+    if (!e) return NULL;
+    memset(e, 0, sizeof *e); e->hive_idx = 1;   /* >0: hive-owned, drop-safe (scratch entries stay <=0) */
+    L.cache_n++;
     return e;
 }
 static void hive_free_entry(entry *e)
 {
-    if (!e || e->hive_idx < 0) return;
-    const int idx = e->hive_idx;
-    memset(e, 0, sizeof *e); e->hive_idx = idx;
-    L.cache_alive[idx] = 0; L.cache_n--;
-    L.cache_free[L.cache_free_n++] = (uint32_t) idx;
+    if (!e || e->hive_idx <= 0) return;   /* scratch/foreign entries are never dropped through the hive */
+    wb_hive_drop(&L.cache_hive, e);
+    e->hive_idx = -1;                     /* double-free safe (the old index-keeping free was not) */
+    L.cache_n--;
 }
 static int g_up_fault;   /* upload-batch fault latch (defined here: eviction lanes read it) */
 #define WUBU_VK_HOT_HITS 8u   /* hits at which an entry counts as proven-hot for eviction classing */
+struct evict_scan { int pool, hot_guard; entry *best_nh, *best_pool, *best_any;
+                    unsigned long long t_nh, t_pool, t_any; };
+static int evict_scan_cb(void *elem, void *user) {
+    entry *ce = elem;
+    struct evict_scan *sc = user;
+    if (ce->pins > 0 || (ce->uploading && !g_up_fault)) return 0;
+    if (!sc->best_any || ce->lru_tick < sc->t_any) { sc->best_any = ce; sc->t_any = ce->lru_tick; }
+    if (ce->pool != sc->pool) return 0;
+    if (!sc->best_pool || ce->lru_tick < sc->t_pool) { sc->best_pool = ce; sc->t_pool = ce->lru_tick; }
+    if (sc->hot_guard && ce->hits >= WUBU_VK_HOT_HITS) return 0;   /* proven-hot: pass A skips */
+    if (!sc->best_nh || ce->lru_tick < sc->t_nh) { sc->best_nh = ce; sc->t_nh = ce->lru_tick; }
+    return 0;
+}
 static int cache_evict_oldest(int pool) {
     if (L.cache_n <= 0) return 0;
-    int victim = -1;
-    unsigned long long vtick = 0;
-    const int hot_guard = !getenv("IN2_NO_HITSCORE");
-    for (int i = 0; i < L.cache_cap; ++i) {
-        if (!L.cache_alive[i]) continue;
-        const entry *ce = hive_entry(i);
-        if (ce->pool != pool || ce->pins > 0 || (ce->uploading && !g_up_fault)) continue;
-        if (hot_guard && ce->hits >= WUBU_VK_HOT_HITS) continue;   /* pass A: non-hot only */
-        if (victim < 0 || ce->lru_tick < vtick) { victim = i; vtick = ce->lru_tick; }
-    }
-    if (victim < 0 && hot_guard) {   /* pass B: everything in-pool is proven-hot: coldest hot goes */
-        for (int i = 0; i < L.cache_cap; ++i) {
-            if (!L.cache_alive[i]) continue;
-            const entry *ce = hive_entry(i);
-            if (ce->pool != pool || ce->pins > 0 || (ce->uploading && !g_up_fault)) continue;
-            if (victim < 0 || ce->lru_tick < vtick) { victim = i; vtick = ce->lru_tick; }
-        }
-    }
-    if (victim < 0) {   /* pool empty (slot-count pressure): fall back to the global coldest UNPINNED */
-        victim = -1; vtick = 0;
-        for (int i = 0; i < L.cache_cap; ++i) {
-            if (!L.cache_alive[i]) continue;
-            const entry *ce = hive_entry(i);
-            if (ce->pins > 0 || (ce->uploading && !g_up_fault)) continue;
-            if (victim < 0 || ce->lru_tick < vtick) { victim = i; vtick = ce->lru_tick; }
-        }
-    }
-    if (victim < 0) return 0;   /* everything pinned: caller declines the upload (CPU fallback) */
+    /* one foreach pass computes the old three sequential minima at once:
+     * pass A non-hot-in-pool, pass B any-in-pool, pass C global coldest unpinned */
+    struct evict_scan sc = { pool, !getenv("IN2_NO_HITSCORE"), NULL, NULL, NULL, 0, 0, 0 };
+    wb_hive_foreach(&L.cache_hive, evict_scan_cb, &sc);
+    entry *e = sc.best_nh ? sc.best_nh : (sc.best_pool ? sc.best_pool : sc.best_any);
+    if (!e) return 0;   /* everything pinned: caller declines the upload (CPU fallback) */
     /* no vkDeviceWaitIdle here: evict_make_room idles ONCE before the whole batch (below) */
-    entry *e = hive_entry(victim);
     if (getenv("IN2_VK_EVICT")) fprintf(stderr, "EVICT id=%lld ty=%d bytes=%zu res=%zu cache_n=%d pins=%d\n",
         (long long) e->id, e->ty, e->bytes, L_res_bytes, L.cache_n, e->pins);
     if (e->w)  { vkDestroyBuffer(L.dev, e->w, NULL);  vkFreeMemory(L.dev, e->wm, NULL); }
@@ -1096,13 +1073,17 @@ static VkDescriptorSet iq_ctx_ds(const entry *e, iq_ctx_t *cx) {
     return ds;
 }
 
+static int find_entry_cb(void *elem, void *user) {
+    entry *ce = elem;
+    struct { int64_t id; entry *found; } *ctx = user;
+    if (ce->id == ctx->id) { ctx->found = ce; return 1; }   /* nonzero stops the walk */
+    return 0;
+}
 static entry *cache_get_inner(int64_t id) {
-    for (int i = 0; i < L.cache_cap; ++i) {
-        if (!L.cache_alive[i]) continue;
-        entry *ce = hive_entry(i);
-        if (ce->id == id) { ce->lru_tick = ++g_lru_tick; ++ce->hits; return ce; }
-    }
-    return NULL;
+    struct find_ctx { int64_t id; entry *found; } ctx = { id, NULL };
+    wb_hive_foreach(&L.cache_hive, find_entry_cb, &ctx);
+    if (ctx.found) { ctx.found->lru_tick = ++g_lru_tick; ++ctx.found->hits; }
+    return ctx.found;
 }
 /* Lookup AND pin under one lock hold: eviction cannot destroy the entry between
  * resolve and pin (the iq begin window). Pair with entry_unpin at collect. */
@@ -1135,6 +1116,7 @@ static void up_flush_locked(void)
     g_up_pending = 1;
 }
 static void up_flush(void) { pthread_mutex_lock(&g_up_mtx); up_flush_locked(); pthread_mutex_unlock(&g_up_mtx); }
+static int clear_uploading_cb(void *elem, void *user);
 static void up_drain_locked(void)
 {
     if (g_up_fault) {   /* batch never submitted (or submit failed): reap staging; entries die in get/evict */
@@ -1149,13 +1131,14 @@ static void up_drain_locked(void)
     vk_counted_wait(L.dev, 1, &L.up_fence, VK_TRUE, UINT64_MAX);
     vkResetFences(L.dev, 1, &L.up_fence);
     g_up_pending = 0;
-    for (int i = 0; i < L.cache_cap; ++i) if (L.cache_alive[i]) hive_entry(i)->uploading = 0;
+    wb_hive_foreach(&L.cache_hive, clear_uploading_cb, NULL);
     for (int i = 0; i < g_up_stage_n; ++i) {
         if (g_up_stage[i].sw)  { vkDestroyBuffer(L.dev, g_up_stage[i].sw, NULL);  vkFreeMemory(L.dev, g_up_stage[i].swm, NULL); }
         if (g_up_stage[i].sws) { vkDestroyBuffer(L.dev, g_up_stage[i].sws, NULL); vkFreeMemory(L.dev, g_up_stage[i].wsm, NULL); }
     }
     g_up_stage_n = 0;
 }
+static int clear_uploading_cb(void *elem, void *user) { (void) user; ((entry *) elem)->uploading = 0; return 0; }
 static void up_drain(void) { pthread_mutex_lock(&g_up_mtx); up_drain_locked(); pthread_mutex_unlock(&g_up_mtx); }
 static entry *cache_get_pinned(int64_t id) {
     pthread_mutex_lock(&g_cache_mtx);
@@ -3135,15 +3118,17 @@ void wubu_vk_stats(long *dispatches, long *resident_hits, long *uploads, double 
     if (dispatch_s) *dispatch_s = L.dispatch_s;
 }
 
+static int shutdown_entry_cb(void *elem, void *user) {
+    (void) user;
+    entry *ce = elem;
+    if (ce->w) { vkDestroyBuffer(L.dev, ce->w, NULL); vkFreeMemory(L.dev, ce->wm, NULL); }
+    if (ce->ws) { vkDestroyBuffer(L.dev, ce->ws, NULL); vkFreeMemory(L.dev, ce->wsm, NULL); }
+    return 0;
+}
 void wubu_vk_shutdown(void) {
     if (L.state != 1) { L.state = 0; return; }
     vkDeviceWaitIdle(L.dev);
-    for (int i = 0; i < L.cache_cap; ++i) {
-        if (!L.cache_alive[i]) continue;
-        entry *ce = hive_entry(i);
-        if (ce->w) { vkDestroyBuffer(L.dev, ce->w, NULL); vkFreeMemory(L.dev, ce->wm, NULL); }
-        if (ce->ws) { vkDestroyBuffer(L.dev, ce->ws, NULL); vkFreeMemory(L.dev, ce->wsm, NULL); }
-    }
+    wb_hive_foreach(&L.cache_hive, shutdown_entry_cb, NULL);
     L.cache_n = 0;
     if (L.act) { vkDestroyBuffer(L.dev, L.act, NULL); vkFreeMemory(L.dev, L.actm, NULL); }
     if (L.acts) { vkDestroyBuffer(L.dev, L.acts, NULL); vkFreeMemory(L.dev, L.actsm, NULL); }

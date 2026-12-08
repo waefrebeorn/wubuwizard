@@ -593,7 +593,7 @@ gguf_census: tools/gguf_census.c src/gguf_reader.c src/wubu_wall.c src/wubu_dequ
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections $^ -Wl,--gc-sections -o $@ $(LDFLAGS)
 
 inkling_gen: | $(SPV_BIN)
-inkling_gen: tools/inkling_gen.c src/wubu_iq2_panel.c src/wubu_q8_dot.c src/wubu_vk_lane.c src/in2_probe.c src/in2_moe.c src/in2_lane.c src/in2_dn.c src/in2_sliding.c src/in2_layer.c src/in2_phase.c src/in2_init.c src/in2_attn.c src/in2_quant.c src/in2_tensor.c src/in2_state.c src/wubu_k_repack.c src/dequant_iq2_xxs.c src/gguf_reader.c \
+inkling_gen: tools/inkling_gen.c src/wubu_iq2_panel.c src/wubu_q8_dot.c src/wubu_vk_lane.c src/wb_hive.c src/in2_probe.c src/in2_moe.c src/in2_lane.c src/in2_dn.c src/in2_sliding.c src/in2_layer.c src/in2_phase.c src/in2_init.c src/in2_attn.c src/in2_quant.c src/in2_tensor.c src/in2_state.c src/wubu_k_repack.c src/dequant_iq2_xxs.c src/gguf_reader.c \
              src/quantized_dot_generic.c \
              src/quantized_matmul.c src/wubu_dims.c src/wubu_dims_gpu_stub.c \
              src/wubu_act_quant.c \
@@ -736,8 +736,8 @@ test_rope_t2: tools/test_rope_t2.c $(MODEL_OBJ)
 # path shells out through wubu_spawn -- none of the three were in this target, so `make gen_text` (the generic engine's
 # entry point, the one that runs ANY architecture) had not linked for as long as those calls have existed.
 GEN_TEXT_EXTRA = src/wubu_tokenizer.o src/wubu_gguf_tokenizer.o src/wubu_topk.o src/wubu_spawn.o
-gen_text: tools/gen_text.c $(MODEL_OBJ) $(GEN_TEXT_EXTRA) src/wubu_vk_lane.o src/wubu_k_repack.o src/wubu_vk_gemm_i8.o src/wubu_act_quant.o
-	$(CC) $(CFLAGS) -o $@ tools/gen_text.c $(sort $(MODEL_OBJ) $(GEN_TEXT_EXTRA) src/wubu_vk_lane.o src/wubu_k_repack.o src/wubu_vk_gemm_i8.o src/wubu_act_quant.o) $(LDFLAGS) -lvulkan
+gen_text: tools/gen_text.c $(MODEL_OBJ) $(GEN_TEXT_EXTRA) src/wubu_vk_lane.o src/wb_hive.o src/wubu_k_repack.o src/wubu_vk_gemm_i8.o src/wubu_act_quant.o
+	$(CC) $(CFLAGS) -o $@ tools/gen_text.c $(sort $(MODEL_OBJ) $(GEN_TEXT_EXTRA) src/wubu_vk_lane.o src/wb_hive.o src/wubu_k_repack.o src/wubu_vk_gemm_i8.o src/wubu_act_quant.o) $(LDFLAGS) -lvulkan
 
 # CPU-only gen_text (recompiles wubu_model + wubu_moe without GPU_SUPPORT)
 gen_text_cpu: CFLAGS_FILTERED = $(filter-out -I/usr/local/cuda-13.1/include,$(CFLAGS))
@@ -769,8 +769,8 @@ run_bos: tools/run_bos.c $(MODEL_OBJ)
 gen_text_mtp: tools/gen_text_mtp.c $(MODEL_OBJ) $(GEN_TEXT_EXTRA) src/wubu_model_ckpt.o src/wubu_edit_burst.o
 	$(CC) $(CFLAGS) -o $@ $(filter %.c %.o,$^) $(LDFLAGS)
 
-gen_text_gpu: tools/gen_text.c $(MODEL_OBJ) $(GEN_TEXT_EXTRA) src/wubu_backend.o src/wubu_backend_cuda.o src/wubu_cuda_gemm.o src/wubu_kernel_backends.o src/wubu_model_gpuobj.o src/wubu_ssm_gpuobj.o src/wubu_moe_gpuobj.o src/wubu_dims_gpu.o src/wubu_vk_lane.o src/wubu_k_repack.o src/wubu_vk_gemm_i8.o src/wubu_act_quant.o $(CUDA_OBJ) $(GPU_OBJ)
-	$(CXX) $(CFLAGS) $(CUDA_INC) -DGPU_SUPPORT -o $@ tools/gen_text.c $(filter-out src/wubu_model.o src/wubu_ssm.o src/wubu_moe.o src/wubu_dims_gpu_stub.o,$(sort $(MODEL_OBJ) $(GEN_TEXT_EXTRA) src/wubu_backend.o src/wubu_backend_cuda.o src/wubu_cuda_gemm.o src/wubu_kernel_backends.o src/wubu_vk_lane.o src/wubu_k_repack.o src/wubu_vk_gemm_i8.o src/wubu_act_quant.o)) src/wubu_model_gpuobj.o src/wubu_ssm_gpuobj.o src/wubu_moe_gpuobj.o src/wubu_dims_gpu.o $(CUDA_OBJ) $(GPU_OBJ) $(LDFLAGS) $(CUDA_LIBS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lstdc++ -lvulkan
+gen_text_gpu: tools/gen_text.c $(MODEL_OBJ) $(GEN_TEXT_EXTRA) src/wubu_backend.o src/wubu_backend_cuda.o src/wubu_cuda_gemm.o src/wubu_kernel_backends.o src/wubu_model_gpuobj.o src/wubu_ssm_gpuobj.o src/wubu_moe_gpuobj.o src/wubu_dims_gpu.o src/wubu_vk_lane.o src/wb_hive.o src/wubu_k_repack.o src/wubu_vk_gemm_i8.o src/wubu_act_quant.o $(CUDA_OBJ) $(GPU_OBJ)
+	$(CXX) $(CFLAGS) $(CUDA_INC) -DGPU_SUPPORT -o $@ tools/gen_text.c $(filter-out src/wubu_model.o src/wubu_ssm.o src/wubu_moe.o src/wubu_dims_gpu_stub.o,$(sort $(MODEL_OBJ) $(GEN_TEXT_EXTRA) src/wubu_backend.o src/wubu_backend_cuda.o src/wubu_cuda_gemm.o src/wubu_kernel_backends.o src/wubu_vk_lane.o src/wb_hive.o src/wubu_k_repack.o src/wubu_vk_gemm_i8.o src/wubu_act_quant.o)) src/wubu_model_gpuobj.o src/wubu_ssm_gpuobj.o src/wubu_moe_gpuobj.o src/wubu_dims_gpu.o $(CUDA_OBJ) $(GPU_OBJ) $(LDFLAGS) $(CUDA_LIBS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lstdc++ -lvulkan
 
 test_tok_debug: tools/test_tok_debug.c src/wubu_tokenizer.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
@@ -1785,25 +1785,25 @@ attn_qkv_test: tools/attn_qkv_test.c src/wubu_attn_qkv.c src/wubu_attn_prep.c sr
 # Crossover probe: activations per dispatch at which the card beats the CPU (Q6_K, synthetic weights).
 # The oracle (in2_dot_q6k_f32) lives in gguf_reader.c, which pulls a dependency graph this probe does not use.
 # -ffunction-sections + --gc-sections drop the unreferenced functions instead of dragging in the whole engine.
-block_iso: tools/block_iso.c src/wubu_vk_lane.c src/wubu_k_repack.c src/wubu_dequant_fp4.c src/gguf_reader.c src/wubu_iq_c11.c
+block_iso: tools/block_iso.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/wubu_dequant_fp4.c src/gguf_reader.c src/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -g -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan
 
-vk_xover: tools/vk_xover.c src/wubu_vk_lane.c src/wubu_k_repack.c src/wubu_dequant_fp4.c src/gguf_reader.c src/wubu_iq_c11.c
+vk_xover: tools/vk_xover.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/wubu_dequant_fp4.c src/gguf_reader.c src/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan
 
-vk_q8_bench: tools/vk_q8_bench.c src/wubu_vk_lane.c src/wubu_k_repack.c src/wubu_dequant_fp4.c src/gguf_reader.c src/wubu_iq_c11.c
+vk_q8_bench: tools/vk_q8_bench.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/wubu_dequant_fp4.c src/gguf_reader.c src/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan
 
-vk_group_lane_test: tools/vk_group_lane_test.c src/wubu_vk_lane.c src/wubu_k_repack.c src/wubu_dequant_fp4.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/dequant_iq2_xxs.c src/wubu_act_quant.c src/wubu_vk_gemm_i8.c src/wubu_iq_c11.c
+vk_group_lane_test: tools/vk_group_lane_test.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/wubu_dequant_fp4.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/dequant_iq2_xxs.c src/wubu_act_quant.c src/wubu_vk_gemm_i8.c src/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan
 
-test_iq2_gemm_m: tools/test_iq2_gemm_m.c src/wubu_vk_lane.c src/wubu_k_repack.c src/wubu_dequant_fp4.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/dequant_iq2_xxs.c src/wubu_act_quant.c src/wubu_vk_gemm_i8.c src/wubu_iq_c11.c
+test_iq2_gemm_m: tools/test_iq2_gemm_m.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/wubu_dequant_fp4.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/dequant_iq2_xxs.c src/wubu_act_quant.c src/wubu_vk_gemm_i8.c src/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
-test_iq_np: tools/test_iq_np.c src/wubu_vk_lane.c src/wubu_k_repack.c src/wubu_dequant_fp4.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/dequant_iq2_xxs.c src/wubu_act_quant.c src/wubu_vk_gemm_i8.c src/wubu_iq_c11.c
+test_iq_np: tools/test_iq_np.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/wubu_dequant_fp4.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/dequant_iq2_xxs.c src/wubu_act_quant.c src/wubu_vk_gemm_i8.c src/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
-test_nvfp4_f32: tools/test_nvfp4_f32.c src/wubu_vk_lane.c src/wubu_k_repack.c src/wubu_dequant_fp4.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/dequant_iq2_xxs.c src/wubu_act_quant.c src/wubu_vk_gemm_i8.c src/wubu_iq_c11.c
+test_nvfp4_f32: tools/test_nvfp4_f32.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/wubu_dequant_fp4.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/dequant_iq2_xxs.c src/wubu_act_quant.c src/wubu_vk_gemm_i8.c src/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
-test_iq_guact: tools/test_iq_guact.c src/wubu_vk_lane.c src/wubu_k_repack.c src/wubu_dequant_fp4.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/dequant_iq2_xxs.c src/wubu_act_quant.c src/wubu_vk_gemm_i8.c src/wubu_iq_c11.c
+test_iq_guact: tools/test_iq_guact.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/wubu_dequant_fp4.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/dequant_iq2_xxs.c src/wubu_act_quant.c src/wubu_vk_gemm_i8.c src/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
 test_nvfp4: tools/test_nvfp4_audit.c src/wubu_dequant_fp4.c
@@ -1820,7 +1820,7 @@ shaders/mul_mm_i8.spv: shaders/mul_mm_i8.comp
 
 test_kv_dualslot: tools/test_kv_dualslot.c src/wubu_kv_dualslot.c include/wubu_kv_dualslot.h
 	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_dualslot.c src/wubu_kv_dualslot.c -lm
-test_kv_snap: tools/test_kv_snap.c src/wubu_iq2_panel.c src/wubu_q8_dot.c src/wubu_vk_lane.c src/in2_probe.c src/in2_moe.c src/in2_lane.c src/in2_dn.c src/in2_sliding.c src/in2_layer.c src/in2_phase.c src/in2_init.c src/in2_attn.c src/in2_quant.c src/in2_tensor.c src/in2_state.c src/wubu_k_repack.c src/dequant_iq2_xxs.c src/gguf_reader.c \
+test_kv_snap: tools/test_kv_snap.c src/wubu_iq2_panel.c src/wubu_q8_dot.c src/wubu_vk_lane.c src/wb_hive.c src/in2_probe.c src/in2_moe.c src/in2_lane.c src/in2_dn.c src/in2_sliding.c src/in2_layer.c src/in2_phase.c src/in2_init.c src/in2_attn.c src/in2_quant.c src/in2_tensor.c src/in2_state.c src/wubu_k_repack.c src/dequant_iq2_xxs.c src/gguf_reader.c \
              src/quantized_dot_generic.c \
              src/quantized_matmul.c src/wubu_dims.c src/wubu_dims_gpu_stub.c \
              src/wubu_act_quant.c \
@@ -1899,7 +1899,7 @@ moe_group_gate: moe_group_test
 # Fits the Vulkan lane's per-dispatch cost: t = a + b*N, from N calls of one resident Q8_0 matvec.
 # Answers "is this lane dispatch-bound?" with a measured constant instead of wall-minus-counter.
 # Run with IN2_VK=1 (the gate that lets Q8_0 reach the card); exits 77 when the lane declines.
-VKD_SRC = tools/vk_dispatch_probe.c src/wubu_vk_lane.c src/wubu_k_repack.c src/dequant_iq2_xxs.c src/gguf_reader.c \
+VKD_SRC = tools/vk_dispatch_probe.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/dequant_iq2_xxs.c src/gguf_reader.c \
           src/wubu_iq2_panel.c src/wubu_q8_dot.c src/wubu_dequant_fp4.c src/wubu_affinity.c src/wubu_act_quant.c \
           src/quantized_dot_generic.c src/wubu_dims.c src/wubu_wall.c src/wubu_iq_c11.c src/wubu_dims_gpu_stub.c
 vk_dispatch_probe: $(VKD_SRC) include/wubu_vk_lane.h
