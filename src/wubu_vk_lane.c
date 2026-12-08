@@ -352,6 +352,7 @@ static long g_ready_calls, g_ready_inits;   /* how many ready() calls actually e
 static unsigned long long g_lane_threads;   /* one bit per omp thread that entered the lane */
 static _Thread_local double g_iq_checks;    /* the validation block: slot lookup, bounds, IQ_ELEMS, getenv */
 static _Thread_local double g_up_s; static size_t g_up_b; static long g_up_n;   /* weight residency uploads */
+static void iq_pool_init(void);
 int wubu_vk_ready(void) {
     __atomic_fetch_add(&g_ready_calls, 1, __ATOMIC_RELAXED);
     if (L.state) return L.state == 1;
@@ -658,6 +659,9 @@ int wubu_vk_ready(void) {
                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &L.dxq, &L.dxqm, NULL)) return 0;
 
     (void) have_idp;
+    /* iq_pool_init NOT called here: ready() can run under g_vk_lane_mtx (first touch inside a lane
+     * wrapper), and pool init takes that mutex for act_ready -- self-deadlock. Checkout inits instead,
+     * before the wrapper takes the lane lock. */
     L.state = 1;
     return 1;
 }
@@ -876,6 +880,7 @@ static void iq_ctx_destroy(iq_ctx_t *cx) {
 }
 
 static pthread_mutex_t g_ctx_init_mtx = PTHREAD_MUTEX_INITIALIZER;   /* first-touch ctx creation serialises (driver segfaults on concurrent buf_make) */
+static iq_ctx_t *iq_ctx_create(void);
 static iq_ctx_t *iq_ctx_get(void) {
     iq_ctx_t *cx = g_iq_ctx;
     if (cx) return cx;
@@ -885,7 +890,13 @@ static iq_ctx_t *iq_ctx_get(void) {
     pthread_mutex_lock(&g_ctx_init_mtx);
     cx = g_iq_ctx;
     if (cx) { pthread_mutex_unlock(&g_ctx_init_mtx); return cx; }
-    cx = (iq_ctx_t *) calloc(1, sizeof(iq_ctx_t));
+    cx = iq_ctx_create();
+    if (cx) g_iq_ctx = cx;
+    pthread_mutex_unlock(&g_ctx_init_mtx);
+    return cx;
+}
+static iq_ctx_t *iq_ctx_create(void) {
+    iq_ctx_t *cx = (iq_ctx_t *) calloc(1, sizeof(iq_ctx_t));
     if (!cx) return NULL;
     /* Sizing to the iq contract, not the shared buffers': act holds MAX_POS positions of int8 words
      * (MAX_IN/4 words each) == MAX_IN*MAX_POS bytes, and equally 64 positions of f32 (the a32 path
@@ -927,14 +938,12 @@ static iq_ctx_t *iq_ctx_get(void) {
         dpi.maxSets = 512; dpi.poolSizeCount = 1; dpi.pPoolSizes = &psz;
         if (vkCreateDescriptorPool(L.dev, &dpi, NULL, &cx->dpool) != VK_SUCCESS) goto fail;
     }
-    g_iq_ctx = cx;
-    pthread_mutex_unlock(&g_ctx_init_mtx);
     return cx;
 fail:
     iq_ctx_destroy(cx);
-    pthread_mutex_unlock(&g_ctx_init_mtx);
     return NULL;
 }
+
 
 /* Per-thread matvec contexts (IN2_MV_CTX): the matvec/bt paths recorded into the SHARED
  * L.cb/staging under g_vk_lane_mtx, so OMP worker threads serialised whole visits (worker
@@ -2738,6 +2747,47 @@ static int wubu_vk_matvec_locked(int64_t tensor_id, const void *rows, int ty, in
 static int iq_ctx_chain_ensure(iq_ctx_t *cx);
 static VkDescriptorSet iq_ctx_qds(iq_ctx_t *cx, const entry *e);
 static int act_ready(void);
+
+/* ---- iq_ctx POOL (worker-safe dn contexts) ----------------------------------------------------
+ * First-touch iq_ctx creation from OMP workers deadlocked batch prefill: the holder wedged inside a
+ * driver allocation under g_ctx_init_mtx while every other thread queued on it (gdb-verified).
+ * The pool is created ONCE at lane ready() (serial, no submissions in flight), then checked out /
+ * returned by pointer -- workers never allocate. Exhaustion declines to the shared path. */
+#define WUBU_IQ_POOL 32
+static iq_ctx_t *g_iq_pool[WUBU_IQ_POOL];
+static int g_iq_pool_n, g_iq_pool_tried;
+static pthread_mutex_t g_iq_pool_mtx = PTHREAD_MUTEX_INITIALIZER;
+static void iq_pool_init(void) {
+    pthread_mutex_lock(&g_iq_pool_mtx);
+    if (g_iq_pool_tried) { pthread_mutex_unlock(&g_iq_pool_mtx); return; }
+    g_iq_pool_tried = 1;
+    pthread_mutex_lock(&g_vk_lane_mtx);   /* act_ready under the lane mutex (existing discipline) */
+    const int aok = act_ready();
+    pthread_mutex_unlock(&g_vk_lane_mtx);
+    if (!aok) return;
+    for (int i = 0; i < WUBU_IQ_POOL; ++i) {
+        iq_ctx_t *cx = iq_ctx_create();
+        if (!cx) break;
+        if (!iq_ctx_chain_ensure(cx)) { iq_ctx_destroy(cx); break; }
+        g_iq_pool[g_iq_pool_n++] = cx;   /* pool mutex held across init loop (checkout blocks briefly) */
+    }
+    pthread_mutex_unlock(&g_iq_pool_mtx);
+    fprintf(stderr, "vk-iq-pool: %d contexts pre-created\n", g_iq_pool_n);
+}
+static iq_ctx_t *iq_pool_checkout(void) {
+    if (!wubu_vk_ready()) return NULL;   /* device not up (batch first-touch): shared path/inner handles ready */
+    if (!g_iq_pool_tried) iq_pool_init();   /* lazy, serialized; safe here: wrapper has not taken the lane lock yet */
+    pthread_mutex_lock(&g_iq_pool_mtx);
+    iq_ctx_t *cx = g_iq_pool_n > 0 ? g_iq_pool[--g_iq_pool_n] : NULL;
+    pthread_mutex_unlock(&g_iq_pool_mtx);
+    return cx;
+}
+static void iq_pool_return(iq_ctx_t *cx) {
+    if (!cx) return;
+    pthread_mutex_lock(&g_iq_pool_mtx);
+    if (g_iq_pool_n < WUBU_IQ_POOL) g_iq_pool[g_iq_pool_n++] = cx;
+    pthread_mutex_unlock(&g_iq_pool_mtx);
+}
 static int wubu_vk_q20_group_m_inner(int64_t id, const void *rows, int n_rows_total, int n_in,
                         const int *idx, int n_exps, int n_out, int n_pos,
                         const float *xs, float *ys, int ty, iq_ctx_t *cx);
@@ -2748,21 +2798,19 @@ int wubu_vk_q20_group_m(int64_t id, const void *rows, int n_rows_total, int n_in
     /* Per-thread ctx path (default on): parallel expert-loop calls stop serializing on the lane
      * mutex. Declines to the shared path when the ctx staging cannot hold the shape or a deferred
      * visit is outstanding on this thread. */
-    /* OMP-parallel callers (batch expert loop) take the SHARED path: ctx first-touch from worker threads
-     * deadlocks -- every thread piles onto g_ctx_init_mtx while the holder wedges inside a driver allocation
-     * under it (gdb-verified 2026-12-08: 15 threads, all futex on g_ctx_init_mtx, holder inside glcore).
-     * Serial contexts (decode IN2_VK_DN) keep the ctx win. */
-    if (!getenv("IN2_NO_DN_CTX") && !omp_in_parallel() && xs && ys && n_exps > 0 && n_pos > 0 && n_in > 0 && n_out > 0 &&
+    /* Pool ctx (pre-created at ready()): worker-safe, no first-touch allocations in parallel contexts.
+     * Exhaustion declines to the shared path below. */
+    if (!getenv("IN2_NO_DN_CTX") && xs && ys && n_exps > 0 && n_pos > 0 && n_in > 0 && n_out > 0 &&
         (size_t) n_exps * (size_t) n_pos * (size_t) n_in <= (size_t) VK_LANE_MAX_EXPS * (size_t) VK_LANE_MAX_IN &&
         (size_t) n_exps * (size_t) n_pos * (size_t) n_in <= (size_t) VK_LANE_MAX_IN * (VK_LANE_MAX_POS / 4) &&
         (size_t) n_exps * (size_t) n_pos * (size_t) n_out <= (size_t) VK_LANE_MAX_OUT) {
-        iq_ctx_t *cx = iq_ctx_get();
-        /* chain_ensure allocates act_ds from A.dsl, which only act_ready() creates (moe_chain calls it
-         * at entry; this path never did -- NULL layout segfaulted in the driver). */
-        int act_ok = 0;
-        if (cx) { pthread_mutex_lock(&g_vk_lane_mtx); act_ok = act_ready(); pthread_mutex_unlock(&g_vk_lane_mtx); }
-        if (act_ok && cx && !cx->pending && !t_iq_hold && iq_ctx_chain_ensure(cx))
-            return wubu_vk_q20_group_m_inner(id, rows, n_rows_total, n_in, idx, n_exps, n_out, n_pos, xs, ys, ty, cx);
+        iq_ctx_t *cx = iq_pool_checkout();
+        if (cx && !cx->pending && !t_iq_hold) {
+            const int rc = wubu_vk_q20_group_m_inner(id, rows, n_rows_total, n_in, idx, n_exps, n_out, n_pos, xs, ys, ty, cx);
+            iq_pool_return(cx);
+            return rc;
+        }
+        if (cx) iq_pool_return(cx);
     }
     pthread_mutex_lock(&g_vk_lane_mtx);
     t_iq_hold = 1;
@@ -3473,6 +3521,7 @@ static int iq_ctx_chain_ensure(iq_ctx_t *cx) {
         }
         vkUpdateDescriptorSets(L.dev, 3, wr, 0, NULL);
     }
+    pthread_mutex_unlock(&g_ctx_init_mtx);
     return 1;
 }
 
