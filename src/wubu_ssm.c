@@ -1267,21 +1267,43 @@ void wubu_gqa_forward(const float *x, int B, int T,
         return;
     }
     
-    // Step 1: Q + gate fused projection — batched for all N tokens
-    // Weight read ONCE from RAM via quantized_matmul_batched
-    quantized_matmul_batched(x,
-        w->attn_q_weight_q, w->attn_q_weight_type,
-        d_model, q_dim * 2, 0, N, Q_full);
-    
-    // Extract gate from Q_full — INTERLEAVED per-head layout:
-    // Q_full layout: [Q_h0(256) | gate_h0(256) | Q_h1(256) | gate_h1(256) | ...]
-    for (int s = 0; s < N; s++) {
-        int q_offset = s * q_dim * 2;
-        for (int h = 0; h < n_q_heads; h++) {
-            for (int j = 0; j < head_dim; j++) {
-                int qf_idx = q_offset + h * (2 * head_dim) + head_dim + j;
-                int g_idx  = s * q_dim + h * head_dim + j;
-                gate[g_idx] = Q_full[qf_idx];
+    // Step 1: Q + gate projections — batched for all N tokens.
+    // Trunk layers fuse gate rows into attn_q (interleaved per head); qwen4exp
+    // blk.40 ships gate as a SEPARATE tensor and attn_q carries Q only. The
+    // fused read past a Q-only tensor was the MTP draft's systematic error.
+    const int sep_gate = (w->attn_gate_weight_q != NULL);
+    static int gate_blocked_env = -1;
+    if (gate_blocked_env < 0) gate_blocked_env = getenv("GQA_GATE_BLOCKED") != NULL;
+    const int gate_blocked = gate_blocked_env || w->attn_gate_blocked;
+    if (sep_gate) {
+        quantized_matmul_batched(x,
+            w->attn_q_weight_q, w->attn_q_weight_type,
+            d_model, q_dim, 0, N, Q_full);
+        quantized_matmul_batched(x,
+            w->attn_gate_weight_q, w->attn_gate_weight_type,
+            d_model, q_dim, 0, N, gate);
+    } else {
+        quantized_matmul_batched(x,
+            w->attn_q_weight_q, w->attn_q_weight_type,
+            d_model, q_dim * 2, 0, N, Q_full);
+
+        // Extract gate from Q_full — INTERLEAVED per-head layout by default:
+        // [Q_h0(256) | gate_h0(256) | Q_h1(256) | gate_h1(256) | ...]
+        // GQA_GATE_BLOCKED=1: blocked layout [Q(4096) | gate(4096)] instead.
+        if (gate_blocked) {
+            const int goff = w->attn_gate_swapped ? 0 : q_dim;
+            for (int s = 0; s < N; s++)
+                memcpy(gate + (size_t)s * q_dim, Q_full + (size_t)s * q_dim * 2 + goff, (size_t)q_dim * sizeof(float));
+        } else {
+            for (int s = 0; s < N; s++) {
+                int q_offset = s * q_dim * 2;
+                for (int h = 0; h < n_q_heads; h++) {
+                    for (int j = 0; j < head_dim; j++) {
+                        int qf_idx = q_offset + h * (2 * head_dim) + head_dim + j;
+                        int g_idx  = s * q_dim + h * head_dim + j;
+                        gate[g_idx] = Q_full[qf_idx];
+                    }
+                }
             }
         }
     }
@@ -1346,11 +1368,19 @@ void wubu_gqa_forward(const float *x, int B, int T,
     // Extract Q only (skip the gate values) for normalization
     float *Q_only = (float *)malloc(N * q_dim * sizeof(float));
     if (!Q_only) { free(Q_full); free(gate); free(K); free(V); free(Q_norm); free(K_norm); free(attn_out); return; }
-    for (int s = 0; s < N; s++) {
-        int q_offset = s * q_dim * 2;
-        for (int h = 0; h < n_q_heads; h++) {
-            for (int j = 0; j < head_dim; j++) {
-                Q_only[s * q_dim + h * head_dim + j] = Q_full[q_offset + h * (2 * head_dim) + j];
+    if (sep_gate) {
+        memcpy(Q_only, Q_full, (size_t)N * q_dim * sizeof(float));   /* contiguous [s][h][j] */
+    } else if (gate_blocked) {
+        const int qoff = w->attn_gate_swapped ? q_dim : 0;
+        for (int s = 0; s < N; s++)
+            memcpy(Q_only + (size_t)s * q_dim, Q_full + (size_t)s * q_dim * 2 + qoff, (size_t)q_dim * sizeof(float));
+    } else {
+        for (int s = 0; s < N; s++) {
+            int q_offset = s * q_dim * 2;
+            for (int h = 0; h < n_q_heads; h++) {
+                for (int j = 0; j < head_dim; j++) {
+                    Q_only[s * q_dim + h * head_dim + j] = Q_full[q_offset + h * (2 * head_dim) + j];
+                }
             }
         }
     }
@@ -1397,7 +1427,7 @@ void wubu_gqa_forward(const float *x, int B, int T,
         
         for (int b = 0; b < B; b++) {
             for (int t = 0; t < T; t++) {
-                float pos = (float)(b * T + t);
+                float pos = (float)(cache_len + b * T + t);   /* absolute: decode tokens must rotate by their true position */
                 float pos_scale = pos * scale_factor;
                 
                 // Apply to all Q heads — fully parallel
@@ -1564,8 +1594,13 @@ void wubu_gqa_forward(const float *x, int B, int T,
                 if (t_k < cache_len) {
                     int64_t off0 = (int64_t)t_k * n_kv_heads + 0;
                     int64_t off1 = (int64_t)t_k * n_kv_heads + 1;
-                    kv_cache_read_head(k_cache, off0 * head_dim, k_buf0, head_dim);
-                    kv_cache_read_head(k_cache, off1 * head_dim, k_buf1, head_dim);
+                    if (w->cache_f32) {
+                        memcpy(k_buf0, (const float *)k_cache + off0 * head_dim, head_dim * sizeof(float));
+                        memcpy(k_buf1, (const float *)k_cache + off1 * head_dim, head_dim * sizeof(float));
+                    } else {
+                        kv_cache_read_head(k_cache, off0 * head_dim, k_buf0, head_dim);
+                        kv_cache_read_head(k_cache, off1 * head_dim, k_buf1, head_dim);
+                    }
                     k0 = k_buf0; k1 = k_buf1;
                 } else {
                     int new_idx = t_k - cache_len;
@@ -1635,7 +1670,8 @@ void wubu_gqa_forward(const float *x, int B, int T,
                     const float *v_vec;
                     if (t_k < cache_len) {
                         int64_t off = (int64_t)t_k * n_kv_heads + h_kv;
-                        kv_cache_read_head(v_cache, off * head_dim, v_buf, head_dim);
+                        if (w->cache_f32) memcpy(v_buf, (const float *)v_cache + off * head_dim, head_dim * sizeof(float));
+                        else kv_cache_read_head(v_cache, off * head_dim, v_buf, head_dim);
                         v_vec = v_buf;
                     } else {
                         int new_idx = t_k - cache_len;
@@ -1686,7 +1722,16 @@ void wubu_gqa_forward(const float *x, int B, int T,
     }
     float *gate_sig = (float *)malloc(N * q_dim * sizeof(float));
     if (!gate_sig) { free(gate_sig); free(Q_full); free(gate); free(K); free(V); free(Q_norm); free(K_norm); free(attn_out); return; }
-    wubu_sigmoid(N * q_dim, gate, gate_sig);
+    if (getenv("MTP_GQA_DBG")) {
+        double sg = 0, sg2 = 0, mn = 1e30, mx = -1e30;
+        for (int i = 0; i < N * q_dim; i++) { double v = gate[i]; sg += v; sg2 += v*v; if (v < mn) mn = v; if (v > mx) mx = v; }
+        double sv = 0; for (int i = 0; i < N * kv_dim; i++) sv += (double)V[i]*V[i];
+        double sq = 0; for (int i = 0; i < N * q_dim; i++) sq += (double)Q_full[i]*Q_full[i];
+        fprintf(stderr, "GQADBG gate mean=%.3f rms=%.3f min=%.2f max=%.2f | V_rms=%.3f Qfull_rms=%.3f\n",
+                sg/(N*q_dim), sqrt(sg2/(N*q_dim)), mn, mx, sqrt(sv/(N*kv_dim)), sqrt(sq/(N*q_dim*2)));
+    }
+    if (w->attn_gate_off || getenv("GQA_NOGATE")) { for (int i = 0; i < N * q_dim; i++) gate_sig[i] = 1.0f; }
+    else wubu_sigmoid(N * q_dim, gate, gate_sig);
 
     for (int i = 0; i < N * q_dim; i++) {
         attn_out[i] *= gate_sig[i];
@@ -1728,8 +1773,13 @@ void wubu_gqa_forward(const float *x, int B, int T,
     
     // Copy K_norm and V to output buffers for KV cache (stored as F16 if enabled)
     if (k_out && v_out) {
-        kv_cache_write_head(k_out, 0, K_norm, N * kv_dim);
-        kv_cache_write_head(v_out, 0, V, N * kv_dim);
+        if (w->cache_f32) {
+            memcpy(k_out, K_norm, (size_t)N * kv_dim * sizeof(float));
+            memcpy(v_out, V, (size_t)N * kv_dim * sizeof(float));
+        } else {
+            kv_cache_write_head(k_out, 0, K_norm, N * kv_dim);
+            kv_cache_write_head(v_out, 0, V, N * kv_dim);
+        }
     }
     
     free(Q_full);

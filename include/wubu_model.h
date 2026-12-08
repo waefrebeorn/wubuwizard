@@ -267,6 +267,14 @@ typedef struct mtp_head_t {
     // eh_proj weight (F32 dequantized): concat([h_norm | e_norm], dim=4096) → [2048]
     float *nextn_eh_proj_f32;   // [4096, 2048] F32
     int64_t nextn_eh_proj_dim;         // 4096 (concat dim)
+
+    /* Qwen4exp blk.40 HC mixes (NULL on the qwen3next flat path): llama graph_mtp
+     * wraps blk.40's attn/ffn in hc_mix/hc_combine over the [d][hc] residual. */
+    float *hc_attn_norm, *hc_attn_down_inject, *hc_attn_up;
+    float *hc_ffn_norm, *hc_ffn_down_inject, *hc_ffn_up;
+    int64_t hc_attn_lr, hc_ffn_lr;
+    float *res_hc;              /* [d_model*hc] chained draft residual (llama t_h_nextn) */
+    int res_valid;
     
     // Blk.40 (a full GQA+MoE layer)
     wubu_layer_t blk40;
@@ -354,6 +362,8 @@ typedef struct wubu_model_t {
     
     // Last hidden state capture (for MTP: set to a [D_MODEL] buffer before forward)
     float *save_last_hidden;
+    // All-positions HC stream capture (MTP draft KV process-fill: [N][hc*d_model])
+    float *save_all_hidden;
 
     // GPU acceleration context (opaque pointer, managed by wubu_model_gpu.cu)
     // When non-NULL, GQA layers run on GPU via chunked attention.
@@ -552,11 +562,13 @@ bool wubu_mtp_load(mtp_head_t *mtp, const char *mtp_gguf_path,
                    gguf_ctx *main_ctx, const uint8_t *main_blob);
 
 // MTP: Draft forward — predict next tokens from last hidden state
-// x: [D_MODEL] — last hidden state from main model (layer 39 output, post-residual)
+// x: trunk residual streams [D_MODEL*hc] (qwen4exp HC) or [D_MODEL] (flat), or
+// NULL to continue the chained draft residual from the previous call (res_hc).
 // token_embd: [B, D_MODEL] — embeddings of candidate continuation tokens
 // B: number of draft candidates to evaluate
 // logits_out: [B, vocab_size] — output logits for each candidate
 // Returns: number of tokens consumed from token_embd (for KV cache tracking)
+void wubu_mtp_rewind(mtp_head_t *mtp, int len);   /* truncate draft KV cache + chain */
 int wubu_mtp_draft_forward(wubu_model_t *model,
                            const float *x,
                            const float *token_embd, int B,

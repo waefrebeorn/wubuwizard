@@ -119,6 +119,17 @@ typedef struct gqa_layer_weights {
     int lazy_dtype;
     const uint8_t *attn_output_weight_q;   // raw Q5_K
     int attn_output_weight_type;
+    /* Separate gate projection (qwen4exp blk.40: attn_q carries Q only, gate is
+     * its own tensor). NULL = fused gate rows inside attn_q (trunk layers). */
+    const uint8_t *attn_gate_weight_q;
+    int attn_gate_weight_type;
+    int attn_gate_blocked;   /* Q/gate rows blocked [Q|gate] instead of interleaved
+                              * per head (set for qwen4exp blk.40 export; trunk = 0) */
+    int attn_gate_swapped;   /* blocked layout with gate FIRST [gate|Q] (diagnostic) */
+    int attn_gate_off;       /* gate bypassed (sigmoid:=1) for this layer (diagnostic) */
+    int cache_f32;           /* KV cache stored raw F32 instead of compile-time Q4_0
+                              * (blk.40 draft cache: llama draft KV is f16; Q4_0
+                              * quantization poisoned draft attention scores) */
     
     // Q/K norms
     float *attn_q_norm_weight;  // [GQA_HEAD_DIM] = [256]

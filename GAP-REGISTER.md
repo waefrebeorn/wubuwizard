@@ -849,3 +849,27 @@ Next absorbables: MTP-head drafting in inkling_gen (measured 75% acceptance peer
 - Rungs next: 128K, 256K (planner FIT claims 262144).
 - Basalt (peer): Mini NVFP4 pack (19.6GB, sha matches) plans 2766/3072 experts in RAM + 2.28GiB on-card at ctx8192 on this 8GB card; run in progress.
 - MTP spike: gen_text_mtp bit-rotted (wubu_mtp_load blob path dead; heap corruption on our GGUF after recipe link fixes). MTP port into inkling2 lineage remains the absorbable (colibri measured 75% acceptance on identical GGUF).
+
+## CORRECTION 2026-12-07 (arch attribution)
+- inkling_gen = Inkling2-arch engine ONLY (wubu_inkling2_load resolves Inkling2 families; default model = Inkling-2-Mini). It has NEVER loaded Qwen4-35B (probe_qwen4exp fills cfg, load fails: all Inkling2 families missing in the qwen4exp file). All "DEF32-IDENTICAL"/Vulkan parity/32K-ctx results this session are INKLING-2-MINI (744 tensors, vocab 200058 -- see /tmp/ink8cpu.log header), not Qwen4.
+- Qwen4-35B runs in the OLD lineage (gen_text / wubu_model.c, bd1c93d5 G2 fixes). MTP draft_forward + gen_text_mtp live there too. MTP port target = gen_text, not inkling_gen.
+- 32K-token resident proof stands (Inkling-2-Mini, IN2_KV_POS=32768, EXIT=0) -- arch label corrected, measurement unchanged.
+- Colibri Qwen4 run and Basalt Mini NVFP4 run unaffected (external engines, verified separately).
+
+## MODEL TIERS + RAM SWAP (2026-12-07, @witcheer tool-call bench post 2130044679970566182)
+User directive: tiered models, fast swap in system RAM, for wubuwizard agentic flow in tandem with wubuos + slermes.
+- Tier table (tool-call accuracy, RTX 5090 measurements): 8GB Ornith-1.5-9B Q4_K_M; 12GB Qwen3.8-27B UD-IQ2_XXS + Inkling-2-Mini UD-IQ2_XXS (on disk here); 16GB Qwen3.8-27B UD-IQ3_XXS + Mini UD-Q3_K_XL. Caveling-2-Mini: -52.8% reasoning tokens vs Mini at equal accuracy (249 vs 256/300).
+- Swap: models live in page cache (93G RAM); VRAM tier selects quant; hive/slab residency pages experts (Basalt pattern proven GEN=0 on this 8G box). Fast swap = mmap + resident set, no re-download.
+- Engine gap: Ornith arch=qwen35 dense — not wired in gen_text lineage yet (llama.cpp/colibri run it); download queued for tier-1 local proof.
+
+## G16 EXTERNAL VALIDATION (2026-12-07, @yu_ichi_suzuki post 2129932068402741601)
+Independent PHOTON-like implementation on Inkling-2-Small with frozen 594B weights: trained compression adapters on the 8 full-attention layers only (same 8 visits our shadow solver targets), raw KV -> SSD, compressed copy resident, decompress on demand in-GPU. Adapter fully off <=9216 tokens (bit-identical stock output); needle-in-haystack 5/5 at 32K/64K/128K/256K including after cache restore; 1M tokens x3 parallel over 4x128GB. Design confirmations for G16: per-full-visit selectivity, threshold-off contract, SSD tier for raw KV. Missing in ours: needle gate (have 32K prefill EXIT=0 + wired-read token-identity gen8 only), GPU-side decompress (ours composes host-side parent slots), SSD tier wiring (module gated, not wired into shadow store).
+
+## MTP 1207 HEAD UPDATE (2026-12-07, @bebuu_ai post 2129966533640331374)
+Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-33); SC117 synced GGUF quants via exact blk.40 graft (e45bb952). Local UD-IQ2_XXS (Dec 4) predates it. A/B plan: run gen_text_mtp spike vs updated unsloth UD-IQ2_XXS shard-1; Colibri's 75% on the OLD file proves our draft math still has an error independent of head vintage.
+
+## MTP PORT STATUS 2026-12-07 (gen_text_mtp, old lineage)
+- Working: HC-correct blk.40 draft (eh/hn/enorm/hc_mix/gate interleaved/moe/head), process-fill draft KV (llama process() semantics: every forwarded token gets a blk.40 KV entry paired with previous-position target streams), F32 draft KV cache (Q4_0 cache quantization measurably poisoned draft attention), rope absolute positions (trunk-wide fix), PLE tokens, quantized-lazy embeddings.
+- Measured (32 tok, "The capital of France is", temp0): draft0 acceptance ~52%; both-accepted 5/20 attempts (25%) with draft=2; coherent main text. Llama.cpp oracle on same GGUF: 19/35 draft tokens (54%).
+- EMA cyclic correction OFF by default (opt-in MTP_CORR): measured harmful (1 vs 5 both-accepted).
+- Open: draft1 ranks still degrade vs llama (remaining delta: quantized_matmul activation-quantization noise ~7% on attn/ffn outputs vs llama ggml kernels; 1207 head A/B pending).

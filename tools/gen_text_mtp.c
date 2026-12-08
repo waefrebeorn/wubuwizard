@@ -57,11 +57,24 @@ static void get_embd(wubu_model_t *mdl, int token, float *out, FILE *emb_file) {
         fseek(emb_file, (long long)token * D * sizeof(float), SEEK_SET);
         size_t n = fread(out, sizeof(float), D, emb_file);
         if (n != (size_t)D) memset(out, 0, D * sizeof(float));
-    } else if (mdl->token_embd) {
-        memcpy(out, mdl->token_embd + (long long)token * D, D * sizeof(float));
-    } else {
-        memset(out, 0, D * sizeof(float));
+        return;
     }
+    /* Quantized-lazy GGUF embeddings (IQ2_XXS token_embd): the old code only
+     * handled an eager f32 buffer, so quantized models silently got ZEROS
+     * (the '!!!!' degeneration). The model API owns the quantized row read. */
+    if (!wubu_model_embed_token(mdl, token, out))
+        memset(out, 0, D * sizeof(float));
+}
+
+/* llama.cpp draft-mtp process(): run blk.40 over one processed token so the
+ * draft KV cache holds every position (h = target streams at the PREVIOUS
+ * position, e = token embedding; the first token pairs with a zero h row).
+ * Draft steps then attend over the full processed prefix, not just themselves.
+ * Logits are discarded; the res chain is reseeded by the next draft call. */
+static void mtp_process_entry(wubu_model_t *mdl, const float *h_prev,
+                              const float *embd_tok, float *scratch_logits) {
+    if (!mdl->mtp.loaded) return;
+    wubu_mtp_draft_forward(mdl, h_prev, embd_tok, 1, scratch_logits);
 }
 
 int main(int argc, char **argv) {
@@ -73,7 +86,8 @@ int main(int argc, char **argv) {
     if (env_mtp) mtp_model = env_mtp;
     const char *prompt = "The meaning of life is";
     int max_tokens = 32;
-    int D = D_MODEL;
+    /* NOTE: D_MODEL reads WUBU_DIMS, zero until wubu_model_init sets it from the
+     * file. Reading it here (pre-init) made every D-sized buffer 0 bytes. */
     int use_mtp = getenv("MTP") != NULL;
     int verbose = getenv("VERBOSE") != NULL;
 
@@ -86,24 +100,15 @@ int main(int argc, char **argv) {
     wubu_model_t mdl;
     if (!wubu_model_init(&mdl, main_model)) return 1;
     mdl.enable_moe = true;
+    const int D = D_MODEL;   /* dims are live only after init */
 
-    // ====== Load MTP head from MTP model file (no blob — stream from file) ======
-    gguf_ctx *mtp_ctx = NULL;
+    // ====== Load MTP head in-file (blk.40 lives in the main GGUF set) ======
     if (use_mtp) {
-        mtp_ctx = gguf_open(mtp_model);
-        if (!mtp_ctx) {
-            fprintf(stderr, "Failed to open MTP model: %s\n", mtp_model);
+        if (!wubu_mtp_load(&mdl.mtp, NULL, mdl.gguf_ctx, NULL)) {
+            fprintf(stderr, "MTP head not available in main model file\n");
             use_mtp = 0;
         } else {
-            fprintf(stderr, "Opened MTP model: %s (no full buffer — stream from file)\n", mtp_model);
-            if (!wubu_mtp_load(&mdl.mtp, mtp_model, mtp_ctx, NULL)) {
-                fprintf(stderr, "MTP head not available in MTP model file\n");
-                gguf_close(mtp_ctx);
-                mtp_ctx = NULL;
-                use_mtp = 0;
-            } else {
-                fprintf(stderr, "MTP head loaded (%d draft tokens, file-streaming mode)\n", DRAFT_N);
-            }
+            fprintf(stderr, "MTP head loaded (%d draft tokens, in-file mode)\n", DRAFT_N);
         }
     }
 
@@ -128,11 +133,18 @@ int main(int argc, char **argv) {
 
     // Prefill: get logits + h_39 via save_last_hidden
     float *logits_buf = (float *)malloc(n_prompt * vs * sizeof(float));
-    float h_39[D];
+    /* HC models save [d*hc] streams here; the old stack float[D] overflowed. */
+    float *h_39 = (float *)malloc((size_t)D * (mdl.hc_count > 1 ? (size_t)mdl.hc_count : 1) * sizeof(float));
+    const int dhc_all = D * (mdl.hc_count > 1 ? mdl.hc_count : 1);
+    float *xs_all = (float *)malloc((size_t)n_prompt * dhc_all * sizeof(float));
+    float *h_prev_save = (float *)malloc((size_t)dhc_all * sizeof(float));
     double t0 = wall_clock();
     mdl.save_last_hidden = h_39;
+    mdl.save_all_hidden = xs_all;
+    mdl.ple_tokens = prompt_tokens;   /* PLE n-gram input: embd path does not set it */
     wubu_model_forward_from_embd(&mdl, embd, 1, n_prompt, logits_buf);
     mdl.save_last_hidden = NULL;
+    mdl.save_all_hidden = NULL;
     double t_prefill = wall_clock() - t0;
     fprintf(stderr, "Prefill: %.2fs (%.1f tok/s)\n", t_prefill, n_prompt / t_prefill);
 
@@ -157,12 +169,25 @@ int main(int argc, char **argv) {
     get_embd(&mdl, prompt_tokens[n_prompt - 1], prev_cur, emb_file);
     memcpy(cur, prev_cur, D * sizeof(float));
 
+    // Draft-KV process-fill over the prompt (llama.cpp process() semantics):
+    // entry p pairs target streams at p-1 (zeros for p=0) with embd(tok p).
+    if (use_mtp && mdl.mtp.loaded && !getenv("MTP_NO_PROMPT_FILL")) {
+        float *e_tmp = (float *)malloc(D * sizeof(float));
+        float *h_zero = (float *)calloc(dhc_all, sizeof(float));
+        for (int p = 0; p < n_prompt; p++) {
+            get_embd(&mdl, prompt_tokens[p], e_tmp, emb_file);
+            mtp_process_entry(&mdl, p == 0 ? h_zero : xs_all + (size_t)(p - 1) * dhc_all, e_tmp, mtp_logits);
+        }
+        free(e_tmp); free(h_zero);
+    }
+
     // Bootstrap MTP EMA correction using prefill data
     if (use_mtp && mdl.mtp.loaded && n_prompt > 1) {
         fprintf(stderr, "Bootstrapping MTP EMA correction...\n");
         float *prefill_logits = logits_buf + (n_prompt - 1) * vs;
-        mdl.mtp.cache_len = 0;
+        if (mdl.mtp.cache_len > 0) wubu_mtp_rewind(&mdl.mtp, mdl.mtp.cache_len - 1);   /* draft step overwrites last entry */
         wubu_mtp_draft_forward(&mdl, h_39, prev_cur, 1, mtp_logits);
+        if (getenv("MTP_DUMP_MIXED")) { FILE *fp11 = fopen("/tmp/blk40_logits0.bin", "wb"); if (fp11) { fwrite(mtp_logits, sizeof(float), vs, fp11); fclose(fp11); } }
         int matched = 0;
         for (int v = 0; v < 256 && v < vs; v++) {
             float diff = prefill_logits[v] - mtp_logits[v];
@@ -170,7 +195,7 @@ int main(int argc, char **argv) {
             if (fabsf(diff) > 0.1f) matched++;
         }
         // Check if draft[0] matches argmax after correction
-        for (int v = 0; v < vs; v++) mtp_logits[v] += logit_correction[v % 256];
+        if (getenv("MTP_CORR")) for (int v = 0; v < vs; v++) mtp_logits[v] += logit_correction[v % 256];
         int bootstrap_draft = 0; float bv = mtp_logits[0];
         for (int v = 1; v < vs; v++) if (mtp_logits[v] > bv) { bv = mtp_logits[v]; bootstrap_draft = v; }
         int main_arg = 0; float mv = prefill_logits[0];
@@ -178,8 +203,33 @@ int main(int argc, char **argv) {
         fprintf(stderr, "  Bootstrap: correction_top100_mag=%.2f, draft_match=%s\n",
                sqrtf(matched > 1 ? 0.01f * matched : 0.0f),
                bootstrap_draft == main_arg ? "YES" : "NO");
-        // Reset MTP cache for actual decode loop
-        mdl.mtp.cache_len = 0;
+        if (getenv("MTP_DBG")) {
+            {   double sx = 0; int dhc2 = D * (mdl.hc_count > 1 ? mdl.hc_count : 1);
+                for (int i2 = 0; i2 < dhc2; i2++) sx += (double)h_39[i2]*h_39[i2];
+                double se2 = 0; for (int i2 = 0; i2 < D; i2++) se2 += (double)prev_cur[i2]*prev_cur[i2];
+                fprintf(stderr, "  MTP_DBG x_rms=%.3f embd_rms=%.3f hc=%d\n", sqrt(sx/dhc2), sqrt(se2/D), mdl.hc_count);
+            }
+            int rank = 0; for (int v = 0; v < vs; v++) if (mtp_logits[v] > mtp_logits[main_arg]) rank++;
+            double dot = 0, na = 0, nb = 0;
+            for (int v = 0; v < vs; v++) { dot += (double)prefill_logits[v]*mtp_logits[v]; na += (double)prefill_logits[v]*prefill_logits[v]; nb += (double)mtp_logits[v]*mtp_logits[v]; }
+            fprintf(stderr, "  MTP_DBG rank(main)=%d cos=%.4f main_logit=%.3f draft_logit_at_main=%.3f draft_max=%.3f\n",
+                    rank, dot/sqrt(na*nb+1e-30), prefill_logits[main_arg], mtp_logits[main_arg], bv);
+            {   /* top-5 draft candidates (softmax probs) for oracle comparison */
+                int topi[5] = {0,0,0,0,0}; float topv[5] = {-1e30f,-1e30f,-1e30f,-1e30f,-1e30f};
+                double zsum = 0; float mx = mtp_logits[0];
+                for (int v = 1; v < vs; v++) if (mtp_logits[v] > mx) mx = mtp_logits[v];
+                for (int v = 0; v < vs; v++) zsum += exp((double)mtp_logits[v] - mx);
+                for (int v = 0; v < vs; v++) {
+                    for (int k = 0; k < 5; k++) if (mtp_logits[v] > topv[k]) {
+                        for (int j = 4; j > k; j--) { topv[j] = topv[j-1]; topi[j] = topi[j-1]; }
+                        topv[k] = mtp_logits[v]; topi[k] = v; break;
+                    }
+                }
+                for (int k = 0; k < 5; k++)
+                    fprintf(stderr, "  MTP_DBG top%d id=%d p=%.3f logit=%.3f\n", k, topi[k], exp((double)topv[k]-mx)/zsum, topv[k]);
+            }
+        }
+        // Draft KV retains the prompt entries; decode draft steps overwrite the last.
     }
 
     // ============================================================
@@ -204,7 +254,10 @@ int main(int argc, char **argv) {
         if (use_mtp && mdl.mtp.loaded) {
             total_attempted++;
 
-            // Generate draft[0] using prev_cur (token before the one we just predicted)
+            // Generate draft[0] using prev_cur (token before the one we just predicted);
+            // it overwrites the last processed entry (llama draft(): same position re-added)
+            if (mdl.mtp.loaded && mdl.mtp.cache_len > 0) wubu_mtp_rewind(&mdl.mtp, mdl.mtp.cache_len - 1);
+            const int mtp_len0 = mdl.mtp.cache_len;
             wubu_mtp_draft_forward(&mdl, h_39, prev_cur, 1, mtp_logits);
 
             // Save raw MTP logits before correction (for EMA update)
@@ -213,7 +266,7 @@ int main(int argc, char **argv) {
             for (int v = 0; v < mtp_raw_n; v++) mtp_raw[v] = mtp_logits[v];
 
             // Apply online logit correction to compensate for quantization bias
-            for (int v = 0; v < vs; v++) mtp_logits[v] += logit_correction[v % 256];
+            if (getenv("MTP_CORR")) for (int v = 0; v < vs; v++) mtp_logits[v] += logit_correction[v % 256];
 
             int draft0 = argmax(mtp_logits, vs);
 
@@ -232,15 +285,17 @@ int main(int argc, char **argv) {
                 float mid_cur[D];
                 get_embd(&mdl, main_token, mid_cur, emb_file);
 
-                wubu_mtp_draft_forward(&mdl, h_39, mid_cur, 1, mtp_logits);
+                wubu_mtp_draft_forward(&mdl, getenv("MTP_CHAIN_X") ? h_39 : NULL, mid_cur, 1, mtp_logits);   /* continue chained res_hc (or diagnostic reseed) */
 
                 float mtp_raw1[256];
                 int mtp_raw1_n = (vs < 256) ? vs : 256;
                 for (int v = 0; v < mtp_raw1_n; v++) mtp_raw1[v] = mtp_logits[v];
 
-                for (int v = 0; v < vs; v++) mtp_logits[v] += logit_correction[v % 256];
+                if (getenv("MTP_CORR")) for (int v = 0; v < vs; v++) mtp_logits[v] += logit_correction[v % 256];
 
                 int draft1 = argmax(mtp_logits, vs);
+                static float *dbg_d1 = NULL;
+                if (getenv("MTP_DBG")) { if (!dbg_d1) dbg_d1 = (float *)malloc(vs * sizeof(float)); memcpy(dbg_d1, mtp_logits, vs * sizeof(float)); }
 
                 // Checkpoint before verifying draft[1]
                 if (!wubu_model_checkpoint(&mdl)) {
@@ -248,8 +303,11 @@ int main(int argc, char **argv) {
                     goto normal_advance;
                 }
 
-                // Forward main_token through main model
+                // Forward main_token through main model (process its draft entry first)
+                memcpy(h_prev_save, h_39, (size_t)dhc_all * sizeof(float));
+                mtp_process_entry(&mdl, h_39, mid_cur, mtp_logits);
                 mdl.save_last_hidden = h_39;
+                mdl.ple_tokens = &main_token;
                 wubu_model_forward_from_embd(&mdl, mid_cur, 1, 1, logits_out);
                 mdl.save_last_hidden = NULL;
                 int main_next = argmax(logits_out, vs);
@@ -276,19 +334,31 @@ int main(int argc, char **argv) {
                     if (verbose) fprintf(stderr, "\n[MTP] 2/2 accepted\n");
 
                     get_embd(&mdl, draft1, cur, emb_file);
-                    memcpy(prev_cur, mid_cur, D * sizeof(float));
+                    memcpy(prev_cur, cur, D * sizeof(float));   /* next draft0 needs embd(draft1): its forward produced main_token */
+                    (void)mid_cur;
 
                     if (total_gen < max_tokens && !g_stop &&
                         draft1 != tok.eos_id && draft1 != tok.bos_id) {
+                        mtp_process_entry(&mdl, h_39, cur, mtp_logits);
                         mdl.save_last_hidden = h_39;
+                        mdl.ple_tokens = &draft1;
                         wubu_model_forward_from_embd(&mdl, cur, 1, 1, logits_out);
                         mdl.save_last_hidden = NULL;
                     }
                     last_logits = logits_out;
                 } else {
-                    // draft[1] REJECTED — rollback
+                    // draft[1] REJECTED — rollback (keep draft[0]'s cache entry, drop draft[1]'s)
+                    if (getenv("MTP_DBG") && dbg_d1) {
+                        int r1 = 0; for (int v = 0; v < vs; v++) if (dbg_d1[v] > dbg_d1[main_next]) r1++;
+                        float mx1 = dbg_d1[0]; for (int v = 1; v < vs; v++) if (dbg_d1[v] > mx1) mx1 = dbg_d1[v];
+                        fprintf(stderr, "  MTP_DBG draft1 rank(main)=%d logit_at_main=%.3f draft_max=%.3f cache_len=%d\n",
+                                r1, dbg_d1[main_next], mx1, mdl.mtp.cache_len);
+                    }
+                    wubu_mtp_rewind(&mdl.mtp, mtp_len0 + 1);
                     wubu_model_rollback(&mdl);
+                    mtp_process_entry(&mdl, h_prev_save, mid_cur, mtp_logits);
                     mdl.save_last_hidden = h_39;
+                    mdl.ple_tokens = &main_token;
                     wubu_model_forward_from_embd(&mdl, mid_cur, 1, 1, logits_out);
                     mdl.save_last_hidden = NULL;
 
@@ -316,6 +386,7 @@ int main(int argc, char **argv) {
                     }
                 }
                 if (verbose) fprintf(stderr, "\n[MTP] draft[0] mismatch: main=%d draft=%d\n", main_token, draft0);
+                wubu_mtp_rewind(&mdl.mtp, mtp_len0);
                 goto normal_advance;
             }
         } else {
@@ -324,7 +395,9 @@ int main(int argc, char **argv) {
             get_embd(&mdl, main_token, cur, emb_file);
             memcpy(prev_cur, cur, D * sizeof(float));
 
+            mtp_process_entry(&mdl, h_39, cur, mtp_logits);
             mdl.save_last_hidden = h_39;
+            mdl.ple_tokens = &main_token;
             wubu_model_forward_from_embd(&mdl, cur, 1, 1, logits_out);
             mdl.save_last_hidden = NULL;
             last_logits = logits_out;
@@ -349,7 +422,6 @@ int main(int argc, char **argv) {
 
     free(embd); free(logits_buf); free(logits_out); free(cur); free(mtp_logits);
     if (emb_file) fclose(emb_file);
-    if (mtp_ctx) gguf_close(mtp_ctx);
     wubu_tokenizer_free(&tok);
     wubu_model_free(&mdl);
     return 0;

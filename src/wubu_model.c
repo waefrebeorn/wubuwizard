@@ -1469,9 +1469,15 @@ void wubu_model_forward_from_embd(wubu_model_t *model,
 
     // Save last hidden state for MTP speculative decode (if requested)
     // Captures BEFORE final RMSNorm — MTP head receives raw layer 39 output
+    if (model->save_all_hidden && N > 0 && use_hc) {
+        memcpy(model->save_all_hidden, xs, (size_t)N * HCn * model->d_model * sizeof(float));
+    }
     float *save_h = model->save_last_hidden;
-    if (save_h && N > 0 && !use_hc) { /* HC mode: MTP expects hc-wide state, not saved in v1 */
-        memcpy(save_h, x + (N - 1) * model->d_model, model->d_model * sizeof(float));
+    if (save_h && N > 0) {
+        if (use_hc) /* caller buffers [d_model*hc] in HC mode (gen_text_mtp sizes by hc_count) */
+            memcpy(save_h, xs + (size_t)(N - 1) * HCn * model->d_model, (size_t)HCn * model->d_model * sizeof(float));
+        else
+            memcpy(save_h, x + (N - 1) * model->d_model, model->d_model * sizeof(float));
     }
 
     // Final norm (HC head mixer replaces output_norm in HC mode)
@@ -1632,16 +1638,30 @@ void wubu_model_forward(wubu_model_t *model,
 
 // ========== MTP Head ==========
 
+/* Owned copy of one quantized tensor. Split GGUFs have no mapped blob to
+ * point into (pread path), so blk.40's quantized tensors are copied read-side
+ * and owned (freed in wubu_mtp_free); single-file models copy too, for one
+ * uniform ownership rule. */
+static void *mtp_copy_q(gguf_ctx *ctx, gguf_tensor_info *t) {
+    int64_t ne = 1;
+    for (int d = 0; d < t->n_dims; ++d) ne *= t->dims[d];
+    const int64_t nb = gguf_raw_size(t->ggml_type, ne);
+    if (nb <= 0) return NULL;
+    void *buf = malloc((size_t)nb);
+    if (!buf) return NULL;
+    if (!gguf_read_raw_tensor(ctx, t, buf)) { free(buf); return NULL; }
+    return buf;
+}
+
 bool wubu_mtp_load(mtp_head_t *mtp, const char *mtp_gguf_path,
                    gguf_ctx *main_ctx, const uint8_t *main_blob) {
     memset(mtp, 0, sizeof(*mtp));
-    
-    // Use the already-open main context (same model, same blob)
-    // The MTP model is the same GGUF file as the main model
+    (void)main_blob; (void)mtp_gguf_path;
+
+    // Use the already-open main context (same model; blob only when mapped)
     gguf_ctx *ctx = main_ctx;
-    const uint8_t *blob = (const uint8_t *)ctx->data_blob;
-    if (!ctx || !blob) {
-        fprintf(stderr, "MTP: no context or blob available\n");
+    if (!ctx) {
+        fprintf(stderr, "MTP: no context available\n");
         return false;
     }
     
@@ -1706,9 +1726,18 @@ bool wubu_mtp_load(mtp_head_t *mtp, const char *mtp_gguf_path,
         mtp->nextn_hc_head_down = (float *)malloc((size_t) (hc_dim * hc_lr) * sizeof(float));
         mtp->nextn_hc_head_up   = (float *)malloc((size_t) (hc_dim * hc_lr) * sizeof(float));
         if (!mtp->nextn_hc_head_norm || !mtp->nextn_hc_head_down || !mtp->nextn_hc_head_up) goto fail;
+        /* wubu_hc_mix wants the COMBINED [hc_lr+hc][hc_dim] down (inject rows
+         * appended); the file stores hc_lr rows only. Build combined here. */
+        float *down_plain = (float *)malloc((size_t)(hc_dim * hc_lr) * sizeof(float));
+        float *down_comb  = (float *)calloc((size_t)(hc_dim * (hc_lr + hc)), sizeof(float));
+        if (!down_plain || !down_comb) { free(down_plain); free(down_comb); goto fail; }
         gguf_read_tensor_f32(ctx, tn, mtp->nextn_hc_head_norm, D_MODEL * hc);
-        gguf_read_tensor_f32(ctx, td, mtp->nextn_hc_head_down, hc_dim * hc_lr);
+        gguf_read_tensor_f32(ctx, td, down_plain, hc_dim * hc_lr);
         gguf_read_tensor_f32(ctx, tu, mtp->nextn_hc_head_up,   hc_dim * hc_lr);
+        memcpy(down_comb, down_plain, (size_t)(hc_dim * hc_lr) * sizeof(float));
+        free(down_plain);
+        free(mtp->nextn_hc_head_down);
+        mtp->nextn_hc_head_down = down_comb;
         fprintf(stderr, "MTP: qwen4exp hyper-connection head loaded (hc=%d hc_lr=%lld)\n",
                 (int) hc, (long long) hc_lr);
     }
@@ -1743,37 +1772,80 @@ bool wubu_mtp_load(mtp_head_t *mtp, const char *mtp_gguf_path,
     // Load norms from MTP context (F32)
     // (blob already set above)
     
-    t = gguf_find_tensor(ctx, "blk.40.attn_norm.weight");
-    if (!t) { fprintf(stderr, "MTP: missing attn_norm\n"); goto fail; }
-    blk40->attn_norm_weight = (float *)malloc(D_MODEL * sizeof(float));
-    gguf_read_tensor_f32(ctx, t, blk40->attn_norm_weight, D_MODEL);
-    
-    t = gguf_find_tensor(ctx, "blk.40.post_attention_norm.weight");
-    if (!t) { fprintf(stderr, "MTP: missing post_attn_norm\n"); goto fail; }
-    blk40->post_attn_norm_weight = (float *)malloc(D_MODEL * sizeof(float));
-    gguf_read_tensor_f32(ctx, t, blk40->post_attn_norm_weight, D_MODEL);
+    /* qwen4exp blk.40 wraps attn/ffn in HC mixes (hc_attn and hc_ffn families);
+     * qwen3next blk.40 uses flat attn_norm/post_attention_norm. Load whichever. */
+    {
+        gguf_tensor_info *tn2 = gguf_find_tensor(ctx, "blk.40.hc_attn_norm.weight");
+        if (tn2) {
+            gguf_tensor_info *tda = gguf_find_tensor(ctx, "blk.40.hc_attn_down_inject.weight");
+            gguf_tensor_info *tua = gguf_find_tensor(ctx, "blk.40.hc_attn_up.weight");
+            gguf_tensor_info *tnf = gguf_find_tensor(ctx, "blk.40.hc_ffn_norm.weight");
+            gguf_tensor_info *tdf = gguf_find_tensor(ctx, "blk.40.hc_ffn_down_inject.weight");
+            gguf_tensor_info *tuf = gguf_find_tensor(ctx, "blk.40.hc_ffn_up.weight");
+            if (!tda || !tua || !tnf || !tdf || !tuf) { fprintf(stderr, "MTP: hc mix tensors incomplete\n"); goto fail; }
+            const int64_t hcd = (int64_t)D_MODEL * mtp->nextn_hc;
+            mtp->hc_attn_lr = tda->dims[1] - mtp->nextn_hc;
+            mtp->hc_ffn_lr  = tdf->dims[1] - mtp->nextn_hc;
+            mtp->hc_attn_norm = (float *)malloc((size_t)hcd * sizeof(float));
+            mtp->hc_ffn_norm  = (float *)malloc((size_t)hcd * sizeof(float));
+            mtp->hc_attn_up   = (float *)malloc((size_t)(tda->dims[0] * mtp->hc_attn_lr) * sizeof(float));
+            mtp->hc_ffn_up    = (float *)malloc((size_t)(tdf->dims[0] * mtp->hc_ffn_lr) * sizeof(float));
+            mtp->hc_attn_down_inject = (float *)malloc((size_t)(tda->dims[0] * tda->dims[1]) * sizeof(float));
+            mtp->hc_ffn_down_inject  = (float *)malloc((size_t)(tdf->dims[0] * tdf->dims[1]) * sizeof(float));
+            if (!mtp->hc_attn_norm || !mtp->hc_ffn_norm || !mtp->hc_attn_up || !mtp->hc_ffn_up ||
+                !mtp->hc_attn_down_inject || !mtp->hc_ffn_down_inject) goto fail;
+            gguf_read_tensor_f32(ctx, tn2, mtp->hc_attn_norm, hcd);
+            gguf_read_tensor_f32(ctx, tnf, mtp->hc_ffn_norm, hcd);
+            gguf_read_tensor_f32(ctx, tua, mtp->hc_attn_up, tda->dims[0] * mtp->hc_attn_lr);
+            gguf_read_tensor_f32(ctx, tuf, mtp->hc_ffn_up, tdf->dims[0] * mtp->hc_ffn_lr);
+            gguf_read_tensor_f32(ctx, tda, mtp->hc_attn_down_inject, tda->dims[0] * tda->dims[1]);
+            gguf_read_tensor_f32(ctx, tdf, mtp->hc_ffn_down_inject, tdf->dims[0] * tdf->dims[1]);
+            fprintf(stderr, "MTP: qwen4exp blk.40 HC mixes loaded (attn_lr=%lld ffn_lr=%lld)\n",
+                    (long long)mtp->hc_attn_lr, (long long)mtp->hc_ffn_lr);
+        } else {
+            t = gguf_find_tensor(ctx, "blk.40.attn_norm.weight");
+            if (!t) { fprintf(stderr, "MTP: missing attn_norm\n"); goto fail; }
+            blk40->attn_norm_weight = (float *)malloc(D_MODEL * sizeof(float));
+            gguf_read_tensor_f32(ctx, t, blk40->attn_norm_weight, D_MODEL);
+            t = gguf_find_tensor(ctx, "blk.40.post_attention_norm.weight");
+            if (!t) { fprintf(stderr, "MTP: missing post_attn_norm\n"); goto fail; }
+            blk40->post_attn_norm_weight = (float *)malloc(D_MODEL * sizeof(float));
+            gguf_read_tensor_f32(ctx, t, blk40->post_attn_norm_weight, D_MODEL);
+        }
+    }
     
     // Load GQA weights (all Q5_K — type 13)
     // attn_q.weight [2048, 8192] — Q + gate fused
     t = gguf_find_tensor(ctx, "blk.40.attn_q.weight");
     if (!t) { fprintf(stderr, "MTP: missing attn_q\n"); goto fail; }
-    blk40->gqa.attn_q_weight_q = blob + t->data_offset;
+    blk40->gqa.attn_q_weight_q = mtp_copy_q(ctx, t); if (!blk40->gqa.attn_q_weight_q) goto fail;
     blk40->gqa.attn_q_weight_type = t->ggml_type;
     
     t = gguf_find_tensor(ctx, "blk.40.attn_k.weight");
     if (!t) { fprintf(stderr, "MTP: missing attn_k\n"); goto fail; }
-    blk40->gqa.attn_k_weight_q = blob + t->data_offset;
+    blk40->gqa.attn_k_weight_q = mtp_copy_q(ctx, t); if (!blk40->gqa.attn_k_weight_q) goto fail;
     blk40->gqa.attn_k_weight_type = t->ggml_type;
     
     t = gguf_find_tensor(ctx, "blk.40.attn_v.weight");
     if (!t) { fprintf(stderr, "MTP: missing attn_v\n"); goto fail; }
-    blk40->gqa.attn_v_weight_q = blob + t->data_offset;
+    blk40->gqa.attn_v_weight_q = mtp_copy_q(ctx, t); if (!blk40->gqa.attn_v_weight_q) goto fail;
     blk40->gqa.attn_v_weight_type = t->ggml_type;
     
     t = gguf_find_tensor(ctx, "blk.40.attn_output.weight");
     if (!t) { fprintf(stderr, "MTP: missing attn_output\n"); goto fail; }
-    blk40->gqa.attn_output_weight_q = blob + t->data_offset;
+    blk40->gqa.attn_output_weight_q = mtp_copy_q(ctx, t); if (!blk40->gqa.attn_output_weight_q) goto fail;
     blk40->gqa.attn_output_weight_type = t->ggml_type;
+
+    /* blk.40 gate is a SEPARATE tensor (attn_q = Q only, 4096 rows); the fused
+     * trunk layout does not apply (see wubu_gqa_forward sep_gate branch). */
+    t = gguf_find_tensor(ctx, "blk.40.attn_gate.weight");
+    if (t) {
+        blk40->gqa.attn_gate_weight_q = mtp_copy_q(ctx, t);
+        blk40->gqa.attn_gate_weight_type = t->ggml_type;
+    }
+    blk40->gqa.attn_gate_blocked = getenv("MTP_GATE_BLOCKED") != NULL;   /* default interleaved (llama layout, gate stats trunk-like); env forces blocked */
+    blk40->gqa.attn_gate_swapped = getenv("MTP_GATE_SWAP") != NULL;   /* diagnostic: [gate|Q] */
+    blk40->gqa.attn_gate_off = getenv("MTP_NOGATE") != NULL;          /* diagnostic: no gate */
     
     // Q/K norms (F32) — size from GGUF tensor shape
     t = gguf_find_tensor(ctx, "blk.40.attn_q_norm.weight");
@@ -1796,7 +1868,7 @@ bool wubu_mtp_load(mtp_head_t *mtp, const char *mtp_gguf_path,
     moe_weights_t *moe = &blk40->moe;
     
     t = gguf_find_tensor(ctx, "blk.40.ffn_gate_inp.weight");
-    if (t && blob) {
+    if (t) {
         // BF16 router — dequant to F32 during init
         int64_t n_router = (int64_t)t->dims[0] * t->dims[1];
         moe->ffn_gate_inp = (float *)malloc(n_router * sizeof(float));
@@ -1804,26 +1876,26 @@ bool wubu_mtp_load(mtp_head_t *mtp, const char *mtp_gguf_path,
     }
     
     t = gguf_find_tensor(ctx, "blk.40.ffn_gate_inp_shexp.weight");
-    if (t && blob) {
+    if (t) {
         moe->ffn_gate_inp_shexp = (float *)malloc(D_MODEL * sizeof(float));
         gguf_read_tensor_f32(ctx, t, moe->ffn_gate_inp_shexp, D_MODEL);
     }
     
     // Routed experts: Q2_K (gate, up), Q3_K (down)
     t = gguf_find_tensor(ctx, "blk.40.ffn_gate_exps.weight");
-    if (t && blob) { moe->ffn_gate_exps_q = blob + t->data_offset; moe->ffn_gate_exps_q_type = t->ggml_type; }
+    if (t) { moe->ffn_gate_exps_q = mtp_copy_q(ctx, t); moe->ffn_gate_exps_q_type = t->ggml_type; }
     t = gguf_find_tensor(ctx, "blk.40.ffn_up_exps.weight");
-    if (t && blob) { moe->ffn_up_exps_q = blob + t->data_offset; moe->ffn_up_exps_q_type = t->ggml_type; }
+    if (t) { moe->ffn_up_exps_q = mtp_copy_q(ctx, t); moe->ffn_up_exps_q_type = t->ggml_type; }
     t = gguf_find_tensor(ctx, "blk.40.ffn_down_exps.weight");
-    if (t && blob) { moe->ffn_down_exps_q = blob + t->data_offset; moe->ffn_down_exps_q_type = t->ggml_type; }
+    if (t) { moe->ffn_down_exps_q = mtp_copy_q(ctx, t); moe->ffn_down_exps_q_type = t->ggml_type; }
     
     // Shared expert: Q5_K (gate, up), Q6_K (down)
     t = gguf_find_tensor(ctx, "blk.40.ffn_gate_shexp.weight");
-    if (t && blob) { moe->ffn_gate_shexp_q = blob + t->data_offset; moe->ffn_gate_shexp_q_type = t->ggml_type; }
+    if (t) { moe->ffn_gate_shexp_q = mtp_copy_q(ctx, t); moe->ffn_gate_shexp_q_type = t->ggml_type; }
     t = gguf_find_tensor(ctx, "blk.40.ffn_up_shexp.weight");
-    if (t && blob) { moe->ffn_up_shexp_q = blob + t->data_offset; moe->ffn_up_shexp_q_type = t->ggml_type; }
+    if (t) { moe->ffn_up_shexp_q = mtp_copy_q(ctx, t); moe->ffn_up_shexp_q_type = t->ggml_type; }
     t = gguf_find_tensor(ctx, "blk.40.ffn_down_shexp.weight");
-    if (t && blob) { moe->ffn_down_shexp_q = blob + t->data_offset; moe->ffn_down_shexp_q_type = t->ggml_type; }
+    if (t) { moe->ffn_down_shexp_q = mtp_copy_q(ctx, t); moe->ffn_down_shexp_q_type = t->ggml_type; }
     
     // Mark MoE as loaded
     if (moe->ffn_gate_exps_q && moe->ffn_up_exps_q && moe->ffn_down_exps_q) {
@@ -1836,6 +1908,10 @@ bool wubu_mtp_load(mtp_head_t *mtp, const char *mtp_gguf_path,
     // Allocate KV cache for blk.40 (per-layer kv_dim)
     int mtp_kv_dim = blk40->gqa.kv_heads * blk40->gqa.head_dim;
     mtp->kv_dim = mtp_kv_dim;
+    /* Draft KV cache is raw F32 (blk40 cache_f32): llama draft KV defaults to
+     * f16; the shared Q4_0 cache quantization measurably poisoned draft
+     * attention scores as the cache grew (ranks exploded with cache_len). */
+    blk40->gqa.cache_f32 = 1;
     mtp->k_cache = (float *)calloc((size_t)GQA_MAX_CTX * mtp_kv_dim, sizeof(float));
     mtp->v_cache = (float *)calloc((size_t)GQA_MAX_CTX * mtp_kv_dim, sizeof(float));
     mtp->cache_len = 0;
@@ -1848,15 +1924,239 @@ fail:
     return false;
 }
 
+void wubu_mtp_rewind(mtp_head_t *mtp, int len) {
+    if (!mtp) return;
+    if (len < 0) len = 0;
+    mtp->cache_len = len;
+    mtp->res_valid = 0;
+}
+
+/* Draft forward. HC path (qwen4exp, llama.cpp graph_mtp): x = trunk streams
+ * [d*hc] seeds the chained residual (res_hc); x == NULL continues the chain.
+ * Each step: per-stream hnorm, enorm broadcast, eh_proj per stream, hc_mix ->
+ * blk40 GQA -> hc_combine, hc_mix -> blk40 MoE -> hc_combine, hc head mix ->
+ * output projection. Legacy flat path below for qwen3next heads. */
 int wubu_mtp_draft_forward(wubu_model_t *model,
                            const float *x,
                            const float *token_embd, int B,
                            float *logits_out) {
     if (!model->mtp.loaded) return 0;
-    
+
     mtp_head_t *mtp = &model->mtp;
     wubu_layer_t *blk40 = &mtp->blk40;
     const int vs = model->vocab_size;
+    const int d = model->d_model;
+
+    if (mtp->hc_attn_norm) {
+        const int hc = mtp->nextn_hc;
+        const int dhc = d * hc;
+        if (!mtp->res_hc) {
+            mtp->res_hc = (float *)malloc((size_t)dhc * sizeof(float));
+            if (!mtp->res_hc) return 0;
+        }
+        if (x) { memcpy(mtp->res_hc, x, (size_t)dhc * sizeof(float)); mtp->res_valid = 1; }
+        else if (getenv("MTP_DBG")) {
+            double sr0 = 0; for (int i2 = 0; i2 < dhc; i2++) sr0 += (double)mtp->res_hc[i2]*mtp->res_hc[i2];
+            double s00 = 0; for (int i2 = 0; i2 < d; i2++) s00 += (double)mtp->res_hc[i2]*mtp->res_hc[i2];
+            fprintf(stderr, "MTPDBG chained-entry res_rms=%.3f s0_rms=%.3f first=%.4f\n", sqrt(sr0/dhc), sqrt(s00/d), mtp->res_hc[0]);
+        }
+        if (!mtp->res_valid) return 0;
+        float *res = mtp->res_hc;
+        const int lr_max = (int)(mtp->hc_attn_lr > mtp->hc_ffn_lr ? mtp->hc_attn_lr
+                               : (mtp->hc_ffn_lr > mtp->nextn_hc_lr ? mtp->hc_ffn_lr : mtp->nextn_hc_lr));
+        const size_t scratch_n = (size_t)dhc + (size_t)lr_max + (size_t)hc + (size_t)lr_max + (size_t)dhc;
+        float *hn = (float *)malloc((size_t)dhc * sizeof(float));
+        float *e_norm = (float *)malloc((size_t)d * sizeof(float));
+        float *concat = (float *)malloc((size_t)2 * d * sizeof(float));
+        float *mixed = (float *)malloc((size_t)d * sizeof(float));
+        float *attn_out = (float *)malloc((size_t)d * sizeof(float));
+        float *ffn_out = (float *)malloc((size_t)d * sizeof(float));
+        float *normed = (float *)malloc((size_t)d * sizeof(float));
+        float *res2 = (float *)malloc((size_t)dhc * sizeof(float));
+        float *inject = (float *)malloc((size_t)hc * sizeof(float));
+        float *scratch = (float *)malloc(scratch_n * sizeof(float));
+        if (!hn || !e_norm || !concat || !mixed || !attn_out || !ffn_out || !normed || !res2 || !inject || !scratch) {
+            free(hn); free(e_norm); free(concat); free(mixed); free(attn_out);
+            free(ffn_out); free(normed); free(res2); free(inject); free(scratch);
+            return 0;
+        }
+        int bad = 0;
+        const int mtp_dbg = getenv("MTP_DBG") != NULL;
+        /* MTP_SKIP bitmask (diagnostic): 1=attn 2=moe 4=eh 8=headmix */
+        static int mtp_skip = -1;
+        if (mtp_skip < 0) { const char *es = getenv("MTP_SKIP"); mtp_skip = es ? atoi(es) : 0; }
+        for (int b = 0; b < B && !bad; b++) {
+            const float *embd_b = token_embd + (size_t)b * d;
+            if (getenv("MTP_DUMP_MIXED") && b == 0 && !x && mtp->cache_len == 1) {
+                FILE *fp6 = fopen("/tmp/blk40_embd1.bin", "wb");
+                if (fp6) { fwrite(embd_b, sizeof(float), d, fp6); fclose(fp6); }
+            }
+            float *logits_b = logits_out + (size_t)b * vs;
+            static int mtp_hnt = -1, mtp_eht = -1;
+            if (mtp_hnt < 0) { mtp_hnt = getenv("MTP_HNT") != NULL; mtp_eht = getenv("MTP_EHT") != NULL; }
+            for (int s2 = 0; s2 < hc; ++s2) {
+                if (!mtp_hnt) {
+                    wubu_rms_norm(1, 1, d, res + (size_t)s2 * d, mtp->nextn_hnorm + (size_t)s2 * d, 1e-6f, hn + (size_t)s2 * d);
+                } else {
+                    /* interleaved gamma hypothesis: gamma[i*hc+s] */
+                    float *gs = hn + (size_t)s2 * d; (void)gs;
+                    double ss2 = 0; const float *xs2 = res + (size_t)s2 * d;
+                    for (int i2 = 0; i2 < d; i2++) ss2 += (double)xs2[i2]*xs2[i2];
+                    const double inv = 1.0 / sqrt(ss2 / d + 1e-6);
+                    for (int i2 = 0; i2 < d; i2++) hn[(size_t)s2*d+i2] = (float)(xs2[i2] * inv * mtp->nextn_hnorm[(size_t)i2*hc+s2]);
+                }
+            }
+            wubu_rms_norm(1, 1, d, embd_b, mtp->nextn_enorm, 1e-6f, e_norm);
+            if (getenv("MTP_DUMP_MIXED") && b == 0 && x && mtp->cache_len == 0) {
+                FILE *fp9 = fopen("/tmp/blk40_resin0.bin", "wb");
+                if (fp9) { fwrite(res, sizeof(float), dhc, fp9); fclose(fp9); }
+                fp9 = fopen("/tmp/blk40_embd0.bin", "wb");
+                if (fp9) { fwrite(embd_b, sizeof(float), d, fp9); fclose(fp9); }
+            }
+            if (getenv("MTP_DUMP_MIXED") && b == 0 && !x && mtp->cache_len == 1) {
+                FILE *fp8 = fopen("/tmp/blk40_hn1.bin", "wb");
+                if (fp8) { fwrite(hn, sizeof(float), dhc, fp8); fclose(fp8); }
+                fp8 = fopen("/tmp/blk40_resin1.bin", "wb");
+                if (fp8) { fwrite(res, sizeof(float), dhc, fp8); fclose(fp8); }
+                fp8 = fopen("/tmp/blk40_enorm1.bin", "wb");
+                if (fp8) { fwrite(e_norm, sizeof(float), d, fp8); fclose(fp8); }
+            }
+            const int64_t edim = mtp->nextn_eh_proj_dim;
+            if (getenv("MTP_DUMP_MIXED") && b == 0 && !x && mtp->cache_len == 1) {
+                double s1 = 0, s2 = 0; const int64_t ne_ = (int64_t)d * edim;
+                for (int64_t i2 = 0; i2 < ne_; i2++) { s1 += mtp->nextn_eh_proj_f32[i2]; s2 += (double)mtp->nextn_eh_proj_f32[i2]*mtp->nextn_eh_proj_f32[i2]; }
+                fprintf(stderr, "MTPDBG ehbuf edim=%lld sum=%.6f sumsq=%.6f row0=%.6f\n", (long long)edim, s1, s2, mtp->nextn_eh_proj_f32[0]);
+            }
+            for (int s2 = 0; s2 < hc; ++s2) {
+                if (mtp_skip & 16) continue;   /* keep seeded trunk streams (skip eh entirely) */
+                if (mtp_skip & 4) { memcpy(res + (size_t)s2 * d, hn + (size_t)s2 * d, (size_t)d * sizeof(float)); continue; }
+                memcpy(concat, e_norm, (size_t)d * sizeof(float));
+                memcpy(concat + d, hn + (size_t)s2 * d, (size_t)d * sizeof(float));
+                for (int j = 0; j < d; ++j) {
+                    double sum = 0.0;
+                    if (!mtp_eht) {
+                        const float *wr = mtp->nextn_eh_proj_f32 + (size_t)j * edim;
+                        for (int64_t k = 0; k < edim; ++k) sum += (double)concat[k] * (double)wr[k];
+                    } else {
+                        for (int64_t k = 0; k < edim; ++k) sum += (double)concat[k] * (double)mtp->nextn_eh_proj_f32[(size_t)k * d + j];
+                    }
+                    res[(size_t)s2 * d + j] = (float)sum;
+                }
+            }
+            if ((mtp_skip & 4) == 0) { /* eh leg (above) */ }
+            /* diagnostic chain-stage saves: hn holds post-eh res (dead after eh);
+             * stage1 additionally saves post-attn-combine res into res2-alt below */
+            if (getenv("MTP_CHAIN_EHONLY")) memcpy(hn, res, (size_t)dhc * sizeof(float));
+            if (mtp_dbg && b == 0) {
+                double ss = 0; for (int i2 = 0; i2 < dhc; i2++) ss += (double)res[i2]*res[i2];
+                double se = 0; for (int i2 = 0; i2 < d; i2++) se += (double)e_norm[i2]*e_norm[i2];
+                double s0 = 0; for (int i2 = 0; i2 < d; i2++) s0 += (double)res[i2]*res[i2];
+                fprintf(stderr, "MTPDBG pre-eh res_rms=%.3f s0_rms=%.3f enorm_rms=%.3f\n",
+                        sqrt(ss/dhc), sqrt(s0/d), sqrt(se/d));
+            }
+            if (!wubu_hc_mix(res, mtp->hc_attn_norm, mtp->hc_attn_down_inject, mtp->hc_attn_up,
+                             mixed, inject, scratch, d, hc, (int)mtp->hc_attn_lr, 1e-6f)) bad = 101;
+            if (getenv("MTP_DUMP_MIXED") && b == 0 && !x && mtp->cache_len == 1) {
+                FILE *fp7 = fopen("/tmp/blk40_res_eh1.bin", "wb");
+                if (fp7) { fwrite(res, sizeof(float), dhc, fp7); fclose(fp7); }
+            }
+            if (getenv("MTP_DUMP_MIXED") && b == 0 && mtp->cache_len == 0) {
+                FILE *fp = fopen("/tmp/blk40_mixed.bin", "wb");
+                if (fp) { fwrite(mixed, sizeof(float), d, fp); fclose(fp); }
+                fp = fopen("/tmp/blk40_res_eh.bin", "wb");
+                if (fp) { fwrite(res, sizeof(float), dhc, fp); fclose(fp); }
+            }
+            if (!bad) {
+                const int cl_arg = getenv("MTP_NOCACHE") ? 0 : mtp->cache_len + b;   /* diagnostic: self-only attention */
+                float *k_out = mtp->k_cache + (size_t)cl_arg * mtp->kv_dim;   /* F32 cache: element offsets */
+                float *v_out = mtp->v_cache + (size_t)cl_arg * mtp->kv_dim;
+                if (mtp_skip & 1) memset(attn_out, 0, (size_t)d * sizeof(float));
+                else wubu_gqa_forward(mixed, 1, 1, &blk40->gqa, d, attn_out,
+                                 mtp->k_cache, mtp->v_cache, cl_arg,
+                                 k_out, v_out,
+                                 blk40->gqa.head_dim, blk40->gqa.q_heads, blk40->gqa.kv_heads);
+                if (!wubu_hc_combine(res, attn_out, inject, res2, d, hc)) bad = 102;
+                else {
+                    memcpy(res, res2, (size_t)dhc * sizeof(float));
+                    if (getenv("MTP_CHAIN_STAGE1")) memcpy(hn, res, (size_t)dhc * sizeof(float));   /* diagnostic: chain := post-attn res */
+                    if (mtp_dbg && b == 0) {
+                        double sa = 0; for (int i2 = 0; i2 < d; i2++) sa += (double)attn_out[i2]*attn_out[i2];
+                        double sm = 0; for (int i2 = 0; i2 < d; i2++) sm += (double)mixed[i2]*mixed[i2];
+                        fprintf(stderr, "MTPDBG attn_out_rms=%.3f mixed_attn_rms=%.3f\n", sqrt(sa/d), sqrt(sm/d));
+                    }
+                    if (getenv("MTP_DUMP_MIXED") && b == 0 && mtp->cache_len == 0) {
+                        FILE *fp4 = fopen("/tmp/blk40_inject_attn.bin", "wb");
+                        if (fp4) { fwrite(inject, sizeof(float), hc, fp4); fclose(fp4); }
+                    }
+                    if (!wubu_hc_mix(res, mtp->hc_ffn_norm, mtp->hc_ffn_down_inject, mtp->hc_ffn_up,
+                                     mixed, inject, scratch, d, hc, (int)mtp->hc_ffn_lr, 1e-6f)) bad = 103;
+                    else {
+                        if (mtp_skip & 2) memset(ffn_out, 0, (size_t)d * sizeof(float));
+                        else if (blk40->moe.loaded) {
+                            wubu_moe_forward(mixed, 1, 1, &blk40->moe, ffn_out, NULL,
+                                             model->n_active_experts, model->n_experts, d, model->d_ff);
+                        } else {
+                            memcpy(ffn_out, mixed, (size_t)d * sizeof(float));
+                        }
+                        if (!wubu_hc_combine(res, ffn_out, inject, res2, d, hc)) bad = 104;
+                        else {
+                            memcpy(res, res2, (size_t)dhc * sizeof(float));
+                            if (getenv("MTP_DUMP_MIXED") && b == 0 && mtp->cache_len == 0) {
+                                FILE *fp3 = fopen("/tmp/blk40_ffn_mixed.bin", "wb");
+                                if (fp3) { fwrite(mixed, sizeof(float), d, fp3); fclose(fp3); }
+                                fp3 = fopen("/tmp/blk40_ffn_out.bin", "wb");
+                                if (fp3) { fwrite(ffn_out, sizeof(float), d, fp3); fclose(fp3); }
+                            }
+                            if (getenv("MTP_DUMP_MIXED") && b == 0 && mtp->cache_len == 0) {
+                                FILE *fp5 = fopen("/tmp/blk40_inject_ffn.bin", "wb");
+                                if (fp5) { fwrite(inject, sizeof(float), hc, fp5); fclose(fp5); }
+                                fp5 = fopen("/tmp/blk40_res_final.bin", "wb");
+                                if (fp5) { fwrite(res, sizeof(float), dhc, fp5); fclose(fp5); }
+                            }
+                            if (mtp_dbg && b == 0) {
+                                double sf = 0; for (int i2 = 0; i2 < d; i2++) sf += (double)ffn_out[i2]*ffn_out[i2];
+                                double sr = 0; for (int i2 = 0; i2 < dhc; i2++) sr += (double)res[i2]*res[i2];
+                                fprintf(stderr, "MTPDBG ffn_out_rms=%.3f res_final_rms=%.3f\n", sqrt(sf/d), sqrt(sr/dhc));
+                            }
+                            if (mtp_skip & 32) {
+                                /* head-mix bypass: per-stream RMS with head gamma, mean over streams */
+                                memset(normed, 0, (size_t)d * sizeof(float));
+                                for (int s2 = 0; s2 < hc; ++s2) {
+                                    double ss3 = 0; const float *rs = res + (size_t)s2 * d;
+                                    for (int i2 = 0; i2 < d; i2++) ss3 += (double)rs[i2]*rs[i2];
+                                    const double inv3 = 1.0 / sqrt(ss3 / d + 1e-6);
+                                    for (int i2 = 0; i2 < d; i2++) normed[i2] += (float)(rs[i2] * inv3 * mtp->nextn_hc_head_norm[(size_t)s2*d+i2]);
+                                }
+                                for (int i2 = 0; i2 < d; i2++) normed[i2] /= (float)hc;
+                            }
+                            else if (!wubu_hc_mix(res, mtp->nextn_hc_head_norm, mtp->nextn_hc_head_down, mtp->nextn_hc_head_up,
+                                             normed, NULL, scratch, d, hc, (int)mtp->nextn_hc_lr, 1e-6f)) bad = 105;
+                            if (getenv("MTP_DUMP_MIXED") && b == 0 && mtp->cache_len == 0) {
+                                FILE *fp10 = fopen("/tmp/blk40_normed0.bin", "wb");
+                                if (fp10) { fwrite(normed, sizeof(float), d, fp10); fclose(fp10); }
+                            }
+                            if (model->output_weight_q) {
+                                quantized_matmul(normed, model->output_weight_q, model->output_weight_type,
+                                                 d, vs, 0, logits_b);
+                            } else {
+                                memset(logits_b, 0, (size_t)vs * sizeof(float));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        free(hn); free(e_norm); free(concat); free(mixed); free(attn_out);
+        free(ffn_out); free(normed); free(res2); free(inject); free(scratch);
+        if (bad) { if (getenv("MTP_DBG")) fprintf(stderr, "MTPDBG draft_forward BAD stage=%d cache_len=%d\n", bad, mtp->cache_len); return 0; }
+        if (getenv("MTP_CHAIN_EHONLY") || getenv("MTP_CHAIN_STAGE1")) memcpy(mtp->res_hc, hn, (size_t)dhc * sizeof(float));
+        mtp->cache_len += B;
+        return B;
+    }
+
+    if (!model->mtp.loaded) return 0;
+    
+    /* (mtp/blk40/vs declared above) */
     
     // Per-draft buffers (reuse across B to avoid mallocs)
     float *h_norm = (float *)malloc(model->d_model * sizeof(float));
@@ -1902,7 +2202,7 @@ int wubu_mtp_draft_forward(wubu_model_t *model,
         wubu_rms_norm(1, 1, model->d_model, cur, blk40->attn_norm_weight, 1e-6f, temp_norm);
         
         // GQA forward with KV cache
-        float *k_out = mtp->k_cache + (size_t)(mtp->cache_len + b) * mtp->kv_dim;
+        float *k_out = mtp->k_cache + (size_t)(mtp->cache_len + b) * mtp->kv_dim;   /* F32 cache offsets */
         float *v_out = mtp->v_cache + (size_t)(mtp->cache_len + b) * mtp->kv_dim;
         wubu_gqa_forward(temp_norm, 1, 1, &blk40->gqa, model->d_model, temp_attn,
                          mtp->k_cache, mtp->v_cache, mtp->cache_len + b,
@@ -1948,7 +2248,7 @@ int wubu_mtp_draft_forward(wubu_model_t *model,
 }
 
 void wubu_mtp_free(mtp_head_t *mtp) {
-    if (!mtp || !mtp->loaded) return;
+    if (!mtp) return;   /* partial loads land here via goto fail: free(NULL) is safe, leaks are not */
     free(mtp->nextn_hnorm);
     free(mtp->nextn_enorm);
     free(mtp->nextn_shared_head_norm);
@@ -1958,14 +2258,26 @@ void wubu_mtp_free(mtp_head_t *mtp) {
     free(mtp->blk40.post_attn_norm_weight);
     free(mtp->blk40.gqa.attn_q_norm_weight);
     free(mtp->blk40.gqa.attn_k_norm_weight);
-    // blk.40 MoE (blob-backed so only F32 pointers freed)
-    if (!mtp->blk40.moe.load_from_blob) {
-        free(mtp->blk40.moe.ffn_gate_inp);
-        free(mtp->blk40.moe.ffn_gate_inp_shexp);
-    } else {
-        free(mtp->blk40.moe.ffn_gate_inp);
-        free(mtp->blk40.moe.ffn_gate_inp_shexp);
-    }
+    // blk.40 MoE: F32 router copies + owned quantized copies (mtp_copy_q)
+    free(mtp->blk40.moe.ffn_gate_inp);
+    free(mtp->blk40.moe.ffn_gate_inp_shexp);
+    free(mtp->blk40.gqa.attn_q_weight_q);
+    free(mtp->blk40.gqa.attn_k_weight_q);
+    free(mtp->blk40.gqa.attn_v_weight_q);
+    free(mtp->blk40.gqa.attn_output_weight_q);
+    free((void *)mtp->blk40.gqa.attn_gate_weight_q);
+    free(mtp->blk40.moe.ffn_gate_exps_q);
+    free(mtp->blk40.moe.ffn_up_exps_q);
+    free(mtp->blk40.moe.ffn_down_exps_q);
+    free(mtp->blk40.moe.ffn_gate_shexp_q);
+    free(mtp->blk40.moe.ffn_up_shexp_q);
+    free(mtp->blk40.moe.ffn_down_shexp_q);
+    free(mtp->nextn_hc_head_norm);
+    free(mtp->nextn_hc_head_down);
+    free(mtp->nextn_hc_head_up);
+    free(mtp->hc_attn_norm); free(mtp->hc_attn_down_inject); free(mtp->hc_attn_up);
+    free(mtp->hc_ffn_norm); free(mtp->hc_ffn_down_inject); free(mtp->hc_ffn_up);
+    free(mtp->res_hc);
     free(mtp->k_cache);
     free(mtp->v_cache);
     memset(mtp, 0, sizeof(*mtp));
