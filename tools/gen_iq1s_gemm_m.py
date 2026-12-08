@@ -103,12 +103,12 @@ void main() {
                 const uint gidx = b * 8u + ib;   /* group index inside the row: drives as_ and the word offset */
                 const uint aw = gidx * 8u;       /* the single-position kernel's ab = (g+ib)*8 words */
                 for (uint m = 0u; m < nm; ++m) {
-                    /* Position m adds m*astride WORDS and m*asstride SCALES. Within the group, grid code gg covers 8
+                    /* Position (m0+m) adds (m0+m)*astride WORDS and (m0+m)*asstride SCALES. Within the group, grid code gg covers 8
                      * weights = two activation words, exactly as g8() reads them. */
-                    const float gs = as_[uint(gidx) + m * ss];
+                    const float gs = as_[uint(gidx) + (m0 + m) * ss];   /* (m0+m): pass base counts, or positions >=MAXPOS wrap to slot 0 (found by test_iq_np) */
                     float t = 0.0;
                     for (uint gg = 0u; gg < 4u; ++gg) {
-                        const uint off = aw + gg * 2u + m * st;
+                        const uint off = aw + gg * 2u + (m0 + m) * st;
                         const int a0 = a[off], a1 = a[off + 1u];
                         for (uint j = 0u; j < 4u; ++j) { t = fma(w32[gg * 8u + j], sb(a0, j), t); }
                         for (uint j = 0u; j < 4u; ++j) { t = fma(w32[gg * 8u + 4u + j], sb(a1, j), t); }
