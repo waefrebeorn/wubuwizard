@@ -710,6 +710,7 @@ static void hive_free_entry(entry *e)
     L.cache_alive[idx] = 0; L.cache_n--;
     L.cache_free[L.cache_free_n++] = (uint32_t) idx;
 }
+static int g_up_fault;   /* upload-batch fault latch (defined here: eviction lanes read it) */
 static int cache_evict_oldest(int pool) {
     if (L.cache_n <= 0) return 0;
     int victim = -1;
@@ -717,7 +718,7 @@ static int cache_evict_oldest(int pool) {
     for (int i = 0; i < L.cache_cap; ++i) {
         if (!L.cache_alive[i]) continue;
         const entry *ce = hive_entry(i);
-        if (ce->pool != pool || ce->pins > 0 || ce->uploading) continue;
+        if (ce->pool != pool || ce->pins > 0 || (ce->uploading && !g_up_fault)) continue;
         if (victim < 0 || ce->lru_tick < vtick) { victim = i; vtick = ce->lru_tick; }
     }
     if (victim < 0) {   /* pool empty (slot-count pressure): fall back to the global coldest UNPINNED */
@@ -725,7 +726,7 @@ static int cache_evict_oldest(int pool) {
         for (int i = 0; i < L.cache_cap; ++i) {
             if (!L.cache_alive[i]) continue;
             const entry *ce = hive_entry(i);
-            if (ce->pins > 0 || ce->uploading) continue;
+            if (ce->pins > 0 || (ce->uploading && !g_up_fault)) continue;
             if (victim < 0 || ce->lru_tick < vtick) { victim = i; vtick = ce->lru_tick; }
         }
     }
@@ -964,6 +965,7 @@ static entry *cache_get_inner(int64_t id) {
  * cache_get_pinned that finds an uploading entry drains the batch. Same-queue submission ordering
  * plus pin-held-to-collect makes this safe; staging buffers of async entries live until drain. */
 static int g_up_recording, g_up_pending;
+static long g_up_faults;   /* fault latch itself is declared above cache_evict_oldest */
 static pthread_mutex_t g_up_mtx = PTHREAD_MUTEX_INITIALIZER;   /* serializes up_cb recording vs get-path flush/drain */
 static struct { VkBuffer sw, sws; VkDeviceMemory swm, wsm; } g_up_stage[512];
 static int g_up_stage_n;
@@ -977,15 +979,25 @@ static void up_flush_locked(void)
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &L.up_cb;
     ++g_vk_subs;
+    if (g_up_fault) return;   /* latched: never submit again; drain reaps the batch's entries */
     if (vk_submit_locked(&si, L.up_fence) != VK_SUCCESS) {
-        fprintf(stderr, "VKUPLOAD-FATAL: async batch submit failed (device lost?) -- aborting rather than serving undma'd weights\n");
-        abort();
+        g_up_fault = 1; ++g_up_faults;
+        fprintf(stderr, "VKUPLOAD-FAULT: async batch submit failed (device lost?) -- latch set (#%ld), uploads declining to CPU fallback; uploading entries will be reaped on touch/eviction\n", g_up_faults);
+        return;
     }
     g_up_pending = 1;
 }
 static void up_flush(void) { pthread_mutex_lock(&g_up_mtx); up_flush_locked(); pthread_mutex_unlock(&g_up_mtx); }
 static void up_drain_locked(void)
 {
+    if (g_up_fault) {   /* batch never submitted (or submit failed): reap staging; entries die in get/evict */
+        for (int i = 0; i < g_up_stage_n; ++i) {
+            if (g_up_stage[i].sw)  { vkDestroyBuffer(L.dev, g_up_stage[i].sw, NULL);  vkFreeMemory(L.dev, g_up_stage[i].swm, NULL); }
+            if (g_up_stage[i].sws) { vkDestroyBuffer(L.dev, g_up_stage[i].sws, NULL); vkFreeMemory(L.dev, g_up_stage[i].wsm, NULL); }
+        }
+        g_up_stage_n = 0; g_up_pending = 0;
+        return;
+    }
     if (!g_up_pending) return;
     vk_counted_wait(L.dev, 1, &L.up_fence, VK_TRUE, UINT64_MAX);
     vkResetFences(L.dev, 1, &L.up_fence);
@@ -1001,6 +1013,18 @@ static void up_drain(void) { pthread_mutex_lock(&g_up_mtx); up_drain_locked(); p
 static entry *cache_get_pinned(int64_t id) {
     pthread_mutex_lock(&g_cache_mtx);
     entry *e = cache_get_inner(id);
+    if (e && e->uploading && g_up_fault) {
+        /* faulted batch entry: weights never landed -- destroy + free under the lock, report miss */
+        if (e->w)  { vkDestroyBuffer(L.dev, e->w, NULL);  vkFreeMemory(L.dev, e->wm, NULL); }
+        if (e->ws) { vkDestroyBuffer(L.dev, e->ws, NULL); vkFreeMemory(L.dev, e->wsm, NULL); }
+        if (e->ds)  vkFreeDescriptorSets(L.dev, L.dp, 1, &e->ds);
+        if (e->dsg) vkFreeDescriptorSets(L.dev, L.dpg, 1, &e->dsg);
+        L_res_bytes -= (e->bytes < L_res_bytes ? e->bytes : L_res_bytes);
+        L_pool_bytes[e->pool] -= (e->bytes < L_pool_bytes[e->pool] ? e->bytes : L_pool_bytes[e->pool]);
+        hive_free_entry(e);
+        pthread_mutex_unlock(&g_cache_mtx);
+        return NULL;
+    }
     if (e && e->uploading) {
         pthread_mutex_unlock(&g_cache_mtx);
         up_flush(); up_drain();   /* wait OUTSIDE the lock; eviction skips uploading entries, so e survives (refind anyway) */
@@ -1050,13 +1074,15 @@ static entry *stage_finish(int64_t id, int ty, int n_rows, int n_in, int nblk,
                            VkBuffer sw, VkDeviceMemory swm, VkBuffer sws, VkDeviceMemory swsm,
                            size_t wbytes, size_t sbytes, entry *scratch, int pool, int async) {
     entry *e = NULL;
+    entry *he = NULL;
+    if (g_up_fault) goto done;   /* latched fault: decline (CPU fallback upstream); staging aborted at done */
     if (getenv("IN2_VK_DEBUG")) fprintf(stderr, "stage_pack: id=%lld ty=%d rows=%d nblk=%d wb=%zu sb=%zu dev=%p\n",
                                        (long long) id, ty, n_rows, nblk, wbytes, sbytes, (void *) L.dev);
 
     /* The entry has to exist before the device-local buffers: the refactor that split this out of cache_upload lost these
      * five lines and kept the descriptor write, which handed Vulkan null buffers and faulted inside the driver. */
     e = scratch ? scratch : hive_alloc_entry();
-    entry *he = scratch ? NULL : e;   /* hive-owned slot to release on failure paths */
+    he = scratch ? NULL : e;   /* hive-owned slot to release on failure paths */
     if (!e) goto done;
     /* GLOBAL monotonic gen: per-slot counters collide across eviction compaction
      * (a tensor re-uploaded into a different slot can cold-hit a stale (id,gen) set
@@ -1117,6 +1143,7 @@ static entry *stage_finish(int64_t id, int ty, int n_rows, int n_in, int nblk,
     }
     up_flush_locked(); up_drain_locked();
     pthread_mutex_unlock(&g_up_mtx);
+    if (g_up_fault) { e = NULL; goto done; }   /* batch never landed: fail the entry (he freed at done) */
     L.upload_s += vk_now() - t0;
     if (getenv("IN2_VK_STATS"))
         fprintf(stderr, "VKUPLOAD ty=%d %.1f MB in %.0f ms (%.2f GB/s)\n", ty, (double) (wbytes + sbytes) / 1e6,

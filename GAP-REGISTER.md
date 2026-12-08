@@ -705,6 +705,14 @@ Slermable pieces, in dependency order:
      single dispatch (IN2_CHAIN_GATHERDISP) token-identical @128 but
      7.69 tok/s vs per-expert 8.64 -- 16 copies/visit cost more than
      8 small dispatches save. Per-expert dispatch stands.
+     MFLASHKV DEEP DIVE 2026-12-07 (MiniMax-AI/MFlashKV MIT):
+     IoBatch device descriptors + submit/finish waves + per-request
+     64B status + link fault latch; transport (RoCE + custom kernel
+     module) not portable to laptop, semantics are. Ours landed:
+     FAULT LATCH -- upload submit failure now latches instead of
+     abort(): uploads decline to CPU fallback, faulted entries reap
+     on touch/eviction. Next ownables: NVFP4 KV module, SSD-tier
+     wiring into the shadow store, wave pipelining (2nd upload CB).
      PREFILL PROFILE 2026-12-07: 124128 visits/2586tok, wall 314us,
      wait 274us (87%), sub 4.5us, uploads=59 (resident hits) --
      prefill is GPU-exec-bound on small dispatches, not upload-bound;
