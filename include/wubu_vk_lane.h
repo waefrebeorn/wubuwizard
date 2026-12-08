@@ -163,6 +163,13 @@ int wubu_vk_graph_rec_attn2(vk_graph_t *g, int64_t tid_q, const void *rows_q, in
                             uint64_t xb_in, uint64_t *out_buf);
 /* Host map pointer for a graph-created buffer (NULL if not created mapped). */
 float *wubu_vk_graph_buf_map(vk_graph_t *g, uint64_t h);
+/* Elementwise kernels (slice 7 prep): out = a*sigmoid(g) gate; out = a+b residual. Entry + graph record. */
+int wubu_vk_gatemul(const float *a, const float *g, int n, float *out);
+int wubu_vk_addvec(const float *a, const float *b, int n, float *out);
+int wubu_vk_graph_rec_gatemul(vk_graph_t *g, uint64_t ab, uint64_t gb, uint64_t ob, int n);
+int wubu_vk_graph_rec_addvec(vk_graph_t *g, uint64_t ab, uint64_t bb, uint64_t ob, int n);
+/* Recorded buffer copy (ring append): src[soff..] -> dst[doff..], bytes long. */
+int wubu_vk_graph_rec_copy(vk_graph_t *g, uint64_t sb, uint64_t soff, uint64_t db, uint64_t doff, size_t bytes);
 #endif /* WUBU_VK_LANE_H */
 
 /* Q2_0 (ggml type 42) down projection: n experts, one f32 activation each, results written into ys[i]. Returns 0 on
