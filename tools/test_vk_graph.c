@@ -56,6 +56,19 @@ int main(void)
         double tg = (double) (t1.tv_sec - t0.tv_sec) * 1e6 + (double) (t1.tv_nsec - t0.tv_nsec) / 1e3;
         printf("TIMING immediate %.1f us/op | graph replay %.1f us/op (%.2fx)\n", ti / 200.0, tg / 200.0, ti / tg);
     }
+    {   /* ping-pong: two graphs recorded identically, alternated -> staging overlaps exec */
+        vk_graph_t *g2 = wubu_vk_graph_new();
+        if (!g2 || wubu_vk_graph_record_rmsnorm_bt(g2, TID, rows, TY, NROWS, NIN, nw, 1e-5f, 1) != 1) { printf("FAIL pingpong record\n"); return 1; }
+        struct timespec t0, t1;
+        clock_gettime(CLOCK_MONOTONIC, &t0);
+        for (int i = 0; i < 200; ++i) { if (wubu_vk_graph_replay(i & 1 ? g2 : g, x1, y_g1) != 1) { printf("FAIL pingpong replay\n"); return 1; } }
+        clock_gettime(CLOCK_MONOTONIC, &t1);
+        double tp = (double) (t1.tv_sec - t0.tv_sec) * 1e6 + (double) (t1.tv_nsec - t0.tv_nsec) / 1e3;
+        const int exactp = memcmp(y_g1, y_imm1, sizeof(float) * NROWS) == 0;
+        printf("%s pingpong %.1f us/op bit-exact=%d\n", exactp ? "PASS" : "FAIL", tp / 200.0, exactp);
+        if (!exactp) fails++;
+        wubu_vk_graph_free(g2);
+    }
     wubu_vk_graph_free(g);
     printf(fails ? "RESULT FAIL %d\n" : "RESULT PASS\n", fails);
     return fails != 0;
