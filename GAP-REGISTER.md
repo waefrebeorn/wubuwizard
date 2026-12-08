@@ -911,3 +911,4 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
   * VK DN_LANE defer: 15.62s vs def 15.14s (128tok decode) AND token-divergent — rejected.
   * VK chain (IN2_MOE_CHAIN+FORCE, re-measured post-pinning): 15.55s vs 15.14s, diverges at token 57 — rejected (3rd measurement).
   * Remaining VK gap is architectural: ~56 serialised submit->wait visits/token (wait 387us/visit steady) vs peers' pipelined/graph launches (50-86 tok/s). Closing it needs submission pipelining across visits without lock-across-collect — restructure, not a knob.
+- VK fence spin LANDED: vk_counted_wait spin cap 250us->2000us default (IN2_VK_SPIN_US): fences signal ~390us so the old cap forced a blocking wakeup per visit. A/B 128tok decode: 14.91s@250 / 13.41s@2000 / 13.80s@inf, token-identical. ~10% decode win.

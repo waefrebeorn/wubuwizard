@@ -206,7 +206,12 @@ static VkResult vk_counted_wait(VkDevice d, uint32_t n, const VkFence *f, VkBool
                 struct timespec a;
                 clock_gettime(CLOCK_MONOTONIC, &a);
                 const double us = (double) (a.tv_sec - t0.tv_sec) * 1e6 + (double) (a.tv_nsec - t0.tv_nsec) / 1e3;
-                if (us > 250.0) break;
+                /* spin budget: fences here signal at ~390us, past the old 250us cap,
+                 * forcing a blocking wakeup (scheduler latency) on every visit.
+                 * IN2_VK_SPIN_US tunes it (0 = poll forever until signal/timeout). */
+                static double spin_us = -1.0;
+                if (spin_us < 0) { const char *e = getenv("IN2_VK_SPIN_US"); spin_us = e ? atof(e) : 2000.0; }   /* A/B: 2000us 13.41s vs 250us 14.91s @128tok decode, token-identical */
+                if (spin_us > 0 && us > spin_us) break;
             }
         }
     }
