@@ -202,7 +202,7 @@ int main(int argc, char **argv) {
      * continuation. State follows the file exactly (no rollback needed);
      * reports what fraction of positions the trunk argmax would reproduce
      * verbatim and how much of that a burst proposer span covers. */
-    if (g_edit_ftoks) {
+    if (g_edit_ftoks && !getenv("EDIT_VERIFY")) {
         const int plen = getenv("EDIT_LEN") ? atoi(getenv("EDIT_LEN")) : 512;
         wubu_edit_burst eb;
         wubu_edit_burst_init(&eb);
@@ -238,6 +238,118 @@ int main(int argc, char **argv) {
         fprintf(stderr, "EDIT_PROBE: positions=%d coincidence=%.1f%% span_coverage=%.1f%% span_hit_of_cov=%.1f%%\n",
                 npos, npos ? 100.0 * coinc / npos : 0.0, npos ? 100.0 * span_cov / npos : 0.0,
                 span_cov ? 100.0 * span_hit / span_cov : 0.0);
+        wubu_edit_burst_free(&eb);
+        free(g_edit_ftoks); g_edit_ftoks = NULL;
+        wubu_tokenizer_free(&tok);
+        wubu_model_free(&mdl);
+        return 0;
+    }
+
+    /* EDIT_VERIFY: true burst speculative editing. Proposer spans from the
+     * file are verified with ONE batched trunk forward; on mismatch the
+     * model rolls back (checkpoint) and commits only the accepted prefix.
+     * Output must be greedy-identical to EDIT_NOBURST=1 (same loop). */
+    if (g_edit_ftoks && getenv("EDIT_VERIFY")) {
+        const int elen = getenv("EDIT_LEN") ? atoi(getenv("EDIT_LEN")) : 512;
+        const int no_burst = getenv("EDIT_NOBURST") != NULL;
+        wubu_edit_burst eb;
+        wubu_edit_burst_init(&eb);
+        wubu_edit_burst_set_prediction(&eb, g_edit_ftoks, (size_t)g_edit_ntok, 1);
+        uint32_t tail3[3] = {0, 0, 0};
+        if (n_prompt >= 3) {
+            tail3[0] = (uint32_t)prompt_tokens[n_prompt - 3];
+            tail3[1] = (uint32_t)prompt_tokens[n_prompt - 2];
+            tail3[2] = (uint32_t)prompt_tokens[n_prompt - 1];
+        }
+        const int VMAX = 64;
+        float *embdB = (float *)malloc((size_t)(VMAX + 1) * D * sizeof(float));
+        float *logitsB = (float *)malloc((size_t)(VMAX + 1) * vs * sizeof(float));
+        int *batch_toks = (int *)malloc((VMAX + 1) * sizeof(int));
+        int *emit_ids = (int *)malloc(((size_t)elen + VMAX + 2) * sizeof(int));
+        int n_emit = 0, n_bursts = 0, n_burst_tok = 0, n_mismatch = 0;
+        const double tv0 = wall_clock();
+        float *cur_logits = last_logits;
+        int done = 0;
+        while (n_emit < elen && !done) {
+            int main_token = argmax(cur_logits, vs);
+            emit_ids[n_emit++] = main_token;
+            tail3[0] = tail3[1]; tail3[1] = tail3[2]; tail3[2] = (uint32_t)main_token;
+            if (n_emit >= elen) break;
+            const uint32_t *span = NULL; uint32_t slen = 0;
+            wubu_burst_match m = { WUBU_BURST_SRC_NONE, WUBU_BURST_NONE, 0, 0 };
+            int burst_ok = 0;
+            if (!no_burst && eb.cooldown == 0) {
+                m = wubu_edit_burst_find(&eb, tail3, 3, &span, &slen);
+                if (m.src == WUBU_BURST_SRC_PRED && span && slen >= eb.pred_smin) burst_ok = 1;
+            }
+            if (burst_ok) {
+                int v = (int)slen; if (v > VMAX) v = VMAX;
+                if (n_emit + v > elen) v = elen - n_emit;
+                if (v < 1) v = 1;
+                /* verify batch: [main_token, span0..span_{v-2}] (v tokens) */
+                batch_toks[0] = main_token;
+                get_embd(&mdl, main_token, embdB, emb_file);
+                for (int i = 0; i < v - 1; i++) {
+                    batch_toks[1 + i] = (int)span[i];
+                    get_embd(&mdl, (int)span[i], embdB + (size_t)(1 + i) * D, emb_file);
+                }
+                if (!wubu_model_checkpoint(&mdl)) { fprintf(stderr, "checkpoint failed\n"); return 1; }
+                int acc = 0;
+                if (!getenv("EDIT_BATCHVERIFY")) {   /* sequential default: batched decode forwards diverge from T=1 greedy (measured) */
+                    /* sequential T=1 verify+commit (discriminator: batched-path divergence?) */
+                    for (int i = 0; i < v; i++) {
+                        mdl.ple_tokens = &batch_toks[i];
+                        wubu_model_forward_from_embd(&mdl, embdB + (size_t)i * D, 1, 1, logitsB);
+                        int pred = argmax(logitsB, vs);
+                        if (pred == (int)span[i]) acc++; else break;
+                    }
+                    wubu_model_rollback(&mdl);
+                    for (int i = 0; i <= acc; i++) {
+                        mdl.ple_tokens = &batch_toks[i];
+                        wubu_model_forward_from_embd(&mdl, embdB + (size_t)i * D, 1, 1, logits_out);
+                    }
+                    cur_logits = logits_out;
+                } else {
+                    mdl.ple_tokens = batch_toks;
+                    wubu_model_forward_from_embd(&mdl, embdB, 1, v, logitsB);
+                    for (int i = 0; i < v; i++) {
+                        int pred = argmax(logitsB + (size_t)i * vs, vs);
+                        if (pred == (int)span[i]) acc++; else break;
+                    }
+                    wubu_model_rollback(&mdl);
+                    /* commit [main_token, span0..span_{acc-1}] (acc+1 tokens) */
+                    mdl.ple_tokens = batch_toks;
+                    wubu_model_forward_from_embd(&mdl, embdB, 1, acc + 1, logitsB);
+                    memcpy(logits_out, logitsB + (size_t)acc * vs, (size_t)vs * sizeof(float));
+                    cur_logits = logits_out;
+                }
+                n_bursts++;
+                n_burst_tok += acc;
+                if (acc < v) n_mismatch++;
+                wubu_edit_burst_on_accept(&eb, &m, (uint32_t)acc);
+                for (int i = 0; i < acc && n_emit < elen; i++) {
+                    emit_ids[n_emit++] = (int)span[i];
+                    tail3[0] = tail3[1]; tail3[1] = tail3[2]; tail3[2] = span[i];
+                    wubu_edit_burst_note_generated(&eb, span[i]);
+                }
+                if (eb.cooldown > 0) eb.cooldown--;
+            } else {
+                if (eb.cooldown > 0) eb.cooldown--;
+                wubu_edit_burst_note_generated(&eb, (uint32_t)main_token);
+                get_embd(&mdl, main_token, cur, emb_file);
+                mdl.ple_tokens = &main_token;
+                wubu_model_forward_from_embd(&mdl, cur, 1, 1, logits_out);
+                cur_logits = logits_out;
+            }
+            (void)done;
+        }
+        const double tv1 = wall_clock();
+        fprintf(stderr, "EDIT_VERIFY%s: emitted=%d bursts=%d burst_tokens=%d mismatches=%d wall=%.2fs rate=%.1f tok/s\n",
+                no_burst ? "[plain]" : "", n_emit, n_bursts, n_burst_tok, n_mismatch,
+                tv1 - tv0, n_emit / (tv1 - tv0 > 0 ? tv1 - tv0 : 1.0));
+        fprintf(stderr, "EDIT_IDS:");
+        for (int i = 0; i < n_emit; i++) fprintf(stderr, "%d%s", emit_ids[i], i + 1 < n_emit ? "," : "\n");
+        free(embdB); free(logitsB); free(batch_toks); free(emit_ids);
         wubu_edit_burst_free(&eb);
         free(g_edit_ftoks); g_edit_ftoks = NULL;
         wubu_tokenizer_free(&tok);

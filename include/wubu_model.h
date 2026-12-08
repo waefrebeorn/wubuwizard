@@ -336,6 +336,8 @@ typedef struct wubu_model_t {
     // Model state save/restore (for speculative decode rollback)
     float *ssm_states_saved;    // same size as ssm_states
     float *conv_states_saved;   // same size as conv_states
+    float *ple_conv_state_saved;  // PLE depthwise-conv history (forward-mutated)
+    int64_t ple_prev_saved[2];    // PLE n-gram hash prev tokens
     int gqa_cache_len_saved;
     int mtp_cache_len_saved;
 
