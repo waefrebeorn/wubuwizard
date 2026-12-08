@@ -27,6 +27,12 @@
 #include "wubu_ssm.h"
 #include "wubu_moe.h"
 #include "wubu_tokenizer.h"
+#include "wubu_edit_burst.h"
+
+/* EDIT_FILE probe state (teacher-forced burst-coincidence measurement) */
+static uint32_t *g_edit_ftoks = NULL;
+static int g_edit_ntok = 0;
+static int g_edit_prime = 0;
 #include "gguf_reader.h"
 #include <stdio.h>
 #include <stdlib.h>
@@ -119,6 +125,29 @@ int main(int argc, char **argv) {
     int prompt_tokens[1024];
     int n_prompt = wubu_tokenizer_encode(&tok, prompt, prompt_tokens, 1024);
     if (n_prompt <= 0) { prompt_tokens[0] = tok.bos_id >= 0 ? tok.bos_id : 248044; n_prompt = 1; }
+
+    /* EDIT_FILE: prime with the file's first EDIT_PRIME tokens instead of argv prompt */
+    if (getenv("EDIT_FILE")) {
+        const char *ef = getenv("EDIT_FILE");
+        FILE *f = fopen(ef, "rb");
+        if (!f) { fprintf(stderr, "EDIT_FILE: cannot open %s\n", ef); return 1; }
+        fseek(f, 0, SEEK_END); long fsz = ftell(f); fseek(f, 0, SEEK_SET);
+        char *ftext = (char *)malloc((size_t)fsz + 1);
+        if (!ftext || fread(ftext, 1, (size_t)fsz, f) != (size_t)fsz) { fclose(f); return 1; }
+        ftext[fsz] = 0; fclose(f);
+        const int tok_cap = (int)fsz + 1024;
+        int *toks = (int *)malloc((size_t)tok_cap * sizeof(int));
+        g_edit_ntok = wubu_tokenizer_encode(&tok, ftext, toks, tok_cap);
+        free(ftext);
+        if (g_edit_ntok <= 0) { free(toks); fprintf(stderr, "EDIT_FILE: tokenize failed\n"); return 1; }
+        g_edit_ftoks = (uint32_t *)toks;
+        g_edit_prime = getenv("EDIT_PRIME") ? atoi(getenv("EDIT_PRIME")) : 256;
+        if (g_edit_prime > 1000) g_edit_prime = 1000;
+        if (g_edit_prime > g_edit_ntok) g_edit_prime = g_edit_ntok;
+        n_prompt = g_edit_prime;
+        for (int i = 0; i < n_prompt; i++) prompt_tokens[i] = toks[i];
+        fprintf(stderr, "EDIT_FILE: %d tokens, priming with first %d\n", g_edit_ntok, n_prompt);
+    }
     fprintf(stderr, "Prompt: %d tokens\n", n_prompt);
 
     // Embeddings for prompt
@@ -168,6 +197,53 @@ int main(int argc, char **argv) {
     float *last_logits = logits_buf + (n_prompt - 1) * vs;
     get_embd(&mdl, prompt_tokens[n_prompt - 1], prev_cur, emb_file);
     memcpy(cur, prev_cur, D * sizeof(float));
+
+    /* EDIT_PROBE: teacher-forced burst-coincidence measurement over the file
+     * continuation. State follows the file exactly (no rollback needed);
+     * reports what fraction of positions the trunk argmax would reproduce
+     * verbatim and how much of that a burst proposer span covers. */
+    if (g_edit_ftoks) {
+        const int plen = getenv("EDIT_LEN") ? atoi(getenv("EDIT_LEN")) : 512;
+        wubu_edit_burst eb;
+        wubu_edit_burst_init(&eb);
+        wubu_edit_burst_set_prediction(&eb, g_edit_ftoks, (size_t)g_edit_ntok, 1);
+        uint32_t tail3[3] = {0, 0, 0};
+        if (n_prompt >= 3) {
+            tail3[0] = (uint32_t)prompt_tokens[n_prompt - 3];
+            tail3[1] = (uint32_t)prompt_tokens[n_prompt - 2];
+            tail3[2] = (uint32_t)prompt_tokens[n_prompt - 1];
+        }
+        int endpos = g_edit_prime + plen;
+        if (endpos > g_edit_ntok) endpos = g_edit_ntok;
+        int coinc = 0, span_cov = 0, span_hit = 0, npos = 0;
+        const float *cl = last_logits;
+        for (int pos = g_edit_prime; pos < endpos; pos++) {
+            const int ftok = (int)g_edit_ftoks[pos];
+            const int am = argmax((float *)cl, vs);
+            if (am == ftok) coinc++;
+            const uint32_t *span = NULL; uint32_t slen = 0;
+            wubu_burst_match m = wubu_edit_burst_find(&eb, tail3, 3, &span, &slen);
+            const int in_span = (m.src == WUBU_BURST_SRC_PRED && span && slen > 0 && (int)span[0] == ftok);
+            if (m.src == WUBU_BURST_SRC_PRED && slen > 0) span_cov++;
+            if (in_span && am == ftok) span_hit++;
+            wubu_edit_burst_note_generated(&eb, (uint32_t)ftok);
+            if (m.src != WUBU_BURST_SRC_NONE) wubu_edit_burst_on_accept(&eb, &m, in_span ? 1u : 0u);
+            get_embd(&mdl, ftok, cur, emb_file);
+            mdl.ple_tokens = &ftok;
+            wubu_model_forward_from_embd(&mdl, cur, 1, 1, logits_out);
+            cl = logits_out;
+            tail3[0] = tail3[1]; tail3[1] = tail3[2]; tail3[2] = (uint32_t)ftok;
+            npos++;
+        }
+        fprintf(stderr, "EDIT_PROBE: positions=%d coincidence=%.1f%% span_coverage=%.1f%% span_hit_of_cov=%.1f%%\n",
+                npos, npos ? 100.0 * coinc / npos : 0.0, npos ? 100.0 * span_cov / npos : 0.0,
+                span_cov ? 100.0 * span_hit / span_cov : 0.0);
+        wubu_edit_burst_free(&eb);
+        free(g_edit_ftoks); g_edit_ftoks = NULL;
+        wubu_tokenizer_free(&tok);
+        wubu_model_free(&mdl);
+        return 0;
+    }
 
     // Draft-KV process-fill over the prompt (llama.cpp process() semantics):
     // entry p pairs target streams at p-1 (zeros for p=0) with embd(tok p).
