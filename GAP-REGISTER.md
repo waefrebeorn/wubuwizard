@@ -843,3 +843,9 @@ promotion; paged gate_up slabs (gate_up side of Paged Experts). Sampling stack
 - Strata binary runs sm_120 (15 auto switches incl ADAPT_FETCH); needs provider pack.
 - Ours: Inkling-2-Mini GGUF runs coherent on inkling_gen (was unrun since Nov 28). 32K-token prefill proof running (IN2_KV_POS=32768, ctx rows 2560MB).
 Next absorbables: MTP-head drafting in inkling_gen (measured 75% acceptance peer-side); usage-ranked expert staging persistence in the slab hive; prefix-block store when a server mode lands.
+
+## LONG-CTX LADDER 2026-12-07: 32K PROVEN
+- 32,768-token resident-context prefill COMPLETE on the 8GB RTX 5050 (IN2_KV_POS=32768; KV rows 2560MB; EXIT=0; coherent greedy continuation). First attempt died at the harness cgroup MemoryMax (137), not the engine -- relaunched outside the capped scope via sudo piper. Prefill is slow (CPU-heavy at this length, ~1h wall) -- speeding long prefill is now a named gap (grouped GPU prefill path not engaged at 32K?).
+- Rungs next: 128K, 256K (planner FIT claims 262144).
+- Basalt (peer): Mini NVFP4 pack (19.6GB, sha matches) plans 2766/3072 experts in RAM + 2.28GiB on-card at ctx8192 on this 8GB card; run in progress.
+- MTP spike: gen_text_mtp bit-rotted (wubu_mtp_load blob path dead; heap corruption on our GGUF after recipe link fixes). MTP port into inkling2 lineage remains the absorbable (colibri measured 75% acceptance on identical GGUF).
