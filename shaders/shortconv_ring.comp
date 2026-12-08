@@ -1,0 +1,23 @@
+// shortconv_ring.comp -- depthwise shortconv over a RING buffer (in2_shortconv semantics
+// with row = pos % cap): out[c] for the CURRENT position gp only.
+// out = (sum_tap w[c*k+tap] * ring[(gp-(k-1-tap))%cap][c] + ring[gp%cap][c]) / sqrt(k+1),
+// skipping taps whose source position < 0. Parity gate: tools/test_vk_shortconv_ring.c.
+#version 450
+#extension GL_ARB_separate_shader_objects : enable
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer X { float x[]; };
+layout(set = 0, binding = 1) buffer W { float w[]; };
+layout(set = 0, binding = 2) buffer O { float o[]; };
+layout(push_constant) uniform PC { uint channels; uint k; uint gp; uint cap; } pc;
+void main() {
+    uint c = gl_GlobalInvocationID.x;
+    if (c >= pc.channels) return;
+    float acc = 0.0;
+    for (uint tap = 0u; tap < pc.k; ++tap) {
+        int src = int(pc.gp) - (int(pc.k) - 1 - int(tap));
+        if (src < 0) continue;
+        acc += w[c * pc.k + tap] * x[(uint(src) % pc.cap) * pc.channels + c];
+    }
+    float res = x[(pc.gp % pc.cap) * pc.channels + c];
+    o[c] = (acc + res) * inversesqrt(float(pc.k) + 1.0);
+}

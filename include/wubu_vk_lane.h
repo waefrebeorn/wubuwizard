@@ -102,6 +102,8 @@ int wubu_vk_l2clip(const float *x, const float *scale, int nh, int hd, float thr
 /* GPU ring attention (M2): K/V addressed by (j % cap). 1=done, 0=declined. */
 int wubu_vk_attn_ring(const float *q, const float *Kring, const float *Vring, const float *bias, const float *sink,
                       int nh, int hd, int kdim, int nkey, int kvh_stride, int gp, int jlo, int ext, int cap, float *out);
+/* GPU ring shortconv (M2): conv output for current pos gp over ring rows. 1=done, 0=declined. */
+int wubu_vk_shortconv_ring(const float *ring, int cap, int gp, int channels, const float *w, int k, float *out);
 #endif /* WUBU_VK_LANE_H */
 
 /* Q2_0 (ggml type 42) down projection: n experts, one f32 activation each, results written into ys[i]. Returns 0 on
