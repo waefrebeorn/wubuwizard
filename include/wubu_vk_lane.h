@@ -138,6 +138,9 @@ void wubu_vk_graph_set_io(vk_graph_t *g, float *in_map, size_t in_bytes, float *
 int wubu_vk_graph_replay_io(vk_graph_t *g, const float *x, float *out);
 /* Graph-owned buffer (HOST_VISIBLE|COHERENT storage); mapped=1 returns host pointer. Freed at graph_free. */
 uint64_t wubu_vk_graph_buf(vk_graph_t *g, size_t bytes, int mapped, float **out_map);
+/* Graph MoE gate_up (IQ1_S fused guact) record; expo buffer rewritten per replay by caller. */
+int wubu_vk_graph_rec_guact(vk_graph_t *g, int64_t tid, const void *rows, int n_rows_total, int n_in,
+                            int n_exps, int dff, uint64_t xb, uint64_t escb, uint64_t dxqb, uint64_t expob);
 #endif /* WUBU_VK_LANE_H */
 
 /* Q2_0 (ggml type 42) down projection: n experts, one f32 activation each, results written into ys[i]. Returns 0 on
