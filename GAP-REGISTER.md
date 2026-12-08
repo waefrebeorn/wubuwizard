@@ -873,3 +873,9 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
 - Measured (32 tok, "The capital of France is", temp0): draft0 acceptance ~52%; both-accepted 5/20 attempts (25%) with draft=2; coherent main text. Llama.cpp oracle on same GGUF: 19/35 draft tokens (54%).
 - EMA cyclic correction OFF by default (opt-in MTP_CORR): measured harmful (1 vs 5 both-accepted).
 - Open: draft1 ranks still degrade vs llama (remaining delta: quantized_matmul activation-quantization noise ~7% on attn/ffn outputs vs llama ggml kernels; 1207 head A/B pending).
+
+## PEER ABSORBABLES 2026-12-07 (qe / IPC-PHOTON / qwen4_fast)
+- G15 CPU: qe cursor dispatch (QE_DYN_KB=64KiB row chunks from atomic cursor; P-cores take more rows; byte-identical). Our OpenMP row loops end dispatches on E-cores (32.5ms/89ms wait measured by qe on same topology class). Gap: port cursor dispatch to quantized_matmul_batched row loops; measure barrier wait first.
+- G16: IPC-PHOTON refinements over our shadow solver: exact log-sum-exp softmax over exact+parent slots (ours: centre-bias slots), recurrent milestone snapshots every 4096 tokens for SSM layers (seekable prefix tree), left-aligned chunking invariant audit, convex-hull guard on compressed keys, layer-selective retrieval tiering.
+- VK lane: expert hotness ranking for slab pinning (qwen4_fast: 19.1M-hit profile, top-75% experts = 98.76% hits; cold tail zero-copy UVA). Gap: routing-frequency counter + ranked pinning in hive residency.
+- G15 dyn dispatch LANDED: quantized_matmul_batched rows now dynamic-chunk dispatched (~64KiB weights/chunk, WUBU_DYN_KB tunable, WUBU_NO_DYN_ROWS opt-out). A/B on this 8P+8E box: STATIC 24.13/22.85s vs DYN 22.83/22.69s (gen_text 32tok), byte-identical output. qe (haschka/qe) measured the same effect bigger (32.5ms wait of 89ms step).

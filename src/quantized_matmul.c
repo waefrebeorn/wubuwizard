@@ -563,6 +563,30 @@ void quantized_matmul_batched(const float *x,
     int64_t n_blocks_per_col = (n_rows + QK8K_ELEMS - 1) / QK8K_ELEMS;
     int64_t col_stride = (col_stride_bytes > 0) ? col_stride_bytes : (n_blocks_per_col * blk_sz);
 
+    /* Hybrid P/E cores: equal static slices end every dispatch on an E-core
+     * (qe measured 32.5ms of an 89ms step waiting). WUBU_DYN_ROWS switches to
+     * dynamic chunk dispatch (~WUBU_DYN_KB KiB of weights per chunk, default
+     * 64) so fast cores take more rows; results are byte-identical. */
+    if (!getenv("WUBU_NO_DYN_ROWS")) {   /* default on (qe-style cursor dispatch) */
+        int64_t dyn_kb = 64;
+        const char *ek = getenv("WUBU_DYN_KB");
+        if (ek) dyn_kb = atol(ek);
+        int64_t chunk = (dyn_kb * 1024) / (col_stride > 0 ? col_stride : 1);
+        if (chunk < 1) chunk = 1;
+        #pragma omp parallel for schedule(dynamic, chunk) if(n_cols > 32)
+        for (int64_t j = 0; j < n_cols; j++) {
+            const void *w_col = (const uint8_t *)W + j * col_stride;
+#if defined(__AVX2__) || defined(__SSE2__)
+            _mm_prefetch((const char *)W + ((j + 1) < n_cols ? (j + 1) : j) * col_stride, _MM_HINT_T0);
+#endif
+            for (int i = 0; i < N; i++) {
+                const void *q8_i = (const uint8_t *)q8_all + i * q8_tok_bytes;
+                dot_fn((int)n_rows, &y[i * n_cols + j], 0, w_col, 0, q8_i, 0, 1);
+            }
+        }
+        if (q8_all != stack_buf) free(q8_all);
+        return;
+    }
     #pragma omp parallel for if(n_cols > 32)
     for (int64_t j = 0; j < n_cols; j++) {
         const void *w_col = (const uint8_t *)W + j * col_stride;
