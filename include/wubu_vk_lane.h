@@ -77,6 +77,8 @@ int wubu_vk_rmsnorm(const float *x, const float *w, int n, float eps, float *out
 int wubu_vk_router(const float *x, const float *W, const float *bias, int n_expert, int d_model, int top_k, float scale, int *idx_out, float *w_out);
 /* GPU sliding-window attention, decode slice (M2): K/V are the window rows [nkey][kdim]. 1=done, 0=declined. */
 int wubu_vk_attn_win(const float *q, const float *K, const float *V, const float *bias, const float *sink, int nh, int hd, int kdim, int nkey, int kvh_stride, int gp, int jlo, int ext, float *out);
+/* GPU depthwise shortconv (M2): in2_shortconv semantics over supplied history rows. 1=done, 0=declined. */
+int wubu_vk_shortconv(const float *x, int n_tok, int channels, const float *w, int k, float *out);
 #endif /* WUBU_VK_LANE_H */
 
 /* Q2_0 (ggml type 42) down projection: n experts, one f32 activation each, results written into ys[i]. Returns 0 on

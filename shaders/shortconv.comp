@@ -1,0 +1,25 @@
+// shortconv.comp -- GPU depthwise short convolution matching in2_shortconv:
+// out[t][c] = (sum_tap w[c*k+tap] * x[src][c] + x[t][c]) / sqrt(k+1),
+// src = t-(k-1-tap), tap 0 = oldest, left zero-padding. Parity gate: tools/test_vk_shortconv.c.
+#version 450
+#extension GL_ARB_separate_shader_objects : enable
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer X { float x[]; };
+layout(set = 0, binding = 1) buffer W { float w[]; };
+layout(set = 0, binding = 2) buffer O { float o[]; };
+layout(push_constant) uniform PC { uint n_tok; uint channels; uint k; } pc;
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = pc.n_tok * pc.channels;
+    if (idx >= total) return;
+    uint t = idx / pc.channels;
+    uint c = idx % pc.channels;
+    float acc = 0.0;
+    for (uint tap = 0u; tap < pc.k; ++tap) {
+        int src = int(t) - (int(pc.k) - 1 - int(tap));
+        if (src < 0) continue;
+        acc += w[c * pc.k + tap] * x[uint(src) * pc.channels + c];
+    }
+    float res = x[idx];
+    o[idx] = (acc + res) * inversesqrt(float(pc.k) + 1.0);
+}

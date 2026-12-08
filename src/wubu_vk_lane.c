@@ -3716,6 +3716,97 @@ int wubu_vk_attn_win(const float *q, const float *K, const float *V, const float
     return rc;
 }
 
+/* ---- GPU depthwise shortconv (M2 kernel): in2_shortconv semantics, history rows supplied by caller. */
+static struct {
+    VkDescriptorSetLayout dsl; VkDescriptorPool pool; VkDescriptorSet ds;
+    VkPipelineLayout pl; VkPipeline pipe;
+    VkBuffer xb, wb, ob; VkDeviceMemory xbm, wbm, obm; float *xp, *wp, *op;
+    int ready, failed;
+} SC;
+static int sc_ready(void)
+{
+    if (SC.ready) return 1;
+    if (SC.failed) return 0;
+    VkDescriptorSetLayoutBinding b[3];
+    for (int i = 0; i < 3; ++i) {
+        b[i].binding = (uint32_t) i; b[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        b[i].descriptorCount = 1; b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT; b[i].pImmutableSamplers = NULL;
+    }
+    VkDescriptorSetLayoutCreateInfo li = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+    li.bindingCount = 3; li.pBindings = b;
+    if (vkCreateDescriptorSetLayout(L.dev, &li, NULL, &SC.dsl) != VK_SUCCESS) { SC.failed = 1; return 0; }
+    VkPushConstantRange r = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 12 };
+    VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+    pli.setLayoutCount = 1; pli.pSetLayouts = &SC.dsl;
+    pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &r;
+    if (vkCreatePipelineLayout(L.dev, &pli, NULL, &SC.pl) != VK_SUCCESS) { SC.failed = 1; return 0; }
+    VkShaderModule sh = load_spv("shaders/shortconv.spv");
+    if (sh == VK_NULL_HANDLE) { SC.failed = 1; return 0; }
+    VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+    cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; cpi.stage.module = sh; cpi.stage.pName = "main";
+    cpi.layout = SC.pl;
+    const VkResult pr = vkCreateComputePipelines(L.dev, VK_NULL_HANDLE, 1, &cpi, NULL, &SC.pipe);
+    vkDestroyShaderModule(L.dev, sh, NULL);
+    if (pr != VK_SUCCESS) { SC.pipe = VK_NULL_HANDLE; SC.failed = 1; return 0; }
+    VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 };
+    VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    dpi.maxSets = 1; dpi.poolSizeCount = 1; dpi.pPoolSizes = &ps;
+    if (vkCreateDescriptorPool(L.dev, &dpi, NULL, &SC.pool) != VK_SUCCESS) { SC.failed = 1; return 0; }
+    VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    ai.descriptorPool = SC.pool; ai.descriptorSetCount = 1; ai.pSetLayouts = &SC.dsl;
+    if (vkAllocateDescriptorSets(L.dev, &ai, &SC.ds) != VK_SUCCESS) { SC.failed = 1; return 0; }
+    const VkMemoryPropertyFlags hp = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    const VkDeviceSize xcap = (VkDeviceSize) 4194304 * 4;
+    if (!buf_make(xcap, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &SC.xb, &SC.xbm, (void **) &SC.xp) ||
+        !buf_make((VkDeviceSize) 131072 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &SC.wb, &SC.wbm, (void **) &SC.wp) ||
+        !buf_make(xcap, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &SC.ob, &SC.obm, (void **) &SC.op)) {
+        SC.failed = 1; return 0;
+    }
+    VkDescriptorBufferInfo dbi[3] = { { SC.xb, 0, VK_WHOLE_SIZE }, { SC.wb, 0, VK_WHOLE_SIZE }, { SC.ob, 0, VK_WHOLE_SIZE } };
+    VkWriteDescriptorSet wr[3];
+    for (int i = 0; i < 3; ++i) {
+        wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; wr[i].pNext = NULL;
+        wr[i].dstSet = SC.ds; wr[i].dstBinding = (uint32_t) i; wr[i].dstArrayElement = 0;
+        wr[i].descriptorCount = 1; wr[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        wr[i].pImageInfo = NULL; wr[i].pBufferInfo = &dbi[i]; wr[i].pTexelBufferView = NULL;
+    }
+    vkUpdateDescriptorSets(L.dev, 3, wr, 0, NULL);
+    SC.ready = 1;
+    return 1;
+}
+static int wubu_vk_shortconv_inner(const float *x, int n_tok, int channels, const float *w, int k, float *out)
+{
+    if (!wubu_vk_ready() || !act_ready() || !sc_ready()) return 0;
+    if (n_tok <= 0 || channels <= 0 || channels > 8192 || k <= 0 || k > 16 ||
+        (size_t) n_tok * (size_t) channels > (size_t) 4194304 || (size_t) channels * (size_t) k > (size_t) 131072) return 0;
+    memcpy(SC.xp, x, sizeof(float) * (size_t) n_tok * (size_t) channels);
+    memcpy(SC.wp, w, sizeof(float) * (size_t) channels * (size_t) k);
+    struct { uint32_t n_tok, channels, k; } pc = { (uint32_t) n_tok, (uint32_t) channels, (uint32_t) k };
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    vkBeginCommandBuffer(A.cb, &bi);
+    vkCmdBindPipeline(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, SC.pipe);
+    vkCmdBindDescriptorSets(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, SC.pl, 0, 1, &SC.ds, 0, NULL);
+    vkCmdPushConstants(A.cb, SC.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc);
+    const uint32_t tot = (uint32_t) ((size_t) n_tok * (size_t) channels);
+    vkCmdDispatch(A.cb, (tot + 255u) / 256u, 1u, 1u);
+    vkEndCommandBuffer(A.cb);
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1; si.pCommandBuffers = &A.cb;
+    vkResetFences(L.dev, 1, &A.fence);
+    ++g_vk_subs; if (vk_submit_locked(&si, A.fence) != VK_SUCCESS) return 0;
+    if (vk_counted_wait(L.dev, 1, &A.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return 0;
+    memcpy(out, SC.op, sizeof(float) * (size_t) n_tok * (size_t) channels);
+    return 1;
+}
+int wubu_vk_shortconv(const float *x, int n_tok, int channels, const float *w, int k, float *out)
+{
+    pthread_mutex_lock(&g_vk_lane_mtx);
+    const int rc = wubu_vk_shortconv_inner(x, n_tok, channels, w, k, out);
+    pthread_mutex_unlock(&g_vk_lane_mtx);
+    return rc;
+}
+
 static int wubu_vk_act_inner(const float *gu, const float *sc, int n, int n_exps, int stride, float *out);
 int wubu_vk_act(const float *gu, const float *sc, int n, int n_exps, int stride, float *out)
 {
