@@ -540,8 +540,7 @@ in2_moe_path[1]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=1 il=%d\
                      * corrupt it -- measured as an immediate core dump right after "cooperative matrix: ENABLED".
                      * Serialised: each call is still ~5x the CPU on this shape, and the expert loop is the only
                      * caller. A future version submits all experts in one recording instead of contending here. */
-                    #pragma omp critical(in2_dn_lane)
-                    {
+                    {   /* no omp critical: ctx path is per-thread; shared path locks the lane mutex itself */
                     {   /* The model MIXES down types by layer: parity is 1e-3 for ty 42 (Q2_0, 18 B/block, q2_0_gemm_m
                          * with its n_pos loop) and the alarm fires from the first ty 40 slab (NVFP4, 36 B/block) --
                          * nvfp4_group.comp speaks a different push contract (n_exps), so q20_group_m cannot serve it.
