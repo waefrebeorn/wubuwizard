@@ -1823,6 +1823,9 @@ test_kv_ssd: tools/test_kv_ssd.c src/wubu_kv_ssd.c include/wubu_kv_ssd.h
 
 test_kv_nvfp4: tools/test_kv_nvfp4.c src/wubu_kv_nvfp4.c include/wubu_kv_nvfp4.h
 	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_nvfp4.c src/wubu_kv_nvfp4.c -lm
+test_edit_burst: tools/test_edit_burst.c src/wubu_edit_burst.c include/wubu_edit_burst.h
+	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_edit_burst.c src/wubu_edit_burst.c -lm
+	./$@
 
 test_kv_semigroup: tools/test_kv_semigroup.c src/wubu_kv_semigroup.c src/wubu_kv_dualslot.c include/wubu_kv_semigroup.h include/wubu_kv_dualslot.h
 	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_semigroup.c src/wubu_kv_semigroup.c src/wubu_kv_dualslot.c -lm

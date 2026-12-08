@@ -296,6 +296,7 @@
     "src/wubu_kv_hierarchy.c": 0,
     "src/wubu_kv_lazy.c": 0,
     "src/wubu_kv_nvfp4.c": 0,
+    "src/wubu_edit_burst.c": 1,
     "src/wubu_kv_q8.c": 0,
     "src/wubu_kv_qfmt.c": 0,
     "src/wubu_kv_rollback.c": 0,
