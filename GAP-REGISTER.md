@@ -744,6 +744,9 @@ Slermable pieces, in dependency order:
      noncommercial-licensed -- semantics only, no code import. Model
      Inkling2-mini-unlock-PHOTON (17.6GB) exists as a possible oracle
      but solves the trained-hierarchy problem, not KV compression.
+     AMPLIFIED 2026-12-07: agentsparko post 2129852425536180464
+     quotes the same release ("11x more..." claim); no new technical
+     content beyond the recon above.
      ENCODING FINDING 2026-12-07: this model's GQA layers use a learned
      RELATIVE BIAS table (in2_sliding rel_bias/rel_clip + sink), not
      RoPE -- stored keys carry no rotation. So the DC layer does not
