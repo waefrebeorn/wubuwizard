@@ -144,6 +144,9 @@ int wubu_vk_graph_rec_guact(vk_graph_t *g, int64_t tid, const void *rows, int n_
 /* Graph MoE down (q20 group) record; expo_dn buffer rewritten per replay by caller. */
 int wubu_vk_graph_rec_dn(vk_graph_t *g, int64_t tid, const void *rows, int ty, int n_rows_total,
                          int n_in, int n_out, int n_exps, uint64_t xq, uint64_t dxq, uint64_t outb, uint64_t expo);
+/* GPU expert combine: out = sum_k w[k]*dn[k]*dsc (M2). Graph record variant below. */
+int wubu_vk_escadd(const float *dn, const float *w, float dsc, int n_exps, int d, float *out);
+int wubu_vk_graph_rec_escadd(vk_graph_t *g, uint64_t dnb, uint64_t wb, uint64_t ob, int n_exps, int d, float dsc);
 #endif /* WUBU_VK_LANE_H */
 
 /* Q2_0 (ggml type 42) down projection: n experts, one f32 activation each, results written into ys[i]. Returns 0 on

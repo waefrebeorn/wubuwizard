@@ -1857,6 +1857,9 @@ test_vk_graph_guact: tools/test_vk_graph_guact.c src/wubu_vk_lane.c src/wb_hive.
 test_vk_graph_dn: tools/test_vk_graph_dn.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/wubu_dequant_fp4.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/dequant_iq2_xxs.c src/wubu_act_quant.c src/wubu_vk_gemm_i8.c src/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
+test_vk_escadd: tools/test_vk_escadd.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/wubu_dequant_fp4.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/dequant_iq2_xxs.c src/wubu_act_quant.c src/wubu_vk_gemm_i8.c src/wubu_iq_c11.c
+	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
+
 test_nvfp4: tools/test_nvfp4_audit.c src/wubu_dequant_fp4.c
 	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS) -lm && ./$@
 
