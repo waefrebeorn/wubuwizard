@@ -91,6 +91,12 @@ void wubu_vk_graph_free(vk_graph_t *g);
 int wubu_vk_graph_record_rmsnorm_bt(vk_graph_t *g, int64_t tensor_id, const void *rows, int ty,
                                     int n_rows, int n_in, const float *norm_w, float eps, int rows_tok);
 int wubu_vk_graph_replay(vk_graph_t *g, const float *x, float *out);
+/* Record rmsnorm->wq->attn->wo chain (one decode token; K/V window+ bias/sink uploaded at record). */
+int wubu_vk_graph_record_attn(vk_graph_t *g, int64_t tid_q, const void *rows_q, int ty_q, int n_qrows,
+                              int64_t tid_o, const void *rows_o, int ty_o, int n_orows,
+                              const float *norm_w, float eps, int n_in,
+                              int nh, int hd, int kdim, int nkey, int kvh_stride, int gp, int jlo, int ext,
+                              const float *K_host, const float *V_host, const float *bias_host, const float *sink_host);
 #endif /* WUBU_VK_LANE_H */
 
 /* Q2_0 (ggml type 42) down projection: n experts, one f32 activation each, results written into ys[i]. Returns 0 on

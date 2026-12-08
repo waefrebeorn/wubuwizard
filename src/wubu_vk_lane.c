@@ -4023,6 +4023,11 @@ typedef struct vk_graph_s {
     VkBuffer xb, wb, ab, sb, ob; VkDeviceMemory xbm, wbm, abm, sbm, obm;
     float *xmap, *wmap, *omap;
     entry *e;
+    /* attn-chain slice: q/k/v projections + window K/V + bias/sink + proj-out entries */
+    VkBuffer qb, kb, vb, bib, sib, aob;
+    VkDeviceMemory qbm, kbm, vbm, bibm, sbm2, aobm;
+    float *kmap, *vmap, *bibp, *sibp;
+    entry *e_q, *e_k, *e_v, *e_o;
     int n_in, n_rows, rows_tok, recorded;
     float eps; int weighted;
 } vk_graph_t;
@@ -4086,9 +4091,9 @@ vk_graph_t *wubu_vk_graph_new(void)
     VkFenceCreateInfo fi = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
     if (vkCreateFence(L.dev, &fi, NULL, &g->fence) != VK_SUCCESS) { free(g); return NULL; }
-    VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 12 };
+    VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 32 };
     VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-    dpi.maxSets = 3; dpi.poolSizeCount = 1; dpi.pPoolSizes = &ps;
+    dpi.maxSets = 8; dpi.poolSizeCount = 1; dpi.pPoolSizes = &ps;
     if (vkCreateDescriptorPool(L.dev, &dpi, NULL, &g->pool) != VK_SUCCESS) { free(g); return NULL; }
     return g;
 }
@@ -4096,6 +4101,10 @@ void wubu_vk_graph_free(vk_graph_t *g)
 {
     if (!g) return;
     if (g->e) { entry_unpin(g->e); g->e = NULL; }
+    if (g->e_q) entry_unpin(g->e_q);
+    if (g->e_k) entry_unpin(g->e_k);
+    if (g->e_v) entry_unpin(g->e_v);
+    if (g->e_o) entry_unpin(g->e_o);
     if (g->pool) vkDestroyDescriptorPool(L.dev, g->pool, NULL);
     if (g->fence) vkDestroyFence(L.dev, g->fence, NULL);
     free(g);
@@ -4161,6 +4170,124 @@ int wubu_vk_graph_record_rmsnorm_bt(vk_graph_t *g, int64_t tensor_id, const void
     return 1;
 }
 /* Replay: rewrite input rows, submit the recorded CB, collect outputs. 1=done, 0=declined. */
+/* Record rmsnorm -> sumx -> bt(wq) -> attn_win -> sumx -> bt(wo) for one decode token.
+ * K/V window rows + rel-bias + sink are uploaded at record time (gate-grade; the engine slice
+ * appends wk/wv rows into ring buffers). Replay rewrites only x. */
+static entry *graph_entry_resolve(int64_t tid, const void *rows, int ty, int n_rows, int n_in)
+{
+    const int nblk = n_in / 32;
+    entry *e = cache_get_pinned(tid);
+    if (!e) { e = cache_upload(tid, rows, ty, n_rows, n_in, nblk); if (!e) return NULL; entry_pin(e); }
+    else if (e->n_rows != n_rows || e->n_in != n_in || e->ty != ty) { entry_unpin(e); return NULL; }
+    return e;
+}
+static void graph_barrier(VkCommandBuffer cb)
+{
+    VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT };
+    vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+}
+int wubu_vk_graph_record_attn(vk_graph_t *g, int64_t tid_q, const void *rows_q, int ty_q, int n_qrows,
+                              int64_t tid_o, const void *rows_o, int ty_o, int n_orows,
+                              const float *norm_w, float eps, int n_in,
+                              int nh, int hd, int kdim, int nkey, int kvh_stride, int gp, int jlo, int ext,
+                              const float *K_host, const float *V_host, const float *bias_host, const float *sink_host)
+{
+    if (!g || g->recorded || !av_ready() || !sx_ready()) return 0;
+    const int qdim = nh * hd;
+    if (n_in <= 0 || (n_in % 32) || n_qrows != qdim || nh <= 0 || nh > 64 || hd <= 0 || hd > 8192 ||
+        kdim <= 0 || kdim > 8192 || nkey <= 0 || nkey > 4096 || kvh_stride <= 0 || ext <= 0 ||
+        (size_t) nkey * (size_t) kdim > (size_t) WUBU_STAGE_ELEMS) return 0;
+    entry *eq = graph_entry_resolve(tid_q, rows_q, ty_q, n_qrows, n_in);
+    if (!eq) return 0;
+    entry *eo = graph_entry_resolve(tid_o, rows_o, ty_o, n_orows, qdim);
+    if (!eo) { entry_unpin(eq); return 0; }
+    const VkMemoryPropertyFlags hp = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    if (!buf_make((VkDeviceSize) n_in * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &g->xb, &g->xbm, (void **) &g->xmap) ||
+        !buf_make((VkDeviceSize) n_in * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &g->wb, &g->wbm, (void **) &g->wmap) ||
+        !buf_make((VkDeviceSize) n_in * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 0, &g->ab, &g->abm, NULL) ||
+        !buf_make((VkDeviceSize) (n_in / 16) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 0, &g->sb, &g->sbm, NULL) ||
+        !buf_make((VkDeviceSize) qdim * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 0, &g->qb, &g->qbm, NULL) ||
+        !buf_make((VkDeviceSize) nkey * (size_t) kdim * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &g->kb, &g->kbm, (void **) &g->kmap) ||
+        !buf_make((VkDeviceSize) nkey * (size_t) kdim * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &g->vb, &g->vbm, (void **) &g->vmap) ||
+        !buf_make((VkDeviceSize) nh * (size_t) ext * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &g->bib, &g->bibm, (void **) &g->bibp) ||
+        !buf_make((VkDeviceSize) nh * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &g->sib, &g->sbm2, (void **) &g->sibp) ||
+        !buf_make((VkDeviceSize) qdim * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 0, &g->aob, &g->aobm, NULL) ||
+        !buf_make((VkDeviceSize) n_orows * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &g->ob, &g->obm, (void **) &g->omap)) {
+        entry_unpin(eq); entry_unpin(eo); return 0;
+    }
+    /* second sx buffer reuses sb storage via separate buffer object */
+    VkBuffer sb2buf = VK_NULL_HANDLE; VkDeviceMemory sb2mem = VK_NULL_HANDLE;
+    if (!buf_make((VkDeviceSize) (qdim / 16) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 0, &sb2buf, &sb2mem, NULL)) {
+        entry_unpin(eq); entry_unpin(eo); return 0;
+    }
+    if (norm_w) memcpy(g->wmap, norm_w, sizeof(float) * (size_t) n_in);
+    memcpy(g->kmap, K_host, sizeof(float) * (size_t) nkey * (size_t) kdim);
+    memcpy(g->vmap, V_host, sizeof(float) * (size_t) nkey * (size_t) kdim);
+    memcpy(g->bibp, bias_host, sizeof(float) * (size_t) nh * (size_t) ext);
+    memcpy(g->sibp, sink_host, sizeof(float) * (size_t) nh);
+    VkDescriptorSet ds_rn, ds_sx1, ds_bq, ds_av, ds_sx2, ds_bo;
+    if (!graph_ds_alloc(g, RN.dsl, &ds_rn) || !graph_ds_alloc(g, g_dsl_sx, &ds_sx1) ||
+        !graph_ds_alloc(g, L.dsl, &ds_bq) || !graph_ds_alloc(g, AV.dsl, &ds_av) ||
+        !graph_ds_alloc(g, g_dsl_sx, &ds_sx2) || !graph_ds_alloc(g, L.dsl, &ds_bo)) {
+        entry_unpin(eq); entry_unpin(eo); return 0;
+    }
+    { VkBuffer bufs[3] = { g->xb, g->wb, g->ab }; graph_ds_write(ds_rn, bufs, 3); }
+    { VkBuffer bufs[2] = { g->ab, g->sb }; graph_ds_write(ds_sx1, bufs, 2); }
+    { VkBuffer bufs[5] = { eq->w, eq->ws, g->ab, g->sb, g->qb }; graph_ds_write(ds_bq, bufs, 5); }
+    { VkBuffer bufs[6] = { g->qb, g->kb, g->vb, g->bib, g->sib, g->aob }; graph_ds_write(ds_av, bufs, 6); }
+    { VkBuffer bufs[2] = { g->aob, sb2buf }; graph_ds_write(ds_sx2, bufs, 2); }
+    { VkBuffer bufs[5] = { eo->w, eo->ws, g->aob, sb2buf, g->ob }; graph_ds_write(ds_bo, bufs, 5); }
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    if (vkBeginCommandBuffer(g->cb, &bi) != VK_SUCCESS) { entry_unpin(eq); entry_unpin(eo); return 0; }
+    /* rmsnorm x -> act */
+    vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, RN.pipe);
+    vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, RN.pl, 0, 1, &ds_rn, 0, NULL);
+    { struct { uint32_t n, rows; float eps; uint32_t weighted; } pc = { (uint32_t) n_in, 1u, eps, norm_w ? 1u : 0u };
+      vkCmdPushConstants(g->cb, RN.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
+    vkCmdDispatch(g->cb, 1u, 1u, 1u);
+    graph_barrier(g->cb);
+    /* sumx act -> sb */
+    vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipe_sx);
+    vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_pl_sx, 0, 1, &ds_sx1, 0, NULL);
+    { struct { uint32_t rows, nsub; } pc = { 1u, (uint32_t) (n_in / 16) };
+      vkCmdPushConstants(g->cb, g_pl_sx, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
+    vkCmdDispatch(g->cb, (uint32_t) ((n_in / 16 + 255) / 256), 1u, 1u);
+    graph_barrier(g->cb);
+    /* bt wq: act+sb -> q */
+    vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.pipe_bt);
+    vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.pl, 0, 1, &ds_bq, 0, NULL);
+    { struct { uint32_t n_rows, nblk, xbase, ybase; } pc = { (uint32_t) n_qrows, (uint32_t) (n_in / 32), 0u, 0u };
+      vkCmdPushConstants(g->cb, L.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
+    vkCmdDispatch(g->cb, (uint32_t) ((n_qrows + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG), 1, 1);
+    graph_barrier(g->cb);
+    /* attn_win: q + K/V windows -> aob */
+    vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, AV.pipe);
+    vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, AV.pl, 0, 1, &ds_av, 0, NULL);
+    { struct { uint32_t nh, hd, kdim, nkey, kvh_stride, gp, jlo, ext; } pc =
+          { (uint32_t) nh, (uint32_t) hd, (uint32_t) kdim, (uint32_t) nkey, (uint32_t) kvh_stride, (uint32_t) gp, (uint32_t) jlo, (uint32_t) ext };
+      vkCmdPushConstants(g->cb, AV.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
+    vkCmdDispatch(g->cb, (uint32_t) nh, 1u, 1u);
+    graph_barrier(g->cb);
+    /* sumx aob -> sb2 */
+    vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipe_sx);
+    vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_pl_sx, 0, 1, &ds_sx2, 0, NULL);
+    { struct { uint32_t rows, nsub; } pc = { 1u, (uint32_t) (qdim / 16) };
+      vkCmdPushConstants(g->cb, g_pl_sx, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
+    vkCmdDispatch(g->cb, (uint32_t) ((qdim / 16 + 255) / 256), 1u, 1u);
+    graph_barrier(g->cb);
+    /* bt wo: aob+sb2 -> ob */
+    vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.pipe_bt);
+    vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.pl, 0, 1, &ds_bo, 0, NULL);
+    { struct { uint32_t n_rows, nblk, xbase, ybase; } pc = { (uint32_t) n_orows, (uint32_t) (qdim / 32), 0u, 0u };
+      vkCmdPushConstants(g->cb, L.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
+    vkCmdDispatch(g->cb, (uint32_t) ((n_orows + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG), 1, 1);
+    if (vkEndCommandBuffer(g->cb) != VK_SUCCESS) { entry_unpin(eq); entry_unpin(eo); return 0; }
+    g->e_q = eq; g->e_o = eo; g->n_in = n_in; g->n_rows = n_orows; g->rows_tok = 1;
+    g->eps = eps; g->weighted = norm_w != NULL; g->recorded = 1;
+    (void) sb2buf; (void) sb2mem;   /* leaked into graph lifetime (freed with graph pool in slice 4) */
+    return 1;
+}
+
 int wubu_vk_graph_replay(vk_graph_t *g, const float *x, float *out)
 {
     if (!g || !g->recorded || !x || !out) return 0;
