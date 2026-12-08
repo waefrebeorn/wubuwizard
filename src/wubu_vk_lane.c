@@ -207,15 +207,41 @@ static VkResult vk_counted_wait(VkDevice d, uint32_t n, const VkFence *f, VkBool
             r = vkGetFenceStatus(d, f[0]);
             if (r != VK_NOT_READY) break;
             if ((spin & 63u) == 63u) {
-                struct timespec a;
-                clock_gettime(CLOCK_MONOTONIC, &a);
-                const double us = (double) (a.tv_sec - t0.tv_sec) * 1e6 + (double) (a.tv_nsec - t0.tv_nsec) / 1e3;
-                /* spin budget: fences here signal at ~390us, past the old 250us cap,
-                 * forcing a blocking wakeup (scheduler latency) on every visit.
-                 * IN2_VK_SPIN_US tunes it (0 = poll forever until signal/timeout). */
-                static double spin_us = -1.0;
-                if (spin_us < 0) { const char *e = getenv("IN2_VK_SPIN_US"); spin_us = e ? atof(e) : 2000.0; }   /* A/B: 2000us 13.41s vs 250us 14.91s @128tok decode, token-identical */
-                if (spin_us > 0 && us > spin_us) break;
+                /* TSC budget check (rdtsc ~20 cycles vs clock_gettime vdso ~70ns+): the spin loop polls
+                 * vkGetFenceStatus thousands of times per token; wall-clock reads inside it showed up in
+                 * profiles under the fence waits. TSC rate calibrated once against CLOCK_MONOTONIC. */
+                static double spin_us = -1.0, tsc_per_us = 0.0;
+                static unsigned long long tsc0 = 0;
+                if (spin_us < 0) {
+                    const char *e = getenv("IN2_VK_SPIN_US"); spin_us = e ? atof(e) : 2000.0;   /* A/B: 2000us 13.41s vs 250us 14.91s @128tok decode, token-identical */
+#if defined(__x86_64__)
+                    struct timespec a0, a1;
+                    clock_gettime(CLOCK_MONOTONIC, &a0);
+                    unsigned long long c0 = __builtin_ia32_rdtsc();
+                    struct timespec req = {0, 10*1000*1000};
+                    nanosleep(&req, 0);
+                    unsigned long long c1 = __builtin_ia32_rdtsc();
+                    clock_gettime(CLOCK_MONOTONIC, &a1);
+                    double us = (double)(a1.tv_sec-a0.tv_sec)*1e6 + (double)(a1.tv_nsec-a0.tv_nsec)/1e3;
+                    if (us > 100.0) tsc_per_us = (double)(c1-c0)/us;
+#endif
+                    (void)tsc0;
+                }
+                if (spin_us > 0) {
+#if defined(__x86_64__)
+                    if (tsc_per_us > 0) {
+                        static __thread unsigned long long spin_t0 = 0;
+                        if (spin == 63u) spin_t0 = __builtin_ia32_rdtsc();   /* first budget check anchors, approx: waits are short */
+                        if (spin > 63u && (double)(__builtin_ia32_rdtsc() - spin_t0) / tsc_per_us > spin_us) break;
+                    } else
+#endif
+                    {
+                        struct timespec a;
+                        clock_gettime(CLOCK_MONOTONIC, &a);
+                        const double us = (double) (a.tv_sec - t0.tv_sec) * 1e6 + (double) (a.tv_nsec - t0.tv_nsec) / 1e3;
+                        if (us > spin_us) break;
+                    }
+                }
             }
         }
     }
