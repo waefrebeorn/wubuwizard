@@ -4024,7 +4024,7 @@ typedef struct vk_graph_s {
     float *xmap, *wmap, *omap;
     entry *e;
     float *io_in_map, *io_out_map;      /* generic replay IO (slice 5c rec-op graphs) */
-    VkBuffer gbufs[64]; VkDeviceMemory gmems[64]; int gnbufs;   /* graph-owned rec-op buffers */
+    VkBuffer gbufs[512]; VkDeviceMemory gmems[512]; float *gmaps[512]; int gnbufs;   /* graph-owned rec-op buffers */
     entry *pins[256]; int npins;                                /* whole-token entry pins (slice 6b) */
     VkBuffer gtmpb; VkDeviceMemory gtmpm; float *gtmpp;        /* set_io staging if caller passes none */
     size_t io_in_bytes, io_out_bytes;
@@ -4108,13 +4108,20 @@ vk_graph_t *wubu_vk_graph_new(void)
 }
 static VkBuffer graph_buf_impl(vk_graph_t *g, size_t bytes, int mapped, float **out_map)
 {
-    if (!g || g->gnbufs >= 64 || bytes == 0) return VK_NULL_HANDLE;
+    if (!g || g->gnbufs >= 512 || bytes == 0) return VK_NULL_HANDLE;
     const VkMemoryPropertyFlags hp = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     float *mp = NULL;
     if (!buf_make(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                   hp, mapped, &g->gbufs[g->gnbufs], &g->gmems[g->gnbufs], mapped ? (void **) &mp : NULL)) return VK_NULL_HANDLE;
+    g->gmaps[g->gnbufs] = mp;
     if (out_map) *out_map = mp;
     return g->gbufs[g->gnbufs++];
+}
+float *wubu_vk_graph_buf_map(vk_graph_t *g, uint64_t h)
+{
+    if (!g) return NULL;
+    for (int i = 0; i < g->gnbufs; ++i) if ((uint64_t) (uintptr_t) g->gbufs[i] == h) return g->gmaps[i];
+    return NULL;
 }
 uint64_t wubu_vk_graph_buf(vk_graph_t *g, size_t bytes, int mapped, float **out_map)
 {
@@ -4593,12 +4600,13 @@ int wubu_vk_shortconv_ring(const float *ring, int cap, int gp, int channels, con
     return rc;
 }
 
+static int graph_pin(vk_graph_t *g, entry *e);
 /* Record the full sliding-attention decode chain for one position gp:
  * rmsnorm -> sumx -> wq -> l2clip(q) -> wk -> kraw[slot] -> shortconv_ring -> l2clip(k)
  * -> wv -> vraw[slot] -> shortconv_ring -> rmsnorm-unweighted(v) -> attn_ring -> sumx -> wo.
  * Ring contents before slot are whatever the caller uploaded at record time (gate-grade:
  * engine slice appends by replaying with gp advancing via re-record per slot phase). */
-int wubu_vk_graph_record_attn2(vk_graph_t *g, int64_t tid_q, const void *rows_q, int ty_q,
+static int graph_attn2_body(vk_graph_t *g, int64_t tid_q, const void *rows_q, int ty_q,
                                int64_t tid_k, const void *rows_k, int ty_k,
                                int64_t tid_v, const void *rows_v, int ty_v,
                                int64_t tid_o, const void *rows_o, int ty_o, int n_orows,
@@ -4606,9 +4614,10 @@ int wubu_vk_graph_record_attn2(vk_graph_t *g, int64_t tid_q, const void *rows_q,
                                int nh, int hd, int nkv, int gp, int cap, int conv_k,
                                const float *k_conv_w, const float *v_conv_w,
                                const float *K_hist, const float *V_hist,
-                               const float *bias_host, const float *sink_host)
+                               const float *bias_host, const float *sink_host,
+                               uint64_t xb_in_, uint64_t *out_buf)
 {
-    if (!g || g->recorded || !lc_ready() || !sr_ready() || !ar_ready() || !sx_ready()) return 0;
+    if (!g || !lc_ready() || !sr_ready() || !ar_ready() || !sx_ready()) return 0;
     const int qdim = nh * hd, kdim = nkv * hd;
     if (n_in <= 0 || (n_in % 32) || nh <= 0 || nh > 64 || hd <= 0 || hd > 8192 || nkv <= 0 || nkv > nh ||
         cap <= 0 || conv_k <= 0 || conv_k > 16 || gp < 0 ||
@@ -4621,44 +4630,40 @@ int wubu_vk_graph_record_attn2(vk_graph_t *g, int64_t tid_q, const void *rows_q,
     if (!ev) { entry_unpin(eq); entry_unpin(ek); return 0; }
     entry *eo = graph_entry_resolve(tid_o, rows_o, ty_o, n_orows, qdim);
     if (!eo) { entry_unpin(eq); entry_unpin(ek); entry_unpin(ev); return 0; }
-    const VkMemoryPropertyFlags hp = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     const VkDeviceSize ring_sz = (VkDeviceSize) cap * (size_t) kdim * 4;
-    if (!buf_make((VkDeviceSize) n_in * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &g->xb, &g->xbm, (void **) &g->xmap) ||
-        !buf_make((VkDeviceSize) n_in * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &g->wb, &g->wbm, (void **) &g->wmap) ||
-        !buf_make((VkDeviceSize) n_in * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 0, &g->ab, &g->abm, NULL) ||
-        !buf_make((VkDeviceSize) (n_in / 16) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 0, &g->sb, &g->sbm, NULL) ||
-        !buf_make((VkDeviceSize) qdim * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 0, &g->qb, &g->qbm, NULL) ||
-        !buf_make((VkDeviceSize) qdim * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &g->qclb, &g->qclm, (void **) &g->qclp) ||
-        !buf_make(ring_sz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, hp, 1, &g->krawb, &g->krawm, (void **) &g->krawp) ||
-        !buf_make(ring_sz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, hp, 1, &g->vrawb, &g->vrawm, (void **) &g->vrawp) ||
-        !buf_make(ring_sz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 0, &g->kcb, &g->kcm, NULL) ||
-        !buf_make(ring_sz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 0, &g->vcb, &g->vcm, NULL) ||
-        !buf_make((VkDeviceSize) kdim * (size_t) conv_k * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 0, &g->kcw, &g->kcwm, NULL) ||
-        !buf_make((VkDeviceSize) kdim * (size_t) conv_k * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 0, &g->vcw, &g->vcwm, NULL) ||
-        !buf_make((VkDeviceSize) nh * (size_t) 1024 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &g->bib, &g->bibm, (void **) &g->bibp) ||
-        !buf_make((VkDeviceSize) nh * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &g->sib, &g->sbm2, (void **) &g->sibp) ||
-        !buf_make((VkDeviceSize) qdim * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 0, &g->aob, &g->aobm, NULL) ||
-        !buf_make((VkDeviceSize) n_orows * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &g->ob, &g->obm, (void **) &g->omap)) {
+    float *xmap_=NULL,*wmap_=NULL,*qclp_=NULL,*krawp_=NULL,*vrawp_=NULL,*bibp_=NULL,*sibp_=NULL,*omap_=NULL;
+    VkBuffer xb_,wb_,ab_,sb_,qb_,qclb_,krawb_,vrawb_,kcb_,vcb_,kcw_,vcw_,bib_,sib_,aob_,ob_,sb2buf;
+    float *kcp=NULL,*vcp=NULL;
+    xb_ = xb_in_ ? (VkBuffer)(uintptr_t) xb_in_ : graph_buf_impl(g, (VkDeviceSize) n_in * 4, 1, &xmap_);
+    wb_ = graph_buf_impl(g, (VkDeviceSize) n_in * 4, 1, &wmap_);
+    ab_ = graph_buf_impl(g, (VkDeviceSize) n_in * 4, 0, NULL);
+    sb_ = graph_buf_impl(g, (VkDeviceSize) (n_in / 16) * 4, 0, NULL);
+    qb_ = graph_buf_impl(g, (VkDeviceSize) qdim * 4, 0, NULL);
+    qclb_ = graph_buf_impl(g, (VkDeviceSize) qdim * 4, 1, &qclp_);
+    krawb_ = graph_buf_impl(g, ring_sz, 1, &krawp_);
+    vrawb_ = graph_buf_impl(g, ring_sz, 1, &vrawp_);
+    kcb_ = graph_buf_impl(g, ring_sz, 0, NULL);
+    vcb_ = graph_buf_impl(g, ring_sz, 0, NULL);
+    kcw_ = graph_buf_impl(g, (VkDeviceSize) kdim * (size_t) conv_k * 4, 1, &kcp);
+    vcw_ = graph_buf_impl(g, (VkDeviceSize) kdim * (size_t) conv_k * 4, 1, &vcp);
+    bib_ = graph_buf_impl(g, (VkDeviceSize) nh * (size_t) 1024 * 4, 1, &bibp_);
+    sib_ = graph_buf_impl(g, (VkDeviceSize) nh * 4, 1, &sibp_);
+    aob_ = graph_buf_impl(g, (VkDeviceSize) qdim * 4, 0, NULL);
+    ob_ = graph_buf_impl(g, (VkDeviceSize) n_orows * 4, 1, &omap_);
+    sb2buf = graph_buf_impl(g, (VkDeviceSize) (qdim / 16) * 4, 0, NULL);
+    if (!wb_ || !ab_ || !sb_ || !qb_ || !qclb_ || !krawb_ || !vrawb_ || !kcb_ || !vcb_ || !kcw_ || !vcw_ || !bib_ || !sib_ || !aob_ || !ob_ || !sb2buf || (!xb_in_ && !xb_)) {
         entry_unpin(eq); entry_unpin(ek); entry_unpin(ev); entry_unpin(eo); return 0;
     }
-    VkBuffer sb2buf = VK_NULL_HANDLE; VkDeviceMemory sb2mem = VK_NULL_HANDLE;
-    if (!buf_make((VkDeviceSize) (qdim / 16) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 0, &sb2buf, &sb2mem, NULL)) {
-        entry_unpin(eq); entry_unpin(ek); entry_unpin(ev); entry_unpin(eo); return 0;
-    }
-    if (norm_w) memcpy(g->wmap, norm_w, sizeof(float) * (size_t) n_in);
-    if (q_clip) memcpy(g->qclp, q_clip, sizeof(float) * (size_t) qdim);
-    memcpy(g->krawp, K_hist, sizeof(float) * (size_t) cap * (size_t) kdim);
-    memcpy(g->vrawp, V_hist, sizeof(float) * (size_t) cap * (size_t) kdim);
-    { float *kw = NULL, *vw = NULL; (void) kw; (void) vw; }
-    /* conv weights uploaded via fresh maps on their buffers' memory: re-map through stored handles */
-    { VkDeviceMemory wk[2] = { g->kcwm, g->vcwm }; float *wp[2] = { NULL, NULL };
-      for (int i = 0; i < 2; ++i) vkMapMemory(L.dev, wk[i], 0, VK_WHOLE_SIZE, 0, (void **) &wp[i]);
-      memcpy(wp[0], k_conv_w, sizeof(float) * (size_t) kdim * (size_t) conv_k);
-      memcpy(wp[1], v_conv_w, sizeof(float) * (size_t) kdim * (size_t) conv_k);
-      for (int i = 0; i < 2; ++i) vkUnmapMemory(L.dev, wk[i]);
-    }
-    memcpy(g->bibp, bias_host, sizeof(float) * (size_t) nh * 1024);
-    memcpy(g->sibp, sink_host, sizeof(float) * (size_t) nh);
+    if (!xb_in_) { xb_ = xb_; g->xmap = xmap_; }
+    ob_ = ob_; g->omap = omap_;
+    if (norm_w) memcpy(wmap_, norm_w, sizeof(float) * (size_t) n_in);
+    if (q_clip) memcpy(qclp_, q_clip, sizeof(float) * (size_t) qdim);
+    memcpy(krawp_, K_hist, sizeof(float) * (size_t) cap * (size_t) kdim);
+    memcpy(vrawp_, V_hist, sizeof(float) * (size_t) cap * (size_t) kdim);
+    memcpy(kcp, k_conv_w, sizeof(float) * (size_t) kdim * (size_t) conv_k);
+    memcpy(vcp, v_conv_w, sizeof(float) * (size_t) kdim * (size_t) conv_k);
+    memcpy(bibp_, bias_host, sizeof(float) * (size_t) nh * 1024);
+    memcpy(sibp_, sink_host, sizeof(float) * (size_t) nh);
     const uint32_t slot = (uint32_t) (gp % cap);
     const VkDeviceSize slot_off = (VkDeviceSize) slot * (size_t) kdim * 4;
     VkDescriptorSet ds_rn, ds_sx1, ds_bq, ds_lcq, ds_bk, ds_bvv, ds_sck, ds_lck, ds_scv, ds_rnv, ds_av, ds_sx2, ds_bo;
@@ -4671,21 +4676,19 @@ int wubu_vk_graph_record_attn2(vk_graph_t *g, int64_t tid_q, const void *rows_q,
         !graph_ds_alloc(g, L.dsl, &ds_bo)) {
         entry_unpin(eq); entry_unpin(ek); entry_unpin(ev); entry_unpin(eo); return 0;
     }
-    { VkBuffer bufs[3] = { g->xb, g->wb, g->ab }; graph_ds_write(ds_rn, bufs, 3); }
-    { VkBuffer bufs[2] = { g->ab, g->sb }; graph_ds_write(ds_sx1, bufs, 2); }
-    { VkBuffer bufs[5] = { eq->w, eq->ws, g->ab, g->sb, g->qb }; graph_ds_write(ds_bq, bufs, 5); }
-    { VkBuffer bufs[2] = { g->qb, g->qclb }; graph_ds_write(ds_lcq, bufs, 2); }
-    { VkBuffer bufs[5] = { ek->w, ek->ws, g->ab, g->sb, g->krawb }; graph_ds_write(ds_bk, bufs, 5); }
-    { VkBuffer bufs[5] = { ev->w, ev->ws, g->ab, g->sb, g->vrawb }; graph_ds_write(ds_bvv, bufs, 5); }
-    { VkBuffer bufs[3] = { g->krawb, g->kcw, g->kcb }; const VkDeviceSize offs[3] = { 0, 0, slot_off }; graph_ds_write_off(ds_sck, bufs, offs, 3); }
-    { VkBuffer bufs[2] = { g->kcb, g->kcw }; const VkDeviceSize offs[2] = { slot_off, 0 }; graph_ds_write_off(ds_lck, bufs, offs, 2); }
-    { VkBuffer bufs[3] = { g->vrawb, g->vcw, g->vcb }; const VkDeviceSize offs[3] = { 0, 0, slot_off }; graph_ds_write_off(ds_scv, bufs, offs, 3); }
-    { VkBuffer bufs[3] = { g->vcb, g->wb, g->vcb }; const VkDeviceSize offs[3] = { slot_off, 0, slot_off }; graph_ds_write_off(ds_rnv, bufs, offs, 3); }
-    { VkBuffer bufs[6] = { g->qb, g->kcb, g->vcb, g->bib, g->sib, g->aob }; graph_ds_write(ds_av, bufs, 6); }
-    { VkBuffer bufs[2] = { g->aob, sb2buf }; graph_ds_write(ds_sx2, bufs, 2); }
-    { VkBuffer bufs[5] = { eo->w, eo->ws, g->aob, sb2buf, g->ob }; graph_ds_write(ds_bo, bufs, 5); }
-    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-    if (vkBeginCommandBuffer(g->cb, &bi) != VK_SUCCESS) { entry_unpin(eq); entry_unpin(ek); entry_unpin(ev); entry_unpin(eo); return 0; }
+    { VkBuffer bufs[3] = { xb_, wb_, ab_ }; graph_ds_write(ds_rn, bufs, 3); }
+    { VkBuffer bufs[2] = { ab_, sb_ }; graph_ds_write(ds_sx1, bufs, 2); }
+    { VkBuffer bufs[5] = { eq->w, eq->ws, ab_, sb_, qb_ }; graph_ds_write(ds_bq, bufs, 5); }
+    { VkBuffer bufs[2] = { qb_, qclb_ }; graph_ds_write(ds_lcq, bufs, 2); }
+    { VkBuffer bufs[5] = { ek->w, ek->ws, ab_, sb_, krawb_ }; graph_ds_write(ds_bk, bufs, 5); }
+    { VkBuffer bufs[5] = { ev->w, ev->ws, ab_, sb_, vrawb_ }; graph_ds_write(ds_bvv, bufs, 5); }
+    { VkBuffer bufs[3] = { krawb_, kcw_, kcb_ }; const VkDeviceSize offs[3] = { 0, 0, slot_off }; graph_ds_write_off(ds_sck, bufs, offs, 3); }
+    { VkBuffer bufs[2] = { kcb_, kcw_ }; const VkDeviceSize offs[2] = { slot_off, 0 }; graph_ds_write_off(ds_lck, bufs, offs, 2); }
+    { VkBuffer bufs[3] = { vrawb_, vcw_, vcb_ }; const VkDeviceSize offs[3] = { 0, 0, slot_off }; graph_ds_write_off(ds_scv, bufs, offs, 3); }
+    { VkBuffer bufs[3] = { vcb_, wb_, vcb_ }; const VkDeviceSize offs[3] = { slot_off, 0, slot_off }; graph_ds_write_off(ds_rnv, bufs, offs, 3); }
+    { VkBuffer bufs[6] = { qb_, kcb_, vcb_, bib_, sib_, aob_ }; graph_ds_write(ds_av, bufs, 6); }
+    { VkBuffer bufs[2] = { aob_, sb2buf }; graph_ds_write(ds_sx2, bufs, 2); }
+    { VkBuffer bufs[5] = { eo->w, eo->ws, aob_, sb2buf, ob_ }; graph_ds_write(ds_bo, bufs, 5); }
     /* rmsnorm x -> act */
     vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, RN.pipe);
     vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, RN.pl, 0, 1, &ds_rn, 0, NULL);
@@ -4778,12 +4781,51 @@ int wubu_vk_graph_record_attn2(vk_graph_t *g, int64_t tid_q, const void *rows_q,
     { struct { uint32_t n_rows, nblk, xbase, ybase; } pc = { (uint32_t) n_orows, (uint32_t) (qdim / 32), 0u, 0u };
       vkCmdPushConstants(g->cb, L.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
     vkCmdDispatch(g->cb, (uint32_t) ((n_orows + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG), 1, 1);
-    if (vkEndCommandBuffer(g->cb) != VK_SUCCESS) { entry_unpin(eq); entry_unpin(ek); entry_unpin(ev); entry_unpin(eo); return 0; }
+    if (!graph_pin(g, eq) || !graph_pin(g, ek) || !graph_pin(g, ev) || !graph_pin(g, eo)) return 0;
     g->e_q = eq; g->e_k = ek; g->e_v = ev; g->e_o = eo;
     g->n_in = n_in; g->n_rows = n_orows; g->rows_tok = 1;
-    g->eps = eps; g->weighted = norm_w != NULL; g->recorded = 1;
-    (void) sb2buf; (void) sb2mem;
+    g->eps = eps; g->weighted = norm_w != NULL;
+    if (out_buf) *out_buf = (uint64_t) (uintptr_t) ob_;
     return 1;
+}
+
+/* Standalone attn2 graph (legacy): begin + body + end; replay() compatible. */
+int wubu_vk_graph_record_attn2(vk_graph_t *g, int64_t tid_q, const void *rows_q, int ty_q,
+                               int64_t tid_k, const void *rows_k, int ty_k,
+                               int64_t tid_v, const void *rows_v, int ty_v,
+                               int64_t tid_o, const void *rows_o, int ty_o, int n_orows,
+                               const float *norm_w, const float *q_clip, float eps, int n_in,
+                               int nh, int hd, int nkv, int gp, int cap, int conv_k,
+                               const float *k_conv_w, const float *v_conv_w,
+                               const float *K_hist, const float *V_hist,
+                               const float *bias_host, const float *sink_host)
+{
+    if (!g || g->recorded) return 0;
+    if (!wubu_vk_graph_begin(g)) return 0;
+    if (!graph_attn2_body(g, tid_q, rows_q, ty_q, tid_k, rows_k, ty_k, tid_v, rows_v, ty_v,
+                          tid_o, rows_o, ty_o, n_orows, norm_w, q_clip, eps, n_in,
+                          nh, hd, nkv, gp, cap, conv_k, k_conv_w, v_conv_w,
+                          K_hist, V_hist, bias_host, sink_host, 0, NULL)) return 0;
+    return wubu_vk_graph_end(g);
+}
+/* Append-form attn2 (slice 6f): record into an OPEN graph CB. xb_in=0 allocates own input
+ * (standalone replay compat); *out_buf (if nonnull) receives the output buffer handle. */
+int wubu_vk_graph_rec_attn2(vk_graph_t *g, int64_t tid_q, const void *rows_q, int ty_q,
+                            int64_t tid_k, const void *rows_k, int ty_k,
+                            int64_t tid_v, const void *rows_v, int ty_v,
+                            int64_t tid_o, const void *rows_o, int ty_o, int n_orows,
+                            const float *norm_w, const float *q_clip, float eps, int n_in,
+                            int nh, int hd, int nkv, int gp, int cap, int conv_k,
+                            const float *k_conv_w, const float *v_conv_w,
+                            const float *K_hist, const float *V_hist,
+                            const float *bias_host, const float *sink_host,
+                            uint64_t xb_in, uint64_t *out_buf)
+{
+    if (!g || g->recorded) return 0;
+    return graph_attn2_body(g, tid_q, rows_q, ty_q, tid_k, rows_k, ty_k, tid_v, rows_v, ty_v,
+                            tid_o, rows_o, ty_o, n_orows, norm_w, q_clip, eps, n_in,
+                            nh, hd, nkv, gp, cap, conv_k, k_conv_w, v_conv_w,
+                            K_hist, V_hist, bias_host, sink_host, xb_in, out_buf);
 }
 
 /* ---- GPU loop message gate (overhaul slice 5): in2_message_gate in one dispatch. */

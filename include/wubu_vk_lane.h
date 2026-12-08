@@ -150,6 +150,19 @@ int wubu_vk_graph_rec_escadd(vk_graph_t *g, uint64_t dnb, uint64_t wb, uint64_t 
 /* Graph dynamic-shortconv record (M2): dw matvec + reversed-tap conv into open graph CB. */
 int wubu_vk_graph_rec_dynconv(vk_graph_t *g, uint64_t xb, uint64_t stb, uint64_t dib, uint64_t dpb,
                               uint64_t dwb, uint64_t ob, int n_tok, int channels, int hidden, int n_head, int k);
+/* Append-form sliding-attention chain record into an OPEN graph CB (slice 6f). */
+int wubu_vk_graph_rec_attn2(vk_graph_t *g, int64_t tid_q, const void *rows_q, int ty_q,
+                            int64_t tid_k, const void *rows_k, int ty_k,
+                            int64_t tid_v, const void *rows_v, int ty_v,
+                            int64_t tid_o, const void *rows_o, int ty_o, int n_orows,
+                            const float *norm_w, const float *q_clip, float eps, int n_in,
+                            int nh, int hd, int nkv, int gp, int cap, int conv_k,
+                            const float *k_conv_w, const float *v_conv_w,
+                            const float *K_hist, const float *V_hist,
+                            const float *bias_host, const float *sink_host,
+                            uint64_t xb_in, uint64_t *out_buf);
+/* Host map pointer for a graph-created buffer (NULL if not created mapped). */
+float *wubu_vk_graph_buf_map(vk_graph_t *g, uint64_t h);
 #endif /* WUBU_VK_LANE_H */
 
 /* Q2_0 (ggml type 42) down projection: n experts, one f32 activation each, results written into ys[i]. Returns 0 on
