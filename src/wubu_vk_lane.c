@@ -4023,6 +4023,10 @@ typedef struct vk_graph_s {
     VkBuffer xb, wb, ab, sb, ob; VkDeviceMemory xbm, wbm, abm, sbm, obm;
     float *xmap, *wmap, *omap;
     entry *e;
+    float *io_in_map, *io_out_map;      /* generic replay IO (slice 5c rec-op graphs) */
+    VkBuffer gbufs[64]; VkDeviceMemory gmems[64]; int gnbufs;   /* graph-owned rec-op buffers */
+    VkBuffer gtmpb; VkDeviceMemory gtmpm; float *gtmpp;        /* set_io staging if caller passes none */
+    size_t io_in_bytes, io_out_bytes;
     /* attn-chain slice: q/k/v projections + window K/V + bias/sink + proj-out entries */
     VkBuffer qb, kb, vb, bib, sib, aob;
     VkDeviceMemory qbm, kbm, vbm, bibm, sbm2, aobm;
@@ -4094,15 +4098,31 @@ vk_graph_t *wubu_vk_graph_new(void)
     VkFenceCreateInfo fi = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
     if (vkCreateFence(L.dev, &fi, NULL, &g->fence) != VK_SUCCESS) { free(g); return NULL; }
-    VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 48 };
+    VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4096 };
     VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-    dpi.maxSets = 16; dpi.poolSizeCount = 1; dpi.pPoolSizes = &ps;
+    dpi.maxSets = 512; dpi.poolSizeCount = 1; dpi.pPoolSizes = &ps;
+    dpi.flags = VK_DESCRIPTOR_POOL_CREATE_FREE_DESCRIPTOR_SET_BIT;
     if (vkCreateDescriptorPool(L.dev, &dpi, NULL, &g->pool) != VK_SUCCESS) { free(g); return NULL; }
     return g;
+}
+static VkBuffer graph_buf_impl(vk_graph_t *g, size_t bytes, int mapped, float **out_map)
+{
+    if (!g || g->gnbufs >= 64 || bytes == 0) return VK_NULL_HANDLE;
+    const VkMemoryPropertyFlags hp = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    float *mp = NULL;
+    if (!buf_make(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                  hp, mapped, &g->gbufs[g->gnbufs], &g->gmems[g->gnbufs], mapped ? (void **) &mp : NULL)) return VK_NULL_HANDLE;
+    if (out_map) *out_map = mp;
+    return g->gbufs[g->gnbufs++];
+}
+uint64_t wubu_vk_graph_buf(vk_graph_t *g, size_t bytes, int mapped, float **out_map)
+{
+    return (uint64_t) (uintptr_t) graph_buf_impl(g, bytes, mapped, out_map);
 }
 void wubu_vk_graph_free(vk_graph_t *g)
 {
     if (!g) return;
+    for (int i = 0; i < g->gnbufs; ++i) { if (g->gbufs[i]) vkDestroyBuffer(L.dev, g->gbufs[i], NULL); if (g->gmems[i]) vkFreeMemory(L.dev, g->gmems[i], NULL); }
     if (g->e) { entry_unpin(g->e); g->e = NULL; }
     if (g->e_q) entry_unpin(g->e_q);
     if (g->e_k) entry_unpin(g->e_k);
@@ -4305,6 +4325,28 @@ static void graph_ds_write_off(VkDescriptorSet ds, VkBuffer *bufs, const VkDevic
     }
     vkUpdateDescriptorSets(L.dev, (uint32_t) nbuf, wr, 0, NULL);
 }
+/* Generic IO replay for rec-op graphs: caller buffers mapped at record time via set_io. */
+void wubu_vk_graph_set_io(vk_graph_t *g, float *in_map, size_t in_bytes, float *out_map, size_t out_bytes)
+{
+    if (!g) return;
+    g->io_in_map = in_map; g->io_in_bytes = in_bytes;
+    g->io_out_map = out_map; g->io_out_bytes = out_bytes;
+}
+int wubu_vk_graph_replay_io(vk_graph_t *g, const float *x, float *out)
+{
+    if (!g || !g->recorded || !g->io_in_map || !g->io_out_map || !x || !out) return 0;
+    if (vkGetFenceStatus(L.dev, g->fence) != VK_SUCCESS) return 0;
+    memcpy(g->io_in_map, x, g->io_in_bytes);
+    vkResetFences(L.dev, 1, &g->fence);
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1; si.pCommandBuffers = &g->cb;
+    ++g_vk_subs;
+    if (vk_submit_locked(&si, g->fence) != VK_SUCCESS) return 0;
+    if (vk_counted_wait(L.dev, 1, &g->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return 0;
+    memcpy(out, g->io_out_map, g->io_out_bytes);
+    return 1;
+}
+
 int wubu_vk_graph_replay(vk_graph_t *g, const float *x, float *out)
 {
     if (!g || !g->recorded || !x || !out) return 0;
@@ -4862,6 +4904,93 @@ int wubu_vk_mixattn(const float *streams_nr, const float *queries, int n, int nq
     const int rc = wubu_vk_mixattn_inner(streams_nr, queries, n, nq, d, out);
     pthread_mutex_unlock(&g_vk_lane_mtx);
     return rc;
+}
+
+/* ---- graph record ops (slice 5c): append ONE kernel dispatch into an OPEN graph CB.
+ * Caller owns buffers; descriptor sets are allocated from the graph pool per call.
+ *901 All take (buf, byte_offset) pairs so chains alias buffers without copies. */
+static int graph_rec_ds(vk_graph_t *g, VkDescriptorSetLayout dsl, VkDescriptorSet *ds)
+{
+    return graph_ds_alloc(g, dsl, ds);
+}
+int wubu_vk_graph_begin(vk_graph_t *g)
+{
+    if (!g || g->recorded) return 0;
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    return vkBeginCommandBuffer(g->cb, &bi) == VK_SUCCESS;
+}
+int wubu_vk_graph_end(vk_graph_t *g)
+{
+    if (!g || g->recorded) return 0;
+    if (vkEndCommandBuffer(g->cb) != VK_SUCCESS) return 0;
+    g->recorded = 1;
+    return 1;
+}
+int wubu_vk_graph_rec_rmsnorm(vk_graph_t *g, uint64_t xb_, uint64_t xoff, uint64_t wb_, uint64_t woff,
+                              uint64_t ob_, uint64_t ooff, int n, int rows, float eps, int weighted)
+{
+    VkBuffer xb = (VkBuffer)(uintptr_t) xb_, wb = (VkBuffer)(uintptr_t) wb_, ob = (VkBuffer)(uintptr_t) ob_;
+    if (!g || !rn_ready()) return 0;
+    VkDescriptorSet ds;
+    if (!graph_rec_ds(g, RN.dsl, &ds)) return 0;
+    { VkBuffer bufs[3] = { xb, wb, ob }; const VkDeviceSize offs[3] = { xoff, woff, ooff }; graph_ds_write_off(ds, bufs, offs, 3); }
+    vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, RN.pipe);
+    vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, RN.pl, 0, 1, &ds, 0, NULL);
+    struct { uint32_t n, rows; float eps; uint32_t weighted; } pc = { (uint32_t) n, (uint32_t) rows, eps, weighted ? 1u : 0u };
+    vkCmdPushConstants(g->cb, RN.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc);
+    vkCmdDispatch(g->cb, (uint32_t) rows, 1u, 1u);
+    return 1;
+}
+int wubu_vk_graph_rec_msggate(vk_graph_t *g, uint64_t hb_, uint64_t hoff, uint64_t mb_, uint64_t moff,
+                              uint64_t db_, uint64_t doff, uint64_t fb_, uint64_t foff,
+                              uint64_t gb_, uint64_t goff, uint64_t ob_, uint64_t ooff,
+                              int d, int rank, float eps)
+{
+    VkBuffer hb = (VkBuffer)(uintptr_t) hb_, mb = (VkBuffer)(uintptr_t) mb_, db = (VkBuffer)(uintptr_t) db_;
+    VkBuffer fb = (VkBuffer)(uintptr_t) fb_, gb = (VkBuffer)(uintptr_t) gb_, ob = (VkBuffer)(uintptr_t) ob_;
+    if (!g || !mg_ready()) return 0;
+    VkDescriptorSet ds;
+    if (!graph_rec_ds(g, MG.dsl, &ds)) return 0;
+    { VkBuffer bufs[6] = { hb, mb, db, fb, gb, ob }; const VkDeviceSize offs[6] = { hoff, moff, doff, foff, goff, ooff }; graph_ds_write_off(ds, bufs, offs, 6); }
+    vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, MG.pipe);
+    vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, MG.pl, 0, 1, &ds, 0, NULL);
+    struct { uint32_t d, rank; float eps; } pc = { (uint32_t) d, (uint32_t) rank, eps };
+    vkCmdPushConstants(g->cb, MG.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc);
+    vkCmdDispatch(g->cb, 1u, 1u, 1u);
+    return 1;
+}
+int wubu_vk_graph_rec_mixattn(vk_graph_t *g, uint64_t nb_, uint64_t noff, uint64_t qb_, uint64_t qoff,
+                              uint64_t ob_, uint64_t ooff, int n, int nq, int d)
+{
+    VkBuffer nb = (VkBuffer)(uintptr_t) nb_, qb = (VkBuffer)(uintptr_t) qb_, ob = (VkBuffer)(uintptr_t) ob_;
+    if (!g || !mx_ready()) return 0;
+    VkDescriptorSet ds;
+    if (!graph_rec_ds(g, MX.dsl, &ds)) return 0;
+    { VkBuffer bufs[3] = { nb, qb, ob }; const VkDeviceSize offs[3] = { noff, qoff, ooff }; graph_ds_write_off(ds, bufs, offs, 3); }
+    vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, MX.pipe);
+    vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, MX.pl, 0, 1, &ds, 0, NULL);
+    struct { uint32_t n, nq, d; } pc = { (uint32_t) n, (uint32_t) nq, (uint32_t) d };
+    vkCmdPushConstants(g->cb, MX.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc);
+    vkCmdDispatch(g->cb, (uint32_t) nq, 1u, 1u);
+    return 1;
+}
+int wubu_vk_graph_rec_sumx(vk_graph_t *g, uint64_t xb_, uint64_t xoff, uint64_t sb_, uint64_t soff, int rows, int n)
+{
+    VkBuffer xb = (VkBuffer)(uintptr_t) xb_, sb = (VkBuffer)(uintptr_t) sb_;
+    if (!g || !sx_ready()) return 0;
+    VkDescriptorSet ds;
+    if (!graph_rec_ds(g, g_dsl_sx, &ds)) return 0;
+    { VkBuffer bufs[2] = { xb, sb }; const VkDeviceSize offs[2] = { xoff, soff }; graph_ds_write_off(ds, bufs, offs, 2); }
+    vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipe_sx);
+    vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_pl_sx, 0, 1, &ds, 0, NULL);
+    struct { uint32_t rows, nsub; } pc = { (uint32_t) rows, (uint32_t) (n / 16) };
+    vkCmdPushConstants(g->cb, g_pl_sx, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc);
+    vkCmdDispatch(g->cb, (uint32_t) (((size_t) rows * (size_t) (n / 16) + 255) / 256), 1u, 1u);
+    return 1;
+}
+void wubu_vk_graph_rec_barrier(vk_graph_t *g)
+{
+    if (g) graph_barrier(g->cb);
 }
 
 static int wubu_vk_act_inner(const float *gu, const float *sc, int n, int n_exps, int stride, float *out);

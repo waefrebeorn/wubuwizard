@@ -24,6 +24,7 @@
 #define WUBU_VK_LANE_H
 
 #include <stdint.h>
+#include <stddef.h>
 
 enum {
     WUBU_VK_DEVNAME_MAX = 256,  /* device-name buffer, sized once here */
@@ -119,6 +120,24 @@ int wubu_vk_msggate(const float *h, const float *message, const float *down, con
                     const float *msgp, int d, int rank, float eps, float *out);
 /* GPU mix/messages attention over pre-normed streams (M2): softmax(q.nr/sqrt(d)) mix. 1=done, 0=declined. */
 int wubu_vk_mixattn(const float *streams_nr, const float *queries, int n, int nq, int d, float *out);
+/* Graph record ops (slice 5c): append dispatches into an open graph CB. Buffers are caller-owned. */
+int wubu_vk_graph_begin(vk_graph_t *g);
+int wubu_vk_graph_end(vk_graph_t *g);
+int wubu_vk_graph_rec_rmsnorm(vk_graph_t *g, uint64_t xb, uint64_t xoff, uint64_t wb, uint64_t woff,
+                              uint64_t ob, uint64_t ooff, int n, int rows, float eps, int weighted);
+int wubu_vk_graph_rec_msggate(vk_graph_t *g, uint64_t hb, uint64_t hoff, uint64_t mb, uint64_t moff,
+                              uint64_t db, uint64_t doff, uint64_t fb, uint64_t foff,
+                              uint64_t gb, uint64_t goff, uint64_t ob, uint64_t ooff,
+                              int d, int rank, float eps);
+int wubu_vk_graph_rec_mixattn(vk_graph_t *g, uint64_t nb, uint64_t noff, uint64_t qb, uint64_t qoff,
+                              uint64_t ob, uint64_t ooff, int n, int nq, int d);
+int wubu_vk_graph_rec_sumx(vk_graph_t *g, uint64_t xb, uint64_t xoff, uint64_t sb, uint64_t soff, int rows, int n);
+void wubu_vk_graph_rec_barrier(vk_graph_t *g);
+/* Generic graph IO: map caller buffers at record time, replay rewrites in / collects out. */
+void wubu_vk_graph_set_io(vk_graph_t *g, float *in_map, size_t in_bytes, float *out_map, size_t out_bytes);
+int wubu_vk_graph_replay_io(vk_graph_t *g, const float *x, float *out);
+/* Graph-owned buffer (HOST_VISIBLE|COHERENT storage); mapped=1 returns host pointer. Freed at graph_free. */
+uint64_t wubu_vk_graph_buf(vk_graph_t *g, size_t bytes, int mapped, float **out_map);
 #endif /* WUBU_VK_LANE_H */
 
 /* Q2_0 (ggml type 42) down projection: n experts, one f32 activation each, results written into ys[i]. Returns 0 on
