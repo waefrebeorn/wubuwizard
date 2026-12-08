@@ -1,0 +1,42 @@
+// router.comp -- GPU MoE router matching in2_router semantics:
+// scores[e] = sigmoid(dot(W_e,x)); adj = scores + corr_bias; top_k by repeated argmax
+// (descending adj, ties keep lower index); w[k] = scores[idx[k]]/(sum+1e-20)*scale.
+// One workgroup, thread-per-expert dots, thread-0 selection. Parity gate: tools/test_router.c.
+#version 450
+#extension GL_ARB_separate_shader_objects : enable
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer X { float x[]; };
+layout(set = 0, binding = 1) buffer W { float w[]; };
+layout(set = 0, binding = 2) buffer B { float bias[]; };
+layout(set = 0, binding = 3) buffer Idx { int idx[]; };
+layout(set = 0, binding = 4) buffer Wt { float wt[]; };
+layout(push_constant) uniform PC { uint n_expert; uint d_model; uint top_k; float scale; uint use_bias; } pc;
+shared float sh_scores[256];
+shared float sh_adj[256];
+shared int sh_taken[256];
+void main() {
+    uint e = gl_LocalInvocationID.x;
+    if (e < pc.n_expert) {
+        float acc = 0.0;
+        uint base = e * pc.d_model;
+        for (uint i = 0u; i < pc.d_model; ++i) acc += w[base + i] * x[i];
+        float s = 1.0 / (1.0 + exp(-acc));
+        sh_scores[e] = s;
+        sh_adj[e] = s + (pc.use_bias != 0u ? bias[e] : 0.0);
+        sh_taken[e] = 0;
+    }
+    barrier();
+    if (e == 0u) {
+        float sum = 0.0;
+        for (uint k = 0u; k < pc.top_k; ++k) {
+            int best = -1; float bestv = -1e30;
+            for (uint j = 0u; j < pc.n_expert; ++j)
+                if (sh_taken[j] == 0 && sh_adj[j] > bestv) { bestv = sh_adj[j]; best = int(j); }
+            if (best < 0) { idx[k] = int(k % pc.n_expert); }
+            else { sh_taken[best] = 1; idx[k] = best; }
+            sum += sh_scores[idx[k]];
+        }
+        float inv = float(1.0 / (sum + 1e-20));
+        for (uint k = 0u; k < pc.top_k; ++k) wt[k] = sh_scores[idx[k]] * inv * pc.scale;
+    }
+}

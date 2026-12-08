@@ -73,6 +73,8 @@ void wubu_vk_shutdown(void);
 
 /* GPU RMSNorm (M2): out = x*rsqrt(mean(x^2)+eps) [* w], rows independent. 1=done, 0=declined. */
 int wubu_vk_rmsnorm(const float *x, const float *w, int n, float eps, float *out, int rows);
+/* GPU MoE router (M2): sigmoid scores, bias-adjusted topk in CPU selection order. 1=done, 0=declined. */
+int wubu_vk_router(const float *x, const float *W, const float *bias, int n_expert, int d_model, int top_k, float scale, int *idx_out, float *w_out);
 #endif /* WUBU_VK_LANE_H */
 
 /* Q2_0 (ggml type 42) down projection: n experts, one f32 activation each, results written into ys[i]. Returns 0 on
