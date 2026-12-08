@@ -1,0 +1,114 @@
+#version 450
+/* nvfp4_group_f32.comp -- F32-activation twin of nvfp4_group.comp (same payload/scales/bindings,
+ * activations read as raw floats at binding 2, no per-group activation scale). Hand-derived from
+ * nvfp4_group.comp: the q8 twin's int8 staging (sact) and as_[] multiply are dropped; element index
+ * within the row replaces the group-word index. Parity gate: tools/test_nvfp4_f32.c vs
+ * dequantize_row_nvfp4 dots in float64. */
+
+/* nvfp4_group.comp -- NVFP4 expert rows through the GROUPED lane: one launch covers every (position, expert) pair.
+ *
+ * Same contract as iq2_group.comp: binding 0 payload, 1 weight scales, 2 q8_0 activation (4 int8 per word), 3 activation
+ * scale per 32-group, 4 output, 5 expo where expo[e] = (position << 24) | (expert_row_base). The payload is bound as uint
+ * and read 9 words per 64-element block rather than as uvec4: a 36-byte block is not 16-byte aligned, so uvec4 would need
+ * padding that costs 33% more bandwidth than the unaligned reads it saves.
+ *
+ * The lane uploads the 32 code bytes of each block as the payload and the four UE4M3 scales as a vec4 of f32 (converted
+ * with ue4m3_to_f32's x0.5 on upload, once per tensor), so the shader holds no E4M3 decode at all -- the subnormal branch
+ * that broke parity in mul_mat_nvfp4.comp cannot bite here.
+ */
+#ifndef SPLIT
+#define SPLIT 8
+#endif
+#ifndef ROWS_PER_WG
+#define ROWS_PER_WG 4
+#endif
+#define WG (SPLIT * ROWS_PER_WG)
+layout(local_size_x = WG, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer W    { uint w[]; };
+layout(set = 0, binding = 1) readonly buffer Wd   { vec4 wd[]; };
+layout(set = 0, binding = 2) readonly buffer A    { float a[]; };   /* F32 activations (twin: int q8 words) */
+layout(set = 0, binding = 3) readonly buffer As   { float as_[]; };
+layout(set = 0, binding = 4) writeonly buffer Y   { float y[]; };
+layout(set = 0, binding = 5) readonly buffer Expo { uint expo[]; };
+layout(push_constant) uniform PC { uint n_out; uint nblk; uint n_exps; } pc2;
+
+shared float gpart[WG];
+
+/* FP4 E2M1 magnitudes COMPUTED, not looked up. A 16-entry array indexed dynamically is a private array with dynamic
+ * indexing on every desktop GPU, i.e. local memory: one load per weight. The observable is throughput -- 1.5 MB per
+ * expert taking 2.8 ms, 0.53 GB/s, is what local-memory traffic looks like. The table is 0,1,2,3,4,6,8,12 and its
+ * negatives, which is four selects. */
+float fp4v(uint idx)
+{
+    const uint m = idx & 7u;
+    const float mag = (m == 0u) ? 0.0 : (m == 1u ? 1.0 : (m == 2u ? 2.0 : (m == 3u ? 3.0 : (m == 4u ? 4.0
+                    : (m == 5u ? 6.0 : (m == 6u ? 8.0 : 12.0))))));
+    return (idx < 8u) ? mag : -mag;
+}
+
+/* F32 activations are read direct from global (L2-resident; every row of the workgroup reuses the same
+ * activation row). No shared staging: n_in floats can exceed shared capacity where the q8 words fit. */
+float actF(uint ebase, uint e) { return a[ebase + e]; }
+
+/* gb is the ELEMENT offset of this position's activation row (pos_byte * nblk*64 elements).
+ * Dropping the b*64 term makes every block read the first block's activations -- finite, wrong. */
+float one_block(uint blk, uint b, uint gb)
+{
+    const uint base = blk * 8u;            /* the lane uploads the 32 CODE bytes only; the four scales are in wd[] */
+    const vec4 d = wd[blk];
+    float tot = 0.0;
+    for (uint gg = 0u; gg < 2u; ++gg) {        /* two 32-element groups per 64-element block */
+        float acc = 0.0;
+        for (uint s2 = 0u; s2 < 2u; ++s2) {    /* each group spans two 16-element sub-blocks */
+            const uint s = gg * 2u + s2;
+            const uint e0 = s2 * 16u;
+            /* Two uint loads per 8 code bytes, not eight byte-extractions from 4-byte words: the old form issued one
+             * gather plus a shift-and-mask PER ELEMENT pair, i.e. 32 word loads per 32-byte block where 8 suffice. */
+            const uint off = base + s * 2u;          /* 8 bytes = 2 uints, and base is 8-uint aligned */
+            const uint u0 = w[off], u1 = w[off + 1u];
+            float part = 0.0;
+            const uint eb = gb + b * 64u + s * 16u;
+            for (uint j = 0u; j < 4u; ++j) {
+                const uint b0 = (u0 >> (j * 8u)) & 0xFFu;
+                const uint b1 = (u1 >> (j * 8u)) & 0xFFu;
+                part += fp4v(b0 & 0xFu) * actF(eb, j)
+                      + fp4v(b0 >> 4u)   * actF(eb, 8u + j)
+                      + fp4v(b1 & 0xFu) * actF(eb, 4u + j)
+                      + fp4v(b1 >> 4u)   * actF(eb, 12u + j);
+            }
+            acc += part * d[s];
+        }
+        tot += acc;   /* F32 twin: no per-group activation scale (the oracle dots raw f32) */
+    }
+    return tot;
+}
+
+void main()
+{
+    const uint tid = gl_LocalInvocationID.x;
+    const uint per = (pc2.n_out + uint(ROWS_PER_WG) - 1u) / uint(ROWS_PER_WG);
+    const uint ex = gl_WorkGroupID.x / per;
+    const uint row = (gl_WorkGroupID.x % per) * uint(ROWS_PER_WG) + tid / uint(SPLIT);
+    if (row >= pc2.n_out) return;
+    const uint lane = tid % uint(SPLIT);
+    const uint nblk = pc2.nblk;
+    const uint ordinal = ex * pc2.n_out + row;
+    const uint sbase = ((expo[ex] & 0xFFFFFFu) + row) * nblk;
+    const uint gb = (expo[ex] >> 24u) * (nblk * 64u);    /* element offset of this entry's activation row (F32 twin) */
+    const uint q = nblk / uint(SPLIT);
+    const uint b0 = lane * q;
+    const uint b1 = (lane == uint(SPLIT) - 1u) ? nblk : (lane + 1u) * q;
+    float acc0 = 0.0, acc1 = 0.0;
+    /* F32 twin: activations read direct (see actF); no staging pass needed. */
+    uint b = b0;
+    for (; b + 2u <= b1; b += 2u) { acc0 += one_block(sbase + b, b, gb); acc1 += one_block(sbase + b + 1u, b + 1u, gb); }
+    for (; b < b1; ++b) acc0 += one_block(sbase + b, b, gb);
+    gpart[tid] = acc0 + acc1;
+    barrier();
+    if (lane == 0u) {
+        float t = 0.0;
+        for (uint i = 0u; i < uint(SPLIT); ++i) t += gpart[tid + i];
+        y[ordinal] = t;
+    }
+}

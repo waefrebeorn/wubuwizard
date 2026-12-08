@@ -472,8 +472,10 @@ if (t && t->info && t->info->ggml_type == 19 && n_out > 0 && n_in > 0
                 const unsigned char *msrc = wubu_inkling2_map_ptr(ctx, &sh);
                 if (msrc || wubu_inkling2_read(ctx, &sh, slab40, rb40 * n_out) == WUBU_INKLING2_OK) {
                     const unsigned char *src = msrc ? msrc : slab40;
-                    /* GPU attempt (IN2_GPU_NV4, opt-in): nvfp4 group slot measured 2026-12-08 SLOWER (15.48 vs 14.12s @128tok)
-                     * and token-divergent at 11 (q8-act rounding differs from dot1_nvfp4) -- CPU default stands. */
+                    /* GPU attempt (opt-in IN2_GPU_NV4): F32 nvfp4 group slot is parity-correct standalone
+                     * (test_nvfp4_f32 ~1e-7) but measured 2026-12-08 at 18.60s vs CPU 13.46s @128tok and
+                     * token-divergent at 43 in-engine -- fence latency per dense call exceeds the CPU AVX2
+                     * dot at this size. CPU default stands. */
                     if (getenv("IN2_GPU_NV4")) {
                         extern int wubu_vk_iq_group_begin(int64_t, const void *, int, int, int, const int *, int, int, const float *);
                         extern int wubu_vk_iq_group_collect(float *);

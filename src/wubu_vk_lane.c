@@ -1757,11 +1757,11 @@ static int iq_a32_ty(int ty)
      * 4x activation traffic. */
     return getenv("IN2_GRP_Q8") == NULL
         && (ty == GGML_TYPE_IQ1_S || ty == GGML_TYPE_IQ2_XXS || ty == GGML_TYPE_IQ2_XS || ty == GGML_TYPE_IQ2_S
-            || ty == GGML_TYPE_IQ3_XXS || ty == GGML_TYPE_IQ4_XS);
+            || ty == GGML_TYPE_IQ3_XXS || ty == GGML_TYPE_IQ4_XS || ty == GGML_TYPE_NVFP4);   /* +NVFP4: f32 twin slot (parity-gated) */
 }
 static int iq_a32_slot(int slot)
 {
-    return slot == 9 || (getenv("IN2_GRP_Q8") == NULL && (slot == 3 || slot == 0 || slot == 1 || slot == 2 || slot == 8));   /* 3=iq1s, 0=iq2, 1=iq2xs, 2=iq2s, 8=iq3xxs, 9=iq4xs (f32 only) */
+    return slot == 9 || (getenv("IN2_GRP_Q8") == NULL && (slot == 3 || slot == 0 || slot == 1 || slot == 2 || slot == 8 || slot == 6));   /* 3=iq1s, 0=iq2, 1=iq2xs, 2=iq2s, 8=iq3xxs, 6=nvfp4, 9=iq4xs (f32 only) */
 }
 static const char *iq_spv_a32(int slot)
 {
@@ -1770,6 +1770,7 @@ static const char *iq_spv_a32(int slot)
     if (slot == 3) return "shaders/iq1s_group_f32.spv";
     if (slot == 0) return "shaders/iq2_group_f32.spv";
     if (slot == 9) return "shaders/iq4xs_group_f32.spv";
+    if (slot == 6) return "shaders/nvfp4_group_f32.spv";
     return slot == 1 ? "shaders/iq2xs_group_f32.spv" : "shaders/iq2s_group_f32.spv";
 }
 static void act_f32_at(const float *x, int n, int foff)
