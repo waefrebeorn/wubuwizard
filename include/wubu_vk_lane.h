@@ -85,3 +85,9 @@ int wubu_vk_q20_group(int64_t id, const void *rows, int n_rows_total, int n_in,
 int wubu_vk_iq2_group_m(int64_t id, const void *rows, int n_rows_total, int n_in,
                         const int *idx, int n_exps, int n_out, int n_pos,
                         const float *xs, float *ys);
+/* Fused IQ1_S gate_up + softcapped-SwiGLU (one dispatch, F32 activations shared across experts,
+ * per-expert scales esc[], ys [pos][expert][dff]). >0 success, 0 decline. */
+int wubu_vk_iq_guact(int64_t id, const void *rows, int n_rows_total, int n_in,
+                     const int *idx, int n_exps, int dff, const float *xs, int n_pos,
+                     const float *esc, float *ys);
+

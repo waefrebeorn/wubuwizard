@@ -1013,6 +1013,24 @@ static VkDescriptorSet mv_ctx_ds(const entry *e, mv_ctx_t *cx) {
     return ds;
 }
 
+/* guact ctx set: like write_set_g_ctx but binding 4 is this ctx's dxq (down input), written by the
+ * fused gate_up+swiglu epilogue instead of the act dispatch. Same dslg layout. */
+static void write_set_guact_ctx(VkDescriptorSet ds, VkBuffer w, VkBuffer ws, const iq_ctx_t *cx) {
+    VkDescriptorBufferInfo dbi[6] = {
+        { w, 0, VK_WHOLE_SIZE }, { ws, 0, VK_WHOLE_SIZE },
+        { cx->dact, 0, VK_WHOLE_SIZE }, { cx->dacts, 0, VK_WHOLE_SIZE }, { cx->dxq, 0, VK_WHOLE_SIZE },
+        { cx->expo, 0, VK_WHOLE_SIZE }
+    };
+    VkWriteDescriptorSet wr[6];
+    memset(wr, 0, sizeof wr);
+    for (int i = 0; i < 6; ++i) {
+        wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        wr[i].dstSet = ds; wr[i].dstBinding = (uint32_t) i; wr[i].descriptorCount = 1;
+        wr[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wr[i].pBufferInfo = &dbi[i];
+    }
+    vkUpdateDescriptorSets(L.dev, 6, wr, 0, NULL);
+}
+
 static void write_set_g_ctx(VkDescriptorSet ds, VkBuffer w, VkBuffer ws, const iq_ctx_t *cx) {
     VkDescriptorBufferInfo dbi[6] = {
         { w, 0, VK_WHOLE_SIZE }, { ws, 0, VK_WHOLE_SIZE },
@@ -2256,6 +2274,101 @@ int wubu_vk_iq_group_np_inner(int64_t id, const void *rows, int ty, int n_rows_t
       entry_unpin(e); return rc; }
 }
 
+/* ---- Fused gate_up + softcapped-SwiGLU (iq1s_guact): Strata native_gu_fused shape adapted here.
+ * One dispatch: F32 activations [pos][n_in] shared across experts, per-expert scales esc[], output
+ * swiglu(gate,up) to [pos][expert][dff]. Replaces gate_up-dispatch + act-dispatch + host round-trip
+ * in the chain. Bindings match write_set_g (dsg): w, ws, dact(F32), dacts(escales), out, expo. */
+static VkPipeline g_pipe_guact;
+static VkPipelineLayout g_pl_guact;
+static VkPipeline pipe_guact(void) {
+    if (g_pipe_guact) return g_pipe_guact;
+    if (!g_pl_guact) {
+        VkPushConstantRange r = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 28 };
+        VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+        pli.setLayoutCount = 1; pli.pSetLayouts = &L.dslg; pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &r;
+        if (vkCreatePipelineLayout(L.dev, &pli, NULL, &g_pl_guact) != VK_SUCCESS) return VK_NULL_HANDLE;
+    }
+    VkShaderModule sh = load_spv("shaders/iq1s_guact.spv");
+    if (sh == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+    VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+    cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; cpi.stage.module = sh; cpi.stage.pName = "main";
+    cpi.layout = g_pl_guact;
+    if (vkCreateComputePipelines(L.dev, VK_NULL_HANDLE, 1, &cpi, NULL, &g_pipe_guact) != VK_SUCCESS)
+        g_pipe_guact = VK_NULL_HANDLE;
+    vkDestroyShaderModule(L.dev, sh, NULL);
+    return g_pipe_guact;
+}
+
+/* esc: per-expert swiglu scales (n_exps floats). xs: [pos][n_in] F32 shared across experts.
+ * ys: [pos][expert][dff]. Returns >0 on success (np convention), 0 decline. IQ1_S only for now. */
+int wubu_vk_iq_guact_inner(int64_t id, const void *rows, int n_rows_total, int n_in,
+                     const int *idx, int n_exps, int dff, const float *xs, int n_pos,
+                     const float *esc, float *ys) {
+    if (!wubu_vk_ready()) return 0;
+    const int ty = GGML_TYPE_IQ1_S;
+    if (n_pos < 1 || n_pos > VK_LANE_MAX_POS || n_exps <= 0 || n_exps > VK_LANE_MAX_EXPS) return 0;
+    if (n_in <= 0 || n_in > VK_LANE_MAX_IN || (n_in % 256)) return 0;
+    if (dff <= 0 || 2 * dff * n_exps > n_rows_total || n_rows_total > VK_LANE_MAX_ROWS) return 0;
+    if ((size_t) n_pos * (size_t) n_in * sizeof(float) > (size_t) VK_LANE_MAX_IN * 2 * VK_MULTI_MAX * sizeof(float)) return 0;
+    VkPipeline pipe = pipe_guact();
+    if (pipe == VK_NULL_HANDLE) return 0;
+    entry *e = cache_get_pinned(id);
+    if (!e) { e = cache_upload_iq(id, rows, ty, n_rows_total, n_in); if (!e) return 0; entry_pin(e); }
+    else { L.hits++; if (e->ty != ty || e->n_in != n_in || e->n_rows != n_rows_total) { entry_unpin(e); return 0; } }
+    /* stage F32 activations + escales into the shared host buffers (lane mutex held by the wrapper) */
+    memcpy(L.act_map, xs, (size_t) n_pos * (size_t) n_in * sizeof(float));
+    memcpy(L.acts_map, esc, (size_t) n_exps * sizeof(float));
+    for (int k = 0; k < n_exps; ++k) L.expo_map[k] = (uint32_t) ((size_t) idx[k] * (size_t) (2 * dff));
+    struct { uint32_t n_out, nblk, n_exps, n_pos, astride, dff, ystride; } pc = {
+        (uint32_t) (2 * dff), (uint32_t) (n_in / 256), (uint32_t) n_exps, (uint32_t) n_pos,
+        (uint32_t) n_in, (uint32_t) dff, (uint32_t) (n_exps * dff) };
+    const uint32_t per = (uint32_t) ((dff + IQ_ROWS_WG(iq_slot(ty)) - 1) / IQ_ROWS_WG(iq_slot(ty)));
+    const uint32_t groups = (uint32_t) n_exps * per;
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    vkBeginCommandBuffer(L.cb, &bi);
+    {
+        VkBufferCopy ca = { 0, 0, (VkDeviceSize) n_pos * (VkDeviceSize) n_in * 4u };
+        VkBufferCopy cs = { 0, 0, (VkDeviceSize) n_exps * 4u };
+        vkCmdCopyBuffer(L.cb, L.act, L.dact, 1, &ca);
+        vkCmdCopyBuffer(L.cb, L.acts, L.dacts, 1, &cs);
+        VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(L.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 1, &mb, 0, NULL, 0, NULL);
+    }
+    vkCmdBindPipeline(L.cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    vkCmdBindDescriptorSets(L.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_pl_guact, 0, 1, &e->dsg, 0, NULL);
+    vkCmdPushConstants(L.cb, g_pl_guact, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc);
+    vkCmdDispatch(L.cb, groups, 1, 1);
+    vkEndCommandBuffer(L.cb);
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1; si.pCommandBuffers = &L.cb;
+    ++g_vk_subs;
+    if (vk_submit_locked(&si, L.fence) != VK_SUCCESS) { entry_unpin(e); return 0; }
+    if (vk_counted_wait(L.dev, 1, &L.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) { entry_unpin(e); return 0; }
+    vkResetFences(L.dev, 1, &L.fence);
+    { VkMappedMemoryRange mr = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
+      mr.memory = L.outm; mr.offset = 0; mr.size = VK_WHOLE_SIZE;
+      vkInvalidateMappedMemoryRanges(L.dev, 1, &mr); }
+    memcpy(ys, L.out_map, (size_t) n_pos * (size_t) n_exps * (size_t) dff * sizeof(float));
+    entry_unpin(e);
+    return 1;
+}
+
+
+int wubu_vk_iq_guact(int64_t id, const void *rows, int n_rows_total, int n_in,
+                     const int *idx, int n_exps, int dff, const float *xs, int n_pos,
+                     const float *esc, float *ys) {
+    if (t_iq_hold) return 0;
+    pthread_mutex_lock(&g_vk_lane_mtx);
+    t_iq_hold = 1;
+    const int rc = wubu_vk_iq_guact_inner(id, rows, n_rows_total, n_in, idx, n_exps, dff, xs, n_pos, esc, ys);
+    t_iq_hold = 0;
+    pthread_mutex_unlock(&g_vk_lane_mtx);
+    return rc;
+}
+
 /* ---- N-stationary expert lane ------------------------------------------------------------------------------------
  * _np loads a 256-block once and dots FOUR positions (vec4). The measured marginal cost of the union path is flat at
  * ~81 ms/token -- one slab read per four positions -- so the lever is positions-per-slab-read, not IQ decode (the earlier
@@ -3244,10 +3357,59 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
     cx->expo_dn_map[0] = 0;   /* per-expert dispatch: entry 0 rows start at slab base */
     memcpy(cx->acts_map, act_scale, sizeof(float) * (size_t) n_exps);
     t_iq_hold = 1;
-    if (!iq_begin_inner(gu_id, gu_rows, ty, gu_rows_total, n_in, idx, NULL, n_exps, 1, n_out, x, 1)) {
+    /* Fused GU+swiglu (IN2_CHAIN_GUACT, IQ1_S): one dispatch replaces gate_up-deferred + copies + act.
+     * Records on cx->cb, writes cx->dxq directly; the down leg below is shared. */
+    const int use_guact = getenv("IN2_CHAIN_GUACT") != NULL && ty == GGML_TYPE_IQ1_S;
+    VkDescriptorSet gds_keep = VK_NULL_HANDLE;
+    VkCommandBuffer cb = cx->cb;
+    if (use_guact) {
+        entry *ge = cache_get_pinned(gu_id);
+        if (!ge) { ge = cache_upload_iq(gu_id, gu_rows, ty, gu_rows_total, n_in); if (!ge) { for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); if (qds_arr[i]) vkFreeDescriptorSets(L.dev, L.dp, 1, &qds_arr[i]); } t_iq_hold = 0; return -9; } entry_pin(ge); }
+        else if (ge->ty != ty || ge->n_in != n_in || ge->n_rows != gu_rows_total) { entry_unpin(ge); for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); if (qds_arr[i]) vkFreeDescriptorSets(L.dev, L.dp, 1, &qds_arr[i]); } t_iq_hold = 0; return -9; }
+        cx->pinned = ge;
+        VkPipeline gp = pipe_guact();
+        if (gp == VK_NULL_HANDLE) { entry_unpin(ge); cx->pinned = NULL; for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); if (qds_arr[i]) vkFreeDescriptorSets(L.dev, L.dp, 1, &qds_arr[i]); } t_iq_hold = 0; return -9; }
+        memcpy(cx->act_map, x, (size_t) n_in * sizeof(float));   /* F32 activation, one position (chain is decode) */
+        for (int k = 0; k < n_exps; ++k) cx->expo_map[k] = (uint32_t) ((size_t) idx[k] * (size_t) n_out);
+        VkDescriptorSet gds = VK_NULL_HANDLE;
+        {   VkDescriptorSetAllocateInfo dsa = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+            dsa.descriptorPool = cx->dpool; dsa.descriptorSetCount = 1; dsa.pSetLayouts = &L.dslg;
+            if (vkAllocateDescriptorSets(L.dev, &dsa, &gds) != VK_SUCCESS) gds = VK_NULL_HANDLE; }
+        if (gds == VK_NULL_HANDLE) { entry_unpin(ge); cx->pinned = NULL; for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); if (qds_arr[i]) vkFreeDescriptorSets(L.dev, L.dp, 1, &qds_arr[i]); } t_iq_hold = 0; return -9; }
+        write_set_guact_ctx(gds, ge->w, ge->ws, cx);
+        vkResetCommandBuffer(cb, 0);
+        VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+        vkBeginCommandBuffer(cb, &bi);
+        VkBufferCopy ca = { 0, 0, (VkDeviceSize) n_in * 4u };
+        VkBufferCopy cs = { 0, 0, (VkDeviceSize) n_exps * 4u };
+        vkCmdCopyBuffer(cb, cx->act, cx->dact, 1, &ca);
+        vkCmdCopyBuffer(cb, cx->acts, cx->dacts, 1, &cs);
+        if (use_gather) for (int i = 0; i < ned; ++i) {
+            VkBufferCopy cw = { 0, (VkDeviceSize) i * slab_w, (VkDeviceSize) slab_w };
+            VkBufferCopy cs2 = { 0, (VkDeviceSize) i * slab_s, (VkDeviceSize) slab_s };
+            vkCmdCopyBuffer(cb, eds[i]->w, cx->dng_w, 1, &cw);
+            vkCmdCopyBuffer(cb, eds[i]->ws, cx->dng_ws, 1, &cs2);
+        }
+        VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+        struct { uint32_t n_out, nblk, n_exps_, n_pos, astride, dff, ystride; } gpc = {
+            (uint32_t) n_out, (uint32_t) (n_in / 256), (uint32_t) n_exps, 1u,
+            (uint32_t) n_in, (uint32_t) n_act, (uint32_t) (n_exps * n_act) };
+        const uint32_t gper = (uint32_t) ((n_act + IQ_ROWS_WG(iq_slot(ty)) - 1) / IQ_ROWS_WG(iq_slot(ty)));
+        vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, gp);
+        vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_pl_guact, 0, 1, &gds, 0, NULL);
+        vkCmdPushConstants(cb, g_pl_guact, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof gpc, &gpc);
+        vkCmdDispatch(cb, (uint32_t) n_exps * gper, 1, 1);
+        VkMemoryBarrier mb2 = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+        mb2.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; mb2.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb2, 0, NULL, 0, NULL);
+        gds_keep = gds;   /* freed after the fence wait (success tail / submit-fail paths) */
+    } else if (!iq_begin_inner(gu_id, gu_rows, ty, gu_rows_total, n_in, idx, NULL, n_exps, 1, n_out, x, 1)) {
         for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); if (qds_arr[i]) vkFreeDescriptorSets(L.dev, L.dp, 1, &qds_arr[i]); }
         t_iq_hold = 0; return -9;
     }
+    if (!use_guact) {
     VkCommandBuffer cb = cx->cb;   /* begun by the deferred begin; still open */
     {   /* gate_up wrote cx->out: barrier, then stage scales + copy out -> gu_stage for the act */
         VkMemoryBarrier mb0 = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
@@ -3276,6 +3438,7 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
         VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
         mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL); }
+    }   /* !use_guact: deferred gate_up + copies + act leg */
     {   struct { uint32_t n_rows, nblk_, n_out_, n_pos_; } pc = { (uint32_t) dn_out, (uint32_t) (n_act / 64), (uint32_t) dn_out, 1u };
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, dnp);
         if (use_gather) {   /* single dispatch over the gathered visit buffer */
@@ -3298,8 +3461,8 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
     si.commandBufferCount = 1; si.pCommandBuffers = &cb;
     vkResetFences(L.dev, 1, &cx->fence);
     ++g_vk_subs;
-    if (vk_submit_locked(&si, cx->fence) != VK_SUCCESS) { for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); if (qds_arr[i]) vkFreeDescriptorSets(L.dev, L.dp, 1, &qds_arr[i]); } entry_unpin(cx->pinned); cx->pinned = NULL; t_iq_hold = 0; return -12; }
-    if (vk_counted_wait(L.dev, 1, &cx->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) { for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); if (qds_arr[i]) vkFreeDescriptorSets(L.dev, L.dp, 1, &qds_arr[i]); } entry_unpin(cx->pinned); cx->pinned = NULL; t_iq_hold = 0; return -13; }
+    if (vk_submit_locked(&si, cx->fence) != VK_SUCCESS) { for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); if (qds_arr[i]) vkFreeDescriptorSets(L.dev, L.dp, 1, &qds_arr[i]); } if (gds_keep) vkFreeDescriptorSets(L.dev, cx->dpool, 1, &gds_keep); entry_unpin(cx->pinned); cx->pinned = NULL; t_iq_hold = 0; return -12; }
+    if (vk_counted_wait(L.dev, 1, &cx->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) { for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); if (qds_arr[i]) vkFreeDescriptorSets(L.dev, L.dp, 1, &qds_arr[i]); } if (gds_keep) vkFreeDescriptorSets(L.dev, cx->dpool, 1, &gds_keep); entry_unpin(cx->pinned); cx->pinned = NULL; t_iq_hold = 0; return -13; }
     {   VkMappedMemoryRange mr = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
         mr.memory = cx->outm; mr.offset = 0; mr.size = VK_WHOLE_SIZE;
         vkInvalidateMappedMemoryRanges(L.dev, 1, &mr); }
@@ -3309,6 +3472,7 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
                 _sd, ty, dn_ty, y_out[0], y_out[1], cx->expo_map[0], idx[0], rb_dn); } }
     L.q_calls++;
     for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); if (qds_arr[i]) vkFreeDescriptorSets(L.dev, L.dp, 1, &qds_arr[i]); }
+    if (gds_keep) vkFreeDescriptorSets(L.dev, cx->dpool, 1, &gds_keep);
     entry_unpin(cx->pinned); cx->pinned = NULL; cx->pending = 0; t_iq_hold = 0;   /* sets freed only after the wait above */
     return 0;
 }
