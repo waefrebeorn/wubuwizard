@@ -147,6 +147,9 @@ int wubu_vk_graph_rec_dn(vk_graph_t *g, int64_t tid, const void *rows, int ty, i
 /* GPU expert combine: out = sum_k w[k]*dn[k]*dsc (M2). Graph record variant below. */
 int wubu_vk_escadd(const float *dn, const float *w, float dsc, int n_exps, int d, float *out);
 int wubu_vk_graph_rec_escadd(vk_graph_t *g, uint64_t dnb, uint64_t wb, uint64_t ob, int n_exps, int d, float dsc);
+/* Graph dynamic-shortconv record (M2): dw matvec + reversed-tap conv into open graph CB. */
+int wubu_vk_graph_rec_dynconv(vk_graph_t *g, uint64_t xb, uint64_t stb, uint64_t dib, uint64_t dpb,
+                              uint64_t dwb, uint64_t ob, int n_tok, int channels, int hidden, int n_head, int k);
 #endif /* WUBU_VK_LANE_H */
 
 /* Q2_0 (ggml type 42) down projection: n experts, one f32 activation each, results written into ys[i]. Returns 0 on

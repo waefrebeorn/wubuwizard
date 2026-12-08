@@ -5064,6 +5064,33 @@ int wubu_vk_graph_rec_dn(vk_graph_t *g, int64_t tid, const void *rows, int ty, i
     return 1;
 }
 
+/* Graph dynamic-shortconv record (slice 6d): dw matvec + reversed-tap conv, two dispatches. */
+int wubu_vk_graph_rec_dynconv(vk_graph_t *g, uint64_t xb_, uint64_t stb_, uint64_t dib_, uint64_t dpb_,
+                              uint64_t dwb_, uint64_t ob_, int n_tok, int channels, int hidden, int n_head, int k)
+{
+    if (!g || !g->cb || !sd_ready()) return 0;
+    if (n_tok <= 0 || channels <= 0 || channels > 8192 || n_head <= 0 || k <= 0 || k > 16 || hidden <= 0 || hidden > 8192 ||
+        channels % n_head != 0) return 0;
+    VkDescriptorSet ds_dw, ds_cv;
+    if (!graph_ds_alloc(g, SD.dsl_dw, &ds_dw) || !graph_ds_alloc(g, SD.dsl_cv, &ds_cv)) return 0;
+    { VkBuffer bufs[3] = { (VkBuffer)(uintptr_t) dib_, (VkBuffer)(uintptr_t) dpb_, (VkBuffer)(uintptr_t) dwb_ }; graph_ds_write(ds_dw, bufs, 3); }
+    { VkBuffer bufs[4] = { (VkBuffer)(uintptr_t) xb_, (VkBuffer)(uintptr_t) stb_, (VkBuffer)(uintptr_t) dwb_, (VkBuffer)(uintptr_t) ob_ }; graph_ds_write(ds_cv, bufs, 4); }
+    vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, SD.pipe_dw);
+    vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, SD.pl_dw, 0, 1, &ds_dw, 0, NULL);
+    { struct { uint32_t n_tok, hidden, n_out; } pc1 = { (uint32_t) n_tok, (uint32_t) hidden, (uint32_t) (n_head * k) };
+      vkCmdPushConstants(g->cb, SD.pl_dw, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc1, &pc1); }
+    vkCmdDispatch(g->cb, (uint32_t) n_tok, 1u, 1u);
+    { VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT };
+      vkCmdPipelineBarrier(g->cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL); }
+    vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, SD.pipe_cv);
+    vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, SD.pl_cv, 0, 1, &ds_cv, 0, NULL);
+    { struct { uint32_t n_tok, channels, n_head, k; } pc2 = { (uint32_t) n_tok, (uint32_t) channels, (uint32_t) n_head, (uint32_t) k };
+      vkCmdPushConstants(g->cb, SD.pl_cv, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc2, &pc2); }
+    { const uint32_t tot = (uint32_t) ((size_t) n_tok * (size_t) channels);
+      vkCmdDispatch(g->cb, (tot + 255u) / 256u, 1u, 1u); }
+    return 1;
+}
+
 void wubu_vk_graph_rec_barrier(vk_graph_t *g)
 {
     if (g) graph_barrier(g->cb);
