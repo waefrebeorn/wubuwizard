@@ -4742,6 +4742,71 @@ int wubu_vk_graph_record_attn2(vk_graph_t *g, int64_t tid_q, const void *rows_q,
     return 1;
 }
 
+/* ---- GPU loop message gate (overhaul slice 5): in2_message_gate in one dispatch. */
+static struct {
+    VkDescriptorSetLayout dsl; VkDescriptorPool pool; VkDescriptorSet ds;
+    VkPipelineLayout pl; VkPipeline pipe;
+    VkBuffer hb, mb, db, fb, gb, ob; VkDeviceMemory hbm, mbm, dbm, fbm, gbm, obm;
+    float *hp, *mp, *dp, *fp, *gp_, *op;
+    int ready, failed;
+} MG;
+static int mg_ready(void)
+{
+    if (MG.ready) return 1;
+    if (MG.failed) return 0;
+    if (!wubu_vk_ds_layout(&MG.dsl, 6)) { MG.failed = 1; return 0; }
+    if (!wubu_vk_kernel2("shaders/msggate.spv", MG.dsl, 12, &MG.pl, &MG.pipe)) { MG.failed = 1; return 0; }
+    VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6 };
+    VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    dpi.maxSets = 1; dpi.poolSizeCount = 1; dpi.pPoolSizes = &ps;
+    if (vkCreateDescriptorPool(L.dev, &dpi, NULL, &MG.pool) != VK_SUCCESS) { MG.failed = 1; return 0; }
+    if (!wubu_vk_ds_make(MG.pool, MG.dsl, &MG.ds)) { MG.failed = 1; return 0; }
+    const VkMemoryPropertyFlags hp = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    if (!buf_make((VkDeviceSize) 8192 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &MG.hb, &MG.hbm, (void **) &MG.hp) ||
+        !buf_make((VkDeviceSize) 8192 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &MG.mb, &MG.mbm, (void **) &MG.mp) ||
+        !buf_make((VkDeviceSize) 512 * 2 * 8192 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &MG.db, &MG.dbm, (void **) &MG.dp) ||
+        !buf_make((VkDeviceSize) 8192 * 512 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &MG.fb, &MG.fbm, (void **) &MG.fp) ||
+        !buf_make((VkDeviceSize) 8192 * 512 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &MG.gb, &MG.gbm, (void **) &MG.gp_) ||
+        !buf_make((VkDeviceSize) 8192 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &MG.ob, &MG.obm, (void **) &MG.op)) { MG.failed = 1; return 0; }
+    { VkBuffer bufs[6] = { MG.hb, MG.mb, MG.db, MG.fb, MG.gb, MG.ob }; wubu_vk_ds_pool_set(&MG.pool, MG.dsl, &MG.ds, bufs, 6); }
+    MG.ready = 1;
+    return 1;
+}
+static int wubu_vk_msggate_inner(const float *h, const float *message, const float *down, const float *forget,
+                                 const float *msgp, int d, int rank, float eps, float *out)
+{
+    if (!wubu_vk_ready() || !act_ready() || !mg_ready()) return 0;
+    if (d <= 0 || d > 8192 || rank <= 0 || rank > 512) return 0;
+    memcpy(MG.hp, h, sizeof(float) * (size_t) d);
+    memcpy(MG.mp, message, sizeof(float) * (size_t) d);
+    memcpy(MG.dp, down, sizeof(float) * (size_t) rank * 2u * (size_t) d);
+    memcpy(MG.fp, forget, sizeof(float) * (size_t) d * (size_t) rank);
+    memcpy(MG.gp_, msgp, sizeof(float) * (size_t) d * (size_t) rank);
+    struct { uint32_t d, rank; float eps; } pc = { (uint32_t) d, (uint32_t) rank, eps };
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    vkBeginCommandBuffer(A.cb, &bi);
+    vkCmdBindPipeline(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, MG.pipe);
+    vkCmdBindDescriptorSets(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, MG.pl, 0, 1, &MG.ds, 0, NULL);
+    vkCmdPushConstants(A.cb, MG.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc);
+    vkCmdDispatch(A.cb, 1u, 1u, 1u);
+    vkEndCommandBuffer(A.cb);
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1; si.pCommandBuffers = &A.cb;
+    vkResetFences(L.dev, 1, &A.fence);
+    ++g_vk_subs; if (vk_submit_locked(&si, A.fence) != VK_SUCCESS) return 0;
+    if (vk_counted_wait(L.dev, 1, &A.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return 0;
+    memcpy(out, MG.op, sizeof(float) * (size_t) d);
+    return 1;
+}
+int wubu_vk_msggate(const float *h, const float *message, const float *down, const float *forget,
+                    const float *msgp, int d, int rank, float eps, float *out)
+{
+    pthread_mutex_lock(&g_vk_lane_mtx);
+    const int rc = wubu_vk_msggate_inner(h, message, down, forget, msgp, d, rank, eps, out);
+    pthread_mutex_unlock(&g_vk_lane_mtx);
+    return rc;
+}
+
 static int wubu_vk_act_inner(const float *gu, const float *sc, int n, int n_exps, int stride, float *out);
 int wubu_vk_act(const float *gu, const float *sc, int n, int n_exps, int stride, float *out)
 {

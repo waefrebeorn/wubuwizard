@@ -114,6 +114,9 @@ int wubu_vk_graph_record_attn2(vk_graph_t *g, int64_t tid_q, const void *rows_q,
                                const float *k_conv_w, const float *v_conv_w,
                                const float *K_hist, const float *V_hist,
                                const float *bias_host, const float *sink_host);
+/* GPU loop message gate (M2): in2_message_gate semantics. 1=done, 0=declined. */
+int wubu_vk_msggate(const float *h, const float *message, const float *down, const float *forget,
+                    const float *msgp, int d, int rank, float eps, float *out);
 #endif /* WUBU_VK_LANE_H */
 
 /* Q2_0 (ggml type 42) down projection: n experts, one f32 activation each, results written into ys[i]. Returns 0 on

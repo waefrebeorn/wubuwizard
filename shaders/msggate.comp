@@ -1,0 +1,50 @@
+// msggate.comp -- GPU loop message gate matching in2_message_gate:
+// cat = [rms0(h); rms0(m)]; g = down @ cat; out = (1-tanh(F g)) h + tanh(G g) m.
+// One workgroup: phase 1 builds cat+g in shared (rank <= 512), phase 2 gates elements.
+// Parity gate: tools/test_vk_msggate.c.
+#version 450
+#extension GL_ARB_separate_shader_objects : enable
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer H { float h[]; };
+layout(set = 0, binding = 1) buffer M { float m[]; };
+layout(set = 0, binding = 2) buffer Down { float down[]; };
+layout(set = 0, binding = 3) buffer Forget { float forget[]; };
+layout(set = 0, binding = 4) buffer Msgp { float msgp[]; };
+layout(set = 0, binding = 5) buffer O { float o[]; };
+layout(push_constant) uniform PC { uint d; uint rank; float eps; } pc;
+shared float sh_g[512];
+shared float sh_red[256];
+float red_sum(float v) {
+    sh_red[gl_LocalInvocationID.x] = v;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (gl_LocalInvocationID.x < s) sh_red[gl_LocalInvocationID.x] += sh_red[gl_LocalInvocationID.x + s];
+        barrier();
+    }
+    float r = sh_red[0];
+    barrier();
+    return r;
+}
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    float ssh = 0.0, ssm = 0.0;
+    for (uint i = tid; i < pc.d; i += 256u) { float a = h[i]; ssh += a * a; float b = m[i]; ssm += b * b; }
+    float shh = red_sum(ssh);
+    float smm = red_sum(ssm);
+    float sch = inversesqrt(shh / float(pc.d) + pc.eps);
+    float scm = inversesqrt(smm / float(pc.d) + pc.eps);
+    for (uint r = tid; r < pc.rank; r += 256u) {
+        float acc = 0.0;
+        uint base = r * 2u * pc.d;
+        for (uint i = 0u; i < pc.d; ++i) acc += down[base + i] * h[i] * sch;
+        for (uint i = 0u; i < pc.d; ++i) acc += down[base + pc.d + i] * m[i] * scm;
+        sh_g[r] = acc;
+    }
+    barrier();
+    for (uint i = tid; i < pc.d; i += 256u) {
+        float af = 0.0, am = 0.0;
+        uint fb = i * pc.rank;
+        for (uint r = 0u; r < pc.rank; ++r) { af += forget[fb + r] * sh_g[r]; am += msgp[fb + r] * sh_g[r]; }
+        o[i] = (1.0 - tanh(af)) * h[i] + tanh(am) * m[i];
+    }
+}
