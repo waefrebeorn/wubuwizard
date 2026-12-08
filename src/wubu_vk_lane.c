@@ -4807,6 +4807,63 @@ int wubu_vk_msggate(const float *h, const float *message, const float *down, con
     return rc;
 }
 
+/* ---- GPU mix/messages attention (overhaul slice 5b): in2_mix core over pre-normed streams. */
+static struct {
+    VkDescriptorSetLayout dsl; VkDescriptorPool pool; VkDescriptorSet ds;
+    VkPipelineLayout pl; VkPipeline pipe;
+    VkBuffer nb, qb, ob; VkDeviceMemory nbm, qbm, obm;
+    float *np, *qp, *op;
+    int ready, failed;
+} MX;
+static int mx_ready(void)
+{
+    if (MX.ready) return 1;
+    if (MX.failed) return 0;
+    if (!wubu_vk_ds_layout(&MX.dsl, 3)) { MX.failed = 1; return 0; }
+    if (!wubu_vk_kernel2("shaders/mixattn.spv", MX.dsl, 12, &MX.pl, &MX.pipe)) { MX.failed = 1; return 0; }
+    VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 3 };
+    VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    dpi.maxSets = 1; dpi.poolSizeCount = 1; dpi.pPoolSizes = &ps;
+    if (vkCreateDescriptorPool(L.dev, &dpi, NULL, &MX.pool) != VK_SUCCESS) { MX.failed = 1; return 0; }
+    if (!wubu_vk_ds_make(MX.pool, MX.dsl, &MX.ds)) { MX.failed = 1; return 0; }
+    const VkMemoryPropertyFlags hp = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    if (!buf_make((VkDeviceSize) 64 * 8192 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &MX.nb, &MX.nbm, (void **) &MX.np) ||
+        !buf_make((VkDeviceSize) 64 * 8192 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &MX.qb, &MX.qbm, (void **) &MX.qp) ||
+        !buf_make((VkDeviceSize) 64 * 8192 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &MX.ob, &MX.obm, (void **) &MX.op)) { MX.failed = 1; return 0; }
+    { VkBuffer bufs[3] = { MX.nb, MX.qb, MX.ob }; wubu_vk_ds_pool_set(&MX.pool, MX.dsl, &MX.ds, bufs, 3); }
+    MX.ready = 1;
+    return 1;
+}
+static int wubu_vk_mixattn_inner(const float *streams_nr, const float *queries, int n, int nq, int d, float *out)
+{
+    if (!wubu_vk_ready() || !act_ready() || !mx_ready()) return 0;
+    if (n <= 0 || n > 64 || nq <= 0 || nq > 64 || d <= 0 || d > 8192) return 0;
+    memcpy(MX.np, streams_nr, sizeof(float) * (size_t) n * (size_t) d);
+    memcpy(MX.qp, queries, sizeof(float) * (size_t) nq * (size_t) d);
+    struct { uint32_t n, nq, d; } pc = { (uint32_t) n, (uint32_t) nq, (uint32_t) d };
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    vkBeginCommandBuffer(A.cb, &bi);
+    vkCmdBindPipeline(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, MX.pipe);
+    vkCmdBindDescriptorSets(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, MX.pl, 0, 1, &MX.ds, 0, NULL);
+    vkCmdPushConstants(A.cb, MX.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc);
+    vkCmdDispatch(A.cb, (uint32_t) nq, 1u, 1u);
+    vkEndCommandBuffer(A.cb);
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1; si.pCommandBuffers = &A.cb;
+    vkResetFences(L.dev, 1, &A.fence);
+    ++g_vk_subs; if (vk_submit_locked(&si, A.fence) != VK_SUCCESS) return 0;
+    if (vk_counted_wait(L.dev, 1, &A.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return 0;
+    memcpy(out, MX.op, sizeof(float) * (size_t) nq * (size_t) d);
+    return 1;
+}
+int wubu_vk_mixattn(const float *streams_nr, const float *queries, int n, int nq, int d, float *out)
+{
+    pthread_mutex_lock(&g_vk_lane_mtx);
+    const int rc = wubu_vk_mixattn_inner(streams_nr, queries, n, nq, d, out);
+    pthread_mutex_unlock(&g_vk_lane_mtx);
+    return rc;
+}
+
 static int wubu_vk_act_inner(const float *gu, const float *sc, int n, int n_exps, int stride, float *out);
 int wubu_vk_act(const float *gu, const float *sc, int n, int n_exps, int stride, float *out)
 {

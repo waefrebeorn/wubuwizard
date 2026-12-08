@@ -1,0 +1,61 @@
+// mixattn.comp -- GPU depth-mix/messages attention matching in2_mix core:
+// al_i = softmax_i(q . nr_i / sqrt(d)); out = sum_i al_i * nr_i. Streams must be
+// pre-normed (rmsnorm kernel, rows = n). One workgroup per query.
+// Parity gate: tools/test_vk_mixattn.c.
+#version 450
+#extension GL_ARB_separate_shader_objects : enable
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer Nr { float nr[]; };
+layout(set = 0, binding = 1) buffer Q { float q[]; };
+layout(set = 0, binding = 2) buffer O { float o[]; };
+layout(push_constant) uniform PC { uint n; uint nq; uint d; } pc;
+shared float sh_red[256];
+shared float sh_logits[64];
+float red_sum(float v) {
+    sh_red[gl_LocalInvocationID.x] = v;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (gl_LocalInvocationID.x < s) sh_red[gl_LocalInvocationID.x] += sh_red[gl_LocalInvocationID.x + s];
+        barrier();
+    }
+    float r = sh_red[0];
+    barrier();
+    return r;
+}
+float red_max(float v) {
+    sh_red[gl_LocalInvocationID.x] = v;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (gl_LocalInvocationID.x < s) sh_red[gl_LocalInvocationID.x] = max(sh_red[gl_LocalInvocationID.x], sh_red[gl_LocalInvocationID.x + s]);
+        barrier();
+    }
+    float r = sh_red[0];
+    barrier();
+    return r;
+}
+void main() {
+    uint qi = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    float inv = inversesqrt(float(pc.d));
+    for (uint i = 0u; i < pc.n; ++i) {
+        float part = 0.0;
+        uint base = i * pc.d;
+        uint qbase = qi * pc.d;
+        for (uint j = tid; j < pc.d; j += 256u) part += q[qbase + j] * nr[base + j];
+        float logit = red_sum(part) * inv;
+        if (tid == 0u) sh_logits[i] = logit;
+        barrier();
+    }
+    float mx = -1e30;
+    for (uint i = tid; i < pc.n; i += 256u) mx = max(mx, sh_logits[i]);
+    mx = red_max(mx);
+    float ssum = 0.0;
+    for (uint i = tid; i < pc.n; i += 256u) ssum += exp(sh_logits[i] - mx);
+    ssum = red_sum(ssum);
+    float invs = 1.0 / ssum;
+    for (uint j = tid; j < pc.d; j += 256u) {
+        float acc = 0.0;
+        for (uint i = 0u; i < pc.n; ++i) acc += exp(sh_logits[i] - mx) * invs * nr[i * pc.d + j];
+        o[qi * pc.d + j] = acc;
+    }
+}

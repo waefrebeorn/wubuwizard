@@ -117,6 +117,8 @@ int wubu_vk_graph_record_attn2(vk_graph_t *g, int64_t tid_q, const void *rows_q,
 /* GPU loop message gate (M2): in2_message_gate semantics. 1=done, 0=declined. */
 int wubu_vk_msggate(const float *h, const float *message, const float *down, const float *forget,
                     const float *msgp, int d, int rank, float eps, float *out);
+/* GPU mix/messages attention over pre-normed streams (M2): softmax(q.nr/sqrt(d)) mix. 1=done, 0=declined. */
+int wubu_vk_mixattn(const float *streams_nr, const float *queries, int n, int nq, int d, float *out);
 #endif /* WUBU_VK_LANE_H */
 
 /* Q2_0 (ggml type 42) down projection: n experts, one f32 activation each, results written into ys[i]. Returns 0 on
