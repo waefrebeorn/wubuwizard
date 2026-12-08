@@ -82,7 +82,11 @@ int in2_moe_gpu_gate_up(gguf_ctx *ctx, wubu_in2_tensor_t *t, int64_t elem_off, c
          * layers -- a pointer-only cache would hand the card the previous layer's activation. */
         static const float *cX = NULL; static int cNb = 0, cD = 0; static double cSig = 0.0;
         static block_q8_K *cQb = NULL; static size_t cQbCap = 0;
-        const int nbk = d / in2_blk_elems(16);
+        /* Register-stacking census (wubu-register-stacking): Q8_K groups are 256 wide -- a row that
+         * does not divide by 256 truncates (1152 % 256 = 128 tail dropped, 374x error class) and the
+         * quantizer's zero-fill writes ceil blocks into a truncated buffer. Decline instead. */
+        if (d % in2_blk_elems(GGML_TYPE_Q8_K) != 0) return -1;
+        const int nbk = d / in2_blk_elems(GGML_TYPE_Q8_K);
         const size_t need = sizeof(block_q8_K) * (size_t) nbk * (size_t) nb;
         double sig = (double) X[0] + 3.0 * (double) X[d - 1] + 7.0 * (double) X[(size_t) (nb - 1) * d + d / 2];
         if (cQbCap < need) {

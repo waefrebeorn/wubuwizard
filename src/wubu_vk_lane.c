@@ -170,6 +170,8 @@ typedef struct {
     size_t bytes;             /* device bytes this entry holds, for the residency budget */
     int nb256;                /* 256-weight blocks per row; 0 for the Q8 tensors */
     unsigned long long lru_tick;   /* last-use stamp: eviction takes the coldest, not the oldest inserted */
+    unsigned hits;                 /* resolve hits: >= HOT_HITS means proven-hot (Atomic/qwen4_fast placement lesson:
+                                      * hot experts must survive eviction rounds, not just be recently touched) */
     int pool;                      /* residency pool: 0 = expert/DN unions, 1 = dense (partitioned budgets) */
     uint64_t gen;                  /* bumped on every (re)upload into this slot: ctx descriptor sets key on it,
                                       because eviction destroys e->w/e->ws while cached sets may still bind them */
@@ -716,15 +718,26 @@ static void hive_free_entry(entry *e)
     L.cache_free[L.cache_free_n++] = (uint32_t) idx;
 }
 static int g_up_fault;   /* upload-batch fault latch (defined here: eviction lanes read it) */
+#define WUBU_VK_HOT_HITS 8u   /* hits at which an entry counts as proven-hot for eviction classing */
 static int cache_evict_oldest(int pool) {
     if (L.cache_n <= 0) return 0;
     int victim = -1;
     unsigned long long vtick = 0;
+    const int hot_guard = !getenv("IN2_NO_HITSCORE");
     for (int i = 0; i < L.cache_cap; ++i) {
         if (!L.cache_alive[i]) continue;
         const entry *ce = hive_entry(i);
         if (ce->pool != pool || ce->pins > 0 || (ce->uploading && !g_up_fault)) continue;
+        if (hot_guard && ce->hits >= WUBU_VK_HOT_HITS) continue;   /* pass A: non-hot only */
         if (victim < 0 || ce->lru_tick < vtick) { victim = i; vtick = ce->lru_tick; }
+    }
+    if (victim < 0 && hot_guard) {   /* pass B: everything in-pool is proven-hot: coldest hot goes */
+        for (int i = 0; i < L.cache_cap; ++i) {
+            if (!L.cache_alive[i]) continue;
+            const entry *ce = hive_entry(i);
+            if (ce->pool != pool || ce->pins > 0 || (ce->uploading && !g_up_fault)) continue;
+            if (victim < 0 || ce->lru_tick < vtick) { victim = i; vtick = ce->lru_tick; }
+        }
     }
     if (victim < 0) {   /* pool empty (slot-count pressure): fall back to the global coldest UNPINNED */
         victim = -1; vtick = 0;
@@ -1087,7 +1100,7 @@ static entry *cache_get_inner(int64_t id) {
     for (int i = 0; i < L.cache_cap; ++i) {
         if (!L.cache_alive[i]) continue;
         entry *ce = hive_entry(i);
-        if (ce->id == id) { ce->lru_tick = ++g_lru_tick; return ce; }
+        if (ce->id == id) { ce->lru_tick = ++g_lru_tick; ++ce->hits; return ce; }
     }
     return NULL;
 }
