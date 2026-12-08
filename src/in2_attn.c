@@ -316,6 +316,67 @@ int in2_dequant_slice(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_of
     return rc;
 }
 
+/* AVX2 softcapped-SwiGLU (IN2_ACTVEC): the scalar body below calls expf + 2x tanhf per element
+ * (measured 19.4 us per 1152-wide call vs 0.89 us vector -- act was 20.5% of prefill expert wall).
+ * Derived exp: floor range reduction + degree-7 Taylor Horner on [0,ln2) (worst rel err 7.8e-7 over
+ * [-20,20] vs libm; act output max diff ~1e-6 rel). tanh via 1-2/(exp(2x)+1). Opt-in until the
+ * engine A/B (prefill wall + token identity) says default. */
+#if defined(__x86_64__) && defined(__GNUC__)
+#include <immintrin.h>
+__attribute__((target("avx2,fma"))) static inline __m256 in2_vexp256(__m256 x)
+{
+    const __m256 invln2 = _mm256_set1_ps(1.44269504088896341f);
+    const __m256 ln2_hi = _mm256_set1_ps(0.693359375f);
+    const __m256 ln2_lo = _mm256_set1_ps(-2.12194440e-4f);
+    const __m256i k = _mm256_cvttps_epi32(_mm256_floor_ps(_mm256_mul_ps(x, invln2)));
+    const __m256 kf = _mm256_cvtepi32_ps(k);
+    __m256 r = _mm256_sub_ps(x, _mm256_mul_ps(kf, ln2_hi));
+    r = _mm256_sub_ps(r, _mm256_mul_ps(kf, ln2_lo));
+    __m256 y = _mm256_set1_ps(1.9841269841269842e-4f);
+    y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(1.3888888888888889e-3f));
+    y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(8.3333333333333332e-3f));
+    y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(4.1666666666666664e-2f));
+    y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(1.6666666666666666e-1f));
+    y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(5.0000000000000000e-1f));
+    y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(1.0f));
+    y = _mm256_fmadd_ps(y, r, _mm256_set1_ps(1.0f));
+    const __m256i pow2 = _mm256_slli_epi32(_mm256_add_epi32(k, _mm256_set1_epi32(127)), 23);
+    return _mm256_mul_ps(y, _mm256_castsi256_ps(pow2));
+}
+__attribute__((target("avx2,fma"))) static inline __m256 in2_vtanh256(__m256 x)
+{
+    __m256 e = in2_vexp256(_mm256_mul_ps(x, _mm256_set1_ps(2.0f)));
+    return _mm256_sub_ps(_mm256_set1_ps(1.0f),
+                         _mm256_div_ps(_mm256_set1_ps(2.0f), _mm256_add_ps(e, _mm256_set1_ps(1.0f))));
+}
+__attribute__((target("avx2,fma"))) static void in2_act_vec(const float *gate, const float *up, int n, float *out, float s)
+{
+    const __m256 c4 = _mm256_set1_ps(4.0f), c25 = _mm256_set1_ps(25.0f);
+    const __m256 one = _mm256_set1_ps(1.0f), zero = _mm256_setzero_ps(), vs = _mm256_set1_ps(s);
+    int i = 0;
+    for (; i + 8 <= n; i += 8) {
+        __m256 gv = _mm256_mul_ps(_mm256_loadu_ps(gate + i), vs);
+        __m256 uv = _mm256_mul_ps(_mm256_loadu_ps(up + i), vs);
+        __m256 sig = _mm256_div_ps(one, _mm256_add_ps(one, in2_vexp256(_mm256_sub_ps(zero, gv))));
+        __m256 sc = _mm256_mul_ps(in2_vtanh256(_mm256_div_ps(gv, c4)), c4);
+        __m256 su = _mm256_mul_ps(in2_vtanh256(_mm256_div_ps(uv, c25)), c25);
+        _mm256_storeu_ps(out + i, _mm256_mul_ps(_mm256_mul_ps(sc, sig), su));
+    }
+    for (; i < n; ++i) {   /* scalar tail, same arithmetic as the s-parameterised bodies below */
+        const float g = gate[i] * s;
+        const float sig = 1.0f / (1.0f + expf(-g));
+        out[i] = tanhf(g / 4.0f) * 4.0f * sig * (tanhf((up[i] * s) / 25.0f) * 25.0f);
+    }
+}
+static int in2_actvec_on(void)
+{
+    static int on = -1;
+    if (on < 0)
+        on = (getenv("IN2_ACTVEC") != NULL && __builtin_cpu_supports("avx2") && __builtin_cpu_supports("fma")) ? 1 : 0;
+    return on;
+}
+#endif
+
 /* Softcap: tanh(x / c) * c. Bounds a value into (-c, c) without a hard clip. */
 float in2_softcap(float x, float c) { return tanhf(x / c) * c; }
 
@@ -325,6 +386,9 @@ float in2_softcap(float x, float c) { return tanhf(x / c) * c; }
  * non-linearly, so it is spelled out here. */
 void in2_expert_act(const float *gate, const float *up, int n, float *out)
 {
+#if defined(__x86_64__) && defined(__GNUC__)
+    if (in2_actvec_on()) { in2_act_vec(gate, up, n, out, 1.0f); return; }
+#endif
     for (int i = 0; i < n; ++i) {
         const float g = gate[i];
         const float sig = 1.0f / (1.0f + expf(-g));
@@ -338,6 +402,9 @@ void in2_expert_act(const float *gate, const float *up, int n, float *out)
  * when the group path added it). Folding the multiply into the activation removes the pass entirely. */
 void in2_expert_act_s(const float *gate, const float *up, int n, float *out, float s)
 {
+#if defined(__x86_64__) && defined(__GNUC__)
+    if (in2_actvec_on()) { in2_act_vec(gate, up, n, out, s); return; }
+#endif
     for (int i = 0; i < n; ++i) {
         const float g = gate[i] * s;
         const float sig = 1.0f / (1.0f + expf(-g));
