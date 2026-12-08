@@ -829,3 +829,10 @@ fixed-block store (sync pread/pwrite posix engine, sparse-zero reads,
 test_kv_ssd 20/20). io_uring fixed buffers + O_DIRECT 4KiB alignment
 are the documented v2 (registered buffers charge RLIMIT_MEMLOCK);
 engine block-table wiring waits on G16 piece 2.
+
+## MISSED-TECH AUDIT 2026-12-07
+Full disposition in WuBuOS GAP-1000.md "missed-tech audit" section (10 items).
+Absorb-next: Junie K2V1 two-tier KV (NVFP4 VRAM tier + Q8 RAM tier + 2-layer-ahead
+predicted prefetch + hot-slot LRU/sinks); BasinKV Quest block scoring for wire
+promotion; paged gate_up slabs (gate_up side of Paged Experts). Sampling stack
+(IN2_TOP_P/IN2_MIN_P) applied same day per AestherML Qwen4 guidance.

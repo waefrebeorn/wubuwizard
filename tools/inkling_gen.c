@@ -140,6 +140,11 @@ static double g_t0 = 0.0;   /* IN2_SECONDS budget starts at first use */
  * model asked "the capital of Kazakhstan is" answers "Astana" once and then repeats it forever under greedy decoding,
  * and that is the model, not the engine. Sampling is also the only way to judge coherence at all -- greedy output on a
  * weak model is a loop by construction, so a parity gate against a greedy reference cannot see quality. */
+static const double *g_pick_w;
+static int pick_cmp_desc(const void *a, const void *b) {
+    const double wa = g_pick_w[*(const int *)a], wb = g_pick_w[*(const int *)b];
+    return (wa < wb) - (wa > wb);
+}
 static unsigned long long g_rng = 0;
 static int pick_token(const float *logits, int V)
 {
@@ -151,32 +156,42 @@ static int pick_token(const float *logits, int V)
         return best;
     }
     if (!g_rng) { const char *se = getenv("IN2_SEED"); g_rng = se ? strtoull(se, NULL, 10) : 0x9E3779B97F4A7C15ULL; }
-    const char *ke = getenv("IN2_TOP_K");
-    int K = ke ? atoi(ke) : 0;
-    if (K <= 0 || K > V) K = V;
-    /* top-K by value, K small: selection without sorting the vocabulary */
-    int idx[512];
-    double val[512];
-    int n = 0;
+    /* Sampling stack (AestherML Qwen4 guidance: temp 0.6-1.0, top_p 0.95, top_k 20,
+     * min_p 0.05-0.15, min_p never 0): temperature probs -> min_p relative filter
+     * (p >= min_p * p_max) -> desc sort -> top_p nucleus truncation -> top_k cap.
+     * IN2_TOP_P / IN2_MIN_P default off (0/1.0); greedy path above is untouched. */
+    const char *ke = getenv("IN2_TOP_K");  int K = ke ? atoi(ke) : 0;
+    const char *pe = getenv("IN2_TOP_P");  const double top_p = pe ? atof(pe) : 1.0;
+    const char *me = getenv("IN2_MIN_P");  const double min_p = me ? atof(me) : 0.0;
     float mx = -1e30f;
     for (int i = 0; i < V; ++i) if (logits[i] > mx) mx = logits[i];
-    for (int i = 0; i < V; ++i) {
-        const double l = (double)logits[i];
-        if (n < K) { idx[n] = i; val[n] = l; ++n; }
-        else {
-            int worst = 0;
-            for (int j = 1; j < n; ++j) if (val[j] < val[worst]) worst = j;
-            if (l > val[worst]) { idx[worst] = i; val[worst] = l; }
-        }
+    double *w = (double *)malloc((size_t)V * sizeof(double));   /* heap: old fixed 512-entry top-K buffer overflowed for K>512 */
+    double sum = 0.0, wmax = 0.0;
+    for (int i = 0; i < V; ++i) { w[i] = exp(((double)logits[i] - (double)mx) / T); sum += w[i]; if (w[i] > wmax) wmax = w[i]; }
+    const double thresh = (min_p > 0.0) ? min_p * wmax : 0.0;   /* relative filter on unnormalized weights == probs */
+    int *idx = (int *)malloc((size_t)V * sizeof(int));
+    int n = 0;
+    for (int i = 0; i < V; ++i) if (w[i] >= thresh) idx[n++] = i;
+    if (!idx || !w || n == 0) { free(w); free(idx); int best = 0; float bv = -1e30f; for (int i = 0; i < V; ++i) if (logits[i] > bv) { bv = logits[i]; best = i; } return best; }
+    g_pick_w = w;
+    qsort(idx, (size_t)n, sizeof(int), pick_cmp_desc);
+    if (top_p > 0.0 && top_p < 1.0) {   /* nucleus: keep the smallest prefix covering top_p of the filtered mass */
+        const double budget = top_p * sum;
+        double acc = 0.0; int m = 0;
+        while (m < n) { acc += w[idx[m]]; ++m; if (acc >= budget) break; }
+        n = m;
     }
-    double sum = 0.0;
-    for (int j = 0; j < n; ++j) { val[j] = exp((val[j] - (double)mx) / T); sum += val[j]; }
+    if (K > 0 && K < n) n = K;
+    double fsum = 0.0;
+    for (int j = 0; j < n; ++j) fsum += w[idx[j]];
     g_rng ^= g_rng >> 12; g_rng ^= g_rng << 25; g_rng ^= g_rng >> 27;
     double u = (double)((g_rng * 2685821657736338717ULL) >> 11) / 9007199254740992.0;
-    u *= sum;
+    u *= fsum;
     double c = 0.0;
-    for (int j = 0; j < n; ++j) { c += val[j]; if (u <= c) return idx[j]; }
-    return idx[n - 1];
+    int ret = idx[n - 1];
+    for (int j = 0; j < n; ++j) { c += w[idx[j]]; if (u <= c) { ret = idx[j]; break; } }
+    free(w); free(idx);
+    return ret;
 }
 
 /* Optional: pay CUDA context + PTX JIT here, outside every timer, when the GPU lane is enabled. */
