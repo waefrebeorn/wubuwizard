@@ -836,3 +836,10 @@ Absorb-next: Junie K2V1 two-tier KV (NVFP4 VRAM tier + Q8 RAM tier + 2-layer-ahe
 predicted prefetch + hot-slot LRU/sinks); BasinKV Quest block scoring for wire
 promotion; paged gate_up slabs (gate_up side of Paged Experts). Sampling stack
 (IN2_TOP_P/IN2_MIN_P) applied same day per AestherML Qwen4 guidance.
+
+## PEER ENGINES PROVEN ON THIS BOX 2026-12-07 (dismissals reopened)
+- Colibri (JustVugg/colibri, C, CUDA build): runs our Qwen4 GGUF in place (coli import, mode link), coherent, MTP-head speculative decode ACTIVE (2.38 tok/fwd, 75% acceptance depth<=2), RSS 2.13GB at load. Deltas vs ours: (a) MTP head drafting -- our GGUF carries the head ("MTP head: in the model's GGUF" per coli import) but inkling_gen does not draft from it yet (LOOKUP n-gram spec exists); (b) usage-ranked disk mirror (.coli_usage stats: 21032 selections/4038 experts in one tiny run) + prefix store (256-token content blocks); (c) tier machinery per backend (cu_tier/vk_tier/xtier) with usage-driven staging.
+- Basalt (jesdga95/basalt, sm_120 native): BUILD=0 (435 targets, CUDA 13.5); Mini NVFP4 pack (19.6GB) downloading for a run + basalt-bench prefill depths to 131072.
+- Strata binary runs sm_120 (15 auto switches incl ADAPT_FETCH); needs provider pack.
+- Ours: Inkling-2-Mini GGUF runs coherent on inkling_gen (was unrun since Nov 28). 32K-token prefill proof running (IN2_KV_POS=32768, ctx rows 2560MB).
+Next absorbables: MTP-head drafting in inkling_gen (measured 75% acceptance peer-side); usage-ranked expert staging persistence in the slab hive; prefix-block store when a server mode lands.
