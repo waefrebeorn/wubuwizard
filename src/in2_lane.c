@@ -472,6 +472,18 @@ if (t && t->info && t->info->ggml_type == 19 && n_out > 0 && n_in > 0
                 const unsigned char *msrc = wubu_inkling2_map_ptr(ctx, &sh);
                 if (msrc || wubu_inkling2_read(ctx, &sh, slab40, rb40 * n_out) == WUBU_INKLING2_OK) {
                     const unsigned char *src = msrc ? msrc : slab40;
+                    /* GPU attempt (IN2_GPU_NV4, opt-in): nvfp4 group slot measured 2026-12-08 SLOWER (15.48 vs 14.12s @128tok)
+                     * and token-divergent at 11 (q8-act rounding differs from dot1_nvfp4) -- CPU default stands. */
+                    if (getenv("IN2_GPU_NV4")) {
+                        extern int wubu_vk_iq_group_begin(int64_t, const void *, int, int, int, const int *, int, int, const float *);
+                        extern int wubu_vk_iq_group_collect(float *);
+                        const int _idx0 = 0;
+                        if (wubu_vk_iq_group_begin((int64_t) sh.file_offset, src, 40, (int) n_out, (int) n_in, &_idx0, 1, (int) n_out, x) &&
+                            wubu_vk_iq_group_collect(y)) {
+                            mv_release(slab40);
+                            return WUBU_INKLING2_OK;
+                        }
+                    }
                     if (getenv("IN2_NVCHECK")) {
                         static int done40;
                         if (!done40) {
