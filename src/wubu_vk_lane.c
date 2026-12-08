@@ -2568,8 +2568,8 @@ static int wubu_vk_matvec_locked(int64_t tensor_id, const void *rows, int ty, in
      * them, or the caller's default is unreachable. Q8_0 projections (ty 8) stay behind IN2_VK and the head behind
      * IN2_VK_HEAD, each of which has its own economics. */
     if ((ty == 12 || ty == 13 || ty == 14) ? getenv("IN2_K_GPU") != NULL && atoi(getenv("IN2_K_GPU")) == 0
-                                           : (!getenv("IN2_VK") && !getenv("IN2_VK_HEAD") && !getenv("IN2_DN_LANE")))
-        return 0;   /* the DN lane is the Vulkan product path: the head follows it (measured win at 60 tokens) */
+                                           : getenv("IN2_NO_VK8") != NULL)
+        return 0;   /* ty8/23 default-on (measured 2026-12-08 post mv_ctx+spin: IN2_VK=1 13.06s vs def 15.00s @128tok, token-identical; opt out IN2_NO_VK8) */
     if (n_rows <= 0 || n_rows > VK_LANE_MAX_ROWS || n_in <= 0 || n_in > VK_LANE_MAX_IN || (n_in % 32)) return 0;
     if (ty != 8 && ty != 23 && ty != 12 && ty != 13 && ty != 14) return 0;
     if (ty >= 0 && ty < 64) wubu_vk_rows_ty[ty] += (long) n_rows * (long) (nn > 0 ? nn : 1);
@@ -2850,8 +2850,8 @@ static int wubu_vk_matvec_bt_locked(int64_t tensor_id, const void *rows, int ty,
      * rather than refused. The extra token columns are computed against zeros and simply not copied back. */
     if (nn < 1 || nn > VK_BT_TOK) return 0;
     if ((ty == 12 || ty == 13 || ty == 14) ? getenv("IN2_K_GPU") != NULL && atoi(getenv("IN2_K_GPU")) == 0
-                                           : (!getenv("IN2_VK") && !getenv("IN2_VK_HEAD") && !getenv("IN2_DN_LANE")))
-        return 0;   /* the DN lane is the Vulkan product path: the head follows it (measured win at 60 tokens) */
+                                           : getenv("IN2_NO_VK8") != NULL)
+        return 0;   /* ty8/23 default-on (measured 2026-12-08 post mv_ctx+spin: IN2_VK=1 13.06s vs def 15.00s @128tok, token-identical; opt out IN2_NO_VK8) */
     if (n_rows <= 0 || n_rows > VK_LANE_MAX_ROWS || n_in <= 0 || n_in > VK_LANE_MAX_IN || (n_in % 32)) return 0;
     if (ty != 8 && ty != 23 && ty != 12 && ty != 13 && ty != 14) return 0;
     if ((size_t) nn * (size_t) n_in > (size_t) VK_LANE_MAX_IN * 8u) return 0;
