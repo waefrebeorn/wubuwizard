@@ -396,7 +396,7 @@ if (t && t->info && t->info->ggml_type == 19 && n_out > 0 && n_in > 0
                      * The expert loop is already an omp parallel for, so each expert's GEMM is submitted from a
                      * different thread and the CPU orchestrates while the GPU computes. */
                     int gpu42 = 0;
-                    if (getenv("IN2_GPU_Q2X")) {   /* opt-in: measured a 6% REGRESSION, see INKLING2-PARITY.md */
+                    if (!getenv("IN2_NO_GPU_Q2X")) {   /* default-on: re-measured 2026-12-08 post mv_ctx/spin/vk8 (13.72s vs 15.17s @128tok, token-identical); the 6% regression below predated those. Opt out IN2_NO_GPU_Q2X. */
                         void *fn42 = in2_qsym(42);
                         if (fn42) {
                             typedef int (*q2_sig)(long long, const void *, unsigned long long,
