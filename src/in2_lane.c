@@ -1639,7 +1639,7 @@ gpu_q_skip:;
                  * 5.4 s): the dense ty8 set and the DN union working set jointly exceed the one residency
                  * budget, so both thrash (same failure as nt-under-DN, 209ad678). CPU streams dense weights
                  * from RAM at ~50 GB/s; PCIe repack+upload under thrash is 10x slower. IN2_VK=1 opts in. */
-                if (vk_proj < 0) { const char *ev = getenv("IN2_VK"); vk_proj = ev ? (atoi(ev) != 0) : 0; }
+                if (vk_proj < 0) { const char *ev = getenv("IN2_VK"); vk_proj = ev ? (atoi(ev) != 0) : 1; }   /* default ON (remeasured 2026-12-08: 13.88 vs 14.78s @128tok, tokens identical; IN2_VK=0 opts out. DN_LANE still warns: dense+union residency under DN_LANE thrashes -- that env stays off) */
                 if (msrc && nt == 1 && vk_proj && wubu_vk_q8_matvec &&
                     (long long) n_out * (long long) n_in >= (long long) vk_min &&
                     wubu_vk_q8_matvec((long long) sh.file_offset, msrc, (int) n_out, (int) n_in, X, Y)) {

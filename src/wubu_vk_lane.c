@@ -233,7 +233,7 @@ __attribute__((destructor)) static void vk_count_report(void) {
 
 static struct {
     int state;                 /* 0 = untried, 1 = ready, -1 = unavailable */
-    VkInstance inst; VkPhysicalDevice phys; VkDevice dev; VkQueue q; uint32_t qfam;
+    VkInstance inst; VkPhysicalDevice phys; VkDevice dev; VkQueue q; uint32_t qfam; uint32_t qidx;   /* queue index in family (async-compute modes) */
     VkCommandPool pool; VkCommandBuffer cb; VkFence fence;
     VkCommandBuffer up_cb; VkFence up_fence;   /* upload DMA: own CB/fence -- recording L.cb here raced np/ns/matvec recorders (cross-mutex) */
     VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe;
@@ -388,8 +388,30 @@ int wubu_vk_ready(void) {
         uint32_t nq = 0; vkGetPhysicalDeviceQueueFamilyProperties(devs[d], &nq, NULL);
         VkQueueFamilyProperties *qf = malloc(nq * sizeof(*qf));
         vkGetPhysicalDeviceQueueFamilyProperties(devs[d], &nq, qf);
-        for (uint32_t i = 0; i < nq; ++i)
-            if (qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { qfam = i; L.phys = devs[d]; break; }
+        /* Queue choice (IN2_VK_QMODE): 0 = first COMPUTE family queue 0 (the DIRECT graphics+compute queue);
+         * 1 = prefer a compute-only family (async compute); 2 = prefer queue index 1 (async queue in the same
+         * family). NVIDIA guidance: fewer/lighter submissions win; the DIRECT queue carries graphics driver work
+         * and preemption. Measured by VKPH wait before/after (mode printed at init). Fallbacks chain 1/2 -> 0. */
+        static int qmode = -1;
+        /* DEFAULT 2 (async queue idx1 in the DIRECT family): measured 12.85/13.14s solo x2 vs 13.93 mode0 @128tok,
+         * visit wall 535 vs 724us; tokens identical. Mode 1 (compute-only family) measured 156s -- REJECTED, stays
+         * env-only. IN2_VK_QMODE=0 restores queue 0. Fallback to 0 when no second queue exists. */
+        if (qmode < 0) { const char *qm = getenv("IN2_VK_QMODE"); qmode = qm ? atoi(qm) : 2; }
+        uint32_t qidx = 0;
+        if (qmode == 1) {
+            for (uint32_t i = 0; i < nq && !L.phys; ++i)
+                if ((qf[i].queueFlags & (VK_QUEUE_COMPUTE_BIT | VK_QUEUE_GRAPHICS_BIT)) == VK_QUEUE_COMPUTE_BIT) { qfam = i; L.phys = devs[d]; }
+        }
+        if (!L.phys && qmode == 2) {
+            for (uint32_t i = 0; i < nq && !L.phys; ++i)
+                if ((qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT) && qf[i].queueCount > 1) { qfam = i; qidx = 1; L.phys = devs[d]; }
+        }
+        if (!L.phys) {
+            for (uint32_t i = 0; i < nq; ++i)
+                if (qf[i].queueFlags & VK_QUEUE_COMPUTE_BIT) { qfam = i; qidx = 0; L.phys = devs[d]; break; }
+        }
+        if (L.phys) fprintf(stderr, "vk-queue mode=%d fam=%u idx=%u flags=0x%x nq=%u\n", qmode, qfam, qidx, qf[qfam].queueFlags, qf[qfam].queueCount);
+        L.qidx = qidx;
         free(qf);
         if (L.phys) {
             snprintf(L.devname, sizeof L.devname, "%s", pr.deviceName);
@@ -405,7 +427,7 @@ int wubu_vk_ready(void) {
 
     float prio = 1.0f;
     VkDeviceQueueCreateInfo qci = { VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO };
-    qci.queueFamilyIndex = qfam; qci.queueCount = 1; qci.pQueuePriorities = &prio;
+    qci.queueFamilyIndex = qfam; qci.queueCount = L.qidx + 1; qci.pQueuePriorities = &prio;
     /* Hardware DP4A. The 5050 reports integerDotProduct4x8BitPackedSignedAccelerated = true, so SPIR-V OpSDot with
      * packed 4x8 operands maps to one instruction. Vulkan 1.3 makes the feature core, so no extension string is needed;
      * it must be enabled at device creation or a pipeline using it fails to create. Queried, never assumed. */
@@ -463,7 +485,7 @@ int wubu_vk_ready(void) {
     }
     dci.queueCreateInfoCount = 1; dci.pQueueCreateInfos = &qci;
     if (vkCreateDevice(L.phys, &dci, NULL, &L.dev) != VK_SUCCESS) return vk_fail("vkCreateDevice", -1);
-    vkGetDeviceQueue(L.dev, qfam, 0, &L.q);
+    vkGetDeviceQueue(L.dev, qfam, L.qidx, &L.q);
     L.qfam = qfam;
     /* The weight-stationary GEMM (src/wubu_vk_gemm_i8.c) has been in the tree with a bench, a test and 256/256 exact int32
      * verification -- and no callers. Initialise it on the lane's own device so the prefill path can reach it: a batched,
