@@ -949,6 +949,9 @@ static int mv_ctx_reserve_out(mv_ctx_t *cx, size_t need_floats) {
 static mv_ctx_t *mv_ctx_get(void) {
     mv_ctx_t *cx = g_mv_ctx;
     if (cx) return cx;
+    /* First-touch from an OMP thread can race lane init (batch prefill bt calls): buf_make on a NULL
+     * device aborts in the driver. Decline to the locked path until ready() has run. */
+    if (!wubu_vk_ready()) return NULL;
     cx = (mv_ctx_t *) calloc(1, sizeof(mv_ctx_t));
     if (!cx) return NULL;
     const VkDeviceSize actb = (VkDeviceSize) VK_LANE_MAX_IN * 2 * VK_MULTI_MAX * sizeof(float);
