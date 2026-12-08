@@ -12,6 +12,7 @@
 #include <math.h>
 #include <omp.h>
 #include "wubu_wall.h"
+#include "wubu_vk_lane.h"   /* wubu_vk_bt_defer_* (M2 recording span) */
 
 int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
                       int il, float *h, int n_tok, int pos0, const float *blocks, int n_blocks,
@@ -351,8 +352,10 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
     extern double in2_wall_now(void);
     const double _kp0 = in2_wall_now();
     if (rc == WUBU_INKLING2_OK) {
-        if (in2_matvec_nt(ctx, &L->wk, xkk, n_tok, d, kdim, kraw) != WUBU_INKLING2_OK) rc = WUBU_INKLING2_ERR_IO;
-        else if (in2_matvec_nt(ctx, &L->wv, xvv, n_tok, d, kdim, vraw) != WUBU_INKLING2_OK) rc = WUBU_INKLING2_ERR_IO;
+        { const int _dz = (n_tok <= 8) ? wubu_vk_bt_defer_begin() : 0;   /* one submission for the pair (M2 span) */
+          if (in2_matvec_nt(ctx, &L->wk, xkk, n_tok, d, kdim, kraw) != WUBU_INKLING2_OK) rc = WUBU_INKLING2_ERR_IO;
+          else if (in2_matvec_nt(ctx, &L->wv, xvv, n_tok, d, kdim, vraw) != WUBU_INKLING2_OK) rc = WUBU_INKLING2_ERR_IO;
+          if (_dz && rc == WUBU_INKLING2_OK) wubu_vk_bt_defer_collect(); }
     }
     in2_kvproj_sec += in2_wall_now() - _kp0;
     const double _kc0 = in2_wall_now();
@@ -464,8 +467,10 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
     float *bias = (float *)calloc((size_t)NH * EXT, sizeof(float));
     float *sink = (float *)calloc((size_t)n_tok * NH, sizeof(float));
     if (rcl && P && rs_all && bias && sink && rc == WUBU_INKLING2_OK) {
-        if (in2_matvec_nt(ctx, &L->wrel, xn, n_tok, d, NH * DREL, rs_all) != WUBU_INKLING2_OK) rc = WUBU_INKLING2_ERR_IO;
-        else if (in2_matvec_nt(ctx, &L->sink, xn, n_tok, d, NH, sink) != WUBU_INKLING2_OK) rc = WUBU_INKLING2_ERR_IO;
+        { const int _dz = (n_tok <= 8) ? wubu_vk_bt_defer_begin() : 0;
+          if (in2_matvec_nt(ctx, &L->wrel, xn, n_tok, d, NH * DREL, rs_all) != WUBU_INKLING2_OK) rc = WUBU_INKLING2_ERR_IO;
+          else if (in2_matvec_nt(ctx, &L->sink, xn, n_tok, d, NH, sink) != WUBU_INKLING2_OK) rc = WUBU_INKLING2_ERR_IO;
+          if (_dz && rc == WUBU_INKLING2_OK) wubu_vk_bt_defer_collect(); }
         for (int t = 0; t < n_tok; ++t) in2_l2_clip(rs_all + (size_t)t * NH * DREL, rcl, NH, DREL, 8.0f);
     } else { rc = WUBU_INKLING2_ERR_IO; if (DBG) fprintf(stderr, "[L%d] rel/sink failed rcl=%p P=%p\n", il, (void*)rcl, (void*)P); }
 

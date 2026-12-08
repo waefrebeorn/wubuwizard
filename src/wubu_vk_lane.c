@@ -946,6 +946,12 @@ typedef struct mv_ctx {
     size_t out_cap;   /* floats */
     struct { int64_t id; VkDescriptorSet ds; uint64_t gen; } sets[512];
     int nsets;
+    /* Deferred recording (wubu_vk_bt_defer_*): several bt calls record into cx->cb back-to-back
+     * (own act/sx/out slices via pc.xbase/ybase), ONE submit+wait at collect. */
+    int deferring;
+    size_t def_act, def_sx, def_out;
+    struct { float *y; size_t off, n; } def_pend[16];
+    int def_n;
 } mv_ctx_t;
 static _Thread_local mv_ctx_t *g_mv_ctx;
 
@@ -2589,6 +2595,7 @@ int wubu_vk_q20_group_inner(int64_t id, const void *rows, int n_rows_total, int 
     entry_unpin(e); return 0;
 }
 
+static int bt_defer_collect_ctx(mv_ctx_t *cx);
 static int wubu_vk_matvec_locked(int64_t tensor_id, const void *rows, int ty, int n_rows, int n_in, const float *x, int nn, float *y, mv_ctx_t *cx) {
     if (!wubu_vk_ready()) return 0;
     /* Two independent opt-ins, because the two call sites have opposite economics: the head is ONE 201024-row dispatch
@@ -2634,27 +2641,54 @@ static int wubu_vk_matvec_locked(int64_t tensor_id, const void *rows, int ty, in
         cb = cx->cb; fence = cx->fence;
         ds = mv_ctx_ds(e, cx);
         if (ds == VK_NULL_HANDLE) { entry_unpin(e); return 0; }
+        if (cx->deferring) {
+            const size_t act_cap = (size_t) VK_LANE_MAX_IN * 2u * VK_MULTI_MAX;
+            const size_t sx_cap = (size_t) (VK_LANE_MAX_IN / 16) * VK_MULTI_MAX;
+            if (cx->def_n >= 16 ||
+                cx->def_act + (size_t) nn * (size_t) n_in > act_cap ||
+                cx->def_sx + (size_t) nn * (size_t) (n_in / 16) > sx_cap ||
+                cx->def_out + (size_t) nn * (size_t) n_rows > cx->out_cap) {
+                if (!bt_defer_collect_ctx(cx)) { entry_unpin(e); return 0; }   /* flush, run immediate */
+            }
+        }
     }
+    const size_t act_base = (cx && cx->deferring) ? cx->def_act : 0;
+    const size_t sx_base = (cx && cx->deferring) ? cx->def_sx : 0;
+    const size_t out_base = (cx && cx->deferring) ? cx->def_out : 0;
     for (int t = 0; t < nn; ++t)
-        memcpy(act_map + (size_t) t * (size_t) n_in, x + (size_t) t * (size_t) n_in, (size_t) n_in * sizeof(float));
+        memcpy(act_map + act_base + (size_t) t * (size_t) n_in, x + (size_t) t * (size_t) n_in, (size_t) n_in * sizeof(float));
     /* The affine offset term: sum(x) over each 16-value sub-block, shared by every row of this dispatch. */
     for (int t = 0; t < nn; ++t)
-        wubu_k_sumx(x + (size_t) t * (size_t) n_in, n_in, sx_map + (size_t) t * (size_t) (n_in / 16));
+        wubu_k_sumx(x + (size_t) t * (size_t) n_in, n_in, sx_map + sx_base + (size_t) t * (size_t) (n_in / 16));
 
     struct { uint32_t n_rows, nblk, xbase, ybase; } pc = { (uint32_t) n_rows, (uint32_t) nblk, 0u, 0u };
     const uint32_t groups = (uint32_t) ((n_rows + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG);
 
-    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-    vkBeginCommandBuffer(cb, &bi);
+    const int rec_defer = (cx && cx->deferring);
+    if (!rec_defer) {
+        VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+        vkBeginCommandBuffer(cb, &bi);
+    }
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.pipe);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.pl, 0, 1, &ds, 0, NULL);
     /* One recording, nn dispatches, ONE fence. The push-constant windows move per token, so the kernel costs the same
      * per token while the round trip is paid once for the batch instead of once per token. */
     for (int t = 0; t < nn; ++t) {
-        pc.xbase = (uint32_t) ((size_t) t * (size_t) n_in);
-        pc.ybase = (uint32_t) ((size_t) t * (size_t) n_rows);
+        pc.xbase = (uint32_t) (act_base + (size_t) t * (size_t) n_in);
+        pc.ybase = (uint32_t) (out_base + (size_t) t * (size_t) n_rows);
         vkCmdPushConstants(cb, L.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &pc);
         vkCmdDispatch(cb, groups, 1, 1);
+    }
+    if (rec_defer) {
+        cx->def_pend[cx->def_n].y = y;
+        cx->def_pend[cx->def_n].off = out_base;
+        cx->def_pend[cx->def_n].n = (size_t) nn * (size_t) n_rows;
+        ++cx->def_n;
+        cx->def_act += (size_t) nn * (size_t) n_in;
+        cx->def_sx += (size_t) nn * (size_t) (n_in / 16);
+        cx->def_out += (size_t) nn * (size_t) n_rows;
+        entry_unpin(e);
+        return 1;   /* recorded; submit+wait+copy happen at defer_collect */
     }
     vkEndCommandBuffer(cb);
 
@@ -2955,11 +2989,55 @@ static int wubu_vk_matvec_bt_locked(int64_t tensor_id, const void *rows, int ty,
     { const int _rc = bt_dispatch(e, pipe, x, nn, n_in, n_rows, y, cx); entry_unpin(e); return _rc; }
 }
 
+static int bt_defer_collect_ctx(mv_ctx_t *cx) {
+    if (!cx || !cx->deferring) return 1;
+    if (cx->def_n == 0) {   /* nothing recorded (callers routed elsewhere): skip the empty submit entirely */
+        vkResetCommandBuffer(cx->cb, 0);
+        cx->deferring = 0; cx->def_act = cx->def_sx = cx->def_out = 0;
+        return 1;
+    }
+    vkEndCommandBuffer(cx->cb);
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1; si.pCommandBuffers = &cx->cb;
+    ++g_vk_subs;
+    if (vk_submit_locked(&si, cx->fence) != VK_SUCCESS) { cx->deferring = 0; cx->def_n = 0; return 0; }
+    if (vk_counted_wait(L.dev, 1, &cx->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) { cx->deferring = 0; cx->def_n = 0; return 0; }
+    vkResetFences(L.dev, 1, &cx->fence);
+    {   VkMappedMemoryRange mr = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
+        mr.memory = cx->outm; mr.offset = 0; mr.size = VK_WHOLE_SIZE;
+        vkInvalidateMappedMemoryRanges(L.dev, 1, &mr); }
+    for (int i = 0; i < cx->def_n; ++i)
+        memcpy(cx->def_pend[i].y, cx->out_map + cx->def_pend[i].off, cx->def_pend[i].n * sizeof(float));
+    cx->deferring = 0; cx->def_n = 0; cx->def_act = cx->def_sx = cx->def_out = 0;
+    return 1;
+}
+/* Deferred bt recording groups (Strata token-graph, per-layer span): begin, issue sibling matvec_bt
+ * calls (they record into the open CB), collect (one submit+wait+copy-out for all). Returns 1 when a
+ * recording was opened on this thread's mv_ctx; 0 = callers run the immediate path unchanged. */
+int wubu_vk_bt_defer_begin(void) {
+    /* OPT-IN (IN2_BT_DEFER=1): measured SLOWER as default (14.46 vs 12.75s @128tok, tokens identical) --
+     * grouping submissions loses the CPU-staging/GPU-exec overlap the immediate path gets for free.
+     * Machinery stays for the token-graph arc (M2+), where recording spans replace staging overlap. */
+    if (!getenv("IN2_BT_DEFER") || getenv("IN2_NO_BT_DEFER")) return 0;
+    mv_ctx_t *cx = mv_ctx_get();
+    if (!cx || cx->deferring) return 0;
+    if (!mv_ctx_reserve_out(cx, (size_t) VK_BT_TOK * VK_LANE_MAX_ROWS)) return 0;
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    if (vkBeginCommandBuffer(cx->cb, &bi) != VK_SUCCESS) return 0;
+    cx->deferring = 1; cx->def_act = cx->def_sx = cx->def_out = 0; cx->def_n = 0;
+    return 1;
+}
+int wubu_vk_bt_defer_collect(void) {
+    mv_ctx_t *cx = g_mv_ctx;
+    if (!cx || !cx->deferring) return 1;
+    return bt_defer_collect_ctx(cx);
+}
 static int bt_dispatch(entry *e, VkPipeline pipe, const float *x, int nn, int n_in, int n_rows, float *y, mv_ctx_t *cx) {
     const int nblk = n_in / 32;
     /* per-thread ctx (IN2_MV_CTX): own CB/fence/staging/sets; shared L.* otherwise */
     float *act_map = L.act_map, *sx_map = L.sx_map, *out_map = L.out_map;
     VkCommandBuffer cb = L.cb; VkFence fence = L.fence; VkDescriptorSet ds = e->ds;
+    const int defer = (cx && cx->deferring);
     if (cx) {
         const size_t need = (size_t) (nn > VK_BT_TOK ? nn : VK_BT_TOK) * (size_t) n_rows;
         if (!mv_ctx_reserve_out(cx, need)) return 0;
@@ -2967,10 +3045,24 @@ static int bt_dispatch(entry *e, VkPipeline pipe, const float *x, int nn, int n_
         cb = cx->cb; fence = cx->fence;
         ds = mv_ctx_ds(e, cx);
         if (ds == VK_NULL_HANDLE) return 0;
+        if (defer) {
+            /* slice capacity: act/sx buffers are fixed-size; out grows via reserve_out above */
+            const size_t act_cap = (size_t) VK_LANE_MAX_IN * 2u * VK_MULTI_MAX;
+            const size_t sx_cap = (size_t) (VK_LANE_MAX_IN / 16) * VK_MULTI_MAX;
+            if (cx->def_n >= 16 ||
+                cx->def_act + (size_t) VK_BT_TOK * (size_t) n_in > act_cap ||
+                cx->def_sx + (size_t) VK_BT_TOK * (size_t) (n_in / 16) > sx_cap ||
+                cx->def_out + (size_t) nn * (size_t) n_rows > cx->out_cap) {
+                if (!bt_defer_collect_ctx(cx)) return 0;   /* flush pending, then run this call immediate below */
+            }
+        }
     }
+    const size_t act_base = (cx && cx->deferring) ? cx->def_act : 0;
+    const size_t sx_base = (cx && cx->deferring) ? cx->def_sx : 0;
+    const size_t out_base = (cx && cx->deferring) ? cx->def_out : 0;
     for (int t = 0; t < VK_BT_TOK; ++t) {
-        float *act = act_map + (size_t) t * (size_t) n_in;
-        float *sx = sx_map + (size_t) t * (size_t) (n_in / 16);
+        float *act = act_map + act_base + (size_t) t * (size_t) n_in;
+        float *sx = sx_map + sx_base + (size_t) t * (size_t) (n_in / 16);
         if (t < nn) {
             memcpy(act, x + (size_t) t * (size_t) n_in, (size_t) n_in * sizeof(float));
             wubu_k_sumx(x + (size_t) t * (size_t) n_in, n_in, sx);
@@ -2985,12 +3077,28 @@ static int bt_dispatch(entry *e, VkPipeline pipe, const float *x, int nn, int n_
     struct { uint32_t n_rows, nblk, xbase, ybase; } pc = { (uint32_t) n_rows, (uint32_t) nblk, 0u, 0u };
     const uint32_t groups = (uint32_t) ((n_rows + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG);
 
-    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-    vkBeginCommandBuffer(cb, &bi);
+    const int rec_defer = (cx && cx->deferring);
+    if (!rec_defer) {
+        VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+        vkBeginCommandBuffer(cb, &bi);
+    }
+    pc.xbase = (uint32_t) act_base;
+    pc.ybase = (uint32_t) out_base;
     vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.pl, 0, 1, &ds, 0, NULL);
     vkCmdPushConstants(cb, L.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &pc);
     vkCmdDispatch(cb, groups, 1, 1);
+    if (rec_defer) {
+        cx->def_pend[cx->def_n].y = y;
+        cx->def_pend[cx->def_n].off = out_base;
+        cx->def_pend[cx->def_n].n = (size_t) nn * (size_t) n_rows;
+        ++cx->def_n;
+        cx->def_act += (size_t) VK_BT_TOK * (size_t) n_in;
+        cx->def_sx += (size_t) VK_BT_TOK * (size_t) (n_in / 16);
+        cx->def_out += (size_t) nn * (size_t) n_rows;
+        entry_unpin(e);
+        return 1;   /* recorded; submit+wait+copy happen at defer_collect */
+    }
     vkEndCommandBuffer(cb);
 
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };

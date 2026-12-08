@@ -47,6 +47,8 @@ int wubu_vk_ready(void);
  * tensor_id (the tensor's file offset, plus any chunk byte offset) keys the VRAM-residency cache. Returns 1 if it ran,
  * 0 if the lane declined -- the caller must then take the CPU path. */
 int wubu_vk_matvec(int64_t tensor_id, const void *rows, int ty, int n_rows, int n_in, const float *x, float *y);
+int wubu_vk_bt_defer_begin(void);
+int wubu_vk_bt_defer_collect(void);
 
 /* One launch for a whole layer-visit of routed experts: n_exps slabs of n_out rows inside one tensor of n_rows_total
  * rows, sharing one activation. Returns 1 with y filled, 0 when the lane declines (no device, no kernel for the type, or
