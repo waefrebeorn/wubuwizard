@@ -202,7 +202,7 @@ int main(int argc, char **argv) {
      * continuation. State follows the file exactly (no rollback needed);
      * reports what fraction of positions the trunk argmax would reproduce
      * verbatim and how much of that a burst proposer span covers. */
-    if (g_edit_ftoks && !getenv("EDIT_VERIFY")) {
+    if (g_edit_ftoks && !getenv("EDIT_VERIFY") && !getenv("EDIT_BATCHTEST")) {
         const int plen = getenv("EDIT_LEN") ? atoi(getenv("EDIT_LEN")) : 512;
         wubu_edit_burst eb;
         wubu_edit_burst_init(&eb);
@@ -351,6 +351,71 @@ int main(int argc, char **argv) {
         for (int i = 0; i < n_emit; i++) fprintf(stderr, "%d%s", emit_ids[i], i + 1 < n_emit ? "," : "\n");
         free(embdB); free(logitsB); free(batch_toks); free(emit_ids);
         wubu_edit_burst_free(&eb);
+        free(g_edit_ftoks); g_edit_ftoks = NULL;
+        wubu_tokenizer_free(&tok);
+        wubu_model_free(&mdl);
+        return 0;
+    }
+
+    /* EDIT_BATCHTEST: bisect batched-vs-sequential forward divergence.
+     * From one checkpointed state, feed the next K file tokens (a) T=1
+     * sequentially and (b) batched T=K; compare per-row argmax + max logit
+     * delta. Then (c) batched in T=2 chunks. */
+    if (g_edit_ftoks && getenv("EDIT_BATCHTEST")) {
+        const int K = getenv("EDIT_BATCHTEST") ? atoi(getenv("EDIT_BATCHTEST")) : 8;
+        const int kk = K < 32 ? K : 32;
+        float *embdK = (float *)malloc((size_t)kk * D * sizeof(float));
+        float *logA = (float *)malloc((size_t)kk * vs * sizeof(float));
+        float *logB = (float *)malloc((size_t)kk * vs * sizeof(float));
+        int *toksK = (int *)malloc((size_t)kk * sizeof(int));
+        for (int i = 0; i < kk; i++) {
+            toksK[i] = (int)g_edit_ftoks[g_edit_prime + i];
+            get_embd(&mdl, toksK[i], embdK + (size_t)i * D, emb_file);
+        }
+        /* (a) sequential */
+        wubu_model_checkpoint(&mdl);
+        for (int i = 0; i < kk; i++) {
+            mdl.ple_tokens = &toksK[i];
+            wubu_model_forward_from_embd(&mdl, embdK + (size_t)i * D, 1, 1, logA + (size_t)i * vs);
+        }
+        wubu_model_rollback(&mdl);
+        /* (b) batched T=K */
+        mdl.ple_tokens = toksK;
+        wubu_model_forward_from_embd(&mdl, embdK, 1, kk, logB);
+        wubu_model_rollback(&mdl);
+        /* (c) batched T=2 chunks into logC; logB keeps (b) T=K */
+        float *logC = (float *)malloc((size_t)kk * vs * sizeof(float));
+        wubu_model_rollback(&mdl);
+        for (int base = 0; base < kk; base += 2) {
+            int tn = kk - base < 2 ? kk - base : 2;
+            mdl.ple_tokens = toksK + base;
+            float *tmp = (float *)malloc((size_t)tn * vs * sizeof(float));
+            wubu_model_forward_from_embd(&mdl, embdK + (size_t)base * D, 1, tn, tmp);
+            memcpy(logC + (size_t)base * vs, tmp, (size_t)tn * vs * sizeof(float));
+            free(tmp);
+        }
+        for (int i = 0; i < kk; i++) {
+            int ab = argmax(logB + (size_t)i * vs, vs);
+            int ac = argmax(logC + (size_t)i * vs, vs);
+            double md = 0;
+            for (int v = 0; v < vs; v++) {
+                double d = fabs((double)logB[(size_t)i * vs + v] - (double)logC[(size_t)i * vs + v]);
+                if (d > md) md = d;
+            }
+            fprintf(stderr, "BATCHTEST row %d TK=%d T2=%d %s maxlogitdiff=%.6f\n", i, ab, ac, ab == ac ? "SAME" : "DIFF", md);
+        }
+        free(logC);
+        for (int i = 0; i < kk; i++) {
+            int aa = argmax(logA + (size_t)i * vs, vs);
+            int bb = argmax(logB + (size_t)i * vs, vs);
+            double md = 0;
+            for (int v = 0; v < vs; v++) {
+                double d = fabs((double)logA[(size_t)i * vs + v] - (double)logB[(size_t)i * vs + v]);
+                if (d > md) md = d;
+            }
+            fprintf(stderr, "BATCHTEST row %d seq=%d T2=%d %s maxlogitdiff=%.6f\n", i, aa, bb, aa == bb ? "SAME" : "DIFF", md);
+        }
+        free(embdK); free(logA); free(logB); free(toksK);
         free(g_edit_ftoks); g_edit_ftoks = NULL;
         wubu_tokenizer_free(&tok);
         wubu_model_free(&mdl);
