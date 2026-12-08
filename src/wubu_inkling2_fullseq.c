@@ -368,16 +368,18 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
             float *logit_t = (float *) malloc(sizeof(float) * (npos + 64));
             float *alpha_t = (float *) malloc(sizeof(float) * (npos + 64));
             int *jpos_t = (int *) malloc(sizeof(int) * (npos + 64));   /* logit index -> absolute position (V reads must use it); <0: parent slot */
-            extern int in2_kv_hier_parents(int, const float **, const float **, const float **, int *, const unsigned char **, int *, int);
+            extern int in2_kv_hier_parents(int, const float **, const float **, const float **, const float **, int *, const unsigned char **, int *, int);
             /* G16 wired read (IN2_KV_HIER_WIRE): parent slots for this visit, if built */
-            const float *hpK = NULL, *hpV = NULL, *hpCtr = NULL; const unsigned char *hpCold = NULL;
+            const float *hpK = NULL, *hpV = NULL, *hpCtr = NULL, *hpMass = NULL; const unsigned char *hpCold = NULL;
             int hpN = 0, hpCap = 0;
+            static int hier_lse = -1;
+            if (hier_lse < 0) hier_lse = getenv("IN2_KV_HIER_NO_LSE") ? 0 : 1;   /* default on (QCMP-measured) */
             /* Promotion policy v1 (measured cos by visit: v11 0.67 -> v47 0.99): wire only visits
              * at/above IN2_KV_HIER_WIRE_MINVISIT (default 0 = all); early visits read raw. */
             static int wire_minvisit = -1;
             if (wire_minvisit < 0) { const char *e = getenv("IN2_KV_HIER_WIRE_MINVISIT"); wire_minvisit = e ? atoi(e) : 0; }
             const int hp_on = getenv("IN2_KV_HIER_WIRE") && kv && vvis >= wire_minvisit &&
-                in2_kv_hier_parents(vvis, &hpK, &hpV, &hpCtr, &hpN, &hpCold, &hpCap, kdim);
+                in2_kv_hier_parents(vvis, &hpK, &hpV, &hpCtr, &hpMass, &hpN, &hpCold, &hpCap, kdim);
             if (rs_t && bias_t && logit_t && alpha_t && jpos_t) {
             #pragma omp for schedule(dynamic)
             for (int t = 0; t < n_tok; ++t) {
@@ -429,8 +431,12 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
                             for (int e = 0; e < HD; ++e) acc += (double)q[(size_t)t * qdim + hh * HD + e] * (double)kbp[e];
                             int dist = gp - (int) (hpCtr[s2] + 0.5f);
                             if (dist < 0) dist = 0;
+                            /* LSE-exact pooling (IN2_KV_HIER_LSE): a parent covering m tokens
+                             * aggregates m logits; logsumexp over children ~= q.k_parent + log(mass).
+                             * Without it parents are underweighted by their coverage factor. */
+                            const float lse_term = (hier_lse && hpMass && hpMass[s2] > 1.0f) ? logf(hpMass[s2]) : 0.0f;
                             logit_t[n_key] = (float)acc * (1.0f / sqrtf((float)HD))
-                                         + (dist < EXT ? bias_t[hh * EXT + dist] : 0.0f);
+                                         + (dist < EXT ? bias_t[hh * EXT + dist] : 0.0f) + lse_term;
                             jpos_t[n_key] = -1 - s2;
                             ++n_key;
                         }

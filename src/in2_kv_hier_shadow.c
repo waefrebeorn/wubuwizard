@@ -60,25 +60,26 @@ void in2_kv_hier_set_bias(const float *bias, int nh, int ext, int visit)
 /* Persistent parent-slot store (rebuilt each solve): per visit, the composed K/V slot
  * rows + mass-weighted centers + a per-position cold bitmap. The experiment wiring
  * (IN2_KV_HIER_WIRE) reads this; the shadow solve itself never mutates engine state. */
-typedef struct { float *K, *V, *ctr; unsigned char *cold; int nslots, cap_pos; } hier_par_t;
+typedef struct { float *K, *V, *ctr, *mass; unsigned char *cold; int nslots, cap_pos; } hier_par_t;
 static hier_par_t g_par[WUBU_QSNAP_MAXVISIT];
 static void hier_par_clear_all(void)
 {
     for (int i = 0; i < WUBU_QSNAP_MAXVISIT; ++i) {
-        free(g_par[i].K); free(g_par[i].V); free(g_par[i].ctr); free(g_par[i].cold);
+        free(g_par[i].K); free(g_par[i].V); free(g_par[i].ctr); free(g_par[i].mass); free(g_par[i].cold);
         memset(&g_par[i], 0, sizeof g_par[i]);
     }
 }
 
 /* Wired-read accessor: 1 if parent slots exist for this visit (built by the last compose). */
 int in2_kv_hier_parents(int visit, const float **K, const float **V, const float **ctr,
+                        const float **mass,
                         int *nslots, const unsigned char **cold, int *cap_pos, int dim)
 {
     if (visit < 0 || visit >= WUBU_QSNAP_MAXVISIT) return 0;
     hier_par_t *hp = &g_par[visit];
     if (!hp->K || !hp->V || !hp->cold || hp->nslots <= 0) return 0;
     (void) dim;   /* stride is the solve-time kv dim; caller verified kdim matches */
-    *K = hp->K; *V = hp->V; *ctr = hp->ctr; *nslots = hp->nslots; *cold = hp->cold; *cap_pos = hp->cap_pos;
+    *K = hp->K; *V = hp->V; *ctr = hp->ctr; *mass = hp->mass; *nslots = hp->nslots; *cold = hp->cold; *cap_pos = hp->cap_pos;
     return 1;
 }
 
@@ -198,12 +199,15 @@ void in2_kv_hier_shadow(void)
                                 float *nK = (float *) realloc(hp->K, sizeof(float) * (size_t) (hp->nslots + 2) * (size_t) kv->dim);
                                 float *nV = (float *) realloc(hp->V, sizeof(float) * (size_t) (hp->nslots + 2) * (size_t) kv->dim);
                                 float *nC = (float *) realloc(hp->ctr, sizeof(float) * (size_t) (hp->nslots + 2));
-                                if (nK && nV && nC) {
-                                    hp->K = nK; hp->V = nV; hp->ctr = nC;
+                                float *nM = (float *) realloc(hp->mass, sizeof(float) * (size_t) (hp->nslots + 2));
+                                if (nK && nV && nC && nM) {
+                                    hp->K = nK; hp->V = nV; hp->ctr = nC; hp->mass = nM;
                                     float *tgtK[2] = { hp->K + (size_t) hp->nslots * kv->dim, hp->K + (size_t) (hp->nslots + 1) * kv->dim };
                                     float *tgtV[2] = { hp->V + (size_t) hp->nslots * kv->dim, hp->V + (size_t) (hp->nslots + 1) * kv->dim };
                                     const float *ws2[2] = { pp1, pp2 };
                                     const double Ms2[2] = { M1, M2 };
+                                    hp->mass[hp->nslots] = (float) Ms2[0];
+                                    hp->mass[hp->nslots + 1] = (float) Ms2[1];
                                     memset(tgtK[0], 0, sizeof(float) * (size_t) kv->dim); memset(tgtK[1], 0, sizeof(float) * (size_t) kv->dim);
                                     memset(tgtV[0], 0, sizeof(float) * (size_t) kv->dim); memset(tgtV[1], 0, sizeof(float) * (size_t) kv->dim);
                                     hp->ctr[hp->nslots] = 0.0f; hp->ctr[hp->nslots + 1] = 0.0f;
@@ -380,6 +384,7 @@ void in2_kv_hier_shadow(void)
                                 double dt = 0.0;
                                 for (int d = 0; d < HD; ++d) dt += (double) qq[d] * PK[(size_t) s2 * kv->dim + h * HD + d];
                                 if (use_bias) { int dist = pos_q - (int) (slot_ctr[s2] + 0.5f); if (dist >= g_bias_ext) dist = g_bias_ext - 1; if (dist < 0) dist = 0; dt += g_bias[v][(size_t) qh * g_bias_ext + dist] / sc; }
+                                if (!getenv("IN2_KV_HIER_NO_LSE") && g_par[v].mass && g_par[v].mass[s2] > 1.0f) dt += logf(g_par[v].mass[s2]) / sc;
                                 scores[ns2++] = (float) (dt * sc);
                             }
                             mx = -1e30;
