@@ -9,7 +9,8 @@
  * uses, which is what the engine's shipping CPU lane computes too -- so the two are parity partners.
  */
 #include "wubu_vk_lane.h"
-#include "wb_hive.h"   /* WuBuHIVE library: the entry hive below is the real wb_hive, not a hand-rolled copy */
+#include "wb_hive.h"
+#include <omp.h>   /* omp_in_parallel (dn ctx shared-path guard) */   /* WuBuHIVE library: the entry hive below is the real wb_hive, not a hand-rolled copy */
 #include "wubu_k_repack.h"
 #include <pthread.h>
 
@@ -2747,7 +2748,11 @@ int wubu_vk_q20_group_m(int64_t id, const void *rows, int n_rows_total, int n_in
     /* Per-thread ctx path (default on): parallel expert-loop calls stop serializing on the lane
      * mutex. Declines to the shared path when the ctx staging cannot hold the shape or a deferred
      * visit is outstanding on this thread. */
-    if (!getenv("IN2_NO_DN_CTX") && xs && ys && n_exps > 0 && n_pos > 0 && n_in > 0 && n_out > 0 &&
+    /* OMP-parallel callers (batch expert loop) take the SHARED path: ctx first-touch from worker threads
+     * deadlocks -- every thread piles onto g_ctx_init_mtx while the holder wedges inside a driver allocation
+     * under it (gdb-verified 2026-12-08: 15 threads, all futex on g_ctx_init_mtx, holder inside glcore).
+     * Serial contexts (decode IN2_VK_DN) keep the ctx win. */
+    if (!getenv("IN2_NO_DN_CTX") && !omp_in_parallel() && xs && ys && n_exps > 0 && n_pos > 0 && n_in > 0 && n_out > 0 &&
         (size_t) n_exps * (size_t) n_pos * (size_t) n_in <= (size_t) VK_LANE_MAX_EXPS * (size_t) VK_LANE_MAX_IN &&
         (size_t) n_exps * (size_t) n_pos * (size_t) n_in <= (size_t) VK_LANE_MAX_IN * (VK_LANE_MAX_POS / 4) &&
         (size_t) n_exps * (size_t) n_pos * (size_t) n_out <= (size_t) VK_LANE_MAX_OUT) {
