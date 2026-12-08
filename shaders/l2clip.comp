@@ -1,0 +1,29 @@
+// l2clip.comp -- GPU L2 clip matching in2_l2_clip: x *= scale[i]; row *= min(1, thr/(|row|+1e-6)).
+// In-place on x. One workgroup per head row. Parity gate: tools/test_vk_l2clip.c.
+#version 450
+#extension GL_ARB_separate_shader_objects : enable
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer X { float x[]; };
+layout(set = 0, binding = 1) buffer S { float s[]; };
+layout(push_constant) uniform PC { uint nh; uint hd; float thr; uint use_scale; } pc;
+shared float sh[256];
+void main() {
+    uint h = gl_WorkGroupID.x % pc.nh;
+    uint row = gl_WorkGroupID.x / pc.nh;
+    uint tid = gl_LocalInvocationID.x;
+    float base = float((row * pc.nh + h) * pc.hd);
+    float ss = 0.0;
+    for (uint i = tid; i < pc.hd; i += 256u) {
+        float v = x[uint(base) + i] * (pc.use_scale != 0u ? s[h * pc.hd + i] : 1.0);
+        x[uint(base) + i] = v;
+        ss += v * v;
+    }
+    sh[tid] = ss;
+    barrier();
+    for (uint s2 = 128u; s2 > 0u; s2 >>= 1u) {
+        if (tid < s2) sh[tid] += sh[tid + s2];
+        barrier();
+    }
+    float f = min(1.0, pc.thr / (sqrt(sh[0]) + 1e-6));
+    for (uint i = tid; i < pc.hd; i += 256u) x[uint(base) + i] *= f;
+}

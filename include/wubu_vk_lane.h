@@ -97,6 +97,11 @@ int wubu_vk_graph_record_attn(vk_graph_t *g, int64_t tid_q, const void *rows_q, 
                               const float *norm_w, float eps, int n_in,
                               int nh, int hd, int kdim, int nkey, int kvh_stride, int gp, int jlo, int ext,
                               const float *K_host, const float *V_host, const float *bias_host, const float *sink_host);
+/* GPU L2 clip (M2): in2_l2_clip semantics in-place per head row. 1=done, 0=declined. */
+int wubu_vk_l2clip(const float *x, const float *scale, int nh, int hd, float thr, int rows, float *out);
+/* GPU ring attention (M2): K/V addressed by (j % cap). 1=done, 0=declined. */
+int wubu_vk_attn_ring(const float *q, const float *Kring, const float *Vring, const float *bias, const float *sink,
+                      int nh, int hd, int kdim, int nkey, int kvh_stride, int gp, int jlo, int ext, int cap, float *out);
 #endif /* WUBU_VK_LANE_H */
 
 /* Q2_0 (ggml type 42) down projection: n experts, one f32 activation each, results written into ys[i]. Returns 0 on
