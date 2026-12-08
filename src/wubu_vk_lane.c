@@ -4014,6 +4014,168 @@ int wubu_vk_actq(const float *x, int rows, int n_in, uint8_t *out)
     return rc;
 }
 
+/* ---- token graph (overhaul slice 2): record rmsnorm -> sumx -> bt ONCE, replay per token.
+ * Strata shape: activations chain device-side through aliased buffers (rmsnorm out == bt act);
+ * replay only rewrites the input rows. bt quantises device-side from f32 act + sx (sumx kernel). */
+typedef struct vk_graph_s {
+    VkCommandBuffer cb; VkFence fence;
+    VkDescriptorPool pool;
+    VkBuffer xb, wb, ab, sb, ob; VkDeviceMemory xbm, wbm, abm, sbm, obm;
+    float *xmap, *wmap, *omap;
+    entry *e;
+    int n_in, n_rows, rows_tok, recorded;
+    float eps; int weighted;
+} vk_graph_t;
+static VkDescriptorSetLayout g_dsl_sx = VK_NULL_HANDLE;
+static VkPipelineLayout g_pl_sx = VK_NULL_HANDLE;
+static VkPipeline g_pipe_sx = VK_NULL_HANDLE;
+static int g_sx_failed = 0;
+static int sx_ready(void)
+{
+    if (g_pipe_sx) return 1;
+    if (g_sx_failed) return 0;
+    VkDescriptorSetLayoutBinding b[2];
+    for (int i = 0; i < 2; ++i) { b[i].binding = (uint32_t) i; b[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; b[i].descriptorCount = 1; b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT; b[i].pImmutableSamplers = NULL; }
+    VkDescriptorSetLayoutCreateInfo li = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+    li.bindingCount = 2; li.pBindings = b;
+    if (vkCreateDescriptorSetLayout(L.dev, &li, NULL, &g_dsl_sx) != VK_SUCCESS) { g_sx_failed = 1; return 0; }
+    VkPushConstantRange r = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 8 };
+    VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+    pli.setLayoutCount = 1; pli.pSetLayouts = &g_dsl_sx;
+    pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &r;
+    if (vkCreatePipelineLayout(L.dev, &pli, NULL, &g_pl_sx) != VK_SUCCESS) { g_sx_failed = 1; return 0; }
+    VkShaderModule sh = load_spv("shaders/sumx.spv");
+    if (sh == VK_NULL_HANDLE) { g_sx_failed = 1; return 0; }
+    VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+    cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; cpi.stage.module = sh; cpi.stage.pName = "main";
+    cpi.layout = g_pl_sx;
+    const VkResult pr = vkCreateComputePipelines(L.dev, VK_NULL_HANDLE, 1, &cpi, NULL, &g_pipe_sx);
+    vkDestroyShaderModule(L.dev, sh, NULL);
+    if (pr != VK_SUCCESS) { g_pipe_sx = VK_NULL_HANDLE; g_sx_failed = 1; return 0; }
+    return 1;
+}
+static int graph_ds_alloc(vk_graph_t *g, VkDescriptorSetLayout dsl, VkDescriptorSet *out)
+{
+    VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    ai.descriptorPool = g->pool; ai.descriptorSetCount = 1; ai.pSetLayouts = &dsl;
+    return vkAllocateDescriptorSets(L.dev, &ai, out) == VK_SUCCESS;
+}
+static void graph_ds_write(VkDescriptorSet ds, VkBuffer *bufs, int nbuf)
+{
+    VkDescriptorBufferInfo dbi[6];
+    VkWriteDescriptorSet wr[6];
+    memset(wr, 0, sizeof wr);
+    for (int i = 0; i < nbuf; ++i) {
+        dbi[i].buffer = bufs[i]; dbi[i].offset = 0; dbi[i].range = VK_WHOLE_SIZE;
+        wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+        wr[i].dstSet = ds; wr[i].dstBinding = (uint32_t) i; wr[i].dstArrayElement = 0;
+        wr[i].descriptorCount = 1; wr[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+        wr[i].pBufferInfo = &dbi[i];
+    }
+    vkUpdateDescriptorSets(L.dev, (uint32_t) nbuf, wr, 0, NULL);
+}
+vk_graph_t *wubu_vk_graph_new(void)
+{
+    if (!wubu_vk_ready() || !act_ready() || !rn_ready() || !sx_ready()) return NULL;
+    vk_graph_t *g = (vk_graph_t *) calloc(1, sizeof(*g));
+    if (!g) return NULL;
+    VkCommandBufferAllocateInfo cbi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+    cbi.commandPool = L.pool; cbi.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cbi.commandBufferCount = 1;
+    if (vkAllocateCommandBuffers(L.dev, &cbi, &g->cb) != VK_SUCCESS) { free(g); return NULL; }
+    VkFenceCreateInfo fi = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    fi.flags = VK_FENCE_CREATE_SIGNALED_BIT;
+    if (vkCreateFence(L.dev, &fi, NULL, &g->fence) != VK_SUCCESS) { free(g); return NULL; }
+    VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 12 };
+    VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    dpi.maxSets = 3; dpi.poolSizeCount = 1; dpi.pPoolSizes = &ps;
+    if (vkCreateDescriptorPool(L.dev, &dpi, NULL, &g->pool) != VK_SUCCESS) { free(g); return NULL; }
+    return g;
+}
+void wubu_vk_graph_free(vk_graph_t *g)
+{
+    if (!g) return;
+    if (g->e) { entry_unpin(g->e); g->e = NULL; }
+    if (g->pool) vkDestroyDescriptorPool(L.dev, g->pool, NULL);
+    if (g->fence) vkDestroyFence(L.dev, g->fence, NULL);
+    free(g);
+}
+/* Record rmsnorm(x*norm_w[eps]) -> sumx -> bt(tensor) into g->cb. Tensor must already be uploadable
+ * via the bt entry cache (rows/ty as in wubu_vk_matvec_bt). Returns 1 when recorded. */
+int wubu_vk_graph_record_rmsnorm_bt(vk_graph_t *g, int64_t tensor_id, const void *rows, int ty,
+                                     int n_rows, int n_in, const float *norm_w, float eps, int rows_tok)
+{
+    if (!g || g->recorded || n_in <= 0 || (n_in % 32) || n_rows <= 0 || rows_tok <= 0) return 0;
+    if ((size_t) rows_tok * (size_t) n_in > (size_t) WUBU_STAGE_ELEMS || (size_t) rows_tok * (size_t) n_rows > (size_t) WUBU_STAGE_ELEMS) return 0;
+    const int nblk = n_in / 32;
+    entry *e = cache_get_pinned(tensor_id);
+    if (!e) { e = cache_upload(tensor_id, rows, ty, n_rows, n_in, nblk); if (!e) return 0; entry_pin(e); }
+    else if (e->n_rows != n_rows || e->n_in != n_in || e->ty != ty) { entry_unpin(e); return 0; }
+    const VkMemoryPropertyFlags hp = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    const VkDeviceSize act_sz = (VkDeviceSize) rows_tok * (size_t) n_in * 4;
+    if (!buf_make(act_sz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &g->xb, &g->xbm, (void **) &g->xmap) ||
+        !buf_make((VkDeviceSize) n_in * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &g->wb, &g->wbm, (void **) &g->wmap) ||
+        !buf_make(act_sz, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 0, &g->ab, &g->abm, NULL) ||
+        !buf_make((VkDeviceSize) rows_tok * (size_t) (n_in / 16) * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 0, &g->sb, &g->sbm, NULL) ||
+        !buf_make((VkDeviceSize) rows_tok * (size_t) n_rows * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &g->ob, &g->obm, (void **) &g->omap)) {
+        entry_unpin(e); return 0;
+    }
+    if (norm_w) memcpy(g->wmap, norm_w, sizeof(float) * (size_t) n_in);
+    VkDescriptorSet ds_rn, ds_sx, ds_bt;
+    if (!graph_ds_alloc(g, RN.dsl, &ds_rn) || !graph_ds_alloc(g, g_dsl_sx, &ds_sx) || !graph_ds_alloc(g, L.dsl, &ds_bt)) { entry_unpin(e); return 0; }
+    { VkBuffer bufs[3] = { g->xb, g->wb, g->ab }; graph_ds_write(ds_rn, bufs, 3); }
+    { VkBuffer bufs[2] = { g->ab, g->sb }; graph_ds_write(ds_sx, bufs, 2); }
+    { VkBuffer bufs[5] = { e->w, e->ws, g->ab, g->sb, g->ob }; graph_ds_write(ds_bt, bufs, 5); }
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    if (vkBeginCommandBuffer(g->cb, &bi) != VK_SUCCESS) { entry_unpin(e); return 0; }
+    /* rmsnorm: x -> act */
+    vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, RN.pipe);
+    vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, RN.pl, 0, 1, &ds_rn, 0, NULL);
+    { struct { uint32_t n, rows; float eps; uint32_t weighted; } pc = { (uint32_t) n_in, (uint32_t) rows_tok, eps, norm_w ? 1u : 0u };
+      vkCmdPushConstants(g->cb, RN.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
+    vkCmdDispatch(g->cb, (uint32_t) rows_tok, 1u, 1u);
+    { VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT };
+      vkCmdPipelineBarrier(g->cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL); }
+    /* sumx: act -> sx */
+    vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipe_sx);
+    vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_pl_sx, 0, 1, &ds_sx, 0, NULL);
+    { struct { uint32_t rows, nsub; } pc = { (uint32_t) rows_tok, (uint32_t) (n_in / 16) };
+      vkCmdPushConstants(g->cb, g_pl_sx, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
+    { const uint32_t tot = (uint32_t) ((size_t) rows_tok * (size_t) (n_in / 16));
+      vkCmdDispatch(g->cb, (tot + 255u) / 256u, 1u, 1u); }
+    { VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT };
+      vkCmdPipelineBarrier(g->cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL); }
+    /* bt: act+sx -> out (per-token dispatches, xbase/ybase windows like bt_dispatch) */
+    vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.pipe_bt);
+    vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.pl, 0, 1, &ds_bt, 0, NULL);
+    { const uint32_t groups = (uint32_t) ((n_rows + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG);
+      for (int t = 0; t < rows_tok; ++t) {
+          struct { uint32_t n_rows, nblk, xbase, ybase; } pc = { (uint32_t) n_rows, (uint32_t) nblk,
+              (uint32_t) ((size_t) t * (size_t) n_in), (uint32_t) ((size_t) t * (size_t) n_rows) };
+          vkCmdPushConstants(g->cb, L.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc);
+          vkCmdDispatch(g->cb, groups, 1, 1);
+      } }
+    if (vkEndCommandBuffer(g->cb) != VK_SUCCESS) { entry_unpin(e); return 0; }
+    g->e = e; g->n_in = n_in; g->n_rows = n_rows; g->rows_tok = rows_tok;
+    g->eps = eps; g->weighted = norm_w != NULL; g->recorded = 1;
+    return 1;
+}
+/* Replay: rewrite input rows, submit the recorded CB, collect outputs. 1=done, 0=declined. */
+int wubu_vk_graph_replay(vk_graph_t *g, const float *x, float *out)
+{
+    if (!g || !g->recorded || !x || !out) return 0;
+    if (vkGetFenceStatus(L.dev, g->fence) != VK_SUCCESS) return 0;   /* previous replay still in flight: caller must not overwrite */
+    memcpy(g->xmap, x, sizeof(float) * (size_t) g->rows_tok * (size_t) g->n_in);
+    vkResetFences(L.dev, 1, &g->fence);
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1; si.pCommandBuffers = &g->cb;
+    ++g_vk_subs;
+    if (vk_submit_locked(&si, g->fence) != VK_SUCCESS) return 0;
+    if (vk_counted_wait(L.dev, 1, &g->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return 0;
+    memcpy(out, g->omap, sizeof(float) * (size_t) g->rows_tok * (size_t) g->n_rows);
+    return 1;
+}
+
 static int wubu_vk_act_inner(const float *gu, const float *sc, int n, int n_exps, int stride, float *out);
 int wubu_vk_act(const float *gu, const float *sc, int n, int n_exps, int stride, float *out)
 {

@@ -83,6 +83,14 @@ int wubu_vk_shortconv(const float *x, int n_tok, int channels, const float *w, i
 int wubu_vk_shortconv_dyn(const float *x, int n_tok, int channels, const float *stat, const float *dyn_proj, const float *dyn_input, int hidden, int n_head, int k, float *out);
 /* GPU q8_0 activation quantise (overhaul): block_q8_0 array out (34B/block). 1=done, 0=declined. */
 int wubu_vk_actq(const float *x, int rows, int n_in, uint8_t *out);
+/* Token graph (Strata-shape overhaul): record rmsnorm->sumx->bt once, replay per token.
+ * Opaque handle; record pins the tensor entry for the graph lifetime. */
+typedef struct vk_graph_s vk_graph_t;
+vk_graph_t *wubu_vk_graph_new(void);
+void wubu_vk_graph_free(vk_graph_t *g);
+int wubu_vk_graph_record_rmsnorm_bt(vk_graph_t *g, int64_t tensor_id, const void *rows, int ty,
+                                    int n_rows, int n_in, const float *norm_w, float eps, int rows_tok);
+int wubu_vk_graph_replay(vk_graph_t *g, const float *x, float *out);
 #endif /* WUBU_VK_LANE_H */
 
 /* Q2_0 (ggml type 42) down projection: n experts, one f32 activation each, results written into ys[i]. Returns 0 on

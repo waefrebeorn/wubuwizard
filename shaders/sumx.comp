@@ -1,0 +1,17 @@
+// sumx.comp -- GPU block sums matching wubu_k_sumx: out[row][s] = sum of x[row][16s..16s+15].
+// Needed by bt staging in recorded graphs (sx binding). Parity gate: tools/test_vk_sumx.c.
+#version 450
+#extension GL_ARB_separate_shader_objects : enable
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer X { float x[]; };
+layout(set = 0, binding = 1) buffer S { float s[]; };
+layout(push_constant) uniform PC { uint rows; uint nsub; } pc;
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = pc.rows * pc.nsub;
+    if (idx >= total) return;
+    uint base = idx * 16u;
+    float t = 0.0;
+    for (uint i = 0u; i < 16u; ++i) t += x[base + i];
+    s[idx] = t;
+}
