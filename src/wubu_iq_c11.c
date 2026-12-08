@@ -1854,8 +1854,14 @@ IQ_AVX2 static void rows_##NAME(int nt, const uint8_t *w, size_t row_bytes, int 
                                 const void *const *act, float *const *out, int r0, int r1)         \
 {                                                                                                 \
     const int nb = n / (QK);                                                                      \
+    static int iq_pf = -1;                                                                        \
+    if (iq_pf < 0) iq_pf = getenv("WUBU_IQ_PF") ? 1 : 0;                                          \
     for (int r = r0; r < r1; ++r) {                                                               \
         const uint8_t *row = w + (size_t) r * row_bytes;                                           \
+        if (iq_pf && r + 4 < r1) {                                                                 \
+            const uint8_t *nrow = row + 4 * row_bytes;                                             \
+            for (int k = 0; k < 8; ++k) _mm_prefetch((const char *)(nrow + k * 64), _MM_HINT_T0);  \
+        }                                                                                         \
         for (int t = 0; t < nt; ++t)                                                              \
             out[t][r] = dot1_##NAME(row, nb, (const block_q8_0 *) act[t]);                          \
     }                                                                                             \
