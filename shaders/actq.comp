@@ -1,0 +1,29 @@
+// actq.comp -- GPU q8_0 activation quantise matching in2_q8_0_quantise:
+// per 32-block: d = amax/127 (fp16), qs = clamp(round-half-away(x/d), -127, 127).
+// Output layout = block_q8_0 array: {uint16 d; int8 qs[32]} per block (34B packed), row-major.
+// Caller zeroes the output buffer first; block tails straddle words, so writes use atomicOr.
+// Overhaul slice 1: lets a recorded token graph quantise on-device (no host staging seam).
+// Parity gate: tools/test_vk_actq.c.
+#version 450
+#extension GL_ARB_separate_shader_objects : enable
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer X { float x[]; };
+layout(set = 0, binding = 1) buffer Y { uint y[]; };
+layout(push_constant) uniform PC { uint groups; } pc;
+void main() {
+    uint b = gl_GlobalInvocationID.x;
+    if (b >= pc.groups) return;
+    float amax = 0.0;
+    for (uint j = 0u; j < 32u; ++j) amax = max(amax, abs(x[b * 32u + j]));
+    float d = amax / 127.0;
+    float id = d != 0.0 ? 1.0 / d : 0.0;
+    uint base = b * 34u;
+    atomicOr(y[base >> 2], (packHalf2x16(vec2(d, 0.0)) & 0xffffu) << ((base & 3u) * 8u));
+    for (uint j = 0u; j < 32u; ++j) {
+        float v = x[b * 32u + j] * id;
+        int q = int(v < 0.0 ? v - 0.5 : v + 0.5);
+        q = clamp(q, -127, 127);
+        uint bytepos = base + 2u + j;
+        atomicOr(y[bytepos >> 2], (uint(q) & 0xffu) << ((bytepos & 3u) * 8u));
+    }
+}

@@ -81,6 +81,8 @@ int wubu_vk_attn_win(const float *q, const float *K, const float *V, const float
 int wubu_vk_shortconv(const float *x, int n_tok, int channels, const float *w, int k, float *out);
 /* GPU dynamic shortconv (M2): in2_shortconv_dynamic semantics (reversed dyn taps). 1=done, 0=declined. */
 int wubu_vk_shortconv_dyn(const float *x, int n_tok, int channels, const float *stat, const float *dyn_proj, const float *dyn_input, int hidden, int n_head, int k, float *out);
+/* GPU q8_0 activation quantise (overhaul): block_q8_0 array out (34B/block). 1=done, 0=declined. */
+int wubu_vk_actq(const float *x, int rows, int n_in, uint8_t *out);
 #endif /* WUBU_VK_LANE_H */
 
 /* Q2_0 (ggml type 42) down projection: n experts, one f32 activation each, results written into ys[i]. Returns 0 on
