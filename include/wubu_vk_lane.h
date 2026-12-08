@@ -71,6 +71,8 @@ void wubu_vk_stats(long *dispatches, long *resident_hits, long *uploads, double 
 /* Release every device resource (tests call this between cases). */
 void wubu_vk_shutdown(void);
 
+/* GPU RMSNorm (M2): out = x*rsqrt(mean(x^2)+eps) [* w], rows independent. 1=done, 0=declined. */
+int wubu_vk_rmsnorm(const float *x, const float *w, int n, float eps, float *out, int rows);
 #endif /* WUBU_VK_LANE_H */
 
 /* Q2_0 (ggml type 42) down projection: n experts, one f32 activation each, results written into ys[i]. Returns 0 on
