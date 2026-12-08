@@ -1818,6 +1818,38 @@ shaders/mul_mm_i8.spv: shaders/mul_mm_i8.comp
 
 test_kv_dualslot: tools/test_kv_dualslot.c src/wubu_kv_dualslot.c include/wubu_kv_dualslot.h
 	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_dualslot.c src/wubu_kv_dualslot.c -lm
+test_kv_snap: tools/test_kv_snap.c src/wubu_iq2_panel.c src/wubu_q8_dot.c src/wubu_vk_lane.c src/in2_probe.c src/in2_moe.c src/in2_lane.c src/in2_dn.c src/in2_sliding.c src/in2_layer.c src/in2_phase.c src/in2_init.c src/in2_attn.c src/in2_quant.c src/in2_tensor.c src/in2_state.c src/wubu_k_repack.c src/dequant_iq2_xxs.c src/gguf_reader.c \
+             src/quantized_dot_generic.c \
+             src/quantized_matmul.c src/wubu_dims.c src/wubu_dims_gpu_stub.c \
+             src/wubu_act_quant.c \
+             src/wubu_affinity.c \
+             src/wubu_dequant_fp4.c \
+             src/wubu_gemm_tandem.c \
+             src/wubu_vk_gemm_i8.c \
+             src/wubu_gguf_tokenizer.c \
+             src/wubu_inkling2_fullseq.c \
+             src/wubu_inkling2_fwd.c \
+             src/wubu_inkling2_kv.c \
+             src/in2_kv_hier_shadow.c src/wubu_kv_table.c src/wubu_kv_tiers.c src/wubu_kv_dualslot.c src/wubu_kv_semigroup.c \
+             src/wubu_inkling2_kv_half.c \
+             src/wubu_inkling2_load.c \
+             src/wubu_moe_group.c \
+             src/wubu_inkling2_mem.c \
+             src/wubu_inkling2_meta.c \
+             src/wubu_inkling2_model.c \
+             src/wubu_inkling2_w16.c \
+             src/wubu_iq_c11.c \
+             src/wubu_kv_q8.c \
+             src/wubu_spawn.c \
+             src/wubu_tokenizer.c \
+             src/wubu_tqvec.c \
+             src/wubu_vecdot_iq.c \
+             src/wubu_vecdot_iq2xs.c \
+             src/wubu_vecdot_iq4xs.c \
+             src/wubu_vecdot_q3_k.c \
+             src/wubu_vecdot_q4_0.c \
+             src/wubu_wall.c
+	$(CC) $(CFLAGS) -fopenmp -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -lm -lpthread -ldl -lvulkan
 
 test_kv_tiers: tools/test_kv_tiers.c src/wubu_kv_tiers.c include/wubu_kv_tiers.h
 	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_tiers.c src/wubu_kv_tiers.c -lm

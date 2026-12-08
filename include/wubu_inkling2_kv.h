@@ -97,4 +97,17 @@ void  in2_kv_conv_row_dyn(const float *hist3, const float *xrow, int channels, c
                           const float *dwrow, int n_head, int k, float *out);
 void  in2_kv_conv_row(const float *hist3, const float *xrow, int channels, const float *w, int k, float *out);
 
+
+/* Speculative-verify snapshot over positions [pos0, pos0+T): row bytes (active tier) + tags + norms +
+ * conv history, restored with rewind(pos0). One outstanding snapshot per kv. */
+typedef struct in2_kv_snap {
+    void *rows; size_t rows_bytes;
+    int pos0, T, n_stored, n_pos_hi;
+    size_t row_bytes;   /* per-tier row size */
+    int has_tags, has_norms;
+} in2_kv_snap_t;
+int  in2_kv_snap_save(in2_kv_t *kv, int pos0, int T, in2_kv_snap_t *out);
+void in2_kv_snap_restore(in2_kv_t *kv, in2_kv_snap_t *s);
+void in2_kv_snap_free(in2_kv_snap_t *s);
+
 #endif
