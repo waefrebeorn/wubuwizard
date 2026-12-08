@@ -130,6 +130,9 @@ typedef struct gqa_layer_weights {
     int cache_f32;           /* KV cache stored raw F32 instead of compile-time Q4_0
                               * (blk.40 draft cache: llama draft KV is f16; Q4_0
                               * quantization poisoned draft attention scores) */
+    int cache_nvfp4;         /* KV cache in NVFP4 (Qwen4 trained-for format);
+                              * takes precedence over cache_f32 when set.
+                              * Row stride = row_bytes + 4 (trailing FP32 gs). */
     
     // Q/K norms
     float *attn_q_norm_weight;  // [GQA_HEAD_DIM] = [256]

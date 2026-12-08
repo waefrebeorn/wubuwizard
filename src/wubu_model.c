@@ -10,7 +10,8 @@
 #include <math.h>
 #include <time.h>
 #include "wubu_portable_simd.h"  // _mm_prefetch for expert prefetch
-#include "wubu_hc.h"             // hyper-connection mix/combine (qwen4exp)
+#include "wubu_hc.h"
+#include "wubu_kv_nvfp4.h"             // hyper-connection mix/combine (qwen4exp)
 
 /* Load one HC tensor (gguf role) as an F32 flat buffer of exactly
  * expect_elems elements. Returns 0 on success, -1 on any mismatch. */
@@ -1908,12 +1909,25 @@ bool wubu_mtp_load(mtp_head_t *mtp, const char *mtp_gguf_path,
     // Allocate KV cache for blk.40 (per-layer kv_dim)
     int mtp_kv_dim = blk40->gqa.kv_heads * blk40->gqa.head_dim;
     mtp->kv_dim = mtp_kv_dim;
-    /* Draft KV cache is raw F32 (blk40 cache_f32): llama draft KV defaults to
-     * f16; the shared Q4_0 cache quantization measurably poisoned draft
-     * attention scores as the cache grew (ranks exploded with cache_len). */
-    blk40->gqa.cache_f32 = 1;
-    mtp->k_cache = (float *)calloc((size_t)GQA_MAX_CTX * mtp_kv_dim, sizeof(float));
-    mtp->v_cache = (float *)calloc((size_t)GQA_MAX_CTX * mtp_kv_dim, sizeof(float));
+    /* Draft KV cache format: shared Q4_0 quantization measurably poisoned
+     * draft attention (ranks exploded with cache_len). Default raw F32
+     * (llama draft KV is f16-class); MTP_CACHE=nvfp4 selects NVFP4, the
+     * format Qwen4 KV was trained for (vLLM day-0). */
+    {
+        const char *cf = getenv("MTP_CACHE");
+        const int use_nv = !(cf && strcmp(cf, "f32") == 0);   /* NVFP4 default (trained-for); MTP_CACHE=f32 overrides */
+        blk40->gqa.cache_nvfp4 = use_nv;
+        blk40->gqa.cache_f32 = !use_nv;
+        if (use_nv) {
+            const size_t rb = wubu_kv_nvfp4_row_bytes(blk40->gqa.head_dim) + 4;
+            const size_t pos_bytes = (size_t)(mtp_kv_dim / blk40->gqa.head_dim) * rb;
+            mtp->k_cache = (float *)calloc(1, (size_t)GQA_MAX_CTX * pos_bytes);
+            mtp->v_cache = (float *)calloc(1, (size_t)GQA_MAX_CTX * pos_bytes);
+        } else {
+            mtp->k_cache = (float *)calloc((size_t)GQA_MAX_CTX * mtp_kv_dim, sizeof(float));
+            mtp->v_cache = (float *)calloc((size_t)GQA_MAX_CTX * mtp_kv_dim, sizeof(float));
+        }
+    }
     mtp->cache_len = 0;
     
     mtp->loaded = true;
@@ -2068,8 +2082,15 @@ int wubu_mtp_draft_forward(wubu_model_t *model,
             }
             if (!bad) {
                 const int cl_arg = getenv("MTP_NOCACHE") ? 0 : mtp->cache_len + b;   /* diagnostic: self-only attention */
-                float *k_out = mtp->k_cache + (size_t)cl_arg * mtp->kv_dim;   /* F32 cache: element offsets */
-                float *v_out = mtp->v_cache + (size_t)cl_arg * mtp->kv_dim;
+                float *k_out, *v_out;
+                if (blk40->gqa.cache_nvfp4) {
+                    const size_t pb = (size_t)(mtp->kv_dim / blk40->gqa.head_dim) * (wubu_kv_nvfp4_row_bytes(blk40->gqa.head_dim) + 4);
+                    k_out = (float *)((uint8_t *)mtp->k_cache + (size_t)cl_arg * pb);
+                    v_out = (float *)((uint8_t *)mtp->v_cache + (size_t)cl_arg * pb);
+                } else {
+                    k_out = mtp->k_cache + (size_t)cl_arg * mtp->kv_dim;   /* F32 cache: element offsets */
+                    v_out = mtp->v_cache + (size_t)cl_arg * mtp->kv_dim;
+                }
                 if (mtp_skip & 1) memset(attn_out, 0, (size_t)d * sizeof(float));
                 else wubu_gqa_forward(mixed, 1, 1, &blk40->gqa, d, attn_out,
                                  mtp->k_cache, mtp->v_cache, cl_arg,
@@ -2202,8 +2223,15 @@ int wubu_mtp_draft_forward(wubu_model_t *model,
         wubu_rms_norm(1, 1, model->d_model, cur, blk40->attn_norm_weight, 1e-6f, temp_norm);
         
         // GQA forward with KV cache
-        float *k_out = mtp->k_cache + (size_t)(mtp->cache_len + b) * mtp->kv_dim;   /* F32 cache offsets */
-        float *v_out = mtp->v_cache + (size_t)(mtp->cache_len + b) * mtp->kv_dim;
+        float *k_out, *v_out;
+        if (blk40->gqa.cache_nvfp4) {
+            const size_t pb = (size_t)(mtp->kv_dim / blk40->gqa.head_dim) * (wubu_kv_nvfp4_row_bytes(blk40->gqa.head_dim) + 4);
+            k_out = (float *)((uint8_t *)mtp->k_cache + (size_t)(mtp->cache_len + b) * pb);
+            v_out = (float *)((uint8_t *)mtp->v_cache + (size_t)(mtp->cache_len + b) * pb);
+        } else {
+            k_out = mtp->k_cache + (size_t)(mtp->cache_len + b) * mtp->kv_dim;   /* F32 cache offsets */
+            v_out = mtp->v_cache + (size_t)(mtp->cache_len + b) * mtp->kv_dim;
+        }
         wubu_gqa_forward(temp_norm, 1, 1, &blk40->gqa, model->d_model, temp_attn,
                          mtp->k_cache, mtp->v_cache, mtp->cache_len + b,
                          k_out, v_out,

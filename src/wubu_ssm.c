@@ -1,6 +1,7 @@
 #include "wubu_ssm.h"
 #include "wubu_alloc.h"
 #include "wubu_mobius.h"
+#include "wubu_kv_nvfp4.h"
 #include "gguf_reader.h"
 #include "thread_pool.h"
 #include "wubu_model.h"  // for kv_cache_read_head / kv_cache_write_head
@@ -1594,7 +1595,14 @@ void wubu_gqa_forward(const float *x, int B, int T,
                 if (t_k < cache_len) {
                     int64_t off0 = (int64_t)t_k * n_kv_heads + 0;
                     int64_t off1 = (int64_t)t_k * n_kv_heads + 1;
-                    if (w->cache_f32) {
+                    if (w->cache_nvfp4) {
+                        const size_t rb = wubu_kv_nvfp4_row_bytes(head_dim) + 4;
+                        const uint8_t *r0 = (const uint8_t *)k_cache + (size_t)off0 * rb;
+                        const uint8_t *r1 = (const uint8_t *)k_cache + (size_t)off1 * rb;
+                        float g0, g1; memcpy(&g0, r0 + rb - 4, 4); memcpy(&g1, r1 + rb - 4, 4);
+                        wubu_kv_nvfp4_decode_row(r0, head_dim, g0, k_buf0);
+                        wubu_kv_nvfp4_decode_row(r1, head_dim, g1, k_buf1);
+                    } else if (w->cache_f32) {
                         memcpy(k_buf0, (const float *)k_cache + off0 * head_dim, head_dim * sizeof(float));
                         memcpy(k_buf1, (const float *)k_cache + off1 * head_dim, head_dim * sizeof(float));
                     } else {
@@ -1670,7 +1678,13 @@ void wubu_gqa_forward(const float *x, int B, int T,
                     const float *v_vec;
                     if (t_k < cache_len) {
                         int64_t off = (int64_t)t_k * n_kv_heads + h_kv;
-                        if (w->cache_f32) memcpy(v_buf, (const float *)v_cache + off * head_dim, head_dim * sizeof(float));
+                        if (w->cache_nvfp4) {
+                            const size_t rb = wubu_kv_nvfp4_row_bytes(head_dim) + 4;
+                            const uint8_t *rv = (const uint8_t *)v_cache + (size_t)off * rb;
+                            float gv; memcpy(&gv, rv + rb - 4, 4);
+                            wubu_kv_nvfp4_decode_row(rv, head_dim, gv, v_buf);
+                        }
+                        else if (w->cache_f32) memcpy(v_buf, (const float *)v_cache + off * head_dim, head_dim * sizeof(float));
                         else kv_cache_read_head(v_cache, off * head_dim, v_buf, head_dim);
                         v_vec = v_buf;
                     } else {
@@ -1773,7 +1787,22 @@ void wubu_gqa_forward(const float *x, int B, int T,
     
     // Copy K_norm and V to output buffers for KV cache (stored as F16 if enabled)
     if (k_out && v_out) {
-        if (w->cache_f32) {
+        if (w->cache_nvfp4) {
+            const size_t rb = wubu_kv_nvfp4_row_bytes(head_dim) + 4;
+            for (int n = 0; n < N; n++) {
+                for (int h = 0; h < n_kv_heads; h++) {
+                    const int64_t idx = (int64_t)n * n_kv_heads + h;
+                    uint8_t *ok_ = (uint8_t *)k_out + (size_t)idx * rb;
+                    uint8_t *ov_ = (uint8_t *)v_out + (size_t)idx * rb;
+                    const float gsk = wubu_kv_nvfp4_pick_gs(K_norm + (size_t)idx * head_dim, 1, head_dim, 0.0f);
+                    const float gsv = wubu_kv_nvfp4_pick_gs(V + (size_t)idx * head_dim, 1, head_dim, 0.0f);
+                    wubu_kv_nvfp4_encode_row(K_norm + (size_t)idx * head_dim, head_dim, gsk, ok_);
+                    wubu_kv_nvfp4_encode_row(V + (size_t)idx * head_dim, head_dim, gsv, ov_);
+                    memcpy(ok_ + rb - 4, &gsk, 4);
+                    memcpy(ov_ + rb - 4, &gsv, 4);
+                }
+            }
+        } else if (w->cache_f32) {
             memcpy(k_out, K_norm, (size_t)N * kv_dim * sizeof(float));
             memcpy(v_out, V, (size_t)N * kv_dim * sizeof(float));
         } else {
