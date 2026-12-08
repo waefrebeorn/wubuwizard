@@ -32,6 +32,7 @@ bool wubu_model_checkpoint(wubu_model_t *model)
     if (model->ple_conv_state) {
         const int hist = (model->ple_conv_kernel - 1) * model->ple_ngram;
         const int hd = model->hc_count * model->d_model;
+
         if (!model->ple_conv_state_saved) {
             model->ple_conv_state_saved = (float *)malloc((size_t)hist * hd * sizeof(float));
             if (!model->ple_conv_state_saved) return false;

@@ -789,7 +789,28 @@ bool wubu_model_init(wubu_model_t *model, const char *gguf_path) {
             total_cache_elems += (int64_t)max_ctx * kv_dim;
         }
     }
-    int64_t k_cache_bytes = kv_cache_alloc_size(total_cache_elems);
+    model->trunk_cache_nvfp4 = 0;
+    {
+        const char *tc = getenv("WUBU_TRUNK_CACHE");
+        if (tc && strcmp(tc, "nvfp4") == 0) model->trunk_cache_nvfp4 = 1;
+    }
+    int64_t k_cache_bytes;
+    if (model->trunk_cache_nvfp4) {
+        int64_t nb = 0;
+        for (int l = 0; l < model->n_layers; l++) {
+            if (!model->layers[l].is_ssm) {
+                model->layers[l].gqa.cache_nvfp4 = 1;
+                model->layers[l].gqa.cache_f32 = 0;
+                nb += kv_cache_off_bytes_nv((int64_t)max_ctx * model->layers[l].gqa.kv_dim,
+                                             model->layers[l].gqa.head_dim);
+            }
+        }
+        k_cache_bytes = nb;
+        fprintf(stderr, "Trunk KV cache: NVFP4 (trained-for format, %lld MB)\n",
+                (long long)(k_cache_bytes / (1024 * 1024)));
+    } else {
+        k_cache_bytes = kv_cache_alloc_size(total_cache_elems);
+    }
     /* posix_memalign: the bridge path uses it too, and wubu_model_free
      * releases with wubu_aligned_free -- one allocator, one paired free. */
     if (posix_memalign(&model->gqa_k_cache, 64, k_cache_bytes ? (size_t)k_cache_bytes : 16) != 0)
@@ -1304,16 +1325,24 @@ void wubu_model_forward_from_embd(wubu_model_t *model,
             }
             int kv_dim = layer->gqa.kv_dim;
             int64_t layer_cache_off = layer_cache_elems;
-            void *k_cache = (uint8_t *)model->gqa_k_cache + kv_cache_alloc_size(layer_cache_off);
-            void *v_cache = (uint8_t *)model->gqa_v_cache + kv_cache_alloc_size(layer_cache_off);
+            const int64_t lay_off_b = model->trunk_cache_nvfp4
+                ? kv_cache_off_bytes_nv(layer_cache_off, layer->gqa.head_dim)
+                : kv_cache_alloc_size(layer_cache_off);
+            const int64_t pos_off_b = model->trunk_cache_nvfp4
+                ? kv_cache_off_bytes_nv((int64_t)model->gqa_cache_len * kv_dim, layer->gqa.head_dim)
+                : kv_cache_alloc_size((int64_t)model->gqa_cache_len * kv_dim);
+            void *k_cache = (uint8_t *)model->gqa_k_cache + lay_off_b;
+            void *v_cache = (uint8_t *)model->gqa_v_cache + lay_off_b;
             void *k_out = (model->gqa_cache_len > 0) ?
-                ((uint8_t *)k_cache + kv_cache_alloc_size((int64_t)model->gqa_cache_len * kv_dim)) : NULL;
+                ((uint8_t *)k_cache + pos_off_b) : NULL;
             void *v_out = (model->gqa_cache_len > 0) ?
-                ((uint8_t *)v_cache + kv_cache_alloc_size((int64_t)model->gqa_cache_len * kv_dim)) : NULL;
+                ((uint8_t *)v_cache + pos_off_b) : NULL;
             const void *k_in = (model->gqa_cache_len > 0) ? k_cache : NULL;
             const void *v_in = (model->gqa_cache_len > 0) ? v_cache : NULL;
-            // For prefill (T>1 and first call): store to cache position 0
-            if (T > 1 && model->gqa_cache_len == 0) {
+            // For prefill (first call, any T): store to cache position 0.
+            // (T==1 first call previously left k_out NULL and never wrote
+            // position 0 -- found via EDIT_BATCHTEST prime=1 divergence.)
+            if (model->gqa_cache_len == 0) {
                 k_out = k_cache;
                 v_out = v_cache;
                 k_in = NULL; v_in = NULL;

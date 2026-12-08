@@ -234,6 +234,12 @@ static inline void kv_cache_write_head(void *cache, int64_t offset,
 }
 
 // KV cache allocation: returns number of bytes needed for n_elems
+// NVFP4 trunk variant (WUBU_TRUNK_CACHE=nvfp4): per-head-row stride is
+// row_bytes+4 (trailing FP32 global scale), matching gqa_forward.
+static inline int64_t kv_cache_off_bytes_nv(int64_t n_elems, int head_dim) {
+    const int64_t rows = (head_dim > 0) ? (n_elems / head_dim) : 0;
+    return rows * (int64_t)(head_dim / 2 + head_dim / 16 + 4);
+}
 static inline int64_t kv_cache_alloc_size(int64_t n_elems) {
 #if KV_CACHE_Q4_0
     int64_t n_blocks = (n_elems + QK4_CACHE - 1) / QK4_CACHE;
@@ -331,6 +337,7 @@ typedef struct wubu_model_t {
     void *gqa_v_cache;  // [10 * GQA_MAX_CTX * GQA_KV_DIM]
     int gqa_cache_len;   // how many tokens cached per layer (all 10 layers same len)
     int gqa_max_ctx;     // active KV context cap — runtime-overridable (Revolver: banked, not flat-static)
+    int trunk_cache_nvfp4;  // runtime WUBU_TRUNK_CACHE=nvfp4: trunk KV in NVFP4 (trained-for) instead of Q4_0
     
     // GGUF context (for per-layer MoE lazy loading)
     // Model state save/restore (for speculative decode rollback)
