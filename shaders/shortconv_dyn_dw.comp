@@ -1,0 +1,20 @@
+// shortconv_dyn_dw.comp -- dw[t][idx] = dot(dyn_proj[idx], dyn_input[t]); idx in [0, n_head*k).
+// One workgroup per token. Parity gate: tools/test_vk_shortconv_dyn.c.
+#version 450
+#extension GL_ARB_separate_shader_objects : enable
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer DynIn { float din[]; };
+layout(set = 0, binding = 1) buffer DynProj { float dproj[]; };
+layout(set = 0, binding = 2) buffer Dw { float dw[]; };
+layout(push_constant) uniform PC { uint n_tok; uint hidden; uint n_out; } pc;
+void main() {
+    uint t = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    for (uint idx = tid; idx < pc.n_out; idx += 256u) {
+        float acc = 0.0;
+        uint base = idx * pc.hidden;
+        uint ioff = t * pc.hidden;
+        for (uint i = 0u; i < pc.hidden; ++i) acc += dproj[base + i] * din[ioff + i];
+        dw[t * pc.n_out + idx] = acc;
+    }
+}

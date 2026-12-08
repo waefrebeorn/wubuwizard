@@ -1,0 +1,30 @@
+// shortconv_dyn.comp -- dynamic depthwise conv matching in2_shortconv_dynamic:
+// tap_w(c,j) = stat[c*k+j] + dw[t][h(c)][k-1-j]   (dyn index REVERSED vs stat)
+// out[t][c] = (sum_j tap_w * x[src][c] + x[t][c]) / sqrt(2k+1), src = t-(k-1-j), left-pad 0.
+// Parity gate: tools/test_vk_shortconv_dyn.c.
+#version 450
+#extension GL_ARB_separate_shader_objects : enable
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer X { float x[]; };
+layout(set = 0, binding = 1) buffer Stat { float statw[]; };
+layout(set = 0, binding = 2) buffer Dw { float dw[]; };
+layout(set = 0, binding = 3) buffer O { float o[]; };
+layout(push_constant) uniform PC { uint n_tok; uint channels; uint n_head; uint k; } pc;
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    uint total = pc.n_tok * pc.channels;
+    if (idx >= total) return;
+    uint t = idx / pc.channels;
+    uint c = idx % pc.channels;
+    uint hd = pc.channels / pc.n_head;
+    uint h = c / hd;
+    float acc = 0.0;
+    for (uint j = 0u; j < pc.k; ++j) {
+        int src = int(t) - (int(pc.k) - 1 - int(j));
+        if (src < 0) continue;
+        float tap = statw[c * pc.k + j] + dw[(t * pc.n_head + h) * pc.k + (pc.k - 1u - j)];
+        acc += tap * x[uint(src) * pc.channels + c];
+    }
+    float res = x[idx];
+    o[idx] = (acc + res) * inversesqrt(2.0 * float(pc.k) + 1.0);
+}

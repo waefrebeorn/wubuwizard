@@ -3807,6 +3807,125 @@ int wubu_vk_shortconv(const float *x, int n_tok, int channels, const float *w, i
     return rc;
 }
 
+/* ---- GPU dynamic shortconv (M2 kernel): dw matvec + reversed-tap conv, in2_shortconv_dynamic. */
+static struct {
+    VkDescriptorSetLayout dsl_dw, dsl_cv; VkDescriptorPool pool; VkDescriptorSet ds_dw, ds_cv;
+    VkPipelineLayout pl_dw, pl_cv; VkPipeline pipe_dw, pipe_cv;
+    VkBuffer xb, stb, dib, dpb, dwb, ob; VkDeviceMemory xbm, stbm, dibm, dpbm, dwbm, obm;
+    float *xp, *stp, *dip, *dpp, *dwp, *op;
+    int ready, failed;
+} SD;
+static int sd_pipe(const char *spv, VkDescriptorSetLayout dsl, VkPipelineLayout *pl_out, VkPipeline *pipe_out, uint32_t pcrange)
+{
+    VkPushConstantRange r = { VK_SHADER_STAGE_COMPUTE_BIT, 0, pcrange };
+    VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+    pli.setLayoutCount = 1; pli.pSetLayouts = &dsl;
+    pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &r;
+    if (vkCreatePipelineLayout(L.dev, &pli, NULL, pl_out) != VK_SUCCESS) return 0;
+    VkShaderModule sh = load_spv(spv);
+    if (sh == VK_NULL_HANDLE) return 0;
+    VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+    cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; cpi.stage.module = sh; cpi.stage.pName = "main";
+    cpi.layout = *pl_out;
+    const VkResult pr = vkCreateComputePipelines(L.dev, VK_NULL_HANDLE, 1, &cpi, NULL, pipe_out);
+    vkDestroyShaderModule(L.dev, sh, NULL);
+    return pr == VK_SUCCESS;
+}
+static int sd_ready(void)
+{
+    if (SD.ready) return 1;
+    if (SD.failed) return 0;
+    VkDescriptorSetLayoutBinding bdw[3], bcv[4];
+    for (int i = 0; i < 3; ++i) { bdw[i].binding = (uint32_t) i; bdw[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; bdw[i].descriptorCount = 1; bdw[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT; bdw[i].pImmutableSamplers = NULL; }
+    for (int i = 0; i < 4; ++i) { bcv[i].binding = (uint32_t) i; bcv[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; bcv[i].descriptorCount = 1; bcv[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT; bcv[i].pImmutableSamplers = NULL; }
+    VkDescriptorSetLayoutCreateInfo li = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+    li.bindingCount = 3; li.pBindings = bdw;
+    if (vkCreateDescriptorSetLayout(L.dev, &li, NULL, &SD.dsl_dw) != VK_SUCCESS) { SD.failed = 1; return 0; }
+    li.bindingCount = 4; li.pBindings = bcv;
+    if (vkCreateDescriptorSetLayout(L.dev, &li, NULL, &SD.dsl_cv) != VK_SUCCESS) { SD.failed = 1; return 0; }
+    if (!sd_pipe("shaders/shortconv_dyn_dw.spv", SD.dsl_dw, &SD.pl_dw, &SD.pipe_dw, 12) ||
+        !sd_pipe("shaders/shortconv_dyn.spv", SD.dsl_cv, &SD.pl_cv, &SD.pipe_cv, 16)) { SD.failed = 1; return 0; }
+    VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 7 };
+    VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    dpi.maxSets = 2; dpi.poolSizeCount = 1; dpi.pPoolSizes = &ps;
+    if (vkCreateDescriptorPool(L.dev, &dpi, NULL, &SD.pool) != VK_SUCCESS) { SD.failed = 1; return 0; }
+    VkDescriptorSetLayout lts[1];
+    lts[0] = SD.dsl_dw;
+    VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    ai.descriptorPool = SD.pool; ai.descriptorSetCount = 1; ai.pSetLayouts = lts;
+    if (vkAllocateDescriptorSets(L.dev, &ai, &SD.ds_dw) != VK_SUCCESS) { SD.failed = 1; return 0; }
+    lts[0] = SD.dsl_cv;
+    if (vkAllocateDescriptorSets(L.dev, &ai, &SD.ds_cv) != VK_SUCCESS) { SD.failed = 1; return 0; }
+    const VkMemoryPropertyFlags hp = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    if (!buf_make((VkDeviceSize) 4194304 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &SD.xb, &SD.xbm, (void **) &SD.xp) ||
+        !buf_make((VkDeviceSize) 131072 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &SD.stb, &SD.stbm, (void **) &SD.stp) ||
+        !buf_make((VkDeviceSize) 4194304 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &SD.dib, &SD.dibm, (void **) &SD.dip) ||
+        !buf_make((VkDeviceSize) 4194304 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &SD.dpb, &SD.dpbm, (void **) &SD.dpp) ||
+        !buf_make((VkDeviceSize) 262144 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &SD.dwb, &SD.dwbm, (void **) &SD.dwp) ||
+        !buf_make((VkDeviceSize) 4194304 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &SD.ob, &SD.obm, (void **) &SD.op)) {
+        SD.failed = 1; return 0;
+    }
+    VkDescriptorBufferInfo dbi_dw[3] = { { SD.dib, 0, VK_WHOLE_SIZE }, { SD.dpb, 0, VK_WHOLE_SIZE }, { SD.dwb, 0, VK_WHOLE_SIZE } };
+    VkDescriptorBufferInfo dbi_cv[4] = { { SD.xb, 0, VK_WHOLE_SIZE }, { SD.stb, 0, VK_WHOLE_SIZE }, { SD.dwb, 0, VK_WHOLE_SIZE }, { SD.ob, 0, VK_WHOLE_SIZE } };
+    VkWriteDescriptorSet wr[4];
+    for (int i = 0; i < 4; ++i) {
+        wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; wr[i].pNext = NULL;
+        wr[i].dstArrayElement = 0; wr[i].descriptorCount = 1;
+        wr[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wr[i].pImageInfo = NULL; wr[i].pTexelBufferView = NULL;
+    }
+    for (int i = 0; i < 3; ++i) { wr[i].dstSet = SD.ds_dw; wr[i].dstBinding = (uint32_t) i; wr[i].pBufferInfo = &dbi_dw[i]; }
+    vkUpdateDescriptorSets(L.dev, 3, wr, 0, NULL);
+    for (int i = 0; i < 4; ++i) { wr[i].dstSet = SD.ds_cv; wr[i].dstBinding = (uint32_t) i; wr[i].pBufferInfo = &dbi_cv[i]; }
+    vkUpdateDescriptorSets(L.dev, 4, wr, 0, NULL);
+    SD.ready = 1;
+    return 1;
+}
+static int wubu_vk_shortconv_dyn_inner(const float *x, int n_tok, int channels, const float *stat,
+                                       const float *dyn_proj, const float *dyn_input, int hidden, int n_head, int k, float *out)
+{
+    if (!wubu_vk_ready() || !act_ready() || !sd_ready()) return 0;
+    if (n_tok <= 0 || channels <= 0 || channels > 8192 || n_head <= 0 || k <= 0 || k > 16 || hidden <= 0 || hidden > 8192 ||
+        channels % n_head != 0 || (size_t) n_tok * (size_t) channels > (size_t) 4194304 ||
+        (size_t) channels * (size_t) k > (size_t) 131072 || (size_t) n_head * (size_t) k > 512 ||
+        (size_t) n_tok * (size_t) hidden > (size_t) 4194304 || (size_t) n_head * (size_t) k * (size_t) hidden > (size_t) 4194304) return 0;
+    memcpy(SD.xp, x, sizeof(float) * (size_t) n_tok * (size_t) channels);
+    memcpy(SD.stp, stat, sizeof(float) * (size_t) channels * (size_t) k);
+    memcpy(SD.dip, dyn_input, sizeof(float) * (size_t) n_tok * (size_t) hidden);
+    memcpy(SD.dpp, dyn_proj, sizeof(float) * (size_t) n_head * (size_t) k * (size_t) hidden);
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    vkBeginCommandBuffer(A.cb, &bi);
+    vkCmdBindPipeline(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, SD.pipe_dw);
+    vkCmdBindDescriptorSets(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, SD.pl_dw, 0, 1, &SD.ds_dw, 0, NULL);
+    struct { uint32_t n_tok, hidden, n_out; } pc1 = { (uint32_t) n_tok, (uint32_t) hidden, (uint32_t) (n_head * k) };
+    vkCmdPushConstants(A.cb, SD.pl_dw, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc1, &pc1);
+    vkCmdDispatch(A.cb, (uint32_t) n_tok, 1u, 1u);
+    VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT };
+    vkCmdPipelineBarrier(A.cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    vkCmdBindPipeline(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, SD.pipe_cv);
+    vkCmdBindDescriptorSets(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, SD.pl_cv, 0, 1, &SD.ds_cv, 0, NULL);
+    struct { uint32_t n_tok, channels, n_head, k; } pc2 = { (uint32_t) n_tok, (uint32_t) channels, (uint32_t) n_head, (uint32_t) k };
+    vkCmdPushConstants(A.cb, SD.pl_cv, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc2, &pc2);
+    const uint32_t tot = (uint32_t) ((size_t) n_tok * (size_t) channels);
+    vkCmdDispatch(A.cb, (tot + 255u) / 256u, 1u, 1u);
+    vkEndCommandBuffer(A.cb);
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1; si.pCommandBuffers = &A.cb;
+    vkResetFences(L.dev, 1, &A.fence);
+    ++g_vk_subs; if (vk_submit_locked(&si, A.fence) != VK_SUCCESS) return 0;
+    if (vk_counted_wait(L.dev, 1, &A.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return 0;
+    memcpy(out, SD.op, sizeof(float) * (size_t) n_tok * (size_t) channels);
+    return 1;
+}
+int wubu_vk_shortconv_dyn(const float *x, int n_tok, int channels, const float *stat,
+                          const float *dyn_proj, const float *dyn_input, int hidden, int n_head, int k, float *out)
+{
+    pthread_mutex_lock(&g_vk_lane_mtx);
+    const int rc = wubu_vk_shortconv_dyn_inner(x, n_tok, channels, stat, dyn_proj, dyn_input, hidden, n_head, k, out);
+    pthread_mutex_unlock(&g_vk_lane_mtx);
+    return rc;
+}
+
 static int wubu_vk_act_inner(const float *gu, const float *sc, int n, int n_exps, int stride, float *out);
 int wubu_vk_act(const float *gu, const float *sc, int n, int n_exps, int stride, float *out)
 {

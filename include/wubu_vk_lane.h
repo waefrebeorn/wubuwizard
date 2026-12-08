@@ -79,6 +79,8 @@ int wubu_vk_router(const float *x, const float *W, const float *bias, int n_expe
 int wubu_vk_attn_win(const float *q, const float *K, const float *V, const float *bias, const float *sink, int nh, int hd, int kdim, int nkey, int kvh_stride, int gp, int jlo, int ext, float *out);
 /* GPU depthwise shortconv (M2): in2_shortconv semantics over supplied history rows. 1=done, 0=declined. */
 int wubu_vk_shortconv(const float *x, int n_tok, int channels, const float *w, int k, float *out);
+/* GPU dynamic shortconv (M2): in2_shortconv_dynamic semantics (reversed dyn taps). 1=done, 0=declined. */
+int wubu_vk_shortconv_dyn(const float *x, int n_tok, int channels, const float *stat, const float *dyn_proj, const float *dyn_input, int hidden, int n_head, int k, float *out);
 #endif /* WUBU_VK_LANE_H */
 
 /* Q2_0 (ggml type 42) down projection: n experts, one f32 activation each, results written into ys[i]. Returns 0 on

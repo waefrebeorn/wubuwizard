@@ -1057,7 +1057,9 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
             got = up_got[t];
             if (got > 0 && got <= IN2_MAX_EXPERTS) { memcpy(idx, up_idx + (size_t) t * NE, sizeof(int) * (size_t) got);
                                          memcpy(w, up_w + (size_t) t * NE, sizeof(float) * (size_t) got); }
-        } else
+        } else if (getenv("IN2_VK_ROUTER") && wubu_vk_router(x + (size_t)t * d, Wr, cb, NE, d, TOPK, cfg->expert_weights_scale, idx, w))
+            got = TOPK;   /* GPU router (M2): exact idx match gated; CPU fallback on decline */
+        else
             got = in2_router(x + (size_t)t * d, Wr, cb, NE, d, TOPK, cfg->expert_weights_scale, idx, w);
         /* IN2_DUMP_PICKS=<dir>: the router's decision per visit, in the oracle's own vocabulary
          * (ref/inkling2.py dumps `blk.<V>.picks` as [tokens, topk]). Routing is discrete, so this seam either
