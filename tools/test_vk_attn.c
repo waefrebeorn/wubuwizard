@@ -16,7 +16,7 @@ static void ref_attn(const float *q, const float *K, const float *V, const float
             const float *kb = K + (size_t) jj * kdim + kvh * hd;
             double acc = 0.0;
             for (int i = 0; i < hd; ++i) acc += (double) q[h * hd + i] * kb[i];
-            logits[jj] = (float) acc * inv_sqrt_hd + bias[h * ext + dist];
+            logits[jj] = (float) acc * inv_sqrt_hd + (dist < ext ? bias[h * ext + dist] : 0.0f);
         }
         float mx = sink[h];
         for (int j = 0; j < nkey; ++j) if (logits[j] > mx) mx = logits[j];
@@ -68,6 +68,8 @@ int main(void)
     fails += run_case(8, 128, 1024, 64, 1, 63, 0, 128, 33);
     fails += run_case(16, 256, 2048, 1, 2, 0, 0, 1024, 44);
     fails += run_case(16, 256, 2048, 255, 2, 1000, 746, 1024, 55);
+    fails += run_case(16, 256, 2048, 2000, 2, 2500, 501, 1024, 66);   /* full-seq clamp: dist>=EXT */
+    fails += run_case(16, 256, 2048, 4096, 2, 5000, 905, 1024, 77);   /* max window */
     printf(fails ? "RESULT FAIL %d\n" : "RESULT PASS\n", fails);
     return fails != 0;
 }

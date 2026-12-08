@@ -51,7 +51,7 @@ void main() {
         uint koff = jj * pc.kdim + kvh * pc.hd;
         for (uint i = tid; i < pc.hd; i += 256u) part += q[qoff + i] * k[koff + i];
         float dot = red_sum(part);
-        if (tid == 0u) sh_logits[jj] = dot * inv_sqrt_hd + bias[h * pc.ext + dist];
+        if (tid == 0u) sh_logits[jj] = dot * inv_sqrt_hd + (dist < pc.ext ? bias[h * pc.ext + dist] : 0.0);
         barrier();
     }
     float mx = -1e30;
