@@ -275,8 +275,15 @@ void in2_shortconv(const float *x, int n_tok, int channels, const float *w, int 
  * q uses this with a learned scale (attn_q_clip), k uses it bare, and the relative-position states use it
  * with rel_clip. The scale is stored in ggml order (dim, heads), i.e. scale[h*dim + d].
  */
+int wubu_vk_l2clip(const float *x, const float *scale, int nh, int hd, float thr, int rows, float *out);
 void in2_l2_clip(float *x, const float *scale, int n_head, int dim, float threshold)
 {
+    /* GPU-or-die (user order): per-head L2 clip on Vulkan (test_vk_l2clip PASS relRMS ~6e-8);
+     * CPU body below is the IN2_ALLOW_STINKY_CPU oracle escape (CLIPTRACE with it). */
+    if (!getenv("IN2_NO_GPU_CLIP")) {
+        if (wubu_vk_l2clip(x, scale, n_head, dim, threshold, 1, x)) return;
+        in2_stinky_die("attn:in2_l2_clip", -1);
+    }
     /* Finite in, NaN out is impossible for this arithmetic unless the buffers or the bounds are wrong: record what
      * the call actually receives (non-finite count BEFORE any work) and what it produces, so a dirty input names
      * the caller and a dirty output names this walk. */

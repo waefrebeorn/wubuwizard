@@ -1766,3 +1766,6 @@ in2_kv_conv_row (sliding cache-mode per-row conv) now runs wubu_vk_shortconv ove
 
 ## 2026-12-09 kv_conv_row_dyn found production-dead, crash-gated
 in2_kv_conv_row_dyn has no production callers (only tools/kv_selftest.c). Gated with in2_stinky_die at entry (oracle escape via IN2_ALLOW_STINKY_CPU for the selftest): any future caller crashes instead of silently computing. Dynamic-conv production paths were already covered: batch dyn GPU-or-die (in2_layer.c) + static per-row (kv_conv_row). Next: l2_clip (wubu_vk_l2clip exists dead in header), then attn_ring wiring, msggate/residual, sampling.
+
+## 2026-12-09 l2_clip GPU-or-die wired (dead M2 kernel activated)
+in2_l2_clip -> wubu_vk_l2clip (in-place, rows=1); decline -> stinky die; CPU body oracle-escape (CLIPTRACE runs there). Gate first: test_vk_l2clip PASS (relRMS ~6e-8, scaled+bare). Measured correct 4.56 tok/s @128. Remaining CPU inventory: sliding/full attn scores+softmax (GPU wubu_vk_attn_ring + full-attn GPU exist dead -- check staging cost: host ring copy per call may dominate), msggate/messages/residual glue, sampling, plus submit-latency batching (norms/clips/convs now ~400 submits/token -- defer-span recording is the queued GPU fix).
