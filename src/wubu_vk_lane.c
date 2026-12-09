@@ -4340,7 +4340,7 @@ static void graph_ds_write_off(VkDescriptorSet ds, VkBuffer *bufs, const VkDevic
     VkWriteDescriptorSet wr[6];
     memset(wr, 0, sizeof wr);
     for (int i = 0; i < nbuf; ++i) {
-        dbi[i].buffer = bufs[i]; dbi[i].offset = offs[i]; dbi[i].range = VK_WHOLE_SIZE - offs[i];
+        dbi[i].buffer = bufs[i]; dbi[i].offset = offs[i]; dbi[i].range = VK_WHOLE_SIZE; /* sentinel stays whole: WHOLE-off wraps past maxStorageBufferRange (validation VUID-00333/00342, 2026-12-08) */
         wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
         wr[i].dstSet = ds; wr[i].dstBinding = (uint32_t) i; wr[i].dstArrayElement = 0;
         wr[i].descriptorCount = 1; wr[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;

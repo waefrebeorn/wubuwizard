@@ -986,3 +986,29 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
   wo reference diverges at 21.4 -- rec_bt vs wubu_vk_matvec kernel class, same accepted class as
   slice-7a's 1e-4 gate, not the conv leg). 232.5 us/op for the segment, one submit. Neighbours
   re-run green: prewo (1.14e-05), convstream bit-exact, layer bit-exact 167.5 us/op.
+- ONLINE RESEARCH 2026-12-08 (deferred barriers + descriptor costs, for slice 7 engine wiring):
+  (1) ggml-vulkan, Jeff Bolz (NVIDIA) GPU-mode talk (github.com/ggml-org/ggml): deferred barriers --
+  track which tensors are unsynced-written/read and only insert a barrier when a true WAR/RAW
+  hazard needs it; fusion alone gave +3-5% on MoE RTX 5090. Our graph records insert a global
+  barrier between EVERY op. Deferred-barrier tracking at record time is the named follow-up once
+  the layer assembly is wired in the engine (risk-bounded: needs a hazard table over recorded
+  buffers). (2) Blade paper (arXiv 2505.13642): removing 15 redundant barriers of 16 passes cut
+  GPU span 29% on RTX 5070. (3) Descriptor research (RDNA4 tuning docs, 2026): per-op descriptor
+  allocate+update ~5-10us on RDNA4; push descriptors avoid allocation but still cost the push;
+  our recorded CBs bind cached sets at replay (allocation at record) -- correct shape for replay,
+  and the record cost is exactly what token-graph removes from the per-token loop. (4) Validation
+  layers on slice 7d caught a real spec bug in graph_ds_write_off: range = VK_WHOLE_SIZE - off
+  wraps past maxStorageBufferRange for off>0 (VUID-00333/00342 x216). Fixed to the VK_WHOLE_SIZE
+  sentinel; all five graph gates re-run green after the fix (attnseg, convstream, layer, layer2
+  PASS; prewo exit 0 @1.14e-05).
+- SLICE 7d RESULT 2026-12-08: full sliding-layer decode assembly in ONE CB
+  (attn2_prewo -> gatemul -> sumx -> bt(wo) -> conv_stream -> addvec(h,conv) -> copy note:
+  post_conv residual res -> copy_into blocks[0] -> rmsnorm(blocks) -> mixattn ->
+  msggate(slot: res,mix) -> rmsnorm(ffn_norm,weighted)), gate tools/test_vk_graph_layer2.c
+  PASS both replays maxabs 1.431e-06 vs standalone-attn2 + immediate post entries, 341 us/op
+  one submit. Debug lesson sequestered: host-weight reseeding inside the reference loop
+  (patch-script replace-all hit every Cring restore) made the reference drift, not the graph;
+  bisected by instrumenting graph intermediates (res exact 5.7e-06, nr/mix exact, msggate
+  weight buffers vs host) before fixing. Remaining for whole-layer engine wiring: device KV
+  for sliding attention (M2 blocker), MoE guact/dn/escadd segment after the ffn rmsnorm, and
+  the full-attention layer variant.
