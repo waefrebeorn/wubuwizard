@@ -170,6 +170,20 @@ int wubu_vk_graph_rec_gatemul(vk_graph_t *g, uint64_t ab, uint64_t gb, uint64_t 
 int wubu_vk_graph_rec_addvec(vk_graph_t *g, uint64_t ab, uint64_t bb, uint64_t ob, int n);
 /* Recorded buffer copy (ring append): src[soff..] -> dst[doff..], bytes long. */
 int wubu_vk_graph_rec_copy(vk_graph_t *g, uint64_t sb, uint64_t soff, uint64_t db, uint64_t doff, size_t bytes);
+/* Append-form attn2 stopping before wo (slice 7a): emits attn_out for gatemul; wo via rec_bt. */
+int wubu_vk_graph_rec_attn2_prewo(vk_graph_t *g, int64_t tid_q, const void *rows_q, int ty_q,
+                                  int64_t tid_k, const void *rows_k, int ty_k,
+                                  int64_t tid_v, const void *rows_v, int ty_v,
+                                  int64_t tid_o, const void *rows_o, int ty_o, int n_orows,
+                                  const float *norm_w, const float *q_clip, float eps, int n_in,
+                                  int nh, int hd, int nkv, int gp, int cap, int conv_k,
+                                  const float *k_conv_w, const float *v_conv_w,
+                                  const float *K_hist, const float *V_hist,
+                                  const float *bias_host, const float *sink_host,
+                                  uint64_t xb_in, uint64_t *attn_out_buf);
+/* Append-form bt quantized matvec into open graph CB (entry-bound). */
+int wubu_vk_graph_rec_bt(vk_graph_t *g, int64_t tid, const void *rows, int ty, int n_rows, int n_in,
+                         uint64_t xb, uint64_t sb, uint64_t yb);
 #endif /* WUBU_VK_LANE_H */
 
 /* Q2_0 (ggml type 42) down projection: n experts, one f32 activation each, results written into ys[i]. Returns 0 on
