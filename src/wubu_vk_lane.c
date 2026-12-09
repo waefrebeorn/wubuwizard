@@ -5050,6 +5050,59 @@ int wubu_vk_l2clip(const float *x, const float *scale, int nh, int hd, float thr
     pthread_mutex_unlock(&g_vk_lane_mtx);
     return rc;
 }
+/* Argmax arena (argmax.comp): greedy first-occurrence pick over a logits row. */
+static struct {
+    VkDescriptorSetLayout dsl; VkDescriptorPool pool; VkDescriptorSet ds;
+    VkPipelineLayout pl; VkPipeline pipe;
+    VkBuffer xb, ob; VkDeviceMemory xbm, obm; float *xp; uint32_t *op;
+    int ready, failed;
+} AMX;
+static int amx_ready(void)
+{
+    if (AMX.ready) return 1;
+    if (AMX.failed) return 0;
+    if (!wubu_vk_ds_layout(&AMX.dsl, 2)) { AMX.failed = 1; return 0; }
+    if (!wubu_vk_kernel2("shaders/argmax.spv", AMX.dsl, 16, &AMX.pl, &AMX.pipe)) { AMX.failed = 1; return 0; }
+    VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 };
+    VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    dpi.maxSets = 1; dpi.poolSizeCount = 1; dpi.pPoolSizes = &ps;
+    if (vkCreateDescriptorPool(L.dev, &dpi, NULL, &AMX.pool) != VK_SUCCESS) { AMX.failed = 1; return 0; }
+    if (!wubu_vk_ds_make(AMX.pool, AMX.dsl, &AMX.ds)) { AMX.failed = 1; return 0; }
+    const VkMemoryPropertyFlags hp = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    if (!buf_make((VkDeviceSize) WUBU_STAGE_ELEMS * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, hp, 1, &AMX.xb, &AMX.xbm, (void **) &AMX.xp) ||
+        !buf_make(16, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, hp, 1, &AMX.ob, &AMX.obm, (void **) &AMX.op)) { AMX.failed = 1; return 0; }
+    { VkBuffer bufs[2] = { AMX.xb, AMX.ob }; wubu_vk_ds_pool_set(&AMX.pool, AMX.dsl, &AMX.ds, bufs, 2); }
+    AMX.ready = 1;
+    return 1;
+}
+static int wubu_vk_argmax_inner(const float *x, int n, int *out_idx)
+{
+    if (!wubu_vk_ready() || !act_ready() || !amx_ready()) return 0;
+    if (!x || n <= 0 || (size_t) n > (size_t) WUBU_STAGE_ELEMS) return 0;
+    memcpy(AMX.xp, x, sizeof(float) * (size_t) n);
+    struct { uint32_t n; } pc = { (uint32_t) n };
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    vkBeginCommandBuffer(A.cb, &bi);
+    vkCmdBindPipeline(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, AMX.pipe);
+    vkCmdBindDescriptorSets(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, AMX.pl, 0, 1, &AMX.ds, 0, NULL);
+    vkCmdPushConstants(A.cb, AMX.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc);
+    vkCmdDispatch(A.cb, 1u, 1u, 1u);
+    vkEndCommandBuffer(A.cb);
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1; si.pCommandBuffers = &A.cb;
+    vkResetFences(L.dev, 1, &A.fence);
+    ++g_vk_subs; if (vk_submit_locked(&si, A.fence) != VK_SUCCESS) return 0;
+    if (vk_counted_wait(L.dev, 1, &A.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return 0;
+    *out_idx = (int) AMX.op[0];
+    return 1;
+}
+int wubu_vk_argmax(const float *x, int n, int *out_idx)
+{
+    pthread_mutex_lock(&g_vk_lane_mtx);
+    const int rc = wubu_vk_argmax_inner(x, n, out_idx);
+    pthread_mutex_unlock(&g_vk_lane_mtx);
+    return rc;
+}
 /* Ring attention arena (attn_ring.comp) */
 static struct {
     VkDescriptorSetLayout dsl; VkDescriptorPool pool; VkDescriptorSet ds;

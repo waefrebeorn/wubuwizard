@@ -1,0 +1,28 @@
+// argmax.comp -- first-occurrence argmax over a logits row (greedy pick_token semantics):
+// strict '>' scan, lowest index wins ties, NaN never wins. One workgroup, strided scan +
+// shared-memory tree reduction of (value, index) pairs. Parity gate: tools/test_vk_argmax.c.
+#version 450
+#extension GL_ARB_separate_shader_objects : enable
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer X { float x[]; };
+layout(set = 0, binding = 1) buffer O { uint o[]; };
+layout(push_constant) uniform PC { uint n; } pc;
+shared float sv[256];
+shared uint si_[256];
+bool better(float v, uint i, float ov, uint oi) { return v > ov || (v == ov && i < oi); }
+void main() {
+    uint t = gl_LocalInvocationID.x;
+    float bv = -1e30;
+    uint bi = 0u;
+    for (uint i = t; i < pc.n; i += 256u) {
+        float v = x[i];
+        if (better(v, i, bv, bi)) { bv = v; bi = i; }
+    }
+    sv[t] = bv; si_[t] = bi;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (t < s && better(sv[t + s], si_[t + s], sv[t], si_[t])) { sv[t] = sv[t + s]; si_[t] = si_[t + s]; }
+        barrier();
+    }
+    if (t == 0u) o[0] = si_[0];
+}

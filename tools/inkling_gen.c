@@ -145,16 +145,26 @@ static int pick_cmp_desc(const void *a, const void *b) {
     const double wa = g_pick_w[*(const int *)a], wb = g_pick_w[*(const int *)b];
     return (wa < wb) - (wa > wb);
 }
+int wubu_vk_argmax(const float *x, int n, int *out_idx);
+void in2_stinky_die(const char *site, int ty);
 static unsigned long long g_rng = 0;
 static int pick_token(const float *logits, int V)
 {
     const char *te = getenv("IN2_TEMP");
     const double T = te ? atof(te) : 0.0;
-    if (!(T > 0.0)) {                       /* greedy: exact previous behaviour */
+    if (!(T > 0.0)) {                       /* greedy: GPU argmax kernel (test_vk_argmax PASS incl ties/NaN) */
+        if (!getenv("IN2_NO_GPU_ARGMAX")) {
+            int best = 0;
+            if (wubu_vk_argmax(logits, V, &best)) return best;
+            in2_stinky_die("gen:argmax", -1);
+        }
         int best = 0; float bv = -1e30f;
         for (int i = 0; i < V; ++i) if (logits[i] > bv) { bv = logits[i]; best = i; }
         return best;
     }
+    /* Temperature/top-p/top-k sampling still runs the host stack below: no GPU sampler kernel yet.
+     * GPU-or-die: crash loudly (oracle escape IN2_ALLOW_STINKY_CPU=1 keeps the old behaviour). */
+    in2_stinky_die("gen:temp_sampler(no GPU sampler kernel)", -1);
     if (!g_rng) { const char *se = getenv("IN2_SEED"); g_rng = se ? strtoull(se, NULL, 10) : 0x9E3779B97F4A7C15ULL; }
     /* Sampling stack (AestherML Qwen4 guidance: temp 0.6-1.0, top_p 0.95, top_k 20,
      * min_p 0.05-0.15, min_p never 0): temperature probs -> min_p relative filter

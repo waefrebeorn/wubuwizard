@@ -101,6 +101,7 @@ int wubu_vk_graph_record_attn(vk_graph_t *g, int64_t tid_q, const void *rows_q, 
                               const float *K_host, const float *V_host, const float *bias_host, const float *sink_host);
 /* GPU L2 clip (M2): in2_l2_clip semantics in-place per head row. 1=done, 0=declined. */
 int wubu_vk_l2clip(const float *x, const float *scale, int nh, int hd, float thr, int rows, float *out);
+int wubu_vk_argmax(const float *x, int n, int *out_idx);   /* greedy first-occurrence argmax; 1=done */
 /* GPU ring attention (M2): K/V addressed by (j % cap). 1=done, 0=declined. */
 int wubu_vk_attn_ring(const float *q, const float *Kring, const float *Vring, const float *bias, const float *sink,
                       int nh, int hd, int kdim, int nkey, int kvh_stride, int gp, int jlo, int ext, int cap, float *out);
