@@ -304,6 +304,7 @@ int wubu_vk_graph_rec_attn_ring_dgp(vk_graph_t *g, uint64_t qb, uint64_t kb, uin
 int wubu_vk_q20_group_m(int64_t id, const void *rows, int n_rows_total, int n_in,
                         const int *idx, int n_exps, int n_out, int n_pos,
                         const float *xs, float *ys, int ty);
+int wubu_vk_graph_rec_q20pack(vk_graph_t *g, uint64_t raw_, uint64_t out_, int rows, int nblk);
 int wubu_vk_q20_arena_init(int rows, int n_in); /* dn arena carve (7h): WUBU_VK_DN_ARENA_MB opt-in */
 int wubu_vk_q20_arena_ready(void);
 int wubu_vk_q20_arena_slot(int64_t key);

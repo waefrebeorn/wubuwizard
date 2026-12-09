@@ -2599,12 +2599,14 @@ typedef struct {
     VkBuffer stage; VkDeviceMemory stagem; unsigned char *stagep; /* thin-pack staging (mapped) */
     VkBuffer xbuf, obuf; VkDeviceMemory xm, om; float *xmap, *omap; /* activation/output staging (mapped) */
     VkCommandBuffer cb; VkFence fence;
-    VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe; VkDescriptorSet ds;
+    VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe; VkDescriptorSet ds; VkDescriptorSet pack_ds;
     struct { int64_t key; int32_t slot; } *tab; int tmask, nused;
     size_t slot_bytes, qbytes; int nslots, rows, n_in, nblk, ready, failed;
     long hits, misses, fills;
 } q20_arena_t;
 static q20_arena_t Q20A;
+static VkPipeline g_pipe_q20pack; static VkPipelineLayout g_pl_q20pack; static VkDescriptorSetLayout g_dsl_q20pack;
+static int q20pack_ready(void);
 int wubu_vk_q20_arena_ready(void) { return Q20A.ready; }
 void wubu_vk_q20_arena_stats(long *hits, long *misses, long *fills, int *slots_used, int *slots_total) {
     if (hits) *hits = Q20A.hits; if (misses) *misses = Q20A.misses; if (fills) *fills = Q20A.fills;
@@ -2638,6 +2640,18 @@ static int q20a_kernel_ready(void) {
     VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
     ai.descriptorPool = pool; ai.descriptorSetCount = 1; ai.pSetLayouts = &Q20A.dsl;
     if (vkAllocateDescriptorSets(L.dev, &ai, &Q20A.ds) != VK_SUCCESS) { Q20A.failed = 1; return 0; }
+    /* GPU-pack set (raw staging -> arena buf), same insert path as the graph helper below */
+    { static VkDescriptorPool ppool; static VkDescriptorSet pds;
+      if (!q20pack_ready()) { Q20A.failed = 1; return 0; }
+      VkDescriptorPoolSize psz2 = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 };
+      VkDescriptorPoolCreateInfo dp2 = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+      dp2.maxSets = 1; dp2.poolSizeCount = 1; dp2.pPoolSizes = &psz2;
+      if (!ppool && vkCreateDescriptorPool(L.dev, &dp2, NULL, &ppool) != VK_SUCCESS) { Q20A.failed = 1; return 0; }
+      VkDescriptorSetAllocateInfo ai2 = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+      ai2.descriptorPool = ppool; ai2.descriptorSetCount = 1; ai2.pSetLayouts = &g_dsl_q20pack;
+      if (!pds && vkAllocateDescriptorSets(L.dev, &ai2, &pds) != VK_SUCCESS) { Q20A.failed = 1; return 0; }
+      Q20A.pack_ds = pds;
+    }
     return 1;
 }
 int wubu_vk_q20_arena_init(int rows, int n_in) {
@@ -2728,6 +2742,50 @@ int wubu_vk_q20_arena_fill(int64_t key, const void *raw_slab) {
     if (Q20A.nused >= Q20A.nslots) return -1;   /* no eviction (Strata base policy) */
     const int rows = Q20A.rows, nblk = Q20A.nblk;
     const unsigned char *src = raw_slab;
+    /* GPU pack (default): CPU is only the DMA feeder (memcpy raw -> staging);
+     * pack dispatch writes the arena slot directly. Host loop is the fallback. */
+    if (!getenv("IN2_Q20A_HOSTPACK") && Q20A.pack_ds && g_pipe_q20pack) {
+        const size_t raw_bytes = (size_t) rows * (size_t) nblk * 18u;
+        memcpy(Q20A.stagep, src, raw_bytes);
+        const int slot = Q20A.nused;
+        { VkDescriptorBufferInfo dbi[2] = { { Q20A.stage, 0, VK_WHOLE_SIZE }, { Q20A.buf, 0, VK_WHOLE_SIZE } };
+          VkWriteDescriptorSet wr[2]; memset(wr, 0, sizeof wr);
+          for (int i = 0; i < 2; ++i) { wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; wr[i].dstSet = Q20A.pack_ds; wr[i].dstBinding = (uint32_t) i; wr[i].descriptorCount = 1; wr[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wr[i].pBufferInfo = &dbi[i]; }
+          vkUpdateDescriptorSets(L.dev, 2, wr, 0, NULL); }
+        vkResetCommandBuffer(Q20A.cb, 0);
+        VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+        vkBeginCommandBuffer(Q20A.cb, &bi);
+        vkCmdBindPipeline(Q20A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipe_q20pack);
+        vkCmdBindDescriptorSets(Q20A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_pl_q20pack, 0, 1, &Q20A.pack_ds, 0, NULL);
+        const uint32_t qoff = (uint32_t) ((size_t) slot * Q20A.slot_bytes / 4u);
+        const uint32_t soff = qoff + (uint32_t) (Q20A.qbytes / 4u);
+        { struct { uint32_t qoff, soff, nblk_, mode, n_items; } pc = { qoff, soff, (uint32_t) nblk, 0u, (uint32_t) (rows * nblk) };
+          vkCmdPushConstants(Q20A.cb, g_pl_q20pack, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc);
+          vkCmdDispatch(Q20A.cb, (pc.n_items + 255u) / 256u, 1, 1); }
+        { VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+          mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+          vkCmdPipelineBarrier(Q20A.cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL); }
+        { struct { uint32_t qoff, soff, nblk_, mode, n_items; } pc = { qoff, soff, (uint32_t) nblk, 1u, (uint32_t) (rows * (nblk / 2)) };
+          vkCmdPushConstants(Q20A.cb, g_pl_q20pack, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc);
+          vkCmdDispatch(Q20A.cb, (pc.n_items + 255u) / 256u, 1, 1); }
+        vkEndCommandBuffer(Q20A.cb);
+        VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+        si.commandBufferCount = 1; si.pCommandBuffers = &Q20A.cb;
+        vkResetFences(L.dev, 1, &Q20A.fence);
+        ++g_vk_subs;
+        if (vk_submit_locked(&si, Q20A.fence) == VK_SUCCESS &&
+            vk_counted_wait(L.dev, 1, &Q20A.fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS) {
+            uint32_t h = (uint32_t) (key * 0x9E3779B97F4A7C15ULL >> 32) ^ (uint32_t) key;
+            for (int i = 0; i < 16384; ++i) {
+                const int idx = (h + i) & Q20A.tmask;
+                if (Q20A.tab[idx].slot < 0) { Q20A.tab[idx].key = key; Q20A.tab[idx].slot = slot; break; }
+            }
+            Q20A.nused = slot + 1;
+            ++Q20A.fills;
+            return slot;
+        }
+        return -1;   /* GPU pack failed: decline (caller falls back) */
+    }
     unsigned char *qd = Q20A.stagep;
     uint32_t *sw = (uint32_t *) (Q20A.stagep + Q20A.qbytes);
     const int rb = nblk * 18;   /* raw Q2_0 row bytes: 18 B/block */
@@ -5907,6 +5965,50 @@ int wubu_vk_graph_rec_dense_m(vk_graph_t *g, int64_t tid, const void *rows, int 
           { (uint32_t) n_out, (uint32_t) e->nblk, 1u, 1u, (uint32_t) n_in, 0u, (uint32_t) n_out };
       vkCmdPushConstants(g->cb, L.plg, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
     vkCmdDispatch(g->cb, per, 1, 1);
+    return 1;
+}
+
+/* GPU q2_0 pack (Strata shape: pack on device). raw graph buffer -> packed graph buffer. */
+static int q20pack_ready(void) {
+    if (g_pipe_q20pack) return 1;
+    VkDescriptorSetLayoutBinding b[2];
+    for (int i = 0; i < 2; ++i) { b[i].binding = (uint32_t) i; b[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; b[i].descriptorCount = 1; b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT; b[i].pImmutableSamplers = NULL; }
+    VkDescriptorSetLayoutCreateInfo li = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+    li.bindingCount = 2; li.pBindings = b;
+    if (vkCreateDescriptorSetLayout(L.dev, &li, NULL, &g_dsl_q20pack) != VK_SUCCESS) return 0;
+    VkPushConstantRange r = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 20 };
+    VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+    pli.setLayoutCount = 1; pli.pSetLayouts = &g_dsl_q20pack; pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &r;
+    if (vkCreatePipelineLayout(L.dev, &pli, NULL, &g_pl_q20pack) != VK_SUCCESS) return 0;
+    VkShaderModule sh = load_spv("shaders/q20_pack.spv");
+    if (sh == VK_NULL_HANDLE) return 0;
+    VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+    cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; cpi.stage.module = sh; cpi.stage.pName = "main";
+    cpi.layout = g_pl_q20pack;
+    if (vkCreateComputePipelines(L.dev, VK_NULL_HANDLE, 1, &cpi, NULL, &g_pipe_q20pack) != VK_SUCCESS) return 0;
+    vkDestroyShaderModule(L.dev, sh, NULL);
+    return 1;
+}
+int wubu_vk_graph_rec_q20pack(vk_graph_t *g, uint64_t raw_, uint64_t out_, int rows, int nblk) {
+    if (!g || !g->cb || !wubu_vk_ready() || rows <= 0 || nblk <= 0 || (nblk & 1)) return 0;
+    if (!q20pack_ready()) return 0;
+    VkDescriptorSet ds;
+    if (!graph_ds_alloc(g, g_dsl_q20pack, &ds)) return 0;
+    { VkBuffer bufs[2] = { (VkBuffer)(uintptr_t) raw_, (VkBuffer)(uintptr_t) out_ };
+      graph_ds_write(ds, bufs, 2); }
+    const uint32_t qbytes_words = (uint32_t) (rows * nblk * 4);   /* 16 B/block = 4 words */
+    vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipe_q20pack);
+    vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_pl_q20pack, 0, 1, &ds, 0, NULL);
+    { struct { uint32_t qoff, soff, nblk_, mode, n_items; } pc =
+          { 0u, qbytes_words, (uint32_t) nblk, 0u, (uint32_t) (rows * nblk) };
+      vkCmdPushConstants(g->cb, g_pl_q20pack, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc);
+      vkCmdDispatch(g->cb, (pc.n_items + 255u) / 256u, 1, 1); }
+    graph_barrier(g->cb);
+    { struct { uint32_t qoff, soff, nblk_, mode, n_items; } pc =
+          { 0u, qbytes_words, (uint32_t) nblk, 1u, (uint32_t) (rows * (nblk / 2)) };
+      vkCmdPushConstants(g->cb, g_pl_q20pack, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc);
+      vkCmdDispatch(g->cb, (pc.n_items + 255u) / 256u, 1, 1); }
     return 1;
 }
 

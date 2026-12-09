@@ -44,7 +44,7 @@ int in2_moe_gpu_gate_up(gguf_ctx *ctx, wubu_in2_tensor_t *t, int64_t elem_off, c
                                int nb, int n_out, int d, float *G, int ty)
 {
     if (!wubu_cuda_resident_iq2_matvec) return -1;
-    if (!getenv("IN2_MOE_GPU")) return -1;
+    if (getenv("IN2_NO_MOE_GPU")) return -1; /* GPU-first default (2026-12-09): CUDA-resident gu attempted always, CPU only on decline */
     if (ty != 16 || d <= 0 || in2_blk_elems(ty) <= 0 || (d % in2_blk_elems(ty)) || nb < 1) return -1;
     const int64_t rb = gguf_raw_size(ty, d);
     const unsigned char *base = wubu_inkling2_map_ptr(ctx, t);
@@ -287,7 +287,7 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                             free(ref);
                         }
                     }
-                } else if (getenv("IN2_MOE_GPU") &&
+                } else if (!getenv("IN2_NO_MOE_GPU") &&
                     in2_moe_gpu_gate_up(ctx, &L->gate_up, (int64_t)e * 2 * DFF * d, x + (size_t)t * d, 1, 2 * DFF, d, gk,
                                         L->gate_up.info ? L->gate_up.info->ggml_type : -1) == 0) {
                     /* the card produced gk */

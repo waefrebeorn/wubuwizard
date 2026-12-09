@@ -1671,3 +1671,24 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
 - PIVOT rationale: even fixed, CB-body parity caps WT at ~9.5 tok/s (step8 immediates dominate).
   Bigger measured lever: IMM step8 = 75ms/tok (83% of forward). Next: deferred-immediate waits
   in in2_dn chain_visit (submit gu+dn+escadd back-to-back, one wait per visit).
+
+### 2026-12-09 Strata tiers + GPU pack (arena fill) + tn42 grouped-dn thrash diagnosis
+- Strata DETAILS.md (their mono design): expert PROFILE ranks hot experts -> VRAM tier;
+  pinned RAM copy read over PCIe (tier 1); CPU pool for misses overlapped (session pre/post
+  doorbell); adaptive swaps follow conversation. Exact tokens by default; drop/substitute
+  (tail-skip) is opt-in only. Model here is 8.49GB > 8GB VRAM, so all-resident is impossible.
+- tn42 grouped dn from in2_moe (iq_group_union AND q20_group_m): 0.71 tok/s, diverges @6-10.
+  Root cause: whole-tensor upload into pinned iq cache (95MB/layer x 24 dn tensors) thrashes
+  eviction -> re-upload per visit. Per-expert CPU path reads mmap (page cache) = no upload.
+  REVERTED both attempts; tn40 union path (IN2_DN_LANE) unchanged.
+- GPU PACK landed: shaders/q20_pack.comp (raw 18B blocks -> arena quants + f16 scale pairs,
+  byte-exact vs host loop, test_vk_q20pack PASS mismatches=0), lane rec_q20pack graph helper,
+  arena_fill GPU branch (CPU = memcpy raw->staging DMA feeder only, pack dispatch writes slot
+  directly; IN2_Q20A_HOSTPACK escapes to host loop). Arena @512 with GPU pack: 10.98 vs base
+  11.49 tok/s (host-pack arena was 9.69-10.22): closer, still negative = hit-rate bound
+  (fill-on-miss during decode; Strata preloads hot tier from profile at startup).
+- rec_dense_m probe remains parked-broken (exec parity, wrong values). IN2_MOE_GPU (CUDA-resident
+  gu) flipped default-on (decline-safe, IN2_NO_MOE_GPU escapes); IDS identical.
+- NEXT (Strata-faithful): profile-based VRAM preload (harvest expert popularity at load/first
+  visits -> fill arena hot set before decode) + pinned-RAM tier (GPU-pack into pinned buffers,
+  zero-copy grouped reads) for the cold set; CPU pool only overlapped misses (existing split machinery).

@@ -1,0 +1,39 @@
+#version 450
+// q20_pack.comp -- GPU pack of a raw Q2_0 slab into arena layout (Strata shape: pack on
+// device, resident slabs, no host pack loop). Raw block = 18 B: f16 d + 16 B quants.
+// Arena slot = quants (16 B/block, uvec4 per block) followed by scale pairs
+// (one u32 per block pair: h0 | h1<<16), exactly wubu_vk_q20_arena_fill's host layout.
+// mode 0: thread per block -> quants. mode 1: thread per block-pair -> scale word.
+// push: { qoff_words, soff_words, nblk, mode, n_items }
+
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) readonly buffer Raw { uint raw[]; };
+layout(set = 0, binding = 1) writeonly buffer Dst { uint dst[]; };
+
+layout(push_constant) uniform PC { uint qoff, soff, nblk, mode, n_items; } pc;
+
+uint get32(uint byteoff) {
+    uint w = byteoff >> 2;
+    uint sh = (byteoff & 3u) * 8u;
+    uint lo = raw[w] >> sh;
+    uint hi = sh == 0u ? 0u : (raw[w + 1u] << (32u - sh));
+    return lo | hi;
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n_items) return;
+    if (pc.mode == 0u) {
+        uint off = i * 18u + 2u;                    /* quants start past the f16 d */
+        dst[pc.qoff + i * 4u + 0u] = get32(off);
+        dst[pc.qoff + i * 4u + 1u] = get32(off + 4u);
+        dst[pc.qoff + i * 4u + 2u] = get32(off + 8u);
+        dst[pc.qoff + i * 4u + 3u] = get32(off + 12u);
+    } else {
+        uint b0 = i * 2u;
+        uint h0 = get32(b0 * 18u) & 0xFFFFu;
+        uint h1 = get32((b0 + 1u) * 18u) & 0xFFFFu;
+        dst[pc.soff + i] = h0 | (h1 << 16);
+    }
+}
