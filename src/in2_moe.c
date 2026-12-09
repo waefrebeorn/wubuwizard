@@ -1725,8 +1725,11 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
              * takes the experts the card did NOT take; then collect, then finish the card's experts with their activation
              * and down projection. Splitting the visit in half is what makes the card's latency invisible instead of eight
              * idle threads -- with IN2_VK_SPLIT unset this is exactly one pass over all `got` experts, as before. */
-            const int dn_defer = !chain_done && !g_mv_on && !q2b && getenv("IN2_DN_LANE") != NULL &&
-                                   L->down.info && L->down.info->ggml_type == 40 && got >= 1 && got <= 64;
+            /* dn arena (7h): ty42 Q2_0 down slabs resident in the carved arena; resident experts GPU, rest CPU. */
+            const int arena_on = getenv("IN2_DN_ARENA") != NULL && L->down.info && L->down.info->ggml_type == 42 &&
+                                 got >= 1 && got <= 8 && wubu_vk_q20_arena_init(d, DFF);
+            const int dn_defer = !chain_done && !g_mv_on && !q2b && L->down.info && got >= 1 && got <= 64 &&
+                                   ((getenv("IN2_DN_LANE") != NULL && L->down.info->ggml_type == 40) || arena_on);
             g_dn_defer = dn_defer;
             const in2_moe_xargs xa = { ctx, L, idx, got, d, DFF, q2b, il, (int64_t) t, x, g, act, eo, gs };
             const int card_n = grp_ok ? in2_moe_card_n : 0;
@@ -1763,10 +1766,38 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                 int epos[64];
                 for (int k = 0; k < got; ++k) epos[k] = k;
                 int okb = 0;
-                if (vbase && wubu_vk_iq_group_union(L->down.file_offset, vbase, 40, (int) vrows, DFF, idx, epos, got, got, d, act, eo)) okb = 1;
-                if (!okb) {
-                    for (int k = 0; k < got; ++k)
+                if (arena_on && vbase) {
+                    /* Strata Phase-3 shape: resident slabs dispatch on GPU (one CB, one submit per visit),
+                     * misses fill-or-CPU. Fill is thin-pack + staged copy (~0.56ms steady), bounded by arena slots. */
+                    static float *s_act, *s_eo;
+                    if (!s_act) { s_act = malloc(sizeof(float) * 8 * DFF); s_eo = malloc(sizeof(float) * 8 * d); }
+                    const size_t slab_bytes = (size_t) d * (DFF / 64) * 18;
+                    int64_t keys2[8]; int resi[8]; int nres = 0;
+                    for (int k = 0; k < got; ++k) {
+                        const int64_t key = ((int64_t) L->down.file_offset << 8) | (int64_t) (idx[k] & 0xff);
+                        int sl = wubu_vk_q20_arena_slot(key);
+                        if (sl < 0) sl = wubu_vk_q20_arena_fill(key, vbase + (size_t) idx[k] * slab_bytes);
+                        if (sl >= 0) { keys2[nres] = key; resi[nres] = k; ++nres; }
+                    }
+                    int resmask = 0;
+                    if (nres > 0) {
+                        for (int i2 = 0; i2 < nres; ++i2) memcpy(s_act + (size_t) i2 * DFF, act + (size_t) resi[i2] * DFF, sizeof(float) * DFF);
+                        if (wubu_vk_q20_arena_run(keys2, s_act, s_eo, nres)) {
+                            for (int i2 = 0; i2 < nres; ++i2) { memcpy(eo + (size_t) resi[i2] * d, s_eo + (size_t) i2 * d, sizeof(float) * d); resmask |= 1 << resi[i2]; }
+                            okb = 1;
+                        }
+                    }
+                    for (int k = 0; k < got; ++k) {
+                        if (resmask & (1 << k)) continue;
                         if (in2_matvec_quant(ctx, &L->down, (int64_t) idx[k] * d * DFF, act + (size_t) k * DFF, d, DFF, eo + (size_t) k * d) != WUBU_INKLING2_OK) bad = 1;
+                    }
+                    (void) okb;
+                } else {
+                    if (vbase && wubu_vk_iq_group_union(L->down.file_offset, vbase, 40, (int) vrows, DFF, idx, epos, got, got, d, act, eo)) okb = 1;
+                    if (!okb) {
+                        for (int k = 0; k < got; ++k)
+                            if (in2_matvec_quant(ctx, &L->down, (int64_t) idx[k] * d * DFF, act + (size_t) k * DFF, d, DFF, eo + (size_t) k * d) != WUBU_INKLING2_OK) bad = 1;
+                    }
                 }
             }
             /* Chain parity gate: the CPU path for the same expert/position/weights is the oracle. Walk every expert

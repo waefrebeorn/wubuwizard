@@ -704,6 +704,7 @@ long wubu_vk_rows_ty[64];
 static size_t L_res_bytes;
 static size_t L_pool_bytes[3]; /* 0 legacy/expert union, 1 dense, 2 expert slabs (2026-12-09) */
 static long g_evict_pool[3];   /* evictions per pool (cyclic-thrash detector) */
+static size_t g_q20_arena_bytes; /* dn arena carve, deducted from pool budgets (7h) */
 static unsigned long long g_lru_tick;
 static size_t cache_budget(void);
 /* Two-pool residency (llama.cpp MoE-cache lesson: dense weights resident FIRST, experts spill).
@@ -729,7 +730,8 @@ static size_t slab_pool_bytes(void) { /* pool 2: expert slabs (ty42 down), own b
     return d;
 }
 static size_t pool_budget(int pool) {
-    const size_t total = cache_budget();
+    size_t total = cache_budget();
+    if (total > g_q20_arena_bytes) total -= g_q20_arena_bytes; /* arena carve comes off the top (7h) */
     const size_t dense = dense_pool_bytes();
     const size_t slab = slab_pool_bytes();
     if (pool == 1) return dense < total ? dense : total;
@@ -1646,6 +1648,7 @@ int wubu_vk_iq_prefetch(int64_t id, const void *rows, int ty, int n_rows, int n_
     return prefetch_enqueue(id, rows, ty, n_rows, n_in);
 }
 static entry *cache_upload_iq_inner(int64_t id, const void *rows, int ty, int n_rows, int n_in, int async) {
+    const double _ut0 = vk_now(); double _ut1 = _ut0, _ut3 = _ut0; /* UPTIME segments (IN2_UP_TIME) */
     const int slot = iq_slot(ty);
     if (slot < 0) return NULL;
     const int W = IQ_WORDS(slot), BB = IQ_BLK(slot), nb256 = n_in / IQ_ELEMS(slot);
@@ -1663,11 +1666,13 @@ static entry *cache_upload_iq_inner(int64_t id, const void *rows, int ty, int n_
     {   entry *hit = cache_get_inner(id);
         if (hit) { hit->lru_tick = ++g_lru_tick; pthread_mutex_unlock(&g_cache_mtx); return hit; } }
     if (!evict_make_room(wbytes + sbytes, pool_of_ty(ty))) { pthread_mutex_unlock(&g_cache_mtx); return NULL; } /* pool 2 for ty42 slabs when enabled (2026-12-09) */
+    _ut1 = vk_now();
     pthread_mutex_unlock(&g_cache_mtx);
     VkBuffer sw = VK_NULL_HANDLE, sws = VK_NULL_HANDLE;
     VkDeviceMemory swm = VK_NULL_HANDLE, swsm = VK_NULL_HANDLE;
     void *swmap = NULL, *swsmap = NULL;
     if (!stage_begin(wbytes, sbytes, &sw, &swm, &swmap, &sws, &swsm, &swsmap)) return NULL;
+    const double _ut2 = vk_now();
     int32_t *pw = swmap;   /* repack writes straight into staging: no malloc, no extra memcpy pass */
     float *ps = swsmap;
     const unsigned char *base = rows;
@@ -1714,6 +1719,7 @@ static entry *cache_upload_iq_inner(int64_t id, const void *rows, int ty, int n_
         fprintf(stderr, "UP40 slot=%d W=%d BB=%d nbblk=%d dstride=%d pw0=%08x pw1=%08x ps0=%g ps1=%g ps2=%g ps3=%g\n",
                 slot, W, BB, nb256, dstride, (unsigned) pw[0], (unsigned) pw[1],
                 (double) ps[0], (double) ps[1], (double) ps[2], (double) ps[3]); } }
+    _ut3 = vk_now();
     /* Lock segment 2: re-check (a racing thread may have uploaded this id while we packed),
      * then finish under the lock exactly as before. */
     pthread_mutex_lock(&g_cache_mtx);
@@ -1727,6 +1733,9 @@ static entry *cache_upload_iq_inner(int64_t id, const void *rows, int ty, int n_
     if (getenv("IN2_CHAIN_SLAB_DBG") && ty == 42) fprintf(stderr, "PACKDBG id=%lld rows=%d pw0=%08x pw1=%08x ps0=%g\n", (long long) id, n_rows, (unsigned) pw[0], (unsigned) pw[1], (double) ps[0]);
     const double up0 = vk_now();
     entry *e = stage_finish(id, ty, n_rows, n_in, nb256, sw, swm, sws, swsm, wbytes, sbytes, NULL, pool_of_ty(ty), async);   /* iq uploads: ty42 slabs -> pool 2 when WUBU_VK_SLAB_MB set */
+    if (getenv("IN2_UP_TIME") && ty == 42) { static double a_ev, a_st, a_pk, a_fn; static int n_; ++n_;
+        a_ev += _ut1 - _ut0; a_st += _ut2 - _ut1; a_pk += _ut3 - _ut2; a_fn += vk_now() - _ut3;
+        fprintf(stderr, "UPTIME %d evict=%.3f stage=%.3f pack=%.3f finish=%.3f ms\n", n_, a_ev/n_*1e3, a_st/n_*1e3, a_pk/n_*1e3, a_fn/n_*1e3); }
     L.iq_upload_s += vk_now() - up0;
     if (!e) { pthread_mutex_unlock(&g_cache_mtx); return NULL; }
     e->nb256 = nb256;
@@ -1940,6 +1949,8 @@ int wubu_vk_iq_group(int64_t id, const void *rows, int ty, int n_rows_total, int
                 g_iq_wait / (double) g_iq_calls * 1e6);
         fprintf(stderr, "VKEXPS   inits=%ld hits=%ld\n", g_vk_inits, L.hits);
         fprintf(stderr, "VKEXPS   subs=%ld waits=%ld blocked=%.1fms\n", g_vk_subs, g_vk_waits, g_vk_wait_us / 1e3);
+        { long ah=0, am=0, af=0; int asu=0, ast=0; wubu_vk_q20_arena_stats(&ah, &am, &af, &asu, &ast);
+          if (ast || ah || am) fprintf(stderr, "VKEXPS   arena hits=%ld misses=%ld fills=%ld slots=%d/%d\n", ah, am, af, asu, ast); }
         if (g_ts_n) fprintf(stderr, "TSPROBE n=%ld total=%.4f s mean=%.2f us/dispatch\n",
                             g_ts_n, g_ts_ns / 1e9, g_ts_ns / 1e3 / (double) g_ts_n);
         fprintf(stderr, "VKEXPS   ready=%.1f getenv=%.1f\n",
@@ -2574,6 +2585,219 @@ int wubu_vk_q20_group(int64_t id, const void *rows, int n_rows_total, int n_in,
     t_iq_hold = 0;
     pthread_mutex_unlock(&g_vk_lane_mtx);
     return rc;
+}
+
+
+/* ============================================================
+ * dn arena (7h): Strata expert-cache shape for ty42 Q2_0 down slabs.
+ * ONE carved device buffer; a slab is an offset (slot). Residency table
+ * key->slot, NO eviction (Strata base policy): first-come fills, the rest
+ * stay CPU misses. Fill = thin pack (strided memcpy) + one staged copy.
+ * Slots are uniform size (dn slabs are one shape per model). */
+typedef struct {
+    VkBuffer buf; VkDeviceMemory mem;          /* carved arena (device-local) */
+    VkBuffer stage; VkDeviceMemory stagem; unsigned char *stagep; /* thin-pack staging (mapped) */
+    VkBuffer xbuf, obuf; VkDeviceMemory xm, om; float *xmap, *omap; /* activation/output staging (mapped) */
+    VkCommandBuffer cb; VkFence fence;
+    VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe; VkDescriptorSet ds;
+    struct { int64_t key; int32_t slot; } *tab; int tmask, nused;
+    size_t slot_bytes, qbytes; int nslots, rows, n_in, nblk, ready, failed;
+    long hits, misses, fills;
+} q20_arena_t;
+static q20_arena_t Q20A;
+int wubu_vk_q20_arena_ready(void) { return Q20A.ready; }
+void wubu_vk_q20_arena_stats(long *hits, long *misses, long *fills, int *slots_used, int *slots_total) {
+    if (hits) *hits = Q20A.hits; if (misses) *misses = Q20A.misses; if (fills) *fills = Q20A.fills;
+    if (slots_used) *slots_used = Q20A.nused; if (slots_total) *slots_total = Q20A.nslots;
+}
+static int q20a_kernel_ready(void) {
+    if (Q20A.pipe) return 1;
+    if (Q20A.failed) return 0;
+    VkDescriptorSetLayoutBinding b[4];
+    for (int i = 0; i < 4; ++i) { b[i].binding = (uint32_t) i; b[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; b[i].descriptorCount = 1; b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT; b[i].pImmutableSamplers = NULL; }
+    VkDescriptorSetLayoutCreateInfo li = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+    li.bindingCount = 4; li.pBindings = b;
+    if (vkCreateDescriptorSetLayout(L.dev, &li, NULL, &Q20A.dsl) != VK_SUCCESS) { Q20A.failed = 1; return 0; }
+    VkPushConstantRange r = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 24 };
+    VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+    pli.setLayoutCount = 1; pli.pSetLayouts = &Q20A.dsl; pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &r;
+    if (vkCreatePipelineLayout(L.dev, &pli, NULL, &Q20A.pl) != VK_SUCCESS) { Q20A.failed = 1; return 0; }
+    VkShaderModule sh = load_spv("shaders/q2_0_arena.spv");
+    if (sh == VK_NULL_HANDLE) { Q20A.failed = 1; return 0; }
+    VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+    cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; cpi.stage.module = sh; cpi.stage.pName = "main";
+    cpi.layout = Q20A.pl;
+    if (vkCreateComputePipelines(L.dev, VK_NULL_HANDLE, 1, &cpi, NULL, &Q20A.pipe) != VK_SUCCESS) { Q20A.failed = 1; return 0; }
+    vkDestroyShaderModule(L.dev, sh, NULL);
+    static VkDescriptorPool pool;
+    VkDescriptorPoolSize psz = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 4 };
+    VkDescriptorPoolCreateInfo dp = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    dp.maxSets = 1; dp.poolSizeCount = 1; dp.pPoolSizes = &psz;
+    if (!pool && vkCreateDescriptorPool(L.dev, &dp, NULL, &pool) != VK_SUCCESS) { Q20A.failed = 1; return 0; }
+    VkDescriptorSetAllocateInfo ai = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+    ai.descriptorPool = pool; ai.descriptorSetCount = 1; ai.pSetLayouts = &Q20A.dsl;
+    if (vkAllocateDescriptorSets(L.dev, &ai, &Q20A.ds) != VK_SUCCESS) { Q20A.failed = 1; return 0; }
+    return 1;
+}
+int wubu_vk_q20_arena_init(int rows, int n_in) {
+    if (Q20A.ready) return (Q20A.rows == rows && Q20A.n_in == n_in) ? 1 : 0;
+    if (Q20A.failed || rows <= 0 || n_in <= 0 || (n_in % 64) || ((n_in / 64) & 1)) return 0;
+    const char *ev = getenv("WUBU_VK_DN_ARENA_MB");
+    const size_t want = ev ? (size_t) atoll(ev) * 1024u * 1024u : 0;
+    if (!want) return 0;   /* opt-in */
+    if (!wubu_vk_ready() || !q20a_kernel_ready()) { Q20A.failed = 1; return 0; }
+    const int nblk = n_in / 64;
+    const size_t qbytes = (size_t) rows * (size_t) nblk * 16u;
+    const size_t slot_bytes = (qbytes + (size_t) rows * (size_t) (nblk / 2) * 4u + 15u) & ~(size_t) 15u;
+    const int nslots = (int) (want / slot_bytes);
+    if (nslots < 16) return 0;
+    const size_t abytes = (size_t) nslots * slot_bytes;
+    pthread_mutex_lock(&g_vk_lane_mtx);
+    int ok = buf_make(abytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                      VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &Q20A.buf, &Q20A.mem, NULL);
+    ok = ok && buf_make(slot_bytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1,
+                        &Q20A.stage, &Q20A.stagem, (float **) &Q20A.stagep);
+    ok = ok && buf_make((size_t) VK_LANE_MAX_EXPS * (size_t) n_in * 4u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1,
+                        &Q20A.xbuf, &Q20A.xm, &Q20A.xmap);
+    ok = ok && buf_make((size_t) VK_LANE_MAX_EXPS * (size_t) rows * 4u, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT,
+                        VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1,
+                        &Q20A.obuf, &Q20A.om, &Q20A.omap);
+    if (getenv("IN2_Q20A_DBG")) fprintf(stderr, "Q20A ckpt bufs ok=%d qfam=%u\n", ok, L.qfam);
+    if (ok) {
+        static VkCommandPool pool;
+        VkCommandPoolCreateInfo cpi = { VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO };
+        cpi.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+        cpi.queueFamilyIndex = L.qfam;
+        if (!pool) ok = vkCreateCommandPool(L.dev, &cpi, NULL, &pool) == VK_SUCCESS;
+        if (ok) {
+            VkCommandBufferAllocateInfo cai = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO };
+            cai.commandPool = pool; cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY; cai.commandBufferCount = 1;
+            ok = vkAllocateCommandBuffers(L.dev, &cai, &Q20A.cb) == VK_SUCCESS;
+        }
+        if (getenv("IN2_Q20A_DBG")) fprintf(stderr, "Q20A ckpt pool+cb ok=%d\n", ok);
+        VkFenceCreateInfo fi = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+        ok = ok && vkCreateFence(L.dev, &fi, NULL, &Q20A.fence) == VK_SUCCESS;
+    }
+    pthread_mutex_unlock(&g_vk_lane_mtx);
+    if (!ok) { Q20A.failed = 1; return 0; }
+    Q20A.tab = calloc(16384, sizeof(*Q20A.tab));
+    if (!Q20A.tab) { Q20A.failed = 1; return 0; }
+    for (int i = 0; i < 16384; ++i) Q20A.tab[i].slot = -1;
+    Q20A.tmask = 16383;
+    Q20A.slot_bytes = slot_bytes; Q20A.qbytes = qbytes; Q20A.nslots = nslots;
+    Q20A.rows = rows; Q20A.n_in = n_in; Q20A.nblk = nblk;
+    g_q20_arena_bytes = abytes;
+    if (getenv("IN2_Q20A_DBG")) fprintf(stderr, "Q20A ckpt fence+tab ok\n");
+    /* descriptors: whole arena bound twice (quants view + scale view), x, y */
+    VkDescriptorBufferInfo dbi[4] = {0};
+    dbi[0].buffer = Q20A.buf; dbi[0].offset = 0; dbi[0].range = abytes;
+    dbi[1].buffer = Q20A.buf; dbi[1].offset = 0; dbi[1].range = abytes;
+    dbi[2].buffer = Q20A.xbuf; dbi[2].offset = 0; dbi[2].range = VK_WHOLE_SIZE;
+    dbi[3].buffer = Q20A.obuf; dbi[3].offset = 0; dbi[3].range = VK_WHOLE_SIZE;
+    VkWriteDescriptorSet wr[4] = {0};
+    if (getenv("IN2_Q20A_DBG")) fprintf(stderr, "Q20A ckpt ds=%p buf=%p x=%p o=%p\n", (void*) Q20A.ds, (void*) Q20A.buf, (void*) Q20A.xbuf, (void*) Q20A.obuf);
+    for (int i = 0; i < 4; ++i) { wr[i].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET; wr[i].dstSet = Q20A.ds; wr[i].dstBinding = (uint32_t) i; wr[i].descriptorCount = 1; wr[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; wr[i].pBufferInfo = &dbi[i]; }
+    vkUpdateDescriptorSets(L.dev, 4, wr, 0, NULL);
+    Q20A.ready = 1;
+    if (getenv("IN2_VK_DEBUG")) fprintf(stderr, "q20 arena: %d slots x %zu B = %.0f MB\n", nslots, slot_bytes, abytes / 1e6);
+    return 1;
+}
+static int q20a_slot_of(int64_t key) {
+    if (!Q20A.tab) return -1;
+    uint32_t h = (uint32_t) (key * 0x9E3779B97F4A7C15ULL >> 32) ^ (uint32_t) key;
+    for (int i = 0; i < 16384; ++i) {
+        const int idx = (h + i) & Q20A.tmask;
+        if (Q20A.tab[idx].slot < 0) return -1;
+        if (Q20A.tab[idx].key == key) return Q20A.tab[idx].slot;
+    }
+    return -1;
+}
+int wubu_vk_q20_arena_slot(int64_t key) {
+    if (!Q20A.ready) return -1;
+    const int s = q20a_slot_of(key);
+    if (s >= 0) ++Q20A.hits; else ++Q20A.misses;
+    return s;
+}
+int wubu_vk_q20_arena_fill(int64_t key, const void *raw_slab) {
+    if (!Q20A.ready || !raw_slab) return -1;
+    const int have = q20a_slot_of(key);
+    if (have >= 0) return have;
+    if (Q20A.nused >= Q20A.nslots) return -1;   /* no eviction (Strata base policy) */
+    const int rows = Q20A.rows, nblk = Q20A.nblk;
+    const unsigned char *src = raw_slab;
+    unsigned char *qd = Q20A.stagep;
+    uint32_t *sw = (uint32_t *) (Q20A.stagep + Q20A.qbytes);
+    const int rb = nblk * 18;   /* raw Q2_0 row bytes: 18 B/block */
+    #pragma omp parallel for schedule(static) if (rows > 512)
+    for (int r = 0; r < rows; ++r) {
+        const unsigned char *srow = src + (size_t) r * rb;
+        unsigned char *drow = qd + (size_t) r * nblk * 16;
+        for (int b = 0; b < nblk; ++b) memcpy(drow + (size_t) b * 16, srow + (size_t) b * 18 + 2, 16);
+        uint32_t *srow_w = sw + (size_t) r * (nblk / 2);
+        for (int wb = 0; wb < nblk / 2; ++wb) {
+            uint16_t h0, h1;
+            memcpy(&h0, srow + (size_t) (2 * wb) * 18, 2);
+            memcpy(&h1, srow + (size_t) (2 * wb + 1) * 18, 2);
+            srow_w[wb] = (uint32_t) h0 | ((uint32_t) h1 << 16);
+        }
+    }
+    const int slot = Q20A.nused;
+    vkResetCommandBuffer(Q20A.cb, 0);
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    vkBeginCommandBuffer(Q20A.cb, &bi);
+    VkBufferCopy cp = { 0, (VkDeviceSize) slot * Q20A.slot_bytes, Q20A.slot_bytes };
+    vkCmdCopyBuffer(Q20A.cb, Q20A.stage, Q20A.buf, 1, &cp);
+    vkEndCommandBuffer(Q20A.cb);
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1; si.pCommandBuffers = &Q20A.cb;
+    vkResetFences(L.dev, 1, &Q20A.fence);
+    ++g_vk_subs;
+    if (vk_submit_locked(&si, Q20A.fence) != VK_SUCCESS) return -1;
+    if (vk_counted_wait(L.dev, 1, &Q20A.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return -1;
+    /* insert into residency table */
+    uint32_t h = (uint32_t) (key * 0x9E3779B97F4A7C15ULL >> 32) ^ (uint32_t) key;
+    for (int i = 0; i < 16384; ++i) {
+        const int idx = (h + i) & Q20A.tmask;
+        if (Q20A.tab[idx].slot < 0) { Q20A.tab[idx].key = key; Q20A.tab[idx].slot = slot; break; }
+    }
+    Q20A.nused = slot + 1;
+    ++Q20A.fills;
+    return slot;
+}
+int wubu_vk_q20_arena_run(const int64_t *keys, const float *act, float *eo, int got) {
+    if (!Q20A.ready || got < 1 || got > VK_LANE_MAX_EXPS) return 0;
+    int slots[VK_LANE_MAX_EXPS];
+    for (int i = 0; i < got; ++i) { slots[i] = q20a_slot_of(keys[i]); if (slots[i] < 0) return 0; }
+    memcpy(Q20A.xmap, act, sizeof(float) * (size_t) got * Q20A.n_in);
+    vkResetCommandBuffer(Q20A.cb, 0);
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    vkBeginCommandBuffer(Q20A.cb, &bi);
+    vkCmdBindPipeline(Q20A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, Q20A.pipe);
+    vkCmdBindDescriptorSets(Q20A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, Q20A.pl, 0, 1, &Q20A.ds, 0, NULL);
+    for (int i = 0; i < got; ++i) {
+        struct { uint32_t qoff, soff, n_rows, nblk, ybase, xoff; } pc;
+        pc.qoff = (uint32_t) ((size_t) slots[i] * Q20A.slot_bytes / 16u);
+        pc.soff = (uint32_t) (((size_t) slots[i] * Q20A.slot_bytes + Q20A.qbytes) / 4u);
+        pc.n_rows = (uint32_t) Q20A.rows; pc.nblk = (uint32_t) Q20A.nblk;
+        pc.ybase = (uint32_t) ((size_t) i * Q20A.rows);
+        pc.xoff = (uint32_t) ((size_t) i * Q20A.n_in);
+        vkCmdPushConstants(Q20A.cb, Q20A.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, sizeof pc, &pc);
+        vkCmdDispatch(Q20A.cb, (uint32_t) ((Q20A.rows + 7) / 8), 1, 1);
+    }
+    vkEndCommandBuffer(Q20A.cb);
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1; si.pCommandBuffers = &Q20A.cb;
+    vkResetFences(L.dev, 1, &Q20A.fence);
+    ++g_vk_subs;
+    if (vk_submit_locked(&si, Q20A.fence) != VK_SUCCESS) return 0;
+    if (vk_counted_wait(L.dev, 1, &Q20A.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return 0;
+    ++g_vk_waits;
+    memcpy(eo, Q20A.omap, sizeof(float) * (size_t) got * Q20A.rows);
+    for (int i = 0; i < got; ++i) ++Q20A.hits;
+    return 1;
 }
 
 int wubu_vk_q20_group_inner(int64_t id, const void *rows, int n_rows_total, int n_in,

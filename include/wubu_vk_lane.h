@@ -266,6 +266,12 @@ int wubu_vk_graph_rec_attn_ring_dgp(vk_graph_t *g, uint64_t qb, uint64_t kb, uin
 int wubu_vk_q20_group_m(int64_t id, const void *rows, int n_rows_total, int n_in,
                         const int *idx, int n_exps, int n_out, int n_pos,
                         const float *xs, float *ys, int ty);
+int wubu_vk_q20_arena_init(int rows, int n_in); /* dn arena carve (7h): WUBU_VK_DN_ARENA_MB opt-in */
+int wubu_vk_q20_arena_ready(void);
+int wubu_vk_q20_arena_slot(int64_t key);
+int wubu_vk_q20_arena_fill(int64_t key, const void *raw_slab);
+int wubu_vk_q20_arena_run(const int64_t *keys, const float *act, float *eo, int got);
+void wubu_vk_q20_arena_stats(long *hits, long *misses, long *fills, int *slots_used, int *slots_total);
 int wubu_vk_q20_group(int64_t id, const void *rows, int n_rows_total, int n_in,
                       const int *idx, int n_exps, int n_out, const float *const *xs, float **ys);
 /* Multi-position IQ2_XXS gate_up (slot 10, shaders/iq2_gemm_m.comp): xs is [expert][pos][n_in] f32,

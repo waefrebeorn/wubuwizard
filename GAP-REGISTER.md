@@ -1337,3 +1337,24 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
   E-cores hurts; the cap of 8 stands.
 - VKEXPS stats line now carries subs/waits/blocked (the VKCOUNT destructor does
   not fire on this exit path).
+
+### 2026-12-09 dn arena (7h): Strata expert-cache carve built + gated; in-engine net-negative measured
+- BUILT: `shaders/q2_0_arena.comp` (thin format: quants contiguous + f16 scale pairs, in-shader h2f with +112
+  rebias; slab = raw size 746,496 B) + lane arena in `src/wubu_vk_lane.c` (ONE carved device buffer, uniform
+  slots, key->slot hash residency, NO eviction = Strata base policy, fill = strided-memcpy thin pack + one
+  staged copy) + engine leg in `src/in2_moe.c` (IN2_DN_ARENA: resident subset -> one CB/one submit per visit,
+  misses fill-or-CPU). Arena bytes deducted from pool budgets in `pool_budget()` (off the top).
+- GATE: `tools/test_vk_q20arena` PASS maxabs 2.742e-06 vs dot_row_q2_0 oracle (both experts, row-exact on
+  row 0 diag). Fill steady-state 562us/slab (pack segments measured via IN2_UP_TIME: stage 0.16ms, pack
+  0.37ms, stage_finish alloc+transfer 1.5-2.1ms -- the alloc tax the arena eliminates); first fill 11.4ms
+  one-time warmup. Arena run got=2 ~162us.
+- BUGS FOUND+FIXED en route: uninitialized VkWriteDescriptorSet fields segfault; h2f exponent rebias +112;
+  per-expert activation xoff push; CB reuse without RESET flag.
+- ENGINE @512tok (warm): OFF 10.80 tok/s (47.4s); arena 1792MB 9.69 / 10.22 tok/s; hits=270,564
+  misses=1,884 fills=1,884 slots=1884/2517 (99.3% hit, arrival-order fill). TOKW dn span 77.24 -> 29.59
+  ms/tok but wall -5..10%: per-visit submit+wait latency (~200us) is exposed serially where CPU dn runs
+  8-thread parallel. 2560MB arena: pool0 budget 4790MB < 5631MB gu+dense resident -> 19,989 evictions ->
+  1.00 tok/s (the known re-pack cliff). 1536MB: pool0 evict=0, 9.73 tok/s @128.
+- VERDICT: mechanism correct and Strata-shaped; kept env opt-in (IN2_DN_ARENA + WUBU_VK_DN_ARENA_MB,
+  default off). GPU dn only wins with overlap (async submit/early, collect late) or when gu also leaves
+  pool0 (thin gu pack frees the budget the arena needs). Next levers: async arena collect; gu thin pack.
