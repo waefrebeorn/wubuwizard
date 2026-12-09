@@ -203,6 +203,17 @@ typedef struct {
     float *streams_host;   /* assembled [blocks..., res] rows, prep set_io in */
     float *moein;          /* prep set_io out / segment set_io in */
     float *msgmap;         /* prep slot-3 msg row (mapped fill per replay) */
+    uint64_t hmoein;       /* prep moein buffer handle (cross-graph: seg2 router reads it) */
+    vk_graph_t *seg2;      /* device-router segment (IN2_CB_CHAIN) */
+    vk_graph_t *prep3, *seg3; /* chained-over-CB variants (lead copy leg; router reads prep3 moein) */
+    int ready3, tried3;
+    uint64_t hmoein3;
+    float *msgmap3;
+    uint32_t *gpb9map;      /* seg3 step9 dgp gp buffer {pos,cap=4} (mapped, filled per run) */
+    uint32_t s9pos;         /* step9 ring append counter (device ring mirrors host g_kv2 v-ring) */
+    int s9dead;             /* run3 failure: device step9 ring desynced from host -- never chain again */
+    int n_blocks;          /* baked at prep1 record; prep3 streams must match */
+    int ready2, tried2;
     float *escb, *wtsb;    /* segment mapped fills */
     uint32_t *expb, *ednb; /* segment expo mapped fills */
     const float *Wr, *cbias, *gs, *ds; /* router/scale tensors (borrowed, ctx-owned) */
@@ -307,6 +318,7 @@ static int in2_moe_cb_build(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const
     free(frq); free(fnw);
     if (ok) {
         E->prep = gp; E->seg = gsg; E->Wr = Wr; E->cbias = cbias; E->gs = gs; E->ds = ds; E->topk = TOPK;
+        E->hmoein = hmoein; E->n_blocks = n_blocks;
         E->ready = 1;
         if (getenv("IN2_CB_MOE_DBG")) fprintf(stderr, "[CB_MOE] built il=%d vvis=%d gu_ty=%d dn_ty=%d\n", il, vvis, L->gate_up.info->ggml_type, L->down.info->ggml_type);
         return 1;
@@ -346,6 +358,262 @@ static int in2_moe_cb_run(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const w
       if (dbg && (dbg_calls++ % 200) == 0) fprintf(stderr, "[CB_MOE] seg replay il=%d %s %.1f us\n", il, _rc ? "ok" : "FAIL", (in2_now() - _d0) * 1e6);
       return _rc; }
 }
+
+/* Chain segment (T3 Phase 1): router + derive + guact + dn + escadd in one graph,
+ * router reading prep's moein buffer directly (cross-graph handle). Run: submit prep,
+ * submit seg2, poll seg2 once -- queue order serializes the chain, one fence wait. */
+static int in2_moe_cb_build2(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
+                             int il, int vvis)
+{
+    in2_moe_cb_t *E = &g_moe_cb[vvis];
+    if (E->tried2) return E->ready2;
+    E->tried2 = 1;
+    if (!E->ready) return 0;
+    const wubu_in2_layer_t *L = &m->layer[il];
+    const int d = cfg->d_model, DFF = cfg->d_ff_expert, TOPK = E->topk, NE = cfg->n_expert;
+    const unsigned char *gbase = wubu_inkling2_map_ptr(ctx, &L->gate_up);
+    const int64_t grows = (L->gate_up.info->n_dims >= 3) ? (L->gate_up.info->dims[1] * L->gate_up.info->dims[2])
+                                                         : L->gate_up.info->dims[1];
+    const int dn_rows = (L->down.info->n_dims >= 3) ? (int)(L->down.info->dims[1] * L->down.info->dims[2])
+                     : ((L->down.info->n_dims >= 2) ? (int)L->down.info->dims[1] : 0);
+    const int rb_dn = (int) gguf_raw_size(42, DFF);
+    const unsigned char *dbase = (rb_dn > 0 && dn_rows > 0)
+        ? wubu_inkling2_map_ptr_n(ctx, &L->down, (size_t)dn_rows * (size_t)rb_dn) : NULL;
+    const int64_t gid = (int64_t)0x9A0000000000LL | (int64_t)(L->gate_up.info->data_offset >> 6);
+    if (!gbase || !dbase || grows <= 0 || dn_rows <= 0 || !E->Wr) return 0;
+    vk_graph_t *g2 = wubu_vk_graph_new();
+    float *pW = NULL, *pb = NULL, *pgs = NULL, *pds = NULL, *phin = NULL, *phout = NULL;
+    uint64_t hW = 0, hb = 0, hgs = 0, hds = 0, hidx = 0, hwt = 0, hgue = 0, hdne = 0, hesc = 0, hwts = 0, hdx = 0, hdnout = 0, hhin = 0, hhout = 0;
+    int ok = g2 != NULL;
+    if (ok) {
+        hW = wubu_vk_graph_buf(g2, sizeof(float) * (size_t)NE * d, 1, &pW);
+        hb = wubu_vk_graph_buf(g2, sizeof(float) * NE, 1, &pb);
+        hgs = wubu_vk_graph_buf(g2, sizeof(float) * NE, 1, &pgs);
+        hds = wubu_vk_graph_buf(g2, sizeof(float) * NE, 1, &pds);
+        hidx = wubu_vk_graph_buf(g2, sizeof(float) * TOPK, 0, NULL);
+        hwt = wubu_vk_graph_buf(g2, sizeof(float) * TOPK, 0, NULL);
+        hgue = wubu_vk_graph_buf(g2, sizeof(float) * TOPK, 0, NULL);
+        hdne = wubu_vk_graph_buf(g2, sizeof(float) * TOPK, 0, NULL);
+        hesc = wubu_vk_graph_buf(g2, sizeof(float) * TOPK, 0, NULL);
+        hwts = wubu_vk_graph_buf(g2, sizeof(float) * TOPK, 0, NULL);
+        hdx = wubu_vk_graph_buf(g2, sizeof(float) * (size_t)TOPK * DFF, 0, NULL);
+        hdnout = wubu_vk_graph_buf(g2, sizeof(float) * (size_t)TOPK * d, 0, NULL);
+        hhin = wubu_vk_graph_buf(g2, sizeof(float) * d, 1, &phin);
+        hhout = wubu_vk_graph_buf(g2, sizeof(float) * d, 1, &phout);
+        ok = hW && hb && hgs && hds && hidx && hwt && hgue && hdne && hesc && hwts && hdx && hdnout && hhin && hhout;
+    }
+    if (ok) {
+        memcpy(pW, E->Wr, sizeof(float) * (size_t)NE * d);
+        if (E->cbias) memcpy(pb, E->cbias, sizeof(float) * NE);
+        if (E->gs) memcpy(pgs, E->gs, sizeof(float) * NE);
+        if (E->ds) memcpy(pds, E->ds, sizeof(float) * NE);
+        ok = wubu_vk_graph_begin(g2) != 0
+          && wubu_vk_graph_rec_router(g2, E->hmoein, 0, hW, 0, hb, 0, hidx, 0, hwt, 0, NE, d, TOPK,
+                                      cfg->expert_weights_scale, E->cbias ? 1 : 0) != 0
+          && (wubu_vk_graph_rec_barrier(g2), 1)
+          && wubu_vk_graph_rec_router_expo(g2, hidx, 0, hwt, 0, hgs, 0, hds, 0, hgue, 0, hdne, 0, hesc, 0, hwts, 0,
+                                           TOPK, DFF, d, E->gs ? 1 : 0, E->ds ? 1 : 0) != 0
+          && (wubu_vk_graph_rec_barrier(g2), 1)
+          && wubu_vk_graph_rec_guact(g2, gid, gbase, (int)grows, d, TOPK, DFF, E->hmoein, hesc, hdx, hgue) != 0
+          && (wubu_vk_graph_rec_barrier(g2), 1)
+          && wubu_vk_graph_rec_dn(g2, (int64_t)L->down.file_offset, dbase, 42, dn_rows, DFF, d, TOPK, hdx, hdx, hdnout, hdne) != 0
+          && (wubu_vk_graph_rec_barrier(g2), 1)
+          && wubu_vk_graph_rec_escadd(g2, hdnout, hwts, hhout, TOPK, d, 1.0f) != 0
+          && wubu_vk_graph_end(g2) != 0;
+        if (ok) wubu_vk_graph_set_io(g2, phin, sizeof(float) * d, phout, sizeof(float) * d);
+    }
+    if (ok) { E->seg2 = g2; E->ready2 = 1; return 1; }
+    if (g2) wubu_vk_graph_free(g2);
+    return 0;
+}
+
+/* Chained-over-CB variants (T3 Phase 1b): prep3 gains a lead copy leg (CB res buffer ->
+ * streams last row, device-to-device) so the whole visit runs as ONE queue chain:
+ * CB submit -> prep3 submit -> seg3 submit -> single poll. */
+static int in2_moe_cb_build3(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
+                             int il, int vvis, in2_layer_cb_t *cbE)
+{
+    in2_moe_cb_t *E = &g_moe_cb[vvis];
+    if (E->tried3) return E->ready3;
+    E->tried3 = 1;
+    if (!E->ready || !cbE || !cbE->g || E->n_blocks < 1) { if (getenv("IN2_CB_MOE_DBG")) fprintf(stderr, "[CB3] decline il=%d ready=%d cbE=%p n_blocks=%d\n", il, E->ready, (void*)cbE, E->n_blocks); return 0; }
+    const uint64_t hresdev = wubu_vk_graph_io_out_handle(cbE->g);
+    if (!hresdev) { if (getenv("IN2_CB_MOE_DBG")) fprintf(stderr, "[CB3] decline il=%d no resdev handle\n", il); return 0; }
+    const wubu_in2_layer_t *L = &m->layer[il];
+    const int d = cfg->d_model, DFF = cfg->d_ff_expert, TOPK = E->topk, NE = cfg->n_expert;
+    const int rank = cfg->loop_gate_rank, nstr = E->n_blocks + 1;
+    const float eps = cfg->rms_eps;
+    const unsigned char *gbase = wubu_inkling2_map_ptr(ctx, &L->gate_up);
+    const int64_t grows = (L->gate_up.info->n_dims >= 3) ? (L->gate_up.info->dims[1] * L->gate_up.info->dims[2])
+                                                         : L->gate_up.info->dims[1];
+    const int dn_rows = (L->down.info->n_dims >= 3) ? (int)(L->down.info->dims[1] * L->down.info->dims[2])
+                     : ((L->down.info->n_dims >= 2) ? (int)L->down.info->dims[1] : 0);
+    const int rb_dn = (int) gguf_raw_size(42, DFF);
+    const unsigned char *dbase = (rb_dn > 0 && dn_rows > 0)
+        ? wubu_inkling2_map_ptr_n(ctx, &L->down, (size_t)dn_rows * (size_t)rb_dn) : NULL;
+    const int64_t gid = (int64_t)0x9A0000000000LL | (int64_t)(L->gate_up.info->data_offset >> 6);
+    if (!gbase || !dbase || grows <= 0 || dn_rows <= 0) return 0;
+    float *pm9 = in2_tensor_to_f32(ctx, &L->ffn_post_conv, NULL);
+    if (!pm9) return 0;
+    float *frq = in2_tensor_to_f32(ctx, &L->ffn_res_q, NULL);
+    float *fnw = in2_tensor_to_f32(ctx, &L->ffn_norm, NULL);
+    const float *dw = in2_tensor_borrow(ctx, &L->loop_down[3]);
+    const float *fw = in2_tensor_borrow(ctx, &L->loop_forget[3]);
+    const float *gw = in2_tensor_borrow(ctx, &L->loop_gain[3]);
+    if (!frq || !fnw || !dw || !fw || !gw) { free(frq); free(fnw); free(pm9); return 0; }
+    vk_graph_t *gp = wubu_vk_graph_new();
+    vk_graph_t *g3 = wubu_vk_graph_new();
+    float *pstreams = NULL, *pfrq = NULL, *pmsg = NULL, *pdw = NULL, *pfw = NULL, *pgw = NULL, *pfn = NULL, *pmoein = NULL;
+    uint64_t hstreams = 0, hnr = 0, hfrq = 0, hmix = 0, hmsg = 0, hmm = 0, hdw = 0, hfw = 0, hgw = 0, hfn = 0, hmoein = 0;
+    int ok = gp && g3;
+    if (ok) {
+        hstreams = wubu_vk_graph_buf(gp, sizeof(float) * (size_t)nstr * d, 1, &pstreams);
+        hnr = wubu_vk_graph_buf(gp, sizeof(float) * (size_t)nstr * d, 0, NULL);
+        hfrq = wubu_vk_graph_buf(gp, sizeof(float) * d, 1, &pfrq);
+        hmix = wubu_vk_graph_buf(gp, sizeof(float) * d, 0, NULL);
+        hmsg = wubu_vk_graph_buf(gp, sizeof(float) * d, 1, &pmsg);
+        hmm = wubu_vk_graph_buf(gp, sizeof(float) * d, 0, NULL);
+        hdw = wubu_vk_graph_buf(gp, sizeof(float) * (size_t)d * rank * 2, 1, &pdw);
+        hfw = wubu_vk_graph_buf(gp, sizeof(float) * (size_t)d * rank, 1, &pfw);
+        hgw = wubu_vk_graph_buf(gp, sizeof(float) * (size_t)d * rank, 1, &pgw);
+        hfn = wubu_vk_graph_buf(gp, sizeof(float) * d, 1, &pfn);
+        hmoein = wubu_vk_graph_buf(gp, sizeof(float) * d, 1, &pmoein);
+        ok = hstreams && hnr && hfrq && hmix && hmsg && hmm && hdw && hfw && hgw && hfn && hmoein;
+    }
+    if (ok) {
+        memcpy(pfrq, frq, sizeof(float) * d);
+        memcpy(pdw, dw, sizeof(float) * (size_t)d * rank * 2);
+        memcpy(pfw, fw, sizeof(float) * (size_t)d * rank);
+        memcpy(pgw, gw, sizeof(float) * (size_t)d * rank);
+        memcpy(pfn, fnw, sizeof(float) * d);
+        ok = wubu_vk_graph_begin(gp) != 0
+          && wubu_vk_graph_rec_copy(gp, hresdev, 0, hstreams, (uint64_t)(E->n_blocks * d * 4), sizeof(float) * d) != 0
+          && (wubu_vk_graph_rec_barrier(gp), 1)
+          && wubu_vk_graph_rec_rmsnorm(gp, hstreams, 0, 0, 0, hnr, 0, d, nstr, eps, 0) != 0
+          && (wubu_vk_graph_rec_barrier(gp), 1)
+          && wubu_vk_graph_rec_mixattn(gp, hnr, 0, hfrq, 0, hmix, 0, nstr, 1, d) != 0
+          && (wubu_vk_graph_rec_barrier(gp), 1)
+          && wubu_vk_graph_rec_msggate_wide(gp, hmix, 0, hmsg, 0, hdw, 0, hfw, 0, hgw, 0, hmm, 0, d, rank, eps) != 0
+          && (wubu_vk_graph_rec_barrier(gp), 1)
+          && wubu_vk_graph_rec_rmsnorm(gp, hmm, 0, hfn, 0, hmoein, 0, d, 1, eps, 1) != 0
+          && wubu_vk_graph_end(gp) != 0;
+        if (ok) wubu_vk_graph_set_io(gp, pstreams, sizeof(float) * (size_t)nstr * d, pmoein, sizeof(float) * d);
+    }
+    float *pW = NULL, *pb = NULL, *pgs = NULL, *pds = NULL, *phin = NULL, *phout = NULL;
+    uint64_t hW = 0, hb = 0, hgs = 0, hds = 0, hidx = 0, hwt = 0, hgue = 0, hdne = 0, hesc = 0, hwts = 0, hdx = 0, hdnout = 0, hhin = 0, hhout = 0;
+    uint64_t hring9 = 0, hgpb9 = 0, hpm9 = 0, hmo9 = 0;
+    if (ok) {
+        hW = wubu_vk_graph_buf(g3, sizeof(float) * (size_t)NE * d, 1, &pW);
+        hb = wubu_vk_graph_buf(g3, sizeof(float) * NE, 1, &pb);
+        hgs = wubu_vk_graph_buf(g3, sizeof(float) * NE, 1, &pgs);
+        hds = wubu_vk_graph_buf(g3, sizeof(float) * NE, 1, &pds);
+        hidx = wubu_vk_graph_buf(g3, sizeof(float) * TOPK, 0, NULL);
+        hwt = wubu_vk_graph_buf(g3, sizeof(float) * TOPK, 0, NULL);
+        hgue = wubu_vk_graph_buf(g3, sizeof(float) * TOPK, 0, NULL);
+        hdne = wubu_vk_graph_buf(g3, sizeof(float) * TOPK, 0, NULL);
+        hesc = wubu_vk_graph_buf(g3, sizeof(float) * TOPK, 0, NULL);
+        hwts = wubu_vk_graph_buf(g3, sizeof(float) * TOPK, 0, NULL);
+        hdx = wubu_vk_graph_buf(g3, sizeof(float) * (size_t)TOPK * DFF, 0, NULL);
+        hdnout = wubu_vk_graph_buf(g3, sizeof(float) * (size_t)TOPK * d, 0, NULL);
+        hhin = wubu_vk_graph_buf(g3, sizeof(float) * d, 1, &phin);
+        hhout = wubu_vk_graph_buf(g3, sizeof(float) * d, 1, &phout);
+        float *pring9 = NULL, *pgpb9 = NULL, *ppm9 = NULL;
+        hring9 = wubu_vk_graph_buf(g3, sizeof(float) * 4 * (size_t)d, 1, &pring9);
+        hgpb9 = wubu_vk_graph_buf(g3, 8, 1, &pgpb9);
+        hpm9 = wubu_vk_graph_buf(g3, sizeof(float) * 4 * (size_t)d, 1, &ppm9);
+        hmo9 = wubu_vk_graph_buf(g3, sizeof(float) * d, 0, NULL);
+        ok = hW && hb && hgs && hds && hidx && hwt && hgue && hdne && hesc && hwts && hdx && hdnout && hhin && hhout && hring9 && hgpb9 && hpm9 && hmo9;
+        if (ok) { memset(pring9, 0, sizeof(float) * 4 * (size_t)d); memcpy(ppm9, pm9, sizeof(float) * 4 * (size_t)d); E->gpb9map = (uint32_t *)pgpb9; E->s9pos = 0; }
+    }
+    if (ok) {
+        memcpy(pW, E->Wr, sizeof(float) * (size_t)NE * d);
+        if (E->cbias) memcpy(pb, E->cbias, sizeof(float) * NE);
+        if (E->gs) memcpy(pgs, E->gs, sizeof(float) * NE);
+        if (E->ds) memcpy(pds, E->ds, sizeof(float) * NE);
+        ok = wubu_vk_graph_begin(g3) != 0
+          && wubu_vk_graph_rec_router(g3, hmoein, 0, hW, 0, hb, 0, hidx, 0, hwt, 0, NE, d, TOPK,
+                                      cfg->expert_weights_scale, E->cbias ? 1 : 0) != 0
+          && (wubu_vk_graph_rec_barrier(g3), 1)
+          && wubu_vk_graph_rec_router_expo(g3, hidx, 0, hwt, 0, hgs, 0, hds, 0, hgue, 0, hdne, 0, hesc, 0, hwts, 0,
+                                           TOPK, DFF, d, E->gs ? 1 : 0, E->ds ? 1 : 0) != 0
+          && (wubu_vk_graph_rec_barrier(g3), 1)
+          && wubu_vk_graph_rec_guact(g3, gid, gbase, (int)grows, d, TOPK, DFF, hmoein, hesc, hdx, hgue) != 0
+          && (wubu_vk_graph_rec_barrier(g3), 1)
+          && wubu_vk_graph_rec_dn(g3, (int64_t)L->down.file_offset, dbase, 42, dn_rows, DFF, d, TOPK, hdx, hdx, hdnout, hdne) != 0
+          && (wubu_vk_graph_rec_barrier(g3), 1)
+          && wubu_vk_graph_rec_escadd(g3, hdnout, hwts, hhout, TOPK, d, 1.0f) != 0
+          && (wubu_vk_graph_rec_barrier(g3), 1)
+          && wubu_vk_graph_rec_conv_stream_dgp(g3, hhout, hring9, hpm9, hmo9, hgpb9, 4, d, 4) != 0
+          && (wubu_vk_graph_rec_barrier(g3), 1)
+          && wubu_vk_graph_rec_addvec(g3, hresdev, hmo9, hhout, d) != 0
+          && wubu_vk_graph_end(g3) != 0;
+        if (ok) wubu_vk_graph_set_io(g3, phin, sizeof(float) * d, phout, sizeof(float) * d);
+    }
+    free(frq); free(fnw); free(pm9);
+    if (getenv("IN2_CB_MOE_DBG")) fprintf(stderr, "[CB3] %s il=%d vvis=%d ok=%d\n", ok ? "built" : "FAIL", il, vvis, ok);
+    if (ok) {
+        E->prep3 = gp; E->seg3 = g3; E->hmoein3 = hmoein;
+        E->msgmap3 = pmsg;
+        E->ready3 = 1;
+        return 1;
+    }
+    if (gp) wubu_vk_graph_free(gp);
+    if (g3) wubu_vk_graph_free(g3);
+    return 0;
+}
+
+/* Complete a chained visit (CB already submitted by the CB branch): submit prep3+seg3
+ * behind it, poll seg3 once, then land res + deferred KV stores + g_visit increment.
+ * On any failure: drain CB into res host + land stores, return 0 (CPU step8 proceeds). */
+static int in2_moe_chain3_run(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
+                              int il, int vvis, const float *blocks, const float *msgs,
+                              float *res, float *moeout, in2_layer_cb_t *cbE)
+{
+    (void)ctx; (void)m; (void)cfg; (void)il;
+    in2_moe_cb_t *E = &g_moe_cb[vvis];
+    const int d = cfg->d_model;
+    int done = 0;
+    for (int i = 0; i < E->n_blocks; ++i)
+        memcpy(E->streams_host + (size_t)i * d, blocks + (size_t)i * d, sizeof(float) * d);
+    memcpy(E->msgmap3, msgs + (size_t)3 * d, sizeof(float) * d);
+    E->gpb9map[0] = E->s9pos; E->gpb9map[1] = 4;
+    { static int _dbg3 = -1; if (_dbg3 < 0) _dbg3 = getenv("IN2_CB_MOE_DBG") ? 1 : 0;
+      const int _sp = wubu_vk_graph_submit_io(E->prep3, E->streams_host);
+      const int _ss = _sp && wubu_vk_graph_submit_io(E->seg3, E->moein);
+      const int _pl = _ss && wubu_vk_graph_poll_io(E->seg3, moeout) == 1;
+      if (_dbg3) fprintf(stderr, "[CB3] run il=%d vvis=%d prep=%d seg=%d poll=%d\n", il, vvis, _sp, _ss, _pl);
+      if (_pl) done = 1; }
+    if (!done && E->prep3) {
+        float dummy[1]; (void)dummy;
+        (void)wubu_vk_graph_poll_io(E->prep3, E->moein); /* drain prep3 if submitted; harmless if fence already signalled */
+    }
+    if (!wubu_vk_graph_poll_io(cbE->g, res)) done = 0;
+    if (done) ++E->s9pos; else E->s9dead = 1;
+    in2_cb_refresh(cbE);
+    ++g_visit;
+    return done;
+}
+
+static int in2_moe_chain_run(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
+                             int il, int vvis, const float *res, const float *blocks, int n_blocks,
+                             const float *msgs, float *moeout)
+{
+    in2_moe_cb_t *E = &g_moe_cb[vvis];
+    if (!in2_moe_cb_build(ctx, m, cfg, il, vvis, n_blocks)) return 0;
+    if (!in2_moe_cb_build2(ctx, m, cfg, il, vvis)) return 0;
+    const int d = cfg->d_model;
+    for (int i = 0; i < n_blocks; ++i)
+        memcpy(E->streams_host + (size_t)i * d, blocks + (size_t)i * d, sizeof(float) * d);
+    memcpy(E->streams_host + (size_t)n_blocks * d, res, sizeof(float) * d);
+    memcpy(E->msgmap, msgs + (size_t)3 * d, sizeof(float) * d);
+    if (!wubu_vk_graph_submit_io(E->prep, E->streams_host)) return 0;
+    if (!wubu_vk_graph_submit_io(E->seg2, E->moein)) { /* wasted 9KB copy-in; host moein untouched by prep (device buf) */
+        (void)wubu_vk_graph_poll_io(E->prep, E->moein); /* drain prep, fall back clean */
+        return 0;
+    }
+    return wubu_vk_graph_poll_io(E->seg2, moeout) == 1;
+}
+
 
 int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
                       int il, float *h, int n_tok, int pos0, const float *blocks, int n_blocks,
@@ -570,7 +838,17 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
                     res = (float *)calloc((size_t)d, sizeof(float));
                     { static double _last_poll = 0.0, _ms_host = 0.0; static long _nv = 0;
                       const double _ts = in2_now(); if (_last_poll) _ms_host += (_ts - _last_poll) * 1e3;
-                      if (res && getenv("IN2_CB_OVERLAP") && wubu_vk_graph_submit_io(E->g, mixh)) {
+                      int chain3_visit = 0;
+                      if (getenv("IN2_CB_CHAIN") && msgs && !g_moe_cb[vvis_cb].s9dead && in2_moe_cb_build(ctx, m, cfg, il, vvis_cb, n_blocks)
+                          && in2_moe_cb_build3(ctx, m, cfg, il, vvis_cb, E)) chain3_visit = 1;
+                      if (chain3_visit && res && wubu_vk_graph_submit_io(E->g, mixh)) {
+                          const int slot2 = ((pos0 % EXT2) + EXT2) % EXT2;
+                          float *krm = NULL, *vrm = NULL, *kcm = NULL, *vcm = NULL;
+                          wubu_vk_graph_ring_maps(E->g, &krm, &vrm, &kcm, &vcm);
+                          E->p_slot = slot2; E->p_pos = pos0; E->p_visit = vvis_cb; E->p_d = d; E->p_kdim = kdim_cb;
+                          E->p_krm = krm; E->p_vrm = vrm; E->p_kcm = kcm; E->p_vcm = vcm; E->pend = 1;
+                          cb_done = 2; /* submitted only; chain3 completes at step8 site */
+                      } else if (res && getenv("IN2_CB_OVERLAP") && wubu_vk_graph_submit_io(E->g, mixh)) {
                           in2_cb_refresh(E); /* previous visit's pool refresh hides under this replay (7j) */
                           if (wubu_vk_graph_poll_io(E->g, res) == 1) {
                               const int slot2 = ((pos0 % EXT2) + EXT2) % EXT2;
@@ -1154,6 +1432,13 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
         fprintf(stderr, "MOEPATH fn=%p moein=%p moeout=%p rc=%d n_tok=%d\n",
                 (const void *) fn, (void *) moein, (void *) moeout, rc, n_tok); } }
     int cbmoe_done = 0;
+    int chain3_h_done = 0;
+    if (!cbmoe_done && cb_done == 2 && rc == WUBU_INKLING2_OK && n_tok == 1 && msgs && moeout && res && vvis >= 0 && vvis < 128) {
+        cbmoe_done = in2_moe_chain3_run(ctx, m, cfg, il, vvis, blocks, msgs, res, moeout, &g_layer_cb[vvis]);
+        chain3_h_done = cbmoe_done; /* seg3 out is final h (step9 folded in-graph) */
+    }
+    if (!cbmoe_done && getenv("IN2_CB_CHAIN") && rc == WUBU_INKLING2_OK && n_tok == 1 && msgs && fn && moein && moeout && vvis >= 0 && vvis < 128)
+        cbmoe_done = in2_moe_chain_run(ctx, m, cfg, il, vvis, res, blocks, n_blocks, msgs, moeout);
     if (!cbmoe_done && getenv("IN2_CB_MOE") && rc == WUBU_INKLING2_OK && n_tok == 1 && msgs && fn && moein && moeout && vvis >= 0 && vvis < 128)
         cbmoe_done = in2_moe_cb_run(ctx, m, cfg, il, vvis, res, blocks, n_blocks, msgs, moeout);
     if (cbmoe_done) { /* moeout filled by segment graph (T2); step9 below consumes it as usual */ }
@@ -1250,7 +1535,8 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
     }
 
     /* 9. post-mlp conv, then residual + h. */
-    float *pm = in2_tensor_to_f32(ctx, &L->ffn_post_conv, NULL);
+    float *pm = chain3_h_done ? NULL : in2_tensor_to_f32(ctx, &L->ffn_post_conv, NULL);
+    if (chain3_h_done) memcpy(h, moeout, sizeof(float) * (size_t) d); /* h already final from seg3 */
     float *mo = (float *)calloc((size_t)n_tok * d, sizeof(float));
     if (pm && mo && rc == WUBU_INKLING2_OK) {
         const double _tl0 = in2_now();
@@ -1281,7 +1567,7 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
             if (of) { fwrite(h, sizeof(float), (size_t)n_tok * (size_t)d, of); fclose(of); }
         }
         in2_tail_sec += (in2_now() - _tl0);
-    } else rc = WUBU_INKLING2_ERR_IO;
+    } else if (!chain3_h_done) rc = WUBU_INKLING2_ERR_IO;
 
     free(an); free(xn); free(qcl); free(q);
     free(kc); free(vc); free(kraw); free(vraw); free(kt); free(vt); free(k); free(v);

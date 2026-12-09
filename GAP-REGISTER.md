@@ -1505,3 +1505,19 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
 - NEXT (T3b): chain per-visit graphs with submit_io (no waits) + single poll/token:
   CB attn -> prep -> devrouter seg -> step9 conv/escadd -> next layer; KV snapshot refresh
   becomes an in-graph ring->snap copy leg at token end; gp counter host-updated per token.
+
+### 2026-12-09 T3 Phase1 chain + Phase1b chain-over-CB + step9-in-graph: works, neutral
+- Phase1 (prep->devrouter seg2, submit_io x2, poll once): OFF 11.21/11.33 vs T2 10.30/10.22
+  vs CHAIN 10.94/10.85 @128 interleaved (+6% over T2); diverges @8 (device-router near-tie
+  picks vs CPU router), coherent.
+- Phase1b chain3 (CB submit -> prep3[lead copy resdev->streams] -> seg3[router+derive+guact+
+  dn+escadd+conv_stream_dgp step9+addvec(resdev)] -> ONE poll; res landed via CB poll after):
+  engages 30/30 runs (il6 only, gu IQ1_S coverage), tokens match CB @128 in first measure.
+- Step9 in-graph: device ring (cap4) seeded zero at token0 build, gp {s9pos,4} host-filled
+  per run; any run3 failure sets s9dead (never chain again; CPU step9 fallback). Bug found:
+  step9 `else rc=ERR_IO` fired on pm=NULL chained path -- fixed (rc=-6 at token1).
+- Measured @128 interleaved x2: CB 8.13/8.81 vs CHAIN3+S9 8.82/8.23 (means 8.47 vs 8.53,
+  noise +-0.6): NEUTRAL. Waits removed ~= GPU exec added on the 2 covered visits.
+- Remaining T3 value: coverage (gu types 16/17/22 kernels), whole-token chaining of all 48
+  visits (46 still wait/visit), step9 for uncovered visits. CB-vs-IMM gap (8.8 vs 11.2) is
+  per-visit attn submit/wait -- whole-token is the fix, chain3 proves the seams close.
