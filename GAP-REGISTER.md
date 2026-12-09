@@ -2287,3 +2287,14 @@ IN2_NO_HITSCORE=1 -> 26514/5.76s. All within noise of default 26512. Eviction cl
 the lever: at pool 4096MB vs ~8.9GB working set, misses are capacity-forced regardless of
 victim choice. Remaining wall = fence round-trips (26512 subs x ~210us). Next structural
 options unchanged: chain3 drift fix, streaming-mode slab dispatch for cold experts.
+
+## 2026-12-09 streaming-slab bypass analysis -- rejected on measurement
+@64: 3828 uploads but only 172 evictions (compulsory first-touches into a ~7.4GB resident
+budget; slab pool 4096MB is pool2/ty42 only). @512: 7215 uploads (14/token, ~3.5% miss rate
+vs ~400 touches/token), 3044 evictions. IN2_UP_TIME ty42 segment averages: evict 0.044ms,
+stage 0.252ms, pack 0.189ms, finish 0.401ms per upload (~0.89ms x 1774 = 1.6s of 83s @512).
+Eviction idle is amortized-negligible; streaming-mode dispatch for cold slabs would save
+<=0.5% wall for substantial lane surgery (scratch-entry lifetime across begin/collect).
+Not built. Wall remains fence round-trips: 26512 subs @64 x ~210us. Remaining structural
+options: chain3 drift (measured slower even when engaged -- seg3 slab serialization),
+NOWAIT overlap (device-lost crash, ceiling unmeasurable), doorbell (measured slower).
