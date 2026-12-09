@@ -192,7 +192,7 @@ void *in2_cuda_mod(void);   /* definition in in2_moe.c (leaf 7) */   /* sole own
 
 /* CPU-stinky gate (user order 2026-12-09): shipping engine must not compute quant dots
  * on the host. GPU lane declines are fatal; IN2_ALLOW_STINKY_CPU=1 is the explicit oracle escape. */
-static void in2_stinky_die(const char *site, int ty) {
+void in2_stinky_die(const char *site, int ty) {   /* shared: fwd norms gate through this too */
     if (getenv("IN2_ALLOW_STINKY_CPU")) return;
     fprintf(stderr, "CRASH(cpu-stinky): %s ty=%d -- GPU or die (set IN2_ALLOW_STINKY_CPU=1 to re-admit the fossil)\n", site, ty);
     abort();

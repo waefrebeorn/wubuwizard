@@ -1,3 +1,4 @@
+void in2_stinky_die(const char *site, int ty);   /* in in2_lane.c; CPU-stinky crash gate */
 #ifndef IN2_FWD_INTERNAL_H
 #define IN2_FWD_INTERNAL_H
 #include <stdio.h>

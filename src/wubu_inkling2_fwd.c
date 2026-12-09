@@ -554,8 +554,14 @@ float *in2_tensor_to_f32(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t *n_o
 const float *in2_tensor_borrow(gguf_ctx *ctx, const wubu_in2_tensor_t *t);
 
 /* Unweighted RMS norm: x * rsqrt(mean(x^2) + eps). Used by the loop message gates. */
+int wubu_vk_rmsnorm(const float *x, const float *w, int n, float eps, float *out, int rows);
 void in2_rmsnorm_unweighted(const float *x, int n, float eps, float *out)
 {
+    /* GPU-or-die (user order): CPU norm is the oracle escape only. Parity: test_rmsnorm relRMS ~6e-8. */
+    if (!getenv("IN2_NO_GPU_NORM")) {
+        if (wubu_vk_rmsnorm(x, NULL, n, eps, out, 1)) return;
+        in2_stinky_die("fwd:in2_rmsnorm_unweighted", -1);
+    }
     double ss = 0.0;
     for (int i = 0; i < n; ++i) ss += (double)x[i] * x[i];
     const float scale = 1.0f / sqrtf((float)(ss / n) + eps);
@@ -565,6 +571,10 @@ void in2_rmsnorm_unweighted(const float *x, int n, float eps, float *out)
 /* Weighted RMS norm, the form used by attn_norm / ffn_norm / the full-layer input norms. */
 void in2_rmsnorm(const float *x, const float *w, int n, float eps, float *out)
 {
+    if (!getenv("IN2_NO_GPU_NORM")) {
+        if (wubu_vk_rmsnorm(x, w, n, eps, out, 1)) return;
+        in2_stinky_die("fwd:in2_rmsnorm", -1);
+    }
     extern double in2_wall_now(void);
     const double _n0 = getenv("IN2_TIMETY") ? in2_wall_now() : 0.0;
     double ss = 0.0;
