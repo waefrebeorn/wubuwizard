@@ -1814,3 +1814,6 @@ Concat [q(NH*HD,qcl), k(NKV*HD,scale=1)] -> wubu_vk_l2clip(NH+NKV,HD,thr) -> sca
 
 ## 2026-12-09 wq joins wk/wv defer span (sliding); fullseq clip merge SKIPPED
 Deferred q-clip freed wq: begin at wq, wk/wv append, one collect = 1 submit for 3 projections (guard: IN2_DUMP_Q_PRE disables, it reads q pre-collect; error paths collect to reset span state). Census @64: total subs 79179->76848 (-36/tok = sliding layers; iq/matvec tags unchanged because wq submits were stale-tagged norm). Fullseq q+k merge evaluated and SKIPPED: tau must stay post-clip per position, three q-clip paths (loop/fuse3/batch), QCMP probes in two places -- ~12 subs/tok for high breakage risk. Remaining census @64: norm ~30k, iq 16.6k, matvec 12.6k, clip 8.2k, msg 8.2k, other 3.3k (total 76848 = 1201/tok).
+
+## 2026-12-09 sliding q/k/v slot norms batched rows=3
+msgs branch restructured: phase A computes all 3 slot msggates into [s][t][d] scratch (g_k copy + loop_q_in dump preserved in place), phase B one weighted rmsnorm(rows=3, weight=an) per token + scatter to xn/xkk/xvv. Escape IN2_NO_GPU_NORM keeps per-row CPU loop. Census @64: norm 30296->25240 (-79/tok), total subs 76848->74128 (1158/tok), correct text.
