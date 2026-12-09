@@ -1272,3 +1272,29 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
   legacy single pool), admission histogram reverted with the slab experiment.
 - Baseline perf (32tok, default): wubu_iq_rows 25.6% (CPU dequant dots), memmove 9.7%,
   in2_matvec_avx2 3.6%, expm1f 3.1%, cache_upload_iq_inner 2.9%, in2_rel_bias_table 2.2%.
+
+### 2026-12-09 Strata CURRENT source read (HEAD 3c18849) + wide msggate built; doorbell window is small by construction
+- session.hpp (current HEAD, supersedes @6e38f588 read): layer = THREE graphs
+  (preA mixer, preB moe_route, post moe_finish+gr_write) + 5 prefix graphs for
+  stage pricing. Two honest admissions we had not sequestered:
+  (1) "A per-layer CPU pool cannot be hidden behind a strictly serial residual
+  chain... the CPU term is answered by Phase 3's VRAM cache and not by this
+  pipeline" — overlap window = shared-expert tail only.
+  (2) `session_replay` omits post graphs; published "pure GPU" figures from it
+  were wrong (ERRORS.md A4) — replay_full is the floor. Their --no-pool round
+  trip 38.73ms vs 26.32ms floor: 12.4ms/tok in the host loop, fix = R2.4 fewer
+  driver calls (ms_host counter split at the ring).
+- Locally step8 mlp_input mixes over CB `res`, so CPU experts are NOT
+  doorbell-independent either; window would be conv_stream+addvec tail only.
+- Wide msggate BUILT (Strata loop-controller shape): msggate_scales/g/gate
+  .comp+.spv, wubu_vk_graph_rec_msggate_wide (3 dispatches: scales WG,
+  g per-rank WG x256-stride, gate per-element). Gate test_vk_msggate_wide
+  PASS both replays at engine dims (2304,64): relRMS 8.9e-08, maxabs 4.8e-07.
+  Engine IN2_LAYER_CB now records msg passes in-CB (pre_normed=0, msgs buffer
+  rewritten per token, weights borrowed at record) — replaces 7g-e host seam.
+  BUT in-engine CB ON 8.51 vs OFF 9.34 tok/s @128 (prenorm CB was 9.14):
+  9 extra dispatches+barriers per msg visit (~+125us/visit) — per-visit
+  submit+fence+wait (~434us) remains the tax. CB stays default-OFF.
+  Until: doorbell split (pre/post CBs + poll, no fence wait per visit)
+  AND/OR immediate-path driver-call diet (VKPH head/resolve ~738us/call
+  class in the census — resolve memoization), wide msggate does not win.

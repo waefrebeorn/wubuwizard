@@ -129,6 +129,11 @@ int wubu_vk_graph_rec_msggate(vk_graph_t *g, uint64_t hb, uint64_t hoff, uint64_
                               uint64_t db, uint64_t doff, uint64_t fb, uint64_t foff,
                               uint64_t gb, uint64_t goff, uint64_t ob, uint64_t ooff,
                               int d, int rank, float eps);
+int wubu_vk_graph_rec_msggate_wide(vk_graph_t *g, uint64_t hb, uint64_t hoff, uint64_t mb, uint64_t moff,
+                                   uint64_t db, uint64_t doff, uint64_t fb, uint64_t foff,
+                                   uint64_t gb, uint64_t goff, uint64_t ob, uint64_t ooff,
+                                   int d, int rank, float eps); /* wide 3-dispatch msggate (2026-12-09) */
+
 int wubu_vk_graph_rec_mixattn(vk_graph_t *g, uint64_t nb, uint64_t noff, uint64_t qb, uint64_t qoff,
                               uint64_t ob, uint64_t ooff, int n, int nq, int d);
 int wubu_vk_graph_rec_sumx(vk_graph_t *g, uint64_t xb, uint64_t xoff, uint64_t sb, uint64_t soff, int rows, int n);

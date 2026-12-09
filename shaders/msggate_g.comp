@@ -1,0 +1,30 @@
+// msggate_g.comp -- wide msggate phase 2: g[r] = down[r] . [h*sch; m*scm].
+// One workgroup per rank row; 256 threads stride the d chunks, WG-reduce.
+#version 450
+#extension GL_ARB_separate_shader_objects : enable
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer H { float h[]; };
+layout(set = 0, binding = 1) buffer M { float m[]; };
+layout(set = 0, binding = 2) buffer Down { float down[]; };
+layout(set = 0, binding = 3) buffer Sc { float sc[]; };
+layout(set = 0, binding = 4) buffer G { float g[]; };
+layout(push_constant) uniform PC { uint d; uint rank; } pc;
+shared float sh_red[256];
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    uint r = gl_WorkGroupID.x;
+    float sch = sc[0], scm = sc[1];
+    float acc = 0.0;
+    uint base = r * 2u * pc.d;
+    for (uint i = tid; i < pc.d; i += 256u) {
+        acc += down[base + i] * h[i] * sch;
+        acc += down[base + pc.d + i] * m[i] * scm;
+    }
+    sh_red[tid] = acc;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) sh_red[tid] += sh_red[tid + s];
+        barrier();
+    }
+    if (tid == 0u) g[r] = sh_red[0];
+}

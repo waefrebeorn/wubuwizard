@@ -4789,7 +4789,7 @@ static int graph_attn2_body(vk_graph_t *g, int64_t tid_q, const void *rows_q, in
     else if (msg_mode) {
         VkBuffer abs3[3] = { ab_, ab1_, ab2_ };
         for (int s3 = 0; s3 < 3; ++s3) {
-            if (!wubu_vk_graph_rec_msggate(g, xb_, 0, (VkBuffer)(uintptr_t) msgsb_h, (VkDeviceSize) s3 * (size_t) n_in * 4,
+            if (!wubu_vk_graph_rec_msggate_wide(g, xb_, 0, (VkBuffer)(uintptr_t) msgsb_h, (VkDeviceSize) s3 * (size_t) n_in * 4,
                                             mdw_[s3], 0, mfw_[s3], 0, mgw_[s3], 0, mgg_[s3], 0, n_in, msg_rank, eps)) {
                 entry_unpin(eq); entry_unpin(ek); entry_unpin(ev); entry_unpin(eo); return 0;
             }
@@ -5313,6 +5313,55 @@ int wubu_vk_graph_rec_msggate(vk_graph_t *g, uint64_t hb_, uint64_t hoff, uint64
     struct { uint32_t d, rank; float eps; } pc = { (uint32_t) d, (uint32_t) rank, eps };
     vkCmdPushConstants(g->cb, MG.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc);
     vkCmdDispatch(g->cb, 1u, 1u, 1u);
+    return 1;
+}
+/* ---- wide msggate (3 dispatches; Strata loop-controller shape, 2026-12-09) ---- */
+static struct { VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe; int ready, failed; } MGW1, MGW2, MGW3;
+static int mgw_ready(void)
+{
+    if (MGW1.ready) return 1;
+    if (MGW1.failed) return 0;
+    if (!wubu_vk_ds_layout(&MGW1.dsl, 3) || !wubu_vk_kernel2("shaders/msggate_scales.spv", MGW1.dsl, 8, &MGW1.pl, &MGW1.pipe) ||
+        !wubu_vk_ds_layout(&MGW2.dsl, 5) || !wubu_vk_kernel2("shaders/msggate_g.spv", MGW2.dsl, 8, &MGW2.pl, &MGW2.pipe) ||
+        !wubu_vk_ds_layout(&MGW3.dsl, 6) || !wubu_vk_kernel2("shaders/msggate_gate.spv", MGW3.dsl, 8, &MGW3.pl, &MGW3.pipe)) { MGW1.failed = 1; return 0; }
+    MGW1.ready = 1;
+    return 1;
+}
+int wubu_vk_graph_rec_msggate_wide(vk_graph_t *g, uint64_t hb_, uint64_t hoff, uint64_t mb_, uint64_t moff,
+                                   uint64_t db_, uint64_t doff, uint64_t fb_, uint64_t foff,
+                                   uint64_t gb_, uint64_t goff, uint64_t ob_, uint64_t ooff,
+                                   int d, int rank, float eps)
+{
+    VkBuffer hb = (VkBuffer)(uintptr_t) hb_, mb = (VkBuffer)(uintptr_t) mb_, db = (VkBuffer)(uintptr_t) db_;
+    VkBuffer fb = (VkBuffer)(uintptr_t) fb_, gb = (VkBuffer)(uintptr_t) gb_, ob = (VkBuffer)(uintptr_t) ob_;
+    if (!g || !g->cb || !mgw_ready() || d <= 0 || rank <= 0) return 0;
+    VkBuffer scb = graph_buf_impl(g, 64, 0, NULL);
+    VkBuffer gbuf = graph_buf_impl(g, (VkDeviceSize) rank * 4, 0, NULL);
+    if (!scb || !gbuf) return 0;
+    VkDescriptorSet ds;
+    if (!graph_rec_ds(g, MGW1.dsl, &ds)) return 0;
+    { VkBuffer bufs[3] = { hb, mb, scb }; const VkDeviceSize offs[3] = { hoff, moff, 0 }; graph_ds_write_off(ds, bufs, offs, 3); }
+    vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, MGW1.pipe);
+    vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, MGW1.pl, 0, 1, &ds, 0, NULL);
+    { struct { uint32_t d; float eps; } pc = { (uint32_t) d, eps };
+      vkCmdPushConstants(g->cb, MGW1.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
+    vkCmdDispatch(g->cb, 1u, 1u, 1u);
+    graph_barrier(g->cb);
+    if (!graph_rec_ds(g, MGW2.dsl, &ds)) return 0;
+    { VkBuffer bufs[5] = { hb, mb, db, scb, gbuf }; const VkDeviceSize offs[5] = { hoff, moff, doff, 0, 0 }; graph_ds_write_off(ds, bufs, offs, 5); }
+    vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, MGW2.pipe);
+    vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, MGW2.pl, 0, 1, &ds, 0, NULL);
+    { struct { uint32_t d, rank; } pc = { (uint32_t) d, (uint32_t) rank };
+      vkCmdPushConstants(g->cb, MGW2.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
+    vkCmdDispatch(g->cb, (uint32_t) rank, 1u, 1u);
+    graph_barrier(g->cb);
+    if (!graph_rec_ds(g, MGW3.dsl, &ds)) return 0;
+    { VkBuffer bufs[6] = { hb, mb, fb, gb, gbuf, ob }; const VkDeviceSize offs[6] = { hoff, moff, foff, goff, 0, ooff }; graph_ds_write_off(ds, bufs, offs, 6); }
+    vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, MGW3.pipe);
+    vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, MGW3.pl, 0, 1, &ds, 0, NULL);
+    { struct { uint32_t d, rank; } pc = { (uint32_t) d, (uint32_t) rank };
+      vkCmdPushConstants(g->cb, MGW3.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
+    vkCmdDispatch(g->cb, (uint32_t) ((d + 255) / 256), 1u, 1u);
     return 1;
 }
 int wubu_vk_graph_rec_mixattn(vk_graph_t *g, uint64_t nb_, uint64_t noff, uint64_t qb_, uint64_t qoff,

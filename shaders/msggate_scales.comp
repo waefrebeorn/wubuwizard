@@ -1,0 +1,34 @@
+// msggate_scales.comp -- wide msggate phase 1: rms scales of h and m.
+// One workgroup; writes scales[0]=sch, scales[1]=scm. Split of msggate.comp
+// so phases 2/3 can parallelize across workgroups (Strata loop-controller
+// shape: wide kernels, host overlaps the CPU expert pool).
+#version 450
+#extension GL_ARB_separate_shader_objects : enable
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer H { float h[]; };
+layout(set = 0, binding = 1) buffer M { float m[]; };
+layout(set = 0, binding = 2) buffer Sc { float sc[]; };
+layout(push_constant) uniform PC { uint d; float eps; } pc;
+shared float sh_red[256];
+float red_sum(float v) {
+    sh_red[gl_LocalInvocationID.x] = v;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (gl_LocalInvocationID.x < s) sh_red[gl_LocalInvocationID.x] += sh_red[gl_LocalInvocationID.x + s];
+        barrier();
+    }
+    float r = sh_red[0];
+    barrier();
+    return r;
+}
+void main() {
+    uint tid = gl_LocalInvocationID.x;
+    float ssh = 0.0, ssm = 0.0;
+    for (uint i = tid; i < pc.d; i += 256u) { float a = h[i]; ssh += a * a; float b = m[i]; ssm += b * b; }
+    float shh = red_sum(ssh);
+    float smm = red_sum(ssm);
+    if (tid == 0u) {
+        sc[0] = inversesqrt(shh / float(pc.d) + pc.eps);
+        sc[1] = inversesqrt(smm / float(pc.d) + pc.eps);
+    }
+}
