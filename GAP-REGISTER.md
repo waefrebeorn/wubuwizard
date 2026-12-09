@@ -2104,3 +2104,21 @@ prefill = batched spans (recorded forward_batch tape, Strata-style), NOT more ma
 Block-scaled i8 GEMM (per-32 scales inside coopmat) remains unbuilt: coopMatPerElementRowNV
 does not resolve for workgroup-scope accumulator in glslang 11.16 (probed 2026-12-09).
 Production decode unchanged: @64 census 35547, canonical text.
+
+## 2026-12-09 decode submit decomposition + host-gap measurement (IN2_GAP)
+IN2_TS+IN2_GAP @64: graph GPU busy 2.28s/8907; HOSTGAP2 poll->first-submit pure host
+turnaround 0.228s/5372 (42us avg) -- host turnaround is NOT the gap. Span->span direct
+turnaround 4.2us (1360 cases). The 7.95s poll->graphsubmit interval is discrete GPU work
+between spans (their submits+waits), not host latency. Strata-style overlap therefore
+requires GPU-resident activations between spans (their forward_batch tape), not just
+deferred polls -- our host h[] residual stream forces the poll.
+SUBHIST (return-address hist in vk_submit_locked, IN2_GAP) @64 of 35547:
+graph_submit_io 6732, rmsnorm 6728 (105/tok), shortconv 3807, up_flush_locked 3659
+(upload flushes, first-touch working set), moe_chain 3263, router 3263, replay_io 2719,
+msggate 2216, l2clip 816, matvec_locked 608, shortconv_dyn 544, attn_win 544, rmsnorm3 272,
+bt_defer_collect 272.
+RNHIST (callsite hist in wubu_vk_rmsnorm): in2_rmsnorm helper 3125, in2_mix 1903,
+in2_layer_sliding direct 1340+20, fullseq 272, model_mix 68.
+Next discrete-norm targets: sliding phaseB fallback loop (3x in2_rmsnorm -> wubu_vk_rmsnorm
+rows=3), in2_mix internal norms, slot0 path. All env-gated IN2_GAP instrumentation kept
+(zero-cost when off: one branch per submit / per rmsnorm call).

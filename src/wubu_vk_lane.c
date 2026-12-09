@@ -1,3 +1,4 @@
+#define _GNU_SOURCE 1
 /* wubu_vk_lane.c -- Vulkan compute lane for Q8_0 projections, with VRAM residency. See wubu_vk_lane.h.
  *
  * One owner of the card for this engine. Everything here is measured by tools/vk_q8_bench.c and tools/vk_lane_test.c:
@@ -13,6 +14,7 @@
 #include <omp.h>   /* omp_in_parallel (dn ctx shared-path guard) */   /* WuBuHIVE library: the entry hive below is the real wb_hive, not a hand-rolled copy */
 #include "wubu_k_repack.h"
 #include <pthread.h>
+#include <dlfcn.h>
 
 #include <vulkan/vulkan.h>
 #include <stdio.h>
@@ -902,10 +904,23 @@ typedef struct iq_ctx {
     int nsets;
 } iq_ctx_t;
 static _Thread_local iq_ctx_t *g_iq_ctx;
+double g_gap_total_s = 0.0; long g_gap_n = 0; double g_gap_last_s = 0.0; int g_gap_on = -1; /* host turnaround: poll-return -> next submit (IN2_GAP) */
+double g_gap2_total_s = 0.0; long g_gap2_n = 0;
+static double gap_now_(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
 static pthread_mutex_t g_iq_submit_mtx = PTHREAD_MUTEX_INITIALIZER;
 /* Every vkQueueSubmit in the lane funnels through here: queue submits serialize (Khronos guide),
  * record/wait stay parallel. Lock hold is the submit call only. */
+static void *g_sub_hist[16]; static long g_sub_hist_n[16]; static long g_sub_hist_other = 0;
+void *g_rn_hist_p[16]; long g_rn_hist_n[16];
+void in2_submit_hist_dump(void) {
+    uintptr_t base = 0; { Dl_info di; if (dladdr((const void *) in2_submit_hist_dump, &di)) base = (uintptr_t) di.dli_fbase; }
+    for (int i = 0; i < 16; ++i) if (g_sub_hist_n[i]) fprintf(stderr, "SUBHIST %lx %ld\n", (unsigned long) ((uintptr_t) g_sub_hist[i] - base), g_sub_hist_n[i]);
+    if (g_sub_hist_other) fprintf(stderr, "SUBHIST other %ld\n", g_sub_hist_other);
+    for (int i = 0; i < 16; ++i) if (g_rn_hist_n[i]) fprintf(stderr, "RNHIST %lx %ld\n", (unsigned long) ((uintptr_t) g_rn_hist_p[i] - base), g_rn_hist_n[i]);
+}
 static VkResult vk_submit_locked(VkSubmitInfo *si, VkFence fence) {
+    if (g_gap_on > 0) { void *ra = __builtin_return_address(0); int i; for (i = 0; i < 16; ++i) { if (g_sub_hist[i] == ra) break; if (!g_sub_hist[i]) { g_sub_hist[i] = ra; break; } } if (i < 16) g_sub_hist_n[i]++; else g_sub_hist_other++; }
+    if (g_gap_on > 0 && g_gap_last_s > 0) { g_gap2_total_s += gap_now_() - g_gap_last_s; ++g_gap2_n; g_gap_last_s = 0; }
     pthread_mutex_lock(&g_iq_submit_mtx);
     g_vk_tagc[g_vk_tag & 11]++; g_vk_tag = T_OTHER;   /* census honesty: leakage lands in other */
     const VkResult r = vkQueueSubmit(L.q, 1, si, fence);
@@ -4102,6 +4117,7 @@ static int wubu_vk_rmsnorm_inner(const float *x, const float *w, int n, float ep
 }
 int wubu_vk_rmsnorm(const float *x, const float *w, int n, float eps, float *out, int rows)
 {
+    if (g_gap_on > 0) { void *ra = __builtin_return_address(0); int i; for (i = 0; i < 16; ++i) { if (g_rn_hist_p[i] == ra) break; if (!g_rn_hist_p[i]) { g_rn_hist_p[i] = ra; break; } } if (i < 16) g_rn_hist_n[i]++; }
     pthread_mutex_lock(&g_vk_lane_mtx);
     const int rc = wubu_vk_rmsnorm_inner(x, w, n, eps, out, rows);
     pthread_mutex_unlock(&g_vk_lane_mtx);
@@ -5016,6 +5032,9 @@ void wubu_vk_graph_set_io(vk_graph_t *g, float *in_map, size_t in_bytes, float *
     g->io_out_map = out_map; g->io_out_bytes = out_bytes;
 }
 static double graph_now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
+static void gap_init(void) { if (g_gap_on < 0) g_gap_on = getenv("IN2_GAP") ? 1 : 0; }
+static void gap_mark_poll(void) { gap_init(); if (g_gap_on) g_gap_last_s = graph_now_s(); }
+static void gap_mark_submit(void) { gap_init(); if (g_gap_on && g_gap_last_s > 0) { g_gap_total_s += graph_now_s() - g_gap_last_s; ++g_gap_n; g_gap_last_s = 0; } }
 /* Doorbell submit/poll (7g-h, Strata session_loop shape): submit WITHOUT waiting, host does other
  * work, then poll the mapped doorbell flag the CB fills as its last act. Plain memory spin vs
  * vkGetFenceStatus driver-call polling in vk_counted_wait. Fence is still waited after the flag
@@ -5029,6 +5048,7 @@ uint64_t wubu_vk_graph_io_in_handle(vk_graph_t *g)
 }
 int wubu_vk_graph_submit_raw(vk_graph_t *g)
 {
+    gap_mark_submit();
     if (!g || !g->recorded) return 0;
     if (vkGetFenceStatus(L.dev, g->fence) != VK_SUCCESS) return 0; /* previous submit still in flight: caller must poll first */
     if (g->ts_pool) { vkResetQueryPool(L.dev, g->ts_pool, 0, 2); if (g->ts_rec) g->ts_done = 1; }
@@ -5050,6 +5070,7 @@ uint64_t wubu_vk_graph_io_out_handle(vk_graph_t *g)
 }
 int wubu_vk_graph_submit_io(vk_graph_t *g, const float *x)
 {
+    gap_mark_submit();
     if (!g || !g->recorded || !g->io_in_map || !x) return 0;
     if (vkGetFenceStatus(L.dev, g->fence) != VK_SUCCESS) return 0; /* previous submit still in flight: caller must poll first */
     if (g->ts_pool) { vkResetQueryPool(L.dev, g->ts_pool, 0, 2); if (g->ts_rec) g->ts_done = 1; } /* host-side reset (in-CB reset crashed the NVIDIA driver) */
@@ -5091,6 +5112,7 @@ int wubu_vk_graph_poll_io(vk_graph_t *g, float *out)
         }
     }
     memcpy(out, g->io_out_map, g->io_out_bytes);
+    gap_mark_poll();
     return 1;
 }
 double wubu_vk_graph_ms_to_ring(vk_graph_t *g) { return g ? g->ms_to_ring : 0.0; }
@@ -5098,6 +5120,7 @@ long wubu_vk_graph_rings_mid(vk_graph_t *g) { return g ? g->rings_mid : 0; }
 long wubu_vk_graph_polls(vk_graph_t *g) { return g ? g->polls : 0; }
 int wubu_vk_graph_replay_io(vk_graph_t *g, const float *x, float *out)
 {
+    gap_mark_submit();
     if (!g || !g->recorded || !g->io_in_map || !g->io_out_map || !x || !out) return 0;
     if (vkGetFenceStatus(L.dev, g->fence) != VK_SUCCESS) return 0;
     if (g->ts_pool) { vkResetQueryPool(L.dev, g->ts_pool, 0, 2); if (g->ts_rec) g->ts_done = 1; }
@@ -5120,6 +5143,7 @@ int wubu_vk_graph_replay_io(vk_graph_t *g, const float *x, float *out)
 
 int wubu_vk_graph_replay(vk_graph_t *g, const float *x, float *out)
 {
+    gap_mark_submit();
     if (!g || !g->recorded || !x || !out) return 0;
     if (vkGetFenceStatus(L.dev, g->fence) != VK_SUCCESS) return 0;   /* previous replay still in flight: caller must not overwrite */
     if (g->ts_pool) { vkResetQueryPool(L.dev, g->ts_pool, 0, 2); if (g->ts_rec) g->ts_done = 1; }
