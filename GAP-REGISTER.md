@@ -1012,3 +1012,27 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
   weight buffers vs host) before fixing. Remaining for whole-layer engine wiring: device KV
   for sliding attention (M2 blocker), MoE guact/dn/escadd segment after the ffn rmsnorm, and
   the full-attention layer variant.
+- ONLINE RESEARCH 2026-12-08 (MoE dispatch granularity, sequestered before slice 7e):
+  (1) llama.cpp issue #33270 (2026-11-28): Vulkan MoE decode fully resident reaches only
+  ~50-67 tok/s vs ~260-280 bandwidth roofline; cause identified as MUL_MAT_ID executed as one
+  small dispatch per (token,expert,matrix) -- ~576 kernels of ~1.4MB per token, each ~2us of
+  reads but latency/occupancy bound. Fusion OFF costs -17.6% (821->1829 dispatches/token).
+  Directly validates our per-expert-slab + one-CB direction and warns engine wiring must NOT
+  reintroduce per-expert submits. (2) llama.cpp PR #33745 (jeffbolznv): fused MoE decode kernels
+  MOE_GATE_UP (gate+up+GLU in one dispatch) and MOE_DOWN_SUM (down + routing-weighted expert
+  sum in one dispatch); tg128 118.8-122.3 -> 124.1-124.9. Our iq_guact already fuses gate+up+
+  silu+esc per expert row; escadd is the down-sum analogue as a separate dispatch -- fusing
+  dn+escadd is a named later micro-opt. (3) PR #33412 generated epilogue fusion: plain decode
+  +12-15% but speculative verify slower (register pressure) -- fusion depth must stay
+  verify-aware when MTP lands. (4) TritonMoE (arXiv 2605.23911): grouped GEMM alone 15.4x over
+  expert loop; gate+up fusion +1.15x more -- dispatch-count collapse dominates fusion depth,
+  matching issue #33270.
+- SLICE 7e RESULT 2026-12-08: MoE segment appended to the 7d assembly in ONE CB (ffn rmsnorm
+  -> iq_guact(IQ1_S) -> q20 dn -> escadd), expo/expo_dn rewritten per replay, gate
+  tools/test_vk_graph_layer3.c PASS both replays (maxabs 4.8e-06/6.7e-06, the 7a wo-leg class),
+  finite outputs, ~378 us/op one submit. Synthetic-weight note: full-range rand bytes overflow
+  IQ1_S/q20 scales at D=512 shapes (identical infs both paths); gate uses small-range bytes.
+  Neighbours re-run green. A hidden-state-in/hidden-state-out sliding layer now exists as a
+  single recorded CB at synthetic shapes. Remaining before engine wiring: full-attention layer
+  variant, device KV (M2 blocker), real expert slab addressing in place of expo rewrite,
+  deferred barriers at record time.
