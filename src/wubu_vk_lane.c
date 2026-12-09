@@ -879,6 +879,9 @@ typedef struct iq_ctx {
     VkBuffer gu_stage, dxq;      /* chain-only: gate_up output staging + act output/down input (f32) */
     VkBuffer expo_dn; VkDeviceMemory expo_dnm; uint32_t *expo_dn_map;   /* down-only expo table (gate expo lives in cx->expo) */
     VkBuffer dng_w, dng_ws; VkDeviceMemory dng_wm, dng_wsm; size_t dng_cap;   /* device gather of resident dn slabs */
+    VkBuffer gug_w, gug_ws; VkDeviceMemory gug_wm, gug_wsm; size_t gug_cap, gug_scap;   /* gather-mode visit buffers (iq_begin_inner) */
+    entry *gat[64]; int gat_n;   /* slab entries pinned for the in-flight gathered visit */
+    uint64_t gat_gen;   /* bumped when the gather buffers realloc: invalidates the fake entry's cached set */
     VkDeviceMemory gusm, dxqm;
     VkDescriptorSet act_ds;      /* act kernel set over THIS ctx's buffers (from the arena pool: never reset) */
     struct { int64_t id; VkDescriptorSet ds; uint64_t gen; } qsets[64];   /* down-contract sets, keyed like sets[] */
@@ -911,6 +914,8 @@ static void iq_ctx_destroy(iq_ctx_t *cx) {
     if (cx->dacts) { vkDestroyBuffer(L.dev, cx->dacts, NULL); vkFreeMemory(L.dev, cx->dactsm, NULL); }
     if (cx->out) { vkDestroyBuffer(L.dev, cx->out, NULL); vkFreeMemory(L.dev, cx->outm, NULL); }
     if (cx->expo) { vkDestroyBuffer(L.dev, cx->expo, NULL); vkFreeMemory(L.dev, cx->expom, NULL); }
+    if (cx->gug_w) { vkDestroyBuffer(L.dev, cx->gug_w, NULL); vkFreeMemory(L.dev, cx->gug_wm, NULL); }
+    if (cx->gug_ws) { vkDestroyBuffer(L.dev, cx->gug_ws, NULL); vkFreeMemory(L.dev, cx->gug_wsm, NULL); }
     if (cx->gu_stage) { vkDestroyBuffer(L.dev, cx->gu_stage, NULL); vkFreeMemory(L.dev, cx->gusm, NULL); }
     if (cx->dxq) { vkDestroyBuffer(L.dev, cx->dxq, NULL); vkFreeMemory(L.dev, cx->dxqm, NULL); }
     free(cx);
@@ -1309,11 +1314,11 @@ static entry *stage_finish(int64_t id, int ty, int n_rows, int n_in, int nblk,
     if (!scratch) { L_res_bytes += e->bytes; L_pool_bytes[pool] += e->bytes; }
     if (getenv("IN2_VK_EVICT") && !scratch) fprintf(stderr, "INSERT id=%lld ty=%d bytes=%zu res=%zu cache_n=%d\n",
         (long long) id, ty, e->bytes, L_res_bytes, L.cache_n);
-    if (!buf_make((VkDeviceSize) wbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+    if (!buf_make((VkDeviceSize) wbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &e->w, &e->wm, NULL)) {
         if (getenv("IN2_UNION_WHY")) fprintf(stderr, "UPFAIL buf(w) %.1f MB ty=%d\n", (double) wbytes / 1e6, ty);
         e = NULL; goto done; }
-    if (!buf_make((VkDeviceSize) sbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+    if (!buf_make((VkDeviceSize) sbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                   VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &e->ws, &e->wsm, NULL)) {
         if (getenv("IN2_UNION_WHY")) fprintf(stderr, "UPFAIL buf(scales) %.1f MB ty=%d\n", (double) sbytes / 1e6, ty);
         e = NULL; goto done; }
@@ -2045,7 +2050,61 @@ static int iq_begin_inner(int64_t id, const void *rows, int ty, int n_rows_total
     g_iq_pipe += vk_now() - tp0;
 
     const double tc0 = vk_now();
-    entry *e = cache_get_pinned(id);
+    /* GATHER mode (2026-12-09, ExactMoE slot shape): group/deferred visits over a multi-expert tensor resolve
+     * PER-EXPERT slab entries (keyed id + expert*(slab_bytes>>6), uploaded only on miss) and device-copy the
+     * routed slabs into this ctx's visit buffer; expo indexes the SLOT. Whole-tensor upload to use 8 of 128
+     * experts measured 424 uploads / 17.9 s at 32 tokens. IN2_NO_GATHER restores the whole-tensor path. */
+    int gathered = 0;
+    size_t slab_w_g = 0, slab_s_g = 0;
+    entry fake_e; memset(&fake_e, 0, sizeof fake_e);
+    if (!getenv("IN2_NO_GATHER") && !(getenv("IN2_GATHER_ONLYTY") && ty != atoi(getenv("IN2_GATHER_ONLYTY"))) && !epos && n_entries >= 1 && n_entries <= 64 &&
+        n_out > 0 && n_rows_total > n_out && (n_rows_total % n_out) == 0 && slot >= 0) {
+        iq_ctx_t *cx0 = iq_ctx_get();
+        if (cx0) {
+            const size_t srb = (size_t) gguf_raw_size(ty, n_in);
+            const size_t slab_raw = (size_t) n_out * srb;
+            const int dstride_g = (ty == 17) ? 3 : (ty == 40 ? 4 : (ty == 23 ? 8 : 1));
+            slab_w_g = (size_t) n_out * (size_t) (n_in / IQ_ELEMS(slot)) * (size_t) IQ_WORDS(slot) * 4u;
+            slab_s_g = (size_t) n_out * (size_t) (n_in / IQ_ELEMS(slot)) * (size_t) dstride_g * 4u;
+            const size_t need_w = slab_w_g * (size_t) n_entries, need_s = slab_s_g * (size_t) n_entries;
+            int ok = 1;
+            /* Independent caps: the scales buffer's need depends on the format's dstride (ty17=3, ty40=4),
+             * the words buffer's does not (ty19/17 share word size but ty17 needs 3x the scales) -- sizing
+             * ws off the words cap handed ty17 a third of the scales buffer it needed (gate: collect fault). */
+            if (need_w > cx0->gug_cap) {
+                if (cx0->gug_w) { vkDestroyBuffer(L.dev, cx0->gug_w, NULL); vkFreeMemory(L.dev, cx0->gug_wm, NULL); cx0->gug_w = VK_NULL_HANDLE; }
+                if (buf_make(need_w, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &cx0->gug_w, &cx0->gug_wm, NULL)) { cx0->gug_cap = need_w; cx0->gat_gen++; }
+            }
+            if (need_s > cx0->gug_scap) {
+                if (cx0->gug_ws) { vkDestroyBuffer(L.dev, cx0->gug_ws, NULL); vkFreeMemory(L.dev, cx0->gug_wsm, NULL); cx0->gug_ws = VK_NULL_HANDLE; }
+                if (buf_make(need_s, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT,
+                             VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &cx0->gug_ws, &cx0->gug_wsm, NULL)) { cx0->gug_scap = need_s; cx0->gat_gen++; }
+            }
+            if (cx0->gug_w == VK_NULL_HANDLE || cx0->gug_ws == VK_NULL_HANDLE) ok = 0;
+            cx0->gat_n = 0;
+            for (int k = 0; k < n_entries && ok; ++k) {
+                const int ex = idx[k];
+                if (ex < 0 || ex >= n_rows_total / n_out) { ok = 0; break; }
+                const int64_t sid = id + (int64_t) (1LL << 40) + (int64_t) ex * (int64_t) (slab_raw >> 6);   /* salted: expert 0 must not alias the whole-tensor id */
+                entry *se = cache_get_pinned(sid);
+                if (!se) { se = cache_upload_iq(sid, (const unsigned char *) rows + (size_t) ex * slab_raw, ty, n_out, n_in); if (se) entry_pin(se); }
+                if (!se || se->ty != ty || se->n_in != n_in || se->n_rows != n_out) { if (se) entry_unpin(se); ok = 0; break; }
+                cx0->gat[cx0->gat_n++] = se;
+            }
+            if (!ok) { for (int k = 0; k < cx0->gat_n; ++k) entry_unpin(cx0->gat[k]); cx0->gat_n = 0; }
+            else {
+                gathered = 1;
+                /* ONE cached set per ctx (id from the ctx pointer, gen bumps on realloc): a fresh set per
+                 * visit churned the descriptor pool into resets that kill act_ds mid-chain. */
+                fake_e.id = (int64_t) (uintptr_t) cx0 | (int64_t) 0xA700000000000000LL;
+                fake_e.gen = cx0->gat_gen;
+                fake_e.w = cx0->gug_w; fake_e.ws = cx0->gug_ws;
+                fake_e.ty = ty; fake_e.n_in = n_in; fake_e.n_rows = n_rows_total;
+            }
+        }
+    }
+    entry *e = gathered ? &fake_e : cache_get_pinned(id);
     g_iq_cache += vk_now() - tc0;
     if (!e) {
         const double _up0 = vk_now();
@@ -2075,7 +2134,7 @@ static int iq_begin_inner(int64_t id, const void *rows, int ty, int n_rows_total
     if (!cx) { entry_unpin(e); if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY nocx line %d\n", __LINE__); return 0; }
     cx->pinned = e;
     tl_act_map = cx->act_map; tl_acts_map = cx->acts_map;
-    if (a32 && (epos ? n_pos : 1) > 64) { entry_unpin(e); cx->pinned = NULL; if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY a32 line %d\n", __LINE__); return 0; }   /* ctx act staging holds 64 f32 positions (q8 staging covers all MAX_POS) */
+    if (a32 && (epos ? n_pos : 1) > 64) { entry_unpin(e); cx->pinned = NULL; for (int k = 0; k < cx->gat_n; ++k) entry_unpin(cx->gat[k]); cx->gat_n = 0; if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY a32 line %d\n", __LINE__); return 0; }   /* ctx act staging holds 64 f32 positions (q8 staging covers all MAX_POS) */
     if (a32) {
         /* raw activation, one float block per position: float offset p * n_in, exactly what the f32 shader indexes */
         for (int p = 0; p < (epos ? n_pos : 1); ++p) act_f32_at(x + (size_t) p * (size_t) n_in, n_in, p * n_in);
@@ -2100,7 +2159,7 @@ static int iq_begin_inner(int64_t id, const void *rows, int ty, int n_rows_total
             return 0;
         }
     for (int k = 0; k < n_entries; ++k)
-        cx->expo_map[k] = (uint32_t) (((uint32_t) (epos ? epos[k] : 0) << 24) | ((uint32_t) idx[k] * (uint32_t) n_out));
+        cx->expo_map[k] = (uint32_t) (((uint32_t) (epos ? epos[k] : 0) << 24) | ((uint32_t) (gathered ? k : idx[k]) * (uint32_t) n_out));
 
     /* nblk is per-format: the iq formats count 256-element blocks, q2_0 and nvfp4 count 64-element ones. */
     const int blk_elems = IQ_ELEMS(slot);
@@ -2121,7 +2180,7 @@ static int iq_begin_inner(int64_t id, const void *rows, int ty, int n_rows_total
     g_iq_prep += vk_now() - tqa2;
     const double trec = vk_now();
     VkDescriptorSet _ds = iq_ctx_ds(e, cx);
-    if (_ds == VK_NULL_HANDLE) { entry_unpin(e); cx->pinned = NULL; if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY nods line %d\n", __LINE__); return 0; }
+    if (_ds == VK_NULL_HANDLE) { entry_unpin(e); cx->pinned = NULL; for (int k = 0; k < cx->gat_n; ++k) entry_unpin(cx->gat[k]); cx->gat_n = 0; if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY nods line %d\n", __LINE__); return 0; }
     vkResetCommandBuffer(cx->cb, 0);   /* spec-clean re-begin (was relying on driver tolerance) */
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     vkBeginCommandBuffer(cx->cb, &bi);
@@ -2136,6 +2195,18 @@ static int iq_begin_inner(int64_t id, const void *rows, int ty, int n_rows_total
         mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         vkCmdPipelineBarrier(cx->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
                              0, 1, &mb, 0, NULL, 0, NULL);
+    }
+    if (gathered) {
+        for (int k = 0; k < cx->gat_n; ++k) {
+            VkBufferCopy cw = { 0, (VkDeviceSize) k * (VkDeviceSize) slab_w_g, (VkDeviceSize) slab_w_g };
+            VkBufferCopy cs2 = { 0, (VkDeviceSize) k * (VkDeviceSize) slab_s_g, (VkDeviceSize) slab_s_g };
+            vkCmdCopyBuffer(cx->cb, cx->gat[k]->w, cx->gug_w, 1, &cw);
+            vkCmdCopyBuffer(cx->cb, cx->gat[k]->ws, cx->gug_ws, 1, &cs2);
+        }
+        VkMemoryBarrier mbg = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+        mbg.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; mbg.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        vkCmdPipelineBarrier(cx->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT,
+                             0, 1, &mbg, 0, NULL, 0, NULL);
     }
     if (getenv("IN2_NP_DBG")) fprintf(stderr, "VKDBG begin: id=%lld slot=%d n_in=%d n_out=%d n_exps=%d act[0..3]=%d %d %d %d "
             "scale[0..1]=%.4f %.4f ds=%p pipe=%p\n", (long long) id, slot, n_in, n_out, n_entries,
@@ -2161,7 +2232,7 @@ static int iq_begin_inner(int64_t id, const void *rows, int ty, int n_rows_total
     { pthread_mutex_lock(&g_iq_submit_mtx);   /* queue submits serialize (Khronos guide); record/wait stay parallel */
       const VkResult _sr = vkQueueSubmit(L.q, 1, &si, cx->fence);
       pthread_mutex_unlock(&g_iq_submit_mtx);
-      if (_sr != VK_SUCCESS) { entry_unpin(cx->pinned); cx->pinned = NULL; if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY2 line %d\n", __LINE__); return 0; } }
+      if (_sr != VK_SUCCESS) { entry_unpin(cx->pinned); cx->pinned = NULL; for (int k = 0; k < cx->gat_n; ++k) entry_unpin(cx->gat[k]); cx->gat_n = 0; if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY2 line %d\n", __LINE__); return 0; } }
     L.iq_dispatch_s += vk_now() - t0;
     L.iq_dispatches++;
     if (g_ts_on) {
@@ -2250,7 +2321,8 @@ static int iq_collect_inner(float *y) {
     memcpy(y, cx->out_map, (size_t) cx->pending * sizeof(float));
     g_iq_copy += vk_now() - tcp;
     cx->pending = 0;
-    entry_unpin(cx->pinned); cx->pinned = NULL;
+    entry_unpin(cx->pinned); cx->pinned = NULL; for (int k = 0; k < cx->gat_n; ++k) entry_unpin(cx->gat[k]); cx->gat_n = 0;
+    for (int k = 0; k < cx->gat_n; ++k) entry_unpin(cx->gat[k]); cx->gat_n = 0;
     return 1;
 }
 
@@ -7051,8 +7123,8 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
     si.commandBufferCount = 1; si.pCommandBuffers = &cb;
     vkResetFences(L.dev, 1, &cx->fence);
     ++g_vk_subs;
-    if (vk_submit_locked(&si, cx->fence) != VK_SUCCESS) { for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); if (qds_arr[i]) vkFreeDescriptorSets(L.dev, L.dp, 1, &qds_arr[i]); } if (gds_keep) vkFreeDescriptorSets(L.dev, cx->dpool, 1, &gds_keep); entry_unpin(cx->pinned); cx->pinned = NULL; t_iq_hold = 0; return -12; }
-    if (vk_counted_wait(L.dev, 1, &cx->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) { for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); if (qds_arr[i]) vkFreeDescriptorSets(L.dev, L.dp, 1, &qds_arr[i]); } if (gds_keep) vkFreeDescriptorSets(L.dev, cx->dpool, 1, &gds_keep); entry_unpin(cx->pinned); cx->pinned = NULL; t_iq_hold = 0; return -13; }
+    if (vk_submit_locked(&si, cx->fence) != VK_SUCCESS) { for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); if (qds_arr[i]) vkFreeDescriptorSets(L.dev, L.dp, 1, &qds_arr[i]); } if (gds_keep) vkFreeDescriptorSets(L.dev, cx->dpool, 1, &gds_keep); entry_unpin(cx->pinned); cx->pinned = NULL; for (int k = 0; k < cx->gat_n; ++k) entry_unpin(cx->gat[k]); cx->gat_n = 0; t_iq_hold = 0; return -12; }
+    if (vk_counted_wait(L.dev, 1, &cx->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) { for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); if (qds_arr[i]) vkFreeDescriptorSets(L.dev, L.dp, 1, &qds_arr[i]); } if (gds_keep) vkFreeDescriptorSets(L.dev, cx->dpool, 1, &gds_keep); entry_unpin(cx->pinned); cx->pinned = NULL; for (int k = 0; k < cx->gat_n; ++k) entry_unpin(cx->gat[k]); cx->gat_n = 0; t_iq_hold = 0; return -13; }
     {   VkMappedMemoryRange mr = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
         mr.memory = cx->outm; mr.offset = 0; mr.size = VK_WHOLE_SIZE;
         vkInvalidateMappedMemoryRanges(L.dev, 1, &mr); }
@@ -7063,7 +7135,7 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
     L.q_calls++;
     for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); if (qds_arr[i]) vkFreeDescriptorSets(L.dev, L.dp, 1, &qds_arr[i]); }
     if (gds_keep) vkFreeDescriptorSets(L.dev, cx->dpool, 1, &gds_keep);
-    entry_unpin(cx->pinned); cx->pinned = NULL; cx->pending = 0; t_iq_hold = 0;   /* sets freed only after the wait above */
+    entry_unpin(cx->pinned); cx->pinned = NULL; for (int k = 0; k < cx->gat_n; ++k) entry_unpin(cx->gat[k]); cx->gat_n = 0; cx->pending = 0; t_iq_hold = 0;   /* sets freed only after the wait above */
     return 0;
 }
 
