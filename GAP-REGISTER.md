@@ -1036,3 +1036,27 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
   single recorded CB at synthetic shapes. Remaining before engine wiring: full-attention layer
   variant, device KV (M2 blocker), real expert slab addressing in place of expo rewrite,
   deferred barriers at record time.
+- SLICE 7f RESULT 2026-12-08 (real-shape gate + wiring design, research-sequestered):
+  Engine-true Mini geometry measured from the model itself: d=2304, 48 layers, core [6,18)
+  with n_loops=3 (each core layer visited 3x per token), n_expert=128 top-8, d_ff_expert=1152,
+  swa_window=1024, NH=16 HD=256 NKV=8 (QDIM=4096 KDIM=2048). KV census at ctx=1024:
+  8 full x 1024 + 64 sliding x 1024 rows = 576 MB (64 = sliding layers incl. loop visits).
+  test_vk_graph_attnseg_real: the slice-7c attn segment at NIN=2304 CAP=1024 GP=37 PASSES
+  both replays (maxabs 3.8e-06/2.6e-06) at 822.2 us/op one submit -- no workgroup/dispatch
+  limits hit at engine dims. WIRING DESIGN for in2_sliding.c (decode-only, env IN2_LAYER_CB):
+  (a) record lazily per (layer,visit) at first decode token, snapshot K_hist/V_hist + conv
+  rings from the CPU per-visit pools (boot kv, in2_kv pools hold EXT=swa_window rows per
+  visit; gp semantics = absolute position, cap=swa_window -- matches rec_attn2_prewo exactly);
+  (b) device rings then carry state across replays; CPU pools must either be updated from
+  device on any fallback/snap/restore path or stay canonical with a per-token device->host
+  copy-back of the appended row (16384 floats/token/layer for K+V at KDIM=2048 -- cheap);
+  (c) MoE stays OUTSIDE the CB (host seam after ffn rmsnorm; immediate guact/dn/escadd or a
+  second CB) because expert residency changes per token -- Ostinato (arXiv 2611.11533) solves
+  this with zero-slot padded device graphs + static lookup tables when all routes resident;
+  on 8GB we are not all-resident, so host seam stands (Strata two-graph shape);
+  (d) shape-stable capture buckets (llama.cpp issue #27009: fixed {1,2,4,8} token buckets,
+  padding written to a reserved dummy ring row) are the pattern if batched decode wiring
+  follows; (e) full-attention layers need cap=ctx device rings -- VRAM-gated, 8 layers x
+  ctx x KDIM x 2 x 4B (2.1 GB at ctx=262144) -- wire sliding (40 layers) first, full after a
+  VRAM budget pass. Next implementation slice 7g: IN2_LAYER_CB decode wiring for sliding
+  layers in in2_sliding.c, token-identity A/B vs immediate at 128 greedy tokens.
