@@ -1835,3 +1835,6 @@ Spans engage every sliding decode visit (CBDIAG _nv 4608=36x128; polls/ms counte
 
 ## 2026-12-09 fullseq wk/wv pair-deferred; IN2_QKV_FUSED A/B marginal
 Live fullseq decode (qkv_kernel default, fuse3 env-off): wk+wv per-t matvec_nt now under one bt_defer span (serial loop only -- bt ctx deferring flag is not OMP-safe; the wrel/sink OMP loop at fullseq:411 deliberately NOT deferred). Census @64: subs 49730->49186, correct, 3.57 tok/s. IN2_QKV_FUSED=1 A/B: subs 49294 (pre-pair baseline 49730, -7/tok), correct text, speed in-band -- nt3 fusion is partial; left env-gated.
+
+## 2026-12-09 long-run + gate batch verification (post span/defer/rmsnorm3 waves)
+@512 run: 4.46 tok/s, GEN_TEXT correct, 95040B output -- no span-ring/defer drift over long horizon. Gates re-run PASS: test_vk_iq_gather (alternating), test_vk_msggate, test_vk_mixattn, test_rmsnorm (incl rmsnorm3 case). Evaluated+rejected this round: fullseq multi-row msggate (7MB weight staging washes the submit saving), Wg/Wo defer pairing (host-sequential through gate mul).
