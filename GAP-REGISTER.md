@@ -2158,3 +2158,12 @@ main-pass only. Multi-shape [il][has_msgs][n_blocks] + fprep [il][n_blocks]: cen
 Remaining discrete norms @64: helper in2_rmsnorm 1494 (23/tok), sliding phaseB 1340+20
 (sliding:1166/:1173, 21/tok -- slot0 norm when layer CB covers slots 1,2 in-graph),
 model_mix 68. NEXT candidates: helper callers line-level; slot0 norm into CB prelude.
+
+## 2026-12-09 xn-norm remainder + sinkbt retest (neutral, stays OFF)
+Discrete norms left @64 (census 30379): helper 1494 = sliding no-msgs else-branch xn norm
+(:1251, ~13/tok non-core visits) + model emb/final (~2/tok) + decline tails; sliding direct
+1340+20 = phaseB xn norm (slot0only :1166 + else :1173). xn feeds host sink matvec (:1291)
+even when layer CB engages (relb computes bias in-CB from xn0, sink stays host).
+IN2_CB_SINKBT=1 retest @64: 30531 vs 30379 (+152, ty30 record uploads) -- still neutral.
+Real fold needs sinkbt engagements to actually fire on relb entries (record-variant audit)
+or xn0 exported from span io_out. NEXT: audit snap_relb vs snap_msg sinkbt coverage.
