@@ -2256,3 +2256,16 @@ Next levers (recorded, not built): (1) chain3 token2/L06 drift root-cause (prep+
 one-submit; -1094 subs/tok era measure was SLOWER though -- revisit only with drift fix);
 (2) previous-token router-id prefetch into slab pool (needs slot keying in in2_moe +
 prefetch ids matching chain slab sids; UPDBL machinery in place).
+
+## 2026-12-09 temporal expert prefetch (IN2_MOE_PF) -- measured NEUTRAL, stays off
+Previous-visit router picks per layer (pf_last_idx[128][8], stored after routing in in2_moe)
+enqueue gate_up+dn slab uploads (ids exactly matching chain demand: gu gid+(1<<40)+ex*(slab>>6),
+dn file_offset+ex*slab) at in2_moe entry via wubu_vk_iq_prefetch worker. Prediction overlap
+is high (PFSTAT ~4.1 hit experts/visit), but result @64: subs 26507 (vs 26512), wait 5.70s
+(vs 5.68s), up_flush 3822 (vs 3827), VKUPLOAD count 3828 (vs 3833 baseline). Worker-bound:
+~816 enqueues/token vs slab pack throughput ~1k/s on one thread -- ring drops most jobs and
+demand uploads on the main thread anyway. MoE-Infinity-style prefetch needs pack offload
+parallelism or far-ahead prediction (predict N tokens ahead via router-matrix extrapolation
+on host -- router is cheap; predicted ids from current x through NEXT layer's router before
+attention? same-layer pre-attention prediction per arXiv:2511.10676 is the documented fix).
+Code kept env-gated IN2_MOE_PF; default off.

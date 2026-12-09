@@ -677,6 +677,31 @@ void moe_hist_dump(void)
 /* One device launch for a whole layer's active experts. Priced in isolation at 2.39x against per-expert calls and
  * bit-identical to them (tools/moe_batch_price.c), which matters because the per-expert path is 192 launches per token. */
 
+/* Temporal expert prefetch (MoE-Infinity pattern): previous visit's router picks for this
+ * layer predict this visit's slabs; enqueue async uploads at entry, store picks after routing. */
+static int pf_last_idx[128][8];
+static int pf_last_n[128];
+extern int wubu_vk_iq_prefetch(int64_t id, const void *rows, int ty, int n_rows, int n_in);
+static void in2_moe_pf_enqueue(gguf_ctx *ctx, const wubu_in2_layer_t *L, int il, int d, int NE, int DFF)
+{
+    if (!(il >= 0 && il < 128) || pf_last_n[il] <= 0 || !L->gate_up.info || !L->down.info) return;
+    const int ty_gu = (int) L->gate_up.info->ggml_type, ty_dn = (int) L->down.info->ggml_type;
+    const size_t slab_gu = (size_t) (2 * DFF) * (size_t) gguf_raw_size(ty_gu, d);
+    const size_t slab_dn = (size_t) d * (size_t) gguf_raw_size(ty_dn, DFF);
+    if (!slab_gu || !slab_dn) return;
+    const unsigned char *gbase = wubu_inkling2_map_ptr_n(ctx, &L->gate_up, (size_t) NE * slab_gu);
+    const unsigned char *dnbase = wubu_inkling2_map_ptr_n(ctx, &L->down, (size_t) NE * slab_dn);
+    if (!gbase || !dnbase) return;
+    const int64_t gid = (int64_t) 0x9A0000000000LL | (int64_t) (L->gate_up.info->data_offset >> 6);
+    for (int k = 0; k < pf_last_n[il]; ++k) {
+        const int ex = pf_last_idx[il][k];
+        if (ex < 0 || ex >= NE) continue;
+        (void) wubu_vk_iq_prefetch(gid + (int64_t) (1LL << 40) + (int64_t) ex * (int64_t) (slab_gu >> 6),
+                                   gbase + (size_t) ex * slab_gu, ty_gu, 2 * DFF, d);
+        (void) wubu_vk_iq_prefetch((int64_t) L->down.file_offset + (int64_t) ex * (int64_t) slab_dn,
+                                   dnbase + (size_t) ex * slab_dn, ty_dn, d, DFF);
+    }
+}
 int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
             int il, const float *x, int n_tok, float *out)
 {
@@ -771,6 +796,7 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
     } }
     const wubu_in2_layer_t *L = &m->layer[il];
     const int d = cfg->d_model, NE = cfg->n_expert, TOPK = cfg->n_expert_used, DFF = cfg->d_ff_expert;
+    if (getenv("IN2_MOE_PF") && n_tok == 1 && !getenv("IN2_NO_GATHER")) in2_moe_pf_enqueue(ctx, L, il, d, NE, DFF);
     /* Borrowed: the router matrix is a read-only matvec weight and was being copied (1.1 MB) and freed on every visit. */
     const float *Wr = in2_tensor_borrow(ctx, &L->router);
     float *cb = in2_tensor_to_f32(ctx, &L->exp_bias, NULL);
@@ -1071,6 +1097,10 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
             snprintf(pp, sizeof pp, "%s/blk.%d.picks.bin", getenv("IN2_DUMP_PICKS"), il);
             FILE *pf = fopen(pp, "ab");
             if (pf) { fwrite(idx, sizeof(int), (size_t)got, pf); fclose(pf); }
+        }
+        if (il >= 0 && il < 128 && got > 0 && got <= 8) {
+            if (getenv("IN2_MOE_PF_STATS")) { static long _pv, _ph; ++_pv; for (int q_ = 0; q_ < got; ++q_) for (int r_ = 0; r_ < pf_last_n[il]; ++r_) if (idx[q_] == pf_last_idx[il][r_]) { ++_ph; break; } if ((_pv % 512) == 0) fprintf(stderr, "[PFSTAT] visits=%ld hit_experts=%ld (%.1f%% of picks)\n", _pv, _ph, 100.0 * (double) _ph / ((double) _pv * 4.0)); }
+            pf_last_n[il] = got; for (int q_ = 0; q_ < got; ++q_) pf_last_idx[il][q_] = idx[q_];
         }
         in2_tk_route += in2_now() - _rt; const double _zt = in2_now();
         /* IN2_MOE_HIST: routing histogram keyed by (layer, expert). Answers the only question that decides whether a
