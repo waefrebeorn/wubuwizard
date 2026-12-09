@@ -1,0 +1,82 @@
+// attn_ring_dgp.comp -- attn_ring with gp read from a fixed-address device buffer
+// (binding 6) instead of push constants, so ONE recorded CB replays at any position:
+// the caller writes the current gp into the gp buffer before each replay. jlo/nkey
+// are derived in-shader: jlo = gp+1>cap ? gp+1-cap : 0, nkey = gp-jlo+1.
+// Parity: tools/test_vk_graph_devgp.c vs wubu_vk_attn_ring immediate entry.
+#version 450
+#extension GL_ARB_separate_shader_objects : enable
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer Q { float q[]; };
+layout(set = 0, binding = 1) buffer K { float k[]; };
+layout(set = 0, binding = 2) buffer V { float v[]; };
+layout(set = 0, binding = 3) buffer Bias { float bias[]; };
+layout(set = 0, binding = 4) buffer Sink { float sinkv[]; };
+layout(set = 0, binding = 5) buffer O { float o[]; };
+layout(set = 0, binding = 6) buffer Gpb { uint gp; } gpb;
+layout(push_constant) uniform PC {
+    uint nh; uint hd; uint kdim; uint kvh_stride; uint ext; uint cap;
+} pc;
+shared float sh_red[256];
+shared float sh_logits[4096];
+float red_sum(float v) {
+    sh_red[gl_LocalInvocationID.x] = v;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (gl_LocalInvocationID.x < s) sh_red[gl_LocalInvocationID.x] += sh_red[gl_LocalInvocationID.x + s];
+        barrier();
+    }
+    float r = sh_red[0];
+    barrier();
+    return r;
+}
+float red_max(float v) {
+    sh_red[gl_LocalInvocationID.x] = v;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (gl_LocalInvocationID.x < s) sh_red[gl_LocalInvocationID.x] = max(sh_red[gl_LocalInvocationID.x], sh_red[gl_LocalInvocationID.x + s]);
+        barrier();
+    }
+    float r = sh_red[0];
+    barrier();
+    return r;
+}
+void main() {
+    uint h = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    uint gp = gpb.gp;
+    uint jlo = (gp + 1u > pc.cap) ? (gp + 1u - pc.cap) : 0u;
+    uint nkey = gp - jlo + 1u;
+    uint kvh = h / pc.kvh_stride;
+    uint qoff = h * pc.hd;
+    float inv_sqrt_hd = inversesqrt(float(pc.hd));
+    for (uint jj = 0u; jj < nkey; ++jj) {
+        uint j = jlo + jj;
+        uint row = j % pc.cap;
+        uint dist = gp - j;
+        float part = 0.0;
+        uint koff = row * pc.kdim + kvh * pc.hd;
+        for (uint i = tid; i < pc.hd; i += 256u) part += q[qoff + i] * k[koff + i];
+        float dot = red_sum(part);
+        if (tid == 0u) sh_logits[jj] = dot * inv_sqrt_hd + (dist < pc.ext ? bias[h * pc.ext + dist] : 0.0);
+        barrier();
+    }
+    float mx = -1e30;
+    for (uint jj = tid; jj < nkey; jj += 256u) mx = max(mx, sh_logits[jj]);
+    mx = red_max(mx);
+    mx = max(mx, sinkv[h]);
+    float ssum = 0.0;
+    for (uint jj = tid; jj < nkey; jj += 256u) ssum += exp(sh_logits[jj] - mx);
+    ssum = red_sum(ssum);
+    if (tid == 0u) sh_red[0] = ssum + exp(sinkv[h] - mx);
+    barrier();
+    float inv = 1.0 / sh_red[0];
+    for (uint i = tid; i < pc.hd; i += 256u) {
+        float acc = 0.0;
+        uint voff = kvh * pc.hd + i;
+        for (uint jj = 0u; jj < nkey; ++jj) {
+            uint row = (jlo + jj) % pc.cap;
+            acc += exp(sh_logits[jj] - mx) * inv * v[row * pc.kdim + voff];
+        }
+        o[qoff + i] = acc;
+    }
+}

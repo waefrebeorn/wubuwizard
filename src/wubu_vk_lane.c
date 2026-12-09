@@ -4336,8 +4336,9 @@ int wubu_vk_graph_record_attn(vk_graph_t *g, int64_t tid_q, const void *rows_q, 
 
 static void graph_ds_write_off(VkDescriptorSet ds, VkBuffer *bufs, const VkDeviceSize *offs, int nbuf)
 {
-    VkDescriptorBufferInfo dbi[6];
-    VkWriteDescriptorSet wr[6];
+    if (nbuf <= 0 || nbuf > 16) return; /* was fixed [6]: 7-binding devgp layouts overflowed (2026-12-08) */
+    VkDescriptorBufferInfo dbi[16];
+    VkWriteDescriptorSet wr[16];
     memset(wr, 0, sizeof wr);
     for (int i = 0; i < nbuf; ++i) {
         dbi[i].buffer = bufs[i]; dbi[i].offset = offs[i]; dbi[i].range = VK_WHOLE_SIZE; /* sentinel stays whole: WHOLE-off wraps past maxStorageBufferRange (validation VUID-00333/00342, 2026-12-08) */
@@ -4406,7 +4407,8 @@ static int wubu_vk_kernel2(const char *spv, VkDescriptorSetLayout dsl, uint32_t 
 }
 static int wubu_vk_ds_layout(VkDescriptorSetLayout *dsl, int nbind)
 {
-    VkDescriptorSetLayoutBinding b[6];
+    if (nbind <= 0 || nbind > 16) return 0; /* was fixed [6] (2026-12-08) */
+    VkDescriptorSetLayoutBinding b[16];
     for (int i = 0; i < nbind; ++i) { b[i].binding = (uint32_t) i; b[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; b[i].descriptorCount = 1; b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT; b[i].pImmutableSamplers = NULL; }
     VkDescriptorSetLayoutCreateInfo li = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
     li.bindingCount = (uint32_t) nbind; li.pBindings = b;
@@ -4414,8 +4416,9 @@ static int wubu_vk_ds_layout(VkDescriptorSetLayout *dsl, int nbind)
 }
 static int wubu_vk_ds_pool_set(VkDescriptorPool *pool, VkDescriptorSetLayout dsl, VkDescriptorSet *ds, VkBuffer *bufs, int nbuf)
 {
-    VkDescriptorBufferInfo dbi[6];
-    VkWriteDescriptorSet wr[6];
+    if (nbuf <= 0 || nbuf > 16) return 0;
+    VkDescriptorBufferInfo dbi[16];
+    VkWriteDescriptorSet wr[16];
     memset(wr, 0, sizeof wr);
     for (int i = 0; i < nbuf; ++i) {
         dbi[i].buffer = bufs[i]; dbi[i].offset = 0; dbi[i].range = VK_WHOLE_SIZE;
@@ -5424,6 +5427,64 @@ int wubu_vk_graph_rec_copy(vk_graph_t *g, uint64_t sb_, uint64_t soff, uint64_t 
     if (!g || !g->cb || !bytes) return 0;
     VkBufferCopy c = { soff, doff, bytes };
     vkCmdCopyBuffer(g->cb, (VkBuffer)(uintptr_t) sb_, (VkBuffer)(uintptr_t) db_, 1, &c);
+    return 1;
+}
+
+/* Device-gp variants (slice 7g-a): gp read from a fixed-address gp buffer (last
+ * binding) instead of push constants, so ONE recorded CB replays at any position.
+ * Caller owns the gp buffer (wubu_vk_graph_buf(g,4,1,&map)) and writes
+ * *(uint32_t *)map = gp before each replay (Strata rounds 211-214 shape). */
+typedef struct { VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe; int ready, failed; } dgp_kernel_t;
+static dgp_kernel_t SRD, ARD;
+static int srd_ready(void)
+{
+    if (SRD.ready) return 1;
+    if (SRD.failed) return 0;
+    if (!wubu_vk_ds_layout(&SRD.dsl, 4)) { SRD.failed = 1; return 0; }
+    if (!wubu_vk_kernel2("shaders/shortconv_ring_dgp.spv", SRD.dsl, 12, &SRD.pl, &SRD.pipe)) { SRD.failed = 1; return 0; }
+    SRD.ready = 1; return 1;
+}
+static int ard_ready(void)
+{
+    if (ARD.ready) return 1;
+    if (ARD.failed) return 0;
+    if (!wubu_vk_ds_layout(&ARD.dsl, 7)) { ARD.failed = 1; return 0; } if (!wubu_vk_kernel2("shaders/attn_ring_dgp.spv", ARD.dsl, 24, &ARD.pl, &ARD.pipe)) { ARD.failed = 1; return 0; }
+    ARD.ready = 1; return 1;
+}
+int wubu_vk_graph_rec_shortconv_ring_dgp(vk_graph_t *g, uint64_t xb_, uint64_t wb_, uint64_t ob_, uint64_t gpb_,
+                                         int cap, int channels, int k)
+{
+    if (!g || !g->cb || !srd_ready()) return 0;
+    if (cap <= 0 || channels <= 0 || channels > 8192 || k <= 0 || k > 16) return 0;
+    VkDescriptorSet ds;
+    if (!graph_ds_alloc(g, SRD.dsl, &ds)) return 0;
+    { VkBuffer bufs[4] = { (VkBuffer)(uintptr_t) xb_, (VkBuffer)(uintptr_t) wb_, (VkBuffer)(uintptr_t) ob_, (VkBuffer)(uintptr_t) gpb_ };
+      graph_ds_write_off(ds, bufs, (const VkDeviceSize[]){0,0,0,0}, 4); }
+    vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, SRD.pipe);
+    vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, SRD.pl, 0, 1, &ds, 0, NULL);
+    { struct { uint32_t channels, k, cap; } pc = { (uint32_t) channels, (uint32_t) k, (uint32_t) cap };
+      vkCmdPushConstants(g->cb, SRD.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
+    vkCmdDispatch(g->cb, (uint32_t) ((channels + 255) / 256), 1u, 1u);
+    return 1;
+}
+int wubu_vk_graph_rec_attn_ring_dgp(vk_graph_t *g, uint64_t qb_, uint64_t kb_, uint64_t vb_, uint64_t bib_,
+                                    uint64_t sib_, uint64_t ob_, uint64_t gpb_,
+                                    int nh, int hd, int kdim, int kvh_stride, int ext, int cap)
+{
+    if (!g || !g->cb || !ard_ready()) { return 0; }
+    if (nh <= 0 || nh > 64 || hd <= 0 || hd > 8192 || kdim <= 0 || cap <= 0 || ext <= 0 || kvh_stride <= 0) { return 0; }
+    VkDescriptorSet ds;
+    if (!graph_ds_alloc(g, ARD.dsl, &ds)) { return 0; }
+    { VkBuffer bufs[7] = { (VkBuffer)(uintptr_t) qb_, (VkBuffer)(uintptr_t) kb_, (VkBuffer)(uintptr_t) vb_,
+                           (VkBuffer)(uintptr_t) bib_, (VkBuffer)(uintptr_t) sib_, (VkBuffer)(uintptr_t) ob_,
+                           (VkBuffer)(uintptr_t) gpb_ };
+      graph_ds_write_off(ds, bufs, (const VkDeviceSize[]){0,0,0,0,0,0,0}, 7); }
+    vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, ARD.pipe);
+    vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, ARD.pl, 0, 1, &ds, 0, NULL);
+    { struct { uint32_t nh, hd, kdim, kvh_stride, ext, cap; } pc =
+        { (uint32_t) nh, (uint32_t) hd, (uint32_t) kdim, (uint32_t) kvh_stride, (uint32_t) ext, (uint32_t) cap };
+      vkCmdPushConstants(g->cb, ARD.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
+    vkCmdDispatch(g->cb, (uint32_t) nh, 1u, 1u);
     return 1;
 }
 

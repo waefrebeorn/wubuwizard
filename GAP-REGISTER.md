@@ -1060,3 +1060,23 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
   ctx x KDIM x 2 x 4B (2.1 GB at ctx=262144) -- wire sliding (40 layers) first, full after a
   VRAM budget pass. Next implementation slice 7g: IN2_LAYER_CB decode wiring for sliding
   layers in in2_sliding.c, token-identity A/B vs immediate at 128 greedy tokens.
+- ONLINE RESEARCH 2026-12-08 (device-gp wiring pattern, sequestered): Strata session.hpp
+  (rounds 211-214): "everything per-token (the position, the step counts) arrives through
+  fixed-address device buffers" because a graph bakes in its arguments; the SECOND graph per
+  layer (moe_finish + gr_write) launches after the host pool runs; token graph = pre[l]
+  graphs + device doorbell wait + post[l] graphs. Our push-constant gp violates this: one
+  recorded CB is valid at exactly ONE position, and the window-setup conv loop (JLO..GP-1)
+  re-runs every replay. Device-gp is therefore a prerequisite for engine wiring, not an opt.
+- SLICE 7g-a RESULT 2026-12-08: device-gp shader variants shortconv_ring_dgp.comp /
+  attn_ring_dgp.comp (gp from last binding, a caller-owned 4B mapped buffer; attn derives
+  jlo/nkey in-shader), lane records wubu_vk_graph_rec_shortconv_ring_dgp /
+  _attn_ring_dgp. Gate tools/test_vk_graph_devgp.c: ONE CB replays at gp=37 AND gp=38
+  (gp buffer rewritten between replays), bit-exact (0.0) vs immediate
+  wubu_vk_shortconv_ring / wubu_vk_attn_ring at both positions, 37.8 us/op.
+  BUG FOUND+FICED in lane: wubu_vk_ds_layout / wubu_vk_ds_pool_set / graph_ds_write_off used
+  fixed [6] stack arrays; a 7-binding layout segfaulted inside vkCreateDescriptorSetLayout.
+  All three enlarged to [16] with guards. Neighbours re-run green (attnseg_real, layer3,
+  attnseg). REMAINING for 7g-b: bt append with device-gp (bt writes kraw[slot*kdim] with
+  baked ybase -- needs a dgp bt variant or staging+copy), rec_attn2_prewo_dgp body using
+  current-slot-only conv (historical kcb/vcb rows persist on device; slot reuse recomputes
+  at its own token), then 7g-c engine wiring in in2_sliding.c.

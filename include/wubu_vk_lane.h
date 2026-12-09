@@ -188,6 +188,13 @@ int wubu_vk_graph_rec_bt(vk_graph_t *g, int64_t tid, const void *rows, int ty, i
  * (in2_conv_one semantics). Declines when cap < k. Residual rule is the caller's (rec_addvec). */
 int wubu_vk_graph_rec_conv_stream(vk_graph_t *g, uint64_t xb, uint64_t ringb, uint64_t wb, uint64_t ob,
                                   int gp, int cap, int channels, int k);
+/* Device-gp ring ops (slice 7g-a): gp read from caller-owned gp buffer (graph_buf 4B mapped);
+ * write *(uint32_t*)map = gp before replay. One CB replays at any position. */
+int wubu_vk_graph_rec_shortconv_ring_dgp(vk_graph_t *g, uint64_t xb, uint64_t wb, uint64_t ob, uint64_t gpb,
+                                         int cap, int channels, int k);
+int wubu_vk_graph_rec_attn_ring_dgp(vk_graph_t *g, uint64_t qb, uint64_t kb, uint64_t vb, uint64_t bib,
+                                    uint64_t sib, uint64_t ob, uint64_t gpb,
+                                    int nh, int hd, int kdim, int kvh_stride, int ext, int cap);
 #endif /* WUBU_VK_LANE_H */
 
 /* Q2_0 (ggml type 42) down projection: n experts, one f32 activation each, results written into ys[i]. Returns 0 on
