@@ -727,6 +727,8 @@ void in2_dump_counters(void)
             if (wubu_vk_rows_ty[y]) fprintf(stderr, "    CENSUS vk_rows ty=%2d rows=%ld\n", y, wubu_vk_rows_ty[y]);
         { extern long in2_vk_tagc(int); static const char *const tn[12] = { "other","iq","matvec","norm","router","attn","conv","actq","clip","msg","act","sampler" };
           for (int i = 0; i < 12; ++i) if (in2_vk_tagc(i)) fprintf(stderr, "VKSUB %-8s %ld\n", tn[i], in2_vk_tagc(i)); }
+        { extern double g_ts_gpu_ns; extern long g_ts_gpu_n;
+          if (g_ts_gpu_n) fprintf(stderr, "GPUTIME graph=%.3fs/%ld (iq via TSPROBE)\n", g_ts_gpu_ns / 1e9, g_ts_gpu_n); }
         fprintf(stderr, "CENSUS cpu_rows_total=%ld vk_subs=%ld vk_waits=%ld wait_wall=%.2fs per_rt=%.0fus\n",
                 tot, g_vk_subs, g_vk_waits, w / 1e6, g_vk_waits ? w / (double) g_vk_waits : 0.0);
     }

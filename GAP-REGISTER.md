@@ -2058,3 +2058,10 @@ l2clip_dgp push 20->32B (+tau_alpha,tau_floor,use_tau; tau read only when use_ta
   wubu_k_repack 7.3% perf = first-touch repack, amortizes over long gens.
 - WUBU_VK_SLAB_MB=2048 -> 3.65 tok/s; =1024 -> 2.57 tok/s (vs 5.4 default 4096). Slab pool is
   load-bearing (ty42 down slabs); pool0 growth does not compensate. Defaults stay.
+
+## 2026-12-09 GPU timestamps (IN2_TS graph spans)
+- Per-graph query pools (host-side vkResetQueryPool in submit paths; in-CB reset segfaults the
+  NVIDIA driver; end-without-begin write also crashes -> ts_armed/ts_rec guards).
+- @64 IN2_TS: graph GPU busy 2.286s/8907 spans (139/tok) vs wait_wall 7.11s vs wall ~11.9s.
+  Spans' GPU execution is only ~19% of wall; fence round-trips dominate. Discrete kernels
+  (iq/matvec/norm submits) are the remaining latency pool -- tag census in log.
