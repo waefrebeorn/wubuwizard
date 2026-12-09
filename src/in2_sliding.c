@@ -27,7 +27,17 @@
  * Passes 2-3 (msgs!=NULL) use the msg-gated body variant (7g-e): three message-gated
  * q/k/v inputs from the caller msgs buffer (rewritten per token), slot0 normed input
  * feeds wgate. Host seam remains at MoE (step 8+), unchanged. */
-typedef struct { vk_graph_t *g; float *hb, *gpb, *bib, *sib, *ring, *pcb, *ao, *gat, *msgm; int visit, state, relb; vk_graph_t *post; float *post_mb; } in2_layer_cb_t; /* post: moe_finish addvec graph (7g-h); post_mb = moeout-conv input map */ /* relb: bias/sink computed in-CB (2026-12-09) */
+typedef struct { vk_graph_t *g; float *hb, *gpb, *bib, *sib, *ring, *pcb, *ao, *gat, *msgm; int visit, state, relb; vk_graph_t *post; float *post_mb;
+    int pend, p_slot, p_pos, p_visit, p_d, p_kdim; float *p_krm, *p_vrm, *p_kcm, *p_vcm; } in2_layer_cb_t; /* pend: deferred pool refresh (7j) */
+static void in2_cb_refresh(in2_layer_cb_t *E) { /* pool refresh for a completed CB visit (7j overlap) */
+    if (!E->pend) return;
+    const int kdim = E->p_kdim;
+    if (E->p_krm && E->p_vrm) in2_kv_store_raw(g_kv, E->p_visit, E->p_krm + (size_t) E->p_slot * kdim, E->p_vrm + (size_t) E->p_slot * kdim);
+    if (E->p_kcm) in2_kv_store_post_k(g_kv, E->p_visit, E->p_pos, E->p_kcm + (size_t) E->p_slot * kdim);
+    if (E->p_vcm) in2_kv_store_post_v(g_kv, E->p_visit, E->p_pos, E->p_vcm + (size_t) E->p_slot * kdim);
+    if (E->ring) in2_kv_store_row_k(g_kv2, E->p_visit, E->ring + (size_t) (E->p_pos % 4) * E->p_d);
+    E->pend = 0;
+} /* post: moe_finish addvec graph (7g-h); post_mb = moeout-conv input map */ /* relb: bias/sink computed in-CB (2026-12-09) */
 static in2_layer_cb_t g_layer_cb[128]; /* state: 0 empty, 1 ready, 2 declined */
 static int in2_cb_tid(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t *tid, const void **rows, int *ty)
 {
@@ -377,6 +387,7 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
         if (cb_il_mask == ~0ULL) { const char *_e = getenv("IN2_LAYER_CB_MASK"); const char *_i = getenv("IN2_LAYER_CB_IL"); if (_e) cb_il_mask = strtoull(_e, NULL, 0); else if (_i) cb_il_mask = 1ULL << (atoi(_i) & 63); }
         if (cb_on && ((cb_il_mask >> (il & 63)) & 1ULL) && n_tok == 1 && !pos && g_kv && g_kv2 && vvis_cb >= 0 && vvis_cb < 128) {
             in2_layer_cb_t *E = &g_layer_cb[vvis_cb];
+            if (E->pend && E->visit != vvis_cb) in2_cb_refresh(E); /* slot reused: flush deferred refresh first (7j) */
             if (E->state == 0) E->state = in2_layer_cb_record(ctx, m, cfg, il, an, vvis_cb, pos0, msgs != NULL) ? 1 : 2;
             if (E->state == 1 && E->visit == vvis_cb && ((E->msgm != NULL) == (msgs != NULL))) {
                 const int DREL2 = (3 * HD) / NH, EXT2 = cfg->swa_window;
@@ -404,11 +415,22 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
                     res = (float *)calloc((size_t)d, sizeof(float));
                     { static double _last_poll = 0.0, _ms_host = 0.0; static long _nv = 0;
                       const double _ts = in2_now(); if (_last_poll) _ms_host += (_ts - _last_poll) * 1e3;
-                      if (res && ((getenv("IN2_CB_DOORBELL") ? (wubu_vk_graph_submit_io(E->g, mixh) && wubu_vk_graph_poll_io(E->g, res) == 1) /* doorbell measured slower than fence replay 2026-12-09: PCIe flag spin vs driver poll; env opt-in */
+                      if (res && getenv("IN2_CB_OVERLAP") && wubu_vk_graph_submit_io(E->g, mixh)) {
+                          in2_cb_refresh(E); /* previous visit's pool refresh hides under this replay (7j) */
+                          if (wubu_vk_graph_poll_io(E->g, res) == 1) {
+                              const int slot2 = ((pos0 % EXT2) + EXT2) % EXT2;
+                              float *krm = NULL, *vrm = NULL, *kcm = NULL, *vcm = NULL;
+                              wubu_vk_graph_ring_maps(E->g, &krm, &vrm, &kcm, &vcm);
+                              E->p_slot = slot2; E->p_pos = pos0; E->p_visit = vvis_cb; E->p_d = d; E->p_kdim = kdim_cb;
+                              E->p_krm = krm; E->p_vrm = vrm; E->p_kcm = kcm; E->p_vcm = vcm; E->pend = 1;
+                              ++g_visit; cb_done = 1;
+                          } else { free(res); res = NULL; }
+                      } else if (res && ((getenv("IN2_CB_DOORBELL") ? (wubu_vk_graph_submit_io(E->g, mixh) && wubu_vk_graph_poll_io(E->g, res) == 1) /* doorbell measured slower than fence replay 2026-12-09: PCIe flag spin vs driver poll; env opt-in */
                                           : (wubu_vk_graph_replay_io(E->g, mixh, res) == 1)))) {
                           _last_poll = in2_now();
                           if ((++_nv % 512) == 0 && getenv("IN2_CB_DIAG")) fprintf(stderr, "CBDIAG visits=%ld ms_to_ring=%.3f ms_host=%.3f rings_mid=%ld polls=%ld\n", _nv, wubu_vk_graph_ms_to_ring(E->g), _ms_host, wubu_vk_graph_rings_mid(E->g), wubu_vk_graph_polls(E->g));
                           { /* fallthrough to refresh below */ }
+                        in2_cb_refresh(E); /* flush any deferred visit before inline refresh (7j) */
                         const int slot2 = ((pos0 % EXT2) + EXT2) % EXT2;
                         float *krm = NULL, *vrm = NULL, *kcm = NULL, *vcm = NULL;
                         wubu_vk_graph_ring_maps(E->g, &krm, &vrm, &kcm, &vcm);

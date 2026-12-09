@@ -1376,3 +1376,11 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
 - A/B @128 interleaved x2: CB 8.62/8.75 vs OFF 10.14/10.44 tok/s -- wall unchanged (host table removal
   ~= added GPU dispatches), BUT CB IDS now TOKEN-IDENTICAL to OFF over 128 tok (previously diverged
   ~token 10 by the bt-repack class; coherent either way). CB stays default-OFF (slower), now correct-class.
+
+### 2026-12-09 slice 7j: CB refresh overlap (IN2_CB_OVERLAP) measured negative, kept gated
+- Submit CB (submit_io) -> previous visit's pool refresh (store_raw/post_k/post_v/store_row_k, ~67us)
+  -> poll_io. Deferred-refresh state in in2_layer_cb_t.pend*, flushed on slot reuse / inline path.
+- A/B @128: CB+OVERLAP 8.15 tok/s vs CB 8.62/8.75 -- SLOWER by ~0.5 tok/s (~125us/visit): poll_io's
+  doorbell spin (clock check every 8192 spins over PCIe reads) overshoots the fence. Token-identical
+  (IDS match vs OFF), nan=0. Kept env opt-in; overlap window (refresh ~67us) < poll overshoot anyway.
+  Third measurement confirming: doorbell polling loses to driver fence poll on this stack.
