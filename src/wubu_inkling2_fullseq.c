@@ -351,6 +351,65 @@ static int in2_fprep_span_run(gguf_ctx *ctx, const wubu_inkling2_model_t *m, con
     return wubu_vk_graph_poll_io(S->g, moein_out) == 1;
 }
 
+/* fullseq seg2 span (IN2_SEG2_CB, default on): step5 gated output projection in one graph.
+ * io_in (one contiguous graph buffer) = [xq(d) | attn_out(qdim)], io_out = [ao(d)].
+ * rec: copy attn_out slice -> sumx(xq) -> bt Wg -> barrier -> gatemul -> barrier -> sumx -> bt Wo.
+ * Handles never carry byte offsets (fprep lesson); decline -> direct GPU path (never CPU). */
+typedef struct { vk_graph_t *g; int state; float *io_in_map, *io_out_map; } seg2_span_t;
+static seg2_span_t g_seg2_span[128];
+
+static int in2_seg2_span_record(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg, int il)
+{
+    const wubu_in2_layer_t *L = &m->layer[il];
+    const int d = cfg->d_model, NH = cfg->n_head, HD = cfg->head_dim;
+    const int qdim = NH * HD;
+    int64_t tid_wg = 0, tid_wo = 0; const void *rwg = NULL, *rwo = NULL; int ty_wg = -1, ty_wo = -1;
+    if (!full_cb_tid(ctx, &L->wgate, &tid_wg, &rwg, &ty_wg)) return 0;
+    if (!full_cb_tid(ctx, &L->wo, &tid_wo, &rwo, &ty_wo)) return 0;
+    /* bt record proven bit-exact only for Q8_0 (8) and Q6_K (14) weights (2026-12-09 SEG2CHK:
+     * il23 Wg ty12/Wo ty13 recorded but computed wrong). K-quant pairs decline to the direct GPU path. */
+    if (!((ty_wg == 8 || ty_wg == 14) && (ty_wo == 8 || ty_wo == 14))) return 0;
+    seg2_span_t *S = &g_seg2_span[il];
+    vk_graph_t *g = wubu_vk_graph_new();
+    if (!g) return 0;
+    S->g = g;
+    const uint64_t hin = wubu_vk_graph_buf(g, sizeof(float) * (size_t) (d + qdim), 1, &S->io_in_map);
+    const uint64_t hao = wubu_vk_graph_buf(g, sizeof(float) * (size_t) d, 1, &S->io_out_map);
+    const uint64_t hao_in = wubu_vk_graph_buf(g, sizeof(float) * (size_t) qdim, 1, NULL);
+    const uint64_t hsx = wubu_vk_graph_buf(g, sizeof(float) * 4, 1, NULL);
+    const uint64_t hgate = wubu_vk_graph_buf(g, sizeof(float) * (size_t) qdim, 1, NULL);
+    const uint64_t hgated = wubu_vk_graph_buf(g, sizeof(float) * (size_t) qdim, 1, NULL);
+    const uint64_t hsg = wubu_vk_graph_buf(g, sizeof(float) * 4, 1, NULL);
+    if (!hin || !hao || !hao_in || !hsx || !hgate || !hgated || !hsg || !S->io_in_map || !S->io_out_map) { wubu_vk_graph_free(g); S->g = NULL; return 0; }
+    const size_t ao_off = sizeof(float) * (size_t) d;
+    int ok = 1;
+    ok = ok && wubu_vk_graph_rec_copy(g, hin, ao_off, hao_in, 0, sizeof(float) * (size_t) qdim) != 0; wubu_vk_graph_rec_barrier(g);
+    ok = ok && wubu_vk_graph_rec_sumx(g, hin, 0, hsx, 0, 1, d) != 0; wubu_vk_graph_rec_barrier(g);
+    ok = ok && wubu_vk_graph_rec_bt(g, tid_wg, rwg, ty_wg, qdim, d, hin, hsx, hgate) != 0; wubu_vk_graph_rec_barrier(g);
+    ok = ok && wubu_vk_graph_rec_gatemul(g, hao_in, hgate, hgated, qdim) != 0; wubu_vk_graph_rec_barrier(g);
+    ok = ok && wubu_vk_graph_rec_sumx(g, hgated, 0, hsg, 0, 1, qdim) != 0; wubu_vk_graph_rec_barrier(g);
+    ok = ok && wubu_vk_graph_rec_bt(g, tid_wo, rwo, ty_wo, d, qdim, hgated, hsg, hao) != 0; wubu_vk_graph_rec_barrier(g);
+    ok = ok && wubu_vk_graph_end(g) != 0;
+    if (!ok) { wubu_vk_graph_free(g); S->g = NULL; return 0; }
+    wubu_vk_graph_set_io(g, S->io_in_map, sizeof(float) * (size_t) (d + qdim), S->io_out_map, sizeof(float) * (size_t) d);
+    return 1;
+}
+
+static int in2_seg2_span_run(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
+                             int il, const float *xq, const float *attn_out, float *ao_out)
+{
+    seg2_span_t *S = &g_seg2_span[il];
+    const int d = cfg->d_model, NH = cfg->n_head, HD = cfg->head_dim;
+    const int qdim = NH * HD;
+    if (S->state == 0) S->state = in2_seg2_span_record(ctx, m, cfg, il) ? 1 : 2;
+    if (S->state != 1 || !S->g) return 0;
+    memcpy(S->io_in_map, xq, sizeof(float) * (size_t) d);
+    memcpy(S->io_in_map + d, attn_out, sizeof(float) * (size_t) qdim);
+    if (!wubu_vk_graph_submit_io(S->g, S->io_in_map)) return 0;
+    return wubu_vk_graph_poll_io(S->g, ao_out) == 1;
+}
+
+
 int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
                        int il, float *h, int n_tok, int pos0, const float *blocks, int n_blocks,
                        const float *msgs, const int *pos)
@@ -841,7 +900,10 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
     const float *Wo = gk ? NULL : in2_tensor_borrow(ctx, &L->wo);
     float *gate = (float *)calloc((size_t)n_tok * qdim, sizeof(float));
     float *ao = (float *)calloc(ND, sizeof(float));
-    if ((gk || (Wg && Wo)) && gate && ao && rc == WUBU_INKLING2_OK) {
+    int seg2_done = 0;
+    if (!getenv("IN2_NO_SEG2_CB") && gk && n_tok == 1 && !pos && il < 128)
+        seg2_done = in2_seg2_span_run(ctx, m, cfg, il, xq, attn_out, ao);
+    if (!seg2_done && (gk || (Wg && Wo)) && gate && ao && rc == WUBU_INKLING2_OK) {
         for (int t = 0; t < n_tok; ++t) {
             float *gt = gate + (size_t)t * qdim;
             if (gk)                       in2_matvec_nt(ctx, &L->wgate, xq + (size_t)t * d, 1, d, qdim, gt);
@@ -851,7 +913,7 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
             if (gk)                       in2_matvec_nt(ctx, &L->wo, gt, 1, qdim, d, ao + (size_t)t * d);
             else                          in2_matvec(Wo, gt, qdim, d, ao + (size_t)t * d);
         }
-    } else rc = WUBU_INKLING2_ERR_IO;
+    } else if (!seg2_done) rc = WUBU_INKLING2_ERR_IO;
 
     if (il == 5 && getenv("IN2_DUMP_FULLATTN")) {
         FILE *af = fopen(getenv("IN2_DUMP_FULLATTN"), "wb");

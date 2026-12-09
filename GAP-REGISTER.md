@@ -1968,3 +1968,13 @@ l2clip_dgp push 20->32B (+tau_alpha,tau_floor,use_tau; tau read only when use_ta
   shim, landing on the Q8 CPU kernel behind the stinky gate. Default parallel runs keep the
   working set resident so it never fires. By user order crash > silent CPU fallback; if serial
   mode is ever required, arena carve/init under OMP=1 is the thing to fix, not the gate.
+
+## 2026-12-09 fullseq seg2 span landed (IN2_SEG2_CB, default on)
+- Step5 gated projection (Wg -> attn_out*sigmoid -> Wo) as one recorded graph per fullseq layer:
+  io_in=[xq|attn_out] (copy slice for gatemul, handles offset-free), rec sumx/bt/gatemul/sumx/bt
+  with barriers. Bit-exact vs direct (SEG2CHK temp gate) for ty8/ty14 weights; il23 (Wg ty12,
+  Wo ty13) bt-record computed WRONG (maxabs 2.33) -> record declines unless both tys in {8,14}.
+- Census 39098 -> 38657 @64. Two bugs on the way: (1) dangling-else rc=ERR_IO when seg2_done
+  (fixed `else if (!seg2_done)`); (2) rec_gatemul takes plain handles (no offsets) unlike other
+  rec ops -- attn_out staged via recorded copy into own buffer.
+- TODO: bt record for K-quant (ty12/13) weights -- investigate rec_bt upload path for Q4_K/Q5_K.
