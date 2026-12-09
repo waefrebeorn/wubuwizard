@@ -2015,3 +2015,11 @@ l2clip_dgp push 20->32B (+tau_alpha,tau_floor,use_tau; tau read only when use_ta
   test_vk_topk, test_vk_l2clip_tau, test_vk_graph_prewo, test_rmsnorm(+3), test_vk_mixattn,
   test_bt_kquant. @512 canonical, 0 CRASH. Engine at span-architecture floor (579 subs/tok);
   next gains require mega-kernel fusion or GPU-side MoE dispatch (chain3 class, drift-prone).
+
+## 2026-12-09 long-prompt OOM fixed (evict-retry in stage_finish)
+- Symptom: ~700-token prompt -> 27x vkAllocateMemory failed -> downstream loud ty14 crash.
+  Budgets (heap-1024MB reserve) don't account KV/graph/arena buffers; raising reserve to 2048MB
+  fixed it but tanked decode (37082->45922 subs, 2.3 tok/s). Fix instead: device-alloc failure in
+  stage_finish (resident mode) now idles + evicts coldest pooled entries and retries (<=64).
+  Also fixed a latent accounting leak: failed uploads never subtracted counted bytes nor destroyed
+  partial buffers. Long prompt rc0; decode census unchanged (retry fires only on failure).

@@ -1324,12 +1324,29 @@ static entry *stage_finish(int64_t id, int ty, int n_rows, int n_in, int nblk,
     if (!scratch) { L_res_bytes += e->bytes; L_pool_bytes[pool] += e->bytes; }
     if (getenv("IN2_VK_EVICT") && !scratch) fprintf(stderr, "INSERT id=%lld ty=%d bytes=%zu res=%zu cache_n=%d\n",
         (long long) id, ty, e->bytes, L_res_bytes, L.cache_n);
-    if (!buf_make((VkDeviceSize) wbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &e->w, &e->wm, NULL)) {
+    /* Heap can still exhaust despite budget accounting (KV/graph/arena live outside the entry
+     * budget): on alloc failure, idle + evict coldest resident entries and retry (2026-12-09
+     * long-prompt OOM: 27 failures then a loud crash; reserve-raise A/B cost 2.3 tok/s decode). */
+    int okw = buf_make((VkDeviceSize) wbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &e->w, &e->wm, NULL);
+    if (!okw && !scratch) {
+        vkDeviceWaitIdle(L.dev);
+        for (int t = 0; t < 64 && !okw && cache_evict_oldest(pool); ++t)
+            okw = buf_make((VkDeviceSize) wbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &e->w, &e->wm, NULL);
+    }
+    if (!okw) {
         if (getenv("IN2_UNION_WHY")) fprintf(stderr, "UPFAIL buf(w) %.1f MB ty=%d\n", (double) wbytes / 1e6, ty);
         e = NULL; goto done; }
-    if (!buf_make((VkDeviceSize) sbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &e->ws, &e->wsm, NULL)) {
+    int oks = buf_make((VkDeviceSize) sbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &e->ws, &e->wsm, NULL);
+    if (!oks && !scratch) {
+        vkDeviceWaitIdle(L.dev);
+        for (int t = 0; t < 64 && !oks && cache_evict_oldest(pool); ++t)
+            oks = buf_make((VkDeviceSize) sbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &e->ws, &e->wsm, NULL);
+    }
+    if (!oks) {
         if (getenv("IN2_UNION_WHY")) fprintf(stderr, "UPFAIL buf(scales) %.1f MB ty=%d\n", (double) sbytes / 1e6, ty);
         e = NULL; goto done; }
 
@@ -1377,7 +1394,16 @@ static entry *stage_finish(int64_t id, int ty, int n_rows, int n_in, int nblk,
     /* hive_alloc_entry already counted this slot */
 
 done:
-    if (!e && he) hive_free_entry(he);   /* failed upload: release the hive slot */
+    if (!e && he) {   /* failed upload: uncount bytes + destroy partials, then release the slot */
+        if (!scratch) {
+            const size_t b = wbytes + sbytes;
+            L_res_bytes -= (b < L_res_bytes ? b : L_res_bytes);
+            L_pool_bytes[pool] -= (b < L_pool_bytes[pool] ? b : L_pool_bytes[pool]);
+            if (he->w)  { vkDestroyBuffer(L.dev, he->w, NULL);  vkFreeMemory(L.dev, he->wm, NULL); }
+            if (he->ws) { vkDestroyBuffer(L.dev, he->ws, NULL); vkFreeMemory(L.dev, he->wsm, NULL); }
+        }
+        hive_free_entry(he);
+    }
     stage_abort(sw, swm, sws, swsm);
     return e;
 }
