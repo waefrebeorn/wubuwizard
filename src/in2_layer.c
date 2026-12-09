@@ -66,6 +66,8 @@ void in2_mix(const float *blocks, int n_blocks, int block_stride, int pos_off,
  *   out = (sum_j taps[c][j] * x[t-j][c] + x[t][c]) / sqrt(2k + 1)
  * The static post-attention/post-mlp convs divide by sqrt(k+1) instead; using the same normaliser for
  * both is a silent 1.34x error. */
+int wubu_vk_msggate(const float *h, const float *message, const float *down, const float *forget, const float *msgp, int d, int rank, float eps, float *out);
+int wubu_vk_mixattn(const float *streams_nr, const float *queries, int n, int nq, int d, float *out);
 int wubu_vk_shortconv_dyn(const float *x, int n_tok, int channels, const float *stat, const float *dyn_proj, const float *dyn_input, int hidden, int n_head, int k, float *out);
 void in2_shortconv_dynamic(const float *x, int n_tok, int channels, const float *stat,
                            const float *dyn_proj, const float *dyn_input, int hidden,
@@ -134,6 +136,20 @@ void in2_messages(const float *srcs, int n_src, int n_tok,
     float *nr = (float *)malloc((size_t)n_src * d * sizeof(float));
     float *al = (float *)malloc((size_t)n_src * sizeof(float));
     if (!nr || !al) { free(nr); free(al); return; }
+    /* GPU-or-die (user order): dots+softmax+mix over the normed streams on Vulkan (test_vk_mixattn PASS).
+     * Norms above/below are already GPU-or-die. CPU loops below = oracle escape. */
+    if (!getenv("IN2_NO_GPU_MSG")) {
+        float *qb = (float *)malloc(sizeof(float) * 4u * (size_t) d);
+        if (!qb) { free(nr); free(al); in2_stinky_die("layer:in2_messages", li); }
+        for (int t = 0; t < n_tok; ++t) {
+            for (int sr = 0; sr < n_src; ++sr)
+                in2_rmsnorm_unweighted(srcs + ((size_t)sr * n_tok + t) * d, d, eps, nr + (size_t)sr * d);
+            for (int r = 0; r < 4; ++r) memcpy(qb + (size_t)r * d, q[r], sizeof(float) * (size_t) d);
+            if (!wubu_vk_mixattn(nr, qb, n_src, 4, d, out + (size_t)t * 4 * d)) { free(qb); free(nr); free(al); in2_stinky_die("layer:in2_messages", li); }
+        }
+        free(qb); free(nr); free(al);
+        return;
+    }
     const float inv = 1.0f / sqrtf((float)d);
 
     for (int t = 0; t < n_tok; ++t) {
@@ -167,6 +183,13 @@ void in2_message_gate(const float *h, const float *message, const float *down, c
     if (getenv("IN2_GATE_DUMP")) { static int _said; if (!_said) { _said = 1;
         fprintf(stderr, "GATE_SHAPE d=%d rank=%d down_bytes=%.2f MB\n", d, rank,
                 (double)rank * 2 * d * 4 / 1048576.0); } }
+    /* GPU-or-die (user order): whole gate (norms+down+tanh mix) via wubu_vk_msggate (test_vk_msggate PASS).
+     * The IN2_JOINT_GATE A/B form has no GPU kernel -> dies here too (oracle escape runs CPU body). */
+    if (!getenv("IN2_NO_GPU_MSG")) {
+        if (getenv("IN2_JOINT_GATE")) in2_stinky_die("layer:in2_message_gate(joint)", -1);
+        if (wubu_vk_msggate(h, message, down, forget, msgp, d, rank, eps, out)) return;
+        in2_stinky_die("layer:in2_message_gate", -1);
+    }
     float *cat = (float *)malloc((size_t)2 * d * sizeof(float));
     float *g = (float *)malloc((size_t)rank * sizeof(float));
     float *rh = (float *)malloc((size_t)d * sizeof(float));

@@ -1778,3 +1778,6 @@ Bias tables externalized per token inside the OMP block (head loop skipped, `con
 
 ## 2026-12-09 legacy in2_layer_full (in2_layer.c) crash-gated
 No production callers verified (fwd.c declares it; model.c dispatches in2_layer_full_seq). Entry now dies via in2_stinky_die unless oracle escape -- its CPU matvecs/attn/gate can never silently run. Engine correct rc=0. Remaining CPU inventory: in2_messages + in2_message_gate (loop message glue, called from fwd.c per layer), sampling/argmax in gen path, final-norm/logits head check.
+
+## 2026-12-09 messages + msggate GPU-or-die (mixattn/msggate activated)
+in2_messages dots/softmax/mix -> wubu_vk_mixattn per token (queries gathered from qres/qkv role rows); in2_message_gate whole -> wubu_vk_msggate (IN2_JOINT_GATE form dies: no kernel). Gates first: test_vk_mixattn + test_vk_msggate PASS (relRMS ~6e-7). Measured correct 3.55 tok/s @128 (was 4.38): msggate re-uploads down+forget+msgp (~4.8MB/call x48/token) each call -- bank resident like router (queued). in2_messages also runs per layer-visit: mixattn submit per token x48. Remaining CPU: sampling/argmax + final head check; embedding lookup (gather, trivially host); residual adds in layer tails (fused spans queued).
