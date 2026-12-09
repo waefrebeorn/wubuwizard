@@ -1593,3 +1593,23 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
   pass restarts h=pre_h (device copy leg), full layers il%6==5 (seam: drain+existing path),
   visit-fn host h reads (dumps env-gated off; KV stores deferred via p_*; timers gated by IN2_PERF).
   Strata session_loop is the template: launch next pre immediately, poll only at seams/end.
+
+### 2026-12-09 T5c whole-token phase 1: deferred polls (measured +1%, correct)
+- Built: wt pending list (seg3+CB polls deferred to seams), per-vvis res/moeout pool slots,
+  build3 wt variant (prep3w streams = device bank, lead copy resdev->bank[n_blocks]),
+  submit3wt (raw submits, no polls; g_visit count preserved), CB wt submit arm (boundary
+  bankw leg + raw CB submit), step8 wt site (submit3wt else CB-alone poll), macro seams
+  (drain before full layers, at boundaries for host bank write, pass restarts, token end),
+  bank seed at token start, preh device buffer at restarts. Env IN2_WHOLE_TOKEN.
+- BUG FOUND+FDR: macro wt-skipping host bank writes broke host-mixh CB-alone visits
+  (GEN "to meaning"); fixed by draining at boundaries and always doing host bank writes
+  (device bank legs run in parallel for prelude/prep3w readers).
+- Measured @128 interleaved x2: IMM 11.17/11.22, CH3 8.49/8.48, WT 8.62/8.58 (+1.3% vs CH3,
+  consistent), nan=0, first diff vs CH3 token7 (GPU mix class), coherent text.
+- Why only +1%: deferral window is small -- ~10 drains/token (4 full + 3 boundary + 2 restart
+  + end), pending depth <=2; CB-alone visits poll at step8 with no host work in between to hide.
+  Remaining structural gap vs Strata: their loop launches pre[l+1] BEFORE polling ring[l]
+  (submit/complete split across visits). Ours is monolithic per visit. NEXT (T5d):
+  split visit fn into submit-half (prelude+CB+prep3+seg3 submits) and complete-half
+  (polls + CPU steps) so CB_{v+1} runs under CPU step8_v; plus device msgs (msgasm in
+  prelude, removes restart drain for msgs), full-layer graphs (remove 4 seams).

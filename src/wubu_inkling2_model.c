@@ -46,6 +46,9 @@ void in2_matvec(const float *W, const float *x, int n_in, int n_out, float *y);
 static const int *in2_pos_cur = NULL;
 void in2_set_pos(const int *pos) { in2_pos_cur = pos; }
 
+int  in2_wt_drain(float *hbuf, int d);
+void in2_wt_seed(const float *h, int d);
+void in2_wt_restart(const float *preh, int d);
 int  in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
                        int il, float *h, int n_tok, int pos0, const float *blocks, int n_blocks,
                        const float *msgs, const int *pos);
@@ -225,6 +228,7 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
     int use_pass_bank = 0;
     int pass_bank_n = 0;
     const int blk_len = cfg->attn_res_block > 0 ? cfg->attn_res_block : 6;
+    const int _wt_on = (n_tok == 1 && getenv("IN2_WHOLE_TOKEN") != NULL); /* T5c whole-token deferred polls */
     /* Message sources for loop passes: the previous pass's core block ends, per token (declared here because the
      * layer macro reads them). */
     float *src_cur  = (float *)calloc((size_t)4 * ND, sizeof(float));
@@ -244,6 +248,9 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
         extern double in2_phase[8], in2_unacc_sec;                                     \
         extern long in2_lay_n;                                                        \
         double _ph0 = 0; for (int _i = 0; _i < 8; ++_i) _ph0 += in2_phase[_i];          \
+        if (_wt_on && (IL) % blk_len == blk_len - 1) in2_wt_drain(h, d);                \
+        if (_wt_on && cfg->attn_res_block > 0 && (IL) % cfg->attn_res_block == 0)       \
+            in2_wt_drain(h, d); /* host bank write below needs current h; device bank leg is in-visit */ \
         float *_br = (float *)malloc(sizeof(float) * ND);                              \
         if (!_br) { rc = WUBU_INKLING2_ERR_IO; break; }                                \
         memcpy(_br, h, sizeof(float) * ND);                                            \
@@ -294,7 +301,7 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
             FILE *_lf = fopen(_lp, "wb");                                              \
             if (_lf) { fwrite(h, sizeof(float), (size_t)ND, _lf); fclose(_lf); }        \
         }                                                                               \
-        if (rc == WUBU_INKLING2_OK && getenv("IN2_NANSCAN")) {                          \
+        if (!_wt_on && rc == WUBU_INKLING2_OK && getenv("IN2_NANSCAN")) {                          \
             long _bad = 0;                                                              \
             /* BIT test, not isfinite(): -ffast-math folds isfinite() to false, so the   \
              * original version of this scan reported clean for a NaN residual and the    \
@@ -332,6 +339,7 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
 
     /* pre-loop layers */
     in2_fwd_mark(0);   /* end of prologue: embedding gather, KV setup, mixing buffers */
+    if (_wt_on) in2_wt_seed(h, d);
     for (int il = 0; il < cfg->loop_core_start && rc == WUBU_INKLING2_OK; ++il) RUN_LAYER(il, NULL);
     if (rc == WUBU_INKLING2_OK) { memcpy(pre_h, h, sizeof(float) * ND); pre_blocks = n_blocks; }
 
@@ -362,8 +370,10 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
 
     for (int pass = 1; pass < n_loops && rc == WUBU_INKLING2_OK; ++pass) {
         in2_dump_pass = pass;   /* per-pass layer dumps must not overwrite each other */
+        if (_wt_on) in2_wt_drain(h, d);
         memcpy(prev_h, h, sizeof(float) * ND);
         memcpy(h, pre_h, sizeof(float) * ND);
+        if (_wt_on) in2_wt_restart(pre_h, d);
         n_blocks = pre_blocks;
         n_src_next = 0;
         /* loop passes reuse the pass-1 block bank, truncated to this layer's position */
@@ -409,6 +419,7 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
     /* post-loop layers */
     for (int il = cfg->loop_core_end; il < cfg->n_layer_phys && rc == WUBU_INKLING2_OK; ++il)
         RUN_LAYER(il, NULL);
+    if (_wt_on) in2_wt_drain(h, d);
     in2_fwd_mark(1);   /* end of the layer loops: everything after this is norm + head + sampling */
     #undef RUN_LAYER
 
