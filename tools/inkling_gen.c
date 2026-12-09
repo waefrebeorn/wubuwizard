@@ -849,9 +849,20 @@ int main(int argc, char **argv)
         unsigned long long f0, r0, o0, f1, r1, o1;
         fault_now(&f0, &r0, &o0);   /* before the timer, so the delta covers the forward exactly */
         const double t_f0 = wall_now();
-        const int rc = incremental
-            ? in2_forward_at(ctx, &m, &cfg, &toks[n - 1], 1, n - 1, h, logits)
-            : in2_forward_at(ctx, &m, &cfg, toks, n, 0, h, logits);
+        int rc = WUBU_INKLING2_OK;
+        if (!incremental && step == 0 && !getenv("IN2_NO_PREFILL_SEQ")) {
+            /* Token-by-token prefill through the decode path (default on, 2026-12-09: measured
+             * faster than batched at 90 words -- 33.9s vs 38.8s -- GPU-pure with ZERO cpu_rows,
+             * where batched nt>1 lanes fall to CPU-dot exemptions ty12/14/16/18/19. Short-prompt
+             * text unchanged. IN2_NO_PREFILL_SEQ=1 restores batched prefill. */
+            rc = WUBU_INKLING2_OK;
+            for (int pi = 0; pi < n && rc == WUBU_INKLING2_OK; ++pi)
+                rc = in2_forward_at(ctx, &m, &cfg, &toks[pi], 1, pi, h, logits);
+        } else {
+            rc = incremental
+                ? in2_forward_at(ctx, &m, &cfg, &toks[n - 1], 1, n - 1, h, logits)
+                : in2_forward_at(ctx, &m, &cfg, toks, n, 0, h, logits);
+        }
         const double t_f1 = wall_now();
         /* The reconciliation FWDMEAS prints compares g_fwd_meas against the layer-visit timers, but this loop --
          * the one generation actually takes -- never added to it, so the line printed forward=0.000 and

@@ -2023,3 +2023,9 @@ l2clip_dgp push 20->32B (+tau_alpha,tau_floor,use_tau; tau read only when use_ta
   stage_finish (resident mode) now idles + evicts coldest pooled entries and retries (<=64).
   Also fixed a latent accounting leak: failed uploads never subtracted counted bytes nor destroyed
   partial buffers. Long prompt rc0; decode census unchanged (retry fires only on failure).
+
+## 2026-12-09 sequential prefill default-on (IN2_NO_PREFILL_SEQ escape)
+- Batched prefill (nt>1) fell to CPU-dot exemptions (ty12/14/16/18/19): 38.8s wall @90-word prompt,
+  cpu_rows 20.97M. Token-by-token prefill through the decode path: 33.9s, cpu_rows_total=0,
+  short-prompt text identical, census 37082->35551 @64 (spans now cover prefill tokens too).
+  This is a harness-level (inkling_gen step-0) default; batched fwd remains for probes/spec paths.
