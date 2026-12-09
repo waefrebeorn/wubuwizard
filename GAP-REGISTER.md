@@ -1902,3 +1902,10 @@ l2clip_dgp push 20->32B (+tau_alpha,tau_floor,use_tau; tau read only when use_ta
   matvec was already bt_defer-batched, so in-graph sink bt saves ~0 submits). Text identical.
   Stays env-gated OFF. Slot0-only phase A (earlier entry) remains the mitigation.
 - Speed @128 with prep span: 4.86 tok/s correct.
+
+## 2026-12-09 step1 span measured NEUTRAL
+- IN2_STEP1_CB (attention_input mix as recorded graph, keyed il): census @64 total unchanged
+  41666 (norm 12473->10016, other +2457 exact swap; graph submit replaces rmsnorm+mixattn
+  submits but host streams memcpy offsets). @128 4.89 tok/s in-band. Text identical on/off.
+  Kept (IN2_NO_STEP1_CB escape): removes host in2_mix work; seam for whole-token graphs.
+- Current @64 honest tags (41666): other 16079 iq 4386 matvec 5111 norm 10016 clip 1654 msg 4420.

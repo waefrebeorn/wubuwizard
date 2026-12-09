@@ -922,6 +922,54 @@ static int in2_prep_span_run(gguf_ctx *ctx, const wubu_inkling2_model_t *m, cons
     return wubu_vk_graph_poll_io(S->g, moein_out) == 1;
 }
 
+
+/* IN2_STEP1_CB step1 span: attention_input depth mix (rmsnorm over [blocks|h] streams +
+ * mixattn with attn_res_q) as one recorded graph keyed by il. Decline -> direct in2_mix. */
+typedef struct { vk_graph_t *g; int state; int n_attn; float *streams_map; } step1_span_t;
+static step1_span_t g_step1_span[128];
+
+static int in2_step1_span_record(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
+                                 int il, int n_attn, const float *arq)
+{
+    step1_span_t *S = &g_step1_span[il];
+    const int d = cfg->d_model, nstr = n_attn + 1;
+    const float eps = cfg->rms_eps;
+    vk_graph_t *g = wubu_vk_graph_new();
+    if (!g) return 0;
+    float *parq = NULL, *pmix = NULL;
+    const uint64_t hs = wubu_vk_graph_buf(g, sizeof(float) * (size_t) nstr * d, 1, &S->streams_map);
+    const uint64_t hnr = wubu_vk_graph_buf(g, sizeof(float) * (size_t) nstr * d, 0, NULL);
+    const uint64_t harq = wubu_vk_graph_buf(g, sizeof(float) * d, 1, &parq);
+    const uint64_t hmix = wubu_vk_graph_buf(g, sizeof(float) * d, 1, &pmix);
+    int ok = hs && hnr && harq && hmix && S->streams_map && parq && pmix;
+    if (ok) {
+        memcpy(parq, arq, sizeof(float) * d);
+        ok = wubu_vk_graph_begin(g) != 0
+          && wubu_vk_graph_rec_rmsnorm(g, hs, 0, 0, 0, hnr, 0, d, nstr, eps, 0) != 0
+          && (wubu_vk_graph_rec_barrier(g), 1)
+          && wubu_vk_graph_rec_mixattn(g, hnr, 0, harq, 0, hmix, 0, nstr, 1, d) != 0
+          && wubu_vk_graph_end(g) != 0;
+        if (ok) wubu_vk_graph_set_io(g, S->streams_map, sizeof(float) * (size_t) nstr * d, pmix, sizeof(float) * d);
+    }
+    if (!ok) { wubu_vk_graph_free(g); S->g = NULL; S->streams_map = NULL; return 0; }
+    S->g = g; S->n_attn = n_attn;
+    return 1;
+}
+
+static int in2_step1_span_run(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
+                              int il, int n_attn, const float *blocks, const float *hrow,
+                              const float *arq, float *mixh_out)
+{
+    step1_span_t *S = &g_step1_span[il];
+    const int d = cfg->d_model;
+    if (S->state == 0) S->state = in2_step1_span_record(ctx, m, cfg, il, n_attn, arq) ? 1 : 2;
+    if (S->state != 1 || S->n_attn != n_attn || !S->g) return 0;
+    memcpy(S->streams_map, blocks, sizeof(float) * (size_t) n_attn * d);
+    memcpy(S->streams_map + (size_t) n_attn * d, hrow, sizeof(float) * d);
+    if (!wubu_vk_graph_submit_io(S->g, S->streams_map)) return 0;
+    return wubu_vk_graph_poll_io(S->g, mixh_out) == 1;
+}
+
 int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
                       int il, float *h, int n_tok, int pos0, const float *blocks, int n_blocks,
                       const float *msgs, const int *pos)
@@ -972,7 +1020,10 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
          * mlp_input mix below must include it. */
         const int n_attn = (cfg->attn_res_block > 0 && il % cfg->attn_res_block == 0)
                          ? n_blocks - 1 : n_blocks;
-        for (int t = 0; t < n_tok; ++t) {
+        int step1_done = 0;
+        if (!getenv("IN2_NO_STEP1_CB") && n_tok == 1 && !pos && il < 128)
+            step1_done = in2_step1_span_run(ctx, m, cfg, il, n_attn, blocks, h, arq, mixh);
+        for (int t = 0; !step1_done && t < n_tok; ++t) {
             const double _m0 = in2_now();
             in2_mix(blocks, n_attn, n_tok * d, t * d, h + (size_t)t * d, arq, 1, d, eps,
                     mixh + (size_t)t * d);
