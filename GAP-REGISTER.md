@@ -2009,3 +2009,9 @@ l2clip_dgp push 20->32B (+tau_alpha,tau_floor,use_tau; tau read only when use_ta
   blocking vkWaitForFences is the wait mechanism (kernel-heavy perf profile, expected).
 - Structural floor assessment: 579 counted submits/token; in-graph dispatches ~2000/token are
   inherent matvecs. Further gains need mega-kernel fusion (llama.cpp-class rewrite), not spans.
+
+## 2026-12-09 regression gate batch (post all spans)
+- PASS: test_vk_iq_gather, test_vk_msggate, test_vk_attn_ring, test_vk_router, test_vk_sampler,
+  test_vk_topk, test_vk_l2clip_tau, test_vk_graph_prewo, test_rmsnorm(+3), test_vk_mixattn,
+  test_bt_kquant. @512 canonical, 0 CRASH. Engine at span-architecture floor (579 subs/tok);
+  next gains require mega-kernel fusion or GPU-side MoE dispatch (chain3 class, drift-prone).
