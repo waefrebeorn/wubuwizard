@@ -2044,3 +2044,11 @@ l2clip_dgp push 20->32B (+tau_alpha,tau_floor,use_tau; tau read only when use_ta
   vws f33a0861) and a stale index.lock blocked repair; restored both to recorded pins + init'd
   nested wua. Hosted binary is stale (Dec 7). Brain standalone gates all PASS; fix belongs to
   wet/wua owners (bump wet pin to a compiling commit or fix wb_lv_cf_make signature).
+- Update (hosted diagnosis): root cause is TWO incompatible wb_lv forks in one binary:
+  lua/www lv (24B wb_lv_value, cf inline) vs wua vendored lv (16B, cf behind pointer +
+  wb_lv_cf_make). HOSTED_INC puts lua's wb_lv.h first; wet_wua.c/vws_wua.c need wua's.
+  wua wb_lv_*.c sources also fail under hosted flags (INT_MAX/_S_IFREG need limits/stat),
+  and wubu_tutorial.c uses the lua-ABI cf. Dropping wet_wua.c from HOSTED_SRCS (weak-symbol
+  fallback exists) is necessary but not sufficient. Real fix: unify on one lv (port cf_make
+  to lua/www lv, retire wua's vendored copy) -- cross-repo project, not a targets.mk tweak.
+  targets.mk edit reverted; tree left at recorded pins.
