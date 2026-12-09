@@ -1658,3 +1658,16 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
 - NEXT (kernel parity, Strata shape = same kernels in graph as immediates): rec_dense_m recorded
   gemm_m-class dense projection legs (clone rec_dn shape, n_exps=1) gated vs immediates at engine
   dims, then graph_attn2_body env-gated leg swap for q/k/v/wo. Sinkdot (device sink leg) after.
+
+### 2026-12-09 rec_dense_m probe (BROKEN, parked): recorded ty16 dense leg wrong values
+- wubu_vk_graph_rec_dense_m (lane) + tools/test_vk_graph_dense_m: recorded iq2_gemm_m leg
+  (correct PC4 push {n_out,nblk,1,1,n_in,0,n_out}, e->nblk=9 verified, staging copy leg,
+  own graph expo buffer). Exec parity: graph 72-79us vs immediates 74-79us at 2304x4096.
+  BUT values garbage (no exact matches, nondeterministic across runs, validation clean on
+  push/dispatch/descriptors). rec_dn (ty42/40) works in same harness (T6 gates) -- ty16-specific
+  fault unknown (pipe/push/bind all verified individually). DO NOT USE in engine until debugged.
+  Also fixed en route: rec_dn push nblk now e->nblk (was n_in/64; wrong for 256-block types).
+- Test under `make` segfaults at exit teardown (~50%); standalone runs complete. Known, parked.
+- PIVOT rationale: even fixed, CB-body parity caps WT at ~9.5 tok/s (step8 immediates dominate).
+  Bigger measured lever: IMM step8 = 75ms/tok (83% of forward). Next: deferred-immediate waits
+  in in2_dn chain_visit (submit gu+dn+escadd back-to-back, one wait per visit).

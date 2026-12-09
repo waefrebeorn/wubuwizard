@@ -173,6 +173,8 @@ int wubu_vk_graph_rec_guact_t(vk_graph_t *g, int64_t tid, const void *rows, int 
 int wubu_vk_graph_rec_guact(vk_graph_t *g, int64_t tid, const void *rows, int n_rows_total, int n_in,
                             int n_exps, int dff, uint64_t xb, uint64_t escb, uint64_t dxqb, uint64_t expob);
 /* Graph MoE down (q20 group) record; expo_dn buffer rewritten per replay by caller. */
+int wubu_vk_graph_rec_dense_m(vk_graph_t *g, int64_t tid, const void *rows, int ty, int n_rows_total,
+                              int n_in, int n_out, uint64_t x_, uint64_t outb_);
 int wubu_vk_graph_rec_dn(vk_graph_t *g, int64_t tid, const void *rows, int ty, int n_rows_total,
                          int n_in, int n_out, int n_exps, uint64_t xq, uint64_t dxq, uint64_t outb, uint64_t expo);
 /* GPU expert combine: out = sum_k w[k]*dn[k]*dsc (M2). Graph record variant below. */

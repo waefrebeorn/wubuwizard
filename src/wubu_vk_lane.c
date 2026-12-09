@@ -5871,6 +5871,45 @@ static int graph_pin(vk_graph_t *g, entry *e)
 }
 /* Graph MoE down record (slice 6b): q20 group_m dispatch. Input f32 stage buffer is
  * copied into the dxq activation buffer inside the graph; expo_dn rewritten per replay. */
+/* Recorded DENSE projection (single activation, n_exps=1) on the gemm_m-class kernel
+ * immediates use (iq2_gemm_m PC4 push), vs rec_dn's {rows,nblk,out,pos} push which only
+ * matches q2_0/nvfp4 gemm_m. ty16 only until other slots' push contracts are mapped. */
+int wubu_vk_graph_rec_dense_m(vk_graph_t *g, int64_t tid, const void *rows, int ty, int n_rows_total,
+                              int n_in, int n_out, uint64_t x_, uint64_t outb_)
+{
+    if (!g || !g->cb || !wubu_vk_ready() || ty != GGML_TYPE_IQ2_XXS) return 0;
+    if (n_in <= 0 || (n_in % 256) != 0 || n_out <= 0 || n_rows_total < n_out) return 0;
+    VkPipeline pipe = pipe_for(iq_slot_m(ty));
+    if (pipe == VK_NULL_HANDLE) return 0;
+    entry *e = cache_get_pinned(tid);
+    if (!e) { e = cache_upload_iq(tid, rows, ty, n_rows_total, n_in); if (!e) return 0; entry_pin(e); }
+    else { L.hits++; if (e->ty != ty || e->n_in != n_in || e->n_rows != n_rows_total) { entry_unpin(e); return 0; } }
+    if (!graph_pin(g, e)) { entry_unpin(e); return 0; }
+    uint64_t expo_ = wubu_vk_graph_buf(g, sizeof(uint32_t), 1, NULL);
+    if (!expo_) { entry_unpin(e); return 0; }
+    { uint32_t *mp = (uint32_t *) wubu_vk_graph_buf_map(g, expo_); if (mp) mp[0] = 0; }
+    VkDescriptorSet ds;
+    if (!graph_ds_alloc(g, L.dslg, &ds)) { entry_unpin(e); return 0; }
+    uint64_t dxq_ = wubu_vk_graph_buf(g, (size_t) n_in * 4u, 0, NULL);
+    if (!dxq_) { entry_unpin(e); return 0; }
+    { VkBufferCopy ca = { 0, 0, (VkDeviceSize) n_in * 4u };
+      vkCmdCopyBuffer(g->cb, (VkBuffer)(uintptr_t) x_, (VkBuffer)(uintptr_t) dxq_, 1, &ca);
+      VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+      mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+      vkCmdPipelineBarrier(g->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL); }
+    { VkBuffer bufs[6] = { e->w, e->ws, (VkBuffer)(uintptr_t) dxq_, L.acts, (VkBuffer)(uintptr_t) outb_, (VkBuffer)(uintptr_t) expo_ };
+      graph_ds_write(ds, bufs, 6); }
+    const uint32_t per = (uint32_t) ((n_out + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG);
+    if (getenv("IN2_DENSE_DBG")) fprintf(stderr, "[DENSE_M] ty=%d n_in=%d n_out=%d e_nblk=%d per=%u w=%p ws=%p x=%llx dxq=%llx y=%llx expo=%llx\n", ty, n_in, n_out, e->nblk, per, (void*)e->w, (void*)e->ws, (unsigned long long)x_, (unsigned long long)dxq_, (unsigned long long)outb_, (unsigned long long)expo_);
+    vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
+    vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.plg, 0, 1, &ds, 0, NULL);
+    { struct { uint32_t n_out_, nblk_, n_exps, n_pos_, astride, asstride, ystride; } pc =
+          { (uint32_t) n_out, (uint32_t) e->nblk, 1u, 1u, (uint32_t) n_in, 0u, (uint32_t) n_out };
+      vkCmdPushConstants(g->cb, L.plg, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
+    vkCmdDispatch(g->cb, per, 1, 1);
+    return 1;
+}
+
 int wubu_vk_graph_rec_dn(vk_graph_t *g, int64_t tid, const void *rows, int ty, int n_rows_total,
                          int n_in, int n_out, int n_exps, uint64_t xq_, uint64_t dxq_, uint64_t outb_,
                          uint64_t expo_)
@@ -5899,7 +5938,7 @@ int wubu_vk_graph_rec_dn(vk_graph_t *g, int64_t tid, const void *rows, int ty, i
     const uint32_t groups = (total_rows + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG;
     vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.plg, 0, 1, &ds, 0, NULL);
-    { struct { uint32_t n_rows, nblk_, n_out_, n_pos_; } pc = { total_rows, (uint32_t) (n_in / 64), (uint32_t) n_out, 1u };
+    { struct { uint32_t n_rows, nblk_, n_out_, n_pos_; } pc = { total_rows, (uint32_t) e->nblk, (uint32_t) n_out, 1u }; /* e->nblk: ty-true blocks/row (64 for Q2_0/NVFP4, 256 for IQ) */
       vkCmdPushConstants(g->cb, L.plg, VK_SHADER_STAGE_COMPUTE_BIT, 0, 16, &pc); }
     vkCmdDispatch(g->cb, groups, 1, 1);
     return 1;
