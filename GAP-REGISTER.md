@@ -2167,3 +2167,27 @@ even when layer CB engages (relb computes bias in-CB from xn0, sink stays host).
 IN2_CB_SINKBT=1 retest @64: 30531 vs 30379 (+152, ty30 record uploads) -- still neutral.
 Real fold needs sinkbt engagements to actually fire on relb entries (record-variant audit)
 or xn0 exported from span io_out. NEXT: audit snap_relb vs snap_msg sinkbt coverage.
+
+## 2026-12-09 TileKV (arXiv:2612.12029, Yonsei) audit -- user-sent X post
+Post claims verified against paper+repo (cloned /tmp/TileKV-public): TileKV = vLLM 0.32 CPU KV
+cache for AMX machines. 48.3x goodput vs stock vLLM BF16 on LooGLE (Qwen3-8B INT8, 28-core Xeon
+Gold 5512U, 100ms TPOT SLO 90% attainment); 25.6-38.3x other seeds; Llama-3.1-8B 29.3x;
+Qwen3-30B-A3B 8.8x (X post numbers match paper/README exactly). vs vLLM FP8 KV only 1.9x LooGLE.
+Three mechanisms: (1) shared-read hit attention -- stack new tokens x GQA group heads into tile
+rows, prefix read once per ~512 rows instead of 52 passes (vLLM 8-token passes, per-head);
+split prefix across cores, merge partial softmax. (2) engine-native KV -- INT8 + one scale per
+token/head, scales factored OUTSIDE the matmul (scores: scale factors out of dot; output: weight
+x scale rounded INT8 per group), so AMX TDPBSSD/TDPBUSD multiply as stored, no dequant per read;
+many-row path converts a range to BF16 ONCE per read. 264 B/token/head vs 512 B BF16.
+(3) context-aware step formation -- cost model step_time = a+b*C + R(n) + sum A(np)*cp counts
+cached-context reads (not just new tokens) vs decode slack; admit hit/miss chunks under TPOT SLO.
+VERIFIED HERE: cannot build/run on this box -- build.py raises "this CPU has no AMX (no amx_tile
+flag)" (i7-14650HX: avx_vnni only, grep amx_tile = 0); kernels are -march=sapphirerapids AMX
+intrinsics (_tile_*) in src/hit_attention_{int8,bf16}.cpp + native_kv.cpp; vLLM absent in both
+pythons (needs 0.32 CPU AMX backend). Artifact verdict: author-claimed numbers only here.
+Transferable to ours (brain): our IN2_KV_Q8 tier dequantizes per read (kvq8_dequantize_row ->
+f32 rowbuf) and attn_win gathers f32 host->device per token -- the conversion+transfer at every
+read TileKV eliminates. Device-resident INT8 KV with scales outside the kernel = same Strata
+on-device-KV gap already recorded; gain would be ~2x gather bytes (2.13 tok/s @1300 keys case).
+Shared-read analog: seq prefill re-gathers prefix per token; batched-span prefill (recorded
+forward_batch tape) is the fix already identified. Step formation: single-stream engine, N/A.
