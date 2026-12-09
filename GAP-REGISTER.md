@@ -1876,3 +1876,13 @@ l2clip_dgp push 20->32B (+tau_alpha,tau_floor,use_tau; tau read only when use_ta
 - Research: colibri vkc_mhc fused hyper-connection graph op; ggmlR record-once/submit-n;
   fak compute-graph single-submit-per-layer. Next: iq tag 9586 @64 (~150/tok, MoE chain
   submits) is the biggest remaining bucket; norm tag stale-inflation hides true norm count.
+
+## 2026-12-09 step8 prep span (IN2_PREP_CB, default on)
+- Standalone prep3 leg (rmsnorm streams -> mixattn -> msggate_wide slot3 -> ffn rmsnorm) as a
+  recorded graph keyed by il, io_in [blocks|res] streams + slot3 msg row. Replaces direct
+  step8 (host in2_mix + msggate submit + rmsnorm submit) in in2_layer_sliding.
+- Census @64: 44186 -> 41666 subs, wait 7.93s -> 7.33s; norm tag 14993->12473, msg 5680->4420.
+  Text identical on/off (IN2_NO_PREP_CB=1 escape). Decline -> direct GPU path.
+- Census honesty: g_vk_tag reset to T_OTHER after each count (both submit sites); honest
+  @64 tags: other 13622 iq 4386 matvec 5111 norm 12473 clip 1654 msg 4420 (total 41666).
+  @128 speed 4.64 tok/s correct (pre-prep-span).
