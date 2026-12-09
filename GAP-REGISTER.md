@@ -1917,3 +1917,10 @@ l2clip_dgp push 20->32B (+tau_alpha,tau_floor,use_tau; tau read only when use_ta
   record ty gate with 18. Census @64: 41666 -> 39602 subs, clip 1654->1276 (prefill residual).
   @128 4.91 tok/s correct. CBDIAG: no declines; direct entries now prefill-only.
 - Same garbage-else hazard may affect other tys (19 IQ3_S? 17 IQ2_XS? 15/16?): audit next.
+
+## 2026-12-09 fullseq step8 prep span (IN2_FPREP_CB) + handle-offset lesson
+- Ported sliding prep span to fullseq step8 (mix+msggate slot3+ffn norm in one graph).
+  Census @64: 39602 -> 39098 subs. Text identical on/off (IN2_NO_FPREP_CB escape).
+- Bug found en route: graph buffer handles must NOT have byte offsets folded in
+  (hmsg = hs + bytes corrupted the handle -> drift). Rec ops take (handle, offset).
+- Census tags still leak/miscount around arenas (mixattn submits land in other); totals rule.
