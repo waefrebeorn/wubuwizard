@@ -1924,3 +1924,11 @@ l2clip_dgp push 20->32B (+tau_alpha,tau_floor,use_tau; tau read only when use_ta
 - Bug found en route: graph buffer handles must NOT have byte offsets folded in
   (hmsg = hs + bytes corrupted the handle -> drift). Rec ops take (handle, offset).
 - Census tags still leak/miscount around arenas (mixattn submits land in other); totals rule.
+
+## 2026-12-09 speed state: 5.43 tok/s @512, 39098 subs @64 (611/tok)
+- Ladder: 1859 subs/tok @128 (1.3 tok/s) -> 611/tok @64 (5.43 tok/s @512, rc0, 0 CRASH).
+- Nochain census @64: 68073 subs (act 26112) vs chain 39098 -- chain saves ~29000.
+- Research (llama.cpp #33270): per-(token,expert,matrix) dispatches latency-bound; fused
+  per-layer expert dispatch is the peer direction. Our chain = router+union+act+union ~4/layer.
+- Remaining wall gap @64: wall ~12.9s vs wait_wall 7.25s -- host turnaround (submit/wait
+  serialization, arena memcpys) is the next lever: deferred fence joins in chain segments.
