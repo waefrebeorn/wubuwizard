@@ -1182,3 +1182,25 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
   step4 replica remain; the win needs whole-token CB / MoE-in-CB). Finite, coherent,
   diverges ~token 10 (bt K-quant repack numerics, accepted class). Default OFF.
 - Body now also maps aob_ (attn_out readback) and ab_ (xn0 readback); harmless.
+
+### 2026-12-09 CB bench: parity at short ctx, win at long ctx; host-idle penalty named
+- New diagnostic `tools/test_vk_cbbench.c` (engine dims NIN=2304 CAP=1024, pre_normed
+  snap_msg CB vs immediate chain): GP=100 CB 347us vs IMM 2134us; GP=1000 CB 1864us
+  vs IMM 3560us (standing alone, per-op-wait immediates). Engine imm is async-batched,
+  hence engine wall parity at short positions (CB on 109.3 vs off 96.4 ms/tok @128,
+  prompt 6 tok) despite standalone CB dominance.
+- Engine CBPERF (32 tok, per visit): pre-writes 156us (rel-bias table + clip + 64KB
+  bias memcpy + callocs; imm pays same in phase4), replay 434us, pool refresh 67us
+  (tq encode paid by both paths). Replay context penalty vs standalone ~+90us.
+- Idle-gap experiment: 1ms nanosleep between bench replays inflates CB work
+  347->~592us; busy-spin gap erases it (346us). GPU clock lock (nvidia-smi -lgc
+  2400 via sudo piper) does NOT change it: the penalty is host sleep/C-state wake
+  charged to the next submit path, not SM clocks. Fence poll already spins 2000us
+  (IN2_VK_SPIN_US) before blocking.
+- Structural conclusion: per-visit fence+wait serializes host idle gaps into the
+  CB path; the fix is submit chaining (whole-token CB / deferred waits across
+  visits, Strata doorbell shape), not kernel work. Bench kept as diagnostic.
+- MoE phase 7 (37ms/tok both modes) profiled: token path lane=4 is CPU
+  in2_matvec_quant_mt per expert (in2_moe.c:2199), timers nest/thread-sum and do
+  not split cleanly. GPU token MoE path investigation is next; do not claim CB
+  speedups until whole-token chaining lands.
