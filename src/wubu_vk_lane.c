@@ -5647,6 +5647,62 @@ int wubu_vk_graph_rec_msggate_wide(vk_graph_t *g, uint64_t hb_, uint64_t hoff, u
     vkCmdDispatch(g->cb, (uint32_t) ((d + 255) / 256), 1u, 1u);
     return 1;
 }
+/* ---- device router + expo derive (whole-token T3, 2026-12-09): router.comp (exact f32
+ * W, CPU-order topk) and router_expo.comp recorded into an open graph CB, so routing and
+ * expo derivation happen on-GPU between prep and segment with no host seam. ---- */
+static struct { VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe; int ready, failed; } RTR, REX;
+static int rtr_ready(void)
+{
+    if (RTR.ready) return 1;
+    if (RTR.failed) return 0;
+    if (!wubu_vk_ds_layout(&RTR.dsl, 5) || !wubu_vk_kernel2("shaders/router.spv", RTR.dsl, 8, &RTR.pl, &RTR.pipe) ||
+        !wubu_vk_ds_layout(&REX.dsl, 8) || !wubu_vk_kernel2("shaders/router_expo.spv", REX.dsl, 8, &REX.pl, &REX.pipe)) { RTR.failed = 1; return 0; }
+    RTR.ready = 1;
+    return 1;
+}
+int wubu_vk_graph_rec_router(vk_graph_t *g, uint64_t xb_, uint64_t xoff, uint64_t wb_, uint64_t woff,
+                             uint64_t bb_, uint64_t boff, uint64_t ib_, uint64_t ioff,
+                             uint64_t ob_, uint64_t ooff, int n_expert, int d_model, int top_k,
+                             float scale, int use_bias)
+{
+    VkBuffer xb = (VkBuffer)(uintptr_t) xb_, wb = (VkBuffer)(uintptr_t) wb_, bb = (VkBuffer)(uintptr_t) bb_;
+    VkBuffer ib = (VkBuffer)(uintptr_t) ib_, ob = (VkBuffer)(uintptr_t) ob_;
+    if (!g || !g->cb || !rtr_ready() || n_expert <= 0 || n_expert > 256 || d_model <= 0 || top_k <= 0 || top_k > 64) return 0;
+    VkDescriptorSet ds;
+    if (!graph_rec_ds(g, RTR.dsl, &ds)) return 0;
+    { VkBuffer bufs[5] = { xb, wb, bb, ib, ob }; const VkDeviceSize offs[5] = { xoff, woff, boff, ioff, ooff }; graph_ds_write_off(ds, bufs, offs, 5); }
+    vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, RTR.pipe);
+    vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, RTR.pl, 0, 1, &ds, 0, NULL);
+    { struct { uint32_t n_expert, d_model, top_k; float scale; uint32_t use_bias; } pc =
+        { (uint32_t) n_expert, (uint32_t) d_model, (uint32_t) top_k, scale, use_bias ? 1u : 0u };
+      vkCmdPushConstants(g->cb, RTR.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
+    vkCmdDispatch(g->cb, 1u, 1u, 1u);
+    return 1;
+}
+int wubu_vk_graph_rec_router_expo(vk_graph_t *g, uint64_t ib_, uint64_t ioff, uint64_t wtb_, uint64_t wtoff,
+                                  uint64_t gsb_, uint64_t gsoff, uint64_t dsb_, uint64_t dsoff,
+                                  uint64_t guexb_, uint64_t guexoff, uint64_t dnexb_, uint64_t dnexoff,
+                                  uint64_t escb_, uint64_t escoff, uint64_t wtsb_, uint64_t wtsoff,
+                                  int topk, int dff, int d, int use_gs, int use_ds)
+{
+    VkBuffer ib = (VkBuffer)(uintptr_t) ib_, wtb = (VkBuffer)(uintptr_t) wtb_;
+    VkBuffer gsb = (VkBuffer)(uintptr_t) gsb_, dsb = (VkBuffer)(uintptr_t) dsb_;
+    VkBuffer guexb = (VkBuffer)(uintptr_t) guexb_, dnexb = (VkBuffer)(uintptr_t) dnexb_;
+    VkBuffer escb = (VkBuffer)(uintptr_t) escb_, wtsb = (VkBuffer)(uintptr_t) wtsb_;
+    if (!g || !g->cb || !rtr_ready() || topk <= 0 || dff <= 0 || d <= 0) return 0;
+    VkDescriptorSet ds;
+    if (!graph_rec_ds(g, REX.dsl, &ds)) return 0;
+    { VkBuffer bufs[8] = { ib, wtb, gsb, dsb, guexb, dnexb, escb, wtsb };
+      const VkDeviceSize offs[8] = { ioff, wtoff, gsoff, dsoff, guexoff, dnexoff, escoff, wtsoff };
+      graph_ds_write_off(ds, bufs, offs, 8); }
+    vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, REX.pipe);
+    vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, REX.pl, 0, 1, &ds, 0, NULL);
+    { struct { uint32_t topk, dff, d, use_gs, use_ds; } pc =
+        { (uint32_t) topk, (uint32_t) dff, (uint32_t) d, use_gs ? 1u : 0u, use_ds ? 1u : 0u };
+      vkCmdPushConstants(g->cb, REX.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
+    vkCmdDispatch(g->cb, 1u, 1u, 1u);
+    return 1;
+}
 int wubu_vk_graph_rec_mixattn(vk_graph_t *g, uint64_t nb_, uint64_t noff, uint64_t qb_, uint64_t qoff,
                               uint64_t ob_, uint64_t ooff, int n, int nq, int d)
 {

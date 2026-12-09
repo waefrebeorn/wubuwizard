@@ -1,0 +1,25 @@
+// router_expo.comp -- device-side expo derivation for the recorded MoE segment:
+// gu_expo[k] = idx[k]*2*dff; dn_expo[k] = idx[k]*d; esc[k] = gs[idx[k]] (or 1);
+// wts[k] = wt[k] * ds[idx[k]] (ds folded into escadd's weights, or *1).
+// Bindings: 0 idx(int) 1 wt 2 gs 3 ds 4 gu_expo(uint) 5 dn_expo(uint) 6 esc 7 wts.
+#version 450
+#extension GL_ARB_separate_shader_objects : enable
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer Idx { int idx[]; };
+layout(set = 0, binding = 1) buffer Wt { float wt[]; };
+layout(set = 0, binding = 2) buffer Gs { float gs[]; };
+layout(set = 0, binding = 3) buffer Ds { float ds[]; };
+layout(set = 0, binding = 4) buffer GuExpo { uint gu_expo[]; };
+layout(set = 0, binding = 5) buffer DnExpo { uint dn_expo[]; };
+layout(set = 0, binding = 6) buffer Esc { float esc[]; };
+layout(set = 0, binding = 7) buffer Wts { float wts[]; };
+layout(push_constant) uniform PC { uint topk, dff, d, use_gs, use_ds; } pc;
+void main() {
+    uint k = gl_GlobalInvocationID.x;
+    if (k >= pc.topk) return;
+    int e = idx[k];
+    gu_expo[k] = uint(e) * 2u * pc.dff;
+    dn_expo[k] = uint(e) * pc.d;
+    esc[k] = pc.use_gs != 0u ? gs[e] : 1.0;
+    wts[k] = wt[k] * (pc.use_ds != 0u ? ds[e] : 1.0);
+}

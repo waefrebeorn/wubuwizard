@@ -134,6 +134,17 @@ int wubu_vk_graph_rec_msggate_wide(vk_graph_t *g, uint64_t hb, uint64_t hoff, ui
                                    uint64_t gb, uint64_t goff, uint64_t ob, uint64_t ooff,
                                    int d, int rank, float eps); /* wide 3-dispatch msggate (2026-12-09) */
 
+/* Device router + expo derive record (whole-token T3): router.comp into idx/wt buffers,
+ * then derive gu/dn expo + esc + folded wts. Buffers are caller graph buffers. */
+int wubu_vk_graph_rec_router(vk_graph_t *g, uint64_t xb, uint64_t xoff, uint64_t wb, uint64_t woff,
+                             uint64_t bb, uint64_t boff, uint64_t ib, uint64_t ioff,
+                             uint64_t ob, uint64_t ooff, int n_expert, int d_model, int top_k,
+                             float scale, int use_bias);
+int wubu_vk_graph_rec_router_expo(vk_graph_t *g, uint64_t ib, uint64_t ioff, uint64_t wtb, uint64_t wtoff,
+                                  uint64_t gsb, uint64_t gsoff, uint64_t dsb, uint64_t dsoff,
+                                  uint64_t guexb, uint64_t guexoff, uint64_t dnexb, uint64_t dnexoff,
+                                  uint64_t escb, uint64_t escoff, uint64_t wtsb, uint64_t wtsoff,
+                                  int topk, int dff, int d, int use_gs, int use_ds);
 int wubu_vk_graph_rec_mixattn(vk_graph_t *g, uint64_t nb, uint64_t noff, uint64_t qb, uint64_t qoff,
                               uint64_t ob, uint64_t ooff, int n, int nq, int d);
 int wubu_vk_graph_rec_sumx(vk_graph_t *g, uint64_t xb, uint64_t xoff, uint64_t sb, uint64_t soff, int rows, int n);

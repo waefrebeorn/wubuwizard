@@ -1492,3 +1492,16 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
   is the tax (same disease as CB, third confirmation). T2 only pays inside T3 whole-token
   single-submit graph. Coverage unblock is separate: guact kernels for ty16/17/22
   (iq2_gemm_m slot10 exists for IQ2_XXS multi-pos).
+
+### 2026-12-09 T3a device router + expo derive: gate PASS bit-exact
+- New lane recs: wubu_vk_graph_rec_router (router.comp, exact f32 W, CPU-order topk) and
+  wubu_vk_graph_rec_router_expo (new shaders/router_expo.comp: gu_expo/dn_expo/esc/wts
+  derived on-GPU from idx+wt+gs/ds; ds[e] folded into wts for escadd's scalar dsc).
+- test_vk_graph_moeseg_devrouter: [router->derive->guact->dn->escadd] ONE CB vs immediates
+  at engine dims: bit-exact 0.0 both replays, 675.9 us/op (router WG ~226us over the
+  449.9us host-router segment). Router picks identical incl. order.
+- Cross-graph handles are raw VkBuffer (global): prep moein buffer can feed seg router
+  directly. Queue-ordered submissions give execution+memory ordering between graphs.
+- NEXT (T3b): chain per-visit graphs with submit_io (no waits) + single poll/token:
+  CB attn -> prep -> devrouter seg -> step9 conv/escadd -> next layer; KV snapshot refresh
+  becomes an in-graph ring->snap copy leg at token end; gp counter host-updated per token.
