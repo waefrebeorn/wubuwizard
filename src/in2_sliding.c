@@ -27,7 +27,7 @@
  * Passes 2-3 (msgs!=NULL) use the msg-gated body variant (7g-e): three message-gated
  * q/k/v inputs from the caller msgs buffer (rewritten per token), slot0 normed input
  * feeds wgate. Host seam remains at MoE (step 8+), unchanged. */
-typedef struct { vk_graph_t *g; float *hb, *gpb, *bib, *sib, *ring, *pcb, *ao, *gat, *msgm; int visit, state, relb; vk_graph_t *post; float *post_mb;
+typedef struct { vk_graph_t *g; float *hb, *gpb, *bib, *sib, *ring, *pcb, *ao, *gat, *msgm; int visit, state, relb; vk_graph_t *post; float *post_mb; vk_graph_t *prelude; int prelude_ready, prelude_tried;
     int pend, p_slot, p_pos, p_visit, p_d, p_kdim; float *p_krm, *p_vrm, *p_kcm, *p_vcm; } in2_layer_cb_t; /* pend: deferred pool refresh (7j) */
 static void in2_cb_refresh(in2_layer_cb_t *E) { /* pool refresh for a completed CB visit (7j overlap) */
     if (!E->pend) return;
@@ -220,6 +220,8 @@ typedef struct {
     const float *Wr, *cbias, *gs, *ds; /* router/scale tensors (borrowed, ctx-owned) */
     int topk;
 } in2_moe_cb_t;
+static uint64_t g_hdev;
+static long g_hdev_seq, g_seq;
 static in2_moe_cb_t g_moe_cb[128];
 
 static int in2_moe_cb_build(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
@@ -592,6 +594,8 @@ static int in2_moe_chain3_run(gguf_ctx *ctx, const wubu_inkling2_model_t *m, con
     if (done) ++E->s9pos; else E->s9dead = 1;
     in2_cb_refresh(cbE);
     ++g_visit;
+    if (done && E->seg3) { g_hdev = wubu_vk_graph_io_out_handle(E->seg3); g_hdev_seq = g_seq; }
+    else if (!done) g_hdev = 0;
     return done;
 }
 
@@ -616,10 +620,60 @@ static int in2_moe_chain_run(gguf_ctx *ctx, const wubu_inkling2_model_t *m, cons
 }
 
 
+/* ---- T5b whole-token: device blocks bank + mix prelude (Strata s.R analog).
+ * Stream row for current h lands at bank[n_attn] (== boundary slot when il%blk==0).
+ * Valid only chained immediately after a chain3 visit (seq discipline); else declines. ---- */
+static vk_graph_t *g_bank_g;
+static uint64_t g_bank_blocks;
+static int g_bank_ok;
+static int in2_bank_ensure(int d)
+{
+    if (g_bank_ok) return 1;
+    g_bank_g = wubu_vk_graph_new();
+    if (!g_bank_g) return 0;
+    g_bank_blocks = wubu_vk_graph_buf(g_bank_g, sizeof(float) * 8 * (size_t) d, 0, NULL);
+    g_bank_ok = g_bank_blocks != 0;
+    return g_bank_ok;
+}
+static int in2_prelude_build(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg, int il, int n_attn, int d, in2_layer_cb_t *E)
+{
+    if (E->prelude_tried) return E->prelude_ready;
+    E->prelude_tried = 1;
+    if (!g_hdev || g_hdev_seq != g_seq - 1 || n_attn < 0 || n_attn > 7) return 0;
+    const wubu_in2_layer_t *L = &m->layer[il];
+    const float *arq = in2_tensor_borrow(ctx, &L->attn_res_q);
+    if (!arq || il == 0) return 0;
+    if (!in2_bank_ensure(d)) return 0;
+    uint64_t hxb = wubu_vk_graph_io_in_handle(E->g);
+    if (!hxb) return 0;
+    vk_graph_t *gp = wubu_vk_graph_new();
+    if (!gp) return 0;
+    float *parq = NULL;
+    uint64_t harq = wubu_vk_graph_buf(gp, sizeof(float) * d, 1, &parq);
+    uint64_t hnr = wubu_vk_graph_buf(gp, sizeof(float) * 8 * (size_t) d, 0, NULL);
+    float *pdum = NULL;
+    uint64_t hdum = wubu_vk_graph_buf(gp, sizeof(float) * 4, 1, &pdum);
+    if (!harq || !hnr || !hdum || !parq) return 0;
+    memcpy(parq, arq, sizeof(float) * d);
+    const float eps = cfg->rms_eps;
+    int ok = wubu_vk_graph_begin(gp)
+        && wubu_vk_graph_rec_copy(gp, g_hdev, 0, g_bank_blocks, (uint64_t) n_attn * d * 4, (uint64_t) d * 4)
+        && wubu_vk_graph_rec_rmsnorm(gp, g_bank_blocks, 0, 0, 0, hnr, 0, d, n_attn + 1, eps, 0);
+    wubu_vk_graph_rec_barrier(gp);
+    ok = ok && wubu_vk_graph_rec_mixattn(gp, hnr, 0, harq, 0, hxb, 0, n_attn + 1, 1, d)
+        && wubu_vk_graph_end(gp);
+    if (!ok) return 0;
+    wubu_vk_graph_set_io(gp, pdum, sizeof(float) * 4, pdum, sizeof(float) * 4);
+    E->prelude = gp;
+    E->prelude_ready = 1;
+    if (getenv("IN2_CB_MOE_DBG")) fprintf(stderr, "[PRELUDE] built il=%d n_attn=%d\n", il, n_attn);
+    return 1;
+}
 int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
                       int il, float *h, int n_tok, int pos0, const float *blocks, int n_blocks,
                       const float *msgs, const int *pos)
 {
+    ++g_seq;
     const wubu_in2_layer_t *L = &m->layer[il];
     if (getenv("IN2_LAYERWHY")) {
         static long c;
@@ -842,7 +896,10 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
                       int chain3_visit = 0;
                       if (getenv("IN2_CB_CHAIN") && msgs && !g_moe_cb[vvis_cb].s9dead && in2_moe_cb_build(ctx, m, cfg, il, vvis_cb, n_blocks)
                           && in2_moe_cb_build3(ctx, m, cfg, il, vvis_cb, E)) chain3_visit = 1;
-                      if (chain3_visit && res && wubu_vk_graph_submit_io(E->g, mixh)) {
+                      int pre_ok = 0;
+                      if (chain3_visit && res && getenv("IN2_WHOLE_TOKEN") && in2_prelude_build(ctx, m, cfg, il, (cfg->attn_res_block > 0 && il % cfg->attn_res_block == 0) ? n_blocks - 1 : n_blocks, d, E))
+                          pre_ok = wubu_vk_graph_submit_raw(E->prelude);
+                      if (chain3_visit && res && (pre_ok ? wubu_vk_graph_submit_raw(E->g) : wubu_vk_graph_submit_io(E->g, mixh))) {
                           const int slot2 = ((pos0 % EXT2) + EXT2) % EXT2;
                           float *krm = NULL, *vrm = NULL, *kcm = NULL, *vcm = NULL;
                           wubu_vk_graph_ring_maps(E->g, &krm, &vrm, &kcm, &vcm);

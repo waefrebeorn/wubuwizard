@@ -1574,3 +1574,22 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
   seg3 h-write leg into banks; fwd_at token loop chaining all 48 visits with seams only at
   uncovered visits (gu ty17/22, dn ty40, CB-declined) where host drains + CPU step8/9 runs.
   Pass restarts (h=pre_h) become device copy legs. qres/qkv rows staged per core layer at build.
+
+### 2026-12-09 T5b device bank + mix prelude (whole-token enabler 2/3)
+- Lane: wubu_vk_graph_io_in_handle + wubu_vk_graph_submit_raw (submit_io minus copy-in; fence-ready
+  required, mirrors submit_io exactly incl. vk_submit_locked + g_vk_subs).
+- Engine: g_bank_blocks (8xd static graph-owned buffer), g_hdev chain handle with SEQ discipline
+  (valid only if set by immediately-preceding visit's chain3_run; cleared on chain3 failure).
+  in2_prelude_build: [copy(prev_h -> bank[n_attn])] [rmsnorm bank rows] [mixattn(arq) -> CB xb_];
+  boundary slot==n_attn so one copy leg serves bank-write + stream row. E->prelude in layer_cb.
+- Engaged: il7,13,14 x2 passes (6 classes); il6/12 correctly decline (prev visit = full-layer seam).
+- Measured @128 interleaved x2: CH3 8.38/8.35 vs CH3+WT 8.29/8.39 NEUTRAL (per-visit polls remain;
+  prelude swaps CPU in2_mix for GPU exec 1:1). Token diff@7 GPU-f32 mix vs CPU-double class. nan=0.
+- CB attn-type census (GGUF parse): q/k/v/wo tys all in CB set {8,12,13,14,23} for 21/24 layers;
+  only il20-22 decline (q ty18 IQ3_XXS, coda). il8 chain absence = dn40, not CB.
+- T5c next (the restructure): fwd_at token loop deferring per-visit polls to token end. Host deps
+  to audit/leg: blocks[] macro bank writes (device legs exist via prelude), src_next bank (device
+  copy leg in seg3 tail at core block ends), msgs per core visit (msgasm + src bank + q staging),
+  pass restarts h=pre_h (device copy leg), full layers il%6==5 (seam: drain+existing path),
+  visit-fn host h reads (dumps env-gated off; KV stores deferred via p_*; timers gated by IN2_PERF).
+  Strata session_loop is the template: launch next pre immediately, poll only at seams/end.

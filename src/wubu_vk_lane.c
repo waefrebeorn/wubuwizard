@@ -4614,6 +4614,26 @@ static double graph_now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTON
  * work, then poll the mapped doorbell flag the CB fills as its last act. Plain memory spin vs
  * vkGetFenceStatus driver-call polling in vk_counted_wait. Fence is still waited after the flag
  * (instant if signalled) for the same memory-visibility guarantee replay_io provides today. */
+uint64_t wubu_vk_graph_io_in_handle(vk_graph_t *g)
+{
+    if (!g || !g->io_in_map) return 0;
+    for (int i = 0; i < g->gnbufs; ++i)
+        if (g->gmaps[i] == g->io_in_map) return (uint64_t)(uintptr_t)g->gbufs[i];
+    return 0;
+}
+int wubu_vk_graph_submit_raw(vk_graph_t *g)
+{
+    if (!g || !g->recorded) return 0;
+    if (vkGetFenceStatus(L.dev, g->fence) != VK_SUCCESS) return 0; /* previous submit still in flight: caller must poll first */
+    if (g->dbp) __atomic_store_n(g->dbp, 0u, __ATOMIC_RELEASE);
+    vkResetFences(L.dev, 1, &g->fence);
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1; si.pCommandBuffers = &g->cb;
+    ++g_vk_subs;
+    if (vk_submit_locked(&si, g->fence) != VK_SUCCESS) return 0;
+    g->t_submit = graph_now_s();
+    return 1;
+}
 uint64_t wubu_vk_graph_io_out_handle(vk_graph_t *g)
 {
     if (!g || !g->io_out_map) return 0;
