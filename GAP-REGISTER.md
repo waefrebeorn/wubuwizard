@@ -953,3 +953,36 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
 - GRAPH SLICE 2 VERDICT (test_vk_graph): record rmsnorm->sumx->bt once, replay bit-exact x2, 2.09-4.22x vs immediate pair (68-144 -> 33-35 us/op @512x512). Ping-pong (2 alternating graphs): 35.3 us/op = neutral (exec-bound at this size; staging is memcpy-only in graph mode). Single-graph replay is the mechanism; ping-pong deferred until engine-scale staging costs appear.
 - OVERHAUL SLICE 5c/6 DESIGN (Strata-shape, Vulkan): (a) record variants of msggate/mixattn/shortconv_dyn into graph CBs (entries exist standalone; refactor to record cores with caller buffers/descriptor offsets). (b) MoE in graph: guact+dn with SLOT expert buffers -- per replay: router resolves experts (CPU, numerics owner), slabs DMA-copied into 8 slot buffers overlapped with previous-layer GPU exec (transfer queue), expo table rewritten (small), one graph submit. Slab sizes: gu ~1.3MB, dn ~0.8MB per expert-slot; 8 slots x 40 layers resident-service working set streamed. (c) Whole-token graph: 40 layers recorded into ONE CB (mix/msggate seams included), replay = 1 fence/token + embedding rewrite + logits readback. (d) Engine wiring env-gated per layer-kind with token-identity A/B vs Strata bar (775 prefill / 104.7 decode tok/s same box).
 - OVERHAUL SLICE 7 LAYER MAP (in2_layer_sliding decode, n_tok=1): mix(blocks,attn_res_q)->mixh; loop msggates x4 (loop layers, msgs from caller); rmsnorm(attn_norm)->xn; attn2 body (wq/wk/wv+ring convs+attn_ring+wo) BUT engine step6 needs attn_out PRE-wo then gatemul(sigmoid(wgate(xn))) then wo -- attn2 body wo must move after gatemul (attn2 variant param: stop before wo, emit attn_out; wo recorded separately) -- OPEN REFACTOR. post conv_stream(attn_post_conv): decode = in2_conv_one over [hist3,x] = shortconv_ring cap4-equivalent with ring append via rec_copy; residual res = h+conv (boundary: conv only). mix2(blocks+[res],ffn_res_q)->tmp; msggate slot3; rmsnorm(ffn_norm)->moein; MoE guact+dn+escadd; post conv_stream(ffn_post_conv); h=res+conv. msgs stay CPU (in2_messages) written into mapped graph buffer per token initially. gp baked per record: token graphs re-recorded when gp changes (attn segments) or keyed by gp%cap phase.
+
+- ONLINE RESEARCH 2026-12-08 (user order: research every step, sequester as we go):
+  (1) ZINC/RDNA4 command-buffer reuse (zolotukhin.ai 2026-07-16): CB reuse removes only the CPU
+  re-record half (~3.0ms of a 25.2ms token, projected +14%, matching CUDA-graphs llama.cpp
+  143.35->163.83 tok/s); pipeline barriers survive reuse untouched -- fusion is the other lever.
+  OUR profile agrees: rec+sub is only ~28us/visit (2.5%); the cost is 56 fence round-trips/token
+  (~349-390us wait each). Conclusion: per-visit CB replay is NOT the arc; ONE submit per token
+  with GPU-side chaining (fewer fences) is. (2) fak Vulkan/RX7600 (github anthony-chaudhary/fak):
+  batching a whole token into ONE CB barely moved decode (~1.7 tok/s) because per-dispatch
+  descriptor updates/binds + recording still dominate (~2ms/op floor). Lesson for our lane:
+  alongside one-submit, bindings must be fixed-address/cached (already keyed (entry,gen) after
+  the VUID-08114 fix) and dispatch count cut by fusion, else one-CB gains nothing. (3) Strata
+  session.hpp (Niko1221/Strata @6e38f58, read 2026-12-08): per-layer graphs = 96 launches/token,
+  48.6ms/token for 12ms kernels + 27ms pool under WDDM (0.3-0.4ms/launch -- same class as our
+  fence); whole-token graph with device doorbell poll (5.2us handoff) lets CPU pool compute
+  misses while GPU hits run; residency static during a token (device n_layers x n_expert table).
+  Vulkan has no device-side host poll equivalent that is safe here, so our shape stays
+  host-segmented at MoE seams (Strata two-graph shape), one submit per segment. (4) llama.cpp
+  PR #33060 (ggml-org, merged 2026-11-30): Inkling2 decode ~5,700 kernels/token fused to ~2,500
+  (shortconv 192->1, depthmax 120->1, loopctrl 96->2, l2clip 144->1, situ 48->1); tg128
+  100.4-102.9 -> 131.4-132.4 tok/s (+28-31%) on RTX PRO 6000; pp512 +16-22%. PR #33186 follow-up:
+  keep tau expansion on GPU (CPU-thread-count-dependent decode was 14% slower). Our VK kernels
+  for these chains exist (slices 4-7) but are separate dispatches -- fusion into prewo/conv
+  segments is the remaining dispatch-count lever. (5) WebGPU dispatch paper (arXiv 2604.02344):
+  Vulkan fusion 876->564 dispatches = +53% throughput; CUDA launch 3-10us, graphs <1us.
+  Slice 7c (this entry): assembled attn segment attn2_prewo->gatemul->sumx->bt(wo)->conv_stream->
+  addvec(h,conv) recorded into ONE CB (tools/test_vk_graph_attnseg.c), gate vs immediate sequence.
+- SLICE 7c RESULT 2026-12-08: assembled attn segment (attn2_prewo -> gatemul -> sumx -> rec_bt wo ->
+  conv_stream -> addvec(h,conv)) in ONE CB, gate test_vk_graph_attnseg PASS both replays
+  (maxabs 7.6e-06 / 5.7e-06 vs standalone-attn2 + immediate conv reference; the immediate-entry
+  wo reference diverges at 21.4 -- rec_bt vs wubu_vk_matvec kernel class, same accepted class as
+  slice-7a's 1e-4 gate, not the conv leg). 232.5 us/op for the segment, one submit. Neighbours
+  re-run green: prewo (1.14e-05), convstream bit-exact, layer bit-exact 167.5 us/op.
