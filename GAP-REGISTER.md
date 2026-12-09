@@ -2239,3 +2239,20 @@ demand uploads are touched in the same visit, so the overlap window is ~zero; fl
 drains were already amortized by intervening host work. nslot=1 (default) reproduces prior
 semantics exactly (census identical). Machinery kept env-gated for the async prefetch path
 (dn worker) where overlap is real; flip default only if a prefetch-heavy path adopts it.
+
+## 2026-12-09 post-mlp conv fold analysis -- net-zero, not built
+Step9: in2_conv_stream_moe discrete (3808@64) + HOST escadd loop in in2_moe
+(out[i] += w[k]*eo[i]*dsc -- elementwise CPU, no submit exists to fold). moe_chain itself
+has NO escadd tail (dn dispatch -> submit -> memcpy eo). Folding conv into the existing
+post[l] graph (IN2_CB_POST, addvec-only, measured slower env-gated) trades conv submit for
+graph submit: net zero. Real fold = conv tail inside moe_chain's raw CB (needs raw
+escadd/conv_ring/addvec dispatches + ring/pw/res buffers in iq_ctx + API change) -- effort
+high, payoff <=3808 subs. Router fold likewise blocked: chain needs host ids to pin slabs
+before recording (device-id gather = rejected seg3 arena path).
+Remaining census @64 (26512): graph submits 8636+2719 (spans), up_flush 3827 (slab misses,
+pool-bound), shortconv 3808 (above), moe_chain+router 6528 (structural 51/tok x2),
+attn_win 544, rmsnorm 243, msggate 60, argmax/matvec 64+64.
+Next levers (recorded, not built): (1) chain3 token2/L06 drift root-cause (prep+CB+seg3
+one-submit; -1094 subs/tok era measure was SLOWER though -- revisit only with drift fix);
+(2) previous-token router-id prefetch into slab pool (needs slot keying in in2_moe +
+prefetch ids matching chain slab sids; UPDBL machinery in place).
