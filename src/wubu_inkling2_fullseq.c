@@ -23,6 +23,8 @@ void in2_shortconv_dynamic(const float *x, int n_tok, int channels, const float 
                            const float *dyn_proj, const float *dyn_input, int hidden,
                            int n_head, int k, float *out);
 void in2_l2_clip(float *x, const float *scale, int n_head, int dim, float threshold);
+int wubu_vk_attn_win(const float *q, const float *K, const float *V, const float *bias, const float *sink, int nh, int hd, int kdim, int nkey, int kvh_stride, int gp, int jlo, int ext, float *out);
+void in2_stinky_die(const char *site, int ty);
 void in2_rel_bias_table(const float *rel_states, const float *P, int n_head, int d_rel, int extent, float *bias);
 void in2_mix(const float *blocks, int n_blocks, int block_stride, int pos_off,
              const float *partial, const float *queries, int n_q, int d, float eps, float *out);
@@ -349,6 +351,15 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
     float *alpha = (float *)malloc(sizeof(float) * ((size_t)_maxp + 1u));
     float *attn_out = (float *)calloc((size_t)n_tok * qdim, sizeof(float));
     if (!(Wrel && rcl && P && Wsk && rs && bias && sink && logit && alpha && attn_out)) rc = WUBU_INKLING2_ERR_IO;
+    /* GPU-or-die full attention: bias tables are externalized per token, then attn_win runs serially (lane mutex). */
+    const int gpu_attn = !getenv("IN2_NO_GPU_ATTN");
+    float *bias_all = NULL, *gpuKs = NULL, *gpuVs = NULL;
+    if (gpu_attn && rc == WUBU_INKLING2_OK) {
+        bias_all = (float *)malloc(sizeof(float) * (size_t) n_tok * NH * EXT);
+        gpuKs = (float *)malloc(sizeof(float) * 4096u * (size_t) kdim);
+        gpuVs = (float *)malloc(sizeof(float) * 4096u * (size_t) kdim);
+        if (!bias_all || !gpuKs || !gpuVs) in2_stinky_die("fullseq:attn_scratch", il);
+    }
 
     if (rc == WUBU_INKLING2_OK) {
         /* Tokens are independent: each writes attn_out[t*qdim] and sink[t*NH], both indexed by t. What was NOT
@@ -403,6 +414,11 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
                 }
                 if (!getenv("IN2_NO_FULL_KERNEL")) in2_matvec_nt(ctx, &L->sink, xq + (size_t)t * d, 1, d, NH, sink + (size_t)t * NH);
                 else                          in2_matvec(Wsk, xq + (size_t)t * d, d, NH, sink + (size_t)t * NH);
+                if (gpu_attn) {
+                    if (hp_on) in2_stinky_die("fullseq:attn_hier(parents have no GPU kernel)", il);
+                    memcpy(bias_all + (size_t)t * NH * EXT, bias_t, sizeof(float) * (size_t) NH * EXT);
+                    continue;   /* head loop skipped: serial attn_win below consumes bias_all */
+                }
                 for (int hh = 0; hh < NH; ++hh) {
                     const int kvh = hh / (NH / NKV);
                     int n_key = 0;
@@ -462,6 +478,31 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
         }
     }
 
+    if (gpu_attn && rc == WUBU_INKLING2_OK) {
+        for (int t = 0; t < n_tok; ++t) {
+            const int gp = POS(t);
+            const int jstart = (g_kv_window > 0 && gp + 1 > g_kv_window) ? gp + 1 - g_kv_window : 0;
+            const int jlo = jstart > in2_stream_base() ? jstart : in2_stream_base();
+            const int nkey = gp - jlo + 1;
+            if (nkey <= 0) continue;   /* attn_out pre-zeroed */
+            const float *Kp = NULL, *Vp = NULL;
+            if (kv) {
+                int okrows = nkey <= 4096;
+                for (int j = jlo; okrows && j <= gp; ++j) {
+                    const float *kr = in2_kv_k(kv, vvis, j), *vr = in2_kv_v(kv, vvis, j);
+                    if (!kr || !vr) { okrows = 0; break; }
+                    memcpy(gpuKs + (size_t)(j - jlo) * (size_t) kdim, kr, sizeof(float) * (size_t) kdim);
+                    memcpy(gpuVs + (size_t)(j - jlo) * (size_t) kdim, vr, sizeof(float) * (size_t) kdim);
+                }
+                if (okrows) { Kp = gpuKs; Vp = gpuVs; }
+            } else {
+                Kp = k + (size_t)(jlo - kv_pos0) * (size_t) kdim;
+                Vp = v + (size_t)(jlo - kv_pos0) * (size_t) kdim;
+            }
+            if (Kp && wubu_vk_attn_win(q + (size_t)t * qdim, Kp, Vp, bias_all + (size_t)t * NH * EXT, sink + (size_t)t * NH, NH, HD, kdim, nkey, NH / NKV, gp, jlo, EXT, attn_out + (size_t)t * qdim)) continue;
+            in2_stinky_die("fullseq:attn_win", il);
+        }
+    }
     FP2(4); /* attention */
     /* 5. gated output projection */
     /* Do NOT borrow these unless the float path is actually going to read them. Borrowing dequantises the whole
@@ -559,7 +600,7 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
     free(qcl); free(q);   /* Wk/Wv/kc/vc/kp/vp are borrowed from the dequant cache, not owned here */
     free(kraw); free(vraw); free(kt); free(vt); free(k); free(v);
     free(rcl); free(P); free(rs); free(bias); free(sink);
-    free(logit); free(alpha); free(attn_out); free(gate); free(ao);
+    free(logit); free(alpha); free(attn_out); free(gate); free(ao); free(bias_all); free(gpuKs); free(gpuVs);
     free(pc); free(res); free(fq); free(mixed); free(fn); free(moein); free(moeout); free(pm); free(mo);
     if (kv) in2_kv_advance();
     FP2(6); /* mlp+moe+postconv */
