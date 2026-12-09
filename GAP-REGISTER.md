@@ -2368,3 +2368,36 @@ ramp cost repeatedly. Candidate: fused qkv bt dispatch (one activation read, con
 rows 3840+640+640) in graph_attn2_body + discrete lane; then relbias bt(3072) fusion.
 Brackets: pool 8 queries, q4 before attn_ring block (both branches), q6 after; poll reads
 per-query (multi-query reads fail whole if any query unwritten -- measured VK_NOT_READY).
+
+## 2026-12-09 graph weight buffers hostmem -> device-local (MGW scoped fix)
+Root cause (TS brackets): msgs CB graphs spent 382us/graph in msggate_wide legs because
+down/fw/gw graph buffers lived in HOST_VISIBLE memory (driver picks sysmem-backed type;
+compute reads ~10GB/s). bt weights in cache entries (DEVICE_LOCAL) run 420GB/s.
+Fix: graph_buf_impl_dlp (DEVICE_LOCAL|HOST_VISIBLE|COHERENT, hostmem fallback, escape
+IN2_GRAPHBUF_HOSTMEM=1) scoped to MGW mdw/mfw/mgw allocations in attn2 body.
+Measured @64: msgs norms leg 0.519s -> 0.141s; GPUTIME graph 2.625s -> 2.261s (all-dlp
+experiment: 1.708s but @512 evictions 3044 -> 8281, 4.66 tok/s -- device-local graph
+buffers eat the cache-budget heap; scoped keeps budget). Scoped @512: 6.40 tok/s
+(baseline 6.01), @64 wait 5.76s -> 5.35s, GEN canonical, census 26512.
+TS bracket map now: q2 leg-start(q7 after sumx... see lane.c rec_ts_mid sites), TSBT
+norms/sumx/relbbt, TSNORM plain vs msgs split by g->ts_mode (wubu_vk_graph_ts_set_mode).
+
+## 2026-12-09 Strata source audit (Niko1221/Strata clone, user-directed)
+Cloned github.com/Niko1221/Strata (243MB): engine is C++/CUDA/HIP/SYCL/Metal; inkling2
+backends = cuda (ink_5060ti_fp8.cuh etc), hip megakernels, sycl, metal; NO Vulkan path
+in this fork (prior audit PR#8630 joshuaswarren Rust+Vulkan also noted). Mechanisms:
+1. Transcode-at-load (ink_gguf_transcode.h): GGUF -> SF4/MX8/S_K strata formats once;
+   kernels consume block-scaled formats, expert footprint shrinks (all-resident possible).
+2. Megakernels (hip ink_hip_r9700_v2 14k lines, sycl megakernels): whole layer/token
+   fused launches with grid sync instead of per-op dispatch chains.
+3. Doorbell hybrid (hybrid_doorbell.h): CUDA-graph-internal mapped-memory ring -> NUMA
+   CPU workers compute COLD experts, GPU spins on ack inside graph. REJECTED here:
+   user GPU-or-die order (CPU STINKY) forbids CPU expert compute.
+4. Decayed-use background promotion (k_promote_* on copy stream): hot cold experts
+   promoted to VRAM in background. Our analogue measured no-op: misses are compulsory
+   first-touches (4337 uploads/4145 distinct @128), headroom gate refuses steady-state.
+5. Paged on-device KV FP8/K8V8/K8V4 (ink_batch.h): attn_win only 54us/graph here, low ROI.
+6. Load-time transcode is the plausible speed core (smaller resident footprint -> no
+   per-token slab uploads at all). Our fp16 GEMM prefill exists (measured neutral);
+   block-scaled i8 coopmat blocked by glslang. FP8 coopmat (VK_NV_cooperative_matrix2)
+   unexplored -- next research item.

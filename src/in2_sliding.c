@@ -158,6 +158,7 @@ static int in2_layer_cb_record(gguf_ctx *ctx, const wubu_inkling2_model_t *m, co
         ((uint32_t *) pgpb)[1] = (uint32_t) EXT;
         ok = wubu_vk_graph_begin(g) != 0;
     }
+    wubu_vk_graph_ts_set_mode(g, has_msgs ? 1 : 0);
     if (ok) wubu_vk_graph_rec_ts_mid(g, 2); /* TS bracket: attn leg (IN2_TS) */
     if (ok && !has_msgs) { ok = wubu_vk_graph_rec_rmsnorm(g, hxb, 0, hwn, 0, hxn, 0, d, 1, eps, 1) != 0; wubu_vk_graph_rec_barrier(g); }
     if (ok && has_msgs) { ok = wubu_vk_graph_rec_attn2_prewo_dgp_snap_msg(g, tid_q, rq, ty_q, tid_k, rk, ty_k, tid_v, rvv, ty_v,

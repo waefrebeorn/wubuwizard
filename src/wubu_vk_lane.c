@@ -915,7 +915,7 @@ static pthread_mutex_t g_iq_submit_mtx = PTHREAD_MUTEX_INITIALIZER;
 static void *g_sub_hist[16]; static long g_sub_hist_n[16]; static long g_sub_hist_other = 0;
 void *g_rn_hist_p[16]; long g_rn_hist_n[16];
 extern void *g_ts_buck_p[16]; extern double g_ts_buck_s[16]; extern long g_ts_buck_n[16];
-extern double g_ts_mid_s; extern long g_ts_mid_n; extern double g_ts_sub_s[2]; extern long g_ts_sub_n;
+extern double g_ts_mid_s; extern long g_ts_mid_n; extern double g_ts_sub_s[2]; extern long g_ts_sub_n; extern double g_ts_bt_s[3]; extern long g_ts_bt_n; extern double g_ts_norm_s[2]; extern long g_ts_norm_n[2];
 void in2_submit_hist_dump(void) {
     uintptr_t base = 0; { Dl_info di; if (dladdr((const void *) in2_submit_hist_dump, &di)) base = (uintptr_t) di.dli_fbase; }
     for (int i = 0; i < 16; ++i) if (g_sub_hist_n[i]) fprintf(stderr, "SUBHIST %lx %ld\n", (unsigned long) ((uintptr_t) g_sub_hist[i] - base), g_sub_hist_n[i]);
@@ -924,6 +924,8 @@ void in2_submit_hist_dump(void) {
     for (int i = 0; i < 16; ++i) if (g_ts_buck_n[i]) fprintf(stderr, "TSBUCK %lx %.3f %ld\n", (unsigned long) ((uintptr_t) g_ts_buck_p[i] - base), g_ts_buck_s[i], g_ts_buck_n[i]);
     if (g_ts_mid_n) fprintf(stderr, "TSCBMID attn-leg %.3fs/%ld\n", g_ts_mid_s, g_ts_mid_n);
     if (g_ts_sub_n) fprintf(stderr, "TSSUB qkv=%.3fs attn=%.3fs/%ld\n", g_ts_sub_s[0], g_ts_sub_s[1], g_ts_sub_n);
+    if (g_ts_bt_n) fprintf(stderr, "TSBT norms=%.3fs sumx=%.3fs relbbt=%.3fs/%ld\n", g_ts_bt_s[0], g_ts_bt_s[1], g_ts_bt_s[2], g_ts_bt_n);
+    if (g_ts_norm_n[1]) fprintf(stderr, "TSNORM plain=%.3fs/%ld msgs=%.3fs/%ld\n", g_ts_norm_s[0], g_ts_norm_n[0], g_ts_norm_s[1], g_ts_norm_n[1]);
 }
 static VkResult vk_submit_locked(VkSubmitInfo *si, VkFence fence) {
     if (g_gap_on > 0) { void *ra = __builtin_return_address(0); int i; for (i = 0; i < 16; ++i) { if (g_sub_hist[i] == ra) break; if (!g_sub_hist[i]) { g_sub_hist[i] = ra; break; } } if (i < 16) g_sub_hist_n[i]++; else g_sub_hist_other++; }
@@ -4736,12 +4738,15 @@ typedef struct vk_graph_s {
     double t_submit, ms_to_ring; long rings_mid, polls;
     VkQueryPool ts_pool;   /* IN2_TS: per-graph GPU timestamps (TOP at begin, BOTTOM at end) */
     int ts_armed;          /* begin wrote TOP; end writes BOTTOM only when armed (end-without-begin crashes NVIDIA) */
+    int ts_mode;           /* TS split: set by record (1=msgs CB graph, 0=plain) */
     int ts_done;           /* poll may read results (re-armed per submit) */
     int ts_rec;            /* graph was timestamp-recorded (begin/end writes present) */
 } vk_graph_t;
 double g_ts_gpu_ns = 0.0; long g_ts_gpu_n = 0;   /* graph-span GPU time accumulator (IN2_TS) */
 double g_ts_mid_s = 0.0; long g_ts_mid_n = 0;   /* CB attn-leg bracket (queries 2->3) */
 double g_ts_sub_s[2] = { 0.0, 0.0 }; long g_ts_sub_n = 0; /* 0=qkv+relb pre-attn (2->4), 1=attn_win (4->6) */
+double g_ts_bt_s[3] = { 0.0, 0.0, 0.0 }; long g_ts_bt_n = 0; /* 0=relb chain (2->7), 1=bt-q+clip (7->5), 2=bt-kv+conv (5->4) */
+double g_ts_norm_s[2] = { 0.0, 0.0 }; long g_ts_norm_n[2] = { 0, 0 }; /* norms leg by mode: 0=plain, 1=msgs */
 void *g_ts_buck_p[16]; double g_ts_buck_s[16]; long g_ts_buck_n[16];
 static void ts_bucket_add(void *ra, double sec) { for (int i2 = 0; i2 < 16; ++i2) { if (!g_ts_buck_p[i2]) { g_ts_buck_p[i2] = ra; break; } if (g_ts_buck_p[i2] == ra) break; } for (int i2 = 0; i2 < 16; ++i2) if (g_ts_buck_p[i2] == ra) { g_ts_buck_s[i2] += sec; ++g_ts_buck_n[i2]; return; } }
 static VkDescriptorSetLayout g_dsl_sx = VK_NULL_HANDLE;
@@ -4820,6 +4825,7 @@ vk_graph_t *wubu_vk_graph_new(void)
     }
     return g;
 }
+static VkBuffer graph_buf_impl_dlp(vk_graph_t *g, size_t bytes, float **out_map); /* fwd: device-local variant for compute-read-heavy weight buffers */
 static VkBuffer graph_buf_impl(vk_graph_t *g, size_t bytes, int mapped, float **out_map)
 {
     if (!g || g->gnbufs >= 512 || bytes == 0) return VK_NULL_HANDLE;
@@ -4827,6 +4833,25 @@ static VkBuffer graph_buf_impl(vk_graph_t *g, size_t bytes, int mapped, float **
     float *mp = NULL;
     if (!buf_make(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                   hp, mapped, &g->gbufs[g->gnbufs], &g->gmems[g->gnbufs], mapped ? (void **) &mp : NULL)) return VK_NULL_HANDLE;
+    g->gmaps[g->gnbufs] = mp;
+    if (out_map) *out_map = mp;
+    return g->gbufs[g->gnbufs++];
+}
+/* Device-local|host-visible variant: compute reads of weight-sized graph buffers from
+ * sysmem-backed hostmem ran ~10x slower (MGW down/fw/gw: msgs norms leg 382us -> 89us
+ * measured 2026-12-09). Scoped to read-heavy weights only: device-local graph buffers
+ * consume the cache budget heap (all-dlp regressed @512 evictions 3044 -> 8281). */
+static VkBuffer graph_buf_impl_dlp(vk_graph_t *g, size_t bytes, float **out_map)
+{
+    if (!g || g->gnbufs >= 512 || bytes == 0) return VK_NULL_HANDLE;
+    const VkMemoryPropertyFlags dlp = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT | VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    const VkMemoryPropertyFlags hp = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    float *mp = NULL;
+    int okb = getenv("IN2_GRAPHBUF_HOSTMEM") ? 0 : buf_make(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                  dlp, 1, &g->gbufs[g->gnbufs], &g->gmems[g->gnbufs], (void **) &mp);
+    if (!okb) okb = buf_make(bytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                  hp, 1, &g->gbufs[g->gnbufs], &g->gmems[g->gnbufs], (void **) &mp);
+    if (!okb) return VK_NULL_HANDLE;
     g->gmaps[g->gnbufs] = mp;
     if (out_map) *out_map = mp;
     return g->gbufs[g->gnbufs++];
@@ -5148,7 +5173,7 @@ int wubu_vk_graph_poll_io(vk_graph_t *g, float *out)
         g->ts_done = 0;
         if (vkGetQueryPoolResults(L.dev, g->ts_pool, 0, 2, sizeof ts2, ts2, sizeof(uint64_t),
                                   VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
-            g_ts_gpu_ns += (double) (ts2[1] - ts2[0]) * (double) g_ts_period; ++g_ts_gpu_n; ts_bucket_add(__builtin_return_address(0), (double) (ts2[1] - ts2[0]) * (double) g_ts_period / 1e9); { uint64_t mq[8] = {0u,0u,0u,0u,0u,0u,0u,0u}; int mok6[8] = {0,0,0,0,0,0,0,0}; for (int qi = 2; qi < 8; ++qi) { if (qi == 5 || qi == 7) continue; uint64_t one = 0; if (vkGetQueryPoolResults(L.dev, g->ts_pool, (uint32_t) qi, 1, sizeof one, &one, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) { mq[qi] = one; mok6[qi] = 1; } } if (mok6[2] && mok6[3] && mq[3] > mq[2]) { g_ts_mid_s += (double) (mq[3] - mq[2]) * (double) g_ts_period / 1e9; ++g_ts_mid_n; } if (mok6[2] && mok6[4] && mq[4] > mq[2]) g_ts_sub_s[0] += (double) (mq[4] - mq[2]) * (double) g_ts_period / 1e9; if (mok6[4] && mok6[6] && mq[6] > mq[4]) { g_ts_sub_s[1] += (double) (mq[6] - mq[4]) * (double) g_ts_period / 1e9; ++g_ts_sub_n; } }
+            g_ts_gpu_ns += (double) (ts2[1] - ts2[0]) * (double) g_ts_period; ++g_ts_gpu_n; ts_bucket_add(__builtin_return_address(0), (double) (ts2[1] - ts2[0]) * (double) g_ts_period / 1e9); { uint64_t mq[8] = {0u,0u,0u,0u,0u,0u,0u,0u}; int mok6[8] = {0,0,0,0,0,0,0,0}; for (int qi = 2; qi < 8; ++qi) { uint64_t one = 0; if (vkGetQueryPoolResults(L.dev, g->ts_pool, (uint32_t) qi, 1, sizeof one, &one, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) { mq[qi] = one; mok6[qi] = 1; } } if (mok6[2] && mok6[3] && mq[3] > mq[2]) { g_ts_mid_s += (double) (mq[3] - mq[2]) * (double) g_ts_period / 1e9; ++g_ts_mid_n; } if (mok6[2] && mok6[4] && mq[4] > mq[2]) g_ts_sub_s[0] += (double) (mq[4] - mq[2]) * (double) g_ts_period / 1e9; if (mok6[2] && mok6[4] && mq[4] > mq[2]) ++g_ts_sub_n; /* n==pre-attn valid count */ if (mok6[2] && mok6[6] && mq[6] > mq[2]) { g_ts_bt_s[0] += (double) (mq[6] - mq[2]) * (double) g_ts_period / 1e9; { int mm2 = g->ts_mode & 1; g_ts_norm_s[mm2] += (double) (mq[6] - mq[2]) * (double) g_ts_period / 1e9; ++g_ts_norm_n[mm2]; } } if (mok6[6] && mok6[7] && mq[7] > mq[6]) g_ts_bt_s[1] += (double) (mq[7] - mq[6]) * (double) g_ts_period / 1e9; if (mok6[7] && mok6[5] && mq[5] > mq[7]) { g_ts_bt_s[2] += (double) (mq[5] - mq[7]) * (double) g_ts_period / 1e9; ++g_ts_bt_n; } }
         }
     }
     memcpy(out, g->io_out_map, g->io_out_bytes);
@@ -5175,7 +5200,7 @@ int wubu_vk_graph_replay_io(vk_graph_t *g, const float *x, float *out)
         uint64_t ts2[4] = { 0u, 0u, 0u, 0u }; g->ts_done = 0;
         if (vkGetQueryPoolResults(L.dev, g->ts_pool, 0, 2, sizeof ts2, ts2, sizeof(uint64_t),
                                   VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS)
-            g_ts_gpu_ns += (double) (ts2[1] - ts2[0]) * (double) g_ts_period, ++g_ts_gpu_n; ts_bucket_add(__builtin_return_address(0), (double) (ts2[1] - ts2[0]) * (double) g_ts_period / 1e9); { uint64_t mq[8] = {0u,0u,0u,0u,0u,0u,0u,0u}; int mok6[8] = {0,0,0,0,0,0,0,0}; for (int qi = 2; qi < 8; ++qi) { if (qi == 5 || qi == 7) continue; uint64_t one = 0; if (vkGetQueryPoolResults(L.dev, g->ts_pool, (uint32_t) qi, 1, sizeof one, &one, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) { mq[qi] = one; mok6[qi] = 1; } } if (mok6[2] && mok6[3] && mq[3] > mq[2]) { g_ts_mid_s += (double) (mq[3] - mq[2]) * (double) g_ts_period / 1e9; ++g_ts_mid_n; } if (mok6[2] && mok6[4] && mq[4] > mq[2]) g_ts_sub_s[0] += (double) (mq[4] - mq[2]) * (double) g_ts_period / 1e9; if (mok6[4] && mok6[6] && mq[6] > mq[4]) { g_ts_sub_s[1] += (double) (mq[6] - mq[4]) * (double) g_ts_period / 1e9; ++g_ts_sub_n; } }
+            g_ts_gpu_ns += (double) (ts2[1] - ts2[0]) * (double) g_ts_period, ++g_ts_gpu_n; ts_bucket_add(__builtin_return_address(0), (double) (ts2[1] - ts2[0]) * (double) g_ts_period / 1e9); { uint64_t mq[8] = {0u,0u,0u,0u,0u,0u,0u,0u}; int mok6[8] = {0,0,0,0,0,0,0,0}; for (int qi = 2; qi < 8; ++qi) { uint64_t one = 0; if (vkGetQueryPoolResults(L.dev, g->ts_pool, (uint32_t) qi, 1, sizeof one, &one, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) { mq[qi] = one; mok6[qi] = 1; } } if (mok6[2] && mok6[3] && mq[3] > mq[2]) { g_ts_mid_s += (double) (mq[3] - mq[2]) * (double) g_ts_period / 1e9; ++g_ts_mid_n; } if (mok6[2] && mok6[4] && mq[4] > mq[2]) g_ts_sub_s[0] += (double) (mq[4] - mq[2]) * (double) g_ts_period / 1e9; if (mok6[2] && mok6[4] && mq[4] > mq[2]) ++g_ts_sub_n; /* n==pre-attn valid count */ if (mok6[2] && mok6[6] && mq[6] > mq[2]) { g_ts_bt_s[0] += (double) (mq[6] - mq[2]) * (double) g_ts_period / 1e9; { int mm2 = g->ts_mode & 1; g_ts_norm_s[mm2] += (double) (mq[6] - mq[2]) * (double) g_ts_period / 1e9; ++g_ts_norm_n[mm2]; } } if (mok6[6] && mok6[7] && mq[7] > mq[6]) g_ts_bt_s[1] += (double) (mq[7] - mq[6]) * (double) g_ts_period / 1e9; if (mok6[7] && mok6[5] && mq[5] > mq[7]) { g_ts_bt_s[2] += (double) (mq[5] - mq[7]) * (double) g_ts_period / 1e9; ++g_ts_bt_n; } }
     }
     memcpy(out, g->io_out_map, g->io_out_bytes);
     return 1;
@@ -5198,7 +5223,7 @@ int wubu_vk_graph_replay(vk_graph_t *g, const float *x, float *out)
         uint64_t ts2[4] = { 0u, 0u, 0u, 0u }; g->ts_done = 0;
         if (vkGetQueryPoolResults(L.dev, g->ts_pool, 0, 2, sizeof ts2, ts2, sizeof(uint64_t),
                                   VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS)
-            g_ts_gpu_ns += (double) (ts2[1] - ts2[0]) * (double) g_ts_period, ++g_ts_gpu_n; ts_bucket_add(__builtin_return_address(0), (double) (ts2[1] - ts2[0]) * (double) g_ts_period / 1e9); { uint64_t mq[8] = {0u,0u,0u,0u,0u,0u,0u,0u}; int mok6[8] = {0,0,0,0,0,0,0,0}; for (int qi = 2; qi < 8; ++qi) { if (qi == 5 || qi == 7) continue; uint64_t one = 0; if (vkGetQueryPoolResults(L.dev, g->ts_pool, (uint32_t) qi, 1, sizeof one, &one, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) { mq[qi] = one; mok6[qi] = 1; } } if (mok6[2] && mok6[3] && mq[3] > mq[2]) { g_ts_mid_s += (double) (mq[3] - mq[2]) * (double) g_ts_period / 1e9; ++g_ts_mid_n; } if (mok6[2] && mok6[4] && mq[4] > mq[2]) g_ts_sub_s[0] += (double) (mq[4] - mq[2]) * (double) g_ts_period / 1e9; if (mok6[4] && mok6[6] && mq[6] > mq[4]) { g_ts_sub_s[1] += (double) (mq[6] - mq[4]) * (double) g_ts_period / 1e9; ++g_ts_sub_n; } }
+            g_ts_gpu_ns += (double) (ts2[1] - ts2[0]) * (double) g_ts_period, ++g_ts_gpu_n; ts_bucket_add(__builtin_return_address(0), (double) (ts2[1] - ts2[0]) * (double) g_ts_period / 1e9); { uint64_t mq[8] = {0u,0u,0u,0u,0u,0u,0u,0u}; int mok6[8] = {0,0,0,0,0,0,0,0}; for (int qi = 2; qi < 8; ++qi) { uint64_t one = 0; if (vkGetQueryPoolResults(L.dev, g->ts_pool, (uint32_t) qi, 1, sizeof one, &one, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS) { mq[qi] = one; mok6[qi] = 1; } } if (mok6[2] && mok6[3] && mq[3] > mq[2]) { g_ts_mid_s += (double) (mq[3] - mq[2]) * (double) g_ts_period / 1e9; ++g_ts_mid_n; } if (mok6[2] && mok6[4] && mq[4] > mq[2]) g_ts_sub_s[0] += (double) (mq[4] - mq[2]) * (double) g_ts_period / 1e9; if (mok6[2] && mok6[4] && mq[4] > mq[2]) ++g_ts_sub_n; /* n==pre-attn valid count */ if (mok6[2] && mok6[6] && mq[6] > mq[2]) { g_ts_bt_s[0] += (double) (mq[6] - mq[2]) * (double) g_ts_period / 1e9; { int mm2 = g->ts_mode & 1; g_ts_norm_s[mm2] += (double) (mq[6] - mq[2]) * (double) g_ts_period / 1e9; ++g_ts_norm_n[mm2]; } } if (mok6[6] && mok6[7] && mq[7] > mq[6]) g_ts_bt_s[1] += (double) (mq[7] - mq[6]) * (double) g_ts_period / 1e9; if (mok6[7] && mok6[5] && mq[5] > mq[7]) { g_ts_bt_s[2] += (double) (mq[5] - mq[7]) * (double) g_ts_period / 1e9; ++g_ts_bt_n; } }
     }
     memcpy(out, g->omap, sizeof(float) * (size_t) g->rows_tok * (size_t) g->n_rows);
     return 1;
@@ -5691,11 +5716,11 @@ static int graph_attn2_body(vk_graph_t *g, int64_t tid_q, const void *rows_q, in
         ab2_ = graph_buf_impl(g, (VkDeviceSize) n_in * 4, pre_normed ? 1 : 0, pre_normed ? &ab2p_ : NULL);
         for (int s3 = 0; s3 < 3; ++s3) {
             mgg_[s3] = graph_buf_impl(g, (VkDeviceSize) n_in * 4, 0, NULL);
-            mdw_[s3] = graph_buf_impl(g, (VkDeviceSize) (size_t) msg_rank * 2 * (size_t) n_in * 4, 1, &mp);
+            mdw_[s3] = graph_buf_impl_dlp(g, (VkDeviceSize) (size_t) msg_rank * 2 * (size_t) n_in * 4, &mp);
             if (mdw_[s3] && msg_dw && msg_dw[s3]) memcpy(mp, msg_dw[s3], sizeof(float) * (size_t) msg_rank * 2 * (size_t) n_in);
-            mfw_[s3] = graph_buf_impl(g, (VkDeviceSize) (size_t) msg_rank * (size_t) n_in * 4, 1, &mp);
+            mfw_[s3] = graph_buf_impl_dlp(g, (VkDeviceSize) (size_t) msg_rank * (size_t) n_in * 4, &mp);
             if (mfw_[s3] && msg_fw && msg_fw[s3]) memcpy(mp, msg_fw[s3], sizeof(float) * (size_t) msg_rank * (size_t) n_in);
-            mgw_[s3] = graph_buf_impl(g, (VkDeviceSize) (size_t) msg_rank * (size_t) n_in * 4, 1, &mp);
+            mgw_[s3] = graph_buf_impl_dlp(g, (VkDeviceSize) (size_t) msg_rank * (size_t) n_in * 4, &mp);
             if (mgw_[s3] && msg_gw && msg_gw[s3]) memcpy(mp, msg_gw[s3], sizeof(float) * (size_t) msg_rank * (size_t) n_in);
         }
         if (!ab1_ || !ab2_ || !mgg_[0] || !mgg_[1] || !mgg_[2] || !mdw_[0] || !mdw_[1] || !mdw_[2] ||
@@ -5787,6 +5812,7 @@ static int graph_attn2_body(vk_graph_t *g, int64_t tid_q, const void *rows_q, in
     vkCmdDispatch(g->cb, 1u, 1u, 1u);
     graph_barrier(g->cb);
     }
+    wubu_vk_graph_rec_ts_mid(g, 6); /* TS: norms/msggate end */
     /* sumx act -> sb */
     vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipe_sx);
     vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_pl_sx, 0, 1, &ds_sx1, 0, NULL);
@@ -5794,6 +5820,7 @@ static int graph_attn2_body(vk_graph_t *g, int64_t tid_q, const void *rows_q, in
       vkCmdPushConstants(g->cb, g_pl_sx, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
     vkCmdDispatch(g->cb, (uint32_t) ((n_in / 16 + 255) / 256), 1u, 1u);
     graph_barrier(g->cb);
+    wubu_vk_graph_rec_ts_mid(g, 7); /* TS: norms/sumx/msggate end, relb chain follows */
     if (has_relbias) { /* relbias chain (2026-12-09): bt(wrel)->rs2, bt(sink)->sib_, l2clip(rs2,scale,8.0), relbias->bib_. Source ab_ (slot0 act; host-filled when pre_normed). */
         vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.pipe);
         vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.pl, 0, 1, &ds_brel, 0, NULL);
@@ -5807,6 +5834,7 @@ static int graph_attn2_body(vk_graph_t *g, int64_t tid_q, const void *rows_q, in
           vkCmdPushConstants(g->cb, LC.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc3, &pc3); }
         vkCmdDispatch(g->cb, (uint32_t) nh, 1u, 1u);
         graph_barrier(g->cb);
+        wubu_vk_graph_rec_ts_mid(g, 5); /* TS: bt(wrel)+l2clip end */
         vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, REL.pipe);
         vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, REL.pl, 0, 1, &ds_rel, 0, NULL);
         { struct { uint32_t nh2, drel2, ext2; } pc4 = { (uint32_t) nh, (uint32_t) drel, (uint32_t) extent };
@@ -5836,6 +5864,7 @@ static int graph_attn2_body(vk_graph_t *g, int64_t tid_q, const void *rows_q, in
       vkCmdPushConstants(g->cb, LC.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
     vkCmdDispatch(g->cb, (uint32_t) nh, 1u, 1u);
     graph_barrier(g->cb);
+    /* (q5 bracket removed: bt-q leg measured 21us) */
     /* window setup: conv the HISTORICAL window JLO..GP-1 BEFORE wk/wv overwrites
        slot GP%CAP. The immediate's hist loop conv'd JLO..GP-1 against the ORIGINAL
        ring slot GP%CAP (the value before the current token was written); wk/wv then
@@ -6051,7 +6080,7 @@ static int graph_attn2_body(vk_graph_t *g, int64_t tid_q, const void *rows_q, in
       vkCmdPushConstants(g->cb, AR.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
     vkCmdDispatch(g->cb, (uint32_t) nh, 1u, 1u);
     }
-    wubu_vk_graph_rec_ts_mid(g, 6); graph_barrier(g->cb); /* TS: attn ends (Wo bt follows) */
+    graph_barrier(g->cb); /* attn sub-bracket dropped 2026-12-09 (54us measured) */
     if (stop_before_wo) {
         if (attn_out_buf) *attn_out_buf = (uint64_t) (uintptr_t) aob_;
         if (out_buf) *out_buf = (uint64_t) (uintptr_t) aob_;
@@ -6767,6 +6796,7 @@ int wubu_vk_graph_rec_dynconv(vk_graph_t *g, uint64_t xb_, uint64_t stb_, uint64
 }
 
 void wubu_vk_graph_rec_ts_mid(vk_graph_t *g, int idx) { if (g && g->ts_pool && idx >= 2 && idx < 8) vkCmdWriteTimestamp(g->cb, idx == 2 ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g->ts_pool, (uint32_t) idx); }
+void wubu_vk_graph_ts_set_mode(vk_graph_t *g, int mode) { if (g) g->ts_mode = mode; }
 void wubu_vk_graph_rec_barrier(vk_graph_t *g)
 {
     if (g) graph_barrier(g->cb);
