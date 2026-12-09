@@ -4056,6 +4056,8 @@ typedef struct vk_graph_s {
     float *krawp, *vrawp, *qclp;
     int n_in, n_rows, rows_tok, recorded;
     float eps; int weighted;
+    VkBuffer dbb; uint32_t *dbp; /* doorbell: fill at CB end, host spin-polls (7g-h) */
+    double t_submit, ms_to_ring; long rings_mid, polls;
 } vk_graph_t;
 static VkDescriptorSetLayout g_dsl_sx = VK_NULL_HANDLE;
 static VkPipelineLayout g_pl_sx = VK_NULL_HANDLE;
@@ -4372,6 +4374,50 @@ void wubu_vk_graph_set_io(vk_graph_t *g, float *in_map, size_t in_bytes, float *
     g->io_in_map = in_map; g->io_in_bytes = in_bytes;
     g->io_out_map = out_map; g->io_out_bytes = out_bytes;
 }
+static double graph_now_s(void) { struct timespec t; clock_gettime(CLOCK_MONOTONIC, &t); return t.tv_sec + t.tv_nsec * 1e-9; }
+/* Doorbell submit/poll (7g-h, Strata session_loop shape): submit WITHOUT waiting, host does other
+ * work, then poll the mapped doorbell flag the CB fills as its last act. Plain memory spin vs
+ * vkGetFenceStatus driver-call polling in vk_counted_wait. Fence is still waited after the flag
+ * (instant if signalled) for the same memory-visibility guarantee replay_io provides today. */
+int wubu_vk_graph_submit_io(vk_graph_t *g, const float *x)
+{
+    if (!g || !g->recorded || !g->io_in_map || !x) return 0;
+    if (vkGetFenceStatus(L.dev, g->fence) != VK_SUCCESS) return 0; /* previous submit still in flight: caller must poll first */
+    if (g->dbp) __atomic_store_n(g->dbp, 0u, __ATOMIC_RELEASE);
+    memcpy(g->io_in_map, x, g->io_in_bytes);
+    vkResetFences(L.dev, 1, &g->fence);
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1; si.pCommandBuffers = &g->cb;
+    ++g_vk_subs;
+    if (vk_submit_locked(&si, g->fence) != VK_SUCCESS) return 0;
+    g->t_submit = graph_now_s();
+    return 1;
+}
+int wubu_vk_graph_poll_io(vk_graph_t *g, float *out)
+{
+    if (!g || !g->recorded || !g->io_out_map || !out) return 0;
+    ++g->polls;
+    if (g->dbp) {
+        struct timespec t0; clock_gettime(CLOCK_MONOTONIC, &t0);
+        unsigned spin = 0;
+        for (;;) {
+            if (__atomic_load_n(g->dbp, __ATOMIC_ACQUIRE) != 0) break;
+            if (((++spin & 8191u) == 0)) { /* clock check every 8192 spins, not per iteration (7g-h fix) */
+                struct timespec t1; clock_gettime(CLOCK_MONOTONIC, &t1);
+                double us = (t1.tv_sec - t0.tv_sec) * 1e6 + (t1.tv_nsec - t0.tv_nsec) / 1e3;
+                if (us > 3000.0) break; /* fall through to the fence wait */
+            }
+        }
+        if (__atomic_load_n(g->dbp, __ATOMIC_ACQUIRE) != 0 && vkGetFenceStatus(L.dev, g->fence) == VK_NOT_READY) ++g->rings_mid; /* saw ring mid-graph: pool had a window */
+        g->ms_to_ring += (graph_now_s() - g->t_submit) * 1e3;
+    }
+    if (vk_counted_wait(L.dev, 1, &g->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return 0;
+    memcpy(out, g->io_out_map, g->io_out_bytes);
+    return 1;
+}
+double wubu_vk_graph_ms_to_ring(vk_graph_t *g) { return g ? g->ms_to_ring : 0.0; }
+long wubu_vk_graph_rings_mid(vk_graph_t *g) { return g ? g->rings_mid : 0; }
+long wubu_vk_graph_polls(vk_graph_t *g) { return g ? g->polls : 0; }
 int wubu_vk_graph_replay_io(vk_graph_t *g, const float *x, float *out)
 {
     if (!g || !g->recorded || !g->io_in_map || !g->io_out_map || !x || !out) return 0;
@@ -5272,12 +5318,14 @@ static int graph_rec_ds(vk_graph_t *g, VkDescriptorSetLayout dsl, VkDescriptorSe
 int wubu_vk_graph_begin(vk_graph_t *g)
 {
     if (!g || g->recorded) return 0;
+    if (!g->dbb) { float *mp = NULL; g->dbb = graph_buf_impl(g, 64, 1, (float **) &mp); g->dbp = (uint32_t *) mp; if (g->dbp) g->dbp[0] = 0; } /* doorbell (7g-h): no alloc in token path after begin */
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     return vkBeginCommandBuffer(g->cb, &bi) == VK_SUCCESS;
 }
 int wubu_vk_graph_end(vk_graph_t *g)
 {
     if (!g || g->recorded) return 0;
+    if (g->dbb) vkCmdFillBuffer(g->cb, g->dbb, 0, 4, 1); /* doorbell: last act, after every dispatch (7g-h) */
     if (vkEndCommandBuffer(g->cb) != VK_SUCCESS) return 0;
     g->recorded = 1;
     return 1;

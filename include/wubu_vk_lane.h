@@ -141,6 +141,11 @@ void wubu_vk_graph_rec_barrier(vk_graph_t *g);
 /* Generic graph IO: map caller buffers at record time, replay rewrites in / collects out. */
 void wubu_vk_graph_set_io(vk_graph_t *g, float *in_map, size_t in_bytes, float *out_map, size_t out_bytes);
 int wubu_vk_graph_replay_io(vk_graph_t *g, const float *x, float *out);
+int wubu_vk_graph_submit_io(vk_graph_t *g, const float *x); /* doorbell submit, no wait (7g-h) */
+int wubu_vk_graph_poll_io(vk_graph_t *g, float *out);        /* spin doorbell flag, then fence-wait + copy out */
+double wubu_vk_graph_ms_to_ring(vk_graph_t *g);
+long wubu_vk_graph_rings_mid(vk_graph_t *g);
+long wubu_vk_graph_polls(vk_graph_t *g);
 /* Graph-owned buffer (HOST_VISIBLE|COHERENT storage); mapped=1 returns host pointer. Freed at graph_free. */
 uint64_t wubu_vk_graph_buf(vk_graph_t *g, size_t bytes, int mapped, float **out_map);
 /* Graph MoE gate_up (IQ1_S fused guact) record; expo buffer rewritten per replay by caller. */

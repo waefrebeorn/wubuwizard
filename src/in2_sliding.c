@@ -27,7 +27,7 @@
  * Passes 2-3 (msgs!=NULL) use the msg-gated body variant (7g-e): three message-gated
  * q/k/v inputs from the caller msgs buffer (rewritten per token), slot0 normed input
  * feeds wgate. Host seam remains at MoE (step 8+), unchanged. */
-typedef struct { vk_graph_t *g; float *hb, *gpb, *bib, *sib, *ring, *pcb, *ao, *gat, *msgm; int visit, state, relb; } in2_layer_cb_t; /* relb: bias/sink computed in-CB (2026-12-09) */
+typedef struct { vk_graph_t *g; float *hb, *gpb, *bib, *sib, *ring, *pcb, *ao, *gat, *msgm; int visit, state, relb; vk_graph_t *post; float *post_mb; } in2_layer_cb_t; /* post: moe_finish addvec graph (7g-h); post_mb = moeout-conv input map */ /* relb: bias/sink computed in-CB (2026-12-09) */
 static in2_layer_cb_t g_layer_cb[128]; /* state: 0 empty, 1 ready, 2 declined */
 static int in2_cb_tid(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t *tid, const void **rows, int *ty)
 {
@@ -168,6 +168,17 @@ static int in2_layer_cb_record(gguf_ctx *ctx, const wubu_inkling2_model_t *m, co
     E->g = g; E->hb = phb; E->gpb = pgpb; E->bib = bib; E->sib = sib; E->ring = pring; E->pcb = ppcb; E->ao = ppao; E->gat = ppgat; E->visit = vvis; E->relb = use_relb && has_msgs;
     E->msgm = has_msgs ? pmsg : NULL;
     if (has_msgs && !E->msgm) { wubu_vk_graph_free(g); return 0; }
+    /* post[l] graph (7g-h): residual finish h = res + mo, launched after the host pool (mo moeout-conv).
+     * in=res(io) via set_io, mb=mapped mo input, out=h_new. Second graph per visit, Strata shape. */
+    { vk_graph_t *pg = wubu_vk_graph_new();
+      float *pmb = NULL, *pob2 = NULL, *phb2 = NULL;
+      uint64_t hmb2 = 0, hob2 = 0, hhb2 = 0;
+      int pok = pg && wubu_vk_graph_begin(pg);
+      if (pok) { hhb2 = wubu_vk_graph_buf(pg, sizeof(float) * d, 1, &phb2); hmb2 = wubu_vk_graph_buf(pg, sizeof(float) * d, 1, &pmb); hob2 = wubu_vk_graph_buf(pg, sizeof(float) * d, 1, &pob2); pok = hhb2 && hmb2 && hob2; }
+      if (pok) pok = wubu_vk_graph_rec_addvec(pg, hhb2, hmb2, hob2, d) != 0;
+      if (pok) pok = wubu_vk_graph_end(pg) != 0;
+      if (pok) { wubu_vk_graph_set_io(pg, phb2, sizeof(float) * d, pob2, sizeof(float) * d); E->post = pg; E->post_mb = pmb; }
+      else if (pg) wubu_vk_graph_free(pg); /* post is an optimization seam: pre alone still correct with host add */ }
     return 1;
 }
 
@@ -371,9 +382,11 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
                 const int DREL2 = (3 * HD) / NH, EXT2 = cfg->swa_window;
                 const float *rcl2 = in2_tensor_borrow(ctx, &L->rel_clip);
                 const float *P2 = in2_tensor_borrow(ctx, &L->rel_bias);
-                float *rs2 = (float *)calloc((size_t)NH * DREL2, sizeof(float));
-                float *sink2 = (float *)calloc((size_t)NH, sizeof(float));
-                float *bias2 = (float *)calloc((size_t)NH * EXT2, sizeof(float));
+                static float *rs2s, *sink2s, *bias2s; static size_t cap_rs, cap_bi, cap_sk; /* session scratch carved once (7g-h): zero token-path allocs */
+                if ((size_t) NH * DREL2 > cap_rs) { free(rs2s); rs2s = (float *) calloc((size_t) NH * DREL2, sizeof(float)); cap_rs = (size_t) NH * DREL2; }
+                if ((size_t) NH > cap_sk) { free(sink2s); sink2s = (float *) calloc((size_t) NH, sizeof(float)); cap_sk = (size_t) NH; }
+                if ((size_t) NH * EXT2 > cap_bi) { free(bias2s); bias2s = (float *) calloc((size_t) NH * EXT2, sizeof(float)); cap_bi = (size_t) NH * EXT2; }
+                float *rs2 = rs2s, *sink2 = sink2s, *bias2 = bias2s;
                 int ok2 = E->relb ? 1 : (rcl2 && P2 && rs2 && sink2 && bias2);
                 if (!E->relb && ok2 && in2_matvec_nt(ctx, &L->wrel, xn, 1, d, NH * DREL2, rs2) != WUBU_INKLING2_OK) ok2 = 0;
                 if (ok2 && in2_matvec_nt(ctx, &L->sink, xn, 1, d, NH, sink2) != WUBU_INKLING2_OK) ok2 = 0; /* sink: host in both modes (BF16) */
@@ -389,7 +402,13 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
                     ((uint32_t *) E->gpb)[0] = (uint32_t) pos0;
                     ((uint32_t *) E->gpb)[1] = (uint32_t) EXT2;
                     res = (float *)calloc((size_t)d, sizeof(float));
-                    if (res && wubu_vk_graph_replay_io(E->g, mixh, res) == 1) {
+                    { static double _last_poll = 0.0, _ms_host = 0.0; static long _nv = 0;
+                      const double _ts = in2_now(); if (_last_poll) _ms_host += (_ts - _last_poll) * 1e3;
+                      if (res && ((getenv("IN2_CB_DOORBELL") ? (wubu_vk_graph_submit_io(E->g, mixh) && wubu_vk_graph_poll_io(E->g, res) == 1) /* doorbell measured slower than fence replay 2026-12-09: PCIe flag spin vs driver poll; env opt-in */
+                                          : (wubu_vk_graph_replay_io(E->g, mixh, res) == 1)))) {
+                          _last_poll = in2_now();
+                          if ((++_nv % 512) == 0 && getenv("IN2_CB_DIAG")) fprintf(stderr, "CBDIAG visits=%ld ms_to_ring=%.3f ms_host=%.3f rings_mid=%ld polls=%ld\n", _nv, wubu_vk_graph_ms_to_ring(E->g), _ms_host, wubu_vk_graph_rings_mid(E->g), wubu_vk_graph_polls(E->g));
+                          { /* fallthrough to refresh below */ }
                         const int slot2 = ((pos0 % EXT2) + EXT2) % EXT2;
                         float *krm = NULL, *vrm = NULL, *kcm = NULL, *vcm = NULL;
                         wubu_vk_graph_ring_maps(E->g, &krm, &vrm, &kcm, &vcm);
@@ -400,9 +419,10 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
                         if (E->ring) in2_kv_store_row_k(g_kv2, vvis_cb, E->ring + (size_t)(pos0 % 4) * d); }
                         ++g_visit;
                         cb_done = 1;
-                    } else { free(res); res = NULL; }
+                      } else { free(res); res = NULL; }
+                    }
                 }
-                free(rs2); free(sink2); free(bias2);
+                /* carved scratch: not freed per visit (7g-h) */
             }
         }
     }
@@ -1054,7 +1074,14 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
     if (pm && mo && rc == WUBU_INKLING2_OK) {
         const double _tl0 = in2_now();
         in2_conv_stream(g_kv2, vvis, 1, moeout, n_tok, d, pm, 4, mo);
-        for (size_t i = 0; i < (size_t)n_tok * d; ++i) h[i] = res[i] + mo[i];
+        { in2_layer_cb_t *E9 = (cb_done && vvis >= 0 && vvis < 128) ? &g_layer_cb[vvis] : NULL;
+          static float *hn9 = NULL; static size_t hn9_cap = 0;
+          if ((size_t) d > hn9_cap) { free(hn9); hn9 = (float *) malloc(sizeof(float) * (size_t) d); hn9_cap = (size_t) d; }
+          if (E9 && E9->post && E9->post_mb && n_tok == 1 && getenv("IN2_CB_POST")) { /* post[l] graph: h = res + mo (7g-h moe_finish); env-gated: measured slower than host addvec (extra submit+wait/visit) */
+              memcpy(E9->post_mb, mo, sizeof(float) * (size_t) d);
+              if (wubu_vk_graph_replay_io(E9->post, res, hn9) == 1) memcpy(h, hn9, sizeof(float) * (size_t) d);
+              else for (size_t i = 0; i < (size_t)n_tok * d; ++i) h[i] = res[i] + mo[i];
+          } else for (size_t i = 0; i < (size_t)n_tok * d; ++i) h[i] = res[i] + mo[i]; }
         /* IN2_DUMP_OUT=<dir>: this (sliding) block's output, same vocabulary as the oracle's `blk.<V>.out` and the
          * same dump as in2_layer_full_seq. Only layers 5/11/17/23 go through the full-attention function, so without
          * this the 20 sliding layers had no value seam at all -- which is how layer 6 turned out to be undumpable. */

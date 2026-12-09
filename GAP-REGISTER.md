@@ -1298,3 +1298,26 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
   Until: doorbell split (pre/post CBs + poll, no fence wait per visit)
   AND/OR immediate-path driver-call diet (VKPH head/resolve ~738us/call
   class in the census — resolve memoization), wide msggate does not win.
+
+### 2026-12-09 doorbell split (7g-h): built, measured DECORATIVE on this architecture
+- Lane: doorbell buffer (mapped, vkCmdFillBuffer last act in graph_end) +
+  wubu_vk_graph_submit_io/poll_io (spin flag, then fence-wait) + per-graph
+  ms_to_ring/rings_mid/polls counters. Engine: post[l] addvec graph recorded
+  per visit (IN2_CB_POST, IDS-identical vs host add), rs2/sink2/bias2 scratch
+  carved once (zero token-path allocs in CB branch).
+- DIAG verdict (IN2_CB_DIAG): rings_mid = flag-before-fence on ~99% of polls
+  but the window is microseconds (fill is last op; fence signals right after).
+  ms_host (poll->next submit) = 2.05ms/visit: GPU idle through host step8/9
+  MoE — exactly Strata's "decorative doorbell" case; their own comment agrees
+  the pool cannot hide behind the serial chain. Step8 mixes over res, so
+  experts cannot start before the ring here either.
+- Speed: doorbell submit/poll 7.87 tok/s < fence replay_io 8.50 (post on,
+  IDS match) < OFF 10.49. Mapped-flag spin over PCIe loses to driver fence
+  polling on this box. Doorbell default OFF (IN2_CB_DOORBELL), post default
+  OFF (IN2_CB_POST); APIs+counters stay for when the shape changes (e.g.
+  moe_route inside pre with a real GPU tail after the ring).
+- Until a GPU tail exists after the ring (shared expert in-graph), per-visit
+  CB cannot beat async-batched immediates in-engine. Next Strata levers that
+  remain: Phase-3-style residency economics on the CPU pool path (iq_rows
+  25.6% self) and immediate-path submit diet (extend bt defer batching to
+  attn/shortconv immediates; ik_llama one-wait-per-graph pattern).
