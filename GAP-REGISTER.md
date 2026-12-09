@@ -2298,3 +2298,10 @@ Eviction idle is amortized-negligible; streaming-mode dispatch for cold slabs wo
 Not built. Wall remains fence round-trips: 26512 subs @64 x ~210us. Remaining structural
 options: chain3 drift (measured slower even when engaged -- seg3 slab serialization),
 NOWAIT overlap (device-lost crash, ceiling unmeasurable), doorbell (measured slower).
+
+## 2026-12-09 full regression gate after span waves
+Long prompt (360 words + 128 gen): rc0, coherent echo continuation, 0 CRASH. Gate batch:
+test_vk_iq_gather/router/sampler/topk/msggate/attn_ring/l2clip_tau/mixattn/rmsnorm/bt_kquant/
+gemm_prefill all RESULT PASS (29 PASS lines). Default census unchanged 26512 @64, @512 6.01
+tok/s canonical. Sink-token + rolling window design matches StreamingLLM (arXiv:2309.17453).
+No code defects found by this sweep; census/wall unchanged.
