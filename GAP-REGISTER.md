@@ -2037,3 +2037,10 @@ l2clip_dgp push 20->32B (+tau_alpha,tau_floor,use_tau; tau read only when use_ta
   lane key cap 4096). IN2_KV_POS=4096 verified rc0 on 360-word prompt + 512 gen (2.13 tok/s,
   gather cost grows with nkey). Default raised to 2048 (~1.1 GB host KV); crash site now prints
   gp/nkey + the IN2_KV_POS hint before dying. Sliding visits unaffected (swa_window ring).
+
+## 2026-12-09 WuBuOS hosted build broken at recorded pins (cross-repo, NOT brain)
+- `make hosted` fails: wet@8037e753 (recorded pin) + wua@b0c8bf7 (wet's recorded pin) mismatch
+  (wb_lv_cf_make return type; wet_wua.c:533+). Checkouts had drifted ahead of pins (wet d86dd19d,
+  vws f33a0861) and a stale index.lock blocked repair; restored both to recorded pins + init'd
+  nested wua. Hosted binary is stale (Dec 7). Brain standalone gates all PASS; fix belongs to
+  wet/wua owners (bump wet pin to a compiling commit or fix wb_lv_cf_make signature).
