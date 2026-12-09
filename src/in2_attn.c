@@ -241,8 +241,14 @@ void in2_matvec(const float *W, const float *x, int n_in, int n_out, float *y)
  * out flat, which is how the mistake was caught. Tap index == backward distance, so tap 0 is the
  * current token.
  */
+int wubu_vk_shortconv(const float *x, int n_tok, int channels, const float *w, int k, float *out);
 void in2_shortconv(const float *x, int n_tok, int channels, const float *w, int k, float *out)
 {
+    /* GPU-or-die: CPU body is the IN2_ALLOW_STINKY_CPU oracle escape only. Parity: test_vk_shortconv. */
+    if (!getenv("IN2_NO_GPU_CONV")) {
+        if (wubu_vk_shortconv(x, n_tok, channels, w, k, out)) return;
+        in2_stinky_die("attn:in2_shortconv", -1);
+    }
     const float scale = 1.0f / sqrtf((float)(k + 1));
     for (int t = 0; t < n_tok; ++t) {
         for (int c = 0; c < channels; ++c) {

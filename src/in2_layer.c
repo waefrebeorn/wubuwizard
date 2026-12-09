@@ -66,10 +66,16 @@ void in2_mix(const float *blocks, int n_blocks, int block_stride, int pos_off,
  *   out = (sum_j taps[c][j] * x[t-j][c] + x[t][c]) / sqrt(2k + 1)
  * The static post-attention/post-mlp convs divide by sqrt(k+1) instead; using the same normaliser for
  * both is a silent 1.34x error. */
+int wubu_vk_shortconv_dyn(const float *x, int n_tok, int channels, const float *stat, const float *dyn_proj, const float *dyn_input, int hidden, int n_head, int k, float *out);
 void in2_shortconv_dynamic(const float *x, int n_tok, int channels, const float *stat,
                            const float *dyn_proj, const float *dyn_input, int hidden,
                            int n_head, int k, float *out)
 {
+    /* GPU-or-die: CPU body is the IN2_ALLOW_STINKY_CPU oracle escape only. Parity: test_vk_shortconv_dyn. */
+    if (!getenv("IN2_NO_GPU_CONV")) {
+        if (wubu_vk_shortconv_dyn(x, n_tok, channels, stat, dyn_proj, dyn_input, hidden, n_head, k, out)) return;
+        in2_stinky_die("layer:in2_shortconv_dynamic", -1);
+    }
     const int hd = channels / n_head;
     const float scale = 1.0f / sqrtf((float)(2 * k + 1));
     float *dw = (float *)malloc((size_t)n_tok * n_head * k * sizeof(float));
