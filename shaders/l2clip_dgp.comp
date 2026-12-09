@@ -6,7 +6,7 @@ layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) buffer X { float x[]; };
 layout(set = 0, binding = 1) buffer S { float s[]; };
 layout(set = 0, binding = 2) buffer Gpb { uint gp; uint cap; } gpb; /* slice 7g-b */
-layout(push_constant) uniform PC { uint nh; uint hd; float thr; uint use_scale; uint use_dgp; } pc;
+layout(push_constant) uniform PC { uint nh; uint hd; float thr; uint use_scale; uint use_dgp; float tau_alpha; float tau_floor; uint use_tau; } pc;
 shared float sh[256];
 void main() {
     uint h = gl_WorkGroupID.x % pc.nh;
@@ -26,5 +26,6 @@ void main() {
         barrier();
     }
     float f = min(1.0, pc.thr / (sqrt(sh[0]) + 1e-6));
+    if (pc.use_tau != 0u) f *= 1.0 + pc.tau_alpha * log(max((float(gpb.gp) + 1.0) / pc.tau_floor, 1.0));   /* fullseq log-position tau (POS==gp) */
     for (uint i = tid; i < pc.hd; i += 256u) x[uint(base) + i] *= f;
 }

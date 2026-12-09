@@ -276,6 +276,7 @@ int wubu_vk_graph_rec_shortconv_ring_dgp(vk_graph_t *g, uint64_t xb, uint64_t wb
 int wubu_vk_graph_rec_relbias(vk_graph_t *g, uint64_t rsb, uint64_t pb, uint64_t biasb, int nh, int drel, int extent); /* 2026-12-09 */
 int wubu_vk_graph_rec_l2clip_dgp(vk_graph_t *g, uint64_t xb, uint64_t sb, uint64_t gpb,
                                   int nh, int hd, float thr, int use_scale);
+int wubu_vk_graph_rec_l2clip_tau(vk_graph_t *g, uint64_t xb, uint64_t sb, uint64_t gpb, int nh, int hd, float thr, int use_scale, float tau_alpha, float tau_floor); /* clip+logtau, use_dgp=0 */
 int wubu_vk_graph_rec_rmsnorm_dgp(vk_graph_t *g, uint64_t xb, uint64_t wb, uint64_t ob, uint64_t gpb,
                                    int n, int rows, float eps, int weighted);
 int wubu_vk_graph_rec_copy_dgp(vk_graph_t *g, uint64_t xb, uint64_t db, uint64_t gpb, int n, int cap);

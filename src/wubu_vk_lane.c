@@ -6900,7 +6900,7 @@ static int lcdk_ready(void)
     if (LCDK.ready) return 1;
     if (LCDK.failed) return 0;
     if (!wubu_vk_ds_layout(&LCDK.dsl, 3)) { LCDK.failed = 1; return 0; }
-    if (!wubu_vk_kernel2("shaders/l2clip_dgp.spv", LCDK.dsl, 20, &LCDK.pl, &LCDK.pipe)) { LCDK.failed = 1; return 0; }
+    if (!wubu_vk_kernel2("shaders/l2clip_dgp.spv", LCDK.dsl, 32, &LCDK.pl, &LCDK.pipe)) { LCDK.failed = 1; return 0; }
     LCDK.ready = 1; return 1;
 }
 static int rel_ready(void) /* relbias.comp: bias[h][d] = rs[h].P[d] (2026-12-09) */
@@ -6960,6 +6960,25 @@ int wubu_vk_graph_rec_relbias(vk_graph_t *g, uint64_t rsb_, uint64_t pb_, uint64
     vkCmdDispatch(g->cb, (uint32_t) ((nh * extent + 127) / 128), 1u, 1u);
     return 1;
 }
+/* l2clip with fullseq log-position tau folded in (clip, then x *= 1+alpha*log(max((gp+1)/floor,1))).
+ * use_dgp=0: rows are the buffer's own [0..nh) (single-token q/rs rows in a span). */
+int wubu_vk_graph_rec_l2clip_tau(vk_graph_t *g, uint64_t xb_, uint64_t sb_, uint64_t gpb_,
+                                 int nh, int hd, float thr, int use_scale, float tau_alpha, float tau_floor)
+{
+    if (!g || !g->cb || !lcdk_ready()) return 0;
+    if (nh <= 0 || nh > 8192 || hd <= 0 || hd > 8192) return 0;
+    VkDescriptorSet ds;
+    if (!graph_ds_alloc(g, LCDK.dsl, &ds)) return 0;
+    { VkBuffer bufs[3] = { (VkBuffer)(uintptr_t) xb_, (VkBuffer)(uintptr_t) sb_, (VkBuffer)(uintptr_t) gpb_ };
+      graph_ds_write_off(ds, bufs, (const VkDeviceSize[]){0,0,0}, 3); }
+    vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, LCDK.pipe);
+    vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, LCDK.pl, 0, 1, &ds, 0, NULL);
+    { struct { uint32_t nh; uint32_t hd; float thr; uint32_t use_scale; uint32_t use_dgp; float tau_alpha; float tau_floor; uint32_t use_tau; } pc =
+        { (uint32_t) nh, (uint32_t) hd, thr, (uint32_t) use_scale, 0u, tau_alpha, tau_floor, 1u };
+      vkCmdPushConstants(g->cb, LCDK.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
+    vkCmdDispatch(g->cb, (uint32_t) nh, 1u, 1u);
+    return 1;
+}
 int wubu_vk_graph_rec_l2clip_dgp(vk_graph_t *g, uint64_t xb_, uint64_t sb_, uint64_t gpb_,
                                  int nh, int hd, float thr, int use_scale)
 {
@@ -6971,8 +6990,8 @@ int wubu_vk_graph_rec_l2clip_dgp(vk_graph_t *g, uint64_t xb_, uint64_t sb_, uint
       graph_ds_write_off(ds, bufs, (const VkDeviceSize[]){0,0,0}, 3); }
     vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, LCDK.pipe);
     vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, LCDK.pl, 0, 1, &ds, 0, NULL);
-    { struct { uint32_t nh; uint32_t hd; float thr; uint32_t use_scale; uint32_t use_dgp; } pc =
-        { (uint32_t) nh, (uint32_t) hd, thr, (uint32_t) use_scale, 1u };
+    { struct { uint32_t nh; uint32_t hd; float thr; uint32_t use_scale; uint32_t use_dgp; float tau_alpha; float tau_floor; uint32_t use_tau; } pc =
+        { (uint32_t) nh, (uint32_t) hd, thr, (uint32_t) use_scale, 1u, 0.0f, 1.0f, 0u };
       vkCmdPushConstants(g->cb, LCDK.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
     vkCmdDispatch(g->cb, (uint32_t) nh, 1u, 1u);
     return 1;

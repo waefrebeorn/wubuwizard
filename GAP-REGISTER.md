@@ -1844,3 +1844,9 @@ IN2_CB_CHAIN bisection: token1 GEN identical, token2 diverges ("be" vs "find"). 
 
 ## 2026-12-09 IN2_CB_MOE (prep+seg2 graphs) measured REJECT
 Correct text @64/@8 (no drift -- step9 stays direct, unlike chain3), but subs 49454 vs 49186 direct and 3.00 vs 3.57 tok/s: 2 graph round-trips lose to direct MoE chain submits. Graph spans only win where they replace MANY submits (attn span ~25->1); MoE seg replaces ~2-3. Chain3/CB_MOE both stay env-gated OFF.
+
+## 2026-12-09 fullseq span assembly plan (from existing rec ops)
+37 rec ops exist. Fullseq decode span (per-layer, sliding-style record/replay, env IN2_FULL_CB first): in=h; rec_rmsnorm x3 (q/k/v weights); rec_msggate x3 slots; rec_bt wq/wk/wv + rec_l2clip_dgp (+tau: TO ADD, gp-based log-scale is GPU-computable); rec_dynconv x2 + rec_bt proj x2; rec_bt wrel + l2clip_dgp(+tau) + rec_relbias; rec_attn_ring_dgp(q,k,v,bias,sink,gp) with ring-mapped KV (sliding refresh pattern); rec_bt Wg + gatemul + rec_bt Wo; step8 prep leg (rmsnorm+mixattn+msggate_wide+rmsnorm rec, proven in prep3) -> moein; MoE chain + step9 stay direct. Est: ~25 subs/layer -> ~4. Build order: (1) l2clip_dgp tau + gate, (2) record fn, (3) dispatch/refresh, (4) verify + default-flip A/B.
+
+## 2026-12-09 l2clip_dgp tau mode (fullseq span build step 1/4)
+l2clip_dgp push 20->32B (+tau_alpha,tau_floor,use_tau; tau read only when use_tau -- old rec_l2clip_dgp writes full struct with use_tau=0). New wubu_vk_graph_rec_l2clip_tau (use_dgp=0, clip then x*=1+alpha*log(max((gp+1)/floor,1))). Gate test_vk_l2clip_tau PASS 4 cases (relRMS 0..6.7e-08, incl below-floor tau=1); regression test_vk_graph_prewo_relbias PASS.
