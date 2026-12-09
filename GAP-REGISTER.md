@@ -1769,3 +1769,6 @@ in2_kv_conv_row_dyn has no production callers (only tools/kv_selftest.c). Gated 
 
 ## 2026-12-09 l2_clip GPU-or-die wired (dead M2 kernel activated)
 in2_l2_clip -> wubu_vk_l2clip (in-place, rows=1); decline -> stinky die; CPU body oracle-escape (CLIPTRACE runs there). Gate first: test_vk_l2clip PASS (relRMS ~6e-8, scaled+bare). Measured correct 4.56 tok/s @128. Remaining CPU inventory: sliding/full attn scores+softmax (GPU wubu_vk_attn_ring + full-attn GPU exist dead -- check staging cost: host ring copy per call may dominate), msggate/messages/residual glue, sampling, plus submit-latency batching (norms/clips/convs now ~400 submits/token -- defer-span recording is the queued GPU fix).
+
+## 2026-12-09 sliding attention GPU-or-die (attn_win activated)
+in2_sliding attn block -> wubu_vk_attn_win (window-slice semantics match exactly: jlo=max(gp+1-EXT,stream_base), dist bias, sink softmax; gates test_vk_attn + test_vk_attn_ring PASS first). Cache-mode ring rows gathered into contiguous scratch (wrap-safe); local arrays passed direct. Decline/NULL row -> stinky die. Measured correct 4.39 tok/s @128. Note: CPU value loop indexes V by j0+j while K loop starts at jlo (identical when stream_base=0; GPU uses jlo for both). Next: fullseq full-layer attn (same kernel; KV-hier parent path hp_on must die loudly, nkey>4096 declines).

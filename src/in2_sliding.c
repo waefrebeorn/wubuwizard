@@ -6,6 +6,8 @@
  */
 #define _GNU_SOURCE 1
 #include "in2_fwd_internal.h"
+int wubu_vk_attn_win(const float *q, const float *K, const float *V, const float *bias, const float *sink, int nh, int hd, int kdim, int nkey, int kvh_stride, int gp, int jlo, int ext, float *out);
+void in2_stinky_die(const char *site, int ty);
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1026,6 +1028,7 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
     float *q = NULL, *k = NULL, *v = NULL, *kt = NULL, *vt = NULL;
     float *kraw = NULL, *vraw = NULL, *rs_all = NULL, *bias = NULL, *sink = NULL;
     float *attn_out = NULL, *alpha = NULL, *logits = NULL, *gate = NULL, *ao = NULL, *pc = NULL;
+    float *gpuKs = NULL, *gpuVs = NULL;   /* GPU attn slice scratch (declared here: freed at fn end) */
     float *qcl = NULL, *kc = NULL, *vc = NULL;
     float *res = NULL;
     int cb_done = 0;
@@ -1420,6 +1423,7 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
     /* 5. attention per head. The bias table is token-dependent, so it is recomputed per token; the
      *    loop below therefore walks queries and rebuilds only the distances it needs. */
     attn_out = (float *)calloc((size_t)n_tok * qdim, sizeof(float));
+    if (g_kv && EXT > 0) { gpuKs = (float *)malloc(sizeof(float) * (size_t) EXT * (size_t) kdim); gpuVs = (float *)malloc(sizeof(float) * (size_t) EXT * (size_t) kdim); }
     /* sized for the visible window, not the batch: with a cache n_key = min(pos0+t+1, EXT) and a 1-token step at
      * pos0 = 3 writes four entries into a one-element buffer (that is the silent death on step 1). */
     /* One slice per thread: the head loop is parallel now (heads write disjoint attn_out slices), so the logits/alpha
@@ -1448,6 +1452,31 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
                 in2_kv_hier_set_bias(bias, NH, EXT, vvis);
             }
             IN2_NAST("bias", bias, (int64_t)NH * EXT);
+            /* GPU-or-die attention (user order): wubu_vk_attn_win implements exactly this block's semantics
+             * (window slice, dist bias, sink softmax; gate test_vk_attn PASS relRMS ~3e-7). Cache rows are
+             * gathered into a contiguous slice (ring wrap-safe); local arrays are already contiguous. */
+            if (!getenv("IN2_NO_GPU_ATTN")) {
+                const int gp = POS(t);
+                const int j0 = (gp + 1 > EXT) ? (gp + 1 - EXT) : 0;
+                const int jlo = j0 > in2_stream_base() ? j0 : in2_stream_base();
+                const int nkey = gp - jlo + 1;
+                const float *Kp = NULL, *Vp = NULL;
+                if (g_kv && gpuKs && gpuVs && nkey > 0 && nkey <= EXT) {
+                    int okrows = 1;
+                    for (int j = jlo; j <= gp; ++j) {
+                        const float *kr = in2_kv_k(g_kv, vvis, j), *vr = in2_kv_v(g_kv, vvis, j);
+                        if (!kr || !vr) { okrows = 0; break; }
+                        memcpy(gpuKs + (size_t)(j - jlo) * (size_t) kdim, kr, sizeof(float) * (size_t) kdim);
+                        memcpy(gpuVs + (size_t)(j - jlo) * (size_t) kdim, vr, sizeof(float) * (size_t) kdim);
+                    }
+                    if (okrows) { Kp = gpuKs; Vp = gpuVs; }
+                } else if (!g_kv && nkey > 0) {
+                    Kp = k + (size_t)(jlo - pos0) * (size_t) kdim;
+                    Vp = v + (size_t)(jlo - pos0) * (size_t) kdim;
+                }
+                if (Kp && wubu_vk_attn_win(q + (size_t)t * qdim, Kp, Vp, bias, sink + (size_t)t * NH, NH, HD, kdim, nkey, NH / NKV, gp, jlo, EXT, attn_out + (size_t)t * qdim)) continue;
+                in2_stinky_die("sliding:attn_win", il);
+            }
             /* Heads are independent: each writes attn_out[t][hh], reads only the bias/sink tables and the KV. Parallel
              * over heads therefore changes no arithmetic -- every head computes exactly what it computed serially --
              * which is why the reference ids stay identical rather than merely close. The head loop was the remaining
@@ -1821,7 +1850,7 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
      * size), which is exactly the contract in2_tensor_borrow documents. Only the buffers this function allocated are
      * freed here. */
     free(rs_all); free(bias); free(sink);
-    free(attn_out); free(alpha); free(logits); free(gate); free(ao);
+    free(attn_out); free(alpha); free(logits); free(gate); free(ao); free(gpuKs); free(gpuVs);
     free(pc); if (!g_wt_on) free(res); free(fn); free(moein); if (!g_wt_on) free(moeout); free(pm); free(mo); free(mixh);
     free(xkk); free(xvv);
     return rc;
