@@ -1102,3 +1102,22 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
   kcb_/vcb_ rows PERSIST across replays (conv is ring-relative; bt+SRD refresh the current
   slot), so 7g-c must run the hist convs ONCE in a separate snapshot CB at record time and the
   main CB must contain only current-slot work. Same for bt appends: device rows carry state.
+- ONLINE RESEARCH 2026-12-08 (snapshot shape, sequestered): Vulkan spec, command buffers --
+  secondary CBs execute unconditionally via vkCmdExecuteCommands; there is no conditional
+  execute in core Vulkan, and CB state does not persist/inherit across executions. Device
+  BUFFER contents do persist. Therefore replay-snapshot state must live in buffers filled
+  outside the replayed CB -- host-filled mapped buffers at record time is the only shape.
+- SLICE 7g-c RESULT 2026-12-08: rec_attn2_prewo_dgp_snap -- kcb_/vcb_ allocated mapped and
+  host-filled ONCE at record with post-conv/clip/rmsnorm ring rows; CB contains NO hist loop
+  (nwin=0), only bt_dgp appends + dgp current-slot convs + attn_ring_dgp. Gate
+  tools/test_vk_graph_prewo_dgp_snap.c: PASS gp=10 (1.144e-05) and gp=11 (9.537e-06) vs
+  standalone graphs, 146.0 us/op vs 229.7 us/op for the hist-loop CB (36% cheaper at CAP=8;
+  at engine CAP=1024 the hist loop would be 4096 dispatches/token/layer). Neighbours green
+  (prewo_dgp, prewo, layer3, devgp). API note: public wubu_vk_rmsnorm last arg is ROWS,
+  weighted inferred from w!=NULL (misread once as weighted flag -> rows=0 decline).
+- NEXT (7g-d engine wiring in src/in2_sliding.c): per (layer,visit) lazy record behind
+  IN2_LAYER_CB env; snapshot rows computed from the engine's CPU per-visit K/V pools at
+  record position (conv+clip+rmsnorm per slot, same sequence as gate); gp buffer {pos,
+  swa_window} rewritten per token; MoE segment stays host-seam (per 7f design); CPU pools
+  refreshed from device on any snap/restore/fallback path. Token-identity A/B @128 greedy
+  tokens is the ship gate.
