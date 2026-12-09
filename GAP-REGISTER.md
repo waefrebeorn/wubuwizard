@@ -2122,3 +2122,15 @@ in2_layer_sliding direct 1340+20, fullseq 272, model_mix 68.
 Next discrete-norm targets: sliding phaseB fallback loop (3x in2_rmsnorm -> wubu_vk_rmsnorm
 rows=3), in2_mix internal norms, slot0 path. All env-gated IN2_GAP instrumentation kept
 (zero-cost when off: one branch per submit / per rmsnorm call).
+
+## 2026-12-09 span decline hunt (mix/norm discrete remainder)
+IN2_GAP RNHIST @64 tok: discrete wubu_vk_rmsnorm callsites -- in2_rmsnorm helper 3125 (49/tok),
+in2_mix internal (:37 batched rows=n) 1903 (30/tok), sliding direct 1340 (21/tok), fullseq 272,
+model_mix 68. Direct in2_mix() callsites: sliding:1028 step1, sliding:1930 step8-ffn,
+fullseq:466 seg1, fullseq:956 fprep (layer.c:337/:494 are inside crash-gated in2_layer_full).
+pos==NULL in plain decode (in2_pos_cur only set by spec/probe paths), so span !pos guards pass.
+Graph submits 105/tok vs ~216 span-capable visits: ~79% coverage. Remaining declines candidates:
+per-il record failures (state=2 permanent), msgs==NULL visits (prep/fprep guards), seg1 sink-tid
+fails. NEXT: decline-reason counters per span (record-fail il list) under IN2_CB_DIAG.
+Span-disable deltas @32 (subs): base 20074, NO_LAYER_CB 35969, NO_PREP 21514, NO_STEP1 20074
+(neutral reconfirmed), NO_FULL 21514, NO_FPREP 20362.
