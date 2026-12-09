@@ -2484,3 +2484,18 @@ functionality" != lossless. Recorded as candidate for the brain training roadmap
 ALSO: MOETIME sub-timers landed on non-decode branches (all-zero @64; visits counted 3264 at
 wrong _g0) -- stripped same-day, tree verified canonical @32. Existing split stands: PHASE
 moe=7.298s/7.326s @64, uploads ~3.3s of it (UPTIME avg stage0.215+pack0.180+finish0.451ms).
+
+## 2026-12-09 transfer/compute overlap BLOCKED by driver (FreeToken pattern measured dead here)
+Research (FreeToken arXiv:2608.16157, FluxMoE arXiv:2604.02715): double-buffered expert DMA on a
+dedicated transfer stream overlapped with compute is THE standard MoE-serving pattern.
+Probed on RTX 5050 Laptop / drv 615:
+- tools/probe_q2.c: compute family has 16 queues. Copy 256MB alone 11.6ms (23GB/s, PCIe roofline);
+  compute alone 39.3ms; sequential 50.7ms; "parallel" (copy on q2 concurrent with compute on q1)
+  52.0ms -- ZERO overlap. Driver serializes same-family queues; no transfer-stream gain available.
+- IN2_PF_FORCE=1 (headroom-gate bypass) + IN2_MOE_PF=1 + 4 workers @64: subs 26507, uploads 3828,
+  wait 5.38s -- IDENTICAL to baseline (26512/3827/5.35s). PFSTAT unchanged (10404 hits @2560).
+  Prefetch copies replace demand copies 1:1 on the one queue; nothing hides.
+- IN2_NO_MOE_CHAIN=1 @64: subs 55344, wait 14.97s vs chain 26512/5.35s (chain = 2.8x, confirmed).
+Upload path is at its floor here: host pack+stage ~0.4ms/upload (PCIe copies at roofline,
+queue-serial). Post-DLP update @64: attn-leg 256us/graph (was 390), qkv bracket 201us, norms 67us,
+relbbt 16us; GPUTIME graph 2.258s/10811. PHASE moe=7.298s of 7.326s master @64.
