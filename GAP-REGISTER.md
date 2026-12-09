@@ -2418,3 +2418,50 @@ PERF VERDICT (tools/bench_gemm_nv2.c, 3072x2304x256): fp16 nv2 0.41 TFLOPS, plai
 run emulated-slow on this driver/HW (RTX 5050 Laptop, drv 615) -- explains fp16 panel's
 in-situ neutrality. Kernel kept gated (correct, ready if driver path improves); lane
 wiring NOT done: measured-justified. Prefill stays sequential-span path.
+
+## 2026-12-09 Strata deep probe (user order: clone + probe + learn) -- /tmp/Strata-src (Niko1221/Strata, 243M)
+Clone facts: engine/ C++ (CMake); inkling2 backends CUDA/HIP/SYCL/Metal -- NO Vulkan backend
+in-tree (find *vulkan*/vk_* outside third_party: empty). ink2 files: cuda/ink_runner.cuh (7740+),
+cuda/ink_cuda_backend.cu, cuda/ink_moe_cuda.cuh, cuda/ink_5060ti_fp8.cuh (opt-in sm_120),
+ink_cold_store.hpp, hybrid_doorbell.h, ink_batch.h (continuous batching 1..64 slots, paged KV
+FP16/FP8/K8V8/K8V4, 64-tok pages).
+STRUCTURE: forward_batched(tok_ids, slot_ids, pos, B) -- B = serving slots. Single-slot seq path
+runs inside ONE captured CUDA graph (prefix+core split; graph condition n_host_experts==0 ||
+(B==1 && !hybrid.needs_eager())). ~45 launch sites / 41 distinct kernels in forward_batched body
+(vs our 414 submits/token incl. discrete remainders).
+KERNEL TRICKS: (1) GGUF-native MoE via __dp4a: activations quantized k_ink_quant_q8_1_g32
+(per-32 scales, 256 thr/wg), weights dequantized in-register; k_ink_moe_gu/dn_gguf_dp4a +
+ink_gguf_row_dot_multi<ty> template. (2) Fused epilogues: k_attn_res_3x_fused_1cta,
+k_ctrl_blend_norm_fused, k_f32_sink_sconv_fused/f32_rmsnorm_fused. (3) FP8 E4M3 trunk TC
+(ink_5060ti_fp8.cuh, STRATA_INK_RTX5060TI opt-in, cublasLt dlopen, mma.sync/ldmatrix/cp.async,
+"in-place" transcode saves ~53MiB vs Q8_ROW). (4) TC-transcoded resident formats SF4/SF8/Q8_ROW.
+STREAMING: ink_cold_store.hpp = 3-tier NVMe streaming (1-2GiB pinned DMA ring, O_DIRECT bypass,
+proj_ready[3] overlap) for GPU+SSD / CPU+SSD configs; "33.9 pinned arena" for oversized models.
+NUMBERS CONTEXT: headline 50-85 tok/s = 2x RTX 5060 Ti 16GB expert-parallel + draft speculation
+(dspark/dflash) + batched serving, Qwen3.6-35B/Hy4-class models. bench-results/ contains NO
+inkling2-mini same-model/same-HW numbers found. Their single-request latency structure (sync per
+token, Fast-path A cudaStreamSynchronize) matches ours.
+TRANSFER VERDICTS (measured/probed here):
+- Packed int8 dot (Vulkan VK_KHR_shader_integer_dot_product): device reports
+  integerDotProduct4x8BitPacked*Accelerated=true. GLSL form is dotPacked4x8EXT(uint32,uint32)
+  (NOT dot(ivec4) -- glslang 11.16.7 + freshly built glslang 16 both reject dot overload;
+  system validator ACCEPTS GL_EXT_integer_dot_product + dotPacked4x8EXT -> OpSDot emitted).
+  Micro-bench tools/bench_sdot.c (1024thr geometry) memory-bound both paths (~0.01 TOPS,
+  artifact). In-engine GEMV is streaming-bound (bt-q L2-hot 420GB/s); sdot needs act-quantize
+  kernel + iq2s rewrite + drift gate for expected <=5% -- NOT wired (probe saved /tmp/sdot_b.spv).
+- Whole-token graph: blocked by 8GB residency (exerts ~6GB IQ2_XXS slab-streamed by necessity;
+  their condition n_host_experts==0 cannot hold here). Prefix/core split + host staging between
+  graphs = ALREADY our architecture (CB spans + moe_chain between).
+- Pinned arena / ColdStore O_DIRECT: does not map -- our gather slabs DMA from pagecache-warm
+  mmap (MADV_WILLNEED already set, gguf_reader.c:2240); O_DIRECT would bypass warm cache.
+- FP8 trunk: our trunk already ~1B/weight (Q8_0); their win is BF16->FP8 halving. No gain.
+- Fused epilogues: already achieved via CB graph recording (dispatches in-graph != submits).
+- forward_batched B>1: serving throughput mode; our batched prefill measured slower (spans
+  nt==1-guarded). Single-stream latency remains our design point.
+- Slab4608+arena256 @128: uploads=4337 identical to 4096/768 -- pool0-bound at fixed total,
+  split irrelevant. 4096MB stays.
+CONCLUSION: Strata's speed = CUDA graphs + DP4A/TC kernels + 16GB residency + draft speculation
++ batching. On our 8GB Vulkan IQ2_XXS single-request constraints, the transferable subset is
+already landed (graph spans, gather slabs, scoped device-local weights). Remaining candidate
+(sdot) measured marginal. Probe artifacts: tools/bench_sdot.c, /tmp/sdot_b.comp+.spv,
+/tmp/fma_a.comp+.spv, /tmp/glslang16 (source build, unneeded -- system validator suffices).
