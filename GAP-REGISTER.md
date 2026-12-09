@@ -2220,3 +2220,12 @@ Else-branch xn norm (sliding:1251 helper rmsnorm, ~13/tok non-core visits) skipp
 no-msgs entry (msgm==NULL) has relb+sinkbt; late-fill before direct path if replay fails.
 Escape IN2_NO_SKIP_XN text-identical; gates PASS. Census ladder @64: 35547 -> 33915 (prepNM/
 fprepNM) -> 30379 (multishape seg1) -> 27851 (skip_xn msgs) -> 26512 (skip_xn no-msgs).
+
+## 2026-12-09 slab pool size retest (4096 confirmed)
+WUBU_VK_SLAB_MB=6144 @64: rc134 (OOM crash). 5120: rc0 but 35351 subs, up_flush 11130
+(evict-retry churn under pressure), wait 7.74s vs 4096's 26512/3827/5.73s. 4096 stays.
+up_flush 3827@64 (60/token) = expert slab misses/evictions at pool limit; total resident
+expert working set (24 layers x gate/up/down slabs across loop passes) exceeds 4GB tier.
+Colibri vulkan.md pattern (external): budget from VK_EXT_memory_budget minus reserve+trunk,
+experts in own pool at lower memory priority -- ours is the fixed 4096MB analog; raising it
+dies on 8GB card (arena 768MB + KV + graphs compete).
