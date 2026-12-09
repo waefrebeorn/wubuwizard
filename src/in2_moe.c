@@ -1773,11 +1773,19 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                     if (!s_act) { s_act = malloc(sizeof(float) * 8 * DFF); s_eo = malloc(sizeof(float) * 8 * d); }
                     const size_t slab_bytes = (size_t) d * (DFF / 64) * 18;
                     int64_t keys2[8]; int resi[8]; int nres = 0;
-                    for (int k = 0; k < got; ++k) {
-                        const int64_t key = ((int64_t) L->down.file_offset << 8) | (int64_t) (idx[k] & 0xff);
-                        int sl = wubu_vk_q20_arena_slot(key);
-                        if (sl < 0) sl = wubu_vk_q20_arena_fill(key, vbase + (size_t) idx[k] * slab_bytes);
-                        if (sl >= 0) { keys2[nres] = key; resi[nres] = k; ++nres; }
+                    {   /* batched fill (one CB + one wait per visit); decline -> per-expert fill/CPU as before */
+                        int64_t mkeys[8]; const void *mraws[8]; int mk[8], nmiss = 0;
+                        for (int k = 0; k < got; ++k) {
+                            const int64_t key = ((int64_t) L->down.file_offset << 8) | (int64_t) (idx[k] & 0xff);
+                            if (wubu_vk_q20_arena_slot(key) >= 0) { keys2[nres] = key; resi[nres] = k; ++nres; }
+                            else { mkeys[nmiss] = key; mraws[nmiss] = vbase + (size_t) idx[k] * slab_bytes; mk[nmiss] = k; ++nmiss; }
+                        }
+                        int mslots[8]; int filled = 0;
+                        if (nmiss > 0 && wubu_vk_q20_arena_fill_batch(mkeys, mraws, nmiss, mslots)) filled = 1;
+                        for (int i = 0; i < nmiss; ++i) {
+                            int sl = filled ? mslots[i] : wubu_vk_q20_arena_fill(mkeys[i], mraws[i]);
+                            if (sl >= 0) { keys2[nres] = mkeys[i]; resi[nres] = mk[i]; ++nres; }
+                        }
                     }
                     int resmask = 0;
                     if (nres > 0) {

@@ -1692,3 +1692,13 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
 - NEXT (Strata-faithful): profile-based VRAM preload (harvest expert popularity at load/first
   visits -> fill arena hot set before decode) + pinned-RAM tier (GPU-pack into pinned buffers,
   zero-copy grouped reads) for the cold set; CPU pool only overlapped misses (existing split machinery).
+
+### 2026-12-09 adaptive arena measured negative (kept opt-in); split catastrophic
+- Adaptive tier (LFU+recency victim, count decay /2048 fills, tombstone eviction,
+  admission credit 2) + GPU pack + batched fill (one CB per visit, pack kernel roff push):
+  arena @512 = 10.91-11.05 vs base 11.45/11.78 tok/s interleaved. Hit rate 92% at 1792MB
+  (2517 slots) -- capacity NOT binding; tax = per-visit arena_run fence serialization +
+  act/eo staging memcpys + ~8% miss fills. GPU dn serial-per-visit loses to 8-thread CPU
+  parallel dn at decode shapes. Arena stays IN2_DN_ARENA opt-in, NOT default.
+- IN2_VK_SPLIT=1 @128: 6.76/6.74 vs base 11.27/11.13, IDS diverges. Dead end, do not use.
+- q20_pack gate re-PASS after roff push change (24B push).

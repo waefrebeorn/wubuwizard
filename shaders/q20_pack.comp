@@ -11,9 +11,10 @@ layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
 layout(set = 0, binding = 0) readonly buffer Raw { uint raw[]; };
 layout(set = 0, binding = 1) writeonly buffer Dst { uint dst[]; };
 
-layout(push_constant) uniform PC { uint qoff, soff, nblk, mode, n_items; } pc;
+layout(push_constant) uniform PC { uint qoff, soff, roff, nblk, mode, n_items; } pc;
 
 uint get32(uint byteoff) {
+    byteoff += pc.roff * 4u;
     uint w = byteoff >> 2;
     uint sh = (byteoff & 3u) * 8u;
     uint lo = raw[w] >> sh;
