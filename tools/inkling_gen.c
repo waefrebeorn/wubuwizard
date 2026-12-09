@@ -146,6 +146,7 @@ static int pick_cmp_desc(const void *a, const void *b) {
     return (wa < wb) - (wa > wb);
 }
 int wubu_vk_argmax(const float *x, int n, int *out_idx);
+int wubu_vk_sampler(const float *x, int n, float mx, float temp, float minp, float *w_out, float *sum_out);
 void in2_stinky_die(const char *site, int ty);
 static unsigned long long g_rng = 0;
 static int pick_token(const float *logits, int V)
@@ -162,9 +163,30 @@ static int pick_token(const float *logits, int V)
         for (int i = 0; i < V; ++i) if (logits[i] > bv) { bv = logits[i]; best = i; }
         return best;
     }
-    /* Temperature/top-p/top-k sampling still runs the host stack below: no GPU sampler kernel yet.
-     * GPU-or-die: crash loudly (oracle escape IN2_ALLOW_STINKY_CPU=1 keeps the old behaviour). */
-    in2_stinky_die("gen:temp_sampler(no GPU sampler kernel)", -1);
+    /* Temperature sampling on GPU (wubu_vk_sampler: exp weights + min_p mask + sum in one submit;
+     * gate test_vk_sampler PASS). top_p/top_k still die loud (no GPU sort/prefix kernel yet;
+     * oracle escape IN2_ALLOW_STINKY_CPU=1 keeps the host stack below). RNG walk stays host-side
+     * (selection consumes the GPU weights; index-order walk -- seeded picks differ from the old
+     * sorted-walk CPU sampler by construction, distribution identical). */
+    {
+        const char *ke2 = getenv("IN2_TOP_K");  const int K2 = ke2 ? atoi(ke2) : 0;
+        const char *pe2 = getenv("IN2_TOP_P");  const double tp2 = pe2 ? atof(pe2) : 1.0;
+        const char *me2 = getenv("IN2_MIN_P");  const double mp2 = me2 ? atof(me2) : 0.0;
+        if (K2 > 0 || (tp2 > 0.0 && tp2 < 1.0)) in2_stinky_die("gen:temp_sampler(top_p/top_k no GPU kernel)", -1);
+        if (!g_rng) { const char *se2 = getenv("IN2_SEED"); g_rng = se2 ? strtoull(se2, NULL, 10) : 0x9E3779B97F4A7C15ULL; }
+        int bi = 0;
+        if (!wubu_vk_argmax(logits, V, &bi)) in2_stinky_die("gen:temp_sampler(argmax)", -1);
+        float *w = (float *)malloc(sizeof(float) * (size_t) V);
+        float sum = 0.0f;
+        if (!w || !wubu_vk_sampler(logits, V, logits[bi], (float) T, (float) mp2, w, &sum) || !(sum > 0.0f)) { free(w); in2_stinky_die("gen:temp_sampler(weights)", -1); }
+        g_rng ^= g_rng >> 12; g_rng ^= g_rng << 25; g_rng ^= g_rng >> 27;
+        double u = (double)((g_rng * 2685821657736338717ULL) >> 11) / 9007199254740992.0;
+        u *= (double) sum;
+        double c = 0.0; int ret = bi;
+        for (int i = 0; i < V; ++i) { c += (double) w[i]; if (u <= c) { ret = i; break; } }
+        free(w);
+        return ret;
+    }
     if (!g_rng) { const char *se = getenv("IN2_SEED"); g_rng = se ? strtoull(se, NULL, 10) : 0x9E3779B97F4A7C15ULL; }
     /* Sampling stack (AestherML Qwen4 guidance: temp 0.6-1.0, top_p 0.95, top_k 20,
      * min_p 0.05-0.15, min_p never 0): temperature probs -> min_p relative filter

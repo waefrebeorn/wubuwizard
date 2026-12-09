@@ -1796,3 +1796,6 @@ in2_head_vk_whole(): packed output.weight bytes read once per process, full-voca
 
 ## 2026-12-09 messages norms batched; submit census 1884/token -> 1859
 in2_messages: source rows gathered, ONE wubu_vk_rmsnorm(rows=n_src) submit (was n_src). Correct 3.75 tok/s. Census (IN2_VK_COUNT/CENSUS): vk_subs=238018/128tok = 1859 submits+waits per token, wait_wall 18.1s of ~34s (53% blocked in fence waits, 76us per round trip). Per-layer ~37 submits: matvec_quant likely quantize+matvec = 2 submits each (wq/wk/wv/Wo/Wg...). Next: A/B IN2_BT_DEFER in current regime; then bounded submit pipelining (wait at true deps only) if it holds.
+
+## 2026-12-09 GPU temperature sampler built (temp+min_p)
+shaders/sampler.comp: w=exp((l-mx)/T) with min_p mask (max weight is exactly 1 at the argmax element, so the relative threshold needs no wmax pass) + tree-reduced sum, one submit. Gate test_vk_sampler PASS (36 cases, relRMS ~6e-8). pick_token temp path: argmax (mx source) + sampler kernel + host RNG walk over downloaded weights in index order (seeded picks differ from old sorted-walk CPU sampler; distribution identical). top_p/top_k still die loud (GPU sort/prefix queued). Verified: IN2_TEMP=0.8 seeded run rc=0 coherent sampled text; greedy unchanged correct.
