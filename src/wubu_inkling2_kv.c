@@ -612,6 +612,8 @@ int wubu_vk_shortconv(const float *x, int n_tok, int channels, const float *w, i
 void in2_stinky_die(const char *site, int ty);   /* in in2_lane.c; CPU-stinky crash gate */
 void in2_kv_conv_row(const float *hist3, const float *xrow, int channels, const float *w, int k, float *out)
 {
+    { extern volatile int g_gap_on; extern void *g_rn_hist_p[16]; extern long g_rn_hist_n[16];
+      if (g_gap_on > 0) { void *ra = __builtin_return_address(0); for (int i2 = 0; i2 < 16; ++i2) if (!g_rn_hist_p[i2] || g_rn_hist_p[i2] == ra) { if (!g_rn_hist_p[i2]) g_rn_hist_p[i2] = ra; g_rn_hist_n[i2]++; break; } } }
     /* GPU-or-die (user order): the batch kernel over [hist..., xrow] computes this row as its last output
      * (identical tap order/scale; test_vk_shortconv PASS). CPU body = IN2_ALLOW_STINKY_CPU oracle escape. */
     if (!getenv("IN2_NO_GPU_CONV") && k >= 1 && k <= 8 && channels > 0 && channels <= 8192) {

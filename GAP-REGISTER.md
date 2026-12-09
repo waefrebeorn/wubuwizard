@@ -2191,3 +2191,16 @@ read TileKV eliminates. Device-resident INT8 KV with scales outside the kernel =
 on-device-KV gap already recorded; gain would be ~2x gather bytes (2.13 tok/s @1300 keys case).
 Shared-read analog: seq prefill re-gathers prefix per token; batched-span prefill (recorded
 forward_batch tape) is the fix already identified. Step formation: single-stream engine, N/A.
+
+## 2026-12-09 shortconv attribution (3808 @64 all in2_kv_conv_row; post-mlp conv = CB_MOE reject shadow)
+Entry-hist at in2_kv_conv_row (kv.c, g_gap_on-gated, decl long): which=1 clone (in2_state.c:150)
+3264, which=0 (:151) 544. Direct sliding kv-conv callers (:1526) fire ZERO times -- CB-attn spans
+cover dynconv. which=0 (post-attn conv) mostly in-graph via CB seg2 conv_stream_dgp (:174);
+which=1 = post-mlp step9 conv discrete per sliding visit because CB seg3 (MoE+conv in-graph,
+IN2_CB_MOE) is a measured reject (49454 subs, 3.00 vs 3.57 tok/s). A conv-only span trades one
+discrete submit for one graph submit -- net zero; only folding WITH neighbors (MoE, rejected)
+or prep of next visit wins. Probe7 verified step6/7/8/9 sit inside !cb_done (1 direct visit @8,
+record-once), so CB-engaged res flows straight to MoE. Census stands 30379 @64, @512 5.69.
+Remaining discrete @64: rmsnorm 2922 (helper 1494 + phaseB 1360 + model 68), msggate 1400
+(phaseA pre-CB), shortconv 3808 (above), up_flush 3675 (slab uploads), moe_chain+router 6528
+(structural), graph submits 8636+2719 (spans engaged).
