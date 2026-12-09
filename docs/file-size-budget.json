@@ -585,6 +585,7 @@
   "include/wubu_vecdot_dispatch.h": 50,
   "include/wubu_vecdot_iq.h": 50,
   "include/wubu_vecdot_iq2xs.h": 31,
+  "include/wubu_vecdot_iq2xs_internal.h": 27,
   "include/wubu_vecdot_iq3_xxs.h": 27,
   "include/wubu_vecdot_iq4_xs.h": 23,
   "include/wubu_vecdot_iq4xs.h": 31,
@@ -1215,7 +1216,8 @@
   "src/wubu_vc_attn.c": 69,
   "src/wubu_vecdot_dispatch.c": 80,
   "src/wubu_vecdot_iq.c": 526,
-  "src/wubu_vecdot_iq2xs.c": 94,
+  "src/wubu_vecdot_iq2xs.c": 60,
+  "src/wubu_vecdot_iq2xs_kernels.c": 198,
   "src/wubu_vecdot_iq3_xxs.c": 122,
   "src/wubu_vecdot_iq4_xs.c": 74,
   "src/wubu_vecdot_iq4xs.c": 156,
@@ -2364,5 +2366,5 @@
   "tools/wubu_tokenc.c": 106,
   "tools/wubu_train_cli.c": 613
  },
- "total": 286998
+ "total": 287189
 }

@@ -35,6 +35,7 @@
     "src/safetensors_writer.c": 0,
     "src/thread_pool.c": 0,
     "src/tile_manager.c": 0,
+    "src/wb_hive.c": 0,
     "src/wubu.c": 0,
     "src/wubu1_block_bridge.c": 0,
     "src/wubu_4kv.c": 0,
@@ -161,6 +162,7 @@
     "src/wubu_early_expert.c": 0,
     "src/wubu_ecosystem.c": 0,
     "src/wubu_ecs.c": 0,
+    "src/wubu_edit_burst.c": 1,
     "src/wubu_enc_fs.c": 0,
     "src/wubu_enc_h3.c": 0,
     "src/wubu_encoder.c": 0,
@@ -296,7 +298,6 @@
     "src/wubu_kv_hierarchy.c": 0,
     "src/wubu_kv_lazy.c": 0,
     "src/wubu_kv_nvfp4.c": 0,
-    "src/wubu_edit_burst.c": 1,
     "src/wubu_kv_q8.c": 0,
     "src/wubu_kv_qfmt.c": 0,
     "src/wubu_kv_rollback.c": 0,
@@ -599,6 +600,7 @@
     "src/wubu_vecdot_dispatch.c": 0,
     "src/wubu_vecdot_iq.c": 0,
     "src/wubu_vecdot_iq2xs.c": 0,
+    "src/wubu_vecdot_iq2xs_kernels.c": 0,
     "src/wubu_vecdot_iq3_xxs.c": 0,
     "src/wubu_vecdot_iq4_xs.c": 0,
     "src/wubu_vecdot_iq4xs.c": 0,
@@ -611,7 +613,7 @@
     "src/wubu_vision.c": 0,
     "src/wubu_vision_moondream.c": 0,
     "src/wubu_vk_gemm_i8.c": 0,
-    "src/wubu_vk_lane.c": 29,
+    "src/wubu_vk_lane.c": 27,
     "src/wubu_vram_plan.c": 0,
     "src/wubu_wall.c": 0,
     "src/wubu_weight.c": 0,
@@ -622,8 +624,7 @@
     "src/wubu_yamux.c": 0,
     "src/wubu_yarn.c": 0,
     "src/wubu_zero_logits.c": 0,
-    "src/wubu_zip.c": 0,
-    "src/wb_hive.c": 0
+    "src/wubu_zip.c": 0
   },
-  "total": 0
+  "total": 28
 }

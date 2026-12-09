@@ -61,7 +61,7 @@ SRCS=(
   src/quantized_matmul.c    # owns quantized_matmul(): activation quantise + q8 madd kernel (head path)
   src/wubu_vecdot_q4_0.c    # _vd kernel owners it dispatches to
   src/wubu_vecdot_iq4xs.c
-  src/wubu_vecdot_iq2xs.c
+  src/wubu_vecdot_iq2xs.c src/wubu_vecdot_iq2xs_kernels.c
   src/wubu_vecdot_q3_k.c
   src/wubu_dims.c           # WUBU_DIMS
   src/wubu_dims_gpu_stub.c  # wubu_dims_sync_gpu (no-GPU build: stub owner)
