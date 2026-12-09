@@ -2280,3 +2280,10 @@ steady state (flushes/uploads/census identical across 1 vs 4 workers). Real leve
 admission/capacity, not prefetch: streaming-mode slab dispatch (host-visible staging read
 directly by gather copy) for predicted-cold experts, or pinning hot experts against
 eviction. Recorded; PF stays env-gated off.
+
+## 2026-12-09 hot-eviction threshold sweep -- insensitive (capacity-forced misses)
+IN2_HOT_HITS env (default 8): 2 -> 26503 subs/5.76s, 32 -> 26514/5.80s, 128 -> 26514/5.77s,
+IN2_NO_HITSCORE=1 -> 26514/5.76s. All within noise of default 26512. Eviction classing is not
+the lever: at pool 4096MB vs ~8.9GB working set, misses are capacity-forced regardless of
+victim choice. Remaining wall = fence round-trips (26512 subs x ~210us). Next structural
+options unchanged: chain3 drift fix, streaming-mode slab dispatch for cold experts.

@@ -782,6 +782,7 @@ static void hive_free_entry(entry *e)
 }
 static int g_up_fault;   /* upload-batch fault latch (defined here: eviction lanes read it) */
 #define WUBU_VK_HOT_HITS 8u   /* hits at which an entry counts as proven-hot for eviction classing */
+static unsigned wubu_vk_hot_hits(void) { static unsigned v; static int init; if (!init) { init = 1; const char *e2 = getenv("IN2_HOT_HITS"); v = e2 ? (unsigned) atoi(e2) : WUBU_VK_HOT_HITS; } return v; }
 struct evict_scan { int pool, hot_guard; entry *best_nh, *best_pool, *best_any;
                     unsigned long long t_nh, t_pool, t_any; };
 static int evict_scan_cb(void *elem, void *user) {
@@ -791,7 +792,7 @@ static int evict_scan_cb(void *elem, void *user) {
     if (!sc->best_any || ce->lru_tick < sc->t_any) { sc->best_any = ce; sc->t_any = ce->lru_tick; }
     if (ce->pool != sc->pool) return 0;
     if (!sc->best_pool || ce->lru_tick < sc->t_pool) { sc->best_pool = ce; sc->t_pool = ce->lru_tick; }
-    if (sc->hot_guard && ce->hits >= WUBU_VK_HOT_HITS) return 0;   /* proven-hot: pass A skips */
+    if (sc->hot_guard && ce->hits >= wubu_vk_hot_hits()) return 0;   /* proven-hot: pass A skips */
     if (!sc->best_nh || ce->lru_tick < sc->t_nh) { sc->best_nh = ce; sc->t_nh = ce->lru_tick; }
     return 0;
 }
