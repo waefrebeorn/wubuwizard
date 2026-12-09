@@ -5742,17 +5742,31 @@ int wubu_vk_graph_rec_sumx(vk_graph_t *g, uint64_t xb_, uint64_t xoff, uint64_t 
 /* Graph MoE gate_up record (slice 6a): guact dispatch bound to get-or-upload entry.
  * expo buffer is graph-owned HOST memory: caller rewrites expert rows between replays
  * (routing changes per token; descriptor set unchanged). x/esc buffers are caller-owned. */
-int wubu_vk_graph_rec_guact(vk_graph_t *g, int64_t tid, const void *rows, int n_rows_total, int n_in,
+static VkPipeline g_pipe_guact2;
+static VkPipeline pipe_guact2(void) {
+    if (g_pipe_guact2) return g_pipe_guact2;
+    if (!g_pl_guact) { if (!pipe_guact()) return VK_NULL_HANDLE; }
+    VkShaderModule sh = load_spv("shaders/iq2xxs_guact.spv");
+    if (sh == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+    VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+    cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; cpi.stage.module = sh; cpi.stage.pName = "main";
+    cpi.layout = g_pl_guact;
+    if (vkCreateComputePipelines(L.dev, VK_NULL_HANDLE, 1, &cpi, NULL, &g_pipe_guact2) != VK_SUCCESS) return VK_NULL_HANDLE;
+    return g_pipe_guact2;
+}
+int wubu_vk_graph_rec_guact_t(vk_graph_t *g, int64_t tid, const void *rows, int ty, int n_rows_total, int n_in,
                             int n_exps, int dff, uint64_t xb_, uint64_t escb_, uint64_t dxqb_, uint64_t expob_)
 {
     if (!g || !g->cb || !wubu_vk_ready() || !act_ready()) return 0;
-    VkPipeline pipe = pipe_guact();
+    if (ty != GGML_TYPE_IQ1_S && ty != GGML_TYPE_IQ2_XXS) return 0;
+    VkPipeline pipe = (ty == GGML_TYPE_IQ2_XXS) ? pipe_guact2() : pipe_guact();
     if (pipe == VK_NULL_HANDLE) return 0;
     if (n_exps <= 0 || n_exps > VK_LANE_MAX_EXPS || dff <= 0 || 2 * dff * n_exps > n_rows_total ||
         n_in <= 0 || n_in > VK_LANE_MAX_IN || (n_in % 256)) return 0;
     entry *e = cache_get_pinned(tid);
-    if (!e) { e = cache_upload_iq(tid, rows, GGML_TYPE_IQ1_S, n_rows_total, n_in); if (!e) return 0; entry_pin(e); }
-    else { L.hits++; if (e->ty != GGML_TYPE_IQ1_S || e->n_in != n_in || e->n_rows != n_rows_total) { entry_unpin(e); return 0; } }
+    if (!e) { e = cache_upload_iq(tid, rows, ty, n_rows_total, n_in); if (!e) return 0; entry_pin(e); }
+    else { L.hits++; if (e->ty != ty || e->n_in != n_in || e->n_rows != n_rows_total) { entry_unpin(e); return 0; } }
     /* pin into graph entry slot: reuse g->e_q..e_o chain sequentially is wrong for multi-layer;
        graphs here hold ONE guact visit (slice 6a gate scope). Whole-token builder owns pin list. */
     g->e_q = e;
@@ -5764,12 +5778,17 @@ int wubu_vk_graph_rec_guact(vk_graph_t *g, int64_t tid, const void *rows, int n_
     struct { uint32_t n_out, nblk, n_exps, n_pos, astride, dff, ystride; } pc = {
         (uint32_t) (2 * dff), (uint32_t) (n_in / 256), (uint32_t) n_exps, 1u,
         (uint32_t) n_in, (uint32_t) dff, (uint32_t) (n_exps * dff) };
-    const uint32_t per = (uint32_t) ((dff + IQ_ROWS_WG(iq_slot(GGML_TYPE_IQ1_S)) - 1) / IQ_ROWS_WG(iq_slot(GGML_TYPE_IQ1_S)));
+    const uint32_t per = (uint32_t) ((dff + IQ_ROWS_WG(iq_slot(ty)) - 1) / IQ_ROWS_WG(iq_slot(ty)));
     vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, pipe);
     vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_pl_guact, 0, 1, &ds, 0, NULL);
     vkCmdPushConstants(g->cb, g_pl_guact, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc);
     vkCmdDispatch(g->cb, (uint32_t) n_exps * per, 1, 1);
     return 1;
+}
+int wubu_vk_graph_rec_guact(vk_graph_t *g, int64_t tid, const void *rows, int n_rows_total, int n_in,
+                            int n_exps, int dff, uint64_t xb_, uint64_t escb_, uint64_t dxqb_, uint64_t expob_)
+{
+    return wubu_vk_graph_rec_guact_t(g, tid, rows, GGML_TYPE_IQ1_S, n_rows_total, n_in, n_exps, dff, xb_, escb_, dxqb_, expob_);
 }
 static int graph_pin(vk_graph_t *g, entry *e)
 {

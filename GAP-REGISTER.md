@@ -1521,3 +1521,34 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
 - Remaining T3 value: coverage (gu types 16/17/22 kernels), whole-token chaining of all 48
   visits (46 still wait/visit), step9 for uncovered visits. CB-vs-IMM gap (8.8 vs 11.2) is
   per-visit attn submit/wait -- whole-token is the fix, chain3 proves the seams close.
+
+### 2026-12-09 T4 IQ2_XXS fused guact (ty16 coverage): gate PASS, engine still negative vs immediates
+- Census (parsed GGUF directly): gate_up ty16 IQ2_XXS x7 layers (17 visits), ty17 IQ2_XS x6 (16),
+  ty19 IQ1_S x6 (8), ty22 IQ2_S x5 (7); down ty42 Q2_0 x17, ty40 NVFP4 x7 (blocks 17 visits).
+  Chainable today (gu in {19,16} + dn42): blk0-4,6,7,12,13,14 = 5 + 3*5 = 20 visit classes.
+- New shaders/iq2xxs_guact.comp (iq1s_guact skeleton, iq2_gemm_m decode: wb*4 packing, aux/grid512/
+  ssigns), lane pipe_guact2 + wubu_vk_graph_rec_guact_t (ty-dispatch; rec_guact wraps ty19).
+  Gate test_vk_graph_guact_iq2xxs PASS maxabs 1.526e-05 vs iq2_group_m+CPU softcap act, 289us/op.
+- Engine wired (build1/2/3 accept ty16, E->gu_ty). Built visits il6,7,12,13,14 (+passes).
+- Measured @128 interleaved x2: IMM 11.23/11.33, CHAIN(P1) 10.36/9.92, CHAIN3 8.56/8.51.
+  Wider coverage made CHAIN worse than il6-only (10.9): per covered visit the graph segment
+  (~0.9ms exec) does not beat the immediates ensemble it replaces. Per-visit graphs lose a
+  third way round; segments only pay inside whole-token single-submit.
+
+### T5 whole-token design (next slices, seams enumerated)
+- Chain all 48 visits per token: [mix prelude] -> CB -> prep3 -> seg3(+step9) submits back-to-back,
+  ONE poll per token. Declined visits (CB state!=1, gu/dn type, s9dead) = mid-token seam:
+  drain chain (poll last), run visit on existing per-visit paths, resume chain.
+- Enabler 1: CB io_in handle accessor (mirror io_out_handle) so mix prelude writes xb_ directly.
+- Enabler 2: mix prelude graph per visit class [rmsnorm(blocks rows)+mixattn(arq)->xb_]
+  (rec_mixattn exists); eliminates per-visit host mixh compute (today's hard seam).
+- Enabler 3: device blocks bank B (process-lifetime graph buffers, 9xd f32): seg3 step9 leg
+  copies h->B[slot]; prep3 streams rows filled by copy legs from B (res row from CB out dev).
+  Host blocks[] only seeded at token start (visit0) and read back at token end.
+- Enabler 4: KV snap refresh once per token at start (all chains drained): ring_maps -> snap
+  buffers (existing refresh machinery), gp buffers host-filled per graph before its submit.
+- Enabler 5: msgs: CB msgm buffers are mapped fills from visit-arg msgs; in whole-token the
+  caller computes msgs per visit from... AUDIT NEEDED: where msgs come from in fwd_at decode
+  (loop gate outputs of prior visit?) -- may force a seam or a device gate leg.
+- Coverage honesty: ty17/22 guact clones + ty40 NVFP4 dn kernel remain for full coverage;
+  seams degrade gracefully (declined visit = drain+CPU).

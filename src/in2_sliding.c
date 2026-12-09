@@ -208,6 +208,7 @@ typedef struct {
     vk_graph_t *prep3, *seg3; /* chained-over-CB variants (lead copy leg; router reads prep3 moein) */
     int ready3, tried3;
     uint64_t hmoein3;
+    int gu_ty;               /* gate_up ggml type baked at build1 (19 IQ1_S / 16 IQ2_XXS) */
     float *msgmap3;
     uint32_t *gpb9map;      /* seg3 step9 dgp gp buffer {pos,cap=4} (mapped, filled per run) */
     uint32_t s9pos;         /* step9 ring append counter (device ring mirrors host g_kv2 v-ring) */
@@ -232,7 +233,7 @@ static int in2_moe_cb_build(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const
     const float eps = cfg->rms_eps;
     const int rank = cfg->loop_gate_rank;
     if (!L->gate_up.info || !L->down.info || rank <= 0 || TOPK < 1 || TOPK > 8 || n_blocks < 1 || n_blocks > 8) return 0;
-    if (L->gate_up.info->ggml_type != 19) return 0;       /* IQ1_S only: guact kernel layout */
+    if (L->gate_up.info->ggml_type != 19 && L->gate_up.info->ggml_type != 16) return 0; /* fused guact types (T4) */
     if (L->down.info->ggml_type != 42) return 0;          /* Q2_0 only: dn kernel */
     const unsigned char *gbase = wubu_inkling2_map_ptr(ctx, &L->gate_up);
     const int64_t grows = (L->gate_up.info->n_dims >= 3) ? (L->gate_up.info->dims[1] * L->gate_up.info->dims[2])
@@ -307,7 +308,7 @@ static int in2_moe_cb_build(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const
         hhout = wubu_vk_graph_buf(gsg, sizeof(float) * d, 1, &phout);
         ok = E->streams_host && hhin && hes && hdx && hexp && hdnout && hednexp && hwts && hhout
           && wubu_vk_graph_begin(gsg) != 0
-          && wubu_vk_graph_rec_guact(gsg, gid, gbase, (int)grows, d, TOPK, DFF, hhin, hes, hdx, hexp) != 0
+          && wubu_vk_graph_rec_guact_t(gsg, gid, gbase, L->gate_up.info->ggml_type, (int)grows, d, TOPK, DFF, hhin, hes, hdx, hexp) != 0
           && (wubu_vk_graph_rec_barrier(gsg), 1)
           && wubu_vk_graph_rec_dn(gsg, (int64_t)L->down.file_offset, dbase, 42, dn_rows, DFF, d, TOPK, hdx, hdx, hdnout, hednexp) != 0
           && (wubu_vk_graph_rec_barrier(gsg), 1)
@@ -318,7 +319,7 @@ static int in2_moe_cb_build(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const
     free(frq); free(fnw);
     if (ok) {
         E->prep = gp; E->seg = gsg; E->Wr = Wr; E->cbias = cbias; E->gs = gs; E->ds = ds; E->topk = TOPK;
-        E->hmoein = hmoein; E->n_blocks = n_blocks;
+        E->hmoein = hmoein; E->n_blocks = n_blocks; E->gu_ty = L->gate_up.info->ggml_type;
         E->ready = 1;
         if (getenv("IN2_CB_MOE_DBG")) fprintf(stderr, "[CB_MOE] built il=%d vvis=%d gu_ty=%d dn_ty=%d\n", il, vvis, L->gate_up.info->ggml_type, L->down.info->ggml_type);
         return 1;
@@ -414,7 +415,7 @@ static int in2_moe_cb_build2(gguf_ctx *ctx, const wubu_inkling2_model_t *m, cons
           && wubu_vk_graph_rec_router_expo(g2, hidx, 0, hwt, 0, hgs, 0, hds, 0, hgue, 0, hdne, 0, hesc, 0, hwts, 0,
                                            TOPK, DFF, d, E->gs ? 1 : 0, E->ds ? 1 : 0) != 0
           && (wubu_vk_graph_rec_barrier(g2), 1)
-          && wubu_vk_graph_rec_guact(g2, gid, gbase, (int)grows, d, TOPK, DFF, E->hmoein, hesc, hdx, hgue) != 0
+          && wubu_vk_graph_rec_guact_t(g2, gid, gbase, E->gu_ty, (int)grows, d, TOPK, DFF, E->hmoein, hesc, hdx, hgue) != 0
           && (wubu_vk_graph_rec_barrier(g2), 1)
           && wubu_vk_graph_rec_dn(g2, (int64_t)L->down.file_offset, dbase, 42, dn_rows, DFF, d, TOPK, hdx, hdx, hdnout, hdne) != 0
           && (wubu_vk_graph_rec_barrier(g2), 1)
@@ -537,7 +538,7 @@ static int in2_moe_cb_build3(gguf_ctx *ctx, const wubu_inkling2_model_t *m, cons
           && wubu_vk_graph_rec_router_expo(g3, hidx, 0, hwt, 0, hgs, 0, hds, 0, hgue, 0, hdne, 0, hesc, 0, hwts, 0,
                                            TOPK, DFF, d, E->gs ? 1 : 0, E->ds ? 1 : 0) != 0
           && (wubu_vk_graph_rec_barrier(g3), 1)
-          && wubu_vk_graph_rec_guact(g3, gid, gbase, (int)grows, d, TOPK, DFF, hmoein, hesc, hdx, hgue) != 0
+          && wubu_vk_graph_rec_guact_t(g3, gid, gbase, E->gu_ty, (int)grows, d, TOPK, DFF, hmoein, hesc, hdx, hgue) != 0
           && (wubu_vk_graph_rec_barrier(g3), 1)
           && wubu_vk_graph_rec_dn(g3, (int64_t)L->down.file_offset, dbase, 42, dn_rows, DFF, d, TOPK, hdx, hdx, hdnout, hdne) != 0
           && (wubu_vk_graph_rec_barrier(g3), 1)

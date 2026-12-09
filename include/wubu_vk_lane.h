@@ -161,6 +161,9 @@ long wubu_vk_graph_polls(vk_graph_t *g);
 /* Graph-owned buffer (HOST_VISIBLE|COHERENT storage); mapped=1 returns host pointer. Freed at graph_free. */
 uint64_t wubu_vk_graph_buf(vk_graph_t *g, size_t bytes, int mapped, float **out_map);
 /* Graph MoE gate_up (IQ1_S fused guact) record; expo buffer rewritten per replay by caller. */
+/* Type-dispatched fused guact: ty 19 (IQ1_S) or 16 (IQ2_XXS, coverage T4). */
+int wubu_vk_graph_rec_guact_t(vk_graph_t *g, int64_t tid, const void *rows, int ty, int n_rows_total, int n_in,
+                              int n_exps, int dff, uint64_t xb, uint64_t escb, uint64_t dxqb, uint64_t expob);
 int wubu_vk_graph_rec_guact(vk_graph_t *g, int64_t tid, const void *rows, int n_rows_total, int n_in,
                             int n_exps, int dff, uint64_t xb, uint64_t escb, uint64_t dxqb, uint64_t expob);
 /* Graph MoE down (q20 group) record; expo_dn buffer rewritten per replay by caller. */
