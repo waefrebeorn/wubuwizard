@@ -1763,3 +1763,6 @@ RV.wb now 48 banks x 256x2304 floats keyed by (W*, ne, d, sampled-content finger
 
 ## 2026-12-09 kv_conv_row GPU-or-die (batch-as-row through gated batch kernel)
 in2_kv_conv_row (sliding cache-mode per-row conv) now runs wubu_vk_shortconv over [zero-pad, hist3..., xrow] and takes the last row -- identical tap order/scale to CPU (both accumulate oldest->current; batch gate test_vk_shortconv PASS, ring gate PASS). Decline -> stinky die; CPU body oracle-escape. Covers in2_state.c in2_conv_one caller too (single owner). Measured correct 4.68 tok/s @128 (malloc+submit per row tax; stack/batched hist kernel is the queued refinement). Sibling in2_kv_conv_row_dyn (full-layer cache mode) still CPU -- batch-as-row via wubu_vk_shortconv_dyn next. Header inventory surprise: wubu_vk_l2clip + wubu_vk_attn_ring also exist dead (wire after dyn).
+
+## 2026-12-09 kv_conv_row_dyn found production-dead, crash-gated
+in2_kv_conv_row_dyn has no production callers (only tools/kv_selftest.c). Gated with in2_stinky_die at entry (oracle escape via IN2_ALLOW_STINKY_CPU for the selftest): any future caller crashes instead of silently computing. Dynamic-conv production paths were already covered: batch dyn GPU-or-die (in2_layer.c) + static per-row (kv_conv_row). Next: l2_clip (wubu_vk_l2clip exists dead in header), then attn_ring wiring, msggate/residual, sampling.

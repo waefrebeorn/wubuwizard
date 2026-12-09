@@ -656,6 +656,9 @@ void in2_kv_conv_row(const float *hist3, const float *xrow, int channels, const 
 void in2_kv_conv_row_dyn(const float *hist3, const float *xrow, int channels, const float *stat,
                          const float *dwrow, int n_head, int k, float *out)
 {
+    /* No production callers (tools/kv_selftest only): CPU-or-die inverted -- crash unless oracle escape,
+     * so a future caller wires a GPU kernel instead of silently computing on host. */
+    in2_stinky_die("kv:in2_kv_conv_row_dyn(dead)", -1);
     const int hd = channels / n_head;
     const float scale = 1.0f / sqrtf((float)(2 * k + 1));
     for (int h = 0; h < n_head; ++h) {
