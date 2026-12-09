@@ -608,8 +608,29 @@ const float *in2_kv_hist_v(const in2_kv_t *kv, int visit, int back)
  * hist3 is the base of a three-row window in time order (oldest first, like in2_kv_hist_*(.., 3)), so tap 1
  * reads hist3[(3-1)*channels + c] and tap 3 reads hist3[0 + c]. At the start of a sequence the unfilled slots are
  * the zeros calloc left there, which is exactly the left padding the batch version applies. */
+int wubu_vk_shortconv(const float *x, int n_tok, int channels, const float *w, int k, float *out);
+void in2_stinky_die(const char *site, int ty);   /* in in2_lane.c; CPU-stinky crash gate */
 void in2_kv_conv_row(const float *hist3, const float *xrow, int channels, const float *w, int k, float *out)
 {
+    /* GPU-or-die (user order): the batch kernel over [hist..., xrow] computes this row as its last output
+     * (identical tap order/scale; test_vk_shortconv PASS). CPU body = IN2_ALLOW_STINKY_CPU oracle escape. */
+    if (!getenv("IN2_NO_GPU_CONV") && k >= 1 && k <= 8 && channels > 0 && channels <= 8192) {
+        const int nt = k;   /* k-1 history rows (zero-padded) + current */
+        float *xb = (float *)malloc(sizeof(float) * (size_t) nt * (size_t) channels);
+        float *ob = (float *)malloc(sizeof(float) * (size_t) nt * (size_t) channels);
+        if (!xb || !ob) { free(xb); free(ob); in2_stinky_die("kv:in2_kv_conv_row", -1); }
+        else {
+            memset(xb, 0, sizeof(float) * (size_t) nt * (size_t) channels);
+            if (hist3) { const int nh = (k - 1 < 3) ? k - 1 : 3;   /* hist3 holds at most 3 rows, oldest first */
+                         memcpy(xb + (size_t) (nt - 1 - nh) * (size_t) channels, hist3 + (size_t) (3 - nh) * (size_t) channels, sizeof(float) * (size_t) nh * (size_t) channels); }
+            memcpy(xb + (size_t) (nt - 1) * (size_t) channels, xrow, sizeof(float) * (size_t) channels);
+            const int ok = wubu_vk_shortconv(xb, nt, channels, w, k, ob);
+            free(xb);
+            if (ok) { memcpy(out, ob + (size_t) (nt - 1) * (size_t) channels, sizeof(float) * (size_t) channels); free(ob); return; }
+            free(ob);
+            in2_stinky_die("kv:in2_kv_conv_row", -1);
+        }
+    }
     const float scale = 1.0f / sqrtf((float)(k + 1));
     for (int c = 0; c < channels; ++c) {
         /* Accumulate in the SAME order as in2_shortconv - tap 0 (oldest) first, the current row last. The earlier
