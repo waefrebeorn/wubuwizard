@@ -158,6 +158,7 @@ int wubu_vk_graph_rec_mixattn(vk_graph_t *g, uint64_t nb, uint64_t noff, uint64_
                               uint64_t ob, uint64_t ooff, int n, int nq, int d);
 int wubu_vk_graph_rec_sumx(vk_graph_t *g, uint64_t xb, uint64_t xoff, uint64_t sb, uint64_t soff, int rows, int n);
 void wubu_vk_graph_rec_barrier(vk_graph_t *g);
+void wubu_vk_graph_rec_ts_mid(vk_graph_t *g, int idx);
 /* Generic graph IO: map caller buffers at record time, replay rewrites in / collects out. */
 void wubu_vk_graph_set_io(vk_graph_t *g, float *in_map, size_t in_bytes, float *out_map, size_t out_bytes);
 int wubu_vk_graph_replay_io(vk_graph_t *g, const float *x, float *out);

@@ -2346,3 +2346,13 @@ attention math taking 627us = kernel latency/occupancy-bound at nt=1, not bandwi
 Next: bracket timestamps inside CB record (seg1 vs attn_win vs seg2) to split the 627us;
 candidate fixes: attn_win workgroup mapping (head-parallel small), relbias precompute,
 window gather via pre-rotated ring view (no modulo in shader).
+
+## 2026-12-09 CB attn-leg bracket (TSCBMID) -- 390us of 627us graph
+Graph TS pools extended 2->4 queries; CB record brackets attn2_prewo leg (queries 2->3).
+Poll reads [0,1] with WAIT then [2,3] without (WAIT on unwritten queries hung -- fixed).
+@64: attn leg 1.062s/2719 = 390us/graph (62% of CB graph 627us); remainder (Wg bt, gatemul,
+Wo bt, conv, addvec, sumx) ~237us. Census/wall unchanged (26512, 5.76s). Attn leg bundles
+qkv bt matvecs (~8.3MB weights) + attn_win + Wo (~6.2MB) + relbias/sinkbt: ~14.5MB in
+390us = 37GB/s effective -- nt=1 matvec latency-bound. Next: finer brackets inside
+attn2_prewo_dgp_snap_* (qkv vs attn vs Wo legs, pool 4->8), then split-K/row-parallel
+tuning of bt matvec at N=1 or attn_win workgroup mapping.

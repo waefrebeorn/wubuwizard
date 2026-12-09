@@ -915,12 +915,14 @@ static pthread_mutex_t g_iq_submit_mtx = PTHREAD_MUTEX_INITIALIZER;
 static void *g_sub_hist[16]; static long g_sub_hist_n[16]; static long g_sub_hist_other = 0;
 void *g_rn_hist_p[16]; long g_rn_hist_n[16];
 extern void *g_ts_buck_p[16]; extern double g_ts_buck_s[16]; extern long g_ts_buck_n[16];
+extern double g_ts_mid_s; extern long g_ts_mid_n;
 void in2_submit_hist_dump(void) {
     uintptr_t base = 0; { Dl_info di; if (dladdr((const void *) in2_submit_hist_dump, &di)) base = (uintptr_t) di.dli_fbase; }
     for (int i = 0; i < 16; ++i) if (g_sub_hist_n[i]) fprintf(stderr, "SUBHIST %lx %ld\n", (unsigned long) ((uintptr_t) g_sub_hist[i] - base), g_sub_hist_n[i]);
     if (g_sub_hist_other) fprintf(stderr, "SUBHIST other %ld\n", g_sub_hist_other);
     for (int i = 0; i < 16; ++i) if (g_rn_hist_n[i]) fprintf(stderr, "RNHIST %lx %ld\n", (unsigned long) ((uintptr_t) g_rn_hist_p[i] - base), g_rn_hist_n[i]);
     for (int i = 0; i < 16; ++i) if (g_ts_buck_n[i]) fprintf(stderr, "TSBUCK %lx %.3f %ld\n", (unsigned long) ((uintptr_t) g_ts_buck_p[i] - base), g_ts_buck_s[i], g_ts_buck_n[i]);
+    if (g_ts_mid_n) fprintf(stderr, "TSCBMID attn-leg %.3fs/%ld\n", g_ts_mid_s, g_ts_mid_n);
 }
 static VkResult vk_submit_locked(VkSubmitInfo *si, VkFence fence) {
     if (g_gap_on > 0) { void *ra = __builtin_return_address(0); int i; for (i = 0; i < 16; ++i) { if (g_sub_hist[i] == ra) break; if (!g_sub_hist[i]) { g_sub_hist[i] = ra; break; } } if (i < 16) g_sub_hist_n[i]++; else g_sub_hist_other++; }
@@ -2403,7 +2405,7 @@ static int iq_begin_inner(int64_t id, const void *rows, int ty, int n_rows_total
     L.iq_dispatches++;
     if (g_ts_on) {
         if (vkWaitForFences(L.dev, 1, &cx->fence, VK_TRUE, UINT64_MAX) == VK_SUCCESS) {
-            uint64_t ts2[2] = { 0u, 0u };
+            uint64_t ts2[4] = { 0u, 0u, 0u, 0u };
             if (vkGetQueryPoolResults(L.dev, g_ts_pool, 0, 2, sizeof ts2, ts2, sizeof(uint64_t),
                                       VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
                 g_ts_ns += (double) (ts2[1] - ts2[0]) * (double) g_ts_period; g_ts_n++;
@@ -4737,6 +4739,7 @@ typedef struct vk_graph_s {
     int ts_rec;            /* graph was timestamp-recorded (begin/end writes present) */
 } vk_graph_t;
 double g_ts_gpu_ns = 0.0; long g_ts_gpu_n = 0;   /* graph-span GPU time accumulator (IN2_TS) */
+double g_ts_mid_s = 0.0; long g_ts_mid_n = 0;   /* CB attn-leg bracket (queries 2->3) */
 void *g_ts_buck_p[16]; double g_ts_buck_s[16]; long g_ts_buck_n[16];
 static void ts_bucket_add(void *ra, double sec) { for (int i2 = 0; i2 < 16; ++i2) { if (!g_ts_buck_p[i2]) { g_ts_buck_p[i2] = ra; break; } if (g_ts_buck_p[i2] == ra) break; } for (int i2 = 0; i2 < 16; ++i2) if (g_ts_buck_p[i2] == ra) { g_ts_buck_s[i2] += sec; ++g_ts_buck_n[i2]; return; } }
 static VkDescriptorSetLayout g_dsl_sx = VK_NULL_HANDLE;
@@ -4810,8 +4813,8 @@ vk_graph_t *wubu_vk_graph_new(void)
     else if (vkCreateDescriptorPool(L.dev, &dpi, NULL, &g->pool) != VK_SUCCESS) { free(g); return NULL; }
     if (g_ts_on) {
         VkQueryPoolCreateInfo qpci = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
-        qpci.queryType = VK_QUERY_TYPE_TIMESTAMP; qpci.queryCount = 2;
-        if (vkCreateQueryPool(L.dev, &qpci, NULL, &g->ts_pool) != VK_SUCCESS) g->ts_pool = VK_NULL_HANDLE;
+        qpci.queryType = VK_QUERY_TYPE_TIMESTAMP; qpci.queryCount = 4; /* 0/1 span, 2/3 CB attn-leg bracket */
+        if (vkCreateQueryPool(L.dev, &qpci, NULL, &g->ts_pool) != VK_SUCCESS) g->ts_pool = VK_NULL_HANDLE; /* count set below */
     }
     return g;
 }
@@ -5086,7 +5089,7 @@ int wubu_vk_graph_submit_raw(vk_graph_t *g)
     gap_mark_submit();
     if (!g || !g->recorded) return 0;
     if (vkGetFenceStatus(L.dev, g->fence) != VK_SUCCESS) return 0; /* previous submit still in flight: caller must poll first */
-    if (g->ts_pool) { vkResetQueryPool(L.dev, g->ts_pool, 0, 2); if (g->ts_rec) g->ts_done = 1; }
+    if (g->ts_pool) { vkResetQueryPool(L.dev, g->ts_pool, 0, 4); if (g->ts_rec) g->ts_done = 1; }
     if (g->dbp) __atomic_store_n(g->dbp, 0u, __ATOMIC_RELEASE);
     vkResetFences(L.dev, 1, &g->fence);
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
@@ -5108,7 +5111,7 @@ int wubu_vk_graph_submit_io(vk_graph_t *g, const float *x)
     gap_mark_submit();
     if (!g || !g->recorded || !g->io_in_map || !x) return 0;
     if (vkGetFenceStatus(L.dev, g->fence) != VK_SUCCESS) return 0; /* previous submit still in flight: caller must poll first */
-    if (g->ts_pool) { vkResetQueryPool(L.dev, g->ts_pool, 0, 2); if (g->ts_rec) g->ts_done = 1; } /* host-side reset (in-CB reset crashed the NVIDIA driver) */
+    if (g->ts_pool) { vkResetQueryPool(L.dev, g->ts_pool, 0, 4); if (g->ts_rec) g->ts_done = 1; } /* host-side reset (in-CB reset crashed the NVIDIA driver) */
     if (g->dbp) __atomic_store_n(g->dbp, 0u, __ATOMIC_RELEASE);
     memcpy(g->io_in_map, x, g->io_in_bytes);
     vkResetFences(L.dev, 1, &g->fence);
@@ -5139,11 +5142,11 @@ int wubu_vk_graph_poll_io(vk_graph_t *g, float *out)
     }
     if (vk_counted_wait(L.dev, 1, &g->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return 0;
     if (g->ts_pool && g->ts_done) {
-        uint64_t ts2[2] = { 0u, 0u };
+        uint64_t ts2[4] = { 0u, 0u, 0u, 0u };
         g->ts_done = 0;
         if (vkGetQueryPoolResults(L.dev, g->ts_pool, 0, 2, sizeof ts2, ts2, sizeof(uint64_t),
                                   VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
-            g_ts_gpu_ns += (double) (ts2[1] - ts2[0]) * (double) g_ts_period; ++g_ts_gpu_n; ts_bucket_add(__builtin_return_address(0), (double) (ts2[1] - ts2[0]) * (double) g_ts_period / 1e9);
+            g_ts_gpu_ns += (double) (ts2[1] - ts2[0]) * (double) g_ts_period; ++g_ts_gpu_n; ts_bucket_add(__builtin_return_address(0), (double) (ts2[1] - ts2[0]) * (double) g_ts_period / 1e9); { uint64_t mid2[2] = { 0u, 0u }; if (vkGetQueryPoolResults(L.dev, g->ts_pool, 2, 2, sizeof mid2, mid2, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && mid2[1] > mid2[0]) { g_ts_mid_s += (double) (mid2[1] - mid2[0]) * (double) g_ts_period / 1e9; ++g_ts_mid_n; } }
         }
     }
     memcpy(out, g->io_out_map, g->io_out_bytes);
@@ -5158,7 +5161,7 @@ int wubu_vk_graph_replay_io(vk_graph_t *g, const float *x, float *out)
     gap_mark_submit();
     if (!g || !g->recorded || !g->io_in_map || !g->io_out_map || !x || !out) return 0;
     if (vkGetFenceStatus(L.dev, g->fence) != VK_SUCCESS) return 0;
-    if (g->ts_pool) { vkResetQueryPool(L.dev, g->ts_pool, 0, 2); if (g->ts_rec) g->ts_done = 1; }
+    if (g->ts_pool) { vkResetQueryPool(L.dev, g->ts_pool, 0, 4); if (g->ts_rec) g->ts_done = 1; }
     memcpy(g->io_in_map, x, g->io_in_bytes);
     vkResetFences(L.dev, 1, &g->fence);
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
@@ -5167,10 +5170,10 @@ int wubu_vk_graph_replay_io(vk_graph_t *g, const float *x, float *out)
     if (vk_submit_locked(&si, g->fence) != VK_SUCCESS) return 0;
     if (vk_counted_wait(L.dev, 1, &g->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return 0;
     if (g->ts_pool && g->ts_done) {
-        uint64_t ts2[2] = { 0u, 0u }; g->ts_done = 0;
+        uint64_t ts2[4] = { 0u, 0u, 0u, 0u }; g->ts_done = 0;
         if (vkGetQueryPoolResults(L.dev, g->ts_pool, 0, 2, sizeof ts2, ts2, sizeof(uint64_t),
                                   VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS)
-            g_ts_gpu_ns += (double) (ts2[1] - ts2[0]) * (double) g_ts_period, ++g_ts_gpu_n; ts_bucket_add(__builtin_return_address(0), (double) (ts2[1] - ts2[0]) * (double) g_ts_period / 1e9);
+            g_ts_gpu_ns += (double) (ts2[1] - ts2[0]) * (double) g_ts_period, ++g_ts_gpu_n; ts_bucket_add(__builtin_return_address(0), (double) (ts2[1] - ts2[0]) * (double) g_ts_period / 1e9); { uint64_t mid2[2] = { 0u, 0u }; if (vkGetQueryPoolResults(L.dev, g->ts_pool, 2, 2, sizeof mid2, mid2, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && mid2[1] > mid2[0]) { g_ts_mid_s += (double) (mid2[1] - mid2[0]) * (double) g_ts_period / 1e9; ++g_ts_mid_n; } }
     }
     memcpy(out, g->io_out_map, g->io_out_bytes);
     return 1;
@@ -5181,7 +5184,7 @@ int wubu_vk_graph_replay(vk_graph_t *g, const float *x, float *out)
     gap_mark_submit();
     if (!g || !g->recorded || !x || !out) return 0;
     if (vkGetFenceStatus(L.dev, g->fence) != VK_SUCCESS) return 0;   /* previous replay still in flight: caller must not overwrite */
-    if (g->ts_pool) { vkResetQueryPool(L.dev, g->ts_pool, 0, 2); if (g->ts_rec) g->ts_done = 1; }
+    if (g->ts_pool) { vkResetQueryPool(L.dev, g->ts_pool, 0, 4); if (g->ts_rec) g->ts_done = 1; }
     memcpy(g->xmap, x, sizeof(float) * (size_t) g->rows_tok * (size_t) g->n_in);
     vkResetFences(L.dev, 1, &g->fence);
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
@@ -5190,10 +5193,10 @@ int wubu_vk_graph_replay(vk_graph_t *g, const float *x, float *out)
     if (vk_submit_locked(&si, g->fence) != VK_SUCCESS) return 0;
     if (vk_counted_wait(L.dev, 1, &g->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return 0;
     if (g->ts_pool && g->ts_done) {
-        uint64_t ts2[2] = { 0u, 0u }; g->ts_done = 0;
+        uint64_t ts2[4] = { 0u, 0u, 0u, 0u }; g->ts_done = 0;
         if (vkGetQueryPoolResults(L.dev, g->ts_pool, 0, 2, sizeof ts2, ts2, sizeof(uint64_t),
                                   VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS)
-            g_ts_gpu_ns += (double) (ts2[1] - ts2[0]) * (double) g_ts_period, ++g_ts_gpu_n; ts_bucket_add(__builtin_return_address(0), (double) (ts2[1] - ts2[0]) * (double) g_ts_period / 1e9);
+            g_ts_gpu_ns += (double) (ts2[1] - ts2[0]) * (double) g_ts_period, ++g_ts_gpu_n; ts_bucket_add(__builtin_return_address(0), (double) (ts2[1] - ts2[0]) * (double) g_ts_period / 1e9); { uint64_t mid2[2] = { 0u, 0u }; if (vkGetQueryPoolResults(L.dev, g->ts_pool, 2, 2, sizeof mid2, mid2, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT) == VK_SUCCESS && mid2[1] > mid2[0]) { g_ts_mid_s += (double) (mid2[1] - mid2[0]) * (double) g_ts_period / 1e9; ++g_ts_mid_n; } }
     }
     memcpy(out, g->omap, sizeof(float) * (size_t) g->rows_tok * (size_t) g->n_rows);
     return 1;
@@ -6760,6 +6763,7 @@ int wubu_vk_graph_rec_dynconv(vk_graph_t *g, uint64_t xb_, uint64_t stb_, uint64
     return 1;
 }
 
+void wubu_vk_graph_rec_ts_mid(vk_graph_t *g, int idx) { if (g && g->ts_pool && idx >= 2 && idx < 4) vkCmdWriteTimestamp(g->cb, idx == 2 ? VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT : VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g->ts_pool, (uint32_t) idx); }
 void wubu_vk_graph_rec_barrier(vk_graph_t *g)
 {
     if (g) graph_barrier(g->cb);
