@@ -2065,3 +2065,27 @@ l2clip_dgp push 20->32B (+tau_alpha,tau_floor,use_tau; tau read only when use_ta
 - @64 IN2_TS: graph GPU busy 2.286s/8907 spans (139/tok) vs wait_wall 7.11s vs wall ~11.9s.
   Spans' GPU execution is only ~19% of wall; fence round-trips dominate. Discrete kernels
   (iq/matvec/norm submits) are the remaining latency pool -- tag census in log.
+
+## 2026-12-09 Strata (Niko1221/Strata PR #8630, Inkling-2 Vulkan) audit vs ours
+Strata numbers: RX9070 decode 152.5 (par4-agg 496), B60 137.9, 5060Ti 28.6-29.4 plain /
+65.1 par4 @ctx2048, prefll 236 tok/s @512 (M=8 MoE pair), M1Max 14->20 robustBufferAccess-off.
+Where we are SLOWER / different (measured ours in parens):
+1. PREFILL weight-pass accumulation: Strata M=8/M=16 tokens per MoE weight pass (+7% M1,
+   236 tok/s prefill 5060Ti). Ours: SEQ 1-token forwards (~2.7 tok/s eff @90w); batched nt path
+   measured 39.0s vs SEQ 33.7s @90w (GPU adapters decline -> CPU dots; lane race). In-tree
+   wubu_vk_gemm_i8 (bench 104.8 GMAC/s vs counted prefill 12.8) still UNCALLED -- biggest gap.
+2. DECODE OVERLAP: Strata pipelines submits (default ON NVIDIA/RADV). Ours serialized
+   fence-per-span; IN2_VK_NOWAIT device-losts. Graph GPU busy measured 2.29s/11.9s wall @64.
+3. SPEC DECODE: Strata dspark draft + tree-verify (par4-agg 496 @9070). Ours: none in production.
+4. KV RESIDENCY: Strata on-device fp8/fp16 KV. Ours host f32 + per-token gather upload
+   (long-ctx 2.13 tok/s @~1300 keys). Their discrete-memory fix (tables host->VRAM) took
+   5060Ti decode 10->29 tok/s; our KV gather is the same class of cost at long ctx.
+5. ROUTER: Strata subgroup-reduction top-8 (+9% M1). Ours: workgroup loop shader.
+6. RECORDING TAPE: Strata caches descriptor sets across calls (#24) + pre-recorded tape
+   (1.4-2.4ms/step recording eliminated). Ours: graph spans taped; discrete iq/matvec
+   record a fresh CB per call.
+PARITY: robustBufferAccess already OFF (pEnabledFeatures NULL); DEVICE_LOCAL weights/acts;
+per-dispatch GPU attribution (IN2_TS ~ STRATA_VK_TIME_GRAPH); expert gather slabs ~ their
+routed-expert cache; chain one-submit-per-layer MoE.
+Priority: (1) wire gemm_i8 into batched prefill nt>=8 [fixes race-broken path AND speed],
+(2) decode overlap double-buffering, (3) on-device KV for full visits.
