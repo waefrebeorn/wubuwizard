@@ -2326,3 +2326,13 @@ VKUPLOAD now prints id (IN2_VK_STATS). @128: 4337 uploads, 4145 distinct ids, 15
 repeat (max 4x). Uploads are working-set growth (first-touch slabs across layers/tys),
 not evict-reupload cycles. @512 evictions (3044) lag uploads (7215) because resident
 budget ~7.4GB absorbs most growth; miss rate ~3.5% of touches. No upload-path defect.
+
+## 2026-12-09 wall split refresh -- engine is now GPU-bound
+IN2_TS+IN2_GAP @64 (current census 26512): graph GPU-busy 2.618s/10811 graphs, wall 5.76s,
+HOSTGAP poll->graphsubmit 0.040s/4245 (9.5us), poll->firstsubmit 0.389s/4391 (88.7us).
+Graph work = 45% of wall; remainder is discrete GPU work (moe_chain iq dispatches, upload
+DMA, shortconv, router) between graph polls. Host transitions total ~0.43s (7%). Conclusion:
+submit-count reduction has hit diminishing returns; remaining wall is GPU execution time.
+Next direction = GPU work reduction: fused gather-matvec (skip slab->visit copy pass in
+moe_chain), per-span TS breakdown to rank graph GPU time, iq kernel efficiency. vllm.cpp
+VK-A2 reached the same regime (26% GPU busy host-bound after batching; they kept batching).
