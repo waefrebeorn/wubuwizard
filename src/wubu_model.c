@@ -9,6 +9,7 @@
 #include <string.h>
 #include <math.h>
 #include <time.h>
+#include <ctype.h>
 #include "wubu_portable_simd.h"  // _mm_prefetch for expert prefetch
 #include "wubu_hc.h"
 #include "wubu_kv_nvfp4.h"             // hyper-connection mix/combine (qwen4exp)
@@ -2318,17 +2319,17 @@ void wubu_mtp_free(mtp_head_t *mtp) {
     // blk.40 MoE: F32 router copies + owned quantized copies (mtp_copy_q)
     free(mtp->blk40.moe.ffn_gate_inp);
     free(mtp->blk40.moe.ffn_gate_inp_shexp);
-    free(mtp->blk40.gqa.attn_q_weight_q);
-    free(mtp->blk40.gqa.attn_k_weight_q);
-    free(mtp->blk40.gqa.attn_v_weight_q);
-    free(mtp->blk40.gqa.attn_output_weight_q);
+    free((void *)mtp->blk40.gqa.attn_q_weight_q);
+    free((void *)mtp->blk40.gqa.attn_k_weight_q);
+    free((void *)mtp->blk40.gqa.attn_v_weight_q);
+    free((void *)mtp->blk40.gqa.attn_output_weight_q);
     free((void *)mtp->blk40.gqa.attn_gate_weight_q);
-    free(mtp->blk40.moe.ffn_gate_exps_q);
-    free(mtp->blk40.moe.ffn_up_exps_q);
-    free(mtp->blk40.moe.ffn_down_exps_q);
-    free(mtp->blk40.moe.ffn_gate_shexp_q);
-    free(mtp->blk40.moe.ffn_up_shexp_q);
-    free(mtp->blk40.moe.ffn_down_shexp_q);
+    free((void *)mtp->blk40.moe.ffn_gate_exps_q);
+    free((void *)mtp->blk40.moe.ffn_up_exps_q);
+    free((void *)mtp->blk40.moe.ffn_down_exps_q);
+    free((void *)mtp->blk40.moe.ffn_gate_shexp_q);
+    free((void *)mtp->blk40.moe.ffn_up_shexp_q);
+    free((void *)mtp->blk40.moe.ffn_down_shexp_q);
     free(mtp->nextn_hc_head_norm);
     free(mtp->nextn_hc_head_down);
     free(mtp->nextn_hc_head_up);

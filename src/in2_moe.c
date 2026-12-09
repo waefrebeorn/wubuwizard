@@ -199,8 +199,8 @@ static int in2_moe_batch(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wu
                  * expert loop; the union branch below indexes the whole batch (pre-existing). */
                 const int gty = L->gate_up.info ? (int) L->gate_up.info->ggml_type : -1;
                 if (getenv("IN2_IQ2M_DBG")) fprintf(stderr, "IQ2MTRY il=%d gty=%d want=%d upG=%p nt=%d\n", il, gty, GGML_TYPE_IQ2_XXS, (void*)upG, nt_);
-                if (upG && getenv("IN2_IQ2M") && ((gty == GGML_TYPE_IQ2_XXS && wubu_vk_iq2_group_m) ||
-                                                  (gty == GGML_TYPE_IQ1_S && wubu_vk_iq_group_np))) {
+                if (upG && getenv("IN2_IQ2M") && ((gty == GGML_TYPE_IQ2_XXS) ||
+                                                  (gty == GGML_TYPE_IQ1_S))) {
                     const int gu_rows = (int) (L->gate_up.info->dims[1] * L->gate_up.info->dims[2]);
                     const int rbg = (int) gguf_raw_size(gty, d);
                     const unsigned char *gub = wubu_inkling2_map_ptr_n(ctx, &L->gate_up, (size_t) gu_rows * (size_t) rbg);
@@ -283,11 +283,11 @@ static int in2_moe_batch(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wu
         const int dn_grp = (getenv("IN2_DN_GROUP") != NULL);
         if (dn_grp) db_dn_grp = wubu_inkling2_map_ptr_n(ctx, &L->down, (size_t) NE * (size_t) d * rb_dn_grp);
         if (getenv("IN2_DN_WHY")) { static int _o2; if (_o2 < 26) { ++_o2;
-            fprintf(stderr, "DNWHY il=%d gate dn_grp=%d db=%p ty=%d n_dims=%d dims=%d,%d,%d,%d rb=%zu\n",
+            fprintf(stderr, "DNWHY il=%d gate dn_grp=%d db=%p ty=%d n_dims=%d dims=%lld,%lld,%lld,%lld rb=%zu\n",
                     il, dn_grp, (const void *) db_dn_grp, _dnty,
                     L->down.info ? L->down.info->n_dims : -1,
-                    L->down.info ? L->down.info->dims[0] : -1, L->down.info ? L->down.info->dims[1] : -1,
-                    L->down.info ? L->down.info->dims[2] : -1, L->down.info ? L->down.info->dims[3] : -1,
+                    (long long)(L->down.info ? L->down.info->dims[0] : -1), (long long)(L->down.info ? L->down.info->dims[1] : -1),
+                    (long long)(L->down.info ? L->down.info->dims[2] : -1), (long long)(L->down.info ? L->down.info->dims[3] : -1),
                     rb_dn_grp); } }
         if (dn_grp && !db_dn_grp && getenv("IN2_DN_WHY")) { static int _o; if (!_o) { _o = 1;
             fprintf(stderr, "DNWHY map NULL want=%.1f MB ty=%d n_rows=%zu\n",

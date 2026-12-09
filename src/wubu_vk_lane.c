@@ -256,7 +256,7 @@ static VkResult vk_counted_wait(VkDevice d, uint32_t n, const VkFence *f, VkBool
 /* Submissions and fence waits, counted at every site in this file. The microsecond timers above reported 6.4 ms per iq
  * call, which x56 calls/token exceeds the whole token: too unreliable to plan from. These two integers are not. */
 __attribute__((destructor)) static void vk_count_report(void) {
-    if (getenv("IN2_VK_COUNT")) fprintf(stderr, "VKCOUNT iq16=%ld iq17=%ld iq22=%ld iq19=%ld iq42=%ld subs=%ld waits=%ld\n", g_iq_slot[0],g_iq_slot[1],g_iq_slot[2],g_iq_slot[3],g_iq_slot[4], g_vk_subs, g_vk_waits, 0.0, 0.0), fprintf(stderr, "VKDONE subs=%ld waits=%ld blocked=%.1f ms\n", g_vk_subs, g_vk_waits, g_vk_wait_us/1000.0), fprintf(stderr, "VKX subs=%ld waits=%ld blocked=%.1f ms (%.0f%% of the run)\n", g_vk_subs, g_vk_waits, g_vk_wait_us/1000.0, 100.0*g_vk_wait_us/1e6/ (getenv("IN2_VK_TOKS") ? atof(getenv("IN2_VK_TOKS"))*0.081 : 1.0));
+    if (getenv("IN2_VK_COUNT")) fprintf(stderr, "VKCOUNT iq16=%ld iq17=%ld iq22=%ld iq19=%ld iq42=%ld subs=%ld waits=%ld\n", g_iq_slot[0],g_iq_slot[1],g_iq_slot[2],g_iq_slot[3],g_iq_slot[4], g_vk_subs, g_vk_waits), fprintf(stderr, "VKDONE subs=%ld waits=%ld blocked=%.1f ms\n", g_vk_subs, g_vk_waits, g_vk_wait_us/1000.0), fprintf(stderr, "VKX subs=%ld waits=%ld blocked=%.1f ms (%.0f%% of the run)\n", g_vk_subs, g_vk_waits, g_vk_wait_us/1000.0, 100.0*g_vk_wait_us/1e6/ (getenv("IN2_VK_TOKS") ? atof(getenv("IN2_VK_TOKS"))*0.081 : 1.0));
 }
 
 static struct {
@@ -273,7 +273,7 @@ static struct {
     int dot4;
     int cmat;   /* VK_KHR_cooperative_matrix enabled on the device (prefill GEMM) */   /* shaderIntegerDotProduct: packed 4x8 dot products are available */
     /* Q2_0 down lane: f32 activation, one per expert, staged host-side then mirrored device-local in the same submission */
-    VkBuffer xq, xqm, dxq, dxqm; float *xq_map;
+    VkBuffer xq, dxq; VkDeviceMemory xqm, dxqm; float *xq_map;
     long q_calls; double q_fill;
     VkDescriptorPool dpg;
     VkBuffer expo; VkDeviceMemory expom, expond; uint32_t *expo_map;
@@ -289,7 +289,7 @@ static struct {
     VkBuffer dact, dacts;
     VkDeviceMemory dactm, dactsm;
     long iq_pending;             /* floats owed to the caller by collect() */
-    int32_t *act_map; float *acts_map; float *out_map;
+    float *act_map; float *acts_map; float *out_map;
     float *sx_map;
     /* Entry hive: WuBuHIVE wb_hive (stable slots, O(1) drop, grows on demand). Entry addresses never
      * move (no compaction slide), so pinned entry* stay valid across uploads/evictions. */
@@ -873,7 +873,7 @@ typedef struct iq_ctx {
     VkDescriptorSet act_ds;      /* act kernel set over THIS ctx's buffers (from the arena pool: never reset) */
     struct { int64_t id; VkDescriptorSet ds; uint64_t gen; } qsets[64];   /* down-contract sets, keyed like sets[] */
     int nqsets;
-    int32_t *act_map; float *acts_map; float *out_map; uint32_t *expo_map;
+    float *act_map; float *acts_map; float *out_map; uint32_t *expo_map;
     long pending;
     entry *pinned;   /* residency entry pinned for the in-flight submission (NULL when none) */
     struct { int64_t id; VkDescriptorSet ds; uint64_t gen; } sets[512];   /* keyed by tensor id+gen: entry ADDRESSES move under eviction compaction */
@@ -1739,7 +1739,7 @@ static entry *cache_upload_iq_inner(int64_t id, const void *rows, int ty, int n_
 /* Staging maps the quantisers write into. Thread-local so the iq path can stage into a per-thread
  * context (see iq_ctx below) while the shared-buffer paths point them at L.act/L.acts. Every staging
  * site sets both pointers before quantising; a stale value is a wrong-buffer write, so keep it explicit. */
-static _Thread_local int32_t *tl_act_map;
+static _Thread_local float *tl_act_map;
 static _Thread_local float *tl_acts_map;
 
 static void quant_act_at(const float *x, int nblk, int woff, int soff) {
@@ -2257,6 +2257,15 @@ static VkPipeline pipe_np(int slot) {
 
 /* The MoE visit has four separable costs -- CPU staging, command recording, submit, and the fence wait that contains the GPU
  * work. Only the fence wait contains the kernel, and splitting them is the only way to tell a slow kernel from a slow hand-off. */
+/* Forward declarations: the *_inner kernels are defined below their *_group wrappers,
+ * which call them (avoids implicit declaration / default-argument promotions). */
+int wubu_vk_iq_group_np_inner(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
+                             const int *idx, int n_exps, int n_out, const float *X, int n_pos, float *Y);
+int wubu_vk_iq_group_ns_inner(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
+                             const int *idx, int n_exps, int n_out, const float *X, int n_pos, float *Y);
+int wubu_vk_q20_group_inner(int64_t id, const void *rows, int n_rows_total, int n_in,
+                            const int *idx, int n_exps, int n_out, const float *const *xs, float **ys);
+
 int wubu_vk_iq_group_np(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
                         const int *idx, int n_exps, int n_out, const float *X, int n_pos, float *Y){
     if (t_iq_hold) return 0;   /* caller thread already owns an iq submission; decline to CPU */
