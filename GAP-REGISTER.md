@@ -1999,3 +1999,12 @@ l2clip_dgp push 20->32B (+tau_alpha,tau_floor,use_tau; tau read only when use_ta
   leakage via reset semantics means exact attribution needs per-caller counters, not tags).
 - Loop-pass (pos!=0) span coverage is the structural next lever if taken: spans keyed additionally
   by pos-class would need io over carried state (the chain3 drift hazard). Deferred.
+
+## 2026-12-09 phase re-profile @64 (post spans)
+- PHASE moe=6.721 nt_impl=0.297 (sum 7.017s); PHASE_TYPE matvec parts sum ~0.4s -- moe phase is
+  dominated by chain fence waits (real GPU MoE work), not host compute.
+- All fence waits (arena + graph via vk_counted_wait) = wait_wall 7.11s of ~11.8-15.5s wall
+  (band variance 4.1-5.4 tok/s on shared laptop). poll_io doorbell inactive (rings_mid=0);
+  blocking vkWaitForFences is the wait mechanism (kernel-heavy perf profile, expected).
+- Structural floor assessment: 579 counted submits/token; in-graph dispatches ~2000/token are
+  inherent matvecs. Further gains need mega-kernel fusion (llama.cpp-class rewrite), not spans.
