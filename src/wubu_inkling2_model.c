@@ -116,6 +116,32 @@ void in2_set_logits_all(float *p) { g_logits_all = p; }
  * cleanup-attributed local does it once instead of at each of them. */
 static void in2_fwd_split_cleanup(int *ntok) { extern void in2_fwd_split_end(int); in2_fwd_split_end(*ntok); }
 
+/* Whole-head single dispatch (promoted from the IN2_VK_HEAD fallback): read output.weight's packed
+ * bytes ONCE, keep them for the process, dispatch the full vocab projection in one submission per token.
+ * Returns 1 when the head is done. Type/shape mismatch or first-dispatch decline -> 0 (chunked kernel next). */
+static int in2_head_vk_whole(gguf_ctx *ctx, const wubu_inkling2_cfg_t *cfg, int d, const float *fin, float *logits_out)
+{
+    static int _hvk_off = 0, _hvk_up = 0;
+    static unsigned char *_hbuf = NULL;
+    if (_hvk_off || !wubu_vk_matvec) return 0;
+    gguf_tensor_info *oinfo = NULL;
+    if (wubu_inkling2_global_tensor(ctx, "output.weight", &oinfo) != 1 || !oinfo) return 0;
+    if (oinfo->ggml_type != GGML_TYPE_IQ4_XS || d <= 0 || (d % WUBU_QK_K) != 0) return 0;
+    wubu_in2_tensor_t ot;
+    memset(&ot, 0, sizeof ot);
+    ot.info = oinfo;
+    ot.file_offset = (int64_t)ctx->data_blob_offset + (int64_t)oinfo->data_offset;
+    if (!_hvk_up) {
+        const int64_t _rb = gguf_raw_size(23, d);
+        const int64_t _nb = _rb * (int64_t) cfg->vocab_size;
+        if (!_hbuf && _rb > 0 && _nb > 0) _hbuf = (unsigned char *)malloc((size_t) _nb);
+        if (!_hbuf || wubu_inkling2_read(ctx, &ot, _hbuf, _nb) != WUBU_INKLING2_OK) { _hvk_off = 1; return 0; }
+        _hvk_up = 1;
+    }
+    const int _hr = wubu_vk_matvec((long long) ot.file_offset, _hbuf, 23, cfg->vocab_size, d, fin, logits_out);
+    if (!_hr) _hvk_off = 1;   /* declined once: never pay again, chunked kernel takes over */
+    return _hr;
+}
 int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
                    const int *tokens, int n_tok, int pos0, float *h, float *logits)
 {
@@ -499,13 +525,15 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
      * TIMING is the point). Only way to price the head in wall seconds without a thread-time sum, which is what the
      * phase counters are and what twice led me to the wrong answer. */
     if (getenv("IN2_SKIP_HEAD")) head_done = 1;
+    /* FIRST attempt: whole-head single dispatch (one submit/token vs 24 chunk submits). */
+    if (!head_done && !getenv("IN2_HEAD_EXACT") && !getenv("IN2_NO_VK_HEAD") && in2_head_vk_whole(ctx, cfg, d, fin, logits_out)) head_done = 1;
     /* IN2_HEAD_KERNEL turns on the chunked Q8_0 head on its own. IN2_FAST gates it together with every other kernel
      * call site, and that combination measures 2.60 tok/s against 8.13 -- so the head's win was never available
      * without the rest of the tree's slower kernel lane coming with it. The head is ~489 MB of Q8_0 read every token
      * (the largest single read in the model) against a 1.85 GB float copy through in2_matvec on the fallback. */
     /* GPU-or-die (user order): the Q8_0 kernel head is DEFAULT (in2_matvec_quant crash-gates inside);
      * IN2_HEAD_EXACT / IN2_NOFAST keep the exact-float CPU oracle reachable. */
-    if (!getenv("IN2_NOFAST") && !getenv("IN2_HEAD_EXACT")) {
+    if (!head_done && !getenv("IN2_NOFAST") && !getenv("IN2_HEAD_EXACT")) {
         gguf_tensor_info *oinfo = NULL;
     in2_ph3_begin();
         if (wubu_inkling2_global_tensor(ctx, "output.weight", &oinfo) == 1 && oinfo) {

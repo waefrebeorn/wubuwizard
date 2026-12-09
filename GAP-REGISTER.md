@@ -1790,3 +1790,6 @@ New shaders/argmax.comp (single-WG strided scan + (val,idx) tree reduction, firs
 
 ## 2026-12-09 msggate matrices banked resident
 MG banks: 48 exact-size (down,forget,msgp) triples keyed by (ptrs,d,rank,sampled fingerprint), per-bank descriptor sets (pool 49); table-full spills to legacy per-call upload. Gate PASS; engine correct 3.72 tok/s @128 (was 3.55). Remaining speed queue: mixattn per-token submits (48/token), whole-head single-dispatch promotion, norm/clip/conv submit batching via deferred spans, GPU temp sampler.
+
+## 2026-12-09 whole-head single-dispatch promoted to first attempt
+in2_head_vk_whole(): packed output.weight bytes read once per process, full-vocab projection = one wubu_vk_matvec submit/token; decline/mismatch falls to chunked kernel head (still GPU-or-die), exact-float oracle unchanged. Verified engaged (HEADTYPE diagnostic silent => chunked block never entered). Speed: 3.71 tok/s @128 whole vs 3.84 chunked A/B -- band noise; the win is structural (1 submit vs 24) and shows once submit batching lands. Fallback IN2_VK_HEAD block left env-gated dead (harmless). Remaining speed queue: deferred-span submit batching for norms/clips/convs/messages (~400 submits/token), GPU temp sampler.
