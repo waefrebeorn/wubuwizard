@@ -2305,3 +2305,10 @@ test_vk_iq_gather/router/sampler/topk/msggate/attn_ring/l2clip_tau/mixattn/rmsno
 gemm_prefill all RESULT PASS (29 PASS lines). Default census unchanged 26512 @64, @512 6.01
 tok/s canonical. Sink-token + rolling window design matches StreamingLLM (arXiv:2309.17453).
 No code defects found by this sweep; census/wall unchanged.
+
+## 2026-12-09 long-prompt "1.81 tok/s" -- blended prefill, no decode anomaly
+360w+128 run: TIMING counts prefill+decode wall (128 tokens in 70.7s). Census 162640 subs =
+~360 sequential-prefill tokens x ~330 subs + decode at normal ~414 subs/token. SPANSTATES
+(all :1) confirm no span declines after long prefill. Decode rate unaffected by context
+length at this scale; prefill is the wall (sequential 1-token forwards, spans decline nt>1
+by design -- batched prefill measured slower/bit-divergent earlier).
