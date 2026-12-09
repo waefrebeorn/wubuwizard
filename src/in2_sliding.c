@@ -961,6 +961,7 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
     /* 1. attn_norm applied to the mixed state. In passes after the first, q/k/v each get their own
      *    message-gated input and the same norm is applied to all three (the reference uses one
      *    input_layernorm for sliding layers, unlike the full layers' three). */
+    int slot0only = 0;   /* CB span will engage: host phase A computes slot0 only (xn for sink/wrel); slots1/2 completed lazily if CB replay fails */
     float *xn = (float *)calloc((size_t)n_tok * d, sizeof(float));
     float *xkk = (float *)calloc((size_t)n_tok * d, sizeof(float));
     float *xvv = (float *)calloc((size_t)n_tok * d, sizeof(float));
@@ -972,7 +973,20 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
         g_q_rank = cfg->loop_gate_rank;
         float *gated_scratch = (float *)calloc((size_t)3 * n_tok * d, sizeof(float));   /* [s][t][d]: phase A stores all slots, phase B norms batched */
         if (!gated_scratch) { free(xn); free(xkk); free(xvv); return WUBU_INKLING2_ERR_IO; }
-        for (int s = 0; s < 3; ++s) {   /* slot 3 (mlp) is gated later, on the MLP depth mix, not on mixh */
+        {   /* CB eligibility mirror (branch at cb_done below): if the recorded span will replay this visit,
+             * it recomputes all slot gates in-graph; host needs only slot0 normed (xn) for sink/wrel. */
+            static int cb_on_pre = -1;
+            if (cb_on_pre < 0) cb_on_pre = !getenv("IN2_NO_LAYER_CB");
+            const int vvis_pre = g_visit;
+            if (cb_on_pre && !getenv("IN2_NO_CB_SLOT0") && !getenv("IN2_LAYER_CB_MASK") && !getenv("IN2_LAYER_CB_IL")
+                && !getenv("IN2_DUMP_MSG2") && !getenv("IN2_DUMP_QDIR") && !getenv("IN2_GATE_DUMP")
+                && n_tok == 1 && !pos && g_kv && g_kv2 && vvis_pre >= 0 && vvis_pre < 128) {
+                in2_layer_cb_t *Epre = &g_layer_cb[vvis_pre];
+                if (Epre->state == 1 && Epre->visit == vvis_pre && ((Epre->msgm != NULL) == (msgs != NULL)))
+                    slot0only = 1;
+            }
+        }
+        for (int s = 0; s < (slot0only ? 1 : 3); ++s) {   /* slot 3 (mlp) is gated later, on the MLP depth mix, not on mixh */
             /* Borrowed: read-only message-gate weights, previously copied and freed per visit. */
             const float *dw = in2_tensor_borrow(ctx, &L->loop_down[s]);
             const float *fw = in2_tensor_borrow(ctx, &L->loop_forget[s]);
@@ -1008,6 +1022,13 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
             if (!tmp3) { free(gated_scratch); free(xn); free(xkk); free(xvv); return WUBU_INKLING2_ERR_IO; }
             for (int t = 0; t < n_tok; ++t) {
                 const double _gr0 = in2_now();
+                if (slot0only) {
+                    if (!getenv("IN2_NO_GPU_NORM")) {
+                        if (!wubu_vk_rmsnorm(gated_scratch + (size_t)t * d, an, d, eps, xn + (size_t)t * d, 1)) { free(tmp3); free(gated_scratch); in2_stinky_die("sliding:qkv_norms_slot0", il); }
+                    } else in2_rmsnorm(gated_scratch + (size_t)t * d, an, d, eps, xn + (size_t)t * d);
+                    if (omp_get_thread_num() == 0) g_q_rms += in2_now() - _gr0;
+                    continue;
+                }
                 for (int s2 = 0; s2 < 3; ++s2) memcpy(tmp3 + (size_t)s2 * d, gated_scratch + ((size_t)s2 * n_tok + t) * d, sizeof(float) * (size_t) d);
                 if (!getenv("IN2_NO_GPU_NORM")) {
                     if (!wubu_vk_rmsnorm(tmp3, an, d, eps, tmp3, 3)) { free(tmp3); free(gated_scratch); in2_stinky_die("sliding:qkv_norms_batch", il); }
@@ -1136,6 +1157,21 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
                 /* carved scratch: not freed per visit (7g-h) */
             }
         }
+    }
+    if (!cb_done && slot0only && msgs) {   /* CB replay failed after slot0-only phase A: complete slots 1/2 now */
+        float *gtmp = (float *)malloc(sizeof(float) * (size_t) d);
+        if (!gtmp) { free(xn); free(xkk); free(xvv); return WUBU_INKLING2_ERR_IO; }
+        for (int s = 1; s < 3; ++s) {
+            const float *dw = in2_tensor_borrow(ctx, &L->loop_down[s]);
+            const float *fw = in2_tensor_borrow(ctx, &L->loop_forget[s]);
+            const float *gw = in2_tensor_borrow(ctx, &L->loop_gain[s]);
+            if (dw && fw && gw) in2_message_gate(mixh, msgs + (size_t)s * d, dw, fw, gw, d, cfg->loop_gate_rank, eps, gtmp);
+            else                memcpy(gtmp, mixh, sizeof(float) * (size_t) d);
+            float *dst = (s == 1) ? xkk : xvv;
+            if (!getenv("IN2_NO_GPU_NORM")) { if (!wubu_vk_rmsnorm(gtmp, an, d, eps, dst, 1)) { free(gtmp); in2_stinky_die("sliding:qkv_norms_complete", il); } }
+            else in2_rmsnorm(gtmp, an, d, eps, dst);
+        }
+        free(gtmp);
     }
     if (!cb_done) {
     /* 2. q: project, scale+clip per head. */

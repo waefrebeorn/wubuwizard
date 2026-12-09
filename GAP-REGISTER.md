@@ -1865,3 +1865,14 @@ l2clip_dgp push 20->32B (+tau_alpha,tau_floor,use_tau; tau read only when use_ta
 - Kept env-gated OFF (IN2_FULL_CB) pending seg2 (attn+Wg/Wo in-graph) where the larger win is.
   All temp dump hooks stripped; barriers: streams->rmsnorm, bt->clip (q,rel,kclip-copy),
   sumx->bt x4, relbias->io copies. k clipped via kclip staging buffer.
+
+## 2026-12-09 sliding slot0-only phase A (CB engagement mirror)
+- Host phase A ran 3 direct msggates + batched norm BEFORE the CB branch, duplicating the
+  recorded graph's in-CB wide msggate (attn2_prewo_dgp_snap_msg). When CB span is guaranteed
+  to replay (state==1, visit/msgm match, n_tok==1, !pos, dumps off), host computes slot0 only
+  (xn needed for host sink/wrel); slots 1/2 completed lazily iff CB replay fails (direct path).
+- Census @64: 46666 -> 44186 subs, wait_wall 9.32s -> 7.91s, per_rt 200->179us. Text identical
+  span on/off/escape (IN2_NO_CB_SLOT0=1). msg tag 8160->5680 (tags stale-inflated; totals rule).
+- Research: colibri vkc_mhc fused hyper-connection graph op; ggmlR record-once/submit-n;
+  fak compute-graph single-submit-per-layer. Next: iq tag 9586 @64 (~150/tok, MoE chain
+  submits) is the biggest remaining bucket; norm tag stale-inflation hides true norm count.
