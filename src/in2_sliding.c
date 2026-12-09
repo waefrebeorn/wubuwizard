@@ -1049,7 +1049,7 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
     const int g_wt_on = in2_wt_active(n_tok);
     {
         static int cb_on = -1;
-        if (cb_on < 0) cb_on = getenv("IN2_LAYER_CB") != NULL;
+        if (cb_on < 0) cb_on = !getenv("IN2_NO_LAYER_CB");   /* default ON since GPU-or-die era: A/B @128 4.20 vs 3.98 tok/s, subs 140079->93089 (was opt-in when direct path was mostly CPU) */
         const int vvis_cb = g_visit;
         const int kdim_cb = NKV * HD;
         const int qdim_cb2 = NH * HD;

@@ -1823,3 +1823,6 @@ rmsnorm.comp gained wrow mode (weights packed [rows][n] in RN.wp, index=row*n+i)
 
 ## 2026-12-09 speed check @128 (post norm/clip/defer waves)
 3.98 tok/s correct, vk_subs=140079 (1094/tok, was 1859), wait_wall 16.68s (~52% of wall), per_rt 119us. Zombies 0. Per-arena census tags carry attribution noise (17 rmsnorm call sites tree-wide cannot produce the norm tag count; stale-tag submits land on the last-set arena) -- trust totals, not tag splits. Graph spans already cover attn2+msggate+Wg+Wo+conv_stream and stream mix (graph_rec_* in in2_sliding.c:160-174,295-301); extending span boundaries is the remaining lever but high-risk buffer surgery.
+
+## 2026-12-09 layer CB spans default ON (was env opt-in)
+in2_layer_cb spans (attn2+msggate+Wg+Wo+conv recorded CBs, sliding decode) gated cb_on=getenv(IN2_LAYER_CB) -- legacy of hybrid era when direct path was mostly CPU. GPU-or-die A/B @128: subs 140079->93089 (-33%, 727/tok), speed 4.20/4.03/4.18 (on, x3) vs 3.98/4.14 (off) -- in-band, structural win kept. Default flipped with IN2_NO_LAYER_CB escape. wait_wall rises (18.2s, per_rt 195us: bigger replay submits) but host staging savings offset. Correct text all runs.
