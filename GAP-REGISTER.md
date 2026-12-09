@@ -1850,3 +1850,18 @@ Correct text @64/@8 (no drift -- step9 stays direct, unlike chain3), but subs 49
 
 ## 2026-12-09 l2clip_dgp tau mode (fullseq span build step 1/4)
 l2clip_dgp push 20->32B (+tau_alpha,tau_floor,use_tau; tau read only when use_tau -- old rec_l2clip_dgp writes full struct with use_tau=0). New wubu_vk_graph_rec_l2clip_tau (use_dgp=0, clip then x*=1+alpha*log(max((gp+1)/floor,1))). Gate test_vk_l2clip_tau PASS 4 cases (relRMS 0..6.7e-08, incl below-floor tau=1); regression test_vk_graph_prewo_relbias PASS.
+
+## 2026-12-09 FULL_CB seg1 span LANDED (env-gated, correct, modest gain)
+- `IN2_FULL_CB` fullseq seg1 span (steps1-3+relbias as one recorded graph, host sink+KV stores
+  between segments, existing attn_win unchanged) is CORRECT + deterministic: text identical
+  span on/off @32 (`to find your own way.`), io_out xq/q/k/v/bias/sink all match direct
+  (maxabs <= 1.9e-06 @2). Engagement 28/28 expected visits @8.
+- Root cause of the long divergence hunt: span_xq host copy was malloc'd but never filled
+  (uninitialized memory fed step5 Wg + OMP wrel/sink -> nondeterministic garbage). Copy added
+  from io_out xq region; deterministic immediately.
+- Census @64: 47170 subs on vs 49186 off (-2016, -4%); @128 4.21 tok/s in-band. Gain modest
+  because direct fullseq was already batched (rmsnorm3, wk/wv pair-defer). Per-visit save
+  ~12 subs/layer x 4 fullseq layers/token.
+- Kept env-gated OFF (IN2_FULL_CB) pending seg2 (attn+Wg/Wo in-graph) where the larger win is.
+  All temp dump hooks stripped; barriers: streams->rmsnorm, bt->clip (q,rel,kclip-copy),
+  sumx->bt x4, relbias->io copies. k clipped via kclip staging buffer.

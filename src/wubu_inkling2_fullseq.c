@@ -14,6 +14,7 @@
 #include "wubu_inkling2_kv.h"
 #include "wubu_inkling2_kv_hier.h"
 #include "wubu_inkling2_w16.h"
+#include "wubu_vk_lane.h"
 
 int wubu_vk_rmsnorm(const float *x, const float *w, int n, float eps, float *out, int rows);
 int wubu_vk_bt_defer_begin(void);
@@ -46,6 +47,240 @@ int in2_matvec_nt3(gguf_ctx *ctx, const wubu_in2_tensor_t *t0, const float *x0, 
                    const wubu_in2_tensor_t *t2, const float *x2, int n2, float *y2, int n_in);
 const float *in2_tensor_borrow(gguf_ctx *, const wubu_in2_tensor_t *);
 int  in2_stream_base(void);
+const unsigned char *wubu_inkling2_map_ptr(gguf_ctx *, const wubu_in2_tensor_t *);
+
+
+/* IN2_FULL_CB seg1 span: steps 1-3 + relbias of a fullseq decode visit as ONE recorded graph
+ * (mix, slot msggates, rmsnorm3, wq/clip/tau, wk+dynconv/clip, wv+dynconv/vnorms, wrel/clip/tau,
+ * relbias). io_in packs [h | blocks(n_blocks) | msgs(4)]; io_out packs [xq | q | k | v | bias].
+ * Host between segments: sink matvec (xq is graph-internal), KV stores, then the EXISTING attn_win
+ * block runs unchanged on the span's q/bias/sink + host-cache K/V (stored post rows). Declines
+ * (return 0, no stores made) fall back to the direct GPU path -- never to CPU compute. */
+typedef struct {
+    int state; /* 0 untried, 1 ready, 2 declined */
+    vk_graph_t *g;
+    float *io_in_map, *io_out_map;
+    uint32_t *gpb;
+    float *hk_map, *hv_map, *kraw_map, *vraw_map;
+    int has_msgs, n_blocks, n_attn;
+} full_span_t;
+static full_span_t g_full_span[128];
+
+static int full_cb_tid(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t *tid, const void **rows, int *ty)
+{
+    if (!t || !t->info) return 0;
+    wubu_in2_tensor_t sh = *t;
+    const unsigned char *mp = wubu_inkling2_map_ptr(ctx, &sh);
+    if (!mp) return 0;
+    *tid = (int64_t) t->file_offset; *rows = mp; *ty = (int) t->info->ggml_type;
+    return 1;
+}
+static uint64_t fbuf_t(vk_graph_t *g, gguf_ctx *ctx, const wubu_in2_tensor_t *t)
+{
+    int64_t n = 0;
+    float *f = in2_tensor_to_f32(ctx, t, &n);
+    if (!f || n <= 0) return 0;
+    float *m = NULL;
+    const uint64_t b = wubu_vk_graph_buf(g, (size_t) n * 4, 1, &m);
+    if (b && m) memcpy(m, f, (size_t) n * 4);
+    free(f);
+    return b;
+}
+static int full_span_record(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
+                            int il, int vvis, int pos, int n_blocks, int has_msgs)
+{
+    const wubu_in2_layer_t *L = &m->layer[il];
+    const int d = cfg->d_model, NH = cfg->n_head, NKV = cfg->n_kv_head, HD = cfg->head_dim;
+    const int qdim = NH * HD, kdim = NKV * HD, DREL = 16, EXT = 1024;
+    const float eps = cfg->rms_eps;
+    const int n_attn = (cfg->attn_res_block > 0 && il % cfg->attn_res_block == 0) ? n_blocks - 1 : n_blocks;
+    full_span_t *S = &g_full_span[il];
+    S->has_msgs = has_msgs; S->n_blocks = n_blocks; S->n_attn = n_attn;
+    vk_graph_t *g = wubu_vk_graph_new();
+    if (!g) return 0;
+    S->g = g;
+    const size_t in_floats = (size_t) d + (size_t) n_blocks * d + (has_msgs ? (size_t) 4 * d : 0);
+    const size_t off_blk = (size_t) d, off_msg = (size_t) d + (size_t) n_blocks * d;
+    const size_t o_xq = 0, o_q = (size_t) d, o_k = (size_t) d + qdim, o_v = o_k + kdim, o_bias = o_v + kdim;
+    const size_t out_floats = o_bias + (size_t) NH * EXT;
+    float *inm = NULL, *outm = NULL, *tmpm = NULL;
+    const uint64_t io_in = wubu_vk_graph_buf(g, in_floats * 4, 1, &inm);
+    const uint64_t io_out = wubu_vk_graph_buf(g, out_floats * 4, 1, &outm);
+    const uint64_t gpb = wubu_vk_graph_buf(g, 8, 1, (float **) &S->gpb);
+    const uint64_t streams = wubu_vk_graph_buf(g, (size_t) (n_attn + 1) * d * 4, 0, NULL);
+    const uint64_t nr = wubu_vk_graph_buf(g, (size_t) (n_attn + 1) * d * 4, 0, NULL);
+    const uint64_t stateb = wubu_vk_graph_buf(g, (size_t) 3 * d * 4, 0, NULL);
+    const uint64_t gated = wubu_vk_graph_buf(g, (size_t) 3 * d * 4, 0, NULL);
+    const uint64_t xq = wubu_vk_graph_buf(g, (size_t) d * 4, 0, NULL);
+    const uint64_t xk = wubu_vk_graph_buf(g, (size_t) d * 4, 0, NULL);
+    const uint64_t xv = wubu_vk_graph_buf(g, (size_t) d * 4, 0, NULL);
+    const uint64_t qb = wubu_vk_graph_buf(g, (size_t) qdim * 4, 0, NULL);
+    const uint64_t qcl = fbuf_t(g, ctx, &L->q_clip);
+    const uint64_t krawb = wubu_vk_graph_buf(g, (size_t) kdim * 4, 1, &S->kraw_map);
+    const uint64_t vrawb = wubu_vk_graph_buf(g, (size_t) kdim * 4, 1, &S->vraw_map);
+    const uint64_t hk = wubu_vk_graph_buf(g, (size_t) 4 * kdim * 4, 1, &S->hk_map);
+    const uint64_t hv = wubu_vk_graph_buf(g, (size_t) 4 * kdim * 4, 1, &S->hv_map);
+    const uint64_t hkout = wubu_vk_graph_buf(g, (size_t) 4 * kdim * 4, 0, NULL);
+    const uint64_t hvout = wubu_vk_graph_buf(g, (size_t) 4 * kdim * 4, 0, NULL);
+    float *dibk_m = NULL, *dibv_m = NULL;
+    const uint64_t dibk = wubu_vk_graph_buf(g, (size_t) 4 * d * 4, 1, &dibk_m);
+    const uint64_t dibv = wubu_vk_graph_buf(g, (size_t) 4 * d * 4, 1, &dibv_m);
+    if (dibk_m) memset(dibk_m, 0, (size_t) 4 * d * 4);
+    if (dibv_m) memset(dibv_m, 0, (size_t) 4 * d * 4);
+    const uint64_t dwk = wubu_vk_graph_buf(g, (size_t) 4 * NKV * 4 * 4, 0, NULL);
+    const uint64_t dwv = wubu_vk_graph_buf(g, (size_t) 4 * NKV * 4 * 4, 0, NULL);
+    const uint64_t rsb = wubu_vk_graph_buf(g, (size_t) NH * DREL * 4, 0, NULL);
+    const uint64_t kclip = wubu_vk_graph_buf(g, (size_t) kdim * 4, 0, NULL);
+    const uint64_t rcl = fbuf_t(g, ctx, &L->rel_clip);
+    const uint64_t Pb = fbuf_t(g, ctx, &L->rel_bias);
+    const uint64_t biasb = wubu_vk_graph_buf(g, (size_t) NH * EXT * 4, 0, NULL);
+    const uint64_t hsx_q = wubu_vk_graph_buf(g, (size_t) (d / 16) * 4, 0, NULL);
+    const uint64_t hsx_k = wubu_vk_graph_buf(g, (size_t) (d / 16) * 4, 0, NULL);
+    const uint64_t hsx_v = wubu_vk_graph_buf(g, (size_t) (d / 16) * 4, 0, NULL);
+    const uint64_t hsx_r = wubu_vk_graph_buf(g, (size_t) (d / 16) * 4, 0, NULL);
+    const uint64_t qn = fbuf_t(g, ctx, &L->q_inp_norm), kn = fbuf_t(g, ctx, &L->k_inp_norm), vn = fbuf_t(g, ctx, &L->v_inp_norm);
+    const uint64_t arq = fbuf_t(g, ctx, &L->attn_res_q);
+    const uint64_t kcb = fbuf_t(g, ctx, &L->k_conv), vcb = fbuf_t(g, ctx, &L->v_conv);
+    const uint64_t kpb = fbuf_t(g, ctx, &L->k_conv_proj), vpb = fbuf_t(g, ctx, &L->v_conv_proj);
+    uint64_t dw_[3] = {0,0,0}, fw_[3] = {0,0,0}, gw_[3] = {0,0,0};
+    if (has_msgs) for (int sl = 0; sl < 3; ++sl) {
+        dw_[sl] = fbuf_t(g, ctx, &L->loop_down[sl]);
+        fw_[sl] = fbuf_t(g, ctx, &L->loop_forget[sl]);
+        gw_[sl] = fbuf_t(g, ctx, &L->loop_gain[sl]);
+    }
+    int64_t tid_q = 0, tid_k = 0, tid_v = 0, tid_r = 0;
+    const void *rows_q = NULL, *rows_k = NULL, *rows_v = NULL, *rows_r = NULL;
+    int ty_q = 0, ty_k = 0, ty_v = 0, ty_r = 0;
+    const int tids_ok = full_cb_tid(ctx, &L->wq, &tid_q, &rows_q, &ty_q)
+                     && full_cb_tid(ctx, &L->wk, &tid_k, &rows_k, &ty_k)
+                     && full_cb_tid(ctx, &L->wv, &tid_v, &rows_v, &ty_v)
+                     && full_cb_tid(ctx, &L->wrel, &tid_r, &rows_r, &ty_r);
+    if (!io_in || !io_out || !gpb || !streams || !nr || !stateb || !gated || !xq || !xk || !xv || !qb || !qcl
+        || !krawb || !vrawb || !hk || !hv || !hkout || !hvout || !dibk || !dibv || !dwk || !dwv || !rsb || !kclip || !rcl || !Pb || !biasb
+        || !hsx_q || !hsx_k || !hsx_v || !hsx_r || !qn || !kn || !vn || !arq || !kcb || !vcb || !kpb || !vpb || !tids_ok
+        || (has_msgs && (!dw_[0] || !dw_[1] || !dw_[2] || !fw_[0] || !fw_[1] || !fw_[2] || !gw_[0] || !gw_[1] || !gw_[2])))
+        return 0;
+    S->io_in_map = inm; S->io_out_map = outm;
+    S->gpb[0] = (uint32_t) pos; S->gpb[1] = 1024;
+    if (!wubu_vk_graph_begin(g)) return 0;
+    int ok = 1;
+#define FOK(x) do { if (!(x)) ok = 0; } while (0)
+    /* streams = [blocks(0..n_attn) | h]; in2_mix rmsnorms unweighted rows then mixattn(arq, nq=3) */
+    FOK(wubu_vk_graph_rec_copy(g, io_in, off_blk * 4, streams, 0, (size_t) n_attn * d * 4));
+    FOK(wubu_vk_graph_rec_copy(g, io_in, 0, streams, (size_t) n_attn * d * 4, (size_t) d * 4));
+    wubu_vk_graph_rec_barrier(g);   /* copy legs -> rmsnorm */
+    FOK(wubu_vk_graph_rec_rmsnorm(g, streams, 0, 0, 0, nr, 0, d, n_attn + 1, eps, 0));
+    wubu_vk_graph_rec_barrier(g);
+    FOK(wubu_vk_graph_rec_mixattn(g, nr, 0, arq, 0, stateb, 0, n_attn + 1, 3, d));
+    wubu_vk_graph_rec_barrier(g);
+    if (has_msgs) {
+        for (int sl = 0; sl < 3; ++sl)
+            FOK(wubu_vk_graph_rec_msggate_wide(g, stateb, (size_t) sl * d * 4, io_in, (off_msg + (size_t) sl * d) * 4,
+                                               dw_[sl], 0, fw_[sl], 0, gw_[sl], 0, gated, (size_t) sl * d * 4, d, cfg->loop_gate_rank, eps));
+        wubu_vk_graph_rec_barrier(g);
+    }
+    const uint64_t gatesrc = has_msgs ? gated : stateb;
+    FOK(wubu_vk_graph_rec_rmsnorm(g, gatesrc, 0, qn, 0, xq, 0, d, 1, eps, 1));
+    FOK(wubu_vk_graph_rec_rmsnorm(g, gatesrc, (size_t) d * 4, kn, 0, xk, 0, d, 1, eps, 1));
+    FOK(wubu_vk_graph_rec_rmsnorm(g, gatesrc, (size_t) 2 * d * 4, vn, 0, xv, 0, d, 1, eps, 1));
+    wubu_vk_graph_rec_barrier(g);
+    /* q: bt + clip(tau) */
+    FOK(wubu_vk_graph_rec_sumx(g, xq, 0, hsx_q, 0, 1, d));
+    wubu_vk_graph_rec_barrier(g);
+    FOK(wubu_vk_graph_rec_bt(g, tid_q, rows_q, ty_q, NH * HD, d, xq, hsx_q, qb));
+    wubu_vk_graph_rec_barrier(g);
+    FOK(wubu_vk_graph_rec_l2clip_tau(g, qb, qcl, gpb, NH, HD, cfg->qk_clip, 1, cfg->log_scale_alpha, cfg->log_scale_floor));
+    wubu_vk_graph_rec_barrier(g);
+    /* k: bt -> kraw -> hk[3]; dynconv(4 rows, dib=[0,0,0,xk]) -> hkout; clip row3 (alpha=0: tau=1) */
+    FOK(wubu_vk_graph_rec_sumx(g, xk, 0, hsx_k, 0, 1, d));
+    wubu_vk_graph_rec_barrier(g);
+    FOK(wubu_vk_graph_rec_bt(g, tid_k, rows_k, ty_k, kdim, d, xk, hsx_k, krawb));
+    FOK(wubu_vk_graph_rec_sumx(g, xv, 0, hsx_v, 0, 1, d));
+    wubu_vk_graph_rec_barrier(g);
+    FOK(wubu_vk_graph_rec_bt(g, tid_v, rows_v, ty_v, kdim, d, xv, hsx_v, vrawb));
+    wubu_vk_graph_rec_barrier(g);
+    FOK(wubu_vk_graph_rec_copy(g, krawb, 0, hk, (size_t) 3 * kdim * 4, (size_t) kdim * 4));
+    FOK(wubu_vk_graph_rec_copy(g, vrawb, 0, hv, (size_t) 3 * kdim * 4, (size_t) kdim * 4));
+    FOK(wubu_vk_graph_rec_copy(g, xk, 0, dibk, (size_t) 3 * d * 4, (size_t) d * 4));
+    FOK(wubu_vk_graph_rec_copy(g, xv, 0, dibv, (size_t) 3 * d * 4, (size_t) d * 4));
+    wubu_vk_graph_rec_barrier(g);
+    FOK(wubu_vk_graph_rec_dynconv(g, hk, kcb, dibk, kpb, dwk, hkout, 4, kdim, d, NKV, 4));
+    FOK(wubu_vk_graph_rec_dynconv(g, hv, vcb, dibv, vpb, dwv, hvout, 4, kdim, d, NKV, 4));
+    wubu_vk_graph_rec_barrier(g);
+    FOK(wubu_vk_graph_rec_copy(g, hkout, (size_t) 3 * kdim * 4, kclip, 0, (size_t) kdim * 4));
+    wubu_vk_graph_rec_barrier(g);
+    FOK(wubu_vk_graph_rec_l2clip_tau(g, kclip, kclip, gpb, NKV, HD, 22.6274166f, 0, 0.0f, 1.0f));
+    FOK(wubu_vk_graph_rec_rmsnorm(g, hvout, (size_t) 3 * kdim * 4, 0, 0, hvout, (size_t) 3 * kdim * 4, HD, NKV, eps, 0));
+    wubu_vk_graph_rec_barrier(g);
+    /* relbias: bt(wrel, xq) -> rs; clip(tau) -> relbias -> bias buf */
+    FOK(wubu_vk_graph_rec_sumx(g, xq, 0, hsx_r, 0, 1, d));
+    wubu_vk_graph_rec_barrier(g);
+    FOK(wubu_vk_graph_rec_bt(g, tid_r, rows_r, ty_r, NH * DREL, d, xq, hsx_r, rsb));
+    wubu_vk_graph_rec_barrier(g);
+    FOK(wubu_vk_graph_rec_l2clip_tau(g, rsb, rcl, gpb, NH, DREL, cfg->rel_clip, 1, cfg->log_scale_alpha, cfg->log_scale_floor));
+    wubu_vk_graph_rec_barrier(g);
+    FOK(wubu_vk_graph_rec_relbias(g, rsb, Pb, biasb, NH, DREL, EXT));
+    wubu_vk_graph_rec_barrier(g);
+    /* io_out pack: [xq | q | k(hkout[3]) | v(hvout[3]) | bias] */
+    FOK(wubu_vk_graph_rec_copy(g, xq, 0, io_out, o_xq * 4, (size_t) d * 4));
+    FOK(wubu_vk_graph_rec_copy(g, qb, 0, io_out, o_q * 4, (size_t) qdim * 4));
+    FOK(wubu_vk_graph_rec_copy(g, kclip, 0, io_out, o_k * 4, (size_t) kdim * 4));
+    FOK(wubu_vk_graph_rec_copy(g, hvout, (size_t) 3 * kdim * 4, io_out, o_v * 4, (size_t) kdim * 4));
+    FOK(wubu_vk_graph_rec_copy(g, biasb, 0, io_out, o_bias * 4, (size_t) NH * EXT * 4));
+#undef FOK
+    if (!ok || !wubu_vk_graph_end(g)) return 0;
+    wubu_vk_graph_set_io(g, S->io_in_map, in_floats * 4, S->io_out_map, out_floats * 4);
+    return 1;
+}
+
+static int in2_full_span1(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
+                          int il, const float *h, const float *blocks, int n_blocks, const float *msgs,
+                          in2_kv_t *kv, int vvis, int pos,
+                          float **q_out, float **k_out, float **v_out, float **bias_out, float **sink_out, float **xq_out)
+{
+    const int d = cfg->d_model, NH = cfg->n_head, NKV = cfg->n_kv_head, HD = cfg->head_dim;
+    const int qdim = NH * HD, kdim = NKV * HD, EXT = 1024;
+    full_span_t *S = &g_full_span[il];   /* keyed by layer: fullseq vvis cycles per token, unlike sliding */
+    const int has_msgs = msgs != NULL;
+    if (S->state == 0) S->state = full_span_record(ctx, m, cfg, il, vvis, pos, n_blocks, has_msgs) ? 1 : 2;
+    if (S->state != 1 || S->has_msgs != has_msgs || S->n_blocks != n_blocks) return 0;
+    float *inm = S->io_in_map;
+    memcpy(inm, h, (size_t) d * 4);
+    memcpy(inm + d, blocks, (size_t) n_blocks * d * 4);
+    if (has_msgs) memcpy(inm + (size_t) d + (size_t) n_blocks * d, msgs, (size_t) 4 * d * 4);
+    S->gpb[0] = (uint32_t) pos;
+    /* dynconv history: previous 3 raw rows (same source the direct path prepends) */
+    const float *hkh = kv ? in2_kv_hist_k(kv, vvis, 3) : NULL;
+    const float *hvh = kv ? in2_kv_hist_v(kv, vvis, 3) : NULL;
+    if (hkh) memcpy(S->hk_map, hkh, (size_t) 3 * kdim * 4); else memset(S->hk_map, 0, (size_t) 3 * kdim * 4);
+    if (hvh) memcpy(S->hv_map, hvh, (size_t) 3 * kdim * 4); else memset(S->hv_map, 0, (size_t) 3 * kdim * 4);
+    if (!wubu_vk_graph_submit_io(S->g, inm)) return 0;
+    if (!wubu_vk_graph_poll_io(S->g, S->io_out_map)) return 0;
+    const size_t o_xq = 0, o_q = (size_t) d, o_k = (size_t) d + qdim, o_v = o_k + kdim, o_bias = o_v + kdim;
+    const size_t out_floats_ = o_bias + (size_t) NH * EXT;
+    float *qo = (float *) malloc((size_t) qdim * 4), *ko = (float *) malloc((size_t) kdim * 4);
+    float *xqo = (float *) malloc((size_t) d * 4);
+    float *vo = (float *) malloc((size_t) kdim * 4), *bo = (float *) malloc((size_t) NH * EXT * 4);
+    float *so = (float *) malloc((size_t) NH * 4), *xqt = (float *) malloc((size_t) d * 4);
+    if (!qo || !ko || !vo || !bo || !so || !xqt || !xqo) { free(qo); free(ko); free(vo); free(bo); free(so); free(xqt); free(xqo); return 0; }
+    memcpy(xqt, S->io_out_map + o_xq, (size_t) d * 4);
+    memcpy(xqo, S->io_out_map + o_xq, (size_t) d * 4);
+    memcpy(qo, S->io_out_map + o_q, (size_t) qdim * 4);
+    memcpy(ko, S->io_out_map + o_k, (size_t) kdim * 4);
+    memcpy(vo, S->io_out_map + o_v, (size_t) kdim * 4);
+    memcpy(bo, S->io_out_map + o_bias, (size_t) NH * EXT * 4);
+    /* sink from the graph-internal xq (host matvec, the sliding span's sib pattern) -- before any KV store,
+     * so a decline here still leaves the direct path untouched */
+    if (in2_matvec_nt(ctx, &m->layer[il].sink, xqt, 1, d, NH, so) != WUBU_INKLING2_OK) { free(qo); free(ko); free(vo); free(bo); free(so); free(xqt); free(xqo); return 0; }
+    free(xqt);
+    if (kv) {
+        in2_kv_store_raw(kv, vvis, S->kraw_map, S->vraw_map);
+        in2_kv_store_post_k(kv, vvis, pos, ko);
+        in2_kv_store_post_v(kv, vvis, pos, vo);
+    }
+    *q_out = qo; *k_out = ko; *v_out = vo; *bias_out = bo; *sink_out = so; *xq_out = xqo;
+    return 1;
+}
 
 int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
                        int il, float *h, int n_tok, int pos0, const float *blocks, int n_blocks,
@@ -88,13 +323,19 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
     }
 
     FP2(0); /* loads */
+    float *span_q = NULL, *span_k = NULL, *span_v = NULL, *span_bias = NULL, *span_sink = NULL, *span_xq = NULL;
+    int span_done = 0;
+    if (getenv("IN2_FULL_CB") && n_tok == 1 && !pos && kv && !getenv("IN2_KV_HIER_WIRE")
+        && !getenv("IN2_NO_FULL_KERNEL") && !getenv("IN2_QKV_FUSED") && !getenv("IN2_QNT") && !getenv("IN2_NO_GPU_ATTN"))
+        span_done = in2_full_span1(ctx, m, cfg, il, h, blocks, n_blocks, msgs, kv, vvis, POS(0),
+                                   &span_q, &span_k, &span_v, &span_bias, &span_sink, &span_xq);
     /* 1. three depth-mixed states per position (q, k, v inputs), then the message gates. */
     float *state = (float *)calloc((size_t)3 * ND, sizeof(float));
     if (!state) { free(qn); free(kn); free(vn); return WUBU_INKLING2_ERR_IO; }
     /* boundary: exclude the entry this layer's caller already appended (see the sliding layer) */
     const int n_attn = (cfg->attn_res_block > 0 && il % cfg->attn_res_block == 0)
                      ? n_blocks - 1 : n_blocks;
-    for (int t = 0; t < n_tok; ++t) {
+    for (int t = 0; !span_done && t < n_tok; ++t) {
         in2_mix(blocks, n_attn, n_tok * d, t * d, h + (size_t)t * d, arq, 3, d, eps,
                 state + (size_t)t * 3 * d);
     }
@@ -107,7 +348,7 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
     /* GATEW: the block that the 19.9 ms "mix+gate" bracket is mostly made of, timed on its own. It was never
      * separated from the mix, which is only 1.6 ms of that bracket (see MIXW). */
     const double _gw0 = in2_wall_now();
-    for (int sl = 0; sl < 3 && msgs; ++sl) {
+    for (int sl = 0; sl < 3 && msgs && !span_done; ++sl) {
         /* Borrowed: read-only message-gate weights. These were copied and freed per visit. */
         const float *dw = in2_tensor_borrow(ctx, &L->loop_down[sl]);
         const float *fw = in2_tensor_borrow(ctx, &L->loop_forget[sl]);
@@ -127,13 +368,14 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
       in2_gate_sec += in2_wall_now() - _gw0; ++in2_gate_n; }
 
     float *xq = (float *)calloc(ND, sizeof(float));
+    if (span_done && xq && span_xq) { memcpy(xq, span_xq, sizeof(float) * ND); free(span_xq); span_xq = NULL; }   /* step5 Wg reads host xq */
     float *xk = (float *)calloc(ND, sizeof(float));
     float *xv = (float *)calloc(ND, sizeof(float));
     if (!xq || !xk || !xv) {
         free(qn); free(kn); free(vn); free(state); free(xq); free(xk); free(xv);
         return WUBU_INKLING2_ERR_IO;
     }
-    if (!getenv("IN2_NO_GPU_NORM")) {
+    if (!span_done && !getenv("IN2_NO_GPU_NORM")) {
         float *_n3 = (float *)malloc(sizeof(float) * (size_t)3 * d);
         if (!_n3) { free(qn); free(kn); free(vn); free(state); free(xq); free(xk); free(xv); return WUBU_INKLING2_ERR_IO; }
         for (int t = 0; t < n_tok; ++t) {   /* one submit for q/k/v norms (3 weights, test_rmsnorm rmsnorm3 PASS) */
@@ -143,14 +385,14 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
             memcpy(xv + (size_t)t * d, _n3 + (size_t)2 * d, sizeof(float) * (size_t) d);
         }
         free(_n3);
-    } else for (int t = 0; t < n_tok; ++t) {
+    } else if (!span_done) for (int t = 0; t < n_tok; ++t) {
         const float *s = state + (size_t)t * 3 * d;
         in2_rmsnorm(s,         qn, d, eps, xq + (size_t)t * d);
         in2_rmsnorm(s + d,     kn, d, eps, xk + (size_t)t * d);
         in2_rmsnorm(s + 2 * d, vn, d, eps, xv + (size_t)t * d);
     }
 
-    if (il == 5 && getenv("IN2_DUMP_FULLQ")) {
+    if (!span_done && il == 5 && getenv("IN2_DUMP_FULLQ")) {
         /* the three depth-mixed states, their norms' outputs, and q - so the state->norm->q/k/v mapping
          * (an ordering assumption) can be checked rather than trusted */
         FILE *qf = fopen(getenv("IN2_DUMP_FULLQ"), "wb");
@@ -186,16 +428,16 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
     const unsigned short *Wq16 = (qkv_kernel || !w16on) ? NULL : in2_tensor_w16(ctx, &L->wq);
     const float *Wq = (qkv_kernel || Wq16) ? NULL : in2_tensor_borrow(ctx, &L->wq);   /* table-owned, never freed */
     float *qcl = in2_tensor_to_f32(ctx, &L->q_clip, NULL);
-    float *q = (float *)calloc((size_t)n_tok * qdim, sizeof(float));
+    float *q = span_done ? span_q : (float *)calloc((size_t)n_tok * qdim, sizeof(float));
     if ((!qkv_kernel && !Wq && !Wq16) || !q) { free(qn); free(kn); free(vn); free(state); free(xq); free(xk); free(xv);
                      free(qcl); free(q); return WUBU_INKLING2_ERR_IO; }
     const double _qt1 = qsplit ? in2_wall_now() : 0.0;
     /* The whole projection batch in ONE call instead of one call per token. The per-token form passes n0 = 1, so the
      * weight row is re-read for every position and no kernel can amortise it -- that is why prefill is flat in prompt
      * length. Gated (IN2_QNT) until measured against the per-token form on the same binary. */
-    const int q_batch = (qkv_kernel && !fuse3 && n_tok > 1 && getenv("IN2_QNT")) ? 1 : 0;
+    const int q_batch = (!span_done && qkv_kernel && !fuse3 && n_tok > 1 && getenv("IN2_QNT")) ? 1 : 0;
     if (q_batch) in2_matvec_nt(ctx, &L->wq, xq, n_tok, d, qdim, q);
-    for (int t = 0; t < n_tok; ++t) {
+    for (int t = 0; !span_done && t < n_tok; ++t) {
         float *qt = q + (size_t)t * qdim;
         if (fuse3) continue;   /* in2_matvec_nt3 below does wq, then clip+tau, in the same region as wk/wv */
         if (q_batch) { /* computed above for the whole batch */ }
@@ -244,11 +486,11 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
     float *vraw = (float *)calloc((size_t)n_tok * kdim, sizeof(float));
     float *kt = (float *)calloc((size_t)n_tok * kdim, sizeof(float));
     float *vt = (float *)calloc((size_t)n_tok * kdim, sizeof(float));
-    float *k = (float *)calloc((size_t)n_tok * kdim, sizeof(float));
-    float *v = (float *)calloc((size_t)n_tok * kdim, sizeof(float));
+    float *k = span_done ? span_k : (float *)calloc((size_t)n_tok * kdim, sizeof(float));
+    float *v = span_done ? span_v : (float *)calloc((size_t)n_tok * kdim, sizeof(float));
     int rc = WUBU_INKLING2_OK;
-    if ((!qkv_kernel && ((!Wk && !Wk16) || (!Wv && !Wv16))) || !kc || !vc || !kp || !vp || !kraw || !vraw || !kt || !vt || !k || !v) rc = WUBU_INKLING2_ERR_IO;
-    if (rc == WUBU_INKLING2_OK) {
+    if (!span_done && ((!qkv_kernel && ((!Wk && !Wk16) || (!Wv && !Wv16))) || !kc || !vc || !kp || !vp || !kraw || !vraw || !kt || !vt || !k || !v)) rc = WUBU_INKLING2_ERR_IO;
+    if (!span_done && rc == WUBU_INKLING2_OK) {
         for (int t = 0; t < n_tok; ++t) {
             if (fuse3) break;   /* done below with wq in one region */
             if (qkv_kernel) {   /* wk+wv one deferred submit (serial loop; bt ctx is not OMP-safe) */
@@ -371,6 +613,7 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
     float *bias_all = NULL, *gpuKs = NULL, *gpuVs = NULL;
     if (gpu_attn && rc == WUBU_INKLING2_OK) {
         bias_all = (float *)malloc(sizeof(float) * (size_t) n_tok * NH * EXT);
+        if (span_done && bias_all) { memcpy(bias_all, span_bias, sizeof(float) * (size_t) n_tok * NH * EXT); free(span_bias); span_bias = NULL; }
         gpuKs = (float *)malloc(sizeof(float) * 4096u * (size_t) kdim);
         gpuVs = (float *)malloc(sizeof(float) * 4096u * (size_t) kdim);
         if (!bias_all || !gpuKs || !gpuVs) in2_stinky_die("fullseq:attn_scratch", il);
@@ -493,6 +736,7 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
         }
     }
 
+    if (span_done && sink) { memcpy(sink, span_sink, sizeof(float) * (size_t) n_tok * NH); free(span_sink); span_sink = NULL; }
     if (gpu_attn && rc == WUBU_INKLING2_OK) {
         for (int t = 0; t < n_tok; ++t) {
             const int gp = POS(t);
@@ -614,6 +858,7 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
     free(qn); free(kn); free(vn); free(state); free(xq); free(xk); free(xv);
     free(qcl); free(q);   /* Wk/Wv/kc/vc/kp/vp are borrowed from the dequant cache, not owned here */
     free(kraw); free(vraw); free(kt); free(vt); free(k); free(v);
+    free(span_bias); free(span_sink); free(span_xq);
     free(rcl); free(P); free(rs); free(bias); free(sink);
     free(logit); free(alpha); free(attn_out); free(gate); free(ao); free(bias_all); free(gpuKs); free(gpuVs);
     free(pc); free(res); free(fq); free(mixed); free(fn); free(moein); free(moeout); free(pm); free(mo);
