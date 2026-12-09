@@ -503,7 +503,9 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
      * call site, and that combination measures 2.60 tok/s against 8.13 -- so the head's win was never available
      * without the rest of the tree's slower kernel lane coming with it. The head is ~489 MB of Q8_0 read every token
      * (the largest single read in the model) against a 1.85 GB float copy through in2_matvec on the fallback. */
-    if ((getenv("IN2_FAST") || getenv("IN2_HEAD_KERNEL")) && !getenv("IN2_NOFAST") && !getenv("IN2_HEAD_EXACT")) {
+    /* GPU-or-die (user order): the Q8_0 kernel head is DEFAULT (in2_matvec_quant crash-gates inside);
+     * IN2_HEAD_EXACT / IN2_NOFAST keep the exact-float CPU oracle reachable. */
+    if (!getenv("IN2_NOFAST") && !getenv("IN2_HEAD_EXACT")) {
         gguf_tensor_info *oinfo = NULL;
     in2_ph3_begin();
         if (wubu_inkling2_global_tensor(ctx, "output.weight", &oinfo) == 1 && oinfo) {
@@ -667,6 +669,7 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
         }
     in2_ph3_end();
     }
+    if (!head_done && !getenv("IN2_HEAD_EXACT")) in2_stinky_die("model:lm_head", -1);
     if (!head_done) {
         /* The default lane used to fall through to this: materialise the WHOLE unembed matrix, then one serial
          * in2_matvec over 201024 rows. Measured 0.698 s of a 3.0 s token -- 23% of the step, on the serial tail,
