@@ -184,6 +184,10 @@ int wubu_vk_graph_rec_attn2_prewo(vk_graph_t *g, int64_t tid_q, const void *rows
 /* Append-form bt quantized matvec into open graph CB (entry-bound). */
 int wubu_vk_graph_rec_bt(vk_graph_t *g, int64_t tid, const void *rows, int ty, int n_rows, int n_in,
                          uint64_t xb, uint64_t sb, uint64_t yb);
+/* conv_stream decode record (slice 7b): append x to ring slot gp%cap, then ring-conv
+ * (in2_conv_one semantics). Declines when cap < k. Residual rule is the caller's (rec_addvec). */
+int wubu_vk_graph_rec_conv_stream(vk_graph_t *g, uint64_t xb, uint64_t ringb, uint64_t wb, uint64_t ob,
+                                  int gp, int cap, int channels, int k);
 #endif /* WUBU_VK_LANE_H */
 
 /* Q2_0 (ggml type 42) down projection: n experts, one f32 activation each, results written into ys[i]. Returns 0 on

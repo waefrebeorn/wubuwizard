@@ -2272,6 +2272,7 @@
   "tools/test_vk_graph_attn.c": 57,
   "tools/test_vk_graph_attn2.c": 142,
   "tools/test_vk_graph_attn2x.c": 72,
+  "tools/test_vk_graph_convstream.c": 90,
   "tools/test_vk_graph_dn.c": 56,
   "tools/test_vk_graph_dynconv.c": 86,
   "tools/test_vk_graph_guact.c": 58,
@@ -2367,5 +2368,5 @@
   "tools/wubu_tokenc.c": 106,
   "tools/wubu_train_cli.c": 613
  },
- "total": 287217
+ "total": 287307
 }

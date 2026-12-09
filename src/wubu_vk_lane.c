@@ -5427,6 +5427,38 @@ int wubu_vk_graph_rec_copy(vk_graph_t *g, uint64_t sb_, uint64_t soff, uint64_t 
     return 1;
 }
 
+/* Graph conv_stream decode record (slice 7b): the post-attn/post-mlp step of
+ * in2_layer_sliding for ONE token -- in2_conv_one over [hist3, x] with the
+ * 4-tap depthwise conv, then the caller applies the residual rule
+ * (res = h+conv, or conv alone at a block boundary) via rec_addvec.
+ * Append-first is equivalent to the CPU hist3+xrow form only when the ring
+ * holds at least k taps: the appended slot gp%cap is a tap source only for
+ * the current row, and no tap gp-k+1..gp-1 shares that slot when cap >= k.
+ * cap < k is declined rather than silently clobbering the oldest tap.
+ * gp is baked per record: re-record when the position advances. */
+int wubu_vk_graph_rec_conv_stream(vk_graph_t *g, uint64_t xb_, uint64_t ringb_, uint64_t wb_, uint64_t ob_,
+                                  int gp, int cap, int channels, int k)
+{
+    if (!g || !g->cb || !sr_ready()) return 0;
+    if (cap <= 0 || gp < 0 || channels <= 0 || channels > 8192 || k <= 0 || k > 16 ||
+        cap < k || (size_t) cap * (size_t) channels > (size_t) WUBU_STAGE_ELEMS ||
+        (size_t) channels * (size_t) k > (size_t) 131072) return 0;
+    { VkBufferCopy ca = { 0, (VkDeviceSize)(gp % cap) * (VkDeviceSize) channels * 4u, (VkDeviceSize) channels * 4u };
+      vkCmdCopyBuffer(g->cb, (VkBuffer)(uintptr_t) xb_, (VkBuffer)(uintptr_t) ringb_, 1, &ca);
+      VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+      mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+      vkCmdPipelineBarrier(g->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL); }
+    VkDescriptorSet ds;
+    if (!graph_ds_alloc(g, SR.dsl, &ds)) return 0;
+    { VkBuffer bufs[3] = { (VkBuffer)(uintptr_t) ringb_, (VkBuffer)(uintptr_t) wb_, (VkBuffer)(uintptr_t) ob_ }; graph_ds_write(ds, bufs, 3); }
+    struct { uint32_t channels, k, gp, cap; } pc = { (uint32_t) channels, (uint32_t) k, (uint32_t) gp, (uint32_t) cap };
+    vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, SR.pipe);
+    vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, SR.pl, 0, 1, &ds, 0, NULL);
+    vkCmdPushConstants(g->cb, SR.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc);
+    vkCmdDispatch(g->cb, (uint32_t) ((channels + VK_LANE_CONV_WG - 1) / VK_LANE_CONV_WG), 1u, 1u);
+    return 1;
+}
+
 static int wubu_vk_act_inner(const float *gu, const float *sc, int n, int n_exps, int stride, float *out);
 int wubu_vk_act(const float *gu, const float *sc, int n, int n_exps, int stride, float *out)
 {
