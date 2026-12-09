@@ -2269,3 +2269,14 @@ parallelism or far-ahead prediction (predict N tokens ahead via router-matrix ex
 on host -- router is cheap; predicted ids from current x through NEXT layer's router before
 attention? same-layer pre-attention prediction per arXiv:2511.10676 is the documented fix).
 Code kept env-gated IN2_MOE_PF; default off.
+
+## 2026-12-09 PF root cause: headroom gate refuses steady-state prefetch (by design)
+IN2_MOE_PF enqueues nothing at steady state: wubu_vk_iq_prefetch headroom gate requires
+pool0/resident headroom >= 3x file-size estimate, but the 4096MB slab tier is saturated
+(working set ~8.9GB) -- measured 2026-12-07 that unconditional prefetch cycle-evicts and
+erases its own overlap win (17 re-packs/token). Multi-thread workers (IN2_PF_THREADS,
+ring 64->256) implemented and harmless, but with the gate closed PF remains a no-op at
+steady state (flushes/uploads/census identical across 1 vs 4 workers). Real lever is
+admission/capacity, not prefetch: streaming-mode slab dispatch (host-visible staging read
+directly by gather copy) for predicted-cold experts, or pinning hot experts against
+eviction. Recorded; PF stays env-gated off.

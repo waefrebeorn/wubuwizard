@@ -1760,7 +1760,7 @@ static entry *cache_upload_iq(int64_t id, const void *rows, int ty, int n_rows, 
  * measured 2026-12-07: on-thread prefetch lost 43s vs 6.5s split-only). One process-lifetime
  * detached thread drains a 64-deep ring; rows pointers are mmap-stable. Drops when full. */
 typedef struct { int64_t id; const void *rows; int ty, n_rows, n_in; } pf_job_t;
-static pf_job_t g_pfq[64];
+static pf_job_t g_pfq[256];
 static int g_pf_head, g_pf_tail, g_pf_count, g_pf_started;
 static pthread_mutex_t g_pf_mtx = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_pf_cv = PTHREAD_COND_INITIALIZER;
@@ -1771,7 +1771,7 @@ static void *pf_worker(void *arg)
         pthread_mutex_lock(&g_pf_mtx);
         while (!g_pf_count) pthread_cond_wait(&g_pf_cv, &g_pf_mtx);
         pf_job_t job = g_pfq[g_pf_head];
-        g_pf_head = (g_pf_head + 1) & 63; --g_pf_count;
+        g_pf_head = (g_pf_head + 1) & 255; --g_pf_count;
         pthread_mutex_unlock(&g_pf_mtx);
         cache_upload_iq_async(job.id, job.rows, job.ty, job.n_rows, job.n_in, 1);
     }
@@ -1783,14 +1783,17 @@ static int prefetch_enqueue(int64_t id, const void *rows, int ty, int n_rows, in
     if (!g_pf_started) {
         pthread_t th; pthread_attr_t at;
         pthread_attr_init(&at); pthread_attr_setdetachstate(&at, PTHREAD_CREATE_DETACHED);
-        if (pthread_create(&th, &at, pf_worker, NULL) != 0) { pthread_mutex_unlock(&g_pf_mtx); return 0; }
+        const char *nte = getenv("IN2_PF_THREADS"); const int nw = nte ? atoi(nte) : 1;
+        int started = 0;
+        for (int i2 = 0; i2 < nw; ++i2) { if (pthread_create(&th, &at, pf_worker, NULL) == 0) ++started; }
         pthread_attr_destroy(&at);
+        if (!started) { pthread_mutex_unlock(&g_pf_mtx); return 0; }
         g_pf_started = 1;
     }
-    if (g_pf_count >= 64) { pthread_mutex_unlock(&g_pf_mtx); return 0; }
+    if (g_pf_count >= 256) { pthread_mutex_unlock(&g_pf_mtx); return 0; }
     g_pfq[g_pf_tail].id = id; g_pfq[g_pf_tail].rows = rows; g_pfq[g_pf_tail].ty = ty;
     g_pfq[g_pf_tail].n_rows = n_rows; g_pfq[g_pf_tail].n_in = n_in;
-    g_pf_tail = (g_pf_tail + 1) & 63; ++g_pf_count;
+    g_pf_tail = (g_pf_tail + 1) & 255; ++g_pf_count;
     pthread_cond_signal(&g_pf_cv);
     pthread_mutex_unlock(&g_pf_mtx);
     return 1;
