@@ -1638,3 +1638,23 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
   residency = lane cache OK, device router EXISTS, pool-overlap n/a (our step8 is GPU
   immediates, no CPU pool to overlap). Remaining honest gaps: CB-body kernel parity,
   full-layer graphs, sinkdot+presubmit, ty22 guact (blk16/20/21/23), Qwen4 lane.
+
+### 2026-12-09 CB-body phase profile (Strata source re-read; FDR on T6 root-cause claim)
+- Strata session.cpp/layer.cpp @3c18849 RE-READ: residual R device-resident (bb.R), pre graph
+  ends at router+doorbell (+shared expert launched AFTER ring, overlaps host pool), post combines.
+  Per-token host work = stage_token (pos/step ints -> pinned, in-graph copies) + pool. ZERO
+  activation host fills. Their graphs capture the SAME kernels immediates use (stream capture).
+- Local CB phase profile @128 (IN2_PERF PHASEBOTH, slide ms/tok):
+  IMM steps1-5 (attn ensemble bt-defer) = 7.54+4.69+2.38+3.20+7.01 = 24.8ms/tok (551us/visit);
+  CB phase[6] (arm span incl poll wait) = 40.6ms/tok (902us/visit, 45 CB visits).
+  CB penalty +22.7ms/tok forward (112.0 vs 89.3) is ALL attn path; step8 dn timers equal (79 vs 75).
+- FDR: earlier GAP claim "CB exec 822us vs immediates 310us" used wrong immediates comparator.
+  attnseg_real gate now times BOTH: graph 771us vs naive immediates 3050us (graph 4x FASTER).
+  Engine IMM attn is bt-defer ensemble (~551us), NOT naive immediates. CB body still loses to
+  bt ensemble by ~200-350us/visit. Legs: snap_msg prewo+msg segment = 233us (cbbench GP100:
+  CB 324 vs naive IMM 2271); full attnseg (wo+convseg+stores) = 717us. wo leg suspected:
+  CB body wo = rec_bt+dot1 vs IMM wo = gemm_m-class matvec. relb already covers msg passes
+  (record passes use_relb both variants); remaining host fills small (sib/hb/msgm ~15KB).
+- NEXT (kernel parity, Strata shape = same kernels in graph as immediates): rec_dense_m recorded
+  gemm_m-class dense projection legs (clone rec_dn shape, n_exps=1) gated vs immediates at engine
+  dims, then graph_attn2_body env-gated leg swap for q/k/v/wo. Sinkdot (device sink leg) after.

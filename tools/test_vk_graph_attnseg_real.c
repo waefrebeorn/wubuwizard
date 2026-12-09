@@ -167,6 +167,28 @@ int main(void)
       printf("nonfinite=%d\n",nb);
       { double t0=now_us(); for(int i=0;i<50;i++) if(wubu_vk_graph_replay_io(gp,x1,gout1)!=1){printf("FAIL timed\n");return 1;}
         printf("TIMING graph attnseg_real %.1f us/op\n",(now_us()-t0)/50.0); }
+      { double t1=now_us(); for(int rep=0;rep<50;rep++){
+        const float *x = rep?x2:x1; float *y = rep?y2:y1;
+        if (wubu_vk_rmsnorm(x,nw,NIN,1e-5f,act,1)!=1) { printf("FAIL imm rms\n"); return 1; }
+        if (wubu_vk_matvec(TQ,rq,TY,QDIM,NIN,act,q)!=1) { printf("FAIL imm wq\n"); return 1; }
+        if (wubu_vk_l2clip(q,qcl,NH,HD,22.6274166f,1,q)!=1) { printf("FAIL imm qclip\n"); return 1; }
+        if (wubu_vk_matvec(TK,rk,TY,KDIM,NIN,act,krow)!=1) { printf("FAIL imm wk\n"); return 1; }
+        if (wubu_vk_matvec(TV,rv,TY,KDIM,NIN,act,vrow)!=1) { printf("FAIL imm wv\n"); return 1; }
+        memcpy(Kh+(size_t)slot*KDIM,krow,sizeof(float)*KDIM);
+        memcpy(Vh+(size_t)slot*KDIM,vrow,sizeof(float)*KDIM);
+        if (wubu_vk_shortconv_ring(Kh,CAP,GP,KDIM,kcw,CONVK,kc)!=1) { printf("FAIL imm sck\n"); return 1; }
+        if (wubu_vk_l2clip(kc,NULL,NKV,HD,22.6274166f,1,kc)!=1) { printf("FAIL imm kclip\n"); return 1; }
+        memcpy(Kring+(size_t)slot*KDIM,kc,sizeof(float)*KDIM);
+        if (wubu_vk_shortconv_ring(Vh,CAP,GP,KDIM,vcw,CONVK,vc)!=1) { printf("FAIL imm scv\n"); return 1; }
+        if (wubu_vk_rmsnorm(vc,NULL,HD,1e-5f,vc,NKV)!=1) { printf("FAIL imm vrms\n"); return 1; }
+        memcpy(Vring+(size_t)slot*KDIM,vc,sizeof(float)*KDIM);
+        if (wubu_vk_attn_ring(q,Kring,Vring,bias,sink,NH,HD,KDIM,GP-JLO+1,NH/NKV,GP,JLO,1024,CAP,attnout)!=1) { printf("FAIL imm attn\n"); return 1; }
+        if (wubu_vk_matvec(TO,ro,TY,NROWS_O,QDIM,attnout,y)!=1) { printf("FAIL imm wo\n"); return 1; }
+        memcpy(Cring+(size_t)SLOTC*NIN,y,sizeof(float)*NIN);
+        if (wubu_vk_shortconv_ring(Cring,CAPC,GP,NIN,cw,CONVK2,cov)!=1) { printf("FAIL imm convseg\n"); return 1; }
+    }
+      printf("TIMING imm attnseg_real %.1f us/op\n",(now_us()-t1)/50.0); }
+
       if(!e1||!e2||nb){printf("RESULT FAIL\n");return 1;}
       printf("RESULT PASS\n"); return 0;
     }
