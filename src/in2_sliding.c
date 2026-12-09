@@ -1251,7 +1251,17 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
         }
         free(g_k);
     } else {
-        for (int t = 0; t < n_tok; ++t) {
+        /* no-msgs xn skip: CB no-msgs entry with relb+sinkbt in-graph needs no host xn (mirror of skip_xn) */
+        {
+            static int cb_on_nm = -1;
+            if (cb_on_nm < 0) cb_on_nm = !getenv("IN2_NO_LAYER_CB");
+            const int vvis_nm = g_visit;
+            if (cb_on_nm && !getenv("IN2_NO_SKIP_XN") && n_tok == 1 && !pos && g_kv && g_kv2 && vvis_nm >= 0 && vvis_nm < 128) {
+                in2_layer_cb_t *Enm = &g_layer_cb[vvis_nm];
+                if (Enm->state == 1 && Enm->visit == vvis_nm && Enm->msgm == NULL && Enm->relb && Enm->sinkbt) skip_xn = 1;
+            }
+        }
+        for (int t = 0; t < n_tok && !skip_xn; ++t) {
             in2_rmsnorm(mixh + (size_t)t * d, an, d, eps, xn + (size_t)t * d);
             memcpy(xkk + (size_t)t * d, xn + (size_t)t * d, sizeof(float) * d);
             memcpy(xvv + (size_t)t * d, xn + (size_t)t * d, sizeof(float) * d);
@@ -1357,6 +1367,13 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
                 }
                 /* carved scratch: not freed per visit (7g-h) */
             }
+        }
+    }
+    if (!cb_done && skip_xn && !msgs) {   /* CB replay failed after no-msgs skip: late-fill xn/xkk/xvv */
+        for (int t = 0; t < n_tok; ++t) {
+            in2_rmsnorm(mixh + (size_t)t * d, an, d, eps, xn + (size_t)t * d);
+            memcpy(xkk + (size_t)t * d, xn + (size_t)t * d, sizeof(float) * d);
+            memcpy(xvv + (size_t)t * d, xn + (size_t)t * d, sizeof(float) * d);
         }
     }
     if (!cb_done && slot0only && msgs) {   /* CB replay failed after slot0-only phase A: complete slots 1/2 now */

@@ -2214,3 +2214,9 @@ sinkbt flipped default-on (escape IN2_NO_CB_SINKBT): alone it was +152 (uploads,
 bt-batched marginal ~0), with skip_xn net -2528 @64 (msggate 1400 + norm 1340 saved).
 @512 verify + escape text-identical. Remaining: no-msgs else-branch xn norm (sliding:1251,
 in2_rmsnorm helper) -- same skip applies if CB no-msgs entry relb&&sinkbt (not yet wired).
+
+## 2026-12-09 no-msgs skip_xn LANDED (27851 -> 26512 @64; @512 6.14 tok/s)
+Else-branch xn norm (sliding:1251 helper rmsnorm, ~13/tok non-core visits) skipped when CB
+no-msgs entry (msgm==NULL) has relb+sinkbt; late-fill before direct path if replay fails.
+Escape IN2_NO_SKIP_XN text-identical; gates PASS. Census ladder @64: 35547 -> 33915 (prepNM/
+fprepNM) -> 30379 (multishape seg1) -> 27851 (skip_xn msgs) -> 26512 (skip_xn no-msgs).
