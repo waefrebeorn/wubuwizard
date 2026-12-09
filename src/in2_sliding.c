@@ -7,6 +7,7 @@
 #define _GNU_SOURCE 1
 #include "in2_fwd_internal.h"
 int wubu_vk_rmsnorm(const float *x, const float *w, int n, float eps, float *out, int rows);
+int wubu_vk_l2clip(const float *x, const float *scale, int nh, int hd, float thr, int rows, float *out);
 int wubu_vk_attn_win(const float *q, const float *K, const float *V, const float *bias, const float *sink, int nh, int hd, int kdim, int nkey, int kvh_stride, int gp, int jlo, int ext, float *out);
 void in2_stinky_die(const char *site, int ty);
 #include <stdio.h>
@@ -1237,34 +1238,9 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
         FILE *pf = fopen(getenv("IN2_DUMP_Q_PRE"), "wb");
         if (pf) { fwrite(q, sizeof(float), (size_t)n_tok * qdim, pf); fclose(pf); }
     }
-    const double _qc0 = in2_now();
-    for (int t = 0; t < n_tok; ++t)
-        in2_l2_clip(q + (size_t)t * qdim, qcl, NH, HD, 22.6274166f);
-    if (omp_get_thread_num() == 0) g_q_clip += in2_now() - _qc0;
-    if (omp_get_thread_num() == 0 && getenv("IN2_KV_HIER_QCMP")) {   /* G16 probe: hand the shadow this visit's last-token query */
-        in2_kv_hier_set_query(q + (size_t) (n_tok - 1) * (size_t) qdim, qdim, HD, NH, vvis);
-    }
-    /* The layer used to be hardcoded to 1, which made the q seam unmeasurable at the one layer that matters:
-     * layer 0 is where the layer-wise comparison says the 1% gap is born. IN2_DUMP_QLAYER picks it; the
-     * default stays 1 so every recorded run keeps meaning what it meant. */
-    /* IN2_DUMP_QDIR=<dir>: post-clip q per (layer, visit), appended across calls, in the oracle's own vocabulary
-     * (`blk.<V>.q`, shape [tokens, heads, head_dim]). IN2_DUMP_Q above overwrites a single file, so it only ever
-     * kept the last forward -- unusable for a per-pass, per-token comparison, which is exactly what the layer-6
-     * decode question needs. */
-    if (getenv("IN2_DUMP_QDIR")) {
-        char pq[600];
-        snprintf(pq, sizeof pq, "%s/blk.%d.v%d.q.bin", getenv("IN2_DUMP_QDIR"), il, vvis);
-        FILE *qf = fopen(pq, "ab");
-        if (qf) { fwrite(q, sizeof(float), (size_t)n_tok * qdim, qf); fclose(qf); }
-    }
-    if (il == (getenv("IN2_DUMP_QLAYER") ? atoi(getenv("IN2_DUMP_QLAYER")) : 1) && getenv("IN2_DUMP_Q")) {
-        FILE *qf = fopen(getenv("IN2_DUMP_Q"), "wb");
-        if (qf) {
-            fwrite(xn, sizeof(float), (size_t)n_tok * d, qf);        /* attn-normed input */
-            fwrite(q,  sizeof(float), (size_t)n_tok * qdim, qf);     /* post-clip q */
-            fclose(qf);
-        }
-    }
+    /* q clip MERGED with k clip at the k point below (one submit instead of two; same thr/scale
+     * semantics: concat [q(NH*HD, qcl), k(NKV*HD, scale=1)] -> l2clip(NH+NKV) -> scatter back).
+     * The post-clip diagnostics (QCMP probe, QDIR/DUMP_Q dumps) relocated to after that clip. */
 
     TKPH(1);
     /* 3. k, v: project, static short conv, then bare L2 clip (k) / unweighted rms (v). */
@@ -1323,7 +1299,24 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
         }
         for (int t = 0; t < n_tok; ++t) {
             memcpy(k + (size_t)t * kdim, kt + (size_t)t * kdim, sizeof(float) * kdim);
-            in2_l2_clip(k + (size_t)t * kdim, NULL, NKV, HD, 22.6274166f);
+            {   /* merged q+k clip (see q point above): one submit; escape falls back to the pair */
+                static __thread float *_mcat = NULL, *_mscale = NULL; static __thread int _mcap = 0;
+                const int tot_h = NH + NKV;
+                if (!getenv("IN2_NO_GPU_CLIP") && tot_h <= 64 && qcl) {
+                    const int need = tot_h * HD;
+                    if (need > _mcap) { free(_mcat); free(_mscale); _mcat = (float *)malloc(sizeof(float)*(size_t)need); _mscale = (float *)malloc(sizeof(float)*(size_t)need); _mcap = (_mcat && _mscale) ? need : 0; }
+                    if (_mcat && _mscale) {
+                        float *qr = q + (size_t)t * qdim, *kr = k + (size_t)t * kdim;
+                        memcpy(_mcat, qr, sizeof(float)*(size_t)NH*HD);
+                        memcpy(_mcat + NH*HD, kr, sizeof(float)*(size_t)NKV*HD);
+                        memcpy(_mscale, qcl, sizeof(float)*(size_t)NH*HD);
+                        for (int u = NH*HD; u < need; ++u) _mscale[u] = 1.0f;
+                        if (!wubu_vk_l2clip(_mcat, _mscale, tot_h, HD, 22.6274166f, 1, _mcat)) in2_stinky_die("sliding:qk_clip_merged", il);
+                        memcpy(qr, _mcat, sizeof(float)*(size_t)NH*HD);
+                        memcpy(kr, _mcat + NH*HD, sizeof(float)*(size_t)NKV*HD);
+                    } else { in2_l2_clip(q + (size_t)t * qdim, qcl, NH, HD, 22.6274166f); in2_l2_clip(k + (size_t)t * kdim, NULL, NKV, HD, 22.6274166f); }
+                } else { in2_l2_clip(q + (size_t)t * qdim, qcl, NH, HD, 22.6274166f); in2_l2_clip(k + (size_t)t * kdim, NULL, NKV, HD, 22.6274166f); }
+            }
             if (g_kv) {
                 const int gp = g_kv_pos + t, vis = vvis;
                 in2_kv_store_post_k(g_kv, vis, gp, k + (size_t)t * kdim);
@@ -1338,6 +1331,31 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
                 in2_kv_store_post_v(g_kv, vvis, g_kv_pos + t, row);
             }
         }
+        /* (relocated post-q-clip diagnostics: merged clip above keeps them post-clip) */
+    if (omp_get_thread_num() == 0 && getenv("IN2_KV_HIER_QCMP")) {   /* G16 probe: hand the shadow this visit's last-token query */
+        in2_kv_hier_set_query(q + (size_t) (n_tok - 1) * (size_t) qdim, qdim, HD, NH, vvis);
+    }
+    /* The layer used to be hardcoded to 1, which made the q seam unmeasurable at the one layer that matters:
+     * layer 0 is where the layer-wise comparison says the 1% gap is born. IN2_DUMP_QLAYER picks it; the
+     * default stays 1 so every recorded run keeps meaning what it meant. */
+    /* IN2_DUMP_QDIR=<dir>: post-clip q per (layer, visit), appended across calls, in the oracle's own vocabulary
+     * (`blk.<V>.q`, shape [tokens, heads, head_dim]). IN2_DUMP_Q above overwrites a single file, so it only ever
+     * kept the last forward -- unusable for a per-pass, per-token comparison, which is exactly what the layer-6
+     * decode question needs. */
+    if (getenv("IN2_DUMP_QDIR")) {
+        char pq[600];
+        snprintf(pq, sizeof pq, "%s/blk.%d.v%d.q.bin", getenv("IN2_DUMP_QDIR"), il, vvis);
+        FILE *qf = fopen(pq, "ab");
+        if (qf) { fwrite(q, sizeof(float), (size_t)n_tok * qdim, qf); fclose(qf); }
+    }
+    if (il == (getenv("IN2_DUMP_QLAYER") ? atoi(getenv("IN2_DUMP_QLAYER")) : 1) && getenv("IN2_DUMP_Q")) {
+        FILE *qf = fopen(getenv("IN2_DUMP_Q"), "wb");
+        if (qf) {
+            fwrite(xn, sizeof(float), (size_t)n_tok * d, qf);        /* attn-normed input */
+            fwrite(q,  sizeof(float), (size_t)n_tok * qdim, qf);     /* post-clip q */
+            fclose(qf);
+        }
+    }
         /* IN2_DUMP_QDIR also receives k and v (post-clip / post-rms, the oracle's `blk.<V>.k` and `.v`). The point of
          * dumping them: q matched the reference to 2.4e-07 on the very rows where the layer's output is wrong, so the
          * divergence is k, v, attention or ffn -- and k/v are the pair computed by two different code paths depending
