@@ -2312,3 +2312,11 @@ No code defects found by this sweep; census/wall unchanged.
 (all :1) confirm no span declines after long prefill. Decode rate unaffected by context
 length at this scale; prefill is the wall (sequential 1-token forwards, spans decline nt>1
 by design -- batched prefill measured slower/bit-divergent earlier).
+
+## 2026-12-09 batched prefill re-probe -- sequential is the fast path (spans)
+90-word prompt + 32 gen: sequential 19.0s vs IN2_NO_PREFILL_SEQ=1 batched 21.2s, GEN
+identical (echo). Batched remains slower: spans are n_tok==1-guarded, so batched falls to
+discrete submits (~700+/token) while sequential replays decode spans (~414/token). The
+earlier dump-level bit divergence (max|d| 0.757) does not flip greedy output here, but with
+no speed win there is no reason to fix it. Prefill acceleration would require nt>1 span
+recordings (per-nt-size graphs) -- effort/reward unfavorable vs sequential-span reuse.
