@@ -2320,3 +2320,9 @@ discrete submits (~700+/token) while sequential replays decode spans (~414/token
 earlier dump-level bit divergence (max|d| 0.757) does not flip greedy output here, but with
 no speed win there is no reason to fix it. Prefill acceleration would require nt>1 span
 recordings (per-nt-size graphs) -- effort/reward unfavorable vs sequential-span reuse.
+
+## 2026-12-09 upload id audit -- compulsory misses, no thrash
+VKUPLOAD now prints id (IN2_VK_STATS). @128: 4337 uploads, 4145 distinct ids, 156 ids
+repeat (max 4x). Uploads are working-set growth (first-touch slabs across layers/tys),
+not evict-reupload cycles. @512 evictions (3044) lag uploads (7215) because resident
+budget ~7.4GB absorbs most growth; miss rate ~3.5% of touches. No upload-path defect.

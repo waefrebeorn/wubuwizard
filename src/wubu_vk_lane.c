@@ -1430,7 +1430,7 @@ static entry *stage_finish(int64_t id, int ty, int n_rows, int n_in, int nblk,
     if (g_up_fault) { e = NULL; goto done; }   /* batch never landed: fail the entry (he freed at done) */
     L.upload_s += vk_now() - t0;
     if (getenv("IN2_VK_STATS"))
-        fprintf(stderr, "VKUPLOAD ty=%d %.1f MB in %.0f ms (%.2f GB/s)\n", ty, (double) (wbytes + sbytes) / 1e6,
+        fprintf(stderr, "VKUPLOAD id=%lld ty=%d %.1f MB in %.0f ms (%.2f GB/s)\n", (long long) id, ty, (double) (wbytes + sbytes) / 1e6,
                 (vk_now() - t0) * 1e3, (double) (wbytes + sbytes) / (vk_now() - t0 + 1e-9) / 1e9);
     L.uploads++;
     /* hive_alloc_entry already counted this slot */
