@@ -14,6 +14,7 @@
 #include <math.h>
 #include <omp.h>
 #include "wubu_wall.h"
+int wubu_vk_rmsnorm(const float *x, const float *w, int n, float eps, float *out, int rows);
 
 /* Three pieces, timed separately: the bank copy, the per-block RMS norm, and the dots. Two fix attempts (threads,
  * simd) moved the bracket by nothing, so the next step is to find out which of the three owns the 0.5 ms a visit. */
@@ -32,7 +33,8 @@ void in2_mix(const float *blocks, int n_blocks, int block_stride, int pos_off,
     for (int i = 0; i < n_blocks; ++i)
         memcpy(st + (size_t)i * d, blocks + (size_t)i * block_stride + pos_off, sizeof(float) * d);
     memcpy(st + (size_t)n_blocks * d, partial, sizeof(float) * d);
-    for (int i = 0; i < n; ++i) in2_rmsnorm_unweighted(st + (size_t)i * d, d, eps, nr + (size_t)i * d);
+    if (!getenv("IN2_NO_GPU_NORM")) { if (!wubu_vk_rmsnorm(st, NULL, d, eps, nr, n)) in2_stinky_die("layer:stream_norms", -1); }
+    else for (int i = 0; i < n; ++i) in2_rmsnorm_unweighted(st + (size_t)i * d, d, eps, nr + (size_t)i * d);
 
     const double _mt1 = in2_now();
     const float inv = 1.0f / sqrtf((float)d);

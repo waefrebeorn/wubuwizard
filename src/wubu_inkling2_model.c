@@ -20,7 +20,8 @@
 
 /* The Vulkan lane, optional at link time exactly as in fwd.c: a build without libvulkan must still link, and the
  * address test is what keeps it honest. */
-extern int wubu_vk_matvec(int64_t, const void *, int, int, int, const float *, float *) __attribute__((weak));   /* int64_t: header-exact (seam owns the canonical decl) */
+extern int wubu_vk_rmsnorm(const float *x, const float *w, int n, float eps, float *out, int rows);
+int wubu_vk_matvec(int64_t, const void *, int, int, int, const float *, float *) __attribute__((weak));   /* int64_t: header-exact (seam owns the canonical decl) */
 
 #include <time.h>
 #include "wubu_inkling2.h"
@@ -85,7 +86,8 @@ static void in2_model_mix(const float *blocks, int n_blocks, int block_stride, i
     for (int i = 0; i < n_blocks; ++i)
         memcpy(st + (size_t)i * d, blocks + (size_t)i * block_stride + pos_off, sizeof(float) * d);
     memcpy(st + (size_t)n_blocks * d, partial, sizeof(float) * d);
-    for (int i = 0; i < n; ++i) in2_rmsnorm_unweighted(st + (size_t)i * d, d, eps, nr + (size_t)i * d);
+    if (!getenv("IN2_NO_GPU_NORM")) { if (!wubu_vk_rmsnorm(st, NULL, d, eps, nr, n)) in2_stinky_die("model:stream_norms", -1); }
+    else for (int i = 0; i < n; ++i) in2_rmsnorm_unweighted(st + (size_t)i * d, d, eps, nr + (size_t)i * d);
     const float inv = 1.0f / sqrtf((float)d);
     float mx = -1e30f;
     for (int i = 0; i < n; ++i) {

@@ -185,6 +185,12 @@ typedef struct {
 } entry;
 
 long g_vk_subs, g_vk_waits;
+/* Submit census by arena (IN2_VK_COUNT): g_vk_tag is set at each arena's entry (lane mutex
+ * serializes, so the tag is exact); both vkQueueSubmit sites count it. Names index-aligned. */
+enum { T_OTHER=0, T_IQ, T_MV, T_NORM, T_ROUTER, T_ATTN, T_CONV, T_ACTQ, T_CLIP, T_MSG, T_ACT, T_SMP };
+static __thread int g_vk_tag = T_OTHER;   /* thread-local: OMP workers run ctx submits concurrently with lane-mutex arenas */
+static long g_vk_tagc[12];
+static const char *const g_vk_tagn[12] = { "other","iq","matvec","norm","router","attn","conv","actq","clip","msg","act","sampler" };
 long g_iq_slot[IQ_SLOTS];
 /* Wall time genuinely blocked on a fence, accumulated at every wait site. The point is the split the phase tree cannot
  * give: of an 81 ms token, how much is spent waiting for the GPU versus doing anything else. */
@@ -192,6 +198,7 @@ static double g_vk_wait_us;
 /* Exposed so a report that actually runs can print it: the only place that read this accumulator was an exit path
  * that never executes in this program. */
 double in2_vk_wait_us(void) { return g_vk_wait_us; }
+long in2_vk_tagc(int i) { return (i >= 0 && i < 12) ? g_vk_tagc[i] : 0; }
 static VkResult vk_counted_wait(VkDevice d, uint32_t n, const VkFence *f, VkBool32 all, uint64_t to) {
     struct timespec t0, t1;
     /* ABLATION, timing only: not waiting is numerically invalid (the caller reads the buffer while the GPU may still be
@@ -256,6 +263,7 @@ static VkResult vk_counted_wait(VkDevice d, uint32_t n, const VkFence *f, VkBool
 /* Submissions and fence waits, counted at every site in this file. The microsecond timers above reported 6.4 ms per iq
  * call, which x56 calls/token exceeds the whole token: too unreliable to plan from. These two integers are not. */
 __attribute__((destructor)) static void vk_count_report(void) {
+    if (getenv("IN2_VK_COUNT")) { for (int i = 1; i < 12; ++i) if (g_vk_tagc[i]) fprintf(stderr, "VKSUB %-8s %ld\n", g_vk_tagn[i], g_vk_tagc[i]); }
     if (getenv("IN2_VK_COUNT")) fprintf(stderr, "VKCOUNT iq16=%ld iq17=%ld iq22=%ld iq19=%ld iq42=%ld subs=%ld waits=%ld\n", g_iq_slot[0],g_iq_slot[1],g_iq_slot[2],g_iq_slot[3],g_iq_slot[4], g_vk_subs, g_vk_waits), fprintf(stderr, "VKDONE subs=%ld waits=%ld blocked=%.1f ms\n", g_vk_subs, g_vk_waits, g_vk_wait_us/1000.0), fprintf(stderr, "VKX subs=%ld waits=%ld blocked=%.1f ms (%.0f%% of the run)\n", g_vk_subs, g_vk_waits, g_vk_wait_us/1000.0, 100.0*g_vk_wait_us/1e6/ (getenv("IN2_VK_TOKS") ? atof(getenv("IN2_VK_TOKS"))*0.081 : 1.0));
 }
 
@@ -898,6 +906,7 @@ static pthread_mutex_t g_iq_submit_mtx = PTHREAD_MUTEX_INITIALIZER;
  * record/wait stay parallel. Lock hold is the submit call only. */
 static VkResult vk_submit_locked(VkSubmitInfo *si, VkFence fence) {
     pthread_mutex_lock(&g_iq_submit_mtx);
+    g_vk_tagc[g_vk_tag & 11]++;
     const VkResult r = vkQueueSubmit(L.q, 1, si, fence);
     pthread_mutex_unlock(&g_iq_submit_mtx);
     return r;
@@ -1995,6 +2004,7 @@ static int iq_collect_inner(float *y);
 
 static int iq_begin_impl(int64_t id, const void *rows, int ty, int n_rows_total, int n_in,
                          const int *idx, const int *epos, int n_entries, int n_pos, int n_out, const float *x) {
+    g_vk_tag = T_IQ;
     if (t_iq_hold) return 0;   /* this thread already has a submission in flight; decline, caller falls back */
     t_iq_hold = 1;
     const int rc = iq_begin_inner(id, rows, ty, n_rows_total, n_in, idx, epos, n_entries, n_pos, n_out, x, 0);
@@ -2230,6 +2240,7 @@ static int iq_begin_inner(int64_t id, const void *rows, int ty, int n_rows_total
     vkResetFences(L.dev, 1, &cx->fence);   /* signaled by the previous collect on this thread; reset before re-submit */
     ++g_vk_subs;
     { pthread_mutex_lock(&g_iq_submit_mtx);   /* queue submits serialize (Khronos guide); record/wait stay parallel */
+      g_vk_tagc[g_vk_tag & 11]++;
       const VkResult _sr = vkQueueSubmit(L.q, 1, &si, cx->fence);
       pthread_mutex_unlock(&g_iq_submit_mtx);
       if (_sr != VK_SUCCESS) { entry_unpin(cx->pinned); cx->pinned = NULL; for (int k = 0; k < cx->gat_n; ++k) entry_unpin(cx->gat[k]); cx->gat_n = 0; if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY2 line %d\n", __LINE__); return 0; } }
@@ -3516,6 +3527,7 @@ static int bt_dispatch(entry *e, VkPipeline pipe, const float *x, int nn, int n_
 
 static int wubu_vk_matvec_bt_locked(int64_t tensor_id, const void *rows, int ty, int n_rows, int n_in,
                                     const float *x, int nn, float *y, VkPipeline pipe, mv_ctx_t *cx) {
+    g_vk_tag = T_IQ;
     if (!wubu_vk_ready() || pipe == VK_NULL_HANDLE) return 0;
     /* 1..VK_BT_TOK, not exactly VK_BT_TOK: prefill's M is whatever the prompt left over, so a ragged tail must be padded
      * rather than refused. The extra token columns are computed against zeros and simply not copied back. */
@@ -3959,6 +3971,7 @@ static int rn_ready(void)
 }
 static int wubu_vk_rmsnorm_inner(const float *x, const float *w, int n, float eps, float *out, int rows)
 {
+    g_vk_tag = T_NORM;
     if (!wubu_vk_ready() || !act_ready() || !rn_ready()) return 0;
     if (n <= 0 || n > 8192 || rows <= 0 || (size_t) rows * (size_t) n > (size_t) VK_LANE_MAX_ROWS) return 0;
     memcpy(RN.xp, x, sizeof(float) * (size_t) rows * (size_t) n);
@@ -4055,6 +4068,7 @@ static int rv_ready(void)
 }
 static int wubu_vk_router_inner(const float *x, const float *W, const float *bias, int n_expert, int d_model, int top_k, float scale, int *idx_out, float *w_out)
 {
+    g_vk_tag = T_ROUTER;
     if (!wubu_vk_ready() || !act_ready() || !rv_ready()) return 0;
     if (n_expert <= 0 || n_expert > 256 || d_model <= 0 || d_model > 2304 || top_k <= 0 || top_k > 64) return 0;
     if ((uint32_t) n_expert * (uint32_t) d_model > RV_BANKF) return 0;
@@ -4164,6 +4178,7 @@ static int av_ready(void)
 static int wubu_vk_attn_win_inner(const float *q, const float *K, const float *V, const float *bias, const float *sink,
                                   int nh, int hd, int kdim, int nkey, int kvh_stride, int gp, int jlo, int ext, float *out)
 {
+    g_vk_tag = T_ATTN;
     if (!wubu_vk_ready() || !act_ready() || !av_ready()) return 0;
     if (nh <= 0 || nh > 64 || hd <= 0 || hd > 8192 || kdim <= 0 || kdim > 8192 || nkey <= 0 || nkey > 4096 ||
         kvh_stride <= 0 || ext <= 0 || (size_t) nkey * (size_t) kdim > (size_t) 4096 * 8192) return 0;
@@ -4259,6 +4274,7 @@ static int sc_ready(void)
 }
 static int wubu_vk_shortconv_inner(const float *x, int n_tok, int channels, const float *w, int k, float *out)
 {
+    g_vk_tag = T_CONV;
     if (!wubu_vk_ready() || !act_ready() || !sc_ready()) return 0;
     if (n_tok <= 0 || channels <= 0 || channels > 8192 || k <= 0 || k > 16 ||
         (size_t) n_tok * (size_t) channels > (size_t) 4194304 || (size_t) channels * (size_t) k > (size_t) 131072) return 0;
@@ -4366,6 +4382,7 @@ static int sd_ready(void)
 static int wubu_vk_shortconv_dyn_inner(const float *x, int n_tok, int channels, const float *stat,
                                        const float *dyn_proj, const float *dyn_input, int hidden, int n_head, int k, float *out)
 {
+    g_vk_tag = T_CONV;
     if (!wubu_vk_ready() || !act_ready() || !sd_ready()) return 0;
     if (n_tok <= 0 || channels <= 0 || channels > 8192 || n_head <= 0 || k <= 0 || k > 16 || hidden <= 0 || hidden > 8192 ||
         channels % n_head != 0 || (size_t) n_tok * (size_t) channels > (size_t) 4194304 ||
@@ -4468,6 +4485,7 @@ static int aq_ready(void)
 }
 static int wubu_vk_actq_inner(const float *x, int rows, int n_in, uint8_t *out)
 {
+    g_vk_tag = T_ACTQ;
     if (!wubu_vk_ready() || !act_ready() || !aq_ready()) return 0;
     if (rows <= 0 || n_in <= 0 || (n_in % 32) || (size_t) rows * (size_t) n_in > (size_t) WUBU_STAGE_ELEMS) return 0;
     const uint32_t groups = (uint32_t) ((size_t) rows * (size_t) (n_in / 32));
@@ -5023,6 +5041,7 @@ static int lc_ready(void)
 }
 static int wubu_vk_l2clip_inner(const float *x, const float *scale, int nh, int hd, float thr, int rows, float *out)
 {
+    g_vk_tag = T_CLIP;
     if (!wubu_vk_ready() || !act_ready() || !lc_ready()) return 0;
     if (nh <= 0 || nh > 64 || hd <= 0 || hd > 8192 || rows <= 0 || (size_t) rows * (size_t) nh * (size_t) hd > (size_t) WUBU_STAGE_ELEMS) return 0;
     memcpy(LC.xp, x, sizeof(float) * (size_t) rows * (size_t) nh * (size_t) hd);
@@ -5131,6 +5150,7 @@ static int smp_ready(void)
 }
 static int wubu_vk_sampler_inner(const float *x, int n, float mx, float temp, float minp, float *w_out, float *sum_out)
 {
+    g_vk_tag = T_SMP;
     if (!wubu_vk_ready() || !act_ready() || !smp_ready()) return 0;
     if (!x || n <= 0 || (size_t) n > (size_t) WUBU_STAGE_ELEMS || !(temp > 0.0f)) return 0;
     memcpy(SMP.xp, x, sizeof(float) * (size_t) n);
@@ -5259,6 +5279,7 @@ static int ar_ready(void)
 static int wubu_vk_attn_ring_inner(const float *q, const float *Kring, const float *Vring, const float *bias, const float *sink,
                                    int nh, int hd, int kdim, int nkey, int kvh_stride, int gp, int jlo, int ext, int cap, float *out)
 {
+    g_vk_tag = T_ATTN;
     if (!wubu_vk_ready() || !act_ready() || !ar_ready()) return 0;
     if (nh <= 0 || nh > 64 || hd <= 0 || hd > 8192 || kdim <= 0 || kdim > 8192 || nkey <= 0 || nkey > 4096 ||
         kvh_stride <= 0 || ext <= 0 || cap <= 0 || (size_t) cap * (size_t) kdim > (size_t) WUBU_STAGE_ELEMS) return 0;
@@ -5897,6 +5918,7 @@ static int mg_ready(void)
 static int wubu_vk_msggate_inner(const float *h, const float *message, const float *down, const float *forget,
                                  const float *msgp, int d, int rank, float eps, float *out)
 {
+    g_vk_tag = T_MSG;
     if (!wubu_vk_ready() || !act_ready() || !mg_ready()) return 0;
     if (d <= 0 || d > 8192 || rank <= 0 || rank > 512) return 0;
     memcpy(MG.hp, h, sizeof(float) * (size_t) d);
@@ -5986,6 +6008,7 @@ static int mx_ready(void)
 }
 static int wubu_vk_mixattn_inner(const float *streams_nr, const float *queries, int n, int nq, int d, float *out)
 {
+    g_vk_tag = T_MSG;
     if (!wubu_vk_ready() || !act_ready() || !mx_ready()) return 0;
     if (n <= 0 || n > 64 || nq <= 0 || nq > 64 || d <= 0 || d > 8192) return 0;
     memcpy(MX.np, streams_nr, sizeof(float) * (size_t) n * (size_t) d);
@@ -7039,6 +7062,7 @@ int wubu_vk_graph_rec_conv_stream(vk_graph_t *g, uint64_t xb_, uint64_t ringb_, 
 static int wubu_vk_act_inner(const float *gu, const float *sc, int n, int n_exps, int stride, float *out);
 int wubu_vk_act(const float *gu, const float *sc, int n, int n_exps, int stride, float *out)
 {
+    g_vk_tag = T_ACT;
     /* A.cb/A.fence/A.* are recorded here AND by wubu_vk_moe_chain: serialize every record+submit+wait. */
     pthread_mutex_lock(&g_vk_lane_mtx);
     const int rc = wubu_vk_act_inner(gu, sc, n, n_exps, stride, out);
@@ -7160,6 +7184,7 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
                       const float *act_scale, int n_act, int act_stride,
                       int dn_ty, int64_t dn_id, const void *dn_rows, int dn_rows_total, int dn_out, float *y_out)
 {
+    g_vk_tag = T_IQ;
     if (!wubu_vk_ready()) return -1;
     { pthread_mutex_lock(&g_vk_lane_mtx); const int _ar = act_ready(); pthread_mutex_unlock(&g_vk_lane_mtx);
       if (!_ar) return -1; }   /* A.scp/A.gu exist before the staging memcpy below; init under the lane lock */

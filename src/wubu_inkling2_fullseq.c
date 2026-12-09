@@ -15,6 +15,7 @@
 #include "wubu_inkling2_kv_hier.h"
 #include "wubu_inkling2_w16.h"
 
+int wubu_vk_rmsnorm(const float *x, const float *w, int n, float eps, float *out, int rows);
 void in2_rmsnorm_unweighted(const float *x, int n, float eps, float *out);
 void in2_rmsnorm(const float *x, const float *w, int n, float eps, float *out);
 void in2_matvec(const float *W, const float *x, int n_in, int n_out, float *y);
@@ -311,10 +312,9 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
             memcpy(k + (size_t)t * kdim, kt + (size_t)t * kdim, sizeof(float) * kdim);
             in2_l2_clip(k + (size_t)t * kdim, NULL, NKV, HD, 22.6274166f);
             memcpy(v + (size_t)t * kdim, vt + (size_t)t * kdim, sizeof(float) * kdim);
-            for (int hh = 0; hh < NKV; ++hh) {
-                float *row = v + (size_t)t * kdim + hh * HD;
-                in2_rmsnorm_unweighted(row, HD, eps, row);
-            }
+            { float *row = v + (size_t)t * kdim;
+              if (!getenv("IN2_NO_GPU_NORM")) { if (!wubu_vk_rmsnorm(row, NULL, HD, eps, row, NKV)) in2_stinky_die("fullseq:kv_head_norms", il); }
+              else for (int hh = 0; hh < NKV; ++hh) in2_rmsnorm_unweighted(row + hh * HD, HD, eps, row + hh * HD); }
             /* Stored here, before attention: the read path serves these same rows, and the earlier attempt wrote V
              * only at the end of the layer, so the same visit read calloc'd zeros. */
             if (kv) {

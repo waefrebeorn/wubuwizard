@@ -6,6 +6,7 @@
  */
 #define _GNU_SOURCE 1
 #include "in2_fwd_internal.h"
+int wubu_vk_rmsnorm(const float *x, const float *w, int n, float eps, float *out, int rows);
 int wubu_vk_attn_win(const float *q, const float *K, const float *V, const float *bias, const float *sink, int nh, int hd, int kdim, int nkey, int kvh_stride, int gp, int jlo, int ext, float *out);
 void in2_stinky_die(const char *site, int ty);
 #include <stdio.h>
@@ -1329,7 +1330,10 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
             }
             memcpy(v + (size_t)t * kdim, vt + (size_t)t * kdim, sizeof(float) * kdim);
             float *row = v + (size_t)t * kdim;
-            for (int hh = 0; hh < NKV; ++hh) in2_rmsnorm_unweighted(row + hh * HD, HD, eps, row + hh * HD);
+            /* Batched KV-head norms: ONE rmsnorm submit for all NKV head rows (was NKV). */
+            if (!getenv("IN2_NO_GPU_NORM")) {
+                if (!wubu_vk_rmsnorm(row, NULL, HD, eps, row, NKV)) in2_stinky_die("sliding:kv_head_norms", il);
+            } else for (int hh = 0; hh < NKV; ++hh) in2_rmsnorm_unweighted(row + hh * HD, HD, eps, row + hh * HD);
             if (g_kv) {
                 in2_kv_store_post_v(g_kv, vvis, g_kv_pos + t, row);
             }
