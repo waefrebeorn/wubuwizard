@@ -192,6 +192,161 @@ static int in2_layer_cb_record(gguf_ctx *ctx, const wubu_inkling2_model_t *m, co
     return 1;
 }
 
+/* ---- T2 whole-token MoE segment (2026-12-09): step8-prep graph + router seam + MoE segment graph.
+ * Gate test: tools/test_vk_graph_moeseg.c (bit-exact vs immediates at engine dims).
+ * Decode-only (n_tok==1), decline-safe: gate_up must be IQ1_S (19, the guact kernel's layout),
+ * down must be Q2_0 (42), msgs and ffn_res_q must exist. Env IN2_CB_MOE. Any replay failure
+ * returns 0 and the caller runs the existing CPU/immediate step8 block untouched. */
+typedef struct {
+    vk_graph_t *prep, *seg;
+    int ready, tried;
+    float *streams_host;   /* assembled [blocks..., res] rows, prep set_io in */
+    float *moein;          /* prep set_io out / segment set_io in */
+    float *msgmap;         /* prep slot-3 msg row (mapped fill per replay) */
+    float *escb, *wtsb;    /* segment mapped fills */
+    uint32_t *expb, *ednb; /* segment expo mapped fills */
+    const float *Wr, *cbias, *gs, *ds; /* router/scale tensors (borrowed, ctx-owned) */
+    int topk;
+} in2_moe_cb_t;
+static in2_moe_cb_t g_moe_cb[128];
+
+static int in2_moe_cb_build(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
+                            int il, int vvis, int n_blocks)
+{
+    in2_moe_cb_t *E = &g_moe_cb[vvis];
+    if (E->tried) return E->ready;
+    E->tried = 1;
+    const wubu_in2_layer_t *L = &m->layer[il];
+    const int d = cfg->d_model, DFF = cfg->d_ff_expert, TOPK = cfg->n_expert_used;
+    const float eps = cfg->rms_eps;
+    const int rank = cfg->loop_gate_rank;
+    if (!L->gate_up.info || !L->down.info || rank <= 0 || TOPK < 1 || TOPK > 8 || n_blocks < 1 || n_blocks > 8) return 0;
+    if (L->gate_up.info->ggml_type != 19) return 0;       /* IQ1_S only: guact kernel layout */
+    if (L->down.info->ggml_type != 42) return 0;          /* Q2_0 only: dn kernel */
+    const unsigned char *gbase = wubu_inkling2_map_ptr(ctx, &L->gate_up);
+    const int64_t grows = (L->gate_up.info->n_dims >= 3) ? (L->gate_up.info->dims[1] * L->gate_up.info->dims[2])
+                                                         : L->gate_up.info->dims[1];
+    const int dn_rows = (L->down.info->n_dims >= 3) ? (int)(L->down.info->dims[1] * L->down.info->dims[2])
+                     : ((L->down.info->n_dims >= 2) ? (int)L->down.info->dims[1] : 0);
+    const int rb_dn = (int) gguf_raw_size(42, DFF);
+    const unsigned char *dbase = (rb_dn > 0 && dn_rows > 0)
+        ? wubu_inkling2_map_ptr_n(ctx, &L->down, (size_t)dn_rows * (size_t)rb_dn) : NULL;
+    const int64_t gid = (int64_t)0x9A0000000000LL | (int64_t)(L->gate_up.info->data_offset >> 6);
+    if (!gbase || !dbase || grows <= 0 || dn_rows <= 0) return 0;
+    float *frq = in2_tensor_to_f32(ctx, &L->ffn_res_q, NULL);
+    float *fnw = in2_tensor_to_f32(ctx, &L->ffn_norm, NULL);
+    const float *dw = in2_tensor_borrow(ctx, &L->loop_down[3]);
+    const float *fw = in2_tensor_borrow(ctx, &L->loop_forget[3]);
+    const float *gw = in2_tensor_borrow(ctx, &L->loop_gain[3]);
+    const float *Wr = in2_tensor_borrow(ctx, &L->router);
+    float *cbias = in2_tensor_to_f32(ctx, &L->exp_bias, NULL);
+    float *gs = in2_tensor_to_f32(ctx, &L->gate_up_scale, NULL);
+    float *ds = in2_tensor_to_f32(ctx, &L->down_scale, NULL);
+    if (!frq || !fnw || !dw || !fw || !gw || !Wr) { free(frq); free(fnw); return 0; }
+    const int nstr = n_blocks + 1;
+    vk_graph_t *gp = wubu_vk_graph_new();
+    vk_graph_t *gsg = wubu_vk_graph_new();
+    float *pstreams = NULL, *pnr = NULL, *pfrq = NULL, *pmix = NULL, *pmsg = NULL, *pmm = NULL;
+    float *pdw = NULL, *pfw = NULL, *pgw = NULL, *pfn = NULL;
+    uint64_t hstreams = 0, hnr = 0, hfrq = 0, hmix = 0, hmsg = 0, hmm = 0, hdw = 0, hfw = 0, hgw = 0, hfn = 0, hmoein = 0;
+    int ok = gp && gsg;
+    if (ok) {
+        hstreams = wubu_vk_graph_buf(gp, sizeof(float) * (size_t)nstr * d, 1, &pstreams);
+        hnr = wubu_vk_graph_buf(gp, sizeof(float) * (size_t)nstr * d, 0, NULL);
+        hfrq = wubu_vk_graph_buf(gp, sizeof(float) * d, 1, &pfrq);
+        hmix = wubu_vk_graph_buf(gp, sizeof(float) * d, 0, NULL);
+        hmsg = wubu_vk_graph_buf(gp, sizeof(float) * d, 1, &pmsg);
+        hmm = wubu_vk_graph_buf(gp, sizeof(float) * d, 0, NULL);
+        hdw = wubu_vk_graph_buf(gp, sizeof(float) * (size_t)d * rank * 2, 1, &pdw);
+        hfw = wubu_vk_graph_buf(gp, sizeof(float) * (size_t)d * rank, 1, &pfw);
+        hgw = wubu_vk_graph_buf(gp, sizeof(float) * (size_t)d * rank, 1, &pgw);
+        hfn = wubu_vk_graph_buf(gp, sizeof(float) * d, 1, &pfn);
+        hmoein = wubu_vk_graph_buf(gp, sizeof(float) * d, 1, &E->moein);
+        ok = hstreams && hnr && hfrq && hmix && hmsg && hmm && hdw && hfw && hgw && hfn && hmoein;
+    }
+    if (ok) {
+        E->msgmap = pmsg;
+        memcpy(pfrq, frq, sizeof(float) * d);
+        memcpy(pdw, dw, sizeof(float) * (size_t)d * rank * 2);
+        memcpy(pfw, fw, sizeof(float) * (size_t)d * rank);
+        memcpy(pgw, gw, sizeof(float) * (size_t)d * rank);
+        memcpy(pfn, fnw, sizeof(float) * d);
+        ok = wubu_vk_graph_begin(gp) != 0
+          && wubu_vk_graph_rec_rmsnorm(gp, hstreams, 0, 0, 0, hnr, 0, d, nstr, eps, 0) != 0
+          && (wubu_vk_graph_rec_barrier(gp), 1)
+          && wubu_vk_graph_rec_mixattn(gp, hnr, 0, hfrq, 0, hmix, 0, nstr, 1, d) != 0
+          && (wubu_vk_graph_rec_barrier(gp), 1)
+          && wubu_vk_graph_rec_msggate_wide(gp, hmix, 0, hmsg, 0, hdw, 0, hfw, 0, hgw, 0, hmm, 0, d, rank, eps) != 0
+          && (wubu_vk_graph_rec_barrier(gp), 1)
+          && wubu_vk_graph_rec_rmsnorm(gp, hmm, 0, hfn, 0, hmoein, 0, d, 1, eps, 1) != 0
+          && wubu_vk_graph_end(gp) != 0;
+        if (ok) wubu_vk_graph_set_io(gp, pstreams, sizeof(float) * (size_t)nstr * d, E->moein, sizeof(float) * d);
+    }
+    float *phin = NULL, *pdx = NULL, *pdnout = NULL, *phout = NULL;
+    uint64_t hhin = 0, hes = 0, hdx = 0, hexp = 0, hdnout = 0, hednexp = 0, hwts = 0, hhout = 0;
+    if (ok) {
+        E->streams_host = (float *)malloc(sizeof(float) * (size_t)nstr * d);
+        hhin = wubu_vk_graph_buf(gsg, sizeof(float) * d, 1, &phin);
+        hes = wubu_vk_graph_buf(gsg, sizeof(float) * TOPK, 1, &E->escb);
+        hdx = wubu_vk_graph_buf(gsg, sizeof(float) * (size_t)TOPK * DFF, 0, NULL);
+        hexp = wubu_vk_graph_buf(gsg, sizeof(float) * TOPK, 1, (float **)&E->expb);
+        hdnout = wubu_vk_graph_buf(gsg, sizeof(float) * (size_t)TOPK * d, 0, NULL);
+        hednexp = wubu_vk_graph_buf(gsg, sizeof(float) * TOPK, 1, (float **)&E->ednb);
+        hwts = wubu_vk_graph_buf(gsg, sizeof(float) * TOPK, 1, &E->wtsb);
+        hhout = wubu_vk_graph_buf(gsg, sizeof(float) * d, 1, &phout);
+        ok = E->streams_host && hhin && hes && hdx && hexp && hdnout && hednexp && hwts && hhout
+          && wubu_vk_graph_begin(gsg) != 0
+          && wubu_vk_graph_rec_guact(gsg, gid, gbase, (int)grows, d, TOPK, DFF, hhin, hes, hdx, hexp) != 0
+          && (wubu_vk_graph_rec_barrier(gsg), 1)
+          && wubu_vk_graph_rec_dn(gsg, (int64_t)L->down.file_offset, dbase, 42, dn_rows, DFF, d, TOPK, hdx, hdx, hdnout, hednexp) != 0
+          && (wubu_vk_graph_rec_barrier(gsg), 1)
+          && wubu_vk_graph_rec_escadd(gsg, hdnout, hwts, hhout, TOPK, d, 1.0f) != 0
+          && wubu_vk_graph_end(gsg) != 0;
+        if (ok) wubu_vk_graph_set_io(gsg, phin, sizeof(float) * d, phout, sizeof(float) * d);
+    }
+    free(frq); free(fnw);
+    if (ok) {
+        E->prep = gp; E->seg = gsg; E->Wr = Wr; E->cbias = cbias; E->gs = gs; E->ds = ds; E->topk = TOPK;
+        E->ready = 1;
+        if (getenv("IN2_CB_MOE_DBG")) fprintf(stderr, "[CB_MOE] built il=%d vvis=%d gu_ty=%d dn_ty=%d\n", il, vvis, L->gate_up.info->ggml_type, L->down.info->ggml_type);
+        return 1;
+    }
+    if (getenv("IN2_CB_MOE_DBG")) fprintf(stderr, "[CB_MOE] decline il=%d vvis=%d gu_ty=%d dn_ty=%d\n", il, vvis, L->gate_up.info ? L->gate_up.info->ggml_type : -1, L->down.info ? L->down.info->ggml_type : -1);
+    if (gp) wubu_vk_graph_free(gp);
+    if (gsg) wubu_vk_graph_free(gsg);
+    free(E->streams_host); E->streams_host = NULL;
+    return 0;
+}
+
+static int in2_moe_cb_run(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
+                          int il, int vvis, const float *res, const float *blocks, int n_blocks,
+                          const float *msgs, float *moeout)
+{
+    in2_moe_cb_t *E = &g_moe_cb[vvis];
+    if (!in2_moe_cb_build(ctx, m, cfg, il, vvis, n_blocks)) return 0;
+    const int d = cfg->d_model, DFF = cfg->d_ff_expert, TOPK = E->topk;
+    for (int i = 0; i < n_blocks; ++i)
+        memcpy(E->streams_host + (size_t)i * d, blocks + (size_t)i * d, sizeof(float) * d);
+    memcpy(E->streams_host + (size_t)n_blocks * d, res, sizeof(float) * d);
+    memcpy(E->msgmap, msgs + (size_t)3 * d, sizeof(float) * d);
+    if (wubu_vk_graph_replay_io(E->prep, E->streams_host, E->moein) != 1) return 0;
+    int idx[8]; float wp[8];
+    const int got = in2_router(E->moein, E->Wr, E->cbias, cfg->n_expert, d, TOPK,
+                               cfg->expert_weights_scale, idx, wp);
+    if (got < TOPK) return 0;
+    for (int k = 0; k < TOPK; ++k) {
+        E->expb[k] = (uint32_t)((size_t)idx[k] * (size_t)(2 * DFF));
+        E->ednb[k] = (uint32_t)((size_t)idx[k] * (size_t)d);
+        E->escb[k] = E->gs ? E->gs[idx[k]] : 1.0f;
+        E->wtsb[k] = wp[k] * (E->ds ? E->ds[idx[k]] : 1.0f); /* ds[e] folded from escadd's scalar dsc */
+    }
+    { static unsigned long long dbg_calls; const int dbg = getenv("IN2_CB_MOE_DBG") != NULL;
+      const double _d0 = in2_now();
+      const int _rc = wubu_vk_graph_replay_io(E->seg, E->moein, moeout) == 1;
+      if (dbg && (dbg_calls++ % 200) == 0) fprintf(stderr, "[CB_MOE] seg replay il=%d %s %.1f us\n", il, _rc ? "ok" : "FAIL", (in2_now() - _d0) * 1e6);
+      return _rc; }
+}
+
 int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
                       int il, float *h, int n_tok, int pos0, const float *blocks, int n_blocks,
                       const float *msgs, const int *pos)
@@ -998,7 +1153,11 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
     if (getenv("IN2_WHY_MOE")) { static int _o; if (!_o) { _o = 1;
         fprintf(stderr, "MOEPATH fn=%p moein=%p moeout=%p rc=%d n_tok=%d\n",
                 (const void *) fn, (void *) moein, (void *) moeout, rc, n_tok); } }
-    if (fn && moein && moeout && rc == WUBU_INKLING2_OK) {
+    int cbmoe_done = 0;
+    if (!cbmoe_done && getenv("IN2_CB_MOE") && rc == WUBU_INKLING2_OK && n_tok == 1 && msgs && fn && moein && moeout && vvis >= 0 && vvis < 128)
+        cbmoe_done = in2_moe_cb_run(ctx, m, cfg, il, vvis, res, blocks, n_blocks, msgs, moeout);
+    if (cbmoe_done) { /* moeout filled by segment graph (T2); step9 below consumes it as usual */ }
+    else if (fn && moein && moeout && rc == WUBU_INKLING2_OK) {
         const double _p0 = in2_now();
         for (int t = 0; t < n_tok; ++t) {
             float *tmp = (float *)calloc((size_t)d, sizeof(float));

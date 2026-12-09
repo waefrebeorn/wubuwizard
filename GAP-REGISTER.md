@@ -1476,3 +1476,19 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
   per layer); down ty != 42. Fused guact immediates are currently DEAD in engine (lane3 uses
   matvec rows + CPU expert_act) -- T2 is its first real caller, hence decline discipline.
 - escadd dsc: from down_scale tensor per expert (verify at wiring: engine combine in in2_moe).
+
+### 2026-12-09 T2 engine wiring measured NEGATIVE standalone (kept env-gated IN2_CB_MOE)
+- Wired: prep graph (rmsnorm streams -> mixattn -> msggate_wide slot3 -> rmsnorm ffn) + CPU
+  in2_router seam -> segment graph (guact/dn/escadd, ds[e] folded into wts). Decode-only,
+  declines: gu!=IQ1_S(19), dn!=42, n_tok!=1, !msgs.
+- Coverage on Mini: only 2/48 visit classes pass type gates (il=6 vvis18/30; IQ1_S gu is rare
+  in this checkpoint -- census tys 16/17/19/22 dominate). quant_single drops by exactly
+  2 visits x 8 experts x 64 tok = 1024-ish (976 measured) -- engagement real.
+- Numbers @128 interleaved x2: OFF 11.21/11.33 vs ON 10.29/10.55 tok/s. IN2_PERF @64:
+  dn span 79.30 -> 75.75 ms/tok (segment saves 3.5) but forward 105.79 -> 112.27 ms/tok:
+  prep+seg replay overhead ~5ms/covered-visit (2 submits + 2 fence waits + cold-GPU restart
+  after the router gap). Tokens identical @128 either way.
+- VERDICT: segment-in-graph is correct and fast (450us exec); per-visit replay serialization
+  is the tax (same disease as CB, third confirmation). T2 only pays inside T3 whole-token
+  single-submit graph. Coverage unblock is separate: guact kernels for ty16/17/22
+  (iq2_gemm_m slot10 exists for IQ2_XXS multi-pos).
