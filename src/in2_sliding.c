@@ -76,7 +76,7 @@ static int in2_layer_cb_record(gguf_ctx *ctx, const wubu_inkling2_model_t *m, co
     const float *relP = relb_ok ? in2_tensor_borrow(ctx, &L->rel_bias) : NULL;
     const float *relscale = relb_ok ? in2_tensor_borrow(ctx, &L->rel_clip) : NULL;
     const int use_relb = relb_ok && EXT == 1024; /* body bib_ alloc is nh*1024 */
-    if (getenv("IN2_CB_SINKBT") && !in2_cb_tid(ctx, &L->sink, &tid_sink, &rsink2, &ty_sink)) return 0;
+    if (!getenv("IN2_NO_CB_SINKBT") && !in2_cb_tid(ctx, &L->sink, &tid_sink, &rsink2, &ty_sink)) return 0; /* sinkbt default ON (skip_xn win); escape IN2_NO_CB_SINKBT */
     /* bt entry upload packs only Q8_0/K-quants/IQ3_S(23); IQ3_XXS(18) wq (il20-22)
      * uploads garbage -> NaN at replay. Decline CB for unsupported tys (7g-d). */
     { const int tys5[5] = { ty_q, ty_k, ty_v, ty_wg, ty_wo };
@@ -161,10 +161,10 @@ static int in2_layer_cb_record(gguf_ctx *ctx, const wubu_inkling2_model_t *m, co
     if (ok && !has_msgs) { ok = wubu_vk_graph_rec_rmsnorm(g, hxb, 0, hwn, 0, hxn, 0, d, 1, eps, 1) != 0; wubu_vk_graph_rec_barrier(g); }
     if (ok && has_msgs) { ok = wubu_vk_graph_rec_attn2_prewo_dgp_snap_msg(g, tid_q, rq, ty_q, tid_k, rk, ty_k, tid_v, rvv, ty_v,
                        tid_wo, rwo, ty_wo, d, an, qcl, eps, d, NH, HD, NKV, pos, EXT, 4, kc, vc, Kh, Vh, zb, zs,
-                       kcs, vcs, hxb, hgpb, hmsg, mdw, mfw, mgw, cfg->loop_gate_rank, &ao, &xn0b, &bib, &sib, 0, &xn1b, &xn2b, use_relb, tid_wrel, rwrel, ty_wrel, tid_sink, rsink2, ty_sink, relP, relscale, (3 * HD) / NH, EXT, getenv("IN2_CB_SINKBT") ? 1 : 0) != 0; /* wide msggate in-CB; has_sinkbt env-gated (BF16 ty30 bt test) */ wubu_vk_graph_rec_barrier(g); }
+                       kcs, vcs, hxb, hgpb, hmsg, mdw, mfw, mgw, cfg->loop_gate_rank, &ao, &xn0b, &bib, &sib, 0, &xn1b, &xn2b, use_relb, tid_wrel, rwrel, ty_wrel, tid_sink, rsink2, ty_sink, relP, relscale, (3 * HD) / NH, EXT, !getenv("IN2_NO_CB_SINKBT") ? 1 : 0) != 0; /* wide msggate in-CB; sinkbt default ON 2026-12-09 */ wubu_vk_graph_rec_barrier(g); }
     if (ok && !has_msgs) { ok = wubu_vk_graph_rec_attn2_prewo_dgp_snap_relb(g, tid_q, rq, ty_q, tid_k, rk, ty_k, tid_v, rvv, ty_v,
                        tid_wo, rwo, ty_wo, d, an, qcl, eps, d, NH, HD, NKV, pos, EXT, 4, kc, vc, Kh, Vh, zb, zs,
-                       kcs, vcs, hxb, hgpb, &ao, &bib, &sib, use_relb, tid_wrel, rwrel, ty_wrel, tid_sink, rsink2, ty_sink, relP, relscale, (3 * HD) / NH, EXT, getenv("IN2_CB_SINKBT") ? 1 : 0) != 0; wubu_vk_graph_rec_barrier(g); } /* pass-1 relbias in-CB (7i) */
+                       kcs, vcs, hxb, hgpb, &ao, &bib, &sib, use_relb, tid_wrel, rwrel, ty_wrel, tid_sink, rsink2, ty_sink, relP, relscale, (3 * HD) / NH, EXT, !getenv("IN2_NO_CB_SINKBT") ? 1 : 0) != 0; wubu_vk_graph_rec_barrier(g); } /* pass-1 relbias in-CB (7i) */
     { const uint64_t hxw = has_msgs ? xn0b : hxn; /* wgate source: slot0 normed input */
       if (ok) { ok = wubu_vk_graph_rec_sumx(g, hxw, 0, hsxn, 0, 1, d) != 0; wubu_vk_graph_rec_barrier(g); }
       if (ok) { ok = wubu_vk_graph_rec_bt(g, tid_wg, rwg, ty_wg, qdim, d, hxw, hsxn, hgr) != 0; wubu_vk_graph_rec_barrier(g); } }
@@ -180,7 +180,7 @@ static int in2_layer_cb_record(gguf_ctx *ctx, const wubu_inkling2_model_t *m, co
     if (!pxb || !out_map || !bib || !sib) { wubu_vk_graph_free(g); return 0; }
     wubu_vk_graph_set_io(g, pxb, sizeof(float) * d, out_map, sizeof(float) * d);
     in2_layer_cb_t *E = &g_layer_cb[vvis];
-    E->g = g; E->hb = phb; E->gpb = pgpb; E->bib = bib; E->sib = sib; E->ring = pring; E->pcb = ppcb; E->ao = ppao; E->gat = ppgat; E->visit = vvis; E->relb = use_relb; E->sinkbt = getenv("IN2_CB_SINKBT") != NULL; /* pass-1 + msg passes both in-CB now (7i) */
+    E->g = g; E->hb = phb; E->gpb = pgpb; E->bib = bib; E->sib = sib; E->ring = pring; E->pcb = ppcb; E->ao = ppao; E->gat = ppgat; E->visit = vvis; E->relb = use_relb; E->sinkbt = !getenv("IN2_NO_CB_SINKBT"); /* pass-1 + msg passes both in-CB now (7i) */
     E->msgm = has_msgs ? pmsg : NULL;
     if (has_msgs && !E->msgm) { wubu_vk_graph_free(g); return 0; }
     /* post[l] graph (7g-h): residual finish h = res + mo, launched after the host pool (mo moeout-conv).
@@ -1159,6 +1159,7 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
      *    message-gated input and the same norm is applied to all three (the reference uses one
      *    input_layernorm for sliding layers, unlike the full layers' three). */
     int slot0only = 0;   /* CB span will engage: host phase A computes slot0 only (xn for sink/wrel); slots1/2 completed lazily if CB replay fails */
+    int skip_xn = 0;     /* CB entry has relb+sinkbt in-graph: xn unneeded host-side; late-filled at the :1358 lazy completion if replay fails */
     float *xn = (float *)calloc((size_t)n_tok * d, sizeof(float));
     float *xkk = (float *)calloc((size_t)n_tok * d, sizeof(float));
     float *xvv = (float *)calloc((size_t)n_tok * d, sizeof(float));
@@ -1179,11 +1180,13 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
                 && !getenv("IN2_DUMP_MSG2") && !getenv("IN2_DUMP_QDIR") && !getenv("IN2_GATE_DUMP")
                 && n_tok == 1 && !pos && g_kv && g_kv2 && vvis_pre >= 0 && vvis_pre < 128) {
                 in2_layer_cb_t *Epre = &g_layer_cb[vvis_pre];
-                if (Epre->state == 1 && Epre->visit == vvis_pre && ((Epre->msgm != NULL) == (msgs != NULL)))
+                if (Epre->state == 1 && Epre->visit == vvis_pre && ((Epre->msgm != NULL) == (msgs != NULL))) {
                     slot0only = 1;
+                    if (Epre->relb && Epre->sinkbt && !getenv("IN2_NO_SKIP_XN")) skip_xn = 1;
+                }
             }
         }
-        for (int s = 0; s < (slot0only ? 1 : 3); ++s) {   /* slot 3 (mlp) is gated later, on the MLP depth mix, not on mixh */
+        for (int s = 0; s < (skip_xn ? 0 : (slot0only ? 1 : 3)); ++s) {   /* slot 3 (mlp) is gated later, on the MLP depth mix, not on mixh */
             /* Borrowed: read-only message-gate weights, previously copied and freed per visit. */
             const float *dw = in2_tensor_borrow(ctx, &L->loop_down[s]);
             const float *fw = in2_tensor_borrow(ctx, &L->loop_forget[s]);
@@ -1220,6 +1223,7 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
             for (int t = 0; t < n_tok; ++t) {
                 const double _gr0 = in2_now();
                 if (slot0only) {
+                    if (skip_xn) { if (omp_get_thread_num() == 0) g_q_rms += in2_now() - _gr0; continue; }
                     if (!getenv("IN2_NO_GPU_NORM")) {
                         if (!wubu_vk_rmsnorm(gated_scratch + (size_t)t * d, an, d, eps, xn + (size_t)t * d, 1)) { free(tmp3); free(gated_scratch); in2_stinky_die("sliding:qkv_norms_slot0", il); }
                     } else in2_rmsnorm(gated_scratch + (size_t)t * d, an, d, eps, xn + (size_t)t * d);
@@ -1358,13 +1362,13 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
     if (!cb_done && slot0only && msgs) {   /* CB replay failed after slot0-only phase A: complete slots 1/2 now */
         float *gtmp = (float *)malloc(sizeof(float) * (size_t) d);
         if (!gtmp) { free(xn); free(xkk); free(xvv); return WUBU_INKLING2_ERR_IO; }
-        for (int s = 1; s < 3; ++s) {
+        for (int s = skip_xn ? 0 : 1; s < 3; ++s) {
             const float *dw = in2_tensor_borrow(ctx, &L->loop_down[s]);
             const float *fw = in2_tensor_borrow(ctx, &L->loop_forget[s]);
             const float *gw = in2_tensor_borrow(ctx, &L->loop_gain[s]);
             if (dw && fw && gw) in2_message_gate(mixh, msgs + (size_t)s * d, dw, fw, gw, d, cfg->loop_gate_rank, eps, gtmp);
             else                memcpy(gtmp, mixh, sizeof(float) * (size_t) d);
-            float *dst = (s == 1) ? xkk : xvv;
+            float *dst = (s == 0) ? xn : (s == 1) ? xkk : xvv;
             if (!getenv("IN2_NO_GPU_NORM")) { if (!wubu_vk_rmsnorm(gtmp, an, d, eps, dst, 1)) { free(gtmp); in2_stinky_die("sliding:qkv_norms_complete", il); } }
             else in2_rmsnorm(gtmp, an, d, eps, dst);
         }

@@ -2204,3 +2204,13 @@ record-once), so CB-engaged res flows straight to MoE. Census stands 30379 @64, 
 Remaining discrete @64: rmsnorm 2922 (helper 1494 + phaseB 1360 + model 68), msggate 1400
 (phaseA pre-CB), shortconv 3808 (above), up_flush 3675 (slab uploads), moe_chain+router 6528
 (structural), graph submits 8636+2719 (spans engaged).
+
+## 2026-12-09 skip_xn + sinkbt DEFAULT ON (30379 -> 27851 @64)
+CB entries with relb+sinkbt compute xn (slot0 gated+normed) in-graph; host phaseA msggate s=0
++ phaseB norm existed only for host sink/wrel matvecs. skip_xn: when Epre->relb&&Epre->sinkbt,
+phaseA loop runs 0 slots and phaseB norm skipped; CB branch already skips both matvecs;
+fallback late-fill at lazy completion (:1358 loop now starts s=0 when skip_xn) if replay fails.
+sinkbt flipped default-on (escape IN2_NO_CB_SINKBT): alone it was +152 (uploads, sink matvec
+bt-batched marginal ~0), with skip_xn net -2528 @64 (msggate 1400 + norm 1340 saved).
+@512 verify + escape text-identical. Remaining: no-msgs else-branch xn norm (sliding:1251,
+in2_rmsnorm helper) -- same skip applies if CB no-msgs entry relb&&sinkbt (not yet wired).
