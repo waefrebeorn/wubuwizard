@@ -987,11 +987,12 @@
   "src/wubu_model.c": 1724,
   "src/wubu_model_adapter.c": 414,
   "src/wubu_model_arch.c": 271,
-  "src/wubu_model_ckpt.c": 42,
+  "src/wubu_model_checkpoint.c": 45,
   "src/wubu_model_format.c": 82,
   "src/wubu_model_format_gguf.c": 75,
   "src/wubu_model_format_onnx.c": 298,
   "src/wubu_model_format_st.c": 43,
+  "src/wubu_model_rollback.c": 25,
   "src/wubu_model_safetensors_bridge.c": 768,
   "src/wubu_model_scalable.c": 322,
   "src/wubu_model_surgery.c": 79,
@@ -2366,5 +2367,5 @@
   "tools/wubu_tokenc.c": 106,
   "tools/wubu_train_cli.c": 613
  },
- "total": 287189
+ "total": 287217
 }

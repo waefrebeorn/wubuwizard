@@ -766,7 +766,7 @@ src/wubu_dims_gpu.o: src/wubu_dims_gpu.cu include/wubu_dims.h
 run_bos: tools/run_bos.c $(MODEL_OBJ)
 	$(CC) $(CFLAGS) -o $@ tools/run_bos.c $(MODEL_OBJ) $(LDFLAGS)
 
-gen_text_mtp: tools/gen_text_mtp.c $(MODEL_OBJ) $(GEN_TEXT_EXTRA) src/wubu_model_ckpt.o src/wubu_edit_burst.o
+gen_text_mtp: tools/gen_text_mtp.c $(MODEL_OBJ) $(GEN_TEXT_EXTRA) src/wubu_model_checkpoint.o src/wubu_model_rollback.o src/wubu_edit_burst.o
 	$(CC) $(CFLAGS) -o $@ $(filter %.c %.o,$^) $(LDFLAGS)
 
 gen_text_gpu: tools/gen_text.c $(MODEL_OBJ) $(GEN_TEXT_EXTRA) src/wubu_backend.o src/wubu_backend_cuda.o src/wubu_cuda_gemm.o src/wubu_kernel_backends.o src/wubu_model_gpuobj.o src/wubu_ssm_gpuobj.o src/wubu_moe_gpuobj.o src/wubu_dims_gpu.o src/wubu_vk_lane.o src/wb_hive.o src/wubu_k_repack.o src/wubu_vk_gemm_i8.o src/wubu_act_quant.o $(CUDA_OBJ) $(GPU_OBJ)
