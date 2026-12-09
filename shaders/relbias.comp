@@ -1,0 +1,20 @@
+// relbias.comp -- bias[h][d] = sum_r rs[h][r] * P[d][r]  (in2_rel_bias_table, f32 acc).
+// One thread per (h,d); grid = nh*extent threads. P layout: P[d*d_rel + r].
+#version 450
+#extension GL_ARB_separate_shader_objects : enable
+layout(local_size_x = 128) in;
+layout(set = 0, binding = 0) buffer Rs { float rs[]; };
+layout(set = 0, binding = 1) buffer P { float p[]; };
+layout(set = 0, binding = 2) buffer Bias { float bias[]; };
+layout(push_constant) uniform PC { uint nh; uint drel; uint extent; } pc;
+void main() {
+    uint idx = gl_GlobalInvocationID.x;
+    if (idx >= pc.nh * pc.extent) return;
+    uint h = idx / pc.extent;
+    uint d = idx % pc.extent;
+    uint rb = h * pc.drel;
+    uint pb2 = d * pc.drel;
+    float acc = 0.0;
+    for (uint i = 0; i < pc.drel; ++i) acc += rs[rb + i] * p[pb2 + i];
+    bias[idx] = acc;
+}

@@ -118,7 +118,7 @@ int main(void)
     *(uint32_t *)gpbp=(uint32_t)GP1; ((uint32_t *)gpbp)[1]=(uint32_t)CAP; /* gp buffer = {gp,cap} */
     uint64_t ao=0, xn0b=0;
     if(!wubu_vk_graph_begin(gp)){printf("FAIL begin p\n");return 1;}
-    if(!wubu_vk_graph_rec_attn2_prewo_dgp_snap_msg(gp,TQ,rq,TY,TK,rk,TY,TV,rv,TY,TO,ro,TY,NROWS_O,nw,qcl,1e-5f,NIN,NH,HD,NKV,GP1,CAP,CONVK,kcw,vcw,Kh,Vh,bias,sink,kcb_snap,vcb_snap,hxb,hgpb,hmsg,msgdw,msgfw,msggw,RANK,&ao,&xn0b,NULL,NULL,0,NULL,NULL)){printf("FAIL rec msg\n");return 1;}
+    if(!wubu_vk_graph_rec_attn2_prewo_dgp_snap_msg(gp,TQ,rq,TY,TK,rk,TY,TV,rv,TY,TO,ro,TY,NROWS_O,nw,qcl,1e-5f,NIN,NH,HD,NKV,GP1,CAP,CONVK,kcw,vcw,Kh,Vh,bias,sink,kcb_snap,vcb_snap,hxb,hgpb,hmsg,msgdw,msgfw,msggw,RANK,&ao,&xn0b,NULL,NULL,0,NULL,NULL,0,0,NULL,0,0,NULL,0,NULL,NULL,0,1024,0)){printf("FAIL rec msg\n");return 1;}
     if(!wubu_vk_graph_end(gp)){printf("FAIL end p\n");return 1;}
     float *aomap=wubu_vk_graph_buf_map(gp,ao); /* stop_before_wo: output lives in attn_out buf */
     if(!aomap){printf("FAIL ao map\n");return 1;}
@@ -136,7 +136,7 @@ int main(void)
       uint64_t hgpb2=wubu_vk_graph_buf(gq,8,1,&gpb2);
       if(!hxb2||!hob2||!hgpb2||!wubu_vk_graph_begin(gq)){printf("FAIL prenorm new\n");return 1;}
       uint64_t ao2=0,x0=0,x1h=0,x2h=0;
-      if(!wubu_vk_graph_rec_attn2_prewo_dgp_snap_msg(gq,TQ,rq,TY,TK,rk,TY,TV,rv,TY,TO,ro,TY,NROWS_O,nw,qcl,1e-5f,NIN,NH,HD,NKV,GP1,CAP,CONVK,kcw,vcw,Kh,Vh,bias,sink,kcb_snap,vcb_snap,hxb2,hgpb2,0,NULL,NULL,NULL,RANK,&ao2,&x0,NULL,NULL,1,&x1h,&x2h)){printf("FAIL rec prenorm\n");return 1;}
+      if(!wubu_vk_graph_rec_attn2_prewo_dgp_snap_msg(gq,TQ,rq,TY,TK,rk,TY,TV,rv,TY,TO,ro,TY,NROWS_O,nw,qcl,1e-5f,NIN,NH,HD,NKV,GP1,CAP,CONVK,kcw,vcw,Kh,Vh,bias,sink,kcb_snap,vcb_snap,hxb2,hgpb2,0,NULL,NULL,NULL,RANK,&ao2,&x0,NULL,NULL,1,&x1h,&x2h,0,0,NULL,0,0,NULL,0,NULL,NULL,0,1024,0)){printf("FAIL rec prenorm\n");return 1;}
       if(!wubu_vk_graph_end(gq)){printf("FAIL end prenorm\n");return 1;}
       float *aom2=wubu_vk_graph_buf_map(gq,ao2); xn0m2=wubu_vk_graph_buf_map(gq,x0); xn1m2=wubu_vk_graph_buf_map(gq,x1h); xn2m2=wubu_vk_graph_buf_map(gq,x2h);
       if(!aom2||!xn0m2||!xn1m2||!xn2m2){printf("FAIL prenorm maps\n");return 1;}

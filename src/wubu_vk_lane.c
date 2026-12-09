@@ -4632,9 +4632,9 @@ static int graph_pin(vk_graph_t *g, entry *e);
  * Ring contents before slot are whatever the caller uploaded at record time (gate-grade:
  * engine slice appends by replaying with gp advancing via re-record per slot phase). */
 typedef struct { VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe; int ready, failed; } dgp_kernel_t;
-static dgp_kernel_t SRD, ARD, BTD, LCDK, RNDK; /* slice 7g-b device-gp kernels (defs below) */
+static dgp_kernel_t SRD, ARD, BTD, LCDK, RNDK, REL; /* slice 7g-b device-gp kernels (defs below); REL = relbias (2026-12-09) */
 static int srd_ready(void); static int ard_ready(void);
-static int btd_ready(void); static int lcdk_ready(void); static int rndk_ready(void);
+static int btd_ready(void); static int lcdk_ready(void); static int rndk_ready(void); static int rel_ready(void);
 static int graph_attn2_body(vk_graph_t *g, int64_t tid_q, const void *rows_q, int ty_q,
                                int64_t tid_k, const void *rows_k, int ty_k,
                                int64_t tid_v, const void *rows_v, int ty_v,
@@ -4646,12 +4646,13 @@ static int graph_attn2_body(vk_graph_t *g, int64_t tid_q, const void *rows_q, in
                                const float *bias_host, const float *sink_host,
                                uint64_t xb_in_, uint64_t *out_buf, int stop_before_wo, uint64_t *attn_out_buf, int use_dgp, uint64_t gpb_h,
                             const float *kcb_snap, const float *vcb_snap, float **bib_map, float **sib_map,
-                               uint64_t msgsb_h, const float *const *msg_dw, const float *const *msg_fw, const float *const *msg_gw, int msg_rank, uint64_t *xn0_out, int pre_normed, uint64_t *xn1_out, uint64_t *xn2_out)
+                               uint64_t msgsb_h, const float *const *msg_dw, const float *const *msg_fw, const float *const *msg_gw, int msg_rank, uint64_t *xn0_out, int pre_normed, uint64_t *xn1_out, uint64_t *xn2_out, int has_relbias, int64_t tid_wrel, const void *rows_wrel, int ty_wrel, int64_t tid_sink, const void *rows_sink, int ty_sink, const float *relP, const float *relscale, int drel, int extent, int has_sinkbt)
 {
     if (!g || !lc_ready() || !sr_ready() || !ar_ready() || !sx_ready()) return 0;
     if (use_dgp && !gpb_h) return 0; /* slice 7g-b: device-gp needs caller's gp buffer */
     const int msg_mode = msg_rank > 0; /* slice 7g-e: per-slot message-gated q/k/v inputs (loop passes 2-3); dgp-only */
     if (msg_mode && (!use_dgp || !pre_normed && (!msgsb_h || !msg_dw || !msg_fw || !msg_gw))) return 0;
+    if (has_relbias && (!rel_ready() || drel <= 0 || extent != 1024 || !relP || !relscale)) return 0; /* bib_ alloc is nh*1024 */
     static int dgp_mask = -1; /* IN2_DGP_MASK debug bisect: 1 bt, 2 hist, 4 conv, 8 attn; 16/32/64/128 disable SRDk/LCDK/SRDv/RNDK */
     if (dgp_mask < 0) { const char *_e = getenv("IN2_DGP_MASK"); dgp_mask = _e ? atoi(_e) : 15; }
     const int dgp_hist = use_dgp && (dgp_mask & 2);
@@ -4685,6 +4686,12 @@ static int graph_attn2_body(vk_graph_t *g, int64_t tid_q, const void *rows_q, in
     vcw_ = graph_buf_impl(g, (VkDeviceSize) kdim * (size_t) conv_k * 4, 1, &vcp);
     bib_ = graph_buf_impl(g, (VkDeviceSize) nh * (size_t) 1024 * 4, 1, &bibp_);
     sib_ = graph_buf_impl(g, (VkDeviceSize) nh * 4, 1, &sibp_);
+    VkBuffer rs2_ = 0, prel_ = 0, pscl_ = 0; float *prelp_ = NULL, *psclp_ = NULL;
+    if (has_relbias) { /* relbias chain buffers (2026-12-09): rs2 scratch, P + clip-scale record-time copies */
+        rs2_ = graph_buf_impl(g, (VkDeviceSize) nh * (size_t) drel * 4, 0, NULL);
+        prel_ = graph_buf_impl(g, (VkDeviceSize) extent * (size_t) drel * 4, 1, &prelp_);
+        pscl_ = graph_buf_impl(g, (VkDeviceSize) nh * (size_t) drel * 4, 1, &psclp_);
+    }
     aob_ = graph_buf_impl(g, (VkDeviceSize) qdim * 4, 1, &aobp_); /* mapped: attn_out readback (7g-e gate/wiring) */
     ab_ = graph_buf_impl(g, (VkDeviceSize) n_in * 4, 1, &abp_); /* mapped: xn0 readback (7g-e) */
     ob_ = graph_buf_impl(g, (VkDeviceSize) n_orows * 4, 1, &omap_);
@@ -4712,7 +4719,7 @@ static int graph_attn2_body(vk_graph_t *g, int64_t tid_q, const void *rows_q, in
     if (xn1_out) *xn1_out = ab1_;
     if (xn2_out) *xn2_out = ab2_;
     g->kcb = kcb_; g->vcb = vcb_; g->aob = aob_; g->krawb = krawb_; g->vrawb = vrawb_;
-    if (!wb_ || !ab_ || !sb_ || !qb_ || !qclb_ || !krawb_ || !vrawb_ || !kcb_ || !vcb_ || !kcw_ || !vcw_ || !bib_ || !sib_ || !aob_ || !ob_ || !sb2buf || (!xb_in_ && !xb_)) {
+    if (!wb_ || !ab_ || !sb_ || !qb_ || !qclb_ || !krawb_ || !vrawb_ || !kcb_ || !vcb_ || !kcw_ || !vcw_ || !bib_ || !sib_ || (has_relbias && (!rs2_ || !prel_ || !pscl_)) || !aob_ || !ob_ || !sb2buf || (!xb_in_ && !xb_)) {
         entry_unpin(eq); entry_unpin(ek); entry_unpin(ev); entry_unpin(eo); return 0;
     }
     if (!xb_in_) { xb_ = xb_; g->xmap = xmap_; }
@@ -4727,16 +4734,38 @@ static int graph_attn2_body(vk_graph_t *g, int64_t tid_q, const void *rows_q, in
     memcpy(vrawp_, V_hist, sizeof(float) * (size_t) cap * (size_t) kdim);
     memcpy(kcp, k_conv_w, sizeof(float) * (size_t) kdim * (size_t) conv_k);
     memcpy(vcp, v_conv_w, sizeof(float) * (size_t) kdim * (size_t) conv_k);
-    memcpy(bibp_, bias_host, sizeof(float) * (size_t) nh * 1024);
-    memcpy(sibp_, sink_host, sizeof(float) * (size_t) nh);
+    if (!has_relbias) memcpy(bibp_, bias_host, sizeof(float) * (size_t) nh * 1024);
+    if (!has_sinkbt) memcpy(sibp_, sink_host, sizeof(float) * (size_t) nh); /* sink may stay host (BF16 ty30, 2026-12-09) */
+    if (has_relbias && prelp_ && psclp_) { memcpy(prelp_, relP, sizeof(float) * (size_t) extent * (size_t) drel); memcpy(psclp_, relscale, sizeof(float) * (size_t) nh * (size_t) drel); }
     const uint32_t slot = (uint32_t) (gp % cap);
+    entry *erel = NULL, *esink = NULL;
+    if (has_relbias) { /* resolved late so early exits above never pin them */
+        erel = graph_entry_resolve(tid_wrel, rows_wrel, ty_wrel, nh * drel, n_in);
+        if (!erel) { entry_unpin(eq); entry_unpin(ek); entry_unpin(ev); entry_unpin(eo); return 0; }
+    }
+    if (has_sinkbt) {
+        esink = graph_entry_resolve(tid_sink, rows_sink, ty_sink, nh, n_in);
+        if (!esink) { entry_unpin(erel); entry_unpin(eq); entry_unpin(ek); entry_unpin(ev); entry_unpin(eo); return 0; }
+    }
     VkDescriptorSet ds_rn, ds_sx1, ds_bq, ds_lcq, ds_bk, ds_bvv, ds_av, ds_sx2, ds_bo;
     if (!graph_ds_alloc(g, RN.dsl, &ds_rn) || !graph_ds_alloc(g, g_dsl_sx, &ds_sx1) ||
         !graph_ds_alloc(g, L.dsl, &ds_bq) || !graph_ds_alloc(g, LC.dsl, &ds_lcq) ||
         !graph_ds_alloc(g, L.dsl, &ds_bk) || !graph_ds_alloc(g, L.dsl, &ds_bvv) ||
         !graph_ds_alloc(g, AR.dsl, &ds_av) || !graph_ds_alloc(g, g_dsl_sx, &ds_sx2) ||
         !graph_ds_alloc(g, L.dsl, &ds_bo)) {
-        entry_unpin(eq); entry_unpin(ek); entry_unpin(ev); entry_unpin(eo); return 0;
+        entry_unpin(erel); entry_unpin(esink); entry_unpin(eq); entry_unpin(ek); entry_unpin(ev); entry_unpin(eo); return 0;
+    }
+    VkDescriptorSet ds_brel = VK_NULL_HANDLE, ds_bsink = VK_NULL_HANDLE, ds_lcrs = VK_NULL_HANDLE, ds_rel = VK_NULL_HANDLE;
+    if (has_relbias) {
+        if (!graph_ds_alloc(g, L.dsl, &ds_brel) || !graph_ds_alloc(g, LC.dsl, &ds_lcrs) || !graph_ds_alloc(g, REL.dsl, &ds_rel)) {
+            entry_unpin(erel); entry_unpin(esink); entry_unpin(eq); entry_unpin(ek); entry_unpin(ev); entry_unpin(eo); return 0; }
+        { VkBuffer bufs[5] = { erel->w, erel->ws, ab_, sb_, rs2_ }; graph_ds_write(ds_brel, bufs, 5); }
+        { VkBuffer bufs[2] = { rs2_, pscl_ }; graph_ds_write(ds_lcrs, bufs, 2); }
+        { VkBuffer bufs[3] = { rs2_, prel_, bib_ }; graph_ds_write(ds_rel, bufs, 3); }
+    }
+    if (has_sinkbt) {
+        if (!graph_ds_alloc(g, L.dsl, &ds_bsink)) { entry_unpin(erel); entry_unpin(esink); entry_unpin(eq); entry_unpin(ek); entry_unpin(ev); entry_unpin(eo); return 0; }
+        { VkBuffer bufs[5] = { esink->w, esink->ws, ab_, sb_, sib_ }; graph_ds_write(ds_bsink, bufs, 5); }
     }
     { VkBuffer bufs[3] = { xb_, wb_, ab_ }; graph_ds_write(ds_rn, bufs, 3); }
     { VkBuffer bufs[2] = { ab_, sb_ }; graph_ds_write(ds_sx1, bufs, 2); }
@@ -4777,6 +4806,34 @@ static int graph_attn2_body(vk_graph_t *g, int64_t tid_q, const void *rows_q, in
       vkCmdPushConstants(g->cb, g_pl_sx, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
     vkCmdDispatch(g->cb, (uint32_t) ((n_in / 16 + 255) / 256), 1u, 1u);
     graph_barrier(g->cb);
+    if (has_relbias) { /* relbias chain (2026-12-09): bt(wrel)->rs2, bt(sink)->sib_, l2clip(rs2,scale,8.0), relbias->bib_. Source ab_ (slot0 act; host-filled when pre_normed). */
+        vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.pipe);
+        vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.pl, 0, 1, &ds_brel, 0, NULL);
+        { struct { uint32_t n_rows, nblk, xbase, ybase; } pc2 = { (uint32_t) (nh * drel), (uint32_t) (n_in / 32), 0u, 0u };
+          vkCmdPushConstants(g->cb, L.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc2, &pc2); }
+        vkCmdDispatch(g->cb, (uint32_t) (((nh * drel) + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG), 1, 1);
+        graph_barrier(g->cb);
+        vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, LC.pipe);
+        vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, LC.pl, 0, 1, &ds_lcrs, 0, NULL);
+        { struct { uint32_t nh2, hd2; float thr; uint32_t use_scale; } pc3 = { (uint32_t) nh, (uint32_t) drel, 8.0f, 1u };
+          vkCmdPushConstants(g->cb, LC.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc3, &pc3); }
+        vkCmdDispatch(g->cb, (uint32_t) nh, 1u, 1u);
+        graph_barrier(g->cb);
+        vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, REL.pipe);
+        vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, REL.pl, 0, 1, &ds_rel, 0, NULL);
+        { struct { uint32_t nh2, drel2, ext2; } pc4 = { (uint32_t) nh, (uint32_t) drel, (uint32_t) extent };
+          vkCmdPushConstants(g->cb, REL.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc4, &pc4); }
+        vkCmdDispatch(g->cb, (uint32_t) ((nh * extent + 127) / 128), 1u, 1u);
+        graph_barrier(g->cb);
+    }
+    if (has_sinkbt) { /* bt(sink)->sib_ (2026-12-09 split: engine sink is BF16 ty30, stays host there) */
+        vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.pipe);
+        vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.pl, 0, 1, &ds_bsink, 0, NULL);
+        { struct { uint32_t n_rows, nblk, xbase, ybase; } pc2 = { (uint32_t) nh, (uint32_t) (n_in / 32), 0u, 0u };
+          vkCmdPushConstants(g->cb, L.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc2, &pc2); }
+        vkCmdDispatch(g->cb, (uint32_t) ((nh + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG), 1, 1);
+        graph_barrier(g->cb);
+    }
     /* bt wq act -> q */
     vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.pipe);
     vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.pl, 0, 1, &ds_bq, 0, NULL);
@@ -5009,7 +5066,7 @@ static int graph_attn2_body(vk_graph_t *g, int64_t tid_q, const void *rows_q, in
     if (stop_before_wo) {
         if (attn_out_buf) *attn_out_buf = (uint64_t) (uintptr_t) aob_;
         if (out_buf) *out_buf = (uint64_t) (uintptr_t) aob_;
-        if (!graph_pin(g, eq) || !graph_pin(g, ek) || !graph_pin(g, ev) || !graph_pin(g, eo)) return 0;
+        if (!graph_pin(g, eq) || !graph_pin(g, ek) || !graph_pin(g, ev) || !graph_pin(g, eo) || (has_relbias && !graph_pin(g, erel)) || (has_sinkbt && !graph_pin(g, esink))) return 0; /* relbias entries owned by graph too (2026-12-09) */
         g->e_q = eq; g->e_k = ek; g->e_v = ev; g->e_o = eo;
         g->n_in = n_in; g->n_rows = n_orows; g->rows_tok = 1;
         g->eps = eps; g->weighted = norm_w != NULL;
@@ -5028,7 +5085,7 @@ static int graph_attn2_body(vk_graph_t *g, int64_t tid_q, const void *rows_q, in
     { struct { uint32_t n_rows, nblk, xbase, ybase; } pc = { (uint32_t) n_orows, (uint32_t) (qdim / 32), 0u, 0u };
       vkCmdPushConstants(g->cb, L.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
     vkCmdDispatch(g->cb, (uint32_t) ((n_orows + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG), 1, 1);
-    if (!graph_pin(g, eq) || !graph_pin(g, ek) || !graph_pin(g, ev) || !graph_pin(g, eo)) return 0;
+    if (!graph_pin(g, eq) || !graph_pin(g, ek) || !graph_pin(g, ev) || !graph_pin(g, eo) || (has_relbias && !graph_pin(g, erel)) || (has_sinkbt && !graph_pin(g, esink))) return 0; /* relbias entries owned by graph too (2026-12-09) */
     g->e_q = eq; g->e_k = ek; g->e_v = ev; g->e_o = eo;
     g->n_in = n_in; g->n_rows = n_orows; g->rows_tok = 1;
     g->eps = eps; g->weighted = norm_w != NULL;
@@ -5052,7 +5109,7 @@ int wubu_vk_graph_record_attn2(vk_graph_t *g, int64_t tid_q, const void *rows_q,
     if (!graph_attn2_body(g, tid_q, rows_q, ty_q, tid_k, rows_k, ty_k, tid_v, rows_v, ty_v,
                           tid_o, rows_o, ty_o, n_orows, norm_w, q_clip, eps, n_in,
                           nh, hd, nkv, gp, cap, conv_k, k_conv_w, v_conv_w,
-                          K_hist, V_hist, bias_host, sink_host, 0, NULL, 0, NULL, 0, 0, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, 0, NULL, 0, NULL, NULL)) return 0;
+                          K_hist, V_hist, bias_host, sink_host, 0, NULL, 0, NULL, 0, 0, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, 0, NULL, 0, NULL, NULL, 0, 0, NULL, 0, 0, NULL, 0, NULL, NULL, 0, 0, 0)) return 0;
     return wubu_vk_graph_end(g);
 }
 /* Append-form attn2 (slice 6f): record into an OPEN graph CB. xb_in=0 allocates own input
@@ -5072,7 +5129,7 @@ int wubu_vk_graph_rec_attn2(vk_graph_t *g, int64_t tid_q, const void *rows_q, in
     return graph_attn2_body(g, tid_q, rows_q, ty_q, tid_k, rows_k, ty_k, tid_v, rows_v, ty_v,
                             tid_o, rows_o, ty_o, n_orows, norm_w, q_clip, eps, n_in,
                             nh, hd, nkv, gp, cap, conv_k, k_conv_w, v_conv_w,
-                            K_hist, V_hist, bias_host, sink_host, xb_in, out_buf, 0, NULL, 0, 0, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, 0, NULL, 0, NULL, NULL);
+                            K_hist, V_hist, bias_host, sink_host, xb_in, out_buf, 0, NULL, 0, 0, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, 0, NULL, 0, NULL, NULL, 0, 0, NULL, 0, 0, NULL, 0, NULL, NULL, 0, 0, 0);
 }
 
 /* ---- GPU loop message gate (overhaul slice 5): in2_message_gate in one dispatch. */
@@ -5471,7 +5528,7 @@ int wubu_vk_graph_rec_attn2_prewo(vk_graph_t *g, int64_t tid_q, const void *rows
     return graph_attn2_body(g, tid_q, rows_q, ty_q, tid_k, rows_k, ty_k, tid_v, rows_v, ty_v,
                             tid_o, rows_o, ty_o, n_orows, norm_w, q_clip, eps, n_in,
                             nh, hd, nkv, gp, cap, conv_k, k_conv_w, v_conv_w,
-                            K_hist, V_hist, bias_host, sink_host, xb_in, NULL, 1, attn_out_buf, 0, 0, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, 0, NULL, 0, NULL, NULL);
+                            K_hist, V_hist, bias_host, sink_host, xb_in, NULL, 1, attn_out_buf, 0, 0, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, 0, NULL, 0, NULL, NULL, 0, 0, NULL, 0, 0, NULL, 0, NULL, NULL, 0, 0, 0);
 }
 /* Device-gp prewo (slice 7g-b): ONE recorded CB replays at any position; caller owns
  * gpb (4B mapped graph buffer) and writes *(uint32_t *)map = gp before each replay.
@@ -5491,7 +5548,7 @@ int wubu_vk_graph_rec_attn2_prewo_dgp(vk_graph_t *g, int64_t tid_q, const void *
     return graph_attn2_body(g, tid_q, rows_q, ty_q, tid_k, rows_k, ty_k, tid_v, rows_v, ty_v,
                             tid_o, rows_o, ty_o, n_orows, norm_w, q_clip, eps, n_in,
                             nh, hd, nkv, gp, cap, conv_k, k_conv_w, v_conv_w,
-                            K_hist, V_hist, bias_host, sink_host, xb_in, NULL, 1, attn_out_buf, 1, gpb, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, 0, NULL, 0, NULL, NULL);
+                            K_hist, V_hist, bias_host, sink_host, xb_in, NULL, 1, attn_out_buf, 1, gpb, NULL, NULL, NULL, NULL, 0, NULL, NULL, NULL, 0, NULL, 0, NULL, NULL, 0, 0, NULL, 0, 0, NULL, 0, NULL, NULL, 0, 0, 0);
 }
 /* Snapshot variant (slice 7g-c): kcb_snap/vcb_snap are POST-conv/clip/rmsnorm ring rows
  * (cap*kdim floats each), host-filled into the graph's persistent kcb_/vcb_ buffers at
@@ -5515,7 +5572,7 @@ int wubu_vk_graph_rec_attn2_prewo_dgp_snap(vk_graph_t *g, int64_t tid_q, const v
                             tid_o, rows_o, ty_o, n_orows, norm_w, q_clip, eps, n_in,
                             nh, hd, nkv, gp, cap, conv_k, k_conv_w, v_conv_w,
                             K_hist, V_hist, bias_host, sink_host, xb_in, NULL, 1, attn_out_buf, 1, gpb,
-                            kcb_snap, vcb_snap, bib_map, sib_map, 0, NULL, NULL, NULL, 0, NULL, 0, NULL, NULL);
+                            kcb_snap, vcb_snap, bib_map, sib_map, 0, NULL, NULL, NULL, 0, NULL, 0, NULL, NULL, 0, 0, NULL, 0, 0, NULL, 0, NULL, NULL, 0, 0, 0);
 }
 
 /* Message-gated snapshot variant (slice 7g-e): loop passes 2-3. msgsb is a caller-owned
@@ -5535,14 +5592,14 @@ int wubu_vk_graph_rec_attn2_prewo_dgp_snap_msg(vk_graph_t *g, int64_t tid_q, con
                                            uint64_t xb_in, uint64_t gpb, uint64_t msgsb,
                                            const float *const *msg_dw, const float *const *msg_fw, const float *const *msg_gw, int msg_rank,
                                            uint64_t *attn_out_buf, uint64_t *xn0_buf, float **bib_map, float **sib_map,
-                                           int pre_normed, uint64_t *xn1_buf, uint64_t *xn2_buf)
+                                           int pre_normed, uint64_t *xn1_buf, uint64_t *xn2_buf, int has_relbias, int64_t tid_wrel, const void *rows_wrel, int ty_wrel, int64_t tid_sink, const void *rows_sink, int ty_sink, const float *relP, const float *relscale, int drel, int extent, int has_sinkbt)
 {
     if (!g || g->recorded || !kcb_snap || !vcb_snap || msg_rank <= 0 || (!pre_normed && !msgsb)) return 0;
     return graph_attn2_body(g, tid_q, rows_q, ty_q, tid_k, rows_k, ty_k, tid_v, rows_v, ty_v,
                             tid_o, rows_o, ty_o, n_orows, norm_w, q_clip, eps, n_in,
                             nh, hd, nkv, gp, cap, conv_k, k_conv_w, v_conv_w,
                             K_hist, V_hist, bias_host, sink_host, xb_in, NULL, 1, attn_out_buf, 1, gpb,
-                            kcb_snap, vcb_snap, bib_map, sib_map, msgsb, msg_dw, msg_fw, msg_gw, msg_rank, xn0_buf, pre_normed, xn1_buf, xn2_buf);
+                            kcb_snap, vcb_snap, bib_map, sib_map, msgsb, msg_dw, msg_fw, msg_gw, msg_rank, xn0_buf, pre_normed, xn1_buf, xn2_buf, has_relbias, tid_wrel, rows_wrel, ty_wrel, tid_sink, rows_sink, ty_sink, relP, relscale, drel, extent, has_sinkbt);
 }
 
 /* ---- elementwise gate/residual kernels (slice 7 prep): gatemul + addvec, entry + graph record. */
@@ -5700,6 +5757,14 @@ static int lcdk_ready(void)
     if (!wubu_vk_kernel2("shaders/l2clip_dgp.spv", LCDK.dsl, 20, &LCDK.pl, &LCDK.pipe)) { LCDK.failed = 1; return 0; }
     LCDK.ready = 1; return 1;
 }
+static int rel_ready(void) /* relbias.comp: bias[h][d] = rs[h].P[d] (2026-12-09) */
+{
+    if (REL.ready) return 1;
+    if (REL.failed) return 0;
+    if (!wubu_vk_ds_layout(&REL.dsl, 3)) { REL.failed = 1; return 0; }
+    if (!wubu_vk_kernel2("shaders/relbias.spv", REL.dsl, 12, &REL.pl, &REL.pipe)) { REL.failed = 1; return 0; }
+    REL.ready = 1; return 1;
+}
 static dgp_kernel_t COPYK; /* slice 7g-d: device-gp copy (3 bindings) */
 static int copyk_ready(void)
 {
@@ -5734,6 +5799,21 @@ int wubu_vk_graph_rec_shortconv_ring_dgp(vk_graph_t *g, uint64_t xb_, uint64_t w
     return 1;
 }
 /* l2clip with device-gp slot offset (slice 7g-b): in-place clip of slot gp%cap heads. */
+int wubu_vk_graph_rec_relbias(vk_graph_t *g, uint64_t rsb_, uint64_t pb_, uint64_t biasb_, int nh, int drel, int extent)
+{
+    if (!g || !g->cb || !rel_ready()) return 0;
+    if (nh <= 0 || drel <= 0 || extent <= 0) return 0;
+    VkDescriptorSet ds;
+    if (!graph_ds_alloc(g, REL.dsl, &ds)) return 0;
+    { VkBuffer bufs[3] = { (VkBuffer)(uintptr_t) rsb_, (VkBuffer)(uintptr_t) pb_, (VkBuffer)(uintptr_t) biasb_ };
+      graph_ds_write_off(ds, bufs, (const VkDeviceSize[]){0,0,0}, 3); }
+    vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, REL.pipe);
+    vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, REL.pl, 0, 1, &ds, 0, NULL);
+    { struct { uint32_t nh2, drel2, ext2; } pc = { (uint32_t) nh, (uint32_t) drel, (uint32_t) extent };
+      vkCmdPushConstants(g->cb, REL.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
+    vkCmdDispatch(g->cb, (uint32_t) ((nh * extent + 127) / 128), 1u, 1u);
+    return 1;
+}
 int wubu_vk_graph_rec_l2clip_dgp(vk_graph_t *g, uint64_t xb_, uint64_t sb_, uint64_t gpb_,
                                  int nh, int hd, float thr, int use_scale)
 {

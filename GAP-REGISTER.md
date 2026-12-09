@@ -1204,3 +1204,52 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
   in2_matvec_quant_mt per expert (in2_moe.c:2199), timers nest/thread-sum and do
   not split cleanly. GPU token MoE path investigation is next; do not claim CB
   speedups until whole-token chaining lands.
+
+### 2026-12-09 Strata SOURCE read (Niko1221/Strata @6e38f588 session.hpp + pool.hpp, user-steered)
+- "THE ENGINE IS LAUNCH-BOUND, NOT BANDWIDTH-BOUND": every kernel ~0.028ms incl a
+  48-element gdn_gate; null-stream launch cost on WDDM. 43-node block graph replay
+  1.585ms vs 2.393ms direct launches = 1.51x pure launch overhead. (Linux/Vulkan launch
+  is cheaper than WDDM CUDA but our census floor is ~32us/op wall — same disease.)
+- Shape: ONE CAPTURED GRAPH PER LAYER (pre[l]) + SECOND GRAPH post[l] (moe_finish +
+  gr_write) launched AFTER the CPU pool; per-token values via fixed-address device
+  buffers (rounds 211-214); host launches pre[l], POLLS A DOORBELL (device flag written
+  by a kernel inside pre[l] after moe_route), pool starts while pre[l]'s tail (shared
+  expert) still runs. rings_mid_graph counts layers where pool truly overlapped.
+- Measured round trip (--no-pool): 38.73ms/tok vs 26.32ms pure-GPU floor; ~12.4ms/tok
+  (0.258ms/layer) is host loop with NO expert work. Split at the ring: ms_to_ring
+  (launch->observed) vs ms_host (ring->next pre launched; GPU IDLE throughout unless
+  pre tail covers it). Fix for large ms_host = fewer driver calls, not faster kernels.
+- Experts: "A per-layer CPU pool cannot be hidden behind a strictly serial residual
+  chain" — the CPU term is answered by Phase 3's VRAM CACHE (hot experts resident;
+  pool only on miss), not by overlap. Pool itself: flat batch, fetch_add claims,
+  DRAM-bound 42.55GB/s on 6 cores; epoch-tagged claims after issue #29.
+- Transfer: (1) doorbell spin-poll overlap instead of per-visit fence waits;
+  (2) VRAM expert slabs resident with pack paid ONCE off critical path;
+  (3) fewer driver calls between CBs (our ms_host analog: pre 156us + replay 434us
+  + refresh 67us per visit measured 7g-e). Provenance: 104.7 tok/s bar recorded
+  2026-12-07 from same-box Strata binary; this commit shows intermediate floors.
+
+### 2026-12-09 ty42 down-on-GPU experiments REJECTED (measured, reverted)
+- Per-expert predicate widen (IN2_DN_LANE ty42 via iq group): 0.78 tok/s + IDS differ.
+- Full-tensor q20_group upload (95MB x 48 layers): 0.71 tok/s + differ (entry-cache thrash).
+- Per-expert slab uploads (0.75MB, LRU): VRAM ballooned to 7.2GB, pack-on-miss in the
+  visit path, run had to be killed at >240s. Pack cost must move off the critical path
+  (warm/async, Strata Phase-3 style) before GPU down can win. Down stays CPU for now.
+- Chain (IN2_MOE_CHAIN_FORCE): 9.31 tok/s + IDS differ. Rejected as-is.
+- IN2_GU_GROUP / IN2_VK_EXPS / IN2_IQ2M: token-identical, speed within noise of base.
+
+### 2026-12-09 relbias-in-CB (slice 7g-f): bias chain moved into the CB; per-visit fences remain the tax
+- New shader relbias.comp (+rec: wubu_vk_graph_rec_relbias): bias[h][d]=sum_r rs[h][r]*P[d][r].
+- graph_attn2_body grows optional relbias mode: bt(wrel)->rs2, l2clip(rs2,relscale,8.0),
+  relbias->bib_ recorded right after act (source ab_, host-filled under pre_normed).
+  Sink bt is a SEPARATE flag (has_sinkbt): engine sink tensor is BF16 (ty30) with no bt
+  packer in the lane, so engine keeps sink host-filled; gate proves both-in-CB with Q8_0.
+- Gate test_vk_graph_prewo_relbias PASS both variants (2.4e-07 / 6.0e-08). Engine A/B
+  @128: off token-identical; on finite/coherent, 9.34-9.43 vs off 10.42-10.46 tok/s
+  (machine-warm variance; off was 9.2-9.4 cold). Saved host pre (~140us x 32 msg visits)
+  is eaten by longer replay + per-visit fence context (~90us x 48). CB stays default-OFF.
+- Structural read (Strata round-trip agrees): per-layer graphs alone do not win while
+  every visit fence-waits and the host seam (pre+refresh ~157us/visit) remains. Next
+  levers in order: (1) GPU-resident experts with pack paid once off-path (37ms/tok MoE
+  CPU phase is the whale; pack-on-miss measured catastrophic, see entry above);
+  (2) whole-token CB chaining (Strata P3) to remove per-visit waits.

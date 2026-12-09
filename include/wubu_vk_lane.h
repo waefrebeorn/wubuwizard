@@ -197,7 +197,7 @@ int wubu_vk_graph_rec_attn2_prewo_dgp_snap_msg(vk_graph_t *g, int64_t tid_q, con
                                            uint64_t xb_in, uint64_t gpb, uint64_t msgsb,
                                            const float *const *msg_dw, const float *const *msg_fw, const float *const *msg_gw, int msg_rank,
                                            uint64_t *attn_out_buf, uint64_t *xn0_buf,
-                                           float **bib_map, float **sib_map, int pre_normed, uint64_t *xn1_buf, uint64_t *xn2_buf);
+                                           float **bib_map, float **sib_map, int pre_normed, uint64_t *xn1_buf, uint64_t *xn2_buf, int has_relbias, int64_t tid_wrel, const void *rows_wrel, int ty_wrel, int64_t tid_sink, const void *rows_sink, int ty_sink, const float *relP, const float *relscale, int drel, int extent, int has_sinkbt);
 int wubu_vk_graph_rec_attn2_prewo(vk_graph_t *g, int64_t tid_q, const void *rows_q, int ty_q,
                                   int64_t tid_k, const void *rows_k, int ty_k,
                                   int64_t tid_v, const void *rows_v, int ty_v,
@@ -219,6 +219,7 @@ int wubu_vk_graph_rec_conv_stream(vk_graph_t *g, uint64_t xb, uint64_t ringb, ui
  * write *(uint32_t*)map = gp before replay. One CB replays at any position. */
 int wubu_vk_graph_rec_shortconv_ring_dgp(vk_graph_t *g, uint64_t xb, uint64_t wb, uint64_t ob, uint64_t gpb,
                                          int cap, int channels, int k);
+int wubu_vk_graph_rec_relbias(vk_graph_t *g, uint64_t rsb, uint64_t pb, uint64_t biasb, int nh, int drel, int extent); /* 2026-12-09 */
 int wubu_vk_graph_rec_l2clip_dgp(vk_graph_t *g, uint64_t xb, uint64_t sb, uint64_t gpb,
                                   int nh, int hd, float thr, int use_scale);
 int wubu_vk_graph_rec_rmsnorm_dgp(vk_graph_t *g, uint64_t xb, uint64_t wb, uint64_t ob, uint64_t gpb,
