@@ -14,6 +14,7 @@
 #include <math.h>
 #include <omp.h>
 #include "wubu_wall.h"
+#include "wubu_vk_lane.h"
 int wubu_vk_rmsnorm(const float *x, const float *w, int n, float eps, float *out, int rows);
 
 /* Three pieces, timed separately: the bank copy, the per-block RMS norm, and the dots. Two fix attempts (threads,
@@ -126,6 +127,59 @@ void in2_shortconv_dynamic(const float *x, int n_tok, int channels, const float 
  *     role 0 (q)   = qres[2*li]     role 1 (k)   = qkv[2*li]
  *     role 2 (v)   = qkv[2*li + 1]  role 3 (mlp) = qres[2*li + 1]
  * out is [token][role][d]. srcs is [source][token][d]. */
+
+/* in2_messages span (IN2_MSG_CB, default on): per-visit stream norms + 4-query mixattn in ONE graph
+ * submit (was 2 submits/layer-visit). io_in=[streams(n_src*d)|queries(4*d)], io_out=msgs(4*d).
+ * Keyed by (li,n_src); n_tok==1 only (srcs rows then contiguous). Decline -> direct GPU path. */
+typedef struct { vk_graph_t *g; int state; int n_src; float *io_in_map, *io_out_map; } msg_span_t;
+static msg_span_t g_msg_span[128];
+
+static int in2_msg_span_record(const float *eps_p, int li, int n_src, int d, float eps)
+{
+    (void) eps_p;
+    msg_span_t *S = &g_msg_span[li];
+    vk_graph_t *g = wubu_vk_graph_new();
+    if (!g) return 0;
+    const uint64_t hin = wubu_vk_graph_buf(g, sizeof(float) * (size_t) (n_src + 4) * (size_t) d, 1, &S->io_in_map);
+    const uint64_t hnr = wubu_vk_graph_buf(g, sizeof(float) * (size_t) n_src * (size_t) d, 0, NULL);
+    const uint64_t hq = wubu_vk_graph_buf(g, sizeof(float) * 4 * (size_t) d, 0, NULL);
+    const uint64_t hout = wubu_vk_graph_buf(g, sizeof(float) * 4 * (size_t) d, 1, &S->io_out_map);
+    int ok = hin && hnr && hq && hout && S->io_in_map && S->io_out_map;
+    if (ok) {
+        ok = wubu_vk_graph_begin(g) != 0
+          && wubu_vk_graph_rec_copy(g, hin, sizeof(float) * (size_t) n_src * (size_t) d, hq, 0, sizeof(float) * 4u * (size_t) d) != 0
+          && (wubu_vk_graph_rec_barrier(g), 1)
+          && wubu_vk_graph_rec_rmsnorm(g, hin, 0, 0, 0, hnr, 0, d, n_src, eps, 0) != 0
+          && (wubu_vk_graph_rec_barrier(g), 1)
+          && wubu_vk_graph_rec_mixattn(g, hnr, 0, hq, 0, hout, 0, n_src, 4, d) != 0
+          && wubu_vk_graph_end(g) != 0;
+        if (ok) wubu_vk_graph_set_io(g, S->io_in_map, sizeof(float) * (size_t) (n_src + 4) * (size_t) d,
+                                     S->io_out_map, sizeof(float) * 4u * (size_t) d);
+    }
+    if (!ok) { wubu_vk_graph_free(g); S->g = NULL; S->io_in_map = NULL; S->io_out_map = NULL; return 0; }
+    S->g = g; S->n_src = n_src;
+    return 1;
+}
+
+static int in2_msg_span_run(int li, int n_src, int d, float eps, const float *src_row0,
+                            const float *q0, const float *q1, const float *q2, const float *q3, float *out)
+{
+    msg_span_t *S = &g_msg_span[li];
+    if (S->state == 0 || (S->state == 1 && S->n_src != n_src)) {
+        if (S->g) { wubu_vk_graph_free(S->g); S->g = NULL; }
+        S->state = in2_msg_span_record(NULL, li, n_src, d, eps) ? 1 : 2;
+    }
+    if (S->state != 1 || !S->g || S->n_src != n_src) return 0;
+    memcpy(S->io_in_map, src_row0, sizeof(float) * (size_t) n_src * (size_t) d);
+    float *qp = S->io_in_map + (size_t) n_src * (size_t) d;
+    memcpy(qp, q0, sizeof(float) * (size_t) d);
+    memcpy(qp + d, q1, sizeof(float) * (size_t) d);
+    memcpy(qp + 2 * (size_t) d, q2, sizeof(float) * (size_t) d);
+    memcpy(qp + 3 * (size_t) d, q3, sizeof(float) * (size_t) d);
+    if (!wubu_vk_graph_submit_io(S->g, S->io_in_map)) return 0;
+    return wubu_vk_graph_poll_io(S->g, out) == 1;
+}
+
 void in2_messages(const float *srcs, int n_src, int n_tok,
                   const float *qres, const float *qkv, int li, int d, float eps, float *out)
 {
@@ -142,6 +196,9 @@ void in2_messages(const float *srcs, int n_src, int n_tok,
     /* GPU-or-die (user order): dots+softmax+mix over the normed streams on Vulkan (test_vk_mixattn PASS).
      * Norms above/below are already GPU-or-die. CPU loops below = oracle escape. */
     if (!getenv("IN2_NO_GPU_MSG")) {
+        if (!getenv("IN2_NO_MSG_CB") && n_tok == 1 && li >= 0 && li < 128 &&
+            in2_msg_span_run(li, n_src, d, eps, srcs, q[0], q[1], q[2], q[3], out))
+            { free(nr); free(al); return; }
         float *qb = (float *)malloc(sizeof(float) * 4u * (size_t) d);
         if (!qb) { free(nr); free(al); in2_stinky_die("layer:in2_messages", li); }
         for (int t = 0; t < n_tok; ++t) {

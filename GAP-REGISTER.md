@@ -1984,3 +1984,9 @@ l2clip_dgp push 20->32B (+tau_alpha,tau_floor,use_tau; tau read only when use_ta
   restriction lifted, census 38594 @64. LESSON: sumx buffers are n/16 floats, never 4.
 - Sumx-size audit (2026-12-09): all other rec_sumx sites verified correct (sliding hsxn d/16,
   hsg qdim/16; fullseq seg1 hsx_* d/16). Only seg2 had it wrong. @512 5.31 tok/s, gates PASS.
+
+## 2026-12-09 in2_messages span (IN2_MSG_CB, default on)
+- Per-visit stream rmsnorms + 4-query mixattn were 2 submits x 36 layers/token; now one recorded
+  graph (rec_copy queries -> rec_rmsnorm rows=n_src -> rec_mixattn 4q), keyed (li,n_src),
+  n_tok==1 only, decline -> direct GPU path. Census 38594 -> 37082 @64 (-1512; partial engage:
+  not every visit is n_tok==1). Text identical on/off (IN2_NO_MSG_CB escape).
