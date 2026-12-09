@@ -30,6 +30,7 @@
 #define WUBU_VK_HIVE_CHUNK 64
 #define VK_LANE_ROWS_WG_NV4 4            /* must match ROWS_PER_WG in shaders/nvfp4_group.comp (default 4) */
 #define VK_LANE_ROWS_WG   8              /* must match ROWS_PER_WG in q8_gemm.comp and in every iq *_group.comp */
+#define VK_LANE_CONV_WG    256            /* threads per workgroup for the SR/LC conv GEMV kernels; dispatch grid = ceil(kdim/VK_LANE_CONV_WG) */
 #define VK_LANE_MAX_EXPS  8              /* experts visited per layer-visit */
 /* Staging for the multi-position down GEMM (q2_0_gemm_m): the same expert set but n_pos tokens' activations and results.
  * A single-vector staging buffer holds only 16384/1152 = 14 positions at this model's DFF, so the buffers carry 8x that:
@@ -4756,7 +4757,7 @@ static int graph_attn2_body(vk_graph_t *g, int64_t tid_q, const void *rows_q, in
         vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, SR.pl, 0, 1, &dkc[t], 0, NULL);
         { struct { uint32_t channels, k, gp, cap; } pc = { (uint32_t) kdim, (uint32_t) conv_k, (uint32_t) p, (uint32_t) cap };
           vkCmdPushConstants(g->cb, SR.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
-        vkCmdDispatch(g->cb, (uint32_t) ((kdim + 255) / 256), 1u, 1u);
+        vkCmdDispatch(g->cb, (uint32_t) ((kdim + VK_LANE_CONV_WG - 1) / VK_LANE_CONV_WG), 1u, 1u);
         graph_barrier(g->cb);
         vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, LC.pipe);
         vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, LC.pl, 0, 1, &dck[t], 0, NULL);
@@ -4768,7 +4769,7 @@ static int graph_attn2_body(vk_graph_t *g, int64_t tid_q, const void *rows_q, in
         vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, SR.pl, 0, 1, &dvv[t], 0, NULL);
         { struct { uint32_t channels, k, gp, cap; } pc = { (uint32_t) kdim, (uint32_t) conv_k, (uint32_t) p, (uint32_t) cap };
           vkCmdPushConstants(g->cb, SR.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
-        vkCmdDispatch(g->cb, (uint32_t) ((kdim + 255) / 256), 1u, 1u);
+        vkCmdDispatch(g->cb, (uint32_t) ((kdim + VK_LANE_CONV_WG - 1) / VK_LANE_CONV_WG), 1u, 1u);
         graph_barrier(g->cb);
         vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, RN.pipe);
         vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, RN.pl, 0, 1, &drv[t], 0, NULL);
@@ -4800,7 +4801,7 @@ static int graph_attn2_body(vk_graph_t *g, int64_t tid_q, const void *rows_q, in
         vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, SR.pl, 0, 1, gp_ok ? &gp_dkc : &dkc[nwin - 1], 0, NULL);
         { struct { uint32_t channels, k, gp, cap; } pc = { (uint32_t) kdim, (uint32_t) conv_k, (uint32_t) p, (uint32_t) cap };
           vkCmdPushConstants(g->cb, SR.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
-        vkCmdDispatch(g->cb, (uint32_t) ((kdim + 255) / 256), 1u, 1u);
+        vkCmdDispatch(g->cb, (uint32_t) ((kdim + VK_LANE_CONV_WG - 1) / VK_LANE_CONV_WG), 1u, 1u);
         graph_barrier(g->cb);
         vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, LC.pipe);
         vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, LC.pl, 0, 1, &dck[nwin - 1], 0, NULL);
@@ -4812,7 +4813,7 @@ static int graph_attn2_body(vk_graph_t *g, int64_t tid_q, const void *rows_q, in
         vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, SR.pl, 0, 1, &dvv[nwin - 1], 0, NULL);
         { struct { uint32_t channels, k, gp, cap; } pc = { (uint32_t) kdim, (uint32_t) conv_k, (uint32_t) p, (uint32_t) cap };
           vkCmdPushConstants(g->cb, SR.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
-        vkCmdDispatch(g->cb, (uint32_t) ((kdim + 255) / 256), 1u, 1u);
+        vkCmdDispatch(g->cb, (uint32_t) ((kdim + VK_LANE_CONV_WG - 1) / VK_LANE_CONV_WG), 1u, 1u);
         graph_barrier(g->cb);
         vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, RN.pipe);
         vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, RN.pl, 0, 1, &drv[nwin - 1], 0, NULL);
