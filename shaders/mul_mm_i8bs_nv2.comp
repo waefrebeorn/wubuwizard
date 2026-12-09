@@ -1,0 +1,94 @@
+/* mul_mm_i8bs_nv2.comp -- block-scaled INT8 prefill GEMM on VK_NV_cooperative_matrix2.
+ *
+ * Sibling of mul_mm_i8_nv2.comp (plain int8, single exact int32 accumulator). Here the K axis is consumed one
+ * 32-wide block at a time: each block's int32 partial is converted to float and scaled per (row, token) by
+ * sw[row][kb] * sx[tok][kb] via coopMatPerElementNV, then accumulated in float. That is the Q8_0/Q8_1-style
+ * block quantization the GGUF dense panels actually use (per-block scales on both sides), which the plain
+ * kernel cannot represent: a single int32 sum has nowhere to put per-block scales.
+ *
+ * API notes (the traps, learned the hard way):
+ *   - coopMatPerElementNV is an OUT-parameter function: coopMatPerElementNV(result, m, func, extra...).
+ *     It does not return the matrix. Input and result coopmat types must match exactly.
+ *   - The per-element func signature is func(const in uint row, const in uint col, const in T v, ...extra);
+ *     the extra operands are forwarded per element, and the func may also read SSBOs directly.
+ *   - int32 Accumulator -> float Accumulator conversion via the coopmat constructor works in glslang 11
+ *     (same use, changed component type). Converting TO gl_MatrixUseA/B also works but cannot feed back
+ *     into an accumulator, so stay in Accumulator use throughout.
+ *
+ * Buffers:
+ *   binding 0: w   int8  [n_rows][n_in]      weights, row-major (dequant-separated panel values)
+ *   binding 1: xt  int8  [n_in][nn]          activations, K-major, per-block quantized (host-transposed)
+ *   binding 2: y   float [nn][n_rows]        output, layout dims (n_rows, nn) strides (1, n_rows)
+ *   binding 3: sw  float [n_rows][n_blocks]  weight block scales, block = 32 along K
+ *   binding 4: sx  float [nn][n_blocks]      activation block scales
+ *
+ * Requires n_in % 32 == 0, n_rows >= TM, nn >= TN (same tile contract as mul_mm_i8_nv2).
+ */
+#version 450 core
+#extension GL_KHR_memory_scope_semantics : require
+#extension GL_NV_cooperative_matrix2 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int8 : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int32 : require
+
+layout (local_size_x = 256, local_size_y = 1, local_size_z = 1) in;   /* 8 subgroups */
+
+const int TM = 128;  /* weight rows per tile */
+const int TN = 256;  /* tokens per tile      */
+const int TK = 32;   /* K block (one scale block, one int32 MMA step) */
+
+layout (set = 0, binding = 0) readonly buffer Wbuf { int8_t w[]; };
+layout (set = 0, binding = 1) readonly buffer Xbuf { int8_t xt[]; };
+layout (set = 0, binding = 2) writeonly buffer Ybuf { float y[]; };
+layout (set = 0, binding = 3) readonly buffer SWbuf { float sw[]; };
+layout (set = 0, binding = 4) readonly buffer SXbuf { float sx[]; };
+
+layout (push_constant) uniform PC { uint n_rows; uint n_in; uint nn; } pc;
+
+/* v * sw[(r0+row)*nb + kb] * sx[(t0+col)*nb + kb]; indices are global tile offsets. */
+float bs_scale(const in uint row, const in uint col, const in float v,
+               const in uint grow, const in uint gcol, const in uint kb, const in uint nb)
+{
+    return v * sw[(grow + row) * nb + kb] * sx[(gcol + col) * nb + kb];
+}
+
+void main() {
+    if (pc.n_rows < uint(TM) || pc.nn < uint(TN)) return;
+    const uint row0 = gl_WorkGroupID.x * uint(TM);
+    const uint tok0 = gl_WorkGroupID.y * uint(TN);
+    if (row0 >= pc.n_rows || tok0 >= pc.nn) return;
+
+    const uint r0 = (row0 + uint(TM) > pc.n_rows) ? (pc.n_rows - uint(TM)) : row0;
+    const uint t0 = (tok0 + uint(TN) > pc.nn) ? (pc.nn - uint(TN)) : tok0;
+    const uint nb = pc.n_in / uint(TK);
+
+    tensorLayoutNV<2> tA = createTensorLayoutNV(2);
+    tensorLayoutNV<2> tB = createTensorLayoutNV(2);
+    tensorLayoutNV<2> tC = createTensorLayoutNV(2);
+    tA = setTensorLayoutDimensionNV(tA, pc.n_rows, pc.n_in);
+    tA = setTensorLayoutStrideNV(tA, pc.n_in, 1u);
+    tB = setTensorLayoutDimensionNV(tB, pc.n_in, pc.nn);
+    tB = setTensorLayoutStrideNV(tB, pc.nn, 1u);
+    tC = setTensorLayoutDimensionNV(tC, pc.n_rows, pc.nn);
+    tC = setTensorLayoutStrideNV(tC, 1u, pc.n_rows);
+
+    coopmat<int8_t, gl_ScopeWorkgroup, TM, TK, gl_MatrixUseA> mA;
+    coopmat<int8_t, gl_ScopeWorkgroup, TK, TN, gl_MatrixUseB> mB;
+    coopmat<float, gl_ScopeWorkgroup, TM, TN, gl_MatrixUseAccumulator> mCf =
+        coopmat<float, gl_ScopeWorkgroup, TM, TN, gl_MatrixUseAccumulator>(0.0);
+
+    for (uint kb = 0; kb < nb; ++kb) {
+        const uint k = kb * uint(TK);
+        coopMatLoadTensorNV(mA, w, 0u, sliceTensorLayoutNV(tA, int(r0), uint(TM), int(k), uint(TK)));
+        coopMatLoadTensorNV(mB, xt, 0u, sliceTensorLayoutNV(tB, int(k), uint(TK), int(t0), uint(TN)));
+        coopmat<int32_t, gl_ScopeWorkgroup, TM, TN, gl_MatrixUseAccumulator> mCi =
+            coopmat<int32_t, gl_ScopeWorkgroup, TM, TN, gl_MatrixUseAccumulator>(0);
+        mCi = coopMatMulAdd(mA, mB, mCi);
+        coopmat<float, gl_ScopeWorkgroup, TM, TN, gl_MatrixUseAccumulator> mCblk =
+            coopmat<float, gl_ScopeWorkgroup, TM, TN, gl_MatrixUseAccumulator>(mCi);
+        coopmat<float, gl_ScopeWorkgroup, TM, TN, gl_MatrixUseAccumulator> mCs;
+        coopMatPerElementNV(mCs, mCblk, bs_scale, r0, t0, kb, nb);
+        mCf = mCf + mCs;
+    }
+
+    coopMatStoreTensorNV(mCf, y, 0u, sliceTensorLayoutNV(tC, int(r0), uint(TM), int(t0), uint(TN)));
+}

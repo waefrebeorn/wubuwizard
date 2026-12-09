@@ -1967,6 +1967,15 @@ cm_probe: tools/cm_probe.c
 test_gemm_prefill: tools/test_gemm_prefill.c src/wubu_vk_gemm_i8.c shaders/mul_mm_i8_nv2.spv shaders/mul_mm_f16_nv2.spv
 	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_gemm_prefill.c src/wubu_vk_gemm_i8.c $(LDFLAGS) -lvulkan
 
+test_gemm_i8bs: tools/test_gemm_i8bs.c shaders/mul_mm_i8bs_nv2.spv
+	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_gemm_i8bs.c $(LDFLAGS) -lvulkan -lm
+
+bench_gemm_nv2: tools/bench_gemm_nv2.c src/wubu_vk_gemm_i8.c shaders/mul_mm_i8_nv2.spv shaders/mul_mm_f16_nv2.spv
+	$(CC) $(CFLAGS) -Iinclude -o $@ tools/bench_gemm_nv2.c src/wubu_vk_gemm_i8.c $(LDFLAGS) -lvulkan
+
+shaders/mul_mm_i8bs_nv2.spv: shaders/mul_mm_i8bs_nv2.comp
+	glslangValidator -V --target-env vulkan1.3 $< -o $@
+
 gemm_i8_test: tools/gemm_i8_test.c src/wubu_vk_gemm_i8.c shaders/mul_mm_i8.spv
 	$(CC) $(CFLAGS) -Iinclude -o $@ tools/gemm_i8_test.c src/wubu_vk_gemm_i8.c $(LDFLAGS) -lvulkan
 

@@ -2401,3 +2401,20 @@ in this fork (prior audit PR#8630 joshuaswarren Rust+Vulkan also noted). Mechani
    per-token slab uploads at all). Our fp16 GEMM prefill exists (measured neutral);
    block-scaled i8 coopmat blocked by glslang. FP8 coopmat (VK_NV_cooperative_matrix2)
    unexplored -- next research item.
+
+## 2026-12-09 block-scaled i8 coopmat2 FIXED (was API misuse, not a dead end)
+Root cause of the old "unresolved coopMatPerElementRowNV" failure: probes used v1/KHR names
+(coopMatPerElementRowNV / coopMatPerElementRow) on a cooperative_matrix2 type. Correct v2
+form (GLSL_NV_cooperative_matrix2 spec Sec 8): coopMatPerElementNV is an OUT-parameter fn
+coopMatPerElementNV(result, m, func, extra...) -- it does not return the matrix; in/out
+coopmat types must match exactly; func params are (const in uint row, const in uint col,
+const in T v, ...extra). int32-Acc -> float-Acc constructor conversion works in glslang
+11.16.7 with --target-env vulkan1.3.
+Landed shaders/mul_mm_i8bs_nv2.comp: per-32-block loop, int32 partial -> float convert ->
+PerElementNV scale by sw[row][kb]*sx[tok][kb] (func reads SSBOs, kb/r0/t0/nb as extra args)
+-> float accumulate. Gate tools/test_gemm_i8bs.c PASS relRMS 1.5e-07 (3 cases).
+PERF VERDICT (tools/bench_gemm_nv2.c, 3072x2304x256): fp16 nv2 0.41 TFLOPS, plain i8 nv2
+1.27 TOPS, i8bs 0.88 TOPS (no-PerElement variant 1.60). ALL coopmat2 workgroup-scope paths
+run emulated-slow on this driver/HW (RTX 5050 Laptop, drv 615) -- explains fp16 panel's
+in-situ neutrality. Kernel kept gated (correct, ready if driver path improves); lane
+wiring NOT done: measured-justified. Prefill stays sequential-span path.
