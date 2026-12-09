@@ -1957,3 +1957,11 @@ l2clip_dgp push 20->32B (+tau_alpha,tau_floor,use_tau; tau read only when use_ta
 - VKPH (IN2_VK_STATS) only fires in iq_collect_inner (ctx lanes); MoE ty19/ty40 use shared
   collect -> silent. Perf still sparse on hybrid cores; CPU dots q8/q6k visible (prefill
   exemptions). Main remaining debt = lane thread-safety (see exemption entry above).
+
+## 2026-12-09 lane race follow-ups (negative results + ty42 finding)
+- IN2_NO_CHAIN_GATHERDISP=1 with nt bindings restored: still nondeterministic (4 canonical /
+  2 near-canonical variants of 6) -> gatherdisp staging NOT the (only) culprit; perturbations
+  are small/late-token, suggesting partial staging overwrite rather than weight swaps.
+- OMP_NUM_THREADS=1 + bindings: crashes at in2_lane:wubu_iq_rows ty=42 gate -- serial execution
+  exposes a ty42 GPU decline that parallel timing masks. Pre-existing at HEAD; gates now make
+  it loud instead of silent-CPU. Investigate ty42 lane availability under serial/low-load.
