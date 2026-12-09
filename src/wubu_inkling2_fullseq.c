@@ -351,6 +351,59 @@ static int in2_fprep_span_run(gguf_ctx *ctx, const wubu_inkling2_model_t *m, con
     return wubu_vk_graph_poll_io(S->g, moein_out) == 1;
 }
 
+/* No-msgs fprep variant (2026-12-09): il5/il23 fullseq layers have msgs==NULL every visit, so the msggate
+ * fprep span never engages there (272 discrete mix submits @64 measured at fullseq step8). Same chain minus
+ * msggate_wide. Keyed [il][n_blocks]. */
+static fprep_span_t g_fprep_span_nm[128][9];
+static int in2_fprep_nm_record(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
+                               int il, int n_blocks, const float *fq, const float *fn)
+{
+    (void) ctx;
+    if (n_blocks < 0 || n_blocks > 8) return 0;
+    fprep_span_t *S = &g_fprep_span_nm[il][n_blocks];
+    const int d = cfg->d_model, nstr = n_blocks + 1;
+    const float eps = cfg->rms_eps;
+    vk_graph_t *g = wubu_vk_graph_new();
+    if (!g) return 0;
+    float *pfrq = NULL, *pfn = NULL, *pmoein = NULL;
+    const uint64_t hs = wubu_vk_graph_buf(g, sizeof(float) * (size_t) nstr * d, 1, &S->streams_map);
+    const uint64_t hnr = wubu_vk_graph_buf(g, sizeof(float) * (size_t) nstr * d, 0, NULL);
+    const uint64_t htmp = wubu_vk_graph_buf(g, sizeof(float) * d, 0, NULL);
+    const uint64_t hfrq = wubu_vk_graph_buf(g, sizeof(float) * d, 1, &pfrq);
+    const uint64_t hfn = wubu_vk_graph_buf(g, sizeof(float) * d, 1, &pfn);
+    const uint64_t hmoein = wubu_vk_graph_buf(g, sizeof(float) * d, 1, &pmoein);
+    int ok = hs && hnr && htmp && hfrq && hfn && hmoein && S->streams_map && pfrq && pfn && pmoein;
+    if (ok) {
+        memcpy(pfrq, fq, sizeof(float) * d);
+        memcpy(pfn, fn, sizeof(float) * d);
+        ok = wubu_vk_graph_begin(g) != 0
+          && wubu_vk_graph_rec_rmsnorm(g, hs, 0, 0, 0, hnr, 0, d, nstr, eps, 0) != 0
+          && (wubu_vk_graph_rec_barrier(g), 1)
+          && wubu_vk_graph_rec_mixattn(g, hnr, 0, hfrq, 0, htmp, 0, nstr, 1, d) != 0
+          && (wubu_vk_graph_rec_barrier(g), 1)
+          && wubu_vk_graph_rec_rmsnorm(g, htmp, 0, hfn, 0, hmoein, 0, d, 1, eps, 1) != 0
+          && wubu_vk_graph_end(g) != 0;
+        if (ok) wubu_vk_graph_set_io(g, S->streams_map, sizeof(float) * (size_t) nstr * d, pmoein, sizeof(float) * d);
+    }
+    if (!ok) { wubu_vk_graph_free(g); S->g = NULL; S->streams_map = NULL; return 0; }
+    S->g = g; S->n_blocks = n_blocks;
+    return 1;
+}
+static int in2_fprep_nm_run(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
+                            int il, int n_blocks, const float *blocks, const float *res,
+                            const float *fq, const float *fn, float *moein_out)
+{
+    if (n_blocks < 0 || n_blocks > 8) return 0;
+    fprep_span_t *S = &g_fprep_span_nm[il][n_blocks];
+    const int d = cfg->d_model;
+    if (S->state == 0) S->state = in2_fprep_nm_record(ctx, m, cfg, il, n_blocks, fq, fn) ? 1 : 2;
+    if (S->state != 1 || S->n_blocks != n_blocks || !S->g) return 0;
+    memcpy(S->streams_map, blocks, sizeof(float) * (size_t) n_blocks * d);
+    memcpy(S->streams_map + (size_t) n_blocks * d, res, sizeof(float) * d);
+    if (!wubu_vk_graph_submit_io(S->g, S->streams_map)) return 0;
+    return wubu_vk_graph_poll_io(S->g, moein_out) == 1;
+}
+
 /* fullseq seg2 span (IN2_SEG2_CB, default on): step5 gated output projection in one graph.
  * io_in (one contiguous graph buffer) = [xq(d) | attn_out(qdim)], io_out = [ao(d)].
  * rec: copy attn_out slice -> sumx(xq) -> bt Wg -> barrier -> gatemul -> barrier -> sumx -> bt Wo.
@@ -409,6 +462,15 @@ static int in2_seg2_span_run(gguf_ctx *ctx, const wubu_inkling2_model_t *m, cons
 }
 
 
+void in2_full_states_dump(void) {
+    fprintf(stderr, "SPANSTATES fullseg1[128]: ");
+    for (int i = 0; i < 128; ++i) if (g_full_span[i].state) fprintf(stderr, "%d:%d ", i, g_full_span[i].state);
+    fprintf(stderr, "\nSPANSTATES seg2[128]: ");
+    for (int i = 0; i < 128; ++i) if (g_seg2_span[i].state) fprintf(stderr, "%d:%d ", i, g_seg2_span[i].state);
+    fprintf(stderr, "\nSPANSTATES fprep[128]: ");
+    for (int i = 0; i < 128; ++i) if (g_fprep_span[i].state) fprintf(stderr, "%d:%d ", i, g_fprep_span[i].state);
+    fprintf(stderr, "\n");
+}
 int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
                        int il, float *h, int n_tok, int pos0, const float *blocks, int n_blocks,
                        const float *msgs, const int *pos)
@@ -951,6 +1013,8 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
             if (dw3 && fw3 && gw3)
                 fprep_done = in2_fprep_span_run(ctx, m, cfg, il, n_blocks, blocks, res, fq, fn, dw3, fw3, gw3,
                                                 msgs + (size_t) 3 * d, moein);
+        } else if (!getenv("IN2_NO_FPREP_NM_CB") && n_tok == 1 && !pos && !msgs && il < 128) {
+            fprep_done = in2_fprep_nm_run(ctx, m, cfg, il, n_blocks, blocks, res, fq, fn, moein);
         }
         for (int t = 0; !fprep_done && t < n_tok; ++t) {
             in2_mix(blocks, n_blocks, n_tok * d, t * d, res + (size_t)t * d, fq, 1, d, eps,

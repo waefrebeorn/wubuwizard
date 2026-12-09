@@ -25,6 +25,7 @@ double in2_gate_sec; long in2_gate_n;
 void in2_mix(const float *blocks, int n_blocks, int block_stride, int pos_off,
              const float *partial, const float *queries, int n_q, int d, float eps, float *out)
 {
+    { extern int g_gap_on; if (g_gap_on > 0) { extern void *g_rn_hist_p[16]; extern long g_rn_hist_n[16]; void *ra = __builtin_return_address(0); int i; for (i = 0; i < 16; ++i) { if (g_rn_hist_p[i] == ra) break; if (!g_rn_hist_p[i]) { g_rn_hist_p[i] = ra; break; } } if (i < 16) g_rn_hist_n[i]++; } }
     const int n = n_blocks + 1;
     const double _mt0 = in2_now();
     float *st = (float *)malloc((size_t)n * d * sizeof(float));

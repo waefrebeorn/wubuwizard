@@ -2134,3 +2134,17 @@ per-il record failures (state=2 permanent), msgs==NULL visits (prep/fprep guards
 fails. NEXT: decline-reason counters per span (record-fail il list) under IN2_CB_DIAG.
 Span-disable deltas @32 (subs): base 20074, NO_LAYER_CB 35969, NO_PREP 21514, NO_STEP1 20074
 (neutral reconfirmed), NO_FULL 21514, NO_FPREP 20362.
+
+## 2026-12-09 no-msgs prep/fprep span variants LANDED (35547 -> 33915 @64)
+Line-level RNHIST (IN2_GAP, -g diagnostic build): sliding:1943 step8 direct mix 1359@64 =
+prep span never engages where msgs==NULL (non-core ils every visit + core main-pass).
+Fix: prepNM span (streams rmsnorm -> mixattn -> ffn rmsnorm, no msggate_wide) keyed
+[il][n_blocks], escape IN2_NO_PREP_NM_CB. Engaged 20 sliding ils; census -1360 exact.
+Same for fullseq fprepNM (il5/il23): -272 exact (fullseq:967 count). Census 33915 @64,
+@512 5.53 tok/s canonical, escapes verified text-identical, gates PASS.
+Multi-shape step1/prep [128][9] slots landed same diff: behavior-identical at decode
+(single shape per il there) but correct for pass-varying shapes; kept.
+Remaining discrete-mix remainder: fullseq seg1-direct 272@64 (fullseq:474) -- seg1
+declines ~half its visits; next hunt. Norm discrete sites: helper 3125 (fwd:575 in2_rmsnorm
+callers), sliding phaseB 1340 (sliding:1166), fullseq kv_head 272 (fullseq:709).
+NOTE: `make -B` shader rebuild FAILS at mul_mm_f16_nv2.spv (pre-existing, found incidentally).

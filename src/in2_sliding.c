@@ -853,12 +853,13 @@ static int in2_prelude_build(gguf_ctx *ctx, const wubu_inkling2_model_t *m, cons
  * Recorded once per layer keyed by il; per visit host fills streams=[blocks|res] in the
  * mapped io_in and the slot3 message row in its mapped buffer. Decline -> direct GPU path. */
 typedef struct { vk_graph_t *g; int state; int n_blocks; float *streams_map, *msg_map; } prep_span_t;
-static prep_span_t g_prep_span[128];
+static prep_span_t g_prep_span[128][9]; /* [il][n_blocks 0..8] */
 
 static int in2_prep_span_record(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
                                 int il, int n_blocks)
 {
-    prep_span_t *S = &g_prep_span[il];
+    if (n_blocks < 0 || n_blocks > 8) return 0;
+    prep_span_t *S = &g_prep_span[il][n_blocks];
     const wubu_in2_layer_t *L = &m->layer[il];
     const int d = cfg->d_model, rank = cfg->loop_gate_rank, nstr = n_blocks + 1;
     const float eps = cfg->rms_eps;
@@ -911,7 +912,8 @@ static int in2_prep_span_run(gguf_ctx *ctx, const wubu_inkling2_model_t *m, cons
                              int il, int n_blocks, const float *blocks, const float *res,
                              const float *msg3, float *moein_out)
 {
-    prep_span_t *S = &g_prep_span[il];
+    if (n_blocks < 0 || n_blocks > 8) return 0;
+    prep_span_t *S = &g_prep_span[il][n_blocks];
     const int d = cfg->d_model;
     if (S->state == 0) S->state = in2_prep_span_record(ctx, m, cfg, il, n_blocks) ? 1 : 2;
     if (S->state != 1 || S->n_blocks != n_blocks || !S->g) return 0;
@@ -922,16 +924,84 @@ static int in2_prep_span_run(gguf_ctx *ctx, const wubu_inkling2_model_t *m, cons
     return wubu_vk_graph_poll_io(S->g, moein_out) == 1;
 }
 
+/* No-msgs prep variant (2026-12-09): non-core ils have msgs==NULL on every visit, so the msggate prep span
+ * above never engages there (21 discrete mix+norm submits/token measured at sliding step8). Same chain minus
+ * msggate_wide: streams rmsnorm -> mixattn(ffn_res_q) -> ffn rmsnorm. Handles carry no byte offsets. */
+static prep_span_t g_prep_span_nm[128][9];
+static int in2_prep_nm_record(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
+                              int il, int n_blocks)
+{
+    if (n_blocks < 0 || n_blocks > 8) return 0;
+    prep_span_t *S = &g_prep_span_nm[il][n_blocks];
+    const wubu_in2_layer_t *L = &m->layer[il];
+    const int d = cfg->d_model, nstr = n_blocks + 1;
+    const float eps = cfg->rms_eps;
+    float *frq = in2_tensor_to_f32(ctx, &L->ffn_res_q, NULL);
+    float *fnw = in2_tensor_to_f32(ctx, &L->ffn_norm, NULL);
+    if (!frq || !fnw) { free(frq); free(fnw); return 0; }
+    vk_graph_t *g = wubu_vk_graph_new();
+    if (!g) { free(frq); free(fnw); return 0; }
+    float *pfrq = NULL, *pfn = NULL, *pmoein = NULL;
+    const uint64_t hs = wubu_vk_graph_buf(g, sizeof(float) * (size_t) nstr * d, 1, &S->streams_map);
+    const uint64_t hnr = wubu_vk_graph_buf(g, sizeof(float) * (size_t) nstr * d, 0, NULL);
+    const uint64_t hfrq = wubu_vk_graph_buf(g, sizeof(float) * d, 1, &pfrq);
+    const uint64_t hmix = wubu_vk_graph_buf(g, sizeof(float) * d, 0, NULL);
+    const uint64_t hfn = wubu_vk_graph_buf(g, sizeof(float) * d, 1, &pfn);
+    const uint64_t hmoein = wubu_vk_graph_buf(g, sizeof(float) * d, 1, &pmoein);
+    int ok = hs && hnr && hfrq && hmix && hfn && hmoein && S->streams_map && pfrq && pfn && pmoein;
+    if (ok) {
+        memcpy(pfrq, frq, sizeof(float) * d);
+        memcpy(pfn, fnw, sizeof(float) * d);
+        ok = wubu_vk_graph_begin(g) != 0
+          && wubu_vk_graph_rec_rmsnorm(g, hs, 0, 0, 0, hnr, 0, d, nstr, eps, 0) != 0
+          && (wubu_vk_graph_rec_barrier(g), 1)
+          && wubu_vk_graph_rec_mixattn(g, hnr, 0, hfrq, 0, hmix, 0, nstr, 1, d) != 0
+          && (wubu_vk_graph_rec_barrier(g), 1)
+          && wubu_vk_graph_rec_rmsnorm(g, hmix, 0, hfn, 0, hmoein, 0, d, 1, eps, 1) != 0
+          && wubu_vk_graph_end(g) != 0;
+        if (ok) wubu_vk_graph_set_io(g, S->streams_map, sizeof(float) * (size_t) nstr * d, pmoein, sizeof(float) * d);
+    }
+    free(frq); free(fnw);
+    if (!ok) { wubu_vk_graph_free(g); S->g = NULL; S->streams_map = NULL; return 0; }
+    S->g = g; S->n_blocks = n_blocks;
+    return 1;
+}
+static int in2_prep_nm_run(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
+                           int il, int n_blocks, const float *blocks, const float *res, float *moein_out)
+{
+    if (n_blocks < 0 || n_blocks > 8) return 0;
+    prep_span_t *S = &g_prep_span_nm[il][n_blocks];
+    const int d = cfg->d_model;
+    if (S->state == 0) S->state = in2_prep_nm_record(ctx, m, cfg, il, n_blocks) ? 1 : 2;
+    if (S->state != 1 || S->n_blocks != n_blocks || !S->g) return 0;
+    memcpy(S->streams_map, blocks, sizeof(float) * (size_t) n_blocks * d);
+    memcpy(S->streams_map + (size_t) n_blocks * d, res, sizeof(float) * d);
+    if (!wubu_vk_graph_submit_io(S->g, S->streams_map)) return 0;
+    return wubu_vk_graph_poll_io(S->g, moein_out) == 1;
+}
+
 
 /* IN2_STEP1_CB step1 span: attention_input depth mix (rmsnorm over [blocks|h] streams +
  * mixattn with attn_res_q) as one recorded graph keyed by il. Decline -> direct in2_mix. */
 typedef struct { vk_graph_t *g; int state; int n_attn; float *streams_map; } step1_span_t;
-static step1_span_t g_step1_span[128];
+static step1_span_t g_step1_span[128][9]; /* [il][n_attn 0..8]: pass-varying shapes each get a slot (2026-12-09) */
+void in2_span_states_dump(void) {
+    fprintf(stderr, "SPANSTATES layerCB[128]: ");
+    for (int i = 0; i < 128; ++i) if (g_layer_cb[i].state) fprintf(stderr, "%d:%d ", i, g_layer_cb[i].state);
+    fprintf(stderr, "\nSPANSTATES prep[128]: ");
+    for (int i = 0; i < 128; ++i) for (int j = 0; j < 9; ++j) if (g_prep_span[i][j].state) fprintf(stderr, "%d.%d:%d ", i, j, g_prep_span[i][j].state);
+    fprintf(stderr, "\nSPANSTATES prepNM[128]: ");
+    for (int i = 0; i < 128; ++i) for (int j = 0; j < 9; ++j) if (g_prep_span_nm[i][j].state) fprintf(stderr, "%d.%d:%d ", i, j, g_prep_span_nm[i][j].state);
+    fprintf(stderr, "\nSPANSTATES step1[128]: ");
+    for (int i = 0; i < 128; ++i) for (int j = 0; j < 9; ++j) if (g_step1_span[i][j].state) fprintf(stderr, "%d.%d:%d ", i, j, g_step1_span[i][j].state);
+    fprintf(stderr, "\n");
+}
 
 static int in2_step1_span_record(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
                                  int il, int n_attn, const float *arq)
 {
-    step1_span_t *S = &g_step1_span[il];
+    if (n_attn < 0 || n_attn > 8) return 0;
+    step1_span_t *S = &g_step1_span[il][n_attn];
     const int d = cfg->d_model, nstr = n_attn + 1;
     const float eps = cfg->rms_eps;
     vk_graph_t *g = wubu_vk_graph_new();
@@ -960,7 +1030,8 @@ static int in2_step1_span_run(gguf_ctx *ctx, const wubu_inkling2_model_t *m, con
                               int il, int n_attn, const float *blocks, const float *hrow,
                               const float *arq, float *mixh_out)
 {
-    step1_span_t *S = &g_step1_span[il];
+    if (n_attn < 0 || n_attn > 8) return 0;
+    step1_span_t *S = &g_step1_span[il][n_attn];
     const int d = cfg->d_model;
     if (S->state == 0) S->state = in2_step1_span_record(ctx, m, cfg, il, n_attn, arq) ? 1 : 2;
     if (S->state != 1 || S->n_attn != n_attn || !S->g) return 0;
@@ -1923,6 +1994,8 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
         int prep_done = 0;
         if (!getenv("IN2_NO_PREP_CB") && n_tok == 1 && !pos && msgs && il < 128)
             prep_done = in2_prep_span_run(ctx, m, cfg, il, n_blocks, blocks, res, msgs + (size_t) 3 * d, moein);
+        else if (!getenv("IN2_NO_PREP_NM_CB") && n_tok == 1 && !pos && !msgs && il < 128)
+            prep_done = in2_prep_nm_run(ctx, m, cfg, il, n_blocks, blocks, res, moein);
         for (int t = 0; !prep_done && t < n_tok; ++t) {
             float *tmp = (float *)calloc((size_t)d, sizeof(float));
             float *g2 = (float *)calloc((size_t)d, sizeof(float));
