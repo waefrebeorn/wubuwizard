@@ -2148,3 +2148,13 @@ Remaining discrete-mix remainder: fullseq seg1-direct 272@64 (fullseq:474) -- se
 declines ~half its visits; next hunt. Norm discrete sites: helper 3125 (fwd:575 in2_rmsnorm
 callers), sliding phaseB 1340 (sliding:1166), fullseq kv_head 272 (fullseq:709).
 NOTE: `make -B` shader rebuild FAILS at mul_mm_f16_nv2.spv (pre-existing, found incidentally).
+
+## 2026-12-09 multi-shape seg1/fprep spans LANDED (33915 -> 30379 @64; discrete mix gone)
+seg1 was keyed [il] only and declined when has_msgs/n_blocks differed from first-recorded
+shape -- loop-pass visits for il11/il17 shape-shifted (pass_bank truncation), so seg1 engaged
+main-pass only. Multi-shape [il][has_msgs][n_blocks] + fprep [il][n_blocks]: census -3536
+(272 seg1 engagements x ~13 discrete submits each). RNHIST @64 after: discrete in2_mix calls
+1903 -> 0. Helper rmsnorm 3125 -> 1494. @512 5.69 tok/s canonical.
+Remaining discrete norms @64: helper in2_rmsnorm 1494 (23/tok), sliding phaseB 1340+20
+(sliding:1166/:1173, 21/tok -- slot0 norm when layer CB covers slots 1,2 in-graph),
+model_mix 68. NEXT candidates: helper callers line-level; slot0 norm into CB prelude.

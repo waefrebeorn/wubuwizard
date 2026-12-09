@@ -64,7 +64,7 @@ typedef struct {
     float *hk_map, *hv_map, *kraw_map, *vraw_map;
     int has_msgs, n_blocks, n_attn;
 } full_span_t;
-static full_span_t g_full_span[128];
+static full_span_t g_full_span[128][2][9]; /* [il][has_msgs][n_blocks]: pass shapes vary (2026-12-09) */
 
 static int full_cb_tid(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t *tid, const void **rows, int *ty)
 {
@@ -94,7 +94,8 @@ static int full_span_record(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const
     const int qdim = NH * HD, kdim = NKV * HD, DREL = 16, EXT = 1024;
     const float eps = cfg->rms_eps;
     const int n_attn = (cfg->attn_res_block > 0 && il % cfg->attn_res_block == 0) ? n_blocks - 1 : n_blocks;
-    full_span_t *S = &g_full_span[il];
+    if (n_blocks < 0 || n_blocks > 8) return 0;
+    full_span_t *S = &g_full_span[il][has_msgs ? 1 : 0][n_blocks];
     S->has_msgs = has_msgs; S->n_blocks = n_blocks; S->n_attn = n_attn;
     vk_graph_t *g = wubu_vk_graph_new();
     if (!g) return 0;
@@ -240,8 +241,9 @@ static int in2_full_span1(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const w
 {
     const int d = cfg->d_model, NH = cfg->n_head, NKV = cfg->n_kv_head, HD = cfg->head_dim;
     const int qdim = NH * HD, kdim = NKV * HD, EXT = 1024;
-    full_span_t *S = &g_full_span[il];   /* keyed by layer: fullseq vvis cycles per token, unlike sliding */
     const int has_msgs = msgs != NULL;
+    if (n_blocks < 0 || n_blocks > 8) return 0;
+    full_span_t *S = &g_full_span[il][has_msgs ? 1 : 0][n_blocks];   /* keyed by layer: fullseq vvis cycles per token, unlike sliding */
     if (S->state == 0) S->state = full_span_record(ctx, m, cfg, il, vvis, pos, n_blocks, has_msgs) ? 1 : 2;
     if (S->state != 1 || S->has_msgs != has_msgs || S->n_blocks != n_blocks) return 0;
     float *inm = S->io_in_map;
@@ -287,13 +289,14 @@ static int in2_full_span1(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const w
  * msggate_wide slot3 -> ffn rmsnorm -> moein), recorded graph keyed by il. Mirrors the
  * sliding step8 prep span. Decline -> direct GPU path below. */
 typedef struct { vk_graph_t *g; int state; int n_blocks; float *streams_map; } fprep_span_t;
-static fprep_span_t g_fprep_span[128];
+static fprep_span_t g_fprep_span[128][9]; /* [il][n_blocks] */
 
 static int in2_fprep_span_record(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
                                  int il, int n_blocks, const float *fq, const float *fn,
                                  const float *dw, const float *fw, const float *gw)
 {
-    fprep_span_t *S = &g_fprep_span[il];
+    if (n_blocks < 0 || n_blocks > 8) return 0;
+    fprep_span_t *S = &g_fprep_span[il][n_blocks];
     const int d = cfg->d_model, nstr = n_blocks + 1, rank = cfg->loop_gate_rank;
     const float eps = cfg->rms_eps;
     vk_graph_t *g = wubu_vk_graph_new();
@@ -340,7 +343,8 @@ static int in2_fprep_span_run(gguf_ctx *ctx, const wubu_inkling2_model_t *m, con
                               const float *fq, const float *fn, const float *dw, const float *fw, const float *gw,
                               const float *msg3, float *moein_out)
 {
-    fprep_span_t *S = &g_fprep_span[il];
+    if (n_blocks < 0 || n_blocks > 8) return 0;
+    fprep_span_t *S = &g_fprep_span[il][n_blocks];
     const int d = cfg->d_model;
     if (S->state == 0) S->state = in2_fprep_span_record(ctx, m, cfg, il, n_blocks, fq, fn, dw, fw, gw) ? 1 : 2;
     if (S->state != 1 || S->n_blocks != n_blocks || !S->g) return 0;
@@ -464,11 +468,11 @@ static int in2_seg2_span_run(gguf_ctx *ctx, const wubu_inkling2_model_t *m, cons
 
 void in2_full_states_dump(void) {
     fprintf(stderr, "SPANSTATES fullseg1[128]: ");
-    for (int i = 0; i < 128; ++i) if (g_full_span[i].state) fprintf(stderr, "%d:%d ", i, g_full_span[i].state);
+    for (int i = 0; i < 128; ++i) for (int h2 = 0; h2 < 2; ++h2) for (int j = 0; j < 9; ++j) if (g_full_span[i][h2][j].state) fprintf(stderr, "%d.%d.%d:%d ", i, h2, j, g_full_span[i][h2][j].state);
     fprintf(stderr, "\nSPANSTATES seg2[128]: ");
     for (int i = 0; i < 128; ++i) if (g_seg2_span[i].state) fprintf(stderr, "%d:%d ", i, g_seg2_span[i].state);
     fprintf(stderr, "\nSPANSTATES fprep[128]: ");
-    for (int i = 0; i < 128; ++i) if (g_fprep_span[i].state) fprintf(stderr, "%d:%d ", i, g_fprep_span[i].state);
+    for (int i = 0; i < 128; ++i) for (int j = 0; j < 9; ++j) if (g_fprep_span[i][j].state) fprintf(stderr, "%d.%d:%d ", i, j, g_fprep_span[i][j].state);
     fprintf(stderr, "\n");
 }
 int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
