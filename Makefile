@@ -1895,7 +1895,13 @@ test_vk_graph_moeseg: tools/test_vk_graph_moeseg.c src/wubu_vk_lane.c src/wb_hiv
 test_vk_graph_moeseg_devrouter: tools/test_vk_graph_moeseg_devrouter.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/wubu_dequant_fp4.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/dequant_iq2_xxs.c src/wubu_act_quant.c src/wubu_vk_gemm_i8.c src/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
+test_vk_graph_moeseg_nvfp4dn: tools/test_vk_graph_moeseg_nvfp4dn.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/wubu_dequant_fp4.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/dequant_iq2_xxs.c src/wubu_act_quant.c src/wubu_vk_gemm_i8.c src/wubu_iq_c11.c
+	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
+
 test_vk_graph_guact_iq2xxs: tools/test_vk_graph_guact_iq2xxs.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/wubu_dequant_fp4.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/dequant_iq2_xxs.c src/wubu_act_quant.c src/wubu_vk_gemm_i8.c src/wubu_iq_c11.c
+	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
+
+test_vk_graph_guact_iq2xs: tools/test_vk_graph_guact_iq2xs.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/wubu_dequant_fp4.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/dequant_iq2_xxs.c src/wubu_act_quant.c src/wubu_vk_gemm_i8.c src/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
 test_vk_graph_msgasm: tools/test_vk_graph_msgasm.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/wubu_dequant_fp4.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/dequant_iq2_xxs.c src/wubu_act_quant.c src/wubu_vk_gemm_i8.c src/wubu_iq_c11.c

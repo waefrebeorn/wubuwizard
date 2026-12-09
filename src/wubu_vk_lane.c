@@ -5802,6 +5802,19 @@ int wubu_vk_graph_rec_sumx(vk_graph_t *g, uint64_t xb_, uint64_t xoff, uint64_t 
 /* Graph MoE gate_up record (slice 6a): guact dispatch bound to get-or-upload entry.
  * expo buffer is graph-owned HOST memory: caller rewrites expert rows between replays
  * (routing changes per token; descriptor set unchanged). x/esc buffers are caller-owned. */
+static VkPipeline g_pipe_guact3;
+static VkPipeline pipe_guact3(void) {
+    if (g_pipe_guact3) return g_pipe_guact3;
+    if (!g_pl_guact) { if (!pipe_guact()) return VK_NULL_HANDLE; }
+    VkShaderModule sh = load_spv("shaders/iq2xs_guact.spv");
+    if (sh == VK_NULL_HANDLE) return VK_NULL_HANDLE;
+    VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+    cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; cpi.stage.module = sh; cpi.stage.pName = "main";
+    cpi.layout = g_pl_guact;
+    if (vkCreateComputePipelines(L.dev, VK_NULL_HANDLE, 1, &cpi, NULL, &g_pipe_guact3) != VK_SUCCESS) return VK_NULL_HANDLE;
+    return g_pipe_guact3;
+}
 static VkPipeline g_pipe_guact2;
 static VkPipeline pipe_guact2(void) {
     if (g_pipe_guact2) return g_pipe_guact2;
@@ -5819,8 +5832,8 @@ int wubu_vk_graph_rec_guact_t(vk_graph_t *g, int64_t tid, const void *rows, int 
                             int n_exps, int dff, uint64_t xb_, uint64_t escb_, uint64_t dxqb_, uint64_t expob_)
 {
     if (!g || !g->cb || !wubu_vk_ready() || !act_ready()) return 0;
-    if (ty != GGML_TYPE_IQ1_S && ty != GGML_TYPE_IQ2_XXS) return 0;
-    VkPipeline pipe = (ty == GGML_TYPE_IQ2_XXS) ? pipe_guact2() : pipe_guact();
+    if (ty != GGML_TYPE_IQ1_S && ty != GGML_TYPE_IQ2_XXS && ty != GGML_TYPE_IQ2_XS) return 0;
+    VkPipeline pipe = (ty == GGML_TYPE_IQ2_XXS) ? pipe_guact2() : (ty == GGML_TYPE_IQ2_XS) ? pipe_guact3() : pipe_guact();
     if (pipe == VK_NULL_HANDLE) return 0;
     if (n_exps <= 0 || n_exps > VK_LANE_MAX_EXPS || dff <= 0 || 2 * dff * n_exps > n_rows_total ||
         n_in <= 0 || n_in > VK_LANE_MAX_IN || (n_in % 256)) return 0;

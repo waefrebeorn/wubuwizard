@@ -1613,3 +1613,28 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
   split visit fn into submit-half (prelude+CB+prep3+seg3 submits) and complete-half
   (polls + CPU steps) so CB_{v+1} runs under CPU step8_v; plus device msgs (msgasm in
   prelude, removes restart drain for msgs), full-layer graphs (remove 4 seams).
+
+### 2026-12-09 T6 coverage: ty17 IQ2_XS guact + ty40 NVFP4 dn (gated PASS, engine-neutral)
+- iq2xs_guact.comp cloned from iq2xxs_guact skeleton with iq2xs_group_f32 decode
+  (grid[1024], signs[32], wd stride 3: d + sc_lo/sc_hi nibbles, code=u16 gi/scode>>9,
+  db0/db1 per 16-weight half). Gate test_vk_graph_guact_iq2xs PASS relerr 7e-6, 319us/op.
+  Lane pipe_guact3 + rec_guact_t ty17 dispatch. Engine build1 accepts gu {19,16,17}.
+- rec_dn was already generic (pipe_for(iq_slot_m(ty))); ty40 = slot_m 7 = nvfp4_gemm_m.
+  Gate test_vk_graph_moeseg_nvfp4dn PASS 6.1e-04 vs CPU dequantize_row_nvfp4, 838us/op.
+  Engine: dn gate {42,40}, record sites use tensor ty directly (E->dn_ty store-order bug found).
+- Measured @128 interleaved: IMM 11.23/11.29, WT 8.56/8.41 tok/s (was 8.60 pre-T6: flat).
+  Coverage is NOT the binding constraint anymore.
+- ROOT CAUSE (Strata-shape audit): every graph variant measures <= neutral in-engine while
+  segment microbenches win 2-6x. The loss is CB ATTN graph exec: attnseg_real gate 822us/op
+  vs immediates attn ensemble ~310us/visit (forward 89ms - dn ~65ms - misc, /48).
+  Strata captures the SAME kernels immediates use; our snap/dgp CB body kernels are slower
+  than the gemm_m immediates. WDDM launch cost (their graphs' raison d'etre, 0.3-0.4ms)
+  does not exist on Linux (~20us fence), so per-visit graphs only pay if graph-body kernels
+  match immediates kernels. NEXT: in-engine phase profile of CB exec (snap/conv legs) and
+  either optimize CB body to immediates parity or drop CB-attn (keep Phase1 seg + wt deferral
+  on immediates attn). Presubmit (launch-next) additionally blocked: bib/sib fills need host
+  xn; sink has no device leg (BF16) -- sinkdot kernel would unblock.
+- Strata mechanisms status: graphs OK, doorbell decorative (3x), chain OK, wt deferral OK,
+  residency = lane cache OK, device router EXISTS, pool-overlap n/a (our step8 is GPU
+  immediates, no CPU pool to overlap). Remaining honest gaps: CB-body kernel parity,
+  full-layer graphs, sinkdot+presubmit, ty22 guact (blk16/20/21/23), Qwen4 lane.
