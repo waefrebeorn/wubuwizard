@@ -1,0 +1,108 @@
+#version 450
+// q8_gemm_bt1.comp -- TOK=1 (decode) variant of q8_gemm_bt with COALESCED weight loads.
+//
+// WHY: q8_gemm_bt maps a warp to 8 rows x 4 K-lanes, so consecutive threads read
+// weight addresses a row-pitch apart -- 8 uncoalesced streams per warp. Measured
+// in-engine (TSPOST): bt Wo/Wg legs run ~82-87 GB/s effective (~18% of DRAM peak),
+// the classic nt=1 fragmented-GEMV profile. The bytes are streamed once per token
+// regardless; only the access pattern is broken.
+//
+// WHAT: workgroup of 256 computes 8 rows. Per K-chunk (32 blocks = 1024 elems):
+//   1. cooperatively stage packed weights (512 uvec4) + activations (1024 floats)
+//      into shared -- consecutive threads read consecutive addresses;
+//   2. each thread (row = tid/32, lane = tid%32) owns ONE 32-block of its row,
+//      unpacks from shared, FMA vs staged activations;
+//   3. lane partials (incl. the affine a*s + b*sumx terms, identical expression
+//      to q8_gemm_bt's blockdot_tok at TOK=1) reduce in shared, lane 0 writes.
+// Interface is IDENTICAL to q8_gemm_bt (5 bindings, push {n_rows,nblk,xbase,ybase},
+// groups = ceil(n_rows/8)); only token 0's output slab position is written
+// (y[ybase + r]) -- callers at nn==1 discard the padded tokens anyway.
+// Summation order differs from bt (chunk-lane partials vs quarter splits):
+// not bit-exact vs bt, same per-block math; gated vs CPU oracle (test_bt_kquant-style).
+
+layout(local_size_x = 256) in;
+
+layout(set = 0, binding = 0) readonly buffer Wpack  { uvec4 w[];   };
+layout(set = 0, binding = 1) readonly buffer Wab    { float ab[];  };
+layout(set = 0, binding = 2) readonly buffer Xf     { float xf[];  };
+layout(set = 0, binding = 3) readonly buffer Asumx  { float sumx[]; };
+layout(set = 0, binding = 4) writeonly buffer Yout  { float y[];   };
+
+layout(push_constant) uniform PC {
+    uint n_rows;
+    uint nblk;
+    uint xbase;
+    uint ybase;
+} pc;
+
+#define ROWS 8
+#define CHUNK_BLK 32              /* blocks per chunk iteration (1024 elems) */
+shared uvec4 sw[ROWS * CHUNK_BLK * 2];
+shared float sxf[CHUNK_BLK * 32];
+shared float part[256];
+
+void main() {
+    const uint tid = gl_LocalInvocationID.x;
+    const uint row0 = gl_WorkGroupID.x * uint(ROWS);
+    const uint nblk = pc.nblk;
+    const uint n_in = nblk * 32u;
+    const uint row_words = nblk * 2u;          /* uvec4 per weight row */
+    const uint lane = tid % 32u;
+    const uint myrow = tid / 32u;
+
+    float acc = 0.0;
+    for (uint cb = 0; cb < nblk; cb += uint(CHUNK_BLK)) {
+        const uint chunk_end = min(cb + uint(CHUNK_BLK), nblk);
+        const uint ncb = chunk_end - cb;
+        /* stage weights: linear idx over ROWS*CHUNK_BLK*2 uvec4, consecutive = coalesced */
+        for (uint j = tid; j < uint(ROWS * CHUNK_BLK * 2); j += 256u) {
+            const uint r = j / uint(CHUNK_BLK * 2);
+            const uint c = j % uint(CHUNK_BLK * 2);
+            const uint blk = cb + c / 2u;
+            uvec4 v = uvec4(0u);
+            if (blk < chunk_end && row0 + r < pc.n_rows)
+                v = w[(row0 + r) * row_words + blk * 2u + (c % 2u)];
+            sw[j] = v;
+        }
+        /* stage activations for this chunk (token 0 at xbase) */
+        for (uint j = tid; j < uint(CHUNK_BLK * 32); j += 256u)
+            sxf[j] = (cb * 32u + j < n_in) ? xf[pc.xbase + cb * 32u + j] : 0.0;
+        barrier();
+
+        /* one 32-block per lane */
+        float p = 0.0;
+        const uint blk = cb + lane;
+        if (blk < chunk_end && row0 + myrow < pc.n_rows) {
+            const uint swb = myrow * uint(CHUNK_BLK * 2) + lane * 2u;
+            const uvec4 w0 = sw[swb], w1 = sw[swb + 1u];
+            const uint abbase = (row0 + myrow) * nblk * 4u + blk * 4u;
+            const float a0 = ab[abbase + 0u], b0 = ab[abbase + 1u];
+            const float a1 = ab[abbase + 2u], b1 = ab[abbase + 3u];
+            float s0 = 0.0, s1 = 0.0;
+            for (int k = 0; k < 4; ++k) {
+                const int sh = 24 - 8 * k;
+                s0 += float((int(w0.x) << sh) >> 24) * sxf[lane * 32u + 0u + uint(k)];
+                s0 += float((int(w0.y) << sh) >> 24) * sxf[lane * 32u + 4u + uint(k)];
+                s0 += float((int(w0.z) << sh) >> 24) * sxf[lane * 32u + 8u + uint(k)];
+                s0 += float((int(w0.w) << sh) >> 24) * sxf[lane * 32u + 12u + uint(k)];
+                s1 += float((int(w1.x) << sh) >> 24) * sxf[lane * 32u + 16u + uint(k)];
+                s1 += float((int(w1.y) << sh) >> 24) * sxf[lane * 32u + 20u + uint(k)];
+                s1 += float((int(w1.z) << sh) >> 24) * sxf[lane * 32u + 24u + uint(k)];
+                s1 += float((int(w1.w) << sh) >> 24) * sxf[lane * 32u + 28u + uint(k)];
+            }
+            const uint st = pc.xbase / 16u;
+            p = a0 * s0 + b0 * sumx[st + blk * 2u + 0u]
+              + a1 * s1 + b1 * sumx[st + blk * 2u + 1u];
+        }
+        part[tid] = p;
+        barrier();
+        if (lane == 0u) {
+            float ssum = 0.0;
+            for (uint i = 0; i < 32u; ++i) ssum += part[myrow * 32u + i];
+            acc += ssum;
+        }
+        barrier();
+    }
+    if (lane == 0u && row0 + myrow < pc.n_rows)
+        y[pc.ybase + row0 + myrow] = acc;
+}

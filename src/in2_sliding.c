@@ -172,8 +172,10 @@ static int in2_layer_cb_record(gguf_ctx *ctx, const wubu_inkling2_model_t *m, co
       if (ok) { ok = wubu_vk_graph_rec_sumx(g, hxw, 0, hsxn, 0, 1, d) != 0; wubu_vk_graph_rec_barrier(g); }
       if (ok) { ok = wubu_vk_graph_rec_bt(g, tid_wg, rwg, ty_wg, qdim, d, hxw, hsxn, hgr) != 0; wubu_vk_graph_rec_barrier(g); } }
     if (ok) { ok = wubu_vk_graph_rec_gatemul(g, ao, hgr, hgat, qdim) != 0; wubu_vk_graph_rec_barrier(g); }
+    if (ok) wubu_vk_graph_rec_ts_mid(g, 8); /* TS: post Wg+gatemul */
     if (ok) { ok = wubu_vk_graph_rec_sumx(g, hgat, 0, hsg, 0, 1, qdim) != 0; wubu_vk_graph_rec_barrier(g); }
     if (ok) { ok = wubu_vk_graph_rec_bt(g, tid_wo, rwo, ty_wo, d, qdim, hgat, hsg, hao) != 0; wubu_vk_graph_rec_barrier(g); }
+    if (ok) wubu_vk_graph_rec_ts_mid(g, 9); /* TS: post Wo */
     if (ok) { ok = wubu_vk_graph_rec_conv_stream_dgp(g, hao, hring, hpw, hpcb, hgpb, 4, d, 4) != 0; wubu_vk_graph_rec_barrier(g); }
     if (ok && !boundary) ok = wubu_vk_graph_rec_addvec(g, hhb, hpcb, hob, d) != 0;
     if (ok) ok = wubu_vk_graph_end(g) != 0;

@@ -2499,3 +2499,21 @@ Probed on RTX 5050 Laptop / drv 615:
 Upload path is at its floor here: host pack+stage ~0.4ms/upload (PCIe copies at roofline,
 queue-serial). Post-DLP update @64: attn-leg 256us/graph (was 390), qkv bracket 201us, norms 67us,
 relbbt 16us; GPUTIME graph 2.258s/10811. PHASE moe=7.298s of 7.326s master @64.
+
+## 2026-12-09 bt1 coalesced GEMV LANDED (default ON) + q2 overlap re-probe correction
+User correction accepted: "never say not possible here" -- the first q2 probe used a
+memory-bound kernel (contention artifact). Re-probed properly (tools/probe_q2b.c,
+ALU-only register kernel vs H2D/D2D/D2H, both submit orders): overlap -4%..+9% -- this
+Vulkan DRIVER (615, RTX 5050 Laptop) genuinely serializes same-family queues. Strata
+overlaps via CUDA streams; the HW copy engines exist but this driver presentation does
+not expose concurrent execution. Measured twice, both kernels, all directions.
+TSPOST brackets (pool 10): wg leg (bt Wg+gatemul, q3->q8) 0.294s, wo (q8->q9) 0.310s,
+tail (conv+addvec) 0.038s per 2719 CB graphs @64. bt legs ran ~82-87 GB/s: root cause =
+q8_gemm_bt warp mapping (8 rows x 4 K-lanes) reads weights 8 streams uncoalesced.
+bt1 (shaders/q8_gemm_bt1.comp): same interface/push/dispatch as bt, TOK=1, shared-staged
+coalesced loads (8 rows/WG, 1024-elem chunks, staged activations), identical per-block
+affine math; summation order differs (not bit-exact vs bt). Gate: test_bt_kquant
+IN2_BT1=1 rc=0 (matches CPU oracle:3 rows exact-printed). In-engine @64: wg 0.294->0.228s,
+wo 0.310->0.193s (~132 GB/s), wait_wall 5.35->5.17s, census 26512 unchanged, GEN canonical.
+@512 bt1 env: 6.43 tok/s canonical (baseline 6.40). DEFAULT ON, escape IN2_NO_BT1=1
+verified canonical @32. Discrete path: bt1 only nn==1; graph paths are per-token windows.
