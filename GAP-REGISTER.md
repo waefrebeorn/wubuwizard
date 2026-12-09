@@ -2052,3 +2052,9 @@ l2clip_dgp push 20->32B (+tau_alpha,tau_floor,use_tau; tau read only when use_ta
   fallback exists) is necessary but not sufficient. Real fix: unify on one lv (port cf_make
   to lua/www lv, retire wua's vendored copy) -- cross-repo project, not a targets.mk tweak.
   targets.mk edit reverted; tree left at recorded pins.
+
+## 2026-12-09 pool sizing A/B (slab shrink REJECTED)
+- @64: 3681 uploads (57/tok) but only 126 evictions -- first-touch expert working set, cache healthy.
+  wubu_k_repack 7.3% perf = first-touch repack, amortizes over long gens.
+- WUBU_VK_SLAB_MB=2048 -> 3.65 tok/s; =1024 -> 2.57 tok/s (vs 5.4 default 4096). Slab pool is
+  load-bearing (ty42 down slabs); pool0 growth does not compensate. Defaults stay.
