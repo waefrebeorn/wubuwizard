@@ -1150,3 +1150,35 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
 - Build note: shaders/mul_mm_f16_nv2.spv is tracked prebuilt; this box's
   glslangValidator rejects GL_NV_cooperative_matrix2 at current target version, so
   `make -B` on engine targets fails rebuilding it. Restore via git checkout + touch.
+
+### 2026-12-09 slice 7g-e: msg passes wired (pre-normed host seam) + Strata comparison
+- Research (user-steered "look at strata", 2026-12-09): Strata session.hpp (Niko1221
+  @6e38f588, gdtools fork @c62d5e3a): ONE GRAPH PER LAYER, host loop launches G[l] ->
+  poll doorbell -> CPU expert pool -> G[l+1]; everything per-token via fixed-address
+  device buffers (rounds 211-214) — same shape as our device-gp CBs. Basalt
+  (jesdga95) session.cpp mirrors it: persistent device `msg_` buffer sized
+  core*kStreams*R*E. Strata ports run loop controllers ON GPU with wide kernels
+  ("16-CTA DSMEM cluster BF16 router + loop controllers", IronWolve strata-llm-speed-tunes
+  README) because their host thread is busy overlapping the CPU expert pool.
+- Our lane msggate.comp is ONE workgroup (256 threads serial over d=2304 x rank 64):
+  wiring GPU msggate made CB-on 6.84 tok/s vs 9.22 off. Shipped instead the
+  pre-normed seam: host step1 already computes normed xn/xkk/xvv for every visit;
+  CB body variant (rec_attn2_prewo_dgp_snap_msg, pre_normed=1) skips msggate+rmsnorm
+  records and the caller fills mapped ab_/ab1_/ab2_ per token. A wide parallel
+  msggate (rank-split phase 1 + elementwise phase 2) is the follow-up if the host
+  seam ever bottlenecks (it does not today: step1 is shared with the imm path).
+- Gate test_vk_graph_prewo_dgp_snap_msg: BOTH variants (GPU msggate and pre_normed)
+  PASS bit-exact vs immediate chain at gp=10/11 (ty8 weights; bt==sym there).
+  Two gate bugs found+fixed en route: test readback must map the attn_out buffer
+  (stop_before_wo output is not g->omap); reference rings must evolve in lockstep
+  across replays (persist Kring/Vring + kc2/vc2, append per replay).
+- TWO LANE LESSONS (7g-e bisect): (1) rec_msggate/rec_rmsnorm insert NO barrier —
+  chaining them without graph_barrier reads stale zeros (layer gates got lucky on
+  this driver; barrier explicitly between dependent rec ops). (2) bt-v block never
+  rebound its pipeline (relied on bt-k's bind): any intervening dispatch breaks it.
+  Fixed by binding BTD.pipe in the bt-v block. Audit other rec_* for both patterns.
+- Engine A/B @128: CB OFF token-identical. CB ON (all 48 visits eligible now):
+  9.14 vs 9.44 tok/s off — parity, not a win yet (per-visit fence + pool refresh +
+  step4 replica remain; the win needs whole-token CB / MoE-in-CB). Finite, coherent,
+  diverges ~token 10 (bt K-quant repack numerics, accepted class). Default OFF.
+- Body now also maps aob_ (attn_out readback) and ab_ (xn0 readback); harmless.

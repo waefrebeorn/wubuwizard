@@ -24,9 +24,10 @@
  * per-visit pools (post rows per slot occupant; raw ring needs only the last-3 tap rows,
  * older slots are overwritten by bt before ever being read). Pool refresh per token
  * (raw + post + g_kv2 conv hist) keeps the CPU pools exact for fallback/snap paths.
- * Pass-1 only (msgs==NULL): passes 2-3 feed three msg-gated inputs the lane body does
- * not model yet (7g-e). Host seam remains at MoE (step 8+), unchanged. */
-typedef struct { vk_graph_t *g; float *hb, *gpb, *bib, *sib, *ring, *pcb, *ao, *gat; int visit, state; } in2_layer_cb_t;
+ * Passes 2-3 (msgs!=NULL) use the msg-gated body variant (7g-e): three message-gated
+ * q/k/v inputs from the caller msgs buffer (rewritten per token), slot0 normed input
+ * feeds wgate. Host seam remains at MoE (step 8+), unchanged. */
+typedef struct { vk_graph_t *g; float *hb, *gpb, *bib, *sib, *ring, *pcb, *ao, *gat, *xn0m, *xn1m, *xn2m; int visit, state; } in2_layer_cb_t;
 static in2_layer_cb_t g_layer_cb[128]; /* state: 0 empty, 1 ready, 2 declined */
 static int in2_cb_tid(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t *tid, const void **rows, int *ty)
 {
@@ -38,7 +39,7 @@ static int in2_cb_tid(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t *tid, c
     return 1;
 }
 static int in2_layer_cb_record(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
-                               int il, const float *an, int vvis, int pos)
+                               int il, const float *an, int vvis, int pos, int has_msgs)
 {
     const wubu_in2_layer_t *L = &m->layer[il];
     const int d = cfg->d_model, NH = cfg->n_head, NKV = cfg->n_kv_head, HD = cfg->head_dim;
@@ -58,6 +59,7 @@ static int in2_layer_cb_record(gguf_ctx *ctx, const wubu_inkling2_model_t *m, co
      * uploads garbage -> NaN at replay. Decline CB for unsupported tys (7g-d). */
     { const int tys5[5] = { ty_q, ty_k, ty_v, ty_wg, ty_wo };
       for (int i5 = 0; i5 < 5; ++i5) { const int t5 = tys5[i5]; if (!(t5 == 8 || t5 == 12 || t5 == 13 || t5 == 14 || t5 == 23)) return 0; } }
+    if (has_msgs && cfg->loop_gate_rank <= 0) return 0; /* pre_normed variant: host step1 feeds normed xn/xkk/xvv per token (7g-e) */
     float *qcl = in2_tensor_to_f32(ctx, &L->q_clip, NULL);
     float *kc = in2_tensor_to_f32(ctx, &L->k_conv, NULL);
     float *vc = in2_tensor_to_f32(ctx, &L->v_conv, NULL);
@@ -115,7 +117,7 @@ static int in2_layer_cb_record(gguf_ctx *ctx, const wubu_inkling2_model_t *m, co
     float *ppcb = NULL;
     uint64_t hpcb = wubu_vk_graph_buf(g, sizeof(float) * d, 1, &ppcb);
     int ok = hxb && hhb && hob && hgpb && hwn && hring && hpw && hxn && hsxn && hgr && hgat && hsg && hao && hpcb;
-    uint64_t ao = 0;
+    uint64_t ao = 0, xn0b = 0, xn1b = 0, xn2b = 0;
     float *bib = NULL, *sib = NULL;
     if (ok) {
         memcpy(pwn, an, sizeof(float) * d);
@@ -125,12 +127,16 @@ static int in2_layer_cb_record(gguf_ctx *ctx, const wubu_inkling2_model_t *m, co
         ((uint32_t *) pgpb)[1] = (uint32_t) EXT;
         ok = wubu_vk_graph_begin(g) != 0;
     }
-    if (ok) { ok = wubu_vk_graph_rec_rmsnorm(g, hxb, 0, hwn, 0, hxn, 0, d, 1, eps, 1) != 0; wubu_vk_graph_rec_barrier(g); }
-    if (ok) { ok = wubu_vk_graph_rec_attn2_prewo_dgp_snap(g, tid_q, rq, ty_q, tid_k, rk, ty_k, tid_v, rvv, ty_v,
+    if (ok && !has_msgs) { ok = wubu_vk_graph_rec_rmsnorm(g, hxb, 0, hwn, 0, hxn, 0, d, 1, eps, 1) != 0; wubu_vk_graph_rec_barrier(g); }
+    if (ok && has_msgs) { ok = wubu_vk_graph_rec_attn2_prewo_dgp_snap_msg(g, tid_q, rq, ty_q, tid_k, rk, ty_k, tid_v, rvv, ty_v,
+                       tid_wo, rwo, ty_wo, d, an, qcl, eps, d, NH, HD, NKV, pos, EXT, 4, kc, vc, Kh, Vh, zb, zs,
+                       kcs, vcs, hxb, hgpb, 0, NULL, NULL, NULL, cfg->loop_gate_rank, &ao, &xn0b, &bib, &sib, 1, &xn1b, &xn2b) != 0; wubu_vk_graph_rec_barrier(g); }
+    if (ok && !has_msgs) { ok = wubu_vk_graph_rec_attn2_prewo_dgp_snap(g, tid_q, rq, ty_q, tid_k, rk, ty_k, tid_v, rvv, ty_v,
                        tid_wo, rwo, ty_wo, d, an, qcl, eps, d, NH, HD, NKV, pos, EXT, 4, kc, vc, Kh, Vh, zb, zs,
                        kcs, vcs, hxb, hgpb, &ao, &bib, &sib) != 0; wubu_vk_graph_rec_barrier(g); }
-    if (ok) { ok = wubu_vk_graph_rec_sumx(g, hxn, 0, hsxn, 0, 1, d) != 0; wubu_vk_graph_rec_barrier(g); }
-    if (ok) { ok = wubu_vk_graph_rec_bt(g, tid_wg, rwg, ty_wg, qdim, d, hxn, hsxn, hgr) != 0; wubu_vk_graph_rec_barrier(g); }
+    { const uint64_t hxw = has_msgs ? xn0b : hxn; /* wgate source: slot0 normed input */
+      if (ok) { ok = wubu_vk_graph_rec_sumx(g, hxw, 0, hsxn, 0, 1, d) != 0; wubu_vk_graph_rec_barrier(g); }
+      if (ok) { ok = wubu_vk_graph_rec_bt(g, tid_wg, rwg, ty_wg, qdim, d, hxw, hsxn, hgr) != 0; wubu_vk_graph_rec_barrier(g); } }
     if (ok) { ok = wubu_vk_graph_rec_gatemul(g, ao, hgr, hgat, qdim) != 0; wubu_vk_graph_rec_barrier(g); }
     if (ok) { ok = wubu_vk_graph_rec_sumx(g, hgat, 0, hsg, 0, 1, qdim) != 0; wubu_vk_graph_rec_barrier(g); }
     if (ok) { ok = wubu_vk_graph_rec_bt(g, tid_wo, rwo, ty_wo, d, qdim, hgat, hsg, hao) != 0; wubu_vk_graph_rec_barrier(g); }
@@ -144,6 +150,10 @@ static int in2_layer_cb_record(gguf_ctx *ctx, const wubu_inkling2_model_t *m, co
     wubu_vk_graph_set_io(g, pxb, sizeof(float) * d, out_map, sizeof(float) * d);
     in2_layer_cb_t *E = &g_layer_cb[vvis];
     E->g = g; E->hb = phb; E->gpb = pgpb; E->bib = bib; E->sib = sib; E->ring = pring; E->pcb = ppcb; E->ao = ppao; E->gat = ppgat; E->visit = vvis;
+    E->xn0m = has_msgs ? wubu_vk_graph_buf_map(g, xn0b) : NULL;
+    E->xn1m = has_msgs ? wubu_vk_graph_buf_map(g, xn1b) : NULL;
+    E->xn2m = has_msgs ? wubu_vk_graph_buf_map(g, xn2b) : NULL;
+    if (has_msgs && (!E->xn0m || !E->xn1m || !E->xn2m)) { wubu_vk_graph_free(g); return 0; }
     return 1;
 }
 
@@ -340,10 +350,10 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
         const int qdim_cb2 = NH * HD;
         static unsigned long long cb_il_mask = ~0ULL;
         if (cb_il_mask == ~0ULL) { const char *_e = getenv("IN2_LAYER_CB_MASK"); const char *_i = getenv("IN2_LAYER_CB_IL"); if (_e) cb_il_mask = strtoull(_e, NULL, 0); else if (_i) cb_il_mask = 1ULL << (atoi(_i) & 63); }
-        if (cb_on && ((cb_il_mask >> (il & 63)) & 1ULL) && n_tok == 1 && !msgs && !pos && g_kv && g_kv2 && vvis_cb >= 0 && vvis_cb < 128) {
+        if (cb_on && ((cb_il_mask >> (il & 63)) & 1ULL) && n_tok == 1 && !pos && g_kv && g_kv2 && vvis_cb >= 0 && vvis_cb < 128) {
             in2_layer_cb_t *E = &g_layer_cb[vvis_cb];
-            if (E->state == 0) E->state = in2_layer_cb_record(ctx, m, cfg, il, an, vvis_cb, pos0) ? 1 : 2;
-            if (E->state == 1 && E->visit == vvis_cb) {
+            if (E->state == 0) E->state = in2_layer_cb_record(ctx, m, cfg, il, an, vvis_cb, pos0, msgs != NULL) ? 1 : 2;
+            if (E->state == 1 && E->visit == vvis_cb && ((E->xn0m != NULL) == (msgs != NULL))) {
                 const int DREL2 = (3 * HD) / NH, EXT2 = cfg->swa_window;
                 const float *rcl2 = in2_tensor_borrow(ctx, &L->rel_clip);
                 const float *P2 = in2_tensor_borrow(ctx, &L->rel_bias);
@@ -359,6 +369,11 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
                     memcpy(E->bib, bias2, sizeof(float) * (size_t)NH * EXT2);
                     memcpy(E->sib, sink2, sizeof(float) * NH);
                     memcpy(E->hb, h, sizeof(float) * d);
+                    if (E->xn0m && msgs) { /* 7g-e pre_normed: step1 normed inputs straight into CB buffers */
+                        memcpy(E->xn0m, xn, sizeof(float) * (size_t) d);
+                        memcpy(E->xn1m, xkk, sizeof(float) * (size_t) d);
+                        memcpy(E->xn2m, xvv, sizeof(float) * (size_t) d);
+                    }
                     ((uint32_t *) E->gpb)[0] = (uint32_t) pos0;
                     ((uint32_t *) E->gpb)[1] = (uint32_t) EXT2;
                     res = (float *)calloc((size_t)d, sizeof(float));
