@@ -4,7 +4,7 @@
  * per process at the first successful forward end. Scores are per-(visit,
  * block) key energy. Budget (tier-0 units) from IN2_KV_HIER_BUDGET,
  * default entries/4. Prints tier histogram; touches no engine state. */
-#include "wubu_inkling2_kv.h"
+#include "wubu_inkling2_kv_hier.h"   /* also brings in wubu_inkling2_kv.h */
 #include "wubu_kv_table.h"
 #include "wubu_kv_dualslot.h"
 #include "wubu_kv_semigroup.h"

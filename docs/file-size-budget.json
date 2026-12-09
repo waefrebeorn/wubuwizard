@@ -255,6 +255,7 @@
   "include/wubu_inkling2.h": 175,
   "include/wubu_inkling2_kv.h": 100,
   "include/wubu_inkling2_kv_half.h": 14,
+  "include/wubu_inkling2_kv_hier.h": 14,
   "include/wubu_inkling2_kv_snap.h": 20,
   "include/wubu_inkling2_mem.h": 23,
   "include/wubu_inkling2_w16.h": 37,
@@ -2371,5 +2372,5 @@
   "tools/wubu_tokenc.c": 106,
   "tools/wubu_train_cli.c": 613
  },
- "total": 287464
+ "total": 287476
 }

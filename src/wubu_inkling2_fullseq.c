@@ -12,6 +12,7 @@
 
 #include "wubu_inkling2.h"
 #include "wubu_inkling2_kv.h"
+#include "wubu_inkling2_kv_hier.h"
 #include "wubu_inkling2_w16.h"
 
 void in2_rmsnorm_unweighted(const float *x, int n, float eps, float *out);
@@ -194,7 +195,6 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
         for (int i = 0; i < qdim; ++i) qt[i] *= tau;
     }
     if (!fuse3 && omp_get_thread_num() == 0 && getenv("IN2_KV_HIER_QCMP")) {
-        extern void in2_kv_hier_set_query(const float *, int, int, int, int);
         in2_kv_hier_set_query(q + (size_t) (n_tok - 1) * (size_t) qdim, qdim, HD, NH, vvis);
     }
     /* FP2(2) closes at the end of the q loop. It used to sit 45 lines lower, past the k/v borrows and six callocs,
@@ -259,7 +259,6 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
                 logf(fmaxf(((float)(POS(0)) + 1.0f) / (float)cfg->log_scale_floor, 1.0f));
             for (int i = 0; i < qdim; ++i) q[i] *= tau3;
             if (omp_get_thread_num() == 0 && getenv("IN2_KV_HIER_QCMP")) {
-                extern void in2_kv_hier_set_query(const float *, int, int, int, int);
                 in2_kv_hier_set_query(q, qdim, HD, NH, vvis);
             }
         }

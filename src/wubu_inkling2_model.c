@@ -17,7 +17,6 @@
 #endif
 #include <math.h>
 #include <string.h>
-#include <math.h>
 
 /* The Vulkan lane, optional at link time exactly as in fwd.c: a build without libvulkan must still link, and the
  * address test is what keeps it honest. */
@@ -30,6 +29,7 @@ void in2_ph3_begin(void);
 void in2_fwd_mark(int i);
 void in2_ph3_end(void);
 #include "wubu_inkling2_kv.h"
+#include "wubu_inkling2_kv_hier.h"
 
 /* Debug dumps: in2_dumpdir/in2_dumpf live in in2_probe.c (seam header) -- one helper, one place,
  * IN2_DUMPDIR-overridable. This file carried an identical static copy; a second owner is how the
@@ -832,7 +832,7 @@ int in2_forward_at(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
         for (int i = cfg->vocab_size_unpadded; i < cfg->vocab_size; ++i) logits[i] = -1e30f;
 
     free(blocks); free(fin); free(fq);
-    { extern void in2_kv_hier_shadow(void); in2_kv_hier_shadow(); }   /* G16 shadow: read-only tier solve, env-gated inside */
+    in2_kv_hier_shadow();   /* G16 shadow: read-only tier solve, env-gated inside */
     /* src_cur/src_next are the two 4*ND ping-pong buffers this forward cycles layer state through, allocated at the
      * top of the function and never released. Measured with tools/heaptrack-lite.c: two sites at one block per token,
      * 35.4 KB each, so ~71 KB per token -- 21 GB over a 300k context, after the 4.2 MB/token leak in the expert

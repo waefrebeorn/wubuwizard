@@ -13,6 +13,7 @@
 #include <omp.h>
 #include "wubu_wall.h"
 #include "wubu_vk_lane.h"   /* wubu_vk_bt_defer_* (M2 recording span) */
+#include "wubu_inkling2_kv_hier.h"
 
 int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
                       int il, float *h, int n_tok, int pos0, const float *blocks, int n_blocks,
@@ -309,7 +310,6 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
         in2_l2_clip(q + (size_t)t * qdim, qcl, NH, HD, 22.6274166f);
     if (omp_get_thread_num() == 0) g_q_clip += in2_now() - _qc0;
     if (omp_get_thread_num() == 0 && getenv("IN2_KV_HIER_QCMP")) {   /* G16 probe: hand the shadow this visit's last-token query */
-        extern void in2_kv_hier_set_query(const float *, int, int, int, int);
         in2_kv_hier_set_query(q + (size_t) (n_tok - 1) * (size_t) qdim, qdim, HD, NH, vvis);
     }
     /* The layer used to be hardcoded to 1, which made the q seam unmeasurable at the one layer that matters:
