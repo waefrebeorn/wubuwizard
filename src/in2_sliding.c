@@ -1226,7 +1226,11 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
         }
     }
 
+    /* wq joins the wk/wv defer span below (collect after wv): q's clip is deferred to the k point and
+     * no production reader touches q in between -- only IN2_DUMP_Q_PRE does, hence the guard. */
+    const int _dzq = (n_tok <= 8 && !getenv("IN2_DUMP_Q_PRE")) ? wubu_vk_bt_defer_begin() : 0;
     if (in2_matvec_nt(ctx, &L->wq, xn, n_tok, d, qdim, q) != WUBU_INKLING2_OK) {
+        if (_dzq) wubu_vk_bt_defer_collect();
         free(an); free(xn); free(qcl); free(q); return WUBU_INKLING2_ERR_IO;
     }
     if (omp_get_thread_num() == 0) g_q_mm += in2_now() - _qm0;
@@ -1259,10 +1263,11 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
     extern double in2_wall_now(void);
     const double _kp0 = in2_wall_now();
     if (rc == WUBU_INKLING2_OK) {
-        { const int _dz = (n_tok <= 8) ? wubu_vk_bt_defer_begin() : 0;   /* one submission for the pair (M2 span) */
+        { const int _dz = !_dzq && (n_tok <= 8) ? wubu_vk_bt_defer_begin() : 0;   /* one submission wq+wk+wv (M2 span) */
           if (in2_matvec_nt(ctx, &L->wk, xkk, n_tok, d, kdim, kraw) != WUBU_INKLING2_OK) rc = WUBU_INKLING2_ERR_IO;
           else if (in2_matvec_nt(ctx, &L->wv, xvv, n_tok, d, kdim, vraw) != WUBU_INKLING2_OK) rc = WUBU_INKLING2_ERR_IO;
-          if (_dz && rc == WUBU_INKLING2_OK) wubu_vk_bt_defer_collect(); }
+          if ((_dz || _dzq) && rc == WUBU_INKLING2_OK) wubu_vk_bt_defer_collect();   /* also closes _dzq's span */
+          else if (_dzq) wubu_vk_bt_defer_collect(); }   /* error: reset defer state, never leak the span */
     }
     in2_kvproj_sec += in2_wall_now() - _kp0;
     const double _kc0 = in2_wall_now();
