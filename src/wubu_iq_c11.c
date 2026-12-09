@@ -1769,7 +1769,7 @@ IQ_AVX2 static inline __m256 q2_0_acc_block(const block_q2_0 *x, const block_q8_
     return _mm256_fmadd_ps(d1, p1, acc);
 }
 
-IQ_AVX2 static float dot1_q2_0(const uint8_t *row, int nb, const block_q8_0 *y)
+IQ_AVX2 static float dot1_q2_0x2(const uint8_t *row, int nb, const block_q8_0 *y)
 {
     const block_q2_0 *x = (const block_q2_0 *) row;
     __m256 acc0 = _mm256_setzero_ps();
@@ -1781,6 +1781,28 @@ IQ_AVX2 static float dot1_q2_0(const uint8_t *row, int nb, const block_q8_0 *y)
     }
     if (i < nb) acc0 = q2_0_acc_block(x + i, y + 2 * i, acc0);
     return hsum_ggml(_mm256_add_ps(acc0, acc1));
+}
+
+/* ILP4 variant (7k): 4 independent FMA chains. Reassociates the sum (env-gated WUBU_IQ_ILP4). */
+IQ_AVX2 static float dot1_q2_0x4(const uint8_t *row, int nb, const block_q8_0 *y)
+{
+    const block_q2_0 *x = (const block_q2_0 *) row;
+    __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps(), a2 = _mm256_setzero_ps(), a3 = _mm256_setzero_ps();
+    int i = 0;
+    for (; i + 3 < nb; i += 4) {
+        a0 = q2_0_acc_block(x + i + 0, y + 2 * i + 0, a0);
+        a1 = q2_0_acc_block(x + i + 1, y + 2 * i + 2, a1);
+        a2 = q2_0_acc_block(x + i + 2, y + 2 * i + 4, a2);
+        a3 = q2_0_acc_block(x + i + 3, y + 2 * i + 6, a3);
+    }
+    for (; i < nb; ++i) a0 = q2_0_acc_block(x + i, y + 2 * i, a0);
+    return hsum_ggml(_mm256_add_ps(_mm256_add_ps(a0, a1), _mm256_add_ps(a2, a3)));
+}
+IQ_AVX2 static float dot1_q2_0(const uint8_t *row, int nb, const block_q8_0 *y)
+{
+    static int ilp4 = -1;
+    if (ilp4 < 0) ilp4 = getenv("WUBU_IQ_ILP4") ? 1 : 0;
+    return (ilp4 && nb >= 8) ? dot1_q2_0x4(row, nb, y) : dot1_q2_0x2(row, nb, y);
 }
 
 /* ---- type 40 NVFP4: ggml_vec_dot_nvfp4_q8_0 (E2M1 nibbles via pshufb on

@@ -1394,3 +1394,9 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
   droppable (disjoint-adjacent: msggate slot transitions, bt-q->bt-k->bt-v writes, post-relbias).
   Ceiling ~15us/visit ~= 0.7ms/tok ~= <1% wall. Remainder are true RAW deps in a hand-unrolled chain.
   NOT implemented (race risk >> gain). Revisit only with whole-token graph scheduling.
+
+### 2026-12-09 CPU rows ILP4 (7k): null, kept env-gated (WUBU_IQ_ILP4)
+- dot1_q2_0 widened 2->4 FMA chains (env-gated; reassociation flips near-tie tokens, IDS differ).
+  Interleaved @128 x2: 9.52->10.55 (base outlier), 10.48->10.39 -- no consistent win; the 2-way form
+  already presents 4 dependent-FMA chains via acc_block's dual FMAs. Strata row_prefetch (T1 hint)
+  noted; local WUBU_IQ_PF (T0, dist 4) already measured neutral. CPU pool is not ILP-starved here.
