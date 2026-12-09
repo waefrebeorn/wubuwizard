@@ -1552,3 +1552,25 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
   (loop gate outputs of prior visit?) -- may force a seam or a device gate leg.
 - Coverage honesty: ty17/22 guact clones + ty40 NVFP4 dn kernel remain for full coverage;
   seams degrade gracefully (declined visit = drain+CPU).
+
+### 2026-12-09 Strata source re-read (user steer: "strata has the answers") + T5 msgasm
+- Strata session.hpp (measured, source @3c18849): ONE graph per layer (pre[l]) + post[l] launched
+  AFTER host pool; loop = launch pre -> poll doorbell RING (mid-graph, ~71% of layer) -> host pool
+  (CPU expert misses from published x_f) -> launch post -> launch pre[l+1]. NO stream-sync in loop;
+  overlap = one-layer delay. Loop overhead measured 0.258 ms/layer; --no-pool 38.73 vs 26.32 ms
+  pure-GPU floor. WDDM graph launch 0.3-0.4 ms (Linux far cheaper -- our poll-seam tax is lower).
+- NEW plan v0.3 P3 TokenGraph: WHOLE TOKEN ONE GRAPH; between pre[l] and post[l] a ONE-THREAD
+  DEVICE SPIN kernel waits until host writes flag (host only polls rings, runs pool, writes flags;
+  NO driver calls in loop; 5.2 us/handoff). P4 adds VRAM expert tier hit-list built on device.
+- Transfer verdict for our Vulkan/Linux box: device-spin vs our submit-chain+poll-at-seam differ
+  only in driver-call overhead (small here); wall time at a CPU-pool visit is CPU-bound either way.
+  The load-bearing Strata mechanisms for us: residual/bank state DEVICE-RESIDENT (s.R updated
+  in-graph), per-token values in device buffers (pos/counts), host loop touches only flags/pools.
+- T5a msgasm DONE: shaders/msgscore.comp + msgmix.comp, lane rec_msgscore/rec_msgmix;
+  gate test_vk_graph_msgasm PASS maxabs 2.4e-07 (n_src=5) / 1.8e-07 (n_src=13) vs CPU in2_messages
+  (double). Removes the per-core-visit host msgs seam (36/token) from whole-token path.
+- T5b next: device banks (blocks bank + pass src bank + pre_h snapshot) as process-lifetime graph
+  buffers; mix prelude graph [rmsnorm(bank rows)+mixattn(arq)->CB xb_] (io_in accessor needed);
+  seg3 h-write leg into banks; fwd_at token loop chaining all 48 visits with seams only at
+  uncovered visits (gu ty17/22, dn ty40, CB-declined) where host drains + CPU step8/9 runs.
+  Pass restarts (h=pre_h) become device copy legs. qres/qkv rows staged per core layer at build.

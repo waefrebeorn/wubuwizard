@@ -5710,6 +5710,46 @@ int wubu_vk_graph_rec_router_expo(vk_graph_t *g, uint64_t ib_, uint64_t ioff, ui
     vkCmdDispatch(g->cb, 1u, 1u, 1u);
     return 1;
 }
+/* ---- msgs assembly (T5 whole-token enabler): in2_messages scores + softmax mix,
+ * recorded so core-pass msgs are produced on-device from the pass bank. ---- */
+static struct { VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe; int ready, failed; } MSC, MMX;
+static int msc_ready(void)
+{
+    if (MSC.ready) return 1;
+    if (MSC.failed) return 0;
+    if (!wubu_vk_ds_layout(&MSC.dsl, 3) || !wubu_vk_kernel2("shaders/msgscore.spv", MSC.dsl, 8, &MSC.pl, &MSC.pipe) ||
+        !wubu_vk_ds_layout(&MMX.dsl, 3) || !wubu_vk_kernel2("shaders/msgmix.spv", MMX.dsl, 8, &MMX.pl, &MMX.pipe)) { MSC.failed = 1; return 0; }
+    MSC.ready = 1;
+    return 1;
+}
+int wubu_vk_graph_rec_msgscore(vk_graph_t *g, uint64_t nrb_, uint64_t qb_, uint64_t scb_, int n_src, int d)
+{
+    VkBuffer nrb = (VkBuffer)(uintptr_t) nrb_, qb = (VkBuffer)(uintptr_t) qb_, scb = (VkBuffer)(uintptr_t) scb_;
+    if (!g || !g->cb || !msc_ready() || n_src <= 0 || n_src > 64 || d <= 0) return 0;
+    VkDescriptorSet ds;
+    if (!graph_rec_ds(g, MSC.dsl, &ds)) return 0;
+    { VkBuffer bufs[3] = { nrb, qb, scb }; const VkDeviceSize offs[3] = { 0, 0, 0 }; graph_ds_write_off(ds, bufs, offs, 3); }
+    vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, MSC.pipe);
+    vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, MSC.pl, 0, 1, &ds, 0, NULL);
+    { struct { uint32_t n_src, d; float inv; } pc = { (uint32_t) n_src, (uint32_t) d, 1.0f / sqrtf((float) d) };
+      vkCmdPushConstants(g->cb, MSC.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
+    vkCmdDispatch(g->cb, (uint32_t) ((4 * n_src + 255) / 256), 1u, 1u);
+    return 1;
+}
+int wubu_vk_graph_rec_msgmix(vk_graph_t *g, uint64_t nrb_, uint64_t scb_, uint64_t ob_, int n_src, int d)
+{
+    VkBuffer nrb = (VkBuffer)(uintptr_t) nrb_, scb = (VkBuffer)(uintptr_t) scb_, ob = (VkBuffer)(uintptr_t) ob_;
+    if (!g || !g->cb || !msc_ready() || n_src <= 0 || n_src > 64 || d <= 0) return 0;
+    VkDescriptorSet ds;
+    if (!graph_rec_ds(g, MMX.dsl, &ds)) return 0;
+    { VkBuffer bufs[3] = { nrb, scb, ob }; const VkDeviceSize offs[3] = { 0, 0, 0 }; graph_ds_write_off(ds, bufs, offs, 3); }
+    vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, MMX.pipe);
+    vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, MMX.pl, 0, 1, &ds, 0, NULL);
+    { struct { uint32_t n_src, d; } pc = { (uint32_t) n_src, (uint32_t) d };
+      vkCmdPushConstants(g->cb, MMX.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
+    vkCmdDispatch(g->cb, (uint32_t) ((4 * d + 255) / 256), 1u, 1u);
+    return 1;
+}
 int wubu_vk_graph_rec_mixattn(vk_graph_t *g, uint64_t nb_, uint64_t noff, uint64_t qb_, uint64_t qoff,
                               uint64_t ob_, uint64_t ooff, int n, int nq, int d)
 {

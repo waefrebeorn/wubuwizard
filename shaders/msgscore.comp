@@ -1,0 +1,18 @@
+// msgscore.comp -- T5 whole-token enabler: in2_messages scores on device.
+// scores[r*n_src+s] = dot(q[r], nr[s]) * (1/sqrt(d)); nr = rmsnormed bank rows (caller rec_rmsnorm).
+// Bindings: 0 nr[n_src*d] 1 q[4*d] 2 scores[4*n_src]. One thread per (r,s).
+#version 450
+#extension GL_ARB_separate_shader_objects : enable
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Nr { float nr[]; };
+layout(set = 0, binding = 1) readonly buffer Q { float q[]; };
+layout(set = 0, binding = 2) writeonly buffer Scores { float scores[]; };
+layout(push_constant) uniform PC { uint n_src, d; float inv; } pc;
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= 4u * pc.n_src) return;
+    uint r = id / pc.n_src, s = id % pc.n_src;
+    float acc = 0.0;
+    for (uint j = 0u; j < pc.d; ++j) acc = fma(q[r * pc.d + j], nr[s * pc.d + j], acc);
+    scores[id] = acc * pc.inv;
+}

@@ -1,0 +1,24 @@
+// msgmix.comp -- T5 whole-token enabler: in2_messages softmax-weighted sum on device.
+// out[r*d+j] = sum_s softmax_s(scores[r]) * nr[s*d+j]. One thread per (r,j);
+// single pass accumulates numerator and denominator (num/den at the end).
+#version 450
+#extension GL_ARB_separate_shader_objects : enable
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer Nr { float nr[]; };
+layout(set = 0, binding = 1) readonly buffer Scores { float scores[]; };
+layout(set = 0, binding = 2) writeonly buffer Out { float dst[]; };
+layout(push_constant) uniform PC { uint n_src, d; } pc;
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    if (id >= 4u * pc.d) return;
+    uint r = id / pc.d, j = id % pc.d;
+    float mx = -3.4028235e38;
+    for (uint s = 0u; s < pc.n_src; ++s) mx = max(mx, scores[r * pc.n_src + s]);
+    float num = 0.0, den = 0.0;
+    for (uint s = 0u; s < pc.n_src; ++s) {
+        float e = exp(scores[r * pc.n_src + s] - mx);
+        num = fma(e, nr[s * pc.d + j], num);
+        den += e;
+    }
+    dst[id] = num / den;
+}

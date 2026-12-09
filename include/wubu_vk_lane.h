@@ -145,6 +145,10 @@ int wubu_vk_graph_rec_router_expo(vk_graph_t *g, uint64_t ib, uint64_t ioff, uin
                                   uint64_t guexb, uint64_t guexoff, uint64_t dnexb, uint64_t dnexoff,
                                   uint64_t escb, uint64_t escoff, uint64_t wtsb, uint64_t wtsoff,
                                   int topk, int dff, int d, int use_gs, int use_ds);
+/* in2_messages device assembly (T5): scores[r][s]=dot(q[r],nr[s])/sqrt(d), then softmax mix.
+ * nr is the rmsnormed bank buffer (caller rec_rmsnorm); q is 4 staged query rows. */
+int wubu_vk_graph_rec_msgscore(vk_graph_t *g, uint64_t nrb, uint64_t qb, uint64_t scb, int n_src, int d);
+int wubu_vk_graph_rec_msgmix(vk_graph_t *g, uint64_t nrb, uint64_t scb, uint64_t ob, int n_src, int d);
 int wubu_vk_graph_rec_mixattn(vk_graph_t *g, uint64_t nb, uint64_t noff, uint64_t qb, uint64_t qoff,
                               uint64_t ob, uint64_t ooff, int n, int nq, int d);
 int wubu_vk_graph_rec_sumx(vk_graph_t *g, uint64_t xb, uint64_t xoff, uint64_t sb, uint64_t soff, int rows, int n);
