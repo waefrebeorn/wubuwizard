@@ -2336,3 +2336,13 @@ submit-count reduction has hit diminishing returns; remaining wall is GPU execut
 Next direction = GPU work reduction: fused gather-matvec (skip slab->visit copy pass in
 moe_chain), per-span TS breakdown to rank graph GPU time, iq kernel efficiency. vllm.cpp
 VK-A2 reached the same regime (26% GPU busy host-bound after batching; they kept batching).
+
+## 2026-12-09 per-span GPU time (TSBUCK, IN2_TS+IN2_GAP @64)
+Graph GPU total 2.625s/10811. By poll caller: in2_layer_sliding (CB replay_io) 1.705s/2719
+= 627us/graph; in2_full_span1 0.471s/544 = 866us/graph; sliding submit_io sites 0.220s/1360,
+0.078s/2652, 0.055s/1360; in2_messages 0.044s/1632; fullseq tail 0.044+0.011s/272.
+CB graphs carry attn_win (window gather) + relbias EXT1024 + norms/convs: ~12 MFLOP of
+attention math taking 627us = kernel latency/occupancy-bound at nt=1, not bandwidth-bound.
+Next: bracket timestamps inside CB record (seg1 vs attn_win vs seg2) to split the 627us;
+candidate fixes: attn_win workgroup mapping (head-parallel small), relbias precompute,
+window gather via pre-rotated ring view (no modulo in shader).

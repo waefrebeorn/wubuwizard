@@ -914,11 +914,13 @@ static pthread_mutex_t g_iq_submit_mtx = PTHREAD_MUTEX_INITIALIZER;
  * record/wait stay parallel. Lock hold is the submit call only. */
 static void *g_sub_hist[16]; static long g_sub_hist_n[16]; static long g_sub_hist_other = 0;
 void *g_rn_hist_p[16]; long g_rn_hist_n[16];
+extern void *g_ts_buck_p[16]; extern double g_ts_buck_s[16]; extern long g_ts_buck_n[16];
 void in2_submit_hist_dump(void) {
     uintptr_t base = 0; { Dl_info di; if (dladdr((const void *) in2_submit_hist_dump, &di)) base = (uintptr_t) di.dli_fbase; }
     for (int i = 0; i < 16; ++i) if (g_sub_hist_n[i]) fprintf(stderr, "SUBHIST %lx %ld\n", (unsigned long) ((uintptr_t) g_sub_hist[i] - base), g_sub_hist_n[i]);
     if (g_sub_hist_other) fprintf(stderr, "SUBHIST other %ld\n", g_sub_hist_other);
     for (int i = 0; i < 16; ++i) if (g_rn_hist_n[i]) fprintf(stderr, "RNHIST %lx %ld\n", (unsigned long) ((uintptr_t) g_rn_hist_p[i] - base), g_rn_hist_n[i]);
+    for (int i = 0; i < 16; ++i) if (g_ts_buck_n[i]) fprintf(stderr, "TSBUCK %lx %.3f %ld\n", (unsigned long) ((uintptr_t) g_ts_buck_p[i] - base), g_ts_buck_s[i], g_ts_buck_n[i]);
 }
 static VkResult vk_submit_locked(VkSubmitInfo *si, VkFence fence) {
     if (g_gap_on > 0) { void *ra = __builtin_return_address(0); int i; for (i = 0; i < 16; ++i) { if (g_sub_hist[i] == ra) break; if (!g_sub_hist[i]) { g_sub_hist[i] = ra; break; } } if (i < 16) g_sub_hist_n[i]++; else g_sub_hist_other++; }
@@ -4735,6 +4737,8 @@ typedef struct vk_graph_s {
     int ts_rec;            /* graph was timestamp-recorded (begin/end writes present) */
 } vk_graph_t;
 double g_ts_gpu_ns = 0.0; long g_ts_gpu_n = 0;   /* graph-span GPU time accumulator (IN2_TS) */
+void *g_ts_buck_p[16]; double g_ts_buck_s[16]; long g_ts_buck_n[16];
+static void ts_bucket_add(void *ra, double sec) { for (int i2 = 0; i2 < 16; ++i2) { if (!g_ts_buck_p[i2]) { g_ts_buck_p[i2] = ra; break; } if (g_ts_buck_p[i2] == ra) break; } for (int i2 = 0; i2 < 16; ++i2) if (g_ts_buck_p[i2] == ra) { g_ts_buck_s[i2] += sec; ++g_ts_buck_n[i2]; return; } }
 static VkDescriptorSetLayout g_dsl_sx = VK_NULL_HANDLE;
 static VkPipelineLayout g_pl_sx = VK_NULL_HANDLE;
 static VkPipeline g_pipe_sx = VK_NULL_HANDLE;
@@ -5139,7 +5143,7 @@ int wubu_vk_graph_poll_io(vk_graph_t *g, float *out)
         g->ts_done = 0;
         if (vkGetQueryPoolResults(L.dev, g->ts_pool, 0, 2, sizeof ts2, ts2, sizeof(uint64_t),
                                   VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) {
-            g_ts_gpu_ns += (double) (ts2[1] - ts2[0]) * (double) g_ts_period; ++g_ts_gpu_n;
+            g_ts_gpu_ns += (double) (ts2[1] - ts2[0]) * (double) g_ts_period; ++g_ts_gpu_n; ts_bucket_add(__builtin_return_address(0), (double) (ts2[1] - ts2[0]) * (double) g_ts_period / 1e9);
         }
     }
     memcpy(out, g->io_out_map, g->io_out_bytes);
@@ -5166,7 +5170,7 @@ int wubu_vk_graph_replay_io(vk_graph_t *g, const float *x, float *out)
         uint64_t ts2[2] = { 0u, 0u }; g->ts_done = 0;
         if (vkGetQueryPoolResults(L.dev, g->ts_pool, 0, 2, sizeof ts2, ts2, sizeof(uint64_t),
                                   VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS)
-            g_ts_gpu_ns += (double) (ts2[1] - ts2[0]) * (double) g_ts_period, ++g_ts_gpu_n;
+            g_ts_gpu_ns += (double) (ts2[1] - ts2[0]) * (double) g_ts_period, ++g_ts_gpu_n; ts_bucket_add(__builtin_return_address(0), (double) (ts2[1] - ts2[0]) * (double) g_ts_period / 1e9);
     }
     memcpy(out, g->io_out_map, g->io_out_bytes);
     return 1;
@@ -5189,7 +5193,7 @@ int wubu_vk_graph_replay(vk_graph_t *g, const float *x, float *out)
         uint64_t ts2[2] = { 0u, 0u }; g->ts_done = 0;
         if (vkGetQueryPoolResults(L.dev, g->ts_pool, 0, 2, sizeof ts2, ts2, sizeof(uint64_t),
                                   VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS)
-            g_ts_gpu_ns += (double) (ts2[1] - ts2[0]) * (double) g_ts_period, ++g_ts_gpu_n;
+            g_ts_gpu_ns += (double) (ts2[1] - ts2[0]) * (double) g_ts_period, ++g_ts_gpu_n; ts_bucket_add(__builtin_return_address(0), (double) (ts2[1] - ts2[0]) * (double) g_ts_period / 1e9);
     }
     memcpy(out, g->omap, sizeof(float) * (size_t) g->rows_tok * (size_t) g->n_rows);
     return 1;
