@@ -856,8 +856,11 @@ int main(int argc, char **argv)
              * where batched nt>1 lanes fall to CPU-dot exemptions ty12/14/16/18/19. Short-prompt
              * text unchanged. IN2_NO_PREFILL_SEQ=1 restores batched prefill. */
             rc = WUBU_INKLING2_OK;
-            for (int pi = 0; pi < n && rc == WUBU_INKLING2_OK; ++pi)
+            for (int pi = 0; pi < n && rc == WUBU_INKLING2_OK; ++pi) {
+                if (pi + 1 < n) setenv("IN2_SKIP_HEAD", "1", 1); else unsetenv("IN2_SKIP_HEAD");
                 rc = in2_forward_at(ctx, &m, &cfg, &toks[pi], 1, pi, h, logits);
+            }
+            unsetenv("IN2_SKIP_HEAD");
         } else {
             rc = incremental
                 ? in2_forward_at(ctx, &m, &cfg, &toks[n - 1], 1, n - 1, h, logits)

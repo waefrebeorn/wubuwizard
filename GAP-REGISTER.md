@@ -2029,3 +2029,5 @@ l2clip_dgp push 20->32B (+tau_alpha,tau_floor,use_tau; tau read only when use_ta
   cpu_rows 20.97M. Token-by-token prefill through the decode path: 33.9s, cpu_rows_total=0,
   short-prompt text identical, census 37082->35551 @64 (spans now cover prefill tokens too).
   This is a harness-level (inkling_gen step-0) default; batched fwd remains for probes/spec paths.
+- SEQ prefill also skips LM head on intermediate tokens (IN2_SKIP_HEAD toggle): -187 subs @90-word
+  prompt, wall noise-level (33.7s). Kept: correct + saves head reads in principle.
