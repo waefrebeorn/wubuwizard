@@ -2792,9 +2792,13 @@ int wubu_vk_q20_arena_run(const int64_t *keys, const float *act, float *eo, int 
     si.commandBufferCount = 1; si.pCommandBuffers = &Q20A.cb;
     vkResetFences(L.dev, 1, &Q20A.fence);
     ++g_vk_subs;
+    const double _at0 = getenv("IN2_Q20A_TIME") ? vk_now() : 0;
     if (vk_submit_locked(&si, Q20A.fence) != VK_SUCCESS) return 0;
+    const double _at1 = getenv("IN2_Q20A_TIME") ? vk_now() : 0;
     if (vk_counted_wait(L.dev, 1, &Q20A.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return 0;
     ++g_vk_waits;
+    if (getenv("IN2_Q20A_TIME")) { static double a_sub, a_wait; static long n_; ++n_; a_sub += _at1-_at0; a_wait += vk_now()-_at1;
+        if ((n_ & 63) == 0) fprintf(stderr, "Q20ATIME n=%ld submit=%.1fus wait=%.1fus (got=%d)\n", n_, a_sub/n_*1e6, a_wait/n_*1e6, got); }
     memcpy(eo, Q20A.omap, sizeof(float) * (size_t) got * Q20A.rows);
     for (int i = 0; i < got; ++i) ++Q20A.hits;
     return 1;

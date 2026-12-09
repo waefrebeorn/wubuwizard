@@ -1358,3 +1358,10 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
 - VERDICT: mechanism correct and Strata-shaped; kept env opt-in (IN2_DN_ARENA + WUBU_VK_DN_ARENA_MB,
   default off). GPU dn only wins with overlap (async submit/early, collect late) or when gu also leaves
   pool0 (thin gu pack frees the budget the arena needs). Next levers: async arena collect; gu thin pack.
+
+### 2026-12-09 IN2_GU_GROUP measured: token-identical, +1-2% (kept opt-in)
+- Interleaved @128 x2: base 10.35/10.29 vs GU_GROUP 10.53/10.45 tok/s; @512: 10.91 vs OFF 10.80.
+  IDS token-identical at 128 and 512. Gate (in2_moe.c:192) is decline-safe (CPU fallback), BUT it fronts
+  the multi-position group_u stopgap (historical core dump at 64 positions, capped 8) used by prefill
+  batches -- not flipped default on a 1-2% decode gain. Revisit when the multi-position gate_up kernel
+  (q2_0_gemm_m-shaped, iq1s_group_m.comp) exists.
