@@ -702,6 +702,7 @@ static void in2_moe_pf_enqueue(gguf_ctx *ctx, const wubu_in2_layer_t *L, int il,
                                    dnbase + (size_t) ex * slab_dn, ty_dn, d, DFF);
     }
 }
+
 int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
             int il, const float *x, int n_tok, float *out)
 {
@@ -1087,6 +1088,7 @@ int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_c
             got = TOPK;   /* GPU router (M2): exact idx match gated; CPU fallback on decline */
         else
             got = in2_router(x + (size_t)t * d, Wr, cb, NE, d, TOPK, cfg->expert_weights_scale, idx, w);
+
         /* IN2_DUMP_PICKS=<dir>: the router's decision per visit, in the oracle's own vocabulary
          * (ref/inkling2.py dumps `blk.<V>.picks` as [tokens, topk]). Routing is discrete, so this seam either
          * matches or it does not -- unlike the f32 seams, there is no tolerance to argue about. Appended across
@@ -1740,7 +1742,7 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
             else
                 {
                 if (!getenv("IN2_NO_MOE_CHAIN") && !getenv("IN2_VK_SPLIT") && got > 0 && got <= 8)
-                    chain_done = in2_moe_chain_visit(ctx, L, idx, got, x + (size_t) t * d, gs, eo, d, DFF);
+                                        chain_done = in2_moe_chain_visit(ctx, L, idx, got, x + (size_t) t * d, gs, eo, d, DFF);
                 if (getenv("IN2_MOE_CHAIN"))
                     fprintf(stderr, "CHAIN il=%d t=%d got=%d done=%d\n", il, t, got, chain_done);
                 if (chain_done) { grp_ok = 1; in2_moe_card_n = 0; in2_moe_card_open = 0; }

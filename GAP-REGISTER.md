@@ -2465,3 +2465,22 @@ CONCLUSION: Strata's speed = CUDA graphs + DP4A/TC kernels + 16GB residency + dr
 already landed (graph spans, gather slabs, scoped device-local weights). Remaining candidate
 (sdot) measured marginal. Probe artifacts: tools/bench_sdot.c, /tmp/sdot_b.comp+.spv,
 /tmp/fma_a.comp+.spv, /tmp/glslang16 (source build, unneeded -- system validator suffices).
+
+## 2026-12-09 Network of Theseus (arXiv:2512.04198, MIT CSAIL, NeurIPS 2026) -- user link via @NeonKernel thread
+Method: progressively replace guide-network components part-by-part with target-architecture
+modules, each aligned by representational similarity (CKA; new D-MNN differentiable mutual
+nearest neighbors metric), then end-to-end fine-tune. Decouples training arch from deployment
+arch. Demonstrated: CNN->low-rank MLP, ViT->token-wise MLP, GPT-2->Elman RNN; works even from
+UNTRAINED guides; larger->smaller conversions preserve >= guide performance. Code:
+github.com/vsubramaniam851/net-convert.
+RELEVANCE TO WUBUOS AGI: training-pipeline method, NOT an inference-engine change (our inkling2
+inference path unchanged). Directly applicable to wubuwizard/wubu1: train in an
+optimization-friendly guide (dense transformer), morph part-by-part into the OS-resident target
+-- e.g. recurrent/constant-memory form (no growing KV cache; fits permanently in OS RAM, the
+"smartwatch" framing) or MoE+SWA+shortconv deployable form -- preserving function through the
+morph. Complements (not replaces) quantization/pruning: NoT changes the ARCHITECTURE, quant
+changes precision. Caveat: demos are GPT-2/ViT scale; no frontier-scale proof; "preserves most
+functionality" != lossless. Recorded as candidate for the brain training roadmap; no code action.
+ALSO: MOETIME sub-timers landed on non-decode branches (all-zero @64; visits counted 3264 at
+wrong _g0) -- stripped same-day, tree verified canonical @32. Existing split stands: PHASE
+moe=7.298s/7.326s @64, uploads ~3.3s of it (UPTIME avg stage0.215+pack0.180+finish0.451ms).
