@@ -31,7 +31,7 @@ void in2_stinky_die(const char *site, int ty);
  * Passes 2-3 (msgs!=NULL) use the msg-gated body variant (7g-e): three message-gated
  * q/k/v inputs from the caller msgs buffer (rewritten per token), slot0 normed input
  * feeds wgate. Host seam remains at MoE (step 8+), unchanged. */
-typedef struct { vk_graph_t *g; float *hb, *gpb, *bib, *sib, *ring, *pcb, *ao, *gat, *msgm; int visit, state, relb; vk_graph_t *post; float *post_mb; vk_graph_t *prelude; int prelude_ready, prelude_tried;
+typedef struct { vk_graph_t *g; float *hb, *gpb, *bib, *sib, *ring, *pcb, *ao, *gat, *msgm; int visit, state, relb, sinkbt; vk_graph_t *post; float *post_mb; vk_graph_t *prelude; int prelude_ready, prelude_tried;
     int pend, p_slot, p_pos, p_visit, p_d, p_kdim; float *p_krm, *p_vrm, *p_kcm, *p_vcm; } in2_layer_cb_t; /* pend: deferred pool refresh (7j) */
 static void in2_cb_refresh(in2_layer_cb_t *E) { /* pool refresh for a completed CB visit (7j overlap) */
     if (!E->pend) return;
@@ -160,10 +160,10 @@ static int in2_layer_cb_record(gguf_ctx *ctx, const wubu_inkling2_model_t *m, co
     if (ok && !has_msgs) { ok = wubu_vk_graph_rec_rmsnorm(g, hxb, 0, hwn, 0, hxn, 0, d, 1, eps, 1) != 0; wubu_vk_graph_rec_barrier(g); }
     if (ok && has_msgs) { ok = wubu_vk_graph_rec_attn2_prewo_dgp_snap_msg(g, tid_q, rq, ty_q, tid_k, rk, ty_k, tid_v, rvv, ty_v,
                        tid_wo, rwo, ty_wo, d, an, qcl, eps, d, NH, HD, NKV, pos, EXT, 4, kc, vc, Kh, Vh, zb, zs,
-                       kcs, vcs, hxb, hgpb, hmsg, mdw, mfw, mgw, cfg->loop_gate_rank, &ao, &xn0b, &bib, &sib, 0, &xn1b, &xn2b, use_relb, tid_wrel, rwrel, ty_wrel, tid_sink, rsink2, ty_sink, relP, relscale, (3 * HD) / NH, EXT, 0) != 0; /* wide msggate in-CB (2026-12-09); has_sinkbt=0: BF16 sink host-filled */ wubu_vk_graph_rec_barrier(g); }
+                       kcs, vcs, hxb, hgpb, hmsg, mdw, mfw, mgw, cfg->loop_gate_rank, &ao, &xn0b, &bib, &sib, 0, &xn1b, &xn2b, use_relb, tid_wrel, rwrel, ty_wrel, tid_sink, rsink2, ty_sink, relP, relscale, (3 * HD) / NH, EXT, getenv("IN2_CB_SINKBT") ? 1 : 0) != 0; /* wide msggate in-CB; has_sinkbt env-gated (BF16 ty30 bt test) */ wubu_vk_graph_rec_barrier(g); }
     if (ok && !has_msgs) { ok = wubu_vk_graph_rec_attn2_prewo_dgp_snap_relb(g, tid_q, rq, ty_q, tid_k, rk, ty_k, tid_v, rvv, ty_v,
                        tid_wo, rwo, ty_wo, d, an, qcl, eps, d, NH, HD, NKV, pos, EXT, 4, kc, vc, Kh, Vh, zb, zs,
-                       kcs, vcs, hxb, hgpb, &ao, &bib, &sib, use_relb, tid_wrel, rwrel, ty_wrel, tid_sink, rsink2, ty_sink, relP, relscale, (3 * HD) / NH, EXT, 0) != 0; wubu_vk_graph_rec_barrier(g); } /* pass-1 relbias in-CB (7i) */
+                       kcs, vcs, hxb, hgpb, &ao, &bib, &sib, use_relb, tid_wrel, rwrel, ty_wrel, tid_sink, rsink2, ty_sink, relP, relscale, (3 * HD) / NH, EXT, getenv("IN2_CB_SINKBT") ? 1 : 0) != 0; wubu_vk_graph_rec_barrier(g); } /* pass-1 relbias in-CB (7i) */
     { const uint64_t hxw = has_msgs ? xn0b : hxn; /* wgate source: slot0 normed input */
       if (ok) { ok = wubu_vk_graph_rec_sumx(g, hxw, 0, hsxn, 0, 1, d) != 0; wubu_vk_graph_rec_barrier(g); }
       if (ok) { ok = wubu_vk_graph_rec_bt(g, tid_wg, rwg, ty_wg, qdim, d, hxw, hsxn, hgr) != 0; wubu_vk_graph_rec_barrier(g); } }
@@ -179,7 +179,7 @@ static int in2_layer_cb_record(gguf_ctx *ctx, const wubu_inkling2_model_t *m, co
     if (!pxb || !out_map || !bib || !sib) { wubu_vk_graph_free(g); return 0; }
     wubu_vk_graph_set_io(g, pxb, sizeof(float) * d, out_map, sizeof(float) * d);
     in2_layer_cb_t *E = &g_layer_cb[vvis];
-    E->g = g; E->hb = phb; E->gpb = pgpb; E->bib = bib; E->sib = sib; E->ring = pring; E->pcb = ppcb; E->ao = ppao; E->gat = ppgat; E->visit = vvis; E->relb = use_relb; /* pass-1 + msg passes both in-CB now (7i) */
+    E->g = g; E->hb = phb; E->gpb = pgpb; E->bib = bib; E->sib = sib; E->ring = pring; E->pcb = ppcb; E->ao = ppao; E->gat = ppgat; E->visit = vvis; E->relb = use_relb; E->sinkbt = getenv("IN2_CB_SINKBT") != NULL; /* pass-1 + msg passes both in-CB now (7i) */
     E->msgm = has_msgs ? pmsg : NULL;
     if (has_msgs && !E->msgm) { wubu_vk_graph_free(g); return 0; }
     /* post[l] graph (7g-h): residual finish h = res + mo, launched after the host pool (mo moeout-conv).
@@ -1165,14 +1165,14 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
                 float *rs2 = rs2s, *sink2 = sink2s, *bias2 = bias2s;
                 int ok2 = E->relb ? 1 : (rcl2 && P2 && rs2 && sink2 && bias2);
                 if (!E->relb && ok2 && in2_matvec_nt(ctx, &L->wrel, xn, 1, d, NH * DREL2, rs2) != WUBU_INKLING2_OK) ok2 = 0;
-                if (ok2 && in2_matvec_nt(ctx, &L->sink, xn, 1, d, NH, sink2) != WUBU_INKLING2_OK) ok2 = 0; /* sink: host in both modes (BF16) */
+                if (ok2 && !E->sinkbt && in2_matvec_nt(ctx, &L->sink, xn, 1, d, NH, sink2) != WUBU_INKLING2_OK) ok2 = 0; /* sinkbt: in-graph bt */
                 if (ok2) {
                     if (!E->relb) { /* relb: bias computed in-CB from xn0 (2026-12-09); sink host-filled below either way */
                         in2_l2_clip(rs2, rcl2, NH, DREL2, 8.0f);
                         in2_rel_bias_table(rs2, P2, NH, DREL2, EXT2, bias2);
                         memcpy(E->bib, bias2, sizeof(float) * (size_t)NH * EXT2);
                     }
-                    memcpy(E->sib, sink2, sizeof(float) * NH);
+                    if (!E->sinkbt) memcpy(E->sib, sink2, sizeof(float) * NH);
                     memcpy(E->hb, h, sizeof(float) * d);
                     if (E->msgm && msgs) memcpy(E->msgm, msgs, sizeof(float) * 4 * (size_t) d); /* wide msggate reads msgs rows in-CB (2026-12-09); n_tok==1 in this branch */
                     ((uint32_t *) E->gpb)[0] = (uint32_t) pos0;

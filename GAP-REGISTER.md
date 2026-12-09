@@ -1886,3 +1886,10 @@ l2clip_dgp push 20->32B (+tau_alpha,tau_floor,use_tau; tau read only when use_ta
 - Census honesty: g_vk_tag reset to T_OTHER after each count (both submit sites); honest
   @64 tags: other 13622 iq 4386 matvec 5111 norm 12473 clip 1654 msg 4420 (total 41666).
   @128 speed 4.64 tok/s correct (pre-prep-span).
+
+## 2026-12-09 sinkbt REJECT (segfault, BF16)
+- IN2_CB_SINKBT=1 (in-graph bt for BF16 ty30 sink tensor in sliding CB span) segfaults at
+  record (rc139). Lane bt rec does not support BF16 rows; host sink fill stays. Env-gated
+  code retained as the seam for a future lane BF16 bt; default unaffected (verified @16).
+- Consequence: slot0 host chain (msggate slot0 + rmsnorm -> xn -> sink matvec) stays when CB
+  engages; slot0only optimization (previous entry) is the mitigation.
