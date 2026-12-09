@@ -1465,3 +1465,14 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
 - NEXT (T2): engine wiring -- extend per-layer CB through step8-prep (mixattn/msggate/
   rmsnorm recs exist) -> host router seam (reads moein, fills expo) -> MoE segment graph
   -> step9 conv+escadd. 2 submits/layer initially; whole-token single-submit after.
+
+### 2026-12-09 T2 wiring map (MoE segment into engine, decode-only, decline-safe)
+- Seam: step8-prep graph [mixattn(blocks staging + res as last stream, queries=ffn_res_q staging)
+  -> msggate_wide slot3 -> rmsnorm(ffn_norm)] set_io out=moein host; CPU in2_router(moein, Wr,
+  corr_bias, NE, d, TOPK, expert_weights_scale, idx[8], wts[8]); fill expo_gu[idx*2*DFF],
+  expo_dn[idx*NIN], esc=gate_up_scale[idx] (L->gate_up_scale tensor), wts; segment graph
+  [rec_guact -> rec_dn(ty42) -> rec_escadd] set_io in=moein out=moeout. Step9 CPU initially.
+- Declines: n_tok!=1; gate_up ty != IQ1_S (guact kernel is IQ1_S-only; engine gu is mixed-type
+  per layer); down ty != 42. Fused guact immediates are currently DEAD in engine (lane3 uses
+  matvec rows + CPU expert_act) -- T2 is its first real caller, hence decline discipline.
+- escadd dsc: from down_scale tensor per expert (verify at wiring: engine combine in in2_moe).
