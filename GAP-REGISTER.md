@@ -1321,3 +1321,19 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
   remain: Phase-3-style residency economics on the CPU pool path (iq_rows
   25.6% self) and immediate-path submit diet (extend bt defer batching to
   attn/shortconv immediates; ik_llama one-wait-per-graph pattern).
+
+### 2026-12-09 submit-diet investigation: immediates already pipeline; three nulls measured
+- Default path: 42280 subs / 42310 waits / 8.86s blocked over 128 tok (330/tok,
+  ~210us avg wait incl GPU exec). bt_defer (IN2_BT_DEFER) already measured SLOWER
+  as default (14.46 vs 12.75s, tokens identical — grouping loses staging/GPU-exec
+  overlap); extending its span is a known-negative direction, not taken.
+- WUBU_IQ_PF=1 (rows+4 prefetch): interleaved A/B 10.39/10.58 vs 10.48/10.52 —
+  neutral. Kernel is not latency-bound on weight rows.
+- IN2_ACTVEC=1 (AVX2 softcap-swiglu): act span 22.56 -> 2.29 ms/tok, wall
+  10.50/10.66 vs interleaved base 9.45/10.53 (~+6% +- noise; act mostly overlaps
+  in the parallel region), tokens diverge at #55 (near-tie argmax flip, coherent).
+  Kept env-gated: gain too small to change default-path numerics.
+- IN2_THREADS=16/12: 8.65/8.83 vs default-8 10.48 tok/s — oversubscription onto
+  E-cores hurts; the cap of 8 stands.
+- VKEXPS stats line now carries subs/waits/blocked (the VKCOUNT destructor does
+  not fire on this exit path).

@@ -1939,6 +1939,7 @@ int wubu_vk_iq_group(int64_t id, const void *rows, int ty, int n_rows_total, int
         fprintf(stderr, "VKEXPS   wait=%.1f us/call  (device execution + queue latency: the part total loses)\n",
                 g_iq_wait / (double) g_iq_calls * 1e6);
         fprintf(stderr, "VKEXPS   inits=%ld hits=%ld\n", g_vk_inits, L.hits);
+        fprintf(stderr, "VKEXPS   subs=%ld waits=%ld blocked=%.1fms\n", g_vk_subs, g_vk_waits, g_vk_wait_us / 1e3);
         if (g_ts_n) fprintf(stderr, "TSPROBE n=%ld total=%.4f s mean=%.2f us/dispatch\n",
                             g_ts_n, g_ts_ns / 1e9, g_ts_ns / 1e3 / (double) g_ts_n);
         fprintf(stderr, "VKEXPS   ready=%.1f getenv=%.1f\n",
