@@ -2356,3 +2356,15 @@ qkv bt matvecs (~8.3MB weights) + attn_win + Wo (~6.2MB) + relbias/sinkbt: ~14.5
 390us = 37GB/s effective -- nt=1 matvec latency-bound. Next: finer brackets inside
 attn2_prewo_dgp_snap_* (qkv vs attn vs Wo legs, pool 4->8), then split-K/row-parallel
 tuning of bt matvec at N=1 or attn_win workgroup mapping.
+
+## 2026-12-09 CB leg attribution complete (TSSUB)
+@64 CB graph 627us = pre-attn 335us (0.912s/2719: norm/msggate + relbias chain bt(3072 rows)
++ bt-q 3840 + bt-k/v 640+640 + clips) + attn_win 54us (0.148s) + Wo bt ~0us (buffered/
+deferred in snap path) + post legs (Wg bt, gatemul, Wo, conv, addvec) 237us.
+attn_win kernel is NOT the problem. Pre-attn bt matvecs: ~13MB weights in 335us = 39GB/s
+effective; per Gerbil (arXiv:2608.xxxxx WGSL engine study) nt=1 matvec streams ~16% of
+peak at 1024 rows rising to ~60% at 6144 rows -- fragmented per-tensor dispatches pay
+ramp cost repeatedly. Candidate: fused qkv bt dispatch (one activation read, concatenated
+rows 3840+640+640) in graph_attn2_body + discrete lane; then relbias bt(3072) fusion.
+Brackets: pool 8 queries, q4 before attn_ring block (both branches), q6 after; poll reads
+per-query (multi-query reads fail whole if any query unwritten -- measured VK_NOT_READY).
