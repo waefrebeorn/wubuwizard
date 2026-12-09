@@ -325,7 +325,7 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
     FP2(0); /* loads */
     float *span_q = NULL, *span_k = NULL, *span_v = NULL, *span_bias = NULL, *span_sink = NULL, *span_xq = NULL;
     int span_done = 0;
-    if (getenv("IN2_FULL_CB") && n_tok == 1 && !pos && kv && !getenv("IN2_KV_HIER_WIRE")
+    if (!getenv("IN2_NO_FULL_CB") && n_tok == 1 && !pos && kv && !getenv("IN2_KV_HIER_WIRE")
         && !getenv("IN2_NO_FULL_KERNEL") && !getenv("IN2_QKV_FUSED") && !getenv("IN2_QNT") && !getenv("IN2_NO_GPU_ATTN"))
         span_done = in2_full_span1(ctx, m, cfg, il, h, blocks, n_blocks, msgs, kv, vvis, POS(0),
                                    &span_q, &span_k, &span_v, &span_bias, &span_sink, &span_xq);
