@@ -46,6 +46,23 @@ int main(void)
     fails += run_case(256, 3, 1e-5f, 1, 44);
     fails += run_case(2048, 1, 1e-6f, 0, 55);
     fails += run_case(512, 8, 1e-5f, 1, 66);
+    {   /* rmsnorm3: 3 rows x 3 distinct weights vs per-row CPU reference */
+        const int n = 2304; const float eps = 1e-5f;
+        float *x = malloc(sizeof(float)*(size_t)3*n), *got = malloc(sizeof(float)*(size_t)3*n), *ref = malloc(sizeof(float)*(size_t)3*n);
+        float *ws[3]; for (int r = 0; r < 3; ++r) ws[r] = malloc(sizeof(float)*(size_t)n);
+        unsigned long long st = 777;
+        for (int i = 0; i < 3*n; ++i) { st = st*6364136223846793005ull + 1442695040888963407ull; x[i] = (float)((st >> 40) & 0xffff) / 32768.0f - 1.0f; }
+        for (int r = 0; r < 3; ++r) for (int i = 0; i < n; ++i) { st = st*6364136223846793005ull + 1442695040888963407ull; ws[r][i] = (float)((st >> 40) & 0xffff) / 32768.0f - 0.5f; }
+        for (int r = 0; r < 3; ++r) { double ss2 = 0; for (int i = 0; i < n; ++i) ss2 += (double)x[r*n+i]*x[r*n+i];
+            const float sc = 1.0f / sqrtf((float)(ss2/n) + eps);
+            for (int i = 0; i < n; ++i) ref[r*n+i] = x[r*n+i] * sc * ws[r][i]; }
+        const int rc3 = wubu_vk_rmsnorm3(x, ws[0], ws[1], ws[2], n, eps, got);
+        double num = 0, den = 0; for (int i = 0; i < 3*n; ++i) { double dd = (double)got[i]-ref[i]; num += dd*dd; den += (double)ref[i]*ref[i]; }
+        const double rel = sqrt(num/den);
+        printf("%s rmsnorm3 relRMS=%.3e\n", (rc3 && rel < 1e-6) ? "PASS" : "FAIL", rel);
+        if (!rc3 || rel >= 1e-6) fails++;
+        for (int r = 0; r < 3; ++r) free(ws[r]); free(x); free(got); free(ref);
+    }
     printf(fails ? "RESULT FAIL %d\n" : "RESULT PASS\n", fails);
     return fails != 0;
 }

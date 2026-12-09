@@ -16,6 +16,7 @@
 #include "wubu_inkling2_w16.h"
 
 int wubu_vk_rmsnorm(const float *x, const float *w, int n, float eps, float *out, int rows);
+int wubu_vk_rmsnorm3(const float *x, const float *w0, const float *w1, const float *w2, int n, float eps, float *out);
 void in2_rmsnorm_unweighted(const float *x, int n, float eps, float *out);
 void in2_rmsnorm(const float *x, const float *w, int n, float eps, float *out);
 void in2_matvec(const float *W, const float *x, int n_in, int n_out, float *y);
@@ -130,7 +131,17 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
         free(qn); free(kn); free(vn); free(state); free(xq); free(xk); free(xv);
         return WUBU_INKLING2_ERR_IO;
     }
-    for (int t = 0; t < n_tok; ++t) {
+    if (!getenv("IN2_NO_GPU_NORM")) {
+        float *_n3 = (float *)malloc(sizeof(float) * (size_t)3 * d);
+        if (!_n3) { free(qn); free(kn); free(vn); free(state); free(xq); free(xk); free(xv); return WUBU_INKLING2_ERR_IO; }
+        for (int t = 0; t < n_tok; ++t) {   /* one submit for q/k/v norms (3 weights, test_rmsnorm rmsnorm3 PASS) */
+            if (!wubu_vk_rmsnorm3(state + (size_t)t * 3 * d, qn, kn, vn, d, eps, _n3)) { free(_n3); in2_stinky_die("fullseq:qkv_norms3", il); }
+            memcpy(xq + (size_t)t * d, _n3,             sizeof(float) * (size_t) d);
+            memcpy(xk + (size_t)t * d, _n3 + (size_t)d, sizeof(float) * (size_t) d);
+            memcpy(xv + (size_t)t * d, _n3 + (size_t)2 * d, sizeof(float) * (size_t) d);
+        }
+        free(_n3);
+    } else for (int t = 0; t < n_tok; ++t) {
         const float *s = state + (size_t)t * 3 * d;
         in2_rmsnorm(s,         qn, d, eps, xq + (size_t)t * d);
         in2_rmsnorm(s + d,     kn, d, eps, xk + (size_t)t * d);

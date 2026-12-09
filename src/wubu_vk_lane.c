@@ -3930,7 +3930,7 @@ static int rn_ready(void)
     VkDescriptorSetLayoutCreateInfo li = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
     li.bindingCount = 3; li.pBindings = b;
     if (vkCreateDescriptorSetLayout(L.dev, &li, NULL, &RN.dsl) != VK_SUCCESS) { RN.failed = 1; return 0; }
-    VkPushConstantRange r = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 16 };
+    VkPushConstantRange r = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 20 };   /* +wrow (per-row weights) */
     VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
     pli.setLayoutCount = 1; pli.pSetLayouts = &RN.dsl;
     pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &r;
@@ -3953,7 +3953,7 @@ static int rn_ready(void)
     if (vkAllocateDescriptorSets(L.dev, &ai, &RN.ds) != VK_SUCCESS) { RN.failed = 1; return 0; }
     const VkMemoryPropertyFlags hp = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     if (!buf_make((VkDeviceSize) VK_LANE_MAX_ROWS * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &RN.xb, &RN.xbm, (void **) &RN.xp) ||
-        !buf_make((VkDeviceSize) 8192 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &RN.wb, &RN.wbm, (void **) &RN.wp) ||
+        !buf_make((VkDeviceSize) 3 * 8192 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &RN.wb, &RN.wbm, (void **) &RN.wp) ||
         !buf_make((VkDeviceSize) VK_LANE_MAX_ROWS * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &RN.ob, &RN.obm, (void **) &RN.op)) {
         RN.failed = 1; return 0;
     }
@@ -3976,7 +3976,7 @@ static int wubu_vk_rmsnorm_inner(const float *x, const float *w, int n, float ep
     if (n <= 0 || n > 8192 || rows <= 0 || (size_t) rows * (size_t) n > (size_t) VK_LANE_MAX_ROWS) return 0;
     memcpy(RN.xp, x, sizeof(float) * (size_t) rows * (size_t) n);
     if (w) memcpy(RN.wp, w, sizeof(float) * (size_t) n);
-    struct { uint32_t n, rows; float eps; uint32_t weighted; } pc = { (uint32_t) n, (uint32_t) rows, eps, w ? 1u : 0u };
+    struct { uint32_t n, rows; float eps; uint32_t weighted, wrow; } pc = { (uint32_t) n, (uint32_t) rows, eps, w ? 1u : 0u, 0u };
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     vkBeginCommandBuffer(A.cb, &bi);
     vkCmdBindPipeline(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, RN.pipe);
@@ -3996,6 +3996,40 @@ int wubu_vk_rmsnorm(const float *x, const float *w, int n, float eps, float *out
 {
     pthread_mutex_lock(&g_vk_lane_mtx);
     const int rc = wubu_vk_rmsnorm_inner(x, w, n, eps, out, rows);
+    pthread_mutex_unlock(&g_vk_lane_mtx);
+    return rc;
+}
+/* Three rows, three DIFFERENT weights (full-layer q/k/v norms): weights packed [3][n] into RN.wp,
+ * wrow=1 selects per-row weights in the shader. One submit instead of three. */
+static int wubu_vk_rmsnorm3_inner(const float *x, const float *w0, const float *w1, const float *w2, int n, float eps, float *out)
+{
+    g_vk_tag = T_NORM;
+    if (!wubu_vk_ready() || !act_ready() || !rn_ready()) return 0;
+    if (!x || !w0 || !w1 || !w2 || !out || n <= 0 || n > 8192 || (size_t) 3 * (size_t) n > (size_t) VK_LANE_MAX_ROWS) return 0;
+    memcpy(RN.xp, x, sizeof(float) * (size_t) 3 * (size_t) n);
+    memcpy(RN.wp, w0, sizeof(float) * (size_t) n);
+    memcpy(RN.wp + n, w1, sizeof(float) * (size_t) n);
+    memcpy(RN.wp + 2 * n, w2, sizeof(float) * (size_t) n);
+    struct { uint32_t n, rows; float eps; uint32_t weighted, wrow; } pc = { (uint32_t) n, 3u, eps, 1u, 1u };
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    vkBeginCommandBuffer(A.cb, &bi);
+    vkCmdBindPipeline(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, RN.pipe);
+    vkCmdBindDescriptorSets(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, RN.pl, 0, 1, &RN.ds, 0, NULL);
+    vkCmdPushConstants(A.cb, RN.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc);
+    vkCmdDispatch(A.cb, 3u, 1u, 1u);
+    vkEndCommandBuffer(A.cb);
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1; si.pCommandBuffers = &A.cb;
+    vkResetFences(L.dev, 1, &A.fence);
+    ++g_vk_subs; if (vk_submit_locked(&si, A.fence) != VK_SUCCESS) return 0;
+    if (vk_counted_wait(L.dev, 1, &A.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return 0;
+    memcpy(out, RN.op, sizeof(float) * (size_t) 3 * (size_t) n);
+    return 1;
+}
+int wubu_vk_rmsnorm3(const float *x, const float *w0, const float *w1, const float *w2, int n, float eps, float *out)
+{
+    pthread_mutex_lock(&g_vk_lane_mtx);
+    const int rc = wubu_vk_rmsnorm3_inner(x, w0, w1, w2, n, eps, out);
     pthread_mutex_unlock(&g_vk_lane_mtx);
     return rc;
 }

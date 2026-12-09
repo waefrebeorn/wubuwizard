@@ -1817,3 +1817,6 @@ Deferred q-clip freed wq: begin at wq, wk/wv append, one collect = 1 submit for 
 
 ## 2026-12-09 sliding q/k/v slot norms batched rows=3
 msgs branch restructured: phase A computes all 3 slot msggates into [s][t][d] scratch (g_k copy + loop_q_in dump preserved in place), phase B one weighted rmsnorm(rows=3, weight=an) per token + scatter to xn/xkk/xvv. Escape IN2_NO_GPU_NORM keeps per-row CPU loop. Census @64: norm 30296->25240 (-79/tok), total subs 76848->74128 (1158/tok), correct text.
+
+## 2026-12-09 rmsnorm3: per-row weights in rmsnorm kernel (wrow push)
+rmsnorm.comp gained wrow mode (weights packed [rows][n] in RN.wp, index=row*n+i); push range 16->20B; RN.wp grown 8192->24576 floats. wubu_vk_rmsnorm3 = 3 rows x 3 weights one submit. Gate: test_rmsnorm rmsnorm3 case relRMS 4.8e-08 + all prior cases unchanged PASS. Wired at fullseq q/k/v norms (contiguous state rows, scatter to xq/xk/xv). Census @64: norm 25240->24151, total subs 74128->73040 (1141/tok), correct.

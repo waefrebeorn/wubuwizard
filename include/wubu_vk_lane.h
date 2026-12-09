@@ -74,6 +74,7 @@ void wubu_vk_shutdown(void);
 
 /* GPU RMSNorm (M2): out = x*rsqrt(mean(x^2)+eps) [* w], rows independent. 1=done, 0=declined. */
 int wubu_vk_rmsnorm(const float *x, const float *w, int n, float eps, float *out, int rows);
+int wubu_vk_rmsnorm3(const float *x, const float *w0, const float *w1, const float *w2, int n, float eps, float *out);   /* 3 rows x 3 weights, one submit */
 /* GPU MoE router (M2): sigmoid scores, bias-adjusted topk in CPU selection order. 1=done, 0=declined. */
 int wubu_vk_router(const float *x, const float *W, const float *bias, int n_expert, int d_model, int top_k, float scale, int *idx_out, float *w_out);
 /* GPU sliding-window attention, decode slice (M2): K/V are the window rows [nkey][kdim]. 1=done, 0=declined. */

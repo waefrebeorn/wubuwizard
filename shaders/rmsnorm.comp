@@ -7,7 +7,7 @@ layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) buffer T { float x[]; };
 layout(set = 0, binding = 1) buffer W { float w[]; };
 layout(set = 0, binding = 2) buffer O { float o[]; };
-layout(push_constant) uniform PC { uint n; uint rows; float eps; uint weighted; } pc;
+layout(push_constant) uniform PC { uint n; uint rows; float eps; uint weighted; uint wrow; } pc;
 shared float sh[256];
 void main() {
     uint row = gl_WorkGroupID.x;
@@ -25,6 +25,6 @@ void main() {
     float wgt = pc.weighted != 0u ? 1.0 : 0.0;
     for (uint i = tid; i < pc.n; i += 256u) {
         uint idx = uint(base) + i;
-        o[idx] = x[idx] * scale * (wgt != 0.0 ? w[i] : 1.0);
+        o[idx] = x[idx] * scale * (wgt != 0.0 ? w[pc.wrow != 0u ? idx : i] : 1.0);   /* wrow=1: per-row weights packed [rows][n] */
     }
 }
