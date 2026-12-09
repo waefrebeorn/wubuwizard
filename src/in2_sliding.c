@@ -80,7 +80,7 @@ static int in2_layer_cb_record(gguf_ctx *ctx, const wubu_inkling2_model_t *m, co
     /* bt entry upload packs only Q8_0/K-quants/IQ3_S(23); IQ3_XXS(18) wq (il20-22)
      * uploads garbage -> NaN at replay. Decline CB for unsupported tys (7g-d). */
     { const int tys5[5] = { ty_q, ty_k, ty_v, ty_wg, ty_wo };
-      for (int i5 = 0; i5 < 5; ++i5) { const int t5 = tys5[i5]; if (!(t5 == 8 || t5 == 12 || t5 == 13 || t5 == 14 || t5 == 23)) return 0; } }
+      for (int i5 = 0; i5 < 5; ++i5) { const int t5 = tys5[i5]; if (!(t5 == 8 || t5 == 12 || t5 == 13 || t5 == 14 || t5 == 18 || t5 == 23)) return 0; /* 18 IQ3_XXS: lane requantise branch (2026-12-09) */ } }
     if (has_msgs && cfg->loop_gate_rank <= 0) return 0; /* msg passes need loop_gate_rank for the in-CB wide msggate (2026-12-09) */
     const float *mdw[3] = {0}, *mfw[3] = {0}, *mgw[3] = {0};
     if (has_msgs) for (int s3 = 0; s3 < 3; ++s3) {

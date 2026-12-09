@@ -1909,3 +1909,11 @@ l2clip_dgp push 20->32B (+tau_alpha,tau_floor,use_tau; tau read only when use_ta
   submits but host streams memcpy offsets). @128 4.89 tok/s in-band. Text identical on/off.
   Kept (IN2_NO_STEP1_CB escape): removes host in2_mix work; seam for whole-token graphs.
 - Current @64 honest tags (41666): other 16079 iq 4386 matvec 5111 norm 10016 clip 1654 msg 4420.
+
+## 2026-12-09 IQ3_XXS (ty18) lane requantise branch unlocks CB il20-22
+- cache_upload_ex_inner had no ty18 branch (fell into Q8_0-layout else = garbage), so
+  in2_layer_cb_record's ty gate declined il20-22 every visit (direct path ~15 submits/layer).
+- Added ty18 branch (clone of ty23: dequantize_iq3_xxs_row -> f32 -> int8 blocks) + widened
+  record ty gate with 18. Census @64: 41666 -> 39602 subs, clip 1654->1276 (prefill residual).
+  @128 4.91 tok/s correct. CBDIAG: no declines; direct entries now prefill-only.
+- Same garbage-else hazard may affect other tys (19 IQ3_S? 17 IQ2_XS? 15/16?): audit next.

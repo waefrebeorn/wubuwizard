@@ -162,6 +162,7 @@ static float vk_f16(uint16_t h) {
 /* Types must match gguf_reader.h EXACTLY: `long long` against its `int64_t` is a conflicting declaration on LP64, and the
  * include below is what made the mismatch visible -- two prototypes for one function, one of them wrong. */
 extern void dequantize_iq4_xs_row(const uint8_t *data, float *output, int64_t n_elems) __attribute__((weak));
+extern void dequantize_iq3_xxs_row(const uint8_t *data, float *output, int64_t n_elems) __attribute__((weak));
 
 typedef struct {
     int64_t id;
@@ -1423,6 +1424,48 @@ static entry *cache_upload_ex_inner(int64_t id, const void *rows, int ty, int n_
             #pragma omp for schedule(static)
             for (int r = 0; r < n_rows; ++r) {
                 dequantize_iq4_xs_row(base + (size_t) r * (size_t) rb23, tmp, (long long) n_in);
+                int32_t *dstw = pw + (size_t) r * wpr;
+                float *dstsc = ps + (size_t) r * (size_t) nblk * 4;   /* four floats per block: [a0,b0,a1,b1] */
+                for (int b = 0; b < nblk; ++b) {
+                    const float *t32 = tmp + (size_t) b * 32;
+                    float amax = 1e-9f;
+                    for (int i = 0; i < 32; ++i) { float v = fabsf(t32[i]); if (v > amax) amax = v; }
+                    const float sc = amax / 127.0f;
+                    dstsc[b * 4 + 0] = sc; dstsc[b * 4 + 1] = 0.0f;
+                    dstsc[b * 4 + 2] = sc; dstsc[b * 4 + 3] = 0.0f;
+                    const float inv = 127.0f / amax;
+                    for (int w = 0; w < 8; ++w) {
+                        int32_t word = 0;
+                        for (int k = 0; k < 4; ++k) {
+                            int v = (int) lrintf(t32[w * 4 + k] * inv);
+                            if (v > 127) v = 127;
+                            if (v < -127) v = -127;
+                            word |= (int32_t) ((uint32_t) (uint8_t) (int8_t) v << (8 * k));
+                        }
+                        dstw[(size_t) b * 8 + (size_t) w] = word;
+                    }
+                }
+            }
+            }
+        }
+    } else if (ty == 18) {
+        /* IQ4_XS: 256 weights per 136-byte block. Dequantise once to f32 with the tree's own decoder, then re-quantise
+         * to the 32-element int8 blocks this kernel reads. The second quantisation is far finer (8.5 bpw against 4.25),
+         * so the error it adds is small next to the IQ4_XS error already in the model -- and it is measured against the
+         * engine's own logits gate, not asserted. */
+        if (!dequantize_iq3_xxs_row) goto done;
+        {
+            const unsigned char *base = rows;
+            const int rb18 = (n_in / gguf_block_elems(GGML_TYPE_IQ3_XXS)) * gguf_block_bytes(GGML_TYPE_IQ3_XXS);
+            /* Rows are independent and write disjoint slices; the old serial loop made the first head call cost
+             * ~1 s of dequant+requant on one core (measured: DN+VK_HEAD was 1.0 s SLOWER than DN-only despite
+             * removing 1.0 s of CPU head matvec). Per-thread scratch, same pattern as the IQ repack. */
+            #pragma omp parallel if (n_rows > 512)
+            {
+            float tmp[n_in];   /* per-thread scratch (n_in <= VK_LANE_MAX_IN); no allocation failure path */
+            #pragma omp for schedule(static)
+            for (int r = 0; r < n_rows; ++r) {
+                dequantize_iq3_xxs_row(base + (size_t) r * (size_t) rb18, tmp, (long long) n_in);
                 int32_t *dstw = pw + (size_t) r * wpr;
                 float *dstsc = ps + (size_t) r * (size_t) nblk * 4;   /* four floats per block: [a0,b0,a1,b1] */
                 for (int b = 0; b < nblk; ++b) {
