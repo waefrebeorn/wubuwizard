@@ -1829,3 +1829,6 @@ in2_layer_cb spans (attn2+msggate+Wg+Wo+conv recorded CBs, sliding decode) gated
 
 ## 2026-12-09 IN2_CB_CHAIN (chain3 stream spans) measured REJECT
 With layer CB on @64: subs 49730 (777/tok; iq 9586, matvec 5615, clip 3569, norm-tag 19529, msg 8160 unchanged, other 3271). IN2_CB_CHAIN=1: subs 50226 (no gain), 2.82 tok/s (was 3.62), GEN_TEXT drifted ("to be found in the cosmos." vs "to find your own way.") -- chain3 segment path is numerically divergent and slower; do NOT default. msg submits (mixattn+msggate per layer) remain direct-path; stream-mix span only engages via chain3 builds.
+
+## 2026-12-09 span audit + wrel/sink defer no-op (reverted)
+Spans engage every sliding decode visit (CBDIAG _nv 4608=36x128; polls/ms counters dead=0, instrument only). Census @64 CB-on: 49730 subs (777/tok): other 3271, iq 9586, matvec 5615, norm-tag 19529(inflated), clip 3569, msg 8160. relb in-CB bias engages (EXT=1024) so wrel host matvec already skipped; only sink (36/tok, BF16 host-filled) remains -- bt_defer pairing measured zero-change, reverted. llama.cpp peer check: graph_compute batches ~100 nodes/submit, submit-CPU-bound decode noted at ~1500 subs/tok in TP mode -- our 777/tok spanned is ahead of that baseline.
