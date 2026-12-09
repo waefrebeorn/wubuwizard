@@ -55,7 +55,7 @@ int main(void)
     uint64_t hgpb=wubu_vk_graph_buf(gp,8,1,&gpbp);
     if(!hxb||!hob||!hgpb||!wubu_vk_graph_begin(gp)){printf("FAIL begin\n");return 1;}
     uint64_t ao=0,x0=0,x1h=0,x2h=0; float *bibm=NULL,*sibm=NULL;
-    if(!wubu_vk_graph_rec_attn2_prewo_dgp_snap_msg(gp,987654330LL,rq,TY,987654330LL+7,rk,TY,987654330LL+13,rv,TY,987654330LL+99,rq,TY,NIN,nw,qcl,1e-5f,NIN,NH,HD,NKV,GP0,CAP,CONVK,kcw,vcw,Kh,Vh,bias,sink,kcb_snap,vcb_snap,hxb,hgpb,0,NULL,NULL,NULL,RANK,&ao,&x0,&bibm,&sibm,1,&x1h,&x2h)){printf("FAIL rec cb\n");return 1;}
+    if(!wubu_vk_graph_rec_attn2_prewo_dgp_snap_msg(gp,987654330LL,rq,TY,987654330LL+7,rk,TY,987654330LL+13,rv,TY,987654330LL+99,rq,TY,NIN,nw,qcl,1e-5f,NIN,NH,HD,NKV,GP0,CAP,CONVK,kcw,vcw,Kh,Vh,bias,sink,kcb_snap,vcb_snap,hxb,hgpb,0,NULL,NULL,NULL,RANK,&ao,&x0,&bibm,&sibm,1,&x1h,&x2h,0,0,NULL,0,0,NULL,0,NULL,NULL,0,1024,0)){printf("FAIL rec cb\n");return 1;}
     if(!wubu_vk_graph_end(gp)){printf("FAIL end\n");return 1;}
     float *aom=wubu_vk_graph_buf_map(gp,ao), *x0m=wubu_vk_graph_buf_map(gp,x0), *x1m=wubu_vk_graph_buf_map(gp,x1h), *x2m=wubu_vk_graph_buf_map(gp,x2h);
     if(!aom||!x0m||!x1m||!x2m){printf("FAIL maps\n");return 1;}

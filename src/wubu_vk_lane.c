@@ -5078,7 +5078,7 @@ static int graph_attn2_body(vk_graph_t *g, int64_t tid_q, const void *rows_q, in
             if (!wubu_vk_graph_rec_rmsnorm(g, mgg_[s3], 0, wb_, 0, abs3[s3], 0, n_in, 1, eps, norm_w ? 1 : 0)) {
                 entry_unpin(eq); entry_unpin(ek); entry_unpin(ev); entry_unpin(eo); return 0;
             }
-            graph_barrier(g->cb);
+            /* no barrier: next msggate reads xb_ (disjoint); slot0->sumx dominated by later barriers (2026-12-09 pruning) */
         }
     } else {
     vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, RN.pipe);
@@ -5113,7 +5113,7 @@ static int graph_attn2_body(vk_graph_t *g, int64_t tid_q, const void *rows_q, in
         { struct { uint32_t nh2, drel2, ext2; } pc4 = { (uint32_t) nh, (uint32_t) drel, (uint32_t) extent };
           vkCmdPushConstants(g->cb, REL.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc4, &pc4); }
         vkCmdDispatch(g->cb, (uint32_t) ((nh * extent + 127) / 128), 1u, 1u);
-        graph_barrier(g->cb);
+        /* no barrier: bib_ is first read by attn, with bt-q/lcq barriers intervening (2026-12-09 deferred-barrier pruning) */
     }
     if (has_sinkbt) { /* bt(sink)->sib_ (2026-12-09 split: engine sink is BF16 ty30, stays host there) */
         vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.pipe);
@@ -5121,7 +5121,7 @@ static int graph_attn2_body(vk_graph_t *g, int64_t tid_q, const void *rows_q, in
         { struct { uint32_t n_rows, nblk, xbase, ybase; } pc2 = { (uint32_t) nh, (uint32_t) (n_in / 32), 0u, 0u };
           vkCmdPushConstants(g->cb, L.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc2, &pc2); }
         vkCmdDispatch(g->cb, (uint32_t) ((nh + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG), 1, 1);
-        graph_barrier(g->cb);
+        /* no barrier: sib_ first read at attn (2026-12-09 deferred-barrier pruning) */
     }
     /* bt wq act -> q */
     vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.pipe);
@@ -5184,7 +5184,7 @@ static int graph_attn2_body(vk_graph_t *g, int64_t tid_q, const void *rows_q, in
         { struct { uint32_t nh, hd; float thr; uint32_t use_scale; } pc = { (uint32_t) nkv, (uint32_t) hd, 22.6274166f, 0u };
           vkCmdPushConstants(g->cb, LC.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
         vkCmdDispatch(g->cb, (uint32_t) nkv, 1u, 1u);
-        graph_barrier(g->cb);
+        /* no barrier: SR-v reads vrawb_ (disjoint from kcb_ just written; 2026-12-09 pruning) */
         vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, SR.pipe);
         vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, SR.pl, 0, 1, &dvv[t], 0, NULL);
         { struct { uint32_t channels, k, gp, cap; } pc = { (uint32_t) kdim, (uint32_t) conv_k, (uint32_t) p, (uint32_t) cap };
@@ -5196,7 +5196,7 @@ static int graph_attn2_body(vk_graph_t *g, int64_t tid_q, const void *rows_q, in
         { struct { uint32_t n, rows; float eps; uint32_t weighted; } pc = { (uint32_t) hd, (uint32_t) nkv, eps, 0u };
           vkCmdPushConstants(g->cb, RN.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
         vkCmdDispatch(g->cb, (uint32_t) nkv, 1u, 1u);
-        graph_barrier(g->cb);
+        /* no barrier: next position's SR-k reads krawb_ (disjoint; 2026-12-09 pruning) */
     }
     if (msg_mode) { /* sumx slot1 act -> sb_ (per-slot activation scales) */
         VkDescriptorSet ds_sxk;

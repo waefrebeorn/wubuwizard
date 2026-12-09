@@ -1446,3 +1446,10 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
   barriers whose dirty set no intervening leg reads; global VkMemoryBarrier dominance), NOT
   blanket removal. Prunable by inspection: post-relbias (bib_ unread until attn), post-sink-bt
   (sib_ same), msg-loop post-rmsnorm (next msggate reads xb_ only).
+- Barrier pruning landed (2026-12-09): 5 provably-disjoint/dominated barriers dropped in
+  graph_attn2_body (post-relbias, post-sinkbt, msg-loop post-rmsnorm, window LC-k->SR-v and
+  RN-v->next-SR-k). Gates: snap_msg PASS x3, relbias pass1 bit-exact 0.0. cbbench same-binary:
+  pruned CB 324.0/329.5 us/op vs NOBAR 292.4 (maxabs blows to 99.5 -- races). Engine CB @128
+  8.76 tok/s IDS-identical to immediates (was 8.62/8.75) -- barrier tax was never the CB gap;
+  per-visit fence serialization is. NEXT GPU slice = whole-token graph (record steps 0-5 + 8/9
+  + MoE segment per layer; one submit/token), the Strata shape.
