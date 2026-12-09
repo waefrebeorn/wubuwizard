@@ -141,6 +141,35 @@ void in2_attn_accum(float *y, const float *x, float a, int n)
 __attribute__((target("avx2,fma")))
 void in2_matvec_avx2(const float *W, const float *x, int n_in, int n_out, float *y)
 {
+    /* Float FMA lanes (ggml vec_dot_f32 shape: ps lanes, double only at the final hsum).
+     * The previous form converted every load float->double and ran pd FMA at half width
+     * (2026-12-09 CPU profile: in2_matvec_avx2 5.4% self). IN2_MV_DBL=1 restores it. */
+    static int use_dbl = -1;
+    if (use_dbl < 0) use_dbl = getenv("IN2_MV_DBL") ? 1 : 0;
+    if (!use_dbl) {
+        for (int o = 0; o < n_out; ++o) {
+            const float *row = W + (size_t)o * n_in;
+            __m256 s0 = _mm256_setzero_ps(), s1 = _mm256_setzero_ps();
+            __m256 s2 = _mm256_setzero_ps(), s3 = _mm256_setzero_ps();
+            int i = 0;
+            for (; i + 32 <= n_in; i += 32) {
+                s0 = _mm256_fmadd_ps(_mm256_loadu_ps(row + i),      _mm256_loadu_ps(x + i),      s0);
+                s1 = _mm256_fmadd_ps(_mm256_loadu_ps(row + i + 8),  _mm256_loadu_ps(x + i + 8),  s1);
+                s2 = _mm256_fmadd_ps(_mm256_loadu_ps(row + i + 16), _mm256_loadu_ps(x + i + 16), s2);
+                s3 = _mm256_fmadd_ps(_mm256_loadu_ps(row + i + 24), _mm256_loadu_ps(x + i + 24), s3);
+            }
+            for (; i + 8 <= n_in; i += 8)
+                s0 = _mm256_fmadd_ps(_mm256_loadu_ps(row + i), _mm256_loadu_ps(x + i), s0);
+            __m256 s = _mm256_add_ps(_mm256_add_ps(s0, s1), _mm256_add_ps(s2, s3));
+            __m128 v = _mm_add_ps(_mm256_extractf128_ps(s, 0), _mm256_extractf128_ps(s, 1));
+            v = _mm_add_ps(v, _mm_movehl_ps(v, v));
+            v = _mm_add_ss(v, _mm_shuffle_ps(v, v, 1));
+            double acc = (double)_mm_cvtss_f32(v);
+            for (; i < n_in; ++i) acc += (double)row[i] * x[i];
+            y[o] = (float)acc;
+        }
+        return;
+    }
     for (int o = 0; o < n_out; ++o) {
         const float *row = W + (size_t)o * n_in;
         __m256d s0 = _mm256_setzero_pd(), s1 = _mm256_setzero_pd();
@@ -171,7 +200,8 @@ void in2_matvec(const float *W, const float *x, int n_in, int n_out, float *y)
      * 2304->3072 is attn_q, 2304->1024 is attn_k/attn_v, 3072->2304 is attn_output, 2304->201024 is the head.
      * If this fires ~144x per token for q/k/v, then the dense projections never enter a typed kernel at all and the
      * quantised path in every in2_layer_* implementation is dead code for this checkpoint. */
-    if (getenv("IN2_MV_TRACE")) {
+    static int mv_trace = -1; if (mv_trace < 0) mv_trace = getenv("IN2_MV_TRACE") ? 1 : 0;
+    if (mv_trace) {
         static unsigned long long calls;
         static int seen[64];
         int slot = -1;

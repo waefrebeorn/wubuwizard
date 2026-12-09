@@ -1434,3 +1434,15 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
   (known near-tie argmax, same flip point as ACTVEC), GEN_TEXT coherent, nan=0.
 - ACTVEC @512 definitive: 10.88 vs 10.61 (+2.5%), flip@55 -- stays env-gated (smaller than relbias
   win, same class; revisit combined default decision with longer identity probes).
+
+### 2026-12-09 CPU sweep close-out + barrier pricing
+- in2_matvec_avx2 float-lane form (ggml vec_dot_f32 shape): wall-neutral @128 (11.17 vs 11.14 dbl),
+  IDS diff@9 (numerics class). Kept (no cost, escape IN2_MV_DBL=1); CPU micro-opt path CLOSED per
+  user steer ("cpu stinky") -- remaining speed is GPU-side: barrier pruning in recorded graphs,
+  then whole-token graph.
+- IN2_GRAPH_NOBAR probe: removing ALL graph barriers = deterministic FAIL (same wrong maxabs
+  29.48 x3 gates) -- true RAW hazards exist. cbbench prices all barriers at ~13% of CB replay
+  (1656.3 vs 1444.6 us/op gp=100). Correct fix is deferred/buffer-tracked barriers (drop only
+  barriers whose dirty set no intervening leg reads; global VkMemoryBarrier dominance), NOT
+  blanket removal. Prunable by inspection: post-relbias (bib_ unread until attn), post-sink-bt
+  (sib_ same), msg-loop post-rmsnorm (next msggate reads xb_ only).

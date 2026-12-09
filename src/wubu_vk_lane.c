@@ -4476,6 +4476,12 @@ static entry *graph_entry_resolve(int64_t tid, const void *rows, int ty, int n_r
 }
 static void graph_barrier(VkCommandBuffer cb)
 {
+    /* IN2_GRAPH_NOBAR experiment (2026-12-09, user-steered GPU-first): price the barrier tax in
+     * recorded graphs. CUDA graphs (Strata) are stream-ordered with no explicit barriers; Vulkan
+     * needs them for true hazards, so this is a measurement probe, NOT a candidate default. */
+    static int nobar = -1;
+    if (nobar < 0) nobar = getenv("IN2_GRAPH_NOBAR") ? 1 : 0;
+    if (nobar) return;
     VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_SHADER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT };
     vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
 }
