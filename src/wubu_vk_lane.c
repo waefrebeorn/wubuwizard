@@ -1551,7 +1551,7 @@ static entry *cache_upload_ex_inner(int64_t id, const void *rows, int ty, int n_
         }
         }
         if (fail23) goto done;
-    } else {
+    } else if (ty == GGML_TYPE_Q8_0) {
         const unsigned char *base = rows;
         const int rb = (n_in / gguf_block_elems(GGML_TYPE_Q8_0)) * gguf_block_bytes(GGML_TYPE_Q8_0);
         const int blk8 = gguf_block_bytes(GGML_TYPE_Q8_0);
@@ -1573,6 +1573,9 @@ static entry *cache_upload_ex_inner(int64_t id, const void *rows, int ty, int n_
                 memcpy(dstw + (size_t) b * 8, blk + 2, 32);
             }
         }
+    } else {
+        fprintf(stderr, "CACHEUPLOAD-DECLINE: no requantise branch for ty=%d (%d x %d) -- decline, never garbage-pack\n", ty, n_rows, n_in);
+        goto done;
     }
     e = stage_finish(id, ty, n_rows, n_in, nblk, sw, swm, sws, swsm, wbytes, sbytes, scratch, pool, async);
     return e;
