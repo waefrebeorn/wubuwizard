@@ -1947,3 +1947,13 @@ l2clip_dgp push 20->32B (+tau_alpha,tau_floor,use_tau; tau read only when use_ta
 - TODO (real fix): make iq lane staging fully thread-local (one act buffer owner), then remove
   prefill exemptions + bind adapters in nt entry. Perf also showed CPU dots (q6k/q8) hot in
   prefill only -- same exemption surface.
+
+## 2026-12-09 phase profile @64 (IN2_PHASE=1)
+- PHASE moe=6.660 nt_impl=0.378 (master-thread wall-instrumented sum 7.038s of ~12.9s wall;
+  remainder = graph poll waits (uncounted in vk wait_wall) + non-instrumented spans).
+- Norm submits 9323 @64 (146/tok) decomposed: in2_messages batched norms 36/tok (model.c:413
+  dispatch, 1 submit/visit) + phaseB slot0 36/tok (CB-engaged path already slot0only) +
+  prefill norms + emb/final. No cheap fold left short of dispatch restructure.
+- VKPH (IN2_VK_STATS) only fires in iq_collect_inner (ctx lanes); MoE ty19/ty40 use shared
+  collect -> silent. Perf still sparse on hybrid cores; CPU dots q8/q6k visible (prefill
+  exemptions). Main remaining debt = lane thread-safety (see exemption entry above).
