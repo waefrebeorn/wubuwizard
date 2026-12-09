@@ -1453,3 +1453,15 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
   8.76 tok/s IDS-identical to immediates (was 8.62/8.75) -- barrier tax was never the CB gap;
   per-visit fence serialization is. NEXT GPU slice = whole-token graph (record steps 0-5 + 8/9
   + MoE segment per layer; one submit/token), the Strata shape.
+
+### 2026-12-09 whole-token slice T1: engine-dim MoE segment gate PASS
+- test_vk_graph_moeseg (new): guact->dn(ty42)->escadd in ONE CB at Mini core dims
+  (NIN=2304 DFF=1152 NEXP=8 TOTAL=128), expo/expo_dn rewritten between replays.
+  Bit-exact vs immediates both replays (maxabs 0.0), 449.9 us/op for the segment.
+  Current engine MoE span is ~30ms/tok (CPU pool + staging + waits), so the GPU
+  segment itself is ~1.5% of the present cost -- whole-token graph headroom confirmed.
+- Research: ik_llama Vulkan = submit-without-fence per graph, wait once at graph_compute
+  end; upstream ggml same shape. Our per-visit fence waits are the anti-pattern.
+- NEXT (T2): engine wiring -- extend per-layer CB through step8-prep (mixattn/msggate/
+  rmsnorm recs exist) -> host router seam (reads moein, fills expo) -> MoE segment graph
+  -> step9 conv+escadd. 2 submits/layer initially; whole-token single-submit after.
