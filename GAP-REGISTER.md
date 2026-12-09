@@ -1080,3 +1080,25 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
   baked ybase -- needs a dgp bt variant or staging+copy), rec_attn2_prewo_dgp body using
   current-slot-only conv (historical kcb/vcb rows persist on device; slot reuse recomputes
   at its own token), then 7g-c engine wiring in in2_sliding.c.
+- ONLINE RESEARCH 2026-12-08 (dispatch indirection limits, sequestered): vkCmdDispatchIndirect
+  (Vulkan spec, Khronos docs) varies only workgroup COUNTS from a device buffer; it cannot vary
+  push constants or descriptor offsets. Per-token addressing must therefore live in-shader
+  (device-gp buffers, slice 7g-a/b) or in descriptor updates between replays. Confirms the
+  Strata fixed-address-buffer shape is the only replay-stable option on Vulkan.
+- SLICE 7g-b RESULT 2026-12-08: rec_attn2_prewo_dgp assembled (bt_dgp appends via
+  q8_gemm_dgp, hist cap-loop convs every slot at virtual positions cap..2cap-1, current convs
+  via SRD-ring-out + l2clip_dgp + rmsnorm_dgp, attn_ring_dgp). Gate
+  tools/test_vk_graph_prewo_dgp.c: ONE CB replays gp=10 AND gp=11 (only gp buffer rewritten),
+  maxabs 1.144e-05 / 9.537e-06 vs standalone graphs at each position, 229.7 us/op. Neighbours
+  green (prewo, devgp, attnseg_real, layer3, convstream).
+- BUG FOUND+FICED (hang): gp buffer contract is {gp, cap} BOTH words; shader computes
+  gp % cap -- cap unwritten (0) faults the GPU and hangs the fence wait forever. No VUIDs
+  (validation-clean hang). Contract now in header.
+- BUG FOUND+FICED (bisect): IN2_DGP_MASK op gates were inverted (mask 15 silently skipped all
+  current convs; gp=10 still passed via hist cap-loop snapshot convs, gp=11 failed on the stale
+  current slot). Gates are now disable-bits 16/32/64/128.
+- REQUIRED BEFORE ENGINE WIRING (7g-c shape): the hist cap-loop recomputes ALL cap slots every
+  replay (4 dispatches/slot) -- at engine CAP=1024 that is 4096 dispatches/token/layer.
+  kcb_/vcb_ rows PERSIST across replays (conv is ring-relative; bt+SRD refresh the current
+  slot), so 7g-c must run the hist convs ONCE in a separate snapshot CB at record time and the
+  main CB must contain only current-slot work. Same for bt appends: device rows carry state.

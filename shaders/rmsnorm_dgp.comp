@@ -1,0 +1,31 @@
+// rmsnorm.comp -- GPU RMSNorm matching in2_rmsnorm/in2_rmsnorm_unweighted semantics:
+// out = x * rsqrt(mean(x^2)+eps) [* w]. One workgroup per row, shared-memory reduction.
+// M2 token-graph kernel: parity-gated vs the CPU double-accumulation reference.
+#version 450
+#extension GL_ARB_separate_shader_objects : enable
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer T { float x[]; };
+layout(set = 0, binding = 1) buffer W { float w[]; };
+layout(set = 0, binding = 2) buffer O { float o[]; };
+layout(set = 0, binding = 3) buffer Gpb { uint gp; uint cap; } gpb; /* slice 7g-b */
+layout(push_constant) uniform PC { uint n; uint rows; float eps; uint weighted; uint use_dgp; } pc;
+shared float sh[256];
+void main() {
+    uint row = gl_WorkGroupID.x;
+    uint tid = gl_LocalInvocationID.x;
+    float base = float(row * pc.n) + (pc.use_dgp != 0u ? float((gpb.gp % gpb.cap) * pc.rows * pc.n) : 0.0);
+    float ss = 0.0;
+    for (uint i = tid; i < pc.n; i += 256u) { float v = x[uint(base) + i]; ss += v * v; }
+    sh[tid] = ss;
+    barrier();
+    for (uint s = 128u; s > 0u; s >>= 1u) {
+        if (tid < s) sh[tid] += sh[tid + s];
+        barrier();
+    }
+    float scale = inversesqrt(sh[0] / float(pc.n) + pc.eps);
+    float wgt = pc.weighted != 0u ? 1.0 : 0.0;
+    for (uint i = tid; i < pc.n; i += 256u) {
+        uint idx = uint(base) + i;
+        o[idx] = x[idx] * scale * (wgt != 0.0 ? w[i] : 1.0);
+    }
+}

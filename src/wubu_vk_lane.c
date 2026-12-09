@@ -4623,6 +4623,10 @@ static int graph_pin(vk_graph_t *g, entry *e);
  * -> wv -> vraw[slot] -> shortconv_ring -> rmsnorm-unweighted(v) -> attn_ring -> sumx -> wo.
  * Ring contents before slot are whatever the caller uploaded at record time (gate-grade:
  * engine slice appends by replaying with gp advancing via re-record per slot phase). */
+typedef struct { VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe; int ready, failed; } dgp_kernel_t;
+static dgp_kernel_t SRD, ARD, BTD, LCDK, RNDK; /* slice 7g-b device-gp kernels (defs below) */
+static int srd_ready(void); static int ard_ready(void);
+static int btd_ready(void); static int lcdk_ready(void); static int rndk_ready(void);
 static int graph_attn2_body(vk_graph_t *g, int64_t tid_q, const void *rows_q, int ty_q,
                                int64_t tid_k, const void *rows_k, int ty_k,
                                int64_t tid_v, const void *rows_v, int ty_v,
@@ -4632,9 +4636,13 @@ static int graph_attn2_body(vk_graph_t *g, int64_t tid_q, const void *rows_q, in
                                const float *k_conv_w, const float *v_conv_w,
                                const float *K_hist, const float *V_hist,
                                const float *bias_host, const float *sink_host,
-                               uint64_t xb_in_, uint64_t *out_buf, int stop_before_wo, uint64_t *attn_out_buf)
+                               uint64_t xb_in_, uint64_t *out_buf, int stop_before_wo, uint64_t *attn_out_buf, int use_dgp, uint64_t gpb_h)
 {
     if (!g || !lc_ready() || !sr_ready() || !ar_ready() || !sx_ready()) return 0;
+    if (use_dgp && !gpb_h) return 0; /* slice 7g-b: device-gp needs caller's gp buffer */
+    static int dgp_mask = -1; /* IN2_DGP_MASK debug bisect: 1 bt, 2 hist, 4 conv, 8 attn; 16/32/64/128 disable SRDk/LCDK/SRDv/RNDK */
+    if (dgp_mask < 0) { const char *_e = getenv("IN2_DGP_MASK"); dgp_mask = _e ? atoi(_e) : 15; }
+    const int dgp_hist = use_dgp && (dgp_mask & 2);
     const int qdim = nh * hd, kdim = nkv * hd;
     if (n_in <= 0 || (n_in % 32) || nh <= 0 || nh > 64 || hd <= 0 || hd > 8192 || nkv <= 0 || nkv > nh ||
         cap <= 0 || conv_k <= 0 || conv_k > 16 || gp < 0 ||
@@ -4735,9 +4743,9 @@ static int graph_attn2_body(vk_graph_t *g, int64_t tid_q, const void *rows_q, in
        writes the current token into slot GP%CAP and convs only the current position.
        Per-position descriptors: a recorded CB cannot mutate one descriptor set between
        dispatches, so each window position gets its own set for the 4 ops. */
-    const int jlo = gp + 1 > cap ? gp + 1 - cap : 0;
-    const int nkey = gp - jlo + 1;
-    const int nwin = nkey;
+    const int jlo = dgp_hist ? cap : (gp + 1 > cap ? gp + 1 - cap : 0); /* dgp: virtual window cap..2cap-1 = every slot, position-independent */
+    const int nkey = gp - (gp + 1 > cap ? gp + 1 - cap : 0) + 1;
+    const int nwin = dgp_hist ? cap : nkey;
     VkDescriptorSet *dkc = malloc(sizeof(VkDescriptorSet) * (size_t)nwin);
     VkDescriptorSet *dck = malloc(sizeof(VkDescriptorSet) * (size_t)nwin);
     VkDescriptorSet *dvv = malloc(sizeof(VkDescriptorSet) * (size_t)nwin);
@@ -4763,7 +4771,7 @@ static int graph_attn2_body(vk_graph_t *g, int64_t tid_q, const void *rows_q, in
         entry_unpin(eq); entry_unpin(ek); entry_unpin(ev); entry_unpin(eo); return 0; }
     /* conv JLO..GP-1 (historical) with slot GP%CAP = the original random from K_hist
        (the hist loop's value; wk/wv has not written the current yet). */
-    for (int t = 0; t < nwin - 1; ++t) {
+    for (int t = 0; t < (dgp_hist ? nwin : nwin - 1); ++t) {
         const int p = jlo + t;
         vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, SR.pipe);
         vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, SR.pl, 0, 1, &dkc[t], 0, NULL);
@@ -4791,20 +4799,43 @@ static int graph_attn2_body(vk_graph_t *g, int64_t tid_q, const void *rows_q, in
         graph_barrier(g->cb);
     }
     /* single-token wk act -> kraw[slot]  (writes the CURRENT token into slot GP%CAP) */
+    if (use_dgp && (dgp_mask & 1)) {
+        VkDescriptorSet dbk;
+        if (!btd_ready() || !graph_ds_alloc(g, BTD.dsl, &dbk)) { free(dkc); free(dck); free(dvv); free(drv); entry_unpin(eq); entry_unpin(ek); entry_unpin(ev); entry_unpin(eo); return 0; }
+        { VkBuffer bufs[6] = { ek->w, ek->ws, ab_, sb_, krawb_, (VkBuffer)(uintptr_t) gpb_h };
+          graph_ds_write_off(dbk, bufs, (const VkDeviceSize[]){0,0,0,0,0,0}, 6); }
+        vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, BTD.pipe);
+        vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, BTD.pl, 0, 1, &dbk, 0, NULL);
+        { struct { uint32_t n_rows, nblk, xbase, ybase, use_dgp; } pc = { (uint32_t) kdim, (uint32_t) (n_in / 32), 0u, 0u, 1u };
+          vkCmdPushConstants(g->cb, BTD.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
+        vkCmdDispatch(g->cb, (uint32_t) ((kdim + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG), 1, 1);
+    } else {
     vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.pipe);
     vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.pl, 0, 1, &ds_bk, 0, NULL);
     { struct { uint32_t n_rows, nblk, xbase, ybase; } pc = { (uint32_t) kdim, (uint32_t) (n_in / 32), 0u, slot * (uint32_t) kdim };
       vkCmdPushConstants(g->cb, L.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
     vkCmdDispatch(g->cb, (uint32_t) ((kdim + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG), 1, 1);
+    }
     graph_barrier(g->cb);
     /* bt wv act -> vraw[slot]  (writes the CURRENT token into slot GP%CAP) */
+    if (use_dgp && (dgp_mask & 1)) {
+        VkDescriptorSet dbv;
+        if (!btd_ready() || !graph_ds_alloc(g, BTD.dsl, &dbv)) { free(dkc); free(dck); free(dvv); free(drv); entry_unpin(eq); entry_unpin(ek); entry_unpin(ev); entry_unpin(eo); return 0; }
+        { VkBuffer bufs[6] = { ev->w, ev->ws, ab_, sb_, vrawb_, (VkBuffer)(uintptr_t) gpb_h };
+          graph_ds_write_off(dbv, bufs, (const VkDeviceSize[]){0,0,0,0,0,0}, 6); }
+        vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, BTD.pl, 0, 1, &dbv, 0, NULL);
+        { struct { uint32_t n_rows, nblk, xbase, ybase, use_dgp; } pc = { (uint32_t) kdim, (uint32_t) (n_in / 32), 0u, 0u, 1u };
+          vkCmdPushConstants(g->cb, BTD.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
+        vkCmdDispatch(g->cb, (uint32_t) ((kdim + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG), 1, 1);
+    } else {
     vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, L.pl, 0, 1, &ds_bvv, 0, NULL);
     { struct { uint32_t n_rows, nblk, xbase, ybase; } pc = { (uint32_t) kdim, (uint32_t) (n_in / 32), 0u, slot * (uint32_t) kdim };
       vkCmdPushConstants(g->cb, L.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
     vkCmdDispatch(g->cb, (uint32_t) ((kdim + VK_LANE_ROWS_WG - 1) / VK_LANE_ROWS_WG), 1, 1);
+    }
     graph_barrier(g->cb);
     /* conv GP (current) after wk/wv with slot GP%CAP = the current token */
-    {
+    if (!(use_dgp && (dgp_mask & 4))) {
         const int p = gp;
         vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, SR.pipe);
         VkDescriptorSet gp_dkc; int gp_ok = graph_ds_alloc(g, SR.dsl, &gp_dkc);
@@ -4833,15 +4864,70 @@ static int graph_attn2_body(vk_graph_t *g, int64_t tid_q, const void *rows_q, in
           vkCmdPushConstants(g->cb, RN.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
         vkCmdDispatch(g->cb, (uint32_t) nkv, 1u, 1u);
         graph_barrier(g->cb);
+    } else {
+        /* slice 7g-b device-gp current convs: slot addressed in-shader from gpb_h */
+        VkDescriptorSet d1, d2, d3, d4;
+        if (!srd_ready() || !lcdk_ready() || !rndk_ready() ||
+            !graph_ds_alloc(g, SRD.dsl, &d1) || !graph_ds_alloc(g, LCDK.dsl, &d2) ||
+            !graph_ds_alloc(g, SRD.dsl, &d3) || !graph_ds_alloc(g, RNDK.dsl, &d4)) {
+            free(dkc); free(dck); free(dvv); free(drv);
+            entry_unpin(eq); entry_unpin(ek); entry_unpin(ev); entry_unpin(eo); return 0; }
+        { VkBuffer bufs[4] = { krawb_, kcw_, kcb_, (VkBuffer)(uintptr_t) gpb_h };
+          graph_ds_write_off(d1, bufs, (const VkDeviceSize[]){0,0,0,0}, 4); }
+        { VkBuffer bufs[3] = { kcb_, kcw_, (VkBuffer)(uintptr_t) gpb_h };
+          graph_ds_write_off(d2, bufs, (const VkDeviceSize[]){0,0,0}, 3); }
+        { VkBuffer bufs[4] = { vrawb_, vcw_, vcb_, (VkBuffer)(uintptr_t) gpb_h };
+          graph_ds_write_off(d3, bufs, (const VkDeviceSize[]){0,0,0,0}, 4); }
+        { VkBuffer bufs[4] = { vcb_, wb_, vcb_, (VkBuffer)(uintptr_t) gpb_h };
+          graph_ds_write_off(d4, bufs, (const VkDeviceSize[]){0,0,0,0}, 4); }
+        if (!(dgp_mask & 16)) /* 16 = disable this op (bisect) */ { vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, SRD.pipe);
+        vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, SRD.pl, 0, 1, &d1, 0, NULL);
+        { struct { uint32_t channels, k, cap, out_ring; } pc = { (uint32_t) kdim, (uint32_t) conv_k, (uint32_t) cap, 1u };
+          vkCmdPushConstants(g->cb, SRD.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
+        vkCmdDispatch(g->cb, (uint32_t) ((kdim + VK_LANE_CONV_WG - 1) / VK_LANE_CONV_WG), 1u, 1u); }
+        graph_barrier(g->cb);
+        if (!(dgp_mask & 32)) /* 32 = disable this op (bisect) */ { vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, LCDK.pipe);
+        vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, LCDK.pl, 0, 1, &d2, 0, NULL);
+        { struct { uint32_t nh; uint32_t hd; float thr; uint32_t use_scale; uint32_t use_dgp; } pc =
+              { (uint32_t) nkv, (uint32_t) hd, 22.6274166f, 0u, 1u };
+          vkCmdPushConstants(g->cb, LCDK.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
+        vkCmdDispatch(g->cb, (uint32_t) nkv, 1u, 1u); }
+        graph_barrier(g->cb);
+        if (!(dgp_mask & 64)) /* 64 = disable this op (bisect) */ { vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, SRD.pipe);
+        vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, SRD.pl, 0, 1, &d3, 0, NULL);
+        { struct { uint32_t channels, k, cap, out_ring; } pc = { (uint32_t) kdim, (uint32_t) conv_k, (uint32_t) cap, 1u };
+          vkCmdPushConstants(g->cb, SRD.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
+        vkCmdDispatch(g->cb, (uint32_t) ((kdim + VK_LANE_CONV_WG - 1) / VK_LANE_CONV_WG), 1u, 1u); }
+        graph_barrier(g->cb);
+        if (!(dgp_mask & 128)) /* 128 = disable this op (bisect) */ { vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, RNDK.pipe);
+        vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, RNDK.pl, 0, 1, &d4, 0, NULL);
+        { struct { uint32_t n, rows; float eps; uint32_t weighted; uint32_t use_dgp; } pc =
+            { (uint32_t) hd, (uint32_t) nkv, eps, 0u, 1u };
+          vkCmdPushConstants(g->cb, RNDK.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
+        vkCmdDispatch(g->cb, (uint32_t) nkv, 1u, 1u); }
+        graph_barrier(g->cb);
     }
     free(dkc); free(dck); free(dvv); free(drv);
     /* attn_ring q + kc/vc rings -> aob */
+    if (use_dgp && (dgp_mask & 8)) {
+        VkDescriptorSet dav;
+        if (!ard_ready() || !graph_ds_alloc(g, ARD.dsl, &dav)) { entry_unpin(eq); entry_unpin(ek); entry_unpin(ev); entry_unpin(eo); return 0; }
+        { VkBuffer bufs[7] = { qb_, kcb_, vcb_, bib_, sib_, aob_, (VkBuffer)(uintptr_t) gpb_h };
+          graph_ds_write_off(dav, bufs, (const VkDeviceSize[]){0,0,0,0,0,0,0}, 7); }
+        vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, ARD.pipe);
+        vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, ARD.pl, 0, 1, &dav, 0, NULL);
+        { struct { uint32_t nh, hd, kdim, kvh_stride, ext, cap; } pc =
+            { (uint32_t) nh, (uint32_t) hd, (uint32_t) kdim, (uint32_t) (nh / nkv), 1024u, (uint32_t) cap };
+          vkCmdPushConstants(g->cb, ARD.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
+        vkCmdDispatch(g->cb, (uint32_t) nh, 1u, 1u);
+    } else {
     vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, AR.pipe);
     vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, AR.pl, 0, 1, &ds_av, 0, NULL);
     { struct { uint32_t nh, hd, kdim, nkey, kvh_stride, gp, jlo, ext, cap; } pc =
         { (uint32_t) nh, (uint32_t) hd, (uint32_t) kdim, (uint32_t) nkey, (uint32_t) (nh / nkv), (uint32_t) gp, (uint32_t) jlo, 1024u, (uint32_t) cap };
       vkCmdPushConstants(g->cb, AR.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
     vkCmdDispatch(g->cb, (uint32_t) nh, 1u, 1u);
+    }
     graph_barrier(g->cb);
     if (stop_before_wo) {
         if (attn_out_buf) *attn_out_buf = (uint64_t) (uintptr_t) aob_;
@@ -4889,7 +4975,7 @@ int wubu_vk_graph_record_attn2(vk_graph_t *g, int64_t tid_q, const void *rows_q,
     if (!graph_attn2_body(g, tid_q, rows_q, ty_q, tid_k, rows_k, ty_k, tid_v, rows_v, ty_v,
                           tid_o, rows_o, ty_o, n_orows, norm_w, q_clip, eps, n_in,
                           nh, hd, nkv, gp, cap, conv_k, k_conv_w, v_conv_w,
-                          K_hist, V_hist, bias_host, sink_host, 0, NULL, 0, NULL)) return 0;
+                          K_hist, V_hist, bias_host, sink_host, 0, NULL, 0, NULL, 0, 0)) return 0;
     return wubu_vk_graph_end(g);
 }
 /* Append-form attn2 (slice 6f): record into an OPEN graph CB. xb_in=0 allocates own input
@@ -4909,7 +4995,7 @@ int wubu_vk_graph_rec_attn2(vk_graph_t *g, int64_t tid_q, const void *rows_q, in
     return graph_attn2_body(g, tid_q, rows_q, ty_q, tid_k, rows_k, ty_k, tid_v, rows_v, ty_v,
                             tid_o, rows_o, ty_o, n_orows, norm_w, q_clip, eps, n_in,
                             nh, hd, nkv, gp, cap, conv_k, k_conv_w, v_conv_w,
-                            K_hist, V_hist, bias_host, sink_host, xb_in, out_buf, 0, NULL);
+                            K_hist, V_hist, bias_host, sink_host, xb_in, out_buf, 0, NULL, 0, 0);
 }
 
 /* ---- GPU loop message gate (overhaul slice 5): in2_message_gate in one dispatch. */
@@ -5308,7 +5394,27 @@ int wubu_vk_graph_rec_attn2_prewo(vk_graph_t *g, int64_t tid_q, const void *rows
     return graph_attn2_body(g, tid_q, rows_q, ty_q, tid_k, rows_k, ty_k, tid_v, rows_v, ty_v,
                             tid_o, rows_o, ty_o, n_orows, norm_w, q_clip, eps, n_in,
                             nh, hd, nkv, gp, cap, conv_k, k_conv_w, v_conv_w,
-                            K_hist, V_hist, bias_host, sink_host, xb_in, NULL, 1, attn_out_buf);
+                            K_hist, V_hist, bias_host, sink_host, xb_in, NULL, 1, attn_out_buf, 0, 0);
+}
+/* Device-gp prewo (slice 7g-b): ONE recorded CB replays at any position; caller owns
+ * gpb (4B mapped graph buffer) and writes *(uint32_t *)map = gp before each replay.
+ * gp arg is the record-time snapshot position (history through gp-1 in K_hist/V_hist). */
+int wubu_vk_graph_rec_attn2_prewo_dgp(vk_graph_t *g, int64_t tid_q, const void *rows_q, int ty_q,
+                                      int64_t tid_k, const void *rows_k, int ty_k,
+                                      int64_t tid_v, const void *rows_v, int ty_v,
+                                      int64_t tid_o, const void *rows_o, int ty_o, int n_orows,
+                                      const float *norm_w, const float *q_clip, float eps, int n_in,
+                                      int nh, int hd, int nkv, int gp, int cap, int conv_k,
+                                      const float *k_conv_w, const float *v_conv_w,
+                                      const float *K_hist, const float *V_hist,
+                                      const float *bias_host, const float *sink_host,
+                                      uint64_t xb_in, uint64_t gpb, uint64_t *attn_out_buf)
+{
+    if (!g || g->recorded) return 0;
+    return graph_attn2_body(g, tid_q, rows_q, ty_q, tid_k, rows_k, ty_k, tid_v, rows_v, ty_v,
+                            tid_o, rows_o, ty_o, n_orows, norm_w, q_clip, eps, n_in,
+                            nh, hd, nkv, gp, cap, conv_k, k_conv_w, v_conv_w,
+                            K_hist, V_hist, bias_host, sink_host, xb_in, NULL, 1, attn_out_buf, 1, gpb);
 }
 
 /* ---- elementwise gate/residual kernels (slice 7 prep): gatemul + addvec, entry + graph record. */
@@ -5434,14 +5540,13 @@ int wubu_vk_graph_rec_copy(vk_graph_t *g, uint64_t sb_, uint64_t soff, uint64_t 
  * binding) instead of push constants, so ONE recorded CB replays at any position.
  * Caller owns the gp buffer (wubu_vk_graph_buf(g,4,1,&map)) and writes
  * *(uint32_t *)map = gp before each replay (Strata rounds 211-214 shape). */
-typedef struct { VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe; int ready, failed; } dgp_kernel_t;
-static dgp_kernel_t SRD, ARD;
+/* dgp_kernel_t + SRD/ARD/BTD/LCDK/RNDK declared before graph_attn2_body (slice 7g-b) */
 static int srd_ready(void)
 {
     if (SRD.ready) return 1;
     if (SRD.failed) return 0;
     if (!wubu_vk_ds_layout(&SRD.dsl, 4)) { SRD.failed = 1; return 0; }
-    if (!wubu_vk_kernel2("shaders/shortconv_ring_dgp.spv", SRD.dsl, 12, &SRD.pl, &SRD.pipe)) { SRD.failed = 1; return 0; }
+    if (!wubu_vk_kernel2("shaders/shortconv_ring_dgp.spv", SRD.dsl, 16, &SRD.pl, &SRD.pipe)) { SRD.failed = 1; return 0; }
     SRD.ready = 1; return 1;
 }
 static int ard_ready(void)
@@ -5450,6 +5555,30 @@ static int ard_ready(void)
     if (ARD.failed) return 0;
     if (!wubu_vk_ds_layout(&ARD.dsl, 7)) { ARD.failed = 1; return 0; } if (!wubu_vk_kernel2("shaders/attn_ring_dgp.spv", ARD.dsl, 24, &ARD.pl, &ARD.pipe)) { ARD.failed = 1; return 0; }
     ARD.ready = 1; return 1;
+}
+static int btd_ready(void)
+{
+    if (BTD.ready) return 1;
+    if (BTD.failed) return 0;
+    if (!wubu_vk_ds_layout(&BTD.dsl, 6)) { BTD.failed = 1; return 0; }
+    if (!wubu_vk_kernel2("shaders/q8_gemm_dgp.spv", BTD.dsl, 20, &BTD.pl, &BTD.pipe)) { BTD.failed = 1; return 0; }
+    BTD.ready = 1; return 1;
+}
+static int lcdk_ready(void)
+{
+    if (LCDK.ready) return 1;
+    if (LCDK.failed) return 0;
+    if (!wubu_vk_ds_layout(&LCDK.dsl, 3)) { LCDK.failed = 1; return 0; }
+    if (!wubu_vk_kernel2("shaders/l2clip_dgp.spv", LCDK.dsl, 20, &LCDK.pl, &LCDK.pipe)) { LCDK.failed = 1; return 0; }
+    LCDK.ready = 1; return 1;
+}
+static int rndk_ready(void)
+{
+    if (RNDK.ready) return 1;
+    if (RNDK.failed) return 0;
+    if (!wubu_vk_ds_layout(&RNDK.dsl, 4)) { RNDK.failed = 1; return 0; }
+    if (!wubu_vk_kernel2("shaders/rmsnorm_dgp.spv", RNDK.dsl, 20, &RNDK.pl, &RNDK.pipe)) { RNDK.failed = 1; return 0; }
+    RNDK.ready = 1; return 1;
 }
 int wubu_vk_graph_rec_shortconv_ring_dgp(vk_graph_t *g, uint64_t xb_, uint64_t wb_, uint64_t ob_, uint64_t gpb_,
                                          int cap, int channels, int k)
@@ -5462,7 +5591,61 @@ int wubu_vk_graph_rec_shortconv_ring_dgp(vk_graph_t *g, uint64_t xb_, uint64_t w
       graph_ds_write_off(ds, bufs, (const VkDeviceSize[]){0,0,0,0}, 4); }
     vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, SRD.pipe);
     vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, SRD.pl, 0, 1, &ds, 0, NULL);
-    { struct { uint32_t channels, k, cap; } pc = { (uint32_t) channels, (uint32_t) k, (uint32_t) cap };
+    { struct { uint32_t channels, k, cap, out_ring; } pc = { (uint32_t) channels, (uint32_t) k, (uint32_t) cap, 0u };
+      vkCmdPushConstants(g->cb, SRD.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
+    vkCmdDispatch(g->cb, (uint32_t) ((channels + 255) / 256), 1u, 1u);
+    return 1;
+}
+/* l2clip with device-gp slot offset (slice 7g-b): in-place clip of slot gp%cap heads. */
+int wubu_vk_graph_rec_l2clip_dgp(vk_graph_t *g, uint64_t xb_, uint64_t sb_, uint64_t gpb_,
+                                 int nh, int hd, float thr, int use_scale)
+{
+    if (!g || !g->cb || !lcdk_ready()) return 0;
+    if (nh <= 0 || nh > 8192 || hd <= 0 || hd > 8192) return 0;
+    VkDescriptorSet ds;
+    if (!graph_ds_alloc(g, LCDK.dsl, &ds)) return 0;
+    { VkBuffer bufs[3] = { (VkBuffer)(uintptr_t) xb_, (VkBuffer)(uintptr_t) sb_, (VkBuffer)(uintptr_t) gpb_ };
+      graph_ds_write_off(ds, bufs, (const VkDeviceSize[]){0,0,0}, 3); }
+    vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, LCDK.pipe);
+    vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, LCDK.pl, 0, 1, &ds, 0, NULL);
+    { struct { uint32_t nh; uint32_t hd; float thr; uint32_t use_scale; uint32_t use_dgp; } pc =
+        { (uint32_t) nh, (uint32_t) hd, thr, (uint32_t) use_scale, 1u };
+      vkCmdPushConstants(g->cb, LCDK.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
+    vkCmdDispatch(g->cb, (uint32_t) nh, 1u, 1u);
+    return 1;
+}
+/* rmsnorm with device-gp row offset (slice 7g-b): rows at slot gp%cap of a ring. */
+int wubu_vk_graph_rec_rmsnorm_dgp(vk_graph_t *g, uint64_t xb_, uint64_t wb_, uint64_t ob_, uint64_t gpb_,
+                                  int n, int rows, float eps, int weighted)
+{
+    if (!g || !g->cb || !rndk_ready()) return 0;
+    if (n <= 0 || n > 8192 || rows <= 0 || rows > 8192) return 0;
+    VkDescriptorSet ds;
+    if (!graph_ds_alloc(g, RNDK.dsl, &ds)) return 0;
+    { VkBuffer bufs[4] = { (VkBuffer)(uintptr_t) xb_, (VkBuffer)(uintptr_t) wb_, (VkBuffer)(uintptr_t) ob_, (VkBuffer)(uintptr_t) gpb_ };
+      graph_ds_write_off(ds, bufs, (const VkDeviceSize[]){0,0,0,0}, 4); }
+    vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, RNDK.pipe);
+    vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, RNDK.pl, 0, 1, &ds, 0, NULL);
+    { struct { uint32_t n, rows; float eps; uint32_t weighted; uint32_t use_dgp; } pc =
+        { (uint32_t) n, (uint32_t) rows, eps, (uint32_t) weighted, 1u };
+      vkCmdPushConstants(g->cb, RNDK.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
+    vkCmdDispatch(g->cb, (uint32_t) rows, 1u, 1u);
+    return 1;
+}
+/* Ring-output variant (slice 7g-b): writes o[(gp%cap)*channels + c] in-shader, for
+ * conv into a whole ring buffer at the device-gp slot. */
+int wubu_vk_graph_rec_shortconv_ring_dgp_ring(vk_graph_t *g, uint64_t xb_, uint64_t wb_, uint64_t ob_, uint64_t gpb_,
+                                              int cap, int channels, int k)
+{
+    if (!g || !g->cb || !srd_ready()) return 0;
+    if (cap <= 0 || channels <= 0 || channels > 8192 || k <= 0 || k > 16) return 0;
+    VkDescriptorSet ds;
+    if (!graph_ds_alloc(g, SRD.dsl, &ds)) return 0;
+    { VkBuffer bufs[4] = { (VkBuffer)(uintptr_t) xb_, (VkBuffer)(uintptr_t) wb_, (VkBuffer)(uintptr_t) ob_, (VkBuffer)(uintptr_t) gpb_ };
+      graph_ds_write_off(ds, bufs, (const VkDeviceSize[]){0,0,0,0}, 4); }
+    vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, SRD.pipe);
+    vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, SRD.pl, 0, 1, &ds, 0, NULL);
+    { struct { uint32_t channels, k, cap, out_ring; } pc = { (uint32_t) channels, (uint32_t) k, (uint32_t) cap, 1u };
       vkCmdPushConstants(g->cb, SRD.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc); }
     vkCmdDispatch(g->cb, (uint32_t) ((channels + 255) / 256), 1u, 1u);
     return 1;

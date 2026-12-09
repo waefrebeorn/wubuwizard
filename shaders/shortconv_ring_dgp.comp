@@ -10,7 +10,7 @@ layout(set = 0, binding = 0) buffer X { float x[]; };
 layout(set = 0, binding = 1) buffer W { float w[]; };
 layout(set = 0, binding = 2) buffer O { float o[]; };
 layout(set = 0, binding = 3) buffer Gpb { uint gp; } gpb;
-layout(push_constant) uniform PC { uint channels; uint k; uint cap; } pc;
+layout(push_constant) uniform PC { uint channels; uint k; uint cap; uint out_ring; } pc; /* out_ring: write o[slot*channels + c] (slice 7g-b) */
 void main() {
     uint c = gl_GlobalInvocationID.x;
     if (c >= pc.channels) return;
@@ -22,5 +22,5 @@ void main() {
         acc += w[c * pc.k + tap] * x[(uint(src) % pc.cap) * pc.channels + c];
     }
     float res = x[(gp % pc.cap) * pc.channels + c];
-    o[c] = (acc + res) * inversesqrt(float(pc.k) + 1.0);
+    o[(pc.out_ring != 0u ? (gp % pc.cap) * pc.channels : 0u) + c] = (acc + res) * inversesqrt(float(pc.k) + 1.0);
 }
