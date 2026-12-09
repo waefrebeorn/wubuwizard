@@ -1832,3 +1832,6 @@ With layer CB on @64: subs 49730 (777/tok; iq 9586, matvec 5615, clip 3569, norm
 
 ## 2026-12-09 span audit + wrel/sink defer no-op (reverted)
 Spans engage every sliding decode visit (CBDIAG _nv 4608=36x128; polls/ms counters dead=0, instrument only). Census @64 CB-on: 49730 subs (777/tok): other 3271, iq 9586, matvec 5615, norm-tag 19529(inflated), clip 3569, msg 8160. relb in-CB bias engages (EXT=1024) so wrel host matvec already skipped; only sink (36/tok, BF16 host-filled) remains -- bt_defer pairing measured zero-change, reverted. llama.cpp peer check: graph_compute batches ~100 nodes/submit, submit-CPU-bound decode noted at ~1500 subs/tok in TP mode -- our 777/tok spanned is ahead of that baseline.
+
+## 2026-12-09 fullseq wk/wv pair-deferred; IN2_QKV_FUSED A/B marginal
+Live fullseq decode (qkv_kernel default, fuse3 env-off): wk+wv per-t matvec_nt now under one bt_defer span (serial loop only -- bt ctx deferring flag is not OMP-safe; the wrel/sink OMP loop at fullseq:411 deliberately NOT deferred). Census @64: subs 49730->49186, correct, 3.57 tok/s. IN2_QKV_FUSED=1 A/B: subs 49294 (pre-pair baseline 49730, -7/tok), correct text, speed in-band -- nt3 fusion is partial; left env-gated.

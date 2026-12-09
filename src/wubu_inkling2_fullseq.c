@@ -16,6 +16,8 @@
 #include "wubu_inkling2_w16.h"
 
 int wubu_vk_rmsnorm(const float *x, const float *w, int n, float eps, float *out, int rows);
+int wubu_vk_bt_defer_begin(void);
+int wubu_vk_bt_defer_collect(void);
 int wubu_vk_rmsnorm3(const float *x, const float *w0, const float *w1, const float *w2, int n, float eps, float *out);
 void in2_rmsnorm_unweighted(const float *x, int n, float eps, float *out);
 void in2_rmsnorm(const float *x, const float *w, int n, float eps, float *out);
@@ -249,9 +251,11 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
     if (rc == WUBU_INKLING2_OK) {
         for (int t = 0; t < n_tok; ++t) {
             if (fuse3) break;   /* done below with wq in one region */
-            if (qkv_kernel) {
+            if (qkv_kernel) {   /* wk+wv one deferred submit (serial loop; bt ctx is not OMP-safe) */
+                const int _dz = wubu_vk_bt_defer_begin();
                 in2_matvec_nt(ctx, &L->wk, xk + (size_t)t * d, 1, d, kdim, kraw + (size_t)t * kdim);
                 in2_matvec_nt(ctx, &L->wv, xv + (size_t)t * d, 1, d, kdim, vraw + (size_t)t * kdim);
+                if (_dz) wubu_vk_bt_defer_collect();
             } else {
                 if (Wk16) in2_matvec_w16(Wk16, xk + (size_t)t * d, d, kdim, kraw + (size_t)t * kdim);
                 else      in2_matvec(Wk, xk + (size_t)t * d, d, kdim, kraw + (size_t)t * kdim);
