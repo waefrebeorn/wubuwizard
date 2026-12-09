@@ -619,7 +619,7 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
         if (!bias_all || !gpuKs || !gpuVs) in2_stinky_die("fullseq:attn_scratch", il);
     }
 
-    if (rc == WUBU_INKLING2_OK) {
+    if (rc == WUBU_INKLING2_OK && !(span_done && gpu_attn)) {   /* span seg1 already produced bias+sink; OMP recompute is pure waste */
         /* Tokens are independent: each writes attn_out[t*qdim] and sink[t*NH], both indexed by t. What was NOT
          * independent were four single-buffer scratches (rs, bias, logit, alpha) shared by every token, which is
          * why this loop was serial. They are per-thread now, so fork/join happens once per layer instead of once
