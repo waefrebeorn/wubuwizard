@@ -1826,3 +1826,6 @@ rmsnorm.comp gained wrow mode (weights packed [rows][n] in RN.wp, index=row*n+i)
 
 ## 2026-12-09 layer CB spans default ON (was env opt-in)
 in2_layer_cb spans (attn2+msggate+Wg+Wo+conv recorded CBs, sliding decode) gated cb_on=getenv(IN2_LAYER_CB) -- legacy of hybrid era when direct path was mostly CPU. GPU-or-die A/B @128: subs 140079->93089 (-33%, 727/tok), speed 4.20/4.03/4.18 (on, x3) vs 3.98/4.14 (off) -- in-band, structural win kept. Default flipped with IN2_NO_LAYER_CB escape. wait_wall rises (18.2s, per_rt 195us: bigger replay submits) but host staging savings offset. Correct text all runs.
+
+## 2026-12-09 IN2_CB_CHAIN (chain3 stream spans) measured REJECT
+With layer CB on @64: subs 49730 (777/tok; iq 9586, matvec 5615, clip 3569, norm-tag 19529, msg 8160 unchanged, other 3271). IN2_CB_CHAIN=1: subs 50226 (no gain), 2.82 tok/s (was 3.62), GEN_TEXT drifted ("to be found in the cosmos." vs "to find your own way.") -- chain3 segment path is numerically divergent and slower; do NOT default. msg submits (mixattn+msggate per layer) remain direct-path; stream-mix span only engages via chain3 builds.
