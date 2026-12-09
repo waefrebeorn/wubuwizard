@@ -1820,3 +1820,6 @@ msgs branch restructured: phase A computes all 3 slot msggates into [s][t][d] sc
 
 ## 2026-12-09 rmsnorm3: per-row weights in rmsnorm kernel (wrow push)
 rmsnorm.comp gained wrow mode (weights packed [rows][n] in RN.wp, index=row*n+i); push range 16->20B; RN.wp grown 8192->24576 floats. wubu_vk_rmsnorm3 = 3 rows x 3 weights one submit. Gate: test_rmsnorm rmsnorm3 case relRMS 4.8e-08 + all prior cases unchanged PASS. Wired at fullseq q/k/v norms (contiguous state rows, scatter to xq/xk/xv). Census @64: norm 25240->24151, total subs 74128->73040 (1141/tok), correct.
+
+## 2026-12-09 speed check @128 (post norm/clip/defer waves)
+3.98 tok/s correct, vk_subs=140079 (1094/tok, was 1859), wait_wall 16.68s (~52% of wall), per_rt 119us. Zombies 0. Per-arena census tags carry attribution noise (17 rmsnorm call sites tree-wide cannot produce the norm tag count; stale-tag submits land on the last-set arena) -- trust totals, not tag splits. Graph spans already cover attn2+msggate+Wg+Wo+conv_stream and stream mix (graph_rec_* in in2_sliding.c:160-174,295-301); extending span boundaries is the remaining lever but high-risk buffer surgery.
