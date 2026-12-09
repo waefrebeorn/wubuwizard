@@ -1793,3 +1793,6 @@ MG banks: 48 exact-size (down,forget,msgp) triples keyed by (ptrs,d,rank,sampled
 
 ## 2026-12-09 whole-head single-dispatch promoted to first attempt
 in2_head_vk_whole(): packed output.weight bytes read once per process, full-vocab projection = one wubu_vk_matvec submit/token; decline/mismatch falls to chunked kernel head (still GPU-or-die), exact-float oracle unchanged. Verified engaged (HEADTYPE diagnostic silent => chunked block never entered). Speed: 3.71 tok/s @128 whole vs 3.84 chunked A/B -- band noise; the win is structural (1 submit vs 24) and shows once submit batching lands. Fallback IN2_VK_HEAD block left env-gated dead (harmless). Remaining speed queue: deferred-span submit batching for norms/clips/convs/messages (~400 submits/token), GPU temp sampler.
+
+## 2026-12-09 messages norms batched; submit census 1884/token -> 1859
+in2_messages: source rows gathered, ONE wubu_vk_rmsnorm(rows=n_src) submit (was n_src). Correct 3.75 tok/s. Census (IN2_VK_COUNT/CENSUS): vk_subs=238018/128tok = 1859 submits+waits per token, wait_wall 18.1s of ~34s (53% blocked in fence waits, 76us per round trip). Per-layer ~37 submits: matvec_quant likely quantize+matvec = 2 submits each (wq/wk/wv/Wo/Wg...). Next: A/B IN2_BT_DEFER in current regime; then bounded submit pipelining (wait at true deps only) if it holds.

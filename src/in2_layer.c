@@ -66,6 +66,7 @@ void in2_mix(const float *blocks, int n_blocks, int block_stride, int pos_off,
  *   out = (sum_j taps[c][j] * x[t-j][c] + x[t][c]) / sqrt(2k + 1)
  * The static post-attention/post-mlp convs divide by sqrt(k+1) instead; using the same normaliser for
  * both is a silent 1.34x error. */
+int wubu_vk_rmsnorm(const float *x, const float *w, int n, float eps, float *out, int rows);
 int wubu_vk_msggate(const float *h, const float *message, const float *down, const float *forget, const float *msgp, int d, int rank, float eps, float *out);
 int wubu_vk_mixattn(const float *streams_nr, const float *queries, int n, int nq, int d, float *out);
 int wubu_vk_shortconv_dyn(const float *x, int n_tok, int channels, const float *stat, const float *dyn_proj, const float *dyn_input, int hidden, int n_head, int k, float *out);
@@ -142,8 +143,11 @@ void in2_messages(const float *srcs, int n_src, int n_tok,
         float *qb = (float *)malloc(sizeof(float) * 4u * (size_t) d);
         if (!qb) { free(nr); free(al); in2_stinky_die("layer:in2_messages", li); }
         for (int t = 0; t < n_tok; ++t) {
+            /* Batched norms: gather this token's source rows, ONE rmsnorm submit for all n_src rows
+             * (was n_src submits/token/layer -- the single biggest submit block: ~500/token). */
             for (int sr = 0; sr < n_src; ++sr)
-                in2_rmsnorm_unweighted(srcs + ((size_t)sr * n_tok + t) * d, d, eps, nr + (size_t)sr * d);
+                memcpy(nr + (size_t)sr * d, srcs + ((size_t)sr * n_tok + t) * d, sizeof(float) * (size_t) d);
+            if (!wubu_vk_rmsnorm(nr, NULL, d, eps, nr, n_src)) { free(qb); free(nr); free(al); in2_stinky_die("layer:in2_messages(norms)", li); }
             for (int r = 0; r < 4; ++r) memcpy(qb + (size_t)r * d, q[r], sizeof(float) * (size_t) d);
             if (!wubu_vk_mixattn(nr, qb, n_src, 4, d, out + (size_t)t * 4 * d)) { free(qb); free(nr); free(al); in2_stinky_die("layer:in2_messages", li); }
         }
