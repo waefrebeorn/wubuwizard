@@ -906,7 +906,7 @@ static pthread_mutex_t g_iq_submit_mtx = PTHREAD_MUTEX_INITIALIZER;
  * record/wait stay parallel. Lock hold is the submit call only. */
 static VkResult vk_submit_locked(VkSubmitInfo *si, VkFence fence) {
     pthread_mutex_lock(&g_iq_submit_mtx);
-    g_vk_tagc[g_vk_tag & 11]++;
+    g_vk_tagc[g_vk_tag & 11]++; g_vk_tag = T_OTHER;   /* census honesty: leakage lands in other */
     const VkResult r = vkQueueSubmit(L.q, 1, si, fence);
     pthread_mutex_unlock(&g_iq_submit_mtx);
     return r;
@@ -2240,7 +2240,7 @@ static int iq_begin_inner(int64_t id, const void *rows, int ty, int n_rows_total
     vkResetFences(L.dev, 1, &cx->fence);   /* signaled by the previous collect on this thread; reset before re-submit */
     ++g_vk_subs;
     { pthread_mutex_lock(&g_iq_submit_mtx);   /* queue submits serialize (Khronos guide); record/wait stay parallel */
-      g_vk_tagc[g_vk_tag & 11]++;
+      g_vk_tagc[g_vk_tag & 11]++; g_vk_tag = T_OTHER;   /* census honesty: leakage lands in other */
       const VkResult _sr = vkQueueSubmit(L.q, 1, &si, cx->fence);
       pthread_mutex_unlock(&g_iq_submit_mtx);
       if (_sr != VK_SUCCESS) { entry_unpin(cx->pinned); cx->pinned = NULL; for (int k = 0; k < cx->gat_n; ++k) entry_unpin(cx->gat[k]); cx->gat_n = 0; if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY2 line %d\n", __LINE__); return 0; } }
