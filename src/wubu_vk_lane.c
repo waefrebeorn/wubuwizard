@@ -3563,7 +3563,7 @@ int wubu_vk_bt_defer_begin(void) {
     /* OPT-IN (IN2_BT_DEFER=1): measured SLOWER as default (14.46 vs 12.75s @128tok, tokens identical) --
      * grouping submissions loses the CPU-staging/GPU-exec overlap the immediate path gets for free.
      * Machinery stays for the token-graph arc (M2+), where recording spans replace staging overlap. */
-    if (!getenv("IN2_BT_DEFER") || getenv("IN2_NO_BT_DEFER")) return 0;
+    if (getenv("IN2_NO_BT_DEFER")) return 0;   /* default ON since GPU-or-die era (A/B 3.89 vs 3.75 @128); was opt-in when lane was CPU-hybrid */
     mv_ctx_t *cx = mv_ctx_get();
     if (!cx || cx->deferring) return 0;
     if (!mv_ctx_reserve_out(cx, (size_t) VK_BT_TOK * VK_LANE_MAX_ROWS)) return 0;
