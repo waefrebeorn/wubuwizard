@@ -1962,6 +1962,9 @@ l2clip_dgp push 20->32B (+tau_alpha,tau_floor,use_tau; tau read only when use_ta
 - IN2_NO_CHAIN_GATHERDISP=1 with nt bindings restored: still nondeterministic (4 canonical /
   2 near-canonical variants of 6) -> gatherdisp staging NOT the (only) culprit; perturbations
   are small/late-token, suggesting partial staging overwrite rather than weight swaps.
-- OMP_NUM_THREADS=1 + bindings: crashes at in2_lane:wubu_iq_rows ty=42 gate -- serial execution
-  exposes a ty42 GPU decline that parallel timing masks. Pre-existing at HEAD; gates now make
-  it loud instead of silent-CPU. Investigate ty42 lane availability under serial/low-load.
+- OMP_NUM_THREADS=1 (committed binary, no bindings): crashes at in2_lane:wubu_iq_rows ty=42
+  gate. Root: ty42 down experts are GPU only when resident in the q20 arena (in2_moe.c arena_on);
+  non-resident experts fall to quant_impl ty42, whose GPU door in2_qsym(42) is a Vulkan-only NULL
+  shim, landing on the Q8 CPU kernel behind the stinky gate. Default parallel runs keep the
+  working set resident so it never fires. By user order crash > silent CPU fallback; if serial
+  mode is ever required, arena carve/init under OMP=1 is the thing to fix, not the gate.
