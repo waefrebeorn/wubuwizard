@@ -958,7 +958,7 @@ test_wubu_wall: tools/test_wubu_wall.c src/wubu_wall.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 	@./$@
 
-test_sd_ops_bin: tools/test_sd_ops_q40.c $(CORE_OBJ)
+test_sd_ops_bin: tools/test_sd_ops_q40.c $(CORE_OBJ) src/wubu_kv_nvfp4.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 test_sd_ops: test_sd_ops_bin
@@ -1653,8 +1653,8 @@ test_oracle_diff: oracle_diff_bin
 iq2_panel_gemm_probe_bin: tools/iq2_panel_gemm_probe.c src/wubu_iq2_panel.c src/dequant_iq2_xxs.c
 	$(CC) $(CFLAGS) -Iinclude -Isrc -Illama -o $@ $^ -lm
 
-test_iq2s_q8_bin: tools/test_iq2s_q8.c $(CORE_OBJ)
-	$(CC) $(CFLAGS) -o $@ tools/test_iq2s_q8.c $(CORE_OBJ) $(LDFLAGS)
+test_iq2s_q8_bin: tools/test_iq2s_q8.c $(CORE_OBJ) src/wubu_kv_nvfp4.o
+	$(CC) $(CFLAGS) -o $@ tools/test_iq2s_q8.c $(CORE_OBJ) src/wubu_kv_nvfp4.o $(LDFLAGS)
 
 .PHONY: test_iq2s_q8
 test_iq2s_q8: test_iq2s_q8_bin
