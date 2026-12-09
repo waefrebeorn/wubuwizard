@@ -100,7 +100,7 @@ static int in2_q4knt_lane_adapt(long long off, const void *src, unsigned long lo
  * exceed the one residency budget, so both thrash: 2926 uploads vs 1259. CPU prefill streams dense weights
  * from RAM at ~50 GB/s, faster than PCIe repack+upload for one-shot tensors. Revisit when the lane gets
  * partitioned budgets or a streaming (non-resident) upload path. */
-static int in2_gpu_nt_on(void) { return getenv("IN2_NO_GPU_NT") == NULL && getenv("IN2_GPU_NT") != NULL; }
+static int in2_gpu_nt_on(void) { return getenv("IN2_NO_GPU_NT") == NULL; } /* default ON (cpu-stinky crash order) */
 
 /* Streaming GPU prefill (nt > 1) for the DN lane: weights are repacked + DMA'd once per tensor into
  * ephemeral device buffers and dispatched weight-stationary over <=8-token tiles -- nothing enters the
@@ -190,6 +190,13 @@ void *in2_cuda_mod(void);   /* definition in in2_moe.c (leaf 7) */   /* sole own
 /* The quantised row kernels (rows_q8_nt/rows_q8, matvec_nt3, gemv_rows) and the mv arena
  * live in in2_quant.c; declared in in2_fwd_internal.h. */
 
+/* CPU-stinky gate (user order 2026-12-09): shipping engine must not compute quant dots
+ * on the host. GPU lane declines are fatal; IN2_ALLOW_STINKY_CPU=1 is the explicit oracle escape. */
+static void in2_stinky_die(const char *site, int ty) {
+    if (getenv("IN2_ALLOW_STINKY_CPU")) return;
+    fprintf(stderr, "CRASH(cpu-stinky): %s ty=%d -- GPU or die (set IN2_ALLOW_STINKY_CPU=1 to re-admit the fossil)\n", site, ty);
+    abort();
+}
 int in2_matvec_quant_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
                      const float *x, int n_out, int n_in, float *y)
 {
@@ -439,6 +446,7 @@ if (t && t->info && t->info->ggml_type == 19 && n_out > 0 && n_in > 0
                             in2_q8_0_quantise(x, nab, actq);
                             const void *q8acts[1] = { actq };
                             float *q8outs[1] = { y };
+                            in2_stinky_die("in2_lane:wubu_iq_rows", (42));
                             wubu_iq_rows(42, src, (size_t)rb42, (int)n_in, q8acts, 1, q8outs, 0, (int)n_out);
                             mv_release(actq);
                             mv_release(slab42);
@@ -531,6 +539,7 @@ if (t && t->info && t->info->ggml_type == 19 && n_out > 0 && n_in > 0
                             in2_q8_0_quantise(x, nab, actq);
                             const void *q8acts[1] = { actq };
                             float *q8outs[1] = { y };
+                            in2_stinky_die("in2_lane:wubu_iq_rows", (40));
                             wubu_iq_rows(40, src, (size_t)rb40, (int)n_in, q8acts, 1, q8outs, 0, (int)n_out);
                             mv_release(actq);
                             mv_release(slab40);
@@ -943,6 +952,7 @@ if (t && t->info && t->info->ggml_type == 19 && n_out > 0 && n_in > 0
                                 float *ref = (float *)mv_alloc((size_t) n_out * sizeof(float));
                                 if (ref) {
                                     float *opr[1] = { ref };
+                                    in2_stinky_die("in2_lane:wubu_iq_rows", (ty_mv));
                                     wubu_iq_rows(ty_mv, src, (size_t) rb, n_in, ap, 1, opr, 0, n_out);
                                     double mx = 0.0, mag = 0.0;
                                     for (int vi = 0; vi < n_out; ++vi) {
@@ -967,6 +977,7 @@ if (t && t->info && t->info->ggml_type == 19 && n_out > 0 && n_in > 0
                         }
                     }
                     if (!gpu_done) { const double _q0 = in2_now();
+                    in2_stinky_die("in2_lane:wubu_iq_rows", (ty_mv));
                     wubu_iq_rows(ty_mv, src, (size_t)rb, n_in, ap, 1, op, 0, n_out);
                     if (ty_mv >= 0 && ty_mv < IN2_TYPE_SLOTS) {
                         in2_ty_macs[ty_mv] += (double)n_out * (double)n_in;
@@ -1023,6 +1034,7 @@ if (t && t->info && t->info->ggml_type == 19 && n_out > 0 && n_in > 0
                 in2_q8k_quantise(x, n_in / in2_blk_elems(GGML_TYPE_Q8_K)   /* was Q8_0 (32) by the 4452750c sweep: the 256 it replaced was Q8_K elems */, act);   /* groups, not elements: 9 blocks for a 2304 row */
                 const void *ap[1] = { (const void *)act };
                 float *op[1] = { y };
+                in2_stinky_die("in2_lane:wubu_iq_rows", (ty_mv));
                 wubu_iq_rows(ty_mv, (const void *)srcp, (size_t)rb, n_in, ap, 1, op, 0, n_out);
                 mv_release(act); mv_release(whole);
                 return WUBU_INKLING2_OK;
@@ -1629,7 +1641,7 @@ gpu_q_skip:;
                  * the lane takes only shapes big enough to amortise the round trip. The threshold is a knob and the
                  * sweep that set it is in docs/INKLING2-BANDWIDTH-LEDGER.md. */
                 static long vk_min = -1;
-                if (vk_min < 0) { const char *e = getenv("IN2_VK_MIN"); vk_min = e ? atol(e) : 1000000L; }
+                if (vk_min < 0) { const char *e = getenv("IN2_VK_MIN"); vk_min = e ? atol(e) : 0L; } /* 0: GPU-only (cpu-stinky crash order); IN2_VK_MIN re-admits small shapes to CPU only with IN2_ALLOW_STINKY_CPU */
                 /* Opt-in (IN2_VK=1) with a MEASURED parity gate rather than a token gate: the corrected f32-activation
                  * kernel agrees with wubu_q8_f32_dot4 -- the exported CPU dot, the oracle -- to rel 3.6e-6 / 1.2e-7 / 0 /
                  * 9.1e-8 (IN2_Q8PARITY), i.e. float association only. But it is also NOT FASTER with the rounding gone
@@ -1722,8 +1734,10 @@ gpu_q_skip:;
                                 for (int c = 0; c < nch; ++c) {
                                     const int r0 = (int) ((long long) n_out * c / nch);
                                     const int r1 = (int) ((long long) n_out * (c + 1) / nch);
-                                    if (r1 > r0)
+                                    if (r1 > r0) {
+                                        in2_stinky_die("in2_lane:wubu_iq_rows", (8));
                                         wubu_iq_rows(8, (const void *) src, (size_t) rb8, (int) n_in, ap, 1, op, r0, r1);
+                                    }
                                 }
                                 if (getenv("IN2_R8")) { const double _t3 = in2_now();
                                     static double tk, tt, tm; static long nk;
@@ -2239,8 +2253,10 @@ gpu_q_skip:;
                         }
                     }
                     if (!gpu_took) {
-                        if (!in2_rows_parallel(ty, base, (size_t)rb, n_in, ap, nn, op, n_out))
+                        if (!in2_rows_parallel(ty, base, (size_t)rb, n_in, ap, nn, op, n_out)) {
+                            in2_stinky_die("in2_lane:wubu_iq_rows", (ty));
                             wubu_iq_rows(ty, base, (size_t)rb, n_in, ap, nn, op, 0, n_out);
+                        }
                     }
                     if (ty >= 0 && ty < IN2_TYPE_SLOTS) {
                         in2_ty_macs[ty] += (double)nn * (double)n_out * (double)n_in;
@@ -2546,6 +2562,7 @@ static int in2_matvec_quant_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, i
                 sh.file_offset = t->file_offset + bo19;
                 const unsigned char *msrc = wubu_inkling2_map_ptr(ctx, &sh);
                 if (msrc) {
+                    in2_stinky_die("in2_lane:wubu_iq_rows", (0));
                     /* The tree already owns the fast IQ1_S form and does not get asked for it here: wubu_iq_rows(19)
                      * is ggml's maddubs kernel (dot1_iq1_s -> 32 values per iteration, four grids packed by
                      * _mm256_set_epi64x, scales folded with madd_epi16, IQ1_DELTA as its own accumulator) over a
@@ -2724,6 +2741,7 @@ static int in2_matvec_quant_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, i
                                 else if (getenv("IN2_Q2Q8_DBG")) fprintf(stderr, "Q2Q8 nt rc=%d ty=%d n_in=%d\n", rc42, ty, n_in);
                             }
                         }
+                        in2_stinky_die("in2_lane:wubu_iq_rows", (ty));
                         if (!gpu_took) wubu_iq_rows(ty, src, (size_t) rb, n_in, ap, nn, op, 0, n_out);
                     }
                     if (ty >= 0 && ty < IN2_TYPE_SLOTS) {

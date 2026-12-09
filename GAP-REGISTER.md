@@ -1702,3 +1702,28 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
   parallel dn at decode shapes. Arena stays IN2_DN_ARENA opt-in, NOT default.
 - IN2_VK_SPLIT=1 @128: 6.76/6.74 vs base 11.27/11.13, IDS diverges. Dead end, do not use.
 - q20_pack gate re-PASS after roff push change (24B push).
+
+### 2026-12-09 DIVERGENCE AUDIT vs Strata (user: "everything not what they are doing is wrong")
+Strata does -> we did wrong:
+1. ONE fused grouped kernel/visit over resident converted slabs -> we: per-op immediates,
+   per-visit graphs, arena fills; 5+ separate submissions+waits per visit.
+2. Graphs capture the SAME kernels immediates launch -> we: bespoke snap/dgp graph-body
+   kernels slower than the immediate ensemble they replaced (CB body -200us/visit).
+3. Residual/activations DEVICE-resident (bb.R); host touches only ints (stage_token)
+   + miss pool -> we: host round-trips moein/moeout/res per layer with staging memcpys.
+4. Zero fills/uploads in steady decode; conversion+preload at startup -> we: iq-cache
+   whole-tensor packs + arena fills DURING decode (0.71 tok/s thrash measured).
+5. Router+binning ON DEVICE (k_ink_moe_bin counting sort, zero host sync) -> we: CPU
+   router serial before any GPU work each visit.
+6. CPU = overlapped miss pool only (doorbell split at ~71%) -> we: CPU ensemble IS the
+   default compute (8-thread dots); GPU paths bolted on per-op with fences.
+7. One packed resident format (.strata), converted offline -> we: raw GGUF + host pack
+   + GPU pack + arena pack + bt staging (4 layouts for the same weights).
+8. Token path allocates nothing, pinned staging reused -> we: per-visit allocs/copies.
+Corrective shape (build now): ONE fused Vulkan dispatch per MoE visit
+(gu-decode+act+dn-decode+escadd, 8 experts, act in-shader) reading RAW slabs from a
+per-visit staging buffer (host = memcpy/DMA only). No pack, no cache, no per-op fence.
+
+## 2026-12-09 cpu-stinky CRASH GATE (user order 229038: "IT SHOULD CRASH NOT FALLBACK CPU")
+Default engine is now GPU-only: every host quant-dot site in src/in2_lane.c (9 wubu_iq_rows sites, ty named) calls in2_stinky_die() before the CPU rows -> abort() with site+ty unless IN2_ALLOW_STINKY_CPU=1 (explicit oracle escape). Same gate: in2_expert_act (now wubu_vk_act GPU), chain3 decline in in2_sliding.c. Defaults flipped to make the gates pass: IN2_VK_MIN default 0 (was 1e6), in2_gpu_nt_on default ON, ty42 dn = arena default (IN2_NO_ARENA outs), ty40 dn = grouped-union default, IN2_MOE_CHAIN default ON (engine+lane dual env gates removed), slab pool default 4096MB, arena carve default 768MB. Descriptor-pool exhaustion in iq_ctx_ds fixed (reset+retry): was the ty40 decline root cause (IQWHY nods line 2119).
+Measured default-env @128: 1.30 tok/s GPU-only rc=0 coherent ("to find your own way."), oracle-escape run same text. Chain ON 1.33 vs OFF 0.81 @128. Remaining tax = whole-tensor residency uploads (9450 uploads/96 calls pre-slab-pool; p2 evictions persist): per-expert-slice entries / gu-arena is the next Strata step. Gates: test_vk_q20pack PASS mismatches=0; test_vk_graph_dn_arena PASS 2.146e-06 382us.

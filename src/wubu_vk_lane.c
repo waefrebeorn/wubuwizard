@@ -726,7 +726,7 @@ static size_t dense_pool_bytes(void) {
 }
 static size_t slab_pool_bytes(void) { /* pool 2: expert slabs (ty42 down), own budget so slab misses can never evict dense entries */
     static size_t d; static int init;
-    if (!init) { init = 1; const char *ev = getenv("WUBU_VK_SLAB_MB"); d = ev ? (size_t) atoll(ev) * 1024u * 1024u : 0; }
+    if (!init) { init = 1; const char *ev = getenv("WUBU_VK_SLAB_MB"); d = ev ? (size_t) atoll(ev) * 1024u * 1024u : (size_t) 4096u * 1024u * 1024u; } /* default: slab pool on (measured 1.33 vs 0.81 tok/s) */
     return d;
 }
 static size_t pool_budget(int pool) {
@@ -1139,7 +1139,12 @@ static VkDescriptorSet iq_ctx_ds(const entry *e, iq_ctx_t *cx) {
     VkDescriptorSet ds = VK_NULL_HANDLE;
     VkDescriptorSetAllocateInfo dsa = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
     dsa.descriptorPool = cx->dpool; dsa.descriptorSetCount = 1; dsa.pSetLayouts = &L.dslg;
-    if (vkAllocateDescriptorSets(L.dev, &dsa, &ds) != VK_SUCCESS) return VK_NULL_HANDLE;
+    if (vkAllocateDescriptorSets(L.dev, &dsa, &ds) != VK_SUCCESS) {
+        /* pool is shared (act/qpack draws too): exhaust hits before our own 512-set reset. Reset + retry once. */
+        vkResetDescriptorPool(L.dev, cx->dpool, 0);
+        cx->nsets = 0; cx->nqsets = 0; cx->act_ds = VK_NULL_HANDLE;
+        if (vkAllocateDescriptorSets(L.dev, &dsa, &ds) != VK_SUCCESS) return VK_NULL_HANDLE;
+    }
     write_set_g_ctx(ds, e->w, e->ws, cx);
     cx->sets[cx->nsets].id = e->id;
     cx->sets[cx->nsets].ds = ds;
@@ -2067,10 +2072,10 @@ static int iq_begin_inner(int64_t id, const void *rows, int ty, int n_rows_total
                 epos ? "set" : "NULL", n_entries, n_pos, n_in, n_out);
     const int a32 = iq_a32_ty(ty);
     iq_ctx_t *cx = iq_ctx_get();
-    if (!cx) { entry_unpin(e); return 0; }
+    if (!cx) { entry_unpin(e); if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY nocx line %d\n", __LINE__); return 0; }
     cx->pinned = e;
     tl_act_map = cx->act_map; tl_acts_map = cx->acts_map;
-    if (a32 && (epos ? n_pos : 1) > 64) { entry_unpin(e); cx->pinned = NULL; return 0; }   /* ctx act staging holds 64 f32 positions (q8 staging covers all MAX_POS) */
+    if (a32 && (epos ? n_pos : 1) > 64) { entry_unpin(e); cx->pinned = NULL; if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY a32 line %d\n", __LINE__); return 0; }   /* ctx act staging holds 64 f32 positions (q8 staging covers all MAX_POS) */
     if (a32) {
         /* raw activation, one float block per position: float offset p * n_in, exactly what the f32 shader indexes */
         for (int p = 0; p < (epos ? n_pos : 1); ++p) act_f32_at(x + (size_t) p * (size_t) n_in, n_in, p * n_in);
@@ -2116,7 +2121,7 @@ static int iq_begin_inner(int64_t id, const void *rows, int ty, int n_rows_total
     g_iq_prep += vk_now() - tqa2;
     const double trec = vk_now();
     VkDescriptorSet _ds = iq_ctx_ds(e, cx);
-    if (_ds == VK_NULL_HANDLE) { entry_unpin(e); cx->pinned = NULL; return 0; }
+    if (_ds == VK_NULL_HANDLE) { entry_unpin(e); cx->pinned = NULL; if (getenv("IN2_UNION_WHY")) fprintf(stderr, "IQWHY nods line %d\n", __LINE__); return 0; }
     vkResetCommandBuffer(cx->cb, 0);   /* spec-clean re-begin (was relying on driver tolerance) */
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     vkBeginCommandBuffer(cx->cb, &bi);
@@ -2659,8 +2664,8 @@ int wubu_vk_q20_arena_init(int rows, int n_in) {
     if (Q20A.ready) return (Q20A.rows == rows && Q20A.n_in == n_in) ? 1 : 0;
     if (Q20A.failed || rows <= 0 || n_in <= 0 || (n_in % 64) || ((n_in / 64) & 1)) return 0;
     const char *ev = getenv("WUBU_VK_DN_ARENA_MB");
-    const size_t want = ev ? (size_t) atoll(ev) * 1024u * 1024u : 0;
-    if (!want) return 0;   /* opt-in */
+    const size_t want = ev ? (size_t) atoll(ev) * 1024u * 1024u : (size_t) 768u * 1024u * 1024u;
+    if (!want) return 0;   /* WUBU_VK_DN_ARENA_MB=0 disables */
     if (!wubu_vk_ready() || !q20a_kernel_ready()) { Q20A.failed = 1; return 0; }
     const int nblk = n_in / 64;
     const size_t qbytes = (size_t) rows * (size_t) nblk * 16u;
@@ -6096,6 +6101,45 @@ int wubu_vk_graph_rec_q20pack(vk_graph_t *g, uint64_t raw_, uint64_t out_, int r
     return 1;
 }
 
+/* Recorded arena dn (Strata segment shape): ONE dispatch does all `got` experts from
+ * resident arena slabs; slot indices come from a host-updated SSBO (memcpy per visit). */
+static VkPipeline g_pipe_dn_arena; static VkPipelineLayout g_pl_dn_arena; static VkDescriptorSetLayout g_dsl_dn_arena;
+static int dn_arena_ready(void) {
+    if (g_pipe_dn_arena) return 1;
+    VkDescriptorSetLayoutBinding b[5];
+    for (int i = 0; i < 5; ++i) { b[i].binding = (uint32_t) i; b[i].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER; b[i].descriptorCount = 1; b[i].stageFlags = VK_SHADER_STAGE_COMPUTE_BIT; b[i].pImmutableSamplers = NULL; }
+    VkDescriptorSetLayoutCreateInfo li = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
+    li.bindingCount = 5; li.pBindings = b;
+    if (vkCreateDescriptorSetLayout(L.dev, &li, NULL, &g_dsl_dn_arena) != VK_SUCCESS) return 0;
+    VkPushConstantRange r = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 12 };
+    VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
+    pli.setLayoutCount = 1; pli.pSetLayouts = &g_dsl_dn_arena; pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &r;
+    if (vkCreatePipelineLayout(L.dev, &pli, NULL, &g_pl_dn_arena) != VK_SUCCESS) return 0;
+    VkShaderModule sh = load_spv("shaders/q2_0_arena_m.spv");
+    if (sh == VK_NULL_HANDLE) return 0;
+    VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
+    cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
+    cpi.stage.stage = VK_SHADER_STAGE_COMPUTE_BIT; cpi.stage.module = sh; cpi.stage.pName = "main";
+    cpi.layout = g_pl_dn_arena;
+    if (vkCreateComputePipelines(L.dev, VK_NULL_HANDLE, 1, &cpi, NULL, &g_pipe_dn_arena) != VK_SUCCESS) return 0;
+    vkDestroyShaderModule(L.dev, sh, NULL);
+    return 1;
+}
+int wubu_vk_graph_rec_dn_arena(vk_graph_t *g, uint64_t actbuf, uint64_t slotsbuf, uint64_t outbuf, int rows, int n_in, int nblk, int got) {
+    if (!g || !g->cb || !wubu_vk_ready() || !Q20A.ready || rows <= 0 || n_in <= 0 || got <= 0) return 0;
+    if (!dn_arena_ready()) return 0;
+    VkDescriptorSet ds;
+    if (!graph_ds_alloc(g, g_dsl_dn_arena, &ds)) return 0;
+    { VkBuffer bufs[5] = { Q20A.buf, Q20A.buf, (VkBuffer)(uintptr_t) actbuf, (VkBuffer)(uintptr_t) outbuf, (VkBuffer)(uintptr_t) slotsbuf };
+      graph_ds_write(ds, bufs, 5); }
+    struct { uint32_t n_rows, nblk_, n_in_; } pc = { (uint32_t) rows, (uint32_t) nblk, (uint32_t) n_in };
+    vkCmdBindPipeline(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_pipe_dn_arena);
+    vkCmdBindDescriptorSets(g->cb, VK_PIPELINE_BIND_POINT_COMPUTE, g_pl_dn_arena, 0, 1, &ds, 0, NULL);
+    vkCmdPushConstants(g->cb, g_pl_dn_arena, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc);
+    vkCmdDispatch(g->cb, (uint32_t) ((rows + 7) / 8), 1, (uint32_t) got);
+    return 1;
+}
+
 int wubu_vk_graph_rec_dn(vk_graph_t *g, int64_t tid, const void *rows, int ty, int n_rows_total,
                          int n_in, int n_out, int n_exps, uint64_t xq_, uint64_t dxq_, uint64_t outb_,
                          uint64_t expo_)
@@ -6827,7 +6871,7 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
      * no lane mutex) but measured 0.50 tok/s with ~1% logit drift -- the down tensor's
      * synchronous upload at visit start serialized. Revival attempt: dn prefetch on the worker
      * (below) removes that serialization; IN2_MOE_CHAIN_FORCE engages for measurement. */
-    if (!getenv("IN2_MOE_CHAIN_FORCE")) return -14;   /* chain measured ~10% behind the group path at steady state; env-engaged */
+    if (getenv("IN2_NO_MOE_CHAIN_FORCE")) return -14;   /* default engaged (cpu-stinky crash order): one submission per visit */
     /* CTX-NATIVE chain (2026-12-07): gate_up records DEFERRED on this thread's iq_ctx,
      * then act + down append on the SAME command buffer -- one submission, no lane mutex,
      * no host round-trip between legs. Replaces the bolt-on (collect to the host mirror +

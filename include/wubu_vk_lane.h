@@ -84,6 +84,7 @@ int wubu_vk_shortconv(const float *x, int n_tok, int channels, const float *w, i
 int wubu_vk_shortconv_dyn(const float *x, int n_tok, int channels, const float *stat, const float *dyn_proj, const float *dyn_input, int hidden, int n_head, int k, float *out);
 /* GPU q8_0 activation quantise (overhaul): block_q8_0 array out (34B/block). 1=done, 0=declined. */
 int wubu_vk_actq(const float *x, int rows, int n_in, uint8_t *out);
+int wubu_vk_act(const float *gu, const float *sc, int n, int n_exps, int stride, float *out);
 /* Token graph (Strata-shape overhaul): record rmsnorm->sumx->bt once, replay per token.
  * Opaque handle; record pins the tensor entry for the graph lifetime. */
 typedef struct vk_graph_s vk_graph_t;
@@ -175,6 +176,7 @@ int wubu_vk_graph_rec_guact(vk_graph_t *g, int64_t tid, const void *rows, int n_
 /* Graph MoE down (q20 group) record; expo_dn buffer rewritten per replay by caller. */
 int wubu_vk_graph_rec_dense_m(vk_graph_t *g, int64_t tid, const void *rows, int ty, int n_rows_total,
                               int n_in, int n_out, uint64_t x_, uint64_t outb_);
+int wubu_vk_graph_rec_dn_arena(vk_graph_t *g, uint64_t actbuf, uint64_t slotsbuf, uint64_t outbuf, int rows, int n_in, int nblk, int got);
 int wubu_vk_graph_rec_dn(vk_graph_t *g, int64_t tid, const void *rows, int ty, int n_rows_total,
                          int n_in, int n_out, int n_exps, uint64_t xq, uint64_t dxq, uint64_t outb, uint64_t expo);
 /* GPU expert combine: out = sum_k w[k]*dn[k]*dsc (M2). Graph record variant below. */

@@ -1,0 +1,61 @@
+#version 450
+// q2_0_arena_m.comp -- multi-expert arena GEMV: ONE dispatch, z=expert, slot from SSBO (host-updated per visit).
+// expert-cache shape). One dispatch per expert slab; the arena is ONE device buffer and a slab is an offset.
+// Thin format (per slab, built by wubu_vk_q20_arena_fill): [quants: rows*nblk*16B][scales: rows*nblk/2 uint32,
+// two f16 per word, low half = even block]. Total = rows*nblk*18B = exactly the raw GGUF slab size: the pack is a
+// strided memcpy, not a conversion. Arithmetic mirrors q2_0_gemm.comp (value = (q-1)*d, f32 activation).
+#define SPLIT 4
+#define ROWS_PER_WG 8
+layout(local_size_x = SPLIT * ROWS_PER_WG, local_size_y = 1, local_size_z = 1) in;
+layout(set = 0, binding = 0) readonly buffer Aq { uvec4 q[]; };        /* arena quants (offset via push) */
+layout(set = 0, binding = 1) readonly buffer As { uint scw[]; };       /* arena scale words (offset via push) */
+layout(set = 0, binding = 2) readonly buffer Xf { float xf[]; };       /* f32 activation, n_in */
+layout(set = 0, binding = 3) writeonly buffer Yo { float y[]; };       /* output rows at ybase */
+layout(set = 0, binding = 4) readonly buffer Slots { uint slots[]; };  /* arena slot per expert (z = expert) */
+layout(push_constant) uniform PC { uint n_rows; uint nblk; uint n_in; } pc;
+shared float red[ROWS_PER_WG][SPLIT];
+float h2f_(uint h) { /* f16 -> f32 exact: f32 exponent field = f16 field + 112 */
+    uint e = (h >> 10) & 0x1fu;
+    uint m = h & 0x3ffu;
+    uint sign = (h & 0x8000u) << 16;
+    if (e == 0u) {
+        if (m == 0u) return uintBitsToFloat(sign);
+        uint sh = 0u;
+        while ((m & 0x400u) == 0u) { m <<= 1; ++sh; }
+        return uintBitsToFloat(sign | ((113u - sh) << 23) | ((m & 0x3ffu) << 13));
+    }
+    return uintBitsToFloat(sign | ((e + 112u) << 23) | (m << 13));
+}
+void main() {
+    const uint row_in_wg = gl_LocalInvocationID.x / SPLIT;
+    const uint lane      = gl_LocalInvocationID.x % SPLIT;
+    const uint k         = gl_WorkGroupID.z;
+    const uint row       = gl_WorkGroupID.x * ROWS_PER_WG + row_in_wg;
+    if (row >= pc.n_rows) return;
+    const uint slot      = slots[k];
+    const uint qwords    = pc.n_rows * pc.nblk;                    /* uvec4 units per slab quants */
+    const uint sword32   = qwords * 4u + pc.n_rows * (pc.nblk >> 1); /* u32 units per slot */
+    const uint qoff      = slot * (qwords * 9u >> 3);   /* slot_bytes/16 uvec4 stride (incl. scale region) */
+    const uint soff      = slot * sword32 + qwords * 4u;
+    const uint qbase = qoff + row * pc.nblk;         /* uvec4 index */
+    const uint sbase = soff + row * (pc.nblk >> 1);  /* uint32 index into scale region (2 f16/word) */
+    float acc = 0.0;
+    for (uint b = lane; b < pc.nblk; b += SPLIT) {
+        const uvec4 p = q[qbase + b];
+        const uint w = scw[sbase + (b >> 1)];
+        const float d = h2f_((b & 1u) != 0u ? (w >> 16) : (w & 0xffffu));
+        const uint xb = (b << 6);
+        for (uint j = 0u; j < 64u; ++j) {
+            const uint vw = (j < 16u) ? p.x : ((j < 32u) ? p.y : ((j < 48u) ? p.z : p.w));
+            const uint qq = (vw >> (2u * (j & 15u))) & 3u;
+            acc = fma(float(int(qq) - 1) * d, xf[k * pc.n_in + xb + j], acc);
+        }
+    }
+    red[row_in_wg][lane] = acc;
+    barrier();
+    if (lane == 0u) {
+        float s = 0.0;
+        for (uint i = 0u; i < SPLIT; ++i) s += red[row_in_wg][i];
+        y[k * pc.n_rows + row] = s;
+    }
+}

@@ -206,6 +206,7 @@ typedef struct {
     uint64_t hmoein;       /* prep moein buffer handle (cross-graph: seg2 router reads it) */
     vk_graph_t *seg2;      /* device-router segment (IN2_CB_CHAIN) */
     vk_graph_t *prep3, *seg3; /* chained-over-CB variants (lead copy leg; router reads prep3 moein) */
+    vk_graph_t *seg3a; uint32_t *idx3map, *slots3map; int dn_arena3; int64_t down_off3; size_t dn_slab3; const unsigned char *vbase3; /* arena dn leg (Strata segment) */
     int ready3, tried3;
     uint64_t hmoein3;
     int gu_ty;               /* gate_up ggml type baked at build1 (19 IQ1_S / 16 IQ2_XXS) */
@@ -471,6 +472,7 @@ static int in2_moe_cb_build3(gguf_ctx *ctx, const wubu_inkling2_model_t *m, cons
         ? wubu_inkling2_map_ptr_n(ctx, &L->down, (size_t)dn_rows * (size_t)rb_dn) : NULL;
     const int64_t gid = (int64_t)0x9A0000000000LL | (int64_t)(L->gate_up.info->data_offset >> 6);
     if (!gbase || !dbase || grows <= 0 || dn_rows <= 0) return 0;
+    const int arena3 = ((int)L->down.info->ggml_type == 42) && wubu_vk_q20_arena_init(d, DFF);
     float *pm9 = in2_tensor_to_f32(ctx, &L->ffn_post_conv, NULL);
     if (!pm9) return 0;
     float *frq = in2_tensor_to_f32(ctx, &L->ffn_res_q, NULL);
@@ -522,6 +524,8 @@ static int in2_moe_cb_build3(gguf_ctx *ctx, const wubu_inkling2_model_t *m, cons
     float *pW = NULL, *pb = NULL, *pgs = NULL, *pds = NULL, *phin = NULL, *phout = NULL;
     uint64_t hW = 0, hb = 0, hgs = 0, hds = 0, hidx = 0, hwt = 0, hgue = 0, hdne = 0, hesc = 0, hwts = 0, hdx = 0, hdnout = 0, hhin = 0, hhout = 0;
     uint64_t hring9 = 0, hgpb9 = 0, hpm9 = 0, hmo9 = 0;
+    uint64_t hsl3 = 0; uint32_t *psl3 = NULL;
+    vk_graph_t *g3a = NULL; uint64_t hgueA = 0, hescA = 0, hwtsA = 0;
     if (ok) {
         hW = wubu_vk_graph_buf(g3, sizeof(float) * (size_t)NE * d, 1, &pW);
         hb = wubu_vk_graph_buf(g3, sizeof(float) * NE, 1, &pb);
@@ -543,6 +547,8 @@ static int in2_moe_cb_build3(gguf_ctx *ctx, const wubu_inkling2_model_t *m, cons
         hpm9 = wubu_vk_graph_buf(g3, sizeof(float) * 4 * (size_t)d, 1, &ppm9);
         hmo9 = wubu_vk_graph_buf(g3, sizeof(float) * d, 0, NULL);
         ok = hW && hb && hgs && hds && hidx && hwt && hgue && hdne && hesc && hwts && hdx && hdnout && hhin && hhout && hring9 && hgpb9 && hpm9 && hmo9;
+        if (ok && arena3) { hsl3 = wubu_vk_graph_buf(g3, sizeof(uint32_t) * (size_t)TOPK, 1, (float **) &psl3); ok = hsl3 && psl3; }
+        E->slots3map = psl3;
         if (ok) { memset(pring9, 0, sizeof(float) * 4 * (size_t)d); memcpy(ppm9, pm9, sizeof(float) * 4 * (size_t)d); E->gpb9map = (uint32_t *)pgpb9; E->s9pos = 0; }
     }
     if (ok) {
@@ -550,18 +556,56 @@ static int in2_moe_cb_build3(gguf_ctx *ctx, const wubu_inkling2_model_t *m, cons
         if (E->cbias) memcpy(pb, E->cbias, sizeof(float) * NE);
         if (E->gs) memcpy(pgs, E->gs, sizeof(float) * NE);
         if (E->ds) memcpy(pds, E->ds, sizeof(float) * NE);
+        if (ok && arena3) {   /* seg3a: router+expo graph (slot resolve needs ids host-side) */
+            g3a = wubu_vk_graph_new();
+            float *pWA = NULL, *pbA = NULL, *pgsA = NULL, *pdsA = NULL, *pidxA = NULL, *pdumI = NULL, *pdumO = NULL;
+            uint64_t hWA = 0, hbA = 0, hgsA = 0, hdsA = 0, hidxA = 0, hwtA = 0, hdneA = 0, hdumI = 0, hdumO = 0;
+            int oka = g3a != NULL;
+            if (oka) {
+                hWA = wubu_vk_graph_buf(g3a, sizeof(float) * (size_t)NE * d, 1, &pWA);
+                hbA = wubu_vk_graph_buf(g3a, sizeof(float) * NE, 1, &pbA);
+                hgsA = wubu_vk_graph_buf(g3a, sizeof(float) * NE, 1, &pgsA);
+                hdsA = wubu_vk_graph_buf(g3a, sizeof(float) * NE, 1, &pdsA);
+                hidxA = wubu_vk_graph_buf(g3a, sizeof(float) * TOPK, 1, &pidxA);
+                hwtA = wubu_vk_graph_buf(g3a, sizeof(float) * TOPK, 0, NULL);
+                hgueA = wubu_vk_graph_buf(g3a, sizeof(float) * TOPK, 0, NULL);
+                hdneA = wubu_vk_graph_buf(g3a, sizeof(float) * TOPK, 0, NULL);
+                hescA = wubu_vk_graph_buf(g3a, sizeof(float) * TOPK, 0, NULL);
+                hwtsA = wubu_vk_graph_buf(g3a, sizeof(float) * TOPK, 0, NULL);
+                hdumI = wubu_vk_graph_buf(g3a, 16, 1, &pdumI);
+                hdumO = wubu_vk_graph_buf(g3a, 16, 1, &pdumO);
+                oka = hWA && hbA && hgsA && hdsA && hidxA && hwtA && hgueA && hdneA && hescA && hwtsA && hdumI && hdumO;
+            }
+            if (oka) {
+                memcpy(pWA, E->Wr, sizeof(float) * (size_t) NE * d);
+                if (E->cbias) memcpy(pbA, E->cbias, sizeof(float) * NE);
+                if (E->gs) memcpy(pgsA, E->gs, sizeof(float) * NE);
+                if (E->ds) memcpy(pdsA, E->ds, sizeof(float) * NE);
+                oka = wubu_vk_graph_begin(g3a) != 0
+                  && wubu_vk_graph_rec_router(g3a, hmoein, 0, hWA, 0, hbA, 0, hidxA, 0, hwtA, 0, NE, d, TOPK,
+                                              cfg->expert_weights_scale, E->cbias ? 1 : 0) != 0
+                  && (wubu_vk_graph_rec_barrier(g3a), 1)
+                  && wubu_vk_graph_rec_router_expo(g3a, hidxA, 0, hwtA, 0, hgsA, 0, hdsA, 0, hgueA, 0, hdneA, 0, hescA, 0, hwtsA, 0,
+                                                   TOPK, DFF, d, E->gs ? 1 : 0, E->ds ? 1 : 0) != 0
+                  && wubu_vk_graph_end(g3a) != 0;
+                if (oka) wubu_vk_graph_set_io(g3a, pdumI, 16, pdumO, 16);
+            }
+            if (oka) { E->seg3a = g3a; E->idx3map = (uint32_t *) pidxA; }
+            ok = ok && oka;
+        }
         ok = wubu_vk_graph_begin(g3) != 0
-          && wubu_vk_graph_rec_router(g3, hmoein, 0, hW, 0, hb, 0, hidx, 0, hwt, 0, NE, d, TOPK,
-                                      cfg->expert_weights_scale, E->cbias ? 1 : 0) != 0
+          && (arena3 || wubu_vk_graph_rec_router(g3, hmoein, 0, hW, 0, hb, 0, hidx, 0, hwt, 0, NE, d, TOPK,
+                                      cfg->expert_weights_scale, E->cbias ? 1 : 0) != 0)
           && (wubu_vk_graph_rec_barrier(g3), 1)
-          && wubu_vk_graph_rec_router_expo(g3, hidx, 0, hwt, 0, hgs, 0, hds, 0, hgue, 0, hdne, 0, hesc, 0, hwts, 0,
-                                           TOPK, DFF, d, E->gs ? 1 : 0, E->ds ? 1 : 0) != 0
+          && (arena3 || wubu_vk_graph_rec_router_expo(g3, hidx, 0, hwt, 0, hgs, 0, hds, 0, hgue, 0, hdne, 0, hesc, 0, hwts, 0,
+                                           TOPK, DFF, d, E->gs ? 1 : 0, E->ds ? 1 : 0) != 0)
           && (wubu_vk_graph_rec_barrier(g3), 1)
-          && wubu_vk_graph_rec_guact_t(g3, gid, gbase, E->gu_ty, (int)grows, d, TOPK, DFF, hmoein, hesc, hdx, hgue) != 0
+          && wubu_vk_graph_rec_guact_t(g3, gid, gbase, E->gu_ty, (int)grows, d, TOPK, DFF, hmoein, arena3 ? hescA : hesc, hdx, arena3 ? hgueA : hgue) != 0
           && (wubu_vk_graph_rec_barrier(g3), 1)
-          && wubu_vk_graph_rec_dn(g3, (int64_t)L->down.file_offset, dbase, L->down.info->ggml_type, dn_rows, DFF, d, TOPK, hdx, hdx, hdnout, hdne) != 0
+          && (arena3 ? (wubu_vk_graph_rec_dn_arena(g3, hdx, hsl3, hdnout, dn_rows / NE, DFF, DFF / 64, TOPK) != 0)
+                     : (wubu_vk_graph_rec_dn(g3, (int64_t)L->down.file_offset, dbase, L->down.info->ggml_type, dn_rows, DFF, d, TOPK, hdx, hdx, hdnout, hdne) != 0))
           && (wubu_vk_graph_rec_barrier(g3), 1)
-          && wubu_vk_graph_rec_escadd(g3, hdnout, hwts, hhout, TOPK, d, 1.0f) != 0
+          && wubu_vk_graph_rec_escadd(g3, hdnout, arena3 ? hwtsA : hwts, hhout, TOPK, d, 1.0f) != 0
           && (wubu_vk_graph_rec_barrier(g3), 1)
           && wubu_vk_graph_rec_conv_stream_dgp(g3, hhout, hring9, hpm9, hmo9, hgpb9, 4, d, 4) != 0
           && (wubu_vk_graph_rec_barrier(g3), 1)
@@ -573,6 +617,8 @@ static int in2_moe_cb_build3(gguf_ctx *ctx, const wubu_inkling2_model_t *m, cons
     if (getenv("IN2_CB_MOE_DBG")) fprintf(stderr, "[CB3] %s il=%d vvis=%d ok=%d\n", ok ? "built" : "FAIL", il, vvis, ok);
     if (ok) {
         E->prep3 = gp; E->seg3 = g3; E->hmoein3 = hmoein;
+        E->dn_arena3 = arena3; E->down_off3 = (int64_t) L->down.file_offset;
+        E->dn_slab3 = (size_t) (dn_rows / NE) * (size_t) (DFF / 64) * 18u; E->vbase3 = dbase; /* raw Q2_0 slab bytes (per-expert rows) */
         E->msgmap3 = pmsg;
         E->ready3 = 1;
         return 1;
@@ -599,7 +645,39 @@ static int in2_moe_chain3_run(gguf_ctx *ctx, const wubu_inkling2_model_t *m, con
     E->gpb9map[0] = E->s9pos; E->gpb9map[1] = 4;
     { static int _dbg3 = -1; if (_dbg3 < 0) _dbg3 = getenv("IN2_CB_MOE_DBG") ? 1 : 0;
       const int _sp = wubu_vk_graph_submit_io(E->prep3, E->streams_host);
-      const int _ss = _sp && wubu_vk_graph_submit_io(E->seg3, E->moein);
+      int _ss = 0;
+      if (_sp && E->dn_arena3 && E->seg3a && E->idx3map && E->slots3map) {
+          /* Strata-segment slot resolve: seg3a (router) ran behind prep3; read ids,
+           * GPU-pack any misses (one batched CB), write slot SSBO, then fused seg3. */
+          float dum4[4] = {0, 0, 0, 0};
+          _ss = wubu_vk_graph_submit_io(E->seg3a, dum4) && wubu_vk_graph_poll_io(E->seg3a, dum4) == 1;
+          if (_ss) {
+              if (_dbg3) fprintf(stderr, "[CB3A] idx=%u %u %u %u topk=%d\n", E->idx3map[0], E->idx3map[1], E->idx3map[2], E->idx3map[3], E->topk);
+              if (_dbg3) fprintf(stderr, "[CB3A] vbase=%p slab=%zu off=%lld\n", (const void*)E->vbase3, E->dn_slab3, (long long)E->down_off3);
+              int64_t mkeys[8]; const void *mraws[8]; int mk[8], nmiss = 0;
+              for (int k = 0; k < E->topk && k < 8; ++k) {
+                  const uint32_t idx = E->idx3map[k];
+                  const int64_t key = (E->down_off3 << 8) | (int64_t) (idx & 0xffu);
+                  if (wubu_vk_q20_arena_slot(key) < 0 && nmiss < 8) {
+                      mkeys[nmiss] = key; mraws[nmiss] = E->vbase3 + (size_t) idx * E->dn_slab3; mk[nmiss] = k; ++nmiss;
+                  }
+              }
+              int mslots[8]; int filled = 0;
+              if (nmiss > 0 && wubu_vk_q20_arena_fill_batch(mkeys, mraws, nmiss, mslots)) filled = 1;
+              if (_dbg3) fprintf(stderr, "[CB3A] nmiss=%d filled=%d\n", nmiss, filled);
+              for (int k = 0; k < E->topk && k < 8; ++k) {
+                  const uint32_t idx = E->idx3map[k];
+                  const int64_t key = (E->down_off3 << 8) | (int64_t) (idx & 0xffu);
+                  int sl = wubu_vk_q20_arena_slot(key);
+                  if (sl < 0) { _ss = 0; break; }
+                  E->slots3map[k] = (uint32_t) sl;
+              }
+              (void)filled; (void)mk;
+          }
+          _ss = _ss && wubu_vk_graph_submit_io(E->seg3, E->moein);
+      } else {
+          _ss = _sp && wubu_vk_graph_submit_io(E->seg3, E->moein);
+      }
       const int _pl = _ss && wubu_vk_graph_poll_io(E->seg3, moeout) == 1;
       if (_dbg3) fprintf(stderr, "[CB3] run il=%d vvis=%d prep=%d seg=%d poll=%d\n", il, vvis, _sp, _ss, _pl);
       if (_pl) done = 1; }
@@ -608,6 +686,7 @@ static int in2_moe_chain3_run(gguf_ctx *ctx, const wubu_inkling2_model_t *m, con
         (void)wubu_vk_graph_poll_io(E->prep3, E->moein); /* drain prep3 if submitted; harmless if fence already signalled */
     }
     if (!wubu_vk_graph_poll_io(cbE->g, res)) done = 0;
+    if (!done && !getenv("IN2_ALLOW_STINKY_CPU")) { fprintf(stderr, "CRASH(cpu-stinky): chain3 visit declined il=%d vvis=%d -- GPU must complete or die\n", il, vvis); abort(); }
     if (done) ++E->s9pos; else E->s9dead = 1;
     in2_cb_refresh(cbE);
     ++g_visit;
@@ -631,6 +710,7 @@ static int in2_moe_chain3_submit_wt(gguf_ctx *ctx, const wubu_inkling2_model_t *
     in2_moe_cb_t *E = &g_moe_cb[vvis];
     const int d = cfg->d_model;
     if (!E->prep3 || !E->seg3 || !msgs || g_wt_npend >= 128) return 0;
+    if (E->dn_arena3) return 0;   /* arena leg needs the seg3a poll; wt defers polls */
     memcpy(E->msgmap3, msgs + (size_t) 3 * d, sizeof(float) * d);
     E->gpb9map[0] = E->s9pos; E->gpb9map[1] = 4;
     if (!wubu_vk_graph_submit_raw(E->prep3)) return 0;

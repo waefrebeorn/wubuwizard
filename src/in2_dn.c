@@ -297,7 +297,10 @@ in2_moe_path[3]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=3 il=%d\
                   #pragma omp atomic
                   in2_tk_gu += _d1; }
                 for (int i = 0; i < 2 * DFF; ++i) gk[i] *= gsc;
-                in2_expert_act(gk, gk + DFF, DFF, ak);
+                if (!getenv("IN2_ALLOW_STINKY_CPU")) {
+                    float _one = 1.0f;
+                    if (wubu_vk_act(gk, &_one, DFF, 1, 2 * DFF, ak) == 0) { fprintf(stderr, "CRASH(cpu-stinky): gpu act declined il=%d e=%d -- activation must be on GPU\n", il, e); abort(); }
+                } else in2_expert_act(gk, gk + DFF, DFF, ak);
                 { const double _d2 = in2_now() - _kt; _kt = in2_now();
                   #pragma omp atomic
                   in2_tk_act += _d2; }

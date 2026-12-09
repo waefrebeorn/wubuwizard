@@ -10,7 +10,7 @@
 #include <time.h>
 #include "wubu_vk_lane.h"
 
-static double now_us(void){ struct timespec ts; clock_gettime(CLOCK_MONOTONIC,&ts); return ts.tv_sec*1e6+ts.tv_nsec/1e-3; }
+static double now_us(void){ struct timespec ts; clock_gettime(CLOCK_MONOTONIC,&ts); return ts.tv_sec*1e6+ts.tv_nsec*1e-3; }
 
 int main(void){
     if(!wubu_vk_ready()){printf("SKIP vk not ready\n");return 77;}

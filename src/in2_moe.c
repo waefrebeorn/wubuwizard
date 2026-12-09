@@ -1709,7 +1709,7 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
                 { memcpy(g, up_G + (size_t) t * (size_t) up_stride, sizeof(float) * (size_t) up_stride); grp_ok = 1; }
             else
                 {
-                if (getenv("IN2_MOE_CHAIN") && !getenv("IN2_VK_SPLIT") && got > 0 && got <= 8)
+                if (!getenv("IN2_NO_MOE_CHAIN") && !getenv("IN2_VK_SPLIT") && got > 0 && got <= 8)
                     chain_done = in2_moe_chain_visit(ctx, L, idx, got, x + (size_t) t * d, gs, eo, d, DFF);
                 if (getenv("IN2_MOE_CHAIN"))
                     fprintf(stderr, "CHAIN il=%d t=%d got=%d done=%d\n", il, t, got, chain_done);
@@ -1726,10 +1726,10 @@ in2_moe_path[2]++; if (getenv("IN2_REACH")) fprintf(stderr, "REACH lane=2 il=%d\
              * and down projection. Splitting the visit in half is what makes the card's latency invisible instead of eight
              * idle threads -- with IN2_VK_SPLIT unset this is exactly one pass over all `got` experts, as before. */
             /* dn arena (7h): ty42 Q2_0 down slabs resident in the carved arena; resident experts GPU, rest CPU. */
-            const int arena_on = getenv("IN2_DN_ARENA") != NULL && L->down.info && L->down.info->ggml_type == 42 &&
+            const int arena_on = !getenv("IN2_NO_ARENA") && L->down.info && L->down.info->ggml_type == 42 &&
                                  got >= 1 && got <= 8 && wubu_vk_q20_arena_init(d, DFF);
             const int dn_defer = !chain_done && !g_mv_on && !q2b && L->down.info && got >= 1 && got <= 64 &&
-                                   ((getenv("IN2_DN_LANE") != NULL && L->down.info->ggml_type == 40) || arena_on);
+                                   (L->down.info->ggml_type == 40 || arena_on); /* GPU dn default (cpu-stinky crash order) */
             g_dn_defer = dn_defer;
             const in2_moe_xargs xa = { ctx, L, idx, got, d, DFF, q2b, il, (int64_t) t, x, g, act, eo, gs };
             const int card_n = grp_ok ? in2_moe_card_n : 0;
