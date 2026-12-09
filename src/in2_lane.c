@@ -18,6 +18,7 @@
 #include <omp.h>
 #include <immintrin.h>
 #include "wubu_iq2q8.h"
+#include "wubu_vk_gemm_i8.h"   /* fp16 coopmat GEMM (prefill weight-pass accumulation) */
 #include <time.h>
 
 /* Quantised resident GPU GEMV: the GPU reads the model's OWN bytes (Q8_0 / Q6_K) through kernels verified against
@@ -1261,6 +1262,7 @@ static float in2_half_to_float(uint16_t h)
     else f = (sg << 31) | ((e - 15u + 127u) << 23) | (m << 13);
     float out; memcpy(&out, &f, sizeof out); return out;
 }
+/* in2_f32_to_f16: existing RNE converter in wubu_act_quant.c (decl wubu_iq2q8.h). */
 int in2_matvec_quant(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t elem_off,
                      const float *x, int n_out, int n_in, float *y)
 {
@@ -1703,7 +1705,56 @@ gpu_q_skip:;
                                                   (int) n_in, (int) n_out, X, nt, Y))
                         return WUBU_INKLING2_OK;
                     const unsigned char *src = msrc ? msrc : slab8;
-                    if (in2_stream_prefill(8, src, n_out, n_in, X, nt, Y)) { free(slab8); return WUBU_INKLING2_OK; }
+                    /* GEMM PREFILL (2026-12-09, Strata M=8/16 weight-pass lesson): nt>=256 chunks through the
+                     * fp16 cooperative-matrix GEMM -- each weight panel read ONCE per 256-token chunk instead
+                     * of once per token. Panel = dequantized Q8_0 in fp16 (host cache, src-keyed); numerics
+                     * gated by tools/test_gemm_prefill.c (relRMS 2.8e-4 vs exact f32). Mutex-serialized:
+                     * the gemm module has global panel/fence state. Tail (<256) falls to the adapter below.
+                     * Escape: IN2_NO_GEMM_PREFILL=1. */
+                    int nt_gemm_upto = 0;
+                    if (!getenv("IN2_NO_GEMM_PREFILL") && nt >= 256 && n_out >= 64 && (n_in % 32) == 0 && wubu_vk_gemm_f16_ready()) {
+                        static pthread_mutex_t _gemm_mtx = PTHREAD_MUTEX_INITIALIZER;
+                        static uint16_t *_gpanel = NULL; static size_t _gpanel_sz = 0;
+                        static const void *_gkey = NULL; static long _gkr = 0, _gki = 0;
+                        pthread_mutex_lock(&_gemm_mtx);
+                        const size_t need = (size_t) n_out * (size_t) n_in;
+                        if (_gkey != (const void *) src || _gkr != n_out || _gki != n_in || !_gpanel) {
+                            if (!_gpanel || _gpanel_sz < need) { free(_gpanel); _gpanel = malloc(need * 2); _gpanel_sz = need; }
+                            if (_gpanel) {
+                                const in2_q8_0_blk *qb = (const in2_q8_0_blk *) src;
+                                const int nb8 = n_in / 32;
+                                for (int r = 0; r < n_out; ++r)
+                                    for (int b = 0; b < nb8; ++b) {
+                                        const float d = in2_half_to_float(qb[(size_t) r * nb8 + b].d);
+                                        for (int k = 0; k < 32; ++k)
+                                            _gpanel[((size_t) r * n_in) + b * 32 + k] = in2_f32_to_f16((float) qb[(size_t) r * nb8 + b].qs[k] * d);
+                                    }
+                                _gkey = (const void *) src; _gkr = n_out; _gki = n_in;
+                            }
+                        }
+                        int gok = (_gpanel != NULL);
+                        if (gok) {
+                            uint16_t *xt = malloc((size_t) 512 * (size_t) n_in * 2);
+                            float *oc = malloc((size_t) 512 * (size_t) n_out * 4);
+                            if (!xt || !oc) gok = 0;
+                            for (int g = 0; gok && nt - g >= 256; ) {
+                                const int nn = (nt - g >= 512) ? 256 : (nt - g);
+                                for (int t = 0; t < nn; ++t)
+                                    for (int k = 0; k < n_in; ++k)
+                                        xt[(size_t) k * nn + t] = in2_f32_to_f16(X[((size_t) (g + t)) * n_in + k]);
+                                if (!wubu_vk_gemm_f16(_gpanel, xt, n_out, n_in, nn, oc)) { gok = 0; break; }
+                                memcpy(Y + (size_t) g * n_out, oc, (size_t) nn * (size_t) n_out * 4);
+                                nt_gemm_upto = g + nn;
+                                g += nn;
+                            }
+                            free(xt); free(oc);
+                        }
+                        pthread_mutex_unlock(&_gemm_mtx);
+                        if (!gok) nt_gemm_upto = 0;   /* tail path recomputes everything identically */
+                        else if (getenv("IN2_GEMM_DBG")) fprintf(stderr, "GEMM ty8 nt=%d upto=%d n_out=%d n_in=%d\n", nt, nt_gemm_upto, n_out, n_in);
+                    }
+                    if (nt_gemm_upto == nt && nt > 0) { free(slab8); return WUBU_INKLING2_OK; }
+                    if (in2_stream_prefill(8, src, n_out, n_in, X + (size_t) nt_gemm_upto * n_in, nt - nt_gemm_upto, Y + (size_t) nt_gemm_upto * n_out)) { free(slab8); return WUBU_INKLING2_OK; }
                     /* ROWS8: the same owner the experts moved to. wubu_iq_rows(8) is rows_q8_0 -- the integer maddubs
                      * kernel over a q8_0 activation, 32 values per instruction -- where the loop below calls
                      * in2_dot_q8_0_f32 once per row and rebuilds f32 values from the block. Tested opt-in first
@@ -1774,7 +1825,7 @@ gpu_q_skip:;
                          * dispatch at 23.4 us: 4620 dispatches = 0.11 s, not the prefill. Do not size chunks from the old
                          * number; a per-call figure also folds in any upload, which is why an unresident tensor looks
                          * milliseconds while a resident one is tens of microseconds. */
-                        for (int g = 0; g < nt && all; g += 8) {
+                        for (int g = nt_gemm_upto; g < nt && all; g += 8) {
                             const int nn = (nt - g < 8) ? (nt - g) : 8;
                             const int rc = ((q8nt_sig)g_q_fn[9])((long long)sh.file_offset, src,
                                                                  (unsigned long long)rb8 * (unsigned long long)n_out,

@@ -2089,3 +2089,18 @@ per-dispatch GPU attribution (IN2_TS ~ STRATA_VK_TIME_GRAPH); expert gather slab
 routed-expert cache; chain one-submit-per-layer MoE.
 Priority: (1) wire gemm_i8 into batched prefill nt>=8 [fixes race-broken path AND speed],
 (2) decode overlap double-buffering, (3) on-device KV for full visits.
+
+## 2026-12-09 fp16 GEMM prefill wiring (ty8, nt>=256) -- landed, speed-neutral in situ
+Gate tools/test_gemm_prefill.c PASS relRMS 2.8e-4 (Q8_0 panel dequant->fp16, K-major acts,
+vs exact f32; 3 shapes incl 6144x2304x300). Wired in in2_lane.c nt_impl ty8 BEFORE
+in2_stream_prefill (which owned the path): 256-token chunks via wubu_vk_gemm_f16, panel
+cache keyed (src,n_out,n_in), mutex-serialized (gemm module global state), tail -> existing
+stream/adapter/CPU paths. Escape IN2_NO_GEMM_PREFILL=1.
+Measured batched @360w (nt=720): GEMM engaged 169 calls, wall 2m36 vs 2m29 without -- NEUTRAL.
+PHASE_TYPE @360 batched: ty8=10.4s of 154s wall; ~138s is unaccounted fence/graph waits in
+batched mode (spans decline n_tok>1 -> discrete submits). ty8 GEMM slice is bounded ~6%.
+LESSON: batched-prefill cost is submit/fence structure, not matmul math. Next lever for
+prefill = batched spans (recorded forward_batch tape, Strata-style), NOT more matmul kernels.
+Block-scaled i8 GEMM (per-32 scales inside coopmat) remains unbuilt: coopMatPerElementRowNV
+does not resolve for workgroup-scope accumulator in glslang 11.16 (probed 2026-12-09).
+Production decode unchanged: @64 census 35547, canonical text.
