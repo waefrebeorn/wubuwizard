@@ -702,8 +702,8 @@ int wubu_vk_ready(void) {
  * never offers them. Counted in rows*positions so the two sides are directly comparable. */
 long wubu_vk_rows_ty[64];
 static size_t L_res_bytes;
-static size_t L_pool_bytes[2];
-static long g_evict_pool[2];   /* evictions per pool (cyclic-thrash detector) */
+static size_t L_pool_bytes[3]; /* 0 legacy/expert union, 1 dense, 2 expert slabs (2026-12-09) */
+static long g_evict_pool[3];   /* evictions per pool (cyclic-thrash detector) */
 static unsigned long long g_lru_tick;
 static size_t cache_budget(void);
 /* Two-pool residency (llama.cpp MoE-cache lesson: dense weights resident FIRST, experts spill).
@@ -723,13 +723,21 @@ static size_t dense_pool_bytes(void) {
     }
     return d;
 }
+static size_t slab_pool_bytes(void) { /* pool 2: expert slabs (ty42 down), own budget so slab misses can never evict dense entries */
+    static size_t d; static int init;
+    if (!init) { init = 1; const char *ev = getenv("WUBU_VK_SLAB_MB"); d = ev ? (size_t) atoll(ev) * 1024u * 1024u : 0; }
+    return d;
+}
 static size_t pool_budget(int pool) {
     const size_t total = cache_budget();
     const size_t dense = dense_pool_bytes();
+    const size_t slab = slab_pool_bytes();
     if (pool == 1) return dense < total ? dense : total;
-    return total > dense ? total - dense : 0;
+    if (pool == 2) return slab < total ? slab : total;
+    return total > dense + slab ? total - dense - slab : 0;
 }
 static int pool_of_ty(int ty) {
+    if ((ty == 42 || ty == 16 || ty == 17 || ty == 19 || ty == 22) && slab_pool_bytes()) return 2; /* expert slabs (gu IQ types + dn Q2_0): bounded LRU pool, dense untouchable (Strata Phase-3 shape, 2026-12-09) */
     if (!dense_pool_bytes()) return 0;
     /* ty23 (IQ4_XS) stays pool 0: the LM-head entry alone is ~500MB device bytes, which thrashes a
      * 640MB dense pool cyclically against ty8/12/13/14 (measured: 1057 pool-1 evictions, 28.5 s run).
@@ -1654,7 +1662,7 @@ static entry *cache_upload_iq_inner(int64_t id, const void *rows, int ty, int n_
     pthread_mutex_lock(&g_cache_mtx);
     {   entry *hit = cache_get_inner(id);
         if (hit) { hit->lru_tick = ++g_lru_tick; pthread_mutex_unlock(&g_cache_mtx); return hit; } }
-    if (!evict_make_room(wbytes + sbytes, 0)) { pthread_mutex_unlock(&g_cache_mtx); return NULL; }
+    if (!evict_make_room(wbytes + sbytes, pool_of_ty(ty))) { pthread_mutex_unlock(&g_cache_mtx); return NULL; } /* pool 2 for ty42 slabs when enabled (2026-12-09) */
     pthread_mutex_unlock(&g_cache_mtx);
     VkBuffer sw = VK_NULL_HANDLE, sws = VK_NULL_HANDLE;
     VkDeviceMemory swm = VK_NULL_HANDLE, swsm = VK_NULL_HANDLE;
@@ -1718,7 +1726,7 @@ static entry *cache_upload_iq_inner(int64_t id, const void *rows, int ty, int n_
         } }
     if (getenv("IN2_CHAIN_SLAB_DBG") && ty == 42) fprintf(stderr, "PACKDBG id=%lld rows=%d pw0=%08x pw1=%08x ps0=%g\n", (long long) id, n_rows, (unsigned) pw[0], (unsigned) pw[1], (double) ps[0]);
     const double up0 = vk_now();
-    entry *e = stage_finish(id, ty, n_rows, n_in, nb256, sw, swm, sws, swsm, wbytes, sbytes, NULL, 0, async);   /* iq uploads: pool 0 */
+    entry *e = stage_finish(id, ty, n_rows, n_in, nb256, sw, swm, sws, swsm, wbytes, sbytes, NULL, pool_of_ty(ty), async);   /* iq uploads: ty42 slabs -> pool 2 when WUBU_VK_SLAB_MB set */
     L.iq_upload_s += vk_now() - up0;
     if (!e) { pthread_mutex_unlock(&g_cache_mtx); return NULL; }
     e->nb256 = nb256;
@@ -1938,7 +1946,7 @@ int wubu_vk_iq_group(int64_t id, const void *rows, int ty, int n_rows_total, int
         fprintf(stderr, "VKEXPS   ready_calls=%ld ready_inits=%ld state=%d  <-- if inits > 1, ready() is re-initialising per call\n",
                 g_ready_calls, g_ready_inits, L.state);
         fprintf(stderr, "VKEXPS   threads_that_called=%d\n", __builtin_popcountll((unsigned long long) g_lane_threads));
-        fprintf(stderr, "VKEXPS   pools: p0=%.0fMB evict=%ld | p1=%.0fMB evict=%ld (budgets %.0f/%.0f MB)\n", (double) L_pool_bytes[0] / 1e6, g_evict_pool[0], (double) L_pool_bytes[1] / 1e6, g_evict_pool[1], (double) pool_budget(0) / 1e6, (double) pool_budget(1) / 1e6);
+        fprintf(stderr, "VKEXPS   pools: p0=%.0fMB evict=%ld | p1=%.0fMB evict=%ld | p2=%.0fMB evict=%ld (budgets %.0f/%.0f/%.0f MB)\n", (double) L_pool_bytes[0] / 1e6, g_evict_pool[0], (double) L_pool_bytes[1] / 1e6, g_evict_pool[1], (double) L_pool_bytes[2] / 1e6, g_evict_pool[2], (double) pool_budget(0) / 1e6, (double) pool_budget(1) / 1e6, (double) pool_budget(2) / 1e6);
         fprintf(stderr, "VKEXPS   uploads=%ld calls=%ld  <-- uploads ~ calls means the residency cache is thrashing, and each\n"
                         "                 miss re-sends the whole tensor: that is where a 10 ms prologue comes from\n",
                 L.iq_uploads, g_iq_calls);

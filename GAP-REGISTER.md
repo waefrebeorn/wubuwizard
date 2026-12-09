@@ -1253,3 +1253,22 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
   levers in order: (1) GPU-resident experts with pack paid once off-path (37ms/tok MoE
   CPU phase is the whale; pack-on-miss measured catastrophic, see entry above);
   (2) whole-token CB chaining (Strata P3) to remove per-visit waits.
+
+### 2026-12-09 GPU slab-down for ty42 REJECTED in three configurations (measured); pool-2 infra kept default-off
+- Pack cost is NOT the problem: wubu_vk_q20_group first-touch pack+upload 0.9ms/slab,
+  cached dispatch ~30us (tools/test_vk_q20probe). Residency is: packed gu slabs already
+  take 4.4GB (census ty16/17/19/22, 1728 entries) + dense ~1.2-3GB on a 7.5GB budget.
+  (a) slab reserve 1536MB: pool0 starved -> 2368 dense evictions/16tok, 0.83 tok/s.
+  (b) unified expert pool2 3072MB: dense clean but gu+dn churn 22122 evictions/128tok
+      (every evicting upload idles the device in evict_make_room), 1.29 tok/s.
+  (c) shared pool0 + admission (hist>=3, CPU-parallel fallback): 38018 evictions, 0.81 tok/s.
+  Packed entries inflate ~3x raw (gu slab 2.06MB vs ~0.7MB raw); all-slab residency
+  (~9-10GB packed) cannot fit 8GB. Strata's 8GB answer (MODELS.md): hottest experts
+  resident, CPU computes misses from DRAM-resident experts — our default lane3 shape.
+  NOTE provenance correction: Strata 104.7 tok/s = dual-GPU (5080+4060Ti) per PR #6506;
+  mono 8GB Strata-class is ~53-58 tok/s (RTX 2060 SUPER, IQ3_S). The 775/104.7 bar in
+  this register was recorded 2026-12-07 from same-box runs; treat mono-8GB target as ~55.
+- Kept: pool 2 (expert slabs) in wubu_vk_lane.c behind WUBU_VK_SLAB_MB (default 0 =
+  legacy single pool), admission histogram reverted with the slab experiment.
+- Baseline perf (32tok, default): wubu_iq_rows 25.6% (CPU dequant dots), memmove 9.7%,
+  in2_matvec_avx2 3.6%, expm1f 3.1%, cache_upload_iq_inner 2.9%, in2_rel_bias_table 2.2%.
