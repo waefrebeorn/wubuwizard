@@ -1323,7 +1323,8 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
          * IN2_KV_POS lowers it for short-context work. */
         static in2_kv_t boot;
         const char *pz = getenv("IN2_KV_POS");
-        const int ctx  = pz ? atoi(pz) : 1024;
+        const int ctx  = pz ? atoi(pz) : 2048; /* default raised 1024->2048 (2026-12-09): >1024 total
+           positions crashed loud at fullseq attn; attn_win lane cap is 4096 keys. IN2_KV_POS overrides. */
         /* PER-VISIT CAPACITY. IN2_KV_TRACE puts full attention at visits 5,11,17,23,29,35,41,47 only - every other
          * visit is sliding and can never read past cfg->swa_window (1024 in this model). Allocating `ctx` rows for all
          * 72 visits, as this line used to, is what made a long context unaffordable: 72 x 1M x 1024 x 4 B x 2 = 603 GB

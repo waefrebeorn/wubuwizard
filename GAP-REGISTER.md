@@ -2031,3 +2031,9 @@ l2clip_dgp push 20->32B (+tau_alpha,tau_floor,use_tau; tau read only when use_ta
   This is a harness-level (inkling_gen step-0) default; batched fwd remains for probes/spec paths.
 - SEQ prefill also skips LM head on intermediate tokens (IN2_SKIP_HEAD toggle): -187 subs @90-word
   prompt, wall noise-level (33.7s). Kept: correct + saves head reads in principle.
+
+## 2026-12-09 KV ctx default 1024 -> 2048 (+ decline hint)
+- Total positions (prompt+gen) >1024 crashed loud at fullseq attn_win (KV rows NULL past ctx;
+  lane key cap 4096). IN2_KV_POS=4096 verified rc0 on 360-word prompt + 512 gen (2.13 tok/s,
+  gather cost grows with nkey). Default raised to 2048 (~1.1 GB host KV); crash site now prints
+  gp/nkey + the IN2_KV_POS hint before dying. Sliding visits unaffected (swa_window ring).

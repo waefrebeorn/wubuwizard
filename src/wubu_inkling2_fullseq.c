@@ -886,6 +886,7 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
                 Vp = v + (size_t)(jlo - kv_pos0) * (size_t) kdim;
             }
             if (Kp && wubu_vk_attn_win(q + (size_t)t * qdim, Kp, Vp, bias_all + (size_t)t * NH * EXT, sink + (size_t)t * NH, NH, HD, kdim, nkey, NH / NKV, gp, jlo, EXT, attn_out + (size_t)t * qdim)) continue;
+            fprintf(stderr, "attn_win decline il=%d gp=%d nkey=%d kv_ok=%d -- raise IN2_KV_POS (lane key cap 4096)\n", il, gp, nkey, Kp != NULL);
             in2_stinky_die("fullseq:attn_win", il);
         }
     }
