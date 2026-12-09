@@ -1881,6 +1881,9 @@ test_vk_graph_attn2x: tools/test_vk_graph_attn2x.c src/wubu_vk_lane.c src/wb_hiv
 test_vk_elemgate: tools/test_vk_elemgate.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/wubu_dequant_fp4.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/dequant_iq2_xxs.c src/wubu_act_quant.c src/wubu_vk_gemm_i8.c src/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
+test_bt_kquant: tools/test_bt_kquant.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/wubu_dequant_fp4.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/dequant_iq2_xxs.c src/wubu_act_quant.c src/wubu_vk_gemm_i8.c src/wubu_iq_c11.c
+	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan -fopenmp && ./$@
+
 test_matvec_pipe: tools/test_matvec_pipe.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/wubu_dequant_fp4.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/dequant_iq2_xxs.c src/wubu_act_quant.c src/wubu_vk_gemm_i8.c src/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan -fopenmp && ./$@
 

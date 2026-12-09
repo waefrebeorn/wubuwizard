@@ -1978,3 +1978,7 @@ l2clip_dgp push 20->32B (+tau_alpha,tau_floor,use_tau; tau read only when use_ta
   (fixed `else if (!seg2_done)`); (2) rec_gatemul takes plain handles (no offsets) unlike other
   rec ops -- attn_out staged via recorded copy into own buffer.
 - TODO: bt record for K-quant (ty12/13) weights -- investigate rec_bt upload path for Q4_K/Q5_K.
+- Update: il23 corruption root was NOT K-quant bt (tools/test_bt_kquant.c proves ty12/13/14
+  bt_at il23 shapes, rel ~2e-7): seg2 allocated hsx/hsg as 4 floats but rec_sumx writes n/16
+  floats -- OOB shader writes corrupted neighbours (il23 unlucky). Fixed sizes (d/16, qdim/16),
+  restriction lifted, census 38594 @64. LESSON: sumx buffers are n/16 floats, never 4.

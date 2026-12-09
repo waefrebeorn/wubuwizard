@@ -366,9 +366,8 @@ static int in2_seg2_span_record(gguf_ctx *ctx, const wubu_inkling2_model_t *m, c
     int64_t tid_wg = 0, tid_wo = 0; const void *rwg = NULL, *rwo = NULL; int ty_wg = -1, ty_wo = -1;
     if (!full_cb_tid(ctx, &L->wgate, &tid_wg, &rwg, &ty_wg)) return 0;
     if (!full_cb_tid(ctx, &L->wo, &tid_wo, &rwo, &ty_wo)) return 0;
-    /* bt record proven bit-exact only for Q8_0 (8) and Q6_K (14) weights (2026-12-09 SEG2CHK:
-     * il23 Wg ty12/Wo ty13 recorded but computed wrong). K-quant pairs decline to the direct GPU path. */
-    if (!((ty_wg == 8 || ty_wg == 14) && (ty_wo == 8 || ty_wo == 14))) return 0;
+    /* (2026-12-09: an early alloc of 4 floats for hsx/hsg let rec_sumx overrun into neighbours at
+     * il23; bt K-quant correctness itself is proven by tools/test_bt_kquant.c.) */
     seg2_span_t *S = &g_seg2_span[il];
     vk_graph_t *g = wubu_vk_graph_new();
     if (!g) return 0;
@@ -376,10 +375,10 @@ static int in2_seg2_span_record(gguf_ctx *ctx, const wubu_inkling2_model_t *m, c
     const uint64_t hin = wubu_vk_graph_buf(g, sizeof(float) * (size_t) (d + qdim), 1, &S->io_in_map);
     const uint64_t hao = wubu_vk_graph_buf(g, sizeof(float) * (size_t) d, 1, &S->io_out_map);
     const uint64_t hao_in = wubu_vk_graph_buf(g, sizeof(float) * (size_t) qdim, 1, NULL);
-    const uint64_t hsx = wubu_vk_graph_buf(g, sizeof(float) * 4, 1, NULL);
+    const uint64_t hsx = wubu_vk_graph_buf(g, sizeof(float) * (size_t) (d / 16), 1, NULL); /* sumx writes n/16 floats */
     const uint64_t hgate = wubu_vk_graph_buf(g, sizeof(float) * (size_t) qdim, 1, NULL);
     const uint64_t hgated = wubu_vk_graph_buf(g, sizeof(float) * (size_t) qdim, 1, NULL);
-    const uint64_t hsg = wubu_vk_graph_buf(g, sizeof(float) * 4, 1, NULL);
+    const uint64_t hsg = wubu_vk_graph_buf(g, sizeof(float) * (size_t) (qdim / 16), 1, NULL);
     if (!hin || !hao || !hao_in || !hsx || !hgate || !hgated || !hsg || !S->io_in_map || !S->io_out_map) { wubu_vk_graph_free(g); S->g = NULL; return 0; }
     const size_t ao_off = sizeof(float) * (size_t) d;
     int ok = 1;
