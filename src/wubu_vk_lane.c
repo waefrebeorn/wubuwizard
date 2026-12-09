@@ -5158,6 +5158,73 @@ int wubu_vk_sampler(const float *x, int n, float mx, float temp, float minp, flo
     pthread_mutex_unlock(&g_vk_lane_mtx);
     return rc;
 }
+/* Top-k sort arena (topk_sort.comp): bitonic descending sort of sampling weights, all stages
+ * recorded into ONE command buffer (one submit). Padded to pow2 <= 262144 with -inf keys. */
+#define WUBU_TK_ELEMS 262144
+static struct {
+    VkDescriptorSetLayout dsl; VkDescriptorPool pool; VkDescriptorSet ds;
+    VkPipelineLayout pl; VkPipeline pipe;
+    VkBuffer kb, ib; VkDeviceMemory kbm, ibm; float *kp; uint32_t *ip;
+    int ready, failed;
+} TS;
+static int ts_ready(void)
+{
+    if (TS.ready) return 1;
+    if (TS.failed) return 0;
+    if (!wubu_vk_ds_layout(&TS.dsl, 2)) { TS.failed = 1; return 0; }
+    if (!wubu_vk_kernel2("shaders/topk_sort.spv", TS.dsl, 12, &TS.pl, &TS.pipe)) { TS.failed = 1; return 0; }
+    VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 2 };
+    VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
+    dpi.maxSets = 1; dpi.poolSizeCount = 1; dpi.pPoolSizes = &ps;
+    if (vkCreateDescriptorPool(L.dev, &dpi, NULL, &TS.pool) != VK_SUCCESS) { TS.failed = 1; return 0; }
+    if (!wubu_vk_ds_make(TS.pool, TS.dsl, &TS.ds)) { TS.failed = 1; return 0; }
+    const VkMemoryPropertyFlags hp = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+    if (!buf_make((VkDeviceSize) WUBU_TK_ELEMS * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, hp, 1, &TS.kb, &TS.kbm, (void **) &TS.kp) ||
+        !buf_make((VkDeviceSize) WUBU_TK_ELEMS * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, hp, 1, &TS.ib, &TS.ibm, (void **) &TS.ip)) { TS.failed = 1; return 0; }
+    { VkBuffer bufs[2] = { TS.kb, TS.ib }; wubu_vk_ds_pool_set(&TS.pool, TS.dsl, &TS.ds, bufs, 2); }
+    TS.ready = 1;
+    return 1;
+}
+static int wubu_vk_topk_sort_inner(const float *w, int n, uint32_t *idx_out)
+{
+    if (!wubu_vk_ready() || !act_ready() || !ts_ready()) return 0;
+    if (!w || n <= 0 || n > WUBU_TK_ELEMS) return 0;
+    uint32_t np = 1; while (np < (uint32_t) n) np <<= 1;
+    memcpy(TS.kp, w, sizeof(float) * (size_t) n);
+    for (uint32_t i = (uint32_t) n; i < np; ++i) TS.kp[i] = -INFINITY;
+    for (uint32_t i = 0; i < np; ++i) TS.ip[i] = i;
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    vkBeginCommandBuffer(A.cb, &bi);
+    vkCmdBindPipeline(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, TS.pipe);
+    vkCmdBindDescriptorSets(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, TS.pl, 0, 1, &TS.ds, 0, NULL);
+    for (uint32_t k = 2; k <= np; k <<= 1) {
+        for (uint32_t j = k >> 1; j > 0; j >>= 1) {
+            struct { uint32_t k, j, n; } pc = { k, j, np };
+            vkCmdPushConstants(A.cb, TS.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc);
+            vkCmdDispatch(A.cb, (np + 255u) / 256u, 1u, 1u);
+            /* stage barrier: SSBO write -> next dispatch read, same submission */
+            VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
+            mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT;
+            mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
+            vkCmdPipelineBarrier(A.cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+        }
+    }
+    vkEndCommandBuffer(A.cb);
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1; si.pCommandBuffers = &A.cb;
+    vkResetFences(L.dev, 1, &A.fence);
+    ++g_vk_subs; if (vk_submit_locked(&si, A.fence) != VK_SUCCESS) return 0;
+    if (vk_counted_wait(L.dev, 1, &A.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return 0;
+    memcpy(idx_out, TS.ip, sizeof(uint32_t) * (size_t) n);
+    return 1;
+}
+int wubu_vk_topk_sort(const float *w, int n, uint32_t *idx_out)
+{
+    pthread_mutex_lock(&g_vk_lane_mtx);
+    const int rc = wubu_vk_topk_sort_inner(w, n, idx_out);
+    pthread_mutex_unlock(&g_vk_lane_mtx);
+    return rc;
+}
 /* Ring attention arena (attn_ring.comp) */
 static struct {
     VkDescriptorSetLayout dsl; VkDescriptorPool pool; VkDescriptorSet ds;

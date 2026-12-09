@@ -147,6 +147,7 @@ static int pick_cmp_desc(const void *a, const void *b) {
 }
 int wubu_vk_argmax(const float *x, int n, int *out_idx);
 int wubu_vk_sampler(const float *x, int n, float mx, float temp, float minp, float *w_out, float *sum_out);
+int wubu_vk_topk_sort(const float *w, int n, unsigned *idx_out);
 void in2_stinky_die(const char *site, int ty);
 static unsigned long long g_rng = 0;
 static int pick_token(const float *logits, int V)
@@ -172,7 +173,7 @@ static int pick_token(const float *logits, int V)
         const char *ke2 = getenv("IN2_TOP_K");  const int K2 = ke2 ? atoi(ke2) : 0;
         const char *pe2 = getenv("IN2_TOP_P");  const double tp2 = pe2 ? atof(pe2) : 1.0;
         const char *me2 = getenv("IN2_MIN_P");  const double mp2 = me2 ? atof(me2) : 0.0;
-        if (K2 > 0 || (tp2 > 0.0 && tp2 < 1.0)) in2_stinky_die("gen:temp_sampler(top_p/top_k no GPU kernel)", -1);
+        const int use_sort = (K2 > 0 || (tp2 > 0.0 && tp2 < 1.0));   /* GPU bitonic sort path (test_vk_topk PASS); else index-order walk */
         if (!g_rng) { const char *se2 = getenv("IN2_SEED"); g_rng = se2 ? strtoull(se2, NULL, 10) : 0x9E3779B97F4A7C15ULL; }
         int bi = 0;
         if (!wubu_vk_argmax(logits, V, &bi)) in2_stinky_die("gen:temp_sampler(argmax)", -1);
@@ -182,6 +183,22 @@ static int pick_token(const float *logits, int V)
         g_rng ^= g_rng >> 12; g_rng ^= g_rng << 25; g_rng ^= g_rng >> 27;
         double u = (double)((g_rng * 2685821657736338717ULL) >> 11) / 9007199254740992.0;
         u *= (double) sum;
+        if (use_sort) {
+            unsigned *sidx = (unsigned *)malloc(sizeof(unsigned) * (size_t) V);
+            if (!sidx || !wubu_vk_topk_sort(w, V, sidx)) { free(sidx); free(w); in2_stinky_die("gen:temp_sampler(topk_sort)", -1); }
+            int m = V;
+            if (tp2 > 0.0 && tp2 < 1.0) { const double budget = tp2 * (double) sum; double acc = 0.0; int j = 0;
+                while (j < V) { acc += (double) w[sidx[j]]; ++j; if (acc >= budget) break; } m = j; }
+            if (K2 > 0 && K2 < m) m = K2;
+            while (m > 0 && w[sidx[m - 1]] <= 0.0f) --m;   /* zero-weight tail (min_p mask) never sampled */
+            if (m == 0) { free(sidx); free(w); return bi; }
+            double fsum = 0.0; for (int j = 0; j < m; ++j) fsum += (double) w[sidx[j]];
+            double u2 = u / (double) sum * fsum;   /* u was scaled by full sum; rescale to kept mass */
+            double c = 0.0; int ret = (int) sidx[m - 1];
+            for (int j = 0; j < m; ++j) { c += (double) w[sidx[j]]; if (u2 <= c) { ret = (int) sidx[j]; break; } }
+            free(sidx); free(w);
+            return ret;
+        }
         double c = 0.0; int ret = bi;
         for (int i = 0; i < V; ++i) { c += (double) w[i]; if (u <= c) { ret = i; break; } }
         free(w);

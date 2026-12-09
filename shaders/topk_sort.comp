@@ -1,0 +1,27 @@
+// topk_sort.comp -- bitonic sort DESCENDING of (key, idx) pairs over a pow2-padded array.
+// One dispatch per network stage ((k,j) via push constants); the lane records ALL stages into a
+// single command buffer -> one submit. Standard ascending bitonic network with EVERY comparator
+// flipped sorts descending (network symmetry). Tie-break: equal keys -> lower idx first.
+// Parity gate: tools/test_vk_topk.c.
+#version 450
+#extension GL_ARB_separate_shader_objects : enable
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) buffer K { float kk[]; };
+layout(set = 0, binding = 1) buffer I { uint ii[]; };
+layout(push_constant) uniform PC { uint k; uint j; uint n; } pc;
+bool before_desc(float ka, uint ia, float kb, uint ib) {
+    if (ka != kb) return ka > kb;
+    return ia < ib;
+}
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.n) return;
+    uint p = i ^ pc.j;
+    if (p <= i) return;                    /* only the lower index of the pair acts */
+    /* ascending network direction for this pair: ((i & k) == 0). Flipped => descending. */
+    bool desc = ((i & pc.k) == 0u);   /* flipped comparator: larger element goes to the lower index */
+    float ka = kk[i], kb = kk[p];
+    uint ia = ii[i], ib = ii[p];
+    bool swap = desc ? before_desc(kb, ib, ka, ia) : before_desc(ka, ia, kb, ib);
+    if (swap) { kk[i] = kb; kk[p] = ka; ii[i] = ib; ii[p] = ia; }
+}
