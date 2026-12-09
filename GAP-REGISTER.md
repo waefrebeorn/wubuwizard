@@ -1993,8 +1993,9 @@ l2clip_dgp push 20->32B (+tau_alpha,tau_floor,use_tau; tau read only when use_ta
 
 ## 2026-12-09 norm-tag accounting @64 (7811 = 122/tok; tag has leakage, treat as approx)
 - Span coverage (norm tag delta when disabled): prep +2520, step1 +2457, fprep +504, FULL_CB +756,
-  seg2 +0. MSG_CB counter: engages 21/36 in2_messages visits per token (168 @8 tok) -- remaining
-  visits are loop-pass revisits with pos!=0 (span guards require !pos), taking the direct GPU path.
+  seg2 +0. MSG_CB counter: engages 21/token (168 @8 tok) = ALL in2_messages decode calls -- sole caller is
+  the loop-pass site (model.c:413), loop length 21. No declines. (Correction: earlier pos-guard
+  hypothesis was wrong.)
 - Prefill share: norm@8=2043 vs norm@64=7811 -> ~1219 prefill + ~103/tok decode (approx; tag
   leakage via reset semantics means exact attribution needs per-caller counters, not tags).
 - Loop-pass (pos!=0) span coverage is the structural next lever if taken: spans keyed additionally
