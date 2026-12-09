@@ -52,16 +52,12 @@ void wubu_dims_default(void) {
     d.gqa_q_heads  = 16;
     d.gqa_kv_heads = 2;
     d.gqa_head_dim = WUBU_DIMS_DEFAULT_HEAD_DIM;
-    /* conv_dim / key_dim / gqa_kv_dim derived: */
-    d.key_dim = d.ssm_d_state * d.ssm_k_heads;            /* 2048 */
-    d.conv_dim = d.key_dim * 2 + (d.ssm_d_state * d.ssm_v_heads); /* 8192 */
-    d.gqa_kv_dim = d.gqa_kv_heads * d.gqa_head_dim;       /* 512  */
-    d.value_dim = d.ssm_d_state * d.ssm_v_heads;          /* 4096 */
     /* MLA defaults (DeepSeek-V2 style: q_lora=1536, kv_lora=512, rope=64) */
     d.q_lora_rank = 1536;
     d.kv_lora_rank = 512;
     d.rope_head_dim = 64;
-    d.head_dim_full = d.gqa_head_dim + 64;
+    /* key_dim / conv_dim / gqa_kv_dim / value_dim / head_dim_full derived by finalize */
+    wubu_dims_finalize(&d);
     WUBU_DIMS = d;
     wubu_dims_sync_gpu();
 }

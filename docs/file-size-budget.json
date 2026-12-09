@@ -255,6 +255,7 @@
   "include/wubu_inkling2.h": 175,
   "include/wubu_inkling2_kv.h": 100,
   "include/wubu_inkling2_kv_half.h": 14,
+  "include/wubu_inkling2_kv_snap.h": 20,
   "include/wubu_inkling2_mem.h": 23,
   "include/wubu_inkling2_w16.h": 37,
   "include/wubu_integrate.h": 37,
@@ -871,8 +872,10 @@
   "src/wubu_indexer.c": 97,
   "src/wubu_inkling2_fullseq.c": 523,
   "src/wubu_inkling2_fwd.c": 724,
-  "src/wubu_inkling2_kv.c": 695,
+  "src/wubu_inkling2_kv.c": 676,
   "src/wubu_inkling2_kv_half.c": 109,
+  "src/wubu_inkling2_kv_internal.h": 11,
+  "src/wubu_inkling2_kv_snap.c": 145,
   "src/wubu_inkling2_load.c": 540,
   "src/wubu_inkling2_mem.c": 138,
   "src/wubu_inkling2_meta.c": 414,
@@ -2368,5 +2371,5 @@
   "tools/wubu_tokenc.c": 106,
   "tools/wubu_train_cli.c": 613
  },
- "total": 287307
+ "total": 287464
 }

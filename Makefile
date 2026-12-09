@@ -604,7 +604,7 @@ inkling_gen: tools/inkling_gen.c src/wubu_iq2_panel.c src/wubu_q8_dot.c src/wubu
              src/wubu_gguf_tokenizer.c \
              src/wubu_inkling2_fullseq.c \
              src/wubu_inkling2_fwd.c \
-             src/wubu_inkling2_kv.c \
+             src/wubu_inkling2_kv.c src/wubu_inkling2_kv_snap.c \
              src/in2_kv_hier_shadow.c src/wubu_kv_table.c src/wubu_kv_tiers.c src/wubu_kv_dualslot.c src/wubu_kv_semigroup.c \
              src/wubu_inkling2_kv_half.c \
              src/wubu_inkling2_load.c \
@@ -1906,7 +1906,7 @@ test_kv_snap: tools/test_kv_snap.c src/wubu_iq2_panel.c src/wubu_q8_dot.c src/wu
              src/wubu_gguf_tokenizer.c \
              src/wubu_inkling2_fullseq.c \
              src/wubu_inkling2_fwd.c \
-             src/wubu_inkling2_kv.c \
+             src/wubu_inkling2_kv.c src/wubu_inkling2_kv_snap.c \
              src/in2_kv_hier_shadow.c src/wubu_kv_table.c src/wubu_kv_tiers.c src/wubu_kv_dualslot.c src/wubu_kv_semigroup.c \
              src/wubu_inkling2_kv_half.c \
              src/wubu_inkling2_load.c \
