@@ -5909,6 +5909,34 @@ int wubu_vk_graph_rec_attn2_prewo_dgp_snap(vk_graph_t *g, int64_t tid_q, const v
                             kcb_snap, vcb_snap, bib_map, sib_map, 0, NULL, NULL, NULL, 0, NULL, 0, NULL, NULL, 0, 0, NULL, 0, 0, NULL, 0, NULL, NULL, 0, 0, 0);
 }
 
+
+/* Pass-1 snapshot variant with relbias chain in-CB (slice 7i): same as snap but has_relbias
+ * forwarded (bt(wrel)->l2clip->relbias->bib_ sourced from ab_ = rmsnorm(xb_) inside the CB,
+ * removing the host bias table from the engine CB prelude). */
+int wubu_vk_graph_rec_attn2_prewo_dgp_snap_relb(vk_graph_t *g, int64_t tid_q, const void *rows_q, int ty_q,
+                                           int64_t tid_k, const void *rows_k, int ty_k,
+                                           int64_t tid_v, const void *rows_v, int ty_v,
+                                           int64_t tid_o, const void *rows_o, int ty_o, int n_orows,
+                                           const float *norm_w, const float *q_clip, float eps, int n_in,
+                                           int nh, int hd, int nkv, int gp, int cap, int conv_k,
+                                           const float *k_conv_w, const float *v_conv_w,
+                                           const float *K_hist, const float *V_hist,
+                                           const float *bias_host, const float *sink_host,
+                                           const float *kcb_snap, const float *vcb_snap,
+                                           uint64_t xb_in, uint64_t gpb, uint64_t *attn_out_buf,
+                                           float **bib_map, float **sib_map,
+                                           int has_relbias, int64_t tid_wrel, const void *rows_wrel, int ty_wrel,
+                                           int64_t tid_sink, const void *rows_sink, int ty_sink,
+                                           const float *relP, const float *relscale, int drel, int extent, int has_sinkbt)
+{
+    if (!g || g->recorded || !kcb_snap || !vcb_snap) return 0;
+    return graph_attn2_body(g, tid_q, rows_q, ty_q, tid_k, rows_k, ty_k, tid_v, rows_v, ty_v,
+                            tid_o, rows_o, ty_o, n_orows, norm_w, q_clip, eps, n_in,
+                            nh, hd, nkv, gp, cap, conv_k, k_conv_w, v_conv_w,
+                            K_hist, V_hist, bias_host, sink_host, xb_in, NULL, 1, attn_out_buf, 1, gpb,
+                            kcb_snap, vcb_snap, bib_map, sib_map, 0, NULL, NULL, NULL, 0, NULL, 0, NULL, NULL, has_relbias, tid_wrel, rows_wrel, ty_wrel, tid_sink, rows_sink, ty_sink, relP, relscale, drel, extent, has_sinkbt);
+}
+
 /* Message-gated snapshot variant (slice 7g-e): loop passes 2-3. msgsb is a caller-owned
  * mapped graph buffer (4*n_in floats; slots 0-2 used here, rewritten per token).
  * msg_dw/fw/gw are host f32 arrays [3] (borrowed tensors OK: copied at record).

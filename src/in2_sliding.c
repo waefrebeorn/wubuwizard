@@ -147,9 +147,9 @@ static int in2_layer_cb_record(gguf_ctx *ctx, const wubu_inkling2_model_t *m, co
     if (ok && has_msgs) { ok = wubu_vk_graph_rec_attn2_prewo_dgp_snap_msg(g, tid_q, rq, ty_q, tid_k, rk, ty_k, tid_v, rvv, ty_v,
                        tid_wo, rwo, ty_wo, d, an, qcl, eps, d, NH, HD, NKV, pos, EXT, 4, kc, vc, Kh, Vh, zb, zs,
                        kcs, vcs, hxb, hgpb, hmsg, mdw, mfw, mgw, cfg->loop_gate_rank, &ao, &xn0b, &bib, &sib, 0, &xn1b, &xn2b, use_relb, tid_wrel, rwrel, ty_wrel, tid_sink, rsink2, ty_sink, relP, relscale, (3 * HD) / NH, EXT, 0) != 0; /* wide msggate in-CB (2026-12-09); has_sinkbt=0: BF16 sink host-filled */ wubu_vk_graph_rec_barrier(g); }
-    if (ok && !has_msgs) { ok = wubu_vk_graph_rec_attn2_prewo_dgp_snap(g, tid_q, rq, ty_q, tid_k, rk, ty_k, tid_v, rvv, ty_v,
+    if (ok && !has_msgs) { ok = wubu_vk_graph_rec_attn2_prewo_dgp_snap_relb(g, tid_q, rq, ty_q, tid_k, rk, ty_k, tid_v, rvv, ty_v,
                        tid_wo, rwo, ty_wo, d, an, qcl, eps, d, NH, HD, NKV, pos, EXT, 4, kc, vc, Kh, Vh, zb, zs,
-                       kcs, vcs, hxb, hgpb, &ao, &bib, &sib) != 0; wubu_vk_graph_rec_barrier(g); }
+                       kcs, vcs, hxb, hgpb, &ao, &bib, &sib, use_relb, tid_wrel, rwrel, ty_wrel, tid_sink, rsink2, ty_sink, relP, relscale, (3 * HD) / NH, EXT, 0) != 0; wubu_vk_graph_rec_barrier(g); } /* pass-1 relbias in-CB (7i) */
     { const uint64_t hxw = has_msgs ? xn0b : hxn; /* wgate source: slot0 normed input */
       if (ok) { ok = wubu_vk_graph_rec_sumx(g, hxw, 0, hsxn, 0, 1, d) != 0; wubu_vk_graph_rec_barrier(g); }
       if (ok) { ok = wubu_vk_graph_rec_bt(g, tid_wg, rwg, ty_wg, qdim, d, hxw, hsxn, hgr) != 0; wubu_vk_graph_rec_barrier(g); } }
@@ -165,7 +165,7 @@ static int in2_layer_cb_record(gguf_ctx *ctx, const wubu_inkling2_model_t *m, co
     if (!pxb || !out_map || !bib || !sib) { wubu_vk_graph_free(g); return 0; }
     wubu_vk_graph_set_io(g, pxb, sizeof(float) * d, out_map, sizeof(float) * d);
     in2_layer_cb_t *E = &g_layer_cb[vvis];
-    E->g = g; E->hb = phb; E->gpb = pgpb; E->bib = bib; E->sib = sib; E->ring = pring; E->pcb = ppcb; E->ao = ppao; E->gat = ppgat; E->visit = vvis; E->relb = use_relb && has_msgs;
+    E->g = g; E->hb = phb; E->gpb = pgpb; E->bib = bib; E->sib = sib; E->ring = pring; E->pcb = ppcb; E->ao = ppao; E->gat = ppgat; E->visit = vvis; E->relb = use_relb; /* pass-1 + msg passes both in-CB now (7i) */
     E->msgm = has_msgs ? pmsg : NULL;
     if (has_msgs && !E->msgm) { wubu_vk_graph_free(g); return 0; }
     /* post[l] graph (7g-h): residual finish h = res + mo, launched after the host pool (mo moeout-conv).

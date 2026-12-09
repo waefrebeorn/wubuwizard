@@ -1365,3 +1365,14 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
   the multi-position group_u stopgap (historical core dump at 64 positions, capped 8) used by prefill
   batches -- not flipped default on a 1-2% decode gain. Revisit when the multi-position gate_up kernel
   (q2_0_gemm_m-shaped, iq1s_group_m.comp) exists.
+
+### 2026-12-09 slice 7i: pass-1 relbias in-CB (snap_relb wrapper); CB token-identical @128
+- Lane: `wubu_vk_graph_rec_attn2_prewo_dgp_snap_relb` wrapper (has_relbias forwarded, msg args zeroed).
+  Pass-1 ab_ = rmsnorm(xb_) is the same source the chain needs (ds_rn {xb_,wb_,ab_}).
+- Gate `test_vk_graph_prewo_relbias` pass1 leg PASS: attn-vs-prenorm-graph maxabs 0.000e+00 (bit-exact),
+  bias-vs-host-table 8.941e-08. Neighbours (msg/prenorm legs) still PASS.
+- Engine: pass-1 records use snap_relb with use_relb; E->relb = use_relb (no has_msgs condition);
+  host bias table skipped for all CB passes.
+- A/B @128 interleaved x2: CB 8.62/8.75 vs OFF 10.14/10.44 tok/s -- wall unchanged (host table removal
+  ~= added GPU dispatches), BUT CB IDS now TOKEN-IDENTICAL to OFF over 128 tok (previously diverged
+  ~token 10 by the bt-repack class; coherent either way). CB stays default-OFF (slower), now correct-class.

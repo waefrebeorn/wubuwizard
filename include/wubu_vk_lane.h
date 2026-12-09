@@ -182,6 +182,21 @@ int wubu_vk_graph_rec_addvec(vk_graph_t *g, uint64_t ab, uint64_t bb, uint64_t o
 int wubu_vk_graph_rec_copy(vk_graph_t *g, uint64_t sb, uint64_t soff, uint64_t db, uint64_t doff, size_t bytes);
 /* Append-form attn2 stopping before wo (slice 7a): emits attn_out for gatemul; wo via rec_bt. */
 /* Snapshot prewo (slice 7g-c): dgp record with host-filled kcb/vcb ring rows; no hist loop in CB. */
+int wubu_vk_graph_rec_attn2_prewo_dgp_snap_relb(vk_graph_t *g, int64_t tid_q, const void *rows_q, int ty_q,
+                                           int64_t tid_k, const void *rows_k, int ty_k,
+                                           int64_t tid_v, const void *rows_v, int ty_v,
+                                           int64_t tid_o, const void *rows_o, int ty_o, int n_orows,
+                                           const float *norm_w, const float *q_clip, float eps, int n_in,
+                                           int nh, int hd, int nkv, int gp, int cap, int conv_k,
+                                           const float *k_conv_w, const float *v_conv_w,
+                                           const float *K_hist, const float *V_hist,
+                                           const float *bias_host, const float *sink_host,
+                                           const float *kcb_snap, const float *vcb_snap,
+                                           uint64_t xb_in, uint64_t gpb, uint64_t *attn_out_buf,
+                                           float **bib_map, float **sib_map,
+                                           int has_relbias, int64_t tid_wrel, const void *rows_wrel, int ty_wrel,
+                                           int64_t tid_sink, const void *rows_sink, int ty_sink,
+                                           const float *relP, const float *relscale, int drel, int extent, int has_sinkbt);
 int wubu_vk_graph_rec_attn2_prewo_dgp_snap(vk_graph_t *g, int64_t tid_q, const void *rows_q, int ty_q,
                                            int64_t tid_k, const void *rows_k, int ty_k,
                                            int64_t tid_v, const void *rows_v, int ty_v,

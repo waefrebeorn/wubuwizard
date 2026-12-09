@@ -164,6 +164,44 @@ int main(void)
       if(!(md<=2e-3&&nb2==0)) { printf("RESULT FAIL\n"); return 1; }
     }
 
+    /* pass-1 leg (7i): snap_relb graph (rmsnorm+relbias in-CB) vs prenorm graph fed rmsnorm(x) in all slots */
+    { vk_graph_t *g1=wubu_vk_graph_new(); vk_graph_t *g2=wubu_vk_graph_new();
+      float *xb1=NULL,*ob1=NULL,*gpb1=NULL,*xb3=NULL,*ob3=NULL,*gpb3=NULL;
+      uint64_t hxb1=wubu_vk_graph_buf(g1,sizeof(float)*NIN,1,&xb1);
+      uint64_t hob1=wubu_vk_graph_buf(g1,sizeof(float)*QDIM,1,&ob1);
+      uint64_t hgpb1=wubu_vk_graph_buf(g1,8,1,&gpb1);
+      uint64_t hxb3=wubu_vk_graph_buf(g2,sizeof(float)*NIN,1,&xb3);
+      uint64_t hob3=wubu_vk_graph_buf(g2,sizeof(float)*QDIM,1,&ob3);
+      uint64_t hgpb3=wubu_vk_graph_buf(g2,8,1,&gpb3);
+      if(!hxb1||!hob1||!hgpb1||!hxb3||!hob3||!hgpb3||!wubu_vk_graph_begin(g1)||!wubu_vk_graph_begin(g2)){printf("FAIL pass1 new\n");return 1;}
+      uint64_t ao1=0,ao3=0,y0=0,y1h=0,y2h=0; float *bib1=NULL,*sib1=NULL;
+      if(!wubu_vk_graph_rec_attn2_prewo_dgp_snap_relb(g1,TQ,rq,TY,TK,rk,TY,TV,rv,TY,TO,ro,TY,NROWS_O,nw,qcl,1e-5f,NIN,NH,HD,NKV,GP1,CAP,CONVK,kcw,vcw,Kh,Vh,bias,sink,kcb_snap,vcb_snap,hxb1,hgpb1,&ao1,&bib1,&sib1,1,TWREL,rwrel,TY,TSINK,rsink,TY,relP,relscale,DREL2,EXT,1)){printf("FAIL rec pass1\n");return 1;}
+      if(!wubu_vk_graph_rec_attn2_prewo_dgp_snap_msg(g2,TQ,rq,TY,TK,rk,TY,TV,rv,TY,TO,ro,TY,NROWS_O,nw,qcl,1e-5f,NIN,NH,HD,NKV,GP1,CAP,CONVK,kcw,vcw,Kh,Vh,bias,sink,kcb_snap,vcb_snap,hxb3,hgpb3,0,NULL,NULL,NULL,RANK,&ao3,&y0,NULL,NULL,1,&y1h,&y2h,1,TWREL,rwrel,TY,TSINK,rsink,TY,relP,relscale,DREL2,EXT,1)){printf("FAIL rec pass1ref\n");return 1;}
+      if(!wubu_vk_graph_end(g1)||!wubu_vk_graph_end(g2)){printf("FAIL end pass1\n");return 1;}
+      float *aom1=wubu_vk_graph_buf_map(g1,ao1); float *aom3=wubu_vk_graph_buf_map(g2,ao3);
+      float *y0m=wubu_vk_graph_buf_map(g2,y0); float *y1m=wubu_vk_graph_buf_map(g2,y1h); float *y2m=wubu_vk_graph_buf_map(g2,y2h);
+      if(!aom1||!aom3||!y0m||!y1m||!y2m||!bib1){printf("FAIL pass1 maps\n");return 1;}
+      wubu_vk_graph_set_io(g1,xb1,sizeof(float)*NIN,aom1,sizeof(float)*QDIM);
+      wubu_vk_graph_set_io(g2,xb3,sizeof(float)*NIN,aom3,sizeof(float)*QDIM);
+      float *rnx=malloc(sizeof(float)*NIN);
+      if(wubu_vk_rmsnorm(x1,nw,NIN,1e-5f,rnx,1)!=1){printf("FAIL pass1 rn\n");return 1;}
+      memcpy(y0m,rnx,sizeof(float)*NIN); memcpy(y1m,rnx,sizeof(float)*NIN); memcpy(y2m,rnx,sizeof(float)*NIN);
+      *(uint32_t *)gpb1=(uint32_t)GP1; ((uint32_t *)gpb1)[1]=(uint32_t)CAP;
+      *(uint32_t *)gpb3=(uint32_t)GP1; ((uint32_t *)gpb3)[1]=(uint32_t)CAP;
+      float *q1o=malloc(sizeof(float)*QDIM), *q3o=malloc(sizeof(float)*QDIM);
+      if(wubu_vk_graph_replay_io(g1,x1,q1o)!=1||wubu_vk_graph_replay_io(g2,x1,q3o)!=1){printf("FAIL replay pass1\n");return 1;}
+      double md1p=0; int nbp=0; for(int k=0;k<QDIM;k++){double d=fabs((double)q1o[k]-q3o[k]); if(d>md1p)md1p=d; if(!isfinite(q1o[k]))nbp++;}
+      /* bias leg: device bib_ vs host table from rmsnorm(x) */
+      float *rsr=malloc(sizeof(float)*NH*DREL2);
+      if(wubu_vk_matvec(TWREL,rwrel,TY,NH*DREL2,NIN,rnx,rsr)!=1){printf("FAIL pass1 bias mv\n");return 1;}
+      if(wubu_vk_l2clip(rsr,relscale,NH,DREL2,8.0f,1,rsr)!=1){printf("FAIL pass1 bias clip\n");return 1;}
+      float *bref=malloc(sizeof(float)*NH*EXT);
+      for(int h=0;h<NH;h++) for(int dd=0;dd<EXT;dd++){ double acc=0; for(int r2=0;r2<DREL2;r2++) acc+=(double)rsr[h*DREL2+r2]*(double)relP[dd*DREL2+r2]; bref[h*EXT+dd]=(float)acc; }
+      double mdb=0; for(int k=0;k<NH*EXT;k++){double d=fabs((double)bib1[k]-bref[k]); if(d>mdb)mdb=d;}
+      printf("%s pass1-relb gp=%d attn-vs-prenorm maxabs %.3e bias-vs-host %.3e nonfinite=%d\n",(md1p<=2e-3&&mdb<=2e-3&&nbp==0)?"PASS":"FAIL",GP1,md1p,mdb,nbp);
+      if(!(md1p<=2e-3&&mdb<=2e-3&&nbp==0)) { printf("RESULT FAIL\n"); return 1; }
+    }
+
     int fails=0;
     { double m1v=0,m2v=0; int nb=0;
       for(int k=0;k<QDIM;k++){double d=fabs((double)p1[k]-r1[k]); if(d>m1v)m1v=d; d=fabs((double)p2[k]-r2[k]); if(d>m2v)m2v=d; if(!isfinite(p1[k])||!isfinite(p2[k])||!isfinite(r1[k])||!isfinite(r2[k]))nb++;}
