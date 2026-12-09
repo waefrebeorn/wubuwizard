@@ -1787,3 +1787,6 @@ Kernel head (chunked in2_matvec_quant, crash-gated inside) now DEFAULT; IN2_HEAD
 
 ## 2026-12-09 GPU argmax kernel built; greedy pick GPU-or-die
 New shaders/argmax.comp (single-WG strided scan + (val,idx) tree reduction, first-occurrence ties, NaN never wins -- matching CPU scan exactly) + lane arena + gate test_vk_argmax PASS (n=1..201024, ties, NaN). pick_token greedy -> wubu_vk_argmax, decline dies. Temp/top-p/top-k host sampler now dies loudly (no GPU sampler kernel; oracle escape keeps it) -- GPU sampler (probs+top-p prefix on device) is the queued build. Engine correct 3.56 tok/s @128. Remaining: msggate matrix banking, whole-head single-dispatch promotion, GPU sampler, deferred-span submit batching (norms/clips/convs/msg submits ~400/token).
+
+## 2026-12-09 msggate matrices banked resident
+MG banks: 48 exact-size (down,forget,msgp) triples keyed by (ptrs,d,rank,sampled fingerprint), per-bank descriptor sets (pool 49); table-full spills to legacy per-call upload. Gate PASS; engine correct 3.72 tok/s @128 (was 3.55). Remaining speed queue: mixattn per-token submits (48/token), whole-head single-dispatch promotion, norm/clip/conv submit batching via deferred spans, GPU temp sampler.

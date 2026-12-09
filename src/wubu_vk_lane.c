@@ -5743,6 +5743,12 @@ static struct {
     VkBuffer hb, mb, db, fb, gb, ob; VkDeviceMemory hbm, mbm, dbm, fbm, gbm, obm;
     float *hp, *mp, *dp, *fp, *gp_, *op;
     int ready, failed;
+    /* Banked resident matrices: one exact-size triple per (down,forget,msgp) key -- the engine cycles all
+     * 48 layer visits per token, so per-call re-upload (~4.7MB) was the msggate tax. Spill = legacy buffers. */
+    struct { const float *dk, *fk, *gk; int d, rank; uint32_t fpk;
+             VkBuffer db, fb, gb; VkDeviceMemory dbm, fbm, gbm; float *dp, *fp, *gp_;
+             VkDescriptorSet ds; } banks[48];
+    int nbank;
 } MG;
 static int mg_ready(void)
 {
@@ -5752,7 +5758,7 @@ static int mg_ready(void)
     if (!wubu_vk_kernel2("shaders/msggate.spv", MG.dsl, 12, &MG.pl, &MG.pipe)) { MG.failed = 1; return 0; }
     VkDescriptorPoolSize ps = { VK_DESCRIPTOR_TYPE_STORAGE_BUFFER, 6 };
     VkDescriptorPoolCreateInfo dpi = { VK_STRUCTURE_TYPE_DESCRIPTOR_POOL_CREATE_INFO };
-    dpi.maxSets = 1; dpi.poolSizeCount = 1; dpi.pPoolSizes = &ps;
+    dpi.maxSets = 49; dpi.poolSizeCount = 1; dpi.pPoolSizes = &ps;   /* 1 legacy + 48 bank sets */
     if (vkCreateDescriptorPool(L.dev, &dpi, NULL, &MG.pool) != VK_SUCCESS) { MG.failed = 1; return 0; }
     if (!wubu_vk_ds_make(MG.pool, MG.dsl, &MG.ds)) { MG.failed = 1; return 0; }
     const VkMemoryPropertyFlags hp = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
@@ -5773,14 +5779,42 @@ static int wubu_vk_msggate_inner(const float *h, const float *message, const flo
     if (d <= 0 || d > 8192 || rank <= 0 || rank > 512) return 0;
     memcpy(MG.hp, h, sizeof(float) * (size_t) d);
     memcpy(MG.mp, message, sizeof(float) * (size_t) d);
-    memcpy(MG.dp, down, sizeof(float) * (size_t) rank * 2u * (size_t) d);
-    memcpy(MG.fp, forget, sizeof(float) * (size_t) d * (size_t) rank);
-    memcpy(MG.gp_, msgp, sizeof(float) * (size_t) d * (size_t) rank);
+    /* Bank lookup: key = (down,forget,msgp ptrs, d, rank, sampled-content fingerprint). Hit skips the
+     * ~4.7MB matrix re-upload; miss banks exact-size buffers (table full -> legacy spill buffers). */
+    const size_t ndn = (size_t) rank * 2u * (size_t) d, nfr = (size_t) d * (size_t) rank;
+    uint32_t fp_; { uint32_t a,b,c,e; memcpy(&a, down, 4); memcpy(&b, down + ndn - 1, 4); memcpy(&c, forget, 4); memcpy(&e, msgp + nfr - 1, 4); fp_ = a*31u + b*17u + c*101u + e*13u; }
+    VkDescriptorSet use_ds = MG.ds;
+    int bslot = -1;
+    for (int i = 0; i < MG.nbank; ++i) { const typeof(MG.banks[0]) *B = &MG.banks[i];
+        if (B->dk == down && B->fk == forget && B->gk == msgp && B->d == d && B->rank == rank && B->fpk == fp_) { bslot = i; break; } }
+    if (bslot < 0 && MG.nbank < 48) {
+        const VkMemoryPropertyFlags hp = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+        typeof(MG.banks[0]) *B = &MG.banks[MG.nbank];
+        memset(B, 0, sizeof *B);
+        if (buf_make((VkDeviceSize) ndn * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &B->db, &B->dbm, (void **) &B->dp) &&
+            buf_make((VkDeviceSize) nfr * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &B->fb, &B->fbm, (void **) &B->fp) &&
+            buf_make((VkDeviceSize) nfr * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &B->gb, &B->gbm, (void **) &B->gp_) &&
+            wubu_vk_ds_make(MG.pool, MG.dsl, &B->ds)) {
+            memcpy(B->dp, down, sizeof(float) * ndn);
+            memcpy(B->fp, forget, sizeof(float) * nfr);
+            memcpy(B->gp_, msgp, sizeof(float) * nfr);
+            VkBuffer bufs[6] = { MG.hb, MG.mb, B->db, B->fb, B->gb, MG.ob };
+            wubu_vk_ds_pool_set(&MG.pool, MG.dsl, &B->ds, bufs, 6);
+            B->dk = down; B->fk = forget; B->gk = msgp; B->d = d; B->rank = rank; B->fpk = fp_;
+            bslot = MG.nbank++;
+        }
+    }
+    if (bslot >= 0) use_ds = MG.banks[bslot].ds;
+    else {   /* spill: legacy single buffers, per-call upload (correct, slower) */
+        memcpy(MG.dp, down, sizeof(float) * ndn);
+        memcpy(MG.fp, forget, sizeof(float) * nfr);
+        memcpy(MG.gp_, msgp, sizeof(float) * nfr);
+    }
     struct { uint32_t d, rank; float eps; } pc = { (uint32_t) d, (uint32_t) rank, eps };
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     vkBeginCommandBuffer(A.cb, &bi);
     vkCmdBindPipeline(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, MG.pipe);
-    vkCmdBindDescriptorSets(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, MG.pl, 0, 1, &MG.ds, 0, NULL);
+    vkCmdBindDescriptorSets(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, MG.pl, 0, 1, &use_ds, 0, NULL);
     vkCmdPushConstants(A.cb, MG.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc);
     vkCmdDispatch(A.cb, 1u, 1u, 1u);
     vkEndCommandBuffer(A.cb);
