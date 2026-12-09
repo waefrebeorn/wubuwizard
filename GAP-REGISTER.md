@@ -1775,3 +1775,6 @@ in2_sliding attn block -> wubu_vk_attn_win (window-slice semantics match exactly
 
 ## 2026-12-09 full-layer attention GPU-or-die (fullseq)
 Bias tables externalized per token inside the OMP block (head loop skipped, `continue`), serial attn_win loop after: window/stream-base jlo identical to CPU, dist>=EXT guarded in shader (0.0). KV-hier parent mode (IN2_KV_HIER_WIRE) dies loudly -- no GPU parent kernel. nkey>4096 (attn_win limit) dies. Measured correct 4.38 tok/s @128 (speed-neutral: uploads ~ submits saved). Remaining CPU inventory: in2_messages/in2_message_gate (message glue), sampling/argmax + final norm site check, in2_layer.c legacy in2_layer_full (caller check pending -- likely dead like row_dyn), Wo/Wg CPU matvecs in legacy path only.
+
+## 2026-12-09 legacy in2_layer_full (in2_layer.c) crash-gated
+No production callers verified (fwd.c declares it; model.c dispatches in2_layer_full_seq). Entry now dies via in2_stinky_die unless oracle escape -- its CPU matvecs/attn/gate can never silently run. Engine correct rc=0. Remaining CPU inventory: in2_messages + in2_message_gate (loop message glue, called from fwd.c per layer), sampling/argmax in gen path, final-norm/logits head check.

@@ -235,6 +235,9 @@ int in2_layer_full(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_ink
                    int il, float *h, int n_tok, int pos0, const float *blocks, int n_blocks,
                    const float *msgs)
 {
+    /* Legacy full-layer path: NO production callers (fwd.c declares, model.c dispatches in2_layer_full_seq).
+     * Crash unless oracle escape so it can never silently compute on CPU again (same treatment as row_dyn). */
+    in2_stinky_die("layer:in2_layer_full(legacy-dead)", il);
     const wubu_in2_layer_t *L = &m->layer[il];
     const int d = cfg->d_model, NH = cfg->n_head, NKV = cfg->n_kv_head, HD = cfg->head_dim;
     const int qdim = NH * HD, kdim = NKV * HD;
