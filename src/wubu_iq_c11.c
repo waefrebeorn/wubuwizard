@@ -1984,15 +1984,15 @@ static void iq_time_begin(int t, double *t0, int *leaf)
 {
     extern int in2_ty_par __attribute__((weak));
     *leaf = 0; *t0 = 0.0;
-    if (&in2_ty_par && in2_ty_par > 0) return;  /* the parallel region is timed as one span; workers must not add */
-    if (t >= 0 && t < WUBU_TYPE_DOMAIN && (!&in2_ty_depth || in2_ty_depth == 0)) { *t0 = in2_hires_now(); *leaf = 1; }
-    if (&in2_ty_depth) in2_ty_depth++;
+    if (in2_ty_par > 0) return;  /* the parallel region is timed as one span; workers must not add */
+    if (t >= 0 && t < WUBU_TYPE_DOMAIN && in2_ty_depth == 0) { *t0 = in2_hires_now(); *leaf = 1; }
+    in2_ty_depth++;
 }
 static void iq_time_end(int t, double t0, int leaf)
 {
     extern int in2_ty_par __attribute__((weak));
-    if (&in2_ty_par && in2_ty_par > 0 && !leaf) return;  /* nothing was counted on the way in */
-    if (&in2_ty_depth) in2_ty_depth--;
+    if (in2_ty_par > 0 && !leaf) return;  /* nothing was counted on the way in */
+    in2_ty_depth--;
     if (leaf) { in2_ty_sec[t] += in2_hires_now() - t0; in2_ty_calls[t] += 1; }
 }
 
