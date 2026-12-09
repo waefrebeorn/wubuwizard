@@ -3995,7 +3995,11 @@ static struct {
     VkBuffer xb, wb, bb, ib, ob; VkDeviceMemory xbm, wbm, bbm, ibm, obm;
     float *xp, *wp, *bp; int *ip; float *op;
     int ready, failed;
+    /* Banked resident W: 48 layer slots keyed by host ptr (engine cycles all layers per token,
+     * so a single-entry pin thrashes; per-call 1.2-2.4MB re-upload was the router tax). */
+    struct { const float *key; int ne, d; uint32_t fp; } banks[48]; int nbank;   /* fp: sampled-content fingerprint (ptr alone aliases after free+remalloc) */
 } RV;
+#define RV_BANKF (256u * 2304u)   /* floats per bank: max router W this engine uploads (ne<=256, d<=2304) */
 static int rv_ready(void)
 {
     if (RV.ready) return 1;
@@ -4008,7 +4012,7 @@ static int rv_ready(void)
     VkDescriptorSetLayoutCreateInfo li = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_LAYOUT_CREATE_INFO };
     li.bindingCount = 5; li.pBindings = b;
     if (vkCreateDescriptorSetLayout(L.dev, &li, NULL, &RV.dsl) != VK_SUCCESS) { RV.failed = 1; return 0; }
-    VkPushConstantRange r = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 24 };
+    VkPushConstantRange r = { VK_SHADER_STAGE_COMPUTE_BIT, 0, 32 };
     VkPipelineLayoutCreateInfo pli = { VK_STRUCTURE_TYPE_PIPELINE_LAYOUT_CREATE_INFO };
     pli.setLayoutCount = 1; pli.pSetLayouts = &RV.dsl;
     pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &r;
@@ -4031,7 +4035,7 @@ static int rv_ready(void)
     if (vkAllocateDescriptorSets(L.dev, &ai, &RV.ds) != VK_SUCCESS) { RV.failed = 1; return 0; }
     const VkMemoryPropertyFlags hp = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
     if (!buf_make((VkDeviceSize) 8192 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &RV.xb, &RV.xbm, (void **) &RV.xp) ||
-        !buf_make((VkDeviceSize) 256 * 8192 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &RV.wb, &RV.wbm, (void **) &RV.wp) ||
+        !buf_make((VkDeviceSize) 48ull * RV_BANKF * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &RV.wb, &RV.wbm, (void **) &RV.wp) ||
         !buf_make((VkDeviceSize) 256 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &RV.bb, &RV.bbm, (void **) &RV.bp) ||
         !buf_make((VkDeviceSize) 64 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, hp, 1, &RV.ib, &RV.ibm, (void **) &RV.ip) ||
         !buf_make((VkDeviceSize) 64 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, hp, 1, &RV.ob, &RV.obm, (void **) &RV.op)) {
@@ -4052,11 +4056,23 @@ static int rv_ready(void)
 static int wubu_vk_router_inner(const float *x, const float *W, const float *bias, int n_expert, int d_model, int top_k, float scale, int *idx_out, float *w_out)
 {
     if (!wubu_vk_ready() || !act_ready() || !rv_ready()) return 0;
-    if (n_expert <= 0 || n_expert > 256 || d_model <= 0 || d_model > 8192 || top_k <= 0 || top_k > 64) return 0;
+    if (n_expert <= 0 || n_expert > 256 || d_model <= 0 || d_model > 2304 || top_k <= 0 || top_k > 64) return 0;
+    if ((uint32_t) n_expert * (uint32_t) d_model > RV_BANKF) return 0;
     memcpy(RV.xp, x, sizeof(float) * (size_t) d_model);
-    memcpy(RV.wp, W, sizeof(float) * (size_t) n_expert * (size_t) d_model);
     if (bias) memcpy(RV.bp, bias, sizeof(float) * (size_t) n_expert);
-    struct { uint32_t n_expert, d_model, top_k; float scale; uint32_t use_bias; } pc = { (uint32_t) n_expert, (uint32_t) d_model, (uint32_t) top_k, scale, bias ? 1u : 0u };
+    /* Resident bank lookup: hit -> skip the 1.2-2.4MB re-upload; table full -> slot 0 spills (re-uploads same slot).
+     * Key = (ptr, ne, d, sampled-content fingerprint): a bare pointer key false-hits when a freed W's address is
+     * remalloc'd for different weights (test_vk_router k=16 caught exactly that). */
+    const size_t nn_ = (size_t) n_expert * (size_t) d_model;
+    uint32_t fp_; { uint32_t a, b, c; memcpy(&a, W, 4); memcpy(&b, W + nn_ - 1, 4); memcpy(&c, W + nn_ / 2, 4); fp_ = a * 31u + b * 17u + c * 101u; }
+    int rslot = -1;
+    for (int i = 0; i < RV.nbank; ++i) if (RV.banks[i].key == W && RV.banks[i].ne == n_expert && RV.banks[i].d == d_model && RV.banks[i].fp == fp_) { rslot = i; break; }
+    if (rslot < 0) {
+        rslot = (RV.nbank < 48) ? RV.nbank++ : 0;
+        memcpy(RV.wp + (size_t) rslot * RV_BANKF, W, sizeof(float) * nn_);
+        RV.banks[rslot].key = W; RV.banks[rslot].ne = n_expert; RV.banks[rslot].d = d_model; RV.banks[rslot].fp = fp_;
+    }
+    struct { uint32_t n_expert, d_model, top_k; float scale; uint32_t use_bias; uint32_t woff; } pc = { (uint32_t) n_expert, (uint32_t) d_model, (uint32_t) top_k, scale, bias ? 1u : 0u, (uint32_t) rslot * RV_BANKF };
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     vkBeginCommandBuffer(A.cb, &bi);
     vkCmdBindPipeline(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, RV.pipe);

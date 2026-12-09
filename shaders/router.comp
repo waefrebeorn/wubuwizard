@@ -10,7 +10,7 @@ layout(set = 0, binding = 1) buffer W { float w[]; };
 layout(set = 0, binding = 2) buffer B { float bias[]; };
 layout(set = 0, binding = 3) buffer Idx { int idx[]; };
 layout(set = 0, binding = 4) buffer Wt { float wt[]; };
-layout(push_constant) uniform PC { uint n_expert; uint d_model; uint top_k; float scale; uint use_bias; } pc;
+layout(push_constant) uniform PC { uint n_expert; uint d_model; uint top_k; float scale; uint use_bias; uint woff; } pc;
 shared float sh_scores[256];
 shared float sh_adj[256];
 shared int sh_taken[256];
@@ -18,7 +18,7 @@ void main() {
     uint e = gl_LocalInvocationID.x;
     if (e < pc.n_expert) {
         float acc = 0.0;
-        uint base = e * pc.d_model;
+        uint base = pc.woff + e * pc.d_model;
         for (uint i = 0u; i < pc.d_model; ++i) acc += w[base + i] * x[i];
         float s = 1.0 / (1.0 + exp(-acc));
         sh_scores[e] = s;
