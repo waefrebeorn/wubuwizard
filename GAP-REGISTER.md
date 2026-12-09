@@ -1419,3 +1419,18 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
   same shape as KV Share + Index Share. Until a draft head is wired to the ring snapshots and
   acceptance measured, speculative-on-Inkling2 stays unbuilt. Qwen4 MTP (Colibri, proven on box:
   2.38 tok/fwd, 75% accept) blocked separately by batched-verify Q4_0 KV divergence.
+
+### 2026-12-09 CPU profile sweep (user-steered): timer gate + relbias AVX2 landed
+- perf task-clock @256 (fp callgraph): wubu_iq_rows 30% self, clock_gettime 14% children (libgomp
+  spin-wait + vdso; GOMP_SPINCOUNT=0/1000/100000 A/B all neutral -- spin time is not wall),
+  in2_expert_act 7.7% children (expm1f 7.1 + tanhf 3.6), in2_message_gate ~5.5% children,
+  in2_matvec_avx2 5.4%, in2_rel_bias_table 3.0%.
+- FIX 1 (token-identical): in2_now() gated on IN2_PERF (src/in2_probe.c). ~100 accumulator sites
+  called clock_gettime unconditionally per visit. Wall-neutral measured (10.43/10.46 vs ~10.4 base)
+  but removes the call overhead from every hot file path; IN2_PERF output preserved.
+- FIX 2 (+5%, numerics class): in2_rel_bias_table AVX2 float FMA (was scalar double loop,
+  unvectorizable, 786k iter/visit). Interleaved @128 x2: 11.03/11.01 vs dbl 9.37/10.53 tok/s.
+  DEFAULT-ON (escape IN2_RELBIAS_DBL=1) per user CPU-tokens priority; first IDS diff at token 55
+  (known near-tie argmax, same flip point as ACTVEC), GEN_TEXT coherent, nan=0.
+- ACTVEC @512 definitive: 10.88 vs 10.61 (+2.5%), flip@55 -- stays env-gated (smaller than relbias
+  win, same class; revisit combined default decision with longer identity probes).

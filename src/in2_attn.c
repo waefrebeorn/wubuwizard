@@ -276,6 +276,37 @@ void in2_l2_clip(float *x, const float *scale, int n_head, int dim, float thresh
  */
 void in2_rel_bias_table(const float *rel_states, const float *P, int n_head, int d_rel, int extent, float *bias)
 {
+#if defined(__AVX2__) && defined(__FMA__)
+    /* AVX2 float FMA version (2026-12-09 CPU profile: scalar double loop was 3.0% self and
+     * unvectorizable as a double reduction). Float reassociation vs the double form is the
+     * same numerics class as IN2_ACTVEC; env IN2_RELBIAS_DBL=1 restores the double loop. */
+    static int use_dbl = -1;
+    if (use_dbl < 0) use_dbl = getenv("IN2_RELBIAS_DBL") ? 1 : 0;
+    if (!use_dbl) {
+        for (int h = 0; h < n_head; ++h) {
+            const float *rs = rel_states + (size_t)h * d_rel;
+            float *out = bias + (size_t)h * extent;
+            for (int d = 0; d < extent; ++d) {
+                const float *pr = P + (size_t)d * d_rel;
+                __m256 a0 = _mm256_setzero_ps(), a1 = _mm256_setzero_ps();
+                int r = 0;
+                for (; r + 15 < d_rel; r += 16) {
+                    a0 = _mm256_fmadd_ps(_mm256_loadu_ps(pr + r), _mm256_loadu_ps(rs + r), a0);
+                    a1 = _mm256_fmadd_ps(_mm256_loadu_ps(pr + r + 8), _mm256_loadu_ps(rs + r + 8), a1);
+                }
+                float acc = 0.0f;
+                __m256 a = _mm256_add_ps(a0, a1);
+                __m128 s = _mm_add_ps(_mm256_extractf128_ps(a, 0), _mm256_extractf128_ps(a, 1));
+                s = _mm_add_ps(s, _mm_movehl_ps(s, s));
+                s = _mm_add_ss(s, _mm_shuffle_ps(s, s, 1));
+                acc = _mm_cvtss_f32(s);
+                for (; r < d_rel; ++r) acc += rs[r] * pr[r];
+                out[d] = acc;
+            }
+        }
+        return;
+    }
+#endif
     for (int h = 0; h < n_head; ++h) {
         const float *rs = rel_states + (size_t)h * d_rel;
         float *out = bias + (size_t)h * extent;

@@ -157,6 +157,13 @@ void in2_cs_report(void)
  * their sum over 40 layer visits is real. That aliasing produced three contradictory answers from the same span. */
 double in2_now(void)
 {
+    /* Timer gate (2026-12-09 CPU profile): ~100 sites call in2_now() per visit/token for
+     * IN2_PERF accumulators only. When IN2_PERF is unset, return 0 without touching the clock
+     * (clock_gettime showed 14% of task-clock in the profile, incl. callers in spin paths).
+     * All callers are accumulator-shaped (acc += in2_now()-t0); no functional timeouts. */
+    static int in2_timers_on = -1;
+    if (in2_timers_on < 0) in2_timers_on = getenv("IN2_PERF") != NULL ? 1 : 0;
+    if (!in2_timers_on) return 0.0;
 #ifdef _WIN32
     static LARGE_INTEGER freq;
     LARGE_INTEGER c;
