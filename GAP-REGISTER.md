@@ -1121,3 +1121,32 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
   swa_window} rewritten per token; MoE segment stays host-seam (per 7f design); CPU pools
   refreshed from device on any snap/restore/fallback path. Token-identity A/B @128 greedy
   tokens is the ship gate.
+
+### 2026-12-09 slice 7g-d: engine wiring IN2_LAYER_CB (pass-1 visits) + ty18 decline fix
+- Research (ik_llama.cpp Vulkan.md, read 2026-12-08): intentional CPU nodes remain in
+  the graph (MoE experts + embedding input) with batches submitted without a fence and
+  waited once per graph_compute; offload keys on batch*active vs total. Confirms the
+  host-seam-at-MoE shape wired here (steps 8+ unchanged) over whole-token capture.
+- Wired `IN2_LAYER_CB` in src/in2_sliding.c: lazy per-(layer,visit) record of
+  rec_attn2_prewo_dgp_snap + rmsnorm/wgate-bt/gatemul/wo-bt/conv_stream_dgp/addvec in
+  ONE CB (boundary layers omit addvec). Per token: step4 bias/sink host replica into
+  mapped bib_/sib_, mixh via set_io, gp {pos,swa_window} rewrite, pool refresh from
+  device rings (raw+post+g_kv2 conv hist) so CPU pools stay exact for fallback/snap.
+  Pass-1 only (msgs==NULL): passes 2-3 feed three msg-gated inputs the lane body does
+  not model (7g-e). New lane ops: copy_dgp + rec_conv_stream_dgp (device-gp append),
+  bib/sib map-out, wubu_vk_graph_ring_maps. Gate: test_vk_graph_convstream_dgp PASS
+  bit-exact both replays, 24.3 us/op.
+- A/B @128 greedy tokens, same prompt: CB OFF token-identical to pre-wiring binary.
+  CB ON finite+coherent, diverges ~token 10 ("...find your own passion...") — bt
+  K-quant->Q8_0 repack numerics vs engine sym kernels (accepted class since slice 7a,
+  ~1e-4/visit res), NOT token-identical; CB stays default-OFF env opt-in. Speed
+  9.6 vs 9.2 tok/s in back-to-back pair (pass-1 visits only).
+- BUG FOUND+FIXED: il20-22 wq is IQ3_XXS (ty18); bt entry upload packs only
+  ty8/12/13/14/23, so upload produced garbage -> NaN at replay. CB now declines
+  (falls back to immediate) when any of q/k/v/wgate/wo ty is unsupported.
+- Shadow-bisect lesson recorded: comparing CB vs immediate while the immediate also
+  runs corrupts the pool hist (double store_raw) AND double g_visit++ re-records
+  every token, masking replay-state bugs. Bisect with pristine-pool shadow only.
+- Build note: shaders/mul_mm_f16_nv2.spv is tracked prebuilt; this box's
+  glslangValidator rejects GL_NV_cooperative_matrix2 at current target version, so
+  `make -B` on engine targets fails rebuilding it. Restore via git checkout + touch.

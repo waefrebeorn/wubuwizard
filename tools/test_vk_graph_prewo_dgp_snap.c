@@ -87,7 +87,7 @@ int main(void)
     *(uint32_t *)gpbp=(uint32_t)GP1; ((uint32_t *)gpbp)[1]=(uint32_t)CAP; /* gp buffer = {gp,cap} */
     uint64_t ao=0;
     if(!wubu_vk_graph_begin(gp)){printf("FAIL begin p\n");return 1;}
-    if(wubu_vk_graph_rec_attn2_prewo_dgp_snap(gp,TQ,rq,TY,TK,rk,TY,TV,rv,TY,TO,ro,TY,NROWS_O,nw,qcl,1e-5f,NIN,NH,HD,NKV,GP1,CAP,CONVK,kcw,vcw,Kh,Vh,bias,sink,kcb_snap,vcb_snap,hxb,hgpb,&ao)!=1){printf("FAIL rec dgp\n");return 1;}
+    if(wubu_vk_graph_rec_attn2_prewo_dgp_snap(gp,TQ,rq,TY,TK,rk,TY,TV,rv,TY,TO,ro,TY,NROWS_O,nw,qcl,1e-5f,NIN,NH,HD,NKV,GP1,CAP,CONVK,kcw,vcw,Kh,Vh,bias,sink,kcb_snap,vcb_snap,hxb,hgpb,&ao,NULL,NULL)!=1){printf("FAIL rec dgp\n");return 1;}
     wubu_vk_graph_rec_barrier(gp);
     if(wubu_vk_graph_rec_gatemul(gp,ao,hbig,hgat,QDIM)!=1){printf("FAIL gatemul\n");return 1;}
     wubu_vk_graph_rec_barrier(gp);

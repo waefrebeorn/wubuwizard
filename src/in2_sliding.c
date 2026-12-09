@@ -15,6 +15,138 @@
 #include "wubu_vk_lane.h"   /* wubu_vk_bt_defer_* (M2 recording span) */
 #include "wubu_inkling2_kv_hier.h"
 
+
+/* ---- IN2_LAYER_CB (slice 7g-d): per-(layer,visit) replayed CB for the attn segment.
+ * One recorded CB per visit replays at any position: gp {pos,EXT} buffer rewritten per
+ * token, mixh through set_io, bias/sink host tables rewritten per token (step4 stays
+ * host-side: rs/sink are cheap matvecs on xn, and the lane body reads them from mapped
+ * bib_/sib_ buffers). K/V + conv-ring snapshots filled once at record from the CPU
+ * per-visit pools (post rows per slot occupant; raw ring needs only the last-3 tap rows,
+ * older slots are overwritten by bt before ever being read). Pool refresh per token
+ * (raw + post + g_kv2 conv hist) keeps the CPU pools exact for fallback/snap paths.
+ * Pass-1 only (msgs==NULL): passes 2-3 feed three msg-gated inputs the lane body does
+ * not model yet (7g-e). Host seam remains at MoE (step 8+), unchanged. */
+typedef struct { vk_graph_t *g; float *hb, *gpb, *bib, *sib, *ring, *pcb, *ao, *gat; int visit, state; } in2_layer_cb_t;
+static in2_layer_cb_t g_layer_cb[128]; /* state: 0 empty, 1 ready, 2 declined */
+static int in2_cb_tid(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t *tid, const void **rows, int *ty)
+{
+    if (!t || !t->info) return 0;
+    wubu_in2_tensor_t sh = *t;
+    const unsigned char *mp = wubu_inkling2_map_ptr(ctx, &sh);
+    if (!mp) return 0;
+    *tid = (int64_t) t->file_offset; *rows = mp; *ty = (int) t->info->ggml_type;
+    return 1;
+}
+static int in2_layer_cb_record(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
+                               int il, const float *an, int vvis, int pos)
+{
+    const wubu_in2_layer_t *L = &m->layer[il];
+    const int d = cfg->d_model, NH = cfg->n_head, NKV = cfg->n_kv_head, HD = cfg->head_dim;
+    const int qdim = NH * HD, kdim = NKV * HD, EXT = cfg->swa_window;
+    const float eps = cfg->rms_eps;
+    const int boundary = cfg->attn_res_block > 0 && (il % cfg->attn_res_block) == 0;
+    if (EXT <= 0 || !g_kv || !g_kv2 || !an) return 0;
+    int64_t tid_q, tid_k, tid_v, tid_wg, tid_wo;
+    const void *rq = NULL, *rk = NULL, *rvv = NULL, *rwg = NULL, *rwo = NULL;
+    int ty_q = 0, ty_k = 0, ty_v = 0, ty_wg = 0, ty_wo = 0;
+    if (!in2_cb_tid(ctx, &L->wq, &tid_q, &rq, &ty_q)) return 0;
+    if (!in2_cb_tid(ctx, &L->wk, &tid_k, &rk, &ty_k)) return 0;
+    if (!in2_cb_tid(ctx, &L->wv, &tid_v, &rvv, &ty_v)) return 0;
+    if (!in2_cb_tid(ctx, &L->wgate, &tid_wg, &rwg, &ty_wg)) return 0;
+    if (!in2_cb_tid(ctx, &L->wo, &tid_wo, &rwo, &ty_wo)) return 0;
+    /* bt entry upload packs only Q8_0/K-quants/IQ3_S(23); IQ3_XXS(18) wq (il20-22)
+     * uploads garbage -> NaN at replay. Decline CB for unsupported tys (7g-d). */
+    { const int tys5[5] = { ty_q, ty_k, ty_v, ty_wg, ty_wo };
+      for (int i5 = 0; i5 < 5; ++i5) { const int t5 = tys5[i5]; if (!(t5 == 8 || t5 == 12 || t5 == 13 || t5 == 14 || t5 == 23)) return 0; } }
+    float *qcl = in2_tensor_to_f32(ctx, &L->q_clip, NULL);
+    float *kc = in2_tensor_to_f32(ctx, &L->k_conv, NULL);
+    float *vc = in2_tensor_to_f32(ctx, &L->v_conv, NULL);
+    float *pcw = in2_tensor_to_f32(ctx, &L->attn_post_conv, NULL);
+    float *Kh = (float *)calloc((size_t)EXT * kdim, sizeof(float));
+    float *Vh = (float *)calloc((size_t)EXT * kdim, sizeof(float));
+    float *kcs = (float *)calloc((size_t)EXT * kdim, sizeof(float));
+    float *vcs = (float *)calloc((size_t)EXT * kdim, sizeof(float));
+    float *ringh = (float *)calloc((size_t)4 * d, sizeof(float));
+    float *zb = (float *)calloc((size_t)NH * 1024, sizeof(float));
+    float *zs = (float *)calloc((size_t)NH, sizeof(float));
+    if (!qcl || !kc || !vc || !pcw || !Kh || !Vh || !kcs || !vcs || !ringh || !zb || !zs) {
+        free(qcl); free(kc); free(vc); free(pcw); free(Kh); free(Vh); free(kcs); free(vcs); free(ringh); free(zb); free(zs);
+        return 0;
+    }
+    const float *hk = in2_kv_hist_k(g_kv, vvis, 3), *hv = in2_kv_hist_v(g_kv, vvis, 3);
+    for (int j = 0; j < 3; ++j) {
+        const int p = pos - 3 + j;
+        if (p < 0) continue;
+        if (hk) memcpy(Kh + (size_t)(p % EXT) * kdim, hk + (size_t)j * kdim, sizeof(float) * kdim);
+        if (hv) memcpy(Vh + (size_t)(p % EXT) * kdim, hv + (size_t)j * kdim, sizeof(float) * kdim);
+    }
+    { const int r1 = ((pos - 1) % EXT + EXT) % EXT;
+      for (int sl = 0; sl < EXT; ++sl) {
+          const int p = pos - 1 - ((r1 - sl + EXT) % EXT);
+          if (p < 0) continue;
+          const float *kr = in2_kv_k(g_kv, vvis, p);
+          if (kr) memcpy(kcs + (size_t)sl * kdim, kr, sizeof(float) * kdim);
+          const float *vr = in2_kv_v(g_kv, vvis, p);
+          if (vr) memcpy(vcs + (size_t)sl * kdim, vr, sizeof(float) * kdim);
+      } }
+    { const float *hc = in2_kv_hist_k(g_kv2, vvis, 3);
+      for (int j = 0; j < 3; ++j) {
+          const int p = pos - 3 + j;
+          if (p >= 0 && hc) memcpy(ringh + (size_t)(p % 4) * d, hc + (size_t)j * d, sizeof(float) * d);
+      } }
+    vk_graph_t *g = wubu_vk_graph_new();
+    if (!g) { free(qcl); free(kc); free(vc); free(pcw); free(Kh); free(Vh); free(kcs); free(vcs); free(ringh); free(zb); free(zs); return 0; }
+    float *pxb = NULL, *phb = NULL, *pob = NULL, *pgpb = NULL, *pwn = NULL, *pring = NULL, *ppcw = NULL;
+    uint64_t hxb = wubu_vk_graph_buf(g, sizeof(float) * d, 1, &pxb);
+    uint64_t hhb = wubu_vk_graph_buf(g, sizeof(float) * d, 1, &phb);
+    uint64_t hob = wubu_vk_graph_buf(g, sizeof(float) * d, 1, &pob);
+    uint64_t hgpb = wubu_vk_graph_buf(g, 8, 1, &pgpb);
+    uint64_t hwn = wubu_vk_graph_buf(g, sizeof(float) * d, 1, &pwn);
+    uint64_t hring = wubu_vk_graph_buf(g, sizeof(float) * 4 * d, 1, &pring);
+    uint64_t hpw = wubu_vk_graph_buf(g, sizeof(float) * 4 * d, 1, &ppcw);
+    uint64_t hxn = wubu_vk_graph_buf(g, sizeof(float) * d, 0, NULL);
+    uint64_t hsxn = wubu_vk_graph_buf(g, sizeof(float) * (d / 16), 0, NULL);
+    uint64_t hgr = wubu_vk_graph_buf(g, sizeof(float) * qdim, 0, NULL);
+    float *ppgat = NULL;
+    uint64_t hgat = wubu_vk_graph_buf(g, sizeof(float) * qdim, 1, &ppgat);
+    uint64_t hsg = wubu_vk_graph_buf(g, sizeof(float) * (qdim / 16), 0, NULL);
+    float *ppao = NULL;
+    uint64_t hao = wubu_vk_graph_buf(g, sizeof(float) * d, 1, &ppao);
+    float *ppcb = NULL;
+    uint64_t hpcb = wubu_vk_graph_buf(g, sizeof(float) * d, 1, &ppcb);
+    int ok = hxb && hhb && hob && hgpb && hwn && hring && hpw && hxn && hsxn && hgr && hgat && hsg && hao && hpcb;
+    uint64_t ao = 0;
+    float *bib = NULL, *sib = NULL;
+    if (ok) {
+        memcpy(pwn, an, sizeof(float) * d);
+        memcpy(pring, ringh, sizeof(float) * 4 * d);
+        memcpy(ppcw, pcw, sizeof(float) * 4 * d);
+        ((uint32_t *) pgpb)[0] = (uint32_t) pos;
+        ((uint32_t *) pgpb)[1] = (uint32_t) EXT;
+        ok = wubu_vk_graph_begin(g) != 0;
+    }
+    if (ok) { ok = wubu_vk_graph_rec_rmsnorm(g, hxb, 0, hwn, 0, hxn, 0, d, 1, eps, 1) != 0; wubu_vk_graph_rec_barrier(g); }
+    if (ok) { ok = wubu_vk_graph_rec_attn2_prewo_dgp_snap(g, tid_q, rq, ty_q, tid_k, rk, ty_k, tid_v, rvv, ty_v,
+                       tid_wo, rwo, ty_wo, d, an, qcl, eps, d, NH, HD, NKV, pos, EXT, 4, kc, vc, Kh, Vh, zb, zs,
+                       kcs, vcs, hxb, hgpb, &ao, &bib, &sib) != 0; wubu_vk_graph_rec_barrier(g); }
+    if (ok) { ok = wubu_vk_graph_rec_sumx(g, hxn, 0, hsxn, 0, 1, d) != 0; wubu_vk_graph_rec_barrier(g); }
+    if (ok) { ok = wubu_vk_graph_rec_bt(g, tid_wg, rwg, ty_wg, qdim, d, hxn, hsxn, hgr) != 0; wubu_vk_graph_rec_barrier(g); }
+    if (ok) { ok = wubu_vk_graph_rec_gatemul(g, ao, hgr, hgat, qdim) != 0; wubu_vk_graph_rec_barrier(g); }
+    if (ok) { ok = wubu_vk_graph_rec_sumx(g, hgat, 0, hsg, 0, 1, qdim) != 0; wubu_vk_graph_rec_barrier(g); }
+    if (ok) { ok = wubu_vk_graph_rec_bt(g, tid_wo, rwo, ty_wo, d, qdim, hgat, hsg, hao) != 0; wubu_vk_graph_rec_barrier(g); }
+    if (ok) { ok = wubu_vk_graph_rec_conv_stream_dgp(g, hao, hring, hpw, hpcb, hgpb, 4, d, 4) != 0; wubu_vk_graph_rec_barrier(g); }
+    if (ok && !boundary) ok = wubu_vk_graph_rec_addvec(g, hhb, hpcb, hob, d) != 0;
+    if (ok) ok = wubu_vk_graph_end(g) != 0;
+    free(qcl); free(kc); free(vc); free(pcw); free(Kh); free(Vh); free(kcs); free(vcs); free(ringh); free(zb); free(zs);
+    if (!ok) { wubu_vk_graph_free(g); return 0; }
+    float *out_map = boundary ? wubu_vk_graph_buf_map(g, hpcb) : pob;
+    if (!pxb || !out_map || !bib || !sib) { wubu_vk_graph_free(g); return 0; }
+    wubu_vk_graph_set_io(g, pxb, sizeof(float) * d, out_map, sizeof(float) * d);
+    in2_layer_cb_t *E = &g_layer_cb[vvis];
+    E->g = g; E->hb = phb; E->gpb = pgpb; E->bib = bib; E->sib = sib; E->ring = pring; E->pcb = ppcb; E->ao = ppao; E->gat = ppgat; E->visit = vvis;
+    return 1;
+}
+
 int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
                       int il, float *h, int n_tok, int pos0, const float *blocks, int n_blocks,
                       const float *msgs, const int *pos)
@@ -192,6 +324,62 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
     }
 
     if (omp_get_thread_num() == 0) g_q_norm += in2_now() - _qn0;
+    const int vvis = g_visit;
+    int rc = WUBU_INKLING2_OK;
+    float *q = NULL, *k = NULL, *v = NULL, *kt = NULL, *vt = NULL;
+    float *kraw = NULL, *vraw = NULL, *rs_all = NULL, *bias = NULL, *sink = NULL;
+    float *attn_out = NULL, *alpha = NULL, *logits = NULL, *gate = NULL, *ao = NULL, *pc = NULL;
+    float *qcl = NULL, *kc = NULL, *vc = NULL;
+    float *res = NULL;
+    int cb_done = 0;
+    {
+        static int cb_on = -1;
+        if (cb_on < 0) cb_on = getenv("IN2_LAYER_CB") != NULL;
+        const int vvis_cb = g_visit;
+        const int kdim_cb = NKV * HD;
+        const int qdim_cb2 = NH * HD;
+        static unsigned long long cb_il_mask = ~0ULL;
+        if (cb_il_mask == ~0ULL) { const char *_e = getenv("IN2_LAYER_CB_MASK"); const char *_i = getenv("IN2_LAYER_CB_IL"); if (_e) cb_il_mask = strtoull(_e, NULL, 0); else if (_i) cb_il_mask = 1ULL << (atoi(_i) & 63); }
+        if (cb_on && ((cb_il_mask >> (il & 63)) & 1ULL) && n_tok == 1 && !msgs && !pos && g_kv && g_kv2 && vvis_cb >= 0 && vvis_cb < 128) {
+            in2_layer_cb_t *E = &g_layer_cb[vvis_cb];
+            if (E->state == 0) E->state = in2_layer_cb_record(ctx, m, cfg, il, an, vvis_cb, pos0) ? 1 : 2;
+            if (E->state == 1 && E->visit == vvis_cb) {
+                const int DREL2 = (3 * HD) / NH, EXT2 = cfg->swa_window;
+                const float *rcl2 = in2_tensor_borrow(ctx, &L->rel_clip);
+                const float *P2 = in2_tensor_borrow(ctx, &L->rel_bias);
+                float *rs2 = (float *)calloc((size_t)NH * DREL2, sizeof(float));
+                float *sink2 = (float *)calloc((size_t)NH, sizeof(float));
+                float *bias2 = (float *)calloc((size_t)NH * EXT2, sizeof(float));
+                int ok2 = rcl2 && P2 && rs2 && sink2 && bias2;
+                if (ok2 && in2_matvec_nt(ctx, &L->wrel, xn, 1, d, NH * DREL2, rs2) != WUBU_INKLING2_OK) ok2 = 0;
+                if (ok2 && in2_matvec_nt(ctx, &L->sink, xn, 1, d, NH, sink2) != WUBU_INKLING2_OK) ok2 = 0;
+                if (ok2) {
+                    in2_l2_clip(rs2, rcl2, NH, DREL2, 8.0f);
+                    in2_rel_bias_table(rs2, P2, NH, DREL2, EXT2, bias2);
+                    memcpy(E->bib, bias2, sizeof(float) * (size_t)NH * EXT2);
+                    memcpy(E->sib, sink2, sizeof(float) * NH);
+                    memcpy(E->hb, h, sizeof(float) * d);
+                    ((uint32_t *) E->gpb)[0] = (uint32_t) pos0;
+                    ((uint32_t *) E->gpb)[1] = (uint32_t) EXT2;
+                    res = (float *)calloc((size_t)d, sizeof(float));
+                    if (res && wubu_vk_graph_replay_io(E->g, mixh, res) == 1) {
+                        const int slot2 = ((pos0 % EXT2) + EXT2) % EXT2;
+                        float *krm = NULL, *vrm = NULL, *kcm = NULL, *vcm = NULL;
+                        wubu_vk_graph_ring_maps(E->g, &krm, &vrm, &kcm, &vcm);
+                        {
+                        if (krm && vrm) in2_kv_store_raw(g_kv, vvis_cb, krm + (size_t)slot2 * kdim_cb, vrm + (size_t)slot2 * kdim_cb);
+                        if (kcm) in2_kv_store_post_k(g_kv, vvis_cb, pos0, kcm + (size_t)slot2 * kdim_cb);
+                        if (vcm) in2_kv_store_post_v(g_kv, vvis_cb, pos0, vcm + (size_t)slot2 * kdim_cb);
+                        if (E->ring) in2_kv_store_row_k(g_kv2, vvis_cb, E->ring + (size_t)(pos0 % 4) * d); }
+                        ++g_visit;
+                        cb_done = 1;
+                    } else { free(res); res = NULL; }
+                }
+                free(rs2); free(sink2); free(bias2);
+            }
+        }
+    }
+    if (!cb_done) {
     /* 2. q: project, scale+clip per head. */
     const int qdim = NH * HD, kdim = NKV * HD;
     if (il == cfg->loop_core_start && getenv("IN2_DUMP_MSG2")) {
@@ -247,11 +435,10 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
     }
     /* pinned for the whole layer: the store advances g_visit at the end, so attention must not re-read it or it
      * would attend to the next visit's empty rows */
-    const int vvis = g_visit;
     if (il == 6 && getenv("IN2_VTRACE")) fprintf(stderr, "VISIT il=6 vvis=%d pos0=%d ntok=%d\n", vvis, pos0, n_tok);
     if (il == 6) in2_pool_stats("visit");   /* per-visit allocator growth: names the phase, not the theory */
-    float *qcl = in2_tensor_to_f32(ctx, &L->q_clip, NULL);
-    float *q = (float *)calloc((size_t)n_tok * qdim, sizeof(float));
+    qcl = in2_tensor_to_f32(ctx, &L->q_clip, NULL);
+    q = (float *)calloc((size_t)n_tok * qdim, sizeof(float));
     if (!q) { if (DBG) fprintf(stderr, "[L%d] q alloc failed\n", il);
         free(an); free(xn); free(qcl); free(q); return WUBU_INKLING2_ERR_IO; }
     in2_region_tick(2); if (DBG) fprintf(stderr, "[L%d] step2 ok (qcl=%p)\n", il, (void*)qcl);
@@ -339,15 +526,14 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
     /* Wk/Wv used to be materialised here as full float matrices and then never read - the projections call
      * in2_matvec_nt on the tensors directly. At 1024x2304 that is 9.4 MB x 2 per layer visit, ~750 MB of dead
      * memcpy per decode token (and, since neither was in the free list, a leak of the same size). */
-    float *kc = in2_tensor_to_f32(ctx, &L->k_conv, NULL);
-    float *vc = in2_tensor_to_f32(ctx, &L->v_conv, NULL);
-    float *kraw = (float *)calloc((size_t)n_tok * kdim, sizeof(float));
-    float *vraw = (float *)calloc((size_t)n_tok * kdim, sizeof(float));
-    float *kt = (float *)calloc((size_t)n_tok * kdim, sizeof(float));
-    float *vt = (float *)calloc((size_t)n_tok * kdim, sizeof(float));
-    float *k = (float *)calloc((size_t)n_tok * kdim, sizeof(float));
-    float *v = (float *)calloc((size_t)n_tok * kdim, sizeof(float));
-    int rc = WUBU_INKLING2_OK;
+    kc = in2_tensor_to_f32(ctx, &L->k_conv, NULL);
+    vc = in2_tensor_to_f32(ctx, &L->v_conv, NULL);
+    kraw = (float *)calloc((size_t)n_tok * kdim, sizeof(float));
+    vraw = (float *)calloc((size_t)n_tok * kdim, sizeof(float));
+    kt = (float *)calloc((size_t)n_tok * kdim, sizeof(float));
+    vt = (float *)calloc((size_t)n_tok * kdim, sizeof(float));
+    k = (float *)calloc((size_t)n_tok * kdim, sizeof(float));
+    v = (float *)calloc((size_t)n_tok * kdim, sizeof(float));
     if (!kc || !vc || !kraw || !vraw || !kt || !vt || !k || !v) rc = WUBU_INKLING2_ERR_IO;
     extern double in2_wall_now(void);
     const double _kp0 = in2_wall_now();
@@ -463,9 +649,9 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
      * on weights that do not depend on the query. */
     if (DREL * NH != RELW)
         fprintf(stderr, "[L%d] relative width %d does not split evenly over %d heads (DREL=%d)\n", il, RELW, NH, DREL);
-    float *rs_all = (float *)calloc((size_t)n_tok * NH * DREL, sizeof(float));
-    float *bias = (float *)calloc((size_t)NH * EXT, sizeof(float));
-    float *sink = (float *)calloc((size_t)n_tok * NH, sizeof(float));
+    rs_all = (float *)calloc((size_t)n_tok * NH * DREL, sizeof(float));
+    bias = (float *)calloc((size_t)NH * EXT, sizeof(float));
+    sink = (float *)calloc((size_t)n_tok * NH, sizeof(float));
     if (rcl && P && rs_all && bias && sink && rc == WUBU_INKLING2_OK) {
         { const int _dz = (n_tok <= 8) ? wubu_vk_bt_defer_begin() : 0;
           if (in2_matvec_nt(ctx, &L->wrel, xn, n_tok, d, NH * DREL, rs_all) != WUBU_INKLING2_OK) rc = WUBU_INKLING2_ERR_IO;
@@ -492,7 +678,7 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
     TKPH(3);
     /* 5. attention per head. The bias table is token-dependent, so it is recomputed per token; the
      *    loop below therefore walks queries and rebuilds only the distances it needs. */
-    float *attn_out = (float *)calloc((size_t)n_tok * qdim, sizeof(float));
+    attn_out = (float *)calloc((size_t)n_tok * qdim, sizeof(float));
     /* sized for the visible window, not the batch: with a cache n_key = min(pos0+t+1, EXT) and a 1-token step at
      * pos0 = 3 writes four entries into a one-element buffer (that is the silent death on step 1). */
     /* One slice per thread: the head loop is parallel now (heads write disjoint attn_out slices), so the logits/alpha
@@ -504,8 +690,8 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
      * chunks, heading for OOM a few thousand tokens in. The window is the real bound. */
     const size_t key_cap = ((size_t)(EXT > 0 ? EXT : (_maxp + 1)) + (size_t)n_tok + 1u);
     float *lg_all, *al_all;   /* aliases so the parallel body can shadow 'logits'/'alpha' with its own slice */
-    float *alpha = (float *)calloc(key_cap * (size_t)nthreads_attn, sizeof(float));
-    float *logits = (float *)calloc(key_cap * (size_t)nthreads_attn, sizeof(float));
+    alpha = (float *)calloc(key_cap * (size_t)nthreads_attn, sizeof(float));
+    logits = (float *)calloc(key_cap * (size_t)nthreads_attn, sizeof(float));
     lg_all = logits; al_all = alpha;
     if (attn_out && alpha && logits && rc == WUBU_INKLING2_OK) {
         if (g_ap_on < 0) {
@@ -613,8 +799,8 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
     TKPH(4);
     /* 6. gated output projection into its own buffer: h still holds the layer input, which the
      *    residual needs. sigmoid(attn_gate(xn)) * attn_out, then attn_output. */
-    float *gate = (float *)calloc((size_t)n_tok * qdim, sizeof(float));
-    float *ao = (float *)calloc((size_t)n_tok * d, sizeof(float));
+    gate = (float *)calloc((size_t)n_tok * qdim, sizeof(float));
+    ao = (float *)calloc((size_t)n_tok * d, sizeof(float));
     if (gate && ao && rc == WUBU_INKLING2_OK) {
         /* gated output projection: batch the gate across positions, apply sigmoid*attn_out elementwise, then batch
          * attn_output over the gated buffer. attn_output is (qdim, d), so out[o] = sum_u W[o*qdim+u] * gate[u]. */
@@ -691,8 +877,8 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
      *    boundary (il % block_size == 0): the attention output becomes the residual and block_residual
      *    is banked into block_states (a no-op here, single block);
      *    otherwise: residual = block_residual + attention output. */
-    float *pc = in2_tensor_to_f32(ctx, &L->attn_post_conv, NULL);
-    float *res = (float *)calloc((size_t)n_tok * d, sizeof(float));
+    pc = in2_tensor_to_f32(ctx, &L->attn_post_conv, NULL);
+    res = (float *)calloc((size_t)n_tok * d, sizeof(float));
     if (pc && res && rc == WUBU_INKLING2_OK) {
         /* ao is the attention output after the wo projection; the conv below is the 4-tap stream conv. Dump the two
          * separately: attn_gated (pre-wo) is exact on the decode rows while r (= out - ffn_out) is not, so the fault is
@@ -724,6 +910,7 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
                   fwrite(res, sizeof(float), (size_t)n_tok * d, of); fclose(of); }
     }
 
+    }
     TKPH(6);
     /* 8. mlp_input: the same depth mix, one query, over [block_states; residual]. With no banked blocks
      *    it degenerates to an unweighted RMS norm. */

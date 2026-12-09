@@ -182,7 +182,8 @@ int wubu_vk_graph_rec_attn2_prewo_dgp_snap(vk_graph_t *g, int64_t tid_q, const v
                                            const float *K_hist, const float *V_hist,
                                            const float *bias_host, const float *sink_host,
                                            const float *kcb_snap, const float *vcb_snap,
-                                           uint64_t xb_in, uint64_t gpb, uint64_t *attn_out_buf);
+                                           uint64_t xb_in, uint64_t gpb, uint64_t *attn_out_buf,
+                                           float **bib_map, float **sib_map);
 int wubu_vk_graph_rec_attn2_prewo(vk_graph_t *g, int64_t tid_q, const void *rows_q, int ty_q,
                                   int64_t tid_k, const void *rows_k, int ty_k,
                                   int64_t tid_v, const void *rows_v, int ty_v,
@@ -208,6 +209,11 @@ int wubu_vk_graph_rec_l2clip_dgp(vk_graph_t *g, uint64_t xb, uint64_t sb, uint64
                                   int nh, int hd, float thr, int use_scale);
 int wubu_vk_graph_rec_rmsnorm_dgp(vk_graph_t *g, uint64_t xb, uint64_t wb, uint64_t ob, uint64_t gpb,
                                    int n, int rows, float eps, int weighted);
+int wubu_vk_graph_rec_copy_dgp(vk_graph_t *g, uint64_t xb, uint64_t db, uint64_t gpb, int n, int cap);
+void wubu_vk_graph_ring_maps(vk_graph_t *g, float **kraw, float **vraw, float **kcb, float **vcb);
+/* conv_stream with device-gp append slot (slice 7g-d): ringb holds cap rows of raw history. */
+int wubu_vk_graph_rec_conv_stream_dgp(vk_graph_t *g, uint64_t xb, uint64_t ringb, uint64_t wb, uint64_t ob, uint64_t gpb,
+                                      int cap, int channels, int k);
 int wubu_vk_graph_rec_shortconv_ring_dgp_ring(vk_graph_t *g, uint64_t xb, uint64_t wb, uint64_t ob, uint64_t gpb,
                                               int cap, int channels, int k);
 /* Device-gp prewo record (slice 7g-b): same args as rec_attn2_prewo plus caller gp buffer.
