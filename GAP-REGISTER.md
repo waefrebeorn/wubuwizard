@@ -1932,3 +1932,18 @@ l2clip_dgp push 20->32B (+tau_alpha,tau_floor,use_tau; tau read only when use_ta
   per-layer expert dispatch is the peer direction. Our chain = router+union+act+union ~4/layer.
 - Remaining wall gap @64: wall ~12.9s vs wait_wall 7.25s -- host turnaround (submit/wait
   serialization, arena memcpys) is the next lever: deferred fence joins in chain segments.
+
+## 2026-12-09 GPU-or-die sweep: remaining CPU GEMV fallbacks gated; lane thread-safety blocker
+- Found ungated CPU fallbacks in in2_matvec_quant_impl (ty19 IQ1_S :311, ty22 IQ2_S :663,
+  ty16 IQ2_XXS :716, ty19#2 :749, ty23 IQ4_XS :864) and in2_matvec_nt_impl (ty12/18/14/19/16).
+  Flipped Q8 host-lane envs default-on (IN2_IQ1S_Q8/IN2_IQ2_Q8/IN2_I2K_Q8, escapes IN2_NO_*),
+  stinky-die before every CPU gemv_rows. Census unchanged (39098 @64); @512 5.41 tok/s rc0.
+- BLOCKER (prefill nt>1): nt-impl GPU adapters/group lane are NOT concurrent-safe. Binding
+  g_q_fn[8] in nt entry, per-token ty18 iq_group loop, union path, and lane begin->collect mutex
+  ALL produced nondeterministic text under parallel prefill (bisected vs HEAD, deterministic x3).
+  Suspect: mixed global L.act_map vs per-ctx staging in iq_begin_inner (lane.c ~:122-136 in fn).
+  Resolution kept: HEAD binding timing (quant_impl binds), nt-impl gates die only when nt==1
+  (decode), nt>1 prefill exemptions documented at ty12/14/16/18/19 sites.
+- TODO (real fix): make iq lane staging fully thread-local (one act buffer owner), then remove
+  prefill exemptions + bind adapters in nt entry. Perf also showed CPU dots (q6k/q8) hot in
+  prefill only -- same exemption surface.

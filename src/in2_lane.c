@@ -9,6 +9,7 @@
  */
 #define _GNU_SOURCE 1
 #include "in2_fwd_internal.h"
+#include <pthread.h>
 #include "wubu_vk_lane.h"   /* VK_LANE_MAX_ROWS owner */
 #include <stdio.h>
 #include <stdlib.h>
@@ -306,9 +307,10 @@ if (t && t->info && t->info->ggml_type == 19 && n_out > 0 && n_in > 0
                             if (!w19++) fprintf(stderr, "IQ1S-GPU refused rc=%d n_out=%d n_in=%d\n", g_rc, n_out, n_in);
                         }
                     }
-                    if (getenv("IN2_IQ1S_Q8") != NULL &&
+                    if (!getenv("IN2_NO_IQ1S_Q8") &&
                         in2_rows_q8(19, (const void *) msrc, rb19, (int) n_in, (int) n_out, x, y))
                         return WUBU_INKLING2_OK;
+                    in2_stinky_die("in2_lane:iq1s_cpu_gemv", 19); /* GPU-or-die: Q8 lane is default-on */
                     in2_gemv_rows(1, n_in, n_out, rb19, msrc, x, y, in2_dot_iq1s_f32, 19);
                     return WUBU_INKLING2_OK;
                 }
@@ -658,9 +660,10 @@ if (t && t->info && t->info->ggml_type == 19 && n_out > 0 && n_in > 0
                             return WUBU_INKLING2_OK;
                         }
                     }
-                    if (getenv("IN2_IQ2_Q8") != NULL &&
+                    if (!getenv("IN2_NO_IQ2_Q8") &&
                         in2_rows_q8(22, (const void *) src, rb22, (int) n_in, (int) n_out, x, y))
                         return WUBU_INKLING2_OK;
+                    in2_stinky_die("in2_lane:iq2s_cpu_gemv", 22); /* GPU-or-die: Q8 lane is default-on */
                     in2_gemv_rows(1, n_in, n_out, rb22, src, x, y, in2_dot_iq2s_f32, 22);
                     #pragma omp atomic
                     g_t22_dot += omp_get_wtime() - _t22b;
@@ -708,9 +711,10 @@ if (t && t->info && t->info->ggml_type == 19 && n_out > 0 && n_in > 0
                             }
                         }
                     }
-                    if (getenv("IN2_I2K_Q8") != NULL &&
+                    if (!getenv("IN2_NO_I2K_Q8") &&
                         in2_rows_q8(16, (const void *) src, rb16, (int) n_in, (int) n_out, x, y))
                         return WUBU_INKLING2_OK;
+                    in2_stinky_die("in2_lane:iq2xxs_cpu_gemv", 16);
                     in2_gemv_rows(1, n_in, n_out, rb16, src, x, y, in2_dot_iq2_xxs_f32, 16);
                     mv_release(slab16);
                     return WUBU_INKLING2_OK;
@@ -744,6 +748,7 @@ if (t && t->info && t->info->ggml_type == 19 && n_out > 0 && n_in > 0
                     static _Thread_local double tl_ns; static _Thread_local long tl_rows;
                     struct timespec _t0, _t1;
                     if (getenv("IN2_I1TIME")) clock_gettime(CLOCK_MONOTONIC, &_t0);
+                    in2_stinky_die("in2_lane:iq1s_cpu_gemv2", 19);
                     in2_gemv_rows(1, n_in, n_out, rb19, src, x, y, in2_dot_iq1s_f32, 19);
                     if (getenv("IN2_I1TIME")) {
                         clock_gettime(CLOCK_MONOTONIC, &_t1);
@@ -859,6 +864,7 @@ if (t && t->info && t->info->ggml_type == 19 && n_out > 0 && n_in > 0
                         }
                         if (qrc == 0) return WUBU_INKLING2_OK;
                     }
+                    in2_stinky_die("in2_lane:iq4xs_cpu_gemv", 23);
                     in2_gemv_rows(1, n_in, n_out, rb23, src, x, y, in2_dot_iq4_xs_f32, 23);
                     /* A/B on the engine's own bytes: fused kernel against dequantise-then-dot for the same row. If
                      * these disagree the kernel is not reading the layout the rest of the engine reads. */
@@ -1403,6 +1409,10 @@ static int in2_matvec_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t,
                   const float *X, int nt, int n_in, int n_out, float *Y)
 {
     IN2_PH_SCOPE(_ph4, 4);
+    /* NOTE: lane-adapter bindings deliberately NOT mirrored here (2026-12-09): binding g_q_fn[8] in this
+     * entry made ty14 nt take the GPU adapter during parallel prefill and corrupted output
+     * nondeterministically (lane staging is not concurrent-safe; see GAP-REGISTER). HEAD behavior kept:
+     * quant_impl binds them when it runs. */
     /* K-PARITY: check the affine repack (src/wubu_k_repack.c) against the engine's own K-quant dot, per type, with no
      * GPU in the loop. rel ~1e-1 means the repack is wrong and nothing may be wired to it; rel ~1e-7 means the existing
      * int8 kernel can serve these shapes (which is the only reason to build the repack at all). */
@@ -1882,6 +1892,7 @@ gpu_q_skip:;
                         if (all) { free(slab12); return WUBU_INKLING2_OK; }
                     }
                     if (in2_stream_prefill(12, src, n_out, n_in, X, nt, Y)) { free(slab12); return WUBU_INKLING2_OK; }
+                    if (nt == 1) in2_stinky_die("in2_lane:q4k_cpu_gemv", 12); /* nt>1 prefill exemption (lane staging race) */
                     in2_gemv_rows(nt, n_in, n_out, rb12, src, X, Y, in2_dot_q4k_f32, 12);
                     free(slab12);
                     return WUBU_INKLING2_OK;
@@ -1961,13 +1972,18 @@ gpu_q_skip:;
                     /* GPU group lane (slot 8, generated iq3xxs kernel, parity-probed at 1.4e-8 vs this decoder):
                      * decode-position calls only -- prefill keeps the fused CPU dot (0.02 s of wall; per-position
                      * submissions would cost more than the kernel). Decline falls through to the CPU rows. */
-                    if (nt == 1 && getenv("IN2_NO_I3GPU") == NULL && in2_iq_supports(GGML_TYPE_IQ3_XXS)) {
+                    if (getenv("IN2_NO_I3GPU") == NULL && in2_iq_supports(GGML_TYPE_IQ3_XXS)) {
+                        /* nt==1 only (original guard): nt>1 group/union calls corrupt prefill nondeterministically
+                         * (2026-12-09: loop, union, and lane-mutex variants all failed; mixed L.act_map/ctx staging
+                         * in iq_begin_inner is the suspect). Prefill keeps the CPU dot below -- see GAP-REGISTER. */
                         const int idx0 = 0;
-                        if (wubu_vk_iq_group(sh.file_offset, src, GGML_TYPE_IQ3_XXS, n_out, n_in, &idx0, 1, n_out, X, Y)) {
+                        int i3ok = (nt == 1) && wubu_vk_iq_group(sh.file_offset, src, GGML_TYPE_IQ3_XXS, n_out, n_in, &idx0, 1, n_out, X, Y);
+                        if (i3ok) {
                             free(slab18);
                             return WUBU_INKLING2_OK;
                         }
                     }
+                    if (nt == 1) in2_stinky_die("in2_lane:iq3xxs_cpu_gemv", GGML_TYPE_IQ3_XXS); /* nt>1: documented prefill exemption (lane staging race) */
                     in2_gemv_rows(nt, n_in, n_out, rb18, src, X, Y, in2_dot_iq3_xxs_row, GGML_TYPE_IQ3_XXS);
                     free(slab18);
                     return WUBU_INKLING2_OK;
@@ -2089,7 +2105,8 @@ gpu_q_skip:;
                        * limited by the float multiply and shipping this as default would be a regression. Kept because the
                        * kernel is correct and exact, and because the next person should not re-derive that it is no faster. */
                       if (!getenv("IN2_Q6K_Q8") || in2_gemv_q6k_q8(nt, n_in, n_out, rb14, src, X, Y) != 0)
-                          in2_gemv_rows(nt, n_in, n_out, rb14, src, X, Y, in2_dot_q6k_f32, 14);
+                          { if (nt == 1) in2_stinky_die("in2_lane:q6k_cpu_gemv", 14); /* nt>1 prefill: documented exemption (lane staging race, GAP) */
+                            in2_gemv_rows(nt, n_in, n_out, rb14, src, X, Y, in2_dot_q6k_f32, 14); }
                       g_q14_sec += in2_now() - _t14; }
                     free(slab14);
                     return WUBU_INKLING2_OK;
@@ -2599,10 +2616,11 @@ static int in2_matvec_quant_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, i
                      * nt kernel dot_nt_iq2_xxs_1 hoists the grid decode outside its token loop, and the probe
                      * (tools/iq2nt_probe) measures 2.35-2.39x at exact parity for that shape -- so batching only
                      * helps types with a decode to amortise, which is why the q8_0 probe said it did not. */
-                    if (getenv("IN2_IQ1S_Q8") != NULL &&
+                    if (!getenv("IN2_NO_IQ1S_Q8") &&
                         (nt == 1 ? in2_rows_q8(19, (const void *) msrc, rb19, (int) n_in, (int) n_out, X, Y)
                                  : in2_rows_q8_nt(19, (const void *) msrc, rb19, (int) n_in, (int) n_out, X, nt, Y)))
                         return WUBU_INKLING2_OK;
+                    if (nt == 1) in2_stinky_die("in2_lane:iq1snt_cpu_gemv", 19); /* nt>1 prefill exemption */
                     in2_gemv_rows(nt, n_in, n_out, rb19, msrc, X, Y, in2_dot_iq1s_f32, 19);
                     return WUBU_INKLING2_OK;
                 }
@@ -2647,10 +2665,11 @@ static int in2_matvec_quant_nt_impl(gguf_ctx *ctx, const wubu_in2_tensor_t *t, i
                      * trade as IN2_IQ1S_Q8: q8_K activation instead of exact f32, judged by the oracle. */
                     /* The nt == 1 here made my own ternary dead code: the guard required nt == 1 and then tested nt == 1,
                      * so ty16 (the main expert type) never reached the nt kernel even with bucketing enabled. */
-                    if (getenv("IN2_I2K_Q8") != NULL &&
+                    if (!getenv("IN2_NO_I2K_Q8") &&
                         (nt == 1 ? in2_rows_q8(16, (const void *) src, rb2, (int) n_in, (int) n_out, X, Y)
                                  : in2_rows_q8_nt(16, (const void *) src, rb2, (int) n_in, (int) n_out, X, nt, Y)))
                         return WUBU_INKLING2_OK;
+                    if (nt == 1) in2_stinky_die("in2_lane:iq2xxsnt_cpu_gemv", 2); /* nt>1 prefill exemption */
                     in2_gemv_rows(nt, n_in, n_out, rb2, src, X, Y, in2_dot_iq2_xxs_f32, 2);
                     free(slab2);
                     return WUBU_INKLING2_OK;
