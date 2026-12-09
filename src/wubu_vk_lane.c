@@ -6987,7 +6987,7 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
     const size_t slab_w = (size_t) dn_out * (size_t) (n_act / IQ_ELEMS(dn_slot)) * (size_t) IQ_WORDS(dn_slot) * 4u;
     const size_t slab_s = (size_t) dn_out * (size_t) (n_act / IQ_ELEMS(dn_slot)) * (size_t) dn_dstride * 4u;
     int use_gather = 0;
-    if (!dn_bad && getenv("IN2_CHAIN_GATHERDISP") && dn_slot >= 0) {
+    if (!dn_bad && !getenv("IN2_NO_CHAIN_GATHERDISP") && dn_slot >= 0) {
         const size_t need_w = slab_w * (size_t) ned, need_s = slab_s * (size_t) ned;
         if (need_w > cx->dng_cap) {
             if (cx->dng_w) { vkDestroyBuffer(L.dev, cx->dng_w, NULL); vkFreeMemory(L.dev, cx->dng_wm, NULL); cx->dng_w = VK_NULL_HANDLE; }
