@@ -1982,3 +1982,5 @@ l2clip_dgp push 20->32B (+tau_alpha,tau_floor,use_tau; tau read only when use_ta
   bt_at il23 shapes, rel ~2e-7): seg2 allocated hsx/hsg as 4 floats but rec_sumx writes n/16
   floats -- OOB shader writes corrupted neighbours (il23 unlucky). Fixed sizes (d/16, qdim/16),
   restriction lifted, census 38594 @64. LESSON: sumx buffers are n/16 floats, never 4.
+- Sumx-size audit (2026-12-09): all other rec_sumx sites verified correct (sliding hsxn d/16,
+  hsg qdim/16; fullseq seg1 hsx_* d/16). Only seg2 had it wrong. @512 5.31 tok/s, gates PASS.
