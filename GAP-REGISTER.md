@@ -1893,3 +1893,12 @@ l2clip_dgp push 20->32B (+tau_alpha,tau_floor,use_tau; tau read only when use_ta
   code retained as the seam for a future lane BF16 bt; default unaffected (verified @16).
 - Consequence: slot0 host chain (msggate slot0 + rmsnorm -> xn -> sink matvec) stays when CB
   engages; slot0only optimization (previous entry) is the mitigation.
+
+## 2026-12-09 sinkbt measured neutral; lane ty30 upload branch landed
+- BF16 ty30 fell into cache_upload_ex_inner's Q8_0-layout else branch (garbage entry).
+  Added ty30 branch: widen BF16->f32, requantise to int8 blocks (ty23 pattern). Also
+  in2_layer_cb_record now resolves sink tid/rows under IN2_CB_SINKBT (was NULL -> SEGV).
+- IN2_CB_SINKBT=1 census @64: 41817 vs 41666 off (+151 = ty30 record uploads; host sink
+  matvec was already bt_defer-batched, so in-graph sink bt saves ~0 submits). Text identical.
+  Stays env-gated OFF. Slot0-only phase A (earlier entry) remains the mitigation.
+- Speed @128 with prep span: 4.86 tok/s correct.

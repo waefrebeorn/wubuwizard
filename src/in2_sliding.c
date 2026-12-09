@@ -76,6 +76,7 @@ static int in2_layer_cb_record(gguf_ctx *ctx, const wubu_inkling2_model_t *m, co
     const float *relP = relb_ok ? in2_tensor_borrow(ctx, &L->rel_bias) : NULL;
     const float *relscale = relb_ok ? in2_tensor_borrow(ctx, &L->rel_clip) : NULL;
     const int use_relb = relb_ok && EXT == 1024; /* body bib_ alloc is nh*1024 */
+    if (getenv("IN2_CB_SINKBT") && !in2_cb_tid(ctx, &L->sink, &tid_sink, &rsink2, &ty_sink)) return 0;
     /* bt entry upload packs only Q8_0/K-quants/IQ3_S(23); IQ3_XXS(18) wq (il20-22)
      * uploads garbage -> NaN at replay. Decline CB for unsupported tys (7g-d). */
     { const int tys5[5] = { ty_q, ty_k, ty_v, ty_wg, ty_wo };
