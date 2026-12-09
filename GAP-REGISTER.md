@@ -2229,3 +2229,13 @@ expert working set (24 layers x gate/up/down slabs across loop passes) exceeds 4
 Colibri vulkan.md pattern (external): budget from VK_EXT_memory_budget minus reserve+trunk,
 experts in own pool at lower memory priority -- ours is the fixed 4096MB analog; raising it
 dies on 8GB card (arena 768MB + KV + graphs compete).
+
+## 2026-12-09 double-buffered upload batches (IN2_UPDBL) -- measured NEUTRAL, stays off
+up_drain waits totalled 0.48s@64 (~3800 waits, 126us avg) of 7.3s moe phase. Implemented
+2-slot CB/fence upload batches: entry.uploading now carries batch generation, per-slot
+stage ranges, demand touch drains only its entry's generation (cache_get_pinned).
+Result @64: subs identical 26512, wait_wall 5.78s vs 5.68s default, UPWAIT 0.53s -- no win:
+demand uploads are touched in the same visit, so the overlap window is ~zero; flush-time
+drains were already amortized by intervening host work. nslot=1 (default) reproduces prior
+semantics exactly (census identical). Machinery kept env-gated for the async prefetch path
+(dn worker) where overlap is real; flip default only if a prefetch-heavy path adopts it.

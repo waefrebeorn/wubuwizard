@@ -274,7 +274,7 @@ static struct {
     int state;                 /* 0 = untried, 1 = ready, -1 = unavailable */
     VkInstance inst; VkPhysicalDevice phys; VkDevice dev; VkQueue q; uint32_t qfam; uint32_t qidx;   /* queue index in family (async-compute modes) */
     VkCommandPool pool; VkCommandBuffer cb; VkFence fence;
-    VkCommandBuffer up_cb; VkFence up_fence;   /* upload DMA: own CB/fence -- recording L.cb here raced np/ns/matvec recorders (cross-mutex) */
+    VkCommandBuffer up_cb[2]; VkFence up_fence[2];   /* upload DMA: own CBs/fences (2 slots, IN2_UPDBL) -- recording L.cb here raced np/ns/matvec recorders (cross-mutex) */
     VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe;
     VkDescriptorPool dp;
     /* IQ2/IQ1 expert lane: the original packed blocks, dispatched as one group per layer-visit */
@@ -586,8 +586,9 @@ int wubu_vk_ready(void) {
     if (vkAllocateCommandBuffers(L.dev, &cbi, &L.cb) != VK_SUCCESS) return vk_fail("allocate cmd buffer", -1);
     VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
     if (vkCreateFence(L.dev, &fci, NULL, &L.fence) != VK_SUCCESS) return vk_fail("vkCreateFence", -1);
-    if (vkAllocateCommandBuffers(L.dev, &cbi, &L.up_cb) != VK_SUCCESS) return vk_fail("allocate upload cmd buffer", -1);
-    if (vkCreateFence(L.dev, &fci, NULL, &L.up_fence) != VK_SUCCESS) return vk_fail("vkCreateFence upload", -1);
+    { VkCommandBuffer _uc[2]; cbi.commandBufferCount = 2; if (vkAllocateCommandBuffers(L.dev, &cbi, _uc) != VK_SUCCESS) return vk_fail("allocate upload cmd buffer", -1); L.up_cb[0] = _uc[0]; L.up_cb[1] = _uc[1]; }
+    if (vkCreateFence(L.dev, &fci, NULL, &L.up_fence[0]) != VK_SUCCESS) return vk_fail("vkCreateFence upload", -1);
+    if (vkCreateFence(L.dev, &fci, NULL, &L.up_fence[1]) != VK_SUCCESS) return vk_fail("vkCreateFence upload2", -1);
     {   /* timestamp pool for the iq dispatch probe; refuse silently if the queue family has no timestamp bits */
         const char *tsenv = getenv("IN2_TS");
         g_ts_on = (tsenv && tsenv[0] == '1') ? 1 : 0;
@@ -1202,54 +1203,76 @@ static entry *cache_get_inner(int64_t id) {
  * flush+drain immediately (unchanged semantics); prefetch uploads only record, and the first
  * cache_get_pinned that finds an uploading entry drains the batch. Same-queue submission ordering
  * plus pin-held-to-collect makes this safe; staging buffers of async entries live until drain. */
-static int g_up_recording, g_up_pending;
+static int g_up_recording;
 static long g_up_faults;   /* fault latch itself is declared above cache_evict_oldest */
 static pthread_mutex_t g_up_mtx = PTHREAD_MUTEX_INITIALIZER;   /* serializes up_cb recording vs get-path flush/drain */
 static struct { VkBuffer sw, sws; VkDeviceMemory swm, wsm; } g_up_stage[512];
 static int g_up_stage_n;
-static void up_drain_locked(void);
+/* Double-buffered upload batches (IN2_UPDBL): two CB/fence slots alternate per flush, so the
+ * next batch records while the previous DMA is in flight; entry.uploading carries the batch
+ * generation (nonzero = in flight). nslot=1 reproduces the original drain-previous-at-flush. */
+static int g_up_nslot, g_up_init, g_up_cur;
+static int g_up_pend[2], g_up_gen[2] = { 1, 2 }, g_up_pend_gen[2], g_up_gen_next = 3;
+static int g_up_stage_lo[2], g_up_stage_hi[2];
+static void up_drain_slot_locked(int sl);
+static int clear_uploading_cb(void *elem, void *user);
+static void up_init_locked(void) { if (!g_up_init) { g_up_init = 1; g_up_nslot = getenv("IN2_UPDBL") ? 2 : 1; } }
 static void up_flush_locked(void)
 {
+    up_init_locked();
     if (!g_up_recording) return;
-    vkEndCommandBuffer(L.up_cb);
+    const int sl = g_up_cur;
+    vkEndCommandBuffer(L.up_cb[sl]);
     g_up_recording = 0;
-    if (g_up_pending) up_drain_locked();   /* previous batch must finish before the fence is reused */
+    if (g_up_pend[sl]) up_drain_slot_locked(sl);   /* same slot reuse (nslot=1: original semantics) */
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
-    si.commandBufferCount = 1; si.pCommandBuffers = &L.up_cb;
+    si.commandBufferCount = 1; si.pCommandBuffers = &L.up_cb[sl];
     ++g_vk_subs;
+    g_up_stage_hi[sl] = g_up_stage_n;
     if (g_up_fault) return;   /* latched: never submit again; drain reaps the batch's entries */
-    if (vk_submit_locked(&si, L.up_fence) != VK_SUCCESS) {
+    if (vk_submit_locked(&si, L.up_fence[sl]) != VK_SUCCESS) {
         g_up_fault = 1; ++g_up_faults;
         fprintf(stderr, "VKUPLOAD-FAULT: async batch submit failed (device lost?) -- latch set (#%ld), uploads declining to CPU fallback; uploading entries will be reaped on touch/eviction\n", g_up_faults);
         return;
     }
-    g_up_pending = 1;
+    g_up_pend[sl] = 1; g_up_pend_gen[sl] = g_up_gen[sl];
+    g_up_cur = (sl + 1) % g_up_nslot; g_up_gen[g_up_cur] = g_up_gen_next++;
 }
 static void up_flush(void) { pthread_mutex_lock(&g_up_mtx); up_flush_locked(); pthread_mutex_unlock(&g_up_mtx); }
-static int clear_uploading_cb(void *elem, void *user);
-static void up_drain_locked(void)
+static void up_stage_free_range(int lo, int hi)
+{
+    for (int i = lo; i < hi; ++i) {
+        if (g_up_stage[i].sw)  { vkDestroyBuffer(L.dev, g_up_stage[i].sw, NULL);  vkFreeMemory(L.dev, g_up_stage[i].swm, NULL); g_up_stage[i].sw = VK_NULL_HANDLE; }
+        if (g_up_stage[i].sws) { vkDestroyBuffer(L.dev, g_up_stage[i].sws, NULL);  vkFreeMemory(L.dev, g_up_stage[i].wsm, NULL); g_up_stage[i].sws = VK_NULL_HANDLE; }
+    }
+}
+static void up_drain_slot_locked(int sl)
 {
     if (g_up_fault) {   /* batch never submitted (or submit failed): reap staging; entries die in get/evict */
-        for (int i = 0; i < g_up_stage_n; ++i) {
-            if (g_up_stage[i].sw)  { vkDestroyBuffer(L.dev, g_up_stage[i].sw, NULL);  vkFreeMemory(L.dev, g_up_stage[i].swm, NULL); }
-            if (g_up_stage[i].sws) { vkDestroyBuffer(L.dev, g_up_stage[i].sws, NULL); vkFreeMemory(L.dev, g_up_stage[i].wsm, NULL); }
-        }
-        g_up_stage_n = 0; g_up_pending = 0;
+        up_stage_free_range(0, g_up_stage_n);
+        g_up_stage_n = 0; g_up_pend[0] = g_up_pend[1] = 0; g_up_stage_lo[0] = g_up_stage_lo[1] = g_up_stage_hi[0] = g_up_stage_hi[1] = 0;
         return;
     }
-    if (!g_up_pending) return;
-    vk_counted_wait(L.dev, 1, &L.up_fence, VK_TRUE, UINT64_MAX);
-    vkResetFences(L.dev, 1, &L.up_fence);
-    g_up_pending = 0;
-    wb_hive_foreach(&L.cache_hive, clear_uploading_cb, NULL);
-    for (int i = 0; i < g_up_stage_n; ++i) {
-        if (g_up_stage[i].sw)  { vkDestroyBuffer(L.dev, g_up_stage[i].sw, NULL);  vkFreeMemory(L.dev, g_up_stage[i].swm, NULL); }
-        if (g_up_stage[i].sws) { vkDestroyBuffer(L.dev, g_up_stage[i].sws, NULL); vkFreeMemory(L.dev, g_up_stage[i].wsm, NULL); }
-    }
-    g_up_stage_n = 0;
+    if (!g_up_pend[sl]) return;
+    { static double _uw = 0.0; static long _un = 0; const double _u0 = vk_now(); vk_counted_wait(L.dev, 1, &L.up_fence[sl], VK_TRUE, UINT64_MAX); _uw += vk_now() - _u0; if (getenv("IN2_UPWAIT") && (++_un % 512) == 0) fprintf(stderr, "[UPWAIT] waits=%ld total=%.3f s\n", _un, _uw); }
+    vkResetFences(L.dev, 1, &L.up_fence[sl]);
+    g_up_pend[sl] = 0;
+    wb_hive_foreach(&L.cache_hive, clear_uploading_cb, (void *) (intptr_t) g_up_pend_gen[sl]);
+    up_stage_free_range(g_up_stage_lo[sl], g_up_stage_hi[sl]);
+    if (!g_up_pend[0] && !g_up_pend[1] && !g_up_recording) { g_up_stage_n = 0; g_up_stage_lo[0] = g_up_stage_lo[1] = g_up_stage_hi[0] = g_up_stage_hi[1] = 0; }
 }
-static int clear_uploading_cb(void *elem, void *user) { (void) user; ((entry *) elem)->uploading = 0; return 0; }
+static void up_drain_locked(void)
+{
+    up_init_locked();
+    up_drain_slot_locked(0);
+    if (g_up_nslot > 1) up_drain_slot_locked(1);
+}
+static int clear_uploading_cb(void *elem, void *user) { entry *e = (entry *) elem; if (e->uploading == (int) (intptr_t) user) e->uploading = 0; return 0; }
 static void up_drain(void) { pthread_mutex_lock(&g_up_mtx); up_drain_locked(); pthread_mutex_unlock(&g_up_mtx); }
+static void up_drain_gen_locked(int gen)
+{
+    for (int sl = 0; sl < 2; ++sl) if (g_up_pend[sl] && g_up_pend_gen[sl] == gen) up_drain_slot_locked(sl);
+}
 static entry *cache_get_pinned(int64_t id) {
     pthread_mutex_lock(&g_cache_mtx);
     entry *e = cache_get_inner(id);
@@ -1266,8 +1289,9 @@ static entry *cache_get_pinned(int64_t id) {
         return NULL;
     }
     if (e && e->uploading) {
+        const int egen = e->uploading;
         pthread_mutex_unlock(&g_cache_mtx);
-        up_flush(); up_drain();   /* wait OUTSIDE the lock; eviction skips uploading entries, so e survives (refind anyway) */
+        up_flush(); { pthread_mutex_lock(&g_up_mtx); up_drain_gen_locked(egen); pthread_mutex_unlock(&g_up_mtx); }   /* wait OUTSIDE the lock; eviction skips uploading entries, so e survives (refind anyway) */
         pthread_mutex_lock(&g_cache_mtx);
         e = cache_get_inner(id);
     }
@@ -1373,22 +1397,24 @@ static entry *stage_finish(int64_t id, int ty, int n_rows, int n_in, int nblk,
     write_set(e->ds, e->w, e->ws);
 
     pthread_mutex_lock(&g_up_mtx);
+    up_init_locked();
     if (!g_up_recording) {
-        if (g_up_pending) up_drain_locked();   /* never reset a CB whose submission is still pending */
+        if (g_up_pend[g_up_cur]) up_drain_slot_locked(g_up_cur);   /* never reset a CB whose submission is still pending */
         VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
-        vkResetCommandBuffer(L.up_cb, 0);
-        vkBeginCommandBuffer(L.up_cb, &bi);
+        vkResetCommandBuffer(L.up_cb[g_up_cur], 0);
+        vkBeginCommandBuffer(L.up_cb[g_up_cur], &bi);
         g_up_recording = 1;
+        g_up_stage_lo[g_up_cur] = g_up_stage_n;
     }
     VkBufferCopy c1 = { 0, 0, (VkDeviceSize) wbytes };
-    vkCmdCopyBuffer(L.up_cb, sw, e->w, 1, &c1);
+    vkCmdCopyBuffer(L.up_cb[g_up_cur], sw, e->w, 1, &c1);
     VkBufferCopy c2 = { 0, 0, (VkDeviceSize) sbytes };
-    vkCmdCopyBuffer(L.up_cb, sws, e->ws, 1, &c2);
+    vkCmdCopyBuffer(L.up_cb[g_up_cur], sws, e->ws, 1, &c2);
     double t0 = vk_now();
     if (async && !scratch) {
         /* Record-only: staging stays alive in the pending list until up_drain. */
         if (g_up_stage_n >= 512) { up_flush(); up_drain(); }
-        e->uploading = 1;
+        e->uploading = g_up_gen[g_up_cur];
         g_up_stage[g_up_stage_n].sw = sw; g_up_stage[g_up_stage_n].swm = swm;
         g_up_stage[g_up_stage_n].sws = sws; g_up_stage[g_up_stage_n].wsm = swsm;
         ++g_up_stage_n;
@@ -3949,8 +3975,9 @@ void wubu_vk_shutdown(void) {
     vkDestroyPipelineLayout(L.dev, L.pl, NULL);
     vkDestroyDescriptorSetLayout(L.dev, L.dsl, NULL);
     vkDestroyFence(L.dev, L.fence, NULL);
-    if (L.up_cb) vkFreeCommandBuffers(L.dev, L.pool, 1, &L.up_cb);
-    if (L.up_fence) vkDestroyFence(L.dev, L.up_fence, NULL);
+    if (L.up_cb[0]) vkFreeCommandBuffers(L.dev, L.pool, 2, L.up_cb);
+    if (L.up_fence[0]) vkDestroyFence(L.dev, L.up_fence[0], NULL);
+    if (L.up_fence[1]) vkDestroyFence(L.dev, L.up_fence[1], NULL);
     vkDestroyCommandPool(L.dev, L.pool, NULL);
     vkDestroyDevice(L.dev, NULL);
     vkDestroyInstance(L.inst, NULL);
