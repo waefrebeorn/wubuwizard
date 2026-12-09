@@ -1384,3 +1384,13 @@ Qwen updated MTP (blk.40) weights in official BF16/FP8 repos ("1207", shards 31-
   doorbell spin (clock check every 8192 spins over PCIe reads) overshoots the fence. Token-identical
   (IDS match vs OFF), nan=0. Kept env opt-in; overlap window (refresh ~67us) < poll overshoot anyway.
   Third measurement confirming: doorbell polling loses to driver fence poll on this stack.
+
+### 2026-12-09 deferred-barrier audit (7k research): linear CB chain -- win does not transfer
+- Research (standing order): ggml-vulkan deferred barriers (Bolz, Vulkanised 2026) track unsynced
+  written/read lists -> 35 nodes to 12 syncs, part of >50% fusion+scheduling gain; Blade study (arXiv
+  2607.26506) global-pass barriers save 5-6.7% where passes are independent. Both wins need scheduler
+  freedom to bunch independent nodes.
+- Local audit: graph_attn2_body records 31 barriers/replay; classification by leg buffers shows ~6-8
+  droppable (disjoint-adjacent: msggate slot transitions, bt-q->bt-k->bt-v writes, post-relbias).
+  Ceiling ~15us/visit ~= 0.7ms/tok ~= <1% wall. Remainder are true RAW deps in a hand-unrolled chain.
+  NOT implemented (race risk >> gain). Revisit only with whole-token graph scheduling.
