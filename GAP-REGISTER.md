@@ -2972,3 +2972,7 @@ firsthand header parse. Next slices: (2) K-quant->SK_W8 transcode of dense
 tensors reusing gguf_dequant_row_f32 + strata quantizers; (3) vk runner:
 embed->44 virtual layers (rms/qk-rope/attn+KV/o/rms/swiglu/down, per-loop KV,
 final norm per skip_loop_final_norm=False semantics)->argmax.
+## 2026-12-10 nanbeige slice 2 landed (strata-vk)
+K-quants (Q4_K/Q5_K/Q6_K) -> Q8ROW transcode via strata dequant_row:
+3976.50 MiB int8 in 1.95s (hw threads). Layout = ink_linear_q8row_mv.
+Slice 3 = vk runner (embed->44 virtual layers->argmax) on vk_rt.
