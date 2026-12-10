@@ -3254,3 +3254,15 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   double-buffer are the known next steps), then attn/norm fusion candidates.
 - Decode still 20.5 tps (M=1 matvec path untouched by coopmat GEMM kernels) vs strata
   warm 104.7 -- separate lever (cooperative-vector / packed decode matvec).
+
+## 2026-12-10 slice3e: linear cm v3 (K32 + pair loads) -- prefill 212.2 ppts env-on
+- Strata-vk `3ec8bcf`: bf16_cm v3 (32-wide K steps, 2 MMA pairs/barrier, u32-pair B loads)
+  827 -> 557 ms; f32_cm v2 (64x32 WG tiling, vec2-pair B loads) 167 -> 143 ms.
+  Bench512 env-on prefill **212.2 ppts** (situ exact 62.1). Fingerprint flipped once at
+  bf16 v3 (MMA accumulation order in fp16 path), stable across f32 v2.
+- Env-on split (~2410 ms): bf16_cm 558 (23%), gu_cm 316 + dn_cm 290 (25%), attn_res_mix 224,
+  relpos_sink_gqa 178, f32_cm 143, norms/ctrl ~420 (fuse144+mix_norm145+cat_rms128),
+  sconv_pf 59, reduce8 102(?). Next candidates: gu/dn cm K32 (dequant-bound; est. 10-20%),
+  norm/ctrl fusion, bf16_cm double-buffering.
+- Decode unchanged 20.5 tps (M=1 matvec path); strata warm decode 104.7 remains the
+  biggest open gap (cooperative-vector decode matvec is the named route).

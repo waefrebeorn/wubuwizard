@@ -2081,7 +2081,7 @@ index 994045e..89a95b5 100644
          if (!wrap_model_buffers(cx, plan_body_bytes, err)) return false;
  
 diff --git a/engine/src/inkling2/vulkan/ink_vk_runner.h b/engine/src/inkling2/vulkan/ink_vk_runner.h
-index 9e4584d..d87b177 100644
+index 9e4584d..5fedb60 100644
 --- a/engine/src/inkling2/vulkan/ink_vk_runner.h
 +++ b/engine/src/inkling2/vulkan/ink_vk_runner.h
 @@ -17,13 +17,19 @@
@@ -2386,8 +2386,8 @@ index 9e4584d..d87b177 100644
 +                d.tg[0] = 256;
 +                if (cx->has_cooperative_matrix() && std::getenv("INK_VK_MOE_CM") && std::getenv("INK_VK_MOE_CM")[0] == '1') {
 +                    d.p = &p_lin_f32_cm;
-+                    d.grid[0] = (uint32_t)((N + 127) / 128);
-+                    d.grid[1] = (uint32_t)((M + 15) / 16);
++                    d.grid[0] = (uint32_t)((N + 63) / 64);
++                    d.grid[1] = (uint32_t)((M + 31) / 32);
 +                }
 +            } else {
                  d.p = &p_lin_f32;
@@ -2872,10 +2872,10 @@ index 9e4584d..d87b177 100644
                  cx->transfer({vk::Context::read(b_logits, 0, logits_out, (size_t)n_lg * c.vocab_unpadded * sizeof(float))});
 diff --git a/engine/vulkan/shaders/inkling2/ink_linear_bf16_cm.comp b/engine/vulkan/shaders/inkling2/ink_linear_bf16_cm.comp
 new file mode 100644
-index 0000000..9098bff
+index 0000000..ac52216
 --- /dev/null
 +++ b/engine/vulkan/shaders/inkling2/ink_linear_bf16_cm.comp
-@@ -0,0 +1,86 @@
+@@ -0,0 +1,95 @@
 +// ink_linear_bf16_cm.comp - cooperative-matrix BF16 GEMM for prefill (v2).
 +// Same contract as ink_linear_bf16_mm (bindings 0/1/2, push {N,K,M},
 +// y[tok*N+row] = sum_k x[tok*K+k] * bf16(w[row*K+k])). Workgroup covers
@@ -2886,13 +2886,13 @@ index 0000000..9098bff
 +// fp16 (lossy class, opt-in). Host requires K % 16 == 0 (dispatch gates
 +// K % 64 == 0). Sidecar .spv via prelude-concat glslang (see gu_cm note).
 +layout(local_size_x = 256) in;
-+layout(set=0, binding=0) readonly buffer WB { uint16_t w[]; };
++layout(set=0, binding=0) readonly buffer WB { uint w[]; };  // bf16 pairs packed u32
 +layout(set=0, binding=1) readonly buffer XB { vec4 x[]; };
 +layout(set=0, binding=2) writeonly buffer YB { float y[]; };
 +layout(push_constant) uniform PC { int N; int K; int M; } pc;
 +
-+shared float16_t shA[2 * 256];   // [tok-group][tok][k]
-+shared float16_t shB[4 * 256];   // [row-group][k][row]
++shared float16_t shA[2 * 512];   // [tok-group][tok][k32]
++shared float16_t shB[4 * 512];   // [row-group][k32][row]
 +shared float shC[8 * 256];
 +
 +void main() {
@@ -2911,41 +2911,50 @@ index 0000000..9098bff
 +    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> C =
 +        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
 +
-+    for (int k0 = 0; k0 < pc.K; k0 += 16) {
-+        // stage A: both tok tiles, 2 vec4 loads per lane per tile
++    for (int k0 = 0; k0 < pc.K; k0 += 32) {
++        // stage A: 1024 elems (2 tok-groups x 16 tok x 32 k), 1 vec4 per thread
 +        {
-+            const uint t = lane >> 1, vv = lane & 1u;
-+            for (uint tgg = 0u; tgg < 2u; ++tgg) {
-+                const int tok = tok0 + int(tgg) * 16 + int(t);
-+                const uint dst = tgg * 256u + t * 16u + vv * 8u;
-+                if (tok < tok0 + toks_here) {
-+                    const uint xb = uint(tok) * uint(pc.K) + uint(k0) + vv * 8u;
-+                    const vec4 x0 = x[xb >> 2];
-+                    const vec4 x1 = x[(xb >> 2) + 1u];
-+                    shA[dst + 0u] = float16_t(x0.x); shA[dst + 1u] = float16_t(x0.y);
-+                    shA[dst + 2u] = float16_t(x0.z); shA[dst + 3u] = float16_t(x0.w);
-+                    shA[dst + 4u] = float16_t(x1.x); shA[dst + 5u] = float16_t(x1.y);
-+                    shA[dst + 6u] = float16_t(x1.z); shA[dst + 7u] = float16_t(x1.w);
-+                } else {
-+                    for (uint jj = 0u; jj < 8u; ++jj) shA[dst + jj] = float16_t(0.0);
-+                }
++            const uint tg2 = tid >> 7, v = tid & 127u;
++            const uint t = v >> 3, vv = v & 7u;
++            const int tok = tok0 + int(tg2) * 16 + int(t);
++            const uint dst = tg2 * 512u + t * 32u + vv * 4u;
++            if (tok < tok0 + toks_here) {
++                const uint xb = uint(tok) * uint(pc.K) + uint(k0) + vv * 4u;
++                const vec4 xv = x[xb >> 2];
++                shA[dst + 0u] = float16_t(xv.x); shA[dst + 1u] = float16_t(xv.y);
++                shA[dst + 2u] = float16_t(xv.z); shA[dst + 3u] = float16_t(xv.w);
++            } else {
++                shA[dst + 0u] = float16_t(0.0); shA[dst + 1u] = float16_t(0.0);
++                shA[dst + 2u] = float16_t(0.0); shA[dst + 3u] = float16_t(0.0);
 +            }
 +        }
-+        // stage B: 4 row tiles x 64 units (16 rows x 2 k-half-groups of 8) = 256 threads
++        // stage B: 4 row tiles x 64 units (16 rows x 4 k-groups of 8) = 256 threads,
++        // each unit = 4 u32-pair loads (8 bf16)
 +        {
-+            const uint bt = tid >> 6;               // row tile 0..3
-+            const uint rl = (tid >> 1) & 15u;       // row local
-+            const uint kg = tid & 1u;               // k half-group: 0 -> k0+0..7, 1 -> k0+8..15
++            const uint bt = tid >> 6;
++            const uint rl = (tid >> 1) & 15u;
++            const uint kg2 = tid & 1u;
 +            const int r = row0 + int(bt) * 16 + int(rl);
-+            const uint wb = r < pc.N ? (uint(r) * uint(pc.K) + uint(k0) + kg * 8u) : 0u;
-+            for (uint jj = 0u; jj < 8u; ++jj) {
-+                const float wf = r < pc.N ? uintBitsToFloat(uint(w[wb + jj]) << 16) : 0.0;
-+                shB[bt * 256u + (kg * 8u + jj) * 16u + rl] = float16_t(wf);
++            const uint dst0 = bt * 512u + kg2 * 8u * 16u + rl;
++            if (r < pc.N) {
++                const uint wb = (uint(r) * uint(pc.K) + uint(k0) + kg2 * 8u) >> 1;
++                for (uint p = 0u; p < 4u; ++p) {
++                    const uint pk = w[wb + p];
++                    const float w0 = uintBitsToFloat((pk & 0xffffu) << 16);
++                    const float w1 = uintBitsToFloat(pk & 0xffff0000u);
++                    shB[dst0 + p * 32u] = float16_t(w0);
++                    shB[dst0 + p * 32u + 16u] = float16_t(w1);
++                }
++            } else {
++                for (uint jj = 0u; jj < 8u; ++jj) shB[dst0 + jj * 16u] = float16_t(0.0);
 +            }
 +        }
 +        barrier();
-+        coopMatLoad(A, shA, tg * 256u, 16, gl_CooperativeMatrixLayoutRowMajor);
-+        coopMatLoad(B, shB, rg * 256u, 16, gl_CooperativeMatrixLayoutRowMajor);
++        coopMatLoad(A, shA, tg * 512u, 32, gl_CooperativeMatrixLayoutRowMajor);
++        coopMatLoad(B, shB, rg * 512u, 16, gl_CooperativeMatrixLayoutRowMajor);
++        C = coopMatMulAdd(A, B, C);
++        coopMatLoad(A, shA, tg * 512u + 16u, 32, gl_CooperativeMatrixLayoutRowMajor);
++        coopMatLoad(B, shB, rg * 512u + 256u, 16, gl_CooperativeMatrixLayoutRowMajor);
 +        C = coopMatMulAdd(A, B, C);
 +        barrier();
 +    }
@@ -2964,7 +2973,7 @@ index 0000000..9098bff
 +}
 diff --git a/engine/vulkan/shaders/inkling2/ink_linear_bf16_cm.spv b/engine/vulkan/shaders/inkling2/ink_linear_bf16_cm.spv
 new file mode 100644
-index 0000000..724037a
+index 0000000..d328deb
 Binary files /dev/null and b/engine/vulkan/shaders/inkling2/ink_linear_bf16_cm.spv differ
 diff --git a/engine/vulkan/shaders/inkling2/ink_linear_bf16_mm.comp b/engine/vulkan/shaders/inkling2/ink_linear_bf16_mm.comp
 new file mode 100644
@@ -3037,33 +3046,34 @@ index 0000000..4bd4b87
 Binary files /dev/null and b/engine/vulkan/shaders/inkling2/ink_linear_bf16_mm.spv differ
 diff --git a/engine/vulkan/shaders/inkling2/ink_linear_f32_cm.comp b/engine/vulkan/shaders/inkling2/ink_linear_f32_cm.comp
 new file mode 100644
-index 0000000..a4b74f0
+index 0000000..9165ba2
 --- /dev/null
 +++ b/engine/vulkan/shaders/inkling2/ink_linear_f32_cm.comp
-@@ -0,0 +1,73 @@
+@@ -0,0 +1,86 @@
 +// ink_linear_f32_cm.comp - cooperative-matrix F32 GEMM for prefill.
 +// Same contract as ink_linear_f32_mm (bindings 0/1/2, push {N,K,M}).
-+// Workgroup covers 128 rows x 16 tokens; K loop in 16 steps with fp16
++// Workgroup 64 rows x 32 tok-groups x tok-groups; K steps of 32 with fp16
 +// shared staging (weights AND activations round to fp16 - lossy class,
 +// opt-in INK_VK_MOE_CM=1). Host requires K % 16 == 0.
 +layout(local_size_x = 256) in;
-+layout(set=0, binding=0) readonly buffer WB { float w[]; };
++layout(set=0, binding=0) readonly buffer WB { vec2 w[]; };  // f32 pairs
 +layout(set=0, binding=1) readonly buffer XB { vec4 x[]; };
 +layout(set=0, binding=2) writeonly buffer YB { float y[]; };
 +layout(push_constant) uniform PC { int N; int K; int M; } pc;
 +
-+shared float16_t shA[8 * 256];
-+shared float16_t shB[8 * 256];
++shared float16_t shA[2 * 512];
++shared float16_t shB[4 * 512];
 +shared float shC[8 * 256];
 +
 +void main() {
-+    const uint sg = (gl_LocalInvocationIndex >> 5u), lane = (gl_LocalInvocationIndex & 31u);
-+    const int row0 = int(gl_WorkGroupID.x) * 128;
-+    const int tok0 = int(gl_WorkGroupID.y) * 16;
-+    const int rows_here = min(128, pc.N - row0);
-+    const int toks_here = min(16, pc.M - tok0);
++    const uint tid = gl_LocalInvocationIndex;
++    const uint sg = tid >> 5u;
++    const int row0 = int(gl_WorkGroupID.x) * 64;
++    const int tok0 = int(gl_WorkGroupID.y) * 32;
++    const int rows_here = min(64, pc.N - row0);
++    const int toks_here = min(32, pc.M - tok0);
 +    if (rows_here <= 0 || toks_here <= 0) return;
-+    const int rows_g = row0 + int(sg) * 16;
++    const uint rg = sg >> 1, tg = sg & 1u;
 +    const uint sgo = sg * 256u;
 +
 +    coopmat<float16_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseA> A;
@@ -3071,52 +3081,64 @@ index 0000000..a4b74f0
 +    coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> C =
 +        coopmat<float, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0.0);
 +
-+    for (int k0 = 0; k0 < pc.K; k0 += 16) {
++    for (int k0 = 0; k0 < pc.K; k0 += 32) {
 +        {
-+            const uint t = lane >> 1, vv = lane & 1u;
-+            if (int(t) < toks_here) {
-+                const uint xb = uint(tok0 + int(t)) * uint(pc.K) + uint(k0) + vv * 8u;
-+                const vec4 x0 = x[xb >> 2];
-+                const vec4 x1 = x[(xb >> 2) + 1u];
-+                const uint dst = sgo + t * 16u + vv * 8u;
-+                shA[dst + 0u] = float16_t(x0.x); shA[dst + 1u] = float16_t(x0.y);
-+                shA[dst + 2u] = float16_t(x0.z); shA[dst + 3u] = float16_t(x0.w);
-+                shA[dst + 4u] = float16_t(x1.x); shA[dst + 5u] = float16_t(x1.y);
-+                shA[dst + 6u] = float16_t(x1.z); shA[dst + 7u] = float16_t(x1.w);
++            const uint tg2 = tid >> 7, v = tid & 127u;
++            const uint t = v >> 3, vv = v & 7u;
++            const int tok = tok0 + int(tg2) * 16 + int(t);
++            const uint dst = tg2 * 512u + t * 32u + vv * 4u;
++            if (tok < tok0 + toks_here) {
++                const uint xb = uint(tok) * uint(pc.K) + uint(k0) + vv * 4u;
++                const vec4 xv = x[xb >> 2];
++                shA[dst + 0u] = float16_t(xv.x); shA[dst + 1u] = float16_t(xv.y);
++                shA[dst + 2u] = float16_t(xv.z); shA[dst + 3u] = float16_t(xv.w);
 +            } else {
-+                for (uint jj = 0u; jj < 8u; ++jj) shA[sgo + t * 16u + vv * 8u + jj] = float16_t(0.0);
++                shA[dst + 0u] = float16_t(0.0); shA[dst + 1u] = float16_t(0.0);
++                shA[dst + 2u] = float16_t(0.0); shA[dst + 3u] = float16_t(0.0);
 +            }
 +        }
 +        {
-+            const uint rl = lane >> 1, cg2 = lane & 1u;
-+            const int r = rows_g + int(rl);
-+            const uint wb = r < pc.N ? (uint(r) * uint(pc.K) + uint(k0) + cg2 * 8u) : 0u;
-+            for (uint jj = 0u; jj < 8u; ++jj) {
-+                const float wf = r < pc.N ? w[wb + jj] : 0.0;
-+                shB[sgo + (cg2 * 8u + jj) * 16u + rl] = float16_t(wf);
++            const uint bt = tid >> 6;
++            const uint rl = (tid >> 1) & 15u;
++            const uint kg2 = tid & 1u;
++            const int r = row0 + int(bt) * 16 + int(rl);
++            const uint dst0 = bt * 512u + kg2 * 8u * 16u + rl;
++            if (r < pc.N) {
++                const uint wb = (uint(r) * uint(pc.K) + uint(k0) + kg2 * 8u) >> 1;
++                for (uint p = 0u; p < 4u; ++p) {
++                    const vec2 wv = w[wb + p];
++                    shB[dst0 + p * 32u] = float16_t(wv.x);
++                    shB[dst0 + p * 32u + 16u] = float16_t(wv.y);
++                }
++            } else {
++                for (uint jj = 0u; jj < 8u; ++jj) shB[dst0 + jj * 16u] = float16_t(0.0);
 +            }
 +        }
-+        subgroupBarrier();
-+        coopMatLoad(A, shA, sgo, 16, gl_CooperativeMatrixLayoutRowMajor);
-+        coopMatLoad(B, shB, sgo, 16, gl_CooperativeMatrixLayoutRowMajor);
++        barrier();
++        coopMatLoad(A, shA, tg * 512u, 32, gl_CooperativeMatrixLayoutRowMajor);
++        coopMatLoad(B, shB, rg * 512u, 16, gl_CooperativeMatrixLayoutRowMajor);
 +        C = coopMatMulAdd(A, B, C);
-+        subgroupBarrier();
++        coopMatLoad(A, shA, tg * 512u + 16u, 32, gl_CooperativeMatrixLayoutRowMajor);
++        coopMatLoad(B, shB, rg * 512u + 256u, 16, gl_CooperativeMatrixLayoutRowMajor);
++        C = coopMatMulAdd(A, B, C);
++        barrier();
 +    }
 +
 +    coopMatStore(C, shC, sgo, 16, gl_CooperativeMatrixLayoutRowMajor);
 +    barrier();
 +
 +    for (uint idx = gl_LocalInvocationIndex; idx < 2048u; idx += 256u) {
-+        const uint sg2 = idx >> 8, el = idx & 255u;
++        const uint sgg = idx >> 8, el = idx & 255u;
 +        const uint t = el >> 4, nn = el & 15u;
-+        if (int(t) >= toks_here) continue;
-+        const int r = row0 + int(sg2) * 16 + int(nn);
-+        if (r < pc.N) y[uint(tok0 + int(t)) * uint(pc.N) + uint(r)] = shC[idx];
++        const int tok = tok0 + int(sgg & 1u) * 16 + int(t);
++        const int r = row0 + int(sgg >> 1) * 16 + int(nn);
++        if (tok < tok0 + toks_here && r < pc.N)
++            y[uint(tok) * uint(pc.N) + uint(r)] = shC[idx];
 +    }
 +}
 diff --git a/engine/vulkan/shaders/inkling2/ink_linear_f32_cm.spv b/engine/vulkan/shaders/inkling2/ink_linear_f32_cm.spv
 new file mode 100644
-index 0000000..deb2604
+index 0000000..07cc07f
 Binary files /dev/null and b/engine/vulkan/shaders/inkling2/ink_linear_f32_cm.spv differ
 diff --git a/engine/vulkan/shaders/inkling2/ink_linear_f32_mm.comp b/engine/vulkan/shaders/inkling2/ink_linear_f32_mm.comp
 new file mode 100644
