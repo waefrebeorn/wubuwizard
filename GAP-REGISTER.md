@@ -2698,3 +2698,23 @@ chunk); exact-size range bins recycle on evict (entry_release_buffers at all 4 d
 sites). Descriptors/copies unchanged. Pool2 only; escape IN2_NO_ARENA=1; fallback paired
 alloc kept. Gates: test_vk_iq_gather 6 PASS, @64 canonical, @512 7.16 tok/s CRASH0,
 long360+32 rc0 CRASH0. Slab-budget retest: 3072->3461 uploads, 5120->10473 (thrash), 4096 optimal.
+
+## 2026-12-09 Strata init/watch/probe audit + adopted: init fence-wake probe + named-wait watchdog
+Strata (engine/include/strata): arch_probe = init capability check (fail loud on no-SASS);
+mgpu/probe = init topology MEASUREMENT (best-of-5 BW copies, median latency) feeding placement;
+PipeProbe = per-stage launch/gap accounting -- found "serial admissions were the idle time";
+stream_watch + watchdog_limits + progress = NAMED waits + heartbeat watchdog: stall report
+classifies GPU-finished/host-waiting (cudaStreamQuery) vs still-running, then exits.
+User hypothesis confirmed by our own numbers: host side is the ceiling (wait_wall 4.28s >
+GPU-busy ~3.2s @64; chain pre-submit 2.3s).
+ADOPTED (both in wubu_vk_lane.c):
+1. vk_init_probe at ready: 200 empty-CB submit->wake samples. Measured: med 19.9us p90 20.5us
+   mean ~25us, submit 1.6us -> waits are mostly REAL GPU time; wake floor ~20us x 25981 waits
+   = ~0.52s @64. Escape IN2_NO_INITPROBE=1.
+2. Named-wait watchdog (IN2_WATCHDOG_MS, strtol-clamped, default OFF): vk_counted_wait registers
+   (name via TLS vk_wait_name: moe_chain/router/upload/wait, fence, t0); thread polls adaptively
+   (limit/10 clamp 10ms..1s), fires report with vkGetFenceStatus classification then abort().
+   Verified: limit=1ms on long360 -> rc134 report (caught own 2ms poll-spin, expected);
+   limit=5000ms @64 clean, GEN canonical.
+NOT adopted: mgpu topology probe (single-GPU; our slab 4096MB hand-swept and probe-verified);
+progress heartbeats (wait-registry covers our wedge class; revisit if host-only wedges appear).

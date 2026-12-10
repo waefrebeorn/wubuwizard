@@ -19,6 +19,7 @@
 #include <vulkan/vulkan.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <errno.h>
 #include <string.h>
 #include <math.h>
 #include <time.h>
@@ -204,11 +205,88 @@ static double g_vk_wait_us;
  * that never executes in this program. */
 double in2_vk_wait_us(void) { return g_vk_wait_us; }
 long in2_vk_tagc(int i) { return (i >= 0 && i < 12) ? g_vk_tagc[i] : 0; }
+/* Named-wait watchdog (Strata StreamWatch + watchdog_limits pattern, 2026-12-09):
+ * vk_counted_wait registers (name, fence, start); a thread reports any wait older than
+ * IN2_WATCHDOG_MS (strtol-clamped; 0/unset = off) with a non-blocking vkGetFenceStatus
+ * classification -- SIGNALED = host asleep (wake bug), not-signaled = GPU running/wedged --
+ * then abort()s loud instead of hanging forever. Names via vk_wait_name() (TLS). */
+static __thread const char *g_wait_name_tls = "wait";
+static void vk_wait_name(const char *n) { g_wait_name_tls = n ? n : "wait"; }
+static long vk_env_ms_clamped(const char *name, long def, long mx)
+{
+    const char *e = getenv(name);
+    if (!e || !*e) return def;
+    char *end = NULL; errno = 0;
+    const long v = strtol(e, &end, 10);
+    if (errno || end == e || *end || v < 0 || v > mx) { fprintf(stderr, "[WATCHDOG] %s=%s invalid, using %ld\n", name, e, def); return def; }
+    return v;
+}
+#define VK_WAIT_SLOTS 32
+static struct { const char *name; VkFence fence; VkDevice dev; double t0; int active; } g_wait_slots[VK_WAIT_SLOTS];
+static pthread_mutex_t g_wait_mtx = PTHREAD_MUTEX_INITIALIZER;
+static long g_watchdog_ms;
+static int vk_wait_register(VkDevice d, VkFence f)
+{
+    pthread_mutex_lock(&g_wait_mtx);
+    for (int i = 0; i < VK_WAIT_SLOTS; ++i) if (!g_wait_slots[i].active) {
+        g_wait_slots[i].name = g_wait_name_tls; g_wait_slots[i].fence = f; g_wait_slots[i].dev = d;
+        g_wait_slots[i].t0 = vk_now(); g_wait_slots[i].active = 1;
+        pthread_mutex_unlock(&g_wait_mtx); return i;
+    }
+    pthread_mutex_unlock(&g_wait_mtx);
+    return -1;
+}
+static void vk_wait_unregister(int i)
+{
+    if (i < 0) return;
+    pthread_mutex_lock(&g_wait_mtx); g_wait_slots[i].active = 0; pthread_mutex_unlock(&g_wait_mtx);
+}
+static void *vk_watchdog_main(void *arg)
+{
+    (void) arg;
+    for (;;) {
+        long poll_ms = g_watchdog_ms / 10; if (poll_ms < 10) poll_ms = 10; if (poll_ms > 1000) poll_ms = 1000;
+        struct timespec ts = { poll_ms / 1000, (poll_ms % 1000) * 1000000L }; nanosleep(&ts, NULL);
+        const double now = vk_now();
+        int fire = 0;
+        pthread_mutex_lock(&g_wait_mtx);
+        for (int i = 0; i < VK_WAIT_SLOTS; ++i)
+            if (g_wait_slots[i].active && (now - g_wait_slots[i].t0) * 1e3 > (double) g_watchdog_ms) ++fire;
+        if (fire) {
+            fprintf(stderr, "\n[WATCHDOG] %d wait(s) older than %ld ms -- stall report:\n", fire, g_watchdog_ms);
+            for (int i = 0; i < VK_WAIT_SLOTS; ++i) if (g_wait_slots[i].active) {
+                const VkResult st = vkGetFenceStatus(g_wait_slots[i].dev, g_wait_slots[i].fence);
+                fprintf(stderr, "  %-14s waited %.1f s  fence=%s\n", g_wait_slots[i].name ? g_wait_slots[i].name : "?",
+                        now - g_wait_slots[i].t0,
+                        st == VK_SUCCESS ? "SIGNALED (host asleep -- wake bug)" : (st == VK_NOT_READY ? "not signaled (GPU still running or wedged)" : "query failed"));
+            }
+            fflush(stderr);
+            pthread_mutex_unlock(&g_wait_mtx);
+            abort();
+        }
+        pthread_mutex_unlock(&g_wait_mtx);
+    }
+    return NULL;
+}
+static void vk_watchdog_maybe_start(void)
+{
+    static int started;
+    if (started) return;
+    started = 1;
+    g_watchdog_ms = vk_env_ms_clamped("IN2_WATCHDOG_MS", 0, 3600L * 1000 * 7);
+    if (g_watchdog_ms > 0) {
+        pthread_t th;
+        if (pthread_create(&th, NULL, vk_watchdog_main, NULL) == 0) pthread_detach(th);
+        fprintf(stderr, "[WATCHDOG] on, limit %ld ms\n", g_watchdog_ms);
+    }
+}
+
 static VkResult vk_counted_wait(VkDevice d, uint32_t n, const VkFence *f, VkBool32 all, uint64_t to) {
     struct timespec t0, t1;
     /* ABLATION, timing only: not waiting is numerically invalid (the caller reads the buffer while the GPU may still be
      * writing it). It exists to price the round-trip stall, i.e. the ceiling for batching submissions. */
     if (getenv("IN2_VK_NOWAIT")) return VK_SUCCESS;
+    const int _wslot = g_watchdog_ms > 0 ? vk_wait_register(d, n ? f[0] : VK_NULL_HANDLE) : -1;
     clock_gettime(CLOCK_MONOTONIC, &t0);
     /* Poll before blocking. A blocking vkWaitForFences goes through the driver's wait queue, so the thread is put to
      * sleep and woken when the fence signals -- that wakeup costs scheduler latency, which is where the ~208 us per
@@ -262,6 +340,7 @@ static VkResult vk_counted_wait(VkDevice d, uint32_t n, const VkFence *f, VkBool
     clock_gettime(CLOCK_MONOTONIC, &t1);
     g_vk_wait_us += (double) (t1.tv_sec - t0.tv_sec) * 1e6 + (double) (t1.tv_nsec - t0.tv_nsec) / 1e3;
     ++g_vk_waits;
+    vk_wait_unregister(_wslot);
     return r;
 }
 
@@ -422,6 +501,41 @@ static unsigned long long g_lane_threads;   /* one bit per omp thread that enter
 static _Thread_local double g_iq_checks;    /* the validation block: slot lookup, bounds, IQ_ELEMS, getenv */
 static _Thread_local double g_up_s; static size_t g_up_b; static long g_up_n;   /* weight residency uploads */
 static void iq_pool_init(void);
+/* Init probe (Strata-pattern, 2026-12-09): empty-CB submit->fence-wake distribution.
+ * Zero GPU work, so the numbers are pure host/driver round trip -- they bound how much of
+ * every later fence wait can possibly be wake latency vs real GPU execution. Escape: IN2_NO_INITPROBE=1. */
+static void vk_init_probe(void)
+{
+    if (getenv("IN2_NO_INITPROBE")) return;
+    VkFence fence = VK_NULL_HANDLE;
+    VkFenceCreateInfo fci = { VK_STRUCTURE_TYPE_FENCE_CREATE_INFO };
+    if (vkCreateFence(L.dev, &fci, NULL, &fence) != VK_SUCCESS) return;
+    VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
+    vkResetCommandBuffer(L.cb, 0);
+    vkBeginCommandBuffer(L.cb, &bi);
+    vkEndCommandBuffer(L.cb);
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1; si.pCommandBuffers = &L.cb;
+    enum { N = 200 };
+    static double samp[N]; double sub_s = 0.0; int got = 0;
+    for (int i = 0; i < N; ++i) {
+        vkResetFences(L.dev, 1, &fence);
+        const double t0 = vk_now();
+        if (vkQueueSubmit(L.q, 1, &si, fence) != VK_SUCCESS) break;
+        const double t1 = vk_now();
+        if (vkWaitForFences(L.dev, 1, &fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) break;
+        samp[got++] = (vk_now() - t1) * 1e6;
+        sub_s += t1 - t0;
+    }
+    vkDestroyFence(L.dev, fence, NULL);
+    if (got < 10) return;
+    for (int i = 1; i < got; ++i) { const double v = samp[i]; int j = i - 1; while (j >= 0 && samp[j] > v) { samp[j + 1] = samp[j]; --j; } samp[j + 1] = v; }
+    double sum = 0.0; for (int i = 0; i < got; ++i) sum += samp[i];
+    vk_watchdog_maybe_start();
+    fprintf(stderr, "[INITPROBE] empty-CB fence wake us: med=%.1f p90=%.1f max=%.1f mean=%.1f | submit us mean=%.1f (N=%d)\n",
+            samp[got / 2], samp[(int) (got * 0.9)], samp[got - 1], sum / got, sub_s / got * 1e6, got);
+}
+
 int wubu_vk_ready(void) {
     __atomic_fetch_add(&g_ready_calls, 1, __ATOMIC_RELAXED);
     if (L.state) return L.state == 1;
@@ -742,6 +856,7 @@ int wubu_vk_ready(void) {
     /* iq_pool_init NOT called here: ready() can run under g_vk_lane_mtx (first touch inside a lane
      * wrapper), and pool init takes that mutex for act_ready -- self-deadlock. Checkout inits instead,
      * before the wrapper takes the lane lock. */
+    vk_init_probe();
     L.state = 1;
     return 1;
 }
@@ -1399,7 +1514,7 @@ static void up_drain_slot_locked(int sl)
         return;
     }
     if (!g_up_pend[sl]) return;
-    { static double _uw = 0.0; static long _un = 0; const double _u0 = vk_now(); vk_counted_wait(L.dev, 1, &L.up_fence[sl], VK_TRUE, UINT64_MAX); _uw += vk_now() - _u0; if (getenv("IN2_UPWAIT") && (++_un % 512) == 0) fprintf(stderr, "[UPWAIT] waits=%ld total=%.3f s\n", _un, _uw); }
+    { static double _uw = 0.0; static long _un = 0; const double _u0 = vk_now(); vk_wait_name("upload"); vk_counted_wait(L.dev, 1, &L.up_fence[sl], VK_TRUE, UINT64_MAX); _uw += vk_now() - _u0; vk_wait_name("wait"); if (getenv("IN2_UPWAIT") && (++_un % 512) == 0) fprintf(stderr, "[UPWAIT] waits=%ld total=%.3f s\n", _un, _uw); }
     vkResetFences(L.dev, 1, &L.up_fence[sl]);
     g_up_pend[sl] = 0;
     wb_hive_foreach(&L.cache_hive, clear_uploading_cb, (void *) (intptr_t) g_up_pend_gen[sl]);
@@ -4541,7 +4656,9 @@ static int wubu_vk_router_inner(const float *x, const float *W, const float *bia
     { /* RTRSUB submit time (recorded after submit below via _rs1->wait line) */ }
     const double _rs1 = vk_now();
     ++g_vk_subs; if (vk_submit_locked(&si, A.fence) != VK_SUCCESS) return 0;
+    vk_wait_name("router");
     if (vk_counted_wait(L.dev, 1, &A.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return 0;
+    vk_wait_name("wait");
     { const double _rn = vk_now(); g_rtr_s[3] += _rn - _rs1; ++g_rtr_n[3]; } /* RTRSUB wait incl submit */
     if (g_rtrq) { uint64_t _tv[2] = {0,0}; if (vkGetQueryPoolResults(L.dev, g_rtrq, 0, 2, sizeof(_tv), _tv, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) { g_rtr_gpu += (double)(_tv[1] - _tv[0]) * (double)g_ts_period * 1e-9; ++g_rtr_gpun; } } /* RTRTS read */
     memcpy(idx_out, RV.ip, sizeof(int) * (size_t) top_k);
@@ -7958,8 +8075,10 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
     { extern double g_mt2_preA, g_mt2_preB; const double _mn = vk_now(); g_mt2_preA += _mt2_tA - _mt2_t0; g_mt2_preB += _mn - _mt2_tA; } /* MOETIME2 pre split */
     _mt2_tsub = vk_now();
     if (vk_submit_locked(&si, cx->fence) != VK_SUCCESS) { for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); /* qds persistent: no free */ } if (gds_keep) vkFreeDescriptorSets(L.dev, cx->dpool, 1, &gds_keep); entry_unpin(cx->pinned); cx->pinned = NULL; for (int k = 0; k < cx->gat_n; ++k) entry_unpin(cx->gat[k]); cx->gat_n = 0; t_iq_hold = 0; return -12; }
+    vk_wait_name("moe_chain");
     if (vk_counted_wait(L.dev, 1, &cx->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) { for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); /* qds persistent: no free */ } if (gds_keep) vkFreeDescriptorSets(L.dev, cx->dpool, 1, &gds_keep); entry_unpin(cx->pinned); cx->pinned = NULL; for (int k = 0; k < cx->gat_n; ++k) entry_unpin(cx->gat[k]); cx->gat_n = 0; t_iq_hold = 0; return -13; }
     { extern double g_mt2_pre, g_mt2_exec; g_mt2_pre += _mt2_tsub - _mt2_t0; g_mt2_exec += vk_now() - _mt2_tsub; } /* MOETIME2 split */
+    vk_wait_name("wait");
     if (chain_ts_on() && cx->tsq) { uint64_t _tv[3] = {0,0,0}; if (vkGetQueryPoolResults(L.dev, cx->tsq, 0, 3, sizeof(_tv), _tv, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) { const float _per = g_ts_period; g_cts_s[0] += (double)(_tv[1] - _tv[0]) * _per * 1e-9; g_cts_s[1] += (double)(_tv[2] - _tv[1]) * _per * 1e-9; ++g_cts_n; } } /* CHAIN_TS readback */
     {   VkMappedMemoryRange mr = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
         mr.memory = cx->outm; mr.offset = 0; mr.size = VK_WHOLE_SIZE;
