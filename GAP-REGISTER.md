@@ -3334,3 +3334,12 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   barrier count and tile width are not levers in either regime. Remaining decode
   pools: bf16_mv1 1448, gu_cm_m1 899, dn_cm_m1 471, relpos 340, attn_res_mix 228,
   norms ~450 (all ms per gen128 run).
+
+## 2026-12-10 relpos packed-half loads: WASH + numerics change -- reverted
+- u32-pair KV/q/gate loads via unpackHalf2x16 in ink_relpos_sink_gqa:
+  333.7 vs 340 ms (noise); bench512 fp changed dcdceeecad81cc8c -> 171bb79d --
+  packed-half path is NOT bit-identical on NVIDIA driver (suspected fp16x2
+  contraction in dot()). Reverted comp+spv; original restored fp-verified.
+- Lesson: load-mechanics rewrites that change value representation can change
+  numerics via driver contraction even with identical source-level math.
+  (bf16_mv1 v2 stayed bit-identical because it kept float() widening per element.)
