@@ -3066,3 +3066,7 @@ Slice 4: prefill M>1 (block attn + q8row GEMM batch) + real-text tokenizer path.
 - gguf_w13_iq2 in ink_moe_gu_situ.comp (66B blocks, db=d*(0.5+topnib)*0.25, 256-grid LO/HI, ksigns). Python decode bit-exact vs strata dequant_row; isolated exact 1e-7; composed (real spv pair) exact on blk7 e0 + blk13 arena body (2e-8). All 128 blk13 bodies byte-match GGUF (arena range dump vs independent extraction). Manual-extraction trap: expert stride = 1368576 (594*2304), NOT 1369088 — my earlier e>0 rows were drifted garbage; loader unaffected.
 - Gate widened gu16/dn42 (blk 7,12,13,14) -> 1280 native experts. blk7/12 improve RMS at every k (14/16 subset); blk13/14 alone mixed but exact in isolation -> downstream interaction noise, NOT a bug. Keep exact-default.
 - Remaining SK layers: blk5,7? no—blk5 IQ2_XXS/dn40, blk8 IQ2_XXS/dn40 (NVFP4 dn), blk9-11,15,17,18,22 IQ2_XS, blk16,19,20,21,23 IQ2_S. Next slices: IQ2_XS gu, NVFP4 dn, IQ2_S gu (same harness method).
+
+## 2026-12-10 slice-2c DONE: exact IQ2_XS gu (strata-vk, next commit)
+- gguf_w13_iq2xs (74B blocks, nibble scales, 512-grid, KSIGN2 shared). Bit-exact python vs strata dequant; isolated 1e-7; in-engine k0 RMS 0.59, gguf=1664 native experts (blk10,15,22 added).
+- Remaining SK: IQ2_S gu (blk16,20,21,23 dn42; blk19 dn40) + NVFP4 dn (type40: blk5,8,9,11,17,18,19) + blk18 IQ2_XXS/dn40. Next: IQ2_S gu, then NVFP4 dn kernel.
