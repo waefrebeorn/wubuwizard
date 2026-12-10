@@ -358,4 +358,11 @@ typedef struct {
 extern vk_sd_state_t SD;
 int rn_ready(void); int sx_ready(void); int av_ready(void); int sd_ready(void);
 void ts_bucket_add(void *ra, double sec);
+void graph_barrier(VkCommandBuffer cb);
+VkBuffer graph_buf_impl(vk_graph_t *g, size_t bytes, int mapped, float **out_map);
+VkBuffer graph_buf_impl_dlp(vk_graph_t *g, size_t bytes, float **out_map); /* fwd: device-local variant for compute-read-heavy weight buffers */ VkBuffer graph_buf_impl(vk_graph_t *g, size_t bytes, int mapped, float **out_map);
+int graph_ds_alloc(vk_graph_t *g, VkDescriptorSetLayout dsl, VkDescriptorSet *out);
+void graph_ds_write(VkDescriptorSet ds, VkBuffer *bufs, int nbuf);
+void graph_ds_write_off(VkDescriptorSet ds, VkBuffer *bufs, const VkDeviceSize *offs, int nbuf);
+entry *graph_entry_resolve(int64_t tid, const void *rows, int ty, int n_rows, int n_in);
 #endif
