@@ -2954,3 +2954,15 @@ submit/token (run_graph full ds list; experts read from mapped sec4 arena,
 plan-buffer indirect kernels) vs ours 421 submits/token. Endgame for ours
 = plan-driven gather kernels over mapped arena + mega-CB; our chain needs
 host staging between router and record, strata does not.
+## 2026-12-10 Nanbeige4.3-3B probed firsthand (official Q4_K_M GGUF header)
+arch=nanbeige block_count=22 num_loops=2 d=3072 ff=10752 heads=48 kv=8 hd=64
+rope_dim=128 rope_base=1.2e8 ctx=524288 skip_loop_final_norm=False
+201 tensors: attn Q6_K(14), ffn_gate/up Q4_K(12), ffn_down Q5_K(13), embd/output Q6_K.
+AA Intelligence Index 15 (#1 open <20B), Apache-2.0. PLAN (user directive):
+runner on STRATA-VK base (vk_rt + composed kernels rms_norm/qk_norm_rope/
+swiglu/argmax/embed/kv_store exist; K-quants transcode->SK_W8 at load like
+force-SK experts, reuse ink_linear_sk_mv_*), NOT llama.cpp. Brain registry:
+nanbeige recognised, supported=false until runner lands.
+SK GEMM update: fires ONLY in prefill (n=48 @gen8, M>=128 gate); gen1/gen2
+identical on/off, tok3 flips = small numeric error in grouped kernels
+(suspect dn pair rows). Parked gated OFF.

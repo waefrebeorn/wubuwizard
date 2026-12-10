@@ -28,6 +28,13 @@ static const wubu_arch_entry_t g_arch_registry[] = {
      * RECOGNISED so the geometry can be read and printed; NOT runnable -- there is no SSM/indexer/PLE implementation yet,
      * which is why the runner below is forced to UNKNOWN and `supported` reports honestly. */
     { "qwen4exp",    WUBU_ARCH_QWEN4EXP, WUBU_FAMILY_HYBRID_SSM, WUBU_LAYOUT_BLK,         false, true,  false },
+    /* Nanbeige4.3-3B: dense looped transformer. Probed firsthand from official Q4_K_M GGUF:
+     * block_count=22, num_loops=2 (44 virtual layers, weights shared, per-loop KV),
+     * d=3072, ffn=10752, heads=48 kv=8 (hd=64), rope_dim=128 base=1.2e8, ctx=524288,
+     * skip_loop_final_norm=False. RECOGNISED so geometry reads honestly; NOT runnable yet --
+     * runner is being built on the strata-vk base (vk_rt + SK transcode + composed kernels),
+     * NOT llama.cpp (user directive: llama is slow debt). */
+    { "nanbeige",    WUBU_ARCH_NANBEIGE, WUBU_FAMILY_TRANSFORMER, WUBU_LAYOUT_BLK,         false, true,  false },
     { "deepseek2",   WUBU_ARCH_DEEPSEEK,  WUBU_FAMILY_MOE,        WUBU_LAYOUT_BLK,          true,  true,  false },
     { "phi2",        WUBU_ARCH_PHI,       WUBU_FAMILY_TRANSFORMER, WUBU_LAYOUT_BLK,          true,  true,  false },
     { "phi3",        WUBU_ARCH_PHI,       WUBU_FAMILY_TRANSFORMER, WUBU_LAYOUT_BLK,          true,  true,  false },
@@ -56,6 +63,7 @@ const char *wubu_arch_id_name(wubu_arch_id_t id)
     case WUBU_ARCH_QWEN: return "qwen";
     case WUBU_ARCH_QWEN_MOE: return "qwen-moe";
     case WUBU_ARCH_QWEN4EXP: return "qwen4exp";
+    case WUBU_ARCH_NANBEIGE: return "nanbeige";
     case WUBU_ARCH_DEEPSEEK: return "deepseek";
     case WUBU_ARCH_MISTRAL: return "mistral";
     case WUBU_ARCH_PHI: return "phi";
@@ -186,7 +194,7 @@ int wubu_arch_probe(gguf_ctx *ctx, wubu_arch_spec_t *out)
     else if (has_blk) out->layout = WUBU_LAYOUT_BLK;
 
     /* Recognised is not the same as runnable: qwen4exp has no SSM/indexer/PLE implementation, so claim no runner. */
-    if (out->id == WUBU_ARCH_QWEN4EXP) out->runner = WUBU_RUNNER_UNKNOWN; else
+    if (out->id == WUBU_ARCH_QWEN4EXP || out->id == WUBU_ARCH_NANBEIGE) out->runner = WUBU_RUNNER_UNKNOWN; else
     out->runner = out->id == WUBU_ARCH_GEMMA4 ? WUBU_RUNNER_GEMMA4 :
                   (out->family == WUBU_FAMILY_HYBRID_SSM ? WUBU_RUNNER_SSM :
                    (out->family == WUBU_FAMILY_MOE ? WUBU_RUNNER_MOE :
