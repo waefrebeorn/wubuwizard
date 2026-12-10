@@ -3571,3 +3571,14 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   covers 19/24 gu layers; situ remainder 982 ms = IQ2_S (23) layers only.
 - M=147 dump: garbage 0, argmax 147/147, maxrms 1.03.
 - Left in reg: IQ2_S (code 23, 5 layers) branch does not exist yet.
+
+## 2026-12-10 slice3m IQ2_S reg ROUTED -- all gu types covered (73.3 ppts)
+- Code-23 branch from situ gguf_w13_iq2s: 82 B blocks, idx = qs byte |
+  ((qh[g]<<(8-2l))&0x300), direct sign bytes @34+, scales @74+, grid
+  itab[5760/6784+idx]. REG gate now 20||21||22||23 (24/24 gu layers).
+- bench512 REG fp `dcdceeecad81cc8c` exact, prefill 73.3 ppts (XS-only
+  70.4, situ 63.3). IQ2_S share 351 ms vs ~622 situ saved (1.77x).
+  gu_reg 2341 ms n=48 vs situ-only gu 3466 ms class.
+- M=147 dump: garbage 0, argmax 146/147, maxrms 1.30 (Q8 class).
+- slice3m gu coverage COMPLETE. Remaining prefill pools now: dn situ
+  (2088 ms class, dn_reg lossy-class opt-in), bf16_mm 1092, f32_mm 515.

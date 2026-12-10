@@ -2081,7 +2081,7 @@ index 994045e..89a95b5 100644
          if (!wrap_model_buffers(cx, plan_body_bytes, err)) return false;
  
 diff --git a/engine/src/inkling2/vulkan/ink_vk_runner.h b/engine/src/inkling2/vulkan/ink_vk_runner.h
-index 9e4584d..961adb2 100644
+index 9e4584d..2ec4f26 100644
 --- a/engine/src/inkling2/vulkan/ink_vk_runner.h
 +++ b/engine/src/inkling2/vulkan/ink_vk_runner.h
 @@ -17,13 +17,19 @@
@@ -2787,7 +2787,7 @@ index 9e4584d..961adb2 100644
 +                            d.p = &p_moe_gu_cm; d.indirect = nullptr;
 +                            d.grid[0] = 9; d.grid[1] = (uint32_t)(c.n_experts * 32); d.grid[2] = 1;
 +                        }
-+                        if (M >= kMoePfMinM && (layer_homog_gu[ip] == 20 || layer_homog_gu[ip] == 21 || layer_homog_gu[ip] == 22) && M <= 2048 &&
++                        if (M >= kMoePfMinM && (layer_homog_gu[ip] == 20 || layer_homog_gu[ip] == 21 || layer_homog_gu[ip] == 22 || layer_homog_gu[ip] == 23) && M <= 2048 &&
 +                            std::getenv("INK_VK_MOE_REG") && std::getenv("INK_VK_MOE_REG")[0] == '1') {
 +                            // slice3m: Q8-stage activations, then register-reuse gu (IQ1_S layers)
 +                            vk::Dispatch qa;
@@ -4686,10 +4686,10 @@ index 0000000..4dd3517
 Binary files /dev/null and b/engine/vulkan/shaders/inkling2/ink_moe_gu_gemm.spv differ
 diff --git a/engine/vulkan/shaders/inkling2/ink_moe_gu_reg.comp b/engine/vulkan/shaders/inkling2/ink_moe_gu_reg.comp
 new file mode 100644
-index 0000000..e76beea
+index 0000000..e2df533
 --- /dev/null
 +++ b/engine/vulkan/shaders/inkling2/ink_moe_gu_reg.comp
-@@ -0,0 +1,191 @@
+@@ -0,0 +1,227 @@
 +// ink_moe_gu_reg.comp - slice3m register-reuse gate/up (CUDA dp4a structure).
 +// grid (144, n_slots) indirect like situ, 256 threads (8 subgroups = 8 rows).
 +// Activations come Q8_1_G32-quantized (binding 2 = ink_q8_act output words).
@@ -4731,7 +4731,7 @@ index 0000000..e76beea
 +
 +    const int e = uexp[y], off = uoff[y], n = ucnt[y];
 +    const uint gu_code = ED_GU(exb, e);
-+    if (gu_code != 20u && gu_code != 21u && gu_code != 22u) return;  // IQ1_S / IQ2_XXS / IQ2_XS (reg slice3m)
++    if (gu_code != 20u && gu_code != 21u && gu_code != 22u && gu_code != 23u) return;  // reg slice3m: all IQ gu types
 +    const uint dn_code = ED_DN(exb, e);
 +    const bool is_sk_dn = (dn_code != 15u && dn_code != 16u && dn_code != 20u && dn_code != 24u);
 +    const int c = int(ED_CHUNK(exb, e));
@@ -4740,7 +4740,7 @@ index 0000000..e76beea
 +    const float gs = SEC4F32(c, body + 16u);
 +    const float us = SEC4F32(c, body + 20u);
 +    const float inv_sq = is_sk_dn ? (1.0 / SEC4HF(c, body + uint(2 * r))) : 1.0;
-+    const uint rowb = gu_code == 20u ? 450u : (gu_code == 22u ? 666u : 594u);
++    const uint rowb = gu_code == 20u ? 450u : (gu_code == 22u ? 666u : (gu_code == 23u ? 738u : 594u));
 +    uint rg, ru;
 +    if ((flags & 1u) != 0u) { rg = body + 32u + uint(2 * r) * rowb; ru = rg + rowb; }
 +    else { rg = body + 32u + uint(r) * rowb; ru = body + 32u + (1152u + uint(r)) * rowb; }
@@ -4759,7 +4759,7 @@ index 0000000..e76beea
 +        }
 +        // Cooperative act staging for this token chunk (IQ1_S + IQ2_XXS paths).
 +        // Barrier before overwrite (prev chunk dots must drain) + after load.
-+        if (gu_code == 20u || gu_code == 21u || gu_code == 22u) {
++        if (gu_code == 20u || gu_code == 21u || gu_code == 22u || gu_code == 23u) {
 +            barrier();
 +            const uint tid256 = gl_LocalInvocationIndex;
 +            for (uint idx = tid256; idx < 4608u; idx += 256u) {
@@ -4808,6 +4808,42 @@ index 0000000..e76beea
 +                    float(dotPacked4x8EXT(int(wu0w), int(xa0)) + dotPacked4x8EXT(int(wu1w), int(xa1))));
 +                ag[i] = fma(dlg * ad, isg, ag[i]);
 +                au[i] = fma(dlu * ad, isu, au[i]);
++            }
++        }
++        } else if (gu_code == 23u) {
++        // IQ2_S (type 22): block 82 B (situ gguf_w13_iq2s); dbg folds into fma coeff.
++        const uint qoff = 2u + (4u * sub + l4);
++        for (uint b = 0u; b < 9u; ++b) {
++            const uint bg = rg + b * 82u;
++            const uint bu = ru + b * 82u;
++            const uint scg = uint(S4B(c, bg + 74u + sub));
++            const uint scu = uint(S4B(c, bu + 74u + sub));
++            const uint qhg = uint(S4B(c, bg + 66u + sub));
++            const uint qhu = uint(S4B(c, bu + 66u + sub));
++            const uint idxg = uint(S4B(c, bg + qoff)) | ((qhg << (8u - 2u * l4)) & 0x300u);
++            const uint idxu = uint(S4B(c, bu + qoff)) | ((qhu << (8u - 2u * l4)) & 0x300u);
++            const uint sgg = uint(S4B(c, bg + 34u + (4u * sub + l4)));
++            const uint sgu = uint(S4B(c, bu + 34u + (4u * sub + l4)));
++            const float dg = SEC4HF(c, bg), du = SEC4HF(c, bu);
++            const float dbg = dg * (0.5 + float(l4 < 2u ? (scg & 15u) : (scg >> 4))) * 0.25;
++            const float dbu = du * (0.5 + float(l4 < 2u ? (scu & 15u) : (scu >> 4))) * 0.25;
++            const uint gw0 = itab[5760u + idxg], gw1 = itab[6784u + idxg];
++            const uint uw0 = itab[5760u + idxu], uw1 = itab[6784u + idxu];
++            const vec4 wg0 = vec4(float(gw0 & 255u), float((gw0 >> 8) & 255u), float((gw0 >> 16) & 255u), float((gw0 >> 24) & 255u))
++                * vec4((sgg & 1u) != 0u ? -1.0 : 1.0, (sgg & 2u) != 0u ? -1.0 : 1.0, (sgg & 4u) != 0u ? -1.0 : 1.0, (sgg & 8u) != 0u ? -1.0 : 1.0);
++            const vec4 wg1 = vec4(float(gw1 & 255u), float((gw1 >> 8) & 255u), float((gw1 >> 16) & 255u), float((gw1 >> 24) & 255u))
++                * vec4((sgg & 16u) != 0u ? -1.0 : 1.0, (sgg & 32u) != 0u ? -1.0 : 1.0, (sgg & 64u) != 0u ? -1.0 : 1.0, (sgg & 128u) != 0u ? -1.0 : 1.0);
++            const vec4 wu0 = vec4(float(uw0 & 255u), float((uw0 >> 8) & 255u), float((uw0 >> 16) & 255u), float((uw0 >> 24) & 255u))
++                * vec4((sgu & 1u) != 0u ? -1.0 : 1.0, (sgu & 2u) != 0u ? -1.0 : 1.0, (sgu & 4u) != 0u ? -1.0 : 1.0, (sgu & 8u) != 0u ? -1.0 : 1.0);
++            const vec4 wu1 = vec4(float(uw1 & 255u), float((uw1 >> 8) & 255u), float((uw1 >> 16) & 255u), float((uw1 >> 24) & 255u))
++                * vec4((sgu & 16u) != 0u ? -1.0 : 1.0, (sgu & 32u) != 0u ? -1.0 : 1.0, (sgu & 64u) != 0u ? -1.0 : 1.0, (sgu & 128u) != 0u ? -1.0 : 1.0);
++            for (int i = 0; i < 8; ++i) {
++                if (i >= mm) break;
++                const float ad = sh_ad[i * 72 + int(b * 8u + sub)];
++                const vec4 xa0 = vec4(i8x4(sh_act[i * 576 + int(b) * 64 + int(sub) * 8 + int(l4) * 2]));
++                const vec4 xa1 = vec4(i8x4(sh_act[i * 576 + int(b) * 64 + int(sub) * 8 + int(l4) * 2 + 1]));
++                ag[i] = fma(dbg * ad, dot(wg0, xa0) + dot(wg1, xa1), ag[i]);
++                au[i] = fma(dbu * ad, dot(wu0, xa0) + dot(wu1, xa1), au[i]);
 +            }
 +        }
 +        } else if (gu_code == 22u) {
@@ -4883,7 +4919,7 @@ index 0000000..e76beea
 +}
 diff --git a/engine/vulkan/shaders/inkling2/ink_moe_gu_reg.spv b/engine/vulkan/shaders/inkling2/ink_moe_gu_reg.spv
 new file mode 100644
-index 0000000..e86dff1
+index 0000000..bab2ef4
 Binary files /dev/null and b/engine/vulkan/shaders/inkling2/ink_moe_gu_reg.spv differ
 diff --git a/engine/vulkan/shaders/inkling2/ink_moe_gu_sh.comp b/engine/vulkan/shaders/inkling2/ink_moe_gu_sh.comp
 new file mode 100644
