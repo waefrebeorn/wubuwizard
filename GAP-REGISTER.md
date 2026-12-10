@@ -3358,3 +3358,10 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   contraction differed. Reverted; fp restored. The mix_norm 3-pass structure
   stands; any future attempt needs a different decomposition (e.g. grid-split
   over d with a second reduction kernel -- numerics-changing by design).
+
+## 2026-12-10 bf16_mv1 v3 (8 rows/subgroup) NEGATIVE -- reverted
+- 8 rows/subgroup + grid (N+63)/64: 1467 -> 1555 ms at gen128 (bit-identical fp
+  verified). Halved workgroup count hurts more than extra MLP helps: mv1 grids
+  are small (N=2304 -> 72 WG; N=512 -> 16 WG over 20 SMs). Untried: split-K
+  (numerics-changing; would need the lossy INK_VK_MOE_CM gate class).
+- ink_spin 63 ms is doorbell host-sync wait (overlaps host recording), not waste.
