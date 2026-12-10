@@ -3476,3 +3476,13 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   IQ1_S reg unaffected (573 ms, fp `dcdceeecad81cc8c`).
 - Next candidates: wide u32 aux loads via sec4 u32 view; IQ2_XS/S likely
   same profile; dn reg (Q2_0 codes int-friendly); SPIR-V OpDot edit for DP4A.
+
+## 2026-12-10 slice3m dn_reg (Q2_0): 1.18x but lossy fp class -- own gate
+- ink_moe_dn_reg: 1250 ms vs ~1479 ms situ share (17 Q2_0 layers) = 1.18x.
+  With REG+DNREG bench512 fp flips to `171bb79dc8e18503` (Q8 h-staging
+  error > margins); REG-only (gu IQ1_S) keeps `dcdceeecad81cc8c`.
+  Overall prefill gain negligible (63.0 -> 63.5 ppts). dn_reg gated
+  INK_VK_MOE_DNREG=1 on top of INK_VK_MOE_REG=1. q8_act now (M,BPT).
+- Register-reuse float-dot path caps ~1.2-1.5x/layer; CUDA gap is DP4A.
+  Next: SPIR-V OpDot post-edit probe, or decode-side work (cm_m1 26.5 vs
+  CUDA 41.9 tps).
