@@ -185,6 +185,8 @@ typedef struct {
                                       eviction must not destroy buffers mid-record (dispatch fault wedge) */
     int uploading;                 /* async DMA in flight: eviction skips, cache_get_pinned waits */
     int hive_idx;                  /* stable slot index in the entry hive (-1 for scratch entries) */
+    int arena_chunk;               /* >=0: w/ws are buffer objects bound into this arena chunk range */
+    VkDeviceSize arena_off, arena_need;
 } entry;
 
 long g_vk_subs, g_vk_waits;
@@ -797,6 +799,94 @@ static int pool_of_ty(int ty) {
      * Pool 1 is the small dense projections reused every token; pool 0 keeps head + expert unions. */
     return (ty == 8 || ty == 12 || ty == 13 || ty == 14) ? 1 : 0;
 }
+/* ---- Pool-2 slab arena (2026-12-09): per-slab buffer OBJECTS bound into chunked device
+ * memory -- vkAllocateMemory once per 256MB chunk instead of twice per slab (measured pair
+ * alloc 171 us/finish; create+bind ~3 us). Descriptors/copies unchanged (own VkBuffer each,
+ * offset 0). Exact-size range bins recycle; chunks live for the process. Escape IN2_NO_ARENA=1. */
+#define ARENA_CHUNK ((VkDeviceSize) 256ull * 1024 * 1024)
+static struct { VkDeviceMemory mem; VkDeviceSize used; } g_arena[64];
+static int g_arena_n; static VkDeviceSize g_arena_bytes;
+static struct { int chunk; VkDeviceSize off, need; } g_arena_free[16384];
+static int g_arena_free_n;
+static VkDeviceSize g_arena_align;
+static int arena_ensure_align(void)
+{
+    if (g_arena_align) return 1;
+    VkBuffer b; VkBufferCreateInfo bi = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    bi.size = 256; bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
+    if (vkCreateBuffer(L.dev, &bi, NULL, &b) != VK_SUCCESS) return 0;
+    VkMemoryRequirements mr; vkGetBufferMemoryRequirements(L.dev, b, &mr);
+    vkDestroyBuffer(L.dev, b, NULL);
+    g_arena_align = mr.alignment < 256 ? 256 : mr.alignment;
+    return 1;
+}
+static int arena_new_chunk(void)
+{
+    if (g_arena_n >= 64) return -1;
+    VkBuffer b; VkDeviceMemory m;
+    if (!buf_make(ARENA_CHUNK, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &b, &m, NULL)) return -1;
+    vkDestroyBuffer(L.dev, b, NULL);   /* memory outlives the probe buffer */
+    g_arena[g_arena_n].mem = m; g_arena[g_arena_n].used = 0;
+    g_arena_bytes += ARENA_CHUNK;
+    return g_arena_n++;
+}
+static int arena_range_alloc(VkDeviceSize need, int *chunk_out, VkDeviceSize *off_out)
+{
+    for (int i = g_arena_free_n - 1; i >= 0; --i)
+        if (g_arena_free[i].need == need) {
+            *chunk_out = g_arena_free[i].chunk; *off_out = g_arena_free[i].off;
+            g_arena_free[i] = g_arena_free[--g_arena_free_n]; return 1;
+        }
+    if (need > ARENA_CHUNK) return 0;
+    if (g_arena_n == 0 || g_arena[g_arena_n - 1].used + need > ARENA_CHUNK) {
+        if (g_arena_bytes + ARENA_CHUNK > pool_budget(2) + ARENA_CHUNK) return 0;
+        if (arena_new_chunk() < 0) return 0;
+    }
+    *chunk_out = g_arena_n - 1; *off_out = g_arena[g_arena_n - 1].used;
+    g_arena[g_arena_n - 1].used += need;
+    return 1;
+}
+static void arena_range_free(int chunk, VkDeviceSize off, VkDeviceSize need)
+{
+    if (g_arena_free_n < 16384) {
+        g_arena_free[g_arena_free_n].chunk = chunk;
+        g_arena_free[g_arena_free_n].off = off;
+        g_arena_free[g_arena_free_n].need = need;
+        ++g_arena_free_n;
+    }
+}
+static int arena_pair_alloc(VkDeviceSize wb, VkDeviceSize sb, VkBufferUsageFlags usage, entry *e)
+{
+    if (!arena_ensure_align()) return 0;
+    const VkDeviceSize aw = (wb + g_arena_align - 1) & ~(g_arena_align - 1);
+    const VkDeviceSize need = aw + sb;
+    int chunk; VkDeviceSize off;
+    if (!arena_range_alloc(need, &chunk, &off)) return 0;
+    VkDeviceMemory mem = g_arena[chunk].mem;
+    VkBufferCreateInfo bi = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    bi.usage = usage; bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    bi.size = wb;
+    if (vkCreateBuffer(L.dev, &bi, NULL, &e->w) != VK_SUCCESS) { arena_range_free(chunk, off, need); return 0; }
+    bi.size = sb;
+    if (vkCreateBuffer(L.dev, &bi, NULL, &e->ws) != VK_SUCCESS) { vkDestroyBuffer(L.dev, e->w, NULL); e->w = VK_NULL_HANDLE; arena_range_free(chunk, off, need); return 0; }
+    if (vkBindBufferMemory(L.dev, e->w, mem, off) != VK_SUCCESS || vkBindBufferMemory(L.dev, e->ws, mem, off + aw) != VK_SUCCESS) {
+        vkDestroyBuffer(L.dev, e->w, NULL); vkDestroyBuffer(L.dev, e->ws, NULL);
+        e->w = e->ws = VK_NULL_HANDLE; arena_range_free(chunk, off, need); return 0; }
+    e->wm = mem; e->wsm = VK_NULL_HANDLE;
+    e->arena_chunk = chunk; e->arena_off = off; e->arena_need = need;
+    return 1;
+}
+static void entry_release_buffers(entry *e)
+{
+    if (e->w) vkDestroyBuffer(L.dev, e->w, NULL);
+    if (e->ws) vkDestroyBuffer(L.dev, e->ws, NULL);
+    e->w = VK_NULL_HANDLE; e->ws = VK_NULL_HANDLE;
+    if (e->arena_chunk >= 0) { arena_range_free(e->arena_chunk, e->arena_off, e->arena_need); e->arena_chunk = -1; }
+    else { if (e->wm) vkFreeMemory(L.dev, e->wm, NULL); if (e->wsm) vkFreeMemory(L.dev, e->wsm, NULL); }
+    e->wm = VK_NULL_HANDLE; e->wsm = VK_NULL_HANDLE;
+}
+
 /* FIFO eviction was the residency cache's worst policy for this workload: the visit order is layer-major and cyclic
  * (every token walks layers 0..39), so the oldest-inserted entries are exactly the ones the next token needs first.
  * Hits stamp a tick; eviction takes the coldest. Pointer-safe (no struct moves -- callers hold entry pointers). */
@@ -846,8 +936,7 @@ static int cache_evict_oldest(int pool) {
     /* no vkDeviceWaitIdle here: evict_make_room idles ONCE before the whole batch (below) */
     if (getenv("IN2_VK_EVICT")) fprintf(stderr, "EVICT id=%lld ty=%d bytes=%zu res=%zu cache_n=%d pins=%d\n",
         (long long) e->id, e->ty, e->bytes, L_res_bytes, L.cache_n, e->pins);
-    if (e->w)  { vkDestroyBuffer(L.dev, e->w, NULL);  vkFreeMemory(L.dev, e->wm, NULL); }
-    if (e->ws) { vkDestroyBuffer(L.dev, e->ws, NULL); if (e->wsm) vkFreeMemory(L.dev, e->wsm, NULL); }
+    entry_release_buffers(e);
     if (e->ds)  vkFreeDescriptorSets(L.dev, L.dp, 1, &e->ds);
     if (e->dsg) vkFreeDescriptorSets(L.dev, L.dpg, 1, &e->dsg);
     L_res_bytes -= (e->bytes < L_res_bytes ? e->bytes : L_res_bytes);
@@ -1334,8 +1423,7 @@ static entry *cache_get_pinned(int64_t id) {
     entry *e = cache_get_inner(id);
     if (e && e->uploading && g_up_fault) {
         /* faulted batch entry: weights never landed -- destroy + free under the lock, report miss */
-        if (e->w)  { vkDestroyBuffer(L.dev, e->w, NULL);  vkFreeMemory(L.dev, e->wm, NULL); }
-        if (e->ws) { vkDestroyBuffer(L.dev, e->ws, NULL); if (e->wsm) vkFreeMemory(L.dev, e->wsm, NULL); }
+        entry_release_buffers(e);
         if (e->ds)  vkFreeDescriptorSets(L.dev, L.dp, 1, &e->ds);
         if (e->dsg) vkFreeDescriptorSets(L.dev, L.dpg, 1, &e->dsg);
         L_res_bytes -= (e->bytes < L_res_bytes ? e->bytes : L_res_bytes);
@@ -1457,6 +1545,7 @@ static entry *stage_finish(int64_t id, int ty, int n_rows, int n_in, int nblk,
       memset(e, 0, sizeof *e);
       if (he) e->hive_idx = hidx; }
     e->gen = ++g_entry_gen;
+    e->arena_chunk = -1; e->arena_off = 0; e->arena_need = 0;
     e->id = id; e->ty = ty; e->n_rows = n_rows; e->n_in = n_in; e->nblk = nblk;
     if (!scratch) e->lru_tick = ++g_lru_tick;
     e->bytes = wbytes + sbytes;
@@ -1469,7 +1558,14 @@ static entry *stage_finish(int64_t id, int ty, int n_rows, int n_in, int nblk,
      * long-prompt OOM: 27 failures then a loud crash; reserve-raise A/B cost 2.3 tok/s decode). */
     const VkBufferUsageFlags pair_usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     int okpk = 0;
-    if (!getenv("IN2_NO_PAIRALLOC")) {
+    if (pool == 2 && !scratch && !getenv("IN2_NO_ARENA")) {
+        okpk = arena_pair_alloc((VkDeviceSize) wbytes, (VkDeviceSize) sbytes, pair_usage, e);
+        if (!okpk) {
+            for (int t = 0; t < 64 && !okpk && cache_evict_oldest(pool); ++t)
+                okpk = arena_pair_alloc((VkDeviceSize) wbytes, (VkDeviceSize) sbytes, pair_usage, e);
+        }
+    }
+    if (!okpk && !getenv("IN2_NO_PAIRALLOC")) {
         okpk = buf_make_pair((VkDeviceSize) wbytes, (VkDeviceSize) sbytes, pair_usage, &e->w, &e->wm, &e->ws);
         e->wsm = VK_NULL_HANDLE;   /* paired memory: wm owns both (destroy sites guard wsm) */
         if (!okpk && !scratch) {
@@ -1554,8 +1650,7 @@ done:
             const size_t b = wbytes + sbytes;
             L_res_bytes -= (b < L_res_bytes ? b : L_res_bytes);
             L_pool_bytes[pool] -= (b < L_pool_bytes[pool] ? b : L_pool_bytes[pool]);
-            if (he->w)  { vkDestroyBuffer(L.dev, he->w, NULL);  vkFreeMemory(L.dev, he->wm, NULL); }
-            if (he->ws) { vkDestroyBuffer(L.dev, he->ws, NULL); if (he->wsm) vkFreeMemory(L.dev, he->wsm, NULL); }
+            entry_release_buffers(he);
         }
         hive_free_entry(he);
     }
@@ -4084,8 +4179,7 @@ void wubu_vk_stats(long *dispatches, long *resident_hits, long *uploads, double 
 static int shutdown_entry_cb(void *elem, void *user) {
     (void) user;
     entry *ce = elem;
-    if (ce->w) { vkDestroyBuffer(L.dev, ce->w, NULL); vkFreeMemory(L.dev, ce->wm, NULL); }
-    if (ce->ws) { vkDestroyBuffer(L.dev, ce->ws, NULL); vkFreeMemory(L.dev, ce->wsm, NULL); }
+    entry_release_buffers(ce);
     return 0;
 }
 void wubu_vk_shutdown(void) {

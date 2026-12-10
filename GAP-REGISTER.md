@@ -2691,3 +2691,10 @@ in prep spans), so row2 serves only decline/prefill paths. Kept (harmless, gated
 Real discrete shortconv submits @64 (3808): res conv (sliding:1961) + moe conv (2122) via
 in2_conv_stream -- temporally separated steps, NOT pairable. RNHIST: conv_stream 2720,
 conv_stream_res 544, conv_stream_moe 544. PF_FORCE retest: preA unchanged (1.38s) -- PF closed.
+
+## 2026-12-09 pool-2 slab arena LANDED (SF alloc 0.368->0.126s @64; pre 2.70->2.32s)
+Per-slab VkBuffer objects bound into 256MB DEVICE_LOCAL chunks (one vkAllocateMemory per
+chunk); exact-size range bins recycle on evict (entry_release_buffers at all 4 destroy
+sites). Descriptors/copies unchanged. Pool2 only; escape IN2_NO_ARENA=1; fallback paired
+alloc kept. Gates: test_vk_iq_gather 6 PASS, @64 canonical, @512 7.16 tok/s CRASH0,
+long360+32 rc0 CRASH0. Slab-budget retest: 3072->3461 uploads, 5120->10473 (thrash), 4096 optimal.
