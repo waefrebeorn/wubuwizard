@@ -3179,3 +3179,6 @@ Root cause (measured): exec_doorbell records its tape ONCE from the first M=1 ba
 
 ## 2026-12-10 DSpark tok29 flip margin MEASURED: 0.072 nats (tie class confirmed, caveat closed)
 Top128 at flip row (anchor 149935@125 row1): tok25=29.0237 vs tok6 (OFF/plain answer)=28.9516. M=8 verify vs M=1 plain numerics near-tie, same family as k6 (0.051). Not a bug; spec-decode on this engine is exact except at <0.1-nat ties. Suffix MIN16 abstains on such text so stays token-identical there. Strata slice2j-b: sampled cooldown parity line.
+
+## 2026-12-10 slice2i-e DONE — serve verify M>8 flips tokens; cap nd<=7 (measured identical at MIN6+MIN16)
+Latent bug found by repro: suffix MIN6 edit flipped tok2 (170612 vs 32629) then resynced -- even after slice2j tape fix. Cap nd=7 (batch M<=8) -> identical, accepted 14/31, dec 3072<3233ms OFF. Periodic cap cost ~0-3% (MIN16: 1026.1ms identical 2.31x). Mechanism UNVERIFIED: candidates = vk rollback ring arms only M<=8 (build_step), generic rollback_snapshot has no accepted-token replay (CUDA commit_sconv_all48 does), backend slicing last_ver overwrite. Cap sidesteps all three; M>8 serve-linear verify is now unreachable from suffix (dspark block8 already <=7). NOTE: pre-cap MIN16 periodic results were lucky (partial accepts only in done branch).
