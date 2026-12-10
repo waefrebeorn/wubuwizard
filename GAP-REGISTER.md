@@ -3550,3 +3550,13 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   M=147/512 dumps (garbage 0, argmax 146/147 class).
 - Self-caught pre-compile: flat-load indexing must be over the whole
   2592-word space, not per-token ranges (scalars loop would be empty i>=1).
+
+## 2026-12-10 slice3m IQ2_XXS reg ROUTED via shared acts (fp exact)
+- IQ2 branch act reads swapped to shared staging; load-phase guard 20||21.
+  Host REG gate now homog 20||21 (13/24 gu layers).
+- bench512 REG: fp `dcdceeecad81cc8c` exact, prefill 67.3 ppts (was 64.8
+  IQ1-only, 63.3 situ). gu_reg 1217 ms total; IQ2 share ~865 ms vs situ
+  ~1011-1169 saved = 1.2-1.35x. Earlier wakeup#13 fp flip (1ea574c5) did
+  not reproduce -- that branch state was buggy/misrouted then.
+- M=147 dump vs situ: garbage 0, argmax 147/147, maxrms 1.37 (Q8 class).
+- Remaining gu types unrouted in reg: IQ2_XS (22, 6 layers), IQ2_S (23, 5).

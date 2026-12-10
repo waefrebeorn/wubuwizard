@@ -2081,7 +2081,7 @@ index 994045e..89a95b5 100644
          if (!wrap_model_buffers(cx, plan_body_bytes, err)) return false;
  
 diff --git a/engine/src/inkling2/vulkan/ink_vk_runner.h b/engine/src/inkling2/vulkan/ink_vk_runner.h
-index 9e4584d..5434be2 100644
+index 9e4584d..3502ad1 100644
 --- a/engine/src/inkling2/vulkan/ink_vk_runner.h
 +++ b/engine/src/inkling2/vulkan/ink_vk_runner.h
 @@ -17,13 +17,19 @@
@@ -2787,7 +2787,7 @@ index 9e4584d..5434be2 100644
 +                            d.p = &p_moe_gu_cm; d.indirect = nullptr;
 +                            d.grid[0] = 9; d.grid[1] = (uint32_t)(c.n_experts * 32); d.grid[2] = 1;
 +                        }
-+                        if (M >= kMoePfMinM && layer_homog_gu[ip] == 20 && M <= 2048 &&
++                        if (M >= kMoePfMinM && (layer_homog_gu[ip] == 20 || layer_homog_gu[ip] == 21) && M <= 2048 &&
 +                            std::getenv("INK_VK_MOE_REG") && std::getenv("INK_VK_MOE_REG")[0] == '1') {
 +                            // slice3m: Q8-stage activations, then register-reuse gu (IQ1_S layers)
 +                            vk::Dispatch qa;
@@ -4686,10 +4686,10 @@ index 0000000..4dd3517
 Binary files /dev/null and b/engine/vulkan/shaders/inkling2/ink_moe_gu_gemm.spv differ
 diff --git a/engine/vulkan/shaders/inkling2/ink_moe_gu_reg.comp b/engine/vulkan/shaders/inkling2/ink_moe_gu_reg.comp
 new file mode 100644
-index 0000000..67b4041
+index 0000000..99cd09c
 --- /dev/null
 +++ b/engine/vulkan/shaders/inkling2/ink_moe_gu_reg.comp
-@@ -0,0 +1,157 @@
+@@ -0,0 +1,156 @@
 +// ink_moe_gu_reg.comp - slice3m register-reuse gate/up (CUDA dp4a structure).
 +// grid (144, n_slots) indirect like situ, 256 threads (8 subgroups = 8 rows).
 +// Activations come Q8_1_G32-quantized (binding 2 = ink_q8_act output words).
@@ -4757,9 +4757,9 @@ index 0000000..67b4041
 +            pid[i] = p; tk[i] = p >> 3;
 +            ag[i] = 0.0; au[i] = 0.0;
 +        }
-+        // Cooperative act staging for this token chunk (IQ1_S path).
++        // Cooperative act staging for this token chunk (IQ1_S + IQ2_XXS paths).
 +        // Barrier before overwrite (prev chunk dots must drain) + after load.
-+        if (gu_code == 20u) {
++        if (gu_code == 20u || gu_code == 21u) {
 +            barrier();
 +            const uint tid256 = gl_LocalInvocationIndex;
 +            for (uint idx = tid256; idx < 4608u; idx += 256u) {
@@ -4830,10 +4830,9 @@ index 0000000..67b4041
 +            const ivec4 wu1 = u8x4(itab[4352u + idxu]) * sgn4(sgu >> 4);
 +            for (int i = 0; i < 8; ++i) {
 +                if (i >= mm) break;
-+                const uint ab = (tk[i] * 72u + b * 8u + sub) * 9u;
-+                const float ad = uintBitsToFloat(act[ab]);
-+                const vec4 xa0 = vec4(i8x4(act[ab + 1u + l4 * 2u]));
-+                const vec4 xa1 = vec4(i8x4(act[ab + 2u + l4 * 2u]));
++                const float ad = sh_ad[i * 72 + int(b * 8u + sub)];
++                const vec4 xa0 = vec4(i8x4(sh_act[i * 576 + int(b) * 64 + int(sub) * 8 + int(l4) * 2]));
++                const vec4 xa1 = vec4(i8x4(sh_act[i * 576 + int(b) * 64 + int(sub) * 8 + int(l4) * 2 + 1]));
 +                ag[i] = fma(dbg * ad, dot(vec4(wg0), xa0) + dot(vec4(wg1), xa1), ag[i]);
 +                au[i] = fma(dbu * ad, dot(vec4(wu0), xa0) + dot(vec4(wu1), xa1), au[i]);
 +            }
@@ -4849,7 +4848,7 @@ index 0000000..67b4041
 +}
 diff --git a/engine/vulkan/shaders/inkling2/ink_moe_gu_reg.spv b/engine/vulkan/shaders/inkling2/ink_moe_gu_reg.spv
 new file mode 100644
-index 0000000..48a369d
+index 0000000..308fc24
 Binary files /dev/null and b/engine/vulkan/shaders/inkling2/ink_moe_gu_reg.spv differ
 diff --git a/engine/vulkan/shaders/inkling2/ink_moe_gu_sh.comp b/engine/vulkan/shaders/inkling2/ink_moe_gu_sh.comp
 new file mode 100644
