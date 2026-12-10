@@ -394,4 +394,12 @@ extern vk_sr_state_t SR;
 typedef struct { VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe; int ready, failed; } dgp_kernel_t;
 extern dgp_kernel_t SRD, ARD, BTD, LCDK, RNDK, REL;
 extern double g_cts_s[2]; extern long g_cts_n;
+int wubu_vk_kernel2(const char *spv, VkDescriptorSetLayout dsl, uint32_t pcrange, VkPipelineLayout *pl_out, VkPipeline *pipe_out);
+int wubu_vk_ds_layout(VkDescriptorSetLayout *dsl, int nbind);
+int wubu_vk_ds_pool_set(VkDescriptorPool *pool, VkDescriptorSetLayout dsl, VkDescriptorSet *ds, VkBuffer *bufs, int nbuf);
+int wubu_vk_ds_make(VkDescriptorPool pool, VkDescriptorSetLayout dsl, VkDescriptorSet *ds);
+int lc_ready(void);
+int ar_ready(void);
+int sr_ready(void);
+void write_set_q_ctx(VkDescriptorSet ds, VkBuffer w, VkBuffer ws, const iq_ctx_t *cx, VkDeviceSize dxq_off, VkDeviceSize out_off);
 #endif
