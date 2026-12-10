@@ -2538,3 +2538,15 @@ Gate test_vk_shortconv_dyn PASS relRMS ~1e-07. In-engine @64: TSFULL2 dynconv
 0.202s->0.036s/544, GPUTIME graph 2.258s->1.864s/10811, census 26512, GEN canonical.
 (NOTE: sliding CB graphs contain the same rec_dynconv pair? No -- sliding uses
 conv_stream_dgp in-graph; dynconv dw/cv pair is fullseq seg1 + discrete dyn path.)
+
+## 2026-12-09 post-dynconv state + stale TSSUB bracket note
+TSBUCK @64 post-dynconv-fix: sliding CB 1.152s/2719 (424us/graph), full_span1
+0.262s/544 (482us), total graph 1.868s/10811. @512: 6.47 tok/s canonical CRASH 0.
+TSSUB "attn=0.000s" is DEAD instrumentation: q6 was moved to norms-end (before q4)
+during TSBT work, so mq[6]-mq[4] < 0 and the guard zeroes it. True attn_win cost =
+TSCBMID - TSSUB-qkv = 0.149s/2719 = 55us/graph (unchanged). graph_barrier price:
+IN2_GRAPH_NOBAR earlier measured -9% GPU time but corrupts output; barriers stay.
+Regression: 13 gates rc=0 (iq_gather/router/sampler/topk/msggate/attn_ring/
+l2clip_tau/mixattn/rmsnorm/bt_kquant/gemm_prefill/gemm_i8bs/shortconv_dyn).
+Wall structure @64: GPU graphs 1.87s of ~5.1s fence-wait; remainder = queue-serial
+uploads (PCIe roofline, driver-serialized queues measured) + host pack ~0.4ms/upload.
