@@ -123,6 +123,15 @@ tools/agent_gauntlet/, tools/repodoc/, tools/vault/ already existed.
    test_quantized_matmul) must stay green per format. Generated
    inventories docs/{symbols,quant-literal-budget,file-size-budget}.json
    still list the deleted file — regenerate on next inventory pass.
+   Q4_0 dialect DONE 2026-12-10: wire dequant extracted to
+   gguf_reader.c dequantize_q4_0_row (precedent: dequantize_iq2_xxs_row;
+   bit-exact parity test PASS incl. tail+switch path); dead callerless
+   quantize/dequantize_q4_0_block inline pair deleted from
+   wubu_turboquant.h. Owners now: wire dequant = gguf_reader.c row fn,
+   dot = wubu_vecdot_q4_0.c. NOT copies: wubu_model.h cache dialect
+   (interleaved nibbles, KV-cache blocks) and CUDA cache kernels.
+   Next formats by same pattern: Q8_0, Q4_K/Q5_K/Q6_K (dot in
+   quantized_dot_generic.c vs dequant rows), IQ family rows.
 3. DONE (main classes) 2026-12-10: **tools/ referenced 396**: grouped
    test_*/bench_*/infer_*/train_*/gen_* into tools/{tests,bench,infer,
    train,gen}/ (327 programs, Makefile paths + run_test.sh updated;

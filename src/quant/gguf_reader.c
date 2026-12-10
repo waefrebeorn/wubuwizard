@@ -2035,22 +2035,7 @@ void gguf_dequantize(const uint8_t *data, int ggml_type, int64_t n_elems, float 
             }
             break;
         }
-        case GGML_TYPE_Q4_0: {
-            int64_t n_blocks = (n_elems + 31) / 32;
-            for (int64_t b = 0; b < n_blocks; b++) {
-                uint16_t d_bits;
-                d_bits = wubu_f16_from_bytes((const uint8_t *)(data + b * Q4_0_BLOCK_SIZE), 0);
-                float d = gguf_f16_to_f32(d_bits);
-                const uint8_t *qs = data + b * Q4_0_BLOCK_SIZE + 2;
-                for (int j = 0; j < 32 && b * 32 + j < n_elems; j++) {
-                    /* ggml layout: elems 0-15 = LOW nibbles, 16-31 = HIGH */
-                    int8_t q = (j < 16) ? (int8_t)(qs[j] & 0x0F) - 8
-                                        : (int8_t)(qs[j - 16] >> 4) - 8;
-                    output[b * 32 + j] = d * (float)q;
-                }
-            }
-            break;
-        }
+        case GGML_TYPE_Q4_0: dequantize_q4_0_row(data, output, n_elems); break;
         case GGML_TYPE_IQ1_S: dequantize_iq1_s_row(data, output, n_elems); break;
         case GGML_TYPE_IQ1_M: dequantize_iq1_m_row(data, output, n_elems); break;
         case GGML_TYPE_IQ2_XXS: dequantize_iq2_xxs_row(data, output, n_elems); break;
@@ -2413,6 +2398,26 @@ static const uint8_t ksigns_iq2xs[128] = {
      96, 225, 226,  99, 228, 101, 102, 231, 232, 105, 106, 235, 108, 237, 238, 111,
     240, 113, 114, 243, 116, 245, 246, 119, 120, 249, 250, 123, 252, 125, 126, 255,
 };
+
+// block_q4_0 (GGUF wire): fp16 d(2) + qs[16] = 18 bytes per 32 elements.
+// ggml layout: elems 0-15 = LOW nibbles, 16-31 = HIGH. Single dequant owner
+// for the wire format (dot owner: wubu_vecdot_q4_0.c). Extracted from the
+// gguf_dequantize switch 2026-12-10 (REORG item 2, Q4_0 dialect); the
+// interleaved-nibble cache dialect in wubu_model.h is a distinct format.
+void dequantize_q4_0_row(const uint8_t *data, float *output, int64_t n_elems) {
+    int64_t n_blocks = (n_elems + 31) / 32;
+    for (int64_t b = 0; b < n_blocks; b++) {
+        uint16_t d_bits;
+        d_bits = wubu_f16_from_bytes((const uint8_t *)(data + b * Q4_0_BLOCK_SIZE), 0);
+        float d = gguf_f16_to_f32(d_bits);
+        const uint8_t *qs = data + b * Q4_0_BLOCK_SIZE + 2;
+        for (int j = 0; j < 32 && b * 32 + j < n_elems; j++) {
+            int8_t q = (j < 16) ? (int8_t)(qs[j] & 0x0F) - 8
+                                : (int8_t)(qs[j - 16] >> 4) - 8;
+            output[b * 32 + j] = d * (float)q;
+        }
+    }
+}
 
 // block_iq2_xxs: d(fp16,2) + qs[64] = 66 bytes per 256 elements
 // qs layout: for each of 8 groups of 32 elements, read 2 uint32_t (8 bytes):

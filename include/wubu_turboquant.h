@@ -19,36 +19,10 @@ typedef struct {
     uint8_t qs[16];  // 32 × 4-bit nibbles
 } block_q4_0_t;
 
-// Q4_0 quantization (symmetric signed)
-static inline void quantize_q4_0_block(const float* x, block_q4_0_t* b) {
-    float amax = 0.0f;
-    for (int i = 0; i < 32; i++) {
-        float ax = fabsf(x[i]);
-        if (ax > amax) amax = ax;
-    }
-    if (amax == 0.0f) {
-        b->d = 0;
-        memset(b->qs, 0, 16);
-        return;
-    }
-    const float d = amax / 7.0f;  // [-7, 7] → [1, 15]
-    const float id = 1.0f / d;
-    b->d = __float2half_rn(d);
-    for (int i = 0; i < 32; i++) {
-        int q = (int)(x[i] * id + 8.0f);
-        if (q < 0) q = 0;
-        if (q > 15) q = 15;
-        b->qs[i / 2] |= (uint8_t)(q << (4 * (i % 2)));
-    }
-}
-
-static inline void dequantize_q4_0_block(const block_q4_0_t* b, float* x) {
-    const float d = __half2float(b->d);
-    for (int i = 0; i < 32; i++) {
-        int q = (b->qs[i / 2] >> (4 * (i % 2))) & 0xF;
-        x[i] = ((float)q - 8.0f) * d;
-    }
-}
+// Q4_0 quantize/dequantize inline pair deleted 2026-12-10 (REORG item 2):
+// callerless dead copies of the interleaved cache dialect (the live cache
+// dialect is wubu_model.h's block_q4_0_cache; wire dequant owner is
+// gguf_reader.c dequantize_q4_0_row, dot owner wubu_vecdot_q4_0.c).
 
 // ================================================================
 // Q2_0 Block (new - for V cache)

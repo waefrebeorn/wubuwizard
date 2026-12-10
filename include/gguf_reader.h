@@ -102,6 +102,7 @@ void gguf_close(gguf_ctx *ctx);
 
 // IQ1_S / Q6_K dequantization (called internally by gguf_read_tensor_f32)
 void dequantize_q6_K_row(const uint8_t *data, float *output, int64_t n_elems);
+void dequantize_q4_0_row(const uint8_t *data, float *output, int64_t n_elems);
 void dequantize_q4_K_row(const uint8_t *data, float *output, int64_t n_elems);
 void dequantize_iq1_s_row(const uint8_t *data, float *output, int64_t n_elems);
 void dequantize_iq2_xxs_row(const uint8_t *data, float *output, int64_t n_elems);
