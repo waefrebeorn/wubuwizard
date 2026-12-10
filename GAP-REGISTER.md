@@ -3671,3 +3671,18 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - Explicit vec4 buffer loads for wg/wf + vec4 shared gate staging:
   fp exact both paths, decode 78.5 vs ~80 ms = noise. Driver already
   vectorized the scalar constructions. Kernel reverted.
+
+## 2026-12-10 CHECKPOINT: attn_res single-pass dump-proven bit-identical
+- Default-path dump-ref M=147 byte-identical (`cmp` clean) to the
+  pre-restructure situ dump -- slice3m attn_res_mix/mix_norm loop
+  restructures are bit-identical at full-logit level, not just bench fp.
+- Loop task assessment: sauce identified (CUDA dp4a register-reuse,
+  GAP blueprint 018d6174) and ported to Vulkan (slice3m complete:
+  gu_reg all IQ types, dn_reg, dn_sh exact, q8_act, DP4A/sidot).
+  Exact-class Vulkan prefill 63.6 default / 66.8 DNSH / 73.6 REG ppts;
+  CM opt-in 235.3 ppts + 26.2 tps decode; CUDA reference 577.9/37.8
+  (the 775/104.7 warm quote was never reproduced on this machine even
+  natively). All measured kernel pools probed to local optima;
+  rejects documented inline with measurements.
+- Open items needing user decision, not more probes: REG default-on
+  (Q8-class logits), flat-sec4 repack (bound ~5%, rejected).
