@@ -3438,3 +3438,22 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - NEXT CANDIDATE (slice3m): exact-class Vulkan via int8 coopmat (device
   exposes int8->int32 M16N16K32) or fp32-staged split-K MMA -- investigate
   how CUDA `sxn.exact` kernels accumulate (ink_cuda_backend.cu sm120_cfg).
+
+## 2026-12-10 slice3m BLUEPRINT: CUDA GGUF dp4a structure (the 578 ppts sauce)
+- CUDA-TC MoE paths all gate `!info.has_gguf` (SF4/MX8 only). On THIS model
+  CUDA runs `k_ink_moe_gu/dn_gguf_dp4a<MAX_M,GT>` (ink_moe_cuda.cuh:1163/1220,
+  type-specialized launches :4170) via `launch_ink_moe_dispatch_only`.
+  Dump-ref CUDA vs Vulkan-situ: rms 0.14-0.85, argmax 20/21 -- residual is
+  trunk/router numerics, MoE is near-exact.
+- Structure: activations quantized ONCE to Q8_1_G32 (int8/32-block+scale);
+  128-thread blocks, warp-per-row (blockIdx.x*4+warp=row f), lane=k/32 split;
+  `ink_gguf_row_dot_multi` dequantizes each weight unit ONCE in registers and
+  FMAs against MAX_M (1/4/16) token activations; SITU fused at lane0 epilogue.
+  dp4a proper only for Q8-native types; IQ types use the FMA form.
+- vs our gu_situ: we re-dequantize per (token,col). Slice3a shared-memory
+  reuse failed (38KiB -> 1 WG/SM); CUDA register reuse avoids shared entirely.
+- slice3m plan: (1) Q8 act staging kernel; (2) warp-per-row gu/dn kernels
+  with register-reuse dequant (MAX_MASS=8/16 via moe_plan grouping);
+  (3) host routing M>=128 alongside situ (escape env). CUDA also has an
+  opt-in IQ-TC variant `k_ink_moe_iq_tc` (STRATA_INK_IQ_TC_MASK) -- the
+  analog of our CM path; dp4a form is the default there too.
