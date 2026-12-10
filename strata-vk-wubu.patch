@@ -600,7 +600,7 @@ index 0000000..a5c425c
 +} // namespace nb_detail
 +} // namespace ink2
 diff --git a/engine/src/inkling2/ink_serve.h b/engine/src/inkling2/ink_serve.h
-index ddd7ade..a1725ea 100644
+index ddd7ade..c1d7560 100644
 --- a/engine/src/inkling2/ink_serve.h
 +++ b/engine/src/inkling2/ink_serve.h
 @@ -465,6 +465,31 @@ private:
@@ -671,7 +671,7 @@ index ddd7ade..a1725ea 100644
                  int32_t emitted[16]{};
                  int drafted = 0;
                  std::string serr;
-@@ -1308,11 +1336,23 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+@@ -1308,11 +1336,19 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
                      continue;
                  }
              }
@@ -691,10 +691,6 @@ index ddd7ade..a1725ea 100644
 +            // the 4-tap window flushes (measured: MIN6 edit tok2 flip + resync).
 +            // Ring fast-path arms only M<=8. Rounds re-draft; periodic cost ~0%.
 +            if (nd > 7) nd = 7;
-+            // Verify window cap (M<=8): larger verify batches flip tokens (measured:
-+            // MIN6 edit tok2, resync-after; cap7 identical) -- rollback ring arms only
-+            // for M<=8 and generic rollback does not replay accepted tokens. Rounds
-+            // re-draft; periodic cost ~3% (2.24x vs 2.31x uncapped).
              if (nd > 0) {
                  backend.snapshot_slot(rq.slot);
                  batch.clear();

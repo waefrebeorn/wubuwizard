@@ -3194,3 +3194,6 @@ cd8 was tuned pre-cap when wasted rounds cost M=64 forwards. Under cap7: edit cd
 
 ## 2026-12-10 slice2i-i DONE — MAX_MATCH_SCAN 32->128 (noise-level, semantics win)
 Edit 3052.6ms 15/31 identical, periodic 1024.8ms 41/41 identical -- accepted counts unchanged vs 32. Longer match search only matters where a 32-suffix recurs with diverging continuations (boilerplate tails); CPU scan worst-case 4x compares still << GPU forward cost. Kept on semantics, flagged unproven-on-corpus.
+
+## 2026-12-10 slice2i-j — cap comment deduped; DSpark->suffix fallback measured inert, reverted
+Fallback (suffix_draft_ids when dspark_draft==0 in serve linear path) produced byte-identical DONE stats to DSpark-alone on edit (2729.5ms 34/60 vs 2728.0 34/60): tree-mode spec_step handles all rounds; block8 rarely abstains. Reverted same-day; only the stale duplicate cap comment (superseded 2.24x claim) removal kept. Real combination would need spec_step cooldown interception -- deferred, expected gain ~3-5% on cooldown episodes only.
