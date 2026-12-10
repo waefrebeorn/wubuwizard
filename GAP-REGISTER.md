@@ -3326,3 +3326,11 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - bf16_mv1 at ~11.3 ms/tok is therefore bandwidth/latency-bound in its current
   structure (subgroup=4 rows, k-stride 32). Remaining decode pools (env-on):
   bf16_mv1 1448, gu_cm_m1 900, dn_cm_m1 471, relpos 340, attn_res_mix 228, norms ~450.
+
+## 2026-12-10 gu_cm_m1 K32 NEGATIVE (reverted): dequant-bound at decode too
+- 32-wide K steps in `ink_moe_gu_cm_m1` (halved barriers, doubled shared):
+  gu_cm_m1 899 -> 1112 ms at bench32/gen128, decode 26.5 -> 25.5 tps. Reverted.
+  Same conclusion as prefill slice3f: MoE cm staging is dequant-instruction-bound;
+  barrier count and tile width are not levers in either regime. Remaining decode
+  pools: bf16_mv1 1448, gu_cm_m1 899, dn_cm_m1 471, relpos 340, attn_res_mix 228,
+  norms ~450 (all ms per gen128 run).
