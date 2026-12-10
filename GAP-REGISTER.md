@@ -3468,3 +3468,11 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   from real dp4a. Routes: SPIR-V post-edit to OpDot (fragile), or accept
   float class and extend types (IQ2 x3 gu + Q2_0/NVFP4 dn) for steady gains.
 - Opt-in INK_VK_MOE_REG=1 (homog-20, M>=128, M<=2048). Default situ untouched.
+
+## 2026-12-10 slice3m IQ2_XXS reg branch NEGATIVE (unrouted, kept in kernel)
+- IQ2_XXS gu_reg (unsigned grid bytes + sign selects): 1253 ms vs ~1011 ms
+  situ share. LDU32 aux byte-loads + sgn4 selects + itab sign gather cost
+  more than register reuse saves. Host gate reverted to IQ1_S only;
+  IQ1_S reg unaffected (573 ms, fp `dcdceeecad81cc8c`).
+- Next candidates: wide u32 aux loads via sec4 u32 view; IQ2_XS/S likely
+  same profile; dn reg (Q2_0 codes int-friendly); SPIR-V OpDot edit for DP4A.

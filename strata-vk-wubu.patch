@@ -4541,14 +4541,14 @@ index 0000000..4dd3517
 Binary files /dev/null and b/engine/vulkan/shaders/inkling2/ink_moe_gu_gemm.spv differ
 diff --git a/engine/vulkan/shaders/inkling2/ink_moe_gu_reg.comp b/engine/vulkan/shaders/inkling2/ink_moe_gu_reg.comp
 new file mode 100644
-index 0000000..304f163
+index 0000000..a5a5e35
 --- /dev/null
 +++ b/engine/vulkan/shaders/inkling2/ink_moe_gu_reg.comp
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,129 @@
 +// ink_moe_gu_reg.comp - slice3m register-reuse gate/up (CUDA dp4a structure).
 +// grid (144, n_slots) indirect like situ, 256 threads (8 subgroups = 8 rows).
 +// Activations come Q8_1_G32-quantized (binding 2 = ink_q8_act output words).
-+// IQ1_S (gu_code 20) only in v1; other codes early-out (host routes homog-20).
++// Types: IQ1_S (20), IQ2_XXS (21). Other codes early-out (host routes homog).
 +// Math mirrors CUDA ink_gguf_row_dot_multi IQ1_S branch: ternary grid bytes
 +// via int dot (DP4A) against int8 activation codes; delta via activation sum.
 +layout(local_size_x = 256) in;
@@ -4565,6 +4565,13 @@ index 0000000..304f163
 +ivec4 i8x4(uint w) {
 +    return ivec4(sx8(w & 255u), sx8((w >> 8) & 255u), sx8((w >> 16) & 255u), sx8((w >> 24) & 255u));
 +}
++ivec4 u8x4(uint w) {
++    return ivec4(int(w & 255u), int((w >> 8) & 255u), int((w >> 16) & 255u), int((w >> 24) & 255u));
++}
++ivec4 sgn4(uint s) {
++    return ivec4((s & 1u) != 0u ? -1 : 1, (s & 2u) != 0u ? -1 : 1,
++                 (s & 4u) != 0u ? -1 : 1, (s & 8u) != 0u ? -1 : 1);
++}
 +
 +void main() {
 +    const int y = int(gl_WorkGroupID.y);
@@ -4575,7 +4582,7 @@ index 0000000..304f163
 +
 +    const int e = uexp[y], off = uoff[y], n = ucnt[y];
 +    const uint gu_code = ED_GU(exb, e);
-+    if (gu_code != 20u) return;  // IQ1_S only (v1)
++    if (gu_code != 20u && gu_code != 21u) return;  // IQ1_S / IQ2_XXS only
 +    const uint dn_code = ED_DN(exb, e);
 +    const bool is_sk_dn = (dn_code != 15u && dn_code != 16u && dn_code != 20u && dn_code != 24u);
 +    const int c = int(ED_CHUNK(exb, e));
@@ -4584,7 +4591,7 @@ index 0000000..304f163
 +    const float gs = SEC4F32(c, body + 16u);
 +    const float us = SEC4F32(c, body + 20u);
 +    const float inv_sq = is_sk_dn ? (1.0 / SEC4HF(c, body + uint(2 * r))) : 1.0;
-+    const uint rowb = 450u;
++    const uint rowb = gu_code == 20u ? 450u : 594u;
 +    uint rg, ru;
 +    if ((flags & 1u) != 0u) { rg = body + 32u + uint(2 * r) * rowb; ru = rg + rowb; }
 +    else { rg = body + 32u + uint(r) * rowb; ru = body + 32u + (1152u + uint(r)) * rowb; }
@@ -4601,6 +4608,7 @@ index 0000000..304f163
 +            pid[i] = p; tk[i] = p >> 3;
 +            ag[i] = 0.0; au[i] = 0.0;
 +        }
++        if (gu_code == 20u) {
 +        for (uint b = 0u; b < 9u; ++b) {
 +            const uint bg = rg + b * 50u;
 +            const uint bu = ru + b * 50u;
@@ -4625,9 +4633,38 @@ index 0000000..304f163
 +                const float xsum = dot(vec4(1.0), xa0) + dot(vec4(1.0), xa1);
 +                const float isg = fma(deltag, xsum, dot(vec4(wg0), xa0) + dot(vec4(wg1), xa1));
 +                const float isu = fma(deltau, xsum, dot(vec4(wu0), xa0) + dot(vec4(wu1), xa1));
-+                ag[i] = fma(dlg * ad, isg, ag[i]);
++                    ag[i] = fma(dlg * ad, isg, ag[i]);
 +                au[i] = fma(dlu * ad, isu, au[i]);
 +            }
++        }
++        } else {
++        // IQ2_XXS (type 16): block 66 B, w = db * grid_mag * sign_j.
++        const uint aoff = 2u + sub * 8u;
++        for (uint b = 0u; b < 9u; ++b) {
++            const uint bg = rg + b * 66u;
++            const uint bu = ru + b * 66u;
++            const uint aux0g = LDU32(S4C(c).d, bg + aoff), aux1g = LDU32(S4C(c).d, bg + aoff + 4u);
++            const uint aux0u = LDU32(S4C(c).d, bu + aoff), aux1u = LDU32(S4C(c).d, bu + aoff + 4u);
++            const float dbg = SEC4HF(c, bg) * (0.5 + float(aux1g >> 28)) * 0.25;
++            const float dbu = SEC4HF(c, bu) * (0.5 + float(aux1u >> 28)) * 0.25;
++            const uint idxg = (aux0g >> (8u * l4)) & 255u;
++            const uint idxu = (aux0u >> (8u * l4)) & 255u;
++            const uint sgg = itab[4608u + ((aux1g >> (7u * l4)) & 127u)];
++            const uint sgu = itab[4608u + ((aux1u >> (7u * l4)) & 127u)];
++            const ivec4 wg0 = u8x4(itab[4096u + idxg]) * sgn4(sgg);
++            const ivec4 wg1 = u8x4(itab[4352u + idxg]) * sgn4(sgg >> 4);
++            const ivec4 wu0 = u8x4(itab[4096u + idxu]) * sgn4(sgu);
++            const ivec4 wu1 = u8x4(itab[4352u + idxu]) * sgn4(sgu >> 4);
++            for (int i = 0; i < 8; ++i) {
++                if (i >= mm) break;
++                const uint ab = (tk[i] * 72u + b * 8u + sub) * 9u;
++                const float ad = uintBitsToFloat(act[ab]);
++                const vec4 xa0 = vec4(i8x4(act[ab + 1u + l4 * 2u]));
++                const vec4 xa1 = vec4(i8x4(act[ab + 2u + l4 * 2u]));
++                ag[i] = fma(dbg * ad, dot(vec4(wg0), xa0) + dot(vec4(wg1), xa1), ag[i]);
++                au[i] = fma(dbu * ad, dot(vec4(wu0), xa0) + dot(vec4(wu1), xa1), au[i]);
++            }
++        }
 +        }
 +        for (int i = 0; i < 8; ++i) {
 +            if (i >= mm) break;
@@ -4639,7 +4676,7 @@ index 0000000..304f163
 +}
 diff --git a/engine/vulkan/shaders/inkling2/ink_moe_gu_reg.spv b/engine/vulkan/shaders/inkling2/ink_moe_gu_reg.spv
 new file mode 100644
-index 0000000..c80916a
+index 0000000..a367aee
 Binary files /dev/null and b/engine/vulkan/shaders/inkling2/ink_moe_gu_reg.spv differ
 diff --git a/engine/vulkan/shaders/inkling2/ink_moe_gu_sh.comp b/engine/vulkan/shaders/inkling2/ink_moe_gu_sh.comp
 new file mode 100644
