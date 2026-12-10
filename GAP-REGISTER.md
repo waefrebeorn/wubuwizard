@@ -2966,3 +2966,9 @@ nanbeige recognised, supported=false until runner lands.
 SK GEMM update: fires ONLY in prefill (n=48 @gen8, M>=128 gate); gen1/gen2
 identical on/off, tok3 flips = small numeric error in grouped kernels
 (suspect dn pair rows). Parked gated OFF.
+## 2026-12-10 nanbeige slice 1 landed (strata-vk 0c521e1..HEAD)
+ink_nb_loader.h probe verified live on official Q4_K_M: census matches
+firsthand header parse. Next slices: (2) K-quant->SK_W8 transcode of dense
+tensors reusing gguf_dequant_row_f32 + strata quantizers; (3) vk runner:
+embed->44 virtual layers (rms/qk-rope/attn+KV/o/rms/swiglu/down, per-loop KV,
+final norm per skip_loop_final_norm=False semantics)->argmax.
