@@ -2976,3 +2976,10 @@ final norm per skip_loop_final_norm=False semantics)->argmax.
 K-quants (Q4_K/Q5_K/Q6_K) -> Q8ROW transcode via strata dequant_row:
 3976.50 MiB int8 in 1.95s (hw threads). Layout = ink_linear_q8row_mv.
 Slice 3 = vk runner (embed->44 virtual layers->argmax) on vk_rt.
+## 2026-12-10 nanbeige slice 3 landed + ABSOLUTE GATE PASS (strata-vk)
+VK decode runner (one submit/token): ids @8/4 synthetic = 1148 13 13 13,
+identical across VK runner, independent CPU f32 oracle, and llama.cpp
+reference (original Q4_K_M weights via libllama C oracle /tmp/nb_llama_oracle.c).
+Bugs found+fixed en route: head_dim=128 from key_length (not d/heads=64);
+nb_attn1 shared arrays 64->128. Decode 29.5 tps M=1 serial.
+Slice 4: prefill M>1 (block attn + q8row GEMM batch) + real-text tokenizer path.

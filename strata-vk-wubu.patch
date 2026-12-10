@@ -35,10 +35,20 @@ index 5982bfb..7d8728b 100644
              err = "GGUF architecture is '" + (arch_v ? arch_v->s : std::string("(missing)")) +
                    "', expected 'inkling2' or 'inkling2_loop'";
 diff --git a/engine/src/inkling2/ink_main.cpp b/engine/src/inkling2/ink_main.cpp
-index cd75184..955e8fa 100644
+index cd75184..680254a 100644
 --- a/engine/src/inkling2/ink_main.cpp
 +++ b/engine/src/inkling2/ink_main.cpp
-@@ -260,6 +260,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
+@@ -16,6 +16,9 @@
+ #include "ink_backend.h"
+ #include "ink_batch.h"
+ #include "ink_manifest.h"
++#ifdef INKLING_ENABLE_VULKAN
++extern "C" int ink_nb_bench(const char* path, int prompt_len, int gen_len, const char* shdir);
++#endif
+ #include "ink_serve.h"
+ #include "ink_tail_kl.h"
+ #include "ink_vision.h"
+@@ -260,6 +263,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
                      0, next_tok[0], cur_pos, rem, emitted, &drafted, err);
                  if (n_emit < 0) { fprintf(stderr, "bench spec err: %s\n", err.c_str()); return 1; }
                  if (n_emit > 0) {
@@ -46,7 +56,7 @@ index cd75184..955e8fa 100644
                      next_tok[0] = emitted[n_emit - 1];
                      cur_pos += n_emit;
                      total_gen += n_emit;
-@@ -276,6 +277,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
+@@ -276,6 +280,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
              int32_t best = 0;
              for (int i = 1; i < V; ++i) if (logits[i] > logits[best]) best = i;
              next_tok[0] = best;
@@ -54,7 +64,7 @@ index cd75184..955e8fa 100644
              ++total_gen;
          }
      } else if (use_dspark && P >= 2 && backend->supports_batched_dspark()) {
-@@ -323,6 +325,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
+@@ -323,6 +328,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
                  int32_t best = 0;
                  for (int i = 1; i < V; ++i) if (lg[i] > lg[best]) best = i;
                  next_tok[s] = best;
@@ -62,7 +72,7 @@ index cd75184..955e8fa 100644
                  ++slot_pos[s];
                  ++slot_gen[s];
                  ++total_gen;
-@@ -346,6 +349,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
+@@ -346,6 +352,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
                  int32_t best = 0;
                  for (int i = 1; i < V; ++i) if (lg[i] > lg[best]) best = i;
                  next_tok[s] = best;
@@ -70,7 +80,7 @@ index cd75184..955e8fa 100644
                  ++slot_pos[s];
                  ++slot_gen[s];
                  ++total_gen;
-@@ -392,7 +396,8 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
+@@ -392,7 +399,8 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
      printf("[bench] backend=%s format=%s parallel=%d gpus=%d kv=%s prompt=%d gen=%d | prefill=%.1f ppts (%.2fs) | decode=%.1f tps agg (%.1f tps/slot, %.2fs)\n",
             backend->backend_name(), source_kind_name(mf.kind), P, bo.gpus, kv_dtype_name(backend->stats().kv_dtype),
             prompt_len, gen_len, ppts, pf_s, tps_agg, tps_agg / P, dec_s);
@@ -80,12 +90,194 @@ index cd75184..955e8fa 100644
      return 0;
  }
  
+@@ -1437,6 +1445,24 @@ int main(int argc, char** argv) {
+         }
+         return cmd_spec_check(cfg.model_path, cfg.bopts, cfg.force_cpu, sc_ids, spec_check_n);
+     }
++#ifdef INKLING_ENABLE_VULKAN
++    if (mode_bench) {
++        /* Nanbeige (dense looped) runs on the strata-vk nb runner, not the
++         * inkling backend: arch is probed from the GGUF header up front. */
++        bool is_nb = false;
++        try {
++            auto gm = strata::GgufModel::open(cfg.model_path);
++            const auto* av = gm.meta().get("general.architecture");
++            is_nb = av && av->s == "nanbeige";
++        } catch (const std::exception&) {
++        }
++        if (is_nb) {
++            const char* envd = std::getenv("INK_VK_SHADER_DIR");
++            return ink_nb_bench(cfg.model_path.c_str(), bench_prompt, bench_gen,
++                                envd && *envd ? envd : "engine/vulkan/shaders/inkling2");
++        }
++    }
++#endif
+     if (mode_bench) return cmd_bench(cfg.model_path, cfg.bopts, bench_prompt, bench_gen, cfg.force_cpu, cfg.bopts.enable_dspark, bench_ctx_explicit);
+ 
+     if (cfg.model_path.empty()) {
+diff --git a/engine/src/inkling2/ink_nb_cpu.h b/engine/src/inkling2/ink_nb_cpu.h
+new file mode 100644
+index 0000000..a9b0bf9
+--- /dev/null
++++ b/engine/src/inkling2/ink_nb_cpu.h
+@@ -0,0 +1,151 @@
++/* ink_nb_cpu.h — CPU f32 oracle for the Nanbeige strata-vk runner.
++ * Same NbModel (Q8ROW weights from slice 2) and same graph semantics as
++ * ink_nb_runner.h, written independently in plain f32. Purpose: correctness
++ * gate for the VK decode path (identical weights, independent implementation
++ * of rope/attn/FFN/loop-norm). No tokenizer: synthetic ids like the bench. */
++#pragma once
++#include <cmath>
++#include <cstdint>
++#include <cstring>
++#include <string>
++#include <vector>
++#include "ink_nb_loader.h"
++
++namespace ink2 {
++namespace nb_detail {
++
++struct NbCpuCache {
++    std::vector<float> k, v; // [nvirt][maxctx][kvdim] / [kvdim_v]
++    int nvirt = 0, maxctx = 0, kvdim = 0, kvdim_v = 0;
++};
++
++inline void nb_mv(const NbQ8& m, const float* x, float* y)
++{
++    for (int r = 0; r < m.rows; ++r) {
++        const int8_t* row = m.w.data() + (size_t) r * (size_t) m.cols;
++        const float s = m.sc[(size_t) r];
++        float acc = 0.f;
++        for (int c = 0; c < m.cols; ++c) acc += (float) row[c] * x[c];
++        y[r] = acc * s;
++    }
++}
++
++inline void nb_rms(const float* x, const float* w, float* y, int d)
++{
++    float ss = 0.f;
++    for (int i = 0; i < d; ++i) ss += x[i] * x[i];
++    const float inv = 1.f / std::sqrt(ss / (float) d + 1e-6f);
++    for (int i = 0; i < d; ++i) y[i] = x[i] * inv * w[i];
++}
++
++inline void nb_rope(float* x, int head_off, int pos, int rope_dim, float base)
++{
++    const int half = rope_dim / 2;
++    for (int i = 0; i < half; ++i) {
++        const float freq = std::pow(base, -2.f * (float) i / (float) rope_dim);
++        const float ang = (float) pos * freq;
++        const float c = std::cos(ang), s = std::sin(ang);
++        const float x0 = x[head_off + 2 * i], x1 = x[head_off + 2 * i + 1];
++        x[head_off + 2 * i] = x0 * c - x1 * s;
++        x[head_off + 2 * i + 1] = x0 * s + x1 * c;
++    }
++}
++
++/* One decode step. Returns argmax token id. */
++inline int nb_cpu_step(const NbModel& m, int token, int pos, NbCpuCache& cache, const NbGeom* gp = nullptr)
++{
++    const NbGeom& g = gp ? *gp : m.g;
++    const int D = g.d_model, FF = g.d_ff, NH = g.n_head, NKV = g.n_kv_head, HD = g.head_dim, HDV = g.head_dim_v;
++    const int qdim = NH * HD, kvdim = NKV * HD, kvdim_v = NKV * HDV, group = NH / NKV;
++    std::vector<float> x(D), xn(D), q(qdim), k(kvdim), v(kvdim_v), att(NH * HDV), tmp(D);
++    std::vector<float> gate(FF), up(FF), act(FF), logits((size_t) g.vocab);
++    {
++        const float s = m.embd.sc[(size_t) token];
++        const int8_t* row = m.embd.w.data() + (size_t) token * (size_t) D;
++        for (int c = 0; c < D; ++c) x[(size_t) c] = (float) row[c] * s;
++    }
++    for (int lp = 0; lp < g.n_loops; ++lp) {
++        for (int il = 0; il < g.n_layer_phys; ++il) {
++            const int vl = lp * g.n_layer_phys + il;
++            const NbLayer& L = m.layers[(size_t) il];
++            nb_rms(x.data(), L.attn_norm.data(), xn.data(), D);
++            nb_mv(L.q, xn.data(), q.data());
++            nb_mv(L.k, xn.data(), k.data());
++            nb_mv(L.v, xn.data(), v.data());
++            for (int h = 0; h < NH; ++h) nb_rope(q.data(), h * HD, pos, g.rope_dim, g.rope_base);
++            for (int h = 0; h < NKV; ++h) nb_rope(k.data(), h * HD, pos, g.rope_dim, g.rope_base);
++            float* kc = cache.k.data() + ((size_t) vl * cache.maxctx + pos) * kvdim;
++            // V cache shares the same layout array in nb_cpu_run (kvdim_v == kvdim when HDV==HD);
++            // when HDV != HD the V stride is kvdim_v — handled by cache.kvdim_v below.
++            float* vc = cache.v.data() + ((size_t) vl * cache.maxctx + pos) * cache.kvdim_v;
++            std::memcpy(kc, k.data(), (size_t) kvdim * 4);
++            std::memcpy(vc, v.data(), (size_t) kvdim_v * 4);
++            const float scale = 1.f / std::sqrt((float) HD);
++            for (int h = 0; h < NH; ++h) {
++                const int kvh = h / group;
++                std::vector<float> sc((size_t) pos + 1);
++                float mx = -1e30f;
++                for (int t = 0; t <= pos; ++t) {
++                    const float* kr = cache.k.data() + ((size_t) vl * cache.maxctx + t) * kvdim + kvh * HD;
++                    float dot = 0.f;
++                    for (int j = 0; j < HD; ++j) dot += q[(size_t) h * HD + j] * kr[j];
++                    sc[(size_t) t] = dot * scale;
++                    mx = std::max(mx, sc[(size_t) t]);
++                }
++                float sum = 0.f;
++                for (int t = 0; t <= pos; ++t) { sc[(size_t) t] = std::exp(sc[(size_t) t] - mx); sum += sc[(size_t) t]; }
++                for (int j = 0; j < HDV; ++j) {
++                    float acc = 0.f;
++                    for (int t = 0; t <= pos; ++t) {
++                        const float* vr = cache.v.data() + ((size_t) vl * cache.maxctx + t) * cache.kvdim_v + kvh * HDV;
++                        acc += sc[(size_t) t] * vr[j];
++                    }
++                    att[(size_t) h * HDV + j] = acc / sum;
++                }
++            }
++            nb_mv(L.o, att.data(), tmp.data());
++            for (int i = 0; i < D; ++i) x[(size_t) i] += tmp[(size_t) i];
++            nb_rms(x.data(), L.ffn_norm.data(), xn.data(), D);
++            nb_mv(L.gate, xn.data(), gate.data());
++            nb_mv(L.up, xn.data(), up.data());
++            for (int i = 0; i < FF; ++i) {
++                const float gx = gate[(size_t) i];
++                act[(size_t) i] = (gx / (1.f + std::exp(-gx))) * up[(size_t) i];
++            }
++            nb_mv(L.down, act.data(), tmp.data());
++            for (int i = 0; i < D; ++i) x[(size_t) i] += tmp[(size_t) i];
++        }
++        if (lp + 1 < g.n_loops && !g.skip_loop_final_norm) nb_rms(x.data(), m.out_norm.data(), xn.data(), D), x = xn;
++    }
++    nb_rms(x.data(), m.out_norm.data(), xn.data(), D);
++    nb_mv(m.out, xn.data(), logits.data());
++    int best = 0;
++    for (int64_t i = 1; i < g.vocab; ++i)
++        if (logits[(size_t) i] > logits[(size_t) best]) best = (int) i;
++    return best;
++}
++
++inline bool nb_cpu_run(const std::string& path, int prompt_len, int gen_len, std::vector<int>& ids, std::string& err)
++{
++    NbModel m;
++    if (!load_nanbeige(path, m, err)) return false;
++    NbCpuCache cache;
++    cache.nvirt = m.g.n_layer_phys * m.g.n_loops;
++    cache.maxctx = prompt_len + gen_len;
++    cache.kvdim = m.g.n_kv_head * m.g.head_dim;
++    cache.kvdim_v = m.g.n_kv_head * m.g.head_dim_v;
++    cache.k.resize((size_t) cache.nvirt * cache.maxctx * cache.kvdim);
++    cache.v.resize((size_t) cache.nvirt * cache.maxctx * cache.kvdim_v);
++    ids.clear();
++    int cur = 0;
++    const int total = prompt_len + gen_len - 1;
++    for (int pos = 0; pos < total; ++pos) {
++        cur = pos < prompt_len ? (int) ((1000 + pos * 37) % m.g.vocab) : ids.back();
++        const int nxt = nb_cpu_step(m, cur, pos, cache);
++        if (pos >= prompt_len - 1) ids.push_back(nxt);
++    }
++    return (int) ids.size() == gen_len;
++}
++
++} // namespace nb_detail
++} // namespace ink2
 diff --git a/engine/src/inkling2/ink_nb_loader.h b/engine/src/inkling2/ink_nb_loader.h
 new file mode 100644
-index 0000000..fa5d1be
+index 0000000..a5c425c
 --- /dev/null
 +++ b/engine/src/inkling2/ink_nb_loader.h
-@@ -0,0 +1,245 @@
+@@ -0,0 +1,246 @@
 +/* ink_nb_loader.h — Nanbeige (dense looped transformer) GGUF probe for strata-vk.
 + * Slice 1 of the nanbeige runner: architecture recognition + geometry + tensor
 + * census against strata::GgufModel. The runner itself (vk_rt composition +
@@ -110,7 +302,7 @@ index 0000000..fa5d1be
 +
 +struct NbGeom {
 +    int n_layer_phys = 0, n_loops = 1, d_model = 0, d_ff = 0;
-+    int n_head = 0, n_kv_head = 0, head_dim = 0, rope_dim = 0;
++    int n_head = 0, n_kv_head = 0, head_dim = 0, head_dim_v = 0, rope_dim = 0;
 +    float rope_base = 0.f, eps = 1e-6f;
 +    int64_t ctx_len = 0, vocab = 0;
 +    bool skip_loop_final_norm = false;
@@ -143,7 +335,8 @@ index 0000000..fa5d1be
 +        err = "nanbeige: missing/invalid geometry keys";
 +        return false;
 +    }
-+    g.head_dim = g.d_model / g.n_head;
++    g.head_dim = (int) num("nanbeige.attention.key_length", g.d_model / g.n_head);
++    g.head_dim_v = (int) num("nanbeige.attention.value_length", g.head_dim);
 +    const strata::TensorInfo* emb = model.find("token_embd.weight");
 +    if (!emb || emb->shape.size() < 2) { err = "nanbeige: missing token_embd.weight"; return false; }
 +    g.vocab = (int64_t) emb->shape[1];
@@ -327,6 +520,276 @@ index 0000000..fa5d1be
 +    for (const auto& L : m.layers)
 +        n += L.q.w.size() + L.k.w.size() + L.v.w.size() + L.o.w.size() + L.gate.w.size() + L.up.w.size() + L.down.w.size();
 +    return n;
++}
++
++} // namespace nb_detail
++} // namespace ink2
+diff --git a/engine/src/inkling2/vulkan/CMakeLists.txt b/engine/src/inkling2/vulkan/CMakeLists.txt
+index 0f93971..20cd47e 100644
+--- a/engine/src/inkling2/vulkan/CMakeLists.txt
++++ b/engine/src/inkling2/vulkan/CMakeLists.txt
+@@ -11,6 +11,7 @@ endif()
+ 
+ add_library(strata_inkling_vulkan STATIC
+   "${CMAKE_CURRENT_SOURCE_DIR}/ink_vk_backend.cpp"
++  "${CMAKE_CURRENT_SOURCE_DIR}/ink_nb_main.cpp"
+ )
+ target_include_directories(strata_inkling_vulkan PRIVATE
+   "${CMAKE_CURRENT_SOURCE_DIR}"
+diff --git a/engine/src/inkling2/vulkan/ink_nb_main.cpp b/engine/src/inkling2/vulkan/ink_nb_main.cpp
+new file mode 100644
+index 0000000..7bd3aa3
+--- /dev/null
++++ b/engine/src/inkling2/vulkan/ink_nb_main.cpp
+@@ -0,0 +1,40 @@
++/* ink_nb_main.cpp — extern "C" entry for the Nanbeige strata-vk runner.
++ * Keeps vk_rt includes out of ink_main.cpp (plugin TU boundary, same shape
++ * as ink_vk_backend.cpp). */
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++#include <vector>
++#include "ink_nb_runner.h"
++#include "../ink_nb_cpu.h"
++
++extern "C" int ink_nb_bench(const char* path, int prompt_len, int gen_len, const char* shdir)
++{
++    if (const char* e = std::getenv("INK_NB_CPU"); e && e[0] == '1') {
++        /* CPU oracle gate: same weights/semantics, independent f32 forward. */
++        std::vector<int> cids;
++        std::string cerr;
++        if (!ink2::nb_detail::nb_cpu_run(path, prompt_len, gen_len, cids, cerr)) {
++            fprintf(stderr, "nanbeige cpu-oracle: %s\n", cerr.c_str());
++            return 1;
++        }
++        fprintf(stderr, "[bench] nanbeige backend=CPU-oracle prompt=%d gen=%d\n[bench] ids", prompt_len, gen_len);
++        for (int id : cids) fprintf(stderr, " %d", id);
++        fprintf(stderr, "\n");
++        return 0;
++    }
++    std::vector<int> ids;
++    std::string err;
++    double tok_s = 0.0;
++    const bool ok = ink2::nb_detail::nb_run_decode(path, prompt_len, gen_len, shdir, ids, err, &tok_s);
++    if (!ok) {
++        fprintf(stderr, "nanbeige: %s\n", err.c_str());
++        return 1;
++    }
++    fprintf(stderr, "[bench] nanbeige backend=VULKAN(nb) prompt=%d gen=%d", prompt_len, gen_len);
++    if (gen_len > 0 && tok_s > 0) fprintf(stderr, " decode=%.2f tps", 1.0 / tok_s);
++    fprintf(stderr, "\n[bench] ids");
++    for (int id : ids) fprintf(stderr, " %d", id);
++    fprintf(stderr, "\n");
++    return 0;
++}
+diff --git a/engine/src/inkling2/vulkan/ink_nb_runner.h b/engine/src/inkling2/vulkan/ink_nb_runner.h
+new file mode 100644
+index 0000000..b1ba2c8
+--- /dev/null
++++ b/engine/src/inkling2/vulkan/ink_nb_runner.h
+@@ -0,0 +1,206 @@
++/* ink_nb_runner.h — Nanbeige4.3-3B decode runner on strata-vk (vk_rt).
++ * Slice 3: M=1 decode, one run_graph submit per token, composed from existing
++ * strata-vk kernels (rms_norm, q8row GEMV, add, argmax_rows) + nb_rope_kv /
++ * nb_attn1 / nb_silu_mul. Loop semantics per llama.cpp nanbeige graph (spec
++ * reference): 22 physical layers x num_loops virtual layers, shared weights,
++ * per-virtual-layer KV, output_norm applied between loops when
++ * !skip_loop_final_norm, NORM rope, SILU+PAR FFN, residual adds.
++ * Weights: Q8ROW packed [scales][int8] device buffers (slice 2 transcode). */
++#pragma once
++#include <chrono>
++#include <cmath>
++#include <cstdio>
++#include <cstdlib>
++#include <cstring>
++#include <fstream>
++#include <string>
++#include <vector>
++#include "../ink_nb_loader.h"
++#include "vk_rt.h"
++
++namespace ink2 {
++namespace nb_detail {
++
++struct NbDevQ8 {
++    vk::Buffer buf;
++};
++struct NbDevLayer {
++    NbDevQ8 q, k, v, o, gate, up, down;
++    vk::Buffer attn_norm, ffn_norm;
++};
++
++inline bool nb_read_file(const std::string& path, std::string& out)
++{
++    std::ifstream f(path, std::ios::binary);
++    if (!f) return false;
++    f.seekg(0, std::ios::end);
++    out.resize((size_t) f.tellg());
++    f.seekg(0);
++    return (bool) f.read(out.data(), (std::streamsize) out.size());
++}
++
++inline vk::Buffer nb_upload_q8(vk::Context& cx, const NbQ8& m)
++{
++    // Pack [rows f32 scales][rows*cols int8] — ink_linear_q8row_mv layout.
++    std::vector<uint8_t> packed(m.sc.size() * 4 + m.w.size());
++    std::memcpy(packed.data(), m.sc.data(), m.sc.size() * 4);
++    std::memcpy(packed.data() + m.sc.size() * 4, m.w.data(), m.w.size());
++    vk::Buffer b = cx.alloc_device(packed.size());
++    cx.transfer({ vk::Context::write(b, 0, packed.data(), packed.size()) });
++    return b;
++}
++
++inline vk::Buffer nb_upload_f32(vk::Context& cx, const std::vector<float>& v)
++{
++    vk::Buffer b = cx.alloc(v.size() * 4);
++    std::memcpy(b.ptr, v.data(), v.size() * 4);
++    return b;
++}
++
++inline vk::Arg nb_b(const vk::Buffer& b) { return vk::Arg::B(b, 0); }
++
++/* Decode bench: prompt_len synthetic tokens (ink_main pattern: (1000+i*37) %
++ * vocab), then gen_len argmax-fed tokens. ids receives the gen_len tokens.
++ * Returns false with err on any failure (GPU-or-die: no CPU fallback path). */
++inline bool nb_run_decode(const std::string& path, int prompt_len, int gen_len, const std::string& shader_dir,
++                          std::vector<int>& ids, std::string& err, double* out_token_s = nullptr)
++{
++    NbModel m;
++    if (!load_nanbeige(path, m, err)) return false;
++    const NbGeom& g = m.g;
++    const int D = g.d_model, FF = g.d_ff, NH = g.n_head, NKV = g.n_kv_head, HD = g.head_dim;
++    if (g.head_dim_v != HD) { err = "nanbeige: slice-3 runner requires head_dim_v == head_dim"; return false; }
++    const int qdim = NH * HD, kvdim = NKV * HD;
++    const int nvirt = g.n_layer_phys * g.n_loops;
++    const int maxctx = prompt_len + gen_len;
++    if (maxctx > 8192) { err = "nanbeige: bench context > 8192 (slice 3 cap)"; return false; }
++
++    vk::Context cx;
++    std::string common;
++    if (!nb_read_file(shader_dir + "/ink_common.glsl", common)) { err = "nanbeige: missing ink_common.glsl"; return false; }
++    auto build = [&](const std::vector<std::string>& names) -> int {
++        std::vector<std::string> files;
++        for (auto& n : names) files.push_back(shader_dir + "/" + n + ".comp");
++        std::string why;
++        int lib = cx.compile_try(files, common, false, &why);
++        if (lib < 0) err = "nanbeige shader: " + why;
++        return lib;
++    };
++    const int lib_ops = build({ "ink_rms_norm", "ink_add", "ink_argmax_rows" });
++    const int lib_codec = build({ "ink_linear_q8row_mv" });
++    const int lib_nb = build({ "nb_rope_kv", "nb_attn1", "nb_silu_mul" });
++    if (lib_ops < 0 || lib_codec < 0 || lib_nb < 0) return false;
++
++    vk::Pipeline p_rms = cx.pipeline(lib_ops, "ink_rms_norm");
++    vk::Pipeline p_add = cx.pipeline(lib_ops, "ink_add");
++    vk::Pipeline p_argmax = cx.pipeline(lib_ops, "ink_argmax_rows");
++    vk::Pipeline p_q8mv = cx.pipeline(lib_codec, "ink_linear_q8row_mv");
++    vk::Pipeline p_rope = cx.pipeline(lib_nb, "nb_rope_kv");
++    vk::Pipeline p_attn = cx.pipeline(lib_nb, "nb_attn1");
++    vk::Pipeline p_silu = cx.pipeline(lib_nb, "nb_silu_mul");
++
++    // Upload weights.
++    NbDevQ8 dev_embd{ nb_upload_q8(cx, m.embd) };
++    NbDevQ8 dev_out{ nb_upload_q8(cx, m.out) };
++    vk::Buffer dev_out_norm = nb_upload_f32(cx, m.out_norm);
++    std::vector<NbDevLayer> dev((size_t) g.n_layer_phys);
++    for (int il = 0; il < g.n_layer_phys; ++il) {
++        NbDevLayer& L = dev[(size_t) il];
++        const NbLayer& S = m.layers[(size_t) il];
++        L.q = { nb_upload_q8(cx, S.q) };
++        L.k = { nb_upload_q8(cx, S.k) };
++        L.v = { nb_upload_q8(cx, S.v) };
++        L.o = { nb_upload_q8(cx, S.o) };
++        L.gate = { nb_upload_q8(cx, S.gate) };
++        L.up = { nb_upload_q8(cx, S.up) };
++        L.down = { nb_upload_q8(cx, S.down) };
++        L.attn_norm = nb_upload_f32(cx, S.attn_norm);
++        L.ffn_norm = nb_upload_f32(cx, S.ffn_norm);
++    }
++    // Activations (host-visible) + KV (device).
++    auto act = [&](size_t nfloats) { return cx.alloc(nfloats * 4); };
++    vk::Buffer bx = act(D), bxn = act(D), bq = act(qdim), bk = act(kvdim), bv = act(kvdim);
++    vk::Buffer battn = act(qdim), btmp = act(D);
++    vk::Buffer bgate = act(FF), bup = act(FF), bact = act(FF);
++    vk::Buffer blogits = act((size_t) g.vocab);
++    vk::Buffer bid = act(1);
++    vk::Buffer bzero = act(D); // zeroed by alloc
++    const size_t kv_bytes = (size_t) nvirt * (size_t) maxctx * (size_t) kvdim * 4;
++    vk::Buffer bkcache = cx.alloc_device(kv_bytes);
++    vk::Buffer bvcache = cx.alloc_device(kv_bytes);
++    const size_t kv_layer_off = (size_t) maxctx * (size_t) kvdim * 4;
++
++    auto lin = [&](std::vector<vk::Dispatch>& ds, const vk::Buffer& w, const vk::Buffer& x, const vk::Buffer& y, int N, int K) {
++        vk::Dispatch d;
++        d.p = &p_q8mv;
++        d.args = { nb_b(w), nb_b(x), nb_b(y), vk::Arg::V(N), vk::Arg::V(K), vk::Arg::V(1) };
++        d.grid[0] = (uint32_t) ((N + 15) / 16);
++        d.tg[0] = 256;
++        ds.push_back(std::move(d));
++    };
++
++    ids.clear();
++    const auto t_start = std::chrono::steady_clock::now();
++    double gen_s = 0.0;
++    int cur = 0;
++    const int total = prompt_len + gen_len - 1; // last argmax is collected, not fed
++    for (int pos = 0; pos < total; ++pos) {
++        cur = pos < prompt_len ? (int) ((1000 + pos * 37) % g.vocab) : ids.back();
++        // Embed (host dequant of one Q8 row).
++        {
++            float* xp = (float*) bx.ptr;
++            const float s = m.embd.sc[(size_t) cur];
++            const int8_t* row = m.embd.w.data() + (size_t) cur * (size_t) D;
++            for (int c = 0; c < D; ++c) xp[c] = (float) row[c] * s;
++        }
++        std::vector<vk::Dispatch> ds;
++        ds.reserve(700);
++        for (int lp = 0; lp < g.n_loops; ++lp) {
++            for (int il = 0; il < g.n_layer_phys; ++il) {
++                const int vl = lp * g.n_layer_phys + il;
++                const NbDevLayer& L = dev[(size_t) il];
++                { vk::Dispatch d; d.p = &p_rms; d.args = { nb_b(bx), nb_b(L.attn_norm), nb_b(bxn), vk::Arg::V(D) }; d.grid[0] = 1; d.tg[0] = 256; ds.push_back(std::move(d)); }
++                lin(ds, L.q.buf, bxn, bq, qdim, D);
++                lin(ds, L.k.buf, bxn, bk, kvdim, D);
++                lin(ds, L.v.buf, bxn, bv, kvdim, D);
++                { vk::Dispatch d; d.p = &p_rope;
++                  d.args = { nb_b(bq), nb_b(bk), nb_b(bv), vk::Arg::B(bkcache, (size_t) vl * kv_layer_off), vk::Arg::B(bvcache, (size_t) vl * kv_layer_off),
++                             vk::Arg::V(pos), vk::Arg::V(NH), vk::Arg::V(NKV), vk::Arg::V(HD), vk::Arg::V(g.rope_dim), vk::Arg::V(g.rope_base), vk::Arg::V(0), vk::Arg::V(0) };
++                  d.grid[0] = (uint32_t) NH; d.tg[0] = 64; ds.push_back(std::move(d)); }
++                { vk::Dispatch d; d.p = &p_attn;
++                  d.args = { nb_b(bq), vk::Arg::B(bkcache, (size_t) vl * kv_layer_off), vk::Arg::B(bvcache, (size_t) vl * kv_layer_off), nb_b(battn),
++                             vk::Arg::V(pos + 1), vk::Arg::V(NH), vk::Arg::V(NKV), vk::Arg::V(HD), vk::Arg::V(1.0f / std::sqrt((float) HD)), vk::Arg::V(0), vk::Arg::V(0), vk::Arg::V(0) };
++                  d.grid[0] = (uint32_t) NH; d.tg[0] = 128; ds.push_back(std::move(d)); }
++                lin(ds, L.o.buf, battn, btmp, D, qdim);
++                { vk::Dispatch d; d.p = &p_add; d.args = { nb_b(bx), nb_b(btmp), nb_b(bx), vk::Arg::V(D) }; d.grid[0] = (uint32_t) ((D + 255) / 256); d.tg[0] = 256; ds.push_back(std::move(d)); }
++                { vk::Dispatch d; d.p = &p_rms; d.args = { nb_b(bx), nb_b(L.ffn_norm), nb_b(bxn), vk::Arg::V(D) }; d.grid[0] = 1; d.tg[0] = 256; ds.push_back(std::move(d)); }
++                lin(ds, L.gate.buf, bxn, bgate, FF, D);
++                lin(ds, L.up.buf, bxn, bup, FF, D);
++                { vk::Dispatch d; d.p = &p_silu; d.args = { nb_b(bgate), nb_b(bup), nb_b(bact), vk::Arg::V(FF) }; d.grid[0] = (uint32_t) ((FF + 255) / 256); d.tg[0] = 256; ds.push_back(std::move(d)); }
++                lin(ds, L.down.buf, bact, btmp, D, FF);
++                { vk::Dispatch d; d.p = &p_add; d.args = { nb_b(bx), nb_b(btmp), nb_b(bx), vk::Arg::V(D) }; d.grid[0] = (uint32_t) ((D + 255) / 256); d.tg[0] = 256; ds.push_back(std::move(d)); }
++            }
++            if (lp + 1 < g.n_loops && !g.skip_loop_final_norm) {
++                { vk::Dispatch d; d.p = &p_rms; d.args = { nb_b(bx), nb_b(dev_out_norm), nb_b(bxn), vk::Arg::V(D) }; d.grid[0] = 1; d.tg[0] = 256; ds.push_back(std::move(d)); }
++                { vk::Dispatch d; d.p = &p_add; d.args = { nb_b(bxn), nb_b(bzero), nb_b(bx), vk::Arg::V(D) }; d.grid[0] = (uint32_t) ((D + 255) / 256); d.tg[0] = 256; ds.push_back(std::move(d)); }
++            }
++        }
++        { vk::Dispatch d; d.p = &p_rms; d.args = { nb_b(bx), nb_b(dev_out_norm), nb_b(bxn), vk::Arg::V(D) }; d.grid[0] = 1; d.tg[0] = 256; ds.push_back(std::move(d)); }
++        lin(ds, dev_out.buf, bxn, blogits, (int) g.vocab, D);
++        { vk::Dispatch d; d.p = &p_argmax; d.args = { nb_b(blogits), nb_b(bid), vk::Arg::V((int) g.vocab) }; d.grid[0] = 1; d.tg[0] = 256; ds.push_back(std::move(d)); }
++        const auto ts0 = std::chrono::steady_clock::now();
++        cx.run_graph(ds);
++        const auto ts1 = std::chrono::steady_clock::now();
++        const int nxt = *(int*) bid.ptr;
++        // Argmax after feeding prompt token prompt_len-1 is generation 0.
++        if (pos >= prompt_len - 1) ids.push_back(nxt);
++        if (pos >= prompt_len) gen_s += std::chrono::duration<double>(ts1 - ts0).count();
++        (void) t_start;
++    }
++    if ((int) ids.size() != gen_len) { err = "nanbeige: internal token count mismatch"; return false; }
++    if (out_token_s) *out_token_s = gen_len > 0 ? gen_s / gen_len : 0.0;
++    return true;
 +}
 +
 +} // namespace nb_detail
@@ -1811,6 +2274,162 @@ diff --git a/engine/vulkan/shaders/inkling2/ink_spin.spv b/engine/vulkan/shaders
 new file mode 100644
 index 0000000..f048cc1
 Binary files /dev/null and b/engine/vulkan/shaders/inkling2/ink_spin.spv differ
+diff --git a/engine/vulkan/shaders/inkling2/nb_attn1.comp b/engine/vulkan/shaders/inkling2/nb_attn1.comp
+new file mode 100644
+index 0000000..cb71697
+--- /dev/null
++++ b/engine/vulkan/shaders/inkling2/nb_attn1.comp
+@@ -0,0 +1,59 @@
++// nb_attn1.comp — Nanbeige decode attention for a single query token.
++// Grid: one workgroup per Q head (n_head). Cache layout [pos][n_kv*hd].
++// PC: len (valid positions), n_head, n_kv, hd, scale bits-as-float.
++// Bindings: 0 Q (ro), 1 Kcache (ro), 2 Vcache (ro), 3 Out (rw) [n_head*hd]
++layout(local_size_x = 128) in;
++layout(set=0, binding=0) readonly buffer QB { float q[]; };
++layout(set=0, binding=1) readonly buffer KCB { float kc[]; };
++layout(set=0, binding=2) readonly buffer VCB { float vc[]; };
++layout(set=0, binding=3) buffer OB { float o[]; };
++layout(push_constant) uniform PC { int len; int n_head; int n_kv; int hd; float scale; int pad0; int pad1; int pad2; } pc;
++
++shared float sq[128];
++shared float sh[128];
++shared float acc[128];
++shared float red[2];
++
++float wg_sum(float v, int tid) {
++    sh[tid] = v;
++    barrier();
++    for (int s = 64; s > 0; s >>= 1) {
++        if (tid < s) sh[tid] += sh[tid + s];
++        barrier();
++    }
++    return sh[0];
++}
++
++void main() {
++    const int h = int(gl_WorkGroupID.x);
++    const int tid = int(gl_LocalInvocationIndex.x);
++    if (h >= pc.n_head) return;
++    if (tid < pc.hd) sq[tid] = q[h * pc.hd + tid];
++    barrier();
++    const int group = pc.n_head / pc.n_kv;
++    const int kvh = h / group;
++    const int kstride = pc.n_kv * pc.hd;
++    float m = -1e30;
++    float l = 0.0;
++    if (tid < pc.hd) acc[tid] = 0.0;
++    barrier();
++    for (int t = 0; t < pc.len; ++t) {
++        const int koff = t * kstride + kvh * pc.hd;
++        float partial = (tid < pc.hd) ? sq[tid] * kc[koff + tid] : 0.0;
++        float score = wg_sum(partial, tid) * pc.scale;
++        if (tid == 0) red[0] = score;
++        barrier();
++        score = red[0];
++        const float m2 = max(m, score);
++        const float alpha = exp(m - m2);
++        const float w = exp(score - m2);
++        if (tid == 0) { red[0] = m2; red[1] = l * alpha + w; }
++        barrier();
++        m = red[0];
++        l = red[1];
++        if (tid < pc.hd) acc[tid] = acc[tid] * alpha + w * vc[koff + tid];
++        barrier();
++    }
++    const float inv = l > 0.0 ? 1.0 / l : 0.0;
++    if (tid < pc.hd) o[h * pc.hd + tid] = acc[tid] * inv;
++}
+diff --git a/engine/vulkan/shaders/inkling2/nb_attn1.spv b/engine/vulkan/shaders/inkling2/nb_attn1.spv
+new file mode 100644
+index 0000000..c0375a6
+Binary files /dev/null and b/engine/vulkan/shaders/inkling2/nb_attn1.spv differ
+diff --git a/engine/vulkan/shaders/inkling2/nb_rope_kv.comp b/engine/vulkan/shaders/inkling2/nb_rope_kv.comp
+new file mode 100644
+index 0000000..f9672b1
+--- /dev/null
++++ b/engine/vulkan/shaders/inkling2/nb_rope_kv.comp
+@@ -0,0 +1,52 @@
++// nb_rope_kv.comp — Nanbeige decode: NORM rope (interleaved pairs) on Q/K,
++// store K/V rows into per-(virtual-layer) caches. One workgroup per Q head.
++// PC: pos, n_head, n_kv, hd, rope_dim, base, pad0, pad1
++// Bindings: 0 Q (rw), 1 K (rw), 2 V (ro), 3 Kcache (rw), 4 Vcache (rw)
++// Cache layout: [pos][n_kv*hd] row-major, pre-offset per virtual layer by Arg off.
++layout(local_size_x = 64) in;
++layout(set=0, binding=0) buffer QB { float q[]; };
++layout(set=0, binding=1) buffer KB { float k[]; };
++layout(set=0, binding=2) readonly buffer VB { float v[]; };
++layout(set=0, binding=3) buffer KCB { float kc[]; };
++layout(set=0, binding=4) buffer VCB { float vc[]; };
++layout(push_constant) uniform PC { int pos; int n_head; int n_kv; int hd; int rope_dim; float base; int pad0; int pad1; } pc;
++
++void main() {
++    const int h = int(gl_WorkGroupID.x);
++    const int tid = int(gl_LocalInvocationIndex.x);
++    if (h >= pc.n_head) return;
++    const int nrot2 = pc.rope_dim / 2;
++    // Q rope for head h
++    for (int i = tid; i < nrot2; i += 64) {
++        const float freq = pow(pc.base, -2.0 * float(i) / float(pc.rope_dim));
++        const float ang = float(pc.pos) * freq;
++        const float c = cos(ang), s = sin(ang);
++        const int o0 = h * pc.hd + 2 * i;
++        const float x0 = q[o0];
++        const float x1 = q[o0 + 1];
++        q[o0]     = x0 * c - x1 * s;
++        q[o0 + 1] = x0 * s + x1 * c;
++    }
++    const int group = pc.n_head / pc.n_kv;
++    const int kvh = h / group;
++    if (h % group == 0) {
++        // K rope for kv head kvh
++        for (int i = tid; i < nrot2; i += 64) {
++            const float freq = pow(pc.base, -2.0 * float(i) / float(pc.rope_dim));
++            const float ang = float(pc.pos) * freq;
++            const float c = cos(ang), s = sin(ang);
++            const int o0 = kvh * pc.hd + 2 * i;
++            const float x0 = k[o0];
++            const float x1 = k[o0 + 1];
++            k[o0]     = x0 * c - x1 * s;
++            k[o0 + 1] = x0 * s + x1 * c;
++        }
++        barrier();
++        // store post-rope K row and V row for this kv head
++        const int soff = pc.pos * pc.n_kv * pc.hd + kvh * pc.hd;
++        for (int j = tid; j < pc.hd; j += 64) {
++            kc[soff + j] = k[kvh * pc.hd + j];
++            vc[soff + j] = v[kvh * pc.hd + j];
++        }
++    }
++}
+diff --git a/engine/vulkan/shaders/inkling2/nb_rope_kv.spv b/engine/vulkan/shaders/inkling2/nb_rope_kv.spv
+new file mode 100644
+index 0000000..fb2a4c7
+Binary files /dev/null and b/engine/vulkan/shaders/inkling2/nb_rope_kv.spv differ
+diff --git a/engine/vulkan/shaders/inkling2/nb_silu_mul.comp b/engine/vulkan/shaders/inkling2/nb_silu_mul.comp
+new file mode 100644
+index 0000000..ec07e0c
+--- /dev/null
++++ b/engine/vulkan/shaders/inkling2/nb_silu_mul.comp
+@@ -0,0 +1,15 @@
++// nb_silu_mul.comp — y[i] = silu(gate[i]) * up[i]. FFN_PAR(SILU) for Nanbeige.
++// Bindings: 0 Gate (ro), 1 Up (ro), 2 Y (rw). PC: N.
++layout(local_size_x = 256) in;
++layout(set=0, binding=0) readonly buffer GB { float g[]; };
++layout(set=0, binding=1) readonly buffer UB { float u[]; };
++layout(set=0, binding=2) buffer YB { float y[]; };
++layout(push_constant) uniform PC { int N; } pc;
++
++void main() {
++    const int i = int(gl_GlobalInvocationID.x);
++    if (i >= pc.N) return;
++    const float x = g[i];
++    const float silu = x / (1.0 + exp(-x));
++    y[i] = silu * u[i];
++}
+diff --git a/engine/vulkan/shaders/inkling2/nb_silu_mul.spv b/engine/vulkan/shaders/inkling2/nb_silu_mul.spv
+new file mode 100644
+index 0000000..e27f512
+Binary files /dev/null and b/engine/vulkan/shaders/inkling2/nb_silu_mul.spv differ
 diff --git a/engine/vulkan/src/vk_rt.cpp b/engine/vulkan/src/vk_rt.cpp
 index 73e1762..a5bac91 100644
 --- a/engine/vulkan/src/vk_rt.cpp
