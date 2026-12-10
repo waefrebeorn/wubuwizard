@@ -2844,3 +2844,14 @@ token1 was a silent no-op (fake 264 tps!); added wait_keep(). (2) Splice dropped
 host ring-map + skip. Lesson: bench fingerprint via ids_fp was the only honest check —
 speed numbers lied for hours. Remaining VK gap vs CUDA (52.9) is kernel/VRAM-residency,
 not overlap: pool hit 56.7%, cold experts read GTT ~32GB/s.
+- SQ-15.strata CUDA on this 5050: plain 379.3 ppts / 30.0 tps; COMPACT_HYBRID env
+  inert (5050 placeholder row, old path; hybrid probe picks CPU lane 29.0 vs copy
+  53.4 ms/tok). SQ-15 LOSES to GGUF IQ2_XXS here (583/52.9). Inkling warm config on
+  THIS box = GGUF + adaptive tier. .strata/COMPACT is a 16GB-card recipe.
+- VK pool sweep @256/256: 2048MiB→709 res hit37.5% 18.6tps; 3584MiB→claimed 2961MiB
+  (reserve sec1+1664MiB caps it, =auto) 1105 res hit56.8% 19.3tps. Adapt EVERY=4/
+  MARGIN110/MIN2: still 0 swaps (static vram_load_order set wins freq margin always
+  in steady decode), hit57.7%, 18.5tps. STRUCTURAL: VK sec1 trunk is BF16 3.07GB vs
+  CUDA Q8_ROW trunk 1.26GB — pool gets 2.96GB/1105 experts vs CUDA 4.51GB/1690.
+  Next VK lever = quantize sec1 trunk at load (Q8_ROW transcode) to fund pool,
+  or accept GTT-read decode. Doorbell/copy-lane overlap is NOT the gap (neutral).
