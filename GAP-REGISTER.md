@@ -3507,3 +3507,11 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   experimental (A/B kernel variants + TIME_GRAPH splits).
 - Remaining structural lever: flat sec4 wide loads (loader repack) -- multi-
   iteration; or decode-side (cm_m1 26.5 vs CUDA 41.9 tps).
+
+## 2026-12-10 bf16_mv1 1-row/subgroup NEGATIVE (4-row optimum confirmed)
+- mv1_r1 probe: 1622.6 ms vs 1470.2 ms (4 rows/subgroup), decode 26.8->25.8.
+  Less per-thread memory parallelism. All mv1 axes now negative: v2 wide
+  loads (wash), v3 8-rows, split-K x4, r1 1-row. 4 rows/subgroup stands.
+- Fresh env-on decode split (26.8 tps): mv1 1470, gu_cm_m1 900, dn_cm_m1 472,
+  relpos 333, attn_res_mix 194, mix_norm 174, f32-lin 136, ctrl_gf_64 80.
+  Note mix_norm is a superset kernel (not sequential after mix) -- no merge.
