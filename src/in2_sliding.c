@@ -214,6 +214,9 @@ typedef struct {
     float *moein;          /* prep set_io out / segment set_io in */
     float *msgmap;         /* prep slot-3 msg row (mapped fill per replay) */
     uint64_t hmoein;       /* prep moein buffer handle (cross-graph: seg2 router reads it) */
+    vk_graph_t *rgraph;    /* router-only graph (prep->router device chain) */
+    float *ridx_map, *rwt_map;
+    int rgraph_tried, rgraph_ready;
     vk_graph_t *seg2;      /* device-router segment (IN2_CB_CHAIN) */
     vk_graph_t *prep3, *seg3; /* chained-over-CB variants (lead copy leg; router reads prep3 moein) */
     vk_graph_t *seg3a; uint32_t *idx3map, *slots3map; int dn_arena3; int64_t down_off3; size_t dn_slab3; const unsigned char *vbase3; /* arena dn leg (Strata segment) */
@@ -345,6 +348,37 @@ static int in2_moe_cb_build(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const
     return 0;
 }
 
+static int in2_rgraph_build(in2_moe_cb_t *E, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg, int il)
+{
+    (void)m;
+    if (E->rgraph_tried) return E->rgraph_ready;
+    E->rgraph_tried = 1;
+    if (!E->ready || !E->Wr || !E->hmoein) return 0;
+    const int d = cfg->d_model, TOPK = E->topk, NE = cfg->n_expert;
+    vk_graph_t *g = wubu_vk_graph_new();
+    if (!g) return 0;
+    float *pW = NULL, *pb = NULL, *pidx = NULL, *pwt = NULL, *pdum = NULL;
+    uint64_t hW = wubu_vk_graph_buf(g, sizeof(float) * (size_t)NE * d, 1, &pW);
+    uint64_t hb = wubu_vk_graph_buf(g, sizeof(float) * NE, 1, &pb);
+    uint64_t hidx = wubu_vk_graph_buf(g, sizeof(float) * TOPK, 1, &pidx);
+    uint64_t hwt = wubu_vk_graph_buf(g, sizeof(float) * TOPK, 1, &pwt);
+    uint64_t hdum = wubu_vk_graph_buf(g, sizeof(float) * d, 1, &pdum);
+    int ok = hW && hb && hidx && hwt && hdum && pW && pidx && pwt;
+    if (ok) {
+        memcpy(pW, E->Wr, sizeof(float) * (size_t)NE * d);
+        if (E->cbias) memcpy(pb, E->cbias, sizeof(float) * NE);
+        ok = wubu_vk_graph_begin(g) != 0
+          && wubu_vk_graph_rec_router(g, E->hmoein, 0, hW, 0, hb, 0, hidx, 0, hwt, 0, NE, d, TOPK,
+                                      cfg->expert_weights_scale, E->cbias ? 1 : 0) != 0
+          && wubu_vk_graph_end(g) != 0;
+        if (ok) wubu_vk_graph_set_io(g, pdum, sizeof(float) * d, pidx, sizeof(float) * TOPK);
+    }
+    if (ok) { E->rgraph = g; E->ridx_map = pidx; E->rwt_map = pwt; E->rgraph_ready = 1; return 1; }
+    wubu_vk_graph_free(g);
+    (void)il;
+    return 0;
+}
+
 static int in2_moe_cb_run(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
                           int il, int vvis, const float *res, const float *blocks, int n_blocks,
                           const float *msgs, float *moeout)
@@ -356,11 +390,22 @@ static int in2_moe_cb_run(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const w
         memcpy(E->streams_host + (size_t)i * d, blocks + (size_t)i * d, sizeof(float) * d);
     memcpy(E->streams_host + (size_t)n_blocks * d, res, sizeof(float) * d);
     memcpy(E->msgmap, msgs + (size_t)3 * d, sizeof(float) * d);
-    if (wubu_vk_graph_replay_io(E->prep, E->streams_host, E->moein) != 1) return 0;
     int idx[8]; float wp[8];
-    const int got = in2_router(E->moein, E->Wr, E->cbias, cfg->n_expert, d, TOPK,
-                               cfg->expert_weights_scale, idx, wp);
-    if (got < TOPK) return 0;
+    const int use_rdev = getenv("IN2_ROUTERDEV") != NULL && in2_rgraph_build(E, m, cfg, il); /* opt-in: rec_router kernel slower than split-K discrete (wall 12.00 vs 10.76 @64) */
+    if (use_rdev) {
+        /* prep -> router device chain: router runs behind prep on-GPU; host polls prep (moein for mc) then router idx */
+        if (!wubu_vk_graph_submit_io(E->prep, E->streams_host)) return 0;
+        if (!wubu_vk_graph_submit_noin(E->rgraph)) { if (wubu_vk_graph_poll_io(E->prep, E->moein) != 1) return 0; return 0; }
+        if (wubu_vk_graph_poll_io(E->prep, E->moein) != 1) return 0;
+        float idxf[8];
+        if (wubu_vk_graph_poll_io(E->rgraph, idxf) != 1) return 0;
+        for (int k = 0; k < TOPK; ++k) { idx[k] = (int)(idxf[k] + 0.5f); wp[k] = E->rwt_map[k]; }
+    } else {
+        if (wubu_vk_graph_replay_io(E->prep, E->streams_host, E->moein) != 1) return 0;
+        const int got = in2_router(E->moein, E->Wr, E->cbias, cfg->n_expert, d, TOPK,
+                                   cfg->expert_weights_scale, idx, wp);
+        if (got < TOPK) return 0;
+    }
     for (int k = 0; k < TOPK; ++k) {
         E->expb[k] = (uint32_t)((size_t)idx[k] * (size_t)(2 * DFF));
         E->ednb[k] = (uint32_t)((size_t)idx[k] * (size_t)d);

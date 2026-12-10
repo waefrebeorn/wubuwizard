@@ -2908,3 +2908,11 @@ IN2_CB_CHAIN seg2 graph kernels lose to chain slab kernels. Dead.
 - Corpus: /tmp/inference-optimization (lxe, 811 md). Key: adaptive-gpu-expert-
   cache, overlapped-expert-cache-swap-timing, dram-contention-ceiling,
   gemm1-gemm2-readiness-signaling. quantwiki.kindlingai.dev = codec reference.
+## 2026-12-10 router-on-device REJECTED (wall 12.00 vs 10.76 @64)
+IN2_ROUTERDEV: prep->router graph chain (submit prep, submit router graph,
+poll prep, poll idx). Tokens correct. Slower: graph_rec_router kernel loses
+to optimized split-K discrete router (39us GPU). Kept opt-in OFF. Revisit only
+with split-K ported into graph_rec path.
+## 2026-12-10 profile @256: graph GPU 33ms/tok, HOSTGAP2 6ms/tok, host mostly
+fence-blocked (perf: 37% ioctl waits). Remaining idle = per-layer serial seams
+(router sync ~248us/visit, chain preA 150us, preB 230us, poll gaps ~92us ea).

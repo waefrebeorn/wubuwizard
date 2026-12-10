@@ -5676,6 +5676,21 @@ uint64_t wubu_vk_graph_io_out_handle(vk_graph_t *g)
         if (g->gmaps[i] == g->io_out_map) return (uint64_t)(uintptr_t)g->gbufs[i];
     return 0;
 }
+int wubu_vk_graph_submit_noin(vk_graph_t *g)
+{
+    gap_mark_submit();
+    if (!g || !g->recorded) return 0;
+    if (vkGetFenceStatus(L.dev, g->fence) != VK_SUCCESS) return 0; /* previous submit in flight: poll first */
+    if (g->ts_pool) { vkResetQueryPool(L.dev, g->ts_pool, 0, 10); if (g->ts_rec) g->ts_done = 1; }
+    if (g->dbp) __atomic_store_n(g->dbp, 0u, __ATOMIC_RELEASE);
+    vkResetFences(L.dev, 1, &g->fence);
+    VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
+    si.commandBufferCount = 1; si.pCommandBuffers = &g->cb;
+    ++g_vk_subs;
+    if (vk_submit_locked(&si, g->fence) != VK_SUCCESS) return 0;
+    g->t_submit = graph_now_s();
+    return 1;
+}
 int wubu_vk_graph_submit_io(vk_graph_t *g, const float *x)
 {
     gap_mark_submit();

@@ -166,7 +166,8 @@ int wubu_vk_graph_replay_io(vk_graph_t *g, const float *x, float *out);
 uint64_t wubu_vk_graph_io_out_handle(vk_graph_t *g);
 uint64_t wubu_vk_graph_io_in_handle(vk_graph_t *g); /* set_io in VkBuffer as uint64 */
 int wubu_vk_graph_submit_raw(vk_graph_t *g); /* submit recorded CB with NO io copy-in (prelude-filled inputs) */ /* set_io out VkBuffer as uint64 (cross-graph chaining) */
-int wubu_vk_graph_submit_io(vk_graph_t *g, const float *x); /* doorbell submit, no wait (7g-h) */
+int wubu_vk_graph_submit_io(vk_graph_t *g, const float *x);
+int wubu_vk_graph_submit_noin(vk_graph_t *g); /* doorbell submit, no wait (7g-h) */
 int wubu_vk_graph_poll_io(vk_graph_t *g, float *out);        /* spin doorbell flag, then fence-wait + copy out */
 double wubu_vk_graph_ms_to_ring(vk_graph_t *g);
 long wubu_vk_graph_rings_mid(vk_graph_t *g);
