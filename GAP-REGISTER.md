@@ -3615,3 +3615,9 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   (9 KB): 1106.5 ms. Optimum chunk4 = 1.49x situ dn share (~1479).
 - Dump M=147 byte-identical at chunk4 (per-pid accumulation order is
   chunk-size invariant). Prefill DNSH 66.5 ppts, fp `dcdceeec...`.
+
+## 2026-12-10 dn_sh NVFP4 branch NEGATIVE (wash, reverted)
+- NVFP4 (dn_code 24) shared-h branch: 682 ms vs 699 situ saved (1.02x);
+  NVFP4 dequant (ue4m3+e2m1 per elem) is weight-bound, h reads minor.
+  Prefill unchanged 66.6. Branch + host gate 24 reverted; Q2_0 chunk4
+  dn_sh (committed 9c2c2fa) stands.
