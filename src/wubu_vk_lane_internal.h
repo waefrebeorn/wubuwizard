@@ -299,4 +299,63 @@ typedef struct {
     int ready, failed;
 } vk_rn_state_t;
 extern vk_act_state_t A; extern vk_rn_state_t RN;
+typedef struct vk_graph_s {
+    VkCommandBuffer cb; VkFence fence;
+    VkDescriptorPool pool;
+    VkBuffer xb, wb, ab, sb, ob; VkDeviceMemory xbm, wbm, abm, sbm, obm;
+    float *xmap, *wmap, *omap;
+    entry *e;
+    float *io_in_map, *io_out_map;      /* generic replay IO (slice 5c rec-op graphs) */
+    VkBuffer gbufs[512]; VkDeviceMemory gmems[512]; float *gmaps[512]; int gnbufs;   /* graph-owned rec-op buffers */
+    entry *pins[256]; int npins;                                /* whole-token entry pins (slice 6b) */
+    VkBuffer gtmpb; VkDeviceMemory gtmpm; float *gtmpp;        /* set_io staging if caller passes none */
+    size_t io_in_bytes, io_out_bytes;
+    /* attn-chain slice: q/k/v projections + window K/V + bias/sink + proj-out entries */
+    VkBuffer qb, kb, vb, bib, sib, aob;
+    VkDeviceMemory qbm, kbm, vbm, bibm, sbm2, aobm;
+    float *kmap, *vmap, *bibp, *sibp;
+    entry *e_q, *e_k, *e_v, *e_o;
+    VkBuffer krawb, vrawb, kcb, vcb, kcw, vcw, qclb;
+    VkDeviceMemory krawm, vrawm, kcm, vcm, kcwm, vcwm, qclm;
+    float *krawp, *vrawp, *qclp;
+    int n_in, n_rows, rows_tok, recorded;
+    float eps; int weighted;
+    VkBuffer dbb; uint32_t *dbp; /* doorbell: fill at CB end, host spin-polls (7g-h) */
+    double t_submit, ms_to_ring; long rings_mid, polls;
+    VkQueryPool ts_pool;   /* IN2_TS: per-graph GPU timestamps (TOP at begin, BOTTOM at end) */
+    int ts_armed;          /* begin wrote TOP; end writes BOTTOM only when armed (end-without-begin crashes NVIDIA) */
+    int ts_mode;           /* TS split: set by record (1=msgs CB graph, 0=plain) */
+    int ts_done;           /* poll may read results (re-armed per submit) */
+    int ts_rec;            /* graph was timestamp-recorded (begin/end writes present) */
+} vk_graph_t;
+
+enum { WUBU_STAGE_ELEMS = 4194304 };   /* single owner (was duplicated in ops+graph sections) */
+typedef struct {
+    VkDescriptorSetLayout dsl; VkDescriptorPool pool; VkDescriptorSet ds;
+    VkPipelineLayout pl; VkPipeline pipe;
+    VkBuffer qb, kb, vb, bb, sb, ob; VkDeviceMemory qbm, kbm, vbm, bbm, sbm, obm;
+    float *qp, *kp, *vp, *bp, *sp, *op;
+    int ready, failed;
+} vk_av_state_t;
+extern vk_av_state_t AV;
+extern VkDescriptorSetLayout g_dsl_sx; extern VkPipelineLayout g_pl_sx; extern VkPipeline g_pipe_sx;
+extern double g_ts_gpu_ns; extern long g_ts_gpu_n;
+extern double g_ts_mid_s; extern long g_ts_mid_n;
+extern double g_ts_sub_s[2]; extern long g_ts_sub_n;
+extern double g_ts_post_s[3]; extern long g_ts_post_n;
+extern double g_ts_bt_s[3]; extern long g_ts_bt_n;
+extern double g_ts_norm_s[2]; extern long g_ts_norm_n[2];
+extern double g_ts_full_s[3]; extern long g_ts_full_n;
+extern double g_ts_full2_s[3]; extern long g_ts_full2_n;
+typedef struct {
+    VkDescriptorSetLayout dsl_dw, dsl_cv; VkDescriptorPool pool; VkDescriptorSet ds_dw, ds_cv;
+    VkPipelineLayout pl_dw, pl_cv; VkPipeline pipe_dw, pipe_cv;
+    VkBuffer xb, stb, dib, dpb, dwb, ob; VkDeviceMemory xbm, stbm, dibm, dpbm, dwbm, obm;
+    float *xp, *stp, *dip, *dpp, *dwp, *op;
+    int ready, failed;
+} vk_sd_state_t;
+
+extern vk_sd_state_t SD;
+int rn_ready(void); int sx_ready(void); int av_ready(void); int sd_ready(void);
+void ts_bucket_add(void *ra, double sec);
 #endif
