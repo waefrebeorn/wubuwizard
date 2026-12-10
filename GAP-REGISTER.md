@@ -3206,3 +3206,25 @@ Prompt: three near-identical C functions (parse_alpha/beta/gamma) + fourth heade
 
 ## 2026-12-10 slice3a — shared-dequant gu kernel built, measured NEGATIVE on RTX 5050 (opt-in kept)
 ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, stream all expert tokens, same accumulation order as situ -> bench512 fingerprint IDENTICAL (dcdceeecad81cc8c) but gu 13500ms vs situ 3466ms (prefill 28.0 vs 62.1 ppts). Cause: 38KiB shared/workgroup -> 1 WG/SM (256 thr/SM) + sequential token loop latency + permuted-col shared bank conflicts. TB16 situ re-measured worse too (46.0 ppts, gu 6341ms) -- register tile scaling dead on this driver. Strata CUDA comparison attempted: built strata-inkling-cuda (sm120a, relinked vs core/quant/vmm.o) but loader rejects GGUF (wants .strata container STRATA\x00\x01) -- needs GGUF->.strata conversion before CUDA numbers comparable. NEXT (the actual strata sauce): coopmat fp16 prefill kernel (mma_m16n8k16 port from ink_moe_prefill.cuh; device exposes VK_KHR_cooperative_matrix + NV_coopmat2 + cooperative_vector).
+
+## 2026-12-10 slice3b: cooperative-matrix MoE prefill (opt-in; fp16 staging lossy by design)
+- Strata-vk `0eae92e`: `ink_moe_gu_cm.comp` (exact GGUF gu 20-23) + `ink_moe_dn_cm.comp` (dn 20/24),
+  KHR cooperative-matrix 16x16x16 subgroup-scope tiles, unit-per-lane dequant->fp16 shared staging,
+  coopMatMulAdd fp16->fp32. Host gate: `INK_VK_MOE_CM=1`, `M>=kMoePfMinM`, layer-homogeneous
+  code, `cx->has_cooperative_matrix()`; `INK_VK_MOE_CM_MASK` per-type bits (gu 1/2/4/8, dn 16/32).
+- Device census (live enumeration, RTX 5050): KHR coopmat scope=SUBGROUP only; types fp16->fp32
+  (M16N16K16) and int8->int32 (M16N16K32). No fp32/tf32 coopmat. Toy harness `/tmp/cm_test`
+  verified maxerr=0 vs CPU ref (early crash was a host literal bug: layer/ext counts swapped).
+- Bench512 (prompt 512, gen 32): env-on prefill **153.7 ppts** (situ default 62.1); gu_cm 345 ms
+  vs situ gu 3466 ms (~10x), dn_cm 300 ms vs situ dn 2088 ms (~7x). MoE share of prefill: 67% -> 19%.
+- Numerics VERDICT: dequant math identical to situ (python GGUF-level enumeration check maxdiff 0
+  for IQ1_S; Q2_0 dn weights fp16-exact). Logit divergence vs situ is fp16 A/B staging loss:
+  dump-ref (168 canon tokens) RMS mask-gu21 0.70 @row0, mask-gu20 0.39, mask-dn20 1.28 -- all
+  paths lossy, token flips prompt-dependent (code prompt: 48/48 for gu21/22/23 + dn24,
+  first-diff tok19 for gu20/dn20). Same class as strata CUDA `ink_moe_prefill.cuh` fp16 MMA.
+  =>cm stays OPT-IN; exact situ default. Do not default-on without user call.
+- Remaining prefill (env-on, 3337 ms): ink_linear_bf16_mm 1088 ms (33%) + ink_linear_f32_mm
+  515 ms (15%) now dominate; coopmat linear kernels are the next slice (same opt-in class).
+- Build note: cm .spv sidecars compiled via prelude-concat glslang method (--target-env vulkan1.2,
+  extensions prepended after stripping `#version` from ink_common); shaderc builds would need
+  extension placement fixed in the .comp heads (documented in kernel headers).
