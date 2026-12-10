@@ -3498,3 +3498,12 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - Next structural candidate: flat sec4 (single buffer, u32/u64 weight
   loads) -- large refactor of loader+all MoE kernels. Or type-specialized
   reg kernels (IQ2 branch regs). Decode cm_m1 (26.5 tps) vs CUDA 41.9.
+
+## 2026-12-10 slice3m prefetch probe NEGATIVE; ncu unavailable on this driver
+- Software-pipelined gu_reg IQ1_S (load unit b+1 during b): 552 ms vs 530 ms
+  committed -- register pressure, driver scheduler already pipelines. Reverted.
+- ncu profiling blocked: "No metrics to collect found in sections" even as
+  root (driver 615 / sm_120 metrics mismatch). Stall analysis must stay
+  experimental (A/B kernel variants + TIME_GRAPH splits).
+- Remaining structural lever: flat sec4 wide loads (loader repack) -- multi-
+  iteration; or decode-side (cm_m1 26.5 vs CUDA 41.9 tps).
