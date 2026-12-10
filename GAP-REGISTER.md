@@ -3582,3 +3582,10 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - M=147 dump: garbage 0, argmax 146/147, maxrms 1.30 (Q8 class).
 - slice3m gu coverage COMPLETE. Remaining prefill pools now: dn situ
   (2088 ms class, dn_reg lossy-class opt-in), bf16_mm 1092, f32_mm 515.
+
+## 2026-12-10 bf16_mm probes NEGATIVE (pool 1092 ms stands)
+- ws pad 65: 1133 ms (wash; stage writes scatter offsets read gain).
+- f32-preconverted ws tile (+pad): 1147 ms (wash). Inner loop is
+  FMA/shared-throughput bound, neither convert shifts nor bank conflicts.
+- Next exact-class candidate: dn situ (2088 ms pool) h-act shared staging
+  (36 KB/chunk fp32 -- occupancy risk, gu/dn_reg pattern says latency).
