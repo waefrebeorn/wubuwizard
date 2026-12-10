@@ -2526,3 +2526,15 @@ subs 26512, TSPOST wg 0.224s wo 0.194s (CHUNK32: 0.228/0.193) -- NEUTRAL. Barrie
 frequency was not the limiter; bt1 legs ~132 GB/s effective. Kept 64 (equal perf).
 llama.cpp PR #20897 (shmem-staging mul_mat_vecq, >2.5x on Intel Arc) confirms the
 staging pattern; their phase-2 uses dotPacked4x8EXT on decoded-shared data.
+
+## 2026-12-09 shortconv_dyn_dw parallelized (full_span1 dynconv leg 371us -> 66us/graph)
+TSFULL/TSFULL2 brackets (fullseq record q8/q4/q6/q9, poll-guarded by !mok6[3]):
+full_span1 mid leg = bt-k/v 66us + dynconv pair 371us + clip/norm 9us per graph.
+Root cause: shortconv_dyn_dw.comp dispatched ONE workgroup per token (4 WG total);
+each thread serially dotted hidden=2304 rows for n_out=16 outputs -- pure latency.
+Rewrite: one WG per (token,output) (64 WG), 256 threads strided-dot + shared tree
+reduction; identical interface/push; dispatch sites (discrete + graph) *= n_head*k.
+Gate test_vk_shortconv_dyn PASS relRMS ~1e-07. In-engine @64: TSFULL2 dynconv
+0.202s->0.036s/544, GPUTIME graph 2.258s->1.864s/10811, census 26512, GEN canonical.
+(NOTE: sliding CB graphs contain the same rec_dynconv pair? No -- sliding uses
+conv_stream_dgp in-graph; dynconv dw/cv pair is fullseq seg1 + discrete dyn path.)

@@ -192,6 +192,7 @@ static int full_span_record(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const
     wubu_vk_graph_rec_barrier(g);
     FOK(wubu_vk_graph_rec_l2clip_tau(g, qb, qcl, gpb, NH, HD, cfg->qk_clip, 1, cfg->log_scale_alpha, cfg->log_scale_floor));
     wubu_vk_graph_rec_barrier(g);
+    if (ok) wubu_vk_graph_rec_ts_mid(g, 8); /* TSFULL: pre (norms+bt-q+clip) done */
     /* k: bt -> kraw -> hk[3]; dynconv(4 rows, dib=[0,0,0,xk]) -> hkout; clip row3 (alpha=0: tau=1) */
     FOK(wubu_vk_graph_rec_sumx(g, xk, 0, hsx_k, 0, 1, d));
     wubu_vk_graph_rec_barrier(g);
@@ -200,6 +201,7 @@ static int full_span_record(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const
     wubu_vk_graph_rec_barrier(g);
     FOK(wubu_vk_graph_rec_bt(g, tid_v, rows_v, ty_v, kdim, d, xv, hsx_v, vrawb));
     wubu_vk_graph_rec_barrier(g);
+    if (ok) wubu_vk_graph_rec_ts_mid(g, 4); /* TSFULL2: bt-k/v done */
     FOK(wubu_vk_graph_rec_copy(g, krawb, 0, hk, (size_t) 3 * kdim * 4, (size_t) kdim * 4));
     FOK(wubu_vk_graph_rec_copy(g, vrawb, 0, hv, (size_t) 3 * kdim * 4, (size_t) kdim * 4));
     FOK(wubu_vk_graph_rec_copy(g, xk, 0, dibk, (size_t) 3 * d * 4, (size_t) d * 4));
@@ -208,11 +210,13 @@ static int full_span_record(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const
     FOK(wubu_vk_graph_rec_dynconv(g, hk, kcb, dibk, kpb, dwk, hkout, 4, kdim, d, NKV, 4));
     FOK(wubu_vk_graph_rec_dynconv(g, hv, vcb, dibv, vpb, dwv, hvout, 4, kdim, d, NKV, 4));
     wubu_vk_graph_rec_barrier(g);
+    if (ok) wubu_vk_graph_rec_ts_mid(g, 6); /* TSFULL2: dynconv done */
     FOK(wubu_vk_graph_rec_copy(g, hkout, (size_t) 3 * kdim * 4, kclip, 0, (size_t) kdim * 4));
     wubu_vk_graph_rec_barrier(g);
     FOK(wubu_vk_graph_rec_l2clip_tau(g, kclip, kclip, gpb, NKV, HD, 22.6274166f, 0, 0.0f, 1.0f));
     FOK(wubu_vk_graph_rec_rmsnorm(g, hvout, (size_t) 3 * kdim * 4, 0, 0, hvout, (size_t) 3 * kdim * 4, HD, NKV, eps, 0));
     wubu_vk_graph_rec_barrier(g);
+    if (ok) wubu_vk_graph_rec_ts_mid(g, 9); /* TSFULL: mid (bt-k/v+dynconv) done */
     /* relbias: bt(wrel, xq) -> rs; clip(tau) -> relbias -> bias buf */
     FOK(wubu_vk_graph_rec_sumx(g, xq, 0, hsx_r, 0, 1, d));
     wubu_vk_graph_rec_barrier(g);
