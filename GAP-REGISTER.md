@@ -3598,3 +3598,14 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   36 KB shared eats most latency gain. Prefill 63.8 vs 63.3 (noise range).
   Kept opt-in INK_VK_MOE_DNSH=1 (homog_dn==20, M>=128), NOT default.
 - Untried refinement: 4-pid chunk (18 KB) for 2 WG/SM occupancy.
+
+## 2026-12-10 CHECKPOINT after slice3m completion (battery green)
+- bench512 five modes: default fp `dcdceeecad81cc8c` 63.2 ppts; REG=1 (all
+  IQ types) fp same 73.3; CM=1 fp `171bb79dc8e18503` 226.4/25.9; DNSH=1 fp
+  `dcdceeec...` 63.8; REG+DNREG fp `171bb79d...` 81.4 (lossy class).
+- Suffix edit identical 15/31 (3031 vs 3217 ms); DSpark periodic identical
+  40/40 (1.96x); suffix code identical 41/41 (2.40x). Oracle rc0 GEN_TEXT ok.
+- slice3m state: gu_reg all 4 IQ types (shared acts, DP4A IQ1 path),
+  dn_reg shared (lossy gate), dn_sh exact shared-h (opt-in, byte-identical
+  dump), sidot feature plumbing. Rejected: gu prefetch, mv1 r1, bf16_mm
+  pad/f32-tile.
