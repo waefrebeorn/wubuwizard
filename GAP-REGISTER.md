@@ -3274,3 +3274,20 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   212.9 ppts restored. MoE cm staging is dequant-instruction-bound; barrier count is
   not the lever. Remaining cm MoE headroom would need cheaper dequant (e.g. pre-transcoded
   fp16 expert weights -- memory-prohibitive -- or vectorized multi-unit dequant per lane).
+
+## 2026-12-10 coopvec decode probe: DEAD END on driver 615.71.09 for Inkling dims (measured)
+- Device exposes VK_NV_cooperative_vector rev4; system headers 275 have zero symbols ->
+  used Vulkan-Headers 370 at /tmp/vkh. Enumerated combos (16): FP16 result path exists
+  (combo0: FP16 in -> FP16 result; NO fp32-result fp16 combo), INT8->INT32 paths,
+  FP8 (E4M3/E5M2) interp paths. BF16 has NO matrix interpretation enum (weights would
+  need fp16 transcode at load; IQ-quantized MoE experts cannot use coopvec at all --
+  matrix is loaded raw).
+- Toy matvec (/tmp/cv_test.c + cv_test.comp, 4096x4096 fp16 host matrix):
+  M=K=512 single-invocation coopvec compiles+runs (181 us/dispatch, ~2.8-22 GB/s
+  depending on row-stride accounting -- poor without InferencingOptimal layout).
+  **M or K >= 1024 hangs vkCreateComputePipelines indefinitely** (driver compile wedge;
+  also hit with fp32-result variant before combo fix). Inkling K=2304 unreachable
+  without K-splitting into <=512 chunks + cross-invocation reduction.
+- Verdict: do not pursue coopvec decode on this driver. Next decode step is measuring
+  the M=1 kernel split (which matvecs dominate 20.5 tps) before designing anything.
+  Artifacts: /tmp/cv_test.c, /tmp/cv_{test,scalar,small}.comp, /tmp/vkh (headers 370).
