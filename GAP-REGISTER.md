@@ -2933,3 +2933,10 @@ fullseq: span_sink=544, qkv/wrel/sink/gate/wo discrete = 0 (seg1 span
 engaged, no run-fails). Real discrete matvec submits ~550, NOT 3810.
 Total submits 421/tok stands (26940@64): ~161 graph replays + 48 chain +
 48 router + ~164 misc discrete (conv_stream, attn_win, kv, escadd, uploads).
+## 2026-12-10 WHOLE_TOKEN (chain3/seg3) wall A/B: 10.81 vs 10.60s @64 REJECT
+escadd-in-chain alone est. ~0.5ms/tok (host sum+y memcpy already ~10us/layer):
+not worth surgery risk. Incremental seam fusions exhausted: split-submit,
+router-dev, seg2, whole-token all <= noise or worse. Remaining gap is host
+Vulkan driver overhead (perf: libnvidia-glcore 36%) over 421 submits/tok.
+Endgame (device-resident whole step, 1-2 submits/token) remains the only
+structural fix; multi-hour surgery, not started.
