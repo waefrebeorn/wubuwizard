@@ -3515,3 +3515,16 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - Fresh env-on decode split (26.8 tps): mv1 1470, gu_cm_m1 900, dn_cm_m1 472,
   relpos 333, attn_res_mix 194, mix_norm 174, f32-lin 136, ctrl_gf_64 80.
   Note mix_norm is a superset kernel (not sequential after mix) -- no merge.
+
+## 2026-12-10 CHECKPOINT after slice3m (battery green)
+- bench512: default fp `dcdceeecad81cc8c` 63.3 ppts/20.6 tps; REG=1 fp same
+  63.4; CM=1 fp `171bb79dc8e18503` 226.9 ppts/25.8 tps. No regressions from
+  slice3m wiring (q8_act generalization, DP4A reg kernels, sidot gating).
+- Suffix edit ON identical 15/31 (3045 vs 3220 ms); DSpark periodic ON
+  identical 40/40 (1190 vs 2349 ms, 1.97x); suffix code ON identical 41/41
+  (1083 vs 2532 ms, 2.34x).
+- Brain oracle ./inkling_gen_fast rc0, GEN_TEXT " Verb..." matches; FULL_TEXT
+  tail cleaner than the older recorded oracle (no Ab-carriage garbage) --
+  strata fingerprints are the authoritative gate and are unchanged.
+- Rejected since last checkpoint: mv1 r1 1-row, gu_reg prefetch. Kept:
+  DP4A reg kernels (opt-in), sidot feature plumbing, q8_act (M,BPT).
