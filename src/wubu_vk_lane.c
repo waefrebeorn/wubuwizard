@@ -1535,6 +1535,7 @@ static void up_drain_gen_locked(int gen)
 }
 double g_pin_s = 0.0, g_pin_up_s = 0.0; long g_pin_n = 0, g_pin_up_n = 0;
 long g_mt2_guact_n = 0, g_mt2_def_n = 0, g_gu_up_n = 0, g_gather_up_n = 0;
+double g_gup_ev = 0.0, g_gup_st = 0.0, g_gup_pk = 0.0, g_gup_fn = 0.0; long g_gup_n = 0; /* gather-slab upload segments */
 long g_gather_first_n = 0, g_gather_remiss_n = 0;
 static int64_t g_seen_sids[1 << 16];
 static int sid_seen_before(int64_t sid) {
@@ -1587,18 +1588,22 @@ typedef struct { VkBuffer b; VkDeviceMemory m; void *map; size_t cap; } stage_sl
 static stage_slot_t g_stage_pool_w[32], g_stage_pool_s[32];
 static int g_stage_pool_wn = 0, g_stage_pool_sn = 0;
 static pthread_mutex_t g_stage_pool_mtx = PTHREAD_MUTEX_INITIALIZER;
+long g_stage_pop_hit = 0, g_stage_pop_miss = 0;
 static int stage_pool_pop(stage_slot_t *pool, int *pn, size_t need, VkBuffer *b, VkDeviceMemory *m, void **map) {
     if (getenv("IN2_NO_STAGE_POOL")) return 0;
     pthread_mutex_lock(&g_stage_pool_mtx);
-    for (int i = *pn - 1; i >= 0; --i) {
-        if (pool[i].cap >= need) {
-            *b = pool[i].b; *m = pool[i].m;
-            if (vkMapMemory(L.dev, *m, 0, pool[i].cap, 0, map) != VK_SUCCESS) *map = NULL;
-            pool[i] = pool[*pn - 1]; --(*pn);
-            pthread_mutex_unlock(&g_stage_pool_mtx);
-            return 1;
-        }
+    int best = -1;   /* best-fit: smallest cap >= need (first-fit ate whole-tensor buffers on slab pops: 58% miss) */
+    for (int i = 0; i < *pn; ++i)
+        if (pool[i].cap >= need && (best < 0 || pool[i].cap < pool[best].cap)) best = i;
+    if (best >= 0) {
+        *b = pool[best].b; *m = pool[best].m;
+        ++g_stage_pop_hit;
+        if (vkMapMemory(L.dev, *m, 0, pool[best].cap, 0, map) != VK_SUCCESS) *map = NULL;
+        pool[best] = pool[*pn - 1]; --(*pn);
+        pthread_mutex_unlock(&g_stage_pool_mtx);
+        return 1;
     }
+    ++g_stage_pop_miss;
     pthread_mutex_unlock(&g_stage_pool_mtx);
     return 0;
 }
@@ -2244,7 +2249,8 @@ static entry *cache_upload_iq_inner(int64_t id, const void *rows, int ty, int n_
         } }
     if (getenv("IN2_CHAIN_SLAB_DBG") && ty == 42) fprintf(stderr, "PACKDBG id=%lld rows=%d pw0=%08x pw1=%08x ps0=%g\n", (long long) id, n_rows, (unsigned) pw[0], (unsigned) pw[1], (double) ps[0]);
     const double up0 = vk_now();
-    entry *e = stage_finish(id, ty, n_rows, n_in, nb256, sw, swm, sws, swsm, wbytes, sbytes, NULL, pool_of_ty(ty), async);   /* iq uploads: ty42 slabs -> pool 2 when WUBU_VK_SLAB_MB set */
+    entry *e = stage_finish(id, ty, n_rows, n_in, nb256, sw, swm, sws, swsm, wbytes, sbytes, NULL, pool_of_ty(ty), async);
+    if (id & (1LL << 40)) { const double _ut4 = vk_now(); g_gup_ev += _ut1 - _ut0; g_gup_st += _ut2 - _ut1; g_gup_pk += _ut3 - _ut2; g_gup_fn += _ut4 - _ut3; ++g_gup_n; }   /* iq uploads: ty42 slabs -> pool 2 when WUBU_VK_SLAB_MB set */
     if (getenv("IN2_UP_TIME") && ty == 42) { static double a_ev, a_st, a_pk, a_fn; static int n_; ++n_;
         a_ev += _ut1 - _ut0; a_st += _ut2 - _ut1; a_pk += _ut3 - _ut2; a_fn += vk_now() - _ut3;
         fprintf(stderr, "UPTIME %d evict=%.3f stage=%.3f pack=%.3f finish=%.3f ms\n", n_, a_ev/n_*1e3, a_st/n_*1e3, a_pk/n_*1e3, a_fn/n_*1e3); }

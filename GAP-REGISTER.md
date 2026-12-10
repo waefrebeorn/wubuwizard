@@ -2731,3 +2731,13 @@ hot-hits eviction protection (1275/1276/1276 at 2/default/16 -- insensitive, aga
 Instrumentation kept (MOETIME2P extended: gu/dn/tail, pin/ds/rec, guact_n/def_n, guup, gatup,
 ty17/19/22/O, gfirst/gremiss; [SF] pin= line). Counters defined in lane.c (test-link fix).
 Next candidates: PF extended to gu gather sids (headroom gate fix); fused slab GUACT (GPU-side only).
+
+## 2026-12-09 staging pool best-fit LANDED (pop misses 3873->17; @512 7.66 tok/s)
+Gather-slab upload segments (gup_ev/st/pk/fn): evict 0.003 st 0.267 pk 0.194 fn 0.326 @64.
+stage_begin was 79% of gatup time: staging pool first-fit-from-top let slab pops eat
+whole-tensor buffers -> 58% buf_make fallbacks (stagepop 2759/3873). Best-fit pop
+(smallest cap >= need): stagepop 6615/17, st 0.267->0.001s, gatup 0.79->0.34s,
+preA 1.13->0.68s, GU leg 1.07->0.62s. @512 7.66 tok/s CRASH0; gate PASS; escape canonical.
+PF retest with correct metrics (gatup): IN2_MOE_PF=1 gatup 1275->1361, +FORCE/4thr ->1371:
+temporal prediction does not hit (routing decorrelates); PF stays OFF. gu sub-pool + hot-hits
+rejects recorded above. Remaining upload segments: pack 121us/upload, finish 143us/upload.
