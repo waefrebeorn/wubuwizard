@@ -3305,3 +3305,15 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   is the 28%+20% cost); (b) bf16_mv1 tuning (11.3 ms/tok ~130 GB/s effective);
   (c) launch-overhead reduction (~370+ dispatches/token through doorbell tape).
   Strata warm decode 104.7 tps remains open.
+
+## 2026-12-10 slice3h: MoE cm decode variants -- decode 21.5 -> 26.5 tps env-on
+- Strata-vk `113be36`: `ink_moe_gu_cm_m1`/`ink_moe_dn_cm_m1` (cm kernels, slot-direct
+  grid 9|18 x n_experts, mtile=0, early-out via meta[0]). Under `INK_VK_MOE_CM=1`, M<=8:
+  bench32/gen128 decode 21.5 -> **26.5 tps**; gu decode portion 1622 -> 900 ms,
+  dn 1143 -> 471 ms (TIME_GRAPH now incl. decode). Default situ unchanged
+  (fp `dcdceeecad81cc8c`, 62.3/20.5).
+- Remaining decode (env-on, ~4547 ms total): bf16_mv1 ~1448 ms (32%), gu_cm_m1 900 (20%),
+  dn_cm_m1 471 (10%), relpos 340, attn_res_mix 228, norms ~450 combined, f32-mv 134.
+  Next: bf16_mv1 is now the top decode kernel -- its M=1 kernel reads weights via
+  32-thread row groups; a cm-style staging lost at M=1 (17.6 tps measured), so the
+  lever there is mv1-internal (vectorized loads/occupancy), not coopmat.
