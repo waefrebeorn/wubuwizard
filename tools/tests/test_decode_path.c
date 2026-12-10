@@ -72,9 +72,9 @@ int main() {
         if (layer->is_ssm) {
             float *ssm_state = mdl.ssm_states + l * SSM_V_HEADS * SSM_D_STATE * SSM_D_STATE;
             float *conv_state = mdl.conv_states + l * (CONV_KERNEL - 1) * CONV_DIM;
-            wubu_ssm_forward(normed, B, T_full, &layer->ssm, ssm_state, conv_state, attn_out, NULL, NULL);
+            wubu_ssm_forward(normed, B, T_full, &layer->ssm, ssm_state, conv_state, attn_out, NULL, NULL, NULL);
         } else {
-            wubu_gqa_forward(normed, B, T_full, &layer->gqa, attn_out, NULL, NULL, 0, NULL, NULL, layer->gqa.head_dim, layer->gqa.q_heads, layer->gqa.kv_heads);
+            wubu_gqa_forward(normed, B, T_full, &layer->gqa, D_MODEL, attn_out, NULL, NULL, 0, NULL, NULL, layer->gqa.head_dim, layer->gqa.q_heads, layer->gqa.kv_heads);
         }
 
         // Residual: x = x + attn_out
@@ -89,7 +89,7 @@ int main() {
         wubu_rms_norm(B, T_full, D_MODEL, x_ref, layer->post_attn_norm_weight, 1e-6f, normed2);
 
         float *ffn_out = (float *)malloc(N_full * D_MODEL * sizeof(float));
-        wubu_moe_forward(normed2, B, T_full, &layer->moe, ffn_out, NULL);
+        wubu_moe_forward(normed2, B, T_full, &layer->moe, ffn_out, NULL, mdl.n_active_experts, mdl.n_experts, mdl.d_model, mdl.d_ff);
 
         // Residual: x = x + ffn_out
         for (int i = 0; i < N_full * D_MODEL; i++)
@@ -139,9 +139,9 @@ int main() {
         if (layer->is_ssm) {
             float *ssm_state = mdl.ssm_states + l * SSM_V_HEADS * SSM_D_STATE * SSM_D_STATE;
             float *conv_state = mdl.conv_states + l * (CONV_KERNEL - 1) * CONV_DIM;
-            wubu_ssm_forward(normed, B, T_pre, &layer->ssm, ssm_state, conv_state, attn_out, NULL, NULL);
+            wubu_ssm_forward(normed, B, T_pre, &layer->ssm, ssm_state, conv_state, attn_out, NULL, NULL, NULL);
         } else {
-            wubu_gqa_forward(normed, B, T_pre, &layer->gqa, attn_out, NULL, NULL, 0, NULL, NULL, layer->gqa.head_dim, layer->gqa.q_heads, layer->gqa.kv_heads);
+            wubu_gqa_forward(normed, B, T_pre, &layer->gqa, D_MODEL, attn_out, NULL, NULL, 0, NULL, NULL, layer->gqa.head_dim, layer->gqa.q_heads, layer->gqa.kv_heads);
         }
 
         for (int i = 0; i < N_pre * D_MODEL; i++)
@@ -151,7 +151,7 @@ int main() {
         wubu_rms_norm(B, T_pre, D_MODEL, x_dec, layer->post_attn_norm_weight, 1e-6f, normed2);
 
         float *ffn_out = (float *)malloc(N_pre * D_MODEL * sizeof(float));
-        wubu_moe_forward(normed2, B, T_pre, &layer->moe, ffn_out, NULL);
+        wubu_moe_forward(normed2, B, T_pre, &layer->moe, ffn_out, NULL, mdl.n_active_experts, mdl.n_experts, mdl.d_model, mdl.d_ff);
 
         for (int i = 0; i < N_pre * D_MODEL; i++)
             x_dec[i] += ffn_out[i];
@@ -181,9 +181,9 @@ int main() {
         if (layer->is_ssm) {
             float *ssm_state = mdl.ssm_states + l * SSM_V_HEADS * SSM_D_STATE * SSM_D_STATE;
             float *conv_state = mdl.conv_states + l * (CONV_KERNEL - 1) * CONV_DIM;
-            wubu_ssm_forward(normed, 1, 1, &layer->ssm, ssm_state, conv_state, attn_out, NULL, NULL);
+            wubu_ssm_forward(normed, 1, 1, &layer->ssm, ssm_state, conv_state, attn_out, NULL, NULL, NULL);
         } else {
-            wubu_gqa_forward(normed, 1, 1, &layer->gqa, attn_out, NULL, NULL, 0, NULL, NULL, layer->gqa.head_dim, layer->gqa.q_heads, layer->gqa.kv_heads);
+            wubu_gqa_forward(normed, 1, 1, &layer->gqa, D_MODEL, attn_out, NULL, NULL, 0, NULL, NULL, layer->gqa.head_dim, layer->gqa.q_heads, layer->gqa.kv_heads);
         }
 
         // Residual
@@ -198,7 +198,7 @@ int main() {
         wubu_rms_norm(1, 1, D_MODEL, x_decode, layer->post_attn_norm_weight, 1e-6f, normed2);
 
         float *ffn_out = (float *)malloc(D_MODEL * sizeof(float));
-        wubu_moe_forward(normed2, 1, 1, &layer->moe, ffn_out, NULL);
+        wubu_moe_forward(normed2, 1, 1, &layer->moe, ffn_out, NULL, mdl.n_active_experts, mdl.n_experts, mdl.d_model, mdl.d_ff);
 
         // Residual
         for (int i = 0; i < D_MODEL; i++)
