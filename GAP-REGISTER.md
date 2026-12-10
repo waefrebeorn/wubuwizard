@@ -2821,3 +2821,26 @@ buffer + epoch flag; host worker thread spins flag, stages copies async (xfer qu
 writes res/cold subset scratch (dual sets), sets ready flag; tape = [plan][ring]
 [spin-ready][gu_res][wait-event][gu_cold][tail] recorded ONCE, replayed every token.
 vk_rt needs Dispatch.wait_ev (mid-CB vkCmdWaitEvents). Keep copylane env-gated OFF.
+
+### 2026-12-09 Qwen4 Strata warm REPRODUCED firsthand (854/113) + geometry discovery
+- The 775.12/104.70 quote is Qwen4-35B-A3B UD-IQ2_XXS via Strata `generate` (NOT Inkling; earlier today I benchmarked the wrong model). Session-history recovery (user correction msg 230490) + GAP peer-proof entry gave the exact recipe.
+- BLOCKER FOUND + FIXED: `strata` binary default geometry is flash_next (2560/640/512exp); Qwen4-35B-A3B needs `-DSTRATA_GEOMETRY=q4_lite` (2048/40/256/512) at CMake configure (engine/cmake/strata_geometry.cmake). Wrong geometry -> "expert geometry is not whole blocks" (640%256) + pack blob mismatch (pack built for 2048/512). Also needs `-DSTRATA_OWN_CPU_QUANT=OFF` (ggml-cpu pool traits; own-quant Q8K act block 256 rejects 640 too).
+- REPRODUCED (this box, RTX 5050, pack /tmp/strata-pack-qwen4 Dec-8, TRUNK40, STRP profile, --spec 2 --prefill 512, 256-tok prompt/32 gen): prefill 853.94 tok/s (255 tok/298.6ms), decode 113.00 tok/s (32 tok/283.2ms), TTFT 377.5ms. Quoted: 775.12/104.70/442.7ms. Experts: 858 streamed by DMA, 2305 resident, 1165 on CPU (share 0.72).
+- Build: /tmp/strata-q4lite (engine src /tmp/Strata-src HEAD 3c18849d Dec-8). Numbers above this in later probes.
+
+## 2026-12-09 Stage C2 doorbell LANDED (correct, decode-neutral) + three bugs easquired
+Strata-VK transfer queue (family 1) + deterministic slots + VkEvent; copy-lane v1/v2
+measured SLOWER (3.7 / 16.3 vs 18.9 tps) — host-in-loop starves GPU; stays env-gated.
+C2 doorbell (`INK_VK_DOORBELL=1`): ring kernel mirrors plan to host-visible buffer +
+epoch flag; host worker partitions resident/cold, stages cold via transfer queue,
+publishes done/ready words; tape = [prologue][plan][ring][spin_ready][gu_res][dn_res]
+[spin_done][gu_cold][dn_cold][tail]. @512/512: 64.8 ppts / 21.5 tps vs adapt-only
+64.7/21.9 — NEUTRAL (GTT reads + 56.7% pool hit dominate, not staging latency); @256/64
+23.0 vs 19.1. Fingerprint-verified vs doorbell-off (89b35f78e6744e43 @64).
+THREE BUGS FOUND+FIXED en route: (1) Context::wait() discards CB — tape replay after
+token1 was a silent no-op (fake 264 tps!); added wait_keep(). (2) Splice dropped the
+22-dispatch prologue before visit_marks[0] — every token garbage; nd=1425 vs ds=1447.
+(3) MoE-less tail visit has no ring → flags[47] never set → worker/mainsweep deadlock;
+host ring-map + skip. Lesson: bench fingerprint via ids_fp was the only honest check —
+speed numbers lied for hours. Remaining VK gap vs CUDA (52.9) is kernel/VRAM-residency,
+not overlap: pool hit 56.7%, cold experts read GTT ~32GB/s.

@@ -1,5 +1,63 @@
+diff --git a/engine/src/inkling2/ink_main.cpp b/engine/src/inkling2/ink_main.cpp
+index cd75184..955e8fa 100644
+--- a/engine/src/inkling2/ink_main.cpp
++++ b/engine/src/inkling2/ink_main.cpp
+@@ -260,6 +260,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
+                     0, next_tok[0], cur_pos, rem, emitted, &drafted, err);
+                 if (n_emit < 0) { fprintf(stderr, "bench spec err: %s\n", err.c_str()); return 1; }
+                 if (n_emit > 0) {
++                    for (int ei = 0; ei < n_emit; ++ei) fp_tok(emitted[ei]);
+                     next_tok[0] = emitted[n_emit - 1];
+                     cur_pos += n_emit;
+                     total_gen += n_emit;
+@@ -276,6 +277,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
+             int32_t best = 0;
+             for (int i = 1; i < V; ++i) if (logits[i] > logits[best]) best = i;
+             next_tok[0] = best;
++            fp_tok(best);
+             ++total_gen;
+         }
+     } else if (use_dspark && P >= 2 && backend->supports_batched_dspark()) {
+@@ -323,6 +325,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
+                 int32_t best = 0;
+                 for (int i = 1; i < V; ++i) if (lg[i] > lg[best]) best = i;
+                 next_tok[s] = best;
++                fp_tok(best);
+                 ++slot_pos[s];
+                 ++slot_gen[s];
+                 ++total_gen;
+@@ -346,6 +349,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
+                 int32_t best = 0;
+                 for (int i = 1; i < V; ++i) if (lg[i] > lg[best]) best = i;
+                 next_tok[s] = best;
++                fp_tok(best);
+                 ++slot_pos[s];
+                 ++slot_gen[s];
+                 ++total_gen;
+@@ -392,7 +396,8 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
+     printf("[bench] backend=%s format=%s parallel=%d gpus=%d kv=%s prompt=%d gen=%d | prefill=%.1f ppts (%.2fs) | decode=%.1f tps agg (%.1f tps/slot, %.2fs)\n",
+            backend->backend_name(), source_kind_name(mf.kind), P, bo.gpus, kv_dtype_name(backend->stats().kv_dtype),
+            prompt_len, gen_len, ppts, pf_s, tps_agg, tps_agg / P, dec_s);
+-    if (ids_n) printf("[bench] decode ids fingerprint %016llx (%d ids)\n", static_cast<unsigned long long>(ids_fp), ids_n);
++    fprintf(stderr, "[bench] ids fingerprint %016llx (%d ids, total_gen=%d)\n",
++            static_cast<unsigned long long>(ids_fp), ids_n, total_gen);
+     return 0;
+ }
+ 
+diff --git a/engine/src/inkling2/vulkan/ink_vk_backend.cpp b/engine/src/inkling2/vulkan/ink_vk_backend.cpp
+index 0fadd77..36256b0 100644
+--- a/engine/src/inkling2/vulkan/ink_vk_backend.cpp
++++ b/engine/src/inkling2/vulkan/ink_vk_backend.cpp
+@@ -79,6 +79,7 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
+         "ink_relpos_tree_gqa_splitk", "ink_logits_top128_part",
+         "ink_logits_top128_reduce", "ink_kv_norm_store_fp8",
+         "ink_kv_tree_commit_fp8",
++        "ink_ring_m1", "ink_spin",
+     };
+     // Codecs family (queried from lib_codecs).
+     static const char* kCodecs[] = {
 diff --git a/engine/src/inkling2/vulkan/ink_vk_common.h b/engine/src/inkling2/vulkan/ink_vk_common.h
-index 994045e..aee78a6 100644
+index 994045e..e40f3ad 100644
 --- a/engine/src/inkling2/vulkan/ink_vk_common.h
 +++ b/engine/src/inkling2/vulkan/ink_vk_common.h
 @@ -353,6 +353,13 @@ struct InkVulkanModel {
@@ -135,7 +193,7 @@ index 994045e..aee78a6 100644
          }
          if (n_sec4_chunks > 1 || eff_max_buf < hw_max_buf) {
              fprintf(stderr,
-@@ -619,6 +717,64 @@ struct InkVulkanModel {
+@@ -619,6 +717,120 @@ struct InkVulkanModel {
          return true;
      }
  
@@ -197,14 +255,91 @@ index 994045e..aee78a6 100644
 +        return swaps;
 +    }
 +
++    // WuBu Stage C copy lane: stage the routed cold experts of layer `ip`
++    // into pool slots (victims = lowest-freq residents NOT in the routed
++    // set), flip the device table, and submit host->pool copies async.
++    // Returns the completion semaphore (nullptr = nothing staged). Host
++    // table state is updated synchronously; the device table write rides
++    // the same async batch (ordered before the copies' semaphore).
++    void* stage_experts_async(vk::Context& cx, int ip, const std::vector<int>& routed,
++                              const std::vector<uint32_t>* freq, int slot) {
++        if (!pool_on_ || ip < 0 || ip >= man.c.n_phys) return nullptr;
++        const size_t ne = man.c.n_experts;
++        std::vector<char> inroute(ne, 0);
++        for (int e : routed)
++            if (e >= 0 && e < (int)ne) inroute[e] = 1;
++        std::vector<uint32_t> victims;
++        for (size_t e = 0; e < ne; ++e) {
++            const size_t g = (size_t)ip * ne + e;
++            if (g >= experts.size() || inroute[e]) continue;
++            if (pool_off_of_[g] != UINT64_MAX) victims.push_back((uint32_t)g);
++        }
++        std::sort(victims.begin(), victims.end(), [&](uint32_t a, uint32_t b) {
++            const uint32_t fa = freq && a < freq->size() ? (*freq)[a] : 0;
++            const uint32_t fb = freq && b < freq->size() ? (*freq)[b] : 0;
++            return fa < fb;
++        });
++        std::vector<vk::Context::Transfer> ops;
++        size_t vi = 0;
++        for (int e : routed) {
++            if (e < 0 || e >= (int)ne) continue;
++            const size_t g = (size_t)ip * ne + e;
++            if (pool_off_of_[g] != UINT64_MAX) continue;  // already resident
++            bool staged_one = false;
++            while (vi < victims.size()) {
++                const uint32_t rg = victims[vi++];
++                if (exp_body_bytes_[g] != exp_body_bytes_[rg]) continue;
++                const uint64_t pslot = pool_off_of_[rg];
++                // Device-side copy from the expert's home piece (no host
++                // staging memcpy: pieces are imported/mapped or device-local)
++                ops.push_back(vk::Context::copy(pool_buf_, pslot, sec4_piece_bufs[orig_chunk_[g]],
++                                                (size_t)orig_off_[g], (size_t)exp_body_bytes_[g]));
++                experts[g].chunk_idx = pool_piece_idx_;
++                experts[g].body_off = pslot;
++                experts[rg].chunk_idx = orig_chunk_[rg];
++                experts[rg].body_off = orig_off_[rg];
++                pool_off_of_[g] = pslot;
++                pool_off_of_[rg] = UINT64_MAX;
++                staged_one = true;
++                break;
++            }
++            (void)staged_one;
++        }
++        if (ops.empty()) return nullptr;
++        ops.push_back(vk::Context::write(expert_dev_buf, 0, experts.data(),
++                                         experts.size() * sizeof(InkExpertDev)));
++        return cx.transfer_async_slot(ops, slot);
++    }
++
  #ifdef INK_VK_WITH_MODEL_FILE
      // Unified Apple Silicon Vulkan loader for Community/Unsloth .gguf and Official HF .safetensors via InkModelFile.
      // Streams & transcodes GGUF_RAW experts into anonymous page-aligned Unified Memory (zero temp files on disk!).
 diff --git a/engine/src/inkling2/vulkan/ink_vk_runner.h b/engine/src/inkling2/vulkan/ink_vk_runner.h
-index 9e4584d..12feb87 100644
+index 9e4584d..9dbf9e9 100644
 --- a/engine/src/inkling2/vulkan/ink_vk_runner.h
 +++ b/engine/src/inkling2/vulkan/ink_vk_runner.h
-@@ -257,6 +257,12 @@ struct InkVulkanRunner {
+@@ -17,7 +17,12 @@
+ #include <cstdlib>
+ #include <cstring>
+ #include <numeric>
++#include <atomic>
++#if defined(__x86_64__) || defined(__i386__)
++#include <immintrin.h>
++#endif
+ #include <random>
++#include <thread>
+ #include <string>
+ #include <unordered_map>
+ #include <vector>
+@@ -170,6 +175,7 @@ struct InkVulkanRunner {
+     // means the 4-token register block is dead weight. Bound on RADV GFX1201 (M=1 decode +7%) and
+     // NVIDIA (RTX 5060 Ti decode +4%), byte-identical dumps; elsewhere these alias the 4-token pipelines.
+     vk::Pipeline p_moe_gu_m1, p_moe_dn_m1;
++    vk::Pipeline p_ring_, p_spin_;  // WuBu doorbell (Stage C2)
+     // 128 experts, top 8: an expert gets M * 8 / 128 tokens on average, so the 8-token block fills from M 128.
+     static constexpr int kMoePfMinM = 128;
+     vk::Pipeline p_moe_gu_sf4, p_moe_dn_sf4, p_moe_gu_mx8, p_moe_dn_mx8;
+@@ -257,6 +263,111 @@ struct InkVulkanRunner {
      vk::Buffer b_q, b_k_raw, b_v_raw, b_k, b_v, b_r, b_kd_taps, b_vd_taps;
      vk::Buffer b_sinks, b_gate_attn, b_attn_out, b_attn_part_o, b_attn_part_ml, b_wo_raw, b_wo;
      vk::Buffer b_mlp_in, b_r_logits, b_topk_idx, b_topk_w;
@@ -214,10 +349,118 @@ index 9e4584d..12feb87 100644
 +    uint64_t adapt_tok_ = 0;
 +    int adapt_every_ = 16;
 +    bool adapt_on_ = false;
++    // WuBu Stage C copy lane: segmented decode (plan readback -> async
++    // staging -> resident subset now, cold subset after copy fence)
++    bool copylane_on_ = false;
++    vk::Buffer b_uexp_s_, b_uoff_s_, b_ucnt_s_, b_meta_s_;
++    struct SegTapes {
++        vk::Context::Recorded a, b1, b2, tail, tailw;
++        bool have = false;
++    };
++    std::vector<SegTapes> seg_tapes_;
++    // WuBu Stage C2 doorbell: host worker + host-visible plan mirror/flags
++    bool doorbell_on_ = false;
++    vk::Buffer b_mirror_, b_flags_, b_ready_, b_epoch_, b_done_;
++    vk::Buffer b_uexp_r_, b_uoff_r_, b_ucnt_r_, b_meta_r_;
++    vk::Buffer b_uexp_c_, b_uoff_c_, b_ucnt_c_, b_meta_c_;
++    vk::Context::Recorded doorbell_tape_;
++    bool doorbell_built_ = false;
++    uint32_t doorbell_epoch_ = 0;
++    std::thread worker_;
++    std::atomic<bool> worker_stop_{false};
++    std::atomic<uint32_t> worker_sweep_done_{0};
++    std::atomic<bool> doorbell_ready_{false};
++    std::vector<char> doorbell_ring_;  // per-visit: tape has a ring dispatch
++
++    ~InkVulkanRunner() {
++        worker_stop_ = true;
++        if (worker_.joinable()) worker_.join();
++    }
++
++    void doorbell_worker() {
++        const InkCfg& c = mod->man.c;
++        std::vector<int32_t> uexp(c.top_k), uoff(c.top_k), ucnt(c.top_k);
++        std::vector<uint32_t> meta(16);
++        uint32_t epoch = 0;
++        while (!worker_stop_ && !doorbell_ready_.load()) _mm_pause();
++        while (!worker_stop_) {
++            ++epoch;
++            for (int v = 0; v < c.n_visits; ++v) {
++                if (v < (int)doorbell_ring_.size() && !doorbell_ring_[v]) {
++                    // MoE-less tail span: no ring/spin in tape; just complete.
++                    *(volatile uint32_t*)((uint32_t*)b_done_.ptr + v) = epoch;
++                    *(volatile uint32_t*)((uint32_t*)b_ready_.ptr + v) = epoch;
++                    continue;
++                }
++                const volatile uint32_t* fl = (const volatile uint32_t*)b_flags_.ptr + v;
++                while (!worker_stop_ && *fl < epoch) {
++                    _mm_pause();
++                }
++                if (worker_stop_) return;
++                std::atomic_thread_fence(std::memory_order_acquire);
++                const uint32_t* mir = (const uint32_t*)b_mirror_.ptr + (size_t)v * 40;
++                for (int k = 0; k < c.top_k; ++k) uexp[k] = (int32_t)mir[k];
++                for (int k = 0; k < c.top_k; ++k) uoff[k] = (int32_t)mir[8 + k];
++                for (int k = 0; k < c.top_k; ++k) ucnt[k] = (int32_t)mir[16 + k];
++                for (int k = 0; k < 16; ++k) meta[k] = mir[24 + k];
++                const int ip = c.phys_for_visit(v);
++                const int nu = std::max(0, std::min<int>((int)meta[0], c.top_k));
++                std::vector<int> routed, res_i, cold_i;
++                for (int i = 0; i < nu; ++i) {
++                    const int e = uexp[i];
++                    if (e < 0 || e >= c.n_experts || ip < 0) { cold_i.push_back(i); continue; }
++                    routed.push_back(e);
++                    const bool res =
++                        mod->pool_off_of_[(size_t)ip * c.n_experts + e] != ~0ull;
++                    (res ? res_i : cold_i).push_back(i);
++                }
++                void* stage_ev = nullptr;
++                if (ip >= 0 && !cold_i.empty())
++                    stage_ev = mod->stage_experts_async(*cx, ip, routed,
++                                                        adapt_on_ ? &adapt_freq_ : nullptr, v);
++                auto write_set = [&](const std::vector<int>& idxs, vk::Buffer& bu, vk::Buffer& bo,
++                                     vk::Buffer& bc, vk::Buffer& bm) {
++                    int32_t* pu = (int32_t*)bu.ptr;
++                    int32_t* po = (int32_t*)bo.ptr;
++                    int32_t* pc = (int32_t*)bc.ptr;
++                    uint32_t* pm = (uint32_t*)bm.ptr;
++                    for (size_t i = 0; i < idxs.size(); ++i) {
++                        pu[i] = uexp[idxs[i]];
++                        po[i] = uoff[idxs[i]];
++                        pc[i] = ucnt[idxs[i]];
++                    }
++                    for (int k = 0; k < 16; ++k) pm[k] = meta[k];
++                    pm[0] = (uint32_t)idxs.size();
++                    pm[3] = (uint32_t)idxs.size();
++                };
++                write_set(res_i, b_uexp_r_, b_uoff_r_, b_ucnt_r_, b_meta_r_);
++                write_set(cold_i, b_uexp_c_, b_uoff_c_, b_ucnt_c_, b_meta_c_);
++                // no-op stage returns nullptr and never sets the slot event.
++                if (stage_ev) {
++                    while (!worker_stop_ && !cx->xfer_event_set(v)) {
++                        _mm_pause();
++                    }
++                }
++                *(volatile uint32_t*)((uint32_t*)b_done_.ptr + v) = epoch;
++                std::atomic_thread_fence(std::memory_order_release);
++                *(volatile uint32_t*)((uint32_t*)b_ready_.ptr + v) = epoch;
++            }
++            worker_sweep_done_ = epoch;
++        }
++    }
      vk::Buffer b_moe_uexp, b_moe_uoff, b_moe_ucnt, b_moe_pairs, b_moe_meta, b_moe_tiles;
      vk::Buffer b_moe_h, b_moe_yp, b_moe_raw, b_moe_out;
      vk::Buffer b_h_out, b_h_norm, b_h_gather, b_logits, b_argmax;
-@@ -685,6 +691,18 @@ struct InkVulkanRunner {
+@@ -373,6 +484,8 @@ struct InkVulkanRunner {
+         const bool moe_m1 = is_radv || is_nvidia;
+         p_moe_gu_m1     = moe_m1 ? cx->pipeline(lib_moe_m1, "ink_moe_gu_situ") : p_moe_gu;
+         p_moe_dn_m1     = moe_m1 ? cx->pipeline(lib_moe_m1, "ink_moe_dn") : p_moe_dn;
++        p_ring_         = cx->pipeline(lib_ops, "ink_ring_m1");
++        p_spin_         = cx->pipeline(lib_ops, "ink_spin");
+         p_moe_gu_sk23   = cx->pipeline(lib_codecs, "ink_moe_gu_sk23");
+         p_moe_dn_sk23   = cx->pipeline(lib_codecs, "ink_moe_dn_sk23");
+         p_moe_gu_sf4    = cx->pipeline(lib_codecs, "ink_moe_gu_sf4");
+@@ -685,6 +798,49 @@ struct InkVulkanRunner {
          b_r_logits  = cx->alloc_device(MB * c.n_experts * 4);
          b_topk_idx  = cx->alloc_device(MB * c.top_k * 4);
          b_topk_w    = cx->alloc_device(MB * c.top_k * 4);
@@ -233,10 +476,262 @@ index 9e4584d..12feb87 100644
 +                adapt_every_ = std::max(1, std::atoi(e));
 +            fprintf(stderr, "[ink_vk] adapt pool: ON (every %d tok)\n", adapt_every_);
 +        }
++        copylane_on_ = mod->pool_on_ && std::getenv("INK_VK_COPYLANE") &&
++                       std::getenv("INK_VK_COPYLANE")[0] == '1';
++        if (copylane_on_) {
++            b_uexp_s_ = cx->alloc_device((size_t)c.top_k * 4);
++            b_uoff_s_ = cx->alloc_device((size_t)c.top_k * 4);
++            b_ucnt_s_ = cx->alloc_device((size_t)c.top_k * 4);
++            b_meta_s_ = cx->alloc_device(16 * 4);
++            fprintf(stderr, "[ink_vk] copy lane: ON (segmented decode)\n");
++        }
++        doorbell_on_ = mod->pool_on_ && std::getenv("INK_VK_DOORBELL") &&
++                       std::getenv("INK_VK_DOORBELL")[0] == '1';
++        if (doorbell_on_) {
++            copylane_on_ = false;
++            b_mirror_ = cx->alloc((size_t)c.n_visits * 40 * 4);
++            b_flags_  = cx->alloc((size_t)c.n_visits * 4);
++            b_ready_  = cx->alloc((size_t)c.n_visits * 4);
++            b_epoch_  = cx->alloc(4);
++            b_done_   = cx->alloc((size_t)c.n_visits * 4);
++            b_uexp_r_ = cx->alloc((size_t)c.top_k * 4);
++            b_uoff_r_ = cx->alloc((size_t)c.top_k * 4);
++            b_ucnt_r_ = cx->alloc((size_t)c.top_k * 4);
++            b_meta_r_ = cx->alloc(16 * 4);
++            b_uexp_c_ = cx->alloc((size_t)c.top_k * 4);
++            b_uoff_c_ = cx->alloc((size_t)c.top_k * 4);
++            b_ucnt_c_ = cx->alloc((size_t)c.top_k * 4);
++            b_meta_c_ = cx->alloc(16 * 4);
++            for (vk::Buffer* fb : {&b_flags_, &b_done_, &b_ready_})
++                if (fb->ptr) memset(fb->ptr, 0, (size_t)c.n_visits * 4);
++            worker_ = std::thread([this] { doorbell_worker(); });
++            fprintf(stderr, "[ink_vk] doorbell: ON (in-graph staging)\n");
++        }
          b_moe_uexp  = cx->alloc_device(c.n_experts * 4);
          b_moe_uoff  = cx->alloc_device(c.n_experts * 4);
          b_moe_ucnt  = cx->alloc_device(c.n_experts * 4);
-@@ -2416,7 +2434,9 @@ struct InkVulkanRunner {
+@@ -1386,6 +1542,220 @@ struct InkVulkanRunner {
+         return cx->run_graph(ds);
+     }
+ 
++    // WuBu Stage C: segmented copy-lane decode. Per visit: run the cached
++    // segA tape (through router+plan), read the plan back, partition routed
++    // experts by current residency, stage cold ones async (transfer queue,
++    // deterministic per-visit slot), run the resident gu/dn subset tape
++    // immediately (overlaps the copies), then the cold subset tape (waits
++    // the copy event baked at record time) or the tail tape. Subset
++    // dispatches rebase uexp/uoff/ucnt/meta onto scratch buffers; pair
++    // indices stay absolute, so accumulators need no fixup. Segment tapes
++    // are recorded once (buffers are stable across tokens; positions reach
++    // kernels through staged buffers, not push constants).
++    double exec_copylane(const std::vector<vk::Dispatch>& ds, const std::vector<size_t>& visit_marks) {
++        const InkCfg& c = mod->man.c;
++        double gpu = 0;
++        auto submit_wait = [&](vk::Context::Recorded& t) {
++            if (!t.cb) return;
++            cx->submit(t);
++            gpu += cx->wait(t);
++        };
++        auto slice_run = [&](size_t a, size_t b) {
++            if (b > a)
++                gpu += cx->run_graph(std::vector<vk::Dispatch>(ds.begin() + a, ds.begin() + b));
++        };
++        if ((int)seg_tapes_.size() != c.n_visits) seg_tapes_.assign(c.n_visits, SegTapes{});
++        std::vector<int32_t> uexp(c.top_k), uoff(c.top_k), ucnt(c.top_k);
++        std::vector<uint32_t> meta(16);
++        for (int v = 0; v < c.n_visits; ++v) {
++            const size_t vs = visit_marks[v];
++            const size_t ve = (v + 1 < (int)visit_marks.size()) ? visit_marks[v + 1] : ds.size();
++            const int ip = c.phys_for_visit(v);
++            size_t gu = vs, dn = vs;
++            for (size_t k = vs; k < ve; ++k) {
++                if (ds[k].p == &p_moe_gu_m1 && gu == vs) gu = k;
++                if (ds[k].p == &p_moe_dn_m1) dn = k;
++            }
++            if (gu == vs || dn == vs || dn < gu) { slice_run(vs, ve); continue; }
++            auto& st = seg_tapes_[v];
++            if (!st.have) {
++                auto sub = [&](const vk::Dispatch& tmpl) {
++                    vk::Dispatch d = tmpl;
++                    for (auto& a : d.args) {
++                        if (a.buf == &b_moe_uexp) a.buf = &b_uexp_s_;
++                        else if (a.buf == &b_moe_uoff) a.buf = &b_uoff_s_;
++                        else if (a.buf == &b_moe_ucnt) a.buf = &b_ucnt_s_;
++                        else if (a.buf == &b_moe_meta) a.buf = &b_meta_s_;
++                    }
++                    d.indirect = &b_meta_s_;
++                    return d;
++                };
++                auto slice = [&](size_t a, size_t b) {
++                    return std::vector<vk::Dispatch>(ds.begin() + a, ds.begin() + b);
++                };
++                st.a = cx->record_graph(slice(vs, gu));
++                std::vector<vk::Dispatch> b1{sub(ds[gu]), sub(ds[dn])};
++                st.b1 = cx->record_graph(b1);
++                std::vector<vk::Dispatch> b2 = b1;
++                auto tail = slice(dn + 1, ve);
++                b2.insert(b2.end(), tail.begin(), tail.end());
++                cx->set_pre_wait(cx->xfer_event(v));
++                st.b2 = cx->record_graph(b2);
++                cx->set_pre_wait(nullptr);
++                st.tail = cx->record_graph(tail);
++                cx->set_pre_wait(cx->xfer_event(v));
++                st.tailw = cx->record_graph(tail);
++                cx->set_pre_wait(nullptr);
++                st.have = true;
++            }
++            submit_wait(st.a);
++            cx->transfer({vk::Context::read(b_moe_uexp, 0, uexp.data(), uexp.size() * 4),
++                          vk::Context::read(b_moe_uoff, 0, uoff.data(), uoff.size() * 4),
++                          vk::Context::read(b_moe_ucnt, 0, ucnt.data(), ucnt.size() * 4),
++                          vk::Context::read(b_moe_meta, 0, meta.data(), meta.size() * 4)});
++            const int nu = std::max(0, std::min<int>((int)meta[0], c.top_k));
++            std::vector<int> routed, res_i, cold_i;
++            for (int i = 0; i < nu; ++i) {
++                const int e = uexp[i];
++                if (e < 0 || e >= c.n_experts || ip < 0) { cold_i.push_back(i); continue; }
++                routed.push_back(e);
++                const bool res = mod->pool_off_of_[(size_t)ip * c.n_experts + e] != ~0ull;
++                (res ? res_i : cold_i).push_back(i);
++            }
++            void* sem = (ip >= 0 && !cold_i.empty())
++                            ? mod->stage_experts_async(*cx, ip, routed,
++                                                       adapt_on_ ? &adapt_freq_ : nullptr, v)
++                            : nullptr;
++            auto write_subsets = [&](const std::vector<int>& idxs) {
++                std::vector<int32_t> su(idxs.size()), so(idxs.size()), sc(idxs.size());
++                for (size_t i = 0; i < idxs.size(); ++i) {
++                    su[i] = uexp[idxs[i]];
++                    so[i] = uoff[idxs[i]];
++                    sc[i] = ucnt[idxs[i]];
++                }
++                std::vector<uint32_t> sm = meta;
++                sm[0] = (uint32_t)idxs.size();
++                sm[3] = (uint32_t)idxs.size();
++                cx->transfer({vk::Context::write(b_uexp_s_, 0, su.data(), su.size() * 4),
++                              vk::Context::write(b_uoff_s_, 0, so.data(), so.size() * 4),
++                              vk::Context::write(b_ucnt_s_, 0, sc.data(), sc.size() * 4),
++                              vk::Context::write(b_meta_s_, 0, sm.data(), sm.size() * 4)});
++            };
++            if (!res_i.empty()) {
++                write_subsets(res_i);
++                submit_wait(st.b1);
++            }
++            if (!cold_i.empty()) {
++                write_subsets(cold_i);
++                if (sem) {
++                    submit_wait(st.b2);  // cold gu/dn + tail, event-waiting
++                } else {
++                    submit_wait(st.b1);
++                    // tail tape may be empty (record_graph of 0 -> cb null)
++                    submit_wait(st.tail);
++                }
++            } else if (sem) {
++                submit_wait(st.tailw);
++            } else {
++                submit_wait(st.tail);
++            }
++        }
++        return gpu;
++    }
++
++    // WuBu Stage C2 doorbell exec: splice ring/spin/subset dispatches into
++    // the first token's ds, record ONE tape, replay it every token (epoch
++    // word bumped host-side per token). The worker thread does all staging
++    // concurrently; the host never enters the per-visit loop.
++    double exec_doorbell(const std::vector<vk::Dispatch>& ds, const std::vector<size_t>& visit_marks) {
++        const InkCfg& c = mod->man.c;
++        if (!doorbell_built_) {
++            auto sub = [&](const vk::Dispatch& tmpl, vk::Buffer& bu, vk::Buffer& bo, vk::Buffer& bc,
++                           vk::Buffer& bm) {
++                vk::Dispatch d = tmpl;
++                for (auto& a : d.args) {
++                    if (a.buf == &b_moe_uexp) a.buf = &bu;
++                    else if (a.buf == &b_moe_uoff) a.buf = &bo;
++                    else if (a.buf == &b_moe_ucnt) a.buf = &bc;
++                    else if (a.buf == &b_moe_meta) a.buf = &bm;
++                }
++                d.indirect = &bm;
++                return d;
++            };
++            std::vector<vk::Dispatch> nd;
++            nd.reserve(ds.size() + (size_t)c.n_visits * 3);
++            doorbell_ring_.assign((size_t)c.n_visits, 1);
++            for (size_t k = 0; k < visit_marks[0] && k < ds.size(); ++k) nd.push_back(ds[k]);
++            bool shape_ok = true;
++            for (int v = 0; v < c.n_visits && shape_ok; ++v) {
++                const size_t vs = visit_marks[v];
++                const size_t ve = (v + 1 < (int)visit_marks.size()) ? visit_marks[v + 1] : ds.size();
++                size_t plan = vs, gu = vs, dn = vs;
++                for (size_t k = vs; k < ve; ++k) {
++                    if (ds[k].p == &p_router_topk8_plan_m1) plan = k;
++                    if (ds[k].p == &p_moe_gu_m1 && gu == vs) gu = k;
++                    if (ds[k].p == &p_moe_dn_m1) dn = k;
++                }
++                if (gu == vs) {  // MoE-less span (final tail): pass through
++                    doorbell_ring_[v] = 0;
++                    for (size_t k = vs; k < ve; ++k) nd.push_back(ds[k]);
++                    continue;
++                }
++                if (plan == vs || dn == vs || dn < gu) {
++                    fprintf(stderr, "[ink_vk] doorbell shape v=%d vs=%zu plan=%zu gu=%zu dn=%zu ve=%zu\n",
++                            v, vs, plan, gu, dn, ve);
++                    shape_ok = false;
++                    break;
++                }
++                for (size_t k = vs; k <= plan; ++k) nd.push_back(ds[k]);
++                {
++                    vk::Dispatch ring;
++                    ring.p = &p_ring_;
++                    ring.grid[0] = 1;
++                    ring.tg[0] = 32;
++                    ring.args = {vk::Arg::B(b_moe_uexp), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_uoff),
++                                 vk::Arg::B(b_moe_ucnt),
++                                 vk::Arg::B(b_mirror_, (size_t)v * 40 * 4),
++                                 vk::Arg::B(b_flags_, (size_t)v * 4), vk::Arg::B(b_epoch_)};
++                    nd.push_back(std::move(ring));
++                    vk::Dispatch spin;
++                    spin.p = &p_spin_;
++                    spin.grid[0] = 1;
++                    spin.tg[0] = 32;
++                    spin.args = {vk::Arg::B(b_ready_, (size_t)v * 4), vk::Arg::B(b_epoch_)};
++                    nd.push_back(std::move(spin));
++                }
++                nd.push_back(sub(ds[gu], b_uexp_r_, b_uoff_r_, b_ucnt_r_, b_meta_r_));
++                nd.push_back(sub(ds[dn], b_uexp_r_, b_uoff_r_, b_ucnt_r_, b_meta_r_));
++                {
++                    vk::Dispatch spin_done;
++                    spin_done.p = &p_spin_;
++                    spin_done.grid[0] = 1;
++                    spin_done.tg[0] = 32;
++                    spin_done.args = {vk::Arg::B(b_done_, (size_t)v * 4), vk::Arg::B(b_epoch_)};
++                    nd.push_back(std::move(spin_done));
++                    nd.push_back(sub(ds[gu], b_uexp_c_, b_uoff_c_, b_ucnt_c_, b_meta_c_));
++                }
++                nd.push_back(sub(ds[dn], b_uexp_c_, b_uoff_c_, b_ucnt_c_, b_meta_c_));
++                for (size_t k = dn + 1; k < ve; ++k) nd.push_back(ds[k]);
++            }
++            if (!shape_ok) {
++                fprintf(stderr, "[ink_vk] doorbell: unexpected ds shape; disabling\n");
++                doorbell_on_ = false;
++                return exec_dispatches(ds);
++            }
++            doorbell_tape_ = cx->record_graph(nd);
++            doorbell_built_ = true;
++            doorbell_ready_ = true;
++        }
++        // Never lap the worker: its sweep for the previous epoch must be
++        // complete before this tape's rings overwrite flags/mirror/scratch.
++        while (worker_sweep_done_.load() < doorbell_epoch_) _mm_pause();
++        *(uint32_t*)b_epoch_.ptr = ++doorbell_epoch_;
++        cx->submit(doorbell_tape_);
++        return cx->wait_keep(doorbell_tape_);
++    }
++
+     void push_f32_to_f16(std::vector<vk::Dispatch>& ds, const vk::Arg& src, const vk::Arg& dst, int n_floats, bool barrier = true) {
+         vk::Dispatch d;
+         d.barrier = barrier;
+@@ -2416,7 +2786,9 @@ struct InkVulkanRunner {
                      vk::Dispatch d;
                      d.p = &p_router_topk8_plan_m1; d.grid[0] = 1; d.tg[0] = 128;
                      d.args = {vk::Arg::B(b_r_logits), mod->tw(p + ".mlp.gate.bias"),
@@ -247,7 +742,7 @@ index 9e4584d..12feb87 100644
                                vk::Arg::B(b_moe_uexp), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
                                vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::V(c.route_scale)};
                      ds.push_back(std::move(d));
-@@ -2438,7 +2458,7 @@ struct InkVulkanRunner {
+@@ -2438,7 +2810,7 @@ struct InkVulkanRunner {
                          ds.push_back(std::move(d));
                      }
                  }
@@ -256,7 +751,29 @@ index 9e4584d..12feb87 100644
                  if (use_moe_mm) {
                      {
                          vk::Dispatch d;
-@@ -3097,6 +3117,32 @@ struct InkVulkanRunner {
+@@ -2931,7 +3303,7 @@ struct InkVulkanRunner {
+         const int D = c.hidden;
+         const int M_stride = M * D;
+         const bool is_tree = step.is_tree;
+-        const bool overlap = overlap_ok(step);
++        const bool overlap = overlap_ok(step) && !copylane_on_ && !doorbell_on_;
+         const OutShape shape{logits_out != nullptr, argmax_out != nullptr, cand_out ? cand_out->K : 0};
+         std::vector<vk::Dispatch> ds;
+         std::vector<size_t> visit_marks;
+@@ -3035,7 +3407,11 @@ struct InkVulkanRunner {
+             fprintf(stderr, "[dump argmax] %d %d %d %d\n", ai[0], ai[1], ai[2], ai[3]);
+             return true;
+         }
+-        if (overlap) {
++        if (doorbell_on_ && M == 1) {
++            last_gpu_ms = exec_doorbell(ds, visit_marks) * 1e3;
++        } else if (copylane_on_ && M == 1) {
++            last_gpu_ms = exec_copylane(ds, visit_marks) * 1e3;
++        } else if (overlap) {
+             if (!tape.cb) tape = cx->record_graph(ds);
+             cx->submit(tape);
+             InkBatchStep next = step;
+@@ -3097,6 +3473,32 @@ struct InkVulkanRunner {
              }
          }
  
@@ -289,11 +806,148 @@ index 9e4584d..12feb87 100644
          if (step.compute_logits && n_lg > 0) {
              if (logits_out) {
                  cx->transfer({vk::Context::read(b_logits, 0, logits_out, (size_t)n_lg * c.vocab_unpadded * sizeof(float))});
+diff --git a/engine/vulkan/shaders/inkling2/ink_ring_m1.comp b/engine/vulkan/shaders/inkling2/ink_ring_m1.comp
+new file mode 100644
+index 0000000..a43da58
+--- /dev/null
++++ b/engine/vulkan/shaders/inkling2/ink_ring_m1.comp
+@@ -0,0 +1,25 @@
++// ink_ring_m1.comp - WuBu doorbell ring: mirror the M=1 MoE plan to a
++// host-visible buffer and publish the epoch flag the CPU worker spins on.
++// grid (1), 32 threads. Mirror slot layout (40 uints at arg offset):
++//   [0..8) uexp, [8..16) uoff, [16..24) ucnt, [24..40) meta
++layout(local_size_x = 32) in;
++layout(set=0, binding=0) readonly buffer UExp { int uexp[]; };
++layout(set=0, binding=1) readonly buffer Meta { uint mt[]; };
++layout(set=0, binding=2) readonly buffer UOff { int uoff[]; };
++layout(set=0, binding=3) readonly buffer UCnt { int ucnt[]; };
++layout(set=0, binding=4) writeonly buffer Mirror { uint mir[]; };
++layout(set=0, binding=5) buffer Flags { uint flg[]; };
++layout(set=0, binding=6) readonly buffer Epoch { uint ep[]; };
++
++void main() {
++    uint lane = gl_LocalInvocationIndex;
++    if (lane < 8u) {
++        mir[lane] = uint(uexp[lane]);
++        mir[8u + lane] = uint(uoff[lane]);
++        mir[16u + lane] = uint(ucnt[lane]);
++    }
++    if (lane < 16u) mir[24u + lane] = mt[lane];
++    barrier();
++    memoryBarrierBuffer();
++    if (lane == 0) atomicExchange(flg[0], ep[0]);
++}
+diff --git a/engine/vulkan/shaders/inkling2/ink_ring_m1.spv b/engine/vulkan/shaders/inkling2/ink_ring_m1.spv
+new file mode 100644
+index 0000000..0aac000
+Binary files /dev/null and b/engine/vulkan/shaders/inkling2/ink_ring_m1.spv differ
+diff --git a/engine/vulkan/shaders/inkling2/ink_spin.comp b/engine/vulkan/shaders/inkling2/ink_spin.comp
+new file mode 100644
+index 0000000..dc67d8b
+--- /dev/null
++++ b/engine/vulkan/shaders/inkling2/ink_spin.comp
+@@ -0,0 +1,13 @@
++// ink_spin.comp - WuBu doorbell spin: block this workgroup until the host
++// worker publishes flags[0] >= epoch (host-visible coherent word).
++// grid (1), 32 threads; only lane 0 spins, others exit immediately.
++layout(local_size_x = 32) in;
++layout(set=0, binding=0) buffer Flags { uint flg[]; };
++layout(set=0, binding=1) readonly buffer Epoch { uint ep[]; };
++
++void main() {
++    if (gl_LocalInvocationIndex != 0u) return;
++    uint want = ep[0];
++    while (atomicAdd(flg[0], 0u) < want) {
++    }
++}
+diff --git a/engine/vulkan/shaders/inkling2/ink_spin.spv b/engine/vulkan/shaders/inkling2/ink_spin.spv
+new file mode 100644
+index 0000000..f048cc1
+Binary files /dev/null and b/engine/vulkan/shaders/inkling2/ink_spin.spv differ
 diff --git a/engine/vulkan/src/vk_rt.cpp b/engine/vulkan/src/vk_rt.cpp
-index 73e1762..0effd1b 100644
+index 73e1762..a5bac91 100644
 --- a/engine/vulkan/src/vk_rt.cpp
 +++ b/engine/vulkan/src/vk_rt.cpp
-@@ -503,6 +503,22 @@ uint64_t Context::vram_free() const {
+@@ -81,6 +81,18 @@ struct Context::Impl {
+     VkQueue queue = VK_NULL_HANDLE;
+     uint32_t qfamily = 0;
+     VkCommandPool pool = VK_NULL_HANDLE;
++    // WuBu Stage C transfer queue (dedicated DMA family preferred)
++    VkQueue xqueue = VK_NULL_HANDLE;
++    VkCommandPool xpool = VK_NULL_HANDLE;
++    VkEvent pre_wait = VK_NULL_HANDLE;  // carries a VkEvent handle (void*)
++    struct XferSlot {
++        VkEvent ev = VK_NULL_HANDLE;  // set at copy-CB end (sync2 absent in loader headers)
++        VkFence fence = VK_NULL_HANDLE;
++        VkCommandBuffer cb = VK_NULL_HANDLE;
++        Buffer stage;
++    };
++    std::vector<XferSlot> xslots;
++    size_t xslot_at = 0;
+     VkPhysicalDeviceProperties props{};
+     VkPhysicalDeviceMemoryProperties mem_props{};
+     std::vector<VkDeviceSize> heap_budget;  // VK_EXT_memory_budget (or heap size)
+@@ -238,6 +250,23 @@ Context::Context() : impl_(new Impl) {
+     for (uint32_t q = 0; q < n_qf; ++q)
+         if (qf[q].queueFlags & VK_QUEUE_COMPUTE_BIT) { i.qfamily = q; break; }
+     qci.queueFamilyIndex = i.qfamily;
++    // WuBu Stage C: second queue on a transfer-capable family (dedicated DMA
++    // family preferred; else a second queue on the compute family).
++    uint32_t xf = UINT32_MAX, xi = 0;
++    for (uint32_t q = 0; q < n_qf; ++q)
++        if (q != i.qfamily && (qf[q].queueFlags & VK_QUEUE_TRANSFER_BIT) &&
++            !(qf[q].queueFlags & VK_QUEUE_GRAPHICS_BIT)) { xf = q; xi = 0; break; }
++    if (xf == UINT32_MAX && qf[i.qfamily].queueCount >= 2) { xf = i.qfamily; xi = 1; }
++    VkDeviceQueueCreateInfo xqci{VK_STRUCTURE_TYPE_DEVICE_QUEUE_CREATE_INFO};
++    float xprio = 0.5f;
++    VkDeviceQueueCreateInfo qcis[2];
++    if (xf != UINT32_MAX) {
++        xqci.queueFamilyIndex = xf;
++        xqci.queueCount = 1;
++        xqci.pQueuePriorities = &xprio;
++        qcis[0] = qci;
++        qcis[1] = xqci;
++    }
+ 
+     const char* dev_exts[] = {
+ #ifdef VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME
+@@ -254,8 +283,8 @@ Context::Context() : impl_(new Impl) {
+ #endif
+     };
+     VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
+-    dci.queueCreateInfoCount = 1;
+-    dci.pQueueCreateInfos = &qci;
++    dci.queueCreateInfoCount = (xf != UINT32_MAX) ? 2 : 1;
++    dci.pQueueCreateInfos = qcis;
+     std::vector<const char*> have_exts;
+     bool budget_ext = false;
+     {
+@@ -421,6 +450,24 @@ Context::Context() : impl_(new Impl) {
+     pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
+     pci.queueFamilyIndex = i.qfamily;
+     vk_check(vkCreateCommandPool(i.dev, &pci, nullptr, &i.pool), "vkCreateCommandPool");
++    if (xf != UINT32_MAX) {
++        vkGetDeviceQueue(i.dev, xf, xi, &i.xqueue);
++        VkCommandPoolCreateInfo xpci{VK_STRUCTURE_TYPE_COMMAND_POOL_CREATE_INFO};
++        xpci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
++        xpci.queueFamilyIndex = xf;
++        if (vkCreateCommandPool(i.dev, &xpci, nullptr, &i.xpool) == VK_SUCCESS) {
++            i.xslots.resize(8);
++            for (auto& sl : i.xslots) {
++                VkEventCreateInfo eci{VK_STRUCTURE_TYPE_EVENT_CREATE_INFO};
++                vkCreateEvent(i.dev, &eci, nullptr, &sl.ev);
++            }
++            if (!i.xslots[0].ev) { i.xqueue = VK_NULL_HANDLE; i.xslots.clear(); }
++        } else {
++            i.xqueue = VK_NULL_HANDLE;
++        }
++    }
++    fprintf(stderr, "strata-vk: transfer queue %s (family %u idx %u)\n",
++            i.xqueue ? "on" : "off", xf, xi);
+ }
+ 
+ Context::~Context() {
+@@ -503,6 +550,22 @@ uint64_t Context::vram_free() const {
      return best;
  }
  
@@ -316,7 +970,7 @@ index 73e1762..0effd1b 100644
  // A memory type whose heap cannot hold  bytes is never the right pick: on small-BAR
  // dGPUs the DEVICE_LOCAL|HOST_VISIBLE heap is a few hundred MiB of aperture, not UMA.
  // Gate on the driver-reported heap budget (VK_EXT_memory_budget where present) minus
-@@ -740,7 +756,7 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
+@@ -740,7 +803,7 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
          uint32_t h = i.mem_props.memoryTypes[type].heapIndex;
          if (h < i.heap_budget.size() &&
              req.size > i.heap_budget[h] - i.heap_used[h])
@@ -325,7 +979,7 @@ index 73e1762..0effd1b 100644
      }
      if ((type == UINT32_MAX || ar != VK_SUCCESS) && !i.host_import_broken &&
          i.get_mem_host_ptr_props &&
-@@ -933,7 +949,9 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
+@@ -933,7 +996,9 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
                  vkGetBufferMemoryRequirements(i.dev, pb->buf, &preq);
                  uint32_t pt = UINT32_MAX;
                  bool pbound_ = false;
@@ -335,7 +989,7 @@ index 73e1762..0effd1b 100644
                      pt = pick_mem_type(i, preq.memoryTypeBits, preq.size);
                      if (pt != UINT32_MAX) {
                          VkMemoryAllocateInfo pmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-@@ -954,11 +972,24 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
+@@ -954,11 +1019,24 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
                              pbound_ = true;
                              break;
                          }
@@ -360,7 +1014,7 @@ index 73e1762..0effd1b 100644
                      drain.refuse();
                      if (drain.expired())
                          break;
-@@ -990,6 +1021,13 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
+@@ -990,6 +1068,13 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
                  r2.chunks->push_back(pb);
              }
              if (pieces_ok && r2.chunks->size() == (size_t)n_pieces) {
@@ -374,7 +1028,7 @@ index 73e1762..0effd1b 100644
                  // Committed progress only: a kept tier clears the drain
                  // window. Rolled-back tiers above never touch it, so the
                  // 120 s budget bounds the whole call tree.
-@@ -1082,6 +1120,19 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
+@@ -1082,6 +1167,19 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
                  return r;
              }
          }
@@ -394,7 +1048,7 @@ index 73e1762..0effd1b 100644
          fatal("memory", "no HOST_VISIBLE|HOST_COHERENT memory type with a big enough heap");
      }
      vk_check(vkBindBufferMemory(i.dev, b->buf, b->mem, 0), "vkBindBufferMemory");
-@@ -1140,7 +1191,7 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
+@@ -1140,7 +1238,7 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
          uint32_t hidx = i.mem_props.memoryTypes[type].heapIndex;
          if (hidx < i.heap_budget.size() &&
              req.size > i.heap_budget[hidx] - i.heap_used[hidx])
@@ -403,7 +1057,7 @@ index 73e1762..0effd1b 100644
      }
      if ((type == UINT32_MAX || ar != VK_SUCCESS) && vram_only) {
          vkDestroyBuffer(i.dev, b->buf, nullptr);
-@@ -1211,26 +1262,39 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
+@@ -1211,26 +1309,39 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
                  }
                  if (pool_ok) continue;
              }
@@ -455,7 +1109,183 @@ index 73e1762..0effd1b 100644
                  if (ch < i.heap_used.size()) i.heap_used[ch] += creq.size;
              }
              subs.push_back(cb);
-@@ -2493,14 +2557,23 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+@@ -1993,6 +2104,148 @@ void Context::transfer(const std::vector<Transfer>& ops) {
+     if (own_stage) free(stage);
+ }
+ 
++void* Context::transfer_async_slot(const std::vector<Transfer>& ops, int slot_idx) {
++    Impl& i = *impl_;
++    if (!i.xqueue || i.xslots.empty()) {
++        // No DMA queue: run synchronously; caller treats nullptr as done.
++        size_t n = 0;
++        for (const auto& t : ops) n += t.n;
++        if (n) transfer(ops);
++        return nullptr;
++    }
++    // Stage + emit exactly like transfer(), but on the transfer queue with
++    // a per-slot staging buffer and semaphore signaling (no fence wait).
++    std::vector<const Transfer*> gpu;
++    size_t staged = 0;
++    for (const Transfer& t : ops) {
++        if (t.kind == Transfer::Read) { transfer(ops); return nullptr; }  // unsupported async
++        const bool needs_gpu = (t.dst && !t.dst->ptr) || (t.src && !t.src->ptr);
++        if (needs_gpu) {
++            gpu.push_back(&t);
++            if (t.kind == Transfer::Write) staged += t.n;
++        }
++    }
++    if (gpu.empty() && staged == 0) return nullptr;
++    auto& slot = i.xslots[(size_t)(slot_idx >= 0 ? slot_idx : (int)i.xslot_at++) % i.xslots.size()];
++    if (slot.fence) {
++        vkWaitForFences(i.dev, 1, &slot.fence, VK_TRUE, UINT64_MAX);
++        vkDestroyFence(i.dev, slot.fence, nullptr);
++        slot.fence = VK_NULL_HANDLE;
++        if (slot.cb) { vkFreeCommandBuffers(i.dev, i.xpool, 1, &slot.cb); slot.cb = VK_NULL_HANDLE; }
++    }
++    if (staged > slot.stage.bytes) {
++        if (slot.stage.handle) free(slot.stage);
++        slot.stage = staged ? alloc(staged) : Buffer{};
++    }
++    const Buffer& stage = slot.stage;
++    auto piece = [](const Buffer* b, size_t off, VkBuffer& vb, VkDeviceSize& local) -> size_t {
++        const BufferImpl* bi = (const BufferImpl*)b->handle;
++        local = off;
++        if (b->chunks && !b->chunks->empty()) {
++            size_t idx = b->stride ? off / b->stride : 0;
++            if (idx >= b->chunks->size()) idx = b->chunks->size() - 1;
++            bi = (const BufferImpl*)(*b->chunks)[idx];
++            local = off - idx * b->stride;
++        }
++        vb = bi->buf;
++        return bi->size > local ? (size_t)(bi->size - local) : 0;
++    };
++    size_t cb_at = 0;
++    {
++        VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
++        cai.commandPool = i.xpool;
++        cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
++        cai.commandBufferCount = 1;
++        vk_check(vkAllocateCommandBuffers(i.dev, &cai, &slot.cb), "xfer_async cb");
++        VkCommandBufferBeginInfo bi{VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO};
++        bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
++        vk_check(vkBeginCommandBuffer(slot.cb, &bi), "xfer_async begin");
++        VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
++        mb.srcAccessMask = VK_ACCESS_MEMORY_WRITE_BIT;
++        mb.dstAccessMask = VK_ACCESS_TRANSFER_READ_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
++        vkCmdPipelineBarrier(slot.cb, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, VK_PIPELINE_STAGE_TRANSFER_BIT, 0,
++                             1, &mb, 0, nullptr, 0, nullptr);
++        auto emit = [&](const Buffer* dst, size_t doff, const Buffer* src, size_t soff, size_t n) {
++            while (n) {
++                VkBuffer db, sbuf = VK_NULL_HANDLE;
++                VkDeviceSize dl, sl = 0;
++                size_t take = std::min(n, piece(dst, doff, db, dl));
++                if (src) take = std::min(take, piece(src, soff, sbuf, sl));
++                if (!take) fatal("transfer_async", "range runs past the end of a buffer");
++                if (src) {
++                    VkBufferCopy r{sl, dl, take};
++                    vkCmdCopyBuffer(slot.cb, sbuf, db, 1, &r);
++                } else {
++                    vkCmdFillBuffer(slot.cb, db, dl, take, 0);
++                }
++                n -= take; doff += take; soff += take;
++            }
++        };
++        for (const Transfer* t : gpu) {
++            switch (t->kind) {
++                case Transfer::Zero: emit(t->dst, t->dst_off, nullptr, 0, t->n); break;
++                case Transfer::Copy: emit(t->dst, t->dst_off, t->src, t->src_off, t->n); break;
++                case Transfer::Write: {
++                    // host -> slot stage (host-visible mapping walk)
++                    size_t done = 0;
++                    while (done < t->n) {
++                        uint8_t* base;
++                        size_t avail = t->n - done;
++                        if (stage.ptr) {
++                            base = (uint8_t*)stage.ptr + cb_at + done;
++                        } else {
++                            size_t idx = stage.stride ? (cb_at + done) / stage.stride : 0;
++                            BufferImpl* pi = (BufferImpl*)(*stage.chunks)[idx];
++                            size_t local = (cb_at + done) - idx * stage.stride;
++                            base = (uint8_t*)pi->mapped + local;
++                            avail = std::min(avail, (size_t)pi->size - local);
++                        }
++                        std::memcpy(base, (const uint8_t*)t->host_src + done, avail);
++                        done += avail;
++                    }
++                    emit(t->dst, t->dst_off, &stage, cb_at, t->n);
++                    cb_at += t->n;
++                    break;
++                }
++                default: break;
++            }
++        }
++        mb.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
++        mb.dstAccessMask = VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT | VK_ACCESS_SHADER_READ_BIT;
++        vkCmdPipelineBarrier(slot.cb, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                             VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, nullptr, 0, nullptr);
++        vkResetEvent(i.dev, slot.ev);
++        vkCmdSetEvent(slot.cb, slot.ev, VK_PIPELINE_STAGE_TRANSFER_BIT);
++        vk_check(vkEndCommandBuffer(slot.cb), "xfer_async end");
++    }
++    VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
++    vk_check(vkCreateFence(i.dev, &fci, nullptr, &slot.fence), "xfer_async fence");
++    VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
++    si.commandBufferCount = 1;
++    si.pCommandBuffers = &slot.cb;
++    vk_check(vkQueueSubmit(i.xqueue, 1, &si, slot.fence), "xfer_async submit");
++    return (void*)slot.ev;
++}
++
++void* Context::transfer_async(const std::vector<Transfer>& ops) {
++    return transfer_async_slot(ops, -1);
++}
++
++void* Context::xfer_event(int slot) {
++    Impl& i = *impl_;
++    if (!i.xqueue || i.xslots.empty()) return nullptr;
++    return (void*)i.xslots[(size_t)slot % i.xslots.size()].ev;
++}
++
++bool Context::xfer_event_set(int slot) {
++    Impl& i = *impl_;
++    if (!i.xqueue || i.xslots.empty()) return true;
++    const VkEvent ev = i.xslots[(size_t)slot % i.xslots.size()].ev;
++    return !ev || vkGetEventStatus(i.dev, ev) == VK_EVENT_SET;
++}
++
++void Context::set_pre_wait(void* sem) { impl_->pre_wait = (VkEvent)sem; }
++
+ void Context::reserve_transfer(size_t bytes) {
+     // UMA: alloc_device buffers are mapped, so transfer() never stages
+     if (bytes <= xfer_stage_.bytes || !has_pure_device_local(*impl_)) return;
+@@ -2332,6 +2585,14 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+     bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
+     vkBeginCommandBuffer(cb, &bi);
+ 
++    // WuBu Stage C: consumer CB waits the async-copy event up front.
++    if (i.pre_wait) {
++        VkEvent ev = i.pre_wait;
++        vkCmdWaitEvents(cb, 1, &ev, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                        VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, nullptr, 0, nullptr, 0, nullptr);
++        i.pre_wait = VK_NULL_HANDLE;
++    }
++
+     // STRATA_VK_TIME_GRAPH: one TOP_OF_PIPE stamp before the first dispatch
+     // plus a COMPUTE_SHADER stamp after each; durations attribute to the
+     // pipeline name after the fence.
+@@ -2365,6 +2626,11 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+             fatal("run_graph", "dispatch of unbound pipeline: " +
+                               (d.p ? d.p->name : std::string("(null)")));
+         require_fit(d);
++        if (d.wait_ev) {
++            VkEvent ev = (VkEvent)d.wait_ev;
++            vkCmdWaitEvents(cb, 1, &ev, VK_PIPELINE_STAGE_TRANSFER_BIT,
++                            VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, nullptr, 0, nullptr, 0, nullptr);
++        }
+         PipelineImpl* p = (PipelineImpl*)d.p->handle;
+         if (d.barrier && k) {
+             VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
+@@ -2493,14 +2759,23 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
          if (filltest) {
              for (const Arg& a : d.args)
                  if (a.buf) {
@@ -483,11 +1313,38 @@ index 73e1762..0effd1b 100644
          else
              vkCmdDispatch(cb, d.grid[0], d.grid[1], d.grid[2]);
          // COMPUTE_SHADER stamp after each dispatch: waits for this dispatch to
+@@ -2563,6 +2838,18 @@ double Context::wait(Recorded& r) {
+     return gpu;
+ }
+ 
++double Context::wait_keep(Recorded& r) {
++    if (!r.cb || !r.fence) return 0;
++    Impl& i = *impl_;
++    VkFence fence = (VkFence)r.fence;
++    vkWaitForFences(i.dev, 1, &fence, VK_TRUE, UINT64_MAX);
++    --i.tapes_in_flight;
++    const double gpu = now_s() - r.t_submit;
++    vkDestroyFence(i.dev, fence, nullptr);
++    r.fence = nullptr;
++    return gpu;
++}
++
+ void Context::discard(Recorded& r) {
+     if (!r.cb) return;
+     Impl& i = *impl_;
 diff --git a/engine/vulkan/src/vk_rt.h b/engine/vulkan/src/vk_rt.h
-index d329ea4..39a1cca 100644
+index d329ea4..5d03653 100644
 --- a/engine/vulkan/src/vk_rt.h
 +++ b/engine/vulkan/src/vk_rt.h
-@@ -175,6 +175,7 @@ public:
+@@ -111,6 +111,7 @@ struct Dispatch {
+     const Buffer* indirect = nullptr; // grid read from a GPU buffer (vkCmdDispatchIndirect)
+     size_t ind_off = 0;
+     bool barrier = true;              // vkCmdPipelineBarrier before this dispatch
++    void* wait_ev = nullptr;          // WuBu Stage C2: vkCmdWaitEvents before this dispatch (VkEvent)
+ };
+ 
+ struct FlatArg {
+@@ -175,6 +176,7 @@ public:
      uint64_t physical_memory_bytes() const;      // host RAM (sysconf), the UMA pool on Apple Silicon
      uint64_t recommended_working_set() const;    // device memory heap size
      uint64_t vram_free() const;                  // free bytes in the VRAM-only heap; 0 on UMA (no such heap)
@@ -495,3 +1352,31 @@ index d329ea4..39a1cca 100644
      uint64_t max_buffer_length() const;          // maxStorageBufferRange
  
      // Runtime compile: .comp GLSL files (+ prelude defines) -> SPIR-V module
+@@ -226,6 +228,19 @@ public:
+     }
+     void transfer(const std::vector<Transfer>& ops);
+     void reserve_transfer(size_t bytes);
++    // WuBu Stage C: async host->device copies on a dedicated transfer queue.
++    // Returns a binary-semaphore handle (void*) signaled when the copies
++    // complete; nullptr = completed synchronously (no transfer queue, or
++    // nothing to copy). Contract: the consumer CB waiting on the semaphore
++    // must be waited (fence) before the slot pool cycles (8 deep).
++    void* transfer_async(const std::vector<Transfer>& ops);
++    // Slot-addressed variant (deterministic event per slot for tape baking)
++    void* transfer_async_slot(const std::vector<Transfer>& ops, int slot);
++    void* xfer_event(int slot);  // event handle for slot (nullptr if no xfer queue)
++    bool xfer_event_set(int slot);  // WuBu C2: vkGetEventStatus == SET (host poll)
++    // Next record_graph bakes a vkCmdWaitSemaphores on this semaphore at CB
++    // start (consumed by the recording). nullptr clears.
++    void set_pre_wait(void* sem);
+     uint64_t allocated() const { return allocated_; }
+     // Metal-parity shims (Vulkan has no residency/family distinctions):
+     Buffer alloc_untracked(size_t bytes) { return alloc(bytes); }
+@@ -255,6 +270,7 @@ public:
+     Recorded record_graph(const std::vector<Dispatch>& ds, size_t count = (size_t)-1);
+     void submit(Recorded& r);
+     double wait(Recorded& r);
++    double wait_keep(Recorded& r);  // WuBu: wait without discarding the CB (persistent tapes)
+     void discard(Recorded& r);
+     double run_graph_flat(const FlatDispatch* ds, size_t count);
+     // Second-queue async graph: same guarantee as run_graph_async.
