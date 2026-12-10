@@ -2517,3 +2517,12 @@ IN2_BT1=1 rc=0 (matches CPU oracle:3 rows exact-printed). In-engine @64: wg 0.29
 wo 0.310->0.193s (~132 GB/s), wait_wall 5.35->5.17s, census 26512 unchanged, GEN canonical.
 @512 bt1 env: 6.43 tok/s canonical (baseline 6.40). DEFAULT ON, escape IN2_NO_BT1=1
 verified canonical @32. Discrete path: bt1 only nn==1; graph paths are per-token windows.
+
+## 2026-12-09 bt1 CHUNK_BLK 32->64 tuning (neutral, kept)
+First CHUNK=64 build CORRUPTED output (GEN loop "a matter of illusions..."): lane owned
+1 block but chunk held 64 blocks/row -- half of K silently skipped (fake TSPOST gain).
+Fixed: lane owns 2 blocks/chunk (bb loop, swb/xo offsets). Retest @64: GEN canonical,
+subs 26512, TSPOST wg 0.224s wo 0.194s (CHUNK32: 0.228/0.193) -- NEUTRAL. Barrier
+frequency was not the limiter; bt1 legs ~132 GB/s effective. Kept 64 (equal perf).
+llama.cpp PR #20897 (shmem-staging mul_mat_vecq, >2.5x on Intel Arc) confirms the
+staging pattern; their phase-2 uses dotPacked4x8EXT on decoded-shared data.

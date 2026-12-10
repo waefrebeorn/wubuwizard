@@ -36,7 +36,7 @@ layout(push_constant) uniform PC {
 } pc;
 
 #define ROWS 8
-#define CHUNK_BLK 32              /* blocks per chunk iteration (1024 elems) */
+#define CHUNK_BLK 64              /* blocks per chunk iteration (2048 elems) */
 shared uvec4 sw[ROWS * CHUNK_BLK * 2];
 shared float sxf[CHUNK_BLK * 32];
 shared float part[256];
@@ -69,11 +69,13 @@ void main() {
             sxf[j] = (cb * 32u + j < n_in) ? xf[pc.xbase + cb * 32u + j] : 0.0;
         barrier();
 
-        /* one 32-block per lane */
+        /* two 32-blocks per lane (CHUNK_BLK=64, 32 lanes per row) */
         float p = 0.0;
-        const uint blk = cb + lane;
+        const uint st = pc.xbase / 16u;
+        for (uint bb = 0; bb < uint(CHUNK_BLK) / 32u; ++bb) {
+        const uint blk = cb + lane + bb * 32u;
         if (blk < chunk_end && row0 + myrow < pc.n_rows) {
-            const uint swb = myrow * uint(CHUNK_BLK * 2) + lane * 2u;
+            const uint swb = myrow * uint(CHUNK_BLK * 2) + lane * 2u + bb * 64u;
             const uvec4 w0 = sw[swb], w1 = sw[swb + 1u];
             const uint abbase = (row0 + myrow) * nblk * 4u + blk * 4u;
             const float a0 = ab[abbase + 0u], b0 = ab[abbase + 1u];
@@ -81,18 +83,19 @@ void main() {
             float s0 = 0.0, s1 = 0.0;
             for (int k = 0; k < 4; ++k) {
                 const int sh = 24 - 8 * k;
-                s0 += float((int(w0.x) << sh) >> 24) * sxf[lane * 32u + 0u + uint(k)];
-                s0 += float((int(w0.y) << sh) >> 24) * sxf[lane * 32u + 4u + uint(k)];
-                s0 += float((int(w0.z) << sh) >> 24) * sxf[lane * 32u + 8u + uint(k)];
-                s0 += float((int(w0.w) << sh) >> 24) * sxf[lane * 32u + 12u + uint(k)];
-                s1 += float((int(w1.x) << sh) >> 24) * sxf[lane * 32u + 16u + uint(k)];
-                s1 += float((int(w1.y) << sh) >> 24) * sxf[lane * 32u + 20u + uint(k)];
-                s1 += float((int(w1.z) << sh) >> 24) * sxf[lane * 32u + 24u + uint(k)];
-                s1 += float((int(w1.w) << sh) >> 24) * sxf[lane * 32u + 28u + uint(k)];
+                const uint xo = (lane + bb * 32u) * 32u;
+                s0 += float((int(w0.x) << sh) >> 24) * sxf[xo + 0u + uint(k)];
+                s0 += float((int(w0.y) << sh) >> 24) * sxf[xo + 4u + uint(k)];
+                s0 += float((int(w0.z) << sh) >> 24) * sxf[xo + 8u + uint(k)];
+                s0 += float((int(w0.w) << sh) >> 24) * sxf[xo + 12u + uint(k)];
+                s1 += float((int(w1.x) << sh) >> 24) * sxf[xo + 16u + uint(k)];
+                s1 += float((int(w1.y) << sh) >> 24) * sxf[xo + 20u + uint(k)];
+                s1 += float((int(w1.z) << sh) >> 24) * sxf[xo + 24u + uint(k)];
+                s1 += float((int(w1.w) << sh) >> 24) * sxf[xo + 28u + uint(k)];
             }
-            const uint st = pc.xbase / 16u;
-            p = a0 * s0 + b0 * sumx[st + blk * 2u + 0u]
-              + a1 * s1 + b1 * sumx[st + blk * 2u + 1u];
+            p += a0 * s0 + b0 * sumx[st + blk * 2u + 0u]
+               + a1 * s1 + b1 * sumx[st + blk * 2u + 1u];
+        }
         }
         part[tid] = p;
         barrier();
