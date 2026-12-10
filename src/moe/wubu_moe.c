@@ -3,7 +3,7 @@
 #include "wubu_topk.h"     /* wubu_topk: the gated top-k the router path calls (was an implicit declaration) */
 #include "wubu_router.h"   /* the router slot: physics routing replaces the learned gate */
 #include "wubu_ssm.h"
-#include "mtp_q8_cache.h"
+#include "../mtp_q8_cache.h" /* src/-root header; moe/ files otherwise find bare includes in-dir (2026-12-10) */
 #include <stdlib.h>
 #include <string.h>
 #include <math.h>

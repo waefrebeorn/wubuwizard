@@ -46,14 +46,14 @@ static __constant__ uint32_t d_iq3xxs_grid[256];
 #endif
 static const uint8_t h_kmask_iq2xs[8] = {1, 2, 4, 8, 16, 32, 64, 128};
 
-#include "iq2xxs_grid_data.inc"
+#include "quant/iq2xxs_grid_data.inc"
 
 static const uint64_t h_iq2xs_grid[512] = {
-#include "iq2xs_grid.inc"
+#include "quant/iq2xs_grid.inc"
 };
 
 static const uint32_t h_iq3xxs_grid[256] = {
-#include "iq3xxs_grid.inc"
+#include "quant/iq3xxs_grid.inc"
 };
 
 static __device__ __inline__ float d_f16_f32(uint16_t v) {

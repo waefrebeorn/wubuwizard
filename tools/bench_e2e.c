@@ -125,7 +125,7 @@ int main(int argc, char **argv) {
     printf("========================================================\n");
     printf("Model: %s\n", model_path);
     printf("B=%d, T=%d, N_LAYERS=%d (30 SSM + 10 GQA)\n", B, T, N_LAYERS);
-    printf("D_MODEL=%d, D_INNER=%d\n", D_MODEL, D_INNER);
+    printf("D_MODEL=%d, GQA_Q_DIM=%d\n", D_MODEL, GQA_Q_HEADS * GQA_HEAD_DIM); /* was D_INNER (macro removed with runtime dims) */
 
     // ========== Init CUDA ==========
     cublasHandle_t cublas_h;
@@ -332,7 +332,7 @@ int main(int argc, char **argv) {
             conv_states_cpu[layer] = NULL;
 
             double t0 = now_sec();
-            wubu_gqa_forward(cpu_in, B, T, &w, cpu_out, NULL, NULL, 0, NULL, NULL, w.gqa.head_dim, w.gqa.q_heads, w.gqa.kv_heads);
+            wubu_gqa_forward(cpu_in, B, T, &w, D_MODEL, cpu_out, NULL, NULL, 0, NULL, NULL, w.head_dim, w.q_heads, w.kv_heads);
             t_cpu_total += now_sec() - t0;
 
             free(w.attn_q_weight); free(w.attn_k_weight); free(w.attn_v_weight);

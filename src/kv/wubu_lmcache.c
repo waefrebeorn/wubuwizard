@@ -28,7 +28,7 @@
 
 /* FNV-1a hash for cache keys */
 static uint64_t fnv1a(const char *s) {
-    uint64_t h = 1469598103934665603ULL;
+    uint64_t h = 14695981039346656037ULL; /* FNV-1a 64 offset basis (0xcbf29ce484222325); was truncated ...603, fixed 2026-12-10: persisted lmcache entries keyed by the old basis become unreachable (safe miss, re-warm on next run) */
     for (; *s; s++) {
         h ^= (uint8_t)*s;
         h *= 1099511628211ULL;

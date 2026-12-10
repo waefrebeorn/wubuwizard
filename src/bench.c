@@ -434,7 +434,7 @@ void gpu_gqa_forward_save(cublasHandle_t cublas_h, cudaStream_t stream,
         wubu_cuda_precompute_rotary(T, d_sincos, stream);
         cudaStreamSynchronize(stream);
         wubu_cuda_apply_rotary_to_qk((float*)d_scratch, (float*)d_K,
-            B, T, GQA_Q_HEADS, GQA_KV_HEADS, head_dim, d_sincos, stream);
+            B, T, GQA_Q_HEADS, GQA_KV_HEADS, head_dim, ROTARY_DIM, d_sincos, stream);
         cudaFree(d_sincos);
     }
 

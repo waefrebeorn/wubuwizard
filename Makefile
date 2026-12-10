@@ -554,7 +554,7 @@ src/wubu_tst.o: src/wubu_tst.c include/wubu_tst.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 src/bench.o: src/bench.c include/bench.h include/cuda_kernels.h include/wubu_ssm.h
-	$(CC) $(CFLAGS) $(CUDA_INC) -c -o $@ $<
+	$(CC) $(CFLAGS) -DWUBU_HAVE_CUDA $(CUDA_INC) -c -o $@ $<
 
 src/quant/dequant_iq2_xxs.o: src/quant/dequant_iq2_xxs.c include/gguf_reader.h
 	$(CC) $(CFLAGS) -c -o $@ $<
@@ -802,7 +802,7 @@ load_model: tools/load_model_layer.c $(CORE_OBJ)
 test_gpu: tools/test_gpu.c $(CORE_OBJ) $(CUDA_OBJ)
 	$(CC) $(CFLAGS) $(CUDA_INC) -o $@ $^ $(LDFLAGS) $(CUDA_LIBS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lstdc++
 
-bench_e2e: tools/bench_e2e.c src/bench.o $(CORE_OBJ) $(CUDA_OBJ)
+bench_e2e: tools/bench_e2e.c src/bench.o $(CORE_OBJ) $(CUDA_OBJ) $(GPU_OBJ) src/wubu_cuda_gemm.o src/wubu_backend.o src/wubu_gguf_names.o src/wubu_backend_cuda.o src/kv/wubu_kv_nvfp4.o src/wubu_kernel_backends.o
 	$(CC) $(CFLAGS) $(CUDA_INC) -o $@ $^ $(LDFLAGS) $(CUDA_LIBS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lstdc++
 
 test_parallel_scan: tools/test_parallel_scan.c $(CORE_OBJ) $(CUDA_OBJ)
