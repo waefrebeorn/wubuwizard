@@ -3374,3 +3374,11 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   its access pattern on this GPU via every structure tried (loads, cm staging,
   rows/subgroup, split-K). Decode pools left: gu_cm_m1 899, dn_cm_m1 471,
   relpos 339, attn_res_mix(+norm) ~390, f32-mv 135, smalls ~350 (ms/gen128).
+
+## 2026-12-10 gu_cm_m1 barrier reduction (3->2/step) WASH -- reverted
+- Stage gate+up B-tiles together (shB2), one barrier per MMA pair:
+  gu_cm_m1 899 -> 923 ms (fp unchanged). Barriers were never the bottleneck;
+  the per-element dequant instruction stream is the floor for IQ formats on
+  this driver. Kernel-structure probes on cm MoE are exhausted (K32, barriers,
+  staging); remaining pools: bf16_mv1 (mem-bound), relpos 339, attn pair ~390,
+  norms/ctrl ~430 at prefill, smalls.
