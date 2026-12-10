@@ -3094,3 +3094,9 @@ Slice 4: prefill M>1 (block attn + q8row GEMM batch) + real-text tokenizer path.
 ## 2026-12-10 TB sweep (situ spv, best-of): TB4 shipped (35.5p/17.4d @512)
 - MOE_TB baked-in-spv sweep @512 (fingerprints identical throughout): TB2 35.8/17.2, TB4 35.5/17.4, TB8 30.8/17.0, TB32 24.6/11.9. TB2~=TB4 plateau; larger TB worse (register/local array pressure at O0). Prefill gap vs force-SK (56.0) is NOT token-block size — remaining suspects: O0 codegen, mirrored-wrap weight streaming.
 - -O hang probe plan: test dn -O first (isolates situ-specific vs general), then situ branch bisect under -O.
+
+## 2026-12-10 -O hang RESOLVED (post-SSBO); TB32 dead; prefill gap structural
+- glslang -O / spirv-opt -O / -Os situ hang was PRE-SSBO const-table code. Post-SSBO: shipped-source -O compiles+correct (fingerprint identical) but NEUTRAL (35.9/17.3 vs O0 35.5/17.4 @512) — kernel latency/memory-bound, not ALU-bound. dn -O also neutral. Shipped O0 kept.
+- Branch bisect under -O (all rc0): stub-all -> +IQ1S -> +IQ2XXS -> +IQ2XS -> +IQ2S -> full. No codec body hangs post-SSBO.
+- TB32 bad at O0 AND -O (24.8/11.9): ag/au[TB] local arrays cap occupancy. Prefill gap vs force-SK (56.0 vs native 35.5) is structural: situ re-decodes weights per t0 chunk (ucnt/TB passes; TB4 @ucnt32 = 8 passes) vs SK GEMM single pass. Tradeoff: SK prefill-fast but lossy requant; native exact + decode-faster (17.4 vs 11.2). Default policy left unchanged.
+- Residual: doorbell M=1 global-uexp spot-check vs generation oracle still open (bench fingerprints only prove self-consistency).
