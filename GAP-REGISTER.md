@@ -3291,3 +3291,17 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - Verdict: do not pursue coopvec decode on this driver. Next decode step is measuring
   the M=1 kernel split (which matvecs dominate 20.5 tps) before designing anything.
   Artifacts: /tmp/cv_test.c, /tmp/cv_{test,scalar,small}.comp, /tmp/vkh (headers 370).
+
+## 2026-12-10 slice3g: decode split MEASURED (wait_keep harvest); padded coopmat at M=1 negative
+- Strata-vk `885d2ac`: `wait_keep()` now harvests TIME_GRAPH timestamps (doorbell replays
+  were invisible). Bench32/gen128 situ decode split (5830 ms total incl. 562 prefill):
+  **moe_gu_situ 28% (~11.2 ms/tok), bf16_mv1 25% (~11.3), moe_dn 20% (~8.0)**,
+  relpos_sink_gqa 6%, attn_res_mix 4%, mix_norm 3%, f32-mv 2%, rest ~11%.
+- Probes reverted: MoE cm gates relaxed to M=1 (INK_VK_MOE_CM_M1): 20.3 vs 21.0 tps --
+  direct grid = 4096 workgroups/layer-token mostly empty. bf16_cm at M=1: 17.6 tps --
+  staging+barrier overhead loses to streaming mv1 when no MMA work to hide it.
+- Decode design space left: (a) dedicated m1 kernels with indirect (active-expert) grids
+  + unit-parallel dequant without shared staging round-trip (situ m1's scalar structure
+  is the 28%+20% cost); (b) bf16_mv1 tuning (11.3 ms/tok ~130 GB/s effective);
+  (c) launch-overhead reduction (~370+ dispatches/token through doorbell tape).
+  Strata warm decode 104.7 tps remains open.
