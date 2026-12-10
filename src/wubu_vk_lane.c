@@ -1329,6 +1329,38 @@ static entry *cache_get_pinned(int64_t id) {
 /* Staging allocation, split from the finish so callers repack STRAIGHT into the mapped staging buffers.
  * The old flow malloc'd pw/ps, repacked, then memcpy'd the whole tensor again into staging -- an extra full pass
  * (84 GB of memcpy traffic on a 15-token DN run) plus two 100+ MB malloc/free cycles per upload. */
+/* Staging buffer pool (2026-12-09): stage_begin used to vkCreateBuffer+AllocateMemory+Map per upload
+ * (x2: weights+scales) and stage_abort destroyed them -- driver alloc churn inside every cache miss
+ * (~0.45 ms of the measured finish cost). Buffers return here ONLY at points where no GPU work can still
+ * read them (sync path drains first; failure paths never submitted). Escape: IN2_NO_STAGE_POOL=1. */
+typedef struct { VkBuffer b; VkDeviceMemory m; void *map; size_t cap; } stage_slot_t;
+static stage_slot_t g_stage_pool_w[32], g_stage_pool_s[32];
+static int g_stage_pool_wn = 0, g_stage_pool_sn = 0;
+static pthread_mutex_t g_stage_pool_mtx = PTHREAD_MUTEX_INITIALIZER;
+static int stage_pool_pop(stage_slot_t *pool, int *pn, size_t need, VkBuffer *b, VkDeviceMemory *m, void **map) {
+    if (getenv("IN2_NO_STAGE_POOL")) return 0;
+    pthread_mutex_lock(&g_stage_pool_mtx);
+    for (int i = *pn - 1; i >= 0; --i) {
+        if (pool[i].cap >= need) {
+            *b = pool[i].b; *m = pool[i].m;
+            if (vkMapMemory(L.dev, *m, 0, pool[i].cap, 0, map) != VK_SUCCESS) *map = NULL;
+            pool[i] = pool[*pn - 1]; --(*pn);
+            pthread_mutex_unlock(&g_stage_pool_mtx);
+            return 1;
+        }
+    }
+    pthread_mutex_unlock(&g_stage_pool_mtx);
+    return 0;
+}
+static void stage_pool_push(stage_slot_t *pool, int *pn, VkBuffer b, VkDeviceMemory m, void *map, size_t cap) {
+    (void) map;
+    if (!b || getenv("IN2_NO_STAGE_POOL")) return;
+    pthread_mutex_lock(&g_stage_pool_mtx);
+    if (*pn < 32) { vkUnmapMemory(L.dev, m); pool[*pn].b = b; pool[*pn].m = m; pool[*pn].map = NULL; pool[*pn].cap = cap; ++(*pn); pthread_mutex_unlock(&g_stage_pool_mtx); return; }
+    pthread_mutex_unlock(&g_stage_pool_mtx);
+    vkDestroyBuffer(L.dev, b, NULL); vkFreeMemory(L.dev, m, NULL);
+}
+static void stage_abort(VkBuffer sw, VkDeviceMemory swm, VkBuffer sws, VkDeviceMemory swsm, size_t wcap, size_t scap);
 static int stage_begin(size_t wbytes, size_t sbytes,
                        VkBuffer *sw, VkDeviceMemory *swm, void **swm_map,
                        VkBuffer *sws, VkDeviceMemory *swsm, void **swsm_map) {
@@ -1337,19 +1369,31 @@ static int stage_begin(size_t wbytes, size_t sbytes,
     /* HOST_CACHED for the staging copy as well: a plain memcpy into write-combined memory ran at 1.07 GB/s and turned the
      * one-off 4.3 GB upload into 4.3 s, which is a third of a hundred-token run. Cached system memory copies at RAM
      * speed and the device still reads it across PCIe. */
-    if (!buf_make((VkDeviceSize) wbytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+    if (!stage_pool_pop(g_stage_pool_w, &g_stage_pool_wn, wbytes, sw, swm, swm_map) &&
+        !buf_make((VkDeviceSize) wbytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
                   1, sw, swm, swm_map) &&
         !buf_make((VkDeviceSize) wbytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1, sw, swm, swm_map)) return 0;
-    if (!buf_make((VkDeviceSize) sbytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
+                  VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT, 1, sw, swm, swm_map)) { stage_abort(*sw, *swm, *sws, *swsm, wbytes, sbytes); return 0; }
+    if (!stage_pool_pop(g_stage_pool_s, &g_stage_pool_sn, sbytes, sws, swsm, swsm_map) &&
+        !buf_make((VkDeviceSize) sbytes, VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
                   VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
-                  1, sws, swsm, swsm_map)) return 0;
+                  1, sws, swsm, swsm_map)) { stage_abort(*sw, *swm, *sws, *swsm, wbytes, sbytes); return 0; }
     return 1;
 }
-static void stage_abort(VkBuffer sw, VkDeviceMemory swm, VkBuffer sws, VkDeviceMemory swsm) {
-    if (sw) { vkDestroyBuffer(L.dev, sw, NULL); vkFreeMemory(L.dev, swm, NULL); }
-    if (sws) { vkDestroyBuffer(L.dev, sws, NULL); vkFreeMemory(L.dev, swsm, NULL); }
+static void stage_abort(VkBuffer sw, VkDeviceMemory swm, VkBuffer sws, VkDeviceMemory swsm, size_t wcap, size_t scap) {
+    /* Pool maps are keyed to the buffer; the map pointer is re-derived from the slot, so pass NULL map here
+     * and recover it on pop via vkMapMemory is NOT done -- instead push stores map=NULL and pop re-maps. */
+    if (sw) {
+        if (!getenv("IN2_NO_STAGE_POOL")) {
+            stage_pool_push(g_stage_pool_w, &g_stage_pool_wn, sw, swm, NULL, wcap);
+        } else { vkDestroyBuffer(L.dev, sw, NULL); vkFreeMemory(L.dev, swm, NULL); }
+    }
+    if (sws) {
+        if (!getenv("IN2_NO_STAGE_POOL")) {
+            stage_pool_push(g_stage_pool_s, &g_stage_pool_sn, sws, swsm, NULL, scap);
+        } else { vkDestroyBuffer(L.dev, sws, NULL); vkFreeMemory(L.dev, swsm, NULL); }
+    }
 }
 /* Device buffers + DMA for an already-staged tensor. Resident mode (scratch == NULL): room must already
  * have been made with evict_make_room(wbytes + sbytes) and the slot at L.cache_n is ours. Streaming mode
@@ -1467,7 +1511,7 @@ done:
         }
         hive_free_entry(he);
     }
-    stage_abort(sw, swm, sws, swsm);
+    stage_abort(sw, swm, sws, swsm, wbytes, sbytes);
     return e;
 }
 
@@ -1670,7 +1714,7 @@ static entry *cache_upload_ex_inner(int64_t id, const void *rows, int ty, int n_
     return e;
 
 done:
-    stage_abort(sw, swm, sws, swsm);
+    stage_abort(sw, swm, sws, swsm, wbytes, sbytes);
     return NULL;
 }
 
@@ -1920,7 +1964,7 @@ static entry *cache_upload_iq_inner(int64_t id, const void *rows, int ty, int n_
         if (hit) {
             hit->lru_tick = ++g_lru_tick;
             pthread_mutex_unlock(&g_cache_mtx);
-            stage_abort(sw, swm, sws, swsm);
+            stage_abort(sw, swm, sws, swsm, wbytes, sbytes);
             return hit;
         } }
     if (getenv("IN2_CHAIN_SLAB_DBG") && ty == 42) fprintf(stderr, "PACKDBG id=%lld rows=%d pw0=%08x pw1=%08x ps0=%g\n", (long long) id, n_rows, (unsigned) pw[0], (unsigned) pw[1], (double) ps[0]);

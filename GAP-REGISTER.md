@@ -2592,3 +2592,13 @@ gu 48.7% / dn 49.6% / act 1.8% of expert work; route 0.081s.
 Structural floor on this driver: same-queue CBs cannot overlap DMA with compute;
 second queue measured serialized (probe_q2b). Remaining pre time is host pack/stage
 of compulsory first-touch slabs (pool sizing exhausted x3 sweeps).
+
+## 2026-12-09 staging buffer pool LANDED (upload host -24%; @512 6.63 tok/s)
+stage_begin allocated 2 VkBuffers+memories per upload (buf_make x2) and stage_abort destroyed
+them -- driver churn inside every cache miss. Pool (32 slots/buffer-class, cap-matched reuse,
+unmap-on-push/map-on-pop, escape IN2_NO_STAGE_POOL=1) returns buffers ONLY at drain-safe points:
+sync stage_finish tail (post up_drain), failure paths (never submitted), racing-hit path.
+UPTIME @64: stage 0.246->0.125 ms, finish 0.380->0.320 ms, pack unchanged (already OMP-parallel);
+total upload host 0.811->0.618 ms. MOETIME2 pre 3.464->3.188s, chain_wall 5.79->5.43s.
+Async batch path (g_up_stage drain destroys) NOT pooled yet -- same trick applies there.
+@512: 6.63 tok/s canonical (best recorded), CRASH 0; test_vk_iq_gather PASS.
