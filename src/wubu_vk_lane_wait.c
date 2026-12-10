@@ -12,6 +12,16 @@
 #include <time.h>
 #include <pthread.h>
 
+/* GPU-or-die (WaefreBeorn order 2026-12-10): a vk_lane decline that would send
+ * work to the CPU fossil crashes instead. IN2_ALLOW_STINKY_CPU=1 is the one
+ * explicit oracle escape (same semantics as legacy in2_stinky_die). */
+void vk_stinky_die(const char *site) {
+    if (getenv("IN2_ALLOW_STINKY_CPU")) return;
+    fprintf(stderr, "CRASH(cpu-stinky): %s -- GPU or die (set IN2_ALLOW_STINKY_CPU=1 to re-admit the fossil)\n", site);
+    fflush(stderr);
+    abort();
+}
+
 double vk_now(void) {
     struct timespec ts;
     clock_gettime(CLOCK_MONOTONIC, &ts);

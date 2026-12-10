@@ -18,5 +18,6 @@ void vk_watchdog_maybe_start(void);
 VkResult vk_counted_wait(VkDevice d, uint32_t n, const VkFence *f, VkBool32 all, uint64_t to);
 double in2_vk_wait_us(void);
 long in2_vk_tagc(int i);
+void vk_stinky_die(const char *site);   /* CPU-fallback decline = crash unless IN2_ALLOW_STINKY_CPU=1 */
 
 #endif

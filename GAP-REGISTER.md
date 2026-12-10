@@ -3140,3 +3140,7 @@ Census: 8430 lines, 284 top-level fns (src/wubu_vk_lane.c; ceiling 2429, literal
 9. vk_lane_ring.c — attn_ring/shortconv_ring (6112-6757, 7763-7924).
 10. vk_lane_chain.c — chain_ts + iq_ctx_chain (8016-8430).
 Sharing: _internal.h exposes ctx/pool statics that cross clusters; public wubu_vk_lane.h unchanged. Init/probe (508-887) stays in a slim wubu_vk_lane.c core or moves with arena — decide at extraction 1.
+
+## 2026-12-10 vk_lane CPU-fallback declines now crash (GPU-or-die)
+User order (231774): CPU stinky — crash, do not fall back. Legacy side already gated (in2_stinky_die, 20 sites / 11 wubu_iq_rows calls in legacy/inkling2-cpu/in2_lane.c + attn gates). Remaining silent declines lived in the vk_lane leaves: evict_make_room residency-exhausted (arena), async upload fault latch + stage_finish g_up_fault (ctx). Added vk_stinky_die() in wubu_vk_lane_wait.c (leaf 1 owner): aborts with CRASH(cpu-stinky) unless IN2_ALLOW_STINKY_CPU=1 (same single escape as legacy). All three sites now die instead of declining to CPU. Verified: inkling_gen oracle env-clean rc=0, GEN_TEXT identical (Verb / D. Adverb ... FULL_TEXT Paris.), 0 crashes — sites are cold-path only, happy path unchanged.
+Leaf-4 lesson banked same day: leaf TUs must be compiled with -Wimplicit-function-declaration as a gate — pack.c missed <math.h>, implicit fabsf truncated float->int in quant_act and flipped one oracle token (Adverb->Pronoun) while all moved code was byte-identical. ctx.c had the same latent fabsf/lrintf hole. All leaves now implicit-clean.

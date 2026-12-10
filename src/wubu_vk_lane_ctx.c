@@ -351,6 +351,7 @@ void up_flush_locked(void)
     if (vk_submit_locked(&si, L.up_fence[sl]) != VK_SUCCESS) {
         g_up_fault = 1; ++g_up_faults;
         fprintf(stderr, "VKUPLOAD-FAULT: async batch submit failed (device lost?) -- latch set (#%ld), uploads declining to CPU fallback; uploading entries will be reaped on touch/eviction\n", g_up_faults);
+        vk_stinky_die("up_flush_locked:async-submit-fault");   /* device lost: crash, never stink to CPU */
         return;
     }
     g_up_pend[sl] = 1; g_up_pend_gen[sl] = g_up_gen[sl];
@@ -608,8 +609,8 @@ entry *stage_finish(int64_t id, int ty, int n_rows, int n_in, int nblk,
     entry *e = NULL;
     const double _sf0 = vk_now(); static int _sfon = -1; if (_sfon < 0) _sfon = getenv("IN2_MOETIME2") ? 1 : 0;
     entry *he = NULL;
-    if (reserved) { e = reserved; if (g_up_fault) { e = NULL; goto done; } goto sf_tail; } /* async-pack worker: entry pre-reserved, buffers+ds live */
-    if (g_up_fault) goto done;   /* latched fault: decline (CPU fallback upstream); staging aborted at done */
+    if (reserved) { e = reserved; if (g_up_fault) { vk_stinky_die("stage_finish:upload-fault-latched"); e = NULL; goto done; } goto sf_tail; } /* async-pack worker: entry pre-reserved, buffers+ds live */
+    if (g_up_fault) { vk_stinky_die("stage_finish:upload-fault-latched"); goto done; }   /* latched fault: crash (was: decline to CPU) */
     if (getenv("IN2_VK_DEBUG")) fprintf(stderr, "stage_pack: id=%lld ty=%d rows=%d nblk=%d wb=%zu sb=%zu dev=%p\n",
                                        (long long) id, ty, n_rows, nblk, wbytes, sbytes, (void *) L.dev);
 

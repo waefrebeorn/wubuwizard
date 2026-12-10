@@ -4,6 +4,7 @@
  * arena, the entry hive alloc/free, pinning, LRU eviction. Shared types:
  * wubu_vk_lane_internal.h (entry, vk_lane_state_t L). */
 #include "wubu_vk_lane_internal.h"
+#include "wubu_vk_lane_wait.h"   /* vk_stinky_die */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -254,7 +255,9 @@ int evict_make_room(size_t need, int pool) {
            || L_res_bytes + need > cache_budget())) {
         if (!cache_evict_oldest(pool)) break;   /* all pinned: decline rather than destroy live buffers */
     }
-    return L.cache_n < WUBU_VK_HIVE_MAX && L_pool_bytes[pool] + need <= pool_budget(pool)
+    int ok = L.cache_n < WUBU_VK_HIVE_MAX && L_pool_bytes[pool] + need <= pool_budget(pool)
            && L_res_bytes + need <= cache_budget();
+    if (!ok) vk_stinky_die("evict_make_room:residency-exhausted");   /* decline would fall back to CPU */
+    return ok;
 }
 
