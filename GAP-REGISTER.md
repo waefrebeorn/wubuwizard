@@ -3654,3 +3654,15 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   fp flipped `73c3a0d1...`->`b80469c2...` (prefill stayed exact) --
   unexplained per-query divergence, not debugged since slower anyway.
   Phase-1 single-pass scores version (3faccfe) stands for both kernels.
+
+## 2026-12-10 CHECKPOINT battery (post dn_sh chunk4 + attn_res single-pass)
+- bench512/gen32: default fp `dcdceeec...` 63.6 ppts/21.0;
+  REG fp same 73.6; CM fp `171bb79d...` 235.3/26.2; DNSH fp same 66.8
+  (chunk4: 63.8->66.8); REG+DNREG fp `171bb79d...` 81.9.
+- suffix_edit ON len 15/31 identical class; DSpark periodic identical
+  40/40 (1.96x); suffix_code identical 41/41 (2.33x); oracle rc0
+  GEN_TEXT " Verb", FULL_TEXT Paris.
+- Kept since #26: dn_sh chunk4 (990 ms, byte-identical), attn_res_mix
+  193->153 ms, attn_res_mix_norm 193->161 ms decode (both fp-exact).
+  Rejected/reverted: dn_sh NVFP4 (wash), gu_reg chunk16 (occupancy),
+  relpos packed-half (wash), mix_norm phase2 merge (slower + fp flip).
