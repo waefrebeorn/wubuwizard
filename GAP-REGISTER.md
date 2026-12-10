@@ -3197,3 +3197,6 @@ Edit 3052.6ms 15/31 identical, periodic 1024.8ms 41/41 identical -- accepted cou
 
 ## 2026-12-10 slice2i-j — cap comment deduped; DSpark->suffix fallback measured inert, reverted
 Fallback (suffix_draft_ids when dspark_draft==0 in serve linear path) produced byte-identical DONE stats to DSpark-alone on edit (2729.5ms 34/60 vs 2728.0 34/60): tree-mode spec_step handles all rounds; block8 rarely abstains. Reverted same-day; only the stale duplicate cap comment (superseded 2.24x claim) removal kept. Real combination would need spec_step cooldown interception -- deferred, expected gain ~3-5% on cooldown episodes only.
+
+## 2026-12-10 doorbell tape rebuild frequency measured: 2/run (no thrash)
+DSpark edit ON run: rebuild #1 cand128 (dspark internal M=1), #2 argmax (cooldown/plain M=1), then zero further switches in 64 tokens. Shape-keyed tape (slice2j) cost negligible; alternating-shape thrash theory dead. Instrumentation removed same-day, no code change.
