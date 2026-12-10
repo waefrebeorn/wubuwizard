@@ -2550,3 +2550,10 @@ Regression: 13 gates rc=0 (iq_gather/router/sampler/topk/msggate/attn_ring/
 l2clip_tau/mixattn/rmsnorm/bt_kquant/gemm_prefill/gemm_i8bs/shortconv_dyn).
 Wall structure @64: GPU graphs 1.87s of ~5.1s fence-wait; remainder = queue-serial
 uploads (PCIe roofline, driver-serialized queues measured) + host pack ~0.4ms/upload.
+
+## 2026-12-09 subgroup rmsnorm -- gate PASS, in-engine NEUTRAL
+rmsnorm.comp + rmsnorm_dgp.comp: shared-tree (8 barriers) -> subgroupAdd + 2 barriers
+(llama.cpp PR #29882 pattern; device subgroupSize=32 verified via vulkaninfo).
+test_rmsnorm rc=0 (8 PASS), GEN canonical @64, but TSBT norms / TSNORM identical
+(0.182s/2719, msgs 0.141s/1360): the norms-leg bracket is dispatch/memory latency,
+not reduction cost. Kept (strictly less barrier work, gate-clean).

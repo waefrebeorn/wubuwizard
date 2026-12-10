@@ -3,6 +3,8 @@
 // M2 token-graph kernel: parity-gated vs the CPU double-accumulation reference.
 #version 450
 #extension GL_ARB_separate_shader_objects : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) buffer T { float x[]; };
 layout(set = 0, binding = 1) buffer W { float w[]; };
@@ -15,12 +17,13 @@ void main() {
     float base = float(row * pc.n);
     float ss = 0.0;
     for (uint i = tid; i < pc.n; i += 256u) { float v = x[uint(base) + i]; ss += v * v; }
-    sh[tid] = ss;
+    /* subgroup reduction (llama.cpp PR #29882 pattern): 2 barriers vs 8.
+       Assumes subgroupSize=32 (256-thread WG = 8 subgroups) -- true on target GPU. */
+    ss = subgroupAdd(ss);
+    if (gl_SubgroupInvocationID.x == 0u) sh[gl_SubgroupID] = ss;
     barrier();
-    for (uint s = 128u; s > 0u; s >>= 1u) {
-        if (tid < s) sh[tid] += sh[tid + s];
-        barrier();
-    }
+    if (tid == 0u) { float t = 0.0; for (uint i = 0u; i < 8u; ++i) t += sh[i]; sh[0] = t; }
+    barrier();
     float scale = inversesqrt(sh[0] / float(pc.n) + pc.eps);
     float wgt = pc.weighted != 0u ? 1.0 : 0.0;
     for (uint i = tid; i < pc.n; i += 256u) {
