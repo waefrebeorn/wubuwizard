@@ -2997,3 +2997,10 @@ Slice 4: prefill M>1 (block attn + q8row GEMM batch) + real-text tokenizer path.
 - Default: all_sk_ packs now ON by default; escape INK_VK_NO_MOE_GEMM=1; bisect escapes INK_VK_MOE_GEMM_NODN (GU only) / _NOGU (DN only). SF4 grouped GEMM still env-opt-in INK_VK_MOE_GEMM, unverified (no all-SF4 pack).
 - Lesson: nondeterministic wrong answers => suspect missing barrier/race FIRST, not math. Check every shared staging hand-off has a barrier.
 - Next for inkling2-small: decode 9.1 tps is now the gap (CUDA 52.9). Prefill MoE was ~55% at @512 pre-fix; re-profile TIME_GRAPH @512 post-fix.
+
+## 2026-12-10 expert-pool 4GiB u32 wrap bug + reserve tuning (strata-vk)
+- BUG: expert pool >4GiB silently corrupts tokens. ED_BODY (ink_moe_common.glsl) reads u32 body_off; dev entries serialize u32; pool slots >=2^32 wrap. Measured: 4112MiB/1034 experts -> WRONG tokens @256/32 (fp 171bb79dc8e18503, GEMM-independent), 3599MiB/905 correct. Fix: cap pool budget at 4GiB-16MiB in claim loop.
+- Reserve default 1664->512MiB (INK_VK_POOL_RESERVE_MB override kept): @512/128 decode 9.1->10.6 tps, pool 744->1025 experts; @256/32 prefill 48.9->51.0, decode 9.1->10.6. Fingerprints unchanged (dc8d619c8931894f @256/32, 4d4e1533c4d97d03 @512/128, fc3360554fb0b023 @512/32 via GEMM-on default).
+- TIME_GRAPH @512/128 (pre-pool-fix): ink_moe_gu_situ 6911ms/30.3% n=6144 (decode GU in-situ dequant, 1.125ms/dispatch), gu_skgemm 4203ms prefill, moe_dn decode 2403ms. Decode = cold-expert latency + situ dequant.
+- Queued: multi-chunk pool (split at 4GiB using chunk_idx u16) to admit >1025 experts; trunk BF16->Q8_ROW transcode (sec1 3.07GB->1.26GB) only helps pool AFTER multi-chunk. Decode-side: doorbell overlap was neutral on broken base; remeasure on correct base.
+- Current defaults @512/128: prefill ~56 ppts, decode ~10.6 tps (vs CUDA 583-616/52.9 — gap = pool residency 1025/3072 + no decode overlap + situ dequant).

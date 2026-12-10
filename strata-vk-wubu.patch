@@ -860,7 +860,7 @@ index 0fadd77..5f4da83 100644
      if (lib_moe_pf < 0) { err = "moe prefill GLSL: " + err; return false; }
      // M=1 decode copy with one token per weight pass (MOE_TB 1): drops the 4-token register
 diff --git a/engine/src/inkling2/vulkan/ink_vk_common.h b/engine/src/inkling2/vulkan/ink_vk_common.h
-index 994045e..b89c19b 100644
+index 994045e..c0abb36 100644
 --- a/engine/src/inkling2/vulkan/ink_vk_common.h
 +++ b/engine/src/inkling2/vulkan/ink_vk_common.h
 @@ -353,6 +353,13 @@ struct InkVulkanModel {
@@ -885,7 +885,7 @@ index 994045e..b89c19b 100644
          const uint64_t pg = 16384ull;
          const uint64_t hw_max_buf = (cx.max_buffer_length() / pg) * pg;
          uint64_t eff_max_buf = hw_max_buf;
-@@ -497,6 +505,82 @@ struct InkVulkanModel {
+@@ -497,6 +505,92 @@ struct InkVulkanModel {
              }
          }
  
@@ -909,12 +909,22 @@ index 994045e..b89c19b 100644
 +            // +128MiB slack: sec1 wrap req needs page-rounded map_len +
 +            // alignment over sec1_bytes; avail==sec1_bytes fails cap0 and
 +            // the 512MiB retry grid then crosses the embed tensor.
-+            uint64_t reserve = sec1_bytes + (1664ull << 20);
++            // Was 1664MiB (Stage-B embed-crossing era, before the reserve_vram
++            // preset below accounted pool->sec1->runner shares). Measured
++            // @512/128 on RTX 5050: 1664->744 experts 9.1tps, 1024->905 9.8,
++            // 512->1025(capped <4GiB) 10.5-11.1. Env INK_VK_POOL_RESERVE_MB overrides.
++            uint64_t reserve = sec1_bytes + (512ull << 20);
 +            if (const char* ev = std::getenv("INK_VK_POOL_RESERVE_MB"))
 +                reserve = sec1_bytes + (std::strtoull(ev, nullptr, 10) << 20);
 +            uint64_t budget = 0;
 +            if (!disabled && free0 > reserve) budget = free0 - reserve;
 +            if (budget > (cap_mb << 20)) budget = cap_mb << 20;
++            // ED_BODY reads body_off as u32 (ink_moe_common.glsl LDU32): pool
++            // slots must stay < 4GiB or stored offsets wrap and resident
++            // experts silently read wrong bytes (measured: 4112MiB pool flips
++            // tokens, 3599MiB correct). Cap claim below 4GiB with margin.
++            const uint64_t pool_u32_cap = 0x100000000ull - (16ull << 20);
++            if (budget > pool_u32_cap) budget = pool_u32_cap;
 +            if (budget >= (64ull << 20)) {
 +                std::vector<uint32_t> order;
 +                if (vram_load_order.size() == experts.size() && !vram_load_order.empty())
@@ -968,7 +978,7 @@ index 994045e..b89c19b 100644
          // 1. Wrap Section 1 (trunk + DSpark)
          sec1_map_off = (sec1_off / pg) * pg;
          const uint64_t sec1_end_pg = std::min<uint64_t>(map_len, ((sec1_off + sec1_bytes + pg - 1) / pg) * pg);
-@@ -580,6 +664,14 @@ struct InkVulkanModel {
+@@ -580,6 +674,14 @@ struct InkVulkanModel {
                  piece_abs.push_back(ps);
              }
          }
@@ -983,7 +993,7 @@ index 994045e..b89c19b 100644
          if (sec4_piece_bufs.size() > kMaxSec4Pieces) {
              err = "Section 4 spans " + std::to_string(sec4_piece_bufs.size()) +
                    " dl-wrap pieces, over the sec4[] descriptor array size (" +
-@@ -609,6 +701,12 @@ struct InkVulkanModel {
+@@ -609,6 +711,12 @@ struct InkVulkanModel {
                        std::to_string(abs_end) + ") does not fit any Vulkan sec4 piece";
                  return false;
              }
@@ -996,7 +1006,7 @@ index 994045e..b89c19b 100644
          }
          if (n_sec4_chunks > 1 || eff_max_buf < hw_max_buf) {
              fprintf(stderr,
-@@ -619,6 +717,120 @@ struct InkVulkanModel {
+@@ -619,6 +727,120 @@ struct InkVulkanModel {
          return true;
      }
  
@@ -1117,7 +1127,7 @@ index 994045e..b89c19b 100644
  #ifdef INK_VK_WITH_MODEL_FILE
      // Unified Apple Silicon Vulkan loader for Community/Unsloth .gguf and Official HF .safetensors via InkModelFile.
      // Streams & transcodes GGUF_RAW experts into anonymous page-aligned Unified Memory (zero temp files on disk!).
-@@ -703,7 +915,11 @@ struct InkVulkanModel {
+@@ -703,7 +925,11 @@ struct InkVulkanModel {
          if (!mf.read_section1(sec1, err)) return false;
  
          const size_t n_total = (size_t)man.c.n_phys * (size_t)man.c.n_experts;
