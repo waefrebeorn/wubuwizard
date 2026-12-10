@@ -3666,3 +3666,8 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   193->153 ms, attn_res_mix_norm 193->161 ms decode (both fp-exact).
   Rejected/reverted: dn_sh NVFP4 (wash), gu_reg chunk16 (occupancy),
   relpos packed-half (wash), mix_norm phase2 merge (slower + fp flip).
+
+## 2026-12-10 ctrl_gf_64 vec4 loads WASH (reverted)
+- Explicit vec4 buffer loads for wg/wf + vec4 shared gate staging:
+  fp exact both paths, decode 78.5 vs ~80 ms = noise. Driver already
+  vectorized the scalar constructions. Kernel reverted.
