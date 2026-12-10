@@ -109,9 +109,13 @@ tools/agent_gauntlet/, tools/repodoc/, tools/vault/ already existed.
    dialects: scalar/SIMD/F16C under one header), delete-by-rewire the
    copies. This is the "11 copies" core. Gate: iq1s_ref_check +
    dot parity tools must stay green.
-3. **tools/ referenced 396**: group test_*/bench_*/check_* into
-   tools/tests/, tools/bench/ with Makefile sweep; or leave flat —
-   396 is navigable, 1152 was not.
+3. DONE (main classes) 2026-12-10: **tools/ referenced 396**: grouped
+   test_*/bench_*/infer_*/train_*/gen_* into tools/{tests,bench,infer,
+   train,gen}/ (327 programs, Makefile paths + run_test.sh updated;
+   bench_e2e + test_vk_q20pack PASS rebuild green). tools/ root keeps
+   69 misc-prefix programs (q4*/vk*/verify*/moe*/check_*...) flat for a
+   later classification pass — 69 is navigable, 396 was not. (Items 4-6
+   below already marked DONE at their texts.)
 4. **docs/skills/.../build_gen_fast.sh**: a full copy of
    tools/build_gen_fast.sh living in docs. Replace with a pointer or
    delete copy; do not maintain two.
