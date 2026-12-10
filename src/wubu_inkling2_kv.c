@@ -618,18 +618,18 @@ void in2_kv_conv_row(const float *hist3, const float *xrow, int channels, const 
      * (identical tap order/scale; test_vk_shortconv PASS). CPU body = IN2_ALLOW_STINKY_CPU oracle escape. */
     if (!getenv("IN2_NO_GPU_CONV") && k >= 1 && k <= 8 && channels > 0 && channels <= 8192) {
         const int nt = k;   /* k-1 history rows (zero-padded) + current */
-        float *xb = (float *)malloc(sizeof(float) * (size_t) nt * (size_t) channels);
-        float *ob = (float *)malloc(sizeof(float) * (size_t) nt * (size_t) channels);
-        if (!xb || !ob) { free(xb); free(ob); in2_stinky_die("kv:in2_kv_conv_row", -1); }
+        /* Thread-local scratch (was malloc+free x2 per call, ~59 calls/token). */
+        _Thread_local static float *xb = NULL, *ob = NULL; _Thread_local static size_t xbcap = 0;
+        const size_t need = (size_t) nt * (size_t) channels;
+        if (need > xbcap) { free(xb); free(ob); xb = (float *)malloc(sizeof(float) * need); ob = (float *)malloc(sizeof(float) * need); xbcap = xb ? need : 0; }
+        if (!xb || !ob) { in2_stinky_die("kv:in2_kv_conv_row", -1); }
         else {
-            memset(xb, 0, sizeof(float) * (size_t) nt * (size_t) channels);
+            memset(xb, 0, sizeof(float) * need);
             if (hist3) { const int nh = (k - 1 < 3) ? k - 1 : 3;   /* hist3 holds at most 3 rows, oldest first */
                          memcpy(xb + (size_t) (nt - 1 - nh) * (size_t) channels, hist3 + (size_t) (3 - nh) * (size_t) channels, sizeof(float) * (size_t) nh * (size_t) channels); }
             memcpy(xb + (size_t) (nt - 1) * (size_t) channels, xrow, sizeof(float) * (size_t) channels);
             const int ok = wubu_vk_shortconv(xb, nt, channels, w, k, ob);
-            free(xb);
-            if (ok) { memcpy(out, ob + (size_t) (nt - 1) * (size_t) channels, sizeof(float) * (size_t) channels); free(ob); return; }
-            free(ob);
+            if (ok) { memcpy(out, ob + (size_t) (nt - 1) * (size_t) channels, sizeof(float) * (size_t) channels); return; }
             in2_stinky_die("kv:in2_kv_conv_row", -1);
         }
     }
@@ -655,6 +655,56 @@ void in2_kv_conv_row(const float *hist3, const float *xrow, int channels, const 
 /* Same idea as in2_kv_conv_row, for the full-attention layers: those use in2_shortconv_dynamic, whose tap set is
  * stat + a per-position projection of that position's own input. Only the input row is position-local, so the
  * per-row form needs the three cached history rows and that position's tap row - nothing else carries over. */
+
+/* Paired k+v conv rows (2026-12-09): ONE doubled-channel batch call replaces two
+ * submit+wait round trips (sliding attn calls k then v back-to-back every token).
+ * Kernel weight layout is channel-major w[c*k+tap] (shortconv.comp): wb packs
+ * [wk | wv] channel blocks; x tap rows are concat(k_row, v_row). Per-output
+ * summation order unchanged. Escape: IN2_NO_KVCONV2. */
+void in2_kv_conv_row2(const float *hist_k, const float *xrow_k, const float *wk, float *out_k,
+                     const float *hist_v, const float *xrow_v, const float *wv, float *out_v,
+                     int channels, int k)
+{
+    if (getenv("IN2_NO_KVCONV2") || getenv("IN2_NO_GPU_CONV") || k < 1 || k > 8 || channels <= 0 || 2 * channels > 8192) {
+        in2_kv_conv_row(hist_k, xrow_k, channels, wk, k, out_k);
+        in2_kv_conv_row(hist_v, xrow_v, channels, wv, k, out_v);
+        return;
+    }
+    const int nt = k, ch2 = 2 * channels;
+    _Thread_local static float *xb = NULL, *ob = NULL, *wb = NULL;
+    _Thread_local static size_t xbcap = 0, wbcap = 0;
+    const size_t need = (size_t) nt * (size_t) ch2, wneed = (size_t) ch2 * (size_t) k;
+    if (need > xbcap) { free(xb); free(ob); xb = (float *)malloc(sizeof(float) * need); ob = (float *)malloc(sizeof(float) * need); xbcap = xb ? need : 0; }
+    if (wneed > wbcap) { free(wb); wb = (float *)malloc(sizeof(float) * wneed); wbcap = wb ? wneed : 0; }
+    if (!xb || !ob || !wb) {
+        in2_kv_conv_row(hist_k, xrow_k, channels, wk, k, out_k);
+        in2_kv_conv_row(hist_v, xrow_v, channels, wv, k, out_v);
+        return;
+    }
+    memset(xb, 0, sizeof(float) * need);
+    const int nh = (k - 1 < 3) ? k - 1 : 3;
+    for (int t = 0; t < nt; ++t) {
+        const float *src_k = NULL, *src_v = NULL;
+        if (t == nt - 1) { src_k = xrow_k; src_v = xrow_v; }
+        else if (hist_k && hist_v && t >= nt - 1 - nh) { src_k = hist_k + (size_t) (3 - nh + (t - (nt - 1 - nh))) * channels; src_v = hist_v + (size_t) (3 - nh + (t - (nt - 1 - nh))) * channels; }
+        if (src_k) memcpy(xb + (size_t) t * ch2, src_k, sizeof(float) * (size_t) channels);
+        if (src_v) memcpy(xb + (size_t) t * ch2 + channels, src_v, sizeof(float) * (size_t) channels);
+    }
+    for (int c = 0; c < channels; ++c)
+        for (int tap = 0; tap < k; ++tap) {
+            wb[((size_t) c) * k + tap] = wk[((size_t) c) * k + tap];
+            wb[((size_t) (channels + c)) * k + tap] = wv[((size_t) c) * k + tap];
+        }
+    if (getenv("IN2_KVCONV2_DBG")) { static int _d2; if (_d2++ < 3) fprintf(stderr, "KVCONV2 engage ch=%d k=%d\n", channels, k); }
+    if (wubu_vk_shortconv(xb, nt, ch2, wb, k, ob)) {
+        memcpy(out_k, ob + (size_t) (nt - 1) * ch2, sizeof(float) * (size_t) channels);
+        memcpy(out_v, ob + (size_t) (nt - 1) * ch2 + channels, sizeof(float) * (size_t) channels);
+        return;
+    }
+    in2_kv_conv_row(hist_k, xrow_k, channels, wk, k, out_k);
+    in2_kv_conv_row(hist_v, xrow_v, channels, wv, k, out_v);
+}
+
 void in2_kv_conv_row_dyn(const float *hist3, const float *xrow, int channels, const float *stat,
                          const float *dwrow, int n_head, int k, float *out)
 {

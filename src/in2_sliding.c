@@ -1549,8 +1549,8 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
              * the next row in this same batch sees it. The batch conv cannot do this - it only knows the rows it
              * was handed, so a single new position would pad the first taps with zeros. */
             for (int t = 0; t < n_tok; ++t) {
-                in2_kv_conv_row(in2_kv_hist_k(g_kv, vvis, 3), kraw + (size_t)t * kdim, kdim, kc, 4, kt + (size_t)t * kdim);
-                in2_kv_conv_row(in2_kv_hist_v(g_kv, vvis, 3), vraw + (size_t)t * kdim, kdim, vc, 4, vt + (size_t)t * kdim);
+                in2_kv_conv_row2(in2_kv_hist_k(g_kv, vvis, 3), kraw + (size_t)t * kdim, kc, kt + (size_t)t * kdim,
+                                   in2_kv_hist_v(g_kv, vvis, 3), vraw + (size_t)t * kdim, vc, vt + (size_t)t * kdim, kdim, 4);
                 in2_kv_store_raw(g_kv, vvis, kraw + (size_t)t * kdim, vraw + (size_t)t * kdim);
             }
         } else {

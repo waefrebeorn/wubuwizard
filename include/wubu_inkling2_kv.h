@@ -96,5 +96,8 @@ void  in2_kv_tick(in2_kv_t *kv);
 void  in2_kv_conv_row_dyn(const float *hist3, const float *xrow, int channels, const float *stat,
                           const float *dwrow, int n_head, int k, float *out);
 void  in2_kv_conv_row(const float *hist3, const float *xrow, int channels, const float *w, int k, float *out);
+void  in2_kv_conv_row2(const float *hist_k, const float *xrow_k, const float *wk, float *out_k,
+                     const float *hist_v, const float *xrow_v, const float *wv, float *out_v,
+                     int channels, int k);
 
 #endif

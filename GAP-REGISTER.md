@@ -2675,3 +2675,19 @@ e->wsm=NULL, destroy sites guard wsm). Alloc total 0.564->0.368s. Fallback to tw
 kept; escape IN2_NO_PAIRALLOC=1. MOETIME2P split: preA dn-pin+uploads 1.32s, preB gu+record
 1.38s @64. Remaining finish cost is flushwait 0.577s (submit+DMA per slab) -- batched-copy
 finish is the next candidate (arena suballocation would kill allocs entirely).
+
+## 2026-12-09 chain fence-wait deferral analysis -- blocked by host-mediated activations
+Chain fn memcpys y_out from cx->out_map right after its fence wait; escadd + step9 conv input
+are host-side. Deferring the wait only pays if the host gains recordable work in the window --
+it does not: next-layer graph records stage activations memcpy'd from host layer outputs.
+True fix = GPU-resident escadd (in-CB after dn) + conv reading GPU buffers (endgame refactor).
+Batched-copy finish alone is a wash (attempt-3 measured): DMA moves pre->exec, host idle either way.
+
+## 2026-12-09 kv_conv_row: TL scratch + row2 (pairing target was wrong site; @512 7.45)
+in2_kv_conv_row malloc+free x2 per call replaced with thread-local growable scratch.
+in2_kv_conv_row2 (doubled-channel k+v single submit) wired at sliding.c:1552 cache-mode
+site -- measured engagement ~1 per 16 tokens: decode k/v convs run IN-GRAPH (dynconv dw
+in prep spans), so row2 serves only decline/prefill paths. Kept (harmless, gated IN2_NO_KVCONV2).
+Real discrete shortconv submits @64 (3808): res conv (sliding:1961) + moe conv (2122) via
+in2_conv_stream -- temporally separated steps, NOT pairable. RNHIST: conv_stream 2720,
+conv_stream_res 544, conv_stream_moe 544. PF_FORCE retest: preA unchanged (1.38s) -- PF closed.
