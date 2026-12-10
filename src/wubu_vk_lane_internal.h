@@ -391,4 +391,7 @@ typedef struct {
 } vk_sr_state_t;
 
 extern vk_sr_state_t SR;
+typedef struct { VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe; int ready, failed; } dgp_kernel_t;
+extern dgp_kernel_t SRD, ARD, BTD, LCDK, RNDK, REL;
+extern double g_cts_s[2]; extern long g_cts_n;
 #endif

@@ -1204,7 +1204,7 @@
   "src/wubu_virt_kv.c": 81,
   "src/wubu_vision.c": 199,
   "src/wubu_vision_moondream.c": 534,
-  "src/wubu_vk_lane.c": 2429,
+  "src/wubu_vk_lane.c": 1051,
   "src/wubu_vk_lane_arena.c": 260,
   "src/wubu_vk_lane_ctx.c": 1002,
   "src/wubu_vk_lane_graph.c": 482,
@@ -1213,6 +1213,7 @@
   "src/wubu_vk_lane_matvec.c": 423,
   "src/wubu_vk_lane_ops.c": 749,
   "src/wubu_vk_lane_pack.c": 412,
+  "src/wubu_vk_lane_rec.c": 1800,
   "src/wubu_vk_lane_smallops.c": 406,
   "src/wubu_vk_lane_wait.c": 178,
   "src/wubu_vk_lane_wait.h": 22,
@@ -2387,5 +2388,5 @@
   "tools/vk_xover.c": 161,
   "tools/win_compat.h": 45
  },
- "total": 283116
+ "total": 283538
 }
