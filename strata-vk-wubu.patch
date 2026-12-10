@@ -2939,6 +2939,45 @@ index 4fd5adb..c9ef25a 100644
 diff --git a/engine/vulkan/shaders/inkling2/ink_attn_res_mix.spv b/engine/vulkan/shaders/inkling2/ink_attn_res_mix.spv
 index 3b7e68f..25819a1 100644
 Binary files a/engine/vulkan/shaders/inkling2/ink_attn_res_mix.spv and b/engine/vulkan/shaders/inkling2/ink_attn_res_mix.spv differ
+diff --git a/engine/vulkan/shaders/inkling2/ink_attn_res_mix_norm.comp b/engine/vulkan/shaders/inkling2/ink_attn_res_mix_norm.comp
+index 49350cf..9ed2120 100644
+--- a/engine/vulkan/shaders/inkling2/ink_attn_res_mix_norm.comp
++++ b/engine/vulkan/shaders/inkling2/ink_attn_res_mix_norm.comp
+@@ -55,17 +55,24 @@ void main() {
+         }
+         barrier();
+         const uint dst = uint(qq) * uint(uint(pc.M_stride)) + uint(m) * INK_D;
++        float accs[9];  // register cache: norm pass reads registers, not outb (slice3k)
+         float ss = 0.0;
+-        for (uint d = tid; d < INK_D; d += 256) {
++        for (uint i = 0u; i < 9u; ++i) {
++            const uint d = tid + i * 256u;
+             float acc = 0.0;
+-            for (int s = 0; s < S; ++s) acc = fma(probs[qq][s], state_at(s, m, d), acc);
+-            outb[dst + d] = acc;
+-            ss += acc * acc;
++            if (d < uint(INK_D)) {
++                for (int s = 0; s < S; ++s) acc = fma(probs[qq][s], state_at(s, m, d), acc);
++                ss += acc * acc;
++            }
++            accs[i] = acc;
+         }
+         const float invn = inversesqrt(ops_tg_sum(ss, tid, 256u) / float(INK_D) + INK_RMS_EPS);
+-        for (uint d = tid; d < INK_D; d += 256) {
+-            const float nwv = (qq == 0) ? nw0[d] : ((qq == 1) ? nw1[d] : nw2[d]);
+-            outb[dst + d] = outb[dst + d] * invn * nwv;
++        for (uint i = 0u; i < 9u; ++i) {
++            const uint d = tid + i * 256u;
++            if (d < uint(INK_D)) {
++                const float nwv = (qq == 0) ? nw0[d] : ((qq == 1) ? nw1[d] : nw2[d]);
++                outb[dst + d] = accs[i] * invn * nwv;
++            }
+         }
+     }
+ }
+diff --git a/engine/vulkan/shaders/inkling2/ink_attn_res_mix_norm.spv b/engine/vulkan/shaders/inkling2/ink_attn_res_mix_norm.spv
+index c1cc0ca..dc11394 100644
+Binary files a/engine/vulkan/shaders/inkling2/ink_attn_res_mix_norm.spv and b/engine/vulkan/shaders/inkling2/ink_attn_res_mix_norm.spv differ
 diff --git a/engine/vulkan/shaders/inkling2/ink_ctrl_cat_rms.comp b/engine/vulkan/shaders/inkling2/ink_ctrl_cat_rms.comp
 index 6a6c8f3..ba030f3 100644
 --- a/engine/vulkan/shaders/inkling2/ink_ctrl_cat_rms.comp

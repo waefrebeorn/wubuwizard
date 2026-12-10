@@ -3390,3 +3390,12 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   (vs situ bench512 baselines). Prefill 62.0 -> 63.0 ppts (within noise band,
   kernel deltas are the signal). NOTE: laptop thermal variance makes A/B
   deltas <20% soft; mechanisms here are traffic-reducing regardless.
+
+## 2026-12-10 slice3k: attn_res_mix_norm epilogue register cache (bit-identical)
+- Strata-vk `slice3k`: mix accumulators cached in registers across the norm
+  reduction (epilogue-only change; dot passes untouched -- the earlier fusion
+  regression was its dot restructuring, now isolated). fp unchanged
+  `dcdceeecad81cc8c`; kernel 144.5 -> 126.9 ms prefill.
+- Register-cache pattern now proven in 3 kernels (ctrl_fuse_norm, ctrl_cat_rms,
+  attn_res_mix_norm epilogue): whenever pass 2 re-reads pass-1 outputs with a
+  reduction between, cache per-thread values (2304/256 = 9 regs).
