@@ -59,18 +59,18 @@ SRCS=(
   src/quant/wubu_vecdot_iq.c
   src/quant/quantized_dot_generic.c
   src/quant/quantized_matmul.c    # owns quantized_matmul(): activation quantise + q8 madd kernel (head path)
-  src/wubu_vecdot_q4_0.c    # _vd kernel owners it dispatches to
+  src/quant/wubu_vecdot_q4_0.c    # _vd kernel owners it dispatches to
   src/quant/wubu_vecdot_iq4xs.c
   src/quant/wubu_vecdot_iq2xs.c src/quant/wubu_vecdot_iq2xs_kernels.c
-  src/wubu_vecdot_q3_k.c
+  src/quant/wubu_vecdot_q3_k.c
   src/wubu_dims.c           # WUBU_DIMS
   src/wubu_dims_gpu_stub.c  # wubu_dims_sync_gpu (no-GPU build: stub owner)
-  src/wubu_gemm_tandem.c    # wubu_gemm_tandem_q8_nt: the IN2_GPU_GEMM split in2_rows_q8 calls (weak CUDA hooks)
+  src/gemm/wubu_gemm_tandem.c    # wubu_gemm_tandem_q8_nt: the IN2_GPU_GEMM split in2_rows_q8 calls (weak CUDA hooks)
   # The Vulkan lane is part of the engine now, and wubu_inkling2_fwd.c references it unconditionally: without these three
   # objects the gate does not LINK, and a gate that cannot build silently reuses a stale ./gen_fast and reports GATE PASS
   # from a tree it never compiled. That is what it was doing. Keep this list equal to the Makefile's inkling_gen rule.
   src/wubu_vk_lane.c        # wubu_vk_act, wubu_vk_rows_ty, wubu_vk_q20_group_m, g_iq_slot, in2_vk_wait_us
-  src/wubu_vk_gemm_i8.c     # wubu_vk_gemm_f16, wubu_vk_gemm_f16_ready
+  src/gemm/wubu_vk_gemm_i8.c     # wubu_vk_gemm_f16, wubu_vk_gemm_f16_ready
   src/wubu_moe_group.c      # wubu_moe_group_pairs
   src/quant/wubu_iq2_panel.c    # synced from the Makefile inkling_gen rule: the builder had drifted and the gate could not link
   src/wubu_k_repack.c    # synced from the Makefile inkling_gen rule: the builder had drifted and the gate could not link

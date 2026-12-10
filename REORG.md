@@ -93,8 +93,11 @@ tools/agent_gauntlet/, tools/repodoc/, tools/vault/ already existed.
    CUDA .cu quant files deliberately left in src/ root (nvcc rules).
    DONE 5b: kv/ — 42 files (wubu_kv*, wubu_lmcache), 102 refs swept,
    -Isrc/kv added, inkling_gen relinked + oracle bit-identical.
-   REMAINING groups: gemm/ (wubu_gemm*, wubu_*dot* non-quant),
-   attn/ssm, moe/, tok/, misc. Same procedure, one group per commit.
+   DONE 5c: gemm/ — wubu_gemm*, wubu_vk_gemm_i8 (3 files) + leftover
+   vecdot_q3_k/q4_0/dispatch joined quant/ (36 files). 112 refs swept,
+   oracle bit-identical (that gemm_tandem now uses wb_now_s - clean).
+   REMAINING: attn/ssm, moe/, tok/, misc engines (~520 files, several
+   multi-file subsystems needing care, not one sweep).
 2. **Quant kernel unification**: gguf_reader.c dequant vs wubu_iq_c11.c
    vs quantized_dot_generic.c — pick ONE owner per format (backend
    dialects: scalar/SIMD/F16C under one header), delete-by-rewire the

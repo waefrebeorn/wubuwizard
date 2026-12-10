@@ -48,7 +48,7 @@ gcc -O3 -std=c11 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -fopenmp $EXTRA \
   legacy/inkling2-cpu/wubu_inkling2_w16.c     # f16 weight staging: half the bytes for matrices decode streams \
   src/kv/wubu_kv_q8.c \
   src/wubu_tqvec.c \
-  src/wubu_gemm_tandem.c \
+  src/gemm/wubu_gemm_tandem.c \
   src/wubu_gguf_tokenizer.c \
   src/wubu_tokenizer.c \
   src/wubu_spawn.c \
