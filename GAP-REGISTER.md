@@ -2621,3 +2621,11 @@ invalidated at both iq_ctx_ds pool resets next to nqsets). Safe: visits synchron
 Measured NEUTRAL @64 (chain_wall 5.42 vs 5.40) and @512 (6.64 vs 6.63 tok/s) -- this driver's
 descriptor alloc from a warm pool freelist is cheap; kept for churn/variance removal.
 gate_up GUACT set (env-only path) still per-visit -- off by default, untouched.
+
+## 2026-12-09 chain defaults flipped: gather-dispatch OFF, GUACT ON (@512 6.89-6.93)
+A/B @64 (MOETIME2): baseline chain_wall 5.42 (pre 3.13/exec 2.26). IN2_NO_CHAIN_GATHERDISP:
+exec 1.99 (gather slab copies cost more than the per-expert dispatches they save).
+IN2_CHAIN_GUACT=1: pre 2.87 (fused gu+swiglu, one dispatch replaces deferred+copies+act).
+Combined+flipped defaults (escapes: IN2_CHAIN_GATHERDISP=1 re-enables gather,
+IN2_NO_CHAIN_GUACT=1 disables guact): chain_wall 4.69-4.94, @512 6.89-6.93 tok/s canonical.
+GUACT applies to ty==IQ1_S gate_up only. Deferred gate_up path (iq_begin_inner gather) unchanged.

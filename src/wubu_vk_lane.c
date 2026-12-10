@@ -7609,7 +7609,7 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
     const size_t slab_w = (size_t) dn_out * (size_t) (n_act / IQ_ELEMS(dn_slot)) * (size_t) IQ_WORDS(dn_slot) * 4u;
     const size_t slab_s = (size_t) dn_out * (size_t) (n_act / IQ_ELEMS(dn_slot)) * (size_t) dn_dstride * 4u;
     int use_gather = 0;
-    if (!dn_bad && !getenv("IN2_NO_CHAIN_GATHERDISP") && dn_slot >= 0) {
+    if (!dn_bad && getenv("IN2_CHAIN_GATHERDISP") && dn_slot >= 0) {   /* default OFF (2026-12-09): measured slower, exec +12% */
         const size_t need_w = slab_w * (size_t) ned, need_s = slab_s * (size_t) ned;
         if (need_w > cx->dng_cap) {
             if (cx->dng_w) { vkDestroyBuffer(L.dev, cx->dng_w, NULL); vkFreeMemory(L.dev, cx->dng_wm, NULL); cx->dng_w = VK_NULL_HANDLE; }
@@ -7656,7 +7656,7 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
     t_iq_hold = 1;
     /* Fused GU+swiglu (IN2_CHAIN_GUACT, IQ1_S): one dispatch replaces gate_up-deferred + copies + act.
      * Records on cx->cb, writes cx->dxq directly; the down leg below is shared. */
-    const int use_guact = getenv("IN2_CHAIN_GUACT") != NULL && ty == GGML_TYPE_IQ1_S;
+    const int use_guact = !getenv("IN2_NO_CHAIN_GUACT") && ty == GGML_TYPE_IQ1_S;   /* default ON for IQ1_S (2026-12-09) */
     VkDescriptorSet gds_keep = VK_NULL_HANDLE;
     VkCommandBuffer cb = cx->cb;
     if (use_guact) {
