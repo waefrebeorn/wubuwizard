@@ -2916,3 +2916,13 @@ with split-K ported into graph_rec path.
 ## 2026-12-10 profile @256: graph GPU 33ms/tok, HOSTGAP2 6ms/tok, host mostly
 fence-blocked (perf: 37% ioctl waits). Remaining idle = per-layer serial seams
 (router sync ~248us/visit, chain preA 150us, preB 230us, poll gaps ~92us ea).
+## 2026-12-10 submit census @64: 421 fence-waited submits/token, 167us avg RT
+CENSUS vk_subs=26940 waits=26940 (1:1) wait_wall=4.49s of ~7.7s wall.
+VKSUB: other=19013 (graph replays+router+conv untagged), iq=3809, matvec=3810
+(59.5/tok discrete escapes: wrel/sink/wq/wk/wv on span-declined paths), norm=246.
+Router now cheap: 66us/visit wall (GPU 38us) -- older 248us figure stale.
+NOWAIT ablation crashes (buffer reuse races) -- ceiling not measurable that way.
+QUEUED seam fusions (est): chain CB += escadd-sum+conv+addvec -> h_dev
+(~-8ms/tok, removes conv RT + y memcpy; conv ring host-sync needed);
+router CB += copy-in from g.out (submit behind g, poll idx+moein together
+~-3ms/tok); matvec escapes -> span coverage audit.
