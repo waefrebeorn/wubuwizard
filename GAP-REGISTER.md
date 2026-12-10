@@ -3070,3 +3070,6 @@ Slice 4: prefill M>1 (block attn + q8row GEMM batch) + real-text tokenizer path.
 ## 2026-12-10 slice-2c DONE: exact IQ2_XS gu (strata-vk, next commit)
 - gguf_w13_iq2xs (74B blocks, nibble scales, 512-grid, KSIGN2 shared). Bit-exact python vs strata dequant; isolated 1e-7; in-engine k0 RMS 0.59, gguf=1664 native experts (blk10,15,22 added).
 - Remaining SK: IQ2_S gu (blk16,20,21,23 dn42; blk19 dn40) + NVFP4 dn (type40: blk5,8,9,11,17,18,19) + blk18 IQ2_XXS/dn40. Next: IQ2_S gu, then NVFP4 dn kernel.
+
+## 2026-12-10 slice-2d DONE: exact IQ2_S gu (strata-vk, this commit chain)
+- gguf_w13_iq2s (82B blocks, 1024-grid, qh high bits, raw sign bytes). Bit-exact python; isolated exact; in-engine agree 14/16, k0 RMS 0.574, gguf=2176. Remaining SK = 896 experts on dn TYPE_40 (NVFP4) layers blk5,8,9,11,17,18,19. Next: NVFP4 dn kernel -> 3072/3072 native.
