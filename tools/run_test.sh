@@ -47,7 +47,7 @@ fi
 
 # Map test_<name> -> source file tools/test_<name>.c (also handle the
 # reversed file naming some tests use, e.g. test_enc_h3.c).
-SRC="tools/${TARGET}.c"
+SRC="tools/tests/${TARGET}.c"
 if [ ! -f "$SRC" ]; then
     # try tools/<target>.c with the name as-is minus the test_ prefix
     SRC="tools/${TARGET#test_}.c"

@@ -561,10 +561,10 @@ src/quant/dequant_iq2_xxs.o: src/quant/dequant_iq2_xxs.c include/gguf_reader.h
 
 # Test binaries
 
-test_chunked_ssm: tools/test_chunked_ssm.c src/wubu_moe_cpu.o $(filter-out src/moe/wubu_moe.o,$(CORE_OBJ))
-	$(CC) $(CFLAGS) -o $@ tools/test_chunked_ssm.c src/wubu_moe_cpu.o $(filter-out src/moe/wubu_moe.o,$(CORE_OBJ)) $(LDFLAGS)
+test_chunked_ssm: tools/tests/test_chunked_ssm.c src/wubu_moe_cpu.o $(filter-out src/moe/wubu_moe.o,$(CORE_OBJ))
+	$(CC) $(CFLAGS) -o $@ tools/tests/test_chunked_ssm.c src/wubu_moe_cpu.o $(filter-out src/moe/wubu_moe.o,$(CORE_OBJ)) $(LDFLAGS)
 
-test_decode_path: tools/test_decode_path.c $(MODEL_OBJ)
+test_decode_path: tools/tests/test_decode_path.c $(MODEL_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 
@@ -626,123 +626,123 @@ inkling_gen: tools/inkling_gen.c src/quant/wubu_iq2_panel.c src/quant/wubu_q8_do
              src/wubu_wall.c
 	$(CC) $(CFLAGS) -fopenmp -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -lm -lpthread -ldl -lvulkan
 
-test_nested_ssm: tools/test_nested_ssm.c $(CORE_OBJ)
+test_nested_ssm: tools/tests/test_nested_ssm.c $(CORE_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_nested_ssm_backward: tools/test_nested_ssm_backward.c $(CORE_OBJ)
+test_nested_ssm_backward: tools/tests/test_nested_ssm_backward.c $(CORE_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 
-test_poincare_gqa: tools/test_poincare_gqa.c $(CORE_OBJ)
+test_poincare_gqa: tools/tests/test_poincare_gqa.c $(CORE_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_poincare_kv_cache: tools/test_poincare_kv_cache.c $(CORE_OBJ)
+test_poincare_kv_cache: tools/tests/test_poincare_kv_cache.c $(CORE_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_pga_backward: tools/test_pga_backward.c $(CORE_OBJ)
+test_pga_backward: tools/tests/test_pga_backward.c $(CORE_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_mobius_linear: tools/test_mobius_linear.c $(CORE_OBJ)
+test_mobius_linear: tools/tests/test_mobius_linear.c $(CORE_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_hyperbolic_output_proj: tools/test_hyperbolic_output_proj.c $(CORE_OBJ)
+test_hyperbolic_output_proj: tools/tests/test_hyperbolic_output_proj.c $(CORE_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_gpu_layers: tools/test_gpu_layers.c $(CORE_OBJ) $(CUDA_OBJ) src/bench.o
+test_gpu_layers: tools/tests/test_gpu_layers.c $(CORE_OBJ) $(CUDA_OBJ) src/bench.o
 	$(CC) $(CFLAGS) $(CUDA_INC) -o $@ $^ $(LDFLAGS) $(CUDA_LIBS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lstdc++
 
-test_gyrate: tools/test_gyrate.c src/wubu_mobius.o src/wubu_mobius_gyrate.o
+test_gyrate: tools/tests/test_gyrate.c src/wubu_mobius.o src/wubu_mobius_gyrate.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_poincare_router_backward: tools/test_poincare_router_backward.c $(CORE_OBJ) src/moe/wubu_moe_hyperbolic_backward.o
+test_poincare_router_backward: tools/tests/test_poincare_router_backward.c $(CORE_OBJ) src/moe/wubu_moe_hyperbolic_backward.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_nested_moe_router_backward: tools/test_nested_moe_router_backward.c $(CORE_OBJ) src/moe/wubu_moe_hyperbolic_backward.o
+test_nested_moe_router_backward: tools/tests/test_nested_moe_router_backward.c $(CORE_OBJ) src/moe/wubu_moe_hyperbolic_backward.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_tokenizer: tools/test_tokenizer.c src/wubu_tokenizer.o src/quant/gguf_reader.o
+test_tokenizer: tools/tests/test_tokenizer.c src/wubu_tokenizer.o src/quant/gguf_reader.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_magnet: tools/test_magnet.c src/wubu_magnet.c
+test_magnet: tools/tests/test_magnet.c src/wubu_magnet.c
 	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS)
 	./$@
 
-test_sha1: tools/test_sha1.c src/wubu_sha1.c
+test_sha1: tools/tests/test_sha1.c src/wubu_sha1.c
 	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS)
 	./$@
 
-test_torrent: tools/test_torrent.c src/wubu_torrent.c src/wubu_sha1.c
+test_torrent: tools/tests/test_torrent.c src/wubu_torrent.c src/wubu_sha1.c
 	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS)
 	./$@
 
-test_dht: tools/test_dht.c src/wubu_dht.c src/wubu_sha1.c
+test_dht: tools/tests/test_dht.c src/wubu_dht.c src/wubu_sha1.c
 	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS)
 	./$@
 
-test_dht_table: tools/test_dht_table.c src/wubu_dht_table.c src/wubu_dht.c src/wubu_sha1.c
+test_dht_table: tools/tests/test_dht_table.c src/wubu_dht_table.c src/wubu_dht.c src/wubu_sha1.c
 	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS)
 	./$@
 
-test_multiaddr: tools/test_multiaddr.c src/wubu_multiaddr.c
+test_multiaddr: tools/tests/test_multiaddr.c src/wubu_multiaddr.c
 	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS)
 	./$@
 
-test_cid: tools/test_cid.c src/wubu_cid.c
+test_cid: tools/tests/test_cid.c src/wubu_cid.c
 	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS)
 	./$@
 
-test_bitswap: tools/test_bitswap.c src/wubu_bitswap.c src/wubu_cid.c
+test_bitswap: tools/tests/test_bitswap.c src/wubu_bitswap.c src/wubu_cid.c
 	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS)
 	./$@
 
-test_multistream: tools/test_multistream.c src/wubu_multistream.c src/wubu_cid.c
+test_multistream: tools/tests/test_multistream.c src/wubu_multistream.c src/wubu_cid.c
 	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS)
 	./$@
 
-test_yamux: tools/test_yamux.c src/wubu_yamux.c
+test_yamux: tools/tests/test_yamux.c src/wubu_yamux.c
 	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS)
 	./$@
 
-test_model: tools/test_model.c $(MODEL_OBJ)
+test_model: tools/tests/test_model.c $(MODEL_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_moe: tools/test_moe.c $(CORE_OBJ)
+test_moe: tools/tests/test_moe.c $(CORE_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_moe_hyperbolic: tools/test_moe_hyperbolic.c $(CORE_OBJ)
+test_moe_hyperbolic: tools/tests/test_moe_hyperbolic.c $(CORE_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_expert_residency: tools/test_expert_residency.c src/moe/wubu_expert_residency.c
+test_expert_residency: tools/tests/test_expert_residency.c src/moe/wubu_expert_residency.c
 	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS)
 	./$@
 
-test_expert_residency_gpu: tools/test_expert_residency_gpu.cu src/gpu_moe_kernel.o src/moe/wubu_expert_residency.o src/quant/gguf_reader.o src/quant/wubu_dequant_fp4.o src/quant/quantized_dot_generic.o src/wubu_fp8.o src/quant/wubu_iq_c11.o src/wubu_wall.o
-	$(NVCC) $(NVCC_FLAGS) -o $@ tools/test_expert_residency_gpu.cu src/gpu_moe_kernel.o src/moe/wubu_expert_residency.o src/quant/gguf_reader.o src/quant/wubu_dequant_fp4.o src/quant/quantized_dot_generic.o src/wubu_fp8.o src/quant/wubu_iq_c11.o src/wubu_wall.o -lcudart -lm -lgomp
+test_expert_residency_gpu: tools/tests/test_expert_residency_gpu.cu src/gpu_moe_kernel.o src/moe/wubu_expert_residency.o src/quant/gguf_reader.o src/quant/wubu_dequant_fp4.o src/quant/quantized_dot_generic.o src/wubu_fp8.o src/quant/wubu_iq_c11.o src/wubu_wall.o
+	$(NVCC) $(NVCC_FLAGS) -o $@ tools/tests/test_expert_residency_gpu.cu src/gpu_moe_kernel.o src/moe/wubu_expert_residency.o src/quant/gguf_reader.o src/quant/wubu_dequant_fp4.o src/quant/quantized_dot_generic.o src/wubu_fp8.o src/quant/wubu_iq_c11.o src/wubu_wall.o -lcudart -lm -lgomp
 	./$@
 
 # Multi-tile chunked-attention parity (FP16 T>16384, Q4_0 T>4096):
 # exercises tiled branches normal prompts never reach.
-test_chunked_tiled: tools/test_chunked_tiled.cu src/cuda_kernels.o src/wubu_cuda_gemm.o src/wubu_dims.o src/wubu_dims_gpu.o src/flash_attn_q4_0_opt.o src/flash_attn_q4_0_prefill_opt.o src/gpu_output_proj.o
-	$(NVCC) $(NVCC_FLAGS) -o $@ tools/test_chunked_tiled.cu src/cuda_kernels.o src/wubu_cuda_gemm.o src/wubu_dims.o src/wubu_dims_gpu.o src/flash_attn_q4_0_opt.o src/flash_attn_q4_0_prefill_opt.o src/gpu_output_proj.o -L/usr/local/cuda-13.5/targets/x86_64-linux/lib -Wl,-rpath,/usr/local/cuda-13.5/targets/x86_64-linux/lib -lcudart -lcublas -lm -lpthread -ldl
+test_chunked_tiled: tools/tests/test_chunked_tiled.cu src/cuda_kernels.o src/wubu_cuda_gemm.o src/wubu_dims.o src/wubu_dims_gpu.o src/flash_attn_q4_0_opt.o src/flash_attn_q4_0_prefill_opt.o src/gpu_output_proj.o
+	$(NVCC) $(NVCC_FLAGS) -o $@ tools/tests/test_chunked_tiled.cu src/cuda_kernels.o src/wubu_cuda_gemm.o src/wubu_dims.o src/wubu_dims_gpu.o src/flash_attn_q4_0_opt.o src/flash_attn_q4_0_prefill_opt.o src/gpu_output_proj.o -L/usr/local/cuda-13.5/targets/x86_64-linux/lib -Wl,-rpath,/usr/local/cuda-13.5/targets/x86_64-linux/lib -lcudart -lcublas -lm -lpthread -ldl
 	LD_LIBRARY_PATH=/usr/local/cuda-13.5/targets/x86_64-linux/lib ./$@
 
-test_full_moe: tools/test_full_moe.c $(MODEL_OBJ)
+test_full_moe: tools/tests/test_full_moe.c $(MODEL_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_rope_t2: tools/test_rope_t2.c $(MODEL_OBJ)
+test_rope_t2: tools/tests/test_rope_t2.c $(MODEL_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # The tokenizer path needs the GGUF tokenizer extractor, the sampler needs wubu_topk, and the tokenizer's detokenise
 # path shells out through wubu_spawn -- none of the three were in this target, so `make gen_text` (the generic engine's
 # entry point, the one that runs ANY architecture) had not linked for as long as those calls have existed.
 GEN_TEXT_EXTRA = src/wubu_tokenizer.o src/wubu_gguf_tokenizer.o src/wubu_topk.o src/wubu_spawn.o
-gen_text: tools/gen_text.c $(MODEL_OBJ) $(GEN_TEXT_EXTRA) src/wubu_vk_lane.o src/wb_hive.o src/wubu_k_repack.o src/gemm/wubu_vk_gemm_i8.o src/quant/wubu_act_quant.o
-	$(CC) $(CFLAGS) -o $@ tools/gen_text.c $(sort $(MODEL_OBJ) $(GEN_TEXT_EXTRA) src/wubu_vk_lane.o src/wb_hive.o src/wubu_k_repack.o src/gemm/wubu_vk_gemm_i8.o src/quant/wubu_act_quant.o) $(LDFLAGS) -lvulkan
+gen_text: tools/gen/gen_text.c $(MODEL_OBJ) $(GEN_TEXT_EXTRA) src/wubu_vk_lane.o src/wb_hive.o src/wubu_k_repack.o src/gemm/wubu_vk_gemm_i8.o src/quant/wubu_act_quant.o
+	$(CC) $(CFLAGS) -o $@ tools/gen/gen_text.c $(sort $(MODEL_OBJ) $(GEN_TEXT_EXTRA) src/wubu_vk_lane.o src/wb_hive.o src/wubu_k_repack.o src/gemm/wubu_vk_gemm_i8.o src/quant/wubu_act_quant.o) $(LDFLAGS) -lvulkan
 
 # CPU-only gen_text (recompiles wubu_model + wubu_moe without GPU_SUPPORT)
 gen_text_cpu: CFLAGS_FILTERED = $(filter-out -I/usr/local/cuda-13.1/include,$(CFLAGS))
 gen_text_cpu: src/wubu_model_cpu.o src/wubu_moe_cpu.o $(filter-out src/moe/wubu_moe.o,$(CORE_OBJ)) src/wubu_tokenizer.o
-	$(CC) $(CFLAGS_FILTERED) -o $@ tools/gen_text.c src/wubu_model_cpu.o src/wubu_moe_cpu.o $(filter-out src/moe/wubu_moe.o,$(CORE_OBJ)) src/wubu_tokenizer.o $(LDFLAGS)
+	$(CC) $(CFLAGS_FILTERED) -o $@ tools/gen/gen_text.c src/wubu_model_cpu.o src/wubu_moe_cpu.o $(filter-out src/moe/wubu_moe.o,$(CORE_OBJ)) src/wubu_tokenizer.o $(LDFLAGS)
 	@echo "gen_text_cpu built (CPU-only, no GPU support)"
 
 src/wubu_model_cpu.o: src/wubu_model.c include/wubu_model.h include/wubu_ssm.h include/wubu_moe.h include/gguf_reader.h
@@ -766,13 +766,13 @@ src/wubu_dims_gpu.o: src/wubu_dims_gpu.cu include/wubu_dims.h
 run_bos: tools/run_bos.c $(MODEL_OBJ)
 	$(CC) $(CFLAGS) -o $@ tools/run_bos.c $(MODEL_OBJ) $(LDFLAGS)
 
-gen_text_mtp: tools/gen_text_mtp.c $(MODEL_OBJ) $(GEN_TEXT_EXTRA) src/wubu_model_checkpoint.o src/wubu_model_rollback.o src/wubu_edit_burst.o
+gen_text_mtp: tools/gen/gen_text_mtp.c $(MODEL_OBJ) $(GEN_TEXT_EXTRA) src/wubu_model_checkpoint.o src/wubu_model_rollback.o src/wubu_edit_burst.o
 	$(CC) $(CFLAGS) -o $@ $(filter %.c %.o,$^) $(LDFLAGS)
 
-gen_text_gpu: tools/gen_text.c $(MODEL_OBJ) $(GEN_TEXT_EXTRA) src/wubu_backend.o src/wubu_backend_cuda.o src/wubu_cuda_gemm.o src/wubu_kernel_backends.o src/wubu_model_gpuobj.o src/wubu_ssm_gpuobj.o src/wubu_moe_gpuobj.o src/wubu_dims_gpu.o src/wubu_vk_lane.o src/wb_hive.o src/wubu_k_repack.o src/gemm/wubu_vk_gemm_i8.o src/quant/wubu_act_quant.o $(CUDA_OBJ) $(GPU_OBJ)
-	$(CXX) $(CFLAGS) $(CUDA_INC) -DGPU_SUPPORT -o $@ tools/gen_text.c $(filter-out src/wubu_model.o src/wubu_ssm.o src/moe/wubu_moe.o src/wubu_dims_gpu_stub.o,$(sort $(MODEL_OBJ) $(GEN_TEXT_EXTRA) src/wubu_backend.o src/wubu_backend_cuda.o src/wubu_cuda_gemm.o src/wubu_kernel_backends.o src/wubu_vk_lane.o src/wb_hive.o src/wubu_k_repack.o src/gemm/wubu_vk_gemm_i8.o src/quant/wubu_act_quant.o)) src/wubu_model_gpuobj.o src/wubu_ssm_gpuobj.o src/wubu_moe_gpuobj.o src/wubu_dims_gpu.o $(CUDA_OBJ) $(GPU_OBJ) $(LDFLAGS) $(CUDA_LIBS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lstdc++ -lvulkan
+gen_text_gpu: tools/gen/gen_text.c $(MODEL_OBJ) $(GEN_TEXT_EXTRA) src/wubu_backend.o src/wubu_backend_cuda.o src/wubu_cuda_gemm.o src/wubu_kernel_backends.o src/wubu_model_gpuobj.o src/wubu_ssm_gpuobj.o src/wubu_moe_gpuobj.o src/wubu_dims_gpu.o src/wubu_vk_lane.o src/wb_hive.o src/wubu_k_repack.o src/gemm/wubu_vk_gemm_i8.o src/quant/wubu_act_quant.o $(CUDA_OBJ) $(GPU_OBJ)
+	$(CXX) $(CFLAGS) $(CUDA_INC) -DGPU_SUPPORT -o $@ tools/gen/gen_text.c $(filter-out src/wubu_model.o src/wubu_ssm.o src/moe/wubu_moe.o src/wubu_dims_gpu_stub.o,$(sort $(MODEL_OBJ) $(GEN_TEXT_EXTRA) src/wubu_backend.o src/wubu_backend_cuda.o src/wubu_cuda_gemm.o src/wubu_kernel_backends.o src/wubu_vk_lane.o src/wb_hive.o src/wubu_k_repack.o src/gemm/wubu_vk_gemm_i8.o src/quant/wubu_act_quant.o)) src/wubu_model_gpuobj.o src/wubu_ssm_gpuobj.o src/wubu_moe_gpuobj.o src/wubu_dims_gpu.o $(CUDA_OBJ) $(GPU_OBJ) $(LDFLAGS) $(CUDA_LIBS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lstdc++ -lvulkan
 
-test_tok_debug: tools/test_tok_debug.c src/wubu_tokenizer.o
+test_tok_debug: tools/tests/test_tok_debug.c src/wubu_tokenizer.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 ref_dumper: tools/ref_dumper.cpp
@@ -781,37 +781,37 @@ ref_dumper: tools/ref_dumper.cpp
 ref_dumper_mtp: tools/ref_dumper_mtp.cpp
 	$(CXX) $(CFLAGS) -std=c++17 -I $(HOME)/llama.cpp/include -I $(HOME)/llama.cpp/src -I $(HOME)/llama.cpp/ggml/include -o $@ $^ $(LDFLAGS) $(HOME)/llama.cpp/build/bin/libllama.so $(HOME)/llama.cpp/build/bin/libggml.so $(HOME)/llama.cpp/build/bin/libggml-cpu.so $(HOME)/llama.cpp/build/bin/libggml-base.so -Wl,-rpath,$(HOME)/llama.cpp/build/bin
 
-test_quantized_matmul_bin: tools/test_quantized_matmul.c $(CORE_OBJ) src/wubu_lora.o src/wubu_fp8.o
+test_quantized_matmul_bin: tools/tests/test_quantized_matmul.c $(CORE_OBJ) src/wubu_lora.o src/wubu_fp8.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 test_quantized_matmul: test_quantized_matmul_bin
 	@./test_quantized_matmul_bin $(IN2_MODEL); rc=$$?; if [ $$rc -eq 77 ]; then echo "SKIP: test_quantized_matmul (prerequisite missing)"; else exit $$rc; fi
 
-test_vec_dot_types_bin: tools/test_vec_dot_types.c $(CORE_OBJ)
+test_vec_dot_types_bin: tools/tests/test_vec_dot_types.c $(CORE_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 test_vec_dot_types: test_vec_dot_types_bin
 	@./test_vec_dot_types_bin $(IN2_MODEL); rc=$$?; if [ $$rc -eq 77 ]; then echo "SKIP: test_vec_dot_types (GGUF half needs a model)"; else exit $$rc; fi
 
-test_iq_dot: tools/test_iq_dot.c $(CORE_OBJ)
+test_iq_dot: tools/tests/test_iq_dot.c $(CORE_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 load_model: tools/load_model_layer.c $(CORE_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_gpu: tools/test_gpu.c $(CORE_OBJ) $(CUDA_OBJ)
+test_gpu: tools/tests/test_gpu.c $(CORE_OBJ) $(CUDA_OBJ)
 	$(CC) $(CFLAGS) $(CUDA_INC) -o $@ $^ $(LDFLAGS) $(CUDA_LIBS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lstdc++
 
-bench_e2e: tools/bench_e2e.c src/bench.o $(CORE_OBJ) $(CUDA_OBJ) $(GPU_OBJ) src/wubu_cuda_gemm.o src/wubu_backend.o src/wubu_gguf_names.o src/wubu_backend_cuda.o src/kv/wubu_kv_nvfp4.o src/wubu_kernel_backends.o
+bench_e2e: tools/bench/bench_e2e.c src/bench.o $(CORE_OBJ) $(CUDA_OBJ) $(GPU_OBJ) src/wubu_cuda_gemm.o src/wubu_backend.o src/wubu_gguf_names.o src/wubu_backend_cuda.o src/kv/wubu_kv_nvfp4.o src/wubu_kernel_backends.o
 	$(CC) $(CFLAGS) $(CUDA_INC) -o $@ $^ $(LDFLAGS) $(CUDA_LIBS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lstdc++
 
-test_parallel_scan: tools/test_parallel_scan.c $(CORE_OBJ) $(CUDA_OBJ)
+test_parallel_scan: tools/tests/test_parallel_scan.c $(CORE_OBJ) $(CUDA_OBJ)
 	$(CC) $(CFLAGS) $(CUDA_INC) -o $@ $^ $(LDFLAGS) $(CUDA_LIBS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lstdc++
 
-test_fused: tools/test_fused.c $(CORE_OBJ) $(CUDA_OBJ)
+test_fused: tools/tests/test_fused.c $(CORE_OBJ) $(CUDA_OBJ)
 	$(CC) $(CFLAGS) $(CUDA_INC) -o $@ $^ $(LDFLAGS) $(CUDA_LIBS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lstdc++
 
-test_fused_vs_old: tools/test_fused_vs_old.c $(CORE_OBJ) $(CUDA_OBJ)
+test_fused_vs_old: tools/tests/test_fused_vs_old.c $(CORE_OBJ) $(CUDA_OBJ)
 	$(CC) $(CFLAGS) $(CUDA_INC) -o $@ $^ $(LDFLAGS) $(CUDA_LIBS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lstdc++
 
 debug_beta_layout: tools/debug_beta_layout.c src/quant/gguf_reader.o src/quant/dequant_iq2_xxs.o src/cuda_kernels.o
@@ -820,16 +820,16 @@ debug_beta_layout: tools/debug_beta_layout.c src/quant/gguf_reader.o src/quant/d
 verify_phase26: tools/verify_phase26_fusions.c $(CORE_OBJ) $(CUDA_OBJ)
 	$(CC) $(CFLAGS) $(CUDA_INC) -o $@ $^ $(LDFLAGS) $(CUDA_LIBS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lstdc++
 
-train_integrated: tools/train_integrated.c $(MODEL_OBJ) src/wubu_tokenizer.o $(CUDA_OBJ) src/bench.o $(GPU_OBJ)
+train_integrated: tools/train/train_integrated.c $(MODEL_OBJ) src/wubu_tokenizer.o $(CUDA_OBJ) src/bench.o $(GPU_OBJ)
 	$(CC) $(CFLAGS) $(CUDA_INC) -o $@ $^ $(LDFLAGS) $(CUDA_LIBS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lstdc++
 
-infer_text: tools/infer_text.c $(MODEL_OBJ) src/wubu_tokenizer.o src/bench.o $(CUDA_OBJ)
+infer_text: tools/infer/infer_text.c $(MODEL_OBJ) src/wubu_tokenizer.o src/bench.o $(CUDA_OBJ)
 	$(CC) $(CFLAGS) $(CUDA_INC) -o $@ $^ $(LDFLAGS) $(CUDA_LIBS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lstdc++
 
-infer_text_gpu: tools/infer_text_gpu.c $(MODEL_OBJ) src/wubu_tokenizer.o src/bench.o $(CUDA_OBJ) $(GPU_OBJ) src/wubu_backend.o src/wubu_backend_cuda.o src/wubu_cuda_gemm.o src/wubu_kernel_backends.o
+infer_text_gpu: tools/infer/infer_text_gpu.c $(MODEL_OBJ) src/wubu_tokenizer.o src/bench.o $(CUDA_OBJ) $(GPU_OBJ) src/wubu_backend.o src/wubu_backend_cuda.o src/wubu_cuda_gemm.o src/wubu_kernel_backends.o
 	$(CC) $(CFLAGS) $(CUDA_INC) -o $@ $^ $(LDFLAGS) $(CUDA_LIBS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lstdc++
 
-test_cuda_kernels: tools/test_cuda_kernels.c $(CORE_OBJ) $(CUDA_OBJ)
+test_cuda_kernels: tools/tests/test_cuda_kernels.c $(CORE_OBJ) $(CUDA_OBJ)
 	$(CC) $(CFLAGS) $(CUDA_INC) -o $@ $^ $(LDFLAGS) $(CUDA_LIBS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lstdc++
 
 # Compare our logits vs llama.cpp
@@ -848,69 +848,69 @@ dump_hidden: tools/dump_hidden.c
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
 # Training & tools
-train_stub: tools/train_stub.c
+train_stub: tools/train/train_stub.c
 	$(CC) -O0 -g -Wall -Wextra -Wno-unused-parameter -I include -fopenmp -o $@ $< -lm -fopenmp
 
 # Inference engines
-infer_moe: tools/infer_moe.c $(CORE_OBJ)
+infer_moe: tools/infer/infer_moe.c $(CORE_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-infer_moe_lazy: tools/infer_moe_lazy.c $(CORE_OBJ)
+infer_moe_lazy: tools/infer/infer_moe_lazy.c $(CORE_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-infer_unified: tools/infer_unified.c $(MODEL_OBJ)
+infer_unified: tools/infer/infer_unified.c $(MODEL_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-infer_vision: tools/infer_vision.c $(CORE_OBJ)
+infer_vision: tools/infer/infer_vision.c $(CORE_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-infer_vision_text: tools/infer_vision_text.c $(MODEL_OBJ)
+infer_vision_text: tools/infer/infer_vision_text.c $(MODEL_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_vision_real: tools/test_vision_real.c $(MODEL_OBJ) $(CUDA_OBJ) $(GPU_OBJ)
-	$(CXX) $(CFLAGS) -DGPU_SUPPORT -o $@ tools/test_vision_real.c $(MODEL_OBJ) $(CUDA_OBJ) $(GPU_OBJ) $(LDFLAGS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lcublas -lcudart
+test_vision_real: tools/tests/test_vision_real.c $(MODEL_OBJ) $(CUDA_OBJ) $(GPU_OBJ)
+	$(CXX) $(CFLAGS) -DGPU_SUPPORT -o $@ tools/tests/test_vision_real.c $(MODEL_OBJ) $(CUDA_OBJ) $(GPU_OBJ) $(LDFLAGS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lcublas -lcudart
 	@echo "test_vision_real built (GPU vision + text)"
 
-infer_vision_text_gpu: tools/infer_vision_text_gpu_nvcc.o $(MODEL_OBJ) $(CUDA_OBJ) src/cuda_vision.o $(GPU_OBJ)
+infer_vision_text_gpu: tools/infer/infer_vision_text_gpu_nvcc.o $(MODEL_OBJ) $(CUDA_OBJ) src/cuda_vision.o $(GPU_OBJ)
 	$(CXX) $(CFLAGS) $(CUDA_INC) -DGPU_SUPPORT -o $@ $^ $(LDFLAGS) $(CUDA_LIBS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lcublas -lcudart -lstdc++
 
-tools/infer_vision_text_gpu_nvcc.o: tools/infer_vision_text_gpu.cu include/cuda_vision.h include/wubu_vision.h
+tools/infer/infer_vision_text_gpu_nvcc.o: tools/infer/infer_vision_text_gpu.cu include/cuda_vision.h include/wubu_vision.h
 	$(NVCC) $(NVCC_FLAGS) -c -o $@ $<
 
-infer_poincare: tools/infer_poincare.c src/bench.o $(CORE_OBJ) $(CUDA_OBJ)
+infer_poincare: tools/infer/infer_poincare.c src/bench.o $(CORE_OBJ) $(CUDA_OBJ)
 	$(CC) $(CFLAGS) $(CUDA_INC) -o $@ $^ $(LDFLAGS) $(CUDA_LIBS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lstdc++
 
 tailslayer: tools/tailslayer.c $(MODEL_OBJ) src/wubu_tokenizer.o src/bench.o $(CUDA_OBJ)
 	$(CC) $(CFLAGS) $(CUDA_INC) -o $@ $^ $(LDFLAGS) $(CUDA_LIBS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lstdc++
 
-infer_vision_gpu: tools/infer_vision_gpu.o $(CORE_OBJ) src/cuda_vision.o
+infer_vision_gpu: tools/infer/infer_vision_gpu.o $(CORE_OBJ) src/cuda_vision.o
 	$(CC) $(CFLAGS) $(CUDA_INC) -o $@ $^ $(LDFLAGS) $(CUDA_LIBS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lstdc++
 
-tools/infer_vision_gpu.o: tools/infer_vision_gpu.cu include/cuda_vision.h
+tools/infer/infer_vision_gpu.o: tools/infer/infer_vision_gpu.cu include/cuda_vision.h
 	$(NVCC) $(NVCC_FLAGS) -c -o $@ $<
 
 src/cuda_vision.o: src/cuda_vision.cu include/cuda_vision.h include/wubu_vision.h
 	$(NVCC) $(NVCC_FLAGS) -c -o $@ $<
 
-test_256k: tools/test_256k.c $(CORE_OBJ)
+test_256k: tools/tests/test_256k.c $(CORE_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_256k_context: tools/test_256k_context.c $(CORE_OBJ)
+test_256k_context: tools/tests/test_256k_context.c $(CORE_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_kv_cache: tools/test_kv_cache.c $(CORE_OBJ) $(CUDA_OBJ)
+test_kv_cache: tools/tests/test_kv_cache.c $(CORE_OBJ) $(CUDA_OBJ)
 	$(CC) $(CFLAGS) $(CUDA_INC) -o $@ $^ $(LDFLAGS) $(CUDA_LIBS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lstdc++
 
 tokenize_corpus: tools/tokenize_corpus.c src/wubu_tokenizer.o src/quant/gguf_reader.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-train_real: tools/train_real.c $(MODEL_OBJ) src/wubu_tokenizer.o
+train_real: tools/train/train_real.c $(MODEL_OBJ) src/wubu_tokenizer.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-train_backprop: tools/train_backprop.c $(MODEL_OBJ) src/wubu_tokenizer.o
+train_backprop: tools/train/train_backprop.c $(MODEL_OBJ) src/wubu_tokenizer.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-train_gpu: tools/train_gpu.c src/bench.o $(MODEL_OBJ) $(CUDA_OBJ) src/wubu_tokenizer.o $(GPU_OBJ)
+train_gpu: tools/train/train_gpu.c src/bench.o $(MODEL_OBJ) $(CUDA_OBJ) src/wubu_tokenizer.o $(GPU_OBJ)
 	$(CC) $(CFLAGS) $(CUDA_INC) -o $@ $^ $(LDFLAGS) $(CUDA_LIBS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lstdc++
 
 dump_mmproj: tools/dump_mmproj.c src/quant/gguf_reader.o
@@ -925,16 +925,16 @@ check_iq2xxs_stride: tools/check_iq2xxs_stride.c src/quant/gguf_reader.o
 verify_dequant: tools/verify_dequant.c src/quant/gguf_reader.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_iq2_dequant: tools/test_iq2_dequant.c src/quant/gguf_reader.o
+test_iq2_dequant: tools/tests/test_iq2_dequant.c src/quant/gguf_reader.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_dequant: tools/test_dequant.c $(MODEL_OBJ)
+test_dequant: tools/tests/test_dequant.c $(MODEL_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 check_forward: tools/check_forward.c $(MODEL_OBJ) src/wubu_tokenizer.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_iq2_xxs_dot: tools/test_iq2_xxs_dot.c src/quant/gguf_reader.o src/quant/dequant_iq2_xxs.o src/moe/wubu_moe.o
+test_iq2_xxs_dot: tools/tests/test_iq2_xxs_dot.c src/quant/gguf_reader.o src/quant/dequant_iq2_xxs.o src/moe/wubu_moe.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # Test runners
@@ -951,14 +951,14 @@ test_file_sizes:
 test_quant_literals:
 	@python3 scripts/quant_literals.py --check
 
-# test_ssm was a prerequisite here with no rule, no source (tools/test_ssm.c does not exist) and no built binary, so
+# test_ssm was a prerequisite here with no rule, no source (tools/tests/test_ssm.c does not exist) and no built binary, so
 # `make test` failed at graph construction and ran nothing. Removed rather than stubbed: a gate that cannot be built is
 # not a gate, and an empty recipe that exits 0 would be worse than the failure it replaced.
-test_wubu_wall: tools/test_wubu_wall.c src/wubu_wall.o
+test_wubu_wall: tools/tests/test_wubu_wall.c src/wubu_wall.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 	@./$@
 
-test_sd_ops_bin: tools/test_sd_ops_q40.c $(CORE_OBJ) src/kv/wubu_kv_nvfp4.o
+test_sd_ops_bin: tools/tests/test_sd_ops_q40.c $(CORE_OBJ) src/kv/wubu_kv_nvfp4.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 test_sd_ops: test_sd_ops_bin
@@ -973,7 +973,7 @@ test_nested_ssm_run: test_nested_ssm
 test_poincare_gqa_run: test_poincare_gqa
 	./test_poincare_gqa
 
-test_tst: tools/test_tst.c $(CORE_OBJ)
+test_tst: tools/tests/test_tst.c $(CORE_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 test_tst_run: test_tst
@@ -988,26 +988,26 @@ bench_e2e_run: bench_e2e
 train_stub_run: train_stub
 	./train_stub
 
-test_regression: tools/test_regression.c $(MODEL_OBJ) src/wubu_tokenizer.o $(CUDA_OBJ)
+test_regression: tools/tests/test_regression.c $(MODEL_OBJ) src/wubu_tokenizer.o $(CUDA_OBJ)
 	$(CC) $(CFLAGS) $(CUDA_INC) -o $@ $^ $(LDFLAGS) $(CUDA_LIBS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lstdc++
 
-test_gpu_poincare: tools/test_gpu_poincare.c $(CORE_OBJ) $(CUDA_OBJ) src/bench.o
+test_gpu_poincare: tools/tests/test_gpu_poincare.c $(CORE_OBJ) $(CUDA_OBJ) src/bench.o
 	$(CC) $(CFLAGS) $(CUDA_INC) -o $@ $^ $(LDFLAGS) $(CUDA_LIBS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lstdc++
 
-test_rsgd: tools/test_rsgd.c $(RSGD_OBJ) src/quant/gguf_reader.o
+test_rsgd: tools/tests/test_rsgd.c $(RSGD_OBJ) src/quant/gguf_reader.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_backward: tools/test_backward.c $(CORE_OBJ)
+test_backward: tools/tests/test_backward.c $(CORE_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_bwd_model: tools/test_bwd_model.c $(MODEL_OBJ)
+test_bwd_model: tools/tests/test_bwd_model.c $(MODEL_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_backward_simple: tools/test_backward_simple.c $(CORE_OBJ)
+test_backward_simple: tools/tests/test_backward_simple.c $(CORE_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # CPU timing + hedged spec tests (from tailslayer pattern)
-test_cpu_timing: tools/test_cpu_timing.c
+test_cpu_timing: tools/tests/test_cpu_timing.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS) -lpthread
 
 check_weights: tools/check_weights.c $(MODEL_OBJ)
@@ -1017,128 +1017,128 @@ check_ssm_a: tools/check_ssm_a.c $(MODEL_OBJ)
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # Gemma 4 12B test binaries
-test_gemma4: tools/test_gemma4.c $(MODEL_OBJ) src/wubu_gemma4_model.o
-	$(CC) $(CFLAGS) -o $@ tools/test_gemma4.c $(MODEL_OBJ) src/wubu_gemma4_model.o $(LDFLAGS)
+test_gemma4: tools/tests/test_gemma4.c $(MODEL_OBJ) src/wubu_gemma4_model.o
+	$(CC) $(CFLAGS) -o $@ tools/tests/test_gemma4.c $(MODEL_OBJ) src/wubu_gemma4_model.o $(LDFLAGS)
 
-test_goal: tools/test_goal.c src/wubu_goal.o
+test_goal: tools/tests/test_goal.c src/wubu_goal.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_goal_steer: tools/test_goal_steer.c src/wubu_goal_steer.o
+test_goal_steer: tools/tests/test_goal_steer.c src/wubu_goal_steer.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_goal_resample: tools/test_goal_resample.c src/wubu_goal_resample.o
+test_goal_resample: tools/tests/test_goal_resample.c src/wubu_goal_resample.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-01: runtime per-type vec_dot table + multi-row GEMV.
-test_eg01_vecdot: tools/test_eg01_vecdot.c src/quant/wubu_vecdot_dispatch.c src/quant/quantized_dot_generic.c
+test_eg01_vecdot: tools/tests/test_eg01_vecdot.c src/quant/wubu_vecdot_dispatch.c src/quant/quantized_dot_generic.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-13: pre-tokenizer family registry + NFC fallback.
-test_eg13_pretok: tools/test_eg13_pretok.c src/wubu_pretoken.c
+test_eg13_pretok: tools/tests/test_eg13_pretok.c src/wubu_pretoken.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-14: Jinja-subset chat template renderer.
-test_eg14_template: tools/test_eg14_template.c src/wubu_chat_template.c
+test_eg14_template: tools/tests/test_eg14_template.c src/wubu_chat_template.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-15: disaggregated prefill/decode handoff.
-test_eg15_pd: tools/test_eg15_pd.c src/wubu_pd_serve.c src/wubu_pd_split.c src/kv/wubu_kv_transfer.c src/wubu_win.c
+test_eg15_pd: tools/tests/test_eg15_pd.c src/wubu_pd_serve.c src/wubu_pd_split.c src/kv/wubu_kv_transfer.c src/wubu_win.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-16: tagged sleep/wake allocator with partial restore.
-test_eg16_sleep: tools/test_eg16_sleep.c src/wubu_sleep_alloc.c
+test_eg16_sleep: tools/tests/test_eg16_sleep.c src/wubu_sleep_alloc.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-17: multi-adapter LoRA slots + grouped apply.
-test_eg17_lora_slots: tools/test_eg17_lora_slots.c src/wubu_lora_slots.c src/wubu_lora.c
+test_eg17_lora_slots: tools/tests/test_eg17_lora_slots.c src/wubu_lora_slots.c src/wubu_lora.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-18: three-tier cache with async write-back + deadline prefetch.
-test_eg18_hicache: tools/test_eg18_hicache.c src/wubu_hicache.c
+test_eg18_hicache: tools/tests/test_eg18_hicache.c src/wubu_hicache.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-19: KV restore-vs-recompute scheduler.
-test_eg19_recompute: tools/test_eg19_recompute.c src/wubu_recompute_sched.c
+test_eg19_recompute: tools/tests/test_eg19_recompute.c src/wubu_recompute_sched.c
 	$(CC) $(CFLAGS_NOAVX) -o $@ $^ $(LDFLAGS)
 
 # EG-20: MoE expert activation trace cache.
-test_eg20_expert: tools/test_eg20_expert.c src/moe/wubu_expert_trace.c
+test_eg20_expert: tools/tests/test_eg20_expert.c src/moe/wubu_expert_trace.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-21: Medusa-style tree verification.
-test_eg21_tree: tools/test_eg21_tree.c src/wubu_tree_verify.c
+test_eg21_tree: tools/tests/test_eg21_tree.c src/wubu_tree_verify.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-23: calibrated attention block pruning.
-test_eg23_skipsoftmax: tools/test_eg23_skipsoftmax.c src/wubu_skip_softmax.c
+test_eg23_skipsoftmax: tools/tests/test_eg23_skipsoftmax.c src/wubu_skip_softmax.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-24: EAGLE-3 tri-layer fusion + direct prediction.
-test_eg24_eagle3: tools/test_eg24_eagle3.c src/wubu_eagle3.c src/wubu_tree_verify.c
+test_eg24_eagle3: tools/tests/test_eg24_eagle3.c src/wubu_eagle3.c src/wubu_tree_verify.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-25a: Sequoia-style draft-length sizing.
-test_eg25_specfam: tools/test_eg25_specfam.c src/wubu_spec_size.c
+test_eg25_specfam: tools/tests/test_eg25_specfam.c src/wubu_spec_size.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-26: per-token dynamic activation quantization.
-test_eg26_dynact: tools/test_eg26_dynact.c src/wubu_dynact.c
+test_eg26_dynact: tools/tests/test_eg26_dynact.c src/wubu_dynact.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-27: ISQ quantize-on-CPU before device load.
-test_eg27_isq: tools/test_eg27_isq.c src/wubu_isq_plan.c
+test_eg27_isq: tools/tests/test_eg27_isq.c src/wubu_isq_plan.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-28: lazy per-layer KV quantization.
-test_eg28_kvquant: tools/test_eg28_kvquant.c src/kv/wubu_kv_lazy.c
+test_eg28_kvquant: tools/tests/test_eg28_kvquant.c src/kv/wubu_kv_lazy.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-29: SHA-256 content-addressed blob store.
-test_eg29_blob: tools/test_eg29_blob.c src/wubu_blob_store.c
+test_eg29_blob: tools/tests/test_eg29_blob.c src/wubu_blob_store.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-30: FP8 attention with F32 accumulation.
-test_eg30_fp8attn: tools/test_eg30_fp8attn.c src/wubu_fp8_attn.c src/wubu_fp8.c
+test_eg30_fp8attn: tools/tests/test_eg30_fp8attn.c src/wubu_fp8_attn.c src/wubu_fp8.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-32a: capacity + micro-batch scheduler.
-test_eg32_capacity: tools/test_eg32_capacity.c src/wubu_capacity_sched.c
+test_eg32_capacity: tools/tests/test_eg32_capacity.c src/wubu_capacity_sched.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-35: UMA-corrected KV sizing after warmup.
-test_eg35_extkv: tools/test_eg35_extkv.c src/wubu_ext_kv.c
+test_eg35_extkv: tools/tests/test_eg35_extkv.c src/wubu_ext_kv.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-36a: OCP FP8 KV round-trip.
-test_eg36_fp8kv: tools/test_eg36_fp8kv.c src/wubu_fp8_kv.c src/wubu_fp8.c
+test_eg36_fp8kv: tools/tests/test_eg36_fp8kv.c src/wubu_fp8_kv.c src/wubu_fp8.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-37: unified arena with compaction and whole-request admission.
-test_eg37_arena: tools/test_eg37_arena.c src/wubu_unified_arena.c
+test_eg37_arena: tools/tests/test_eg37_arena.c src/wubu_unified_arena.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-38: page-owning radix with draft-state rollback.
-test_eg38_pages: tools/test_eg38_pages.c src/wubu_page_radix.c
+test_eg38_pages: tools/tests/test_eg38_pages.c src/wubu_page_radix.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-39: persistent per-agent state with prefix-digest resume.
-test_eg39_agentstate: tools/test_eg39_agentstate.c src/wubu_agent_state.c src/wubu_blob_store.c
+test_eg39_agentstate: tools/tests/test_eg39_agentstate.c src/wubu_agent_state.c src/wubu_blob_store.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-40: invalidated-KV draft verification with preemption.
-test_eg40_invalidkv: tools/test_eg40_invalidkv.c src/wubu_invalid_kv.c
+test_eg40_invalidkv: tools/tests/test_eg40_invalidkv.c src/wubu_invalid_kv.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-41: hardware/memory-aware speculative config search.
-test_eg41_specsearch: tools/test_eg41_specsearch.c src/wubu_spec_search.c
+test_eg41_specsearch: tools/tests/test_eg41_specsearch.c src/wubu_spec_search.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-42: TV acceptance identity and calibration.
-test_eg42_tv: tools/test_eg42_tv.c src/wubu_tv_accept.c
+test_eg42_tv: tools/tests/test_eg42_tv.c src/wubu_tv_accept.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-43: K4V4 quantized draft KV.
-test_eg43_draftkv: tools/test_eg43_draftkv.c src/wubu_draft_kv.c
+test_eg43_draftkv: tools/tests/test_eg43_draftkv.c src/wubu_draft_kv.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-44: sparse-attention indexer accuracy gate.
@@ -1156,483 +1156,483 @@ bench-iq2xs:
 gguf_roles: tools/gguf_roles.c src/quant/gguf_reader.c src/wubu_wall.c src/quant/quantized_dot_generic.c src/quant/wubu_iq_c11.c src/quant/wubu_dequant_fp4.c
 	$(CC) $(CFLAGS) -I include -I src -I llama -o $@ tools/gguf_roles.c src/quant/gguf_reader.c src/wubu_wall.c src/quant/quantized_dot_generic.c src/quant/wubu_iq_c11.c src/quant/wubu_dequant_fp4.c -lm
 
-bench_f16_converters: tools/bench_f16_converters.c include/wubu_f16_bits.h
-	$(CC) $(CFLAGS) -o $@ tools/bench_f16_converters.c -lm
+bench_f16_converters: tools/bench/bench_f16_converters.c include/wubu_f16_bits.h
+	$(CC) $(CFLAGS) -o $@ tools/bench/bench_f16_converters.c -lm
 	@./$@
 
-test_eg44_indexer: tools/test_eg44_indexer.c src/wubu_sparse_indexer.c
+test_eg44_indexer: tools/tests/test_eg44_indexer.c src/wubu_sparse_indexer.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # --- EG gates that existed as sources but had no build rule (found by a 135-gate sweep: 17 could not be built
 # at all). A gate that cannot be built is not a gate, whatever its evidence row says. Deps follow the pattern of
 # the EG-111/113/114 rules: the kernel module, the reader that supplies tensors, and the generic quantiser.
-test_eg115_cuda_matvec: tools/test_eg115_cuda_matvec.c src/quant/wubu_vecdot_iq.c src/quant/wubu_vecdot_q3_k.c src/quant/wubu_vecdot_q4_0.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/wubu_dequant_fp4.c
+test_eg115_cuda_matvec: tools/tests/test_eg115_cuda_matvec.c src/quant/wubu_vecdot_iq.c src/quant/wubu_vecdot_q3_k.c src/quant/wubu_vecdot_q4_0.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/wubu_dequant_fp4.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_eg116_iq4xs: tools/test_eg116_iq4xs.c src/quant/wubu_vecdot_iq4xs.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/wubu_dequant_fp4.c
+test_eg116_iq4xs: tools/tests/test_eg116_iq4xs.c src/quant/wubu_vecdot_iq4xs.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/wubu_dequant_fp4.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_eg117_iq2xs: tools/test_eg117_iq2xs.c src/quant/wubu_vecdot_iq2xs.c src/quant/wubu_vecdot_iq2xs_kernels.c src/quant/wubu_iq_c11.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/wubu_dequant_fp4.c
+test_eg117_iq2xs: tools/tests/test_eg117_iq2xs.c src/quant/wubu_vecdot_iq2xs.c src/quant/wubu_vecdot_iq2xs_kernels.c src/quant/wubu_iq_c11.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/wubu_dequant_fp4.c
 	$(CC) $(CFLAGS) -Illama -o $@ $^ $(LDFLAGS)
 
-test_eg118_inkling_meta: tools/test_eg118_inkling_meta.c legacy/inkling2-cpu/wubu_inkling2_meta.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/wubu_dequant_fp4.c
+test_eg118_inkling_meta: tools/tests/test_eg118_inkling_meta.c legacy/inkling2-cpu/wubu_inkling2_meta.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/wubu_dequant_fp4.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_eg119_fp4_upstream: tools/test_eg119_fp4_upstream.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/wubu_iq_c11.c src/quant/quantized_dot_generic.c src/wubu_wall.c
+test_eg119_fp4_upstream: tools/tests/test_eg119_fp4_upstream.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/wubu_iq_c11.c src/quant/quantized_dot_generic.c src/wubu_wall.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_eg120_iq3_xxs: tools/test_eg120_iq3_xxs.c src/quant/wubu_vecdot_iq3_xxs.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/wubu_dequant_fp4.c
+test_eg120_iq3_xxs: tools/tests/test_eg120_iq3_xxs.c src/quant/wubu_vecdot_iq3_xxs.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/wubu_dequant_fp4.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_eg121_iq4_xs: tools/test_eg121_iq4_xs.c src/quant/wubu_vecdot_iq4_xs.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/wubu_dequant_fp4.c
+test_eg121_iq4_xs: tools/tests/test_eg121_iq4_xs.c src/quant/wubu_vecdot_iq4_xs.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/wubu_dequant_fp4.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_eg122_cuda_iq_new: tools/test_eg122_cuda_iq_new.c src/quant/wubu_vecdot_iq3_xxs.c src/quant/wubu_vecdot_iq4_xs.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/wubu_dequant_fp4.c
+test_eg122_cuda_iq_new: tools/tests/test_eg122_cuda_iq_new.c src/quant/wubu_vecdot_iq3_xxs.c src/quant/wubu_vecdot_iq4_xs.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/wubu_dequant_fp4.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_eg123_layer_kernels: tools/test_eg123_layer_kernels.c
+test_eg123_layer_kernels: tools/tests/test_eg123_layer_kernels.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_eg124_attn_half: tools/test_eg124_attn_half.c src/quant/wubu_vecdot_iq.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/wubu_dequant_fp4.c
+test_eg124_attn_half: tools/tests/test_eg124_attn_half.c src/quant/wubu_vecdot_iq.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/wubu_dequant_fp4.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_eg126_attn_dev: tools/test_eg126_attn_dev.c
+test_eg126_attn_dev: tools/tests/test_eg126_attn_dev.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_eg127_q8k: tools/test_eg127_q8k.c
+test_eg127_q8k: tools/tests/test_eg127_q8k.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_eg128_expf: tools/test_eg128_expf.c
+test_eg128_expf: tools/tests/test_eg128_expf.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-45a: low-rank key approximation.
-test_eg45_lowrank: tools/test_eg45_lowrank.c src/wubu_lowrank_kv.c
+test_eg45_lowrank: tools/tests/test_eg45_lowrank.c src/wubu_lowrank_kv.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-101: SQ build agreement/KL gate.
-test_eg101_sq_agreement: tools/test_eg101_sq_agreement.c src/wubu_sq_agreement.c
+test_eg101_sq_agreement: tools/tests/test_eg101_sq_agreement.c src/wubu_sq_agreement.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-102: MX8 block microscaling.
-test_eg102_mx8: tools/test_eg102_mx8.c src/wubu_mx8.c
+test_eg102_mx8: tools/tests/test_eg102_mx8.c src/wubu_mx8.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-103: zero-logits D2H handoff.
-test_eg103_zero_logits: tools/test_eg103_zero_logits.c src/wubu_zero_logits.c
+test_eg103_zero_logits: tools/tests/test_eg103_zero_logits.c src/wubu_zero_logits.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-104: W=4 Markov beam-tree branch selection.
-test_eg104_markov_tree: tools/test_eg104_markov_tree.c src/wubu_markov_w4.c src/wubu_tree_verify.c
+test_eg104_markov_tree: tools/tests/test_eg104_markov_tree.c src/wubu_markov_w4.c src/wubu_tree_verify.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-47: INT8 host-tier KV row-local record.
-test_eg47_hostkv: tools/test_eg47_hostkv.c src/wubu_hostkv.c
+test_eg47_hostkv: tools/tests/test_eg47_hostkv.c src/wubu_hostkv.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-48: nested W4 draft inside W8 target.
-test_eg48_bitnest: tools/test_eg48_bitnest.c src/wubu_bitnest.c
+test_eg48_bitnest: tools/tests/test_eg48_bitnest.c src/wubu_bitnest.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-49: progressive KV code: 8-bit store / 4-bit fetch.
-test_eg49_readkv: tools/test_eg49_readkv.c src/wubu_readkv.c
+test_eg49_readkv: tools/tests/test_eg49_readkv.c src/wubu_readkv.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-50: concurrent SSD expert reads + async H2D.
-test_eg50_ssdexpert: tools/test_eg50_ssdexpert.c src/wubu_ssd_expert.c
+test_eg50_ssdexpert: tools/tests/test_eg50_ssdexpert.c src/wubu_ssd_expert.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-52: sequence-model expert residency.
-test_eg52_seqmoe: tools/test_eg52_seqmoe.c src/moe/wubu_seqmoe.c
+test_eg52_seqmoe: tools/tests/test_eg52_seqmoe.c src/moe/wubu_seqmoe.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-51: SPICE confidence routing + accuracy-gated surrogate.
-test_eg51_spice: tools/test_eg51_spice.c src/wubu_spice.c
+test_eg51_spice: tools/tests/test_eg51_spice.c src/wubu_spice.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-53: RocketKV training-free prompt-KV eviction.
-test_eg53_rocketkv: tools/test_eg53_rocketkv.c src/wubu_rocketkv.c
+test_eg53_rocketkv: tools/tests/test_eg53_rocketkv.c src/wubu_rocketkv.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-54: block-sparse proxy routes.
-test_eg54_proxy: tools/test_eg54_proxy.c src/wubu_proxy_route.c
+test_eg54_proxy: tools/tests/test_eg54_proxy.c src/wubu_proxy_route.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-55: UNO gated-LoRA drafter + lossless Psi-Spec sampling.
-test_eg55_uno: tools/test_eg55_uno.c src/wubu_uno.c
+test_eg55_uno: tools/tests/test_eg55_uno.c src/wubu_uno.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-56: DFlash block-diffusion drafting.
-test_eg56_dflash: tools/test_eg56_dflash.c src/wubu_dflash.c
+test_eg56_dflash: tools/tests/test_eg56_dflash.c src/wubu_dflash.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-57: FR-Spec frequency-ranked draft head.
-test_eg57_frspec: tools/test_eg57_frspec.c src/wubu_frspec.c
+test_eg57_frspec: tools/tests/test_eg57_frspec.c src/wubu_frspec.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-58: SpecPrefill draft-attention prompt compression.
-test_eg58_specprefill: tools/test_eg58_specprefill.c src/wubu_specprefill.c
+test_eg58_specprefill: tools/tests/test_eg58_specprefill.c src/wubu_specprefill.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-59: online speculative decoding.
-test_eg59_online: tools/test_eg59_online.c src/wubu_online_sd.c
+test_eg59_online: tools/tests/test_eg59_online.c src/wubu_online_sd.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-60: LayerSkip layer dropout + exit-cache remainder.
-test_eg60_layerskip: tools/test_eg60_layerskip.c src/wubu_layerskip.c
+test_eg60_layerskip: tools/tests/test_eg60_layerskip.c src/wubu_layerskip.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-61: block verification with distribution-exact correction.
-test_eg61_blockverify: tools/test_eg61_blockverify.c src/wubu_blockverify.c
+test_eg61_blockverify: tools/tests/test_eg61_blockverify.c src/wubu_blockverify.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-62: DSpark correction/confidence/budget.
-test_eg62_dspark: tools/test_eg62_dspark.c src/wubu_dspark.c
+test_eg62_dspark: tools/tests/test_eg62_dspark.c src/wubu_dspark.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-63: SpecQuant precision routing.
-test_eg63_specquant: tools/test_eg63_specquant.c src/quant/wubu_specquant.c
+test_eg63_specquant: tools/tests/test_eg63_specquant.c src/quant/wubu_specquant.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-64: MemSpec memory-aware draft scheduling.
-test_eg64_memspec: tools/test_eg64_memspec.c src/wubu_memspec.c
+test_eg64_memspec: tools/tests/test_eg64_memspec.c src/wubu_memspec.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-65: LeanStream partial-result streaming.
-test_eg65_leanstream: tools/test_eg65_leanstream.c src/wubu_leanstream.c
+test_eg65_leanstream: tools/tests/test_eg65_leanstream.c src/wubu_leanstream.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-66a: TensorFold disk prefix snapshot round-trip.
-test_eg66_tensorfold: tools/test_eg66_tensorfold.c src/wubu_tensorfold.c
+test_eg66_tensorfold: tools/tests/test_eg66_tensorfold.c src/wubu_tensorfold.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-67: titan-engine tiered expert planning.
-test_eg67_titan: tools/test_eg67_titan.c src/wubu_titan.c
+test_eg67_titan: tools/tests/test_eg67_titan.c src/wubu_titan.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-68: Strata host/launch/split-KV gate.
-test_eg68_strata: tools/test_eg68_strata.c src/wubu_strata.c
+test_eg68_strata: tools/tests/test_eg68_strata.c src/wubu_strata.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-87: expected-value speculative depth gate.
-test_eg87_ev_depth: tools/test_eg87_ev_depth.c src/wubu_ev_depth.c
+test_eg87_ev_depth: tools/tests/test_eg87_ev_depth.c src/wubu_ev_depth.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-88: adaptive candidate length gate.
-test_eg88_adapt_len: tools/test_eg88_adapt_len.c src/wubu_adapt_len.c
+test_eg88_adapt_len: tools/tests/test_eg88_adapt_len.c src/wubu_adapt_len.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-91: pointer-jumping tree acceptance gate.
-test_eg91_tree_accept: tools/test_eg91_tree_accept.c src/wubu_tree_accept.c
+test_eg91_tree_accept: tools/tests/test_eg91_tree_accept.c src/wubu_tree_accept.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-95: closed-loop prefetch depth gate.
-test_eg95_prefetch_feedback: tools/test_eg95_prefetch_feedback.c src/wubu_prefetch_feedback.c
+test_eg95_prefetch_feedback: tools/tests/test_eg95_prefetch_feedback.c src/wubu_prefetch_feedback.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-97: overflow-class memory margin gate.
-test_eg97_reclaim_margin: tools/test_eg97_reclaim_margin.c src/wubu_reclaim_margin.c
+test_eg97_reclaim_margin: tools/tests/test_eg97_reclaim_margin.c src/wubu_reclaim_margin.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-69: checkpoint+input-buffer SSM rollback gate.
-test_eg69_replayssm: tools/test_eg69_replayssm.c src/wubu_replay_ssm.c
+test_eg69_replayssm: tools/tests/test_eg69_replayssm.c src/wubu_replay_ssm.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-89: position-keyed exponential-race sampling gate.
-test_eg89_keyed_sample: tools/test_eg89_keyed_sample.c src/wubu_keyed_sample.c
+test_eg89_keyed_sample: tools/tests/test_eg89_keyed_sample.c src/wubu_keyed_sample.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-94: empirical tree-ordering acceptance table gate.
-test_eg94_accept_table: tools/test_eg94_accept_table.c src/wubu_accept_table.c
+test_eg94_accept_table: tools/tests/test_eg94_accept_table.c src/wubu_accept_table.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-92: two-level quantized pre-verify then exact commit gate.
-test_eg92_two_level_verify: tools/test_eg92_two_level_verify.c src/wubu_two_level_verify.c
+test_eg92_two_level_verify: tools/tests/test_eg92_two_level_verify.c src/wubu_two_level_verify.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-93: bounded-checkpoint KV prefix rollback gate.
-test_eg93_kv_rollback: tools/test_eg93_kv_rollback.c src/kv/wubu_kv_rollback.c
+test_eg93_kv_rollback: tools/tests/test_eg93_kv_rollback.c src/kv/wubu_kv_rollback.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-96: cross-layer early expert read gate.
-test_eg96_early_expert: tools/test_eg96_early_expert.c src/wubu_early_expert.c
+test_eg96_early_expert: tools/tests/test_eg96_early_expert.c src/wubu_early_expert.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-98: batched expert H2D upload gate.
-test_eg98_batch_h2d: tools/test_eg98_batch_h2d.c src/wubu_batch_h2d.c
+test_eg98_batch_h2d: tools/tests/test_eg98_batch_h2d.c src/wubu_batch_h2d.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-100: measured layer probe pricing gate.
-test_eg100_layer_probe: tools/test_eg100_layer_probe.c src/wubu_layer_probe.c
+test_eg100_layer_probe: tools/tests/test_eg100_layer_probe.c src/wubu_layer_probe.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-70: output-exactness certificate gate.
-test_eg70_cert: tools/test_eg70_cert.c src/wubu_exact_cert.c
+test_eg70_cert: tools/tests/test_eg70_cert.c src/wubu_exact_cert.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-90: EAGLE-2 confidence-shaped dynamic tree gate.
-test_eg90_dynamic_tree: tools/test_eg90_dynamic_tree.c src/wubu_dynamic_tree.c
+test_eg90_dynamic_tree: tools/tests/test_eg90_dynamic_tree.c src/wubu_dynamic_tree.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-99: content-addressed conversation blocks gate.
-test_eg99_conv_blocks: tools/test_eg99_conv_blocks.c src/wubu_conv_store.c
+test_eg99_conv_blocks: tools/tests/test_eg99_conv_blocks.c src/wubu_conv_store.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-34: typical-p + watermark logits processors gate.
-test_eg34_logits: tools/test_eg34_logits.c src/wubu_logits_proc.c
+test_eg34_logits: tools/tests/test_eg34_logits.c src/wubu_logits_proc.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-71: shared rolling-hash n-gram pool gate.
-test_eg71_ngram_pool: tools/test_eg71_ngram_pool.c src/wubu_ngram_pool.c
+test_eg71_ngram_pool: tools/tests/test_eg71_ngram_pool.c src/wubu_ngram_pool.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-72: k4v n-gram map gate.
-test_eg72_ngram_map: tools/test_eg72_ngram_map.c src/wubu_ngram_map.c
+test_eg72_ngram_map: tools/tests/test_eg72_ngram_map.c src/wubu_ngram_map.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-74: candidate selector with p-min cut gate.
-test_eg74_selector: tools/test_eg74_selector.c src/wubu_candidate_selector.c
+test_eg74_selector: tools/tests/test_eg74_selector.c src/wubu_candidate_selector.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-76: cross-layer DSA index reuse gate.
-test_eg76_index_reuse: tools/test_eg76_index_reuse.c src/wubu_index_reuse.c
+test_eg76_index_reuse: tools/tests/test_eg76_index_reuse.c src/wubu_index_reuse.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-78: constant novice expert substitution gate.
-test_eg78_expert_sub: tools/test_eg78_expert_sub.c src/moe/wubu_expert_sub.c
+test_eg78_expert_sub: tools/tests/test_eg78_expert_sub.c src/moe/wubu_expert_sub.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-80: entropy-gated rejection deferral gate.
-test_eg80_fly: tools/test_eg80_fly.c src/wubu_fly_defer.c
+test_eg80_fly: tools/tests/test_eg80_fly.c src/wubu_fly_defer.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-83: POD split-K workspace and aux reuse gate.
-test_eg83_pod_plan: tools/test_eg83_pod_plan.c src/wubu_pod_plan.c
+test_eg83_pod_plan: tools/tests/test_eg83_pod_plan.c src/wubu_pod_plan.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-82: Engram conditional-memory gate.
-test_eg82_engram: tools/test_eg82_engram.c src/wubu_cond_mem.c
+test_eg82_engram: tools/tests/test_eg82_engram.c src/wubu_cond_mem.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-85: stateless Sylvester-Hadamard rotation gate (existing module).
-test_eg85_hadamard: tools/test_eg85_hadamard.c src/wubu_hadamard.c
+test_eg85_hadamard: tools/tests/test_eg85_hadamard.c src/wubu_hadamard.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-84: AWQ uint4 group scale/zero-point gate.
-test_eg84_awq: tools/test_eg84_awq.c src/wubu_awq.c
+test_eg84_awq: tools/tests/test_eg84_awq.c src/wubu_awq.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-79: Stream-K partition and partial-sum fixup gate.
-test_eg79_streamk: tools/test_eg79_streamk.c src/wubu_streamk.c
+test_eg79_streamk: tools/tests/test_eg79_streamk.c src/wubu_streamk.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-77: V-residual attention gate.
-test_eg77_vc_attn: tools/test_eg77_vc_attn.c src/wubu_vc_attn.c
+test_eg77_vc_attn: tools/tests/test_eg77_vc_attn.c src/wubu_vc_attn.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-81: checkpoint-native shared-KV drafting gate.
-test_eg81_dfly: tools/test_eg81_dfly.c src/wubu_dfly.c
+test_eg81_dfly: tools/tests/test_eg81_dfly.c src/wubu_dfly.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-75: sparse-KV retrieval lifecycle gate.
-test_eg75_sparse_retrieve: tools/test_eg75_sparse_retrieve.c src/wubu_sparse_retrieve.c
+test_eg75_sparse_retrieve: tools/tests/test_eg75_sparse_retrieve.c src/wubu_sparse_retrieve.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-73: suffix decoding from finished-request corpus gate.
-test_eg73_suffix_spec: tools/test_eg73_suffix_spec.c src/wubu_suffix_spec.c
+test_eg73_suffix_spec: tools/tests/test_eg73_suffix_spec.c src/wubu_suffix_spec.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-25b: token recycling from verified chains.
-test_eg25_recycle: tools/test_eg25_recycle.c src/wubu_token_recycle.c
+test_eg25_recycle: tools/tests/test_eg25_recycle.c src/wubu_token_recycle.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-36b: MoE expert LRFU/ClassLRU cache gate.
-test_eg36_expert_cache: tools/test_eg36_expert_cache.c src/moe/wubu_expert_cache.c
+test_eg36_expert_cache: tools/tests/test_eg36_expert_cache.c src/moe/wubu_expert_cache.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-25c: DAG verification of shared draft prefixes.
-test_eg25_dag_verify: tools/test_eg25_dag_verify.c src/wubu_dag_verify.c
+test_eg25_dag_verify: tools/tests/test_eg25_dag_verify.c src/wubu_dag_verify.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-25d: relaxed speculative verification gate.
-test_eg25_relaxed: tools/test_eg25_relaxed.c src/wubu_relaxed_verify.c
+test_eg25_relaxed: tools/tests/test_eg25_relaxed.c src/wubu_relaxed_verify.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-32b: long-lived compact session gate.
-test_eg32_compact_session: tools/test_eg32_compact_session.c src/wubu_compact_session.c
+test_eg32_compact_session: tools/tests/test_eg32_compact_session.c src/wubu_compact_session.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-39b: model surgery planner gate.
-test_eg39_surgery: tools/test_eg39_surgery.c src/wubu_model_surgery.c
+test_eg39_surgery: tools/tests/test_eg39_surgery.c src/wubu_model_surgery.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-45b: variable-bit packed VQ gate.
-test_eg45_varbit_vq: tools/test_eg45_varbit_vq.c src/wubu_varbit_vq.c
+test_eg45_varbit_vq: tools/tests/test_eg45_varbit_vq.c src/wubu_varbit_vq.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-44b: GQA grouping for sparse index gate.
-test_eg44_gqa_index: tools/test_eg44_gqa_index.c src/wubu_gqa_index.c
+test_eg44_gqa_index: tools/tests/test_eg44_gqa_index.c src/wubu_gqa_index.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-45c: coordinated expert layer staging gate.
-test_eg45_expert_stage: tools/test_eg45_expert_stage.c src/moe/wubu_expert_stage.c
+test_eg45_expert_stage: tools/tests/test_eg45_expert_stage.c src/moe/wubu_expert_stage.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-66c: AOT kernel pack selector gate.
-test_eg66_aot_pack: tools/test_eg66_aot_pack.c src/wubu_aot_pack.c
+test_eg66_aot_pack: tools/tests/test_eg66_aot_pack.c src/wubu_aot_pack.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-66b: adaptive draft cap gate.
-test_eg66_adaptive_cap: tools/test_eg66_adaptive_cap.c src/wubu_adaptive_cap.c
+test_eg66_adaptive_cap: tools/tests/test_eg66_adaptive_cap.c src/wubu_adaptive_cap.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-66d: kv8 INT8 K/V codec gate.
-test_eg66_kv8: tools/test_eg66_kv8.c src/kv/wubu_kv8.c
+test_eg66_kv8: tools/tests/test_eg66_kv8.c src/kv/wubu_kv8.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-39c: adaptive agent speculation gate.
-test_eg39_agent_spec: tools/test_eg39_agent_spec.c src/wubu_agent_spec.c
+test_eg39_agent_spec: tools/tests/test_eg39_agent_spec.c src/wubu_agent_spec.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-25e: SpecTr candidate mass selection gate.
-test_eg25_spectr: tools/test_eg25_spectr.c src/wubu_spectr_select.c
+test_eg25_spectr: tools/tests/test_eg25_spectr.c src/wubu_spectr_select.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-105: loop-aware expert placement gate.
-test_eg105_loop_place: tools/test_eg105_loop_place.c src/wubu_loop_place.c
+test_eg105_loop_place: tools/tests/test_eg105_loop_place.c src/wubu_loop_place.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-106: benchmark statistics gate.
-test_eg106_bench_stats: tools/test_eg106_bench_stats.c src/wubu_bench_stats.c
+test_eg106_bench_stats: tools/tests/test_eg106_bench_stats.c src/wubu_bench_stats.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-107: contiguous virtual KV + demand physical mapping gate.
-test_eg107_virt_kv: tools/test_eg107_virt_kv.c src/wubu_virt_kv.c
+test_eg107_virt_kv: tools/tests/test_eg107_virt_kv.c src/wubu_virt_kv.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-108: LMCache-style KV connector gate.
-test_eg108_kv_connector: tools/test_eg108_kv_connector.c src/kv/wubu_kv_connector.c
+test_eg108_kv_connector: tools/tests/test_eg108_kv_connector.c src/kv/wubu_kv_connector.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-109: table-free E4M3 arithmetic decode gate.
-test_eg114_q3_k: tools/test_eg114_q3_k.c src/quant/wubu_vecdot_q3_k.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/wubu_dequant_fp4.c
+test_eg114_q3_k: tools/tests/test_eg114_q3_k.c src/quant/wubu_vecdot_q3_k.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/wubu_dequant_fp4.c
 	$(CC) $(CFLAGS) -o $@ $^ -lm
 
-test_eg113_q4_0: tools/test_eg113_q4_0.c src/quant/wubu_vecdot_q4_0.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/wubu_dequant_fp4.c
+test_eg113_q4_0: tools/tests/test_eg113_q4_0.c src/quant/wubu_vecdot_q4_0.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/wubu_dequant_fp4.c
 	$(CC) $(CFLAGS) -o $@ $^ -lm
 
-test_eg111_iq_fused: tools/test_eg111_iq_fused.c src/quant/wubu_vecdot_iq.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/wubu_dequant_fp4.c
+test_eg111_iq_fused: tools/tests/test_eg111_iq_fused.c src/quant/wubu_vecdot_iq.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/wubu_dequant_fp4.c
 	$(CC) $(CFLAGS) -o $@ $^ -lm
 
-test_eg110_residency: tools/test_eg110_residency.c src/wubu_residency.c
+test_eg110_residency: tools/tests/test_eg110_residency.c src/wubu_residency.c
 	$(CC) $(CFLAGS) -o $@ $^ -lm
 
-test_eg109_fp8_shift: tools/test_eg109_fp8_shift.c src/wubu_fp8_shift.c
+test_eg109_fp8_shift: tools/tests/test_eg109_fp8_shift.c src/wubu_fp8_shift.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-12: composable sampler chain.
-test_eg12_sampler: tools/test_eg12_sampler.c src/wubu_sampler_chain.c
+test_eg12_sampler: tools/tests/test_eg12_sampler.c src/wubu_sampler_chain.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-11: grammar automaton with batched masks and jump-forward.
-test_eg11_grammar: tools/test_eg11_grammar.c src/wubu_grammar_fsm.c
+test_eg11_grammar: tools/tests/test_eg11_grammar.c src/wubu_grammar_fsm.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-10: shared admission validator with token budget.
-test_eg10_admit: tools/test_eg10_admit.c src/wubu_admission.c
+test_eg10_admit: tools/tests/test_eg10_admit.c src/wubu_admission.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-09: overlapping scheduler with a one-step deferred result queue.
-test_eg09_overlap: tools/test_eg09_overlap.c src/wubu_overlap_sched.c
+test_eg09_overlap: tools/tests/test_eg09_overlap.c src/wubu_overlap_sched.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-08: RadixAttention-style prefix tree with LRU eviction.
-test_eg08_radix: tools/test_eg08_radix.c src/wubu_radix_cache.c
+test_eg08_radix: tools/tests/test_eg08_radix.c src/wubu_radix_cache.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-07: SSD sliding-window row reuse with coalesced reads.
-test_eg07_row_reuse: tools/test_eg07_row_reuse.c src/wubu_ssd_row_reuse.c
+test_eg07_row_reuse: tools/tests/test_eg07_row_reuse.c src/wubu_ssd_row_reuse.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-06: FlexGen-style placement solver + zigzag schedule.
-test_eg06_plan: tools/test_eg06_plan.c src/wubu_offload_plan.c
+test_eg06_plan: tools/tests/test_eg06_plan.c src/wubu_offload_plan.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-05: neuron-cluster predictor + cluster I/O accounting.
-test_eg05_neuron: tools/test_eg05_neuron.c src/wubu_neuron_cluster.c
+test_eg05_neuron: tools/tests/test_eg05_neuron.c src/wubu_neuron_cluster.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-04: attention sinks pin the first N KV positions in SWA reclaim.
-test_eg04_attention_sink: tools/test_eg04_attention_sink.c src/wubu_swa_reclaim.c
+test_eg04_attention_sink: tools/tests/test_eg04_attention_sink.c src/wubu_swa_reclaim.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-03: metadata-first VRAM planner.
-test_eg03_vram_plan: tools/test_eg03_vram_plan.c src/wubu_vram_plan.c
+test_eg03_vram_plan: tools/tests/test_eg03_vram_plan.c src/wubu_vram_plan.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-02: GGUF tokenizer metadata completeness. Fixture generated by
 # tools/make_tok_meta_fixture.py; gate runs from the repo root.
-test_eg02_tok_meta: tools/test_eg02_tok_meta.c src/wubu_gguf_tokenizer.c
+test_eg02_tok_meta: tools/tests/test_eg02_tok_meta.c src/wubu_gguf_tokenizer.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # Engine aggregation gates: vLLM-style iteration-level batching and
 # SGLang-style cross-request prefix KV reuse. Sources are listed directly so
 # the gate does not depend on an implicit object rule.
-test_contbatch: tools/test_continuous_batching.c src/wubu_scheduler.c src/wubu_continuous_batching.c src/wubu_contbatch.c src/wubu_paged_kv.c src/wubu_prefix_cache.c
+test_contbatch: tools/tests/test_continuous_batching.c src/wubu_scheduler.c src/wubu_continuous_batching.c src/wubu_contbatch.c src/wubu_paged_kv.c src/wubu_prefix_cache.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_prefix_reuse: tools/test_prefix_reuse.c src/wubu_prefix_cache.c
+test_prefix_reuse: tools/tests/test_prefix_reuse.c src/wubu_prefix_cache.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_harness_bandit: tools/test_harness_bandit.c src/wubu_harness_bandit.o
+test_harness_bandit: tools/tests/test_harness_bandit.c src/wubu_harness_bandit.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_ttc_budget: tools/test_ttc_budget.c src/wubu_ttc_budget.o
+test_ttc_budget: tools/tests/test_ttc_budget.c src/wubu_ttc_budget.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_kv_alloc_exact: tools/test_kv_alloc_exact.c src/kv/wubu_kv_exact.o
+test_kv_alloc_exact: tools/tests/test_kv_alloc_exact.c src/kv/wubu_kv_exact.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_swa_reclaim: tools/test_swa_reclaim.c src/wubu_swa_reclaim.o
+test_swa_reclaim: tools/tests/test_swa_reclaim.c src/wubu_swa_reclaim.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_spec_budget: tools/test_spec_budget.c src/wubu_spec_budget.o
+test_spec_budget: tools/tests/test_spec_budget.c src/wubu_spec_budget.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_spec_seed: tools/test_spec_seed.c src/wubu_spec_seed.o
+test_spec_seed: tools/tests/test_spec_seed.c src/wubu_spec_seed.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_spec_constrained: tools/test_spec_constrained.c src/wubu_spec_constrained.o
+test_spec_constrained: tools/tests/test_spec_constrained.c src/wubu_spec_constrained.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_kernel_identity: tools/test_kernel_identity.c src/wubu_kernel_spec.o
+test_kernel_identity: tools/tests/test_kernel_identity.c src/wubu_kernel_spec.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_kv_qfmt: tools/test_kv_qfmt.c src/kv/wubu_kv_qfmt.o
+test_kv_qfmt: tools/tests/test_kv_qfmt.c src/kv/wubu_kv_qfmt.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_kv_fetch: tools/test_kv_fetch.c src/kv/wubu_kv_fetch.o
+test_kv_fetch: tools/tests/test_kv_fetch.c src/kv/wubu_kv_fetch.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_simd_quant: tools/test_simd_quant.c src/quant/wubu_simd_quant.o
+test_simd_quant: tools/tests/test_simd_quant.c src/quant/wubu_simd_quant.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_diffusion_sampler: tools/test_diffusion_sampler.c src/wubu_diff_sampler.o
+test_diffusion_sampler: tools/tests/test_diffusion_sampler.c src/wubu_diff_sampler.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_state_version: tools/test_state_version.c src/wubu_state_version.o
+test_state_version: tools/tests/test_state_version.c src/wubu_state_version.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_gemma4_gpu: tools/test_gemma4.c $(MODEL_OBJ) src/wubu_gemma4_model.o src/gpu_gemma4_forward.o src/gpu_quant_matmul.o src/gpu_quant_matmul_row_major.o src/cuda_kernels.o src/flash_attn_q4_0_opt.o src/flash_attn_q4_0_prefill_opt.o
-	$(CXX) $(CFLAGS) $(CUDA_INC) -DGPU_SUPPORT -o $@ tools/test_gemma4.c $(MODEL_OBJ) src/wubu_gemma4_model.o src/gpu_gemma4_forward.o src/gpu_quant_matmul.o src/gpu_quant_matmul_row_major.o src/cuda_kernels.o src/flash_attn_q4_0_opt.o src/flash_attn_q4_0_prefill_opt.o $(LDFLAGS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lcublas -lcudart -lstdc++
+test_gemma4_gpu: tools/tests/test_gemma4.c $(MODEL_OBJ) src/wubu_gemma4_model.o src/gpu_gemma4_forward.o src/gpu_quant_matmul.o src/gpu_quant_matmul_row_major.o src/cuda_kernels.o src/flash_attn_q4_0_opt.o src/flash_attn_q4_0_prefill_opt.o
+	$(CXX) $(CFLAGS) $(CUDA_INC) -DGPU_SUPPORT -o $@ tools/tests/test_gemma4.c $(MODEL_OBJ) src/wubu_gemma4_model.o src/gpu_gemma4_forward.o src/gpu_quant_matmul.o src/gpu_quant_matmul_row_major.o src/cuda_kernels.o src/flash_attn_q4_0_opt.o src/flash_attn_q4_0_prefill_opt.o $(LDFLAGS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lcublas -lcudart -lstdc++
 
-gen_text_gemma4: tools/gen_text_gemma4.c $(MODEL_OBJ) src/wubu_gemma4_model.o
-	$(CC) $(CFLAGS) -o $@ tools/gen_text_gemma4.c $(MODEL_OBJ) src/wubu_gemma4_model.o $(LDFLAGS)
+gen_text_gemma4: tools/gen/gen_text_gemma4.c $(MODEL_OBJ) src/wubu_gemma4_model.o
+	$(CC) $(CFLAGS) -o $@ tools/gen/gen_text_gemma4.c $(MODEL_OBJ) src/wubu_gemma4_model.o $(LDFLAGS)
 
-gen_text_gemma4_gpu: tools/gen_text_gemma4.c src/wubu_gemma4_model.o src/quant/gguf_reader.o src/quant/quantized_matmul.o src/quant/quantized_dot_generic.o src/gpu_gemma4_forward.o src/gpu_quant_matmul.o src/gpu_quant_matmul_row_major.o src/cuda_kernels.o src/flash_attn_q4_0_opt.o src/flash_attn_q4_0_prefill_opt.o
-	$(CXX) $(CFLAGS) $(CUDA_INC) -DGPU_SUPPORT -o $@ tools/gen_text_gemma4.c src/wubu_gemma4_model.o src/quant/gguf_reader.o src/quant/quantized_matmul.o src/quant/quantized_dot_generic.o src/gpu_gemma4_forward.o src/gpu_quant_matmul.o src/gpu_quant_matmul_row_major.o src/cuda_kernels.o src/flash_attn_q4_0_opt.o src/flash_attn_q4_0_prefill_opt.o $(LDFLAGS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lcublas -lcudart -lstdc++
+gen_text_gemma4_gpu: tools/gen/gen_text_gemma4.c src/wubu_gemma4_model.o src/quant/gguf_reader.o src/quant/quantized_matmul.o src/quant/quantized_dot_generic.o src/gpu_gemma4_forward.o src/gpu_quant_matmul.o src/gpu_quant_matmul_row_major.o src/cuda_kernels.o src/flash_attn_q4_0_opt.o src/flash_attn_q4_0_prefill_opt.o
+	$(CXX) $(CFLAGS) $(CUDA_INC) -DGPU_SUPPORT -o $@ tools/gen/gen_text_gemma4.c src/wubu_gemma4_model.o src/quant/gguf_reader.o src/quant/quantized_matmul.o src/quant/quantized_dot_generic.o src/gpu_gemma4_forward.o src/gpu_quant_matmul.o src/gpu_quant_matmul_row_major.o src/cuda_kernels.o src/flash_attn_q4_0_opt.o src/flash_attn_q4_0_prefill_opt.o $(LDFLAGS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lcublas -lcudart -lstdc++
 
 clean:
-	rm -f test_nested_ssm test_poincare_ssm test_poincare_gqa load_model test_model test_gpu tokenize_corpus test_moe test_moe_hyperbolic train_real bench_e2e verify_iq2s inspect_iq2s inspect_model train_backprop train_gpu test_gpu_poincare test_rsgd test_backward test_cpu_timing infer_moe infer_moe_lazy infer_unified infer_vision infer_poincare infer_vision_gpu test_256k test_kv_cache test_tst test_nested_moe_router_backward tailslayer test_iq2_dequant test_iq2_xxs_dot test_gemma4 test_gemma4_gpu gen_text_gemma4 gen_text_gemma4_gpu src/*.o tools/*.o
+	rm -f test_nested_ssm test_poincare_ssm test_poincare_gqa load_model test_model test_gpu tokenize_corpus test_moe test_moe_hyperbolic train_real bench_e2e verify_iq2s inspect_iq2s inspect_model train_backprop train_gpu test_gpu_poincare test_rsgd test_backward test_cpu_timing infer_moe infer_moe_lazy infer_unified infer_vision infer_poincare infer_vision_gpu test_256k test_kv_cache test_tst test_nested_moe_router_backward tailslayer test_iq2_dequant test_iq2_xxs_dot test_gemma4 test_gemma4_gpu gen_text_gemma4 gen_text_gemma4_gpu src/*.o tools/*.o tools/*/*.o
 
 # The float16 oracle: high/low halves combined by byte order, every rule of binary16 asserted, and the
 # gate is mutation-proven (a wrong exponent bias and swapped halves both fail it).
@@ -1653,15 +1653,15 @@ test_oracle_diff: oracle_diff_bin
 iq2_panel_gemm_probe_bin: tools/iq2_panel_gemm_probe.c src/quant/wubu_iq2_panel.c src/quant/dequant_iq2_xxs.c
 	$(CC) $(CFLAGS) -Iinclude -Isrc -Illama -o $@ $^ -lm
 
-test_iq2s_q8_bin: tools/test_iq2s_q8.c $(CORE_OBJ) src/kv/wubu_kv_nvfp4.o
-	$(CC) $(CFLAGS) -o $@ tools/test_iq2s_q8.c $(CORE_OBJ) src/kv/wubu_kv_nvfp4.o $(LDFLAGS)
+test_iq2s_q8_bin: tools/tests/test_iq2s_q8.c $(CORE_OBJ) src/kv/wubu_kv_nvfp4.o
+	$(CC) $(CFLAGS) -o $@ tools/tests/test_iq2s_q8.c $(CORE_OBJ) src/kv/wubu_kv_nvfp4.o $(LDFLAGS)
 
 .PHONY: test_iq2s_q8
 test_iq2s_q8: test_iq2s_q8_bin
 	./test_iq2s_q8_bin 64
 
-bench_dot_iq2s_bin: tools/bench_dot_iq2s.c $(CORE_OBJ)
-	$(CC) $(CFLAGS) -o $@ tools/bench_dot_iq2s.c $(CORE_OBJ) $(LDFLAGS)
+bench_dot_iq2s_bin: tools/bench/bench_dot_iq2s.c $(CORE_OBJ)
+	$(CC) $(CFLAGS) -o $@ tools/bench/bench_dot_iq2s.c $(CORE_OBJ) $(LDFLAGS)
 
 # The CUDA object had NO rule: `make build/wubu_cuda_iq2.o` answered "Nothing to be done" and "No rule to make target",
 # so edits to wubu_cuda_iq2.cu were never compiled and the engine linked a stale artifact. PTX (compute_86) is emitted
@@ -1797,181 +1797,181 @@ vk_q8_bench: tools/vk_q8_bench.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_rep
 vk_group_lane_test: tools/vk_group_lane_test.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan
 
-test_iq2_gemm_m: tools/test_iq2_gemm_m.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_iq2_gemm_m: tools/tests/test_iq2_gemm_m.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
-test_iq_np: tools/test_iq_np.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_iq_np: tools/tests/test_iq_np.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
-test_nvfp4_f32: tools/test_nvfp4_f32.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_nvfp4_f32: tools/tests/test_nvfp4_f32.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
-test_iq_guact: tools/test_iq_guact.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
-	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
-
-test_rmsnorm: tools/test_rmsnorm.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_iq_guact: tools/tests/test_iq_guact.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_router: tools/test_vk_router.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_rmsnorm: tools/tests/test_rmsnorm.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_attn: tools/test_vk_attn.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_router: tools/tests/test_vk_router.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_shortconv: tools/test_vk_shortconv.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_attn: tools/tests/test_vk_attn.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_shortconv_dyn: tools/test_vk_shortconv_dyn.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_shortconv: tools/tests/test_vk_shortconv.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_actq: tools/test_vk_actq.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_shortconv_dyn: tools/tests/test_vk_shortconv_dyn.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_graph: tools/test_vk_graph.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_actq: tools/tests/test_vk_actq.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_graph_attn: tools/test_vk_graph_attn.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_graph: tools/tests/test_vk_graph.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_l2clip: tools/test_vk_l2clip.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
-test_vk_argmax: tools/test_vk_argmax.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
-test_vk_sampler: tools/test_vk_sampler.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_graph_attn: tools/tests/test_vk_graph_attn.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
-test_vk_topk: tools/test_vk_topk.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+
+test_vk_l2clip: tools/tests/test_vk_l2clip.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_argmax: tools/tests/test_vk_argmax.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_sampler: tools/tests/test_vk_sampler.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
+test_vk_topk: tools/tests/test_vk_topk.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_attn_ring: tools/test_vk_attn_ring.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_attn_ring: tools/tests/test_vk_attn_ring.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_shortconv_ring: tools/test_vk_shortconv_ring.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_shortconv_ring: tools/tests/test_vk_shortconv_ring.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_graph_attn2: tools/test_vk_graph_attn2.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_graph_attn2: tools/tests/test_vk_graph_attn2.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_msggate: tools/test_vk_msggate.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_msggate: tools/tests/test_vk_msggate.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
-test_vk_msggate_wide: tools/test_vk_msggate_wide.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
-	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
-
-test_vk_mixattn: tools/test_vk_mixattn.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_msggate_wide: tools/tests/test_vk_msggate_wide.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_graph_ops: tools/test_vk_graph_ops.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
-test_vk_l2clip_tau: tools/test_vk_l2clip_tau.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_mixattn: tools/tests/test_vk_mixattn.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_graph_guact: tools/test_vk_graph_guact.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_graph_ops: tools/tests/test_vk_graph_ops.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_l2clip_tau: tools/tests/test_vk_l2clip_tau.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_graph_dn: tools/test_vk_graph_dn.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_graph_guact: tools/tests/test_vk_graph_guact.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_escadd: tools/test_vk_escadd.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_graph_dn: tools/tests/test_vk_graph_dn.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_graph_dynconv: tools/test_vk_graph_dynconv.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_escadd: tools/tests/test_vk_escadd.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_graph_layer: tools/test_vk_graph_layer.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_graph_dynconv: tools/tests/test_vk_graph_dynconv.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_graph_attn2x: tools/test_vk_graph_attn2x.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_graph_layer: tools/tests/test_vk_graph_layer.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_elemgate: tools/test_vk_elemgate.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_graph_attn2x: tools/tests/test_vk_graph_attn2x.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_bt_kquant: tools/test_bt_kquant.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_elemgate: tools/tests/test_vk_elemgate.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
+
+test_bt_kquant: tools/tests/test_bt_kquant.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan -fopenmp && ./$@
 
-test_matvec_pipe: tools/test_matvec_pipe.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_matvec_pipe: tools/tests/test_matvec_pipe.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan -fopenmp && ./$@
 
-test_vk_graph_prewo: tools/test_vk_graph_prewo.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_graph_prewo: tools/tests/test_vk_graph_prewo.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_graph_attnseg: tools/test_vk_graph_attnseg.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_graph_attnseg: tools/tests/test_vk_graph_attnseg.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_graph_layer2: tools/test_vk_graph_layer2.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_graph_layer2: tools/tests/test_vk_graph_layer2.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_graph_layer3: tools/test_vk_graph_layer3.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_graph_layer3: tools/tests/test_vk_graph_layer3.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_graph_moeseg: tools/test_vk_graph_moeseg.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_graph_moeseg: tools/tests/test_vk_graph_moeseg.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_graph_moeseg_devrouter: tools/test_vk_graph_moeseg_devrouter.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_graph_moeseg_devrouter: tools/tests/test_vk_graph_moeseg_devrouter.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_q20pack: tools/test_vk_q20pack.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_q20pack: tools/tests/test_vk_q20pack.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_iq_gather: tools/test_vk_iq_gather.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_iq_gather: tools/tests/test_vk_iq_gather.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_graph_dn_arena: tools/test_vk_graph_dn_arena.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_graph_dn_arena: tools/tests/test_vk_graph_dn_arena.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_graph_moeseg_nvfp4dn: tools/test_vk_graph_moeseg_nvfp4dn.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_graph_moeseg_nvfp4dn: tools/tests/test_vk_graph_moeseg_nvfp4dn.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_graph_dense_m: tools/test_vk_graph_dense_m.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_graph_dense_m: tools/tests/test_vk_graph_dense_m.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_graph_guact_iq2xxs: tools/test_vk_graph_guact_iq2xxs.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_graph_guact_iq2xxs: tools/tests/test_vk_graph_guact_iq2xxs.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_graph_guact_iq2xs: tools/test_vk_graph_guact_iq2xs.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_graph_guact_iq2xs: tools/tests/test_vk_graph_guact_iq2xs.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_graph_msgasm: tools/test_vk_graph_msgasm.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_graph_msgasm: tools/tests/test_vk_graph_msgasm.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_graph_attnseg_real: tools/test_vk_graph_attnseg_real.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_graph_attnseg_real: tools/tests/test_vk_graph_attnseg_real.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_graph_devgp: tools/test_vk_graph_devgp.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_graph_devgp: tools/tests/test_vk_graph_devgp.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_graph_prewo_dgp: tools/test_vk_graph_prewo_dgp.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_graph_prewo_dgp: tools/tests/test_vk_graph_prewo_dgp.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_graph_prewo_dgp_snap_msg: tools/test_vk_graph_prewo_dgp_snap_msg.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_graph_prewo_dgp_snap_msg: tools/tests/test_vk_graph_prewo_dgp_snap_msg.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
-test_vk_graph_prewo_relbias: tools/test_vk_graph_prewo_relbias.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_graph_prewo_relbias: tools/tests/test_vk_graph_prewo_relbias.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
-test_vk_q20arena: tools/test_vk_q20arena.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_q20arena: tools/tests/test_vk_q20arena.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
-test_vk_q20probe: tools/test_vk_q20probe.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_q20probe: tools/tests/test_vk_q20probe.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
-test_vk_cbbench: tools/test_vk_cbbench.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
-	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
-
-test_vk_graph_prewo_dgp_snap: tools/test_vk_graph_prewo_dgp_snap.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_cbbench: tools/tests/test_vk_cbbench.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_graph_convstream_dgp: tools/test_vk_graph_convstream_dgp.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_graph_prewo_dgp_snap: tools/tests/test_vk_graph_prewo_dgp_snap.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_vk_graph_convstream: tools/test_vk_graph_convstream.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+test_vk_graph_convstream_dgp: tools/tests/test_vk_graph_convstream_dgp.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
 
-test_nvfp4: tools/test_nvfp4_audit.c src/quant/wubu_dequant_fp4.c
+test_vk_graph_convstream: tools/tests/test_vk_graph_convstream.c src/wubu_vk_lane.c src/wb_hive.c src/wubu_k_repack.c src/quant/wubu_dequant_fp4.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/dequant_iq2_xxs.c src/quant/wubu_act_quant.c src/gemm/wubu_vk_gemm_i8.c src/quant/wubu_iq_c11.c
+	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -Wl,--gc-sections -lm -lpthread -ldl -lvulkan && ./$@
+
+test_nvfp4: tools/tests/test_nvfp4_audit.c src/quant/wubu_dequant_fp4.c
 	$(CC) $(CFLAGS) -Iinclude -o $@ $^ $(LDFLAGS) -lm && ./$@
 
 cm_probe: tools/cm_probe.c
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS) -lvulkan
 
-test_gemm_prefill: tools/test_gemm_prefill.c src/gemm/wubu_vk_gemm_i8.c shaders/mul_mm_i8_nv2.spv shaders/mul_mm_f16_nv2.spv
-	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_gemm_prefill.c src/gemm/wubu_vk_gemm_i8.c $(LDFLAGS) -lvulkan
+test_gemm_prefill: tools/tests/test_gemm_prefill.c src/gemm/wubu_vk_gemm_i8.c shaders/mul_mm_i8_nv2.spv shaders/mul_mm_f16_nv2.spv
+	$(CC) $(CFLAGS) -Iinclude -o $@ tools/tests/test_gemm_prefill.c src/gemm/wubu_vk_gemm_i8.c $(LDFLAGS) -lvulkan
 
-test_gemm_i8bs: tools/test_gemm_i8bs.c shaders/mul_mm_i8bs_nv2.spv
-	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_gemm_i8bs.c $(LDFLAGS) -lvulkan -lm
+test_gemm_i8bs: tools/tests/test_gemm_i8bs.c shaders/mul_mm_i8bs_nv2.spv
+	$(CC) $(CFLAGS) -Iinclude -o $@ tools/tests/test_gemm_i8bs.c $(LDFLAGS) -lvulkan -lm
 
-bench_gemm_nv2: tools/bench_gemm_nv2.c src/gemm/wubu_vk_gemm_i8.c shaders/mul_mm_i8_nv2.spv shaders/mul_mm_f16_nv2.spv
-	$(CC) $(CFLAGS) -Iinclude -o $@ tools/bench_gemm_nv2.c src/gemm/wubu_vk_gemm_i8.c $(LDFLAGS) -lvulkan
+bench_gemm_nv2: tools/bench/bench_gemm_nv2.c src/gemm/wubu_vk_gemm_i8.c shaders/mul_mm_i8_nv2.spv shaders/mul_mm_f16_nv2.spv
+	$(CC) $(CFLAGS) -Iinclude -o $@ tools/bench/bench_gemm_nv2.c src/gemm/wubu_vk_gemm_i8.c $(LDFLAGS) -lvulkan
 
 shaders/mul_mm_i8bs_nv2.spv: shaders/mul_mm_i8bs_nv2.comp
 	glslangValidator -V --target-env vulkan1.3 $< -o $@
@@ -1982,9 +1982,9 @@ gemm_i8_test: tools/gemm_i8_test.c src/gemm/wubu_vk_gemm_i8.c shaders/mul_mm_i8.
 shaders/mul_mm_i8.spv: shaders/mul_mm_i8.comp
 	glslangValidator -V --target-env vulkan1.3 $< -o $@
 
-test_kv_dualslot: tools/test_kv_dualslot.c src/kv/wubu_kv_dualslot.c include/wubu_kv_dualslot.h
-	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_dualslot.c src/kv/wubu_kv_dualslot.c -lm
-test_kv_snap: tools/test_kv_snap.c src/quant/wubu_iq2_panel.c src/quant/wubu_q8_dot.c src/wubu_vk_lane.c src/wb_hive.c legacy/inkling2-cpu/in2_probe.c legacy/inkling2-cpu/in2_moe.c legacy/inkling2-cpu/in2_lane.c legacy/inkling2-cpu/in2_dn.c legacy/inkling2-cpu/in2_sliding.c legacy/inkling2-cpu/in2_layer.c legacy/inkling2-cpu/in2_phase.c legacy/inkling2-cpu/in2_init.c legacy/inkling2-cpu/in2_attn.c legacy/inkling2-cpu/in2_quant.c legacy/inkling2-cpu/in2_tensor.c legacy/inkling2-cpu/in2_state.c src/wubu_k_repack.c src/quant/dequant_iq2_xxs.c src/quant/gguf_reader.c \
+test_kv_dualslot: tools/tests/test_kv_dualslot.c src/kv/wubu_kv_dualslot.c include/wubu_kv_dualslot.h
+	$(CC) $(CFLAGS) -Iinclude -o $@ tools/tests/test_kv_dualslot.c src/kv/wubu_kv_dualslot.c -lm
+test_kv_snap: tools/tests/test_kv_snap.c src/quant/wubu_iq2_panel.c src/quant/wubu_q8_dot.c src/wubu_vk_lane.c src/wb_hive.c legacy/inkling2-cpu/in2_probe.c legacy/inkling2-cpu/in2_moe.c legacy/inkling2-cpu/in2_lane.c legacy/inkling2-cpu/in2_dn.c legacy/inkling2-cpu/in2_sliding.c legacy/inkling2-cpu/in2_layer.c legacy/inkling2-cpu/in2_phase.c legacy/inkling2-cpu/in2_init.c legacy/inkling2-cpu/in2_attn.c legacy/inkling2-cpu/in2_quant.c legacy/inkling2-cpu/in2_tensor.c legacy/inkling2-cpu/in2_state.c src/wubu_k_repack.c src/quant/dequant_iq2_xxs.c src/quant/gguf_reader.c \
              src/quant/quantized_dot_generic.c \
              src/quant/quantized_matmul.c src/wubu_dims.c src/wubu_dims_gpu_stub.c \
              src/quant/wubu_act_quant.c \
@@ -2017,38 +2017,38 @@ test_kv_snap: tools/test_kv_snap.c src/quant/wubu_iq2_panel.c src/quant/wubu_q8_
              src/wubu_wall.c
 	$(CC) $(CFLAGS) -fopenmp -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -lm -lpthread -ldl -lvulkan
 
-test_kv_tiers: tools/test_kv_tiers.c src/kv/wubu_kv_tiers.c include/wubu_kv_tiers.h
-	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_tiers.c src/kv/wubu_kv_tiers.c -lm
+test_kv_tiers: tools/tests/test_kv_tiers.c src/kv/wubu_kv_tiers.c include/wubu_kv_tiers.h
+	$(CC) $(CFLAGS) -Iinclude -o $@ tools/tests/test_kv_tiers.c src/kv/wubu_kv_tiers.c -lm
 
-test_kv_ssd: tools/test_kv_ssd.c src/kv/wubu_kv_ssd.c include/wubu_kv_ssd.h
-	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_ssd.c src/kv/wubu_kv_ssd.c -lpthread
+test_kv_ssd: tools/tests/test_kv_ssd.c src/kv/wubu_kv_ssd.c include/wubu_kv_ssd.h
+	$(CC) $(CFLAGS) -Iinclude -o $@ tools/tests/test_kv_ssd.c src/kv/wubu_kv_ssd.c -lpthread
 
-test_kv_nvfp4: tools/test_kv_nvfp4.c src/kv/wubu_kv_nvfp4.c include/wubu_kv_nvfp4.h
-	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_nvfp4.c src/kv/wubu_kv_nvfp4.c -lm
-test_edit_burst: tools/test_edit_burst.c src/wubu_edit_burst.c include/wubu_edit_burst.h
-	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_edit_burst.c src/wubu_edit_burst.c -lm
+test_kv_nvfp4: tools/tests/test_kv_nvfp4.c src/kv/wubu_kv_nvfp4.c include/wubu_kv_nvfp4.h
+	$(CC) $(CFLAGS) -Iinclude -o $@ tools/tests/test_kv_nvfp4.c src/kv/wubu_kv_nvfp4.c -lm
+test_edit_burst: tools/tests/test_edit_burst.c src/wubu_edit_burst.c include/wubu_edit_burst.h
+	$(CC) $(CFLAGS) -Iinclude -o $@ tools/tests/test_edit_burst.c src/wubu_edit_burst.c -lm
 	./$@
 
-test_kv_semigroup: tools/test_kv_semigroup.c src/kv/wubu_kv_semigroup.c src/kv/wubu_kv_dualslot.c include/wubu_kv_semigroup.h include/wubu_kv_dualslot.h
-	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_semigroup.c src/kv/wubu_kv_semigroup.c src/kv/wubu_kv_dualslot.c -lm
+test_kv_semigroup: tools/tests/test_kv_semigroup.c src/kv/wubu_kv_semigroup.c src/kv/wubu_kv_dualslot.c include/wubu_kv_semigroup.h include/wubu_kv_dualslot.h
+	$(CC) $(CFLAGS) -Iinclude -o $@ tools/tests/test_kv_semigroup.c src/kv/wubu_kv_semigroup.c src/kv/wubu_kv_dualslot.c -lm
 
-test_kv_table: tools/test_kv_table.c src/kv/wubu_kv_table.c src/kv/wubu_kv_tiers.c include/wubu_kv_table.h include/wubu_kv_tiers.h
-	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_table.c src/kv/wubu_kv_table.c src/kv/wubu_kv_tiers.c -lm
+test_kv_table: tools/tests/test_kv_table.c src/kv/wubu_kv_table.c src/kv/wubu_kv_tiers.c include/wubu_kv_table.h include/wubu_kv_tiers.h
+	$(CC) $(CFLAGS) -Iinclude -o $@ tools/tests/test_kv_table.c src/kv/wubu_kv_table.c src/kv/wubu_kv_tiers.c -lm
 
-test_kv_dc: tools/test_kv_dc.c src/kv/wubu_kv_dc.c include/wubu_kv_dc.h
-	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_dc.c src/kv/wubu_kv_dc.c -lm
+test_kv_dc: tools/tests/test_kv_dc.c src/kv/wubu_kv_dc.c include/wubu_kv_dc.h
+	$(CC) $(CFLAGS) -Iinclude -o $@ tools/tests/test_kv_dc.c src/kv/wubu_kv_dc.c -lm
 
-test_kv_dc_compose: tools/test_kv_dc_compose.c src/kv/wubu_kv_dc.c include/wubu_kv_dc.h
-	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_dc_compose.c src/kv/wubu_kv_dc.c -lm
+test_kv_dc_compose: tools/tests/test_kv_dc_compose.c src/kv/wubu_kv_dc.c include/wubu_kv_dc.h
+	$(CC) $(CFLAGS) -Iinclude -o $@ tools/tests/test_kv_dc_compose.c src/kv/wubu_kv_dc.c -lm
 
-test_kv_spans: tools/test_kv_spans.c src/kv/wubu_kv_spans.c include/wubu_kv_spans.h
-	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_spans.c src/kv/wubu_kv_spans.c -lm
+test_kv_spans: tools/tests/test_kv_spans.c src/kv/wubu_kv_spans.c include/wubu_kv_spans.h
+	$(CC) $(CFLAGS) -Iinclude -o $@ tools/tests/test_kv_spans.c src/kv/wubu_kv_spans.c -lm
 
-test_kv_deltanet: tools/test_kv_deltanet.c src/kv/wubu_kv_deltanet.c include/wubu_kv_deltanet.h
-	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_deltanet.c src/kv/wubu_kv_deltanet.c -lm
+test_kv_deltanet: tools/tests/test_kv_deltanet.c src/kv/wubu_kv_deltanet.c include/wubu_kv_deltanet.h
+	$(CC) $(CFLAGS) -Iinclude -o $@ tools/tests/test_kv_deltanet.c src/kv/wubu_kv_deltanet.c -lm
 
-test_kv_hierarchy_attn: tools/test_kv_hierarchy_attn.c src/kv/wubu_kv_dc.c src/kv/wubu_kv_dualslot.c include/wubu_kv_dc.h include/wubu_kv_dualslot.h
-	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_hierarchy_attn.c src/kv/wubu_kv_dc.c src/kv/wubu_kv_dualslot.c -lm
+test_kv_hierarchy_attn: tools/tests/test_kv_hierarchy_attn.c src/kv/wubu_kv_dc.c src/kv/wubu_kv_dualslot.c include/wubu_kv_dc.h include/wubu_kv_dualslot.h
+	$(CC) $(CFLAGS) -Iinclude -o $@ tools/tests/test_kv_hierarchy_attn.c src/kv/wubu_kv_dc.c src/kv/wubu_kv_dualslot.c -lm
 
 gemm_i8_bench: tools/gemm_i8_bench.c src/gemm/wubu_vk_gemm_i8.c shaders/mul_mm_i8.spv
 	$(CC) $(CFLAGS) -Iinclude -o $@ tools/gemm_i8_bench.c src/gemm/wubu_vk_gemm_i8.c $(LDFLAGS) -lvulkan
@@ -2072,7 +2072,7 @@ vk_dispatch_probe: $(VKD_SRC) include/wubu_vk_lane.h
 # CPU STINKY: reference-side numerics only -- see src/CPU_STINKY_DO_NOT_USE_ONLY_FOR_COSINE_MARH/README.md.
 # The audit is built from this folder and exists to be the reference side of a parity/cosine comparison.
 CPU_STINKY_DIR := src/CPU_STINKY_DO_NOT_USE_ONLY_FOR_COSINE_MARH
-cpu_stinky_audit: tools/test_numerical_audit.c $(CPU_STINKY_DIR)/wubu_numerical_audit.c src/kv/wubu_kv_adaptive.c
+cpu_stinky_audit: tools/tests/test_numerical_audit.c $(CPU_STINKY_DIR)/wubu_numerical_audit.c src/kv/wubu_kv_adaptive.c
 	$(CC) $(CFLAGS) -Iinclude -o /tmp/cpu_stinky_audit $^ $(LDFLAGS)
 	/tmp/cpu_stinky_audit
 
