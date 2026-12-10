@@ -1494,7 +1494,7 @@ index 0000000..e05073d
 +} // namespace nb_detail
 +} // namespace ink2
 diff --git a/engine/src/inkling2/vulkan/ink_vk_backend.cpp b/engine/src/inkling2/vulkan/ink_vk_backend.cpp
-index 0fadd77..51719b3 100644
+index 0fadd77..49d7ef6 100644
 --- a/engine/src/inkling2/vulkan/ink_vk_backend.cpp
 +++ b/engine/src/inkling2/vulkan/ink_vk_backend.cpp
 @@ -79,11 +79,12 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
@@ -1517,7 +1517,7 @@ index 0fadd77..51719b3 100644
      };
      // sec4-array MoE pair (needs ink_moe_common prelude).
 -    static const char* kMoe[] = { "ink_moe_gu_situ", "ink_moe_dn" };
-+    static const char* kMoe[] = { "ink_moe_gu_situ", "ink_moe_dn", "ink_moe_gu_gemm", "ink_moe_dn_gemm", "ink_moe_gu_skgemm", "ink_moe_dn_skgemm" };
++    static const char* kMoe[] = { "ink_moe_gu_situ", "ink_moe_gu_sh", "ink_moe_dn", "ink_moe_gu_gemm", "ink_moe_dn_gemm", "ink_moe_gu_skgemm", "ink_moe_dn_skgemm" };
      // DSpark greedy-draft set (tree/beam4/comb/top512 variants unported - gated off).
      static const char* kDspark[] = {
          "dspark_mix_taps", "dspark_ctx_kv_store", "dspark_init_block_bf16",
@@ -2081,7 +2081,7 @@ index 994045e..89a95b5 100644
          if (!wrap_model_buffers(cx, plan_body_bytes, err)) return false;
  
 diff --git a/engine/src/inkling2/vulkan/ink_vk_runner.h b/engine/src/inkling2/vulkan/ink_vk_runner.h
-index 9e4584d..546f19c 100644
+index 9e4584d..4298203 100644
 --- a/engine/src/inkling2/vulkan/ink_vk_runner.h
 +++ b/engine/src/inkling2/vulkan/ink_vk_runner.h
 @@ -17,13 +17,19 @@
@@ -2104,10 +2104,11 @@ index 9e4584d..546f19c 100644
  #include "ink_vk_m5max_cfg.h"
  #include "ink_vk_dflash2.h"
  #include "ink_vk_vision.h"
-@@ -166,10 +172,14 @@ struct InkVulkanRunner {
+@@ -166,10 +172,15 @@ struct InkVulkanRunner {
      // prefill, M1 Max), RADV GFX1201 (+14% prefill, RX 9070) and NVIDIA (+11% prefill, RTX 5060 Ti); elsewhere these
      // alias the 4-token pipelines.
      vk::Pipeline p_moe_gu_pf, p_moe_dn_pf;
++    vk::Pipeline p_moe_gu_sh;  // shared-dequant prefill gu (ink_moe_gu_sh): dequant once per expert-row tile, stream all tokens
 +    vk::Pipeline p_moe_gu_gemm, p_moe_dn_gemm;
 +    vk::Pipeline p_moe_gu_skgemm, p_moe_dn_skgemm;
 +    bool all_sf4_ = false, all_sk_ = false;
@@ -2119,7 +2120,7 @@ index 9e4584d..546f19c 100644
      // 128 experts, top 8: an expert gets M * 8 / 128 tokens on average, so the 8-token block fills from M 128.
      static constexpr int kMoePfMinM = 128;
      vk::Pipeline p_moe_gu_sf4, p_moe_dn_sf4, p_moe_gu_mx8, p_moe_dn_mx8;
-@@ -257,7 +267,109 @@ struct InkVulkanRunner {
+@@ -257,7 +268,109 @@ struct InkVulkanRunner {
      vk::Buffer b_q, b_k_raw, b_v_raw, b_k, b_v, b_r, b_kd_taps, b_vd_taps;
      vk::Buffer b_sinks, b_gate_attn, b_attn_out, b_attn_part_o, b_attn_part_ml, b_wo_raw, b_wo;
      vk::Buffer b_mlp_in, b_r_logits, b_topk_idx, b_topk_w;
@@ -2229,7 +2230,7 @@ index 9e4584d..546f19c 100644
      vk::Buffer b_moe_h, b_moe_yp, b_moe_raw, b_moe_out;
      vk::Buffer b_h_out, b_h_norm, b_h_gather, b_logits, b_argmax;
      vk::Buffer b_taps4;                   // [4, max_batch, 2304] for DSpark taps [5, 23, 41, 48]
-@@ -290,6 +402,8 @@ struct InkVulkanRunner {
+@@ -290,6 +403,8 @@ struct InkVulkanRunner {
          int cand_k = 0;
          bool operator==(const OutShape&) const = default;
      };
@@ -2238,7 +2239,7 @@ index 9e4584d..546f19c 100644
      // Tape recorded for the predicted next decode step (see overlap_ok).
      vk::Context::Recorded pending_;
      InkBatchStep pending_step_;
-@@ -340,6 +454,7 @@ struct InkVulkanRunner {
+@@ -340,6 +455,7 @@ struct InkVulkanRunner {
          p_lin_bf16_mv  = cx->pipeline(lib_codecs, "ink_linear_bf16_mv");
          p_lin_bf16_mm8 = cx->pipeline(lib_codecs, "ink_linear_bf16_mm8");
          p_lin_bf16_mm  = cx->pipeline(lib_codecs, "ink_linear_bf16_mm");
@@ -2246,10 +2247,11 @@ index 9e4584d..546f19c 100644
          p_lin_q8_mv1   = cx->pipeline(lib_codecs, "ink_linear_q8row_mv1");
          // RADV binds the INK_Q8ROW_VEC build (+3-4% RX 9070; ~0.5% slower on Borealis). The vec kernel
          // self-guards: K%4!=0 rows take its in-kernel scalar fallback, so no dispatch-side K check is
-@@ -369,10 +484,29 @@ struct InkVulkanRunner {
+@@ -369,10 +485,30 @@ struct InkVulkanRunner {
          p_moe_dn        = cx->pipeline(lib_moe, "ink_moe_dn");
          const bool moe_pf8 = is_apple10 || is_nvidia || cx->device_name().find("GFX1201") != std::string::npos;
          p_moe_gu_pf     = moe_pf8 ? cx->pipeline(lib_moe_pf, "ink_moe_gu_situ") : p_moe_gu;
++        p_moe_gu_sh     = std::getenv("INK_VK_MOE_SH") ? cx->pipeline(lib_moe, "ink_moe_gu_sh") : p_moe_gu_pf;  // opt-in: v1 slower than situ on RTX 5050 (occupancy), see GAP
 +        p_moe_gu_gemm   = cx->pipeline(lib_moe_pf, "ink_moe_gu_gemm");
 +        p_moe_dn_gemm   = cx->pipeline(lib_moe_pf, "ink_moe_dn_gemm");
 +        p_moe_gu_skgemm = cx->pipeline(lib_moe_pf, "ink_moe_gu_skgemm");
@@ -2276,7 +2278,7 @@ index 9e4584d..546f19c 100644
          p_moe_gu_sk23   = cx->pipeline(lib_codecs, "ink_moe_gu_sk23");
          p_moe_dn_sk23   = cx->pipeline(lib_codecs, "ink_moe_dn_sk23");
          p_moe_gu_sf4    = cx->pipeline(lib_codecs, "ink_moe_gu_sf4");
-@@ -685,12 +819,60 @@ struct InkVulkanRunner {
+@@ -685,12 +821,60 @@ struct InkVulkanRunner {
          b_r_logits  = cx->alloc_device(MB * c.n_experts * 4);
          b_topk_idx  = cx->alloc_device(MB * c.top_k * 4);
          b_topk_w    = cx->alloc_device(MB * c.top_k * 4);
@@ -2337,7 +2339,7 @@ index 9e4584d..546f19c 100644
          b_moe_h     = cx->alloc_device(MB * c.top_k * c.inter * 4);
          b_moe_yp    = cx->alloc_device(MB * c.top_k * D * 4);
          b_moe_raw   = cx->alloc_device(MB * D * 4);
-@@ -1230,6 +1412,12 @@ struct InkVulkanRunner {
+@@ -1230,6 +1414,12 @@ struct InkVulkanRunner {
                  d.p = &p_lin_bf16_mv;
                  d.grid[0] = (uint32_t)((N + 15) / 16);
                  d.tg[0] = 256;
@@ -2350,7 +2352,7 @@ index 9e4584d..546f19c 100644
              } else {
                  // vk V1: generic mv kernel covers any M (mm path unported).
                  d.p = &p_lin_bf16_mv;
-@@ -1252,7 +1440,14 @@ struct InkVulkanRunner {
+@@ -1252,7 +1442,14 @@ struct InkVulkanRunner {
                  d.tg[0] = 256;
              }
          } else if (ti.fmt == FMT_F32) {
@@ -2366,7 +2368,7 @@ index 9e4584d..546f19c 100644
                  d.p = &p_lin_f32;
                  d.grid[0] = (uint32_t)((N + 3) / 4);
                  d.grid[1] = (uint32_t)((M + 3) / 4);
-@@ -1364,6 +1559,69 @@ struct InkVulkanRunner {
+@@ -1364,6 +1561,69 @@ struct InkVulkanRunner {
      }
  
      double exec_dispatches(const std::vector<vk::Dispatch>& ds) {
@@ -2436,7 +2438,7 @@ index 9e4584d..546f19c 100644
          if (m5.active && m5.use_flat_tape) {
              flat_ds_.clear();
              if (flat_ds_.capacity() < ds.size()) flat_ds_.reserve(ds.size());
-@@ -1386,6 +1644,224 @@ struct InkVulkanRunner {
+@@ -1386,6 +1646,224 @@ struct InkVulkanRunner {
          return cx->run_graph(ds);
      }
  
@@ -2661,7 +2663,7 @@ index 9e4584d..546f19c 100644
      void push_f32_to_f16(std::vector<vk::Dispatch>& ds, const vk::Arg& src, const vk::Arg& dst, int n_floats, bool barrier = true) {
          vk::Dispatch d;
          d.barrier = barrier;
-@@ -2245,7 +2721,7 @@ struct InkVulkanRunner {
+@@ -2245,7 +2723,7 @@ struct InkVulkanRunner {
  
              // Router (exact FP32!) + Top-8 (+ fused M==1 moe_plan -> kills 48 barriers!) + MoE
              push_trunk_linear(ds, p + ".mlp.gate.weight", vk::Arg::B(b_mlp_in), vk::Arg::B(b_r_logits), M, -1, true, true);
@@ -2670,7 +2672,7 @@ index 9e4584d..546f19c 100644
              const bool layer_has_gguf = (((layer_gu_mask[ip] | layer_dn_mask[ip]) & (1u << FMT_GGUF_RAW)) != 0);
              const int mpp_moe_min_m = [&]() {
                  if (m5.active) {
-@@ -2416,9 +2892,12 @@ struct InkVulkanRunner {
+@@ -2416,9 +2894,12 @@ struct InkVulkanRunner {
                      vk::Dispatch d;
                      d.p = &p_router_topk8_plan_m1; d.grid[0] = 1; d.tg[0] = 128;
                      d.args = {vk::Arg::B(b_r_logits), mod->tw(p + ".mlp.gate.bias"),
@@ -2685,7 +2687,7 @@ index 9e4584d..546f19c 100644
                      ds.push_back(std::move(d));
                  } else {
                      {
-@@ -2432,13 +2911,13 @@ struct InkVulkanRunner {
+@@ -2432,13 +2913,13 @@ struct InkVulkanRunner {
                          int P = M * c.top_k;
                          vk::Dispatch d;
                          d.p = &p_moe_plan; d.grid[0] = 1; d.tg[0] = 128;
@@ -2701,7 +2703,7 @@ index 9e4584d..546f19c 100644
                  if (use_moe_mm) {
                      {
                          vk::Dispatch d;
-@@ -2446,7 +2925,7 @@ struct InkVulkanRunner {
+@@ -2446,7 +2927,7 @@ struct InkVulkanRunner {
                              : (layer_homog_gu[ip] == 16) ? &p_moe_gu_mm_mx8 : &p_moe_gu_mm_gen;
                          d.ind_off = 8 * sizeof(uint32_t);
                          d.tg[0] = 256; d.indirect = &b_moe_meta;
@@ -2710,7 +2712,7 @@ index 9e4584d..546f19c 100644
                                    vk::Arg::B(b_moe_tiles), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
                                    vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_h),
                                    mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
-@@ -2458,7 +2937,7 @@ struct InkVulkanRunner {
+@@ -2458,7 +2939,7 @@ struct InkVulkanRunner {
                              : (layer_homog_dn[ip] == 16) ? &p_moe_dn_mm_mx8 : &p_moe_dn_mm_gen;
                          d.ind_off = 8 * sizeof(uint32_t);
                          d.tg[0] = 256; d.indirect = &b_moe_meta;
@@ -2719,7 +2721,7 @@ index 9e4584d..546f19c 100644
                                    vk::Arg::B(b_moe_tiles), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
                                    vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_h), vk::Arg::B(b_moe_yp),
                                    mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
-@@ -2475,7 +2954,7 @@ struct InkVulkanRunner {
+@@ -2475,7 +2956,7 @@ struct InkVulkanRunner {
                              d.barrier = first; first = false;
                              d.p = &p_moe_gu_rco[ri]; d.ind_off = 5 * sizeof(uint32_t);
                              d.tg[0] = 256; d.indirect = &b_moe_meta;
@@ -2728,9 +2730,13 @@ index 9e4584d..546f19c 100644
                                        vk::Arg::B(b_moe_uexp), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
                                        vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_h),
                                        mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
-@@ -2486,10 +2965,17 @@ struct InkVulkanRunner {
+@@ -2484,12 +2965,20 @@ struct InkVulkanRunner {
+                     } else {
+                         vk::Dispatch d;
                          // vk V1: generic situ kernel covers every codec.
-                         { d.p = M == 1 ? &p_moe_gu_m1 : M >= kMoePfMinM ? &p_moe_gu_pf : &p_moe_gu; d.ind_off = 2 * sizeof(uint32_t); }
+-                        { d.p = M == 1 ? &p_moe_gu_m1 : M >= kMoePfMinM ? &p_moe_gu_pf : &p_moe_gu; d.ind_off = 2 * sizeof(uint32_t); }
++                        { const bool use_sh = M >= kMoePfMinM && std::getenv("INK_VK_MOE_SH");
++                          d.p = M == 1 ? &p_moe_gu_m1 : use_sh ? &p_moe_gu_sh : M >= kMoePfMinM ? &p_moe_gu_pf : &p_moe_gu; d.ind_off = 2 * sizeof(uint32_t); }
                          d.tg[0] = 256; d.indirect = &b_moe_meta;
 +                        if (M >= kMoePfMinM && ((all_sk_ && !std::getenv("INK_VK_NO_MOE_GEMM") && !std::getenv("INK_VK_MOE_GEMM_NODN")) || (all_sf4_ && (std::getenv("INK_VK_MOE_GEMM_GU") || std::getenv("INK_VK_MOE_GEMM"))))) { // SK default-on (fixed barrier race 2026-12-10); SF4 stays opt-in
 +                            d.p = all_sk_ ? &p_moe_gu_skgemm : &p_moe_gu_gemm; d.indirect = nullptr;
@@ -2742,12 +2748,12 @@ index 9e4584d..546f19c 100644
                                    vk::Arg::B(b_moe_uexp), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
                                    vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_h)};
 +                        // situ kernels read IQ tables from SSBO binding 9 (gemm overrides have no such binding)
-+                        if (d.p == &p_moe_gu || d.p == &p_moe_gu_m1 || d.p == &p_moe_gu_pf)
++                        if (d.p == &p_moe_gu || d.p == &p_moe_gu_m1 || d.p == &p_moe_gu_pf || d.p == &p_moe_gu_sh)
 +                            d.args.push_back(vk::Arg::BAt(b_gridtab, 9));
                          ds.push_back(std::move(d));
                      }
                      if (m5.active && !m5.exact && layer_all_rco_dn[ip]) {
-@@ -2500,7 +2986,7 @@ struct InkVulkanRunner {
+@@ -2500,7 +2989,7 @@ struct InkVulkanRunner {
                              d.barrier = first; first = false;
                              d.p = &p_moe_dn_rco[ri]; d.ind_off = 5 * sizeof(uint32_t);
                              d.tg[0] = 256; d.indirect = &b_moe_meta;
@@ -2756,7 +2762,7 @@ index 9e4584d..546f19c 100644
                                        vk::Arg::B(b_moe_uexp), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
                                        vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_h), vk::Arg::B(b_moe_yp),
                                        mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
-@@ -2511,8 +2997,12 @@ struct InkVulkanRunner {
+@@ -2511,8 +3000,12 @@ struct InkVulkanRunner {
                          // vk V1: generic situ dn kernel covers every codec.
                          d.p = M == 1 ? &p_moe_dn_m1 : M >= kMoePfMinM ? &p_moe_dn_pf : &p_moe_dn; d.ind_off = 2 * sizeof(uint32_t);
                          d.tg[0] = 256; d.indirect = &b_moe_meta;
@@ -2770,7 +2776,7 @@ index 9e4584d..546f19c 100644
                                    vk::Arg::B(b_moe_uexp), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
                                    vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_h), vk::Arg::B(b_moe_yp)};
                          ds.push_back(std::move(d));
-@@ -2931,7 +3421,7 @@ struct InkVulkanRunner {
+@@ -2931,7 +3424,7 @@ struct InkVulkanRunner {
          const int D = c.hidden;
          const int M_stride = M * D;
          const bool is_tree = step.is_tree;
@@ -2779,7 +2785,7 @@ index 9e4584d..546f19c 100644
          const OutShape shape{logits_out != nullptr, argmax_out != nullptr, cand_out ? cand_out->K : 0};
          std::vector<vk::Dispatch> ds;
          std::vector<size_t> visit_marks;
-@@ -3035,7 +3525,11 @@ struct InkVulkanRunner {
+@@ -3035,7 +3528,11 @@ struct InkVulkanRunner {
              fprintf(stderr, "[dump argmax] %d %d %d %d\n", ai[0], ai[1], ai[2], ai[3]);
              return true;
          }
@@ -2792,7 +2798,7 @@ index 9e4584d..546f19c 100644
              if (!tape.cb) tape = cx->record_graph(ds);
              cx->submit(tape);
              InkBatchStep next = step;
-@@ -3097,6 +3591,32 @@ struct InkVulkanRunner {
+@@ -3097,6 +3594,32 @@ struct InkVulkanRunner {
              }
          }
  
@@ -3370,6 +3376,520 @@ diff --git a/engine/vulkan/shaders/inkling2/ink_moe_gu_gemm.spv b/engine/vulkan/
 new file mode 100644
 index 0000000..4dd3517
 Binary files /dev/null and b/engine/vulkan/shaders/inkling2/ink_moe_gu_gemm.spv differ
+diff --git a/engine/vulkan/shaders/inkling2/ink_moe_gu_sh.comp b/engine/vulkan/shaders/inkling2/ink_moe_gu_sh.comp
+new file mode 100644
+index 0000000..a1ea150
+--- /dev/null
++++ b/engine/vulkan/shaders/inkling2/ink_moe_gu_sh.comp
+@@ -0,0 +1,504 @@
++// ink_moe_gu_situ.comp - mixed-codec MoE gate/up+activation. grid (144, n_uniq), 256 thr.
++// sec4 dl-wrap pieces declared in ink_moe_common.glsl as sec4[64] @ binding 0.
++// IQ1_S grid + exact gguf_w13 (see ink_moe_common.glsl header note).
++
++// IQ grid/sign tables live in an SSBO (binding 9): dynamically-indexed
++// const arrays lower to per-thread aggregate memcpy on NVIDIA (~480x).
++// Offsets must match ink_moe_grid_tables.h (host upload).
++layout(set=0, binding=9) readonly buffer ITab { uint itab[]; };
++float iq1s_grid8(uint idx, int t) {
++    const uint b = t < 4 ? (itab[idx] >> uint(8 * t)) & 0xffu
++                       : (itab[2048u + idx] >> uint(8 * (t - 4))) & 0xffu;
++    const int v = int(b);
++    return float(v < 128 ? v : v - 256);
++}
++
++// GGUF_RAW exact dequant kernels (slice 2 of the wubuwizard remake): IQ1_S
++// gate/up (ggml type 19) + Q2_0 down (type 42), byte-exact vs ggml
++// dequantize_row_iq1_s / _q2_0 and the legacy CPU oracle. Header (32 B):
++// magic@0 gu_type@4 dn_type@8 flags@12 (bit0: 1=interleaved gate/up pairs),
++// gate_scale@16 up_scale@20 dn_scale@24. Rows start at body+32.
++void gguf_w13(int c, uint body, int r, uint tk[MOE_TB], int mm, int lane,
++              inout float ag[MOE_TB], inout float au[MOE_TB]) {
++    if (SEC4U32(c, body + 4u) != 19u) return; // IQ1_S only; other types stay 0
++    const uint flags = SEC4U32(c, body + 12u);
++    const float gs = SEC4F32(c, body + 16u);
++    const float us = SEC4F32(c, body + 20u);
++    const uint rowb = 450u; // 9 blocks x 50 B (d f16 @0, qs[32] @2, qh[8] @34)
++    uint rg, ru;
++    if ((flags & 1u) != 0u) { rg = body + 32u + uint(2 * r) * rowb; ru = rg + rowb; }
++    else { rg = body + 32u + uint(r) * rowb; ru = body + 32u + (1152u + uint(r)) * rowb; }
++    for (int unit = lane; unit < 288; unit += 32) {
++        const int sbi = unit >> 5, u = unit & 31, g = u >> 3;
++        const uint j = uint((g << 6) + ((u & 7) << 3));
++        const uint sub = j >> 5, jj = j & 31u, l = jj >> 3;
++        const uint bg = rg + uint(sbi) * 50u;
++        const uint bu = ru + uint(sbi) * 50u;
++        const uint qhg = uint(S4B(c, bg + 34u + 2u * sub)) | (uint(S4B(c, bg + 35u + 2u * sub)) << 8);
++        const uint qhu = uint(S4B(c, bu + 34u + 2u * sub)) | (uint(S4B(c, bu + 35u + 2u * sub)) << 8);
++        const float dlg = SEC4HF(c, bg) * float(2 * int((qhg >> 12) & 7u) + 1);
++        const float dlu = SEC4HF(c, bu) * float(2 * int((qhu >> 12) & 7u) + 1);
++        const float deltag = ((qhg & 0x8000u) != 0u) ? -0.125 : 0.125;
++        const float deltau = ((qhu & 0x8000u) != 0u) ? -0.125 : 0.125;
++        const uint idxg = uint(S4B(c, bg + 2u + sub * 4u + l)) | (((qhg >> (3u * l)) & 7u) << 8);
++        const uint idxu = uint(S4B(c, bu + 2u + sub * 4u + l)) | (((qhu >> (3u * l)) & 7u) << 8);
++        const vec4 wg0 = dlg * (vec4(iq1s_grid8(idxg, 0), iq1s_grid8(idxg, 1), iq1s_grid8(idxg, 2), iq1s_grid8(idxg, 3)) + deltag);
++        const vec4 wg1 = dlg * (vec4(iq1s_grid8(idxg, 4), iq1s_grid8(idxg, 5), iq1s_grid8(idxg, 6), iq1s_grid8(idxg, 7)) + deltag);
++        const vec4 wu0 = dlu * (vec4(iq1s_grid8(idxu, 0), iq1s_grid8(idxu, 1), iq1s_grid8(idxu, 2), iq1s_grid8(idxu, 3)) + deltau);
++        const vec4 wu1 = dlu * (vec4(iq1s_grid8(idxu, 4), iq1s_grid8(idxu, 5), iq1s_grid8(idxu, 6), iq1s_grid8(idxu, 7)) + deltau);
++        const uint col = uint(sbi) * 256u + j;
++        for (int i = 0; i < MOE_TB; ++i) {
++            if (i >= mm) break;
++            const uint xb = tk[i] * 2304u + col;
++            const vec4 x0 = x4[xb >> 2];
++            const vec4 x1 = x4[(xb >> 2) + 1u];
++            ag[i] += dot(wg0, x0) + dot(wg1, x1);
++            au[i] += dot(wu0, x0) + dot(wu1, x1);
++        }
++    }
++    for (int i = 0; i < mm; ++i) { ag[i] *= gs; au[i] *= us; }
++}
++
++
++// ---- IQ2_XXS exact gu (type 16): block 66 B (d f16 @0, qs[32] u16 @2 =
++// 8 groups x (aux0 u32 grid idx bytes, aux1 u32 sign fields + scale nibble)).
++// db = d * (0.5 + (aux1>>28)) * 0.25; w[j] = db * grid[idx][j] * sign_j,
++// signs from ksigns parity table. Grid bytes are unsigned magnitudes.
++float iq2_grid8(uint idx, int t) {
++    const uint w = t < 4 ? itab[4096u + idx] : itab[4352u + idx];
++    return float((w >> (8 * (t & 3))) & 255u);
++}
++void gguf_w13_iq2(int c, uint body, int r, uint tk[MOE_TB], int mm, int lane,
++                  inout float ag[MOE_TB], inout float au[MOE_TB]) {
++    if (SEC4U32(c, body + 4u) != 16u) return; // IQ2_XXS only
++    const uint flags = SEC4U32(c, body + 12u);
++    const float gs = SEC4F32(c, body + 16u);
++    const float us = SEC4F32(c, body + 20u);
++    const uint rowb = 594u; // 9 blocks x 66 B
++    uint rg, ru;
++    if ((flags & 1u) != 0u) { rg = body + 32u + uint(2 * r) * rowb; ru = rg + rowb; }
++    else { rg = body + 32u + uint(r) * rowb; ru = body + 32u + (1152u + uint(r)) * rowb; }
++    for (int unit = lane; unit < 288; unit += 32) {
++        const int blk = unit >> 5, rem = unit & 31, g = rem >> 2, l = rem & 3;
++        const uint bg = rg + uint(blk) * 66u;
++        const uint bu = ru + uint(blk) * 66u;
++        const uint aoff = 2u + uint(g) * 8u;
++        const uint aux0g = LDU32(S4C(c).d, bg + aoff), aux1g = LDU32(S4C(c).d, bg + aoff + 4u);
++        const uint aux0u = LDU32(S4C(c).d, bu + aoff), aux1u = LDU32(S4C(c).d, bu + aoff + 4u);
++        const float dbg = SEC4HF(c, bg) * (0.5 + float(aux1g >> 28)) * 0.25;
++        const float dbu = SEC4HF(c, bu) * (0.5 + float(aux1u >> 28)) * 0.25;
++        const uint idxg = (aux0g >> (8u * uint(l))) & 255u;
++        const uint idxu = (aux0u >> (8u * uint(l))) & 255u;
++        const uint sgg = itab[4608u + ((aux1g >> (7u * uint(l))) & 127u)];
++        const uint sgu = itab[4608u + ((aux1u >> (7u * uint(l))) & 127u)];
++        const vec4 wg0 = dbg * vec4(iq2_grid8(idxg,0),iq2_grid8(idxg,1),iq2_grid8(idxg,2),iq2_grid8(idxg,3))
++            * vec4((sgg&1u)!=0u?-1.0:1.0, (sgg&2u)!=0u?-1.0:1.0, (sgg&4u)!=0u?-1.0:1.0, (sgg&8u)!=0u?-1.0:1.0);
++        const vec4 wg1 = dbg * vec4(iq2_grid8(idxg,4),iq2_grid8(idxg,5),iq2_grid8(idxg,6),iq2_grid8(idxg,7))
++            * vec4((sgg&16u)!=0u?-1.0:1.0, (sgg&32u)!=0u?-1.0:1.0, (sgg&64u)!=0u?-1.0:1.0, (sgg&128u)!=0u?-1.0:1.0);
++        const vec4 wu0 = dbu * vec4(iq2_grid8(idxu,0),iq2_grid8(idxu,1),iq2_grid8(idxu,2),iq2_grid8(idxu,3))
++            * vec4((sgu&1u)!=0u?-1.0:1.0, (sgu&2u)!=0u?-1.0:1.0, (sgu&4u)!=0u?-1.0:1.0, (sgu&8u)!=0u?-1.0:1.0);
++        const vec4 wu1 = dbu * vec4(iq2_grid8(idxu,4),iq2_grid8(idxu,5),iq2_grid8(idxu,6),iq2_grid8(idxu,7))
++            * vec4((sgu&16u)!=0u?-1.0:1.0, (sgu&32u)!=0u?-1.0:1.0, (sgu&64u)!=0u?-1.0:1.0, (sgu&128u)!=0u?-1.0:1.0);
++        const uint col = uint(blk) * 256u + uint(g) * 32u + uint(l) * 8u;
++        for (int i = 0; i < MOE_TB; ++i) {
++            if (i >= mm) break;
++            const uint xb = tk[i] * 2304u + col;
++            const vec4 x0 = x4[xb >> 2];
++            const vec4 x1 = x4[(xb >> 2) + 1u];
++            ag[i] += dot(wg0, x0) + dot(wg1, x1);
++            au[i] += dot(wu0, x0) + dot(wu1, x1);
++        }
++    }
++    for (int i = 0; i < mm; ++i) { ag[i] *= gs; au[i] *= us; }
++}
++
++
++// ---- IQ2_XS exact gu (type 17): block 74 B (d f16 @0, qs[32] u16 @2,
++// scales[8] u8 @66). Per 32-group: db0/db1 from scale nibbles; per sub:
++// idx = q & 511, signs = KSIGN2[q >> 9] (shared with IQ2_XXS, header-verified).
++float iq2xs_grid8(uint idx, int t) {
++    const uint w = t < 4 ? itab[4736u + idx] : itab[5248u + idx];
++    return float((w >> (8 * (t & 3))) & 255u);
++}
++void gguf_w13_iq2xs(int c, uint body, int r, uint tk[MOE_TB], int mm, int lane,
++                    inout float ag[MOE_TB], inout float au[MOE_TB]) {
++    if (SEC4U32(c, body + 4u) != 17u) return; // IQ2_XS only
++    const uint flags = SEC4U32(c, body + 12u);
++    const float gs = SEC4F32(c, body + 16u);
++    const float us = SEC4F32(c, body + 20u);
++    const uint rowb = 666u; // 9 blocks x 74 B
++    uint rg, ru;
++    if ((flags & 1u) != 0u) { rg = body + 32u + uint(2 * r) * rowb; ru = rg + rowb; }
++    else { rg = body + 32u + uint(r) * rowb; ru = body + 32u + (1152u + uint(r)) * rowb; }
++    for (int unit = lane; unit < 288; unit += 32) {
++        const int blk = unit >> 5, rem = unit & 31, g = rem >> 2, l = rem & 3;
++        const uint bg = rg + uint(blk) * 74u;
++        const uint bu = ru + uint(blk) * 74u;
++        const uint qoff = 2u + uint(4 * g + l) * 2u;
++        const uint qg = uint(S4B(c, bg + qoff)) | (uint(S4B(c, bg + qoff + 1u)) << 8);
++        const uint qu = uint(S4B(c, bu + qoff)) | (uint(S4B(c, bu + qoff + 1u)) << 8);
++        const uint scg = uint(S4B(c, bg + 66u + uint(g)));
++        const uint scu = uint(S4B(c, bu + 66u + uint(g)));
++        const float dg = SEC4HF(c, bg), du = SEC4HF(c, bu);
++        const float dbg = dg * (0.5 + float((l < 2) ? (scg & 15u) : (scg >> 4))) * 0.25;
++        const float dbu = du * (0.5 + float((l < 2) ? (scu & 15u) : (scu >> 4))) * 0.25;
++        const uint idxg = qg & 511u, idxu = qu & 511u;
++        const uint sgg = itab[4608u + (qg >> 9)], sgu = itab[4608u + (qu >> 9)];
++        const vec4 wg0 = dbg * vec4(iq2xs_grid8(idxg,0),iq2xs_grid8(idxg,1),iq2xs_grid8(idxg,2),iq2xs_grid8(idxg,3))
++            * vec4((sgg&1u)!=0u?-1.0:1.0, (sgg&2u)!=0u?-1.0:1.0, (sgg&4u)!=0u?-1.0:1.0, (sgg&8u)!=0u?-1.0:1.0);
++        const vec4 wg1 = dbg * vec4(iq2xs_grid8(idxg,4),iq2xs_grid8(idxg,5),iq2xs_grid8(idxg,6),iq2xs_grid8(idxg,7))
++            * vec4((sgg&16u)!=0u?-1.0:1.0, (sgg&32u)!=0u?-1.0:1.0, (sgg&64u)!=0u?-1.0:1.0, (sgg&128u)!=0u?-1.0:1.0);
++        const vec4 wu0 = dbu * vec4(iq2xs_grid8(idxu,0),iq2xs_grid8(idxu,1),iq2xs_grid8(idxu,2),iq2xs_grid8(idxu,3))
++            * vec4((sgu&1u)!=0u?-1.0:1.0, (sgu&2u)!=0u?-1.0:1.0, (sgu&4u)!=0u?-1.0:1.0, (sgu&8u)!=0u?-1.0:1.0);
++        const vec4 wu1 = dbu * vec4(iq2xs_grid8(idxu,4),iq2xs_grid8(idxu,5),iq2xs_grid8(idxu,6),iq2xs_grid8(idxu,7))
++            * vec4((sgu&16u)!=0u?-1.0:1.0, (sgu&32u)!=0u?-1.0:1.0, (sgu&64u)!=0u?-1.0:1.0, (sgu&128u)!=0u?-1.0:1.0);
++        const uint col = uint(blk) * 256u + uint(g) * 32u + uint(l) * 8u;
++        for (int i = 0; i < MOE_TB; ++i) {
++            if (i >= mm) break;
++            const uint xb = tk[i] * 2304u + col;
++            const vec4 x0 = x4[xb >> 2];
++            const vec4 x1 = x4[(xb >> 2) + 1u];
++            ag[i] += dot(wg0, x0) + dot(wg1, x1);
++            au[i] += dot(wu0, x0) + dot(wu1, x1);
++        }
++    }
++    for (int i = 0; i < mm; ++i) { ag[i] *= gs; au[i] *= us; }
++}
++
++
++// ---- IQ2_S exact gu (type 22): block 82 B (d f16 @0, qs[64] @2 = 32 grid-idx
++// bytes + 32 raw sign bytes, qh[8] @66 = 2 extra idx bits per sub, scales[8] @74).
++// idx = qs[4g+l] | ((qh[g] << (8-2l)) & 0x300) -> 1024-grid; signs byte direct.
++float iq2s_grid8(uint idx, int t) {
++    const uint w = t < 4 ? itab[5760u + idx] : itab[6784u + idx];
++    return float((w >> (8 * (t & 3))) & 255u);
++}
++void gguf_w13_iq2s(int c, uint body, int r, uint tk[MOE_TB], int mm, int lane,
++                   inout float ag[MOE_TB], inout float au[MOE_TB]) {
++    if (SEC4U32(c, body + 4u) != 22u) return; // IQ2_S only
++    const uint flags = SEC4U32(c, body + 12u);
++    const float gs = SEC4F32(c, body + 16u);
++    const float us = SEC4F32(c, body + 20u);
++    const uint rowb = 738u; // 9 blocks x 82 B
++    uint rg, ru;
++    if ((flags & 1u) != 0u) { rg = body + 32u + uint(2 * r) * rowb; ru = rg + rowb; }
++    else { rg = body + 32u + uint(r) * rowb; ru = body + 32u + (1152u + uint(r)) * rowb; }
++    for (int unit = lane; unit < 288; unit += 32) {
++        const int blk = unit >> 5, rem = unit & 31, g = rem >> 2, l = rem & 3;
++        const uint bg = rg + uint(blk) * 82u;
++        const uint bu = ru + uint(blk) * 82u;
++        const uint sbg = bg + 74u + uint(g), sbu = bu + 74u + uint(g);
++        const uint scg = uint(S4B(c, sbg)), scu = uint(S4B(c, sbu));
++        const uint qhg = uint(S4B(c, bg + 66u + uint(g))), qhu = uint(S4B(c, bu + 66u + uint(g)));
++        const uint qoff = 2u + uint(4 * g + l);
++        const uint idxg = uint(S4B(c, bg + qoff)) | ((qhg << (8 - 2u * uint(l))) & 0x300u);
++        const uint idxu = uint(S4B(c, bu + qoff)) | ((qhu << (8 - 2u * uint(l))) & 0x300u);
++        const uint sgg = uint(S4B(c, bg + 34u + uint(4 * g + l)));
++        const uint sgu = uint(S4B(c, bu + 34u + uint(4 * g + l)));
++        const float dg = SEC4HF(c, bg), du = SEC4HF(c, bu);
++        const float dbg = dg * (0.5 + float((l < 2) ? (scg & 15u) : (scg >> 4))) * 0.25;
++        const float dbu = du * (0.5 + float((l < 2) ? (scu & 15u) : (scu >> 4))) * 0.25;
++        const vec4 wg0 = dbg * vec4(iq2s_grid8(idxg,0),iq2s_grid8(idxg,1),iq2s_grid8(idxg,2),iq2s_grid8(idxg,3))
++            * vec4((sgg&1u)!=0u?-1.0:1.0, (sgg&2u)!=0u?-1.0:1.0, (sgg&4u)!=0u?-1.0:1.0, (sgg&8u)!=0u?-1.0:1.0);
++        const vec4 wg1 = dbg * vec4(iq2s_grid8(idxg,4),iq2s_grid8(idxg,5),iq2s_grid8(idxg,6),iq2s_grid8(idxg,7))
++            * vec4((sgg&16u)!=0u?-1.0:1.0, (sgg&32u)!=0u?-1.0:1.0, (sgg&64u)!=0u?-1.0:1.0, (sgg&128u)!=0u?-1.0:1.0);
++        const vec4 wu0 = dbu * vec4(iq2s_grid8(idxu,0),iq2s_grid8(idxu,1),iq2s_grid8(idxu,2),iq2s_grid8(idxu,3))
++            * vec4((sgu&1u)!=0u?-1.0:1.0, (sgu&2u)!=0u?-1.0:1.0, (sgu&4u)!=0u?-1.0:1.0, (sgu&8u)!=0u?-1.0:1.0);
++        const vec4 wu1 = dbu * vec4(iq2s_grid8(idxu,4),iq2s_grid8(idxu,5),iq2s_grid8(idxu,6),iq2s_grid8(idxu,7))
++            * vec4((sgu&16u)!=0u?-1.0:1.0, (sgu&32u)!=0u?-1.0:1.0, (sgu&64u)!=0u?-1.0:1.0, (sgu&128u)!=0u?-1.0:1.0);
++        const uint col = uint(blk) * 256u + uint(g) * 32u + uint(l) * 8u;
++        for (int i = 0; i < MOE_TB; ++i) {
++            if (i >= mm) break;
++            const uint xb = tk[i] * 2304u + col;
++            const vec4 x0 = x4[xb >> 2];
++            const vec4 x1 = x4[(xb >> 2) + 1u];
++            ag[i] += dot(wg0, x0) + dot(wg1, x1);
++            au[i] += dot(wu0, x0) + dot(wu1, x1);
++        }
++    }
++    for (int i = 0; i < mm; ++i) { ag[i] *= gs; au[i] *= us; }
++}
++
++
++// shared arrays (gu_sh): 4 rows x 2304 fp32 = 36 KiB
++shared float shW[4 * 2304];
++shared float shA[1024];
++shared float shScale[8];
++
++void sh_w13_iq1s(int c, uint body, int r, int lane, int mat, int rl) {
++    if (SEC4U32(c, body + 4u) != 19u) return; // IQ1_S only; other types stay 0
++    const uint flags = SEC4U32(c, body + 12u);
++    const float gs = SEC4F32(c, body + 16u);
++    const float us = SEC4F32(c, body + 20u);
++    const uint rowb = 450u; // 9 blocks x 50 B (d f16 @0, qs[32] @2, qh[8] @34)
++    uint rg, ru;
++    if ((flags & 1u) != 0u) { rg = body + 32u + uint(2 * r) * rowb; ru = rg + rowb; }
++    else { rg = body + 32u + uint(r) * rowb; ru = body + 32u + (1152u + uint(r)) * rowb; }
++    for (int unit = lane; unit < 288; unit += 32) {
++        const int sbi = unit >> 5, u = unit & 31, g = u >> 3;
++        const uint j = uint((g << 6) + ((u & 7) << 3));
++        const uint sub = j >> 5, jj = j & 31u, l = jj >> 3;
++        const uint bg = rg + uint(sbi) * 50u;
++        const uint bu = ru + uint(sbi) * 50u;
++        const uint qhg = uint(S4B(c, bg + 34u + 2u * sub)) | (uint(S4B(c, bg + 35u + 2u * sub)) << 8);
++        const uint qhu = uint(S4B(c, bu + 34u + 2u * sub)) | (uint(S4B(c, bu + 35u + 2u * sub)) << 8);
++        const float dlg = SEC4HF(c, bg) * float(2 * int((qhg >> 12) & 7u) + 1);
++        const float dlu = SEC4HF(c, bu) * float(2 * int((qhu >> 12) & 7u) + 1);
++        const float deltag = ((qhg & 0x8000u) != 0u) ? -0.125 : 0.125;
++        const float deltau = ((qhu & 0x8000u) != 0u) ? -0.125 : 0.125;
++        const uint idxg = uint(S4B(c, bg + 2u + sub * 4u + l)) | (((qhg >> (3u * l)) & 7u) << 8);
++        const uint idxu = uint(S4B(c, bu + 2u + sub * 4u + l)) | (((qhu >> (3u * l)) & 7u) << 8);
++        const vec4 wg0 = dlg * (vec4(iq1s_grid8(idxg, 0), iq1s_grid8(idxg, 1), iq1s_grid8(idxg, 2), iq1s_grid8(idxg, 3)) + deltag);
++        const vec4 wg1 = dlg * (vec4(iq1s_grid8(idxg, 4), iq1s_grid8(idxg, 5), iq1s_grid8(idxg, 6), iq1s_grid8(idxg, 7)) + deltag);
++        const vec4 wu0 = dlu * (vec4(iq1s_grid8(idxu, 0), iq1s_grid8(idxu, 1), iq1s_grid8(idxu, 2), iq1s_grid8(idxu, 3)) + deltau);
++        const vec4 wu1 = dlu * (vec4(iq1s_grid8(idxu, 4), iq1s_grid8(idxu, 5), iq1s_grid8(idxu, 6), iq1s_grid8(idxu, 7)) + deltau);
++        const uint col = uint(sbi) * 256u + j;
++        const vec4 wa = mat == 0 ? wg0 : wu0;
++        const vec4 wb = mat == 0 ? wg1 : wu1;
++        const int swb = rl * 2304 + int(col);
++        shW[swb+0]=wa.x; shW[swb+1]=wa.y; shW[swb+2]=wa.z; shW[swb+3]=wa.w;
++        shW[swb+4]=wb.x; shW[swb+5]=wb.y; shW[swb+6]=wb.z; shW[swb+7]=wb.w;
++    }
++    if (lane == 0) shScale[rl * 2 + mat] = mat == 0 ? gs : us;
++}
++void sh_w13_iq2xxs(int c, uint body, int r, int lane, int mat, int rl) {
++    if (SEC4U32(c, body + 4u) != 16u) return; // IQ2_XXS only
++    const uint flags = SEC4U32(c, body + 12u);
++    const float gs = SEC4F32(c, body + 16u);
++    const float us = SEC4F32(c, body + 20u);
++    const uint rowb = 594u; // 9 blocks x 66 B
++    uint rg, ru;
++    if ((flags & 1u) != 0u) { rg = body + 32u + uint(2 * r) * rowb; ru = rg + rowb; }
++    else { rg = body + 32u + uint(r) * rowb; ru = body + 32u + (1152u + uint(r)) * rowb; }
++    for (int unit = lane; unit < 288; unit += 32) {
++        const int blk = unit >> 5, rem = unit & 31, g = rem >> 2, l = rem & 3;
++        const uint bg = rg + uint(blk) * 66u;
++        const uint bu = ru + uint(blk) * 66u;
++        const uint aoff = 2u + uint(g) * 8u;
++        const uint aux0g = LDU32(S4C(c).d, bg + aoff), aux1g = LDU32(S4C(c).d, bg + aoff + 4u);
++        const uint aux0u = LDU32(S4C(c).d, bu + aoff), aux1u = LDU32(S4C(c).d, bu + aoff + 4u);
++        const float dbg = SEC4HF(c, bg) * (0.5 + float(aux1g >> 28)) * 0.25;
++        const float dbu = SEC4HF(c, bu) * (0.5 + float(aux1u >> 28)) * 0.25;
++        const uint idxg = (aux0g >> (8u * uint(l))) & 255u;
++        const uint idxu = (aux0u >> (8u * uint(l))) & 255u;
++        const uint sgg = itab[4608u + ((aux1g >> (7u * uint(l))) & 127u)];
++        const uint sgu = itab[4608u + ((aux1u >> (7u * uint(l))) & 127u)];
++        const vec4 wg0 = dbg * vec4(iq2_grid8(idxg,0),iq2_grid8(idxg,1),iq2_grid8(idxg,2),iq2_grid8(idxg,3))
++            * vec4((sgg&1u)!=0u?-1.0:1.0, (sgg&2u)!=0u?-1.0:1.0, (sgg&4u)!=0u?-1.0:1.0, (sgg&8u)!=0u?-1.0:1.0);
++        const vec4 wg1 = dbg * vec4(iq2_grid8(idxg,4),iq2_grid8(idxg,5),iq2_grid8(idxg,6),iq2_grid8(idxg,7))
++            * vec4((sgg&16u)!=0u?-1.0:1.0, (sgg&32u)!=0u?-1.0:1.0, (sgg&64u)!=0u?-1.0:1.0, (sgg&128u)!=0u?-1.0:1.0);
++        const vec4 wu0 = dbu * vec4(iq2_grid8(idxu,0),iq2_grid8(idxu,1),iq2_grid8(idxu,2),iq2_grid8(idxu,3))
++            * vec4((sgu&1u)!=0u?-1.0:1.0, (sgu&2u)!=0u?-1.0:1.0, (sgu&4u)!=0u?-1.0:1.0, (sgu&8u)!=0u?-1.0:1.0);
++        const vec4 wu1 = dbu * vec4(iq2_grid8(idxu,4),iq2_grid8(idxu,5),iq2_grid8(idxu,6),iq2_grid8(idxu,7))
++            * vec4((sgu&16u)!=0u?-1.0:1.0, (sgu&32u)!=0u?-1.0:1.0, (sgu&64u)!=0u?-1.0:1.0, (sgu&128u)!=0u?-1.0:1.0);
++        const uint col = uint(blk) * 256u + uint(g) * 32u + uint(l) * 8u;
++        const vec4 wa = mat == 0 ? wg0 : wu0;
++        const vec4 wb = mat == 0 ? wg1 : wu1;
++        const int swb = rl * 2304 + int(col);
++        shW[swb+0]=wa.x; shW[swb+1]=wa.y; shW[swb+2]=wa.z; shW[swb+3]=wa.w;
++        shW[swb+4]=wb.x; shW[swb+5]=wb.y; shW[swb+6]=wb.z; shW[swb+7]=wb.w;
++    }
++    if (lane == 0) shScale[rl * 2 + mat] = mat == 0 ? gs : us;
++}
++void sh_w13_iq2xs(int c, uint body, int r, int lane, int mat, int rl) {
++    if (SEC4U32(c, body + 4u) != 17u) return; // IQ2_XS only
++    const uint flags = SEC4U32(c, body + 12u);
++    const float gs = SEC4F32(c, body + 16u);
++    const float us = SEC4F32(c, body + 20u);
++    const uint rowb = 666u; // 9 blocks x 74 B
++    uint rg, ru;
++    if ((flags & 1u) != 0u) { rg = body + 32u + uint(2 * r) * rowb; ru = rg + rowb; }
++    else { rg = body + 32u + uint(r) * rowb; ru = body + 32u + (1152u + uint(r)) * rowb; }
++    for (int unit = lane; unit < 288; unit += 32) {
++        const int blk = unit >> 5, rem = unit & 31, g = rem >> 2, l = rem & 3;
++        const uint bg = rg + uint(blk) * 74u;
++        const uint bu = ru + uint(blk) * 74u;
++        const uint qoff = 2u + uint(4 * g + l) * 2u;
++        const uint qg = uint(S4B(c, bg + qoff)) | (uint(S4B(c, bg + qoff + 1u)) << 8);
++        const uint qu = uint(S4B(c, bu + qoff)) | (uint(S4B(c, bu + qoff + 1u)) << 8);
++        const uint scg = uint(S4B(c, bg + 66u + uint(g)));
++        const uint scu = uint(S4B(c, bu + 66u + uint(g)));
++        const float dg = SEC4HF(c, bg), du = SEC4HF(c, bu);
++        const float dbg = dg * (0.5 + float((l < 2) ? (scg & 15u) : (scg >> 4))) * 0.25;
++        const float dbu = du * (0.5 + float((l < 2) ? (scu & 15u) : (scu >> 4))) * 0.25;
++        const uint idxg = qg & 511u, idxu = qu & 511u;
++        const uint sgg = itab[4608u + (qg >> 9)], sgu = itab[4608u + (qu >> 9)];
++        const vec4 wg0 = dbg * vec4(iq2xs_grid8(idxg,0),iq2xs_grid8(idxg,1),iq2xs_grid8(idxg,2),iq2xs_grid8(idxg,3))
++            * vec4((sgg&1u)!=0u?-1.0:1.0, (sgg&2u)!=0u?-1.0:1.0, (sgg&4u)!=0u?-1.0:1.0, (sgg&8u)!=0u?-1.0:1.0);
++        const vec4 wg1 = dbg * vec4(iq2xs_grid8(idxg,4),iq2xs_grid8(idxg,5),iq2xs_grid8(idxg,6),iq2xs_grid8(idxg,7))
++            * vec4((sgg&16u)!=0u?-1.0:1.0, (sgg&32u)!=0u?-1.0:1.0, (sgg&64u)!=0u?-1.0:1.0, (sgg&128u)!=0u?-1.0:1.0);
++        const vec4 wu0 = dbu * vec4(iq2xs_grid8(idxu,0),iq2xs_grid8(idxu,1),iq2xs_grid8(idxu,2),iq2xs_grid8(idxu,3))
++            * vec4((sgu&1u)!=0u?-1.0:1.0, (sgu&2u)!=0u?-1.0:1.0, (sgu&4u)!=0u?-1.0:1.0, (sgu&8u)!=0u?-1.0:1.0);
++        const vec4 wu1 = dbu * vec4(iq2xs_grid8(idxu,4),iq2xs_grid8(idxu,5),iq2xs_grid8(idxu,6),iq2xs_grid8(idxu,7))
++            * vec4((sgu&16u)!=0u?-1.0:1.0, (sgu&32u)!=0u?-1.0:1.0, (sgu&64u)!=0u?-1.0:1.0, (sgu&128u)!=0u?-1.0:1.0);
++        const uint col = uint(blk) * 256u + uint(g) * 32u + uint(l) * 8u;
++        const vec4 wa = mat == 0 ? wg0 : wu0;
++        const vec4 wb = mat == 0 ? wg1 : wu1;
++        const int swb = rl * 2304 + int(col);
++        shW[swb+0]=wa.x; shW[swb+1]=wa.y; shW[swb+2]=wa.z; shW[swb+3]=wa.w;
++        shW[swb+4]=wb.x; shW[swb+5]=wb.y; shW[swb+6]=wb.z; shW[swb+7]=wb.w;
++    }
++    if (lane == 0) shScale[rl * 2 + mat] = mat == 0 ? gs : us;
++}
++void sh_w13_iq2s(int c, uint body, int r, int lane, int mat, int rl) {
++    if (SEC4U32(c, body + 4u) != 22u) return; // IQ2_S only
++    const uint flags = SEC4U32(c, body + 12u);
++    const float gs = SEC4F32(c, body + 16u);
++    const float us = SEC4F32(c, body + 20u);
++    const uint rowb = 738u; // 9 blocks x 82 B
++    uint rg, ru;
++    if ((flags & 1u) != 0u) { rg = body + 32u + uint(2 * r) * rowb; ru = rg + rowb; }
++    else { rg = body + 32u + uint(r) * rowb; ru = body + 32u + (1152u + uint(r)) * rowb; }
++    for (int unit = lane; unit < 288; unit += 32) {
++        const int blk = unit >> 5, rem = unit & 31, g = rem >> 2, l = rem & 3;
++        const uint bg = rg + uint(blk) * 82u;
++        const uint bu = ru + uint(blk) * 82u;
++        const uint sbg = bg + 74u + uint(g), sbu = bu + 74u + uint(g);
++        const uint scg = uint(S4B(c, sbg)), scu = uint(S4B(c, sbu));
++        const uint qhg = uint(S4B(c, bg + 66u + uint(g))), qhu = uint(S4B(c, bu + 66u + uint(g)));
++        const uint qoff = 2u + uint(4 * g + l);
++        const uint idxg = uint(S4B(c, bg + qoff)) | ((qhg << (8 - 2u * uint(l))) & 0x300u);
++        const uint idxu = uint(S4B(c, bu + qoff)) | ((qhu << (8 - 2u * uint(l))) & 0x300u);
++        const uint sgg = uint(S4B(c, bg + 34u + uint(4 * g + l)));
++        const uint sgu = uint(S4B(c, bu + 34u + uint(4 * g + l)));
++        const float dg = SEC4HF(c, bg), du = SEC4HF(c, bu);
++        const float dbg = dg * (0.5 + float((l < 2) ? (scg & 15u) : (scg >> 4))) * 0.25;
++        const float dbu = du * (0.5 + float((l < 2) ? (scu & 15u) : (scu >> 4))) * 0.25;
++        const vec4 wg0 = dbg * vec4(iq2s_grid8(idxg,0),iq2s_grid8(idxg,1),iq2s_grid8(idxg,2),iq2s_grid8(idxg,3))
++            * vec4((sgg&1u)!=0u?-1.0:1.0, (sgg&2u)!=0u?-1.0:1.0, (sgg&4u)!=0u?-1.0:1.0, (sgg&8u)!=0u?-1.0:1.0);
++        const vec4 wg1 = dbg * vec4(iq2s_grid8(idxg,4),iq2s_grid8(idxg,5),iq2s_grid8(idxg,6),iq2s_grid8(idxg,7))
++            * vec4((sgg&16u)!=0u?-1.0:1.0, (sgg&32u)!=0u?-1.0:1.0, (sgg&64u)!=0u?-1.0:1.0, (sgg&128u)!=0u?-1.0:1.0);
++        const vec4 wu0 = dbu * vec4(iq2s_grid8(idxu,0),iq2s_grid8(idxu,1),iq2s_grid8(idxu,2),iq2s_grid8(idxu,3))
++            * vec4((sgu&1u)!=0u?-1.0:1.0, (sgu&2u)!=0u?-1.0:1.0, (sgu&4u)!=0u?-1.0:1.0, (sgu&8u)!=0u?-1.0:1.0);
++        const vec4 wu1 = dbu * vec4(iq2s_grid8(idxu,4),iq2s_grid8(idxu,5),iq2s_grid8(idxu,6),iq2s_grid8(idxu,7))
++            * vec4((sgu&16u)!=0u?-1.0:1.0, (sgu&32u)!=0u?-1.0:1.0, (sgu&64u)!=0u?-1.0:1.0, (sgu&128u)!=0u?-1.0:1.0);
++        const uint col = uint(blk) * 256u + uint(g) * 32u + uint(l) * 8u;
++        const vec4 wa = mat == 0 ? wg0 : wu0;
++        const vec4 wb = mat == 0 ? wg1 : wu1;
++        const int swb = rl * 2304 + int(col);
++        shW[swb+0]=wa.x; shW[swb+1]=wa.y; shW[swb+2]=wa.z; shW[swb+3]=wa.w;
++        shW[swb+4]=wb.x; shW[swb+5]=wb.y; shW[swb+6]=wb.z; shW[swb+7]=wb.w;
++    }
++    if (lane == 0) shScale[rl * 2 + mat] = mat == 0 ? gs : us;
++}
++
++uint sh_col_of(uint gu_code, int unit) {
++    if (gu_code == 20u) {
++        const int sbi = unit >> 5, u = unit & 31, g = u >> 3;
++        return uint(sbi) * 256u + uint((g << 6) + ((u & 7) << 3));
++    }
++    const int blk = unit >> 5, rem = unit & 31, g = rem >> 2, l = rem & 3;
++    return uint(blk) * 256u + uint(g) * 32u + uint(l) * 8u;
++}
++void sh_call(uint gu_code, int c, uint body, int r, int lane, int mat, int rl) {
++    if (gu_code == 20u) sh_w13_iq1s(c, body, r, lane, mat, rl);
++    else if (gu_code == 21u) sh_w13_iq2xxs(c, body, r, lane, mat, rl);
++    else if (gu_code == 22u) sh_w13_iq2xs(c, body, r, lane, mat, rl);
++    else sh_w13_iq2s(c, body, r, lane, mat, rl);
++}
++
++layout(local_size_x = 256) in;
++layout(set=0, binding=1) readonly buffer ExB { uint8_t exb[]; };
++layout(set=0, binding=3) readonly buffer UExp { int uexp[]; };
++layout(set=0, binding=4) readonly buffer UOff { int uoff[]; };
++layout(set=0, binding=5) readonly buffer UCnt { int ucnt[]; };
++layout(set=0, binding=6) readonly buffer PairL { int pair_list[]; };
++layout(set=0, binding=7) readonly buffer Meta { uint meta[]; };
++
++
++void main() {
++    const int y = int(gl_WorkGroupID.y);
++    if (y >= int(meta[0])) return;
++    const uint sg = (gl_LocalInvocationIndex >> 5u), lane = (gl_LocalInvocationIndex & 31u);
++    const int rbase = int(gl_WorkGroupID.x) * 8;
++    const int r = rbase + int(sg);
++    if (r >= 1152) return;
++
++    const int e = uexp[y], off = uoff[y], n = ucnt[y];
++    const uint gu_code = ED_GU(exb, e);
++    const uint dn_code = ED_DN(exb, e);
++    const int c = int(ED_CHUNK(exb, e));
++    const uint body = ED_BODY(exb, e);
++    const bool is_sk_dn = (dn_code != 15u && dn_code != 16u && dn_code != 20u && dn_code != 24u);
++    const float inv_sq = is_sk_dn ? (1.0 / SEC4HF(c, body + uint(2 * r))) : 1.0;
++
++    const bool sup = (gu_code == 20u || gu_code == 21u || gu_code == 22u || gu_code == 23u) && n <= 128;
++    if (!sup) {
++        // situ fallback (original tile loop, per-subgroup row)
++        for (int t0 = 0; t0 < n; t0 += MOE_TB) {
++            const int mm = min(MOE_TB, n - t0);
++            uint pid[MOE_TB], tk[MOE_TB];
++            float ag[MOE_TB], au[MOE_TB];
++            for (int i = 0; i < MOE_TB; ++i) {
++                const uint p = i < mm ? uint(pair_list[off + t0 + i]) : 0u;
++                pid[i] = p; tk[i] = p >> 3;
++                ag[i] = 0.0; au[i] = 0.0;
++            }
++            if (gu_code == 15u)
++                sf4_w13(c, body, r, tk, mm, int(lane), ag, au);
++            else if (gu_code == 16u)
++                mx8_w13(c, body, r, tk, mm, int(lane), ag, au);
++            else if (gu_code == 20u)
++                gguf_w13(c, body, r, tk, mm, int(lane), ag, au);
++            else if (gu_code == 21u)
++                gguf_w13_iq2(c, body, r, tk, mm, int(lane), ag, au);
++            else if (gu_code == 22u)
++                gguf_w13_iq2xs(c, body, r, tk, mm, int(lane), ag, au);
++            else if (gu_code == 23u)
++                gguf_w13_iq2s(c, body, r, tk, mm, int(lane), ag, au);
++            else
++                sk_w13(c, body, r, int(gu_code), tk, mm, int(lane), ag, au);
++            for (int i = 0; i < mm; ++i) {
++                const float g = simd_sum(ag[i]);
++                const float u = simd_sum(au[i]);
++                if (lane == 0) h_act[pid[i] * 1152 + uint(r)] = situ_act(g, u) * inv_sq;
++            }
++        }
++        return;
++    }
++
++    // shared path: two halves of 4 rows; barriers uniform across workgroup
++    for (int h4 = 0; h4 < 2; ++h4) {
++        const int rl = int(sg) - h4 * 4;
++        const bool act = rl >= 0 && rl < 4;
++        const int rr = rbase + h4 * 4 + (act ? rl : 0);
++        if (act) {
++            for (int t = int(lane); t < n; t += 32) {
++                shA[rl * 128 + t] = 0.0;
++                shA[512 + rl * 128 + t] = 0.0;
++            }
++        }
++        for (int mat = 0; mat < 2; ++mat) {
++            if (act) sh_call(gu_code, c, body, rr, int(lane), mat, rl);
++            barrier();
++            if (act) {
++                const int sw0 = rl * 2304;
++                for (int t = 0; t < n; ++t) {
++                    const uint p = uint(pair_list[off + t]);
++                    const uint tkv = p >> 3;
++                    float part = 0.0;
++                    for (int unit = int(lane); unit < 288; unit += 32) {
++                        const uint col = sh_col_of(gu_code, unit);
++                        const uint xb = tkv * 2304u + col;
++                        const vec4 w0 = vec4(shW[sw0 + int(col)], shW[sw0 + int(col) + 1], shW[sw0 + int(col) + 2], shW[sw0 + int(col) + 3]);
++                        const vec4 w1 = vec4(shW[sw0 + int(col) + 4], shW[sw0 + int(col) + 5], shW[sw0 + int(col) + 6], shW[sw0 + int(col) + 7]);
++                        part += dot(w0, x4[xb >> 2]) + dot(w1, x4[(xb >> 2) + 1u]);
++                    }
++                    const float ssum = simd_sum(part);
++                    if (lane == 0) shA[mat * 512 + rl * 128 + t] += ssum;
++                }
++            }
++            barrier();
++        }
++        if (act && lane == 0) {
++            const float gs = shScale[rl * 2], us = shScale[rl * 2 + 1];
++            for (int t = 0; t < n; ++t) {
++                const uint p = uint(pair_list[off + t]);
++                const float g = shA[rl * 128 + t] * gs;
++                const float u = shA[512 + rl * 128 + t] * us;
++                h_act[p * 1152 + uint(rr)] = situ_act(g, u) * inv_sq;
++            }
++        }
++        barrier();
++    }
++}
+diff --git a/engine/vulkan/shaders/inkling2/ink_moe_gu_sh.spv b/engine/vulkan/shaders/inkling2/ink_moe_gu_sh.spv
+new file mode 100644
+index 0000000..213afbc
+Binary files /dev/null and b/engine/vulkan/shaders/inkling2/ink_moe_gu_sh.spv differ
 diff --git a/engine/vulkan/shaders/inkling2/ink_moe_gu_situ.comp b/engine/vulkan/shaders/inkling2/ink_moe_gu_situ.comp
 index 332298c..33cc853 100644
 --- a/engine/vulkan/shaders/inkling2/ink_moe_gu_situ.comp
