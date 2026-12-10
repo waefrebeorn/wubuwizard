@@ -3073,3 +3073,12 @@ Slice 4: prefill M>1 (block attn + q8row GEMM batch) + real-text tokenizer path.
 
 ## 2026-12-10 slice-2d DONE: exact IQ2_S gu (strata-vk, this commit chain)
 - gguf_w13_iq2s (82B blocks, 1024-grid, qh high bits, raw sign bytes). Bit-exact python; isolated exact; in-engine agree 14/16, k0 RMS 0.574, gguf=2176. Remaining SK = 896 experts on dn TYPE_40 (NVFP4) layers blk5,8,9,11,17,18,19. Next: NVFP4 dn kernel -> 3072/3072 native.
+
+## 2026-12-10 slice-2e DONE: exact NVFP4 dn (strata-vk a9723d3) — 3072/3072 native
+- gguf_w2_nvfp4: type40, 36B blocks (UE4M3 d[4] ggml-halving + E2M1 qs[32]), row 648B, rp*2*rowb pair stride, is_r1 lane split (v1 dual-row mapping degraded: agree14 k0 1.458 -> rewrite agree15/16 k0 0.554, sole flip k6 4647 vs 57345). is_sk_dn excludes 24 (SK inv_sq corruption). has_kernel case40. Composed blk5 exact <=2.6e-8. ALL 3072 experts native.
+- SPV lesson: stdin glslang compile silently stale (mtime check); file-concat method now standard.
+
+## OPEN: fullmask 15856895 GPU wedge (mixed placement only; default completes)
+- INK_NATIVE_LAYERS=15856895 hangs rc124; GPU 100%, host fence-poll, transfer queue wedges too, NO Xid (last Xid ts1012262 CE4 old). WAITDBG timestamps: batched stalls at dn k126 (first NVFP4 dn blk5); STEP(1/cb) at situ k730; STEPN varies -> mode/cadence-dependent first-hang dispatch.
+- Ruled out by experiment: placement headers+bounds (INK_DBG_PLACE 0 bad), plan meta/ucnt/uexp/uoff/pairs readback sane (26/144/48, ucntmax6), indirect handle/off correct, FORCE_DIRECT, descriptor cache (NOCACHE), pool (POOL_MB=0), doorbell=0, spv-off, chunk=1, MAX_BUF, situ early-return body, ucnt cap 128.
+- blk14-only / blk5+14 / fm-no14 / fm-no21 complete; fm (7.59GiB/2) wedges, fm-no14 (7.84GiB/2) fine -> composition-dependent, not single layer/size. Suspect: GPU VA/descriptor validity for a fm-placed blk5 body (host mirror correct, GPU-side sec4 piece VA suspect) or async staging race in plain exec path. Debug hooks in tree: VK_RT_STEP/STEPN/WAITDBG(+watch), INK_DBG_STEPMETA/GID/PLACE, INK_FORCE_DIRECT_MOE.

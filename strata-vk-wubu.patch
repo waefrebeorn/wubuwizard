@@ -935,9 +935,18 @@ index 0fadd77..5f4da83 100644
      if (lib_moe_pf < 0) { err = "moe prefill GLSL: " + err; return false; }
      // M=1 decode copy with one token per weight pass (MOE_TB 1): drops the 4-token register
 diff --git a/engine/src/inkling2/vulkan/ink_vk_common.h b/engine/src/inkling2/vulkan/ink_vk_common.h
-index 994045e..97fc3ae 100644
+index 994045e..89a95b5 100644
 --- a/engine/src/inkling2/vulkan/ink_vk_common.h
 +++ b/engine/src/inkling2/vulkan/ink_vk_common.h
+@@ -60,7 +60,7 @@ inline bool gguf_type_has_vulkan_kernel(uint32_t t) noexcept {
+         case 0: case 1: case 2: case 8:
+         case 10: case 11: case 12: case 13: case 14:
+         case 16: case 17: case 18: case 19: case 20:
+-        case 21: case 22: case 23: case 30: case 39: case 42:
++        case 21: case 22: case 23: case 30: case 39: case 40: case 42:
+             return true;
+         default:
+             return false;
 @@ -353,6 +353,13 @@ struct InkVulkanModel {
      vk::Buffer rel_proj_t_f16_buf;        // [24 * 1025 * 16] FP16 transposed (L1-hot for Vulkan 4 FlashAttention-2!)
      std::vector<InkExpertDev> experts;     // [24 * 128] indexed by layer * 128 + expert_id
@@ -1068,7 +1077,7 @@ index 994045e..97fc3ae 100644
          if (sec4_piece_bufs.size() > kMaxSec4Pieces) {
              err = "Section 4 spans " + std::to_string(sec4_piece_bufs.size()) +
                    " dl-wrap pieces, over the sec4[] descriptor array size (" +
-@@ -609,6 +711,12 @@ struct InkVulkanModel {
+@@ -609,6 +711,51 @@ struct InkVulkanModel {
                        std::to_string(abs_end) + ") does not fit any Vulkan sec4 piece";
                  return false;
              }
@@ -1078,10 +1087,49 @@ index 994045e..97fc3ae 100644
 +                experts[gid].chunk_idx = pool_piece_idx_;
 +                experts[gid].body_off = pool_off_of_[gid];
 +            }
++            if (std::getenv("INK_DBG_PLACE")) {
++                static uint32_t bad_cnt = 0;
++                const bool pooled = pool_on_ && pool_off_of_[gid] != UINT64_MAX;
++                const uint16_t k = pooled ? orig_chunk_[gid] : experts[gid].chunk_idx;
++                const uint64_t off = pooled ? orig_off_[gid] : experts[gid].body_off;
++                if (k < sec4_piece_bufs.size() && sec4_piece_bufs[k].ptr) {
++                    const char* p = (const char*)sec4_piece_bufs[k].ptr + off;
++                    uint32_t gu_t = 0, dn_t = 0;
++                    std::memcpy(&gu_t, p + 4, 4);
++                    std::memcpy(&dn_t, p + 8, 4);
++                    auto gu_type_of = [](uint8_t c) -> uint32_t {
++                        switch (c) { case 20: return 19; case 21: return 16;
++                                     case 22: return 17; case 23: return 22; default: return 0xFFFFFFFFu; } };
++                    auto dn_type_of = [](uint8_t c) -> uint32_t {
++                        switch (c) { case 20: return 42; case 24: return 40; default: return 0xFFFFFFFFu; } };
++                    const uint32_t wgu = gu_type_of(experts[gid].gu_code);
++                    const uint32_t wdn = dn_type_of(experts[gid].dn_code);
++                    if ((wgu != 0xFFFFFFFFu && gu_t != wgu) || (wdn != 0xFFFFFFFFu && dn_t != wdn)) {
++                        if (bad_cnt < 12)
++                            fprintf(stderr,
++                                    "[place] gid=%zu k=%u off=%llu want gu=%u dn=%u got gu=%u dn=%u codes=%u/%u\n",
++                                    gid, (unsigned)k, (unsigned long long)off,
++                                    wgu, wdn, gu_t, dn_t,
++                                    experts[gid].gu_code, experts[gid].dn_code);
++                        ++bad_cnt;
++                    }
++                    const uint64_t eb = gid < exp_body_bytes_.size() ? exp_body_bytes_[gid] : 0;
++                    const uint64_t lim = sec4_piece_bufs[k].bytes;
++                    if (eb && off + eb > lim) {
++                        if (bad_cnt < 20)
++                            fprintf(stderr,
++                                    "[place] OVERFLOW gid=%zu k=%u off=%llu bytes=%llu lim=%llu pooled=%d codes=%u/%u\n",
++                                    gid, (unsigned)k, (unsigned long long)off,
++                                    (unsigned long long)eb, (unsigned long long)lim,
++                                    (int)pooled, experts[gid].gu_code, experts[gid].dn_code);
++                        ++bad_cnt;
++                    }
++                }
++            }
          }
          if (n_sec4_chunks > 1 || eff_max_buf < hw_max_buf) {
              fprintf(stderr,
-@@ -619,6 +727,120 @@ struct InkVulkanModel {
+@@ -619,6 +766,120 @@ struct InkVulkanModel {
          return true;
      }
  
@@ -1202,7 +1250,7 @@ index 994045e..97fc3ae 100644
  #ifdef INK_VK_WITH_MODEL_FILE
      // Unified Apple Silicon Vulkan loader for Community/Unsloth .gguf and Official HF .safetensors via InkModelFile.
      // Streams & transcodes GGUF_RAW experts into anonymous page-aligned Unified Memory (zero temp files on disk!).
-@@ -703,7 +925,13 @@ struct InkVulkanModel {
+@@ -703,7 +964,13 @@ struct InkVulkanModel {
          if (!mf.read_section1(sec1, err)) return false;
  
          const size_t n_total = (size_t)man.c.n_phys * (size_t)man.c.n_experts;
@@ -1217,55 +1265,79 @@ index 994045e..97fc3ae 100644
          const auto& raw_dir = mf.expert_directory();
          std::vector<strata::artifact::StrataExpertEntry> adj_dir;
          ink2::transcode::plan_transcoded_expert_directory(mf, adj_dir);
-@@ -721,13 +949,28 @@ struct InkVulkanModel {
+@@ -721,13 +988,28 @@ struct InkVulkanModel {
              dir_idx_by_gid[gid] = i;
  
              bool native_ok = false;
-+            uint32_t native_gu_code = 20; // exb gu_code for native bodies (20=IQ1_S, 21=IQ2_XXS)
++            uint32_t native_gu_code = 20; // exb gu_code for native bodies (20=IQ1_S, 21=IQ2_XXS, 22=IQ2_XS, 23=IQ2_S)
++            uint32_t native_dn_code = 20; // exb dn_code for native bodies (20=Q2_0, 24=NVFP4)
              if (!force_sk && mf.kind == ink2::ModelSourceKind::Gguf && mf.gguf_adapter &&
                  i < raw_dir.size() && raw_dir[i].gu_code_id == FMT_GGUF_RAW && raw_dir[i].dn_code_id == FMT_GGUF_RAW &&
                  layer < mf.gguf_adapter->layers.size()) {
                  const auto& lm = mf.gguf_adapter->layers[layer];
 -                if (gguf_type_has_vulkan_kernel(lm.gu_type) &&
-+                // Exact-native Vulkan kernels exist for IQ1_S gu (19) + Q2_0 dn (42),
-+                // IQ2_XXS gu (16) + Q2_0 dn (42), IQ2_XS gu (17) + Q2_0 dn (42), and
-+                // IQ2_S gu (22) + Q2_0 dn (42) (gguf_w13/gguf_w13_iq2/gguf_w13_iq2xs/
-+                // gguf_w13_iq2s/gguf_w2); other GGUF types take the SK transcode.
++                // Exact-native Vulkan kernels: gu in {IQ1_S(19), IQ2_XXS(16), IQ2_XS(17),
++                // IQ2_S(22)} (gguf_w13*) and dn in {Q2_0(42) -> code20, NVFP4(40) ->
++                // code24} (gguf_w2/gguf_w2_nvfp4); other GGUF types take SK transcode.
 +                static const int native_layer_mask = [](){ const char* e = std::getenv("INK_NATIVE_LAYERS"); return e ? (int)std::strtol(e, nullptr, 0) : -1; }();
-+                const bool iq1s_ok = (lm.gu_type == 19 && lm.dn_type == 42);
-+                const bool iq2xxs_ok = (lm.gu_type == 16 && lm.dn_type == 42);
-+                const bool iq2xs_ok = (lm.gu_type == 17 && lm.dn_type == 42);
-+                const bool iq2s_ok = (lm.gu_type == 22 && lm.dn_type == 42);
-+                if ((iq1s_ok || iq2xxs_ok || iq2xs_ok || iq2s_ok) &&
++                const bool gu19 = (lm.gu_type == 19), gu16 = (lm.gu_type == 16);
++                const bool gu17 = (lm.gu_type == 17), gu22 = (lm.gu_type == 22);
++                const bool dn42 = (lm.dn_type == 42), dn40 = (lm.dn_type == 40);
++                if (((gu19 || gu16 || gu17 || gu22) && (dn42 || dn40)) &&
 +                    (native_layer_mask < 0 || (layer < 31 && (native_layer_mask & (1 << layer)))) &&
 +                    gguf_type_has_vulkan_kernel(lm.gu_type) &&
                      gguf_type_has_vulkan_kernel(lm.dn_type)) {
                      native_ok = true;
-+                    if (iq2xxs_ok) native_gu_code = 21;
-+                    else if (iq2xs_ok) native_gu_code = 22;
-+                    else if (iq2s_ok) native_gu_code = 23;
++                    if (gu16) native_gu_code = 21;
++                    else if (gu17) native_gu_code = 22;
++                    else if (gu22) native_gu_code = 23;
++                    if (dn40) native_dn_code = 24;
                  }
              }
              const auto& ent = native_ok ? raw_dir[i] : adj_dir[i];
-@@ -737,7 +980,7 @@ struct InkVulkanModel {
+@@ -737,8 +1019,8 @@ struct InkVulkanModel {
              experts[gid] = InkExpertDev{
                  cur_exp_off,
                  ent.dn_offset,
 -                ent.gu_code_id,
+-                ent.dn_code_id,
 +                native_ok ? native_gu_code : ent.gu_code_id,
-                 ent.dn_code_id,
++                native_ok ? native_dn_code : ent.dn_code_id,
                  0,
              };
-@@ -794,7 +1037,6 @@ struct InkVulkanModel {
+             cur_exp_off += ((uint64_t)ent.body_bytes + 63ull) & ~63ull;
+@@ -793,8 +1075,28 @@ struct InkVulkanModel {
+             plan_body_bytes[gid] = body.size();
              return true;
          }, err);
++        if (const char* dg = std::getenv("INK_DBG_GID")) {
++            const size_t gid = (size_t)std::strtoul(dg, nullptr, 0);
++            const auto& ex = experts[gid];
++            const uint8_t* bp = base + sec4_off + ex.body_off;
++            auto U32 = [&](size_t o){ uint32_t v; std::memcpy(&v, bp + o, 4); return v; };
++            auto F32 = [&](size_t o){ float v; std::memcpy(&v, bp + o, 4); return v; };
++            std::vector<uint8_t> ref; std::string lerr;
++            size_t di = dir_idx_by_gid[gid];
++            bool rok = mf.read_expert_body(di, ref, lerr);
++            size_t nd = rok ? 0 : 999;
++            size_t first = 0;
++            if (rok) {
++                size_t nb = std::min(ref.size(), plan_body_bytes[gid]);
++                for (size_t i = 0; i < nb; ++i) if (bp[i] != ref[i]) { if (!nd) first = i; ++nd; }
++            }
++            std::fprintf(stderr, "[dbg-gid] gid=%zu body_off=%u dn_off=%u gu=%u dn=%u gut=%u dnt=%u flags=%u gs=%g us=%g ds=%g keep=%u refok=%d refsz=%zu plansz=%zu ndiff=%zu firstdiff=%zu\n",
++                gid, ex.body_off, ex.dn_off, ex.gu_code, ex.dn_code, U32(4), U32(8), U32(12), F32(16), F32(20), F32(24),
++                (unsigned)keep_native[gid], (int)rok, ref.size(), plan_body_bytes[gid], nd, first);
++            if (const char* dp = std::getenv("INK_DBG_DUMP"))
++                if (FILE* f = std::fopen(dp, "wb")) { std::fwrite(bp, 1, plan_body_bytes[gid], f); std::fclose(f); }
++        }
          if (!ok) return false;
 -
          // 5. Wrap zero-copy in Vulkan buffer(s) + upload descriptors & pre-oriented tables
          if (!wrap_model_buffers(cx, plan_body_bytes, err)) return false;
  
 diff --git a/engine/src/inkling2/vulkan/ink_vk_runner.h b/engine/src/inkling2/vulkan/ink_vk_runner.h
-index 9e4584d..6aaf89f 100644
+index 9e4584d..f63d1b9 100644
 --- a/engine/src/inkling2/vulkan/ink_vk_runner.h
 +++ b/engine/src/inkling2/vulkan/ink_vk_runner.h
 @@ -17,7 +17,12 @@
@@ -1528,7 +1600,77 @@ index 9e4584d..6aaf89f 100644
                  d.p = &p_lin_f32;
                  d.grid[0] = (uint32_t)((N + 3) / 4);
                  d.grid[1] = (uint32_t)((M + 3) / 4);
-@@ -1386,6 +1579,220 @@ struct InkVulkanRunner {
+@@ -1364,6 +1557,69 @@ struct InkVulkanRunner {
+     }
+ 
+     double exec_dispatches(const std::vector<vk::Dispatch>& ds) {
++        if (std::getenv("VK_RT_WAITDBG"))
++            cx->waitdbg_watch(&b_moe_ucnt, &b_moe_uexp, &b_moe_meta);
++        if (std::getenv("INK_FORCE_DIRECT_MOE") && !std::getenv("INK_DBG_STEPMETA")) {
++            std::vector<vk::Dispatch> cds = ds;
++            for (auto& d : cds) {
++                if (d.indirect == &b_moe_meta && d.ind_off == 2 * sizeof(uint32_t)) {
++                    d.indirect = nullptr;
++                    d.grid[0] = 144; d.grid[1] = 128; d.grid[2] = 1;
++                }
++            }
++            return cx->run_graph(cds);
++        }
++        if (std::getenv("INK_DBG_STEPMETA")) {
++            double t = 0;
++            for (size_t k = 0; k < ds.size(); ++k) {
++                if (k >= 715 && k <= 745) {
++                    fprintf(stderr, "[stepmeta] k=%zu pipe=%s grid=%u,%u ind=%d\n", k,
++                            ds[k].p ? ds[k].p->name.c_str() : "(null)",
++                            ds[k].grid[0], ds[k].grid[1], ds[k].indirect ? 1 : 0);
++                    if (k == 730) {
++                        fprintf(stderr, "[stepmeta] ind_handle=%p b_moe_meta.handle=%p ind_off=%zu\n",
++                                ds[k].indirect ? ds[k].indirect->handle : nullptr,
++                                b_moe_meta.handle, ds[k].ind_off);
++                        for (size_t ai = 0; ai < ds[k].args.size(); ++ai) {
++                            const auto& a = ds[k].args[ai];
++                            fprintf(stderr, "[stepmeta]  arg%zu buf=%p handle=%p off=%zu bind=%d nbufs=%d nbytes=%zu\n",
++                                    ai, (const void*)a.buf, a.buf ? a.buf->handle : nullptr,
++                                    a.off, a.bind, a.n_bufs, a.bytes.size());
++                        }
++                        fprintf(stderr, "[stepmeta] members meta=%p ucnt=%p uexp=%p uoff=%p pairs=%p tiles=%p\n",
++                                (const void*)&b_moe_meta, (const void*)&b_moe_ucnt,
++                                (const void*)&b_moe_uexp, (const void*)&b_moe_uoff,
++                                (const void*)&b_moe_pairs, (const void*)&b_moe_tiles);
++                    }
++                }
++                std::vector<vk::Dispatch> one{ds[k]};
++                if (std::getenv("INK_FORCE_DIRECT_MOE") && one[0].indirect == &b_moe_meta &&
++                    one[0].ind_off == 2 * sizeof(uint32_t)) {
++                    one[0].indirect = nullptr;
++                    one[0].grid[0] = 144; one[0].grid[1] = 128; one[0].grid[2] = 1;
++                }
++                t += cx->run_graph(one, 1);
++                if (ds[k].p && ds[k].p->name.find("moe_plan") != std::string::npos) {
++                    uint32_t meta[16] = {0};
++                    uint32_t ucnt[128] = {0};
++                    uint32_t uexp[128] = {0};
++                    uint32_t uoff[128] = {0};
++                    uint32_t pairs[48] = {0};
++                    cx->transfer({vk::Context::read(b_moe_meta, 0, meta, sizeof(meta)),
++                                  vk::Context::read(b_moe_ucnt, 0, ucnt, sizeof(ucnt)),
++                                  vk::Context::read(b_moe_uexp, 0, uexp, sizeof(uexp)),
++                                  vk::Context::read(b_moe_uoff, 0, uoff, sizeof(uoff)),
++                                  vk::Context::read(b_moe_pairs, 0, pairs, sizeof(pairs))});
++                    uint32_t mx = 0, emx = 0;
++                    for (int i = 0; i < 128; ++i) { mx = std::max(mx, ucnt[i]); emx = std::max(emx, uexp[i]); }
++                    fprintf(stderr,
++                            "[stepmeta] k=%zu meta0=%u meta3=%u meta2=%u meta4=%u meta1=%u ucntmax=%u ucnt0=%u uexpmax=%u uexp0=%u uoff0=%u pair0=%u\n",
++                            k, meta[0], meta[3], meta[2], meta[4], meta[1], mx, ucnt[0], emx, uexp[0], uoff[0], pairs[0]);
++                    fflush(stderr);
++                }
++            }
++            return t;
++        }
+         if (m5.active && m5.use_flat_tape) {
+             flat_ds_.clear();
+             if (flat_ds_.capacity() < ds.size()) flat_ds_.reserve(ds.size());
+@@ -1386,6 +1642,220 @@ struct InkVulkanRunner {
          return cx->run_graph(ds);
      }
  
@@ -1749,7 +1891,7 @@ index 9e4584d..6aaf89f 100644
      void push_f32_to_f16(std::vector<vk::Dispatch>& ds, const vk::Arg& src, const vk::Arg& dst, int n_floats, bool barrier = true) {
          vk::Dispatch d;
          d.barrier = barrier;
-@@ -2416,7 +2823,9 @@ struct InkVulkanRunner {
+@@ -2416,7 +2886,9 @@ struct InkVulkanRunner {
                      vk::Dispatch d;
                      d.p = &p_router_topk8_plan_m1; d.grid[0] = 1; d.tg[0] = 128;
                      d.args = {vk::Arg::B(b_r_logits), mod->tw(p + ".mlp.gate.bias"),
@@ -1760,7 +1902,7 @@ index 9e4584d..6aaf89f 100644
                                vk::Arg::B(b_moe_uexp), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
                                vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::V(c.route_scale)};
                      ds.push_back(std::move(d));
-@@ -2438,7 +2847,7 @@ struct InkVulkanRunner {
+@@ -2438,7 +2910,7 @@ struct InkVulkanRunner {
                          ds.push_back(std::move(d));
                      }
                  }
@@ -1769,7 +1911,7 @@ index 9e4584d..6aaf89f 100644
                  if (use_moe_mm) {
                      {
                          vk::Dispatch d;
-@@ -2486,6 +2895,10 @@ struct InkVulkanRunner {
+@@ -2486,6 +2958,10 @@ struct InkVulkanRunner {
                          // vk V1: generic situ kernel covers every codec.
                          { d.p = M == 1 ? &p_moe_gu_m1 : M >= kMoePfMinM ? &p_moe_gu_pf : &p_moe_gu; d.ind_off = 2 * sizeof(uint32_t); }
                          d.tg[0] = 256; d.indirect = &b_moe_meta;
@@ -1780,7 +1922,7 @@ index 9e4584d..6aaf89f 100644
                          d.args = {vk::Arg::BArr(mod->sec4_piece_bufs.data(), (int)mod->sec4_piece_bufs.size(), 0),
                                    vk::Arg::B(mod->expert_dev_buf, ex_off), vk::Arg::B(b_mlp_in),
                                    vk::Arg::B(b_moe_uexp), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
-@@ -2511,6 +2924,10 @@ struct InkVulkanRunner {
+@@ -2511,6 +2987,10 @@ struct InkVulkanRunner {
                          // vk V1: generic situ dn kernel covers every codec.
                          d.p = M == 1 ? &p_moe_dn_m1 : M >= kMoePfMinM ? &p_moe_dn_pf : &p_moe_dn; d.ind_off = 2 * sizeof(uint32_t);
                          d.tg[0] = 256; d.indirect = &b_moe_meta;
@@ -1791,7 +1933,7 @@ index 9e4584d..6aaf89f 100644
                          d.args = {vk::Arg::BArr(mod->sec4_piece_bufs.data(), (int)mod->sec4_piece_bufs.size(), 0),
                                    vk::Arg::B(mod->expert_dev_buf, ex_off), vk::Arg::B(b_topk_w),
                                    vk::Arg::B(b_moe_uexp), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
-@@ -2931,7 +3348,7 @@ struct InkVulkanRunner {
+@@ -2931,7 +3411,7 @@ struct InkVulkanRunner {
          const int D = c.hidden;
          const int M_stride = M * D;
          const bool is_tree = step.is_tree;
@@ -1800,7 +1942,7 @@ index 9e4584d..6aaf89f 100644
          const OutShape shape{logits_out != nullptr, argmax_out != nullptr, cand_out ? cand_out->K : 0};
          std::vector<vk::Dispatch> ds;
          std::vector<size_t> visit_marks;
-@@ -3035,7 +3452,11 @@ struct InkVulkanRunner {
+@@ -3035,7 +3515,11 @@ struct InkVulkanRunner {
              fprintf(stderr, "[dump argmax] %d %d %d %d\n", ai[0], ai[1], ai[2], ai[3]);
              return true;
          }
@@ -1813,7 +1955,7 @@ index 9e4584d..6aaf89f 100644
              if (!tape.cb) tape = cx->record_graph(ds);
              cx->submit(tape);
              InkBatchStep next = step;
-@@ -3097,6 +3518,32 @@ struct InkVulkanRunner {
+@@ -3097,6 +3581,32 @@ struct InkVulkanRunner {
              }
          }
  
@@ -1982,10 +2124,10 @@ new file mode 100644
 index 0000000..2b53191
 Binary files /dev/null and b/engine/vulkan/shaders/inkling2/ink_linear_f32_mm.spv differ
 diff --git a/engine/vulkan/shaders/inkling2/ink_moe_common.glsl b/engine/vulkan/shaders/inkling2/ink_moe_common.glsl
-index 5c6e704..afcc0ce 100644
+index 5c6e704..43bb026 100644
 --- a/engine/vulkan/shaders/inkling2/ink_moe_common.glsl
 +++ b/engine/vulkan/shaders/inkling2/ink_moe_common.glsl
-@@ -275,9 +275,39 @@ void sk_w2(int c, uint body, uint dn_off, int rp, int F, uint pid[MOE_TB], int m
+@@ -275,9 +275,85 @@ void sk_w2(int c, uint body, uint dn_off, int rp, int F, uint pid[MOE_TB], int m
      }
  }
  
@@ -2000,6 +2142,52 @@ index 5c6e704..afcc0ce 100644
 +    const uint q = (uint(S4B(c, blk + 2u + (e >> 2))) >> (2u * (e & 3u))) & 3u;
 +    return d * (float(q) - 1.0);
 +}
++
++// UE4M3 (unsigned E4M3) raw scale, ggml convention (halving cancels kvalues_fp4 x2).
++float ink_ue4m3_raw(uint x) {
++    if (x == 0u || x == 0x7fu) return 0.0;
++    const uint e = (x >> 3) & 15u, m = x & 7u;
++    return e == 0u ? float(m) * 0.001953125
++                   : uintBitsToFloat(((e + 120u) << 23) | (m << 20));
++}
++// NVFP4 exact dn (type 40): block 36 B = d[4] UE4M3 @0..3 + qs[32] packed E2M1 @4..
++// Sub s (16 elems): byte j low nibble -> elem s*16+j, high nibble -> s*16+j+8.
++void gguf_w2_nvfp4(int c, uint body, uint dn_off, int rp, uint pid[MOE_TB], int mm, int lane,
++                   inout float a0[MOE_TB], inout float a1[MOE_TB]) {
++    if (SEC4U32(c, body + 8u) != 40u) return; // NVFP4 only
++    const float ds = SEC4F32(c, body + 24u);
++    const uint rowb = 648u; // 18 blocks x 36 B
++    const uint r0b = body + dn_off + uint(rp) * 2u * rowb; // rp is a row PAIR
++    const uint r1b = r0b + rowb;
++    for (int unit = lane; unit < 288; unit += 32) {
++        const bool is_r1 = unit >= 144;
++        const uint u = is_r1 ? uint(unit - 144) : uint(unit); // 0..143 per row
++        const uint blk = u >> 3, sub = (u >> 1) & 3u, hf = u & 1u;
++        const uint bb = (is_r1 ? r1b : r0b) + blk * 36u;
++        const float d = ink_ue4m3_raw(uint(S4B(c, bb + sub)));
++        const uint qoff = 4u + sub * 8u;
++        const uint sh = hf * 4u; // low nibbles (hf=0) or high nibbles (hf=1)
++        // elems 0..3 of unit from bytes qoff+0..3, elems 4..7 from bytes qoff+4..7
++        const vec4 w0 = d * vec4(moe_e2m1((uint(S4B(c, bb + qoff + 0u)) >> sh) & 15u),
++                                 moe_e2m1((uint(S4B(c, bb + qoff + 1u)) >> sh) & 15u),
++                                 moe_e2m1((uint(S4B(c, bb + qoff + 2u)) >> sh) & 15u),
++                                 moe_e2m1((uint(S4B(c, bb + qoff + 3u)) >> sh) & 15u));
++        const vec4 w1 = d * vec4(moe_e2m1((uint(S4B(c, bb + qoff + 4u)) >> sh) & 15u),
++                                 moe_e2m1((uint(S4B(c, bb + qoff + 5u)) >> sh) & 15u),
++                                 moe_e2m1((uint(S4B(c, bb + qoff + 6u)) >> sh) & 15u),
++                                 moe_e2m1((uint(S4B(c, bb + qoff + 7u)) >> sh) & 15u));
++        const uint col = blk * 64u + sub * 16u + hf * 8u;
++        for (int i = 0; i < mm; ++i) {
++            const uint xb = pid[i] * 1152u + col;
++            const vec4 x0 = h4[xb >> 2];
++            const vec4 x1 = h4[(xb >> 2) + 1u];
++            const float val = dot(w0, x0) + dot(w1, x1);
++            if (is_r1) a1[i] += val; else a0[i] += val;
++        }
++    }
++    for (int i = 0; i < mm; ++i) { a0[i] *= ds; a1[i] *= ds; }
++}
++
  void gguf_w2(int c, uint body, uint dn_off, int rp, uint pid[MOE_TB], int mm, int lane,
 -             inout float a0[MOE_TB], inout float a1[MOE_TB]) {}
 +             inout float a0[MOE_TB], inout float a1[MOE_TB]) {
@@ -2030,8 +2218,21 @@ index 5c6e704..afcc0ce 100644
 +    for (int i = 0; i < mm; ++i) { a0[i] *= ds; a1[i] *= ds; }
 +}
 +
+diff --git a/engine/vulkan/shaders/inkling2/ink_moe_dn.comp b/engine/vulkan/shaders/inkling2/ink_moe_dn.comp
+index d51c227..fabf1c3 100644
+--- a/engine/vulkan/shaders/inkling2/ink_moe_dn.comp
++++ b/engine/vulkan/shaders/inkling2/ink_moe_dn.comp
+@@ -35,6 +35,8 @@ void main() {
+             mx8_w2(c, body, dn_off, rp, pid, mm, int(lane), a0, a1);
+         else if (dn_code == 20u)
+             gguf_w2(c, body, dn_off, rp, pid, mm, int(lane), a0, a1);
++        else if (dn_code == 24u)
++            gguf_w2_nvfp4(c, body, dn_off, rp, pid, mm, int(lane), a0, a1);
+         else
+             sk_w2(c, body, dn_off, rp, int(dn_code), pid, mm, int(lane), a0, a1);
+         for (int i = 0; i < MOE_TB; ++i) {
 diff --git a/engine/vulkan/shaders/inkling2/ink_moe_dn.spv b/engine/vulkan/shaders/inkling2/ink_moe_dn.spv
-index c1d4ef0..ce0ad8c 100644
+index c1d4ef0..155a4c6 100644
 Binary files a/engine/vulkan/shaders/inkling2/ink_moe_dn.spv and b/engine/vulkan/shaders/inkling2/ink_moe_dn.spv differ
 diff --git a/engine/vulkan/shaders/inkling2/ink_moe_dn_gemm.comp b/engine/vulkan/shaders/inkling2/ink_moe_dn_gemm.comp
 new file mode 100644
@@ -2333,7 +2534,7 @@ new file mode 100644
 index 0000000..4dd3517
 Binary files /dev/null and b/engine/vulkan/shaders/inkling2/ink_moe_gu_gemm.spv differ
 diff --git a/engine/vulkan/shaders/inkling2/ink_moe_gu_situ.comp b/engine/vulkan/shaders/inkling2/ink_moe_gu_situ.comp
-index 332298c..dbddc7b 100644
+index 332298c..10f74f0 100644
 --- a/engine/vulkan/shaders/inkling2/ink_moe_gu_situ.comp
 +++ b/engine/vulkan/shaders/inkling2/ink_moe_gu_situ.comp
 @@ -1,5 +1,1213 @@
@@ -3550,6 +3751,15 @@ index 332298c..dbddc7b 100644
  layout(local_size_x = 256) in;
  layout(set=0, binding=1) readonly buffer ExB { uint8_t exb[]; };
  layout(set=0, binding=3) readonly buffer UExp { int uexp[]; };
+@@ -21,7 +1229,7 @@ void main() {
+     const uint dn_code = ED_DN(exb, e);
+     const int c = int(ED_CHUNK(exb, e));
+     const uint body = ED_BODY(exb, e);
+-    const bool is_sk_dn = (dn_code != 15u && dn_code != 16u && dn_code != 20u);
++    const bool is_sk_dn = (dn_code != 15u && dn_code != 16u && dn_code != 20u && dn_code != 24u);
+     const float inv_sq = is_sk_dn ? (1.0 / SEC4HF(c, body + uint(2 * r))) : 1.0;
+ 
+     for (int t0 = 0; t0 < n; t0 += MOE_TB) {
 @@ -39,6 +1247,12 @@ void main() {
              mx8_w13(c, body, r, tk, mm, int(lane), ag, au);
          else if (gu_code == 20u)
@@ -3564,7 +3774,7 @@ index 332298c..dbddc7b 100644
              sk_w13(c, body, r, int(gu_code), tk, mm, int(lane), ag, au);
          for (int i = 0; i < MOE_TB; ++i) {
 diff --git a/engine/vulkan/shaders/inkling2/ink_moe_gu_situ.spv b/engine/vulkan/shaders/inkling2/ink_moe_gu_situ.spv
-index 78760e7..9c8a803 100644
+index 78760e7..cf1f78c 100644
 Binary files a/engine/vulkan/shaders/inkling2/ink_moe_gu_situ.spv and b/engine/vulkan/shaders/inkling2/ink_moe_gu_situ.spv differ
 diff --git a/engine/vulkan/shaders/inkling2/ink_moe_gu_skgemm.comp b/engine/vulkan/shaders/inkling2/ink_moe_gu_skgemm.comp
 new file mode 100644
@@ -3952,7 +4162,7 @@ new file mode 100644
 index 0000000..e27f512
 Binary files /dev/null and b/engine/vulkan/shaders/inkling2/nb_silu_mul.spv differ
 diff --git a/engine/vulkan/src/vk_rt.cpp b/engine/vulkan/src/vk_rt.cpp
-index 73e1762..a5bac91 100644
+index 73e1762..5c21bf4 100644
 --- a/engine/vulkan/src/vk_rt.cpp
 +++ b/engine/vulkan/src/vk_rt.cpp
 @@ -81,6 +81,18 @@ struct Context::Impl {
@@ -4345,7 +4555,44 @@ index 73e1762..a5bac91 100644
  void Context::reserve_transfer(size_t bytes) {
      // UMA: alloc_device buffers are mapped, so transfer() never stages
      if (bytes <= xfer_stage_.bytes || !has_pure_device_local(*impl_)) return;
-@@ -2332,6 +2585,14 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+@@ -2311,6 +2564,36 @@ double Context::run(const std::vector<Dispatch>& ds, int reps, bool, bool barrie
+ }
+ 
+ double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
++    if (count == (size_t)-1 || count > ds.size()) count = ds.size();
++    if (std::getenv("VK_RT_STEP") && count > 1) {
++        double t = 0;
++        for (size_t k = 0; k < count; ++k) {
++            fprintf(stderr, "[step] k=%zu pipe=%s\n", k,
++                    ds[k].p ? ds[k].p->name.c_str() : "(null)");
++            fflush(stderr);
++            std::vector<Dispatch> one{ds[k]};
++            t += run_graph(one, 1);
++        }
++        return t;
++    }
++    if (const char* se = std::getenv("VK_RT_STEPN"); se && count > 1) {
++        static thread_local int stepn_depth = 0;
++        const size_t n = (size_t)std::strtoul(se, nullptr, 0);
++        if (n && stepn_depth == 0) {
++            ++stepn_depth;
++            double t = 0;
++            for (size_t k0 = 0; k0 < count; k0 += n) {
++                const size_t kn = std::min(count, k0 + n);
++                fprintf(stderr, "[stepn] k=%zu..%zu first=%s\n", k0, kn - 1,
++                        ds[k0].p ? ds[k0].p->name.c_str() : "(null)");
++                fflush(stderr);
++                std::vector<Dispatch> sub(ds.begin() + (long)k0, ds.begin() + (long)kn);
++                t += run_graph(sub, sub.size());
++            }
++            --stepn_depth;
++            return t;
++        }
++    }
+     Recorded r = record_graph(ds, count);
+     submit(r);
+     return wait(r);
+@@ -2332,6 +2615,14 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
      bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
      vkBeginCommandBuffer(cb, &bi);
  
@@ -4360,7 +4607,7 @@ index 73e1762..a5bac91 100644
      // STRATA_VK_TIME_GRAPH: one TOP_OF_PIPE stamp before the first dispatch
      // plus a COMPUTE_SHADER stamp after each; durations attribute to the
      // pipeline name after the fence.
-@@ -2365,6 +2626,11 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+@@ -2365,6 +2656,11 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
              fatal("run_graph", "dispatch of unbound pipeline: " +
                                (d.p ? d.p->name : std::string("(null)")));
          require_fit(d);
@@ -4372,7 +4619,33 @@ index 73e1762..a5bac91 100644
          PipelineImpl* p = (PipelineImpl*)d.p->handle;
          if (d.barrier && k) {
              VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-@@ -2493,14 +2759,23 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+@@ -2473,13 +2769,20 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+                 key.append((const char*)&wrs[q].descriptorCount, sizeof(uint32_t));
+             }
+             key.append((const char*)infos.data(), infos.size() * sizeof(VkDescriptorBufferInfo));
+-            auto [it, fresh] = i.dset_cache.try_emplace(key, VK_NULL_HANDLE);
+-            if (fresh) {
+-                it->second = alloc_cached_set(i, p->dset_layout);
+-                for (auto& w : wrs) w.dstSet = it->second;
++            static const bool nocache = std::getenv("VK_RT_NOCACHE") != nullptr;
++            if (nocache) {
++                dset = alloc_cached_set(i, p->dset_layout);
++                for (auto& w : wrs) w.dstSet = dset;
+                 vkUpdateDescriptorSets(i.dev, (uint32_t)wrs.size(), wrs.data(), 0, nullptr);
++            } else {
++                auto [it, fresh] = i.dset_cache.try_emplace(key, VK_NULL_HANDLE);
++                if (fresh) {
++                    it->second = alloc_cached_set(i, p->dset_layout);
++                    for (auto& w : wrs) w.dstSet = it->second;
++                    vkUpdateDescriptorSets(i.dev, (uint32_t)wrs.size(), wrs.data(), 0, nullptr);
++                }
++                dset = it->second;
+             }
+-            dset = it->second;
+             vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout, 0, 1,
+                                     &dset, 0, nullptr);
+         }
+@@ -2493,14 +2796,23 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
          if (filltest) {
              for (const Arg& a : d.args)
                  if (a.buf) {
@@ -4400,7 +4673,73 @@ index 73e1762..a5bac91 100644
          else
              vkCmdDispatch(cb, d.grid[0], d.grid[1], d.grid[2]);
          // COMPUTE_SHADER stamp after each dispatch: waits for this dispatch to
-@@ -2563,6 +2838,18 @@ double Context::wait(Recorded& r) {
+@@ -2538,10 +2850,63 @@ void Context::submit(Recorded& r) {
+     ++i.tapes_in_flight;
+ }
+ 
+-double Context::wait(Recorded& r) {
+-    if (!r.cb) return 0;
++static const Buffer* g_watch_ucnt = nullptr;
++static const Buffer* g_watch_uexp = nullptr;
++static const Buffer* g_watch_meta = nullptr;
++void Context::waitdbg_watch(const Buffer* ucnt, const Buffer* uexp, const Buffer* meta) {
++    g_watch_ucnt = ucnt;
++    g_watch_uexp = uexp;
++    g_watch_meta = meta;
++}
++
++double Context::wait(Recorded& r) {    if (!r.cb) return 0;
+     Impl& i = *impl_;
+     VkFence fence = (VkFence)r.fence;
++    if (std::getenv("VK_RT_WAITDBG") && r.qpool) {
++        VkQueryPool qpool = (VkQueryPool)r.qpool;
++        const uint32_t nq = (uint32_t)r.names.size() + 1;
++        std::vector<uint64_t> qr((size_t)nq * 2);
++        int stalls = 0;
++        fprintf(stderr, "[waitdbg] entering wait names=%zu\n", r.names.size());
++        fflush(stderr);
++        while (vkWaitForFences(i.dev, 1, &fence, VK_TRUE, 3000000000ull) == VK_TIMEOUT) {
++            VkResult qr_rc = vkGetQueryPoolResults(i.dev, qpool, 0, nq, nq * sizeof(uint64_t) * 2, qr.data(),
++                                      sizeof(uint64_t) * 2,
++                                      VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WITH_AVAILABILITY_BIT);
++            fprintf(stderr, "[waitdbg] stall %d qrc=%d\n", stalls, (int)qr_rc);
++            fflush(stderr);
++            if (qr_rc == VK_SUCCESS || qr_rc == VK_NOT_READY) {
++                int last = -1;
++                for (uint32_t q = 0; q < nq; ++q)
++                    if (qr[2 * q + 1]) last = (int)q;
++                fprintf(stderr, "[waitdbg] stall %d last_avail_ts=%d next_dispatch=%s\n", stalls,
++                        last, (last + 1 < (int)r.names.size()) ? r.names[last + 1].c_str() : "(end)");
++                fflush(stderr);
++            }
++            if (stalls == 0 && g_watch_ucnt) {
++                uint32_t meta[16] = {0}, uc[128] = {0}, ue[128] = {0};
++                if (g_watch_ucnt->ptr && g_watch_uexp->ptr && g_watch_meta->ptr) {
++                    memcpy(meta, g_watch_meta->ptr, sizeof(meta));
++                    memcpy(uc, g_watch_ucnt->ptr, sizeof(uc));
++                    memcpy(ue, g_watch_uexp->ptr, sizeof(ue));
++                } else {
++                    fprintf(stderr, "[waitdbg] MIDHANG no host ptr ucnt=%p uexp=%p meta=%p\n",
++                            g_watch_ucnt->ptr, g_watch_uexp->ptr, g_watch_meta->ptr);
++                    fflush(stderr);
++                }
++                fprintf(stderr, "[waitdbg] MIDHANG meta0=%u meta2=%u ucnt[0..15]=", meta[0], meta[2]);
++                for (int a = 0; a < 16; ++a) fprintf(stderr, "%u,", uc[a]);
++                fprintf(stderr, " uexp[0..15]=");
++                for (int a = 0; a < 16; ++a) fprintf(stderr, "%u,", ue[a]);
++                fprintf(stderr, "\n");
++                fflush(stderr);
++            }
++            if (++stalls > 4) break;
++        }
++        if (stalls > 4) {
++            // fall through to the normal blocking wait below (will hang; timeout kills us)
++        }
++    }
+     vkWaitForFences(i.dev, 1, &fence, VK_TRUE, UINT64_MAX);
+     --i.tapes_in_flight;
+     const double gpu = now_s() - r.t_submit;  // wall-time stand-in until timestamp queries land
+@@ -2563,6 +2928,18 @@ double Context::wait(Recorded& r) {
      return gpu;
  }
  
@@ -4420,7 +4759,7 @@ index 73e1762..a5bac91 100644
      if (!r.cb) return;
      Impl& i = *impl_;
 diff --git a/engine/vulkan/src/vk_rt.h b/engine/vulkan/src/vk_rt.h
-index d329ea4..5d03653 100644
+index d329ea4..1056ff7 100644
 --- a/engine/vulkan/src/vk_rt.h
 +++ b/engine/vulkan/src/vk_rt.h
 @@ -111,6 +111,7 @@ struct Dispatch {
@@ -4439,9 +4778,11 @@ index d329ea4..5d03653 100644
      uint64_t max_buffer_length() const;          // maxStorageBufferRange
  
      // Runtime compile: .comp GLSL files (+ prelude defines) -> SPIR-V module
-@@ -226,6 +228,19 @@ public:
+@@ -225,7 +227,21 @@ public:
+         return {Transfer::Write, &dst, off, nullptr, 0, n, nullptr, src};
      }
      void transfer(const std::vector<Transfer>& ops);
++    void waitdbg_watch(const Buffer* ucnt, const Buffer* uexp, const Buffer* meta);
      void reserve_transfer(size_t bytes);
 +    // WuBu Stage C: async host->device copies on a dedicated transfer queue.
 +    // Returns a binary-semaphore handle (void*) signaled when the copies
@@ -4459,7 +4800,7 @@ index d329ea4..5d03653 100644
      uint64_t allocated() const { return allocated_; }
      // Metal-parity shims (Vulkan has no residency/family distinctions):
      Buffer alloc_untracked(size_t bytes) { return alloc(bytes); }
-@@ -255,6 +270,7 @@ public:
+@@ -255,6 +271,7 @@ public:
      Recorded record_graph(const std::vector<Dispatch>& ds, size_t count = (size_t)-1);
      void submit(Recorded& r);
      double wait(Recorded& r);
