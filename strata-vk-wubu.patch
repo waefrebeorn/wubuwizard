@@ -1498,7 +1498,7 @@ index 0000000..e05073d
 +} // namespace nb_detail
 +} // namespace ink2
 diff --git a/engine/src/inkling2/vulkan/ink_vk_backend.cpp b/engine/src/inkling2/vulkan/ink_vk_backend.cpp
-index 0fadd77..aed2f93 100644
+index 0fadd77..51719b3 100644
 --- a/engine/src/inkling2/vulkan/ink_vk_backend.cpp
 +++ b/engine/src/inkling2/vulkan/ink_vk_backend.cpp
 @@ -79,11 +79,12 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
@@ -1667,6 +1667,14 @@ index 0fadd77..aed2f93 100644
          if (last_ver_slot_ == slot) last_ver_slot_ = -1;
          if (last_tree_slot_ == slot) last_tree_slot_ = -1;
 @@ -734,6 +778,7 @@ public:
+             st.slot_ids = {slot};
+             st.pos = {anchor_pos};
+             st.tok_ids = {anchor_tok};
++            st.logits_last_only_idx = 0;  // canonical single-row argmax (build_step parity)
+             st.capture_taps = true;
+             st.compute_logits = true;
+             int32_t tok = 0;
+@@ -1285,6 +1330,7 @@ private:
              st.slot_ids = {slot};
              st.pos = {anchor_pos};
              st.tok_ids = {anchor_tok};
