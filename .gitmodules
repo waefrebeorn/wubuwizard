@@ -1,0 +1,4 @@
+[submodule "strata-vk"]
+	path = strata-vk
+	url = https://github.com/joshuaswarren/Strata
+	branch = w9d-vulkan-scaffold

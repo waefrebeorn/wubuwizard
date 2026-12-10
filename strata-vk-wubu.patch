@@ -1,0 +1,119 @@
+diff --git a/engine/vulkan/src/vk_rt.cpp b/engine/vulkan/src/vk_rt.cpp
+index 73e1762..0413d49 100644
+--- a/engine/vulkan/src/vk_rt.cpp
++++ b/engine/vulkan/src/vk_rt.cpp
+@@ -740,7 +740,7 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
+         uint32_t h = i.mem_props.memoryTypes[type].heapIndex;
+         if (h < i.heap_budget.size() &&
+             req.size > i.heap_budget[h] - i.heap_used[h])
+-            i.heap_budget[h] = i.heap_used[h];
++            i.heap_budget[h] = i.heap_used[h] + req.size - 1; /* WuBu fix: poison blocks >= refused size only (was =used: avail 0 forever, tiny allocs fatalled on NVIDIA 8 GiB) */
+     }
+     if ((type == UINT32_MAX || ar != VK_SUCCESS) && !i.host_import_broken &&
+         i.get_mem_host_ptr_props &&
+@@ -933,7 +933,9 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
+                 vkGetBufferMemoryRequirements(i.dev, pb->buf, &preq);
+                 uint32_t pt = UINT32_MAX;
+                 bool pbound_ = false;
++                bool poisoned_piece = false; /* WuBu fix (loop scope) */
+                 for (;;) {
++                    poisoned_piece = false;
+                     pt = pick_mem_type(i, preq.memoryTypeBits, preq.size);
+                     if (pt != UINT32_MAX) {
+                         VkMemoryAllocateInfo pmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
+@@ -954,11 +956,24 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
+                             pbound_ = true;
+                             break;
+                         }
++                        {   // WuBu fix: a failed pick must poison its heap or the
++                            // for(;;) re-picks it forever (DL|HV aperture type on a
++                            // full NVIDIA heap0: every piece tier refused at 0/1).
++                            const uint32_t ph2 = i.mem_props.memoryTypes[pt].heapIndex;
++                            const VkDeviceSize pu = ph2 < i.heap_used.size() ? i.heap_used[ph2] : 0;
++                            if (ph2 < i.heap_budget.size())
++                                i.heap_budget[ph2] = pu + preq.size - 1; /* unconditional: driver OOM can precede accounting (avail said room, par=-2) */
++                                poisoned_piece = true;
++                        }
+                         if (pb->mem) {
+                             vkFreeMemory(i.dev, pb->mem, nullptr);
+                             pb->mem = VK_NULL_HANDLE;
+                         }
+                     }
++                    if (poisoned_piece)
++                        continue; /* WuBu fix: heap blocked for this size -- re-pick
++                                     another heap now; sleeping + refreshing budgets
++                                     (below) would just re-pick the dead DL|HV type */
+                     drain.refuse();
+                     if (drain.expired())
+                         break;
+@@ -990,6 +1005,13 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
+                 r2.chunks->push_back(pb);
+             }
+             if (pieces_ok && r2.chunks->size() == (size_t)n_pieces) {
++                // WuBu fix: a 1-piece buffer must expose its mapping as ->ptr;
++                // host staging writers memcpy into .ptr (null here segfaulted
++                // forward_batch at reserve=0 when small buffers pieced out).
++                if (n_pieces == 1 && !top->subs.empty()) {
++                    top->mapped = top->subs[0]->mapped;
++                    r2.ptr = top->mapped;
++                }
+                 // Committed progress only: a kept tier clears the drain
+                 // window. Rolled-back tiers above never touch it, so the
+                 // 120 s budget bounds the whole call tree.
+@@ -1082,6 +1104,19 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
+                 return r;
+             }
+         }
++        {   // WuBu fix: a poisoned budget must not fatal a small alloc -- refresh
++            // to driver heap sizes and retry once/twice before giving up.
++            static thread_local int rdepth = 0;
++            if (rdepth < 2) {
++                ++rdepth;
++                for (uint32_t hb = 0; hb < i.heap_budget.size() &&
++                     hb < i.mem_props.memoryHeapCount; ++hb)
++                    i.heap_budget[hb] = i.mem_props.memoryHeaps[hb].size;
++                Buffer r = alloc(bytes, drain);
++                --rdepth;
++                return r;
++            }
++        }
+         fatal("memory", "no HOST_VISIBLE|HOST_COHERENT memory type with a big enough heap");
+     }
+     vk_check(vkBindBufferMemory(i.dev, b->buf, b->mem, 0), "vkBindBufferMemory");
+@@ -1140,7 +1175,7 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
+         uint32_t hidx = i.mem_props.memoryTypes[type].heapIndex;
+         if (hidx < i.heap_budget.size() &&
+             req.size > i.heap_budget[hidx] - i.heap_used[hidx])
+-            i.heap_budget[hidx] = i.heap_used[hidx];
++            i.heap_budget[hidx] = i.heap_used[hidx] + req.size - 1; /* WuBu fix: see alloc() poison */
+     }
+     if ((type == UINT32_MAX || ar != VK_SUCCESS) && vram_only) {
+         vkDestroyBuffer(i.dev, b->buf, nullptr);
+@@ -2493,14 +2528,23 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+         if (filltest) {
+             for (const Arg& a : d.args)
+                 if (a.buf) {
+-                    const BufferImpl* bi = (const BufferImpl*)a.buf->handle;
+-                    vkCmdFillBuffer(cb, bi->buf, 0, 16, 0xDEADBEEF);
++                    const BufferImpl* bi; VkDeviceSize local; /* WuBu: chunks resolve */
++                    resolve(a.buf, a.off, bi, local);
++                    if (bi && bi->buf)
++                        vkCmdFillBuffer(cb, bi->buf, local, 16, 0xDEADBEEF);
+                 }
+         }
+         if (time_graph && k == 0)
+             vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, qpool, 0);
+-        if (d.indirect)
+-            vkCmdDispatchIndirect(cb, ((BufferImpl*)d.indirect->handle)->buf, d.ind_off);
++        if (d.indirect) {
++            // WuBu fix: indirect buffer may be pieced (top handle has no
++            // VkBuffer -- null bind segfaulted the NVIDIA driver in record).
++            const BufferImpl* bi; VkDeviceSize local;
++            resolve(d.indirect, d.ind_off, bi, local);
++            if (!bi || !bi->buf)
++                fatal("run_graph", "indirect buffer unresolved (pieced with no sub-buffer)");
++            vkCmdDispatchIndirect(cb, bi->buf, local);
++        }
+         else
+             vkCmdDispatch(cb, d.grid[0], d.grid[1], d.grid[2]);
+         // COMPUTE_SHADER stamp after each dispatch: waits for this dispatch to

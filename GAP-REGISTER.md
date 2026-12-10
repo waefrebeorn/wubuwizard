@@ -2747,3 +2747,39 @@ IN2_ASYNC_UP=1 @64: pre 1.35->2.29s exec 2.01->2.43s gatup 0.344->0.570s (gup_st
 staging buffers held in pending list starve the pool). Third confirmation. Refactor prep for
 reservation-based async pack: entry_alloc_buffers extracted, iq_pack_into extracted,
 g_entry_gen file-scope, entry pk_mtx/pk_cv/pk_state added (all gate-verified behavior-identical).
+
+## 2026-12-09 Strata CUDA warm sauce diffed vs Strata Vulkan PR#8630 (c853e73) -- measured on this RTX5050
+Strata-VK built+ran here (INK_VK_SHADER_DIR + STRATA_VK_VRAM_RESERVE_MIB env): decode 15.8-19.2 tps,
+prefill ~44 ppts @512 (vs user-reported optimized CUDA warm on this machine: 104.7 decode / 775 prefill).
+Our own engine: 7.66 decode @512. VRAM is 8GB; model packed experts+trunk > VRAM, cannot be fully resident.
+CUDA SAUCE (ink_runner.cuh + ink_hybrid.cuh): (1) whole decode step captured as ONE CUDA graph
+(emit_48_visits, graphLaunch/token); (2) HYBRID DOORBELL: in-graph ring kernel after topk flags tier-2
+(host) experts; CPU spin-worker threads compute cold experts (AVX host kernels) IN PARALLEL with GPU
+resident experts; in-graph wait_collect joins -- cold experts never cross PCIe, never need VRAM;
+(3) cold_store + idle preloader promotes hot experts to VRAM during idle; (4) second copy queue overlaps
+staging copies with resident compute; (5) PDL graph instantiate.
+VK PR GAPS: backend assumes Apple unified memory (vram_experts_loaded=total, ink_vk_backend.cpp:294);
+NO expert pool, NO doorbell, NO cold store -- sec4 experts dl-wrapped whole; overflow lands in host mirror
+(PCIe reads). TIME_GRAPH: ink_moe_gu_situ 430us/call (~32GB/s eff = mirror-bound), ink_linear_bf16_mv
+2.23ms/call; kernels/tape structure otherwise sound (record_graph replay, M=1 + prefill pair kernels).
+Allocator abort: without reserve env, piece allocator fatals ("no HOST_VISIBLE|HOST_COHERENT type big
+enough") after dl-wraps exhaust heap0 (odd: heap_budget poison). Reserve sweep: 2048->15.8, 1024->18.1,
+512->18.5, 256->18.4 decode tps (placement-bound plateau).
+PORT PLAN: A) allocator mirror-fallback instead of fatal (runs reserve=0); B) expert pool in VK runner:
+resident hot set device-local + cold experts via doorbell host-cuts (run_graph_seg) with CPU AVX eval,
+or table-driven paging (InkExpertDev chunk_idx/body_off mutable per token). Vendored as brain/strata-vk
+submodule @ c853e73 (joshuaswarren/Strata w9d-vulkan-scaffold, PR #8630).
+
+## 2026-12-09 Strata-VK Stage A LANDED: allocator honesty (reserve=0 runs; 17.5 decode / 40.6 prefill @512)
+Patches in strata-vk@ec9a73a (branch wubu-vk, patch exported strata-vk-wubu.patch):
+(1) heap-budget poison = used+refused_size-1 -- was =used (avail 0 forever; a 49KiB alloc fatalled
+with 0.4GiB accounting-free: heap0 used 8140832768/8546942976); alloc() fatal path refresh+retry.
+(2) piece loop: unconditional poison on vkAllocateMemory failure (par=-2 VK_ERROR_OUT_OF_DEVICE_MEMORY
+on DL|HV type t4 while accounting showed room) + immediate re-pick another heap; was sleep-4s +
+budget-refresh -> re-picked dead t4 until 120s drain expiry, per tier (1536..12MiB all refused 0/1).
+(3) 1-piece buffers expose mapping as ->ptr (memcpy segfault in forward_batch staging writes).
+(4) record_graph indirect/filltest resolve via chunks -- top handle has null VkBuffer; driver segfault.
+Result reserve=none: prefill=40.6ppts decode=17.5tps @512/128 (reserve=512 was 17.7 -- plateau).
+TIME_GRAPH @64/32: ink_moe_gu_situ 430us/call ~32GB/s eff (host-mirror reads), ink_linear_bf16_mv
+2.23ms/call. NEXT (Stage B): expert residency -- VK backend has NO pool/doorbell (assumes unified
+memory, vram_experts_loaded=total); CUDA sauce = hybrid doorbell + cold store + graph capture.
