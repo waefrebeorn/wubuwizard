@@ -2023,18 +2023,7 @@ void gguf_dequantize(const uint8_t *data, int ggml_type, int64_t n_elems, float 
         }
         case GGML_TYPE_Q6_K: dequantize_q6_K_row(data, output, n_elems); break;
         case GGML_TYPE_Q5_K: dequantize_q5_K_row(data, output, n_elems); break;
-        case GGML_TYPE_Q8_0: {
-            int64_t n_blocks = (n_elems + 31) / 32;
-            for (int64_t b = 0; b < n_blocks; b++) {
-                uint16_t d_bits;
-                d_bits = wubu_f16_from_bytes((const uint8_t *)(data + b * Q8_0_BLOCK_SIZE), 0);
-                float d = gguf_f16_to_f32(d_bits);
-                const int8_t *qs = (const int8_t *)(data + b * Q8_0_BLOCK_SIZE + 2);
-                for (int j = 0; j < 32 && b * 32 + j < n_elems; j++)
-                    output[b * 32 + j] = d * (float)qs[j];
-            }
-            break;
-        }
+        case GGML_TYPE_Q8_0: dequantize_q8_0_row(data, output, n_elems); break;
         case GGML_TYPE_Q4_0: dequantize_q4_0_row(data, output, n_elems); break;
         case GGML_TYPE_IQ1_S: dequantize_iq1_s_row(data, output, n_elems); break;
         case GGML_TYPE_IQ1_M: dequantize_iq1_m_row(data, output, n_elems); break;
@@ -2398,6 +2387,22 @@ static const uint8_t ksigns_iq2xs[128] = {
      96, 225, 226,  99, 228, 101, 102, 231, 232, 105, 106, 235, 108, 237, 238, 111,
     240, 113, 114, 243, 116, 245, 246, 119, 120, 249, 250, 123, 252, 125, 126, 255,
 };
+
+// block_q8_0 (GGUF wire): fp16 d(2) + int8 qs[32] = 34 bytes per 32 elements.
+// Single wire-dequant owner (dot owners: q8_0_vec_dot in
+// quantized_dot_generic.c for Q8xQ8, wubu_q8_dot.c for Q8xf32 -- distinct
+// activation APIs, not copies). Extracted 2026-12-10 (REORG item 2, Q8_0).
+void dequantize_q8_0_row(const uint8_t *data, float *output, int64_t n_elems) {
+    int64_t n_blocks = (n_elems + 31) / 32;
+    for (int64_t b = 0; b < n_blocks; b++) {
+        uint16_t d_bits;
+        d_bits = wubu_f16_from_bytes((const uint8_t *)(data + b * Q8_0_BLOCK_SIZE), 0);
+        float d = gguf_f16_to_f32(d_bits);
+        const int8_t *qs = (const int8_t *)(data + b * Q8_0_BLOCK_SIZE + 2);
+        for (int j = 0; j < 32 && b * 32 + j < n_elems; j++)
+            output[b * 32 + j] = d * (float)qs[j];
+    }
+}
 
 // block_q4_0 (GGUF wire): fp16 d(2) + qs[16] = 18 bytes per 32 elements.
 // ggml layout: elems 0-15 = LOW nibbles, 16-31 = HIGH. Single dequant owner

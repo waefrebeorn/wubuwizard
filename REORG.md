@@ -132,6 +132,12 @@ tools/agent_gauntlet/, tools/repodoc/, tools/vault/ already existed.
    (interleaved nibbles, KV-cache blocks) and CUDA cache kernels.
    Next formats by same pattern: Q8_0, Q4_K/Q5_K/Q6_K (dot in
    quantized_dot_generic.c vs dequant rows), IQ family rows.
+   Q8_0 dialect DONE 2026-12-10: dequantize_q8_0_row extracted
+   (bit-exact parity PASS incl. tail+switch). Dot side has two distinct
+   APIs, both legitimate owners: q8_0_vec_dot (Q8xQ8, quantized_dot_
+   generic.c dispatch) vs wubu_q8_f32_dot* (Q8xf32 exact lane,
+   wubu_q8_dot.c). gguf_dequantize switch is now fully row-dispatched
+   (only F16/BF16 conversions remain inline, appropriately).
 3. DONE (main classes) 2026-12-10: **tools/ referenced 396**: grouped
    test_*/bench_*/infer_*/train_*/gen_* into tools/{tests,bench,infer,
    train,gen}/ (327 programs, Makefile paths + run_test.sh updated;
