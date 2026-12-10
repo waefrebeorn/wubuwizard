@@ -45,7 +45,8 @@ test_sse: tools/api_server.c
 CORE_OBJ = src/wubu_wall.o src/wubu_sd_ops.o src/wubu_ssm.o src/wubu_ssm_chunked.o src/wubu_mobius.o src/wubu_nested_ssm.o src/wubu_nested_ssm_backward.o src/moe/wubu_moe.o src/wubu_topk.o src/moe/wubu_moe_backward.o src/moe/wubu_moe_hyperbolic.o src/wubu_poincare_ssm_backward.o src/wubu_poincare_gqa.o src/wubu_poincare_gqa_backward.o src/wubu_mobius_linear.o src/wubu_hyperbolic_output_proj.o src/wubu_vision.o src/wubu_dims.o src/wubu_dims_gpu_stub.o src/wubu_model_arch.o src/wubu_rotate.o src/wubu_ops.o src/wubu_dense_ffn.o src/quant/gguf_reader.o src/qlearner.o src/rsgd.o src/wubu_tst.o src/quant/dequant_iq2_xxs.o src/quant/quantized_matmul.o src/quant/quantized_dot_generic.o src/quant/wubu_vecdot_iq.o src/quant/wubu_dequant_fp4.o src/quant/wubu_vecdot_q3_k.o src/quant/wubu_vecdot_iq4xs.o src/quant/wubu_vecdot_q4_0.o src/quant/wubu_vecdot_iq2xs.o src/quant/wubu_vecdot_iq2xs_kernels.o src/wubu_fp8.o src/wubu_lora.o src/quant/wubu_vecdot_dispatch.o src/wubu_vram_plan.o src/wubu_neuron_cluster.o src/wubu_offload_plan.o src/wubu_ssd_row_reuse.o src/wubu_radix_cache.o src/wubu_overlap_sched.o src/wubu_admission.o src/wubu_grammar_fsm.o src/wubu_sampler_chain.o src/wubu_pretoken.o src/wubu_chat_template.o src/wubu_sleep_alloc.o src/wubu_lora_slots.o src/wubu_hicache.o src/wubu_recompute_sched.o src/moe/wubu_expert_trace.o src/wubu_tree_verify.o src/wubu_skip_softmax.o src/wubu_eagle3.o src/wubu_spec_size.o src/wubu_dynact.o src/wubu_isq_plan.o src/kv/wubu_kv_lazy.o src/wubu_blob_store.o src/wubu_fp8_attn.o src/wubu_capacity_sched.o src/wubu_ext_kv.o src/wubu_fp8_kv.o src/wubu_unified_arena.o src/wubu_page_radix.o src/wubu_agent_state.o src/wubu_invalid_kv.o src/wubu_spec_search.o src/wubu_tv_accept.o src/wubu_draft_kv.o src/wubu_sparse_indexer.o src/wubu_lowrank_kv.o src/wubu_sq_agreement.o src/wubu_mx8.o src/wubu_zero_logits.o src/wubu_markov_w4.o src/wubu_hostkv.o src/wubu_bitnest.o src/wubu_readkv.o src/wubu_ssd_expert.o src/moe/wubu_seqmoe.o src/moe/wubu_expert_residency.o src/wubu_hc.o src/wubu_spice.o src/wubu_rocketkv.o src/wubu_proxy_route.o src/wubu_uno.o src/wubu_dflash.o src/wubu_frspec.o src/wubu_specprefill.o src/wubu_online_sd.o src/wubu_layerskip.o src/wubu_blockverify.o src/wubu_dspark.o src/quant/wubu_specquant.o src/wubu_memspec.o src/wubu_leanstream.o src/wubu_tensorfold.o src/wubu_titan.o src/wubu_strata.o src/wubu_goal.o src/wubu_goal_steer.o src/wubu_goal_resample.o src/wubu_harness_bandit.o src/wubu_ttc_budget.o src/kv/wubu_kv_exact.o src/wubu_swa_reclaim.o src/wubu_spec_budget.o src/wubu_spec_seed.o src/wubu_spec_constrained.o src/wubu_kernel_spec.o src/kv/wubu_kv_qfmt.o src/kv/wubu_kv_fetch.o src/quant/wubu_simd_quant.o src/wubu_diff_sampler.o src/wubu_state_version.o
 # wubu_gguf_names.o belongs to the model layer, not to one tool: it is the ROLE resolver every loader site should use
 # instead of a hardcoded "blk.%d.<name>", and a resolver that only some binaries link is a resolver that drifts.
-MODEL_OBJ = src/wubu_model.o src/wubu_gguf_names.o src/kv/wubu_kv_nvfp4.o $(CORE_OBJ)
+CORE_OBJ += src/kv/wubu_kv_nvfp4.o src/wubu_backend.o src/wubu_gguf_names.o src/wubu_kernel_backends.o
+MODEL_OBJ = src/wubu_model.o $(CORE_OBJ)
 CORE_OBJ += src/wubu_ev_depth.o
 CORE_OBJ += src/wubu_adapt_len.o
 CORE_OBJ += src/wubu_tree_accept.o
@@ -781,7 +782,7 @@ ref_dumper: tools/ref_dumper.cpp
 ref_dumper_mtp: tools/ref_dumper_mtp.cpp
 	$(CXX) $(CFLAGS) -std=c++17 -I $(HOME)/llama.cpp/include -I $(HOME)/llama.cpp/src -I $(HOME)/llama.cpp/ggml/include -o $@ $^ $(LDFLAGS) $(HOME)/llama.cpp/build/bin/libllama.so $(HOME)/llama.cpp/build/bin/libggml.so $(HOME)/llama.cpp/build/bin/libggml-cpu.so $(HOME)/llama.cpp/build/bin/libggml-base.so -Wl,-rpath,$(HOME)/llama.cpp/build/bin
 
-test_quantized_matmul_bin: tools/tests/test_quantized_matmul.c $(CORE_OBJ) src/wubu_lora.o src/wubu_fp8.o src/kv/wubu_kv_nvfp4.o src/wubu_backend.o src/wubu_gguf_names.o src/wubu_kernel_backends.o
+test_quantized_matmul_bin: tools/tests/test_quantized_matmul.c $(CORE_OBJ) src/wubu_lora.o src/wubu_fp8.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 test_quantized_matmul: test_quantized_matmul_bin
@@ -802,7 +803,7 @@ load_model: tools/load_model_layer.c $(CORE_OBJ)
 test_gpu: tools/tests/test_gpu.c $(CORE_OBJ) $(CUDA_OBJ)
 	$(CC) $(CFLAGS) $(CUDA_INC) -o $@ $^ $(LDFLAGS) $(CUDA_LIBS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lstdc++
 
-bench_e2e: tools/bench/bench_e2e.c src/bench.o $(CORE_OBJ) $(CUDA_OBJ) $(GPU_OBJ) src/wubu_cuda_gemm.o src/wubu_backend.o src/wubu_gguf_names.o src/wubu_backend_cuda.o src/kv/wubu_kv_nvfp4.o src/wubu_kernel_backends.o
+bench_e2e: tools/bench/bench_e2e.c src/bench.o $(CORE_OBJ) $(CUDA_OBJ) $(GPU_OBJ) src/wubu_cuda_gemm.o src/wubu_backend_cuda.o
 	$(CC) $(CFLAGS) $(CUDA_INC) -o $@ $^ $(LDFLAGS) $(CUDA_LIBS) -L/usr/local/cuda-13.3/targets/x86_64-linux/lib -lstdc++
 
 test_parallel_scan: tools/tests/test_parallel_scan.c $(CORE_OBJ) $(CUDA_OBJ)
@@ -1653,8 +1654,8 @@ test_oracle_diff: oracle_diff_bin
 iq2_panel_gemm_probe_bin: tools/iq2_panel_gemm_probe.c src/quant/wubu_iq2_panel.c src/quant/dequant_iq2_xxs.c
 	$(CC) $(CFLAGS) -Iinclude -Isrc -Illama -o $@ $^ -lm
 
-test_iq2s_q8_bin: tools/tests/test_iq2s_q8.c $(CORE_OBJ) src/kv/wubu_kv_nvfp4.o
-	$(CC) $(CFLAGS) -o $@ tools/tests/test_iq2s_q8.c $(CORE_OBJ) src/kv/wubu_kv_nvfp4.o $(LDFLAGS)
+test_iq2s_q8_bin: tools/tests/test_iq2s_q8.c $(CORE_OBJ)
+	$(CC) $(CFLAGS) -o $@ tools/tests/test_iq2s_q8.c $(CORE_OBJ) $(LDFLAGS)
 
 .PHONY: test_iq2s_q8
 test_iq2s_q8: test_iq2s_q8_bin
