@@ -4,29 +4,24 @@
 // shape: wide kernels, host overlaps the CPU expert pool).
 #version 450
 #extension GL_ARB_separate_shader_objects : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) buffer H { float h[]; };
 layout(set = 0, binding = 1) buffer M { float m[]; };
 layout(set = 0, binding = 2) buffer Sc { float sc[]; };
 layout(push_constant) uniform PC { uint d; float eps; } pc;
-shared float sh_red[256];
-float red_sum(float v) {
-    sh_red[gl_LocalInvocationID.x] = v;
-    barrier();
-    for (uint s = 128u; s > 0u; s >>= 1u) {
-        if (gl_LocalInvocationID.x < s) sh_red[gl_LocalInvocationID.x] += sh_red[gl_LocalInvocationID.x + s];
-        barrier();
-    }
-    float r = sh_red[0];
-    barrier();
-    return r;
-}
+shared float sh_red[16];
 void main() {
     uint tid = gl_LocalInvocationID.x;
     float ssh = 0.0, ssm = 0.0;
     for (uint i = tid; i < pc.d; i += 256u) { float a = h[i]; ssh += a * a; float b = m[i]; ssm += b * b; }
-    float shh = red_sum(ssh);
-    float smm = red_sum(ssm);
+    /* subgroup reduction (2 barriers vs 2x8+2); assumes subgroupSize=32 */
+    ssh = subgroupAdd(ssh); ssm = subgroupAdd(ssm);
+    if (gl_SubgroupInvocationID.x == 0u) { sh_red[gl_SubgroupID] = ssh; sh_red[8u + gl_SubgroupID] = ssm; }
+    barrier();
+    float shh = 0.0, smm = 0.0;
+    if (tid == 0u) { for (uint i = 0u; i < 8u; ++i) { shh += sh_red[i]; smm += sh_red[8u + i]; } }
     if (tid == 0u) {
         sc[0] = inversesqrt(shh / float(pc.d) + pc.eps);
         sc[1] = inversesqrt(smm / float(pc.d) + pc.eps);

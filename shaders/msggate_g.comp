@@ -2,6 +2,8 @@
 // One workgroup per rank row; 256 threads stride the d chunks, WG-reduce.
 #version 450
 #extension GL_ARB_separate_shader_objects : enable
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
 layout(local_size_x = 256) in;
 layout(set = 0, binding = 0) buffer H { float h[]; };
 layout(set = 0, binding = 1) buffer M { float m[]; };
@@ -20,11 +22,8 @@ void main() {
         acc += down[base + i] * h[i] * sch;
         acc += down[base + pc.d + i] * m[i] * scm;
     }
-    sh_red[tid] = acc;
+    acc = subgroupAdd(acc);
+    if (gl_SubgroupInvocationID.x == 0u) sh_red[gl_SubgroupID] = acc;
     barrier();
-    for (uint s = 128u; s > 0u; s >>= 1u) {
-        if (tid < s) sh_red[tid] += sh_red[tid + s];
-        barrier();
-    }
-    if (tid == 0u) g[r] = sh_red[0];
+    if (tid == 0u) { float tot = 0.0; for (uint i = 0u; i < 8u; ++i) tot += sh_red[i]; g[r] = tot; }
 }

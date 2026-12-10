@@ -2557,3 +2557,12 @@ rmsnorm.comp + rmsnorm_dgp.comp: shared-tree (8 barriers) -> subgroupAdd + 2 bar
 test_rmsnorm rc=0 (8 PASS), GEN canonical @64, but TSBT norms / TSNORM identical
 (0.182s/2719, msgs 0.141s/1360): the norms-leg bracket is dispatch/memory latency,
 not reduction cost. Kept (strictly less barrier work, gate-clean).
+
+## 2026-12-09 subgroup msggate (scales+g) -- gate PASS, in-engine NEUTRAL
+msggate_scales.comp (1 WG, two 8-barrier trees) and msggate_g.comp (per-rank WG tree)
+converted to subgroupAdd + shared partials (2 barriers). test_vk_msggate rc=0 (5 PASS),
+GEN canonical @64, TSNORM msgs 0.141s->0.139s/1360 -- NEUTRAL. Same lesson as rmsnorm:
+prologue brackets (TSBT/TSNORM) are bound by dispatch sequencing + memory latency +
+graph-barrier drains, not reduction barriers. Kernel-internal micro-opts exhausted here;
+kept (gate-clean, standard pattern). Remaining @64 wall is structural: queue-serial
+uploads at PCIe roofline (driver serializes queues, measured 2 probes) + host pack.
