@@ -600,7 +600,7 @@ index 0000000..a5c425c
 +} // namespace nb_detail
 +} // namespace ink2
 diff --git a/engine/src/inkling2/ink_serve.h b/engine/src/inkling2/ink_serve.h
-index ddd7ade..2b3bb22 100644
+index ddd7ade..a1725ea 100644
 --- a/engine/src/inkling2/ink_serve.h
 +++ b/engine/src/inkling2/ink_serve.h
 @@ -465,6 +465,31 @@ private:
@@ -608,13 +608,13 @@ index ddd7ade..2b3bb22 100644
  }
  
 +// Suffix (prompt-lookup) draft source: model-free. Finds the most recent earlier
-+// occurrence of the current hist suffix (MIN_MATCH..32 tokens), drafts what followed
++// occurrence of the current hist suffix (MIN_MATCH..128 tokens), drafts what followed
 +// it there. Verification is the existing exact path (verify_draft_logits), so output
 +// is identical with or without it (KL=0 by construction). Params follow TensorFold's
 +// TF_DFLASH2_SUFFIX tune (MIN_MATCH=6; their MAX_MATCH=128 needs >7 verify windows).
 +inline int suffix_draft_ids(const std::vector<int32_t>& hist, int max_d, int32_t* out) {
 +    const int n = static_cast<int>(hist.size());
-+    const int MIN_MATCH = 6, MAX_MATCH_SCAN = 32, WINDOW = 8192;   /* MIN6+cap7 (slice2i-f): edit 14/31 identical 1.05x, periodic 41/41 2.31x. Pre-cap MIN6 '2x slowdown' was the M>8 verify flip (slice2i-e), not match quality */
++    const int MIN_MATCH = 6, MAX_MATCH_SCAN = 128, WINDOW = 8192;   /* longest-match-first; scan cost negligible vs GPU forward. 128 vs 32 measured noise on edit/periodic (accepted counts unchanged) */
 +    if (n < MIN_MATCH + 1 || max_d <= 0) return 0;
 +    const int lo = std::max(0, n - WINDOW);
 +    for (int m = std::min(MAX_MATCH_SCAN, n - 1); m >= MIN_MATCH; --m) {

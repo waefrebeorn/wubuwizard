@@ -3191,3 +3191,6 @@ Instrumented uncapped round (nd=62): drafts[1]=32629 (correct tok2), row1 argmax
 
 ## 2026-12-10 slice2i-h DONE — suffix cooldown removed (ablation: cd0 >= cd8 under cap7)
 cd8 was tuned pre-cap when wasted rounds cost M=64 forwards. Under cap7: edit cd0 3057.2ms 15/31 identical vs cd8 3100.3ms 14/31; periodic equal. Mechanism (decl+tick+gate+set) deleted outright. Suffix final form: MIN6 + cap7 + no cooldown.
+
+## 2026-12-10 slice2i-i DONE — MAX_MATCH_SCAN 32->128 (noise-level, semantics win)
+Edit 3052.6ms 15/31 identical, periodic 1024.8ms 41/41 identical -- accepted counts unchanged vs 32. Longer match search only matters where a 32-suffix recurs with diverging continuations (boilerplate tails); CPU scan worst-case 4x compares still << GPU forward cost. Kept on semantics, flagged unproven-on-corpus.
