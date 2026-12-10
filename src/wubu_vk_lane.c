@@ -10,7 +10,8 @@
  * uses, which is what the engine's shipping CPU lane computes too -- so the two are parity partners.
  */
 #include "wubu_vk_lane.h"
-#include "wubu_vk_lane_wait.h"   /* leaf 1: vk_now/vk_counted_wait/watchdog/census (split 2026-12-10) */
+#include "wubu_vk_lane_wait.h"
+#include "wubu_vk_lane_internal.h"   /* leaf 2: entry/L/IQ_SLOTS + arena decls (split 2026-12-10) */   /* leaf 1: vk_now/vk_counted_wait/watchdog/census (split 2026-12-10) */
 #include "wb_hive.h"
 #include <omp.h>   /* omp_in_parallel (dn ctx shared-path guard) */   /* WuBuHIVE library: the entry hive below is the real wb_hive, not a hand-rolled copy */
 #include "wubu_k_repack.h"
@@ -30,8 +31,7 @@
 #define VK_LANE_MAX_OUT   (4u * 1024u * 1024u)  /* output rows one launch may write: n_entries x n_out, 512 x 2304 = 1.18 M */
 #define VK_LANE_MAX_IN    (16 * 1024)
 #define VK_LANE_CACHE     512            /* distinct tensors held resident (legacy bound, pools) */
-#define WUBU_VK_HIVE_MAX 8192            /* hive cap: entry slots (grown in 64-entry chunks) */
-#define WUBU_VK_HIVE_CHUNK 64
+/* WUBU_VK_HIVE_MAX/CHUNK: wubu_vk_lane_internal.h (single owner) */
 #define VK_LANE_ROWS_WG_NV4 4            /* must match ROWS_PER_WG in shaders/nvfp4_group.comp (default 4) */
 #define VK_LANE_ROWS_WG   8              /* must match ROWS_PER_WG in q8_gemm.comp and in every iq *_group.comp */
 #define VK_LANE_CONV_WG    256            /* threads per workgroup for the SR/LC conv GEMV kernels; dispatch grid = ceil(kdim/VK_LANE_CONV_WG) */
@@ -74,7 +74,7 @@ __attribute__((destructor)) static void ts_at_exit(void) {
                         g_ts_n, g_ts_ns / 1e9, g_ts_ns / 1e3 / (double) g_ts_n);
 }
 
-#define IQ_SLOTS 11   /* +1: iq2m multi-position IQ2_XXS gate_up (iq2_gemm_m) */   /* one owner for the slot count (table below; g_iq_slot counter sizes from it) */
+/* IQ_SLOTS: wubu_vk_lane_internal.h (single owner) */
 static const iq_slot_t iq_slots[IQ_SLOTS] = {
     { "iq2",    GGML_TYPE_IQ2_XXS, 16, 8, "shaders/iq2_group.spv",     "shaders/iq2_group_np.spv"   },
     { "iq2xs",  GGML_TYPE_IQ2_XS,  16, 8, "shaders/iq2xs_group.spv",   "shaders/iq2xs_group_np.spv" },
@@ -163,76 +163,13 @@ static float vk_f16(uint16_t h) {
 extern void dequantize_iq4_xs_row(const uint8_t *data, float *output, int64_t n_elems) __attribute__((weak));
 extern void dequantize_iq3_xxs_row(const uint8_t *data, float *output, int64_t n_elems) __attribute__((weak));
 
-typedef struct {
-    int64_t id;
-    int n_rows, n_in, nblk, ty;
-    VkBuffer w, ws;
-    VkDeviceMemory wm, wsm;
-    VkDescriptorSet ds;
-    VkDescriptorSet dsg;      /* the group layout: one extra binding for the expert row bases */
-    size_t bytes;             /* device bytes this entry holds, for the residency budget */
-    int nb256;                /* 256-weight blocks per row; 0 for the Q8 tensors */
-    unsigned long long lru_tick;   /* last-use stamp: eviction takes the coldest, not the oldest inserted */
-    unsigned hits;                 /* resolve hits: >= HOT_HITS means proven-hot (Atomic/qwen4_fast placement lesson:
-                                      * hot experts must survive eviction rounds, not just be recently touched) */
-    int pool;                      /* residency pool: 0 = expert/DN unions, 1 = dense (partitioned budgets) */
-    uint64_t gen;                  /* bumped on every (re)upload into this slot: ctx descriptor sets key on it,
-                                      because eviction destroys e->w/e->ws while cached sets may still bind them */
-    int pins;                      /* >0 while a submission between begin and collect reads e->w/e->ws:
-                                      eviction must not destroy buffers mid-record (dispatch fault wedge) */
-    int uploading;                 /* async DMA in flight: eviction skips, cache_get_pinned waits */
-    int hive_idx;                  /* stable slot index in the entry hive (-1 for scratch entries) */
-    int arena_chunk;               /* >=0: w/ws are buffer objects bound into this arena chunk range */
-    pthread_mutex_t pk_mtx; pthread_cond_t pk_cv; int pk_state; /* async-pack reservation: 0 packing, 1 recorded, 2 failed (memset-zero = valid init) */
-    VkDeviceSize arena_off, arena_need;
-} entry;
+/* entry typedef: wubu_vk_lane_internal.h (single owner, leaf-2 split) */
 
 
-static struct {
-    int state;                 /* 0 = untried, 1 = ready, -1 = unavailable */
-    VkInstance inst; VkPhysicalDevice phys; VkDevice dev; VkQueue q; uint32_t qfam; uint32_t qidx;   /* queue index in family (async-compute modes) */
-    VkCommandPool pool; VkCommandBuffer cb; VkFence fence;
-    VkCommandBuffer up_cb[2]; VkFence up_fence[2];   /* upload DMA: own CBs/fences (2 slots, IN2_UPDBL) -- recording L.cb here raced np/ns/matvec recorders (cross-mutex) */
-    VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe;
-    VkDescriptorPool dp;
-    /* IQ2/IQ1 expert lane: the original packed blocks, dispatched as one group per layer-visit */
-    VkDescriptorSetLayout dslg; VkPipelineLayout plg; VkPipeline pipeg[IQ_SLOTS];
-    VkPipelineLayout plg_np; VkPipeline pipeg_np[IQ_SLOTS];   /* 4-row batched expert lane, per format */
-    VkPipeline pipeg_ns[IQ_SLOTS];                            /* N-stationary lane (NS_N positions per dispatch), per format */
-    int dot4;
-    int cmat;   /* VK_KHR_cooperative_matrix enabled on the device (prefill GEMM) */   /* shaderIntegerDotProduct: packed 4x8 dot products are available */
-    /* Q2_0 down lane: f32 activation, one per expert, staged host-side then mirrored device-local in the same submission */
-    VkBuffer xq, dxq; VkDeviceMemory xqm, dxqm; float *xq_map;
-    long q_calls; double q_fill;
-    VkDescriptorPool dpg;
-    VkBuffer expo; VkDeviceMemory expom, expond; uint32_t *expo_map;
-    uint32_t *expo_dn_map;   /* second region of the same buffer: the down lane's expert table, so it can be written
-                              * while a gate_up dispatch is still in flight without disturbing it */
-    long iq_dispatches, iq_uploads; double iq_upload_s, iq_dispatch_s;
-    VkBuffer act, acts, out;
-    VkBuffer sx;              /* sum(x) per 16-value half -- the affine offset term, PRIVATE to the q8/matvec set */
-    VkDeviceMemory actm, actsm, outm;
-    VkDeviceMemory sxm;
-    /* device-local mirrors of the activation: the kernel reads these, so a 2304-element activation is not fetched over
-     * PCIe by every workgroup. The host-written copies stay where they are and are a two-command copy away. */
-    VkBuffer dact, dacts;
-    VkDeviceMemory dactm, dactsm;
-    long iq_pending;             /* floats owed to the caller by collect() */
-    float *act_map; float *acts_map; float *out_map;
-    float *sx_map;
-    /* Entry hive: WuBuHIVE wb_hive (stable slots, O(1) drop, grows on demand). Entry addresses never
-     * move (no compaction slide), so pinned entry* stay valid across uploads/evictions. */
-    wb_hive cache_hive;
-    int cache_n;   /* live entries (mirrors wb_hive_live; kept for the existing counters/prints) */
-    VkPipeline pipe_bt;    /* q8_gemm_bt: weight-stationary over an 8-token tile */
-    VkPipeline pipe_bt1;   /* q8_gemm_bt1: TOK=1 coalesced staged variant (IN2_BT1) */
-    long dispatches, hits, uploads;
-    double upload_s, dispatch_s, copy_s;
-    char devname[WUBU_VK_DEVNAME_MAX];
-} L;
+vk_lane_state_t L;   /* lane state (type: wubu_vk_lane_internal.h) */
 
 
-static int vk_fail(const char *what, VkResult r) {
+int vk_fail(const char *what, VkResult r) {
     fprintf(stderr, "wubu_vk_lane: %s failed (%d)\n", what, (int) r);
     return 0;
 }
@@ -245,7 +182,7 @@ static uint32_t mem_type(uint32_t bits, VkMemoryPropertyFlags want) {
     return UINT32_MAX;
 }
 
-static int buf_make(VkDeviceSize bytes, VkBufferUsageFlags usage, VkMemoryPropertyFlags props, int map,
+int buf_make(VkDeviceSize bytes, VkBufferUsageFlags usage, VkMemoryPropertyFlags props, int map,
                     VkBuffer *buf, VkDeviceMemory *mem, void **mapped) {
     VkBufferCreateInfo bi = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
     bi.size = bytes; bi.usage = usage; bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
@@ -706,257 +643,7 @@ int wubu_vk_ready(void) {
  * demonstrably serves only three of its tensors, so the question is whether the lane declines shapes or the caller
  * never offers them. Counted in rows*positions so the two sides are directly comparable. */
 long wubu_vk_rows_ty[64];
-static size_t L_res_bytes;
-static size_t L_pool_bytes[3]; /* 0 legacy/expert union, 1 dense, 2 expert slabs (2026-12-09) */
-static long g_evict_pool[3];   /* evictions per pool (cyclic-thrash detector) */
-static size_t g_q20_arena_bytes; /* dn arena carve, deducted from pool budgets (7h) */
 static unsigned long long g_lru_tick;
-static size_t cache_budget(void);
-/* Two-pool residency (llama.cpp MoE-cache lesson: dense weights resident FIRST, experts spill).
- * IMPLEMENTED BUT DEFAULT OFF -- measured verdict on this box/model (2026-12-06): total device
- * working set (DN unions ~6.5 GB + dense ty8/12/13/14 ~0.63 GB + ty23 head ~0.5 GB) exceeds the
- * 7523 MB budget, so any split starves one pool into the cyclic-eviction cliff (pool1=640MB:
- * 1057 evictions, 28.5s; pool1=768MB with head in pool0: 789 pool-0 evictions, 48s; single-pool
- * legacy: 34 uploads, 5.3s -- all same 15-token DN input, IDS identical). The plumbing stays for
- * experimentation (WUBU_VK_DENSE_MB>0; WUBU_VK_NO_DENSE_POOL=1 forces legacy): on a larger card
- * the upstream layout (dense resident + expert LRU) is the right shape and this is its on-ramp. */
-static size_t dense_pool_bytes(void) {
-    static size_t d; static int init;
-    if (!init) {
-        init = 1;
-        const char *ev = getenv("WUBU_VK_DENSE_MB");
-        d = (ev && !getenv("WUBU_VK_NO_DENSE_POOL")) ? (size_t) atoll(ev) * 1024u * 1024u : 0;   /* default OFF: see verdict above */
-    }
-    return d;
-}
-static size_t slab_pool_bytes(void) { /* pool 2: expert slabs (ty42 down), own budget so slab misses can never evict dense entries */
-    static size_t d; static int init;
-    if (!init) { init = 1; const char *ev = getenv("WUBU_VK_SLAB_MB"); d = ev ? (size_t) atoll(ev) * 1024u * 1024u : (size_t) 4096u * 1024u * 1024u; } /* default: slab pool on (measured 1.33 vs 0.81 tok/s) */
-    return d;
-}
-static size_t pool_budget(int pool) {
-    size_t total = cache_budget();
-    if (total > g_q20_arena_bytes) total -= g_q20_arena_bytes; /* arena carve comes off the top (7h) */
-    const size_t dense = dense_pool_bytes();
-    const size_t slab = slab_pool_bytes();
-    if (pool == 1) return dense < total ? dense : total;
-    if (pool == 2) return slab < total ? slab : total;
-    return total > dense + slab ? total - dense - slab : 0;
-}
-static int pool_of_ty(int ty) {
-    if ((ty == 42 || ty == 16 || ty == 17 || ty == 19 || ty == 22) && slab_pool_bytes()) return 2; /* expert slabs (gu IQ types + dn Q2_0): bounded LRU pool, dense untouchable (Strata Phase-3 shape, 2026-12-09) */
-    if (!dense_pool_bytes()) return 0;
-    /* ty23 (IQ4_XS) stays pool 0: the LM-head entry alone is ~500MB device bytes, which thrashes a
-     * 640MB dense pool cyclically against ty8/12/13/14 (measured: 1057 pool-1 evictions, 28.5 s run).
-     * Pool 1 is the small dense projections reused every token; pool 0 keeps head + expert unions. */
-    return (ty == 8 || ty == 12 || ty == 13 || ty == 14) ? 1 : 0;
-}
-/* ---- Pool-2 slab arena (2026-12-09): per-slab buffer OBJECTS bound into chunked device
- * memory -- vkAllocateMemory once per 256MB chunk instead of twice per slab (measured pair
- * alloc 171 us/finish; create+bind ~3 us). Descriptors/copies unchanged (own VkBuffer each,
- * offset 0). Exact-size range bins recycle; chunks live for the process. Escape IN2_NO_ARENA=1. */
-#define ARENA_CHUNK ((VkDeviceSize) 256ull * 1024 * 1024)
-static struct { VkDeviceMemory mem; VkDeviceSize used; } g_arena[64];
-static int g_arena_n; static VkDeviceSize g_arena_bytes;
-static struct { int chunk; VkDeviceSize off, need; } g_arena_free[16384];
-static int g_arena_free_n;
-static VkDeviceSize g_arena_align;
-static int arena_ensure_align(void)
-{
-    if (g_arena_align) return 1;
-    VkBuffer b; VkBufferCreateInfo bi = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
-    bi.size = 256; bi.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT;
-    if (vkCreateBuffer(L.dev, &bi, NULL, &b) != VK_SUCCESS) return 0;
-    VkMemoryRequirements mr; vkGetBufferMemoryRequirements(L.dev, b, &mr);
-    vkDestroyBuffer(L.dev, b, NULL);
-    g_arena_align = mr.alignment < 256 ? 256 : mr.alignment;
-    return 1;
-}
-static int arena_new_chunk(void)
-{
-    if (g_arena_n >= 64) return -1;
-    VkBuffer b; VkDeviceMemory m;
-    if (!buf_make(ARENA_CHUNK, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                  VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &b, &m, NULL)) return -1;
-    vkDestroyBuffer(L.dev, b, NULL);   /* memory outlives the probe buffer */
-    g_arena[g_arena_n].mem = m; g_arena[g_arena_n].used = 0;
-    g_arena_bytes += ARENA_CHUNK;
-    return g_arena_n++;
-}
-static int arena_range_alloc(VkDeviceSize need, int *chunk_out, VkDeviceSize *off_out)
-{
-    for (int i = g_arena_free_n - 1; i >= 0; --i)
-        if (g_arena_free[i].need == need) {
-            *chunk_out = g_arena_free[i].chunk; *off_out = g_arena_free[i].off;
-            g_arena_free[i] = g_arena_free[--g_arena_free_n]; return 1;
-        }
-    if (need > ARENA_CHUNK) return 0;
-    if (g_arena_n == 0 || g_arena[g_arena_n - 1].used + need > ARENA_CHUNK) {
-        if (g_arena_bytes + ARENA_CHUNK > pool_budget(2) + ARENA_CHUNK) return 0;
-        if (arena_new_chunk() < 0) return 0;
-    }
-    *chunk_out = g_arena_n - 1; *off_out = g_arena[g_arena_n - 1].used;
-    g_arena[g_arena_n - 1].used += need;
-    return 1;
-}
-static void arena_range_free(int chunk, VkDeviceSize off, VkDeviceSize need)
-{
-    if (g_arena_free_n < 16384) {
-        g_arena_free[g_arena_free_n].chunk = chunk;
-        g_arena_free[g_arena_free_n].off = off;
-        g_arena_free[g_arena_free_n].need = need;
-        ++g_arena_free_n;
-    }
-}
-static int arena_pair_alloc(VkDeviceSize wb, VkDeviceSize sb, VkBufferUsageFlags usage, entry *e)
-{
-    if (!arena_ensure_align()) return 0;
-    const VkDeviceSize aw = (wb + g_arena_align - 1) & ~(g_arena_align - 1);
-    const VkDeviceSize need = aw + sb;
-    int chunk; VkDeviceSize off;
-    if (!arena_range_alloc(need, &chunk, &off)) return 0;
-    VkDeviceMemory mem = g_arena[chunk].mem;
-    VkBufferCreateInfo bi = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
-    bi.usage = usage; bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
-    bi.size = wb;
-    if (vkCreateBuffer(L.dev, &bi, NULL, &e->w) != VK_SUCCESS) { arena_range_free(chunk, off, need); return 0; }
-    bi.size = sb;
-    if (vkCreateBuffer(L.dev, &bi, NULL, &e->ws) != VK_SUCCESS) { vkDestroyBuffer(L.dev, e->w, NULL); e->w = VK_NULL_HANDLE; arena_range_free(chunk, off, need); return 0; }
-    if (vkBindBufferMemory(L.dev, e->w, mem, off) != VK_SUCCESS || vkBindBufferMemory(L.dev, e->ws, mem, off + aw) != VK_SUCCESS) {
-        vkDestroyBuffer(L.dev, e->w, NULL); vkDestroyBuffer(L.dev, e->ws, NULL);
-        e->w = e->ws = VK_NULL_HANDLE; arena_range_free(chunk, off, need); return 0; }
-    e->wm = mem; e->wsm = VK_NULL_HANDLE;
-    e->arena_chunk = chunk; e->arena_off = off; e->arena_need = need;
-    return 1;
-}
-static void entry_release_buffers(entry *e)
-{
-    if (e->w) vkDestroyBuffer(L.dev, e->w, NULL);
-    if (e->ws) vkDestroyBuffer(L.dev, e->ws, NULL);
-    e->w = VK_NULL_HANDLE; e->ws = VK_NULL_HANDLE;
-    if (e->arena_chunk >= 0) { arena_range_free(e->arena_chunk, e->arena_off, e->arena_need); e->arena_chunk = -1; }
-    else { if (e->wm) vkFreeMemory(L.dev, e->wm, NULL); if (e->wsm) vkFreeMemory(L.dev, e->wsm, NULL); }
-    e->wm = VK_NULL_HANDLE; e->wsm = VK_NULL_HANDLE;
-}
-
-/* FIFO eviction was the residency cache's worst policy for this workload: the visit order is layer-major and cyclic
- * (every token walks layers 0..39), so the oldest-inserted entries are exactly the ones the next token needs first.
- * Hits stamp a tick; eviction takes the coldest. Pointer-safe (no struct moves -- callers hold entry pointers). */
-static pthread_mutex_t g_cache_mtx = PTHREAD_MUTEX_INITIALIZER;   /* residency cache: lookup + upload + descriptor alloc */
-static entry *hive_alloc_entry(void)
-{
-    if (L.cache_hive.elem_size == 0 &&
-        wb_hive_init(&L.cache_hive, sizeof(entry), WUBU_VK_HIVE_CHUNK) != 0) return NULL;
-    if (wb_hive_live(&L.cache_hive) >= WUBU_VK_HIVE_MAX) return NULL;
-    entry *e = wb_hive_emit(&L.cache_hive);
-    if (!e) return NULL;
-    memset(e, 0, sizeof *e); e->hive_idx = 1;   /* >0: hive-owned, drop-safe (scratch entries stay <=0) */
-    L.cache_n++;
-    return e;
-}
-static void hive_free_entry(entry *e)
-{
-    if (!e || e->hive_idx <= 0) return;   /* scratch/foreign entries are never dropped through the hive */
-    wb_hive_drop(&L.cache_hive, e);
-    e->hive_idx = -1;                     /* double-free safe (the old index-keeping free was not) */
-    L.cache_n--;
-}
-static int g_up_fault;   /* upload-batch fault latch (defined here: eviction lanes read it) */
-#define WUBU_VK_HOT_HITS 8u   /* hits at which an entry counts as proven-hot for eviction classing */
-static unsigned wubu_vk_hot_hits(void) { static unsigned v; static int init; if (!init) { init = 1; const char *e2 = getenv("IN2_HOT_HITS"); v = e2 ? (unsigned) atoi(e2) : WUBU_VK_HOT_HITS; } return v; }
-struct evict_scan { int pool, hot_guard; entry *best_nh, *best_pool, *best_any;
-                    unsigned long long t_nh, t_pool, t_any; };
-static int evict_scan_cb(void *elem, void *user) {
-    entry *ce = elem;
-    struct evict_scan *sc = user;
-    if (ce->pins > 0 || (ce->uploading && !g_up_fault)) return 0;
-    if (!sc->best_any || ce->lru_tick < sc->t_any) { sc->best_any = ce; sc->t_any = ce->lru_tick; }
-    if (ce->pool != sc->pool) return 0;
-    if (!sc->best_pool || ce->lru_tick < sc->t_pool) { sc->best_pool = ce; sc->t_pool = ce->lru_tick; }
-    if (sc->hot_guard && ce->hits >= wubu_vk_hot_hits()) return 0;   /* proven-hot: pass A skips */
-    if (!sc->best_nh || ce->lru_tick < sc->t_nh) { sc->best_nh = ce; sc->t_nh = ce->lru_tick; }
-    return 0;
-}
-static int cache_evict_oldest(int pool) {
-    if (L.cache_n <= 0) return 0;
-    /* one foreach pass computes the old three sequential minima at once:
-     * pass A non-hot-in-pool, pass B any-in-pool, pass C global coldest unpinned */
-    struct evict_scan sc = { pool, !getenv("IN2_NO_HITSCORE"), NULL, NULL, NULL, 0, 0, 0 };
-    wb_hive_foreach(&L.cache_hive, evict_scan_cb, &sc);
-    entry *e = sc.best_nh ? sc.best_nh : (sc.best_pool ? sc.best_pool : sc.best_any);
-    if (!e) return 0;   /* everything pinned: caller declines the upload (CPU fallback) */
-    /* no vkDeviceWaitIdle here: evict_make_room idles ONCE before the whole batch (below) */
-    if (getenv("IN2_VK_EVICT")) fprintf(stderr, "EVICT id=%lld ty=%d bytes=%zu res=%zu cache_n=%d pins=%d\n",
-        (long long) e->id, e->ty, e->bytes, L_res_bytes, L.cache_n, e->pins);
-    entry_release_buffers(e);
-    if (e->ds)  vkFreeDescriptorSets(L.dev, L.dp, 1, &e->ds);
-    if (e->dsg) vkFreeDescriptorSets(L.dev, L.dpg, 1, &e->dsg);
-    L_res_bytes -= (e->bytes < L_res_bytes ? e->bytes : L_res_bytes);
-    L_pool_bytes[e->pool] -= (e->bytes < L_pool_bytes[e->pool] ? e->bytes : L_pool_bytes[e->pool]);
-    ++g_evict_pool[e->pool];
-    hive_free_entry(e);   /* stable slots: no compaction slide */
-    return 1;
-}
-static void entry_pin(entry *e) {
-    pthread_mutex_lock(&g_cache_mtx);
-    e->pins++;
-    pthread_mutex_unlock(&g_cache_mtx);
-}
-static void entry_unpin(entry *e) {
-    if (!e) return;
-    pthread_mutex_lock(&g_cache_mtx);
-    if (e->pins > 0) e->pins--;
-    pthread_mutex_unlock(&g_cache_mtx);
-}
-static size_t cache_budget(void) {
-    static size_t b;
-    if (!b) {
-        const char *ev = getenv("WUBU_VK_BUDGET_MB");
-        if (ev) {
-            b = (size_t) atoll(ev) * 1024u * 1024u;
-        } else {
-            /* Ask the device instead of guessing: the largest device-local heap, minus a reserve for KV, output
-             * and slack. The old flat 5500 MB sat below this model's per-token working set (~6.5 GB of down-proj
-             * unions on the DN lane), so the residency cache thrashed -- 465 uploads / 84 GB re-sent in one
-             * 15-token run, 38.6 s of a 48.4 s wall. At 6800 MB the same run uploads 31 tensors in 5.6 s (measured
-             * both, DN lane, same input). WUBU_VK_RESERVE_MB resizes the reserve; WUBU_VK_BUDGET_MB overrides all. */
-            const char *rv = getenv("WUBU_VK_RESERVE_MB");
-            const size_t reserve = (size_t) (rv ? atoll(rv) : 1024) * 1024u * 1024u;
-            size_t heap = 0;
-            if (L.phys) {
-                VkPhysicalDeviceMemoryProperties mp;
-                vkGetPhysicalDeviceMemoryProperties(L.phys, &mp);
-                for (uint32_t t = 0; t < mp.memoryTypeCount; ++t) {
-                    if (!(mp.memoryTypes[t].propertyFlags & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT)) continue;
-                    const size_t hs = (size_t) mp.memoryHeaps[mp.memoryTypes[t].heapIndex].size;
-                    if (hs > heap) heap = hs;
-                }
-            }
-            b = heap > reserve ? heap - reserve : (size_t) 5500 * 1024u * 1024u;
-            if (getenv("IN2_VK_DEBUG"))
-                fprintf(stderr, "cache_budget: heap=%.0f MB reserve=%.0f MB budget=%.0f MB\n",
-                        (double) heap / 1e6, (double) reserve / 1e6, (double) b / 1e6);
-        }
-    }
-    return b;
-}
-
-/* Evict until a tensor of `need` bytes fits the budget and the slot array. Returns whether it fits after eviction.
- * Callers ask BEFORE repacking, so a declined upload costs nothing. */
-static int evict_make_room(size_t need, int pool) {
-    if (L.cache_n > 0 && (L.cache_n >= WUBU_VK_HIVE_MAX
-           || L_pool_bytes[pool] + need > pool_budget(pool)
-           || L_res_bytes + need > cache_budget()))
-        vkDeviceWaitIdle(L.dev);   /* once per batch, not per eviction: destroys below are then safe */
-    while (L.cache_n > 0 && (L.cache_n >= WUBU_VK_HIVE_MAX
-           || L_pool_bytes[pool] + need > pool_budget(pool)
-           || L_res_bytes + need > cache_budget())) {
-        if (!cache_evict_oldest(pool)) break;   /* all pinned: decline rather than destroy live buffers */
-    }
-    return L.cache_n < WUBU_VK_HIVE_MAX && L_pool_bytes[pool] + need <= pool_budget(pool)
-           && L_res_bytes + need <= cache_budget();
-}
-
 /* ---- Per-thread iq execution contexts -----------------------------------------------------------
  * iq visits used to record into ONE command buffer under g_vk_lane_mtx held begin->collect: correct
  * (two threads in one CB segfaulted the driver) but every expert thread queued behind every fence
