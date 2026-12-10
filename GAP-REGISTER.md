@@ -3266,3 +3266,11 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   norm/ctrl fusion, bf16_cm double-buffering.
 - Decode unchanged 20.5 tps (M=1 matvec path); strata warm decode 104.7 remains the
   biggest open gap (cooperative-vector decode matvec is the named route).
+
+## 2026-12-10 slice3f NEGATIVE (reverted): gu/dn cm K32 steps slower -- dequant-bound, not barrier-bound
+- Tried 32-wide K steps in `ink_moe_gu_cm`/`ink_moe_dn_cm` (2 MMA pairs per barrier,
+  shA/shB doubled to 512/sg): gu_cm 316 -> 400 ms, dn_cm 290 -> 337 ms at bench512;
+  prefill 212.2 -> 203.5 ppts. Reverted both kernels+spv (git checkout), re-verified
+  212.9 ppts restored. MoE cm staging is dequant-instruction-bound; barrier count is
+  not the lever. Remaining cm MoE headroom would need cheaper dequant (e.g. pre-transcoded
+  fp16 expert weights -- memory-prohibitive -- or vectorized multi-unit dequant per lane).
