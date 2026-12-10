@@ -2602,3 +2602,13 @@ UPTIME @64: stage 0.246->0.125 ms, finish 0.380->0.320 ms, pack unchanged (alrea
 total upload host 0.811->0.618 ms. MOETIME2 pre 3.464->3.188s, chain_wall 5.79->5.43s.
 Async batch path (g_up_stage drain destroys) NOT pooled yet -- same trick applies there.
 @512: 6.63 tok/s canonical (best recorded), CRASH 0; test_vk_iq_gather PASS.
+
+## 2026-12-09 async slab uploads MEASURED SLOWER -- stays opt-in (IN2_ASYNC_UP)
+Sync cache_upload_iq flushed+drained per slab. Async batch (IN2_ASYNC_UP=1) enqueues copies,
+boundary up_flush() before chain/group submits (queue-order visibility; without it GEN corrupts --
+copies sit un-submitted in staging CB while readers execute). @64 chain_wall: sync 5.40s
+(pre 3.12 + exec 2.25) vs async-boundary 5.77s (pre 3.08 + exec 2.66) vs async+flush-per-slab
+5.68s. DMA simply moves from pre (host drain wait) into exec (queue-serial before compute);
+pack/DMA overlap never materializes because all packs precede the boundary flush, and
+per-slab flush submit overhead (~3827 submits) eats the interleave gain. Default = sync.
+Async drain-path staging pooling skipped: async path is PF-only (off by default), ~zero traffic.

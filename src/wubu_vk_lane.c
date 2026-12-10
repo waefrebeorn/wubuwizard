@@ -1820,7 +1820,11 @@ static entry *cache_upload_iq_async(int64_t id, const void *rows, int ty, int n_
     return cache_upload_iq_inner(id, rows, ty, n_rows, n_in, async);
 }
 static entry *cache_upload_iq(int64_t id, const void *rows, int ty, int n_rows, int n_in) {
-    return cache_upload_iq_async(id, rows, ty, n_rows, n_in, 0);
+    /* Async batch (2026-12-09): sync path flushed+drained after EVERY slab (pack/DMA serialized
+     * inside the visit). Async enqueues the copy; flush at 512 staging slots or drain-on-touch
+     * (cache_get_pinned) -- GPU-side readers are queue-ordered behind the copies anyway.
+     * Escape: IN2_SYNC_UP=1 restores per-upload drain. */
+    return cache_upload_iq_async(id, rows, ty, n_rows, n_in, getenv("IN2_ASYNC_UP") ? 1 : 0);   /* async measured SLOWER (see GAP) -- opt-in only */
 }
 /* Prefetch worker: pack+record off the calling thread (the pack is ~75ms/tensor of CPU work --
  * measured 2026-12-07: on-thread prefetch lost 43s vs 6.5s split-only). One process-lifetime
@@ -2672,6 +2676,7 @@ int wubu_vk_iq_group_np_inner(int64_t id, const void *rows, int ty, int n_rows_t
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &L.cb;
     const double _t3 = vk_now();
+        up_flush();   /* ASYNC_UP boundary flush (no-op when nothing pending) */
     ++g_vk_subs; if (vk_submit_locked(&si, L.fence) != VK_SUCCESS) { entry_unpin(e); { if (getenv("IN2_IQ2M_DBG")) fprintf(stderr, "NPDECLINE submit ty=%d npos=%d nin=%d nout=%d rows=%d\n", ty, n_pos, n_in, n_out, n_rows_total); return 0; } }
     L.iq_dispatches++;
     L.iq_pending = n_pos * n_exps * n_out;
@@ -2754,6 +2759,7 @@ int wubu_vk_iq_guact_inner(int64_t id, const void *rows, int n_rows_total, int n
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &L.cb;
     ++g_vk_subs;
+        up_flush();   /* ASYNC_UP boundary flush (no-op when nothing pending) */
     if (vk_submit_locked(&si, L.fence) != VK_SUCCESS) { entry_unpin(e); return 0; }
     if (vk_counted_wait(L.dev, 1, &L.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) { entry_unpin(e); return 0; }
     vkResetFences(L.dev, 1, &L.fence);
@@ -2862,6 +2868,7 @@ int wubu_vk_iq_group_ns_inner(int64_t id, const void *rows, int ty, int n_rows_t
     vkEndCommandBuffer(L.cb);
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &L.cb;
+        up_flush();   /* ASYNC_UP boundary flush (no-op when nothing pending) */
     ++g_vk_subs; if (vk_submit_locked(&si, L.fence) != VK_SUCCESS) { entry_unpin(e); return 0; }
     L.iq_dispatches++;
     L.iq_pending = n_pos * n_exps * n_out;
@@ -3297,6 +3304,7 @@ int wubu_vk_q20_group_inner(int64_t id, const void *rows, int n_rows_total, int 
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &L.cb;
     const double tw = vk_now();
+        up_flush();   /* ASYNC_UP boundary flush (no-op when nothing pending) */
     ++g_vk_subs; if (vk_submit_locked(&si, L.fence) != VK_SUCCESS) { entry_unpin(e); return -10; }
     if (vk_counted_wait(L.dev, 1, &L.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) { entry_unpin(e); return -11; }
     vkResetFences(L.dev, 1, &L.fence);
@@ -3694,6 +3702,7 @@ static int wubu_vk_iq2_group_m_inner(int64_t id, const void *rows, int n_rows_to
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &L.cb;
     const double tw = vk_now();
+        up_flush();   /* ASYNC_UP boundary flush (no-op when nothing pending) */
     ++g_vk_subs; if (vk_submit_locked(&si, L.fence) != VK_SUCCESS) { entry_unpin(e); return -10; }
     if (vk_counted_wait(L.dev, 1, &L.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) { entry_unpin(e); return -11; }
     vkResetFences(L.dev, 1, &L.fence);
@@ -3997,6 +4006,7 @@ int wubu_vk_matvec_tiled(int64_t tensor_id, const void *rows, int ty, int n_rows
         VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
         si.commandBufferCount = 1; si.pCommandBuffers = &L.cb;
         ++g_vk_subs;
+        up_flush();   /* ASYNC_UP boundary flush (no-op when nothing pending) */
         if (vk_submit_locked(&si, L.fence) != VK_SUCCESS) { entry_unpin(e); break; }
         if (vk_counted_wait(L.dev, 1, &L.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) { entry_unpin(e); break; }
         vkResetFences(L.dev, 1, &L.fence);
@@ -7730,6 +7740,7 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
     si.commandBufferCount = 1; si.pCommandBuffers = &cb;
     vkResetFences(L.dev, 1, &cx->fence);
     ++g_vk_subs;
+    up_flush();   /* ASYNC_UP: submit pending slab copies before this CB reads them (queue order) */
     _mt2_tsub = vk_now();
     if (vk_submit_locked(&si, cx->fence) != VK_SUCCESS) { for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); if (qds_arr[i]) vkFreeDescriptorSets(L.dev, L.dp, 1, &qds_arr[i]); } if (gds_keep) vkFreeDescriptorSets(L.dev, cx->dpool, 1, &gds_keep); entry_unpin(cx->pinned); cx->pinned = NULL; for (int k = 0; k < cx->gat_n; ++k) entry_unpin(cx->gat[k]); cx->gat_n = 0; t_iq_hold = 0; return -12; }
     if (vk_counted_wait(L.dev, 1, &cx->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) { for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); if (qds_arr[i]) vkFreeDescriptorSets(L.dev, L.dp, 1, &qds_arr[i]); } if (gds_keep) vkFreeDescriptorSets(L.dev, cx->dpool, 1, &gds_keep); entry_unpin(cx->pinned); cx->pinned = NULL; for (int k = 0; k < cx->gat_n; ++k) entry_unpin(cx->gat[k]); cx->gat_n = 0; t_iq_hold = 0; return -13; }
