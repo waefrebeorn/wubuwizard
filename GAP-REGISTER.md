@@ -3457,3 +3457,14 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   (3) host routing M>=128 alongside situ (escape env). CUDA also has an
   opt-in IQ-TC variant `k_ink_moe_iq_tc` (STRATA_INK_IQ_TC_MASK) -- the
   analog of our CM path; dp4a form is the default there too.
+
+## 2026-12-10 slice3m v1: register-reuse gu (IQ1_S) measured 1.48x on its layers
+- Strata-vk `slice3m v1`: ink_q8_act (Q8_1_G32 staging, 2.7 ms) + ink_moe_gu_reg
+  (warp-per-row, register reuse x8 tokens, int8 codes + exact float dot).
+  bench512: gu_reg 585.1 ms vs ~866 ms situ share (6 IQ1_S layers) = 1.48x;
+  fp `dcdceeecad81cc8c` unchanged (Q8 act error within margins here).
+- BLOCKER: glslang resolves `dot(ivec4,ivec4)` to FLOAT dot (no int OpDot
+  emission) -> no DP4A on NVIDIA; float-dot ceiling ~1.5x. CUDA gets 4x more
+  from real dp4a. Routes: SPIR-V post-edit to OpDot (fragile), or accept
+  float class and extend types (IQ2 x3 gu + Q2_0/NVFP4 dn) for steady gains.
+- Opt-in INK_VK_MOE_REG=1 (homog-20, M>=128, M<=2048). Default situ untouched.
