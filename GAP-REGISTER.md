@@ -2639,3 +2639,10 @@ GPU-busy legs (0.83s) << exec wall (2.0s): remainder is queue wait behind prior 
 fence latency (pipeline overlap, not idle waste). dn per-expert dispatch (8x2304 rows) is the
 remaining latency-bound leg; gather-dispatch already measured worse (copies > savings).
 Next candidate: dn kernel rows-per-WG retune for ty42 slot.
+
+## 2026-12-09 dn kernel SPLIT sweep -- insensitive (launch/latency bound)
+q2_0_gemm SPLIT=4 (baseline dn_leg 0.618s @64) vs SPLIT=8 (0.601s) vs SPLIT=16 (0.614s):
+all within noise, GEN canonical each. WG count (288/expert) and lane block-loop are not the
+constraint; per-expert dispatch ramp + memory latency at ~0.8MB/expert is. Avenue closed;
+canonical SPLIT=4 .spv restored. Remaining dn-leg ideas: union dispatch needs contiguous
+slabs (gather copies measured worse); nothing cheap left here.
