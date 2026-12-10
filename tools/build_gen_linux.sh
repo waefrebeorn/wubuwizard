@@ -71,7 +71,7 @@ SRCS=(
   # from a tree it never compiled. That is what it was doing. Keep this list equal to the Makefile's inkling_gen rule.
   src/wubu_vk_lane.c        # wubu_vk_act, wubu_vk_rows_ty, wubu_vk_q20_group_m, g_iq_slot, in2_vk_wait_us
   src/gemm/wubu_vk_gemm_i8.c     # wubu_vk_gemm_f16, wubu_vk_gemm_f16_ready
-  src/wubu_moe_group.c      # wubu_moe_group_pairs
+  src/moe/wubu_moe_group.c      # wubu_moe_group_pairs
   src/quant/wubu_iq2_panel.c    # synced from the Makefile inkling_gen rule: the builder had drifted and the gate could not link
   src/wubu_k_repack.c    # synced from the Makefile inkling_gen rule: the builder had drifted and the gate could not link
   src/quant/dequant_iq2_xxs.c    # synced from the Makefile inkling_gen rule: the builder had drifted and the gate could not link

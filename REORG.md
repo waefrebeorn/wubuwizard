@@ -96,8 +96,14 @@ tools/agent_gauntlet/, tools/repodoc/, tools/vault/ already existed.
    DONE 5c: gemm/ — wubu_gemm*, wubu_vk_gemm_i8 (3 files) + leftover
    vecdot_q3_k/q4_0/dispatch joined quant/ (36 files). 112 refs swept,
    oracle bit-identical (that gemm_tandem now uses wb_now_s - clean).
-   REMAINING: attn/ssm, moe/, tok/, misc engines (~520 files, several
-   multi-file subsystems needing care, not one sweep).
+   DONE 5d: moe/ — 21 files (wubu_moe*, wubu_expert_*, wubu_router*,
+   latentmoe, seqmoe, ssd_moe), 79 refs swept, oracle bit-identical.
+   GPU .cu moe kernel stays in src/ root with other .cu.
+   REMAINING: ~508 flat files across many small subsystems (tok/,
+   attn/ssm, vk-lane, misc engines). Per-group sweeps continue
+   mechanically; the substantive remaining item is quant-kernel
+   unification (REORG Batch 5.2), which needs an owner-per-format
+   decision, not a move.
 2. **Quant kernel unification**: gguf_reader.c dequant vs wubu_iq_c11.c
    vs quantized_dot_generic.c — pick ONE owner per format (backend
    dialects: scalar/SIMD/F16C under one header), delete-by-rewire the
