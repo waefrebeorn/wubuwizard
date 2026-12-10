@@ -2741,3 +2741,9 @@ preA 1.13->0.68s, GU leg 1.07->0.62s. @512 7.66 tok/s CRASH0; gate PASS; escape 
 PF retest with correct metrics (gatup): IN2_MOE_PF=1 gatup 1275->1361, +FORCE/4thr ->1371:
 temporal prediction does not hit (routing decorrelates); PF stays OFF. gu sub-pool + hot-hits
 rejects recorded above. Remaining upload segments: pack 121us/upload, finish 143us/upload.
+
+## 2026-12-09 async uploads retest (post-arena/best-fit): still slower, stays opt-in
+IN2_ASYNC_UP=1 @64: pre 1.35->2.29s exec 2.01->2.43s gatup 0.344->0.570s (gup_st balloons:
+staging buffers held in pending list starve the pool). Third confirmation. Refactor prep for
+reservation-based async pack: entry_alloc_buffers extracted, iq_pack_into extracted,
+g_entry_gen file-scope, entry pk_mtx/pk_cv/pk_state added (all gate-verified behavior-identical).

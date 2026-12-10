@@ -187,6 +187,7 @@ typedef struct {
     int uploading;                 /* async DMA in flight: eviction skips, cache_get_pinned waits */
     int hive_idx;                  /* stable slot index in the entry hive (-1 for scratch entries) */
     int arena_chunk;               /* >=0: w/ws are buffer objects bound into this arena chunk range */
+    pthread_mutex_t pk_mtx; pthread_cond_t pk_cv; int pk_state; /* async-pack reservation: 0 packing, 1 recorded, 2 failed (memset-zero = valid init) */
     VkDeviceSize arena_off, arena_need;
 } entry;
 
@@ -1655,40 +1656,9 @@ static void stage_abort(VkBuffer sw, VkDeviceMemory swm, VkBuffer sws, VkDeviceM
  * (scratch != NULL, prefill): buffers live in the caller's entry, no residency accounting, nothing enters
  * the cache -- one-shot weights must not evict the decode working set (measured: resident prefill uploads
  * under DN_LANE thrashed both sets, 49 s vs 5.4 s). The caller destroys scratch buffers after the wait. */
-static entry *stage_finish(int64_t id, int ty, int n_rows, int n_in, int nblk,
-                           VkBuffer sw, VkDeviceMemory swm, VkBuffer sws, VkDeviceMemory swsm,
-                           size_t wbytes, size_t sbytes, entry *scratch, int pool, int async) {
-    entry *e = NULL;
-    const double _sf0 = vk_now(); static int _sfon = -1; if (_sfon < 0) _sfon = getenv("IN2_MOETIME2") ? 1 : 0;
-    entry *he = NULL;
-    if (g_up_fault) goto done;   /* latched fault: decline (CPU fallback upstream); staging aborted at done */
-    if (getenv("IN2_VK_DEBUG")) fprintf(stderr, "stage_pack: id=%lld ty=%d rows=%d nblk=%d wb=%zu sb=%zu dev=%p\n",
-                                       (long long) id, ty, n_rows, nblk, wbytes, sbytes, (void *) L.dev);
-
-    /* The entry has to exist before the device-local buffers: the refactor that split this out of cache_upload lost these
-     * five lines and kept the descriptor write, which handed Vulkan null buffers and faulted inside the driver. */
-    e = scratch ? scratch : hive_alloc_entry();
-    he = scratch ? NULL : e;   /* hive-owned slot to release on failure paths */
-    if (!e) goto done;
-    /* GLOBAL monotonic gen: per-slot counters collide across eviction compaction
-     * (a tensor re-uploaded into a different slot can cold-hit a stale (id,gen) set
-     * whose buffers were destroyed -- VUID-08114 at dispatch). */
-    static uint64_t g_entry_gen;
-    { const int hidx = he ? he->hive_idx : -1;
-      memset(e, 0, sizeof *e);
-      if (he) e->hive_idx = hidx; }
-    e->gen = ++g_entry_gen;
-    e->arena_chunk = -1; e->arena_off = 0; e->arena_need = 0;
-    e->id = id; e->ty = ty; e->n_rows = n_rows; e->n_in = n_in; e->nblk = nblk;
-    if (!scratch) e->lru_tick = ++g_lru_tick;
-    e->bytes = wbytes + sbytes;
-    e->pool = scratch ? 0 : pool;
-    if (!scratch) { L_res_bytes += e->bytes; L_pool_bytes[pool] += e->bytes; }
-    if (getenv("IN2_VK_EVICT") && !scratch) fprintf(stderr, "INSERT id=%lld ty=%d bytes=%zu res=%zu cache_n=%d\n",
-        (long long) id, ty, e->bytes, L_res_bytes, L.cache_n);
-    /* Heap can still exhaust despite budget accounting (KV/graph/arena live outside the entry
-     * budget): on alloc failure, idle + evict coldest resident entries and retry (2026-12-09
-     * long-prompt OOM: 27 failures then a loud crash; reserve-raise A/B cost 2.3 tok/s decode). */
+/* Device buffers for a fresh entry: arena -> paired -> single, evict-retry (extracted from
+ * stage_finish verbatim 2026-12-09 so stage_reserve shares it). Returns 1 on success. */
+static int entry_alloc_buffers(entry *e, int ty, size_t wbytes, size_t sbytes, int pool, int scratch) {
     const VkBufferUsageFlags pair_usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
     int okpk = 0;
     if (pool == 2 && !scratch && !getenv("IN2_NO_ARENA")) {
@@ -1717,7 +1687,7 @@ static entry *stage_finish(int64_t id, int ty, int n_rows, int n_in, int nblk,
         }
         if (!okw) {
             if (getenv("IN2_UNION_WHY")) fprintf(stderr, "UPFAIL buf(w) %.1f MB ty=%d\n", (double) wbytes / 1e6, ty);
-            e = NULL; goto done; }
+            return 0; }
         int oks = buf_make((VkDeviceSize) sbytes, pair_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &e->ws, &e->wsm, NULL);
         if (!oks && !scratch) {
             vkDeviceWaitIdle(L.dev);
@@ -1726,8 +1696,45 @@ static entry *stage_finish(int64_t id, int ty, int n_rows, int n_in, int nblk,
         }
         if (!oks) {
             if (getenv("IN2_UNION_WHY")) fprintf(stderr, "UPFAIL buf(scales) %.1f MB ty=%d\n", (double) sbytes / 1e6, ty);
-            e = NULL; goto done; }
+            return 0; }
     }
+    return 1;
+}
+static uint64_t g_entry_gen; /* global monotonic entry gen (file scope: stage_reserve shares it) */
+static entry *stage_finish(int64_t id, int ty, int n_rows, int n_in, int nblk,
+                           VkBuffer sw, VkDeviceMemory swm, VkBuffer sws, VkDeviceMemory swsm,
+                           size_t wbytes, size_t sbytes, entry *scratch, int pool, int async) {
+    entry *e = NULL;
+    const double _sf0 = vk_now(); static int _sfon = -1; if (_sfon < 0) _sfon = getenv("IN2_MOETIME2") ? 1 : 0;
+    entry *he = NULL;
+    if (g_up_fault) goto done;   /* latched fault: decline (CPU fallback upstream); staging aborted at done */
+    if (getenv("IN2_VK_DEBUG")) fprintf(stderr, "stage_pack: id=%lld ty=%d rows=%d nblk=%d wb=%zu sb=%zu dev=%p\n",
+                                       (long long) id, ty, n_rows, nblk, wbytes, sbytes, (void *) L.dev);
+
+    /* The entry has to exist before the device-local buffers: the refactor that split this out of cache_upload lost these
+     * five lines and kept the descriptor write, which handed Vulkan null buffers and faulted inside the driver. */
+    e = scratch ? scratch : hive_alloc_entry();
+    he = scratch ? NULL : e;   /* hive-owned slot to release on failure paths */
+    if (!e) goto done;
+    /* GLOBAL monotonic gen: per-slot counters collide across eviction compaction
+     * (a tensor re-uploaded into a different slot can cold-hit a stale (id,gen) set
+     * whose buffers were destroyed -- VUID-08114 at dispatch). */
+    { const int hidx = he ? he->hive_idx : -1;
+      memset(e, 0, sizeof *e);
+      if (he) e->hive_idx = hidx; }
+    e->gen = ++g_entry_gen;
+    e->arena_chunk = -1; e->arena_off = 0; e->arena_need = 0;
+    e->id = id; e->ty = ty; e->n_rows = n_rows; e->n_in = n_in; e->nblk = nblk;
+    if (!scratch) e->lru_tick = ++g_lru_tick;
+    e->bytes = wbytes + sbytes;
+    e->pool = scratch ? 0 : pool;
+    if (!scratch) { L_res_bytes += e->bytes; L_pool_bytes[pool] += e->bytes; }
+    if (getenv("IN2_VK_EVICT") && !scratch) fprintf(stderr, "INSERT id=%lld ty=%d bytes=%zu res=%zu cache_n=%d\n",
+        (long long) id, ty, e->bytes, L_res_bytes, L.cache_n);
+    /* Heap can still exhaust despite budget accounting (KV/graph/arena live outside the entry
+     * budget): on alloc failure, idle + evict coldest resident entries and retry (2026-12-09
+     * long-prompt OOM: 27 failures then a loud crash; reserve-raise A/B cost 2.3 tok/s decode). */
+    if (!entry_alloc_buffers(e, ty, wbytes, sbytes, pool, scratch)) { e = NULL; goto done; }
 
     const double _sf1 = vk_now(); if (_sfon) { extern double g_sf_alloc; extern long g_sf_n; g_sf_alloc += _sf1 - _sf0; ++g_sf_n; }
     VkDescriptorSetAllocateInfo dsa = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
@@ -2089,6 +2096,44 @@ static VkPipeline pipe_tiled(void) {
 
 /* Upload one expert tensor as the file's own blocks: payload words plus one f32 d per 256-weight block. Nothing is
  * dequantised and nothing is re-quantised, so the card reads 3 % more bytes than the file and not 4x. */
+/* Repack gguf rows into staging layout (extracted verbatim from cache_upload_iq_inner
+ * 2026-12-09 so the async-pack worker shares it). */
+static void iq_pack_into(int ty, const unsigned char *base, int n_rows, int nb256, int W, int dstride, int BB, size_t rb, int32_t *pw, float *ps) {
+    #pragma omp parallel for schedule(static) if (n_rows > 512)
+    for (int r = 0; r < n_rows; ++r) {
+        const unsigned char *row = base + (size_t) r * rb;
+        int32_t *dstw = pw + (size_t) r * (size_t) nb256 * (size_t) W;
+        float *dstsc = ps + (size_t) r * (size_t) nb256 * (size_t) dstride;
+        for (int b = 0; b < nb256; ++b) {
+            const unsigned char *blk = row + (size_t) b * (size_t) BB;
+            if (ty == 40) {
+                for (int s = 0; s < 4; ++s) dstsc[(size_t) b * 4 + s] = ue4m3_to_f32(blk[s]);
+                memcpy(dstw + (size_t) b * (size_t) W, blk + 4, (size_t) (W * 4));   /* 32 code bytes */
+                continue;
+            }
+            if (ty == 23) {
+                /* IQ4_XS: precompute dl[8] per block here, once per tensor (the shader reads
+                 * qs nibbles x kvalues x dl -- mirrors dequantize_iq4_xs_row exactly). */
+                uint16_t h23; memcpy(&h23, blk, 2);
+                uint16_t sh23; memcpy(&sh23, blk + 2, 2);
+                const float d23 = vk_f16(h23);
+                for (int ib = 0; ib < 8; ++ib) {
+                    const int ls = ((blk[4 + ib/2] >> 4*(ib%2)) & 0xf) | (((sh23 >> 2*ib) & 3) << 4);
+                    dstsc[(size_t) b * 8 + ib] = d23 * (float) (ls - 32);
+                }
+                memcpy(dstw + (size_t) b * (size_t) W, blk + 8, (size_t) (W * 4));   /* qs[128] */
+                continue;
+            }
+            uint16_t h; memcpy(&h, blk, 2);
+            dstsc[(size_t) b * (size_t) dstride] = vk_f16(h);
+            if (dstride == 3) {
+                memcpy(&dstsc[(size_t) b * 3 + 1], blk + gguf_block_bytes(GGML_TYPE_IQ2_XS) - 8, 4);   /* scales[0..3], bit pattern kept */
+                memcpy(&dstsc[(size_t) b * 3 + 2], blk + gguf_block_bytes(GGML_TYPE_IQ2_XS) - 4, 4);   /* scales[4..7] */
+            }
+            memcpy(dstw + (size_t) b * (size_t) W, blk + 2, (size_t) (W * 4));   /* 64, 64, 80 or 48 bytes */
+        }
+    }
+}
 static entry *cache_upload_iq_inner(int64_t id, const void *rows, int ty, int n_rows, int n_in, int async);
 static entry *cache_upload_iq_async(int64_t id, const void *rows, int ty, int n_rows, int n_in, int async) {
     /* No lock here: the pack (the expensive part) runs unlocked inside the inner;
@@ -2198,40 +2243,7 @@ static entry *cache_upload_iq_inner(int64_t id, const void *rows, int ty, int n_
      * every timer in this file because iq_upload_s wraps stage_finish alone. Rows are independent and write disjoint slices, so
      * it parallelises exactly. A MoE layer repacks all 256 experts to run 8 of them; the parallel form is what keeps that
      * affordable until the repack itself moves to the card. */
-    #pragma omp parallel for schedule(static) if (n_rows > 512)
-    for (int r = 0; r < n_rows; ++r) {
-        const unsigned char *row = base + (size_t) r * rb;
-        int32_t *dstw = pw + (size_t) r * (size_t) nb256 * (size_t) W;
-        float *dstsc = ps + (size_t) r * (size_t) nb256 * (size_t) dstride;
-        for (int b = 0; b < nb256; ++b) {
-            const unsigned char *blk = row + (size_t) b * (size_t) BB;
-            if (ty == 40) {
-                for (int s = 0; s < 4; ++s) dstsc[(size_t) b * 4 + s] = ue4m3_to_f32(blk[s]);
-                memcpy(dstw + (size_t) b * (size_t) W, blk + 4, (size_t) (W * 4));   /* 32 code bytes */
-                continue;
-            }
-            if (ty == 23) {
-                /* IQ4_XS: precompute dl[8] per block here, once per tensor (the shader reads
-                 * qs nibbles x kvalues x dl -- mirrors dequantize_iq4_xs_row exactly). */
-                uint16_t h23; memcpy(&h23, blk, 2);
-                uint16_t sh23; memcpy(&sh23, blk + 2, 2);
-                const float d23 = vk_f16(h23);
-                for (int ib = 0; ib < 8; ++ib) {
-                    const int ls = ((blk[4 + ib/2] >> 4*(ib%2)) & 0xf) | (((sh23 >> 2*ib) & 3) << 4);
-                    dstsc[(size_t) b * 8 + ib] = d23 * (float) (ls - 32);
-                }
-                memcpy(dstw + (size_t) b * (size_t) W, blk + 8, (size_t) (W * 4));   /* qs[128] */
-                continue;
-            }
-            uint16_t h; memcpy(&h, blk, 2);
-            dstsc[(size_t) b * (size_t) dstride] = vk_f16(h);
-            if (dstride == 3) {
-                memcpy(&dstsc[(size_t) b * 3 + 1], blk + gguf_block_bytes(GGML_TYPE_IQ2_XS) - 8, 4);   /* scales[0..3], bit pattern kept */
-                memcpy(&dstsc[(size_t) b * 3 + 2], blk + gguf_block_bytes(GGML_TYPE_IQ2_XS) - 4, 4);   /* scales[4..7] */
-            }
-            memcpy(dstw + (size_t) b * (size_t) W, blk + 2, (size_t) (W * 4));   /* 64, 64, 80 or 48 bytes */
-        }
-    }
+    iq_pack_into(ty, base, n_rows, nb256, W, dstride, BB, rb, pw, ps);
     if (getenv("IN2_UP_DBG") && ty == 40) { static int _u; if (_u < 2) { ++_u;
         fprintf(stderr, "UP40 slot=%d W=%d BB=%d nbblk=%d dstride=%d pw0=%08x pw1=%08x ps0=%g ps1=%g ps2=%g ps3=%g\n",
                 slot, W, BB, nb256, dstride, (unsigned) pw[0], (unsigned) pw[1],
