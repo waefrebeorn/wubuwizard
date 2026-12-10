@@ -1213,6 +1213,7 @@
   "src/wubu_vk_lane_matvec.c": 423,
   "src/wubu_vk_lane_ops.c": 749,
   "src/wubu_vk_lane_pack.c": 412,
+  "src/wubu_vk_lane_smallops.c": 406,
   "src/wubu_vk_lane_wait.c": 178,
   "src/wubu_vk_lane_wait.h": 22,
   "src/wubu_vram_plan.c": 83,
@@ -2386,5 +2387,5 @@
   "tools/vk_xover.c": 161,
   "tools/win_compat.h": 45
  },
- "total": 282710
+ "total": 283116
 }

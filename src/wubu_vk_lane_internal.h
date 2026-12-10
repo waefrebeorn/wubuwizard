@@ -365,4 +365,30 @@ int graph_ds_alloc(vk_graph_t *g, VkDescriptorSetLayout dsl, VkDescriptorSet *ou
 void graph_ds_write(VkDescriptorSet ds, VkBuffer *bufs, int nbuf);
 void graph_ds_write_off(VkDescriptorSet ds, VkBuffer *bufs, const VkDeviceSize *offs, int nbuf);
 entry *graph_entry_resolve(int64_t tid, const void *rows, int ty, int n_rows, int n_in);
+typedef struct {
+    VkDescriptorSetLayout dsl; VkDescriptorPool pool; VkDescriptorSet ds;
+    VkPipelineLayout pl; VkPipeline pipe;
+    VkBuffer xb, sb; VkDeviceMemory xbm, sbm; float *xp, *sp;
+    int ready, failed;
+} vk_lc_state_t;
+
+extern vk_lc_state_t LC;
+typedef struct {
+    VkDescriptorSetLayout dsl; VkDescriptorPool pool; VkDescriptorSet ds;
+    VkPipelineLayout pl; VkPipeline pipe;
+    VkBuffer qb, kb, vb, bib, sib, ob; VkDeviceMemory qbm, kbm, vbm, bibm, sbm, obm;
+    float *qp, *kp, *vp, *bibp, *sibp, *op;
+    int ready, failed;
+} vk_ar_state_t;
+
+extern vk_ar_state_t AR;
+typedef struct {
+    VkDescriptorSetLayout dsl; VkDescriptorPool pool; VkDescriptorSet ds;
+    VkPipelineLayout pl; VkPipeline pipe;
+    VkBuffer xb, wb, ob; VkDeviceMemory xbm, wbm, obm;
+    float *xp, *wp, *op;
+    int ready, failed;
+} vk_sr_state_t;
+
+extern vk_sr_state_t SR;
 #endif
