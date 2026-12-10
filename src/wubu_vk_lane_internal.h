@@ -285,4 +285,18 @@ int bt_defer_collect_ctx(mv_ctx_t *cx);
 int q20pack_ready(void);
 VkDescriptorSet iq_ctx_qds(iq_ctx_t *cx, const entry *e);
 int iq_ctx_chain_ensure(iq_ctx_t *cx);
+typedef struct {
+    VkDescriptorSetLayout dsl; VkDescriptorPool pool; VkDescriptorSet ds;
+    VkPipelineLayout pl; VkPipeline pipe;
+    VkBuffer gu, sc, ac; VkDeviceMemory gum, scm, acm; float *gup, *scp, *acp;
+    VkCommandBuffer cb; VkFence fence;   /* own submission: the expert lane keeps ITS command buffer open across a visit */
+    int ready, failed;
+} vk_act_state_t;
+typedef struct {
+    VkDescriptorSetLayout dsl; VkDescriptorPool pool; VkDescriptorSet ds;
+    VkPipelineLayout pl; VkPipeline pipe;
+    VkBuffer xb, wb, ob; VkDeviceMemory xbm, wbm, obm; float *xp, *wp, *op;
+    int ready, failed;
+} vk_rn_state_t;
+extern vk_act_state_t A; extern vk_rn_state_t RN;
 #endif
