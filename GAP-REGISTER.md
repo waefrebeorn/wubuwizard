@@ -3560,3 +3560,14 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   not reproduce -- that branch state was buggy/misrouted then.
 - M=147 dump vs situ: garbage 0, argmax 147/147, maxrms 1.37 (Q8 class).
 - Remaining gu types unrouted in reg: IQ2_XS (22, 6 layers), IQ2_S (23, 5).
+
+## 2026-12-10 slice3m IQ2_XS reg ROUTED (fp exact, 70.4 ppts)
+- New gu_reg branch for code 22 from situ gguf_w13_iq2xs: 74 B blocks,
+  qoff by (sub,l4), scale-nibble dbg (l4<2 low nibble), idx=q&511,
+  signs itab[4608+q>>9], grid itab[4736/5248+idx]; dbg folds into fma
+  coefficient, acts from shared staging. rowb 666, guard 20||21||22.
+- bench512 REG fp `dcdceeecad81cc8c` exact; prefill 70.4 ppts (IQ2_XXS-only
+  67.3, situ 63.3). XS share 773 ms vs ~1105 situ saved (1.43x). gu_reg now
+  covers 19/24 gu layers; situ remainder 982 ms = IQ2_S (23) layers only.
+- M=147 dump: garbage 0, argmax 147/147, maxrms 1.03.
+- Left in reg: IQ2_S (code 23, 5 layers) branch does not exist yet.
