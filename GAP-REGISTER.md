@@ -3365,3 +3365,12 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   are small (N=2304 -> 72 WG; N=512 -> 16 WG over 20 SMs). Untried: split-K
   (numerics-changing; would need the lossy INK_VK_MOE_CM gate class).
 - ink_spin 63 ms is doorbell host-sync wait (overlaps host recording), not waste.
+
+## 2026-12-10 bf16_mv1 split-K (x4) NEGATIVE -- reverted
+- ink_linear_bf16_mv1_sk + skr (partials + reduce kernel, INK_VK_MOE_CM gate):
+  sk 1312 ms + skr 267 ms = 1579 vs mv1 1467 ms; decode 26.5 -> 24.1 tps env-on.
+  4x parallelism bought only 11% in the sk kernel itself (reduce kernel is
+  launch-bound: 45056 x 5.9 us). bf16_mv1 is at the memory-system limit for
+  its access pattern on this GPU via every structure tried (loads, cm staging,
+  rows/subgroup, split-K). Decode pools left: gu_cm_m1 899, dn_cm_m1 471,
+  relpos 339, attn_res_mix(+norm) ~390, f32-mv 135, smalls ~350 (ms/gen128).
