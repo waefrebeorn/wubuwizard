@@ -35,7 +35,7 @@ index 5982bfb..7d8728b 100644
              err = "GGUF architecture is '" + (arch_v ? arch_v->s : std::string("(missing)")) +
                    "', expected 'inkling2' or 'inkling2_loop'";
 diff --git a/engine/src/inkling2/ink_main.cpp b/engine/src/inkling2/ink_main.cpp
-index cd75184..680254a 100644
+index cd75184..05f8c39 100644
 --- a/engine/src/inkling2/ink_main.cpp
 +++ b/engine/src/inkling2/ink_main.cpp
 @@ -16,6 +16,9 @@
@@ -48,7 +48,26 @@ index cd75184..680254a 100644
  #include "ink_serve.h"
  #include "ink_tail_kl.h"
  #include "ink_vision.h"
-@@ -260,6 +263,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
+@@ -130,7 +133,7 @@ static int cmd_selfcheck(const std::string& model_path, bool force_cpu, bool ver
+ }
+ 
+ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, int prompt_len, int gen_len, bool force_cpu, bool use_dspark,
+-                     bool max_ctx_explicit = false) {
++                     bool max_ctx_explicit = false, const char* gen_out = nullptr) {
+     InkModelFile mf;
+     std::string err;
+     if (!mf.open(model_path, err, false, bopts.dspark_path)) {
+@@ -247,7 +250,8 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
+     // FNV-1a over the greedy ids of the plain decode loop: a build that changes no token keeps the fingerprint.
+     uint64_t ids_fp = 1469598103934665603ull;
+     int ids_n = 0;
+-    auto fp_tok = [&](int32_t t) { ids_fp = (ids_fp ^ static_cast<uint32_t>(t)) * 1099511628211ull; ++ids_n; };
++    std::vector<int32_t> gen_ids; // --gen-out payload (parallel=1 plain loop semantics)
++    auto fp_tok = [&](int32_t t) { ids_fp = (ids_fp ^ static_cast<uint32_t>(t)) * 1099511628211ull; ++ids_n; gen_ids.push_back(t); };
+     int total_gen = 0;
+     if (use_dspark && P == 1) {
+         int cur_pos = prompt_len;
+@@ -260,6 +264,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
                      0, next_tok[0], cur_pos, rem, emitted, &drafted, err);
                  if (n_emit < 0) { fprintf(stderr, "bench spec err: %s\n", err.c_str()); return 1; }
                  if (n_emit > 0) {
@@ -56,7 +75,7 @@ index cd75184..680254a 100644
                      next_tok[0] = emitted[n_emit - 1];
                      cur_pos += n_emit;
                      total_gen += n_emit;
-@@ -276,6 +280,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
+@@ -276,6 +281,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
              int32_t best = 0;
              for (int i = 1; i < V; ++i) if (logits[i] > logits[best]) best = i;
              next_tok[0] = best;
@@ -64,7 +83,7 @@ index cd75184..680254a 100644
              ++total_gen;
          }
      } else if (use_dspark && P >= 2 && backend->supports_batched_dspark()) {
-@@ -323,6 +328,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
+@@ -323,6 +329,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
                  int32_t best = 0;
                  for (int i = 1; i < V; ++i) if (lg[i] > lg[best]) best = i;
                  next_tok[s] = best;
@@ -72,7 +91,7 @@ index cd75184..680254a 100644
                  ++slot_pos[s];
                  ++slot_gen[s];
                  ++total_gen;
-@@ -346,6 +352,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
+@@ -346,6 +353,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
                  int32_t best = 0;
                  for (int i = 1; i < V; ++i) if (lg[i] > lg[best]) best = i;
                  next_tok[s] = best;
@@ -80,20 +99,46 @@ index cd75184..680254a 100644
                  ++slot_pos[s];
                  ++slot_gen[s];
                  ++total_gen;
-@@ -392,7 +399,8 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
+@@ -392,7 +400,16 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
      printf("[bench] backend=%s format=%s parallel=%d gpus=%d kv=%s prompt=%d gen=%d | prefill=%.1f ppts (%.2fs) | decode=%.1f tps agg (%.1f tps/slot, %.2fs)\n",
             backend->backend_name(), source_kind_name(mf.kind), P, bo.gpus, kv_dtype_name(backend->stats().kv_dtype),
             prompt_len, gen_len, ppts, pf_s, tps_agg, tps_agg / P, dec_s);
 -    if (ids_n) printf("[bench] decode ids fingerprint %016llx (%d ids)\n", static_cast<unsigned long long>(ids_fp), ids_n);
 +    fprintf(stderr, "[bench] ids fingerprint %016llx (%d ids, total_gen=%d)\n",
 +            static_cast<unsigned long long>(ids_fp), ids_n, total_gen);
++    if (gen_out) {
++        FILE* gf = std::fopen(gen_out, "w");
++        if (!gf) { fprintf(stderr, "gen-out: cannot open %s\n", gen_out); return 1; }
++        for (size_t gi = 0; gi < gen_ids.size(); ++gi)
++            std::fprintf(gf, "%s%d", gi ? " " : "", gen_ids[gi]);
++        std::fprintf(gf, "\n");
++        std::fclose(gf);
++    }
      return 0;
  }
  
-@@ -1437,6 +1445,24 @@ int main(int argc, char** argv) {
+@@ -1087,6 +1104,7 @@ int main(int argc, char** argv) {
+     bool fast_kernels_flag = false;   // --fast-kernels: the card's opt-in fast kernel set (STRATA_INK_FAST_KERNELS=1)
+     int tkl_chunk = 2048;
+     int bench_prompt = 64, bench_gen = 32, spec_check_n = 0, ring_check_stride = 0, batch_check_n = 0;
++    std::string bench_gen_out;
+     bool bench_ctx_explicit = false;
+     float cli_temp = 0.0f;
+ 
+@@ -1253,6 +1271,8 @@ int main(int argc, char** argv) {
+             bench_prompt = std::atoi(next().c_str());
+         } else if (a == "--gen") {
+             bench_gen = std::atoi(next().c_str());
++        } else if (a == "--gen-out") {
++            bench_gen_out = next();
+         } else if (a == "--prompt-ids") {
+             prompt_ids_str = next();
+             if (!prompt_ids_str.empty() && prompt_ids_str[0] == '@') {   // @file: the ids in a text file
+@@ -1437,7 +1457,25 @@ int main(int argc, char** argv) {
          }
          return cmd_spec_check(cfg.model_path, cfg.bopts, cfg.force_cpu, sc_ids, spec_check_n);
      }
+-    if (mode_bench) return cmd_bench(cfg.model_path, cfg.bopts, bench_prompt, bench_gen, cfg.force_cpu, cfg.bopts.enable_dspark, bench_ctx_explicit);
 +#ifdef INKLING_ENABLE_VULKAN
 +    if (mode_bench) {
 +        /* Nanbeige (dense looped) runs on the strata-vk nb runner, not the
@@ -112,9 +157,10 @@ index cd75184..680254a 100644
 +        }
 +    }
 +#endif
-     if (mode_bench) return cmd_bench(cfg.model_path, cfg.bopts, bench_prompt, bench_gen, cfg.force_cpu, cfg.bopts.enable_dspark, bench_ctx_explicit);
++    if (mode_bench) return cmd_bench(cfg.model_path, cfg.bopts, bench_prompt, bench_gen, cfg.force_cpu, cfg.bopts.enable_dspark, bench_ctx_explicit, bench_gen_out.empty() ? nullptr : bench_gen_out.c_str());
  
      if (cfg.model_path.empty()) {
+         fprintf(stderr, "error: --native <model.strata|hf_dir|model.gguf> is required\n");
 diff --git a/engine/src/inkling2/ink_nb_cpu.h b/engine/src/inkling2/ink_nb_cpu.h
 new file mode 100644
 index 0000000..a9b0bf9

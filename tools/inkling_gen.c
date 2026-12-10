@@ -345,6 +345,70 @@ int main(int argc, char **argv)
     }
     if (n_prompt <= 64) for (int i = 0; i < n_prompt; ++i) printf("prompt[%d]=%d\n", i, toks[i]);
 
+    /* strata-vk engine (wubuwizard remake slice 1, 2026-12-10): IN2_ENGINE=strata-vk
+       delegates generation to the strata-vk runner binary (STRATA_INKLING_BIN) using this
+       CLI's tokenizer (prompt ids above) and detok (GEN_TEXT below). Seam = corpus ids
+       file in / gen-out ids file + --gen-out; slice 2 replaces with in-process linking.
+       Any failure dies loud -- no silent fallback to the legacy engine. */
+    if (getenv("IN2_ENGINE") && strcmp(getenv("IN2_ENGINE"), "strata-vk") == 0) {
+        const char *bin = getenv("STRATA_INKLING_BIN");
+        if (!bin) { fprintf(stderr, "IN2_ENGINE=strata-vk needs STRATA_INKLING_BIN\n"); return 21; }
+        if (!getenv("INK_VK_SHADER_DIR")) { fprintf(stderr, "IN2_ENGINE=strata-vk needs INK_VK_SHADER_DIR\n"); return 21; }
+        char cpath[256], opath[256];
+        snprintf(cpath, sizeof cpath, "/tmp/wubu_svk_corpus_%ld.txt", (long)getpid());
+        snprintf(opath, sizeof opath, "/tmp/wubu_svk_genout_%ld.txt", (long)getpid());
+        FILE *cf = fopen(cpath, "w");
+        if (!cf) { fprintf(stderr, "strata-vk: cannot write corpus %s\n", cpath); return 22; }
+        for (int i = 0; i < n_prompt; ++i) fprintf(cf, "%d ", toks[i]);
+        fclose(cf);
+        setenv("STRATA_INK_BENCH_CORPUS", cpath, 1);
+        pid_t pid = fork();
+        if (pid == 0) {
+            char *args[16];
+            int ai = 0;
+            args[ai++] = (char *)bin;
+            args[ai++] = "--bench"; args[ai++] = "--native";
+            args[ai++] = (char *)path;
+            args[ai++] = "--prompt-len"; char pb[16]; snprintf(pb, sizeof pb, "%d", n_prompt); args[ai++] = pb;
+            args[ai++] = "--gen"; char gb[16]; snprintf(gb, sizeof gb, "%d", n_gen); args[ai++] = gb;
+            args[ai++] = "--gen-out"; args[ai++] = opath;
+            args[ai] = NULL;
+            execvp(bin, args);
+            _exit(127);
+        }
+        if (pid < 0) { fprintf(stderr, "strata-vk: fork failed\n"); return 22; }
+        int wst = 0;
+        if (waitpid(pid, &wst, 0) < 0 || !WIFEXITED(wst) || WEXITSTATUS(wst) != 0) {
+            fprintf(stderr, "strata-vk: runner failed (status 0x%x)\n", wst);
+            unlink(cpath); return 23;
+        }
+        FILE *of = fopen(opath, "r");
+        if (!of) { fprintf(stderr, "strata-vk: gen-out %s missing\n", opath); unlink(cpath); return 24; }
+        int got = 0, v = 0;
+        while (got < n_gen && fscanf(of, "%d", &v) == 1) toks[n_prompt + got++] = v;
+        fclose(of);
+        unlink(cpath); unlink(opath);
+        if (got != n_gen) { fprintf(stderr, "strata-vk: gen-out has %d ids, want %d\n", got, n_gen); return 25; }
+        {
+            wubu_gguf_tokenizer_data_t tk;
+            memset(&tk, 0, sizeof tk);
+            if (wubu_gguf_tokenizer_extract(path, &tk)) {
+                printf("GEN_TEXT: ");
+                for (int i = n_prompt; i < n_prompt + got; ++i)
+                    if (toks[i] >= 0 && toks[i] < tk.n_tokens) emit_piece(tk.tokens[toks[i]]);
+                printf("\n");
+                wubu_gguf_tokenizer_free(&tk);
+            } else {
+                fprintf(stderr, "strata-vk: tokenizer extract failed; only ids available\n");
+            }
+        }
+        printf("IDS:");
+        for (int i = 0; i < n_prompt + got; ++i) printf(" %d", toks[i]);
+        printf("\n");
+        fflush(NULL);
+        _exit(0);
+    }
+
     double t_step = wall_now(); double t_total = 0.0; int used_cache = 0;
     fprintf(stderr, "LOAD wall: %.2f s (open+probe+load, before first token)\n", t_step - t_proc);
     /* IN2_PREFETCH_ALL=1 batch-faults the whole mapping before timing starts. This is the experiment that separates
