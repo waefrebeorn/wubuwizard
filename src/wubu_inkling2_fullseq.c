@@ -23,6 +23,7 @@ int wubu_vk_rmsnorm3(const float *x, const float *w0, const float *w1, const flo
 void in2_rmsnorm_unweighted(const float *x, int n, float eps, float *out);
 void in2_rmsnorm(const float *x, const float *w, int n, float eps, float *out);
 void in2_matvec(const float *W, const float *x, int n_in, int n_out, float *y);
+long g_mv_full[6]; /* 0 span sink, 1 qkv disc, 2 wrel disc, 3 sink disc, 4 gate, 5 wo */
 void in2_shortconv(const float *x, int n_tok, int channels, const float *w, int k, float *out);
 void in2_shortconv_dynamic(const float *x, int n_tok, int channels, const float *stat,
                            const float *dyn_proj, const float *dyn_input, int hidden,
@@ -159,8 +160,11 @@ static int full_span_record(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const
     if (!io_in || !io_out || !gpb || !streams || !nr || !stateb || !gated || !xq || !xk || !xv || !qb || !qcl
         || !krawb || !vrawb || !hk || !hv || !hkout || !hvout || !dibk || !dibv || !dwk || !dwv || !rsb || !kclip || !rcl || !Pb || !biasb
         || !hsx_q || !hsx_k || !hsx_v || !hsx_r || !qn || !kn || !vn || !arq || !kcb || !vcb || !kpb || !vpb || !tids_ok
-        || (has_msgs && (!dw_[0] || !dw_[1] || !dw_[2] || !fw_[0] || !fw_[1] || !fw_[2] || !gw_[0] || !gw_[1] || !gw_[2])))
+        || (has_msgs && (!dw_[0] || !dw_[1] || !dw_[2] || !fw_[0] || !fw_[1] || !fw_[2] || !gw_[0] || !gw_[1] || !gw_[2]))) {
+        if (getenv("IN2_FULLDBG")) fprintf(stderr, "[FULLSPAN] decline-pre il=%d tids_ok=%d tys=%d/%d/%d/%d nulls io=%d/%d gpb=%d str=%d nr=%d xq=%d qcl=%d hk=%d dib=%d/%d hsx=%d qn=%d arq=%d kcb=%d kpb=%d rcl=%d Pb=%d bias=%d\n",
+            il, tids_ok, ty_q, ty_k, ty_v, ty_r, !io_in, !io_out, !gpb, !streams, !nr, !xq, !qcl, !hk, !dibk, !dibv, !(hsx_q && hsx_k && hsx_v && hsx_r), !qn, !arq, !kcb, !kpb, !rcl, !Pb, !biasb);
         return 0;
+    }
     S->io_in_map = inm; S->io_out_map = outm;
     S->gpb[0] = (uint32_t) pos; S->gpb[1] = 1024;
     if (!wubu_vk_graph_begin(g)) return 0;
@@ -233,7 +237,7 @@ static int full_span_record(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const
     FOK(wubu_vk_graph_rec_copy(g, hvout, (size_t) 3 * kdim * 4, io_out, o_v * 4, (size_t) kdim * 4));
     FOK(wubu_vk_graph_rec_copy(g, biasb, 0, io_out, o_bias * 4, (size_t) NH * EXT * 4));
 #undef FOK
-    if (!ok || !wubu_vk_graph_end(g)) return 0;
+    if (!ok || !wubu_vk_graph_end(g)) { if (getenv("IN2_FULLDBG")) fprintf(stderr, "[FULLSPAN] decline-rec il=%d tys=%d/%d/%d/%d\n", il, ty_q, ty_k, ty_v, ty_r); return 0; }
     wubu_vk_graph_set_io(g, S->io_in_map, in_floats * 4, S->io_out_map, out_floats * 4);
     return 1;
 }
@@ -249,6 +253,7 @@ static int in2_full_span1(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const w
     if (n_blocks < 0 || n_blocks > 8) return 0;
     full_span_t *S = &g_full_span[il][has_msgs ? 1 : 0][n_blocks];   /* keyed by layer: fullseq vvis cycles per token, unlike sliding */
     if (S->state == 0) S->state = full_span_record(ctx, m, cfg, il, vvis, pos, n_blocks, has_msgs) ? 1 : 2;
+    if (getenv("IN2_FULLDBG") && S->state == 1) { static int _fdone; if (!_fdone) { _fdone = 1; fprintf(stderr, "[FULLSPAN] engaged il=%d\n", il); } }
     if (S->state != 1 || S->has_msgs != has_msgs || S->n_blocks != n_blocks) return 0;
     float *inm = S->io_in_map;
     memcpy(inm, h, (size_t) d * 4);
@@ -260,8 +265,8 @@ static int in2_full_span1(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const w
     const float *hvh = kv ? in2_kv_hist_v(kv, vvis, 3) : NULL;
     if (hkh) memcpy(S->hk_map, hkh, (size_t) 3 * kdim * 4); else memset(S->hk_map, 0, (size_t) 3 * kdim * 4);
     if (hvh) memcpy(S->hv_map, hvh, (size_t) 3 * kdim * 4); else memset(S->hv_map, 0, (size_t) 3 * kdim * 4);
-    if (!wubu_vk_graph_submit_io(S->g, inm)) return 0;
-    if (!wubu_vk_graph_poll_io(S->g, S->io_out_map)) return 0;
+    if (!wubu_vk_graph_submit_io(S->g, inm)) { if (getenv("IN2_FULLDBG")) fprintf(stderr, "[FULLSPAN] run-fail submit il=%d\n", il); return 0; }
+    if (!wubu_vk_graph_poll_io(S->g, S->io_out_map)) { if (getenv("IN2_FULLDBG")) fprintf(stderr, "[FULLSPAN] run-fail poll il=%d\n", il); return 0; }
     const size_t o_xq = 0, o_q = (size_t) d, o_k = (size_t) d + qdim, o_v = o_k + kdim, o_bias = o_v + kdim;
     const size_t out_floats_ = o_bias + (size_t) NH * EXT;
     float *qo = (float *) malloc((size_t) qdim * 4), *ko = (float *) malloc((size_t) kdim * 4);
@@ -277,7 +282,7 @@ static int in2_full_span1(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const w
     memcpy(bo, S->io_out_map + o_bias, (size_t) NH * EXT * 4);
     /* sink from the graph-internal xq (host matvec, the sliding span's sib pattern) -- before any KV store,
      * so a decline here still leaves the direct path untouched */
-    if (in2_matvec_nt(ctx, &m->layer[il].sink, xqt, 1, d, NH, so) != WUBU_INKLING2_OK) { free(qo); free(ko); free(vo); free(bo); free(so); free(xqt); free(xqo); return 0; }
+    if ((++g_mv_full[0], in2_matvec_nt(ctx, &m->layer[il].sink, xqt, 1, d, NH, so)) != WUBU_INKLING2_OK) { if (getenv("IN2_FULLDBG")) fprintf(stderr, "[FULLSPAN] run-fail sink il=%d\n", il); free(qo); free(ko); free(vo); free(bo); free(so); free(xqt); free(xqo); return 0; }
     free(xqt);
     if (kv) {
         in2_kv_store_raw(kv, vvis, S->kraw_map, S->vraw_map);
@@ -633,7 +638,7 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
      * weight row is re-read for every position and no kernel can amortise it -- that is why prefill is flat in prompt
      * length. Gated (IN2_QNT) until measured against the per-token form on the same binary. */
     const int q_batch = (!span_done && qkv_kernel && !fuse3 && n_tok > 1 && getenv("IN2_QNT")) ? 1 : 0;
-    if (q_batch) in2_matvec_nt(ctx, &L->wq, xq, n_tok, d, qdim, q);
+    if (q_batch) (++g_mv_full[1], in2_matvec_nt(ctx, &L->wq, xq, n_tok, d, qdim, q));
     for (int t = 0; !span_done && t < n_tok; ++t) {
         float *qt = q + (size_t)t * qdim;
         if (fuse3) continue;   /* in2_matvec_nt3 below does wq, then clip+tau, in the same region as wk/wv */
@@ -852,7 +857,7 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
                  * Behind a flag because it changes top1 (149876 -> 220) when applied: the engine is inconsistent today -
                  * sliding int8, full fp32 - and which contract it keeps is a decision that needs a text-level A/B, not a
                  * one-token comparison. Default keeps the fp32 path so nothing silently changes. */
-                if (!getenv("IN2_NO_FULL_KERNEL")) in2_matvec_nt(ctx, &L->wrel, xq + (size_t)t * d, 1, d, NH * DREL, rs_t);
+                if (!getenv("IN2_NO_FULL_KERNEL")) (++g_mv_full[2], in2_matvec_nt(ctx, &L->wrel, xq + (size_t)t * d, 1, d, NH * DREL, rs_t));
                 else                        in2_matvec(Wrel, xq + (size_t)t * d, d, NH * DREL, rs_t);
                 in2_l2_clip(rs_t, rcl, NH, DREL, cfg->rel_clip);
                 /* the relative-bias_t query carries the same log-position tau as q (inkling2.cpp:357-358).
@@ -867,7 +872,7 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
                     extern void in2_kv_hier_set_bias(const float *, int, int, int);
                     in2_kv_hier_set_bias(bias_t, NH, EXT, vvis);
                 }
-                if (!getenv("IN2_NO_FULL_KERNEL")) in2_matvec_nt(ctx, &L->sink, xq + (size_t)t * d, 1, d, NH, sink + (size_t)t * NH);
+                if (!getenv("IN2_NO_FULL_KERNEL")) (++g_mv_full[3], in2_matvec_nt(ctx, &L->sink, xq + (size_t)t * d, 1, d, NH, sink + (size_t)t * NH));
                 else                          in2_matvec(Wsk, xq + (size_t)t * d, d, NH, sink + (size_t)t * NH);
                 if (gpu_attn) {
                     if (hp_on) in2_stinky_die("fullseq:attn_hier(parents have no GPU kernel)", il);
@@ -976,11 +981,11 @@ int  in2_layer_full_seq(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wub
     if (!seg2_done && (gk || (Wg && Wo)) && gate && ao && rc == WUBU_INKLING2_OK) {
         for (int t = 0; t < n_tok; ++t) {
             float *gt = gate + (size_t)t * qdim;
-            if (gk)                       in2_matvec_nt(ctx, &L->wgate, xq + (size_t)t * d, 1, d, qdim, gt);
+            if (gk)                       (++g_mv_full[4], in2_matvec_nt(ctx, &L->wgate, xq + (size_t)t * d, 1, d, qdim, gt));
             else                          in2_matvec(Wg, xq + (size_t)t * d, d, qdim, gt);
             for (int i = 0; i < qdim; ++i)
                 gt[i] = attn_out[(size_t)t * qdim + i] * (1.0f / (1.0f + expf(-gt[i])));
-            if (gk)                       in2_matvec_nt(ctx, &L->wo, gt, 1, qdim, d, ao + (size_t)t * d);
+            if (gk)                       (++g_mv_full[5], in2_matvec_nt(ctx, &L->wo, gt, 1, qdim, d, ao + (size_t)t * d));
             else                          in2_matvec(Wo, gt, qdim, d, ao + (size_t)t * d);
         }
     } else if (!seg2_done) rc = WUBU_INKLING2_ERR_IO;

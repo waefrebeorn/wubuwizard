@@ -2926,3 +2926,10 @@ QUEUED seam fusions (est): chain CB += escadd-sum+conv+addvec -> h_dev
 (~-8ms/tok, removes conv RT + y memcpy; conv ring host-sync needed);
 router CB += copy-in from g.out (submit behind g, poll idx+moein together
 ~-3ms/tok); matvec escapes -> span coverage audit.
+## 2026-12-10 correction: VKSUB per-tag census unreliable (tag leaks)
+g_vk_tag set at API entry, never cleared -> later graph submits inherit it.
+Direct counters (MVESC/MVFULL): sliding discrete escapes=5 total @64,
+fullseq: span_sink=544, qkv/wrel/sink/gate/wo discrete = 0 (seg1 span
+engaged, no run-fails). Real discrete matvec submits ~550, NOT 3810.
+Total submits 421/tok stands (26940@64): ~161 graph replays + 48 chain +
+48 router + ~164 misc discrete (conv_stream, attn_win, kv, escadd, uploads).

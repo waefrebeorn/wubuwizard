@@ -1201,6 +1201,8 @@ int main(int argc, char **argv)
      * driver tears itself down at process exit -- measured here at 2/12 SIGSEGV and 3/12 hangs after TIMING had already
      * printed. The work is finished and the OS reclaims everything, so skipping atexit is the honest workaround until the
      * driver is 620.70.06+, where the same forum reports it fixed. Keep the flush: stdout is a pipe here. */
+    { extern long g_mv_esc[6]; fprintf(stderr, "[MVESC] relb_span=%ld sink_span=%ld wq=%ld wkv=%ld wrel_disc=%ld sink_disc=%ld\n", g_mv_esc[0], g_mv_esc[1], g_mv_esc[2], g_mv_esc[3], g_mv_esc[4], g_mv_esc[5]); }
+    { extern long g_mv_full[6]; fprintf(stderr, "[MVFULL] span_sink=%ld qkv_disc=%ld wrel_disc=%ld sink_disc=%ld gate=%ld wo=%ld\n", g_mv_full[0], g_mv_full[1], g_mv_full[2], g_mv_full[3], g_mv_full[4], g_mv_full[5]); }
     {   /* restore the phase report the _exit() above would otherwise suppress */
         extern void wubu_inkling2_report(void) __attribute__((weak));
         if (wubu_inkling2_report) wubu_inkling2_report();

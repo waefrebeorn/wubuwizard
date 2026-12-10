@@ -43,6 +43,7 @@ static void in2_cb_refresh(in2_layer_cb_t *E) { /* pool refresh for a completed 
     E->pend = 0;
 } /* post: moe_finish addvec graph (7g-h); post_mb = moeout-conv input map */ /* relb: bias/sink computed in-CB (2026-12-09) */
 static in2_layer_cb_t g_layer_cb[128]; /* state: 0 empty, 1 ready, 2 declined */
+long g_mv_esc[6]; /* discrete matvec escapes: 0 relb-span, 1 sink-span, 2 wq, 3 wk/wv, 4 wrel-disc, 5 sink-disc */
 static int in2_cb_tid(gguf_ctx *ctx, const wubu_in2_tensor_t *t, int64_t *tid, const void **rows, int *ty)
 {
     if (!t || !t->info) return 0;
@@ -1351,8 +1352,8 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
                 if ((size_t) NH * EXT2 > cap_bi) { free(bias2s); bias2s = (float *) calloc((size_t) NH * EXT2, sizeof(float)); cap_bi = (size_t) NH * EXT2; }
                 float *rs2 = rs2s, *sink2 = sink2s, *bias2 = bias2s;
                 int ok2 = E->relb ? 1 : (rcl2 && P2 && rs2 && sink2 && bias2);
-                if (!E->relb && ok2 && in2_matvec_nt(ctx, &L->wrel, xn, 1, d, NH * DREL2, rs2) != WUBU_INKLING2_OK) ok2 = 0;
-                if (ok2 && !E->sinkbt && in2_matvec_nt(ctx, &L->sink, xn, 1, d, NH, sink2) != WUBU_INKLING2_OK) ok2 = 0; /* sinkbt: in-graph bt */
+                if (!E->relb && ok2 && (++g_mv_esc[0], in2_matvec_nt(ctx, &L->wrel, xn, 1, d, NH * DREL2, rs2) != WUBU_INKLING2_OK)) ok2 = 0;
+                if (ok2 && !E->sinkbt && (++g_mv_esc[1], in2_matvec_nt(ctx, &L->sink, xn, 1, d, NH, sink2) != WUBU_INKLING2_OK)) ok2 = 0; /* sinkbt: in-graph bt */
                 if (ok2) {
                     if (!E->relb) { /* relb: bias computed in-CB from xn0 (2026-12-09); sink host-filled below either way */
                         in2_l2_clip(rs2, rcl2, NH, DREL2, 8.0f);
@@ -1546,7 +1547,7 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
     /* wq joins the wk/wv defer span below (collect after wv): q's clip is deferred to the k point and
      * no production reader touches q in between -- only IN2_DUMP_Q_PRE does, hence the guard. */
     const int _dzq = (n_tok <= 8 && !getenv("IN2_DUMP_Q_PRE")) ? wubu_vk_bt_defer_begin() : 0;
-    if (in2_matvec_nt(ctx, &L->wq, xn, n_tok, d, qdim, q) != WUBU_INKLING2_OK) {
+    if ((++g_mv_esc[2], in2_matvec_nt(ctx, &L->wq, xn, n_tok, d, qdim, q)) != WUBU_INKLING2_OK) {
         if (_dzq) wubu_vk_bt_defer_collect();
         free(an); free(xn); free(qcl); free(q); return WUBU_INKLING2_ERR_IO;
     }
@@ -1581,8 +1582,8 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
     const double _kp0 = in2_wall_now();
     if (rc == WUBU_INKLING2_OK) {
         { const int _dz = !_dzq && (n_tok <= 8) ? wubu_vk_bt_defer_begin() : 0;   /* one submission wq+wk+wv (M2 span) */
-          if (in2_matvec_nt(ctx, &L->wk, xkk, n_tok, d, kdim, kraw) != WUBU_INKLING2_OK) rc = WUBU_INKLING2_ERR_IO;
-          else if (in2_matvec_nt(ctx, &L->wv, xvv, n_tok, d, kdim, vraw) != WUBU_INKLING2_OK) rc = WUBU_INKLING2_ERR_IO;
+          if ((++g_mv_esc[3], in2_matvec_nt(ctx, &L->wk, xkk, n_tok, d, kdim, kraw)) != WUBU_INKLING2_OK) rc = WUBU_INKLING2_ERR_IO;
+          else if ((++g_mv_esc[3], in2_matvec_nt(ctx, &L->wv, xvv, n_tok, d, kdim, vraw)) != WUBU_INKLING2_OK) rc = WUBU_INKLING2_ERR_IO;
           if ((_dz || _dzq) && rc == WUBU_INKLING2_OK) wubu_vk_bt_defer_collect();   /* also closes _dzq's span */
           else if (_dzq) wubu_vk_bt_defer_collect(); }   /* error: reset defer state, never leak the span */
     }
@@ -1742,8 +1743,8 @@ int in2_layer_sliding(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_
     sink = (float *)calloc((size_t)n_tok * NH, sizeof(float));
     if (rcl && P && rs_all && bias && sink && rc == WUBU_INKLING2_OK) {
         { const int _dz = (n_tok <= 8) ? wubu_vk_bt_defer_begin() : 0;
-          if (in2_matvec_nt(ctx, &L->wrel, xn, n_tok, d, NH * DREL, rs_all) != WUBU_INKLING2_OK) rc = WUBU_INKLING2_ERR_IO;
-          else if (in2_matvec_nt(ctx, &L->sink, xn, n_tok, d, NH, sink) != WUBU_INKLING2_OK) rc = WUBU_INKLING2_ERR_IO;
+          if ((++g_mv_esc[4], in2_matvec_nt(ctx, &L->wrel, xn, n_tok, d, NH * DREL, rs_all)) != WUBU_INKLING2_OK) rc = WUBU_INKLING2_ERR_IO;
+          else if ((++g_mv_esc[5], in2_matvec_nt(ctx, &L->sink, xn, n_tok, d, NH, sink)) != WUBU_INKLING2_OK) rc = WUBU_INKLING2_ERR_IO;
           if (_dz && rc == WUBU_INKLING2_OK) wubu_vk_bt_defer_collect(); }
         for (int t = 0; t < n_tok; ++t) in2_l2_clip(rs_all + (size_t)t * NH * DREL, rcl, NH, DREL, 8.0f);
     } else { rc = WUBU_INKLING2_ERR_IO; if (DBG) fprintf(stderr, "[L%d] rel/sink failed rcl=%p P=%p\n", il, (void*)rcl, (void*)P); }
