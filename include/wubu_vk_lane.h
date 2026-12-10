@@ -77,6 +77,8 @@ int wubu_vk_rmsnorm(const float *x, const float *w, int n, float eps, float *out
 int wubu_vk_rmsnorm3(const float *x, const float *w0, const float *w1, const float *w2, int n, float eps, float *out);   /* 3 rows x 3 weights, one submit */
 /* GPU MoE router (M2): sigmoid scores, bias-adjusted topk in CPU selection order. 1=done, 0=declined. */
 int wubu_vk_router(const float *x, const float *W, const float *bias, int n_expert, int d_model, int top_k, float scale, int *idx_out, float *w_out);
+int wubu_vk_router_dev_submit(uint64_t xsrc, const float *W, const float *bias, int n_expert, int d_model, int top_k, float scale);
+int wubu_vk_router_dev_collect(int *idx_out, float *w_out, int top_k); /* NULL outs = discard-wait */
 /* GPU sliding-window attention, decode slice (M2): K/V are the window rows [nkey][kdim]. 1=done, 0=declined. */
 int wubu_vk_attn_win(const float *q, const float *K, const float *V, const float *bias, const float *sink, int nh, int hd, int kdim, int nkey, int kvh_stride, int gp, int jlo, int ext, float *out);
 /* GPU depthwise shortconv (M2): in2_shortconv semantics over supplied history rows. 1=done, 0=declined. */

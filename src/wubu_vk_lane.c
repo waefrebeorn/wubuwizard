@@ -4779,14 +4779,14 @@ static int rv_ready(void)
 double g_rtr_s[4]; long g_rtr_n[4];
 double g_sf_alloc, g_sf_ds, g_sf_fin; long g_sf_n; /* router sub-times: in, submit, wait_incl_submit */
 static VkQueryPool g_rtrq; double g_rtr_gpu = 0.0; long g_rtr_gpun = 0;
-static int wubu_vk_router_inner(const float *x, const float *W, const float *bias, int n_expert, int d_model, int top_k, float scale, int *idx_out, float *w_out)
+static int wubu_vk_router_inner(const float *x, const float *W, const float *bias, int n_expert, int d_model, int top_k, float scale, int *idx_out, float *w_out, VkBuffer xsrc, int defer)
 {
     g_vk_tag = T_ROUTER;
     if (!wubu_vk_ready() || !act_ready() || !rv_ready()) return 0;
     if (n_expert <= 0 || n_expert > 256 || d_model <= 0 || d_model > 2304 || top_k <= 0 || top_k > 64) return 0;
     if ((uint32_t) n_expert * (uint32_t) d_model > RV_BANKF) return 0;
     const double _rs0 = vk_now();
-    memcpy(RV.xp, x, sizeof(float) * (size_t) d_model);
+    if (!xsrc) memcpy(RV.xp, x, sizeof(float) * (size_t) d_model); /* xsrc: in-CB copy staged below */
     if (bias) memcpy(RV.bp, bias, sizeof(float) * (size_t) n_expert);
     /* Resident bank lookup: hit -> skip the 1.2-2.4MB re-upload; table full -> slot 0 spills (re-uploads same slot).
      * Key = (ptr, ne, d, sampled-content fingerprint): a bare pointer key false-hits when a freed W's address is
@@ -4805,6 +4805,15 @@ static int wubu_vk_router_inner(const float *x, const float *W, const float *bia
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     const uint32_t nchunks = (uint32_t)((d_model + 255) / 256);
     vkBeginCommandBuffer(A.cb, &bi);
+    if (xsrc) { /* copy-in from a foreign buffer (prep graph out): submits BEHIND its CB on the same queue */
+        VkBufferCopy rg = { 0, 0, sizeof(float) * (size_t) d_model };
+        vkCmdCopyBuffer(A.cb, xsrc, RV.xb, 1, &rg);
+        VkBufferMemoryBarrier bm3 = { VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER };
+        bm3.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT; bm3.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
+        bm3.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED; bm3.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+        bm3.buffer = RV.xb; bm3.offset = 0; bm3.size = sizeof(float) * (size_t) d_model;
+        vkCmdPipelineBarrier(A.cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 0, NULL, 1, &bm3, 0, NULL);
+    }
     if (!g_rtrq) { VkQueryPoolCreateInfo _q = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO }; _q.queryType = VK_QUERY_TYPE_TIMESTAMP; _q.queryCount = 2; if (vkCreateQueryPool(L.dev, &_q, NULL, &g_rtrq) == VK_SUCCESS) vkCmdResetQueryPool(A.cb, g_rtrq, 0, 2); } else vkCmdResetQueryPool(A.cb, g_rtrq, 0, 2);
     if (g_rtrq) vkCmdWriteTimestamp(A.cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_rtrq, 0); /* RTRTS q0 */
     vkCmdBindPipeline(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, RV.pipe);
@@ -4830,6 +4839,7 @@ static int wubu_vk_router_inner(const float *x, const float *W, const float *bia
     { /* RTRSUB submit time (recorded after submit below via _rs1->wait line) */ }
     const double _rs1 = vk_now();
     ++g_vk_subs; if (vk_submit_locked(&si, A.fence) != VK_SUCCESS) return 0;
+    if (defer) return 1; /* caller collects via wubu_vk_router_dev_collect */
     vk_wait_name("router");
     if (vk_counted_wait(L.dev, 1, &A.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return 0;
     vk_wait_name("wait");
@@ -4842,7 +4852,29 @@ static int wubu_vk_router_inner(const float *x, const float *W, const float *bia
 int wubu_vk_router(const float *x, const float *W, const float *bias, int n_expert, int d_model, int top_k, float scale, int *idx_out, float *w_out)
 {
     pthread_mutex_lock(&g_vk_lane_mtx);
-    const int rc = wubu_vk_router_inner(x, W, bias, n_expert, d_model, top_k, scale, idx_out, w_out);
+    const int rc = wubu_vk_router_inner(x, W, bias, n_expert, d_model, top_k, scale, idx_out, w_out, VK_NULL_HANDLE, 0);
+    pthread_mutex_unlock(&g_vk_lane_mtx);
+    return rc;
+}
+/* Router copy-in: stage x from a device buffer in-CB (submits behind the producer's CB on the
+ * same queue), collect later. Caller MUST collect (even to discard) before any other A.cb use. */
+int wubu_vk_router_dev_submit(uint64_t xsrc, const float *W, const float *bias, int n_expert, int d_model, int top_k, float scale)
+{
+    pthread_mutex_lock(&g_vk_lane_mtx);
+    const int rc = wubu_vk_router_inner(NULL, W, bias, n_expert, d_model, top_k, scale, NULL, NULL, (VkBuffer)(uintptr_t) xsrc, 1);
+    pthread_mutex_unlock(&g_vk_lane_mtx);
+    return rc;
+}
+int wubu_vk_router_dev_collect(int *idx_out, float *w_out, int top_k)
+{
+    pthread_mutex_lock(&g_vk_lane_mtx);
+    int rc = 1;
+    vk_wait_name("router");
+    if (vk_counted_wait(L.dev, 1, &A.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) rc = 0;
+    vk_wait_name("wait");
+    if (rc && g_rtrq) { uint64_t _tv[2] = {0,0}; if (vkGetQueryPoolResults(L.dev, g_rtrq, 0, 2, sizeof(_tv), _tv, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) { g_rtr_gpu += (double)(_tv[1] - _tv[0]) * (double)g_ts_period * 1e-9; ++g_rtr_gpun; } }
+    if (rc && idx_out) memcpy(idx_out, RV.ip, sizeof(int) * (size_t) top_k);
+    if (rc && w_out) memcpy(w_out, RV.op, sizeof(float) * (size_t) top_k);
     pthread_mutex_unlock(&g_vk_lane_mtx);
     return rc;
 }

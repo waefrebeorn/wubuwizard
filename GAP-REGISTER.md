@@ -2940,3 +2940,9 @@ router-dev, seg2, whole-token all <= noise or worse. Remaining gap is host
 Vulkan driver overhead (perf: libnvidia-glcore 36%) over 421 submits/tok.
 Endgame (device-resident whole step, 1-2 submits/token) remains the only
 structural fix; multi-hour surgery, not started.
+## 2026-12-10 router copy-in chain (IN2_ROUTER_CHAIN) REJECT
+Split-K router CB copy-in from prep io_out, submitted behind prep graph,
+collect after prep poll. Wall 10.99 vs 10.60s @64, tokens correct.
+Fourth incremental overlap measured worse: seam latency saved < copy/
+barrier/submit overhead added. Kept env-gated OFF (lane dev_submit/collect
++ inner xsrc/defer params; caller must always collect/discard).

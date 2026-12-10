@@ -401,6 +401,18 @@ static int in2_moe_cb_run(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const w
         float idxf[8];
         if (wubu_vk_graph_poll_io(E->rgraph, idxf) != 1) return 0;
         for (int k = 0; k < TOPK; ++k) { idx[k] = (int)(idxf[k] + 0.5f); wp[k] = E->rwt_map[k]; }
+    } else if (getenv("IN2_ROUTER_CHAIN")) {
+        /* prep -> router chain: split-K router CB (copy-in from prep out buffer) submits
+         * BEHIND prep on the same queue; host polls prep (moein for mc) then collects idx. */
+        if (!wubu_vk_graph_submit_io(E->prep, E->streams_host)) return 0;
+        const uint64_t po = wubu_vk_graph_io_out_handle(E->prep);
+        if (!po || !wubu_vk_router_dev_submit(po, E->Wr, E->cbias, cfg->n_expert, d, TOPK, cfg->expert_weights_scale)) {
+            if (po) (void) wubu_vk_router_dev_collect(NULL, NULL, TOPK); /* drain A.fence if submitted */
+            if (wubu_vk_graph_poll_io(E->prep, E->moein) != 1) return 0;
+            return 0;
+        }
+        if (wubu_vk_graph_poll_io(E->prep, E->moein) != 1) { (void) wubu_vk_router_dev_collect(NULL, NULL, TOPK); return 0; }
+        if (!wubu_vk_router_dev_collect(idx, wp, TOPK)) return 0;
     } else {
         if (wubu_vk_graph_replay_io(E->prep, E->streams_host, E->moein) != 1) return 0;
         const int got = in2_router(E->moein, E->Wr, E->cbias, cfg->n_expert, d, TOPK,
