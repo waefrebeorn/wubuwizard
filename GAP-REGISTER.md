@@ -3020,3 +3020,15 @@ Slice 4: prefill M>1 (block attn + q8row GEMM batch) + real-text tokenizer path.
 - BUG caught en route: bench_gen_out = next().c_str() dangled (next() returns by value) -> "gen-out: cannot open ''" rc1. Fixed std::string.
 - CORRECTNESS GAP (pre-existing strata-vk residual, now exposed on real text): VK gen ids for "The capital of France is" = ours shifted-by-one for 4 tokens then diverge (151663 vs 220). Bench semantics drop prefill-argmax token (shift) in BOTH backends; beyond shift, VK diverges from legacy generate at gen token ~5. CUDA bench fp 4710b6d477c0ecca != ours-generate fnv a0e3a9183be7e4cb != VK 9af69c3aaa9c0b9c. Next: bisect divergence by gen length (prefix FNV) VK vs CUDA synthetic+corpus.
 - Legacy engine baseline for reference: 10.96s @64, GEN_TEXT " Paris.", census 421 submits/token.
+
+## 2026-12-10 strata-vs-legacy decode divergence bisected (remake blocker)
+- CORPUS prompt5 "The capital of France is" ids [371 151451 149879 151194 149884], bench semantics (prefill argmax dropped):
+  - Legacy generate: 152717 13 68014 32 13 220 57345 745 68014 33... (" Paris." correct)
+  - Strata CUDA (draft off):        13 68014 32 13 220 4647 166805 68014 33...
+  - Strata VK (adapt/doorbell off): 13 68014 32 13 220 4647 166805 198 33...
+  - First divergence: gen token 7 (overall pos ~11), BOTH Strata backends pick 4647 vs legacy 57345. CUDA fp8-KV vs VK fp16-KV explains their mutual divergence from token 8 on.
+- Ruled out: rel_clip/tau (tau=1 below pos 8192; qk_clip 22.62741661 vs VK hardcode 22.62741699 negligible), query-vs-key rs (both query), sliding window (1024), SK GEMM (divergence persists GEMM-off), chunking (--chunk 1 worse: diverges token 3, prompt-loop).
+- CUDA main-tree bench fingerprint = FNV(first token only) (dspark path never fp_toks decode; implied token 152717 = legacy ✓). Cross-tree fp comparison meaningless; use gen-out ids.
+- Adapt-pool/doorbell ON = nondeterministic tokens (VK fp 9af69c vs fcec59 same params; adapt-off stable 4a4e2a07 x2). Upstream warns adapt-fetch not bit-for-bit.
+- Prime suspect: shortconv (sconv) tap/state semantics shared by both Strata backends vs legacy in2 sconv. Slice 2: diff legacy sconv (src/in2_sconv / sliding sconv sec) vs Strata push_sconv + ink_sconv4_attn_res.comp tap order/state ring.
+- Remake status: slice-1 plumbing DONE (tokenizer->runner->detok). Engine numerics NOT drop-in: wubuwizard-on-strata-vk produces garbage after token 6 until sconv (or whichever) semantics reconciled. Legacy engine remains text-correct reference.
