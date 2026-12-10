@@ -3350,3 +3350,11 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   (`dcdceeecad81cc8c`). attn_res_mix 228 -> 197 ms (gen128).
 - Sibling ink_attn_res_mix_norm (193 ms) likely has the same 3-pass structure
   -- same fusion candidate next.
+
+## 2026-12-10 attn_res_mix_norm fusion REJECTED (slower + numerics changed) -- reverted
+- slice3i-style fusion (all-query dots in one pass + register-cached mix accs):
+  193 -> 261 ms and bench512 fp changed (dcdceeecad81cc8c -> 171bb79d).
+  Unlike attn_res_mix, the multi-query + norm epilogue codegen regressed and
+  contraction differed. Reverted; fp restored. The mix_norm 3-pass structure
+  stands; any future attempt needs a different decomposition (e.g. grid-split
+  over d with a second reduction kernel -- numerics-changing by design).
