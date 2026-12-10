@@ -23,30 +23,30 @@ EXTRA="${EXTRA:-}"
 
 SRCS=(
   src/wubu_affinity.c
-  src/wubu_inkling2_meta.c
-  src/wubu_inkling2_load.c
+  legacy/inkling2-cpu/wubu_inkling2_meta.c
+  legacy/inkling2-cpu/wubu_inkling2_load.c
   src/wubu_omp_pool.c
   src/wubu_wall.c
-  src/wubu_inkling2_fwd.c
-  src/in2_probe.c          # split leaf 2 of the forward: clock, matvec census, dump helper
-  src/in2_attn.c           # split leaf 3 of the forward: attention helpers (attn_dot, matvec, shortconv, router)
-  src/in2_quant.c          # split leaf 4 of the forward: quantised row kernels + mv arena
-  src/in2_moe.c            # split leaf 7 of the forward: MoE dispatch bodies (batch, in2_moe)
-  src/in2_lane.c           # split leaf 8 of the forward: quantised matvec dispatch (impl, nt, mt)
-  src/in2_dn.c             # split leaf 9 of the forward: DN group-lane cluster (expert_one, groups, probe)
-  src/in2_sliding.c        # split leaf 10 of the forward: sliding-attention layer body
-  src/in2_layer.c          # split leaf 11 of the forward: mix/message/shortconv + layer_full
-  src/in2_phase.c          # split leaf 12 of the forward: phase/region reporting cluster
-  src/in2_init.c           # split leaf 13 of the forward: GPU init cluster (stats/init/resident/stage)
-  src/in2_tensor.c         # split leaf 5 of the forward: tensor dequantise + dq cache + embed
-  src/in2_state.c          # split leaf 6 of the forward: KV/stream/state/conv helpers + their globals
+  legacy/inkling2-cpu/wubu_inkling2_fwd.c
+  legacy/inkling2-cpu/in2_probe.c          # split leaf 2 of the forward: clock, matvec census, dump helper
+  legacy/inkling2-cpu/in2_attn.c           # split leaf 3 of the forward: attention helpers (attn_dot, matvec, shortconv, router)
+  legacy/inkling2-cpu/in2_quant.c          # split leaf 4 of the forward: quantised row kernels + mv arena
+  legacy/inkling2-cpu/in2_moe.c            # split leaf 7 of the forward: MoE dispatch bodies (batch, in2_moe)
+  legacy/inkling2-cpu/in2_lane.c           # split leaf 8 of the forward: quantised matvec dispatch (impl, nt, mt)
+  legacy/inkling2-cpu/in2_dn.c             # split leaf 9 of the forward: DN group-lane cluster (expert_one, groups, probe)
+  legacy/inkling2-cpu/in2_sliding.c        # split leaf 10 of the forward: sliding-attention layer body
+  legacy/inkling2-cpu/in2_layer.c          # split leaf 11 of the forward: mix/message/shortconv + layer_full
+  legacy/inkling2-cpu/in2_phase.c          # split leaf 12 of the forward: phase/region reporting cluster
+  legacy/inkling2-cpu/in2_init.c           # split leaf 13 of the forward: GPU init cluster (stats/init/resident/stage)
+  legacy/inkling2-cpu/in2_tensor.c         # split leaf 5 of the forward: tensor dequantise + dq cache + embed
+  legacy/inkling2-cpu/in2_state.c          # split leaf 6 of the forward: KV/stream/state/conv helpers + their globals
   src/wubu_q8_dot.c
-  src/wubu_inkling2_fullseq.c
-  src/wubu_inkling2_model.c
-  src/wubu_inkling2_kv.c      # cache layout + f32/q8/tq tiers; decode row is per-thread
-  src/wubu_inkling2_kv_half.c # IEEE half codec for the f16 tier
-  src/wubu_inkling2_mem.c     # allocator contract: bump arena + A/B switch
-  src/wubu_inkling2_w16.c     # f16 weight staging: half the bytes for matrices decode streams
+  legacy/inkling2-cpu/wubu_inkling2_fullseq.c
+  legacy/inkling2-cpu/wubu_inkling2_model.c
+  legacy/inkling2-cpu/wubu_inkling2_kv.c      # cache layout + f32/q8/tq tiers; decode row is per-thread
+  legacy/inkling2-cpu/wubu_inkling2_kv_half.c # IEEE half codec for the f16 tier
+  legacy/inkling2-cpu/wubu_inkling2_mem.c     # allocator contract: bump arena + A/B switch
+  legacy/inkling2-cpu/wubu_inkling2_w16.c     # f16 weight staging: half the bytes for matrices decode streams
   src/wubu_kv_q8.c
   src/wubu_tqvec.c
   src/wubu_gguf_tokenizer.c
@@ -75,7 +75,7 @@ SRCS=(
   src/wubu_iq2_panel.c    # synced from the Makefile inkling_gen rule: the builder had drifted and the gate could not link
   src/wubu_k_repack.c    # synced from the Makefile inkling_gen rule: the builder had drifted and the gate could not link
   src/dequant_iq2_xxs.c    # synced from the Makefile inkling_gen rule: the builder had drifted and the gate could not link
-  src/in2_kv_hier_shadow.c    # in2_kv_hier: KV-hierarchy shadow (wubu_inkling2_model.c references it; lane omitted -> link fail)
+  legacy/inkling2-cpu/in2_kv_hier_shadow.c    # in2_kv_hier: KV-hierarchy shadow (wubu_inkling2_model.c references it; lane omitted -> link fail)
   src/wubu_kv_table.c src/wubu_kv_tiers.c src/wubu_kv_dualslot.c src/wubu_kv_semigroup.c
   src/wb_hive.c    # wb_hive_foreach, referenced by wubu_vk_lane.c (in the Makefile inkling_gen rule; lane omitted -> link fail)
 )  # synced to the Makefile inkling_gen rule (line 608)

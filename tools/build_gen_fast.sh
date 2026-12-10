@@ -24,28 +24,28 @@ gcc -O3 -std=c11 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -fopenmp $EXTRA \
   -DWUBU_BUILD_WIN -include wubu_win.h \
   -o "$OUT" \
   tools/inkling_gen.c \
-  src/wubu_inkling2_meta.c \
-  src/wubu_inkling2_load.c \
-  src/wubu_inkling2_fwd.c \
-  src/in2_probe.c \
-  src/in2_attn.c \
-  src/in2_quant.c \
-  src/in2_moe.c \
-  src/in2_lane.c \
-  src/in2_dn.c \
-  src/in2_sliding.c \
-  src/in2_layer.c \
-  src/in2_phase.c \
-  src/in2_init.c \
-  src/in2_tensor.c \
-  src/in2_state.c \
+  legacy/inkling2-cpu/wubu_inkling2_meta.c \
+  legacy/inkling2-cpu/wubu_inkling2_load.c \
+  legacy/inkling2-cpu/wubu_inkling2_fwd.c \
+  legacy/inkling2-cpu/in2_probe.c \
+  legacy/inkling2-cpu/in2_attn.c \
+  legacy/inkling2-cpu/in2_quant.c \
+  legacy/inkling2-cpu/in2_moe.c \
+  legacy/inkling2-cpu/in2_lane.c \
+  legacy/inkling2-cpu/in2_dn.c \
+  legacy/inkling2-cpu/in2_sliding.c \
+  legacy/inkling2-cpu/in2_layer.c \
+  legacy/inkling2-cpu/in2_phase.c \
+  legacy/inkling2-cpu/in2_init.c \
+  legacy/inkling2-cpu/in2_tensor.c \
+  legacy/inkling2-cpu/in2_state.c \
   src/wubu_q8_dot.c \
-  src/wubu_inkling2_fullseq.c \
-  src/wubu_inkling2_model.c \
-  src/wubu_inkling2_kv.c      # cache layout + f32/q8/tq tiers; decode row is per-thread
-  src/wubu_inkling2_kv_half.c # IEEE half codec for the f16 tier
-  src/wubu_inkling2_mem.c     # allocator contract: bump arena + A/B switch
-  src/wubu_inkling2_w16.c     # f16 weight staging: half the bytes for matrices decode streams \
+  legacy/inkling2-cpu/wubu_inkling2_fullseq.c \
+  legacy/inkling2-cpu/wubu_inkling2_model.c \
+  legacy/inkling2-cpu/wubu_inkling2_kv.c      # cache layout + f32/q8/tq tiers; decode row is per-thread
+  legacy/inkling2-cpu/wubu_inkling2_kv_half.c # IEEE half codec for the f16 tier
+  legacy/inkling2-cpu/wubu_inkling2_mem.c     # allocator contract: bump arena + A/B switch
+  legacy/inkling2-cpu/wubu_inkling2_w16.c     # f16 weight staging: half the bytes for matrices decode streams \
   src/wubu_kv_q8.c \
   src/wubu_tqvec.c \
   src/wubu_gemm_tandem.c \

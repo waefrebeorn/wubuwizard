@@ -21,6 +21,7 @@
  */
 #define _POSIX_C_SOURCE 200809L
 #include "wubu_kvfs.h"
+#include "wubu_common.h"
 #include "wubu_std.h"
 #include <stdlib.h>
 #include <string.h>
@@ -54,19 +55,10 @@ struct wubu_kvfs_handle {
 };
 
 /* ---- FNV-1a 64-bit ---- */
-static uint64_t fnv1a(const char *s) {
-    uint64_t h = UINT64_C(14695981039346656037);
-    while (*s) {
-        h ^= (unsigned char)*s++;
-        h *= UINT64_C(1099511628211);
-    }
-    return h;
-}
-
 /* Probe the hash table for `path`. Returns the mount index
  * (>= 0) or -1. Skips tombstones; stops at empty slot. */
 static int hash_find(const struct wubu_kvfs *fs, const char *path) {
-    uint64_t h = fnv1a(path);
+    uint64_t h = wb_fnv1a64_str(path);
     uint32_t mask = (uint32_t)fs->n_slots - 1;
     for (uint32_t i = (uint32_t)h & mask; ; i = (i + 1) & mask) {
         uint8_t st = fs->hash_state[i];
@@ -81,7 +73,7 @@ static int hash_find(const struct wubu_kvfs *fs, const char *path) {
  * already live (duplicate mount). Reuses the first tombstone or
  * empty slot found by probing. */
 static int hash_insert(struct wubu_kvfs *fs, const char *path, int m_idx) {
-    uint64_t h = fnv1a(path);
+    uint64_t h = wb_fnv1a64_str(path);
     uint32_t mask = (uint32_t)fs->n_slots - 1;
     int first_tomb = -1;
     for (uint32_t i = (uint32_t)h & mask; ; i = (i + 1) & mask) {
@@ -105,7 +97,7 @@ static int hash_insert(struct wubu_kvfs *fs, const char *path, int m_idx) {
 
 /* Remove `path`. Returns the removed mount index, or -1. */
 static int hash_remove(struct wubu_kvfs *fs, const char *path) {
-    uint64_t h = fnv1a(path);
+    uint64_t h = wb_fnv1a64_str(path);
     uint32_t mask = (uint32_t)fs->n_slots - 1;
     for (uint32_t i = (uint32_t)h & mask; ; i = (i + 1) & mask) {
         uint8_t st = fs->hash_state[i];

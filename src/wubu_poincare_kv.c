@@ -8,6 +8,7 @@
  * WaefreBeorn Umbrella License v3.0
  */
 #include "wubu_poincare_kv.h"
+#include "wubu_common.h"
 #include <math.h>
 #include <string.h>
 #include <stdint.h>
@@ -15,19 +16,13 @@
 #define BALL_RADIUS 0.8
 
 /* FNV-1a 32-bit */
-static uint32_t fnv1a(const char *s) {
-    uint32_t h = 0x811c9dc5u;
-    for (; *s; s++) { h ^= (unsigned char)*s; h *= 0x01000193u; }
-    return h;
-}
-
 /* Signed feature hash for a segment: contributes +1 or -1 to one dim. */
 static void add_segment(double *v, const char *seg, size_t len) {
     char buf[128];
     size_t n = len < sizeof(buf) - 1 ? len : sizeof(buf) - 1;
     memcpy(buf, seg, n);
     buf[n] = '\0';
-    uint32_t h = fnv1a(buf);
+    uint32_t h = wb_fnv1a32_str(buf);
     int idx = (int)(h % WUBU_POINCARE_DIM);
     double sgn = (h & 0x80000000u) ? 1.0 : -1.0;
     v[idx] += sgn;

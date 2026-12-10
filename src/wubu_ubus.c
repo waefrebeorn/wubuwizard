@@ -9,6 +9,7 @@
  * mirrors that honesty by remembering recent weight pointers).
  */
 #include "wubu_ubus.h"
+#include "wubu_common.h"
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -51,13 +52,6 @@ struct ubus {
     int n_recent;
     double overhead_s[MAX_BACKENDS];
 };
-
-static double now_s(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double)ts.tv_sec + (double)ts.tv_nsec / 1e9;
-}
 
 /* ---- CPU scalar backend ---- */
 static int cpu_scalar_matmul(void *ctx, float *y, const float *a,
@@ -258,10 +252,10 @@ int ubus_measure(ubus_t *u)
         /* warm + time */
         u->b[i].fn(u->b[i].ctx, y, a, b, M, N, K, 0);
         int reps = 10;
-        double t0 = now_s();
+        double t0 = wb_now_s();
         for (int r = 0; r < reps; r++)
             if (!u->b[i].fn(u->b[i].ctx, y, a, b, M, N, K, 0)) break;
-        double dt = (now_s() - t0) / reps;
+        double dt = (wb_now_s() - t0) / reps;
         double gf = 2.0 * M * N * K * 1e-9;
         if (dt > 1e-6) u->b[i].cap.gfops = (float)(gf / dt);
         u->overhead_s[i] = dt * 0.5;   /* launch + ramp allowance */

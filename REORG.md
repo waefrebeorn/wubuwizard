@@ -1,0 +1,101 @@
+# Brain tree reorganization — survey + batch log (2026-12-10)
+
+User order: full reorganization; the tree had the same code copied 11× over.
+This file is the map. Batches land build-green or they do not land.
+
+## Survey evidence (measured, not impressions)
+
+- `src/` 627 .c files flat (was) + `tools/` 1156 .c; 300k LOC across
+  src+include+tools top level alone. 183 stray .o files littering src/.
+- **Three Inkling2 engines for one model**: `src/in2_*` (legacy lane),
+  `src/wubu_inkling2_*` (second engine), `strata-vk/` submodule (third,
+  the one the remake builds on). Plus stratas `ink_*` in the submodule.
+- **126 function names defined in more than one file.** Worst: `now_s` ×26
+  files, `f16_to_f32` ×12, `f32_to_f16` ×8, `h2f` ×4, `fnv1a` ×7 in src
+  alone (three different bodies under one name), `rng_f` ×8, `mix64` ×8.
+- Quant kernels exist per-file: gguf_reader.c (3462 ln) reimplements what
+  wubu_iq_c11.c (2136 ln), quantized_dot_generic.c (1080 ln) and
+  quantized_matmul.c (673 ln) also do, in different dialects.
+- Stray outputs in repo root: token dumps named like tensors
+  (`inkling2_loop.attention.head_count_kv`), symlink `M`.
+
+## Batch 1 — hygiene (done)
+
+- Removed src/*.o litter (183 files, gitignored anyway), root strays.
+- NOTE: Makefile builds objects next to sources by design; `make clean`
+  recipes already rm them. Removed copies were pure litter.
+
+## Batch 2 — one canonical helpers header (done)
+
+`include/wubu_common.h`: wb_now_s, wb_f16_to_f32, wb_f32_to_f16,
+wb_fnv1a64_str, wb_fnv1a32_str. Verified bit-exact vs F16C hardware:
+65536/65536 halfs, 2,000,000/2,000,000 random floats (incl. NaN
+payloads, subnormals, overflow).
+
+Converted src/ call sites (identical semantics unless noted):
+- now_s → wb_now_s: wubu_gemm_tandem.c, wubu_ubus.c
+- f16/f32 conversions: wubu_kv_q8.c (BUGFIX: its f16_to_f32 encoded
+  subnormal halfs as fp32 subnormals — off by 2^112; expert scales like
+  4.5e-05 are subnormal halfs) and wubu_tensor_store.c (now RNE;
+  was truncating)
+- fnv1a string: wubu_kvfs.c → wb_fnv1a64_str (identical),
+  wubu_poincare_kv.c → wb_fnv1a32_str (identical)
+
+Deliberately NOT converted (documented traps):
+- wubu_lmcache.c / wubu_loopguard.c fnv1a: wrong 64-bit offset basis
+  (1469598103934665603, one digit short). Fixing changes every key;
+  do it deliberately with cache invalidation, not in a sweep.
+- wubu_kv2026c.c fnv1a: different function (32-bit over float bytes).
+- wubu_iq_c11.c h2f: F16C intrinsic, same semantics, faster. Keep.
+- tools/ probes (1156 files): standalone by design; they keep local
+  copies. New code uses the header.
+
+## Batch 3 — legacy engines quarantined (done)
+
+`legacy/inkling2-cpu/` now holds in2_* (13 .c), wubu_inkling2_* (10 .c),
+their internal headers, and include/wubu_inkling2_*.h (6). git mv —
+history preserved, zero content edits. Makefile/Makefile.win/
+tools/build_gen_fast.sh/build_gen_linux.sh swept `src/in2_` →
+`legacy/inkling2-cpu/in2_` (+ wubu_inkling2_); CFLAGS gained
+`-Ilegacy/inkling2-cpu`.
+
+Verified: `make inkling_gen` builds; legacy oracle output unchanged
+(GEN_TEXT:  Paris., ids bit-identical). The legacy engine remains
+buildable as oracle — quarantine is organization, not deletion.
+
+## Batch 4 — tools/ probes quarantined (done)
+
+756 of 1152 tools/*.c are referenced by no Makefile recipe and no
+tools/*.sh script. Moved (git mv) to tools/archived/probes/.
+tools/*.c: 1152 → 396 referenced files. tools/archived/, tools/parity/,
+tools/agent_gauntlet/, tools/repodoc/, tools/vault/ already existed.
+
+## Found broken during reorg (pre-existing, NOT reorg damage — documented, not fixed here)
+
+- `tools/bench_e2e.c` does not compile: D_INNER undeclared (removed in
+  0e614de2 "runtime dims"), gqa_layer_weights.gqa member drift. The
+  file and wubu_model.h are both untouched by this reorg. Fix or
+  quarantine to archived/probes when the dims API settles.
+
+## Batch 5 — remaining (next, in order)
+
+1. **src/ subdirectories** (627→~600 files still flat): group by concern
+   — quant/ (gguf_reader, wubu_iq*, quantized_*, dequant_*), kv/
+   (wubu_kv*, wubu_lmcache, wubu_chain*), gemm/ (wubu_gemm*, wubu_*dot*),
+   attn/ssm, moe/, tok/, misc engines. Mechanical sweep style of
+   Batch 3: git mv per group, Makefile path sweep `src/<f>` →
+   `src/<grp>/<f>`, -I additions, build inkling_gen + spot tools.
+   One group per commit.
+2. **Quant kernel unification**: gguf_reader.c dequant vs wubu_iq_c11.c
+   vs quantized_dot_generic.c — pick ONE owner per format (backend
+   dialects: scalar/SIMD/F16C under one header), delete-by-rewire the
+   copies. This is the "11 copies" core. Gate: iq1s_ref_check +
+   dot parity tools must stay green.
+3. **tools/ referenced 396**: group test_*/bench_*/check_* into
+   tools/tests/, tools/bench/ with Makefile sweep; or leave flat —
+   396 is navigable, 1152 was not.
+4. **docs/skills/.../build_gen_fast.sh**: a full copy of
+   tools/build_gen_fast.sh living in docs. Replace with a pointer or
+   delete copy; do not maintain two.
+5. wubu_lmcache fnv1a offset-basis fix (with cache invalidation note).
+6. bench_e2e.c: fix vs runtime-dims API or quarantine.

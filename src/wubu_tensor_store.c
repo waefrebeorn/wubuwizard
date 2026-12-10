@@ -13,6 +13,7 @@
  * in the fixed release order.
  */
 #include "wubu_tensor_store.h"
+#include "wubu_common.h"
 
 #include <stdio.h>
 #include <stdlib.h>
@@ -409,25 +410,6 @@ static int ts_export_safetensors(const wubu_tensor_store_t *ts, const char *out)
 
 /* IEEE-754 f32 -> fp16 (round-to-nearest-even not required; the Q8_0
  * scale is only 8-bit precision, so truncation-level is fine). */
-static uint16_t f32_to_f16(float x)
-{
-    uint32_t u;
-    memcpy(&u, &x, 4);
-    uint32_t sign = (u >> 16) & 0x8000u;
-    int32_t exp = (int32_t)((u >> 23) & 0xffu);
-    uint32_t mant = u & 0x7fffffu;
-    if (exp == 0xff) return (uint16_t)(sign | 0x7c00u);      /* inf/nan */
-    int32_t e = exp - 127 + 15;
-    if (e >= 31) return (uint16_t)(sign | 0x7c00u);          /* overflow -> inf */
-    if (e <= 0) {                                             /* subnormal half */
-        if (e < -10) return (uint16_t)sign;
-        mant |= 0x800000u;
-        uint32_t shift = 14u - (uint32_t)e;
-        return (uint16_t)(sign | (mant >> shift));
-    }
-    return (uint16_t)(sign | ((uint32_t)e << 10) | (mant >> 13));
-}
-
 static void iq2xxs_encode_block(const float *v, uint8_t *blk);
 
 /* minimal GGUF v3 writer: all tensors as F32, one KV (general.name). */
@@ -517,7 +499,7 @@ static int ts_export_gguf_typed(const wubu_tensor_store_t *ts,
                     if (a > amax) amax = a;
                 }
                 float d = (amax > 0.0f) ? amax / 127.0f : 0.0f;
-                dbuf[b] = f32_to_f16(d);
+                dbuf[b] = wb_f32_to_f16(d);
                 for (int j = 0; j < 32; j++) {
                     int64_t idx = b * 32 + j;
                     float v = (idx < e->n_elems) ? buf[idx] : 0.0f;
@@ -638,7 +620,7 @@ static int write_quant_block(FILE *w, int type, const float *buf, int64_t n_elem
                 float a = fabsf(v); if (a > amax) amax = a;
             }
             float d = (amax > 0.0f) ? amax / 127.0f : 0.0f;
-            d16[b] = f32_to_f16(d);
+            d16[b] = wb_f32_to_f16(d);
             for (int j = 0; j < 32; j++) {
                 float v = (b * 32 + j < n_elems) ? buf[b * 32 + j] : 0.0f;
                 qs[b * 32 + j] = (d > 0.0f)
@@ -681,7 +663,7 @@ static int write_quant_block(FILE *w, int type, const float *buf, int64_t n_elem
                 float a = fabsf(v); if (a > amax) amax = a;
             }
             float d = (amax > 0.0f) ? amax / 8.0f : 0.0f;
-            d16[b] = f32_to_f16(d);
+            d16[b] = wb_f32_to_f16(d);
             for (int j = 0; j < 32; j += 2) {
                 float v0 = (b * 32 + j     < n_elems) ? buf[b * 32 + j] : 0.0f;
                 float v1 = (b * 32 + j + 1 < n_elems) ? buf[b * 32 + j + 1] : 0.0f;
@@ -797,7 +779,7 @@ static void iq2xxs_encode_block(const float *v, uint8_t *blk)
     float amax = 0.0f;
     for (int i = 0; i < WUBU_QK_K; i++) { float a = fabsf(v[i]); if (a > amax) amax = a; }
     float d = (amax > 0.0f) ? amax / (43.0f * 3.875f) : 0.0f;
-    uint16_t d16 = f32_to_f16(d);
+    uint16_t d16 = wb_f32_to_f16(d);
     memcpy(blk, &d16, 2);
     /* per sub-block: choose sf in 0..15 minimizing reconstruction error */
     for (int ib = 0; ib < 8; ib++) {

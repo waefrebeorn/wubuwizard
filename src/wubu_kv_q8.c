@@ -12,6 +12,7 @@
  * already exists in this repo and the two must agree or the cache will read back what it never stored.
  */
 #include <stdint.h>
+#include "wubu_common.h"
 #include <string.h>
 #include <math.h>
 #include <float.h>
@@ -26,28 +27,6 @@
 
 typedef struct { uint16_t d; int8_t qs[KVQ8_BLOCK]; } kvq8_blk;
 
-static uint16_t f32_to_f16(float f)
-{
-    uint32_t x;
-    memcpy(&x, &f, sizeof x);
-    const uint32_t sign = (x >> 16) & 0x8000u;
-    int32_t e = (int32_t) ((x >> 23) & 0xffu) - 127 + 15;
-    uint32_t mant = x & 0x7fffffu;
-    if (e <= 0) return (uint16_t) sign;                 /* underflow to zero: scales are ~1e-2, never hit this */
-    if (e >= 31) return (uint16_t) (sign | 0x7c00u);    /* overflow to inf */
-    return (uint16_t) (sign | ((uint32_t) e << 10) | (mant >> 13));
-}
-
-static float f16_to_f32(uint16_t h)
-{
-    const uint32_t sign = (uint32_t) (h & 0x8000u) << 16;
-    uint32_t e = (h >> 10) & 0x1fu, mant = h & 0x3ffu, out;
-    if (e == 0) { out = sign | (mant << 13); }
-    else if (e == 31) { out = sign | 0x7f800000u | (mant << 13); }
-    else { out = sign | ((e - 15 + 127) << 23) | (mant << 13); }
-    { float r; memcpy(&r, &out, sizeof r); return r; }
-}
-
 /* Quantise n elements (n a multiple of 32) into blocks. Returns bytes written. */
 size_t kvq8_quantize_row(const float *x, unsigned char *out, int n)
 {
@@ -61,7 +40,7 @@ size_t kvq8_quantize_row(const float *x, unsigned char *out, int n)
         const float d = amax / 127.0f;
         const float id = (d != 0.0f) ? 1.0f / d : 0.0f;
         kvq8_blk *b = (kvq8_blk *) (out + (size_t) (i / KVQ8_BLOCK) * KVQ8_BYTES);
-        b->d = f32_to_f16(d);
+        b->d = wb_f32_to_f16(d);
         for (int j = 0; j < KVQ8_BLOCK; ++j) {
             int v = (int) lrintf(x[i + j] * id);
             if (v > 127) v = 127;
@@ -82,7 +61,7 @@ void kvq8_dequantize_row_ref(const unsigned char *in, float *x, int n)
 {
     for (int i = 0; i < n; i += KVQ8_BLOCK) {
         const kvq8_blk *b = (const kvq8_blk *) (in + (size_t) (i / KVQ8_BLOCK) * KVQ8_BYTES);
-        const float d = f16_to_f32(b->d);
+        const float d = wb_f16_to_f32(b->d);
         for (int j = 0; j < KVQ8_BLOCK; ++j) x[i + j] = d * (float) b->qs[j];
     }
 }
@@ -93,7 +72,7 @@ static void kvq8_dequantize_row_avx2(const unsigned char *in, float *x, int n)
 {
     for (int i = 0; i < n; i += KVQ8_BLOCK) {
         const kvq8_blk *b = (const kvq8_blk *) (in + (size_t) (i / KVQ8_BLOCK) * KVQ8_BYTES);
-        const __m256 d = _mm256_set1_ps(f16_to_f32(b->d));
+        const __m256 d = _mm256_set1_ps(wb_f16_to_f32(b->d));
         for (int j = 0; j < KVQ8_BLOCK; j += 16) {
             const __m128i q = _mm_loadu_si128((const __m128i *) (const void *) (b->qs + j));
             const __m256 lo = _mm256_cvtepi32_ps(_mm256_cvtepi8_epi32(q));

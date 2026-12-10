@@ -10,7 +10,7 @@ CXX = g++
 # this file can fix. The CPU lanes are unaffected and remain the default.
 NVCC = $(firstword $(wildcard /usr/local/cuda-13.3/bin/nvcc) $(shell command -v nvcc 2>/dev/null) /usr/local/cuda/bin/nvcc)
 CUDA_HOME = /usr/local/cuda-13.3
-CFLAGS = -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -O3 -march=native -funroll-loops -ftree-vectorize -Wall -Wextra -Wno-unused-parameter -I include -I$(CUDA_HOME)/targets/x86_64-linux/include -fopenmp
+CFLAGS = -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -O3 -march=native -funroll-loops -ftree-vectorize -Wall -Wextra -Wno-unused-parameter -I include -Ilegacy/inkling2-cpu -I$(CUDA_HOME)/targets/x86_64-linux/include -fopenmp
 # Policy-only gates that must not use aligned AVX stack stores on MinGW.
 CFLAGS_NOAVX = $(filter-out -mavx2 -mfma -mavx -mf16c,$(CFLAGS))
 LDFLAGS = -lm -fopenmp
@@ -593,7 +593,7 @@ gguf_census: tools/gguf_census.c src/gguf_reader.c src/wubu_wall.c src/wubu_dequ
 	$(CC) $(CFLAGS) -ffunction-sections -fdata-sections $^ -Wl,--gc-sections -o $@ $(LDFLAGS)
 
 inkling_gen: | $(SPV_BIN)
-inkling_gen: tools/inkling_gen.c src/wubu_iq2_panel.c src/wubu_q8_dot.c src/wubu_vk_lane.c src/wb_hive.c src/in2_probe.c src/in2_moe.c src/in2_lane.c src/in2_dn.c src/in2_sliding.c src/in2_layer.c src/in2_phase.c src/in2_init.c src/in2_attn.c src/in2_quant.c src/in2_tensor.c src/in2_state.c src/wubu_k_repack.c src/dequant_iq2_xxs.c src/gguf_reader.c \
+inkling_gen: tools/inkling_gen.c src/wubu_iq2_panel.c src/wubu_q8_dot.c src/wubu_vk_lane.c src/wb_hive.c legacy/inkling2-cpu/in2_probe.c legacy/inkling2-cpu/in2_moe.c legacy/inkling2-cpu/in2_lane.c legacy/inkling2-cpu/in2_dn.c legacy/inkling2-cpu/in2_sliding.c legacy/inkling2-cpu/in2_layer.c legacy/inkling2-cpu/in2_phase.c legacy/inkling2-cpu/in2_init.c legacy/inkling2-cpu/in2_attn.c legacy/inkling2-cpu/in2_quant.c legacy/inkling2-cpu/in2_tensor.c legacy/inkling2-cpu/in2_state.c src/wubu_k_repack.c src/dequant_iq2_xxs.c src/gguf_reader.c \
              src/quantized_dot_generic.c \
              src/quantized_matmul.c src/wubu_dims.c src/wubu_dims_gpu_stub.c \
              src/wubu_act_quant.c \
@@ -602,17 +602,17 @@ inkling_gen: tools/inkling_gen.c src/wubu_iq2_panel.c src/wubu_q8_dot.c src/wubu
              src/wubu_gemm_tandem.c \
              src/wubu_vk_gemm_i8.c \
              src/wubu_gguf_tokenizer.c \
-             src/wubu_inkling2_fullseq.c \
-             src/wubu_inkling2_fwd.c \
-             src/wubu_inkling2_kv.c src/wubu_inkling2_kv_snap.c \
-             src/in2_kv_hier_shadow.c src/wubu_kv_table.c src/wubu_kv_tiers.c src/wubu_kv_dualslot.c src/wubu_kv_semigroup.c \
-             src/wubu_inkling2_kv_half.c \
-             src/wubu_inkling2_load.c \
+             legacy/inkling2-cpu/wubu_inkling2_fullseq.c \
+             legacy/inkling2-cpu/wubu_inkling2_fwd.c \
+             legacy/inkling2-cpu/wubu_inkling2_kv.c legacy/inkling2-cpu/wubu_inkling2_kv_snap.c \
+             legacy/inkling2-cpu/in2_kv_hier_shadow.c src/wubu_kv_table.c src/wubu_kv_tiers.c src/wubu_kv_dualslot.c src/wubu_kv_semigroup.c \
+             legacy/inkling2-cpu/wubu_inkling2_kv_half.c \
+             legacy/inkling2-cpu/wubu_inkling2_load.c \
              src/wubu_moe_group.c \
-             src/wubu_inkling2_mem.c \
-             src/wubu_inkling2_meta.c \
-             src/wubu_inkling2_model.c \
-             src/wubu_inkling2_w16.c \
+             legacy/inkling2-cpu/wubu_inkling2_mem.c \
+             legacy/inkling2-cpu/wubu_inkling2_meta.c \
+             legacy/inkling2-cpu/wubu_inkling2_model.c \
+             legacy/inkling2-cpu/wubu_inkling2_w16.c \
              src/wubu_iq_c11.c \
              src/wubu_kv_q8.c \
              src/wubu_spawn.c \
@@ -1175,7 +1175,7 @@ test_eg116_iq4xs: tools/test_eg116_iq4xs.c src/wubu_vecdot_iq4xs.c src/gguf_read
 test_eg117_iq2xs: tools/test_eg117_iq2xs.c src/wubu_vecdot_iq2xs.c src/wubu_vecdot_iq2xs_kernels.c src/wubu_iq_c11.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/wubu_dequant_fp4.c
 	$(CC) $(CFLAGS) -Illama -o $@ $^ $(LDFLAGS)
 
-test_eg118_inkling_meta: tools/test_eg118_inkling_meta.c src/wubu_inkling2_meta.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/wubu_dequant_fp4.c
+test_eg118_inkling_meta: tools/test_eg118_inkling_meta.c legacy/inkling2-cpu/wubu_inkling2_meta.c src/gguf_reader.c src/quantized_dot_generic.c src/wubu_wall.c src/wubu_dequant_fp4.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 test_eg119_fp4_upstream: tools/test_eg119_fp4_upstream.c src/wubu_dequant_fp4.c src/gguf_reader.c src/wubu_iq_c11.c src/quantized_dot_generic.c src/wubu_wall.c
@@ -1984,7 +1984,7 @@ shaders/mul_mm_i8.spv: shaders/mul_mm_i8.comp
 
 test_kv_dualslot: tools/test_kv_dualslot.c src/wubu_kv_dualslot.c include/wubu_kv_dualslot.h
 	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_dualslot.c src/wubu_kv_dualslot.c -lm
-test_kv_snap: tools/test_kv_snap.c src/wubu_iq2_panel.c src/wubu_q8_dot.c src/wubu_vk_lane.c src/wb_hive.c src/in2_probe.c src/in2_moe.c src/in2_lane.c src/in2_dn.c src/in2_sliding.c src/in2_layer.c src/in2_phase.c src/in2_init.c src/in2_attn.c src/in2_quant.c src/in2_tensor.c src/in2_state.c src/wubu_k_repack.c src/dequant_iq2_xxs.c src/gguf_reader.c \
+test_kv_snap: tools/test_kv_snap.c src/wubu_iq2_panel.c src/wubu_q8_dot.c src/wubu_vk_lane.c src/wb_hive.c legacy/inkling2-cpu/in2_probe.c legacy/inkling2-cpu/in2_moe.c legacy/inkling2-cpu/in2_lane.c legacy/inkling2-cpu/in2_dn.c legacy/inkling2-cpu/in2_sliding.c legacy/inkling2-cpu/in2_layer.c legacy/inkling2-cpu/in2_phase.c legacy/inkling2-cpu/in2_init.c legacy/inkling2-cpu/in2_attn.c legacy/inkling2-cpu/in2_quant.c legacy/inkling2-cpu/in2_tensor.c legacy/inkling2-cpu/in2_state.c src/wubu_k_repack.c src/dequant_iq2_xxs.c src/gguf_reader.c \
              src/quantized_dot_generic.c \
              src/quantized_matmul.c src/wubu_dims.c src/wubu_dims_gpu_stub.c \
              src/wubu_act_quant.c \
@@ -1993,17 +1993,17 @@ test_kv_snap: tools/test_kv_snap.c src/wubu_iq2_panel.c src/wubu_q8_dot.c src/wu
              src/wubu_gemm_tandem.c \
              src/wubu_vk_gemm_i8.c \
              src/wubu_gguf_tokenizer.c \
-             src/wubu_inkling2_fullseq.c \
-             src/wubu_inkling2_fwd.c \
-             src/wubu_inkling2_kv.c src/wubu_inkling2_kv_snap.c \
-             src/in2_kv_hier_shadow.c src/wubu_kv_table.c src/wubu_kv_tiers.c src/wubu_kv_dualslot.c src/wubu_kv_semigroup.c \
-             src/wubu_inkling2_kv_half.c \
-             src/wubu_inkling2_load.c \
+             legacy/inkling2-cpu/wubu_inkling2_fullseq.c \
+             legacy/inkling2-cpu/wubu_inkling2_fwd.c \
+             legacy/inkling2-cpu/wubu_inkling2_kv.c legacy/inkling2-cpu/wubu_inkling2_kv_snap.c \
+             legacy/inkling2-cpu/in2_kv_hier_shadow.c src/wubu_kv_table.c src/wubu_kv_tiers.c src/wubu_kv_dualslot.c src/wubu_kv_semigroup.c \
+             legacy/inkling2-cpu/wubu_inkling2_kv_half.c \
+             legacy/inkling2-cpu/wubu_inkling2_load.c \
              src/wubu_moe_group.c \
-             src/wubu_inkling2_mem.c \
-             src/wubu_inkling2_meta.c \
-             src/wubu_inkling2_model.c \
-             src/wubu_inkling2_w16.c \
+             legacy/inkling2-cpu/wubu_inkling2_mem.c \
+             legacy/inkling2-cpu/wubu_inkling2_meta.c \
+             legacy/inkling2-cpu/wubu_inkling2_model.c \
+             legacy/inkling2-cpu/wubu_inkling2_w16.c \
              src/wubu_iq_c11.c \
              src/wubu_kv_q8.c \
              src/wubu_spawn.c \

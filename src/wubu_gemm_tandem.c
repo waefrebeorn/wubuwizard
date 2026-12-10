@@ -10,6 +10,7 @@
  * thread for the host's share, one join.
  */
 #include "wubu_gemm_tandem.h"
+#include "wubu_common.h"
 #include "wubu_iq_c11.h"
 #include "gguf_reader.h"
 
@@ -21,13 +22,6 @@
 /* Weak: a CPU-only build has no definition and this resolves to NULL, so the split degrades to "all host" instead of failing. */
 extern int wubu_cuda_resident_q8_nt(long long ident, const void *w, unsigned long long wbytes,
                                     const float *x, int nt, int K, float *y, int n_out) __attribute__((weak));
-
-static double now_s(void)
-{
-    struct timespec ts;
-    clock_gettime(CLOCK_MONOTONIC, &ts);
-    return (double) ts.tv_sec + 1e-9 * (double) ts.tv_nsec;
-}
 
 typedef struct {
     const void *w;
@@ -42,9 +36,9 @@ typedef struct {
 static void *gpu_share(void *arg)
 {
     gpu_job *j = (gpu_job *) arg;
-    const double t0 = now_s();
+    const double t0 = wb_now_s();
     j->rc = wubu_cuda_resident_q8_nt((long long) (size_t) j->w, j->w, j->wbytes, j->x, j->nt, j->K, j->y, j->n_out);
-    j->t = now_s() - t0;
+    j->t = wb_now_s() - t0;
     return NULL;
 }
 
@@ -59,7 +53,7 @@ int wubu_gemm_tandem_q8_nt(int ty, const void *w, size_t rb, int n_in, int n_out
     if (ty != 8 || (n_in % gguf_block_elems(GGML_TYPE_Q8_K)) != 0) return 0;                 /* proven for Q8_0 activations on 256-wide blocks */
     if (!wubu_cuda_resident_q8_nt) return 0;                    /* CPU-only build: the caller keeps its own path */
 
-    const double t_all = now_s();
+    const double t_all = wb_now_s();
 
     /* Activations are quantised once and shared: quantising them twice would hand the host a job the card already did. */
     const int nblk = n_in / gguf_block_elems(GGML_TYPE_Q8_K);
@@ -75,7 +69,7 @@ int wubu_gemm_tandem_q8_nt(int ty, const void *w, size_t rb, int n_in, int n_out
         all.x = X; all.nt = nt; all.K = n_in; all.n_out = n_out; all.y = Y; all.t = 0; all.rc = -1;
         gpu_share(&all);
         free(qa);
-        if (st) { st->gpu_rows = all.rc == 0 ? n_out : 0; st->cpu_rows = 0; st->gpu_s = all.t; st->cpu_s = 0; st->wall_s = now_s() - t_all; }
+        if (st) { st->gpu_rows = all.rc == 0 ? n_out : 0; st->cpu_rows = 0; st->gpu_s = all.t; st->cpu_s = 0; st->wall_s = wb_now_s() - t_all; }
         return all.rc == 0 ? 1 : 0;
     }
     int g = (int) ((double) n_out * (gpu_frac < 0 ? 0.5 : gpu_frac));
@@ -98,12 +92,12 @@ int wubu_gemm_tandem_q8_nt(int ty, const void *w, size_t rb, int n_in, int n_out
     /* The host's share runs on this thread, at once, without waiting for the card. */
     const void **ap = (const void **) malloc(sizeof(void *) * (size_t) nt);
     float **op = (float **) malloc(sizeof(float *) * (size_t) nt);
-    const double t_cpu0 = now_s();
+    const double t_cpu0 = wb_now_s();
     if (ap && op) {
         for (int t = 0; t < nt; ++t) { ap[t] = qa + (size_t) t * nblk; op[t] = Y + (size_t) t * n_out + g; }
         wubu_iq_rows(ty, w8 + (size_t) g * rb, rb, n_in, ap, nt, op, 0, cpu_rows);
     }
-    const double cpu_s = now_s() - t_cpu0;
+    const double cpu_s = wb_now_s() - t_cpu0;
     free(ap); free(op); free(qa);
 
     if (have_thread) pthread_join(th, NULL);
@@ -114,7 +108,7 @@ int wubu_gemm_tandem_q8_nt(int ty, const void *w, size_t rb, int n_in, int n_out
         st->cpu_rows = have_thread || jb.rc == 0 ? cpu_rows : cpu_rows;
         st->gpu_s = jb.t;
         st->cpu_s = cpu_s;
-        st->wall_s = now_s() - t_all;
+        st->wall_s = wb_now_s() - t_all;
     }
     /* jb.rc != 0 means the card declined; its rows are then unwritten, so the caller must not trust Y and has to fall back. */
     return jb.rc == 0 ? 1 : 0;
