@@ -3117,3 +3117,7 @@ Slice 4: prefill M>1 (block attn + q8row GEMM batch) + real-text tokenizer path.
 
 ## 2026-12-10 serve second-request / checkpoint-restore VALIDATED (slice2g both directions)
 - serve smoke2: r1 (fresh) DONE reused=0; r2 same prompt DONE reused=20/21 prompt_ms 249 vs 784; r2 tokens IDENTICAL to r1 (8/8) -> restore_prompt_checkpoint Transfer writes correct. r3 new prompt ok. exit0. DONE lines emit after next loop wakeup (STATS) - minor protocol latency, upstream polling shape.
+
+## 2026-12-10 slice-2h DONE — copylane decode fixed (strata `3f796c1`)
+- Two bugs, both deterministic-from-token-1: (1) exec_copylane never ran prefix dispatches ds[0..visit_marks[0]) (doorbell copies them explicitly). (2) cached tapes: st.a attn-span tape baked per-step push constants (pos-dependent attn); b1 gu+dn subset tape replay also wrong (descriptor-cache interplay suspected, mechanism UNVERIFIED). Bisect: FLAT(slice_run vs..ve)=baseline; FLAT3(no st.a tape)=baseline; FRESH1(fresh b1)=baseline.
+- Fix: prefix slice_run added; ALL copylane spans recorded fresh per step (SegTapes removed). Verified: copylane bench32 gen32 fp f79e76b2ed9132ac == baseline; doorbell regression fp identical, 22.5 tps. Copylane decode now 3.4 tps (recording-bound; opt-in path, doorbell default). Perf revival would need tape-safe recording (only spans with proven-constant pushes+stable descriptors).
