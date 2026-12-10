@@ -2863,3 +2863,9 @@ not overlap: pool hit 56.7%, cold experts read GTT ~32GB/s.
   Remaining prefill (7.55s @512): moe_gu_situ 2.82s + moe_dn 1.44s (GTT bodies,
   situ per-expert loops) — next lever = prefill expert streaming into pool per
   layer (CUDA does DMA streaming); surgery-sized, GAP-tracked.
+- VK f32 prefill GEMM LANDED (default on): ink_linear_f32_mm tiled (64x32, KT=32,
+  12.2KB shared). FMT_F32 branch used mv-style f32 kernel re-reading weights per
+  4-token block (873ms prefill @512). Prefill 67.7 -> 71.3 ppts, fingerprint same.
+  Escape INK_VK_NO_F32_MM=1. Remaining prefill @512 (7.18s): moe_gu_situ 2.82s +
+  moe_dn 1.44s = 59% (GTT-resident bodies, situ loops). Next: prefill expert
+  streaming (stage touched experts to pool per layer, read VRAM) — the surgery.
