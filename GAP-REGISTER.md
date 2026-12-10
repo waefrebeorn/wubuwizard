@@ -3382,3 +3382,11 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   this driver. Kernel-structure probes on cm MoE are exhausted (K32, barriers,
   staging); remaining pools: bf16_mv1 (mem-bound), relpos 339, attn pair ~390,
   norms/ctrl ~430 at prefill, smalls.
+
+## 2026-12-10 slice3j: ctrl_fuse_norm/ctrl_cat_rms register-cached (bit-identical)
+- Strata-vk `slice3j`: per-thread pass-1 values cached in registers; scale/write
+  pass no longer re-reads outb/cur/msg. bench512 fp unchanged `dcdceeecad81cc8c`.
+  Prefill: ctrl_fuse_norm 142.5 -> 114.9 ms, ctrl_cat_rms ~128.6 -> ~68 ms
+  (vs situ bench512 baselines). Prefill 62.0 -> 63.0 ppts (within noise band,
+  kernel deltas are the signal). NOTE: laptop thermal variance makes A/B
+  deltas <20% soft; mechanisms here are traffic-reducing regardless.
