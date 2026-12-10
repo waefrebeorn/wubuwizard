@@ -3182,3 +3182,6 @@ Top128 at flip row (anchor 149935@125 row1): tok25=29.0237 vs tok6 (OFF/plain an
 
 ## 2026-12-10 slice2i-e DONE — serve verify M>8 flips tokens; cap nd<=7 (measured identical at MIN6+MIN16)
 Latent bug found by repro: suffix MIN6 edit flipped tok2 (170612 vs 32629) then resynced -- even after slice2j tape fix. Cap nd=7 (batch M<=8) -> identical, accepted 14/31, dec 3072<3233ms OFF. Periodic cap cost ~0-3% (MIN16: 1026.1ms identical 2.31x). Mechanism UNVERIFIED: candidates = vk rollback ring arms only M<=8 (build_step), generic rollback_snapshot has no accepted-token replay (CUDA commit_sconv_all48 does), backend slicing last_ver overwrite. Cap sidesteps all three; M>8 serve-linear verify is now unreachable from suffix (dspark block8 already <=7). NOTE: pre-cap MIN16 periodic results were lucky (partial accepts only in done branch).
+
+## 2026-12-10 slice2i-f DONE — MIN_MATCH back to 6 under cap7 (slice2i-c retune rationale invalidated)
+slice2i-c's MIN16+cooldown was tuned against pre-cap measurements where MIN6's "2x slowdown + flip" came from M>8 verify batches (slice2i-e), not match quality. Under cap7: MIN6 edit identical 14/31 dec 3089 vs OFF 3244 (1.05x; MIN16 abstained 0/0); periodic identical 41/41 1021ms (2.31x). Cooldown kept as waste bound. Suffix now gains on both test prompts with exact tokens.
