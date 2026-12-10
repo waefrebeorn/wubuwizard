@@ -474,9 +474,12 @@ int in2_moe_chain_visit(gguf_ctx *ctx, wubu_in2_layer_t *L, const int *idx, int 
     }
     const float *sc = sc_slot;
     {
+        extern double g_mt2_chain; extern long g_mt2_n;
+        const double _mt0 = in2_now();
         const int rc = wubu_vk_moe_chain(gid, gbase, ty, (int) grows, d, idx, got, 2 * DFF, x, sc, DFF, 2 * DFF,
                                          L->down.info ? L->down.info->ggml_type : 42,
                                          (int64_t) L->down.file_offset, dbase, dn_rows, d, eo);
+        g_mt2_chain += in2_now() - _mt0; ++g_mt2_n;
         if (getenv("IN2_MOE_CHAIN_DBG")) {
             static long n0, n1, n2, n3;
             if (rc == -7) ++n0; else if (rc == -10) ++n1; else if (rc == -2) ++n2; else if (rc) ++n3;

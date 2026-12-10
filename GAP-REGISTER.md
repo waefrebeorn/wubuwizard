@@ -2579,3 +2579,16 @@ Verified: THREADS=1 @64 rc=0 CRASH 0; serial-GPU IDS == serial-CPU (ALLOW_STINKY
 token-for-token over all 69 IDs (parity-exact); default chain path unchanged canonical.
 Note: PARTS tk_* timers only wrap the legacy CPU loop -- all-zero on GPU chain path;
 moe phase split on GPU path still unmeasured (chain wall vs upload/pack inside visit).
+
+## 2026-12-09 MOETIME2: chain split measured (pre 3.46s / exec 2.29s @64) + timer-gate root cause
+ALL prior zero timer readings (MOETIME v1, PARTS split) share one root cause:
+in2_now() returns 0 unless IN2_PERF is set (src/in2_probe.c timer gate). PHASE worked
+because IN2_PHASE sets it. PARTS tk_* additionally only wrap non-default branches.
+MOETIME2 (always-on vk_now accumulators, census print): chain_wall=5.79s of PHASE
+moe=7.16s @64 (81%); pre-submit host (pin+pack+stage+record)=3.46s (60%),
+GPU exec (submit->fence)=2.29s (40%, incl in-CB staging->slab DMA ~0.67s at PCIe roofline).
+Rest of moe phase (router+visit host)=1.37s. Serial-path PARTS (IN2_PERF=1, THREADS=1):
+gu 48.7% / dn 49.6% / act 1.8% of expert work; route 0.081s.
+Structural floor on this driver: same-queue CBs cannot overlap DMA with compute;
+second queue measured serialized (probe_q2b). Remaining pre time is host pack/stage
+of compulsory first-touch slabs (pool sizing exhausted x3 sweeps).

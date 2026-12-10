@@ -733,6 +733,7 @@ void in2_dump_counters(void)
           { extern double g_gap2_total_s; extern long g_gap2_n; extern void in2_submit_hist_dump(void);
             if (g_gap2_n) fprintf(stderr, "HOSTGAP2 poll->firstsubmit %.3fs/%ld (%.1fus avg)\n", g_gap2_total_s, g_gap2_n, g_gap2_total_s * 1e6 / g_gap2_n);
             in2_submit_hist_dump();
+            { extern double g_mt2_chain; extern long g_mt2_n; if (getenv("IN2_MOETIME2") && g_mt2_n) { extern double g_mt2_pre, g_mt2_exec; fprintf(stderr, "[MOETIME2] chain_calls=%ld chain_wall=%.3f s pre=%.3f exec=%.3f\n", g_mt2_n, g_mt2_chain, g_mt2_pre, g_mt2_exec); } }
             { extern void in2_span_states_dump(void); extern void in2_full_states_dump(void); if (g_gap_n) { in2_span_states_dump(); in2_full_states_dump(); } } } }
         fprintf(stderr, "CENSUS cpu_rows_total=%ld vk_subs=%ld vk_waits=%ld wait_wall=%.2fs per_rt=%.0fus\n",
                 tot, g_vk_subs, g_vk_waits, w / 1e6, g_vk_waits ? w / (double) g_vk_waits : 0.0);
