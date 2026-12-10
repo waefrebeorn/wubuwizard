@@ -3032,3 +3032,12 @@ Slice 4: prefill M>1 (block attn + q8row GEMM batch) + real-text tokenizer path.
 - Adapt-pool/doorbell ON = nondeterministic tokens (VK fp 9af69c vs fcec59 same params; adapt-off stable 4a4e2a07 x2). Upstream warns adapt-fetch not bit-for-bit.
 - Prime suspect: shortconv (sconv) tap/state semantics shared by both Strata backends vs legacy in2 sconv. Slice 2: diff legacy sconv (src/in2_sconv / sliding sconv sec) vs Strata push_sconv + ink_sconv4_attn_res.comp tap order/state ring.
 - Remake status: slice-1 plumbing DONE (tokenizer->runner->detok). Engine numerics NOT drop-in: wubuwizard-on-strata-vk produces garbage after token 6 until sconv (or whichever) semantics reconciled. Legacy engine remains text-correct reference.
+
+## 2026-12-10 divergence suspects CLEARED (slice 2 progress)
+- sconv math: Strata sconv4_multi/prefill_single/commit == legacy (tap order, dyn reversal dt.x<->cur, scales 1/3 dyn + 1/sqrt5 static, hist indexing correct).
+- sconv weights: GGUF is REWRITE layout (ffn_gate_up_exps present, is_rewrite_layout=1) -> loader unfold (xsqrt5, last-1; dyn x3) never fires. STRATA_SCONV_NO_UNFOLD=1 experiment: ids bit-identical. (My earlier dump_gguf grep -c was wrong.)
+- Router: Strata topk8 (adj=sigmoid+bias select, weights unbiased renorm x8) == legacy in2_router semantics.
+- clip/tau: tau=1 below pos8192, qk_clip hardcode matches GGUF to 1e-7.
+- SWA kv_stride at bench ctx=53: no wrap before pos53; not it.
+- REMAINING: dump-compare bisection (--dump-ref INK_DUMP_CHUNK vs legacy taps) to find first divergent layer/token; candidates: msggate/mixattn semantics, expert act (silu*up softcap), sink softmax init, embedding/residual stream order in fused spans.
+- strata-vk tree: ENV gate STRATA_SCONV_NO_UNFOLD kept (no-op here), dbg print removed, build green.
