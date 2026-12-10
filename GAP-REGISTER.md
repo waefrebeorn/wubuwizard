@@ -3013,3 +3013,10 @@ Slice 4: prefill M>1 (block attn + q8row GEMM batch) + real-text tokenizer path.
 ## 2026-12-10 SK GEMM tile-64 REJECTED (strata-vk, reverted uncommitted)
 - Widened gu tile 32->64 rows (ws[128][32], ag/au[8]) + dn tile 64->128 rows (acc[16]), runner grid.x 36->18: CORRECT fingerprints (@256 dc8d619c8931894f, @512 fc3360554fb0b023) but @512/32 prefill 57.9/59.1 vs 65.0 baseline (-9..-11%, 2 samples). Reverted from backups; tree clean. Lesson: bigger tiles hurt occupancy/shared here (ws 16KB + xs + barriers per tile; 256-thread WG with 128-row staging = 2 iters, register pressure acc[16]).
 - User pivot: "this speed is that strata or wubuwizard? fixing wubuwizard?" — strata-vk speeds above are Strata-fork, NOT wubuwizard. Pivot to wubuwizard (brain engine) next per original directive.
+
+## 2026-12-10 wubuwizard REMAKE directive + slice 1 (user 230954/230966)
+- User: strata-vk speeds are Strata's, not wubuwizard's. "consider wubuwizard filled with cancer and broken garbage... now make wubuwizard all better" on strata-vk template. NO more incremental seam fixes on legacy engine (5 fusions rejected anyway).
+- SLICE 1 LANDED: strata-vk bench --gen-out (ids file) + brain inkling_gen.c IN2_ENGINE=strata-vk branch (fork/exec STRATA_INKLING_BIN, corpus ids from brain tokenizer, gen-out ids -> existing detok GEN_TEXT). Dies loud on any failure, no fallback. Gate: rc0 end-to-end, prompt=5 real corpus tokens loaded.
+- BUG caught en route: bench_gen_out = next().c_str() dangled (next() returns by value) -> "gen-out: cannot open ''" rc1. Fixed std::string.
+- CORRECTNESS GAP (pre-existing strata-vk residual, now exposed on real text): VK gen ids for "The capital of France is" = ours shifted-by-one for 4 tokens then diverge (151663 vs 220). Bench semantics drop prefill-argmax token (shift) in BOTH backends; beyond shift, VK diverges from legacy generate at gen token ~5. CUDA bench fp 4710b6d477c0ecca != ours-generate fnv a0e3a9183be7e4cb != VK 9af69c3aaa9c0b9c. Next: bisect divergence by gen length (prefix FNV) VK vs CUDA synthetic+corpus.
+- Legacy engine baseline for reference: 10.96s @64, GEN_TEXT " Paris.", census 421 submits/token.
