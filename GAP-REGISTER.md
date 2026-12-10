@@ -2783,3 +2783,25 @@ Result reserve=none: prefill=40.6ppts decode=17.5tps @512/128 (reserve=512 was 1
 TIME_GRAPH @64/32: ink_moe_gu_situ 430us/call ~32GB/s eff (host-mirror reads), ink_linear_bf16_mv
 2.23ms/call. NEXT (Stage B): expert residency -- VK backend has NO pool/doorbell (assumes unified
 memory, vram_experts_loaded=total); CUDA sauce = hybrid doorbell + cold store + graph capture.
+
+## 2026-12-09 Strata Stage B LANDED (pool+adapt) + CUDA proof reproduced + Stage C design
+CUDA verified firsthand on this box (CMake build, main tree, GGUF IQ2_XXS, 256tok):
+prefill 583 ppts, decode 52.9 tps steady (gen2048). Sauce: adaptive tier (5 size classes,
+1690/3072 experts GPU-resident in 4.51GiB pool, round every 4 tok, 426 swaps/2048tok),
+hybrid copy lane chosen by launch probe (CPU 28.7 vs copy 28.9 ms/tok -- copy), sm120_tc
+kernels, fp8 KV, trunk 1.26GB (vs VK bf16 sec1 3.07GB -> VK pool starved). The recorded
+775/104.7 warm proof (prior session msg) needs .strata SQ format + COMPACT (refuses GGUF)
+and/or turbo drafting; not reproducible from GGUF alone.
+VK Stage B (strata-vk@aa1d41b): device-local pool claimed pre-wrap (2961MiB, 1105/3072,
+load-order), reserve_vram preset (trunk+workspace protected; sec1 cap0 single-chunk needs
+page-slack), adapt_pool_swaps (freq margin 1.5x, per-visit topk hist readback, table flip,
+tape re-records via cache key). Measured @256/512: decode 21.1-21.9, prefill ~65, hit 56.5%
+(swaps ~0: load_order already freq-correlated; tail-for-tail only). Allocator: mirror
+poison+repick in alloc_device. moe_mm: DEAD -- mm shaders absent upstream (unbound fatal).
+Stage C design (remaining sauce): copy-lane staging overlap. vk_rt run_graph_seg is
+Phase-1 serial (submit/wait/callback per cut, ds immutable); run_graph_async = serial
+fallback (no second queue). Need: (1) vk_rt transfer queue + async copy fences +
+tape-begin semaphore wait; (2) runner segmented decode: cut after plan dispatch per visit
+(visit_marks exist in encode_step), read uexp, submit async copies of cold experts into
+tier slots, submit resident+cold gu/dn segment after fence wait. Grouped kernels read the
+device table, so slot flips are tape-safe. Prefill GEMM port (CUDA TC grouped MoE) separate.
