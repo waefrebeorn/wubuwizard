@@ -3621,3 +3621,8 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   NVFP4 dequant (ue4m3+e2m1 per elem) is weight-bound, h reads minor.
   Prefill unchanged 66.6. Branch + host gate 24 reverted; Q2_0 chunk4
   dn_sh (committed 9c2c2fa) stands.
+
+## 2026-12-10 gu_reg chunk16 NEGATIVE (reverted)
+- Chunk 16 (36 KB shared acts + 32 acc regs): gu_reg 3851 ms vs chunk8
+  2341 ms -- occupancy collapse (1 WG/SM). fp stayed exact. Chunk8 stands
+  (dn_sh sweep showed chunk4-style occupancy sensitivity too).
