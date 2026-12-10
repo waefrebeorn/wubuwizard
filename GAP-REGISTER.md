@@ -3185,3 +3185,6 @@ Latent bug found by repro: suffix MIN6 edit flipped tok2 (170612 vs 32629) then 
 
 ## 2026-12-10 slice2i-f DONE — MIN_MATCH back to 6 under cap7 (slice2i-c retune rationale invalidated)
 slice2i-c's MIN16+cooldown was tuned against pre-cap measurements where MIN6's "2x slowdown + flip" came from M>8 verify batches (slice2i-e), not match quality. Under cap7: MIN6 edit identical 14/31 dec 3089 vs OFF 3244 (1.05x; MIN16 abstained 0/0); periodic identical 41/41 1021ms (2.31x). Cooldown kept as waste bound. Suffix now gains on both test prompts with exact tokens.
+
+## 2026-12-10 M>8 flip mechanism ISOLATED (closes slice2i-e UNVERIFIED)
+Instrumented uncapped round (nd=62): drafts[1]=32629 (correct tok2), row1 argmax=149862 (genuine after-draft prediction); round1 rejects at i=0 (149863 vs draft 149861), generic rollback restores PRE-BATCH ShortConv snapshot (anchor 198@98 never replayed) -> next plain step argmax 170612 (flip), then 4-tap conv window flushes in 3-4 tokens -> resync. CUDA parity gap: vk generic rollback lacks commit_sconv replay (commit_sconv_all48). Cap7 sidesteps; proper fix = replay-aware rollback or ring alloc x6 for M<=64 (~250MB) -- upside measured ~0 (periodic 2.31x either way), deferred.
