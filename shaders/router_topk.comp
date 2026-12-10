@@ -1,0 +1,38 @@
+#version 450
+/* router_topk.comp -- fold split-K partials, sigmoid+bias, CPU-order topk selection.
+ * Second half of the banked RV router lane (router_dots writes part[e*nchunks+c]).
+ * Selection code identical to router.comp (descending adj, ties keep lower index). */
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 2) readonly buffer B { float bias[]; };
+layout(set = 0, binding = 3) buffer Idx { int idx[]; };
+layout(set = 0, binding = 4) buffer Wt { float wt[]; };
+layout(set = 0, binding = 5) readonly buffer Part { float part[]; };
+layout(push_constant) uniform PC { uint n_expert; uint top_k; float scale; uint use_bias; uint nchunks; } pc;
+shared float sh_scores[256];
+shared float sh_adj[256];
+shared int sh_taken[256];
+void main() {
+    uint e = gl_LocalInvocationID.x;
+    if (e < pc.n_expert) {
+        float acc = 0.0;
+        for (uint c = 0u; c < pc.nchunks; ++c) acc += part[e * pc.nchunks + c];
+        float s = 1.0 / (1.0 + exp(-acc));
+        sh_scores[e] = s;
+        sh_adj[e] = s + (pc.use_bias != 0u ? bias[e] : 0.0);
+        sh_taken[e] = 0;
+    }
+    barrier();
+    if (e == 0u) {
+        float sum = 0.0;
+        for (uint k = 0u; k < pc.top_k; ++k) {
+            int best = -1; float bestv = -1e30;
+            for (uint j = 0u; j < pc.n_expert; ++j)
+                if (sh_taken[j] == 0 && sh_adj[j] > bestv) { bestv = sh_adj[j]; best = int(j); }
+            if (best < 0) { idx[k] = int(k % pc.n_expert); }
+            else { sh_taken[best] = 1; idx[k] = best; }
+            sum += sh_scores[idx[k]];
+        }
+        float inv = float(1.0 / (sum + 1e-20));
+        for (uint k = 0u; k < pc.top_k; ++k) wt[k] = sh_scores[idx[k]] * inv * pc.scale;
+    }
+}

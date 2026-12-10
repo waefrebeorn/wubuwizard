@@ -1,0 +1,32 @@
+#version 450
+/* router_dots.comp -- split-K dot products for the banked RV router lane.
+ * One WG per (expert, K-chunk): 256 threads stride the chunk columns of one row-major
+ * expert row (coalesced), subgroupAdd + shared partials reduce to part[e*nchunks+c].
+ * Replaces the 1-WG thread-per-expert serial dot (172 us/call GPU, latency-bound).
+ * Bank layout is ROW-major again (plain memcpy fill); router_topk folds + selects. */
+#extension GL_KHR_shader_subgroup_basic : enable
+#extension GL_KHR_shader_subgroup_arithmetic : enable
+layout(local_size_x = 256) in;
+layout(set = 0, binding = 0) readonly buffer X { float x[]; };
+layout(set = 0, binding = 1) readonly buffer W { float w[]; };
+layout(set = 0, binding = 5) writeonly buffer Part { float part[]; };
+layout(push_constant) uniform PC { uint n_expert; uint d_model; uint woff; uint nchunks; } pc;
+shared float sh[8];
+void main() {
+    const uint e = gl_WorkGroupID.x / pc.nchunks;
+    const uint c = gl_WorkGroupID.x % pc.nchunks;
+    const uint span = (pc.d_model + pc.nchunks - 1u) / pc.nchunks;
+    const uint lo = c * span;
+    const uint hi = min(pc.d_model, lo + span);
+    const uint base = pc.woff + e * pc.d_model;
+    float acc = 0.0;
+    for (uint i = lo + gl_LocalInvocationID.x; i < hi; i += 256u) acc += w[base + i] * x[i];
+    const float ss = subgroupAdd(acc);
+    if (gl_SubgroupInvocationID.x == 0u) sh[gl_SubgroupID] = ss;
+    barrier();
+    if (gl_LocalInvocationID.x == 0u) {
+        float s = 0.0;
+        for (uint k = 0u; k < 8u; ++k) s += sh[k];
+        part[e * pc.nchunks + c] = s;
+    }
+}

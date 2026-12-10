@@ -2657,3 +2657,13 @@ Remaining router cost is 1-WG latency-bound serial dot (128 threads x 2304 iters
 Future: multi-WG split-K router (dispatch per expert-chunk + reduction) -- bigger build.
 Graph-path router (router.comp + caller buffers in prep spans) NOT transposed -- unmeasured.
 Instrumentation kept: MOETIME2R/RTRSUB/RTRGPU (IN2_MOETIME2), in2_now IN2_PERF-gated.
+
+## 2026-12-09 split-K router LANDED (GPU 0.572->0.127s @64; @512 7.34 tok/s)
+router_dots.comp: WG per (expert,K-chunk), 256 thr stride row-major chunk, subgroupAdd+shared
+reduce -> part[e*nchunks+c] (binding 5, new DLP buffer). router_topk.comp folds partials
+ascending + sigmoid/bias + CPU-order selection (code identical to router.comp tail).
+RV lane: 6-binding ds, two pipelines one CB + buffer barrier between dispatches, banks back
+to row-major memcpy (transpose abandoned for this lane; router_t.comp remains unused-by-lane),
+nchunks=ceil(d/256). Gate test_vk_router PASS x5 idx-exact relRMS ~1e-7. @64 router wall
+0.729->0.263s. Graph-path router still router.comp (cost inside CB graphs unmeasured; same
+split-K applies if it ever profiles hot).
