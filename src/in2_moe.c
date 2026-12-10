@@ -703,7 +703,8 @@ static void in2_moe_pf_enqueue(gguf_ctx *ctx, const wubu_in2_layer_t *L, int il,
     }
 }
 
-double g_mt2_chain = 0.0; long g_mt2_n = 0; double g_mt2_pre = 0.0, g_mt2_exec = 0.0; /* MOETIME2: chain wall (in2_dn.c), printed at census */
+double g_mt2_chain = 0.0; long g_mt2_n = 0; double g_mt2_pre = 0.0, g_mt2_exec = 0.0;
+double g_mt2_preA = 0.0, g_mt2_preB = 0.0; /* MOETIME2: chain wall (in2_dn.c), printed at census */
 int in2_moe(gguf_ctx *ctx, const wubu_inkling2_model_t *m, const wubu_inkling2_cfg_t *cfg,
             int il, const float *x, int n_tok, float *out)
 {

@@ -346,6 +346,34 @@ static int buf_make(VkDeviceSize bytes, VkBufferUsageFlags usage, VkMemoryProper
     return 1;
 }
 
+/* Paired entry allocation (2026-12-09): ONE vkAllocateMemory backs both entry buffers
+ * (w at 0, ws at aligned offset; e->wsm stays NULL). Halves driver alloc calls on the
+ * upload hot path (measured 171 us/finish for the pair). Escape: IN2_NO_PAIRALLOC=1. */
+static int buf_make_pair(VkDeviceSize wb, VkDeviceSize sb, VkBufferUsageFlags usage,
+                         VkBuffer *wbuf, VkDeviceMemory *mem, VkBuffer *sbuf)
+{
+    *wbuf = VK_NULL_HANDLE; *sbuf = VK_NULL_HANDLE; *mem = VK_NULL_HANDLE;
+    VkBufferCreateInfo bi = { VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO };
+    bi.usage = usage; bi.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
+    bi.size = wb;
+    if (vkCreateBuffer(L.dev, &bi, NULL, wbuf) != VK_SUCCESS) return vk_fail("vkCreateBuffer(pair w)", -1);
+    bi.size = sb;
+    if (vkCreateBuffer(L.dev, &bi, NULL, sbuf) != VK_SUCCESS) { vkDestroyBuffer(L.dev, *wbuf, NULL); *wbuf = VK_NULL_HANDLE; return vk_fail("vkCreateBuffer(pair s)", -1); }
+    VkMemoryRequirements rw, rs; vkGetBufferMemoryRequirements(L.dev, *wbuf, &rw); vkGetBufferMemoryRequirements(L.dev, *sbuf, &rs);
+    const uint32_t mt = mem_type(rw.memoryTypeBits & rs.memoryTypeBits, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    if (mt == UINT32_MAX) { vkDestroyBuffer(L.dev, *wbuf, NULL); vkDestroyBuffer(L.dev, *sbuf, NULL); return vk_fail("memory type(pair)", -1); }
+    VkDeviceSize al = rw.alignment > rs.alignment ? rw.alignment : rs.alignment;
+    if (al < 256) al = 256;
+    const VkDeviceSize offs = (wb + al - 1) & ~(al - 1);
+    VkMemoryAllocateInfo ai = { VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO };
+    ai.allocationSize = offs + rs.size; ai.memoryTypeIndex = mt;
+    if (vkAllocateMemory(L.dev, &ai, NULL, mem) != VK_SUCCESS) { vk_fail("vkAllocateMemory(pair)", -1); vkDestroyBuffer(L.dev, *wbuf, NULL); vkDestroyBuffer(L.dev, *sbuf, NULL); *wbuf = *sbuf = VK_NULL_HANDLE; return 0; }
+    if (vkBindBufferMemory(L.dev, *wbuf, *mem, 0) != VK_SUCCESS || vkBindBufferMemory(L.dev, *sbuf, *mem, offs) != VK_SUCCESS) {
+        vk_fail("vkBindBufferMemory(pair)", -1); vkFreeMemory(L.dev, *mem, NULL); *mem = VK_NULL_HANDLE;
+        vkDestroyBuffer(L.dev, *wbuf, NULL); vkDestroyBuffer(L.dev, *sbuf, NULL); *wbuf = *sbuf = VK_NULL_HANDLE; return 0; }
+    return 1;
+}
+
 static VkShaderModule load_spv(const char *path) {
     if (getenv("IN2_VK_SPV")) fprintf(stderr, "SPV loaded: %s\n", path);
     FILE *f = fopen(path, "rb");
@@ -819,7 +847,7 @@ static int cache_evict_oldest(int pool) {
     if (getenv("IN2_VK_EVICT")) fprintf(stderr, "EVICT id=%lld ty=%d bytes=%zu res=%zu cache_n=%d pins=%d\n",
         (long long) e->id, e->ty, e->bytes, L_res_bytes, L.cache_n, e->pins);
     if (e->w)  { vkDestroyBuffer(L.dev, e->w, NULL);  vkFreeMemory(L.dev, e->wm, NULL); }
-    if (e->ws) { vkDestroyBuffer(L.dev, e->ws, NULL); vkFreeMemory(L.dev, e->wsm, NULL); }
+    if (e->ws) { vkDestroyBuffer(L.dev, e->ws, NULL); if (e->wsm) vkFreeMemory(L.dev, e->wsm, NULL); }
     if (e->ds)  vkFreeDescriptorSets(L.dev, L.dp, 1, &e->ds);
     if (e->dsg) vkFreeDescriptorSets(L.dev, L.dpg, 1, &e->dsg);
     L_res_bytes -= (e->bytes < L_res_bytes ? e->bytes : L_res_bytes);
@@ -1307,7 +1335,7 @@ static entry *cache_get_pinned(int64_t id) {
     if (e && e->uploading && g_up_fault) {
         /* faulted batch entry: weights never landed -- destroy + free under the lock, report miss */
         if (e->w)  { vkDestroyBuffer(L.dev, e->w, NULL);  vkFreeMemory(L.dev, e->wm, NULL); }
-        if (e->ws) { vkDestroyBuffer(L.dev, e->ws, NULL); vkFreeMemory(L.dev, e->wsm, NULL); }
+        if (e->ws) { vkDestroyBuffer(L.dev, e->ws, NULL); if (e->wsm) vkFreeMemory(L.dev, e->wsm, NULL); }
         if (e->ds)  vkFreeDescriptorSets(L.dev, L.dp, 1, &e->ds);
         if (e->dsg) vkFreeDescriptorSets(L.dev, L.dpg, 1, &e->dsg);
         L_res_bytes -= (e->bytes < L_res_bytes ? e->bytes : L_res_bytes);
@@ -1410,6 +1438,7 @@ static entry *stage_finish(int64_t id, int ty, int n_rows, int n_in, int nblk,
                            VkBuffer sw, VkDeviceMemory swm, VkBuffer sws, VkDeviceMemory swsm,
                            size_t wbytes, size_t sbytes, entry *scratch, int pool, int async) {
     entry *e = NULL;
+    const double _sf0 = vk_now(); static int _sfon = -1; if (_sfon < 0) _sfon = getenv("IN2_MOETIME2") ? 1 : 0;
     entry *he = NULL;
     if (g_up_fault) goto done;   /* latched fault: decline (CPU fallback upstream); staging aborted at done */
     if (getenv("IN2_VK_DEBUG")) fprintf(stderr, "stage_pack: id=%lld ty=%d rows=%d nblk=%d wb=%zu sb=%zu dev=%p\n",
@@ -1438,35 +1467,47 @@ static entry *stage_finish(int64_t id, int ty, int n_rows, int n_in, int nblk,
     /* Heap can still exhaust despite budget accounting (KV/graph/arena live outside the entry
      * budget): on alloc failure, idle + evict coldest resident entries and retry (2026-12-09
      * long-prompt OOM: 27 failures then a loud crash; reserve-raise A/B cost 2.3 tok/s decode). */
-    int okw = buf_make((VkDeviceSize) wbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &e->w, &e->wm, NULL);
-    if (!okw && !scratch) {
-        vkDeviceWaitIdle(L.dev);
-        for (int t = 0; t < 64 && !okw && cache_evict_oldest(pool); ++t)
-            okw = buf_make((VkDeviceSize) wbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &e->w, &e->wm, NULL);
+    const VkBufferUsageFlags pair_usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT;
+    int okpk = 0;
+    if (!getenv("IN2_NO_PAIRALLOC")) {
+        okpk = buf_make_pair((VkDeviceSize) wbytes, (VkDeviceSize) sbytes, pair_usage, &e->w, &e->wm, &e->ws);
+        e->wsm = VK_NULL_HANDLE;   /* paired memory: wm owns both (destroy sites guard wsm) */
+        if (!okpk && !scratch) {
+            vkDeviceWaitIdle(L.dev);
+            for (int t = 0; t < 64 && !okpk && cache_evict_oldest(pool); ++t)
+                okpk = buf_make_pair((VkDeviceSize) wbytes, (VkDeviceSize) sbytes, pair_usage, &e->w, &e->wm, &e->ws);
+            e->wsm = VK_NULL_HANDLE;
+        }
     }
-    if (!okw) {
-        if (getenv("IN2_UNION_WHY")) fprintf(stderr, "UPFAIL buf(w) %.1f MB ty=%d\n", (double) wbytes / 1e6, ty);
-        e = NULL; goto done; }
-    int oks = buf_make((VkDeviceSize) sbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                       VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &e->ws, &e->wsm, NULL);
-    if (!oks && !scratch) {
-        vkDeviceWaitIdle(L.dev);
-        for (int t = 0; t < 64 && !oks && cache_evict_oldest(pool); ++t)
-            oks = buf_make((VkDeviceSize) sbytes, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT,
-                           VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &e->ws, &e->wsm, NULL);
+    if (!okpk) {
+        int okw = buf_make((VkDeviceSize) wbytes, pair_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &e->w, &e->wm, NULL);
+        if (!okw && !scratch) {
+            vkDeviceWaitIdle(L.dev);
+            for (int t = 0; t < 64 && !okw && cache_evict_oldest(pool); ++t)
+                okw = buf_make((VkDeviceSize) wbytes, pair_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &e->w, &e->wm, NULL);
+        }
+        if (!okw) {
+            if (getenv("IN2_UNION_WHY")) fprintf(stderr, "UPFAIL buf(w) %.1f MB ty=%d\n", (double) wbytes / 1e6, ty);
+            e = NULL; goto done; }
+        int oks = buf_make((VkDeviceSize) sbytes, pair_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &e->ws, &e->wsm, NULL);
+        if (!oks && !scratch) {
+            vkDeviceWaitIdle(L.dev);
+            for (int t = 0; t < 64 && !oks && cache_evict_oldest(pool); ++t)
+                oks = buf_make((VkDeviceSize) sbytes, pair_usage, VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, 0, &e->ws, &e->wsm, NULL);
+        }
+        if (!oks) {
+            if (getenv("IN2_UNION_WHY")) fprintf(stderr, "UPFAIL buf(scales) %.1f MB ty=%d\n", (double) sbytes / 1e6, ty);
+            e = NULL; goto done; }
     }
-    if (!oks) {
-        if (getenv("IN2_UNION_WHY")) fprintf(stderr, "UPFAIL buf(scales) %.1f MB ty=%d\n", (double) sbytes / 1e6, ty);
-        e = NULL; goto done; }
 
+    const double _sf1 = vk_now(); if (_sfon) { extern double g_sf_alloc; extern long g_sf_n; g_sf_alloc += _sf1 - _sf0; ++g_sf_n; }
     VkDescriptorSetAllocateInfo dsa = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
     dsa.descriptorPool = L.dp; dsa.descriptorSetCount = 1; dsa.pSetLayouts = &L.dsl;
     if (vkAllocateDescriptorSets(L.dev, &dsa, &e->ds) != VK_SUCCESS) {
         if (getenv("IN2_UNION_WHY")) fprintf(stderr, "UPFAIL descset ty=%d\n", ty);
         e = NULL; goto done; }
     write_set(e->ds, e->w, e->ws);
+    const double _sf2 = vk_now(); if (_sfon) { extern double g_sf_ds; g_sf_ds += _sf2 - _sf1; }
 
     pthread_mutex_lock(&g_up_mtx);
     up_init_locked();
@@ -1497,6 +1538,7 @@ static entry *stage_finish(int64_t id, int ty, int n_rows, int n_in, int nblk,
         goto done;
     }
     up_flush_locked(); up_drain_locked();
+    if (_sfon) { extern double g_sf_fin; g_sf_fin += vk_now() - _sf2; }
     pthread_mutex_unlock(&g_up_mtx);
     if (g_up_fault) { e = NULL; goto done; }   /* batch never landed: fail the entry (he freed at done) */
     L.upload_s += vk_now() - t0;
@@ -1513,7 +1555,7 @@ done:
             L_res_bytes -= (b < L_res_bytes ? b : L_res_bytes);
             L_pool_bytes[pool] -= (b < L_pool_bytes[pool] ? b : L_pool_bytes[pool]);
             if (he->w)  { vkDestroyBuffer(L.dev, he->w, NULL);  vkFreeMemory(L.dev, he->wm, NULL); }
-            if (he->ws) { vkDestroyBuffer(L.dev, he->ws, NULL); vkFreeMemory(L.dev, he->wsm, NULL); }
+            if (he->ws) { vkDestroyBuffer(L.dev, he->ws, NULL); if (he->wsm) vkFreeMemory(L.dev, he->wsm, NULL); }
         }
         hive_free_entry(he);
     }
@@ -4351,7 +4393,8 @@ static int rv_ready(void)
     RV.ready = 1;
     return 1;
 }
-double g_rtr_s[4]; long g_rtr_n[4]; /* router sub-times: in, submit, wait_incl_submit */
+double g_rtr_s[4]; long g_rtr_n[4];
+double g_sf_alloc, g_sf_ds, g_sf_fin; long g_sf_n; /* router sub-times: in, submit, wait_incl_submit */
 static VkQueryPool g_rtrq; double g_rtr_gpu = 0.0; long g_rtr_gpun = 0;
 static int wubu_vk_router_inner(const float *x, const float *W, const float *bias, int n_expert, int d_model, int top_k, float scale, int *idx_out, float *w_out)
 {
@@ -7708,6 +7751,7 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
     cx->expo_dn_map[0] = 0;   /* per-expert dispatch: entry 0 rows start at slab base */
     memcpy(cx->acts_map, act_scale, sizeof(float) * (size_t) n_exps);
     t_iq_hold = 1;
+    const double _mt2_tA = vk_now();
     /* Fused GU+swiglu (IN2_CHAIN_GUACT, IQ1_S): one dispatch replaces gate_up-deferred + copies + act.
      * Records on cx->cb, writes cx->dxq directly; the down leg below is shared. */
     const int use_guact = !getenv("IN2_NO_CHAIN_GUACT") && ty == GGML_TYPE_IQ1_S;   /* default ON for IQ1_S (2026-12-09) */
@@ -7817,6 +7861,7 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
     vkResetFences(L.dev, 1, &cx->fence);
     ++g_vk_subs;
     up_flush();   /* ASYNC_UP: submit pending slab copies before this CB reads them (queue order) */
+    { extern double g_mt2_preA, g_mt2_preB; const double _mn = vk_now(); g_mt2_preA += _mt2_tA - _mt2_t0; g_mt2_preB += _mn - _mt2_tA; } /* MOETIME2 pre split */
     _mt2_tsub = vk_now();
     if (vk_submit_locked(&si, cx->fence) != VK_SUCCESS) { for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); /* qds persistent: no free */ } if (gds_keep) vkFreeDescriptorSets(L.dev, cx->dpool, 1, &gds_keep); entry_unpin(cx->pinned); cx->pinned = NULL; for (int k = 0; k < cx->gat_n; ++k) entry_unpin(cx->gat[k]); cx->gat_n = 0; t_iq_hold = 0; return -12; }
     if (vk_counted_wait(L.dev, 1, &cx->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) { for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); /* qds persistent: no free */ } if (gds_keep) vkFreeDescriptorSets(L.dev, cx->dpool, 1, &gds_keep); entry_unpin(cx->pinned); cx->pinned = NULL; for (int k = 0; k < cx->gat_n; ++k) entry_unpin(cx->gat[k]); cx->gat_n = 0; t_iq_hold = 0; return -13; }

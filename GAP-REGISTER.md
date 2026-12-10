@@ -2667,3 +2667,11 @@ to row-major memcpy (transpose abandoned for this lane; router_t.comp remains un
 nchunks=ceil(d/256). Gate test_vk_router PASS x5 idx-exact relRMS ~1e-7. @64 router wall
 0.729->0.263s. Graph-path router still router.comp (cost inside CB graphs unmeasured; same
 split-K applies if it ever profiles hot).
+
+## 2026-12-09 paired entry allocation LANDED (alloc 0.564->0.368s @64; @512 7.48)
+stage_finish sub-times @64 (3302 finishes): buf_make pair 171us/finish, flush+wait 171us,
+ds alloc negligible. buf_make_pair: one vkAllocateMemory for w+s (ws bound at aligned offset,
+e->wsm=NULL, destroy sites guard wsm). Alloc total 0.564->0.368s. Fallback to two buf_makes
+kept; escape IN2_NO_PAIRALLOC=1. MOETIME2P split: preA dn-pin+uploads 1.32s, preB gu+record
+1.38s @64. Remaining finish cost is flushwait 0.577s (submit+DMA per slab) -- batched-copy
+finish is the next candidate (arena suballocation would kill allocs entirely).
