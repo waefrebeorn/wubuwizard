@@ -3228,3 +3228,16 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - Build note: cm .spv sidecars compiled via prelude-concat glslang method (--target-env vulkan1.2,
   extensions prepended after stripping `#version` from ink_common); shaderc builds would need
   extension placement fixed in the .comp heads (documented in kernel headers).
+
+## 2026-12-10 slice3c: coopmat linears (f32 wins, bf16 v1 negative) -- prefill 171.7 ppts env-on
+- Strata-vk `05d97fc`: `ink_linear_f32_cm` + `ink_linear_bf16_cm` (drop-in contracts: bindings
+  0/1/2 + push {N,K,M}; workgroup 128 rows x 16 toks). Under `INK_VK_MOE_CM=1`:
+  f32_cm 515 -> 160 ms (3.2x, bench fingerprint unchanged); bf16_cm 1474 ms vs bf16_mm 1088 ms
+  (scalar u16 B staging; 16-tok tile re-reads W 2x vs mm 32-tok tile) -> bf16 double-gated
+  behind `INK_VK_LIN_BF16_CM=1`. Prefill env-on now **171.7 ppts** (situ default 62.1).
+- Remaining env-on prefill (~2980 ms): bf16_mm 1090 (37%), gu_cm 346 + dn_cm 298 (21%),
+  attn_res_mix 221, relpos_sink_gqa 178, norms/ctrl ~420, f32_cm 160, reduce8 100.
+  Next lever if pursued: bf16_mm-class kernel with coopmat + 32/64-tok workgroup tiles
+  (share B staging across tok subgroups) -- expected ceiling ~400-600 ms saved.
+- Probe artifacts (not committed): `/tmp/cm_test.c` toy (maxerr=0), `/tmp/cmq.c` type enumerator,
+  dumps `/tmp/dump_{situ,cm1,cm2,cm16}.bin` + `/tmp/dumprms.py`.
