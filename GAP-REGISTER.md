@@ -3528,3 +3528,14 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   strata fingerprints are the authoritative gate and are unchanged.
 - Rejected since last checkpoint: mv1 r1 1-row, gu_reg prefetch. Kept:
   DP4A reg kernels (opt-in), sidot feature plumbing, q8_act (M,BPT).
+
+## 2026-12-10 slice3m gu_reg shared act staging KEPT (352 ms)
+- Probes (bench512 gen1, gu_reg baseline 530 ms): kill weight loads 472 ms
+  (-11%), kill DP4A dots 462 ms (-13%), kill act loads 136 ms (-74%):
+  act-load latency was the gu_reg bottleneck (not S4B, not dots).
+- Batch act prefetch wash (527 ms, compiler already hoists).
+- Cooperative shared staging (18 KB acts + scales, double barrier):
+  351.8 ms, bench fp `dcdceeecad81cc8c` exact. Bug found+fixed via M=147
+  dump: scale staging loop covered 256/576 entries (tokens 4-7 garbage).
+- Next candidates same pattern: dn_reg shared staging; IQ2_XXS reg branch
+  reads global acts too -- shared staging may make it routable.
