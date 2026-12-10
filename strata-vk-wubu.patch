@@ -599,6 +599,88 @@ index 0000000..a5c425c
 +
 +} // namespace nb_detail
 +} // namespace ink2
+diff --git a/engine/src/inkling2/ink_serve.h b/engine/src/inkling2/ink_serve.h
+index ddd7ade..b415c10 100644
+--- a/engine/src/inkling2/ink_serve.h
++++ b/engine/src/inkling2/ink_serve.h
+@@ -465,6 +465,31 @@ private:
+     std::_Exit(rc);
+ }
+ 
++// Suffix (prompt-lookup) draft source: model-free. Finds the most recent earlier
++// occurrence of the current hist suffix (MIN_MATCH..32 tokens), drafts what followed
++// it there. Verification is the existing exact path (verify_draft_logits), so output
++// is identical with or without it (KL=0 by construction). Params follow TensorFold's
++// TF_DFLASH2_SUFFIX tune (MIN_MATCH=6; their MAX_MATCH=128 needs >7 verify windows).
++inline int suffix_draft_ids(const std::vector<int32_t>& hist, int max_d, int32_t* out) {
++    const int n = static_cast<int>(hist.size());
++    const int MIN_MATCH = 6, MAX_MATCH_SCAN = 32, WINDOW = 8192;
++    if (n < MIN_MATCH + 1 || max_d <= 0) return 0;
++    const int lo = std::max(0, n - WINDOW);
++    for (int m = std::min(MAX_MATCH_SCAN, n - 1); m >= MIN_MATCH; --m) {
++        const int suf = n - m;
++        for (int j = suf - 1; j >= lo; --j) {
++            bool eq = true;
++            for (int k = 0; k < m; ++k) if (hist[j + k] != hist[suf + k]) { eq = false; break; }
++            if (!eq) continue;
++            int cnt = 0;
++            while (cnt < max_d && j + m + cnt < n) { out[cnt] = hist[j + m + cnt]; ++cnt; }
++            if (cnt > 0) return cnt;
++            break;
++        }
++    }
++    return 0;
++}
++
+ struct ActiveReq {
+     bool active = false;
+     bool is_solo = false;       // GEN vs BGEN / GENERATE
+@@ -576,6 +601,9 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+     PicCache pic_cache(256ull << 20);
+     if (const char* e = std::getenv("STRATA_INK_PIC_CACHE_MB"); e && *e) pic_cache.set_cap(static_cast<size_t>(std::max(0, std::atoi(e))) << 20);
+     const bool use_dspark = (cfg.draft_mode != "off") && backend.dspark_ready();   // the backend says whether a drafter runs: DSpark from the model file, or the DFlash 2 sidecar beside it
++    // Suffix draft source (model-free prompt lookup): STRATA_INK_SUFFIX=1 enables it when no DSpark drafter is present.
++    const bool use_suffix = !use_dspark && (cfg.draft_mode != "off") &&
++        (std::getenv("STRATA_INK_SUFFIX") && std::getenv("STRATA_INK_SUFFIX")[0] == '1');
+     // STRATA_INK_SPEC=block: measurement switch, greedy requests use the linear block-8 drafter + batch verify instead of the beam tree
+     const char* spec_env = std::getenv("STRATA_INK_SPEC");
+     const bool spec_tree = !(spec_env && std::string(spec_env) == "block");
+@@ -1202,14 +1230,14 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+         }
+ 
+         // 2. Fast-path: Single-stream DSpark Adaptive Beam Tree (greedy) / Block-8 Rejection Sampling (temperature >= 0) (#6633)!
+-        if (use_dspark && n_active == 1 && reqs[sole_slot].prefill_pos >= reqs[sole_slot].prompt_len &&
++        if ((use_dspark || use_suffix) && n_active == 1 && reqs[sole_slot].prefill_pos >= reqs[sole_slot].prompt_len &&
+             reqs[sole_slot].generated + 2 <= reqs[sole_slot].max_new &&
+             reqs[sole_slot].cur_pos + 8 < eff_max_ctx &&
+             !backend.draft_plain_now(reqs[sole_slot].cur_pos) &&   // the one drafter rule: a plain step skips the whole block (the tree step AND the dspark_draft path below)
+             !(spec_adapt && (reqs[sole_slot].gov_plain_left > 0 || reqs[sole_slot].gov_calib_left > 0))) {
+             auto& rq = reqs[sole_slot];
+             // 2a. Zero-D2H fused greedy Beam Tree speculative step (when greedy, no penalties, and headroom >= 12)
+-            if (spec_tree && rq.s.greedy() && !rq.s.penalties() && rq.cur_pos + 12 < eff_max_ctx) {
++            if (use_dspark && spec_tree && rq.s.greedy() && !rq.s.penalties() && rq.cur_pos + 12 < eff_max_ctx) {
+                 int32_t emitted[32]{};
+                 int drafted = 0;
+                 std::string serr;
+@@ -1257,7 +1285,7 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+                 }
+             }
+             // 2a-sampled. Optional on-GPU lossless stochastic tree speculative step (temperature > 0, no penalties)
+-            if (spec_tree && !rq.s.greedy() && !rq.s.penalties() && backend.supports_sampled_spec() && rq.cur_pos + 16 < eff_max_ctx) {
++            if (use_dspark && spec_tree && !rq.s.greedy() && !rq.s.penalties() && backend.supports_sampled_spec() && rq.cur_pos + 16 < eff_max_ctx) {
+                 int32_t emitted[16]{};
+                 int drafted = 0;
+                 std::string serr;
+@@ -1312,7 +1340,8 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+             std::string derr;
+             const int max_d = std::min(7, rq.max_new - rq.generated - 1);
+             const double gov_b0 = now_s();
+-            int nd = backend.dspark_draft(rq.slot, rq.next_tok, rq.cur_pos, max_d, draft_ids, derr);
++            int nd = use_dspark ? backend.dspark_draft(rq.slot, rq.next_tok, rq.cur_pos, max_d, draft_ids, derr)
++                                : suffix_draft_ids(rq.hist, max_d, draft_ids);
+             if (nd > 0) {
+                 backend.snapshot_slot(rq.slot);
+                 batch.clear();
 diff --git a/engine/src/inkling2/vulkan/CMakeLists.txt b/engine/src/inkling2/vulkan/CMakeLists.txt
 index 0f93971..20cd47e 100644
 --- a/engine/src/inkling2/vulkan/CMakeLists.txt
