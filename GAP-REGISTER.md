@@ -3041,3 +3041,12 @@ Slice 4: prefill M>1 (block attn + q8row GEMM batch) + real-text tokenizer path.
 - SWA kv_stride at bench ctx=53: no wrap before pos53; not it.
 - REMAINING: dump-compare bisection (--dump-ref INK_DUMP_CHUNK vs legacy taps) to find first divergent layer/token; candidates: msggate/mixattn semantics, expert act (silu*up softcap), sink softmax init, embedding/residual stream order in fused spans.
 - strata-vk tree: ENV gate STRATA_SCONV_NO_UNFOLD kept (no-op here), dbg print removed, build green.
+
+## 2026-12-10 token-7 divergence ROOT-CAUSED: requantization path, not semantics
+- Teacher-forced (dump-ref, chunk=all == chunk=1 to <=0.004): VK vs legacy argmax agree 13/16 positions 4..19; flips at pos7 (margin .172), pos10 (.705), pos12 (.457). Logit RMS diff 0.87@pos4 growing to 1.27@pos12 (~3.5% of ~25). Batch-vs-decode kernels consistent.
+- Cleared along the way: sconv math+weights (rewrite layout, unfold never fires), router bias semantics, clip/tau, SK scale folding (transcode folds gate/up/dn scales into S_K weights; kernel inv_sq/outer neutral 1.0 on transcoded bodies), SWA kv_stride, chunking.
+- Cause: Strata transcodes IQ1_S experts to S4_K (choose_sk_code_for_ggml default) and trunk to Q8_ROW/BF16 mixes; legacy dots exact IQ1_S/IQ2_XXS dequantizations. Requantization error ~3% logits -> argmax flips on <0.7 margins. CUDA (fp8 KV) flips same token 4647: shared Strata quantizer design.
+- INK_GGUF_SK_BITS=8 test BLOCKED: sec4 23881MiB exceeds 4x4095MiB dl-wrap cap on 8GB card. S8 diagnostic would need chunk-cap raise.
+- Slice-1 seam flaw found: bench gen-out DROPS prefill-argmax token (PR-branch bench semantics; main counts it). VK GEN_TEXT via CLI loses first token (" Paris" -> "."). Fix: collect prefill argmax into gen_ids (slot0) without touching ids_fp.
+- Free-running VK text: structured but loops prompt after token ~10 (same degenerate family as legacy's own loops, earlier onset).
+- Remake options: (a) accept strata-vk numerics (81% teacher-forced agreement, fast); (b) write exact IQ1_S gguf_w13/w2 kernels for the empty stubs -> removes MoE requant error, trunk still transcoded; (c) raise dl-wrap chunk cap + S6_K transcode (less error, more RAM traffic).
