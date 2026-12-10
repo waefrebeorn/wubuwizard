@@ -3626,3 +3626,12 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - Chunk 16 (36 KB shared acts + 32 acc regs): gu_reg 3851 ms vs chunk8
   2341 ms -- occupancy collapse (1 WG/SM). fp stayed exact. Chunk8 stands
   (dn_sh sweep showed chunk4-style occupancy sensitivity too).
+
+## 2026-12-10 relpos packed-half loads: fp-exact WASH (reverted)
+- Correct packed indexing (uint view + unpackHalf2x16 at (off>>1)+lane*2):
+  bench fp exact both paths -- the earlier slice-era flip was an indexing
+  bug in that probe, not numerics. Timing: prefill 173.9 vs ~178 ms,
+  decode 337.2 vs ~339 ms = wash (driver already vectorizes scalar f16
+  loads; kernel is latency-bound on the serial online-softmax chain).
+- Half-warp rbb reduction analyzed: broadcast shuffle eats the saving
+  (5 shuffles either way). relpos stands as-is.
