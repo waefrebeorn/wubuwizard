@@ -5456,6 +5456,54 @@ diff --git a/engine/vulkan/shaders/inkling2/ink_ring_m1.spv b/engine/vulkan/shad
 new file mode 100644
 index 0000000..0aac000
 Binary files /dev/null and b/engine/vulkan/shaders/inkling2/ink_ring_m1.spv differ
+diff --git a/engine/vulkan/shaders/inkling2/ink_rms_norm.comp b/engine/vulkan/shaders/inkling2/ink_rms_norm.comp
+index a7d95c0..36964ca 100644
+--- a/engine/vulkan/shaders/inkling2/ink_rms_norm.comp
++++ b/engine/vulkan/shaders/inkling2/ink_rms_norm.comp
+@@ -1,4 +1,6 @@
+ // ink_rms_norm.comp - grid (M,1,1), 256 threads
++// WuBu v2: for D <= 2304 the pass-1 values stay in registers (9/thread) and
++// the scale pass reads them instead of re-reading x. Same math/order.
+ layout(local_size_x = 256) in;
+ layout(set=0, binding=0) readonly buffer XIn { float x[]; };
+ layout(set=0, binding=1) readonly buffer WB { float w[]; };
+@@ -9,11 +11,27 @@ void main() {
+     const uint m = gl_WorkGroupID.x;
+     const uint tid = gl_LocalInvocationIndex;
+     const uint off = uint(m) * uint(uint(pc.D));
+-    float ss = 0.0;
+-    for (uint d = tid; d < uint(pc.D); d += 256) {
+-        const float v = x[off + d];
+-        ss += v * v;
++    if (pc.D <= 2304) {
++        float vs[9];
++        float ss = 0.0;
++        for (uint i = 0u; i < 9u; ++i) {
++            const uint d = tid + i * 256u;
++            float v = 0.0;
++            if (d < uint(pc.D)) { v = x[off + d]; ss += v * v; }
++            vs[i] = v;
++        }
++        const float inv = inversesqrt(ops_tg_sum(ss, tid, 256u) / float(pc.D) + INK_RMS_EPS);
++        for (uint i = 0u; i < 9u; ++i) {
++            const uint d = tid + i * 256u;
++            if (d < uint(pc.D)) y[off + d] = vs[i] * inv * w[d];
++        }
++    } else {
++        float ss = 0.0;
++        for (uint d = tid; d < uint(pc.D); d += 256) {
++            const float v = x[off + d];
++            ss += v * v;
++        }
++        const float inv = inversesqrt(ops_tg_sum(ss, tid, 256u) / float(pc.D) + INK_RMS_EPS);
++        for (uint d = tid; d < uint(pc.D); d += 256) y[off + d] = x[off + d] * inv * w[d];
+     }
+-    const float inv = inversesqrt(ops_tg_sum(ss, tid, 256u) / float(pc.D) + INK_RMS_EPS);
+-    for (uint d = tid; d < uint(pc.D); d += 256) y[off + d] = x[off + d] * inv * w[d];
+ }
+diff --git a/engine/vulkan/shaders/inkling2/ink_rms_norm.spv b/engine/vulkan/shaders/inkling2/ink_rms_norm.spv
+index 41e2357..54fb2de 100644
+Binary files a/engine/vulkan/shaders/inkling2/ink_rms_norm.spv and b/engine/vulkan/shaders/inkling2/ink_rms_norm.spv differ
 diff --git a/engine/vulkan/shaders/inkling2/ink_router_topk8_plan_m1.comp b/engine/vulkan/shaders/inkling2/ink_router_topk8_plan_m1.comp
 index 153043e..0301b81 100644
 --- a/engine/vulkan/shaders/inkling2/ink_router_topk8_plan_m1.comp

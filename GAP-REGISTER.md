@@ -3399,3 +3399,11 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - Register-cache pattern now proven in 3 kernels (ctrl_fuse_norm, ctrl_cat_rms,
   attn_res_mix_norm epilogue): whenever pass 2 re-reads pass-1 outputs with a
   reduction between, cache per-thread values (2304/256 = 9 regs).
+
+## 2026-12-10 slice3l: rms_norm register cache D<=2304 (bit-identical)
+- Strata-vk `slice3l`: dual-path rms_norm; fast path caches 9 values/thread.
+  fp unchanged `dcdceeecad81cc8c`; decode pool 63.9 -> 56.6 ms (gen128).
+  Prefill pool negligible (0.8 ms) either way -- this kernel is
+  launch-latency-bound at M=1 (~4.6 us/dispatch floor). Pattern applied in
+  4 kernels now (ctrl_fuse_norm, ctrl_cat_rms, attn_res_mix_norm epilogue,
+  rms_norm).
