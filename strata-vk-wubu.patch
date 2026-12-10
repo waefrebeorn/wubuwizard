@@ -4035,7 +4035,7 @@ index 0000000..043862a
 Binary files /dev/null and b/engine/vulkan/shaders/inkling2/ink_moe_dn_reg.spv differ
 diff --git a/engine/vulkan/shaders/inkling2/ink_moe_dn_sh.comp b/engine/vulkan/shaders/inkling2/ink_moe_dn_sh.comp
 new file mode 100644
-index 0000000..d8f29ba
+index 0000000..44fa928
 --- /dev/null
 +++ b/engine/vulkan/shaders/inkling2/ink_moe_dn_sh.comp
 @@ -0,0 +1,81 @@
@@ -4052,7 +4052,7 @@ index 0000000..d8f29ba
 +layout(set=0, binding=7) readonly buffer Meta { uint meta[]; };
 +layout(set=0, binding=9) writeonly buffer YP { float y_pairs[]; };
 +
-+shared vec4 sh_h[8 * 288];  // 8 pids x 288 vec4 (1152 floats)
++shared vec4 sh_h[4 * 288];  // 4 pids x 288 vec4 (1152 floats); 18 KB -> 2 WG/SM
 +
 +void main() {
 +    const int yy = int(gl_WorkGroupID.y);
@@ -4073,16 +4073,16 @@ index 0000000..d8f29ba
 +    const uint r1b = r0b + rowb;
 +    const uint tid256 = gl_LocalInvocationIndex;
 +
-+    for (int t0 = 0; t0 < n; t0 += 8) {
-+        const int mm = min(8, n - t0);
-+        uint pid[8];
-+        float a0[8], a1[8];
-+        for (int i = 0; i < 8; ++i) {
++    for (int t0 = 0; t0 < n; t0 += 4) {
++        const int mm = min(4, n - t0);
++        uint pid[4];
++        float a0[4], a1[4];
++        for (int i = 0; i < 4; ++i) {
 +            pid[i] = i < mm ? uint(pair_list[off + t0 + i]) : 0u;
 +            a0[i] = 0.0; a1[i] = 0.0;
 +        }
 +        barrier();
-+        for (uint idx = tid256; idx < 2304u; idx += 256u) {
++        for (uint idx = tid256; idx < 1152u; idx += 256u) {
 +            const uint i = idx / 288u;
 +            const uint rem = idx % 288u;
 +            sh_h[idx] = (int(i) < mm) ? h4[pid[i] * 288u + rem] : vec4(0.0);
@@ -4098,7 +4098,7 @@ index 0000000..d8f29ba
 +                                 q2_0_elem(c, b0, within + 2u, d), q2_0_elem(c, b0, within + 3u, d));
 +            const vec4 w1 = vec4(q2_0_elem(c, b0, within + 4u, d), q2_0_elem(c, b0, within + 5u, d),
 +                                 q2_0_elem(c, b0, within + 6u, d), q2_0_elem(c, b0, within + 7u, d));
-+            for (int i = 0; i < 8; ++i) {
++            for (int i = 0; i < 4; ++i) {
 +                if (i >= mm) break;
 +                const vec4 x0 = sh_h[i * 288 + int(col >> 2)];
 +                const vec4 x1 = sh_h[i * 288 + int(col >> 2) + 1];
@@ -4107,7 +4107,7 @@ index 0000000..d8f29ba
 +            }
 +        }
 +        for (int i = 0; i < mm; ++i) { a0[i] *= ds; a1[i] *= ds; }
-+        for (int i = 0; i < 8; ++i) {
++        for (int i = 0; i < 4; ++i) {
 +            if (i >= mm) break;
 +            const float v0 = simd_sum(a0[i]);
 +            const float v1 = simd_sum(a1[i]);
@@ -4122,7 +4122,7 @@ index 0000000..d8f29ba
 +}
 diff --git a/engine/vulkan/shaders/inkling2/ink_moe_dn_sh.spv b/engine/vulkan/shaders/inkling2/ink_moe_dn_sh.spv
 new file mode 100644
-index 0000000..6c36a9d
+index 0000000..ff9422f
 Binary files /dev/null and b/engine/vulkan/shaders/inkling2/ink_moe_dn_sh.spv differ
 diff --git a/engine/vulkan/shaders/inkling2/ink_moe_dn_skgemm.comp b/engine/vulkan/shaders/inkling2/ink_moe_dn_skgemm.comp
 new file mode 100644

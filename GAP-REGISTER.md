@@ -3609,3 +3609,9 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   dn_reg shared (lossy gate), dn_sh exact shared-h (opt-in, byte-identical
   dump), sidot feature plumbing. Rejected: gu prefetch, mv1 r1, bf16_mm
   pad/f32-tile.
+
+## 2026-12-10 dn_sh chunk sweep: 4-pid optimum KEPT (990 ms)
+- chunk8 (36 KB): 1315 ms; chunk4 (18 KB, 2 WG/SM): 989.8 ms; chunk2
+  (9 KB): 1106.5 ms. Optimum chunk4 = 1.49x situ dn share (~1479).
+- Dump M=147 byte-identical at chunk4 (per-pid accumulation order is
+  chunk-size invariant). Prefill DNSH 66.5 ppts, fp `dcdceeec...`.
