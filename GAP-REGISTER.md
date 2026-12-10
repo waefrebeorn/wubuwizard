@@ -2805,3 +2805,19 @@ tape-begin semaphore wait; (2) runner segmented decode: cut after plan dispatch 
 (visit_marks exist in encode_step), read uexp, submit async copies of cold experts into
 tier slots, submit resident+cold gu/dn segment after fence wait. Grouped kernels read the
 device table, so slot flips are tape-safe. Prefill GEMM port (CUDA TC grouped MoE) separate.
+
+## 2026-12-09 Strata warm-config hunt (user: 775/104.7 verified on THIS machine)
+Reproduced firsthand CUDA/GGUF: 583-616 ppts / 52.9 tps (turbo-max +33% prefill only).
+Doc (INKLING_SM120.md): 5050 = placeholder row -> old path; COMPACT (all experts VRAM,
+SQ-20/SF4-MX8) is the 5060Ti16 recipe; COMPACT_HYBRID=1 + SQ-15 pack + --kv fp8 +
+--kv-offload auto on 16GB: decode 56.7->85.5. .strata packs: HF strata-engine/
+Inkling-2-Mini-Strata (SQ-10 10.47GB, SQ-15 14.35GB, SQ-20 19.35GB). Basalt file on disk
+is NOT .strata (magic refused). Downloading SQ-15 to verify 775/104.7 on 8GB (transcoded
+SF4 experts ~3.6GB + Q8 trunk fits; +boost clocks explains 775 vs 583).
+VK copy-lane v2 measured SLOWER (16.3 vs 18.9 tps): host-in-loop per visit (plan readback
++ subset writes + 3 submits ~175us x48 serial while GPU starves) beats copy overlap.
+Stage C2 design (faithful doorbell): ring kernel writes plan mirror to host-visible
+buffer + epoch flag; host worker thread spins flag, stages copies async (xfer queue),
+writes res/cold subset scratch (dual sets), sets ready flag; tape = [plan][ring]
+[spin-ready][gu_res][wait-event][gu_cold][tail] recorded ONCE, replayed every token.
+vk_rt needs Dispatch.wait_ev (mid-CB vkCmdWaitEvents). Keep copylane env-gated OFF.
