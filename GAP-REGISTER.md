@@ -3343,3 +3343,10 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - Lesson: load-mechanics rewrites that change value representation can change
   numerics via driver contraction even with identical source-level math.
   (bf16_mv1 v2 stayed bit-identical because it kept float() widening per element.)
+
+## 2026-12-10 slice3i: attn_res_mix fused rms+score (-14%, bit-identical)
+- Strata-vk `slice3i`: single-pass state loads feed RMS + dot reductions;
+  register inv broadcast replaces shared round-trip. bench512 fp unchanged
+  (`dcdceeecad81cc8c`). attn_res_mix 228 -> 197 ms (gen128).
+- Sibling ink_attn_res_mix_norm (193 ms) likely has the same 3-pass structure
+  -- same fusion candidate next.
