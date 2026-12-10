@@ -566,7 +566,7 @@
   "include/wubu_tst.h": 118,
   "include/wubu_ttc.h": 22,
   "include/wubu_ttc_budget.h": 45,
-  "include/wubu_turboquant.h": 189,
+  "include/wubu_turboquant.h": 163,
   "include/wubu_tv_accept.h": 28,
   "include/wubu_two_level_verify.h": 46,
   "include/wubu_ubus.h": 65,
@@ -691,7 +691,7 @@
   "src/quant/dequant_iq2_xxs.c": 173,
   "src/quant/dequant_iq4nl.c": 51,
   "src/quant/gguf_reader.c": 3462,
-  "src/quant/quantized_dot_generic.c": 1080,
+  "src/quant/quantized_dot_generic.c": 1028,
   "src/quant/quantized_matmul.c": 673,
   "src/quant/wubu_act_quant.c": 106,
   "src/quant/wubu_dequant_fp4.c": 315,
@@ -1205,6 +1205,8 @@
   "src/wubu_vision.c": 199,
   "src/wubu_vision_moondream.c": 534,
   "src/wubu_vk_lane.c": 2429,
+  "src/wubu_vk_lane_wait.c": 178,
+  "src/wubu_vk_lane_wait.h": 22,
   "src/wubu_vram_plan.c": 83,
   "src/wubu_wall.c": 12,
   "src/wubu_weight.c": 104,
@@ -2376,5 +2378,5 @@
   "tools/vk_xover.c": 161,
   "tools/win_compat.h": 45
  },
- "total": 277527
+ "total": 277649
 }
