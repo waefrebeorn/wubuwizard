@@ -1399,7 +1399,7 @@ index 0000000..e05073d
 +} // namespace nb_detail
 +} // namespace ink2
 diff --git a/engine/src/inkling2/vulkan/ink_vk_backend.cpp b/engine/src/inkling2/vulkan/ink_vk_backend.cpp
-index 0fadd77..5f4da83 100644
+index 0fadd77..159f21b 100644
 --- a/engine/src/inkling2/vulkan/ink_vk_backend.cpp
 +++ b/engine/src/inkling2/vulkan/ink_vk_backend.cpp
 @@ -79,11 +79,12 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
@@ -1436,6 +1436,137 @@ index 0fadd77..5f4da83 100644
      lib_moe_pf = build(kMoe, (int)(sizeof(kMoe) / sizeof(kMoe[0])), common_src + moe_defs + "#define MOE_TB " + moe_pf_tb + "\n" + moe_src);
      if (lib_moe_pf < 0) { err = "moe prefill GLSL: " + err; return false; }
      // M=1 decode copy with one token per weight pass (MOE_TB 1): drops the 4-token register
+@@ -438,14 +440,14 @@ public:
+                 runner_.commit_tree_path(slot, last_tree_anchor_, sub);
+             } else if (runner_.use_dspark && !frnn_snaps_[slot].empty()) {
+                 const size_t D = (size_t)mod_.man.c.hidden;
+-                std::memcpy(runner_.dsp_frnn_slot.as<float>() + (size_t)slot * D, frnn_snaps_[slot].data(), D * 4);
++                if (float* fp = runner_.dsp_frnn_slot.as<float>()) std::memcpy(fp + (size_t)slot * D, frnn_snaps_[slot].data(), D * 4); else cx_.transfer({vk::Context::write(runner_.dsp_frnn_slot, (size_t)slot * D * 4, frnn_snaps_[slot].data(), D * 4)});
+             }
+             return;
+         }
+         runner_.restore_slot(slot, snaps_[slot]);
+         if (runner_.use_dspark && !frnn_snaps_[slot].empty()) {
+             const size_t D = (size_t)mod_.man.c.hidden;
+-            std::memcpy(runner_.dsp_frnn_slot.as<float>() + (size_t)slot * D, frnn_snaps_[slot].data(), D * 4);
++            if (float* fp = runner_.dsp_frnn_slot.as<float>()) std::memcpy(fp + (size_t)slot * D, frnn_snaps_[slot].data(), D * 4); else cx_.transfer({vk::Context::write(runner_.dsp_frnn_slot, (size_t)slot * D * 4, frnn_snaps_[slot].data(), D * 4)});
+         }
+     }
+ 
+@@ -457,6 +459,9 @@ public:
+         PromptCkpt& ck = ckpts_[slot];
+         ck.valid = false;
+         runner_.snapshot_slot(slot, ck.sconv);
++        // KV buffers may be device-only (ptr==nullptr on discrete GPUs);
++        // those must go through Transfer readback, never a raw memcpy.
++        std::vector<vk::Context::Transfer> xops;
+         ck.swa_k.resize((size_t)c.n_visits);
+         ck.swa_v.resize((size_t)c.n_visits);
+         for (int v = 0; v < c.n_visits; ++v) {
+@@ -465,8 +470,15 @@ public:
+             const size_t nb = std::min<size_t>((size_t)seq_len, stride) * row * eb;
+             ck.swa_k[v].resize(nb);
+             ck.swa_v[v].resize(nb);
+-            std::memcpy(ck.swa_k[v].data(), runner_.kv_k[v].as<uint8_t>() + (size_t)slot * stride * row * eb, nb);
+-            std::memcpy(ck.swa_v[v].data(), runner_.kv_v[v].as<uint8_t>() + (size_t)slot * stride * row * eb, nb);
++            const size_t off = (size_t)slot * stride * row * eb;
++            if (uint8_t* kp = runner_.kv_k[v].as<uint8_t>())
++                std::memcpy(ck.swa_k[v].data(), kp + off, nb);
++            else
++                xops.push_back(vk::Context::read(runner_.kv_k[v], off, ck.swa_k[v].data(), nb));
++            if (uint8_t* vp = runner_.kv_v[v].as<uint8_t>())
++                std::memcpy(ck.swa_v[v].data(), vp + off, nb);
++            else
++                xops.push_back(vk::Context::read(runner_.kv_v[v], off, ck.swa_v[v].data(), nb));
+         }
+         for (int l = 0; l < 3; ++l) { ck.dsp_k[l].clear(); ck.dsp_v[l].clear(); }
+         ck.frnn.clear();
+@@ -475,18 +487,30 @@ public:
+         }
+         if (runner_.use_dspark) {
+             const size_t D = (size_t)c.hidden;
+-            ck.frnn.assign(runner_.dsp_frnn_slot.as<float>() + (size_t)slot * D,
+-                           runner_.dsp_frnn_slot.as<float>() + (size_t)(slot + 1) * D);
++            if (float* fp = runner_.dsp_frnn_slot.as<float>()) {
++                ck.frnn.assign(fp + (size_t)slot * D, fp + (size_t)(slot + 1) * D);
++            } else {
++                ck.frnn.resize(D);
++                xops.push_back(vk::Context::read(runner_.dsp_frnn_slot, (size_t)slot * D * 4, ck.frnn.data(), D * 4));
++            }
+             for (int l = 0; l < 3; ++l) {
+                 if (!c.dspark_is_swa[l]) continue;
+                 const size_t stride = (size_t)runner_.dsp_kv_stride[l];
+                 const size_t n = std::min<size_t>((size_t)seq_len, stride) * row;
+                 ck.dsp_k[l].resize(n);
+                 ck.dsp_v[l].resize(n);
+-                std::memcpy(ck.dsp_k[l].data(), runner_.dsp_ctx_k[l].as<uint16_t>() + (size_t)slot * stride * row, n * 2);
+-                std::memcpy(ck.dsp_v[l].data(), runner_.dsp_ctx_v[l].as<uint16_t>() + (size_t)slot * stride * row, n * 2);
++                const size_t off = (size_t)slot * stride * row;
++                if (uint16_t* kp = runner_.dsp_ctx_k[l].as<uint16_t>())
++                    std::memcpy(ck.dsp_k[l].data(), kp + off, n * 2);
++                else
++                    xops.push_back(vk::Context::read(runner_.dsp_ctx_k[l], off * 2, ck.dsp_k[l].data(), n * 2));
++                if (uint16_t* vp = runner_.dsp_ctx_v[l].as<uint16_t>())
++                    std::memcpy(ck.dsp_v[l].data(), vp + off, n * 2);
++                else
++                    xops.push_back(vk::Context::read(runner_.dsp_ctx_v[l], off * 2, ck.dsp_v[l].data(), n * 2));
+             }
+         }
++        if (!xops.empty()) cx_.transfer(xops);
+         ck.seq_len = seq_len;
+         ck.valid = true;
+         return true;
+@@ -500,25 +524,45 @@ public:
+         const size_t row = (size_t)c.n_kv * (size_t)c.head_dim;
+         const size_t eb = runner_.kv_is_fp8 ? 1ul : 2ul;
+         runner_.restore_slot(slot, ck.sconv);
++        // Mirror-write of save: device-only KV buffers take Transfer writes.
++        std::vector<vk::Context::Transfer> xops;
+         for (int v = 0; v < c.n_visits; ++v) {
+             if (ck.swa_k[v].empty()) continue;
+             const size_t stride = (size_t)runner_.visit_kv_stride[v];
+-            std::memcpy(runner_.kv_k[v].as<uint8_t>() + (size_t)slot * stride * row * eb, ck.swa_k[v].data(), ck.swa_k[v].size());
+-            std::memcpy(runner_.kv_v[v].as<uint8_t>() + (size_t)slot * stride * row * eb, ck.swa_v[v].data(), ck.swa_v[v].size());
++            const size_t off = (size_t)slot * stride * row * eb;
++            if (uint8_t* kp = runner_.kv_k[v].as<uint8_t>())
++                std::memcpy(kp + off, ck.swa_k[v].data(), ck.swa_k[v].size());
++            else
++                xops.push_back(vk::Context::write(runner_.kv_k[v], off, ck.swa_k[v].data(), ck.swa_k[v].size()));
++            if (uint8_t* vp = runner_.kv_v[v].as<uint8_t>())
++                std::memcpy(vp + off, ck.swa_v[v].data(), ck.swa_v[v].size());
++            else
++                xops.push_back(vk::Context::write(runner_.kv_v[v], off, ck.swa_v[v].data(), ck.swa_v[v].size()));
+         }
+         if (runner_.use_dflash2) {
+             runner_.df2.restore_slot_ring(slot, ck.df2_ring);
+         }
+         if (runner_.use_dspark && !ck.frnn.empty()) {
+             const size_t D = (size_t)c.hidden;
+-            std::memcpy(runner_.dsp_frnn_slot.as<float>() + (size_t)slot * D, ck.frnn.data(), D * 4);
++            if (float* fp = runner_.dsp_frnn_slot.as<float>())
++                std::memcpy(fp + (size_t)slot * D, ck.frnn.data(), D * 4);
++            else
++                xops.push_back(vk::Context::write(runner_.dsp_frnn_slot, (size_t)slot * D * 4, ck.frnn.data(), D * 4));
+             for (int l = 0; l < 3; ++l) {
+                 if (ck.dsp_k[l].empty()) continue;
+                 const size_t stride = (size_t)runner_.dsp_kv_stride[l];
+-                std::memcpy(runner_.dsp_ctx_k[l].as<uint16_t>() + (size_t)slot * stride * row, ck.dsp_k[l].data(), ck.dsp_k[l].size() * 2);
+-                std::memcpy(runner_.dsp_ctx_v[l].as<uint16_t>() + (size_t)slot * stride * row, ck.dsp_v[l].data(), ck.dsp_v[l].size() * 2);
++                const size_t off = (size_t)slot * stride * row;
++                if (uint16_t* kp = runner_.dsp_ctx_k[l].as<uint16_t>())
++                    std::memcpy(kp + off, ck.dsp_k[l].data(), ck.dsp_k[l].size() * 2);
++                else
++                    xops.push_back(vk::Context::write(runner_.dsp_ctx_k[l], off * 2, ck.dsp_k[l].data(), ck.dsp_k[l].size() * 2));
++                if (uint16_t* vp = runner_.dsp_ctx_v[l].as<uint16_t>())
++                    std::memcpy(vp + off, ck.dsp_v[l].data(), ck.dsp_v[l].size() * 2);
++                else
++                    xops.push_back(vk::Context::write(runner_.dsp_ctx_v[l], off * 2, ck.dsp_v[l].data(), ck.dsp_v[l].size() * 2));
+             }
+         }
++        if (!xops.empty()) cx_.transfer(xops);
+         snapshot_slot(slot);
+         if (last_ver_slot_ == slot) last_ver_slot_ = -1;
+         if (last_tree_slot_ == slot) last_tree_slot_ = -1;
 diff --git a/engine/src/inkling2/vulkan/ink_vk_common.h b/engine/src/inkling2/vulkan/ink_vk_common.h
 index 994045e..89a95b5 100644
 --- a/engine/src/inkling2/vulkan/ink_vk_common.h
