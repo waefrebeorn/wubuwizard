@@ -3004,3 +3004,8 @@ Slice 4: prefill M>1 (block attn + q8row GEMM batch) + real-text tokenizer path.
 - TIME_GRAPH @512/128 (pre-pool-fix): ink_moe_gu_situ 6911ms/30.3% n=6144 (decode GU in-situ dequant, 1.125ms/dispatch), gu_skgemm 4203ms prefill, moe_dn decode 2403ms. Decode = cold-expert latency + situ dequant.
 - Queued: multi-chunk pool (split at 4GiB using chunk_idx u16) to admit >1025 experts; trunk BF16->Q8_ROW transcode (sec1 3.07GB->1.26GB) only helps pool AFTER multi-chunk. Decode-side: doorbell overlap was neutral on broken base; remeasure on correct base.
 - Current defaults @512/128: prefill ~56 ppts, decode ~10.6 tps (vs CUDA 583-616/52.9 — gap = pool residency 1025/3072 + no decode overlap + situ dequant).
+
+## 2026-12-10 doorbell default-on (strata-vk)
+- On correct force-SK base doorbell HELPS (was neutral 21.5 vs 21.9 on broken zero-expert base): @512/128 63.8/11.7 vs 56.6/10.6; @256/32 57.9/11.7 vs 51.0/10.6. Default-on with pool, INK_VK_DOORBELL=0 escape. Verified default 56.8/11.9 @256/32 fp dc8d619c8931894f.
+- Adapt-pool already default-on with pool (INK_VK_ADAPT_POOL=1 test duplicated default; door+adapt 65.1 vs door 63.8 = noise).
+- Current default stack @512/128: prefill ~64 ppts, decode ~11.7 tps. Residency ceiling: pool uncappable past ~4.1GiB on 8GB (free0 7.58 - sec1 BF16 ~2.9GiB - reserve) AND u32 cap <4GiB binds first. Next structural: multi-chunk pool + trunk BF16->Q8_ROW transcode (frees 1.8GiB) => ~1470 experts possible. Decode situ GU dequant remains #1 kernel.
