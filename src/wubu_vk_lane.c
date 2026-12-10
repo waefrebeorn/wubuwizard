@@ -1533,7 +1533,17 @@ static void up_drain_gen_locked(int gen)
 {
     for (int sl = 0; sl < 2; ++sl) if (g_up_pend[sl] && g_up_pend_gen[sl] == gen) up_drain_slot_locked(sl);
 }
+double g_pin_s = 0.0, g_pin_up_s = 0.0; long g_pin_n = 0, g_pin_up_n = 0;
+long g_mt2_guact_n = 0, g_mt2_def_n = 0, g_gu_up_n = 0, g_gather_up_n = 0;
+long g_gather_first_n = 0, g_gather_remiss_n = 0;
+static int64_t g_seen_sids[1 << 16];
+static int sid_seen_before(int64_t sid) {
+    const uint64_t h = (uint64_t) sid * 0x9E3779B97F4A7C15ull >> 48;
+    for (int i = 0; i < 64; ++i) { const int k = (int) ((h + i) & ((1 << 16) - 1)); if (!g_seen_sids[k]) { g_seen_sids[k] = sid; return 0; } if (g_seen_sids[k] == sid) return 1; }
+    return 1; /* table full: assume seen (remiss) */
+} double g_gu_up_s = 0.0, g_gather_up_s = 0.0; long g_mt2_ty_n[8]; /* cache_get_pinned accounting (GU-leg hunt) */
 static entry *cache_get_pinned(int64_t id) {
+    const double _p0 = vk_now(); ++g_pin_n;
     pthread_mutex_lock(&g_cache_mtx);
     entry *e = cache_get_inner(id);
     if (e && e->uploading && g_up_fault) {
@@ -1549,13 +1559,16 @@ static entry *cache_get_pinned(int64_t id) {
     }
     if (e && e->uploading) {
         const int egen = e->uploading;
+        const double _up0 = vk_now(); ++g_pin_up_n;
         pthread_mutex_unlock(&g_cache_mtx);
-        up_flush(); { pthread_mutex_lock(&g_up_mtx); up_drain_gen_locked(egen); pthread_mutex_unlock(&g_up_mtx); }   /* wait OUTSIDE the lock; eviction skips uploading entries, so e survives (refind anyway) */
+        up_flush(); { pthread_mutex_lock(&g_up_mtx); up_drain_gen_locked(egen); pthread_mutex_unlock(&g_up_mtx); }
+        g_pin_up_s += vk_now() - _up0;   /* wait OUTSIDE the lock; eviction skips uploading entries, so e survives (refind anyway) */
         pthread_mutex_lock(&g_cache_mtx);
         e = cache_get_inner(id);
     }
     if (e) e->pins++;
     pthread_mutex_unlock(&g_cache_mtx);
+    g_pin_s += vk_now() - _p0;
     return e;
 }
 
@@ -2578,7 +2591,7 @@ static int iq_begin_inner(int64_t id, const void *rows, int ty, int n_rows_total
                 if (ex < 0 || ex >= n_rows_total / n_out) { ok = 0; break; }
                 const int64_t sid = id + (int64_t) (1LL << 40) + (int64_t) ex * (int64_t) (slab_raw >> 6);   /* salted: expert 0 must not alias the whole-tensor id */
                 entry *se = cache_get_pinned(sid);
-                if (!se) { se = cache_upload_iq(sid, (const unsigned char *) rows + (size_t) ex * slab_raw, ty, n_out, n_in); if (se) entry_pin(se); }
+                if (!se) { extern long g_gather_up_n; extern double g_gather_up_s; const double _ga0 = vk_now(); ++g_gather_up_n; if (sid_seen_before(sid)) ++g_gather_remiss_n; else ++g_gather_first_n; se = cache_upload_iq(sid, (const unsigned char *) rows + (size_t) ex * slab_raw, ty, n_out, n_in); g_gather_up_s += vk_now() - _ga0; if (se) entry_pin(se); }
                 if (!se || se->ty != ty || se->n_in != n_in || se->n_rows != n_out) { if (se) entry_unpin(se); ok = 0; break; }
                 cx0->gat[cx0->gat_n++] = se;
             }
@@ -7965,16 +7978,19 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
     const double _mt2_tA = vk_now();
     /* Fused GU+swiglu (IN2_CHAIN_GUACT, IQ1_S): one dispatch replaces gate_up-deferred + copies + act.
      * Records on cx->cb, writes cx->dxq directly; the down leg below is shared. */
-    const int use_guact = !getenv("IN2_NO_CHAIN_GUACT") && ty == GGML_TYPE_IQ1_S;   /* default ON for IQ1_S (2026-12-09) */
+    extern long g_mt2_guact_n, g_mt2_def_n;
+    { extern long g_mt2_ty_n[8]; ++g_mt2_ty_n[ty == 17 ? 0 : ty == 19 ? 1 : ty == 22 ? 2 : 3]; }
+    const int use_guact = !getenv("IN2_NO_CHAIN_GUACT") && ty == GGML_TYPE_IQ1_S;   /* IQ1_S only: ty16/17 whole tensors thrash pool2 (1292 uploads/43.5s measured) -- gather slabs win there */
     VkDescriptorSet gds_keep = VK_NULL_HANDLE;
     VkCommandBuffer cb = cx->cb;
-    if (use_guact) {
+    if (use_guact) { ++g_mt2_guact_n;
         entry *ge = cache_get_pinned(gu_id);
-        if (!ge) { ge = cache_upload_iq(gu_id, gu_rows, ty, gu_rows_total, n_in); if (!ge) { for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); /* qds persistent: no free */ } t_iq_hold = 0; return -9; } entry_pin(ge); }
+        if (!ge) { extern long g_gu_up_n; extern double g_gu_up_s; const double _gu0 = vk_now(); ++g_gu_up_n; ge = cache_upload_iq(gu_id, gu_rows, ty, gu_rows_total, n_in); g_gu_up_s += vk_now() - _gu0; if (!ge) { for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); /* qds persistent: no free */ } t_iq_hold = 0; return -9; } entry_pin(ge); }
         else if (ge->ty != ty || ge->n_in != n_in || ge->n_rows != gu_rows_total) { entry_unpin(ge); for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); /* qds persistent: no free */ } t_iq_hold = 0; return -9; }
         cx->pinned = ge;
         VkPipeline gp = pipe_guact();
         if (gp == VK_NULL_HANDLE) { entry_unpin(ge); cx->pinned = NULL; for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); /* qds persistent: no free */ } t_iq_hold = 0; return -9; }
+        const double _mt2_g1 = vk_now(); /* GU pin done */
         memcpy(cx->act_map, x, (size_t) n_in * sizeof(float));   /* F32 activation, one position (chain is decode) */
         for (int k = 0; k < n_exps; ++k) cx->expo_map[k] = (uint32_t) ((size_t) idx[k] * (size_t) n_out);
         VkDescriptorSet gds = VK_NULL_HANDLE;
@@ -7983,6 +7999,7 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
             if (vkAllocateDescriptorSets(L.dev, &dsa, &gds) != VK_SUCCESS) gds = VK_NULL_HANDLE; }
         if (gds == VK_NULL_HANDLE) { entry_unpin(ge); cx->pinned = NULL; for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); /* qds persistent: no free */ } t_iq_hold = 0; return -9; }
         write_set_guact_ctx(gds, ge->w, ge->ws, cx);
+        const double _mt2_g2 = vk_now(); /* GU ds done */
         vkResetCommandBuffer(cb, 0);
         VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
         vkBeginCommandBuffer(cb, &bi);
@@ -8011,11 +8028,12 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
         VkMemoryBarrier mb2 = { VK_STRUCTURE_TYPE_MEMORY_BARRIER };
         mb2.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; mb2.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb2, 0, NULL, 0, NULL);
+        { extern double g_mt2_gPin, g_mt2_gDs, g_mt2_gRec; const double _gn = vk_now(); g_mt2_gPin += _mt2_g1 - _mt2_tA; g_mt2_gDs += _mt2_g2 - _mt2_g1; g_mt2_gRec += _gn - _mt2_g2; }
         gds_keep = gds;   /* freed after the fence wait (success tail / submit-fail paths) */
-    } else if (!iq_begin_inner(gu_id, gu_rows, ty, gu_rows_total, n_in, idx, NULL, n_exps, 1, n_out, x, 1)) {
+    } else { ++g_mt2_def_n; if (!iq_begin_inner(gu_id, gu_rows, ty, gu_rows_total, n_in, idx, NULL, n_exps, 1, n_out, x, 1)) {
         for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); /* qds persistent: no free */ }
         t_iq_hold = 0; return -9;
-    }
+    } }
         if (!use_guact) chain_ts_write(cb, cx, 0, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT); /* CHAIN_TS q0 (deferred: copies+act start) */
     if (!use_guact) {
     VkCommandBuffer cb = cx->cb;   /* begun by the deferred begin; still open */
@@ -8048,6 +8066,7 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL); }
     }   /* !use_guact: deferred gate_up + copies + act leg */
     chain_ts_write(cb, cx, 1, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT); /* CHAIN_TS q1: gu+act done */
+    const double _mt2_tB = vk_now(); /* preB1 end: GU leg recorded */
     {   struct { uint32_t n_rows, nblk_, n_out_, n_pos_; } pc = { (uint32_t) dn_out, (uint32_t) (n_act / 64), (uint32_t) dn_out, 1u };
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, dnp);
         if (use_gather) {   /* single dispatch over the gathered visit buffer */
@@ -8066,13 +8085,14 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
             }
         } }
     chain_ts_write(cb, cx, 2, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT); /* CHAIN_TS q2: dn done */
+    const double _mt2_tD = vk_now(); /* preB2 end: dn recorded */
     vkEndCommandBuffer(cb);
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &cb;
     vkResetFences(L.dev, 1, &cx->fence);
     ++g_vk_subs;
     up_flush();   /* ASYNC_UP: submit pending slab copies before this CB reads them (queue order) */
-    { extern double g_mt2_preA, g_mt2_preB; const double _mn = vk_now(); g_mt2_preA += _mt2_tA - _mt2_t0; g_mt2_preB += _mn - _mt2_tA; } /* MOETIME2 pre split */
+    { extern double g_mt2_preA, g_mt2_preB, g_mt2_pB1, g_mt2_pB2, g_mt2_pB3; const double _mn = vk_now(); g_mt2_preA += _mt2_tA - _mt2_t0; g_mt2_preB += _mn - _mt2_tA; g_mt2_pB1 += _mt2_tB - _mt2_tA; g_mt2_pB2 += _mt2_tD - _mt2_tB; g_mt2_pB3 += _mn - _mt2_tD; } /* MOETIME2 pre split */
     _mt2_tsub = vk_now();
     if (vk_submit_locked(&si, cx->fence) != VK_SUCCESS) { for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); /* qds persistent: no free */ } if (gds_keep) vkFreeDescriptorSets(L.dev, cx->dpool, 1, &gds_keep); entry_unpin(cx->pinned); cx->pinned = NULL; for (int k = 0; k < cx->gat_n; ++k) entry_unpin(cx->gat[k]); cx->gat_n = 0; t_iq_hold = 0; return -12; }
     vk_wait_name("moe_chain");

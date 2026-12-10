@@ -2718,3 +2718,16 @@ ADOPTED (both in wubu_vk_lane.c):
    limit=5000ms @64 clean, GEN canonical.
 NOT adopted: mgpu topology probe (single-GPU; our slab 4096MB hand-swept and probe-verified);
 progress heartbeats (wait-registry covers our wedge class; revisit if host-only wedges appear).
+
+## 2026-12-09 preB decomposition: GU leg = 323us/visit; gather gu slab first-touch uploads = 0.80s @64
+MOETIME2P sub-split (preB1 gu / preB2 dn-rec / preB3 tail) + GU sub-split (pin/ds/rec) + counters:
+gu=1.13s, dn-rec=0.013s, tail=0.002s. Pins innocent (1.5us/call, 0 uploading-waits). GUACT branch
+(ty19 only, 544 visits): pin segment 0.165s = SIX whole-tensor first-touch uploads (27ms each).
+Deferred (2720 visits): gather gu slab uploads gatup=1275/0.80s (623us each, pack-bound).
+Miss classification (ever-seen sid set): gfirst=1268 gremiss=7 -- FIRST-TOUCHES, not eviction.
+REJECTED: whole-tensor GUACT for ty16/17 (1292 uploads/43.5s thrash -- working set > pool2);
+gu sub-pool split (1024MB -> gatup 12332; 2048MB -> 1628 vs 1275 shared; partition loses);
+hot-hits eviction protection (1275/1276/1276 at 2/default/16 -- insensitive, again).
+Instrumentation kept (MOETIME2P extended: gu/dn/tail, pin/ds/rec, guact_n/def_n, guup, gatup,
+ty17/19/22/O, gfirst/gremiss; [SF] pin= line). Counters defined in lane.c (test-link fix).
+Next candidates: PF extended to gu gather sids (headroom gate fix); fused slab GUACT (GPU-side only).
