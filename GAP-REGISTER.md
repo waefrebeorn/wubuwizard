@@ -3100,3 +3100,8 @@ Slice 4: prefill M>1 (block attn + q8row GEMM batch) + real-text tokenizer path.
 - Branch bisect under -O (all rc0): stub-all -> +IQ1S -> +IQ2XXS -> +IQ2XS -> +IQ2S -> full. No codec body hangs post-SSBO.
 - TB32 bad at O0 AND -O (24.8/11.9): ag/au[TB] local arrays cap occupancy. Prefill gap vs force-SK (56.0 vs native 35.5) is structural: situ re-decodes weights per t0 chunk (ucnt/TB passes; TB4 @ucnt32 = 8 passes) vs SK GEMM single pass. Tradeoff: SK prefill-fast but lossy requant; native exact + decode-faster (17.4 vs 11.2). Default policy left unchanged.
 - Residual: doorbell M=1 global-uexp spot-check vs generation oracle still open (bench fingerprints only prove self-consistency).
+
+## 2026-12-10 doorbell M=1 VALIDATED; copylane proven wrong (opt-in, default off)
+- Doorbell A/B @bench32 gen32: INK_VK_DOORBELL=0 fp f79e76b2ed9132ac = =1 fp f79e76b2ed9132ac (identical 32 tokens; doorbell decode 22.5 vs 18.4 tps). Global-uexp doorbell host consumers correct. gen2 baseline fp 4b1dcbfdf577001c matches pre-slice2f history.
+- Copylane (INK_VK_COPYLANE=1, opt-in): fp f2b2760cdfa39503 x3 deterministic, diverges within first 2 tokens (gen2 fp 4a0830fdf39f49bb vs 4b1dcbfdf577001c), slower (13.6 tps). submit_wait fences serially (no subset-overwrite race); bug is in b1/b2/tail tape composition. Pre-existing suspect path; keep default-off. Fix only if copylane revived (needs tape-level audit vs doorbell nd-list construction).
+- Research note (arXiv 2604.15409 / 2609.04748 / 2607.28495): batch-prefill vs incremental-decode token flips are expected numerics (accumulation order); exact-match is too strict an oracle across paths — doorbell passing exact-match A/B is stronger than required.
