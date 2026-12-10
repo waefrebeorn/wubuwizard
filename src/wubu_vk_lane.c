@@ -908,6 +908,7 @@ typedef struct iq_ctx {
     uint64_t gat_gen;   /* bumped when the gather buffers realloc: invalidates the fake entry's cached set */
     VkDeviceMemory gusm, dxqm;
     VkDescriptorSet act_ds;      /* act kernel set over THIS ctx's buffers (from the arena pool: never reset) */
+    VkQueryPool tsq;             /* chain-leg timestamps (IN2_CHAIN_TS) */
     struct { int64_t id; VkDescriptorSet ds; uint64_t gen; } qsets[64];   /* down-contract sets, keyed like sets[] */
     int nqsets;
     VkDescriptorSet qds_slot[VK_LANE_MAX_EXPS];   /* persistent chain down sets per expert slot (2026-12-09) */
@@ -7498,6 +7499,21 @@ static void write_set_q_ctx(VkDescriptorSet ds, VkBuffer w, VkBuffer ws, const i
     vkUpdateDescriptorSets(L.dev, 6, wr, 0, NULL);
 }
 
+double g_cts_s[2]; long g_cts_n;   /* CHAIN_TS: [0]=gu+act leg, [1]=dn leg */
+static int chain_ts_on(void) { static int on = -1; if (on < 0) on = getenv("IN2_CHAIN_TS") ? 1 : 0; return on; }
+static VkQueryPool chain_ts_pool(iq_ctx_t *cx) {
+    if (!cx->tsq && chain_ts_on()) {
+        VkQueryPoolCreateInfo q = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO };
+        q.queryType = VK_QUERY_TYPE_TIMESTAMP; q.queryCount = 4;
+        if (vkCreateQueryPool(L.dev, &q, NULL, &cx->tsq) != VK_SUCCESS) cx->tsq = VK_NULL_HANDLE;
+    }
+    return cx->tsq;
+}
+static void chain_ts_write(VkCommandBuffer cb, iq_ctx_t *cx, uint32_t qi, VkPipelineStageFlagBits st) {
+    if (!chain_ts_on()) return;
+    VkQueryPool qp = chain_ts_pool(cx);
+    if (qp) vkCmdWriteTimestamp(cb, st, qp, qi);
+}
 static VkDescriptorSet iq_ctx_qds(iq_ctx_t *cx, const entry *e) {
     for (int i = 0; i < cx->nqsets; ++i) if (cx->qsets[i].id == e->id && cx->qsets[i].gen == e->gen) return cx->qsets[i].ds;
     if (cx->nqsets >= 64) return VK_NULL_HANDLE;
@@ -7677,6 +7693,7 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
         vkResetCommandBuffer(cb, 0);
         VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
         vkBeginCommandBuffer(cb, &bi);
+        if (chain_ts_on()) { VkQueryPool _qp = chain_ts_pool(cx); if (_qp) { vkCmdResetQueryPool(cb, _qp, 0, 4); vkCmdWriteTimestamp(cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, _qp, 0); } } /* CHAIN_TS q0 */
         VkBufferCopy ca = { 0, 0, (VkDeviceSize) n_in * 4u };
         VkBufferCopy cs = { 0, 0, (VkDeviceSize) n_exps * 4u };
         vkCmdCopyBuffer(cb, cx->act, cx->dact, 1, &ca);
@@ -7706,6 +7723,7 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
         for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); /* qds persistent: no free */ }
         t_iq_hold = 0; return -9;
     }
+        if (!use_guact) chain_ts_write(cb, cx, 0, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT); /* CHAIN_TS q0 (deferred: copies+act start) */
     if (!use_guact) {
     VkCommandBuffer cb = cx->cb;   /* begun by the deferred begin; still open */
     {   /* gate_up wrote cx->out: barrier, then stage scales + copy out -> gu_stage for the act */
@@ -7736,6 +7754,7 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
         mb.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT; mb.dstAccessMask = VK_ACCESS_SHADER_READ_BIT;
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb, 0, NULL, 0, NULL); }
     }   /* !use_guact: deferred gate_up + copies + act leg */
+    chain_ts_write(cb, cx, 1, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT); /* CHAIN_TS q1: gu+act done */
     {   struct { uint32_t n_rows, nblk_, n_out_, n_pos_; } pc = { (uint32_t) dn_out, (uint32_t) (n_act / 64), (uint32_t) dn_out, 1u };
         vkCmdBindPipeline(cb, VK_PIPELINE_BIND_POINT_COMPUTE, dnp);
         if (use_gather) {   /* single dispatch over the gathered visit buffer */
@@ -7753,6 +7772,7 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
                 vkCmdDispatch(cb, groups, 1, 1);
             }
         } }
+    chain_ts_write(cb, cx, 2, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT); /* CHAIN_TS q2: dn done */
     vkEndCommandBuffer(cb);
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &cb;
@@ -7763,6 +7783,7 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
     if (vk_submit_locked(&si, cx->fence) != VK_SUCCESS) { for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); /* qds persistent: no free */ } if (gds_keep) vkFreeDescriptorSets(L.dev, cx->dpool, 1, &gds_keep); entry_unpin(cx->pinned); cx->pinned = NULL; for (int k = 0; k < cx->gat_n; ++k) entry_unpin(cx->gat[k]); cx->gat_n = 0; t_iq_hold = 0; return -12; }
     if (vk_counted_wait(L.dev, 1, &cx->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) { for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); /* qds persistent: no free */ } if (gds_keep) vkFreeDescriptorSets(L.dev, cx->dpool, 1, &gds_keep); entry_unpin(cx->pinned); cx->pinned = NULL; for (int k = 0; k < cx->gat_n; ++k) entry_unpin(cx->gat[k]); cx->gat_n = 0; t_iq_hold = 0; return -13; }
     { extern double g_mt2_pre, g_mt2_exec; g_mt2_pre += _mt2_tsub - _mt2_t0; g_mt2_exec += vk_now() - _mt2_tsub; } /* MOETIME2 split */
+    if (chain_ts_on() && cx->tsq) { uint64_t _tv[3] = {0,0,0}; if (vkGetQueryPoolResults(L.dev, cx->tsq, 0, 3, sizeof(_tv), _tv, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) { const float _per = g_ts_period; g_cts_s[0] += (double)(_tv[1] - _tv[0]) * _per * 1e-9; g_cts_s[1] += (double)(_tv[2] - _tv[1]) * _per * 1e-9; ++g_cts_n; } } /* CHAIN_TS readback */
     {   VkMappedMemoryRange mr = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
         mr.memory = cx->outm; mr.offset = 0; mr.size = VK_WHOLE_SIZE;
         vkInvalidateMappedMemoryRanges(L.dev, 1, &mr); }

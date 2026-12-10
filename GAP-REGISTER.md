@@ -2629,3 +2629,13 @@ IN2_CHAIN_GUACT=1: pre 2.87 (fused gu+swiglu, one dispatch replaces deferred+cop
 Combined+flipped defaults (escapes: IN2_CHAIN_GATHERDISP=1 re-enables gather,
 IN2_NO_CHAIN_GUACT=1 disables guact): chain_wall 4.69-4.94, @512 6.89-6.93 tok/s canonical.
 GUACT applies to ty==IQ1_S gate_up only. Deferred gate_up path (iq_begin_inner gather) unchanged.
+
+## 2026-12-09 CHAIN_TS: dn leg = 0.62s of 0.83s GPU chain time @64 (guact 0.21s)
+Timestamps inside chain CB (iq_ctx tsq pool, IN2_CHAIN_TS): q0 CB start -> q1 gu/act done ->
+q2 dn done, read after fence. Averages @64: guact_leg 0.212s (65us/visit, ~17MB IQ1_S reads,
+near roofline), dn_leg 0.618s (189us/visit, ~6.4MB ty42 Q2_0 reads = ~34GB/s effective).
+First-visit samples are cold outliers (gu 383us) -- averages are the truth.
+GPU-busy legs (0.83s) << exec wall (2.0s): remainder is queue wait behind prior CBs + submit/
+fence latency (pipeline overlap, not idle waste). dn per-expert dispatch (8x2304 rows) is the
+remaining latency-bound leg; gather-dispatch already measured worse (copies > savings).
+Next candidate: dn kernel rows-per-WG retune for ty42 slot.
