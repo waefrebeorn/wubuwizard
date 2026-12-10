@@ -2855,3 +2855,11 @@ not overlap: pool hit 56.7%, cold experts read GTT ~32GB/s.
   CUDA Q8_ROW trunk 1.26GB — pool gets 2.96GB/1105 experts vs CUDA 4.51GB/1690.
   Next VK lever = quantize sec1 trunk at load (Q8_ROW transcode) to fund pool,
   or accept GTT-read decode. Doorbell/copy-lane overlap is NOT the gap (neutral).
+- VK prefill trunk GEMM LANDED (default on): ink_linear_bf16_mm.comp shared-tile
+  (64 rows x 32 tok blocks, K-tile 64, padded xs). push_linear BF16 M>8 used mv
+  kernel re-streaming weights x128 at ~170 GFLOPS (6170ms of 13.9s GPU @512/32).
+  mm: 1294ms. Prefill 43.7 -> 67.7 ppts @512, fingerprint identical. K%64 guard,
+  escape INK_VK_NO_BF16_MM=1. MOE_TB 16 (env INK_VK_MOE_TB) neutral on NVIDIA.
+  Remaining prefill (7.55s @512): moe_gu_situ 2.82s + moe_dn 1.44s (GTT bodies,
+  situ per-expert loops) — next lever = prefill expert streaming into pool per
+  layer (CUDA does DMA streaming); surgery-sized, GAP-tracked.

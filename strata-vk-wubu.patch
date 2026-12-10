@@ -45,10 +45,10 @@ index cd75184..955e8fa 100644
  }
  
 diff --git a/engine/src/inkling2/vulkan/ink_vk_backend.cpp b/engine/src/inkling2/vulkan/ink_vk_backend.cpp
-index 0fadd77..36256b0 100644
+index 0fadd77..0ea3a1d 100644
 --- a/engine/src/inkling2/vulkan/ink_vk_backend.cpp
 +++ b/engine/src/inkling2/vulkan/ink_vk_backend.cpp
-@@ -79,6 +79,7 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
+@@ -79,10 +79,11 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
          "ink_relpos_tree_gqa_splitk", "ink_logits_top128_part",
          "ink_logits_top128_reduce", "ink_kv_norm_store_fp8",
          "ink_kv_tree_commit_fp8",
@@ -56,6 +56,21 @@ index 0fadd77..36256b0 100644
      };
      // Codecs family (queried from lib_codecs).
      static const char* kCodecs[] = {
+-        "ink_argmax_part_reduce", "ink_linear_bf16_mv", "ink_linear_bf16_mv1",
++        "ink_argmax_part_reduce", "ink_linear_bf16_mv", "ink_linear_bf16_mv1", "ink_linear_bf16_mm",
+         "ink_linear_f32", "ink_linear_q8row_mv", "ink_linear_q8row_mv1",
+         "ink_linear_sk_mv_2", "ink_linear_sk_mv_3", "ink_linear_sk_mv_4",
+         "ink_linear_sk_mv_5", "ink_linear_sk_mv_6", "ink_linear_sk_mv_8",
+@@ -138,7 +139,8 @@ inline bool InkVulkanRunner::compile_shaders(const std::string& kernel_dir, std:
+     // 16 measured +7% prefill over 8 on RADV GFX1201 (RX 9070, decode-id fingerprint identical); M1 Max loses
+     // at 16, so the block stays 8 everywhere else.
+     const std::string moe_pf_tb =
+-        cx->device_name().find("GFX1201") != std::string::npos ? "16" : "8";
++        std::getenv("INK_VK_MOE_TB") ? std::getenv("INK_VK_MOE_TB")
++        : (cx->device_name().find("GFX1201") != std::string::npos ? "16" : "8");
+     lib_moe_pf = build(kMoe, (int)(sizeof(kMoe) / sizeof(kMoe[0])), common_src + moe_defs + "#define MOE_TB " + moe_pf_tb + "\n" + moe_src);
+     if (lib_moe_pf < 0) { err = "moe prefill GLSL: " + err; return false; }
+     // M=1 decode copy with one token per weight pass (MOE_TB 1): drops the 4-token register
 diff --git a/engine/src/inkling2/vulkan/ink_vk_common.h b/engine/src/inkling2/vulkan/ink_vk_common.h
 index 994045e..e40f3ad 100644
 --- a/engine/src/inkling2/vulkan/ink_vk_common.h
@@ -315,7 +330,7 @@ index 994045e..e40f3ad 100644
      // Unified Apple Silicon Vulkan loader for Community/Unsloth .gguf and Official HF .safetensors via InkModelFile.
      // Streams & transcodes GGUF_RAW experts into anonymous page-aligned Unified Memory (zero temp files on disk!).
 diff --git a/engine/src/inkling2/vulkan/ink_vk_runner.h b/engine/src/inkling2/vulkan/ink_vk_runner.h
-index 9e4584d..9dbf9e9 100644
+index 9e4584d..566a1b0 100644
 --- a/engine/src/inkling2/vulkan/ink_vk_runner.h
 +++ b/engine/src/inkling2/vulkan/ink_vk_runner.h
 @@ -17,7 +17,12 @@
@@ -510,7 +525,20 @@ index 9e4584d..9dbf9e9 100644
          b_moe_uexp  = cx->alloc_device(c.n_experts * 4);
          b_moe_uoff  = cx->alloc_device(c.n_experts * 4);
          b_moe_ucnt  = cx->alloc_device(c.n_experts * 4);
-@@ -1386,6 +1542,220 @@ struct InkVulkanRunner {
+@@ -1230,6 +1386,12 @@ struct InkVulkanRunner {
+                 d.p = &p_lin_bf16_mv;
+                 d.grid[0] = (uint32_t)((N + 15) / 16);
+                 d.tg[0] = 256;
++            } else if ((K & 63) == 0 && !std::getenv("INK_VK_NO_BF16_MM")) {
++                // WuBu: tiled mm — token blocks of 32 across grid.y.
++                d.p = &p_lin_bf16_mm;
++                d.grid[0] = (uint32_t)((N + 15) / 16);
++                d.grid[1] = (uint32_t)((M + 31) / 32);
++                d.tg[0] = 256;
+             } else {
+                 // vk V1: generic mv kernel covers any M (mm path unported).
+                 d.p = &p_lin_bf16_mv;
+@@ -1386,6 +1548,220 @@ struct InkVulkanRunner {
          return cx->run_graph(ds);
      }
  
@@ -731,7 +759,7 @@ index 9e4584d..9dbf9e9 100644
      void push_f32_to_f16(std::vector<vk::Dispatch>& ds, const vk::Arg& src, const vk::Arg& dst, int n_floats, bool barrier = true) {
          vk::Dispatch d;
          d.barrier = barrier;
-@@ -2416,7 +2786,9 @@ struct InkVulkanRunner {
+@@ -2416,7 +2792,9 @@ struct InkVulkanRunner {
                      vk::Dispatch d;
                      d.p = &p_router_topk8_plan_m1; d.grid[0] = 1; d.tg[0] = 128;
                      d.args = {vk::Arg::B(b_r_logits), mod->tw(p + ".mlp.gate.bias"),
@@ -742,7 +770,7 @@ index 9e4584d..9dbf9e9 100644
                                vk::Arg::B(b_moe_uexp), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
                                vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::V(c.route_scale)};
                      ds.push_back(std::move(d));
-@@ -2438,7 +2810,7 @@ struct InkVulkanRunner {
+@@ -2438,7 +2816,7 @@ struct InkVulkanRunner {
                          ds.push_back(std::move(d));
                      }
                  }
@@ -751,7 +779,7 @@ index 9e4584d..9dbf9e9 100644
                  if (use_moe_mm) {
                      {
                          vk::Dispatch d;
-@@ -2931,7 +3303,7 @@ struct InkVulkanRunner {
+@@ -2931,7 +3309,7 @@ struct InkVulkanRunner {
          const int D = c.hidden;
          const int M_stride = M * D;
          const bool is_tree = step.is_tree;
@@ -760,7 +788,7 @@ index 9e4584d..9dbf9e9 100644
          const OutShape shape{logits_out != nullptr, argmax_out != nullptr, cand_out ? cand_out->K : 0};
          std::vector<vk::Dispatch> ds;
          std::vector<size_t> visit_marks;
-@@ -3035,7 +3407,11 @@ struct InkVulkanRunner {
+@@ -3035,7 +3413,11 @@ struct InkVulkanRunner {
              fprintf(stderr, "[dump argmax] %d %d %d %d\n", ai[0], ai[1], ai[2], ai[3]);
              return true;
          }
@@ -773,7 +801,7 @@ index 9e4584d..9dbf9e9 100644
              if (!tape.cb) tape = cx->record_graph(ds);
              cx->submit(tape);
              InkBatchStep next = step;
-@@ -3097,6 +3473,32 @@ struct InkVulkanRunner {
+@@ -3097,6 +3479,32 @@ struct InkVulkanRunner {
              }
          }
  
@@ -806,6 +834,75 @@ index 9e4584d..9dbf9e9 100644
          if (step.compute_logits && n_lg > 0) {
              if (logits_out) {
                  cx->transfer({vk::Context::read(b_logits, 0, logits_out, (size_t)n_lg * c.vocab_unpadded * sizeof(float))});
+diff --git a/engine/vulkan/shaders/inkling2/ink_linear_bf16_mm.comp b/engine/vulkan/shaders/inkling2/ink_linear_bf16_mm.comp
+new file mode 100644
+index 0000000..a0a17ba
+--- /dev/null
++++ b/engine/vulkan/shaders/inkling2/ink_linear_bf16_mm.comp
+@@ -0,0 +1,59 @@
++// ink_linear_bf16_mm.comp - WuBu: shared-memory tiled BF16 GEMM for prefill.
++// Block: 64 output rows x 32 tokens. 256 threads = 8 subgroups; subgroup s
++// owns rows [s*8, s*8+8), lane owns token lane. K tiles of 64 staged in
++// shared (x padded to 65 floats to avoid bank conflicts on lane reads).
++// Requires K % 64 == 0 (caller falls back to mv otherwise).
++layout(local_size_x = 256) in;
++layout(set=0, binding=0) readonly buffer WB { uint16_t w[]; };
++layout(set=0, binding=1) readonly buffer XB { float x[]; };
++layout(set=0, binding=2) writeonly buffer YB { float y[]; };
++layout(push_constant) uniform PC { int N; int K; int M; } pc;
++
++shared float xs[32][65];
++shared uint16_t ws[64][64];
++
++void main() {
++    const uint tid = gl_LocalInvocationIndex;
++    const uint sg = tid >> 5u, lane = tid & 31u;
++    const int row0 = int(gl_WorkGroupID.x) * 64;
++    const int tok0 = int(gl_WorkGroupID.y) * 32;
++    const int rows_here = min(64, pc.N - row0);
++    const int toks_here = min(32, pc.M - tok0);
++    if (rows_here <= 0 || toks_here <= 0) return;
++
++    float acc[8];
++    for (int i = 0; i < 8; ++i) acc[i] = 0.0;
++
++    for (int k0 = 0; k0 < pc.K; k0 += 64) {
++        // stage x tile [tok][64]: 32*64 floats / 256 threads = 8 each
++        for (int i = int(tid); i < 32 * 64; i += 256) {
++            const int t = i >> 6, kk = i & 63;
++            xs[t][kk] = (t < toks_here) ? x[uint(tok0 + t) * uint(pc.K) + uint(k0 + kk)] : 0.0;
++        }
++        // stage w tile [64 rows][64]: 64*64 bf16 / 256 = 16 each
++        for (int i = int(tid); i < 64 * 64; i += 256) {
++            const int r = i >> 6, kk = i & 63;
++            ws[r][kk] = (r < rows_here) ? w[uint(row0 + r) * uint(pc.K) + uint(k0 + kk)] : uint16_t(0);
++        }
++        barrier();
++        const int my_tok = int(lane);
++        const int my_row0 = int(sg) * 8;
++        for (int kk = 0; kk < 64; ++kk) {
++            const float xv = (my_tok < toks_here) ? xs[my_tok][kk] : 0.0;
++            for (int i = 0; i < 8; ++i) {
++                const int r = my_row0 + i;
++                if (r < rows_here)
++                    acc[i] += bf16_to_f32(uint(ws[r][kk])) * xv;
++            }
++        }
++        barrier();
++    }
++    if (int(lane) < toks_here) {
++        const int my_row0 = int(sg) * 8;
++        for (int i = 0; i < 8; ++i) {
++            const int r = my_row0 + i;
++            if (r < rows_here)
++                y[uint(tok0 + int(lane)) * uint(pc.N) + uint(row0 + r)] = acc[i];
++        }
++    }
++}
+diff --git a/engine/vulkan/shaders/inkling2/ink_linear_bf16_mm.spv b/engine/vulkan/shaders/inkling2/ink_linear_bf16_mm.spv
+new file mode 100644
+index 0000000..4bd4b87
+Binary files /dev/null and b/engine/vulkan/shaders/inkling2/ink_linear_bf16_mm.spv differ
 diff --git a/engine/vulkan/shaders/inkling2/ink_ring_m1.comp b/engine/vulkan/shaders/inkling2/ink_ring_m1.comp
 new file mode 100644
 index 0000000..a43da58
