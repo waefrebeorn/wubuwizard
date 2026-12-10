@@ -3589,3 +3589,12 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   FMA/shared-throughput bound, neither convert shifts nor bank conflicts.
 - Next exact-class candidate: dn situ (2088 ms pool) h-act shared staging
   (36 KB/chunk fp32 -- occupancy risk, gu/dn_reg pattern says latency).
+
+## 2026-12-10 slice3m dn_sh exact shared-h KEPT opt-in (bit-identical)
+- ink_moe_dn_sh: gguf_w2-exact unit/dot order, h (8 pids x 1152 fp32)
+  cooperatively staged in shared (36 KB). Dump M=147 BYTE-IDENTICAL to
+  situ; bench512 fp `dcdceeecad81cc8c` exact.
+- Timing: dn_sh 1315 ms vs situ share ~1479 (1.12x) -- occupancy cost of
+  36 KB shared eats most latency gain. Prefill 63.8 vs 63.3 (noise range).
+  Kept opt-in INK_VK_MOE_DNSH=1 (homog_dn==20, M>=128), NOT default.
+- Untried refinement: 4-pid chunk (18 KB) for 2 WG/SM occupancy.
