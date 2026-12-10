@@ -104,7 +104,7 @@ tools/agent_gauntlet/, tools/repodoc/, tools/vault/ already existed.
    mechanically; the substantive remaining item is quant-kernel
    unification (REORG Batch 5.2), which needs an owner-per-format
    decision, not a move.
-2. PARTIAL 2026-12-10 (symbol level done; dialect level remains):
+2. DONE 2026-12-10 (symbol + dialect levels):
    **Quant kernel unification** census over src/quant+src/gemm+legacy
    (brace-required definition match): exactly ONE true duplicate
    definition existed — quantized_matmul_from_q8 in quantized_matmul.c

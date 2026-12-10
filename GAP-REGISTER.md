@@ -3126,3 +3126,17 @@ Slice 4: prefill M>1 (block attn + q8row GEMM batch) + real-text tokenizer path.
 - `make test_file_sizes`: after `--write` banking REORG moves (1182 ceilings changed, total 277527), 12 GREW files remain vs frozen baseline: src/wubu_vk_lane.c 8430>2429 (+6001), src/wubu_model.c 2567>1724 (+843), tools/inkling_gen.c +144, include/wubu_vk_lane.h +263, wubu_model.h +48, wubu_ssm.c/h +90/+15, wubu_dims.h +11, tools/vk_group_lane_test.c +8, wubu_model_arch.c/h +8/+1, gguf_reader.h +1. Ceilings NOT raised (ratchet design); splitting wubu_vk_lane.c (law-1 monolith) is the named follow-up.
 - `make test_quant_literals`: src/wubu_vk_lane.c literals 27->62 (same growth event). Same follow-up: extract vk_lane geometry to config/leaf when splitting.
 - docs/symbols.json regenerated (561754 -> 1077490 B; quantized_matmul_fixed entries gone). docs/quant-literal-budget.json unchanged (ratchet refuses raises).
+
+## 2026-12-10 wubu_vk_lane split plan (budget-gate follow-up, scoped)
+Census: 8430 lines, 284 top-level fns (src/wubu_vk_lane.c; ceiling 2429, literals 62>27 — root of both RED budget gates). Concern clusters by line range -> leaf plan (each extraction banked via file_size_budget --write, build green per leaf, CORE_OBJ object list swapped incrementally):
+1. vk_lane_wait.c — wait registry/watchdog/timing (207-399) + iq helpers (92-206). Most self-contained; FIRST.
+2. vk_lane_arena.c — pool/arena/cache-evict (887-1192).
+3. vk_lane_ctx.c — iq_ctx/mv_ctx/write_sets/entry_alloc_buffers (1192-2148).
+4. vk_lane_pack.c — pack/prefetch/quant_act (2148-2660).
+5. vk_lane_group.c — iq group phases (2659-3403) + vk_lane_q20.c q20 arena (3403-3955).
+6. vk_lane_matvec.c — matvec family/bt/multi/tiled/stats/shutdown (3770-4516, overlaps 5 boundary at matvec_locked).
+7. vk_lane_ops.c — rmsnorm/router/attn_win/shortconv/actq/l2clip/argmax/sampler/topk (4516-5326, 5880-6112).
+8. vk_lane_graph.c — graph ring record/replay core + rec_* (5356-5880, 6904-7403).
+9. vk_lane_ring.c — attn_ring/shortconv_ring (6112-6757, 7763-7924).
+10. vk_lane_chain.c — chain_ts + iq_ctx_chain (8016-8430).
+Sharing: _internal.h exposes ctx/pool statics that cross clusters; public wubu_vk_lane.h unchanged. Init/probe (508-887) stays in a slim wubu_vk_lane.c core or moves with arena — decide at extraction 1.
