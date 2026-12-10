@@ -2946,3 +2946,11 @@ collect after prep poll. Wall 10.99 vs 10.60s @64, tokens correct.
 Fourth incremental overlap measured worse: seam latency saved < copy/
 barrier/submit overhead added. Kept env-gated OFF (lane dev_submit/collect
 + inner xsrc/defer params; caller must always collect/discard).
+## 2026-12-10 strata-vk SK GEMM measured: +48% prefill, WRONG output
+INK_VK_MOE_GEMM=1 @256/32 GGUF: prefill 49.0 vs 33.2 ppts, decode 9.2=9.1,
+fingerprint differs -> grouped SK kernels buggy (plan/pair semantics).
+Committed strata-vk 0c521e1 gated OFF. Strata-VK architecture note: ONE
+submit/token (run_graph full ds list; experts read from mapped sec4 arena,
+plan-buffer indirect kernels) vs ours 421 submits/token. Endgame for ours
+= plan-driven gather kernels over mapped arena + mega-CB; our chain needs
+host staging between router and record, strata does not.
