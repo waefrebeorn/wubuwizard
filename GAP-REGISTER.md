@@ -3188,3 +3188,6 @@ slice2i-c's MIN16+cooldown was tuned against pre-cap measurements where MIN6's "
 
 ## 2026-12-10 M>8 flip mechanism ISOLATED (closes slice2i-e UNVERIFIED)
 Instrumented uncapped round (nd=62): drafts[1]=32629 (correct tok2), row1 argmax=149862 (genuine after-draft prediction); round1 rejects at i=0 (149863 vs draft 149861), generic rollback restores PRE-BATCH ShortConv snapshot (anchor 198@98 never replayed) -> next plain step argmax 170612 (flip), then 4-tap conv window flushes in 3-4 tokens -> resync. CUDA parity gap: vk generic rollback lacks commit_sconv replay (commit_sconv_all48). Cap7 sidesteps; proper fix = replay-aware rollback or ring alloc x6 for M<=64 (~250MB) -- upside measured ~0 (periodic 2.31x either way), deferred.
+
+## 2026-12-10 slice2i-h DONE — suffix cooldown removed (ablation: cd0 >= cd8 under cap7)
+cd8 was tuned pre-cap when wasted rounds cost M=64 forwards. Under cap7: edit cd0 3057.2ms 15/31 identical vs cd8 3100.3ms 14/31; periodic equal. Mechanism (decl+tick+gate+set) deleted outright. Suffix final form: MIN6 + cap7 + no cooldown.
