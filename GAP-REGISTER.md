@@ -3486,3 +3486,15 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - Register-reuse float-dot path caps ~1.2-1.5x/layer; CUDA gap is DP4A.
   Next: SPIR-V OpDot post-edit probe, or decode-side work (cm_m1 26.5 vs
   CUDA 41.9 tps).
+
+## 2026-12-10 slice3m DP4A landed (OpSDot) -- gains modest, bottleneck named
+- GL_EXT_integer_dot_product `dotPacked4x8EXT` works end-to-end (system
+  glslang 11.16 emits OpSDot packed; RTX 5050 shaderIntegerDotProduct=true;
+  vk_rt feature chained + `has_shader_integer_dot_product()` gate).
+- gu_reg IQ1_S: 573 -> 530 ms (1.63x situ share); dn_reg Q2_0: 1250 -> 999 ms
+  (1.48x). fp classes unchanged. DP4A alone is NOT the CUDA gap: remaining
+  costs are S4B byte loads through the sec4[64] piece indirection (idx/qh
+  per unit) + itab gathers; CUDA streams u64 weights from flat sec4.
+- Next structural candidate: flat sec4 (single buffer, u32/u64 weight
+  loads) -- large refactor of loader+all MoE kernels. Or type-specialized
+  reg kernels (IQ2 branch regs). Decode cm_m1 (26.5 tps) vs CUDA 41.9.
