@@ -3056,3 +3056,8 @@ Slice 4: prefill M>1 (block attn + q8row GEMM batch) + real-text tokenizer path.
 ## 2026-12-10 slice-2 composed-harness proof + REORG batches 1-4
 - Composed harness (real engine ink_moe_gu_situ.spv -> ink_moe_dn.spv, blk.0 e0 rows 0+1, 4 tokens): h_act exact all tokens, dn y0 exact. An apparent y1 mismatch was MY python Q2_0 oracle bug (&3-1 parsed as &2); fixed oracle matches. Native kernels correct composed; in-engine blk0-only RMS 1.24/agree14/16 remains (trajectory vs kernel still open).
 - REORG: see REORG.md. B1 hygiene (.o litter, strays). B2 include/wubu_common.h (F16C-bit-exact verified 65536 halfs + 2M floats); converted now_s x2, f16/f32 in kv_q8 (subnormal bugfix) + tensor_store (RNE), fnv1a kvfs/poincare_kv. B3 legacy engines -> legacy/inkling2-cpu/ (git mv, Makefile swept, inkling_gen oracle bit-identical). B4 756 unreferenced tools/*.c -> tools/archived/probes/. bench_e2e.c pre-existing bit-rot documented in REORG.md.
+
+## 2026-12-10 slice-2 DONE: exact native IQ1_S/Q2_0, dn pair-stride bug (strata-vk c5a97ed)
+- Composed harness (real situ.spv->dn.spv, blk.0 e5 rows0-7, 4 tokens): h exact, y0 exact, y7 wrong. Row-shift pattern (gpu r3=exp r2, r5=exp r3...) proved gguf_w2 r0b advanced 1 row/pair; rp is a PAIR (sk_w2 pair stride 9*SB). Fix rp*2*rowb -> maxdiff 7.8e-9.
+- All-native dump vs legacy (+21 vocab shift): RMS k0 2.682 -> 0.806, beats S4 baseline 0.878; agree 12/16 (same k3/k6 flips as S4 + k5). Default ON for gu19/dn42 (768 experts); INK_VK_FORCE_SK_TRANSCODE=1 escape verified (gguf=0, S4 restored); src==spv identical; brain delegate GEN_TEXT Paris. rc0.
+- Remaining slice-2 gap: other layers (IQ2_*) still SK-requantized; trunk BF16/Q8 diff dominates remaining RMS. Next: IQ2_XXS/XS exact kernels or S6_K if cap raised.
