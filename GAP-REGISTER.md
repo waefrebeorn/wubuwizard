@@ -3009,3 +3009,7 @@ Slice 4: prefill M>1 (block attn + q8row GEMM batch) + real-text tokenizer path.
 - On correct force-SK base doorbell HELPS (was neutral 21.5 vs 21.9 on broken zero-expert base): @512/128 63.8/11.7 vs 56.6/10.6; @256/32 57.9/11.7 vs 51.0/10.6. Default-on with pool, INK_VK_DOORBELL=0 escape. Verified default 56.8/11.9 @256/32 fp dc8d619c8931894f.
 - Adapt-pool already default-on with pool (INK_VK_ADAPT_POOL=1 test duplicated default; door+adapt 65.1 vs door 63.8 = noise).
 - Current default stack @512/128: prefill ~64 ppts, decode ~11.7 tps. Residency ceiling: pool uncappable past ~4.1GiB on 8GB (free0 7.58 - sec1 BF16 ~2.9GiB - reserve) AND u32 cap <4GiB binds first. Next structural: multi-chunk pool + trunk BF16->Q8_ROW transcode (frees 1.8GiB) => ~1470 experts possible. Decode situ GU dequant remains #1 kernel.
+
+## 2026-12-10 SK GEMM tile-64 REJECTED (strata-vk, reverted uncommitted)
+- Widened gu tile 32->64 rows (ws[128][32], ag/au[8]) + dn tile 64->128 rows (acc[16]), runner grid.x 36->18: CORRECT fingerprints (@256 dc8d619c8931894f, @512 fc3360554fb0b023) but @512/32 prefill 57.9/59.1 vs 65.0 baseline (-9..-11%, 2 samples). Reverted from backups; tree clean. Lesson: bigger tiles hurt occupancy/shared here (ws 16KB + xs + barriers per tile; 256-thread WG with 128-row staging = 2 iters, register pressure acc[16]).
+- User pivot: "this speed is that strata or wubuwizard? fixing wubuwizard?" — strata-vk speeds above are Strata-fork, NOT wubuwizard. Pivot to wubuwizard (brain engine) next per original directive.
