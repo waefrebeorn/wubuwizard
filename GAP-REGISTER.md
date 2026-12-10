@@ -3061,3 +3061,8 @@ Slice 4: prefill M>1 (block attn + q8row GEMM batch) + real-text tokenizer path.
 - Composed harness (real situ.spv->dn.spv, blk.0 e5 rows0-7, 4 tokens): h exact, y0 exact, y7 wrong. Row-shift pattern (gpu r3=exp r2, r5=exp r3...) proved gguf_w2 r0b advanced 1 row/pair; rp is a PAIR (sk_w2 pair stride 9*SB). Fix rp*2*rowb -> maxdiff 7.8e-9.
 - All-native dump vs legacy (+21 vocab shift): RMS k0 2.682 -> 0.806, beats S4 baseline 0.878; agree 12/16 (same k3/k6 flips as S4 + k5). Default ON for gu19/dn42 (768 experts); INK_VK_FORCE_SK_TRANSCODE=1 escape verified (gguf=0, S4 restored); src==spv identical; brain delegate GEN_TEXT Paris. rc0.
 - Remaining slice-2 gap: other layers (IQ2_*) still SK-requantized; trunk BF16/Q8 diff dominates remaining RMS. Next: IQ2_XXS/XS exact kernels or S6_K if cap raised.
+
+## 2026-12-10 slice-2b DONE: exact IQ2_XXS gu (strata-vk 82ac692)
+- gguf_w13_iq2 in ink_moe_gu_situ.comp (66B blocks, db=d*(0.5+topnib)*0.25, 256-grid LO/HI, ksigns). Python decode bit-exact vs strata dequant_row; isolated exact 1e-7; composed (real spv pair) exact on blk7 e0 + blk13 arena body (2e-8). All 128 blk13 bodies byte-match GGUF (arena range dump vs independent extraction). Manual-extraction trap: expert stride = 1368576 (594*2304), NOT 1369088 — my earlier e>0 rows were drifted garbage; loader unaffected.
+- Gate widened gu16/dn42 (blk 7,12,13,14) -> 1280 native experts. blk7/12 improve RMS at every k (14/16 subset); blk13/14 alone mixed but exact in isolation -> downstream interaction noise, NOT a bug. Keep exact-default.
+- Remaining SK layers: blk5,7? no—blk5 IQ2_XXS/dn40, blk8 IQ2_XXS/dn40 (NVFP4 dn), blk9-11,15,17,18,22 IQ2_XS, blk16,19,20,21,23 IQ2_S. Next slices: IQ2_XS gu, NVFP4 dn, IQ2_S gu (same harness method).
