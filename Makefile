@@ -1031,7 +1031,7 @@ test_goal_resample: tools/tests/test_goal_resample.c src/wubu_goal_resample.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-01: runtime per-type vec_dot table + multi-row GEMV.
-test_eg01_vecdot: tools/tests/test_eg01_vecdot.c src/quant/wubu_vecdot_dispatch.c src/quant/quantized_dot_generic.c
+test_eg01_vecdot: tools/tests/test_eg01_vecdot.c src/quant/wubu_vecdot_dispatch.c src/quant/quantized_dot_generic.c src/quant/wubu_vecdot_iq4xs.c src/quant/gguf_reader.c src/quant/wubu_iq_c11.o src/quant/dequant_iq2_xxs.c src/wubu_wall.c src/quant/wubu_dequant_fp4.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-13: pre-tokenizer family registry + NFC fallback.
@@ -1170,7 +1170,7 @@ test_eg44_indexer: tools/tests/test_eg44_indexer.c src/wubu_sparse_indexer.c
 test_eg115_cuda_matvec: tools/tests/test_eg115_cuda_matvec.c src/quant/wubu_vecdot_iq.c src/quant/wubu_vecdot_q3_k.c src/quant/wubu_vecdot_q4_0.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/wubu_dequant_fp4.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_eg116_iq4xs: tools/tests/test_eg116_iq4xs.c src/quant/wubu_vecdot_iq4xs.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/wubu_dequant_fp4.c
+test_eg116_iq4xs: tools/tests/test_eg116_iq4xs.c src/quant/wubu_vecdot_iq4xs.c src/quant/gguf_reader.c src/quant/wubu_iq_c11.o src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/wubu_dequant_fp4.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 test_eg117_iq2xs: tools/tests/test_eg117_iq2xs.c src/quant/wubu_vecdot_iq2xs.c src/quant/wubu_vecdot_iq2xs_kernels.c src/quant/wubu_iq_c11.c src/quant/gguf_reader.c src/quant/quantized_dot_generic.c src/wubu_wall.c src/quant/wubu_dequant_fp4.c

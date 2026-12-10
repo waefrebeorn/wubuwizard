@@ -600,7 +600,6 @@ void q6_K_vec_dot(int n, float *s, size_t bs, const void *vx, size_t bx, const v
 #pragma pack(push, 1)
 typedef struct { uint16_t d; uint16_t qs[WUBU_QK_K/8]; } block_iq2_xxs;
 typedef struct { uint16_t d; uint8_t qs[3*WUBU_QK_K/8]; } block_iq3_xxs;
-typedef struct { uint16_t d; uint16_t scales_h; uint8_t scales_l[WUBU_QK_K/64]; uint8_t qs[WUBU_QK_K/2]; } block_iq4_xs;
 #pragma pack(pop)
 // GGML_TABLE_BEGIN macro creates static const arrays
 #undef GGML_TABLE_BEGIN
@@ -898,51 +897,6 @@ void ggml_vec_dot_iq3_xxs_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs
 }
 
 
-void ggml_vec_dot_iq4_xs_q8_K_generic(int n, float * GGML_RESTRICT s, size_t bs, const void * GGML_RESTRICT vx, size_t bx, const void * GGML_RESTRICT vy, size_t by, int nrc) {
-    assert(nrc == 1);
-    UNUSED(nrc);
-    UNUSED(bx);
-    UNUSED(by);
-    UNUSED(bs);
-    assert(n % WUBU_QK_K == 0);
-
-    const block_iq4_xs * GGML_RESTRICT x = vx;
-    const block_q8_K   * GGML_RESTRICT y = vy;
-
-    const int nb = n / WUBU_QK_K;
-
-    float sumf = 0;
-    for (int ibl = 0; ibl < nb; ++ibl) {
-        const float d4d8 = GGML_CPU_FP16_TO_FP32(x[ibl].d) * y[ibl].d;
-        uint16_t h = x[ibl].scales_h;
-        const uint8_t * qs = x[ibl].qs;
-        const int8_t  * q8 = y[ibl].qs;
-        for (int ib = 0; ib < WUBU_QK_K/32; ib += 2) {
-            const uint8_t ls1 = (x[ibl].scales_l[ib/2] & 0xf) | ((h << 4) & 0x30);
-            const uint8_t ls2 = (x[ibl].scales_l[ib/2] >>  4) | ((h << 2) & 0x30);
-            h >>= 4;
-            const float d1 = d4d8*(ls1 - 32);
-            const float d2 = d4d8*(ls2 - 32);
-            int sumi1 = 0, sumi2 = 0;
-            for (int j = 0; j < 16; ++j) {
-                sumi1 += q8[j+ 0] * kvalues_iq4nl[qs[j] & 0xf];
-                sumi2 += q8[j+16] * kvalues_iq4nl[qs[j] >>  4];
-            }
-            sumf += d1 * (sumi1 + sumi2);
-            qs += 16;
-            q8 += 32;
-            sumi1 = sumi2 = 0;
-            for (int j = 0; j < 16; ++j) {
-                sumi1 += q8[j+ 0] * kvalues_iq4nl[qs[j] & 0xf];
-                sumi2 += q8[j+16] * kvalues_iq4nl[qs[j] >>  4];
-            }
-            sumf += d2 * (sumi1 + sumi2);
-            qs += 16;
-            q8 += 32;
-        }
-    }
-    *s = sumf;
-}
 
 
 // IQ wrapper functions
@@ -960,16 +914,10 @@ void iq3_xxs_vec_dot(int n, float *s, size_t bs, const void *vx, size_t bx, cons
     ggml_vec_dot_iq3_xxs_q8_K_generic(n, s, bs, vx, bx, vy, by, nrc);
 #endif
 }
-void iq4_xs_vec_dot(int n, float *s, size_t bs, const void *vx, size_t bx, const void *vy, size_t by, int nrc) {
-    /* IQ4_XS has a different block layout (block_iq4_xs: d, scales_h,
-     * scales_l, qs) from Q4_K (block_q4_K: d, dmin, scales, qs), so it cannot
-     * share the Q4_K SIMD path. The generic path applies the scale ONCE
-     * at the reduction boundary (int32 accumulator, single dequant) — no
-     * per-element F32 materialization. With the Theory/08 aligned geometry
-     * (input dim always div-256), the generic path is still correct and
-     * branch-free; a dedicated IQ4_XS AVX2 kernel is future work. */
-    ggml_vec_dot_iq4_xs_q8_K_generic(n, s, bs, vx, bx, vy, by, nrc);
-}
+/* IQ4_XS ggml-style dot: single owner is wubu_vecdot_iq4xs.c
+ * (wubu_vec_dot_iq4_xs_q8_k_vd, AVX2). The scalar generic copy and
+ * iq4_xs_vec_dot wrapper were deleted 2026-12-10 (REORG item 2);
+ * wubu_vecdot_dispatch.c and quantized_matmul.c both route there. */
 
 // ========================================================================
 // SSE4.1 Q6_K vec_dot (signed × signed)

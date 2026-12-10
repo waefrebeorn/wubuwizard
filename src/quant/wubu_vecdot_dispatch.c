@@ -26,8 +26,8 @@ extern void iq2_xxs_vec_dot(int n, float *s, size_t bs, const void *vx, size_t b
                             const void *vy, size_t by, int nrc);
 extern void iq3_xxs_vec_dot(int n, float *s, size_t bs, const void *vx, size_t bx,
                             const void *vy, size_t by, int nrc);
-extern void iq4_xs_vec_dot(int n, float *s, size_t bs, const void *vx, size_t bx,
-                           const void *vy, size_t by, int nrc);
+extern void wubu_vec_dot_iq4_xs_q8_k_vd(int n, float *s, size_t bs, const void *vx, size_t bx,
+                                        const void *vy, size_t by, int nrc);
 
 static const wubu_vecdot_entry_t kTable[] = {
     { GGML_TYPE_Q4_K,   "Q4_K",   q4_K_vec_dot,   1 },
@@ -36,7 +36,7 @@ static const wubu_vecdot_entry_t kTable[] = {
     { GGML_TYPE_Q8_0,   "Q8_0",   q8_0_vec_dot,   1 },
     { GGML_TYPE_IQ2_XXS,"IQ2_XXS",iq2_xxs_vec_dot,1 },
     { GGML_TYPE_IQ3_XXS,"IQ3_XXS",iq3_xxs_vec_dot,1 },
-    { GGML_TYPE_IQ4_XS, "IQ4_XS", iq4_xs_vec_dot, 1 },
+    { GGML_TYPE_IQ4_XS, "IQ4_XS", wubu_vec_dot_iq4_xs_q8_k_vd, 1 }, /* per-format AVX2 owner (wubu_vecdot_iq4xs.c); generic scalar copy deleted 2026-12-10 */
 };
 
 const wubu_vecdot_entry_t *wubu_vecdot_lookup(int ggml_type) {

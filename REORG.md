@@ -138,6 +138,16 @@ tools/agent_gauntlet/, tools/repodoc/, tools/vault/ already existed.
    generic.c dispatch) vs wubu_q8_f32_dot* (Q8xf32 exact lane,
    wubu_q8_dot.c). gguf_dequantize switch is now fully row-dispatched
    (only F16/BF16 conversions remain inline, appropriately).
+   IQ4_XS dot DONE 2026-12-10: three ggml-style implementations existed
+   (generic scalar in quantized_dot_generic.c, per-format AVX2 in
+   wubu_vecdot_iq4xs.c, one-shot in wubu_vecdot_iq4_xs.c). Dispatch table
+   rewired generic->AVX2 vd (quantized_matmul already used it); generic
+   ggml_vec_dot_iq4_xs_q8_K_generic + wrapper + block typedef deleted.
+   Gates: test_eg116_iq4xs PASS (3.87e-06), test_eg01_vecdot PASS err=0.
+   One-shot wubu_vec_dot_iq4_xs_q8_K kept (CUDA-bridge API, eg121/122).
+   Dot census otherwise clean: Q4_K/Q5_K/Q6_K/Q8_0/IQ2_XXS/IQ3_XXS sole
+   owner quantized_dot_generic.c; Q4_0/Q3_K/IQ2_XS/IQ2_S/IQ3_S sole
+   per-format files; wubu_iq_c11.c rows API is a distinct shape.
 3. DONE (main classes) 2026-12-10: **tools/ referenced 396**: grouped
    test_*/bench_*/infer_*/train_*/gen_* into tools/{tests,bench,infer,
    train,gen}/ (327 programs, Makefile paths + run_test.sh updated;
