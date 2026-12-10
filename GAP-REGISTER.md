@@ -3539,3 +3539,14 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   dump: scale staging loop covered 256/576 entries (tokens 4-7 garbage).
 - Next candidates same pattern: dn_reg shared staging; IQ2_XXS reg branch
   reads global acts too -- shared staging may make it routable.
+
+## 2026-12-10 slice3m dn_reg shared act staging KEPT (603 ms)
+- Cooperative staging (2592 words + 288 scales/chunk): dn_reg 999 -> 603 ms
+  (2.45x situ share ~1479). Bench REG+DNREG fp `171bb79dc8e18503` = known
+  lossy class, unchanged. Prefill 71.4 ppts.
+- Dump-ref + DNREG garbage is PRE-EXISTING (committed global dn_reg gives
+  byte-identical garbage dumps): dump mode incompatible with dn staging,
+  bench path is the valid DNREG surface. gu shared verified clean at
+  M=147/512 dumps (garbage 0, argmax 146/147 class).
+- Self-caught pre-compile: flat-load indexing must be over the whole
+  2592-word space, not per-token ranges (scalars loop would be empty i>=1).

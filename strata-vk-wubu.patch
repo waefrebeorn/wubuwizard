@@ -3904,10 +3904,10 @@ index 0000000..f1b6ff8
 Binary files /dev/null and b/engine/vulkan/shaders/inkling2/ink_moe_dn_gemm.spv differ
 diff --git a/engine/vulkan/shaders/inkling2/ink_moe_dn_reg.comp b/engine/vulkan/shaders/inkling2/ink_moe_dn_reg.comp
 new file mode 100644
-index 0000000..9ecd97d
+index 0000000..487e0eb
 --- /dev/null
 +++ b/engine/vulkan/shaders/inkling2/ink_moe_dn_reg.comp
-@@ -0,0 +1,96 @@
+@@ -0,0 +1,114 @@
 +// ink_moe_dn_reg.comp - slice3m register-reuse down projection (Q2_0 only).
 +// grid (144, n_uniq) indirect like situ dn, 256 threads (8 subgroups = 8 row pairs).
 +// h activations Q8_1_G32-staged (binding 10). Q2_0 codes are int8-native:
@@ -3922,6 +3922,9 @@ index 0000000..9ecd97d
 +layout(set=0, binding=7) readonly buffer Meta { uint meta[]; };
 +layout(set=0, binding=9) writeonly buffer YP { float y_pairs[]; };
 +layout(set=0, binding=10) readonly buffer ActB { uint act[]; };
++// Cooperative act staging (slice3m): chunk h-acts in shared (gu_reg win pattern).
++shared uint sh_act[8 * 324];
++shared float sh_ad[8 * 36];
 +
 +int sx8(uint b) { int v = int(b); return v < 128 ? v : v - 256; }
 +ivec4 i8x4(uint w) {
@@ -3970,6 +3973,22 @@ index 0000000..9ecd97d
 +            pid[i] = i < mm ? uint(pair_list[off + t0 + i]) : 0u;
 +            a0[i] = 0.0; a1[i] = 0.0;
 +        }
++        {
++            barrier();
++            const uint tid256 = gl_LocalInvocationIndex;
++            for (uint idx = tid256; idx < 2592u; idx += 256u) {
++                const uint i = idx / 324u;
++                const uint rem = idx % 324u;
++                const uint qb2 = rem / 9u;
++                const uint w = rem % 9u;
++                sh_act[idx] = (int(i) < mm) ? act[(pid[i] * 36u + qb2) * 9u + w] : 0u;
++            }
++            for (uint sidx = tid256; sidx < 288u; sidx += 256u) {
++                const uint i = sidx / 36u;
++                sh_ad[sidx] = (int(i) < mm) ? uintBitsToFloat(act[(pid[i] * 36u + sidx % 36u) * 9u]) : 0.0;
++            }
++            barrier();
++        }
 +        for (uint qb = sub; qb < 36u; qb += 8u) {
 +            const uint b00 = r0b + qb * 18u;
 +            const uint b01 = r1b + qb * 18u;
@@ -3980,10 +3999,9 @@ index 0000000..9ecd97d
 +            q2expand(uint(S4B(c, b01 + 2u + l4 * 2u)) | (uint(S4B(c, b01 + 3u + l4 * 2u)) << 8), uw0, uw1);
 +            for (int i = 0; i < 8; ++i) {
 +                if (i >= mm) break;
-+                const uint ab = (pid[i] * 36u + qb) * 9u;
-+                const float ad = uintBitsToFloat(act[ab]);
-+                const uint xa0w = act[ab + 1u + l4 * 2u];
-+                const uint xa1w = act[ab + 2u + l4 * 2u];
++                const float ad = sh_ad[i * 36 + int(qb)];
++                const uint xa0w = sh_act[i * 324 + int(qb) * 9 + 1 + int(l4) * 2];
++                const uint xa1w = sh_act[i * 324 + int(qb) * 9 + 2 + int(l4) * 2];
 +                const int xsum = dotPacked4x8EXT(0x01010101, int(xa0w)) + dotPacked4x8EXT(0x01010101, int(xa1w));
 +                const int is0 = dotPacked4x8EXT(int(cw0), int(xa0w)) + dotPacked4x8EXT(int(cw1), int(xa1w)) - xsum;
 +                const int is1 = dotPacked4x8EXT(int(uw0), int(xa0w)) + dotPacked4x8EXT(int(uw1), int(xa1w)) - xsum;
@@ -4006,7 +4024,7 @@ index 0000000..9ecd97d
 +}
 diff --git a/engine/vulkan/shaders/inkling2/ink_moe_dn_reg.spv b/engine/vulkan/shaders/inkling2/ink_moe_dn_reg.spv
 new file mode 100644
-index 0000000..b812b33
+index 0000000..043862a
 Binary files /dev/null and b/engine/vulkan/shaders/inkling2/ink_moe_dn_reg.spv differ
 diff --git a/engine/vulkan/shaders/inkling2/ink_moe_dn_skgemm.comp b/engine/vulkan/shaders/inkling2/ink_moe_dn_skgemm.comp
 new file mode 100644
