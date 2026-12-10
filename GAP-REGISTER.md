@@ -3419,3 +3419,22 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   gu_cm_m1 K32 + barrier-2, relpos packed-half, mix_norm full fusion.
   Kept: wait_keep harvest, MoE cm_m1 decode, attn_res_mix fusion,
   register-cache in ctrl_fuse_norm/ctrl_cat_rms/attn_res_mix_norm/rms_norm.
+
+## 2026-12-10 CUDA COMPARATOR ALIVE (closes "blocked: .strata conversion")
+- Build: unified main + CUDA backend plugin (`-DSTRATA_ENABLE_CUDA=ON
+  -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc -DSTRATA_INK_CUDA_ARCHS=120`,
+  build dir /tmp/svk-cuda-build2). The legacy ink_cuda_main.cu loader is
+  .strata-only (InkCudaModel::load rd.open) -- the GGUF path is the backend
+  `load_from_model_file` via InkManifest magic sniff. Run with
+  LD_LIBRARY_PATH=/usr/local/cuda/lib64.
+- Numbers on /tmp/M (IQ2_XXS GGUF, RTX 5050): bench512/gen32 CUDA default
+  **prefill 577.9 ppts, decode 37.8 tps, fp `dcdceeecad81cc8c` -- BIT-IDENTICAL
+  to Vulkan situ default.** --turbo: 593.6/38.1 same fp. Prompt32/gen128:
+  decode 41.9 tps.
+- Meaning: exactness at 9x situ prefill speed exists (CUDA TC kernels keep
+  fp32-class accumulation without token divergence). Vulkan CM-on (228 ppts)
+  is 39% of CUDA-exact; situ 63.3 is 11%. The 775/104.7 warm quote exceeds
+  even CUDA-default here (578/38) -- likely warm-cache/drafter or other-card.
+- NEXT CANDIDATE (slice3m): exact-class Vulkan via int8 coopmat (device
+  exposes int8->int32 M16N16K32) or fp32-staged split-K MMA -- investigate
+  how CUDA `sxn.exact` kernels accumulate (ink_cuda_backend.cu sm120_cfg).
