@@ -107,4 +107,106 @@ extern size_t g_q20_arena_bytes;
 extern int g_up_fault;
 extern pthread_mutex_t g_cache_mtx;   /* residency cache mutex (arena leaf def) */
 
+
+/* ---- leaf 3 (ctx): slot/ctx types, shared decls ---- */
+#define VK_LANE_MAX_EXPS  8              /* experts visited per layer-visit */
+#define VK_LANE_MAX_OUT   (4u * 1024u * 1024u)
+#define VK_LANE_MAX_IN    (16 * 1024)
+#define VK_LANE_CACHE     512
+#define VK_LANE_ROWS_WG_NV4 4
+#define VK_LANE_ROWS_WG   8
+#define VK_LANE_CONV_WG    256
+#define VK_LANE_POS_SHARE 8
+#define VK_LANE_MAX_ENTRIES (VK_LANE_MAX_EXPS * VK_LANE_MAX_POS)
+#ifndef VK_MULTI_MAX
+#define VK_MULTI_MAX 64
+#endif
+
+typedef struct {
+    const char *name;      /* for diagnostics: a mismatch names the format, not just a number */
+    int ty;                /* the ggml type whose geometry this slot uses: bytes and elements come from gguf_reader */
+    int words;             /* push-constant words the kernel reads: the layout MUST cover the max of these */
+    int rows_wg;           /* rows per workgroup: MUST match ROWS_PER_WG in this row's shader, and drives the dispatch grid */
+    const char *spv;       /* single-position kernel */
+    const char *spv_np;    /* multi-position kernel, NULL when the format has none yet */
+} iq_slot_t;
+
+extern const iq_slot_t iq_slots[];
+typedef struct { VkBuffer b; VkDeviceMemory m; void *map; size_t cap; } stage_slot_t;
+typedef struct iq_ctx {
+    VkCommandPool pool; VkCommandBuffer cb; VkFence fence; VkDescriptorPool dpool;
+    VkBuffer act, acts, dact, dacts, out, expo;
+    VkDeviceMemory actm, actsm, dactm, dactsm, outm, expom;
+    VkCommandBuffer cb_dn; VkFence fence2;   /* split-submit chain: dn leg CB/fence */
+    VkBuffer gu_stage, dxq;      /* chain-only: gate_up output staging + act output/down input (f32) */
+    VkBuffer expo_dn; VkDeviceMemory expo_dnm; uint32_t *expo_dn_map;   /* down-only expo table (gate expo lives in cx->expo) */
+    VkBuffer dng_w, dng_ws; VkDeviceMemory dng_wm, dng_wsm; size_t dng_cap;   /* device gather of resident dn slabs */
+    VkBuffer gug_w, gug_ws; VkDeviceMemory gug_wm, gug_wsm; size_t gug_cap, gug_scap;   /* gather-mode visit buffers (iq_begin_inner) */
+    entry *gat[64]; int gat_n;   /* slab entries pinned for the in-flight gathered visit */
+    uint64_t gat_gen;   /* bumped when the gather buffers realloc: invalidates the fake entry's cached set */
+    VkDeviceMemory gusm, dxqm;
+    VkDescriptorSet act_ds;      /* act kernel set over THIS ctx's buffers (from the arena pool: never reset) */
+    VkQueryPool tsq;             /* chain-leg timestamps (IN2_CHAIN_TS) */
+    struct { int64_t id; VkDescriptorSet ds; uint64_t gen; } qsets[64];   /* down-contract sets, keyed like sets[] */
+    int nqsets;
+    VkDescriptorSet qds_slot[VK_LANE_MAX_EXPS];   /* persistent chain down sets per expert slot (2026-12-09) */
+    int64_t qds_slot_id[VK_LANE_MAX_EXPS]; uint64_t qds_slot_gen[VK_LANE_MAX_EXPS];
+    VkBuffer qds_slot_w[VK_LANE_MAX_EXPS]; int qds_slot_gather[VK_LANE_MAX_EXPS];
+    float *act_map; float *acts_map; float *out_map; uint32_t *expo_map;
+    long pending;
+    entry *pinned;   /* residency entry pinned for the in-flight submission (NULL when none) */
+    struct { int64_t id; VkDescriptorSet ds; uint64_t gen; } sets[512];   /* keyed by tensor id+gen: entry ADDRESSES move under eviction compaction */
+    int nsets;
+} iq_ctx_t;
+
+extern _Thread_local iq_ctx_t *g_iq_ctx;
+typedef struct mv_ctx {
+    VkCommandPool pool; VkCommandBuffer cb; VkFence fence; VkDescriptorPool dpool;
+    VkBuffer act, sx, out; VkDeviceMemory actm, sxm, outm;
+    float *act_map, *sx_map, *out_map;
+    size_t out_cap;   /* floats */
+    struct { int64_t id; VkDescriptorSet ds; uint64_t gen; } sets[512];
+    int nsets;
+    /* Deferred recording (wubu_vk_bt_defer_*): several bt calls record into cx->cb back-to-back
+     * (own act/sx/out slices via pc.xbase/ybase), ONE submit+wait at collect. */
+    int deferring;
+    size_t def_act, def_sx, def_out;
+    struct { float *y; size_t off, n; } def_pend[16];
+    int def_n;
+} mv_ctx_t;
+
+VkShaderModule load_spv(const char *path);
+extern pthread_mutex_t g_iq_submit_mtx;
+extern double g_gap_total_s; extern long g_gap_n; extern double g_gap_last_s; extern int g_gap_on;
+extern double g_gap2_total_s; extern long g_gap2_n;
+void iq_ctx_destroy(iq_ctx_t *cx);
+int mv_ctx_reserve_out(mv_ctx_t *cx, size_t need_floats);
+VkDescriptorSet mv_ctx_ds(const entry *e, mv_ctx_t *cx);
+void write_set_guact_ctx(VkDescriptorSet ds, VkBuffer w, VkBuffer ws, const iq_ctx_t *cx);
+void write_set_g_ctx(VkDescriptorSet ds, VkBuffer w, VkBuffer ws, const iq_ctx_t *cx);
+VkDescriptorSet iq_ctx_ds(const entry *e, iq_ctx_t *cx);
+void up_flush(void);
+void up_drain(void);
+int stage_begin(size_t wbytes, size_t sbytes,                        VkBuffer *sw, VkDeviceMemory *swm, void **swm_map,                        VkBuffer *sws, VkDeviceMemory *swsm, void **swsm_map);
+void stage_abort(VkBuffer sw, VkDeviceMemory swm, VkBuffer sws, VkDeviceMemory swsm, size_t wcap, size_t scap);
+int entry_alloc_buffers(entry *e, int ty, size_t wbytes, size_t sbytes, int pool, int scratch);
+void write_set_q(VkDescriptorSet ds, VkBuffer w, VkBuffer ws);
+void write_set_g(VkDescriptorSet ds, VkBuffer w, VkBuffer ws);
+void write_set_g_dxq(VkDescriptorSet ds, VkBuffer w, VkBuffer ws);
+VkPipeline pipe_for(int slot);
+VkPipeline pipe_tiled(void);
+VkResult vk_submit_locked(VkSubmitInfo *si, VkFence fence);
+void in2_submit_hist_dump(void);
+void up_stage_free_range(int lo, int hi);
+int stage_pool_pop(stage_slot_t *pool, int *pn, size_t need, VkBuffer *b, VkDeviceMemory *m, void **map);
+void stage_pool_push(stage_slot_t *pool, int *pn, VkBuffer b, VkDeviceMemory m, void *map, size_t cap);
+
+extern _Thread_local mv_ctx_t *g_mv_ctx;
+extern double g_gup_ev, g_gup_st, g_gup_pk, g_gup_fn; extern long g_gup_n;
+extern long g_gather_first_n, g_gather_remiss_n;
+extern long g_pipe_creates, g_pipe_fails, g_spv_fails;
+extern void *g_rn_hist_p[16]; extern long g_rn_hist_n[16];
+extern pthread_mutex_t g_ctx_init_mtx;
+extern unsigned long long g_lru_tick;   /* LRU stamp counter (main-file def) */
+
 #endif
