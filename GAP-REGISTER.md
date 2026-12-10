@@ -2612,3 +2612,12 @@ copies sit un-submitted in staging CB while readers execute). @64 chain_wall: sy
 pack/DMA overlap never materializes because all packs precede the boundary flush, and
 per-slab flush submit overhead (~3827 submits) eats the interleave gain. Default = sync.
 Async drain-path staging pooling skipped: async path is PF-only (off by default), ~zero traffic.
+
+## 2026-12-09 persistent chain down descriptor sets (neutral, kept)
+Chain allocated 8 down sets from L.dp + wrote + freed per visit (~29K pairs/64tok), bypassing
+the cx qsets cache (per-slot act/out offsets break id+gen keying). Now: persistent per-slot sets
+in iq_ctx (cx->qds_slot[8], keyed id+gen+buffer+gatherflag; rewritten only on key change;
+invalidated at both iq_ctx_ds pool resets next to nqsets). Safe: visits synchronous per thread.
+Measured NEUTRAL @64 (chain_wall 5.42 vs 5.40) and @512 (6.64 vs 6.63 tok/s) -- this driver's
+descriptor alloc from a warm pool freelist is cheap; kept for churn/variance removal.
+gate_up GUACT set (env-only path) still per-visit -- off by default, untouched.

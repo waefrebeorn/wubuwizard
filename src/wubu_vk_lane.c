@@ -910,6 +910,9 @@ typedef struct iq_ctx {
     VkDescriptorSet act_ds;      /* act kernel set over THIS ctx's buffers (from the arena pool: never reset) */
     struct { int64_t id; VkDescriptorSet ds; uint64_t gen; } qsets[64];   /* down-contract sets, keyed like sets[] */
     int nqsets;
+    VkDescriptorSet qds_slot[VK_LANE_MAX_EXPS];   /* persistent chain down sets per expert slot (2026-12-09) */
+    int64_t qds_slot_id[VK_LANE_MAX_EXPS]; uint64_t qds_slot_gen[VK_LANE_MAX_EXPS];
+    VkBuffer qds_slot_w[VK_LANE_MAX_EXPS]; int qds_slot_gather[VK_LANE_MAX_EXPS];
     float *act_map; float *acts_map; float *out_map; uint32_t *expo_map;
     long pending;
     entry *pinned;   /* residency entry pinned for the in-flight submission (NULL when none) */
@@ -1188,6 +1191,7 @@ static VkDescriptorSet iq_ctx_ds(const entry *e, iq_ctx_t *cx) {
         cx->nsets = 0;
         cx->act_ds = VK_NULL_HANDLE;   /* pool reset kills every set from it, ours included */
         cx->nqsets = 0;
+        for (int i = 0; i < VK_LANE_MAX_EXPS; ++i) { cx->qds_slot[i] = VK_NULL_HANDLE; cx->qds_slot_w[i] = VK_NULL_HANDLE; }
     }
     VkDescriptorSet ds = VK_NULL_HANDLE;
     VkDescriptorSetAllocateInfo dsa = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
@@ -1196,6 +1200,7 @@ static VkDescriptorSet iq_ctx_ds(const entry *e, iq_ctx_t *cx) {
         /* pool is shared (act/qpack draws too): exhaust hits before our own 512-set reset. Reset + retry once. */
         vkResetDescriptorPool(L.dev, cx->dpool, 0);
         cx->nsets = 0; cx->nqsets = 0; cx->act_ds = VK_NULL_HANDLE;
+        for (int i = 0; i < VK_LANE_MAX_EXPS; ++i) { cx->qds_slot[i] = VK_NULL_HANDLE; cx->qds_slot_w[i] = VK_NULL_HANDLE; }
         if (vkAllocateDescriptorSets(L.dev, &dsa, &ds) != VK_SUCCESS) return VK_NULL_HANDLE;
     }
     write_set_g_ctx(ds, e->w, e->ws, cx);
@@ -7620,17 +7625,30 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
     }
     for (int i = 0; i < ned && !dn_bad; ++i) {
         if (use_gather && i > 0) break;   /* gathered: one set over the visit buffer */
-        VkDescriptorSetAllocateInfo dsa = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
-        dsa.descriptorPool = L.dp; dsa.descriptorSetCount = 1; dsa.pSetLayouts = &L.dslg;
-        if (vkAllocateDescriptorSets(L.dev, &dsa, &qds_arr[i]) != VK_SUCCESS) { dn_bad = -11; break; }
-        if (use_gather) write_set_q_ctx(qds_arr[i], cx->dng_w, cx->dng_ws, cx, 0, 0);
-        else write_set_q_ctx(qds_arr[i], eds[i]->w, eds[i]->ws, cx,
-                        (VkDeviceSize) i * (VkDeviceSize) n_act * 4u,
-                        (VkDeviceSize) i * (VkDeviceSize) dn_out * 4u);
+        /* Persistent per-slot sets (2026-12-09): was vkAllocate+write+free x8 per visit (~29K pairs/64tok).
+         * Keyed by (entry id+gen+buffer, gather mode); rewritten only on key change. Safe: visits are
+         * synchronous per thread (cx->pending gate + fence wait), so no in-flight CB reads a stale set. */
+        VkBuffer kw = use_gather ? cx->dng_w : eds[i]->w;
+        const int64_t kid = use_gather ? -1 : eds[i]->id;
+        const uint64_t kgen = use_gather ? 0 : eds[i]->gen;
+        if (cx->qds_slot[i] == VK_NULL_HANDLE || cx->qds_slot_id[i] != kid || cx->qds_slot_gen[i] != kgen ||
+            cx->qds_slot_w[i] != kw || cx->qds_slot_gather[i] != use_gather) {
+            if (cx->qds_slot[i] == VK_NULL_HANDLE) {
+                VkDescriptorSetAllocateInfo dsa = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
+                dsa.descriptorPool = cx->dpool; dsa.descriptorSetCount = 1; dsa.pSetLayouts = &L.dslg;
+                if (vkAllocateDescriptorSets(L.dev, &dsa, &cx->qds_slot[i]) != VK_SUCCESS) { dn_bad = -11; break; }
+            }
+            if (use_gather) write_set_q_ctx(cx->qds_slot[i], cx->dng_w, cx->dng_ws, cx, 0, 0);
+            else write_set_q_ctx(cx->qds_slot[i], eds[i]->w, eds[i]->ws, cx,
+                            (VkDeviceSize) i * (VkDeviceSize) n_act * 4u,
+                            (VkDeviceSize) i * (VkDeviceSize) dn_out * 4u);
+            cx->qds_slot_id[i] = kid; cx->qds_slot_gen[i] = kgen; cx->qds_slot_w[i] = kw; cx->qds_slot_gather[i] = use_gather;
+        }
+        qds_arr[i] = cx->qds_slot[i];
     }
     if (use_gather) for (int i = 0; i < ned; ++i) cx->expo_dn_map[i] = (uint32_t) (i * dn_out);
     if (dn_bad) {
-        for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); if (qds_arr[i]) vkFreeDescriptorSets(L.dev, L.dp, 1, &qds_arr[i]); }
+        for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); /* qds persistent: no free */ }
         return dn_bad;
     }
     cx->expo_dn_map[0] = 0;   /* per-expert dispatch: entry 0 rows start at slab base */
@@ -7643,18 +7661,18 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
     VkCommandBuffer cb = cx->cb;
     if (use_guact) {
         entry *ge = cache_get_pinned(gu_id);
-        if (!ge) { ge = cache_upload_iq(gu_id, gu_rows, ty, gu_rows_total, n_in); if (!ge) { for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); if (qds_arr[i]) vkFreeDescriptorSets(L.dev, L.dp, 1, &qds_arr[i]); } t_iq_hold = 0; return -9; } entry_pin(ge); }
-        else if (ge->ty != ty || ge->n_in != n_in || ge->n_rows != gu_rows_total) { entry_unpin(ge); for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); if (qds_arr[i]) vkFreeDescriptorSets(L.dev, L.dp, 1, &qds_arr[i]); } t_iq_hold = 0; return -9; }
+        if (!ge) { ge = cache_upload_iq(gu_id, gu_rows, ty, gu_rows_total, n_in); if (!ge) { for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); /* qds persistent: no free */ } t_iq_hold = 0; return -9; } entry_pin(ge); }
+        else if (ge->ty != ty || ge->n_in != n_in || ge->n_rows != gu_rows_total) { entry_unpin(ge); for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); /* qds persistent: no free */ } t_iq_hold = 0; return -9; }
         cx->pinned = ge;
         VkPipeline gp = pipe_guact();
-        if (gp == VK_NULL_HANDLE) { entry_unpin(ge); cx->pinned = NULL; for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); if (qds_arr[i]) vkFreeDescriptorSets(L.dev, L.dp, 1, &qds_arr[i]); } t_iq_hold = 0; return -9; }
+        if (gp == VK_NULL_HANDLE) { entry_unpin(ge); cx->pinned = NULL; for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); /* qds persistent: no free */ } t_iq_hold = 0; return -9; }
         memcpy(cx->act_map, x, (size_t) n_in * sizeof(float));   /* F32 activation, one position (chain is decode) */
         for (int k = 0; k < n_exps; ++k) cx->expo_map[k] = (uint32_t) ((size_t) idx[k] * (size_t) n_out);
         VkDescriptorSet gds = VK_NULL_HANDLE;
         {   VkDescriptorSetAllocateInfo dsa = { VK_STRUCTURE_TYPE_DESCRIPTOR_SET_ALLOCATE_INFO };
             dsa.descriptorPool = cx->dpool; dsa.descriptorSetCount = 1; dsa.pSetLayouts = &L.dslg;
             if (vkAllocateDescriptorSets(L.dev, &dsa, &gds) != VK_SUCCESS) gds = VK_NULL_HANDLE; }
-        if (gds == VK_NULL_HANDLE) { entry_unpin(ge); cx->pinned = NULL; for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); if (qds_arr[i]) vkFreeDescriptorSets(L.dev, L.dp, 1, &qds_arr[i]); } t_iq_hold = 0; return -9; }
+        if (gds == VK_NULL_HANDLE) { entry_unpin(ge); cx->pinned = NULL; for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); /* qds persistent: no free */ } t_iq_hold = 0; return -9; }
         write_set_guact_ctx(gds, ge->w, ge->ws, cx);
         vkResetCommandBuffer(cb, 0);
         VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
@@ -7685,7 +7703,7 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
         vkCmdPipelineBarrier(cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT, 0, 1, &mb2, 0, NULL, 0, NULL);
         gds_keep = gds;   /* freed after the fence wait (success tail / submit-fail paths) */
     } else if (!iq_begin_inner(gu_id, gu_rows, ty, gu_rows_total, n_in, idx, NULL, n_exps, 1, n_out, x, 1)) {
-        for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); if (qds_arr[i]) vkFreeDescriptorSets(L.dev, L.dp, 1, &qds_arr[i]); }
+        for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); /* qds persistent: no free */ }
         t_iq_hold = 0; return -9;
     }
     if (!use_guact) {
@@ -7742,8 +7760,8 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
     ++g_vk_subs;
     up_flush();   /* ASYNC_UP: submit pending slab copies before this CB reads them (queue order) */
     _mt2_tsub = vk_now();
-    if (vk_submit_locked(&si, cx->fence) != VK_SUCCESS) { for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); if (qds_arr[i]) vkFreeDescriptorSets(L.dev, L.dp, 1, &qds_arr[i]); } if (gds_keep) vkFreeDescriptorSets(L.dev, cx->dpool, 1, &gds_keep); entry_unpin(cx->pinned); cx->pinned = NULL; for (int k = 0; k < cx->gat_n; ++k) entry_unpin(cx->gat[k]); cx->gat_n = 0; t_iq_hold = 0; return -12; }
-    if (vk_counted_wait(L.dev, 1, &cx->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) { for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); if (qds_arr[i]) vkFreeDescriptorSets(L.dev, L.dp, 1, &qds_arr[i]); } if (gds_keep) vkFreeDescriptorSets(L.dev, cx->dpool, 1, &gds_keep); entry_unpin(cx->pinned); cx->pinned = NULL; for (int k = 0; k < cx->gat_n; ++k) entry_unpin(cx->gat[k]); cx->gat_n = 0; t_iq_hold = 0; return -13; }
+    if (vk_submit_locked(&si, cx->fence) != VK_SUCCESS) { for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); /* qds persistent: no free */ } if (gds_keep) vkFreeDescriptorSets(L.dev, cx->dpool, 1, &gds_keep); entry_unpin(cx->pinned); cx->pinned = NULL; for (int k = 0; k < cx->gat_n; ++k) entry_unpin(cx->gat[k]); cx->gat_n = 0; t_iq_hold = 0; return -12; }
+    if (vk_counted_wait(L.dev, 1, &cx->fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) { for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); /* qds persistent: no free */ } if (gds_keep) vkFreeDescriptorSets(L.dev, cx->dpool, 1, &gds_keep); entry_unpin(cx->pinned); cx->pinned = NULL; for (int k = 0; k < cx->gat_n; ++k) entry_unpin(cx->gat[k]); cx->gat_n = 0; t_iq_hold = 0; return -13; }
     { extern double g_mt2_pre, g_mt2_exec; g_mt2_pre += _mt2_tsub - _mt2_t0; g_mt2_exec += vk_now() - _mt2_tsub; } /* MOETIME2 split */
     {   VkMappedMemoryRange mr = { VK_STRUCTURE_TYPE_MAPPED_MEMORY_RANGE };
         mr.memory = cx->outm; mr.offset = 0; mr.size = VK_WHOLE_SIZE;
@@ -7753,7 +7771,7 @@ int wubu_vk_moe_chain(int64_t gu_id, const void *gu_rows, int ty, int gu_rows_to
         fprintf(stderr, "SLABDBG visit=%d ty=%d dnty=%d y0=%.6f y1=%.6f expo0=%u idx0=%d rb=%zu\n",
                 _sd, ty, dn_ty, y_out[0], y_out[1], cx->expo_map[0], idx[0], rb_dn); } }
     L.q_calls++;
-    for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); if (qds_arr[i]) vkFreeDescriptorSets(L.dev, L.dp, 1, &qds_arr[i]); }
+    for (int i = 0; i < ned; ++i) { entry_unpin(eds[i]); /* qds persistent: no free */ }
     if (gds_keep) vkFreeDescriptorSets(L.dev, cx->dpool, 1, &gds_keep);
     entry_unpin(cx->pinned); cx->pinned = NULL; for (int k = 0; k < cx->gat_n; ++k) entry_unpin(cx->gat[k]); cx->gat_n = 0; cx->pending = 0; t_iq_hold = 0;   /* sets freed only after the wait above */
     return 0;
