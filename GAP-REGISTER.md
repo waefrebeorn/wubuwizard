@@ -2566,3 +2566,16 @@ prologue brackets (TSBT/TSNORM) are bound by dispatch sequencing + memory latenc
 graph-barrier drains, not reduction barriers. Kernel-internal micro-opts exhausted here;
 kept (gate-clean, standard pattern). Remaining @64 wall is structural: queue-serial
 uploads at PCIe roofline (driver serializes queues, measured 2 probes) + host pack.
+
+## 2026-12-09 IN2_THREADS=1 serial-visit GPU routes LANDED (was: abort)
+Bug: IN2_THREADS=1 (PARTS attribution knob) diverted MoE visits from the GPU chain to
+the serial fused loop -> in2_matvec_quant_mt nt<=1 -> impl -> ty42/ty40 CPU routes ->
+in2_stinky_die abort (GPU-or-die collision). Backtrace via gdb confirmed site.
+Fix in src/in2_lane.c impl branches, before the CPU EXPERT_Q8 routes:
+- ty42: wubu_vk_q20_group(id=t->file_offset, base=map_ptr(t), rt=dims[1]*dims[2],
+  idx={elem_off/(n_in*n_out)}, 1 expert, f32 acts) -- 0=success convention.
+- ty40: wubu_vk_iq_group(..., ty=40, ...) -- BOOL convention (1=success), unlike q20.
+Verified: THREADS=1 @64 rc=0 CRASH 0; serial-GPU IDS == serial-CPU (ALLOW_STINKY oracle)
+token-for-token over all 69 IDs (parity-exact); default chain path unchanged canonical.
+Note: PARTS tk_* timers only wrap the legacy CPU loop -- all-zero on GPU chain path;
+moe phase split on GPU path still unmeasured (chain wall vs upload/pack inside visit).

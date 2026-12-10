@@ -442,6 +442,24 @@ if (t && t->info && t->info->ggml_type == 19 && n_out > 0 && n_in > 0
                      * sits in front of it. Logit moves 24.5231 -> 24.4701 at n=8 and 23.0697 -> 22.6624 at n=128, argmax unchanged at
                      * both. Enabling by default needs the oracle gate re-run on THIS tree (the 15/15 cited predated the lane work; it has been re-run since: 15/15 on the default, 15/15 with the fused kernel, 15/15
                      * with it disabled, and 93.0 vs 100.6 ms/tok = 1.08x). Steady state is 10.76 tok/s. */
+                    if (!gpu42 && rb42 > 0 && bo42 >= 0) {
+                        /* Vulkan Q2_0 group lane: the CUDA resident symbol above (fn42) is quarantined and
+                         * always NULL, so without this the serial-visit path (IN2_THREADS=1) falls into the
+                         * CPU Q8-act route below and dies at the stinky gate. GPU-or-die: route to the card. */
+                        const unsigned char *base42 = wubu_inkling2_map_ptr(ctx, t);
+                        const int64_t ne42 = (t->info->n_dims >= 3) ? t->info->dims[2] : 0;
+                        const int64_t rt42 = (t->info->n_dims >= 2) ? t->info->dims[1] * (ne42 > 0 ? ne42 : 1) : 0;
+                        const int e42 = (n_in > 0 && n_out > 0) ? (int)(elem_off / ((int64_t)n_in * n_out)) : 0;
+                        if (base42 && rt42 > 0 && rt42 <= 0x7fffffffLL && e42 >= 0 && (ne42 == 0 || e42 < ne42)) {
+                            const int idx42[1] = { e42 };
+                            const float *xs42[1] = { x };
+                            float *ys42[1] = { y };
+                            if (wubu_vk_q20_group((int64_t)t->file_offset, base42, (int)rt42, n_in, idx42, 1, n_out, xs42, ys42) == 0) {
+                                mv_release(slab42);
+                                return WUBU_INKLING2_OK;
+                            }
+                        }
+                    }
                     if (getenv("IN2_NO_EXPERT_Q8") == NULL) {   /* DEFAULT ON: re-gated on this tree, see the note above */
                         const int nab = (int)(n_in / 32);
                         in2_q8_0_blk *actq = (in2_q8_0_blk *)mv_alloc((size_t)nab * sizeof(in2_q8_0_blk));
@@ -535,6 +553,21 @@ if (t && t->info && t->info->ggml_type == 19 && n_out > 0 && n_in > 0
                      * sits in front of it. Logit moves 24.5231 -> 24.4701 at n=8 and 23.0697 -> 22.6624 at n=128, argmax unchanged at
                      * both. Enabling by default needs the oracle gate re-run on THIS tree (the 15/15 cited predated the lane work; it has been re-run since: 15/15 on the default, 15/15 with the fused kernel, 15/15
                      * with it disabled, and 93.0 vs 100.6 ms/tok = 1.08x). Steady state is 10.76 tok/s. */
+                    if (rb40 > 0 && bo40 >= 0) {
+                        /* Vulkan IQ group lane (ty40 NVFP4 supported: dstride 4): same serial-visit fix as
+                         * the ty42 block above -- without this, IN2_THREADS=1 dies at the stinky gate below. */
+                        const unsigned char *base40 = wubu_inkling2_map_ptr(ctx, t);
+                        const int64_t ne40 = (t->info->n_dims >= 3) ? t->info->dims[2] : 0;
+                        const int64_t rt40 = (t->info->n_dims >= 2) ? t->info->dims[1] * (ne40 > 0 ? ne40 : 1) : 0;
+                        const int e40 = (n_in > 0 && n_out > 0) ? (int)(elem_off / ((int64_t)n_in * n_out)) : 0;
+                        if (base40 && rt40 > 0 && rt40 <= 0x7fffffffLL && e40 >= 0 && (ne40 == 0 || e40 < ne40)) {
+                            const int idx40[1] = { e40 };
+                            if (wubu_vk_iq_group((int64_t)t->file_offset, base40, 40, (int)rt40, n_in, idx40, 1, n_out, x, y)) {   /* bool convention: 1 = computed */
+                                mv_release(slab40);
+                                return WUBU_INKLING2_OK;
+                            }
+                        }
+                    }
                     if (getenv("IN2_NO_EXPERT_Q8") == NULL) {   /* DEFAULT ON: re-gated on this tree, see the note above */
                         const int nab = (int)(n_in / 32);
                         in2_q8_0_blk *actq = (in2_q8_0_blk *)mv_alloc((size_t)nab * sizeof(in2_q8_0_blk));
