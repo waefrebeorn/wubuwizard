@@ -76,8 +76,8 @@ void iq_ctx_destroy(iq_ctx_t *cx) {
 }
 
 pthread_mutex_t g_ctx_init_mtx = PTHREAD_MUTEX_INITIALIZER;   /* first-touch ctx creation serialises (driver segfaults on concurrent buf_make) */
-static iq_ctx_t *iq_ctx_create(void);
-static iq_ctx_t *iq_ctx_get(void) {
+iq_ctx_t *iq_ctx_create(void);
+iq_ctx_t *iq_ctx_get(void) {
     iq_ctx_t *cx = g_iq_ctx;
     if (cx) return cx;
     /* buf_make on an uninitialised device aborts in the driver when an OMP worker touches the lane
@@ -91,7 +91,7 @@ static iq_ctx_t *iq_ctx_get(void) {
     pthread_mutex_unlock(&g_ctx_init_mtx);
     return cx;
 }
-static iq_ctx_t *iq_ctx_create(void) {
+iq_ctx_t *iq_ctx_create(void) {
     iq_ctx_t *cx = (iq_ctx_t *) calloc(1, sizeof(iq_ctx_t));
     if (!cx) return NULL;
     /* Sizing to the iq contract, not the shared buffers': act holds MAX_POS positions of int8 words
@@ -166,7 +166,7 @@ int mv_ctx_reserve_out(mv_ctx_t *cx, size_t need_floats) {
     return 1;
 }
 
-static mv_ctx_t *mv_ctx_get(void) {
+mv_ctx_t *mv_ctx_get(void) {
     mv_ctx_t *cx = g_mv_ctx;
     if (cx) return cx;
     /* First-touch from an OMP thread can race lane init (batch prefill bt calls): buf_make on a NULL
@@ -307,7 +307,7 @@ int find_entry_cb(void *elem, void *user) {
     if (ce->id == ctx->id) { ctx->found = ce; return 1; }   /* nonzero stops the walk */
     return 0;
 }
-static entry *cache_get_inner(int64_t id) {
+entry *cache_get_inner(int64_t id) {
     struct find_ctx { int64_t id; entry *found; } ctx = { id, NULL };
     wb_hive_foreach(&L.cache_hive, find_entry_cb, &ctx);
     if (ctx.found) { ctx.found->lru_tick = ++g_lru_tick; ++ctx.found->hits; }
@@ -400,7 +400,7 @@ int sid_seen_before(int64_t sid) {
     for (int i = 0; i < 64; ++i) { const int k = (int) ((h + i) & ((1 << 16) - 1)); if (!g_seen_sids[k]) { g_seen_sids[k] = sid; return 0; } if (g_seen_sids[k] == sid) return 1; }
     return 1; /* table full: assume seen (remiss) */
 } double g_gu_up_s = 0.0, g_gather_up_s = 0.0; long g_mt2_ty_n[8]; /* cache_get_pinned accounting (GU-leg hunt) */
-static entry *cache_get_pinned(int64_t id) {
+entry *cache_get_pinned(int64_t id) {
     const double _p0 = vk_now(); ++g_pin_n;
     pthread_mutex_lock(&g_cache_mtx);
     entry *e = cache_get_inner(id);
@@ -570,7 +570,7 @@ static uint64_t g_entry_gen; /* global monotonic entry gen (file scope: stage_re
 /* Reserve a cache entry with device buffers for the async-pack worker (2026-12-09):
  * caller holds g_cache_mtx. uploading=-1 sentinel + pk_state=0 until the worker records
  * the copy (stage_finish reserved mode sets the real up-gen, then pk_state=1). */
-static entry *stage_reserve(int64_t id, int ty, int n_rows, int n_in, int nblk, size_t wbytes, size_t sbytes, int pool) {
+entry *stage_reserve(int64_t id, int ty, int n_rows, int n_in, int nblk, size_t wbytes, size_t sbytes, int pool) {
     if (g_up_fault) return NULL;
     entry *e = hive_alloc_entry();
     if (!e) return NULL;
@@ -601,7 +601,7 @@ sfail:
     return NULL;
 }
 
-static entry *stage_finish(int64_t id, int ty, int n_rows, int n_in, int nblk,
+entry *stage_finish(int64_t id, int ty, int n_rows, int n_in, int nblk,
                            VkBuffer sw, VkDeviceMemory swm, VkBuffer sws, VkDeviceMemory swsm,
                            size_t wbytes, size_t sbytes, entry *scratch, int pool, int async, entry *reserved) {
     entry *e = NULL;
@@ -701,14 +701,14 @@ done:
 }
 
 /* Pack one Q8_0 tensor and hand it to the card once. This is the whole DMA budget for a tensor's lifetime. */
-static entry *cache_upload_ex_inner(int64_t id, const void *rows, int ty, int n_rows, int n_in, int nblk, entry *scratch, int pool, int async);
-static entry *cache_upload_ex(int64_t id, const void *rows, int ty, int n_rows, int n_in, int nblk, entry *scratch, int pool) {
+entry *cache_upload_ex_inner(int64_t id, const void *rows, int ty, int n_rows, int n_in, int nblk, entry *scratch, int pool, int async);
+entry *cache_upload_ex(int64_t id, const void *rows, int ty, int n_rows, int n_in, int nblk, entry *scratch, int pool) {
     pthread_mutex_lock(&g_cache_mtx);   /* stage_finish allocates from L.dpg and mutates L.cache: serialized for ALL upload paths */
     entry *e = cache_upload_ex_inner(id, rows, ty, n_rows, n_in, nblk, scratch, pool, 0);
     pthread_mutex_unlock(&g_cache_mtx);
     return e;
 }
-static entry *cache_upload_ex_inner(int64_t id, const void *rows, int ty, int n_rows, int n_in, int nblk, entry *scratch, int pool, int async) {
+entry *cache_upload_ex_inner(int64_t id, const void *rows, int ty, int n_rows, int n_in, int nblk, entry *scratch, int pool, int async) {
     const size_t wpr = (size_t) nblk * 8;                 /* words per row */
     const size_t wbytes = (size_t) n_rows * wpr * 4;
     const size_t sbytes = (size_t) n_rows * (size_t) nblk * 16;
@@ -903,7 +903,7 @@ done:
     return NULL;
 }
 
-static entry *cache_upload(int64_t id, const void *rows, int ty, int n_rows, int n_in, int nblk) {
+entry *cache_upload(int64_t id, const void *rows, int ty, int n_rows, int n_in, int nblk) {
     return cache_upload_ex(id, rows, ty, n_rows, n_in, nblk, NULL, pool_of_ty(ty));
 }
 

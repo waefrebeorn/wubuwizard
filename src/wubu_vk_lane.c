@@ -92,7 +92,7 @@ static int iq_blk_of(int s)   { return (int) gguf_raw_size(iq_slots[s].ty, iq_el
 #define IQ_ROWS_WG(s) (iq_slots[(s)].rows_wg)
 /* Declared here because the pipeline loader reads the slot table long before the helpers below are defined: without a
  * prototype the call is an implicit declaration and the later definition then conflicts with it. */
-static const char *iq_spv_a32(int slot);
+const char *iq_spv_a32(int slot);
 static int iq_a32_ty(int ty);
 static int iq_a32_slot(int slot);
 #define IQ_SPV(s)     (iq_slots[(s)].spv)
@@ -121,7 +121,7 @@ static int iq_slot_m(int ty) {
 
 
 /* f16 -> f32 without pulling in another module: Q8_0 block scales are the only f16 in this path. */
-static float vk_f16(uint16_t h) {
+float vk_f16(uint16_t h) {
     uint32_t sign = (uint32_t) (h & 0x8000u) << 16;
     uint32_t exp  = (h >> 10) & 0x1Fu;
     uint32_t man  = h & 0x3FFu;
@@ -192,7 +192,7 @@ int buf_make(VkDeviceSize bytes, VkBufferUsageFlags usage, VkMemoryPropertyFlags
 /* Paired entry allocation (2026-12-09): ONE vkAllocateMemory backs both entry buffers
  * (w at 0, ws at aligned offset; e->wsm stays NULL). Halves driver alloc calls on the
  * upload hot path (measured 171 us/finish for the pair). Escape: IN2_NO_PAIRALLOC=1. */
-static int buf_make_pair(VkDeviceSize wb, VkDeviceSize sb, VkBufferUsageFlags usage,
+int buf_make_pair(VkDeviceSize wb, VkDeviceSize sb, VkBufferUsageFlags usage,
                          VkBuffer *wbuf, VkDeviceMemory *mem, VkBuffer *sbuf)
 {
     *wbuf = VK_NULL_HANDLE; *sbuf = VK_NULL_HANDLE; *mem = VK_NULL_HANDLE;
@@ -233,7 +233,7 @@ VkShaderModule load_spv(const char *path) {
     return m;
 }
 
-static void write_set(VkDescriptorSet ds, VkBuffer w, VkBuffer ws) {
+void write_set(VkDescriptorSet ds, VkBuffer w, VkBuffer ws) {
     VkDescriptorBufferInfo dbi[5] = {
         { w, 0, VK_WHOLE_SIZE }, { ws, 0, VK_WHOLE_SIZE },
         { L.act, 0, VK_WHOLE_SIZE }, { L.sx, 0, VK_WHOLE_SIZE }, { L.out, 0, VK_WHOLE_SIZE }
@@ -1014,7 +1014,7 @@ static int iq_a32_slot(int slot)
 {
     return slot == 9 || (getenv("IN2_GRP_Q8") == NULL && (slot == 3 || slot == 0 || slot == 1 || slot == 2 || slot == 8 || slot == 6));   /* 3=iq1s, 0=iq2, 1=iq2xs, 2=iq2s, 8=iq3xxs, 6=nvfp4, 9=iq4xs (f32 only) */
 }
-static const char *iq_spv_a32(int slot)
+const char *iq_spv_a32(int slot)
 {
     if (!iq_a32_slot(slot)) return IQ_SPV(slot);
     if (slot == 8) return "shaders/iq3xxs_group_f32.spv";

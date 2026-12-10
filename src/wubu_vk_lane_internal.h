@@ -208,5 +208,18 @@ extern long g_pipe_creates, g_pipe_fails, g_spv_fails;
 extern void *g_rn_hist_p[16]; extern long g_rn_hist_n[16];
 extern pthread_mutex_t g_ctx_init_mtx;
 extern unsigned long long g_lru_tick;   /* LRU stamp counter (main-file def) */
+float vk_f16(uint16_t h);   /* main-file def (preamble helper, shared with leaves) */
+void write_set(VkDescriptorSet ds, VkBuffer w, VkBuffer ws);
+const char *iq_spv_a32(int slot);
 
+entry *cache_get_inner(int64_t id);
+entry *cache_get_pinned(int64_t id);
+entry *stage_reserve(int64_t id, int ty, int n_rows, int n_in, int nblk, size_t wbytes, size_t sbytes, int pool);
+entry *stage_finish(int64_t id, int ty, int n_rows, int n_in, int nblk,                            VkBuffer sw, VkDeviceMemory swm, VkBuffer sws, VkDeviceMemory swsm,                            size_t wbytes, size_t sbytes, entry *scratch, int pool, int async, entry *reserved);
+entry *cache_upload(int64_t id, const void *rows, int ty, int n_rows, int n_in, int nblk);
+entry *cache_upload_ex(int64_t id, const void *rows, int ty, int n_rows, int n_in, int nblk, entry *scratch, int pool);
+iq_ctx_t *iq_ctx_create(void);
+iq_ctx_t *iq_ctx_get(void);
+mv_ctx_t *mv_ctx_get(void);
+int buf_make_pair(VkDeviceSize wb, VkDeviceSize sb, VkBufferUsageFlags usage, VkBuffer *wbuf, VkDeviceMemory *mem, VkBuffer *sbuf);
 #endif
