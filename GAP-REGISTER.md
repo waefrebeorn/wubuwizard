@@ -2646,3 +2646,14 @@ all within noise, GEN canonical each. WG count (288/expert) and lane block-loop 
 constraint; per-expert dispatch ramp + memory latency at ~0.8MB/expert is. Avenue closed;
 canonical SPLIT=4 .spv restored. Remaining dn-leg ideas: union dispatch needs contiguous
 slabs (gather copies measured worse); nothing cheap left here.
+
+## 2026-12-09 router: DLP banks + transposed banks LANDED (GPU 0.739->0.572s @64; @512 6.99)
+Router wall was 251us/call: host side 1.2us (banks hit), GPU-busy 226us/call. Two fixes:
+(1) RV bank buffers DEVICE_LOCAL|HV|COHERENT (was hostmem-only sysmem ~5GB/s): -24% GPU.
+(2) router_t.comp: banks stored TRANSPOSED (W^T) so warp reads consecutive experts;
+gate test_vk_router PASS idx-exact. Transpose alone neutral (0.568 vs 0.560) but kept with DLP.
+Manual 4x load-unroll in router_t measured WORSE (0.99s, register pressure) -- reverted.
+Remaining router cost is 1-WG latency-bound serial dot (128 threads x 2304 iters).
+Future: multi-WG split-K router (dispatch per expert-chunk + reduction) -- bigger build.
+Graph-path router (router.comp + caller buffers in prep spans) NOT transposed -- unmeasured.
+Instrumentation kept: MOETIME2R/RTRSUB/RTRGPU (IN2_MOETIME2), in2_now IN2_PERF-gated.

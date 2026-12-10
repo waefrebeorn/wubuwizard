@@ -4300,7 +4300,7 @@ static int rv_ready(void)
     pli.setLayoutCount = 1; pli.pSetLayouts = &RV.dsl;
     pli.pushConstantRangeCount = 1; pli.pPushConstantRanges = &r;
     if (vkCreatePipelineLayout(L.dev, &pli, NULL, &RV.pl) != VK_SUCCESS) { RV.failed = 1; return 0; }
-    VkShaderModule sh = load_spv("shaders/router.spv");
+    VkShaderModule sh = load_spv("shaders/router_t.spv");   /* transposed banks (2026-12-09) */
     if (sh == VK_NULL_HANDLE) { RV.failed = 1; return 0; }
     VkComputePipelineCreateInfo cpi = { VK_STRUCTURE_TYPE_COMPUTE_PIPELINE_CREATE_INFO };
     cpi.stage.sType = VK_STRUCTURE_TYPE_PIPELINE_SHADER_STAGE_CREATE_INFO;
@@ -4317,8 +4317,16 @@ static int rv_ready(void)
     ai.descriptorPool = RV.pool; ai.descriptorSetCount = 1; ai.pSetLayouts = &RV.dsl;
     if (vkAllocateDescriptorSets(L.dev, &ai, &RV.ds) != VK_SUCCESS) { RV.failed = 1; return 0; }
     const VkMemoryPropertyFlags hp = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
-    if (!buf_make((VkDeviceSize) 8192 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &RV.xb, &RV.xbm, (void **) &RV.xp) ||
-        !buf_make((VkDeviceSize) 48ull * RV_BANKF * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &RV.wb, &RV.wbm, (void **) &RV.wp) ||
+    /* Router banks DEVICE_LOCAL (2026-12-09): host-visible-only picked sysmem (~5 GB/s GPU reads;
+     * router CB measured 226 us/call GPU-busy). DLP|HV|COHERENT via ReBAR keeps host memcpy writes;
+     * fallback to plain hostmem. Escape: IN2_RV_HOSTMEM=1. */
+    const VkMemoryPropertyFlags dlp = getenv("IN2_RV_HOSTMEM") ? hp : (hp | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT);
+    const int okx = buf_make((VkDeviceSize) 8192 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, dlp, 1, &RV.xb, &RV.xbm, (void **) &RV.xp) ||
+                    buf_make((VkDeviceSize) 8192 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &RV.xb, &RV.xbm, (void **) &RV.xp);
+    const int okw = buf_make((VkDeviceSize) 48ull * RV_BANKF * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, dlp, 1, &RV.wb, &RV.wbm, (void **) &RV.wp) ||
+                    buf_make((VkDeviceSize) 48ull * RV_BANKF * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &RV.wb, &RV.wbm, (void **) &RV.wp);
+    if (!okx || !okw ||
+        !buf_make((VkDeviceSize) 256 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &RV.bb, &RV.bbm, (void **) &RV.bp) ||
         !buf_make((VkDeviceSize) 256 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT, hp, 1, &RV.bb, &RV.bbm, (void **) &RV.bp) ||
         !buf_make((VkDeviceSize) 64 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, hp, 1, &RV.ib, &RV.ibm, (void **) &RV.ip) ||
         !buf_make((VkDeviceSize) 64 * 4, VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_TRANSFER_SRC_BIT, hp, 1, &RV.ob, &RV.obm, (void **) &RV.op)) {
@@ -4336,12 +4344,15 @@ static int rv_ready(void)
     RV.ready = 1;
     return 1;
 }
+double g_rtr_s[4]; long g_rtr_n[4]; /* router sub-times: in, submit, wait_incl_submit */
+static VkQueryPool g_rtrq; double g_rtr_gpu = 0.0; long g_rtr_gpun = 0;
 static int wubu_vk_router_inner(const float *x, const float *W, const float *bias, int n_expert, int d_model, int top_k, float scale, int *idx_out, float *w_out)
 {
     g_vk_tag = T_ROUTER;
     if (!wubu_vk_ready() || !act_ready() || !rv_ready()) return 0;
     if (n_expert <= 0 || n_expert > 256 || d_model <= 0 || d_model > 2304 || top_k <= 0 || top_k > 64) return 0;
     if ((uint32_t) n_expert * (uint32_t) d_model > RV_BANKF) return 0;
+    const double _rs0 = vk_now();
     memcpy(RV.xp, x, sizeof(float) * (size_t) d_model);
     if (bias) memcpy(RV.bp, bias, sizeof(float) * (size_t) n_expert);
     /* Resident bank lookup: hit -> skip the 1.2-2.4MB re-upload; table full -> slot 0 spills (re-uploads same slot).
@@ -4353,22 +4364,31 @@ static int wubu_vk_router_inner(const float *x, const float *W, const float *bia
     for (int i = 0; i < RV.nbank; ++i) if (RV.banks[i].key == W && RV.banks[i].ne == n_expert && RV.banks[i].d == d_model && RV.banks[i].fp == fp_) { rslot = i; break; }
     if (rslot < 0) {
         rslot = (RV.nbank < 48) ? RV.nbank++ : 0;
-        memcpy(RV.wp + (size_t) rslot * RV_BANKF, W, sizeof(float) * nn_);
+        { float *dst = RV.wp + (size_t) rslot * RV_BANKF;   /* bank fill TRANSPOSED: dst[i*ne+e] = W[e*d+i] */
+          for (int e2 = 0; e2 < n_expert; ++e2) { const float *wr2 = W + (size_t)e2 * d_model; for (int i2 = 0; i2 < d_model; ++i2) dst[(size_t)i2 * n_expert + e2] = wr2[i2]; } }
         RV.banks[rslot].key = W; RV.banks[rslot].ne = n_expert; RV.banks[rslot].d = d_model; RV.banks[rslot].fp = fp_;
     }
+    { const double _rn = vk_now(); g_rtr_s[0] += _rn - _rs0; ++g_rtr_n[0]; }
     struct { uint32_t n_expert, d_model, top_k; float scale; uint32_t use_bias; uint32_t woff; } pc = { (uint32_t) n_expert, (uint32_t) d_model, (uint32_t) top_k, scale, bias ? 1u : 0u, (uint32_t) rslot * RV_BANKF };
     VkCommandBufferBeginInfo bi = { VK_STRUCTURE_TYPE_COMMAND_BUFFER_BEGIN_INFO };
     vkBeginCommandBuffer(A.cb, &bi);
+    if (!g_rtrq) { VkQueryPoolCreateInfo _q = { VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO }; _q.queryType = VK_QUERY_TYPE_TIMESTAMP; _q.queryCount = 2; if (vkCreateQueryPool(L.dev, &_q, NULL, &g_rtrq) == VK_SUCCESS) vkCmdResetQueryPool(A.cb, g_rtrq, 0, 2); } else vkCmdResetQueryPool(A.cb, g_rtrq, 0, 2);
+    if (g_rtrq) vkCmdWriteTimestamp(A.cb, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT, g_rtrq, 0); /* RTRTS q0 */
     vkCmdBindPipeline(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, RV.pipe);
     vkCmdBindDescriptorSets(A.cb, VK_PIPELINE_BIND_POINT_COMPUTE, RV.pl, 0, 1, &RV.ds, 0, NULL);
     vkCmdPushConstants(A.cb, RV.pl, VK_SHADER_STAGE_COMPUTE_BIT, 0, (uint32_t) sizeof pc, &pc);
     vkCmdDispatch(A.cb, 1u, 1u, 1u);
+    if (g_rtrq) vkCmdWriteTimestamp(A.cb, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT, g_rtrq, 1); /* RTRTS q1 */
     vkEndCommandBuffer(A.cb);
     VkSubmitInfo si = { VK_STRUCTURE_TYPE_SUBMIT_INFO };
     si.commandBufferCount = 1; si.pCommandBuffers = &A.cb;
     vkResetFences(L.dev, 1, &A.fence);
+    { /* RTRSUB submit time (recorded after submit below via _rs1->wait line) */ }
+    const double _rs1 = vk_now();
     ++g_vk_subs; if (vk_submit_locked(&si, A.fence) != VK_SUCCESS) return 0;
     if (vk_counted_wait(L.dev, 1, &A.fence, VK_TRUE, UINT64_MAX) != VK_SUCCESS) return 0;
+    { const double _rn = vk_now(); g_rtr_s[3] += _rn - _rs1; ++g_rtr_n[3]; } /* RTRSUB wait incl submit */
+    if (g_rtrq) { uint64_t _tv[2] = {0,0}; if (vkGetQueryPoolResults(L.dev, g_rtrq, 0, 2, sizeof(_tv), _tv, sizeof(uint64_t), VK_QUERY_RESULT_64_BIT | VK_QUERY_RESULT_WAIT_BIT) == VK_SUCCESS) { g_rtr_gpu += (double)(_tv[1] - _tv[0]) * (double)g_ts_period * 1e-9; ++g_rtr_gpun; } } /* RTRTS read */
     memcpy(idx_out, RV.ip, sizeof(int) * (size_t) top_k);
     memcpy(w_out, RV.op, sizeof(float) * (size_t) top_k);
     return 1;

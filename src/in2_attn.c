@@ -492,13 +492,17 @@ void in2_expert_act_s(const float *gate, const float *up, int n, float *out, flo
  * The distinction matters: the correction bias only changes which experts are picked, never how much
  * they contribute. Returns the number of experts selected. */
 int wubu_vk_router(const float *x, const float *W, const float *bias, int n_expert, int d_model, int top_k, float scale, int *idx_out, float *w_out);
+double g_mt2_route = 0.0; long g_mt2_rn = 0;
 int in2_router(const float *x, const float *W, const float *corr_bias, int n_expert, int d_model,
                int top_k, float scale, int *idx, float *w)
 {
     /* GPU-or-die (user order): sigmoid+bias topk on Vulkan (test_vk_router: idx exact, w relRMS ~1e-7);
      * CPU body below is the IN2_ALLOW_STINKY_CPU oracle escape only. */
     if (!getenv("IN2_NO_GPU_ROUTER")) {
+        extern double g_mt2_route; extern long g_mt2_rn;
+        const double _rt0 = in2_now();
         const int grc = wubu_vk_router(x, W, corr_bias, n_expert, d_model, top_k, scale, idx, w);
+        g_mt2_route += in2_now() - _rt0; ++g_mt2_rn;   /* MOETIME2 router wall */
         if (grc) return top_k;
         in2_stinky_die("attn:in2_router", -1);
     }
