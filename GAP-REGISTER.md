@@ -3317,3 +3317,12 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   Next: bf16_mv1 is now the top decode kernel -- its M=1 kernel reads weights via
   32-thread row groups; a cm-style staging lost at M=1 (17.6 tps measured), so the
   lever there is mv1-internal (vectorized loads/occupancy), not coopmat.
+
+## 2026-12-10 bf16_mv1 v2 (u32-pair loads) WASH -- reverted
+- Rewrote ink_linear_bf16_mv1 with u32-pair weight loads + vec4 activation loads,
+  same k-stride accumulation (bench512 fp bit-identical `dcdceeecad81cc8c` verified).
+  Decode bf16_mv1 time unchanged: 1459 ms vs 1448 ms (gen128) -- v1's scalar loads
+  were already merged/vectorized by the compiler. Reverted comp+spv.
+- bf16_mv1 at ~11.3 ms/tok is therefore bandwidth/latency-bound in its current
+  structure (subgroup=4 rows, k-stride 32). Remaining decode pools (env-on):
+  bf16_mv1 1448, gu_cm_m1 900, dn_cm_m1 471, relpos 340, attn_res_mix 228, norms ~450.
