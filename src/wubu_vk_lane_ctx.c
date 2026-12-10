@@ -8,6 +8,7 @@
 #include "wubu_vk_lane_wait.h"
 #include "gguf_reader.h"   /* GGML_TYPE_* + dequantize_*_row decls */
 #include <omp.h>
+#include <math.h>   /* fabsf/lrintf: implicit decl truncates float->int (leaf-4 flip bug class) */
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>

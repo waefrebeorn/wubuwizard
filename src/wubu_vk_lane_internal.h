@@ -222,4 +222,34 @@ iq_ctx_t *iq_ctx_create(void);
 iq_ctx_t *iq_ctx_get(void);
 mv_ctx_t *mv_ctx_get(void);
 int buf_make_pair(VkDeviceSize wb, VkDeviceSize sb, VkBufferUsageFlags usage, VkBuffer *wbuf, VkDeviceMemory *mem, VkBuffer *sbuf);
+
+/* ---- leaf 4 (pack) ---- */
+extern _Thread_local float *tl_act_map;
+extern _Thread_local float *tl_acts_map;
+void iq_pack_into(int ty, const unsigned char *base, int n_rows, int nb256, int W, int dstride, int BB, size_t rb, int32_t *pw, float *ps, int nth);
+entry *cache_upload_iq_async(int64_t id, const void *rows, int ty, int n_rows, int n_in, int async);
+entry *cache_upload_iq(int64_t id, const void *rows, int ty, int n_rows, int n_in);
+void iq_gather_promise(int64_t sid, const void *rows_ex, int ty, int n_rows_ex, int n_in);
+entry *cache_upload_iq_inner(int64_t id, const void *rows, int ty, int n_rows, int n_in, int async);
+void quant_act_at(const float *x, int nblk, int woff, int soff);
+void quant_act_q80_at(const float *x, int ngroups, int woff, int soff);
+void quant_act(const float *x, int nblk);
+void act_f32_at(const float *x, int n, int foff);
+int iq_a32_ty(int ty);
+int iq_a32_slot(int slot);
+int prefetch_enqueue(int64_t id, const void *rows, int ty, int n_rows, int n_in);
+int pk_enqueue(entry *e, const void *rows, int ty, int n_rows, int n_in);
+/* IQ slot geometry accessors (defs in wubu_vk_lane.c preamble) */
+int iq_slot(int ty);
+float ue4m3_to_f32(unsigned char);   /* owner: wubu_dequant_fp4.c (decl was main-preamble only) */
+int sid_seen_before(int64_t sid);    /* ctx leaf def */
+int cache_evict_oldest(int pool);    /* arena leaf def */
+int iq_blk_of(int s);
+int iq_elems_of(int s);
+#define IQ_WORDS(s)   (iq_slots[(s)].words)
+#define IQ_BLK(s)     iq_blk_of(s)
+#define IQ_ELEMS(s)   iq_elems_of(s)
+#define IQ_ROWS_WG(s) (iq_slots[(s)].rows_wg)
+#define IQ_SPV(s)     (iq_slots[(s)].spv)
+#define IQ_SPV_NP(s)  (iq_slots[(s)].spv_np)
 #endif
