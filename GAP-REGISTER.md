@@ -3200,3 +3200,6 @@ Fallback (suffix_draft_ids when dspark_draft==0 in serve linear path) produced b
 
 ## 2026-12-10 doorbell tape rebuild frequency measured: 2/run (no thrash)
 DSpark edit ON run: rebuild #1 cand128 (dspark internal M=1), #2 argmax (cooldown/plain M=1), then zero further switches in 64 tokens. Shape-keyed tape (slice2j) cost negligible; alternating-shape thrash theory dead. Instrumentation removed same-day, no code change.
+
+## 2026-12-10 suffix validated on code-edit prompt: 2.35x identical (213 ids, gen48)
+Prompt: three near-identical C functions (parse_alpha/beta/gamma) + fourth header truncated mid-body. Suffix ON: 41/41 accepted, dec 1080.5 vs 2541.2ms OFF (2.35x), tokens IDENTICAL. The TensorFold agentic-code pattern reproduces on strata-vk. Checkpoint battery same day: suffix-edit identical 1.06x, dspark-periodic identical 1.98x, bench512 fingerprint dcdceeecad81cc8c == slice2f-era historic (native path byte-stable), prefill 62.1ppts decode 20.6tps.
