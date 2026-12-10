@@ -3090,3 +3090,7 @@ Slice 4: prefill M>1 (block attn + q8row GEMM batch) + real-text tokenizer path.
 - Verified: dump all-native agree15/16 k0 0.554 BIT-IDENTICAL; bench512 fused rc0 prefill=35.5 ppts (14.44s) decode=17.4 tps; bench32 40.1/18.7; pool-off bench32 rc0 40.1/16.8; fullmask 15856895 dump rc0. OPEN wedge (fm15856895) RESOLVED.
 - Build fact re-confirmed: no shaderc in build -> engine loads .spv sidecars; .comp edits require glslang recompile (file-method concat). glslang -O / spirv-opt -O / -Os situ spv all HANG at first situ dispatch (suspect divergent subgroup shuffles exposed by optimizing transform) — do not ship optimized situ until shader restructured (shared-mem reduction instead of simd_sum in divergent epilogue?).
 - Next candidates: (1) prefill gap native 35.5 vs force-SK 56.0 ppts — MOE_TB pf split needs backend to load distinct pf spv (currently pf/m1/generic share TB=8 sidecar); (2) -O hang root-cause; (3) sole teacher flip k6 4647 vs 57345; (4) doorbell M=1 global-uexp consumer spot-check vs dump-style oracle.
+
+## 2026-12-10 TB sweep (situ spv, best-of): TB4 shipped (35.5p/17.4d @512)
+- MOE_TB baked-in-spv sweep @512 (fingerprints identical throughout): TB2 35.8/17.2, TB4 35.5/17.4, TB8 30.8/17.0, TB32 24.6/11.9. TB2~=TB4 plateau; larger TB worse (register/local array pressure at O0). Prefill gap vs force-SK (56.0) is NOT token-block size — remaining suspects: O0 codegen, mirrored-wrap weight streaming.
+- -O hang probe plan: test dn -O first (isolates situ-specific vs general), then situ branch bisect under -O.
