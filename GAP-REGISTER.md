@@ -2869,3 +2869,17 @@ not overlap: pool hit 56.7%, cold experts read GTT ~32GB/s.
   Escape INK_VK_NO_F32_MM=1. Remaining prefill @512 (7.18s): moe_gu_situ 2.82s +
   moe_dn 1.44s = 59% (GTT-resident bodies, situ loops). Next: prefill expert
   streaming (stage touched experts to pool per layer, read VRAM) — the surgery.
+## 2026-12-10 VK CORRECTNESS HOLE: GGUF_RAW experts emit zeros (all prior VK-GGUF speeds caveated)
+ink_moe_common.glsl gguf_w13/gguf_w2 are EMPTY stubs (upstream: "port deferred -
+emits zeros if reached"). GGUF load kept 2176/3072 experts native (code 20) ->
+situ computed ZERO for them. VK-vs-CUDA token fingerprints (same prompt, both
+trees patched with identical FNV-over-ids): CUDA t1=263 (GGUF and SQ-15 packs
+identical tokens; fp8/fp16 KV identical); VK-native t1=201,201 (degenerate);
+VK-forceSK t1=268. Force-SK (transcode all to SK, arena 15GB) computes every
+expert; residual diff vs CUDA = transcode + BF16-trunk quantization (legit).
+FIX: force_sk now DEFAULT (INK_VK_FORCE_SK_TRANSCODE=0 re-enables broken native).
+Correct-path VK GGUF @256/32: 32.9 ppts / 9.1 tps (was 83/19 on broken base).
+All Stage A/B/C VK-GGUF numbers measured the zero-expert MoE — directionally
+useful, absolutely overstated. Real fix = IQ1_S gguf_w13/w2 grouped kernels.
+SF4 grouped-GEMM prefill kernels written (ink_moe_{gu,dn}_gemm) but UNVERIFIED:
+no all-SF4 model on hand (GGUF=0 SF4, SQ-15=1538 SF4 + 1534 SK) — env-gated off.
