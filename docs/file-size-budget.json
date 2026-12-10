@@ -2032,7 +2032,9 @@
   "tools/infer/infer_unified.c": 234,
   "tools/infer/infer_vision.c": 68,
   "tools/infer/infer_vision_text.c": 113,
-  "tools/inkling_gen.c": 1132,
+  "tools/inkling_gen.c": 1036,
+  "tools/inkling_gen_io.c": 254,
+  "tools/inkling_gen_io.h": 16,
   "tools/iq2_panel_gemm_probe.c": 123,
   "tools/iq2xs_wall.c": 81,
   "tools/layer_cos_sim.c": 57,
@@ -2389,5 +2391,5 @@
   "tools/vk_xover.c": 161,
   "tools/win_compat.h": 45
  },
- "total": 283554
+ "total": 283728
 }
