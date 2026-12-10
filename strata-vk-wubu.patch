@@ -600,7 +600,7 @@ index 0000000..a5c425c
 +} // namespace nb_detail
 +} // namespace ink2
 diff --git a/engine/src/inkling2/ink_serve.h b/engine/src/inkling2/ink_serve.h
-index ddd7ade..b415c10 100644
+index ddd7ade..a7c865f 100644
 --- a/engine/src/inkling2/ink_serve.h
 +++ b/engine/src/inkling2/ink_serve.h
 @@ -465,6 +465,31 @@ private:
@@ -671,9 +671,16 @@ index ddd7ade..b415c10 100644
                  int32_t emitted[16]{};
                  int drafted = 0;
                  std::string serr;
-@@ -1312,7 +1340,8 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+@@ -1308,11 +1336,13 @@ inline int run_serve_loop(const ServeConfig& cfg, InkModelFile& mf, InkBackend&
+                     continue;
+                 }
+             }
+-            int32_t draft_ids[8]{};
++            int32_t draft_ids[64]{};
              std::string derr;
-             const int max_d = std::min(7, rq.max_new - rq.generated - 1);
+-            const int max_d = std::min(7, rq.max_new - rq.generated - 1);
++            const int max_d = use_dspark ? std::min(7, rq.max_new - rq.generated - 1)
++                                         : std::min({63, rq.max_new - rq.generated - 1, eff_max_ctx - rq.cur_pos - 2});
              const double gov_b0 = now_s();
 -            int nd = backend.dspark_draft(rq.slot, rq.next_tok, rq.cur_pos, max_d, draft_ids, derr);
 +            int nd = use_dspark ? backend.dspark_draft(rq.slot, rq.next_tok, rq.cur_pos, max_d, draft_ids, derr)
