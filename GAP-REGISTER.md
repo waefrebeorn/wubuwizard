@@ -3407,3 +3407,15 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   launch-latency-bound at M=1 (~4.6 us/dispatch floor). Pattern applied in
   4 kernels now (ctrl_fuse_norm, ctrl_cat_rms, attn_res_mix_norm epilogue,
   rms_norm).
+
+## 2026-12-10 CHECKPOINT after slice3l: full battery green
+- suffix edit identical 15/31 (3026.9 vs 3211.6 ms); dspark periodic identical
+  40/40 (1190.3 vs 2343.7 ms, 1.97x); suffix code identical 41/41
+  (1082.9 vs 2518.7 ms, 2.33x).
+- bench512 situ default: fp `dcdceeecad81cc8c` (bit-stable through slices
+  3g-3l), 63.3 ppts / 20.7 tps. CM-on: fp `171bb79d`, **228.0 ppts** prefill
+  (212.9 -> 228 from ctrl register-cache slices), decode 26.4 tps.
+- Rejected this stretch (all measured, reverted): bf16_mv1 v2/v3, split-K mv1,
+  gu_cm_m1 K32 + barrier-2, relpos packed-half, mix_norm full fusion.
+  Kept: wait_keep harvest, MoE cm_m1 decode, attn_res_mix fusion,
+  register-cache in ctrl_fuse_norm/ctrl_cat_rms/attn_res_mix_norm/rms_norm.
