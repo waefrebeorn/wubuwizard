@@ -3647,3 +3647,10 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   (prefill mix_norm 179.8->125.9 ms). Strata `22e85ea` + mix_norm commit.
 - Flat-sec4 repack bounded by probeA (weight loads ~11% in same-reuse
   structure): upside ~5% of gu pools -- REJECTED, not worth loader surgery.
+
+## 2026-12-10 mix_norm phase-2 merge NEGATIVE (reverted)
+- Loading states once for all queries in accumulate (accs0..3[9] + v0..7):
+  168.2 vs 161.0 ms decode (register pressure > load savings) AND decode
+  fp flipped `73c3a0d1...`->`b80469c2...` (prefill stayed exact) --
+  unexplained per-query divergence, not debugged since slower anyway.
+  Phase-1 single-pass scores version (3faccfe) stands for both kernels.
