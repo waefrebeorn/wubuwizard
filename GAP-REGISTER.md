@@ -3241,3 +3241,16 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   (share B staging across tok subgroups) -- expected ceiling ~400-600 ms saved.
 - Probe artifacts (not committed): `/tmp/cm_test.c` toy (maxerr=0), `/tmp/cmq.c` type enumerator,
   dumps `/tmp/dump_{situ,cm1,cm2,cm16}.bin` + `/tmp/dumprms.py`.
+
+## 2026-12-10 slice3d: bf16 coopmat v2 wins -- prefill 185.9 ppts env-on (single env)
+- Strata-vk `a55237a`: `ink_linear_bf16_cm` rewritten v2 -- workgroup 64 rows x 32 toks,
+  subgroups (4 row-groups x 2 tok-groups), B tiles staged once and shared by both tok
+  subgroups (v1 128x16 re-read W per tok tile: 1474 ms). v2: **827 ms** vs bf16_mm 1088 ms;
+  double gate dropped (`INK_VK_MOE_CM=1` only). Bench512 env-on prefill **185.9 ppts**
+  (fingerprint unchanged `5a476da2`). Situ default remains 62.1 ppts exact.
+- Env-on prefill split now (~2750 ms): bf16_cm 832 (30%), gu_cm 346 + dn_cm 302 (23%),
+  attn_res_mix 226, relpos_sink_gqa 178, f32_cm 167, ctrl/norms ~420, reduce8 102.
+  Remaining big fish: bf16_cm staging (scalar u16 loads; u32-pair loads + wider K-tile
+  double-buffer are the known next steps), then attn/norm fusion candidates.
+- Decode still 20.5 tps (M=1 matvec path untouched by coopmat GEMM kernels) vs strata
+  warm 104.7 -- separate lever (cooperative-vector / packed decode matvec).
