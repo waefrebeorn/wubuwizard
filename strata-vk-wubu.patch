@@ -584,10 +584,10 @@ index 0000000..7bd3aa3
 +}
 diff --git a/engine/src/inkling2/vulkan/ink_nb_runner.h b/engine/src/inkling2/vulkan/ink_nb_runner.h
 new file mode 100644
-index 0000000..b1ba2c8
+index 0000000..e05073d
 --- /dev/null
 +++ b/engine/src/inkling2/vulkan/ink_nb_runner.h
-@@ -0,0 +1,206 @@
+@@ -0,0 +1,233 @@
 +/* ink_nb_runner.h — Nanbeige4.3-3B decode runner on strata-vk (vk_rt).
 + * Slice 3: M=1 decode, one run_graph submit per token, composed from existing
 + * strata-vk kernels (rms_norm, q8row GEMV, add, argmax_rows) + nb_rope_kv /
@@ -678,7 +678,7 @@ index 0000000..b1ba2c8
 +    };
 +    const int lib_ops = build({ "ink_rms_norm", "ink_add", "ink_argmax_rows" });
 +    const int lib_codec = build({ "ink_linear_q8row_mv" });
-+    const int lib_nb = build({ "nb_rope_kv", "nb_attn1", "nb_silu_mul" });
++    const int lib_nb = build({ "nb_rope_kv", "nb_rope_kv_b", "nb_attn1", "nb_silu_mul" });
 +    if (lib_ops < 0 || lib_codec < 0 || lib_nb < 0) return false;
 +
 +    vk::Pipeline p_rms = cx.pipeline(lib_ops, "ink_rms_norm");
@@ -686,6 +686,7 @@ index 0000000..b1ba2c8
 +    vk::Pipeline p_argmax = cx.pipeline(lib_ops, "ink_argmax_rows");
 +    vk::Pipeline p_q8mv = cx.pipeline(lib_codec, "ink_linear_q8row_mv");
 +    vk::Pipeline p_rope = cx.pipeline(lib_nb, "nb_rope_kv");
++    vk::Pipeline p_rope_b = cx.pipeline(lib_nb, "nb_rope_kv_b");
 +    vk::Pipeline p_attn = cx.pipeline(lib_nb, "nb_attn1");
 +    vk::Pipeline p_silu = cx.pipeline(lib_nb, "nb_silu_mul");
 +
@@ -709,86 +710,112 @@ index 0000000..b1ba2c8
 +    }
 +    // Activations (host-visible) + KV (device).
 +    auto act = [&](size_t nfloats) { return cx.alloc(nfloats * 4); };
-+    vk::Buffer bx = act(D), bxn = act(D), bq = act(qdim), bk = act(kvdim), bv = act(kvdim);
-+    vk::Buffer battn = act(qdim), btmp = act(D);
-+    vk::Buffer bgate = act(FF), bup = act(FF), bact = act(FF);
-+    vk::Buffer blogits = act((size_t) g.vocab);
-+    vk::Buffer bid = act(1);
-+    vk::Buffer bzero = act(D); // zeroed by alloc
++    const int P = prompt_len > 0 ? prompt_len : 1; // prefill width (token-major rows)
++    vk::Buffer bx = act((size_t) P * D), bxn = act((size_t) P * D), bq = act((size_t) P * qdim), bk = act((size_t) P * kvdim), bv = act((size_t) P * kvdim);
++    vk::Buffer battn = act((size_t) P * qdim), btmp = act((size_t) P * D);
++    vk::Buffer bgate = act((size_t) P * FF), bup = act((size_t) P * FF), bact = act((size_t) P * FF);
++    vk::Buffer blogits = act((size_t) P * (size_t) g.vocab);
++    vk::Buffer bid = act((size_t) P);
++    vk::Buffer bzero = act((size_t) P * D); // zeroed by alloc (flat copy source)
 +    const size_t kv_bytes = (size_t) nvirt * (size_t) maxctx * (size_t) kvdim * 4;
 +    vk::Buffer bkcache = cx.alloc_device(kv_bytes);
 +    vk::Buffer bvcache = cx.alloc_device(kv_bytes);
 +    const size_t kv_layer_off = (size_t) maxctx * (size_t) kvdim * 4;
 +
-+    auto lin = [&](std::vector<vk::Dispatch>& ds, const vk::Buffer& w, const vk::Buffer& x, const vk::Buffer& y, int N, int K) {
++    auto lin = [&](std::vector<vk::Dispatch>& ds, const vk::Buffer& w, const vk::Buffer& x, const vk::Buffer& y, int N, int K, int M) {
 +        vk::Dispatch d;
 +        d.p = &p_q8mv;
-+        d.args = { nb_b(w), nb_b(x), nb_b(y), vk::Arg::V(N), vk::Arg::V(K), vk::Arg::V(1) };
++        d.args = { nb_b(w), nb_b(x), nb_b(y), vk::Arg::V(N), vk::Arg::V(K), vk::Arg::V(M) };
 +        d.grid[0] = (uint32_t) ((N + 15) / 16);
 +        d.tg[0] = 256;
 +        ds.push_back(std::move(d));
 +    };
-+
-+    ids.clear();
-+    const auto t_start = std::chrono::steady_clock::now();
-+    double gen_s = 0.0;
-+    int cur = 0;
-+    const int total = prompt_len + gen_len - 1; // last argmax is collected, not fed
-+    for (int pos = 0; pos < total; ++pos) {
-+        cur = pos < prompt_len ? (int) ((1000 + pos * 37) % g.vocab) : ids.back();
-+        // Embed (host dequant of one Q8 row).
-+        {
-+            float* xp = (float*) bx.ptr;
-+            const float s = m.embd.sc[(size_t) cur];
-+            const int8_t* row = m.embd.w.data() + (size_t) cur * (size_t) D;
-+            for (int c = 0; c < D; ++c) xp[c] = (float) row[c] * s;
-+        }
-+        std::vector<vk::Dispatch> ds;
-+        ds.reserve(700);
++    auto embed_row = [&](int tok, int row) {
++        float* xp = (float*) bx.ptr + (size_t) row * (size_t) D;
++        const float s = m.embd.sc[(size_t) tok];
++        const int8_t* r = m.embd.w.data() + (size_t) tok * (size_t) D;
++        for (int c = 0; c < D; ++c) xp[c] = (float) r[c] * s;
++    };
++    // Emit all virtual layers for M tokens at absolute positions [pos0, pos0+M).
++    // batched=0: decode kernels (M must be 1). batched=1: prefill kernels.
++    auto emit_layers = [&](std::vector<vk::Dispatch>& ds, int M, int pos0, int batched) {
 +        for (int lp = 0; lp < g.n_loops; ++lp) {
 +            for (int il = 0; il < g.n_layer_phys; ++il) {
 +                const int vl = lp * g.n_layer_phys + il;
 +                const NbDevLayer& L = dev[(size_t) il];
-+                { vk::Dispatch d; d.p = &p_rms; d.args = { nb_b(bx), nb_b(L.attn_norm), nb_b(bxn), vk::Arg::V(D) }; d.grid[0] = 1; d.tg[0] = 256; ds.push_back(std::move(d)); }
-+                lin(ds, L.q.buf, bxn, bq, qdim, D);
-+                lin(ds, L.k.buf, bxn, bk, kvdim, D);
-+                lin(ds, L.v.buf, bxn, bv, kvdim, D);
-+                { vk::Dispatch d; d.p = &p_rope;
-+                  d.args = { nb_b(bq), nb_b(bk), nb_b(bv), vk::Arg::B(bkcache, (size_t) vl * kv_layer_off), vk::Arg::B(bvcache, (size_t) vl * kv_layer_off),
-+                             vk::Arg::V(pos), vk::Arg::V(NH), vk::Arg::V(NKV), vk::Arg::V(HD), vk::Arg::V(g.rope_dim), vk::Arg::V(g.rope_base), vk::Arg::V(0), vk::Arg::V(0) };
-+                  d.grid[0] = (uint32_t) NH; d.tg[0] = 64; ds.push_back(std::move(d)); }
++                const size_t koff = (size_t) vl * kv_layer_off;
++                { vk::Dispatch d; d.p = &p_rms; d.args = { nb_b(bx), nb_b(L.attn_norm), nb_b(bxn), vk::Arg::V(D) }; d.grid[0] = (uint32_t) M; d.tg[0] = 256; ds.push_back(std::move(d)); }
++                lin(ds, L.q.buf, bxn, bq, qdim, D, M);
++                lin(ds, L.k.buf, bxn, bk, kvdim, D, M);
++                lin(ds, L.v.buf, bxn, bv, kvdim, D, M);
++                if (batched) {
++                    vk::Dispatch d; d.p = &p_rope_b;
++                    d.args = { nb_b(bq), nb_b(bk), nb_b(bv), vk::Arg::B(bkcache, koff), vk::Arg::B(bvcache, koff),
++                               vk::Arg::V(pos0), vk::Arg::V(NH), vk::Arg::V(NKV), vk::Arg::V(HD), vk::Arg::V(g.rope_dim), vk::Arg::V(g.rope_base), vk::Arg::V(0), vk::Arg::V(0) };
++                    d.grid[0] = (uint32_t) NH; d.grid[1] = (uint32_t) M; d.tg[0] = 64; ds.push_back(std::move(d));
++                } else {
++                    vk::Dispatch d; d.p = &p_rope;
++                    d.args = { nb_b(bq), nb_b(bk), nb_b(bv), vk::Arg::B(bkcache, koff), vk::Arg::B(bvcache, koff),
++                               vk::Arg::V(pos0), vk::Arg::V(NH), vk::Arg::V(NKV), vk::Arg::V(HD), vk::Arg::V(g.rope_dim), vk::Arg::V(g.rope_base), vk::Arg::V(0), vk::Arg::V(0) };
++                    d.grid[0] = (uint32_t) NH; d.tg[0] = 64; ds.push_back(std::move(d));
++                }
 +                { vk::Dispatch d; d.p = &p_attn;
-+                  d.args = { nb_b(bq), vk::Arg::B(bkcache, (size_t) vl * kv_layer_off), vk::Arg::B(bvcache, (size_t) vl * kv_layer_off), nb_b(battn),
-+                             vk::Arg::V(pos + 1), vk::Arg::V(NH), vk::Arg::V(NKV), vk::Arg::V(HD), vk::Arg::V(1.0f / std::sqrt((float) HD)), vk::Arg::V(0), vk::Arg::V(0), vk::Arg::V(0) };
-+                  d.grid[0] = (uint32_t) NH; d.tg[0] = 128; ds.push_back(std::move(d)); }
-+                lin(ds, L.o.buf, battn, btmp, D, qdim);
-+                { vk::Dispatch d; d.p = &p_add; d.args = { nb_b(bx), nb_b(btmp), nb_b(bx), vk::Arg::V(D) }; d.grid[0] = (uint32_t) ((D + 255) / 256); d.tg[0] = 256; ds.push_back(std::move(d)); }
-+                { vk::Dispatch d; d.p = &p_rms; d.args = { nb_b(bx), nb_b(L.ffn_norm), nb_b(bxn), vk::Arg::V(D) }; d.grid[0] = 1; d.tg[0] = 256; ds.push_back(std::move(d)); }
-+                lin(ds, L.gate.buf, bxn, bgate, FF, D);
-+                lin(ds, L.up.buf, bxn, bup, FF, D);
-+                { vk::Dispatch d; d.p = &p_silu; d.args = { nb_b(bgate), nb_b(bup), nb_b(bact), vk::Arg::V(FF) }; d.grid[0] = (uint32_t) ((FF + 255) / 256); d.tg[0] = 256; ds.push_back(std::move(d)); }
-+                lin(ds, L.down.buf, bact, btmp, D, FF);
-+                { vk::Dispatch d; d.p = &p_add; d.args = { nb_b(bx), nb_b(btmp), nb_b(bx), vk::Arg::V(D) }; d.grid[0] = (uint32_t) ((D + 255) / 256); d.tg[0] = 256; ds.push_back(std::move(d)); }
++                  d.args = { nb_b(bq), vk::Arg::B(bkcache, koff), vk::Arg::B(bvcache, koff), nb_b(battn),
++                             vk::Arg::V(pos0 + M), vk::Arg::V(NH), vk::Arg::V(NKV), vk::Arg::V(HD), vk::Arg::V(1.0f / std::sqrt((float) HD)),
++                             vk::Arg::V(batched ? qdim : 0), vk::Arg::V(batched ? pos0 : 0), vk::Arg::V(batched) };
++                  d.grid[0] = (uint32_t) NH; if (batched) d.grid[1] = (uint32_t) M; d.tg[0] = 128; ds.push_back(std::move(d)); }
++                lin(ds, L.o.buf, battn, btmp, D, qdim, M);
++                { vk::Dispatch d; d.p = &p_add; d.args = { nb_b(bx), nb_b(btmp), nb_b(bx), vk::Arg::V(M * D) }; d.grid[0] = (uint32_t) ((M * D + 255) / 256); d.tg[0] = 256; ds.push_back(std::move(d)); }
++                { vk::Dispatch d; d.p = &p_rms; d.args = { nb_b(bx), nb_b(L.ffn_norm), nb_b(bxn), vk::Arg::V(D) }; d.grid[0] = (uint32_t) M; d.tg[0] = 256; ds.push_back(std::move(d)); }
++                lin(ds, L.gate.buf, bxn, bgate, FF, D, M);
++                lin(ds, L.up.buf, bxn, bup, FF, D, M);
++                { vk::Dispatch d; d.p = &p_silu; d.args = { nb_b(bgate), nb_b(bup), nb_b(bact), vk::Arg::V(M * FF) }; d.grid[0] = (uint32_t) ((M * FF + 255) / 256); d.tg[0] = 256; ds.push_back(std::move(d)); }
++                lin(ds, L.down.buf, bact, btmp, D, FF, M);
++                { vk::Dispatch d; d.p = &p_add; d.args = { nb_b(bx), nb_b(btmp), nb_b(bx), vk::Arg::V(M * D) }; d.grid[0] = (uint32_t) ((M * D + 255) / 256); d.tg[0] = 256; ds.push_back(std::move(d)); }
 +            }
 +            if (lp + 1 < g.n_loops && !g.skip_loop_final_norm) {
-+                { vk::Dispatch d; d.p = &p_rms; d.args = { nb_b(bx), nb_b(dev_out_norm), nb_b(bxn), vk::Arg::V(D) }; d.grid[0] = 1; d.tg[0] = 256; ds.push_back(std::move(d)); }
-+                { vk::Dispatch d; d.p = &p_add; d.args = { nb_b(bxn), nb_b(bzero), nb_b(bx), vk::Arg::V(D) }; d.grid[0] = (uint32_t) ((D + 255) / 256); d.tg[0] = 256; ds.push_back(std::move(d)); }
++                { vk::Dispatch d; d.p = &p_rms; d.args = { nb_b(bx), nb_b(dev_out_norm), nb_b(bxn), vk::Arg::V(D) }; d.grid[0] = (uint32_t) M; d.tg[0] = 256; ds.push_back(std::move(d)); }
++                { vk::Dispatch d; d.p = &p_add; d.args = { nb_b(bxn), nb_b(bzero), nb_b(bx), vk::Arg::V(M * D) }; d.grid[0] = (uint32_t) ((M * D + 255) / 256); d.tg[0] = 256; ds.push_back(std::move(d)); }
 +            }
 +        }
-+        { vk::Dispatch d; d.p = &p_rms; d.args = { nb_b(bx), nb_b(dev_out_norm), nb_b(bxn), vk::Arg::V(D) }; d.grid[0] = 1; d.tg[0] = 256; ds.push_back(std::move(d)); }
-+        lin(ds, dev_out.buf, bxn, blogits, (int) g.vocab, D);
-+        { vk::Dispatch d; d.p = &p_argmax; d.args = { nb_b(blogits), nb_b(bid), vk::Arg::V((int) g.vocab) }; d.grid[0] = 1; d.tg[0] = 256; ds.push_back(std::move(d)); }
++    };
++    auto emit_head = [&](std::vector<vk::Dispatch>& ds, int M) {
++        { vk::Dispatch d; d.p = &p_rms; d.args = { nb_b(bx), nb_b(dev_out_norm), nb_b(bxn), vk::Arg::V(D) }; d.grid[0] = (uint32_t) M; d.tg[0] = 256; ds.push_back(std::move(d)); }
++        lin(ds, dev_out.buf, bxn, blogits, (int) g.vocab, D, M);
++        vk::Dispatch d; d.p = &p_argmax; d.args = { nb_b(blogits), nb_b(bid), vk::Arg::V((int) g.vocab) };
++        d.grid[0] = (uint32_t) M; d.tg[0] = 256; ds.push_back(std::move(d));
++    };
++
++    ids.clear();
++    double gen_s = 0.0;
++    int n_decode_steps = 0;
++    // Prefill (one graph): batched over the prompt; argmax row prompt_len-1 seeds decode.
++    if (prompt_len > 0) {
++        for (int i = 0; i < prompt_len; ++i) embed_row((int) ((1000 + i * 37) % g.vocab), i);
++        std::vector<vk::Dispatch> ds;
++        ds.reserve(800);
++        emit_layers(ds, prompt_len, 0, 1);
++        emit_head(ds, prompt_len);
++        cx.run_graph(ds);
++        if (gen_len > 0) ids.push_back(((int*) bid.ptr)[prompt_len - 1]);
++    }
++    if (gen_len > 1 && ids.empty()) { err = "nanbeige: empty prompt cannot seed decode"; return false; }
++    for (int step = 1; step < gen_len; ++step) {
++        const int pos = prompt_len + step - 1;
++        embed_row(ids.back(), 0);
++        std::vector<vk::Dispatch> ds;
++        ds.reserve(700);
++        emit_layers(ds, 1, pos, 0);
++        emit_head(ds, 1);
 +        const auto ts0 = std::chrono::steady_clock::now();
 +        cx.run_graph(ds);
 +        const auto ts1 = std::chrono::steady_clock::now();
-+        const int nxt = *(int*) bid.ptr;
-+        // Argmax after feeding prompt token prompt_len-1 is generation 0.
-+        if (pos >= prompt_len - 1) ids.push_back(nxt);
-+        if (pos >= prompt_len) gen_s += std::chrono::duration<double>(ts1 - ts0).count();
-+        (void) t_start;
++        gen_s += std::chrono::duration<double>(ts1 - ts0).count();
++        ++n_decode_steps;
++        ids.push_back(((int*) bid.ptr)[0]);
 +    }
 +    if ((int) ids.size() != gen_len) { err = "nanbeige: internal token count mismatch"; return false; }
-+    if (out_token_s) *out_token_s = gen_len > 0 ? gen_s / gen_len : 0.0;
++    if (out_token_s) *out_token_s = n_decode_steps > 0 ? gen_s / n_decode_steps : 0.0;
 +    return true;
 +}
 +
@@ -1104,7 +1131,7 @@ index 994045e..b89c19b 100644
          std::vector<strata::artifact::StrataExpertEntry> adj_dir;
          ink2::transcode::plan_transcoded_expert_directory(mf, adj_dir);
 diff --git a/engine/src/inkling2/vulkan/ink_vk_runner.h b/engine/src/inkling2/vulkan/ink_vk_runner.h
-index 9e4584d..c96d2d4 100644
+index 9e4584d..20ac3ed 100644
 --- a/engine/src/inkling2/vulkan/ink_vk_runner.h
 +++ b/engine/src/inkling2/vulkan/ink_vk_runner.h
 @@ -17,7 +17,12 @@
@@ -1609,7 +1636,7 @@ index 9e4584d..c96d2d4 100644
                          // vk V1: generic situ kernel covers every codec.
                          { d.p = M == 1 ? &p_moe_gu_m1 : M >= kMoePfMinM ? &p_moe_gu_pf : &p_moe_gu; d.ind_off = 2 * sizeof(uint32_t); }
                          d.tg[0] = 256; d.indirect = &b_moe_meta;
-+                        if (M >= kMoePfMinM && std::getenv("INK_VK_MOE_GEMM") && (all_sk_ || all_sf4_)) {
++                        if (M >= kMoePfMinM && ((all_sk_ && !std::getenv("INK_VK_NO_MOE_GEMM") && !std::getenv("INK_VK_MOE_GEMM_NODN")) || (all_sf4_ && (std::getenv("INK_VK_MOE_GEMM_GU") || std::getenv("INK_VK_MOE_GEMM"))))) { // SK default-on (fixed barrier race 2026-12-10); SF4 stays opt-in
 +                            d.p = all_sk_ ? &p_moe_gu_skgemm : &p_moe_gu_gemm; d.indirect = nullptr;
 +                            d.grid[0] = 36; d.grid[1] = (uint32_t)(M / 4 + 1024); d.grid[2] = 1;
 +                        }
@@ -1620,7 +1647,7 @@ index 9e4584d..c96d2d4 100644
                          // vk V1: generic situ dn kernel covers every codec.
                          d.p = M == 1 ? &p_moe_dn_m1 : M >= kMoePfMinM ? &p_moe_dn_pf : &p_moe_dn; d.ind_off = 2 * sizeof(uint32_t);
                          d.tg[0] = 256; d.indirect = &b_moe_meta;
-+                        if (M >= kMoePfMinM && std::getenv("INK_VK_MOE_GEMM") && (all_sk_ || all_sf4_)) {
++                        if (M >= kMoePfMinM && ((all_sk_ && !std::getenv("INK_VK_NO_MOE_GEMM") && !std::getenv("INK_VK_MOE_GEMM_NOGU")) || (all_sf4_ && (std::getenv("INK_VK_MOE_GEMM_DN") || std::getenv("INK_VK_MOE_GEMM"))))) {
 +                            d.p = all_sk_ ? &p_moe_dn_skgemm : &p_moe_dn_gemm; d.indirect = nullptr;
 +                            d.grid[0] = 36; d.grid[1] = (uint32_t)(M / 4 + 1024); d.grid[2] = 1;
 +                        }
@@ -1916,10 +1943,10 @@ index 0000000..1b2c6a9
 Binary files /dev/null and b/engine/vulkan/shaders/inkling2/ink_moe_dn_gemm.spv differ
 diff --git a/engine/vulkan/shaders/inkling2/ink_moe_dn_skgemm.comp b/engine/vulkan/shaders/inkling2/ink_moe_dn_skgemm.comp
 new file mode 100644
-index 0000000..a7f0323
+index 0000000..96e3654
 --- /dev/null
 +++ b/engine/vulkan/shaders/inkling2/ink_moe_dn_skgemm.comp
-@@ -0,0 +1,89 @@
+@@ -0,0 +1,90 @@
 +// ink_moe_dn_skgemm.comp - WuBu: grouped-GEMM prefill for S_K experts (down).
 +// Same bindings/plan semantics as ink_moe_dn. Block = 32 row-pairs (64 body
 +// rows) x 32 tokens; S_K dn pairs concatenate rows 2rp,2rp+1 (K 1152 each).
@@ -1962,6 +1989,7 @@ index 0000000..a7f0323
 +    for (int t = int(tid); t < 32; t += 256) {
 +        pidsh[t] = (t < cntb) ? uint(pair_list[off + t0 + t]) : 0u;
 +    }
++    barrier(); // pair staging must be visible before xs reads pidsh
 +
 +    float acc[8];
 +    for (int i = 0; i < 8; ++i) acc[i] = 0.0;
@@ -2011,7 +2039,7 @@ index 0000000..a7f0323
 +}
 diff --git a/engine/vulkan/shaders/inkling2/ink_moe_dn_skgemm.spv b/engine/vulkan/shaders/inkling2/ink_moe_dn_skgemm.spv
 new file mode 100644
-index 0000000..2b705f7
+index 0000000..aebc63f
 Binary files /dev/null and b/engine/vulkan/shaders/inkling2/ink_moe_dn_skgemm.spv differ
 diff --git a/engine/vulkan/shaders/inkling2/ink_moe_gu_gemm.comp b/engine/vulkan/shaders/inkling2/ink_moe_gu_gemm.comp
 new file mode 100644
@@ -2117,10 +2145,10 @@ index 0000000..5523860
 Binary files /dev/null and b/engine/vulkan/shaders/inkling2/ink_moe_gu_gemm.spv differ
 diff --git a/engine/vulkan/shaders/inkling2/ink_moe_gu_skgemm.comp b/engine/vulkan/shaders/inkling2/ink_moe_gu_skgemm.comp
 new file mode 100644
-index 0000000..d176ee8
+index 0000000..2b35e61
 --- /dev/null
 +++ b/engine/vulkan/shaders/inkling2/ink_moe_gu_skgemm.comp
-@@ -0,0 +1,91 @@
+@@ -0,0 +1,92 @@
 +// ink_moe_gu_skgemm.comp - WuBu: grouped-GEMM prefill for S_K experts.
 +// Same bindings/plan semantics as ink_moe_gu_situ; tiles DEQUANTIZED S_K
 +// superblocks (SK_W8) into shared. Block = 32 ff-rows x 32 tokens.
@@ -2166,6 +2194,7 @@ index 0000000..d176ee8
 +        const uint p = (t < cntb) ? uint(pair_list[off + t0 + t]) : 0u;
 +        pidsh[t] = p; tksh[t] = p >> 3;
 +    }
++    barrier(); // pair staging must be visible before xs reads tksh
 +
 +    float ag[4] = float[4](0.0, 0.0, 0.0, 0.0);
 +    float au[4] = float[4](0.0, 0.0, 0.0, 0.0);
@@ -2214,7 +2243,7 @@ index 0000000..d176ee8
 +}
 diff --git a/engine/vulkan/shaders/inkling2/ink_moe_gu_skgemm.spv b/engine/vulkan/shaders/inkling2/ink_moe_gu_skgemm.spv
 new file mode 100644
-index 0000000..f8b0ebd
+index 0000000..1314eef
 Binary files /dev/null and b/engine/vulkan/shaders/inkling2/ink_moe_gu_skgemm.spv differ
 diff --git a/engine/vulkan/shaders/inkling2/ink_ring_m1.comp b/engine/vulkan/shaders/inkling2/ink_ring_m1.comp
 new file mode 100644
@@ -2276,20 +2305,22 @@ index 0000000..f048cc1
 Binary files /dev/null and b/engine/vulkan/shaders/inkling2/ink_spin.spv differ
 diff --git a/engine/vulkan/shaders/inkling2/nb_attn1.comp b/engine/vulkan/shaders/inkling2/nb_attn1.comp
 new file mode 100644
-index 0000000..cb71697
+index 0000000..748033c
 --- /dev/null
 +++ b/engine/vulkan/shaders/inkling2/nb_attn1.comp
-@@ -0,0 +1,59 @@
+@@ -0,0 +1,64 @@
 +// nb_attn1.comp — Nanbeige decode attention for a single query token.
 +// Grid: one workgroup per Q head (n_head). Cache layout [pos][n_kv*hd].
-+// PC: len (valid positions), n_head, n_kv, hd, scale bits-as-float.
++// PC: len (valid positions, decode), n_head, n_kv, hd, scale,
++//     qdim (batched row stride), pos0, batched (0=decode len=pc.len
++//     token=WG.y; 1=prefill len=pos0+WG.y+1).
 +// Bindings: 0 Q (ro), 1 Kcache (ro), 2 Vcache (ro), 3 Out (rw) [n_head*hd]
 +layout(local_size_x = 128) in;
 +layout(set=0, binding=0) readonly buffer QB { float q[]; };
 +layout(set=0, binding=1) readonly buffer KCB { float kc[]; };
 +layout(set=0, binding=2) readonly buffer VCB { float vc[]; };
 +layout(set=0, binding=3) buffer OB { float o[]; };
-+layout(push_constant) uniform PC { int len; int n_head; int n_kv; int hd; float scale; int pad0; int pad1; int pad2; } pc;
++layout(push_constant) uniform PC { int len; int n_head; int n_kv; int hd; float scale; int qdim; int pos0; int batched; } pc;
 +
 +shared float sq[128];
 +shared float sh[128];
@@ -2310,7 +2341,9 @@ index 0000000..cb71697
 +    const int h = int(gl_WorkGroupID.x);
 +    const int tid = int(gl_LocalInvocationIndex.x);
 +    if (h >= pc.n_head) return;
-+    if (tid < pc.hd) sq[tid] = q[h * pc.hd + tid];
++    const int tok = int(gl_WorkGroupID.y);
++    const int qoff = tok * pc.qdim;
++    if (tid < pc.hd) sq[tid] = q[qoff + h * pc.hd + tid];
 +    barrier();
 +    const int group = pc.n_head / pc.n_kv;
 +    const int kvh = h / group;
@@ -2319,7 +2352,8 @@ index 0000000..cb71697
 +    float l = 0.0;
 +    if (tid < pc.hd) acc[tid] = 0.0;
 +    barrier();
-+    for (int t = 0; t < pc.len; ++t) {
++    const int vlen = pc.batched != 0 ? (pc.pos0 + tok + 1) : pc.len;
++    for (int t = 0; t < vlen; ++t) {
 +        const int koff = t * kstride + kvh * pc.hd;
 +        float partial = (tid < pc.hd) ? sq[tid] * kc[koff + tid] : 0.0;
 +        float score = wg_sum(partial, tid) * pc.scale;
@@ -2337,11 +2371,11 @@ index 0000000..cb71697
 +        barrier();
 +    }
 +    const float inv = l > 0.0 ? 1.0 / l : 0.0;
-+    if (tid < pc.hd) o[h * pc.hd + tid] = acc[tid] * inv;
++    if (tid < pc.hd) o[qoff + h * pc.hd + tid] = acc[tid] * inv;
 +}
 diff --git a/engine/vulkan/shaders/inkling2/nb_attn1.spv b/engine/vulkan/shaders/inkling2/nb_attn1.spv
 new file mode 100644
-index 0000000..c0375a6
+index 0000000..c79ad3f
 Binary files /dev/null and b/engine/vulkan/shaders/inkling2/nb_attn1.spv differ
 diff --git a/engine/vulkan/shaders/inkling2/nb_rope_kv.comp b/engine/vulkan/shaders/inkling2/nb_rope_kv.comp
 new file mode 100644
@@ -2405,6 +2439,70 @@ diff --git a/engine/vulkan/shaders/inkling2/nb_rope_kv.spv b/engine/vulkan/shade
 new file mode 100644
 index 0000000..fb2a4c7
 Binary files /dev/null and b/engine/vulkan/shaders/inkling2/nb_rope_kv.spv differ
+diff --git a/engine/vulkan/shaders/inkling2/nb_rope_kv_b.comp b/engine/vulkan/shaders/inkling2/nb_rope_kv_b.comp
+new file mode 100644
+index 0000000..20c2d9d
+--- /dev/null
++++ b/engine/vulkan/shaders/inkling2/nb_rope_kv_b.comp
+@@ -0,0 +1,54 @@
++// nb_rope_kv_b.comp — Nanbeige prefill: NORM rope on batched Q/K, store all
++// K/V rows. Grid (n_head, P): WG.y = token position (pos0 offset via PC.pos0).
++// Bindings: 0 Q (rw, token-major [P][n_head*hd]), 1 K (rw [P][n_kv*hd]),
++// 2 V (ro), 3 Kcache (rw), 4 Vcache (rw) — cache pre-offset by Arg per layer.
++// PC: pos0, n_head, n_kv, hd, rope_dim, base, pad0, pad1
++layout(local_size_x = 64) in;
++layout(set=0, binding=0) buffer QB { float q[]; };
++layout(set=0, binding=1) buffer KB { float k[]; };
++layout(set=0, binding=2) readonly buffer VB { float v[]; };
++layout(set=0, binding=3) buffer KCB { float kc[]; };
++layout(set=0, binding=4) buffer VCB { float vc[]; };
++layout(push_constant) uniform PC { int pos0; int n_head; int n_kv; int hd; int rope_dim; float base; int pad0; int pad1; } pc;
++
++void main() {
++    const int h = int(gl_WorkGroupID.x);
++    const int tok = int(gl_WorkGroupID.y);
++    const int tid = int(gl_LocalInvocationIndex.x);
++    if (h >= pc.n_head) return;
++    const int pos = pc.pos0 + tok;
++    const int nrot2 = pc.rope_dim / 2;
++    const int qdim = pc.n_head * pc.hd;
++    const int kvdim = pc.n_kv * pc.hd;
++    // Q rope
++    for (int i = tid; i < nrot2; i += 64) {
++        const float freq = pow(pc.base, -2.0 * float(i) / float(pc.rope_dim));
++        const float ang = float(pos) * freq;
++        const float c = cos(ang), s = sin(ang);
++        const int o0 = tok * qdim + h * pc.hd + 2 * i;
++        const float x0 = q[o0];
++        const float x1 = q[o0 + 1];
++        q[o0]     = x0 * c - x1 * s;
++        q[o0 + 1] = x0 * s + x1 * c;
++    }
++    const int group = pc.n_head / pc.n_kv;
++    const int kvh = h / group;
++    if (h % group == 0) {
++        for (int i = tid; i < nrot2; i += 64) {
++            const float freq = pow(pc.base, -2.0 * float(i) / float(pc.rope_dim));
++            const float ang = float(pos) * freq;
++            const float c = cos(ang), s = sin(ang);
++            const int o0 = tok * kvdim + kvh * pc.hd + 2 * i;
++            const float x0 = k[o0];
++            const float x1 = k[o0 + 1];
++            k[o0]     = x0 * c - x1 * s;
++            k[o0 + 1] = x0 * s + x1 * c;
++        }
++        barrier();
++        const int soff = pos * kvdim + kvh * pc.hd;
++        for (int j = tid; j < pc.hd; j += 64) {
++            kc[soff + j] = k[tok * kvdim + kvh * pc.hd + j];
++            vc[soff + j] = v[tok * kvdim + kvh * pc.hd + j];
++        }
++    }
++}
+diff --git a/engine/vulkan/shaders/inkling2/nb_rope_kv_b.spv b/engine/vulkan/shaders/inkling2/nb_rope_kv_b.spv
+new file mode 100644
+index 0000000..e5ab1d8
+Binary files /dev/null and b/engine/vulkan/shaders/inkling2/nb_rope_kv_b.spv differ
 diff --git a/engine/vulkan/shaders/inkling2/nb_silu_mul.comp b/engine/vulkan/shaders/inkling2/nb_silu_mul.comp
 new file mode 100644
 index 0000000..ec07e0c
