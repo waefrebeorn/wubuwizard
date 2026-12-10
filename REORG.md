@@ -91,9 +91,10 @@ tools/agent_gauntlet/, tools/repodoc/, tools/vault/ already existed.
    4 python tools swept, -Isrc/quant added. inkling_gen relinked from
    new paths, oracle GEN_TEXT bit-identical. Headers stay in include/.
    CUDA .cu quant files deliberately left in src/ root (nvcc rules).
-   REMAINING groups: kv/ (wubu_kv*, wubu_lmcache, wubu_chain*), gemm/
-   (wubu_gemm*, wubu_*dot* non-quant), attn/ssm, moe/, tok/, misc.
-   Same procedure, one group per commit.
+   DONE 5b: kv/ — 42 files (wubu_kv*, wubu_lmcache), 102 refs swept,
+   -Isrc/kv added, inkling_gen relinked + oracle bit-identical.
+   REMAINING groups: gemm/ (wubu_gemm*, wubu_*dot* non-quant),
+   attn/ssm, moe/, tok/, misc. Same procedure, one group per commit.
 2. **Quant kernel unification**: gguf_reader.c dequant vs wubu_iq_c11.c
    vs quantized_dot_generic.c — pick ONE owner per format (backend
    dialects: scalar/SIMD/F16C under one header), delete-by-rewire the

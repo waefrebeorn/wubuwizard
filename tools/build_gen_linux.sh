@@ -47,7 +47,7 @@ SRCS=(
   legacy/inkling2-cpu/wubu_inkling2_kv_half.c # IEEE half codec for the f16 tier
   legacy/inkling2-cpu/wubu_inkling2_mem.c     # allocator contract: bump arena + A/B switch
   legacy/inkling2-cpu/wubu_inkling2_w16.c     # f16 weight staging: half the bytes for matrices decode streams
-  src/wubu_kv_q8.c
+  src/kv/wubu_kv_q8.c
   src/wubu_tqvec.c
   src/wubu_gguf_tokenizer.c
   src/wubu_tokenizer.c
@@ -76,7 +76,7 @@ SRCS=(
   src/wubu_k_repack.c    # synced from the Makefile inkling_gen rule: the builder had drifted and the gate could not link
   src/quant/dequant_iq2_xxs.c    # synced from the Makefile inkling_gen rule: the builder had drifted and the gate could not link
   legacy/inkling2-cpu/in2_kv_hier_shadow.c    # in2_kv_hier: KV-hierarchy shadow (wubu_inkling2_model.c references it; lane omitted -> link fail)
-  src/wubu_kv_table.c src/wubu_kv_tiers.c src/wubu_kv_dualslot.c src/wubu_kv_semigroup.c
+  src/kv/wubu_kv_table.c src/kv/wubu_kv_tiers.c src/kv/wubu_kv_dualslot.c src/kv/wubu_kv_semigroup.c
   src/wb_hive.c    # wb_hive_foreach, referenced by wubu_vk_lane.c (in the Makefile inkling_gen rule; lane omitted -> link fail)
 )  # synced to the Makefile inkling_gen rule (line 608)
 

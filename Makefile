@@ -10,7 +10,7 @@ CXX = g++
 # this file can fix. The CPU lanes are unaffected and remain the default.
 NVCC = $(firstword $(wildcard /usr/local/cuda-13.3/bin/nvcc) $(shell command -v nvcc 2>/dev/null) /usr/local/cuda/bin/nvcc)
 CUDA_HOME = /usr/local/cuda-13.3
-CFLAGS = -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -O3 -march=native -funroll-loops -ftree-vectorize -Wall -Wextra -Wno-unused-parameter -I include -Ilegacy/inkling2-cpu -Isrc/quant -I$(CUDA_HOME)/targets/x86_64-linux/include -fopenmp
+CFLAGS = -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -O3 -march=native -funroll-loops -ftree-vectorize -Wall -Wextra -Wno-unused-parameter -I include -Ilegacy/inkling2-cpu -Isrc/quant -Isrc/kv -I$(CUDA_HOME)/targets/x86_64-linux/include -fopenmp
 # Policy-only gates that must not use aligned AVX stack stores on MinGW.
 CFLAGS_NOAVX = $(filter-out -mavx2 -mfma -mavx -mf16c,$(CFLAGS))
 LDFLAGS = -lm -fopenmp
@@ -42,10 +42,10 @@ test_sse: tools/api_server.c
 	$(CC) $(CFLAGS) -o $@ $< $(LDFLAGS)
 
 # Object files
-CORE_OBJ = src/wubu_wall.o src/wubu_sd_ops.o src/wubu_ssm.o src/wubu_ssm_chunked.o src/wubu_mobius.o src/wubu_nested_ssm.o src/wubu_nested_ssm_backward.o src/wubu_moe.o src/wubu_topk.o src/wubu_moe_backward.o src/wubu_moe_hyperbolic.o src/wubu_poincare_ssm_backward.o src/wubu_poincare_gqa.o src/wubu_poincare_gqa_backward.o src/wubu_mobius_linear.o src/wubu_hyperbolic_output_proj.o src/wubu_vision.o src/wubu_dims.o src/wubu_dims_gpu_stub.o src/wubu_model_arch.o src/wubu_rotate.o src/wubu_ops.o src/wubu_dense_ffn.o src/quant/gguf_reader.o src/qlearner.o src/rsgd.o src/wubu_tst.o src/quant/dequant_iq2_xxs.o src/quant/quantized_matmul.o src/quant/quantized_dot_generic.o src/quant/wubu_vecdot_iq.o src/quant/wubu_dequant_fp4.o src/wubu_vecdot_q3_k.o src/quant/wubu_vecdot_iq4xs.o src/wubu_vecdot_q4_0.o src/quant/wubu_vecdot_iq2xs.o src/quant/wubu_vecdot_iq2xs_kernels.o src/wubu_fp8.o src/wubu_lora.o src/wubu_vecdot_dispatch.o src/wubu_vram_plan.o src/wubu_neuron_cluster.o src/wubu_offload_plan.o src/wubu_ssd_row_reuse.o src/wubu_radix_cache.o src/wubu_overlap_sched.o src/wubu_admission.o src/wubu_grammar_fsm.o src/wubu_sampler_chain.o src/wubu_pretoken.o src/wubu_chat_template.o src/wubu_sleep_alloc.o src/wubu_lora_slots.o src/wubu_hicache.o src/wubu_recompute_sched.o src/wubu_expert_trace.o src/wubu_tree_verify.o src/wubu_skip_softmax.o src/wubu_eagle3.o src/wubu_spec_size.o src/wubu_dynact.o src/wubu_isq_plan.o src/wubu_kv_lazy.o src/wubu_blob_store.o src/wubu_fp8_attn.o src/wubu_capacity_sched.o src/wubu_ext_kv.o src/wubu_fp8_kv.o src/wubu_unified_arena.o src/wubu_page_radix.o src/wubu_agent_state.o src/wubu_invalid_kv.o src/wubu_spec_search.o src/wubu_tv_accept.o src/wubu_draft_kv.o src/wubu_sparse_indexer.o src/wubu_lowrank_kv.o src/wubu_sq_agreement.o src/wubu_mx8.o src/wubu_zero_logits.o src/wubu_markov_w4.o src/wubu_hostkv.o src/wubu_bitnest.o src/wubu_readkv.o src/wubu_ssd_expert.o src/wubu_seqmoe.o src/wubu_expert_residency.o src/wubu_hc.o src/wubu_spice.o src/wubu_rocketkv.o src/wubu_proxy_route.o src/wubu_uno.o src/wubu_dflash.o src/wubu_frspec.o src/wubu_specprefill.o src/wubu_online_sd.o src/wubu_layerskip.o src/wubu_blockverify.o src/wubu_dspark.o src/quant/wubu_specquant.o src/wubu_memspec.o src/wubu_leanstream.o src/wubu_tensorfold.o src/wubu_titan.o src/wubu_strata.o src/wubu_goal.o src/wubu_goal_steer.o src/wubu_goal_resample.o src/wubu_harness_bandit.o src/wubu_ttc_budget.o src/wubu_kv_exact.o src/wubu_swa_reclaim.o src/wubu_spec_budget.o src/wubu_spec_seed.o src/wubu_spec_constrained.o src/wubu_kernel_spec.o src/wubu_kv_qfmt.o src/wubu_kv_fetch.o src/quant/wubu_simd_quant.o src/wubu_diff_sampler.o src/wubu_state_version.o
+CORE_OBJ = src/wubu_wall.o src/wubu_sd_ops.o src/wubu_ssm.o src/wubu_ssm_chunked.o src/wubu_mobius.o src/wubu_nested_ssm.o src/wubu_nested_ssm_backward.o src/wubu_moe.o src/wubu_topk.o src/wubu_moe_backward.o src/wubu_moe_hyperbolic.o src/wubu_poincare_ssm_backward.o src/wubu_poincare_gqa.o src/wubu_poincare_gqa_backward.o src/wubu_mobius_linear.o src/wubu_hyperbolic_output_proj.o src/wubu_vision.o src/wubu_dims.o src/wubu_dims_gpu_stub.o src/wubu_model_arch.o src/wubu_rotate.o src/wubu_ops.o src/wubu_dense_ffn.o src/quant/gguf_reader.o src/qlearner.o src/rsgd.o src/wubu_tst.o src/quant/dequant_iq2_xxs.o src/quant/quantized_matmul.o src/quant/quantized_dot_generic.o src/quant/wubu_vecdot_iq.o src/quant/wubu_dequant_fp4.o src/wubu_vecdot_q3_k.o src/quant/wubu_vecdot_iq4xs.o src/wubu_vecdot_q4_0.o src/quant/wubu_vecdot_iq2xs.o src/quant/wubu_vecdot_iq2xs_kernels.o src/wubu_fp8.o src/wubu_lora.o src/wubu_vecdot_dispatch.o src/wubu_vram_plan.o src/wubu_neuron_cluster.o src/wubu_offload_plan.o src/wubu_ssd_row_reuse.o src/wubu_radix_cache.o src/wubu_overlap_sched.o src/wubu_admission.o src/wubu_grammar_fsm.o src/wubu_sampler_chain.o src/wubu_pretoken.o src/wubu_chat_template.o src/wubu_sleep_alloc.o src/wubu_lora_slots.o src/wubu_hicache.o src/wubu_recompute_sched.o src/wubu_expert_trace.o src/wubu_tree_verify.o src/wubu_skip_softmax.o src/wubu_eagle3.o src/wubu_spec_size.o src/wubu_dynact.o src/wubu_isq_plan.o src/kv/wubu_kv_lazy.o src/wubu_blob_store.o src/wubu_fp8_attn.o src/wubu_capacity_sched.o src/wubu_ext_kv.o src/wubu_fp8_kv.o src/wubu_unified_arena.o src/wubu_page_radix.o src/wubu_agent_state.o src/wubu_invalid_kv.o src/wubu_spec_search.o src/wubu_tv_accept.o src/wubu_draft_kv.o src/wubu_sparse_indexer.o src/wubu_lowrank_kv.o src/wubu_sq_agreement.o src/wubu_mx8.o src/wubu_zero_logits.o src/wubu_markov_w4.o src/wubu_hostkv.o src/wubu_bitnest.o src/wubu_readkv.o src/wubu_ssd_expert.o src/wubu_seqmoe.o src/wubu_expert_residency.o src/wubu_hc.o src/wubu_spice.o src/wubu_rocketkv.o src/wubu_proxy_route.o src/wubu_uno.o src/wubu_dflash.o src/wubu_frspec.o src/wubu_specprefill.o src/wubu_online_sd.o src/wubu_layerskip.o src/wubu_blockverify.o src/wubu_dspark.o src/quant/wubu_specquant.o src/wubu_memspec.o src/wubu_leanstream.o src/wubu_tensorfold.o src/wubu_titan.o src/wubu_strata.o src/wubu_goal.o src/wubu_goal_steer.o src/wubu_goal_resample.o src/wubu_harness_bandit.o src/wubu_ttc_budget.o src/kv/wubu_kv_exact.o src/wubu_swa_reclaim.o src/wubu_spec_budget.o src/wubu_spec_seed.o src/wubu_spec_constrained.o src/wubu_kernel_spec.o src/kv/wubu_kv_qfmt.o src/kv/wubu_kv_fetch.o src/quant/wubu_simd_quant.o src/wubu_diff_sampler.o src/wubu_state_version.o
 # wubu_gguf_names.o belongs to the model layer, not to one tool: it is the ROLE resolver every loader site should use
 # instead of a hardcoded "blk.%d.<name>", and a resolver that only some binaries link is a resolver that drifts.
-MODEL_OBJ = src/wubu_model.o src/wubu_gguf_names.o src/wubu_kv_nvfp4.o $(CORE_OBJ)
+MODEL_OBJ = src/wubu_model.o src/wubu_gguf_names.o src/kv/wubu_kv_nvfp4.o $(CORE_OBJ)
 CORE_OBJ += src/wubu_ev_depth.o
 CORE_OBJ += src/wubu_adapt_len.o
 CORE_OBJ += src/wubu_tree_accept.o
@@ -55,7 +55,7 @@ CORE_OBJ += src/wubu_replay_ssm.o
 CORE_OBJ += src/wubu_keyed_sample.o
 CORE_OBJ += src/wubu_accept_table.o
 CORE_OBJ += src/wubu_two_level_verify.o
-CORE_OBJ += src/wubu_kv_rollback.o
+CORE_OBJ += src/kv/wubu_kv_rollback.o
 CORE_OBJ += src/wubu_early_expert.o
 CORE_OBJ += src/wubu_batch_h2d.o
 CORE_OBJ += src/wubu_layer_probe.o
@@ -88,13 +88,13 @@ CORE_OBJ += src/wubu_gqa_index.o
 CORE_OBJ += src/wubu_expert_stage.o
 CORE_OBJ += src/wubu_aot_pack.o
 CORE_OBJ += src/wubu_adaptive_cap.o
-CORE_OBJ += src/wubu_kv8.o
+CORE_OBJ += src/kv/wubu_kv8.o
 CORE_OBJ += src/wubu_agent_spec.o
 CORE_OBJ += src/wubu_spectr_select.o
 CORE_OBJ += src/wubu_loop_place.o
 CORE_OBJ += src/wubu_bench_stats.o
 CORE_OBJ += src/wubu_virt_kv.o
-CORE_OBJ += src/wubu_kv_connector.o
+CORE_OBJ += src/kv/wubu_kv_connector.o
 CORE_OBJ += src/wubu_fp8_shift.o
 # gguf_reader.c calls wubu_iq_dot_q6_K_q8K (defined in wubu_iq_c11.c) for Q6_K dequant, so every target that links
 # the reader needs this object. It was only in the inkling_gen line, which is why test_iq2s_q8_bin and test_sd_ops_bin
@@ -185,7 +185,7 @@ src/wubu_dynact.o: src/wubu_dynact.c include/wubu_dynact.h
 src/wubu_isq_plan.o: src/wubu_isq_plan.c include/wubu_isq_plan.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-src/wubu_kv_lazy.o: src/wubu_kv_lazy.c include/wubu_kv_lazy.h
+src/kv/wubu_kv_lazy.o: src/kv/wubu_kv_lazy.c include/wubu_kv_lazy.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 src/wubu_blob_store.o: src/wubu_blob_store.c include/wubu_blob_store.h
@@ -337,7 +337,7 @@ src/wubu_accept_table.o: src/wubu_accept_table.c include/wubu_accept_table.h
 src/wubu_two_level_verify.o: src/wubu_two_level_verify.c include/wubu_two_level_verify.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-src/wubu_kv_rollback.o: src/wubu_kv_rollback.c include/wubu_kv_rollback.h
+src/kv/wubu_kv_rollback.o: src/kv/wubu_kv_rollback.c include/wubu_kv_rollback.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 src/wubu_early_expert.o: src/wubu_early_expert.c include/wubu_early_expert.h
@@ -433,7 +433,7 @@ src/wubu_aot_pack.o: src/wubu_aot_pack.c include/wubu_aot_pack.h
 src/wubu_adaptive_cap.o: src/wubu_adaptive_cap.c include/wubu_adaptive_cap.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-src/wubu_kv8.o: src/wubu_kv8.c include/wubu_kv8.h
+src/kv/wubu_kv8.o: src/kv/wubu_kv8.c include/wubu_kv8.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 src/wubu_agent_spec.o: src/wubu_agent_spec.c include/wubu_agent_spec.h
@@ -451,7 +451,7 @@ src/wubu_bench_stats.o: src/wubu_bench_stats.c include/wubu_bench_stats.h
 src/wubu_virt_kv.o: src/wubu_virt_kv.c include/wubu_virt_kv.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
-src/wubu_kv_connector.o: src/wubu_kv_connector.c include/wubu_kv_connector.h
+src/kv/wubu_kv_connector.o: src/kv/wubu_kv_connector.c include/wubu_kv_connector.h
 	$(CC) $(CFLAGS) -c -o $@ $<
 
 src/wubu_fp8_shift.o: src/wubu_fp8_shift.c include/wubu_fp8_shift.h
@@ -605,7 +605,7 @@ inkling_gen: tools/inkling_gen.c src/quant/wubu_iq2_panel.c src/quant/wubu_q8_do
              legacy/inkling2-cpu/wubu_inkling2_fullseq.c \
              legacy/inkling2-cpu/wubu_inkling2_fwd.c \
              legacy/inkling2-cpu/wubu_inkling2_kv.c legacy/inkling2-cpu/wubu_inkling2_kv_snap.c \
-             legacy/inkling2-cpu/in2_kv_hier_shadow.c src/wubu_kv_table.c src/wubu_kv_tiers.c src/wubu_kv_dualslot.c src/wubu_kv_semigroup.c \
+             legacy/inkling2-cpu/in2_kv_hier_shadow.c src/kv/wubu_kv_table.c src/kv/wubu_kv_tiers.c src/kv/wubu_kv_dualslot.c src/kv/wubu_kv_semigroup.c \
              legacy/inkling2-cpu/wubu_inkling2_kv_half.c \
              legacy/inkling2-cpu/wubu_inkling2_load.c \
              src/wubu_moe_group.c \
@@ -614,7 +614,7 @@ inkling_gen: tools/inkling_gen.c src/quant/wubu_iq2_panel.c src/quant/wubu_q8_do
              legacy/inkling2-cpu/wubu_inkling2_model.c \
              legacy/inkling2-cpu/wubu_inkling2_w16.c \
              src/quant/wubu_iq_c11.c \
-             src/wubu_kv_q8.c \
+             src/kv/wubu_kv_q8.c \
              src/wubu_spawn.c \
              src/wubu_tokenizer.c \
              src/wubu_tqvec.c \
@@ -958,7 +958,7 @@ test_wubu_wall: tools/test_wubu_wall.c src/wubu_wall.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 	@./$@
 
-test_sd_ops_bin: tools/test_sd_ops_q40.c $(CORE_OBJ) src/wubu_kv_nvfp4.o
+test_sd_ops_bin: tools/test_sd_ops_q40.c $(CORE_OBJ) src/kv/wubu_kv_nvfp4.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 test_sd_ops: test_sd_ops_bin
@@ -1042,7 +1042,7 @@ test_eg14_template: tools/test_eg14_template.c src/wubu_chat_template.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-15: disaggregated prefill/decode handoff.
-test_eg15_pd: tools/test_eg15_pd.c src/wubu_pd_serve.c src/wubu_pd_split.c src/wubu_kv_transfer.c src/wubu_win.c
+test_eg15_pd: tools/test_eg15_pd.c src/wubu_pd_serve.c src/wubu_pd_split.c src/kv/wubu_kv_transfer.c src/wubu_win.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-16: tagged sleep/wake allocator with partial restore.
@@ -1090,7 +1090,7 @@ test_eg27_isq: tools/test_eg27_isq.c src/wubu_isq_plan.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-28: lazy per-layer KV quantization.
-test_eg28_kvquant: tools/test_eg28_kvquant.c src/wubu_kv_lazy.c
+test_eg28_kvquant: tools/test_eg28_kvquant.c src/kv/wubu_kv_lazy.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-29: SHA-256 content-addressed blob store.
@@ -1350,7 +1350,7 @@ test_eg92_two_level_verify: tools/test_eg92_two_level_verify.c src/wubu_two_leve
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-93: bounded-checkpoint KV prefix rollback gate.
-test_eg93_kv_rollback: tools/test_eg93_kv_rollback.c src/wubu_kv_rollback.c
+test_eg93_kv_rollback: tools/test_eg93_kv_rollback.c src/kv/wubu_kv_rollback.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-96: cross-layer early expert read gate.
@@ -1486,7 +1486,7 @@ test_eg66_adaptive_cap: tools/test_eg66_adaptive_cap.c src/wubu_adaptive_cap.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-66d: kv8 INT8 K/V codec gate.
-test_eg66_kv8: tools/test_eg66_kv8.c src/wubu_kv8.c
+test_eg66_kv8: tools/test_eg66_kv8.c src/kv/wubu_kv8.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-39c: adaptive agent speculation gate.
@@ -1510,7 +1510,7 @@ test_eg107_virt_kv: tools/test_eg107_virt_kv.c src/wubu_virt_kv.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-108: LMCache-style KV connector gate.
-test_eg108_kv_connector: tools/test_eg108_kv_connector.c src/wubu_kv_connector.c
+test_eg108_kv_connector: tools/test_eg108_kv_connector.c src/kv/wubu_kv_connector.c
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 # EG-109: table-free E4M3 arithmetic decode gate.
@@ -1589,7 +1589,7 @@ test_harness_bandit: tools/test_harness_bandit.c src/wubu_harness_bandit.o
 test_ttc_budget: tools/test_ttc_budget.c src/wubu_ttc_budget.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_kv_alloc_exact: tools/test_kv_alloc_exact.c src/wubu_kv_exact.o
+test_kv_alloc_exact: tools/test_kv_alloc_exact.c src/kv/wubu_kv_exact.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 test_swa_reclaim: tools/test_swa_reclaim.c src/wubu_swa_reclaim.o
@@ -1607,10 +1607,10 @@ test_spec_constrained: tools/test_spec_constrained.c src/wubu_spec_constrained.o
 test_kernel_identity: tools/test_kernel_identity.c src/wubu_kernel_spec.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_kv_qfmt: tools/test_kv_qfmt.c src/wubu_kv_qfmt.o
+test_kv_qfmt: tools/test_kv_qfmt.c src/kv/wubu_kv_qfmt.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
-test_kv_fetch: tools/test_kv_fetch.c src/wubu_kv_fetch.o
+test_kv_fetch: tools/test_kv_fetch.c src/kv/wubu_kv_fetch.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 test_simd_quant: tools/test_simd_quant.c src/quant/wubu_simd_quant.o
@@ -1653,8 +1653,8 @@ test_oracle_diff: oracle_diff_bin
 iq2_panel_gemm_probe_bin: tools/iq2_panel_gemm_probe.c src/quant/wubu_iq2_panel.c src/quant/dequant_iq2_xxs.c
 	$(CC) $(CFLAGS) -Iinclude -Isrc -Illama -o $@ $^ -lm
 
-test_iq2s_q8_bin: tools/test_iq2s_q8.c $(CORE_OBJ) src/wubu_kv_nvfp4.o
-	$(CC) $(CFLAGS) -o $@ tools/test_iq2s_q8.c $(CORE_OBJ) src/wubu_kv_nvfp4.o $(LDFLAGS)
+test_iq2s_q8_bin: tools/test_iq2s_q8.c $(CORE_OBJ) src/kv/wubu_kv_nvfp4.o
+	$(CC) $(CFLAGS) -o $@ tools/test_iq2s_q8.c $(CORE_OBJ) src/kv/wubu_kv_nvfp4.o $(LDFLAGS)
 
 .PHONY: test_iq2s_q8
 test_iq2s_q8: test_iq2s_q8_bin
@@ -1982,8 +1982,8 @@ gemm_i8_test: tools/gemm_i8_test.c src/wubu_vk_gemm_i8.c shaders/mul_mm_i8.spv
 shaders/mul_mm_i8.spv: shaders/mul_mm_i8.comp
 	glslangValidator -V --target-env vulkan1.3 $< -o $@
 
-test_kv_dualslot: tools/test_kv_dualslot.c src/wubu_kv_dualslot.c include/wubu_kv_dualslot.h
-	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_dualslot.c src/wubu_kv_dualslot.c -lm
+test_kv_dualslot: tools/test_kv_dualslot.c src/kv/wubu_kv_dualslot.c include/wubu_kv_dualslot.h
+	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_dualslot.c src/kv/wubu_kv_dualslot.c -lm
 test_kv_snap: tools/test_kv_snap.c src/quant/wubu_iq2_panel.c src/quant/wubu_q8_dot.c src/wubu_vk_lane.c src/wb_hive.c legacy/inkling2-cpu/in2_probe.c legacy/inkling2-cpu/in2_moe.c legacy/inkling2-cpu/in2_lane.c legacy/inkling2-cpu/in2_dn.c legacy/inkling2-cpu/in2_sliding.c legacy/inkling2-cpu/in2_layer.c legacy/inkling2-cpu/in2_phase.c legacy/inkling2-cpu/in2_init.c legacy/inkling2-cpu/in2_attn.c legacy/inkling2-cpu/in2_quant.c legacy/inkling2-cpu/in2_tensor.c legacy/inkling2-cpu/in2_state.c src/wubu_k_repack.c src/quant/dequant_iq2_xxs.c src/quant/gguf_reader.c \
              src/quant/quantized_dot_generic.c \
              src/quant/quantized_matmul.c src/wubu_dims.c src/wubu_dims_gpu_stub.c \
@@ -1996,7 +1996,7 @@ test_kv_snap: tools/test_kv_snap.c src/quant/wubu_iq2_panel.c src/quant/wubu_q8_
              legacy/inkling2-cpu/wubu_inkling2_fullseq.c \
              legacy/inkling2-cpu/wubu_inkling2_fwd.c \
              legacy/inkling2-cpu/wubu_inkling2_kv.c legacy/inkling2-cpu/wubu_inkling2_kv_snap.c \
-             legacy/inkling2-cpu/in2_kv_hier_shadow.c src/wubu_kv_table.c src/wubu_kv_tiers.c src/wubu_kv_dualslot.c src/wubu_kv_semigroup.c \
+             legacy/inkling2-cpu/in2_kv_hier_shadow.c src/kv/wubu_kv_table.c src/kv/wubu_kv_tiers.c src/kv/wubu_kv_dualslot.c src/kv/wubu_kv_semigroup.c \
              legacy/inkling2-cpu/wubu_inkling2_kv_half.c \
              legacy/inkling2-cpu/wubu_inkling2_load.c \
              src/wubu_moe_group.c \
@@ -2005,7 +2005,7 @@ test_kv_snap: tools/test_kv_snap.c src/quant/wubu_iq2_panel.c src/quant/wubu_q8_
              legacy/inkling2-cpu/wubu_inkling2_model.c \
              legacy/inkling2-cpu/wubu_inkling2_w16.c \
              src/quant/wubu_iq_c11.c \
-             src/wubu_kv_q8.c \
+             src/kv/wubu_kv_q8.c \
              src/wubu_spawn.c \
              src/wubu_tokenizer.c \
              src/wubu_tqvec.c \
@@ -2017,38 +2017,38 @@ test_kv_snap: tools/test_kv_snap.c src/quant/wubu_iq2_panel.c src/quant/wubu_q8_
              src/wubu_wall.c
 	$(CC) $(CFLAGS) -fopenmp -Iinclude -Isrc -Illama -o $@ $^ $(LDFLAGS) -lm -lpthread -ldl -lvulkan
 
-test_kv_tiers: tools/test_kv_tiers.c src/wubu_kv_tiers.c include/wubu_kv_tiers.h
-	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_tiers.c src/wubu_kv_tiers.c -lm
+test_kv_tiers: tools/test_kv_tiers.c src/kv/wubu_kv_tiers.c include/wubu_kv_tiers.h
+	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_tiers.c src/kv/wubu_kv_tiers.c -lm
 
-test_kv_ssd: tools/test_kv_ssd.c src/wubu_kv_ssd.c include/wubu_kv_ssd.h
-	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_ssd.c src/wubu_kv_ssd.c -lpthread
+test_kv_ssd: tools/test_kv_ssd.c src/kv/wubu_kv_ssd.c include/wubu_kv_ssd.h
+	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_ssd.c src/kv/wubu_kv_ssd.c -lpthread
 
-test_kv_nvfp4: tools/test_kv_nvfp4.c src/wubu_kv_nvfp4.c include/wubu_kv_nvfp4.h
-	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_nvfp4.c src/wubu_kv_nvfp4.c -lm
+test_kv_nvfp4: tools/test_kv_nvfp4.c src/kv/wubu_kv_nvfp4.c include/wubu_kv_nvfp4.h
+	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_nvfp4.c src/kv/wubu_kv_nvfp4.c -lm
 test_edit_burst: tools/test_edit_burst.c src/wubu_edit_burst.c include/wubu_edit_burst.h
 	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_edit_burst.c src/wubu_edit_burst.c -lm
 	./$@
 
-test_kv_semigroup: tools/test_kv_semigroup.c src/wubu_kv_semigroup.c src/wubu_kv_dualslot.c include/wubu_kv_semigroup.h include/wubu_kv_dualslot.h
-	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_semigroup.c src/wubu_kv_semigroup.c src/wubu_kv_dualslot.c -lm
+test_kv_semigroup: tools/test_kv_semigroup.c src/kv/wubu_kv_semigroup.c src/kv/wubu_kv_dualslot.c include/wubu_kv_semigroup.h include/wubu_kv_dualslot.h
+	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_semigroup.c src/kv/wubu_kv_semigroup.c src/kv/wubu_kv_dualslot.c -lm
 
-test_kv_table: tools/test_kv_table.c src/wubu_kv_table.c src/wubu_kv_tiers.c include/wubu_kv_table.h include/wubu_kv_tiers.h
-	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_table.c src/wubu_kv_table.c src/wubu_kv_tiers.c -lm
+test_kv_table: tools/test_kv_table.c src/kv/wubu_kv_table.c src/kv/wubu_kv_tiers.c include/wubu_kv_table.h include/wubu_kv_tiers.h
+	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_table.c src/kv/wubu_kv_table.c src/kv/wubu_kv_tiers.c -lm
 
-test_kv_dc: tools/test_kv_dc.c src/wubu_kv_dc.c include/wubu_kv_dc.h
-	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_dc.c src/wubu_kv_dc.c -lm
+test_kv_dc: tools/test_kv_dc.c src/kv/wubu_kv_dc.c include/wubu_kv_dc.h
+	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_dc.c src/kv/wubu_kv_dc.c -lm
 
-test_kv_dc_compose: tools/test_kv_dc_compose.c src/wubu_kv_dc.c include/wubu_kv_dc.h
-	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_dc_compose.c src/wubu_kv_dc.c -lm
+test_kv_dc_compose: tools/test_kv_dc_compose.c src/kv/wubu_kv_dc.c include/wubu_kv_dc.h
+	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_dc_compose.c src/kv/wubu_kv_dc.c -lm
 
-test_kv_spans: tools/test_kv_spans.c src/wubu_kv_spans.c include/wubu_kv_spans.h
-	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_spans.c src/wubu_kv_spans.c -lm
+test_kv_spans: tools/test_kv_spans.c src/kv/wubu_kv_spans.c include/wubu_kv_spans.h
+	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_spans.c src/kv/wubu_kv_spans.c -lm
 
-test_kv_deltanet: tools/test_kv_deltanet.c src/wubu_kv_deltanet.c include/wubu_kv_deltanet.h
-	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_deltanet.c src/wubu_kv_deltanet.c -lm
+test_kv_deltanet: tools/test_kv_deltanet.c src/kv/wubu_kv_deltanet.c include/wubu_kv_deltanet.h
+	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_deltanet.c src/kv/wubu_kv_deltanet.c -lm
 
-test_kv_hierarchy_attn: tools/test_kv_hierarchy_attn.c src/wubu_kv_dc.c src/wubu_kv_dualslot.c include/wubu_kv_dc.h include/wubu_kv_dualslot.h
-	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_hierarchy_attn.c src/wubu_kv_dc.c src/wubu_kv_dualslot.c -lm
+test_kv_hierarchy_attn: tools/test_kv_hierarchy_attn.c src/kv/wubu_kv_dc.c src/kv/wubu_kv_dualslot.c include/wubu_kv_dc.h include/wubu_kv_dualslot.h
+	$(CC) $(CFLAGS) -Iinclude -o $@ tools/test_kv_hierarchy_attn.c src/kv/wubu_kv_dc.c src/kv/wubu_kv_dualslot.c -lm
 
 gemm_i8_bench: tools/gemm_i8_bench.c src/wubu_vk_gemm_i8.c shaders/mul_mm_i8.spv
 	$(CC) $(CFLAGS) -Iinclude -o $@ tools/gemm_i8_bench.c src/wubu_vk_gemm_i8.c $(LDFLAGS) -lvulkan
@@ -2072,7 +2072,7 @@ vk_dispatch_probe: $(VKD_SRC) include/wubu_vk_lane.h
 # CPU STINKY: reference-side numerics only -- see src/CPU_STINKY_DO_NOT_USE_ONLY_FOR_COSINE_MARH/README.md.
 # The audit is built from this folder and exists to be the reference side of a parity/cosine comparison.
 CPU_STINKY_DIR := src/CPU_STINKY_DO_NOT_USE_ONLY_FOR_COSINE_MARH
-cpu_stinky_audit: tools/test_numerical_audit.c $(CPU_STINKY_DIR)/wubu_numerical_audit.c src/wubu_kv_adaptive.c
+cpu_stinky_audit: tools/test_numerical_audit.c $(CPU_STINKY_DIR)/wubu_numerical_audit.c src/kv/wubu_kv_adaptive.c
 	$(CC) $(CFLAGS) -Iinclude -o /tmp/cpu_stinky_audit $^ $(LDFLAGS)
 	/tmp/cpu_stinky_audit
 
