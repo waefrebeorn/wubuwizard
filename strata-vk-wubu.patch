@@ -53,7 +53,7 @@ index 5982bfb..ea7247e 100644
                          for (float& x : kd) x *= 3.0f;
                          for (float& x : vd) x *= 3.0f;
 diff --git a/engine/src/inkling2/ink_main.cpp b/engine/src/inkling2/ink_main.cpp
-index cd75184..05f8c39 100644
+index cd75184..cd4146b 100644
 --- a/engine/src/inkling2/ink_main.cpp
 +++ b/engine/src/inkling2/ink_main.cpp
 @@ -16,6 +16,9 @@
@@ -75,17 +75,19 @@ index cd75184..05f8c39 100644
      InkModelFile mf;
      std::string err;
      if (!mf.open(model_path, err, false, bopts.dspark_path)) {
-@@ -247,7 +250,8 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
+@@ -247,7 +250,10 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
      // FNV-1a over the greedy ids of the plain decode loop: a build that changes no token keeps the fingerprint.
      uint64_t ids_fp = 1469598103934665603ull;
      int ids_n = 0;
 -    auto fp_tok = [&](int32_t t) { ids_fp = (ids_fp ^ static_cast<uint32_t>(t)) * 1099511628211ull; ++ids_n; };
 +    std::vector<int32_t> gen_ids; // --gen-out payload (parallel=1 plain loop semantics)
++    // gen-out completeness: prefill argmax is generate-token 0 (ids_fp excludes it by design).
++    if (gen_out && P >= 1) gen_ids.push_back(next_tok[0]);
 +    auto fp_tok = [&](int32_t t) { ids_fp = (ids_fp ^ static_cast<uint32_t>(t)) * 1099511628211ull; ++ids_n; gen_ids.push_back(t); };
      int total_gen = 0;
      if (use_dspark && P == 1) {
          int cur_pos = prompt_len;
-@@ -260,6 +264,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
+@@ -260,6 +266,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
                      0, next_tok[0], cur_pos, rem, emitted, &drafted, err);
                  if (n_emit < 0) { fprintf(stderr, "bench spec err: %s\n", err.c_str()); return 1; }
                  if (n_emit > 0) {
@@ -93,7 +95,7 @@ index cd75184..05f8c39 100644
                      next_tok[0] = emitted[n_emit - 1];
                      cur_pos += n_emit;
                      total_gen += n_emit;
-@@ -276,6 +281,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
+@@ -276,6 +283,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
              int32_t best = 0;
              for (int i = 1; i < V; ++i) if (logits[i] > logits[best]) best = i;
              next_tok[0] = best;
@@ -101,7 +103,7 @@ index cd75184..05f8c39 100644
              ++total_gen;
          }
      } else if (use_dspark && P >= 2 && backend->supports_batched_dspark()) {
-@@ -323,6 +329,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
+@@ -323,6 +331,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
                  int32_t best = 0;
                  for (int i = 1; i < V; ++i) if (lg[i] > lg[best]) best = i;
                  next_tok[s] = best;
@@ -109,7 +111,7 @@ index cd75184..05f8c39 100644
                  ++slot_pos[s];
                  ++slot_gen[s];
                  ++total_gen;
-@@ -346,6 +353,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
+@@ -346,6 +355,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
                  int32_t best = 0;
                  for (int i = 1; i < V; ++i) if (lg[i] > lg[best]) best = i;
                  next_tok[s] = best;
@@ -117,7 +119,7 @@ index cd75184..05f8c39 100644
                  ++slot_pos[s];
                  ++slot_gen[s];
                  ++total_gen;
-@@ -392,7 +400,16 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
+@@ -392,7 +402,16 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
      printf("[bench] backend=%s format=%s parallel=%d gpus=%d kv=%s prompt=%d gen=%d | prefill=%.1f ppts (%.2fs) | decode=%.1f tps agg (%.1f tps/slot, %.2fs)\n",
             backend->backend_name(), source_kind_name(mf.kind), P, bo.gpus, kv_dtype_name(backend->stats().kv_dtype),
             prompt_len, gen_len, ppts, pf_s, tps_agg, tps_agg / P, dec_s);
@@ -135,7 +137,7 @@ index cd75184..05f8c39 100644
      return 0;
  }
  
-@@ -1087,6 +1104,7 @@ int main(int argc, char** argv) {
+@@ -1087,6 +1106,7 @@ int main(int argc, char** argv) {
      bool fast_kernels_flag = false;   // --fast-kernels: the card's opt-in fast kernel set (STRATA_INK_FAST_KERNELS=1)
      int tkl_chunk = 2048;
      int bench_prompt = 64, bench_gen = 32, spec_check_n = 0, ring_check_stride = 0, batch_check_n = 0;
@@ -143,7 +145,7 @@ index cd75184..05f8c39 100644
      bool bench_ctx_explicit = false;
      float cli_temp = 0.0f;
  
-@@ -1253,6 +1271,8 @@ int main(int argc, char** argv) {
+@@ -1253,6 +1273,8 @@ int main(int argc, char** argv) {
              bench_prompt = std::atoi(next().c_str());
          } else if (a == "--gen") {
              bench_gen = std::atoi(next().c_str());
@@ -152,7 +154,7 @@ index cd75184..05f8c39 100644
          } else if (a == "--prompt-ids") {
              prompt_ids_str = next();
              if (!prompt_ids_str.empty() && prompt_ids_str[0] == '@') {   // @file: the ids in a text file
-@@ -1437,7 +1457,25 @@ int main(int argc, char** argv) {
+@@ -1437,7 +1459,25 @@ int main(int argc, char** argv) {
          }
          return cmd_spec_check(cfg.model_path, cfg.bopts, cfg.force_cpu, sc_ids, spec_check_n);
      }

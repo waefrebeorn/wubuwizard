@@ -3050,3 +3050,5 @@ Slice 4: prefill M>1 (block attn + q8row GEMM batch) + real-text tokenizer path.
 - Slice-1 seam flaw found: bench gen-out DROPS prefill-argmax token (PR-branch bench semantics; main counts it). VK GEN_TEXT via CLI loses first token (" Paris" -> "."). Fix: collect prefill argmax into gen_ids (slot0) without touching ids_fp.
 - Free-running VK text: structured but loops prompt after token ~10 (same degenerate family as legacy's own loops, earlier onset).
 - Remake options: (a) accept strata-vk numerics (81% teacher-forced agreement, fast); (b) write exact IQ1_S gguf_w13/w2 kernels for the empty stubs -> removes MoE requant error, trunk still transcoded; (c) raise dl-wrap chunk cap + S6_K transcode (less error, more RAM traffic).
+- Slice 1 seam FIXED: bench gen-out now prepends prefill argmax (ids_fp unchanged). Brain IN2_ENGINE=strata-vk GEN_TEXT = " Paris." then requant-diverges at token 7. Commit strata-vk + brain.
+- Slice 2 candidates: (b) exact IQ1_S gguf_w13/w2 kernels (kill MoE requant error); (c) raise dl-wrap chunk cap 4->8 + INK_GGUF_SK_BITS=6 (sec4 ~17.9GiB mmap, wrapped GTT reads slower). Measure teacher-forced agreement + logit RMS for choice.
