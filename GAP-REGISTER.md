@@ -2883,3 +2883,28 @@ All Stage A/B/C VK-GGUF numbers measured the zero-expert MoE — directionally
 useful, absolutely overstated. Real fix = IQ1_S gguf_w13/w2 grouped kernels.
 SF4 grouped-GEMM prefill kernels written (ink_moe_{gu,dn}_gemm) but UNVERIFIED:
 no all-SF4 model on hand (GGUF=0 SF4, SQ-15=1538 SF4 + 1534 SK) — env-gated off.
+## 2026-12-10 split-submit chain REJECTED (wall 11.24 vs 10.60s @64)
+IN2_CHAIN_SPLIT: dn async-pack promises at entry, GU leg submits while worker
+staging overlaps, dn pin waits after GU submit (doorbell shape). GUACT subset
+only engaged (deferred path device-lost, untested). Wall-clock worse: extra
+submit+fence+worker contention > overlap gain. Kept env-gated OFF. Also found:
+ty19 visits via discrete fallback measured FASTER than guact chain in one run
+(8.42 cumulative) -- unconfirmed, likely warmup variance.
+## 2026-12-10 seg2 one-graph MoE retest: still reject (2.4 tps vs ~8.5 direct)
+IN2_CB_CHAIN seg2 graph kernels lose to chain slab kernels. Dead.
+## 2026-12-10 @512 profile (ours, short prompt gen512): host serialization is the wall
+- Steady-state gatup=2307 total (1691 first-touch) = 4.5 uploads/tok, ~98.8% hit.
+  Tier/admission policy is NOT the lever at 4GB slab (matches lxe corpus:
+  hit rate set by capacity). DRAM-contention ceiling applies to pack+upload.
+- PHASE accounted 17.05s of ~74s wall. Graph GPU (TSBUCK @256) 8.485s/256tok
+  = 33ms/tok; HOSTGAP2 poll->submit 1.53s/256 = 6ms/tok. Remainder = poll-wait
+  exposure during chain preA/preB (10ms/tok host) + span transition gaps.
+- Chain: pre 5.25s + exec 13.99s @512 (19.4s of 74s). Splits rejected (above).
+- QUEUED (worker-staged dn, no extra submit): promises at entry, ONE chain CB
+  with vkCmdWaitSemaphores(bin_sem) before dn leg; worker signals after upload
+  batch completes. Overlaps staging behind gu leg without split-submit cost.
+- QUEUED: submit_io/poll_io seams in sliding (prep->seg) via doorbell infra
+  (wubu_vk_graph_submit_io/poll_io already exist) with poll at moe input only.
+- Corpus: /tmp/inference-optimization (lxe, 811 md). Key: adaptive-gpu-expert-
+  cache, overlapped-expert-cache-swap-timing, dram-contention-ceiling,
+  gemm1-gemm2-readiness-signaling. quantwiki.kindlingai.dev = codec reference.
