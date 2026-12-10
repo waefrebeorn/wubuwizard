@@ -252,4 +252,37 @@ int iq_elems_of(int s);
 #define IQ_ROWS_WG(s) (iq_slots[(s)].rows_wg)
 #define IQ_SPV(s)     (iq_slots[(s)].spv)
 #define IQ_SPV_NP(s)  (iq_slots[(s)].spv_np)
+extern pthread_mutex_t g_vk_lane_mtx;   /* group leaf def */
+extern long g_vk_inits;                 /* main-file def */
+extern double g_ts_ns; extern long g_ts_n;
+extern long g_ready_calls, g_ready_inits;
+extern unsigned long long g_lane_threads;
+extern _Thread_local double g_iq_checks;
+extern VkPipeline g_pipe_guact; extern VkPipelineLayout g_pl_guact;    /* group leaf defs */
+extern VkPipeline g_pipe_q20pack; extern VkPipelineLayout g_pl_q20pack; extern VkDescriptorSetLayout g_dsl_q20pack;
+typedef struct {
+    VkBuffer buf; VkDeviceMemory mem;          /* carved arena (device-local) */
+    VkBuffer stage; VkDeviceMemory stagem; unsigned char *stagep; /* thin-pack staging (mapped) */
+    VkBuffer xbuf, obuf; VkDeviceMemory xm, om; float *xmap, *omap; /* activation/output staging (mapped) */
+    VkCommandBuffer cb; VkFence fence;
+    VkDescriptorSetLayout dsl; VkPipelineLayout pl; VkPipeline pipe; VkDescriptorSet ds; VkDescriptorSet pack_ds;
+    struct { int64_t key; int32_t slot; } *tab; int tmask, nused;
+    long *slot_cnt, *slot_last; int64_t *slot_key; long tick; long fills_since_decay;
+    size_t slot_bytes, qbytes; int nslots, rows, n_in, nblk, ready, failed;
+    long hits, misses, fills;
+} q20_arena_t;
+extern q20_arena_t Q20A;   /* group leaf def */
+extern _Thread_local int t_iq_hold;   /* group leaf def */
+extern _Thread_local double g_up_s; extern size_t g_up_b; extern long g_up_n;
+extern VkQueryPool g_ts_pool; extern int g_ts_on; extern float g_ts_period;
+extern long wubu_vk_rows_ty[64];
+int iq_slot_m(int ty);
+int wubu_vk_matvec_locked(int64_t tensor_id, const void *rows, int ty, int n_rows, int n_in, const float *x, int nn, float *y, mv_ctx_t *cx);
+VkPipeline pipe_guact(void);
+int iq_begin_inner(int64_t id, const void *rows, int ty, int n_rows_total, int n_in, const int *idx, const int *epos, int n_entries, int n_pos, int n_out, const float *x, int defer);
+int act_ready(void);
+int bt_defer_collect_ctx(mv_ctx_t *cx);
+int q20pack_ready(void);
+VkDescriptorSet iq_ctx_qds(iq_ctx_t *cx, const entry *e);
+int iq_ctx_chain_ensure(iq_ctx_t *cx);
 #endif

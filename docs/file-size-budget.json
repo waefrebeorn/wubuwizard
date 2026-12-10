@@ -1207,6 +1207,7 @@
   "src/wubu_vk_lane.c": 2429,
   "src/wubu_vk_lane_arena.c": 260,
   "src/wubu_vk_lane_ctx.c": 1002,
+  "src/wubu_vk_lane_group.c": 1623,
   "src/wubu_vk_lane_internal.h": 110,
   "src/wubu_vk_lane_pack.c": 412,
   "src/wubu_vk_lane_wait.c": 178,
@@ -2382,5 +2383,5 @@
   "tools/vk_xover.c": 161,
   "tools/win_compat.h": 45
  },
- "total": 279433
+ "total": 281056
 }
