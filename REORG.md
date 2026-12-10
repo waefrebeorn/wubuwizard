@@ -116,8 +116,11 @@ tools/agent_gauntlet/, tools/repodoc/, tools/vault/ already existed.
    69 misc-prefix programs (q4*/vk*/verify*/moe*/check_*...) flat for a
    later classification pass — 69 is navigable, 396 was not. (Items 4-6
    below already marked DONE at their texts.)
-4. **docs/skills/.../build_gen_fast.sh**: a full copy of
-   tools/build_gen_fast.sh living in docs. Replace with a pointer or
-   delete copy; do not maintain two.
-5. wubu_lmcache fnv1a offset-basis fix (with cache invalidation note).
-6. bench_e2e.c: fix vs runtime-dims API or quarantine.
+4. DONE 2026-12-10: **docs/skills/.../build_gen_fast.sh** copy had drifted
+   (pre-REORG paths, -O2) — replaced with pointer exec'ing canonical
+   tools/build_gen_fast.sh.
+5. DONE 2026-12-10: wubu_lmcache fnv1a offset-basis fixed to
+   14695981039346656037ULL (old-basis persisted entries = safe misses).
+6. DONE 2026-12-10: bench_e2e.c FIXED vs runtime-dims API (D_INNER print,
+   gqa_forward +d_model/flattened struct, bench.o -DWUBU_HAVE_CUDA,
+   rotary +dim, quant/*.inc paths, full link closure). make bench_e2e rc=0.
