@@ -104,11 +104,25 @@ tools/agent_gauntlet/, tools/repodoc/, tools/vault/ already existed.
    mechanically; the substantive remaining item is quant-kernel
    unification (REORG Batch 5.2), which needs an owner-per-format
    decision, not a move.
-2. **Quant kernel unification**: gguf_reader.c dequant vs wubu_iq_c11.c
-   vs quantized_dot_generic.c — pick ONE owner per format (backend
-   dialects: scalar/SIMD/F16C under one header), delete-by-rewire the
-   copies. This is the "11 copies" core. Gate: iq1s_ref_check +
-   dot parity tools must stay green.
+2. PARTIAL 2026-12-10 (symbol level done; dialect level remains):
+   **Quant kernel unification** census over src/quant+src/gemm+legacy
+   (brace-required definition match): exactly ONE true duplicate
+   definition existed — quantized_matmul_from_q8 in quantized_matmul.c
+   (live, CORE_OBJ) vs quantized_matmul_fixed.c (unreferenced, type
+   coverage a subset, already on build_bench.sh skip list). DELETED
+   _fixed; test_quantized_matmul gate now links (CORE_OBJ closure
+   objects added) and honest-SKIPs without its model. Other census hits
+   were extern decls (vecdot_* in wubu_vecdot_dispatch.c) or single-owner
+   already (wubu_iq_rows -> wubu_iq_c11.c). Remaining dialect work (the
+   real "11 copies"): per-format dequant (gguf_reader.c gguf_dequantize)
+   vs dot kernels (wubu_iq_c11.c rows, quantized_dot_generic.c vec_dot,
+   wubu_vecdot_{iq,q3_k,q4_0,iq4xs,iq2xs}.c, wubu_q8_dot.c) — pick ONE
+   owner per format with scalar/SIMD/F16C dialects under one header,
+   delete-by-rewire, one format at a time. Gates: iq1s_ref_check +
+   dot parity tools (test_vec_dot_types, test_eg01_vecdot,
+   test_quantized_matmul) must stay green per format. Generated
+   inventories docs/{symbols,quant-literal-budget,file-size-budget}.json
+   still list the deleted file — regenerate on next inventory pass.
 3. DONE (main classes) 2026-12-10: **tools/ referenced 396**: grouped
    test_*/bench_*/infer_*/train_*/gen_* into tools/{tests,bench,infer,
    train,gen}/ (327 programs, Makefile paths + run_test.sh updated;

@@ -781,7 +781,7 @@ ref_dumper: tools/ref_dumper.cpp
 ref_dumper_mtp: tools/ref_dumper_mtp.cpp
 	$(CXX) $(CFLAGS) -std=c++17 -I $(HOME)/llama.cpp/include -I $(HOME)/llama.cpp/src -I $(HOME)/llama.cpp/ggml/include -o $@ $^ $(LDFLAGS) $(HOME)/llama.cpp/build/bin/libllama.so $(HOME)/llama.cpp/build/bin/libggml.so $(HOME)/llama.cpp/build/bin/libggml-cpu.so $(HOME)/llama.cpp/build/bin/libggml-base.so -Wl,-rpath,$(HOME)/llama.cpp/build/bin
 
-test_quantized_matmul_bin: tools/tests/test_quantized_matmul.c $(CORE_OBJ) src/wubu_lora.o src/wubu_fp8.o
+test_quantized_matmul_bin: tools/tests/test_quantized_matmul.c $(CORE_OBJ) src/wubu_lora.o src/wubu_fp8.o src/kv/wubu_kv_nvfp4.o src/wubu_backend.o src/wubu_gguf_names.o src/wubu_kernel_backends.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDFLAGS)
 
 test_quantized_matmul: test_quantized_matmul_bin

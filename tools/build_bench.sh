@@ -36,7 +36,9 @@ echo "  nvcc: $NVCC"
 #   wubu_dims_gpu_stub.c -- stub for wubu_dims_sync_gpu; wubu_dims_gpu.cu implements it for real, and both defining
 #                          it is what the linker rejected.
 #   quantized_matmul_fixed.c -- DUPLICATE of quantized_matmul.c: defines the same global symbol and calls the other
-#                              file's static helper block_size_for_type. One owner per concern; the second copy goes.
+#                              file's static helper block_size_for_type. DELETED 2026-12-10 (REORG item 2 census:
+#                              the only true duplicate definition in src/quant+src/gemm+legacy; its type coverage
+#                              was a subset of the live file's).
 #   kv_paged_attention.c -- uses prefix_entry_t 9x; the type exists in no header or source.
 #   tile_manager.c / wubu_turboquant.c -- include/wubu_turboquant.h uses kv_tile_t and MAX_TILES, neither defined,
 #                                          and lacks <stddef.h> for size_t. Module is unfinished.
@@ -47,7 +49,7 @@ echo "  nvcc: $NVCC"
 # These are recorded rather than fixed: each needs its own design decision (what the type or constant should be),
 # and guessing a definition to make a build go green is how wrong behaviour ships. They are NOT needed by the bench
 # or the inference path; the 563 other translation units compile.
-skip_c=" wubu_dims_stub.c wubu_dims_gpu_stub.c quantized_matmul_fixed.c kv_paged_attention.c tile_manager.c wubu_turboquant.c wubu_gemma4_model.c wubu_gpu.c wubu_mtp.c wubu_router_physics.c "
+skip_c=" wubu_dims_stub.c wubu_dims_gpu_stub.c kv_paged_attention.c tile_manager.c wubu_turboquant.c wubu_gemma4_model.c wubu_gpu.c wubu_mtp.c wubu_router_physics.c "
 skip_cu=""   # CUDA files that do not compile, each needs a reason here when added
 c_objs=(); skipped_main=()
 for f in "$SRC"/*.c; do
