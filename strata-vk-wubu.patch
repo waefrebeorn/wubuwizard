@@ -2933,66 +2933,159 @@ index 9e4584d..1e52d77 100644
              if (logits_out) {
                  cx->transfer({vk::Context::read(b_logits, 0, logits_out, (size_t)n_lg * c.vocab_unpadded * sizeof(float))});
 diff --git a/engine/vulkan/shaders/inkling2/ink_attn_res_mix.comp b/engine/vulkan/shaders/inkling2/ink_attn_res_mix.comp
-index 4fd5adb..c9ef25a 100644
+index 4fd5adb..46e5035 100644
 --- a/engine/vulkan/shaders/inkling2/ink_attn_res_mix.comp
 +++ b/engine/vulkan/shaders/inkling2/ink_attn_res_mix.comp
-@@ -23,24 +23,24 @@ void main() {
+@@ -1,5 +1,9 @@
+ // ink_attn_res_mix.comp - port of ink_metal_ops.metal:ink_attn_res_mix
+ // grid (M,1,1), 256 threads
++// Loop restructure (slice3m): scores for all queries computed in ONE state
++// pass -- ss/inv_s are qq-independent and were recomputed per query; state
++// loads drop nq-fold in the score pass. Per-thread accumulation order and
++// reduction order are unchanged, so results are bit-identical.
+ layout(local_size_x = 256) in;
+ layout(set=0, binding=0) readonly buffer Blocks { float blk[]; };
+ layout(set=0, binding=1) readonly buffer CurB { float cur[]; };
+@@ -22,30 +26,42 @@ void main() {
+     const uint m = gl_WorkGroupID.x;
      const uint tid = gl_LocalInvocationIndex;
      const int S = pc.n_blocks + 1;
++    const float inv_sqrt_d = 1.0 / 48.0;
++    const int nq = pc.n_queries;
  
--    for (int s = 0; s < S; ++s) {
--        float ss = 0.0;
--        for (uint d = tid; d < INK_D; d += 256) {
--            const float v = state_at(s, m, d);
--            ss += v * v;
--        }
--        const float tot = ops_tg_sum(ss, tid, 256u);
++    // Phase 1: scores for every query in a single streaming pass per state.
+     for (int s = 0; s < S; ++s) {
+         float ss = 0.0;
++        float dt0 = 0.0, dt1 = 0.0, dt2 = 0.0, dt3 = 0.0;
+         for (uint d = tid; d < INK_D; d += 256) {
+             const float v = state_at(s, m, d);
+             ss += v * v;
++            dt0 += v * qv[d];
++            if (nq > 1) dt1 += v * qv[INK_D + d];
++            if (nq > 2) dt2 += v * qv[2 * INK_D + d];
++            if (nq > 3) dt3 += v * qv[3 * INK_D + d];
+         }
+         const float tot = ops_tg_sum(ss, tid, 256u);
 -        if (tid == 0) inv_s[s] = inversesqrt(tot / float(INK_D) + INK_RMS_EPS);
--    }
--    barrier();
++        const float inv = inversesqrt(tot / float(INK_D) + INK_RMS_EPS);
++        if (tid == 0) inv_s[s] = inv;
++        const float sc0 = ops_tg_sum(dt0, tid, 256u) * inv * inv_sqrt_d;
++        if (tid == 0) probs[0][s] = sc0;
++        if (nq > 1) {
++            const float sc1 = ops_tg_sum(dt1, tid, 256u) * inv * inv_sqrt_d;
++            if (tid == 0) probs[1][s] = sc1;
++        }
++        if (nq > 2) {
++            const float sc2 = ops_tg_sum(dt2, tid, 256u) * inv * inv_sqrt_d;
++            if (tid == 0) probs[2][s] = sc2;
++        }
++        if (nq > 3) {
++            const float sc3 = ops_tg_sum(dt3, tid, 256u) * inv * inv_sqrt_d;
++            if (tid == 0) probs[3][s] = sc3;
++        }
+     }
+     barrier();
 -
-+    // Fused pass (WuBu): per state s, one load feeds both the RMS sum and the
-+    // per-query dot products (inv_s known right after the ss reduction; every
-+    // thread holds tot, so inv is a register value -- identical math/order to
-+    // the previous two-pass version, one fewer full state pass).
-     const float inv_sqrt_d = 1.0 / 48.0;
-     for (int qq = 0; qq < pc.n_queries; ++qq) {
-         const uint qb = uint(qq) * INK_D;
-         for (int s = 0; s < S; ++s) {
+-    const float inv_sqrt_d = 1.0 / 48.0;
+-    for (int qq = 0; qq < pc.n_queries; ++qq) {
+-        const uint qb = uint(qq) * INK_D;
+-        for (int s = 0; s < S; ++s) {
 -            const float inv = inv_s[s];
-+            float ss = 0.0;
-             float dt = 0.0;
+-            float dt = 0.0;
 -            for (uint d = tid; d < INK_D; d += 256) dt += state_at(s, m, d) * qv[qb + d];
-+            for (uint d = tid; d < INK_D; d += 256) {
-+                const float v = state_at(s, m, d);
-+                ss += v * v;
-+                dt += v * qv[qb + d];
-+            }
-+            const float tot = ops_tg_sum(ss, tid, 256u);
-+            const float inv = inversesqrt(tot / float(INK_D) + INK_RMS_EPS);
-+            if (tid == 0) inv_s[s] = inv;
-             const float score = ops_tg_sum(dt, tid, 256u) * inv * inv_sqrt_d;
-             if (tid == 0) probs[qq][s] = score;
+-            const float score = ops_tg_sum(dt, tid, 256u) * inv * inv_sqrt_d;
+-            if (tid == 0) probs[qq][s] = score;
+-        }
+-        barrier();
+-        if (tid == 0) {
++    if (tid == 0) {
++        for (int qq = 0; qq < nq; ++qq) {
+             float mx = -1e30;
+             for (int s = 0; s < S; ++s) mx = max(mx, probs[qq][s]);
+             float sum = 0.0;
+@@ -53,8 +69,11 @@ void main() {
+             const float isum = 1.0 / sum;
+             for (int s = 0; s < S; ++s) probs[qq][s] *= isum * inv_s[s];
          }
-@@ -55,7 +55,7 @@ void main() {
-         }
-         barrier();
+-        barrier();
++    }
++    barrier();
  
--        const uint dst = uint(qq) * uint(uint(pc.M_stride)) + uint(m) * INK_D;
-+    const uint dst = uint(qq) * uint(uint(pc.M_stride)) + uint(m) * INK_D;
++    // Phase 2: weighted accumulate per query (unchanged).
++    for (int qq = 0; qq < nq; ++qq) {
+         const uint dst = uint(qq) * uint(uint(pc.M_stride)) + uint(m) * INK_D;
          for (uint d = tid; d < INK_D; d += 256) {
              float acc = 0.0;
-             for (int s = 0; s < S; ++s) acc = fma(probs[qq][s], state_at(s, m, d), acc);
 diff --git a/engine/vulkan/shaders/inkling2/ink_attn_res_mix.spv b/engine/vulkan/shaders/inkling2/ink_attn_res_mix.spv
-index 3b7e68f..25819a1 100644
+index 3b7e68f..fc2bdd0 100644
 Binary files a/engine/vulkan/shaders/inkling2/ink_attn_res_mix.spv and b/engine/vulkan/shaders/inkling2/ink_attn_res_mix.spv differ
 diff --git a/engine/vulkan/shaders/inkling2/ink_attn_res_mix_norm.comp b/engine/vulkan/shaders/inkling2/ink_attn_res_mix_norm.comp
-index 49350cf..9ed2120 100644
+index 49350cf..15b8e5b 100644
 --- a/engine/vulkan/shaders/inkling2/ink_attn_res_mix_norm.comp
 +++ b/engine/vulkan/shaders/inkling2/ink_attn_res_mix_norm.comp
-@@ -55,17 +55,24 @@ void main() {
+@@ -25,27 +25,42 @@ void main() {
+     const uint m = gl_WorkGroupID.x;
+     const uint tid = gl_LocalInvocationIndex;
+     const int S = pc.n_blocks + 1;
++    // Single-pass scores (slice3m, mirrors attn_res_mix): ss/inv + all query
++    // dots in one streaming pass per state; identical accumulation order.
++    const float inv_sqrt_d = 1.0 / 48.0;
++    const int nq = pc.n_queries;
+     for (int s = 0; s < S; ++s) {
+         float ss = 0.0;
++        float dt0 = 0.0, dt1 = 0.0, dt2 = 0.0, dt3 = 0.0;
+         for (uint d = tid; d < INK_D; d += 256) {
+             const float v = state_at(s, m, d);
+             ss += v * v;
++            dt0 += v * qv[d];
++            if (nq > 1) dt1 += v * qv[INK_D + d];
++            if (nq > 2) dt2 += v * qv[2 * INK_D + d];
++            if (nq > 3) dt3 += v * qv[3 * INK_D + d];
          }
-         barrier();
+         const float tot = ops_tg_sum(ss, tid, 256u);
+-        if (tid == 0) inv_s[s] = inversesqrt(tot / float(INK_D) + INK_RMS_EPS);
++        const float inv = inversesqrt(tot / float(INK_D) + INK_RMS_EPS);
++        if (tid == 0) inv_s[s] = inv;
++        const float sc0 = ops_tg_sum(dt0, tid, 256u) * inv * inv_sqrt_d;
++        if (tid == 0) probs[0][s] = sc0;
++        if (nq > 1) {
++            const float sc1 = ops_tg_sum(dt1, tid, 256u) * inv * inv_sqrt_d;
++            if (tid == 0) probs[1][s] = sc1;
++        }
++        if (nq > 2) {
++            const float sc2 = ops_tg_sum(dt2, tid, 256u) * inv * inv_sqrt_d;
++            if (tid == 0) probs[2][s] = sc2;
++        }
++        if (nq > 3) {
++            const float sc3 = ops_tg_sum(dt3, tid, 256u) * inv * inv_sqrt_d;
++            if (tid == 0) probs[3][s] = sc3;
++        }
+     }
+     barrier();
+-    const float inv_sqrt_d = 1.0 / 48.0;
+-    for (int qq = 0; qq < pc.n_queries; ++qq) {
+-        const uint qb = uint(qq) * INK_D;
+-        for (int s = 0; s < S; ++s) {
+-            float dt = 0.0;
+-            for (uint d = tid; d < INK_D; d += 256) dt += state_at(s, m, d) * qv[qb + d];
+-            const float score = ops_tg_sum(dt, tid, 256u) * inv_s[s] * inv_sqrt_d;
+-            if (tid == 0) probs[qq][s] = score;
+-        }
+-        barrier();
+-        if (tid == 0) {
++    if (tid == 0) {
++        for (int qq = 0; qq < nq; ++qq) {
+             float mx = -1e30;
+             for (int s = 0; s < S; ++s) mx = max(mx, probs[qq][s]);
+             float sum = 0.0;
+@@ -53,19 +68,28 @@ void main() {
+             const float isum = 1.0 / sum;
+             for (int s = 0; s < S; ++s) probs[qq][s] *= isum * inv_s[s];
+         }
+-        barrier();
++    }
++    barrier();
++    for (int qq = 0; qq < nq; ++qq) {
          const uint dst = uint(qq) * uint(uint(pc.M_stride)) + uint(m) * INK_D;
 +        float accs[9];  // register cache: norm pass reads registers, not outb (slice3k)
          float ss = 0.0;
@@ -3023,7 +3116,7 @@ index 49350cf..9ed2120 100644
      }
  }
 diff --git a/engine/vulkan/shaders/inkling2/ink_attn_res_mix_norm.spv b/engine/vulkan/shaders/inkling2/ink_attn_res_mix_norm.spv
-index c1cc0ca..dc11394 100644
+index c1cc0ca..780c8c2 100644
 Binary files a/engine/vulkan/shaders/inkling2/ink_attn_res_mix_norm.spv and b/engine/vulkan/shaders/inkling2/ink_attn_res_mix_norm.spv differ
 diff --git a/engine/vulkan/shaders/inkling2/ink_ctrl_cat_rms.comp b/engine/vulkan/shaders/inkling2/ink_ctrl_cat_rms.comp
 index 6a6c8f3..ba030f3 100644

@@ -3635,3 +3635,15 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   loads; kernel is latency-bound on the serial online-softmax chain).
 - Half-warp rbb reduction analyzed: broadcast shuffle eats the saving
   (5 shuffles either way). relpos stands as-is.
+
+## 2026-12-10 attn_res single-pass scores KEPT (mix + mix_norm)
+- Both kernels recomputed qq-independent ss/inv per query and re-streamed
+  states nq-fold in the score pass. Restructure: one streaming pass per
+  state computes ss + all query dots (dt0..dt3 scalars, uniform-guarded);
+  softmax for all qq after one barrier; accumulate unchanged.
+- Per-thread accumulation + reduction order identical -> bit-identical:
+  bench512 fp `dcdceeec...`, prompt32 fp `73c3a0d1...` unchanged.
+- mix decode 193.4->153.4 ms; mix_norm decode 193.4->161.0 ms
+  (prefill mix_norm 179.8->125.9 ms). Strata `22e85ea` + mix_norm commit.
+- Flat-sec4 repack bounded by probeA (weight loads ~11% in same-reuse
+  structure): upside ~5% of gu pools -- REJECTED, not worth loader surgery.
