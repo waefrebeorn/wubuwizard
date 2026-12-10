@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Print a GGUF's data-section origin and per-tensor absolute offsets, matching src/gguf_reader.c exactly.
+"""Print a GGUF's data-section origin and per-tensor absolute offsets, matching src/quant/gguf_reader.c exactly.
 
 WHY THIS EXISTS: the first version of this script computed data_start BEFORE reading the tensor-info section, so it reported
 11931808 instead of 11978688 - 46880 bytes early - and every "real bytes" comparison built on it read the wrong tensor data

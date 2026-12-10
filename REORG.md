@@ -72,6 +72,12 @@ tools/agent_gauntlet/, tools/repodoc/, tools/vault/ already existed.
 
 ## Found broken during reorg (pre-existing, NOT reorg damage — documented, not fixed here)
 
+- `tools/test_iq2_xxs_dot.c` does not compile: it #includes
+  iq2xxs_grid_data.inc (a full `static const ... = {...}` definition)
+  inside its own initializer braces. Found via Batch 5a (quant move);
+  file contents unchanged by git mv. Fix the test to include the
+  declaration at file scope or regenerate a bare-values .inc.
+
 - `tools/bench_e2e.c` does not compile: D_INNER undeclared (removed in
   0e614de2 "runtime dims"), gqa_layer_weights.gqa member drift. The
   file and wubu_model.h are both untouched by this reorg. Fix or
@@ -79,13 +85,15 @@ tools/agent_gauntlet/, tools/repodoc/, tools/vault/ already existed.
 
 ## Batch 5 — remaining (next, in order)
 
-1. **src/ subdirectories** (627→~600 files still flat): group by concern
-   — quant/ (gguf_reader, wubu_iq*, quantized_*, dequant_*), kv/
-   (wubu_kv*, wubu_lmcache, wubu_chain*), gemm/ (wubu_gemm*, wubu_*dot*),
-   attn/ssm, moe/, tok/, misc engines. Mechanical sweep style of
-   Batch 3: git mv per group, Makefile path sweep `src/<f>` →
-   `src/<grp>/<f>`, -I additions, build inkling_gen + spot tools.
-   One group per commit.
+1. **src/ subdirectories** (627→~600 files still flat): group by concern.
+   DONE 5a: quant/ — 33 files (gguf_reader, wubu_iq*, quantized_*,
+   dequant_*, vecdot_*, grid .incs) git-mv'd, 728 Makefile tokens +
+   4 python tools swept, -Isrc/quant added. inkling_gen relinked from
+   new paths, oracle GEN_TEXT bit-identical. Headers stay in include/.
+   CUDA .cu quant files deliberately left in src/ root (nvcc rules).
+   REMAINING groups: kv/ (wubu_kv*, wubu_lmcache, wubu_chain*), gemm/
+   (wubu_gemm*, wubu_*dot* non-quant), attn/ssm, moe/, tok/, misc.
+   Same procedure, one group per commit.
 2. **Quant kernel unification**: gguf_reader.c dequant vs wubu_iq_c11.c
    vs quantized_dot_generic.c — pick ONE owner per format (backend
    dialects: scalar/SIMD/F16C under one header), delete-by-rewire the

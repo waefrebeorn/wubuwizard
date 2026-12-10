@@ -39,7 +39,7 @@ gcc -O3 -std=c11 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -fopenmp $EXTRA \
   legacy/inkling2-cpu/in2_init.c \
   legacy/inkling2-cpu/in2_tensor.c \
   legacy/inkling2-cpu/in2_state.c \
-  src/wubu_q8_dot.c \
+  src/quant/wubu_q8_dot.c \
   legacy/inkling2-cpu/wubu_inkling2_fullseq.c \
   legacy/inkling2-cpu/wubu_inkling2_model.c \
   legacy/inkling2-cpu/wubu_inkling2_kv.c      # cache layout + f32/q8/tq tiers; decode row is per-thread
@@ -53,11 +53,11 @@ gcc -O3 -std=c11 -D_POSIX_C_SOURCE=200809L -D_DEFAULT_SOURCE -fopenmp $EXTRA \
   src/wubu_tokenizer.c \
   src/wubu_spawn.c \
   src/wubu_spawn_win.c \
-  src/gguf_reader.c \
+  src/quant/gguf_reader.c \
   src/wubu_win.c \
-  src/wubu_dequant_fp4.c \
-  src/wubu_iq_c11.c \
-  src/wubu_act_quant.c \
+  src/quant/wubu_dequant_fp4.c \
+  src/quant/wubu_iq_c11.c \
+  src/quant/wubu_act_quant.c \
   -static -lm
 
 echo "built $OUT"

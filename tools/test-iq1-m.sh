@@ -30,12 +30,12 @@ echo "Current memory usage:"
 free -h | head -2
 echo ""
 echo "Current quantized dot product types:"
-ls -la src/quantized_dot_generic.c src/dequant_iq2_xxs.c 2>/dev/null
+ls -la src/quant/quantized_dot_generic.c src/quant/dequant_iq2_xxs.c 2>/dev/null
 echo ""
 echo "IQ1_M support is ALREADY in-tree (the module registry, 2026-08-09):"
 echo "  1. GGML_TYPE_IQ1_M enum: include/gguf_reader.h"
-echo "  2. IQ1_M dequant: src/gguf_reader.c (dequantize_iq1_m_row, ~line 1688)"
-echo "  3. Dot product kernel: src/quantized_dot_generic.c"
+echo "  2. IQ1_M dequant: src/quant/gguf_reader.c (dequantize_iq1_m_row, ~line 1688)"
+echo "  3. Dot product kernel: src/quant/quantized_dot_generic.c"
 echo ""
 echo "SKIP: IQ1_M not needed on current hardware (11GB RAM OK for IQ2_M)"
 exit 0

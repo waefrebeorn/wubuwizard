@@ -51,7 +51,7 @@ if __name__ == "__main__":
     picks = [int(x) for x in args[:half]]; weights = np.array(args[half:], dtype=np.float32)
     base = 11978688
     grid = np.load("iq2xs_grid.npy").astype(np.float32)      # from ggml-common.h
-    ks = ksigns("src/gguf_reader.c")
+    ks = ksigns("src/quant/gguf_reader.c")
     GUE = 2304 * 2304 * 74 // 256; DNE = 1152 * 2304 * 18 // 64
     f = open(model, "rb")
     moein = np.fromfile(mpath, dtype=np.float32); eng = np.fromfile(epath, dtype=np.float32)

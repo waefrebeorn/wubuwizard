@@ -14,7 +14,7 @@ import ctypes
 import os
 
 # Load C library for dequant
-lib = ctypes.CDLL(os.path.expanduser("~/wubuwizard/src/gguf_reader.o"))
+lib = ctypes.CDLL(os.path.expanduser("~/wubuwizard/src/quant/gguf_reader.o"))
 
 # Read MoE input
 moe_input = np.frombuffer(open("/tmp/dbg_moe_input.bin","rb").read(), dtype=np.float32)
@@ -273,8 +273,8 @@ ret = subprocess.run(
     "src/wubu_nested_ssm.o src/wubu_nested_ssm_backward.o src/wubu_moe.o "
     "src/wubu_moe_backward.o src/wubu_moe_hyperbolic.o src/wubu_poincare_ssm_backward.o "
     "src/wubu_poincare_gqa.o src/wubu_poincare_gqa_backward.o src/wubu_mobius_linear.o "
-    "src/wubu_hyperbolic_output_proj.o src/wubu_vision.o src/gguf_reader.o "
-    "src/qlearner.o src/rsgd.o src/wubu_tst.o src/dequant_iq2_xxs.o "
+    "src/wubu_hyperbolic_output_proj.o src/wubu_vision.o src/quant/gguf_reader.o "
+    "src/qlearner.o src/rsgd.o src/wubu_tst.o src/quant/dequant_iq2_xxs.o "
     "-lm -fopenmp",
     shell=True, capture_output=True, text=True, timeout=30,
     cwd="/home/wubu/wubuwizard"

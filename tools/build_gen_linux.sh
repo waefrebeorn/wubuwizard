@@ -40,7 +40,7 @@ SRCS=(
   legacy/inkling2-cpu/in2_init.c           # split leaf 13 of the forward: GPU init cluster (stats/init/resident/stage)
   legacy/inkling2-cpu/in2_tensor.c         # split leaf 5 of the forward: tensor dequantise + dq cache + embed
   legacy/inkling2-cpu/in2_state.c          # split leaf 6 of the forward: KV/stream/state/conv helpers + their globals
-  src/wubu_q8_dot.c
+  src/quant/wubu_q8_dot.c
   legacy/inkling2-cpu/wubu_inkling2_fullseq.c
   legacy/inkling2-cpu/wubu_inkling2_model.c
   legacy/inkling2-cpu/wubu_inkling2_kv.c      # cache layout + f32/q8/tq tiers; decode row is per-thread
@@ -52,16 +52,16 @@ SRCS=(
   src/wubu_gguf_tokenizer.c
   src/wubu_tokenizer.c
   src/wubu_spawn.c
-  src/gguf_reader.c
-  src/wubu_dequant_fp4.c
-  src/wubu_iq_c11.c
-  src/wubu_act_quant.c
-  src/wubu_vecdot_iq.c
-  src/quantized_dot_generic.c
-  src/quantized_matmul.c    # owns quantized_matmul(): activation quantise + q8 madd kernel (head path)
+  src/quant/gguf_reader.c
+  src/quant/wubu_dequant_fp4.c
+  src/quant/wubu_iq_c11.c
+  src/quant/wubu_act_quant.c
+  src/quant/wubu_vecdot_iq.c
+  src/quant/quantized_dot_generic.c
+  src/quant/quantized_matmul.c    # owns quantized_matmul(): activation quantise + q8 madd kernel (head path)
   src/wubu_vecdot_q4_0.c    # _vd kernel owners it dispatches to
-  src/wubu_vecdot_iq4xs.c
-  src/wubu_vecdot_iq2xs.c src/wubu_vecdot_iq2xs_kernels.c
+  src/quant/wubu_vecdot_iq4xs.c
+  src/quant/wubu_vecdot_iq2xs.c src/quant/wubu_vecdot_iq2xs_kernels.c
   src/wubu_vecdot_q3_k.c
   src/wubu_dims.c           # WUBU_DIMS
   src/wubu_dims_gpu_stub.c  # wubu_dims_sync_gpu (no-GPU build: stub owner)
@@ -72,9 +72,9 @@ SRCS=(
   src/wubu_vk_lane.c        # wubu_vk_act, wubu_vk_rows_ty, wubu_vk_q20_group_m, g_iq_slot, in2_vk_wait_us
   src/wubu_vk_gemm_i8.c     # wubu_vk_gemm_f16, wubu_vk_gemm_f16_ready
   src/wubu_moe_group.c      # wubu_moe_group_pairs
-  src/wubu_iq2_panel.c    # synced from the Makefile inkling_gen rule: the builder had drifted and the gate could not link
+  src/quant/wubu_iq2_panel.c    # synced from the Makefile inkling_gen rule: the builder had drifted and the gate could not link
   src/wubu_k_repack.c    # synced from the Makefile inkling_gen rule: the builder had drifted and the gate could not link
-  src/dequant_iq2_xxs.c    # synced from the Makefile inkling_gen rule: the builder had drifted and the gate could not link
+  src/quant/dequant_iq2_xxs.c    # synced from the Makefile inkling_gen rule: the builder had drifted and the gate could not link
   legacy/inkling2-cpu/in2_kv_hier_shadow.c    # in2_kv_hier: KV-hierarchy shadow (wubu_inkling2_model.c references it; lane omitted -> link fail)
   src/wubu_kv_table.c src/wubu_kv_tiers.c src/wubu_kv_dualslot.c src/wubu_kv_semigroup.c
   src/wb_hive.c    # wb_hive_foreach, referenced by wubu_vk_lane.c (in the Makefile inkling_gen rule; lane omitted -> link fail)
