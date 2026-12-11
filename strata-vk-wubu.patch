@@ -1,3 +1,30 @@
+diff --git a/engine/src/inkling2/CMakeLists.txt b/engine/src/inkling2/CMakeLists.txt
+index 16407ab..3b6fc69 100644
+--- a/engine/src/inkling2/CMakeLists.txt
++++ b/engine/src/inkling2/CMakeLists.txt
+@@ -258,6 +258,22 @@ if(EXISTS "${_ink_engine_root}/tests/quant/strata_v1_1_inkling2_test.cpp")
+     ${_ink_engine_root}/tests/quant/strata_v1_1_inkling2_test.cpp
+   )
+   target_link_libraries(strata_v1_1_inkling2_test PRIVATE strata_inkling_core)
++  # Generate the v1.1 fixture (deterministic) when a python with numpy+zstandard exists; otherwise the test stays manual-only.
++  find_program(_ink_py NAMES python3)
++  if(_ink_py AND EXISTS "${_ink_engine_root}/../tools/squant/make_fixture11.py")
++    execute_process(COMMAND ${_ink_py} -c "import numpy, zstandard" RESULT_VARIABLE _ink_py_ok OUTPUT_QUIET ERROR_QUIET)
++    if(_ink_py_ok EQUAL 0)
++      # Bake the probed zstandard location into PYTHONPATH (build env may differ from configure env).
++      execute_process(COMMAND ${_ink_py} -c "import zstandard,os;print(os.path.dirname(os.path.dirname(zstandard.__file__)))" OUTPUT_VARIABLE _ink_zstd_dir OUTPUT_STRIP_TRAILING_WHITESPACE)
++      add_custom_command(OUTPUT ${CMAKE_BINARY_DIR}/fixture11.strata
++        COMMAND ${CMAKE_COMMAND} -E env "PYTHONPATH=${_ink_zstd_dir}" ${_ink_py} ${_ink_engine_root}/../tools/squant/make_fixture11.py ${CMAKE_BINARY_DIR}/fixture11.strata
++        DEPENDS ${_ink_engine_root}/../tools/squant/make_fixture11.py
++        COMMENT "Generating .strata v1.1 fixture (make_fixture11.py)")
++      add_custom_target(strata_v1_1_fixture DEPENDS ${CMAKE_BINARY_DIR}/fixture11.strata)
++      add_dependencies(strata_v1_1_inkling2_test strata_v1_1_fixture)
++      add_test(NAME strata_v1_1_inkling2_test COMMAND strata_v1_1_inkling2_test ${CMAKE_BINARY_DIR}/fixture11.strata)
++    endif()
++  endif()
+ endif()
+ 
+ # The .strata header layouts (4 KiB and 16 KiB aligned): the real 0.2.22 headers, synthetic files of both layouts, what is refused (no model, no GPU)
 diff --git a/engine/src/inkling2/ink_gguf_loader.h b/engine/src/inkling2/ink_gguf_loader.h
 index 5982bfb..3a56f0c 100644
 --- a/engine/src/inkling2/ink_gguf_loader.h
