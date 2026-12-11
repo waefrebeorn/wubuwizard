@@ -3921,3 +3921,19 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   REOPEN ONLY ON: driver/glslang update (retest /tmp/cm2pe_wg
   per-element + /tmp/icmtoy2 classic int8 first), or user tier
   decision (CM-on 235-255 ppts opt-in exists today).
+
+## 2026-12-10 WAKEUP #47: compiler lever closed (glslang already latest; spirv-opt wash)
+- Premise corrected by research: installed glslang is 16.7.0
+  (latest, 2026-12-01; "11:" prefix is Debian epoch), spirv-tools
+  v2025.1. No compiler-upgrade headroom.
+- spirv-opt -O A/B on gu_reg + bf16_mm spv (56.6KB->40.5KB,
+  8.4KB->5.8KB): pools identical (1869.6 vs 1866ms, 1099 vs
+  1092ms), fp unchanged. NVIDIA driver re-optimizes anyway.
+  WASH, reverted.
+- Driver: 615.71.09 installed. apt offers only older branches
+  (580.196/570.211 candidates); no install attempted (user
+  machine). Int8 retest trigger unchanged: driver change ->
+  rerun /tmp/cm2pe_wg_test + /tmp/icm_test (icmtoy2 form).
+- Compiler lever CLOSED. Kernel space remains closed (#46
+  verdict stands); reopen conditions: driver update, or user
+  tier decision (CM-on opt-in exists).
