@@ -4032,3 +4032,8 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - Measured main->context-ready: async 0.17s vs serial 0.71s (warm caches; instance scan itself now ~0.15s after cache warm -- the 1.33s at #56 was cold-cache). True total saving = min(instance, open) ~0.15s warm, up to ~0.5s cold. Never worse than serial + thread spawn.
 - Also measured: serve tiny-prompt PP ~267ms steady = inherent weight-streaming per forward (bench prompt12 prefill 240ms confirms), not tape/record overhead.
 - fp dcdceeec... exact; serve GEN smoke green post-change.
+
+## 2026-12-10 WAKEUP #63: early sec1 wrap thread (load 3.18->3.01s)
+- early_sec1_wrap() on a thread spawned after sec1 arena memcpy, overlapping the whole expert-plan CPU phase (main thread makes no Vulkan calls there; single Impl writer preserved). do_wraps consumes early result; pool reserve adjusted (sec1 bytes not double-counted -- first cut keyed on the wrong flag and shrank pool 4079->972MiB, caught by stamp, fixed to sec1_early_done_).
+- Measured: wrap buffers 3.18->3.01s, wraps stamp 1.77->1.35s (sec1 upload hidden). Pool restored 4079MiB/1839 experts. fp dcdceeec... exact; suffix battery identical; bench variance noted (one 81.6 dip reran 84.3).
+- Escape INK_VK_NO_EARLY_SEC1=1.
