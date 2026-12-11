@@ -8986,10 +8986,10 @@ index 0000000..ff1c0a8
 Binary files /dev/null and b/engine/vulkan/shaders/q4/hc_silu_split.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2s_mv.comp b/engine/vulkan/shaders/q4/iq2s_mv.comp
 new file mode 100644
-index 0000000..21a74c8
+index 0000000..64419d3
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/iq2s_mv.comp
-@@ -0,0 +1,607 @@
+@@ -0,0 +1,609 @@
 +// iq2s_mv.comp - canonical warp-per-row kernel (leg23/24 consolidation; thread/row original retired) - warp-per-row (8 rows/WG256), grid staged in shared - IQ2_S matvec (M=1 decode GEMV) for Qwen4 expert gu rows.
 +// One thread per output row. Block = 82 bytes: d(fp16) + qs[64] (32 grid-low
 +// bytes + 32 sign bytes) + qh[8] + scales[8]. Grid idx = qs[l] | ((qh[ib]<<
@@ -9005,7 +9005,7 @@ index 0000000..21a74c8
 +layout(set = 0, binding = 1) readonly buffer X { float x[]; };
 +layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
 +
-+layout(push_constant) uniform PC { uint n_in; uint rows; } pc;
++layout(push_constant) uniform PC { uint n_in; uint rows; uint estr; uint xstride; uint rows_per; } pc;
 +
 +const uint IQ2S_GRID_LO[1024] = uint[1024](
 +        0x08080808u,0x0808082bu,0x08081919u,0x08082b08u,
@@ -9565,7 +9565,9 @@ index 0000000..21a74c8
 +    float acc = 0.0;
 +    for (uint i = t; i < 1024u; i += 256u) { grid_lo[i] = IQ2S_GRID_LO[i]; grid_hi[i] = IQ2S_GRID_HI[i]; }
 +    barrier();
-+    const uint base = live ? row * nb * 82u : 0u;
++    const uint ex = row / pc.rows_per;
++    const uint lrow = row % pc.rows_per;
++    const uint base = live ? ex * pc.estr + lrow * nb * 82u : 0u;
 +    if (live) {
 +        for (uint b = 0u; b < nb; ++b) {
 +            const uint blk = base + b * 82u;
@@ -9580,7 +9582,7 @@ index 0000000..21a74c8
 +                const uint signs = (signs4 >> (sub * 8u)) & 0xFFu;
 +                float v = db * grid_byte_signed_sh(gidx, j);
 +                if ((signs & (1u << j)) != 0u) v = -v;
-+                acc += v * x[b * 256u + ib * 32u + lane];
++                acc += v * x[ex * pc.xstride + b * 256u + ib * 32u + lane];
 +            }
 +        }
 +    }
@@ -9599,14 +9601,14 @@ index 0000000..21a74c8
 +}
 diff --git a/engine/vulkan/shaders/q4/iq2s_mv.spv b/engine/vulkan/shaders/q4/iq2s_mv.spv
 new file mode 100644
-index 0000000..c9f2156
+index 0000000..16a3723
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2s_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2xs_mv.comp b/engine/vulkan/shaders/q4/iq2xs_mv.comp
 new file mode 100644
-index 0000000..33ffd47
+index 0000000..0f43e6a
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/iq2xs_mv.comp
-@@ -0,0 +1,362 @@
+@@ -0,0 +1,364 @@
 +// iq2xs_mv.comp - canonical warp-per-row kernel (leg23/24 consolidation; thread/row original retired) - warp-per-row (8 rows/WG256), grid staged in shared - IQ2_XS matvec (M=1 decode GEMV) for Qwen4 expert gu rows.
 +// One thread per output row. Block = 74 bytes / 256 elems: d(fp16) + qs[32]u16
 +// + scales[8]. Per uint16: grid idx = q&511 (iq2xs_grid[512], 8 int8 magnitudes
@@ -9622,7 +9624,7 @@ index 0000000..33ffd47
 +layout(set = 0, binding = 1) readonly buffer X { float x[]; };
 +layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
 +
-+layout(push_constant) uniform PC { uint n_in; uint rows; } pc;
++layout(push_constant) uniform PC { uint n_in; uint rows; uint estr; uint xstride; uint rows_per; } pc;
 +
 +const uint IQ2XS_GRID_LO[512] = uint[512](
 +        0x08080808u,0x0808082bu,0x08081919u,0x08082b08u,
@@ -9936,7 +9938,9 @@ index 0000000..33ffd47
 +    for (uint i = t; i < 512u; i += 256u) { grid_lo[i] = IQ2XS_GRID_LO[i]; grid_hi[i] = IQ2XS_GRID_HI[i]; }
 +    if (t < 32u) ks[t] = KSIGNS[t];
 +    barrier();
-+    const uint base = live ? row * nb * 74u : 0u;
++    const uint ex = row / pc.rows_per;
++    const uint lrow = row % pc.rows_per;
++    const uint base = live ? ex * pc.estr + lrow * nb * 74u : 0u;
 +    if (live) {
 +        for (uint b = 0u; b < nb; ++b) {
 +            const uint blk = base + b * 74u;
@@ -9952,7 +9956,7 @@ index 0000000..33ffd47
 +                const uint signs = (ks[(q >> 9u) >> 2u] >> (((q >> 9u) & 3u) * 8u)) & 0xFFu;
 +                float v = db * float(grid_byte_sh(q & 511u, j));
 +                if ((signs & (1u << j)) != 0u) v = -v;
-+                acc += v * x[b * 256u + ib * 32u + lane];
++                acc += v * x[ex * pc.xstride + b * 256u + ib * 32u + lane];
 +            }
 +        }
 +    }
@@ -9971,14 +9975,14 @@ index 0000000..33ffd47
 +}
 diff --git a/engine/vulkan/shaders/q4/iq2xs_mv.spv b/engine/vulkan/shaders/q4/iq2xs_mv.spv
 new file mode 100644
-index 0000000..368f87a
+index 0000000..af49a8f
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2xs_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2xxs_mv.comp b/engine/vulkan/shaders/q4/iq2xxs_mv.comp
 new file mode 100644
-index 0000000..3c9c0c1
+index 0000000..89da187
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/iq2xxs_mv.comp
-@@ -0,0 +1,235 @@
+@@ -0,0 +1,237 @@
 +// iq2xxs_mv.comp - canonical warp-per-row kernel (leg23/24 consolidation; thread/row original retired) - warp-per-row IQ2_XXS GEMV (8 rows/WG256); grid+ksigns staged in shared once per WG - IQ2_XXS matvec (M=1 decode GEMV) for Qwen4 expert gu rows.
 +// One thread per output row. Block = 66 bytes / 256 elems: d(fp16) + qs[32]u16.
 +// Per 32-group (ib32): aux0 = qs words 4*ib32..+1 (grid index bytes aux8[l]),
@@ -9996,7 +10000,7 @@ index 0000000..3c9c0c1
 +layout(set = 0, binding = 1) readonly buffer X { float x[]; };
 +layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
 +
-+layout(push_constant) uniform PC { uint n_in; uint rows; } pc;
++layout(push_constant) uniform PC { uint n_in; uint rows; uint estr; uint xstride; uint rows_per; } pc;
 +
 +const uint IQ2XXS_GRID_LO[256] = uint[256](
 +        0x08080808u,0x0808082bu,0x08081919u,0x08082b08u,
@@ -10181,7 +10185,9 @@ index 0000000..3c9c0c1
 +    if (t < 32u) ks[t] = KSIGNS[t];
 +    barrier();
 +    const uint nb = pc.n_in / 256u;
-+    const uint base = live ? row * nb * 66u : 0u;
++    const uint ex = row / pc.rows_per;
++    const uint lrow = row % pc.rows_per;
++    const uint base = live ? ex * pc.estr + lrow * nb * 66u : 0u;
 +    const uint sub = lane >> 3u;   // 0..3
 +    const uint j = lane & 7u;
 +    float acc = 0.0;
@@ -10198,7 +10204,7 @@ index 0000000..3c9c0c1
 +                const uint signs = (ks[spk >> 2u] >> ((spk & 3u) * 8u)) & 0xFFu;
 +                float v = db * float(grid_byte_sh((aux0 >> (sub * 8u)) & 0xFFu, j));
 +                if ((signs & (1u << j)) != 0u) v = -v;
-+                acc += v * x[b * 256u + ib * 32u + lane];
++                acc += v * x[ex * pc.xstride + b * 256u + ib * 32u + lane];
 +            }
 +        }
 +    }
@@ -10216,14 +10222,14 @@ index 0000000..3c9c0c1
 +}
 diff --git a/engine/vulkan/shaders/q4/iq2xxs_mv.spv b/engine/vulkan/shaders/q4/iq2xxs_mv.spv
 new file mode 100644
-index 0000000..f28e258
+index 0000000..97b4e58
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2xxs_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq3xxs_mv.comp b/engine/vulkan/shaders/q4/iq3xxs_mv.comp
 new file mode 100644
-index 0000000..c69b329
+index 0000000..d9dbd01
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/iq3xxs_mv.comp
-@@ -0,0 +1,170 @@
+@@ -0,0 +1,172 @@
 +// iq3xxs_mv.comp - canonical warp-per-row kernel (leg23/24 consolidation; thread/row original retired) - warp-per-row (8 rows/WG256), grid staged in shared - IQ3_XXS matvec (M=1) for Qwen4 expert down rows (ty18).
 +// One thread per output row. Block = 98 bytes / 256 elems: d(fp16) + qs[64]
 +// grid-index bytes + scales_and_signs[8] uint32. Per 32-group: db = d*(0.5 +
@@ -10240,7 +10246,7 @@ index 0000000..c69b329
 +layout(set = 0, binding = 1) readonly buffer X { float x[]; };
 +layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
 +
-+layout(push_constant) uniform PC { uint n_in; uint rows; } pc;
++layout(push_constant) uniform PC { uint n_in; uint rows; uint estr; uint xstride; uint rows_per; } pc;
 +
 +const uint IQ3XXS_GRID[256] = uint[256](
 +        0x04040404u,0x04040414u,0x04040424u,0x04040c0cu,
@@ -10354,7 +10360,9 @@ index 0000000..c69b329
 +    if (t < 256u) grid3[t] = IQ3XXS_GRID[t];
 +    if (t < 32u) ks[t] = KSIGNS[t];
 +    barrier();
-+    const uint base = live ? row * nb * 98u : 0u;
++    const uint ex = row / pc.rows_per;
++    const uint lrow = row % pc.rows_per;
++    const uint base = live ? ex * pc.estr + lrow * nb * 98u : 0u;
 +    const uint jj = j & 3u;
 +    if (live) {
 +        for (uint b = 0u; b < nb; ++b) {
@@ -10377,7 +10385,7 @@ index 0000000..c69b329
 +                    v = db * s8_of(grid3[i2], jj);
 +                    if ((signs & (1u << j)) != 0u) v = -v;
 +                }
-+                acc += v * x[b * 256u + ib * 32u + lane];
++                acc += v * x[ex * pc.xstride + b * 256u + ib * 32u + lane];
 +            }
 +        }
 +    }
@@ -10396,7 +10404,7 @@ index 0000000..c69b329
 +}
 diff --git a/engine/vulkan/shaders/q4/iq3xxs_mv.spv b/engine/vulkan/shaders/q4/iq3xxs_mv.spv
 new file mode 100644
-index 0000000..f48c271
+index 0000000..49aed68
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq3xxs_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq4nl_embed.comp b/engine/vulkan/shaders/q4/iq4nl_embed.comp
 new file mode 100644
@@ -11288,13 +11296,13 @@ index 0000000..1eccb6f
 Binary files /dev/null and b/engine/vulkan/shaders/q4/silu_mul.spv differ
 diff --git a/engine/vulkan/shaders/q4/wacc.comp b/engine/vulkan/shaders/q4/wacc.comp
 new file mode 100644
-index 0000000..ab3353c
+index 0000000..138b69c
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/wacc.comp
-@@ -0,0 +1,18 @@
-+// wacc.comp - weighted accumulate: BLOCK[i] += WSEL[s] * DN[i].
-+// WSEL is read at element s (push). Buffers: BLOCK f32 in/out, DN f32,
-+// WSEL f32 [k]. Push {n, s}.
+@@ -0,0 +1,20 @@
++// wacc.comp - batched weighted accumulate over KUSE experts:
++// BLOCK[i] += sum_s WSEL[s] * DN[s*n + i].  Buffers: BLOCK f32 in/out,
++// DN f32 [KUSE*n], WSEL f32 [KUSE]. Push {n, kuse}.
 +#version 450
 +
 +layout(local_size_x = 256) in;
@@ -11303,16 +11311,18 @@ index 0000000..ab3353c
 +layout(set = 0, binding = 1) readonly buffer DN { float dn[]; };
 +layout(set = 0, binding = 2) readonly buffer WSEL { float w[]; };
 +
-+layout(push_constant) uniform PC { uint n; uint s; } pc;
++layout(push_constant) uniform PC { uint n; uint kuse; } pc;
 +
 +void main() {
 +    const uint i = gl_GlobalInvocationID.x;
 +    if (i >= pc.n) return;
-+    b[i] += w[pc.s] * dn[i];
++    float acc = 0.0;
++    for (uint s = 0u; s < pc.kuse; ++s) acc += w[s] * dn[s * pc.n + i];
++    b[i] += acc;
 +}
 diff --git a/engine/vulkan/shaders/q4/wacc.spv b/engine/vulkan/shaders/q4/wacc.spv
 new file mode 100644
-index 0000000..c19188e
+index 0000000..fef285e
 Binary files /dev/null and b/engine/vulkan/shaders/q4/wacc.spv differ
 diff --git a/engine/vulkan/src/q4_gguf.cpp b/engine/vulkan/src/q4_gguf.cpp
 new file mode 100644
@@ -11531,10 +11541,10 @@ index 0000000..7d08eff
 +}  // namespace q4gguf
 diff --git a/engine/vulkan/src/q4_runner.cpp b/engine/vulkan/src/q4_runner.cpp
 new file mode 100644
-index 0000000..7305730
+index 0000000..416c238
 --- /dev/null
 +++ b/engine/vulkan/src/q4_runner.cpp
-@@ -0,0 +1,486 @@
+@@ -0,0 +1,507 @@
 +// q4_runner.cpp - tape order per wubu_qwen4_layer.c:
 +//   embed broadcast -> [PLE if L1] -> per layer:
 +//     hc_mix(attn) -> GDN block | QSA block -> hc_combine(attn inject)
@@ -11622,8 +11632,32 @@ index 0000000..7305730
 +    vk::Dispatch d; d.p = &pipe[nm];
 +    d.args = {vk::Arg::B(W, woff), vk::Arg::B(X), vk::Arg::B(Y), vk::Arg::V(n_in), vk::Arg::V(rows)};
 +    if (type == 8) d.args.push_back(vk::Arg::V(scale));
++    if (type == 16 || type == 17 || type == 22 || type == 18) {
++        const uint32_t iqbs = type == 16 ? 66 : type == 17 ? 74 : type == 22 ? 82 : 98;
++        d.args.push_back(vk::Arg::V(rows * (n_in / 256) * iqbs));  // estr (single expert)
++        d.args.push_back(vk::Arg::V(0u));                                // xstride
++        d.args.push_back(vk::Arg::V(rows));                              // rows_per
++    }
 +    d.grid[0] = (type == 12 || type == 16 || type == 17 || type == 22 || type == 18 || type == 14 || type == 8 || type == 0)
 +                    ? (rows + 7) / 8 : (rows + 255) / 256; d.tg[0] = 256;
++    run1(d);
++}
++
++void Runner::gemv_b(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y, uint32_t type,
++                    uint32_t n_in, uint32_t rows_per, uint32_t estr, uint32_t xstride) {
++    const char* nm = nullptr;
++    switch (type) {
++        case 16: nm = "iq2xxs_mv"; break;
++        case 17: nm = "iq2xs_mv"; break;
++        case 22: nm = "iq2s_mv"; break;
++        case 18: nm = "iq3xxs_mv"; break;
++        default: std::fprintf(stderr, "runner: no batched GEMV for type %u\n", type); return;
++    }
++    vk::Dispatch d; d.p = &pipe[nm];
++    const uint32_t rows = rows_per * KUSE;
++    d.args = {vk::Arg::B(W), vk::Arg::B(X), vk::Arg::B(Y), vk::Arg::V(n_in), vk::Arg::V(rows),
++              vk::Arg::V(estr), vk::Arg::V(xstride), vk::Arg::V(rows_per)};
++    d.grid[0] = (rows + 7) / 8; d.tg[0] = 256;
 +    run1(d);
 +}
 +
@@ -11695,7 +11729,7 @@ index 0000000..7305730
 +    qg = A(NH * 2 * HD); qq = A(NH * HD); gtbuf = A(NH * HD);
 +    kbuf = A(NKV * HD); vbuf = A(NKV * HD); attnout = A(NH * HD);
 +    logits = A(NEXP); idxbuf = A(KUSE); wselbuf = A(KUSE);
-+    eg = A(FF); eu = A(FF); edn = A(NE); sgbuf = A(1); idbuf = A(1); emb1 = A(NE);
++    eg = A(FF * KUSE); eu = A(FF * KUSE); edn = A(NE * KUSE); sgbuf = A(1); idbuf = A(1); emb1 = A(NE);
 +    ple_emb = A(NE); ple_key = A(HID); ple_val = A(NE); ple_kn = A(HID); ple_qn = A(HID);
 +    ple_gated = A(HID); ple_nrm = A(HID); ple_gate4 = A(HC); ple_hist = A(9 * HID);
 +    pval = A(1024); pidx = A(1024); outidx = A(1); outval = A(1);
@@ -11713,18 +11747,17 @@ index 0000000..7305730
 +    }
 +    std::memset(ple_hist.ptr, 0, 9 * HID * 4);
 +    for (auto& t : model.tensors) if (is_expert3d(t.name)) maxexp = std::max(maxexp, (size_t)t.nbytes);
-+    exp_gu = ctx.alloc(maxexp); exp_dn = ctx.alloc(maxexp);
-+    {   // batched staging: 8 experts x (gate+up+down) in one buffer
-+        size_t need = 0;
++    {   // batched staging buffers: KUSE expert slices per kind, sized to worst layer
++        size_t need_g = 0, need_u = 0, need_d = 0;
 +        for (int il = 0; il < nlay; ++il) {
-+            size_t ssum = 0;
-+            for (const char* fam : {"ffn_gate_exps.weight", "ffn_up_exps.weight", "ffn_down_exps.weight"}) {
-+                const q4gguf::Tensor* t = T(blk(il, fam));
-+                if (t) ssum += (size_t)t->nbytes / NEXP;
-+            }
-+            need = std::max(need, 8 * ssum);
++            const q4gguf::Tensor* tg = T(blk(il, "ffn_gate_exps.weight"));
++            const q4gguf::Tensor* tu = T(blk(il, "ffn_up_exps.weight"));
++            const q4gguf::Tensor* td = T(blk(il, "ffn_down_exps.weight"));
++            if (tg) need_g = std::max(need_g, (size_t)KUSE * tg->nbytes / NEXP);
++            if (tu) need_u = std::max(need_u, (size_t)KUSE * tu->nbytes / NEXP);
++            if (td) need_d = std::max(need_d, (size_t)KUSE * td->nbytes / NEXP);
 +        }
-+        exp_all = ctx.alloc(need);
++        exp_g = ctx.alloc(need_g); exp_u = ctx.alloc(need_u); exp_dnb = ctx.alloc(need_d);
 +    }
 +
 +    // dense uploads (skip experts + PLE table tensor)
@@ -11947,28 +11980,26 @@ index 0000000..7305730
 +            const q4gguf::Tensor* td_all = T(blk(il, "ffn_down_exps.weight"));
 +            const size_t ebg = (size_t)tg_all->nbytes / NEXP, ebu = (size_t)tu_all->nbytes / NEXP,
 +                         ebd = (size_t)td_all->nbytes / NEXP;
-+            const size_t estr = ebg + ebu + ebd;
 +            auto t0 = std::chrono::steady_clock::now();
 +            for (uint32_t s = 0; s < KUSE; ++s) {
 +                const uint32_t e = eidx[s] % NEXP;
-+                uint8_t* dst = (uint8_t*)exp_all.ptr + (size_t)s * estr;
-+                std::memcpy(dst, (const uint8_t*)shard_base[tg_all->shard] + tg_all->file_off + (size_t)e * ebg, ebg);
-+                std::memcpy(dst + ebg, (const uint8_t*)shard_base[tu_all->shard] + tu_all->file_off + (size_t)e * ebu, ebu);
-+                std::memcpy(dst + ebg + ebu, (const uint8_t*)shard_base[td_all->shard] + td_all->file_off + (size_t)e * ebd, ebd);
++                std::memcpy((uint8_t*)exp_g.ptr + (size_t)s * ebg,
++                            (const uint8_t*)shard_base[tg_all->shard] + tg_all->file_off + (size_t)e * ebg, ebg);
++                std::memcpy((uint8_t*)exp_u.ptr + (size_t)s * ebu,
++                            (const uint8_t*)shard_base[tu_all->shard] + tu_all->file_off + (size_t)e * ebu, ebu);
++                std::memcpy((uint8_t*)exp_dnb.ptr + (size_t)s * ebd,
++                            (const uint8_t*)shard_base[td_all->shard] + td_all->file_off + (size_t)e * ebd, ebd);
 +            }
 +            if (prof) prof_stage_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
-+            for (uint32_t s = 0; s < KUSE; ++s) {
-+                const size_t off = (size_t)s * estr;
-+                gemv(exp_all, mixed, eg, tg_all->type, NE, FF, 1.0f, off);
-+                gemv(exp_all, mixed, eu, tu_all->type, NE, FF, 1.0f, off + ebg);
-+                {   vk::Dispatch d; d.p = &pipe["silu_mul"];
-+                    d.args = {vk::Arg::B(eg), vk::Arg::B(eu), vk::Arg::V(FF)};
-+                    d.grid[0] = (FF + 255) / 256; d.tg[0] = 256; run1(d); }
-+                gemv(exp_all, eg, edn, td_all->type, FF, NE, 1.0f, off + ebg + ebu);
-+                {   vk::Dispatch d; d.p = &pipe["wacc"];
-+                    d.args = {vk::Arg::B(block), vk::Arg::B(edn), vk::Arg::B(wselbuf), vk::Arg::V(NE), vk::Arg::V(s)};
-+                    d.grid[0] = (NE + 255) / 256; d.tg[0] = 256; run1(d); }
-+            }
++            gemv_b(exp_g, mixed, eg, tg_all->type, NE, FF, (uint32_t)ebg, 0);
++            gemv_b(exp_u, mixed, eu, tu_all->type, NE, FF, (uint32_t)ebu, 0);
++            {   vk::Dispatch d; d.p = &pipe["silu_mul"];
++                d.args = {vk::Arg::B(eg), vk::Arg::B(eu), vk::Arg::V(FF * KUSE)};
++                d.grid[0] = (FF * KUSE + 255) / 256; d.tg[0] = 256; run1(d); }
++            gemv_b(exp_dnb, eg, edn, td_all->type, FF, NE, (uint32_t)ebd, FF);
++            {   vk::Dispatch d; d.p = &pipe["wacc"];
++                d.args = {vk::Arg::B(block), vk::Arg::B(edn), vk::Arg::B(wselbuf), vk::Arg::V(NE), vk::Arg::V(KUSE)};
++                d.grid[0] = (NE + 255) / 256; d.tg[0] = 256; run1(d); }
 +        }
 +        {   // shared expert
 +            vk::Dispatch d; d.p = &pipe["dot1_sig"];
@@ -11985,7 +12016,7 @@ index 0000000..7305730
 +            const q4gguf::Tensor* td = T(blk(il, "ffn_down_shexp.weight"));
 +            gemv(DW(blk(il, "ffn_down_shexp.weight")), eg, edn, td->type, FF, NE);
 +            vk::Dispatch d3; d3.p = &pipe["wacc"];
-+            d3.args = {vk::Arg::B(block), vk::Arg::B(edn), vk::Arg::B(sgbuf), vk::Arg::V(NE), vk::Arg::V(0u)};
++            d3.args = {vk::Arg::B(block), vk::Arg::B(edn), vk::Arg::B(sgbuf), vk::Arg::V(NE), vk::Arg::V(1u)};
 +            d3.grid[0] = (NE + 255) / 256; d3.tg[0] = 256; run1(d3);
 +        }
 +        {   vk::Dispatch d; d.p = &pipe["hc_combine"];
@@ -12023,10 +12054,10 @@ index 0000000..7305730
 +}  // namespace q4run
 diff --git a/engine/vulkan/src/q4_runner.h b/engine/vulkan/src/q4_runner.h
 new file mode 100644
-index 0000000..9c3ab2d
+index 0000000..71d3bbb
 --- /dev/null
 +++ b/engine/vulkan/src/q4_runner.h
-@@ -0,0 +1,88 @@
+@@ -0,0 +1,92 @@
 +// q4_runner.h - Qwen4 decode runner on vk_rt: dense-resident weights,
 +// per-token expert staging from mmap, sequential tape of the gated q4
 +// kernels (one ctx.run per dispatch; barrier-default). Geometry and layer
@@ -12065,7 +12096,7 @@ index 0000000..9c3ab2d
 +    vk::Buffer qg, qq, gtbuf, kbuf, vbuf, attnout;
 +    vk::Buffer logits, idxbuf, wselbuf, eg, eu, edn, sgbuf, idbuf, emb1;
 +    vk::Buffer ple_emb, ple_key, ple_val, ple_kn, ple_qn, ple_gated, ple_nrm, ple_gate4, ple_hist;
-+    vk::Buffer exp_gu, exp_dn, exp_all;  // expert staging (legacy per-expert + batched)
++    vk::Buffer exp_g, exp_u, exp_dnb;  // batched expert staging [KUSE][expert bytes] per kind
 +    vk::Buffer pval, pidx, outidx, outval;
 +    std::vector<vk::Buffer> conv_state, delta_state, kcache, vcache;
 +
@@ -12081,6 +12112,10 @@ index 0000000..9c3ab2d
 +    vk::Buffer& DW(const std::string& name);  // dense-uploaded tensor
 +    void gemv(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y,
 +              uint32_t type, uint32_t n_in, uint32_t rows, float scale = 1.0f, size_t woff = 0);
++    // Batched expert GEMV: KUSE experts in one dispatch (W slices at estr,
++    // X rows at xstride). rows_per = rows of one expert.
++    void gemv_b(const vk::Buffer& W, const vk::Buffer& X, const vk::Buffer& Y, uint32_t type,
++                uint32_t n_in, uint32_t rows_per, uint32_t estr, uint32_t xstride);
 +    void hc_mix(const std::string& norm, const std::string& down, const std::string& up, bool head);
 +    void run1(vk::Dispatch& d) { tape.push_back(d); }
 +    void flush() {
@@ -14085,10 +14120,10 @@ index 0000000..2832c54
 +}
 diff --git a/engine/vulkan/tests/iq2s_mv_test.cpp b/engine/vulkan/tests/iq2s_mv_test.cpp
 new file mode 100644
-index 0000000..d07434b
+index 0000000..e58ea1f
 --- /dev/null
 +++ b/engine/vulkan/tests/iq2s_mv_test.cpp
-@@ -0,0 +1,415 @@
+@@ -0,0 +1,421 @@
 +// iq2xxs_mv_test.cpp - parity gate for q4/iq2xxs_mv.comp vs CPU oracle
 +// mirroring dequant_iq2_xxs.c semantics (tables generated from gguf_reader.c)
 +// (get_scale_min_k4 crossed indexing included). Synthetic Q4_K matrix with
@@ -14457,6 +14492,9 @@ index 0000000..d07434b
 +        d.args.push_back(vk::Arg::B(by));
 +        d.args.push_back(vk::Arg::V(n_in));
 +        d.args.push_back(vk::Arg::V(r));
++        d.args.push_back(vk::Arg::V(r * nb * 82));
++        d.args.push_back(vk::Arg::V(0u));
++        d.args.push_back(vk::Arg::V(r));
 +        d.grid[0] = (r + 7) / 8;
 +        d.tg[0] = 256;
 +        return ctx.run({d});
@@ -14494,6 +14532,9 @@ index 0000000..d07434b
 +    d.args.push_back(vk::Arg::B(ty));
 +    d.args.push_back(vk::Arg::V(n_in));
 +    d.args.push_back(vk::Arg::V(trows));
++    d.args.push_back(vk::Arg::V(trows * nb * 82));
++    d.args.push_back(vk::Arg::V(0u));
++    d.args.push_back(vk::Arg::V(trows));
 +    d.grid[0] = (trows + 7) / 8;
 +    d.tg[0] = 256;
 +    double tms = 0.0;
@@ -14506,10 +14547,10 @@ index 0000000..d07434b
 +}
 diff --git a/engine/vulkan/tests/iq2xs_mv_test.cpp b/engine/vulkan/tests/iq2xs_mv_test.cpp
 new file mode 100644
-index 0000000..7dfb4c0
+index 0000000..512c2c5
 --- /dev/null
 +++ b/engine/vulkan/tests/iq2xs_mv_test.cpp
-@@ -0,0 +1,293 @@
+@@ -0,0 +1,299 @@
 +// iq2xxs_mv_test.cpp - parity gate for q4/iq2xxs_mv.comp vs CPU oracle
 +// mirroring dequant_iq2_xxs.c semantics (tables generated from gguf_reader.c)
 +// (get_scale_min_k4 crossed indexing included). Synthetic Q4_K matrix with
@@ -14756,6 +14797,9 @@ index 0000000..7dfb4c0
 +        d.args.push_back(vk::Arg::B(by));
 +        d.args.push_back(vk::Arg::V(n_in));
 +        d.args.push_back(vk::Arg::V(r));
++        d.args.push_back(vk::Arg::V(r * nb * 74));
++        d.args.push_back(vk::Arg::V(0u));
++        d.args.push_back(vk::Arg::V(r));
 +        d.grid[0] = (r + 7) / 8;
 +        d.tg[0] = 256;
 +        return ctx.run({d});
@@ -14793,6 +14837,9 @@ index 0000000..7dfb4c0
 +    d.args.push_back(vk::Arg::B(ty));
 +    d.args.push_back(vk::Arg::V(n_in));
 +    d.args.push_back(vk::Arg::V(trows));
++    d.args.push_back(vk::Arg::V(trows * nb * 74));
++    d.args.push_back(vk::Arg::V(0u));
++    d.args.push_back(vk::Arg::V(trows));
 +    d.grid[0] = (trows + 7) / 8;
 +    d.tg[0] = 256;
 +    double tms = 0.0;
@@ -14805,10 +14852,10 @@ index 0000000..7dfb4c0
 +}
 diff --git a/engine/vulkan/tests/iq2xxs_mv_t512_test.cpp b/engine/vulkan/tests/iq2xxs_mv_t512_test.cpp
 new file mode 100644
-index 0000000..a992388
+index 0000000..4e1e6dc
 --- /dev/null
 +++ b/engine/vulkan/tests/iq2xxs_mv_t512_test.cpp
-@@ -0,0 +1,225 @@
+@@ -0,0 +1,232 @@
 +// iq2xxs_mv_test.cpp - parity gate for q4/iq2xxs_mv.comp vs CPU oracle
 +// mirroring dequant_iq2_xxs.c semantics (tables generated from gguf_reader.c)
 +// (get_scale_min_k4 crossed indexing included). Synthetic Q4_K matrix with
@@ -14987,6 +15034,9 @@ index 0000000..a992388
 +        d.args.push_back(vk::Arg::B(by));
 +        d.args.push_back(vk::Arg::V(n_in));
 +        d.args.push_back(vk::Arg::V(r));
++        d.args.push_back(vk::Arg::V(r * nb * 66));
++        d.args.push_back(vk::Arg::V(0u));
++        d.args.push_back(vk::Arg::V(r));
 +        d.grid[0] = (r + 7) / 8;
 +        d.tg[0] = 256;
 +        return ctx.run({d});
@@ -15011,24 +15061,28 @@ index 0000000..a992388
 +                 rows, n_in, max_rel, ms * 1e3, bad);
 +    if (bad) return 1;
 +
-+    // Timing shape: 8192x2048 (GDN qkv-class projection), report-only.
-+    const uint32_t trows = 512;
-+    vk::Buffer tw = ctx.alloc_device((size_t)trows * nb * 66);
-+    if (tw.ptr) std::memset(tw.ptr, 0x5a, (size_t)trows * nb * 66);
++    // Timing shape: BATCHED 8 experts x 512 rows (real gu/up dispatch), report-only.
++    // Batched-indexing parity is gated by q4_runner_test ladder (full model).
++    const uint32_t trows = 512, nexp = 8, ttrows = trows * nexp;
++    vk::Buffer tw = ctx.alloc_device((size_t)ttrows * nb * 66);
++    if (tw.ptr) std::memset(tw.ptr, 0x5a, (size_t)ttrows * nb * 66);
 +    else ctx.transfer({vk::Context::write(tw, 0, W.data(), W.size())});  // mirror path: seed head only (timing shape)
-+    vk::Buffer ty = ctx.alloc(trows * 4);
++    vk::Buffer ty = ctx.alloc(ttrows * 4);
 +    vk::Dispatch d;
 +    d.p = &p;
 +    d.args.push_back(vk::Arg::B(tw));
 +    d.args.push_back(vk::Arg::B(bx));
 +    d.args.push_back(vk::Arg::B(ty));
 +    d.args.push_back(vk::Arg::V(n_in));
++    d.args.push_back(vk::Arg::V(ttrows));
++    d.args.push_back(vk::Arg::V(trows * nb * 66));
++    d.args.push_back(vk::Arg::V(0u));
 +    d.args.push_back(vk::Arg::V(trows));
-+    d.grid[0] = (trows + 7) / 8;
++    d.grid[0] = (ttrows + 7) / 8;
 +    d.tg[0] = 256;
 +    double tms = 0.0;
 +    { std::vector<vk::Dispatch> tape(100, d); tms = ctx.run_graph(tape) / 100.0; }
-+    double gib = (double)trows * nb * 66 / (1024.0 * 1024 * 1024);
++    double gib = (double)ttrows * nb * 66 / (1024.0 * 1024 * 1024);
 +    std::fprintf(stderr, "timing: %ux%u %.3fms  %.1f GB/s effective (report-only)\n",
 +                 trows, n_in, tms * 1e3, gib / tms);
 +    std::fprintf(stderr, "PASS iq2xxs_mv\n");
@@ -15036,10 +15090,10 @@ index 0000000..a992388
 +}
 diff --git a/engine/vulkan/tests/iq2xxs_mv_test.cpp b/engine/vulkan/tests/iq2xxs_mv_test.cpp
 new file mode 100644
-index 0000000..f35aaf6
+index 0000000..849269f
 --- /dev/null
 +++ b/engine/vulkan/tests/iq2xxs_mv_test.cpp
-@@ -0,0 +1,225 @@
+@@ -0,0 +1,231 @@
 +// iq2xxs_mv_test.cpp - parity gate for q4/iq2xxs_mv.comp vs CPU oracle
 +// mirroring dequant_iq2_xxs.c semantics (tables generated from gguf_reader.c)
 +// (get_scale_min_k4 crossed indexing included). Synthetic Q4_K matrix with
@@ -15217,6 +15271,9 @@ index 0000000..f35aaf6
 +        d.args.push_back(vk::Arg::B(bx));
 +        d.args.push_back(vk::Arg::B(by));
 +        d.args.push_back(vk::Arg::V(n_in));
++        d.args.push_back(vk::Arg::V(r));
++        d.args.push_back(vk::Arg::V(r * nb * 66));
++        d.args.push_back(vk::Arg::V(0u));
 +        d.args.push_back(vk::Arg::V(r));
 +        d.grid[0] = (r + 7) / 8;
 +        d.tg[0] = 256;
@@ -15255,6 +15312,9 @@ index 0000000..f35aaf6
 +    d.args.push_back(vk::Arg::B(ty));
 +    d.args.push_back(vk::Arg::V(n_in));
 +    d.args.push_back(vk::Arg::V(trows));
++    d.args.push_back(vk::Arg::V(trows * nb * 66));
++    d.args.push_back(vk::Arg::V(0u));
++    d.args.push_back(vk::Arg::V(trows));
 +    d.grid[0] = (trows + 7) / 8;
 +    d.tg[0] = 256;
 +    double tms = 0.0;
@@ -15267,10 +15327,10 @@ index 0000000..f35aaf6
 +}
 diff --git a/engine/vulkan/tests/iq3xxs_mv_test.cpp b/engine/vulkan/tests/iq3xxs_mv_test.cpp
 new file mode 100644
-index 0000000..035b350
+index 0000000..a8f2e5f
 --- /dev/null
 +++ b/engine/vulkan/tests/iq3xxs_mv_test.cpp
-@@ -0,0 +1,236 @@
+@@ -0,0 +1,242 @@
 +// iq2xxs_mv_test.cpp - parity gate for q4/iq2xxs_mv.comp vs CPU oracle
 +// mirroring dequant_iq2_xxs.c semantics (tables generated from gguf_reader.c)
 +// (get_scale_min_k4 crossed indexing included). Synthetic Q4_K matrix with
@@ -15460,6 +15520,9 @@ index 0000000..035b350
 +        d.args.push_back(vk::Arg::B(by));
 +        d.args.push_back(vk::Arg::V(n_in));
 +        d.args.push_back(vk::Arg::V(r));
++        d.args.push_back(vk::Arg::V(r * nb * 98));
++        d.args.push_back(vk::Arg::V(0u));
++        d.args.push_back(vk::Arg::V(r));
 +        d.grid[0] = (r + 7) / 8;
 +        d.tg[0] = 256;
 +        return ctx.run({d});
@@ -15496,6 +15559,9 @@ index 0000000..035b350
 +    d.args.push_back(vk::Arg::B(bx));
 +    d.args.push_back(vk::Arg::B(ty));
 +    d.args.push_back(vk::Arg::V(n_in));
++    d.args.push_back(vk::Arg::V(trows));
++    d.args.push_back(vk::Arg::V(trows * nb * 98));
++    d.args.push_back(vk::Arg::V(0u));
 +    d.args.push_back(vk::Arg::V(trows));
 +    d.grid[0] = (trows + 7) / 8;
 +    d.tg[0] = 256;
@@ -15600,10 +15666,10 @@ index 0000000..6a7717c
 +}
 diff --git a/engine/vulkan/tests/moe_glue_test.cpp b/engine/vulkan/tests/moe_glue_test.cpp
 new file mode 100644
-index 0000000..1385e57
+index 0000000..8c24c9c
 --- /dev/null
 +++ b/engine/vulkan/tests/moe_glue_test.cpp
-@@ -0,0 +1,137 @@
+@@ -0,0 +1,138 @@
 +// moe_glue_test.cpp - gates for moe_route / silu_mul / wacc vs CPU oracles
 +// (wubu_moe_route + wubu_topk semantics: softmax-all, top-k ties->lower
 +// index descending, renormalise; silu(g)*u; block += w*dn).
@@ -15715,27 +15781,28 @@ index 0000000..1385e57
 +
 +    // --- wacc ---
 +    {
-+        const uint32_t N = 2048, K = 8, S = 3;
-+        std::vector<float> blk(N), dn(N), ws(K);
++        const uint32_t N = 2048, K = 8;
++        std::vector<float> blk(N), dn((size_t)K * N), ws(K);
 +        for (auto& v : blk) v = rng_f();
 +        for (auto& v : dn) v = rng_f();
 +        for (auto& v : ws) v = rng_f() * 0.5f;
-+        vk::Buffer bb = ctx.alloc(N * 4), bd = ctx.alloc(N * 4), bw = ctx.alloc(K * 4);
++        vk::Buffer bb = ctx.alloc(N * 4), bd = ctx.alloc((size_t)K * N * 4), bw = ctx.alloc(K * 4);
 +        std::memcpy(bb.ptr, blk.data(), N * 4);
-+        std::memcpy(bd.ptr, dn.data(), N * 4);
++        std::memcpy(bd.ptr, dn.data(), (size_t)K * N * 4);
 +        std::memcpy(bw.ptr, ws.data(), K * 4);
 +        vk::Dispatch d; d.p = &pwacc;
-+        d.args = {vk::Arg::B(bb), vk::Arg::B(bd), vk::Arg::B(bw), vk::Arg::V(N), vk::Arg::V(S)};
++        d.args = {vk::Arg::B(bb), vk::Arg::B(bd), vk::Arg::B(bw), vk::Arg::V(N), vk::Arg::V(K)};
 +        d.grid[0] = (N + 255) / 256; d.tg[0] = 256;
 +        ctx.run({d});
 +        const float* gb = bb.as<float>();
 +        double w = 0.0;
 +        for (uint32_t i = 0; i < N; ++i) {
-+            double want = blk[i] + (double)ws[S] * dn[i];
++            double want = blk[i];
++            for (uint32_t s2 = 0; s2 < K; ++s2) want += (double)ws[s2] * dn[(size_t)s2 * N + i];
 +            w = std::max(w, std::fabs(gb[i] - want) / (std::fabs(want) + 1e-6));
 +        }
 +        std::fprintf(stderr, "wacc worst=%.3g\n", w);
-+        if (w > 1e-5) ++bad;
++        if (w > 1e-4) ++bad;  // batched 8-term f32 sum; was 1e-5 for single-term
 +    }
 +    if (bad) return 1;
 +    std::fprintf(stderr, "PASS moe_glue\n");
