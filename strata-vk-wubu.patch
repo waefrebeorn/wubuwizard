@@ -8986,11 +8986,11 @@ index 0000000..ff1c0a8
 Binary files /dev/null and b/engine/vulkan/shaders/q4/hc_silu_split.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2s_mv.comp b/engine/vulkan/shaders/q4/iq2s_mv.comp
 new file mode 100644
-index 0000000..64419d3
+index 0000000..ef51586
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/iq2s_mv.comp
-@@ -0,0 +1,609 @@
-+// iq2s_mv.comp - canonical warp-per-row kernel (leg23/24 consolidation; thread/row original retired) - warp-per-row (8 rows/WG256), grid staged in shared - IQ2_S matvec (M=1 decode GEMV) for Qwen4 expert gu rows.
+@@ -0,0 +1,613 @@
++// iq2s_mv.comp - canonical kernel (leg29 v2: 16 rows/WG, 16elem/thread, vec4 x, uvec2 grid - ggml MMV pattern); grid staged in shared - IQ2_S matvec (M=1 decode GEMV) for Qwen4 expert gu rows.
 +// One thread per output row. Block = 82 bytes: d(fp16) + qs[64] (32 grid-low
 +// bytes + 32 sign bytes) + qh[8] + scales[8]. Grid idx = qs[l] | ((qh[ib]<<
 +// (8-2*l)) & 0x300), 1024 entries of SIGNED int8 magnitudes (iq2s_grid.inc).
@@ -9002,7 +9002,7 @@ index 0000000..64419d3
 +layout(local_size_x = 256) in;
 +
 +layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
-+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
++layout(set = 0, binding = 1) readonly buffer X { vec4 xv[]; };
 +layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
 +
 +layout(push_constant) uniform PC { uint n_in; uint rows; uint estr; uint xstride; uint rows_per; } pc;
@@ -9543,73 +9543,77 @@ index 0000000..64419d3
 +    return b >= 128u ? float(int(b) - 256) : float(b);
 +}
 +
-+shared uint grid_lo[1024];
-+shared uint grid_hi[1024];
++shared uvec2 grid2[1024];
 +shared float red[256];
 +
-+float grid_byte_signed_sh(uint entry, uint j) {
-+    uint word = j < 4u ? grid_lo[entry] : grid_hi[entry];
-+    uint b = (word >> ((j & 3u) * 8u)) & 0xFFu;
-+    return b >= 128u ? float(int(b) - 256) : float(b);
-+}
++float sbyte(uint b) { return b >= 128u ? float(int(b) - 256) : float(b); }
 +
 +void main() {
 +    const uint t = gl_LocalInvocationID.x;
-+    const uint warp = t >> 5u;
-+    const uint lane = t & 31u;
-+    const uint row = gl_WorkGroupID.x * 8u + warp;
++    const uint grp = t >> 4u;
++    const uint itid = t & 15u;
++    const uint row = gl_WorkGroupID.x * 16u + grp;
 +    const bool live = row < pc.rows;
-+    const uint nb = pc.n_in / 256u;
-+    const uint sub = lane >> 3u;
-+    const uint j = lane & 7u;
-+    float acc = 0.0;
-+    for (uint i = t; i < 1024u; i += 256u) { grid_lo[i] = IQ2S_GRID_LO[i]; grid_hi[i] = IQ2S_GRID_HI[i]; }
++    for (uint i = t; i < 1024u; i += 256u) grid2[i] = uvec2(IQ2S_GRID_LO[i], IQ2S_GRID_HI[i]);
 +    barrier();
++    const uint nb = pc.n_in / 256u;
 +    const uint ex = row / pc.rows_per;
 +    const uint lrow = row % pc.rows_per;
 +    const uint base = live ? ex * pc.estr + lrow * nb * 82u : 0u;
++    const uint ib = itid >> 1u;
++    const uint sub0 = (itid & 1u) * 2u;
++    float acc = 0.0;
 +    if (live) {
 +        for (uint b = 0u; b < nb; ++b) {
 +            const uint blk = base + b * 82u;
 +            const float d = half_at(blk);
-+            for (uint ib = 0u; ib < 8u; ++ib) {
-+                const uint sb = byte_at(blk + 74u + ib);
-+                const float db = d * (0.5 + float((sub < 2u) ? (sb & 0xFu) : (sb >> 4u))) * 0.25;
-+                const uint qh = byte_at(blk + 66u + ib);
-+                const uint qs4 = get32(blk + 2u + ib * 4u);
-+                const uint signs4 = get32(blk + 34u + ib * 4u);
++            const uint sb = byte_at(blk + 74u + ib);
++            const float db = d * (0.5 + float(sub0 < 2u ? (sb & 0xFu) : (sb >> 4u))) * 0.25;
++            const uint qh = byte_at(blk + 66u + ib);
++            const uint qs4 = get32(blk + 2u + ib * 4u);
++            const uint signs4 = get32(blk + 34u + ib * 4u);
++            const uint xbase4 = ex * (pc.xstride >> 2u) + b * 64u + ib * 8u + sub0 * 2u;
++            for (uint h = 0u; h < 2u; ++h) {
++                const uint sub = sub0 + h;
 +                const uint gidx = ((qs4 >> (sub * 8u)) & 0xFFu) | ((qh << (8u - 2u * sub)) & 0x300u);
 +                const uint signs = (signs4 >> (sub * 8u)) & 0xFFu;
-+                float v = db * grid_byte_signed_sh(gidx, j);
-+                if ((signs & (1u << j)) != 0u) v = -v;
-+                acc += v * x[ex * pc.xstride + b * 256u + ib * 32u + lane];
++                const uvec2 g = grid2[gidx];
++                const vec4 xa = xv[xbase4 + h * 2u];
++                const vec4 xb = xv[xbase4 + h * 2u + 1u];
++                const vec4 ga = vec4(sbyte(g.x & 0xFFu), sbyte((g.x >> 8u) & 0xFFu),
++                                     sbyte((g.x >> 16u) & 0xFFu), sbyte(g.x >> 24u));
++                const vec4 gb = vec4(sbyte(g.y & 0xFFu), sbyte((g.y >> 8u) & 0xFFu),
++                                     sbyte((g.y >> 16u) & 0xFFu), sbyte(g.y >> 24u));
++                const vec4 sa = vec4((signs & 1u) != 0u ? -1.0 : 1.0, (signs & 2u) != 0u ? -1.0 : 1.0,
++                                     (signs & 4u) != 0u ? -1.0 : 1.0, (signs & 8u) != 0u ? -1.0 : 1.0);
++                const vec4 sbv = vec4((signs & 16u) != 0u ? -1.0 : 1.0, (signs & 32u) != 0u ? -1.0 : 1.0,
++                                     (signs & 64u) != 0u ? -1.0 : 1.0, (signs & 128u) != 0u ? -1.0 : 1.0);
++                acc += db * dot(ga * sa, xa);
++                acc += db * dot(gb * sbv, xb);
 +            }
 +        }
 +    }
-+
 +    red[t] = acc;
 +    barrier();
-+    if (lane < 16u) red[t] += red[t + 16u];
++    if (itid < 8u) red[t] += red[t + 8u];
 +    barrier();
-+    if (lane < 8u) red[t] += red[t + 8u];
++    if (itid < 4u) red[t] += red[t + 4u];
 +    barrier();
-+    if (lane < 4u) red[t] += red[t + 4u];
++    if (itid < 2u) red[t] += red[t + 2u];
 +    barrier();
-+    if (lane < 2u) red[t] += red[t + 2u];
-+    barrier();
-+    if (lane == 0u && live) y[row] = red[t] + red[t + 1u];
++    if (itid == 0u && live) y[row] = red[t] + red[t + 1u];
 +}
 diff --git a/engine/vulkan/shaders/q4/iq2s_mv.spv b/engine/vulkan/shaders/q4/iq2s_mv.spv
 new file mode 100644
-index 0000000..16a3723
+index 0000000..ecf80a5
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2s_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2xs_mv.comp b/engine/vulkan/shaders/q4/iq2xs_mv.comp
 new file mode 100644
-index 0000000..0f43e6a
+index 0000000..311224f
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/iq2xs_mv.comp
-@@ -0,0 +1,364 @@
-+// iq2xs_mv.comp - canonical warp-per-row kernel (leg23/24 consolidation; thread/row original retired) - warp-per-row (8 rows/WG256), grid staged in shared - IQ2_XS matvec (M=1 decode GEMV) for Qwen4 expert gu rows.
+@@ -0,0 +1,368 @@
++// iq2xs_mv.comp - canonical kernel (leg29 v2: 16 rows/WG, 16elem/thread, vec4 x, uvec2 grid - ggml MMV pattern); grid staged in shared - IQ2_XS matvec (M=1 decode GEMV) for Qwen4 expert gu rows.
 +// One thread per output row. Block = 74 bytes / 256 elems: d(fp16) + qs[32]u16
 +// + scales[8]. Per uint16: grid idx = q&511 (iq2xs_grid[512], 8 int8 magnitudes
 +// per entry), sign-pattern idx = q>>9 (ksigns_iq2xs). Per 32-group: db[0..1] =
@@ -9621,7 +9625,7 @@ index 0000000..0f43e6a
 +layout(local_size_x = 256) in;
 +
 +layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
-+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
++layout(set = 0, binding = 1) readonly buffer X { vec4 xv[]; };
 +layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
 +
 +layout(push_constant) uniform PC { uint n_in; uint rows; uint estr; uint xstride; uint rows_per; } pc;
@@ -9915,75 +9919,79 @@ index 0000000..0f43e6a
 +    return (word >> ((j & 3u) * 8u)) & 0xFFu;
 +}
 +
-+shared uint grid_lo[512];
-+shared uint grid_hi[512];
++shared uvec2 grid2[512];
 +shared uint ks[32];
 +shared float red[256];
 +
-+uint grid_byte_sh(uint entry, uint j) {
-+    uint word = j < 4u ? grid_lo[entry] : grid_hi[entry];
-+    return (word >> ((j & 3u) * 8u)) & 0xFFu;
-+}
-+
 +void main() {
 +    const uint t = gl_LocalInvocationID.x;
-+    const uint warp = t >> 5u;
-+    const uint lane = t & 31u;
-+    const uint row = gl_WorkGroupID.x * 8u + warp;
++    const uint grp = t >> 4u;
++    const uint itid = t & 15u;
++    const uint row = gl_WorkGroupID.x * 16u + grp;
 +    const bool live = row < pc.rows;
-+    const uint nb = pc.n_in / 256u;
-+    const uint sub = lane >> 3u;
-+    const uint j = lane & 7u;
-+    float acc = 0.0;
-+    for (uint i = t; i < 512u; i += 256u) { grid_lo[i] = IQ2XS_GRID_LO[i]; grid_hi[i] = IQ2XS_GRID_HI[i]; }
++    for (uint i = t; i < 512u; i += 256u) grid2[i] = uvec2(IQ2XS_GRID_LO[i], IQ2XS_GRID_HI[i]);
 +    if (t < 32u) ks[t] = KSIGNS[t];
 +    barrier();
++    const uint nb = pc.n_in / 256u;
 +    const uint ex = row / pc.rows_per;
 +    const uint lrow = row % pc.rows_per;
 +    const uint base = live ? ex * pc.estr + lrow * nb * 74u : 0u;
++    const uint ib = itid >> 1u;
++    const uint sub0 = (itid & 1u) * 2u;
++    float acc = 0.0;
 +    if (live) {
 +        for (uint b = 0u; b < nb; ++b) {
 +            const uint blk = base + b * 74u;
 +            const float d = half_at(blk);
-+            for (uint ib = 0u; ib < 8u; ++ib) {
-+                const uint sb = byte_at(blk + 66u + ib);
-+                const float db = d * (0.5 + float((sub < 2u) ? (sb & 0xFu) : (sb >> 4u))) * 0.25;
-+                const uint qoff = blk + 2u + ib * 8u;
-+                const uint q01 = get32(qoff);
-+                const uint q23 = get32(qoff + 4u);
++            const uint sb = byte_at(blk + 66u + ib);
++            const float db = d * (0.5 + float(sub0 < 2u ? (sb & 0xFu) : (sb >> 4u))) * 0.25;
++            const uint qoff = blk + 2u + ib * 8u;
++            const uint q01 = get32(qoff);
++            const uint q23 = get32(qoff + 4u);
++            const uint xbase4 = ex * (pc.xstride >> 2u) + b * 64u + ib * 8u + sub0 * 2u;
++            for (uint h = 0u; h < 2u; ++h) {
++                const uint sub = sub0 + h;
 +                const uint q = ((sub & 1u) == 0u) ? ((sub == 0u ? q01 : q23) & 0xFFFFu)
 +                                                  : ((sub == 1u ? q01 : q23) >> 16u);
-+                const uint signs = (ks[(q >> 9u) >> 2u] >> (((q >> 9u) & 3u) * 8u)) & 0xFFu;
-+                float v = db * float(grid_byte_sh(q & 511u, j));
-+                if ((signs & (1u << j)) != 0u) v = -v;
-+                acc += v * x[ex * pc.xstride + b * 256u + ib * 32u + lane];
++                const uint si = q >> 9u;
++                const uint signs = (ks[si >> 2u] >> ((si & 3u) * 8u)) & 0xFFu;
++                const uvec2 g = grid2[q & 511u];
++                const vec4 xa = xv[xbase4 + h * 2u];
++                const vec4 xb = xv[xbase4 + h * 2u + 1u];
++                const vec4 ga = vec4(float(g.x & 0xFFu), float((g.x >> 8u) & 0xFFu),
++                                     float((g.x >> 16u) & 0xFFu), float(g.x >> 24u));
++                const vec4 gb = vec4(float(g.y & 0xFFu), float((g.y >> 8u) & 0xFFu),
++                                     float((g.y >> 16u) & 0xFFu), float(g.y >> 24u));
++                const vec4 sa = vec4((signs & 1u) != 0u ? -1.0 : 1.0, (signs & 2u) != 0u ? -1.0 : 1.0,
++                                     (signs & 4u) != 0u ? -1.0 : 1.0, (signs & 8u) != 0u ? -1.0 : 1.0);
++                const vec4 sbv = vec4((signs & 16u) != 0u ? -1.0 : 1.0, (signs & 32u) != 0u ? -1.0 : 1.0,
++                                     (signs & 64u) != 0u ? -1.0 : 1.0, (signs & 128u) != 0u ? -1.0 : 1.0);
++                acc += db * dot(ga * sa, xa);
++                acc += db * dot(gb * sbv, xb);
 +            }
 +        }
 +    }
-+
 +    red[t] = acc;
 +    barrier();
-+    if (lane < 16u) red[t] += red[t + 16u];
++    if (itid < 8u) red[t] += red[t + 8u];
 +    barrier();
-+    if (lane < 8u) red[t] += red[t + 8u];
++    if (itid < 4u) red[t] += red[t + 4u];
 +    barrier();
-+    if (lane < 4u) red[t] += red[t + 4u];
++    if (itid < 2u) red[t] += red[t + 2u];
 +    barrier();
-+    if (lane < 2u) red[t] += red[t + 2u];
-+    barrier();
-+    if (lane == 0u && live) y[row] = red[t] + red[t + 1u];
++    if (itid == 0u && live) y[row] = red[t] + red[t + 1u];
 +}
 diff --git a/engine/vulkan/shaders/q4/iq2xs_mv.spv b/engine/vulkan/shaders/q4/iq2xs_mv.spv
 new file mode 100644
-index 0000000..af49a8f
+index 0000000..2f82139
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2xs_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2xxs_mv.comp b/engine/vulkan/shaders/q4/iq2xxs_mv.comp
 new file mode 100644
-index 0000000..89da187
+index 0000000..b2817ce
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/iq2xxs_mv.comp
-@@ -0,0 +1,237 @@
-+// iq2xxs_mv.comp - canonical warp-per-row kernel (leg23/24 consolidation; thread/row original retired) - warp-per-row IQ2_XXS GEMV (8 rows/WG256); grid+ksigns staged in shared once per WG - IQ2_XXS matvec (M=1 decode GEMV) for Qwen4 expert gu rows.
+@@ -0,0 +1,241 @@
++// iq2xxs_mv.comp - canonical kernel (leg29: 16 rows/WG, 16 elems/thread, vec4 activations, uvec2 grid load - ggml MMV pattern); grid+ksigns staged in shared once per WG - IQ2_XXS matvec (M=1 decode GEMV) for Qwen4 expert gu rows.
 +// One thread per output row. Block = 66 bytes / 256 elems: d(fp16) + qs[32]u16.
 +// Per 32-group (ib32): aux0 = qs words 4*ib32..+1 (grid index bytes aux8[l]),
 +// aux1 = next 2 words: 7-bit sign-pattern indices at bits 7*l, scale aux1>>28.
@@ -9997,7 +10005,7 @@ index 0000000..89da187
 +layout(local_size_x = 256) in;
 +
 +layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
-+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
++layout(set = 0, binding = 1) readonly buffer X { vec4 xv[]; };
 +layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
 +
 +layout(push_constant) uniform PC { uint n_in; uint rows; uint estr; uint xstride; uint rows_per; } pc;
@@ -10165,72 +10173,76 @@ index 0000000..89da187
 +    return (w[wi] >> sh) | (w[wi + 1u] << (32u - sh));
 +}
 +
-+shared uint grid_lo[256];
-+shared uint grid_hi[256];
++shared uvec2 grid2[256];
 +shared uint ks[32];
 +shared float red[256];
 +
-+uint grid_byte_sh(uint entry, uint j) {
-+    uint word = j < 4u ? grid_lo[entry] : grid_hi[entry];
-+    return (word >> ((j & 3u) * 8u)) & 0xFFu;
-+}
-+
 +void main() {
 +    const uint t = gl_LocalInvocationID.x;
-+    const uint warp = t >> 5u;
-+    const uint lane = t & 31u;
-+    const uint row = gl_WorkGroupID.x * 8u + warp;
++    const uint grp = t >> 4u;          // row within WG (16 rows)
++    const uint itid = t & 15u;         // 16 elems/thread/block
++    const uint row = gl_WorkGroupID.x * 16u + grp;
 +    const bool live = row < pc.rows;
-+    if (t < 256u) { grid_lo[t] = IQ2XXS_GRID_LO[t]; grid_hi[t] = IQ2XXS_GRID_HI[t]; }
++    if (t < 256u) grid2[t] = uvec2(IQ2XXS_GRID_LO[t], IQ2XXS_GRID_HI[t]);
 +    if (t < 32u) ks[t] = KSIGNS[t];
 +    barrier();
 +    const uint nb = pc.n_in / 256u;
 +    const uint ex = row / pc.rows_per;
 +    const uint lrow = row % pc.rows_per;
 +    const uint base = live ? ex * pc.estr + lrow * nb * 66u : 0u;
-+    const uint sub = lane >> 3u;   // 0..3
-+    const uint j = lane & 7u;
++    const uint ib = itid >> 1u;
++    const uint sub0 = (itid & 1u) * 2u;
 +    float acc = 0.0;
 +    if (live) {
 +        for (uint b = 0u; b < nb; ++b) {
 +            const uint blk = base + b * 66u;
 +            const float d = half_at(blk);
-+            for (uint ib = 0u; ib < 8u; ++ib) {
-+                const uint qoff = blk + 2u + ib * 8u;
-+                const uint aux0 = get32(qoff);
-+                const uint aux1 = get32(qoff + 4u);
-+                const float db = d * (0.5 + float(aux1 >> 28u)) * 0.25;
++            const uint qoff = blk + 2u + ib * 8u;
++            const uint aux0 = get32(qoff);
++            const uint aux1 = get32(qoff + 4u);
++            const float db = d * (0.5 + float(aux1 >> 28u)) * 0.25;
++            const uint xbase4 = ex * (pc.xstride >> 2u) + b * 64u + ib * 8u + sub0 * 2u;
++            for (uint h = 0u; h < 2u; ++h) {
++                const uint sub = sub0 + h;
 +                const uint spk = (aux1 >> (7u * sub)) & 0x7Fu;
 +                const uint signs = (ks[spk >> 2u] >> ((spk & 3u) * 8u)) & 0xFFu;
-+                float v = db * float(grid_byte_sh((aux0 >> (sub * 8u)) & 0xFFu, j));
-+                if ((signs & (1u << j)) != 0u) v = -v;
-+                acc += v * x[ex * pc.xstride + b * 256u + ib * 32u + lane];
++                const uvec2 g = grid2[(aux0 >> (sub * 8u)) & 0xFFu];
++                const vec4 xa = xv[xbase4 + h * 2u];
++                const vec4 xb = xv[xbase4 + h * 2u + 1u];
++                const vec4 ga = vec4(float(g.x & 0xFFu), float((g.x >> 8u) & 0xFFu),
++                                     float((g.x >> 16u) & 0xFFu), float(g.x >> 24u));
++                const vec4 gb = vec4(float(g.y & 0xFFu), float((g.y >> 8u) & 0xFFu),
++                                     float((g.y >> 16u) & 0xFFu), float(g.y >> 24u));
++                const vec4 sa = vec4((signs & 1u) != 0u ? -1.0 : 1.0, (signs & 2u) != 0u ? -1.0 : 1.0,
++                                     (signs & 4u) != 0u ? -1.0 : 1.0, (signs & 8u) != 0u ? -1.0 : 1.0);
++                const vec4 sb = vec4((signs & 16u) != 0u ? -1.0 : 1.0, (signs & 32u) != 0u ? -1.0 : 1.0,
++                                     (signs & 64u) != 0u ? -1.0 : 1.0, (signs & 128u) != 0u ? -1.0 : 1.0);
++                acc += db * dot(ga * sa, xa);
++                acc += db * dot(gb * sb, xb);
 +            }
 +        }
 +    }
 +    red[t] = acc;
 +    barrier();
-+    if (lane < 16u) red[t] += red[t + 16u];
++    if (itid < 8u) red[t] += red[t + 8u];
 +    barrier();
-+    if (lane < 8u) red[t] += red[t + 8u];
++    if (itid < 4u) red[t] += red[t + 4u];
 +    barrier();
-+    if (lane < 4u) red[t] += red[t + 4u];
++    if (itid < 2u) red[t] += red[t + 2u];
 +    barrier();
-+    if (lane < 2u) red[t] += red[t + 2u];
-+    barrier();
-+    if (lane == 0u && live) y[row] = red[t] + red[t + 1u];
++    if (itid == 0u && live) y[row] = red[t] + red[t + 1u];
 +}
 diff --git a/engine/vulkan/shaders/q4/iq2xxs_mv.spv b/engine/vulkan/shaders/q4/iq2xxs_mv.spv
 new file mode 100644
-index 0000000..97b4e58
+index 0000000..3b210e0
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2xxs_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq3xxs_mv.comp b/engine/vulkan/shaders/q4/iq3xxs_mv.comp
 new file mode 100644
-index 0000000..d9dbd01
+index 0000000..0cb8b58
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/iq3xxs_mv.comp
-@@ -0,0 +1,172 @@
-+// iq3xxs_mv.comp - canonical warp-per-row kernel (leg23/24 consolidation; thread/row original retired) - warp-per-row (8 rows/WG256), grid staged in shared - IQ3_XXS matvec (M=1) for Qwen4 expert down rows (ty18).
+@@ -0,0 +1,173 @@
++// iq3xxs_mv.comp - canonical kernel (leg29 v2: 16 rows/WG, 16elem/thread, vec4 x - ggml MMV pattern); grid staged in shared - IQ3_XXS matvec (M=1) for Qwen4 expert down rows (ty18).
 +// One thread per output row. Block = 98 bytes / 256 elems: d(fp16) + qs[64]
 +// grid-index bytes + scales_and_signs[8] uint32. Per 32-group: db = d*(0.5 +
 +// (aux>>28))*0.5; per l: signs = ksigns[(aux>>(7*l))&127], idx1=qs[2l],
@@ -10243,7 +10255,7 @@ index 0000000..d9dbd01
 +layout(local_size_x = 256) in;
 +
 +layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
-+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
++layout(set = 0, binding = 1) readonly buffer X { vec4 xv[]; };
 +layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
 +
 +layout(push_constant) uniform PC { uint n_in; uint rows; uint estr; uint xstride; uint rows_per; } pc;
@@ -10349,62 +10361,63 @@ index 0000000..d9dbd01
 +
 +void main() {
 +    const uint t = gl_LocalInvocationID.x;
-+    const uint warp = t >> 5u;
-+    const uint lane = t & 31u;
-+    const uint row = gl_WorkGroupID.x * 8u + warp;
++    const uint grp = t >> 4u;
++    const uint itid = t & 15u;
++    const uint row = gl_WorkGroupID.x * 16u + grp;
 +    const bool live = row < pc.rows;
-+    const uint nb = pc.n_in / 256u;
-+    const uint sub = lane >> 3u;
-+    const uint j = lane & 7u;
-+    float acc = 0.0;
 +    if (t < 256u) grid3[t] = IQ3XXS_GRID[t];
 +    if (t < 32u) ks[t] = KSIGNS[t];
 +    barrier();
++    const uint nb = pc.n_in / 256u;
 +    const uint ex = row / pc.rows_per;
 +    const uint lrow = row % pc.rows_per;
 +    const uint base = live ? ex * pc.estr + lrow * nb * 98u : 0u;
-+    const uint jj = j & 3u;
++    const uint ib = itid >> 1u;
++    const uint sub0 = (itid & 1u) * 2u;
++    float acc = 0.0;
 +    if (live) {
 +        for (uint b = 0u; b < nb; ++b) {
 +            const uint blk = base + b * 98u;
 +            const float d = half_at(blk);
-+            for (uint ib = 0u; ib < 8u; ++ib) {
-+                const uint aux = get32(blk + 66u + ib * 4u);
-+                const float db = d * (0.5 + float(aux >> 28u)) * 0.5;
-+                const uint qs2 = get32(blk + 2u + ib * 8u);
-+                const uint qs2b = get32(blk + 6u + ib * 8u);
++            const uint aux = get32(blk + 66u + ib * 4u);
++            const float db = d * (0.5 + float(aux >> 28u)) * 0.5;
++            const uint qs2 = get32(blk + 2u + ib * 8u);
++            const uint qs2b = get32(blk + 6u + ib * 8u);
++            const uint xbase4 = ex * (pc.xstride >> 2u) + b * 64u + ib * 8u + sub0 * 2u;
++            for (uint h = 0u; h < 2u; ++h) {
++                const uint sub = sub0 + h;
 +                const uint spk = (aux >> (7u * sub)) & 0x7Fu;
 +                const uint signs = (ks[spk >> 2u] >> ((spk & 3u) * 8u)) & 0xFFu;
 +                const uint i1 = (sub < 2u) ? ((qs2 >> (sub * 16u)) & 0xFFu) : ((qs2b >> ((sub - 2u) * 16u)) & 0xFFu);
 +                const uint i2 = (sub < 2u) ? ((qs2 >> (sub * 16u + 8u)) & 0xFFu) : ((qs2b >> ((sub - 2u) * 16u + 8u)) & 0xFFu);
-+                float v;
-+                if (j < 4u) {
-+                    v = db * s8_of(grid3[i1], jj);
-+                    if ((signs & (1u << j)) != 0u) v = -v;
-+                } else {
-+                    v = db * s8_of(grid3[i2], jj);
-+                    if ((signs & (1u << j)) != 0u) v = -v;
-+                }
-+                acc += v * x[ex * pc.xstride + b * 256u + ib * 32u + lane];
++                const uint w1 = grid3[i1];
++                const uint w2 = grid3[i2];
++                const vec4 xa = xv[xbase4 + h * 2u];
++                const vec4 xb = xv[xbase4 + h * 2u + 1u];
++                const vec4 ga = vec4(s8_of(w1, 0u), s8_of(w1, 1u), s8_of(w1, 2u), s8_of(w1, 3u));
++                const vec4 gb = vec4(s8_of(w2, 0u), s8_of(w2, 1u), s8_of(w2, 2u), s8_of(w2, 3u));
++                const vec4 sa = vec4((signs & 1u) != 0u ? -1.0 : 1.0, (signs & 2u) != 0u ? -1.0 : 1.0,
++                                     (signs & 4u) != 0u ? -1.0 : 1.0, (signs & 8u) != 0u ? -1.0 : 1.0);
++                const vec4 sbv = vec4((signs & 16u) != 0u ? -1.0 : 1.0, (signs & 32u) != 0u ? -1.0 : 1.0,
++                                     (signs & 64u) != 0u ? -1.0 : 1.0, (signs & 128u) != 0u ? -1.0 : 1.0);
++                acc += db * dot(ga * sa, xa);
++                acc += db * dot(gb * sbv, xb);
 +            }
 +        }
 +    }
-+
 +    red[t] = acc;
 +    barrier();
-+    if (lane < 16u) red[t] += red[t + 16u];
++    if (itid < 8u) red[t] += red[t + 8u];
 +    barrier();
-+    if (lane < 8u) red[t] += red[t + 8u];
++    if (itid < 4u) red[t] += red[t + 4u];
 +    barrier();
-+    if (lane < 4u) red[t] += red[t + 4u];
++    if (itid < 2u) red[t] += red[t + 2u];
 +    barrier();
-+    if (lane < 2u) red[t] += red[t + 2u];
-+    barrier();
-+    if (lane == 0u && live) y[row] = red[t] + red[t + 1u];
++    if (itid == 0u && live) y[row] = red[t] + red[t + 1u];
 +}
 diff --git a/engine/vulkan/shaders/q4/iq3xxs_mv.spv b/engine/vulkan/shaders/q4/iq3xxs_mv.spv
 new file mode 100644
-index 0000000..49aed68
+index 0000000..a7228b7
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq3xxs_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq4nl_embed.comp b/engine/vulkan/shaders/q4/iq4nl_embed.comp
 new file mode 100644
@@ -11541,10 +11554,10 @@ index 0000000..7d08eff
 +}  // namespace q4gguf
 diff --git a/engine/vulkan/src/q4_runner.cpp b/engine/vulkan/src/q4_runner.cpp
 new file mode 100644
-index 0000000..46ff727
+index 0000000..81e9d95
 --- /dev/null
 +++ b/engine/vulkan/src/q4_runner.cpp
-@@ -0,0 +1,576 @@
+@@ -0,0 +1,577 @@
 +// q4_runner.cpp - tape order per wubu_qwen4_layer.c:
 +//   embed broadcast -> [PLE if L1] -> per layer:
 +//     hc_mix(attn) -> GDN block | QSA block -> hc_combine(attn inject)
@@ -11639,8 +11652,9 @@ index 0000000..46ff727
 +        d.args.push_back(vk::Arg::V(0u));                                // xstride
 +        d.args.push_back(vk::Arg::V(rows));                              // rows_per
 +    }
-+    d.grid[0] = (type == 12 || type == 16 || type == 17 || type == 22 || type == 18 || type == 14 || type == 8 || type == 0)
-+                    ? (rows + 7) / 8 : (rows + 255) / 256; d.tg[0] = 256;
++    d.grid[0] = (type == 16 || type == 17 || type == 22 || type == 18) ? (rows + 15) / 16
++                    : (type == 12 || type == 14 || type == 8 || type == 0)
++                        ? (rows + 7) / 8 : (rows + 255) / 256; d.tg[0] = 256;
 +    run1(d);
 +}
 +
@@ -11658,7 +11672,7 @@ index 0000000..46ff727
 +    const uint32_t rows = rows_per * KUSE;
 +    d.args = {vk::Arg::B(W), vk::Arg::B(X), vk::Arg::B(Y), vk::Arg::V(n_in), vk::Arg::V(rows),
 +              vk::Arg::V(estr), vk::Arg::V(xstride), vk::Arg::V(rows_per)};
-+    d.grid[0] = (rows + 7) / 8; d.tg[0] = 256;
++    d.grid[0] = (type == 16 || type == 17 || type == 22 || type == 18) ? (rows + 15) / 16 : (rows + 7) / 8; d.tg[0] = 256;
 +    run1(d);
 +}
 +
@@ -14198,7 +14212,7 @@ index 0000000..2832c54
 +}
 diff --git a/engine/vulkan/tests/iq2s_mv_test.cpp b/engine/vulkan/tests/iq2s_mv_test.cpp
 new file mode 100644
-index 0000000..e58ea1f
+index 0000000..1bc6aee
 --- /dev/null
 +++ b/engine/vulkan/tests/iq2s_mv_test.cpp
 @@ -0,0 +1,421 @@
@@ -14573,7 +14587,7 @@ index 0000000..e58ea1f
 +        d.args.push_back(vk::Arg::V(r * nb * 82));
 +        d.args.push_back(vk::Arg::V(0u));
 +        d.args.push_back(vk::Arg::V(r));
-+        d.grid[0] = (r + 7) / 8;
++        d.grid[0] = (r + 15) / 16;
 +        d.tg[0] = 256;
 +        return ctx.run({d});
 +    };
@@ -14613,7 +14627,7 @@ index 0000000..e58ea1f
 +    d.args.push_back(vk::Arg::V(trows * nb * 82));
 +    d.args.push_back(vk::Arg::V(0u));
 +    d.args.push_back(vk::Arg::V(trows));
-+    d.grid[0] = (trows + 7) / 8;
++    d.grid[0] = (trows + 15) / 16;
 +    d.tg[0] = 256;
 +    double tms = 0.0;
 +    for (int i = 0; i < 5; ++i) tms = ctx.run({d});
@@ -14625,7 +14639,7 @@ index 0000000..e58ea1f
 +}
 diff --git a/engine/vulkan/tests/iq2xs_mv_test.cpp b/engine/vulkan/tests/iq2xs_mv_test.cpp
 new file mode 100644
-index 0000000..512c2c5
+index 0000000..d53ba60
 --- /dev/null
 +++ b/engine/vulkan/tests/iq2xs_mv_test.cpp
 @@ -0,0 +1,299 @@
@@ -14878,7 +14892,7 @@ index 0000000..512c2c5
 +        d.args.push_back(vk::Arg::V(r * nb * 74));
 +        d.args.push_back(vk::Arg::V(0u));
 +        d.args.push_back(vk::Arg::V(r));
-+        d.grid[0] = (r + 7) / 8;
++        d.grid[0] = (r + 15) / 16;
 +        d.tg[0] = 256;
 +        return ctx.run({d});
 +    };
@@ -14918,7 +14932,7 @@ index 0000000..512c2c5
 +    d.args.push_back(vk::Arg::V(trows * nb * 74));
 +    d.args.push_back(vk::Arg::V(0u));
 +    d.args.push_back(vk::Arg::V(trows));
-+    d.grid[0] = (trows + 7) / 8;
++    d.grid[0] = (trows + 15) / 16;
 +    d.tg[0] = 256;
 +    double tms = 0.0;
 +    for (int i = 0; i < 5; ++i) tms = ctx.run({d});
@@ -14930,7 +14944,7 @@ index 0000000..512c2c5
 +}
 diff --git a/engine/vulkan/tests/iq2xxs_mv_t512_test.cpp b/engine/vulkan/tests/iq2xxs_mv_t512_test.cpp
 new file mode 100644
-index 0000000..4e1e6dc
+index 0000000..8ea73c3
 --- /dev/null
 +++ b/engine/vulkan/tests/iq2xxs_mv_t512_test.cpp
 @@ -0,0 +1,232 @@
@@ -15115,7 +15129,7 @@ index 0000000..4e1e6dc
 +        d.args.push_back(vk::Arg::V(r * nb * 66));
 +        d.args.push_back(vk::Arg::V(0u));
 +        d.args.push_back(vk::Arg::V(r));
-+        d.grid[0] = (r + 7) / 8;
++        d.grid[0] = (r + 15) / 16;
 +        d.tg[0] = 256;
 +        return ctx.run({d});
 +    };
@@ -15156,7 +15170,7 @@ index 0000000..4e1e6dc
 +    d.args.push_back(vk::Arg::V(trows * nb * 66));
 +    d.args.push_back(vk::Arg::V(0u));
 +    d.args.push_back(vk::Arg::V(trows));
-+    d.grid[0] = (ttrows + 7) / 8;
++    d.grid[0] = (ttrows + 15) / 16;
 +    d.tg[0] = 256;
 +    double tms = 0.0;
 +    { std::vector<vk::Dispatch> tape(100, d); tms = ctx.run_graph(tape) / 100.0; }
@@ -15168,7 +15182,7 @@ index 0000000..4e1e6dc
 +}
 diff --git a/engine/vulkan/tests/iq2xxs_mv_test.cpp b/engine/vulkan/tests/iq2xxs_mv_test.cpp
 new file mode 100644
-index 0000000..849269f
+index 0000000..815abca
 --- /dev/null
 +++ b/engine/vulkan/tests/iq2xxs_mv_test.cpp
 @@ -0,0 +1,231 @@
@@ -15353,7 +15367,7 @@ index 0000000..849269f
 +        d.args.push_back(vk::Arg::V(r * nb * 66));
 +        d.args.push_back(vk::Arg::V(0u));
 +        d.args.push_back(vk::Arg::V(r));
-+        d.grid[0] = (r + 7) / 8;
++        d.grid[0] = (r + 15) / 16;
 +        d.tg[0] = 256;
 +        return ctx.run({d});
 +    };
@@ -15405,7 +15419,7 @@ index 0000000..849269f
 +}
 diff --git a/engine/vulkan/tests/iq3xxs_mv_test.cpp b/engine/vulkan/tests/iq3xxs_mv_test.cpp
 new file mode 100644
-index 0000000..a8f2e5f
+index 0000000..9652dbc
 --- /dev/null
 +++ b/engine/vulkan/tests/iq3xxs_mv_test.cpp
 @@ -0,0 +1,242 @@
@@ -15601,7 +15615,7 @@ index 0000000..a8f2e5f
 +        d.args.push_back(vk::Arg::V(r * nb * 98));
 +        d.args.push_back(vk::Arg::V(0u));
 +        d.args.push_back(vk::Arg::V(r));
-+        d.grid[0] = (r + 7) / 8;
++        d.grid[0] = (r + 15) / 16;
 +        d.tg[0] = 256;
 +        return ctx.run({d});
 +    };
@@ -15641,7 +15655,7 @@ index 0000000..a8f2e5f
 +    d.args.push_back(vk::Arg::V(trows * nb * 98));
 +    d.args.push_back(vk::Arg::V(0u));
 +    d.args.push_back(vk::Arg::V(trows));
-+    d.grid[0] = (trows + 7) / 8;
++    d.grid[0] = (trows + 15) / 16;
 +    d.tg[0] = 256;
 +    double tms = 0.0;
 +    for (int i = 0; i < 5; ++i) tms = ctx.run({d});
