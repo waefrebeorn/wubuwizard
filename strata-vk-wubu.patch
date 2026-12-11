@@ -4890,10 +4890,10 @@ index 7a00761..e5bef28 100644
              load_shard(m[1].str() + num + m[3].str() + m[4].str() + m[5].str(), i == 1);
          }
 diff --git a/engine/vulkan/CMakeLists.txt b/engine/vulkan/CMakeLists.txt
-index 6707c27..ca8525e 100644
+index 6707c27..f23b983 100644
 --- a/engine/vulkan/CMakeLists.txt
 +++ b/engine/vulkan/CMakeLists.txt
-@@ -39,6 +39,52 @@ add_executable(vk_transfer_test tests/vk_transfer_test.cpp)
+@@ -39,6 +39,54 @@ add_executable(vk_transfer_test tests/vk_transfer_test.cpp)
  target_link_libraries(vk_transfer_test PRIVATE vk_rt)
  add_executable(vk_drain_budget_test tests/vk_drain_budget_test.cpp)
  target_link_libraries(vk_drain_budget_test PRIVATE vk_rt)
@@ -4903,6 +4903,8 @@ index 6707c27..ca8525e 100644
 +target_link_libraries(q4k_mv_test PRIVATE vk_rt)
 +add_executable(q4k_gemm_test tests/q4k_gemm_test.cpp)
 +target_link_libraries(q4k_gemm_test PRIVATE vk_rt)
++add_executable(q5_gemm_test tests/q5_gemm_test.cpp)
++target_link_libraries(q5_gemm_test PRIVATE vk_rt)
 +add_executable(q8_gemm_test tests/q8_gemm_test.cpp)
 +target_link_libraries(q8_gemm_test PRIVATE vk_rt)
 +add_executable(q6_gemm_test tests/q6_gemm_test.cpp)
@@ -8481,6 +8483,57 @@ diff --git a/engine/vulkan/shaders/q4/argmax_reduce.spv b/engine/vulkan/shaders/
 new file mode 100644
 index 0000000..d6633d0
 Binary files /dev/null and b/engine/vulkan/shaders/q4/argmax_reduce.spv differ
+diff --git a/engine/vulkan/shaders/q4/argmax_rows.comp b/engine/vulkan/shaders/q4/argmax_rows.comp
+new file mode 100644
+index 0000000..c77e227
+--- /dev/null
++++ b/engine/vulkan/shaders/q4/argmax_rows.comp
+@@ -0,0 +1,41 @@
++// argmax_rows.comp - per-token argmax over logits rows (batched prefill head).
++// One WG (256 threads) per token, strides the row; ties -> lowest index.
++// Buffers: LOGITS f32 [ntok][rows], OUTI u32 [ntok]. Push {rows}.
++#version 450
++
++layout(local_size_x = 256) in;
++
++layout(set = 0, binding = 0) readonly buffer LOGITS { float v[]; };
++layout(set = 0, binding = 1) writeonly buffer OUTI { uint outi[]; };
++
++layout(push_constant) uniform PC { uint rows; } pc;
++
++shared float sval[256];
++shared uint sidx[256];
++
++void main() {
++    const uint tok = gl_WorkGroupID.x;
++    const uint tid = gl_LocalInvocationIndex;
++    const uint base = tok * pc.rows;
++    float best = -1e30;
++    uint besti = 0u;
++    for (uint i = tid; i < pc.rows; i += 256u) {
++        const float val = v[base + i];
++        if (val > best || (val == best && i < besti)) { best = val; besti = i; }
++    }
++    sval[tid] = best;
++    sidx[tid] = besti;
++    barrier();
++    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
++        if (tid < stride) {
++            const float rv = sval[tid + stride];
++            const uint ri = sidx[tid + stride];
++            if (rv > sval[tid] || (rv == sval[tid] && ri < sidx[tid])) {
++                sval[tid] = rv;
++                sidx[tid] = ri;
++            }
++        }
++        barrier();
++    }
++    if (tid == 0u) outi[tok] = sidx[0];
++}
+diff --git a/engine/vulkan/shaders/q4/argmax_rows.spv b/engine/vulkan/shaders/q4/argmax_rows.spv
+new file mode 100644
+index 0000000..0d09528
+Binary files /dev/null and b/engine/vulkan/shaders/q4/argmax_rows.spv differ
 diff --git a/engine/vulkan/shaders/q4/bf16_mv.comp b/engine/vulkan/shaders/q4/bf16_mv.comp
 new file mode 100644
 index 0000000..24f1597
@@ -11045,6 +11098,166 @@ diff --git a/engine/vulkan/shaders/q4/q4k_mv.spv b/engine/vulkan/shaders/q4/q4k_
 new file mode 100644
 index 0000000..3dd1325
 Binary files /dev/null and b/engine/vulkan/shaders/q4/q4k_mv.spv differ
+diff --git a/engine/vulkan/shaders/q4/q5_gemm.comp b/engine/vulkan/shaders/q4/q5_gemm.comp
+new file mode 100644
+index 0000000..d4ff224
+--- /dev/null
++++ b/engine/vulkan/shaders/q4/q5_gemm.comp
+@@ -0,0 +1,150 @@
++#version 450
++// q5_gemm.comp - prefill GEMM: Y = X[M][K] @ Q5_K W^T, W rows = N outputs (head unembed).
++// X is pre-quantized int8 (q8_act) with per-(row,32-group) scales SX[M][K/32].
++// Tile BM=64 x BN=32, BK=32 (one Q4_K group). WG256 = 8 subgroups, each owns a
++// 16x16 int8 coopmat tile (sg_m = sg>>1, sg_n = sg&1). B tile dequantized to
++// int8 (q - dmin_q) in shared; per-chunk int32 tile scaled by dg[n]*sx[m]
++// into shared f32 accumulator. Grid (ceil(N/32), ceil(M/64), 1).
++// Push {Mg, Mp, N, K}. A rows must be zero-padded to Mp (multiple of 64).
++#extension GL_KHR_memory_scope_semantics : enable
++#extension GL_KHR_cooperative_matrix : enable
++#extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
++#extension GL_EXT_shader_explicit_arithmetic_types_int32 : enable
++layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
++layout(set = 0, binding = 0) readonly buffer W { uvec4 w4[]; };
++layout(set = 0, binding = 1) readonly buffer A { int8_t a[]; };
++layout(set = 0, binding = 2) readonly buffer SX { float sx[]; };
++layout(set = 0, binding = 3) writeonly buffer Y { float y[]; };
++layout(set = 0, binding = 4) buffer BSCR { int8_t bscr[]; };  // per-WG dequant tile [wgid][32][32]
++layout(set = 0, binding = 5) readonly buffer SUMA { int suma[]; };
++layout(push_constant) uniform PC { uint Mg; uint Mp; uint N; uint K; uint gdx; uint ys; } pc;
++
++shared float dg[32];            // per-col d*scale for current chunk
++shared float dm[32];            // per-col dmin*minscale for current chunk
++shared int32_t tmps[2048];      // per-subgroup int32 tiles [sg][16][16] flat
++
++void scale_min_of(uint j, uint s0, uint s1, uint s2, uint s3, uint s4, uint s5,
++                  uint s6, uint s7, uint s8, uint s9, uint s10, uint s11,
++                  out uint d, out uint m) {
++    if (j < 4u) {
++        d = (j == 0u ? s0 : j == 1u ? s1 : j == 2u ? s2 : s3) & 63u;
++        m = (j == 0u ? s4 : j == 1u ? s5 : j == 2u ? s6 : s7) & 63u;
++    } else if (j == 4u) {
++        d = (s8 & 0xFu) | ((s0 >> 6u) << 4u); m = (s8 >> 4u) | ((s4 >> 6u) << 4u);
++    } else if (j == 5u) {
++        d = (s9 & 0xFu) | ((s1 >> 6u) << 4u); m = (s9 >> 4u) | ((s5 >> 6u) << 4u);
++    } else if (j == 6u) {
++        d = (s10 & 0xFu) | ((s2 >> 6u) << 4u); m = (s10 >> 4u) | ((s6 >> 6u) << 4u);
++    } else {
++        d = (s11 & 0xFu) | ((s3 >> 6u) << 4u); m = (s11 >> 4u) | ((s7 >> 6u) << 4u);
++    }
++}
++
++uint rdbyte(uint byteidx) {
++    return (w4[byteidx >> 4u][(byteidx >> 2u) & 3u] >> ((byteidx & 3u) * 8u)) & 0xFFu;
++}
++
++void main() {
++    const uint t = gl_LocalInvocationID.x;
++    const uint sg = t >> 5u;
++    const uint sg_m = sg >> 1u, sg_n = sg & 1u;
++    const uint n0 = gl_WorkGroupID.x * 32u;
++    const uint m0 = gl_WorkGroupID.y * 64u;
++    const uint nb = pc.K >> 8u;        // 256-blocks per row
++    const uint ng = pc.K >> 5u;        // 32-groups per row
++    const uint wgid = gl_WorkGroupID.y * pc.gdx + gl_WorkGroupID.x;
++    // register-blocked accumulator: thread t owns rows (t>>3) and (t>>3)+32,
++    // cols ((t&7)*4)+[0..4) -> accr[0..3] row0, accr[4..7] row1.
++    const uint er0 = t >> 3u, er1 = er0 + 32u, ec0 = (t & 7u) * 4u;
++    float accr[8];
++    for (uint i = 0u; i < 8u; ++i) accr[i] = 0.0;
++    barrier();
++
++    for (uint k0 = 0u; k0 < pc.K; k0 += 32u) {
++        const uint blk = k0 >> 8u;
++        const uint c32 = (k0 >> 5u) & 7u;
++        const uint pr = c32 >> 1u, hf = c32 & 1u;  // 64-pair p, half h (lo=elems 0..31, hi=32..63)
++        const uint is = pr * 2u + hf;              // scale index
++        // 1) per-col dg[n] (threads 0..31)
++        if (t < 32u) {
++            const uint gn = n0 + t;
++            if (gn < pc.N) {
++                const uint bb = gn * nb * 176u + blk * 176u;
++                const uvec4 hv = w4[bb >> 4u];
++                const float d = unpackHalf2x16(hv.x & 0xFFFFu).x;
++                const float dmin = unpackHalf2x16(hv.x >> 16u).x;
++                const uint s0 = (hv.y >> 0u) & 0xFFu, s1 = (hv.y >> 8u) & 0xFFu,
++                           s2 = (hv.y >> 16u) & 0xFFu, s3 = (hv.y >> 24u) & 0xFFu;
++                const uint s4 = (hv.z >> 0u) & 0xFFu, s5 = (hv.z >> 8u) & 0xFFu,
++                           s6 = (hv.z >> 16u) & 0xFFu, s7 = (hv.z >> 24u) & 0xFFu;
++                const uint s8 = (hv.w >> 0u) & 0xFFu, s9 = (hv.w >> 8u) & 0xFFu,
++                           s10 = (hv.w >> 16u) & 0xFFu, s11 = (hv.w >> 24u) & 0xFFu;
++                uint dq, mq;
++                scale_min_of(is, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, dq, mq);
++                dg[t] = d * float(dq);
++                dm[t] = dmin * float(mq);
++            } else {
++                dg[t] = 0.0;
++                dm[t] = 0.0;
++            }
++        }
++        // 2) dequant B tile: 1024 elems, 4 per thread. idx -> j=idx>>5 (k), n=idx&31
++        for (uint e = 0u; e < 4u; ++e) {
++            const uint idx = t * 4u + e;
++            const uint j = idx >> 5u, n = idx & 31u;
++            const uint gn = n0 + n;
++            int8_t v = int8_t(0);
++            if (gn < pc.N) {
++                const uint bb = gn * nb * 176u + blk * 176u;
++                const uvec4 hv = w4[bb >> 4u];
++                const uint s0 = (hv.y >> 0u) & 0xFFu, s1 = (hv.y >> 8u) & 0xFFu,
++                           s2 = (hv.y >> 16u) & 0xFFu, s3 = (hv.y >> 24u) & 0xFFu;
++                const uint s4 = (hv.z >> 0u) & 0xFFu, s5 = (hv.z >> 8u) & 0xFFu,
++                           s6 = (hv.z >> 16u) & 0xFFu, s7 = (hv.z >> 24u) & 0xFFu;
++                const uint s8 = (hv.w >> 0u) & 0xFFu, s9 = (hv.w >> 8u) & 0xFFu,
++                           s10 = (hv.w >> 16u) & 0xFFu, s11 = (hv.w >> 24u) & 0xFFu;
++                uint dq, mq;
++                scale_min_of(is, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, dq, mq);
++                const uint qbyte = rdbyte(bb + 48u + pr * 32u + j);
++                const uint hb = rdbyte(bb + 16u + j);
++                const uint nib = (hf == 1u) ? ((qbyte >> 4u) & 0xFu) : (qbyte & 0xFu);
++                const uint qv = nib | (((hb >> (pr * 2u + hf)) & 1u) << 4u);
++                v = int8_t(qv);
++            }
++            bscr[wgid * 1024u + j * 32u + n] = v;
++        }
++        memoryBarrierBuffer();
++        barrier();
++        // 3) MMA
++        coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> fa;
++        coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> fb;
++        coopMatLoad(fa, a, (m0 + sg_m * 16u) * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutRowMajor);
++        coopMatLoad(fb, bscr, wgid * 1024u + sg_n * 16u, 32u, gl_CooperativeMatrixLayoutRowMajor);
++        coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
++        acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
++        coopMatStore(acc, tmps, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
++        barrier();
++        // 4) scale epilogue into registers
++        const uint chunk = k0 >> 5u;
++        const float sx0 = sx[(m0 + er0) * ng + chunk];
++        const float sx1 = sx[(m0 + er1) * ng + chunk];
++        const float su0 = float(suma[(m0 + er0) * ng + chunk]);
++        const float su1 = float(suma[(m0 + er1) * ng + chunk]);
++        for (uint e = 0u; e < 4u; ++e) {
++            const uint cn = ec0 + e;
++            const uint s20 = (er0 >> 4u) * 2u + (cn >> 4u);
++            const uint s21 = (er1 >> 4u) * 2u + (cn >> 4u);
++            const float tv0 = float(tmps[s20 * 256u + (er0 & 15u) * 16u + (cn & 15u)]);
++            const float tv1 = float(tmps[s21 * 256u + (er1 & 15u) * 16u + (cn & 15u)]);
++            accr[e]     += sx0 * (dg[cn] * tv0 - dm[cn] * su0);
++            accr[4u + e] += sx1 * (dg[cn] * tv1 - dm[cn] * su1);
++        }
++        barrier();
++    }
++    // 5) store guarded (register accumulator)
++    for (uint e = 0u; e < 4u; ++e) {
++        const uint cn = ec0 + e;
++        if (m0 + er0 < pc.Mg && n0 + cn < pc.N) y[(m0 + er0) * pc.ys + n0 + cn] = accr[e];
++        if (m0 + er1 < pc.Mg && n0 + cn < pc.N) y[(m0 + er1) * pc.ys + n0 + cn] = accr[4u + e];
++    }
++}
+diff --git a/engine/vulkan/shaders/q4/q5_gemm.spv b/engine/vulkan/shaders/q4/q5_gemm.spv
+new file mode 100644
+index 0000000..44d33e2
+Binary files /dev/null and b/engine/vulkan/shaders/q4/q5_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/q5k_logits.comp b/engine/vulkan/shaders/q4/q5k_logits.comp
 new file mode 100644
 index 0000000..5886f47
@@ -12077,10 +12290,10 @@ index 0000000..7d08eff
 +}  // namespace q4gguf
 diff --git a/engine/vulkan/src/q4_runner.cpp b/engine/vulkan/src/q4_runner.cpp
 new file mode 100644
-index 0000000..f9ebd1c
+index 0000000..d9152a4
 --- /dev/null
 +++ b/engine/vulkan/src/q4_runner.cpp
-@@ -0,0 +1,1021 @@
+@@ -0,0 +1,1044 @@
 +// q4_runner.cpp - tape order per wubu_qwen4_layer.c:
 +//   embed broadcast -> [PLE if L1] -> per layer:
 +//     hc_mix(attn) -> GDN block | QSA block -> hc_combine(attn inject)
@@ -12238,13 +12451,13 @@ index 0000000..f9ebd1c
 +                           "gdn_prep_l2.comp", "gdn_step.comp", "gdn_norm_gate.comp", "qsa_rope_norm.comp",
 +                           "qsa_split.comp", "qsa_attn.comp", "kv_store.comp", "moe_route.comp", "silu_mul.comp",
 +                           "wacc.comp", "dot1_sig.comp", "ple_gate.comp", "ple_bcast.comp", "ple_conv.comp", "f32_mv.comp",
-+                           "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_rows.comp"});
++                           "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_rows.comp", "q5_gemm.comp", "argmax_rows.comp"});
 +    const char* names[] = {"q4k_mv", "q6k_mv", "q8_0_mv", "iq2xxs_mv", "iq2xs_mv", "iq2s_mv", "iq3xxs_mv",
 +                           "bf16_mv", "iq4nl_embed", "q5k_logits", "argmax_reduce", "hc_norm_gamma",
 +                           "hc_silu_split", "hc_mix_collapse", "hc_combine", "gdn_prep_conv", "gdn_prep_shift",
 +                           "gdn_prep_l2", "gdn_step", "gdn_norm_gate", "qsa_rope_norm", "qsa_split", "qsa_attn",
 +                           "kv_store", "moe_route", "silu_mul", "wacc", "dot1_sig", "ple_gate", "ple_bcast", "ple_conv", "f32_mv",
-+                           "q8_act", "q4k_gemm", "q8_gemm", "q6_gemm", "gather_rows"};
++                           "q8_act", "q4k_gemm", "q8_gemm", "q6_gemm", "gather_rows", "q5_gemm", "argmax_rows"};
 +    for (auto* n : names) pipe[n] = ctx.pipeline(lib, n);
 +
 +    auto A = [&](size_t floats) { return ctx.alloc(floats * 4); };
@@ -12777,6 +12990,7 @@ index 0000000..f9ebd1c
 +        pf_ple_kn = A((size_t)M * HID); pf_ple_qn = A((size_t)M * HID); pf_ple_gate = A((size_t)M * HC);
 +        pf_ple_gated = A((size_t)M * HID); pf_ple_nrm = A((size_t)M * HID);
 +        pf_pval = A((size_t)M * 31040 * 4); pf_pidx = A((size_t)M * 31040 * 4); pf_outidx = A((size_t)M * 4); pf_outval = A((size_t)M * 4);
++        pf_headlog = ctx.alloc_device((size_t)M * 248320 * 4);  // VRAM: HV logits write+read measured slow @512
 +        pf_gx = A((size_t)M * KUSE * NE);  // gathered pick rows [M*KUSE][NE] (leg47)
 +        pf_A = ctx.alloc((size_t)Mp * 8192); pf_SX = ctx.alloc((size_t)Mp * 256 * 4); pf_SUM = ctx.alloc((size_t)Mp * 256 * 4);
 +        std::memset(pf_A.ptr, 0, pf_A.bytes);
@@ -13083,15 +13297,37 @@ index 0000000..f9ebd1c
 +    }
 +    const uint32_t ROWS = 248320;
 +    const uint32_t tiles = (ROWS + 7) / 8;
-+    {   vk::Dispatch d; d.p = &pipe["q5k_logits"];  // batched head (leg52): 1 dispatch all tokens
-+        d.args = {vk::Arg::B(DW("output.weight")), vk::Arg::B(pf_mixed),
-+                  vk::Arg::B(pf_pval), vk::Arg::B(pf_pidx), vk::Arg::V(NE), vk::Arg::V(ROWS)};
-+        d.grid[0] = tiles; d.grid[2] = M; d.tg[0] = 256; run1(d); }
-+    {   vk::Dispatch d; d.p = &pipe["argmax_reduce"];
-+        d.args = {vk::Arg::B(pf_pval), vk::Arg::B(pf_pidx), vk::Arg::B(pf_outidx), vk::Arg::B(pf_outval), vk::Arg::V(tiles)};
-+        d.grid[0] = 1; d.grid[1] = M; d.tg[0] = 256; run1(d); }
-+    flushsync();
-+    for (uint32_t t = 0; t < M; ++t) pf_argmax.push_back((int)pf_outidx.as<uint32_t>()[t]);
++    if (std::getenv("PF_GEMV")) {  // exact head for the bit-exact gate pass (leg54)
++        for (uint32_t t = 0; t < M; ++t) {
++            {   vk::Dispatch d; d.p = &pipe["q5k_logits"];
++                d.args = {vk::Arg::B(DW("output.weight")), vk::Arg::B(pf_mixed, (size_t)t * NE * 4),
++                          vk::Arg::B(pval), vk::Arg::B(pidx), vk::Arg::V(NE), vk::Arg::V(ROWS)};
++                d.grid[0] = tiles; d.tg[0] = 256; run1(d); }
++            {   vk::Dispatch d; d.p = &pipe["argmax_reduce"];
++                d.args = {vk::Arg::B(pval), vk::Arg::B(pidx), vk::Arg::B(outidx), vk::Arg::B(outval), vk::Arg::V(tiles)};
++                d.grid[0] = 1; d.tg[0] = 256; run1(d); }
++            flushsync();
++            pf_argmax.push_back((int)outidx.as<uint32_t>()[0]);
++        }
++    } else {  // GEMM head (leg54): q8_act + q5_gemm + argmax_rows, 3 dispatches
++        const uint32_t Mp = (M + 63) / 64 * 64;
++        const uint32_t gx = (ROWS + 31) / 32, gy = (Mp + 63) / 64;
++        const size_t need_bscr = (size_t)gx * gy * 1024;
++        if (need_bscr > pf_bscr_cap) { flushsync(); pf_BSCR = ctx.alloc(need_bscr); pf_bscr_cap = need_bscr; }
++        {   vk::Dispatch d; d.p = &pipe["q8_act"];
++            d.args = {vk::Arg::B(pf_mixed), vk::Arg::B(pf_A), vk::Arg::B(pf_SX), vk::Arg::B(pf_SUM), vk::Arg::V(NE), vk::Arg::V(NE)};
++            d.grid[0] = M; d.tg[0] = 64; run1(d); }
++        {   vk::Dispatch d; d.p = &pipe["q5_gemm"];
++            d.args = {vk::Arg::B(DW("output.weight")), vk::Arg::B(pf_A), vk::Arg::B(pf_SX), vk::Arg::B(pf_headlog),
++                      vk::Arg::B(pf_BSCR), vk::Arg::B(pf_SUM),
++                      vk::Arg::V(M), vk::Arg::V(Mp), vk::Arg::V(ROWS), vk::Arg::V(NE), vk::Arg::V(gx), vk::Arg::V(ROWS)};
++            d.grid[0] = gx; d.grid[1] = gy; d.tg[0] = 256; run1(d); }
++        {   vk::Dispatch d; d.p = &pipe["argmax_rows"];
++            d.args = {vk::Arg::B(pf_headlog), vk::Arg::B(pf_outidx), vk::Arg::V(ROWS)};
++            d.grid[0] = M; d.tg[0] = 256; run1(d); }
++        flushsync();
++        for (uint32_t t = 0; t < M; ++t) pf_argmax.push_back((int)pf_outidx.as<uint32_t>()[t]);
++    }
 +    if (std::getenv("PF_PHASE"))
 +        std::fprintf(stderr, "pfsub: ffnmix+router=%.2f routeSync+memset=%.2f gather=%.2f experts=%.2f shared+flush=%.2f\n",
 +                     pf_sub[1], pf_sub[2], pf_sub[3], pf_sub[4], pf_exp_s);
@@ -13104,10 +13340,10 @@ index 0000000..f9ebd1c
 +}  // namespace q4run
 diff --git a/engine/vulkan/src/q4_runner.h b/engine/vulkan/src/q4_runner.h
 new file mode 100644
-index 0000000..642f7f6
+index 0000000..89f0e94
 --- /dev/null
 +++ b/engine/vulkan/src/q4_runner.h
-@@ -0,0 +1,140 @@
+@@ -0,0 +1,141 @@
 +// q4_runner.h - Qwen4 decode runner on vk_rt: dense-resident weights,
 +// per-token expert staging from mmap, sequential tape of the gated q4
 +// kernels (one ctx.run per dispatch; barrier-default). Geometry and layer
@@ -13200,6 +13436,7 @@ index 0000000..642f7f6
 +    vk::Buffer pf_logits, pf_idx, pf_wsel, pf_ednall, pf_egu, pf_euu, pf_edns, pf_sg, pf_ids, pf_emb, pf_egs;
 +    vk::Buffer pf_ple_emb, pf_ple_key, pf_ple_val, pf_ple_kn, pf_ple_qn, pf_ple_gate, pf_ple_gated, pf_ple_nrm;  // leg52 batched PLE
 +    vk::Buffer pf_pval, pf_pidx, pf_outidx, pf_outval;  // leg52 batched head
++    vk::Buffer pf_headlog;  // leg54 GEMM head logits [M][248320]
 +    vk::Buffer pf_A, pf_SX, pf_SUM, pf_BSCR;
 +    uint32_t pf_M = 0; size_t pf_bscr_cap = 0;
 +    void run1(vk::Dispatch& d) { tape.push_back(d); }
@@ -17685,6 +17922,191 @@ index 0000000..28bbc0d
 +    std::fprintf(stderr, "timing: %ux%u %.3fms  %.1f GB/s effective (report-only)\n",
 +                 trows, n_in, tms * 1e3, gib / tms);
 +    std::fprintf(stderr, "PASS q4k_mv\n");
++    return 0;
++}
+diff --git a/engine/vulkan/tests/q5_gemm_test.cpp b/engine/vulkan/tests/q5_gemm_test.cpp
+new file mode 100644
+index 0000000..58252e2
+--- /dev/null
++++ b/engine/vulkan/tests/q5_gemm_test.cpp
+@@ -0,0 +1,179 @@
++// q5_gemm_test.cpp - parity gate for q4/q5_gemm.comp + q4/q8_act.comp.
++// Y[M][N] = X[M][K] @ dequant(Q5_K W[N][K])^T vs double oracle. Odd shapes
++// (M=37, N=4100) exercise tails; int8 activation quantization is lossy-class
++// (gate relRMS < 2e-2). Timing shape M=512 tape-100 printed report-only.
++#include "../src/vk_rt.h"
++
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++#include <cstdlib>
++#include <algorithm>
++
++static float f16_to_f32(uint16_t h) {
++    uint32_t sign = (h & 0x8000u) << 16;
++    int exp = (h >> 10) & 0x1f;
++    uint32_t frac = h & 0x3ffu;
++    uint32_t bits;
++    if (exp == 0) {
++        if (frac == 0) bits = sign;
++        else { exp = -14; while (!(frac & 0x400u)) { frac <<= 1; --exp; } frac &= 0x3ffu;
++               bits = sign | ((uint32_t)(exp + 127) << 23) | (frac << 13); }
++    } else if (exp == 31) bits = sign | 0x7f800000u | (frac << 13);
++    else bits = sign | ((uint32_t)(exp + 112) << 23) | (frac << 13);
++    float f; std::memcpy(&f, &bits, 4); return f;
++}
++static void get_scale_min_k4(int j, const uint8_t* q, uint8_t* d, uint8_t* m) {
++    if (j < 4) { *d = q[j] & 63; *m = q[j + 4] & 63; }
++    else { *d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4); *m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4); }
++}
++static double cpu_block_dot(const uint8_t* block, const float* x) {
++    uint16_t db, mb; std::memcpy(&db, block, 2); std::memcpy(&mb, block + 2, 2);
++    const double d = f16_to_f32(db), dmin = f16_to_f32(mb);
++    const uint8_t* scales = block + 4; const uint8_t* qs = block + 48; const uint8_t* qh = block + 16;
++    double total = 0.0; int is = 0;
++    for (int j = 0; j < 256; j += 64) {
++        uint8_t sc, m;
++        get_scale_min_k4(is, scales, &sc, &m); const double d1 = d * sc, m1 = dmin * m;
++        get_scale_min_k4(is + 1, scales, &sc, &m); const double d2 = d * sc, m2 = dmin * m;
++        const uint8_t* bq = qs + j / 2;
++        const int chunk = j / 64;
++        for (int l = 0; l < 32; ++l) {
++            const int lo = (bq[l] & 0xF) + (((qh[l] >> (chunk * 2)) & 1) << 4);
++            const int hi = (bq[l] >> 4) + (((qh[l] >> (chunk * 2 + 1)) & 1) << 4);
++            total += (d1 * lo - m1) * x[j + l];
++            total += (d2 * hi - m2) * x[j + 32 + l];
++        }
++        is += 2;
++    }
++    return total;
++}
++static uint32_t rng_state = 0x9e3779b9u;
++static uint8_t rng_byte() {
++    rng_state ^= rng_state << 13; rng_state ^= rng_state >> 17; rng_state ^= rng_state << 5;
++    return (uint8_t)(rng_state >> 24);
++}
++static void fill_W(std::vector<uint8_t>& W, uint32_t nrows, uint32_t nb) {
++    for (auto& b : W) b = rng_byte();
++    for (size_t blk = 0; blk < (size_t)nrows * nb; ++blk) {
++        uint8_t* b = &W[blk * 176];
++        uint16_t dv = (uint16_t)(0x3800u + (rng_byte() & 0x3F) * 16u);
++        uint16_t mv = (uint16_t)(0x2C00u + (rng_byte() & 0x3F) * 16u);
++        std::memcpy(b, &dv, 2); std::memcpy(b + 2, &mv, 2);
++    }
++}
++
++int main() {
++    vk::Context ctx;
++    ctx.kernel_dir = "shaders/q4";
++    int lib = ctx.compile({"q8_act.comp", "q5_gemm.comp"});
++    vk::Pipeline pq = ctx.pipeline(lib, "q8_act");
++    vk::Pipeline pg = ctx.pipeline(lib, "q5_gemm");
++    if (!ctx.has_cooperative_matrix()) { printf("SKIP: no cooperative matrix\n"); return 77; }
++
++    const uint32_t K = std::getenv("CMK32") ? 256 : 2048, nb = K / 256, ng = K / 32;
++    const uint32_t M = 37, N = 4100;
++    const uint32_t Mp = 64;
++    std::vector<uint8_t> W((size_t)N * nb * 176);
++    fill_W(W, N, nb);
++    std::vector<float> X((size_t)M * K);
++    for (auto& v : X) v = (float)((int)(rng_byte() % 2001) - 1000) / 500.0f;
++
++    vk::Buffer bw = ctx.alloc(W.size());
++    vk::Buffer bx = ctx.alloc(X.size() * 4);
++    vk::Buffer by = ctx.alloc((size_t)M * N * 4);
++    vk::Buffer ba = ctx.alloc((size_t)Mp * K);
++    vk::Buffer bsx = ctx.alloc((size_t)Mp * ng * 4);
++    vk::Buffer bsum = ctx.alloc((size_t)Mp * ng * 4);
++    const uint32_t gx = (N + 31) / 32, gy = (Mp + 63) / 64;
++    vk::Buffer bscr = ctx.alloc((size_t)gx * gy * 1024);
++    std::memcpy(bw.ptr, W.data(), W.size());
++    std::memcpy(bx.ptr, X.data(), X.size() * 4);
++
++    {   vk::Dispatch d; d.p = &pq;
++        d.args.push_back(vk::Arg::B(bx)); d.args.push_back(vk::Arg::B(ba)); d.args.push_back(vk::Arg::B(bsx));
++        d.args.push_back(vk::Arg::B(bsum));
++        d.args.push_back(vk::Arg::V(K)); d.args.push_back(vk::Arg::V(K));  // q8_act {K, xstride=K}
++        d.grid[0] = M; d.tg[0] = 64; ctx.run({d}); }
++    vk::Dispatch dg;
++    dg.p = &pg;
++    dg.args.push_back(vk::Arg::B(bw)); dg.args.push_back(vk::Arg::B(ba));
++    dg.args.push_back(vk::Arg::B(bsx)); dg.args.push_back(vk::Arg::B(by)); dg.args.push_back(vk::Arg::B(bscr));
++    dg.args.push_back(vk::Arg::B(bsum));
++    dg.args.push_back(vk::Arg::V(M)); dg.args.push_back(vk::Arg::V(Mp));
++    dg.args.push_back(vk::Arg::V(N)); dg.args.push_back(vk::Arg::V(K)); dg.args.push_back(vk::Arg::V(gx)); dg.args.push_back(vk::Arg::V(N));
++    dg.grid[0] = gx; dg.grid[1] = gy; dg.tg[0] = 256;
++    ctx.run({dg});
++    if (std::getenv("CMDBG")) {
++        const int8_t* ga = (const int8_t*)ba.ptr;
++        const float* gsx = bsx.as<float>();
++        const int* gsum = bsum.as<int>();
++        for (uint32_t g0 = 0; g0 < 2; ++g0) {
++            float mx = 0; for (uint32_t k = g0*32; k < g0*32+32; ++k) mx = std::max(mx, std::fabs(X[k]));
++            float inv = mx > 0 ? 127.0f/mx : 0.0f;
++            int tot = 0; int img[8]; for (int k = 0; k < 8; ++k) { int q=(int)std::round(X[g0*32+k]*inv); img[k]=q; tot+=q; }
++            printf("CMDBG g=%u gpuA[0..7]=", g0);
++            for (int k = 0; k < 8; ++k) printf("%d ", (int)ga[g0*32+k]);
++            printf(" host=");
++            for (int k = 0; k < 8; ++k) printf("%d ", img[k]);
++            printf(" gpuSX=%.6g hostS=%.6g gpuSUM=%d hostSUMpartial=%d\n", gsx[g0], mx/127.0f, gsum[g0], tot);
++        }
++    }
++    const float* y = by.as<float>();
++    double num = 0, den = 0, mx = 0;
++    int bad = 0;
++    for (uint32_t i = 0; i < M; ++i) {
++        for (uint32_t n = 0; n < N; ++n) {
++            double want = 0;
++            for (uint32_t b = 0; b < nb; ++b)
++                want += cpu_block_dot(&W[((size_t)n * nb + b) * 176], &X[(size_t)i * K + b * 256]);
++            double got = y[(size_t)i * N + n];
++            double dd = got - want;
++            num += dd * dd; den += want * want;
++            if (!std::isfinite(got)) ++bad;
++            if (std::fabs(dd) > mx) mx = std::fabs(dd);
++        }
++    }
++    double relrms = std::sqrt(num / den);
++    printf("parity: M=%u N=%u K=%u relRMS=%.3e max|d|=%.3e nonfinite=%d\n", M, N, K, relrms, mx, bad);
++    if (!std::getenv("CMABLATE") && (!(relrms < 2e-2) || bad)) { printf("FAIL q5_gemm\n"); return 1; }
++
++    // timing: M=512, N=8192 tape-100
++    const uint32_t M2 = 512, N2 = 8192, Mp2 = 512;
++    std::vector<uint8_t> W2((size_t)N2 * nb * 176);
++    fill_W(W2, N2, nb);
++    std::vector<float> X2((size_t)M2 * K);
++    for (auto& v : X2) v = (float)((int)(rng_byte() % 2001) - 1000) / 500.0f;
++    vk::Buffer bw2 = ctx.alloc(W2.size());
++    vk::Buffer bx2 = ctx.alloc(X2.size() * 4);
++    vk::Buffer by2 = ctx.alloc((size_t)M2 * N2 * 4);
++    vk::Buffer ba2 = ctx.alloc((size_t)Mp2 * K);
++    vk::Buffer bsx2 = ctx.alloc((size_t)Mp2 * ng * 4);
++    vk::Buffer bsum2 = ctx.alloc((size_t)Mp2 * ng * 4);
++    const uint32_t gx2 = (N2 + 31) / 32, gy2 = (Mp2 + 63) / 64;
++    vk::Buffer bscr2 = ctx.alloc((size_t)gx2 * gy2 * 1024);
++    std::memcpy(bw2.ptr, W2.data(), W2.size());
++    std::memcpy(bx2.ptr, X2.data(), X2.size() * 4);
++    {   vk::Dispatch d; d.p = &pq;
++        d.args.push_back(vk::Arg::B(bx2)); d.args.push_back(vk::Arg::B(ba2)); d.args.push_back(vk::Arg::B(bsx2));
++        d.args.push_back(vk::Arg::B(bsum2));
++        d.args.push_back(vk::Arg::V(K)); d.args.push_back(vk::Arg::V(K));  // q8_act {K, xstride=K}
++        d.grid[0] = M2; d.tg[0] = 64; ctx.run({d}); }
++    vk::Dispatch d2;
++    d2.p = &pg;
++    d2.args.push_back(vk::Arg::B(bw2)); d2.args.push_back(vk::Arg::B(ba2));
++    d2.args.push_back(vk::Arg::B(bsx2)); d2.args.push_back(vk::Arg::B(by2)); d2.args.push_back(vk::Arg::B(bscr2));
++    d2.args.push_back(vk::Arg::B(bsum2));
++    d2.args.push_back(vk::Arg::V(M2)); d2.args.push_back(vk::Arg::V(Mp2));
++    d2.args.push_back(vk::Arg::V(N2)); d2.args.push_back(vk::Arg::V(K)); d2.args.push_back(vk::Arg::V(gx2)); d2.args.push_back(vk::Arg::V(N2));
++    d2.grid[0] = gx2; d2.grid[1] = gy2; d2.tg[0] = 256;
++    std::vector<vk::Dispatch> tape(100, d2);
++    double sec = ctx.run_graph(tape) / 100.0;
++    double gflop = 2.0 * M2 * (double)N2 * K / 1e9;
++    printf("timing: %ux%ux%u %.3fms %.1f GFLOPS (%.0f tok/s-equiv dense-only)\n",
++           M2, N2, K, sec * 1e3, gflop / sec, M2 / sec);
++    printf("PASS q5_gemm\n");
 +    return 0;
 +}
 diff --git a/engine/vulkan/tests/q5k_unembed_test.cpp b/engine/vulkan/tests/q5k_unembed_test.cpp
