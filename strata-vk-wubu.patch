@@ -4890,13 +4890,15 @@ index 7a00761..e5bef28 100644
              load_shard(m[1].str() + num + m[3].str() + m[4].str() + m[5].str(), i == 1);
          }
 diff --git a/engine/vulkan/CMakeLists.txt b/engine/vulkan/CMakeLists.txt
-index 6707c27..763427e 100644
+index 6707c27..19f0ba4 100644
 --- a/engine/vulkan/CMakeLists.txt
 +++ b/engine/vulkan/CMakeLists.txt
-@@ -39,6 +39,46 @@ add_executable(vk_transfer_test tests/vk_transfer_test.cpp)
+@@ -39,6 +39,48 @@ add_executable(vk_transfer_test tests/vk_transfer_test.cpp)
  target_link_libraries(vk_transfer_test PRIVATE vk_rt)
  add_executable(vk_drain_budget_test tests/vk_drain_budget_test.cpp)
  target_link_libraries(vk_drain_budget_test PRIVATE vk_rt)
++add_executable(f32_mv_test tests/f32_mv_test.cpp)
++target_link_libraries(f32_mv_test vk_rt)
 +add_executable(iq2xxs_mv_t512_test tests/iq2xxs_mv_t512_test.cpp)
 +target_link_libraries(iq2xxs_mv_t512_test vk_rt)
 +add_executable(q4k_mv_test tests/q4k_mv_test.cpp)
@@ -8555,13 +8557,14 @@ index 0000000..e1b3926
 Binary files /dev/null and b/engine/vulkan/shaders/q4/dot1_sig.spv differ
 diff --git a/engine/vulkan/shaders/q4/f32_mv.comp b/engine/vulkan/shaders/q4/f32_mv.comp
 new file mode 100644
-index 0000000..ed1a1c9
+index 0000000..362e484
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/f32_mv.comp
-@@ -0,0 +1,21 @@
+@@ -0,0 +1,39 @@
 +// f32_mv.comp - F32 weight x F32 activation matvec (router gate_inp).
-+// Thread per row. Buffers: W f32 [rows][n_in], X f32 [n_in], OUT f32.
-+// Push {n_in, rows}.
++// Warp (32 lanes) per row, workgroup 256 = 8 rows. Lane owns elems
++// lane, lane+32, ... (coalesced W and X). Warp reduction via shared.
++// Buffers: W f32 [rows][n_in], X f32 [n_in], OUT f32. Push {n_in, rows}.
 +#version 450
 +
 +layout(local_size_x = 256) in;
@@ -8572,17 +8575,34 @@ index 0000000..ed1a1c9
 +
 +layout(push_constant) uniform PC { uint n_in; uint rows; } pc;
 +
++shared float red[256];
++
 +void main() {
-+    const uint r = gl_GlobalInvocationID.x;
-+    if (r >= pc.rows) return;
-+    const uint base = r * pc.n_in;
++    const uint t = gl_LocalInvocationID.x;
++    const uint warp = t >> 5u;
++    const uint lane = t & 31u;
++    const uint row = gl_WorkGroupID.x * 8u + warp;
++    const bool live = row < pc.rows;
 +    float acc = 0.0;
-+    for (uint j = 0u; j < pc.n_in; ++j) acc += w[base + j] * x[j];
-+    o[r] = acc;
++    if (live) {
++        const uint base = row * pc.n_in;
++        for (uint j = lane; j < pc.n_in; j += 32u) acc += w[base + j] * x[j];
++    }
++    red[t] = acc;
++    barrier();
++    if (lane < 16u) red[t] += red[t + 16u];
++    barrier();
++    if (lane < 8u) red[t] += red[t + 8u];
++    barrier();
++    if (lane < 4u) red[t] += red[t + 4u];
++    barrier();
++    if (lane < 2u) red[t] += red[t + 2u];
++    barrier();
++    if (lane == 0u && live) o[row] = red[t] + red[t + 1u];
 +}
 diff --git a/engine/vulkan/shaders/q4/f32_mv.spv b/engine/vulkan/shaders/q4/f32_mv.spv
 new file mode 100644
-index 0000000..b21dc6f
+index 0000000..819ced2
 Binary files /dev/null and b/engine/vulkan/shaders/q4/f32_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/gdn_norm_gate.comp b/engine/vulkan/shaders/q4/gdn_norm_gate.comp
 new file mode 100644
@@ -10656,10 +10676,10 @@ index 0000000..7928cc1
 Binary files /dev/null and b/engine/vulkan/shaders/q4/ple_gate.spv differ
 diff --git a/engine/vulkan/shaders/q4/q4k_mv.comp b/engine/vulkan/shaders/q4/q4k_mv.comp
 new file mode 100644
-index 0000000..17fc8e5
+index 0000000..4cbe4bc
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/q4k_mv.comp
-@@ -0,0 +1,105 @@
+@@ -0,0 +1,110 @@
 +// q4k_mv.comp - canonical warp-per-row kernel (leg23/24 consolidation; thread/row original retired) - Q4_K matvec v6: warp3 + shared-x 2048 tiles.
 +// workgroup 256 = 8 rows. No barriers in the block loop.
 +// Per block each lane: loads header words 0..3 ONCE (broadcast/uniform),
@@ -10716,11 +10736,16 @@ index 0000000..17fc8e5
 +    const uint base = live ? row * nb * 144u : 0u;
 +    float acc = 0.0;
 +    const uint ntiles = (nb + 7u) / 8u;
++    // Small rows (nb<=2, e.g. hc_up n_in=256): staging+barriers cost more
++    // than the x traffic saves - read x directly from global.
++    const bool direct = nb <= 2u;
 +    for (uint tile = 0u; tile < ntiles; ++tile) {
 +        const uint xb0 = tile * 2048u;
-+        const uint te = min(2048u, pc.n_in - xb0);
-+        for (uint i = t; i < te; i += 256u) xs[i] = x[xb0 + i];
-+        barrier();
++        if (!direct) {
++            const uint te = min(2048u, pc.n_in - xb0);
++            for (uint i = t; i < te; i += 256u) xs[i] = x[xb0 + i];
++            barrier();
++        }
 +        if (live) {
 +            const uint b1 = min(nb, tile * 8u + 8u);
 +            for (uint b = tile * 8u; b < b1; ++b) {
@@ -10745,13 +10770,13 @@ index 0000000..17fc8e5
 +                    const uint bq = blk + 16u + g * 32u + lane;
 +                    const uint byte = (w4[bq >> 4u][(bq >> 2u) & 3u] >> ((bq & 3u) * 8u)) & 0xFFu;
 +                    const uint xb = (b - tile * 8u) * 256u + g * 64u + lane;
-+                    acc += (d1 * float(byte & 0xFu) - m1v) * xs[xb];
-+                    acc += (d2 * float(byte >> 4u) - m2v) * xs[xb + 32u];
++                    acc += (d1 * float(byte & 0xFu) - m1v) * (direct ? x[b * 256u + g * 64u + lane] : xs[xb]);
++                    acc += (d2 * float(byte >> 4u) - m2v) * (direct ? x[b * 256u + g * 64u + lane + 32u] : xs[xb + 32u]);
 +                    is += 2u;
 +                }
 +            }
 +        }
-+        barrier();
++        if (!direct) barrier();
 +    }
 +    red[t] = acc;
 +    barrier();
@@ -10767,7 +10792,7 @@ index 0000000..17fc8e5
 +}
 diff --git a/engine/vulkan/shaders/q4/q4k_mv.spv b/engine/vulkan/shaders/q4/q4k_mv.spv
 new file mode 100644
-index 0000000..ded4d89
+index 0000000..d1175e7
 Binary files /dev/null and b/engine/vulkan/shaders/q4/q4k_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/q5k_logits.comp b/engine/vulkan/shaders/q4/q5k_logits.comp
 new file mode 100644
@@ -11506,7 +11531,7 @@ index 0000000..7d08eff
 +}  // namespace q4gguf
 diff --git a/engine/vulkan/src/q4_runner.cpp b/engine/vulkan/src/q4_runner.cpp
 new file mode 100644
-index 0000000..644d0ae
+index 0000000..7305730
 --- /dev/null
 +++ b/engine/vulkan/src/q4_runner.cpp
 @@ -0,0 +1,486 @@
@@ -11597,7 +11622,7 @@ index 0000000..644d0ae
 +    vk::Dispatch d; d.p = &pipe[nm];
 +    d.args = {vk::Arg::B(W, woff), vk::Arg::B(X), vk::Arg::B(Y), vk::Arg::V(n_in), vk::Arg::V(rows)};
 +    if (type == 8) d.args.push_back(vk::Arg::V(scale));
-+    d.grid[0] = (type == 12 || type == 16 || type == 17 || type == 22 || type == 18 || type == 14 || type == 8)
++    d.grid[0] = (type == 12 || type == 16 || type == 17 || type == 22 || type == 18 || type == 14 || type == 8 || type == 0)
 +                    ? (rows + 7) / 8 : (rows + 255) / 256; d.tg[0] = 256;
 +    run1(d);
 +}
@@ -11977,7 +12002,7 @@ index 0000000..644d0ae
 +        for (auto& kv : prof_seg)
 +            std::fprintf(stderr, "  %-8s %8.1f ms  %llu disp\n", kv.first.c_str(), kv.second.first,
 +                         (unsigned long long)kv.second.second);
-+        std::fprintf(stderr, "  stage=%.2fs\n", prof_stage_s);
++        std::fprintf(stderr, "  stage=%.2fs rec=%.2fs wait=%.2fs\n", prof_stage_s, prof_rec_s, prof_wait_s);
 +    }
 +    if (nlay != 40) return -1;
 +    // head
@@ -11998,10 +12023,10 @@ index 0000000..644d0ae
 +}  // namespace q4run
 diff --git a/engine/vulkan/src/q4_runner.h b/engine/vulkan/src/q4_runner.h
 new file mode 100644
-index 0000000..540c696
+index 0000000..9c3ab2d
 --- /dev/null
 +++ b/engine/vulkan/src/q4_runner.h
-@@ -0,0 +1,83 @@
+@@ -0,0 +1,88 @@
 +// q4_runner.h - Qwen4 decode runner on vk_rt: dense-resident weights,
 +// per-token expert staging from mmap, sequential tape of the gated q4
 +// kernels (one ctx.run per dispatch; barrier-default). Geometry and layer
@@ -12060,8 +12085,11 @@ index 0000000..540c696
 +    void run1(vk::Dispatch& d) { tape.push_back(d); }
 +    void flush() {
 +        if (tape.empty()) return;
++        auto t0 = std::chrono::steady_clock::now();
 +        vk::Context::Recorded r = ctx.record_graph(tape);
 +        ctx.submit(r);
++        if (std::getenv("Q4RUN_PROFILE"))
++            prof_rec_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
 +        pending.push_back({r, cur_seg.empty() ? "other" : cur_seg, (uint64_t)tape.size()});
 +        tape.clear();
 +    }
@@ -12069,6 +12097,7 @@ index 0000000..540c696
 +        for (auto& pe : pending) {
 +            double s = ctx.wait(pe.r);
 +            if (std::getenv("Q4RUN_PROFILE")) {
++                prof_wait_s += s;
 +                auto& e = prof_seg[pe.label];
 +                e.first += s * 1000.0; e.second += pe.nd;
 +            }
@@ -12082,6 +12111,7 @@ index 0000000..540c696
 +    std::string cur_seg;
 +    std::map<std::string, std::pair<double, uint64_t>> prof_seg;
 +    double prof_run_s = 0.0; uint64_t prof_nd = 0; double prof_stage_s = 0.0;
++    double prof_rec_s = 0.0, prof_wait_s = 0.0;
 +};
 +
 +}  // namespace q4run
@@ -13526,6 +13556,76 @@ index d329ea4..11648b1 100644
      bool safe_math_locked_ = false;
  };
  
+diff --git a/engine/vulkan/tests/f32_mv_test.cpp b/engine/vulkan/tests/f32_mv_test.cpp
+new file mode 100644
+index 0000000..21d2780
+--- /dev/null
++++ b/engine/vulkan/tests/f32_mv_test.cpp
+@@ -0,0 +1,64 @@
++// f32_mv_test.cpp - parity gate for warp-per-row F32 matvec (canonical f32_mv).
++// CPU double oracle; shapes: 37x2048 parity, 256x2048 router-shape timing.
++#include "../src/vk_rt.h"
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++
++static float frand(uint32_t& s) {
++    s = s * 1664525u + 1013904223u;
++    return (float)((s >> 8) & 0xFFFFFF) / (float)0x800000 - 1.0f;
++}
++
++static int run_case(vk::Context& pipe_ctx, vk::Pipeline& p, uint32_t rows, uint32_t nin, bool timing) {
++    std::vector<float> W((size_t)rows * nin), X(nin), ref(rows, 0.0f);
++    uint32_t s = 12345;
++    for (auto& v : W) v = frand(s) * 0.05f;
++    for (auto& v : X) v = frand(s);
++    for (uint32_t r = 0; r < rows; ++r) {
++        double a = 0;
++        for (uint32_t j = 0; j < nin; ++j) a += (double)W[(size_t)r * nin + j] * X[j];
++        ref[r] = (float)a;
++    }
++    vk::Buffer bW = pipe_ctx.alloc(W.size() * 4), bX = pipe_ctx.alloc(nin * 4), bY = pipe_ctx.alloc(rows * 4);
++    std::memcpy(bW.ptr, W.data(), W.size() * 4);
++    std::memcpy(bX.ptr, X.data(), nin * 4);
++    vk::Dispatch d; d.p = &p;
++    d.args = {vk::Arg::B(bW), vk::Arg::B(bX), vk::Arg::B(bY), vk::Arg::V(nin), vk::Arg::V(rows)};
++    d.grid[0] = (rows + 7) / 8; d.tg[0] = 256;
++    if (timing) {
++        std::vector<vk::Dispatch> tape(100, d);
++        double best = 1e30;
++        for (int i = 0; i < 3; ++i) { double t = pipe_ctx.run_graph(tape) / 100.0; if (t < best) best = t; }
++        std::printf("timing: %ux%u %.3f ms %.1f GB/s (report-only)\n", rows, nin, best * 1e3,
++                    (double)W.size() * 4 / (best * 1e3 * 1e-3) / 1e9);
++        return 0;
++    }
++    pipe_ctx.run({d});
++    const float* got = bY.as<float>();
++    double mx = 0, num = 0, den = 0; int bad = 0;
++    for (uint32_t r = 0; r < rows; ++r) {
++        if (!std::isfinite(got[r])) bad++;
++        num += (double)(got[r] - ref[r]) * (got[r] - ref[r]);
++        den += (double)ref[r] * ref[r];
++        mx = std::fmax(mx, std::fabs((double)got[r] - ref[r]) / (std::fabs((double)ref[r]) + 1e-6));
++    }
++    double relrms = std::sqrt(num / (den + 1e-30));
++    std::printf("parity: rows=%u n_in=%u relRMS=%.3g max_rel=%.3g bad=%d\n", rows, nin, relrms, mx, bad);
++    if (!(relrms <= 1e-4) || bad) { std::printf("FAIL f32_mv\n"); return 1; }
++    return 0;
++}
++
++int main() {
++    vk::Context ctx;
++    ctx.kernel_dir = "shaders/q4";
++    int lib = ctx.compile({"f32_mv.comp"});
++    vk::Pipeline p = ctx.pipeline(lib, "f32_mv");
++    int rc = run_case(ctx, p, 37, 2048, false);
++    rc |= run_case(ctx, p, 256, 2048, true);
++    rc |= run_case(ctx, p, 8192, 2048, true);
++    if (!rc) std::printf("PASS f32_mv\n");
++    return rc;
++}
 diff --git a/engine/vulkan/tests/gdn_norm_gate_test.cpp b/engine/vulkan/tests/gdn_norm_gate_test.cpp
 new file mode 100644
 index 0000000..fa0d29b
