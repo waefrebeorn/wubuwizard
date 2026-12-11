@@ -4890,10 +4890,10 @@ index 7a00761..e5bef28 100644
              load_shard(m[1].str() + num + m[3].str() + m[4].str() + m[5].str(), i == 1);
          }
 diff --git a/engine/vulkan/CMakeLists.txt b/engine/vulkan/CMakeLists.txt
-index 6707c27..7ed985a 100644
+index 6707c27..50fc5bc 100644
 --- a/engine/vulkan/CMakeLists.txt
 +++ b/engine/vulkan/CMakeLists.txt
-@@ -39,6 +39,26 @@ add_executable(vk_transfer_test tests/vk_transfer_test.cpp)
+@@ -39,6 +39,28 @@ add_executable(vk_transfer_test tests/vk_transfer_test.cpp)
  target_link_libraries(vk_transfer_test PRIVATE vk_rt)
  add_executable(vk_drain_budget_test tests/vk_drain_budget_test.cpp)
  target_link_libraries(vk_drain_budget_test PRIVATE vk_rt)
@@ -4917,6 +4917,8 @@ index 6707c27..7ed985a 100644
 +target_link_libraries(q5k_unembed_test PRIVATE vk_rt)
 +add_executable(iq3xxs_mv_test tests/iq3xxs_mv_test.cpp)
 +target_link_libraries(iq3xxs_mv_test PRIVATE vk_rt)
++add_executable(q4_gguf_test tests/q4_gguf_test.cpp src/q4_gguf.cpp)
++target_include_directories(q4_gguf_test PRIVATE src)
  
  # Phase 2+: strata_vulkan_host (shared engine core from ../src compiled as
  # CXX) + strata_vulkan_kernels (src/engine/*.cpp Vulkan impls + generated
@@ -10288,6 +10290,216 @@ diff --git a/engine/vulkan/shaders/q4/q8_act_g32.spv b/engine/vulkan/shaders/q4/
 new file mode 100644
 index 0000000..3f338ed
 Binary files /dev/null and b/engine/vulkan/shaders/q4/q8_act_g32.spv differ
+diff --git a/engine/vulkan/src/q4_gguf.cpp b/engine/vulkan/src/q4_gguf.cpp
+new file mode 100644
+index 0000000..1620fdf
+--- /dev/null
++++ b/engine/vulkan/src/q4_gguf.cpp
+@@ -0,0 +1,162 @@
++// q4_gguf.cpp - GGUF v2/v3 header+KV+tensor-info parser (split-aware).
++// See q4_gguf.h. Deliberately boring: bounds-checked cursor over the whole
++// header region (first 64 MiB max), no allocation of tensor bytes.
++#include "q4_gguf.h"
++
++#include <cstdio>
++#include <cstring>
++
++namespace q4gguf {
++namespace {
++
++struct Cursor {
++    const uint8_t* p;
++    const uint8_t* end;
++    bool ok = true;
++    uint32_t u32() {
++        if (end - p < 4) { ok = false; return 0; }
++        uint32_t v; std::memcpy(&v, p, 4); p += 4; return v;
++    }
++    uint64_t u64() {
++        if (end - p < 8) { ok = false; return 0; }
++        uint64_t v; std::memcpy(&v, p, 8); p += 8; return v;
++    }
++    std::string str() {
++        uint64_t n = u64();
++        if (!ok || n > (uint64_t)(end - p) || n > (1u << 26)) { ok = false; return {}; }
++        std::string s((const char*)p, (size_t)n);
++        p += n;
++        return s;
++    }
++    void skip(uint64_t n) {
++        if (n > (uint64_t)(end - p)) { ok = false; return; }
++        p += n;
++    }
++};
++
++uint64_t kv_elem_size(uint32_t t) {
++    switch (t) {
++        case 0: case 1: case 7: return 1;
++        case 2: case 3: return 2;
++        case 4: case 5: case 6: return 4;
++        case 10: case 11: case 12: return 8;
++        default: return 0;
++    }
++}
++
++}  // namespace
++
++uint64_t tensor_bytes(uint32_t type, const uint64_t* dims, uint32_t ndims) {
++    uint64_t elems = 1;
++    for (uint32_t i = 0; i < ndims; ++i) elems *= dims[i];
++    uint32_t bb = 0, be = 0;  // block bytes / elems
++    switch (type) {
++        case 2: bb = 18; be = 32; break;    // Q4_0
++        case 3: bb = 20; be = 32; break;    // Q4_1
++        case 6: bb = 22; be = 32; break;    // Q5_0
++        case 7: bb = 24; be = 32; break;    // Q5_1
++        case 8: bb = 34; be = 32; break;    // Q8_0
++        case 9: bb = 36; be = 32; break;    // Q8_1
++        case 10: bb = 84; be = 256; break;  // Q2_K
++        case 11: bb = 110; be = 256; break; // Q3_K
++        case 12: bb = 144; be = 256; break; // Q4_K
++        case 13: bb = 176; be = 256; break; // Q5_K
++        case 14: bb = 210; be = 256; break; // Q6_K
++        case 15: bb = 292; be = 256; break; // Q8_K
++        case 16: bb = 66; be = 256; break;  // IQ2_XXS
++        case 17: bb = 74; be = 256; break;  // IQ2_XS
++        case 18: bb = 98; be = 256; break;  // IQ3_XXS
++        case 19: bb = 50; be = 256; break;  // IQ1_S
++        case 20: bb = 18; be = 32; break;   // IQ4_NL
++        case 21: bb = 110; be = 256; break; // IQ3_S
++        case 22: bb = 82; be = 256; break;  // IQ2_S
++        case 23: bb = 136; be = 256; break; // IQ4_XS
++        case 29: bb = 56; be = 256; break;  // IQ1_M
++        default: break;
++    }
++    if (be) return ((elems + be - 1) / be) * bb;
++    if (type == 0) return elems * 4;   // F32
++    if (type == 1 || type == 30) return elems * 2;  // F16 / BF16
++    return 0;
++}
++
++bool Model::load(const std::vector<std::string>& paths, std::string* err) {
++    tensors.clear();
++    for (uint32_t shard = 0; shard < paths.size(); ++shard) {
++        FILE* f = std::fopen(paths[shard].c_str(), "rb");
++        if (!f) { if (err) *err = "open failed: " + paths[shard]; return false; }
++        const size_t cap = 64ull * 1024 * 1024;
++        std::vector<uint8_t> buf(cap);
++        size_t got = std::fread(buf.data(), 1, cap, f);
++        std::fclose(f);
++        if (got < 24) { if (err) *err = "short header: " + paths[shard]; return false; }
++        Cursor c{buf.data(), buf.data() + got};
++        uint32_t magic = c.u32();
++        uint32_t version = c.u32();
++        if (magic != 0x46554747u /* 'GGUF' LE */ || (version != 2 && version != 3)) {
++            if (err) *err = "bad GGUF magic/version in " + paths[shard];
++            return false;
++        }
++        uint64_t ntensors = c.u64();
++        uint64_t nkv = c.u64();
++        uint64_t alignment = 32;
++        for (uint64_t i = 0; i < nkv && c.ok; ++i) {
++            std::string key = c.str();
++            uint32_t t = c.u32();
++            if (!c.ok) break;
++            if (t == 9) {  // array
++                uint32_t et = c.u32();
++                uint64_t cnt = c.u64();
++                if (!c.ok) break;
++                if (et == 8) {
++                    for (uint64_t j = 0; j < cnt && c.ok; ++j) (void)c.str();
++                } else {
++                    uint64_t es = kv_elem_size(et);
++                    if (!es) { c.ok = false; break; }
++                    c.skip(es * cnt);
++                }
++            } else if (t == 8) {
++                std::string v = c.str();
++                if (shard == 0 && key == "general.alignment" && !v.empty()) {
++                    // alignment is numeric in practice; string case ignored
++                }
++                (void)v;
++            } else {
++                uint64_t es = kv_elem_size(t);
++                if (!es) { c.ok = false; break; }
++                if (t == 4 && key == "general.alignment") alignment = c.u32();
++                else if (t == 10 && key == "general.alignment") alignment = c.u64();
++                else c.skip(es);
++            }
++        }
++        if (!c.ok) { if (err) *err = "KV parse overrun in " + paths[shard]; return false; }
++        if (shard == 0) this->alignment = alignment;
++        uint64_t align = alignment;
++        uint64_t data_start = ((uint64_t)(c.p - buf.data()) + align - 1) / align * align;
++        for (uint64_t i = 0; i < ntensors && c.ok; ++i) {
++            Tensor t;
++            t.name = c.str();
++            t.ndims = c.u32();
++            if (t.ndims > 4) { c.ok = false; break; }
++            for (uint32_t d = 0; d < t.ndims; ++d)
++                t.dims[d] = (version == 3) ? c.u64() : c.u32();
++            t.type = c.u32();
++            uint64_t off = c.u64();
++            if (!c.ok) break;
++            t.shard = shard;
++            t.file_off = data_start + off;
++            t.nbytes = tensor_bytes(t.type, t.dims, t.ndims);
++            tensors.push_back(t);
++        }
++        if (!c.ok) { if (err) *err = "tensor-info parse overrun in " + paths[shard]; return false; }
++    }
++    return true;
++}
++
++const Tensor* Model::find(const std::string& name) const {
++    for (const auto& t : tensors)
++        if (t.name == name) return &t;
++    return nullptr;
++}
++
++}  // namespace q4gguf
+diff --git a/engine/vulkan/src/q4_gguf.h b/engine/vulkan/src/q4_gguf.h
+new file mode 100644
+index 0000000..7d08eff
+--- /dev/null
++++ b/engine/vulkan/src/q4_gguf.h
+@@ -0,0 +1,36 @@
++// q4_gguf.h - minimal GGUF (v2/v3, split-aware) tensor table for the
++// Qwen4 q4lite Vulkan runner. Parses header + KV (skips values correctly)
++// + tensor infos across shard files; exposes name -> {ggml type, dims,
++// shard index, byte offset in that shard's data section, byte size}.
++// Tensor bytes are NOT copied here (mmap stays the caller's business);
++// sizes use the standard ggml block geometry for the types we ship.
++#pragma once
++
++#include <cstdint>
++#include <string>
++#include <vector>
++
++namespace q4gguf {
++
++struct Tensor {
++    std::string name;
++    uint32_t type = 0;        // ggml_type id
++    uint32_t ndims = 0;
++    uint64_t dims[4] = {0, 0, 0, 0};
++    uint32_t shard = 0;       // which file holds the bytes
++    uint64_t file_off = 0;    // absolute offset in that shard file
++    uint64_t nbytes = 0;
++};
++
++struct Model {
++    std::vector<Tensor> tensors;
++    uint64_t alignment = 32;
++    // Load shard file paths (1 or 2). Returns false on parse error.
++    bool load(const std::vector<std::string>& paths, std::string* err);
++    const Tensor* find(const std::string& name) const;
++};
++
++// Byte size of a ggml tensor with these dims/type (host-side geometry).
++uint64_t tensor_bytes(uint32_t type, const uint64_t* dims, uint32_t ndims);
++
++}  // namespace q4gguf
 diff --git a/engine/vulkan/src/vk_rt.cpp b/engine/vulkan/src/vk_rt.cpp
 index 73e1762..523d87f 100644
 --- a/engine/vulkan/src/vk_rt.cpp
@@ -13011,6 +13223,80 @@ index 0000000..6a7717c
 +    std::fprintf(stderr, "max_rel=%.3g bad=%d\n", max_rel, bad);
 +    if (bad || max_rel > 1e-5) return 1;
 +    std::fprintf(stderr, "PASS iq4nl_embed\n");
++    return 0;
++}
+diff --git a/engine/vulkan/tests/q4_gguf_test.cpp b/engine/vulkan/tests/q4_gguf_test.cpp
+new file mode 100644
+index 0000000..67c3bd5
+--- /dev/null
++++ b/engine/vulkan/tests/q4_gguf_test.cpp
+@@ -0,0 +1,68 @@
++// q4_gguf_test.cpp - loader gate: parse the real Qwen4 IQ2_XXS shards,
++// assert tensor count/shape/type/offset invariants (incl. shard-2 tensors
++// and per-type byte sizes). Path from argv[1..2] or env Q4_GGUF_DIR.
++// Exit 0 = PASS.
++#include "../src/q4_gguf.h"
++
++#include <cstdio>
++#include <cstdlib>
++#include <string>
++
++static int bad = 0;
++static void chk(bool cond, const char* what) {
++    if (!cond) { std::fprintf(stderr, "  FAIL: %s\n", what); ++bad; }
++}
++
++int main(int argc, char** argv) {
++    std::string dir = argc > 1 ? argv[1] : ".";
++    if (const char* e = std::getenv("Q4_GGUF_DIR")) dir = e;
++    q4gguf::Model m;
++    std::string err;
++    bool ok = m.load({dir + "/Qwen4-35B-A3B-UD-IQ2_XXS-00001-of-00002.gguf",
++                      dir + "/Qwen4-35B-A3B-UD-IQ2_XXS-00002-of-00002.gguf"}, &err);
++    if (!ok) { std::fprintf(stderr, "load failed: %s\n", err.c_str()); return 1; }
++    std::fprintf(stderr, "tensors=%zu alignment=%llu\n", m.tensors.size(),
++                 (unsigned long long)m.alignment);
++    chk(m.tensors.size() == 912, "tensor count == 912 (911 shard1 + 1 shard2)");
++    chk(m.alignment == 32, "alignment == 32");
++
++    auto* emb = m.find("token_embd.weight");
++    chk(emb && emb->type == 20 && emb->dims[0] == 2048 && emb->dims[1] == 248320,
++        "token_embd IQ4_NL 2048x248320");
++    // IQ4_NL: 248320*2048 elems / 32 * 18 bytes
++    chk(emb && emb->nbytes == 248320ull * 2048 / 32 * 18, "token_embd nbytes");
++
++    auto* qkv = m.find("blk.0.attn_qkv_gate.weight");
++    chk(qkv && qkv->type == 12 && qkv->dims[0] == 2048 && qkv->dims[1] == 12288,
++        "blk.0 attn_qkv_gate Q4_K 2048x12288");
++    chk(qkv && qkv->nbytes == (2048ull * 12288 / 256) * 144, "qkv nbytes");
++
++    auto* gu = m.find("blk.0.ffn_gate_exps.weight");
++    chk(gu && gu->type == 16 && gu->dims[2] == 256, "blk.0 gate_exps IQ2_XXS 256 experts");
++    chk(gu && gu->nbytes == (2048ull * 512 / 256) * 66 * 256, "gate_exps nbytes");
++
++    auto* dn32 = m.find("blk.32.ffn_down_exps.weight");
++    chk(dn32 && dn32->type == 18, "blk.32 down_exps IQ3_XXS");
++
++    auto* out = m.find("output.weight");
++    chk(out && out->type == 13 && out->dims[1] == 248320, "output Q5_K vocab");
++
++    // every tensor: nonzero bytes, aligned file offset
++    uint64_t tot = 0;
++    int shard2 = 0;
++    for (auto& t : m.tensors) {
++        if (!t.nbytes) { std::fprintf(stderr, "  zero-bytes tensor %s type %u\n", t.name.c_str(), t.type); ++bad; }
++        if (t.file_off % 32 != 0) { std::fprintf(stderr, "  unaligned %s off %llu\n", t.name.c_str(), (unsigned long long)t.file_off); ++bad; }
++        tot += t.nbytes;
++        if (t.shard == 1) ++shard2;
++    }
++    std::fprintf(stderr, "total tensor bytes=%.2f GiB, shard2 tensors=%d\n",
++                 tot / 1073741824.0, shard2);
++    chk(tot > 20ull * 1024 * 1024 * 1024, "total > 20 GiB");
++    chk(shard2 == 1, "shard2 has exactly 1 tensor (per_layer_token_embd)");
++    auto* ple = m.find("per_layer_token_embd.weight");
++    chk(ple && ple->shard == 1, "per_layer_token_embd in shard2");
++    if (bad) return 1;
++    std::fprintf(stderr, "PASS q4_gguf\n");
 +    return 0;
 +}
 diff --git a/engine/vulkan/tests/q4_rms_norm_test.cpp b/engine/vulkan/tests/q4_rms_norm_test.cpp
