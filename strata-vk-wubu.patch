@@ -7372,7 +7372,7 @@ new file mode 100644
 index 0000000..e27f512
 Binary files /dev/null and b/engine/vulkan/shaders/inkling2/nb_silu_mul.spv differ
 diff --git a/engine/vulkan/src/vk_rt.cpp b/engine/vulkan/src/vk_rt.cpp
-index 73e1762..e9db793 100644
+index 73e1762..d3cb800 100644
 --- a/engine/vulkan/src/vk_rt.cpp
 +++ b/engine/vulkan/src/vk_rt.cpp
 @@ -16,6 +16,8 @@
@@ -7421,7 +7421,7 @@ index 73e1762..e9db793 100644
      uint32_t host_visible_type = UINT32_MAX;   // preferred memory type index
      uint32_t device_local_host_visible_type = UINT32_MAX;
      uint64_t host_import_align = 0;  // minImportedHostPointerAlignment (0 = ext absent)
-@@ -161,6 +179,75 @@ static VkDescriptorSet alloc_cached_set(auto& i, VkDescriptorSetLayout layout) {
+@@ -161,7 +179,84 @@ static VkDescriptorSet alloc_cached_set(auto& i, VkDescriptorSetLayout layout) {
      return s;
  }
  
@@ -7495,9 +7495,30 @@ index 73e1762..e9db793 100644
 +}  // namespace
 +
  Context::Context() : impl_(new Impl) {
++    const double _ct0 = vk::now_s();
++    // Loader ICD scan tax (wakeup #56): with many ICDs installed (this box
++    // has 9), vkCreateInstance probes every one (~1.3s). STRATA_VK_ICD=<file>
++    // restricts the loader to that ICD json (setenv only if unset; must run
++    // before the first Vulkan call -- the ctor is that place). Equivalent
++    // shell knobs: VK_ICD_FILENAMES=..., VK_LOADER_DRIVERS_SELECT=*nvidia*.
++    if (const char* e = std::getenv("STRATA_VK_ICD"); e && *e)
++        ::setenv("VK_ICD_FILENAMES", e, 0);
      Impl& i = *impl_;
      VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-@@ -238,6 +325,23 @@ Context::Context() : impl_(new Impl) {
+     app.pApplicationName = "strata";
+@@ -170,9 +265,11 @@ Context::Context() : impl_(new Impl) {
+     VkInstanceCreateInfo ici{VK_STRUCTURE_TYPE_INSTANCE_CREATE_INFO};
+     ici.pApplicationInfo = &app;
+     vk_check(vkCreateInstance(&ici, nullptr, &i.inst), "vkCreateInstance");
++    if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] ctx: instance %.2f\n", vk::now_s() - _ct0);
+ 
+     uint32_t n_phys = 0;
+     vkEnumeratePhysicalDevices(i.inst, &n_phys, nullptr);
++    if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] ctx: enum-phys %.2f\n", vk::now_s() - _ct0);
+     if (!n_phys) fatal("vkEnumeratePhysicalDevices", "no Vulkan devices");
+     std::vector<VkPhysicalDevice> phys(n_phys);
+     vkEnumeratePhysicalDevices(i.inst, &n_phys, phys.data());
+@@ -238,6 +335,23 @@ Context::Context() : impl_(new Impl) {
      for (uint32_t q = 0; q < n_qf; ++q)
          if (qf[q].queueFlags & VK_QUEUE_COMPUTE_BIT) { i.qfamily = q; break; }
      qci.queueFamilyIndex = i.qfamily;
@@ -7521,7 +7542,7 @@ index 73e1762..e9db793 100644
  
      const char* dev_exts[] = {
  #ifdef VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME
-@@ -254,8 +358,8 @@ Context::Context() : impl_(new Impl) {
+@@ -254,8 +368,8 @@ Context::Context() : impl_(new Impl) {
  #endif
      };
      VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
@@ -7532,7 +7553,7 @@ index 73e1762..e9db793 100644
      std::vector<const char*> have_exts;
      bool budget_ext = false;
      {
-@@ -300,6 +404,12 @@ Context::Context() : impl_(new Impl) {
+@@ -300,6 +414,12 @@ Context::Context() : impl_(new Impl) {
      bool ssc_ext = false;
      for (const char* h : have_exts) ssc_ext = ssc_ext || std::strcmp(h, "VK_EXT_subgroup_size_control") == 0;
      if (ssc_ext) { sscf.pNext = f2.pNext; f2.pNext = &sscf; }
@@ -7545,7 +7566,7 @@ index 73e1762..e9db793 100644
      vkGetPhysicalDeviceFeatures2(i.phys, &f2);
      // The chain now holds every feature the device offers and is enabled as is
      // (8/16-bit storage, float16/int8, descriptor indexing for the sec4[4]
-@@ -333,6 +443,7 @@ Context::Context() : impl_(new Impl) {
+@@ -333,6 +453,7 @@ Context::Context() : impl_(new Impl) {
      defined(VK_NV_COOPERATIVE_MATRIX_EXTENSION_NAME)
          i.coopmat = cm.cooperativeMatrix == VK_TRUE;
  #endif
@@ -7553,16 +7574,17 @@ index 73e1762..e9db793 100644
          VkPhysicalDeviceExternalMemoryHostPropertiesEXT emh{
              VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
          VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
-@@ -346,6 +457,8 @@ Context::Context() : impl_(new Impl) {
+@@ -346,6 +467,9 @@ Context::Context() : impl_(new Impl) {
          fprintf(stderr, "strata-vk: subgroupSizeControl=%u fullSubgroups=%u (env STRATA_VK_W32)\n",
                  (unsigned)i.sg_size_control, (unsigned)i.full_subgroups);
      }
 +    i.vcache = create_vcache(i.dev, i.props, i.vcache_path);
++    if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] ctx: ctor-total %.2f\n", vk::now_s() - _ct0);
 +    if (std::getenv("STRATA_VK_TIMING")) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); fprintf(stderr, "[ink_vk timing] context ready mono=%.2f\n", ts.tv_sec + ts.tv_nsec/1e9); }
      i.heap_budget.assign(i.mem_props.memoryHeapCount, 0);
      i.heap_used.assign(i.mem_props.memoryHeapCount, 0);
      i.heap_reserve.assign(i.mem_props.memoryHeapCount, 0);
-@@ -421,20 +534,40 @@ Context::Context() : impl_(new Impl) {
+@@ -421,20 +545,40 @@ Context::Context() : impl_(new Impl) {
      pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
      pci.queueFamilyIndex = i.qfamily;
      vk_check(vkCreateCommandPool(i.dev, &pci, nullptr, &i.pool), "vkCreateCommandPool");
@@ -7606,7 +7628,7 @@ index 73e1762..e9db793 100644
          for (auto* b : impl_->bufs) {
              vkDestroyBuffer(impl_->dev, b->buf, nullptr);
              if (b->mem && !b->pool_sub) vkFreeMemory(impl_->dev, b->mem, nullptr);
-@@ -443,14 +576,17 @@ Context::~Context() {
+@@ -443,14 +587,17 @@ Context::~Context() {
              delete b;
          }
          if (impl_->spill_pools.size()) {
@@ -7624,7 +7646,7 @@ index 73e1762..e9db793 100644
      }
      if (impl_->inst) vkDestroyInstance(impl_->inst, nullptr);
      delete impl_;
-@@ -458,6 +594,7 @@ Context::~Context() {
+@@ -458,6 +605,7 @@ Context::~Context() {
  
  std::string Context::device_name() const { return impl_->props.deviceName; }
  bool Context::has_cooperative_matrix() const { return impl_->coopmat; }
@@ -7632,7 +7654,7 @@ index 73e1762..e9db793 100644
  int Context::gpu_core_count() const { return 0; }  // vendor-specific; fill per-device
  uint64_t Context::physical_memory_bytes() const {
      return (uint64_t)sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGESIZE);
-@@ -503,6 +640,22 @@ uint64_t Context::vram_free() const {
+@@ -503,6 +651,22 @@ uint64_t Context::vram_free() const {
      return best;
  }
  
@@ -7655,7 +7677,7 @@ index 73e1762..e9db793 100644
  // A memory type whose heap cannot hold  bytes is never the right pick: on small-BAR
  // dGPUs the DEVICE_LOCAL|HOST_VISIBLE heap is a few hundred MiB of aperture, not UMA.
  // Gate on the driver-reported heap budget (VK_EXT_memory_budget where present) minus
-@@ -740,7 +893,7 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
+@@ -740,7 +904,7 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
          uint32_t h = i.mem_props.memoryTypes[type].heapIndex;
          if (h < i.heap_budget.size() &&
              req.size > i.heap_budget[h] - i.heap_used[h])
@@ -7664,7 +7686,7 @@ index 73e1762..e9db793 100644
      }
      if ((type == UINT32_MAX || ar != VK_SUCCESS) && !i.host_import_broken &&
          i.get_mem_host_ptr_props &&
-@@ -933,7 +1086,9 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
+@@ -933,7 +1097,9 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
                  vkGetBufferMemoryRequirements(i.dev, pb->buf, &preq);
                  uint32_t pt = UINT32_MAX;
                  bool pbound_ = false;
@@ -7674,7 +7696,7 @@ index 73e1762..e9db793 100644
                      pt = pick_mem_type(i, preq.memoryTypeBits, preq.size);
                      if (pt != UINT32_MAX) {
                          VkMemoryAllocateInfo pmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-@@ -954,11 +1109,24 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
+@@ -954,11 +1120,24 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
                              pbound_ = true;
                              break;
                          }
@@ -7699,7 +7721,7 @@ index 73e1762..e9db793 100644
                      drain.refuse();
                      if (drain.expired())
                          break;
-@@ -990,6 +1158,13 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
+@@ -990,6 +1169,13 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
                  r2.chunks->push_back(pb);
              }
              if (pieces_ok && r2.chunks->size() == (size_t)n_pieces) {
@@ -7713,7 +7735,7 @@ index 73e1762..e9db793 100644
                  // Committed progress only: a kept tier clears the drain
                  // window. Rolled-back tiers above never touch it, so the
                  // 120 s budget bounds the whole call tree.
-@@ -1082,6 +1257,19 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
+@@ -1082,6 +1268,19 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
                  return r;
              }
          }
@@ -7733,7 +7755,7 @@ index 73e1762..e9db793 100644
          fatal("memory", "no HOST_VISIBLE|HOST_COHERENT memory type with a big enough heap");
      }
      vk_check(vkBindBufferMemory(i.dev, b->buf, b->mem, 0), "vkBindBufferMemory");
-@@ -1099,6 +1287,117 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
+@@ -1099,6 +1298,117 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
      return r;
  }
  
@@ -7851,7 +7873,7 @@ index 73e1762..e9db793 100644
  // DEVICE_LOCAL buffer for GPU-only data (KV, scratch, workspace). Zeroed via
  // vkCmdFillBuffer on the device queue; .ptr is null — callers must not touch it.
  // On UMA-only devices (no pure DEVICE_LOCAL heap) falls back to alloc().
-@@ -1140,7 +1439,7 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
+@@ -1140,7 +1450,7 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
          uint32_t hidx = i.mem_props.memoryTypes[type].heapIndex;
          if (hidx < i.heap_budget.size() &&
              req.size > i.heap_budget[hidx] - i.heap_used[hidx])
@@ -7860,7 +7882,7 @@ index 73e1762..e9db793 100644
      }
      if ((type == UINT32_MAX || ar != VK_SUCCESS) && vram_only) {
          vkDestroyBuffer(i.dev, b->buf, nullptr);
-@@ -1211,26 +1510,39 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
+@@ -1211,26 +1521,39 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
                  }
                  if (pool_ok) continue;
              }
@@ -7912,7 +7934,7 @@ index 73e1762..e9db793 100644
                  if (ch < i.heap_used.size()) i.heap_used[ch] += creq.size;
              }
              subs.push_back(cb);
-@@ -1861,6 +2173,9 @@ void Context::free(Buffer& b) {
+@@ -1861,6 +2184,9 @@ void Context::free(Buffer& b) {
  
  void Context::transfer(const std::vector<Transfer>& ops) {
      Impl& i = *impl_;
@@ -7922,7 +7944,7 @@ index 73e1762..e9db793 100644
      std::vector<const Transfer*> gpu;
      size_t staged = 0;
      for (const Transfer& t : ops) {
-@@ -1881,7 +2196,17 @@ void Context::transfer(const std::vector<Transfer>& ops) {
+@@ -1881,7 +2207,17 @@ void Context::transfer(const std::vector<Transfer>& ops) {
      if (gpu.empty()) return;
  
      const bool own_stage = staged > xfer_stage_.bytes;
@@ -7941,7 +7963,7 @@ index 73e1762..e9db793 100644
      // Chunked buffers (host mirror, split wrap) are one VkBuffer per piece; walk
      // [off, off+n) piece by piece with the same index rule as run_graph's resolve.
      auto piece = [](const Buffer* b, size_t off, VkBuffer& vb, VkDeviceSize& local) -> size_t {
-@@ -1982,7 +2307,9 @@ void Context::transfer(const std::vector<Transfer>& ops) {
+@@ -1982,7 +2318,9 @@ void Context::transfer(const std::vector<Transfer>& ops) {
      si.commandBufferCount = 1;
      si.pCommandBuffers = &cb;
      vk_check(vkQueueSubmit(i.queue, 1, &si, f), "transfer submit");
@@ -7951,7 +7973,7 @@ index 73e1762..e9db793 100644
      vkDestroyFence(i.dev, f, nullptr);
      vkFreeCommandBuffers(i.dev, i.pool, 1, &cb);
      at = 0;
-@@ -1990,14 +2317,155 @@ void Context::transfer(const std::vector<Transfer>& ops) {
+@@ -1990,14 +2328,155 @@ void Context::transfer(const std::vector<Transfer>& ops) {
          if (t->kind == Transfer::Read) stage_rw(false, at, t->host_dst, t->n);
          if (t->kind == Transfer::Read || t->kind == Transfer::Write) at += t->n;
      }
@@ -8109,7 +8131,7 @@ index 73e1762..e9db793 100644
  }
  
  int Context::compile(const std::vector<std::string>& files, const std::string& prelude,
-@@ -2285,7 +2753,7 @@ Pipeline Context::pipeline_uncached(int lib, const std::string& fn, const Consta
+@@ -2285,7 +2764,7 @@ Pipeline Context::pipeline_uncached(int lib, const std::string& fn, const Consta
              ci.stage.flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
      }
      ci.layout = p->layout;
@@ -8118,7 +8140,7 @@ index 73e1762..e9db793 100644
               "vkCreateComputePipelines");
      Pipeline r; r.handle = p; r.name = fn;
      r.max_threads = i.props.limits.maxComputeWorkGroupInvocations;
-@@ -2311,6 +2779,41 @@ double Context::run(const std::vector<Dispatch>& ds, int reps, bool, bool barrie
+@@ -2311,6 +2790,41 @@ double Context::run(const std::vector<Dispatch>& ds, int reps, bool, bool barrie
  }
  
  double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
@@ -8160,7 +8182,7 @@ index 73e1762..e9db793 100644
      Recorded r = record_graph(ds, count);
      submit(r);
      return wait(r);
-@@ -2332,6 +2835,14 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+@@ -2332,6 +2846,14 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
      bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
      vkBeginCommandBuffer(cb, &bi);
  
@@ -8175,7 +8197,7 @@ index 73e1762..e9db793 100644
      // STRATA_VK_TIME_GRAPH: one TOP_OF_PIPE stamp before the first dispatch
      // plus a COMPUTE_SHADER stamp after each; durations attribute to the
      // pipeline name after the fence.
-@@ -2365,6 +2876,11 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+@@ -2365,6 +2887,11 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
              fatal("run_graph", "dispatch of unbound pipeline: " +
                                (d.p ? d.p->name : std::string("(null)")));
          require_fit(d);
@@ -8187,7 +8209,7 @@ index 73e1762..e9db793 100644
          PipelineImpl* p = (PipelineImpl*)d.p->handle;
          if (d.barrier && k) {
              VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-@@ -2394,7 +2910,7 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+@@ -2394,7 +2921,7 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
          auto resolve = [](const Buffer* b, size_t off,
                            const BufferImpl*& impl, VkDeviceSize& local) {
              impl = (const BufferImpl*)b->handle;
@@ -8196,7 +8218,7 @@ index 73e1762..e9db793 100644
              if (b->chunks && !b->chunks->empty()) {
                  size_t idx = b->stride ? off / b->stride : 0;
                  if (idx >= b->chunks->size()) idx = b->chunks->size() - 1;
-@@ -2473,13 +2989,20 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+@@ -2473,13 +3000,20 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
                  key.append((const char*)&wrs[q].descriptorCount, sizeof(uint32_t));
              }
              key.append((const char*)infos.data(), infos.size() * sizeof(VkDescriptorBufferInfo));
@@ -8222,7 +8244,7 @@ index 73e1762..e9db793 100644
              vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout, 0, 1,
                                      &dset, 0, nullptr);
          }
-@@ -2493,14 +3016,23 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+@@ -2493,14 +3027,23 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
          if (filltest) {
              for (const Arg& a : d.args)
                  if (a.buf) {
@@ -8250,7 +8272,7 @@ index 73e1762..e9db793 100644
          else
              vkCmdDispatch(cb, d.grid[0], d.grid[1], d.grid[2]);
          // COMPUTE_SHADER stamp after each dispatch: waits for this dispatch to
-@@ -2538,10 +3070,57 @@ void Context::submit(Recorded& r) {
+@@ -2538,10 +3081,57 @@ void Context::submit(Recorded& r) {
      ++i.tapes_in_flight;
  }
  
@@ -8310,7 +8332,7 @@ index 73e1762..e9db793 100644
      vkWaitForFences(i.dev, 1, &fence, VK_TRUE, UINT64_MAX);
      --i.tapes_in_flight;
      const double gpu = now_s() - r.t_submit;  // wall-time stand-in until timestamp queries land
-@@ -2552,9 +3131,13 @@ double Context::wait(Recorded& r) {
+@@ -2552,9 +3142,13 @@ double Context::wait(Recorded& r) {
                                ts.size() * sizeof(uint64_t), ts.data(),
                                sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
          const double period = i.props.limits.timestampPeriod;
@@ -8325,7 +8347,7 @@ index 73e1762..e9db793 100644
          }
      }
      vkDestroyFence(i.dev, fence, nullptr);
-@@ -2563,6 +3146,31 @@ double Context::wait(Recorded& r) {
+@@ -2563,6 +3157,31 @@ double Context::wait(Recorded& r) {
      return gpu;
  }
  

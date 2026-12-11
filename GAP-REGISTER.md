@@ -3996,3 +3996,8 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - Runner: 48 visits x 10 alloc_device (kv_k/v, tree_k/v, sc_hist x4, sc_ring x4) -> 2 arena allocs (kv_arena_, aux_arena_) + offset views. Slack sized for bound padding. Escape INK_VK_NO_KV_ARENA=1 (serial allocs, fp-verified).
 - Measured: runner init 0.60s -> 0.13s. bench512 fp dcdceeecad81cc8c prefill 84.1 (unchanged); suffix_edit x2 + suffix_code IDENTICAL True; escape fp identical. (dspark_per.py missing from /tmp -- suffix battery covers runner KV path.)
 - Research basis: descriptor-heap offset/range slicing is the documented sub-allocation model (Khronos descriptor heap guide).
+
+## 2026-12-10 WAKEUP #56: vkCreateInstance = 1.33s (loader ICD scan) -- CORRECTS #52
+- #52's "instance 0.05s" was WRONG: those stamps' _ct0 was anchored after vkCreateInstance. Properly stamped from ctor entry: vkCreateInstance 1.33s, ctor total 1.43s. This explains the persistent 1.44s manifest->context gap since #49.
+- Root cause: 9 ICDs installed (asahi/gfxstream/intel x2/lvp/nouveau/nvidia/radeon/virtio); the Vulkan loader probes every ICD on instance creation. Measured: VK_ICD_FILENAMES=nvidia_icd.json -> 0.03s; VK_LOADER_DRIVERS_SELECT=*nvidia* -> 0.02s.
+- Code: STRATA_VK_ICD=<icd.json> opt-in in Context ctor (setenv VK_ICD_FILENAMES if unset, before first Vulkan call). Default unchanged (multi-GPU/other-driver boxes unaffected). Serve mode amortizes instance creation anyway; bench/CLI users gain 1.3s with the env.
