@@ -4890,10 +4890,10 @@ index 7a00761..e5bef28 100644
              load_shard(m[1].str() + num + m[3].str() + m[4].str() + m[5].str(), i == 1);
          }
 diff --git a/engine/vulkan/CMakeLists.txt b/engine/vulkan/CMakeLists.txt
-index 6707c27..dfcb717 100644
+index 6707c27..968aafc 100644
 --- a/engine/vulkan/CMakeLists.txt
 +++ b/engine/vulkan/CMakeLists.txt
-@@ -39,6 +39,38 @@ add_executable(vk_transfer_test tests/vk_transfer_test.cpp)
+@@ -39,6 +39,40 @@ add_executable(vk_transfer_test tests/vk_transfer_test.cpp)
  target_link_libraries(vk_transfer_test PRIVATE vk_rt)
  add_executable(vk_drain_budget_test tests/vk_drain_budget_test.cpp)
  target_link_libraries(vk_drain_budget_test PRIVATE vk_rt)
@@ -4929,6 +4929,8 @@ index 6707c27..dfcb717 100644
 +target_link_libraries(q8_0_mv_test PRIVATE vk_rt)
 +add_executable(hc_glue_test tests/hc_glue_test.cpp)
 +target_link_libraries(hc_glue_test PRIVATE vk_rt)
++add_executable(qsa_test tests/qsa_test.cpp)
++target_link_libraries(qsa_test PRIVATE vk_rt)
  
  # Phase 2+: strata_vulkan_host (shared engine core from ../src compiled as
  # CXX) + strata_vulkan_kernels (src/engine/*.cpp Vulkan impls + generated
@@ -10745,6 +10747,167 @@ diff --git a/engine/vulkan/shaders/q4/q8_act_g32.spv b/engine/vulkan/shaders/q4/
 new file mode 100644
 index 0000000..3f338ed
 Binary files /dev/null and b/engine/vulkan/shaders/q4/q8_act_g32.spv differ
+diff --git a/engine/vulkan/shaders/q4/qsa_attn.comp b/engine/vulkan/shaders/q4/qsa_attn.comp
+new file mode 100644
+index 0000000..6804808
+--- /dev/null
++++ b/engine/vulkan/shaders/q4/qsa_attn.comp
+@@ -0,0 +1,92 @@
++// qsa_attn.comp - QSA decode attention for one query token (online softmax).
++// One workgroup (256 threads = hd) per query head. KV cache layout:
++// K/V [cap][n_kv][hd] (position-major, matches wubu_q4_attn_cache_t).
++// Grouped-query: kv head = h / (n_head/n_kv) (blocked broadcast).
++// 256-position blocks: scores -> block max -> rescale acc/sum -> p_j ->
++// acc[dim] += sum_j p_j * V[j][dim]. Output gated by sigmoid(gt).
++// Buffers: Q f32 [n_head][hd], GT f32 [n_head][hd], KCACHE f32,
++// VCACHE f32, OUT f32 [n_head][hd]. Push {n_head, n_kv, hd, pos, scale}.
++#version 450
++
++layout(local_size_x = 256) in;
++
++layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
++layout(set = 0, binding = 1) readonly buffer GT { float gt[]; };
++layout(set = 0, binding = 2) readonly buffer KC { float kc[]; };
++layout(set = 0, binding = 3) readonly buffer VC { float vc[]; };
++layout(set = 0, binding = 4) writeonly buffer OUT { float o[]; };
++
++layout(push_constant) uniform PC { uint n_head; uint n_kv; uint hd; uint pos; float scale; } pc;
++
++shared float pval[256];
++shared float red[256];
++shared float sblk[3];  // {m_running, sum, m_new}
++
++float tree_max(float v) {
++    red[gl_LocalInvocationIndex] = v;
++    barrier();
++    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
++        if (gl_LocalInvocationIndex < stride)
++            red[gl_LocalInvocationIndex] = max(red[gl_LocalInvocationIndex], red[gl_LocalInvocationIndex + stride]);
++        barrier();
++    }
++    return red[0];
++}
++float tree_sum(float v) {
++    red[gl_LocalInvocationIndex] = v;
++    barrier();
++    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
++        if (gl_LocalInvocationIndex < stride)
++            red[gl_LocalInvocationIndex] += red[gl_LocalInvocationIndex + stride];
++        barrier();
++    }
++    return red[0];
++}
++
++void main() {
++    const uint h = gl_WorkGroupID.x;
++    const uint tid = gl_LocalInvocationIndex;
++    const uint group = pc.n_head / pc.n_kv;
++    const uint kvi = h / group;
++    const uint qoff = h * pc.hd;
++    const uint kvstride = pc.n_kv * pc.hd;
++
++    float acc = 0.0;
++    if (tid == 0u) { sblk[0] = -1e30; sblk[1] = 0.0; }
++    barrier();
++
++    for (uint base = 0u; base <= pc.pos; base += 256u) {
++        const uint j = base + tid;
++        float s = -1e30;
++        if (j <= pc.pos) {
++            float d = 0.0;
++            const uint koff = j * kvstride + kvi * pc.hd;
++            for (uint i = 0u; i < pc.hd; ++i) d += q[qoff + i] * kc[koff + i];
++            s = d * pc.scale;
++        }
++        const float bmax = tree_max(s);
++        if (tid == 0u) sblk[2] = max(sblk[0], bmax);
++        barrier();
++        const float m_new = sblk[2];
++        const float f = exp(sblk[0] - m_new);
++        acc *= f;
++        float p = (j <= pc.pos) ? exp(s - m_new) : 0.0;
++        pval[tid] = p;
++        barrier();
++        const float bsum = tree_sum(p);
++        if (tid == 0u) {
++            sblk[1] = sblk[1] * f + bsum;
++            sblk[0] = m_new;
++        }
++        barrier();
++        const uint nblk = min(256u, pc.pos + 1u - base);
++        for (uint jj = 0u; jj < nblk; ++jj) {
++            acc += pval[jj] * vc[(base + jj) * kvstride + kvi * pc.hd + tid];
++        }
++        barrier();
++    }
++    const float denom = (sblk[1] > 0.0) ? sblk[1] : 1.0;
++    float res = acc / denom;
++    res *= 1.0 / (1.0 + exp(-gt[qoff + tid]));
++    o[qoff + tid] = res;
++}
+diff --git a/engine/vulkan/shaders/q4/qsa_attn.spv b/engine/vulkan/shaders/q4/qsa_attn.spv
+new file mode 100644
+index 0000000..929095f
+Binary files /dev/null and b/engine/vulkan/shaders/q4/qsa_attn.spv differ
+diff --git a/engine/vulkan/shaders/q4/qsa_rope_norm.comp b/engine/vulkan/shaders/q4/qsa_rope_norm.comp
+new file mode 100644
+index 0000000..a4e726d
+--- /dev/null
++++ b/engine/vulkan/shaders/q4/qsa_rope_norm.comp
+@@ -0,0 +1,49 @@
++// qsa_rope_norm.comp - QSA per-head RMSNorm + NeoX-halves RoPE (decode).
++// One workgroup (256 threads = hd) per head. Applies rms_head(gamma) then
++// rope_head(pos, rope_dim, base) in place on the q (or k) slice. RoPE pairs
++// (i, i+np) for i<np=rope_dim/2 with theta = base^(-i/np) (IMRoPE halves).
++// Buffers: QKVEC f32 in/out [heads][hd] at offset binding base 0 (bind the
++// tensor slice pointer via a separate buffer or offset array - caller binds
++// a sub-buffer view by allocating the slice). GAMMA f32 [hd].
++// Push {heads, hd, rope_dim, pos, base, eps}.
++#version 450
++
++layout(local_size_x = 256) in;
++
++layout(set = 0, binding = 0) buffer VEC { float v[]; };
++layout(set = 0, binding = 1) readonly buffer GAMMA { float g[]; };
++
++layout(push_constant) uniform PC { uint heads; uint hd; uint rope_dim; uint pos; float base; float eps; } pc;
++
++shared float red[256];
++shared float buf[256];
++
++void main() {
++    const uint h = gl_WorkGroupID.x;
++    const uint tid = gl_LocalInvocationIndex;
++    const uint off = h * pc.hd;
++    float val = v[off + tid];
++    float ss = val * val;
++    red[tid] = ss;
++    barrier();
++    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
++        if (tid < stride) red[tid] += red[tid + stride];
++        barrier();
++    }
++    const float inv = inversesqrt(red[0] / float(pc.hd) + pc.eps);
++    float nv = val * inv * g[tid];
++    buf[tid] = nv;
++    barrier();
++    const uint np = pc.rope_dim / 2u;
++    if (tid < np) {
++        float theta = pow(pc.base, -float(tid) / float(np));
++        float ang = float(pc.pos) * theta;
++        float c = cos(ang), s = sin(ang);
++        float a = buf[tid];
++        float b = buf[tid + np];
++        v[off + tid] = a * c - b * s;
++        v[off + tid + np] = a * s + b * c;
++    } else {
++        v[off + tid] = nv;
++    }
++}
+diff --git a/engine/vulkan/shaders/q4/qsa_rope_norm.spv b/engine/vulkan/shaders/q4/qsa_rope_norm.spv
+new file mode 100644
+index 0000000..6c03483
+Binary files /dev/null and b/engine/vulkan/shaders/q4/qsa_rope_norm.spv differ
 diff --git a/engine/vulkan/src/q4_gguf.cpp b/engine/vulkan/src/q4_gguf.cpp
 new file mode 100644
 index 0000000..1620fdf
@@ -15075,6 +15238,141 @@ index 0000000..08d5ccc
 +    std::fprintf(stderr, "timing: %ux%u %.3fms  %.1f GB/s effective (report-only)\n",
 +                 trows, n_in, tms * 1e3, gib / tms);
 +    std::fprintf(stderr, "PASS q8_0_mv\n");
++    return 0;
++}
+diff --git a/engine/vulkan/tests/qsa_test.cpp b/engine/vulkan/tests/qsa_test.cpp
+new file mode 100644
+index 0000000..6ea942b
+--- /dev/null
++++ b/engine/vulkan/tests/qsa_test.cpp
+@@ -0,0 +1,129 @@
++// qsa_test.cpp - gates for qsa_rope_norm + qsa_attn vs double oracles
++// (wubu_q4_attn.c semantics: per-head rms+gamma, NeoX-half RoPE, blocked
++// GQA h/group, online softmax == exact softmax, sigmoid output gate).
++// Shapes: heads=16, kv=2, hd=256; attn at pos=0 and pos=300 (2 blocks).
++// Exit 0 = PASS.
++#include "../src/vk_rt.h"
++
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++
++static uint32_t rng_state = 0x44c1u;
++static float rng_f() {
++    rng_state ^= rng_state << 13; rng_state ^= rng_state >> 17; rng_state ^= rng_state << 5;
++    return (float)((rng_state >> 8) & 0xFFFFFF) / 16777216.0f * 2.0f - 1.0f;
++}
++static double worst_rel(const float* got, const double* want, size_t n) {
++    double mx = 0.0;
++    for (size_t i = 0; i < n; ++i) mx = std::max(mx, std::fabs(want[i]));
++    double w = 0.0;
++    for (size_t i = 0; i < n; ++i) {
++        double r = std::fabs(got[i] - want[i]) / (std::fabs(want[i]) + 1e-3 * mx + 1e-9);
++        if (r > w) w = r;
++    }
++    return w;
++}
++
++int main() {
++    vk::Context ctx;
++    std::fprintf(stderr, "device: %s\n", ctx.device_name().c_str());
++    ctx.kernel_dir = "shaders/q4";
++    int lib = ctx.compile({"qsa_rope_norm.comp", "qsa_attn.comp"});
++    vk::Pipeline prope = ctx.pipeline(lib, "qsa_rope_norm");
++    vk::Pipeline pattn = ctx.pipeline(lib, "qsa_attn");
++
++    const uint32_t NH = 16, NKV = 2, HD = 256, RD = 256;
++    const float eps = 1e-6f;
++    int bad = 0;
++
++    // --- rope_norm ---
++    {
++        const uint32_t pos = 17;
++        const float base = 10000000.0f;
++        std::vector<float> v((size_t)NH * HD), g(HD);
++        for (auto& t : v) t = rng_f() * 2.0f;
++        for (auto& t : g) t = 1.0f + rng_f() * 0.4f;
++        vk::Buffer bv = ctx.alloc(v.size() * 4), bg = ctx.alloc(g.size() * 4);
++        std::memcpy(bv.ptr, v.data(), v.size() * 4);
++        std::memcpy(bg.ptr, g.data(), g.size() * 4);
++        vk::Dispatch d; d.p = &prope;
++        d.args = {vk::Arg::B(bv), vk::Arg::B(bg), vk::Arg::V(NH), vk::Arg::V(HD),
++                  vk::Arg::V(RD), vk::Arg::V(pos), vk::Arg::V(base), vk::Arg::V(eps)};
++        d.grid[0] = NH; d.tg[0] = 256;
++        ctx.run({d});
++        std::vector<double> want(v.size());
++        const uint32_t np = RD / 2;
++        for (uint32_t h = 0; h < NH; ++h) {
++            double ss = 0.0;
++            for (uint32_t i = 0; i < HD; ++i) ss += (double)v[h * HD + i] * v[h * HD + i];
++            double inv = 1.0 / std::sqrt(ss / HD + eps);
++            std::vector<double> tmp(HD);
++            for (uint32_t i = 0; i < HD; ++i) tmp[i] = v[h * HD + i] * inv * g[i];
++            for (uint32_t i = 0; i < np; ++i) {
++                double theta = std::pow((double)base, -(double)i / (double)np);
++                double ang = (double)pos * theta;
++                double c = std::cos(ang), s = std::sin(ang);
++                double a = tmp[i], b = tmp[i + np];
++                want[h * HD + i] = a * c - b * s;
++                want[h * HD + i + np] = a * s + b * c;
++            }
++            for (uint32_t i = RD; i < HD; ++i) want[h * HD + i] = tmp[i];
++        }
++        double w = worst_rel(bv.as<float>(), want.data(), want.size());
++        std::fprintf(stderr, "qsa_rope_norm worst=%.3g\n", w);
++        if (w > 5e-4) ++bad;  // float pow/cos/sin vs double oracle (llama-class float RoPE)
++    }
++
++    // --- attn decode ---
++    for (uint32_t pos : {0u, 300u}) {
++        const uint32_t cap = pos + 1;
++        std::vector<float> q((size_t)NH * HD), gt((size_t)NH * HD);
++        std::vector<float> kc((size_t)cap * NKV * HD), vc((size_t)cap * NKV * HD);
++        for (auto& t : q) t = rng_f() * 0.3f;
++        for (auto& t : gt) t = rng_f() * 2.0f;
++        for (auto& t : kc) t = rng_f() * 0.3f;
++        for (auto& t : vc) t = rng_f();
++        vk::Buffer bq = ctx.alloc(q.size() * 4), bgt = ctx.alloc(gt.size() * 4);
++        vk::Buffer bk = ctx.alloc(kc.size() * 4), bv = ctx.alloc(vc.size() * 4);
++        vk::Buffer bo = ctx.alloc(q.size() * 4);
++        std::memcpy(bq.ptr, q.data(), q.size() * 4);
++        std::memcpy(bgt.ptr, gt.data(), gt.size() * 4);
++        std::memcpy(bk.ptr, kc.data(), kc.size() * 4);
++        std::memcpy(bv.ptr, vc.data(), vc.size() * 4);
++        const float scale = 1.0f / std::sqrt((float)HD);
++        vk::Dispatch d; d.p = &pattn;
++        d.args = {vk::Arg::B(bq), vk::Arg::B(bgt), vk::Arg::B(bk), vk::Arg::B(bv), vk::Arg::B(bo),
++                  vk::Arg::V(NH), vk::Arg::V(NKV), vk::Arg::V(HD), vk::Arg::V(pos), vk::Arg::V(scale)};
++        d.grid[0] = NH; d.tg[0] = 256;
++        ctx.run({d});
++        std::vector<double> want(q.size());
++        const uint32_t group = NH / NKV;
++        for (uint32_t h = 0; h < NH; ++h) {
++            uint32_t kvi = h / group;
++            std::vector<double> sc(cap);
++            double mx = -1e300;
++            for (uint32_t j = 0; j < cap; ++j) {
++                double dd = 0.0;
++                for (uint32_t i = 0; i < HD; ++i) dd += (double)q[h * HD + i] * kc[((size_t)j * NKV + kvi) * HD + i];
++                sc[j] = dd * scale;
++                if (sc[j] > mx) mx = sc[j];
++            }
++            double sum = 0.0;
++            for (uint32_t j = 0; j < cap; ++j) { sc[j] = std::exp(sc[j] - mx); sum += sc[j]; }
++            for (uint32_t i = 0; i < HD; ++i) {
++                double acc = 0.0;
++                for (uint32_t j = 0; j < cap; ++j) acc += (sc[j] / sum) * vc[((size_t)j * NKV + kvi) * HD + i];
++                want[h * HD + i] = acc / (1.0 + std::exp(-(double)gt[h * HD + i]));
++            }
++        }
++        double w = worst_rel(bo.as<float>(), want.data(), want.size());
++        std::fprintf(stderr, "qsa_attn pos=%u worst=%.3g\n", pos, w);
++        if (w > 1e-4) ++bad;
++    }
++    if (bad) return 1;
++    std::fprintf(stderr, "PASS qsa\n");
 +    return 0;
 +}
 diff --git a/tools/squant/make_fixture11.py b/tools/squant/make_fixture11.py
