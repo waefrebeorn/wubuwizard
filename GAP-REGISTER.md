@@ -3866,3 +3866,15 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   staging overhead, chunk8/16 lose to occupancy).
 - No M>2048 cliff: bench chunks prefill at 1023 (p4096 runs
   prompt=1023 gen=1, REG+DNSH active, 75.3 ppts).
+
+## 2026-12-10 WAKEUP #43: dn_reg chunk4 + DNREG-shadowing bug fixed
+- BUG (introduced #39): default-on DNSH dispatch block runs AFTER
+  the DNREG block and unconditionally overrides d.p, making the
+  opt-in dn_reg unreachable (REG+DNREG silently ran dn_sh).
+  Fixed: DNSH gate now requires !INK_VK_MOE_DNREG=1.
+- dn_reg chunk sweep A/B same-binary: chunk8 602.8ms -> chunk4
+  470.1ms (shared acts 10.4KB -> 5.2KB), fp identical (lossy
+  class 171bb79d both). Chunk4 optimum confirmed third time
+  (dn_sh #27, gu_reg #42, dn_reg #43).
+- Default bench512 unchanged: 84.0 ppts fp `dcdceeec...`.
+  REG+DNREG (opt-in, lossy): 90.7 ppts.
