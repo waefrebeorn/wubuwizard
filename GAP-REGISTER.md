@@ -4134,3 +4134,8 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 
 ## 2026-12-10 WAKEUP #81: build warning-clean
 - Fixed 2 narrowing conversions (gu_code/dn_code braced-init truncation) + 2 format mismatches (body_off uint64 %u, plansz %zu arg) in ink_vk_common.h. Build now 0 warnings on recompiled TUs. Bench512 fp golden.
+
+## 2026-12-10 WAKEUP #82: from-scratch build verified; warning-clean tree-wide
+- Fresh-dir builds: CPU-only and Vulkan (-DSTRATA_ENABLE_VULKAN=ON) both rc=0. Vulkan clean binary bench512 fp golden 83.3 ppts. CPU-backend clean binary also fp golden dcdceeecad81cc8c (cross-backend token agreement datum).
+- Fixed last 3 warnings: pool.cpp path[96]->[288] (d_name truncation in /proc thread dump), split/gguf.cpp num[8]->[16], vk_rt.cpp void* arithmetic in arena_view mapped propagation (cast uint8_t*).
+- Incremental build dirs had hidden these (stale objects). Tree now compiles warning-free from scratch in both configs.
