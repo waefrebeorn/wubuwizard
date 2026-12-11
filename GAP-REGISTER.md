@@ -4109,3 +4109,10 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - ink2::RowPool (ink_q8f_pack.h): persistent workers, atomic chunk cursor, caller participates. par_ranges + ink_q8f_pack_par route through it. Escape STRATA_VK_NO_RANGE_POOL=1 (old spawn path).
 - Trunk loop 0.44->0.18s; manifest-open critical path -0.26s warm. pack_par pooling alone was neutral on top (frag path not churn-dominant).
 - Verified: bench512 fp golden both modes, suffix_edit IDENTICAL, zombies 0.
+
+## 2026-12-10 WAKEUP #77: wrap_model_buffers overlapped with expert ingest
+- Finding: wraps (0.43s) ran AFTER the expert loop; the internal wraps thread overlapped only the (default-off) H2D pool fill, i.e. nothing.
+- wrap_model_buffers touches only device state + immutable body_off (verified: no dn_off/gu_code reads); the host expert loop fills arena slots it never reads on the default D2D path. Launched whole call on a thread before the loop with a PLANNED-size snapshot (loop mutations of plan_body_bytes stay local); transcode field finals (dn_off/gu_code/dn_code) deferred via fin_* arrays + applied mask after join.
+- Pool claim still first inside the call -> alloc order/placement unchanged (#65-safe). Escapes: INK_VK_NO_WRAP_EARLY=1, auto-off under INK_VK_POOL_H2D/INK_VK_NO_WRAP_ASYNC/INK_VK_EARLY_SEC1.
+- Measured: load 0.94->0.84s (wraps slowed 0.43->0.69 under CPU contention with the 16-thread loop; net still positive). Bench512 fp golden both modes, suffix x2 IDENTICAL, serve canonical, zombies 0.
+- Note: for transcode-heavy models pool slots are now sized by planned (upper-bound) sizes instead of written finals -- correct (dev entries consistent, tail padding ignored), residency may differ slightly.

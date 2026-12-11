@@ -2623,7 +2623,7 @@ index 0fadd77..c706251 100644
              st.compute_logits = true;
              int32_t tok = 0;
 diff --git a/engine/src/inkling2/vulkan/ink_vk_common.h b/engine/src/inkling2/vulkan/ink_vk_common.h
-index 994045e..9a92fa7 100644
+index 994045e..6e08ddf 100644
 --- a/engine/src/inkling2/vulkan/ink_vk_common.h
 +++ b/engine/src/inkling2/vulkan/ink_vk_common.h
 @@ -60,7 +60,7 @@ inline bool gguf_type_has_vulkan_kernel(uint32_t t) noexcept {
@@ -2826,8 +2826,15 @@ index 994045e..9a92fa7 100644
 +            overlap = ((max_eb + 2 * pg - 1) / pg) * pg;
 +            if (eff_max_buf <= overlap) {
 +                err = "INK_VK_MAX_BUF_MB too small for expert size";
-+                return false;
-+            }
+                 return false;
+             }
+-            const uint64_t end = std::min<uint64_t>(s4_end, cur + eff_max_buf);
+-            chunk_start[n_sec4_chunks] = cur;
+-            chunk_end[n_sec4_chunks] = end;
+-            sec4_bufs[n_sec4_chunks] = cx.wrap(base + cur, end - cur);
+-            ++n_sec4_chunks;
+-            if (end >= s4_end) break;
+-            cur = ((end - overlap) / pg) * pg;
 +
 +            n_sec4_chunks = 0;
 +            uint64_t cur = s4_start;
@@ -2849,15 +2856,8 @@ index 994045e..9a92fa7 100644
 +            }
 +            if (n_sec4_chunks == 0) {
 +                err = "failed to wrap Section 4 Vulkan buffer";
-                 return false;
-             }
--            const uint64_t end = std::min<uint64_t>(s4_end, cur + eff_max_buf);
--            chunk_start[n_sec4_chunks] = cur;
--            chunk_end[n_sec4_chunks] = end;
--            sec4_bufs[n_sec4_chunks] = cx.wrap(base + cur, end - cur);
--            ++n_sec4_chunks;
--            if (end >= s4_end) break;
--            cur = ((end - overlap) / pg) * pg;
++                return false;
++            }
 +
 +            return true;
 +        };
@@ -3304,7 +3304,7 @@ index 994045e..9a92fa7 100644
          sec4_off = ((sec1_bytes + pg - 1) / pg) * pg;
          sec4_bytes = cur_exp_off;
          fsize = sec4_off + sec4_bytes;
-@@ -761,21 +1209,64 @@ struct InkVulkanModel {
+@@ -761,21 +1209,91 @@ struct InkVulkanModel {
              return false;
          }
          base = static_cast<uint8_t*>(m);
@@ -3329,6 +3329,33 @@ index 994045e..9a92fa7 100644
 +        // INK_VK_EARLY_SEC1=1; reopen properly by claiming the pool first.
 +        if (std::getenv("INK_VK_EARLY_SEC1") && std::getenv("INK_VK_EARLY_SEC1")[0] == '1')
 +            sec1_early_thr = std::thread([&] { early_sec1_wrap(cx); });
++
++        // Early wrap_model_buffers thread (wakeup #77): pool claim + wraps +
++        // flatten/remap/D2D touch only device state and immutable plan fields
++        // (body_off), never the host arena being filled below -- so the whole
++        // call overlaps the expert loop instead of trailing it serially
++        // (~0.43s). Sizes passed are the PLANNED snapshot (loop's written
++        // finals can be <= planned for transcoded bodies; slots sized planned
++        // stay correct, tail padding ignored). Transcode field mutations
++        // (dn_off/gu_code/dn_code) are deferred to after the join below.
++        // Escapes: INK_VK_NO_WRAP_EARLY=1, INK_VK_POOL_H2D=1 (reads arena),
++        // INK_VK_NO_WRAP_ASYNC=1, INK_VK_EARLY_SEC1=1 (join-order invariant).
++        std::string wrap_err_early;
++        bool wrap_ok_early = false;
++        std::thread wrap_early_thr;
++        const bool wrap_early = !std::getenv("INK_VK_NO_WRAP_EARLY") &&
++                                !std::getenv("INK_VK_POOL_H2D") &&
++                                !std::getenv("INK_VK_NO_WRAP_ASYNC") &&
++                                !std::getenv("INK_VK_EARLY_SEC1");
++        std::vector<uint32_t> fin_dn_off(n_total, 0);
++        std::vector<char> fin_applied(n_total, 0);
++        std::vector<uint8_t> fin_gu_code(n_total, 0), fin_dn_code(n_total, 0);
++        if (wrap_early) {
++            std::vector<uint64_t> planned_snapshot = plan_body_bytes;
++            wrap_early_thr = std::thread([&, planned_snapshot] {
++                wrap_ok_early = wrap_model_buffers(cx, planned_snapshot, wrap_err_early);
++            });
++        }
  
          // 4. Stream native lossless GGUF_RAW (or transcode exotic quants) in parallel directly into base + sec4_off
          const int n_threads = ink2::transcode::default_transcode_threads();
@@ -3372,17 +3399,20 @@ index 994045e..9a92fa7 100644
                  if (!mf.read_expert_body(di, body, lerr)) return false;
              } else {
                  if (!ink2::transcode::read_or_transcode_expert(mf, di, body, dn_off, gu_code, dn_code, lerr)) {
-@@ -786,17 +1277,43 @@ struct InkVulkanModel {
+@@ -786,17 +1304,53 @@ struct InkVulkanModel {
                  lerr = "expert body exceeded planned arena slot";
                  return false;
              }
 +            dbg_read_ns += (long long)((vk::now_s() - _rt0) * 1e9);
 +            { const double _mt0 = vk::now_s();
              std::memcpy(base + sec4_off + experts[gid].body_off, body.data(), body.size());
+-            experts[gid].dn_off = dn_off;
+-            experts[gid].gu_code = gu_code;
+-            experts[gid].dn_code = dn_code;
 +            dbg_memcpy_ns += (long long)((vk::now_s() - _mt0) * 1e9); }
-             experts[gid].dn_off = dn_off;
-             experts[gid].gu_code = gu_code;
-             experts[gid].dn_code = dn_code;
++            fin_dn_off[gid] = dn_off;
++            fin_gu_code[gid] = gu_code;
++            fin_dn_code[gid] = dn_code; fin_applied[gid] = 1;  // applied after wrap-thread join (wakeup #77)
              plan_body_bytes[gid] = body.size();
              return true;
          }, err);
@@ -3411,8 +3441,19 @@ index 994045e..9a92fa7 100644
 -
 +        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] load: expert memcpy %.2fs (wall %.2fs, read %.2fs, memcpy %.2fs, threads=%d)\n", vk::now_s() - t0, vk::now_s() - _loop_t0, dbg_read_ns.load() / 1e9 / n_threads, dbg_memcpy_ns.load() / 1e9 / n_threads, n_threads);
          // 5. Wrap zero-copy in Vulkan buffer(s) + upload descriptors & pre-oriented tables
+-        if (!wrap_model_buffers(cx, plan_body_bytes, err)) return false;
 +        if (sec1_early_thr.joinable()) sec1_early_thr.join();
-         if (!wrap_model_buffers(cx, plan_body_bytes, err)) return false;
++        if (wrap_early) {
++            wrap_early_thr.join();
++            if (!wrap_ok_early) { err = wrap_err_early; return false; }
++        } else if (!wrap_model_buffers(cx, plan_body_bytes, err)) return false;
++        for (size_t g = 0; g < n_total; ++g) {
++            if (fin_applied[g]) {
++                experts[g].dn_off = fin_dn_off[g];
++                experts[g].gu_code = fin_gu_code[g];
++                experts[g].dn_code = fin_dn_code[g];
++            }
++        }
 +        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] load: wrap buffers %.2fs\n", vk::now_s() - t0);
  
          expert_dev_buf = cx.alloc_device(experts.size() * sizeof(InkExpertDev));
