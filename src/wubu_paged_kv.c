@@ -4,7 +4,8 @@
  *   - Block table: O(1) lookup of KV page for (seq, token) (C.21/C.23)
  *   - Free-pool recycle on sequence completion (C.24, H.72)
  *   - Page-miss preemption hook (C.24): when arena full, evict LRU block
- * The actual attention math stays in flash_attn_tiled.cu; this owns layout.
+ * Bookkeeping only; attention math lives in the flash-attention kernels
+ * (src/flash_attn_q4_0_opt.cu / _prefill_opt.cu).
  */
 #include "wubu_paged_kv.h"
 #include <stdlib.h>
