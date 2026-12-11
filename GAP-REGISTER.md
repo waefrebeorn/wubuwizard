@@ -4012,3 +4012,8 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - BUT D2D time unchanged 0.19s (~21 GB/s for 4.1 GiB): granularity-independent. pool_buf verified heap0 DEVICE_LOCAL (not mirror). Conclusion: driver vkCmdCopyBuffer path on the graphics queue sustains ~21 GB/s here regardless of copy size; compute-copy would be a bigger build for ~0.15s -- not taken.
 - Stamps added: flatten/remap done (0.00s -- remap loop is NOT a cost).
 - fp dcdceeec... exact both paths; suffix-edit identical.
+
+## 2026-12-10 WAKEUP #59: dn_reg@M1 REJECTED (decode exact-class space exhausted)
+- Decode pool anatomy (gen128 TIME_GRAPH): ink_moe_dn (situ) 1734.7ms n=12175, bf16_mv1 1444.9, gu_situ 1430.8, relpos_splitk 510.9.
+- Probe (env INK_VK_MOE_DNREG_DEC=1, homog_dn==20 layers -> p_moe_dn_reg + q8_act staging): dn_reg 425.0ms n=4224 (0.1006ms/disp) vs situ removed slice 588.8ms/10240 (0.0575ms/disp) = 1.75x SLOWER per dispatch; decode 21.3->21.0 tps; fp flips (306c537b..., lossy class). Probe removed.
+- Verdict: exact-class decode is at its probed local optimum: gu REG_DEC rejected #45, dn_reg@M1 rejected here, CM@M1 wins speed but is lossy-class (26.5 tps, fp 171bb79d). Changing the default tier = user call, not an optimization.
