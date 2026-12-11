@@ -3854,3 +3854,15 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - Trunk scalar kernels (bf16_mm/f32_mm) read: compute-bound
   (256 FMA/thread vs ~12 staging loads) -- vec4-staging variants
   would wash like ctrl_gf_64; not attempted.
+
+## 2026-12-10 WAKEUP #42: gu_reg chunk4 optimum (84.0 ppts)
+- gu_reg chunk sweep: 8 -> 2342ms, 4 -> 1866ms, 2 -> 2281ms
+  (bench512 default-on). Chunk4 KEPT (shared acts 20KB -> 10KB,
+  occupancy). Dump147 chunk4 vs chunk8 REG+DNSH dump: maxrms
+  0.0000 argmax 0/147 (byte-identical; per-token accumulation is
+  chunk-invariant). Prefill default: 78.3 -> 84.0 ppts fp exact.
+- Chunk4 is the optimum shape on this driver for both reg
+  kernels (dn_sh chunk4 #27, gu_reg chunk4 #42; chunk2 loses to
+  staging overhead, chunk8/16 lose to occupancy).
+- No M>2048 cliff: bench chunks prefill at 1023 (p4096 runs
+  prompt=1023 gen=1, REG+DNSH active, 75.3 ppts).
