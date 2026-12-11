@@ -4139,3 +4139,8 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - Fresh-dir builds: CPU-only and Vulkan (-DSTRATA_ENABLE_VULKAN=ON) both rc=0. Vulkan clean binary bench512 fp golden 83.3 ppts. CPU-backend clean binary also fp golden dcdceeecad81cc8c (cross-backend token agreement datum).
 - Fixed last 3 warnings: pool.cpp path[96]->[288] (d_name truncation in /proc thread dump), split/gguf.cpp num[8]->[16], vk_rt.cpp void* arithmetic in arena_view mapped propagation (cast uint8_t*).
 - Incremental build dirs had hidden these (stale objects). Tree now compiles warning-free from scratch in both configs.
+
+## 2026-12-10 WAKEUP #83: .strata fixture test is orphaned upstream (recorded, not blocking)
+- strata_v1_1_inkling2_test requires a hand-crafted minor=1 fixture (vram_load_order==[_,2,_,_,_], looped-visit schedule). No such file in tree; tools/squant/make_fixture.py emits v1.0 (minor=0, 7 SQ experts) -> test FAILs at minor check (schedule-math asserts before open PASS).
+- Generated v1.0 fixture anyway (deps: pip3 --target=/tmp/fixlibs zstandard + h3d python numpy) at /tmp/fixture.strata. .strata load() path in strata-inkling remains exercised onlyvia GGUF batteries this session -- fixture reconstruction is a possible future wakeup, value = .strata-path coverage.
+- ASAN/UBSAN probe (Debug + -fsanitize=address,undefined -fno-sanitize-recover=all, /tmp/svk-asan): bench21/gen4 + bench512/gen32 + serve GEN4 all rc=0, zero sanitizer reports, fingerprints golden (b995f564..., dcdceeec...). Covers RowPool lifetime, early wrap thread, arena views (post-#72/#76/#77 threading+memory changes). Leak detection off (process-lifetime allocations by design).
