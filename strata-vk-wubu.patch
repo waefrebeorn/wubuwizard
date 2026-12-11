@@ -4890,10 +4890,10 @@ index 7a00761..e5bef28 100644
              load_shard(m[1].str() + num + m[3].str() + m[4].str() + m[5].str(), i == 1);
          }
 diff --git a/engine/vulkan/CMakeLists.txt b/engine/vulkan/CMakeLists.txt
-index 6707c27..50fc5bc 100644
+index 6707c27..64f04ae 100644
 --- a/engine/vulkan/CMakeLists.txt
 +++ b/engine/vulkan/CMakeLists.txt
-@@ -39,6 +39,28 @@ add_executable(vk_transfer_test tests/vk_transfer_test.cpp)
+@@ -39,6 +39,32 @@ add_executable(vk_transfer_test tests/vk_transfer_test.cpp)
  target_link_libraries(vk_transfer_test PRIVATE vk_rt)
  add_executable(vk_drain_budget_test tests/vk_drain_budget_test.cpp)
  target_link_libraries(vk_drain_budget_test PRIVATE vk_rt)
@@ -4919,6 +4919,10 @@ index 6707c27..50fc5bc 100644
 +target_link_libraries(iq3xxs_mv_test PRIVATE vk_rt)
 +add_executable(q4_gguf_test tests/q4_gguf_test.cpp src/q4_gguf.cpp)
 +target_include_directories(q4_gguf_test PRIVATE src)
++add_executable(gdn_prep_test tests/gdn_prep_test.cpp)
++target_link_libraries(gdn_prep_test PRIVATE vk_rt)
++add_executable(gdn_step_test tests/gdn_step_test.cpp)
++target_link_libraries(gdn_step_test PRIVATE vk_rt)
  
  # Phase 2+: strata_vulkan_host (shared engine core from ../src compiled as
  # CXX) + strata_vulkan_kernels (src/engine/*.cpp Vulkan impls + generated
@@ -8456,6 +8460,198 @@ diff --git a/engine/vulkan/shaders/q4/argmax_reduce.spv b/engine/vulkan/shaders/
 new file mode 100644
 index 0000000..51f01c2
 Binary files /dev/null and b/engine/vulkan/shaders/q4/argmax_reduce.spv differ
+diff --git a/engine/vulkan/shaders/q4/gdn_prep_conv.comp b/engine/vulkan/shaders/q4/gdn_prep_conv.comp
+new file mode 100644
+index 0000000..ce2b8e9
+--- /dev/null
++++ b/engine/vulkan/shaders/q4/gdn_prep_conv.comp
+@@ -0,0 +1,37 @@
++// gdn_prep_conv.comp - GatedDeltaNet depthwise conv + silu (one token).
++// Thread per channel c in [0, conv_dim). Conv weight layout is the GGUF flat
++// order for dims (d_conv, conv_dim): weight[c*d_conv + t]. Conv state is
++// time-major [ns][conv_dim] (ns = d_conv-1), matching wubu_gdn_prep.c after
++// the 2026-12-11 indexing fix. Output: silu'd qkv slice -> QKV[c]; z slice
++// copied from QKVZ[conv_dim..] -> Z[0..value_dim). State shift is a separate
++// dispatch (gdn_prep_shift.comp) so reads/writes never race.
++// Buffers: QKVZ f32, CONVW f32, STATE f32, QKV f32, Z f32.
++// Push {conv_dim, value_dim, d_conv}.
++#version 450
++
++layout(local_size_x = 256) in;
++
++layout(set = 0, binding = 0) readonly buffer QKVZ { float qkvz[]; };
++layout(set = 0, binding = 1) readonly buffer CONVW { float convw[]; };
++layout(set = 0, binding = 2) readonly buffer STATE { float state[]; };
++layout(set = 0, binding = 3) writeonly buffer QKV { float qkv[]; };
++layout(set = 0, binding = 4) writeonly buffer Z { float z[]; };
++
++layout(push_constant) uniform PC { uint conv_dim; uint value_dim; uint d_conv; } pc;
++
++float silu(float v) { return v / (1.0 + exp(-v)); }
++
++void main() {
++    const uint c = gl_GlobalInvocationID.x;
++    if (c < pc.conv_dim) {
++        const uint ns = pc.d_conv - 1u;
++        float acc = 0.0;
++        for (uint t = 0u; t < ns; ++t)
++            acc += convw[c * pc.d_conv + t] * state[t * pc.conv_dim + c];
++        acc += convw[c * pc.d_conv + ns] * qkvz[c];
++        qkv[c] = silu(acc);
++    } else {
++        const uint j = c - pc.conv_dim;
++        if (j < pc.value_dim) z[j] = qkvz[pc.conv_dim + j];
++    }
++}
+diff --git a/engine/vulkan/shaders/q4/gdn_prep_conv.spv b/engine/vulkan/shaders/q4/gdn_prep_conv.spv
+new file mode 100644
+index 0000000..8d5c49d
+Binary files /dev/null and b/engine/vulkan/shaders/q4/gdn_prep_conv.spv differ
+diff --git a/engine/vulkan/shaders/q4/gdn_prep_l2.comp b/engine/vulkan/shaders/q4/gdn_prep_l2.comp
+new file mode 100644
+index 0000000..a9eee65
+--- /dev/null
++++ b/engine/vulkan/shaders/q4/gdn_prep_l2.comp
+@@ -0,0 +1,30 @@
++// gdn_prep_l2.comp - per-k-head L2 normalisation of q and k in place.
++// One workgroup (128 threads = d_k) per k-head; grid.x = n_k_head covers q
++// heads, grid.y = 2 covers q (0) then k (1) at offset key_dim. EPS is the
++// model's rms/L2 epsilon (push float; C side uses 1e-6).
++// Buffers: QKV f32 (in-place q|k|v). Push {key_dim, d_k, eps}.
++#version 450
++
++layout(local_size_x = 128) in;
++
++layout(set = 0, binding = 0) buffer QKV { float qkv[]; };
++
++layout(push_constant) uniform PC { uint key_dim; uint d_k; float eps; } pc;
++
++shared float red[128];
++
++void main() {
++    const uint head = gl_WorkGroupID.x;
++    const uint which = gl_WorkGroupID.y;
++    const uint tid = gl_LocalInvocationIndex;
++    const uint off = which * pc.key_dim + head * pc.d_k;
++    float v = qkv[off + tid];
++    red[tid] = v * v;
++    barrier();
++    for (uint stride = 64u; stride > 0u; stride >>= 1u) {
++        if (tid < stride) red[tid] += red[tid + stride];
++        barrier();
++    }
++    const float inv = inversesqrt(red[0] + pc.eps);
++    qkv[off + tid] = v * inv;
++}
+diff --git a/engine/vulkan/shaders/q4/gdn_prep_l2.spv b/engine/vulkan/shaders/q4/gdn_prep_l2.spv
+new file mode 100644
+index 0000000..f53a7f3
+Binary files /dev/null and b/engine/vulkan/shaders/q4/gdn_prep_l2.spv differ
+diff --git a/engine/vulkan/shaders/q4/gdn_prep_shift.comp b/engine/vulkan/shaders/q4/gdn_prep_shift.comp
+new file mode 100644
+index 0000000..f281789
+--- /dev/null
++++ b/engine/vulkan/shaders/q4/gdn_prep_shift.comp
+@@ -0,0 +1,21 @@
++// gdn_prep_shift.comp - conv state shift for GDN prep (one token).
++// state[t] <- state[t+1] for t < ns-1; state[ns-1] <- QKVZ[0..conv_dim).
++// Must run AFTER gdn_prep_conv (which reads the old state). Buffers:
++// QKVZ f32 (read), STATE f32 (read-write). Push {conv_dim, d_conv}.
++#version 450
++
++layout(local_size_x = 256) in;
++
++layout(set = 0, binding = 0) readonly buffer QKVZ { float qkvz[]; };
++layout(set = 0, binding = 1) buffer STATE { float state[]; };
++
++layout(push_constant) uniform PC { uint conv_dim; uint d_conv; } pc;
++
++void main() {
++    const uint idx = gl_GlobalInvocationID.x;
++    if (idx >= pc.conv_dim) return;
++    const uint ns = pc.d_conv - 1u;
++    for (uint t = 0u; t + 1u < ns; ++t)
++        state[t * pc.conv_dim + idx] = state[(t + 1u) * pc.conv_dim + idx];
++    if (ns > 0u) state[(ns - 1u) * pc.conv_dim + idx] = qkvz[idx];
++}
+diff --git a/engine/vulkan/shaders/q4/gdn_prep_shift.spv b/engine/vulkan/shaders/q4/gdn_prep_shift.spv
+new file mode 100644
+index 0000000..1e61249
+Binary files /dev/null and b/engine/vulkan/shaders/q4/gdn_prep_shift.spv differ
+diff --git a/engine/vulkan/shaders/q4/gdn_step.comp b/engine/vulkan/shaders/q4/gdn_step.comp
+new file mode 100644
+index 0000000..7ac9686
+--- /dev/null
++++ b/engine/vulkan/shaders/q4/gdn_step.comp
+@@ -0,0 +1,64 @@
++// gdn_step.comp - Gated DeltaNet delta-rule step (one token, decode).
++// One workgroup (128 threads) per v-head; thread j owns state row j
++// (S[j][i], i in [0,d_k)) for the whole step, so no cross-thread sync is
++// needed: decay -> kv=S^T k -> delta=beta*(v-kv) -> S+=delta(x)k -> y=S^T q
++// (scaled by qscale) -> out = y*sigmoid(z). k-head pairing is h % n_k_head
++// (ggml convention; see wubu_gdn.c). beta=sigmoid(beta_raw[h]);
++// g = A_log[h]*softplus(alpha_raw[h]+dt_bias[h]) with A_log already
++// -exp(A_log) <= 0 from the GGUF tensor; decay=exp(g).
++// Buffers: Q,K,V,Z,BETA,ALPHA,ALOG,DTB f32; STATE f32 in/out; Y,OUT f32.
++// Push {n_v_head, n_k_head, d_k, d_v, qscale}.
++#version 450
++
++layout(local_size_x = 128) in;
++
++layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
++layout(set = 0, binding = 1) readonly buffer K { float k[]; };
++layout(set = 0, binding = 2) readonly buffer V { float v[]; };
++layout(set = 0, binding = 3) readonly buffer Z { float z[]; };
++layout(set = 0, binding = 4) readonly buffer BETA { float beta[]; };
++layout(set = 0, binding = 5) readonly buffer ALPHA { float alpha[]; };
++layout(set = 0, binding = 6) readonly buffer ALOG { float alog[]; };
++layout(set = 0, binding = 7) readonly buffer DTB { float dtb[]; };
++layout(set = 0, binding = 8) buffer STATE { float state[]; };
++layout(set = 0, binding = 9) writeonly buffer Y { float y[]; };
++layout(set = 0, binding = 10) writeonly buffer OUTB { float oout[]; };
++
++layout(push_constant) uniform PC { uint nvh; uint nkh; uint dk; uint dv; float qscale; } pc;
++
++float sigmoid(float v) { return 1.0 / (1.0 + exp(-v)); }
++float softplus(float v) {
++    if (v > 20.0) return v;
++    if (v < -20.0) return exp(v);
++    return log(1.0 + exp(v));
++}
++
++void main() {
++    const uint h = gl_WorkGroupID.x;
++    const uint j = gl_LocalInvocationIndex;
++    if (j >= pc.dv) return;
++    const uint kh = h % pc.nkh;
++    const uint qoff = kh * pc.dk;
++    const uint soff = (h * pc.dv + j) * pc.dk;
++    const float beta = sigmoid(beta[h]);
++    const float g = alog[h] * softplus(alpha[h] + dtb[h]);
++    const float decay = exp(g);
++
++    float kv = 0.0;
++    for (uint i = 0u; i < pc.dk; ++i) {
++        float s = state[soff + i] * decay;
++        state[soff + i] = s;
++        kv += s * k[qoff + i];
++    }
++    const float delta = beta * (v[h * pc.dv + j] - kv);
++    float yv = 0.0;
++    for (uint i = 0u; i < pc.dk; ++i) {
++        float s = state[soff + i] + delta * k[qoff + i];
++        state[soff + i] = s;
++        yv += s * q[qoff + i];
++    }
++    yv *= pc.qscale;
++    const uint ooff = h * pc.dv + j;
++    y[ooff] = yv;
++    oout[ooff] = yv * sigmoid(z[ooff]);
++}
+diff --git a/engine/vulkan/shaders/q4/gdn_step.spv b/engine/vulkan/shaders/q4/gdn_step.spv
+new file mode 100644
+index 0000000..d4a99f6
+Binary files /dev/null and b/engine/vulkan/shaders/q4/gdn_step.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2s_mv.comp b/engine/vulkan/shaders/q4/iq2s_mv.comp
 new file mode 100644
 index 0000000..fe6779e
@@ -11941,6 +12137,261 @@ index d329ea4..11648b1 100644
      bool safe_math_locked_ = false;
  };
  
+diff --git a/engine/vulkan/tests/gdn_prep_test.cpp b/engine/vulkan/tests/gdn_prep_test.cpp
+new file mode 100644
+index 0000000..c4aa66c
+--- /dev/null
++++ b/engine/vulkan/tests/gdn_prep_test.cpp
+@@ -0,0 +1,114 @@
++// gdn_prep_test.cpp - parity gate for gdn_prep_conv/shift/l2 vs a double
++// oracle mirroring wubu_gdn_prep.c (corrected 2026-12-11 conventions:
++// weight c*d_conv+t, state time-major). Two sequential tokens exercise the
++// conv-state carry. Shapes: real Qwen4 (2048/4096/4/16/128) + small.
++// Exit 0 = PASS.
++#include "../src/vk_rt.h"
++
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++
++static uint32_t rng_state = 0x9a41u;
++static float rng_f() {
++    rng_state ^= rng_state << 13; rng_state ^= rng_state >> 17; rng_state ^= rng_state << 5;
++    return (float)((rng_state >> 8) & 0xFFFFFF) / 16777216.0f * 2.0f - 1.0f;
++}
++
++struct Case { uint32_t kd, vd, dc, nk, dk; const char* label; };
++
++int main() {
++    vk::Context ctx;
++    std::fprintf(stderr, "device: %s\n", ctx.device_name().c_str());
++    ctx.kernel_dir = "shaders/q4";
++    int lib = ctx.compile({"gdn_prep_conv.comp", "gdn_prep_shift.comp", "gdn_prep_l2.comp"});
++    vk::Pipeline pcv = ctx.pipeline(lib, "gdn_prep_conv");
++    vk::Pipeline psh = ctx.pipeline(lib, "gdn_prep_shift");
++    vk::Pipeline pl2 = ctx.pipeline(lib, "gdn_prep_l2");
++
++    const float eps = 1e-6f;
++    int bad = 0;
++    // NOTE: gdn_prep_l2 is specialized to d_k=128 (local_size_x=128), the
++    // real Qwen4 geometry; both cases keep dk=128.
++    for (Case cs : {Case{2048, 4096, 4, 16, 128, "Qwen4 real"}, Case{256, 512, 4, 2, 128, "small d128"}}) {
++        const uint32_t conv_dim = 2 * cs.kd + cs.vd;
++        const uint32_t ns = cs.dc - 1;
++        std::vector<float> cw((size_t)cs.dc * conv_dim);
++        for (auto& v : cw) v = rng_f() * 0.3f;
++        std::vector<float> state((size_t)ns * conv_dim, 0.0f);
++        std::vector<float> ref_state = state;
++        vk::Buffer bcw = ctx.alloc(cw.size() * 4);
++        vk::Buffer bst = ctx.alloc(state.size() * 4);
++        vk::Buffer bqkv = ctx.alloc(conv_dim * 4);
++        vk::Buffer bz = ctx.alloc(cs.vd * 4);
++        std::memcpy(bcw.ptr, cw.data(), cw.size() * 4);
++
++        double worst = 0.0;
++        for (int step = 0; step < 2; ++step) {
++            std::vector<float> qkvz(conv_dim + cs.vd);
++            for (auto& v : qkvz) v = rng_f();
++            // oracle (double, corrected semantics)
++            std::vector<double> refqkv(conv_dim), refz(cs.vd);
++            for (uint32_t c = 0; c < conv_dim; ++c) {
++                double acc = 0.0;
++                for (uint32_t t = 0; t < ns; ++t)
++                    acc += (double)cw[(size_t)c * cs.dc + t] * ref_state[(size_t)t * conv_dim + c];
++                acc += (double)cw[(size_t)c * cs.dc + ns] * qkvz[c];
++                refqkv[c] = acc / (1.0 + std::exp(-acc));
++            }
++            for (uint32_t t = 0; t + 1 < ns; ++t)
++                std::memcpy(&ref_state[(size_t)t * conv_dim], &ref_state[(size_t)(t + 1) * conv_dim], conv_dim * 4);
++            if (ns) std::memcpy(&ref_state[(size_t)(ns - 1) * conv_dim], qkvz.data(), conv_dim * 4);
++            for (uint32_t h = 0; h < cs.nk; ++h) {
++                for (int which = 0; which < 2; ++which) {
++                    double ss = 0.0;
++                    uint32_t off = which * cs.kd + h * cs.dk;
++                    for (uint32_t i = 0; i < cs.dk; ++i) ss += refqkv[off + i] * refqkv[off + i];
++                    double inv = 1.0 / std::sqrt(ss + eps);
++                    for (uint32_t i = 0; i < cs.dk; ++i) refqkv[off + i] *= inv;
++                }
++            }
++            for (uint32_t c = 0; c < cs.vd; ++c) refz[c] = qkvz[conv_dim + c];
++
++            vk::Buffer bqkvz = ctx.alloc(qkvz.size() * 4);
++            std::memcpy(bqkvz.ptr, qkvz.data(), qkvz.size() * 4);
++            vk::Dispatch d1; d1.p = &pcv;
++            d1.args = {vk::Arg::B(bqkvz), vk::Arg::B(bcw), vk::Arg::B(bst), vk::Arg::B(bqkv), vk::Arg::B(bz),
++                       vk::Arg::V(conv_dim), vk::Arg::V(cs.vd), vk::Arg::V(cs.dc)};
++            d1.grid[0] = (conv_dim + cs.vd + 255) / 256; d1.tg[0] = 256;
++            vk::Dispatch d2; d2.p = &psh;
++            d2.args = {vk::Arg::B(bqkvz), vk::Arg::B(bst), vk::Arg::V(conv_dim), vk::Arg::V(cs.dc)};
++            d2.grid[0] = (conv_dim + 255) / 256; d2.tg[0] = 256;
++            vk::Dispatch d3; d3.p = &pl2;
++            d3.args = {vk::Arg::B(bqkv), vk::Arg::V(cs.kd), vk::Arg::V(cs.dk), vk::Arg::V(eps)};
++            d3.grid[0] = cs.nk; d3.grid[1] = 2; d3.tg[0] = cs.dk;
++            ctx.run({d1, d2, d3});
++
++            const float* gq = bqkv.as<float>();
++            const float* gz = bz.as<float>();
++            const float* gst = bst.as<float>();
++            for (uint32_t c = 0; c < conv_dim; ++c) {
++                double d = std::fabs(gq[c] - refqkv[c]) / (std::fabs(refqkv[c]) + 1e-9);
++                if (d > worst) worst = d;
++                if (!std::isfinite(gq[c])) ++bad;
++                if (d > 1e-3 && bad < 3) {
++                    std::fprintf(stderr, "  qkv mismatch step=%d c=%u got=%.6g want=%.6g\n", step, c, gq[c], refqkv[c]);
++                    ++bad;
++                }
++            }
++            for (uint32_t c = 0; c < cs.vd; ++c)
++                if (std::fabs(gz[c] - refz[c]) > worst) worst = std::fabs(gz[c] - refz[c]);
++            for (size_t i = 0; i < state.size(); ++i) {
++                double d = std::fabs(gst[i] - ref_state[i]) / (std::fabs(ref_state[i]) + 1e-9);
++                if (d > worst) worst = d;
++            }
++        }
++        std::fprintf(stderr, "%s: worst_rel=%.3g\n", cs.label, worst);
++        if (worst > 1e-4) ++bad;
++    }
++    if (bad) return 1;
++    std::fprintf(stderr, "PASS gdn_prep (vk)\n");
++    return 0;
++}
+diff --git a/engine/vulkan/tests/gdn_step_test.cpp b/engine/vulkan/tests/gdn_step_test.cpp
+new file mode 100644
+index 0000000..d87b5f7
+--- /dev/null
++++ b/engine/vulkan/tests/gdn_step_test.cpp
+@@ -0,0 +1,129 @@
++// gdn_step_test.cpp - parity gate for gdn_step.comp vs double oracle
++// mirroring wubu_gdn.c fast semantics (kh = h % n_k_head, decay-first,
++// sigmoid output gate). Real Qwen4 shape 32v/16k/128x128, 3 carry steps.
++// Exit 0 = PASS.
++#include "../src/vk_rt.h"
++
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++
++static uint32_t rng_state = 0x51deu;
++static float rng_f() {
++    rng_state ^= rng_state << 13; rng_state ^= rng_state >> 17; rng_state ^= rng_state << 5;
++    return (float)((rng_state >> 8) & 0xFFFFFF) / 16777216.0f * 2.0f - 1.0f;
++}
++static double sigmoid(double v) { return 1.0 / (1.0 + std::exp(-v)); }
++static double softplus(double v) {
++    if (v > 20.0) return v;
++    if (v < -20.0) return std::exp(v);
++    return std::log1p(std::exp(v));
++}
++
++int main() {
++    vk::Context ctx;
++    std::fprintf(stderr, "device: %s\n", ctx.device_name().c_str());
++    ctx.kernel_dir = "shaders/q4";
++    int lib = ctx.compile({"gdn_step.comp"});
++    vk::Pipeline p = ctx.pipeline(lib, "gdn_step");
++
++    const uint32_t NVH = 32, NKH = 16, DK = 128, DV = 128;
++    const float qscale = 0.0883883f;  // 1/sqrt(128)
++    std::vector<float> beta(NVH), alpha(NVH), alog(NVH), dtb(NVH);
++    for (uint32_t h = 0; h < NVH; ++h) {
++        beta[h] = rng_f() * 2.0f;
++        alpha[h] = rng_f() * 2.0f;
++        alog[h] = -std::exp(rng_f() * 2.0f);  // <= 0 like -exp(A_log)
++        dtb[h] = rng_f() * 0.5f;
++    }
++    std::vector<double> state((size_t)NVH * DV * DK, 0.0);
++    std::vector<float> gstate(state.size(), 0.0f);
++    vk::Buffer bb = ctx.alloc(beta.size() * 4), ba = ctx.alloc(alpha.size() * 4);
++    vk::Buffer bl = ctx.alloc(alog.size() * 4), bd = ctx.alloc(dtb.size() * 4);
++    vk::Buffer bs = ctx.alloc(gstate.size() * 4);
++    vk::Buffer by = ctx.alloc((size_t)NVH * DV * 4), bo = ctx.alloc((size_t)NVH * DV * 4);
++    std::memcpy(bb.ptr, beta.data(), beta.size() * 4);
++    std::memcpy(ba.ptr, alpha.data(), alpha.size() * 4);
++    std::memcpy(bl.ptr, alog.data(), alog.size() * 4);
++    std::memcpy(bd.ptr, dtb.data(), dtb.size() * 4);
++
++    int bad = 0;
++    double worst = 0.0, worst_abs_state = 0.0, worst_yo = 0.0;
++    for (int step = 0; step < 3; ++step) {
++        std::vector<float> q((size_t)NKH * DK), k((size_t)NKH * DK), v((size_t)NVH * DV), z((size_t)NVH * DV);
++        for (auto& t : q) t = rng_f();
++        for (auto& t : k) t = rng_f() * 0.5f;
++        for (auto& t : v) t = rng_f();
++        for (auto& t : z) t = rng_f() * 2.0f;
++        // oracle
++        std::vector<double> refy((size_t)NVH * DV), refout((size_t)NVH * DV);
++        for (uint32_t h = 0; h < NVH; ++h) {
++            uint32_t kh = h % NKH;
++            double beta_h = sigmoid(beta[h]);
++            double decay = std::exp((double)alog[h] * softplus((double)alpha[h] + dtb[h]));
++            double* S = &state[(size_t)h * DV * DK];
++            for (size_t i = 0; i < (size_t)DV * DK; ++i) S[i] *= decay;
++            for (uint32_t j = 0; j < DV; ++j) {
++                double kv = 0.0;
++                for (uint32_t i = 0; i < DK; ++i) kv += S[(size_t)j * DK + i] * k[kh * DK + i];
++                double delta = beta_h * (v[h * DV + j] - kv);
++                double yv = 0.0;
++                for (uint32_t i = 0; i < DK; ++i) {
++                    S[(size_t)j * DK + i] += delta * k[kh * DK + i];
++                    yv += S[(size_t)j * DK + i] * q[kh * DK + i];
++                }
++                refy[h * DV + j] = yv * qscale;
++                refout[h * DV + j] = refy[h * DV + j] * sigmoid(z[h * DV + j]);
++            }
++        }
++        vk::Buffer bq = ctx.alloc(q.size() * 4), bk = ctx.alloc(k.size() * 4);
++        vk::Buffer bv = ctx.alloc(v.size() * 4), bz = ctx.alloc(z.size() * 4);
++        std::memcpy(bq.ptr, q.data(), q.size() * 4);
++        std::memcpy(bk.ptr, k.data(), k.size() * 4);
++        std::memcpy(bv.ptr, v.data(), v.size() * 4);
++        std::memcpy(bz.ptr, z.data(), z.size() * 4);
++        std::memcpy(bs.ptr, gstate.data(), gstate.size() * 4);
++        vk::Dispatch d; d.p = &p;
++        d.args = {vk::Arg::B(bq), vk::Arg::B(bk), vk::Arg::B(bv), vk::Arg::B(bz), vk::Arg::B(bb),
++                  vk::Arg::B(ba), vk::Arg::B(bl), vk::Arg::B(bd), vk::Arg::B(bs), vk::Arg::B(by),
++                  vk::Arg::B(bo), vk::Arg::V(NVH), vk::Arg::V(NKH), vk::Arg::V(DK), vk::Arg::V(DV),
++                  vk::Arg::V(qscale)};
++        d.grid[0] = NVH; d.tg[0] = 128;
++        ctx.run({d});
++        const float* gy = by.as<float>();
++        const float* go = bo.as<float>();
++        std::memcpy(gstate.data(), bs.ptr, gstate.size() * 4);
++        for (size_t i = 0; i < refy.size(); ++i) {
++            double dy = std::fabs(gy[i] - refy[i]) / (std::fabs(refy[i]) + 1e-6);
++            double dout = std::fabs(go[i] - refout[i]) / (std::fabs(refout[i]) + 1e-6);
++            if (dy > worst_yo) worst_yo = dy;
++            if (dout > worst_yo) worst_yo = dout;
++            if (dout > 1e-3 && bad < 3) {
++                std::fprintf(stderr, "  OUT step=%d i=%zu (h=%zu j=%zu) got=%.6g want=%.6g (y got=%.6g want=%.6g z=%.6g)\n",
++                             step, i, i / DV, i % DV, go[i], refout[i], gy[i], refy[i], z[i]);
++                ++bad;
++            }
++            if (!std::isfinite(gy[i]) || !std::isfinite(go[i])) ++bad;
++            if (dy > 1e-3 && bad < 3) {
++                std::fprintf(stderr, "  step=%d i=%zu (h=%zu j=%zu) y got=%.6g want=%.6g dys=%.3g\n",
++                             step, i, i / DV, i % DV, gy[i], refy[i], dy);
++                ++bad;
++            }
++        }
++        for (size_t i = 0; i < state.size(); ++i) {
++            double ds = std::fabs(gstate[i] - state[i]) / (std::fabs(state[i]) + 1e-6);
++            double da = std::fabs(gstate[i] - state[i]);
++            if (da > worst_abs_state) worst_abs_state = da;
++            if (ds > worst) worst = ds;
++        }
++    }
++    std::fprintf(stderr, "worst_rel(y/out)=%.3g worst_abs_state=%.3g worst_rel(state)=%.3g bad=%d\n",
++                 worst_yo, worst_abs_state, worst, bad);
++    // y/out are rel-gated; carried state uses abs (near-zero elements make
++    // pure-rel meaningless there - same convention as tools/gdn_test.c).
++    if (bad || worst_yo > 2e-3 || worst_abs_state > 1e-5) return 1;
++    std::fprintf(stderr, "PASS gdn_step (vk)\n");
++    return 0;
++}
 diff --git a/engine/vulkan/tests/iq2s_mv_test.cpp b/engine/vulkan/tests/iq2s_mv_test.cpp
 new file mode 100644
 index 0000000..9018a11
