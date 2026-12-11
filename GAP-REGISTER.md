@@ -4022,3 +4022,7 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - STRATA_VK_STAGE_MB (default 64) A/B: wraps stamp 1.78s @64MB vs 1.77s @256MB. Submit-round-trip latency is NOT the wraps cost; ~9.8 GiB staged uploads at ~5.6 GB/s effective = PCIe transfer bound. (Parallel-upload attempt #53 also washed under H2D contention; with D2D pool the transfer floor is now isolated and confirmed.)
 - Warm startup budget (final shape): manifest+gguf-build 0.58 + vkCreateInstance 1.33 (0.03 with STRATA_VK_ICD pin) + model load 3.18 (sec1 ingest cum 0.59, expert ANON memcpy cum 1.22, wraps 1.76, D2D tail 0.19) + runner init 0.13 + teardown 0.53 (0 with STRATA_VK_FAST_EXIT=1). Only remaining overlap idea (sec1 conversions racing uploads ~0.3s) rejected on complexity/risk.
 - Decode/prefill exact-class at probed optima (#59); lossy tier flip remains a user call.
+
+## 2026-12-10 WAKEUP #61: serve mode smoke-verified post arena/D2D changes
+- --serve --native /tmp/M (stdin line protocol): INFO/READY handshake, `GEN 8 <comma-ids>` -> PP + 8 T lines + DONE; tokens 745 68014 33 13 220 44781 68014 34 == canonical bench continuation (cross-mode consistency). QUIT exits 0. Warm serve: PP 270ms, 8 tok done 337ms cumulative.
+- Protocol note: ids are ONE comma-joined last token; all preceding tokens must be k=v (parser loops k+1<size as keys).
