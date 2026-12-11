@@ -13866,10 +13866,10 @@ index 0000000..ac74e69
 Binary files /dev/null and b/engine/vulkan/shaders/q4/q8_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/qsa_attn.comp b/engine/vulkan/shaders/q4/qsa_attn.comp
 new file mode 100644
-index 0000000..ba0d8f2
+index 0000000..6236624
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/qsa_attn.comp
-@@ -0,0 +1,94 @@
+@@ -0,0 +1,114 @@
 +// qsa_attn.comp - QSA decode attention for one query token (online softmax).
 +// One workgroup (256 threads = hd) per query head. KV cache layout:
 +// K/V [cap][n_kv][hd] (position-major, matches wubu_q4_attn_cache_t).
@@ -13882,10 +13882,10 @@ index 0000000..ba0d8f2
 +
 +layout(local_size_x = 256) in;
 +
-+layout(set = 0, binding = 0) readonly buffer Q { float q[]; };
++layout(set = 0, binding = 0) readonly buffer Q { vec4 q4[]; };
 +layout(set = 0, binding = 1) readonly buffer GT { float gt[]; };
-+layout(set = 0, binding = 2) readonly buffer KC { float kc[]; };
-+layout(set = 0, binding = 3) readonly buffer VC { float vc[]; };
++layout(set = 0, binding = 2) readonly buffer KC { vec4 kc4[]; };
++layout(set = 0, binding = 3) readonly buffer VC { vec4 vc4[]; };
 +layout(set = 0, binding = 4) writeonly buffer OUT { float o[]; };
 +
 +layout(push_constant) uniform PC { uint n_head; uint n_kv; uint hd; uint pos; float scale; } pc;
@@ -13925,17 +13925,29 @@ index 0000000..ba0d8f2
 +    const uint qoff = tok * pc.n_head * pc.hd + h * pc.hd;
 +    const uint kvstride = pc.n_kv * pc.hd;
 +
-+    float acc = 0.0;
++    float acc0 = 0.0, acc1 = 0.0, acc2 = 0.0, acc3 = 0.0;
 +    if (tid == 0u) { sblk[0] = -1e30; sblk[1] = 0.0; }
 +    barrier();
 +
++    const uint hd4 = pc.hd >> 2u;
 +    for (uint base = 0u; base <= p; base += 256u) {
 +        const uint j = base + tid;
 +        float s = -1e30;
 +        if (j <= p) {
-+            float d = 0.0;
-+            const uint koff = j * kvstride + kvi * pc.hd;
-+            for (uint i = 0u; i < pc.hd; ++i) d += q[qoff + i] * kc[koff + i];
++            float d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
++            const uint koff4 = (j * kvstride + kvi * pc.hd) >> 2u;
++            for (uint i4 = 0u; i4 < hd4; ++i4) {
++                const vec4 qv = q4[(qoff >> 2u) + i4];
++                const vec4 kv = kc4[koff4 + i4];
++                d0 += qv.x * kv.x; d1 += qv.y * kv.y; d2 += qv.z * kv.z; d3 += qv.w * kv.w;
++            }
++            float d = (d0 + d1) + (d2 + d3);
++            for (uint i = hd4 * 4u; i < pc.hd; ++i) {
++                const uint c4 = i & 3u;
++                const float qq = c4 == 0u ? q4[(qoff + i) >> 2u].x : c4 == 1u ? q4[(qoff + i) >> 2u].y : c4 == 2u ? q4[(qoff + i) >> 2u].z : q4[(qoff + i) >> 2u].w;
++                const float kk = c4 == 0u ? kc4[(j * kvstride + kvi * pc.hd + i) >> 2u].x : c4 == 1u ? kc4[(j * kvstride + kvi * pc.hd + i) >> 2u].y : c4 == 2u ? kc4[(j * kvstride + kvi * pc.hd + i) >> 2u].z : kc4[(j * kvstride + kvi * pc.hd + i) >> 2u].w;
++                d += qq * kk;
++            }
 +            s = d * pc.scale;
 +        }
 +        const float bmax = tree_max(s);
@@ -13943,7 +13955,7 @@ index 0000000..ba0d8f2
 +        barrier();
 +        const float m_new = sblk[2];
 +        const float f = exp(sblk[0] - m_new);
-+        acc *= f;
++        acc0 *= f; acc1 *= f; acc2 *= f; acc3 *= f;
 +        float pv = (j <= p) ? exp(s - m_new) : 0.0;
 +        pval[tid] = pv;
 +        barrier();
@@ -13954,19 +13966,27 @@ index 0000000..ba0d8f2
 +        }
 +        barrier();
 +        const uint nblk = min(256u, p + 1u - base);
-+        for (uint jj = 0u; jj < nblk; ++jj) {
-+            acc += pval[jj] * vc[(base + jj) * kvstride + kvi * pc.hd + tid];
++        const uint voff = (kvi * pc.hd + tid);
++        uint jj = 0u;
++        for (; jj + 3u < nblk; jj += 4u) {
++            acc0 += pval[jj]      * vc4[((base + jj)     * kvstride + voff) >> 2u][tid & 3u];
++            acc1 += pval[jj + 1u] * vc4[((base + jj + 1u) * kvstride + voff) >> 2u][tid & 3u];
++            acc2 += pval[jj + 2u] * vc4[((base + jj + 2u) * kvstride + voff) >> 2u][tid & 3u];
++            acc3 += pval[jj + 3u] * vc4[((base + jj + 3u) * kvstride + voff) >> 2u][tid & 3u];
++        }
++        for (; jj < nblk; ++jj) {
++            acc0 += pval[jj] * vc4[((base + jj) * kvstride + voff) >> 2u][tid & 3u];
 +        }
 +        barrier();
 +    }
 +    const float denom = (sblk[1] > 0.0) ? sblk[1] : 1.0;
-+    float res = acc / denom;
++    float res = ((acc0 + acc1) + (acc2 + acc3)) / denom;
 +    res *= 1.0 / (1.0 + exp(-gt[qoff + tid]));
 +    o[qoff + tid] = res;
 +}
 diff --git a/engine/vulkan/shaders/q4/qsa_attn.spv b/engine/vulkan/shaders/q4/qsa_attn.spv
 new file mode 100644
-index 0000000..5ce1731
+index 0000000..9730b63
 Binary files /dev/null and b/engine/vulkan/shaders/q4/qsa_attn.spv differ
 diff --git a/engine/vulkan/shaders/q4/qsa_rope_norm.comp b/engine/vulkan/shaders/q4/qsa_rope_norm.comp
 new file mode 100644
