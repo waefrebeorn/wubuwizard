@@ -1,5 +1,5 @@
 diff --git a/engine/src/inkling2/ink_gguf_loader.h b/engine/src/inkling2/ink_gguf_loader.h
-index 5982bfb..a91543a 100644
+index 5982bfb..9ca7f02 100644
 --- a/engine/src/inkling2/ink_gguf_loader.h
 +++ b/engine/src/inkling2/ink_gguf_loader.h
 @@ -10,6 +10,7 @@
@@ -30,7 +30,75 @@ index 5982bfb..a91543a 100644
  #include "strata/quant/dequant.hpp"
  #include "strata/quant/sk_codecs.hpp"
  
-@@ -324,7 +329,15 @@ struct GgufAdapter {
+@@ -314,6 +319,67 @@ inline bool extract_gguf_tokenizer_json(const std::string& shard0_path, std::str
+     return true;
+ }
+ 
++
++// Parallel memcpy for multi-GB ingest copies (wakeup #51): a serial
++// memcpy into fresh pages runs at ~3.4 GB/s (fault-bound: ~2us per 4K
++// fault); chunked across threads the faults + bandwidth parallelize.
++inline void par_memcpy(uint8_t* dst, const uint8_t* src, size_t n) {
++    unsigned nt = std::thread::hardware_concurrency();
++    if (nt == 0) nt = 1;
++    if (const char* e = std::getenv("STRATA_INGEST_THREADS")) nt = (unsigned)std::max(1, std::atoi(e));
++    nt = std::min<unsigned>(nt, 16);
++    const size_t CH = 64ull << 20;
++    if (nt <= 1 || n < (128ull << 20)) { std::memcpy(dst, src, n); return; }
++    const size_t nch = (n + CH - 1) / CH;
++    std::atomic<size_t> next{0};
++    auto work = [&] {
++        for (;;) {
++            const size_t c = next.fetch_add(1, std::memory_order_relaxed);
++            if (c >= nch) return;
++            const size_t off = c * CH;
++            std::memcpy(dst + off, src + off, std::min(CH, n - off));
++        }
++    };
++    std::vector<std::thread> pool;
++    pool.reserve(nt - 1);
++    for (unsigned t = 1; t < nt; ++t) pool.emplace_back(work);
++    work();
++    for (auto& th : pool) th.join();
++}
++
++
++// Parallel page-touch (wakeup #51): faults fresh pages across threads so
++// a following resize()/memset runs at RAM speed instead of fault speed.
++// Caller must own the range exclusively (no concurrent writers).
++inline void par_touch(uint8_t* dst, size_t n) {
++    unsigned nt = std::thread::hardware_concurrency();
++    if (nt == 0) nt = 1;
++    if (const char* e = std::getenv("STRATA_INGEST_THREADS")) nt = (unsigned)std::max(1, std::atoi(e));
++    nt = std::min<unsigned>(nt, 16);
++    const size_t CH = 64ull << 20;
++    if (nt <= 1 || n < (128ull << 20)) {
++        volatile uint8_t* v = dst;
++        for (size_t i = 0; i < n; i += 4096) v[i] = 0;
++        return;
++    }
++    const size_t nch = (n + CH - 1) / CH;
++    std::atomic<size_t> next{0};
++    auto work = [&] {
++        for (;;) {
++            const size_t c = next.fetch_add(1, std::memory_order_relaxed);
++            if (c >= nch) return;
++            volatile uint8_t* v = dst + c * CH;
++            const size_t m = std::min(CH, n - c * CH);
++            for (size_t i = 0; i < m; i += 4096) v[i] = 0;
++        }
++    };
++    std::vector<std::thread> pool;
++    pool.reserve(nt - 1);
++    for (unsigned t = 1; t < nt; ++t) pool.emplace_back(work);
++    work();
++    for (auto& th : pool) th.join();
++}
++
+ }  // namespace gguf_detail
+ 
+ struct GgufAdapter {
+@@ -324,7 +390,15 @@ struct GgufAdapter {
      bool is_rewrite_layout = false;  // true = llama.cpp master / Unsloth (blk.0.ffn_gate_up_exps.weight)
      bool is_merged_layout = false;   // true = merged mainline (#32694): rewrite names + per-block loop_msg_query & loop_*_ctrl_*
  
@@ -47,7 +115,7 @@ index 5982bfb..a91543a 100644
      std::vector<strata::artifact::StrataExpertEntry> expert_dir;
  
      struct LayerExpertMeta {
-@@ -379,6 +392,8 @@ struct GgufAdapter {
+@@ -379,6 +453,8 @@ struct GgufAdapter {
      bool open_into(const std::string& path, ManifestT& m, std::vector<int>& dir_index_of,
                     std::vector<uint16_t>& vram_load_order, std::string& err,
                     bool keep_tokenizer = false, const std::string& explicit_dspark = "") {
@@ -56,7 +124,7 @@ index 5982bfb..a91543a 100644
          try {
              model = std::make_unique<strata::GgufModel>(strata::GgufModel::open(path));
          } catch (const std::exception& e) {
-@@ -386,8 +401,39 @@ struct GgufAdapter {
+@@ -386,8 +462,39 @@ struct GgufAdapter {
              return false;
          }
  
@@ -96,7 +164,7 @@ index 5982bfb..a91543a 100644
          if (!arch_v || (arch_v->s != "inkling2" && arch_v->s != "inkling2_loop")) {
              err = "GGUF architecture is '" + (arch_v ? arch_v->s : std::string("(missing)")) +
                    "', expected 'inkling2' or 'inkling2_loop'";
-@@ -493,14 +539,72 @@ struct GgufAdapter {
+@@ -493,14 +600,82 @@ struct GgufAdapter {
          }
  
          // 2. Assemble canonical Section 1 trunk tensors from GGUF
@@ -107,21 +175,31 @@ index 5982bfb..a91543a 100644
 +            sec1_frontier_.store(0); sec1_stop_.store(false);
 +        }
 +        std::thread arena_prefault([this] {
++            // Touch pages ONLY at/above the live frontier (per-page check
++            // under the lock): conversion writes always land below the
++            // frontier published by arena_grow, so prefault writes can
++            // never zero a byte conversion already produced. (Wakeup #51
++            // corruption: behind-frontier touches raced parallel writers.)
 +            size_t done = 0;
 +            while (!sec1_stop_.load(std::memory_order_relaxed)) {
-+                std::lock_guard<std::mutex> lk(sec1_mu_);
-+                if (!sec1_buf_) break;
-+                const size_t beyond = sec1_frontier_.load(std::memory_order_relaxed) + (size_t)(256ull << 20);
-+                const size_t target = std::min(beyond, sec1_cap_);
-+                if (done < target) {
-+                    const size_t slab = std::min(target, done + (size_t)(16ull << 20));
++                bool touched = false;
++                {
++                    std::lock_guard<std::mutex> lk(sec1_mu_);
++                    if (!sec1_buf_) break;
++                    const size_t fr = sec1_frontier_.load(std::memory_order_relaxed);
++                    const size_t beyond = fr + (size_t)(256ull << 20);
++                    const size_t target = std::min(beyond, sec1_cap_);
++                    if (done < fr) done = fr;
 +                    volatile uint8_t* vp = sec1_buf_;
-+                    for (size_t i = done; i < slab; i += 4096) vp[i] = 0;
-+                    done = slab;
-+                } else {
-+                    lk.~lock_guard();
-+                    std::this_thread::sleep_for(std::chrono::microseconds(200));
++                    const size_t slab_end = std::min(target, done + (size_t)(16ull << 20));
++                    for (size_t i = done; i < slab_end; i += 4096) {
++                        if (i < sec1_frontier_.load(std::memory_order_relaxed)) { done = i; break; }
++                        vp[i] = 0;
++                        touched = true;
++                        done = i + 4096;
++                    }
 +                }
++                if (!touched) std::this_thread::sleep_for(std::chrono::microseconds(200));
 +            }
 +        });
 +        auto arena_grow = [&](size_t need) {
@@ -173,7 +251,7 @@ index 5982bfb..a91543a 100644
              TInfoT ti;
              ti.name = canon_name;
              ti.fmt = 101; // F_F32
-@@ -511,10 +615,10 @@ struct GgufAdapter {
+@@ -511,10 +686,10 @@ struct GgufAdapter {
          };
  
          auto add_bf16_from_f32 = [&](const std::string& canon_name, const std::vector<float>& vals, const std::vector<int64_t>& shape) {
@@ -187,7 +265,7 @@ index 5982bfb..a91543a 100644
              for (size_t i = 0; i < vals.size(); ++i) dst[i] = f32_to_bf16(vals[i]);
              TInfoT ti;
              ti.name = canon_name;
-@@ -529,23 +633,32 @@ struct GgufAdapter {
+@@ -529,23 +704,32 @@ struct GgufAdapter {
              const strata::TensorInfo* ti = nullptr;
              const uint8_t* ptr = tensor_ptr(*model, gguf_name, ti);
              if (!ti || !ptr) { err = "GGUF: missing tensor " + gguf_name; return false; }
@@ -230,7 +308,7 @@ index 5982bfb..a91543a 100644
                  }
              }
              TInfoT out_ti;
-@@ -567,26 +680,39 @@ struct GgufAdapter {
+@@ -567,26 +751,39 @@ struct GgufAdapter {
              const size_t rbs = gguf_detail::gguf_row_bytes(ti->type, cols);
              if (rbs == 0) { err = "GGUF: unsupported dense type " + std::string(ti->type_name()) + " for " + gguf_name; return false; }
              const size_t nb = static_cast<size_t>(n_pad) * 4u + static_cast<size_t>(n_pad) * static_cast<size_t>(cols);
@@ -289,7 +367,7 @@ index 5982bfb..a91543a 100644
              }
              TInfoT out_ti;
              out_ti.name = canon_name;
-@@ -614,22 +740,28 @@ struct GgufAdapter {
+@@ -614,22 +811,28 @@ struct GgufAdapter {
              const size_t nblk = static_cast<size_t>(cols / 32);
              const size_t nr = static_cast<size_t>(rows);
              const size_t nb = nr * nblk * 2 + nr * static_cast<size_t>(cols);
@@ -328,7 +406,7 @@ index 5982bfb..a91543a 100644
              }
              TInfoT out_ti;
              out_ti.name = canon_name;
-@@ -683,6 +815,7 @@ struct GgufAdapter {
+@@ -683,6 +886,7 @@ struct GgufAdapter {
          } else if (!copy_mat_bf16("token_embd.weight", "model.llm.embed.weight", c.vocab_padded, D)) {
              return false;
          }
@@ -336,7 +414,7 @@ index 5982bfb..a91543a 100644
          if (!copy_vec_f32("token_embd_norm.weight", "model.llm.embed_norm.weight", {D})) return false;
          if (compact_trunk) {
              // unembed -> FMT_Q8ROW (rows past the unpadded vocab are zero), the layout the runner's Q8_ROW unembed and argmax kernels read
-@@ -726,7 +859,7 @@ struct GgufAdapter {
+@@ -726,7 +930,7 @@ struct GgufAdapter {
          // Helper: load a ShortConv weight [C, 4] (lag 3..0) into raw unfolded canonical convention
          auto load_raw_conv = [&](const std::string& gname, int C, bool dynamic, std::vector<float>& out) -> bool {
              if (!read_tensor_f32(*model, gname, out, err)) return false;
@@ -345,7 +423,7 @@ index 5982bfb..a91543a 100644
                  // PR #32187 folded residual + output scale into the weight; unfold to match canonical .strata/HF!
                  const float inv_sc = std::sqrt(static_cast<float>((dynamic ? 2 : 1) * c.sconv_k + 1));
                  for (int ch = 0; ch < C; ++ch) {
-@@ -828,7 +961,7 @@ struct GgufAdapter {
+@@ -828,7 +1032,7 @@ struct GgufAdapter {
                      std::vector<float> kd, vd;
                      if (!read_tensor_f32(*model, nm(b, "shortconv_k_dyn.weight"), kd, err)) return false;
                      if (!read_tensor_f32(*model, nm(b, "shortconv_v_dyn.weight"), vd, err)) return false;
@@ -354,7 +432,7 @@ index 5982bfb..a91543a 100644
                          // PR #32187 pre-multiplied dyn_proj by 1/sqrt(9) = 1/3; canonical unfolds by * 3.0!
                          for (float& x : kd) x *= 3.0f;
                          for (float& x : vd) x *= 3.0f;
-@@ -860,10 +993,11 @@ struct GgufAdapter {
+@@ -860,10 +1064,11 @@ struct GgufAdapter {
              }
          }
  
@@ -367,7 +445,7 @@ index 5982bfb..a91543a 100644
          if (dspark_file.empty()) {
              const size_t sep = path.find_last_of("/\\");
              const std::string dir_path = (sep != std::string::npos) ? path.substr(0, sep) : ".";
-@@ -893,7 +1027,7 @@ struct GgufAdapter {
+@@ -893,7 +1098,7 @@ struct GgufAdapter {
                  for (const auto& kv : dspark_st.st.tensors) {
                      int wfmt = detail::st_dtype_to_wfmt(kv.second.dtype);
                      if (wfmt < 0) continue;
@@ -376,7 +454,7 @@ index 5982bfb..a91543a 100644
                      size_t nb = static_cast<size_t>(kv.second.end - kv.second.begin);
                      // norm weights, biases and fuse_weight are read as F32 by the drafter (the GGUF drafter path widens them too)
                      const bool widen = strata::core::ink_dspark_wants_f32(kv.first, kv.second.shape.size(), wfmt);
-@@ -901,13 +1035,13 @@ struct GgufAdapter {
+@@ -901,13 +1106,13 @@ struct GgufAdapter {
                          std::vector<uint8_t> narrow(nb);
                          if (!detail::read_slice_from_file(dspark_st.path, dspark_st.st.data_start + kv.second.begin,
                                                            narrow.data(), nb, err)) return false;
@@ -394,7 +472,7 @@ index 5982bfb..a91543a 100644
                      }
                      TInfoT ti;
                      ti.name = strata::core::ink_dspark_name(kv.first);
-@@ -934,7 +1068,7 @@ struct GgufAdapter {
+@@ -934,7 +1139,7 @@ struct GgufAdapter {
                          std::string cn = map_dspark_name(t.name);
                          std::vector<int64_t> sh;
                          for (auto it = t.shape.rbegin(); it != t.shape.rend(); ++it) sh.push_back(static_cast<int64_t>(*it));
@@ -403,7 +481,7 @@ index 5982bfb..a91543a 100644
                          size_t nb = v.size() * sizeof(uint16_t);
                          bool keep_f32 = (sh.size() <= 1 || cn == "fuse_weight" || cn.find("norm") != std::string::npos || cn.find("bias") != std::string::npos);
                          TInfoT ti;
-@@ -944,12 +1078,12 @@ struct GgufAdapter {
+@@ -944,12 +1149,12 @@ struct GgufAdapter {
                          ti.off = off;
                          if (keep_f32) {
                              nb = v.size() * sizeof(float);
@@ -420,7 +498,7 @@ index 5982bfb..a91543a 100644
                              for (size_t k = 0; k < v.size(); ++k) dst[k] = f32_to_bf16(v[k]);
                              ti.fmt = 102;
                          }
-@@ -971,7 +1105,7 @@ struct GgufAdapter {
+@@ -971,7 +1176,7 @@ struct GgufAdapter {
                      m.dspark.present = false;
                      has_dspark_st = false;
                      dspark_gguf.reset();
@@ -429,7 +507,7 @@ index 5982bfb..a91543a 100644
                  }
              }
          }
-@@ -988,6 +1122,9 @@ struct GgufAdapter {
+@@ -988,6 +1193,9 @@ struct GgufAdapter {
                  if (t.name.find("_exps") == std::string::npos)
                      strata::core::release_mapped_pages(model->shard(si).tensor_data(t), static_cast<size_t>(strata::tensor_payload_bytes(t)));
  
@@ -439,16 +517,19 @@ index 5982bfb..a91543a 100644
          // 4. Index routed experts (NVFP4 -> lossless SF4 code_id=15; all other GGUF quants -> lossless GGUF_RAW code_id=20!)
          layers.assign(c.n_phys, LayerExpertMeta{});
          expert_dir.clear();
-@@ -1102,7 +1239,7 @@ struct GgufAdapter {
+@@ -1102,7 +1310,10 @@ struct GgufAdapter {
      }
  
      bool read_section1(std::vector<uint8_t>& out, std::string&) const {
 -        out = sec1_arena;
-+        out.assign(sec1_buf_, sec1_buf_ + sec1_len_);
++        out.reserve(sec1_len_);
++        gguf_detail::par_touch(out.data(), sec1_len_);  // resize fill then runs memset-speed
++        out.resize(sec1_len_);
++        if (sec1_len_) gguf_detail::par_memcpy(out.data(), sec1_buf_, sec1_len_);
          return true;
      }
  
-@@ -1166,7 +1303,7 @@ struct GgufAdapter {
+@@ -1166,7 +1377,7 @@ struct GgufAdapter {
          hdr.magic = 0x47475546u;
          hdr.gu_type = lm.gu_type;
          hdr.dn_type = lm.dn_type;
@@ -2205,7 +2286,7 @@ index 0fadd77..1dbb293 100644
              st.compute_logits = true;
              int32_t tok = 0;
 diff --git a/engine/src/inkling2/vulkan/ink_vk_common.h b/engine/src/inkling2/vulkan/ink_vk_common.h
-index 994045e..90679db 100644
+index 994045e..d251219 100644
 --- a/engine/src/inkling2/vulkan/ink_vk_common.h
 +++ b/engine/src/inkling2/vulkan/ink_vk_common.h
 @@ -60,7 +60,7 @@ inline bool gguf_type_has_vulkan_kernel(uint32_t t) noexcept {
@@ -2718,7 +2799,14 @@ index 994045e..90679db 100644
                  0,
              };
              cur_exp_off += ((uint64_t)ent.body_bytes + 63ull) & ~63ull;
-@@ -766,6 +1081,7 @@ struct InkVulkanModel {
+@@ -761,11 +1076,13 @@ struct InkVulkanModel {
+             return false;
+         }
+         base = static_cast<uint8_t*>(m);
++        ::madvise(m, map_len, MADV_HUGEPAGE);  // wakeup #51: 2MB folds cut fault tax (Strata #3321)
+         if (!sec1.empty()) {
+-            std::memcpy(base + sec1_off, sec1.data(), sec1.size());
++            ink2::gguf_detail::par_memcpy(base + sec1_off, sec1.data(), sec1.size());
          }
          sec1.clear();
          sec1.shrink_to_fit();
@@ -2726,7 +2814,7 @@ index 994045e..90679db 100644
  
          // 4. Stream native lossless GGUF_RAW (or transcode exotic quants) in parallel directly into base + sec4_off
          const int n_threads = ink2::transcode::default_transcode_threads();
-@@ -793,10 +1109,32 @@ struct InkVulkanModel {
+@@ -793,10 +1110,32 @@ struct InkVulkanModel {
              plan_body_bytes[gid] = body.size();
              return true;
          }, err);
