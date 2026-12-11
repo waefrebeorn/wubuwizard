@@ -40,7 +40,7 @@ int wubu_gdn_prep(const float *qkvz, const float *conv_w, float *conv_state,
         /* ssm_conv1d is ne0 = d_conv, ne1 = conv_dim (measured: [4, 8192]), so the weight for (channel c, tap t) is at
          * t + d_conv*c -- NOT t*conv_dim + c. The old index read a different channel's tap, which is why v_pre came back
          * 35% off the reference while q/k still had unit norm (L2 normalisation hides a wrong direction). */
-        for (int t = 0; t < ns; ++t) acc += conv_w[(size_t) c * d_conv + t] * conv_state[(size_t) c * ns + t];
+        for (int t = 0; t < ns; ++t) acc += conv_w[(size_t) c * d_conv + t] * conv_state[(size_t) t * conv_dim + c];
         acc += conv_w[(size_t) c * d_conv + ns] * qkvz[c];
         const float y = gp_silu(acc);
         if (c < key_dim) q_out[c] = y;
@@ -79,8 +79,8 @@ int wubu_gdn_prep_ref(const float *qkvz, const float *conv_w, float *conv_state,
     for (int c = 0; c < conv_dim; ++c) {
         double acc = 0.0;
         for (int t = 0; t < ns; ++t)
-            acc += (double) conv_w[(size_t) t * conv_dim + c] * (double) conv_state[(size_t) t * conv_dim + c];
-        acc += (double) conv_w[(size_t) ns * conv_dim + c] * (double) qkvz[c];
+            acc += (double) conv_w[(size_t) c * d_conv + t] * (double) conv_state[(size_t) t * conv_dim + c];
+        acc += (double) conv_w[(size_t) c * d_conv + ns] * (double) qkvz[c];
         const float y = (float) (acc / (1.0 + exp(-acc)));
         if (c < key_dim) q_out[c] = y;
         else if (c < 2 * key_dim) k_out[c - key_dim] = y;
