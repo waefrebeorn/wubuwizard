@@ -8786,6 +8786,25 @@ diff --git a/engine/vulkan/shaders/q4/f32_mv.spv b/engine/vulkan/shaders/q4/f32_
 new file mode 100644
 index 0000000..80f9ef1
 Binary files /dev/null and b/engine/vulkan/shaders/q4/f32_mv.spv differ
+diff --git a/engine/vulkan/shaders/q4/fill_zero.comp b/engine/vulkan/shaders/q4/fill_zero.comp
+new file mode 100644
+index 0000000..934a5bd
+--- /dev/null
++++ b/engine/vulkan/shaders/q4/fill_zero.comp
+@@ -0,0 +1,9 @@
++// fill_zero.comp - buf[0..4n) = 0 (uvec4 stores). Push {n4}.
++#version 450
++layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
++layout(set = 0, binding = 0) buffer B { uvec4 buf[]; };
++layout(push_constant) uniform PC { uint n4; } pc;
++void main() {
++    uint i = gl_GlobalInvocationID.x;
++    if (i < pc.n4) buf[i] = uvec4(0u);
++}
+diff --git a/engine/vulkan/shaders/q4/fill_zero.spv b/engine/vulkan/shaders/q4/fill_zero.spv
+new file mode 100644
+index 0000000..d4ce6fe
+Binary files /dev/null and b/engine/vulkan/shaders/q4/fill_zero.spv differ
 diff --git a/engine/vulkan/shaders/q4/gather_idx_rows.comp b/engine/vulkan/shaders/q4/gather_idx_rows.comp
 new file mode 100644
 index 0000000..13e83e2
@@ -9265,10 +9284,10 @@ index 0000000..59bdce4
 Binary files /dev/null and b/engine/vulkan/shaders/q4/hc_silu_split.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2s_gemm.comp b/engine/vulkan/shaders/q4/iq2s_gemm.comp
 new file mode 100644
-index 0000000..61b9e96
+index 0000000..c5e6538
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/iq2s_gemm.comp
-@@ -0,0 +1,647 @@
+@@ -0,0 +1,653 @@
 +// iq2s_gemm.comp - grouped expert GEMM: grid.z = expert group (GTAB expert,start,rows16).
 +// Y[start..start+rows16][N] = A[start..][K] @ W_expert^T for all groups in ONE dispatch.
 +// BM16 x BN128 x BK32, WG256 = 8 subgroups along N. B dequantized to int8 in BSCR (k-major),
@@ -9812,12 +9831,17 @@ index 0000000..61b9e96
 +uint rdbyte(uint byteidx) {
 +    return (w4[byteidx >> 4u][(byteidx >> 2u) & 3u] >> ((byteidx & 3u) * 8u)) & 0xFFu;
 +}
++uint word_at(uint byteidx) {  // byteidx multiple of 4
++    return w4[byteidx >> 4u][(byteidx >> 2u) & 3u];
++}
 +uint get32(uint byteoff) {
-+    return rdbyte(byteoff) | (rdbyte(byteoff + 1u) << 8u) | (rdbyte(byteoff + 2u) << 16u) | (rdbyte(byteoff + 3u) << 24u);
++    const uint base = byteoff & ~3u;
++    const uint sh = (byteoff & 3u) * 8u;
++    const uint w0 = word_at(base);
++    return sh == 0u ? w0 : ((w0 >> sh) | (word_at(base + 4u) << (32u - sh)));
 +}
 +float half_at(uint byteidx) {
-+    uint word = rdbyte(byteidx) | (rdbyte(byteidx + 1u) << 8u);
-+    return unpackHalf2x16(word).x;
++    return unpackHalf2x16(get32(byteidx) & 0xFFFFu).x;
 +}
 +
 +void main() {
@@ -9827,6 +9851,7 @@ index 0000000..61b9e96
 +    const uint grp_e = gtab[gl_WorkGroupID.z].x;
 +    const uint arow = gtab[gl_WorkGroupID.z].y;
 +    const uint rows16 = gtab[gl_WorkGroupID.z].z;
++    if (rows16 == 0u) return;
 +    const uint nb = pc.K >> 8u;
 +    const uint ng = pc.K >> 5u;
 +    const uint gxmax = (pc.N + 127u) >> 7u;
@@ -9918,7 +9943,7 @@ index 0000000..61b9e96
 +}
 diff --git a/engine/vulkan/shaders/q4/iq2s_gemm.spv b/engine/vulkan/shaders/q4/iq2s_gemm.spv
 new file mode 100644
-index 0000000..0095286
+index 0000000..447a5b1
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2s_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2s_mv.comp b/engine/vulkan/shaders/q4/iq2s_mv.comp
 new file mode 100644
@@ -10547,10 +10572,10 @@ index 0000000..4f6272e
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2s_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2xs_gemm.comp b/engine/vulkan/shaders/q4/iq2xs_gemm.comp
 new file mode 100644
-index 0000000..e8998fc
+index 0000000..e7ab185
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/iq2xs_gemm.comp
-@@ -0,0 +1,403 @@
+@@ -0,0 +1,409 @@
 +// iq2xs_gemm.comp - grouped expert GEMM: grid.z = expert group (GTAB expert,start,rows16).
 +// Y[start..start+rows16][N] = A[start..][K] @ W_expert^T for all groups in ONE dispatch.
 +// BM16 x BN128 x BK32, WG256 = 8 subgroups along N. B dequantized to int8 in BSCR (k-major),
@@ -10848,12 +10873,17 @@ index 0000000..e8998fc
 +uint rdbyte(uint byteidx) {
 +    return (w4[byteidx >> 4u][(byteidx >> 2u) & 3u] >> ((byteidx & 3u) * 8u)) & 0xFFu;
 +}
++uint word_at(uint byteidx) {  // byteidx multiple of 4
++    return w4[byteidx >> 4u][(byteidx >> 2u) & 3u];
++}
 +uint get32(uint byteoff) {
-+    return rdbyte(byteoff) | (rdbyte(byteoff + 1u) << 8u) | (rdbyte(byteoff + 2u) << 16u) | (rdbyte(byteoff + 3u) << 24u);
++    const uint base = byteoff & ~3u;
++    const uint sh = (byteoff & 3u) * 8u;
++    const uint w0 = word_at(base);
++    return sh == 0u ? w0 : ((w0 >> sh) | (word_at(base + 4u) << (32u - sh)));
 +}
 +float half_at(uint byteidx) {
-+    uint word = rdbyte(byteidx) | (rdbyte(byteidx + 1u) << 8u);
-+    return unpackHalf2x16(word).x;
++    return unpackHalf2x16(get32(byteidx) & 0xFFFFu).x;
 +}
 +
 +void main() {
@@ -10863,6 +10893,7 @@ index 0000000..e8998fc
 +    const uint grp_e = gtab[gl_WorkGroupID.z].x;
 +    const uint arow = gtab[gl_WorkGroupID.z].y;
 +    const uint rows16 = gtab[gl_WorkGroupID.z].z;
++    if (rows16 == 0u) return;
 +    const uint nb = pc.K >> 8u;
 +    const uint ng = pc.K >> 5u;
 +    const uint gxmax = (pc.N + 127u) >> 7u;
@@ -10956,7 +10987,7 @@ index 0000000..e8998fc
 +}
 diff --git a/engine/vulkan/shaders/q4/iq2xs_gemm.spv b/engine/vulkan/shaders/q4/iq2xs_gemm.spv
 new file mode 100644
-index 0000000..4f71970
+index 0000000..d9974ab
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2xs_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2xs_mv.comp b/engine/vulkan/shaders/q4/iq2xs_mv.comp
 new file mode 100644
@@ -11340,10 +11371,10 @@ index 0000000..c989a5c
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2xs_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2xxs_gemm.comp b/engine/vulkan/shaders/q4/iq2xxs_gemm.comp
 new file mode 100644
-index 0000000..5d92764
+index 0000000..ba7eb39
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/iq2xxs_gemm.comp
-@@ -0,0 +1,251 @@
+@@ -0,0 +1,257 @@
 +// iq2xxs_gemm.comp - grouped expert GEMM: grid.z = expert group (GTAB expert,start,rows16).
 +// Y[start..start+rows16][N] = A[start..][K] @ W_expert^T for all groups in ONE dispatch.
 +// BM16 x BN128 x BK32, WG256 = 8 subgroups along N. B dequantized to int8 in BSCR (k-major),
@@ -11513,12 +11544,17 @@ index 0000000..5d92764
 +uint rdbyte(uint byteidx) {
 +    return (w4[byteidx >> 4u][(byteidx >> 2u) & 3u] >> ((byteidx & 3u) * 8u)) & 0xFFu;
 +}
++uint word_at(uint byteidx) {  // byteidx multiple of 4
++    return w4[byteidx >> 4u][(byteidx >> 2u) & 3u];
++}
 +uint get32(uint byteoff) {
-+    return rdbyte(byteoff) | (rdbyte(byteoff + 1u) << 8u) | (rdbyte(byteoff + 2u) << 16u) | (rdbyte(byteoff + 3u) << 24u);
++    const uint base = byteoff & ~3u;
++    const uint sh = (byteoff & 3u) * 8u;
++    const uint w0 = word_at(base);
++    return sh == 0u ? w0 : ((w0 >> sh) | (word_at(base + 4u) << (32u - sh)));
 +}
 +float half_at(uint byteidx) {
-+    uint word = rdbyte(byteidx) | (rdbyte(byteidx + 1u) << 8u);
-+    return unpackHalf2x16(word).x;
++    return unpackHalf2x16(get32(byteidx) & 0xFFFFu).x;
 +}
 +
 +void main() {
@@ -11528,6 +11564,7 @@ index 0000000..5d92764
 +    const uint grp_e = gtab[gl_WorkGroupID.z].x;
 +    const uint arow = gtab[gl_WorkGroupID.z].y;
 +    const uint rows16 = gtab[gl_WorkGroupID.z].z;
++    if (rows16 == 0u) return;
 +    const uint nb = pc.K >> 8u;
 +    const uint ng = pc.K >> 5u;
 +    const uint gxmax = (pc.N + 127u) >> 7u;
@@ -11597,7 +11634,7 @@ index 0000000..5d92764
 +}
 diff --git a/engine/vulkan/shaders/q4/iq2xxs_gemm.spv b/engine/vulkan/shaders/q4/iq2xxs_gemm.spv
 new file mode 100644
-index 0000000..94d1d98
+index 0000000..f251f69
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2xxs_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2xxs_mv.comp b/engine/vulkan/shaders/q4/iq2xxs_mv.comp
 new file mode 100644
@@ -11854,10 +11891,10 @@ index 0000000..7728c70
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2xxs_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq3xxs_gemm.comp b/engine/vulkan/shaders/q4/iq3xxs_gemm.comp
 new file mode 100644
-index 0000000..f2cd692
+index 0000000..d38f00b
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/iq3xxs_gemm.comp
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,193 @@
 +// iq3xxs_gemm.comp - grouped expert GEMM: grid.z = expert group (GTAB expert,start,rows16).
 +// Y[start..start+rows16][N] = A[start..][K] @ W_expert^T for all groups in ONE dispatch.
 +// BM16 x BN128 x BK32, WG256 = 8 subgroups along N. B dequantized to int8 in BSCR (k-major),
@@ -11961,12 +11998,17 @@ index 0000000..f2cd692
 +uint rdbyte(uint byteidx) {
 +    return (w4[byteidx >> 4u][(byteidx >> 2u) & 3u] >> ((byteidx & 3u) * 8u)) & 0xFFu;
 +}
++uint word_at(uint byteidx) {  // byteidx multiple of 4
++    return w4[byteidx >> 4u][(byteidx >> 2u) & 3u];
++}
 +uint get32(uint byteoff) {
-+    return rdbyte(byteoff) | (rdbyte(byteoff + 1u) << 8u) | (rdbyte(byteoff + 2u) << 16u) | (rdbyte(byteoff + 3u) << 24u);
++    const uint base = byteoff & ~3u;
++    const uint sh = (byteoff & 3u) * 8u;
++    const uint w0 = word_at(base);
++    return sh == 0u ? w0 : ((w0 >> sh) | (word_at(base + 4u) << (32u - sh)));
 +}
 +float half_at(uint byteidx) {
-+    uint word = rdbyte(byteidx) | (rdbyte(byteidx + 1u) << 8u);
-+    return unpackHalf2x16(word).x;
++    return unpackHalf2x16(get32(byteidx) & 0xFFFFu).x;
 +}
 +
 +void main() {
@@ -11976,6 +12018,7 @@ index 0000000..f2cd692
 +    const uint grp_e = gtab[gl_WorkGroupID.z].x;
 +    const uint arow = gtab[gl_WorkGroupID.z].y;
 +    const uint rows16 = gtab[gl_WorkGroupID.z].z;
++    if (rows16 == 0u) return;
 +    const uint nb = pc.K >> 8u;
 +    const uint ng = pc.K >> 5u;
 +    const uint gxmax = (pc.N + 127u) >> 7u;
@@ -12047,7 +12090,7 @@ index 0000000..f2cd692
 +}
 diff --git a/engine/vulkan/shaders/q4/iq3xxs_gemm.spv b/engine/vulkan/shaders/q4/iq3xxs_gemm.spv
 new file mode 100644
-index 0000000..6c77200
+index 0000000..908bf09
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq3xxs_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq3xxs_mv.comp b/engine/vulkan/shaders/q4/iq3xxs_mv.comp
 new file mode 100644
@@ -13758,6 +13801,123 @@ diff --git a/engine/vulkan/shaders/q4/silu_mul.spv b/engine/vulkan/shaders/q4/si
 new file mode 100644
 index 0000000..9255772
 Binary files /dev/null and b/engine/vulkan/shaders/q4/silu_mul.spv differ
+diff --git a/engine/vulkan/shaders/q4/sort_hist.comp b/engine/vulkan/shaders/q4/sort_hist.comp
+new file mode 100644
+index 0000000..9ce28d7
+--- /dev/null
++++ b/engine/vulkan/shaders/q4/sort_hist.comp
+@@ -0,0 +1,11 @@
++// sort_hist.comp - CNT[idx[p]]++ for p<np (expert ids < 256 by construction).
++#version 450
++#extension GL_EXT_shader_atomic_int : enable
++layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
++layout(set = 0, binding = 0) readonly buffer IDX { uint idx[]; };
++layout(set = 0, binding = 1) buffer CNT { uint cnt[]; };
++layout(push_constant) uniform PC { uint np; } pc;
++void main() {
++    uint p = gl_GlobalInvocationID.x;
++    if (p < pc.np) atomicAdd(cnt[idx[p]], 1u);
++}
+diff --git a/engine/vulkan/shaders/q4/sort_hist.spv b/engine/vulkan/shaders/q4/sort_hist.spv
+new file mode 100644
+index 0000000..95fb016
+Binary files /dev/null and b/engine/vulkan/shaders/q4/sort_hist.spv differ
+diff --git a/engine/vulkan/shaders/q4/sort_pad.comp b/engine/vulkan/shaders/q4/sort_pad.comp
+new file mode 100644
+index 0000000..be08a25
+--- /dev/null
++++ b/engine/vulkan/shaders/q4/sort_pad.comp
+@@ -0,0 +1,26 @@
++// sort_pad.comp - single WG: per-expert pad gaps + tail [nmeta0, bound).
++#version 450
++layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
++layout(set = 0, binding = 0) readonly buffer CNT { uint cnt[]; };
++layout(set = 0, binding = 1) readonly buffer PST { uint pst[]; };
++layout(set = 0, binding = 2) buffer TOK { uint tok[]; };
++layout(set = 0, binding = 3) buffer OSC { uint osc[]; };
++layout(set = 0, binding = 4) buffer EORD { uint eord[]; };
++layout(set = 0, binding = 5) readonly buffer NMETA { uint nmeta[]; };
++layout(push_constant) uniform PC { uint bound; } pc;
++void main() {
++    const uint t = gl_LocalInvocationID.x;
++    if (t < 256u) {
++        const uint c = cnt[t];
++        const uint s = pst[t];
++        const uint tk = c != 0u ? tok[s] : 0u;
++        for (uint p = s + c; p < s + ((c + 15u) & ~15u); ++p) {
++            eord[p] = t; osc[p] = 0xFFFFFFFFu; tok[p] = tk;
++        }
++    }
++    barrier();
++    const uint n0 = nmeta[0];
++    for (uint p = t; p < pc.bound; p += 256u) {
++        if (p >= n0) { eord[p] = 0u; osc[p] = 0xFFFFFFFFu; tok[p] = 0u; }
++    }
++}
+diff --git a/engine/vulkan/shaders/q4/sort_pad.spv b/engine/vulkan/shaders/q4/sort_pad.spv
+new file mode 100644
+index 0000000..046152b
+Binary files /dev/null and b/engine/vulkan/shaders/q4/sort_pad.spv differ
+diff --git a/engine/vulkan/shaders/q4/sort_scan.comp b/engine/vulkan/shaders/q4/sort_scan.comp
+new file mode 100644
+index 0000000..90d4118
+--- /dev/null
++++ b/engine/vulkan/shaders/q4/sort_scan.comp
+@@ -0,0 +1,23 @@
++// sort_scan.comp - single WG: thread 0 computes padded starts (CUR/PST),
++// GTAB slice entries {expert,start,rows16<=16}, NMETA {np_pad, nent}.
++#version 450
++layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
++layout(set = 0, binding = 0) readonly buffer CNT { uint cnt[]; };
++layout(set = 0, binding = 1) buffer CUR { uint cur[]; };
++layout(set = 0, binding = 2) buffer PST { uint pst[]; };
++layout(set = 0, binding = 3) buffer GTAB { uvec4 gtab[]; };
++layout(set = 0, binding = 4) buffer NMETA { uint nmeta[]; };
++void main() {
++    if (gl_LocalInvocationID.x != 0u) return;
++    uint pos = 0u, nent = 0u;
++    for (uint e = 0u; e < 256u; ++e) {
++        pst[e] = pos; cur[e] = pos;
++        const uint c = cnt[e];
++        for (uint off = 0u; off < c; off += 16u) {
++            uint rows = c - off; if (rows > 16u) rows = 16u;
++            gtab[nent] = uvec4(e, pos + off, rows, 0u); ++nent;
++        }
++        pos += c != 0u ? ((c + 15u) & ~15u) : 0u;
++    }
++    nmeta[0] = pos; nmeta[1] = nent;
++}
+diff --git a/engine/vulkan/shaders/q4/sort_scan.spv b/engine/vulkan/shaders/q4/sort_scan.spv
+new file mode 100644
+index 0000000..31b22df
+Binary files /dev/null and b/engine/vulkan/shaders/q4/sort_scan.spv differ
+diff --git a/engine/vulkan/shaders/q4/sort_scatter.comp b/engine/vulkan/shaders/q4/sort_scatter.comp
+new file mode 100644
+index 0000000..36baf7b
+--- /dev/null
++++ b/engine/vulkan/shaders/q4/sort_scatter.comp
+@@ -0,0 +1,17 @@
++// sort_scatter.comp - pos = atomicAdd(CUR+expert); EORD/OSC/TOK[pos] = ...
++#version 450
++#extension GL_EXT_shader_atomic_int : enable
++layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
++layout(set = 0, binding = 0) readonly buffer IDX { uint idx[]; };
++layout(set = 0, binding = 1) buffer CUR { uint cur[]; };
++layout(set = 0, binding = 2) buffer EORD { uint eord[]; };
++layout(set = 0, binding = 3) buffer OSC { uint osc[]; };
++layout(set = 0, binding = 4) buffer TOK { uint tok[]; };
++layout(push_constant) uniform PC { uint np; uint kuse; } pc;
++void main() {
++    uint p = gl_GlobalInvocationID.x;
++    if (p >= pc.np) return;
++    const uint e = idx[p];
++    const uint pos = atomicAdd(cur[e], 1u);
++    eord[pos] = e; osc[pos] = p; tok[pos] = p / pc.kuse;
++}
+diff --git a/engine/vulkan/shaders/q4/sort_scatter.spv b/engine/vulkan/shaders/q4/sort_scatter.spv
+new file mode 100644
+index 0000000..73d5109
+Binary files /dev/null and b/engine/vulkan/shaders/q4/sort_scatter.spv differ
 diff --git a/engine/vulkan/shaders/q4/wacc.comp b/engine/vulkan/shaders/q4/wacc.comp
 new file mode 100644
 index 0000000..5cfefe8
@@ -14006,10 +14166,10 @@ index 0000000..7d08eff
 +}  // namespace q4gguf
 diff --git a/engine/vulkan/src/q4_runner.cpp b/engine/vulkan/src/q4_runner.cpp
 new file mode 100644
-index 0000000..dde482b
+index 0000000..d174395
 --- /dev/null
 +++ b/engine/vulkan/src/q4_runner.cpp
-@@ -0,0 +1,1119 @@
+@@ -0,0 +1,1109 @@
 +// q4_runner.cpp - tape order per wubu_qwen4_layer.c:
 +//   embed broadcast -> [PLE if L1] -> per layer:
 +//     hc_mix(attn) -> GDN block | QSA block -> hc_combine(attn inject)
@@ -14167,13 +14327,13 @@ index 0000000..dde482b
 +                           "gdn_prep_l2.comp", "gdn_step.comp", "gdn_norm_gate.comp", "qsa_rope_norm.comp",
 +                           "qsa_split.comp", "qsa_attn.comp", "kv_store.comp", "moe_route.comp", "silu_mul.comp",
 +                           "wacc.comp", "dot1_sig.comp", "ple_gate.comp", "ple_bcast.comp", "ple_conv.comp", "f32_mv.comp",
-+                           "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_idx_rows.comp", "scatter_rows.comp", "q5_gemm.comp", "argmax_rows.comp", "iq2xxs_gemm.comp", "iq2xs_gemm.comp", "iq2s_gemm.comp", "iq3xxs_gemm.comp", "bf16_gemm.comp"});
++                           "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_idx_rows.comp", "scatter_rows.comp", "q5_gemm.comp", "argmax_rows.comp", "iq2xxs_gemm.comp", "iq2xs_gemm.comp", "iq2s_gemm.comp", "iq3xxs_gemm.comp", "bf16_gemm.comp", "fill_zero.comp", "sort_hist.comp", "sort_scan.comp", "sort_scatter.comp", "sort_pad.comp"});
 +    const char* names[] = {"q4k_mv", "q6k_mv", "q8_0_mv", "iq2xxs_mv", "iq2xs_mv", "iq2s_mv", "iq3xxs_mv",
 +                           "bf16_mv", "iq4nl_embed", "q5k_logits", "argmax_reduce", "hc_norm_gamma",
 +                           "hc_silu_split", "hc_mix_collapse", "hc_combine", "gdn_prep_conv", "gdn_prep_shift",
 +                           "gdn_prep_l2", "gdn_step", "gdn_norm_gate", "qsa_rope_norm", "qsa_split", "qsa_attn",
 +                           "kv_store", "moe_route", "silu_mul", "wacc", "dot1_sig", "ple_gate", "ple_bcast", "ple_conv", "f32_mv",
-+                           "q8_act", "q4k_gemm", "q8_gemm", "q6_gemm", "gather_idx_rows", "scatter_rows", "q5_gemm", "argmax_rows", "iq2xxs_gemm", "iq2xs_gemm", "iq2s_gemm", "iq3xxs_gemm", "bf16_gemm"};
++                           "q8_act", "q4k_gemm", "q8_gemm", "q6_gemm", "gather_idx_rows", "scatter_rows", "q5_gemm", "argmax_rows", "iq2xxs_gemm", "iq2xs_gemm", "iq2s_gemm", "iq3xxs_gemm", "bf16_gemm", "fill_zero", "sort_hist", "sort_scan", "sort_scatter", "sort_pad"};
 +    for (auto* n : names) pipe[n] = ctx.pipeline(lib, n);
 +
 +    auto A = [&](size_t floats) { return ctx.alloc(floats * 4); };
@@ -14717,6 +14877,7 @@ index 0000000..dde482b
 +        pf_edn2 = A((size_t)(M * KUSE + 4096) * NE * 4);  // expert-major dn rows before scatter
 +        pf_Ae = A((size_t)(M * KUSE + 4096) * NE); pf_SXe = A((size_t)(M * KUSE + 4096) * (NE / 32) * 4);
 +        pf_gtab = A(4096 * 16);
++        pf_cnt = A(1024); pf_cur = A(1024); pf_pst = A(1024); pf_nmeta = A(16);
 +        pf_A = ctx.alloc((size_t)Mp * 8192); pf_SX = ctx.alloc((size_t)Mp * 256 * 4); pf_SUM = ctx.alloc((size_t)Mp * 256 * 4);
 +        std::memset(pf_A.ptr, 0, pf_A.bytes);
 +        std::memset(pf_SX.ptr, 0, pf_SX.bytes);
@@ -14950,10 +15111,10 @@ index 0000000..dde482b
 +        {   vk::Dispatch d; d.p = &pipe["moe_route"];
 +            d.args = {vk::Arg::B(pf_logits), vk::Arg::B(pf_idx), vk::Arg::B(pf_wsel), vk::Arg::V(NEXP), vk::Arg::V(KUSE)};
 +            d.grid[0] = 1; d.grid[2] = M; d.tg[0] = 256; run1(d); }
-+        flushsync();  // host reads all idx/wsel; pf_block zeroed below on idle GPU
++        {   vk::Dispatch d; d.p = &pipe["fill_zero"];  // pf_block wacc accumulator zero (leg59: GPU, no sync)
++            d.args = {vk::Arg::B(pf_block), vk::Arg::V(M * NE / 4)};
++            d.grid[0] = (M * NE / 4 + 255) / 256; d.tg[0] = 256; run1(d); }
 +        if (std::getenv("PF_PHASE")) pf_mark2(2);
-+        std::memset(pf_block.ptr, 0, (size_t)M * NE * 4);
-+        const uint32_t* eidx = pf_idx.as<uint32_t>();
 +        {
 +            const q4gguf::Tensor* tg_all = T(blk(il, "ffn_gate_exps.weight"));
 +            const q4gguf::Tensor* tu_all = T(blk(il, "ffn_up_exps.weight"));
@@ -14969,37 +15130,26 @@ index 0000000..dde482b
 +            // expert (groups padded to 16 rows), ONE batched MMV per matmul
 +            // over expert-major rows -> same-expert weights stay L2-hot.
 +            const uint32_t NP = M * KUSE;
-+            uint32_t NPpad = 0;
-+            uint32_t cnt[NEXP] = {};
-+            uint32_t start[NEXP] = {};
-+            {
-+                const uint32_t* eidx = pf_idx.as<uint32_t>();
-+                for (uint32_t pp = 0; pp < NP; ++pp) ++cnt[eidx[pp] % NEXP];
-+                for (uint32_t e = 0; e < NEXP; ++e) { start[e] = NPpad; NPpad += cnt[e] ? ((cnt[e] + 15) & ~15u) : 0; }
-+                uint32_t* eo = pf_eorder.as<uint32_t>();
-+                uint32_t* osc = pf_osc.as<uint32_t>();
-+                uint32_t* tokof = pf_tokof.as<uint32_t>();
-+                uint32_t cur[NEXP]; for (uint32_t e = 0; e < NEXP; ++e) cur[e] = start[e];
-+                for (uint32_t t = 0; t < M; ++t)
-+                    for (uint32_t k = 0; k < KUSE; ++k) {
-+                        const uint32_t pp = t * KUSE + k;
-+                        const uint32_t e = eidx[pp] % NEXP;
-+                        const uint32_t pos = cur[e]++;
-+                        eo[pos] = e; osc[pos] = pp; tokof[pos] = t;
-+                    }
-+                for (uint32_t e = 0; e < NEXP; ++e)
-+                    for (uint32_t pos = start[e] + cnt[e]; pos < start[e] + ((cnt[e] + 15) & ~15u); ++pos) {
-+                        eo[pos] = e; osc[pos] = 0xFFFFFFFFu; tokof[pos] = cnt[e] ? tokof[start[e]] : 0;
-+                    }
-+            }
-+            uint32_t nent = 0;
-+            {   uint32_t* gt = pf_gtab.as<uint32_t>();
-+                for (uint32_t e = 0; e < NEXP; ++e)
-+                    for (uint32_t off = 0; off < cnt[e]; off += 16) {
-+                        gt[nent * 4 + 0] = e; gt[nent * 4 + 1] = start[e] + off;
-+                        gt[nent * 4 + 2] = cnt[e] - off < 16 ? cnt[e] - off : 16; gt[nent * 4 + 3] = 0; ++nent;
-+                    }
-+            }
++            const uint32_t NPpad = NP + 3840;  // row bound: real padded total <= NP + 15*256
++            const uint32_t nent_b = NP / 16 + 256;  // slice-entry bound
++            {   vk::Dispatch d; d.p = &pipe["fill_zero"];
++                d.args = {vk::Arg::B(pf_cnt), vk::Arg::V(64u)};
++                d.grid[0] = 1; d.tg[0] = 256; run1(d); }
++            {   vk::Dispatch d; d.p = &pipe["fill_zero"];
++                d.args = {vk::Arg::B(pf_gtab), vk::Arg::V(nent_b)};
++                d.grid[0] = (nent_b + 255) / 256; d.tg[0] = 256; run1(d); }
++            {   vk::Dispatch d; d.p = &pipe["sort_hist"];
++                d.args = {vk::Arg::B(pf_idx), vk::Arg::B(pf_cnt), vk::Arg::V(NP)};
++                d.grid[0] = (NP + 255) / 256; d.tg[0] = 256; run1(d); }
++            {   vk::Dispatch d; d.p = &pipe["sort_scan"];
++                d.args = {vk::Arg::B(pf_cnt), vk::Arg::B(pf_cur), vk::Arg::B(pf_pst), vk::Arg::B(pf_gtab), vk::Arg::B(pf_nmeta)};
++                d.grid[0] = 1; d.tg[0] = 256; run1(d); }
++            {   vk::Dispatch d; d.p = &pipe["sort_scatter"];
++                d.args = {vk::Arg::B(pf_idx), vk::Arg::B(pf_cur), vk::Arg::B(pf_eorder), vk::Arg::B(pf_osc), vk::Arg::B(pf_tokof), vk::Arg::V(NP), vk::Arg::V(KUSE)};
++                d.grid[0] = (NP + 255) / 256; d.tg[0] = 256; run1(d); }
++            {   vk::Dispatch d; d.p = &pipe["sort_pad"];
++                d.args = {vk::Arg::B(pf_cnt), vk::Arg::B(pf_pst), vk::Arg::B(pf_tokof), vk::Arg::B(pf_osc), vk::Arg::B(pf_eorder), vk::Arg::B(pf_nmeta), vk::Arg::V(NPpad)};
++                d.grid[0] = 1; d.tg[0] = 256; run1(d); }
 +            {   vk::Dispatch d; d.p = &pipe["gather_idx_rows"];
 +                d.args = {vk::Arg::B(pf_mixed), vk::Arg::B(pf_tokof), vk::Arg::B(pf_gx), vk::Arg::V(NE)};
 +                d.grid[0] = (NE / 4 + 255) / 256; d.grid[1] = NPpad; d.tg[0] = 256; run1(d); }
@@ -15017,12 +15167,12 @@ index 0000000..dde482b
 +            auto gemm_all = [&](const char* kern, vk::Buffer& Ws, vk::Buffer& Yb,
 +                                uint32_t N, uint32_t K, uint32_t bscr_per) {
 +                const uint32_t gx = (N + 127) / 128;
-+                const size_t need = (size_t)nent * gx * bscr_per;
++                const size_t need = (size_t)nent_b * gx * bscr_per;
 +                if (need > pf_bscr_cap) { flushsync(); pf_BSCR = ctx.alloc(need); pf_bscr_cap = pf_BSCR.bytes; }
 +                vk::Dispatch d; d.p = &pipe[kern];
 +                d.args = {vk::Arg::B(Ws), vk::Arg::B(pf_Ae), vk::Arg::B(pf_SXe), vk::Arg::B(Yb), vk::Arg::B(pf_BSCR), vk::Arg::B(pf_gtab),
 +                          vk::Arg::V(N), vk::Arg::V(K)};
-+                d.grid[0] = gx; d.grid[1] = 1; d.grid[2] = nent; d.tg[0] = 256; run1(d);
++                d.grid[0] = gx; d.grid[1] = 1; d.grid[2] = nent_b; d.tg[0] = 256; run1(d);
 +            };
 +            if (pf_exact) {
 +            gemv_x(pf_expg[il % 2], pf_gx, pf_egu, tg_all->type, NE, FF, NPpad, (uint32_t)ebg, NE, 0, 0, &pf_eorder);
@@ -15131,10 +15281,10 @@ index 0000000..dde482b
 +}  // namespace q4run
 diff --git a/engine/vulkan/src/q4_runner.h b/engine/vulkan/src/q4_runner.h
 new file mode 100644
-index 0000000..fc5b50d
+index 0000000..00f1ea9
 --- /dev/null
 +++ b/engine/vulkan/src/q4_runner.h
-@@ -0,0 +1,144 @@
+@@ -0,0 +1,145 @@
 +// q4_runner.h - Qwen4 decode runner on vk_rt: dense-resident weights,
 +// per-token expert staging from mmap, sequential tape of the gated q4
 +// kernels (one ctx.run per dispatch; barrier-default). Geometry and layer
@@ -15231,6 +15381,7 @@ index 0000000..fc5b50d
 +    vk::Buffer pf_eorder, pf_osc, pf_tokof, pf_edn2;  // leg55 expert-sorted picks
 +    vk::Buffer pf_Ae, pf_SXe;  // leg56 grouped-expert GEMM activations [NPpad][NE] int8 + scales
 +    vk::Buffer pf_gtab;  // leg56b GEMM group table {expert,start,rows16} slice entries
++    vk::Buffer pf_cnt, pf_cur, pf_pst, pf_nmeta;  // leg59 GPU sort state
 +    vk::Buffer pf_A, pf_SX, pf_SUM, pf_BSCR;
 +    uint32_t pf_M = 0; size_t pf_bscr_cap = 0;
 +    void run1(vk::Dispatch& d) { tape.push_back(d); }
