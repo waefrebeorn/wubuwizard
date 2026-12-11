@@ -4183,3 +4183,7 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - LEG 4: iq2xs_mv PASS 2.73e-05 (7.6 GB/s @8192x2048). Grid from src/quant/iq2xs_grid.inc (512 entries).
 - LEG 5: iq2s_mv PASS 3.66e-06 (6.4 GB/s). 82B block: raw sign bytes (not ksigns), grid idx qs[l]|((qh<<(8-2l))&0x300), 1024-entry grid whose bytes are all 8..43 (reader casts int8 harmlessly; shader sign-extends manually). GLSL trap: int8_t() cast rejected by this glslang.
 - LEG 6: q6k_mv PASS 1.35e-05 (6.6 GB/s). GLSL trap: `half` reserved word. GEMV kernel set now covers trunk Q4_K (exact+DP4A), expert gu IQ2_XXS/XS/S, Q6_K. Remaining types: IQ3_XXS dn (ty18), Q5_K output/unembed, IQ4_NL token_embd, Q8_0 (HC/router small), BF16 PLE. Next: leaves (rms_norm 2048, embed lookup, unembed argmax) then layer tape (GDN mixer is the hard kernel; QSA attn second).
+- LEG 7: q4_rms_norm PASS 1.8e-07 (eps 1e-6 from GGUF qwen4exp.attention.layer_norm_rms_epsilon).
+- LEG 8: iq4nl_embed PASS bit-exact (max_rel 0). KV table from ggml kvalues_iq4nl.
+- LEG 9: q5k unembed argmax PASS (row 692/1000, logit bit-identical 206578; float order mirrors reader chunking). Two kernels: q5k_logits (256-row tiles, WG reduce w/ lowest-index ties) + argmax_reduce.
+- Leaves done. Remaining for runner: IQ3_XXS dn GEMV (ty18 x8), GDN mixer kernel (30 layers, hardest), QSA attn (10 layers), HC inject/compress, MoE router (Q8_0 gate_inp) + expert grouping/streaming, multi-shard GGUF loader (23GB, VRAM-resident dense + expert pool), prefill GEMM path (M>1), tape runner. Next legs in that order.
