@@ -8524,10 +8524,10 @@ index 0000000..6a1cb88
 Binary files /dev/null and b/engine/vulkan/shaders/q4/bf16_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/dot1_sig.comp b/engine/vulkan/shaders/q4/dot1_sig.comp
 new file mode 100644
-index 0000000..d5ff6ca
+index 0000000..5e49b52
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/dot1_sig.comp
-@@ -0,0 +1,27 @@
+@@ -0,0 +1,28 @@
 +// dot1_sig.comp - sg = sigmoid(dot(W, X)) for the shared-expert gate.
 +// One workgroup of 256, stride reduction over D. Buffers: W f32 [D],
 +// X f32 [D], OUT f32 [1]. Push {D}.
@@ -8539,32 +8539,33 @@ index 0000000..d5ff6ca
 +layout(set = 0, binding = 1) readonly buffer X { float x[]; };
 +layout(set = 0, binding = 2) writeonly buffer OUT { float o[]; };
 +
-+layout(push_constant) uniform PC { uint D; } pc;
++layout(push_constant) uniform PC { uint D; uint xstride; } pc;  // token=WG.z (decode: grid.z=1)
 +
 +shared float red[256];
 +
 +void main() {
 +    const uint tid = gl_LocalInvocationIndex;
++    const uint xoff = gl_WorkGroupID.z * pc.xstride;
 +    float part = 0.0;
-+    for (uint i = tid; i < pc.D; i += 256u) part += w[i] * x[i];
++    for (uint i = tid; i < pc.D; i += 256u) part += w[i] * x[xoff + i];
 +    red[tid] = part;
 +    barrier();
 +    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
 +        if (tid < stride) red[tid] += red[tid + stride];
 +        barrier();
 +    }
-+    if (tid == 0u) o[0] = 1.0 / (1.0 + exp(-red[0]));
++    if (tid == 0u) o[gl_WorkGroupID.z] = 1.0 / (1.0 + exp(-red[0]));
 +}
 diff --git a/engine/vulkan/shaders/q4/dot1_sig.spv b/engine/vulkan/shaders/q4/dot1_sig.spv
 new file mode 100644
-index 0000000..e1b3926
+index 0000000..a6ba789
 Binary files /dev/null and b/engine/vulkan/shaders/q4/dot1_sig.spv differ
 diff --git a/engine/vulkan/shaders/q4/f32_mv.comp b/engine/vulkan/shaders/q4/f32_mv.comp
 new file mode 100644
-index 0000000..362e484
+index 0000000..98803c4
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/f32_mv.comp
-@@ -0,0 +1,39 @@
+@@ -0,0 +1,40 @@
 +// f32_mv.comp - F32 weight x F32 activation matvec (router gate_inp).
 +// Warp (32 lanes) per row, workgroup 256 = 8 rows. Lane owns elems
 +// lane, lane+32, ... (coalesced W and X). Warp reduction via shared.
@@ -8577,7 +8578,7 @@ index 0000000..362e484
 +layout(set = 0, binding = 1) readonly buffer X { float x[]; };
 +layout(set = 0, binding = 2) writeonly buffer OUT { float o[]; };
 +
-+layout(push_constant) uniform PC { uint n_in; uint rows; } pc;
++layout(push_constant) uniform PC { uint n_in; uint rows; uint xstride; uint ystride; } pc;  // token=WG.z (decode: grid.z=1)
 +
 +shared float red[256];
 +
@@ -8590,7 +8591,8 @@ index 0000000..362e484
 +    float acc = 0.0;
 +    if (live) {
 +        const uint base = row * pc.n_in;
-+        for (uint j = lane; j < pc.n_in; j += 32u) acc += w[base + j] * x[j];
++        const uint xoff = gl_WorkGroupID.z * pc.xstride;
++        for (uint j = lane; j < pc.n_in; j += 32u) acc += w[base + j] * x[xoff + j];
 +    }
 +    red[t] = acc;
 +    barrier();
@@ -8602,11 +8604,11 @@ index 0000000..362e484
 +    barrier();
 +    if (lane < 2u) red[t] += red[t + 2u];
 +    barrier();
-+    if (lane == 0u && live) o[row] = red[t] + red[t + 1u];
++    if (lane == 0u && live) o[gl_WorkGroupID.z * pc.ystride + row] = red[t] + red[t + 1u];
 +}
 diff --git a/engine/vulkan/shaders/q4/f32_mv.spv b/engine/vulkan/shaders/q4/f32_mv.spv
 new file mode 100644
-index 0000000..819ced2
+index 0000000..80f9ef1
 Binary files /dev/null and b/engine/vulkan/shaders/q4/f32_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/gdn_norm_gate.comp b/engine/vulkan/shaders/q4/gdn_norm_gate.comp
 new file mode 100644
@@ -12023,10 +12025,10 @@ index 0000000..7d08eff
 +}  // namespace q4gguf
 diff --git a/engine/vulkan/src/q4_runner.cpp b/engine/vulkan/src/q4_runner.cpp
 new file mode 100644
-index 0000000..c25e233
+index 0000000..2accb8e
 --- /dev/null
 +++ b/engine/vulkan/src/q4_runner.cpp
-@@ -0,0 +1,969 @@
+@@ -0,0 +1,975 @@
 +// q4_runner.cpp - tape order per wubu_qwen4_layer.c:
 +//   embed broadcast -> [PLE if L1] -> per layer:
 +//     hc_mix(attn) -> GDN block | QSA block -> hc_combine(attn inject)
@@ -12115,6 +12117,7 @@ index 0000000..c25e233
 +    vk::Dispatch d; d.p = &pipe[nm];
 +    d.args = {vk::Arg::B(W, woff), vk::Arg::B(X, xoff), vk::Arg::B(Y, yoff), vk::Arg::V(n_in), vk::Arg::V(rows)};
 +    if (type == 8) d.args.push_back(vk::Arg::V(scale));
++    if (type == 0) { d.args.push_back(vk::Arg::V(0u)); d.args.push_back(vk::Arg::V(rows)); }  // f32 xstride/ystride (decode M=1)
 +    if (type == 16 || type == 17 || type == 22 || type == 18) {
 +        const uint32_t iqbs = type == 16 ? 66 : type == 17 ? 74 : type == 22 ? 82 : 98;
 +        d.args.push_back(vk::Arg::V(rows * (n_in / 256) * iqbs));  // estr (single expert)
@@ -12551,7 +12554,7 @@ index 0000000..c25e233
 +        {   // shared expert
 +            vk::Dispatch d; d.p = &pipe["dot1_sig"];
 +            d.args = {vk::Arg::B(DW(blk(il, "ffn_gate_inp_shexp.weight"))), vk::Arg::B(mixed), vk::Arg::B(sgbuf),
-+                      vk::Arg::V(NE)};
++                      vk::Arg::V(NE), vk::Arg::V(0u)};
 +            d.grid[0] = 1; d.tg[0] = 256; run1(d);
 +            const q4gguf::Tensor* tg = T(blk(il, "ffn_gate_shexp.weight"));
 +            gemv(DW(blk(il, "ffn_gate_shexp.weight")), mixed, eg, tg->type, NE, FF);
@@ -12609,6 +12612,13 @@ index 0000000..c25e233
 +    const bool use_gemm = !std::getenv("PF_GEMV") &&
 +                          (type == 12 || type == 8 || type == 14) && (scale == 1.0f || type == 8);
 +    if (!use_gemm) {
++        if (type == 0) {  // batched F32 matvec over tokens (leg49): one dispatch
++            vk::Dispatch d; d.p = &pipe["f32_mv"];
++            d.args = {vk::Arg::B(W, woff), vk::Arg::B(X, xoff), vk::Arg::B(Y, yoff),
++                      vk::Arg::V(K), vk::Arg::V(N), vk::Arg::V(xstride), vk::Arg::V(ystride)};
++            d.grid[0] = (N + 7) / 8; d.grid[2] = M; d.tg[0] = 256; run1(d);
++            return;
++        }
 +        for (uint32_t t = 0; t < M; ++t)
 +            gemv(W, X, Y, type, K, N, scale, woff, xoff + (size_t)t * xstride * 4, yoff + (size_t)t * ystride * 4);
 +        return;
@@ -12942,12 +12952,10 @@ index 0000000..c25e233
 +                d.grid[0] = (NE + 255) / 256; d.grid[2] = M; d.tg[0] = 256; run1(d); }
 +        }
 +        {   // shared expert
-+            for (uint32_t t = 0; t < M; ++t) {
-+                vk::Dispatch d; d.p = &pipe["dot1_sig"];
-+                d.args = {vk::Arg::B(DW(blk(il, "ffn_gate_inp_shexp.weight"))), vk::Arg::B(pf_mixed, (size_t)t * NE * 4),
-+                          vk::Arg::B(pf_sg, t * 4), vk::Arg::V(NE)};
-+                d.grid[0] = 1; d.tg[0] = 256; run1(d);
-+            }
++            {   vk::Dispatch d; d.p = &pipe["dot1_sig"];
++                d.args = {vk::Arg::B(DW(blk(il, "ffn_gate_inp_shexp.weight"))), vk::Arg::B(pf_mixed),
++                          vk::Arg::B(pf_sg), vk::Arg::V(NE), vk::Arg::V(NE)};
++                d.grid[0] = 1; d.grid[2] = M; d.tg[0] = 256; run1(d); }
 +            const q4gguf::Tensor* tg = T(blk(il, "ffn_gate_shexp.weight"));
 +            gemm_b(DW(blk(il, "ffn_gate_shexp.weight")), tg->type, pf_mixed, pf_egs, NE, FF, 1.0f, 0, 0, 0, M);
 +            const q4gguf::Tensor* tu = T(blk(il, "ffn_up_shexp.weight"));
@@ -14628,7 +14636,7 @@ index d329ea4..11648b1 100644
  
 diff --git a/engine/vulkan/tests/f32_mv_test.cpp b/engine/vulkan/tests/f32_mv_test.cpp
 new file mode 100644
-index 0000000..21d2780
+index 0000000..1b601d2
 --- /dev/null
 +++ b/engine/vulkan/tests/f32_mv_test.cpp
 @@ -0,0 +1,64 @@
@@ -14660,7 +14668,7 @@ index 0000000..21d2780
 +    std::memcpy(bW.ptr, W.data(), W.size() * 4);
 +    std::memcpy(bX.ptr, X.data(), nin * 4);
 +    vk::Dispatch d; d.p = &p;
-+    d.args = {vk::Arg::B(bW), vk::Arg::B(bX), vk::Arg::B(bY), vk::Arg::V(nin), vk::Arg::V(rows)};
++    d.args = {vk::Arg::B(bW), vk::Arg::B(bX), vk::Arg::B(bY), vk::Arg::V(nin), vk::Arg::V(rows), vk::Arg::V(0u), vk::Arg::V(rows)};
 +    d.grid[0] = (rows + 7) / 8; d.tg[0] = 256;
 +    if (timing) {
 +        std::vector<vk::Dispatch> tape(100, d);
