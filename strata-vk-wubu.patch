@@ -8382,10 +8382,10 @@ index 0000000..e27f512
 Binary files /dev/null and b/engine/vulkan/shaders/inkling2/nb_silu_mul.spv differ
 diff --git a/engine/vulkan/shaders/q4/q4k_mv.comp b/engine/vulkan/shaders/q4/q4k_mv.comp
 new file mode 100644
-index 0000000..f51c8d0
+index 0000000..39af958
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/q4k_mv.comp
-@@ -0,0 +1,74 @@
+@@ -0,0 +1,78 @@
 +// q4k_mv.comp - Q4_K matvec (M=1 decode GEMV) for the Qwen4 q4lite Vulkan port.
 +// One thread per output row. Grid (ceil(rows/256),1,1), local 256.
 +// Q4_K superblock = 144 bytes / 256 elems: d(fp16) dmin(fp16) scales[12] qs[128].
@@ -8446,9 +8446,13 @@ index 0000000..f51c8d0
 +            const float d2 = d * float(s2), m2v = dmin * float(m2);
 +            const uint bq = blk + 16u + j / 2u;
 +            const uint xbase = b * 256u + j;
++            // packed loads: 32 qs bytes = 8 uint words in registers; nibbles
++            // extracted from the word, never re-loaded per element.
++            uint qw[8];
++            for (uint k = 0u; k < 8u; ++k) qw[k] = w[(bq >> 2u) + k];
 +            float a0 = 0.0, a1 = 0.0;
 +            for (uint l = 0u; l < 32u; ++l) {
-+                const uint byte = byte_at(bq + l);
++                const uint byte = (qw[l >> 2u] >> ((l & 3u) * 8u)) & 0xFFu;
 +                const float qlo = float(byte & 0xFu);
 +                const float qhi = float(byte >> 4u);
 +                a0 += (d1 * qlo - m1v) * x[xbase + l];
@@ -8462,7 +8466,7 @@ index 0000000..f51c8d0
 +}
 diff --git a/engine/vulkan/shaders/q4/q4k_mv.spv b/engine/vulkan/shaders/q4/q4k_mv.spv
 new file mode 100644
-index 0000000..2c641b8
+index 0000000..296a0db
 Binary files /dev/null and b/engine/vulkan/shaders/q4/q4k_mv.spv differ
 diff --git a/engine/vulkan/src/vk_rt.cpp b/engine/vulkan/src/vk_rt.cpp
 index 73e1762..523d87f 100644
