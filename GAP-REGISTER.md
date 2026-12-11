@@ -3878,3 +3878,9 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   (dn_sh #27, gu_reg #42, dn_reg #43).
 - Default bench512 unchanged: 84.0 ppts fp `dcdceeec...`.
   REG+DNREG (opt-in, lossy): 90.7 ppts.
+
+## 2026-12-10 WAKEUP #44: gu_reg local128 rejected
+- local_size 256->128 (4 rows/WG, direct grid 288): 3320.7ms vs
+  1866ms chunk4/local256 -- staging with 128 threads serializes
+  (18 loads/thread) and latency unhidden. REJECTED + reverted.
+  Local optimum stands: 256 threads, chunk4, all reg kernels.
