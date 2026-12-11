@@ -8610,7 +8610,7 @@ index 0000000..819ced2
 Binary files /dev/null and b/engine/vulkan/shaders/q4/f32_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/gdn_norm_gate.comp b/engine/vulkan/shaders/q4/gdn_norm_gate.comp
 new file mode 100644
-index 0000000..7b631b7
+index 0000000..c9b24f6
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/gdn_norm_gate.comp
 @@ -0,0 +1,34 @@
@@ -8635,7 +8635,7 @@ index 0000000..7b631b7
 +void main() {
 +    const uint h = gl_WorkGroupID.x;
 +    const uint tid = gl_LocalInvocationIndex;
-+    const uint off = h * pc.dv;
++    const uint off = gl_WorkGroupID.z * pc.nvh * pc.dv + h * pc.dv;
 +    float v = y[off + tid];
 +    red[tid] = v * v;
 +    barrier();
@@ -8650,14 +8650,14 @@ index 0000000..7b631b7
 +}
 diff --git a/engine/vulkan/shaders/q4/gdn_norm_gate.spv b/engine/vulkan/shaders/q4/gdn_norm_gate.spv
 new file mode 100644
-index 0000000..50715f7
+index 0000000..b0988f2
 Binary files /dev/null and b/engine/vulkan/shaders/q4/gdn_norm_gate.spv differ
 diff --git a/engine/vulkan/shaders/q4/gdn_prep_conv.comp b/engine/vulkan/shaders/q4/gdn_prep_conv.comp
 new file mode 100644
-index 0000000..ce2b8e9
+index 0000000..8afab41
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/gdn_prep_conv.comp
-@@ -0,0 +1,37 @@
+@@ -0,0 +1,43 @@
 +// gdn_prep_conv.comp - GatedDeltaNet depthwise conv + silu (one token).
 +// Thread per channel c in [0, conv_dim). Conv weight layout is the GGUF flat
 +// order for dims (d_conv, conv_dim): weight[c*d_conv + t]. Conv state is
@@ -8683,25 +8683,31 @@ index 0000000..ce2b8e9
 +
 +void main() {
 +    const uint c = gl_GlobalInvocationID.x;
++    const uint tok = gl_WorkGroupID.y;  // batched prefill: token index (decode: grid.y=1)
++    const uint qs = pc.conv_dim + pc.value_dim;
 +    if (c < pc.conv_dim) {
 +        const uint ns = pc.d_conv - 1u;
 +        float acc = 0.0;
-+        for (uint t = 0u; t < ns; ++t)
-+            acc += convw[c * pc.d_conv + t] * state[t * pc.conv_dim + c];
-+        acc += convw[c * pc.d_conv + ns] * qkvz[c];
-+        qkv[c] = silu(acc);
++        for (uint t = 0u; t < ns; ++t) {
++            const int p = int(tok) + int(t) - int(ns);
++            const float xv = p < 0 ? state[uint(p + int(ns)) * pc.conv_dim + c]
++                                   : qkvz[uint(p) * qs + c];
++            acc += convw[c * pc.d_conv + t] * xv;
++        }
++        acc += convw[c * pc.d_conv + ns] * qkvz[tok * qs + c];
++        qkv[tok * pc.conv_dim + c] = silu(acc);
 +    } else {
 +        const uint j = c - pc.conv_dim;
-+        if (j < pc.value_dim) z[j] = qkvz[pc.conv_dim + j];
++        if (j < pc.value_dim) z[tok * pc.value_dim + j] = qkvz[tok * qs + pc.conv_dim + j];
 +    }
 +}
 diff --git a/engine/vulkan/shaders/q4/gdn_prep_conv.spv b/engine/vulkan/shaders/q4/gdn_prep_conv.spv
 new file mode 100644
-index 0000000..8d5c49d
+index 0000000..525d269
 Binary files /dev/null and b/engine/vulkan/shaders/q4/gdn_prep_conv.spv differ
 diff --git a/engine/vulkan/shaders/q4/gdn_prep_l2.comp b/engine/vulkan/shaders/q4/gdn_prep_l2.comp
 new file mode 100644
-index 0000000..a9eee65
+index 0000000..77fc327
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/gdn_prep_l2.comp
 @@ -0,0 +1,30 @@
@@ -8716,7 +8722,7 @@ index 0000000..a9eee65
 +
 +layout(set = 0, binding = 0) buffer QKV { float qkv[]; };
 +
-+layout(push_constant) uniform PC { uint key_dim; uint d_k; float eps; } pc;
++layout(push_constant) uniform PC { uint key_dim; uint d_k; float eps; uint qstride; } pc;
 +
 +shared float red[128];
 +
@@ -8724,7 +8730,7 @@ index 0000000..a9eee65
 +    const uint head = gl_WorkGroupID.x;
 +    const uint which = gl_WorkGroupID.y;
 +    const uint tid = gl_LocalInvocationIndex;
-+    const uint off = which * pc.key_dim + head * pc.d_k;
++    const uint off = gl_WorkGroupID.z * pc.qstride + which * pc.key_dim + head * pc.d_k;
 +    float v = qkv[off + tid];
 +    red[tid] = v * v;
 +    barrier();
@@ -8737,14 +8743,14 @@ index 0000000..a9eee65
 +}
 diff --git a/engine/vulkan/shaders/q4/gdn_prep_l2.spv b/engine/vulkan/shaders/q4/gdn_prep_l2.spv
 new file mode 100644
-index 0000000..f53a7f3
+index 0000000..4966c10
 Binary files /dev/null and b/engine/vulkan/shaders/q4/gdn_prep_l2.spv differ
 diff --git a/engine/vulkan/shaders/q4/gdn_prep_shift.comp b/engine/vulkan/shaders/q4/gdn_prep_shift.comp
 new file mode 100644
-index 0000000..f281789
+index 0000000..4a636fa
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/gdn_prep_shift.comp
-@@ -0,0 +1,21 @@
+@@ -0,0 +1,23 @@
 +// gdn_prep_shift.comp - conv state shift for GDN prep (one token).
 +// state[t] <- state[t+1] for t < ns-1; state[ns-1] <- QKVZ[0..conv_dim).
 +// Must run AFTER gdn_prep_conv (which reads the old state). Buffers:
@@ -8756,26 +8762,28 @@ index 0000000..f281789
 +layout(set = 0, binding = 0) readonly buffer QKVZ { float qkvz[]; };
 +layout(set = 0, binding = 1) buffer STATE { float state[]; };
 +
-+layout(push_constant) uniform PC { uint conv_dim; uint d_conv; } pc;
++layout(push_constant) uniform PC { uint conv_dim; uint d_conv; uint ntok; uint qstride; } pc;
 +
 +void main() {
 +    const uint idx = gl_GlobalInvocationID.x;
 +    if (idx >= pc.conv_dim) return;
 +    const uint ns = pc.d_conv - 1u;
-+    for (uint t = 0u; t + 1u < ns; ++t)
-+        state[t * pc.conv_dim + idx] = state[(t + 1u) * pc.conv_dim + idx];
-+    if (ns > 0u) state[(ns - 1u) * pc.conv_dim + idx] = qkvz[idx];
++    for (uint t = 0u; t < ns; ++t) {
++        const int p = int(pc.ntok) - int(ns) + int(t);
++        state[t * pc.conv_dim + idx] = p < 0 ? state[(uint(p + int(ns))) * pc.conv_dim + idx]
++                                             : qkvz[uint(p) * pc.qstride + idx];
++    }
 +}
 diff --git a/engine/vulkan/shaders/q4/gdn_prep_shift.spv b/engine/vulkan/shaders/q4/gdn_prep_shift.spv
 new file mode 100644
-index 0000000..1e61249
+index 0000000..8820844
 Binary files /dev/null and b/engine/vulkan/shaders/q4/gdn_prep_shift.spv differ
 diff --git a/engine/vulkan/shaders/q4/gdn_step.comp b/engine/vulkan/shaders/q4/gdn_step.comp
 new file mode 100644
-index 0000000..d53d6e5
+index 0000000..2750ede
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/gdn_step.comp
-@@ -0,0 +1,76 @@
+@@ -0,0 +1,82 @@
 +// gdn_step.comp - Gated DeltaNet delta-rule step (one token, decode).
 +// One workgroup (128 threads) per v-head; thread j owns state row j
 +// (S[j][i], i in [0,d_k)) for the whole step, so no cross-thread sync is
@@ -8794,7 +8802,7 @@ index 0000000..d53d6e5
 +layout(set = 0, binding = 1) readonly buffer K { float k[]; };
 +layout(set = 0, binding = 2) readonly buffer V { float v[]; };
 +layout(set = 0, binding = 3) readonly buffer Z { float z[]; };
-+layout(set = 0, binding = 4) readonly buffer BETA { float beta[]; };
++layout(set = 0, binding = 4) readonly buffer BETA { float beta_[]; };
 +layout(set = 0, binding = 5) readonly buffer ALPHA { float alpha[]; };
 +layout(set = 0, binding = 6) readonly buffer ALOG { float alog[]; };
 +layout(set = 0, binding = 7) readonly buffer DTB { float dtb[]; };
@@ -8802,7 +8810,7 @@ index 0000000..d53d6e5
 +layout(set = 0, binding = 9) writeonly buffer Y { float y[]; };
 +layout(set = 0, binding = 10) writeonly buffer OUTB { float oout[]; };
 +
-+layout(push_constant) uniform PC { uint nvh; uint nkh; uint dk; uint dv; float qscale; } pc;
++layout(push_constant) uniform PC { uint nvh; uint nkh; uint dk; uint dv; float qscale; uint ntok; uint qstride; uint bstride; } pc;
 +
 +float sigmoid(float v) { return 1.0 / (1.0 + exp(-v)); }
 +float softplus(float v) {
@@ -8816,45 +8824,51 @@ index 0000000..d53d6e5
 +    const uint j = gl_LocalInvocationIndex;
 +    if (j >= pc.dv) return;
 +    const uint kh = h % pc.nkh;
-+    const uint qoff = kh * pc.dk;
-+    const uint soff = (h * pc.dv + j) * pc.dk;
-+    const float beta = sigmoid(beta[h]);
-+    const float g = alog[h] * softplus(alpha[h] + dtb[h]);
-+    const float decay = exp(g);
-+
-+    // vec4 row accesses (leg34): row is contiguous; dk%4 tail via components.
 +    const uint dk4 = pc.dk >> 2u;
-+    float kv = 0.0;
-+    for (uint i4 = 0u; i4 < dk4; ++i4) {
-+        vec4 s = state4[(soff >> 2u) + i4] * decay;
-+        state4[(soff >> 2u) + i4] = s;
-+        kv += dot(s, vec4(k[qoff + i4 * 4u], k[qoff + i4 * 4u + 1u], k[qoff + i4 * 4u + 2u], k[qoff + i4 * 4u + 3u]));
++    const uint soff = (h * pc.dv + j) * pc.dk;
++    const uint sbase = soff >> 2u;
++    const uint vtot = pc.nvh * pc.dv;
++
++    // Batched prefill (leg48): loop tokens in-kernel, state stays in SSBO.
++    // Decode: ntok=1 with per-token binds, loop runs once.
++    for (uint tok = 0u; tok < pc.ntok; ++tok) {
++        const uint qo = tok * pc.qstride + kh * pc.dk;
++        const uint ko = qo + pc.nkh * pc.dk;  // KEYD
++        const uint bo = tok * pc.bstride + h;
++        const float beta = sigmoid(beta_[bo]);
++        const float decay = exp(alog[h] * softplus(alpha[bo + pc.nvh] + dtb[h]));
++        float kv = 0.0;
++        for (uint i4 = 0u; i4 < dk4; ++i4) {
++            vec4 s = state4[sbase + i4] * decay;
++            state4[sbase + i4] = s;
++            kv += dot(s, vec4(k[ko + i4 * 4u], k[ko + i4 * 4u + 1u], k[ko + i4 * 4u + 2u], k[ko + i4 * 4u + 3u]));
++        }
++        for (uint i = dk4 * 4u; i < pc.dk; ++i) {
++            float s = state4[sbase][i >> 2u] * decay;
++            state4[sbase][i >> 2u] = s;
++            kv += s * k[ko + i];
++        }
++        const float delta = beta * (v[tok * pc.qstride + 2u * pc.dk * pc.nkh + h * pc.dv + j] - kv);
++        float yv = 0.0;
++        for (uint i4 = 0u; i4 < dk4; ++i4) {
++            vec4 s = state4[sbase + i4] + delta * vec4(k[ko + i4 * 4u], k[ko + i4 * 4u + 1u], k[ko + i4 * 4u + 2u], k[ko + i4 * 4u + 3u]);
++            state4[sbase + i4] = s;
++            yv += dot(s, vec4(q[qo + i4 * 4u], q[qo + i4 * 4u + 1u], q[qo + i4 * 4u + 2u], q[qo + i4 * 4u + 3u]));
++        }
++        for (uint i = dk4 * 4u; i < pc.dk; ++i) {
++            float s = state4[sbase][i >> 2u] + delta * k[ko + i];
++            state4[sbase][i >> 2u] = s;
++            yv += s * q[qo + i];
++        }
++        yv *= pc.qscale;
++        const uint ooff = tok * vtot + h * pc.dv + j;
++        y[ooff] = yv;
++        oout[ooff] = yv * sigmoid(z[ooff]);
 +    }
-+    for (uint i = dk4 * 4u; i < pc.dk; ++i) {
-+        float s = state4[soff >> 2u][i >> 2u] * decay;
-+        state4[soff >> 2u][i >> 2u] = s;
-+        kv += s * k[qoff + i];
-+    }
-+    const float delta = beta * (v[h * pc.dv + j] - kv);
-+    float yv = 0.0;
-+    for (uint i4 = 0u; i4 < dk4; ++i4) {
-+        vec4 s = state4[(soff >> 2u) + i4] + delta * vec4(k[qoff + i4 * 4u], k[qoff + i4 * 4u + 1u], k[qoff + i4 * 4u + 2u], k[qoff + i4 * 4u + 3u]);
-+        state4[(soff >> 2u) + i4] = s;
-+        yv += dot(s, vec4(q[qoff + i4 * 4u], q[qoff + i4 * 4u + 1u], q[qoff + i4 * 4u + 2u], q[qoff + i4 * 4u + 3u]));
-+    }
-+    for (uint i = dk4 * 4u; i < pc.dk; ++i) {
-+        float s = state4[soff >> 2u][i >> 2u] + delta * k[qoff + i];
-+        state4[soff >> 2u][i >> 2u] = s;
-+        yv += s * q[qoff + i];
-+    }
-+    yv *= pc.qscale;
-+    const uint ooff = h * pc.dv + j;
-+    y[ooff] = yv;
-+    oout[ooff] = yv * sigmoid(z[ooff]);
 +}
 diff --git a/engine/vulkan/shaders/q4/gdn_step.spv b/engine/vulkan/shaders/q4/gdn_step.spv
 new file mode 100644
-index 0000000..fddab37
+index 0000000..6aa1f04
 Binary files /dev/null and b/engine/vulkan/shaders/q4/gdn_step.spv differ
 diff --git a/engine/vulkan/shaders/q4/hc_combine.comp b/engine/vulkan/shaders/q4/hc_combine.comp
 new file mode 100644
@@ -12009,10 +12023,10 @@ index 0000000..7d08eff
 +}  // namespace q4gguf
 diff --git a/engine/vulkan/src/q4_runner.cpp b/engine/vulkan/src/q4_runner.cpp
 new file mode 100644
-index 0000000..b57cf9c
+index 0000000..c25e233
 --- /dev/null
 +++ b/engine/vulkan/src/q4_runner.cpp
-@@ -0,0 +1,971 @@
+@@ -0,0 +1,969 @@
 +// q4_runner.cpp - tape order per wubu_qwen4_layer.c:
 +//   embed broadcast -> [PLE if L1] -> per layer:
 +//     hc_mix(attn) -> GDN block | QSA block -> hc_combine(attn inject)
@@ -12375,19 +12389,20 @@ index 0000000..b57cf9c
 +                          vk::Arg::B(qkv), vk::Arg::B(zbuf), vk::Arg::V(CONVD), vk::Arg::V(VD), vk::Arg::V(4u)};
 +                d.grid[0] = (CONVD + VD + 255) / 256; d.tg[0] = 256; run1(d); }
 +            {   vk::Dispatch d; d.p = &pipe["gdn_prep_shift"];
-+                d.args = {vk::Arg::B(qkvz), vk::Arg::B(conv_state[il]), vk::Arg::V(CONVD), vk::Arg::V(4u)};
++                d.args = {vk::Arg::B(qkvz), vk::Arg::B(conv_state[il]), vk::Arg::V(CONVD), vk::Arg::V(4u), vk::Arg::V(1u), vk::Arg::V(CONVD + VD)};
 +                d.grid[0] = (CONVD + 255) / 256; d.tg[0] = 256; run1(d); }
 +            const q4gguf::Tensor* tb = T(blk(il, "ssm_beta_alpha.weight"));
 +            gemv(DW(blk(il, "ssm_beta_alpha.weight")), mixed, ba, tb->type, NE, 2 * NVH);
 +            {   vk::Dispatch d; d.p = &pipe["gdn_prep_l2"];
-+                d.args = {vk::Arg::B(qkv), vk::Arg::V(KEYD), vk::Arg::V(DK), vk::Arg::V(EPS)};
++                d.args = {vk::Arg::B(qkv), vk::Arg::V(KEYD), vk::Arg::V(DK), vk::Arg::V(EPS), vk::Arg::V(CONVD)};
 +                d.grid[0] = NKH; d.grid[1] = 2; d.tg[0] = DK; run1(d); }
 +            {   vk::Dispatch d; d.p = &pipe["gdn_step"];
-+                d.args = {vk::Arg::B(qkv), vk::Arg::B(qkv, KEYD * 4), vk::Arg::B(qkv, 2 * KEYD * 4),
-+                          vk::Arg::B(zbuf), vk::Arg::B(ba), vk::Arg::B(ba, NVH * 4),
++                d.args = {vk::Arg::B(qkv), vk::Arg::B(qkv), vk::Arg::B(qkv),
++                          vk::Arg::B(zbuf), vk::Arg::B(ba), vk::Arg::B(ba),
 +                          vk::Arg::B(DW(blk(il, "ssm_a"))), vk::Arg::B(DW(blk(il, "ssm_dt.bias"))),
 +                          vk::Arg::B(delta_state[il]), vk::Arg::B(ybuf), vk::Arg::B(yout),
-+                          vk::Arg::V(NVH), vk::Arg::V(NKH), vk::Arg::V(DK), vk::Arg::V(DV), vk::Arg::V(QSCALE)};
++                          vk::Arg::V(NVH), vk::Arg::V(NKH), vk::Arg::V(DK), vk::Arg::V(DV), vk::Arg::V(QSCALE),
++                          vk::Arg::V(1u), vk::Arg::V(CONVD), vk::Arg::V(2 * NVH)};
 +                d.grid[0] = NVH; d.tg[0] = DV; run1(d); }
 +            {   vk::Dispatch d; d.p = &pipe["gdn_norm_gate"];
 +                d.args = {vk::Arg::B(ybuf), vk::Arg::B(zbuf), vk::Arg::B(DW(blk(il, "ssm_norm.weight"))),
@@ -12681,7 +12696,7 @@ index 0000000..b57cf9c
 +        pf_loinj = A((size_t)M * (LR + HC)); pf_inject = A((size_t)M * HC);
 +        pf_mixed = A((size_t)M * NE); pf_block = A((size_t)M * NE);
 +        pf_qkvz = A((size_t)M * (CONVD + VD)); pf_qkv = A((size_t)M * CONVD);
-+        pf_z = A((size_t)M * VD); pf_y = A((size_t)M * VD); pf_ba = A((size_t)M * 2 * NVH);
++        pf_z = A((size_t)M * VD); pf_y = A((size_t)M * VD); pf_ba = A((size_t)M * 2 * NVH); pf_yo = A((size_t)M * VD);
 +        pf_qg = A((size_t)M * NH * 2 * HD); pf_qq = A((size_t)M * NH * HD); pf_gt = A((size_t)M * NH * HD);
 +        pf_k = A((size_t)M * NKV * HD); pf_v = A((size_t)M * NKV * HD); pf_attnout = A((size_t)M * NH * HD);
 +        pf_logits = A((size_t)M * NEXP); pf_idx = A((size_t)M * KUSE); pf_wsel = A((size_t)M * KUSE);
@@ -12806,31 +12821,28 @@ index 0000000..b57cf9c
 +            gemm_b(DW(blk(il, "attn_qkv_gate.weight")), tq->type, pf_mixed, pf_qkvz, NE, CONVD + VD, 1.0f, 0, 0, 0, M);
 +            const q4gguf::Tensor* tb = T(blk(il, "ssm_beta_alpha.weight"));
 +            gemm_b(DW(blk(il, "ssm_beta_alpha.weight")), tb->type, pf_mixed, pf_ba, NE, 2 * NVH, 1.0f, 0, 0, 0, M);
-+            for (uint32_t t = 0; t < M; ++t) {
-+                const size_t qz = (size_t)t * (CONVD + VD) * 4, qk = (size_t)t * CONVD * 4, zb = (size_t)t * VD * 4;
-+                {   vk::Dispatch d; d.p = &pipe["gdn_prep_conv"];
-+                    d.args = {vk::Arg::B(pf_qkvz, qz), vk::Arg::B(DW(blk(il, "ssm_conv1d.weight"))), vk::Arg::B(conv_state[il]),
-+                              vk::Arg::B(pf_qkv, qk), vk::Arg::B(pf_z, zb), vk::Arg::V(CONVD), vk::Arg::V(VD), vk::Arg::V(4u)};
-+                    d.grid[0] = (CONVD + VD + 255) / 256; d.tg[0] = 256; run1(d); }
-+                {   vk::Dispatch d; d.p = &pipe["gdn_prep_shift"];
-+                    d.args = {vk::Arg::B(pf_qkvz, qz), vk::Arg::B(conv_state[il]), vk::Arg::V(CONVD), vk::Arg::V(4u)};
-+                    d.grid[0] = (CONVD + 255) / 256; d.tg[0] = 256; run1(d); }
-+                {   vk::Dispatch d; d.p = &pipe["gdn_prep_l2"];
-+                    d.args = {vk::Arg::B(pf_qkv, qk), vk::Arg::V(KEYD), vk::Arg::V(DK), vk::Arg::V(EPS)};
-+                    d.grid[0] = NKH; d.grid[1] = 2; d.tg[0] = DK; run1(d); }
-+                {   vk::Dispatch d; d.p = &pipe["gdn_step"];
-+                    const size_t bao = (size_t)t * 2 * NVH * 4;
-+                    d.args = {vk::Arg::B(pf_qkv, qk), vk::Arg::B(pf_qkv, qk + KEYD * 4), vk::Arg::B(pf_qkv, qk + 2 * KEYD * 4),
-+                              vk::Arg::B(pf_z, zb), vk::Arg::B(pf_ba, bao), vk::Arg::B(pf_ba, bao + NVH * 4),
-+                              vk::Arg::B(DW(blk(il, "ssm_a"))), vk::Arg::B(DW(blk(il, "ssm_dt.bias"))),
-+                              vk::Arg::B(delta_state[il]), vk::Arg::B(pf_y, zb), vk::Arg::B(yout),
-+                              vk::Arg::V(NVH), vk::Arg::V(NKH), vk::Arg::V(DK), vk::Arg::V(DV), vk::Arg::V(QSCALE)};
-+                    d.grid[0] = NVH; d.tg[0] = DV; run1(d); }
-+                {   vk::Dispatch d; d.p = &pipe["gdn_norm_gate"];
-+                    d.args = {vk::Arg::B(pf_y, zb), vk::Arg::B(pf_z, zb), vk::Arg::B(DW(blk(il, "ssm_norm.weight"))),
-+                              vk::Arg::V(NVH), vk::Arg::V(DV), vk::Arg::V(EPS)};
-+                    d.grid[0] = NVH; d.tg[0] = DV; run1(d); }
-+            }
++            {   vk::Dispatch d; d.p = &pipe["gdn_prep_conv"];
++                d.args = {vk::Arg::B(pf_qkvz), vk::Arg::B(DW(blk(il, "ssm_conv1d.weight"))), vk::Arg::B(conv_state[il]),
++                          vk::Arg::B(pf_qkv), vk::Arg::B(pf_z), vk::Arg::V(CONVD), vk::Arg::V(VD), vk::Arg::V(4u)};
++                d.grid[0] = (CONVD + VD + 255) / 256; d.grid[1] = M; d.tg[0] = 256; run1(d); }
++            {   vk::Dispatch d; d.p = &pipe["gdn_prep_shift"];
++                d.args = {vk::Arg::B(pf_qkvz), vk::Arg::B(conv_state[il]), vk::Arg::V(CONVD), vk::Arg::V(4u), vk::Arg::V(M), vk::Arg::V(CONVD + VD)};
++                d.grid[0] = (CONVD + 255) / 256; d.tg[0] = 256; run1(d); }
++            {   vk::Dispatch d; d.p = &pipe["gdn_prep_l2"];
++                d.args = {vk::Arg::B(pf_qkv), vk::Arg::V(KEYD), vk::Arg::V(DK), vk::Arg::V(EPS), vk::Arg::V(CONVD)};
++                d.grid[0] = NKH; d.grid[1] = 2; d.grid[2] = M; d.tg[0] = DK; run1(d); }
++            {   vk::Dispatch d; d.p = &pipe["gdn_step"];
++                d.args = {vk::Arg::B(pf_qkv), vk::Arg::B(pf_qkv), vk::Arg::B(pf_qkv),
++                          vk::Arg::B(pf_z), vk::Arg::B(pf_ba), vk::Arg::B(pf_ba),
++                          vk::Arg::B(DW(blk(il, "ssm_a"))), vk::Arg::B(DW(blk(il, "ssm_dt.bias"))),
++                          vk::Arg::B(delta_state[il]), vk::Arg::B(pf_y), vk::Arg::B(pf_yo),
++                          vk::Arg::V(NVH), vk::Arg::V(NKH), vk::Arg::V(DK), vk::Arg::V(DV), vk::Arg::V(QSCALE),
++                          vk::Arg::V(M), vk::Arg::V(CONVD), vk::Arg::V(2 * NVH)};
++                d.grid[0] = NVH; d.tg[0] = DV; run1(d); }
++            {   vk::Dispatch d; d.p = &pipe["gdn_norm_gate"];
++                d.args = {vk::Arg::B(pf_y), vk::Arg::B(pf_z), vk::Arg::B(DW(blk(il, "ssm_norm.weight"))),
++                          vk::Arg::V(NVH), vk::Arg::V(DV), vk::Arg::V(EPS)};
++                d.grid[0] = NVH; d.grid[2] = M; d.tg[0] = DV; run1(d); }
 +            const q4gguf::Tensor* to = T(blk(il, "ssm_out.weight"));
 +            gemm_b(DW(blk(il, "ssm_out.weight")), to->type, pf_y, pf_block, VD, NE, 1.0f, 0, 0, 0, M);
 +            if (il == 0 && std::getenv("PF_TRACE")) {
@@ -12986,7 +12998,7 @@ index 0000000..b57cf9c
 +}  // namespace q4run
 diff --git a/engine/vulkan/src/q4_runner.h b/engine/vulkan/src/q4_runner.h
 new file mode 100644
-index 0000000..bddf430
+index 0000000..5b77a61
 --- /dev/null
 +++ b/engine/vulkan/src/q4_runner.h
 @@ -0,0 +1,128 @@
@@ -13077,7 +13089,7 @@ index 0000000..bddf430
 +    vk::Buffer pf_streams, pf_xn, pf_gate, pf_loinj, pf_inject, pf_mixed, pf_block;
 +    vk::Buffer pf_gx;  // gathered pick rows for segmented experts [M*KUSE][NE]
 +    vk::Buffer pf_expg, pf_expu, pf_expd;  // whole-tensor expert staging (leg47)
-+    vk::Buffer pf_qkvz, pf_qkv, pf_z, pf_y, pf_ba;
++    vk::Buffer pf_qkvz, pf_qkv, pf_z, pf_y, pf_ba, pf_yo;
 +    vk::Buffer pf_qg, pf_qq, pf_gt, pf_k, pf_v, pf_attnout;
 +    vk::Buffer pf_logits, pf_idx, pf_wsel, pf_ednall, pf_egu, pf_euu, pf_edns, pf_sg, pf_ids, pf_emb, pf_egs;
 +    vk::Buffer pf_A, pf_SX, pf_SUM, pf_BSCR;
@@ -14750,7 +14762,7 @@ index 0000000..fa0d29b
 +}
 diff --git a/engine/vulkan/tests/gdn_prep_test.cpp b/engine/vulkan/tests/gdn_prep_test.cpp
 new file mode 100644
-index 0000000..c4aa66c
+index 0000000..575d15a
 --- /dev/null
 +++ b/engine/vulkan/tests/gdn_prep_test.cpp
 @@ -0,0 +1,114 @@
@@ -14835,10 +14847,10 @@ index 0000000..c4aa66c
 +                       vk::Arg::V(conv_dim), vk::Arg::V(cs.vd), vk::Arg::V(cs.dc)};
 +            d1.grid[0] = (conv_dim + cs.vd + 255) / 256; d1.tg[0] = 256;
 +            vk::Dispatch d2; d2.p = &psh;
-+            d2.args = {vk::Arg::B(bqkvz), vk::Arg::B(bst), vk::Arg::V(conv_dim), vk::Arg::V(cs.dc)};
++            d2.args = {vk::Arg::B(bqkvz), vk::Arg::B(bst), vk::Arg::V(conv_dim), vk::Arg::V(cs.dc), vk::Arg::V(1u), vk::Arg::V(conv_dim + cs.vd)};
 +            d2.grid[0] = (conv_dim + 255) / 256; d2.tg[0] = 256;
 +            vk::Dispatch d3; d3.p = &pl2;
-+            d3.args = {vk::Arg::B(bqkv), vk::Arg::V(cs.kd), vk::Arg::V(cs.dk), vk::Arg::V(eps)};
++            d3.args = {vk::Arg::B(bqkv), vk::Arg::V(cs.kd), vk::Arg::V(cs.dk), vk::Arg::V(eps), vk::Arg::V(conv_dim)};
 +            d3.grid[0] = cs.nk; d3.grid[1] = 2; d3.tg[0] = cs.dk;
 +            ctx.run({d1, d2, d3});
 +
@@ -14870,10 +14882,10 @@ index 0000000..c4aa66c
 +}
 diff --git a/engine/vulkan/tests/gdn_step_test.cpp b/engine/vulkan/tests/gdn_step_test.cpp
 new file mode 100644
-index 0000000..0fc73be
+index 0000000..6831e1c
 --- /dev/null
 +++ b/engine/vulkan/tests/gdn_step_test.cpp
-@@ -0,0 +1,129 @@
+@@ -0,0 +1,131 @@
 +// gdn_step_test.cpp - parity gate for gdn_step.comp vs double oracle
 +// mirroring wubu_gdn.c fast semantics (kh = h % n_k_head, decay-first,
 +// sigmoid output gate). Real Qwen4 shape 32v/16k/128x128, 3 carry steps.
@@ -14916,12 +14928,13 @@ index 0000000..0fc73be
 +    }
 +    std::vector<double> state((size_t)NVH * DV * DK, 0.0);
 +    std::vector<float> gstate(state.size(), 0.0f);
-+    vk::Buffer bb = ctx.alloc(beta.size() * 4), ba = ctx.alloc(alpha.size() * 4);
++    vk::Buffer bb = ctx.alloc(2 * NVH * 4);  // beta[0..NVH) alpha[NVH..2NVH) combined (leg48 kernel)
++    vk::Buffer ba = bb;
 +    vk::Buffer bl = ctx.alloc(alog.size() * 4), bd = ctx.alloc(dtb.size() * 4);
 +    vk::Buffer bs = ctx.alloc(gstate.size() * 4);
 +    vk::Buffer by = ctx.alloc((size_t)NVH * DV * 4), bo = ctx.alloc((size_t)NVH * DV * 4);
 +    std::memcpy(bb.ptr, beta.data(), beta.size() * 4);
-+    std::memcpy(ba.ptr, alpha.data(), alpha.size() * 4);
++    std::memcpy((char*)bb.ptr + NVH * 4, alpha.data(), alpha.size() * 4);
 +    std::memcpy(bl.ptr, alog.data(), alog.size() * 4);
 +    std::memcpy(bd.ptr, dtb.data(), dtb.size() * 4);
 +
@@ -14954,18 +14967,19 @@ index 0000000..0fc73be
 +                refout[h * DV + j] = refy[h * DV + j] * sigmoid(z[h * DV + j]);
 +            }
 +        }
-+        vk::Buffer bq = ctx.alloc(q.size() * 4), bk = ctx.alloc(k.size() * 4);
-+        vk::Buffer bv = ctx.alloc(v.size() * 4), bz = ctx.alloc(z.size() * 4);
++        vk::Buffer bq = ctx.alloc((q.size() + k.size() + v.size()) * 4);  // combined q|k|v (leg48 kernel)
++        vk::Buffer bk = bq, bv = bq;
++        vk::Buffer bz = ctx.alloc(z.size() * 4);
 +        std::memcpy(bq.ptr, q.data(), q.size() * 4);
-+        std::memcpy(bk.ptr, k.data(), k.size() * 4);
-+        std::memcpy(bv.ptr, v.data(), v.size() * 4);
++        std::memcpy((char*)bq.ptr + q.size() * 4, k.data(), k.size() * 4);
++        std::memcpy((char*)bq.ptr + (q.size() + k.size()) * 4, v.data(), v.size() * 4);
 +        std::memcpy(bz.ptr, z.data(), z.size() * 4);
 +        std::memcpy(bs.ptr, gstate.data(), gstate.size() * 4);
 +        vk::Dispatch d; d.p = &p;
 +        d.args = {vk::Arg::B(bq), vk::Arg::B(bk), vk::Arg::B(bv), vk::Arg::B(bz), vk::Arg::B(bb),
 +                  vk::Arg::B(ba), vk::Arg::B(bl), vk::Arg::B(bd), vk::Arg::B(bs), vk::Arg::B(by),
 +                  vk::Arg::B(bo), vk::Arg::V(NVH), vk::Arg::V(NKH), vk::Arg::V(DK), vk::Arg::V(DV),
-+                  vk::Arg::V(qscale)};
++                  vk::Arg::V(qscale), vk::Arg::V(1u), vk::Arg::V(0u), vk::Arg::V(2 * NVH)};
 +        d.grid[0] = NVH; d.tg[0] = 128;
 +        ctx.run({d});
 +        const float* gy = by.as<float>();
