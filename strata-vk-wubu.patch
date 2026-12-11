@@ -14231,7 +14231,7 @@ index 0000000..7d08eff
 +}  // namespace q4gguf
 diff --git a/engine/vulkan/src/q4_runner.cpp b/engine/vulkan/src/q4_runner.cpp
 new file mode 100644
-index 0000000..e0b111f
+index 0000000..810ccd8
 --- /dev/null
 +++ b/engine/vulkan/src/q4_runner.cpp
 @@ -0,0 +1,1112 @@
@@ -15141,12 +15141,12 @@ index 0000000..e0b111f
 +                          vk::Arg::V(NH), vk::Arg::V(HD)};
 +                d.grid[0] = (NH * HD + 255) / 256; d.grid[2] = M; d.tg[0] = 256; run1(d); }
 +            {   vk::Dispatch d; d.p = &pipe["qsa_rope_norm"];
-+                d.args = {vk::Arg::B(DW(blk(il, "attn_q_norm.weight"))), vk::Arg::B(pf_qq),
++                d.args = {vk::Arg::B(pf_qq), vk::Arg::B(DW(blk(il, "attn_q_norm.weight"))),
 +                          vk::Arg::V(NH), vk::Arg::V(HD), vk::Arg::V(ROPE_DIM), vk::Arg::V(pos0),
 +                          vk::Arg::V(ROPE_BASE), vk::Arg::V(EPS)};
 +                d.grid[0] = NH; d.grid[2] = M; d.tg[0] = 256; run1(d); }
 +            {   vk::Dispatch d; d.p = &pipe["qsa_rope_norm"];
-+                d.args = {vk::Arg::B(DW(blk(il, "attn_k_norm.weight"))), vk::Arg::B(pf_k),
++                d.args = {vk::Arg::B(pf_k), vk::Arg::B(DW(blk(il, "attn_k_norm.weight"))),
 +                          vk::Arg::V(NKV), vk::Arg::V(HD), vk::Arg::V(ROPE_DIM), vk::Arg::V(pos0),
 +                          vk::Arg::V(ROPE_BASE), vk::Arg::V(EPS)};
 +                d.grid[0] = NKV; d.grid[2] = M; d.tg[0] = 256; run1(d); }
