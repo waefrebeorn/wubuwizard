@@ -4051,3 +4051,10 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - Full register: brain/SELF-IMPROVEMENT.md -- 25 failure cycles (failure -> root cause -> codified rule): bogus mid-function stamps, clock-base mixups, rc-masking pipes, loop-body stamps, first-occurrence anchors, optimize-before-measuring (parallel destroys/uploads, D2D merging, slice theory), aggregate-number acceptance, frontier-invariant corruption, late cross-phase flags, alloc-order placement, positional Vulkan inits, shadowed env gates, strided-loop coverage, /tmp harness rot, goal-flagging.
 - Codified into skill wubu-engine-measurement-protocol references/stamp-discipline.md (SKILL.md itself is at its 100k limit).
 - Meta-rule: every failure was caught by an existing gate; losses were latency spent believing wrong numbers. Stamp the sub-phase, state the invariant, verify the patch landed, treat aggregates as lies until split.
+
+## 2026-12-10 WAKEUP #67: overflow host-import -- wraps 1.72s -> 0.54s, load 3.13s -> 1.97s
+- Stamp-split first (reflection rules): sec1 staged loop proven fast (memcpy 152ms + submitwait 153ms per 3.14GB). Sec4 never entered it: past the VRAM watermark it took the host tier -- 512MB grid, per sub-chunk vkAllocateMemory+bind+map ~54ms + memcpy 44ms (12GB/s sysmem) = ~98ms x14.
+- RAM-staging probe (#67a) and sysmem-preference probe (#67b) both washed (pick_mem_type already returned sysmem type 2; BAR theory dead by stamp).
+- Fix: wrap() now computes physical pure-DL free space; wraps that cannot fit device-local (sec4) take the existing VK_EXT_external_memory_host import path (zero-copy from the already-resident ANON arena), wraps that fit (sec1) still staged-upload VRAM-resident. Escape STRATA_VK_NO_WRAP_IMPORT=1.
+- Measured: wraps 1.72->0.54s, wrap buffers 2.94->1.76s, loaded 3.13->1.97s. Steady-state A/B clean: TIME_GRAPH total 11482 vs 11471 baseline, gu_reg 1868v1860, relpos 511=511; bench512 fp exact 83.9; suffix_edit/code IDENTICAL; escape fp exact.
+- Side notes kept: alloc_staging for staged loop (wash-neutral), pick_mem_type prefer_sysmem param (host tier only), per-step wrap stamps in common.h.
