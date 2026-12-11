@@ -3792,3 +3792,28 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   either int8 global scratch staging or ggml-style decode callbacks
   (coopMatLoadTensorNV decodeFuncB dequantizes IQ on the fly).
   Probe per-element ops in toy first.
+
+## 2026-12-10 WAKEUP #39: REG+DNSH default-on; CM2-int8 matrix closed
+- REG+DNSH combined measured: bench512 78.1 ppts fp `dcdceeec...`
+  (gu_reg 2342.4 + dn_sh 996.9); dump147 combined (REG+DNSH):
+  garbage 0, argmax 146/147, maxrms 1.295 -- dn_sh byte-identical
+  contribution, gu_reg Q8 rounding only. Both now DEFAULT-ON in
+  ink_vk_runner.h (helpers moe_reg_default_on/moe_dnsh_default_on);
+  escapes INK_VK_NO_MOE_REG=1 / INK_VK_MOE_REG=0 (resp. DNSH).
+  Verified 4 modes: default 78.3 / NO_REG+NO_DNSH 63.6 / NO_DNSH
+  73.6 / REG=0+DNSH=0 63.5, all fp `dcdceeec...`. DNREG remains
+  opt-in (lossy). Default Vulkan prefill: 63.6 -> 78.3 ppts.
+- CM2-int8 matrix CLOSED (driver 615.71.09 + glslang 11.16.7):
+  plain WG-scope int8 tensor GEMM exact (0.45 TOPS toy, latency-
+  bound); subgroup int8 CM2 HANGS; WG int8 + convert-ctor/MulAdd-
+  identity fp32 accumulate HANGS; WG int8 + per-element scale
+  callback HANGS; classic int8 shared/dynamic HANGS (only const-0
+  global trivially works). The CUDA iq_tc in-register scale-FMA
+  has NO working Vulkan int8 analogue on this driver. Revisit only
+  after driver/glslang update (retest toys in /tmp/cm2gemm8.comp,
+  /tmp/cm2pe_wg.comp).
+- Exact-class ceiling on this substrate = REG+DNSH 78.3 ppts
+  (DP4A) vs CUDA int8-TC 578. Fast tier remains CM-on 235 ppts
+  (lossy fp16 staging). Remaining exact-class pools: bf16_mm
+  1092ms, f32_mm 515ms (trunk scalar) -- bf16_cm is lossy-class;
+  exact trunk TC would need the same blocked int8 path.
