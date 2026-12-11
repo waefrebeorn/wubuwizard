@@ -3459,7 +3459,7 @@ index 994045e..6e08ddf 100644
          expert_dev_buf = cx.alloc_device(experts.size() * sizeof(InkExpertDev));
          cx.transfer({vk::Context::write(expert_dev_buf, 0, experts.data(), experts.size() * sizeof(InkExpertDev))});
 diff --git a/engine/src/inkling2/vulkan/ink_vk_runner.h b/engine/src/inkling2/vulkan/ink_vk_runner.h
-index 9e4584d..e0905f9 100644
+index 9e4584d..50badb2 100644
 --- a/engine/src/inkling2/vulkan/ink_vk_runner.h
 +++ b/engine/src/inkling2/vulkan/ink_vk_runner.h
 @@ -17,13 +17,19 @@
@@ -3812,7 +3812,7 @@ index 9e4584d..e0905f9 100644
          cx->reserve_transfer((size_t)c.n_visits * 6 * (c.n_kv * c.head_dim + c.hidden) * sizeof(float));
          b_tree_parent   = cx->alloc(32 * sizeof(int32_t));
          b_tree_anc_mask = cx->alloc(32 * sizeof(uint32_t));
-@@ -653,73 +868,166 @@ struct InkVulkanRunner {
+@@ -653,73 +868,169 @@ struct InkVulkanRunner {
          b_slot_tok_off = cx->alloc((size_t)max_slots * 4);
          b_slot_tok_cnt = cx->alloc((size_t)max_slots * 4);
          b_slot_tok_idx = cx->alloc(MB * 4);
@@ -3982,6 +3982,7 @@ index 9e4584d..e0905f9 100644
 +                if (fb->ptr) memset(fb->ptr, 0, (size_t)c.n_visits * 4);
 +            worker_ = std::thread([this] { doorbell_worker(); });
 +            fprintf(stderr, "[ink_vk] doorbell: ON (in-graph staging)\n");
++        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] runner: misc doorbell done %.3fs\n", vk::now_s() - _rt0);
 +        }
 +        b_moe_uexp  = scratch_take(c.n_experts * 4);
 +        b_moe_uoff  = scratch_take(c.n_experts * 4);
@@ -3993,6 +3994,7 @@ index 9e4584d..e0905f9 100644
 +        b_q8act     = scratch_take(2048 * 72 * 9 * 4);
 +        b_q8h       = scratch_take(4096 * 36 * 9 * 4);
 +        cx->transfer({vk::Context::write(b_gridtab, 0, kInkMoeGridTab, sizeof(kInkMoeGridTab))});
++        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] runner: misc gridtab done %.3fs\n", vk::now_s() - _rt0);
 +        b_moe_h     = scratch_take(MB * c.top_k * c.inter * 4);
 +        b_moe_yp    = scratch_take(MB * c.top_k * D * 4);
 +        b_moe_raw   = scratch_take(MB * D * 4);
@@ -4001,6 +4003,7 @@ index 9e4584d..e0905f9 100644
 +        b_h_out     = scratch_take(MB * D * 4);
 +        b_h_norm    = scratch_take(MB * D * 4);
 +        b_h_gather  = scratch_take(64ul * D * 4);
++        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] runner: misc scratch2 done %.3fs\n", vk::now_s() - _rt0);
          // Logits buffer: up to min(max_batch, 64) rows simultaneously (prefill uses last-token-only mode!)
          const size_t logits_bytes = (size_t)std::min(max_batch, 64) * c.vocab_padded * 4;
 -        b_logits    = cx->alloc_device(logits_bytes);
@@ -4036,7 +4039,7 @@ index 9e4584d..e0905f9 100644
              b_top128_id       = al(64ul * 128ul * sizeof(int32_t));
              b_top128_val      = al(64ul * 128ul * sizeof(float));
              b_top128_fin      = al(64ul);
-@@ -730,48 +1038,48 @@ struct InkVulkanRunner {
+@@ -730,48 +1041,48 @@ struct InkVulkanRunner {
              for (int l = 0; l < 3; ++l) {
                  dsp_kv_stride[l] = c.dspark_is_swa[l] ? std::min(max_ctx, c.dspark_swa_win) : max_ctx;
                  const size_t dkv = (size_t)max_slots * (size_t)dsp_kv_stride[l] * c.n_kv * c.head_dim * sizeof(uint16_t);
@@ -4126,7 +4129,7 @@ index 9e4584d..e0905f9 100644
  
              // Precompute EXACT low-rank M_eff = unembed @ hidden_out.weight [V, 256] as Q8_ROW (~52 MiB, ~12 ms at init)!
              const auto& uti = mod->man.get("model.llm.unembed.weight");
-@@ -779,9 +1087,9 @@ struct InkVulkanRunner {
+@@ -779,9 +1090,9 @@ struct InkVulkanRunner {
              if ((uti.fmt == FMT_BF16 || uti.fmt == FMT_Q8ROW || uti.fmt == FMT_S6) &&
                  (hti.fmt == FMT_F32 || hti.fmt == FMT_BF16 || hti.fmt == FMT_Q8ROW) &&
                  hti.rows() == (uint64_t)D && hti.cols() == 256ul) {
@@ -4139,7 +4142,7 @@ index 9e4584d..e0905f9 100644
                  uint16_t* dst_t = w_hout_t.as<uint16_t>();
                  auto f32_to_f16 = [](float f) -> uint16_t {
                      __fp16 h = (__fp16)f;
-@@ -871,10 +1179,9 @@ struct InkVulkanRunner {
+@@ -871,10 +1182,9 @@ struct InkVulkanRunner {
              p_mpp_prep_qr        = cx->pipeline(lib_mpp, "ink_mpp_prep_qr");
              p_mpp_relpos_gqa_pf  = cx->pipeline(lib_mpp, "ink_mpp_relpos_gqa_pf");
              p_mpp_relpos_gqa_pf_v2 = cx->pipeline(lib_mpp, "ink_mpp_relpos_gqa_pf_v2");
@@ -4151,7 +4154,7 @@ index 9e4584d..e0905f9 100644
              b_mpp_x_f16     = al_m(std::max((size_t)8 * 9216, 3ul * MB * 4608ul) * sizeof(uint16_t));
              b_mpp_tmp_out   = al_m(MB * (6552ul + 2112ul) * sizeof(float));
              b_mpp_qh        = al_m(24ul * mb_pad * 128ul * sizeof(uint16_t));
-@@ -929,23 +1236,23 @@ struct InkVulkanRunner {
+@@ -929,23 +1239,23 @@ struct InkVulkanRunner {
                  for (int il = 0; il < c.n_phys; ++il) {
                      std::string p = "model.llm.layers." + std::to_string(il);
                      const bool is_swa = (c.is_swa[il] != 0);
@@ -4180,7 +4183,7 @@ index 9e4584d..e0905f9 100644
                      cvt_q8_trunk(p + ".attn.wo_ud.weight", w_wo_i8_q[il], w_wo_i8_s[il], 0);
                  }
                  const char* cnames[4] = {"attn", "k", "v", "mlp"};
-@@ -953,10 +1260,10 @@ struct InkVulkanRunner {
+@@ -953,10 +1263,10 @@ struct InkVulkanRunner {
                      std::string p = "model.llm.layers." + std::to_string(il);
                      const int ci = il - c.core_start;
                      for (int j = 0; j < 4; ++j) {
@@ -4195,7 +4198,7 @@ index 9e4584d..e0905f9 100644
                          cvt_q8_trunk(p + ".controllers." + cnames[j] + ".down_weight",   w_ctrl_dn_i8_q[ci][j], w_ctrl_dn_i8_s[ci][j], 0);
                          cvt_q8_trunk(p + ".controllers." + cnames[j] + ".gain_weight",   w_ctrl_gf_i8_q[ci][j], w_ctrl_gf_i8_s[ci][j], 0);
                          cvt_q8_trunk(p + ".controllers." + cnames[j] + ".forget_weight", w_ctrl_gf_i8_q[ci][j], w_ctrl_gf_i8_s[ci][j], D);
-@@ -965,8 +1272,8 @@ struct InkVulkanRunner {
+@@ -965,8 +1275,8 @@ struct InkVulkanRunner {
                  // Quantize BF16 unembed [V, D] -> Q8_ROW (halves unembed BW: 922 -> 461 MB, -0.9 ms M=1 / -3.7 ms C16!)
                  const auto& uti = mod->man.get("model.llm.unembed.weight");
                  if (uti.fmt == FMT_BF16) {
@@ -4206,7 +4209,7 @@ index 9e4584d..e0905f9 100644
                      vk::Dispatch du;
                      du.barrier = false;
                      du.p = &p_mpp_bf16_to_q8;
-@@ -1011,22 +1318,22 @@ struct InkVulkanRunner {
+@@ -1011,22 +1321,22 @@ struct InkVulkanRunner {
                  for (int il = 0; il < c.n_phys; ++il) {
                      std::string p = "model.llm.layers." + std::to_string(il);
                      const bool is_swa = (c.is_swa[il] != 0);
@@ -4233,7 +4236,7 @@ index 9e4584d..e0905f9 100644
                      cvt_trunk(p + ".attn.wo_ud.weight", w_wo_f16[il], 0);
                  }
                  const char* cnames[4] = {"attn", "k", "v", "mlp"};
-@@ -1034,8 +1341,8 @@ struct InkVulkanRunner {
+@@ -1034,8 +1344,8 @@ struct InkVulkanRunner {
                      std::string p = "model.llm.layers." + std::to_string(il);
                      const int ci = il - c.core_start;
                      for (int j = 0; j < 4; ++j) {
@@ -4244,7 +4247,7 @@ index 9e4584d..e0905f9 100644
                          cvt_trunk(p + ".controllers." + cnames[j] + ".down_weight",   w_ctrl_dn_f16[ci][j], 0);
                          cvt_trunk(p + ".controllers." + cnames[j] + ".gain_weight",   w_ctrl_gf_f16[ci][j], 0);
                          cvt_trunk(p + ".controllers." + cnames[j] + ".forget_weight", w_ctrl_gf_f16[ci][j], D);
-@@ -1049,7 +1356,7 @@ struct InkVulkanRunner {
+@@ -1049,7 +1359,7 @@ struct InkVulkanRunner {
                          use_dspark_f16 = true;
                          auto cvt_dsp = [&](const std::string& name, vk::Buffer& dst_b) {
                              const auto& ti = mod->man.get_d(name);
@@ -4253,7 +4256,7 @@ index 9e4584d..e0905f9 100644
                              cvt_tensor(ti, mod->dw(name), dst_b, 0);
                          };
                          for (int dl = 0; dl < 3; ++dl) {
-@@ -1118,6 +1425,7 @@ struct InkVulkanRunner {
+@@ -1118,6 +1428,7 @@ struct InkVulkanRunner {
              }
          }
  
@@ -4261,7 +4264,7 @@ index 9e4584d..e0905f9 100644
          fprintf(stderr,
                  "[ink_vk] runner ready: slots=%d ctx=%d batch=%d dflash2=%d dspark=%d vision=%s mpp=%d(trunk_f16=%d,trunk_i8=%d,kv_fp8=%d) m5max=%s | KV=%.1f MiB SC=%.1f MiB TotalAlloc=%.2f GiB\n",
                  max_slots, max_ctx, max_batch, (int)use_dflash2, (int)use_dspark,
-@@ -1126,6 +1434,7 @@ struct InkVulkanRunner {
+@@ -1126,6 +1437,7 @@ struct InkVulkanRunner {
                  m5.active ? (m5.exact ? "EXACT" : "FAST") : "OFF",
                  kv_bytes_tot / (1024.0 * 1024.0), sc_bytes_tot / (1024.0 * 1024.0),
                  cx->allocated() / (1024.0 * 1024.0 * 1024.0));
@@ -4269,7 +4272,7 @@ index 9e4584d..e0905f9 100644
          return true;
      }
  
-@@ -1230,6 +1539,17 @@ struct InkVulkanRunner {
+@@ -1230,6 +1542,17 @@ struct InkVulkanRunner {
                  d.p = &p_lin_bf16_mv;
                  d.grid[0] = (uint32_t)((N + 15) / 16);
                  d.tg[0] = 256;
@@ -4287,7 +4290,7 @@ index 9e4584d..e0905f9 100644
              } else {
                  // vk V1: generic mv kernel covers any M (mm path unported).
                  d.p = &p_lin_bf16_mv;
-@@ -1252,7 +1572,19 @@ struct InkVulkanRunner {
+@@ -1252,7 +1575,19 @@ struct InkVulkanRunner {
                  d.tg[0] = 256;
              }
          } else if (ti.fmt == FMT_F32) {
@@ -4308,7 +4311,7 @@ index 9e4584d..e0905f9 100644
                  d.p = &p_lin_f32;
                  d.grid[0] = (uint32_t)((N + 3) / 4);
                  d.grid[1] = (uint32_t)((M + 3) / 4);
-@@ -1364,6 +1696,69 @@ struct InkVulkanRunner {
+@@ -1364,6 +1699,69 @@ struct InkVulkanRunner {
      }
  
      double exec_dispatches(const std::vector<vk::Dispatch>& ds) {
@@ -4378,7 +4381,7 @@ index 9e4584d..e0905f9 100644
          if (m5.active && m5.use_flat_tape) {
              flat_ds_.clear();
              if (flat_ds_.capacity() < ds.size()) flat_ds_.reserve(ds.size());
-@@ -1386,6 +1781,224 @@ struct InkVulkanRunner {
+@@ -1386,6 +1784,224 @@ struct InkVulkanRunner {
          return cx->run_graph(ds);
      }
  
@@ -4603,7 +4606,7 @@ index 9e4584d..e0905f9 100644
      void push_f32_to_f16(std::vector<vk::Dispatch>& ds, const vk::Arg& src, const vk::Arg& dst, int n_floats, bool barrier = true) {
          vk::Dispatch d;
          d.barrier = barrier;
-@@ -2245,7 +2858,7 @@ struct InkVulkanRunner {
+@@ -2245,7 +2861,7 @@ struct InkVulkanRunner {
  
              // Router (exact FP32!) + Top-8 (+ fused M==1 moe_plan -> kills 48 barriers!) + MoE
              push_trunk_linear(ds, p + ".mlp.gate.weight", vk::Arg::B(b_mlp_in), vk::Arg::B(b_r_logits), M, -1, true, true);
@@ -4612,7 +4615,7 @@ index 9e4584d..e0905f9 100644
              const bool layer_has_gguf = (((layer_gu_mask[ip] | layer_dn_mask[ip]) & (1u << FMT_GGUF_RAW)) != 0);
              const int mpp_moe_min_m = [&]() {
                  if (m5.active) {
-@@ -2416,9 +3029,12 @@ struct InkVulkanRunner {
+@@ -2416,9 +3032,12 @@ struct InkVulkanRunner {
                      vk::Dispatch d;
                      d.p = &p_router_topk8_plan_m1; d.grid[0] = 1; d.tg[0] = 128;
                      d.args = {vk::Arg::B(b_r_logits), mod->tw(p + ".mlp.gate.bias"),
@@ -4627,7 +4630,7 @@ index 9e4584d..e0905f9 100644
                      ds.push_back(std::move(d));
                  } else {
                      {
-@@ -2432,13 +3048,13 @@ struct InkVulkanRunner {
+@@ -2432,13 +3051,13 @@ struct InkVulkanRunner {
                          int P = M * c.top_k;
                          vk::Dispatch d;
                          d.p = &p_moe_plan; d.grid[0] = 1; d.tg[0] = 128;
@@ -4643,7 +4646,7 @@ index 9e4584d..e0905f9 100644
                  if (use_moe_mm) {
                      {
                          vk::Dispatch d;
-@@ -2446,7 +3062,7 @@ struct InkVulkanRunner {
+@@ -2446,7 +3065,7 @@ struct InkVulkanRunner {
                              : (layer_homog_gu[ip] == 16) ? &p_moe_gu_mm_mx8 : &p_moe_gu_mm_gen;
                          d.ind_off = 8 * sizeof(uint32_t);
                          d.tg[0] = 256; d.indirect = &b_moe_meta;
@@ -4652,7 +4655,7 @@ index 9e4584d..e0905f9 100644
                                    vk::Arg::B(b_moe_tiles), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
                                    vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_h),
                                    mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
-@@ -2458,7 +3074,7 @@ struct InkVulkanRunner {
+@@ -2458,7 +3077,7 @@ struct InkVulkanRunner {
                              : (layer_homog_dn[ip] == 16) ? &p_moe_dn_mm_mx8 : &p_moe_dn_mm_gen;
                          d.ind_off = 8 * sizeof(uint32_t);
                          d.tg[0] = 256; d.indirect = &b_moe_meta;
@@ -4661,7 +4664,7 @@ index 9e4584d..e0905f9 100644
                                    vk::Arg::B(b_moe_tiles), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
                                    vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_h), vk::Arg::B(b_moe_yp),
                                    mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
-@@ -2475,7 +3091,7 @@ struct InkVulkanRunner {
+@@ -2475,7 +3094,7 @@ struct InkVulkanRunner {
                              d.barrier = first; first = false;
                              d.p = &p_moe_gu_rco[ri]; d.ind_off = 5 * sizeof(uint32_t);
                              d.tg[0] = 256; d.indirect = &b_moe_meta;
@@ -4670,7 +4673,7 @@ index 9e4584d..e0905f9 100644
                                        vk::Arg::B(b_moe_uexp), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
                                        vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_h),
                                        mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
-@@ -2484,12 +3100,48 @@ struct InkVulkanRunner {
+@@ -2484,12 +3103,48 @@ struct InkVulkanRunner {
                      } else {
                          vk::Dispatch d;
                          // vk V1: generic situ kernel covers every codec.
@@ -4721,7 +4724,7 @@ index 9e4584d..e0905f9 100644
                          ds.push_back(std::move(d));
                      }
                      if (m5.active && !m5.exact && layer_all_rco_dn[ip]) {
-@@ -2500,7 +3152,7 @@ struct InkVulkanRunner {
+@@ -2500,7 +3155,7 @@ struct InkVulkanRunner {
                              d.barrier = first; first = false;
                              d.p = &p_moe_dn_rco[ri]; d.ind_off = 5 * sizeof(uint32_t);
                              d.tg[0] = 256; d.indirect = &b_moe_meta;
@@ -4730,7 +4733,7 @@ index 9e4584d..e0905f9 100644
                                        vk::Arg::B(b_moe_uexp), vk::Arg::B(b_moe_uoff), vk::Arg::B(b_moe_ucnt),
                                        vk::Arg::B(b_moe_pairs), vk::Arg::B(b_moe_meta), vk::Arg::B(b_moe_h), vk::Arg::B(b_moe_yp),
                                        mod->sec4_arg(1), mod->sec4_arg(2), mod->sec4_arg(3)};
-@@ -2511,10 +3163,46 @@ struct InkVulkanRunner {
+@@ -2511,10 +3166,46 @@ struct InkVulkanRunner {
                          // vk V1: generic situ dn kernel covers every codec.
                          d.p = M == 1 ? &p_moe_dn_m1 : M >= kMoePfMinM ? &p_moe_dn_pf : &p_moe_dn; d.ind_off = 2 * sizeof(uint32_t);
                          d.tg[0] = 256; d.indirect = &b_moe_meta;
@@ -4778,7 +4781,7 @@ index 9e4584d..e0905f9 100644
                          ds.push_back(std::move(d));
                      }
                  }
-@@ -2931,7 +3619,7 @@ struct InkVulkanRunner {
+@@ -2931,7 +3622,7 @@ struct InkVulkanRunner {
          const int D = c.hidden;
          const int M_stride = M * D;
          const bool is_tree = step.is_tree;
@@ -4787,7 +4790,7 @@ index 9e4584d..e0905f9 100644
          const OutShape shape{logits_out != nullptr, argmax_out != nullptr, cand_out ? cand_out->K : 0};
          std::vector<vk::Dispatch> ds;
          std::vector<size_t> visit_marks;
-@@ -3035,7 +3723,11 @@ struct InkVulkanRunner {
+@@ -3035,7 +3726,11 @@ struct InkVulkanRunner {
              fprintf(stderr, "[dump argmax] %d %d %d %d\n", ai[0], ai[1], ai[2], ai[3]);
              return true;
          }
@@ -4800,7 +4803,7 @@ index 9e4584d..e0905f9 100644
              if (!tape.cb) tape = cx->record_graph(ds);
              cx->submit(tape);
              InkBatchStep next = step;
-@@ -3097,6 +3789,32 @@ struct InkVulkanRunner {
+@@ -3097,6 +3792,32 @@ struct InkVulkanRunner {
              }
          }
  

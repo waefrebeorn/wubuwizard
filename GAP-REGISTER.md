@@ -4116,3 +4116,8 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - Pool claim still first inside the call -> alloc order/placement unchanged (#65-safe). Escapes: INK_VK_NO_WRAP_EARLY=1, auto-off under INK_VK_POOL_H2D/INK_VK_NO_WRAP_ASYNC/INK_VK_EARLY_SEC1.
 - Measured: load 0.94->0.84s (wraps slowed 0.43->0.69 under CPU contention with the 16-thread loop; net still positive). Bench512 fp golden both modes, suffix x2 IDENTICAL, serve canonical, zombies 0.
 - Note: for transcode-heavy models pool slots are now sized by planned (upper-bound) sizes instead of written finals -- correct (dev entries consistent, tail padding ignored), residency may differ slightly.
+
+## 2026-12-10 WAKEUP #78: runner-init misc segments stamped; growth tuning rejected
+- Segments (warm): pipelines 0.014, arenas 0.039, visits 0.039, doorbell done 0.079 (host-misc+aperture allocs 0.041), gridtab 0.082, scratch2 0.127 (scratch arena allocs 0.045), misc done 0.137, init-total 0.14.
+- Tried 256MB first scratch arena + 16MB first host arena: scratch segment vanished but init regressed 0.14->0.21s -- 512MB total pending zero-fills hit the flush threshold mid-init (submit+wait ~0.1s). Reverted; 64MB/4MB starts keep pending <512MB so the flush defers past init.
+- Verdict: init floor ~0.14s is driver alloc latency (3 scratch + ~4 aperture allocs); further cuts need fewer/bigger driver allocs without flushing -- not justified at 0.04s scale.
