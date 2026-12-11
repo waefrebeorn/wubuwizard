@@ -4215,3 +4215,4 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - LEG 35: q4k_mv rewritten to ggml MMV pattern (16 thr/block, vec4 x, per-thread word unpack) replacing warp6 same-commit. 12288x2048: 97 -> ~131 GB/s interleaved. Gotcha found: unmasked w>>24 in lo-nibble vec4 (full byte). Decode 22.5 tok/s.
 - LEG 37: fence spin-poll in vk_rt waits. Decode 23.4 tok/s.
 - LEG 38: route timer; prestage rejected (prev-token picks don't repeat). Decode 23.3. NEXT: coopmat probe for prefill + batched-miss GEMV.
+- LEG 39: PREFILL GEMM EXISTS. q8_act + q4k_gemm (KHR coopmat int8, subgroup 16x16x32). Gate relRMS 8.13e-05; 2513 GFLOPS @512x8192x2048. Decode runner untouched (23.3 tok/s). NEXT: BN64/BM128 tile tuning + Q8_0/Q6_K GEMMs + grouped expert GEMM + runner prefill path (GDN chunk scan, QSA chunk attn).
