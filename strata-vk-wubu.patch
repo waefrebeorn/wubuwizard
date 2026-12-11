@@ -4889,6 +4889,19 @@ index 7a00761..e5bef28 100644
              std::snprintf(num, sizeof num, "%05d", i);
              load_shard(m[1].str() + num + m[3].str() + m[4].str() + m[5].str(), i == 1);
          }
+diff --git a/engine/vulkan/CMakeLists.txt b/engine/vulkan/CMakeLists.txt
+index 6707c27..60415db 100644
+--- a/engine/vulkan/CMakeLists.txt
++++ b/engine/vulkan/CMakeLists.txt
+@@ -39,6 +39,8 @@ add_executable(vk_transfer_test tests/vk_transfer_test.cpp)
+ target_link_libraries(vk_transfer_test PRIVATE vk_rt)
+ add_executable(vk_drain_budget_test tests/vk_drain_budget_test.cpp)
+ target_link_libraries(vk_drain_budget_test PRIVATE vk_rt)
++add_executable(q4k_mv_test tests/q4k_mv_test.cpp)
++target_link_libraries(q4k_mv_test PRIVATE vk_rt)
+ 
+ # Phase 2+: strata_vulkan_host (shared engine core from ../src compiled as
+ # CXX) + strata_vulkan_kernels (src/engine/*.cpp Vulkan impls + generated
 diff --git a/engine/vulkan/shaders/inkling2/ink_attn_res_mix.comp b/engine/vulkan/shaders/inkling2/ink_attn_res_mix.comp
 index 4fd5adb..46e5035 100644
 --- a/engine/vulkan/shaders/inkling2/ink_attn_res_mix.comp
@@ -8367,6 +8380,90 @@ diff --git a/engine/vulkan/shaders/inkling2/nb_silu_mul.spv b/engine/vulkan/shad
 new file mode 100644
 index 0000000..e27f512
 Binary files /dev/null and b/engine/vulkan/shaders/inkling2/nb_silu_mul.spv differ
+diff --git a/engine/vulkan/shaders/q4/q4k_mv.comp b/engine/vulkan/shaders/q4/q4k_mv.comp
+new file mode 100644
+index 0000000..f51c8d0
+--- /dev/null
++++ b/engine/vulkan/shaders/q4/q4k_mv.comp
+@@ -0,0 +1,74 @@
++// q4k_mv.comp - Q4_K matvec (M=1 decode GEMV) for the Qwen4 q4lite Vulkan port.
++// One thread per output row. Grid (ceil(rows/256),1,1), local 256.
++// Q4_K superblock = 144 bytes / 256 elems: d(fp16) dmin(fp16) scales[12] qs[128].
++// Semantics mirror wubuwizard gguf_reader.c dequantize_q4_K_row / in2_dot_q4k_blk
++// (crossed axes: low nibbles of a 32-byte chunk -> elems j..j+31 with scale pair
++// (d1,m1); high nibbles -> elems j+32..j+63 with (d2,m2); block bytes 0..15 header,
++// qs at +16). Buffers are uint views; bytes extracted little-endian.
++#version 450
++
++layout(local_size_x = 256) in;
++
++layout(set = 0, binding = 0) readonly buffer W { uint w[]; };
++layout(set = 0, binding = 1) readonly buffer X { float x[]; };
++layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
++
++layout(push_constant) uniform PC { uint n_in; uint rows; } pc;
++
++uint byte_at(uint idx) {
++    return (w[idx >> 2] >> ((idx & 3u) * 8u)) & 0xFFu;
++}
++
++float half_at(uint byte_idx) {
++    uint word = (w[byte_idx >> 2] >> ((byte_idx & 3u) * 8u)) & 0xFFFFu;
++    return unpackHalf2x16(word).x;
++}
++
++// get_scale_min_k4 (ggml): j in 0..7 over the 12 scale bytes.
++void scale_min(uint j, uint q0, uint q1, uint q2, uint q3, uint q4, uint q5, uint q6, uint q7, uint q8, uint q9, uint q10, uint q11, out uint d, out uint m) {
++    uint qq[12] = uint[12](q0, q1, q2, q3, q4, q5, q6, q7, q8, q9, q10, q11);
++    if (j < 4u) {
++        d = qq[j] & 63u;
++        m = qq[j + 4u] & 63u;
++    } else {
++        d = (qq[j + 4u] & 0xFu) | ((qq[j - 4u] >> 6u) << 4u);
++        m = (qq[j + 4u] >> 4u) | ((qq[j] >> 6u) << 4u);
++    }
++}
++
++void main() {
++    const uint row = gl_GlobalInvocationID.x;
++    if (row >= pc.rows) return;
++    const uint nb = pc.n_in / 256u;
++    const uint row_bytes = nb * 144u;
++    uint base = row * row_bytes;
++    float acc = 0.0;
++    for (uint b = 0u; b < nb; ++b) {
++        const uint blk = base + b * 144u;
++        const float d = half_at(blk);
++        const float dmin = half_at(blk + 2u);
++        uint sc[12];
++        for (uint i = 0u; i < 12u; ++i) sc[i] = byte_at(blk + 4u + i);
++        uint is = 0u;
++        for (uint j = 0u; j < 256u; j += 64u) {
++            uint s1, m1, s2, m2;
++            scale_min(is, sc[0], sc[1], sc[2], sc[3], sc[4], sc[5], sc[6], sc[7], sc[8], sc[9], sc[10], sc[11], s1, m1);
++            scale_min(is + 1u, sc[0], sc[1], sc[2], sc[3], sc[4], sc[5], sc[6], sc[7], sc[8], sc[9], sc[10], sc[11], s2, m2);
++            const float d1 = d * float(s1), m1v = dmin * float(m1);
++            const float d2 = d * float(s2), m2v = dmin * float(m2);
++            const uint bq = blk + 16u + j / 2u;
++            const uint xbase = b * 256u + j;
++            float a0 = 0.0, a1 = 0.0;
++            for (uint l = 0u; l < 32u; ++l) {
++                const uint byte = byte_at(bq + l);
++                const float qlo = float(byte & 0xFu);
++                const float qhi = float(byte >> 4u);
++                a0 += (d1 * qlo - m1v) * x[xbase + l];
++                a1 += (d2 * qhi - m2v) * x[xbase + 32u + l];
++            }
++            acc += a0 + a1;
++            is += 2u;
++        }
++    }
++    y[row] = acc;
++}
+diff --git a/engine/vulkan/shaders/q4/q4k_mv.spv b/engine/vulkan/shaders/q4/q4k_mv.spv
+new file mode 100644
+index 0000000..2c641b8
+Binary files /dev/null and b/engine/vulkan/shaders/q4/q4k_mv.spv differ
 diff --git a/engine/vulkan/src/vk_rt.cpp b/engine/vulkan/src/vk_rt.cpp
 index 73e1762..523d87f 100644
 --- a/engine/vulkan/src/vk_rt.cpp
@@ -9808,6 +9905,170 @@ index d329ea4..11648b1 100644
      bool safe_math_locked_ = false;
  };
  
+diff --git a/engine/vulkan/tests/q4k_mv_test.cpp b/engine/vulkan/tests/q4k_mv_test.cpp
+new file mode 100644
+index 0000000..b6cae11
+--- /dev/null
++++ b/engine/vulkan/tests/q4k_mv_test.cpp
+@@ -0,0 +1,158 @@
++// q4k_mv_test.cpp - parity gate for q4/q4k_mv.comp vs a CPU oracle that
++// mirrors wubuwizard gguf_reader.c dequantize_q4_K_row + dot semantics
++// (get_scale_min_k4 crossed indexing included). Synthetic Q4_K matrix with
++// deterministic bytes; odd row count exercises the grid tail. Then a
++// 8192x2048 timing shape (the GDN trunk projection size) printed for the
++// ledger - timing is report-only, parity is the gate.
++// Exit 0 = PASS.
++#include "../src/vk_rt.h"
++
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++
++static float f16_to_f32(uint16_t h) {
++    uint32_t sign = (h & 0x8000u) << 16;
++    int exp = (h >> 10) & 0x1f;
++    uint32_t frac = h & 0x3ffu;
++    uint32_t bits;
++    if (exp == 0) {
++        if (frac == 0) bits = sign;
++        else {
++            exp = -14;
++            while (!(frac & 0x400u)) { frac <<= 1; --exp; }
++            frac &= 0x3ffu;
++            bits = sign | ((uint32_t)(exp + 127) << 23) | (frac << 13);
++        }
++    } else if (exp == 31) {
++        bits = sign | 0x7f800000u | (frac << 13);
++    } else {
++        bits = sign | ((uint32_t)(exp + 112) << 23) | (frac << 13);
++    }
++    float f;
++    std::memcpy(&f, &bits, 4);
++    return f;
++}
++
++static void get_scale_min_k4(int j, const uint8_t* q, uint8_t* d, uint8_t* m) {
++    if (j < 4) { *d = q[j] & 63; *m = q[j + 4] & 63; }
++    else {
++        *d = (q[j + 4] & 0xF) | ((q[j - 4] >> 6) << 4);
++        *m = (q[j + 4] >> 4) | ((q[j] >> 6) << 4);
++    }
++}
++
++static float cpu_block_dot(const uint8_t* block, const float* x) {
++    uint16_t db, mb;
++    std::memcpy(&db, block, 2);
++    std::memcpy(&mb, block + 2, 2);
++    const float d = f16_to_f32(db), dmin = f16_to_f32(mb);
++    const uint8_t* scales = block + 4;
++    const uint8_t* qs = block + 16;
++    double total = 0.0;
++    int is = 0;
++    for (int j = 0; j < 256; j += 64) {
++        uint8_t sc, m;
++        get_scale_min_k4(is + 0, scales, &sc, &m);
++        const float d1 = d * sc, m1 = dmin * m;
++        get_scale_min_k4(is + 1, scales, &sc, &m);
++        const float d2 = d * sc, m2 = dmin * m;
++        const uint8_t* bq = qs + j / 2;
++        for (int l = 0; l < 32; ++l) {
++            total += (double)(d1 * (bq[l] & 0xF) - m1) * x[j + l];
++            total += (double)(d2 * (bq[l] >> 4) - m2) * x[j + 32 + l];
++        }
++        is += 2;
++    }
++    return (float)total;
++}
++
++static uint32_t rng_state = 0x9e3779b9u;
++static uint8_t rng_byte() {
++    rng_state ^= rng_state << 13; rng_state ^= rng_state >> 17; rng_state ^= rng_state << 5;
++    return (uint8_t)(rng_state >> 24);
++}
++
++int main() {
++    vk::Context ctx;
++    std::fprintf(stderr, "device: %s\n", ctx.device_name().c_str());
++    ctx.kernel_dir = "shaders/q4";
++    int lib = ctx.compile({"q4k_mv.comp"});
++    vk::Pipeline p = ctx.pipeline(lib, "q4k_mv");
++
++    const uint32_t n_in = 2048;
++    const uint32_t rows = 37;  // odd: grid tail
++    const uint32_t nb = n_in / 256;
++    std::vector<uint8_t> W((size_t)rows * nb * 144);
++    for (auto& b : W) b = rng_byte();
++    // keep d/dmin finite+normal: force exponent bits of the two fp16 halves
++    for (size_t blk = 0; blk < (size_t)rows * nb; ++blk) {
++        uint8_t* b = &W[blk * 144];
++        b[1] = (uint8_t)((b[1] & 0x7F) | 0x30);        // d ~ 2^-1.. range
++        b[3] = (uint8_t)((b[3] & 0x7F) | 0x20);        // dmin smaller
++    }
++    std::vector<float> x(n_in);
++    for (uint32_t i = 0; i < n_in; ++i) x[i] = std::sin((float)i * 0.013f) * 0.7f + (float)(i % 7) * 0.01f;
++
++    vk::Buffer bw = ctx.alloc(W.size());
++    vk::Buffer bx = ctx.alloc(x.size() * 4);
++    vk::Buffer by = ctx.alloc(rows * 4);
++    std::memcpy(bw.ptr, W.data(), W.size());
++    std::memcpy(bx.ptr, x.data(), x.size() * 4);
++
++    auto run = [&](uint32_t r) {
++        vk::Dispatch d;
++        d.p = &p;
++        d.args.push_back(vk::Arg::B(bw));
++        d.args.push_back(vk::Arg::B(bx));
++        d.args.push_back(vk::Arg::B(by));
++        d.args.push_back(vk::Arg::V(n_in));
++        d.args.push_back(vk::Arg::V(r));
++        d.grid[0] = (r + 255) / 256;
++        d.tg[0] = 256;
++        return ctx.run({d});
++    };
++    double ms = run(rows);
++
++    const float* y = by.as<float>();
++    int bad = 0;
++    double max_rel = 0.0;
++    for (uint32_t r = 0; r < rows; ++r) {
++        double want = 0.0;
++        for (uint32_t b = 0; b < nb; ++b)
++            want += cpu_block_dot(&W[((size_t)r * nb + b) * 144], &x[b * 256]);
++        double got = y[r];
++        double rel = std::fabs(got - want) / (std::fabs(want) + 1e-3);
++        if (rel > max_rel) max_rel = rel;
++        if (rel > 1e-3 && ++bad < 5)
++            std::fprintf(stderr, "row %u: got %g want %g rel %g\n", r, got, want, rel);
++    }
++    std::fprintf(stderr, "parity: rows=%u n_in=%u max_rel=%.3g gpu=%.3fms bad=%d\n",
++                 rows, n_in, max_rel, ms * 1e3, bad);
++    if (bad) return 1;
++
++    // Timing shape: 8192x2048 (GDN qkv-class projection), report-only.
++    const uint32_t trows = 8192;
++    vk::Buffer tw = ctx.alloc_device((size_t)trows * nb * 144);
++    if (tw.ptr) std::memset(tw.ptr, 0x5a, (size_t)trows * nb * 144);
++    else ctx.transfer({vk::Context::write(tw, 0, W.data(), W.size())});  // mirror path: seed head only (timing shape)
++    vk::Buffer ty = ctx.alloc(trows * 4);
++    vk::Dispatch d;
++    d.p = &p;
++    d.args.push_back(vk::Arg::B(tw));
++    d.args.push_back(vk::Arg::B(bx));
++    d.args.push_back(vk::Arg::B(ty));
++    d.args.push_back(vk::Arg::V(n_in));
++    d.args.push_back(vk::Arg::V(trows));
++    d.grid[0] = (trows + 255) / 256;
++    d.tg[0] = 256;
++    double tms = 0.0;
++    for (int i = 0; i < 5; ++i) tms = ctx.run({d});
++    double gib = (double)trows * nb * 144 / (1024.0 * 1024 * 1024);
++    std::fprintf(stderr, "timing: %ux%u %.3fms  %.1f GB/s effective (report-only)\n",
++                 trows, n_in, tms * 1e3, gib / tms);
++    std::fprintf(stderr, "PASS q4k_mv\n");
++    return 0;
++}
 diff --git a/tools/squant/make_fixture11.py b/tools/squant/make_fixture11.py
 new file mode 100644
 index 0000000..131b506
