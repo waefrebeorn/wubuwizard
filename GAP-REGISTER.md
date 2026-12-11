@@ -4165,3 +4165,8 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - Windows-only: io_priority_test.
 - Trellis ggml fork absent (STRATA_ORACLE_GGML_DIR; /home/wubu/opt/llama.cpp has no ggml-cuda/tq.cuh): native_hadamard_test (FWHT-vs-dense check still runs+passes), tq_cpu_parity, tq_cpu_parity_avx2.
 - No code change. Reopen if agention fork lands on disk.
+
+## 2026-12-10 WAKEUP #88: serve soak -- same-session determinism + prefix reuse verified
+- Paced driver /tmp/serve_soak.py (protocol is async slot-based; unpaced pipe input gets "ERR BGEN: slot 0 is busy" -- by design).
+- Canonical prompt x3 in one session (with interleaved different prompt): tokens identical all 3 (171411 68014 35 13). Repeat request hits prefix reuse: PP 49.6ms vs 409.5ms cold, DONE length field=20.
+- No code change.
