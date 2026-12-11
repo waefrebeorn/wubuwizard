@@ -1,5 +1,5 @@
 diff --git a/engine/src/inkling2/ink_gguf_loader.h b/engine/src/inkling2/ink_gguf_loader.h
-index 5982bfb..153ef7c 100644
+index 5982bfb..c0700f8 100644
 --- a/engine/src/inkling2/ink_gguf_loader.h
 +++ b/engine/src/inkling2/ink_gguf_loader.h
 @@ -10,6 +10,7 @@
@@ -517,7 +517,7 @@ index 5982bfb..153ef7c 100644
          // 4. Index routed experts (NVFP4 -> lossless SF4 code_id=15; all other GGUF quants -> lossless GGUF_RAW code_id=20!)
          layers.assign(c.n_phys, LayerExpertMeta{});
          expert_dir.clear();
-@@ -1102,11 +1310,24 @@ struct GgufAdapter {
+@@ -1102,11 +1310,34 @@ struct GgufAdapter {
      }
  
      bool read_section1(std::vector<uint8_t>& out, std::string&) const {
@@ -526,6 +526,16 @@ index 5982bfb..153ef7c 100644
 +        gguf_detail::par_touch(out.data(), sec1_len_);  // resize fill then runs memset-speed
 +        out.resize(sec1_len_);
 +        if (sec1_len_) gguf_detail::par_memcpy(out.data(), sec1_buf_, sec1_len_);
++        return true;
++    }
++
++    size_t section1_len() const { return sec1_len_; }
++    // One-pass sec1 copy into a caller span (wakeup #69): skips the vector
++    // zero-fill + extra memcpy of the vector overload.
++    bool read_section1_span(uint8_t* dst, size_t dst_cap, size_t& written, std::string& err) const {
++        if (dst_cap < sec1_len_) { err = "GGUF: sec1 span too small"; return false; }
++        if (sec1_len_) gguf_detail::par_memcpy(dst, sec1_buf_, sec1_len_);
++        written = sec1_len_;
          return true;
      }
  
@@ -543,7 +553,7 @@ index 5982bfb..153ef7c 100644
          if (dir_index >= expert_dir.size()) {
              err = "GGUF: expert dir_index out of bounds";
              return false;
-@@ -1114,12 +1335,13 @@ struct GgufAdapter {
+@@ -1114,12 +1345,13 @@ struct GgufAdapter {
          const int il = static_cast<int>(dir_index) / n_experts;
          const int e  = static_cast<int>(dir_index) % n_experts;
          const auto& lm = layers[il];
@@ -559,7 +569,7 @@ index 5982bfb..153ef7c 100644
              const size_t D = static_cast<size_t>(lm.hidden);
              const size_t F = static_cast<size_t>(lm.inter);
              const size_t src_gu_row_b = (D / 64) * 36;
-@@ -1130,7 +1352,7 @@ struct GgufAdapter {
+@@ -1130,7 +1362,7 @@ struct GgufAdapter {
                  : (lm.up_base + static_cast<size_t>(e) * lm.up_stride);
              const uint8_t* d_src = lm.dn_base + static_cast<size_t>(e) * lm.dn_stride;
  
@@ -568,7 +578,7 @@ index 5982bfb..153ef7c 100644
              uint8_t* w13_s = w13_p + (2 * F) * (D / 2);
              for (size_t j = 0; j < F; ++j) {
                  gguf_detail::repack_gguf_nvfp4_row_to_sf4(
-@@ -1145,7 +1367,7 @@ struct GgufAdapter {
+@@ -1145,7 +1377,7 @@ struct GgufAdapter {
                      static_cast<int64_t>(D));
              }
  
@@ -577,7 +587,7 @@ index 5982bfb..153ef7c 100644
              uint8_t* w2_s = w2_p + D * (F / 2);
              for (size_t r = 0; r < D; ++r) {
                  gguf_detail::repack_gguf_nvfp4_row_to_sf4(
-@@ -1166,20 +1388,20 @@ struct GgufAdapter {
+@@ -1166,20 +1398,20 @@ struct GgufAdapter {
          hdr.magic = 0x47475546u;
          hdr.gu_type = lm.gu_type;
          hdr.dn_type = lm.dn_type;
@@ -870,10 +880,26 @@ index cd75184..d04bb3b 100644
          if (mode_serve) proto("ERR init: %s", err.c_str());
          else fprintf(stderr, "init: %s\n", err.c_str());
 diff --git a/engine/src/inkling2/ink_manifest.h b/engine/src/inkling2/ink_manifest.h
-index 5f50762..a58efff 100644
+index 5f50762..f38d028 100644
 --- a/engine/src/inkling2/ink_manifest.h
 +++ b/engine/src/inkling2/ink_manifest.h
-@@ -536,6 +536,18 @@ struct InkModelFile {
+@@ -530,12 +530,34 @@ struct InkModelFile {
+         return rd.read_section(1, out, err);
+     }
+ 
++    // SIZE_MAX when the source cannot report sec1 length up front (wakeup #69).
++    size_t section1_len() const {
++        if (kind == ModelSourceKind::Gguf && gguf_adapter) return gguf_adapter->section1_len();
++        return SIZE_MAX;
++    }
++    bool read_section1_into(uint8_t* dst, size_t dst_cap, size_t& written, std::string& err) const {
++        if (kind == ModelSourceKind::Gguf && gguf_adapter) return gguf_adapter->read_section1_span(dst, dst_cap, written, err);
++        return false;
++    }
++
+     bool read_expert_body(size_t dir_index, std::vector<uint8_t>& out, std::string& err) const {
+         if (kind == ModelSourceKind::Safetensors && st_adapter) return st_adapter->read_expert_body(dir_index, m.c.n_experts, out, err);
+         if (kind == ModelSourceKind::Gguf && gguf_adapter) return gguf_adapter->read_expert_body(dir_index, m.c.n_experts, out, err);
          return rd.read_expert_body(dir_index, out, err);
      }
  
@@ -2496,7 +2522,7 @@ index 0fadd77..1dbb293 100644
              st.compute_logits = true;
              int32_t tok = 0;
 diff --git a/engine/src/inkling2/vulkan/ink_vk_common.h b/engine/src/inkling2/vulkan/ink_vk_common.h
-index 994045e..4d08d67 100644
+index 994045e..b63d280 100644
 --- a/engine/src/inkling2/vulkan/ink_vk_common.h
 +++ b/engine/src/inkling2/vulkan/ink_vk_common.h
 @@ -60,7 +60,7 @@ inline bool gguf_type_has_vulkan_kernel(uint32_t t) noexcept {
@@ -3102,10 +3128,16 @@ index 994045e..4d08d67 100644
  #ifdef INK_VK_WITH_MODEL_FILE
      // Unified Apple Silicon Vulkan loader for Community/Unsloth .gguf and Official HF .safetensors via InkModelFile.
      // Streams & transcodes GGUF_RAW experts into anonymous page-aligned Unified Memory (zero temp files on disk!).
-@@ -701,9 +1122,16 @@ struct InkVulkanModel {
+@@ -700,10 +1121,21 @@ struct InkVulkanModel {
+ 
          // 2. Read Section 1 (Trunk + DSpark) and plan native lossless GGUF_RAW or transcoded S_K expert layout
          std::vector<uint8_t> sec1;
-         if (!mf.read_section1(sec1, err)) return false;
+-        if (!mf.read_section1(sec1, err)) return false;
++        // Span ingest (wakeup #69): GGUF reports sec1 length up front, so the
++        // arena can be sized and filled in one pass (no intermediate vector).
++        const size_t s1_hint = mf.section1_len();
++        const bool s1_span = (s1_hint != SIZE_MAX);
++        if (!s1_span && !mf.read_section1(sec1, err)) return false;
 +        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] load: read_section1 %.2fs\n", vk::now_s() - t0);
  
          const size_t n_total = (size_t)man.c.n_phys * (size_t)man.c.n_experts;
@@ -3120,7 +3152,7 @@ index 994045e..4d08d67 100644
          const auto& raw_dir = mf.expert_directory();
          std::vector<strata::artifact::StrataExpertEntry> adj_dir;
          ink2::transcode::plan_transcoded_expert_directory(mf, adj_dir);
-@@ -721,13 +1149,28 @@ struct InkVulkanModel {
+@@ -721,13 +1153,28 @@ struct InkVulkanModel {
              dir_idx_by_gid[gid] = i;
  
              bool native_ok = false;
@@ -3150,7 +3182,7 @@ index 994045e..4d08d67 100644
                  }
              }
              const auto& ent = native_ok ? raw_dir[i] : adj_dir[i];
-@@ -737,8 +1180,8 @@ struct InkVulkanModel {
+@@ -737,8 +1184,8 @@ struct InkVulkanModel {
              experts[gid] = InkExpertDev{
                  cur_exp_off,
                  ent.dn_offset,
@@ -3161,13 +3193,27 @@ index 994045e..4d08d67 100644
                  0,
              };
              cur_exp_off += ((uint64_t)ent.body_bytes + 63ull) & ~63ull;
-@@ -761,21 +1204,44 @@ struct InkVulkanModel {
+@@ -748,7 +1195,7 @@ struct InkVulkanModel {
+         // 3. Allocate single page-aligned anonymous Unified Memory arena (zero temp files on disk!)
+         const size_t pg = 16384;
+         sec1_off = 0;
+-        sec1_bytes = sec1.size();
++        sec1_bytes = s1_span ? s1_hint : sec1.size();
+         sec4_off = ((sec1_bytes + pg - 1) / pg) * pg;
+         sec4_bytes = cur_exp_off;
+         fsize = sec4_off + sec4_bytes;
+@@ -761,21 +1208,48 @@ struct InkVulkanModel {
              return false;
          }
          base = static_cast<uint8_t*>(m);
-+        ::madvise(m, map_len, MADV_HUGEPAGE);  // wakeup #51: 2MB folds cut fault tax (Strata #3321)
-         if (!sec1.empty()) {
+-        if (!sec1.empty()) {
 -            std::memcpy(base + sec1_off, sec1.data(), sec1.size());
++        ::madvise(m, map_len, MADV_HUGEPAGE);  // wakeup #51: 2MB folds cut fault tax (Strata #3321)
++        if (s1_span) {
++            size_t s1_written = 0;
++            if (!mf.read_section1_into(base + sec1_off, sec1_bytes, s1_written, err)) return false;
++            if (s1_written != sec1_bytes) { err = "sec1 span size mismatch"; return false; }
++        } else if (!sec1.empty()) {
 +            ink2::gguf_detail::par_memcpy(base + sec1_off, sec1.data(), sec1.size());
          }
          sec1.clear();
@@ -3207,7 +3253,7 @@ index 994045e..4d08d67 100644
                  if (!mf.read_expert_body(di, body, lerr)) return false;
              } else {
                  if (!ink2::transcode::read_or_transcode_expert(mf, di, body, dn_off, gu_code, dn_code, lerr)) {
-@@ -786,21 +1252,48 @@ struct InkVulkanModel {
+@@ -786,21 +1260,48 @@ struct InkVulkanModel {
                  lerr = "expert body exceeded planned arena slot";
                  return false;
              }

@@ -4063,3 +4063,9 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - Accumulator stamps split the expert stream loop: wall 0.64s = read 0.32 + memcpy 0.31 (perfectly overlapped). read_expert_body zero-filled a fresh vector (assign) then memcpy'd mmap->vector->arena: ~3 passes/page + alloc churn.
 - Fix: GgufModel::read_expert_body_span core (dst+cap+written); vector overload delegates (behavior preserved for transcode callers). Manifest::read_expert_body_into dispatches GGUF only, false elsewhere (vector fallback). Load loop fills the arena slot directly for keep_native experts. Arena slots are fresh ANON pages (kernel-zeroed) so uncovered gap bytes match old assign(0) semantics.
 - Measured: expert loop wall 0.64->0.36s, loaded 1.97->1.70s. Bit-exact: bench512 fp dcdceeec..., suffix_edit/code IDENTICAL, INK_DBG_GID ndiff=0 vs independent reference read.
+
+## 2026-12-10 WAKEUP #69: span sec1 ingest (load 1.70s -> 1.24s)
+- read_section1 did par_touch + resize(0-fill) + par_memcpy into a vector, then load fn par_memcpy vector->arena: 0.59s cum for 3.07GB.
+- GGUF adapter now reports section1_len() + read_section1_span(dst): arena sized from the hint and filled in one par_memcpy pass (0.13s cum). Non-GGUF sources keep the vector path (SIZE_MAX sentinel).
+- Bit-exact: bench512 fp golden, suffix_edit/code IDENTICAL.
+- Load waterfall now: sec1 ingest 0.13, expert loop 0.36, wraps ~0.55 (sec1 staged 0.41 dominant), D2D tail ~0.2, loaded 1.24s total.
