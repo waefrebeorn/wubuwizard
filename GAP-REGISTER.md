@@ -3884,3 +3884,15 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   1866ms chunk4/local256 -- staging with 128 threads serializes
   (18 loads/thread) and latency unhidden. REJECTED + reverted.
   Local optimum stands: 256 threads, chunk4, all reg kernels.
+
+## 2026-12-10 WAKEUP #45: REG-at-decode re-rejected (chunk4); battery green
+- Decode split (default, prompt32/gen128): bf16_mv1 1449ms,
+  gu_situ 1429, dn 1065, relpos 338, mix_norm+mix 321, f32 136,
+  ctrl_gf_64 78, spin 63, rms_norm 57. Decode 21.5 tps.
+- REG_DEC re-probed with chunk4 gu_reg: gu_reg@M1 1706ms vs
+  gu_situ 1429ms, decode 21.1 vs 21.5 tps, fp flips. REJECTED
+  (mm=1 cooperative staging overhead; chunk4 does not rescue).
+  Decode stays situ fp32-exact. Probe reverted.
+- Battery post all flips: suffix-edit identical 15/31,
+  dspark identical (ON dec 1197 vs OFF 2317), suffix-code
+  identical 41/41 (ON dec 1044 vs OFF 2498). All rc0.
