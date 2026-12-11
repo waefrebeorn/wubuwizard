@@ -3962,3 +3962,9 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - transfer(): host-RAM staging (alloc_staging picks non-device-local HV+coherent) + persistent grow-once big stage (xfer_big_) -- pool copy 1.42s->0.73s (per-call 280MB alloc churn was ~24ms x 15).
 - sec1 ingest: parallel row conversion (copy_mat_bf16/q8row/dense + ink_q8f_pack_par over tiles) + manual arena (realloc, mutex) with background prefault thread touching pages ahead of frontier + MADV_WILLNEED thread over file tensors. sec1 assembly 2.88s->0.59s. Zero-semantics: fresh anon pages zero; q8row pad rows explicit memset; gaps unread.
 - Verified: bench512 fp dcdceeec... prefill 84.0 (unchanged); wall gen1 11.09->7.38s warm; suffix-edit identical 11/28, suffix-code identical 41/41, DSpark identical 40/42. Remaining startup: wraps (host-import page tables) 1.75s, context creation 1.45s, ANON-arena memcpy phase ~2.2s, teardown 0.73s.
+
+## 2026-12-10 WAKEUP #50: wraps overlapped with pool copy (cold start 7.4s -> 7.0s)
+- Research: Vulkan spec -- vkAllocateMemory (host import incl.) is a device-level call, thread-safe with other device calls; constraint is host-side Impl state. transfer() allocates no Impl buffers when staging pre-reserved (xfer_stage_ path) -- only cmd-pool + fence (main thread only).
+- wrap_model_buffers restructured: sec1+sec4 wrap body is a lambda run on a thread spawned after pool claim+alloc (staging pre-reserved via reserve_transfer(max batch)), main thread runs pool copy, join before flatten/remap. Escape INK_VK_NO_WRAP_ASYNC=1 (verified fp-exact inline path).
+- Measured: wrap buffers 4.72s -> 4.22s (pool copy mostly hidden; driver lock contention stretches copy 0.71->1.13s cumulative, net -0.5s); gen1 wall 7.38 -> 6.95s; bench512 fp dcdceeec... unchanged; suffix-code identical 41/41.
+- Remaining startup: ANON-arena memcpy phase ~2.2s (sec1 copy 0.9 + expert memcpy 0.5 cumulative stamps), context creation 1.45s, teardown 0.73s.
