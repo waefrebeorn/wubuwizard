@@ -11556,10 +11556,10 @@ index 0000000..7d08eff
 +}  // namespace q4gguf
 diff --git a/engine/vulkan/src/q4_runner.cpp b/engine/vulkan/src/q4_runner.cpp
 new file mode 100644
-index 0000000..212db66
+index 0000000..f763211
 --- /dev/null
 +++ b/engine/vulkan/src/q4_runner.cpp
-@@ -0,0 +1,561 @@
+@@ -0,0 +1,563 @@
 +// q4_runner.cpp - tape order per wubu_qwen4_layer.c:
 +//   embed broadcast -> [PLE if L1] -> per layer:
 +//     hc_mix(attn) -> GDN block | QSA block -> hc_combine(attn inject)
@@ -11980,6 +11980,7 @@ index 0000000..212db66
 +            d.args = {vk::Arg::B(logits), vk::Arg::B(idxbuf), vk::Arg::B(wselbuf), vk::Arg::V(NEXP), vk::Arg::V(KUSE)};
 +            d.grid[0] = 1; d.tg[0] = 256; run1(d); }
 +        flushsync();  // host reads idx/wsel below; experts staged before more tape
++        const auto route_t0 = std::chrono::steady_clock::now();  // GPU queue drained here: host window below is pure bubble
 +        cur_seg = "expert";
 +        std::memset(block.ptr, 0, NE * 4);
 +        const uint32_t* eidx = idxbuf.as<uint32_t>();
@@ -12044,6 +12045,7 @@ index 0000000..212db66
 +                        }
 +                    }
 +                }
++                if (prof) prof_route_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - route_t0).count();
 +                if (nmiss) {
 +                    flush();  // hit GEMVs executing on GPU during miss staging below
 +                    for (uint32_t m = 0; m < nmiss; ++m) {
@@ -12100,8 +12102,8 @@ index 0000000..212db66
 +        for (auto& kv : prof_seg)
 +            std::fprintf(stderr, "  %-8s %8.1f ms  %llu disp\n", kv.first.c_str(), kv.second.first,
 +                         (unsigned long long)kv.second.second);
-+        std::fprintf(stderr, "  stage=%.2fs rec=%.2fs sub=%.2fs wait=%.2fs pool hits=%llu miss=%llu\n",
-+                     prof_stage_s, prof_rec_s, prof_sub_s, prof_wait_s,
++        std::fprintf(stderr, "  stage=%.2fs rec=%.2fs sub=%.2fs wait=%.2fs route=%.2fs pool hits=%llu miss=%llu\n",
++                     prof_stage_s, prof_rec_s, prof_sub_s, prof_wait_s, prof_route_s,
 +                     (unsigned long long)pool_hits, (unsigned long long)pool_miss);
 +    }
 +    if (nlay != 40) return -1;
@@ -12123,7 +12125,7 @@ index 0000000..212db66
 +}  // namespace q4run
 diff --git a/engine/vulkan/src/q4_runner.h b/engine/vulkan/src/q4_runner.h
 new file mode 100644
-index 0000000..d29832f
+index 0000000..11651e7
 --- /dev/null
 +++ b/engine/vulkan/src/q4_runner.h
 @@ -0,0 +1,99 @@
@@ -12222,7 +12224,7 @@ index 0000000..d29832f
 +    std::string cur_seg;
 +    std::map<std::string, std::pair<double, uint64_t>> prof_seg;
 +    double prof_run_s = 0.0; uint64_t prof_nd = 0; double prof_stage_s = 0.0;
-+    double prof_rec_s = 0.0, prof_wait_s = 0.0, prof_sub_s = 0.0;
++    double prof_rec_s = 0.0, prof_wait_s = 0.0, prof_sub_s = 0.0, prof_route_s = 0.0;
 +};
 +
 +}  // namespace q4run
