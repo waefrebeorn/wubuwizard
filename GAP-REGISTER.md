@@ -3686,3 +3686,35 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   rejects documented inline with measurements.
 - Open items needing user decision, not more probes: REG default-on
   (Q8-class logits), flat-sec4 repack (bound ~5%, rejected).
+
+## 2026-12-10 CM2 research + probe (parked: works, no speed edge here)
+- Online research (standing order): ggml-vulkan (Vulkanised 2026,
+  Jeff Bolz) -- deferred barriers + graph reorder fusion, BDA over
+  descriptor bindings, VK_NV_cooperative_matrix2 workgroup-scope
+  GEMM with dequant callbacks (mul_mm_cm2.comp: BM=BN=64, BK=16/32,
+  coopMatLoadTensorNV + sliceTensorLayoutNV + decode funcs via
+  buffer_reference). Ozaki split-fp16 emulation of fp32 GEMM:
+  ~3x fp16 GEMM cost for ~fp32 accuracy -- at our sizes that lands
+  ~= REG speed (73 ppts) without bit-exactness. REJECTED by bound.
+- Census on RTX 5050 (driver 615.71.09): VK_NV_cooperative_matrix2
+  present, all 7 sub-features supported (vkGetPhysicalDeviceFeatures2
+  round-trip). Classic KHR CM: fp16 16x16x16 / 16x8x16, int8
+  16x16x32, fp8 types present. System headers lack CM2 structs --
+  fetched upstream Vulkan-Headers (struct sType=1000593000, 7 bools);
+  do NOT compile against upstream-main headers wholesale (by-value
+  pipeline stage ABI differs from installed loader expectations --
+  segfault trap). Local struct decl + system headers is the way.
+- Probe (/tmp/cm2toy.c + /tmp/cm2gemm.comp, glslang 11.16.7 accepts
+  GL_NV_cooperative_matrix2 + GL_KHR_memory_scope_semantics):
+  fp16 GEMM 512^3 correct (maxerr 0 rel 8.5e-07): workgroup-scope
+  64x64 tiles 1.97 TFLOPS, subgroup 16x16 1.37 TFLOPS. Classic CM
+  toy (cm_test rebuilt) measures 7.4 TFLOPS at same size. CM2 shows
+  NO raw-speed advantage here; its ggml edge is the fused dequant
+  callback. IQ decode-callback integration = multi-iteration
+  project, uncertain payoff. PARKED.
+- Harness lessons (3 segfaults burned ~10 probes): NEVER positional
+  initializers for Vulkan structs -- VkDeviceCreateInfo field order
+  and VkSubmitInfo (pWaitDstStageMask BEFORE commandBufferCount)
+  silently corrupt. cm_test.c (designated inits) is the reference.
+  Also: `cmd | tail; echo rc=$?` reports tail's rc -- redirect to
+  file and read $? unpiped.
