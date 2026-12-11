@@ -10705,123 +10705,105 @@ index 0000000..7928cc1
 Binary files /dev/null and b/engine/vulkan/shaders/q4/ple_gate.spv differ
 diff --git a/engine/vulkan/shaders/q4/q4k_mv.comp b/engine/vulkan/shaders/q4/q4k_mv.comp
 new file mode 100644
-index 0000000..4cbe4bc
+index 0000000..3855b4b
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/q4k_mv.comp
-@@ -0,0 +1,110 @@
-+// q4k_mv.comp - canonical warp-per-row kernel (leg23/24 consolidation; thread/row original retired) - Q4_K matvec v6: warp3 + shared-x 2048 tiles.
-+// workgroup 256 = 8 rows. No barriers in the block loop.
-+// Per block each lane: loads header words 0..3 ONCE (broadcast/uniform),
-+// caches the 12 scale bytes in registers, then per 64-group loads ONE qs
-+// byte (warp lanes read 32 consecutive bytes = coalesced) and uses both
-+// nibbles for elems (lane) and (32+lane) of the group. x reads coalesced.
-+// Warp reduction via shared at the end only.
-+// Grid (ceil(rows/8),1,1), local 256. Push {n_in, rows}. Semantics = q4k_mv.comp.
+@@ -0,0 +1,92 @@
++// q4k_mv.comp - canonical Q4_K matvec (leg35 MMV pattern replaced warp6):
++// 16 rows/WG256, 16 threads per 256-block (16 elems/thread), vec4 activations,
++// qs words unpacked per-thread, header loaded broadcast per block.
++// Grid (ceil(rows/16),1,1), local 256. Push {n_in, rows}.
 +#version 450
 +
 +layout(local_size_x = 256) in;
 +
 +layout(set = 0, binding = 0) readonly buffer W { uvec4 w4[]; };
-+layout(set = 0, binding = 1) readonly buffer X { float x[]; };
++layout(set = 0, binding = 1) readonly buffer X { vec4 xv[]; };
 +layout(set = 0, binding = 2) writeonly buffer Y { float y[]; };
 +
 +layout(push_constant) uniform PC { uint n_in; uint rows; } pc;
 +
 +shared float red[256];
-+shared float xs[2048];
 +
 +void scale_min(uint j, uint sc0, uint sc1, uint sc2, uint sc3, uint sc4, uint sc5,
 +               uint sc6, uint sc7, uint sc8, uint sc9, uint sc10, uint sc11,
 +               out uint d, out uint m) {
-+    uint qq0 = sc0, qq1 = sc1, qq2 = sc2, qq3 = sc3, qq4 = sc4, qq5 = sc5;
-+    uint qq6 = sc6, qq7 = sc7, qq8 = sc8, qq9 = sc9, qq10 = sc10, qq11 = sc11;
 +    if (j < 4u) {
-+        d = j == 0u ? qq0 : j == 1u ? qq1 : j == 2u ? qq2 : qq3;
-+        d &= 63u;
-+        m = j == 0u ? qq4 : j == 1u ? qq5 : j == 2u ? qq6 : qq7;
-+        m &= 63u;
++        d = (j == 0u ? sc0 : j == 1u ? sc1 : j == 2u ? sc2 : sc3) & 63u;
++        m = (j == 0u ? sc4 : j == 1u ? sc5 : j == 2u ? sc6 : sc7) & 63u;
 +    } else if (j == 4u) {
-+        d = (qq8 & 0xFu) | ((qq0 >> 6u) << 4u);
-+        m = (qq8 >> 4u) | ((qq4 >> 6u) << 4u);
++        d = (sc8 & 0xFu) | ((sc0 >> 6u) << 4u);
++        m = (sc8 >> 4u) | ((sc4 >> 6u) << 4u);
 +    } else if (j == 5u) {
-+        d = (qq9 & 0xFu) | ((qq1 >> 6u) << 4u);
-+        m = (qq9 >> 4u) | ((qq5 >> 6u) << 4u);
++        d = (sc9 & 0xFu) | ((sc1 >> 6u) << 4u);
++        m = (sc9 >> 4u) | ((sc5 >> 6u) << 4u);
 +    } else if (j == 6u) {
-+        d = (qq10 & 0xFu) | ((qq2 >> 6u) << 4u);
-+        m = (qq10 >> 4u) | ((qq6 >> 6u) << 4u);
++        d = (sc10 & 0xFu) | ((sc2 >> 6u) << 4u);
++        m = (sc10 >> 4u) | ((sc6 >> 6u) << 4u);
 +    } else {
-+        d = (qq11 & 0xFu) | ((qq3 >> 6u) << 4u);
-+        m = (qq11 >> 4u) | ((qq7 >> 6u) << 4u);
++        d = (sc11 & 0xFu) | ((sc3 >> 6u) << 4u);
++        m = (sc11 >> 4u) | ((sc7 >> 6u) << 4u);
 +    }
 +}
 +
 +void main() {
 +    const uint t = gl_LocalInvocationID.x;
-+    const uint warp = t >> 5u;
-+    const uint lane = t & 31u;
-+    const uint row = gl_WorkGroupID.x * 8u + warp;
++    const uint grp = t >> 4u;
++    const uint itid = t & 15u;
++    const uint row = gl_WorkGroupID.x * 16u + grp;
 +    const bool live = row < pc.rows;
 +    const uint nb = pc.n_in / 256u;
 +    const uint base = live ? row * nb * 144u : 0u;
++    const uint g = itid >> 2u;
++    const uint h = (itid >> 1u) & 1u;
++    const uint bh = itid & 1u;
++    const uint is = 2u * g + h;
 +    float acc = 0.0;
-+    const uint ntiles = (nb + 7u) / 8u;
-+    // Small rows (nb<=2, e.g. hc_up n_in=256): staging+barriers cost more
-+    // than the x traffic saves - read x directly from global.
-+    const bool direct = nb <= 2u;
-+    for (uint tile = 0u; tile < ntiles; ++tile) {
-+        const uint xb0 = tile * 2048u;
-+        if (!direct) {
-+            const uint te = min(2048u, pc.n_in - xb0);
-+            for (uint i = t; i < te; i += 256u) xs[i] = x[xb0 + i];
-+            barrier();
-+        }
-+        if (live) {
-+            const uint b1 = min(nb, tile * 8u + 8u);
-+            for (uint b = tile * 8u; b < b1; ++b) {
-+                const uint blk = base + b * 144u;
-+                const uvec4 hv = w4[blk >> 4u];
-+                const uint hw0 = hv.x, hw1 = hv.y, hw2 = hv.z, hw3 = hv.w;
-+                const float d = unpackHalf2x16(hw0 & 0xFFFFu).x;
-+                const float dmin = unpackHalf2x16((hw0 >> 16u) & 0xFFFFu).x;
-+                const uint s0 = (hw1 >> 0u) & 0xFFu, s1 = (hw1 >> 8u) & 0xFFu;
-+                const uint s2 = (hw1 >> 16u) & 0xFFu, s3 = (hw1 >> 24u) & 0xFFu;
-+                const uint s4 = (hw2 >> 0u) & 0xFFu, s5 = (hw2 >> 8u) & 0xFFu;
-+                const uint s6 = (hw2 >> 16u) & 0xFFu, s7 = (hw2 >> 24u) & 0xFFu;
-+                const uint s8 = (hw3 >> 0u) & 0xFFu, s9 = (hw3 >> 8u) & 0xFFu;
-+                const uint s10 = (hw3 >> 16u) & 0xFFu, s11 = (hw3 >> 24u) & 0xFFu;
-+                uint is = 0u;
-+                for (uint g = 0u; g < 4u; ++g) {
-+                    uint u1, v1, u2, v2;
-+                    scale_min(is, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, u1, v1);
-+                    scale_min(is + 1u, s0, s1, s2, s3, s4, s5, s6, s7, s8, s9, s10, s11, u2, v2);
-+                    const float d1 = d * float(u1), m1v = dmin * float(v1);
-+                    const float d2 = d * float(u2), m2v = dmin * float(v2);
-+                    const uint bq = blk + 16u + g * 32u + lane;
-+                    const uint byte = (w4[bq >> 4u][(bq >> 2u) & 3u] >> ((bq & 3u) * 8u)) & 0xFFu;
-+                    const uint xb = (b - tile * 8u) * 256u + g * 64u + lane;
-+                    acc += (d1 * float(byte & 0xFu) - m1v) * (direct ? x[b * 256u + g * 64u + lane] : xs[xb]);
-+                    acc += (d2 * float(byte >> 4u) - m2v) * (direct ? x[b * 256u + g * 64u + lane + 32u] : xs[xb + 32u]);
-+                    is += 2u;
++    if (live) {
++        for (uint b = 0u; b < nb; ++b) {
++            const uint blk = base + b * 144u;
++            const uvec4 hv = w4[blk >> 4u];
++            const uint hw0 = hv.x, hw1 = hv.y, hw2 = hv.z, hw3 = hv.w;
++            const float d = unpackHalf2x16(hw0 & 0xFFFFu).x;
++            const float dmin = unpackHalf2x16((hw0 >> 16u) & 0xFFFFu).x;
++            uint u1, v1;
++            scale_min(is,
++                      (hw1 >> 0u) & 0xFFu, (hw1 >> 8u) & 0xFFu, (hw1 >> 16u) & 0xFFu, (hw1 >> 24u) & 0xFFu,
++                      (hw2 >> 0u) & 0xFFu, (hw2 >> 8u) & 0xFFu, (hw2 >> 16u) & 0xFFu, (hw2 >> 24u) & 0xFFu,
++                      (hw3 >> 0u) & 0xFFu, (hw3 >> 8u) & 0xFFu, (hw3 >> 16u) & 0xFFu, (hw3 >> 24u) & 0xFFu,
++                      u1, v1);
++            const float d1 = d * float(u1), m1v = dmin * float(v1);
++            const uint qwb = blk + 16u + g * 32u + bh * 16u;
++            const uint x4 = b * 64u + itid * 4u;
++            for (uint k = 0u; k < 4u; ++k) {
++                const uint qb = qwb + k * 4u;
++                const uint w = w4[qb >> 4u][(qb >> 2u) & 3u];
++                const vec4 xa = xv[x4 + k];
++                if (h == 0u) {
++                    const vec4 qv = vec4(float(w & 0xFu), float((w >> 8u) & 0xFu),
++                                         float((w >> 16u) & 0xFu), float((w >> 24u) & 0xFu));
++                    acc += d1 * dot(qv, xa) - m1v * (xa.x + xa.y + xa.z + xa.w);
++                } else {
++                    const vec4 qv = vec4(float((w >> 4u) & 0xFu), float((w >> 12u) & 0xFu),
++                                         float((w >> 20u) & 0xFu), float(w >> 28u));
++                    acc += d1 * dot(qv, xa) - m1v * (xa.x + xa.y + xa.z + xa.w);
 +                }
 +            }
 +        }
-+        if (!direct) barrier();
 +    }
 +    red[t] = acc;
 +    barrier();
-+    if (lane < 16u) red[t] += red[t + 16u];
++    if (itid < 8u) red[t] += red[t + 8u];
 +    barrier();
-+    if (lane < 8u) red[t] += red[t + 8u];
++    if (itid < 4u) red[t] += red[t + 4u];
 +    barrier();
-+    if (lane < 4u) red[t] += red[t + 4u];
++    if (itid < 2u) red[t] += red[t + 2u];
 +    barrier();
-+    if (lane < 2u) red[t] += red[t + 2u];
-+    barrier();
-+    if (lane == 0u && live) y[row] = red[t] + red[t + 1u];
++    if (itid == 0u && live) y[row] = red[t] + red[t + 1u];
 +}
 diff --git a/engine/vulkan/shaders/q4/q4k_mv.spv b/engine/vulkan/shaders/q4/q4k_mv.spv
 new file mode 100644
-index 0000000..d1175e7
+index 0000000..3dd1325
 Binary files /dev/null and b/engine/vulkan/shaders/q4/q4k_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/q5k_logits.comp b/engine/vulkan/shaders/q4/q5k_logits.comp
 new file mode 100644
@@ -11574,7 +11556,7 @@ index 0000000..7d08eff
 +}  // namespace q4gguf
 diff --git a/engine/vulkan/src/q4_runner.cpp b/engine/vulkan/src/q4_runner.cpp
 new file mode 100644
-index 0000000..79ae922
+index 0000000..212db66
 --- /dev/null
 +++ b/engine/vulkan/src/q4_runner.cpp
 @@ -0,0 +1,561 @@
@@ -11672,8 +11654,8 @@ index 0000000..79ae922
 +        d.args.push_back(vk::Arg::V(0u));                                // xstride
 +        d.args.push_back(vk::Arg::V(rows));                              // rows_per
 +    }
-+    d.grid[0] = (type == 16 || type == 17 || type == 22 || type == 18) ? (rows + 15) / 16
-+                    : (type == 12 || type == 14 || type == 8 || type == 0)
++    d.grid[0] = (type == 16 || type == 17 || type == 22 || type == 18 || type == 12) ? (rows + 15) / 16
++                    : (type == 14 || type == 8 || type == 0)
 +                        ? (rows + 7) / 8 : (rows + 255) / 256; d.tg[0] = 256;
 +    run1(d);
 +}
@@ -16036,7 +16018,7 @@ index 0000000..014eb59
 +}
 diff --git a/engine/vulkan/tests/q4k_mv_test.cpp b/engine/vulkan/tests/q4k_mv_test.cpp
 new file mode 100644
-index 0000000..a77ae22
+index 0000000..28bbc0d
 --- /dev/null
 +++ b/engine/vulkan/tests/q4k_mv_test.cpp
 @@ -0,0 +1,160 @@
@@ -16153,7 +16135,7 @@ index 0000000..a77ae22
 +        d.args.push_back(vk::Arg::B(by));
 +        d.args.push_back(vk::Arg::V(n_in));
 +        d.args.push_back(vk::Arg::V(r));
-+        d.grid[0] = (r + 7) / 8;
++        d.grid[0] = (r + 15) / 16;
 +        d.tg[0] = 256;
 +        return ctx.run({d});
 +    };
@@ -16178,7 +16160,7 @@ index 0000000..a77ae22
 +    if (bad) return 1;
 +
 +    // Timing shape: 8192x2048 (GDN qkv-class projection), report-only.
-+    const uint32_t trows = 8192;
++    const uint32_t trows = 12288;
 +    vk::Buffer tw = ctx.alloc_device((size_t)trows * nb * 144);
 +    if (tw.ptr) std::memset(tw.ptr, 0x5a, (size_t)trows * nb * 144);
 +    else ctx.transfer({vk::Context::write(tw, 0, W.data(), W.size())});  // mirror path: seed head only (timing shape)
@@ -16190,7 +16172,7 @@ index 0000000..a77ae22
 +    d.args.push_back(vk::Arg::B(ty));
 +    d.args.push_back(vk::Arg::V(n_in));
 +    d.args.push_back(vk::Arg::V(trows));
-+    d.grid[0] = (trows + 7) / 8;
++    d.grid[0] = (trows + 15) / 16;
 +    d.tg[0] = 256;
 +    double tms = 0.0;
 +    { std::vector<vk::Dispatch> tape(100, d); tms = ctx.run_graph(tape) / 100.0; }
