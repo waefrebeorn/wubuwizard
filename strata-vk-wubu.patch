@@ -2350,7 +2350,7 @@ index 0fadd77..1dbb293 100644
              st.compute_logits = true;
              int32_t tok = 0;
 diff --git a/engine/src/inkling2/vulkan/ink_vk_common.h b/engine/src/inkling2/vulkan/ink_vk_common.h
-index 994045e..273a7cf 100644
+index 994045e..c349093 100644
 --- a/engine/src/inkling2/vulkan/ink_vk_common.h
 +++ b/engine/src/inkling2/vulkan/ink_vk_common.h
 @@ -60,7 +60,7 @@ inline bool gguf_type_has_vulkan_kernel(uint32_t t) noexcept {
@@ -2386,7 +2386,7 @@ index 994045e..273a7cf 100644
          const uint64_t pg = 16384ull;
          const uint64_t hw_max_buf = (cx.max_buffer_length() / pg) * pg;
          uint64_t eff_max_buf = hw_max_buf;
-@@ -497,64 +507,191 @@ struct InkVulkanModel {
+@@ -497,64 +507,206 @@ struct InkVulkanModel {
              }
          }
  
@@ -2552,6 +2552,11 @@ index 994045e..273a7cf 100644
 +                        for (size_t g = e; g < experts.size(); g += ne)
 +                            order.push_back((uint32_t)g);
 +                }
++                // Selection pass (round-robin order decides the resident SET
++                // under budget), then slot reassignment in gid order so dst
++                // offsets are src-monotonic: the D2D fill can merge per-layer
++                // runs into ~48 big copies instead of ~1000 small ones
++                // (wakeup #58; per-copy overhead dominated at ~0.19s).
 +                uint64_t pool_bytes = 0;
 +                for (uint32_t g : order) {
 +                    const uint64_t eb = (g < exp_body_bytes.size()) ? exp_body_bytes[g] : 0;
@@ -2560,6 +2565,16 @@ index 994045e..273a7cf 100644
 +                    if (slot + eb > budget) continue;
 +                    pool_off_of_[g] = slot;
 +                    pool_bytes = slot + eb;
++                }
++                {
++                    uint64_t reassigned = 0;
++                    for (size_t g = 0; g < experts.size(); ++g) {
++                        if (pool_off_of_[g] == UINT64_MAX) continue;
++                        const uint64_t slot = (reassigned + 63ull) & ~63ull;
++                        pool_off_of_[g] = slot;
++                        reassigned = slot + exp_body_bytes[g];
++                    }
++                    pool_bytes = reassigned;
 +                }
 +                if (pool_bytes >= (64ull << 20)) {
 +                    // Preset the reserve BEFORE claiming: picks then account
@@ -2626,7 +2641,7 @@ index 994045e..273a7cf 100644
          // 3. Flatten each buffer's dl-wrap pieces into sec4_piece_bufs, then remap every
          //    expert's (body_off, chunk_idx) to (flat piece index, offset inside that piece).
          //    A bound descriptor element covers only ONE piece (~cap bytes), so an expert
-@@ -580,6 +717,14 @@ struct InkVulkanModel {
+@@ -580,12 +732,21 @@ struct InkVulkanModel {
                  piece_abs.push_back(ps);
              }
          }
@@ -2641,7 +2656,14 @@ index 994045e..273a7cf 100644
          if (sec4_piece_bufs.size() > kMaxSec4Pieces) {
              err = "Section 4 spans " + std::to_string(sec4_piece_bufs.size()) +
                    " dl-wrap pieces, over the sec4[] descriptor array size (" +
-@@ -609,6 +754,65 @@ struct InkVulkanModel {
+                   std::to_string(kMaxSec4Pieces) + ")";
+             return false;
+         }
++        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] load: flatten done %.2fs\n", vk::now_s() - tw0);
+         for (size_t gid = 0; gid < experts.size(); ++gid) {
+             const uint64_t eb = (gid < exp_body_bytes.size()) ? exp_body_bytes[gid] : 0;
+             if (eb == 0) {
+@@ -609,6 +770,82 @@ struct InkVulkanModel {
                        std::to_string(abs_end) + ") does not fit any Vulkan sec4 piece";
                  return false;
              }
@@ -2691,23 +2713,40 @@ index 994045e..273a7cf 100644
 +                }
 +            }
 +        }
++        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] load: remap done %.2fs\n", vk::now_s() - tw0);
 +        if (pool_on_ && !pool_h2d_) {
 +            // Single batch: one submit for the whole pool fill (the 128-flush
 +            // pattern paid a fence wait per batch; measured wash at #57).
 +            std::vector<vk::Context::Transfer> ws;
 +            ws.reserve(experts.size());
++            // Merge runs where src (piece,off) and dst slot are both
++            // contiguous in gid order (per-layer resident sets are).
 +            for (size_t g = 0; g < experts.size(); ++g) {
 +                if (pool_off_of_[g] == UINT64_MAX) continue;
-+                ws.push_back(vk::Context::copy(pool_buf_, (size_t)pool_off_of_[g],
-+                    sec4_piece_bufs[orig_chunk_[g]], (size_t)orig_off_[g],
-+                    (size_t)exp_body_bytes[g]));
++                const uint16_t pc = orig_chunk_[g];
++                const uint64_t so = orig_off_[g], dn = pool_off_of_[g], eb = exp_body_bytes[g];
++                if (!ws.empty()) {
++                    vk::Context::Transfer& last = ws.back();
++                    // Gap-tolerant: slot/file 64B alignment padding between
++                    // consecutive experts rides along (bytes are in-piece).
++                    const uint64_t s_end = last.src_off + last.n, d_end = last.dst_off + last.n;
++                    if (last.src == &sec4_piece_bufs[pc] && last.dst == &pool_buf_ &&
++                        so >= s_end && dn >= d_end && (so - s_end) == (dn - d_end) &&
++                        dn + eb <= pool_buf_.bytes) {
++                        last.n = (size_t)(dn + eb - last.dst_off);
++                        continue;
++                    }
++                }
++                ws.push_back(vk::Context::copy(pool_buf_, (size_t)dn,
++                    sec4_piece_bufs[pc], (size_t)so, (size_t)eb));
 +            }
++            if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] load: pool D2D ops=%zu\n", ws.size());
 +            if (!ws.empty()) cx.transfer(ws);
 +            if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] load: expert pool D2D %.2fs\n", vk::now_s() - tw0);
          }
          if (n_sec4_chunks > 1 || eff_max_buf < hw_max_buf) {
              fprintf(stderr,
-@@ -619,6 +823,120 @@ struct InkVulkanModel {
+@@ -619,6 +856,120 @@ struct InkVulkanModel {
          return true;
      }
  
@@ -2828,7 +2867,7 @@ index 994045e..273a7cf 100644
  #ifdef INK_VK_WITH_MODEL_FILE
      // Unified Apple Silicon Vulkan loader for Community/Unsloth .gguf and Official HF .safetensors via InkModelFile.
      // Streams & transcodes GGUF_RAW experts into anonymous page-aligned Unified Memory (zero temp files on disk!).
-@@ -701,9 +1019,16 @@ struct InkVulkanModel {
+@@ -701,9 +1052,16 @@ struct InkVulkanModel {
          // 2. Read Section 1 (Trunk + DSpark) and plan native lossless GGUF_RAW or transcoded S_K expert layout
          std::vector<uint8_t> sec1;
          if (!mf.read_section1(sec1, err)) return false;
@@ -2846,7 +2885,7 @@ index 994045e..273a7cf 100644
          const auto& raw_dir = mf.expert_directory();
          std::vector<strata::artifact::StrataExpertEntry> adj_dir;
          ink2::transcode::plan_transcoded_expert_directory(mf, adj_dir);
-@@ -721,13 +1046,28 @@ struct InkVulkanModel {
+@@ -721,13 +1079,28 @@ struct InkVulkanModel {
              dir_idx_by_gid[gid] = i;
  
              bool native_ok = false;
@@ -2876,7 +2915,7 @@ index 994045e..273a7cf 100644
                  }
              }
              const auto& ent = native_ok ? raw_dir[i] : adj_dir[i];
-@@ -737,8 +1077,8 @@ struct InkVulkanModel {
+@@ -737,8 +1110,8 @@ struct InkVulkanModel {
              experts[gid] = InkExpertDev{
                  cur_exp_off,
                  ent.dn_offset,
@@ -2887,7 +2926,7 @@ index 994045e..273a7cf 100644
                  0,
              };
              cur_exp_off += ((uint64_t)ent.body_bytes + 63ull) & ~63ull;
-@@ -761,11 +1101,13 @@ struct InkVulkanModel {
+@@ -761,11 +1134,13 @@ struct InkVulkanModel {
              return false;
          }
          base = static_cast<uint8_t*>(m);
@@ -2902,7 +2941,7 @@ index 994045e..273a7cf 100644
  
          // 4. Stream native lossless GGUF_RAW (or transcode exotic quants) in parallel directly into base + sec4_off
          const int n_threads = ink2::transcode::default_transcode_threads();
-@@ -793,10 +1135,32 @@ struct InkVulkanModel {
+@@ -793,10 +1168,32 @@ struct InkVulkanModel {
              plan_body_bytes[gid] = body.size();
              return true;
          }, err);

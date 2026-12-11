@@ -4006,3 +4006,9 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - Pool bytes previously crossed PCIe twice: once in sec4 wraps, again H2D from host arena (overlapped with wraps on a thread). Now: wraps -> flatten/remap (orig_chunk_/orig_off_ already saved) -> single-batch vkCmdCopyBuffer D2D sec4 pieces -> pool_buf_. Escape INK_VK_POOL_H2D=1 (old overlapped H2D).
 - Hole-skipping wraps REJECTED first: pool order is round-robin by expert id (scattered ranges, hundreds of holes).
 - Measured: wraps stamp 1.97->1.76s (no PCIe contention), D2D+remap tail ~0.19s, wrap-buffers total 3.19->3.17s = WASH on wall (H2D overlapped perfectly; D2D tail is remap-loop-bound, single-batch submit changed nothing). Kept for traffic: -4 GiB PCIe + -4 GiB host reads per load; fp dcdceeec... exact, suffix battery identical. Reopen overlap (D2D per-chunk as wraps land) only if load wall matters more.
+
+## 2026-12-10 WAKEUP #58: pool D2D run-merging (1839->9 ops, same 0.19s -- driver copy rate)
+- Pool slots reassigned in gid order after round-robin SET selection (set unchanged); D2D fill merges gap-tolerant runs (64B alignment padding rides along in-piece). Ops 1839 -> 9.
+- BUT D2D time unchanged 0.19s (~21 GB/s for 4.1 GiB): granularity-independent. pool_buf verified heap0 DEVICE_LOCAL (not mirror). Conclusion: driver vkCmdCopyBuffer path on the graphics queue sustains ~21 GB/s here regardless of copy size; compute-copy would be a bigger build for ~0.15s -- not taken.
+- Stamps added: flatten/remap done (0.00s -- remap loop is NOT a cost).
+- fp dcdceeec... exact both paths; suffix-edit identical.
