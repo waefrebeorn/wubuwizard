@@ -9265,10 +9265,10 @@ index 0000000..59bdce4
 Binary files /dev/null and b/engine/vulkan/shaders/q4/hc_silu_split.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2s_gemm.comp b/engine/vulkan/shaders/q4/iq2s_gemm.comp
 new file mode 100644
-index 0000000..b8cc5ab
+index 0000000..61b9e96
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/iq2s_gemm.comp
-@@ -0,0 +1,649 @@
+@@ -0,0 +1,647 @@
 +// iq2s_gemm.comp - grouped expert GEMM: grid.z = expert group (GTAB expert,start,rows16).
 +// Y[start..start+rows16][N] = A[start..][K] @ W_expert^T for all groups in ONE dispatch.
 +// BM16 x BN128 x BK32, WG256 = 8 subgroups along N. B dequantized to int8 in BSCR (k-major),
@@ -9834,6 +9834,8 @@ index 0000000..b8cc5ab
 +    const uint wbase = grp_e * pc.N * nb * 82u;
 +    for (uint i = t; i < 1024u; i += 256u) grid2[i] = uvec2(IQ2S_GRID_LO[i], IQ2S_GRID_HI[i]);
 +    barrier();
++    float accr[8];
++    for (uint i = 0u; i < 8u; ++i) accr[i] = 0.0;
 +
 +    for (uint k0 = 0u; k0 < pc.K; k0 += 32u) {
 +        const uint blk256 = k0 >> 8u;
@@ -9884,12 +9886,7 @@ index 0000000..b8cc5ab
 +            for (uint e = 0u; e < 8u; ++e) {
 +                const uint idx = t + e * 256u;
 +                const uint m = idx >> 7u, n = idx & 127u;
-+                const uint gn = n0 + n;
-+                if (m < rows16 && gn < pc.N) {
-+                    const float val = float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[0][n];
-+                    const uint yo = (arow + m) * pc.N + gn;
-+                    if (k0 == 0u && 0 == 0) y[yo] = val; else y[yo] += val;
-+                }
++                accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[0][n];
 +            }
 +            barrier();
 +        }
@@ -9906,21 +9903,22 @@ index 0000000..b8cc5ab
 +            for (uint e = 0u; e < 8u; ++e) {
 +                const uint idx = t + e * 256u;
 +                const uint m = idx >> 7u, n = idx & 127u;
-+                const uint gn = n0 + n;
-+                if (m < rows16 && gn < pc.N) {
-+                    const float val = float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[1][n];
-+                    const uint yo = (arow + m) * pc.N + gn;
-+                    if (k0 == 0u && 1 == 0) y[yo] = val; else y[yo] += val;
-+                }
++                accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[1][n];
 +            }
 +            barrier();
 +        }
 +        barrier();
 +    }
++    for (uint e = 0u; e < 8u; ++e) {
++        const uint idx = t + e * 256u;
++        const uint m = idx >> 7u, n = idx & 127u;
++        const uint gn = n0 + n;
++        if (m < rows16 && gn < pc.N) y[(arow + m) * pc.N + gn] = accr[e];
++    }
 +}
 diff --git a/engine/vulkan/shaders/q4/iq2s_gemm.spv b/engine/vulkan/shaders/q4/iq2s_gemm.spv
 new file mode 100644
-index 0000000..e7d8cc4
+index 0000000..0095286
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2s_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2s_mv.comp b/engine/vulkan/shaders/q4/iq2s_mv.comp
 new file mode 100644
@@ -10549,10 +10547,10 @@ index 0000000..4f6272e
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2s_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2xs_gemm.comp b/engine/vulkan/shaders/q4/iq2xs_gemm.comp
 new file mode 100644
-index 0000000..e6928a1
+index 0000000..e8998fc
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/iq2xs_gemm.comp
-@@ -0,0 +1,405 @@
+@@ -0,0 +1,403 @@
 +// iq2xs_gemm.comp - grouped expert GEMM: grid.z = expert group (GTAB expert,start,rows16).
 +// Y[start..start+rows16][N] = A[start..][K] @ W_expert^T for all groups in ONE dispatch.
 +// BM16 x BN128 x BK32, WG256 = 8 subgroups along N. B dequantized to int8 in BSCR (k-major),
@@ -10873,6 +10871,8 @@ index 0000000..e6928a1
 +    for (uint i = t; i < 512u; i += 256u) grid2[i] = uvec2(IQ2XS_GRID_LO[i], IQ2XS_GRID_HI[i]);
 +    if (t < 32u) kstab[t] = KSIGNS[t];
 +    barrier();
++    float accr[8];
++    for (uint i = 0u; i < 8u; ++i) accr[i] = 0.0;
 +
 +    for (uint k0 = 0u; k0 < pc.K; k0 += 32u) {
 +        const uint blk256 = k0 >> 8u;
@@ -10924,12 +10924,7 @@ index 0000000..e6928a1
 +            for (uint e = 0u; e < 8u; ++e) {
 +                const uint idx = t + e * 256u;
 +                const uint m = idx >> 7u, n = idx & 127u;
-+                const uint gn = n0 + n;
-+                if (m < rows16 && gn < pc.N) {
-+                    const float val = float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[0][n];
-+                    const uint yo = (arow + m) * pc.N + gn;
-+                    if (k0 == 0u && 0 == 0) y[yo] = val; else y[yo] += val;
-+                }
++                accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[0][n];
 +            }
 +            barrier();
 +        }
@@ -10946,21 +10941,22 @@ index 0000000..e6928a1
 +            for (uint e = 0u; e < 8u; ++e) {
 +                const uint idx = t + e * 256u;
 +                const uint m = idx >> 7u, n = idx & 127u;
-+                const uint gn = n0 + n;
-+                if (m < rows16 && gn < pc.N) {
-+                    const float val = float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[1][n];
-+                    const uint yo = (arow + m) * pc.N + gn;
-+                    if (k0 == 0u && 1 == 0) y[yo] = val; else y[yo] += val;
-+                }
++                accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[1][n];
 +            }
 +            barrier();
 +        }
 +        barrier();
 +    }
++    for (uint e = 0u; e < 8u; ++e) {
++        const uint idx = t + e * 256u;
++        const uint m = idx >> 7u, n = idx & 127u;
++        const uint gn = n0 + n;
++        if (m < rows16 && gn < pc.N) y[(arow + m) * pc.N + gn] = accr[e];
++    }
 +}
 diff --git a/engine/vulkan/shaders/q4/iq2xs_gemm.spv b/engine/vulkan/shaders/q4/iq2xs_gemm.spv
 new file mode 100644
-index 0000000..39c7299
+index 0000000..4f71970
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2xs_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2xs_mv.comp b/engine/vulkan/shaders/q4/iq2xs_mv.comp
 new file mode 100644
@@ -11344,10 +11340,10 @@ index 0000000..c989a5c
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2xs_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2xxs_gemm.comp b/engine/vulkan/shaders/q4/iq2xxs_gemm.comp
 new file mode 100644
-index 0000000..d313168
+index 0000000..5d92764
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/iq2xxs_gemm.comp
-@@ -0,0 +1,248 @@
+@@ -0,0 +1,251 @@
 +// iq2xxs_gemm.comp - grouped expert GEMM: grid.z = expert group (GTAB expert,start,rows16).
 +// Y[start..start+rows16][N] = A[start..][K] @ W_expert^T for all groups in ONE dispatch.
 +// BM16 x BN128 x BK32, WG256 = 8 subgroups along N. B dequantized to int8 in BSCR (k-major),
@@ -11540,6 +11536,8 @@ index 0000000..d313168
 +    if (t < 256u) grid2[t] = uvec2(IQ2XXS_GRID_LO[t], IQ2XXS_GRID_HI[t]);
 +    if (t < 32u) kstab[t] = KSIGNS[t];
 +    barrier();
++    float accr[8];
++    for (uint i = 0u; i < 8u; ++i) accr[i] = 0.0;
 +
 +    for (uint k0 = 0u; k0 < pc.K; k0 += 32u) {
 +        const uint blk256 = k0 >> 8u;
@@ -11586,19 +11584,20 @@ index 0000000..d313168
 +        for (uint e = 0u; e < 8u; ++e) {
 +            const uint idx = t + e * 256u;
 +            const uint m = idx >> 7u, n = idx & 127u;
-+            const uint gn = n0 + n;
-+            if (m < rows16 && gn < pc.N) {
-+                const float val = float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[n];
-+                const uint yo = (arow + m) * pc.N + gn;
-+                if (k0 == 0u) y[yo] = val; else y[yo] += val;
-+            }
++            accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[n];
 +        }
 +        barrier();
++    }
++    for (uint e = 0u; e < 8u; ++e) {
++        const uint idx = t + e * 256u;
++        const uint m = idx >> 7u, n = idx & 127u;
++        const uint gn = n0 + n;
++        if (m < rows16 && gn < pc.N) y[(arow + m) * pc.N + gn] = accr[e];
 +    }
 +}
 diff --git a/engine/vulkan/shaders/q4/iq2xxs_gemm.spv b/engine/vulkan/shaders/q4/iq2xxs_gemm.spv
 new file mode 100644
-index 0000000..0a3cc19
+index 0000000..94d1d98
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2xxs_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2xxs_mv.comp b/engine/vulkan/shaders/q4/iq2xxs_mv.comp
 new file mode 100644
@@ -11855,10 +11854,10 @@ index 0000000..7728c70
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2xxs_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq3xxs_gemm.comp b/engine/vulkan/shaders/q4/iq3xxs_gemm.comp
 new file mode 100644
-index 0000000..23f46fd
+index 0000000..f2cd692
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/iq3xxs_gemm.comp
-@@ -0,0 +1,184 @@
+@@ -0,0 +1,187 @@
 +// iq3xxs_gemm.comp - grouped expert GEMM: grid.z = expert group (GTAB expert,start,rows16).
 +// Y[start..start+rows16][N] = A[start..][K] @ W_expert^T for all groups in ONE dispatch.
 +// BM16 x BN128 x BK32, WG256 = 8 subgroups along N. B dequantized to int8 in BSCR (k-major),
@@ -11985,6 +11984,8 @@ index 0000000..23f46fd
 +    if (t < 256u) grid3[t] = IQ3XXS_GRID[t];
 +    if (t < 32u) kstab[t] = KSIGNS[t];
 +    barrier();
++    float accr[8];
++    for (uint i = 0u; i < 8u; ++i) accr[i] = 0.0;
 +
 +    for (uint k0 = 0u; k0 < pc.K; k0 += 32u) {
 +        const uint blk256 = k0 >> 8u;
@@ -12033,19 +12034,20 @@ index 0000000..23f46fd
 +        for (uint e = 0u; e < 8u; ++e) {
 +            const uint idx = t + e * 256u;
 +            const uint m = idx >> 7u, n = idx & 127u;
-+            const uint gn = n0 + n;
-+            if (m < rows16 && gn < pc.N) {
-+                const float val = float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[n];
-+                const uint yo = (arow + m) * pc.N + gn;
-+                if (k0 == 0u) y[yo] = val; else y[yo] += val;
-+            }
++            accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[n];
 +        }
 +        barrier();
++    }
++    for (uint e = 0u; e < 8u; ++e) {
++        const uint idx = t + e * 256u;
++        const uint m = idx >> 7u, n = idx & 127u;
++        const uint gn = n0 + n;
++        if (m < rows16 && gn < pc.N) y[(arow + m) * pc.N + gn] = accr[e];
 +    }
 +}
 diff --git a/engine/vulkan/shaders/q4/iq3xxs_gemm.spv b/engine/vulkan/shaders/q4/iq3xxs_gemm.spv
 new file mode 100644
-index 0000000..21fd644
+index 0000000..6c77200
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq3xxs_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq3xxs_mv.comp b/engine/vulkan/shaders/q4/iq3xxs_mv.comp
 new file mode 100644
