@@ -12227,7 +12227,7 @@ index 0000000..d29832f
 +
 +}  // namespace q4run
 diff --git a/engine/vulkan/src/vk_rt.cpp b/engine/vulkan/src/vk_rt.cpp
-index 73e1762..8296ef6 100644
+index 73e1762..188da69 100644
 --- a/engine/vulkan/src/vk_rt.cpp
 +++ b/engine/vulkan/src/vk_rt.cpp
 @@ -16,6 +16,8 @@
@@ -13499,7 +13499,7 @@ index 73e1762..8296ef6 100644
      VkCommandBuffer cb = (VkCommandBuffer)r.cb;
      VkSubmitInfo si{VK_STRUCTURE_TYPE_SUBMIT_INFO};
      si.commandBufferCount = 1;
-@@ -2538,10 +3279,57 @@ void Context::submit(Recorded& r) {
+@@ -2538,11 +3279,71 @@ void Context::submit(Recorded& r) {
      ++i.tapes_in_flight;
  }
  
@@ -13517,6 +13517,7 @@ index 73e1762..8296ef6 100644
 +double Context::wait(Recorded& r) {    if (!r.cb) return 0;
      Impl& i = *impl_;
      VkFence fence = (VkFence)r.fence;
+-    vkWaitForFences(i.dev, 1, &fence, VK_TRUE, UINT64_MAX);
 +    if (std::getenv("VK_RT_WAITDBG") && r.qpool) {
 +        VkQueryPool qpool = (VkQueryPool)r.qpool;
 +        const uint32_t nq = (uint32_t)r.names.size() + 1;
@@ -13556,10 +13557,24 @@ index 73e1762..8296ef6 100644
 +            // fall through to the normal blocking wait below (will hang; timeout kills us)
 +        }
 +    }
-     vkWaitForFences(i.dev, 1, &fence, VK_TRUE, UINT64_MAX);
++    {   // spin-poll up to 1ms before blocking: fence wakeup latency on the
++        // blocking wait measured ~100us+ (40 route syncs/token); polling
++        // vkGetFenceStatus is the low-latency pattern (Samsung/Khronos guides).
++        bool sig = vkGetFenceStatus(i.dev, fence) == VK_SUCCESS;
++        if (!sig) {
++            const double t0w = now_s();
++            uint32_t spins = 0;
++            while (!sig) {
++                if (vkGetFenceStatus(i.dev, fence) == VK_SUCCESS) sig = true;
++                else if ((++spins & 63u) == 0u && now_s() - t0w > 1e-3) break;
++            }
++        }
++        if (!sig) vkWaitForFences(i.dev, 1, &fence, VK_TRUE, UINT64_MAX);
++    }
      --i.tapes_in_flight;
      const double gpu = now_s() - r.t_submit;  // wall-time stand-in until timestamp queries land
-@@ -2552,17 +3340,48 @@ double Context::wait(Recorded& r) {
+     if (r.qpool) {
+@@ -2552,17 +3353,61 @@ double Context::wait(Recorded& r) {
                                ts.size() * sizeof(uint64_t), ts.data(),
                                sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
          const double period = i.props.limits.timestampPeriod;
@@ -13585,7 +13600,20 @@ index 73e1762..8296ef6 100644
 +    if (!r.cb || !r.fence) return 0;
 +    Impl& i = *impl_;
 +    VkFence fence = (VkFence)r.fence;
-+    vkWaitForFences(i.dev, 1, &fence, VK_TRUE, UINT64_MAX);
++    {   // spin-poll up to 1ms before blocking: fence wakeup latency on the
++        // blocking wait measured ~100us+ (40 route syncs/token); polling
++        // vkGetFenceStatus is the low-latency pattern (Samsung/Khronos guides).
++        bool sig = vkGetFenceStatus(i.dev, fence) == VK_SUCCESS;
++        if (!sig) {
++            const double t0w = now_s();
++            uint32_t spins = 0;
++            while (!sig) {
++                if (vkGetFenceStatus(i.dev, fence) == VK_SUCCESS) sig = true;
++                else if ((++spins & 63u) == 0u && now_s() - t0w > 1e-3) break;
++            }
++        }
++        if (!sig) vkWaitForFences(i.dev, 1, &fence, VK_TRUE, UINT64_MAX);
++    }
 +    --i.tapes_in_flight;
 +    const double gpu = now_s() - r.t_submit;
 +    if (r.qpool) {  // TIME_GRAPH harvest (WuBu): doorbell replays also accumulate

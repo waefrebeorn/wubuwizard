@@ -4213,3 +4213,4 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - LEG 33: hit-first expert staging. Pool hits recorded+flushed before miss memcpy (GPU executes during staging); miss gu/up follow before silu_mul. Eviction skips current layer picks (recorded-not-run hit slots). Tiny pools (cap<2*KUSE) keep sequential staging. Decode 19.3 -> 20.9 tok/s.
 - LEG 34: gdn_step vec4 rows 66->26us/dispatch. Decode 21.1 tok/s.
 - LEG 35: q4k_mv rewritten to ggml MMV pattern (16 thr/block, vec4 x, per-thread word unpack) replacing warp6 same-commit. 12288x2048: 97 -> ~131 GB/s interleaved. Gotcha found: unmasked w>>24 in lo-nibble vec4 (full byte). Decode 22.5 tok/s.
+- LEG 37: fence spin-poll in vk_rt waits. Decode 23.4 tok/s.
