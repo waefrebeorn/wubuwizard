@@ -4131,3 +4131,6 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - Forced REG+DNSH at prompt-len 21: prefill 60.1 vs 60.3 ppts wash, fp identical (b995f5648658964d gen4). M<32 gate stands.
 - PP21+gen4 TIME_GRAPH (502ms GPU): gu_situ 146.5ms n=428, dn 105.6, bf16_mm 79.7, f32_mm 60.3, bf16_mv1 48.2 -- small-M memory-bound floor, same class as decode ceiling.
 - DSpark battery: /tmp/dspark_per.py was lost at #55 harness prune; /tmp/dspark_per_ab.py survived. Ran: IDENTICAL True, acceptance 40/41, decode 2377->1200ms (~2x). Copied to canonical /tmp/dspark_per.py. Spec path verified current.
+
+## 2026-12-10 WAKEUP #81: build warning-clean
+- Fixed 2 narrowing conversions (gu_code/dn_code braced-init truncation) + 2 format mismatches (body_off uint64 %u, plansz %zu arg) in ink_vk_common.h. Build now 0 warnings on recompiled TUs. Bench512 fp golden.
