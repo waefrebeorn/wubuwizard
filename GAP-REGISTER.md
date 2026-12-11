@@ -3937,3 +3937,20 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - Compiler lever CLOSED. Kernel space remains closed (#46
   verdict stands); reopen conditions: driver update, or user
   tier decision (CM-on opt-in exists).
+
+## 2026-12-10 WAKEUP #48: --kv fp8 measured (wash); pool audit clean
+- `--kv fp8` on Vulkan (never measured before): p512/gen128
+  prefill 84.1 (fp16: 83.8), decode 21.5 (fp16: 21.3-21.4) --
+  wall WASH. relpos splitk itself -28% (431.8->310.3ms, half-
+  byte LUT loads) but fp8 KV store cost offsets it. fp
+  identical `f2ec7bf3...` at this prompt. Not defaulted
+  (wash + class risk elsewhere); flag works if wanted.
+- `--turbo` on Vulkan: documented CUDA/HIP/Arc only -- no-op
+  here, closed by inspection.
+- Pool audit: TIME_GRAPH pools sum to 94-95% of wall on both
+  bench512/gen128 and prompt32/gen128 logs. ~5% graph gaps/
+  timestamp slop; no hidden host-time whale to hunt.
+- Kernel/config/driver space on 615.71.09 remains closed
+  (#46/#47 verdicts stand, now incl. compiler + kv-fp8 +
+  turbo). Reopen triggers unchanged: driver update (int8
+  toy retest), user tier decision (CM-on / DNREG opt-ins).
