@@ -3301,7 +3301,7 @@ index 994045e..af51601 100644
          expert_dev_buf = cx.alloc_device(experts.size() * sizeof(InkExpertDev));
          cx.transfer({vk::Context::write(expert_dev_buf, 0, experts.data(), experts.size() * sizeof(InkExpertDev))});
 diff --git a/engine/src/inkling2/vulkan/ink_vk_runner.h b/engine/src/inkling2/vulkan/ink_vk_runner.h
-index 9e4584d..c6fcf40 100644
+index 9e4584d..e0905f9 100644
 --- a/engine/src/inkling2/vulkan/ink_vk_runner.h
 +++ b/engine/src/inkling2/vulkan/ink_vk_runner.h
 @@ -17,13 +17,19 @@
@@ -3714,15 +3714,17 @@ index 9e4584d..c6fcf40 100644
 +        std::vector<size_t> scratch_bounds;
 +        size_t host_off = 0;
 +        std::vector<size_t> host_bounds;
-+        bool host_arena_suppress = false;  // doorbell block: independent allocs (GAP #72)
++        bool host_arena_failed = false;    // aperture arena ran out: fall back per-take (wakeup #73)
 +        auto host_take = [&](size_t n) -> vk::Buffer {
-+            if (!scratch_arena_on || std::getenv("INK_VK_NO_HOST_ARENA") || host_arena_suppress) return cx->alloc(n);
++            if (!scratch_arena_on || std::getenv("INK_VK_NO_HOST_ARENA") || host_arena_failed) return cx->alloc(n);
 +            n = align256(n);
 +            if (host_arenas_.empty() || host_off + n > host_arenas_.back().bytes) {
 +                size_t want = n;
 +                if (!host_arenas_.empty()) want = std::max(want, host_arenas_.back().bytes * 2);
-+                want = std::max(want, (size_t)(16ull << 20));
-+                host_arenas_.push_back(cx->alloc_staging(want));
++                want = std::max(want, (size_t)(4ull << 20));  // small start: aperture heap is nearly full at init
++                vk::Buffer na = cx->alloc_dl_hv(want);
++                if (!na.handle) { host_arena_failed = true; return cx->alloc(n); }
++                host_arenas_.push_back(na);
 +                host_bounds = cx->arena_sub_bounds(host_arenas_.back());
 +                host_off = 0;
 +            }
@@ -3805,7 +3807,6 @@ index 9e4584d..c6fcf40 100644
 +            doorbell_on_ = (e[0] != '0') && mod->pool_on_;
 +        if (doorbell_on_) {
 +            copylane_on_ = false;
-+            host_arena_suppress = true;  // GAP #72: arena views hang doorbell GPU spin (unrooted)
 +            b_mirror_ = host_take((size_t)c.n_visits * 40 * 4);
 +            b_flags_  = host_take((size_t)c.n_visits * 4);
 +            b_ready_  = host_take((size_t)c.n_visits * 4);
@@ -3819,7 +3820,6 @@ index 9e4584d..c6fcf40 100644
 +            b_uoff_c_ = host_take((size_t)c.top_k * 4);
 +            b_ucnt_c_ = host_take((size_t)c.top_k * 4);
 +            b_meta_c_ = host_take(16 * 4);
-+            host_arena_suppress = false;
 +            for (vk::Buffer* fb : {&b_flags_, &b_done_, &b_ready_})
 +                if (fb->ptr) memset(fb->ptr, 0, (size_t)c.n_visits * 4);
 +            worker_ = std::thread([this] { doorbell_worker(); });
@@ -8154,7 +8154,7 @@ new file mode 100644
 index 0000000..e27f512
 Binary files /dev/null and b/engine/vulkan/shaders/inkling2/nb_silu_mul.spv differ
 diff --git a/engine/vulkan/src/vk_rt.cpp b/engine/vulkan/src/vk_rt.cpp
-index 73e1762..5a29b25 100644
+index 73e1762..ae522a6 100644
 --- a/engine/vulkan/src/vk_rt.cpp
 +++ b/engine/vulkan/src/vk_rt.cpp
 @@ -16,6 +16,8 @@
@@ -8562,7 +8562,7 @@ index 73e1762..5a29b25 100644
          fatal("memory", "no HOST_VISIBLE|HOST_COHERENT memory type with a big enough heap");
      }
      vk_check(vkBindBufferMemory(i.dev, b->buf, b->mem, 0), "vkBindBufferMemory");
-@@ -1099,10 +1307,142 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
+@@ -1099,10 +1307,201 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
      return r;
  }
  
@@ -8618,6 +8618,65 @@ index 73e1762..5a29b25 100644
 +        out.push_back((size_t)ai->size);
 +    }
 +    return out;
++}
++
++// Host-visible buffer restricted to DEVICE_LOCAL|HOST_VISIBLE|COHERENT
++// (VRAM aperture) memory. GPU reads of sysmem-backed buffers can go stale
++// in GPU L2 (CPU writes not snooped), which hangs host->GPU spin flags
++// (wakeup #73). Returns an empty Buffer when no aperture memory fits;
++// callers fall back to per-take alloc() (tiny takes still land aperture).
++Buffer Context::alloc_dl_hv(size_t bytes) {
++    Impl& i = *impl_;
++    BufferImpl* b = new BufferImpl;
++    VkBufferCreateInfo bci{VK_STRUCTURE_TYPE_BUFFER_CREATE_INFO};
++    bci.size = bytes;
++    bci.usage = VK_BUFFER_USAGE_STORAGE_BUFFER_BIT | VK_BUFFER_USAGE_INDIRECT_BUFFER_BIT |
++                VK_BUFFER_USAGE_TRANSFER_SRC_BIT | VK_BUFFER_USAGE_TRANSFER_DST_BIT;
++    bci.sharingMode = VK_SHARING_MODE_EXCLUSIVE;
++    if (vkCreateBuffer(i.dev, &bci, nullptr, &b->buf) != VK_SUCCESS) { delete b; return Buffer{}; }
++    b->size = bytes;
++    VkMemoryRequirements req;
++    vkGetBufferMemoryRequirements(i.dev, b->buf, &req);
++    uint32_t type = UINT32_MAX;
++    for (uint32_t t = 0; t < i.mem_props.memoryTypeCount; ++t) {
++        if (!((req.memoryTypeBits >> t) & 1u)) continue;
++        const VkMemoryPropertyFlags f = i.mem_props.memoryTypes[t].propertyFlags;
++        if (!(f & VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT) ||
++            !(f & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT) ||
++            !(f & VK_MEMORY_PROPERTY_HOST_COHERENT_BIT)) continue;
++        const uint32_t h = i.mem_props.memoryTypes[t].heapIndex;
++        VkDeviceSize budget = (h < i.heap_budget.size() && i.heap_budget[h]) ? i.heap_budget[h] : i.mem_props.memoryHeaps[h].size;
++        VkDeviceSize used = (h < i.heap_used.size()) ? i.heap_used[h] : 0;
++        VkDeviceSize res = (h < i.heap_reserve.size()) ? i.heap_reserve[h] : 0;
++        VkDeviceSize a = budget > used + res ? budget - used - res : 0;
++        if (a < req.size) continue;
++        type = t;
++        break;
++    }
++    VkResult ar = VK_ERROR_OUT_OF_DEVICE_MEMORY;
++    if (type != UINT32_MAX) {
++        VkMemoryAllocateInfo mai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
++        mai.allocationSize = req.size;
++        mai.memoryTypeIndex = type;
++        ar = vkAllocateMemory(i.dev, &mai, nullptr, &b->mem);
++    }
++    if (ar != VK_SUCCESS || vkBindBufferMemory(i.dev, b->buf, b->mem, 0) != VK_SUCCESS ||
++        vkMapMemory(i.dev, b->mem, 0, bytes, 0, &b->mapped) != VK_SUCCESS) {
++        if (b->buf) vkDestroyBuffer(i.dev, b->buf, nullptr);
++        if (b->mem) vkFreeMemory(i.dev, b->mem, nullptr);
++        delete b;
++        return Buffer{};
++    }
++    b->alloc_size = req.size;
++    b->mem_type = type;
++    {
++        uint32_t h = i.mem_props.memoryTypes[type].heapIndex;
++        if (h < i.heap_used.size()) i.heap_used[h] += req.size;
++    }
++    i.bufs.push_back(b);
++    allocated_ += bytes;
++    Buffer r; r.handle = b; r.ptr = b->mapped; r.bytes = bytes;
++    return r;
 +}
 +
 +Buffer Context::alloc_staging(size_t bytes) {
@@ -8705,7 +8764,7 @@ index 73e1762..5a29b25 100644
  Buffer Context::alloc_device(size_t bytes, bool vram_only) {
      Impl& i = *impl_;
      if (!has_pure_device_local(i)) return vram_only ? Buffer{} : alloc(bytes);
-@@ -1140,7 +1480,7 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
+@@ -1140,7 +1539,7 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
          uint32_t hidx = i.mem_props.memoryTypes[type].heapIndex;
          if (hidx < i.heap_budget.size() &&
              req.size > i.heap_budget[hidx] - i.heap_used[hidx])
@@ -8714,7 +8773,7 @@ index 73e1762..5a29b25 100644
      }
      if ((type == UINT32_MAX || ar != VK_SUCCESS) && vram_only) {
          vkDestroyBuffer(i.dev, b->buf, nullptr);
-@@ -1211,26 +1551,39 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
+@@ -1211,26 +1610,39 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
                  }
                  if (pool_ok) continue;
              }
@@ -8766,7 +8825,7 @@ index 73e1762..5a29b25 100644
                  if (ch < i.heap_used.size()) i.heap_used[ch] += creq.size;
              }
              subs.push_back(cb);
-@@ -1300,8 +1653,11 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
+@@ -1300,8 +1712,11 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
          uint32_t hidx = i.mem_props.memoryTypes[type].heapIndex;
          if (hidx < i.heap_used.size()) i.heap_used[hidx] += req.size;
      }
@@ -8780,7 +8839,7 @@ index 73e1762..5a29b25 100644
          VkCommandBufferAllocateInfo cai{VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
          cai.commandPool = i.pool;
          cai.level = VK_COMMAND_BUFFER_LEVEL_PRIMARY;
-@@ -1323,6 +1679,22 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
+@@ -1323,6 +1738,22 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
          vk_check(vkWaitForFences(i.dev, 1, &f, VK_TRUE, UINT64_MAX), "alloc_device wait");
          vkDestroyFence(i.dev, f, nullptr);
          vkFreeCommandBuffers(i.dev, i.pool, 1, &cb);
@@ -8803,7 +8862,7 @@ index 73e1762..5a29b25 100644
      }
      i.bufs.push_back(b);
      allocated_ += bytes;
-@@ -1346,7 +1718,25 @@ Buffer Context::wrap(void* page_aligned, size_t bytes, size_t max_span) {
+@@ -1346,7 +1777,25 @@ Buffer Context::wrap(void* page_aligned, size_t bytes, size_t max_span) {
      // On small-BAR dGPUs the host-import path device-losts ANV (latching the
      // device dead), so prefer the DEVICE_LOCAL staged upload whenever a pure
      // DEVICE_LOCAL heap exists and the wrap is big enough to matter.
@@ -8830,7 +8889,7 @@ index 73e1762..5a29b25 100644
      if (aligned && i.get_mem_host_ptr_props && !i.host_import_broken && !dl_first) {
          // VK_EXT_external_memory_host zero-copy import.
          const uint64_t span = (max_span && (size_t)max_span < bytes) ? (size_t)max_span : bytes;
-@@ -1462,14 +1852,28 @@ staged:
+@@ -1462,14 +1911,28 @@ staged:
              r.chunks = std::make_shared<std::vector<void*>>();
              r.stride = cap;
  
@@ -8860,7 +8919,7 @@ index 73e1762..5a29b25 100644
              };
              bool ok = true;
              bool retry_smaller = false;
-@@ -1523,7 +1927,12 @@ staged:
+@@ -1523,7 +1986,12 @@ staged:
                      // stack is impossible (>2 GiB single GTT BO, RADV
                      // GFX1201) and aborted the load 2 runs in 8.
                      if (host_from_off == ~0ull) host_from_off = coff;
@@ -8874,7 +8933,7 @@ index 73e1762..5a29b25 100644
                      if (t == UINT32_MAX) {
                          // GTT full for this piece too: shrink the grid; the
                          // marker keeps the overflow on the host side.
-@@ -1607,7 +2016,7 @@ staged:
+@@ -1607,7 +2075,7 @@ staged:
                      vk_check(vkMapMemory(i.dev, b->mem, 0, clen, 0, &b->mapped),
                               "vkMapMemory");
                      std::memcpy(b->mapped, cp, clen);
@@ -8883,7 +8942,7 @@ index 73e1762..5a29b25 100644
                      impl_->bufs.push_back(b);
                      r.chunks->push_back(b);
                      continue;
-@@ -1705,7 +2114,14 @@ staged:
+@@ -1705,7 +2173,14 @@ staged:
                      }
                  }
                  if (!staging.handle) {
@@ -8899,7 +8958,7 @@ index 73e1762..5a29b25 100644
                      VkCommandBufferAllocateInfo cai{
                          VK_STRUCTURE_TYPE_COMMAND_BUFFER_ALLOCATE_INFO};
                      cai.commandPool = i.pool;
-@@ -1716,30 +2132,63 @@ staged:
+@@ -1716,30 +2191,63 @@ staged:
                      VkFenceCreateInfo fci{VK_STRUCTURE_TYPE_FENCE_CREATE_INFO};
                      vk_check(vkCreateFence(i.dev, &fci, nullptr, &ufence),
                               "vkCreateFence");
@@ -8982,7 +9041,7 @@ index 73e1762..5a29b25 100644
                  }
                  top->subs.push_back(b);
                  impl_->bufs.push_back(b);
-@@ -1816,6 +2265,8 @@ size_t Buffer::span_at(size_t off) const {
+@@ -1816,6 +2324,8 @@ size_t Buffer::span_at(size_t off) const {
          if (idx >= chunks->size()) idx = chunks->size() - 1;
          b = (const BufferImpl*)(*chunks)[idx];
          local = off - idx * stride;
@@ -8991,7 +9050,7 @@ index 73e1762..5a29b25 100644
      }
      return b && b->size > local ? b->size - local : 0;
  }
-@@ -1860,7 +2311,11 @@ void Context::free(Buffer& b) {
+@@ -1860,7 +2370,11 @@ void Context::free(Buffer& b) {
  }
  
  void Context::transfer(const std::vector<Transfer>& ops) {
@@ -9003,7 +9062,7 @@ index 73e1762..5a29b25 100644
      std::vector<const Transfer*> gpu;
      size_t staged = 0;
      for (const Transfer& t : ops) {
-@@ -1881,7 +2336,17 @@ void Context::transfer(const std::vector<Transfer>& ops) {
+@@ -1881,7 +2395,17 @@ void Context::transfer(const std::vector<Transfer>& ops) {
      if (gpu.empty()) return;
  
      const bool own_stage = staged > xfer_stage_.bytes;
@@ -9022,7 +9081,7 @@ index 73e1762..5a29b25 100644
      // Chunked buffers (host mirror, split wrap) are one VkBuffer per piece; walk
      // [off, off+n) piece by piece with the same index rule as run_graph's resolve.
      auto piece = [](const Buffer* b, size_t off, VkBuffer& vb, VkDeviceSize& local) -> size_t {
-@@ -1892,6 +2357,8 @@ void Context::transfer(const std::vector<Transfer>& ops) {
+@@ -1892,6 +2416,8 @@ void Context::transfer(const std::vector<Transfer>& ops) {
              if (idx >= b->chunks->size()) idx = b->chunks->size() - 1;
              bi = (const BufferImpl*)(*b->chunks)[idx];
              local = off - idx * b->stride;
@@ -9031,7 +9090,7 @@ index 73e1762..5a29b25 100644
          }
          vb = bi->buf;
          return bi->size > local ? (size_t)(bi->size - local) : 0;
-@@ -1982,7 +2449,9 @@ void Context::transfer(const std::vector<Transfer>& ops) {
+@@ -1982,7 +2508,9 @@ void Context::transfer(const std::vector<Transfer>& ops) {
      si.commandBufferCount = 1;
      si.pCommandBuffers = &cb;
      vk_check(vkQueueSubmit(i.queue, 1, &si, f), "transfer submit");
@@ -9041,7 +9100,7 @@ index 73e1762..5a29b25 100644
      vkDestroyFence(i.dev, f, nullptr);
      vkFreeCommandBuffers(i.dev, i.pool, 1, &cb);
      at = 0;
-@@ -1990,14 +2459,158 @@ void Context::transfer(const std::vector<Transfer>& ops) {
+@@ -1990,14 +2518,158 @@ void Context::transfer(const std::vector<Transfer>& ops) {
          if (t->kind == Transfer::Read) stage_rw(false, at, t->host_dst, t->n);
          if (t->kind == Transfer::Read || t->kind == Transfer::Write) at += t->n;
      }
@@ -9202,7 +9261,7 @@ index 73e1762..5a29b25 100644
  }
  
  int Context::compile(const std::vector<std::string>& files, const std::string& prelude,
-@@ -2285,7 +2898,7 @@ Pipeline Context::pipeline_uncached(int lib, const std::string& fn, const Consta
+@@ -2285,7 +2957,7 @@ Pipeline Context::pipeline_uncached(int lib, const std::string& fn, const Consta
              ci.stage.flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
      }
      ci.layout = p->layout;
@@ -9211,7 +9270,7 @@ index 73e1762..5a29b25 100644
               "vkCreateComputePipelines");
      Pipeline r; r.handle = p; r.name = fn;
      r.max_threads = i.props.limits.maxComputeWorkGroupInvocations;
-@@ -2311,6 +2924,42 @@ double Context::run(const std::vector<Dispatch>& ds, int reps, bool, bool barrie
+@@ -2311,6 +2983,42 @@ double Context::run(const std::vector<Dispatch>& ds, int reps, bool, bool barrie
  }
  
  double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
@@ -9254,7 +9313,7 @@ index 73e1762..5a29b25 100644
      Recorded r = record_graph(ds, count);
      submit(r);
      return wait(r);
-@@ -2332,6 +2981,14 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+@@ -2332,6 +3040,14 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
      bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
      vkBeginCommandBuffer(cb, &bi);
  
@@ -9269,7 +9328,7 @@ index 73e1762..5a29b25 100644
      // STRATA_VK_TIME_GRAPH: one TOP_OF_PIPE stamp before the first dispatch
      // plus a COMPUTE_SHADER stamp after each; durations attribute to the
      // pipeline name after the fence.
-@@ -2365,6 +3022,11 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+@@ -2365,6 +3081,11 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
              fatal("run_graph", "dispatch of unbound pipeline: " +
                                (d.p ? d.p->name : std::string("(null)")));
          require_fit(d);
@@ -9281,7 +9340,7 @@ index 73e1762..5a29b25 100644
          PipelineImpl* p = (PipelineImpl*)d.p->handle;
          if (d.barrier && k) {
              VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-@@ -2394,7 +3056,7 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+@@ -2394,7 +3115,7 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
          auto resolve = [](const Buffer* b, size_t off,
                            const BufferImpl*& impl, VkDeviceSize& local) {
              impl = (const BufferImpl*)b->handle;
@@ -9290,7 +9349,7 @@ index 73e1762..5a29b25 100644
              if (b->chunks && !b->chunks->empty()) {
                  size_t idx = b->stride ? off / b->stride : 0;
                  if (idx >= b->chunks->size()) idx = b->chunks->size() - 1;
-@@ -2473,13 +3135,20 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+@@ -2473,13 +3194,20 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
                  key.append((const char*)&wrs[q].descriptorCount, sizeof(uint32_t));
              }
              key.append((const char*)infos.data(), infos.size() * sizeof(VkDescriptorBufferInfo));
@@ -9316,7 +9375,7 @@ index 73e1762..5a29b25 100644
              vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout, 0, 1,
                                      &dset, 0, nullptr);
          }
-@@ -2493,14 +3162,23 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+@@ -2493,14 +3221,23 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
          if (filltest) {
              for (const Arg& a : d.args)
                  if (a.buf) {
@@ -9344,7 +9403,7 @@ index 73e1762..5a29b25 100644
          else
              vkCmdDispatch(cb, d.grid[0], d.grid[1], d.grid[2]);
          // COMPUTE_SHADER stamp after each dispatch: waits for this dispatch to
-@@ -2538,10 +3216,57 @@ void Context::submit(Recorded& r) {
+@@ -2538,10 +3275,57 @@ void Context::submit(Recorded& r) {
      ++i.tapes_in_flight;
  }
  
@@ -9404,7 +9463,7 @@ index 73e1762..5a29b25 100644
      vkWaitForFences(i.dev, 1, &fence, VK_TRUE, UINT64_MAX);
      --i.tapes_in_flight;
      const double gpu = now_s() - r.t_submit;  // wall-time stand-in until timestamp queries land
-@@ -2552,9 +3277,13 @@ double Context::wait(Recorded& r) {
+@@ -2552,9 +3336,13 @@ double Context::wait(Recorded& r) {
                                ts.size() * sizeof(uint64_t), ts.data(),
                                sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
          const double period = i.props.limits.timestampPeriod;
@@ -9419,7 +9478,7 @@ index 73e1762..5a29b25 100644
          }
      }
      vkDestroyFence(i.dev, fence, nullptr);
-@@ -2563,6 +3292,31 @@ double Context::wait(Recorded& r) {
+@@ -2563,6 +3351,31 @@ double Context::wait(Recorded& r) {
      return gpu;
  }
  
@@ -9452,7 +9511,7 @@ index 73e1762..5a29b25 100644
      if (!r.cb) return;
      Impl& i = *impl_;
 diff --git a/engine/vulkan/src/vk_rt.h b/engine/vulkan/src/vk_rt.h
-index d329ea4..3449463 100644
+index d329ea4..11648b1 100644
 --- a/engine/vulkan/src/vk_rt.h
 +++ b/engine/vulkan/src/vk_rt.h
 @@ -111,6 +111,7 @@ struct Dispatch {
@@ -9476,11 +9535,12 @@ index d329ea4..3449463 100644
      uint64_t max_buffer_length() const;          // maxStorageBufferRange
  
      // Runtime compile: .comp GLSL files (+ prelude defines) -> SPIR-V module
-@@ -192,7 +195,15 @@ public:
+@@ -192,7 +195,16 @@ public:
      Pipeline pipeline_uncached(int lib, const std::string& fn, const Constants& c);
  
      Buffer alloc(size_t bytes);                      // host-visible+coherent, zeroed
 +    Buffer alloc_staging(size_t bytes);              // host-RAM staging (fast memcpy in, DMA out); falls back to alloc()
++    Buffer alloc_dl_hv(size_t bytes);              // DEVICE_LOCAL|HOST_VISIBLE|COHERENT only (aperture); empty Buffer if none fits (wakeup #73)
      Buffer alloc_device(size_t bytes, bool vram_only = false);  // DEVICE_LOCAL, GPU-fill zeroed; .ptr=null
 +    // Sub-view of an arena Buffer (wakeup #55): shares the arena VkBuffer;
 +    // bindings resolve at off via BufferImpl::base_off. Views are unregistered:
@@ -9492,7 +9552,7 @@ index d329ea4..3449463 100644
      // Zero-copy wrap of page-aligned host memory (VK_EXT_external_memory_host
      // or host-visible imported pointer). On asahi the UMA heap makes this the
      // Metal shared-storage equivalent. Falls back to alloc+copy when the
-@@ -224,8 +235,25 @@ public:
+@@ -224,8 +236,25 @@ public:
      static Transfer write(const Buffer& dst, size_t off, const void* src, size_t n) {
          return {Transfer::Write, &dst, off, nullptr, 0, n, nullptr, src};
      }
@@ -9518,7 +9578,7 @@ index d329ea4..3449463 100644
      uint64_t allocated() const { return allocated_; }
      // Metal-parity shims (Vulkan has no residency/family distinctions):
      Buffer alloc_untracked(size_t bytes) { return alloc(bytes); }
-@@ -255,6 +283,7 @@ public:
+@@ -255,6 +284,7 @@ public:
      Recorded record_graph(const std::vector<Dispatch>& ds, size_t count = (size_t)-1);
      void submit(Recorded& r);
      double wait(Recorded& r);
@@ -9526,7 +9586,7 @@ index d329ea4..3449463 100644
      void discard(Recorded& r);
      double run_graph_flat(const FlatDispatch* ds, size_t count);
      // Second-queue async graph: same guarantee as run_graph_async.
-@@ -307,6 +336,7 @@ private:
+@@ -307,6 +337,7 @@ private:
      uint64_t allocated_ = 0;
      SegTiming seg_tm_;
      Buffer xfer_stage_;
