@@ -4058,3 +4058,8 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - Fix: wrap() now computes physical pure-DL free space; wraps that cannot fit device-local (sec4) take the existing VK_EXT_external_memory_host import path (zero-copy from the already-resident ANON arena), wraps that fit (sec1) still staged-upload VRAM-resident. Escape STRATA_VK_NO_WRAP_IMPORT=1.
 - Measured: wraps 1.72->0.54s, wrap buffers 2.94->1.76s, loaded 3.13->1.97s. Steady-state A/B clean: TIME_GRAPH total 11482 vs 11471 baseline, gu_reg 1868v1860, relpos 511=511; bench512 fp exact 83.9; suffix_edit/code IDENTICAL; escape fp exact.
 - Side notes kept: alloc_staging for staged loop (wash-neutral), pick_mem_type prefer_sysmem param (host tier only), per-step wrap stamps in common.h.
+
+## 2026-12-10 WAKEUP #68: span-target expert ingest (load 1.97s -> 1.70s)
+- Accumulator stamps split the expert stream loop: wall 0.64s = read 0.32 + memcpy 0.31 (perfectly overlapped). read_expert_body zero-filled a fresh vector (assign) then memcpy'd mmap->vector->arena: ~3 passes/page + alloc churn.
+- Fix: GgufModel::read_expert_body_span core (dst+cap+written); vector overload delegates (behavior preserved for transcode callers). Manifest::read_expert_body_into dispatches GGUF only, false elsewhere (vector fallback). Load loop fills the arena slot directly for keep_native experts. Arena slots are fresh ANON pages (kernel-zeroed) so uncovered gap bytes match old assign(0) semantics.
+- Measured: expert loop wall 0.64->0.36s, loaded 1.97->1.70s. Bit-exact: bench512 fp dcdceeec..., suffix_edit/code IDENTICAL, INK_DBG_GID ndiff=0 vs independent reference read.
