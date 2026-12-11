@@ -1,7 +1,7 @@
 From ec9a73a77f2f35f7d074cbb9683acc6b2260f7f4 Mon Sep 17 00:00:00 2001
 From: wubu <wubu@local>
 Date: Wed, 9 Dec 2026 22:18:15 -0500
-Subject: [PATCH 001/169] vk_rt: allocator honesty on 8GiB NVIDIA
+Subject: [PATCH 001/171] vk_rt: allocator honesty on 8GiB NVIDIA
  (poison=repick-block only; 1-piece ptr; indirect chunk resolve)
 
 - heap-budget poison = used+size-1 (blocks >= refused size only; was =used,
@@ -144,7 +144,7 @@ index 73e1762..0413d49 100644
 From aa1d41b81a44e0341906fd8b40c587982f2b0118 Mon Sep 17 00:00:00 2001
 From: wubu <wubu@local>
 Date: Wed, 9 Dec 2026 22:32:00 -0500
-Subject: [PATCH 002/169] Stage B: expert pool + adapt-fetch swaps +
+Subject: [PATCH 002/171] Stage B: expert pool + adapt-fetch swaps +
  reserve_vram + mirror repick; moe_mm env gate (off: shaders absent upstream)
 
 - ink_vk_common: device-local hot pool claimed before wraps (load-order residents,
@@ -550,7 +550,7 @@ index d329ea4..39a1cca 100644
 From 0235ceeb8063cd300d8c87f9d3102275938a28a7 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 00:09:23 -0500
-Subject: [PATCH 003/169] Stage C/C2: transfer queue + copy lane (gated off) +
+Subject: [PATCH 003/171] Stage C/C2: transfer queue + copy lane (gated off) +
  doorbell (correct, neutral)
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
@@ -1564,7 +1564,7 @@ index 39a1cca..5d03653 100644
 From 47c9e0e7095bab9444ce9c037a444afc8fac989d Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 00:19:45 -0500
-Subject: [PATCH 004/169] bf16 prefill GEMM (mm) default-on + MOE_TB env
+Subject: [PATCH 004/171] bf16 prefill GEMM (mm) default-on + MOE_TB env
 
 ink_linear_bf16_mm: shared-memory tiled GEMM (64 rows x 32 tok, K-tile 64)
 for BF16 trunk linears at M>8. Upstream V1 fell back to the mv kernel for
@@ -1764,7 +1764,7 @@ HcmV?d00001
 From afa1b1f2d87975570f434c8f68a86bc164061f8b Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 00:20:58 -0500
-Subject: [PATCH 005/169] f32 prefill GEMM (mm) default-on for FMT_F32 M>8
+Subject: [PATCH 005/171] f32 prefill GEMM (mm) default-on for FMT_F32 M>8
 
 ink_linear_f32_mm: shared-tiled F32 GEMM (64 rows x 32 tok, K-tile 32).
 FMT_F32 push_linear used the mv-style kernel (weights re-read per 4-token
@@ -1955,7 +1955,7 @@ HcmV?d00001
 From 5d0e575e8bccbbe330f589c8b2816972cc703fc0 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 00:43:16 -0500
-Subject: [PATCH 006/169] CORRECTNESS: force SK transcode by default (GGUF_RAW
+Subject: [PATCH 006/171] CORRECTNESS: force SK transcode by default (GGUF_RAW
  experts were zero)
 MIME-Version: 1.0
 Content-Type: text/plain; charset=UTF-8
@@ -2559,7 +2559,7 @@ HcmV?d00001
 From 0c521e13590f98c0436cc47f72882a1b8556c481 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 01:26:57 -0500
-Subject: [PATCH 007/169] SK_W8 grouped prefill GEMM kernels (env-gated OFF:
+Subject: [PATCH 007/171] SK_W8 grouped prefill GEMM kernels (env-gated OFF:
  WRONG output)
 
 ink_moe_gu_skgemm/ink_moe_dn_skgemm: shared-tile grouped GEMM over SK_W8
@@ -3246,7 +3246,7 @@ HcmV?d00001
 From d435bc1e59687d422499cbbf88c06eeda0723632 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 01:38:54 -0500
-Subject: [PATCH 008/169] nanbeige slice 1: arch recognition + geometry/tensor
+Subject: [PATCH 008/171] nanbeige slice 1: arch recognition + geometry/tensor
  probe (strata-vk base)
 
 ink_nb_loader.h: NbGeom + probe_nanbeige over strata::GgufModel (22 phys x2 loops,
@@ -3391,7 +3391,7 @@ index 0000000..457b59f
 From fe312c30da25034628abba6267f38c209886a1d0 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 01:41:05 -0500
-Subject: [PATCH 009/169] nanbeige slice 2: K-quant -> Q8ROW transcode load
+Subject: [PATCH 009/171] nanbeige slice 2: K-quant -> Q8ROW transcode load
  (Strata dequant)
 
 load_nanbeige: probe + per-matrix dequant (strata::quant::dequant_row) ->
@@ -3607,7 +3607,7 @@ index 457b59f..fa5d1be 100644
 From 15d20df39299befc5e86857b25d94610ed69f8c7 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 02:09:46 -0500
-Subject: [PATCH 010/169] nanbeige slice 3: strata-vk decode runner (one
+Subject: [PATCH 010/171] nanbeige slice 3: strata-vk decode runner (one
  submit/token)
 
 ink_nb_runner.h: M=1 decode composed from strata-vk kernels (rms_norm,
@@ -4437,7 +4437,7 @@ HcmV?d00001
 From 21bda0e151f6481773dd0b15d8b047dc8c496956 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 02:43:57 -0500
-Subject: [PATCH 011/169] nanbeige slice 4: batched prefill (token-major, one
+Subject: [PATCH 011/171] nanbeige slice 4: batched prefill (token-major, one
  graph)
 
 Generalize slice-3 decode emit into emit_layers(ds,M,pos0,batched)+emit_head(ds,M)+embed_row lambdas; token-major P-sized activations; lin() passes M to ink_linear_q8row_mv; new nb_rope_kv_b (grid NHxP, NORM rope + KV store per layer offset); nb_attn1 batched mode (PC qdim/pos0/batched, causal len=pos0+tok+1, token-major Q/out offsets). Prefill = one run_graph over prompt; decode stays M=1 row 0.
@@ -4949,7 +4949,7 @@ HcmV?d00001
 From 9af280a0c93217d0746900e9967ba9e37ffcd64d Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 02:57:18 -0500
-Subject: [PATCH 012/169] fix SK grouped GEMM: missing barrier = token-3 flip;
+Subject: [PATCH 012/171] fix SK grouped GEMM: missing barrier = token-3 flip;
  default-on for all-SK packs
 
 Root cause: ink_moe_{gu,dn}_skgemm staged pair_list into shared pidsh/tksh with no barrier before xs staging read them. Vulkan GLSL: cross-invocation shared read/write order is undefined without barrier() (docs.vulkan.org GLSL builtins), hence nondeterministic wrong fingerprints (07fbc378..., 902dcf90..., c9b132d0... across runs). GU-only happened to pass; DN-only failed gen32. Fix: barrier() after pair staging in both kernels; recompile .spv (ink_common+ink_moe_common+comp).
@@ -5786,7 +5786,7 @@ dr{U@~#xrpB#K^jR7R`BdoaUjQ=U3hH`#-FnYybcN
 From fc0c7b569159950abaab9ecda619fc00c79b6290 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 03:09:28 -0500
-Subject: [PATCH 013/169] pool: cap claim <4GiB (u32 body_off wrap flips
+Subject: [PATCH 013/171] pool: cap claim <4GiB (u32 body_off wrap flips
  tokens); reserve 1664->512MiB
 
 Found via reserve A/B: pool 4112MiB (1034 experts) silently flips tokens (fp 171bb79d @256/32, GEMM-independent), 3599MiB correct. Root cause: ED_BODY reads u32 in shader (ink_moe_common.glsl LDU32); expert dev entries serialize body_off as u32, so pool slots >=4GiB wrap. Cap budget at 4GiB-16MiB. Also default INK_VK_POOL_RESERVE 1664->512MiB (preset reserve_vram accounting already protects sec1; measured @512/128: 744 experts/9.1tps -> 1025 experts/10.6tps, fingerprints unchanged @256 dc8d619c8931894f, @512/128 4d4e1533c4d97d03). Env overrides retained.
@@ -5831,7 +5831,7 @@ index b89c19b..c0abb36 100644
 From 3f7fbbe1d2b812192b66efacc3f444cecb62b23c Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 03:14:03 -0500
-Subject: [PATCH 014/169] doorbell: default-on with pool (was neutral only on
+Subject: [PATCH 014/171] doorbell: default-on with pool (was neutral only on
  broken base)
 
 Re-measured on correct force-SK base @512/128: doorbell 63.8ppts/11.7tps vs 56.6/10.6 default-off; @256/32 57.9/11.7 vs 51.0/10.6; fingerprints unchanged (dc8d619c8931894f, 4d4e1533c4d97d03). Flip INK_VK_DOORBELL from opt-in-'1' to default-on-with-pool, INK_VK_DOORBELL=0 escapes (mirrors adapt-pool pattern). Adapt-pool itself already default-on; INK_VK_ADAPT_POOL=1 test was a no-op duplicate.
@@ -5864,7 +5864,7 @@ index 20ac3ed..6aaf89f 100644
 From a90a6bc0992b94422db2d00629c26851d2b7b5ee Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 03:25:12 -0500
-Subject: [PATCH 015/169] bench: --gen-out writes generated ids (wubuwizard
+Subject: [PATCH 015/171] bench: --gen-out writes generated ids (wubuwizard
  remake slice 1 seam)
 
 fp_tok now collects ids; --gen-out PATH writes space-separated ids after fingerprint print. Fixes dangling c_str() on next() temporary (gen-out: cannot open '' rc1) by storing std::string. Seam for brain IN2_ENGINE=strata-vk: corpus ids in (STRATA_INK_BENCH_CORPUS), gen ids out.
@@ -5943,7 +5943,7 @@ index 680254a..05f8c39 100644
 From afdc63f1b83e7066d275a60f0aee5374d02a08c3 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 03:40:46 -0500
-Subject: [PATCH 016/169] loader: STRATA_SCONV_NO_UNFOLD experiment gate
+Subject: [PATCH 016/171] loader: STRATA_SCONV_NO_UNFOLD experiment gate
  (proven no-op on rewrite-layout GGUFs)
 
 This GGUF is rewrite-layout (blk.0.ffn_gate_up_exps.weight present) so unfold never fires; env gate kept for bisecting non-rewrite GGUFs. Experiment proved VK ids identical with/without: sconv weights are NOT the strata-vs-legacy divergence source.
@@ -5980,7 +5980,7 @@ index 7d8728b..ea7247e 100644
 From db43ff639a86fabec82989096a34e65014bf1ab0 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 03:46:06 -0500
-Subject: [PATCH 017/169] bench: gen-out includes prefill argmax
+Subject: [PATCH 017/171] bench: gen-out includes prefill argmax
  (generate-token 0)
 
 PR-branch bench fingerprint excludes the prefill token by design; gen-out now prepends next_tok[0] (slot 0) so --gen-out carries the true greedy sequence. Gate: brain IN2_ENGINE=strata-vk GEN_TEXT ' Paris.' correct first tokens.
@@ -6008,7 +6008,7 @@ index 05f8c39..cd4146b 100644
 From c5a97edec20e07c0379950e6a4da1e7ba33eed1e Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 04:37:49 -0500
-Subject: [PATCH 018/169] slice2: exact native IQ1_S/Q2_0 MoE kernels
+Subject: [PATCH 018/171] slice2: exact native IQ1_S/Q2_0 MoE kernels
  (gguf_w13/gguf_w2), default-on for eligible experts
 
 gguf_w13 (IQ1_S gate+up) in ink_moe_gu_situ.comp with LO/HI-split grid
@@ -8483,7 +8483,7 @@ B(zO5p
 From 82ac6921e15cc0acd854fb45fe02a319806c9fbf Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 05:02:23 -0500
-Subject: [PATCH 019/169] slice2b: exact native IQ2_XXS gu kernel
+Subject: [PATCH 019/171] slice2b: exact native IQ2_XXS gu kernel
  (gguf_w13_iq2, exb gu_code=21)
 
 Block 66B: db=d*(0.5+(aux1>>28))*0.25, grid[256] LO/HI tables,
@@ -9974,7 +9974,7 @@ mJ^PiL=Uh6kj^8pqrXZ$|?29SkYS|aY)U2Piavt+<0{#buXus3|
 From 1d75c5c7a2879a1b09f39f42dc92010f72c8d29f Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 05:05:18 -0500
-Subject: [PATCH 020/169] slice2c: exact native IQ2_XS gu kernel
+Subject: [PATCH 020/171] slice2c: exact native IQ2_XS gu kernel
  (gguf_w13_iq2xs, exb gu_code=22)
 
 Block 74B: db from scale nibbles per 32-group half, 9-bit grid idx
@@ -11758,7 +11758,7 @@ zOJMc%`!ZO~x~Vr7oO<>vH_y3rULC(>e2fF@BkTAISS|a)n40yoR?cI77xw=EM!@F%
 From 29899cadb27a249aff571367668846c2199927cc Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 05:07:58 -0500
-Subject: [PATCH 021/169] slice2d: exact native IQ2_S gu kernel (gguf_w13_iq2s,
+Subject: [PATCH 021/171] slice2d: exact native IQ2_S gu kernel (gguf_w13_iq2s,
  exb gu_code=23)
 
 Block 82B: qs[64] split grid-idx bytes + raw sign bytes, qh[8] supplies
@@ -13909,7 +13909,7 @@ PFs5ezoGaHczuEaeE39bC
 From a9723d34de2d667237f5fcb07e6ee7c954fd173b Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 08:17:32 -0500
-Subject: [PATCH 022/169] slice2e: exact native NVFP4 dn kernel (gguf_w2_nvfp4,
+Subject: [PATCH 022/171] slice2e: exact native NVFP4 dn kernel (gguf_w2_nvfp4,
  exb dn_code=24) + env-gated debug hooks
 
 NVFP4 (GGUF type 40): 36B block = UE4M3 scales d[4] + qs[32] packed
@@ -15394,7 +15394,7 @@ index 5d03653..1056ff7 100644
 From 26256a95cc985888e33f9f79fe1435993da6fa53 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 11:05:35 -0500
-Subject: [PATCH 023/169] slice2f: SSBO IQ grid tables cure situ wedge + global
+Subject: [PATCH 023/171] slice2f: SSBO IQ grid tables cure situ wedge + global
  uexp + slow-dbg hooks
 
 Root cause of the bench>=32 / fullmask gu_situ wedge: the 7 const grid/sign tables in ink_moe_gu_situ.comp were dynamically indexed, so glslang/NVIDIA materialize whole-aggregate per-thread copies (ANGLE measured ~480x for this idiom). IQ2_XXS situ at bench512: 9660ms -> ~365ms after stubbing iq2_grid8; blk5/pool-off 41s gone.
@@ -19183,7 +19183,7 @@ index 5c21bf4..0ab586c 100644
 From 73b2bea6f23ec9edc2b86429638e73ca8da32349 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 11:44:30 -0500
-Subject: [PATCH 024/169] slice2g: serve prompt-checkpoint readback via
+Subject: [PATCH 024/171] slice2g: serve prompt-checkpoint readback via
  Transfer for device-only KV (SIGSEGV fix)
 
 ---
@@ -19332,7 +19332,7 @@ index 5f4da83..159f21b 100644
 From 3f796c195ee0e25a97b00e5b5faf3986bac73364 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 11:56:30 -0500
-Subject: [PATCH 025/169] slice2h: fix copylane decode (missing prefix span +
+Subject: [PATCH 025/171] slice2h: fix copylane decode (missing prefix span +
  stale cached tapes)
 
 ---
@@ -19484,7 +19484,7 @@ index a4e0377..141f7de 100644
 From 232ca306e4162df2f61bef3883b6d77b805cfa02 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 12:50:39 -0500
-Subject: [PATCH 026/169] slice2i: suffix (prompt-lookup) draft source for
+Subject: [PATCH 026/171] slice2i: suffix (prompt-lookup) draft source for
  serve (STRATA_INK_SUFFIX=1); model-free, exact verify path unchanged
 
 ---
@@ -19580,7 +19580,7 @@ index ddd7ade..b415c10 100644
 From 0a83c7561e29130d05719cb65f4d83b4db35a142 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 12:52:46 -0500
-Subject: [PATCH 027/169] slice2i-b: suffix verify window 7->63 (linear path);
+Subject: [PATCH 027/171] slice2i-b: suffix verify window 7->63 (linear path);
  A/B periodic-copy decode 2.31x, 45/45 accepted, tokens identical
 
 ---
@@ -19611,7 +19611,7 @@ index b415c10..a7c865f 100644
 From 6cde00c4a8a1eb6cf718c7d3304b935695cac68a Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 12:56:22 -0500
-Subject: [PATCH 028/169] slice2i-c: suffix matcher guard -- MIN_MATCH 6->16 +
+Subject: [PATCH 028/171] slice2i-c: suffix matcher guard -- MIN_MATCH 6->16 +
  all-reject cooldown (realistic-edit A/B: was 0.5x + token flip, now no-op
  identical; periodic 2.31x kept)
 
@@ -19676,7 +19676,7 @@ index a7c865f..78cd383 100644
 From f0040191de4002c50b5bcfca9e0f6f09ffe6694c Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 13:50:46 -0500
-Subject: [PATCH 029/169] slice2j: doorbell tape keyed by output shape --
+Subject: [PATCH 029/171] slice2j: doorbell tape keyed by output shape --
  stale-argmax loop fix (tape recorded once from first M=1 shape lacked argmax
  dispatch; DSpark cooldown steps read previous batch's argmax, looped on one
  token). Plus cooldown step logits_last_only_idx=0 (build_step parity). Edit
@@ -19752,7 +19752,7 @@ index 141f7de..546f19c 100644
 From 2dcfddecb70c9effc4319c7cfc7530353955f799 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 13:55:02 -0500
-Subject: [PATCH 030/169] slice2j-b: sampled-spec cooldown
+Subject: [PATCH 030/171] slice2j-b: sampled-spec cooldown
  logits_last_only_idx=0 parity (sibling of slice2j greedy site)
 
 ---
@@ -19778,7 +19778,7 @@ index aed2f93..51719b3 100644
 From d0d78dd42001466782c5122c9d5767784194f388 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 13:59:07 -0500
-Subject: [PATCH 031/169] slice2i-e: serve verify window cap nd<=7 (M<=8) --
+Subject: [PATCH 031/171] slice2i-e: serve verify window cap nd<=7 (M<=8) --
  larger verify batches flip tokens (MIN6 edit tok2 flip+resync measured; cap7
  identical at MIN6 and MIN16; periodic 2.31x kept). Mechanism unisolated (ring
  arms M<=8 only; generic rollback lacks replay)
@@ -19810,7 +19810,7 @@ index 78cd383..8cb1597 100644
 From 8e132a08c6e99c2666951745a847daaf54c0c1d2 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 14:00:38 -0500
-Subject: [PATCH 032/169] slice2i-f: MIN_MATCH 16->6 under cap7 (edit 14/31
+Subject: [PATCH 032/171] slice2i-f: MIN_MATCH 16->6 under cap7 (edit 14/31
  identical 1.05x vs abstention; periodic 41/41 2.31x) -- slice2i-c retune
  rationale was pre-cap M>8 flip artifact
 
@@ -19838,7 +19838,7 @@ index 8cb1597..71ec9a2 100644
 From 576bea2810d35ffad565f6e180d98e6810700e2e Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 14:03:16 -0500
-Subject: [PATCH 033/169] slice2i-g: cap comment records isolated M>8 mechanism
+Subject: [PATCH 033/171] slice2i-g: cap comment records isolated M>8 mechanism
  (generic rollback snapshot-only, no accepted-token replay; 4-tap flush =
  flip+resync signature)
 
@@ -19875,7 +19875,7 @@ index 71ec9a2..12df1a9 100644
 From 6259de637c77fc2f5aa37a9243dc65e5b25bb3ae Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 14:06:22 -0500
-Subject: [PATCH 034/169] slice2i-h: remove suffix cooldown (ablated cd0>=cd8
+Subject: [PATCH 034/171] slice2i-h: remove suffix cooldown (ablated cd0>=cd8
  on edit+periodic under cap7; waste bounded by M<=8 rounds) -- dead mechanism
  dissolved
 
@@ -19927,7 +19927,7 @@ index 12df1a9..2b3bb22 100644
 From a3749adc31131b6c02ae7ef0b1978a961207a2a7 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 14:08:05 -0500
-Subject: [PATCH 035/169] slice2i-i: MAX_MATCH_SCAN 32->128 (longest-match
+Subject: [PATCH 035/171] slice2i-i: MAX_MATCH_SCAN 32->128 (longest-match
  disambiguation; measured noise on edit/periodic, identical tokens)
 
 ---
@@ -19961,7 +19961,7 @@ index 2b3bb22..a1725ea 100644
 From 6abe1f7984867a195d8522698f365f6accd720dd Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 14:09:37 -0500
-Subject: [PATCH 036/169] slice2i-j: dedupe stacked cap comments (stale 2.24x
+Subject: [PATCH 036/171] slice2i-j: dedupe stacked cap comments (stale 2.24x
  claim removed); DSpark->suffix fallback tried+reverted same-day (inert: tree
  path bypasses linear fallback, block8 never abstains on edit/periodic)
 
@@ -19991,7 +19991,7 @@ index a1725ea..c1d7560 100644
 From 640885230232789cd3dc9e409bc54be459ce0336 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 14:32:22 -0500
-Subject: [PATCH 037/169] slice3a: shared-dequant gu prefill kernel
+Subject: [PATCH 037/171] slice3a: shared-dequant gu prefill kernel
  (ink_moe_gu_sh) -- bit-exact vs situ (fp identical) but 3.9x slower on RTX
  5050 (38KiB shared = 1 WG/SM occupancy + sequential-token latency); opt-in
  INK_VK_MOE_SH=1, situ stays default. TB16 situ also measured worse (46 vs 62
@@ -21805,7 +21805,7 @@ HcmV?d00001
 From 0eae92ecda4922e22355dbda12369a13410df4b8 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 14:54:25 -0500
-Subject: [PATCH 038/169] slice3b: cooperative-matrix MoE prefill (gu+dn cm
+Subject: [PATCH 038/171] slice3b: cooperative-matrix MoE prefill (gu+dn cm
  kernels, opt-in INK_VK_MOE_CM=1)
 
 ink_moe_gu_cm: 16x16x16 coopmat tiles, unit-per-lane dequant staging (IQ1_S/
@@ -22703,7 +22703,7 @@ HcmV?d00001
 From 05d97fcd0f1fdee753d78ec7184e939a9e3c0019 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 14:56:58 -0500
-Subject: [PATCH 039/169] slice3c: coopmat linear kernels (f32_cm wins 3.2x;
+Subject: [PATCH 039/171] slice3c: coopmat linear kernels (f32_cm wins 3.2x;
  bf16_cm v1 slower, double-gated)
 
 ink_linear_f32_cm: 515ms -> 160ms at bench512 under INK_VK_MOE_CM=1.
@@ -23115,7 +23115,7 @@ HcmV?d00001
 From a55237aec6006cdcf2601f844b247c03d435484d Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 14:59:12 -0500
-Subject: [PATCH 040/169] slice3d: bf16 coopmat v2 (64x32 workgroup tiles, B
+Subject: [PATCH 040/171] slice3d: bf16 coopmat v2 (64x32 workgroup tiles, B
  shared across tok subgroups)
 
 bf16_cm 1474ms (v1, 128x16 tiles) -> 827ms (v2, 64 rows x 32 toks,
@@ -23440,7 +23440,7 @@ x`23sOy^+)3GZgbvXU~*pE9&12wtn<@3s`O*InC#qobkRN+>d2we}|oh{0FBO$Qb|t
 From 3ec8bcf1bb673ceecd6fda0b911c92accd842dd8 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 15:00:53 -0500
-Subject: [PATCH 041/169] slice3e: linear cm v3 staging (K32 steps, pair loads)
+Subject: [PATCH 041/171] slice3e: linear cm v3 staging (K32 steps, pair loads)
  -- bf16 557ms, f32 143ms
 
 bf16_cm: 32-wide K steps (2 MMA pairs per barrier) + u32-pair B loads:
@@ -24023,7 +24023,7 @@ C$iBq@
 From 885d2ac3396892f10bd78a80b16f2724d46b4e22 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 15:20:25 -0500
-Subject: [PATCH 042/169] slice3g: TIME_GRAPH harvest in wait_keep (decode now
+Subject: [PATCH 042/171] slice3g: TIME_GRAPH harvest in wait_keep (decode now
  measurable); CM-at-M1 probes negative, reverted
 
 wait_keep (doorbell replay) never harvested timestamp queries -- decode
@@ -24069,7 +24069,7 @@ index 0ab586c..adbf109 100644
 From 113be36c2c07122e9abad3d8ff806567788fc57b Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 15:22:26 -0500
-Subject: [PATCH 043/169] slice3h: MoE cm decode variants (gu/dn cm_m1,
+Subject: [PATCH 043/171] slice3h: MoE cm decode variants (gu/dn cm_m1,
  slot-direct grid) -- decode 21.5->26.5 tps env-on
 
 ink_moe_gu_cm_m1 / ink_moe_dn_cm_m1: cm kernels with slot-direct grid
@@ -24953,7 +24953,7 @@ HcmV?d00001
 From d982e9f05fb3656bcb92f0f8142a3e92e576f3e1 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 15:31:37 -0500
-Subject: [PATCH 044/169] slice3i: attn_res_mix fused rms+score pass (-14%
+Subject: [PATCH 044/171] slice3i: attn_res_mix fused rms+score pass (-14%
  kernel time, bit-identical)
 
 One state load per (s,d) feeds both the RMS sum and the query dot;
@@ -25186,7 +25186,7 @@ YH-Ys<FY>e(dy3dsgYDNnDt3?l2hzQ<t^fc4
 From e3fde462b010d2ca664d117ea4b8586bd9c2d076 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 15:39:22 -0500
-Subject: [PATCH 045/169] slice3j: ctrl_fuse_norm + ctrl_cat_rms
+Subject: [PATCH 045/171] slice3j: ctrl_fuse_norm + ctrl_cat_rms
  register-cached pass 2 (bit-identical)
 
 pass-1 values (9/thread) kept in registers instead of re-reading
@@ -25492,7 +25492,7 @@ Kdxyl{p??8(mzih)
 From 22ba6fda9da2156a6c87a8317fd2ebe894cd09cd Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 15:40:24 -0500
-Subject: [PATCH 046/169] slice3k: attn_res_mix_norm epilogue register cache
+Subject: [PATCH 046/171] slice3k: attn_res_mix_norm epilogue register cache
  (bit-identical, -12% kernel)
 
 Only the mix->norm epilogue changes: accumulators (9/thread) stay in
@@ -25610,7 +25610,7 @@ t{z9QLeq1!FGeJDTO`VOy&#L_!tyeI9ZcoD1c?CUM+sRVb%Hf-;{{i1=&es3{
 From 77ab3f2770ba31561152a03cc68d2ca4f9476d0d Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 15:41:54 -0500
-Subject: [PATCH 047/169] slice3l: rms_norm register cache for D<=2304
+Subject: [PATCH 047/171] slice3l: rms_norm register cache for D<=2304
  (bit-identical, -11% decode pool)
 
 Dual-path kernel: register-cached fast path (9/thread) for D<=2304,
@@ -25775,7 +25775,7 @@ N4zTrohs3@^{{mf4HIV=S
 From d172305a137df5e42a1db875ad7b2537b0619e6b Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 16:02:02 -0500
-Subject: [PATCH 048/169] slice3m v1: register-reuse gu (IQ1_S) + Q8 act
+Subject: [PATCH 048/171] slice3m v1: register-reuse gu (IQ1_S) + Q8 act
  staging, opt-in
 
 CUDA dp4a-structure port: activations Q8_1_G32-staged once (ink_q8_act),
@@ -26227,7 +26227,7 @@ HcmV?d00001
 From 082ae56a3366cf45e649167b4dace3fc7453f378 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 16:07:37 -0500
-Subject: [PATCH 049/169] slice3m: IQ2_XXS reg branch measured slower than situ
+Subject: [PATCH 049/171] slice3m: IQ2_XXS reg branch measured slower than situ
  share -- unrouted
 
 IQ2_XXS gu_reg: 1253ms vs ~1011ms situ share (7 layers). Aux byte-loads
@@ -26722,7 +26722,7 @@ TJv)Qu`ZyQ!>f_$3ySM)ho#zuO
 From daadcbfaffd3844cce333a68bcfa4d7d77de7f2d Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 16:11:26 -0500
-Subject: [PATCH 050/169] slice3m: dn_reg (Q2_0) register-reuse, separately
+Subject: [PATCH 050/171] slice3m: dn_reg (Q2_0) register-reuse, separately
  gated (lossy class)
 
 dn_reg 1250ms vs ~1479ms situ share on Q2_0 layers (1.18x) but Q8
@@ -27159,7 +27159,7 @@ qy<mHhGtOSTv(7~wH9i6t$N3mrF6N?7&ir@>YRQgwOYLvva^z1U(zeq8
 From fb1133ac17797593c856653639255f98314c0508 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 16:16:03 -0500
-Subject: [PATCH 051/169] slice3m DP4A: OpSDot packed dots in gu_reg/dn_reg +
+Subject: [PATCH 051/171] slice3m DP4A: OpSDot packed dots in gu_reg/dn_reg +
  vk_rt sidot feature
 
 GL_EXT_integer_dot_product dotPacked4x8EXT replaces float dots:
@@ -28048,7 +28048,7 @@ index 1056ff7..aab340b 100644
 From 8213ca601065014de1c941fccc546f3ad822d186 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 16:37:36 -0500
-Subject: [PATCH 052/169] slice3m: gu_reg cooperative shared act staging
+Subject: [PATCH 052/171] slice3m: gu_reg cooperative shared act staging
  (530->352ms, fp exact)
 
 ---
@@ -28596,7 +28596,7 @@ Moceh_)IA^n1C8@OJpcdz
 From 3881d5e165bbbf64f9fb9c038b59ff4f6c7a453f Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 16:41:54 -0500
-Subject: [PATCH 053/169] slice3m: dn_reg cooperative shared act staging
+Subject: [PATCH 053/171] slice3m: dn_reg cooperative shared act staging
  (999->603ms, byte-identical outputs)
 
 ---
@@ -28926,7 +28926,7 @@ PPort`9C<IP<yrhM5kB^W
 From f3f94b391327bce831e987f10f6a1e27eb3f83a0 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 16:44:31 -0500
-Subject: [PATCH 054/169] slice3m: IQ2_XXS reg branch shared acts + routed (fp
+Subject: [PATCH 054/171] slice3m: IQ2_XXS reg branch shared acts + routed (fp
  exact, dump 147/147)
 
 ---
@@ -29474,7 +29474,7 @@ hPfNU;!0I)>AH&rXFX!VYXs(6%JEwl04|UJS{{Z*)hLQjP
 From e1a2604909651250174a628651e9e11edb2f9d64 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 16:47:05 -0500
-Subject: [PATCH 055/169] slice3m: IQ2_XS reg branch + routed (fp exact, dump
+Subject: [PATCH 055/171] slice3m: IQ2_XS reg branch + routed (fp exact, dump
  147/147, 70.4 ppts)
 
 ---
@@ -30127,7 +30127,7 @@ V6EFL51Db1L{?4hN`=RcB{14Lin$7?K
 From 9e4628ab191c9908a37a948ff8900e076790a352 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 16:49:26 -0500
-Subject: [PATCH 056/169] slice3m: IQ2_S reg branch + routed -- all IQ gu types
+Subject: [PATCH 056/171] slice3m: IQ2_S reg branch + routed -- all IQ gu types
  in reg (73.3 ppts, fp exact)
 
 ---
@@ -30902,7 +30902,7 @@ RXx75`UDI(M4|R{n{{fHk%W41s
 From 0b374cfcf9ae380f1b082eebcb0154a48c16f290 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 16:54:52 -0500
-Subject: [PATCH 057/169] slice3m: exact dn + shared h staging ink_moe_dn_sh
+Subject: [PATCH 057/171] slice3m: exact dn + shared h staging ink_moe_dn_sh
  (bit-identical, opt-in)
 
 ---
@@ -31190,7 +31190,7 @@ HcmV?d00001
 From 9c2c2fadcbe533784485c77d0d355badd9b63d74 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 17:02:13 -0500
-Subject: [PATCH 058/169] slice3m: dn_sh 4-pid chunk (36->18KB shared,
+Subject: [PATCH 058/171] slice3m: dn_sh 4-pid chunk (36->18KB shared,
  1315->990ms, bit-identical)
 
 ---
@@ -31522,7 +31522,7 @@ CXH3cf
 From 22e85ea2a298ae1eee2142765cfe557285caf715 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 17:13:20 -0500
-Subject: [PATCH 059/169] slice3m: attn_res_mix single-pass scores for all
+Subject: [PATCH 059/171] slice3m: attn_res_mix single-pass scores for all
  queries (193->153ms decode, fp exact)
 
 ---
@@ -31805,7 +31805,7 @@ b^hYhXfb~T!^0XFfir8Dh*6SG+dq)2SmozjX
 From 3faccfe4cb4303562e36c8334ae9d90c88e55cac Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 17:16:36 -0500
-Subject: [PATCH 060/169] slice3m: attn_res_mix_norm single-pass scores
+Subject: [PATCH 060/171] slice3m: attn_res_mix_norm single-pass scores
  (193->161ms decode, fp exact)
 
 ---
@@ -32098,7 +32098,7 @@ n<y^RN+SAL&!Dl1(qCdTS0<15+$je^rDY2gf+pl{~>|XnC+8(VO
 From 97d84841fc6a1cdee93f2400e29cad14b4013a14 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 19:47:49 -0500
-Subject: [PATCH 061/169] slice3m: gu_reg + dn_sh default-on (exact-class,
+Subject: [PATCH 061/171] slice3m: gu_reg + dn_sh default-on (exact-class,
  escapes INK_VK_NO_MOE_REG/DNSH)
 
 ---
@@ -32158,7 +32158,7 @@ index 1e52d77..d2323e0 100644
 From d43514f5138018acab2b8684ce79240530d2c37c Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 19:58:10 -0500
-Subject: [PATCH 062/169] slice3m: REG+DNSH gates M>=32 (p32 60.7->69.7, p64
+Subject: [PATCH 062/171] slice3m: REG+DNSH gates M>=32 (p32 60.7->69.7, p64
  62.7->78.0 measured)
 
 ---
@@ -32198,7 +32198,7 @@ index d2323e0..7e0af18 100644
 From 4568b39cb4214cca8b206036953fc92fbfd5ce1f Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 20:00:47 -0500
-Subject: [PATCH 063/169] slice3m: gu_reg chunk4 (shared 20->10KB,
+Subject: [PATCH 063/171] slice3m: gu_reg chunk4 (shared 20->10KB,
  2342->1866ms, dump byte-identical)
 
 ---
@@ -32996,7 +32996,7 @@ notAhvfYo}^67NQ^dd=@9xO(E{c-)L;EzI9J_49bBdp!ORgWy-g
 From c8961993db0f8d3328efd23405dff75afb888e4e Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 20:02:57 -0500
-Subject: [PATCH 064/169] slice3m: dn_reg chunk4 (603->470ms A/B) + DNREG
+Subject: [PATCH 064/171] slice3m: dn_reg chunk4 (603->470ms A/B) + DNREG
  precedence over default-on DNSH
 
 ---
@@ -33096,7 +33096,7 @@ ifw2H?L$1D-ShGiopLt!dMr(JvU|+4jFG@IS*#2L$azpU|
 From 97e8ef03dc683b3008aff032105b6b46cd6d0d4f Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 20:46:13 -0500
-Subject: [PATCH 065/169] wakeup#49: cold-start 11.1->7.4s -- persistent
+Subject: [PATCH 065/171] wakeup#49: cold-start 11.1->7.4s -- persistent
  VkPipelineCache, host-RAM staging reuse, parallel+prefaulted sec1 ingest
 
 ---
@@ -34006,7 +34006,7 @@ index aab340b..3d8bcba 100644
 From 4d19a52d0fa63a2d2f905f3102b0ffa5d7a940d2 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 20:52:11 -0500
-Subject: [PATCH 066/169] wakeup#50: overlap sec1+sec4 wraps with pool copy on
+Subject: [PATCH 066/171] wakeup#50: overlap sec1+sec4 wraps with pool copy on
  thread (wrap buffers 4.72->4.22s, escape INK_VK_NO_WRAP_ASYNC=1)
 
 ---
@@ -34188,7 +34188,7 @@ index dea45a6..90679db 100644
 From 4351895590a7ebc11585b0fc0ebae32b826fc2f1 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 20:58:38 -0500
-Subject: [PATCH 067/169] wakeup#51: parallel sec1 copies + MADV_HUGEPAGE
+Subject: [PATCH 067/171] wakeup#51: parallel sec1 copies + MADV_HUGEPAGE
  arena; FIX prefault behind-frontier corruption (per-page frontier check)
 
 ---
@@ -34345,7 +34345,7 @@ index 90679db..d251219 100644
 From 24cf8a71c1120ac5a370720c90bd2f0457f9a89a Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 21:03:20 -0500
-Subject: [PATCH 068/169] wakeup#52: teardown stamps + opt-in
+Subject: [PATCH 068/171] wakeup#52: teardown stamps + opt-in
  STRATA_VK_FAST_EXIT (device destroy ~0.55s driver-fixed; parallel destroys
  washed+reverted)
 
@@ -34494,7 +34494,7 @@ index a37122d..fc8b0a8 100644
 From b0da7bf688eb851035e82555e5f4af2c0eea686f Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 21:10:22 -0500
-Subject: [PATCH 069/169] wakeup#54: runner-init stamps (compile 0.00s,
+Subject: [PATCH 069/171] wakeup#54: runner-init stamps (compile 0.00s,
  pipelines 0.01s, KV alloc loop 0.46s measured; arena sub-alloc parked)
 
 ---
@@ -34541,7 +34541,7 @@ index 3f964d3..d12ddb1 100644
 From d21d28cd9450866b9b18fb40683ef473319c5aa7 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 21:14:52 -0500
-Subject: [PATCH 070/169] wakeup#55: KV/SC arena sub-allocation (480 allocs ->
+Subject: [PATCH 070/171] wakeup#55: KV/SC arena sub-allocation (480 allocs ->
  2; runner init 0.60->0.13s; escape INK_VK_NO_KV_ARENA=1)
 
 ---
@@ -34749,7 +34749,7 @@ index 3d8bcba..608f485 100644
 From a5b51ba41ec82698dec3a5439b4c1958b169d934 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 21:16:59 -0500
-Subject: [PATCH 071/169] wakeup#56: vkCreateInstance is 1.33s (9-ICD loader
+Subject: [PATCH 071/171] wakeup#56: vkCreateInstance is 1.33s (9-ICD loader
  scan) -- STRATA_VK_ICD opt-in; ctor stamps corrected
 
 ---
@@ -34802,7 +34802,7 @@ index e9db793..d3cb800 100644
 From 523463f55d9d5ae16147e1af5fb746fcdb1a2f66 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 21:26:04 -0500
-Subject: [PATCH 072/169] wakeup#57: pool fill D2D from sec4 wraps (PCIe -4GiB;
+Subject: [PATCH 072/171] wakeup#57: pool fill D2D from sec4 wraps (PCIe -4GiB;
  load wall wash, H2D escape INK_VK_POOL_H2D=1)
 
 ---
@@ -34900,7 +34900,7 @@ index d251219..273a7cf 100644
 From d1da773828af532ab5c9126bae4141db1e2e09f9 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 21:29:02 -0500
-Subject: [PATCH 073/169] wakeup#58: pool slots gid-ordered + run-merged D2D
+Subject: [PATCH 073/171] wakeup#58: pool slots gid-ordered + run-merged D2D
  (1839->9 ops; D2D rate is driver-bound 21GB/s, wall unchanged)
 
 ---
@@ -34993,7 +34993,7 @@ index 273a7cf..c349093 100644
 From cf34052a9a38875d3f9186d7bab0692dfa9f3843 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 21:32:50 -0500
-Subject: [PATCH 074/169] wakeup#60: STRATA_VK_STAGE_MB knob; slice 64->256MB
+Subject: [PATCH 074/171] wakeup#60: STRATA_VK_STAGE_MB knob; slice 64->256MB
  wash (wraps are PCIe-bound)
 
 ---
@@ -35022,7 +35022,7 @@ index d3cb800..681f845 100644
 From e9a909fb82d03dc66a358f772087ce9a269a2096 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 21:39:49 -0500
-Subject: [PATCH 075/169] wakeup#62: async manifest open overlaps backend
+Subject: [PATCH 075/171] wakeup#62: async manifest open overlaps backend
  construction (bench+serve; escape STRATA_VK_NO_OPEN_ASYNC=1)
 
 ---
@@ -35120,7 +35120,7 @@ index ffb7708..d04bb3b 100644
 From 2ed04489d2c404224471b538c88b34343832b575 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 21:42:54 -0500
-Subject: [PATCH 076/169] wakeup#63: early sec1 wrap thread overlaps
+Subject: [PATCH 076/171] wakeup#63: early sec1 wrap thread overlaps
  expert-plan phase (wrap buffers 3.18->3.01s; escape INK_VK_NO_EARLY_SEC1=1)
 
 ---
@@ -35243,7 +35243,7 @@ index c349093..8cf6329 100644
 From 125bb00a22f9b990b0f45c2787118862880aaf13 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 21:51:23 -0500
-Subject: [PATCH 077/169] wakeup#65: async D2D pool fill (DMA queue, polled
+Subject: [PATCH 077/171] wakeup#65: async D2D pool fill (DMA queue, polled
  both load paths); early-sec1 default OFF (alloc-order placement regression
  -4% prefill)
 
@@ -35337,7 +35337,7 @@ index 8cf6329..47c5174 100644
 From 556f2195b9e1badc68dcad2957d1ea9d7bb856f4 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 21:59:57 -0500
-Subject: [PATCH 078/169] wakeup#67: overflow host-import for sec4 wraps
+Subject: [PATCH 078/171] wakeup#67: overflow host-import for sec4 wraps
  (1.72->0.54s, load 3.13->1.97s); RAM staging for staged path; per-step wrap
  stamps
 
@@ -35466,7 +35466,7 @@ index 681f845..ed92f93 100644
 From 7db4f0713faac741a271d64333f42f32ff4e985a Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 22:02:37 -0500
-Subject: [PATCH 079/169] wakeup#68: span-target expert ingest (read straight
+Subject: [PATCH 079/171] wakeup#68: span-target expert ingest (read straight
  into arena slot; expert loop 0.64->0.36s, load 1.70s)
 
 ---
@@ -35632,7 +35632,7 @@ index a9b1817..4d08d67 100644
 From cc683f694af64d951d50432d04ada5488c69d874 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 22:05:29 -0500
-Subject: [PATCH 080/169] wakeup#69: span sec1 ingest (one pass, no
+Subject: [PATCH 080/171] wakeup#69: span sec1 ingest (one pass, no
  intermediate vector; load 1.70->1.24s)
 
 ---
@@ -35729,7 +35729,7 @@ index 4d08d67..b63d280 100644
 From 79534a529e1453efd5ee5eebed689515a2a2c5ab Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 22:09:15 -0500
-Subject: [PATCH 081/169] wakeup#70: poll async D2D after runner init (tail
+Subject: [PATCH 081/171] wakeup#70: poll async D2D after runner init (tail
  hidden, waited 0.03s); frontier-prefault probed+reverted (wash)
 
 ---
@@ -35798,7 +35798,7 @@ index b63d280..af51601 100644
 From 029e20544f379b88bf2d50ff7923137292f2f302 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 22:10:49 -0500
-Subject: [PATCH 082/169] wakeup#71: double-buffered staged wrap upload (sec1
+Subject: [PATCH 082/171] wakeup#71: double-buffered staged wrap upload (sec1
  wrap 0.41->0.29s, load 0.94s; escape STRATA_VK_NO_DBL_STAGE=1)
 
 ---
@@ -35922,7 +35922,7 @@ index ed92f93..bfcedd4 100644
 From 2cdbefbdd62ffa5a85fbc89f43a11fc5d76e2813 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 23:19:06 -0500
-Subject: [PATCH 083/169] wakeup#72: batched alloc_device zero-fills + growable
+Subject: [PATCH 083/171] wakeup#72: batched alloc_device zero-fills + growable
  scratch/host arenas (runner init 0.18->0.14s); fix transfer/span_at base_off
  for pool_sub views; doorbell buffers excluded from host arena (spin hang,
  unrooted)
@@ -36599,7 +36599,7 @@ index 608f485..3449463 100644
 From 791388a67d9db5e504adebc98257f95a55d36b92 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 23:32:56 -0500
-Subject: [PATCH 084/169] wakeup#73: ROOT doorbell arena hang - host arena must
+Subject: [PATCH 084/171] wakeup#73: ROOT doorbell arena hang - host arena must
  be DL|HV aperture (sysmem GPU-L2 stale reads); alloc_dl_hv + per-take
  fallback; doorbell back in arena
 
@@ -36740,7 +36740,7 @@ index 3449463..11648b1 100644
 From 03db303475ea365edad665ebb046424ec5e582b5 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 23:40:59 -0500
-Subject: [PATCH 085/169] wakeup#75: file-order (di) expert ingest dispatch
+Subject: [PATCH 085/171] wakeup#75: file-order (di) expert ingest dispatch
  (cold wash on this NVMe, principled sequential streams; escape
  STRATA_VK_EXPERT_GID_ORDER=1)
 
@@ -36784,7 +36784,7 @@ index af51601..9a92fa7 100644
 From 246ad7ece8b65062b78fd9deba56fc585227700f Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 23:47:29 -0500
-Subject: [PATCH 086/169] wakeup#76: persistent RowPool for sec1 build
+Subject: [PATCH 086/171] wakeup#76: persistent RowPool for sec1 build
  dispatches (trunk loop 0.44->0.18s; escape STRATA_VK_NO_RANGE_POOL=1)
 
 ---
@@ -37007,7 +37007,7 @@ index 2e32bb5..4ec06f8 100644
 From 22b2317cdde28705007e9b32dcfe909357ff86ba Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 23:50:17 -0500
-Subject: [PATCH 087/169] wakeup#77: early wrap_model_buffers thread overlaps
+Subject: [PATCH 087/171] wakeup#77: early wrap_model_buffers thread overlaps
  expert loop (load 0.94->0.84s; planned-size snapshot, deferred transcode
  fields; escape INK_VK_NO_WRAP_EARLY=1)
 
@@ -37092,7 +37092,7 @@ index 9a92fa7..6e08ddf 100644
 From 0355a54bfa102c60343092966378aeb6a652d866 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 23:56:07 -0500
-Subject: [PATCH 088/169] wakeup#78: runner misc sub-stamps; arena-growth
+Subject: [PATCH 088/171] wakeup#78: runner misc sub-stamps; arena-growth
  enlargement REJECTED (512MB zero-fill flush lands mid-init, init 0.14->0.21s)
 
 ---
@@ -37134,7 +37134,7 @@ index e0905f9..50badb2 100644
 From 3efa8781e3195b2cc5ad18db63ae8fe9c79bf299 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Thu, 10 Dec 2026 23:59:37 -0500
-Subject: [PATCH 089/169] wakeup#81: fix narrowing + format warnings in
+Subject: [PATCH 089/171] wakeup#81: fix narrowing + format warnings in
  ink_vk_common (build warning-clean)
 
 ---
@@ -37176,7 +37176,7 @@ index 6e08ddf..5267fa8 100644
 From 2a3a455dc2584c4c9d6c8184abb8bd9b2dde2516 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 00:03:50 -0500
-Subject: [PATCH 090/169] wakeup#82: fix last clean-build warnings (path
+Subject: [PATCH 090/171] wakeup#82: fix last clean-build warnings (path
  buffers, void* arith); from-scratch Vulkan build verified
 
 ---
@@ -37231,7 +37231,7 @@ index ae522a6..523d87f 100644
 From b37f35d9f05bb6752b96238635eaca85c358f7a5 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 00:23:14 -0500
-Subject: [PATCH 091/169] tools: make_fixture11.py -- reconstruct .strata v1.1
+Subject: [PATCH 091/171] tools: make_fixture11.py -- reconstruct .strata v1.1
  fixture for strata_v1_1_inkling2_test (PASS)
 
 ---
@@ -37387,7 +37387,7 @@ index 0000000..131b506
 From 210f5f47da0dc29a1f582714c3e2545fc51347d9 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 00:27:10 -0500
-Subject: [PATCH 092/169] cmake: register strata_v1_1_inkling2_test with
+Subject: [PATCH 092/171] cmake: register strata_v1_1_inkling2_test with
  build-generated v1.1 fixture (deps-gated)
 
 ---
@@ -37428,7 +37428,7 @@ index 16407ab..3b6fc69 100644
 From cd9d00aee60469c6054bd7fa1a7905ba72a3074b Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 00:37:21 -0500
-Subject: [PATCH 093/169] q4-vk leg1: Q4_K matvec shader + parity gate (max_rel
+Subject: [PATCH 093/171] q4-vk leg1: Q4_K matvec shader + parity gate (max_rel
  5.4e-07, 20 GB/s scalar GEMV)
 
 ---
@@ -37785,7 +37785,7 @@ index 0000000..b6cae11
 From b03d59732c3b17256da6b145dcc114d4d51f6493 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 00:38:29 -0500
-Subject: [PATCH 094/169] q4k_mv: packed register loads (20->40 GB/s, parity
+Subject: [PATCH 094/171] q4k_mv: packed register loads (20->40 GB/s, parity
  5.4e-07 unchanged)
 
 ---
@@ -37863,7 +37863,7 @@ azpoP>?{5jd$nrMpwT{~T)|1*l-TwhggVmG(
 From 17901e77a848c2d4cb8f70768ffe2d42dce3b4a5 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 00:40:02 -0500
-Subject: [PATCH 095/169] q4-vk leg2: Q8_G32 staging + Q4K DP4A GEMV (relRMS
+Subject: [PATCH 095/171] q4-vk leg2: Q8_G32 staging + Q4K DP4A GEMV (relRMS
  5.4e-04 lossy, ~35-41 GB/s vs v1 exact 20-27); test-data NaN halves fixed in
  both gates
 
@@ -38366,7 +38366,7 @@ index b6cae11..df6683e 100644
 From 87c6c88f6eba028e06a0045592bee293dc14f508 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 00:41:10 -0500
-Subject: [PATCH 096/169] q4-vk leg3: IQ2_XXS matvec gate PASS exact 6.7e-06
+Subject: [PATCH 096/171] q4-vk leg3: IQ2_XXS matvec gate PASS exact 6.7e-06
  (2.1 GB/s byte loads; packed-load opt is next)
 
 ---
@@ -38930,7 +38930,7 @@ index 0000000..d5bc4ad
 From 6d8dc0a1e8571def89fc6f1ebb36d6632f066ce8 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 00:41:46 -0500
-Subject: [PATCH 097/169] iq2xxs_mv: packed funnel reads (2.1 -> 8.7-14.4 GB/s,
+Subject: [PATCH 097/171] iq2xxs_mv: packed funnel reads (2.1 -> 8.7-14.4 GB/s,
  parity unchanged 6.65e-06)
 
 ---
@@ -39148,7 +39148,7 @@ bx&^L&J0$A%R<N<Oh3{=(^>Jq8?)|?2pui|<
 From 56118348d0c51c25e53f65b7a76035b62a7421c3 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 00:42:21 -0500
-Subject: [PATCH 098/169] q4-vk leg4: IQ2_XS matvec gate PASS 2.7e-05 (7.6
+Subject: [PATCH 098/171] q4-vk leg4: IQ2_XS matvec gate PASS 2.7e-05 (7.6
  GB/s)
 
 ---
@@ -39924,7 +39924,7 @@ index 0000000..f45619e
 From b2d7b06fb0fc1a4f2628be587db0ffd0c1b6a922 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 00:42:43 -0500
-Subject: [PATCH 099/169] q4-vk leg5: IQ2_S matvec gate PASS 3.7e-06 (6.4
+Subject: [PATCH 099/171] q4-vk leg5: IQ2_S matvec gate PASS 3.7e-06 (6.4
  GB/s); packed iq2xxs update included in prior commit
 
 ---
@@ -41069,7 +41069,7 @@ index 0000000..9018a11
 From c1e0cefeb0641a9cffb4879a8a712ef6e4aad0a3 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 00:43:26 -0500
-Subject: [PATCH 100/169] q4-vk leg6: Q6_K matvec gate PASS 1.35e-05 (6.6 GB/s)
+Subject: [PATCH 100/171] q4-vk leg6: Q6_K matvec gate PASS 1.35e-05 (6.6 GB/s)
 
 ---
  engine/vulkan/CMakeLists.txt         |   2 +
@@ -41421,7 +41421,7 @@ index 0000000..498b43a
 From 0d7322bc1c81a0d63f81bd994685e3d7c655eb5b Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 00:43:55 -0500
-Subject: [PATCH 101/169] q4-vk leg7: rms_norm leaf gate PASS 1.8e-07 (eps=1e-6
+Subject: [PATCH 101/171] q4-vk leg7: rms_norm leaf gate PASS 1.8e-07 (eps=1e-6
  from GGUF metadata)
 
 ---
@@ -41604,7 +41604,7 @@ index 0000000..b54274f
 From 4d9d3bee7c3a0c9ecc65ad367a0449a43857ab9d Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 00:44:21 -0500
-Subject: [PATCH 102/169] q4-vk leg8: IQ4_NL embed lookup gate PASS bit-exact
+Subject: [PATCH 102/171] q4-vk leg8: IQ4_NL embed lookup gate PASS bit-exact
 
 ---
  engine/vulkan/CMakeLists.txt              |   2 +
@@ -41814,7 +41814,7 @@ index 0000000..6a7717c
 From 28d85e78e09bff98762a739d7949ed0c126253ab Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 00:45:43 -0500
-Subject: [PATCH 103/169] q4-vk leg9: Q5_K unembed argmax gate PASS (692 exact,
+Subject: [PATCH 103/171] q4-vk leg9: Q5_K unembed argmax gate PASS (692 exact,
  value bit-identical)
 
 ---
@@ -42288,7 +42288,7 @@ index 0000000..c504f67
 From bd1e50c245b7a446afbe576f70a21ef2494c3f6a Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 00:46:06 -0500
-Subject: [PATCH 104/169] q4-vk leg10: IQ3_XXS matvec gate PASS 7.1e-06 (4.0
+Subject: [PATCH 104/171] q4-vk leg10: IQ3_XXS matvec gate PASS 7.1e-06 (4.0
  GB/s)
 
 ---
@@ -42832,7 +42832,7 @@ index 0000000..012c393
 From b700fde5be5a0ed067f8495a958247a3cd644041 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 00:47:32 -0500
-Subject: [PATCH 105/169] q4-vk leg11: GGUF v2/v3 split-aware loader + gate
+Subject: [PATCH 105/171] q4-vk leg11: GGUF v2/v3 split-aware loader + gate
  PASS on real shards (912 tensors, 21.78 GiB)
 
 ---
@@ -43149,7 +43149,7 @@ index 0000000..67c3bd5
 From f830ec041c59af8cef1af2d3304e3395ba55705a Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 00:49:30 -0500
-Subject: [PATCH 106/169] q4-vk leg12: GDN prep kernels (conv/shift/l2) gate
+Subject: [PATCH 106/171] q4-vk leg12: GDN prep kernels (conv/shift/l2) gate
  PASS 3e-05, 2-token carry
 
 ---
@@ -43511,7 +43511,7 @@ index 0000000..c4aa66c
 From 3d05c623348febf81def59e3b9642bdbe2ab1001 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 00:50:54 -0500
-Subject: [PATCH 107/169] q4-vk leg13: GDN delta-rule step gate PASS (y/out rel
+Subject: [PATCH 107/171] q4-vk leg13: GDN delta-rule step gate PASS (y/out rel
  6.3e-04, state abs 5.4e-07)
 
 ---
@@ -43812,7 +43812,7 @@ index 0000000..d87b5f7
 From 3ea403e536b21ac4d7ad44fc85bd6dccbd268f25 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 00:51:18 -0500
-Subject: [PATCH 108/169] q4-vk leg14: GDN grouped RMSNorm+sigmoid gate PASS
+Subject: [PATCH 108/171] q4-vk leg14: GDN grouped RMSNorm+sigmoid gate PASS
  3e-07 (norm-then-gate order)
 
 ---
@@ -43984,7 +43984,7 @@ index 0000000..fa0d29b
 From 9ff5c7c70f6ea177a2ee41a71ee8534eee637380 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 00:52:21 -0500
-Subject: [PATCH 109/169] q4-vk leg15: Q8_0 matvec gate PASS 8.2e-06 (45 GB/s)
+Subject: [PATCH 109/171] q4-vk leg15: Q8_0 matvec gate PASS 8.2e-06 (45 GB/s)
 
 ---
  engine/vulkan/CMakeLists.txt          |   2 +
@@ -44274,7 +44274,7 @@ index 0000000..08d5ccc
 From 16646c4998d507803f0f9bae76ed2215b561ae22 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 00:53:02 -0500
-Subject: [PATCH 110/169] q4-vk leg16: HC glue kernels gate PASS
+Subject: [PATCH 110/171] q4-vk leg16: HC glue kernels gate PASS
  (norm/silu-split/collapse/combine)
 
 ---
@@ -44703,7 +44703,7 @@ index 0000000..2832c54
 From a9265a97afd841895dd6d8e32c39970902278b58 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 00:54:18 -0500
-Subject: [PATCH 111/169] q4-vk leg17: QSA rope-norm + decode attention gates
+Subject: [PATCH 111/171] q4-vk leg17: QSA rope-norm + decode attention gates
  PASS (rope 1.3e-04 float-trig, attn pos300 4.1e-05)
 
 ---
@@ -45143,7 +45143,7 @@ index 0000000..6ea942b
 From e0e672c5520678db2b3c3e02482bc229ae834fc9 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 00:55:15 -0500
-Subject: [PATCH 112/169] q4-vk leg18: MoE glue gates PASS (route exact incl
+Subject: [PATCH 112/171] q4-vk leg18: MoE glue gates PASS (route exact incl
  ties, silu_mul, wacc)
 
 ---
@@ -45553,7 +45553,7 @@ index 0000000..1385e57
 From 8daa7bac6857b53d60277dabca2a721dfe654639 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 01:00:24 -0500
-Subject: [PATCH 113/169] q4-vk leg19: PLE kernels gate PASS (bf16_mv, gate
+Subject: [PATCH 113/171] q4-vk leg19: PLE kernels gate PASS (bf16_mv, gate
  signed-sqrt, bcast, dilated conv 2-token carry)
 
 ---
@@ -46047,7 +46047,7 @@ index 0000000..8ee6a76
 From 490313af067e18f56f8bb1a5cf75440179b3b1da Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 01:10:55 -0500
-Subject: [PATCH 114/169] q4-vk leg20: full Qwen4 decode runner on Vulkan -
+Subject: [PATCH 114/171] q4-vk leg20: full Qwen4 decode runner on Vulkan -
  argmax 279 matches CPU; ladder L0-L3 relRMS 5e-06 (loader data_start bug +
  VOC[14] typo fixed)
 
@@ -46969,7 +46969,7 @@ index 0000000..014eb59
 From c077acd2f7e9bae9b209c9a7e1d1dce8b2a8be05 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 01:12:12 -0500
-Subject: [PATCH 115/169] q4-vk leg21: tape batching (one submission per flush
+Subject: [PATCH 115/171] q4-vk leg21: tape batching (one submission per flush
  segment, experts staged batched with offset binds) 0.4->2.7 tok/s, parity
  preserved
 
@@ -47152,7 +47152,7 @@ index 16b224d..69fd859 100644
 From b890c4b1da752a2764d68f984e42b4174fbba645 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 01:20:59 -0500
-Subject: [PATCH 116/169] q4-vk leg22: Q4K warp3 GEMV in runner (51GB/s best),
+Subject: [PATCH 116/171] q4-vk leg22: Q4K warp3 GEMV in runner (51GB/s best),
  async tape flush; coop/warp2 variants gated+recorded, batch-expert kernel
  gated (0.8GB/s at 512-row shape - rejected); decode unchanged 2.7 tok/s
 
@@ -49361,7 +49361,7 @@ index 0000000..eda851a
 From 7663e3cd1e190d1fe0105caba5ed3913b00b81d1 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 01:24:21 -0500
-Subject: [PATCH 117/169] q4-vk leg23: warp-per-row GEMVs for IQ2_XXS/XS/S,
+Subject: [PATCH 117/171] q4-vk leg23: warp-per-row GEMVs for IQ2_XXS/XS/S,
  IQ3_XXS, Q6_K, Q8_0 (gated) wired into runner; expert shapes at 512 rows:
  thread/row 0.755ms vs warp 0.025ms per dispatch; decode 2.7->6.6 tok/s,
  parity preserved
@@ -53375,7 +53375,7 @@ index 0000000..8de79cf
 From d421f1bd361b67cd5df227b35b34fa1c4d3b8c03 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 01:29:39 -0500
-Subject: [PATCH 118/169] q4-vk leg24 REORG: one canonical *_mv per quant type
+Subject: [PATCH 118/171] q4-vk leg24 REORG: one canonical *_mv per quant type
  (warp kernels), q4k warp6 (shared-x tiles, 91GB/s tape) becomes q4k_mv;
  deleted coop/warp/warp2/dp4a/batch experiments + thread/row originals +
  q4_rms_norm/q8_act orphans and their gates (45->32 shaders, 33->22 test
@@ -61913,7 +61913,7 @@ index 8de79cf..0000000
 From 597577bd93ec17087e8be65dffd7002c9bffdc8c Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 01:33:49 -0500
-Subject: [PATCH 119/169] q4-vk leg26: f32_mv warp-per-row (router
+Subject: [PATCH 119/171] q4-vk leg26: f32_mv warp-per-row (router
  0.202->0.020ms, new parity gate) + q4k_mv direct-x path for nb<=2 (hc_up
  13.3->1.9ms/tok); runner profile gains rec/wait timers (host serial
  stage28+rec38ms/tok exposed at route syncs - batching+pool next); ladder
@@ -62435,7 +62435,7 @@ index 0000000..21d2780
 From a2ac89a3735918a75713f51967d417390fd09b60 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 01:35:52 -0500
-Subject: [PATCH 120/169] q4-vk leg27: batched expert GEMVs inside canonical iq
+Subject: [PATCH 120/171] q4-vk leg27: batched expert GEMVs inside canonical iq
  kernels (push estr/xstride/rows_per, 1 dispatch/kind/layer) + batched
  wacc/silu_mul; expert dispatches 1880->480/tok, decode 6.6->7.2 tok/s,
  ladder+full40 PASS
@@ -63769,7 +63769,7 @@ index 1385e57..8c24c9c 100644
 From 1edefa569ab53daa206d0bd7eb079e25c12c9496 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 01:40:42 -0500
-Subject: [PATCH 121/169] q4-vk leg28: resident expert pool (LRU, default
+Subject: [PATCH 121/171] q4-vk leg28: resident expert pool (LRU, default
  2048MiB/~2000 slots, Q4RUN_POOL_MIB=0 disables); pool-mode per-expert offset
  binds + two-pass gu/silu/dn ordering; hit rate ~47% at 31 tok; decode
  7.3->8.2 tok/s, ladder+full40 PASS
@@ -63963,7 +63963,7 @@ index 71d3bbb..485ea80 100644
 From e108b987c197208a78e79c4037e91785135d7265 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 01:44:38 -0500
-Subject: [PATCH 122/169] q4-vk leg29a: iq2xxs_mv v2 (16 rows/WG,
+Subject: [PATCH 122/171] q4-vk leg29a: iq2xxs_mv v2 (16 rows/WG,
  16elem/thread, vec4 x, uvec2 grid - ggml MMV pattern) 21.7->54 GB/s at
  batched expert shape; bisect showed shared grid/sign loads were the wall (B1
  x-only 85GB/s floor); grid sites updated to (rows+15)/16 for type16
@@ -64360,7 +64360,7 @@ index 849269f..815abca 100644
 From 857158284a9b42dba42e2aef656f8132c89d573b Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 01:45:09 -0500
-Subject: [PATCH 123/169] q4-vk leg29b: iq2xs_mv v2 (same MMV pattern) 24 GB/s
+Subject: [PATCH 123/171] q4-vk leg29b: iq2xs_mv v2 (same MMV pattern) 24 GB/s
  warm @8192x2048, gate PASS
 
 ---
@@ -64775,7 +64775,7 @@ index 512c2c5..d53ba60 100644
 From 77b5f5e2c76a98f31ac803b80421301a53aa62ae Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 01:45:35 -0500
-Subject: [PATCH 124/169] q4-vk leg29c: iq2s_mv v2 (MMV pattern, signed grid)
+Subject: [PATCH 124/171] q4-vk leg29c: iq2s_mv v2 (MMV pattern, signed grid)
  gate PASS 19 GB/s warm
 
 ---
@@ -65187,7 +65187,7 @@ index e58ea1f..1bc6aee 100644
 From c17c6736b558bad4f7a5be390574d0835216b16c Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 01:46:06 -0500
-Subject: [PATCH 125/169] q4-vk leg29d: iq3xxs_mv v2 (MMV pattern) gate PASS
+Subject: [PATCH 125/171] q4-vk leg29d: iq3xxs_mv v2 (MMV pattern) gate PASS
  26.6 GB/s; all IQ kernels now v2, decode 8.4 tok/s (host-bound: rec 41ms/tok)
 
 ---
@@ -65619,7 +65619,7 @@ index a8f2e5f..9652dbc 100644
 From 86f4081e7f9dd0793a61a9b4eb3880fdc24b55a5 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 01:47:32 -0500
-Subject: [PATCH 126/169] q4-vk leg30: moe_route parallel-safe selection (probs
+Subject: [PATCH 126/171] q4-vk leg30: moe_route parallel-safe selection (probs
  mutation, was serial used-scan 195us/dispatch -> 16us) + q5k_logits
  warp-per-row v2 (346->76ms/32tok); STRATA_VK_TIME_GRAPH attribution led here;
  decode 8.4->10.1 tok/s
@@ -66135,7 +66135,7 @@ index c504f67..bd275d7 100644
 From 01d9dce6ccdd3213dda4dd639bc82ce20fa25706 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 01:49:00 -0500
-Subject: [PATCH 127/169] q4-vk leg31: vk_rt fence pool (submit was 37ms/tok in
+Subject: [PATCH 127/171] q4-vk leg31: vk_rt fence pool (submit was 37ms/tok in
  vkCreateFence/vkQueueSubmit churn -> 0.3ms); runner profile splits rec/sub;
  decode 10.1->19.3 tok/s
 
@@ -66242,7 +66242,7 @@ index 523d87f..8296ef6 100644
 From 5ed118fff3a2a15993228b750dec84fff4a8f6f1 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 01:52:30 -0500
-Subject: [PATCH 128/169] q4-vk leg32 REORG: one expert path (resident pool
+Subject: [PATCH 128/171] q4-vk leg32 REORG: one expert path (resident pool
  only; deleted gemv_b + exp_g/exp_u/exp_dnb batched staging branch,
  Q4RUN_POOL_MIB=0 now = default size not a second path); iq2xxs t512 duplicate
  test folded into iq2xxs_mv_test (batched tape timing), file+target deleted;
@@ -66684,7 +66684,7 @@ index 815abca..93972d6 100644
 From 41514dc4e12dbcce8690dc35a418ed9f5dda3deb Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 01:53:36 -0500
-Subject: [PATCH 129/169] q4-vk leg33: hit-first expert ordering (record+submit
+Subject: [PATCH 129/171] q4-vk leg33: hit-first expert ordering (record+submit
  hit gu/up GEMVs before miss memcpy staging; eviction skips current picks;
  tiny-pool sequential fallback) - GPU works during staging; decode 19.3->20.9
  tok/s, ladder PASS default+64MiB pools
@@ -66786,7 +66786,7 @@ index db05ef1..79ae922 100644
 From 3d412f9366f063c72bb212ac4bb3e0be691e3c44 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 01:54:12 -0500
-Subject: [PATCH 130/169] q4-vk leg34: gdn_step vec4 state rows
+Subject: [PATCH 130/171] q4-vk leg34: gdn_step vec4 state rows
  (66->26us/dispatch, TIME_GRAPH 63.5->25.1ms/32tok); test rel denominator
  1e-6->1e-4 (near-zero y noise, abs err 1e-8); gate+ladder PASS, decode 21.1
  tok/s
@@ -67003,7 +67003,7 @@ index d87b5f7..0fc73be 100644
 From 9d2e1f0b0e5aba30a4cce47721eece8beb0416da Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 01:56:27 -0500
-Subject: [PATCH 131/169] q4-vk leg35: q4k_mv MMV pattern replaces warp6 (16
+Subject: [PATCH 131/171] q4-vk leg35: q4k_mv MMV pattern replaces warp6 (16
  rows/WG, word-unpack nibbles, vec4 x) 97->133 GB/s @12288x2048 interleaved
  A/B; temp variant+test promoted then deleted per reorg rule; gate PASS
  7.06e-06, ladder PASS, decode 21.1->22.5 tok/s
@@ -67436,7 +67436,7 @@ index a77ae22..28bbc0d 100644
 From 4cadd256767511c9be885797f52bf1bf0693a60d Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 01:58:19 -0500
-Subject: [PATCH 132/169] q4-vk leg37: vk_rt tape waits spin-poll
+Subject: [PATCH 132/171] q4-vk leg37: vk_rt tape waits spin-poll
  vkGetFenceStatus up to 1ms before blocking (blocking fence wakeup latency at
  40 route syncs/token); decode 22.5->23.4 tok/s
 
@@ -67499,7 +67499,7 @@ index 8296ef6..188da69 100644
 From a04fd3b18535a926784cb257571ea603a903427f Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 02:04:21 -0500
-Subject: [PATCH 133/169] q4-vk leg38: route-window profile timer (host route
+Subject: [PATCH 133/171] q4-vk leg38: route-window profile timer (host route
  latency 15us/layer - not the bubble; miss-staging starvation is).
  Prestage-prev-token-picks experiment REJECTED (prev-token overlap ~0: pool
  hits bit-identical 7518) and removed. decode 23.3 tok/s
@@ -67560,7 +67560,7 @@ index d29832f..11651e7 100644
 From 6f1089cac74cd368d11fcd7951073540fb15c2fc Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 02:09:36 -0500
-Subject: [PATCH 134/169] q4-vk leg39: prefill GEMM - q8_act int8 quantizer
+Subject: [PATCH 134/171] q4-vk leg39: prefill GEMM - q8_act int8 quantizer
  (per-32-group scales+sums) + q4k_gemm coopmat int8 (BM64xBN32, B dequant to
  per-WG scratch, per-chunk scale epilogue with dmin correction); gate PASS
  relRMS 8e-5 @37x4100x2048, 2513 GFLOPS @512x8192x2048 tape-100. Bugs found:
@@ -68164,7 +68164,7 @@ index 0000000..bb16d37
 From b1d7b61fbb5c43e8d9cbd40fd9fc5521ab827fe3 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 02:15:45 -0500
-Subject: [PATCH 135/169] q4-vk leg40: q4k_gemm register-blocked epilogue
+Subject: [PATCH 135/171] q4-vk leg40: q4k_gemm register-blocked epilogue
  (ablation: epilogue was 41% of time) 2513->3835 GFLOPS @512x8192x2048; BK64
  and BN64 variants measured slower and reverted; gate PASS
 
@@ -68545,7 +68545,7 @@ index bb16d37..33d20a9 100644
 From 95e115472132ecfb92d27e93624bad8e77ae7af3 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 02:16:36 -0500
-Subject: [PATCH 136/169] q4-vk leg41: q8_gemm prefill GEMM (Q8_0 direct int8
+Subject: [PATCH 136/171] q4-vk leg41: q8_gemm prefill GEMM (Q8_0 direct int8
  copy, no dmin term) gate PASS relRMS 2.4e-3, 3870 GFLOPS @512x8192x2048
 
 ---
@@ -68938,7 +68938,7 @@ index 0000000..3bbffb1
 From 0443a92e9643d77dd6cb7b7ee477f19214e95b2a Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 02:18:41 -0500
-Subject: [PATCH 137/169] q4-vk leg42: q6_gemm (BK32, two K32 MMAs on
+Subject: [PATCH 137/171] q4-vk leg42: q6_gemm (BK32, two K32 MMAs on
  zero-padded half-tiles sharing fa; int8 16x16x16 coopmat shape unsupported on
  this device - returns zeros) gate PASS relRMS 2.5e-3, 2355 GFLOPS
 
@@ -69414,7 +69414,7 @@ index 0000000..5999a2d
 From 8c6e4f276ae6d638017e6d7de6ce1aa9dcf01a3f Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 02:23:01 -0500
-Subject: [PATCH 138/169] q4-vk leg43: batched-token glue kernels
+Subject: [PATCH 138/171] q4-vk leg43: batched-token glue kernels
  (grid.z=token, tstride push): hc_norm_gamma/silu_split/mix_collapse/combine,
  moe_route, silu_mul, wacc; M3 gate sections PASS; latent gamma token-offset
  bug in hc_norm_gamma fixed; runner pushes updated; ladder/full40 PASS
@@ -70281,7 +70281,7 @@ index 8c24c9c..1241151 100644
 From cd0d5a891e86446def3f82c88e9c8b6f1def037b Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 02:33:36 -0500
-Subject: [PATCH 139/169] q4-vk leg44: Runner::prefill skeleton (batched dense
+Subject: [PATCH 139/171] q4-vk leg44: Runner::prefill skeleton (batched dense
  GEMMs + per-token GDN/QSA/expert replay); q8_act group-loop + xstride, GEMM
  ystride; gate: GEMV-fallback streams BIT-EXACT vs decode, GEMM mode
  relRMS<=0.15 7/8 argmax; pfbench M256 12.9 tok/s replay-bound
@@ -71300,7 +71300,7 @@ index 3bbffb1..eed2c07 100644
 From de1f2c8dc2e020ef85f0f9a53ce3269cf83e2d59 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 02:47:52 -0500
-Subject: [PATCH 140/169] q4-vk leg47: segmented experts (whole-tensor stage +
+Subject: [PATCH 140/171] q4-vk leg47: segmented experts (whole-tensor stage +
  gathered picks + IDX-segmented MMV, 5 dispatches/layer); IQ kernels gain
  use_idx binding; wacc_scatter/grouped-loop removed; gate bit-exact PASS;
  pfbench 10.2/13.3/14.2 tok/s @64/256/512 (host dispatch-bound: 75k dispatches
@@ -72722,7 +72722,7 @@ index 795f73b..184ad40 100644
 From 5d3041121f0ad0c1fb4236f7cdc593024bbac768 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 02:54:45 -0500
-Subject: [PATCH 141/169] q4-vk leg48: batched GDN prefill (5
+Subject: [PATCH 141/171] q4-vk leg48: batched GDN prefill (5
  dispatches/layer): prep_conv token=WG.y halo taps, prep_shift ntok+qstride,
  prep_l2/norm_gate token=WG.z, gdn_step token loop in-kernel w/ combined
  q|k|v+beta|alpha binds; decode M=1 compatible; gates PASS; prefill bit-exact;
@@ -73503,7 +73503,7 @@ index 0fc73be..6831e1c 100644
 From a3e3b63ecec47ca15c137b63d843b80ec70fda4c Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 02:56:48 -0500
-Subject: [PATCH 142/169] q4-vk leg49: batched dot1_sig (shexp gate,
+Subject: [PATCH 142/171] q4-vk leg49: batched dot1_sig (shexp gate,
  token=WG.z) + batched f32_mv (token=WG.z, xstride/ystride pushes; gemm_b
  type0 = 1 dispatch); decode M=1 compatible; gates PASS bit-exact; pfbench
  15.2/14.3/13.2 @64/256/512
@@ -73773,7 +73773,7 @@ index 21d2780..1b601d2 100644
 From 3b8b06317229e62a86cd7ae8b915a8d0c3874118 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 03:05:53 -0500
-Subject: [PATCH 143/169] q4-vk leg50+51: batched QSA (split/rope/kv_store
+Subject: [PATCH 143/171] q4-vk leg50+51: batched QSA (split/rope/kv_store
  token=WG.z, attn grid.y=token causal, 5 dispatches/layer) + double-buffered
  expert staging overlapped w/ GPU + GPU gather_rows kernel (host BAR memcpy
  gather measured 291ms/layer = 11.7s @256; GPU gather ~0); prefill timers
@@ -74468,7 +74468,7 @@ index 5b77a61..3f7d8c1 100644
 From 6a533afdfcc82dd66de5f761ea75f4d13915d6b7 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 03:10:50 -0500
-Subject: [PATCH 144/169] q4-vk leg52: batched PLE (bf16_mv/ple_gate/bcast/conv
+Subject: [PATCH 144/171] q4-vk leg52: batched PLE (bf16_mv/ple_gate/bcast/conv
  token=WG.z-y halo taps; host hist rebuild 1 sync) + batched head (q5k_logits
  grid.z=token single dispatch, argmax_reduce grid.y=token); gates PASS ple/q5k
  bit-exact decode 22.8; pfbench 72.0@256 81.9@512
@@ -75326,7 +75326,7 @@ index 3f7d8c1..642f7f6 100644
 From a234746838b94f1020d345f5d835884b856d5339 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 03:14:45 -0500
-Subject: [PATCH 145/169] q4-vk leg54: q5_gemm coopmat head (Q5_K BSCR+SUMA,
+Subject: [PATCH 145/171] q4-vk leg54: q5_gemm coopmat head (Q5_K BSCR+SUMA,
  3230 GFLOPS gate PASS) + argmax_rows; head = 3 dispatches (PF_GEMV keeps
  exact MMV head for gate); pf_headlog DEVICE-LOCAL (HV logits cost 3s @512);
  pfbench 91.5@256 106.3@512
@@ -76039,7 +76039,7 @@ index 0000000..58252e2
 From 91c694c13446edb4b317cfca7528ac0cc5f9fd8e Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 03:30:05 -0500
-Subject: [PATCH 146/169] q4-vk legs55-57: expert-sorted MMV + grouped expert
+Subject: [PATCH 146/171] q4-vk legs55-57: expert-sorted MMV + grouped expert
  GEMM (iq2xxs/iq2xs/iq2s/iq3xxs_gemm, GTAB one-dispatch) + bf16_gemm PLE;
  gates PASS; prefill gate bit-exact (PF_GEMV); pfbench 112.8@256 146.3@512;
  decode 22.9
@@ -80236,7 +80236,7 @@ index 0000000..d5c27d4
 From 3fbe242a55686917ef9885b4b92fe592f1c91ddf Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 03:31:13 -0500
-Subject: [PATCH 147/169] q4-vk leg58: register-blocked epilogue in IQ GEMMs (Y
+Subject: [PATCH 147/171] q4-vk leg58: register-blocked epilogue in IQ GEMMs (Y
  written once); gates PASS 2273/1319/1163/1896 GFLOPS; pfbench 153.2@512
 
 ---
@@ -81629,7 +81629,7 @@ lacGNn=b~#Xu_Mf*JPjFycyIKb(%3ssN7v`&Jj%}F{{X6*LKy%6
 From a56aacf3afa88e6387cf792a3a2e671f6b7d5b76 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 03:34:19 -0500
-Subject: [PATCH 148/169] q4-vk leg59: GPU counting sort
+Subject: [PATCH 148/171] q4-vk leg59: GPU counting sort
  (fill_zero/sort_hist/scan/scatter/pad) replaces host sort+route
  flushsync+memset; IQ GEMM word-load headers + rows16 early-exit; gates PASS
  bit-exact; pfbench 124.7@256 166.0@512
@@ -83400,7 +83400,7 @@ index fc5b50d..00f1ea9 100644
 From e0dd66ae43c8a0e8da42e7eebf7cd51dfb496f00 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 03:41:17 -0500
-Subject: [PATCH 149/169] q4-vk leg60: chunkwise GDN scan (gdn_step C=16
+Subject: [PATCH 149/171] q4-vk leg60: chunkwise GDN scan (gdn_step C=16
  relative-decay WY solve, one SSBO state pass/chunk); gate PASS 7.8e-05;
  prefill gate PASS (gemv relRMS ~5e-7); gdn_step GPU 308->59ms @512; pfbench
  124.1@256 169.7@512; decode 22.8
@@ -83831,7 +83831,7 @@ F{r|!6dkz2q
 From 8b78ecd636f9742dde306b59f85d35a1e032979e Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 03:48:10 -0500
-Subject: [PATCH 150/169] q4-vk leg62: iq2s_gemm fused double-step (one A-load,
+Subject: [PATCH 150/171] q4-vk leg62: iq2s_gemm fused double-step (one A-load,
  both MMAs, one epilogue); tmps shared kept 2048 for non-fused (4096 halved
  iq2xs occupancy 1278->976, reverted); gates PASS 2476/1279/1353/2209 GFLOPS;
  pfbench 170.6@512
@@ -83984,7 +83984,7 @@ qT+G~F?#Xc_>|@~L!44e7ov;T)F%GrH6KE!g<G6RN`@YU`EpGwWH9+(L
 From b3f19f20f89c0f6a8457e75c67ee319c9aae8d34 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 03:49:15 -0500
-Subject: [PATCH 151/169] q4-vk leg63: batch QSA runner loop
+Subject: [PATCH 151/171] q4-vk leg63: batch QSA runner loop
  (split/rope/kv_store token=WG.z, attn grid.y=token; 5 dispatches/layer was
  4*M); gates PASS; pfbench 179.9@512
 
@@ -84053,7 +84053,7 @@ index d174395..e0b111f 100644
 From fa212a28b12a592a340209d7c9cee2f01a4804d0 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 03:58:29 -0500
-Subject: [PATCH 152/169] q4-vk leg64: fix leg63 rope_norm bind order
+Subject: [PATCH 152/171] q4-vk leg64: fix leg63 rope_norm bind order
  (VEC,GAMMA kernel order was swapped in batched dispatches; decode lambda had
  it right); prefill gate PASS relRMS~5e-7; pfbench 181.5@512
 
@@ -84087,7 +84087,7 @@ index e0b111f..810ccd8 100644
 From 20f7e2a29b92141fd0317c5280f348667ba0b6d8 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 04:19:23 -0500
-Subject: [PATCH 153/169] q4-vk leg65: fp16f subnormal fix (exp==0 branch
+Subject: [PATCH 153/171] q4-vk leg65: fp16f subnormal fix (exp==0 branch
  returned 1e-37 garbage; blk.18 qkv_gate has subnormal d blocks - latent in
  iq4nl/ple paths too); pfbench2 steady-state mode. PD pre-dequant experiment
  REVERTED: direct ColumnMajor B loads stream cold VRAM at 0.9GB/s (q5 head
@@ -84172,7 +84172,7 @@ index 184ad40..200d403 100644
 From eae44e7c6e9a0acd4404d31513c088938d313e83 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 04:25:18 -0500
-Subject: [PATCH 154/169] q4-vk leg66: conflict-free GEMM epilogue ownership
+Subject: [PATCH 154/171] q4-vk leg66: conflict-free GEMM epilogue ownership
  (bit-permutation thread->element map; tmps warp reads bank=t&31). q4k 3918 vs
  3835, q6 2691 vs 2355, q8 4214 vs 3870, iq2xs 1316 vs 1279, iq3xxs 2282 vs
  2201 GFLOPS; pfbench2 steady 215.5@512. Stride-17 coopMatStore tested illegal
@@ -85290,7 +85290,7 @@ lA9Gvp97S})cP>0Sy-9Zj#rQ9yQOyAJ@&IjZLmK*({smlF@aF&k
 From 6cedc9ccea454a557a9152533c90333d200d21a1 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 04:26:44 -0500
-Subject: [PATCH 155/169] q4-vk leg67: split IQ grid2 uvec2 shared loads into
+Subject: [PATCH 155/171] q4-vk leg67: split IQ grid2 uvec2 shared loads into
  uint gridLO/gridHI (1 load/elem instead of vec2): iq2xs 1451 vs 1316, iq2xxs
  2567 vs 2483, iq2s 1399 vs 1378 GFLOPS; pfbench2 steady 218.9@512
 
@@ -86408,7 +86408,7 @@ HZqEM#oa7a_
 From 1b9d27010531d166fbcae18dacd57a32426a0b91 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 04:27:51 -0500
-Subject: [PATCH 156/169] q4-vk leg68: qsa_attn vec4 loads + 4-accumulator ILP
+Subject: [PATCH 156/171] q4-vk leg68: qsa_attn vec4 loads + 4-accumulator ILP
  (score dot + V accumulate): 114.5->76ms@512 prefill (-34%); pfbench2 steady
  222.3@512
 
@@ -86686,7 +86686,7 @@ OeR~mHyL~IRZ~p_5FDAYK
 From 6018a116a6796f409fdba4fd915e3613e851964c Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 04:28:51 -0500
-Subject: [PATCH 157/169] q4-vk leg69: f32_mv vec4 + 4-accumulator rewrite:
+Subject: [PATCH 157/171] q4-vk leg69: f32_mv vec4 + 4-accumulator rewrite:
  73->55ms@512 prefill; decode 23.2
 
 ---
@@ -86886,7 +86886,7 @@ t(HC`o1<UW{T-N;!v9^5t-8%t3g3L$k*ZVtxHrD%#8LI!|f8Gm_{{e%Tb({bI
 From 5840c769c161e26cc428007e61833447473302a6 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 04:30:16 -0500
-Subject: [PATCH 158/169] q4-vk leg70: GPU stream_bcast replaces host BAR
+Subject: [PATCH 158/171] q4-vk leg70: GPU stream_bcast replaces host BAR
  readback of pf_emb (scalar PCIe loads ~200ms@512): steady 223.9->246.6 tok/s,
  il0 wall 0.24->0.02s
 
@@ -86999,7 +86999,7 @@ index 08c738d..01baa89 100644
 From c531c3d528a5d9df1af8e1b2eb24b020b6569c97 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 04:31:54 -0500
-Subject: [PATCH 159/169] q4-vk leg71: remove dead per-element
+Subject: [PATCH 159/171] q4-vk leg71: remove dead per-element
  scale_min_of+header loads from q4k/q5 GEMM dequant step2 (dq/mq unused); q5
  3379 GFLOPS
 
@@ -87522,7 +87522,7 @@ Q1y;Y6_7UeR_gneD0kxJDh5!Hn
 From f604d5be2b53a5d33c5c069890d9ce1d590e84e1 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 04:33:51 -0500
-Subject: [PATCH 160/169] q4-vk leg72: BSCR dequant tile moved from global
+Subject: [PATCH 160/171] q4-vk leg72: BSCR dequant tile moved from global
  buffer to shared memory in ALL GEMMs (q4k/q5/q6/q8/bf16 + iq x4 via
  generator). Unit: q4k 5013, q8 4893, iq2xxs 3250, iq2s 1807, iq3xxs 2932,
  iq2xs 1761, q5 3651, q6 2935, bf16 1769 GFLOPS (+8..30%). pfbench2 steady
@@ -89650,7 +89650,7 @@ index eed2c07..91b4da9 100644
 From 1498adb27ea86e6f5a5cfff1b25e5f16e29cfa08 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 04:44:49 -0500
-Subject: [PATCH 161/169] q4-vk leg76: decode batched down-experts via
+Subject: [PATCH 161/171] q4-vk leg76: decode batched down-experts via
  gemv_x+slotidx (8 dispatches/layer -> 1). GPU 1037->966ms, decode 24.0 tok/s
 
 ---
@@ -89705,7 +89705,7 @@ index 732be46..c4c78d8 100644
 From 3f2aec823a2787f8560ae9718fcdd0b69b806fb5 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 04:46:55 -0500
-Subject: [PATCH 162/169] q4-vk leg77: stage next-layer experts at layer end
+Subject: [PATCH 162/171] q4-vk leg77: stage next-layer experts at layer end
  (ffn tape 19ms covers 21ms memcpy; was attn tape 12ms at leg51 site).
  pfbench2 steady 275.0->309.1@512, gate PASS.
 
@@ -89745,7 +89745,7 @@ index 05185f3..41ec2dc 100644
 From b3fa0f20087b5774690fe9aad5c1eb915423b7e9 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 04:52:04 -0500
-Subject: [PATCH 163/169] q4-vk leg79: split expert staging (gu at layer end,
+Subject: [PATCH 163/171] q4-vk leg79: split expert staging (gu at layer end,
  dn mid-layer after silu record) - memcpy fully hidden under ffn/attn GPU
  windows. pfbench2 steady 309.1->320.9@512
 
@@ -89806,7 +89806,7 @@ index 41ec2dc..54e74d5 100644
 From bb3e0bf01232bd471835139bc9be733af878c187 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 05:10:58 -0500
-Subject: [PATCH 164/169] q4-vk legs81+82: q8_act reuse_q dedup (attn k/v, ssm
+Subject: [PATCH 164/171] q4-vk legs81+82: q8_act reuse_q dedup (attn k/v, ssm
  beta_alpha share pf_mixed quant); gate_inp f32->Q8_0 conversion at load
  (prefill q8_gemm + decode q8_0_mv, Q4RUN_NO_Q8GATE disables). pfbench2
  321.1->332.0@512, decode 24.4 PASS (stream diverges from f32-router oracle
@@ -89965,7 +89965,7 @@ index c4c78d8..5a156ee 100644
 From f58dc3ac9f6bb06296b7f069ee5ced9432010fae Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 05:29:06 -0500
-Subject: [PATCH 165/169] q4-vk leg84: decode route-window trims - memcpy eidx
+Subject: [PATCH 165/171] q4-vk leg84: decode route-window trims - memcpy eidx
  readback (one wide BAR read), GPU fill_zero replaces 8KB BAR memset of block
  accumulator (33us/layer). decode 24.3->24.8, gates PASS
 
@@ -89999,7 +89999,7 @@ index 856cc91..a535bae 100644
 From 494ef39cea2abb4e4bf526ed7600e3884a3770f1 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 05:43:07 -0500
-Subject: [PATCH 166/169] q4-vk leg86: dg/dm double-buffered in all GEMMs
+Subject: [PATCH 166/171] q4-vk leg86: dg/dm double-buffered in all GEMMs
  (q4k/q5/q6/q8 hand + IQx4 via generator) - trailing chunk barrier removed
  (2-barrier slack makes it safe). Unit: q4k 5065 vs 5013, q5 3738, q6 2954, q8
  4947, iq2xxs 3302, iq2xs 1768, iq2s 1850, iq3xxs 2967 GFLOPS. Also
@@ -92769,7 +92769,7 @@ v>XV#Df*p^26xjZf?`W```La)@g5}$g^m`20T#hC76=3;ek(ZdSwrlenCZPvc
 From c788993b63635b8712f0e6ebc1e264d94f1ab9eb Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 06:38:23 -0500
-Subject: [PATCH 167/169] q4-vk leg87: batched expert gate/up in decode via
+Subject: [PATCH 167/171] q4-vk leg87: batched expert gate/up in decode via
  IDX+YOFF gemv_x (hits batched before miss staging, misses after; IQ2XXS
  gate+up types 16/16). iq2xxs_mv dispatches 12288->2510, GPU
  128.8->61.1ms/31tok. YOFF binding+use_yoff added to iq2xxs_mv/iq2xs_mv
@@ -93055,7 +93055,7 @@ index 5abd2ed..1aa30e8 100644
 From 4328b8605c244ee618541ef3c333a365845d1949 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 06:48:33 -0500
-Subject: [PATCH 168/169] q4-vk leg89: dequant thread remap (n=t&127,h=t>>7)
+Subject: [PATCH 168/171] q4-vk leg89: dequant thread remap (n=t&127,h=t>>7)
  for iq2xs_gemm only (generator remap flag): 1784 vs 1761 GFLOPS alternating
  A/B x3. Same remap HURTS iq2xxs/iq2s/iq3xxs (-5..-8%) - rejected for those.
  pfbench2 334.5@512, gates PASS
@@ -93140,7 +93140,7 @@ A{Qv*}
 From c4ae9ba6a36ef84da3ea5c94c581a3b95e6d1833 Mon Sep 17 00:00:00 2001
 From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
 Date: Fri, 11 Dec 2026 07:04:00 -0500
-Subject: [PATCH 169/169] q4-vk leg90: hoisted two-block dequant in all IQ
+Subject: [PATCH 169/171] q4-vk leg90: hoisted two-block dequant in all IQ
  GEMMs (generator): per-thread sub pair {qa,qb}+signs hoisted out of jj loop,
  two unrolled-by-8 loops. Driver was NOT hoisting the 16-iter loop. Unit:
  iq2xs 1791->2045 (+14%), iq2xxs 3308->3550, iq2s 1852->1908, iq3xxs
@@ -94744,6 +94744,685 @@ ztsA^Mx;eyp+5_D>+M~`GbjKKLd@Q;)*PMNNAGF1|_d<8v+9Sr^==QU;vEIj{`_7_0
 z-mfR1+g4wE2JC~r2cj>=r!5_y<BWdxMRyKdr|Pjzeg6IK-D?#jp0Q!*&e3X=u`Ull
 zcb!Je1JSK#|N7(@>p|!%A=+cz9gMDhB2wb%K7{g6q#xqk>OYuyFsH*1eO~4)oAdtw
 Dk<A9Y
+
+-- 
+2.43.0
+
+
+From e4f8fdcc63dd334404ea4c524b187effb07ba438 Mon Sep 17 00:00:00 2001
+From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 07:11:47 -0500
+Subject: [PATCH 170/171] q4-vk leg91: explicit grid-table load hoist in IQ
+ dequant (gridLO/HI[qa,qb] loaded once before jj loops). Driver CSE was
+ reloading shared grids per iteration. Unit: iq2xs 2043->2242, iq2xxs
+ 3537->4194, iq2s 1901->2154, iq3xxs 3212->3761 GFLOPS. pfbench2
+ 350.6->364.2@512, decode 25.7, gates PASS
+
+---
+ engine/vulkan/gen_iqgemm2.py              |  23 ++++++++++++++--------
+ engine/vulkan/shaders/q4/iq2s_gemm.comp   |   6 ++++--
+ engine/vulkan/shaders/q4/iq2s_gemm.spv    | Bin 28852 -> 28892 bytes
+ engine/vulkan/shaders/q4/iq2xs_gemm.comp  |   6 ++++--
+ engine/vulkan/shaders/q4/iq2xs_gemm.spv   | Bin 27452 -> 27492 bytes
+ engine/vulkan/shaders/q4/iq2xxs_gemm.comp |   6 ++++--
+ engine/vulkan/shaders/q4/iq2xxs_gemm.spv  | Bin 20320 -> 20360 bytes
+ engine/vulkan/shaders/q4/iq3xxs_gemm.comp |   5 +++--
+ engine/vulkan/shaders/q4/iq3xxs_gemm.spv  | Bin 23832 -> 23856 bytes
+ 9 files changed, 30 insertions(+), 16 deletions(-)
+
+diff --git a/engine/vulkan/gen_iqgemm2.py b/engine/vulkan/gen_iqgemm2.py
+index df8bc6b..5d7fb04 100644
+--- a/engine/vulkan/gen_iqgemm2.py
++++ b/engine/vulkan/gen_iqgemm2.py
+@@ -186,14 +186,16 @@ deq = '''                const uint aux0 = get32(bb + 2u + ib * 8u);
+                 const uint spb = (aux1 >> (14u * h + 7u)) & 0x7Fu;
+                 const uint sga = (kstab[spa >> 2u] >> ((spa & 3u) * 8u)) & 0xFFu;
+                 const uint sgb = (kstab[spb >> 2u] >> ((spb & 3u) * 8u)) & 0xFFu;
++                const uint gloa = gridLO[ea], ghia = gridHI[ea];
++                const uint glob = gridLO[eb], ghib = gridHI[eb];
+                 for (uint jj = 0u; jj < 8u; ++jj) {
+-                    const uint gw = jj < 4u ? gridLO[ea] : gridHI[ea];
++                    const uint gw = jj < 4u ? gloa : ghia;
+                     const uint mag = (gw >> ((jj & 3u) * 8u)) & 0xFFu;
+                     const int v = int(mag) * (((sga >> jj) & 1u) != 0u ? -1 : 1);
+                     bscr[(h * 16u + jj) * 128u + n] = int8_t(v);
+                 }
+                 for (uint jj = 0u; jj < 8u; ++jj) {
+-                    const uint gw = jj < 4u ? gridLO[eb] : gridHI[eb];
++                    const uint gw = jj < 4u ? glob : ghib;
+                     const uint mag = (gw >> ((jj & 3u) * 8u)) & 0xFFu;
+                     const int v = int(mag) * (((sgb >> jj) & 1u) != 0u ? -1 : 1);
+                     bscr[(h * 16u + 8u + jj) * 128u + n] = int8_t(v);
+@@ -213,15 +215,17 @@ deq = '''                const uint sb = rdbyte(bb + 66u + ib);
+                 const uint sa2 = qa >> 9u, sbx = qb >> 9u;
+                 const uint sga = (kstab[sa2 >> 2u] >> ((sa2 & 3u) * 8u)) & 0xFFu;
+                 const uint sgb = (kstab[sbx >> 2u] >> ((sbx & 3u) * 8u)) & 0xFFu;
++                const uint gloa = gridLO[qa & 511u], ghia = gridHI[qa & 511u];
++                const uint glob = gridLO[qb & 511u], ghib = gridHI[qb & 511u];
+                 for (uint jj = 0u; jj < 8u; ++jj) {
+-                    const uint gw = jj < 4u ? gridLO[qa & 511u] : gridHI[qa & 511u];
++                    const uint gw = jj < 4u ? gloa : ghia;
+                     const uint mag = (gw >> ((jj & 3u) * 8u)) & 0xFFu;
+                     const int v = int(mag) * (((sga >> jj) & 1u) != 0u ? -1 : 1);
+                     bscr[h * 4096u + (h * 16u + jj) * 128u + n] = int8_t(v);
+                     bscr[(1u - h) * 4096u + (h * 16u + jj) * 128u + n] = int8_t(0);
+                 }
+                 for (uint jj = 0u; jj < 8u; ++jj) {
+-                    const uint gw = jj < 4u ? gridLO[qb & 511u] : gridHI[qb & 511u];
++                    const uint gw = jj < 4u ? glob : ghib;
+                     const uint mag = (gw >> ((jj & 3u) * 8u)) & 0xFFu;
+                     const int v = int(mag) * (((sgb >> jj) & 1u) != 0u ? -1 : 1);
+                     bscr[h * 4096u + (h * 16u + 8u + jj) * 128u + n] = int8_t(v);
+@@ -243,9 +247,11 @@ deq = '''                const uint sb = rdbyte(bb + 74u + ib);
+                 const uint gb = ((qs4 >> ((s0 + 1u) * 8u)) & 0xFFu) | ((qh << (6u - 2u * s0)) & 0x300u);
+                 const uint sga = (signs4 >> (s0 * 8u)) & 0xFFu;
+                 const uint sgb = (signs4 >> ((s0 + 1u) * 8u)) & 0xFFu;
++                const uint gloa = gridLO[ga], ghia = gridHI[ga];
++                const uint glob = gridLO[gb], ghib = gridHI[gb];
+                 for (uint jj = 0u; jj < 8u; ++jj) {
+                     const uint j = h * 16u + jj;
+-                    const uint gw = jj < 4u ? gridLO[ga] : gridHI[ga];
++                    const uint gw = jj < 4u ? gloa : ghia;
+                     const uint byte = (gw >> ((jj & 3u) * 8u)) & 0xFFu;
+                     const int v = int(int8_t(byte)) * (((sga >> jj) & 1u) != 0u ? -1 : 1);
+                     bscr[h * 4096u + j * 128u + n] = int8_t(v);
+@@ -253,7 +259,7 @@ deq = '''                const uint sb = rdbyte(bb + 74u + ib);
+                 }
+                 for (uint jj = 0u; jj < 8u; ++jj) {
+                     const uint j = h * 16u + 8u + jj;
+-                    const uint gw = jj < 4u ? gridLO[gb] : gridHI[gb];
++                    const uint gw = jj < 4u ? glob : ghib;
+                     const uint byte = (gw >> ((jj & 3u) * 8u)) & 0xFFu;
+                     const int v = int(int8_t(byte)) * (((sgb >> jj) & 1u) != 0u ? -1 : 1);
+                     bscr[h * 4096u + j * 128u + n] = int8_t(v);
+@@ -278,14 +284,15 @@ deq = '''                const uint aux = get32(bb + 66u + ib * 4u);
+                 const uint a2 = (s0 < 2u) ? ((qs2 >> (s0 * 16u + 8u)) & 0xFFu) : ((qs2b >> ((s0 - 2u) * 16u + 8u)) & 0xFFu);
+                 const uint b1 = ((s0 + 1u) < 2u) ? ((qs2 >> ((s0 + 1u) * 16u)) & 0xFFu) : ((qs2b >> ((s0 - 1u) * 16u)) & 0xFFu);
+                 const uint b2 = ((s0 + 1u) < 2u) ? ((qs2 >> ((s0 + 1u) * 16u + 8u)) & 0xFFu) : ((qs2b >> ((s0 - 1u) * 16u + 8u)) & 0xFFu);
++                const uint wa1 = grid3[a1], wa2 = grid3[a2], wb1 = grid3[b1], wb2 = grid3[b2];
+                 for (uint jj = 0u; jj < 8u; ++jj) {
+-                    const uint w = jj < 4u ? grid3[a1] : grid3[a2];
++                    const uint w = jj < 4u ? wa1 : wa2;
+                     const uint byte = (w >> ((jj & 3u) * 8u)) & 0xFFu;
+                     const int v = int(int8_t(byte)) * (((sga >> jj) & 1u) != 0u ? -1 : 1);
+                     bscr[(h * 16u + jj) * 128u + n] = int8_t(v);
+                 }
+                 for (uint jj = 0u; jj < 8u; ++jj) {
+-                    const uint w = jj < 4u ? grid3[b1] : grid3[b2];
++                    const uint w = jj < 4u ? wb1 : wb2;
+                     const uint byte = (w >> ((jj & 3u) * 8u)) & 0xFFu;
+                     const int v = int(int8_t(byte)) * (((sgb >> jj) & 1u) != 0u ? -1 : 1);
+                     bscr[(h * 16u + 8u + jj) * 128u + n] = int8_t(v);
+diff --git a/engine/vulkan/shaders/q4/iq2s_gemm.comp b/engine/vulkan/shaders/q4/iq2s_gemm.comp
+index f948fa3..eb87662 100644
+--- a/engine/vulkan/shaders/q4/iq2s_gemm.comp
++++ b/engine/vulkan/shaders/q4/iq2s_gemm.comp
+@@ -593,9 +593,11 @@ void main() {
+                 const uint gb = ((qs4 >> ((s0 + 1u) * 8u)) & 0xFFu) | ((qh << (6u - 2u * s0)) & 0x300u);
+                 const uint sga = (signs4 >> (s0 * 8u)) & 0xFFu;
+                 const uint sgb = (signs4 >> ((s0 + 1u) * 8u)) & 0xFFu;
++                const uint gloa = gridLO[ga], ghia = gridHI[ga];
++                const uint glob = gridLO[gb], ghib = gridHI[gb];
+                 for (uint jj = 0u; jj < 8u; ++jj) {
+                     const uint j = h * 16u + jj;
+-                    const uint gw = jj < 4u ? gridLO[ga] : gridHI[ga];
++                    const uint gw = jj < 4u ? gloa : ghia;
+                     const uint byte = (gw >> ((jj & 3u) * 8u)) & 0xFFu;
+                     const int v = int(int8_t(byte)) * (((sga >> jj) & 1u) != 0u ? -1 : 1);
+                     bscr[h * 4096u + j * 128u + n] = int8_t(v);
+@@ -603,7 +605,7 @@ void main() {
+                 }
+                 for (uint jj = 0u; jj < 8u; ++jj) {
+                     const uint j = h * 16u + 8u + jj;
+-                    const uint gw = jj < 4u ? gridLO[gb] : gridHI[gb];
++                    const uint gw = jj < 4u ? glob : ghib;
+                     const uint byte = (gw >> ((jj & 3u) * 8u)) & 0xFFu;
+                     const int v = int(int8_t(byte)) * (((sgb >> jj) & 1u) != 0u ? -1 : 1);
+                     bscr[h * 4096u + j * 128u + n] = int8_t(v);
+diff --git a/engine/vulkan/shaders/q4/iq2s_gemm.spv b/engine/vulkan/shaders/q4/iq2s_gemm.spv
+index 4562ba763ebbd6cc9a0a475ba2beb4a983c3bd52..a69c5d9cf1496a543f5532f78e8a3383e5d6b465 100644
+GIT binary patch
+delta 2771
+zcmZ9NTWnNS6o&VinO?jg4E54!D+4W9v=pff!dR!ZctK4{ZHv^@8l_DmEf^y;B8l-B
+zG(MZ0803Km<CF0PGZ<q`j2IK2eDJ|b<f2tkQLADr0t)zlXU>AHCt0)C|F6qld+)XP
+z9GDIcPX{j@2<qQ_YbFzB+?RoKk8Xc_i_=%-GVUmN>%;~8O~pQH_U|k91gG6k!jqH4
+zrrjUtah|k0h2PFf&U4a7cRe{?$&q%|Dd(QTZ-pkT7Z{xy+hN8IVM|y<PZD;Q=T&cO
+z59gF?fvCj_t&+J$dXwZT;acHZ>2itjB?%UEZL;IHP~3Ta;A;GYl}xsbyBdE99Qm)&
+zn2{O2vx4u9>xHxg4Kh*@0WC=YNw71vW7oGeTjO4n4!2ZzF6t??1hvt4p)&`E{aw#K
+z6#KkWXsu$&bJ4NF>Y$;VTeBw}9F1OGm+$8!SUr_7auPn~G<?j7_?S~M%uZHEK{20Y
+z%Z+91jyj5ssj5_YWAWK+SkheV+9Ad6m-Oh|n=~Gle3<YhdEj#-;a5p-mUO8@=r(xE
+z^ObZz&)33>B=DAJS~|S)gclOgrWh>Ix6<E}SV7-OryzJsbWA$DUl8pLZ+U)@?&tYY
+zn1bL-F08EVxBvz}5vKvqDmjU}HTh|maz9Hym5e8~do#knO8Bt<me?7sh~K4?W50Iy
+z9{HV+4%Ze6oKX^pUnC?WIl2YUO21F?f`U1QKc&ObMdou-IuksX`1~auKX?{E>%f`+
+zY3cZfR?!&&$h;;nr@w_cU&H@M=a^nk`r)i};_$=9MD!%Q#hjN8XIN{CC;q5XXy^hF
+zklY|!VM-XjP22~`iqgU)!<GcQjCA;w@?-LIvcuVAHPYdp&<^u-Tq=QkMwlCVSxWm4
+zxkChR$>lM5F~L0HkG<-z5N6w~sQJS9z*|uZq{F|cd~c|D&O0j%PY<zs%vC3x4fVqV
+zwnqf3$8e=Eh2X%dcwFIZRXOQ?KQs!%@ot$<lXTA9cJx|dxTlrhdSsFC1i=_BFfYAV
+zf#$SW7)N+~C~%2%ielH;#%2i|SCt2Isf0fPV!OnFo1;$#>%wKyD1EnBTKPI*_6gof
+zZIur1FK4;1zntrZ;r!*?AWSSaTTPpEZ#AJ?Ap%DXR_;pal#7jW!MyRyRamoxOU(u6
+zUNTzp8|CBQxmCh&oF(Um4esKjq0{DqW8_cKUX+`plbn$krJ!+*gpc5x6FZ|#zE(Op
+z?EbEk4#$<@K>@Fpkc-^trBDX8{T2bggF1!bcv0-&Zxx0op-oy6W>WL%l8zrdi{h^a
+z&irqa?icx3j|fQrm02&$qisRA3-k8cD|3f1arj|lqHc}w7IT+$IKvyHcSO_uQ(3P4
+zMoF(EzV^}hz}lcA+BeV_ER1FbHe~%i8<tlwx^r+W{sVtR=wXR9$`<MM(ZRvK|HO>P
+zF-tZLhV=d<K9UIu%>@2`GjX<@38PiKO}f9e+lAq*nXtjp57sZ7EqFw`rF_xsrsKg}
+zbmaa{{pL20<*4U*3H9ujP!G60dU^BP^64Gw3mT$*LoLz|4(*Kn_a^?YB>v#`a{mKU
+zsVv=LTk$?_(Wk?$3OzeKtKSn3wk`Af=W}_mwVz2W>Wet4XQVaGWnFX#&+@L3d=Si)
+J_de8E_b*{XM&$qi
+
+delta 2723
+zcmZ9NUvOPh6vp>SZj!c?dsD%cNGj=-UTLe*MBGNA7o%z>(n%_zVyH}qCOl|RoiR?8
+z@n#0+q4j7?AB-7Ob89>p2GfowuNZ9+u0KKjE6pFGzTe4S962-V?(h57+H0@9&OZB|
+zm<*0g2G1P{(yza9Dm7l|J`J238*{G8Rk|<1ZUKKMeBT~$%AFCuckjbH<%;9}7JoFx
+zDVMI0Z(?+}`SRkHuN~~?bd~z5$Jd5sO-)N$skHOLHNp+DI&r7)CBl+p9(XS5+T<s0
+znY6Qd;ML;G#g$CHlsgYBLnHtB8kIHHyBGK^alMF^pq5Fhhza$60!i>Q=J4yeKU3pg
+z2Fq4yC`V6rv;;0X)X|+q!~a&oKOD!*cC=Qp<#Lqk+z`~3?&v&F`9dLGq`PdLvKW6@
+z#Ob*CX%ihc&X|vO6q+(!S}&<?jGiylSIh^c*9uQ$!d|^m-tNtcpH+#+g=hSDM(dsw
+z|4hb%|8wtW?2(`Lej!Yb!+P&q#3zN(+Jxs613w`n7rDWHZs@)e*(!TllS%fqFd7Z9
+z1-=nxfqg#aTVdkR*#Jip&EltolLdV*j@G37(~3VO%roc0l*9R>>{l7pfi2Nb!iQx=
+zE!?2-XW3CrMDJ0#6#R?V*9$kxD2O+OPRCe`yyUmMzX`{AL!bDxghm+-OZ>Yq`r^ds
+z$;2#RiT@C0af;yhz|A);jAndBIHXM<__odpBXV->b<ByQ^Df`_aes=F44=*YOBj8f
+z?*L~L%@#W=jP{Vu1D|Y#Oj_t3m!R&rN-ypf=NnFW%@S0Jf0#&EEl%-PRE;<>=vLGc
+zVf1H|?^PAg;an<?&Vhf$h1Kz5=SaZ8#c@Cmc25!Kic<)FTFMuOW<_O$w@R~atq@1!
+zzOa}JggKxVQzwr0nDX!A{d0&el)z-1Ht{0iK25Y!f3Y}m=)_Q9R+ysb8eP0ZhQ@*A
+zqH2(F`7*bcO=%=%wdOX<LR;)oiR@&*FQ`$RwxL_)O~UBO-K`W)?(Q;iw0L(uSF<>C
+z@!5JU!rEN;@9tJfAP|RDf4MN#<D+^wSFKggSHR`O=f!BrTNT6Eu+FU(N8{D<8u6jc
+zy70dnkJ||+|4nuqULj0!MsCA38rRBrSbUxLGuq-;3X{Wb!}Y>wb{oRmWaOF&l>}mw
+zuM$oks14$1+=jNB4smo6+PqG27PXkGg^5FFQ~b%IS^PD^#D`X8K?KpR$ZLgpxWDmr
+z%QngA2G|ny2*0D^?1t<WKdO1?c9C5tjGny6Hi}CR<2JGwiCMrB7lo6FuNQA*p*UvY
+z>b*f2eQ{!RUXSHvw7fS8vp8Mps%UWz!JIb<^M7f4vv59IIxvw5gl?7f$>J+3dUl{I
+z$VbNp`h#Ur-Qea-@~hacsP^c=!O^U$aQDdWmf5l1A)Jn;2K)avXQ$NmXv?<2A|LJ;
+zF|u7Ujy`<x(dQ)6Hb$#>TsR+{+*V)5>wQ2*BkUZniI(3s9h9T0p>F*aheork^^}aY
+z_RClco{QcddQ&lv4EG1M(Xrtc;i=(0ar}!u{-BSC=Sq8TpQy-iPHmg-5*E#GZ`IV?
+vou~Di9cjxYPx8l#plu(?Y}P07tX(6maV|U0$B8VxG}06V<<fh1)vx#mxDi6M
+
+diff --git a/engine/vulkan/shaders/q4/iq2xs_gemm.comp b/engine/vulkan/shaders/q4/iq2xs_gemm.comp
+index f67f0e3..25b0c3a 100644
+--- a/engine/vulkan/shaders/q4/iq2xs_gemm.comp
++++ b/engine/vulkan/shaders/q4/iq2xs_gemm.comp
+@@ -347,15 +347,17 @@ void main() {
+                 const uint sa2 = qa >> 9u, sbx = qb >> 9u;
+                 const uint sga = (kstab[sa2 >> 2u] >> ((sa2 & 3u) * 8u)) & 0xFFu;
+                 const uint sgb = (kstab[sbx >> 2u] >> ((sbx & 3u) * 8u)) & 0xFFu;
++                const uint gloa = gridLO[qa & 511u], ghia = gridHI[qa & 511u];
++                const uint glob = gridLO[qb & 511u], ghib = gridHI[qb & 511u];
+                 for (uint jj = 0u; jj < 8u; ++jj) {
+-                    const uint gw = jj < 4u ? gridLO[qa & 511u] : gridHI[qa & 511u];
++                    const uint gw = jj < 4u ? gloa : ghia;
+                     const uint mag = (gw >> ((jj & 3u) * 8u)) & 0xFFu;
+                     const int v = int(mag) * (((sga >> jj) & 1u) != 0u ? -1 : 1);
+                     bscr[h * 4096u + (h * 16u + jj) * 128u + n] = int8_t(v);
+                     bscr[(1u - h) * 4096u + (h * 16u + jj) * 128u + n] = int8_t(0);
+                 }
+                 for (uint jj = 0u; jj < 8u; ++jj) {
+-                    const uint gw = jj < 4u ? gridLO[qb & 511u] : gridHI[qb & 511u];
++                    const uint gw = jj < 4u ? glob : ghib;
+                     const uint mag = (gw >> ((jj & 3u) * 8u)) & 0xFFu;
+                     const int v = int(mag) * (((sgb >> jj) & 1u) != 0u ? -1 : 1);
+                     bscr[h * 4096u + (h * 16u + 8u + jj) * 128u + n] = int8_t(v);
+diff --git a/engine/vulkan/shaders/q4/iq2xs_gemm.spv b/engine/vulkan/shaders/q4/iq2xs_gemm.spv
+index 099357e7b56967171f83235001f8ed93fa37c294..1bf65960dc4472901678d3acdfdb261313102d68 100644
+GIT binary patch
+delta 2484
+zcmZ9NOK4qH6o$`9ZktqX&BN5jG$zK@RFl>=KB~qWO-yqWo0|HLkE`CannxQSEn30C
+zDI!j4P&tEA<J5tOpk4$8M<S>L5m7pJAUJST6fr{4@4Gp>9(!T2|NmcWuf6u#`|SJ0
+znfRA8@mrt8BOiZ$u8<U>#=0n)J^WlH;<qL$L>uID^XGZ%s(&W<H?8_JULSSB7Z#jb
+zA8pllY!&x`7b~+h{RZ$$S^g35%+Ui!YWbR&R6z&{=BsPgzS5msg!E4wMcvdh0B#_7
+zGu8)p9MsRR4L$^JL?gWBU(0w08k31FM0bLXQ8V8#V*$7NV8*RU&HT(Ch(-~jrqv1i
+zGp9)ma4hTRH`m+{{RkdPclGwgLut8paJ_!@-_)z`_4XFx4e57%T@^d$PF&T|&gHq?
+z%X2#zxLvS|fjio`JfBau_jkkt)rtP^Tax1HR-$zT{X}oR<{)g%#c(xSJdD<f?-KA=
+znXgEcaqH34cY=GcAx_Gxq8@Tz3eM+lf~%1`IiI{4p^HUyhU6_^^?Y*goq9-q8TjX1
+z;calWeBm467OpSkz8t)<F8P0QFR_l0yd9iReg#}DpS%NZ;rc@I&0zI>;U25H9r8%W
+zDQG2$>Y^(le`VvJ97i|&D$L&sdQawe424|{HpxdE%>;2<z-oQqzsVu*!pvoEahQ7z
+zILzJW<X!~DE^r9i2KO8TzZPuk-_OqdI<WJM)90?Xrj_B=#OoPmZ3nwlxK%sAYFk+8
+zwd|%{4_CMJFEec?ydTpS=I#Qk?;y_Ay!L8gtsB8;Npzh3`}N<1pcn#f2LHi91-=_@
+zabeM0z{aSDMQ;VGzfQgnvR>Z?SN8yIhilyqS0D67okDPTI*N!EVt`fqajJzP?gA$i
+z6}qtpuI9@UV#Y3rDZ$l#&245J?q*ITSqmp12I>gO?*^;COkpRoxV>-})fX0=1Rp1P
+zh}j1>PTd$cb`RLi9D)0kO<`)Cz83od_hLSnP98#&Po-x^T9f-g?)lZMg!|z(SUr^b
+z09ZZWhX>*LUOfa?%lF}7c&!gv?rFGj>RIk2dIX{)--k!xE~+o|;W2Q&50Ar*QxDsG
+z0_-;RxlMT)+s1}^Fu!2GX1_wmV#J@RFXxkxe5Fsp)x167jZiZ|cp|#t`YMdI_XFPy
+z*yN5r9|swq#{4<=nauB4+ZZ=AnuVAoydQI5weWt(4`3!Uxj1xX0i2(E2(FfYJ`TfM
+zu`p*5yb1GrDZ2Y-Ax<<<r@NYGR1cG$2df4C0=SYkk1fZQ^uw{KcrZOTR*FZ{J*5)L
+zQt4Q`7x4}3Bo+>62|SW^j!zM}IBw*p<Fmuw(0BA;r!kLCe&NyCNgLo8>R1L>((*({
+zn{9X(v(Moi4px^YPQ~pmP{mx}6U+tV<!W(nLu}QP%eA0yv!HLXAbGjEGWllRI&+-W
+gU447%_r^BAg`@TV?d(PHNP2pDcRX7CVfs+Zzs-R0jQ{`u
+
+delta 2476
+zcmZ9M-*4Yj7{|}2t+q3z>vYsM?P}A~nr+IuR%bQ+WvimBHLTXzI-QDbVG>I|BC<qg
+zA^Ajv@&_z#@QuV0H)9E|Twr$+7sQ1tA(%vXy}tdN`lR3F`JVUt{XFM+o^w9uoF6YH
+zpI%Jf_$2B6@Z3LDW0j${B81u55H1Uqp&mSQVgauM&+VTn>o<X)59(E+8$5mdz%gjq
+zHvy0Hr%D6WFSexDApM(!&_Z}SxQ5U*SO?s3vwnV!@GfvI8sTMsHRJ7QOeVG}+yOR5
+z&3s!Kt8lCL=G>Ol%+LHSp$8$<FH9KBohC8Baa=#Y!z*gSH{h=9Xj@0pmA%*2Tc=<B
+z7xmIlZEaOaeOA}m-0z0C605o@HzjgMH=@X=mhkE9Oy}yPy>zzo>xOhYyY0>oGx1WW
+z2+P2K<>Ma|SPs7e^QXTq_dE72EHhjQHpd5ihY{kg0;_d^|0YI$Ic6?%i}Sf@SOF<c
+zZh)&bGx<-NYXti<k-n?3)tHIIv58gSZ~1s%(1hRaTDY2LpdW25z9#U6+}B4`bx1?F
+z4pGM@9Ico;vJ$TDifzDR7LCQ$fQ!Y}!qtk!u7@{MRNq1|I9PqLR+<;nQ7mTBSgZwX
+zLpJ8ckVjuDSS|7!!0u+;h4o;y^(^d_d}lVuF+b1fXSsMIg2{Bo$!%cujrp#4@YG_l
+zo55-)`84Hgm7VWjnf}h2W5g|ZZ6{XQ2=2txW0hOM>ZhpkKHYeNHo?_Bm1p@(X5Ru=
+z_tL%vcRA{}!8<VhY*AXi4~nsgZQzuq;`)2xYF^G5bLWznKDgS?g~e=#yO@{qExQYB
+zoO;Z?qk<Eq;{`g4f&Flc?!aQfyTK<(9%FXGjZ-(qmE8mOavy{H8Vq1+9%o;ZA<QSo
+zx!cj?15RjXaw`^#4WqdOFXx?)z)yv2-_BKOaT9jsVR13L;cCTA7=;%%;Xb%=>T%u}
+zSiQIh_rveS^u@LwsNnt;H{n5?2I5#;<U?Q=sn12q$FaCZZ;cO>SJW{ke;8bBbPrt3
+zqZ1#!J$@|{#8+=Q0Xls`<BK>6Ho2oO;$Fr_F@Mf|EcZLc;*W#P5nsf8V72%n${)e@
+zru>;)5+^?aE>7MLSBo#=lVE?oi24p-PhsW}$2<qYKk(J#MLPsnD?U=`48jGH>5Q+`
+zVX*q*E5(jX!_{4}4Oq;gvDhrQSnLQ~tyt`7xG$o<yw;&G2hp*#n0m38MPspNz&7Nk
+znqrhk-?Lz~$d7_2vTcL&$wc<u;8?Ob+b}eg^kj4VPh=ktooMoEy@s8};?+6>?#>2=
+z$B2A$*vRjPXHqZSJ9@CUG0&rX>3Q^cxIvDwk9n|PHD364!D{h5>Qi&g@yL19<fqv*
+z@|8Xxc{ORWi4tZLA7M5jA1@u;Rg<`~-Sg$3ukxTT^C0<nY2E1S70b-=tM1advEOPN
+Zdw|C)|6l!c;O^}F<kqC8bZPQP!+$xK_<8^U
+
+diff --git a/engine/vulkan/shaders/q4/iq2xxs_gemm.comp b/engine/vulkan/shaders/q4/iq2xxs_gemm.comp
+index ebe4c34..6a8eb97 100644
+--- a/engine/vulkan/shaders/q4/iq2xxs_gemm.comp
++++ b/engine/vulkan/shaders/q4/iq2xxs_gemm.comp
+@@ -219,14 +219,16 @@ void main() {
+                 const uint spb = (aux1 >> (14u * h + 7u)) & 0x7Fu;
+                 const uint sga = (kstab[spa >> 2u] >> ((spa & 3u) * 8u)) & 0xFFu;
+                 const uint sgb = (kstab[spb >> 2u] >> ((spb & 3u) * 8u)) & 0xFFu;
++                const uint gloa = gridLO[ea], ghia = gridHI[ea];
++                const uint glob = gridLO[eb], ghib = gridHI[eb];
+                 for (uint jj = 0u; jj < 8u; ++jj) {
+-                    const uint gw = jj < 4u ? gridLO[ea] : gridHI[ea];
++                    const uint gw = jj < 4u ? gloa : ghia;
+                     const uint mag = (gw >> ((jj & 3u) * 8u)) & 0xFFu;
+                     const int v = int(mag) * (((sga >> jj) & 1u) != 0u ? -1 : 1);
+                     bscr[(h * 16u + jj) * 128u + n] = int8_t(v);
+                 }
+                 for (uint jj = 0u; jj < 8u; ++jj) {
+-                    const uint gw = jj < 4u ? gridLO[eb] : gridHI[eb];
++                    const uint gw = jj < 4u ? glob : ghib;
+                     const uint mag = (gw >> ((jj & 3u) * 8u)) & 0xFFu;
+                     const int v = int(mag) * (((sgb >> jj) & 1u) != 0u ? -1 : 1);
+                     bscr[(h * 16u + 8u + jj) * 128u + n] = int8_t(v);
+diff --git a/engine/vulkan/shaders/q4/iq2xxs_gemm.spv b/engine/vulkan/shaders/q4/iq2xxs_gemm.spv
+index 5e1514e83b184c8495b8ab49ad34e0c6e72abb58..07cad308d639e490e673c5670205c187aeeca3e9 100644
+GIT binary patch
+delta 1962
+zcmYk6TZmO<7>56~X3riQOJ{1vadZwkb`eDw2&tochuw!)2@wb?c*=-0?50>j23{8X
+zN`#6oA`zk3HxhJFH$itDw4-TfPpOs8s2!%~*?WD%TJZC~@B1D8Z+-va-0RulH?mhx
+z=Jou&_fOV}TKY6gY1h7Iwk5vaR7<DiyZ6lVue<i`VL#Kgm%Jza0N=aU*q(Gj+w)y~
+z75wzJT^)TEe6Y-4&r{ldV8{MWz5#-U5F)`?`@`M?BgG8<eK?FV9-t=YIkY*xVR%l+
+z0yLzKz0TZ&mIhK9!(IdHqqYLx%Ur{(zM<sSp{9MH#Ky4RNGJGlh~MtPzVrk*&s(32
+z-=8zhj88ApRm-y-OS?I7x+go;>YbW=)CO6+3pv}MDz`~hZli+x<Fi?7%hbg97>Pr6
+zo~rPf_G?pX28sqN`0Jk$^(JEz&AtKu9DJhG8+hpR1)BOp;7LZ4&b#&Mk>@nHn&(US
+zEWYZI=PR%}d5ZZ&o*501=o|1mj40?^um!0{qVK@!)q*^0>XGMra5c|axCN;<Qqldh
+za}W*HMDBsQe`)_8Cg@hm(~sbr<vc_8eun?T@YDWlX?Knyegm81UAns#zw=<V)dl1>
+zNfdr!n9Stj2)+oe248}!jS(9@m*H+j@ZZ69^jNudSHQ;Ur_G=85EU9C=o(lt_#a>w
+z{+O!W|3ATME5V0K?Jv0cYP63^?K<3C+9LJ_Sp98=i+f_xiuuKEA}GE<H@vI2z-m#<
+zZSV&b{x{g-V$pxV`l!dE|AN(@Bj53|_5Z=u-Ogj~zl+iFq`?Q`6{vrwo}pWacB}Rg
+zQj4Pcz+2Ix8w=oSZ=r?H9dHYMsq9WaTtD?gMJX<XXxPbG5qKy3$x7f|aQ)QvvA{)O
+zi`ozOIa$n5^Vawx4KjSCjBTRH^|_B&uW;ds_4In^oMZ93ajI5*4_wXe#Enp^-Utt`
+zHechoEyG}QJ9}G3n3ppAh%M4+>EIlTF9Vw-uFG<;nupBWB45HVnaRZwI}WbKPQcZw
+zw`CIUJJCp+yRY901n+xXmz8h>b=2lx`IxH5LaV@P!S4kRwKlCgnhmwitlON;wH{pm
+z6!^&c9n0LBjf@S9*qR2op0}1vPmJ0S|HC=bHNiuz$EKGL`!|m;Y<0AAr2XRb%UQo$
+VyoFKE+x;7_bos$9&zoBZ{|DS}^mG6K
+
+delta 1958
+zcmZ9NU5Hgx7>3v0XMS{?bf&aX8;?465q4oHSTi~&y6nm;0}+H&G!-w@u$yQLC3q>E
+zOQ9ktiU^7WB0?8+({-g*{@br+PFm^cRL7oYpY!3S4Qtl>zTf)Z_3gFScjm}j+2uF0
+zqbKrq_Q}Z;JsWE2%PghcyHn~-we%f$=PMoj3wZB~J4^j{@WG_sliJ{|2e$2pma)P7
+zLH_(!)^}i}m|{sk;YExmNpYS=yU()#J_DYG##F}pnE#dxr8G+XAFylGmcjpJ?jfwc
+zuFEY$&G;-z5Szn(BPG~~==0KWf7%3|$(jT8l{wSe`ovt98rfGyTCdg5)SBDJhE|_P
+zw{*90_7sBqTAoC3=fS*re5}4?1e>ZnR^d~vTVrd6iU#NFS+6DQUdq!~;Je-V4!fO#
+zpJw<NKhupnPZIZ#z5(m;F(>~t{9CZvD)0<z<X<!N(p%ikEz(&?HTfJ|ZIt9`in|E*
+z(a6{Z#`g@3#8Jd0@Y{^%DB?EjFM~f~R-dFy3%vqXe+s;m(MUxtdA0_8J2%tV4Z`>b
+zaMk!n_%zAtVf+(V{ef}ESH0@1fB60kK40+1Pv8|-h~QPQTJURNPw5NZ&NulLthOBd
+zMpwHISNGUI?`prn^)eQ@H^A!eG0N}nZBmTQZi3Zb<;ZQ4TVS<_{{jBA!v6$YTx|Lm
+z*fr|0>20w3%lLgrao&?VSt^nNFW(2emz&*%6DT|LFx<COzlUZa#yv5wyjm1>AH0PT
+zr@>cDYVTCmWM~$8sCznjUf_&qAQEffoUwyYnD@XpR}y>Su2Xl71@?h0YCqgQ?uV;+
+zA^j<s&1j>W+dz}|7yNmGWN)Jv#a8nII>+V%tf^K#2d?JnMEk0lAMI<a8S`f_TKgfe
+z-p;o6JmzAEKRzZ8cNaLv<`084iQaw$tQNg3pUcopb8+M@09SJ#g{wttFUtA;KK8c3
+zg^VQ(jl^NJ82mnO6utcz+}>7?790huS6k5EKXqS@%}QVW!?*7DuNp5UXm8icMV%jw
+zWnlIH8>?51-5`vYgWcRuFrQf-u@zvolKcPWamZkE*E7em!DjFHhHSdIaeNQ>v+-?<
+zy-4ecuVchTngqAAW@DoMykF15at{9n*i(;7{w!E6u8T1>YmX~2ul4T4>)C+U^aVyc
+RYpq^C)!_#_d}U+H@P8x;0eJub
+
+diff --git a/engine/vulkan/shaders/q4/iq3xxs_gemm.comp b/engine/vulkan/shaders/q4/iq3xxs_gemm.comp
+index adcc4d2..91b4fd7 100644
+--- a/engine/vulkan/shaders/q4/iq3xxs_gemm.comp
++++ b/engine/vulkan/shaders/q4/iq3xxs_gemm.comp
+@@ -157,14 +157,15 @@ void main() {
+                 const uint a2 = (s0 < 2u) ? ((qs2 >> (s0 * 16u + 8u)) & 0xFFu) : ((qs2b >> ((s0 - 2u) * 16u + 8u)) & 0xFFu);
+                 const uint b1 = ((s0 + 1u) < 2u) ? ((qs2 >> ((s0 + 1u) * 16u)) & 0xFFu) : ((qs2b >> ((s0 - 1u) * 16u)) & 0xFFu);
+                 const uint b2 = ((s0 + 1u) < 2u) ? ((qs2 >> ((s0 + 1u) * 16u + 8u)) & 0xFFu) : ((qs2b >> ((s0 - 1u) * 16u + 8u)) & 0xFFu);
++                const uint wa1 = grid3[a1], wa2 = grid3[a2], wb1 = grid3[b1], wb2 = grid3[b2];
+                 for (uint jj = 0u; jj < 8u; ++jj) {
+-                    const uint w = jj < 4u ? grid3[a1] : grid3[a2];
++                    const uint w = jj < 4u ? wa1 : wa2;
+                     const uint byte = (w >> ((jj & 3u) * 8u)) & 0xFFu;
+                     const int v = int(int8_t(byte)) * (((sga >> jj) & 1u) != 0u ? -1 : 1);
+                     bscr[(h * 16u + jj) * 128u + n] = int8_t(v);
+                 }
+                 for (uint jj = 0u; jj < 8u; ++jj) {
+-                    const uint w = jj < 4u ? grid3[b1] : grid3[b2];
++                    const uint w = jj < 4u ? wb1 : wb2;
+                     const uint byte = (w >> ((jj & 3u) * 8u)) & 0xFFu;
+                     const int v = int(int8_t(byte)) * (((sgb >> jj) & 1u) != 0u ? -1 : 1);
+                     bscr[(h * 16u + 8u + jj) * 128u + n] = int8_t(v);
+diff --git a/engine/vulkan/shaders/q4/iq3xxs_gemm.spv b/engine/vulkan/shaders/q4/iq3xxs_gemm.spv
+index b21717676825bcbd60528dcf115b0ad9a2e47856..a4b3ddbb2c9bc8bd4d24a46e534fc2b0d0c8473d 100644
+GIT binary patch
+delta 2010
+zcmYk6OKeqD6o&V?_txGDC{<f6_5o@e1r2JVB$A?FC^im^aij?`g-A>%MnH*=<d~pS
+zA2}g$;>?LLCYUP&nCZlki4PF4K2Z@B#Rt^#Q2f5rvzl|0efR(W>v7gz`|<jLZ0~{W
+z)%UXYyZa8e@?BH6rLNRW2OBBvn!3HjN5os^^)E|2uYU`ko=&CD3H2myrQg9@p4s^r
+zw6x8_pRR1}Cbk`0w}-7C9yx}asWa2{#&CXyfNnen7=0w1gSWw1#m`n8npR=guR)@V
+z{N$IwyWnYQN`rE+In<WJyO~><)z?<s!ql*jr7J38kO`e1M)UW0Z+F@Zo-2k%S7md>
+z<mlQZ+SQ*@@4PnpP%ArF9J*;_gY9x9<yV+(S)JRqI=6Mf?ZRxM7+X0!L}wOc%{SEe
+zna<S8nZA6SGF|s4L_Nn?PwV&5uusA7RQfm``h13_ek*u{v5pP@7_J_94uM}`M4r#V
+z=24G4hr#OP$rloNax_Guqu@6gk?0GsiPR&}3|PHh&=I(L<oOD`pAmV!2AfBHJmvE%
+z`v#(+p2$5=ca`@4PJ+&+M*0psSIx6@?|b+U41d~xtnAKF#Bs1W_R`%o`27S{Tb)DB
+zkwoDb!(=8GNAS<!dhjoBwLxOT=U2E}5&R_Bj=oiG-EUyy^wZ{|JVd#M2s#B;4E_h$
+z4}VD2?*E@)wH4qOEA211`f9WfD(!E$xwJ*>X|Vbe3_tFPMavgH_78&MlXSz2dXAy?
+zJluP7zS6eCy|@=DEsFgYzKs$5Kd{9|Q5V7bs7Fz$N&hwMB;niD-eg=73M}{A_W7|U
+zT;12=CAh0sZ^11@yQ}iaQi~#bz>CqMTbIJscB7R(?*AeLD}AAA-(t9q>JhjEtiBEZ
+zNPZc-rxtfPTt9VvEO05<qU@So?1ig&8+@(uEBW&cGk6`MT&Eie_Ktg^J>4Ek=lJ+l
+z_|%K;gR9w{xG`$=8{^^D=Hp%6rfbvH5R*H5od%efF;XgC-nc9u1nM6*X9%q3dGq4P
+zuVENw8gbM(0<Om{hpW{u&I-6sM#NkP_vTj@=dN@;f`K|}bOFAr>Jc;wRtr7`?k|pR
+z+|lbvz6EwOqddvQ=7}{~f3aucfkvZQ9G{qmJh*A=fSYp<PIoh6bJl~~#YdY)CT)nT
+ybB>Q}0K2+4Hur+nVh6OTxdYMUfzBQG?aq4K`9~P-&ij+6=IOH~-GBe1z5fHSlL4dv
+
+delta 1976
+zcmY+EON>-S6o%_|H}eo^r<Fk)<^jkMGhloyWI-53!+<dp7p^1{69@!nW8`H(lQu!u
+zlH83uH*O3efwU}SryIB83vqlaiV8BwdqnX2ntSll$(j29|5W{Ts&1V*bToVWXtw|T
+zEFC^_yf!g8nbNFOO<z?~dL@Z#=~wWkJv+BRJGsB$yNeuC)21Dpw@0oH50Cln-mZ6s
+zT4$KvO}<I=V>b=&0cQn2S8!-rPTqMlXgB!DyWs!AQ(sC0@ateb)E2>SFxE(`uPV4@
+zsgYln?kI?hG<19p&EK|0ciIS^&L>8eXVdwfkyUfetM5{8e>n1NEnhm?_sA5o=Wq{4
+zuO+x=^jd;D)~osM(V@X6E@gRXiJxg79-ZoMjZy9=tbUYLS5qY&179h|OYHU;{By#e
+z`7esR<7)EW(3fC64)KXr!jFU19t6)YNB$|Hm)_!HZ7ZFClox*uR~umQWs3V2>`x<e
+z-w;0%8i}Kb@4&ATYbfFf-}ig)LDs3Src4X{0j&NIc$gSVt!naaO?Wyt)7TBd_$TmN
+zL>T`J)>u7^e*vriZ+z2Nz3i)h_?`q$wfN&F@Xaek@;9(r@Ka!K>0?gkNqz^bEe5|)
+zXn(-fz4ng^?N7K~=3?z>u=-0x=llDb6l1fqV6~UIay#U2LhUv9G~@X~+YYy5E)-g<
+zzX;z-1iu8f_$cZ!*g5E}TUA{_FtHQE161!rx(ZkKalXg7-RvK@x^4O<+|#RHgIkDs
+zZ`77hiy|`K{v3GRRt26_TPf`;O{yYV>FdSy)!<H4kA<_q>RZ_~%)8*drFGqK=czl#
+z0(-y~<*j*(z3?91U*}=@e_}R4;mO5g6d-rf{m8ynACj%;19gne=P;*S^jx@_w-fEH
+z=K5%FThUz0f11(zcY-x{wD%i~cM<+ve0Py|jLqkP^@!f@2dhQz%linu^cKh3d)WWB
+z#rKj#yw&>)!T#)ha|?)JLL+e)4S?U}MA4#ya9dP8T674kUT)E5_4$-ccse)J*bTyX
+z5%`0W@nX2f>S4SDtbV(3N=vHw(AotL-$%;-!`}9MMtRtefYpL81K0C&Yj-qky9Zz^
+zh)&z(yT(^$_59%YGnJW2etmor^5VM9O<&UEOnQv)_&%gHM9NRD8*cjbJd<N=@&ve^
+p53XO>?{|BW@bvNR8|{hp`?6kbHV~<O;;FMY>D~@K_Vf#l{{X?W1Q7rL
+
+-- 
+2.43.0
+
+
+From 19913c6c80d4bc2c6cf66777c154690082a2196c Mon Sep 17 00:00:00 2001
+From: WaefreBeorn <waefrebeorn@users.noreply.github.com>
+Date: Fri, 11 Dec 2026 07:15:07 -0500
+Subject: [PATCH 171/171] q4-vk leg92: qsa_attn score loop unroll x8 with dot()
+ (8 vec4 pairs in flight, 8 accumulators). qsa 150.8->126.4ms/2prefill,
+ pfbench2 364.2->367.0@512, qsa gate PASS
+
+---
+ engine/vulkan/shaders/q4/qsa_attn.comp |  20 ++++++++++++++------
+ engine/vulkan/shaders/q4/qsa_attn.spv  | Bin 15436 -> 18704 bytes
+ 2 files changed, 14 insertions(+), 6 deletions(-)
+
+diff --git a/engine/vulkan/shaders/q4/qsa_attn.comp b/engine/vulkan/shaders/q4/qsa_attn.comp
+index 6236624..fc6e4d4 100644
+--- a/engine/vulkan/shaders/q4/qsa_attn.comp
++++ b/engine/vulkan/shaders/q4/qsa_attn.comp
+@@ -62,14 +62,22 @@ void main() {
+         const uint j = base + tid;
+         float s = -1e30;
+         if (j <= p) {
+-            float d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0;
++            float d0 = 0.0, d1 = 0.0, d2 = 0.0, d3 = 0.0, d4 = 0.0, d5 = 0.0, d6 = 0.0, d7 = 0.0;
+             const uint koff4 = (j * kvstride + kvi * pc.hd) >> 2u;
+-            for (uint i4 = 0u; i4 < hd4; ++i4) {
+-                const vec4 qv = q4[(qoff >> 2u) + i4];
+-                const vec4 kv = kc4[koff4 + i4];
+-                d0 += qv.x * kv.x; d1 += qv.y * kv.y; d2 += qv.z * kv.z; d3 += qv.w * kv.w;
++            const uint qo4 = qoff >> 2u;
++            uint i4 = 0u;
++            for (; i4 + 7u < hd4; i4 += 8u) {
++                const vec4 q0 = q4[qo4 + i4], q1 = q4[qo4 + i4 + 1u], q2 = q4[qo4 + i4 + 2u], q3 = q4[qo4 + i4 + 3u];
++                const vec4 q4v = q4[qo4 + i4 + 4u], q5 = q4[qo4 + i4 + 5u], q6 = q4[qo4 + i4 + 6u], q7 = q4[qo4 + i4 + 7u];
++                const vec4 k0 = kc4[koff4 + i4], k1 = kc4[koff4 + i4 + 1u], k2 = kc4[koff4 + i4 + 2u], k3 = kc4[koff4 + i4 + 3u];
++                const vec4 k4 = kc4[koff4 + i4 + 4u], k5 = kc4[koff4 + i4 + 5u], k6 = kc4[koff4 + i4 + 6u], k7 = kc4[koff4 + i4 + 7u];
++                d0 += dot(q0, k0); d1 += dot(q1, k1); d2 += dot(q2, k2); d3 += dot(q3, k3);
++                d4 += dot(q4v, k4); d5 += dot(q5, k5); d6 += dot(q6, k6); d7 += dot(q7, k7);
+             }
+-            float d = (d0 + d1) + (d2 + d3);
++            for (; i4 < hd4; ++i4) {
++                d0 += dot(q4[qo4 + i4], kc4[koff4 + i4]);
++            }
++            float d = ((d0 + d1) + (d2 + d3)) + ((d4 + d5) + (d6 + d7));
+             for (uint i = hd4 * 4u; i < pc.hd; ++i) {
+                 const uint c4 = i & 3u;
+                 const float qq = c4 == 0u ? q4[(qoff + i) >> 2u].x : c4 == 1u ? q4[(qoff + i) >> 2u].y : c4 == 2u ? q4[(qoff + i) >> 2u].z : q4[(qoff + i) >> 2u].w;
+diff --git a/engine/vulkan/shaders/q4/qsa_attn.spv b/engine/vulkan/shaders/q4/qsa_attn.spv
+index 9730b63c5071411c807f7894131522867f70f836..909b3c78a9a20246a256bc43222fe9035e683e59 100644
+GIT binary patch
+literal 18704
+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
+
+literal 15436
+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
 
 -- 
 2.43.0
