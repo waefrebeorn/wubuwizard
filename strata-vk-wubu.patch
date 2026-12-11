@@ -539,10 +539,18 @@ index 5982bfb..9ca7f02 100644
          hdr.up_scale   = lm.up_scale[e];
          hdr.dn_scale   = lm.dn_scale[e];
 diff --git a/engine/src/inkling2/ink_main.cpp b/engine/src/inkling2/ink_main.cpp
-index cd75184..af9f314 100644
+index cd75184..ffb7708 100644
 --- a/engine/src/inkling2/ink_main.cpp
 +++ b/engine/src/inkling2/ink_main.cpp
-@@ -16,6 +16,9 @@
+@@ -4,6 +4,7 @@
+ #include <algorithm>
+ #include <cmath>
+ #include <cstdio>
++#include <unistd.h>
+ #include <cstdlib>
+ #include <cstring>
+ #include <filesystem>
+@@ -16,6 +17,9 @@
  #include "ink_backend.h"
  #include "ink_batch.h"
  #include "ink_manifest.h"
@@ -552,7 +560,7 @@ index cd75184..af9f314 100644
  #include "ink_serve.h"
  #include "ink_tail_kl.h"
  #include "ink_vision.h"
-@@ -130,13 +133,14 @@ static int cmd_selfcheck(const std::string& model_path, bool force_cpu, bool ver
+@@ -130,13 +134,14 @@ static int cmd_selfcheck(const std::string& model_path, bool force_cpu, bool ver
  }
  
  static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, int prompt_len, int gen_len, bool force_cpu, bool use_dspark,
@@ -568,7 +576,7 @@ index cd75184..af9f314 100644
      BackendOpts bo = bopts;
      bo.enable_dspark = use_dspark;
      if (prompt_len + gen_len > bo.max_ctx) {
-@@ -247,7 +251,10 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
+@@ -247,7 +252,10 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
      // FNV-1a over the greedy ids of the plain decode loop: a build that changes no token keeps the fingerprint.
      uint64_t ids_fp = 1469598103934665603ull;
      int ids_n = 0;
@@ -580,7 +588,7 @@ index cd75184..af9f314 100644
      int total_gen = 0;
      if (use_dspark && P == 1) {
          int cur_pos = prompt_len;
-@@ -260,6 +267,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
+@@ -260,6 +268,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
                      0, next_tok[0], cur_pos, rem, emitted, &drafted, err);
                  if (n_emit < 0) { fprintf(stderr, "bench spec err: %s\n", err.c_str()); return 1; }
                  if (n_emit > 0) {
@@ -588,7 +596,7 @@ index cd75184..af9f314 100644
                      next_tok[0] = emitted[n_emit - 1];
                      cur_pos += n_emit;
                      total_gen += n_emit;
-@@ -276,6 +284,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
+@@ -276,6 +285,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
              int32_t best = 0;
              for (int i = 1; i < V; ++i) if (logits[i] > logits[best]) best = i;
              next_tok[0] = best;
@@ -596,7 +604,7 @@ index cd75184..af9f314 100644
              ++total_gen;
          }
      } else if (use_dspark && P >= 2 && backend->supports_batched_dspark()) {
-@@ -323,6 +332,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
+@@ -323,6 +333,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
                  int32_t best = 0;
                  for (int i = 1; i < V; ++i) if (lg[i] > lg[best]) best = i;
                  next_tok[s] = best;
@@ -604,7 +612,7 @@ index cd75184..af9f314 100644
                  ++slot_pos[s];
                  ++slot_gen[s];
                  ++total_gen;
-@@ -346,6 +356,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
+@@ -346,6 +357,7 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
                  int32_t best = 0;
                  for (int i = 1; i < V; ++i) if (lg[i] > lg[best]) best = i;
                  next_tok[s] = best;
@@ -612,7 +620,7 @@ index cd75184..af9f314 100644
                  ++slot_pos[s];
                  ++slot_gen[s];
                  ++total_gen;
-@@ -392,7 +403,16 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
+@@ -392,7 +404,16 @@ static int cmd_bench(const std::string& model_path, const BackendOpts& bopts, in
      printf("[bench] backend=%s format=%s parallel=%d gpus=%d kv=%s prompt=%d gen=%d | prefill=%.1f ppts (%.2fs) | decode=%.1f tps agg (%.1f tps/slot, %.2fs)\n",
             backend->backend_name(), source_kind_name(mf.kind), P, bo.gpus, kv_dtype_name(backend->stats().kv_dtype),
             prompt_len, gen_len, ppts, pf_s, tps_agg, tps_agg / P, dec_s);
@@ -630,7 +638,7 @@ index cd75184..af9f314 100644
      return 0;
  }
  
-@@ -1066,6 +1086,7 @@ static int cmd_spec_check(const std::string& model_path, const BackendOpts& bopt
+@@ -1066,6 +1087,7 @@ static int cmd_spec_check(const std::string& model_path, const BackendOpts& bopt
  }
  
  int main(int argc, char** argv) {
@@ -638,7 +646,7 @@ index cd75184..af9f314 100644
  #if defined(__linux__) && defined(INKLING_ENABLE_HIP)
      if (const std::string nb = strata::platform::numa_balancing::keep_scanner_off(); !nb.empty()) {
          std::fprintf(stderr, "%s\n", nb.c_str());
-@@ -1087,6 +1108,7 @@ int main(int argc, char** argv) {
+@@ -1087,6 +1109,7 @@ int main(int argc, char** argv) {
      bool fast_kernels_flag = false;   // --fast-kernels: the card's opt-in fast kernel set (STRATA_INK_FAST_KERNELS=1)
      int tkl_chunk = 2048;
      int bench_prompt = 64, bench_gen = 32, spec_check_n = 0, ring_check_stride = 0, batch_check_n = 0;
@@ -646,7 +654,7 @@ index cd75184..af9f314 100644
      bool bench_ctx_explicit = false;
      float cli_temp = 0.0f;
  
-@@ -1253,6 +1275,8 @@ int main(int argc, char** argv) {
+@@ -1253,6 +1276,8 @@ int main(int argc, char** argv) {
              bench_prompt = std::atoi(next().c_str());
          } else if (a == "--gen") {
              bench_gen = std::atoi(next().c_str());
@@ -655,11 +663,66 @@ index cd75184..af9f314 100644
          } else if (a == "--prompt-ids") {
              prompt_ids_str = next();
              if (!prompt_ids_str.empty() && prompt_ids_str[0] == '@') {   // @file: the ids in a text file
-@@ -1437,7 +1461,25 @@ int main(int argc, char** argv) {
+@@ -1402,14 +1427,26 @@ int main(int argc, char** argv) {
+                 cfg.bopts.layer_split.c_str());
+ #endif
+ 
+-    if (mode_info) return cmd_info(info_file, cfg.vision_path, cfg.bopts.dspark_path);
+-    if (mode_export) return cmd_export_tokenizer(export_file, export_dir);
+-    if (mode_selfcheck) return cmd_selfcheck(cfg.model_path, cfg.force_cpu, verify_hash, cfg.bopts);
+-    if (!tkl_calib.empty()) return cmd_tail_calib(cfg.model_path, tkl_calib, tkl_cfgs, tkl_out, tkl_chunk, cfg.bopts, cfg.force_cpu);
+-    if (!tgen_in.empty()) return cmd_tail_gen(cfg.model_path, tgen_in, tgen_out, tgen_stop, cfg.bopts, cfg.force_cpu);
+-    if (!tkl_corpus.empty()) return cmd_tail_kl(cfg.model_path, tkl_corpus, tkl_cfgs, tkl_out, tkl_chunk, tkl_only, cfg.bopts, cfg.force_cpu);
+-    if (!kld_ref.empty()) return cmd_kld_eval(cfg.model_path, kld_ref, cfg.bopts, cfg.force_cpu);
+-    if (!dump_ref.empty()) return cmd_dump_ref(cfg.model_path, dump_ref, prompt_ids_str, cfg.bopts, cfg.force_cpu);
++    // Opt-in fast exit (wakeup #52): vkDestroyDevice+Instance cost ~0.55s
++    // of fixed driver teardown; for bench/short CLI runs STRATA_VK_FAST_EXIT=1
++    // flushes stdio and _exit()s, letting the OS reclaim the process.
++    // Default off: graceful teardown (serve checkpoints, CUDA backends).
++    auto finish = [](int rc) -> int {
++        if (const char* e = std::getenv("STRATA_VK_FAST_EXIT"); e && e[0] == '1') {
++            std::fflush(stdout);
++            std::fflush(stderr);
++            ::_exit(rc);
++        }
++        return rc;
++    };
++    if (mode_info) return finish(cmd_info(info_file, cfg.vision_path, cfg.bopts.dspark_path));
++    if (mode_export) return finish(cmd_export_tokenizer(export_file, export_dir));
++    if (mode_selfcheck) return finish(cmd_selfcheck(cfg.model_path, cfg.force_cpu, verify_hash, cfg.bopts));
++    if (!tkl_calib.empty()) return finish(cmd_tail_calib(cfg.model_path, tkl_calib, tkl_cfgs, tkl_out, tkl_chunk, cfg.bopts, cfg.force_cpu));
++    if (!tgen_in.empty()) return finish(cmd_tail_gen(cfg.model_path, tgen_in, tgen_out, tgen_stop, cfg.bopts, cfg.force_cpu));
++    if (!tkl_corpus.empty()) return finish(cmd_tail_kl(cfg.model_path, tkl_corpus, tkl_cfgs, tkl_out, tkl_chunk, tkl_only, cfg.bopts, cfg.force_cpu));
++    if (!kld_ref.empty()) return finish(cmd_kld_eval(cfg.model_path, kld_ref, cfg.bopts, cfg.force_cpu));
++    if (!dump_ref.empty()) return finish(cmd_dump_ref(cfg.model_path, dump_ref, prompt_ids_str, cfg.bopts, cfg.force_cpu));
+     if (ring_check_stride > 0) {
+         std::vector<int32_t> rc_ids;
+         std::string rc_err;
+@@ -1417,7 +1454,7 @@ int main(int argc, char** argv) {
+             fprintf(stderr, "--ring-check needs --prompt-ids (a list or @file)%s%s\n", rc_err.empty() ? "" : ": ", rc_err.c_str());
+             return 2;
          }
-         return cmd_spec_check(cfg.model_path, cfg.bopts, cfg.force_cpu, sc_ids, spec_check_n);
+-        return cmd_ring_check(cfg.model_path, cfg.bopts, cfg.force_cpu, rc_ids, ring_check_stride);
++        return finish(cmd_ring_check(cfg.model_path, cfg.bopts, cfg.force_cpu, rc_ids, ring_check_stride));
      }
--    if (mode_bench) return cmd_bench(cfg.model_path, cfg.bopts, bench_prompt, bench_gen, cfg.force_cpu, cfg.bopts.enable_dspark, bench_ctx_explicit);
+     if (batch_check_n > 0) {
+         std::vector<int32_t> bc_ids;
+@@ -1426,7 +1463,7 @@ int main(int argc, char** argv) {
+             fprintf(stderr, "--batch-check needs --prompt-ids (a list or @file)\n");
+             return 2;
+         }
+-        return cmd_batch_check(cfg.model_path, cfg.bopts, cfg.force_cpu, bc_ids, batch_check_n);
++        return finish(cmd_batch_check(cfg.model_path, cfg.bopts, cfg.force_cpu, bc_ids, batch_check_n));
+     }
+     if (spec_check_n > 0) {
+         std::vector<int32_t> sc_ids;
+@@ -1435,9 +1472,27 @@ int main(int argc, char** argv) {
+             fprintf(stderr, "--spec-check needs --prompt-ids (a list or @file)%s%s\n", sc_err.empty() ? "" : ": ", sc_err.c_str());
+             return 2;
+         }
+-        return cmd_spec_check(cfg.model_path, cfg.bopts, cfg.force_cpu, sc_ids, spec_check_n);
++        return finish(cmd_spec_check(cfg.model_path, cfg.bopts, cfg.force_cpu, sc_ids, spec_check_n));
++    }
 +#ifdef INKLING_ENABLE_VULKAN
 +    if (mode_bench) {
 +        /* Nanbeige (dense looped) runs on the strata-vk nb runner, not the
@@ -676,9 +739,10 @@ index cd75184..af9f314 100644
 +            return ink_nb_bench(cfg.model_path.c_str(), bench_prompt, bench_gen,
 +                                envd && *envd ? envd : "engine/vulkan/shaders/inkling2");
 +        }
-+    }
+     }
+-    if (mode_bench) return cmd_bench(cfg.model_path, cfg.bopts, bench_prompt, bench_gen, cfg.force_cpu, cfg.bopts.enable_dspark, bench_ctx_explicit);
 +#endif
-+    if (mode_bench) return cmd_bench(cfg.model_path, cfg.bopts, bench_prompt, bench_gen, cfg.force_cpu, cfg.bopts.enable_dspark, bench_ctx_explicit, bench_gen_out.empty() ? nullptr : bench_gen_out.c_str());
++    if (mode_bench) return finish(cmd_bench(cfg.model_path, cfg.bopts, bench_prompt, bench_gen, cfg.force_cpu, cfg.bopts.enable_dspark, bench_ctx_explicit, bench_gen_out.empty() ? nullptr : bench_gen_out.c_str()));
  
      if (cfg.model_path.empty()) {
          fprintf(stderr, "error: --native <model.strata|hf_dir|model.gguf> is required\n");
@@ -7194,18 +7258,19 @@ new file mode 100644
 index 0000000..e27f512
 Binary files /dev/null and b/engine/vulkan/shaders/inkling2/nb_silu_mul.spv differ
 diff --git a/engine/vulkan/src/vk_rt.cpp b/engine/vulkan/src/vk_rt.cpp
-index 73e1762..a37122d 100644
+index 73e1762..fc8b0a8 100644
 --- a/engine/vulkan/src/vk_rt.cpp
 +++ b/engine/vulkan/src/vk_rt.cpp
-@@ -16,6 +16,7 @@
+@@ -16,6 +16,8 @@
  #include <cstdio>
  #include <cstdlib>
  #include <fstream>
++#include <thread>
 +#include <filesystem>
  #include <sstream>
  #include <unordered_map>
  
-@@ -81,6 +82,18 @@ struct Context::Impl {
+@@ -81,6 +83,18 @@ struct Context::Impl {
      VkQueue queue = VK_NULL_HANDLE;
      uint32_t qfamily = 0;
      VkCommandPool pool = VK_NULL_HANDLE;
@@ -7224,7 +7289,7 @@ index 73e1762..a37122d 100644
      VkPhysicalDeviceProperties props{};
      VkPhysicalDeviceMemoryProperties mem_props{};
      std::vector<VkDeviceSize> heap_budget;  // VK_EXT_memory_budget (or heap size)
-@@ -92,6 +105,9 @@ struct Context::Impl {
+@@ -92,6 +106,9 @@ struct Context::Impl {
                                              // weights stream cannot over-commit)
      VkDeviceSize max_storage_range = 0;
      bool coopmat = false;
@@ -7234,7 +7299,7 @@ index 73e1762..a37122d 100644
      uint32_t host_visible_type = UINT32_MAX;   // preferred memory type index
      uint32_t device_local_host_visible_type = UINT32_MAX;
      uint64_t host_import_align = 0;  // minImportedHostPointerAlignment (0 = ext absent)
-@@ -161,6 +177,75 @@ static VkDescriptorSet alloc_cached_set(auto& i, VkDescriptorSetLayout layout) {
+@@ -161,6 +178,75 @@ static VkDescriptorSet alloc_cached_set(auto& i, VkDescriptorSetLayout layout) {
      return s;
  }
  
@@ -7310,7 +7375,7 @@ index 73e1762..a37122d 100644
  Context::Context() : impl_(new Impl) {
      Impl& i = *impl_;
      VkApplicationInfo app{VK_STRUCTURE_TYPE_APPLICATION_INFO};
-@@ -238,6 +323,23 @@ Context::Context() : impl_(new Impl) {
+@@ -238,6 +324,23 @@ Context::Context() : impl_(new Impl) {
      for (uint32_t q = 0; q < n_qf; ++q)
          if (qf[q].queueFlags & VK_QUEUE_COMPUTE_BIT) { i.qfamily = q; break; }
      qci.queueFamilyIndex = i.qfamily;
@@ -7334,7 +7399,7 @@ index 73e1762..a37122d 100644
  
      const char* dev_exts[] = {
  #ifdef VK_KHR_COOPERATIVE_MATRIX_EXTENSION_NAME
-@@ -254,8 +356,8 @@ Context::Context() : impl_(new Impl) {
+@@ -254,8 +357,8 @@ Context::Context() : impl_(new Impl) {
  #endif
      };
      VkDeviceCreateInfo dci{VK_STRUCTURE_TYPE_DEVICE_CREATE_INFO};
@@ -7345,7 +7410,7 @@ index 73e1762..a37122d 100644
      std::vector<const char*> have_exts;
      bool budget_ext = false;
      {
-@@ -300,6 +402,12 @@ Context::Context() : impl_(new Impl) {
+@@ -300,6 +403,12 @@ Context::Context() : impl_(new Impl) {
      bool ssc_ext = false;
      for (const char* h : have_exts) ssc_ext = ssc_ext || std::strcmp(h, "VK_EXT_subgroup_size_control") == 0;
      if (ssc_ext) { sscf.pNext = f2.pNext; f2.pNext = &sscf; }
@@ -7358,7 +7423,7 @@ index 73e1762..a37122d 100644
      vkGetPhysicalDeviceFeatures2(i.phys, &f2);
      // The chain now holds every feature the device offers and is enabled as is
      // (8/16-bit storage, float16/int8, descriptor indexing for the sec4[4]
-@@ -333,6 +441,7 @@ Context::Context() : impl_(new Impl) {
+@@ -333,6 +442,7 @@ Context::Context() : impl_(new Impl) {
      defined(VK_NV_COOPERATIVE_MATRIX_EXTENSION_NAME)
          i.coopmat = cm.cooperativeMatrix == VK_TRUE;
  #endif
@@ -7366,7 +7431,7 @@ index 73e1762..a37122d 100644
          VkPhysicalDeviceExternalMemoryHostPropertiesEXT emh{
              VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_EXTERNAL_MEMORY_HOST_PROPERTIES_EXT};
          VkPhysicalDeviceProperties2 p2{VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_PROPERTIES_2};
-@@ -346,6 +455,8 @@ Context::Context() : impl_(new Impl) {
+@@ -346,6 +456,8 @@ Context::Context() : impl_(new Impl) {
          fprintf(stderr, "strata-vk: subgroupSizeControl=%u fullSubgroups=%u (env STRATA_VK_W32)\n",
                  (unsigned)i.sg_size_control, (unsigned)i.full_subgroups);
      }
@@ -7375,7 +7440,7 @@ index 73e1762..a37122d 100644
      i.heap_budget.assign(i.mem_props.memoryHeapCount, 0);
      i.heap_used.assign(i.mem_props.memoryHeapCount, 0);
      i.heap_reserve.assign(i.mem_props.memoryHeapCount, 0);
-@@ -421,12 +532,32 @@ Context::Context() : impl_(new Impl) {
+@@ -421,20 +533,40 @@ Context::Context() : impl_(new Impl) {
      pci.flags = VK_COMMAND_POOL_CREATE_RESET_COMMAND_BUFFER_BIT;
      pci.queueFamilyIndex = i.qfamily;
      vk_check(vkCreateCommandPool(i.dev, &pci, nullptr, &i.pool), "vkCreateCommandPool");
@@ -7401,22 +7466,43 @@ index 73e1762..a37122d 100644
  
  Context::~Context() {
 +    if (std::getenv("STRATA_VK_TIMING")) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); fprintf(stderr, "[ink_vk timing] ctx dtor entry mono=%.2f\n", ts.tv_sec + ts.tv_nsec/1e9); }
++    const double _dt0 = vk::now_s();
      if (!impl_) return;
      if (impl_->dev) {
          vkDeviceWaitIdle(impl_->dev);
 +        save_vcache(impl_->dev, impl_->vcache, impl_->props, impl_->vcache_path);
++        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] dtor: idle+save %.2fs\n", vk::now_s() - _dt0);
          for (auto& kv : impl_->pipe_cache) {
              vkDestroyPipeline(impl_->dev, kv.second.pipe, nullptr);
              vkDestroyPipelineLayout(impl_->dev, kv.second.layout, nullptr);
-@@ -449,6 +580,7 @@ Context::~Context() {
+             vkDestroyDescriptorSetLayout(impl_->dev, kv.second.dset_layout, nullptr);
+         }
+-        for (auto& l : impl_->libs)
+-            for (auto& kv : l.mods) vkDestroyShaderModule(impl_->dev, kv.second.mod, nullptr);
+-        for (VkDescriptorPool dp : impl_->dset_pools) vkDestroyDescriptorPool(impl_->dev, dp, nullptr);
++        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] dtor: pipes+mods+pools %.2fs\n", vk::now_s() - _dt0);
+         for (auto* b : impl_->bufs) {
+             vkDestroyBuffer(impl_->dev, b->buf, nullptr);
+             if (b->mem && !b->pool_sub) vkFreeMemory(impl_->dev, b->mem, nullptr);
+@@ -443,14 +575,17 @@ Context::~Context() {
+             delete b;
+         }
+         if (impl_->spill_pools.size()) {
++        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] dtor: bufs %.2fs\n", vk::now_s() - _dt0);
+             for (auto* p : impl_->spill_pools) {
+                 if (p->buf) vkDestroyBuffer(impl_->dev, p->buf, nullptr);
+                 if (p->mem) vkFreeMemory(impl_->dev, p->mem, nullptr);
                  delete p;
              }
          }
 +        if (impl_->vcache) vkDestroyPipelineCache(impl_->dev, impl_->vcache, nullptr);
          if (impl_->pool) vkDestroyCommandPool(impl_->dev, impl_->pool, nullptr);
          vkDestroyDevice(impl_->dev, nullptr);
++        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] dtor: vcache+pool+device %.2fs\n", vk::now_s() - _dt0);
      }
-@@ -458,6 +590,7 @@ Context::~Context() {
+     if (impl_->inst) vkDestroyInstance(impl_->inst, nullptr);
+     delete impl_;
+@@ -458,6 +593,7 @@ Context::~Context() {
  
  std::string Context::device_name() const { return impl_->props.deviceName; }
  bool Context::has_cooperative_matrix() const { return impl_->coopmat; }
@@ -7424,7 +7510,7 @@ index 73e1762..a37122d 100644
  int Context::gpu_core_count() const { return 0; }  // vendor-specific; fill per-device
  uint64_t Context::physical_memory_bytes() const {
      return (uint64_t)sysconf(_SC_PHYS_PAGES) * sysconf(_SC_PAGESIZE);
-@@ -503,6 +636,22 @@ uint64_t Context::vram_free() const {
+@@ -503,6 +639,22 @@ uint64_t Context::vram_free() const {
      return best;
  }
  
@@ -7447,7 +7533,7 @@ index 73e1762..a37122d 100644
  // A memory type whose heap cannot hold  bytes is never the right pick: on small-BAR
  // dGPUs the DEVICE_LOCAL|HOST_VISIBLE heap is a few hundred MiB of aperture, not UMA.
  // Gate on the driver-reported heap budget (VK_EXT_memory_budget where present) minus
-@@ -740,7 +889,7 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
+@@ -740,7 +892,7 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
          uint32_t h = i.mem_props.memoryTypes[type].heapIndex;
          if (h < i.heap_budget.size() &&
              req.size > i.heap_budget[h] - i.heap_used[h])
@@ -7456,7 +7542,7 @@ index 73e1762..a37122d 100644
      }
      if ((type == UINT32_MAX || ar != VK_SUCCESS) && !i.host_import_broken &&
          i.get_mem_host_ptr_props &&
-@@ -933,7 +1082,9 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
+@@ -933,7 +1085,9 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
                  vkGetBufferMemoryRequirements(i.dev, pb->buf, &preq);
                  uint32_t pt = UINT32_MAX;
                  bool pbound_ = false;
@@ -7466,7 +7552,7 @@ index 73e1762..a37122d 100644
                      pt = pick_mem_type(i, preq.memoryTypeBits, preq.size);
                      if (pt != UINT32_MAX) {
                          VkMemoryAllocateInfo pmai{VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO};
-@@ -954,11 +1105,24 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
+@@ -954,11 +1108,24 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
                              pbound_ = true;
                              break;
                          }
@@ -7491,7 +7577,7 @@ index 73e1762..a37122d 100644
                      drain.refuse();
                      if (drain.expired())
                          break;
-@@ -990,6 +1154,13 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
+@@ -990,6 +1157,13 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
                  r2.chunks->push_back(pb);
              }
              if (pieces_ok && r2.chunks->size() == (size_t)n_pieces) {
@@ -7505,7 +7591,7 @@ index 73e1762..a37122d 100644
                  // Committed progress only: a kept tier clears the drain
                  // window. Rolled-back tiers above never touch it, so the
                  // 120 s budget bounds the whole call tree.
-@@ -1082,6 +1253,19 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
+@@ -1082,6 +1256,19 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
                  return r;
              }
          }
@@ -7525,7 +7611,7 @@ index 73e1762..a37122d 100644
          fatal("memory", "no HOST_VISIBLE|HOST_COHERENT memory type with a big enough heap");
      }
      vk_check(vkBindBufferMemory(i.dev, b->buf, b->mem, 0), "vkBindBufferMemory");
-@@ -1099,6 +1283,70 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
+@@ -1099,6 +1286,70 @@ Buffer Context::alloc(size_t bytes, DrainBudget& drain) {
      return r;
  }
  
@@ -7596,7 +7682,7 @@ index 73e1762..a37122d 100644
  // DEVICE_LOCAL buffer for GPU-only data (KV, scratch, workspace). Zeroed via
  // vkCmdFillBuffer on the device queue; .ptr is null — callers must not touch it.
  // On UMA-only devices (no pure DEVICE_LOCAL heap) falls back to alloc().
-@@ -1140,7 +1388,7 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
+@@ -1140,7 +1391,7 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
          uint32_t hidx = i.mem_props.memoryTypes[type].heapIndex;
          if (hidx < i.heap_budget.size() &&
              req.size > i.heap_budget[hidx] - i.heap_used[hidx])
@@ -7605,7 +7691,7 @@ index 73e1762..a37122d 100644
      }
      if ((type == UINT32_MAX || ar != VK_SUCCESS) && vram_only) {
          vkDestroyBuffer(i.dev, b->buf, nullptr);
-@@ -1211,26 +1459,39 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
+@@ -1211,26 +1462,39 @@ Buffer Context::alloc_device(size_t bytes, bool vram_only) {
                  }
                  if (pool_ok) continue;
              }
@@ -7657,7 +7743,7 @@ index 73e1762..a37122d 100644
                  if (ch < i.heap_used.size()) i.heap_used[ch] += creq.size;
              }
              subs.push_back(cb);
-@@ -1861,6 +2122,9 @@ void Context::free(Buffer& b) {
+@@ -1861,6 +2125,9 @@ void Context::free(Buffer& b) {
  
  void Context::transfer(const std::vector<Transfer>& ops) {
      Impl& i = *impl_;
@@ -7667,7 +7753,7 @@ index 73e1762..a37122d 100644
      std::vector<const Transfer*> gpu;
      size_t staged = 0;
      for (const Transfer& t : ops) {
-@@ -1881,7 +2145,17 @@ void Context::transfer(const std::vector<Transfer>& ops) {
+@@ -1881,7 +2148,17 @@ void Context::transfer(const std::vector<Transfer>& ops) {
      if (gpu.empty()) return;
  
      const bool own_stage = staged > xfer_stage_.bytes;
@@ -7686,7 +7772,7 @@ index 73e1762..a37122d 100644
      // Chunked buffers (host mirror, split wrap) are one VkBuffer per piece; walk
      // [off, off+n) piece by piece with the same index rule as run_graph's resolve.
      auto piece = [](const Buffer* b, size_t off, VkBuffer& vb, VkDeviceSize& local) -> size_t {
-@@ -1982,7 +2256,9 @@ void Context::transfer(const std::vector<Transfer>& ops) {
+@@ -1982,7 +2259,9 @@ void Context::transfer(const std::vector<Transfer>& ops) {
      si.commandBufferCount = 1;
      si.pCommandBuffers = &cb;
      vk_check(vkQueueSubmit(i.queue, 1, &si, f), "transfer submit");
@@ -7696,7 +7782,7 @@ index 73e1762..a37122d 100644
      vkDestroyFence(i.dev, f, nullptr);
      vkFreeCommandBuffers(i.dev, i.pool, 1, &cb);
      at = 0;
-@@ -1990,14 +2266,155 @@ void Context::transfer(const std::vector<Transfer>& ops) {
+@@ -1990,14 +2269,155 @@ void Context::transfer(const std::vector<Transfer>& ops) {
          if (t->kind == Transfer::Read) stage_rw(false, at, t->host_dst, t->n);
          if (t->kind == Transfer::Read || t->kind == Transfer::Write) at += t->n;
      }
@@ -7854,7 +7940,7 @@ index 73e1762..a37122d 100644
  }
  
  int Context::compile(const std::vector<std::string>& files, const std::string& prelude,
-@@ -2285,7 +2702,7 @@ Pipeline Context::pipeline_uncached(int lib, const std::string& fn, const Consta
+@@ -2285,7 +2705,7 @@ Pipeline Context::pipeline_uncached(int lib, const std::string& fn, const Consta
              ci.stage.flags |= VK_PIPELINE_SHADER_STAGE_CREATE_REQUIRE_FULL_SUBGROUPS_BIT;
      }
      ci.layout = p->layout;
@@ -7863,7 +7949,7 @@ index 73e1762..a37122d 100644
               "vkCreateComputePipelines");
      Pipeline r; r.handle = p; r.name = fn;
      r.max_threads = i.props.limits.maxComputeWorkGroupInvocations;
-@@ -2311,6 +2728,41 @@ double Context::run(const std::vector<Dispatch>& ds, int reps, bool, bool barrie
+@@ -2311,6 +2731,41 @@ double Context::run(const std::vector<Dispatch>& ds, int reps, bool, bool barrie
  }
  
  double Context::run_graph(const std::vector<Dispatch>& ds, size_t count) {
@@ -7905,7 +7991,7 @@ index 73e1762..a37122d 100644
      Recorded r = record_graph(ds, count);
      submit(r);
      return wait(r);
-@@ -2332,6 +2784,14 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+@@ -2332,6 +2787,14 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
      bi.flags = VK_COMMAND_BUFFER_USAGE_ONE_TIME_SUBMIT_BIT;
      vkBeginCommandBuffer(cb, &bi);
  
@@ -7920,7 +8006,7 @@ index 73e1762..a37122d 100644
      // STRATA_VK_TIME_GRAPH: one TOP_OF_PIPE stamp before the first dispatch
      // plus a COMPUTE_SHADER stamp after each; durations attribute to the
      // pipeline name after the fence.
-@@ -2365,6 +2825,11 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+@@ -2365,6 +2828,11 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
              fatal("run_graph", "dispatch of unbound pipeline: " +
                                (d.p ? d.p->name : std::string("(null)")));
          require_fit(d);
@@ -7932,7 +8018,7 @@ index 73e1762..a37122d 100644
          PipelineImpl* p = (PipelineImpl*)d.p->handle;
          if (d.barrier && k) {
              VkMemoryBarrier mb{VK_STRUCTURE_TYPE_MEMORY_BARRIER};
-@@ -2473,13 +2938,20 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+@@ -2473,13 +2941,20 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
                  key.append((const char*)&wrs[q].descriptorCount, sizeof(uint32_t));
              }
              key.append((const char*)infos.data(), infos.size() * sizeof(VkDescriptorBufferInfo));
@@ -7958,7 +8044,7 @@ index 73e1762..a37122d 100644
              vkCmdBindDescriptorSets(cb, VK_PIPELINE_BIND_POINT_COMPUTE, p->layout, 0, 1,
                                      &dset, 0, nullptr);
          }
-@@ -2493,14 +2965,23 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
+@@ -2493,14 +2968,23 @@ Context::Recorded Context::record_graph(const std::vector<Dispatch>& ds, size_t
          if (filltest) {
              for (const Arg& a : d.args)
                  if (a.buf) {
@@ -7986,7 +8072,7 @@ index 73e1762..a37122d 100644
          else
              vkCmdDispatch(cb, d.grid[0], d.grid[1], d.grid[2]);
          // COMPUTE_SHADER stamp after each dispatch: waits for this dispatch to
-@@ -2538,10 +3019,57 @@ void Context::submit(Recorded& r) {
+@@ -2538,10 +3022,57 @@ void Context::submit(Recorded& r) {
      ++i.tapes_in_flight;
  }
  
@@ -8046,7 +8132,7 @@ index 73e1762..a37122d 100644
      vkWaitForFences(i.dev, 1, &fence, VK_TRUE, UINT64_MAX);
      --i.tapes_in_flight;
      const double gpu = now_s() - r.t_submit;  // wall-time stand-in until timestamp queries land
-@@ -2552,9 +3080,13 @@ double Context::wait(Recorded& r) {
+@@ -2552,9 +3083,13 @@ double Context::wait(Recorded& r) {
                                ts.size() * sizeof(uint64_t), ts.data(),
                                sizeof(uint64_t), VK_QUERY_RESULT_64_BIT);
          const double period = i.props.limits.timestampPeriod;
@@ -8061,7 +8147,7 @@ index 73e1762..a37122d 100644
          }
      }
      vkDestroyFence(i.dev, fence, nullptr);
-@@ -2563,6 +3095,31 @@ double Context::wait(Recorded& r) {
+@@ -2563,6 +3098,31 @@ double Context::wait(Recorded& r) {
      return gpu;
  }
  
