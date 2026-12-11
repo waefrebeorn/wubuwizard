@@ -4069,3 +4069,8 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - GGUF adapter now reports section1_len() + read_section1_span(dst): arena sized from the hint and filled in one par_memcpy pass (0.13s cum). Non-GGUF sources keep the vector path (SIZE_MAX sentinel).
 - Bit-exact: bench512 fp golden, suffix_edit/code IDENTICAL.
 - Load waterfall now: sec1 ingest 0.13, expert loop 0.36, wraps ~0.55 (sec1 staged 0.41 dominant), D2D tail ~0.2, loaded 1.24s total.
+
+## 2026-12-10 WAKEUP #70: D2D poll moved behind runner init; prefault wash reverted
+- Expert-region prefault probed two ways: joined par_touch (loop 0.36->0.24s but total worse, join serializes) and frontier-gated single thread (wash: one thread cannot outrun 16 writers). Both reverted; par_touch zero-writes make unjoined overlap unsafe (#51 class).
+- Pool D2D completion poll moved from load-end to backend init after runner_.init: D2D (0.19s) now overlaps load tail + runner-init CPU; waited only 0.031s at poll. Nothing reads pool_buf_ before first forward (verified by code read + battery). Init-done total ~1.38s -> ~1.23s.
+- Load waterfall now: sec1 ingest 0.13, expert loop 0.36, wraps 0.55, tables+D2D-overlap, runner init 0.14-0.18. Loaded print 1.05s (excludes D2D tail by design now).

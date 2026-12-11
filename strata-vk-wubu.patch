@@ -2285,7 +2285,7 @@ index 0000000..e05073d
 +} // namespace nb_detail
 +} // namespace ink2
 diff --git a/engine/src/inkling2/vulkan/ink_vk_backend.cpp b/engine/src/inkling2/vulkan/ink_vk_backend.cpp
-index 0fadd77..1dbb293 100644
+index 0fadd77..c706251 100644
 --- a/engine/src/inkling2/vulkan/ink_vk_backend.cpp
 +++ b/engine/src/inkling2/vulkan/ink_vk_backend.cpp
 @@ -5,6 +5,7 @@
@@ -2365,16 +2365,17 @@ index 0fadd77..1dbb293 100644
          const int par = std::max(1, std::min(64, opts.parallel));
          // Probe M5 Max config early to size batch_cap for chunk=8192 when STRATA_INK_M5MAX=1
          const auto m5_pre = ink_vk::M5MaxCfg::detect(cx_);
-@@ -357,6 +374,8 @@ public:
+@@ -357,6 +374,9 @@ public:
                  line += " - --kv fp16 was given, but the M5 Max fast set stores FP8 K/V (STRATA_INK_M5MAX=0 turns the set off)";
              fprintf(stderr, "%s\n", line.c_str());
          }
 +        if (ink_vk::vk_timing()) fprintf(stderr, "[ink_vk timing] runner init %.2fs (total %.2fs)\n", ink_vk::vk_now_s() - vk_t_model, ink_vk::vk_now_s() - vk_t0);
++        mod_.wait_pool_xfer(cx_);  // wakeup #70: D2D overlapped runner init
 +        if (ink_vk::vk_timing()) { struct timespec ts; clock_gettime(CLOCK_MONOTONIC, &ts); fprintf(stderr, "[ink_vk timing] init done mono=%.2f\n", ts.tv_sec + ts.tv_nsec/1e9); }
          snaps_.resize((size_t)par);
          frnn_snaps_.resize((size_t)par);
          ckpts_.assign((size_t)par, PromptCkpt{});
-@@ -438,14 +457,14 @@ public:
+@@ -438,14 +458,14 @@ public:
                  runner_.commit_tree_path(slot, last_tree_anchor_, sub);
              } else if (runner_.use_dspark && !frnn_snaps_[slot].empty()) {
                  const size_t D = (size_t)mod_.man.c.hidden;
@@ -2391,7 +2392,7 @@ index 0fadd77..1dbb293 100644
          }
      }
  
-@@ -457,6 +476,9 @@ public:
+@@ -457,6 +477,9 @@ public:
          PromptCkpt& ck = ckpts_[slot];
          ck.valid = false;
          runner_.snapshot_slot(slot, ck.sconv);
@@ -2401,7 +2402,7 @@ index 0fadd77..1dbb293 100644
          ck.swa_k.resize((size_t)c.n_visits);
          ck.swa_v.resize((size_t)c.n_visits);
          for (int v = 0; v < c.n_visits; ++v) {
-@@ -465,8 +487,15 @@ public:
+@@ -465,8 +488,15 @@ public:
              const size_t nb = std::min<size_t>((size_t)seq_len, stride) * row * eb;
              ck.swa_k[v].resize(nb);
              ck.swa_v[v].resize(nb);
@@ -2419,7 +2420,7 @@ index 0fadd77..1dbb293 100644
          }
          for (int l = 0; l < 3; ++l) { ck.dsp_k[l].clear(); ck.dsp_v[l].clear(); }
          ck.frnn.clear();
-@@ -475,18 +504,30 @@ public:
+@@ -475,18 +505,30 @@ public:
          }
          if (runner_.use_dspark) {
              const size_t D = (size_t)c.hidden;
@@ -2454,7 +2455,7 @@ index 0fadd77..1dbb293 100644
          ck.seq_len = seq_len;
          ck.valid = true;
          return true;
-@@ -500,25 +541,45 @@ public:
+@@ -500,25 +542,45 @@ public:
          const size_t row = (size_t)c.n_kv * (size_t)c.head_dim;
          const size_t eb = runner_.kv_is_fp8 ? 1ul : 2ul;
          runner_.restore_slot(slot, ck.sconv);
@@ -2505,7 +2506,7 @@ index 0fadd77..1dbb293 100644
          snapshot_slot(slot);
          if (last_ver_slot_ == slot) last_ver_slot_ = -1;
          if (last_tree_slot_ == slot) last_tree_slot_ = -1;
-@@ -734,6 +795,7 @@ public:
+@@ -734,6 +796,7 @@ public:
              st.slot_ids = {slot};
              st.pos = {anchor_pos};
              st.tok_ids = {anchor_tok};
@@ -2513,7 +2514,7 @@ index 0fadd77..1dbb293 100644
              st.capture_taps = true;
              st.compute_logits = true;
              int32_t tok = 0;
-@@ -1285,6 +1347,7 @@ private:
+@@ -1285,6 +1348,7 @@ private:
              st.slot_ids = {slot};
              st.pos = {anchor_pos};
              st.tok_ids = {anchor_tok};
@@ -2522,7 +2523,7 @@ index 0fadd77..1dbb293 100644
              st.compute_logits = true;
              int32_t tok = 0;
 diff --git a/engine/src/inkling2/vulkan/ink_vk_common.h b/engine/src/inkling2/vulkan/ink_vk_common.h
-index 994045e..b63d280 100644
+index 994045e..af51601 100644
 --- a/engine/src/inkling2/vulkan/ink_vk_common.h
 +++ b/engine/src/inkling2/vulkan/ink_vk_common.h
 @@ -60,7 +60,7 @@ inline bool gguf_type_has_vulkan_kernel(uint32_t t) noexcept {
@@ -2564,16 +2565,15 @@ index 994045e..b63d280 100644
      double t_load = 0.0;
  
      // Offsets into static_sconv_buf (in floats) per physical layer
-@@ -472,6 +488,8 @@ struct InkVulkanModel {
+@@ -472,6 +488,7 @@ struct InkVulkanModel {
  
          prepare_preoriented_tables(cx);
  
-+        wait_pool_xfer(cx, t0);
 +
          const size_t max_buf = cx.max_buffer_length();
          t_load = vk::now_s() - t0;
          fprintf(stderr,
-@@ -485,76 +503,270 @@ struct InkVulkanModel {
+@@ -485,76 +502,272 @@ struct InkVulkanModel {
  
      // Wrap Section 1 and Section 4 as separate page-aligned zero-copy Vulkan buffers, splitting Section 4
      // into up to kMaxSec4Chunks buffers when Section 4 > maxBufferLength (fixes #6630 out-of-bounds sec4 read!).
@@ -2581,14 +2581,16 @@ index 994045e..b63d280 100644
 +    // Sec1 wrap on a side thread (wakeup #63): identical math to do_wraps
 +    // step 1. Runs while the main thread does the expert-plan CPU phase
 +    // (no Vulkan calls there), so Impl has a single writer at all times.
-+    // Poll the async pool D2D fill (slot 7) to completion. Called at the
-+    // end of BOTH load paths (wakeup #65 fix: first cut landed in load()
-+    // only -- the GGUF path never polled).
-+    void wait_pool_xfer(vk::Context& cx, double t0) {
++    // Poll the async pool D2D fill (slot 7) to completion. Called by the
++    // backend after runner init (wakeup #70): D2D overlaps load-tail +
++    // runner-init CPU work; nothing reads the pool before first forward.
++    // (wakeup #65 fix: first cut polled only in load(), missing GGUF path.)
++    void wait_pool_xfer(vk::Context& cx) {
 +        if (!pool_xfer_pending_) return;
++        const double w0 = vk::now_s();
 +        while (!cx.xfer_event_set(7)) std::this_thread::yield();
 +        pool_xfer_pending_ = false;
-+        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] load: pool D2D complete %.2fs\n", vk::now_s() - t0);
++        if (std::getenv("STRATA_VK_TIMING")) fprintf(stderr, "[ink_vk timing] load: pool D2D waited %.3fs\n", vk::now_s() - w0);
 +    }
 +
 +    void early_sec1_wrap(vk::Context& cx) {
@@ -2892,7 +2894,7 @@ index 994045e..b63d280 100644
          // 3. Flatten each buffer's dl-wrap pieces into sec4_piece_bufs, then remap every
          //    expert's (body_off, chunk_idx) to (flat piece index, offset inside that piece).
          //    A bound descriptor element covers only ONE piece (~cap bytes), so an expert
-@@ -580,12 +792,21 @@ struct InkVulkanModel {
+@@ -580,12 +793,21 @@ struct InkVulkanModel {
                  piece_abs.push_back(ps);
              }
          }
@@ -2914,7 +2916,7 @@ index 994045e..b63d280 100644
          for (size_t gid = 0; gid < experts.size(); ++gid) {
              const uint64_t eb = (gid < exp_body_bytes.size()) ? exp_body_bytes[gid] : 0;
              if (eb == 0) {
-@@ -609,6 +830,92 @@ struct InkVulkanModel {
+@@ -609,6 +831,92 @@ struct InkVulkanModel {
                        std::to_string(abs_end) + ") does not fit any Vulkan sec4 piece";
                  return false;
              }
@@ -3007,7 +3009,7 @@ index 994045e..b63d280 100644
          }
          if (n_sec4_chunks > 1 || eff_max_buf < hw_max_buf) {
              fprintf(stderr,
-@@ -619,6 +926,120 @@ struct InkVulkanModel {
+@@ -619,6 +927,120 @@ struct InkVulkanModel {
          return true;
      }
  
@@ -3128,7 +3130,7 @@ index 994045e..b63d280 100644
  #ifdef INK_VK_WITH_MODEL_FILE
      // Unified Apple Silicon Vulkan loader for Community/Unsloth .gguf and Official HF .safetensors via InkModelFile.
      // Streams & transcodes GGUF_RAW experts into anonymous page-aligned Unified Memory (zero temp files on disk!).
-@@ -700,10 +1121,21 @@ struct InkVulkanModel {
+@@ -700,10 +1122,21 @@ struct InkVulkanModel {
  
          // 2. Read Section 1 (Trunk + DSpark) and plan native lossless GGUF_RAW or transcoded S_K expert layout
          std::vector<uint8_t> sec1;
@@ -3152,7 +3154,7 @@ index 994045e..b63d280 100644
          const auto& raw_dir = mf.expert_directory();
          std::vector<strata::artifact::StrataExpertEntry> adj_dir;
          ink2::transcode::plan_transcoded_expert_directory(mf, adj_dir);
-@@ -721,13 +1153,28 @@ struct InkVulkanModel {
+@@ -721,13 +1154,28 @@ struct InkVulkanModel {
              dir_idx_by_gid[gid] = i;
  
              bool native_ok = false;
@@ -3182,7 +3184,7 @@ index 994045e..b63d280 100644
                  }
              }
              const auto& ent = native_ok ? raw_dir[i] : adj_dir[i];
-@@ -737,8 +1184,8 @@ struct InkVulkanModel {
+@@ -737,8 +1185,8 @@ struct InkVulkanModel {
              experts[gid] = InkExpertDev{
                  cur_exp_off,
                  ent.dn_offset,
@@ -3193,7 +3195,7 @@ index 994045e..b63d280 100644
                  0,
              };
              cur_exp_off += ((uint64_t)ent.body_bytes + 63ull) & ~63ull;
-@@ -748,7 +1195,7 @@ struct InkVulkanModel {
+@@ -748,7 +1196,7 @@ struct InkVulkanModel {
          // 3. Allocate single page-aligned anonymous Unified Memory arena (zero temp files on disk!)
          const size_t pg = 16384;
          sec1_off = 0;
@@ -3202,7 +3204,7 @@ index 994045e..b63d280 100644
          sec4_off = ((sec1_bytes + pg - 1) / pg) * pg;
          sec4_bytes = cur_exp_off;
          fsize = sec4_off + sec4_bytes;
-@@ -761,21 +1208,48 @@ struct InkVulkanModel {
+@@ -761,21 +1209,48 @@ struct InkVulkanModel {
              return false;
          }
          base = static_cast<uint8_t*>(m);
@@ -3253,7 +3255,7 @@ index 994045e..b63d280 100644
                  if (!mf.read_expert_body(di, body, lerr)) return false;
              } else {
                  if (!ink2::transcode::read_or_transcode_expert(mf, di, body, dn_off, gu_code, dn_code, lerr)) {
-@@ -786,21 +1260,48 @@ struct InkVulkanModel {
+@@ -786,17 +1261,43 @@ struct InkVulkanModel {
                  lerr = "expert body exceeded planned arena slot";
                  return false;
              }
@@ -3298,11 +3300,6 @@ index 994045e..b63d280 100644
  
          expert_dev_buf = cx.alloc_device(experts.size() * sizeof(InkExpertDev));
          cx.transfer({vk::Context::write(expert_dev_buf, 0, experts.data(), experts.size() * sizeof(InkExpertDev))});
-         prepare_preoriented_tables(cx);
-+        wait_pool_xfer(cx, t0);
- 
-         const size_t max_buf = cx.max_buffer_length();
-         t_load = vk::now_s() - t0;
 diff --git a/engine/src/inkling2/vulkan/ink_vk_runner.h b/engine/src/inkling2/vulkan/ink_vk_runner.h
 index 9e4584d..5928623 100644
 --- a/engine/src/inkling2/vulkan/ink_vk_runner.h
