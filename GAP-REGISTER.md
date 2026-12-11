@@ -3840,3 +3840,17 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   (slower), CM2 callbacks (no rate premise). Open only on
   driver/glslang change: retest /tmp/cm2pe_wg.comp (per-element
   scaling) + /tmp/icmtoy2.comp (classic int8 dynamic offsets).
+
+## 2026-12-10 WAKEUP #41: REG+DNSH thresholds lowered to M>=32
+- Probe: REG at M=64: 62.7->74.6 ppts; M=32: 60.7->67.7 (REG alone);
+  DNSH adds at 64 (74.6->78.0) and 32 (combined default 69.7).
+  M=16: wash (55.1 situ vs 55.5 REG, 56.0 REG+DNSH) -- gate stays
+  above 16; M<=8 decode REG already rejected (#37).
+- Both gates now M>=32 default-on (was kMoePfMinM=128). Verified:
+  p32 69.7, p64 78.0, p512 unchanged 78.3 fp `dcdceeec...`,
+  escapes restore situ (p64 62.8). fp at p32/p64 = Q8 class
+  (differs from situ fp; same class REG already default-on at
+  M>=128 since #39, dump147 argmax 146/147).
+- Trunk scalar kernels (bf16_mm/f32_mm) read: compute-bound
+  (256 FMA/thread vs ~12 staging loads) -- vec4-staging variants
+  would wash like ctrl_gf_64; not attempted.
