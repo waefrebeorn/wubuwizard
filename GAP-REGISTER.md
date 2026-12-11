@@ -3980,3 +3980,8 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - ~Context stamps: idle+save 0.01s, pipes+mods 0.01s, bufs+device cumulative 0.55s. Parallel destroy loops (pipes+118 bufs+681) measured WASH (reverted): the 0.55s is vkDestroyDevice vkDestroyInstance driver teardown, not object destroys.
 - STRATA_VK_FAST_EXIT=1 (opt-in): finish() wrapper on all cmd_* dispatch returns -- fflush + _exit(rc), OS reclaims. Measured gen1 wall 6.98s -> 5.61s. Default off (graceful teardown; serve/CUDA unaffected).
 - Verified: bench512 fp dcdceeec... prefill 84.x; suffix-edit IDENTICAL True.
+
+## 2026-12-10 WAKEUP #53: parallel dl-wrap uploads WASH (reverted); wraps are PCIe/alloc-bound
+- Wakeup #49-52 left wraps at ~1.96s wall (overlapped with pool copy). Read of wrap(): this box takes the dl_first DEVICE_LOCAL staged path (host-import unavailable for big wraps): sec1 3.3GB whole + sec4 4GB attempt fails watermark -> 512MB grid retry (8x554MB). Upload loop was serial per-64MB submit+wait.
+- Parallel slice uploads built (pre-allocated per-thread staging/cmd/fence slots, disjoint ranges, one queue; STRATA_INGEST_THREADS=1 escape): wraps stamp 1.96->1.87s, wrap buffers 3.19->3.09s -- ~5%, near variance. REVERTED (complexity/thread-safety surface not justified). Conclusion: wraps wall is PCIe transfer (~16GB moved incl. pool) + allocs, not submit latency. Reopen only if PCIe link widens.
+- Startup budget now: manifest 0.6 + ctx 0.14 (warm) + load 3.1 (sec1 ingest 0.59 cum, expert memcpy cum 1.22, wraps+pool overlapped wall 1.87) + runner init ~0.7 + teardown 0.55 (STRATA_VK_FAST_EXIT opt-in). Gen1 wall ~5.6-7.0s depending on fast-exit/driver warmth.
