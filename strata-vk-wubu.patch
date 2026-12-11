@@ -8610,6 +8610,39 @@ diff --git a/engine/vulkan/shaders/q4/f32_mv.spv b/engine/vulkan/shaders/q4/f32_
 new file mode 100644
 index 0000000..80f9ef1
 Binary files /dev/null and b/engine/vulkan/shaders/q4/f32_mv.spv differ
+diff --git a/engine/vulkan/shaders/q4/gather_rows.comp b/engine/vulkan/shaders/q4/gather_rows.comp
+new file mode 100644
+index 0000000..0b71463
+--- /dev/null
++++ b/engine/vulkan/shaders/q4/gather_rows.comp
+@@ -0,0 +1,23 @@
++// gather_rows.comp - DST[p] = SRC[p / per] row copy (prefill expert gather).
++// One thread per vec4 element. Push {n (row elems), per (rows per src row)}.
++// Buffers: SRC f32, DST f32.
++#version 450
++
++layout(local_size_x = 256) in;
++
++layout(set = 0, binding = 0) readonly buffer SRC { float s[]; };
++layout(set = 0, binding = 1) writeonly buffer DST { float d[]; };
++
++layout(push_constant) uniform PC { uint n; uint per; } pc;
++
++void main() {
++    const uint i4 = gl_GlobalInvocationID.x;   // vec4 index within row
++    const uint p = gl_WorkGroupID.y;           // dst row
++    if (i4 * 4u >= pc.n) return;
++    const vec4 v = vec4(s[(p / pc.per) * pc.n + i4 * 4u], s[(p / pc.per) * pc.n + i4 * 4u + 1u],
++                        s[(p / pc.per) * pc.n + i4 * 4u + 2u], s[(p / pc.per) * pc.n + i4 * 4u + 3u]);
++    d[p * pc.n + i4 * 4u] = v.x;
++    d[p * pc.n + i4 * 4u + 1u] = v.y;
++    d[p * pc.n + i4 * 4u + 2u] = v.z;
++    d[p * pc.n + i4 * 4u + 3u] = v.w;
++}
+diff --git a/engine/vulkan/shaders/q4/gather_rows.spv b/engine/vulkan/shaders/q4/gather_rows.spv
+new file mode 100644
+index 0000000..6022327
+Binary files /dev/null and b/engine/vulkan/shaders/q4/gather_rows.spv differ
 diff --git a/engine/vulkan/shaders/q4/gdn_norm_gate.comp b/engine/vulkan/shaders/q4/gdn_norm_gate.comp
 new file mode 100644
 index 0000000..c9b24f6
@@ -10515,10 +10548,10 @@ index 0000000..e2d6263
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq4nl_embed.spv differ
 diff --git a/engine/vulkan/shaders/q4/kv_store.comp b/engine/vulkan/shaders/q4/kv_store.comp
 new file mode 100644
-index 0000000..0daba2c
+index 0000000..8b70965
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/kv_store.comp
-@@ -0,0 +1,22 @@
+@@ -0,0 +1,24 @@
 +// kv_store.comp - scatter current K/V vectors into the KV cache at pos.
 +// Cache layout [cap][n_kv][hd]. Thread per (kv, i). Buffers: KCUR f32
 +// [n_kv][hd], VCUR f32, KCACHE f32 in/out, VCACHE f32 in/out.
@@ -10535,15 +10568,17 @@ index 0000000..0daba2c
 +layout(push_constant) uniform PC { uint n_kv; uint hd; uint pos; } pc;
 +
 +void main() {
-+    const uint idx = gl_GlobalInvocationID.x;
-+    if (idx >= pc.n_kv * pc.hd) return;
-+    const uint dst = pc.pos * pc.n_kv * pc.hd + idx;
-+    kcache[dst] = kc_[idx];
-+    vcache[dst] = vc_[idx];
++    const uint lid = gl_GlobalInvocationID.x;
++    if (lid >= pc.n_kv * pc.hd) return;
++    const uint tok = gl_WorkGroupID.z;  // batched prefill (decode: grid.z=1)
++    const uint src = tok * pc.n_kv * pc.hd + lid;
++    const uint dst = (pc.pos + tok) * pc.n_kv * pc.hd + lid;
++    kcache[dst] = kc_[src];
++    vcache[dst] = vc_[src];
 +}
 diff --git a/engine/vulkan/shaders/q4/kv_store.spv b/engine/vulkan/shaders/q4/kv_store.spv
 new file mode 100644
-index 0000000..8e37e12
+index 0000000..61a66b5
 Binary files /dev/null and b/engine/vulkan/shaders/q4/kv_store.spv differ
 diff --git a/engine/vulkan/shaders/q4/moe_route.comp b/engine/vulkan/shaders/q4/moe_route.comp
 new file mode 100644
@@ -11558,10 +11593,10 @@ index 0000000..cc3871d
 Binary files /dev/null and b/engine/vulkan/shaders/q4/q8_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/qsa_attn.comp b/engine/vulkan/shaders/q4/qsa_attn.comp
 new file mode 100644
-index 0000000..6804808
+index 0000000..ba0d8f2
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/qsa_attn.comp
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,94 @@
 +// qsa_attn.comp - QSA decode attention for one query token (online softmax).
 +// One workgroup (256 threads = hd) per query head. KV cache layout:
 +// K/V [cap][n_kv][hd] (position-major, matches wubu_q4_attn_cache_t).
@@ -11609,20 +11644,22 @@ index 0000000..6804808
 +
 +void main() {
 +    const uint h = gl_WorkGroupID.x;
++    const uint tok = gl_WorkGroupID.y;  // batched prefill: one WG per (head,token); causal pos=pos0+tok
++    const uint p = pc.pos + tok;
 +    const uint tid = gl_LocalInvocationIndex;
 +    const uint group = pc.n_head / pc.n_kv;
 +    const uint kvi = h / group;
-+    const uint qoff = h * pc.hd;
++    const uint qoff = tok * pc.n_head * pc.hd + h * pc.hd;
 +    const uint kvstride = pc.n_kv * pc.hd;
 +
 +    float acc = 0.0;
 +    if (tid == 0u) { sblk[0] = -1e30; sblk[1] = 0.0; }
 +    barrier();
 +
-+    for (uint base = 0u; base <= pc.pos; base += 256u) {
++    for (uint base = 0u; base <= p; base += 256u) {
 +        const uint j = base + tid;
 +        float s = -1e30;
-+        if (j <= pc.pos) {
++        if (j <= p) {
 +            float d = 0.0;
 +            const uint koff = j * kvstride + kvi * pc.hd;
 +            for (uint i = 0u; i < pc.hd; ++i) d += q[qoff + i] * kc[koff + i];
@@ -11634,16 +11671,16 @@ index 0000000..6804808
 +        const float m_new = sblk[2];
 +        const float f = exp(sblk[0] - m_new);
 +        acc *= f;
-+        float p = (j <= pc.pos) ? exp(s - m_new) : 0.0;
-+        pval[tid] = p;
++        float pv = (j <= p) ? exp(s - m_new) : 0.0;
++        pval[tid] = pv;
 +        barrier();
-+        const float bsum = tree_sum(p);
++        const float bsum = tree_sum(pv);
 +        if (tid == 0u) {
 +            sblk[1] = sblk[1] * f + bsum;
 +            sblk[0] = m_new;
 +        }
 +        barrier();
-+        const uint nblk = min(256u, pc.pos + 1u - base);
++        const uint nblk = min(256u, p + 1u - base);
 +        for (uint jj = 0u; jj < nblk; ++jj) {
 +            acc += pval[jj] * vc[(base + jj) * kvstride + kvi * pc.hd + tid];
 +        }
@@ -11656,11 +11693,11 @@ index 0000000..6804808
 +}
 diff --git a/engine/vulkan/shaders/q4/qsa_attn.spv b/engine/vulkan/shaders/q4/qsa_attn.spv
 new file mode 100644
-index 0000000..929095f
+index 0000000..5ce1731
 Binary files /dev/null and b/engine/vulkan/shaders/q4/qsa_attn.spv differ
 diff --git a/engine/vulkan/shaders/q4/qsa_rope_norm.comp b/engine/vulkan/shaders/q4/qsa_rope_norm.comp
 new file mode 100644
-index 0000000..a4e726d
+index 0000000..a398ff6
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/qsa_rope_norm.comp
 @@ -0,0 +1,49 @@
@@ -11687,7 +11724,7 @@ index 0000000..a4e726d
 +void main() {
 +    const uint h = gl_WorkGroupID.x;
 +    const uint tid = gl_LocalInvocationIndex;
-+    const uint off = h * pc.hd;
++    const uint off = gl_WorkGroupID.z * pc.heads * pc.hd + h * pc.hd;  // token=WG.z, pos=pos0+tok (decode grid.z=1)
 +    float val = v[off + tid];
 +    float ss = val * val;
 +    red[tid] = ss;
@@ -11703,7 +11740,7 @@ index 0000000..a4e726d
 +    const uint np = pc.rope_dim / 2u;
 +    if (tid < np) {
 +        float theta = pow(pc.base, -float(tid) / float(np));
-+        float ang = float(pc.pos) * theta;
++        float ang = float(pc.pos + gl_WorkGroupID.z) * theta;
 +        float c = cos(ang), s = sin(ang);
 +        float a = buf[tid];
 +        float b = buf[tid + np];
@@ -11715,14 +11752,14 @@ index 0000000..a4e726d
 +}
 diff --git a/engine/vulkan/shaders/q4/qsa_rope_norm.spv b/engine/vulkan/shaders/q4/qsa_rope_norm.spv
 new file mode 100644
-index 0000000..6c03483
+index 0000000..71a4b2a
 Binary files /dev/null and b/engine/vulkan/shaders/q4/qsa_rope_norm.spv differ
 diff --git a/engine/vulkan/shaders/q4/qsa_split.comp b/engine/vulkan/shaders/q4/qsa_split.comp
 new file mode 100644
-index 0000000..7aafacb
+index 0000000..001d86b
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/qsa_split.comp
-@@ -0,0 +1,22 @@
+@@ -0,0 +1,24 @@
 +// qsa_split.comp - deinterleave attn_q output: per head, first hd = q,
 +// second hd = gate. QG f32 [n_head][2*hd] -> Q f32 [n_head][hd], GT same.
 +// Thread per element of Q. Buffers: QG in, Q out, GT out. Push {n_head, hd}.
@@ -11737,17 +11774,19 @@ index 0000000..7aafacb
 +layout(push_constant) uniform PC { uint n_head; uint hd; } pc;
 +
 +void main() {
-+    const uint idx = gl_GlobalInvocationID.x;
-+    if (idx >= pc.n_head * pc.hd) return;
-+    const uint h = idx / pc.hd;
-+    const uint i = idx - h * pc.hd;
-+    const uint base = h * 2u * pc.hd;
++    const uint lid = gl_GlobalInvocationID.x;
++    if (lid >= pc.n_head * pc.hd) return;
++    const uint tok = gl_WorkGroupID.z;  // batched prefill (decode: grid.z=1)
++    const uint idx = tok * pc.n_head * pc.hd + lid;
++    const uint h = lid / pc.hd;
++    const uint i = lid - h * pc.hd;
++    const uint base = tok * pc.n_head * 2u * pc.hd + h * 2u * pc.hd;
 +    q[idx] = qg[base + i];
 +    gt[idx] = qg[base + pc.hd + i];
 +}
 diff --git a/engine/vulkan/shaders/q4/qsa_split.spv b/engine/vulkan/shaders/q4/qsa_split.spv
 new file mode 100644
-index 0000000..985f7b5
+index 0000000..85c9d16
 Binary files /dev/null and b/engine/vulkan/shaders/q4/qsa_split.spv differ
 diff --git a/engine/vulkan/shaders/q4/silu_mul.comp b/engine/vulkan/shaders/q4/silu_mul.comp
 new file mode 100644
@@ -12025,10 +12064,10 @@ index 0000000..7d08eff
 +}  // namespace q4gguf
 diff --git a/engine/vulkan/src/q4_runner.cpp b/engine/vulkan/src/q4_runner.cpp
 new file mode 100644
-index 0000000..2accb8e
+index 0000000..2b5e33e
 --- /dev/null
 +++ b/engine/vulkan/src/q4_runner.cpp
-@@ -0,0 +1,975 @@
+@@ -0,0 +1,1005 @@
 +// q4_runner.cpp - tape order per wubu_qwen4_layer.c:
 +//   embed broadcast -> [PLE if L1] -> per layer:
 +//     hc_mix(attn) -> GDN block | QSA block -> hc_combine(attn inject)
@@ -12185,13 +12224,13 @@ index 0000000..2accb8e
 +                           "gdn_prep_l2.comp", "gdn_step.comp", "gdn_norm_gate.comp", "qsa_rope_norm.comp",
 +                           "qsa_split.comp", "qsa_attn.comp", "kv_store.comp", "moe_route.comp", "silu_mul.comp",
 +                           "wacc.comp", "dot1_sig.comp", "ple_gate.comp", "ple_bcast.comp", "ple_conv.comp", "f32_mv.comp",
-+                           "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp"});
++                           "q8_act.comp", "q4k_gemm.comp", "q8_gemm.comp", "q6_gemm.comp", "gather_rows.comp"});
 +    const char* names[] = {"q4k_mv", "q6k_mv", "q8_0_mv", "iq2xxs_mv", "iq2xs_mv", "iq2s_mv", "iq3xxs_mv",
 +                           "bf16_mv", "iq4nl_embed", "q5k_logits", "argmax_reduce", "hc_norm_gamma",
 +                           "hc_silu_split", "hc_mix_collapse", "hc_combine", "gdn_prep_conv", "gdn_prep_shift",
 +                           "gdn_prep_l2", "gdn_step", "gdn_norm_gate", "qsa_rope_norm", "qsa_split", "qsa_attn",
 +                           "kv_store", "moe_route", "silu_mul", "wacc", "dot1_sig", "ple_gate", "ple_bcast", "ple_conv", "f32_mv",
-+                           "q8_act", "q4k_gemm", "q8_gemm", "q6_gemm"};
++                           "q8_act", "q4k_gemm", "q8_gemm", "q6_gemm", "gather_rows"};
 +    for (auto* n : names) pipe[n] = ctx.pipeline(lib, n);
 +
 +    auto A = [&](size_t floats) { return ctx.alloc(floats * 4); };
@@ -12697,6 +12736,7 @@ index 0000000..2accb8e
 +
 +int Runner::prefill(const int32_t* toks, int M_) {
 +    flushsync();
++    static auto pf_t0 = std::chrono::steady_clock::now(); pf_t0 = std::chrono::steady_clock::now();
 +    const uint32_t M = (uint32_t)M_;
 +    const uint32_t pos0 = pos;
 +    auto A = [&](size_t floats) { return ctx.alloc(floats * 4); };
@@ -12717,7 +12757,9 @@ index 0000000..2accb8e
 +        std::memset(pf_A.ptr, 0, pf_A.bytes);
 +        std::memset(pf_SX.ptr, 0, pf_SX.bytes);
 +        std::memset(pf_SUM.ptr, 0, pf_SUM.bytes);
-+        pf_expg = ctx.alloc(1); pf_expu = ctx.alloc(1); pf_expd = ctx.alloc(1);
++        for (int i = 0; i < 2; ++i) {  // double-buffered expert staging (leg51): max tensor sizes
++            pf_expg[i] = ctx.alloc(192 << 20); pf_expu[i] = ctx.alloc(192 << 20); pf_expd[i] = ctx.alloc(128 << 20);
++        }
 +        pf_BSCR = ctx.alloc((size_t)384 * ((Mp + 63) / 64) * 2048);  // max gx (12288-wide qkvz) pre-sized
 +        pf_bscr_cap = pf_BSCR.bytes;
 +        pf_M = M;
@@ -12747,7 +12789,31 @@ index 0000000..2accb8e
 +        }
 +    }
 +
++    double pf_sub[6] = {0,0,0,0,0,0};
++    double pf_attn_s = 0, pf_ffn_s = 0, pf_exp_s = 0; auto pf_mark = std::chrono::steady_clock::now();
++    auto pf_mark2 = [&](int k){ auto nw = std::chrono::steady_clock::now(); pf_sub[k] += std::chrono::duration<double>(nw - pf_mark).count(); pf_mark = nw; };
++    // Double-buffered expert staging (leg51): stage layer il+1 right after
++    // layer il's attn segment is submitted (GPU busy), parity sets alternate.
++    // Reuse safety: per-layer route flushsync drains GPU before experts of
++    // layer il read set[il%2]; staging set[(il+1)%2] touches only the set
++    // last read by layer il-1 (already drained).
++    auto stage_layer = [&](int lay, int set) {
++        auto t0 = std::chrono::steady_clock::now();
++        const q4gguf::Tensor* tg = T(blk(lay, "ffn_gate_exps.weight"));
++        const q4gguf::Tensor* tu = T(blk(lay, "ffn_up_exps.weight"));
++        const q4gguf::Tensor* td = T(blk(lay, "ffn_down_exps.weight"));
++        std::memcpy(pf_expg[set].ptr, (const uint8_t*)shard_base[tg->shard] + tg->file_off, tg->nbytes);
++        std::memcpy(pf_expu[set].ptr, (const uint8_t*)shard_base[tu->shard] + tu->file_off, tu->nbytes);
++        std::memcpy(pf_expd[set].ptr, (const uint8_t*)shard_base[td->shard] + td->file_off, td->nbytes);
++        if (std::getenv("Q4RUN_PROFILE")) prof_stage_s += std::chrono::duration<double>(std::chrono::steady_clock::now() - t0).count();
++    };
++    if (nlay > 0) stage_layer(0, 0);
 +    for (int il = 0; il < nlay; ++il) {
++        if (std::getenv("PF_PHASE") && il % 10 == 0) {
++            double el = std::chrono::duration<double>(std::chrono::steady_clock::now() - pf_t0).count();
++            std::fprintf(stderr, "pfphase il=%d wall=%.2f stage=%.2f rec=%.2f sub=%.2f wait=%.2f attn=%.2f exp=%.2f\n",
++                         il, el, prof_stage_s, prof_rec_s, prof_sub_s, prof_wait_s, pf_attn_s, pf_exp_s);
++        }
 +        const bool is_attn = (il % 4 == 3);
 +        if (il == 1 && !std::getenv("Q4RUN_NOPLE")) {
 +            static const uint64_t MULT[3] = {23703573157769ULL, 20109073645365ULL, 8052911324071ULL};
@@ -12902,16 +12968,20 @@ index 0000000..2accb8e
 +                      vk::Arg::V(NE), vk::Arg::V(HC), vk::Arg::V(HC * NE)};
 +            d.grid[0] = (HID + 255) / 256; d.grid[2] = M; d.tg[0] = 256; run1(d); }
 +        flush();
++        if (il + 1 < nlay) { drain_except_last(); stage_layer(il + 1, (il + 1) % 2); }  // overlap staging w/ GPU (leg51)
 +
++        if (std::getenv("PF_PHASE")) { auto nw = std::chrono::steady_clock::now(); pf_attn_s += std::chrono::duration<double>(nw - pf_mark).count(); pf_mark = nw; }
 +        // ---- ffn half ----
 +        hc_mix_b(blk(il, "hc_ffn_norm.weight"), blk(il, "hc_ffn_down_inject.weight"),
 +                 blk(il, "hc_ffn_up.weight"), false, M);
 +        const q4gguf::Tensor* tr = T(blk(il, "ffn_gate_inp.weight"));
 +        gemm_b(DW(blk(il, "ffn_gate_inp.weight")), tr->type, pf_mixed, pf_logits, NE, NEXP, 1.0f, 0, 0, 0, M);
++        if (std::getenv("PF_PHASE")) pf_mark2(1);
 +        {   vk::Dispatch d; d.p = &pipe["moe_route"];
 +            d.args = {vk::Arg::B(pf_logits), vk::Arg::B(pf_idx), vk::Arg::B(pf_wsel), vk::Arg::V(NEXP), vk::Arg::V(KUSE)};
 +            d.grid[0] = 1; d.grid[2] = M; d.tg[0] = 256; run1(d); }
 +        flushsync();  // host reads all idx/wsel; pf_block zeroed below on idle GPU
++        if (std::getenv("PF_PHASE")) pf_mark2(2);
 +        std::memset(pf_block.ptr, 0, (size_t)M * NE * 4);
 +        const uint32_t* eidx = pf_idx.as<uint32_t>();
 +        {
@@ -12927,30 +12997,22 @@ index 0000000..2accb8e
 +            // gathered token rows; dn scattered into pf_ednall for batched wacc.
 +            // Segmented experts (leg47): stage whole expert tensors once per
 +            // layer, gather pick rows, ONE batched MMV per matmul (IDX segmented).
-+            if (pf_expg.bytes < tg_all->nbytes) { pf_expg = ctx.alloc(tg_all->nbytes); }
-+            if (pf_expu.bytes < tu_all->nbytes) { pf_expu = ctx.alloc(tu_all->nbytes); }
-+            if (pf_expd.bytes < td_all->nbytes) { pf_expd = ctx.alloc(td_all->nbytes); }
-+            auto stage_all = [&](vk::Buffer& dst, const q4gguf::Tensor* t) {
-+                std::memcpy(dst.ptr, (const uint8_t*)shard_base[t->shard] + t->file_off, t->nbytes);
-+            };
-+            stage_all(pf_expg, tg_all);
-+            stage_all(pf_expu, tu_all);
-+            stage_all(pf_expd, td_all);
-+            float* gx = pf_gx.as<float>();
-+            const float* mx = pf_mixed.as<float>();
-+            for (uint32_t pp = 0; pp < M * KUSE; ++pp)
-+                std::memcpy(gx + (size_t)pp * NE, mx + (size_t)(pp / KUSE) * NE, NE * 4);
 +            const uint32_t NP = M * KUSE;
-+            gemv_x(pf_expg, pf_gx, pf_egu, tg_all->type, NE, FF, NP, (uint32_t)ebg, NE, 0, 0, &pf_idx);
-+            gemv_x(pf_expu, pf_gx, pf_euu, tu_all->type, NE, FF, NP, (uint32_t)ebu, NE, 0, 0, &pf_idx);
++            {   vk::Dispatch d; d.p = &pipe["gather_rows"];  // GPU gather (leg51): host memcpy of BAR buffers measured 291ms/layer
++                d.args = {vk::Arg::B(pf_mixed), vk::Arg::B(pf_gx), vk::Arg::V(NE), vk::Arg::V(KUSE)};
++                d.grid[0] = (NE / 4 + 255) / 256; d.grid[1] = NP; d.tg[0] = 256; run1(d); }
++                        if (std::getenv("PF_PHASE")) pf_mark2(3);
++            gemv_x(pf_expg[il % 2], pf_gx, pf_egu, tg_all->type, NE, FF, NP, (uint32_t)ebg, NE, 0, 0, &pf_idx);
++            gemv_x(pf_expu[il % 2], pf_gx, pf_euu, tu_all->type, NE, FF, NP, (uint32_t)ebu, NE, 0, 0, &pf_idx);
 +            {   vk::Dispatch d; d.p = &pipe["silu_mul"];
 +                d.args = {vk::Arg::B(pf_egu), vk::Arg::B(pf_euu), vk::Arg::V(FF * NP)};
 +                d.grid[0] = (FF * NP + 255) / 256; d.tg[0] = 256; run1(d); }
-+            gemv_x(pf_expd, pf_egu, pf_ednall, td_all->type, FF, NE, NP, (uint32_t)ebd, FF, 0, 0, &pf_idx);
++            gemv_x(pf_expd[il % 2], pf_egu, pf_ednall, td_all->type, FF, NE, NP, (uint32_t)ebd, FF, 0, 0, &pf_idx);
 +            {   vk::Dispatch d; d.p = &pipe["wacc"];
 +                d.args = {vk::Arg::B(pf_block), vk::Arg::B(pf_ednall), vk::Arg::B(pf_wsel), vk::Arg::V(NE), vk::Arg::V(KUSE)};
 +                d.grid[0] = (NE + 255) / 256; d.grid[2] = M; d.tg[0] = 256; run1(d); }
 +        }
++                if (std::getenv("PF_PHASE")) pf_mark2(4);
 +        {   // shared expert
 +            {   vk::Dispatch d; d.p = &pipe["dot1_sig"];
 +                d.args = {vk::Arg::B(DW(blk(il, "ffn_gate_inp_shexp.weight"))), vk::Arg::B(pf_mixed),
@@ -12974,6 +13036,7 @@ index 0000000..2accb8e
 +            d.args = {vk::Arg::B(pf_streams), vk::Arg::B(pf_block), vk::Arg::B(pf_inject),
 +                      vk::Arg::V(NE), vk::Arg::V(HC), vk::Arg::V(HC * NE)};
 +            d.grid[0] = (HID + 255) / 256; d.grid[2] = M; d.tg[0] = 256; run1(d); }
++        if (std::getenv("PF_PHASE")) { auto nw = std::chrono::steady_clock::now(); pf_exp_s += std::chrono::duration<double>(nw - pf_mark).count(); pf_mark = nw; }
 +        flush();
 +    }
 +
@@ -13000,16 +13063,22 @@ index 0000000..2accb8e
 +        flushsync();
 +        pf_argmax.push_back((int)outidx.as<uint32_t>()[0]);
 +    }
++    if (std::getenv("PF_PHASE"))
++        std::fprintf(stderr, "pfsub: ffnmix+router=%.2f routeSync+memset=%.2f gather=%.2f experts=%.2f shared+flush=%.2f\n",
++                     pf_sub[1], pf_sub[2], pf_sub[3], pf_sub[4], pf_exp_s);
++    if (std::getenv("Q4RUN_PROFILE"))
++        std::fprintf(stderr, "pfprofile: stage=%.2fs rec=%.2fs sub=%.2fs wait=%.2fs\n",
++                     prof_stage_s, prof_rec_s, prof_sub_s, prof_wait_s);
 +    return pf_argmax.empty() ? -1 : pf_argmax.back();
 +}
 +
 +}  // namespace q4run
 diff --git a/engine/vulkan/src/q4_runner.h b/engine/vulkan/src/q4_runner.h
 new file mode 100644
-index 0000000..5b77a61
+index 0000000..3f7d8c1
 --- /dev/null
 +++ b/engine/vulkan/src/q4_runner.h
-@@ -0,0 +1,128 @@
+@@ -0,0 +1,138 @@
 +// q4_runner.h - Qwen4 decode runner on vk_rt: dense-resident weights,
 +// per-token expert staging from mmap, sequential tape of the gated q4
 +// kernels (one ctx.run per dispatch; barrier-default). Geometry and layer
@@ -13096,7 +13165,7 @@ index 0000000..5b77a61
 +    // Prefill [M] token-major buffers (allocated lazily, grown to fit).
 +    vk::Buffer pf_streams, pf_xn, pf_gate, pf_loinj, pf_inject, pf_mixed, pf_block;
 +    vk::Buffer pf_gx;  // gathered pick rows for segmented experts [M*KUSE][NE]
-+    vk::Buffer pf_expg, pf_expu, pf_expd;  // whole-tensor expert staging (leg47)
++    vk::Buffer pf_expg[2], pf_expu[2], pf_expd[2];  // whole-tensor expert staging, double-buffered (leg47/51)
 +    vk::Buffer pf_qkvz, pf_qkv, pf_z, pf_y, pf_ba, pf_yo;
 +    vk::Buffer pf_qg, pf_qq, pf_gt, pf_k, pf_v, pf_attnout;
 +    vk::Buffer pf_logits, pf_idx, pf_wsel, pf_ednall, pf_egu, pf_euu, pf_edns, pf_sg, pf_ids, pf_emb, pf_egs;
@@ -13128,6 +13197,16 @@ index 0000000..5b77a61
 +        pending.clear();
 +    }
 +    void flushsync() { flush(); sync(); }
++    // Wait all pending segments except the most recent (keep GPU 1 segment ahead).
++    void drain_except_last() {
++        if (pending.size() <= 1) return;
++        size_t keep = pending.size() - 1;
++        for (size_t i = 0; i < keep; ++i) {
++            double s = ctx.wait(pending[i].r);
++            if (std::getenv("Q4RUN_PROFILE")) prof_wait_s += s;
++        }
++        pending.erase(pending.begin(), pending.begin() + keep);
++    }
 +    struct Pend { vk::Context::Recorded r; std::string label; uint64_t nd; };
 +    std::vector<Pend> pending;
 +    std::vector<vk::Dispatch> tape;
