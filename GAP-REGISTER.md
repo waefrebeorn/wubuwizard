@@ -4041,3 +4041,8 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 ## 2026-12-10 WAKEUP #64: async load paths stress-clean (7/7 fp + serve x2)
 - Race hunt for #62 AsyncOpen + #63 early_sec1_wrap + #50 wrap_thread: bench512 x5 default + x2 both-escapes -> fingerprint dcdceeecad81cc8c every run; suffix_edit IDENTICAL; serve GEN x2 -> canonical tokens both. Zombies 0 throughout.
 - No code change this wakeup (verification only).
+
+## 2026-12-10 WAKEUP #65: async D2D landed; early-sec1 REVERTED to opt-in (placement!)
+- Async D2D: pool fill submitted on DMA transfer queue (slot 7), overlapped with table uploads, polled via xfer_event_set before load returns. First cut polled only in load() (.strata path) -- GGUF path never waited (anchor first-occurrence bug); fixed with shared wait_pool_xfer() called from both paths.
+- REGRESSION FOUND: #63 early sec1 wrap reversed alloc order (sec1 before pool claim). Heap placement shifted: gu_reg pool +12% (1860->2092ms), relpos +29% (511->659ms), prefill 84.2->81.3, decode 20.9->19.8; all else identical. Escape A/B proved causation. Early wrap now opt-in (INK_VK_EARLY_SEC1=1); reopen only via claim-first restructure (pool alloc before sec1 wrap, needs plan sizes pre-loop).
+- LESSON (general): allocation ORDER is a steady-state perf input on this driver/heap. Any load-order change must A/B steady-state pools, not just load stamps.
