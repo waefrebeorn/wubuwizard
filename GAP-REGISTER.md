@@ -4276,3 +4276,4 @@ LEG99 (strata): gdn_step reciprocal-decay replacing per-pair exp() (~256/thread/
 LEG100 REJECTED (reverted): qsa_attn FMA-poly exp: qsa 149.3 vs 127.3ms (+17%) - SFU exp not the bound. Prefill ~430@512 (bar 775), decode 25.8 (bar 104.7).
 LEG101 (strata): iq4nl_embed vec4 restructure: 30.2->19.6ms. pfbench2 ~428-430@512 (bar 775), decode 25.8 (bar 104.7).
 LEG102 REJECTED (reverted): q4k epilogue dup-swizzle dg/dm + sx hoist: 6280 vs 6335 GFLOPS. Epilogue gut bound 8429 (25% incl sx/suma loads+FMAs, inherent). Prefill ~430@512 (bar 775), decode 25.8 (bar 104.7).
+LEG104 REJECTED (reverted): q4k A-tile shared staging (Bolz recipe, 2 variants): 5898/5597 vs 6345 GFLOPS. fa-load gut (7910) measures removed bytes, not latency - occupancy already hides it; staging adds round-trip. Prefill ~430@512 (bar 775), decode 25.8 (bar 104.7).
