@@ -4958,6 +4958,274 @@ index 6707c27..7ffacdc 100644
  
  # Phase 2+: strata_vulkan_host (shared engine core from ../src compiled as
  # CXX) + strata_vulkan_kernels (src/engine/*.cpp Vulkan impls + generated
+diff --git a/engine/vulkan/gen_iqgemm2.py b/engine/vulkan/gen_iqgemm2.py
+new file mode 100644
+index 0000000..19ac4eb
+--- /dev/null
++++ b/engine/vulkan/gen_iqgemm2.py
+@@ -0,0 +1,262 @@
++def grab_tables(path, names):
++    s = open(path).read()
++    out = []
++    for nm in names:
++        i = s.index(nm)
++        j = s.index(');', i) + 2
++        ls = s.rindex('\n', 0, i) + 1
++        out.append(s[ls:j])
++    return '\n'.join(out)
++
++SKEL = '''// {name}_gemm.comp - grouped expert GEMM: grid.z = expert group (GTAB expert,start,rows16).
++// Y[start..start+rows16][N] = A[start..][K] @ W_expert^T for all groups in ONE dispatch.
++// BM16 x BN128 x BK32, WG256 = 8 subgroups along N. B dequantized to int8 in BSCR (k-major),
++// per-(row,32chunk) scale dg[n]{extra}. Push {{N, K}}. A int8 from q8_act (SX per row/chunk).
++#version 450
++#extension GL_KHR_memory_scope_semantics : enable
++#extension GL_KHR_cooperative_matrix : enable
++#extension GL_EXT_shader_explicit_arithmetic_types_int8 : enable
++#extension GL_EXT_shader_explicit_arithmetic_types_int32 : enable
++layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
++layout(set = 0, binding = 0) readonly buffer W {{ uvec4 w4[]; }};
++layout(set = 0, binding = 1) readonly buffer A {{ int8_t a[]; }};
++layout(set = 0, binding = 2) readonly buffer SX {{ float sx[]; }};
++layout(set = 0, binding = 3) buffer Y {{ float y[]; }};
++layout(set = 0, binding = 4) buffer BSCR {{ int8_t bscr[]; }};
++layout(set = 0, binding = 5) readonly buffer GTAB {{ uvec4 gtab[]; }};
++layout(push_constant) uniform PC {{ uint N; uint K; }} pc;
++
++{tables}
++
++shared {griddecl}
++{ksdecl}
++shared float dg[{dgdecl}];
++shared int32_t tmps[4096];
++
++uint rdbyte(uint byteidx) {{
++    return (w4[byteidx >> 4u][(byteidx >> 2u) & 3u] >> ((byteidx & 3u) * 8u)) & 0xFFu;
++}}
++uint word_at(uint byteidx) {{  // byteidx multiple of 4
++    return w4[byteidx >> 4u][(byteidx >> 2u) & 3u];
++}}
++uint get32(uint byteoff) {{
++    const uint base = byteoff & ~3u;
++    const uint sh = (byteoff & 3u) * 8u;
++    const uint w0 = word_at(base);
++    return sh == 0u ? w0 : ((w0 >> sh) | (word_at(base + 4u) << (32u - sh)));
++}}
++float half_at(uint byteidx) {{
++    return unpackHalf2x16(get32(byteidx) & 0xFFFFu).x;
++}}
++
++void main() {{
++    const uint t = gl_LocalInvocationID.x;
++    const uint sg = t >> 5u;
++    const uint n0 = gl_WorkGroupID.x * 128u;
++    const uint grp_e = gtab[gl_WorkGroupID.z].x;
++    const uint arow = gtab[gl_WorkGroupID.z].y;
++    const uint rows16 = gtab[gl_WorkGroupID.z].z;
++    if (rows16 == 0u) return;
++    const uint nb = pc.K >> 8u;
++    const uint ng = pc.K >> 5u;
++    const uint gxmax = (pc.N + 127u) >> 7u;
++    const uint wgid = gl_WorkGroupID.z * gxmax + gl_WorkGroupID.x;
++    const uint wbase = grp_e * pc.N * nb * {bs}u;
++    {gridload}
++    barrier();
++    float accr[8];
++    for (uint i = 0u; i < 8u; ++i) accr[i] = 0.0;
++
++    for (uint k0 = 0u; k0 < pc.K; k0 += 32u) {{
++        const uint blk256 = k0 >> 8u;
++        const uint ib = (k0 >> 5u) & 7u;
++        {{
++            const uint n = t >> 1u;
++            const uint h = t & 1u;
++            const uint gn = n0 + n;
++            if (gn < pc.N) {{
++                const uint bb = wbase + gn * nb * {bs}u + blk256 * {bs}u;
++                const float d = half_at(bb);
++{dequant}
++            }} else {{
++                {zerodg}
++                for (uint jj = 0u; jj < 16u; ++jj) bscr[wgid * {bscrn}u + (h * 16u + jj) * 128u + n] = int8_t(0);
++                {zerodg2}
++            }}
++        }}
++        memoryBarrierBuffer();
++        barrier();
++{steps}
++        barrier();
++    }}
++    for (uint e = 0u; e < 8u; ++e) {{
++        const uint m = ((t >> 4u) & 1u) | (((t >> 7u) & 1u) << 1u) | (((e >> 1u) & 1u) << 2u) | (((e >> 2u) & 1u) << 3u);
++        const uint n = (t & 15u) | (((t >> 5u) & 1u) << 4u) | (((t >> 6u) & 1u) << 5u) | ((e & 1u) << 6u);
++        const uint gn = n0 + n;
++        if (m < rows16 && gn < pc.N) y[(arow + m) * pc.N + gn] = accr[e];
++    }}
++}}
++'''
++
++def steps_single():
++    return '''        coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> fa;
++        coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> fb;
++        coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
++        coopMatLoad(fa, a, arow * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutRowMajor);
++        coopMatLoad(fb, bscr, wgid * 4096u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
++        acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
++        coopMatStore(acc, tmps, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
++        barrier();
++        const uint chunk = k0 >> 5u;
++        for (uint e = 0u; e < 8u; ++e) {
++            const uint m = ((t >> 4u) & 1u) | (((t >> 7u) & 1u) << 1u) | (((e >> 1u) & 1u) << 2u) | (((e >> 2u) & 1u) << 3u);
++            const uint n = (t & 15u) | (((t >> 5u) & 1u) << 4u) | (((t >> 6u) & 1u) << 5u) | ((e & 1u) << 6u);
++            accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[n];
++        }'''
++
++def steps_double():
++    out = []
++    for s in (0, 1):
++        out.append(f"""        {{
++            coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> fa;
++            coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> fb;
++            coopMatLoad(fa, a, arow * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutRowMajor);
++            coopMatLoad(fb, bscr, wgid * 8192u + {s}u * 4096u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
++            coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
++            acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
++            coopMatStore(acc, tmps, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
++            barrier();
++            const uint chunk = k0 >> 5u;
++            for (uint e = 0u; e < 8u; ++e) {{
++                const uint m = ((t >> 4u) & 1u) | (((t >> 7u) & 1u) << 1u) | (((e >> 1u) & 1u) << 2u) | (((e >> 2u) & 1u) << 3u);
++                const uint n = (t & 15u) | (((t >> 5u) & 1u) << 4u) | (((t >> 6u) & 1u) << 5u) | ((e & 1u) << 6u);
++                accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[{s}][n];
++            }}
++            barrier();
++        }}""")
++    return '\n'.join(out)
++
++def steps_double_fused():
++    return """        {
++            coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> fa;
++            coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> fb;
++            coopMatLoad(fa, a, arow * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutRowMajor);
++            coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
++            coopMatLoad(fb, bscr, wgid * 8192u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
++            acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
++            coopMatStore(acc, tmps, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
++            coopMatLoad(fb, bscr, wgid * 8192u + 4096u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
++            acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
++            coopMatStore(acc, tmps, sg * 256u + 2048u, 16u, gl_CooperativeMatrixLayoutRowMajor);
++            barrier();
++            const uint chunk = k0 >> 5u;
++            for (uint e = 0u; e < 8u; ++e) {
++                const uint m = ((t >> 4u) & 1u) | (((t >> 7u) & 1u) << 1u) | (((e >> 1u) & 1u) << 2u) | (((e >> 2u) & 1u) << 3u);
++                const uint n = (t & 15u) | (((t >> 5u) & 1u) << 4u) | (((t >> 6u) & 1u) << 5u) | ((e & 1u) << 6u);
++                const float sxm = sx[(arow + m) * ng + chunk];
++                accr[e] += sxm * (dg[0][n] * float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)])
++                                + dg[1][n] * float(tmps[2048 + (n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]));
++            }
++            barrier();
++        }"""
++
++def gen(name, disp, bs, tables, griddecl, ksdecl, gridload, dequant, two):
++    dgdecl = '2][128' if two else '128'
++    zerodg = 'dg[h][n] = 0.0;' if two else 'dg[n] = 0.0;'
++    zerodg2 = 'for (uint jj = 0u; jj < 16u; ++jj) bscr[wgid * 8192u + (1u - h) * 4096u + (h * 16u + jj) * 128u + n] = int8_t(0);\n                dg[1u - h][n] = 0.0;' if two else ''
++    s = SKEL.format(name=name, disp=disp, extra=' x2 half-tiles (two db scales per chunk)' if two else '',
++                    tables=tables, griddecl=griddecl, ksdecl=ksdecl, dgdecl=dgdecl,
++                    gridload=gridload, bs=bs, bscrn=('8192' if two else '4096'),
++                    dequant=dequant, zerodg=zerodg, zerodg2=zerodg2,
++                    steps=(steps_double_fused() if two=='fused' else steps_double() if two else steps_single()))
++    if two != 'fused':
++        s = s.replace('shared int32_t tmps[4096];', 'shared int32_t tmps[2048];')
++    open(f'shaders/q4/{name}_gemm.comp', 'w').write(s)
++    print('wrote', name)
++
++# ---- IQ2_XXS ----
++tab = grab_tables('shaders/q4/iq2xxs_mv.comp', ['IQ2XXS_GRID_LO', 'IQ2XXS_GRID_HI', 'KSIGNS'])
++deq = '''                const uint aux0 = get32(bb + 2u + ib * 8u);
++                const uint aux1 = get32(bb + 6u + ib * 8u);
++                const float db = d * (0.5 + float(aux1 >> 28u)) * 0.25;
++                dg[n] = db;
++                for (uint jj = 0u; jj < 16u; ++jj) {
++                    const uint j = h * 16u + jj;
++                    const uint sub = j >> 3u, l = j & 7u;
++                    const uint entry = (aux0 >> (sub * 8u)) & 0xFFu;
++                    const uvec2 g = grid2[entry];
++                    const uint mag = ((l < 4u ? g.x : g.y) >> ((l & 3u) * 8u)) & 0xFFu;
++                    const uint spk = (aux1 >> (7u * sub)) & 0x7Fu;
++                    const uint signs = (kstab[spk >> 2u] >> ((spk & 3u) * 8u)) & 0xFFu;
++                    const int v = int(mag) * (((signs >> l) & 1u) != 0u ? -1 : 1);
++                    bscr[wgid * 4096u + j * 128u + n] = int8_t(v);
++                }'''
++gen('iq2xxs', 'IQ2_XXS', 66, tab, 'uvec2 grid2[256];', 'shared uint kstab[32];',
++    'if (t < 256u) grid2[t] = uvec2(IQ2XXS_GRID_LO[t], IQ2XXS_GRID_HI[t]);\n    if (t < 32u) kstab[t] = KSIGNS[t];', deq, False)
++
++# ---- IQ2_XS ----
++tab = grab_tables('shaders/q4/iq2xs_mv.comp', ['IQ2XS_GRID_LO', 'IQ2XS_GRID_HI', 'KSIGNS'])
++deq = '''                const uint sb = rdbyte(bb + 66u + ib);
++                const float db = d * (0.5 + float(h == 0u ? (sb & 0xFu) : (sb >> 4u))) * 0.25;
++                dg[h][n] = db;
++                const uint q01 = get32(bb + 2u + ib * 8u);
++                const uint q23 = get32(bb + 6u + ib * 8u);
++                for (uint jj = 0u; jj < 16u; ++jj) {
++                    const uint j = h * 16u + jj;
++                    const uint sub = j >> 3u, l = j & 7u;
++                    const uint q = (sub == 0u) ? (q01 & 0xFFFFu) : (sub == 1u) ? (q01 >> 16u)
++                                 : (sub == 2u) ? (q23 & 0xFFFFu) : (q23 >> 16u);
++                    const uint si = q >> 9u;
++                    const uint signs = (kstab[si >> 2u] >> ((si & 3u) * 8u)) & 0xFFu;
++                    const uvec2 g = grid2[q & 511u];
++                    const uint mag = ((l < 4u ? g.x : g.y) >> ((l & 3u) * 8u)) & 0xFFu;
++                    const int v = int(mag) * (((signs >> l) & 1u) != 0u ? -1 : 1);
++                    bscr[wgid * 8192u + h * 4096u + j * 128u + n] = int8_t(v);
++                    bscr[wgid * 8192u + (1u - h) * 4096u + j * 128u + n] = int8_t(0);
++                }'''
++gen('iq2xs', 'IQ2_XS', 74, tab, 'uvec2 grid2[512];', 'shared uint kstab[32];',
++    'for (uint i = t; i < 512u; i += 256u) grid2[i] = uvec2(IQ2XS_GRID_LO[i], IQ2XS_GRID_HI[i]);\n    if (t < 32u) kstab[t] = KSIGNS[t];', deq, True)
++
++# ---- IQ2_S ----
++tab = grab_tables('shaders/q4/iq2s_mv.comp', ['IQ2S_GRID_LO', 'IQ2S_GRID_HI'])
++deq = '''                const uint sb = rdbyte(bb + 74u + ib);
++                const float db = d * (0.5 + float(h == 0u ? (sb & 0xFu) : (sb >> 4u))) * 0.25;
++                dg[h][n] = db;
++                const uint qh = rdbyte(bb + 66u + ib);
++                const uint qs4 = get32(bb + 2u + ib * 4u);
++                const uint signs4 = get32(bb + 34u + ib * 4u);
++                for (uint jj = 0u; jj < 16u; ++jj) {
++                    const uint j = h * 16u + jj;
++                    const uint sub = j >> 3u, l = j & 7u;
++                    const uint gidx = ((qs4 >> (sub * 8u)) & 0xFFu) | ((qh << (8u - 2u * sub)) & 0x300u);
++                    const uint signs = (signs4 >> (sub * 8u)) & 0xFFu;
++                    const uvec2 g = grid2[gidx];
++                    const uint byte = ((l < 4u ? g.x : g.y) >> ((l & 3u) * 8u)) & 0xFFu;
++                    const int v = int(int8_t(byte)) * (((signs >> l) & 1u) != 0u ? -1 : 1);
++                    bscr[wgid * 8192u + h * 4096u + j * 128u + n] = int8_t(v);
++                    bscr[wgid * 8192u + (1u - h) * 4096u + j * 128u + n] = int8_t(0);
++                }'''
++gen('iq2s', 'IQ2_S', 82, tab, 'uvec2 grid2[1024];', '',
++    'for (uint i = t; i < 1024u; i += 256u) grid2[i] = uvec2(IQ2S_GRID_LO[i], IQ2S_GRID_HI[i]);', deq, 'fused')
++
++# ---- IQ3_XXS ----
++tab = grab_tables('shaders/q4/iq3xxs_mv.comp', ['IQ3XXS_GRID', 'KSIGNS'])
++deq = '''                const uint aux = get32(bb + 66u + ib * 4u);
++                const float db = d * (0.5 + float(aux >> 28u)) * 0.5;
++                dg[n] = db;
++                const uint qs2 = get32(bb + 2u + ib * 8u);
++                const uint qs2b = get32(bb + 6u + ib * 8u);
++                for (uint jj = 0u; jj < 16u; ++jj) {
++                    const uint j = h * 16u + jj;
++                    const uint sub = j >> 3u, l = j & 7u;
++                    const uint spk = (aux >> (7u * sub)) & 0x7Fu;
++                    const uint signs = (kstab[spk >> 2u] >> ((spk & 3u) * 8u)) & 0xFFu;
++                    const uint i1 = (sub < 2u) ? ((qs2 >> (sub * 16u)) & 0xFFu) : ((qs2b >> ((sub - 2u) * 16u)) & 0xFFu);
++                    const uint i2 = (sub < 2u) ? ((qs2 >> (sub * 16u + 8u)) & 0xFFu) : ((qs2b >> ((sub - 2u) * 16u + 8u)) & 0xFFu);
++                    const uint w = (l < 4u) ? grid3[i1] : grid3[i2];
++                    const uint byte = (w >> ((l & 3u) * 8u)) & 0xFFu;
++                    const int v = int(int8_t(byte)) * (((signs >> l) & 1u) != 0u ? -1 : 1);
++                    bscr[wgid * 4096u + j * 128u + n] = int8_t(v);
++                }'''
++gen('iq3xxs', 'IQ3_XXS', 98, tab, 'uint grid3[256];', 'shared uint kstab[32];',
++    'if (t < 256u) grid3[t] = IQ3XXS_GRID[t];\n    if (t < 32u) kstab[t] = KSIGNS[t];', deq, False)
 diff --git a/engine/vulkan/shaders/inkling2/ink_attn_res_mix.comp b/engine/vulkan/shaders/inkling2/ink_attn_res_mix.comp
 index 4fd5adb..46e5035 100644
 --- a/engine/vulkan/shaders/inkling2/ink_attn_res_mix.comp
@@ -9361,7 +9629,7 @@ index 0000000..59bdce4
 Binary files /dev/null and b/engine/vulkan/shaders/q4/hc_silu_split.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2s_gemm.comp b/engine/vulkan/shaders/q4/iq2s_gemm.comp
 new file mode 100644
-index 0000000..953c7e7
+index 0000000..f393918
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/iq2s_gemm.comp
 @@ -0,0 +1,641 @@
@@ -9989,8 +10257,8 @@ index 0000000..953c7e7
 +            barrier();
 +            const uint chunk = k0 >> 5u;
 +            for (uint e = 0u; e < 8u; ++e) {
-+                const uint idx = t + e * 256u;
-+                const uint m = idx >> 7u, n = idx & 127u;
++                const uint m = ((t >> 4u) & 1u) | (((t >> 7u) & 1u) << 1u) | (((e >> 1u) & 1u) << 2u) | (((e >> 2u) & 1u) << 3u);
++                const uint n = (t & 15u) | (((t >> 5u) & 1u) << 4u) | (((t >> 6u) & 1u) << 5u) | ((e & 1u) << 6u);
 +                const float sxm = sx[(arow + m) * ng + chunk];
 +                accr[e] += sxm * (dg[0][n] * float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)])
 +                                + dg[1][n] * float(tmps[2048 + (n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]));
@@ -10000,15 +10268,15 @@ index 0000000..953c7e7
 +        barrier();
 +    }
 +    for (uint e = 0u; e < 8u; ++e) {
-+        const uint idx = t + e * 256u;
-+        const uint m = idx >> 7u, n = idx & 127u;
++        const uint m = ((t >> 4u) & 1u) | (((t >> 7u) & 1u) << 1u) | (((e >> 1u) & 1u) << 2u) | (((e >> 2u) & 1u) << 3u);
++        const uint n = (t & 15u) | (((t >> 5u) & 1u) << 4u) | (((t >> 6u) & 1u) << 5u) | ((e & 1u) << 6u);
 +        const uint gn = n0 + n;
 +        if (m < rows16 && gn < pc.N) y[(arow + m) * pc.N + gn] = accr[e];
 +    }
 +}
 diff --git a/engine/vulkan/shaders/q4/iq2s_gemm.spv b/engine/vulkan/shaders/q4/iq2s_gemm.spv
 new file mode 100644
-index 0000000..f5b6777
+index 0000000..ad2f8ce
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2s_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2s_mv.comp b/engine/vulkan/shaders/q4/iq2s_mv.comp
 new file mode 100644
@@ -10637,7 +10905,7 @@ index 0000000..4f6272e
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2s_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2xs_gemm.comp b/engine/vulkan/shaders/q4/iq2xs_gemm.comp
 new file mode 100644
-index 0000000..e7ab185
+index 0000000..cd17edf
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/iq2xs_gemm.comp
 @@ -0,0 +1,409 @@
@@ -11018,8 +11286,8 @@ index 0000000..e7ab185
 +            barrier();
 +            const uint chunk = k0 >> 5u;
 +            for (uint e = 0u; e < 8u; ++e) {
-+                const uint idx = t + e * 256u;
-+                const uint m = idx >> 7u, n = idx & 127u;
++                const uint m = ((t >> 4u) & 1u) | (((t >> 7u) & 1u) << 1u) | (((e >> 1u) & 1u) << 2u) | (((e >> 2u) & 1u) << 3u);
++                const uint n = (t & 15u) | (((t >> 5u) & 1u) << 4u) | (((t >> 6u) & 1u) << 5u) | ((e & 1u) << 6u);
 +                accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[0][n];
 +            }
 +            barrier();
@@ -11035,8 +11303,8 @@ index 0000000..e7ab185
 +            barrier();
 +            const uint chunk = k0 >> 5u;
 +            for (uint e = 0u; e < 8u; ++e) {
-+                const uint idx = t + e * 256u;
-+                const uint m = idx >> 7u, n = idx & 127u;
++                const uint m = ((t >> 4u) & 1u) | (((t >> 7u) & 1u) << 1u) | (((e >> 1u) & 1u) << 2u) | (((e >> 2u) & 1u) << 3u);
++                const uint n = (t & 15u) | (((t >> 5u) & 1u) << 4u) | (((t >> 6u) & 1u) << 5u) | ((e & 1u) << 6u);
 +                accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[1][n];
 +            }
 +            barrier();
@@ -11044,15 +11312,15 @@ index 0000000..e7ab185
 +        barrier();
 +    }
 +    for (uint e = 0u; e < 8u; ++e) {
-+        const uint idx = t + e * 256u;
-+        const uint m = idx >> 7u, n = idx & 127u;
++        const uint m = ((t >> 4u) & 1u) | (((t >> 7u) & 1u) << 1u) | (((e >> 1u) & 1u) << 2u) | (((e >> 2u) & 1u) << 3u);
++        const uint n = (t & 15u) | (((t >> 5u) & 1u) << 4u) | (((t >> 6u) & 1u) << 5u) | ((e & 1u) << 6u);
 +        const uint gn = n0 + n;
 +        if (m < rows16 && gn < pc.N) y[(arow + m) * pc.N + gn] = accr[e];
 +    }
 +}
 diff --git a/engine/vulkan/shaders/q4/iq2xs_gemm.spv b/engine/vulkan/shaders/q4/iq2xs_gemm.spv
 new file mode 100644
-index 0000000..d9974ab
+index 0000000..526ec97
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2xs_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2xs_mv.comp b/engine/vulkan/shaders/q4/iq2xs_mv.comp
 new file mode 100644
@@ -11436,7 +11704,7 @@ index 0000000..c989a5c
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2xs_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2xxs_gemm.comp b/engine/vulkan/shaders/q4/iq2xxs_gemm.comp
 new file mode 100644
-index 0000000..ba7eb39
+index 0000000..9af7776
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/iq2xxs_gemm.comp
 @@ -0,0 +1,257 @@
@@ -11684,22 +11952,22 @@ index 0000000..ba7eb39
 +        barrier();
 +        const uint chunk = k0 >> 5u;
 +        for (uint e = 0u; e < 8u; ++e) {
-+            const uint idx = t + e * 256u;
-+            const uint m = idx >> 7u, n = idx & 127u;
++            const uint m = ((t >> 4u) & 1u) | (((t >> 7u) & 1u) << 1u) | (((e >> 1u) & 1u) << 2u) | (((e >> 2u) & 1u) << 3u);
++            const uint n = (t & 15u) | (((t >> 5u) & 1u) << 4u) | (((t >> 6u) & 1u) << 5u) | ((e & 1u) << 6u);
 +            accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[n];
 +        }
 +        barrier();
 +    }
 +    for (uint e = 0u; e < 8u; ++e) {
-+        const uint idx = t + e * 256u;
-+        const uint m = idx >> 7u, n = idx & 127u;
++        const uint m = ((t >> 4u) & 1u) | (((t >> 7u) & 1u) << 1u) | (((e >> 1u) & 1u) << 2u) | (((e >> 2u) & 1u) << 3u);
++        const uint n = (t & 15u) | (((t >> 5u) & 1u) << 4u) | (((t >> 6u) & 1u) << 5u) | ((e & 1u) << 6u);
 +        const uint gn = n0 + n;
 +        if (m < rows16 && gn < pc.N) y[(arow + m) * pc.N + gn] = accr[e];
 +    }
 +}
 diff --git a/engine/vulkan/shaders/q4/iq2xxs_gemm.spv b/engine/vulkan/shaders/q4/iq2xxs_gemm.spv
 new file mode 100644
-index 0000000..f251f69
+index 0000000..9c918a5
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2xxs_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2xxs_mv.comp b/engine/vulkan/shaders/q4/iq2xxs_mv.comp
 new file mode 100644
@@ -11956,7 +12224,7 @@ index 0000000..7728c70
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2xxs_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq3xxs_gemm.comp b/engine/vulkan/shaders/q4/iq3xxs_gemm.comp
 new file mode 100644
-index 0000000..d38f00b
+index 0000000..5eaff40
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/iq3xxs_gemm.comp
 @@ -0,0 +1,193 @@
@@ -12140,22 +12408,22 @@ index 0000000..d38f00b
 +        barrier();
 +        const uint chunk = k0 >> 5u;
 +        for (uint e = 0u; e < 8u; ++e) {
-+            const uint idx = t + e * 256u;
-+            const uint m = idx >> 7u, n = idx & 127u;
++            const uint m = ((t >> 4u) & 1u) | (((t >> 7u) & 1u) << 1u) | (((e >> 1u) & 1u) << 2u) | (((e >> 2u) & 1u) << 3u);
++            const uint n = (t & 15u) | (((t >> 5u) & 1u) << 4u) | (((t >> 6u) & 1u) << 5u) | ((e & 1u) << 6u);
 +            accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[n];
 +        }
 +        barrier();
 +    }
 +    for (uint e = 0u; e < 8u; ++e) {
-+        const uint idx = t + e * 256u;
-+        const uint m = idx >> 7u, n = idx & 127u;
++        const uint m = ((t >> 4u) & 1u) | (((t >> 7u) & 1u) << 1u) | (((e >> 1u) & 1u) << 2u) | (((e >> 2u) & 1u) << 3u);
++        const uint n = (t & 15u) | (((t >> 5u) & 1u) << 4u) | (((t >> 6u) & 1u) << 5u) | ((e & 1u) << 6u);
 +        const uint gn = n0 + n;
 +        if (m < rows16 && gn < pc.N) y[(arow + m) * pc.N + gn] = accr[e];
 +    }
 +}
 diff --git a/engine/vulkan/shaders/q4/iq3xxs_gemm.spv b/engine/vulkan/shaders/q4/iq3xxs_gemm.spv
 new file mode 100644
-index 0000000..908bf09
+index 0000000..ab904a9
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq3xxs_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq3xxs_mv.comp b/engine/vulkan/shaders/q4/iq3xxs_mv.comp
 new file mode 100644
@@ -12629,10 +12897,10 @@ index 0000000..97863aa
 Binary files /dev/null and b/engine/vulkan/shaders/q4/ple_gate.spv differ
 diff --git a/engine/vulkan/shaders/q4/q4k_gemm.comp b/engine/vulkan/shaders/q4/q4k_gemm.comp
 new file mode 100644
-index 0000000..b2f4d79
+index 0000000..840f108
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/q4k_gemm.comp
-@@ -0,0 +1,148 @@
+@@ -0,0 +1,146 @@
 +#version 450
 +// q4k_gemm.comp - prefill GEMM: Y = X[M][K] @ Q4_K W^T, W rows = N outputs.
 +// X is pre-quantized int8 (q8_act) with per-(row,32-group) scales SX[M][K/32].
@@ -12757,33 +13025,32 @@ index 0000000..b2f4d79
 +        acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
 +        coopMatStore(acc, tmps, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
 +        barrier();
-+        // 4) scale epilogue into registers
++        // 4) scale epilogue into registers. Ownership: accr[a]=(row_a, col=t&31),
++        // row_a=((t>>4)&1)+2*(t>>5)+16a -> tmps bank = 16*((t>>4)&1)+(t&15) = t&31:
++        // conflict-free warp reads (was 4-way worst).
 +        const uint chunk = k0 >> 5u;
-+        const float sx0 = sx[(m0 + er0) * ng + chunk];
-+        const float sx1 = sx[(m0 + er1) * ng + chunk];
-+        const float su0 = float(suma[(m0 + er0) * ng + chunk]);
-+        const float su1 = float(suma[(m0 + er1) * ng + chunk]);
-+        for (uint e = 0u; e < 4u; ++e) {
-+            const uint cn = ec0 + e;
-+            const uint s20 = (er0 >> 4u) * 2u + (cn >> 4u);
-+            const uint s21 = (er1 >> 4u) * 2u + (cn >> 4u);
-+            const float tv0 = float(tmps[s20 * 256u + (er0 & 15u) * 16u + (cn & 15u)]);
-+            const float tv1 = float(tmps[s21 * 256u + (er1 & 15u) * 16u + (cn & 15u)]);
-+            accr[e]     += sx0 * (dg[cn] * tv0 - dm[cn] * su0);
-+            accr[4u + e] += sx1 * (dg[cn] * tv1 - dm[cn] * su1);
++        for (uint a = 0u; a < 8u; ++a) {
++            const uint row = ((t >> 4u) & 1u) | ((t >> 5u) << 1u) | ((a >> 1u) << 4u);
++            const uint col = (t & 15u) | ((a & 1u) << 4u);
++            const uint s2 = (row >> 4u) * 2u + (col >> 4u);
++            const float tv = float(tmps[s2 * 256u + (row & 15u) * 16u + (col & 15u)]);
++            accr[a] += sx[(m0 + row) * ng + chunk] * (dg[col] * tv - dm[col] * float(suma[(m0 + row) * ng + chunk]));
 +        }
 +        barrier();
 +    }
-+    // 5) store guarded (register accumulator)
-+    for (uint e = 0u; e < 4u; ++e) {
-+        const uint cn = ec0 + e;
-+        if (m0 + er0 < pc.Mg && n0 + cn < pc.N) y[(m0 + er0) * pc.ys + n0 + cn] = accr[e];
-+        if (m0 + er1 < pc.Mg && n0 + cn < pc.N) y[(m0 + er1) * pc.ys + n0 + cn] = accr[4u + e];
++    // 5) store guarded (register accumulator, conflict-free ownership)
++    {
++        for (uint a = 0u; a < 8u; ++a) {
++            const uint row = ((t >> 4u) & 1u) | ((t >> 5u) << 1u) | ((a >> 1u) << 4u);
++            const uint col = (t & 15u) | ((a & 1u) << 4u);
++            if (m0 + row < pc.Mg && n0 + col < pc.N) y[(m0 + row) * pc.ys + n0 + col] = accr[a];
++        }
 +    }
 +}
+\ No newline at end of file
 diff --git a/engine/vulkan/shaders/q4/q4k_gemm.spv b/engine/vulkan/shaders/q4/q4k_gemm.spv
 new file mode 100644
-index 0000000..168ff98
+index 0000000..9611fca
 Binary files /dev/null and b/engine/vulkan/shaders/q4/q4k_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/q4k_mv.comp b/engine/vulkan/shaders/q4/q4k_mv.comp
 new file mode 100644
@@ -12889,10 +13156,10 @@ index 0000000..3dd1325
 Binary files /dev/null and b/engine/vulkan/shaders/q4/q4k_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/q5_gemm.comp b/engine/vulkan/shaders/q4/q5_gemm.comp
 new file mode 100644
-index 0000000..d4ff224
+index 0000000..d3dcdbf
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/q5_gemm.comp
-@@ -0,0 +1,150 @@
+@@ -0,0 +1,144 @@
 +#version 450
 +// q5_gemm.comp - prefill GEMM: Y = X[M][K] @ Q5_K W^T, W rows = N outputs (head unembed).
 +// X is pre-quantized int8 (q8_act) with per-(row,32-group) scales SX[M][K/32].
@@ -13021,31 +13288,26 @@ index 0000000..d4ff224
 +        barrier();
 +        // 4) scale epilogue into registers
 +        const uint chunk = k0 >> 5u;
-+        const float sx0 = sx[(m0 + er0) * ng + chunk];
-+        const float sx1 = sx[(m0 + er1) * ng + chunk];
-+        const float su0 = float(suma[(m0 + er0) * ng + chunk]);
-+        const float su1 = float(suma[(m0 + er1) * ng + chunk]);
-+        for (uint e = 0u; e < 4u; ++e) {
-+            const uint cn = ec0 + e;
-+            const uint s20 = (er0 >> 4u) * 2u + (cn >> 4u);
-+            const uint s21 = (er1 >> 4u) * 2u + (cn >> 4u);
-+            const float tv0 = float(tmps[s20 * 256u + (er0 & 15u) * 16u + (cn & 15u)]);
-+            const float tv1 = float(tmps[s21 * 256u + (er1 & 15u) * 16u + (cn & 15u)]);
-+            accr[e]     += sx0 * (dg[cn] * tv0 - dm[cn] * su0);
-+            accr[4u + e] += sx1 * (dg[cn] * tv1 - dm[cn] * su1);
++        for (uint a = 0u; a < 8u; ++a) {
++            const uint row = ((t >> 4u) & 1u) | ((t >> 5u) << 1u) | ((a >> 1u) << 4u);
++            const uint col = (t & 15u) | ((a & 1u) << 4u);
++            const uint s2 = (row >> 4u) * 2u + (col >> 4u);
++            const float tv = float(tmps[s2 * 256u + (row & 15u) * 16u + (col & 15u)]);
++            accr[a] += sx[(m0 + row) * ng + chunk] * (dg[col] * tv - dm[col] * float(suma[(m0 + row) * ng + chunk]));
 +        }
 +        barrier();
 +    }
-+    // 5) store guarded (register accumulator)
-+    for (uint e = 0u; e < 4u; ++e) {
-+        const uint cn = ec0 + e;
-+        if (m0 + er0 < pc.Mg && n0 + cn < pc.N) y[(m0 + er0) * pc.ys + n0 + cn] = accr[e];
-+        if (m0 + er1 < pc.Mg && n0 + cn < pc.N) y[(m0 + er1) * pc.ys + n0 + cn] = accr[4u + e];
++    // 5) store guarded (register accumulator, conflict-free ownership)
++    for (uint a = 0u; a < 8u; ++a) {
++            const uint row = ((t >> 4u) & 1u) | ((t >> 5u) << 1u) | ((a >> 1u) << 4u);
++            const uint col = (t & 15u) | ((a & 1u) << 4u);
++        if (m0 + row < pc.Mg && n0 + col < pc.N) y[(m0 + row) * pc.ys + n0 + col] = accr[a];
 +    }
 +}
+\ No newline at end of file
 diff --git a/engine/vulkan/shaders/q4/q5_gemm.spv b/engine/vulkan/shaders/q4/q5_gemm.spv
 new file mode 100644
-index 0000000..44d33e2
+index 0000000..3f19745
 Binary files /dev/null and b/engine/vulkan/shaders/q4/q5_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/q5k_logits.comp b/engine/vulkan/shaders/q4/q5k_logits.comp
 new file mode 100644
@@ -13168,10 +13430,10 @@ index 0000000..5c51bd7
 Binary files /dev/null and b/engine/vulkan/shaders/q4/q5k_logits.spv differ
 diff --git a/engine/vulkan/shaders/q4/q6_gemm.comp b/engine/vulkan/shaders/q4/q6_gemm.comp
 new file mode 100644
-index 0000000..9f96afe
+index 0000000..ce5383d
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/q6_gemm.comp
-@@ -0,0 +1,114 @@
+@@ -0,0 +1,112 @@
 +#version 450
 +// q6_gemm.comp - prefill GEMM for Q6_K weights: Y = X[M][K] @ dequant(W)^T.
 +// X int8-quantized by q8_act. Q6_K block = 210B/256elems: ql[128]@0, qh[64]@128,
@@ -13267,28 +13529,27 @@ index 0000000..9f96afe
 +            acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
 +            coopMatStore(acc, tmps, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
 +            barrier();
-+            for (uint e = 0u; e < 4u; ++e) {
-+                const uint cn = ec0 + e;
-+                const uint s20 = (er0 >> 4u) * 2u + (cn >> 4u);
-+                const uint s21 = (er1 >> 4u) * 2u + (cn >> 4u);
-+                const float tv0 = float(tmps[s20 * 256u + (er0 & 15u) * 16u + (cn & 15u)]);
-+                const float tv1 = float(tmps[s21 * 256u + (er1 & 15u) * 16u + (cn & 15u)]);
-+                accr[e]      += sx0 * dg[hf][cn] * tv0;
-+                accr[4u + e] += sx1 * dg[hf][cn] * tv1;
++            for (uint a = 0u; a < 8u; ++a) {
++            const uint row = ((t >> 4u) & 1u) | ((t >> 5u) << 1u) | ((a >> 1u) << 4u);
++            const uint col = (t & 15u) | ((a & 1u) << 4u);
++                const uint s2 = (row >> 4u) * 2u + (col >> 4u);
++                const float tv = float(tmps[s2 * 256u + (row & 15u) * 16u + (col & 15u)]);
++                accr[a] += sx[(m0 + row) * ng + chunk] * dg[hf][col] * tv;
 +            }
 +            barrier();
 +        }
 +        barrier();
 +    }
-+    for (uint e = 0u; e < 4u; ++e) {
-+        const uint cn = ec0 + e;
-+        if (m0 + er0 < pc.Mg && n0 + cn < pc.N) y[(m0 + er0) * pc.ys + n0 + cn] = accr[e];
-+        if (m0 + er1 < pc.Mg && n0 + cn < pc.N) y[(m0 + er1) * pc.ys + n0 + cn] = accr[4u + e];
++    for (uint a = 0u; a < 8u; ++a) {
++            const uint row = ((t >> 4u) & 1u) | ((t >> 5u) << 1u) | ((a >> 1u) << 4u);
++            const uint col = (t & 15u) | ((a & 1u) << 4u);
++        if (m0 + row < pc.Mg && n0 + col < pc.N) y[(m0 + row) * pc.ys + n0 + col] = accr[a];
 +    }
 +}
+\ No newline at end of file
 diff --git a/engine/vulkan/shaders/q4/q6_gemm.spv b/engine/vulkan/shaders/q4/q6_gemm.spv
 new file mode 100644
-index 0000000..50eafbe
+index 0000000..a010da3
 Binary files /dev/null and b/engine/vulkan/shaders/q4/q6_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/q6k_mv.comp b/engine/vulkan/shaders/q4/q6k_mv.comp
 new file mode 100644
@@ -13506,10 +13767,10 @@ index 0000000..b35156a
 Binary files /dev/null and b/engine/vulkan/shaders/q4/q8_act.spv differ
 diff --git a/engine/vulkan/shaders/q4/q8_gemm.comp b/engine/vulkan/shaders/q4/q8_gemm.comp
 new file mode 100644
-index 0000000..c778fbd
+index 0000000..8973dd6
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/q8_gemm.comp
-@@ -0,0 +1,92 @@
+@@ -0,0 +1,88 @@
 +#version 450
 +// q8_gemm.comp - prefill GEMM for Q8_0 weights: Y = X[M][K] @ dequant(W)^T.
 +// X int8-quantized by q8_act (scales SX[M][K/32]). Q8_0 block = 34B/32elems:
@@ -13583,28 +13844,25 @@ index 0000000..c778fbd
 +        coopMatStore(acc, tmps, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
 +        barrier();
 +        const uint chunk = k0 >> 5u;
-+        const float sx0 = sx[(m0 + er0) * ng + chunk];
-+        const float sx1 = sx[(m0 + er1) * ng + chunk];
-+        for (uint e = 0u; e < 4u; ++e) {
-+            const uint cn = ec0 + e;
-+            const uint s20 = (er0 >> 4u) * 2u + (cn >> 4u);
-+            const uint s21 = (er1 >> 4u) * 2u + (cn >> 4u);
-+            const float tv0 = float(tmps[s20 * 256u + (er0 & 15u) * 16u + (cn & 15u)]);
-+            const float tv1 = float(tmps[s21 * 256u + (er1 & 15u) * 16u + (cn & 15u)]);
-+            accr[e]      += sx0 * dg[cn] * tv0;
-+            accr[4u + e] += sx1 * dg[cn] * tv1;
++        for (uint a = 0u; a < 8u; ++a) {
++            const uint row = ((t >> 4u) & 1u) | ((t >> 5u) << 1u) | ((a >> 1u) << 4u);
++            const uint col = (t & 15u) | ((a & 1u) << 4u);
++            const uint s2 = (row >> 4u) * 2u + (col >> 4u);
++            const float tv = float(tmps[s2 * 256u + (row & 15u) * 16u + (col & 15u)]);
++            accr[a] += sx[(m0 + row) * ng + chunk] * dg[col] * tv;
 +        }
 +        barrier();
 +    }
-+    for (uint e = 0u; e < 4u; ++e) {
-+        const uint cn = ec0 + e;
-+        if (m0 + er0 < pc.Mg && n0 + cn < pc.N) y[(m0 + er0) * pc.ys + n0 + cn] = accr[e] * pc.oscale;
-+        if (m0 + er1 < pc.Mg && n0 + cn < pc.N) y[(m0 + er1) * pc.ys + n0 + cn] = accr[4u + e] * pc.oscale;
++    for (uint a = 0u; a < 8u; ++a) {
++            const uint row = ((t >> 4u) & 1u) | ((t >> 5u) << 1u) | ((a >> 1u) << 4u);
++            const uint col = (t & 15u) | ((a & 1u) << 4u);
++        if (m0 + row < pc.Mg && n0 + col < pc.N) y[(m0 + row) * pc.ys + n0 + col] = accr[a] * pc.oscale;
 +    }
 +}
+\ No newline at end of file
 diff --git a/engine/vulkan/shaders/q4/q8_gemm.spv b/engine/vulkan/shaders/q4/q8_gemm.spv
 new file mode 100644
-index 0000000..cc3871d
+index 0000000..ac74e69
 Binary files /dev/null and b/engine/vulkan/shaders/q4/q8_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/qsa_attn.comp b/engine/vulkan/shaders/q4/qsa_attn.comp
 new file mode 100644
