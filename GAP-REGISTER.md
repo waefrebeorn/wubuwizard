@@ -3768,3 +3768,27 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   lossy) and gu_reg -- measure before committing to full port.
   CM2 tensor-addressing decode callbacks remain the ggml-native
   route (probe parked separately, no raw-speed edge at 512^3).
+
+## 2026-12-10 WAKEUP #38: ICM-fp16 rejected; CM2 int8 WORKS (exact); per-element-op design next
+- ink_moe_gu_icm (exact fp16 CM, IQ1_S: values fp16-exact staged, dl*xd in
+  cooperative FMA after per-kstep32 coopMatStore): 526.0ms vs gu_reg
+  IQ1_S share ~319ms (1.65x SLOWER), bench fp flipped to CM class
+  171bb79d. Per-kstep store+5 barriers+shared FMA roundtrip >> MMA
+  saving. CUDA iq_tc does the scale-FMA in-register on named MMA
+  fragment registers -- Vulkan classic coopmat fragments are opaque
+  (store-only), hence the tax. REVERTED (comp/spv/host wiring).
+- CM2 INT8 TOY PASSES EXACT (wakeup #37 followup): /tmp/cm2toy8.c +
+  /tmp/cm2gemm8.comp (int8 A/B, int32 C, workgroup scope 64x64 BK32,
+  tensor addressing): `CM2 GEMM 512x512x512: maxerr=0.0000 rel=0.00e+00
+  0.602 ms/dispatch 0.45 TFLOPS` rc=0. Works WITHOUT explicit
+  VkPhysicalDevice8BitStorageFeatures chain (1.3-era path). Toy rate
+  latency-bound (64 WG on 69 SM); relative int8-vs-fp16 rate at real
+  tile shapes still unmeasured. Classic-int8 driver breakage does
+  NOT apply to CM2 tensor addressing.
+- DESIGN (next): CM2 subgroup int8 + coopMatPerElementOpNV mul by a
+  loaded scale fragment [tok][row]=dl[row]*xd[tok] per kstep32 ->
+  accumulate C across ksteps IN FRAGMENT, no store/flush, ~1 barrier
+  per kstep. Mirrors CUDA iq_tc register-resident scaling. Weights:
+  either int8 global scratch staging or ggml-style decode callbacks
+  (coopMatLoadTensorNV decodeFuncB dequantizes IQ on the fly).
+  Probe per-element ops in toy first.
