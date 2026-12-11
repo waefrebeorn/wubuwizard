@@ -8426,10 +8426,10 @@ index 0000000..e27f512
 Binary files /dev/null and b/engine/vulkan/shaders/inkling2/nb_silu_mul.spv differ
 diff --git a/engine/vulkan/shaders/q4/argmax_reduce.comp b/engine/vulkan/shaders/q4/argmax_reduce.comp
 new file mode 100644
-index 0000000..021ff81
+index 0000000..e332239
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/argmax_reduce.comp
-@@ -0,0 +1,46 @@
+@@ -0,0 +1,47 @@
 +// argmax_reduce.comp - reduce per-tile (value,index) partials to one argmax.
 +// One workgroup (256 threads) strides the tiles array; ties -> lowest index.
 +// Buffers: PVAL(f32), PIDX(u32), OUT(u32 argmax, f32 best at OUT+... separate:
@@ -8450,11 +8450,12 @@ index 0000000..021ff81
 +
 +void main() {
 +    const uint tid = gl_LocalInvocationIndex;
++    const uint tok = gl_WorkGroupID.y;  // batched prefill (decode grid.y=1)
 +    float best = -1e30;
 +    uint besti = 0u;
 +    for (uint i = tid; i < pc.n; i += 256u) {
-+        float v = pval[i];
-+        uint idx = pidx[i];
++        float v = pval[tok * pc.n + i];
++        uint idx = pidx[tok * pc.n + i];
 +        if (v > best || (v == best && idx < besti)) { best = v; besti = idx; }
 +    }
 +    sval[tid] = best;
@@ -8472,20 +8473,20 @@ index 0000000..021ff81
 +        barrier();
 +    }
 +    if (tid == 0u) {
-+        outi[0] = sidx[0];
-+        outv[0] = sval[0];
++        outi[tok] = sidx[0];
++        outv[tok] = sval[0];
 +    }
 +}
 diff --git a/engine/vulkan/shaders/q4/argmax_reduce.spv b/engine/vulkan/shaders/q4/argmax_reduce.spv
 new file mode 100644
-index 0000000..51f01c2
+index 0000000..d6633d0
 Binary files /dev/null and b/engine/vulkan/shaders/q4/argmax_reduce.spv differ
 diff --git a/engine/vulkan/shaders/q4/bf16_mv.comp b/engine/vulkan/shaders/q4/bf16_mv.comp
 new file mode 100644
-index 0000000..d9b5530
+index 0000000..24f1597
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/bf16_mv.comp
-@@ -0,0 +1,32 @@
+@@ -0,0 +1,34 @@
 +// bf16_mv.comp - BF16 weight x F32 activation matvec (PLE key/value).
 +// Thread per row; packed u32 loads (2 bf16 per word). value = bf16 << 16
 +// reinterpreted as float. Buffers: W u16 [rows][n_in], X f32 [n_in],
@@ -8498,7 +8499,7 @@ index 0000000..d9b5530
 +layout(set = 0, binding = 1) readonly buffer X { float x[]; };
 +layout(set = 0, binding = 2) writeonly buffer OUT { float o[]; };
 +
-+layout(push_constant) uniform PC { uint n_in; uint rows; } pc;
++layout(push_constant) uniform PC { uint n_in; uint rows; uint xstride; uint ystride; } pc;  // token=WG.y (decode grid.y=1)
 +
 +float bf16_at(uint idx) {
 +    uint word = w[idx >> 1u];
@@ -8509,18 +8510,20 @@ index 0000000..d9b5530
 +void main() {
 +    const uint r = gl_GlobalInvocationID.x;
 +    if (r >= pc.rows) return;
++    const uint tok = gl_WorkGroupID.y;
++    const uint xo = tok * pc.xstride;
 +    const uint base = r * pc.n_in;
 +    float acc = 0.0;
 +    uint j = 0u;
 +    for (; j + 1u < pc.n_in; j += 2u) {
-+        acc += bf16_at(base + j) * x[j] + bf16_at(base + j + 1u) * x[j + 1u];
++        acc += bf16_at(base + j) * x[xo + j] + bf16_at(base + j + 1u) * x[xo + j + 1u];
 +    }
-+    if (j < pc.n_in) acc += bf16_at(base + j) * x[j];
-+    o[r] = acc;
++    if (j < pc.n_in) acc += bf16_at(base + j) * x[xo + j];
++    o[tok * pc.ystride + r] = acc;
 +}
 diff --git a/engine/vulkan/shaders/q4/bf16_mv.spv b/engine/vulkan/shaders/q4/bf16_mv.spv
 new file mode 100644
-index 0000000..6a1cb88
+index 0000000..c536066
 Binary files /dev/null and b/engine/vulkan/shaders/q4/bf16_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/dot1_sig.comp b/engine/vulkan/shaders/q4/dot1_sig.comp
 new file mode 100644
@@ -10661,10 +10664,10 @@ index 0000000..143f50d
 Binary files /dev/null and b/engine/vulkan/shaders/q4/moe_route.spv differ
 diff --git a/engine/vulkan/shaders/q4/ple_bcast.comp b/engine/vulkan/shaders/q4/ple_bcast.comp
 new file mode 100644
-index 0000000..49f2faa
+index 0000000..182398c
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/ple_bcast.comp
-@@ -0,0 +1,19 @@
+@@ -0,0 +1,20 @@
 +// ple_bcast.comp - gated[s][i] = value[i] * gate[s].
 +// Thread per element over [hc][ne]. Buffers: VALUE f32 [ne], GATE f32 [hc],
 +// GATED f32 out [hc][ne]. Push {ne, hc}.
@@ -10681,19 +10684,20 @@ index 0000000..49f2faa
 +void main() {
 +    const uint idx = gl_GlobalInvocationID.x;
 +    if (idx >= pc.ne * pc.hc) return;
++    const uint tok = gl_WorkGroupID.z;  // batched prefill (decode grid.z=1)
 +    const uint s = idx / pc.ne;
-+    o[idx] = v[idx - s * pc.ne] * g[s];
++    o[tok * pc.hc * pc.ne + idx] = v[tok * pc.ne + idx - s * pc.ne] * g[tok * pc.hc + s];
 +}
 diff --git a/engine/vulkan/shaders/q4/ple_bcast.spv b/engine/vulkan/shaders/q4/ple_bcast.spv
 new file mode 100644
-index 0000000..d08c80d
+index 0000000..d1492f5
 Binary files /dev/null and b/engine/vulkan/shaders/q4/ple_bcast.spv differ
 diff --git a/engine/vulkan/shaders/q4/ple_conv.comp b/engine/vulkan/shaders/q4/ple_conv.comp
 new file mode 100644
-index 0000000..9b89bad
+index 0000000..f830d46
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/ple_conv.comp
-@@ -0,0 +1,31 @@
+@@ -0,0 +1,37 @@
 +// ple_conv.comp - PLE dilated causal depthwise conv + silu + residual add:
 +//   out[c] = hidden[c] + gated[c] + silu(sum_k w[k][c] * x[c, t-(K-1-k)*dil])
 +// x[c, back] reads NRM (back=0) or HIST taps (back>0): HIST holds the last
@@ -10716,25 +10720,31 @@ index 0000000..9b89bad
 +void main() {
 +    const uint c = gl_GlobalInvocationID.x;
 +    if (c >= pc.dim) return;
++    const int tok = int(gl_WorkGroupID.z);  // batched prefill (decode grid.z=1)
++    const uint tb = uint(tok) * pc.dim;
 +    float acc = 0.0;
 +    for (uint k = 0u; k < pc.K; ++k) {
 +        const uint back = (pc.K - 1u - k) * pc.dilation;
-+        float xv = (back == 0u) ? nrm[c] : hist[(pc.n_taps - back) * pc.dim + c];
++        const int src = tok - int(back);
++        float xv;
++        if (back == 0u) xv = nrm[tb + c];
++        else if (src >= 0) xv = nrm[uint(src) * pc.dim + c];
++        else xv = hist[uint(int(pc.n_taps) + src) * pc.dim + c];
 +        acc += wc[k + pc.K * c] * xv;
 +    }
 +    float co = acc / (1.0 + exp(-acc));
-+    o[c] = o[c] + gated[c] + co;
++    o[tb + c] = o[tb + c] + gated[tb + c] + co;
 +}
 diff --git a/engine/vulkan/shaders/q4/ple_conv.spv b/engine/vulkan/shaders/q4/ple_conv.spv
 new file mode 100644
-index 0000000..4dffd20
+index 0000000..18d96e3
 Binary files /dev/null and b/engine/vulkan/shaders/q4/ple_conv.spv differ
 diff --git a/engine/vulkan/shaders/q4/ple_gate.comp b/engine/vulkan/shaders/q4/ple_gate.comp
 new file mode 100644
-index 0000000..86ac1c9
+index 0000000..6a9e262
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/ple_gate.comp
-@@ -0,0 +1,35 @@
+@@ -0,0 +1,36 @@
 +// ple_gate.comp - PLE per-stream gate: sc = dot(kn[s], qn[s]) / sqrt(ne);
 +// gate[s] = sigmoid(sign(sc) * sqrt(max(|sc|, 1e-6))).
 +// One workgroup (256 threads, stride ne) per stream. Buffers: KN f32
@@ -10754,7 +10764,8 @@ index 0000000..86ac1c9
 +void main() {
 +    const uint s = gl_WorkGroupID.x;
 +    const uint tid = gl_LocalInvocationIndex;
-+    const uint off = s * pc.ne;
++    const uint tok = gl_WorkGroupID.z;  // batched prefill (decode grid.z=1)
++    const uint off = tok * pc.hc * pc.ne + s * pc.ne;
 +    float part = 0.0;
 +    for (uint i = tid; i < pc.ne; i += 256u) part += kn[off + i] * qn[off + i];
 +    red[tid] = part;
@@ -10767,12 +10778,12 @@ index 0000000..86ac1c9
 +        float sc = red[0] / sqrt(float(pc.ne));
 +        float a = max(abs(sc), 1e-6);
 +        float sg = (sc > 0.0) ? 1.0 : ((sc < 0.0) ? -1.0 : 0.0);
-+        g[s] = 1.0 / (1.0 + exp(-sg * sqrt(a)));
++        g[tok * pc.hc + s] = 1.0 / (1.0 + exp(-sg * sqrt(a)));
 +    }
 +}
 diff --git a/engine/vulkan/shaders/q4/ple_gate.spv b/engine/vulkan/shaders/q4/ple_gate.spv
 new file mode 100644
-index 0000000..7928cc1
+index 0000000..97863aa
 Binary files /dev/null and b/engine/vulkan/shaders/q4/ple_gate.spv differ
 diff --git a/engine/vulkan/shaders/q4/q4k_gemm.comp b/engine/vulkan/shaders/q4/q4k_gemm.comp
 new file mode 100644
@@ -11036,10 +11047,10 @@ index 0000000..3dd1325
 Binary files /dev/null and b/engine/vulkan/shaders/q4/q4k_mv.spv differ
 diff --git a/engine/vulkan/shaders/q4/q5k_logits.comp b/engine/vulkan/shaders/q4/q5k_logits.comp
 new file mode 100644
-index 0000000..d1254a6
+index 0000000..5886f47
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/q5k_logits.comp
-@@ -0,0 +1,107 @@
+@@ -0,0 +1,109 @@
 +// q5k_logits.comp - Q5_K unembed tile partials for Qwen4 argmax (v2 warp-per-row).
 +// 8 rows per workgroup (warp/row); lane owns 1 byte-column per chunk.
 +// Q5_K block = 176 bytes: d, dmin, scales[12], qh[32], qs[128] (+48).
@@ -11054,7 +11065,7 @@ index 0000000..d1254a6
 +layout(set = 0, binding = 2) writeonly buffer PVAL { float pval[]; };
 +layout(set = 0, binding = 3) writeonly buffer PIDX { uint pidx[]; };
 +
-+layout(push_constant) uniform PC { uint D; uint rows; } pc;
++layout(push_constant) uniform PC { uint D; uint rows; } pc;  // token=WG.z (decode grid.z=1); tiles=(rows+7)/8
 +
 +uint byte_at(uint idx) {
 +    return (w[idx >> 2] >> ((idx & 3u) * 8u)) & 0xFFu;
@@ -11107,8 +11118,9 @@ index 0000000..d1254a6
 +                const uint qhb = byte_at(blk + 16u + lane);
 +                const float qlo = float(byte & 0xFu) + (((qhb >> (2u * c)) & 1u) != 0u ? 16.0 : 0.0);
 +                const float qhi = float(byte >> 4u) + (((qhb >> (2u * c + 1u)) & 1u) != 0u ? 16.0 : 0.0);
-+                acc += (d1 * qlo - m1v) * x[b * 256u + c * 64u + lane];
-+                acc += (d2 * qhi - m2v) * x[b * 256u + c * 64u + 32u + lane];
++                const uint xo = gl_WorkGroupID.z * pc.D;
++                acc += (d1 * qlo - m1v) * x[xo + b * 256u + c * 64u + lane];
++                acc += (d2 * qhi - m2v) * x[xo + b * 256u + c * 64u + 32u + lane];
 +            }
 +        }
 +    }
@@ -11143,13 +11155,14 @@ index 0000000..d1254a6
 +        if (sval[1] > sval[0] || (sval[1] == sval[0] && sidx[1] < sidx[0])) {
 +            sval[0] = sval[1]; sidx[0] = sidx[1];
 +        }
-+        pval[gl_WorkGroupID.x] = sval[0];
-+        pidx[gl_WorkGroupID.x] = sidx[0];
++        const uint toi = gl_WorkGroupID.z * ((pc.rows + 7u) >> 3u) + gl_WorkGroupID.x;
++        pval[toi] = sval[0];
++        pidx[toi] = sidx[0];
 +    }
 +}
 diff --git a/engine/vulkan/shaders/q4/q5k_logits.spv b/engine/vulkan/shaders/q4/q5k_logits.spv
 new file mode 100644
-index 0000000..424c60a
+index 0000000..5c51bd7
 Binary files /dev/null and b/engine/vulkan/shaders/q4/q5k_logits.spv differ
 diff --git a/engine/vulkan/shaders/q4/q6_gemm.comp b/engine/vulkan/shaders/q4/q6_gemm.comp
 new file mode 100644
@@ -12064,10 +12077,10 @@ index 0000000..7d08eff
 +}  // namespace q4gguf
 diff --git a/engine/vulkan/src/q4_runner.cpp b/engine/vulkan/src/q4_runner.cpp
 new file mode 100644
-index 0000000..2b5e33e
+index 0000000..f9ebd1c
 --- /dev/null
 +++ b/engine/vulkan/src/q4_runner.cpp
-@@ -0,0 +1,1005 @@
+@@ -0,0 +1,1021 @@
 +// q4_runner.cpp - tape order per wubu_qwen4_layer.c:
 +//   embed broadcast -> [PLE if L1] -> per layer:
 +//     hc_mix(attn) -> GDN block | QSA block -> hc_combine(attn inject)
@@ -12157,6 +12170,7 @@ index 0000000..2b5e33e
 +    d.args = {vk::Arg::B(W, woff), vk::Arg::B(X, xoff), vk::Arg::B(Y, yoff), vk::Arg::V(n_in), vk::Arg::V(rows)};
 +    if (type == 8) d.args.push_back(vk::Arg::V(scale));
 +    if (type == 0) { d.args.push_back(vk::Arg::V(0u)); d.args.push_back(vk::Arg::V(rows)); }  // f32 xstride/ystride (decode M=1)
++    if (type == 30) { d.args.push_back(vk::Arg::V(0u)); d.args.push_back(vk::Arg::V(rows)); }  // bf16 xstride/ystride (decode M=1)
 +    if (type == 16 || type == 17 || type == 22 || type == 18) {
 +        const uint32_t iqbs = type == 16 ? 66 : type == 17 ? 74 : type == 22 ? 82 : 98;
 +        d.args.push_back(vk::Arg::V(rows * (n_in / 256) * iqbs));  // estr (single expert)
@@ -12658,6 +12672,13 @@ index 0000000..2b5e33e
 +            d.grid[0] = (N + 7) / 8; d.grid[2] = M; d.tg[0] = 256; run1(d);
 +            return;
 +        }
++        if (type == 30) {  // batched BF16 matvec over tokens (leg52): one dispatch
++            vk::Dispatch d; d.p = &pipe["bf16_mv"];
++            d.args = {vk::Arg::B(W, woff), vk::Arg::B(X, xoff), vk::Arg::B(Y, yoff),
++                      vk::Arg::V(K), vk::Arg::V(N), vk::Arg::V(xstride), vk::Arg::V(ystride)};
++            d.grid[0] = (N + 255) / 256; d.grid[1] = M; d.tg[0] = 256; run1(d);
++            return;
++        }
 +        for (uint32_t t = 0; t < M; ++t)
 +            gemv(W, X, Y, type, K, N, scale, woff, xoff + (size_t)t * xstride * 4, yoff + (size_t)t * ystride * 4);
 +        return;
@@ -12752,6 +12773,10 @@ index 0000000..2b5e33e
 +        pf_logits = A((size_t)M * NEXP); pf_idx = A((size_t)M * KUSE); pf_wsel = A((size_t)M * KUSE);
 +        pf_ednall = A((size_t)M * KUSE * NE); pf_egu = A((size_t)M * KUSE * FF); pf_euu = A((size_t)M * KUSE * FF);
 +        pf_edns = A((size_t)M * NE); pf_sg = A(M); pf_ids = A(M); pf_emb = A((size_t)M * NE); pf_egs = A((size_t)M * FF);
++        pf_ple_emb = A((size_t)M * 2048); pf_ple_key = A((size_t)M * HID); pf_ple_val = A((size_t)M * NE);
++        pf_ple_kn = A((size_t)M * HID); pf_ple_qn = A((size_t)M * HID); pf_ple_gate = A((size_t)M * HC);
++        pf_ple_gated = A((size_t)M * HID); pf_ple_nrm = A((size_t)M * HID);
++        pf_pval = A((size_t)M * 31040 * 4); pf_pidx = A((size_t)M * 31040 * 4); pf_outidx = A((size_t)M * 4); pf_outval = A((size_t)M * 4);
 +        pf_gx = A((size_t)M * KUSE * NE);  // gathered pick rows [M*KUSE][NE] (leg47)
 +        pf_A = ctx.alloc((size_t)Mp * 8192); pf_SX = ctx.alloc((size_t)Mp * 256 * 4); pf_SUM = ctx.alloc((size_t)Mp * 256 * 4);
 +        std::memset(pf_A.ptr, 0, pf_A.bytes);
@@ -12827,17 +12852,10 @@ index 0000000..2b5e33e
 +            const q4gguf::Tensor* tt = T("per_layer_token_embd.weight");
 +            const uint8_t* tbl = (const uint8_t*)shard_base[tt->shard] + tt->file_off;
 +            const size_t rowb = (size_t)(tt->dims[0] / 32) * 18;
-+            auto gn = [&](const vk::Buffer& X, size_t xoff, const char* wname, const vk::Buffer& Y, size_t yoff) {
-+                vk::Dispatch d; d.p = &pipe["hc_norm_gamma"];
-+                d.args = {vk::Arg::B(X, xoff), vk::Arg::B(DW(wname)), vk::Arg::B(Y, yoff),
-+                          vk::Arg::V(NE), vk::Arg::V(EPS), vk::Arg::V(HC * NE)};
-+                d.grid[0] = HC; d.tg[0] = 256; run1(d);
-+            };
++            // Batched PLE (leg52): host hash+embed rows, then GPU batched chain.
++            float* pemb = pf_ple_emb.as<float>();
 +            for (uint32_t t = 0; t < M; ++t) {
 +                const int32_t tok = toks[t];
-+                // CPU-tool semantics: predecessor history empty beyond this
-+                // token (ctx = {tok, EOS, EOS}); ple_hist state still carries
-+                // across tokens within this prefill exactly like decode steps.
 +                int32_t ctxv[3] = {tok, EOS, EOS};
 +                int64_t rows16[16];
 +                for (int n = 2; n <= 3; ++n) {
@@ -12848,28 +12866,41 @@ index 0000000..2b5e33e
 +                        rows16[h] = (int64_t)(mixedh % (uint64_t)VOC[h]) + OFF[h];
 +                    }
 +                }
-+                float* pe = ple_emb.as<float>();
-+                for (int h = 0; h < 16; ++h) iq4nl_row(tbl + (size_t)rows16[h] * rowb, pe + h * 128, 128);
-+                gemv(DW("blk.1.ple_key.weight"), ple_emb, ple_key, 30, 2048, HID);
-+                gemv(DW("blk.1.ple_value.weight"), ple_emb, ple_val, 30, 2048, NE);
-+                gn(ple_key, 0, "blk.1.ple_norm_key.weight", ple_kn, 0);
-+                gn(pf_streams, (size_t)t * HID * 4, "blk.1.ple_norm_query.weight", ple_qn, 0);
-+                {   vk::Dispatch d; d.p = &pipe["ple_gate"];
-+                    d.args = {vk::Arg::B(ple_kn), vk::Arg::B(ple_qn), vk::Arg::B(ple_gate4), vk::Arg::V(NE), vk::Arg::V(HC)};
-+                    d.grid[0] = HC; d.tg[0] = 256; run1(d); }
-+                {   vk::Dispatch d; d.p = &pipe["ple_bcast"];
-+                    d.args = {vk::Arg::B(ple_val), vk::Arg::B(ple_gate4), vk::Arg::B(ple_gated), vk::Arg::V(NE), vk::Arg::V(HC)};
-+                    d.grid[0] = (HID + 255) / 256; d.tg[0] = 256; run1(d); }
-+                gn(ple_gated, 0, "blk.1.ple_norm_conv.weight", ple_nrm, 0);
-+                {   vk::Dispatch d; d.p = &pipe["ple_conv"];
-+                    d.args = {vk::Arg::B(ple_nrm), vk::Arg::B(ple_hist), vk::Arg::B(DW("blk.1.ple_conv1d.weight")),
-+                              vk::Arg::B(ple_gated), vk::Arg::B(pf_streams, (size_t)t * HID * 4),
-+                              vk::Arg::V(HID), vk::Arg::V(4u), vk::Arg::V(3u), vk::Arg::V(9u)};
-+                    d.grid[0] = (HID + 255) / 256; d.tg[0] = 256; run1(d); }
-+                flushsync();
++                for (int h = 0; h < 16; ++h) iq4nl_row(tbl + (size_t)rows16[h] * rowb, pemb + (size_t)t * 2048 + h * 128, 128);
++            }
++            gemm_b(DW("blk.1.ple_key.weight"), 30, pf_ple_emb, pf_ple_key, 2048, HID, 1.0f, 0, 0, 0, M);
++            gemm_b(DW("blk.1.ple_value.weight"), 30, pf_ple_emb, pf_ple_val, 2048, NE, 1.0f, 0, 0, 0, M);
++            auto gnb = [&](const vk::Buffer& X, uint32_t ts, const char* wname, const vk::Buffer& Y) {
++                vk::Dispatch d; d.p = &pipe["hc_norm_gamma"];
++                d.args = {vk::Arg::B(X), vk::Arg::B(DW(wname)), vk::Arg::B(Y),
++                          vk::Arg::V(NE), vk::Arg::V(EPS), vk::Arg::V(ts)};
++                d.grid[0] = HC; d.grid[2] = M; d.tg[0] = 256; run1(d);
++            };
++            gnb(pf_ple_key, HID, "blk.1.ple_norm_key.weight", pf_ple_kn);
++            gnb(pf_streams, HID, "blk.1.ple_norm_query.weight", pf_ple_qn);
++            {   vk::Dispatch d; d.p = &pipe["ple_gate"];
++                d.args = {vk::Arg::B(pf_ple_kn), vk::Arg::B(pf_ple_qn), vk::Arg::B(pf_ple_gate), vk::Arg::V(NE), vk::Arg::V(HC)};
++                d.grid[0] = HC; d.grid[2] = M; d.tg[0] = 256; run1(d); }
++            {   vk::Dispatch d; d.p = &pipe["ple_bcast"];
++                d.args = {vk::Arg::B(pf_ple_val), vk::Arg::B(pf_ple_gate), vk::Arg::B(pf_ple_gated), vk::Arg::V(NE), vk::Arg::V(HC)};
++                d.grid[0] = (HID + 255) / 256; d.grid[2] = M; d.tg[0] = 256; run1(d); }
++            gnb(pf_ple_gated, HID, "blk.1.ple_norm_conv.weight", pf_ple_nrm);
++            {   vk::Dispatch d; d.p = &pipe["ple_conv"];
++                d.args = {vk::Arg::B(pf_ple_nrm), vk::Arg::B(ple_hist), vk::Arg::B(DW("blk.1.ple_conv1d.weight")),
++                          vk::Arg::B(pf_ple_gated), vk::Arg::B(pf_streams),
++                          vk::Arg::V(HID), vk::Arg::V(4u), vk::Arg::V(3u), vk::Arg::V(9u)};
++                d.grid[0] = (HID + 255) / 256; d.grid[2] = M; d.tg[0] = 256; run1(d); }
++            flushsync();
++            {   // rebuild ple_hist = last 9 normalised rows (old tail + this chunk)
 +                float* hist = ple_hist.as<float>();
-+                std::memmove(hist, hist + HID, 8 * HID * 4);
-+                std::memcpy(hist + 8 * HID, ple_nrm.as<float>(), HID * 4);
++                const float* nrm = pf_ple_nrm.as<float>();
++                std::vector<float> nh((size_t)9 * HID);
++                for (int s2 = 0; s2 < 9; ++s2) {
++                    int src = (int)M - 9 + s2;
++                    const float* row = (src >= 0) ? nrm + (size_t)src * HID : hist + (size_t)(s2 + (int)M) * HID;
++                    std::memcpy(nh.data() + (size_t)s2 * HID, row, HID * 4);
++                }
++                std::memcpy(hist, nh.data(), (size_t)9 * HID * 4);
 +            }
 +        }
 +
@@ -13052,17 +13083,15 @@ index 0000000..2b5e33e
 +    }
 +    const uint32_t ROWS = 248320;
 +    const uint32_t tiles = (ROWS + 7) / 8;
-+    for (uint32_t t = 0; t < M; ++t) {
-+        {   vk::Dispatch d; d.p = &pipe["q5k_logits"];
-+            d.args = {vk::Arg::B(DW("output.weight")), vk::Arg::B(pf_mixed, (size_t)t * NE * 4),
-+                      vk::Arg::B(pval), vk::Arg::B(pidx), vk::Arg::V(NE), vk::Arg::V(ROWS)};
-+            d.grid[0] = tiles; d.tg[0] = 256; run1(d); }
-+        {   vk::Dispatch d; d.p = &pipe["argmax_reduce"];
-+            d.args = {vk::Arg::B(pval), vk::Arg::B(pidx), vk::Arg::B(outidx), vk::Arg::B(outval), vk::Arg::V(tiles)};
-+            d.grid[0] = 1; d.tg[0] = 256; run1(d); }
-+        flushsync();
-+        pf_argmax.push_back((int)outidx.as<uint32_t>()[0]);
-+    }
++    {   vk::Dispatch d; d.p = &pipe["q5k_logits"];  // batched head (leg52): 1 dispatch all tokens
++        d.args = {vk::Arg::B(DW("output.weight")), vk::Arg::B(pf_mixed),
++                  vk::Arg::B(pf_pval), vk::Arg::B(pf_pidx), vk::Arg::V(NE), vk::Arg::V(ROWS)};
++        d.grid[0] = tiles; d.grid[2] = M; d.tg[0] = 256; run1(d); }
++    {   vk::Dispatch d; d.p = &pipe["argmax_reduce"];
++        d.args = {vk::Arg::B(pf_pval), vk::Arg::B(pf_pidx), vk::Arg::B(pf_outidx), vk::Arg::B(pf_outval), vk::Arg::V(tiles)};
++        d.grid[0] = 1; d.grid[1] = M; d.tg[0] = 256; run1(d); }
++    flushsync();
++    for (uint32_t t = 0; t < M; ++t) pf_argmax.push_back((int)pf_outidx.as<uint32_t>()[t]);
 +    if (std::getenv("PF_PHASE"))
 +        std::fprintf(stderr, "pfsub: ffnmix+router=%.2f routeSync+memset=%.2f gather=%.2f experts=%.2f shared+flush=%.2f\n",
 +                     pf_sub[1], pf_sub[2], pf_sub[3], pf_sub[4], pf_exp_s);
@@ -13075,10 +13104,10 @@ index 0000000..2b5e33e
 +}  // namespace q4run
 diff --git a/engine/vulkan/src/q4_runner.h b/engine/vulkan/src/q4_runner.h
 new file mode 100644
-index 0000000..3f7d8c1
+index 0000000..642f7f6
 --- /dev/null
 +++ b/engine/vulkan/src/q4_runner.h
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,140 @@
 +// q4_runner.h - Qwen4 decode runner on vk_rt: dense-resident weights,
 +// per-token expert staging from mmap, sequential tape of the gated q4
 +// kernels (one ctx.run per dispatch; barrier-default). Geometry and layer
@@ -13169,6 +13198,8 @@ index 0000000..3f7d8c1
 +    vk::Buffer pf_qkvz, pf_qkv, pf_z, pf_y, pf_ba, pf_yo;
 +    vk::Buffer pf_qg, pf_qq, pf_gt, pf_k, pf_v, pf_attnout;
 +    vk::Buffer pf_logits, pf_idx, pf_wsel, pf_ednall, pf_egu, pf_euu, pf_edns, pf_sg, pf_ids, pf_emb, pf_egs;
++    vk::Buffer pf_ple_emb, pf_ple_key, pf_ple_val, pf_ple_kn, pf_ple_qn, pf_ple_gate, pf_ple_gated, pf_ple_nrm;  // leg52 batched PLE
++    vk::Buffer pf_pval, pf_pidx, pf_outidx, pf_outval;  // leg52 batched head
 +    vk::Buffer pf_A, pf_SX, pf_SUM, pf_BSCR;
 +    uint32_t pf_M = 0; size_t pf_bscr_cap = 0;
 +    void run1(vk::Dispatch& d) { tape.push_back(d); }
