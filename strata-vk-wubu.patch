@@ -4890,10 +4890,10 @@ index 7a00761..e5bef28 100644
              load_shard(m[1].str() + num + m[3].str() + m[4].str() + m[5].str(), i == 1);
          }
 diff --git a/engine/vulkan/CMakeLists.txt b/engine/vulkan/CMakeLists.txt
-index 6707c27..64f04ae 100644
+index 6707c27..abd5c38 100644
 --- a/engine/vulkan/CMakeLists.txt
 +++ b/engine/vulkan/CMakeLists.txt
-@@ -39,6 +39,32 @@ add_executable(vk_transfer_test tests/vk_transfer_test.cpp)
+@@ -39,6 +39,34 @@ add_executable(vk_transfer_test tests/vk_transfer_test.cpp)
  target_link_libraries(vk_transfer_test PRIVATE vk_rt)
  add_executable(vk_drain_budget_test tests/vk_drain_budget_test.cpp)
  target_link_libraries(vk_drain_budget_test PRIVATE vk_rt)
@@ -4923,6 +4923,8 @@ index 6707c27..64f04ae 100644
 +target_link_libraries(gdn_prep_test PRIVATE vk_rt)
 +add_executable(gdn_step_test tests/gdn_step_test.cpp)
 +target_link_libraries(gdn_step_test PRIVATE vk_rt)
++add_executable(gdn_norm_gate_test tests/gdn_norm_gate_test.cpp)
++target_link_libraries(gdn_norm_gate_test PRIVATE vk_rt)
  
  # Phase 2+: strata_vulkan_host (shared engine core from ../src compiled as
  # CXX) + strata_vulkan_kernels (src/engine/*.cpp Vulkan impls + generated
@@ -8460,6 +8462,50 @@ diff --git a/engine/vulkan/shaders/q4/argmax_reduce.spv b/engine/vulkan/shaders/
 new file mode 100644
 index 0000000..51f01c2
 Binary files /dev/null and b/engine/vulkan/shaders/q4/argmax_reduce.spv differ
+diff --git a/engine/vulkan/shaders/q4/gdn_norm_gate.comp b/engine/vulkan/shaders/q4/gdn_norm_gate.comp
+new file mode 100644
+index 0000000..7b631b7
+--- /dev/null
++++ b/engine/vulkan/shaders/q4/gdn_norm_gate.comp
+@@ -0,0 +1,34 @@
++// gdn_norm_gate.comp - grouped RMSNorm + sigmoid gate for GDN output.
++// One workgroup (128 threads = d_v) per v-head. y is normalised per head
++// (shared gamma ssm_norm[i], i = position within head), THEN multiplied by
++// sigmoid(z) - order matters (rms(y*s) != rms(y)); see wubu_qwen4_layer.c.
++// In-place on Y. Buffers: Y f32 (4096), Z f32 (4096), NORM f32 (128).
++// Push {n_v_head, d_v, eps}.
++#version 450
++
++layout(local_size_x = 128) in;
++
++layout(set = 0, binding = 0) buffer Y { float y[]; };
++layout(set = 0, binding = 1) readonly buffer Z { float z[]; };
++layout(set = 0, binding = 2) readonly buffer NORM { float n[]; };
++
++layout(push_constant) uniform PC { uint nvh; uint dv; float eps; } pc;
++
++shared float red[128];
++
++void main() {
++    const uint h = gl_WorkGroupID.x;
++    const uint tid = gl_LocalInvocationIndex;
++    const uint off = h * pc.dv;
++    float v = y[off + tid];
++    red[tid] = v * v;
++    barrier();
++    for (uint stride = 64u; stride > 0u; stride >>= 1u) {
++        if (tid < stride) red[tid] += red[tid + stride];
++        barrier();
++    }
++    const float inv = inversesqrt(red[0] / float(pc.dv) + pc.eps);
++    float outv = v * inv * n[tid];
++    outv *= 1.0 / (1.0 + exp(-z[off + tid]));
++    y[off + tid] = outv;
++}
+diff --git a/engine/vulkan/shaders/q4/gdn_norm_gate.spv b/engine/vulkan/shaders/q4/gdn_norm_gate.spv
+new file mode 100644
+index 0000000..50715f7
+Binary files /dev/null and b/engine/vulkan/shaders/q4/gdn_norm_gate.spv differ
 diff --git a/engine/vulkan/shaders/q4/gdn_prep_conv.comp b/engine/vulkan/shaders/q4/gdn_prep_conv.comp
 new file mode 100644
 index 0000000..ce2b8e9
@@ -12137,6 +12183,70 @@ index d329ea4..11648b1 100644
      bool safe_math_locked_ = false;
  };
  
+diff --git a/engine/vulkan/tests/gdn_norm_gate_test.cpp b/engine/vulkan/tests/gdn_norm_gate_test.cpp
+new file mode 100644
+index 0000000..fa0d29b
+--- /dev/null
++++ b/engine/vulkan/tests/gdn_norm_gate_test.cpp
+@@ -0,0 +1,58 @@
++// gdn_norm_gate_test.cpp - gate for gdn_norm_gate.comp vs double oracle
++// (per-head RMSNorm with shared gamma, then sigmoid(z); wubu_qwen4_layer.c
++// order). Real shape 32 heads x 128. Exit 0 = PASS.
++#include "../src/vk_rt.h"
++
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++
++static uint32_t rng_state = 0x77d1u;
++static float rng_f() {
++    rng_state ^= rng_state << 13; rng_state ^= rng_state >> 17; rng_state ^= rng_state << 5;
++    return (float)((rng_state >> 8) & 0xFFFFFF) / 16777216.0f * 2.0f - 1.0f;
++}
++
++int main() {
++    vk::Context ctx;
++    std::fprintf(stderr, "device: %s\n", ctx.device_name().c_str());
++    ctx.kernel_dir = "shaders/q4";
++    int lib = ctx.compile({"gdn_norm_gate.comp"});
++    vk::Pipeline p = ctx.pipeline(lib, "gdn_norm_gate");
++
++    const uint32_t NVH = 32, DV = 128;
++    const float eps = 1e-6f;
++    std::vector<float> y((size_t)NVH * DV), z((size_t)NVH * DV), n(DV);
++    for (auto& v : y) v = rng_f() * 3.0f;
++    for (auto& v : z) v = rng_f() * 2.0f;
++    for (auto& v : n) v = 1.0f + rng_f() * 0.5f;
++    vk::Buffer by = ctx.alloc(y.size() * 4), bz = ctx.alloc(z.size() * 4), bn = ctx.alloc(n.size() * 4);
++    std::memcpy(by.ptr, y.data(), y.size() * 4);
++    std::memcpy(bz.ptr, z.data(), z.size() * 4);
++    std::memcpy(bn.ptr, n.data(), n.size() * 4);
++    vk::Dispatch d; d.p = &p;
++    d.args = {vk::Arg::B(by), vk::Arg::B(bz), vk::Arg::B(bn),
++              vk::Arg::V(NVH), vk::Arg::V(DV), vk::Arg::V(eps)};
++    d.grid[0] = NVH; d.tg[0] = 128;
++    ctx.run({d});
++    const float* gy = by.as<float>();
++    double worst = 0.0;
++    int bad = 0;
++    for (uint32_t h = 0; h < NVH; ++h) {
++        double ss = 0.0;
++        for (uint32_t i = 0; i < DV; ++i) ss += (double)y[h * DV + i] * y[h * DV + i];
++        double inv = 1.0 / std::sqrt(ss / DV + eps);
++        for (uint32_t i = 0; i < DV; ++i) {
++            double want = y[h * DV + i] * inv * n[i] * (1.0 / (1.0 + std::exp(-(double)z[h * DV + i])));
++            double rel = std::fabs(gy[h * DV + i] - want) / (std::fabs(want) + 1e-6);
++            if (rel > worst) worst = rel;
++            if (!std::isfinite(gy[h * DV + i])) ++bad;
++        }
++    }
++    std::fprintf(stderr, "worst_rel=%.3g bad=%d\n", worst, bad);
++    if (bad || worst > 1e-4) return 1;
++    std::fprintf(stderr, "PASS gdn_norm_gate\n");
++    return 0;
++}
 diff --git a/engine/vulkan/tests/gdn_prep_test.cpp b/engine/vulkan/tests/gdn_prep_test.cpp
 new file mode 100644
 index 0000000..c4aa66c
