@@ -8858,10 +8858,10 @@ index 0000000..fddab37
 Binary files /dev/null and b/engine/vulkan/shaders/q4/gdn_step.spv differ
 diff --git a/engine/vulkan/shaders/q4/hc_combine.comp b/engine/vulkan/shaders/q4/hc_combine.comp
 new file mode 100644
-index 0000000..5328b04
+index 0000000..65883ae
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/hc_combine.comp
-@@ -0,0 +1,21 @@
+@@ -0,0 +1,22 @@
 +// hc_combine.comp - HC combine: streams[s] += block * 2*sigmoid(inject[s]).
 +// Thread per (s,i) element over [hc][D]. Buffers: STREAMS f32 in/out,
 +// BLOCK f32 [D], INJECT f32 [hc]. Push {D, hc}.
@@ -8873,26 +8873,27 @@ index 0000000..5328b04
 +layout(set = 0, binding = 1) readonly buffer BLOCK { float blk[]; };
 +layout(set = 0, binding = 2) readonly buffer INJECT { float inj[]; };
 +
-+layout(push_constant) uniform PC { uint D; uint hc; } pc;
++layout(push_constant) uniform PC { uint D; uint hc; uint tstride; } pc;
 +
 +void main() {
 +    const uint idx = gl_GlobalInvocationID.x;
 +    if (idx >= pc.D * pc.hc) return;
 +    const uint s = idx / pc.D;
 +    const uint i = idx - s * pc.D;
-+    float w = 2.0 / (1.0 + exp(-inj[s]));
-+    st[idx] += blk[i] * w;
++    const uint tok = gl_WorkGroupID.z;
++    float w = 2.0 / (1.0 + exp(-inj[tok * pc.hc + s]));
++    st[tok * pc.tstride + idx] += blk[tok * pc.D + i] * w;
 +}
 diff --git a/engine/vulkan/shaders/q4/hc_combine.spv b/engine/vulkan/shaders/q4/hc_combine.spv
 new file mode 100644
-index 0000000..955e9a5
+index 0000000..647a61f
 Binary files /dev/null and b/engine/vulkan/shaders/q4/hc_combine.spv differ
 diff --git a/engine/vulkan/shaders/q4/hc_mix_collapse.comp b/engine/vulkan/shaders/q4/hc_mix_collapse.comp
 new file mode 100644
-index 0000000..cd1516e
+index 0000000..232885f
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/hc_mix_collapse.comp
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,25 @@
 +// hc_mix_collapse.comp - HC pre-mix step 4: mixed = mean_s xn[s]*sigmoid(gate[s]).
 +// Thread per element i in [0,D). Buffers: XN f32 [hc][D], GATE f32 [hc][D],
 +// MIXED f32 [D]. Push {D, hc}.
@@ -8904,25 +8905,27 @@ index 0000000..cd1516e
 +layout(set = 0, binding = 1) readonly buffer GATE { float gate[]; };
 +layout(set = 0, binding = 2) writeonly buffer MIXED { float mixed[]; };
 +
-+layout(push_constant) uniform PC { uint D; uint hc; } pc;
++layout(push_constant) uniform PC { uint D; uint hc; uint tstride; } pc;
 +
 +void main() {
 +    const uint i = gl_GlobalInvocationID.x;
 +    if (i >= pc.D) return;
++    const uint tok = gl_WorkGroupID.z;
++    const uint xb = tok * pc.tstride;
 +    float acc = 0.0;
 +    for (uint s = 0u; s < pc.hc; ++s) {
-+        float g = 1.0 / (1.0 + exp(-gate[s * pc.D + i]));
-+        acc += xn[s * pc.D + i] * g;
++        float g = 1.0 / (1.0 + exp(-gate[xb + s * pc.D + i]));
++        acc += xn[xb + s * pc.D + i] * g;
 +    }
-+    mixed[i] = acc / float(pc.hc);
++    mixed[tok * pc.D + i] = acc / float(pc.hc);
 +}
 diff --git a/engine/vulkan/shaders/q4/hc_mix_collapse.spv b/engine/vulkan/shaders/q4/hc_mix_collapse.spv
 new file mode 100644
-index 0000000..0d6ffbe
+index 0000000..2cdf490
 Binary files /dev/null and b/engine/vulkan/shaders/q4/hc_mix_collapse.spv differ
 diff --git a/engine/vulkan/shaders/q4/hc_norm_gamma.comp b/engine/vulkan/shaders/q4/hc_norm_gamma.comp
 new file mode 100644
-index 0000000..abc3fe0
+index 0000000..d7c0325
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/hc_norm_gamma.comp
 @@ -0,0 +1,37 @@
@@ -8939,14 +8942,14 @@ index 0000000..abc3fe0
 +layout(set = 0, binding = 1) readonly buffer GAMMA { float g[]; };
 +layout(set = 0, binding = 2) writeonly buffer OUT { float o[]; };
 +
-+layout(push_constant) uniform PC { uint D; float eps; } pc;
++layout(push_constant) uniform PC { uint D; float eps; uint tstride; } pc;
 +
 +shared float red[256];
 +
 +void main() {
 +    const uint s = gl_WorkGroupID.x;
 +    const uint tid = gl_LocalInvocationIndex;
-+    const uint off = s * pc.D;
++    const uint off = gl_WorkGroupID.z * pc.tstride + s * pc.D;
 +    float ss = 0.0;
 +    for (uint d = tid; d < pc.D; d += 256u) {
 +        float v = x[off + d];
@@ -8960,19 +8963,19 @@ index 0000000..abc3fe0
 +    }
 +    const float inv = inversesqrt(red[0] / float(pc.D) + pc.eps);
 +    for (uint d = tid; d < pc.D; d += 256u) {
-+        o[off + d] = x[off + d] * inv * g[off + d];
++        o[off + d] = x[off + d] * inv * g[s * pc.D + d];
 +    }
 +}
 diff --git a/engine/vulkan/shaders/q4/hc_norm_gamma.spv b/engine/vulkan/shaders/q4/hc_norm_gamma.spv
 new file mode 100644
-index 0000000..275a1c1
+index 0000000..67405a8
 Binary files /dev/null and b/engine/vulkan/shaders/q4/hc_norm_gamma.spv differ
 diff --git a/engine/vulkan/shaders/q4/hc_silu_split.comp b/engine/vulkan/shaders/q4/hc_silu_split.comp
 new file mode 100644
-index 0000000..6feb4f1
+index 0000000..6420792
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/hc_silu_split.comp
-@@ -0,0 +1,23 @@
+@@ -0,0 +1,25 @@
 +// hc_silu_split.comp - HC step 3+5: lo = silu(lo_inj[0..hc_lr]) in place;
 +// inject_out = lo_inj[hc_lr..hc_lr+hc] copied out (unscaled, pre-silu tail).
 +// Thread per element of LO_INJ (hc_lr+hc). Buffers: LO_INJ f32 in/out
@@ -8985,20 +8988,22 @@ index 0000000..6feb4f1
 +layout(set = 0, binding = 0) buffer LO { float lo[]; };
 +layout(set = 0, binding = 1) writeonly buffer INJECT { float inj[]; };
 +
-+layout(push_constant) uniform PC { uint hc_lr; uint hc; } pc;
++layout(push_constant) uniform PC { uint hc_lr; uint hc; uint tstride; } pc;
 +
 +void main() {
 +    const uint i = gl_GlobalInvocationID.x;
++    const uint tok = gl_WorkGroupID.z;
++    const uint lo_off = tok * pc.tstride;
 +    if (i < pc.hc_lr) {
-+        float v = lo[i];
-+        lo[i] = v / (1.0 + exp(-v));
++        float v = lo[lo_off + i];
++        lo[lo_off + i] = v / (1.0 + exp(-v));
 +    } else if (i < pc.hc_lr + pc.hc) {
-+        inj[i - pc.hc_lr] = lo[i];
++        inj[tok * pc.hc + i - pc.hc_lr] = lo[lo_off + i];
 +    }
 +}
 diff --git a/engine/vulkan/shaders/q4/hc_silu_split.spv b/engine/vulkan/shaders/q4/hc_silu_split.spv
 new file mode 100644
-index 0000000..ff1c0a8
+index 0000000..59bdce4
 Binary files /dev/null and b/engine/vulkan/shaders/q4/hc_silu_split.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2s_mv.comp b/engine/vulkan/shaders/q4/iq2s_mv.comp
 new file mode 100644
@@ -10518,10 +10523,10 @@ index 0000000..8e37e12
 Binary files /dev/null and b/engine/vulkan/shaders/q4/kv_store.spv differ
 diff --git a/engine/vulkan/shaders/q4/moe_route.comp b/engine/vulkan/shaders/q4/moe_route.comp
 new file mode 100644
-index 0000000..eda9b2e
+index 0000000..bfb9107
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/moe_route.comp
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,69 @@
 +// moe_route.comp - Qwen4 MoE router: softmax over all expert logits,
 +// top-k (ties to lower index), renormalise selected weights to sum 1.
 +// One workgroup (256 threads). Softmax in float (C ref: float exp, double
@@ -10563,7 +10568,8 @@ index 0000000..eda9b2e
 +
 +void main() {
 +    const uint tid = gl_LocalInvocationIndex;
-+    float lv = (tid < pc.n_exp) ? lg[tid] : -1e30;
++    const uint tok = gl_WorkGroupID.z;
++    float lv = (tid < pc.n_exp) ? lg[tok * pc.n_exp + tid] : -1e30;
 +    float sum;
 +    tree_max_sum(lv, sum);
 +    if (tid == 0u) {
@@ -10585,14 +10591,14 @@ index 0000000..eda9b2e
 +        }
 +        float winv = 1.0 / ws;
 +        for (uint s = 0u; s < pc.k; ++s) {
-+            idx[s] = sel[s];
-+            w[s] = wsel[s] * winv;
++            idx[tok * pc.k + s] = sel[s];
++            w[tok * pc.k + s] = wsel[s] * winv;
 +        }
 +    }
 +}
 diff --git a/engine/vulkan/shaders/q4/moe_route.spv b/engine/vulkan/shaders/q4/moe_route.spv
 new file mode 100644
-index 0000000..2105ced
+index 0000000..143f50d
 Binary files /dev/null and b/engine/vulkan/shaders/q4/moe_route.spv differ
 diff --git a/engine/vulkan/shaders/q4/ple_bcast.comp b/engine/vulkan/shaders/q4/ple_bcast.comp
 new file mode 100644
@@ -11723,10 +11729,10 @@ index 0000000..985f7b5
 Binary files /dev/null and b/engine/vulkan/shaders/q4/qsa_split.spv differ
 diff --git a/engine/vulkan/shaders/q4/silu_mul.comp b/engine/vulkan/shaders/q4/silu_mul.comp
 new file mode 100644
-index 0000000..9aeffd0
+index 0000000..c3c3edc
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/silu_mul.comp
-@@ -0,0 +1,17 @@
+@@ -0,0 +1,18 @@
 +// silu_mul.comp - expert/shared activation: G[i] = silu(G[i]) * U[i] in place.
 +// Thread per element. Buffers: G f32 in/out, U f32. Push {n}.
 +#version 450
@@ -11741,19 +11747,20 @@ index 0000000..9aeffd0
 +void main() {
 +    const uint i = gl_GlobalInvocationID.x;
 +    if (i >= pc.n) return;
-+    float gv = g[i];
-+    g[i] = (gv / (1.0 + exp(-gv))) * u[i];
++    const uint off = gl_WorkGroupID.z * pc.n;
++    float gv = g[off + i];
++    g[off + i] = (gv / (1.0 + exp(-gv))) * u[off + i];
 +}
 diff --git a/engine/vulkan/shaders/q4/silu_mul.spv b/engine/vulkan/shaders/q4/silu_mul.spv
 new file mode 100644
-index 0000000..1eccb6f
+index 0000000..9255772
 Binary files /dev/null and b/engine/vulkan/shaders/q4/silu_mul.spv differ
 diff --git a/engine/vulkan/shaders/q4/wacc.comp b/engine/vulkan/shaders/q4/wacc.comp
 new file mode 100644
-index 0000000..138b69c
+index 0000000..5cfefe8
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/wacc.comp
-@@ -0,0 +1,20 @@
+@@ -0,0 +1,21 @@
 +// wacc.comp - batched weighted accumulate over KUSE experts:
 +// BLOCK[i] += sum_s WSEL[s] * DN[s*n + i].  Buffers: BLOCK f32 in/out,
 +// DN f32 [KUSE*n], WSEL f32 [KUSE]. Push {n, kuse}.
@@ -11770,13 +11777,14 @@ index 0000000..138b69c
 +void main() {
 +    const uint i = gl_GlobalInvocationID.x;
 +    if (i >= pc.n) return;
++    const uint tok = gl_WorkGroupID.z;
 +    float acc = 0.0;
-+    for (uint s = 0u; s < pc.kuse; ++s) acc += w[s] * dn[s * pc.n + i];
-+    b[i] += acc;
++    for (uint s = 0u; s < pc.kuse; ++s) acc += w[tok * pc.kuse + s] * dn[(tok * pc.kuse + s) * pc.n + i];
++    b[tok * pc.n + i] += acc;
 +}
 diff --git a/engine/vulkan/shaders/q4/wacc.spv b/engine/vulkan/shaders/q4/wacc.spv
 new file mode 100644
-index 0000000..fef285e
+index 0000000..b86228a
 Binary files /dev/null and b/engine/vulkan/shaders/q4/wacc.spv differ
 diff --git a/engine/vulkan/src/q4_gguf.cpp b/engine/vulkan/src/q4_gguf.cpp
 new file mode 100644
@@ -11995,7 +12003,7 @@ index 0000000..7d08eff
 +}  // namespace q4gguf
 diff --git a/engine/vulkan/src/q4_runner.cpp b/engine/vulkan/src/q4_runner.cpp
 new file mode 100644
-index 0000000..f763211
+index 0000000..3bd68cb
 --- /dev/null
 +++ b/engine/vulkan/src/q4_runner.cpp
 @@ -0,0 +1,563 @@
@@ -12107,7 +12115,7 @@ index 0000000..f763211
 +                         norm.c_str(), gm[0], gm[1], st[0], st[NE], DW(norm).bytes);
 +        }
 +        vk::Dispatch d; d.p = &pipe["hc_norm_gamma"];
-+        d.args = {vk::Arg::B(streams), vk::Arg::B(DW(norm)), vk::Arg::B(xn), vk::Arg::V(NE), vk::Arg::V(EPS)};
++        d.args = {vk::Arg::B(streams), vk::Arg::B(DW(norm)), vk::Arg::B(xn), vk::Arg::V(NE), vk::Arg::V(EPS), vk::Arg::V(HC * NE)};
 +        d.grid[0] = HC; d.tg[0] = 256; run1(d);
 +    }
 +    const uint32_t drows = head ? LR : LR + HC;
@@ -12115,14 +12123,14 @@ index 0000000..f763211
 +    gemv(DW(down), xn, loinj, td->type, HID, drows, 1.0f / (float)HC);
 +    {   // silu lo in place; inject = tail rows (skipped for head: hc=0)
 +        vk::Dispatch d; d.p = &pipe["hc_silu_split"];
-+        d.args = {vk::Arg::B(loinj), vk::Arg::B(inject), vk::Arg::V(LR), vk::Arg::V(head ? 0u : HC)};
++        d.args = {vk::Arg::B(loinj), vk::Arg::B(inject), vk::Arg::V(LR), vk::Arg::V(head ? 0u : HC), vk::Arg::V(LR + HC)};
 +        d.grid[0] = (drows + 255) / 256; d.tg[0] = 256; run1(d);
 +    }
 +    const q4gguf::Tensor* tu = T(up);
 +    gemv(DW(up), loinj, gatebuf, tu->type, LR, HID);
 +    {   // mixed = mean_s xn[s] * sigmoid(gate[s])
 +        vk::Dispatch d; d.p = &pipe["hc_mix_collapse"];
-+        d.args = {vk::Arg::B(xn), vk::Arg::B(gatebuf), vk::Arg::B(mixed), vk::Arg::V(NE), vk::Arg::V(HC)};
++        d.args = {vk::Arg::B(xn), vk::Arg::B(gatebuf), vk::Arg::B(mixed), vk::Arg::V(NE), vk::Arg::V(HC), vk::Arg::V(HC * NE)};
 +        d.grid[0] = (NE + 255) / 256; d.tg[0] = 256; run1(d);
 +    }
 +    if (std::getenv("Q4RUN_TRACE")) {
@@ -12304,7 +12312,7 @@ index 0000000..f763211
 +            gemv(DW("blk.1.ple_value.weight"), ple_emb, ple_val, 30, 2048, NE);
 +            auto gn = [&](const vk::Buffer& X, const std::string& wname, const vk::Buffer& Y) {
 +                vk::Dispatch d; d.p = &pipe["hc_norm_gamma"];
-+                d.args = {vk::Arg::B(X), vk::Arg::B(DW(wname)), vk::Arg::B(Y), vk::Arg::V(NE), vk::Arg::V(EPS)};
++                d.args = {vk::Arg::B(X), vk::Arg::B(DW(wname)), vk::Arg::B(Y), vk::Arg::V(NE), vk::Arg::V(EPS), vk::Arg::V(HC * NE)};
 +                d.grid[0] = HC; d.tg[0] = 256; run1(d);
 +            };
 +            gn(ple_key, "blk.1.ple_norm_key.weight", ple_kn);
@@ -12408,7 +12416,7 @@ index 0000000..f763211
 +            gemv(DW(blk(il, "attn_output.weight")), attnout, block, to->type, NH * HD, NE);
 +        }
 +        {   vk::Dispatch d; d.p = &pipe["hc_combine"];
-+            d.args = {vk::Arg::B(streams), vk::Arg::B(block), vk::Arg::B(inject), vk::Arg::V(NE), vk::Arg::V(HC)};
++            d.args = {vk::Arg::B(streams), vk::Arg::B(block), vk::Arg::B(inject), vk::Arg::V(NE), vk::Arg::V(HC), vk::Arg::V(HC * NE)};
 +            d.grid[0] = (HID + 255) / 256; d.tg[0] = 256; run1(d); }
 +
 +        // ---- ffn half ----
@@ -12528,7 +12536,7 @@ index 0000000..f763211
 +            d3.grid[0] = (NE + 255) / 256; d3.tg[0] = 256; run1(d3);
 +        }
 +        {   vk::Dispatch d; d.p = &pipe["hc_combine"];
-+            d.args = {vk::Arg::B(streams), vk::Arg::B(block), vk::Arg::B(inject), vk::Arg::V(NE), vk::Arg::V(HC)};
++            d.args = {vk::Arg::B(streams), vk::Arg::B(block), vk::Arg::B(inject), vk::Arg::V(NE), vk::Arg::V(HC), vk::Arg::V(HC * NE)};
 +            d.grid[0] = (HID + 255) / 256; d.tg[0] = 256; run1(d); }
 +        flush();  // segment boundary: experts of this layer done (profile splits dense/expert)
 +    }
@@ -14554,10 +14562,10 @@ index 0000000..0fc73be
 +}
 diff --git a/engine/vulkan/tests/hc_glue_test.cpp b/engine/vulkan/tests/hc_glue_test.cpp
 new file mode 100644
-index 0000000..2832c54
+index 0000000..6013ebe
 --- /dev/null
 +++ b/engine/vulkan/tests/hc_glue_test.cpp
-@@ -0,0 +1,132 @@
+@@ -0,0 +1,233 @@
 +// hc_glue_test.cpp - gates for hc_norm_gamma / hc_silu_split /
 +// hc_mix_collapse / hc_combine vs double oracles (wubu_hc.c semantics)
 +// at real shapes (D=2048, hc=4, hc_lr=256). Exit 0 = PASS all.
@@ -14609,7 +14617,7 @@ index 0000000..2832c54
 +        std::memcpy(bx.ptr, x.data(), x.size() * 4);
 +        std::memcpy(bg.ptr, g.data(), g.size() * 4);
 +        vk::Dispatch d; d.p = &pnorm;
-+        d.args = {vk::Arg::B(bx), vk::Arg::B(bg), vk::Arg::B(bo), vk::Arg::V(D), vk::Arg::V(eps)};
++        d.args = {vk::Arg::B(bx), vk::Arg::B(bg), vk::Arg::B(bo), vk::Arg::V(D), vk::Arg::V(eps), vk::Arg::V(HC * D)};
 +        d.grid[0] = HC; d.tg[0] = 256;
 +        ctx.run({d});
 +        std::vector<double> want(x.size());
@@ -14630,7 +14638,7 @@ index 0000000..2832c54
 +        vk::Buffer blo = ctx.alloc(lo.size() * 4), binj = ctx.alloc(HC * 4);
 +        std::memcpy(blo.ptr, lo.data(), lo.size() * 4);
 +        vk::Dispatch d; d.p = &psilu;
-+        d.args = {vk::Arg::B(blo), vk::Arg::B(binj), vk::Arg::V(LR), vk::Arg::V(HC)};
++        d.args = {vk::Arg::B(blo), vk::Arg::B(binj), vk::Arg::V(LR), vk::Arg::V(HC), vk::Arg::V(LR + HC)};
 +        d.grid[0] = (LR + HC + 255) / 256; d.tg[0] = 256;
 +        ctx.run({d});
 +        std::vector<double> want(LR + HC);
@@ -14651,7 +14659,7 @@ index 0000000..2832c54
 +        std::memcpy(bx.ptr, xn.data(), xn.size() * 4);
 +        std::memcpy(bg.ptr, gate.data(), gate.size() * 4);
 +        vk::Dispatch d; d.p = &pcoll;
-+        d.args = {vk::Arg::B(bx), vk::Arg::B(bg), vk::Arg::B(bm), vk::Arg::V(D), vk::Arg::V(HC)};
++        d.args = {vk::Arg::B(bx), vk::Arg::B(bg), vk::Arg::B(bm), vk::Arg::V(D), vk::Arg::V(HC), vk::Arg::V(HC * D)};
 +        d.grid[0] = (D + 255) / 256; d.tg[0] = 256;
 +        ctx.run({d});
 +        std::vector<double> want(D, 0.0);
@@ -14674,7 +14682,7 @@ index 0000000..2832c54
 +        std::memcpy(bb.ptr, blk.data(), blk.size() * 4);
 +        std::memcpy(bi.ptr, inj.data(), inj.size() * 4);
 +        vk::Dispatch d; d.p = &pcomb;
-+        d.args = {vk::Arg::B(bs), vk::Arg::B(bb), vk::Arg::B(bi), vk::Arg::V(D), vk::Arg::V(HC)};
++        d.args = {vk::Arg::B(bs), vk::Arg::B(bb), vk::Arg::B(bi), vk::Arg::V(D), vk::Arg::V(HC), vk::Arg::V(HC * D)};
 +        d.grid[0] = (HC * D + 255) / 256; d.tg[0] = 256;
 +        ctx.run({d});
 +        std::vector<double> want(st.size());
@@ -14685,6 +14693,107 @@ index 0000000..2832c54
 +        double w = worst_rel(bs.as<float>(), want.data(), want.size(), &bad);
 +        std::fprintf(stderr, "hc_combine mode=%d worst=%.3g\n", mode, w);
 +        if (w > 1e-4) ++bad;
++    }
++    // --- batched M=3 (leg43): grid.z = token, tstride push ---
++    {
++        const uint32_t M = 3;
++        // norm_gamma
++        {
++            std::vector<float> x((size_t)M * HC * D), g((size_t)HC * D);
++            for (auto& v : x) v = rng_f() * 3.0f;
++            for (auto& v : g) v = 1.0f + rng_f() * 0.5f;
++            vk::Buffer bx = ctx.alloc(x.size() * 4), bg = ctx.alloc(g.size() * 4), bo = ctx.alloc(x.size() * 4);
++            std::memcpy(bx.ptr, x.data(), x.size() * 4);
++            std::memcpy(bg.ptr, g.data(), g.size() * 4);
++            vk::Dispatch d; d.p = &pnorm;
++            d.args = {vk::Arg::B(bx), vk::Arg::B(bg), vk::Arg::B(bo), vk::Arg::V(D), vk::Arg::V(eps), vk::Arg::V(HC * D)};
++            d.grid[0] = HC; d.grid[2] = M; d.tg[0] = 256;
++            ctx.run({d});
++            std::vector<double> want(x.size());
++            for (uint32_t t = 0; t < M; ++t)
++                for (uint32_t s = 0; s < HC; ++s) {
++                    double ss = 0.0;
++                    for (uint32_t i = 0; i < D; ++i) { double v = x[((size_t)t * HC + s) * D + i]; ss += v * v; }
++                    double inv = 1.0 / std::sqrt(ss / D + eps);
++                    for (uint32_t i = 0; i < D; ++i) want[((size_t)t * HC + s) * D + i] = x[((size_t)t * HC + s) * D + i] * inv * g[s * D + i];
++                }
++            double w = worst_rel(bo.as<float>(), want.data(), want.size(), &bad);
++            std::fprintf(stderr, "hc_norm_gamma[M3] worst=%.3g\n", w);
++            if (w > 1e-4) ++bad;
++        }
++        // silu_split
++        {
++            std::vector<float> lo((size_t)M * (LR + HC));
++            for (auto& v : lo) v = rng_f() * 2.0f;
++            vk::Buffer blo = ctx.alloc(lo.size() * 4), binj = ctx.alloc((size_t)M * HC * 4);
++            std::memcpy(blo.ptr, lo.data(), lo.size() * 4);
++            vk::Dispatch d; d.p = &psilu;
++            d.args = {vk::Arg::B(blo), vk::Arg::B(binj), vk::Arg::V(LR), vk::Arg::V(HC), vk::Arg::V(LR + HC)};
++            d.grid[0] = (LR + HC + 255) / 256; d.grid[2] = M; d.tg[0] = 256;
++            ctx.run({d});
++            const float* gi = binj.as<float>();
++            double w = 0.0;
++            for (uint32_t t = 0; t < M; ++t) {
++                for (uint32_t i = 0; i < LR; ++i) {
++                    double v = lo[((size_t)t * (LR + HC)) + i];
++                    double wantv = v / (1.0 + std::exp(-v));
++                    double r = std::fabs(blo.as<float>()[((size_t)t * (LR + HC)) + i] - wantv) / (std::fabs(wantv) + 1e-9);
++                    if (r > w) w = r;
++                }
++                for (uint32_t s = 0; s < HC; ++s)
++                    if (std::fabs(gi[(size_t)t * HC + s] - lo[((size_t)t * (LR + HC)) + LR + s]) > 1e-6) ++bad;
++            }
++            std::fprintf(stderr, "hc_silu_split[M3] worst=%.3g\n", w);
++            if (w > 1e-4) ++bad;
++        }
++        // mix_collapse
++        {
++            std::vector<float> xn((size_t)M * HC * D), gate((size_t)M * HC * D);
++            for (auto& v : xn) v = rng_f();
++            for (auto& v : gate) v = rng_f() * 4.0f;
++            vk::Buffer bx = ctx.alloc(xn.size() * 4), bg = ctx.alloc(gate.size() * 4), bm = ctx.alloc((size_t)M * D * 4);
++            std::memcpy(bx.ptr, xn.data(), xn.size() * 4);
++            std::memcpy(bg.ptr, gate.data(), gate.size() * 4);
++            vk::Dispatch d; d.p = &pcoll;
++            d.args = {vk::Arg::B(bx), vk::Arg::B(bg), vk::Arg::B(bm), vk::Arg::V(D), vk::Arg::V(HC), vk::Arg::V(HC * D)};
++            d.grid[0] = (D + 255) / 256; d.grid[2] = M; d.tg[0] = 256;
++            ctx.run({d});
++            std::vector<double> want((size_t)M * D, 0.0);
++            for (uint32_t t = 0; t < M; ++t)
++                for (uint32_t s = 0; s < HC; ++s)
++                    for (uint32_t i = 0; i < D; ++i) {
++                        double gv = 1.0 / (1.0 + std::exp(-(double)gate[((size_t)t * HC + s) * D + i]));
++                        want[(size_t)t * D + i] += xn[((size_t)t * HC + s) * D + i] * gv / HC;
++                    }
++            double w = worst_rel(bm.as<float>(), want.data(), want.size(), &bad);
++            std::fprintf(stderr, "hc_mix_collapse[M3] worst=%.3g\n", w);
++            if (w > 1e-4) ++bad;
++        }
++        // combine
++        {
++            std::vector<float> st((size_t)M * HC * D), blk((size_t)M * D), inj((size_t)M * HC);
++            for (auto& v : st) v = rng_f();
++            for (auto& v : blk) v = rng_f();
++            for (auto& v : inj) v = rng_f() * 2.0f;
++            vk::Buffer bs = ctx.alloc(st.size() * 4), bb = ctx.alloc(blk.size() * 4), bi = ctx.alloc(inj.size() * 4);
++            std::memcpy(bs.ptr, st.data(), st.size() * 4);
++            std::memcpy(bb.ptr, blk.data(), blk.size() * 4);
++            std::memcpy(bi.ptr, inj.data(), inj.size() * 4);
++            vk::Dispatch d; d.p = &pcomb;
++            d.args = {vk::Arg::B(bs), vk::Arg::B(bb), vk::Arg::B(bi), vk::Arg::V(D), vk::Arg::V(HC), vk::Arg::V(HC * D)};
++            d.grid[0] = (HC * D + 255) / 256; d.grid[2] = M; d.tg[0] = 256;
++            ctx.run({d});
++            std::vector<double> want(st.size());
++            for (uint32_t t = 0; t < M; ++t)
++                for (uint32_t s = 0; s < HC; ++s) {
++                    double wgt = 2.0 / (1.0 + std::exp(-(double)inj[(size_t)t * HC + s]));
++                    for (uint32_t i = 0; i < D; ++i)
++                        want[((size_t)t * HC + s) * D + i] = st[((size_t)t * HC + s) * D + i] + blk[(size_t)t * D + i] * wgt;
++                }
++            double w = worst_rel(bs.as<float>(), want.data(), want.size(), &bad);
++            std::fprintf(stderr, "hc_combine[M3] worst=%.3g\n", w);
++            if (w > 1e-4) ++bad;
++        }
 +    }
 +    if (bad) return 1;
 +    std::fprintf(stderr, "PASS hc_glue\n");
@@ -16001,10 +16110,10 @@ index 0000000..6a7717c
 +}
 diff --git a/engine/vulkan/tests/moe_glue_test.cpp b/engine/vulkan/tests/moe_glue_test.cpp
 new file mode 100644
-index 0000000..8c24c9c
+index 0000000..1241151
 --- /dev/null
 +++ b/engine/vulkan/tests/moe_glue_test.cpp
-@@ -0,0 +1,138 @@
+@@ -0,0 +1,215 @@
 +// moe_glue_test.cpp - gates for moe_route / silu_mul / wacc vs CPU oracles
 +// (wubu_moe_route + wubu_topk semantics: softmax-all, top-k ties->lower
 +// index descending, renormalise; silu(g)*u; block += w*dn).
@@ -16138,6 +16247,83 @@ index 0000000..8c24c9c
 +        }
 +        std::fprintf(stderr, "wacc worst=%.3g\n", w);
 +        if (w > 1e-4) ++bad;  // batched 8-term f32 sum; was 1e-5 for single-term
++    }
++    // --- batched M=3 (leg43): grid.z = token ---
++    {
++        const uint32_t M = 3, NEXP = 256, K = 8, N = 2048;
++        // moe_route x3
++        {
++            std::vector<float> lg((size_t)M * NEXP);
++            for (auto& v : lg) v = rng_f() * 3.0f;
++            vk::Buffer bl = ctx.alloc(lg.size() * 4), bi = ctx.alloc((size_t)M * K * 4), bw = ctx.alloc((size_t)M * K * 4);
++            std::memcpy(bl.ptr, lg.data(), lg.size() * 4);
++            vk::Dispatch d; d.p = &proute;
++            d.args = {vk::Arg::B(bl), vk::Arg::B(bi), vk::Arg::B(bw), vk::Arg::V(NEXP), vk::Arg::V(K)};
++            d.grid[0] = 1; d.grid[2] = M; d.tg[0] = 256;
++            ctx.run({d});
++            const uint32_t* gi = bi.as<uint32_t>();
++            const float* gw = bw.as<float>();
++            for (uint32_t t = 0; t < M; ++t) {
++                std::vector<float> one(lg.begin() + (size_t)t * NEXP, lg.begin() + (size_t)(t + 1) * NEXP);
++                std::vector<uint32_t> oi; std::vector<double> ow;
++                oracle_route(one, K, oi, ow);
++                for (uint32_t s = 0; s < K; ++s) {
++                    if (gi[(size_t)t * K + s] != oi[s]) ++bad;
++                    if (std::fabs((double)gw[(size_t)t * K + s] - ow[s]) > 1e-5) ++bad;
++                }
++            }
++            std::fprintf(stderr, "moe_route[M3] done bad=%d\n", bad);
++        }
++        // silu_mul x3
++        {
++            std::vector<float> g((size_t)M * N), u((size_t)M * N);
++            for (auto& v : g) v = rng_f() * 2.0f;
++            for (auto& v : u) v = rng_f();
++            vk::Buffer bg = ctx.alloc(g.size() * 4), bu = ctx.alloc(u.size() * 4);
++            std::memcpy(bg.ptr, g.data(), g.size() * 4);
++            std::memcpy(bu.ptr, u.data(), u.size() * 4);
++            vk::Dispatch d; d.p = &psilu;
++            d.args = {vk::Arg::B(bg), vk::Arg::B(bu), vk::Arg::V(N)};
++            d.grid[0] = (N + 255) / 256; d.grid[2] = M; d.tg[0] = 256;
++            ctx.run({d});
++            const float* gg = bg.as<float>();
++            double w = 0.0;
++            for (size_t i = 0; i < g.size(); ++i) {
++                double want = (g[i] / (1.0 + std::exp(-(double)g[i]))) * u[i];
++                w = std::max(w, std::fabs(gg[i] - want) / (std::fabs(want) + 1e-6));
++                if (!std::isfinite(gg[i])) ++bad;
++            }
++            std::fprintf(stderr, "silu_mul[M3] worst=%.3g\n", w);
++            if (w > 1e-4) ++bad;
++        }
++        // wacc x3
++        {
++            std::vector<float> blk((size_t)M * N), dn((size_t)M * K * N), ws((size_t)M * K);
++            for (auto& v : blk) v = rng_f();
++            for (auto& v : dn) v = rng_f();
++            for (auto& v : ws) v = rng_f() * 0.5f;
++            vk::Buffer bb = ctx.alloc(blk.size() * 4), bd = ctx.alloc(dn.size() * 4), bw = ctx.alloc(ws.size() * 4);
++            std::memcpy(bb.ptr, blk.data(), blk.size() * 4);
++            std::memcpy(bd.ptr, dn.data(), dn.size() * 4);
++            std::memcpy(bw.ptr, ws.data(), ws.size() * 4);
++            vk::Dispatch d; d.p = &pwacc;
++            d.args = {vk::Arg::B(bb), vk::Arg::B(bd), vk::Arg::B(bw), vk::Arg::V(N), vk::Arg::V(K)};
++            d.grid[0] = (N + 255) / 256; d.grid[2] = M; d.tg[0] = 256;
++            ctx.run({d});
++            const float* gb = bb.as<float>();
++            double w = 0.0, ma = 0.0;
++            for (uint32_t t = 0; t < M; ++t)
++                for (uint32_t i = 0; i < N; ++i) {
++                    double want = blk[(size_t)t * N + i];
++                    for (uint32_t s = 0; s < K; ++s) want += (double)ws[(size_t)t * K + s] * dn[((size_t)t * K + s) * N + i];
++                    double ae = std::fabs(gb[(size_t)t * N + i] - want);
++                    ma = std::max(ma, ae);
++                    if (ae > 1e-5 && ae > 1e-4 * std::fabs(want)) ++bad;
++                    w = std::max(w, ae / (std::fabs(want) + 1e-6));
++                }
++            std::fprintf(stderr, "wacc[M3] worst=%.3g maxabs=%.3g\n", w, ma);
++            if (ma > 1e-4) ++bad;
++        }
 +    }
 +    if (bad) return 1;
 +    std::fprintf(stderr, "PASS moe_glue\n");
