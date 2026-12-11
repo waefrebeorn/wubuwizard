@@ -9361,10 +9361,10 @@ index 0000000..59bdce4
 Binary files /dev/null and b/engine/vulkan/shaders/q4/hc_silu_split.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2s_gemm.comp b/engine/vulkan/shaders/q4/iq2s_gemm.comp
 new file mode 100644
-index 0000000..c5e6538
+index 0000000..953c7e7
 --- /dev/null
 +++ b/engine/vulkan/shaders/q4/iq2s_gemm.comp
-@@ -0,0 +1,653 @@
+@@ -0,0 +1,641 @@
 +// iq2s_gemm.comp - grouped expert GEMM: grid.z = expert group (GTAB expert,start,rows16).
 +// Y[start..start+rows16][N] = A[start..][K] @ W_expert^T for all groups in ONE dispatch.
 +// BM16 x BN128 x BK32, WG256 = 8 subgroups along N. B dequantized to int8 in BSCR (k-major),
@@ -9903,7 +9903,7 @@ index 0000000..c5e6538
 +shared uvec2 grid2[1024];
 +
 +shared float dg[2][128];
-+shared int32_t tmps[2048];
++shared int32_t tmps[4096];
 +
 +uint rdbyte(uint byteidx) {
 +    return (w4[byteidx >> 4u][(byteidx >> 2u) & 3u] >> ((byteidx & 3u) * 8u)) & 0xFFu;
@@ -9979,33 +9979,21 @@ index 0000000..c5e6538
 +            coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> fa;
 +            coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> fb;
 +            coopMatLoad(fa, a, arow * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutRowMajor);
-+            coopMatLoad(fb, bscr, wgid * 8192u + 0u * 4096u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
 +            coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
++            coopMatLoad(fb, bscr, wgid * 8192u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
 +            acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
 +            coopMatStore(acc, tmps, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
++            coopMatLoad(fb, bscr, wgid * 8192u + 4096u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
++            acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
++            coopMatStore(acc, tmps, sg * 256u + 2048u, 16u, gl_CooperativeMatrixLayoutRowMajor);
 +            barrier();
 +            const uint chunk = k0 >> 5u;
 +            for (uint e = 0u; e < 8u; ++e) {
 +                const uint idx = t + e * 256u;
 +                const uint m = idx >> 7u, n = idx & 127u;
-+                accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[0][n];
-+            }
-+            barrier();
-+        }
-+        {
-+            coopmat<int8_t, gl_ScopeSubgroup, 16, 32, gl_MatrixUseA> fa;
-+            coopmat<int8_t, gl_ScopeSubgroup, 32, 16, gl_MatrixUseB> fb;
-+            coopMatLoad(fa, a, arow * pc.K + k0, pc.K, gl_CooperativeMatrixLayoutRowMajor);
-+            coopMatLoad(fb, bscr, wgid * 8192u + 1u * 4096u + sg * 16u, 128u, gl_CooperativeMatrixLayoutRowMajor);
-+            coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator> acc;
-+            acc = coopMatMulAdd(fa, fb, coopmat<int32_t, gl_ScopeSubgroup, 16, 16, gl_MatrixUseAccumulator>(0));
-+            coopMatStore(acc, tmps, sg * 256u, 16u, gl_CooperativeMatrixLayoutRowMajor);
-+            barrier();
-+            const uint chunk = k0 >> 5u;
-+            for (uint e = 0u; e < 8u; ++e) {
-+                const uint idx = t + e * 256u;
-+                const uint m = idx >> 7u, n = idx & 127u;
-+                accr[e] += float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]) * sx[(arow + m) * ng + chunk] * dg[1][n];
++                const float sxm = sx[(arow + m) * ng + chunk];
++                accr[e] += sxm * (dg[0][n] * float(tmps[(n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)])
++                                + dg[1][n] * float(tmps[2048 + (n >> 4u) * 256u + ((m & 15u) << 4u) + (n & 15u)]));
 +            }
 +            barrier();
 +        }
@@ -10020,7 +10008,7 @@ index 0000000..c5e6538
 +}
 diff --git a/engine/vulkan/shaders/q4/iq2s_gemm.spv b/engine/vulkan/shaders/q4/iq2s_gemm.spv
 new file mode 100644
-index 0000000..447a5b1
+index 0000000..f5b6777
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq2s_gemm.spv differ
 diff --git a/engine/vulkan/shaders/q4/iq2s_mv.comp b/engine/vulkan/shaders/q4/iq2s_mv.comp
 new file mode 100644
