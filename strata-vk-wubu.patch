@@ -4890,10 +4890,10 @@ index 7a00761..e5bef28 100644
              load_shard(m[1].str() + num + m[3].str() + m[4].str() + m[5].str(), i == 1);
          }
 diff --git a/engine/vulkan/CMakeLists.txt b/engine/vulkan/CMakeLists.txt
-index 6707c27..968aafc 100644
+index 6707c27..7d5a9fd 100644
 --- a/engine/vulkan/CMakeLists.txt
 +++ b/engine/vulkan/CMakeLists.txt
-@@ -39,6 +39,40 @@ add_executable(vk_transfer_test tests/vk_transfer_test.cpp)
+@@ -39,6 +39,42 @@ add_executable(vk_transfer_test tests/vk_transfer_test.cpp)
  target_link_libraries(vk_transfer_test PRIVATE vk_rt)
  add_executable(vk_drain_budget_test tests/vk_drain_budget_test.cpp)
  target_link_libraries(vk_drain_budget_test PRIVATE vk_rt)
@@ -4931,6 +4931,8 @@ index 6707c27..968aafc 100644
 +target_link_libraries(hc_glue_test PRIVATE vk_rt)
 +add_executable(qsa_test tests/qsa_test.cpp)
 +target_link_libraries(qsa_test PRIVATE vk_rt)
++add_executable(moe_glue_test tests/moe_glue_test.cpp)
++target_link_libraries(moe_glue_test PRIVATE vk_rt)
  
  # Phase 2+: strata_vulkan_host (shared engine core from ../src compiled as
  # CXX) + strata_vulkan_kernels (src/engine/*.cpp Vulkan impls + generated
@@ -10220,6 +10222,86 @@ diff --git a/engine/vulkan/shaders/q4/iq4nl_embed.spv b/engine/vulkan/shaders/q4
 new file mode 100644
 index 0000000..e2d6263
 Binary files /dev/null and b/engine/vulkan/shaders/q4/iq4nl_embed.spv differ
+diff --git a/engine/vulkan/shaders/q4/moe_route.comp b/engine/vulkan/shaders/q4/moe_route.comp
+new file mode 100644
+index 0000000..de2f4cd
+--- /dev/null
++++ b/engine/vulkan/shaders/q4/moe_route.comp
+@@ -0,0 +1,70 @@
++// moe_route.comp - Qwen4 MoE router: softmax over all expert logits,
++// top-k (ties to lower index), renormalise selected weights to sum 1.
++// One workgroup (256 threads). Softmax in float (C ref: float exp, double
++// sum - divergence ~1e-7, only matters on exact probability ties).
++// Buffers: LOGITS f32 [n_exp], IDX u32 [k], WSEL f32 [k]. Push {n_exp, k}.
++#version 450
++
++layout(local_size_x = 256) in;
++
++layout(set = 0, binding = 0) readonly buffer LOGITS { float lg[]; };
++layout(set = 0, binding = 1) writeonly buffer IDX { uint idx[]; };
++layout(set = 0, binding = 2) writeonly buffer WSEL { float w[]; };
++
++layout(push_constant) uniform PC { uint n_exp; uint k; } pc;
++
++shared float probs[256];
++shared float red[256];
++
++float tree_max_sum(float v, out float sum) {
++    red[gl_LocalInvocationIndex] = v;
++    barrier();
++    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
++        if (gl_LocalInvocationIndex < stride) red[gl_LocalInvocationIndex] = max(red[gl_LocalInvocationIndex], red[gl_LocalInvocationIndex + stride]);
++        barrier();
++    }
++    float mx = red[0];
++    float e = exp(v - mx);
++    probs[gl_LocalInvocationIndex] = e;
++    barrier();
++    red[gl_LocalInvocationIndex] = e;
++    barrier();
++    for (uint stride = 128u; stride > 0u; stride >>= 1u) {
++        if (gl_LocalInvocationIndex < stride) red[gl_LocalInvocationIndex] += red[gl_LocalInvocationIndex + stride];
++        barrier();
++    }
++    sum = red[0];
++    return mx;
++}
++
++void main() {
++    const uint tid = gl_LocalInvocationIndex;
++    float lv = (tid < pc.n_exp) ? lg[tid] : -1e30;
++    float sum;
++    tree_max_sum(lv, sum);
++    if (tid == 0u) {
++        float inv = 1.0 / sum;
++        // probs[] holds exp(logit-max); selection on prob == on exp (monotone).
++        float wsel[8];
++        uint sel[8];
++        for (uint s = 0u; s < pc.k; ++s) {
++            float best = -1.0;
++            uint bi = 0u;
++            for (uint i = 0u; i < pc.n_exp; ++i) {
++                bool used = false;
++                for (uint u = 0u; u < s; ++u) if (sel[u] == i) used = true;
++                if (used) continue;
++                if (probs[i] > best) { best = probs[i]; bi = i; }
++            }
++            sel[s] = bi;
++            wsel[s] = best * inv;
++        }
++        float ws = 0.0;
++        for (uint s = 0u; s < pc.k; ++s) ws += wsel[s];
++        float winv = 1.0 / ws;
++        for (uint s = 0u; s < pc.k; ++s) {
++            idx[s] = sel[s];
++            w[s] = wsel[s] * winv;
++        }
++    }
++}
+diff --git a/engine/vulkan/shaders/q4/moe_route.spv b/engine/vulkan/shaders/q4/moe_route.spv
+new file mode 100644
+index 0000000..14c6bd3
+Binary files /dev/null and b/engine/vulkan/shaders/q4/moe_route.spv differ
 diff --git a/engine/vulkan/shaders/q4/q4_rms_norm.comp b/engine/vulkan/shaders/q4/q4_rms_norm.comp
 new file mode 100644
 index 0000000..8108ac9
@@ -10908,6 +10990,61 @@ diff --git a/engine/vulkan/shaders/q4/qsa_rope_norm.spv b/engine/vulkan/shaders/
 new file mode 100644
 index 0000000..6c03483
 Binary files /dev/null and b/engine/vulkan/shaders/q4/qsa_rope_norm.spv differ
+diff --git a/engine/vulkan/shaders/q4/silu_mul.comp b/engine/vulkan/shaders/q4/silu_mul.comp
+new file mode 100644
+index 0000000..9aeffd0
+--- /dev/null
++++ b/engine/vulkan/shaders/q4/silu_mul.comp
+@@ -0,0 +1,17 @@
++// silu_mul.comp - expert/shared activation: G[i] = silu(G[i]) * U[i] in place.
++// Thread per element. Buffers: G f32 in/out, U f32. Push {n}.
++#version 450
++
++layout(local_size_x = 256) in;
++
++layout(set = 0, binding = 0) buffer G { float g[]; };
++layout(set = 0, binding = 1) readonly buffer U { float u[]; };
++
++layout(push_constant) uniform PC { uint n; } pc;
++
++void main() {
++    const uint i = gl_GlobalInvocationID.x;
++    if (i >= pc.n) return;
++    float gv = g[i];
++    g[i] = (gv / (1.0 + exp(-gv))) * u[i];
++}
+diff --git a/engine/vulkan/shaders/q4/silu_mul.spv b/engine/vulkan/shaders/q4/silu_mul.spv
+new file mode 100644
+index 0000000..1eccb6f
+Binary files /dev/null and b/engine/vulkan/shaders/q4/silu_mul.spv differ
+diff --git a/engine/vulkan/shaders/q4/wacc.comp b/engine/vulkan/shaders/q4/wacc.comp
+new file mode 100644
+index 0000000..ab3353c
+--- /dev/null
++++ b/engine/vulkan/shaders/q4/wacc.comp
+@@ -0,0 +1,18 @@
++// wacc.comp - weighted accumulate: BLOCK[i] += WSEL[s] * DN[i].
++// WSEL is read at element s (push). Buffers: BLOCK f32 in/out, DN f32,
++// WSEL f32 [k]. Push {n, s}.
++#version 450
++
++layout(local_size_x = 256) in;
++
++layout(set = 0, binding = 0) buffer BLOCK { float b[]; };
++layout(set = 0, binding = 1) readonly buffer DN { float dn[]; };
++layout(set = 0, binding = 2) readonly buffer WSEL { float w[]; };
++
++layout(push_constant) uniform PC { uint n; uint s; } pc;
++
++void main() {
++    const uint i = gl_GlobalInvocationID.x;
++    if (i >= pc.n) return;
++    b[i] += w[pc.s] * dn[i];
++}
+diff --git a/engine/vulkan/shaders/q4/wacc.spv b/engine/vulkan/shaders/q4/wacc.spv
+new file mode 100644
+index 0000000..c19188e
+Binary files /dev/null and b/engine/vulkan/shaders/q4/wacc.spv differ
 diff --git a/engine/vulkan/src/q4_gguf.cpp b/engine/vulkan/src/q4_gguf.cpp
 new file mode 100644
 index 0000000..1620fdf
@@ -14298,6 +14435,149 @@ index 0000000..6a7717c
 +    std::fprintf(stderr, "max_rel=%.3g bad=%d\n", max_rel, bad);
 +    if (bad || max_rel > 1e-5) return 1;
 +    std::fprintf(stderr, "PASS iq4nl_embed\n");
++    return 0;
++}
+diff --git a/engine/vulkan/tests/moe_glue_test.cpp b/engine/vulkan/tests/moe_glue_test.cpp
+new file mode 100644
+index 0000000..1385e57
+--- /dev/null
++++ b/engine/vulkan/tests/moe_glue_test.cpp
+@@ -0,0 +1,137 @@
++// moe_glue_test.cpp - gates for moe_route / silu_mul / wacc vs CPU oracles
++// (wubu_moe_route + wubu_topk semantics: softmax-all, top-k ties->lower
++// index descending, renormalise; silu(g)*u; block += w*dn).
++// Router tested on random logits and on a constructed tie case.
++// Exit 0 = PASS.
++#include "../src/vk_rt.h"
++
++#include <algorithm>
++#include <cmath>
++#include <cstdint>
++#include <cstdio>
++#include <cstring>
++#include <vector>
++
++static uint32_t rng_state = 0x19e3u;
++static float rng_f() {
++    rng_state ^= rng_state << 13; rng_state ^= rng_state >> 17; rng_state ^= rng_state << 5;
++    return (float)((rng_state >> 8) & 0xFFFFFF) / 16777216.0f * 2.0f - 1.0f;
++}
++
++static void oracle_route(const std::vector<float>& lg, uint32_t k,
++                         std::vector<uint32_t>& oi, std::vector<double>& ow) {
++    const uint32_t n = (uint32_t)lg.size();
++    float mx = lg[0];
++    for (float v : lg) mx = std::max(mx, v);
++    std::vector<double> pr(n);
++    double sum = 0.0;
++    for (uint32_t i = 0; i < n; ++i) { pr[i] = std::exp((double)lg[i] - mx); sum += pr[i]; }
++    for (auto& v : pr) v /= sum;
++    std::vector<uint32_t> ids(n);
++    for (uint32_t i = 0; i < n; ++i) ids[i] = i;
++    std::sort(ids.begin(), ids.end(), [&](uint32_t a, uint32_t b) {
++        if (pr[a] != pr[b]) return pr[a] > pr[b];
++        return a < b;
++    });
++    oi.assign(ids.begin(), ids.begin() + k);
++    ow.resize(k);
++    double ws = 0.0;
++    for (uint32_t s = 0; s < k; ++s) { ow[s] = pr[oi[s]]; ws += ow[s]; }
++    for (auto& v : ow) v /= ws;
++}
++
++int main() {
++    vk::Context ctx;
++    std::fprintf(stderr, "device: %s\n", ctx.device_name().c_str());
++    ctx.kernel_dir = "shaders/q4";
++    int lib = ctx.compile({"moe_route.comp", "silu_mul.comp", "wacc.comp"});
++    vk::Pipeline proute = ctx.pipeline(lib, "moe_route");
++    vk::Pipeline psilu = ctx.pipeline(lib, "silu_mul");
++    vk::Pipeline pwacc = ctx.pipeline(lib, "wacc");
++    int bad = 0;
++
++    // --- route: random + tie case ---
++    for (int tc = 0; tc < 2; ++tc) {
++        const uint32_t NEXP = 256, K = 8;
++        std::vector<float> lg(NEXP);
++        for (auto& v : lg) v = rng_f() * 3.0f;
++        if (tc == 1) {  // force a 3-way tie at the top
++            lg[10] = lg[200] = lg[55] = 9.0f;
++            lg[77] = 9.0f;
++        }
++        vk::Buffer bl = ctx.alloc(lg.size() * 4), bi = ctx.alloc(K * 4), bw = ctx.alloc(K * 4);
++        std::memcpy(bl.ptr, lg.data(), lg.size() * 4);
++        vk::Dispatch d; d.p = &proute;
++        d.args = {vk::Arg::B(bl), vk::Arg::B(bi), vk::Arg::B(bw), vk::Arg::V(NEXP), vk::Arg::V(K)};
++        d.grid[0] = 1; d.tg[0] = 256;
++        ctx.run({d});
++        const uint32_t* gi = bi.as<uint32_t>();
++        const float* gw = bw.as<float>();
++        std::vector<uint32_t> oi; std::vector<double> ow;
++        oracle_route(lg, K, oi, ow);
++        double werr = 0.0;
++        for (uint32_t s = 0; s < K; ++s) {
++            if (gi[s] != oi[s]) {
++                std::fprintf(stderr, "route tc=%d s=%u got idx %u want %u\n", tc, s, gi[s], oi[s]);
++                ++bad;
++            }
++            werr = std::max(werr, std::fabs(gw[s] - ow[s]));
++        }
++        double wsum = 0.0;
++        for (uint32_t s = 0; s < K; ++s) wsum += gw[s];
++        std::fprintf(stderr, "moe_route tc=%d werr=%.3g wsum=%.9g\n", tc, werr, wsum);
++        if (werr > 1e-5 || std::fabs(wsum - 1.0) > 1e-6) ++bad;
++    }
++
++    // --- silu_mul ---
++    {
++        const uint32_t N = 512;
++        std::vector<float> g(N), u(N);
++        for (auto& v : g) v = rng_f() * 4.0f;
++        for (auto& v : u) v = rng_f() * 2.0f;
++        vk::Buffer bg = ctx.alloc(N * 4), bu = ctx.alloc(N * 4);
++        std::memcpy(bg.ptr, g.data(), N * 4);
++        std::memcpy(bu.ptr, u.data(), N * 4);
++        vk::Dispatch d; d.p = &psilu;
++        d.args = {vk::Arg::B(bg), vk::Arg::B(bu), vk::Arg::V(N)};
++        d.grid[0] = (N + 255) / 256; d.tg[0] = 256;
++        ctx.run({d});
++        const float* gg = bg.as<float>();
++        double w = 0.0;
++        for (uint32_t i = 0; i < N; ++i) {
++            double want = (g[i] / (1.0 + std::exp(-(double)g[i]))) * u[i];
++            w = std::max(w, std::fabs(gg[i] - want) / (std::fabs(want) + 1e-6));
++            if (!std::isfinite(gg[i])) ++bad;
++        }
++        std::fprintf(stderr, "silu_mul worst=%.3g\n", w);
++        if (w > 1e-4) ++bad;
++    }
++
++    // --- wacc ---
++    {
++        const uint32_t N = 2048, K = 8, S = 3;
++        std::vector<float> blk(N), dn(N), ws(K);
++        for (auto& v : blk) v = rng_f();
++        for (auto& v : dn) v = rng_f();
++        for (auto& v : ws) v = rng_f() * 0.5f;
++        vk::Buffer bb = ctx.alloc(N * 4), bd = ctx.alloc(N * 4), bw = ctx.alloc(K * 4);
++        std::memcpy(bb.ptr, blk.data(), N * 4);
++        std::memcpy(bd.ptr, dn.data(), N * 4);
++        std::memcpy(bw.ptr, ws.data(), K * 4);
++        vk::Dispatch d; d.p = &pwacc;
++        d.args = {vk::Arg::B(bb), vk::Arg::B(bd), vk::Arg::B(bw), vk::Arg::V(N), vk::Arg::V(S)};
++        d.grid[0] = (N + 255) / 256; d.tg[0] = 256;
++        ctx.run({d});
++        const float* gb = bb.as<float>();
++        double w = 0.0;
++        for (uint32_t i = 0; i < N; ++i) {
++            double want = blk[i] + (double)ws[S] * dn[i];
++            w = std::max(w, std::fabs(gb[i] - want) / (std::fabs(want) + 1e-6));
++        }
++        std::fprintf(stderr, "wacc worst=%.3g\n", w);
++        if (w > 1e-5) ++bad;
++    }
++    if (bad) return 1;
++    std::fprintf(stderr, "PASS moe_glue\n");
 +    return 0;
 +}
 diff --git a/engine/vulkan/tests/q4_gguf_test.cpp b/engine/vulkan/tests/q4_gguf_test.cpp
