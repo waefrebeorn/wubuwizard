@@ -3817,3 +3817,26 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
   (lossy fp16 staging). Remaining exact-class pools: bf16_mm
   1092ms, f32_mm 515ms (trunk scalar) -- bf16_cm is lossy-class;
   exact trunk TC would need the same blocked int8 path.
+
+## 2026-12-10 WAKEUP #40: int8-rate equality measured; bf16_cm tile variants rejected
+- CM2 throughput at 2048^3 single-submission (harness flaw fixed:
+  one CB, ITERS dispatches, one fence): int8 WG 5.02 TOPS exact,
+  fp16 WG 4.98 TFLOPS. INT8 HAS NO RATE ADVANTAGE over fp16 on
+  driver 615.71.09 at WG scope -- the entire int8 direction is
+  doubly dead (hangs beyond plain GEMM, and no faster where it
+  runs). CUDA iq_tc wins via sm_120 wgmma int8 rate this driver
+  does not expose to Vulkan CM2. Toys: /tmp/cm2big8.c, cm2big16.c.
+- bf16_cm variants (both reverted): 64x64tok tile (local 512)
+  610.6ms vs 548.5 baseline; BK64 539.5ms (1.6%, noise). bf16_cm
+  is MMA/staging-throughput bound, not barrier/tile bound.
+  CM-on prefill stands at ~235-255 ppts (lossy tier).
+- Checkpoint battery post-default-on: suffix-edit identical
+  15/31, suffix-code identical 41/41, dspark identical 40/40,
+  oracle rc0 GEN_TEXT Verb. Default bench512 fp `dcdceeec...`
+  78.3 ppts.
+- REMAINING kernel avenues exhausted on this driver (measured):
+  exact-class TC (int8 blocked, fp16-CM-exact slower than DP4A,
+  Ozaki wash-by-bound), trunk TC exact (same), decode REG
+  (slower), CM2 callbacks (no rate premise). Open only on
+  driver/glslang change: retest /tmp/cm2pe_wg.comp (per-element
+  scaling) + /tmp/icmtoy2.comp (classic int8 dynamic offsets).
