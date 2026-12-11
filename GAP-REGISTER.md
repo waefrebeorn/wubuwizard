@@ -4150,3 +4150,8 @@ ink_moe_gu_sh: dequantize 4 expert rows fp32 into shared (36KiB) once per mat, s
 - Vulkan runs DEADLYSIGNAL SEGV 0x1048 in interceptor -- persists with doorbell off, RowPool off (STRATA_INGEST_THREADS=1), wrap-early off. Remaining threads: expert parallel_run + NVIDIA driver internals. Environmental TSan/driver incompatibility, not a code race found.
 - CPU-backend TSan run (setarch -R): build+load completed (RowPool trunk loop + expert parallel_run exercised) with ZERO race reports in build/load code. 57 reports, all in CPU-backend compute (ink_cpu_backend OpenMP regions / sk dot_f32 / rms_norm) -- libgomp synchronization invisible to TSan = false positives. CPU bench timed out at 500s under TSan (expected slowdown) after reaching forward_batch.
 - Net: #76 RowPool race-clean under TSan; #77 wrap thread covered by code audit + #79 stress + ASan (#83), not TSan (blocked).
+
+## 2026-12-10 WAKEUP #85: .strata v1.1 fixture reconstructed -- orphan test PASSes
+- New tools/squant/make_fixture11.py (deterministic, sha256-stable): minor=1 via header flags patch, section3 flags=1 + vram_load_order [0,2,1,3,4], 5 experts (S2_K/S3_K, S3_K/S3_K, S1.5, S4_K, S1.25 pairs; codecs.expert_body_bytes asserts inter%256 so geometry computed manually -- C++ dn path is paired-2-row packing, flat encode identical bytes), sq_xd=1.0.
+- Manifest quirks discovered: y_first8 must appear as 5 sequential "y_first8":[8 floats] entries (experts:[{...}]); parse takes first ']' per entry.
+- Result: strata_v1_1_inkling2_test PASS rc=0 -- expert max_abs_err <=5.7e-7, batch4_diff=0, ops parity <=1.2e-6, dspark tok matches. .strata load path now covered. Generator deps: numpy + zstandard (PYTHONPATH=/tmp/fixlibs locally; pip3 --target).
